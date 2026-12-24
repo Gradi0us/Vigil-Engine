@@ -1,48 +1,19 @@
-# usp10: 0 trên 44 hàm đã có
+# usp10: 29 trên 44 hàm đã có
 
 ## Chưa có
 
 - [ ] LpkPresent
-- [ ] ScriptApplyDigitSubstitution
 - [ ] ScriptApplyLogicalWidth
-- [ ] ScriptBreak
-- [ ] ScriptCacheGetHeight
-- [ ] ScriptCPtoX
-- [ ] ScriptFreeCache
-- [ ] ScriptGetCMap
 - [ ] ScriptGetFontAlternateGlyphs
 - [ ] ScriptGetFontFeatureTags
 - [ ] ScriptGetFontLanguageTags
-- [ ] ScriptGetFontProperties
 - [ ] ScriptGetFontScriptTags
-- [ ] ScriptGetGlyphABCWidth
-- [ ] ScriptGetLogicalWidths
-- [ ] ScriptGetProperties
-- [ ] ScriptIsComplex
-- [ ] ScriptItemize
 - [ ] ScriptItemizeOpenType
 - [ ] ScriptJustify
-- [ ] ScriptLayout
-- [ ] ScriptPlace
 - [ ] ScriptPlaceOpenType
 - [ ] ScriptPositionSingleGlyph
-- [ ] ScriptRecordDigitSubstitution
-- [ ] ScriptShape
 - [ ] ScriptShapeOpenType
-- [ ] ScriptString_pcOutChars
-- [ ] ScriptString_pLogAttr
-- [ ] ScriptString_pSize
-- [ ] ScriptStringAnalyse
-- [ ] ScriptStringCPtoX
-- [ ] ScriptStringFree
-- [ ] ScriptStringGetLogicalWidths
-- [ ] ScriptStringGetOrder
-- [ ] ScriptStringOut
-- [ ] ScriptStringValidate
-- [ ] ScriptStringXtoCP
 - [ ] ScriptSubstituteSingleGlyph
-- [ ] ScriptTextOut
-- [ ] ScriptXtoCP
 - [ ] UspAllocCache
 - [ ] UspAllocTemp
 - [ ] UspFreeMem

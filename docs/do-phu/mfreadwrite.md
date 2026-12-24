@@ -1,9 +1,5 @@
-# mfreadwrite: 0 trên 5 hàm đã có
+# mfreadwrite: 4 trên 5 hàm đã có
 
 ## Chưa có
 
 - [ ] MFCreateSinkWriterFromMediaSink
-- [ ] MFCreateSinkWriterFromURL
-- [ ] MFCreateSourceReaderFromByteStream
-- [ ] MFCreateSourceReaderFromMediaSource
-- [ ] MFCreateSourceReaderFromURL

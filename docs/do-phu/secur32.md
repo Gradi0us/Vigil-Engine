@@ -1,64 +1,37 @@
-# secur32: 2 trên 106 hàm đã có
+# secur32: 37 trên 106 hàm đã có
+
+## Có tên nhưng mới trả về hằng số
+
+- [ ] LsaDeregisterLogonProcess
+- [ ] LsaLookupAuthenticationPackage
 
 ## Chưa có
 
-- [ ] AcceptSecurityContext
-- [ ] AcquireCredentialsHandleA
-- [ ] AcquireCredentialsHandleW
 - [ ] AddCredentialsA
 - [ ] AddCredentialsW
 - [ ] AddSecurityPackageA
 - [ ] AddSecurityPackageW
-- [ ] ApplyControlToken
 - [ ] ChangeAccountPasswordA
 - [ ] ChangeAccountPasswordW
 - [ ] CloseLsaPerformanceData
 - [ ] CollectLsaPerformanceData
-- [ ] CompleteAuthToken
 - [ ] CredMarshalTargetInfo
 - [ ] CredParseUserNameWithType
 - [ ] CredUnmarshalTargetInfo
-- [ ] DecryptMessage
-- [ ] DeleteSecurityContext
 - [ ] DeleteSecurityPackageA
 - [ ] DeleteSecurityPackageW
-- [ ] EncryptMessage
-- [ ] EnumerateSecurityPackagesA
-- [ ] EnumerateSecurityPackagesW
-- [ ] ExportSecurityContext
-- [ ] FreeContextBuffer
-- [ ] FreeCredentialsHandle
 - [ ] GetComputerObjectNameA
 - [ ] GetComputerObjectNameW
 - [ ] GetSecurityUserInfo
-- [ ] ImpersonateSecurityContext
 - [ ] ImportSecurityContextA
 - [ ] ImportSecurityContextW
-- [ ] InitializeSecurityContextA
-- [ ] InitializeSecurityContextW
-- [ ] InitSecurityInterfaceA
-- [ ] InitSecurityInterfaceW
 - [ ] LsaCallAuthenticationPackage
-- [ ] LsaConnectUntrusted
-- [ ] LsaDeregisterLogonProcess
-- [ ] LsaEnumerateLogonSessions
-- [ ] LsaFreeReturnBuffer
 - [ ] LsaGetLogonSessionData
 - [ ] LsaLogonUser
-- [ ] LsaLookupAuthenticationPackage
 - [ ] LsaRegisterLogonProcess
 - [ ] LsaRegisterPolicyChangeNotification
 - [ ] LsaUnregisterPolicyChangeNotification
-- [ ] MakeSignature
 - [ ] OpenLsaPerformanceData
-- [ ] QueryContextAttributesA
-- [ ] QueryContextAttributesW
-- [ ] QueryCredentialsAttributesA
-- [ ] QueryCredentialsAttributesW
-- [ ] QuerySecurityContextToken
-- [ ] QuerySecurityPackageInfoA
-- [ ] QuerySecurityPackageInfoW
-- [ ] RevertSecurityContext
 - [ ] SaslAcceptSecurityContext
 - [ ] SaslEnumerateProfilesA
 - [ ] SaslEnumerateProfilesW
@@ -70,7 +43,6 @@
 - [ ] SaslInitializeSecurityContextA
 - [ ] SaslInitializeSecurityContextW
 - [ ] SaslSetContextOption
-- [ ] SealMessage
 - [ ] SecCacheSspiPackages
 - [ ] SecDeleteUserModeContext
 - [ ] SeciAllocateAndSetCallFlags
@@ -104,5 +76,3 @@
 - [ ] SspiZeroAuthIdentity
 - [ ] TranslateNameA
 - [ ] TranslateNameW
-- [ ] UnsealMessage
-- [ ] VerifySignature

@@ -1,4 +1,16 @@
-# winhttp: 27 trên 82 hàm đã có
+# winhttp: 38 trên 82 hàm đã có
+
+## Có tên nhưng mới trả về hằng số
+
+- [ ] WinHttpFreeProxyResult
+- [ ] WinHttpGetProxyForUrlEx
+- [ ] WinHttpGetProxyResult
+- [ ] WinHttpResetAutoProxy
+- [ ] WinHttpWebSocketClose
+- [ ] WinHttpWebSocketQueryCloseStatus
+- [ ] WinHttpWebSocketReceive
+- [ ] WinHttpWebSocketSend
+- [ ] WinHttpWebSocketShutdown
 
 ## Chưa có
 
@@ -19,13 +31,10 @@
 - [ ] WinHttpConnectionSetPolicyEntries
 - [ ] WinHttpConnectionSetProxyInfo
 - [ ] WinHttpConnectionUpdateIfIndexTable
-- [ ] WinHttpFreeProxyResult
 - [ ] WinHttpFreeProxyResultEx
 - [ ] WinHttpFreeProxySettings
-- [ ] WinHttpGetProxyForUrlEx
 - [ ] WinHttpGetProxyForUrlEx2
 - [ ] WinHttpGetProxyForUrlHvsi
-- [ ] WinHttpGetProxyResult
 - [ ] WinHttpGetProxyResultEx
 - [ ] WinHttpGetProxySettingsVersion
 - [ ] WinHttpGetTunnelSocket
@@ -46,14 +55,6 @@
 - [ ] WinHttpProbeConnectivity
 - [ ] WinHttpReadProxySettings
 - [ ] WinHttpReadProxySettingsHvsi
-- [ ] WinHttpResetAutoProxy
 - [ ] WinHttpSaveProxyCredentials
 - [ ] WinHttpSetProxySettingsPerUser
-- [ ] WinHttpTimeFromSystemTime
-- [ ] WinHttpTimeToSystemTime
-- [ ] WinHttpWebSocketClose
-- [ ] WinHttpWebSocketQueryCloseStatus
-- [ ] WinHttpWebSocketReceive
-- [ ] WinHttpWebSocketSend
-- [ ] WinHttpWebSocketShutdown
 - [ ] WinHttpWriteProxySettings

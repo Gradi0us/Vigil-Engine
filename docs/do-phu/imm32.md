@@ -1,10 +1,7 @@
-# imm32: 43 trên 137 hàm đã có
+# imm32: 44 trên 137 hàm đã có
 
 ## Có tên nhưng mới trả về hằng số
 
-- [ ] ImmAssociateContext
-- [ ] ImmAssociateContextEx
-- [ ] ImmCreateContext
 - [ ] ImmDestroyContext
 - [ ] ImmDisableIME
 - [ ] ImmDisableTextFrameService
@@ -17,15 +14,12 @@
 - [ ] ImmGetCompositionStringA
 - [ ] ImmGetCompositionStringW
 - [ ] ImmGetCompositionWindow
-- [ ] ImmGetContext
-- [ ] ImmGetConversionStatus
 - [ ] ImmGetDefaultIMEWnd
 - [ ] ImmGetDescriptionA
 - [ ] ImmGetDescriptionW
 - [ ] ImmGetGuideLineW
 - [ ] ImmGetIMEFileNameA
 - [ ] ImmGetIMEFileNameW
-- [ ] ImmGetOpenStatus
 - [ ] ImmGetProperty
 - [ ] ImmIsIME
 - [ ] ImmIsUIMessageA
@@ -40,8 +34,6 @@
 - [ ] ImmSetCompositionStringA
 - [ ] ImmSetCompositionStringW
 - [ ] ImmSetCompositionWindow
-- [ ] ImmSetConversionStatus
-- [ ] ImmSetOpenStatus
 - [ ] ImmSimulateHotKey
 - [ ] ImmUnlockIMC
 - [ ] ImmUnlockIMCC
@@ -105,7 +97,6 @@
 - [ ] ImmGetRegisterWordStyleA
 - [ ] ImmGetRegisterWordStyleW
 - [ ] ImmGetStatusWindowPos
-- [ ] ImmGetVirtualKey
 - [ ] ImmIMPGetIMEA
 - [ ] ImmIMPGetIMEW
 - [ ] ImmIMPQueryIMEA

@@ -1,12 +1,15 @@
-# wtsapi32: 18 trên 68 hàm đã có
+# wtsapi32: 39 trên 68 hàm đã có
+
+## Có tên nhưng mới trả về hằng số
+
+- [ ] WTSOpenServerExW
+- [ ] WTSSetRenderHint
 
 ## Chưa có
 
 - [ ] QueryActiveSession
-- [ ] QueryUserToken
 - [ ] RegisterUsertokenForNoWinlogon
 - [ ] WTSConnectSessionA
-- [ ] WTSConnectSessionW
 - [ ] WTSCreateListenerA
 - [ ] WTSCreateListenerW
 - [ ] WTSEnableChildSessions
@@ -14,41 +17,22 @@
 - [ ] WTSEnumerateListenersW
 - [ ] WTSEnumerateProcessesExA
 - [ ] WTSEnumerateProcessesExW
-- [ ] WTSEnumerateServersA
-- [ ] WTSEnumerateServersW
 - [ ] WTSEnumerateSessionsExA
-- [ ] WTSEnumerateSessionsExW
-- [ ] WTSFreeMemoryExA
-- [ ] WTSFreeMemoryExW
-- [ ] WTSGetChildSessionId
 - [ ] WTSGetListenerSecurityA
 - [ ] WTSGetListenerSecurityW
-- [ ] WTSIsChildSessionsEnabled
-- [ ] WTSOpenServerExA
-- [ ] WTSOpenServerExW
 - [ ] WTSQueryListenerConfigA
 - [ ] WTSQueryListenerConfigW
 - [ ] WTSQueryUserConfigA
 - [ ] WTSQueryUserConfigW
-- [ ] WTSSendMessageA
-- [ ] WTSSendMessageW
 - [ ] WTSSetListenerSecurityA
 - [ ] WTSSetListenerSecurityW
-- [ ] WTSSetRenderHint
 - [ ] WTSSetSessionInformationA
 - [ ] WTSSetSessionInformationW
 - [ ] WTSSetUserConfigA
 - [ ] WTSSetUserConfigW
-- [ ] WTSShutdownSystem
 - [ ] WTSStartRemoteControlSessionA
 - [ ] WTSStartRemoteControlSessionW
 - [ ] WTSStopRemoteControlSession
-- [ ] WTSVirtualChannelClose
-- [ ] WTSVirtualChannelOpen
-- [ ] WTSVirtualChannelOpenEx
 - [ ] WTSVirtualChannelPurgeInput
 - [ ] WTSVirtualChannelPurgeOutput
-- [ ] WTSVirtualChannelQuery
-- [ ] WTSVirtualChannelRead
-- [ ] WTSVirtualChannelWrite
 - [ ] WTSWaitSystemEvent

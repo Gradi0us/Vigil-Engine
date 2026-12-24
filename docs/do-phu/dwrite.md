@@ -1,5 +1,4 @@
-# dwrite: 0 trên 1 hàm đã có
+# dwrite: 1 trên 1 hàm đã có
 
 ## Chưa có
 
-- [ ] DWriteCreateFactory

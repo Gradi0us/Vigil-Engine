@@ -1,13 +1,10 @@
-# dxgi: 0 trên 57 hàm đã có
+# dxgi: 5 trên 57 hàm đã có
 
 ## Chưa có
 
 - [ ] ApplyCompatResolutionQuirking
 - [ ] CompatString
 - [ ] CompatValue
-- [ ] CreateDXGIFactory
-- [ ] CreateDXGIFactory1
-- [ ] CreateDXGIFactory2
 - [ ] D3DKMTCloseAdapter
 - [ ] D3DKMTCreateAllocation
 - [ ] D3DKMTCreateContext
@@ -47,9 +44,7 @@
 - [ ] DXGID3D10ETWRundown
 - [ ] DXGID3D10GetLayeredDeviceSize
 - [ ] DXGID3D10RegisterLayers
-- [ ] DXGIDeclareAdapterRemovalSupport
 - [ ] DXGIDumpJournal
-- [ ] DXGIGetDebugInterface1
 - [ ] DXGIReportAdapterConfiguration
 - [ ] DXGIRevertToSxS
 - [ ] OpenAdapter10

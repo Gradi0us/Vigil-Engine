@@ -1,4 +1,4 @@
-# winmm: 107 trên 209 hàm đã có
+# winmm: 123 trên 209 hàm đã có
 
 ## Có tên nhưng mới trả về hằng số
 
@@ -61,8 +61,8 @@
 - [ ] mixerGetNumDevs
 - [ ] mixerOpen
 - [ ] mixerSetControlDetails
-- [ ] mmioOpenA
-- [ ] mmioOpenW
+- [ ] mmioInstallIOProcA
+- [ ] mmioInstallIOProcW
 - [ ] timeBeginPeriod
 - [ ] timeEndPeriod
 - [ ] waveInAddBuffer
@@ -140,25 +140,9 @@
 - [ ] mixerMessage
 - [ ] mmDrvInstall
 - [ ] mmGetCurrentTask
-- [ ] mmioAdvance
-- [ ] mmioAscend
-- [ ] mmioClose
-- [ ] mmioCreateChunk
-- [ ] mmioDescend
-- [ ] mmioFlush
-- [ ] mmioGetInfo
-- [ ] mmioInstallIOProcA
-- [ ] mmioInstallIOProcW
-- [ ] mmioRead
 - [ ] mmioRenameA
 - [ ] mmioRenameW
-- [ ] mmioSeek
 - [ ] mmioSendMessage
-- [ ] mmioSetBuffer
-- [ ] mmioSetInfo
-- [ ] mmioStringToFOURCCA
-- [ ] mmioStringToFOURCCW
-- [ ] mmioWrite
 - [ ] mmsystemGetVersion
 - [ ] mmTaskBlock
 - [ ] mmTaskCreate

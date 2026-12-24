@@ -1,4 +1,9 @@
-# ncrypt: 0 trên 150 hàm đã có
+# ncrypt: 21 trên 150 hàm đã có
+
+## Có tên nhưng mới trả về hằng số
+
+- [ ] NCryptEnumKeys
+- [ ] NCryptIsKeyHandle
 
 ## Chưa có
 
@@ -64,38 +69,18 @@
 - [ ] NCryptCloseKeyProtector
 - [ ] NCryptCloseProtectionDescriptor
 - [ ] NCryptCreateClaim
-- [ ] NCryptCreatePersistedKey
 - [ ] NCryptCreateProtectionDescriptor
-- [ ] NCryptDecrypt
-- [ ] NCryptDeleteKey
-- [ ] NCryptDeriveKey
 - [ ] NCryptDuplicateKeyProtectorHandle
-- [ ] NCryptEncrypt
 - [ ] NCryptEnumAlgorithms
-- [ ] NCryptEnumKeys
-- [ ] NCryptEnumStorageProviders
-- [ ] NCryptExportKey
-- [ ] NCryptFinalizeKey
-- [ ] NCryptFreeBuffer
-- [ ] NCryptFreeObject
-- [ ] NCryptGetProperty
 - [ ] NCryptGetProtectionDescriptorInfo
-- [ ] NCryptImportKey
-- [ ] NCryptIsAlgSupported
-- [ ] NCryptIsKeyHandle
 - [ ] NCryptKeyDerivation
 - [ ] NCryptNotifyChangeKey
-- [ ] NCryptOpenKey
 - [ ] NCryptOpenKeyProtector
-- [ ] NCryptOpenStorageProvider
 - [ ] NCryptProtectKey
 - [ ] NCryptProtectSecret
 - [ ] NCryptQueryProtectionDescriptorName
 - [ ] NCryptRegisterProtectionDescriptorName
-- [ ] NCryptSecretAgreement
 - [ ] NCryptSetAuditingInterface
-- [ ] NCryptSetProperty
-- [ ] NCryptSignHash
 - [ ] NCryptStreamClose
 - [ ] NCryptStreamOpenToProtect
 - [ ] NCryptStreamOpenToUnprotect
@@ -105,7 +90,6 @@
 - [ ] NCryptUnprotectKey
 - [ ] NCryptUnprotectSecret
 - [ ] NCryptVerifyClaim
-- [ ] NCryptVerifySignature
 - [ ] SslChangeNotify
 - [ ] SslComputeClientAuthHash
 - [ ] SslComputeEapKeyBlock

@@ -1,4 +1,4 @@
-# mf: 0 trên 91 hàm đã có
+# mf: 5 trên 91 hàm đã có
 
 ## Chưa có
 
@@ -27,7 +27,6 @@
 - [ ] MFCreateASFStreamingMediaSinkActivate
 - [ ] MFCreateASFStreamSelector
 - [ ] MFCreateAudioRenderer
-- [ ] MFCreateAudioRendererActivate
 - [ ] MFCreateByteCacheFile
 - [ ] MFCreateCacheManager
 - [ ] MFCreateCredentialCache
@@ -41,7 +40,6 @@
 - [ ] MFCreateHttpSchemePlugin
 - [ ] MFCreateLPCMByteStreamPlugin
 - [ ] MFCreateMediaProcessor
-- [ ] MFCreateMediaSession
 - [ ] MFCreateMP3ByteStreamPlugin
 - [ ] MFCreateMP3MediaSink
 - [ ] MFCreateMPEG4MediaSink
@@ -68,15 +66,12 @@
 - [ ] MFCreateSourceResolver
 - [ ] MFCreateStandardQualityManager
 - [ ] MFCreateTopoLoader
-- [ ] MFCreateTopology
-- [ ] MFCreateTopologyNode
 - [ ] MFCreateTranscodeProfile
 - [ ] MFCreateTranscodeSinkActivate
 - [ ] MFCreateTranscodeTopology
 - [ ] MFCreateTranscodeTopologyFromByteStream
 - [ ] MFCreateUrlmonSchemePlugin
 - [ ] MFCreateVideoRenderer
-- [ ] MFCreateVideoRendererActivate
 - [ ] MFCreateWMAEncoderActivate
 - [ ] MFCreateWMVEncoderActivate
 - [ ] MFEnumDeviceSources

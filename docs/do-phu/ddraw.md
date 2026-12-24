@@ -1,4 +1,4 @@
-# ddraw: 0 trên 20 hàm đã có
+# ddraw: 7 trên 20 hàm đã có
 
 ## Chưa có
 
@@ -8,13 +8,6 @@
 - [ ] DDGetAttachedSurfaceLcl
 - [ ] DDInternalLock
 - [ ] DDInternalUnlock
-- [ ] DirectDrawCreate
-- [ ] DirectDrawCreateClipper
-- [ ] DirectDrawCreateEx
-- [ ] DirectDrawEnumerateA
-- [ ] DirectDrawEnumerateExA
-- [ ] DirectDrawEnumerateExW
-- [ ] DirectDrawEnumerateW
 - [ ] DSoundHelp
 - [ ] GetDDSurfaceLocal
 - [ ] GetOLEThunkData
