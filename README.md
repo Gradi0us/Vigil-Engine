@@ -1,18 +1,35 @@
 # Vigil Engine 5.0
 
-Engine đồng bộ bộ nhớ, CPU và GPU cho Vigil PC. **Đang ở giai đoạn nghiên cứu.** Chưa có gì ở đây được gắn vào app hay chạy trên điện thoại.
+Engine viết từ số không để chạy EXE Windows x64 trên máy ARM64, không dùng Wine hay Box64. Địa chỉ bộ nhớ của chương trình Windows là địa chỉ thật của máy, Windows API là hàm C chạy thẳng trên ARM64, chỉ mã x86-64 của chương trình là phải dịch.
 
-| Thư mục | Có gì |
+![Demo 3D của một EXE Windows, chạy trên bản ARM64](docs/anh/khoi-arm64.png)
+
+**Tình trạng:** chạy đúng các EXE thử viết bằng C, C++, Go và Lua trên ARM64 mô phỏng (qemu). Chưa chạy trên điện thoại, chưa gắn vào app Vigil PC.
+
+## Dùng thử
+
+Cần Ubuntu 24.04 với `gcc gcc-aarch64-linux-gnu qemu-user mingw-w64`.
+
+```
+cd engine
+make all arm64 guest
+./build/vigil-run build/guest/hello.exe a "b c"
+qemu-aarch64 -L /usr/aarch64-linux-gnu build/vigil-run-arm64 --stats build/guest/cpu.exe
+make test
+```
+
+`vigil-run --check game.exe` liệt kê những hàm Windows mà EXE cần nhưng engine chưa có, không chạy EXE.
+
+## Có gì trong kho
+
+| Thư mục | Nội dung |
 |---|---|
-| `docs/PLAN-v5.0-duet-Engine-Dong-Bo.md` | Thiết kế, lý do, lộ trình và điều kiện dừng |
-| `core/` | Phần lõi C11: sổ khung, nhạc trưởng, nhịp trình |
-| `tools/duonggang.py` | Lần đường găng của khung hình qua CPU lẫn GPU từ bản ghi Perfetto |
-| `tools/bandocho.py` | Luồng đang chờ dữ liệu từ vùng nhớ nào |
-| `sim/khung.py` | Mô hình khung hình, khớp với số đo ngày 24/12/2026 |
-| `tests/` | Bài kiểm cho mọi thứ ở trên |
-
-Chạy hết bài kiểm (khoảng 10 giây, cần gcc, Python 3 và gói `capstone`):
-
-```
-sh tests/run.sh
-```
+| `engine/` | Engine. Bản đồ các tệp ở đầu `engine/vg.h`, luật viết ở `engine/CONTRACT.md` |
+| `engine/guest/` | Các EXE thử, viết bằng C, C++ và Go |
+| `engine/tests/` | So từng lệnh với CPU thật, so bản dịch với bộ thông dịch, chạy mọi EXE thử |
+| `core/` | Sổ khung, nhạc trưởng và nhịp trình: phần đồng bộ CPU với GPU |
+| `tools/`, `sim/` | Công cụ đo, đếm độ phủ hàm Windows, mô hình khung hình |
+| `docs/KE-HOACH-5.x.md` | Kế hoạch tổng, tám mốc |
+| `docs/ke-hoach/` | Sáu chương chi tiết và mục lục mọi việc |
+| `docs/do-phu/` | Từng hàm Windows còn thiếu, theo DLL |
+| `docs/PLAN-v5.0-duet-Engine-Dong-Bo.md` | Nghiên cứu về đồng bộ bộ nhớ, CPU, GPU |

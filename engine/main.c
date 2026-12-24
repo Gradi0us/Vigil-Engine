@@ -13,6 +13,7 @@ static void usage(void) {
          "  --root THUMUC   thư mục đóng vai ổ C:\\ (mặc định ~/.vigil/c)\n"
          "  --check         chỉ liệt kê những hàm Windows mà EXE cần nhưng engine chưa có\n"
          "  --interp        chạy từng lệnh, không dịch sang ARM64 (chậm, để đối chiếu)\n"
+         "  --tso           giữ thứ tự ghi nhớ kiểu x86 ngay từ đầu, không chờ tới luồng thứ hai\n"
          "  --trace         in mọi lời gọi Windows API ra stderr\n"
          "  --stats         in thống kê khi xong");
 }
@@ -54,13 +55,14 @@ void main_report(void) {
 }
 
 int main(int argc, char **argv) {
-    bool check = false, interp = false;
+    bool check = false, interp = false, force_tso = false;
     int i = 1;
     for (; i < argc && !strncmp(argv[i], "--", 2); i++) {
         const char *a = argv[i];
         if (!strcmp(a, "--root") && i + 1 < argc) snprintf(vg_root, sizeof(vg_root), "%s", argv[++i]);
         else if (!strcmp(a, "--check")) check = true;
         else if (!strcmp(a, "--interp")) interp = true;
+        else if (!strcmp(a, "--tso")) force_tso = true;
         else if (!strcmp(a, "--trace")) trace_api = true;
         else if (!strcmp(a, "--stats")) stats = true;
         else { usage(); return strcmp(a, "--help") ? 2 : 0; }
@@ -87,6 +89,7 @@ int main(int argc, char **argv) {
     cmdline_utf8 = command_line(g_argc, g_argv);
     pe_start(exe, check);
     use_jit = !interp && jit_init();
+    if (force_tso) enable_tso();
     seh_install_signals();
     modules_attach(self, 1);
     u64 peb = *(u64 *)(self->teb + TEB_PEB);

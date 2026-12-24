@@ -2,6 +2,7 @@
 //
 //   decode.c   đọc lệnh x86-64 thành Insn
 //   interp.c   chạy từng Insn bằng C. Là chuẩn đúng sai cho bộ dịch, và là đường lùi cho lệnh hiếm
+//   x87.c      số thực 80 bit và MMX
 //   jit.c      dịch từng khối sang mã ARM64
 //   run.c      vòng chạy, bảng khối đã dịch, gọi qua lại giữa mã Windows và mã C
 //   pe.c       nạp EXE và DLL
@@ -41,6 +42,7 @@ typedef struct Cpu {
     sigjmp_buf *unwind;        // RtlUnwindEx nhảy về vòng chạy
     _Atomic u64 native;        // số lần gọi API, để thống kê và để biết trạng thái có đổi không
     _Atomic u32 poll;          // luồng khác muốn luồng này dừng lại ở ranh giới lệnh gần nhất
+    V128 yh[16];               // nửa cao của YMM0..15
     _Atomic u32 in_api;        // đang ở trong một hàm C: trạng thái khách nằm yên trong Cpu
 } Cpu;
 
@@ -82,6 +84,7 @@ typedef struct {
     u8 base, index, scale, seg; // toán hạng bộ nhớ, nếu có. RIP đã cộng sẵn vào disp
     u8 msize, cond, rep, lock;  // msize: số byte đọc hay ghi ở bộ nhớ. rep: 2 là F3, 3 là F2
     u8 a32, modrm, esc;
+    u8 v, vex;                  // vex: 1 nếu lệnh có tiền tố VEX. v: toán hạng thứ ba (vvvv), NOREG nếu không có. Cỡ 32 byte là lệnh 256 bit
     i64 disp;
     u64 imm;
 } Insn;

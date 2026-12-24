@@ -306,6 +306,15 @@ bool gui_present_image(u64 hwnd, const u32 *px, int w, int h, int pitch) {
     return ok;
 }
 
+bool gui_client_size(u64 hwnd, int *w, int *h);
+bool gui_client_size(u64 hwnd, int *w, int *h) {
+    gui_lock();
+    Win *v = win_get(hwnd);
+    if (v) { Pt o, s; Surf *t = NULL; Rgn vis = { 0 }; if (win_target((u32)hwnd, false, &t, &o, &s, &vis)) { *w = s.x; *h = s.y; } else *w = *h = 0; rgn_free(&vis); }
+    gui_unlock();
+    return v != NULL;
+}
+
 // ==== hàng đợi ====
 static Queue *queue(void) {
     if (self->gui) return self->gui;

@@ -27,9 +27,9 @@ same() { # so từng byte với bản dịch thẳng cho Linux
 }
 
 echo "== lõi CPU"
-gcc -std=gnu11 -O2 -o "$T/cpu_diff" tests/cpu_diff.c interp.c decode.c -lm && { "$T/cpu_diff" > "$T/cpu_diff.txt" 2>&1 && ok "$(tail -1 "$T/cpu_diff.txt")" || no cpu_diff; } &
+gcc -std=gnu11 -O2 -o "$T/cpu_diff" tests/cpu_diff.c interp.c x87.c decode.c -lm && { "$T/cpu_diff" > "$T/cpu_diff.txt" 2>&1 && ok "$(tail -1 "$T/cpu_diff.txt")" || no cpu_diff; } &
 P1=$!
-${ARMCC:-aarch64-linux-gnu-gcc} -std=gnu11 -O2 -o "$T/jit_diff" tests/jit_diff.c jit.c interp.c decode.c -lm -lpthread && { ${A%% "$OUT"*} "$T/jit_diff" > "$T/jit_diff.txt" 2>&1 && ok "$(tail -1 "$T/jit_diff.txt")" || no jit_diff; } &
+${ARMCC:-aarch64-linux-gnu-gcc} -std=gnu11 -O2 -o "$T/jit_diff" tests/jit_diff.c jit.c interp.c x87.c decode.c -lm -lpthread && { ${A%% "$OUT"*} "$T/jit_diff" > "$T/jit_diff.txt" 2>&1 && ok "$(tail -1 "$T/jit_diff.txt")" || no jit_diff; } &
 P2=$!
 wait $P1; wait $P2
 grep -q " 0 sai" "$T/cpu_diff.txt" || fail=1

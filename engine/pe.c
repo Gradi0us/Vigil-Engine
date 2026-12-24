@@ -1,6 +1,6 @@
 // Nạp EXE và DLL x64, nối hàm nhập, TLS tĩnh, DllMain, tài nguyên, và các hàm LoadLibrary, GetProcAddress...
 #define _GNU_SOURCE
-#include "nt_obj.h"
+#include "nt_ext.h"
 #include <ctype.h>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -11,7 +11,6 @@
 #define MAP_FIXED_NOREPLACE 0x100000
 #endif
 u64 native_stub(const char *dll, const char *name, ApiFn fn); // run.c
-void gui_thread_exit(Thread *t);                              // nt_user.c
 void pe_start(const char *host_exe, bool check_only);
 extern u64 peb_address;
 
@@ -38,7 +37,7 @@ static u64 rd64(const void *p) { u64 v; memcpy(&v, p, 8); return v; }
 
 // ======== bảng API ========
 
-static const Api *const tables[] = { api_loader, api_core, api_thread, api_seh, api_crt, api_gui };
+static const Api *const tables[] = { api_loader, api_core, api_thread, api_seh, api_crt, api_gui, api_proc, api_com, api_net, api_snd, api_vk };
 typedef struct { const Api *a; _Atomic u64 at; } Slot;
 static Slot *slots;
 static u32 slot_mask;
