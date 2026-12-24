@@ -202,7 +202,7 @@ enum { J_BUFFER, J_IMAGE, J_VIEW, J_BVIEW, J_MEM, J_POOL_DESC, J_POOL_QUERY, J_P
 typedef struct Smp { struct Smp *next; SampDesc d; VkSampler h; } Smp;
 struct Device {
     Com o; Dev *d; pthread_mutex_t mu; pthread_cond_t cv, work;
-    Lane lane[LANES]; int lane_of[4], nlane; int held; pthread_mutex_t unit_mu; Unit *spare[4], *husk, *orphan, *limbo, **limbo_tail; u32 nspare; u64 busy_ns; // lane_of: loại command list -> làn. held: số danh sách lệnh còn giữ lại để gộp
+    Lane lane[LANES]; int lane_of[4], nlane; int held; pthread_mutex_t unit_mu; Unit *spare[4], *husk, *orphan, *limbo, **limbo_tail; u32 nspare; u64 busy_ns, busy_all; // lane_of: loại command list -> làn. held: số danh sách lệnh còn giữ lại để gộp
     Done *done, **done_tail; Junk *junk, **junk_tail; Queue *queues; Res *init;
     bool mut, tail; int nsets, set_counter, set_samp, set_static; u32 lean, texel; VkDescriptorSetLayout layout[SETS_MAX]; u32 cap_view, cap_samp;
     Smp *samplers; pthread_rwlock_t va_mu; Res **va; int va_n, va_cap;
@@ -223,7 +223,11 @@ static void *com_new(size_t size, u32 kind, Device *dev) { Com *o = calloc(1, si
 // ======== nộp lệnh, fence ========
 static i64 now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000000ll + t.tv_nsec; }
 static _Atomic i64 up_n, up_bytes, junk_n, junk_bytes; // buffer tải lên game còn giữ; bộ nhớ đã bỏ mà còn chờ GPU
-void d12_ram_report(FILE *f) { fprintf(f, "  Direct3D 12: game còn giữ %lld buffer tải lên, %.1f MB; đã bỏ mà chờ GPU %lld khối, %.1f MB\n", (long long)atomic_load(&up_n), (double)atomic_load(&up_bytes) / 1048576.0, (long long)atomic_load(&junk_n), (double)atomic_load(&junk_bytes) / 1048576.0); }
+void d12_ram_report(FILE *f) { fprintf(f, "  Direct3D 12: game còn giữ %lld buffer tải lên, %.1f MB; đã bỏ mà chờ GPU %lld khối, %.1f MB\n", (long long)atomic_load(&up_n), (double)atomic_load(&up_bytes) / 1048576.0, (long long)atomic_load(&junk_n), (double)atomic_load(&junk_bytes) / 1048576.0);
+    if (!the_dev) return;
+    static u64 last_busy; static i64 last_t; struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); const i64 now = t.tv_sec * 1000000000ll + t.tv_nsec; LOCK(the_dev->mu); const u64 busy = the_dev->busy_all; UNLOCK(the_dev->mu);
+    if (last_t && now > last_t) fprintf(f, "  GPU bận %.1f%% trong %.1f giây từ lần in trước\n", 100.0 * (double)(busy - last_busy) / (double)(now - last_t), (double)(now - last_t) / 1e9);
+    last_busy = busy; last_t = now; }
 static void junk_add(Device *dev, int kind, u64 h, const GpuMem *m) { // hủy sau khi GPU xong mọi việc đã nộp
     Junk *j = calloc(1, sizeof *j); if (!j || (!h && !m)) { free(j); return; } j->kind = kind; j->h = h; if (m) { j->mem = *m; atomic_fetch_add(&junk_n, 1); atomic_fetch_add(&junk_bytes, (i64)m->size); }
     LOCK(dev->mu); for (int k = 0; k < dev->nlane; k++) j->at[k] = dev->lane[k].sent + (dev->held && !opt_on(OPT_MEM_JUNK));
@@ -251,7 +255,7 @@ static void fence_set(Fence *f, u64 v) { // dev->mu đang giữ
 static void pump(Device *dev); static void unit_tidy(Device *dev);
 static bool lane_seen(Device *dev, Lane *l) { // cập nhật chỗ GPU đã xong; cộng thời gian GPU bận
     u64 at = 0; if (dev->d->vkGetSemaphoreCounterValue(dev->d->h, l->tl, &at) || at <= l->seen) return false;
-    i64 t = now_ns(), from = MAX(l->sent_at[(l->seen + 1) & 63], l->idle_from); if (t > from && from && l == dev->lane) dev->busy_ns += (u64)(t - from); l->idle_from = t; l->seen = at; return true;
+    i64 t = now_ns(), from = MAX(l->sent_at[(l->seen + 1) & 63], l->idle_from); if (t > from && from && l == dev->lane) dev->busy_ns += (u64)(t - from), dev->busy_all += (u64)(t - from); l->idle_from = t; l->seen = at; return true;
 }
 static void settle(Device *dev) { // xử lý mọi việc GPU đã xong. dev->mu đang giữ
     bool any = false; for (int k = 0; k < dev->nlane; k++) lane_seen(dev, &dev->lane[k]);

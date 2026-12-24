@@ -6,7 +6,7 @@ Cập nhật 24/12/2026 sau vòng sáu. Xếp theo mức chặn game thật. M�
 
 | Việc | Vì sao | Bắt đầu từ |
 |---|---|---|
-| Thứ tự đọc ghi bộ nhớ của bộ dịch CPU | Từ 24/12 bản trong kho mặc định chạy chế độ chặt: đúng thứ tự như x86 nhưng chậm hơn khoảng 11% so với chế độ lỏng. Chế độ lỏng (`VG_TSO_STRICT=0`) để lọt hai kiểu đảo: đọc qua con trỏ ngăn xếp, và hai lượt đọc véc tơ 16 byte liền nhau, nên chỉ dùng để đo. Đã viết một bản sửa giữ đúng thứ tự mà rẻ hơn (thêm 1 tới 2% số lệnh) kèm x87 nhanh, **chưa ghép**, chờ chủ dự án đồng ý | `jit.c`, `tests/tso_thu.c` |
+| Thứ tự đọc ghi bộ nhớ của bộ dịch CPU chưa thử trên chip thật | Đã sửa đủ trên giấy: mọi lượt đọc ghi giữ thứ tự như x86, trừ ngăn xếp mà bộ dịch chứng minh được là của riêng luồng (cả hàm không lấy địa chỉ ô nào trên đó). qemu trên máy tính không lộ được lỗi loại này. Nghi thì đặt `VG_TSO_STRICT=1` để rào mọi chỗ | `jit.c` (`private_at`, `scan_calm`), `tests/tso_thu.c` |
 | Lớp kiểm lỗi Vulkan (validation layer) chưa chạy lần nào | Máy viết mã không có | `d3d_gfx.c` `nt_d3d12.c` `nt_vk.c` |
 | GUID của DirectStorage ghi theo trí nhớ | Phải so với `dstorage.h` của Microsoft | `nt_dstorage.c` |
 
