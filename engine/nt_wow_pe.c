@@ -257,6 +257,24 @@ out:
     return h;
 }
 
+// FreeLibrary: hết người cầm thì báo DllMain, gỡ khỏi danh sách rồi trả vùng nhớ. Các DLL mà nó nhập cũng bớt một người cầm
+bool wow_unload(Cpu *c, u32 base) {
+    pthread_mutex_lock(&load_mu);
+    Mod32 *m = wow_modules; while (m && m->base != base) m = m->next;
+    if (!m) { pthread_mutex_unlock(&load_mu); return false; }
+    if (m->exe || --m->refs > 0) { pthread_mutex_unlock(&load_mu); return true; }
+    if (m->started) attach_dll(m, 0);
+    for (Mod32 **q = &wow_modules; *q; q = &(*q)->next) if (*q == m) { *q = m->next; break; }
+    u32 n; const u8 *d = dir(m, 1, &n);
+    for (; d && r32(d + 12); d += 20) { const char *s = text(m, r32(d + 12)); Mod32 *o = s ? wow_module_named(s) : NULL; if (o && o != m) wow_unload(c, o->base); }
+    if (m->tls_dir && c->fs) { u32 *vec = (u32 *)(u64)*(u32 *)(c->fs + 0x2c); if (m->tls_index < 256) { wow_free((void *)(u64)vec[m->tls_index]); vec[m->tls_index] = 0; } }
+    code_changed(m->base, m->size);
+    vg_unalloc((void *)(u64)m->base, m->size);
+    free(m);
+    pthread_mutex_unlock(&load_mu);
+    return true;
+}
+
 static void peb_make(void) { // những ô mà chương trình 32 bit hay đọc thẳng
     u8 *p = wow_calloc(1, 0x1000), *l = wow_calloc(1, 0x40), *pp = wow_calloc(1, 0x400);
     if (!p || !l || !pp) die("hết bộ nhớ thấp");

@@ -14,7 +14,7 @@ extern const u32 wow_sig_at[], wow_sig_count, wow_layout_count;
 extern const WowField wow_fields[];
 extern const WowLayout wow_layouts[];
 enum { WL_CREATESTRUCT, WL_NCCALC, WL_WINDOWPOS, WL_DRAWITEM, WL_MEASUREITEM, WL_DELETEITEM, WL_COMPAREITEM, WL_NMHDR, WL_COPYDATA, WL_HELPINFO, WL_LCONV, WL_MDICREATE, WL_MINMAX, WL_STYLE, WL_RECT,
-       WL_NMLISTVIEW, WL_WNDCLASSEX, WL_LVITEM, WL_LVCOLUMN, WL_LVFIND, WL_TVINSERT, WL_TVITEM, WL_TCITEM, WL_HDITEM, WL_NMLVDISP, WL_NMTREEVIEW, WL_NMTVDISP, WL_NMCUSTOMDRAW, WL_TBBUTTON, WL_TOOLINFO };
+       WL_NMLISTVIEW, WL_WNDCLASSEX, WL_LVITEM, WL_LVCOLUMN, WL_LVFIND, WL_TVINSERT, WL_TVITEM, WL_TCITEM, WL_HDITEM, WL_NMLVDISP, WL_NMTREEVIEW, WL_NMTVDISP, WL_NMCUSTOMDRAW, WL_TBBUTTON, WL_TOOLINFO, WL_OTMA, WL_OTMW };
 extern const i16 wow_named[];
 int wow_message_layout(u32 msg, u64 w, u64 l);  // struct mà lParam của thông điệp trỏ tới (WL_*), -1 nếu không phải đổi. l là địa chỉ struct 64 bit, 0 khi chưa có
 
@@ -45,7 +45,13 @@ bool wow_hook_instead(Cpu *c, char h, const char *name, int slot, u32 *a, u64 *o
 void *wow_sends(u32 at, u32 iface);         // malloc
 void *wow_chain(u32 at, u32 iface);
 
+u32 wow_shadow_get(u64 res, u32 sub, u32 type, u64 high, size_t size); // bản ở vùng thấp của một vùng Map trên 4 GB
+void wow_shadow_put(u64 res, u32 sub);
+void wow_shadow_flush(u64 res, u32 at, u32 n);
+u64 wow_cs_cell(u32 *p);                     // nt_wow.c: CRITICAL_SECTION của chương trình thành ô thật của engine
+
 // nt_wow_pe.c
+bool wow_unload(Cpu *c, u32 base);
 typedef struct Mod32 {
     struct Mod32 *next;
     u32 base, size, entry, tls_dir, tls_index; int refs; bool exe, started;

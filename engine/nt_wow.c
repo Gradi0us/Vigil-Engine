@@ -7,6 +7,7 @@
 //   K CRITICAL_SECTION   L SRWLOCK, CONDITION_VARIABLE, INIT_ONCE           Ak mảng handle, số phần tử ở tham số k   Wk mảng WSABUF
 //   Uxx đối tượng COM thuộc giao diện xx     Ixx con trỏ tới ô nhận đối tượng     Nxxk, Oxxk mảng đối tượng đưa vào, nhận ra, số phần tử ở tham số k     Jk như I, giao diện ghi trong REFIID ở tham số k
 //   Xxxk mảng struct xx     Zxxm D3D11_SUBRESOURCE_DATA của texture m chiều     Q mảng D3DXMACRO     E, H danh sách đích, hiệu ứng của XAudio2     Cxx callback có chữ ký wow_cbs[xx]     @x việc làm thêm (nt_wow_com.c)
+//   Gxx struct xx truyền theo giá trị, hai bên khác bố cục
 //   m, M chuỗi khuôn của printf, scanf (hẹp, rộng)   v tham số thay đổi     V va_list    Bn struct n ô truyền theo giá trị    ! chưa đổi được
 #define _GNU_SOURCE
 #include "nt_wow.h"
@@ -115,6 +116,7 @@ static u32 wrap(u64 real, u32 iface) {
     return (u32)(u64)&proxies[k];
 }
 u32 wow_iface_named(const char *name) { for (u32 k = 0; k < wow_iface_count; k++) if (!strcmp(wow_ifaces[k].name, name)) return k; return 0; }
+u32 wow_wrap_named(u64 real, const char *iface); u32 wow_wrap_named(u64 real, const char *iface) { return wrap(real, wow_iface_named(iface)); } // đối tượng của engine nằm trong struct mà nơi khác tự dựng cho mã 32 bit
 static int iface_of(const Guid *g) {
     static const struct { Guid iid; const char *name; } older[] = { { { 0x0a233719, 0x3960, 0x4578, { 0x9d, 0x7c, 0x20, 0x3b, 0x8b, 0x1d, 0x9c, 0xc1 } }, "ID3D11ShaderReflection" }, { { 0x8d536ca1, 0x0cca, 0x4956, { 0xa8, 0x37, 0x78, 0x69, 0x63, 0x75, 0x55, 0x84 } }, "ID3D11ShaderReflection" } }; // số hiệu của các đời d3dcompiler trước
     for (size_t k = 0; g && k < sizeof older / sizeof *older; k++) if (guid_eq(&older[k].iid, g)) return (int)wow_iface_named(older[k].name);
@@ -227,6 +229,8 @@ static u64 cs_cell(u32 *p, bool fresh) { // p[0] là DebugInfo: khối thật c�
     return (u64)q;
 }
 
+u64 wow_cs_cell(u32 *p) { return cs_cell(p, false); }
+
 // ======== printf, scanf ========
 // Đi theo chuỗi khuôn để biết mỗi tham số chiếm 4 hay 8 byte. Trả về chuỗi khuôn mới khi phải sửa (%p của 32 bit in 8 chữ số).
 static void *spread(const void *fmt, bool wide, bool scan, u32 **src, u64 *out, int *n, int max) {
@@ -301,7 +305,7 @@ static int digit(char ch) { return ch <= '9' ? ch - '0' : ch >= 'a' ? ch - 'a' +
 static const char *sig_args(const char *s) { return s[1] == 'I' ? s + 4 : s + 2; } // sau quy ước gọi và kiểu trả về
 static u32 sig_bytes(const char *s) {
     u32 n = 0;
-    for (s = sig_args(s); *s && *s != '@'; s++) switch (*s) { case 'N': case 'O': case 'X': case 'Z': s += 3; n += 4; break; case 'U': case 'C': s += 2; n += 4; break; case 'q': case 'd': n += 8; break; case 'B': n += 4 * (u32)digit(*++s); break; case 'S': case 'T': case 'I': s += 2; n += 4; break; case 'A': case 'W': case 'J': s++; n += 4; break; default: n += 4; }
+    for (s = sig_args(s); *s && *s != '@'; s++) switch (*s) { case 'N': case 'O': case 'X': case 'Z': s += 3; n += 4; break; case 'U': case 'C': s += 2; n += 4; break; case 'q': case 'd': n += 8; break; case 'B': n += 4 * (u32)digit(*++s); break; case 'G': n += (wow_layouts[digit(s[1]) * 62 + digit(s[2])].size32 + 3u) & ~3u; s += 2; break; case 'S': case 'T': case 'I': s += 2; n += 4; break; case 'A': case 'W': case 'J': s++; n += 4; break; default: n += 4; }
     return n;
 }
 static void stubs_make(void) {
@@ -375,7 +379,7 @@ static void lent_sync(Lent *l, bool up) {
 static u64 thunk(Cpu *c, Nat *x, ApiFn fn, u32 *a, u32 sp) {
     u64 v[96] = { 0 }; u32 *q = a, *top = (u32 *)self->stack_high;
     struct { u32 at; int iface; u64 val; } out[8]; int outs = 0;
-    struct { const WowLayout *l; u32 at; void *tmp; } st[8]; int sts = 0;
+    struct { const WowLayout *l; u32 at; void *tmp; } st[8], same[8]; int sts = 0, sames = 0;
     struct { int slot; bool dbl; } fl[8]; int fls = 0;
     struct { u32 at, n; int iface; u64 *t; } arr[6]; int arrs = 0; void *drop[8]; int drops = 0; Over *over = NULL; u32 gone = 0; Lent *fwd = NULL; Wave *wave = NULL;
     u32 *from[24]; int n = 0; void *fmt = NULL, *newfmt = NULL; bool wide = false; int fmt_slot = 0;
@@ -408,9 +412,15 @@ static u64 thunk(Cpu *c, Nat *x, ApiFn fn, u32 *a, u32 sp) {
             s += 2;
             u64 real = at < 0x10000 ? at : wow_ptr64(at);
             if (at < 0x10000 || real != (u64)(i64)(i32)at || sts == 8) { v[n++] = real; break; }
-            u8 *t = alloca(l->size64 + 64u); // dư ra: có struct mà phần đuôi dài thêm
-            memset(t, 0, l->size64 + 64u);
-            wow_conv(l, t, (void *)(u64)at, true);
+            u8 *t = NULL;
+            for (int k = 0; k < sames && !t; k++) if (same[k].at == at && same[k].l == l) t = same[k].tmp; // vào và ra là cùng một struct (VariantChangeType(&v, &v))
+            if (!t) {
+                t = alloca(l->size64 + 64u); // dư ra: có struct mà phần đuôi dài thêm
+                memset(t, 0, l->size64 + 64u);
+                wow_conv(l, t, (void *)(u64)at, true);
+                if (l->sized && l->size32 == 68 && l->size64 == 104 && *(u32 *)(u64)at == 72) { u32 n = 112; u64 list = wow_ptr64(((u32 *)(u64)at)[17]); memcpy(t, &n, 4); memcpy(t + 104, &list, 8); } // STARTUPINFOEX
+                if (sames < 8) { same[sames].at = at; same[sames].l = l; same[sames++].tmp = t; }
+            }
             if (back) { st[sts].l = l; st[sts].at = at; st[sts++].tmp = t; }
             last = l;
             v[n++] = (u64)t;
@@ -421,7 +431,7 @@ static u64 thunk(Cpu *c, Nat *x, ApiFn fn, u32 *a, u32 sp) {
         case 'U': v[n++] = wow_obj64(*q++, (u32)(digit(s[1]) * 62 + digit(s[2]))); s += 2; break;
         case 'C': wow_cb_note(*q, (u32)(digit(s[1]) * 62 + digit(s[2]))); v[n++] = wow_ptr64(*q++); s += 2; break;
         case 'N': case 'O': {
-            u32 at = *q++, f = (u32)(digit(s[1]) * 62 + digit(s[2])); int ck = digit(s[3]); u32 cnt = from[ck] ? *from[ck] : 0;
+            u32 at = *q++, f = (u32)(digit(s[1]) * 62 + digit(s[2])); int ck = digit(s[3]); u32 cnt = ck < n ? *from[ck] : q[ck - n - 1];
             bool in = *s == 'N'; s += 3;
             if (!at || cnt > 1024) { v[n++] = 0; break; }
             u64 *t = alloca(8ull * (cnt + 1)); memset(t, 0, 8ull * (cnt + 1));
@@ -457,7 +467,7 @@ static u64 thunk(Cpu *c, Nat *x, ApiFn fn, u32 *a, u32 sp) {
         case 'K': { u32 at = *q++; if (strstr(x->name, "DeleteCriticalSection")) gone = at; v[n++] = at ? cs_cell((u32 *)(u64)at, !strncmp(x->name, "Init", 4) || !strncmp(x->name, "RtlInit", 7)) : 0; break; }
         case 'L': { u32 at = *q++; v[n++] = at ? lock_cell((u32 *)(u64)at) : 0; break; }
         case 'A': case 'W': {
-            u32 at = *q++, cnt = *from[digit(s[1])], step = *s == 'A' ? 1 : 2;
+            int ck = digit(s[1]); u32 at = *q++, cnt = ck < n ? *from[ck] : q[ck - n - 1], step = *s == 'A' ? 1 : 2;
             u64 *t = alloca(8 * (step * (u64)(cnt < 64 ? cnt : 64) + 1));
             for (u32 k = 0; at && k < cnt && k < 64; k++)
                 if (step == 1) t[k] = wow_ptr64(((u32 *)(u64)at)[k]); else { t[2 * k] = ((u32 *)(u64)at)[2 * k]; t[2 * k + 1] = ((u32 *)(u64)at)[2 * k + 1]; }
@@ -465,6 +475,13 @@ static u64 thunk(Cpu *c, Nat *x, ApiFn fn, u32 *a, u32 sp) {
             break;
         }
         case 'B': v[n++] = (u64)q; q += digit(*++s); break;
+        case 'G': { // struct truyền theo giá trị mà hai bên khác bố cục: bản x64 nhận con trỏ
+            const WowLayout *l = &wow_layouts[digit(s[1]) * 62 + digit(s[2])]; s += 2;
+            u8 *t = alloca(l->size64 + 16u); memset(t, 0, l->size64 + 16u); wow_conv(l, t, q, true);
+            if (l->size64 <= 8) memcpy(&v[n++], t, 8); else v[n++] = (u64)t;
+            q += (l->size32 + 3) / 4;
+            break;
+        }
         case 'm': case 'M': wide = *s == 'M'; fmt = (void *)(u64)*q++; fmt_slot = n; v[n++] = (u64)fmt; break;
         case 'v':
             if (fmt) newfmt = spread(fmt, wide, x->scan, &q, v, &n, 90);

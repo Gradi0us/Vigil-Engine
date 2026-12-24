@@ -10,7 +10,7 @@ static Shadow *shadows; static size_t shadow_held; static u64 shadow_clock; // b
 static pthread_mutex_t shadow_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static u64 vcall(Cpu *c, u64 obj, int slot, int n, const u64 *v) { return wow_engine_at(c, (*PTR(u64 *, obj))[slot], n, v); }
-static u32 shadow_get(u64 res, u32 sub, u32 type, u64 high, size_t size) {
+u32 wow_shadow_get(u64 res, u32 sub, u32 type, u64 high, size_t size) {
     pthread_mutex_lock(&shadow_mu);
     Shadow *s = shadows;
     while (s && (s->res != res || s->sub != sub || s->high)) s = s->next;
@@ -27,9 +27,14 @@ static u32 shadow_get(u64 res, u32 sub, u32 type, u64 high, size_t size) {
     pthread_mutex_unlock(&shadow_mu);
     return (u32)(u64)s->low;
 }
-static void shadow_put(u64 res, u32 sub) {
+void wow_shadow_put(u64 res, u32 sub) {
     pthread_mutex_lock(&shadow_mu);
     for (Shadow *s = shadows; s; s = s->next) if (s->res == res && s->sub == sub && s->high) { if (s->type != MAP_READ) memcpy(s->high, s->low, s->size); s->high = NULL; break; }
+    pthread_mutex_unlock(&shadow_mu);
+}
+void wow_shadow_flush(u64 res, u32 at, u32 n) { // chép một đoạn trong lúc vẫn còn Map
+    pthread_mutex_lock(&shadow_mu);
+    for (Shadow *s = shadows; s; s = s->next) if (s->res == res && s->high) { if (at <= s->size) memcpy(s->high + at, s->low + at, n < s->size - at ? n : s->size - at); break; }
     pthread_mutex_unlock(&shadow_mu);
 }
 static bool block_fmt(u32 f) { return (f >= 70 && f <= 84) || (f >= 94 && f <= 99); }
@@ -48,18 +53,18 @@ static size_t map_size(Cpu *c, u64 res, u32 sub, int slot, u32 row, u32 slice) {
 static bool high_of(u32 v, u64 *at) { *at = v; return v && wow_untoken(v, at) && *at >> 31; }
 void wow_hook_before(Cpu *c, char h, u32 *a) {
     (void)c;
-    if (h == 'm') shadow_put(wow_ptr64(a[1]), a[2]);
-    if (h == 'n') { u64 o = wow_ptr64(a[0]); shadow_put(o, 0); }
+    if (h == 'm') wow_shadow_put(wow_ptr64(a[1]), a[2]);
+    if (h == 'n') { u64 o = wow_ptr64(a[0]); wow_shadow_put(o, 0); }
 }
 void wow_hook_after(Cpu *c, char h, u32 *a, u32 r) {
     u64 at;
     if ((i32)r < 0) return;
-    if (h == 'M' && a[5]) { u32 *o = PTR(u32, a[5]); u64 res = wow_ptr64(a[1]); if (high_of(o[0], &at)) o[0] = shadow_get(res, a[2], a[3], at, map_size(c, res, a[2], 10, o[1], o[2])); }
-    if (h == 'B' && a[3]) { u32 *o = PTR(u32, a[3]); u64 res = wow_ptr64(a[0]); if (high_of(o[0], &at)) o[0] = shadow_get(res, 0, a[1], at, map_size(c, res, 0, 12, 0, 0)); }
+    if (h == 'M' && a[5]) { u32 *o = PTR(u32, a[5]); u64 res = wow_ptr64(a[1]); if (high_of(o[0], &at)) o[0] = wow_shadow_get(res, a[2], a[3], at, map_size(c, res, a[2], 10, o[1], o[2])); }
+    if (h == 'B' && a[3]) { u32 *o = PTR(u32, a[3]); u64 res = wow_ptr64(a[0]); if (high_of(o[0], &at)) o[0] = wow_shadow_get(res, 0, a[1], at, map_size(c, res, 0, 12, 0, 0)); }
     if (h == 'T' && a[4]) { u32 *o = PTR(u32, a[4]); u64 res = wow_ptr64(a[0]); u32 kind = 0; vcall(c, res, 7, 2, (u64[]){ res, (u64)&kind });
-        if (kind == 2) { if (*o && wow_untoken(*o, &at)) { u32 d[8] = { 0 }; vcall(c, res, 12, 2, (u64[]){ res, (u64)d }); *o = shadow_get(res, 0, a[2], at, (size_t)d[0] * 16); } } // 1D không trả độ rộng dòng: 16 byte là cỡ điểm lớn nhất
-        else if (high_of(o[0], &at)) o[0] = shadow_get(res, 0, a[2], at, map_size(c, res, a[1], 12, o[1], kind == 4 ? o[2] : 0)); }
-    if (h == 'S' && a[1]) { u32 *o = PTR(u32, a[1]); u64 s = wow_ptr64(a[0]); u32 d[8] = { 0 }; if (high_of(o[1], &at)) { vcall(c, s, 8, 2, (u64[]){ s, (u64)d }); o[1] = shadow_get(s, 0, a[2] & 1 && !(a[2] & 2) ? MAP_READ : MAP_READWRITE, at, (size_t)o[0] * d[1]); } }
+        if (kind == 2) { if (*o && wow_untoken(*o, &at)) { u32 d[8] = { 0 }; vcall(c, res, 12, 2, (u64[]){ res, (u64)d }); *o = wow_shadow_get(res, 0, a[2], at, (size_t)d[0] * 16); } } // 1D không trả độ rộng dòng: 16 byte là cỡ điểm lớn nhất
+        else if (high_of(o[0], &at)) o[0] = wow_shadow_get(res, 0, a[2], at, map_size(c, res, a[1], 12, o[1], kind == 4 ? o[2] : 0)); }
+    if (h == 'S' && a[1]) { u32 *o = PTR(u32, a[1]); u64 s = wow_ptr64(a[0]); u32 d[8] = { 0 }; if (high_of(o[1], &at)) { vcall(c, s, 8, 2, (u64[]){ s, (u64)d }); o[1] = wow_shadow_get(s, 0, a[2] & 1 && !(a[2] & 2) ? MAP_READ : MAP_READWRITE, at, (size_t)o[0] * d[1]); } }
 }
 // Hàm mà lớp này gọi thay hẳn. false: đi đường chung
 bool wow_hook_instead(Cpu *c, char h, const char *name, int slot, u32 *a, u64 *out) {
@@ -82,7 +87,7 @@ bool wow_hook_instead(Cpu *c, char h, const char *name, int slot, u32 *a, u64 *o
         if (!size) return false;
         u64 q[4] = { o, a[1], nine ? 0 : (u64)&n, nine ? (u64)&n : 0 };
         *out = vcall(c, o, slot, 4, q);
-        if ((i32)*out < 0) return true;
+        if ((i32)*out < 0) { *size = n; return true; }
         u8 *t = calloc(1, n + 16u); u64 v = 0; u32 low;
         if (!t) return false;
         if (n == 8 || data) { q[nine ? 2 : 3] = (u64)t; *out = vcall(c, o, slot, 4, q); memcpy(&v, t, 8); }

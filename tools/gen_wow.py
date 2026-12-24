@@ -12,13 +12,21 @@ PRE = '''#define _WIN32_WINNT 0x0A00
 #define DIRECTDRAW_VERSION 0x0700
 #define DIRECT3D_VERSION 0x0700
 #define DIRECTSOUND_VERSION 0x0900
+#define GL_GLEXT_PROTOTYPES
+#define WGL_WGLEXT_PROTOTYPES
+#define GDIPVER 0x0110
 '''
 inc = lambda t: PRE + ''.join('#include <%s>\n' % h for h in t.split())
-# Ba lượt: Direct3D 8 và 7 dùng lại tên struct của Direct3D 9 với nội dung khác nên phải đọc riêng
+# Mỗi lượt đọc riêng vì các tệp tiêu đề tranh tên nhau: Direct3D 8 và 7 dùng lại tên struct của Direct3D 9 với nội dung khác nên phải đọc riêng
 PASSES = [inc('''winsock2.h ws2tcpip.h windows.h winternl.h psapi.h tlhelp32.h shlobj.h shlwapi.h shellapi.h commctrl.h commdlg.h mmsystem.h ole2.h
 wincrypt.h winhttp.h iphlpapi.h dbghelp.h xinput.h stdio.h stdlib.h string.h math.h time.h io.h process.h locale.h wchar.h conio.h direct.h sys/stat.h sys/timeb.h signal.h setjmp.h float.h
 d3d9.h ddraw.h dsound.h dinput.h dxgi1_6.h d3d11_4.h d3d10_1.h d3d10effect.h d3dcompiler.h mmdeviceapi.h audioclient.h wincodec.h d3dx9.h d3dx9xof.h dxfile.h xaudio2.h xaudio2fx.h strmif.h mfapi.h mfidl.h mfreadwrite.h
-endpointvolume.h audiopolicy.h dmusici.h d3d11shader.h propsys.h wbemcli.h''' + EXTRA), inc('windows.h d3d8.h'), inc('windows.h ddraw.h d3d.h')]
+endpointvolume.h audiopolicy.h dmusici.h d3d11shader.h propsys.h wbemcli.h
+bcrypt.h ncrypt.h setupapi.h cfgmgr32.h wtsapi32.h userenv.h uxtheme.h dwmapi.h imm.h usp10.h powrprof.h avrt.h sddl.h aclapi.h wintrust.h softpub.h mscat.h imagehlp.h lm.h wlanapi.h windns.h vfw.h msacm.h evntprov.h evntrace.h ras.h hidsdi.h hidpi.h
+urlmon.h shellscalingapi.h propvarutil.h wincred.h winspool.h winver.h winusb.h ntsecapi.h mswsock.h ws2spi.h wsnwlink.h icmpapi.h oleacc.h olectl.h oledlg.h richedit.h dwrite.h d2d1.h dcomp.h pdh.h werapi.h restartmanager.h msi.h msiquery.h fci.h compressapi.h
+winnetwk.h winsafer.h authz.h errorrep.h lzexpand.h ddeml.h mscoree.h sspi.h security.h schannel.h dxva2api.h physicalmonitorenumerationapi.h highlevelmonitorconfigurationapi.h lowlevelmonitorconfigurationapi.h clfsw32.h ktmw32.h virtdisk.h qos2.h rtutils.h
+bluetoothapis.h sensapi.h appmodel.h roapi.h winstring.h pathcch.h fenv.h complex.h mbstring.h search.h malloc.h ctype.h wctype.h errno.h fcntl.h share.h sys/utime.h sys/locking.h joystickapi.h timeapi.h mfplay.h mfobjects.h dshow.h dmo.h cryptuiapi.h
+rpcdce.h rpcndr.h stdint.h inttypes.h''' + EXTRA), inc('windows.h d3d8.h'), inc('windows.h ddraw.h d3d.h'), inc('windows.h wininet.h'), inc('windows.h GL/gl.h GL/glext.h GL/glu.h GL/wglext.h'), inc('windows.h objidl.h gdiplus/gdiplus.h gdiplus/gdiplusflat.h gdiplus.h')]
 def clang(t, *a):
     with tempfile.TemporaryDirectory() as d:
         p = os.path.join(d, 'a.c'); open(p, 'w').write(PASSES[PASS])
@@ -204,6 +212,8 @@ def arg(ta, tb):
     if ka[0] == 'rec':
         if ka[1] <= 4: return 'i'
         if ka[1] == 8 and kb[1] == 8: return 'q'
+        l = layout(ka[2])
+        if l is not None and l >= 0: return 'G' + two(l) # struct truyền theo giá trị mà hai bên khác bố cục (VARIANT)
         return 'B' + DIG[ka[1] // 4] if ka[1] == kb[1] else '!'
     return 'i'
 def ret(ta, tb):
@@ -222,6 +232,7 @@ def width(sig):
         c = sig[i]
         if c == '@': break
         if c == 'B': n += 4 * DIG.index(sig[i + 1]); i += 2; continue
+        if c == 'G': n += (layouts[DIG.index(sig[i + 1]) * 62 + DIG.index(sig[i + 2])][1][0] + 3) & ~3; i += 3; continue
         n += WIDTH.get(c, 4); i += 1 + MORE.get(c, 0)
     return n
 
@@ -254,7 +265,7 @@ def hook(i, m): # hàm cần làm thêm việc trước hay sau: xem nt_wow_com.
 std = {}
 for lib in sorted(glob.glob('/usr/i686-w64-mingw32/lib/lib*.a')):
     b = os.path.basename(lib)
-    if re.match(r'lib(d3dx8|mingw|gcc|stdc|supc|ssp|gomp|atomic|quad|win|pthread|uuid|dxguid|dinput|crt|msvcr|ucrt)', b): continue
+    if re.match(r'lib(d3dx8|mingw|gcc|stdc|supc|ssp|gomp|atomic|quad|winpthread|pthread|uuid|dxguid|dinput|crt|msvcr|ucrt)', b): continue
     for l in subprocess.run(['i686-w64-mingw32-nm', lib], capture_output=True, text=True).stdout.split('\n'):
         m = re.search(r' T _(\w+)@(\d+)$', l)
         if m and int(m[2]) % 4 == 0 and int(m[2]) <= 100: std.setdefault(m[1], int(m[2]))
@@ -286,7 +297,7 @@ for PASS, (A, B) in enumerate(SIDES):
         s = ''.join(q)
         sc = 'stdcall' in t
         if n in std:
-            if width(s) != std[n]: s = 'p' * (std[n] // 4)
+            if width(s) != std[n] and std[n]: s = 'p' * (std[n] // 4) # @0 ở một hàm có tham số: thư viện chỉ chuyển tiếp, tin tệp tiêu đề
             sc = True
         sig[n] = ('s' if sc else 'c') + ret(ra, rb) + s + ('v' if va else '')
     i = 0
@@ -309,11 +320,30 @@ for n, k in std.items():
 # Kê tay: mảng handle có số phần tử ở tham số khác (A<k>), vùng đệm WSABUF (W<k>), và hàm mà tiêu đề khai khác bản thật
 HAND = {
     'WaitForMultipleObjects': 'siiA0ii', 'WaitForMultipleObjectsEx': 'siiA0iii', 'MsgWaitForMultipleObjects': 'siiA0iii', 'MsgWaitForMultipleObjectsEx': 'siiA0iii',
+    'CoWaitForMultipleHandles': 'siiiiA2p', 'CoWaitForMultipleObjects': 'siiiiA2p', 'WSAWaitForMultipleEvents': 'siiA0iii', 'ConnectEx': 'siipipipY', 'DisconnectEx': 'siiYii',
     '__getmainargs': 'ciPPPiP'.replace('PPPiP', 'pPPip'), '__wgetmainargs': 'cipPPip', '_initterm': 'cipp', '_initterm_e': 'cipp',
     '_onexit': 'cpp', 'atexit': 'cip', '__dllonexit': 'cppPP', '_control87': 'ciii', '_controlfp': 'ciii',
     'WSASend': 'siiW2ipiYp', 'WSARecv': 'siiW2ippYp', 'WSASendTo': 'siiW2ipipiYp', 'WSARecvFrom': 'siiW2ippppYp',
     'DirectDrawCreateEx': 'sipJ2pp', 'X3DAudioInitialize': 'ciifp', 'X3DAudioCalculate': 'cipppip',
 }
+for k, w in (('f', ''), ('fw', 'w')): # UCRT: cờ 8 byte đứng đầu, locale đứng trước va_list
+    for e in ('', '_s', '_p'): HAND['__stdio_common_v%sprintf%s' % (k, e)] = 'ciqp%spV' % 'mM'[k == 'fw']
+for k, m in (('s', 'm'), ('sw', 'M')):
+    for e in ('', '_s', '_p'): HAND['__stdio_common_v%sprintf%s' % (k, e)] = 'ciqpp%spV' % m
+    HAND['__stdio_common_v%sprintf_s' % {'s': 'sn', 'sw': 'snw'}[k]] = 'ciqppp%spV' % m
+    HAND['__stdio_common_v%sscanf' % k] = 'ciqpp%spV' % m
+    HAND['__stdio_common_v%sscanf' % {'s': 'f', 'sw': 'fw'}[k]] = 'ciqp%spV' % m
+    for e in ('', '_s', '_p'): HAND['__conio_common_vc%sprintf%s' % (k[1:], e)] = 'ciq%spV' % m
+    HAND['__conio_common_vc%sscanf' % k[1:]] = 'ciq%spV' % m
+for n in ('_malloc_base', 'malloc'): HAND[n] = 'cpi'
+for n in ('_calloc_base', '_recalloc_base'): HAND[n] = 'cpii' if 'ca' in n[:3] else 'cpii'
+HAND.update({'_recalloc_base': 'cppii', '_recalloc': 'cppii', '_realloc_base': 'cppi', '_msize_base': 'cip', '_free_base': 'cip', '_aligned_msize': 'cipii', '_aligned_recalloc': 'cppiii', '_aligned_offset_recalloc': 'cppiiii',
+    '_scalbf': 'cffi', '_hypotf': 'cfff', '_dclass': 'cid', '_fdclass': 'cif', '_dtest': 'cip', '_fdtest': 'cip', '_dsign': 'cid', '_fdsign': 'cif', '_dpcomp': 'cidd', '_fdpcomp': 'ciff', 'DbgPrint': 'cimv', 'DbgPrintEx': 'ciiimv',
+    '_set_controlfp': 'cvii'.replace('v', 'i'), '_wtoll': 'cqp', '_strtoll_l': 'cqppip', '_strtoull_l': 'cqppip', '_wcstoll_l': 'cqppip', '_wcstoull_l': 'cqppip', '_atoll_l': 'cqpp', '_wtoll_l': 'cqpp',
+    'ProcessPrng': 'sipi', 'XAudio2CreateWithVersionInfo': 'sIXAiii'})
+al, ct = two(iface_id['ID3DXAllocateHierarchyVtbl']), two(iface_id['ID3DXAnimationControllerVtbl']) # D3DXFRAME do chương trình cấp: engine đọc theo bố cục 32 bit, đừng đổi
+HAND.update({'D3DXFrameFind': 'sppp', 'D3DXFrameAppendChild': 'sipp', 'D3DXFrameNumNamedMatrices': 'sip', 'D3DXFrameDestroy': 'sipU' + al, 'D3DXFrameRegisterNamedMatrices': 'sipU' + ct})
+HAND['XAudio2CreateWithVersionInfo'] = 'siI%siii' % two(iface_id['IXAudio2Vtbl'])
 sig.update(HAND)
 PASS = 0; A, B = SIDES[0]
 def iid2(n): return two(iface_id[n + 'Vtbl'])
@@ -326,7 +356,7 @@ NAMED = {'CREATESTRUCT': 'struct tagCREATESTRUCTA', 'NCCALC': 'struct tagNCCALCS
          'DELETEITEM': 'struct tagDELETEITEMSTRUCT', 'COMPAREITEM': 'struct tagCOMPAREITEMSTRUCT', 'NMHDR': 'struct tagNMHDR', 'COPYDATA': 'struct tagCOPYDATASTRUCT', 'HELPINFO': 'struct tagHELPINFO',
          'LCONV': 'struct lconv', 'MDICREATE': 'struct tagMDICREATESTRUCTA', 'MINMAX': 'struct tagMINMAXINFO', 'STYLE': 'struct tagSTYLESTRUCT', 'RECT': 'struct tagRECT', 'NMLISTVIEW': 'struct tagNMLISTVIEW', 'WNDCLASSEX': 'struct tagWNDCLASSEXA',
          'LVITEM': 'struct tagLVITEMA', 'LVCOLUMN': 'struct tagLVCOLUMNA', 'LVFIND': 'struct tagLVFINDINFOA', 'TVINSERT': 'struct tagTVINSERTSTRUCTA', 'TVITEM': 'struct tagTVITEMA', 'TCITEM': 'struct tagTCITEMA', 'HDITEM': 'struct _HD_ITEMA',
-         'NMLVDISP': 'struct tagLVDISPINFO', 'NMTREEVIEW': 'struct tagNMTREEVIEWA', 'NMTVDISP': 'struct tagTVDISPINFOA', 'NMCUSTOMDRAW': 'struct tagNMCUSTOMDRAWINFO', 'TBBUTTON': 'struct _TBBUTTON', 'TOOLINFO': 'struct tagTOOLINFOA'}
+         'NMLVDISP': 'struct tagLVDISPINFO', 'NMTREEVIEW': 'struct tagNMTREEVIEWA', 'NMTVDISP': 'struct tagTVDISPINFOA', 'NMCUSTOMDRAW': 'struct tagNMCUSTOMDRAWINFO', 'TBBUTTON': 'struct _TBBUTTON', 'OTMA': 'struct _OUTLINETEXTMETRICA', 'OTMW': 'struct _OUTLINETEXTMETRICW', 'TOOLINFO': 'struct tagTOOLINFOA'}
 for k, v in NAMED.items():
     if v not in A.rec: sys.stderr.write('không thấy %s\n' % v)
 NAMED = {k: layout(v) if v in A.rec else None for k, v in NAMED.items()}
@@ -336,6 +366,14 @@ def hook_cb(t): # SetWindowsHookEx: kiểu struct của lParam tùy loại móc
     return cb_id[s]
 HOOKS = {-1: 'tagMSG', 0: 'tagEVENTMSG', 3: 'tagMSG', 4: 'tagCWPSTRUCT', 6: 'tagMSG', 7: 'tagMOUSEHOOKSTRUCT', 12: 'tagCWPRETSTRUCT', 13: 'tagKBDLLHOOKSTRUCT', 14: 'tagMSLLHOOKSTRUCT'}
 HOOKS = {k + 1: hook_cb(v) for k, v in HOOKS.items()}
+def UU(n): return 'U' + iid2(n)
+def II(n): return 'I' + iid2(n)
+MF = { # hàm Media Foundation mà tiêu đề của mingw không khai. Kiểu có hai chữ số là giao diện COM: U là đưa vào, I là nhận ra
+    'MFCreateMFByteStreamOnStream': [UU('IStream'), II('IMFByteStream')], 'MFCreateMFByteStreamOnStreamEx': [UU('IStream'), II('IMFByteStream')], 'MFCreateMFByteStreamWrapper': [UU('IMFByteStream'), II('IMFByteStream')],
+    'MFCreateStreamOnMFByteStream': [UU('IMFByteStream'), II('IStream')], 'MFCreateCollection': [II('IMFCollection')], 'MFCreateMediaEventResult': ['p', 'p'],
+    'MFCopyPropertyStore': None }
+for n, v in MF.items():
+    if v: sig[n] = 'si' + ''.join(v)
 names = sorted(sig)
 if len(layouts) > 62 * 62 or len(IFACE) > 62 * 62: sys.exit('quá nhiều struct hay giao diện cho hai chữ số')
 w = sys.stdout.write

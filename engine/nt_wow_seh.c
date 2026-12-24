@@ -104,7 +104,7 @@ bool wow_r_RtlCaptureContext(Cpu *c, u32 *a, u64 *out) { Ctx32 *o = PTR(Ctx32, a
 
 #define S(n) bool wow_s_##n(__attribute__((unused)) Cpu *c, __attribute__((unused)) u32 *a, __attribute__((unused)) u64 *out)
 #define X(n) S(n);
-X(RaiseException) X(SetFilter) X(CallFilter) X(RtlUnwind) X(AddVeh) X(RemoveVeh) X(setjmp) X(longjmp) X(handler3)
+X(RaiseException) X(SetFilter) X(CallFilter) X(RtlUnwind) X(AddVeh) X(RemoveVeh) X(setjmp) X(longjmp) X(handler3) X(handler4)
 #undef X
 #define RET(v) do { *out = (u64)(v); return true; } while (0)
 
@@ -167,9 +167,9 @@ S(longjmp) {
 }
 // __try/__except của VC++ 6: khung {trước, bộ xử lý, bảng phạm vi, mức, ebp}; mỗi dòng của bảng là {mức ngoài, bộ lọc, khối xử lý}
 static u32 with_ebp(Cpu *c, u32 fn, u32 ebp) { u64 old = c->r[RBP]; c->r[RBP] = ebp; u32 r = call(c, fn, 0, NULL); c->r[RBP] = old; return r; }
-S(handler3) {
+static bool scoped(Cpu *c, u32 *a, u64 *out, u32 table) {
     Rec32 *r = PTR(Rec32, a[0]); u32 f = a[1], *fr = PTR(u32, f), ebp = f + 16;
-    #define ROW(k) (PTR(u32, fr[2]) + 3 * (k))
+    #define ROW(k) (PTR(u32, table) + 3 * (k))
     if (r->flags & (UNWINDING | EXIT_UNWIND)) {
         while ((i32)fr[3] >= 0) { u32 *w = ROW(fr[3]); fr[3] = w[0]; if (!w[1]) with_ebp(c, w[2], ebp); }
         RET(1);
@@ -197,3 +197,6 @@ S(handler3) {
     RET(1);
     #undef ROW
 }
+S(handler3) { return scoped(c, a, out, PTR(u32, a[1])[2]); }
+// VC++ 8 trở đi: con trỏ bảng bị XOR với cookie, và bảng có 16 byte đầu nói chỗ để cookie. (cookie *, hàm kiểm, bản ghi, khung, ngữ cảnh, disp)
+S(handler4) { return scoped(c, a + 2, out, (PTR(u32, a[3])[2] ^ *PTR(u32, a[0])) + 16); }

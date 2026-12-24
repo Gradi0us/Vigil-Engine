@@ -32,7 +32,7 @@ void *wow_mmap(size_t n, int prot, int flags, int fd, off_t off) {
 // Heap nhỏ theo cỡ: mỗi khối có 16 byte đầu. Từ 128 KB trở lên thì xin thẳng hệ điều hành.
 typedef struct Head { u64 magic; u32 cls, size; } Head;
 typedef struct Free { Head h; struct Free *next; } Free;
-enum { CLASSES = 64, BIG = 1 << 17 };
+enum { CLASSES = 68, BIG = 1 << 17 }; // class_of trả tới 64
 #define LIVE 0x57304c4f57ull
 #define DEAD 0x44304c4f57ull
 static Free *lists[CLASSES];
