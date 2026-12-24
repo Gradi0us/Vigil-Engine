@@ -19,6 +19,11 @@
     X(MEM_HEAP,    "mem.heap",     1, 0, "HeapAlloc có ngăn riêng cho từng luồng, không giành khóa") \
     X(MEM_HUGE,    "mem.tranglon", 0, 0, "xin trang lớn cho vùng mã dịch và heap lớn") \
     X(MEM_DIRECT,  "mem.thang",    1, 0, "GPU đọc thẳng vùng CPU vừa ghi, bỏ một lần chép khi máy dùng chung bộ nhớ") \
+    X(MEM_COLD,    "mem.nguoi",    0, 1, "đẩy phần nguội của chương trình ra swap trước, giữ phần nóng trong RAM") \
+    X(MEM_BACK,    "mem.tra",      1, 1, "trả ngay cho máy vùng chương trình đã bỏ: heap trống, ngăn xếp dưới đỉnh, khối tạm") \
+    X(MEM_SINGLE,  "mem.motban",   1, 0, "ảnh và buffer đồ hoạ chỉ giữ một bản, không giữ thêm bản của CPU") \
+    X(MEM_FILE,    "mem.tep",      0, 0, "đọc tệp lớn bằng ánh xạ, trang sạch bỏ được mà khỏi tốn swap") \
+    X(MEM_TRIM,    "mem.apluc",    1, 1, "máy sắp thiếu RAM thì dọn cache của engine theo thứ tự rẻ trước") \
     X(IO_DIR,      "io.thumuc",    1, 0, "nhớ danh sách thư mục, khỏi dò hoa thường mỗi lần mở tệp") \
     X(IO_AHEAD,    "io.doctruoc",  0, 1, "đọc trước tệp khi thấy đọc tuần tự") \
     X(GPU_MERGE,   "gpu.gop",      1, 1, "gộp các lượt vẽ cùng đích") \
