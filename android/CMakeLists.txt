@@ -1,7 +1,7 @@
 # Dịch Vigil Engine cho Android. Gọi bằng Android Studio, hoặc bằng cmake của NDK (xem README.md).
 #   libvigilengine.so   nạp vào tiến trình :engine của app
 #   libvigilrun.so      bản chạy dòng lệnh, đuôi .so chỉ để bộ cài giải nén nó cùng thư viện. adb shell cũng dùng bản này
-#   vigil-probe         dò khả năng của máy
+#   vigil-probe         dò khả năng của máy; trong APK tên là libvigilprobe.so
 cmake_minimum_required(VERSION 3.22.1)
 project(vigilengine C)
 
@@ -17,10 +17,44 @@ endif()
 
 set(ENGINE ${CMAKE_CURRENT_SOURCE_DIR}/../engine)
 set(CORE ${CMAKE_CURRENT_SOURCE_DIR}/../core)
-file(GLOB SOURCES CONFIGURE_DEPENDS ${ENGINE}/*.c)
 
-add_library(engine OBJECT ${SOURCES} ${CORE}/nhip.c screen_android.c bionic.c)
+# Danh sách tệp lấy thẳng từ engine/Makefile, để hai nơi không bao giờ lệch nhau (vài tệp .c chỉ là phần được #include của tệp khác)
+file(READ ${ENGINE}/Makefile MK)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${ENGINE}/Makefile)
+string(REPLACE "\\\r\n" " " MK "${MK}")
+string(REPLACE "\\\n" " " MK "${MK}")
+if(NOT MK MATCHES "\nSRC[ \t]*=([^\n]*)")
+    message(FATAL_ERROR "Không đọc được dòng SRC trong engine/Makefile")
+endif()
+set(SRC_LINE "${CMAKE_MATCH_1}")
+string(REGEX MATCHALL "\\$\\(wildcard [^)]*\\)" WILD "${SRC_LINE}")
+string(REGEX REPLACE "\\$\\(basename .*" "" PLAIN "${SRC_LINE}")
+set(SOURCES)
+separate_arguments(PLAIN UNIX_COMMAND "${PLAIN}")
+foreach(n ${PLAIN})
+    list(APPEND SOURCES ${ENGINE}/${n}.c)
+endforeach()
+foreach(w ${WILD})
+    string(REGEX REPLACE "\\$\\(wildcard (.*)\\)" "\\1" w "${w}")
+    separate_arguments(w UNIX_COMMAND "${w}")
+    foreach(p ${w})
+        file(GLOB found CONFIGURE_DEPENDS ${ENGINE}/${p})
+        list(APPEND SOURCES ${found})
+    endforeach()
+endforeach()
+list(REMOVE_DUPLICATES SOURCES)
+list(LENGTH SOURCES COUNT)
+if(COUNT LESS 30)
+    message(FATAL_ERROR "Chỉ thấy ${COUNT} tệp trong engine/Makefile: dòng SRC đã đổi cách viết")
+endif()
+message(STATUS "Vigil Engine: ${COUNT} tệp C")
+
+add_library(engine OBJECT ${SOURCES} ${CORE}/nhip.c screen_android.c bionic.c hieu_nang.c chuyen_man.c)
 set_source_files_properties(${ENGINE}/main.c PROPERTIES COMPILE_DEFINITIONS "main=vigil_main")
+set_source_files_properties(screen_android.c bionic.c hieu_nang.c chuyen_man.c vigil_android.c PROPERTIES COMPILE_DEFINITIONS VG_PLAIN_MALLOC) # bộ nhớ của app không bao giờ nằm trong vùng 32 bit của chương trình
+set_source_files_properties(${ENGINE}/nt_crt.c PROPERTIES COMPILE_OPTIONS "-include;${CMAKE_CURRENT_SOURCE_DIR}/bionic.h")
+# Đầu tệp chuẩn của Khronos đi kèm: NDK không có spirv.h, và bản vulkan_core.h trong NDK có thể cũ hơn bản engine dùng
+target_include_directories(engine SYSTEM BEFORE PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/khronos)
 target_include_directories(engine PUBLIC ${ENGINE} ${CORE} ${CMAKE_CURRENT_SOURCE_DIR})
 set_target_properties(engine PROPERTIES POSITION_INDEPENDENT_CODE ON)
 # -ffp-contract=off: gộp nhân với cộng thành một lệnh thì kết quả số thực khác x86.
@@ -29,20 +63,22 @@ target_compile_options(engine PUBLIC -std=gnu11 -O2 -g -Wall -Wextra -ffp-contra
 
 # Trang 16 KB: Google Play đòi cho app nhắm Android 15, và máy dùng nhân 16 KB không nạp được tệp căn 4 KB
 set(LINK -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384 -Wl,-z,relro,-z,now -Wl,--no-undefined -Wl,--gc-sections -Wl,--build-id=sha1)
+set(WRAP -Wl,--wrap=syscall -Wl,--wrap=_exit -Wl,--wrap=fork -Wl,--wrap=frame_present) # hieu_nang.c đếm khung, bionic.c thay memfd_create trên máy chặn nó, chuyen_man.c giữ app lại khi game con còn chạy
 
 add_library(vigilengine SHARED vigil_android.c)
 target_link_libraries(vigilengine PRIVATE engine android log m dl)
-target_link_options(vigilengine PRIVATE ${LINK} -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/vigil.map)
+target_link_options(vigilengine PRIVATE ${LINK} ${WRAP} -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/vigil.map)
 set_target_properties(vigilengine PROPERTIES LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/vigil.map)
 
 add_executable(vigilrun run_main.c)
 target_link_libraries(vigilrun PRIVATE engine android m dl)
-target_link_options(vigilrun PRIVATE ${LINK} -pie)
+target_link_options(vigilrun PRIVATE ${LINK} ${WRAP} -pie)
 set_target_properties(vigilrun PROPERTIES OUTPUT_NAME vigilrun PREFIX lib SUFFIX .so)
 
 add_executable(vigil-probe probe.c)
 target_link_options(vigil-probe PRIVATE ${LINK} -pie)
 
-if(CMAKE_LIBRARY_OUTPUT_DIRECTORY) # Android Studio chỉ đóng gói những gì nằm ở đây
+if(CMAKE_LIBRARY_OUTPUT_DIRECTORY) # Android Studio chỉ đóng gói lib*.so nằm ở đây
     set_target_properties(vigilrun PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_LIBRARY_OUTPUT_DIRECTORY})
+    set_target_properties(vigil-probe PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_LIBRARY_OUTPUT_DIRECTORY} OUTPUT_NAME vigilprobe PREFIX lib SUFFIX .so)
 endif()

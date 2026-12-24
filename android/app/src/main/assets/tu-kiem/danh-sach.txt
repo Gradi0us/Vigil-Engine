@@ -1,0 +1,31 @@
+# tạo bởi android/gom_exe.sh
+hello|ma|60||mở và đóng một chương trình nhỏ nhất
+cpu|mau|300||lệnh số nguyên, SSE, số thực
+toan|mau|300||hàm toán của thư viện C
+crt|mau|120||thư viện C
+threads|ma|180||luồng, khoá, đồng hồ
+seh|ma|120||bẫy lỗi kiểu Windows
+files|ma|120||tệp, thư mục, ánh xạ tệp
+sys|ma|120||bộ nhớ, đăng ký, thông tin máy
+proc|ma|180||mở chương trình con
+com|ma|120||COM và chuỗi
+sec|ma|180||mã hoá, chứng chỉ
+net|ma|180||mạng trong máy
+gui|ma|120||cửa sổ và thông điệp
+chu|ma|120||phông chữ
+dialog|ma|120||hộp thoại
+snd|ma|120||âm thanh
+msvc|ma|60||chương trình dựng kiểu Visual C++
+khoi|ma|180|40|hình khối vẽ bằng CPU
+vkinfo|ma|60||driver Vulkan của máy
+hlsl|ma|180||dịch shader HLSL
+dxgi|ma|120||lớp màn hình của Direct3D
+d9|ma|240||Direct3D 9
+d10|ma|240||Direct3D 10
+d11|ma|240||Direct3D 11
+d12|ma|240||Direct3D 12
+vkcube|ma|120|60|khối quay bằng Vulkan
+d3d9cube|ma|120|60|khối quay bằng Direct3D 9
+d3d11cube|ma|120|60|khối quay bằng Direct3D 11
+d3d11luong|ma|120|20|Direct3D 11 nhiều luồng
+d3d12cube|ma|120|60|khối quay bằng Direct3D 12

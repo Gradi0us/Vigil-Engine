@@ -1,0 +1,23 @@
+package com.vigil.engine
+
+import android.app.Application
+import android.content.Context
+import android.system.ErrnoException
+import android.system.Os
+import android.util.Log
+import java.io.File
+
+class App : Application() {
+    override fun attachBaseContext(base: Context) {
+        super.attachBaseContext(base)
+        if (!getProcessName().endsWith(":engine")) return
+        // Vài phần của engine đọc biến môi trường ngay lúc nạp thư viện, nên đặt biến trước rồi mới nạp
+        try {
+            Store.envFile(this).takeIf { it.isFile }?.readLines()?.forEach { row ->
+                val at = row.indexOf('=')
+                if (at > 0) Os.setenv(row.substring(0, at), row.substring(at + 1), true)
+            }
+        } catch (e: ErrnoException) { Log.w("vigil", "không đặt được biến môi trường", e) }
+        Engine.load()
+    }
+}

@@ -1,25 +1,41 @@
 # Vigil Engine trên Android
 
-Trạng thái: **chưa dịch bằng NDK và chưa chạy trên điện thoại nào.** Máy viết mã này không có NDK. Đã làm được tới đây:
+Hướng dẫn cho người dùng: [docs/CHAY-TREN-DIEN-THOAI.md](../docs/CHAY-TREN-DIEN-THOAI.md). Tệp này nói phần bên trong.
 
-- Cả engine cùng các tệp C ở đây dịch và liên kết được bằng đúng `CMakeLists.txt` này với gcc và clang (đích ARM64 Linux), dùng header Android giả.
-- Bản đó chạy bộ thử qua qemu, trình hình vào mặt vẽ giả, thay mặt vẽ 60 lần giữa chừng, phát tiếng qua AAudio giả có lần đứt thiết bị.
-- Mã Java mới được soát kiểu với lớp giả, chưa dựng thành APK.
+Trạng thái: **chưa dựng bằng NDK, chưa có APK, chưa chạy trên điện thoại nào.** Máy viết mã này không có NDK và SDK. Đã làm được tới đây:
+
+- Engine cùng phần C ở đây dịch và liên kết được bằng đúng `CMakeLists.txt` này với gcc ARM64 và đầu tệp Android giả, rồi chạy qua qemu với mặt vẽ giả: đếm khung, gợi ý hiệu năng, thay mặt vẽ, game do chương trình khác mở.
+- Dưới một bộ lọc lời gọi nhân kiểu Android (bản x64): không có phần xử lý SIGSYS thì chết ngay, có thì `sys.exe` và `proc.exe` đạt hết.
+- Mã Kotlin dịch được bằng Kotlin 2.0.21 với lớp Android giả viết tay. `soat_jni.py`: tên và kiểu hàm hai bên khớp.
+- `soat_bionic.py`: không có hàm thư viện C nào thiếu trên API 29, theo bảng viết tay từ tài liệu bionic, không phải theo NDK.
 
 ## Trong thư mục này
 
 | Tệp | Việc |
 |---|---|
-| `CMakeLists.txt` | Ra `libvigilengine.so` (cho app), `libvigilrun.so` (bản dòng lệnh), `vigil-probe` (dò máy). Căn trang 16 KB |
-| `vigil_android.h` | Cổng nối bằng C, không dính JNI. Muốn gắn vào Vigil PC thì dùng đúng các hàm này |
-| `vigil_android.c` | Khởi động engine, nhật ký, và lớp JNI mỏng |
+| `CMakeLists.txt` | Ra `libvigilengine.so` (cho app), `libvigilrun.so` (bản chạy như chương trình), `vigil-probe` (dò máy). Danh sách tệp C lấy thẳng từ `engine/Makefile`. Căn trang 16 KB |
+| `vigil_android.h`, `vigil_android.c` | Cổng nối bằng C; khởi động engine, nhật ký, lớp JNI mỏng |
 | `screen_android.c` | Màn hình thật (`ANativeWindow`), hàng đợi chạm, phím, chuột, tay cầm |
-| `bionic.c` | Việc phải làm trước tiên trên Android: tắt thẻ con trỏ của `malloc`, chọn màn hình |
-| `app/` | App thử nhỏ: liệt kê EXE, chạy bộ thử, mở cửa sổ |
+| `chuyen_man.c` | Đưa hình của tiến trình con (game do trình khởi động mở) lên mặt vẽ của app |
+| `hieu_nang.c` | Sổ nhịp khung, và gợi ý hiệu năng ADPF |
+| `bionic.c` | Tắt thẻ con trỏ của `malloc`; lời gọi nhân bị Android chặn thành lỗi ENOSYS; thay `memfd_create` khi máy chặn nó |
+| `khronos/` | Đầu tệp chuẩn SPIR-V và Vulkan 1.3.275 của Khronos (giấy phép ghi trong từng tệp). NDK không có `spirv.h` |
+| `app/` | App Kotlin, chỉ dùng thư viện có sẵn của Android |
+| `gom_exe.sh` | Gom EXE thử vào `app/src/main/assets/tu-kiem`. Chạy lại mỗi khi EXE thử đổi |
+| `soat_jni.py`, `soat_bionic.py` | Soát tên hàm JNI, soát hàm thư viện C. Chạy trước khi đẩy mã |
 | `adb.sh`, `chay-thu.sh` | Chạy bộ thử qua `adb shell`, không cần app |
 
-Phiên bản, theo app Vigil PC: `compileSdk 35`, AGP 8.4.2, Gradle 8.14.5, CMake 3.22.1, NDK 27.1 (`27.1.12297006`), chỉ `arm64-v8a`.
-Khác một chỗ: `minSdk 29` thay vì 26. Dưới Android 10, mỗi biến `__thread` là một lời gọi hàm có thể cấp bộ nhớ, mà engine đọc nó trong signal handler. App chính vẫn giữ 26, chỉ ẩn engine mới trên máy cũ.
+Phiên bản: `compileSdk 35`, `targetSdk 34`, `minSdk 29`, AGP 8.4.2, Kotlin 2.0.21, Gradle 8.14.3, CMake 3.22.1, NDK 27.1.12297006, chỉ `arm64-v8a`.
+
+## App chạy thế nào
+
+- **Hai cách chạy.** Chơi: nạp `libvigilengine.so` trong tiến trình `:engine`, vì cần mặt vẽ. Phép thử, phép đo và `CreateProcess`: chạy `libvigilrun.so` như một chương trình, không có máy ảo Java. Từ Android 10 chỉ được chạy tệp nằm trong `nativeLibraryDir`, nên cần `useLegacyPackaging = true` để bộ cài giải nén nó ra.
+- **Mã dịch.** App được phép có vùng vừa ghi vừa chạy (máy ảo Java cũng cần). Máy nào cấm thì `jit.c` lùi về một memfd ánh xạ hai lần; không có memfd thì một tệp đã xoá tên trong thư mục app.
+- **Biến môi trường.** Trang chính ghi `run.env`; tiến trình `:engine` đặt chúng trong `App.attachBaseContext` rồi mới nạp thư viện, vì vài phần của engine đọc biến ngay lúc nạp. Cũng lúc đó thư viện giữ chỗ các địa chỉ cố định của Windows trước khi máy ảo Java lấy mất.
+- **Tín hiệu.** Trong app, `sigaction` đi qua libsigchain: ART xem lỗi trước, lỗi không phải của mã Java mới tới engine.
+- **Không bị giết.** `KeepService` là foreground service kiểu `specialUse` trong cùng tiến trình.
+- **Hiệu năng.** Mỗi giây chọn tối đa 6 luồng nặng nhất đưa vào phiên ADPF (Android 13 trở lên), mỗi khung báo thời gian làm việc. Khai chế độ hiệu năng cao của Game Mode, không cho máy tự hạ độ phân giải. Chọn tần số quét cao nhất.
+- **Tiến trình con.** Con nhận một vùng nhớ chung qua fd thừa kế và ghi khung vào đó. Trình khởi động thoát trước thì app ở lại tới khi game xong. Game dùng thẳng Vulkan trong tiến trình con thì chưa lên hình.
 
 ## Cách 1: chạy bộ thử qua adb (làm cái này trước)
 
@@ -65,38 +81,9 @@ $NDK/toolchains/llvm/prebuilt/*/bin/llvm-nm -D --defined-only android/out/libvig
 
 Đạt ở đây chưa phải là đạt trong app: `adb shell` có quyền khác, không có máy ảo Java, và khác bộ lọc lời gọi hệ thống.
 
-## Cách 2: app thử
-
-Android Studio: File > Open, chọn thư mục `android/`, để nó tải SDK 35 và NDK 27.1, rồi bấm Run.
-
-Dòng lệnh: thư mục này không kèm Gradle wrapper. Chép `gradlew`, `gradlew.bat`, `gradle/` từ kho Vigil PC sang (cùng Gradle 8.14.5), rồi:
-```
-cd android
-echo "sdk.dir=$HOME/Android/Sdk" > local.properties
-./gradlew :app:assembleDebug
-adb install -r app/build/outputs/apk/debug/app-debug.apk
-```
-Thử đúng mức quyền của Vigil PC thì thêm `-PvigilTarget=28`.
-
-Chép EXE vào app rồi mở "Vigil Thử" (mở app một lần trước để nó tạo thư mục):
-```
-adb push engine/build/guest/. /sdcard/Android/data/com.vigil.thu/files/exe/
-```
-- **Chạy bộ thử**: chạy từng EXE tự kiểm trong tiến trình sạch, kết quả ở `files/ketqua/bo-thu.txt`.
-- **Chạm** một EXE: mở có cửa sổ, trong tiến trình `:engine`. Một ngón là chuột trái, thêm ngón thứ hai là chuột phải. Nút Back có bàn phím và đóng chương trình.
-- **Giữ** một EXE: chạy như dòng lệnh, xem chữ in ra.
-
-Lấy kết quả và nhật ký:
-```
-adb pull /sdcard/Android/data/com.vigil.thu/files/ketqua
-adb logcat -s vigil
-```
-
-Nếu bộ thử báo không có `libvigilrun.so`: bản AGP đó không đóng gói tệp chạy. Chép nó vào `app/src/main/jniLibs/arm64-v8a/` rồi dựng lại (chưa kiểm AGP 8.4.2 làm thế nào).
-
 ## Lựa chọn hữu ích
 
-Ô chữ trên cùng của app, hoặc biến môi trường khi dùng adb:
+Ô "Lựa chọn thêm" của app, hoặc biến môi trường khi dùng adb:
 
 | Lựa chọn | Việc |
 |---|---|
@@ -114,14 +101,12 @@ Nếu bộ thử báo không có `libvigilrun.so`: bản AGP đó không đóng 
 
 | Chỗ | Vấn đề trên Android | Cách sửa |
 |---|---|---|
-| `nt_crt_ext.h`: `CMPLX`, `CMPLXF` | Có thể không có, làm hỏng bản dịch. Clang với glibc cũng thiếu | Thêm `#ifndef CMPLX`, `#define CMPLX(a, b) ((double _Complex){ a, b })`, và bản `CMPLXF` tương tự |
-| `Makefile`: thiếu `-ffp-contract=off` | gcc và clang gộp nhân với cộng trên ARM64, kết quả số thực có thể khác x86 | Thêm vào `FLAGS`. CMake ở đây đã có |
-| `jit.c`, `nt_core.c`: `SYS_memfd_create`; `FlushProcessWriteBuffers`: `SYS_membarrier` | Bộ lọc của Android có thể trả SIGSYS và giết tiến trình thay vì trả lỗi | Xem `do-may.txt` trước. Bị chặn thì cài handler SIGSYS trả `-ENOSYS` (AND-08); `membarrier` thay bằng dừng luồng qua `poll` |
+| `FlushProcessWriteBuffers`: `SYS_membarrier` | `bionic.c` đã đổi SIGSYS thành ENOSYS, nhưng khi bị chặn thì hàm này chỉ còn rào của một luồng | Dừng từng luồng một nhịp qua `poll` |
+| `CreateHardLink` | Android cấm app tạo liên kết cứng, trả EACCES | Trả lỗi 1 (ERROR_INVALID_FUNCTION) như ổ FAT để chương trình tự chép |
 | `nt_core.c` `/proc/stat` | App không đọc được, `GetSystemTimes` ra 0 | Tính ước từ `CLOCK_BOOTTIME` và `CLOCK_PROCESS_CPUTIME_ID` |
 | `nt_net.c` `/etc/resolv.conf` | Không có tệp này, danh sách DNS rỗng | App hỏi `ConnectivityManager`, đưa xuống bằng biến môi trường, `nt_net.c` đọc biến đó trước |
 | `nt_net.c` `/proc/net/route` | Từ Android 10 app không đọc được | Lấy cổng mặc định cùng đường với DNS |
 | `nt_core.c` ổ C: mặc định, `nt_crt_stdio.c` `tmpfile`, `nt_proc.c` thư mục chạy | Không có `/tmp`, có thể không có `HOME` | Luôn đặt `--root`, `HOME`, `TMPDIR`. App và hai script ở đây đã đặt |
-| `nt_shared.c` luồng giờ | Ngăn xếp 64 KB, không xem kết quả `pthread_create` | Nâng lên 128 KB, hỏng thì tự cập nhật ngay khi bị đọc |
 | `nt_seh.c` `on_signal` gọi `_exit(3)` khi lỗi không thuộc engine | Trong app, lỗi của Java hay driver sẽ mất dấu vết | Giữ handler cũ của `sigaction` và gọi lại nó (AND-09) |
 | `nt_proc.c` `/proc/self/exe` | Trong app, đó là `app_process` | Đã có `VIGIL_CHILD`, app đặt sẵn |
 | `jit.c` `getauxval(AT_HWCAP)` | Máy có nhân to và nhân nhỏ khác tính năng thì có thể gặp SIGILL | `vigil-probe` thử LSE và CRC trên từng nhân. Có nhân thiếu thì tắt cho cả máy |
@@ -134,4 +119,4 @@ Trang 16 KB: chạy bản liên kết tĩnh bằng `qemu-aarch64 -p 16384` thấ
 - Đóng băng luồng Windows khi app ra nền (AND-13). Hiện chỉ im tiếng, chương trình vẫn chạy.
 - Ghép cửa sổ Vulkan với cửa sổ khác (GUI-03). Vulkan lấy cả mặt vẽ.
 - Nhịp theo vsync thật (`AChoreographer`), vùng bẩn khi chép khung.
-- Xin tiêu điểm tiếng khi có cuộc gọi, micro, nút ảo trên màn hình.
+- Xin tiêu điểm tiếng khi có cuộc gọi, micro, chỉnh vị trí nút ảo.

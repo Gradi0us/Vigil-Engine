@@ -1,0 +1,73 @@
+[42] [   42] [42   ] [00042] [+42] [ 42]
+[3000000000] [beef] [BEEF] [0xff] [10] [010]
+[-5] [-9000000000000000000] [18446744073709551615] [123456789abcdef]
+[005] [     005] [005     |] []
+[abc] [       abc] [abc       ] [ab] [z] [%]
+[     7] [7     ] [3.14]
+[1.500000] [1000000000000000] [-0.1] [     2.718] [2.718     ] [+1.00]
+[0.0001] [100000] [1.25] [123456] [2.00000]
+[0.1] [0.1] [0.5]
+[2.67] [0.3] [2]
+9 7-bảy-7
+-0 -0.3 -0.14 0.000 0.1429 0.28571 0.428571 
+-496 -391 -306 -162 -10 70 173 260 360 443 | 511
+tìm thấy -203, không thấy đúng
+bưởi cam chanh mít táo xoài ổi 
+longjmp khỏi qsort: 77 sau 10 lần gọi
+1 2 3 4 5
+setjmp trả 1, lần 2, giữ 2.50
+1 2 3 4 5 
+<một><hai><ba><bốn>
+4 3 6
+=b=c =c trong bọc
+o world
+abcgh 1 0
+1 1
+aabcgh
+-42 0 250.000
+127 g -511 1295
+-9223372036854775808 18446744073709551615
+-0.1500 rest
+cccccccccsssssccccccccccccccccccspppppppppppppppddddddddddpppppppaaaaaaaaaaaaaaaaaaaaaaaaaappppppaaaaaaaaaaaaaaaaaaaaaaaaaappppc
+Qq 1 0
+-3 -1 -2333333333333 -1 5
+8 1 1
+123 4.75
+5 plain
+5 0
+65 1
+wide to|   xy|
+8: 12 -7 1f từ xyz 350.0 1.25 123456789012 43
+2: key|value |
+-1 0
+1 100
+0:dòng 0 1:dòng 1 2:dòng 2 3:dòng 3 4:dòng 4 5:cuối 6:! | eof 1 lỗi 0
+dD ftell và fseek: đúng
+55 ký tự, cuối 10
+ghi 5000
+đọc 2: 1 1, vị trí 10003
+sửa 99
+dài 20000
+đọc hết 20000 giống 1, đọc nữa 0 eof 0
+3 10 20.5 ba 1 -7 -1
+đổi tên 0, xóa 0, xóa nữa -1
+mở tệp không có: 0 errno 1
+tmpfile tạm
+2023-11-14 22:13:20 thứ 2 ngày 317
+2023/11/14 22:13:20 Tue Tuesday Nov November 318 PM 10 23 46 46 2 %
+Tue Nov 14 22:13:20 2023
+mktime 1
+difftime 90.0
+0.841471 0.540302 1.557408 2.356194
+4.481689 2.302585 3.000000 1.414214
+-2.0 -1.0 1.5 5.000
+0.6250 5 12.0 -0.25 -3.0
+1.4142 0.4794 1024.0000
+1.1752 1.5431 0.7616
+1 1
+012345678 0 1
+11 1 hai 3.0 4
+tín hiệu TERM
+sai: 0
+atexit 2
+atexit 1

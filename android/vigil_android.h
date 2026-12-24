@@ -13,7 +13,7 @@ typedef struct {
     const char *root;           // thư mục đóng vai ổ C:
     const char *tmp;            // thư mục tạm và HOME. Android không có /tmp
     const char *log;            // tệp nhật ký: mọi thứ in ra stdout, stderr. NULL: chỉ vào logcat
-    const char *options;        // cách nhau bằng dấu cách: "--tso --stats VIGIL_SCREEN=1280x720"
+    const char *options;        // cách nhau bằng dấu cách: "--tso --stats VIGIL_SCREEN=1280x720". Biến môi trường chứa dấu cách thì app tự đặt trước bằng setenv
     void (*line)(void *who, const char *text, int bytes); // mỗi lần nhật ký dài thêm, chạy trên luồng riêng. Có thể NULL
     void *who;
 } VigilStart;
@@ -41,4 +41,13 @@ void vigil_close_request(void);                          // như bấm nút X c�
 // Phần XInput của engine gọi hai hàm này (khai weak, không có thì coi như không cắm tay cầm)
 bool vigil_pad_read(int index, uint32_t *packet, void *xinput_gamepad);
 void vigil_pad_rumble(int index, uint16_t low, uint16_t high);
+
+// Nhịp khung và gợi ý hiệu năng (hieu_nang.c)
+VIGIL_API uint64_t vigil_frames(void);                  // tổng số khung chương trình đã trình
+VIGIL_API int vigil_gaps(float *ms, int cap);           // khoảng cách giữa các khung từ lần hỏi trước, tính bằng mili giây; trả về số khung
+VIGIL_API void vigil_hint(bool on, int64_t frame_ns);   // bật gợi ý hiệu năng, và thời gian mong muốn cho một khung
+VIGIL_API int vigil_hinted(void);                       // số luồng đang được gợi ý; 0 là máy không có hoặc chưa có khung nào
+void vigil_hint_start(void);
+void vigil_frame_shown(void);
+
 VIGIL_API void vigil_on_rumble(void (*fn)(void *who, int index, int low, int high), void *who);

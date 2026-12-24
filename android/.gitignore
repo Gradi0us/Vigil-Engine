@@ -1,8 +1,7 @@
 .gradle/
 .cxx/
+.idea/
+*.iml
 build/
 out/
 local.properties
-gradle/
-gradlew
-gradlew.bat

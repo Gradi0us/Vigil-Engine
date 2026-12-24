@@ -1,20 +1,38 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.VIBRATE" />
-    <uses-feature android:glEsVersion="0x00020000" android:required="false" />
-    <!-- allowNativeHeapPointerTagging: mã Windows cất dữ liệu ở byte cao của con trỏ -->
-    <application android:label="Vigil Thử" android:theme="@android:style/Theme.DeviceDefault.NoActionBar" android:allowNativeHeapPointerTagging="false"
-        android:largeHeap="true" android:hasFragileUserData="true" android:appCategory="game">
-        <activity android:name=".MainActivity" android:exported="true">
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Game nằm ngoài app thì cần đường dẫn thật. Không cấp thì vẫn dùng được cách chép game vào app -->
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" tools:ignore="ScopedStorage" />
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
+    <uses-feature android:name="android.hardware.vulkan.version" android:version="0x401000" android:required="false" />
+    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+    <uses-feature android:name="android.hardware.gamepad" android:required="false" />
+
+    <!-- allowNativeHeapPointerTagging, memtagMode, gwpAsanMode: mã Windows cất dữ liệu ở byte cao của con trỏ, và engine tự lo lấy vùng nhớ của nó -->
+    <application android:name=".App" android:label="Vigil Engine" android:icon="@drawable/ic_vigil" android:theme="@style/Vigil"
+        android:allowNativeHeapPointerTagging="false" android:memtagMode="off" android:gwpAsanMode="never"
+        android:largeHeap="true" android:hasFragileUserData="true" android:allowBackup="false"
+        android:requestLegacyExternalStorage="true" android:enableOnBackInvokedCallback="false" android:appCategory="game" android:isGame="true"
+        tools:ignore="UnusedAttribute" tools:targetApi="tiramisu">
+        <meta-data android:name="android.game_mode_config" android:resource="@xml/game_mode" />
+        <activity android:name=".MainActivity" android:exported="true" android:configChanges="keyboard|keyboardHidden|navigation">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
-        <!-- Tiến trình riêng: engine thay signal handler, chiếm địa chỉ cố định và kết thúc bằng _exit -->
-        <activity android:name=".EngineActivity" android:process=":engine" android:exported="false" android:launchMode="singleTask" android:excludeFromRecents="true"
-            android:screenOrientation="sensorLandscape" android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen"
-            android:configChanges="keyboard|keyboardHidden|orientation|screenSize|screenLayout|smallestScreenSize|density|navigation|uiMode" />
+        <!-- Tiến trình riêng: engine thay bộ xử lý tín hiệu, chiếm các địa chỉ cố định của Windows, và kết thúc bằng _exit -->
+        <activity android:name=".PlayActivity" android:process=":engine" android:exported="false" android:launchMode="singleTask" android:taskAffinity="com.vigil.engine.choi"
+            android:screenOrientation="sensorLandscape" android:theme="@style/Vigil.Play" android:resizeableActivity="true"
+            android:configChanges="keyboard|keyboardHidden|orientation|screenSize|screenLayout|smallestScreenSize|density|navigation|uiMode|touchscreen|fontScale|locale|layoutDirection" />
+        <service android:name=".KeepService" android:process=":engine" android:exported="false" android:foregroundServiceType="specialUse">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="Giữ chương trình Windows của người dùng chạy tiếp khi chuyển sang app khác" />
+        </service>
     </application>
 </manifest>

@@ -2,6 +2,7 @@
 #include "vigil_android.h"
 #include "screen.h"
 #include "snd.h"
+#include "toi_uu.h"
 #include <android/log.h>
 #include <android/native_window_jni.h>
 #include <errno.h>
@@ -13,13 +14,16 @@
 #include <unistd.h>
 
 int vigil_main(int argc, char **argv);                  // main.c, dịch với -Dmain=vigil_main
+void bionic_begin(void);
+void relay_host(void); void relay_stop(void); // chuyen_man.c
 enum { ARGS = 64 };
 #define TAG "vigil"
 static void nap(long ms) { nanosleep(&(struct timespec){ ms / 1000, ms % 1000 * 1000000 }, NULL); }
 
 // ---- giữ chỗ cho những địa chỉ Windows cố định, trước khi máy ảo Java lấy mất ----
 static struct { u64 at, size; bool held; const char *what; } spots[] = {
-    { 0x7ffe0000, 0x10000, false, "trang giờ của Windows" }, { 0x140000000, 0x10000000, false, "ảnh EXE 64 bit" }, { 0x180000000, 0x10000000, false, "ảnh DLL 64 bit" } };
+    { 0x7ffe0000, 0x10000, false, "trang giờ của Windows" }, { 0x140000000, 0x10000000, false, "ảnh EXE 64 bit" }, { 0x180000000, 0x10000000, false, "ảnh DLL 64 bit" },
+    { 0x400000, 0x1000000, false, "ảnh EXE 32 bit" }, { 0x10000000, 0x2000000, false, "ảnh DLL 32 bit" } };
 static void spots_hold(void) {
     for (size_t i = 0; i < sizeof spots / sizeof *spots; i++) {
         void *p = mmap((void *)spots[i].at, spots[i].size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0); // không có MAP_FIXED: chỗ đã có chủ thì máy trả về chỗ khác
@@ -71,7 +75,8 @@ static void log_open(const char *path, const char *tmp, void (*line)(void *, con
 // ---- chạy ----
 static int run_argc; static char *run_argv[ARGS + 1];
 static void *run_main(void *arg) {
-    (void)arg;
+    char dir[1100]; const char *exe = arg, *cut = strrchr(exe, '/');
+    if (cut && cut > exe && snprintf(dir, sizeof dir, "%.*s", (int)(cut - exe), exe) < (int)sizeof dir && chdir(dir)) fprintf(stderr, "vigil: không vào được %s: %s\n", dir, strerror(errno)); // như bấm đúp trong Explorer: thư mục hiện tại là thư mục của EXE
     spots_free();
     vigil_main(run_argc, run_argv); // không bao giờ về: chương trình xong thì process_exit kết thúc cả tiến trình
     return NULL;
@@ -90,19 +95,23 @@ int vigil_start(const VigilStart *s) {
         else if (eq) { *eq = 0; setenv(w, eq + 1, 1); }
     }
     free(opt);
+    opt_init();                                         // thư viện nạp trước khi có VIGIL_OPT, nên đọc lại
+    char *exe = strdup(s->exe);
+    if (!exe) return -3;
     add(s->exe);
     for (const char *const *a = s->args; a && *a; a++) add(*a);
     log_open(s->log, s->tmp, s->line, s->who);
+    bionic_begin(); vigil_hint_start(); relay_host();
     const char *back = getenv("VIGIL_SCREEN_BACKEND");
     if (!back || strcmp(back, "headless")) screen_backend = &screen_android;
-    return thread_run(run_main, NULL, 16 << 20) ? 0 : -3;
+    return thread_run(run_main, exe, 16 << 20) ? 0 : -3;
 }
-static void *stop_main(void *arg) { (void)arg; nap(3000); fprintf(stderr, "vigil: chương trình không chịu đóng sau 3 giây, cắt\n"); fflush(NULL); _exit(130); }
+static void *stop_main(void *arg) { (void)arg; nap(3000); fprintf(stderr, "vigil: chương trình không chịu đóng sau 3 giây, cắt\n"); fflush(NULL); relay_stop(); _exit(130); }
 void vigil_stop(void) {
     static atomic_flag once = ATOMIC_FLAG_INIT;
     if (atomic_flag_test_and_set(&once)) return;
     vigil_close_request();
-    if (!thread_run(stop_main, NULL, 64 << 10)) _exit(130);
+    if (!thread_run(stop_main, NULL, 256 << 10)) { relay_stop(); _exit(130); }
 }
 void vigil_background(bool on) { snd_background(on); } // chưa đóng băng luồng Windows (AND-13): chương trình vẫn chạy, chỉ im tiếng
 
@@ -171,13 +180,62 @@ static void j_pad(JNIEnv *e, jclass c, jint i, jboolean on, jint buttons, jint l
     const VigilPad p = { (u16)buttons, (u8)lt, (u8)rt, (i16)lx, (i16)ly, (i16)rx, (i16)ry };
     vigil_pad(i, on ? &p : NULL);
 }
+static void j_vk(JNIEnv *e, jclass c, jint vk, jboolean down) { (void)e; (void)c; vigil_key(vk, down); }
+static jlong j_frames(JNIEnv *e, jclass c) { (void)e; (void)c; return (jlong)vigil_frames(); }
+static jint j_gaps(JNIEnv *e, jclass c, jfloatArray out) {
+    (void)c;
+    float g[512]; const jsize cap = (*e)->GetArrayLength(e, out); const int n = vigil_gaps(g, cap < 512 ? cap : 512);
+    if (n > 0) (*e)->SetFloatArrayRegion(e, out, 0, n, g);
+    return n;
+}
+static jint j_hint(JNIEnv *e, jclass c, jboolean on, jlong ns) { (void)e; (void)c; vigil_hint(on, ns); return vigil_hinted(); }
+static jbyteArray bytes_of(JNIEnv *e, const char *p, size_t n) { jbyteArray a = (*e)->NewByteArray(e, (jsize)n); if (a) (*e)->SetByteArrayRegion(e, a, 0, (jsize)n, (const jbyte *)p); return a; }
+static jbyteArray j_opts(JNIEnv *e, jclass c) { // mỗi dòng: tên, mặc định, đổi được khi đang chạy, đang bật, số lần, việc nó làm
+    (void)c;
+    char *b = malloc(OPT_COUNT * 512u); size_t n = 0;
+    if (!b) return NULL;
+#define X(id, name, def, live, what) n += (size_t)snprintf(b + n, 512, "%s\t%d\t%d\t%d\t%llu\t%.300s\n", name, def, live, opt_on(OPT_##id), (unsigned long long)atomic_load(&vg_opt_hits[OPT_##id]), what);
+    OPTS(X)
+#undef X
+    jbyteArray a = bytes_of(e, b, n); free(b);
+    return a;
+}
+static jboolean j_opt_set(JNIEnv *e, jclass c, jstring name, jboolean on) { // chỉ những công tắc đổi được giữa lúc chạy
+    (void)c;
+    static const u8 live[OPT_COUNT] = {
+#define X(id, name, def, live, what) live,
+        OPTS(X)
+#undef X
+    };
+    char *n = copy_text(e, name); const int k = n ? opt_find(n) : -1; free(n);
+    if (k < 0 || !live[k]) return JNI_FALSE;
+    atomic_store(&vg_opt[k], on != 0);
+    return JNI_TRUE;
+}
+static jbyteArray j_opt_report(JNIEnv *e, jclass c) {
+    (void)c;
+    char *b = NULL; size_t n = 0; FILE *f = open_memstream(&b, &n);
+    if (!f) return NULL;
+    opt_report(f); fclose(f);
+    jbyteArray a = b ? bytes_of(e, b, n) : NULL; free(b);
+    return a;
+}
+static jintArray j_sound(JNIEnv *e, jclass c) { // hụt, mở lại, độ trễ tính bằng mẫu ở 48 kHz, số nguồn
+    (void)c;
+    SndStats s = { 0 }; snd_stats(&s);
+    const jint v[4] = { (jint)s.underruns, (jint)s.restarts, s.latency, s.voices };
+    jintArray a = (*e)->NewIntArray(e, 4); if (a) (*e)->SetIntArrayRegion(e, a, 0, 4, v);
+    return a;
+}
 VIGIL_API jint JNI_OnLoad(JavaVM *v, void *x) {
     (void)x;
     static const JNINativeMethod fn[] = {
         { "start", "(Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I", (void *)j_start },
         { "surface", "(Landroid/view/Surface;)V", (void *)j_surface }, { "stop", "()V", (void *)j_stop }, { "background", "(Z)V", (void *)j_background },
         { "touch", "(IIFF)V", (void *)j_touch }, { "pointer", "(FF)V", (void *)j_pointer }, { "motion", "(II)V", (void *)j_motion }, { "button", "(IZ)V", (void *)j_button }, { "wheel", "(I)V", (void *)j_wheel },
-        { "key", "(IZ)Z", (void *)j_key }, { "text", "(I)V", (void *)j_text }, { "pad", "(IZIIIIIII)V", (void *)j_pad } };
+        { "key", "(IZ)Z", (void *)j_key }, { "text", "(I)V", (void *)j_text }, { "pad", "(IZIIIIIII)V", (void *)j_pad },
+        { "vk", "(IZ)V", (void *)j_vk }, { "frames", "()J", (void *)j_frames }, { "gaps", "([F)I", (void *)j_gaps }, { "hint", "(ZJ)I", (void *)j_hint },
+        { "opts", "()[B", (void *)j_opts }, { "optSet", "(Ljava/lang/String;Z)Z", (void *)j_opt_set }, { "optReport", "()[B", (void *)j_opt_report }, { "sound", "()[I", (void *)j_sound } };
     spots_hold();
     vm = v;
     JNIEnv *e;

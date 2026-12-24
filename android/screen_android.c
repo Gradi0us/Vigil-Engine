@@ -11,6 +11,8 @@ static pthread_mutex_t win_mu = PTHREAD_MUTEX_INITIALIZER;
 static ANativeWindow *win;
 static bool taken;                                  // Vulkan đã nối vào mặt vẽ: CPU không được khoá nó nữa
 static u32 *last; static int last_w, last_h;        // khung cuối, để vẽ lại khi có mặt vẽ mới mà chương trình đang đứng yên
+static bool relayed;                                // tiến trình con đang giữ màn hình (chuyen_man.c)
+bool relay_event(const ScreenEvent *e);
 
 static void show(void) { // giữ win_mu
     ANativeWindow_Buffer b;
@@ -22,9 +24,10 @@ static void show(void) { // giữ win_mu
     ANativeWindow_unlockAndPost(win);
 }
 static bool open_screen(int w, int h) { (void)w; (void)h; return true; }
-static void present(const u32 *px, int w, int h, int pitch, u64 frame) {
-    (void)frame;
+static void put_frame(const u32 *px, int w, int h, int pitch, bool from_kid) {
     pthread_mutex_lock(&win_mu);
+    if (relayed && !from_kid) { pthread_mutex_unlock(&win_mu); return; }
+    relayed = from_kid;
     if (w != last_w || h != last_h) {
         u32 *p = malloc((size_t)w * (size_t)h * 4);
         if (!p) { pthread_mutex_unlock(&win_mu); return; }
@@ -36,7 +39,13 @@ static void present(const u32 *px, int w, int h, int pitch, u64 frame) {
     }
     show();
     pthread_mutex_unlock(&win_mu);
+    vigil_frame_shown();
 }
+static void present(const u32 *px, int w, int h, int pitch, u64 frame) { (void)frame; put_frame(px, w, h, pitch, false); }
+void vigil_relay_frame(const u32 *px, int w, int h);
+void vigil_relay_frame(const u32 *px, int w, int h) { put_frame(px, w, h, w * 4, true); }
+void vigil_relay_end(void);
+void vigil_relay_end(void) { pthread_mutex_lock(&win_mu); relayed = false; pthread_mutex_unlock(&win_mu); }
 void vigil_surface(ANativeWindow *w) {
     if (w) ANativeWindow_acquire(w);
     pthread_mutex_lock(&win_mu);
@@ -64,6 +73,7 @@ static ScreenEvent ring[RING]; static _Atomic u32 put_at, get_at;
 static pthread_mutex_t put_mu = PTHREAD_MUTEX_INITIALIZER; // chỉ giữa các luồng của app với nhau
 static void put(ScreenEvent e) {
     pthread_mutex_lock(&put_mu);
+    if (relay_event(&e)) { pthread_mutex_unlock(&put_mu); return; }
     const u32 at = atomic_load_explicit(&put_at, memory_order_relaxed), used = at - atomic_load_explicit(&get_at, memory_order_acquire);
     // Đầy thì bỏ bước di chuột trước, giữ chỗ cho nhấn và nhả: mất một lần nhả phím là kẹt phím
     const bool room = used < (e.type == SE_MOVE || e.type == SE_RELATIVE ? RING - 256 : RING);

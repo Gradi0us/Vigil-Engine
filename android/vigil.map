@@ -1,1 +1,1 @@
-VIGIL_5 { global: JNI_OnLoad; vigil_start; vigil_stop; vigil_background; vigil_surface; vigil_touch; vigil_pointer; vigil_motion; vigil_button; vigil_wheel; vigil_android_key; vigil_key; vigil_text; vigil_pad; vigil_on_rumble; local: *; };
+VIGIL_5 { global: JNI_OnLoad; vigil_start; vigil_stop; vigil_background; vigil_surface; vigil_touch; vigil_pointer; vigil_motion; vigil_button; vigil_wheel; vigil_android_key; vigil_key; vigil_text; vigil_pad; vigil_on_rumble; vigil_frames; vigil_gaps; vigil_hint; vigil_hinted; local: *; };
