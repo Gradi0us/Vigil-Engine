@@ -49,6 +49,10 @@ def engine_list(root):
     have = {}
     for r in rows:
         if r: d, n = r.split(" ", 1); have.setdefault(d, set()).add(n)
+    # tên khác mà pe.c tự nối: _o_X của ucrtbase là X, Zw* là Nt*, CM_* của setupapi là cfgmgr32, BCrypt* của ncrypt là bcrypt
+    have["crt"] |= {"_o_" + n for n in have["crt"]}; have["ntdll"] |= {"Zw" + n[2:] for n in have["ntdll"] if n.startswith("Nt")}
+    have.setdefault("setupapi", set()).update(n for n in have.get("cfgmgr32", ()) if n.startswith("CM_")); have.setdefault("ncrypt", set()).update(n for n in have.get("bcrypt", ()) if n.startswith("BCrypt"))
+    have["kernel32"] |= {n for n in have.get("version", ()) if n.startswith("VerLanguageName")}
     text = "".join(open(os.path.join(src, f)).read() for f in os.listdir(src) if f.startswith("nt_") and f.endswith(".c"))
     const = set()
     for m in re.finditer(r"\b(?:F|FN|API|AW)\((\w+)\)\s*\{(?:\s*\(void\)\s*c;)?\s*return\s+[-~0-9xa-fA-Fu]+;\s*\}", text):

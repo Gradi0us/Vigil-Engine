@@ -16,9 +16,9 @@ SRC     = main run pe decode interp x87 jit toi_uu dieu_phoi bo_nho nt_core nt_c
           nt_proc nt_com nt_net nt_snd snd nt_vk $(basename $(wildcard d3d_*.c nt_dxgi.c nt_d3d*.c gl_*.c nt_gl*.c nt_mf*.c mf_*.c nt_dinput.c nt_xaudio.c nt_d2d.c nt_dwrite.c nt_wic.c nt_gdiplus.c nt_wow*.c x86_32*.c jit_*.c nt_them*.c nt_ddraw.c nt_msvcp*.c nt_omp.c nt_dstorage.c))
 X64     = $(SRC:%=$(OUT)/x64/%.o) $(OUT)/x64/nhip.o
 ARM     = $(SRC:%=$(OUT)/arm64/%.o) $(OUT)/arm64/nhip.o
-GUEST   = hello crt files sys threads seh gui khoi cpu toan proc com sec net snd chu dialog hlsl dxgi do mf pad gdip gl ram
-VKGUEST = vkinfo vkcube d3d11cube d3d11luong d3d12cube d3d9cube d9 d10 d11 d12 d8 d3dx d2d
-W32     = w32_crt w32_gui w32_thr w32_use d9_32 d8_32 d3dx_32 hlsl_32 dialog_32 files_32 # EXE 32 bit, cần gcc-mingw-w64-i686 và g++-mingw-w64-i686
+GUEST   = hello crt files sys threads seh gui khoi cpu toan proc com sec net snd chu dialog hlsl dxgi do mf pad gdip gl ram nhan2 cuaso2 mang2
+VKGUEST = vkinfo vkcube d3d11cube d3d11luong d3d12cube d3d9cube d9 d10 d11 d12 d8 d3dx d2d luoi dstorage
+W32     = w32_crt w32_gui w32_thr w32_use d9_32 d8_32 d3dx_32 hlsl_32 dialog_32 files_32 luoi_32 threads_32 gl_32 gdip_32 chu_32 d10_32 d11_32 mf_32 snd_32 com_32 # EXE 32 bit, cần gcc-mingw-w64-i686 và g++-mingw-w64-i686
 
 all: $(OUT)/vigil-run
 arm64: $(OUT)/vigil-run-arm64
@@ -42,7 +42,7 @@ LIBS_sys     = -lole32 -lshell32 -lshlwapi -lpsapi -luuid
 LIBS_threads = -lsynchronization
 LIBS_gui     = -mwindows -lgdi32 -luser32 -lwinmm
 LIBS_khoi    = -mwindows -lgdi32 -luser32 -lwinmm
-LIBS_com     = -lole32 -loleaut32 -luuid -lshlwapi -lrpcrt4
+LIBS_com     = -loleaut32 -lole32 -luuid -lshlwapi -lrpcrt4
 LIBS_sec     = -lbcrypt -lcrypt32 -ladvapi32
 LIBS_net     = -lws2_32 -lmswsock -liphlpapi -ldnsapi -lwinhttp -lwininet
 LIBS_snd     = -lole32 -ldsound -lwinmm -luuid
@@ -64,6 +64,11 @@ LIBS_d3dx    = -ld3d9 -lgdi32 -luser32
 LIBS_d2d     = -lwindowscodecs -ld2d1 -ldwrite -ld3d11 -ldxgi -ldxguid -lole32 -loleaut32 -luuid -lgdi32
 LIBS_do      = -lwinmm
 LIBS_ram     = -lpsapi
+LIBS_nhan2   = -ladvapi32
+LIBS_cuaso2  = -w -loleaut32 -lole32 -lshlwapi -lshell32 -lpropsys -lcomctl32 -lgdi32 -luser32 -luuid
+LIBS_mang2   = -lws2_32 -lwinhttp -lcrypt32 -lsecur32 -liphlpapi -ldnsapi -lwinmm -lbcrypt -lncrypt -lmsacm32
+LIBS_luoi    = -ld3d9
+LIBS_dstorage = -ld3d12 -ldxguid -luuid -lpsapi
 LIBS_d10     = -ld3d10 -ldxgi -ldxguid -luuid
 LIBS_d11     = -mwindows -ld3d11 -ldxgi -ldxguid -luuid
 LIBS_d12     = -ld3d12 -ldxgi -ldxguid -luuid
@@ -94,10 +99,13 @@ $(OUT)/guest/msvc.exe: guest/msvc.cpp guest/msvc/msvc_crt.def guest/msvc/msvc_vc
 	for k in crt vc k32; do x86_64-w64-mingw32-dlltool -d guest/msvc/msvc_$$k.def -l $(OUT)/guest/msvc_$$k.lib || exit 1; done
 	clang --target=x86_64-pc-windows-msvc -O1 -fexceptions -fcxx-exceptions -fms-extensions -c $< -o $(OUT)/guest/msvc.obj
 	lld-link /entry:start /subsystem:console /nodefaultlib /out:$@ $(OUT)/guest/msvc.obj $(OUT)/guest/msvc_crt.lib $(OUT)/guest/msvc_vc.lib $(OUT)/guest/msvc_k32.lib
+# EXE thử thư viện C++ của Visual C++ (msvcp140, concrt140, vcomp140)
+$(OUT)/guest/msvcp.exe: guest/msvcp.cpp guest/msvc/thu.sh | $(OUT)/guest
+	mkdir -p $(OUT)/guest/tam && sh guest/msvc/thu.sh $(OUT)/guest/tam $@
 $(OUT)/x64 $(OUT)/arm64 $(OUT)/guest:
 	mkdir -p $@
 
-test: all arm64 guest vkguest w32 $(OUT)/guest/msvc.exe
+test: all arm64 guest vkguest w32 $(OUT)/guest/msvc.exe $(OUT)/guest/msvcp.exe
 	sh tests/run.sh
 
 clean:

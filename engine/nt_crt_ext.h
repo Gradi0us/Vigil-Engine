@@ -21,12 +21,12 @@ FN(clog10) { return zd_out(c, clog(zd_in(c, 1)) * 0.43429448190325182765); }
 FN(clog10f) { return zf_out((Zf)(clog((Zd)zf_in(c, 0)) * 0.43429448190325182765)); }
 FN(norm) { Zd z = zd_in(c, 0); return retd(c, creal(z) * creal(z) + cimag(z) * cimag(z)); }
 FN(normf) { Zf z = zf_in(c, 0); return retf(c, crealf(z) * crealf(z) + cimagf(z) * cimagf(z)); }
-FN(_Cbuild) { return zd_out(c, CMPLX(argd(c, 1), argd(c, 2))); }
-FN(_FCbuild) { return zf_out(CMPLXF(argf(c, 0), argf(c, 1))); }
-FN(_Cmulcc) { Zd a = zd_in(c, 1), b = zd_in(c, 2); return zd_out(c, CMPLX(creal(a) * creal(b) - cimag(a) * cimag(b), creal(a) * cimag(b) + cimag(a) * creal(b))); }
-FN(_FCmulcc) { Zf a = zf_in(c, 0), b = zf_in(c, 1); return zf_out(CMPLXF(crealf(a) * crealf(b) - cimagf(a) * cimagf(b), crealf(a) * cimagf(b) + cimagf(a) * crealf(b))); }
-FN(_Cmulcr) { Zd a = zd_in(c, 1); double b = argd(c, 2); return zd_out(c, CMPLX(creal(a) * b, cimag(a) * b)); }
-FN(_FCmulcr) { Zf a = zf_in(c, 0); float b = argf(c, 1); return zf_out(CMPLXF(crealf(a) * b, cimagf(a) * b)); }
+FN(_Cbuild) { return zd_out(c, __builtin_complex(argd(c, 1), argd(c, 2))); }
+FN(_FCbuild) { return zf_out(__builtin_complex(argf(c, 0), argf(c, 1))); }
+FN(_Cmulcc) { Zd a = zd_in(c, 1), b = zd_in(c, 2); return zd_out(c, __builtin_complex(creal(a) * creal(b) - cimag(a) * cimag(b), creal(a) * cimag(b) + cimag(a) * creal(b))); }
+FN(_FCmulcc) { Zf a = zf_in(c, 0), b = zf_in(c, 1); return zf_out(__builtin_complex(crealf(a) * crealf(b) - cimagf(a) * cimagf(b), crealf(a) * cimagf(b) + cimagf(a) * crealf(b))); }
+FN(_Cmulcr) { Zd a = zd_in(c, 1); double b = argd(c, 2); return zd_out(c, __builtin_complex(creal(a) * b, cimag(a) * b)); }
+FN(_FCmulcr) { Zf a = zf_in(c, 0); float b = argf(c, 1); return zf_out(__builtin_complex(crealf(a) * b, cimagf(a) * b)); }
 
 // ======================== hàm toán nội bộ mà msvcp140 gọi ========================
 // Trả về loại số như _dtest: 0 là số 0, -1 thường, -2 rất nhỏ, 1 vô cực, 2 NaN

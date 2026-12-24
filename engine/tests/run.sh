@@ -2,7 +2,9 @@
 # Chạy mọi phép thử của engine. Gọi qua `make test`.
 # Mỗi EXE chạy trên bản x64 (thông dịch) và bản ARM64 (dịch mã, qua qemu-aarch64 nếu máy này không phải ARM64).
 cd "$(dirname "$0")/.." || exit 1
-OUT=${OUT:-build}; G=$OUT/guest; T=$OUT/test; mkdir -p "$T"
+# PHAN="loi exe w32 linux 3d arm3d" chọn phần chạy; đặt từng phần thì chạy song song được, mỗi phần một thư mục riêng
+OUT=${OUT:-build}; G=$OUT/guest; T=$OUT/test${PHAN:+/$(echo $PHAN | tr " " -)}; mkdir -p "$T"
+coi() { case " ${PHAN:-loi exe w32 linux 3d arm3d} " in *" $1 "*) return 0 ;; esac; return 1; }
 export VIGIL_ROOT="$(cd "$T" && pwd)/c"
 X="$OUT/vigil-run"
 if [ "$(uname -m)" = aarch64 ]; then A="$X"; else A="qemu-aarch64 -cpu max -L /usr/aarch64-linux-gnu $OUT/vigil-run-arm64"; fi
@@ -26,6 +28,11 @@ same() { # so từng byte với bản dịch thẳng cho Linux
     done
 }
 
+if coi loi; then
+if command -v clang > /dev/null && [ -d /usr/aarch64-linux-gnu ]; then # NDK của Android là clang: soát trước để khỏi vấp lúc dựng APK
+    for f in *.c; do clang --target=aarch64-linux-gnu --sysroot=/usr/aarch64-linux-gnu -isystem /usr/aarch64-linux-gnu/include -idirafter /usr/include -I. -I../core -fsyntax-only -std=gnu11 -w "$f" 2>> "$T/clang.txt" || echo "$f"; done > "$T/clang.sai" 2>&1
+    [ -s "$T/clang.sai" ] && no "clang: $(tr '\n' ' ' < "$T/clang.sai")" || ok "clang dịch được mọi tệp"
+fi
 echo "== lõi CPU"
 gcc -std=gnu11 -O2 -o "$T/cpu_diff" tests/cpu_diff.c interp.c x87.c decode.c toi_uu.c $(ls x86_32*.c 2> /dev/null) -lm && { "$T/cpu_diff" > "$T/cpu_diff.txt" 2>&1 && ok "$(tail -1 "$T/cpu_diff.txt")" || no cpu_diff; } &
 P1=$!
@@ -35,9 +42,14 @@ wait $P1; wait $P2
 grep -q " 0 sai" "$T/cpu_diff.txt" || fail=1
 grep -q " 0 sai" "$T/jit_diff.txt" || fail=1
 
+fi
+if coi exe; then
 echo "== EXE tự kiểm"
-for n in files sys threads seh gui proc com sec net chu gdip mf ram; do self $n; done
+for n in files sys threads seh gui proc com sec net chu gdip ram nhan2 cuaso2 mang2; do self $n; done
+[ -s tests/mau/p.mp4 ] && self mf tests/mau/p.mp4 || self mf
 [ -s "$G/msvc.exe" ] && self msvc
+[ -s "$G/msvcp.exe" ] && self msvcp
+VIGIL_EP=stat,link self ram # ép vào nhánh của Android
 for k in x64 arm64; do # hộp thoại: tự kiểm, hộp MessageBox thật, và bấm chuột theo kịch bản
     [ $k = x64 ] && R=$X || R=$A
     timeout 100 $R "$G/dialog.exe" > "$T/dialog.$k.txt" 2>&1 && VIGIL_MSGBOX=show timeout 60 $R "$G/dialog.exe" hop >> "$T/dialog.$k.txt" 2>&1 &&
@@ -47,15 +59,17 @@ for k in x64 arm64; do # hộp thoại: tự kiểm, hộp MessageBox thật, v�
         ok "snd $k: $(tail -1 "$T/snd.$k.txt" | tr -d '\r')" || { no "snd $k"; grep -a SAI "$T/snd.$k.txt" "$T/snd.$k.wavcheck"; }
     timeout 60 $R "$G/pad.exe" --kich-ban > "$T/pad.kich" 2> /dev/null && VIGIL_INPUT="$T/pad.kich" timeout 100 $R "$G/pad.exe" > "$T/pad.$k.txt" 2>&1 && ok "pad $k: $(tail -1 "$T/pad.$k.txt" | tr -d '\r')" || { no "pad $k"; grep -a SAI "$T/pad.$k.txt" | head -5; }
 done
-if [ -s "$G/w32_crt.exe" ]; then
+fi
+if coi w32 && [ -s "$G/w32_crt.exe" ]; then
     echo "== EXE 32 bit"
     gcc -O2 -o "$T/w32_crt.native" guest/w32_crt.c -lm 2> /dev/null; "$T/w32_crt.native" > "$T/w32_crt.want" 2> /dev/null
     for k in x64 arm64; do
         [ $k = x64 ] && R=$X || R=$A
         timeout 60 $R "$G/w32_crt.exe" 2> "$T/w32_crt.$k.err" | tr -d '\r' > "$T/w32_crt.$k.txt"; cmp -s "$T/w32_crt.want" "$T/w32_crt.$k.txt" && ok "w32_crt $k: giống hệt bản Linux" || no "w32_crt $k"
-        for n in w32_thr w32_gui w32_use dialog_32 files_32; do timeout 120 $R "$G/$n.exe" > "$T/$n.$k.txt" 2> "$T/$n.$k.err" && ok "$n $k: $(tail -1 "$T/$n.$k.txt" | tr -d '\r')" || no "$n $k"; done
+        for n in w32_thr w32_gui w32_use dialog_32 files_32 threads_32 gdip_32 chu_32 mf_32; do timeout 120 $R "$G/$n.exe" > "$T/$n.$k.txt" 2> "$T/$n.$k.err" && ok "$n $k: $(tail -1 "$T/$n.$k.txt" | tr -d '\r')" || no "$n $k"; done
     done
 fi
+if coi linux; then
 echo "== EXE so với bản Linux"
 gcc -O2 -msse2 -o "$T/cpu.native" guest/cpu.c -lm && same cpu
 gcc -O2 -o "$T/toan.native" guest/toan.c -lm && same toan
@@ -72,19 +86,24 @@ if command -v go > /dev/null; then
 fi
 echo "== hình"
 VIGIL_SHOT="$T/khoi_%d.png:2,30" timeout 100 $A "$G/khoi.exe" 40 > "$T/khoi.txt" 2>&1 && [ -s "$T/khoi_30.png" ] && ok "khoi arm64: $(grep -a khung "$T/khoi.txt" | head -1 | tr -d '\r')" || no "khoi arm64"
+fi
 ICD=${VK_DRIVER_FILES:-/usr/share/vulkan/icd.d/lvp_icd.json}
-if [ -s "$G/d11.exe" ] && [ -f "$ICD" ]; then # lớp Direct3D của engine trên Vulkan của máy (lavapipe). Có "nhanh" thì bỏ bản ARM64, vì qemu rất chậm
+if { coi 3d || coi arm3d; } && [ -s "$G/d11.exe" ] && [ -f "$ICD" ]; then # lớp Direct3D của engine trên Vulkan của máy (lavapipe). Có "nhanh" thì bỏ bản ARM64, vì qemu rất chậm
     echo "== Direct3D và Vulkan"
     export VK_DRIVER_FILES=$ICD
     if [ "$(uname -m)" = aarch64 ]; then V=$X; else V="qemu-aarch64 -cpu max $OUT/vigil-run-arm64"; fi # không -L: driver ARM64 nằm ở thư mục của máy
     ve() { n=$1; shift; timeout 900 "$@" > "$T/$n.txt" 2> "$T/$n.err" && ok "$n: $(tail -1 "$T/$n.txt" | tr -d '\r')" || { no "$n"; grep -a SAI "$T/$n.txt" | head -5; tail -3 "$T/$n.err"; }; }
-    for n in hlsl dxgi d8 d9 d10 d11 d12 d3dx d2d gl; do ve "$n.x64" $X "$G/$n.exe"; done
-    for n in d9_32 d8_32 d3dx_32 hlsl_32; do [ -s "$G/$n.exe" ] && ve "$n.x64" $X "$G/$n.exe"; done
+    if coi 3d; then
+    for n in hlsl dxgi d8 d9 d10 d11 d12 d3dx d2d gl luoi dstorage; do ve "$n.x64" $X "$G/$n.exe"; done
+    for n in d9 d10 d11 d12; do VIGIL_VK_NOBC=1 ve "$n.x64" $X "$G/$n.exe"; done # như GPU không đọc được ảnh BC
+    for n in d9_32 d8_32 d3dx_32 hlsl_32 luoi_32 gl_32 d10_32 d11_32; do [ -s "$G/$n.exe" ] && ve "$n.x64" $X "$G/$n.exe"; done
     for n in vkcube d3d9cube d3d11cube d3d12cube; do VIGIL_SHOT="$T/$n.%d.png:5" ve "$n.x64" $X "$G/$n.exe" 8; done
     ve d3d11luong.x64 $X "$G/d3d11luong.exe" 5
-    if [ "$1" != nhanh ]; then
-        for n in hlsl dxgi d8 d9 d10 d11 d12 d3dx d2d gl; do ve "$n.arm64" $V "$G/$n.exe"; done
-        for n in d9_32 d8_32 d3dx_32; do [ -s "$G/$n.exe" ] && ve "$n.arm64" $V "$G/$n.exe"; done
+    fi
+    if [ "$1" != nhanh ] && coi arm3d; then
+        ve dstorage.arm64 $V "$G/dstorage.exe" 8
+        for n in hlsl dxgi d8 d9 d10 d11 d12 d3dx d2d gl luoi; do ve "$n.arm64" $V "$G/$n.exe"; done
+        for n in d9_32 d8_32 d3dx_32 luoi_32 d11_32; do [ -s "$G/$n.exe" ] && ve "$n.arm64" $V "$G/$n.exe"; done
         for n in d3d9cube d3d11cube d3d12cube; do VIGIL_SHOT="$T/$n.arm64.%d.png:5" ve "$n.arm64" $V "$G/$n.exe" 8; done
     fi
 fi
