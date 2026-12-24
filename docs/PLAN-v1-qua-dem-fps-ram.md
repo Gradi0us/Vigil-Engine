@@ -1,8 +1,23 @@
 # PLAN-v1: Việc làm qua đêm 24 → 25/12/2026, FPS và RAM của Elden Ring
 
 **Created**: 2026-12-24 23:45 (UTC+7)
-**Last Updated**: 2026-12-24 23:45 (UTC+7), mới lập, chưa bắt đầu bước 1
-**Status**: Đang làm
+**Last Updated**: 2026-12-25 05:10 (UTC+7), xong đêm đo, ghi kết quả
+**Status**: Xong, trừ bước 3 và mục tiêu 30 FPS
+
+## Kết quả sáng 25/12
+
+Chi tiết và lý do: [SOLUTION-v1](SOLUTION-v1-vigil-engine-ra-lai-thiet-ke.md).
+
+| Bước | Kết quả |
+|---|---|
+| 1. Bộ thử | Xong, không có lỗi mới |
+| 2. Đo trong map | Xong. Nghẽn ở luồng chính của game, không phải GPU. Nghi phạm "thiếu RAM" chỉ đúng một phần |
+| 3. RAM dưới 8 GB | **Chưa đạt**, còn khoảng 9 GB. Đệm tải lên đã từ 1.201 xuống 184 MB |
+| 4. Không bị tắt | Đạt khi bật "Tiết kiệm RAM ảnh" (`gpu.astc`). Không bật thì vẫn bị tắt |
+| 5. Đo trong app | Đứng 18 đến 21, di chuyển 18,7 FPS |
+| 6. Sửa điểm lớn nhất | Swapchain dựng lại mỗi khung, luồng con thiếu nhân, ngủ giữ nhịp |
+| 7. Báo cáo, SOLUTION | Xong |
+| Thêm | Vigil PC chọn được Vigil Engine theo từng game (nhánh `r12/engine5`). Việc này do bạn giao trong đêm, nên luật "không đụng app Vigil PC" bên dưới không còn áp dụng |
 
 ## Kết luận trước
 
