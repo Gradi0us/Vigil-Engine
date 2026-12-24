@@ -1964,6 +1964,7 @@ static bool find_step(Find *f, u8 *o, int kind, bool w) {
         return true;
     }
     ERR = W_ENOENT;
+    set_err(&self->cpu, 18); // ERROR_NO_MORE_FILES: opendir của mingw dựa vào mã này để biết là hết chứ không phải lỗi
     return false;
 }
 static u64 find_first(Cpu *c, int kind, bool w) {
@@ -1984,7 +1985,7 @@ static u64 find_first(Cpu *c, int kind, bool w) {
             return (u64)f;
         }
         free(f);
-        ERR = W_ENOENT;
+        ERR = W_ENOENT; set_err(c, 2);
         return NEG;
     }
     copy_str(f->pat, sizeof f->pat, !strcmp(last, "*.*") ? "*" : last);
@@ -1993,6 +1994,7 @@ static u64 find_first(Cpu *c, int kind, bool w) {
     copy_str(f->dir, sizeof f->dir, h[0] ? h : ".");
     f->d = opendir(f->dir);
     if (!f->d || !find_step(f, o, kind, w)) {
+        set_err(c, f->d ? 2 : 3);
         if (f->d) closedir(f->d);
         free(f);
         ERR = W_ENOENT;

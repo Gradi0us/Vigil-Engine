@@ -33,13 +33,15 @@ typedef struct Cpu {
     V128 x[16];
     u64 gs, fs;
     u64 host_sp;
-    u32 stop, mxcsr;           // stop: vòng chạy trong cùng phải trả về
+    u32 stop, mxcsr;           // stop: bit 0 vòng chạy trong cùng phải trả về, bit 1 về C để xem poll
     u32 df;
     u32 fcw, fsw, ftop, ftag;
     long double st[8];
     struct Thread *thread;
     sigjmp_buf *unwind;        // RtlUnwindEx nhảy về vòng chạy
-    u64 native;                // số lần gọi API, để thống kê
+    _Atomic u64 native;        // số lần gọi API, để thống kê và để biết trạng thái có đổi không
+    _Atomic u32 poll;          // luồng khác muốn luồng này dừng lại ở ranh giới lệnh gần nhất
+    _Atomic u32 in_api;        // đang ở trong một hàm C: trạng thái khách nằm yên trong Cpu
 } Cpu;
 
 #define OPS(X) \

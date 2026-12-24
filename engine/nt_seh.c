@@ -430,7 +430,9 @@ static bool arm_stores(u32 i) { // dự phòng khi nhân không cho ESR: lệnh 
 }
 #endif
 
+bool shared_page_touch(u64 at); // nt_shared.c
 static void on_signal(int sig, siginfo_t *si, void *uc_) {
+    if (sig == SIGSEGV && shared_page_touch((u64)si->si_addr)) return;
     ucontext_t *uc = uc_; int jit = self && jit_sync ? jit_sync(&self->cpu, uc) : 0; u64 pc, sp; int wr = 0;
 #if defined(__x86_64__)
     pc = uc->uc_mcontext.gregs[REG_RIP]; sp = uc->uc_mcontext.gregs[REG_RSP]; wr = uc->uc_mcontext.gregs[REG_ERR] >> 1 & 1;
@@ -486,6 +488,12 @@ API(RaiseException) {
     Rec r = { .code = code & ~0x10000000u, .flags = U32(1) & F_NONCONTINUABLE, .addr = x.rip };
     if (a) { r.n = n > 15 ? 15 : n; memcpy(r.info, a, r.n * 8); }
     raise_exception(c, &r, &x);
+}
+API(RaiseFailFastException) { // chết ngay, không cho ai bắt
+    Rec own = { .code = 0xC0000602, .flags = 1 }, *r = arg(c, 0) ? P(Rec, 0) : &own; Ctx x;
+    if (arg(c, 1)) x = *P(Ctx, 1); else ctx_of_caller(c, &x);
+    if (!r->addr) r->addr = x.rip;
+    report(r, &x, false); process_exit(r->code);
 }
 API(RtlRaiseException) { Ctx x; Rec *r = P(Rec, 0); ctx_of_caller(c, &x); r->addr = x.rip; raise_exception(c, r, &x); }
 API(RtlRaiseStatus) { Ctx x; ctx_of_caller(c, &x); Rec r = { .code = U32(0), .flags = F_NONCONTINUABLE, .addr = x.rip }; raise_exception(c, &r, &x); }
@@ -581,17 +589,40 @@ API(RemoveVectoredContinueHandler) { return veh_remove(1, P(void, 0)); }
 API(SetUnhandledExceptionFilter) { return atomic_exchange(&top_filter, arg(c, 0)); }
 API(UnhandledExceptionFilter) { u64 a = arg(c, 0), f = top_filter; return f ? guest_call(c, f, 1, &a) : 1; }
 
-API(GetThreadContext) {
-    Obj *o = handle_get(arg(c, 0), OBJ_THREAD); Thread *t = thread_of_obj(o); Ctx x, *out = P(Ctx, 1);
-    if (t) { if (t == self) ctx_of_caller(c, &x); else ctx_from_cpu(&t->cpu, &x); u32 want = out->flags; memcpy(out, &x, sizeof x); out->flags = want; }
-    obj_put(o);
-    return t != NULL;
+// ContextFlags nói phần nào của CONTEXT có nghĩa: 1 rip, rsp, cờ; 2 thanh ghi nguyên; 8 XMM và MXCSR
+static void ctx_parts(Ctx *d, const Ctx *s, u32 want) {
+    u64 sp = d->r[RSP];
+    if (want & 2) { memcpy(d->r, s->r, sizeof d->r); d->r[RSP] = sp; }
+    if (want & 1) { d->r[RSP] = s->r[RSP]; d->rip = s->rip; d->eflags = s->eflags; memcpy(d->seg, s->seg, sizeof d->seg); }
+    if (want & 8) { d->mxcsr = s->mxcsr; d->fx = s->fx; }
 }
-API(SetThreadContext) { // chỉ có nghĩa với luồng chưa chạy (CREATE_SUSPENDED)
+void ctx_apply(Cpu *c, const void *x); // người gọi lo chế độ làm tròn của máy: set_mxcsr chỉ có tác dụng với luồng đang gọi
+void ctx_apply(Cpu *c, const void *x) {
+    Ctx now;
+    ctx_from_cpu(c, &now); ctx_parts(&now, x, ((const Ctx *)x)->flags);
+    memcpy(c->r, now.r, sizeof c->r); c->rip = now.rip; memcpy(c->x, now.fx.x, sizeof c->x); c->mxcsr = now.mxcsr; cpu_set_eflags(c, now.eflags);
+}
+struct ThreadObj;
+static void ctx_copy(Cpu *c, void *x) { ctx_from_cpu(c, x); }
+u32 thread_suspend(struct ThreadObj *o); u32 thread_resume(struct ThreadObj *o);
+int thread_peek(struct ThreadObj *o, void *out, void (*copy)(Cpu *, void *));
+bool thread_poke(struct ThreadObj *o, const void *x, size_t n);
+
+API(GetThreadContext) {
+    Obj *o = handle_get(arg(c, 0), OBJ_THREAD); Thread *t = thread_of_obj(o); Ctx x, *out = P(Ctx, 1); bool ok = false;
+    if (t == self) { ctx_of_caller(c, &x); ok = true; }
+    else if (t) { // luồng chưa bị dừng thì dừng nó một thoáng, để không đọc phải trạng thái dở dang
+        thread_suspend((void *)o); ok = thread_peek((void *)o, &x, ctx_copy) != 0; thread_resume((void *)o);
+    }
+    if (ok) ctx_parts(out, &x, out->flags); else if (o) set_err(c, 31);
+    obj_put(o);
+    return ok;
+}
+API(SetThreadContext) { // luồng phải đang bị SuspendThread
     Obj *o = handle_get(arg(c, 0), OBJ_THREAD); Thread *t = thread_of_obj(o); Ctx x;
     memcpy(&x, P(void, 1), sizeof x);
-    bool ok = t && t != self && !t->frames;
-    if (ok) ctx_to_cpu(&t->cpu, &x);
+    bool ok = t && t != self && thread_poke((void *)o, &x, sizeof x);
+    if (!ok && o) set_err(c, 31);
     obj_put(o);
     return ok;
 }
@@ -841,7 +872,7 @@ API(__current_exception_context) { return (u64)&cxx()->ctx; }
 #define NA(n, f) { "ntdll", #n, f_##f, NULL }
 #define C(n, f) { "vcruntime140", #n, f_##f, NULL }, { "crt", #n, f_##f, NULL }
 const Api api_seh[] = {
-    KN(RaiseException), KN(RtlRaiseException), KN(RtlRaiseStatus), KN(RtlCaptureContext), KN(RtlRestoreContext), KN(RtlLookupFunctionEntry), KN(RtlVirtualUnwind),
+    KN(RaiseException), KN(RaiseFailFastException), KN(RtlRaiseException), KN(RtlRaiseStatus), KN(RtlCaptureContext), KN(RtlRestoreContext), KN(RtlLookupFunctionEntry), KN(RtlVirtualUnwind),
     KN(RtlUnwind), KN(RtlUnwindEx), KN(RtlPcToFileHeader), KN(RtlCaptureStackBackTrace), { "kernel32", "CaptureStackBackTrace", f_RtlCaptureStackBackTrace, NULL },
     KN(RtlAddFunctionTable), KN(RtlDeleteFunctionTable), KN(RtlInstallFunctionTableCallback), KN(RtlAddGrowableFunctionTable), KN(RtlGrowFunctionTable), KN(RtlDeleteGrowableFunctionTable),
     K(AddVectoredExceptionHandler), K(RemoveVectoredExceptionHandler), K(AddVectoredContinueHandler), K(RemoveVectoredContinueHandler),

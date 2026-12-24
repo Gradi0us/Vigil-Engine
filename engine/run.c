@@ -48,12 +48,16 @@ void native_call(Cpu *c, u32 k) {
     if (k >= STUB_MAX || !natives[k].name) die("gọi cửa API lạ %u", k);
     if (!natives[k].fn) die("chưa có hàm %s.%s, bị gọi từ %#lx", natives[k].dll, natives[k].name, (long)*(u64 *)c->r[RSP]);
     c->native++;
+    atomic_store_explicit(&c->in_api, 1, memory_order_release);
     if (trace_api) fprintf(stderr, "[%u] %s.%s(%lx, %lx, %lx, %lx)\n", self->id, natives[k].dll, natives[k].name, (long)c->r[RCX], (long)c->r[RDX], (long)c->r[R8], (long)c->r[R9]);
     u64 v = natives[k].fn(c); // rip vẫn ở cửa API trong lúc này: phần ngoại lệ dựa vào đó
     if (trace_api) fprintf(stderr, "[%u] %s = %lx\n", self->id, natives[k].name, (long)v);
     c->r[RAX] = v;
     c->rip = *(u64 *)c->r[RSP];
     c->r[RSP] += 8;
+    // Một bên bật poll rồi xem in_api, bên này tắt in_api rồi xem poll: ít nhất một bên thấy bên kia.
+    atomic_store(&c->in_api, 0);
+    if (atomic_load(&c->poll)) c->stop |= 2;
 }
 
 void run_init(void) {
@@ -90,8 +94,12 @@ static void step(Cpu *c) {
     execute(c, &e->i, c->rip + e->i.len);
 }
 
+void thread_poll(Cpu *c); // nt_thread.c: SuspendThread, TerminateThread
 static void loop(Cpu *c) {
-    while (!c->stop) {
+    for (;;) {
+        if (atomic_load_explicit(&c->poll, memory_order_relaxed)) { c->stop &= ~2u; thread_poll(c); }
+        if (c->stop & 1) break;
+        c->stop = 0;
         if (use_jit) {
             void *code = jit_find(c->rip);
             if (!code) code = jit_block(c->rip);
@@ -118,6 +126,7 @@ u64 guest_call(Cpu *c, u64 fn, int n, const u64 *a) {
     static const u8 g[4] = { RCX, RDX, R8, R9 };
     CallFrame f = { .prev = self->frames, .rsp = c->r[RSP] };
     u64 r[16], rip = c->rip;
+    u32 in_api = atomic_load_explicit(&c->in_api, memory_order_relaxed);
     memcpy(r, c->r, sizeof(r)); // hàm C đang gọi còn đọc tham số của nó trong c->r
     u64 sp = (f.rsp - 8 * (u64)(n < 4 ? 4 : n)) & ~15ull;
     for (int k = 0; k < n; k++) { if (k < 4) c->r[g[k]] = a[k]; else ((u64 *)sp)[k] = a[k]; }
@@ -127,11 +136,14 @@ u64 guest_call(Cpu *c, u64 fn, int n, const u64 *a) {
     c->rip = fn;
     self->frames = &f;
     sigsetjmp(f.jb, 0); // guest_resume quay về đây khi longjmp hay unwind dừng ở khung nằm trong lần gọi này
+    atomic_store(&c->in_api, 0);
     loop(c);
     self->frames = f.prev;
     u64 v = c->r[RAX];
     memcpy(c->r, r, sizeof(r));
     c->rip = rip;
+    c->native++;
+    atomic_store_explicit(&c->in_api, in_api, memory_order_release);
     return v;
 }
 

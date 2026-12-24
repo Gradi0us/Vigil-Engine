@@ -6,6 +6,7 @@
 
 void pe_start(const char *host_exe, bool check_only);
 void seh_install_signals(void);
+void shared_page_init(void);
 
 static void usage(void) {
     puts("vigil-run [lựa chọn] chuong-trinh.exe [tham số của chương trình]\n"
@@ -76,6 +77,7 @@ int main(int argc, char **argv) {
     clock_gettime(CLOCK_MONOTONIC, &began);
     signal(SIGPIPE, SIG_IGN);
     run_init();
+    shared_page_init();
     char exe[4096], win[1100];
     if (!realpath(argv[i], exe)) die("không mở được %s", argv[i]);
     path_win(exe, win, sizeof(win));

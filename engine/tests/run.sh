@@ -1,0 +1,56 @@
+#!/bin/sh
+# Chạy mọi phép thử của engine. Gọi qua `make test`.
+# Mỗi EXE chạy trên bản x64 (thông dịch) và bản ARM64 (dịch mã, qua qemu-aarch64 nếu máy này không phải ARM64).
+cd "$(dirname "$0")/.." || exit 1
+OUT=${OUT:-build}; G=$OUT/guest; T=$OUT/test; mkdir -p "$T"
+export VIGIL_ROOT="$PWD/$T/c"
+X="$OUT/vigil-run"
+if [ "$(uname -m)" = aarch64 ]; then A="$X"; else A="qemu-aarch64 -cpu max -L /usr/aarch64-linux-gnu $OUT/vigil-run-arm64"; fi
+fail=0
+ok() { echo "đạt  $1"; }
+no() { echo "SAI  $1"; fail=1; }
+self() { # EXE tự kiểm: mã thoát 0 là đạt
+    n=$1; shift
+    for k in x64 arm64; do
+        [ $k = x64 ] && R=$X || R=$A
+        if timeout 120 $R "$G/$n.exe" "$@" > "$T/$n.$k.txt" 2> "$T/$n.$k.err"; then ok "$n $k: $(tail -1 "$T/$n.$k.txt" | tr -d '\r')"; else no "$n $k"; grep -a SAI "$T/$n.$k.txt"; tail -3 "$T/$n.$k.err"; fi
+    done
+}
+same() { # so từng byte với bản dịch thẳng cho Linux
+    n=$1; shift
+    "$T/$n.native" "$@" > "$T/$n.want" 2> /dev/null
+    for k in x64 arm64; do
+        [ $k = x64 ] && R=$X || R=$A
+        timeout 180 $R "$G/$n.exe" "$@" 2> "$T/$n.$k.err" | tr -d '\r' > "$T/$n.$k.txt"
+        if cmp -s "$T/$n.want" "$T/$n.$k.txt"; then ok "$n $k: giống hệt bản Linux"; else no "$n $k: khác bản Linux"; diff "$T/$n.want" "$T/$n.$k.txt" | head -5; fi
+    done
+}
+
+echo "== lõi CPU"
+gcc -std=gnu11 -O2 -o "$T/cpu_diff" tests/cpu_diff.c interp.c decode.c -lm && { "$T/cpu_diff" > "$T/cpu_diff.txt" 2>&1 && ok "$(tail -1 "$T/cpu_diff.txt")" || no cpu_diff; } &
+P1=$!
+${ARMCC:-aarch64-linux-gnu-gcc} -std=gnu11 -O2 -o "$T/jit_diff" tests/jit_diff.c jit.c interp.c decode.c -lm -lpthread && { ${A%% "$OUT"*} "$T/jit_diff" > "$T/jit_diff.txt" 2>&1 && ok "$(tail -1 "$T/jit_diff.txt")" || no jit_diff; } &
+P2=$!
+wait $P1; wait $P2
+grep -q " 0 sai" "$T/cpu_diff.txt" || fail=1
+grep -q " 0 sai" "$T/jit_diff.txt" || fail=1
+
+echo "== EXE tự kiểm"
+self files; self sys; self threads; self seh; self gui
+echo "== EXE so với bản Linux"
+gcc -O2 -msse2 -o "$T/cpu.native" guest/cpu.c -lm && same cpu
+gcc -O2 -o "$T/crt.native" guest/crt.c -lm && {
+    "$T/crt.native" > "$T/crt.want" 2> /dev/null
+    for k in x64 arm64; do [ $k = x64 ] && R=$X || R=$A; timeout 60 $R "$G/crt.exe" 2> /dev/null > "$T/crt.$k.txt"; cmp -s "$T/crt.want" "$T/crt.$k.txt" && ok "crt $k: giống hệt bản Linux" || no "crt $k"; done; }
+if command -v x86_64-w64-mingw32-g++-posix > /dev/null; then
+    x86_64-w64-mingw32-g++-posix -std=c++20 -O2 -s -o "$G/cpp.exe" guest/cpp.cpp && g++ -std=c++20 -O2 -o "$T/cpp.native" guest/cpp.cpp -lpthread
+    for d in libstdc++-6.dll libgcc_s_seh-1.dll libwinpthread-1.dll; do cp "$(x86_64-w64-mingw32-g++-posix -print-file-name=$d)" "$G/"; done
+    same cpp
+fi
+if command -v go > /dev/null; then
+    (cd guest/go && GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -ldflags="-s -w" -o "$OLDPWD/$G/go.exe" . && go build -o "$OLDPWD/$T/go.native" .) && same go
+fi
+echo "== hình"
+VIGIL_SHOT="$T/khoi_%d.png:2,30" timeout 100 $A "$G/khoi.exe" 40 > "$T/khoi.txt" 2>&1 && [ -s "$T/khoi_30.png" ] && ok "khoi arm64: $(grep -a khung "$T/khoi.txt" | head -1 | tr -d '\r')" || no "khoi arm64"
+[ $fail = 0 ] && echo "TẤT CẢ ĐẠT" || echo "CÓ PHÉP THỬ SAI"
+exit $fail

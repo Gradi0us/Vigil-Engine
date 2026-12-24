@@ -8,7 +8,7 @@ ARMCC  ?= aarch64-linux-gnu-gcc
 WCC    ?= x86_64-w64-mingw32-gcc
 WCXX   ?= $(shell command -v x86_64-w64-mingw32-g++-posix || echo x86_64-w64-mingw32-g++)
 FLAGS   = -std=gnu11 -O2 -g -Wall -Wextra -I../core -MMD -MP
-SRC     = main run pe decode interp jit nt_core nt_crt nt_crt_stdio nt_thread nt_seh nt_user nt_gdi nt_gui screen
+SRC     = main run pe decode interp jit nt_core nt_crt nt_crt_stdio nt_thread nt_seh nt_shared nt_user nt_gdi nt_gui screen
 X64     = $(SRC:%=$(OUT)/x64/%.o) $(OUT)/x64/nhip.o
 ARM     = $(SRC:%=$(OUT)/arm64/%.o) $(OUT)/arm64/nhip.o
 GUEST   = hello crt files sys threads seh gui khoi cpu

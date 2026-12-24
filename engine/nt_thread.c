@@ -100,7 +100,9 @@ typedef struct ThreadObj {
     Thread *t;
     u32 id, code;
     int stage, prio, tid;
-    _Atomic u32 suspend;
+    _Atomic u32 suspend, parked;      // parked: đang đứng yên ở ranh giới lệnh, trạng thái nằm trọn trong Cpu
+    Lock park;
+    void *pending;                    // SetThreadContext khi luồng còn ở trong API: áp vào lúc nó ra
     u64 affinity, start, param;
     void (*native)(void *);
     sigjmp_buf exit_jb;
@@ -217,7 +219,7 @@ static void run_apcs(ThreadObj *me) {
         guest_call(&self->cpu, x.fn, 3, x.a);
     }
 }
-static void checkpoint(ThreadObj *me) { // SuspendThread và TerminateThread có hiệu lực ở lần gọi chờ kế tiếp
+static void checkpoint(ThreadObj *me) { // trước và sau khi ngủ trong một hàm chờ
     if (!me) return;
     if (me->killed) { me->stage = 3; thread_exit(me->code); }
     for (u32 s; (s = atomic_load(&me->suspend));) futex_wait(&me->suspend, s, -1);
@@ -734,24 +736,96 @@ API(TerminateThread) {
     lock(&big);
     if (!o->done) { o->code = code; o->killed = true; o->done = true; signal_obj(&o->w, &k); if (o->active) finish(o->active, WAIT_AGAIN, &k); }
     unlock(&big); wakes_run(&k);
+    lock(&o->park);
+    if (o->t) atomic_store(&o->t->cpu.poll, 1); // đang chạy thì dừng ở ranh giới lệnh gần nhất
     if (atomic_exchange(&o->suspend, 0)) futex_wake(&o->suspend, INT_MAX);
+    unlock(&o->park);
     obj_put(&o->w.o);
     return 1;
+}
+// ---- dừng thật một luồng đang chạy ----
+// Bên dừng tăng suspend rồi bật poll. Luồng kia thấy poll ở nhánh nhảy ngược gần nhất hoặc khi ra khỏi một hàm API, rồi đứng lại ở thread_poll.
+void ctx_apply(Cpu *c, const void *x);  // nt_seh.c
+u32 thread_suspend(ThreadObj *o);
+u32 thread_resume(ThreadObj *o);
+void thread_poll(Cpu *c);
+int thread_peek(ThreadObj *o, void *out, void (*copy)(Cpu *, void *));
+bool thread_poke(ThreadObj *o, const void *x, size_t n);
+
+void thread_poll(Cpu *c) {
+    ThreadObj *me = cur();
+    for (;;) {
+        if (me && me->killed) { atomic_store(&c->poll, 0); me->stage = 3; thread_exit(me->code); }
+        lock(&me->park);
+        u32 s = atomic_load(&me->suspend);
+        if (!s) {
+            atomic_store(&me->parked, 0); atomic_store(&c->poll, 0);
+            void *x = me->pending; me->pending = NULL;
+            unlock(&me->park);
+            if (x) { ctx_apply(c, x); free(x); }
+            set_mxcsr(c, c->mxcsr); // có thể vừa được luồng khác đổi
+            return;
+        }
+        atomic_store(&me->parked, 1);
+        unlock(&me->park);
+        futex_wake(&me->parked, INT_MAX);
+        futex_wait(&me->suspend, s, -1);
+    }
+}
+u32 thread_suspend(ThreadObj *o) {
+    lock(&o->park);
+    u32 v = atomic_fetch_add(&o->suspend, 1);
+    if (o->t) atomic_store(&o->t->cpu.poll, 1);
+    unlock(&o->park);
+    return v;
+}
+u32 thread_resume(ThreadObj *o) {
+    lock(&o->park);
+    u32 v = atomic_load(&o->suspend);
+    if (v) atomic_store(&o->suspend, v - 1);
+    unlock(&o->park);
+    if (v == 1) futex_wake(&o->suspend, INT_MAX);
+    return v;
+}
+// Chép trạng thái của một luồng đang bị dừng. 1: xong, 2: xong nhưng nó đang ở trong API, 0: không bắt được
+int thread_peek(ThreadObj *o, void *out, void (*copy)(Cpu *, void *)) {
+    Thread *t = o->t;
+    if (!t || o->done) return 0;
+    if (!t->frames) { copy(&t->cpu, out); return 1; } // chưa từng chạy
+    for (i64 until = now_ns() + 200000000;;) {
+        if (atomic_load(&o->parked)) { copy(&t->cpu, out); return 1; }
+        if (atomic_load(&t->cpu.in_api)) {
+            u64 n = atomic_load(&t->cpu.native);
+            copy(&t->cpu, out);
+            atomic_thread_fence(memory_order_seq_cst);
+            if (atomic_load(&t->cpu.in_api) && atomic_load(&t->cpu.native) == n) return 2;
+        }
+        if (now_ns() > until) return 0;
+        for (int i = 0; i < 64; i++) relax();
+        if (!atomic_load(&o->parked)) futex_wait(&o->parked, 0, now_ns() + 50000);
+    }
+}
+bool thread_poke(ThreadObj *o, const void *x, size_t n) {
+    Thread *t = o->t;
+    if (!t || o->done || !atomic_load(&o->suspend)) return false;
+    lock(&o->park);
+    bool here = atomic_load(&o->parked) || !t->frames, ok = true;
+    if (here) ctx_apply(&t->cpu, x);
+    else { void *p = malloc(n); ok = p && atomic_load(&t->cpu.in_api); if (ok) { memcpy(p, x, n); free(o->pending); o->pending = p; } else free(p); }
+    unlock(&o->park);
+    return ok;
 }
 API(ResumeThread) {
     ThreadObj *o = thread_arg(c, 0);
     if (!o) return ~0u;
-    u32 v = atomic_load(&o->suspend);
-    while (v && !atomic_compare_exchange_weak(&o->suspend, &v, v - 1)) { }
-    if (v == 1) futex_wake(&o->suspend, INT_MAX);
+    u32 v = thread_resume(o);
     obj_put(&o->w.o);
     return v;
 }
 API(SuspendThread) {
     ThreadObj *o = thread_arg(c, 0);
     if (!o) return ~0u;
-    u32 v = atomic_fetch_add(&o->suspend, 1);
-    if (o == cur()) checkpoint(o);
+    u32 v = thread_suspend(o); // tự dừng mình thì có hiệu lực ngay khi ra khỏi hàm này
     obj_put(&o->w.o);
     return v;
 }

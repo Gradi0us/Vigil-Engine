@@ -1589,6 +1589,17 @@ AW(GetVolumeInformation) {
     if (P(void, 6)) str_out(P(void, 6), U32(7), "NTFS", w);
     return 1;
 }
+F(GetVolumeInformationByHandleW) {
+    File *f = (File *)handle_get(arg(c, 0), OBJ_FILE);
+    if (!f) return 0;
+    obj_put(&f->o);
+    if (P(void, 1)) str_out(P(void, 1), U32(2), "Vigil", true);
+    if (P(u32, 3)) *P(u32, 3) = VOL_SERIAL;
+    if (P(u32, 4)) *P(u32, 4) = 255;
+    if (P(u32, 5)) *P(u32, 5) = 0x3E706FF & ~0x90000u;
+    if (P(void, 6)) str_out(P(void, 6), U32(7), "NTFS", true);
+    return 1;
+}
 AW(GetVolumePathName) { STR(p, 0); char f[PMAX]; if (!p || !path_full(p, f, sizeof f)) return fail(c, E_NAME); f[3] = 0; if (U32(2) < 4) return fail(c, E_TOOLONG); str_out(P(void, 1), U32(2), f, w); return 1; }
 AW(SetVolumeLabel) { return fail(c, E_ACCESS); }
 AW(QueryDosDevice) { STR(p, 0); if (!p) return fail(c, E_SMALLBUF); int d = drive_of(p); if (d != 'C' && d != 'Z') return fail(c, E_NOFILE); u32 r = str_out(P(void, 1), U32(2), d == 'C' ? "\\Device\\HarddiskVolume1" : "\\Device\\HarddiskVolume2", w); if (r >= U32(2)) return fail(c, E_SMALLBUF); return r + 2; }
@@ -3629,6 +3640,43 @@ static u64 nt_open(Cpu *c, u32 share, u32 disp, u32 opt, u32 attr) {
 }
 F(NtCreateFile) { return nt_open(c, U32(6), U32(7), U32(8), U32(5)); }
 F(NtOpenFile) { return nt_open(c, U32(4), 1, U32(5), 0); }
+// Lớp thông tin của tệp: Go và vài bộ cài gọi thẳng ntdll
+F(NtQueryInformationFile) {
+    u64 *io = P(u64, 1); u8 *b = P(u8, 2); u32 n = U32(3), k = U32(4), old = get_err(c); struct stat st;
+    File *f = (File *)handle_get(arg(c, 0), OBJ_FILE);
+    set_err(c, old);
+    if (!f) return ST_HANDLE;
+    static const u8 need[36] = { [4] = 40, [5] = 24, [6] = 8, [7] = 4, [8] = 4, [14] = 8, [16] = 4, [17] = 4, [35] = 8 };
+    u32 r = k >= sizeof need || !need[k] ? ST_BADCLASS : n < need[k] ? ST_INFOLEN : fstat(f->fd, &st) ? ST_HANDLE : 0;
+    if (!r) {
+        memset(b, 0, need[k]); u64 q[5] = { 0 }; bool dir = S_ISDIR(st.st_mode);
+        switch (k) {
+        case 4: q[0] = q[1] = q[2] = q[3] = (u64)st.st_mtim.tv_sec * 10000000 + (u64)st.st_mtim.tv_nsec / 100 + 116444736000000000ull; q[4] = dir ? 0x10 : 0x80; memcpy(b, q, 40); break;
+        case 5: q[0] = (u64)st.st_blocks * 512; q[1] = (u64)st.st_size; memcpy(b, q, 16); b[16] = (u8)st.st_nlink; b[21] = dir; break;
+        case 6: q[0] = st.st_ino; memcpy(b, q, 8); break;
+        case 8: { u32 v = f->access; memcpy(b, &v, 4); break; }
+        case 14: { off_t at = lseek(f->fd, 0, SEEK_CUR); q[0] = at < 0 ? 0 : (u64)at; memcpy(b, q, 8); break; }
+        case 16: { u32 v = 0x20; memcpy(b, &v, 4); break; } // FILE_SYNCHRONOUS_IO_NONALERT
+        case 35: { u32 v = dir ? 0x10 : 0x80; memcpy(b, &v, 4); break; }
+        default: break;
+        }
+        io[1] = need[k];
+    }
+    io[0] = r; obj_put(&f->o);
+    return r;
+}
+F(NtSetInformationFile) {
+    static const u8 map[21] = { [4] = 1, [10] = 4, [13] = 5, [19] = 6, [20] = 7 }; // lớp của NT -> lớp của SetFileInformationByHandle, cộng 1
+    u64 *io = P(u64, 1); u32 k = U32(4);
+    if (k == 14) { File *f = (File *)handle_get(arg(c, 0), OBJ_FILE); if (!f) return ST_HANDLE; lseek(f->fd, *P(i64, 2), SEEK_SET); obj_put(&f->o); io[0] = io[1] = 0; return 0; }
+    if (k == 41 || k == 16) { io[0] = io[1] = 0; return 0; } // FileIoCompletionNotificationInformation, FileModeInformation
+    if (k >= sizeof map || !map[k]) return ST_BADCLASS;
+    u64 fn = api_address("kernel32", "SetFileInformationByHandle"), a[4] = { arg(c, 0), map[k] - 1u, arg(c, 2), U32(3) }; u32 old = get_err(c);
+    bool ok = fn && (u32)guest_call(c, fn, 4, a);
+    u32 r = ok ? 0 : to_status(get_err(c));
+    set_err(c, old); io[0] = r; io[1] = 0;
+    return r;
+}
 #define f_RtlGetNativeSystemInformation f_NtQuerySystemInformation
 
 // ======== bảng xuất ========
@@ -3669,7 +3717,7 @@ const Api api_core[] = {
     K(FindClose) K2(FindFirstChangeNotification) K(ReadDirectoryChangesW) K(FindFirstStreamW) K2(DeleteFile) K2(RemoveDirectory) K2(CreateDirectory) K2(CreateDirectoryEx) K2(MoveFile) K2(MoveFileEx)
     K2(MoveFileWithProgress) K2(CopyFile) K2(CopyFileEx) K2(ReplaceFile) K2(CreateHardLink) K2(CreateSymbolicLink) K2(GetFileAttributes) K2(GetFileAttributesEx) K2(SetFileAttributes)
     K(GetFileInformationByHandleEx) K(SetFileInformationByHandle) K2(GetFinalPathNameByHandle) K2(GetDriveType) K(GetLogicalDrives) K2(GetLogicalDriveStrings) K2(GetDiskFreeSpaceEx)
-    K2(GetDiskFreeSpace) K2(GetVolumeInformation) K2(GetVolumePathName) K2(SetVolumeLabel) K2(QueryDosDevice) K(CreatePipe) K(PeekNamedPipe) K2(CreateNamedPipe) K2(WaitNamedPipe)
+    K2(GetDiskFreeSpace) K2(GetVolumeInformation) K(GetVolumeInformationByHandleW) K2(GetVolumePathName) K2(SetVolumeLabel) K2(QueryDosDevice) K(CreatePipe) K(PeekNamedPipe) K2(CreateNamedPipe) K2(WaitNamedPipe)
     K(SetNamedPipeHandleState) K(DeviceIoControl) K2(CreateFileMapping) K(CreateFileMapping2) K(CreateFileMappingFromApp) K2(OpenFileMapping) K(MapViewOfFile) K(MapViewOfFileEx)
     K(MapViewOfFileFromApp) K(UnmapViewOfFile) K(UnmapViewOfFileEx) K(UnmapViewOfFile2) K(FlushViewOfFile) K(GetStdHandle) K(SetStdHandle) K2(WriteConsole) K2(ReadConsole) K(GetConsoleMode)
     K(SetConsoleMode) K(GetConsoleScreenBufferInfo) K(GetConsoleScreenBufferInfoEx) K(GetLargestConsoleWindowSize) K(GetConsoleCursorInfo) K(SetConsoleCursorInfo) K(SetConsoleTextAttribute)
@@ -3737,7 +3785,7 @@ const Api api_core[] = {
     N(RtlInitUnicodeString) N(RtlInitAnsiString) N(RtlAnsiStringToUnicodeString) N(RtlUnicodeStringToAnsiString) N(RtlFreeUnicodeString) N(RtlFreeAnsiString) N(RtlCompareUnicodeString)
     N(RtlEqualUnicodeString) N(RtlUpcaseUnicodeChar) N(RtlDowncaseUnicodeChar) N(RtlAllocateHeap) N(RtlFreeHeap) N(RtlReAllocateHeap) N(RtlSizeHeap) N(RtlValidateHeap) N(RtlZeroMemory)
     N(RtlFillMemory) N(RtlMoveMemory) N(RtlCopyMemory) N(RtlCompareMemory) N(RtlRandomEx) N(RtlRandom) N(RtlUniform) N(RtlTimeToSecondsSince1970) N(RtlSecondsSince1970ToTime)
-    N(RtlFlushSecureMemoryCache) N(NtReadFile) N(NtWriteFile) N(NtCreateFile) N(NtOpenFile) N(RtlGetNativeSystemInformation)
+    N(RtlFlushSecureMemoryCache) N(NtReadFile) N(NtWriteFile) N(NtCreateFile) N(NtOpenFile) N(NtQueryInformationFile) N(NtSetInformationFile) N(RtlGetNativeSystemInformation)
     B(BCryptGenRandom) B(BCryptOpenAlgorithmProvider) B(BCryptCloseAlgorithmProvider)
     BP(ProcessPrng)
     L2(PathFileExists) L2(PathIsDirectory) L2(PathFindFileName) L2(PathFindExtension) L2(PathCombine) L2(PathAppend) L2(PathCanonicalize) L2(PathRemoveFileSpec) L2(PathRemoveExtension)

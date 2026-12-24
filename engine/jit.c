@@ -78,7 +78,7 @@ static inline int LG(int size) { return __builtin_ctz(size | 32); }
 #endif
 enum { REGION = JIT_REGION, MAXI = 128, ROOM = 128 << 10, LOOK_BITS = 17, LOOK = 1 << LOOK_BITS, HASH = 1 << 16 };
 typedef struct Block { u64 rip; void *code; struct Block *next; } Block;
-typedef struct { u64 rip; u32 *at; i64 rx; int next; } Link;    // chỗ nhảy đang chờ khối đích
+typedef struct { u64 rip; u32 *at; i64 rx; int next; bool loop; } Link; // chỗ nhảy đang chờ khối đích; loop: vào bằng lối có dò dừng
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static u32 *ep, *ep_end;                                       // chỗ ghi tiếp
 static i64 rx;                                                 // địa chỉ chạy trừ địa chỉ ghi
@@ -145,8 +145,8 @@ static bool addi(int sz, bool sub, bool fl, int d, int n, i64 v) {
 // ---- trạng thái khi dịch một khối ----
 enum { LC = 1, LZ = 2, LN = 4, LV = 8, LP = 16, LALL = 31 };          // CF ZF SF OF PF
 enum { N_NONE, N_ADD, N_SUB, N_LOGIC, N_FCMP, N_REG, N_BIT };         // NZCV của ARM đang giữ cờ kiểu gì
-enum { C_EXIT, C_MISS, C_SLOW };
-typedef struct { u32 *site, *back; u64 rip; u8 what, nat; const Insn *i; u64 next; } Cold;
+enum { C_EXIT, C_MISS, C_SLOW, C_POLL };
+typedef struct { u32 *site, *back; u64 rip; u8 what, nat; bool loop; const Insn *i; u64 next; } Cold;
 typedef struct { u32 *site; u64 v[2]; bool q; } Lit;
 typedef struct { u32 *site; Insn i; u64 rip, next; } Rec;             // theo sau khối: bản sao lệnh cho execute()
 static Insn in[MAXI]; static u64 at[MAXI + 1]; static u8 lo[MAXI], taken[MAXI]; static int n_in, cur;
@@ -361,7 +361,7 @@ static Block *find(u64 rip) {
     for (Block *b = atomic_load_explicit(&hash[(rip ^ rip >> 16) & (HASH - 1)], memory_order_acquire); b; b = b->next) if (b->rip == rip) return b;
     return NULL;
 }
-static void wait_link(u64 rip, u32 *site) {
+static void wait_link(u64 rip, u32 *site, bool loop) {
     if (nlinks == caplinks) {
         int cap = caplinks ? caplinks * 2 : 1024;
         Link *p = realloc(links, cap * sizeof *p);
@@ -369,21 +369,26 @@ static void wait_link(u64 rip, u32 *site) {
         links = p; caplinks = cap;
     }
     int h = (rip ^ rip >> 16) & (HASH - 1);
-    links[nlinks] = (Link){ rip, site, rx, linkhead[h] };
+    links[nlinks] = (Link){ rip, site, rx, linkhead[h], loop };
     linkhead[h] = ++nlinks;
 }
 static u64 target_code(u64 rip) { if (rip == block_rip) return block_code; Block *b = find(rip); return b ? (u64)b->code : 0; }
 // x là lệnh nhảy (có hoặc không điều kiện) chưa có đích. spill: ở đích cần cờ chuẩn mà ở đây chưa có
 static void branch(u32 x, u64 rip, bool spill) {
+    bool loop = cur < n_in && rip <= at[cur] && in[cur].op != O_CALL;   // nhảy ngược: vào khối đích bằng lối có dò dừng
     u32 *s = fwd(x);
     u64 to = target_code(rip);
-    if (to && !spill && reach(s, rx, to)) { set_at(s, to); return; }
-    cold[ncold++] = (Cold){ .site = s, .rip = rip, .what = C_EXIT, .nat = spill ? nat : N_NONE };
+    if (to && !spill && reach(s, rx, to)) { set_at(s, to - 8 * loop); return; }
+    cold[ncold++] = (Cold){ .site = s, .rip = rip, .what = C_EXIT, .nat = spill ? nat : N_NONE, .loop = loop };
 }
 static void indirect(void) { // tới rip trong x16
+    if (in[cur].op == O_JMP) {                                          // vòng lặp khép bằng nhảy gián tiếp, như bảng rẽ của trình thông dịch
+        cpu_ld(2, TB, offsetof(Cpu, poll));
+        cold[ncold++] = (Cold){ .site = fwd(cbz(4, true, TB)), .what = C_MISS };
+    }
     bf(A_UBFM, 4, TB, TA, 0, LOOK_BITS - 1);
     w(A_LDST_R | 3u << 30 | 1u << 22 | 1u << 12 | TB << 16 | RLOOK << 5 | TB);
-    w(A_LDST_S | 3u << 30 | 1u << 22 | (0x1f8u) << 12 | TB << 5);
+    w(A_LDST_S | 3u << 30 | 1u << 22 | (0x1f0u) << 12 | TB << 5);
     r3(A_SUB | SF(8), 0, 0, TA);
     cold[ncold++] = (Cold){ .site = fwd(cbz(8, true, 0)), .what = C_MISS };
     r2(A_BR, 0, TB);
@@ -406,6 +411,7 @@ static void finish_cold(void) {
         Cold *c = &cold[k];
         set_at(c->site, here());
         if (c->what == C_MISS) { w(branch_to(A_B, st_exit)); continue; }
+        if (c->what == C_POLL) { lit_load(TA, c->rip, 0, false); w(branch_to(A_B, st_exit)); continue; }
         if (c->what == C_SLOW) {
             rec_ref(c->i, c->next); w(branch_to(A_BL, st_help));
             if (c->nat == N_SUB) { logi(4, 2, 0, RNZ, FC); w(A_MSR_NZCV); } else if (c->nat) w(A_MSR_NZCV | RNZ); // về đúng trạng thái NZCV của đường chính
@@ -415,8 +421,8 @@ static void finish_cold(void) {
         if (c->nat) canon_from(c->nat);
         u64 to = target_code(c->rip);
         u32 *b = fwd(A_B | 1);                                          // chỗ vá: lúc đầu nhảy sang lệnh kế
-        if (to && reach(b, rx, to)) { set_at(b, to); continue; }
-        if (!to) { wait_link(c->rip, b); if (!c->nat) wait_link(c->rip, c->site); }
+        if (to && reach(b, rx, to)) { set_at(b, to - 8 * c->loop); continue; }
+        if (!to) { wait_link(c->rip, b, c->loop); if (!c->nat) wait_link(c->rip, c->site, c->loop); }
         lit_load(TA, c->rip, 0, false);
         w(branch_to(A_B, st_look));
     }
@@ -1517,7 +1523,10 @@ static void *build(u64 rip) {
     *head = (Head){ 0, 0, (u32)n_in, 0, rip };                                // rip đứng ngay trước mã: indirect() so lại chỗ này
     ep += sizeof(Head) / 4;
     u32 *start = ep;
-    block_rip = rip; block_code = here();
+    block_rip = rip;
+    cpu_ld(2, TB, offsetof(Cpu, poll));                                 // lối vào dành cho nhánh nhảy ngược: vòng lặp nào cũng đi qua đây
+    cold[ncold++] = (Cold){ .site = fwd(cbz(4, true, TB)), .rip = rip, .what = C_POLL };
+    block_code = here();
     nat = N_NONE; canon = true; k24ok = false; skip = 0; gnew = vnew = 0;
     memset(gz, 0, sizeof gz); memset(vz, 0, sizeof vz);
     for (cur = 0; cur < n_in; cur++) {
@@ -1577,14 +1586,16 @@ static void stubs(void) { // các đoạn dùng chung, mỗi vùng mã một b�
     r2(A_BR, 0, 23);
 
     st_look = here();                                                   // tới rip trong x16
+    cpu_ld(2, TB, offsetof(Cpu, poll));
+    u32 *poll = fwd(cbz(4, true, TB));
     bf(A_UBFM, 4, TB, TA, 0, LOOK_BITS - 1);
     w(A_LDST_R | 3u << 30 | 1u << 22 | 1u << 12 | TB << 16 | RLOOK << 5 | TB);
-    w(A_LDST_S | 3u << 30 | 1u << 22 | 0x1f8u << 12 | TB << 5);
+    w(A_LDST_S | 3u << 30 | 1u << 22 | 0x1f0u << 12 | TB << 5);
     r3(A_SUB | SF(8), 0, 0, TA);
     u32 *miss = fwd(cbz(8, true, 0));
     r2(A_BR, 0, TB);
 
-    bind(miss);
+    bind(miss); bind(poll);
     st_exit = here();
     save_state();
     cpu_st(3, TA, offsetof(Cpu, rip));
@@ -1640,7 +1651,7 @@ static bool new_region(void) {
     stubs();
     if (!nowhere) {
         while (here() & 7) w(0);
-        w(~0u); w(~0u); nowhere = (void *)here();
+        w(~0u); w(~0u); w(0); w(0); nowhere = (void *)here();
         w(branch_to(A_B, st_exit));
         for (int k = 0; k < LOOK; k++) atomic_store_explicit(&look[k], nowhere, memory_order_relaxed);
     }
@@ -1690,7 +1701,7 @@ void *jit_block(u64 rip) {
             for (int *p = &linkhead[h]; *p; ) {                         // nối các chỗ đang chờ khối này
                 Link *l = &links[*p - 1];
                 if (l->rip != rip) { p = &l->next; continue; }
-                if (reach(l->at, l->rx, (u64)code)) { i64 keep = rx; rx = l->rx; set_at(l->at, (u64)code); clear_cache((u64)l->at + rx, 4); rx = keep; }
+                if (reach(l->at, l->rx, (u64)code)) { i64 keep = rx; rx = l->rx; set_at(l->at, (u64)code - 8 * l->loop); clear_cache((u64)l->at + rx, 4); rx = keep; }
                 *p = l->next;
             }
         }
