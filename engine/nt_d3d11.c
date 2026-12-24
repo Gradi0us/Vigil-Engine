@@ -30,6 +30,7 @@ struct Res {
     u32 w, h, d, layers, mips, fmt, samples, quality, usage, bind, cpu, misc, stride, layout, evict; float min_lod;
     _Atomic u32 nsrv, nout;                         // đang gắn làm đầu vào, đầu ra ở mọi ngữ cảnh: 0 thì khỏi dò xung đột
     _Atomic u32 nview;                              // số view chương trình còn cầm: ResizeBuffers phải từ chối
+    Res *uv; u8 *flat; u32 flat_row, flat_how;      // NV12, P010: ảnh thật là hai ảnh thường, Y ở đây và UV (nửa cỡ) ở uv. flat: vùng liền cả hai lớp đưa cho chương trình lúc Map
 }; // from: bản gốc khi mở bằng OpenSharedResource. share: handle đã phát
 typedef struct { Ob o; Res *res; GView *v; u32 desc[8]; u32 mip, mips, layer, layers; bool rd, rs; GBuf *counter; } View;
 typedef struct { Ob o; GShader *s, *_Atomic two, *_Atomic ms[6]; void *blob; size_t size; bool uav, dual, count; } Sha; // ms: bản cho đích 2, 4, 8, 16, 32 mẫu khi shader hỏi số mẫu (count). two: bản trộn hai nguồn, dịch lúc cần; blob giữ lại cho việc đó
@@ -81,8 +82,9 @@ static u32 ob_add(void *p) {
 static u32 ob_rel(void *p) {
     Ob *o = p; if (!o) return 0;
     u64 was = atomic_load_explicit(&o->ref, memory_order_relaxed);
-    do { if (!(u32)was) return 0; } while (!atomic_compare_exchange_weak_explicit(&o->ref, &was, was - 1, memory_order_acq_rel, memory_order_relaxed)); // chương trình thả thừa: bỏ qua
-    if ((u32)was == 1) { view_count(o, -1); Dv *d = o->kind == K_DEV ? NULL : o->dev; if (was == 1) ob_destroy(o); if (d) ob_rel(d); }
+    do { if (!(u32)was) return 0; } while (!atomic_compare_exchange_weak_explicit(&o->ref, &was, was - 1 + ((u32)was == 1 ? HOLD : 0), memory_order_acq_rel, memory_order_relaxed)); // chương trình thả thừa: bỏ qua
+    // lượt cuối đổi thành một lượt giữ trong: luồng khác (fence_thread, context khác) có thể thả nốt lượt của nó và free(o) khi ta còn đang đọc o
+    if ((u32)was == 1) { view_count(o, -1); Dv *d = o->kind == K_DEV ? NULL : o->dev; ob_drop(o); if (d) ob_rel(d); }
     return (u32)was - 1;
 }
 static void *ob_new(Dv *d, size_t size, int kind, int sub) {
@@ -184,8 +186,21 @@ static u32 make_buffer(Dv *d, u32 size, u32 usage, u32 bind, u32 cpu, u32 misc, 
     return (u32)give(out, r);
 }
 static Keyed *keyed_new(void);
+static u32 make_tex(Dv *d, int kind, Res t, const Init11 *init, void **out);
+enum { NV12 = 103, P010 = 104, P016 = 105 };
+static inline bool planar(u32 fmt) { return fmt >= NV12 && fmt <= P016; }
+static u32 make_planar(Dv *d, int kind, Res t, const Init11 *init, void **out) {
+    if (kind != K_TEX2 || !t.w || !t.h || (t.w | t.h) & 1 || t.mips > 1 || t.samples != 1 || t.layers > 2048 || t.bind & ~(u32)(B_SRV | B_RT | B_UAV) || t.misc) return E_INVALIDARG;
+    bool ten = t.fmt != NV12; u32 fmt = t.fmt; t.mips = 1; t.fmt = ten ? 56 : 61; Res c = t; c.fmt = ten ? 35 : 49; c.w /= 2; c.h /= 2; void *y = NULL, *uv = NULL; Init11 *two = NULL; // R16_UNORM và R16G16_UNORM, hay R8_UNORM và R8G8_UNORM
+    if (init && !(two = malloc(2ul * t.layers * sizeof *two + 1))) return E_OUTOFMEMORY;
+    if (init) for (u32 k = 0; k < t.layers; k++) { two[k] = two[t.layers + k] = init[k]; if (init[k].p) two[t.layers + k].p += (u64)init[k].row * t.h; } // lớp UV nằm ngay sau lớp Y, cùng số byte mỗi hàng
+    u32 e = make_tex(d, kind, t, two, out ? &y : NULL); if (!e) e = make_tex(d, kind, c, two ? two + t.layers : NULL, &uv); free(two);
+    if (e || !out) { ob_rel(y); return e; }
+    ob_hold(uv); ob_rel(uv); Res *r = y; r->uv = uv; r->fmt = fmt; return (u32)give(out, r); // uv chỉ sống theo ảnh Y, không giữ thiết bị
+}
 static u32 make_tex(Dv *d, int kind, Res t, const Init11 *init, void **out) { // t: chỉ các trường mô tả
     if (out) *out = NULL;
+    if (planar(t.fmt)) return make_planar(d, kind, t, init, out);
     u32 most = t.w > t.h ? t.w : t.h, full = 1; if (kind == K_TEX3 && t.d > most) most = t.d;
     while (full < 32 && most >> full) full++;
     if (!t.mips) t.mips = full;
@@ -234,6 +249,8 @@ F(v_GetDesc1) { View *v = P(View, 0); memcpy(P(void, 1), v->desc, v->o.kind == K
 F(v10_GetDsvDesc) { View *v = P(View, 0); u32 *d = P(u32, 1); d[0] = v->desc[0]; d[1] = v->desc[1]; memcpy(d + 2, v->desc + 3, 12); return 0; }
 
 static bool stencil_view(u32 f) { return f == 22 || f == 47; } // X32_TYPELESS_G8X24_UINT, X24_TYPELESS_G8_UINT
+static u32 family(u32 f);
+static Res *plane_of(Res *r, u32 fmt) { if (!r->uv) return r; bool ten = r->fmt != 103; u32 f = family(fmt); return f == family(ten ? 56 : 61) ? r : f == family(ten ? 35 : 49) ? r->uv : NULL; } // định dạng của view chọn lớp, đúng như Windows
 static u32 family(u32 f) { const DxFmt *x = dx_format(f); return x && x->typeless ? x->typeless : f; }
 static u32 make_view(Dv *d, Res *r, int kind, const u32 *in, int words, void **out) {
     static const u32 need[4] = { B_SRV, B_UAV, B_RT, B_DS }, use[4] = { G_SRV, G_UAV, G_RT, G_DEPTH };
@@ -285,7 +302,8 @@ static u32 make_view(Dv *d, Res *r, int kind, const u32 *in, int words, void **o
         if (t.mips > r->mips - t.mip) { if (t.mips != ~0u) return E_INVALIDARG; t.mips = r->mips - t.mip; }
         if (k != K_TEX3) { if (t.layer >= r->layers) return E_INVALIDARG; if (t.layers > r->layers - t.layer) { if (t.layers != ~0u) return E_INVALIDARG; t.layers = r->layers - t.layer; } }
         if (!t.mips || !t.layers) return E_INVALIDARG;
-        if (family(v[0]) != family(r->fmt)) return E_INVALIDARG;
+        Res *pl = plane_of(r, v[0]); if (!pl || (!r->uv && family(v[0]) != family(r->fmt))) return E_INVALIDARG;
+        g.tex = pl->t;
         g.map = (VkComponentMapping){ 0, 0, 0, 0 };
         if (r->bind & B_DS) { // ảnh chiều sâu: Vulkan bắt view cùng định dạng, chọn mặt bằng aspect
             g.fmt = r->f->depth;
@@ -955,12 +973,26 @@ static u32 map_res(Cx *x, Res *r, u32 sub, u32 type, u32 flags, Mapped *m) {
     if (r->usage == U_DYNAMIC) { if (type < 4 || (type == 5 && r->t)) return E_INVALIDARG; }
     else if (r->usage != U_STAGING || type > 3 || x->deferred || (type != 2 && !(r->cpu & CPU_READ)) || (type != 1 && !(r->cpu & CPU_WRITE))) return E_INVALIDARG;
     void *p = NULL; if (x->deferred) part_to(x, NULL, false); // Map không chịu SetPredication
+    if (r->uv) { // hai lớp nằm ở hai ảnh: đưa một vùng liền, Unmap thì trả về từng lớp
+        u32 bpp = r->f->bytes, row = (r->w * bpp + 255) & ~255u, wait = 0; if (!r->flat && !(r->flat = calloc(r->layers, (size_t)row * r->h / 2 * 3))) return E_OUTOFMEMORY;
+        u8 *to = r->flat + (size_t)row * r->h / 2 * 3 * sub; r->flat_row = row; r->flat_how = type;
+        if (type < 4) for (int k = 0; k < 2; k++) { Res *q = k ? r->uv : r; u32 a, b; if (!gfx_map_tex(x->g, q->t, 0, sub, 0, flags != 0, &p, &a, &b) || !p) { wait = 1; break; } for (u32 h = 0; h < q->h; h++) memcpy(to + (size_t)row * (h + (k ? r->h : 0)), (u8 *)p + (size_t)a * h, (size_t)q->w * q->f->bytes); gfx_unmap_tex(x->g, q->t, 0, sub); }
+        if (wait) return flags ? DXGI_ERROR_WAS_STILL_DRAWING : E_OUTOFMEMORY;
+        *m = (Mapped){ (u64)to, row, row * r->h / 2 * 3 }; return D3D_OK;
+    }
     if (r->b) { if (!gfx_map_buf(x->g, r->b, (int)type - 1, flags != 0, &p)) return flags ? DXGI_ERROR_WAS_STILL_DRAWING : E_OUTOFMEMORY; m->row = m->slice = r->w; }
     else if (!gfx_map_tex(x->g, r->t, sub_mip(r, sub), sub_layer(r, sub), (int)type - 1, flags != 0, &p, &m->row, &m->slice)) return flags ? DXGI_ERROR_WAS_STILL_DRAWING : E_OUTOFMEMORY;
     if (!p) return E_OUTOFMEMORY;
     m->p = (u64)p; return D3D_OK;
 }
-static void unmap_res(Cx *x, Res *r, u32 sub) { if (!r || (r->usage != U_DYNAMIC && r->usage != U_STAGING) || sub >= r->mips * r->layers) return; if (r->b) gfx_unmap_buf(x->g, r->b); else gfx_unmap_tex(x->g, r->t, sub_mip(r, sub), sub_layer(r, sub)); }
+static void unmap_res(Cx *x, Res *r, u32 sub) {
+    if (!r || (r->usage != U_DYNAMIC && r->usage != U_STAGING) || sub >= r->mips * r->layers) return;
+    if (r->uv) {
+        if (!r->flat || r->flat_how == 1) return;
+        const u8 *from = r->flat + (size_t)r->flat_row * r->h / 2 * 3 * sub; for (int k = 0; k < 2; k++) { Res *q = k ? r->uv : r; void *p; u32 a, b; if (!gfx_map_tex(x->g, q->t, 0, sub, r->usage == U_DYNAMIC ? 3 : 1, false, &p, &a, &b) || !p) return; for (u32 h = 0; h < q->h; h++) memcpy((u8 *)p + (size_t)a * h, from + (size_t)r->flat_row * (h + (k ? r->h : 0)), (size_t)q->w * q->f->bytes); gfx_unmap_tex(x->g, q->t, 0, sub); }
+        return;
+    }
+    if (r->b) gfx_unmap_buf(x->g, r->b); else gfx_unmap_tex(x->g, r->t, sub_mip(r, sub), sub_layer(r, sub)); }
 F(c_Map) { return map_res(cx_of(c), P(Res, 1), U32(2), U32(3), U32(4), P(Mapped, 5)); }
 F(c_Unmap) { unmap_res(cx_of(c), P(Res, 1), U32(2)); return 0; }
 F(b10_Map) { Mapped m; u32 r = map_res(P(Ob, 0)->dev->imm, P(Res, 0), 0, U32(1), U32(2), &m); if (P(u64, 3)) *P(u64, 3) = m.p; return r; }
@@ -970,7 +1002,9 @@ F(t110_Map) { Mapped m; u32 r = map_res(P(Ob, 0)->dev->imm, P(Res, 0), U32(1), U
 F(t210_Map) { Mapped m; u32 r = map_res(P(Ob, 0)->dev->imm, P(Res, 0), U32(1), U32(2), U32(3), &m); if (P(void, 4)) memcpy(P(void, 4), &m, 12); return r; } // {pData, RowPitch}
 F(t310_Map) { return map_res(P(Ob, 0)->dev->imm, P(Res, 0), U32(1), U32(2), U32(3), P(Mapped, 4)); }
 
+static Box half(const Box *b) { return (Box){ b->left / 2, b->top / 2, b->front, (b->right + 1) / 2, (b->bottom + 1) / 2, b->back }; }
 static void copy_region(Cx *x, Res *d, u32 ds, u32 dx, u32 dy, u32 dz, Res *s, u32 ss, const Box *b) {
+    if (d && s && (d->uv || s->uv)) { if (!d->uv || !s->uv || d->fmt != s->fmt) return; if (d->usage != U_IMMUTABLE) { Box h; if (b) h = half(b); copy_region(x, d->uv, ds, dx / 2, dy / 2, dz, s->uv, ss, b ? &h : NULL); } }
     if (!d || !s || d->usage == U_IMMUTABLE || ds >= d->mips * d->layers || ss >= s->mips * s->layers || (d->b != NULL) != (s->b != NULL)) return;
     if (b && (b->left >= b->right || b->top >= b->bottom || b->front >= b->back)) return;
     if (d->b) {
@@ -999,6 +1033,7 @@ static u64 update(Cx *x, Res *d, u32 sub, const Box *b, const void *p, u32 row, 
     if (!d || !p || d->usage == U_IMMUTABLE || d->usage == U_DYNAMIC || sub >= d->mips * d->layers || (b && (b->left >= b->right || b->top >= b->bottom || b->front >= b->back))) return 0;
     if (d->b) { u32 a = b ? b->left : 0, e = b && b->right < d->w ? b->right : d->w; if (a < e) gfx_update_buf(x->g, d->b, a, e - a, p); return 0; }
     if (d->samples > 1 || d->bind & B_DS) return 0;
+    if (d->uv) { Box h; if (b) h = half(b); u32 n = b ? (b->bottom < d->h ? b->bottom : d->h) - (b->top < d->h ? b->top : d->h) : d->h; update(x, d->uv, sub, b ? &h : NULL, (const u8 *)p + (size_t)row * n, row, slice); }
     u32 m = sub_mip(d, sub), w = mip_of(d->w, m), h = mip_of(d->h, m), z = mip_of(d->d, m);
     VkOffset3D at = { 0, 0, 0 }; VkExtent3D e = { w, h, z };
     if (b) { if (b->left >= w || b->top >= h || b->front >= z || b->left % d->f->bw || b->top % d->f->bh) return 0; at = (VkOffset3D){ (i32)b->left, (i32)b->top, (i32)b->front }; e = (VkExtent3D){ (b->right < w ? b->right : w) - b->left, (b->bottom < h ? b->bottom : h) - b->top, (b->back < z ? b->back : z) - b->front }; }
@@ -1144,6 +1179,7 @@ F(d_CheckMS1) { u32 *q = P(u32, 4); if (!q) return E_INVALIDARG; *q = 0; const D
 enum { FS_BUFFER = 1, FS_VB = 2, FS_IB = 4, FS_SO = 8, FS_1D = 0x10, FS_2D = 0x20, FS_3D = 0x40, FS_CUBE = 0x80, FS_LOAD = 0x100, FS_SAMPLE = 0x200, FS_CMP = 0x400, FS_MIP = 0x1000, FS_AUTOGEN = 0x2000, FS_RT = 0x4000, FS_BLEND = 0x8000, FS_DS = 0x10000,
     FS_LOCK = 0x20000, FS_RESOLVE = 0x40000, FS_DISPLAY = 0x80000, FS_CAST = 0x100000, FS_MSRT = 0x200000, FS_MSLOAD = 0x400000, FS_GATHER = 0x800000, FS_BBCAST = 0x1000000, FS_UAV = 0x2000000, FS_GATHERCMP = 0x4000000 };
 static u32 format_support(Dv *d, u32 fmt, u32 *two) {
+    if (planar(fmt)) { *two = 0; return FS_2D | FS_LOAD | FS_SAMPLE | FS_RT | FS_LOCK; } // mỗi lớp nhìn qua một view
     const DxFmt *f = dx_format(fmt); *two = 0; if (!f || !fmt) return 0;
     VkFormatProperties3 p3 = { .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3 }; VkFormatProperties2 p = { .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, .pNext = &p3 };
     u32 s = 0; bool typeless = f->typeless == fmt;
@@ -1554,7 +1590,7 @@ static void ob_destroy(Ob *o) {
     switch (o->kind) {
     case K_DEV: dv_free((Dv *)o); return;
     case K_CTX: { Cx *x = (Cx *)o; st_release(&x->s); ob_drop(x->cut); if (x->build) ob_rel(x->build); if (o->next) ob_drop(o->next); if (x->g) { if (!x->deferred) gfx_finish(x->g); gfx_free(x->g); } break; }
-    case K_BUF: case K_TEX1: case K_TEX2: case K_TEX3: { Res *r = (Res *)o; if (r->share) share_gone(o); if (r->from) ob_drop(r->from); else { if (r->b) gbuf_free(r->b); if (r->t) gtex_free(r->t); } if (r->key && atomic_fetch_sub(&r->key->ref, 1) == 1) { pthread_mutex_destroy(&r->key->mu); pthread_cond_destroy(&r->key->cv); free(r->key); } break; }
+    case K_BUF: case K_TEX1: case K_TEX2: case K_TEX3: { Res *r = (Res *)o; if (r->share) share_gone(o); if (r->from) ob_drop(r->from); else { if (r->b) gbuf_free(r->b); if (r->t) gtex_free(r->t); free(r->flat); if (r->uv) ob_drop(r->uv); } if (r->key && atomic_fetch_sub(&r->key->ref, 1) == 1) { pthread_mutex_destroy(&r->key->mu); pthread_cond_destroy(&r->key->cv); free(r->key); } break; }
     case K_SRV: case K_UAV: case K_RTV: case K_DSV: { View *v = (View *)o; if (v->v) gview_free(v->v); if (v->counter) gbuf_free(v->counter); ob_drop(v->res); break; }
     case K_SHADER: { Sha *s = (Sha *)o; if (s->s) gshader_free(s->s); if (s->two) gshader_free(s->two); for (int k = 0; k < 6; k++) if (s->ms[k]) gshader_free(s->ms[k]); free(s->blob); break; }
     case K_SAMP: if (((State *)o)->s) gsamp_free(((State *)o)->s); break;

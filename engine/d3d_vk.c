@@ -1,6 +1,6 @@
 // Thiết bị Vulkan dùng chung cho mọi lớp Direct3D: mở driver, cấp bộ nhớ GPU, bảng định dạng, đưa ảnh ra cửa sổ.
 #define _GNU_SOURCE
-#include "d3d.h"
+#include "d3d_bc.h"
 #include "toi_uu.h"
 #include "bo_nho.h"
 #include <dlfcn.h>
@@ -168,6 +168,8 @@ static void features_ask(Dev *d, const VkExtensionProperties *e, u32 n) {
     for (u32 i = 0; i < LEN(plain_ext); i++) if (ext_in(e, n, plain_ext[i])) enable(plain_ext[i]);
     // Thứ chỉ tốn mà D3D không dùng
     fe.f2.features.inheritedQueries = 0;
+    const char *no = getenv("VIGIL_VK_NOBC"); if (no && *no == '1') fe.f2.features.textureCompressionBC = 0; // coi như GPU điện thoại không đọc được ảnh BC, để thử đường của d3d_bc.c
+    no = getenv("VIGIL_VK_NOASTC"); if (no && *no == '1') { fe.f2.features.textureCompressionASTC_LDR = 0; d->f13.textureCompressionASTC_HDR = 0; }
     d->f11.protectedMemory = 0;
     d->f12.bufferDeviceAddressCaptureReplay = d->f12.bufferDeviceAddressMultiDevice = 0;
     for (u32 i = 0; i < LEN(rows12); i++) if (rows12[i].type == ST(BUFFER_DEVICE_ADDRESS)) fe.r12[i].b[1] = fe.r12[i].b[2] = 0;
@@ -307,6 +309,7 @@ static void dev_open(void) {
         map_align = pp.align; if (map_align && map_align <= 65536) map_at = (PFN_vkMapMemory2KHR)d->vkGetDeviceProcAddr(d->h, "vkMapMemory2KHR");
     }
     ram_trimmer("khối GPU trống", 10, mem_trimmer, d);
+    bc_install(d);
     formats_patch(d);
     cache_open(d);
     frame_gpu_name(d->name);

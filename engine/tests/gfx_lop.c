@@ -1,5 +1,5 @@
 // Đo từng lớp tối ưu GPU trên một khung hình giống game thật, và kiểm hình không đổi: bóng đổ, depth trước, màu, kính, giao diện, cập nhật dữ liệu giữa lượt vẽ, truy vấn, tính toán.
-// Dựng: gcc -std=gnu11 -O1 -g -I. -I../core -o /tmp/gfx_lop tests/gfx_lop.c tests/gfx_soat.c d3d_gfx.c d3d_vk.c toi_uu.c -lm -lpthread -ldl -no-pie -Wl,--unresolved-symbols=ignore-all,--wrap=gpu_alloc
+// Dựng: gcc -std=gnu11 -O1 -g -I. -I../core -o /tmp/gfx_lop tests/gfx_lop.c tests/gfx_soat.c d3d_gfx.c d3d_vk.c d3d_bc.c toi_uu.c -lm -lpthread -ldl -no-pie -Wl,--unresolved-symbols=ignore-all,--wrap=gpu_alloc
 // Chạy: gfx_lop (mọi công tắc theo VIGIL_OPT) hoặc gfx_lop bang (tự chạy lại với từng công tắc, in bảng)
 #include "../d3d.h"
 #include "../toi_uu.h"

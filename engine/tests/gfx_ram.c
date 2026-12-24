@@ -1,5 +1,5 @@
 // Đo lớp đồ hoạ giữ bao nhiêu bộ nhớ, từng cảnh một. Số in ra là MB trừ khi ghi khác.
-// Dựng: gcc -std=gnu11 -O1 -g -I. -I../core -o /tmp/gfx_ram tests/gfx_ram.c d3d_gfx.c d3d_vk.c toi_uu.c bo_nho.c -lm -lpthread -ldl -no-pie -Wl,--unresolved-symbols=ignore-all
+// Dựng: gcc -std=gnu11 -O1 -g -I. -I../core -o /tmp/gfx_ram tests/gfx_ram.c d3d_gfx.c d3d_vk.c d3d_bc.c toi_uu.c bo_nho.c -lm -lpthread -ldl -no-pie -Wl,--unresolved-symbols=ignore-all
 // Chạy: gfx_ram <bc|rgba|buf|khung> . So VIGIL_OPT="mem.motban=0;mem.apluc=0" với mặc định.
 #include "../d3d.h"
 #include "../toi_uu.h"

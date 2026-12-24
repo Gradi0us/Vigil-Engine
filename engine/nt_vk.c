@@ -6,7 +6,7 @@
 //   - surface và swapchain cho HWND. Có cửa sổ thật của máy thì dùng swapchain của driver,
 //     không thì tự cấp ảnh, chép về bộ nhớ thường rồi đưa cho gui_present_image
 //   - callback báo lỗi từ driver vào mã Windows
-// và vài hàm Windows mà chỉ DXVK, VKD3D cần: SetupDi*, D3DKMT*.
+// và vài hàm Windows mà chỉ DXVK, VKD3D cần: D3DKMT*.
 #define _GNU_SOURCE
 #include "nt_ext.h"
 #include "toi_uu.h"
@@ -779,13 +779,7 @@ VK(vkBindImageMemory2) { return bind_images(c, H(vkBindImageMemory2)); }
 VK(vkBindImageMemory2KHR) { return bind_images(c, H(vkBindImageMemory2KHR)); }
 
 // ==== hàm Windows mà DXVK và VKD3D hỏi quanh GPU ====
-// Màn hình ảo không có EDID: danh sách thiết bị trả về hợp lệ nhưng rỗng, DXVK tự dùng thông số mặc định.
-static u64 no_devices;
 #define F(n) static u64 f_##n(__attribute__((unused)) Cpu *c)
-F(SetupDiGetClassDevs) { return (u64)&no_devices; }
-F(SetupDiNone) { set_err(c, 259); return 0; }                          // ERROR_NO_MORE_ITEMS
-F(SetupDiOpenDevRegKey) { set_err(c, 13); return ~0ull; }              // INVALID_HANDLE_VALUE
-F(SetupDiDestroyDeviceInfoList) { return 1; }
 F(AllocateLocallyUniqueId) { static _Atomic u64 next = 0x10000; *P(u64, 0) = atomic_fetch_add(&next, 1); return 1; }
 // Không có nhân đồ họa của Windows ở dưới: mọi việc chia sẻ tài nguyên qua D3DKMT đều báo không hỗ trợ
 F(D3DKMTNone) { return 0xc00000bb; }
@@ -821,11 +815,6 @@ F(PathCchCombine) { return f_PathCchCombineEx(c); }
 
 const Api api_vk[] = {
     VK_ROWS
-    { "setupapi", "SetupDiGetClassDevsW", f_SetupDiGetClassDevs, NULL }, { "setupapi", "SetupDiGetClassDevsA", f_SetupDiGetClassDevs, NULL },
-    { "setupapi", "SetupDiEnumDeviceInterfaces", f_SetupDiNone, NULL }, { "setupapi", "SetupDiEnumDeviceInfo", f_SetupDiNone, NULL },
-    { "setupapi", "SetupDiGetDeviceInterfaceDetailW", f_SetupDiNone, NULL }, { "setupapi", "SetupDiGetDeviceInterfaceDetailA", f_SetupDiNone, NULL },
-    { "setupapi", "SetupDiGetDeviceRegistryPropertyW", f_SetupDiNone, NULL }, { "setupapi", "SetupDiGetDeviceRegistryPropertyA", f_SetupDiNone, NULL },
-    { "setupapi", "SetupDiOpenDevRegKey", f_SetupDiOpenDevRegKey, NULL }, { "setupapi", "SetupDiDestroyDeviceInfoList", f_SetupDiDestroyDeviceInfoList, NULL },
     { "advapi32", "AllocateLocallyUniqueId", f_AllocateLocallyUniqueId, NULL }, { "ntdll", "RtlDllShutdownInProgress", f_RtlDllShutdownInProgress, NULL },
     { "shlwapi", "PathCchRemoveFileSpec", f_PathCchRemoveFileSpec, NULL }, { "shlwapi", "PathCchCombineEx", f_PathCchCombineEx, NULL }, { "shlwapi", "PathCchCombine", f_PathCchCombine, NULL },
 #define K(n) { "gdi32", "D3DKMT" #n, f_D3DKMTNone, NULL }

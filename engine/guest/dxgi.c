@@ -36,7 +36,7 @@ static void t_private(IDXGIObject *o) {
     n = 8; check("GetPrivateData", IDXGIObject_GetPrivateData(o, &id, &n, b) == S_OK && n == 5 && !memcmp(b, "abcde", 5));
     CreateDXGIFactory1(&IID_IDXGIFactory1, (void **)&f);
     check("SetPrivateDataInterface giữ một lượt", IDXGIObject_SetPrivateDataInterface(o, &id2, (IUnknown *)f) == S_OK && REF(f) == 2);
-    n = 8; check("lấy lại giao diện", IDXGIObject_GetPrivateData(o, &id2, &n, &g) == S_OK && g == f && n == 8 && REF(f) == 3);
+    n = sizeof(void *); check("lấy lại giao diện", IDXGIObject_GetPrivateData(o, &id2, &n, &g) == S_OK && g == f && n == sizeof(void *) && REF(f) == 3);
     if (g) drop(g);
     check("xóa giao diện", IDXGIObject_SetPrivateData(o, &id2, 0, NULL) == S_OK && drop(f) == 0);
     check("xóa hai lần", IDXGIObject_SetPrivateData(o, &id, 0, NULL) == S_OK && IDXGIObject_SetPrivateData(o, &id, 0, NULL) == S_FALSE);
@@ -61,9 +61,8 @@ static void t_output(IDXGIOutput *o) {
     w.Width = 1000; w.Height = 700; w.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     check("FindClosestMatchingMode", IDXGIOutput_FindClosestMatchingMode(o, &w, &c, NULL) == S_OK && c.Width == 1024 && c.Height == 768);
     w.Format = 0; check("thiếu dạng và thiết bị", IDXGIOutput_FindClosestMatchingMode(o, &w, &c, NULL) == DXGI_ERROR_INVALID_CALL);
-    LARGE_INTEGER a, b, f; QueryPerformanceFrequency(&f); IDXGIOutput_WaitForVBlank(o); QueryPerformanceCounter(&a);
-    for (int i = 0; i < 6; i++) IDXGIOutput_WaitForVBlank(o);
-    QueryPerformanceCounter(&b); const double ms = (double)(b.QuadPart - a.QuadPart) * 1e3 / (double)f.QuadPart;
+    LARGE_INTEGER a, b, f; QueryPerformanceFrequency(&f); double ms = 1e9;
+    for (int go = 0; go < 8 && ms >= 200; go++) { IDXGIOutput_WaitForVBlank(o); QueryPerformanceCounter(&a); for (int i = 0; i < 6; i++) IDXGIOutput_WaitForVBlank(o); QueryPerformanceCounter(&b); ms = (double)(b.QuadPart - a.QuadPart) * 1e3 / (double)f.QuadPart; } // chậm vì máy tải nặng thì đo lại
     check("WaitForVBlank theo 60 Hz", ms > 80 && ms < 200);
     IDXGIOutput6 *o6; DXGI_OUTPUT_DESC1 d1; IDXGIOutput_QueryInterface(o, &IID_IDXGIOutput6, (void **)&o6);
     check("GetDesc1 là SDR", IDXGIOutput6_GetDesc1(o6, &d1) == S_OK && d1.BitsPerColor == 8 && d1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 && d1.MaxLuminance > 100 && fabsf(d1.WhitePoint[0] - .3127f) < .001f && d1.Monitor == d.Monitor);
@@ -149,7 +148,7 @@ static void t_chain(IDXGIFactory2 *f, HWND h, UINT effect, UINT count) {
     COLORREF c = seen(h, 20, 20); if (c != RGB(255, 0, 0)) printf("  thấy màu %06lx\n", (unsigned long)c); check("cửa sổ màu đỏ", c == RGB(255, 0, 0));
     check("SyncInterval quá lớn", IDXGISwapChain_Present(s, 5, 0) == DXGI_ERROR_INVALID_CALL);
     check("xé hình phải có cờ và interval 0", IDXGISwapChain_Present(s, 1, DXGI_PRESENT_ALLOW_TEARING) == DXGI_ERROR_INVALID_CALL && (IDXGISwapChain_Present(s, 0, DXGI_PRESENT_ALLOW_TEARING) == S_OK) == flip);
-    double t = qpc_ms(); for (int i = 0; i < 12; i++) paint(s, 1, 0, 0, 1, 0); t = qpc_ms() - t; check("nhịp 60 Hz", t > 120 && t < 400);
+    double t; int go = 0; do { t = qpc_ms(); for (int i = 0; i < 12; i++) paint(s, 1, 0, 0, 1, 0); t = qpc_ms() - t; } while (t >= 400 && ++go < 8); check("nhịp 60 Hz", t > 120 && t < 400); // chậm có thể vì máy đang tải nặng nên đo lại; nhanh hơn nhịp thì sai ngay
     t = qpc_ms(); for (int i = 0; i < 60; i++) paint(s, 0, 0, 0, 0, 1); t = qpc_ms() - t; printf("  kiểu %u, không chờ nhịp: %.0f khung mỗi giây\n", effect, 60e3 / t);
     ID3D11DeviceContext_ClearState(ctx); ID3D11DeviceContext_Flush(ctx);
     SetWindowPos(h, NULL, 0, 0, 500, 400, SWP_NOMOVE | SWP_NOZORDER); GetClientRect(h, &rc); pump();

@@ -4,7 +4,7 @@
 //   - Mỗi lô lệnh có hai command buffer: PRE chạy trước, MAIN chạy sau. Upload, copy, đổi layout của thứ chưa dùng trong MAIN thì ghi vào PRE, khỏi phải cắt pass.
 //   - Mỗi pass nằm riêng một command buffer. Việc đụng tới thứ mà pass đang mở chưa dùng thì chèn vào BEF, ngay trước pass đó, thay vì cắt nó.
 //   - Bớt đích (bỏ depth, bỏ một RT) không đóng pass: vẽ tiếp với mặt nạ ghi bằng 0.
-#include "d3d.h"
+#include "d3d_bc.h"
 #include "toi_uu.h"
 #include "bo_nho.h"
 #include <stdatomic.h>
@@ -152,6 +152,7 @@ static void host_sync(Dev *d, const GpuMem *m, u64 off, u64 n, bool to_gpu) {
     if (to_gpu) d->vkFlushMappedMemoryRanges(d->h, 1, &r); else d->vkInvalidateMappedMemoryRanges(d->h, 1, &r);
 }
 static bool raw_buffer(Dev *d, u64 size, VkBufferUsageFlags use, int kind, VkBuffer *h, GpuMem *m) {
+    if (!d->bc && (use & VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) use |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | (d->f12.bufferDeviceAddress ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0); // nguồn chép vào ảnh BC: d3d_bc.c đọc bằng compute
     VkBufferCreateInfo i = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size, .usage = use }; *h = VK_NULL_HANDLE; memset(m, 0, sizeof *m);
     if (d->vkCreateBuffer(d->h, &i, NULL, h) != VK_SUCCESS) return false;
     VkBufferMemoryRequirementsInfo2 q = { VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2, NULL, *h }; VkMemoryRequirements2 r = { .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2 };
@@ -698,7 +699,12 @@ static int buf_use(GCtx *g, GBuf *b, u64 stage, u64 acc, bool write, int want) {
     if (want != MAIN && side == MAIN && g->pass.open) { end_pass(g); g->st.cuts++; }
     side = side_max(side, want); mark_at(g, &b->o, side); return side;
 }
-static VkCommandBuffer cmd_at(GCtx *g, int side) { if (side == MAIN && g->pass.open) { end_pass(g); g->st.cuts++; } bars_flush(g, side); return cb_of(g, side); } // sẵn sàng ghi lệnh ngoài pass
+static VkCommandBuffer cmd_at(GCtx *g, int side) { // sẵn sàng ghi lệnh ngoài pass
+    if (side == MAIN && g->pass.open) { end_pass(g); g->st.cuts++; }
+    if (!g->d->bc) bc_lane(0);
+    if (side == MAIN && !g->d->bc) { g->cs_now = VK_NULL_HANDLE; g->cs_lay = VK_NULL_HANDLE; g->set_on[4] = false; g->dset |= 0x20; } // lệnh chép vào ảnh BC gắn compute shader của riêng nó
+    bars_flush(g, side); return cb_of(g, side);
+}
 
 static VkOffset3D off3(u32 z) { return (VkOffset3D){ 0, 0, (i32)z }; }
 static void host_regions(GTex *t, int k, VkBufferImageCopy2 *r, int *n, u64 base) { // cả một mức <-> buffer CPU

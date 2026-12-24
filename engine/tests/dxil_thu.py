@@ -377,6 +377,45 @@ b:
 ret i32 %n
 }
 declare''', 1), [(lambda t: t(t(i, 9), 2))(lambda x, y: x * y if x > 7 else x + y) for i in range(16)])
+B64 = [0, 1, 1 << 63, (1 << 64) - 1, 1 << 32, 0x80000000, 0xf0f0000000000000, 0x123456789a, (1 << 64) - 2, 0x7fffffffffffffff, 0xffffffff00000000, 0xfffffffffffffff0, 6 << 40, 1 << 31, 0x8000000000000001, 0xdeadbeefcafebabe]
+def b64(x):
+    s = x ^ (1 << 64) - 1 if x >> 63 else x; r = int(format(x, '064b')[::-1], 2)
+    return [bin(x).count('1'), (x & -x).bit_length() - 1 & 0xffffffff, 64 - x.bit_length() if x else 0xffffffff, 64 - s.bit_length() if s else 0xffffffff, r & 0xffffffff, r >> 32]
+case('bit64', cs(TID + H('u', 1, 0, 0) + 'switch i32 %tid, label %d [\n' + ''.join('i32 %d, label %%c%d\n' % (k, k) for k in range(1, 16)) + ']\nd:\nbr label %m\n' + ''.join('c%d:\nbr label %%m\n' % k for k in range(1, 16)) + 'm:\n%x = phi i64 ' + ', '.join('[ %d, %%%s ]' % (v - (1 << 64) if v >> 63 else v, 'c%d' % k if k else 'd') for k, v in enumerate(B64)) + '''
+%a = call i32 @dx.op.unaryBits.i64(i32 31, i64 %x)
+%b = call i32 @dx.op.unaryBits.i64(i32 32, i64 %x)
+%e = call i32 @dx.op.unaryBits.i64(i32 33, i64 %x)
+%f = call i32 @dx.op.unaryBits.i64(i32 34, i64 %x)
+%g = call i64 @dx.op.unary.i64(i32 30, i64 %x)
+%gl = trunc i64 %g to i32
+%gs = lshr i64 %g, 32
+%gh = trunc i64 %gs to i32
+%o0 = mul i32 %tid, 32
+''' + ''.join('%%o%d = add i32 %%o0, %d\n' % (k, 4 * k) for k in range(1, 6)) + ''.join(ST('u', '%%o%d' % k, '%' + v) for k, v in enumerate(['a', 'b', 'e', 'f', 'gl', 'gh'])) + 'ret void\n'), [v for x in B64 for v in b64(x) + [0, 0]])
+def daoham(quad): # đạo hàm và mức mip trong compute (SM 6.6): nhóm 4 x 4 đi theo ô 2 x 2, nhóm 16 x 1 đi theo hàng bốn luồng
+    lx, ly = ('%tid', '%ty') if quad else ('%tid', '%l1')
+    d = ''.join('%%d%d = call float @dx.op.unary.f32(i32 %d, float %%%s)\n' % (k, 83 + k, 'w' if k < 2 else 'v') for k in range(4)) # bản thô: hai hàng của ô được phép khác nhau, nên thử bằng hàm bậc nhất
+    return cs('%tid = call i32 @dx.op.threadId.i32(i32 93, i32 0)\n%ty = call i32 @dx.op.threadId.i32(i32 93, i32 1)\n%l1 = lshr i32 %tid, 1\n%t4 = shl i32 %ty, 2\n%id = add i32 %t4, %tid\n' + H('u', 1, 0, 0) + H('t', 0, 0, 0) + H('s', 3, 0, 0) + '%xx = and i32 ' + lx + ''', 1
+%yy = and i32 ''' + ly + ''', 1
+%fx = uitofp i32 %xx to float
+%fy = uitofp i32 %yy to float
+%cu = fmul float %fx, 0.5
+%cv = fmul float %fy, 0.5
+%sq = mul i32 %id, %id
+%v = uitofp i32 %sq to float
+%w = uitofp i32 %id to float
+''' + d + '''%lo = call float @dx.op.calculateLOD.f32(i32 81, %dx.types.Handle %t, %dx.types.Handle %s, float %cu, float %cv, float undef, i1 false)
+%q = call %dx.types.ResRet.f32 @dx.op.sample.f32(i32 60, %dx.types.Handle %t, %dx.types.Handle %s, float %cu, float %cv, float undef, float undef, i32 0, i32 0, i32 undef, float undef)
+%qx = extractvalue %dx.types.ResRet.f32 %q, 0
+%o0 = shl i32 %id, 5
+''' + ''.join('%%o%d = add i32 %%o0, %d\n' % (k, 4 * k) for k in range(1, 6)) + ''.join(ST('u', '%%o%d' % k, v, 'float') for k, v in enumerate(['%d0', '%d1', '%d2', '%d3', '%lo'])) + 'ret void\n', (U0, ('srv', 0, 0, 0, 1, 2, 9), ('smp', 0, 0, 0, 1, 0, 0)), n=(4, 4, 1) if quad else (16, 1, 1), minor=6)
+def daoham_dung(quad):
+    f = lambda v: struct.unpack('<I', struct.pack('<f', v))[0]; o = []
+    for i in range(16):
+        x, y = (i % 4, i // 4) if quad else (i, 0); at = (lambda a, b: ((y & ~1) + b) * 4 + (x & ~1) + a) if quad else (lambda a, b: (x & ~3) + 2 * b + a); a, b = (x & 1, y & 1) if quad else (x & 1, x >> 1 & 1); v = lambda a, b: at(a, b) ** 2
+        o += [f(1), f(at(0, 1) - at(0, 0)), f(v(1, b) - v(0, b)), f(v(a, 1) - v(a, 0)), f(2), 0, 0, 0]
+    return o
+case('daoham_o', daoham(True), daoham_dung(True)); case('daoham_hang', daoham(False), daoham_dung(False))
 case('khong_quy_ve', cs(TID + H('u', 1, 0, 0) + '''%c = icmp ugt i32 %tid, 7
 br i1 %c, label %a, label %b
 a:
@@ -582,6 +621,7 @@ def dup_edge(t, b, e, c):
 def once(name, text, want, disp, uav, env=ENV, keep=True):
     if name.startswith('tv_'): env = dict(env, ENTRY=name[3:])
     if name.startswith('hinh_'): env = dict(env, HINH='4')
+    if name.startswith('daoham_'): env = dict(env, DAOHAM='1')
     base = os.path.join(TMP, name); open(base + '.ll', 'w').write(text); d = dxil_ghep.assemble(text); open(base + '.dxil', 'wb').write(d); open(base + '.bc', 'wb').write(d[68:])
     if 'TOOL_ARM' in os.environ: subprocess.run(os.environ['TOOL_ARM'].split() + ['loat', base + '.dxil'], capture_output=True, env=env); env = dict(env, SPV=base + '.dxil.spv')
     r = subprocess.run(['timeout', '20', TOOL, base + '.dxil', base + '.spv'] + (['chay'] + [str(x) for x in disp] if want else []), capture_output=True, text=True, env=env)

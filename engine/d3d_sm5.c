@@ -297,6 +297,10 @@ static u32 off_val(C *c, const Res *r, bool ctr, const Opnd *o) { // số từ p
     }
     return op2(c, SpvOpShiftRightLogical, U_, 1, v, spv_u(m, 2));
 }
+static u32 texel_at(C *c, const Res *r, const Opnd *o, u32 ix) { // buffer có định dạng: bảng độ lệch ghi số phần tử nhân 4. Chặn trước khi cộng để chỉ số ngoài biên không quay vòng về vùng đứng trước
+    u32 v = r->r.dim == DIM_TBUF ? off_val(c, r, false, o) : 0; if (!v) return ix;
+    return op2(c, SpvOpIAdd, I_, 1, SPV_VAL(&c->m, SpvOpBitcast, ty(c, I_, 1), SPV_GLSL(&c->m, ty(c, U_, 1), GLSLstd450UMin, SPV_VAL(&c->m, SpvOpBitcast, ty(c, U_, 1), ix), spv_u(&c->m, 0x3fffffff))), SPV_VAL(&c->m, SpvOpBitcast, ty(c, I_, 1), v));
+}
 static u32 desc_type(C *c, const ShLoc *l, const ShRes *r, u32 T) { // bọc T thành mảng descriptor nếu cần
     if (!l->array) return T;
     if (l->offset >> 31 || !r->count) { spv_cap(&c->m, SpvCapabilityRuntimeDescriptorArray); return SPV_TYPE(&c->m, SpvOpTypeRuntimeArray, T); }
@@ -484,7 +488,7 @@ static void do_sample(C *c, const Ins *i, int op, Opnd **a, int n) {
 static void do_fetch(C *c, const Ins *i, int op, Opnd **a, int n) { // ld, ld_ms, ld_uav_typed
     Spv *m = &c->m; if (n < 3 + (op == OP_LD_MS)) { fail(c, "lệnh ld thiếu toán hạng"); return; }
     Res *r = tex_res(c, a[2]); if (!r) return;
-    Shape sh = shape(r->r.dim); int nc = sh.nd + sh.arr, q = 0, rt = comp_t(r); u32 w[8], bits = 0; w[q++] = img_of(c, r, a[2]); w[q++] = src(c, a[1], (1 << nc) - 1, I_);
+    Shape sh = shape(r->r.dim); int nc = sh.nd + sh.arr, q = 0, rt = comp_t(r); u32 w[8], bits = 0; w[q++] = img_of(c, r, a[2]); w[q++] = texel_at(c, r, a[2], src(c, a[1], (1 << nc) - 1, I_));
     if (r->r.cls == RES_UAV) { put_res(c, a[0], a[2], SPV_VAL(m, SpvOpImageRead, ty(c, rt, 4), w[0], w[1]), rt); return; }
     int at = q++; if (sh.dim == SpvDimCube) { fail(c, "ld trên cube"); return; }
     if (!sh.buf && !sh.ms) { bits |= SpvImageOperandsLodMask; w[q++] = src(c, a[1], 8, I_); }
@@ -560,7 +564,7 @@ static void do_atomic(C *c, int op, Opnd **a, int n) {
     u32 p, scope = spv_u(m, SpvScopeDevice), none = spv_u(m, 0); Res *r = a[k]->type == R_UAV ? find_res(c, RES_UAV, a[k]) : NULL; if (c->bad) return;
     if (r && shape(r->r.dim).nd) {
         Shape sh = shape(r->r.dim); t = comp_t(r); if (sh.ms || (t == F_ && o != SpvOpAtomicExchange)) { fail(c, "lệnh nguyên tử trên ảnh kiểu thực"); return; }
-        u32 co = src(c, a[k + 1], (1 << (sh.nd + sh.arr)) - 1, I_); p = SPV_VAL(m, SpvOpImageTexelPointer, spv_ptr(m, SpvStorageClassImage, ty(c, t, 1)), img_ptr(c, r, a[k]), co, none); if (is_nu(c, a[k])) nonuni(c, p);
+        u32 co = texel_at(c, r, a[k], src(c, a[k + 1], (1 << (sh.nd + sh.arr)) - 1, I_)); p = SPV_VAL(m, SpvOpImageTexelPointer, spv_ptr(m, SpvStorageClassImage, ty(c, t, 1)), img_ptr(c, r, a[k]), co, none); if (is_nu(c, a[k])) nonuni(c, p);
     } else {
         Mem x; if (!mem_of(c, a[k], &x)) return;
         const Opnd *ad = a[k + 1]; Opnd y = *ad; for (int j = 0; j < 4; j++) y.swz[j] = ad->swz[1]; // structured: (chỉ số, byte)
@@ -783,7 +787,7 @@ static void alu(C *c, const Ins *i) {
             NEED(2); if (a[1]->type != R_RESOURCE && a[1]->type != R_UAV) { fail(c, "bufinfo trên toán hạng lạ"); return; }
             Res *r = find_res(c, a[1]->type == R_UAV ? RES_UAV : RES_SRV, a[1]); if (!r) return;
             u32 v, st = spv_u(m, 0);
-            if (r->r.dim == DIM_TBUF) { spv_cap(m, SpvCapabilityImageQuery); v = SPV_VAL(m, SpvOpImageQuerySize, ty(c, U_, 1), img_of(c, r, a[1])); }
+            if (r->r.dim == DIM_TBUF) { spv_cap(m, SpvCapabilityImageQuery); v = SPV_VAL(m, SpvOpImageQuerySize, ty(c, U_, 1), img_of(c, r, a[1])); u32 off = off_val(c, r, false, a[1]); if (off) v = op2(c, SpvOpISub, U_, 1, SPV_GLSL(m, ty(c, U_, 1), GLSLstd450UMax, v, off), off); }
             else {
                 Mem x; if (!mem_of(c, a[1], &x)) return;
                 v = x.addr ? spv_u(m, 0) : SPV_VAL(m, SpvOpArrayLength, ty(c, U_, 1), x.base, 0); if (x.off) { v = SPV_GLSL(m, ty(c, U_, 1), GLSLstd450UMax, v, x.off); v = op2(c, SpvOpISub, U_, 1, v, x.off); } if (x.stride) { v = op2(c, SpvOpUDiv, U_, 1, v, spv_u(m, x.stride / 4)); st = spv_u(m, x.stride); } else v = op2(c, SpvOpIMul, U_, 1, v, spv_u(m, 4));
@@ -814,7 +818,7 @@ static void alu(C *c, const Ins *i) {
         case OP_STORE_RAW: do_mem_store(c, a, n, false); return; case OP_STORE_STRUCT: do_mem_store(c, a, n, true); return;
         case OP_STORE_UAV: {
             NEED(3); Res *r = tex_res(c, a[0]); if (!r || r->r.cls != RES_UAV) { fail(c, "store_uav_typed vào tài nguyên lạ"); return; }
-            Shape sh = shape(r->r.dim); u32 co = src(c, a[1], (1 << (sh.nd + sh.arr)) - 1, I_), v = a[2]->mod ? cast(c, src(c, a[2], 15, F_), F_, comp_t(r), 4) : src(c, a[2], 15, comp_t(r)); SPV_OP(m, SPV_CODE, SpvOpImageWrite, img_of(c, r, a[0]), co, v); return;
+            Shape sh = shape(r->r.dim); u32 co = texel_at(c, r, a[0], src(c, a[1], (1 << (sh.nd + sh.arr)) - 1, I_)), v = a[2]->mod ? cast(c, src(c, a[2], 15, F_), F_, comp_t(r), 4) : src(c, a[2], 15, comp_t(r)); SPV_OP(m, SPV_CODE, SpvOpImageWrite, img_of(c, r, a[0]), co, v); return;
         }
         case OP_ALLOC: case OP_CONSUME: { // bộ đếm ẩn của UAV
             NEED(2); Res *r = find_res(c, RES_UAV, a[1]); if (!r || !r->cvar) { fail(c, "UAV không có bộ đếm"); return; }
@@ -1027,7 +1031,7 @@ static bool setup_res(C *c) {
             ShRes q = r->r; q.dim = DIM_NONE; if (!c->o->locate(c->o->who, c->stage, &q, &r->cloc)) return fail(c, "không có chỗ cho bộ đếm u%u", r->r.reg);
             if (r->cloc.how == LOC_SET) r->cvar = desc_var(c, &r->cloc, &r->r, c->t_sbuf, SpvStorageClassStorageBuffer); else r->cvar = 1;
         }
-        if (c->o->spec[2] && (r->r.cls == RES_SRV || r->r.cls == RES_UAV) && (r->r.dim == DIM_RAW || r->r.dim == DIM_STRUCT)) { // spec[2]: nơi gọi có descriptor không tròn lề
+        if (c->o->spec[2] && (r->r.cls == RES_SRV || r->r.cls == RES_UAV) && (r->r.dim == DIM_RAW || r->r.dim == DIM_STRUCT || (r->r.dim == DIM_TBUF && c->o->spec[2] & 2))) { // spec[2]: nơi gọi có descriptor không tròn lề. Bit 1: cả buffer có định dạng
             ShRes q = r->r; q.dim = DIM_NONE; q.counter = 2; if (r->loc.how == LOC_SET && c->o->locate(c->o->who, c->stage, &q, &r->oloc)) { r->off = true; r->ovar = off_var(c, &r->oloc, k); }
             q.counter = 3; if (r->r.counter && r->cloc.how == LOC_SET && c->o->locate(c->o->who, c->stage, &q, &r->coloc)) { r->coff = true; r->covar = off_var(c, &r->coloc, k); }
         }

@@ -170,7 +170,7 @@ static Bind bind_res(Shader *const *s, int n) { // bố cục và descriptor suy
         VkDescriptorType t = r.cls == RES_CBV ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : r.cls == RES_SAMPLER ? VK_DESCRIPTOR_TYPE_SAMPLER : r.dim == DIM_RAW || r.dim == DIM_STRUCT || cnt ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : r.dim == DIM_TBUF ? (r.cls == RES_UAV ? VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER) : r.cls == RES_UAV ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
         lb[nb++] = (VkDescriptorSetLayoutBinding){ l.binding, t, count, VK_SHADER_STAGE_ALL, NULL };
         for (u32 e = 0; e < count; e++) {
-            VBuf *v = cnt ? &bcnt : r.cls == RES_CBV ? &bcb : r.cls == RES_SRV ? &bin : r.dim == DIM_STRUCT ? &bstr : &bout; u64 off = l.array ? e * 256 : 0; bi[nw] = (VkDescriptorBufferInfo){ v->b, off, v->size - off }; if (opts.spec[2] && t == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) { bi[nw].offset -= e * 16; bi[nw].range += e * 16 + v->delta; boff.p[l.binding * 8 + e] = e * 16 + v->delta; } if (t == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) bi[nw].range = v->size - off;
+            VBuf *v = cnt ? &bcnt : r.cls == RES_CBV ? &bcb : r.cls == RES_SRV ? &bin : r.dim == DIM_STRUCT ? &bstr : &bout; u64 off = l.array ? e * 256 : 0; bi[nw] = (VkDescriptorBufferInfo){ v->b, off, v->size - off }; if (opts.spec[2] && t == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) { bi[nw].offset -= e * 16; bi[nw].range += e * 16 + v->delta; boff.p[l.binding * 8 + e] = e * 16 + v->delta; } if (opts.spec[2] & 2 && r.dim == DIM_TBUF && !cnt) boff.p[l.binding * 8 + e] = r.cls == RES_UAV ? butyp.delta : btyp.delta / 4; // buffer có định dạng: số phần tử nhân 4 if (t == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) bi[nw].range = v->size - off;
             im[nw] = (VkDescriptorImageInfo){ r.compare ? smpc : smp, r.cls == RES_UAV ? uimg_view : r.dim == DIM_2DA ? arr_view : more[r.dim] ? more[r.dim] : tex_view, 1 };
             w[nw] = (VkWriteDescriptorSet){ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, 0, l.binding, e, 1, t, &im[nw], &bi[nw], r.cls == RES_UAV ? &butyp.v : &btyp.v }; nw++;
         }
@@ -372,9 +372,9 @@ static void sm51_test(void) {
 }
 
 static void off_test(void) { // chạy lại các bài về bộ nhớ với mọi buffer bắt đầu ở chỗ không tròn lề: kết quả phải y hệt
-    VBuf *v[] = { &bin, &bout, &bstr, &bcnt }; static const u32 d[] = { 20, 44, 8, 12 }; for (int k = 0; k < 4; k++) if (have_vk) { v[k]->delta = d[k]; v[k]->p += d[k] / 4; v[k]->addr += d[k]; }
-    off_inner = loc_plain; opts.locate = loc_off; opts.spec[2] = 1; flow_test(); mem_test(); dbl_test(); sm51_test();
-    opts.locate = loc_plain; opts.spec[2] = 0; for (int k = 0; k < 4; k++) if (have_vk) { v[k]->p -= d[k] / 4; v[k]->addr -= d[k]; v[k]->delta = 0; }
+    VBuf *v[] = { &bin, &bout, &bstr, &bcnt, &btyp, &butyp }; static const u32 d[] = { 20, 44, 8, 12, 32, 12 }; for (int k = 0; k < 6; k++) if (have_vk) { v[k]->delta = d[k]; v[k]->p += d[k] / 4; v[k]->addr += d[k]; }
+    off_inner = loc_plain; opts.locate = loc_off; opts.spec[2] = 3; flow_test(); mem_test(); dbl_test(); sm51_test();
+    opts.locate = loc_plain; opts.spec[2] = 0; for (int k = 0; k < 6; k++) if (have_vk) { v[k]->p -= d[k] / 4; v[k]->addr -= d[k]; v[k]->delta = 0; }
 }
 
 // ---- vẽ thật: VS, HS, DS, GS, PS, stream output ----

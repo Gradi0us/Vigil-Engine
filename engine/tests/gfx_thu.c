@@ -1,5 +1,5 @@
 // Thử máy vẽ d3d_gfx.c ngay trong máy, không qua EXE: vẽ, đọc ngược rồi so từng điểm ảnh. Shader viết bằng GLSL, dựng bằng glslangValidator theo đúng quy ước chỗ đặt.
-// Dựng: gcc -std=gnu11 -O1 -g -I. -I../core -o /tmp/gfx_thu tests/gfx_thu.c tests/gfx_soat.c d3d_gfx.c d3d_vk.c toi_uu.c -lm -lpthread -ldl -no-pie -Wl,--unresolved-symbols=ignore-all,--wrap=gpu_alloc . Biến: GFX_THU_NOI in từng mục, GFX_THU_THIEU giả GPU thiếu phần mở rộng và có bộ nhớ riêng, GFX_THU_NHANH bỏ bộ soát để đo tốc độ.
+// Dựng: gcc -std=gnu11 -O1 -g -I. -I../core -o /tmp/gfx_thu tests/gfx_thu.c tests/gfx_soat.c d3d_gfx.c d3d_vk.c d3d_bc.c toi_uu.c bo_nho.c -lm -lpthread -ldl -no-pie -Wl,--unresolved-symbols=ignore-all,--wrap=gpu_alloc . Biến: GFX_THU_NOI in từng mục, GFX_THU_THIEU giả GPU thiếu phần mở rộng và có bộ nhớ riêng, GFX_THU_NHANH bỏ bộ soát để đo tốc độ.
 #include "../d3d.h"
 #include <time.h>
 #include <unistd.h>
