@@ -14,9 +14,8 @@
 //   LOCK, XCHG    LDADDAL, SWPAL, CASAL: [A];amo;[L] là rào đầy đủ. CASAL so hụt không ghi nên thêm DMB ISH; máy không có LSE: LDAXR, STLXR rồi DMB ISH
 //   MFENCE        DMB ISH
 //   IRIW, WRC     Arm là multi-copy atomic: một lượt ghi hiện ra cho mọi luồng khác cùng lúc, nên chỉ cần đọc -> đọc như trên
-// Chỗ VG_TSO_STRICT=0 còn lỏng hơn x86. Mặc định (chặt) thì không có hai chỗ này:
-//   - hai lượt đọc véc tơ 16 byte liền nhau: rào dồn tới lượt đọc ghi khác loại kế tiếp, nên hai lượt đó có thể đảo.
-//   - đọc qua RSP không rào: một luồng chờ cờ nằm trên ngăn xếp của chính nó mà luồng khác bật, rồi đọc dữ liệu ngay sau đó, thì hai lượt đọc có thể đảo.
+// Ngăn xếp: chỉ khỏi rào khi cả hàm không lấy địa chỉ ô nào trên đó (jit.c: private_at), hoặc ô do chính khối vừa PUSH. Véc tơ 16 byte: LDR rồi DMB ISHLD trước
+// lượt đọc ghi kế tiếp. VG_TSO_STRICT=1 (hoặc cpu.rao=0) thì rào mọi chỗ. Vì qemu không lộ được, phần "tĩnh" dưới đây đọc thẳng mã ARM sinh ra và đếm rào.
 // qemu trên máy x86 không lộ được đọc-đọc, đọc-ghi, ghi-ghi bị đảo (chip bên dưới vốn giữ), chỉ thấy SB. Muốn thử thật thì chạy trên điện thoại.
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -54,6 +53,7 @@ static const Test tests[] = {
     { "R+mfence", 2, { { { 'W', X, 1 }, { 'W', Y, 1 } }, { { 'W', Y, 2 }, { 'F', 0, 0 }, { 'R', X, 0 } } }, "0.2", NULL },
     { "S", 2, { { { 'W', X, 2 }, { 'W', Y, 1 } }, { { 'R', Y, 0 }, { 'W', X, 1 } } }, "12.", NULL },
     { "IRIW", 4, { { { 'W', X, 1 } }, { { 'W', Y, 1 } }, { { 'R', X, 0 }, { 'R', Y, 0 } }, { { 'R', Y, 0 }, { 'R', X, 0 } } }, "1010..", NULL },
+    { "CoRR véc tơ", 2, { { { 'U', X, 1 }, { 'W', Y, 1 } }, { { 'V', Y, 0 }, { 'V', X, 0 } } }, "10..", NULL },
     { "WRC", 3, { { { 'W', X, 1 } }, { { 'R', X, 0 }, { 'W', Y, 1 } }, { { 'R', Y, 0 }, { 'R', X, 0 } } }, "110..", NULL },
 };
 typedef struct { Cpu cpu; const u8 *code; u64 *out; int reads; } Side;
@@ -62,6 +62,43 @@ static u8 *p;
 static void b(const char *s, int n) { memcpy(p, s, (size_t)n); p += n; }
 #define B(s) b(s, sizeof(s) - 1)
 static void d32(u32 v) { memcpy(p, &v, 4); p += 4; }
+
+extern u32 jit_hot_words; void *jit_block(u64 rip); void jit_drop(u64 at, u64 bytes);
+// Bảng .pdata giả: cả đoạn mã thử là một hàm, để jit.c biết hàm nằm từ đâu tới đâu
+static u32 fake_dir;
+Module *module_at(u64 a) { static Module m; m.base = (u64)arena; m.size = 1 << 16; return fake_dir && a - m.base < m.size ? &m : NULL; }
+void *pe_dir(Module *m, int k, u32 *n) { (void)m; *n = k == 3 ? 12 : 0; return k == 3 ? arena + 0xf000 : NULL; }
+typedef struct { const char *name, *code; int len, prolog, load, vec, store; } Still;       // số LDAPR, số DMB ISHLD, số DMB ISHST phải có
+#define S(x) x, sizeof(x) - 1
+static const Still still[] = {
+    { "hàm kín: đọc ghi ô của mình", S("\x48\x8b\x44\x24\x08\x48\x89\x44\x24\x10\xc3"), 0, 0, 0, 0 },
+    { "chờ cờ trên ngăn xếp rồi đọc dữ liệu", S("\x48\x8d\x4c\x24\x20\x48\x89\x0b\x8b\x44\x24\x20\x85\xc0\x74\xf8\x48\x8b\x16\xc3"), 0, 2, 0, 1 }, // lea rcx,[rsp+32]; mov [rbx],rcx; L: mov eax,[rsp+32]; test; jz L; mov rdx,[rsi]
+    { "ghi dữ liệu rồi bật cờ trên ngăn xếp", S("\x48\x8d\x4c\x24\x20\x48\x89\x03\x89\x44\x24\x20\xc3"), 0, 0, 0, 2 },
+    { "đọc a, đọc b, đọc lại a", S("\x48\x8d\x4c\x24\x20\x48\x8b\x44\x24\x20\x48\x8b\x54\x24\x28\x4c\x8b\x44\x24\x20\xc3"), 0, 3, 0, 0 },
+    { "PUSH RSP cũng là lộ địa chỉ", S("\x54\x59\x48\x8b\x44\x24\x08\xc3"), 0, 1, 0, 0 },
+    { "ô vừa PUSH trong khối", S("\x50\x48\x8b\x14\x24\x59\x48\x8d\x4c\x24\x20\xc3"), 0, 0, 0, 0 },
+    { "hai lượt đọc véc tơ", S("\x0f\x28\x03\x0f\x28\x4b\x10\xc3"), 0, 0, 2, 0 },             // movaps xmm0,[rbx]; movaps xmm1,[rbx+16]
+    { "đọc véc tơ rồi đọc thường", S("\x0f\x28\x03\x48\x8b\x43\x20\xc3"), 0, 1, 1, 0 },
+    { "hai lượt đọc véc tơ, hàm kín", S("\x0f\x28\x04\x24\x0f\x28\x4c\x24\x10\xc3"), 0, 0, 0, 0 },
+};
+static int still_wrong(void) { // đếm rào trong mã ARM, không cần máy lộ thứ tự
+    int bad = 0; u32 v[3];
+    if (getenv("VG_TSO_STRICT")) return 0;
+    for (size_t q = 0; q < sizeof still / sizeof *still; q++) {
+        const Still *t = &still[q]; u8 *at_ = arena + 0x4000 + 256 * q; u32 e[3] = { (u32)(at_ - arena), (u32)(at_ - arena) + (u32)t->len, 0xf800 }, n[4] = { 0 };
+        memcpy(at_, t->code, (size_t)t->len); memcpy(arena + 0xf000, e, 12); memset(arena + 0xf800, 0, 8); arena[0xf800] = 1; arena[0xf801] = (u8)t->prolog;
+        fake_dir = 1; jit_flush(); jit_drop((u64)at_, 256);
+        const u32 *w = jit_block((u64)at_);
+        for (u32 k = 0; w && k + 2 < jit_hot_words; k++) { n[0] += (w[k] & 0x3f200c00) == 0x19000000 && w[k] >> 22 & 3; n[0] += (w[k] & 0x3ffffc00) == 0x38bfc000; n[1] += w[k] == 0xd50339bf; n[2] += w[k] == 0xd5033abf; n[3] += (w[k] & 0x3f200c00) == 0x19000000 && !(w[k] >> 22 & 3); }
+        v[0] = (u32)t->load; v[1] = (u32)t->vec; v[2] = (u32)t->store;
+        const char *mode = getenv("VG_TSO_MODE"); bool ok;
+        if (mode && !strcmp(mode, "dmb")) ok = n[0] == 0 && n[1] >= v[0] && n[2] == v[2]; else ok = n[0] >= v[0] && (v[0] || !n[0]) && n[1] == v[1] && n[2] + n[3] == v[2]; // vòng lặp chép thân nhiều lần nên có thể thừa, không được thiếu
+        if (!w || !ok) { printf("  tĩnh sai: %s: LDAPR %u/%u, ISHLD %u/%u, ISHST %u/%u\n", t->name, n[0], v[0], n[1], v[1], n[2] + n[3], v[2]); bad++; }
+    }
+    fake_dir = 0; jit_flush();
+    printf("tĩnh: %zu mẩu mã, %d thiếu hoặc thừa rào\n", sizeof still / sizeof *still, bad);
+    return bad;
+}
 
 // rdi = ô của vòng, rsi = chỗ cất, r8 = số vòng còn lại, r9 = hàng rào (đếm số luồng đã tới), r10d = mốc của vòng, r11d = số luồng
 static const u8 *make(const Test *t, int who, int *reads) {
@@ -101,6 +138,7 @@ int main(int argc, char **argv) {
     out_all = calloc(4 * ROUNDS * 2, 8);
     if (arena == MAP_FAILED || cells == MAP_FAILED || !out_all || !jit_init()) die("không dựng được");
     enable_tso(); tso = true;
+    wrong += still_wrong();
     printf("cách giữ thứ tự: %s\n%-12s %10s %8s %8s  %s\n", mode ? mode : "mặc định", "bài", "lượt", "bị cấm", "lỏng", "số kiểu kết quả đã gặp");
     for (size_t q = 0; q < sizeof tests / sizeof *tests; q++) {
         const Test *t = &tests[q]; const u8 *code[4]; int reads[4]; u64 runs = 0, bad = 0, weak = 0; bool seen[729] = { 0 }; const int rounds = t->threads > 2 ? ROUNDS / 16 : ROUNDS;
@@ -130,7 +168,7 @@ int main(int argc, char **argv) {
         fflush(stdout);
         wrong += bad != 0;
     }
-    printf("tso_thu: %d bài có kết quả bị cấm\n", wrong);
+    printf("tso_thu: %d bài sai\n", wrong);
     return wrong != 0;
 }
 void enable_tso(void) { }

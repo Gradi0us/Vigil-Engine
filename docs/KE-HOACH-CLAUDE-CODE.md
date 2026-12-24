@@ -81,11 +81,11 @@ Mỗi bước có điều kiện đạt. Chưa đạt thì không sang bước s
 
 qemu trên máy tính không lộ được lỗi loại này, nên đây là phép thử chỉ bạn làm được.
 
-1. Chế độ chặt đã là mặc định. Đừng đặt `VG_TSO_STRICT=0` khi chạy game: chế độ lỏng để lọt hai kiểu đảo thứ tự, chỉ dùng để đo giá. Xem `docs/CON-THIEU.md` mục 1 về bản sửa rẻ hơn chưa ghép.
+1. Bản sửa thứ tự đọc ghi đã ghép. Mặc định chỉ bỏ rào ở ngăn xếp chắc chắn là của riêng luồng. `VG_TSO_STRICT=1` rào mọi chỗ: game sập ngẫu nhiên hay treo khi nhiều luồng thì thử nó trước, hết lỗi tức là phần phân tích ngăn xếp trong `jit.c` (`private_at`) còn sót.
 2. Dựng `engine/tests/tso_thu.c` và `engine/tests/jit_diff.c` bằng NDK, chạy trên điện thoại, ghim luồng vào nhân to, nhân nhỏ, rồi lẫn lộn. Mỗi bài ít nhất 100 triệu lượt.
 3. Chạy lại với `VG_TSO_MODE=dmb`, `rcpc`, `stlr`.
 
-**Đạt khi:** 0 kết quả bị cấm ở chế độ mặc định. Có một kết quả cấm thì dừng ở đó: ghi lại bài nào, nhân nào, chế độ `VG_TSO_MODE` nào rồi mới sửa. Chạy thêm một lượt với `VG_TSO_STRICT=0` để biết phép thử có đủ sức bắt lỗi không.
+**Đạt khi:** 0 kết quả bị cấm ở chế độ mặc định. Có một kết quả cấm thì dừng ở đó: ghi lại bài nào, nhân nào, chế độ `VG_TSO_MODE` nào rồi mới sửa. Chạy thêm một lượt không giữ thứ tự (sửa tay `tso = false` trong phép thử) để biết phép thử có đủ sức bắt lỗi không.
 
 ### D. Vulkan và Direct3D trên driver Mali
 

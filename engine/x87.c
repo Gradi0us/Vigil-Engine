@@ -284,6 +284,26 @@ static u64 narrow(Cpu *c, F80 a, int n) { // chiều ngược lại, có làm tr
 static F80 ld80(u64 p) { F80 f; f.m = ld(p, 8); f.se = ld(p + 8, 2); return f; }
 static void sto80(u64 p, F80 f) { sto(p, 8, f.m); sto(p + 8, 2, f.se); }
 
+// Dạng double của jit.c (cpu.x87): bit 8 của ftag bật thì giá trị của st[r] nằm trong x[8 + r]. Mọi hàm ở đây đổi về dạng 80 bit trước khi làm.
+void x87_slow(Cpu *c); void x87_fast(Cpu *c);
+void x87_slow(Cpu *c) {
+    if (!(c->ftag & 0x300)) return;
+    if (c->ftag & 0x100) for (int r = 0; r < 8; r++) { u64 v = c->x[8 + r].q[0]; F80 f; if (!wide_usual(v, 8, &f)) f = x_zero(v >> 63); c->st[r] = f80_ld(f); }
+    c->ftag &= 0xff;
+}
+void x87_fast(Cpu *c) { // mọi ô đang đầy phải là số 0 hoặc số vừa khít một double thường. Ô trống thì không giữ
+    if (c->ftag & 0x100) return;
+    u64 v[8];
+    for (int r = 0; r < 8; r++) {
+        F80 f = f80_get(c, r); u32 e = f.se & 0x7fff; v[r] = 0;
+        if (!e && !f.m) v[r] = (u64)(f.se >> 15) << 63;
+        else if (e - 15361 < 0x7fe && f.m >> 63 && !(f.m & 0x7ff)) v[r] = (u64)(f.se >> 15) << 63 | (u64)(e - 15360) << 52 | (f.m << 1 >> 12);
+        else if (c->ftag >> r & 1) { c->ftag |= 0x200; return; }
+    }
+    for (int r = 0; r < 8; r++) c->x[8 + r].q[0] = v[r], c->x[8 + r].q[1] = 0;
+    c->ftag = (c->ftag & 0xff) | 0x100;
+}
+
 void x87_reset(Cpu *c) { c->fcw = 0x37f; c->fsw = 0; c->ftop = 0; c->ftag = 0; }
 
 static inline int phys(const Cpu *c, int i) { return (c->ftop + i) & 7; }
@@ -323,6 +343,7 @@ static void load_env(Cpu *c, u64 p) {
     for (int r = 0; r < 8; r++) if ((t >> 2 * r & 3) != 3) c->ftag |= 1u << r;
 }
 void x87_fxsave(Cpu *c, u64 p) {
+    x87_slow(c);
     u8 b[512] = { 0 };
     u16 h[2] = { c->fcw, status(c) }; u32 mx[2] = { get_mxcsr(c), 0xffff };
     memcpy(b, h, 4); b[4] = c->ftag; memcpy(b + 24, mx, 8);
@@ -331,6 +352,7 @@ void x87_fxsave(Cpu *c, u64 p) {
     memcpy((void *)p, b, 416); // 96 byte cuối dành cho hệ điều hành, CPU không ghi
 }
 void x87_fxrstor(Cpu *c, u64 p) {
+    x87_slow(c);
     c->fcw = (ld(p, 2) & 0x1f7f) | 0x40; set_status(c, ld(p + 2, 2));
     for (int k = 0; k < 8; k++) put(c, k, ld80(p + 32 + 16 * k));
     c->ftag = ld(p + 4, 1);
@@ -450,6 +472,9 @@ static F80 x_scale(Cpu *c, F80 a, F80 b) {
 }
 
 void x87_exec_reg(Cpu *c, const Insn *i) {
+    if (__builtin_expect(i->esc == 0xff, 0)) { x87_fast(c); return; }                             // jit.c xin đổi dạng
+    if (__builtin_expect(c->ftag & 0x300, 0)) x87_slow(c);
+    if (__builtin_expect(i->esc == 0xfe, 0)) return;
     int g = i->modrm >> 3 & 7, k = i->modrm & 7, esc = i->esc & 7;
     F80 a, b;
     // Số học hai thanh ghi: D8 ghi ST0, DC ghi ST(i), DE ghi ST(i) rồi bỏ ST0. Phép so sánh cũng nằm ở đây.
@@ -573,6 +598,7 @@ void x87_exec_reg(Cpu *c, const Insn *i) {
 }
 
 void x87_exec_mem(Cpu *c, const Insn *i, u64 p) {
+    if (__builtin_expect(c->ftag & 0x300, 0)) x87_slow(c);
     int g = i->modrm >> 3 & 7, esc = i->esc & 7;
     F80 a;
     if (!(esc & 1)) { // số học với bộ nhớ: float, int32, double, int16
@@ -668,6 +694,7 @@ static V128 mm_sse(Cpu *c, int op, V128 a, V128 b, u64 imm) {
     return a;
 }
 void mmx_exec(Cpu *c, const Insn *i, u64 at) {
+    if (__builtin_expect(c->ftag & 0x300, 0)) x87_slow(c);
     enum { PAIR = 0x8000, HIGH = 0x4000 };                   // PAIR: đích và nguồn ghép thành một XMM. HIGH: lấy nửa cao của kết quả
     static const u16 op0f[256] = {
         [0x60] = O_V_PUNPCKLBW, [0x61] = O_V_PUNPCKLWD, [0x62] = O_V_UNPCKLPS, [0x63] = O_V_PACKSSWB | PAIR, [0x64] = O_V_PCMPGTB, [0x65] = O_V_PCMPGTW, [0x66] = O_V_PCMPGTD, [0x67] = O_V_PACKUSWB | PAIR,

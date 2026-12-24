@@ -11,8 +11,8 @@
 static int bad, all;
 #define T(x) do { all++; if (!(x)) bad++, printf("HỎNG dòng %d: %s\n", __LINE__, #x); } while (0)
 static const char script[] =
-    "1 pad 0 plug 1\n20 pad 0 a down\n20 pad 0 lx 32767\n20 pad 0 ly -32768\n20 pad 0 lt 255\n40 pad 0 a up\n40 pad 0 lx 0\n40 pad 0 ly 0\n40 pad 0 lt 0\n40 pad 0 up press\n"
-    "20 key 0x41 down\n20 key 0x25 down\n20 rel 7 -3\n20 mouse 300 200 left down\n20 wheel 120\n40 key 0x41 up\n40 key 0x25 up\n40 mouse 310 205 left up\n120 pad 0 plug 0\n";
+    "1 pad 0 plug 1\n20 pad 0 a down\n20 pad 0 lx 32767\n20 pad 0 ly -32768\n20 pad 0 lt 255\n40 pad 0 a up\n40 pad 0 lx 0\n40 pad 0 ly 0\n40 pad 0 lt 0\n40 pad 0 up down\n"
+    "20 key 0x41 down\n20 key 0x25 down\n20 rel 7 -3\n20 mouse 300 200 left down\n20 wheel 120\n40 key 0x41 up\n40 key 0x25 up\n40 mouse 310 205 left up\n1000 pad 0 up up\n2000 pad 0 plug 0\n";
 static int devices[4], objects, raw_key, raw_move, raw_n; static GUID pad_guid; static DWORD ff;
 static BOOL CALLBACK on_device(const DIDEVICEINSTANCEW *d, void *p) {
     const int k = GET_DIDEVICE_TYPE(d->dwDevType);

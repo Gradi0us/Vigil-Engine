@@ -50,7 +50,8 @@ DirectStorage so với cách game thường làm (ReadFile, memcpy, upload): 1.3
 | `mem.tep` | tắt | Đọc tệp 256 MB: 260 còn 4 MB cần swap; cần lease của nhân, app Android có thể cấm | Thử trên Vivo |
 | `io.doctruoc` `gpu.rao` `gpu.nen` `gpu.dungnen` `nhip.deu` `nhip.dem` `nhip.nop` | bật, trừ `io.doctruoc` và `nhip.dem` | Trong nhiễu ở các bài nhỏ này | Đo với game thật |
 | `gpu.astc` | tắt | Giữ cỡ ảnh nhưng mất chút chất lượng | Chủ dự án quyết |
-| `cpu.nong` `gpu.luong` `cpu.x87` `cpu.anhxa` | tắt | Chưa có mã trong kho | |
+| `cpu.x87` | tắt | EXE 32 bit: nhân ma trận 794 còn 234 ms, thiên thể 1.148 còn 209 ms; bài dài 60.000 bước 9,7 còn 0,3 s | Bật khi đã thử với game 32 bit thật |
+| `cpu.nong` `gpu.luong` `cpu.anhxa` | tắt | Chưa có mã trong kho | |
 
 ## 4. Bật hết so với tắt hết
 
@@ -62,19 +63,34 @@ DirectStorage so với cách game thường làm (ReadFile, memcpy, upload): 1.3
 
 ## 5. So với bộ máy của Vigil PC mới nhất trên git
 
-Vigil PC lấy ở nhánh `r11/measure` (`d4e91d2`) và `forge/split` (`6865dce`). Chỉ phần dịch CPU so thẳng được trên máy tính: cùng một mã nguồn, cả hai chạy qua qemu, cả hai giữ thứ tự ghi nhớ, lần nhanh nhất trong bốn.
+Vigil PC lấy ở nhánh `r11/measure` (`d4e91d2`) và `forge/split` (`6865dce`), chạy với đúng cài đặt của app. Chỉ phần dịch CPU so thẳng được trên máy tính. Cùng một mã nguồn, cả hai giữ thứ tự ghi nhớ.
 
-| Bài | Engine 5.0, chế độ lỏng (chỉ để đo) | Engine 5.0, chế độ chặt (mặc định) | Vigil PC |
+**Số lệnh ARM phải chạy** (triệu lệnh, đếm từng lệnh, đã trừ phần khởi động, chạy lại ra y hệt):
+
+| Bài | Vigil Engine 5.0 | Vigil PC | Chênh |
 |---|---|---|---|
-| nhân ma trận | 2,218 s | 2,463 s | 3,088 s |
-| sắp xếp | 0,179 s | 0,224 s | 1,164 s |
-| trộn số thực và số nguyên | 0,044 s | 0,049 s | 0,076 s |
-| mô phỏng thiên thể | 0,838 s | 0,919 s | 0,803 s |
-| gọi hàm đệ quy | 0,175 s | 0,356 s | 0,144 s |
-| sàng số nguyên tố | 0,057 s | 0,058 s | 0,038 s |
-| mã kiểm CRC | 0,032 s | 0,037 s | 0,023 s |
-| **Tổng, lượt nhanh nhất** | **3,90 s** | **4,34 s** | **5,55 s** |
+| mã kiểm CRC | 4,08 | 5,16 | -21% |
+| gọi hàm đệ quy | 5,83 | 7,18 | -19% |
+| sàng số nguyên tố | 20,02 | 26,45 | -24% |
+| nhân ma trận | 133,66 | 147,49 | -9% |
+| mô phỏng thiên thể | 17,93 | 19,50 | -8% |
+| trộn số nguyên | 34,00 | 40,00 | -15% |
 
-- Ở chế độ mặc định, engine mới tốn ít hơn 22% thời gian về tổng, thắng ba bài, thua bốn bài. Phần lớn chênh lệch tới từ nhân ma trận và sắp xếp; bỏ bài sắp xếp ra thì còn hơn chừng 6%.
-- Chế độ lỏng ít hơn 30% nhưng để lọt hai kiểu đảo thứ tự, nên không dùng khi chơi. Xem `CON-THIEU.md`.
-- qemu không biết giá thật của lệnh trên chip, nên con số này chỉ là gợi ý. FPS, RAM khi chơi và độ ổn định **chưa so được**: engine mới chưa chạy trên điện thoại, còn Vigil PC đang chạy Elden Ring 22 tới 26 FPS trên máy thật.
+- Engine mới cần ít lệnh hơn ở cả sáu bài. Nhưng ở ma trận và thiên thể, engine dùng gấp đôi số lượt đọc có giữ thứ tự (19,4 so với 9,7 triệu ở ma trận), loại lệnh có thể đắt hơn trên chip.
+- **Thời gian đo qua qemu thì ngược lại**: cộng sáu bài, engine mới 3,3 s, Vigil PC 1,9 s. qemu kiểm địa chỉ ở từng lượt đọc có thứ tự nên phạt đúng chỗ engine dùng nhiều. Không biết chip thật nghiêng về bên nào. Phải đo trên Vivo.
+- Bản trước của tệp này ghi engine mới nhanh hơn 22 tới 30%. **Số đó sai, bỏ đi**: đo lúc cài đặt của Vigil PC chưa đúng bản đang dùng, và tính cả bài sắp xếp, nơi Vigil PC gọi thư viện Linux rồi gọi ngược về mã x86, chuyện không xảy ra khi chạy game qua Wine.
+- Hai EXE do hai trình biên dịch khác nhau dựng, nên chênh vài phần trăm không nói lên điều gì.
+- FPS, RAM khi chơi và độ ổn định **chưa so được**: engine mới chưa chạy trên điện thoại, còn Vigil PC đang chạy Elden Ring 22 tới 26 FPS trên máy thật.
+
+## 6. Bản sửa thứ tự đọc ghi, ghép tối 24/12
+
+Triệu lệnh ARM, trong ngoặc là số lượt đọc và ghi có giữ thứ tự:
+
+| Bài | Trước, chế độ lỏng (có thể sai) | Trước, rào mọi chỗ | Nay |
+|---|---|---|---|
+| gọi hàm đệ quy | 5,83 (0) | 6,62 (1,20) | 5,83 (0) |
+| sắp xếp | 21,46 (2,12) | 21,58 (2,56) | 21,55 (2,53) |
+| in số ra chữ | 25,48 (1,90) | 26,10 (2,54) | 26,00 (2,43) |
+| mô phỏng thiên thể | 8,93 (1,53) | 8,99 (1,63) | 9,01 (1,63) |
+
+Đúng thứ tự như bản rào mọi chỗ. Lợi nhiều ở mã gọi hàm dày, gần như không đổi ở mã tính toán. Thêm công tắc `cpu.x87`: EXE 32 bit dùng số thực kiểu cũ nhanh hơn ít nhất 3 lần ở bài tính nặng, kết quả khớp từng bit, vẫn để tắt cho tới khi thử với game thật.
