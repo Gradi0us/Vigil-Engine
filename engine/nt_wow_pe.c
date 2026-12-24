@@ -178,7 +178,7 @@ static Mod32 *map32(const char *host, u32 *err) {
     *err = 0;
     return m;
 }
-static void protect(Mod32 *m) { // quyền từng section; mã 32 bit luôn được thông dịch nên máy không cần quyền chạy
+static void protect(Mod32 *m) { // quyền từng section; mã 32 bit được thông dịch hoặc dịch lại nên máy không cần quyền chạy
     const u8 *b = (u8 *)(u64)m->base, *pe = b + r32(b + 0x3c), *s = pe + 24 + r16(pe + 20); u32 n = r16(pe + 6), old;
     if (r32(pe + 0x38) < 4096) return;
     for (; n--; s += 40) {
@@ -281,7 +281,8 @@ static void peb_make(void) { // những ô mà chương trình 32 bit hay đọc
 int wow_load(const char *host, Module *out, u32 *subsystem);
 int wow_load(const char *host, Module *out, u32 *subsystem) { // pe.c gọi khi mở EXE. 0: không phải EXE 32 bit
     if (!is_pe32(host)) return 0;
-    wow_on = true; opt_interp = true;
+    wow_on = true;
+    if (getenv("VIGIL_W32_INTERP")) opt_interp = true; // quay lại thông dịch khi ngờ bộ dịch chạy sai mã 32 bit
     wow_trace = trace_api; trace_api = false; // dấu vết in ở nt_wow.c, với tham số 32 bit
     pthread_mutexattr_t a; pthread_mutexattr_init(&a); pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
     pthread_mutex_init(&load_mu, &a);

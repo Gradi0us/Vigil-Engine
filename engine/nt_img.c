@@ -148,7 +148,9 @@ static bool res_entry(const u8 *root, u32 dir, u64 key, bool any, u32 *next) { /
     }
     return false;
 }
+extern bool wow_on; bool wow_resource(u64 inst, u32 type, u64 name, u32 *size, const u8 **out);
 static const u8 *resource(u64 inst, u32 type, u64 name, u32 *size) {
+    if (__builtin_expect(wow_on, 0)) { const u8 *w; if (wow_resource(inst & ~3ull, type, name, size, &w)) return w; } // EXE 32 bit
     Module *m = inst ? module_at(inst & ~3ull) : main_module;
     u32 bytes = 0, at = 0;
     const u8 *root = m && !m->builtin ? pe_dir(m, 2, &bytes) : NULL;

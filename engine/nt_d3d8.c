@@ -55,7 +55,7 @@ D(d8_copyrects) { // chép giữa hai mặt bất kỳ, không co giãn, không 
         i32 x = pt ? pt[2 * k] : r[k].l, y = pt ? pt[2 * k + 1] : r[k].t; Box o = { (u32)x, (u32)y, (u32)(x + r[k].r - r[k].l), (u32)(y + r[k].b - r[k].t), 0, 1 };
         if (gpu) { gfx_copy_tex(d->g, t->g, b->level, b->layer, (VkOffset3D){ x, y, 0 }, s->g, a->level, a->layer, (VkOffset3D){ r[k].l, r[k].t, 0 }, (VkExtent3D){ o.r - o.l, o.b - o.t, 1 }); gpu_wrote(b); }
         else if (t->pool == POOL_DEFAULT) copy_up(t, b->layer, b->level, &o, s, a->layer, a->level, (u32)r[k].l, (u32)r[k].t);
-        else { if (!sys_need(t)) return E_OUTOFMEMORY; u32 sp = tex_pitch(s, a->level), tp = tex_pitch(t, b->level), rows = (o.b - o.t + bw - 1) / bw, len = (o.r - o.l + bw - 1) / bw * s->f->bytes; for (u32 j = 0; j < rows; j++) memmove(t->sys + t->off[ti] + (size_t)tp * (o.t / bw + j) + (size_t)o.l / bw * s->f->bytes, s->sys + s->off[si] + (size_t)sp * ((u32)r[k].t / bw + j) + (size_t)r[k].l / bw * s->f->bytes, len); mark(t, ti, &o); d->dirty |= DI_TEX; }
+        else { if (!sys_back(t, ti)) return E_OUTOFMEMORY; idle_out(t); u32 sp = tex_pitch(s, a->level), tp = tex_pitch(t, b->level), rows = (o.b - o.t + bw - 1) / bw, len = (o.r - o.l + bw - 1) / bw * s->f->bytes; for (u32 j = 0; j < rows; j++) memmove(t->sys + t->off[ti] + (size_t)tp * (o.t / bw + j) + (size_t)o.l / bw * s->f->bytes, s->sys + s->off[si] + (size_t)sp * ((u32)r[k].t / bw + j) + (size_t)r[k].l / bw * s->f->bytes, len); mark(t, ti, &o); d->dirty |= DI_TEX; idle_in(t); }
     }
     d->dirty |= DI_RT; return 0;
 }

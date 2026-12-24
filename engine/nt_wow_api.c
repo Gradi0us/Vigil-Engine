@@ -1,5 +1,6 @@
 // Những hàm phải viết riêng cho mã 32 bit: hoặc bố cục khác hẳn bản 64 bit, hoặc liên quan tới module và ngoại lệ 32 bit.
 #include "nt_wow.h"
+#include <strings.h>
 #include <unistd.h>
 
 const char *native_info(u32 k, void **fn);
@@ -11,7 +12,6 @@ u32 *wow_fmode;                           // ô _fmode mà chương trình thấ
 #define PTR(T, v) ((T *)(u64)(v))
 
 // Gọi một hàm của engine bằng tham số 64 bit
-u64 wow_engine_at(Cpu *c, u64 at, int n, const u64 *v);
 u64 wow_engine_at(Cpu *c, u64 at, int n, const u64 *v) { // at: cửa API của bản 64 bit
     u64 r[16]; void *fn = NULL; u32 k;
     if (at && wow_is_stub(at, &k)) native_info(k, &fn);
@@ -212,13 +212,91 @@ S(VirtualQuery) { return query(c, a[0], a[1], a[2], out); }
 S(VirtualQueryEx) { return query(c, a[1], a[2], a[3], out); }
 
 // ---- cửa sổ: GetWindowLong của Win32 chính là GetWindowLongPtr ----
-#define LONGPTR(n, k) S(n) { u64 v[3] = { wow_ptr64(a[0]), (u64)(i64)(i32)a[1], k > 2 ? wow_ptr64(a[2]) : 0 }; char t[40]; size_t z = strlen(#n); snprintf(t, sizeof t, "%.*sPtr%c", (int)z - 1, #n, #n[z - 1]); RET(wow_ptr32(wow_engine(c, "user32", t, k, v))); }
+static i32 long_at(Cpu *c, u32 h, i32 at) { // ô riêng của hộp thoại: DWL_DLGPROC là 4 ở đây, 8 trong engine; DWL_USER là 8 ở đây, 16 trong engine
+    if (at != 4 && at != 8) return at;
+    char t[16] = { 0 }; wow_engine(c, "user32", "GetClassNameA", 3, (u64[]){ wow_ptr64(h), (u64)t, 16 });
+    return strcmp(t, "#32770") ? at : 2 * at;
+}
+#define LONGPTR(n, k) S(n) { u64 v[3] = { wow_ptr64(a[0]), (u64)(i64)(#n[3] == 'W' ? long_at(c, a[0], (i32)a[1]) : (i32)a[1]), k > 2 ? wow_ptr64(a[2]) : 0 }; char t[40]; size_t z = strlen(#n); snprintf(t, sizeof t, "%.*sPtr%c", (int)z - 1, #n, #n[z - 1]); RET(wow_ptr32(wow_engine(c, "user32", t, k, v))); }
 LONGPTR(GetWindowLongA, 2) LONGPTR(GetWindowLongW, 2) LONGPTR(SetWindowLongA, 3) LONGPTR(SetWindowLongW, 3)
 LONGPTR(GetClassLongA, 2) LONGPTR(GetClassLongW, 2) LONGPTR(SetClassLongA, 3) LONGPTR(SetClassLongW, 3)
+
+// Thông điệp gửi tới điều khiển: lParam có thể là struct có con trỏ
+static bool send(Cpu *c, const char *name, u32 *a, int at, u64 *out) { // at: chỗ của số thông điệp trong a
+    int m = a[at + 2] >> 16 ? wow_message_layout(a[at], a[at + 1], 0) : -1; u8 t[512] = { 0 };
+    u32 msg = a[at];
+    if (msg == 0x1104 && a[at + 2] >> 16) { // TVM_GETITEMRECT: bốn byte đầu của RECT là HTREEITEM, trong engine là tám
+        u64 r[2] = { wow_ptr64(*PTR(u32, a[at + 2])), 0 }, v[5] = { wow_ptr64(a[0]), a[1], a[2], 0, 0 };
+        v[at] = msg; v[at + 1] = a[at + 1]; v[at + 2] = (u64)r; *out = wow_engine(c, "user32", name, at + 3, v);
+        if ((u32)*out) memcpy(PTR(void, a[at + 2]), r, 16);
+        return true;
+    }
+    if (m < 0 && at == 1 && a[3] >> 16 && ((msg >= 0x404 && msg <= 0x40e) || (msg >= 0x432 && msg <= 0x43a))) { // số này mỗi loại điều khiển hiểu một kiểu
+        char cls[32] = { 0 }; wow_engine(c, "user32", "GetClassNameA", 3, (u64[]){ wow_ptr64(a[0]), (u64)cls, 32 });
+        if (!strcasecmp(cls, "tooltips_class32") && msg != 0x407 && msg != 0x40a && msg != 0x437) m = WL_TOOLINFO;
+    }
+    if (m < 0 || wow_named[m] < 0 || m == WL_NMHDR) return false;
+    const WowLayout *l = &wow_layouts[wow_named[m]]; u64 v[5] = { wow_ptr64(a[0]), a[1], a[2], 0, 0 };
+    if (l->size64 > sizeof t) return false;
+    wow_conv(l, t, PTR(void, a[at + 2]), true);
+    v[at] = a[at]; v[at + 1] = a[at + 1]; v[at + 2] = (u64)t;
+    u64 r = wow_engine(c, "user32", name, at + 3, v);
+    wow_conv(l, t, PTR(void, a[at + 2]), false);
+    RET(wow_ptr32(r));
+}
+S(SendMessageA) { return send(c, "SendMessageA", a, 1, out); }
+S(SendMessageW) { return send(c, "SendMessageW", a, 1, out); }
+S(SendDlgItemMessageA) { return send(c, "SendDlgItemMessageA", a, 2, out); }
+S(SendDlgItemMessageW) { return send(c, "SendDlgItemMessageW", a, 2, out); }
+S(SendInput) { // INPUT: 28 byte ở đây, 40 byte trong engine
+    u32 n = a[0] > 1024 ? 1024 : a[0]; u64 t[1024 / 8 * 5];
+    if (a[2] != 28 || !a[1]) { set_err(c, 87); RET(0); }
+    u32 done = 0;
+    while (done < n) {
+        u32 k = n - done > 128 ? 128 : n - done; memset(t, 0, 40 * (size_t)k);
+        for (u32 i = 0; i < k; i++) {
+            const u8 *p = PTR(u8, a[1] + 28 * (done + i)); u8 *q = (u8 *)t + 40 * i; u32 type, x; memcpy(&type, p, 4); memcpy(q, p, 4); int body = type ? 12 : 20;
+            memcpy(q + 8, p + 4, (size_t)body); memcpy(&x, p + 4 + body, 4); memcpy(q + 8 + body + 4, &x, 4);
+        }
+        u32 r = (u32)wow_engine(c, "user32", "SendInput", 3, (u64[]){ k, (u64)t, 40 }); done += r;
+        if (r < k) break;
+    }
+    RET(done);
+}
+S(GetRawInputData) { // RAWINPUTHEADER: 16 byte ở đây, 24 byte trong engine
+    u8 t[1200]; u32 n = sizeof t, *size = PTR(u32, a[3]);
+    if (a[4] != 16 || !size) { set_err(c, 87); RET(~0u); }
+    u32 r = (u32)wow_engine(c, "user32", "GetRawInputData", 5, (u64[]){ wow_ptr64(a[0]), a[1], (u64)t, (u64)&n, 24 });
+    if (r == ~0u || r < 24) RET(r);
+    if (!a[2]) { *size = r - 8; RET(0); }
+    if (*size < r - 8) { *size = r - 8; set_err(c, 122); RET(~0u); }
+    u64 dev, w; u32 total; memcpy(&total, t + 4, 4); memcpy(&dev, t + 8, 8); memcpy(&w, t + 16, 8);
+    u32 *o = PTR(u32, a[2]); memcpy(o, t, 4); o[1] = total - 8; o[2] = wow_ptr32(dev); o[3] = (u32)w; memcpy(o + 4, t + 24, r - 24);
+    RET(r - 8);
+}
+
+static bool set_hook(Cpu *c, const char *name, u32 *a, u64 *out) {
+    u32 k = a[0] + 1;
+    if (k < 16 && wow_hooks[k]) wow_cb_note(a[1], (u32)wow_hooks[k] - 1);
+    RET(wow_ptr32(wow_engine(c, "user32", name, 4, (u64[]){ (u64)(i64)(i32)a[0], a[1], wow_ptr64(a[2]), a[3] })));
+}
+S(SetWindowsHookExA) { return set_hook(c, "SetWindowsHookExA", a, out); }
+S(SetWindowsHookExW) { return set_hook(c, "SetWindowsHookExW", a, out); }
+
+// Ngăn xếp mặc định của luồng: lấy ở tiêu đề PE32, vì vùng địa chỉ của chương trình chỉ có 2 GB
+static u32 stack_reserve(void) { const u8 *b = PTR(u8, wow_modules->base); u32 n = *PTR(u32, wow_modules->base + *(const u32 *)(const void *)(b + 0x3c) + 0x60); return n < 0x10000 ? 0x100000 : n > 0x4000000 ? 0x4000000 : n; }
+S(CreateThread) { if (!a[1] || !(a[4] & 0x10000)) { u32 n = stack_reserve(); if (a[1] < n) a[1] = n; a[4] |= 0x10000; } return false; }
+S(beginthreadex) { u32 n = stack_reserve(); if (a[1] < n) a[1] = n; a[4] |= 0x10000; return false; }
+S(beginthread) { u32 n = stack_reserve(); if (a[1] < n) a[1] = n; return false; }
 
 // nt_wow_seh.c
 #define X(n) bool wow_s_##n(Cpu *c, u32 *a, u64 *out);
 X(RaiseException) X(SetFilter) X(CallFilter) X(RtlUnwind) X(AddVeh) X(RemoveVeh) X(setjmp) X(longjmp) X(handler3)
+#undef X
+bool wow_s_X3DAudioCalculate(Cpu *c, u32 *a, u64 *out); // nt_wow_com.c
+#define X(n) bool wow_r_##n(Cpu *c, u32 *a, u64 *out); // nt_wow_res.c
+X(FindResourceA) X(FindResourceW) X(FindResourceExA) X(FindResourceExW) X(LoadResource) X(SizeofResource) X(LockResource) X(EnumResourceNamesA) X(EnumResourceNamesW)
+X(SListInit) X(SListPush) X(SListPop) X(SListFlush) X(SListDepth) X(WSAStartup) X(getaddrinfo) X(GetAddrInfoW) X(freeaddrinfo) X(gethostbyname) X(gethostbyaddr) X(WSAPoll) X(GetThreadContext) X(SetThreadContext) X(RtlCaptureContext) X(QueuedEx)
 #undef X
 
 const WowSpecial wow_specials[] = {
@@ -233,10 +311,18 @@ const WowSpecial wow_specials[] = {
     A(InterlockedIncrement, 4) A(InterlockedDecrement, 4) A(InterlockedExchange, 8) A(InterlockedExchangeAdd, 8) A(InterlockedCompareExchange, 12) A(InterlockedCompareExchange64, 20)
     A(_allmul, 16) A(_alldiv, 16) A(_allrem, 16) A(_aulldiv, 16) A(_aullrem, 16) A(_allshl, 0) A(_allshr, 0) A(_aullshr, 0)
     A(EncodePointer, 4) { "DecodePointer", 4, s_EncodePointer }, { "EncodeSystemPointer", 4, s_EncodePointer }, { "DecodeSystemPointer", 4, s_EncodePointer }, { "RtlEncodePointer", 4, s_EncodePointer }, { "RtlDecodePointer", 4, s_EncodePointer },
+    A(CreateThread, 24) { "_beginthreadex", -1, s_beginthreadex }, { "_beginthread", -1, s_beginthread }, A(SetWindowsHookExA, 16) A(SetWindowsHookExW, 16) A(SendMessageA, 16) A(SendMessageW, 16) A(SendDlgItemMessageA, 20) A(SendDlgItemMessageW, 20) A(SendInput, 12) A(GetRawInputData, 20)
     A(IsWow64Process, 8) A(GetSystemInfo, 4) A(VirtualQuery, 12) A(VirtualQueryEx, 16)
     A(GetWindowLongA, 8) A(GetWindowLongW, 8) A(SetWindowLongA, 12) A(SetWindowLongW, 12) A(GetClassLongA, 8) A(GetClassLongW, 8) A(SetClassLongA, 12) A(SetClassLongW, 12)
     { "RaiseException", 16, wow_s_RaiseException }, { "SetUnhandledExceptionFilter", 4, wow_s_SetFilter }, { "UnhandledExceptionFilter", 4, wow_s_CallFilter }, { "RtlUnwind", 16, wow_s_RtlUnwind },
     { "AddVectoredExceptionHandler", 8, wow_s_AddVeh }, { "RemoveVectoredExceptionHandler", 4, wow_s_RemoveVeh }, { "_setjmp", -1, wow_s_setjmp }, { "_setjmp3", -1, wow_s_setjmp }, { "setjmp", -1, wow_s_setjmp }, { "longjmp", -1, wow_s_longjmp },
     { "_except_handler3", -1, wow_s_handler3 },
+    { "X3DAudioCalculate", -1, wow_s_X3DAudioCalculate },
+#define R(n, b) { #n, b, wow_r_##n },
+    R(FindResourceA, 12) R(FindResourceW, 12) R(FindResourceExA, 16) R(FindResourceExW, 16) R(LoadResource, 8) R(SizeofResource, 8) R(LockResource, 4) R(EnumResourceNamesA, 16) R(EnumResourceNamesW, 16)
+    { "InitializeSListHead", 4, wow_r_SListInit }, { "RtlInitializeSListHead", 4, wow_r_SListInit }, { "InterlockedPushEntrySList", 8, wow_r_SListPush }, { "RtlInterlockedPushEntrySList", 8, wow_r_SListPush }, { "InterlockedPopEntrySList", 4, wow_r_SListPop }, { "RtlInterlockedPopEntrySList", 4, wow_r_SListPop },
+    { "InterlockedFlushSList", 4, wow_r_SListFlush }, { "RtlInterlockedFlushSList", 4, wow_r_SListFlush }, { "QueryDepthSList", 4, wow_r_SListDepth }, { "RtlQueryDepthSList", 4, wow_r_SListDepth },
+    R(getaddrinfo, 16) R(GetAddrInfoW, 16) R(freeaddrinfo, 4) { "FreeAddrInfoW", 4, wow_r_freeaddrinfo }, R(gethostbyname, 4) R(gethostbyaddr, 12) R(WSAPoll, 12)
+    R(WSAStartup, 8) R(GetThreadContext, 8) R(SetThreadContext, 8) R(RtlCaptureContext, 4) { "GetQueuedCompletionStatusEx", 24, wow_r_QueuedEx },
     { NULL, 0, NULL }
 };

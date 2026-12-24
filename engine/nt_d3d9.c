@@ -2,6 +2,8 @@
 // Tài nguyên đếm hai loại lượt giữ: ref là của chương trình, hold là của chính lớp này (đang gắn vào device, đang nằm trong state block).
 #include "d3d_sm3.h"
 #include "toi_uu.h"
+#include "bo_nho.h"
+#include <sys/mman.h>
 #include <math.h>
 #include <pthread.h>
 #include <time.h>
@@ -113,9 +115,10 @@ typedef struct Tex Tex;
 typedef struct { Res r; Tex *t; u32 level, layer; GView *rtv[2], *dsv; bool volume; u64 dc, bmp, oldbmp; u32 *dib; bool locked; } Surf;
 struct Tex {
     Res r; u32 w, h, d, levels, layers; const Fmt *f; u32 usage, pool, ms; VkFormat vk; int conv; bool standalone, lockable, cube, vol, raw_depth, mips_dirty, any_dirty; u32 lod, pal_seq; void *container;
-    GTex *g; GView *srv[2]; u8 *sys; size_t *off, total; struct { bool dirty, gpu; Box b; } *st; Surf *subs;
+    GTex *g; GView *srv[2]; u8 *sys; size_t *off, total; struct { bool dirty, gpu, up; Box b; } *st; Surf *subs;
+    Tex *next, *prev; u32 frame, rereads; int locks; bool queued; // mem.motban: hàng chờ bỏ bản CPU
 };
-typedef struct { Res r; u32 size, usage, pool, fvf, fmt; GBuf *g; u8 *sys; u32 lo, hi; int locks; bool dyn, mapped; } Buf;
+typedef struct { Res r; u32 size, usage, pool, fvf, fmt; GBuf *g; u8 *sys, *low, *hw; u32 lo, hi; int locks; bool dyn, mapped; } Buf; // low: EXE 32 bit không đọc được vùng GPU nằm cao, nên ghi vào bản này rồi chép đúng khoảng đã khoá
 typedef struct { u16 stream, off; u8 type, method, usage, index; } Elem;
 typedef struct { Res r; Elem e[65]; int n; u32 fvf; bool rhw; } Decl;
 enum { NRS = 256, NTEX = 21, NLIGHT = 64, NMAT = 10 + 256 };
@@ -145,7 +148,7 @@ struct Dev9 {
     GBuf *cbv[3], *cbp[3], *cbff, *zero; u32 vsc_n, psc_n; Ring rv, ri; GTex *dummy[3]; GView *dummyv[3]; GSamp *gs[NTEX]; u32 bound_kind[8];
     u32 pal_cur; u8 gamma[1536]; u32 latency; i32 prio; float npatch; Decl *fvfs[64]; int fvf_n; bool softvp; Mask dummy_mask; bool up_draw; u32 shown_err; bool vb0_up; u64 vboff_up; GBuf *vb_up, *ib_up; u32 stride_up; bool was_points, was_rhw;
     bool d8; void *dd7; struct DSrf *rt7, *ds7, *tex7[8]; u32 ck7, at7; struct Obj8 *h8; int h8_n; u32 zbias; struct Pal *pals; int pal_n; u32 pal_seq; bool gamma_on, gamma_dirty; GTex *lut; GView *lutv; GShader *gvs, *gps; GBuf *gcb; GSamp *gsm;
-    u16 vsc_lo, vsc_hi, psc_lo, psc_hi; u32 mat_dirty[9]; float (*wvn)[7][4]; u32 tex_new, skips; bool in_up, tex_all;
+    u16 vsc_lo, vsc_hi, psc_lo, psc_hi; u32 mat_dirty[9]; Tex *idle_first, *idle_last; size_t idle_bytes; u32 frame; float (*wvn)[7][4]; u32 tex_new, skips; bool in_up, tex_all;
 };
 static void d8_tex_vt(Tex *t); static void d8_free(Dev9 *d);
 typedef struct Pal { u32 id, e[256]; } Pal;
@@ -210,7 +213,20 @@ static u32 dim(u32 v, u32 l) { v = l < 32 ? v >> l : 0; return v ? v : 1; }
 static u32 tex_pitch(const Tex *t, u32 l) { u32 w = dim(t->w, l); if (t->f->bw == 4) return (w + 3) / 4 * t->f->bytes; if (t->conv == CV_YUY2 || t->conv == CV_UYVY) w = (w + 1) & ~1u; return (w * t->f->bytes + 3) & ~3u; }
 static u32 tex_rows(const Tex *t, u32 l) { u32 h = dim(t->h, l); return t->f->bw == 4 ? (h + 3) / 4 : h; }
 static u32 sub_of(const Tex *t, u32 layer, u32 l) { return layer * t->levels + l; }
-static bool sys_need(Tex *t) { if (!t->sys) { t->sys = calloc(1, t->total + 64); } return t->sys != NULL; }
+// Bản CPU của ảnh. Khối lớn xin thẳng hệ điều hành: trả lại là RAM vơi ngay, còn free của libc thì giữ lại để dùng tiếp
+enum { SYS_BIG = 1 << 16 };
+static u8 *sys_new(size_t n) { if (n < SYS_BIG || wow_on) return calloc(1, n); void *p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); return p == MAP_FAILED ? NULL : p; }
+static void sys_free(u8 *p, size_t n) { if (!p) return; if (n < SYS_BIG || wow_on) free(p); else munmap(p, n); }
+static bool sys_need(Tex *t) { if (!t->sys && (t->sys = sys_new(t->total + 64))) ram_add(RAM_TEXTURE, (i64)t->total); return t->sys != NULL; }
+static void sys_drop(Tex *t) { if (t->sys) ram_add(RAM_TEXTURE, -(i64)t->total); sys_free(t->sys, t->total + 64); t->sys = NULL; }
+static bool tex_read(Tex *t, u32 s, u8 *dst, u32 pitch, bool nowait);
+static bool sys_back(Tex *t, u32 s) { if (!sys_need(t)) return false; if (t->st[s].gpu && !t->conv) { if (!tex_read(t, s, t->sys + t->off[s], tex_pitch(t, s % t->levels), false)) return false; t->st[s].gpu = false; } return true; }
+// mem.motban: ảnh MANAGED chỉ giữ một bản. Đưa lên GPU xong và vài khung không ai khoá lại thì bỏ bản CPU; khi chương trình khoá lại thì đọc ngược từ GPU.
+// Ảnh bị khoá lại nhiều lần thì giữ luôn bản CPU, vì mỗi lần đọc ngược là một lần chờ GPU.
+enum { IDLE_FRAMES = 8, IDLE_BYTES = 64 << 20, REREAD_MAX = 3 };
+static void idle_out(Tex *t) { if (!t->queued) return; Dev9 *d = t->r.dev; *(t->prev ? &t->prev->next : &d->idle_first) = t->next; *(t->next ? &t->next->prev : &d->idle_last) = t->prev; t->next = t->prev = NULL; t->queued = false; d->idle_bytes -= t->total; }
+static void idle_in(Tex *t) { idle_out(t); if (t->pool != POOL_MANAGED || !t->g || t->conv || !t->sys || t->locks || t->rereads >= REREAD_MAX || !opt_on(OPT_MEM_SINGLE)) return; Dev9 *d = t->r.dev; t->frame = d->frame; t->prev = d->idle_last; *(d->idle_last ? &d->idle_last->next : &d->idle_first) = t; d->idle_last = t; t->queued = true; d->idle_bytes += t->total; }
+static void idle_run(Dev9 *d);
 static void mark(Tex *t, u32 s, const Box *b) {
     Box a = b ? *b : (Box){ 0, 0, dim(t->w, s % t->levels), dim(t->h, s % t->levels), 0, dim(t->d, s % t->levels) };
     if (t->st[s].dirty) { Box *o = &t->st[s].b; if (a.l < o->l) o->l = a.l; if (a.t < o->t) o->t = a.t; if (a.f < o->f) o->f = a.f; if (a.r > o->r) o->r = a.r; if (a.b > o->b) o->b = a.b; if (a.k > o->k) o->k = a.k; }
@@ -231,8 +247,16 @@ static void tex_put(Tex *t, u32 layer, u32 l, const Box *b0, const u8 *base, u32
 }
 static void tex_flush(Tex *t) { // đưa mọi vùng bẩn lên GPU
     if ((t->conv == CV_P8 || t->conv == CV_A8P8) && t->sys && t->pal_seq != t->r.dev->pal_seq) for (u32 s = 0; s < t->layers * t->levels; s++) mark(t, s, NULL);
-    if (t->any_dirty && t->sys && t->g) for (u32 s = 0; s < t->layers * t->levels; s++) if (t->st[s].dirty) { u32 l = s % t->levels; u32 p = tex_pitch(t, l); tex_put(t, s / t->levels, l, &t->st[s].b, t->sys + t->off[s], p, (size_t)p * tex_rows(t, l)); t->st[s].dirty = false; if (!l) t->mips_dirty = true; }
+    if (t->any_dirty && t->sys && t->g) for (u32 s = 0; s < t->layers * t->levels; s++) if (t->st[s].dirty) { u32 l = s % t->levels; if (!t->st[s].up && t->pool == POOL_MANAGED) mark(t, s, NULL); t->st[s].up = true; u32 p = tex_pitch(t, l); tex_put(t, s / t->levels, l, &t->st[s].b, t->sys + t->off[s], p, (size_t)p * tex_rows(t, l)); t->st[s].dirty = false; if (!l) t->mips_dirty = true; }
     t->any_dirty = false;
+}
+static void idle_run(Dev9 *d) { // gọi khi trình khung và sau mỗi lần mở khoá; từ ảnh lâu nhất
+    size_t sent = 0; // nộp dần để vùng đệm tải lên được dùng lại
+    for (Tex *t = d->idle_first, *n; t && t != d->idle_last && (d->frame - t->frame >= IDLE_FRAMES || d->idle_bytes > IDLE_BYTES); t = n) {
+        n = t->next; idle_out(t); if (t->locks) continue; if (t->any_dirty) sent += t->total; tex_flush(t); if (sent >= IDLE_BYTES / 4) { gfx_flush(d->g); sent = 0; } for (u32 s = 0; s < t->layers * t->levels; s++) if (t->st[s].up) t->st[s].gpu = true;
+        opt_count(OPT_MEM_SINGLE, t->total); sys_drop(t);
+    }
+    Tex *t = d->idle_last; if (t && t == d->idle_first && d->frame - t->frame >= IDLE_FRAMES) { idle_out(t); if (!t->locks) { tex_flush(t); for (u32 s = 0; s < t->layers * t->levels; s++) if (t->st[s].up) t->st[s].gpu = true; opt_count(OPT_MEM_SINGLE, t->total); sys_drop(t); } }
 }
 static GTex *resolved(Tex *t, GTex **tmp) { // ảnh nhiều mẫu: gộp mẫu vào ảnh tạm
     *tmp = NULL; if (t->ms <= 1) return t->g;
@@ -259,13 +283,13 @@ static u32 tex_lock(Tex *t, u32 layer, u32 l, const Box *b, u32 flags, u8 **out,
     if (t->ms > 1 || !sys_need(t)) return t->ms > 1 ? INVALIDCALL : E_OUTOFMEMORY;
     u32 s = sub_of(t, layer, l), w = dim(t->w, l), h = dim(t->h, l), z = dim(t->d, l), bw = t->f->bw; if (b && (b->l >= b->r || b->t >= b->b || b->r > w || b->b > h || b->f >= b->k || b->k > z)) { if (t->pool == POOL_DEFAULT || t->standalone || b->l >= b->r || b->t >= b->b || b->r > w + 3 || b->b > h + 3) return INVALIDCALL; }
     *pitch = tex_pitch(t, l); *slice = *pitch * tex_rows(t, l);
-    if (t->st[s].gpu && !t->conv && !(flags & LK_DISCARD)) { if (!tex_read(t, s, t->sys + t->off[s], *pitch, flags & LK_NOWAIT)) { if (flags & LK_NOWAIT) return STILLDRAWING; } }
-    t->st[s].gpu = false; if (!(flags & (LK_READONLY | LK_NODIRTY))) mark(t, s, b);
+    if (t->st[s].gpu && !t->conv && !(flags & LK_DISCARD)) { if (!tex_read(t, s, t->sys + t->off[s], *pitch, flags & LK_NOWAIT)) { if (flags & LK_NOWAIT) return STILLDRAWING; } else if (t->pool == POOL_MANAGED && !(t->usage & (USE_RT | USE_AUTOGEN))) t->rereads++; }
+    t->locks++; idle_out(t); t->st[s].gpu = false; if (!(flags & (LK_READONLY | LK_NODIRTY))) mark(t, s, b);
     *out = t->sys + t->off[s] + (b ? (size_t)*slice * b->f + (size_t)*pitch * (b->t / bw) + (size_t)t->f->bytes * (b->l / bw) : 0); return 0;
 }
-static u32 tex_unlock(Tex *t) { if (t->pool == POOL_DEFAULT) tex_flush(t); else if (t->any_dirty) t->r.dev->dirty |= DI_TEX; return 0; }
+static u32 tex_unlock(Tex *t) { if (t->locks) t->locks--; if (t->pool == POOL_DEFAULT) tex_flush(t); else { if (t->any_dirty) t->r.dev->dirty |= DI_TEX; idle_in(t); if (t->r.dev->idle_bytes > IDLE_BYTES) idle_run(t->r.dev); } return 0; }
 static void surf_views(Surf *s) { for (int k = 0; k < 2; k++) if (s->rtv[k]) { gview_free(s->rtv[k]); s->rtv[k] = NULL; } if (s->dsv) { gview_free(s->dsv); s->dsv = NULL; } }
-static void tex_destroy(Res *r) { Tex *t = (Tex *)r; for (u32 k = 0; k < t->layers * t->levels; k++) { surf_views(&t->subs[k]); priv_free(&t->subs[k].r); } for (int k = 0; k < 2; k++) if (t->srv[k]) gview_free(t->srv[k]); if (t->g) gtex_free(t->g); free(t->sys); free(t->off); free(t->st); free(t->subs); free(t); }
+static void tex_destroy(Res *r) { Tex *t = (Tex *)r; idle_out(t); for (u32 k = 0; k < t->layers * t->levels; k++) { surf_views(&t->subs[k]); priv_free(&t->subs[k].r); } for (int k = 0; k < 2; k++) if (t->srv[k]) gview_free(t->srv[k]); if (t->g) gtex_free(t->g); sys_drop(t); free(t->off); free(t->st); free(t->subs); free(t); }
 static GView *surf_rtv(Surf *s, bool srgb) {
     Tex *t = s->t; if (!t->g || t->conv == CV_NULL) return NULL; srgb = srgb && t->f->srgb;
     if (!s->rtv[srgb]) { GViewDesc v = { .tex = t->g, .type = VK_IMAGE_VIEW_TYPE_2D, .fmt = srgb ? t->f->srgb : t->vk, .mip = s->level, .mips = 1, .layer = s->layer, .layers = 1 }; if (t->vol) v.type = VK_IMAGE_VIEW_TYPE_3D; s->rtv[srgb] = gview_new(t->r.dev->v, &v, G_RT); }
@@ -367,18 +391,24 @@ static const ApiFn v_cube[] = { TEX_HEAD, t_desc, c_sub, c_lock, c_unlock, c_dir
 static const ApiFn v_voltex[] = { TEX_HEAD, t_desc, t_sub, vt_lockbox, t_unlock, vt_dirty };
 
 // ======== buffer đỉnh và chỉ số ========
-static void buf_destroy(Res *r) { Buf *b = (Buf *)r; if (b->mapped) gfx_unmap_buf(r->dev->g, b->g); if (b->g) gbuf_free(b->g); free(b->sys); free(b); }
+static void buf_destroy(Res *r) { Buf *b = (Buf *)r; if (b->mapped) gfx_unmap_buf(r->dev->g, b->g); if (b->g) gbuf_free(b->g); free(b->sys); free(b->low); free(b); }
 static void buf_flush(Buf *b) { if (b && b->sys && b->g && b->hi > b->lo) { u32 lo = b->lo & ~3u, hi = (b->hi + 3) & ~3u; gfx_update_buf(b->r.dev->g, b->g, lo, hi - lo, b->sys + lo); b->lo = b->hi = 0; } }
 R(b_lock) {
     Buf *b = P(Buf, 0); u32 off = U32(1), n = U32(2), fl = U32(4); void **o = P(void *, 3); if (!o) return INVALIDCALL; *o = NULL; if (off > b->size) return INVALIDCALL; if (!n || n > b->size - off) n = b->size - off;
     Dev9 *d = b->r.dev; lock(d); u32 e = 0;
     if (b->dyn) { // bộ nhớ GPU ghi thẳng
         void *p = NULL; int mode = fl & LK_DISCARD ? 3 : fl & LK_NOOVER ? 4 : fl & LK_READONLY ? 0 : 2; if (b->locks && mode == 3) mode = 4;
-        if (gfx_map_buf(d->g, b->g, mode, fl & LK_NOWAIT, &p) && p) { *o = (u8 *)p + off; b->mapped = true; b->locks++; } else e = fl & LK_NOWAIT ? STILLDRAWING : E_FAIL;
+        if (gfx_map_buf(d->g, b->g, mode, fl & LK_NOWAIT, &p) && p) {
+            b->mapped = true; b->locks++; *o = (u8 *)p + off;
+            if (__builtin_expect(wow_on, 0) && (u64)p + b->size > 1ull << 31) {
+                if (!b->low && !(b->low = calloc(1, (size_t)b->size + 16))) { unlock(d); return E_OUTOFMEMORY; }
+                if (b->locks == 1) { b->lo = b->size; b->hi = 0; } if (!(fl & LK_READONLY)) { if (off < b->lo) b->lo = off; if (off + n > b->hi) b->hi = off + n; } b->hw = p; *o = b->low + off;
+            }
+        } else e = fl & LK_NOWAIT ? STILLDRAWING : E_FAIL;
     } else { *o = b->sys + off; b->locks++; if (!(fl & LK_READONLY)) { if (b->hi <= b->lo) { b->lo = off; b->hi = off + n; } else { if (off < b->lo) b->lo = off; if (off + n > b->hi) b->hi = off + n; } } }
     unlock(d); return e;
 }
-R(b_unlock) { Buf *b = P(Buf, 0); Dev9 *d = b->r.dev; if (!b->locks) return 0; lock(d); if (!--b->locks && b->mapped) { gfx_unmap_buf(d->g, b->g); b->mapped = false; } unlock(d); return 0; }
+R(b_unlock) { Buf *b = P(Buf, 0); Dev9 *d = b->r.dev; if (!b->locks) return 0; lock(d); if (!--b->locks && b->mapped) { if (b->hw) { if (b->hi > b->lo) memcpy(b->hw + b->lo, b->low + b->lo, b->hi - b->lo); b->hw = NULL; b->lo = b->hi = 0; } gfx_unmap_buf(d->g, b->g); b->mapped = false; } unlock(d); return 0; }
 R(b_desc) { Buf *b = P(Buf, 0); u32 *o = P(u32, 1); if (!o) return INVALIDCALL; bool ib = b->r.kind == K_IB; u32 v[6] = { ib ? b->fmt : 100, ib ? RT_IB : RT_VB, b->usage, b->pool, b->size, b->fvf }; memcpy(o, v, ib ? 20 : 24); return 0; }
 static const ApiFn v_buf[] = { RES_HEAD, b_lock, b_unlock, b_desc };
 static u32 buf_new(Dev9 *d, bool ib, u32 size, u32 usage, u32 x, u32 pool, void **out) {
@@ -413,7 +443,7 @@ static int fvf_decl(u32 f, Elem *e, u32 *stride) { // FVF -> khai báo đỉnh
     int tn = (int)(f >> 8 & 15); static const u8 tt[4] = { 1, 2, 3, 0 }; for (int k = 0; k < tn && k < 8; k++) PUT(tt[f >> (16 + 2 * k) & 3], 5, k);
     e[n++] = (Elem){ 0xff, 0, 17, 0, 0, 0 }; *stride = off; return n;
 }
-static void sh_destroy(Res *r) { Sh *s = (Sh *)r; for (Var *v = s->list; v;) { Var *n = v->next; if (v->g) gshader_free(v->g); free(v); v = n; } free(s->code); free(s); }
+static void sh_destroy(Res *r) { Sh *s = (Sh *)r; Dev9 *d = r->dev; for (Var *v = s->list; v;) { Var *n = v->next; if (d->vsv == v || d->psv == v) { if (d->vsv == v) d->vsv = NULL; else d->psv = NULL; d->dirty |= DI_SHADER; } /* biến thể mới có thể nằm đúng địa chỉ cũ */ if (v->g) gshader_free(v->g); free(v); v = n; } free(s->code); free(s); }
 R(sh_func) { Sh *s = P(Sh, 0); u32 *n = P(u32, 2); if (!n) return INVALIDCALL; u32 k = (u32)s->n * 4; if (arg(c, 1)) { if (*n < k) return INVALIDCALL; memcpy(P(void, 1), s->code, k); } *n = k; return 0; }
 static const ApiFn v_shader[] = { r_qi, r_add, r_rel, r_dev, sh_func };
 static size_t sh_len(const u32 *t, bool vs, int *maj) { // độ dài kể cả token kết thúc, 0 nếu hỏng
@@ -945,6 +975,7 @@ static void bb_rotate(Chain *ch) { // FLIP nhiều buffer: nội dung xoay một
 static Rect whole_or(const Rect *r, i32 w, i32 h) { Rect o = r ? *r : (Rect){ 0, 0, w, h }; clip_rect(&o, (Rect){ 0, 0, w, h }); return o; }
 static u32 chain_present(Chain *ch, const Rect *sr, const Rect *dr, u64 wnd, u32 flags) {
     Dev9 *d = ch->r.dev; if (flags & 2) return 0; // D3DPRESENT_TEST
+    d->frame++; if (d->idle_first) idle_run(d);
     if (!wnd) wnd = ch->pp.hwnd ? ch->pp.hwnd : d->focus; if (!ch->swap || wnd != ch->swap_wnd) { if (ch->swap) { gfx_finish(d->g); swap_free(ch->swap); } ch->swap = swap_new(d->v, wnd); ch->swap_wnd = wnd; }
     if (!ch->swap) return 0; Tex *t = ch->bb[0]; tex_flush(t); GTex *g = t->g; u32 w = t->w, h = t->h;
     if (t->ms > 1) { if (!ch->single) { GTexDesc q = { t->w, t->h, 1, 1, 1, 1, 2, t->vk, G_SRV | G_RT, G_DEFAULT }; ch->single = gtex_new(d->v, &q, NULL); } if (ch->single) { gfx_resolve(d->g, ch->single, 0, 0, t->g, 0, 0, t->vk); g = ch->single; } }
@@ -1016,7 +1047,7 @@ D(d_vidmem) { u32 mb = (u32)d->v->gpu_memory_mb; if (mb > 4095) mb = 4095; retur
 D(d_getd3d) { if (!arg(c, 1)) return INVALIDCALL; atomic_fetch_add(&d->d3d->ref, 1); *P(void *, 1) = d->d3d; return 0; }
 D(d_params) { u32 *o = P(u32, 1); if (!o) return INVALIDCALL; o[0] = d->adapter; o[1] = 1; memcpy(o + 2, &d->focus, 8); o[4] = d->behavior; o[5] = 0; return 0; }
 D(d_cursorprop) {
-    Surf *s = P(Surf, 3); if (!s || s->t->f->d3d != 21 || !s->t->sys) return INVALIDCALL; u32 w = dim(s->t->w, s->level), h = dim(s->t->h, s->level); if (w > 256 || h > 256 || w & (w - 1) || h & (h - 1)) return INVALIDCALL;
+    Surf *s = P(Surf, 3); if (!s || s->t->f->d3d != 21 || (!s->t->sys && s->t->pool != POOL_MANAGED) || !sys_back(s->t, sub_of(s->t, s->layer, s->level))) return INVALIDCALL; u32 w = dim(s->t->w, s->level), h = dim(s->t->h, s->level); if (w > 256 || h > 256 || w & (w - 1) || h & (h - 1)) return INVALIDCALL;
     u8 *zero = proc_alloc((size_t)(w + 15) / 16 * 2 * h, true), *px = proc_alloc((size_t)w * h * 4, false); u64 *ii = proc_alloc(32, true); u32 p = tex_pitch(s->t, s->level); for (u32 y = 0; y < h; y++) memcpy(px + (size_t)w * 4 * y, s->t->sys + s->t->off[sub_of(s->t, s->layer, s->level)] + (size_t)p * y, w * 4);
     u64 mk = GC("gdi32", "CreateBitmap", w, h, 1, 1, (u64)zero), col = GC("gdi32", "CreateBitmap", w, h, 1, 32, (u64)px); u32 *q = (u32 *)ii; q[1] = U32(1); q[2] = U32(2); ii[2] = mk; ii[3] = col; u64 cur = GC("user32", "CreateIconIndirect", (u64)ii); GC("gdi32", "DeleteObject", mk); GC("gdi32", "DeleteObject", col); proc_free(zero); proc_free(px); proc_free(ii);
     if (cur) { if (d->cursor_on) GC("user32", "SetCursor", cur); if (d->cursor) GC("user32", "DestroyCursor", d->cursor); d->cursor = cur; } return 0;

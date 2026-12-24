@@ -74,6 +74,34 @@ _Noreturn void wow_raise(Cpu *c, u32 code, u32 flags, u32 at, int n, const u32 *
     unhandled(p);
 }
 
+// GetThreadContext, SetThreadContext: engine giữ khối CONTEXT của x64, chép qua lại những thanh ghi có ở cả hai
+static const struct { u16 o32, o64; } regs[] = { { offsetof(Ctx32, eax), 0x78 }, { offsetof(Ctx32, ecx), 0x80 }, { offsetof(Ctx32, edx), 0x88 }, { offsetof(Ctx32, ebx), 0x90 }, { offsetof(Ctx32, esp), 0x98 }, { offsetof(Ctx32, ebp), 0xa0 }, { offsetof(Ctx32, esi), 0xa8 }, { offsetof(Ctx32, edi), 0xb0 }, { offsetof(Ctx32, eip), 0xf8 } };
+bool wow_r_GetThreadContext(Cpu *c, u32 *a, u64 *out);
+bool wow_r_GetThreadContext(Cpu *c, u32 *a, u64 *out) {
+    _Alignas(16) u8 x[1232] = { 0 }; Ctx32 *o = PTR(Ctx32, a[1]); u32 fl = 0x10000b;
+    memcpy(x + 0x30, &fl, 4); *out = wow_engine_at(c, api_address("kernel32", "GetThreadContext"), 2, (u64[]){ wow_ptr64(a[0]), (u64)x });
+    if (!(u32)*out) return true;
+    if (o->flags & 3) for (size_t k = 0; k < sizeof regs / sizeof *regs; k++) memcpy((u8 *)o + regs[k].o32, x + regs[k].o64, 4);
+    if (o->flags & 1) memcpy(&o->eflags, x + 0x44, 4);
+    if (o->flags & 5) { o->gs = o->es = o->ds = o->ss = 0x2b; o->fs = 0x53; o->cs = 0x23; }
+    if (o->flags & 8) memset(o->fpu, 0, sizeof o->fpu), o->fpu[0] = 0x7f, o->fpu[1] = 2, memset(o->fpu + 8, 0xff, 4);
+    if (o->flags & 0x20) memcpy(o->ext, x + 0x100, 512);
+    if (o->flags & 0x10) memset(o->dr, 0, sizeof o->dr);
+    return true;
+}
+bool wow_r_SetThreadContext(Cpu *c, u32 *a, u64 *out);
+bool wow_r_SetThreadContext(Cpu *c, u32 *a, u64 *out) {
+    _Alignas(16) u8 x[1232] = { 0 }; const Ctx32 *o = PTR(Ctx32, a[1]); u32 fl = 0x100003; u64 h = wow_ptr64(a[0]);
+    memcpy(x + 0x30, &fl, 4);
+    if (!(u32)wow_engine_at(c, api_address("kernel32", "GetThreadContext"), 2, (u64[]){ h, (u64)x })) { *out = 0; return true; }
+    for (size_t k = 0; k < sizeof regs / sizeof *regs; k++) { bool ctl = regs[k].o32 == offsetof(Ctx32, esp) || regs[k].o32 == offsetof(Ctx32, ebp) || regs[k].o32 == offsetof(Ctx32, eip); if (o->flags & (ctl ? 1 : 2)) { u64 v = *(const u32 *)(const void *)((const u8 *)o + regs[k].o32); memcpy(x + regs[k].o64, &v, 8); } }
+    if (o->flags & 1) memcpy(x + 0x44, &o->eflags, 4);
+    *out = wow_engine_at(c, api_address("kernel32", "SetThreadContext"), 2, (u64[]){ h, (u64)x });
+    return true;
+}
+bool wow_r_RtlCaptureContext(Cpu *c, u32 *a, u64 *out);
+bool wow_r_RtlCaptureContext(Cpu *c, u32 *a, u64 *out) { Ctx32 *o = PTR(Ctx32, a[0]); ctx_save(c, o); o->eip = a[-1]; o->esp = (u32)(u64)(a + 1); *out = 0; return true; }
+
 #define S(n) bool wow_s_##n(__attribute__((unused)) Cpu *c, __attribute__((unused)) u32 *a, __attribute__((unused)) u64 *out)
 #define X(n) S(n);
 X(RaiseException) X(SetFilter) X(CallFilter) X(RtlUnwind) X(AddVeh) X(RemoveVeh) X(setjmp) X(longjmp) X(handler3)

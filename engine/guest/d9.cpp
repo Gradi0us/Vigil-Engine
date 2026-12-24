@@ -164,11 +164,33 @@ static void t_more() {
     IDirect3D9Ex *ex = NULL; HRESULT (WINAPI *mk)(UINT, IDirect3D9Ex **) = (HRESULT (WINAPI *)(UINT, IDirect3D9Ex **))(void *)GetProcAddress(GetModuleHandleA("d3d9.dll"), "Direct3DCreate9Ex"); check(mk && mk(D3D_SDK_VERSION, &ex) == S_OK, "Direct3DCreate9Ex"); if (ex) { IDirect3DDevice9Ex *de = NULL; D3DPRESENT_PARAMETERS p3 = pp; OK(ex->CreateDeviceEx(0, D3DDEVTYPE_HAL, win, D3DCREATE_HARDWARE_VERTEXPROCESSING, &p3, NULL, &de)); if (de) { OK(de->Clear(0, NULL, D3DCLEAR_TARGET, 0xff0000ff, 1, 0)); OK(de->PresentEx(NULL, NULL, NULL, NULL, 0)); check(de->Release() == 0, "thả device Ex"); } ex->Release(); }
     dev->SetVertexShader(NULL); dev->SetPixelShader(NULL); v->Release(); p->Release(); vd->Release(); a->Release(); b->Release(); ib->Release(); s2->Release(); t2->Release();
 }
+// Ảnh MANAGED sau nhiều khung không ai khoá: engine được bỏ bản CPU, nên khoá lại phải ra đúng nội dung cũ, kể cả mức chưa từng ghi và phần ghi thêm sau đó
+static void t_managed() {
+    static const struct { D3DFORMAT f; int bw, bytes; const char *n; } k[] = { { D3DFMT_A8R8G8B8, 1, 4, "RGBA8" }, { D3DFMT_R5G6B5, 1, 2, "565" }, { D3DFMT_DXT1, 4, 8, "DXT1" }, { D3DFMT_DXT5, 4, 16, "DXT5" }, { D3DFMT_A8, 1, 1, "A8" } };
+    IDirect3DTexture9 *t[5]; D3DLOCKED_RECT l; char what[96];
+    auto val = [](int i, int m, int y, int x) { return (BYTE)(i * 37 + m * 91 + y * 13 + x * 7 + 5); };
+    auto frames = [&](int n) { while (n--) { dev->EndScene(); dev->Present(NULL, NULL, NULL, NULL); dev->BeginScene(); } };
+    for (int i = 0; i < 5; i++) {
+        OK(dev->CreateTexture(128, 128, 3, 0, k[i].f, D3DPOOL_MANAGED, &t[i], NULL));
+        for (int m = 0; m < 2; m++) { OK(t[i]->LockRect(m, &l, NULL, 0)); int n = (128 >> m) / k[i].bw; for (int y = 0; y < n; y++) for (int x = 0; x < n * k[i].bytes; x++) ((BYTE *)l.pBits)[y * l.Pitch + x] = val(i, m, y, x); OK(t[i]->UnlockRect(m)); }
+    }
+    for (int round = 0; round < 6; round++) { // sau vài vòng engine thôi bỏ bản CPU: kết quả vẫn phải như nhau
+        frames(12);
+        for (int i = 0; i < 5; i++) {
+            int bad = 0;
+            for (int m = 0; m < 3; m++) { OK(t[i]->LockRect(m, &l, NULL, D3DLOCK_READONLY)); int n = (128 >> m) / k[i].bw; for (int y = 0; y < n; y++) for (int x = 0; x < n * k[i].bytes; x++) bad += ((BYTE *)l.pBits)[y * l.Pitch + x] != (m == 2 ? 0 : m == 0 && round && y == 1 && x < 4 * k[i].bytes / k[i].bw ? (BYTE)round : val(i, m, y, x)); OK(t[i]->UnlockRect(m)); }
+            sprintf(what, "MANAGED %s vòng %d: sai %d byte", k[i].n, round, bad); check(!bad, what);
+            RECT r = { 0, k[i].bw, 4, 2 * k[i].bw }; if (k[i].bw == 1) r.bottom = 2;
+            OK(t[i]->LockRect(0, &l, &r, 0)); memset(l.pBits, round + 1, 4 * k[i].bytes / k[i].bw); OK(t[i]->UnlockRect(0));
+        }
+    }
+    for (int i = 0; i < 5; i++) t[i]->Release();
+}
 int main(int argc, char **argv) {
     loud = argc > 1 && !strcmp(argv[1], "-v"); setvbuf(stdout, NULL, _IONBF, 0); WNDCLASSA wc = {}; wc.lpfnWndProc = DefWindowProcA; wc.hInstance = GetModuleHandleA(NULL); wc.lpszClassName = "d9"; RegisterClassA(&wc); win = CreateWindowA("d9", "Tự kiểm Direct3D 9", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 20, 20, 300, 300, NULL, NULL, wc.hInstance, NULL);
     d3d = Direct3DCreate9(D3D_SDK_VERSION); if (!d3d) { printf("SAI Direct3DCreate9\n"); return 1; }
     pp.BackBufferWidth = pp.BackBufferHeight = 128; pp.BackBufferFormat = D3DFMT_X8R8G8B8; pp.BackBufferCount = 1; pp.SwapEffect = D3DSWAPEFFECT_DISCARD; pp.hDeviceWindow = win; pp.Windowed = TRUE; pp.PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE; HRESULT r = d3d->CreateDevice(0, D3DDEVTYPE_HAL, win, D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp, &dev); if (FAILED(r)) { printf("SAI CreateDevice %08lx\n", (unsigned long)r); return 1; }
     OK(dev->CreateRenderTarget(64, 64, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE, &rt, NULL)); OK(dev->CreateDepthStencilSurface(64, 64, D3DFMT_D24S8, D3DMULTISAMPLE_NONE, 0, FALSE, &ds, NULL)); OK(dev->CreateOffscreenPlainSurface(64, 64, D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &sys, NULL)); OK(dev->CreateStateBlock(D3DSBT_ALL, &base)); rs(D3DRS_ZENABLE, TRUE); base->Release(); dev->SetRenderTarget(0, rt); dev->SetDepthStencilSurface(ds); OK(dev->CreateStateBlock(D3DSBT_ALL, &base));
-    OK(dev->BeginScene()); const char *only = argc > 2 ? argv[2] : ""; struct { const char *n; void (*f)(); } all[] = { { "fixed", t_fixed }, { "output", t_output }, { "tex", t_tex }, { "shader", t_shader }, { "misc", t_misc }, { "more", t_more }, { "api", t_api } }; for (auto &t : all) if (!*only || !strcmp(only, t.n)) { printf("-- %s\n", t.n); t.f(); } dev->EndScene();
+    OK(dev->BeginScene()); const char *only = argc > 2 ? argv[2] : ""; struct { const char *n; void (*f)(); } all[] = { { "fixed", t_fixed }, { "output", t_output }, { "tex", t_tex }, { "shader", t_shader }, { "misc", t_misc }, { "managed", t_managed }, { "more", t_more }, { "api", t_api } }; for (auto &t : all) if (!*only || !strcmp(only, t.n)) { printf("-- %s\n", t.n); t.f(); } dev->EndScene();
     base->Release(); rt->Release(); ds->Release(); sys->Release(); r = dev->Reset(&pp); check(r == D3D_OK, "Reset"); printf("%s: %d đạt, %d sai\n", bad ? "SAI" : "đạt", good, bad); return bad != 0;
 }
