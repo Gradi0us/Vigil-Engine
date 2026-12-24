@@ -1055,4 +1055,53 @@ static int font_add_mem(const void *p, size_t n, int *count) { // trả về s�
     return f->id;
 }
 static int font_remove_mem(int id) { for (FontFile *f = font_files; f; f = f->next) if (f->mem && f->id == id && f->refs) { f->refs = 0; for (int i = 0; i < face_n; i++) if (faces[i]->file == f) faces[i]->dead = true; font_epoch++; return 1; } return 0; }
+
+// ==== cho DirectWrite và Direct2D (nt_dwrite.c, nt_d2d.c). Mỗi hàm tự giữ khoá; mặt phông không bao giờ bị giải phóng nên con trỏ giữ lâu được ====
+#include "font_api.h"
+int vfont_count(void) { gui_lock(); fonts_scan(); const int n = face_n; gui_unlock(); return n; }
+void *vfont_at(int i) { gui_lock(); void *f = i < face_n && !faces[i]->dead ? faces[i] : NULL; gui_unlock(); return f; }
+static void vfont_fill(FontFace *f, const struct Subst *b, VFont *o) {
+    memset(o, 0, sizeof(*o));
+    o->face = f; o->family = f->names[0]; o->style = f->style; o->path = f->file->path; o->data = f->file->p; o->size = f->file->n; o->upem = f->upem > 0 ? f->upem : 1000; o->glyphs = f->glyphs; o->weight = f->weight; o->italic = f->italic; o->fixed = f->fixed; o->symbol = f->symbol;
+    for (int i = 0; i < face_n && faces[i] != f; i++) if (faces[i]->file == f->file) o->index++;
+    face_measure(f);
+    o->asc = f->win_asc; o->desc = f->win_desc; o->gap = MAX(f->gap - (f->win_asc + f->win_desc - f->asc - f->desc), 0); o->xh = f->zone[1]; o->cap = f->zone[2]; o->under_y = f->under_y; o->under_h = f->under_h; o->strike_y = f->strike_y; o->strike_h = f->strike_h; o->wide = 1;
+    if (b) { o->asc = (int)lround(b->asc * o->upem / 2048.); o->desc = (int)lround(b->desc * o->upem / 2048.); o->gap = 0; o->wide = (float)b->wide / 100; }
+}
+bool vfont_info(void *face, VFont *o) { if (!face) return false; gui_lock(); vfont_fill(face, NULL, o); gui_unlock(); return true; }
+bool vfont_find(const u16 *name, int weight, bool italic, bool exact, VFont *o) { // như CreateFont của Windows; exact: chỉ nhận họ có thật hoặc phông Windows mà engine thay được
+    LogFont lf = { .weight = weight, .italic = italic, .charset = 1 }; const struct Subst *b = NULL;
+    for (int i = 0; i < 31 && name && name[i]; i++) lf.face[i] = name[i];
+    gui_lock(); fonts_scan();
+    FontFace *f = lf.face[0] && best_named(&lf, lf.face, NULL, 0) ? best_named(&lf, lf.face, NULL, 0) : NULL;
+    if (!f && (!exact || subst_of(lf.face))) f = font_pick(&lf, &b);
+    if (f) vfont_fill(f, b, o);
+    gui_unlock();
+    return f != NULL;
+}
+const char *vfont_subst(int i) { return i >= 0 && i < SUBSTS ? substs[i].name : NULL; }
+void *vfont_borrow(u32 ch) { gui_lock(); fonts_scan(); void *f = borrow_face(ch, 1); gui_unlock(); return f; }
+u32 vfont_gid(void *f, u32 ch) { return face_gid(f, ch); }
+int vfont_advance(void *f, u32 gid) { return face_advance(f, gid); }
+int vfont_kern(void *f, u32 l, u32 r) { gui_lock(); const int k = face_kern(f, l, r); gui_unlock(); return k; }
+VSeg *vfont_outline(void *f, u32 gid, int *n) { // malloc; toạ độ phông, y hướng lên
+    _Static_assert(sizeof(VSeg) == sizeof(Seg), "VSeg là Seg");
+    Outline o = { 0 }; gui_lock(); if (gid < (u32)MAX(((FontFace *)f)->glyphs, 1)) face_outline(f, gid, &o); gui_unlock(); *n = o.n; return (VSeg *)o.s;
+}
+const u8 *vfont_table(void *face, u32 tag, u32 *len) { // tag: bốn chữ, byte đầu ở thấp như DWRITE_MAKE_OPENTYPE_TAG
+    const FontFace *f = face; const u8 *want = (const u8 *)&tag; *len = 0; u32 dir = 0;
+    if (f->n > 16 && !memcmp(f->p, "ttcf", 4)) { int k = 0; for (int i = 0; i < face_n && faces[i] != f; i++) if (faces[i]->file == f->file) k++; dir = f32be(f, 12 + (size_t)k * 4); }
+    for (u32 i = 0, n = f16(f, dir + 4); i < n; i++) { const size_t e = dir + 12 + (size_t)i * 16; if (e + 16 <= f->n && !memcmp(f->p + e, want, 4)) { const u32 at = f32be(f, e + 8), l = f32be(f, e + 12); if (at < f->n && l <= f->n - at) { *len = l; return f->p + at; } } }
+    return NULL;
+}
+void *vfont_load(const void *p, size_t n, int index) { // phông do chương trình đưa vào: nằm ngoài danh sách tìm theo tên
+    static struct { u64 hash; size_t n; int id; } seen[64]; static int seen_n; u64 h = 1469598103934665603ull; int id = 0, count = 0, k = 0; void *r = NULL;
+    for (size_t i = 0; i < n; i += n > 1u << 20 ? 61 : 7) h = (h ^ ((const u8 *)p)[i]) * 1099511628211ull;
+    gui_lock(); fonts_scan();
+    for (int i = 0; i < seen_n; i++) if (seen[i].hash == h && seen[i].n == n) id = seen[i].id;
+    if (!id && (id = font_add_mem(p, n, &count)) && seen_n < 64) seen[seen_n].hash = h, seen[seen_n].n = n, seen[seen_n++].id = id;
+    for (int i = 0; id && i < face_n && !r; i++) if (faces[i]->file->mem && faces[i]->file->id == id && k++ == index) r = faces[i];
+    gui_unlock();
+    return r;
+}
 #endif
