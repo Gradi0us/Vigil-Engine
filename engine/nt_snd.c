@@ -128,6 +128,7 @@ struct Client {
     u32 tick;                                          // chỉ luồng trộn đụng
     float volume[SND_MAX_CH];
     Session *ses;
+    bool loop; u64 loop_at;                            // loopback: chỗ đọc trong tiếng đã trộn
 };
 
 static Session *session_get(const Guid *id) { // giữ au_mu
@@ -205,7 +206,17 @@ static int capture_fill(void *who, float *out, int n, int rate, int ch) { // mic
     Client *a = who; (void)rate;
     memset(out, 0, (size_t)n * (size_t)ch * sizeof(float));
     const u64 wr = atomic_load_explicit(&a->wr, RELAXED);
-    if (wr - atomic_load(&a->rd) + (u64)n <= a->size) atomic_store(&a->wr, wr + (u64)n);
+    if (wr - atomic_load(&a->rd) + (u64)n <= a->size) {
+        for (int left = n; a->loop && left > 0;) { // đổi thẳng sang định dạng của chương trình rồi cất vào vòng đệm
+            float t[128]; const int k = MIN(left, 64); snd_loop_read(&a->loop_at, t, k);
+            for (int i = 0; i < k; i++) {
+                u8 *o = a->ring + (size_t)((wr + (u64)(n - left + i)) % a->size) * a->f.align; memset(o, 0, a->f.align);
+                for (int c = 0; c < MIN(a->f.ch, 2); c++) { const float v = a->f.ch == 1 ? 0.5f * (t[2 * i] + t[2 * i + 1]) : t[2 * i + c]; if (a->f.tag == 3 && a->f.bits == 32) memcpy(o + c * 4, &v, 4); else if (a->f.bits == 16) { const i16 q = (i16)lrintf(v * 32767); memcpy(o + c * 2, &q, 2); } else if (a->f.bits == 32) { const i32 q = (i32)lrint(v * 2147483392.0); memcpy(o + c * 4, &q, 4); } else if (a->f.bits == 24) { const i32 q = (i32)lrintf(v * 8388607); memcpy(o + c * 3, &q, 3); } }
+            }
+            left -= k;
+        }
+        atomic_store(&a->wr, wr + (u64)n);
+    }
     client_tick(a, (u32)n);
     return n;
 }
@@ -233,7 +244,7 @@ static u32 client_init(Client *a, u32 flags, u32 frames, u32 period, const u8 *f
     if (a->inited) return AUDCLNT(2);
     const u32 r = client_check(fmt, &f);
     if (r > 1 || (r && !(flags & (u32)STREAM_CONVERT))) return AUDCLNT(8);
-    if (flags & STREAM_LOOPBACK) { if (a->capture) return AUDCLNT(3); a->capture = true; log_api("WASAPI: thu lại tiếng đang phát chưa có, chương trình nhận im lặng"); }
+    if (flags & STREAM_LOOPBACK) { if (a->capture) return AUDCLNT(3); a->capture = true; if (!(a->loop = f.rate == SND_RATE && snd_loop_open())) log_api("WASAPI: thu lại tiếng đang phát chỉ có ở 48 kHz, chương trình nhận im lặng"); a->loop_at = snd_loop_now(); }
     a->wfx_n = (u32)MIN(18 + (u32)(u16)rd32(fmt + 16), 40u); if (fmt[0] == 1 && !fmt[1]) a->wfx_n = 18;
     memcpy(a->wfx, fmt, a->wfx_n);
     if (fmt[0] == 1 && !fmt[1]) memset(a->wfx + 16, 0, 2);
@@ -350,7 +361,9 @@ F(acc_GetBuffer) {
     *o = 0; *P(u32, 2) = 0; *P(u32, 3) = 0;
     if (client_padding(a) < a->period) return 0x08890001; // AUDCLNT_S_BUFFER_EMPTY
     memset(a->scratch, a->f.tag == 1 && a->f.bits == 8 ? 128 : 0, (size_t)a->period * a->f.align);
-    *o = (u64)a->scratch; *P(u32, 2) = a->asked = a->period; *P(u32, 3) = 2; a->pending = true;
+    bool any = false;
+    if (a->loop) { const u64 rd = atomic_load(&a->rd); for (u32 i = 0; i < a->period; i++) memcpy(a->scratch + (size_t)i * a->f.align, a->ring + (size_t)((rd + i) % a->size) * a->f.align, a->f.align); for (size_t i = 0; i < (size_t)a->period * a->f.align && !any; i++) any = a->scratch[i] != 0; }
+    *o = (u64)a->scratch; *P(u32, 2) = a->asked = a->period; *P(u32, 3) = any ? 0 : 2; a->pending = true;
     if (P(u64, 4)) *P(u64, 4) = atomic_load(&a->rd);
     if (P(u64, 5)) *P(u64, 5) = snd_now() / 100;
     return S_OK;
@@ -633,16 +646,29 @@ static void x_call(XEngine *e, void *obj, int slot, int n, const u64 *a) { UNLOC
 static void futex_sleep(_Atomic u32 *a, u32 v, long ns) { syscall(SYS_futex, a, 128, v, &(struct timespec){ 0, ns }, NULL, 0); }   // FUTEX_WAIT_PRIVATE
 static void futex_kick(_Atomic u32 *a) { atomic_fetch_add(a, 1); syscall(SYS_futex, a, 129, 1, NULL, NULL, 0); }                  // FUTEX_WAKE_PRIVATE
 
-// ---- hiệu ứng viết sẵn: đo mức, vọng, dội ----
-enum { FX_METER, FX_REVERB, FX_ECHO, LINES = 8 };
+// ---- hiệu ứng viết sẵn: đo mức, vọng, dội, chỉnh âm bốn dải, nén đỉnh ----
+enum { FX_METER, FX_REVERB, FX_ECHO, FX_EQ, FX_LIMIT, FX_ROOM, LINES = 8 }; // FX_ROOM: FXReverb của XAPOFX, cùng lưới trễ với FX_REVERB
 typedef struct { Com com; int kind, in, out; u32 rate; pthread_mutex_t mu; u8 raw[64]; u32 raw_n; float peak[SND_MAX_CH], rms[SND_MAX_CH];
-    float *line[LINES + 1]; int len[LINES + 1], at[LINES + 1], tap[2]; float gain[LINES], damp, lp[LINES], room[2], wet, refl, late, feed; } Effect;
+    float *line[LINES + 1]; int len[LINES + 1], at[LINES + 1], tap[2]; float gain[LINES], damp, lp[LINES], room[2], wet, refl, late, feed;
+    float eq[4][5], z[4][SND_MAX_CH][2], env, fall, drive; } Effect; // eq: b0 b1 b2 a1 a2 của từng dải
 static void fx_free(Com *o) { Effect *x = (Effect *)o; for (int i = 0; i <= LINES; i++) free(x->line[i]); free(x); }
 static void fx_tune(Effect *x) { // giữ x->mu. Đọc tham số chương trình đặt thành hệ số
     if (!x->rate) return;
     if (x->kind == FX_ECHO) { // WetDryMix, Feedback, Delay(ms)
         float p[3]; memcpy(p, x->raw, 12);
         x->wet = p[0]; x->feed = p[1]; x->tap[0] = MAX(1, MIN((int)(p[2] * (float)x->rate / 1000), x->len[LINES] - 1));
+    } else if (x->kind == FX_EQ) { // FXEQ_PARAMETERS: bốn bộ {tần số giữa, độ khuếch đại, bề rộng tính bằng quãng tám}
+        for (int k = 0; k < 4; k++) {
+            float p[3]; memcpy(p, x->raw + 12 * k, 12);
+            const double f = MIN(MAX(p[0], 20.f), (float)x->rate * 0.45f), g = sqrt(MIN(MAX(p[1], 0.126f), 7.94f)), bw = MIN(MAX(p[2], 0.1f), 2.f), w = 2 * M_PI * f / x->rate, al = sin(w) * sinh(M_LN2 / 2 * bw * w / sin(w)), a0 = 1 + al / g; // bộ lọc đỉnh
+            float *e = x->eq[k]; e[0] = (float)((1 + al * g) / a0); e[1] = e[3] = (float)(-2 * cos(w) / a0); e[2] = (float)((1 - al * g) / a0); e[4] = (float)((1 - al / g) / a0);
+        }
+    } else if (x->kind == FX_LIMIT) { // FXMASTERINGLIMITER_PARAMETERS: nhả (ms), độ to (1000 là giữ nguyên)
+        u32 p[2]; memcpy(p, x->raw, 8); x->fall = expf(-1000.f / ((float)MIN(MAX(p[0], 1u), 20u) * 10 * (float)x->rate)); x->drive = (float)MIN(MAX(p[1], 1u), 1800u) / 1000;
+    } else if (x->kind == FX_ROOM) { // FXREVERB_PARAMETERS: độ tán, cỡ phòng
+        float p[2]; memcpy(p, x->raw, 8); const float d = MIN(MAX(p[0], 0.f), 1.f), size = MIN(MAX(p[1], 0.0001f), 1.f);
+        x->wet = 0.35f; x->room[0] = x->room[1] = 1; x->refl = 0.5f - 0.25f * d; x->late = 0.2f + 0.2f * d; x->damp = 0.8f; x->tap[0] = 1 + (int)(0.004f * size * (float)x->rate); x->tap[1] = x->tap[0] + (int)(0.02f * size * (float)x->rate);
+        for (int i = 0; i < LINES; i++) x->gain[i] = powf(10, -3 * (float)x->len[i] / ((float)x->rate * (0.2f + 2.8f * size)));
     } else if (x->kind == FX_REVERB) { // XAUDIO2FX_REVERB_PARAMETERS; bản 2.9 có thêm một byte SideDelay
         const int s = x->raw_n == 57; float g[8]; u32 delay;
         memcpy(&x->wet, x->raw, 4); memcpy(&delay, x->raw + 4, 4); memcpy(g, x->raw + 20 + s, 32); // RoomFilterFreq, Main, HF, ReflectionsGain, ReverbGain, DecayTime, Density, RoomSize
@@ -658,11 +684,12 @@ static void fx_tune(Effect *x) { // giữ x->mu. Đọc tham số chương trìn
     }
 }
 static u32 fx_lock(Effect *x, u32 rate, int in, int out) {
-    if (in < 1 || in > SND_MAX_CH || (x->kind != FX_REVERB && in != out) || (x->kind == FX_REVERB && (in > 2 || (out != in && out != 6 && out != 2)))) return 0x88970001; // XAPO_E_FORMAT_UNSUPPORTED
+    if (in < 1 || in > SND_MAX_CH || (x->kind != FX_REVERB && in != out) || (x->kind == FX_ROOM && in > 2) || (x->kind == FX_REVERB && (in > 2 || (out != in && out != 6 && out != 2)))) return 0x88970001; // XAPO_E_FORMAT_UNSUPPORTED
     static const float ms[LINES] = { 29.7f, 34.1f, 37.3f, 41.1f, 44.9f, 50.3f, 55.7f, 61.9f };
     LOCK(x->mu);
     x->in = in; x->out = out; x->rate = rate;
-    for (int i = 0; i <= LINES && x->kind != FX_METER; i++) {
+    memset(x->z, 0, sizeof x->z); x->env = 0;
+    for (int i = 0; i <= LINES && (x->kind == FX_REVERB || x->kind == FX_ECHO || x->kind == FX_ROOM); i++) {
         const int n = i == LINES ? (int)(rate * (x->kind == FX_ECHO ? 2.1f : 0.5f)) * (x->kind == FX_ECHO ? in : 1) : (int)(ms[i] * (float)rate / 1000);
         free(x->line[i]); x->line[i] = calloc((size_t)n + 1, sizeof(float)); x->len[i] = n / (i == LINES && x->kind == FX_ECHO ? in : 1); x->at[i] = 0;
         if (!x->line[i]) { x->rate = 0; UNLOCK(x->mu); return E_OUTOFMEMORY; }
@@ -677,6 +704,15 @@ static void fx_run(Effect *x, const float *in, float *out, int n, bool on) {
     if (x->kind == FX_METER) {
         for (int k = 0; k < ci; k++) { float p = 0, s = 0; for (int i = 0; i < n; i++) { const float v = in[i * ci + k]; p = MAX(p, fabsf(v)); s += v * v; } x->peak[k] = p; x->rms[k] = sqrtf(s / (float)n); }
         if (out != in) memcpy(out, in, (size_t)(n * ci) * sizeof(float));
+    } else if (x->kind == FX_EQ && on) {
+        if (out != in) memcpy(out, in, (size_t)(n * ci) * sizeof(float));
+        for (int b = 0; b < 4; b++) {
+            const float *e = x->eq[b]; float gain; memcpy(&gain, x->raw + 12 * b + 4, 4); if (gain == 1) continue; // dải giữ nguyên thì không đụng vào mẫu
+            for (int k = 0; k < ci; k++) { float *z = x->z[b][k]; for (int i = 0; i < n; i++) { const float v = out[i * ci + k], y = e[0] * v + z[0]; z[0] = e[1] * v - e[3] * y + z[1]; z[1] = e[2] * v - e[4] * y; out[i * ci + k] = y; } if (fabsf(z[0]) < 1e-15f) z[0] = 0; if (fabsf(z[1]) < 1e-15f) z[1] = 0; }
+        }
+    } else if (x->kind == FX_LIMIT && on) { // đỉnh chung cho mọi kênh, để hình ảnh âm thanh không nghiêng
+        for (int i = 0; i < n; i++) { float p = 0; for (int k = 0; k < ci; k++) p = MAX(p, fabsf(in[i * ci + k])); p *= x->drive; x->env = p > x->env ? p : p + (x->env - p) * x->fall; const float g = x->drive * (x->env > 1 ? 1 / x->env : 1); for (int k = 0; k < ci; k++) out[i * ci + k] = in[i * ci + k] * g; }
+    } else if (x->kind == FX_EQ || x->kind == FX_LIMIT) { if (out != in) memcpy(out, in, (size_t)(n * ci) * sizeof(float));
     } else if (x->kind == FX_ECHO && on) {
         float *d = x->line[LINES]; const int len = x->len[LINES];
         for (int i = 0; i < n; i++) {
@@ -708,7 +744,7 @@ F(apo_init) { return S_OK; }
 F(apo_lock) { Effect *x = THIS(Effect); const u8 *i = P(u8, 2), *o = P(u8, 4); if (U32(1) != 1 || U32(3) != 1 || !i || !o) return E_INVALIDARG; const u8 *fi = (const u8 *)rd64(i), *fo = (const u8 *)rd64(o); return fx_lock(x, rd32(fi + 4), fi[2], fo[2]); }
 F(apo_process) { const u8 *i = P(u8, 2); u8 *o = P(u8, 4); const u32 n = rd32(i + 12); fx_run(THIS(Effect), (const float *)rd64(i), (float *)rd64(o), (int)n, U32(5)); wr32(o + 8, 2); wr32(o + 12, n); return 0; }
 static u32 fx_set(Effect *x, const void *p, u32 n) {
-    if (x->kind == FX_METER || !p || (x->kind == FX_ECHO ? n != 12 : n != 52 && n != 56 && n != 57)) return E_INVALIDARG;
+    if (x->kind == FX_METER || !p || (x->kind == FX_REVERB ? n != 52 && n != 56 && n != 57 : n != (x->kind == FX_ECHO ? 12u : x->kind == FX_EQ ? 48u : 8u))) return E_INVALIDARG;
     LOCK(x->mu); memcpy(x->raw, p, n); x->raw_n = n; fx_tune(x); UNLOCK(x->mu);
     return S_OK;
 }
@@ -725,7 +761,17 @@ F(apo_get) {
     return 0;
 }
 F(apo_unlock) { return 0; }
-static const ApiFn v_apo[] = { UNK, NULL, NULL, NULL, f_apo_init, f_apo_unlock, f_apo_lock, f_apo_unlock, f_apo_process, f_apo_calc, f_apo_calc };
+F(apo_props) { // XAPO_REGISTRATION_PROPERTIES: CLSID, tên, bản quyền, phiên bản, cờ, số đệm vào ra
+    static const char *const names[] = { "VolumeMeter", "Reverb", "FXEcho", "FXEQ", "FXMasteringLimiter", "FXReverb" }; const Effect *x = THIS(Effect); if (!P(void *, 1)) return E_POINTER;
+    u8 *p = proc_alloc(16 + 1024 + 32, true); *P(void *, 1) = p; if (!p) return E_OUTOFMEMORY; a2w(names[x->kind], -1, (u16 *)(p + 16), 256);
+    const u32 t[7] = { 1, 0, x->kind == FX_REVERB ? 0x1fu & ~1u : 0x1f, 1, 1, 1, 1 }; memcpy(p + 1040, t, 28); return S_OK;
+}
+F(apo_format) { // (định dạng bên kia, định dạng hỏi, **gần nhất): số thực 32 bit, tối đa 8 kênh
+    const u8 *w = P(u8, 2); if (P(u64, 3)) *P(u64, 3) = 0;
+    if (!w) return E_POINTER;
+    SndFormat f; return snd_format(&f, w) && f.tag == 3 && f.bits == 32 && f.ch <= SND_MAX_CH && f.rate >= 1000 && f.rate <= 200000 ? S_OK : 0x88970001u;
+}
+static const ApiFn v_apo[] = { UNK, f_apo_props, f_apo_format, f_apo_format, f_apo_init, f_apo_unlock, f_apo_lock, f_apo_unlock, f_apo_process, f_apo_calc, f_apo_calc };
 static const ApiFn v_apo_param[] = { UNK, f_apo_set, f_apo_get };
 static const FaceInfo fx_faces[] = { { "IXAPO", v_apo, COUNT(v_apo), 0, { &IID_IXAPO, &IID_IXAPO_27 } }, { "IXAPOParameters", v_apo_param, COUNT(v_apo_param), 0, { &IID_IXAPOParameters, &IID_IXAPOParameters_27 } }, { 0 } };
 static Effect *fx_native(void *apo) { return apo && *(u64 *)apo == com_vtable(fx_faces[0].name, v_apo, COUNT(v_apo)) ? (Effect *)((Face *)apo)->own : NULL; }
@@ -738,17 +784,24 @@ static u32 fx_new(int kind, void **out) {
         static const u8 b[14] = { 5, 5, 6, 6, 27, 27, 8, 8, 8, 4, 8, 4 }; static const float g[8] = { 5000, 0, 0, 0, 0, 1, 100, 100 }; const float wet = 100; const u32 d = 5;
         memcpy(x->raw, &wet, 4); memcpy(x->raw + 4, &d, 4); memcpy(x->raw + 8, b, 12); memcpy(x->raw + 20, g, 32); x->raw_n = 52;
     } else if (kind == FX_ECHO) { static const float g[3] = { 0.5f, 0.5f, 500 }; memcpy(x->raw, g, 12); x->raw_n = 12; }
+    else if (kind == FX_EQ) { static const float g[12] = { 100, 1, 1, 800, 1, 1, 2000, 1, 1, 10000, 1, 1 }; memcpy(x->raw, g, 48); x->raw_n = 48; }
+    else if (kind == FX_LIMIT) { static const u32 g[2] = { 6, 1000 }; memcpy(x->raw, g, 8); x->raw_n = 8; }
+    else if (kind == FX_ROOM) { static const float g[2] = { 0.9f, 0.6f }; memcpy(x->raw, g, 8); x->raw_n = 8; }
     *out = &x->com.f[0];
     return S_OK;
 }
 F(CreateAudioReverb) { return fx_new(FX_REVERB, P(void *, 0)); }
 F(CreateAudioVolumeMeter) { return fx_new(FX_METER, P(void *, 0)); }
-F(CreateFX) { // xapofx: dội, vọng; chỉnh âm và nén đỉnh chưa có
-    GUID(FXECHO, 0x5039d740, 0xf736, 0x449a, { 0x84, 0xd3, 0xa5, 0x62, 0x02, 0x55, 0x7b, 0x87 }); GUID(FXREVERB, 0x7d9aca56, 0xcb68, 0x4807, { 0xb6, 0x32, 0xb1, 0x37, 0x35, 0x2e, 0x85, 0x96 });
+F(CreateFX) { // xapofx. CLSID của XAudio2 2.8 trở lên, rồi của XAPOFX rời đời cũ
+    static const struct { Guid id; int kind; } t[] = {
+        { { 0xf5e01117, 0xd6c4, 0x485a, { 0xa3, 0xf5, 0x69, 0x51, 0x96, 0xf3, 0xdb, 0xfa } }, FX_EQ }, { { 0xc4137916, 0x2be1, 0x46fd, { 0x85, 0x99, 0x44, 0x15, 0x36, 0xf4, 0x98, 0x56 } }, FX_LIMIT },
+        { { 0x7d9aca56, 0xcb68, 0x4807, { 0xb6, 0x32, 0xb1, 0x37, 0x35, 0x2e, 0x85, 0x96 } }, FX_ROOM }, { { 0x5039d740, 0xf736, 0x449a, { 0x84, 0xd3, 0xa5, 0x62, 0x02, 0x55, 0x7b, 0x87 } }, FX_ECHO },
+        { { 0xa90bc001, 0xe897, 0xe897, { 0x74, 0x39, 0x43, 0x55, 0, 0, 0, 0 } }, FX_EQ }, { { 0xa90bc001, 0xe897, 0xe897, { 0x74, 0x39, 0x43, 0x55, 0, 0, 0, 1 } }, FX_LIMIT },
+        { { 0xa90bc001, 0xe897, 0xe897, { 0x74, 0x39, 0x43, 0x55, 0, 0, 0, 2 } }, FX_ROOM }, { { 0xa90bc001, 0xe897, 0xe897, { 0x74, 0x39, 0x43, 0x55, 0, 0, 0, 3 } }, FX_ECHO } };
     const Guid *g = P(Guid, 0);
     if (!g || !P(void *, 1)) return E_POINTER;
-    if (guid_eq(g, &FXECHO)) return fx_new(FX_ECHO, P(void *, 1));
-    log_api("CreateFX: hiệu ứng %08x chưa có%s", g->a, guid_eq(g, &FXREVERB) ? " (FXReverb)" : "");
+    for (int i = 0; i < (int)COUNT(t); i++) if (guid_eq(g, &t[i].id)) return fx_new(t[i].kind, P(void *, 1));
+    log_api("CreateFX: hiệu ứng %08x lạ", g->a);
     *P(void *, 1) = NULL;
     return 0x80040154;
 }

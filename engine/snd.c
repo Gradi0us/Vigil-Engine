@@ -259,6 +259,20 @@ static void voice_mix(SndVoice *v, float *mix, int n, u64 now) {
     }
     v->cl = l; v->cr = r;
 }
+// Thu lại tiếng đang phát (loopback): giữ nửa giây cuối đã trộn, chỉ khi có người hỏi
+enum { LOOP_FRAMES = 24000 };
+static float *_Atomic loop_buf; static _Atomic u64 loop_n;
+bool snd_loop_open(void) {
+    if (atomic_load(&loop_buf)) return true;
+    float *p = calloc(LOOP_FRAMES, 8), *none = NULL; if (!p) return false;
+    if (!atomic_compare_exchange_strong(&loop_buf, &none, p)) free(p); // người khác vừa mở trước
+    return true;
+}
+u64 snd_loop_now(void) { return atomic_load_explicit(&loop_n, memory_order_acquire); }
+void snd_loop_read(u64 *at, float *out, int n) { // luồng trộn gọi. Thiếu thì là im lặng, tụt quá xa thì nhảy tới chỗ còn dữ liệu
+    const float *b = atomic_load(&loop_buf); const u64 have = snd_loop_now(); if (have - *at > LOOP_FRAMES - 2 * SND_BLOCK) *at = have > SND_BLOCK ? have - SND_BLOCK : 0;
+    for (int i = 0; i < n; i++) { const bool ok = b && *at < have; const u32 k = (u32)(*at % LOOP_FRAMES); out[2 * i] = ok ? b[2 * k] : 0; out[2 * i + 1] = ok ? b[2 * k + 1] : 0; *at += ok; }
+}
 static void mix_block(float *out, int n) { // n <= SND_BLOCK
     const u64 now = snd_now();
     memset(out, 0, (size_t)n * 2 * sizeof(float));
@@ -279,6 +293,7 @@ static void mix_block(float *out, int n) { // n <= SND_BLOCK
         out[i] = x;
     }
     atomic_store_explicit(&peak, top_level < 1 ? top_level : 1, memory_order_relaxed);
+    float *lb = atomic_load(&loop_buf); if (lb) { const u64 at = atomic_load_explicit(&loop_n, memory_order_relaxed); for (int i = 0; i < n; i++) { const u32 k = (u32)((at + (u64)i) % LOOP_FRAMES); lb[2 * k] = out[2 * i]; lb[2 * k + 1] = out[2 * i + 1]; } atomic_store_explicit(&loop_n, at + (u64)n, memory_order_release); }
     atomic_fetch_add_explicit(&st_blocks, 1, memory_order_relaxed);
 }
 

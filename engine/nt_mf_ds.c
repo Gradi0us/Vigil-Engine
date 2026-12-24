@@ -4,6 +4,7 @@
 #include "nt_ext.h"
 #include "snd.h"
 #include "mf_dec.h"
+#include "nt_mf.h"
 #include "bo_nho.h"
 #include <math.h>
 #include <pthread.h>
@@ -26,14 +27,15 @@ enum { S_OK = 0, S_FALSE = 1 };
 
 // ======== máy phát ========
 
-enum { P_STOP, P_PAUSE, P_RUN };
-typedef struct {
+struct Player {
     pthread_mutex_t mu; pthread_cond_t cv; _Atomic int ref; Media *m; Dec *dv, *da; int tv, ta;
     int state; bool quit, seek, ended, veos, aeos, have; i64 seek_to, base; u64 mono; double apos;  // base: mốc phim ứng với mono (ns) hoặc apos (khung đã ra loa)
     SndVoice *voice; float *ring; u32 cap; _Atomic u32 rd, wr; int ch, rate; const float *pcm; int pn;
     u64 hwnd; int rx, ry, rw, rh; bool rect, visible; u32 *px, *canvas; size_t canvas_n; VidFrame vf; i64 vdur; bool shown;
     void (*done)(void *who); void *who; int vol, pan;
-} Player;
+    // phần của MediaEngine và MediaSession
+    void (*note)(void *who, int what); bool keep, loop, first; double speed; u32 *last; size_t last_n; int lw, lh; i64 last_pts; u64 frame_no; size_t ram; bool telling; pthread_cond_t told;
+};
 static int player_fill(void *who, float *out, int frames, int rate UNUSED, int ch) { // luồng trộn: chỉ chép
     Player *p = who; const u32 r = atomic_load_explicit(&p->rd, memory_order_relaxed), w = atomic_load_explicit(&p->wr, memory_order_acquire), n = MIN((u32)frames, w - r);
     for (u32 i = 0; i < n; i++) memcpy(out + i * (u32)ch, p->ring + ((r + i) % p->cap) * (u32)ch, (size_t)ch * 4);
@@ -43,12 +45,12 @@ static bool audio_live(const Player *p) { return p->voice && !(p->aeos && atomic
 static i64 player_time(Player *p) { // đang giữ mu
     if (p->state != P_RUN) return p->base;
     if (audio_live(p)) { const double at = snd_pos(p->voice); p->base += (i64)((at - p->apos) * 1e7 / p->rate); p->apos = at; p->mono = snd_now(); return p->base; }
-    const u64 now = snd_now(); p->base += (i64)((now - p->mono) / 100); p->mono = now; return p->base;
+    const u64 now = snd_now(); p->base += (i64)((double)(now - p->mono) / 100 * p->speed); p->mono = now; return p->base;
 }
 static void player_put(Player *p) {
     if (atomic_fetch_sub(&p->ref, 1) != 1) return;
     if (p->voice) snd_close(p->voice);
-    dec_free(p->dv); dec_free(p->da); if (p->ring) ram_add(RAM_MEDIA, -(i64)p->cap * p->ch * 4); media_free(p->m); free(p->ring); free(p->px); free(p->canvas); free(p);
+    dec_free(p->dv); dec_free(p->da); if (p->ring) ram_add(RAM_MEDIA, -(i64)p->cap * p->ch * 4); media_free(p->m); ram_add(RAM_MEDIA, -(i64)p->ram); free(p->ring); free(p->px); free(p->canvas); free(p->last); free(p);
 }
 static void player_show(Player *p) { // luồng phát, không giữ mu lúc đưa ảnh
     pthread_mutex_lock(&p->mu); const u64 h = p->hwnd; const bool on = p->visible, rect = p->rect; const int x = p->rx, y = p->ry, w = p->rw, hh = p->rh; pthread_mutex_unlock(&p->mu);
@@ -60,6 +62,7 @@ static void player_show(Player *p) { // luồng phát, không giữ mu lúc đư
     for (int j = MAX(0, -y); j < hh && y + j < ch; j++) { const u32 *s = p->px + (size_t)((i64)j * vh / hh) * (size_t)vw; u32 *d = p->canvas + (size_t)(y + j) * (size_t)cw; for (int i = MAX(0, -x); i < w && x + i < cw; i++) d[x + i] = s[(i64)i * vw / w]; }
     gui_present_image(h, p->canvas, cw, ch, cw * 4);
 }
+static void player_tell(Player *p, int what) { pthread_mutex_lock(&p->mu); void (*fn)(void *, int) = p->note; void *w = p->who; p->telling = fn != NULL; pthread_mutex_unlock(&p->mu); if (!fn) return; fn(w, what); pthread_mutex_lock(&p->mu); p->telling = false; pthread_cond_broadcast(&p->told); pthread_mutex_unlock(&p->mu); }
 static void player_loop(void *arg) {
     Player *p = arg;
     for (;;) {
@@ -72,6 +75,7 @@ static void player_loop(void *arg) {
             atomic_store(&p->rd, atomic_load(&p->wr)); p->base = p->seek_to; p->mono = snd_now(); if (p->voice) p->apos = snd_pos(p->voice);
             p->seek = p->ended = p->veos = p->have = p->shown = false; p->aeos = !p->da; p->pn = 0; if (!p->dv) p->veos = true;
             if (p->voice && p->state == P_RUN) snd_start(p->voice);
+            pthread_mutex_unlock(&p->mu); player_tell(p, NOTE_SEEKED); pthread_mutex_lock(&p->mu);
         }
         const int st = p->state; pthread_mutex_unlock(&p->mu);
         if (st == P_STOP) { pthread_mutex_lock(&p->mu); if (p->state == P_STOP && !p->quit && !p->seek) pthread_cond_wait(&p->cv, &p->mu); pthread_mutex_unlock(&p->mu); continue; }
@@ -90,21 +94,28 @@ static void player_loop(void *arg) {
         const bool late = p->have && !show && st == P_RUN && p->vf.pts <= now; pthread_mutex_unlock(&p->mu);
         if (show) {
             const size_t n = (size_t)p->vf.w * (size_t)p->vf.h; static const size_t max = 8192ull * 8192; if (n > max) { p->have = false; continue; }
-            u32 *q = realloc(p->px, n * 4); if (q) { p->px = q; yuv_bgra(&p->vf, (u8 *)q, p->vf.w * 4); player_show(p); }
+            u32 *q = realloc(p->px, n * 4);
+            if (q) {
+                p->px = q; yuv_bgra(&p->vf, (u8 *)q, p->vf.w * 4); player_show(p);
+                if (p->keep) { pthread_mutex_lock(&p->mu); u32 *old = p->last; const size_t on = p->last_n; p->last = p->px; p->last_n = n; p->lw = p->vf.w; p->lh = p->vf.h; p->last_pts = p->vf.pts; p->frame_no++; if (on == n) p->px = old; else { free(old); p->px = NULL; } pthread_mutex_unlock(&p->mu); } // hai đệm đổi chỗ, không chép
+                const size_t held = (p->px ? n : 0) + p->last_n + p->canvas_n; if (held * 4 != p->ram) { ram_add(RAM_MEDIA, (i64)(held * 4) - (i64)p->ram); p->ram = held * 4; }
+            }
+            if (!p->first) { p->first = true; player_tell(p, NOTE_FRAME); }
             p->shown = true; if (st == P_RUN) p->have = false; continue;
         }
         if (late) { p->have = false; continue; }   // trễ quá hai khung: bỏ, đuổi cho kịp tiếng
+        if (end && p->loop) { pthread_mutex_lock(&p->mu); p->seek = true; p->seek_to = 0; pthread_mutex_unlock(&p->mu); player_tell(p, NOTE_LOOPED); continue; }
         if (end && p->done) p->done(p->who);
+        if (end) player_tell(p, NOTE_END);
         struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); const i64 ns = ts.tv_nsec + MAX(wait, 500000); ts.tv_sec += ns / 1000000000; ts.tv_nsec = ns % 1000000000;
         pthread_mutex_lock(&p->mu); if (!p->quit && !p->seek && p->state == st) pthread_cond_timedwait(&p->cv, &p->mu, &ts); pthread_mutex_unlock(&p->mu);
     }
     player_put(p);
 }
-static Player *player_open(const char *host, void (*done)(void *), void *who) {
-    Src s; const char *why = NULL; if (!src_file(&s, host)) return NULL;
-    Media *m = media_open(&s, &why); if (!m) { fprintf(stderr, "vigil: phim: %s\n", why ? why : "không mở được"); return NULL; }
+static Player *player_open_src(Src *s, void (*done)(void *), void *who, void (*note)(void *, int), bool keep) {
+    const char *why = NULL; Media *m = media_open(s, &why); if (!m) { fprintf(stderr, "vigil: phim: %s\n", why ? why : "không mở được"); return NULL; }
     Player *p = calloc(1, sizeof *p); if (!p) { media_free(m); return NULL; }
-    p->m = m; p->tv = p->ta = -1; atomic_init(&p->ref, 1); pthread_mutex_init(&p->mu, NULL); pthread_cond_init(&p->cv, NULL); p->done = done; p->who = who; p->visible = true;
+    p->m = m; p->tv = p->ta = -1; atomic_init(&p->ref, 1); pthread_mutex_init(&p->mu, NULL); pthread_cond_init(&p->cv, NULL); pthread_cond_init(&p->told, NULL); p->done = done; p->who = who; p->note = note; p->keep = keep; p->speed = 1; p->visible = true;
     for (int i = 0; i < m->ntrk; i++) { int *k = m->trk[i].kind == TRK_VIDEO ? &p->tv : m->trk[i].kind == TRK_AUDIO ? &p->ta : NULL; Dec **d = k == &p->tv ? &p->dv : &p->da; if (!k || *k >= 0) continue; if ((*d = dec_open(m, i, &why))) *k = i; else fprintf(stderr, "vigil: phim: %s\n", why ? why : "không giải mã được"); }
     if (p->da) { p->ch = m->trk[p->ta].ch; p->rate = m->trk[p->ta].rate; p->cap = (u32)p->rate; p->ring = malloc((size_t)p->cap * (size_t)p->ch * 4); if (p->ring) { ram_add(RAM_MEDIA, (i64)p->cap * p->ch * 4); p->voice = snd_open(player_fill, p, p->rate, p->ch); } if (!p->voice) { dec_free(p->da); p->da = NULL; } else snd_count_underruns(p->voice, false); }
     p->aeos = !p->da; p->veos = !p->dv;
@@ -112,6 +123,7 @@ static Player *player_open(const char *host, void (*done)(void *), void *who) {
     atomic_fetch_add(&p->ref, 1); if (!thread_start_host(player_loop, p)) { player_put(p); player_put(p); return NULL; }
     return p;
 }
+static Player *player_open(const char *host, void (*done)(void *), void *who) { Src s; return src_file(&s, host) ? player_open_src(&s, done, who, NULL, false) : NULL; }
 static void player_set(Player *p, int st) {
     pthread_mutex_lock(&p->mu); player_time(p);
     if (st != p->state) { if (p->voice) { if (st == P_RUN) { p->apos = snd_pos(p->voice); snd_start(p->voice); } else snd_stop(p->voice); } p->mono = snd_now(); if (p->state == P_STOP && st != P_STOP) p->shown = false; p->state = st; }
@@ -121,7 +133,25 @@ static void player_seek(Player *p, i64 at) { pthread_mutex_lock(&p->mu); p->seek
 static i64 player_pos(Player *p) { pthread_mutex_lock(&p->mu); const i64 t = p->seek ? p->seek_to : player_time(p); pthread_mutex_unlock(&p->mu); return MIN(t, p->m->dur); }
 static void player_volume(Player *p) { if (!p->voice) return; const float g = p->vol <= -10000 ? 0 : powf(10, (float)p->vol / 2000), l = p->pan > 0 ? powf(10, (float)-p->pan / 2000) : 1, r = p->pan < 0 ? powf(10, (float)p->pan / 2000) : 1; snd_volume(p->voice, g * l, g * r); }
 static void player_window(Player *p, u64 h, bool rect, int x, int y, int w, int hh, bool on) { pthread_mutex_lock(&p->mu); p->hwnd = h; p->rect = rect && w > 0 && hh > 0; p->rx = x; p->ry = y; p->rw = w; p->rh = hh; p->visible = on; p->shown = p->shown && p->state == P_RUN; pthread_cond_signal(&p->cv); pthread_mutex_unlock(&p->mu); }
-static void player_quit(Player *p) { pthread_mutex_lock(&p->mu); p->quit = true; p->done = NULL; if (p->voice) snd_stop(p->voice); pthread_cond_signal(&p->cv); pthread_mutex_unlock(&p->mu); player_put(p); }
+static void player_quit(Player *p) { pthread_mutex_lock(&p->mu); p->quit = true; p->done = NULL; p->note = NULL; while (p->telling) pthread_cond_wait(&p->told, &p->mu); if (p->voice) snd_stop(p->voice); pthread_cond_signal(&p->cv); pthread_mutex_unlock(&p->mu); player_put(p); }
+
+// ---- cửa cho nt_mf_engine.c ----
+Player *mfp_open(Src *src, void (*note)(void *, int), void *who, bool keep) { return player_open_src(src, NULL, who, note, keep); }
+void mfp_quit(Player *p) { if (p) player_quit(p); }
+void mfp_state(Player *p, int st) { player_set(p, st); }
+void mfp_seek(Player *p, i64 at) { player_seek(p, at); }
+i64 mfp_pos(Player *p) { return player_pos(p); }
+void mfp_volume(Player *p, float l, float r) { if (p->voice) snd_volume(p->voice, l, r); }
+void mfp_loop(Player *p, bool on) { pthread_mutex_lock(&p->mu); p->loop = on; pthread_mutex_unlock(&p->mu); }
+void mfp_rate(Player *p, double rate) { pthread_mutex_lock(&p->mu); player_time(p); p->speed = rate; pthread_mutex_unlock(&p->mu); if (p->voice) snd_rate(p->voice, p->rate * rate); }
+void mfp_window(Player *p, u64 h, const i32 *r) { player_window(p, h, r != NULL, r ? r[0] : 0, r ? r[1] : 0, r ? r[2] - r[0] : 0, r ? r[3] - r[1] : 0, h != 0); }
+void mfp_info(Player *p, PlayInfo *o) {
+    memset(o, 0, sizeof *o); o->dur = p->m->dur;
+    if (p->dv) { const Track *t = &p->m->trk[p->tv]; o->video = true; o->w = t->w; o->h = t->h; o->fps = t->fps; }
+    if (p->da) { o->audio = true; o->rate = p->rate; o->ch = p->ch; }
+}
+u64 mfp_frame_no(Player *p, i64 *pts) { pthread_mutex_lock(&p->mu); const u64 n = p->last ? p->frame_no : 0; if (pts) *pts = p->last_pts; pthread_mutex_unlock(&p->mu); return n; }
+bool mfp_frame(Player *p, void (*fn)(void *, const u32 *, int, int), void *who) { pthread_mutex_lock(&p->mu); const bool ok = p->last != NULL; if (ok) fn(who, p->last, p->lw, p->lh); pthread_mutex_unlock(&p->mu); return ok; }
 
 // ======== đồ thị ========
 
@@ -148,7 +178,7 @@ typedef struct Graph { Face face[I_COUNT]; _Atomic u32 ref; pthread_mutex_t mu; 
 typedef struct Vmr { Face face[3]; _Atomic u32 ref; Graph *owner; u64 hwnd; int x, y, w, h; bool rect; u32 border; int aspect; } Vmr; // ba mặt: bộ lọc, cấu hình, không cửa sổ
 #define G (P(Face, 0)->g)
 static void graph_window(Graph *g) { if (!g->p) return; const Vmr *v = g->vmr; if (v && v->hwnd) player_window(g->p, v->hwnd, v->rect, v->x, v->y, v->w, v->h, true); else player_window(g->p, g->owner, g->rect, g->x, g->y, g->w, g->h, g->visible); }
-static void graph_event(Graph *g, int code) { pthread_mutex_lock(&g->mu); if (g->cw - g->cr < 16) g->codes[g->cw++ & 15] = code; if (code == 1) g->done = true; const u64 h = g->nwnd, d = g->ndata; const u32 m = g->nmsg; pthread_mutex_unlock(&g->mu); if (g->ev) signal_handle(g->ev); if (h && !g->flags) gui_post(h, m, 0, d); }
+static void graph_event(Graph *g, int code) { pthread_mutex_lock(&g->mu); if (g->cw - g->cr < 16) g->codes[g->cw++ & 15] = code; const u64 h = g->nwnd, d = g->ndata; const u32 m = g->nmsg; pthread_mutex_unlock(&g->mu); if (g->ev) signal_handle(g->ev); if (h && !g->flags) gui_post(h, m, 0, d); if (code == 1) g->done = true; } // done đặt sau cùng: ai chờ hết phim xong thì thông điệp đã nằm trong hàng
 static void graph_done(void *who) { graph_event(who, 1); } // EC_COMPLETE
 F(g_qi) {
     static const struct { const Guid *id; int face; } map[] = { { &IID_IUnknown, 0 }, { &IID_IFilterGraph, 0 }, { &IID_IGraphBuilder, 0 }, { &IID_IFilterGraph2, 0 }, { &IID_IMediaControl, I_CONTROL }, { &IID_IDispatch, I_CONTROL }, { &IID_IMediaEvent, I_EVENT }, { &IID_IMediaEventEx, I_EVENT }, { &IID_IMediaSeeking, I_SEEK }, { &IID_IMediaPosition, I_POS }, { &IID_IVideoWindow, I_WINDOW }, { &IID_IBasicVideo, I_VIDEO }, { &IID_IBasicVideo2, I_VIDEO }, { &IID_IBasicAudio, I_AUDIO } };

@@ -20,6 +20,7 @@ u64 snd_now(void);                                 // CLOCK_MONOTONIC, nano giâ
 // ---- đầu ra ----
 void snd_master(float gain);                       // âm lượng của cả engine
 float snd_peak(void);                              // đỉnh của khối vừa trộn, 0..1
+bool snd_loop_open(void); u64 snd_loop_now(void); void snd_loop_read(u64 *at, float *out, int n); // thu lại tiếng đang phát: hai kênh, 48 kHz. Đọc chỉ trong hàm SndFill
 void snd_background(bool on);                      // app ra nền: im loa nhưng các nguồn vẫn được lấy đúng nhịp, để luồng tiếng của game không kẹt
 typedef struct { const char *backend; u64 blocks, underruns, late, restarts; int latency, voices; } SndStats;
 void snd_stats(SndStats *s);

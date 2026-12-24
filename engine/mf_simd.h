@@ -15,7 +15,11 @@ VI B ld4(const u8 *p) { u32 q; memcpy(&q, p, 4); return (B)(u32 __attribute__((v
 VI void st8(u8 *p, B v) { const u64 q = ((u64 __attribute__((vector_size(16))))v)[0]; memcpy(p, &q, 8); }
 VI void st4(u8 *p, B v) { const u32 q = ((u32 __attribute__((vector_size(16))))v)[0]; memcpy(p, &q, 4); }
 VI W dup(int v) { const i16 k = (i16)v; return (W){ k, k, k, k, k, k, k, k }; }
+#ifdef __clang__ // clang (NDK của Android) không có __builtin_shuffle
+#define SHUF8(a, b, ...) (B)__builtin_shufflevector((B)(a), (B)(b), __VA_ARGS__)
+#else
 #define SHUF8(a, b, ...) (B)__builtin_shuffle((B)(a), (B)(b), (B){ __VA_ARGS__ })
+#endif
 VI B zip8l(B a, B b) { return SHUF8(a, b, 0,16,1,17,2,18,3,19,4,20,5,21,6,22,7,23); }
 VI B zip8h(B a, B b) { return SHUF8(a, b, 8,24,9,25,10,26,11,27,12,28,13,29,14,30,15,31); }
 VI W zip16l(W a, W b) { return (W)SHUF8(a, b, 0,1,16,17,2,3,18,19,4,5,20,21,6,7,22,23); }

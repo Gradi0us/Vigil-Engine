@@ -355,6 +355,38 @@ static void test_activate(void) {
     if (op) IActivateAudioInterfaceAsyncOperation_Release(op);
 }
 
+// ==== hiệu ứng rời: XAPOFX và FXReverb, gọi thẳng IXAPO ====
+typedef struct { const WAVEFORMATEX *fmt; UINT32 max; } XLock; typedef struct { void *p; UINT32 flags, frames; } XProc; // XAPO_LOCKFORPROCESS_PARAMETERS, XAPO_PROCESS_BUFFER_PARAMETERS
+typedef struct Apo { struct ApoVt { HRESULT (WINAPI *qi)(struct Apo *, REFIID, void **); ULONG (WINAPI *add)(struct Apo *), (WINAPI *rel)(struct Apo *); HRESULT (WINAPI *props)(struct Apo *, void **), (WINAPI *in_ok)(struct Apo *, const WAVEFORMATEX *, const WAVEFORMATEX *, WAVEFORMATEX **), (WINAPI *out_ok)(struct Apo *, const WAVEFORMATEX *, const WAVEFORMATEX *, WAVEFORMATEX **), (WINAPI *init)(struct Apo *, const void *, UINT32); void (WINAPI *reset)(struct Apo *); HRESULT (WINAPI *lock)(struct Apo *, UINT32, const XLock *, UINT32, const XLock *); void (WINAPI *unlock)(struct Apo *), (WINAPI *run)(struct Apo *, UINT32, const XProc *, UINT32, XProc *, BOOL); } *v; } Apo;
+typedef struct ApoP { struct { HRESULT (WINAPI *qi)(struct ApoP *, REFIID, void **); ULONG (WINAPI *add)(struct ApoP *), (WINAPI *rel)(struct ApoP *); void (WINAPI *set)(struct ApoP *, const void *, UINT32), (WINAPI *get)(struct ApoP *, void *, UINT32); } *v; } ApoP;
+static float fx_in[48000 * 2], fx_out[48000 * 2];
+static double fx_gain(Apo *a, double hz, double amp, double *peak) { // độ lớn ra so với vào ở nửa giây sau, khi đã ổn định
+    for (int i = 0; i < 48000; i++) fx_in[i * 2] = fx_in[i * 2 + 1] = (float)(amp * sin(2 * 3.14159265358979 * hz * i / 48000));
+    for (int at = 0; at < 48000; at += 480) { XProc i = { fx_in + at * 2, 2, 480 }, o = { fx_out + at * 2, 0, 480 }; a->v->run(a, 1, &i, 1, &o, TRUE); }
+    double s = 0, t = 0, p = 0; for (int i = 48000; i < 96000; i++) { s += (double)fx_in[i] * fx_in[i]; t += (double)fx_out[i] * fx_out[i]; if (fabs(fx_out[i]) > p) p = fabs(fx_out[i]); } if (peak) *peak = p; return sqrt(t / s);
+}
+static void test_effects(void) {
+    static const GUID EQ = { 0xf5e01117, 0xd6c4, 0x485a, { 0xa3, 0xf5, 0x69, 0x51, 0x96, 0xf3, 0xdb, 0xfa } }, LIM = { 0xc4137916, 0x2be1, 0x46fd, { 0x85, 0x99, 0x44, 0x15, 0x36, 0xf4, 0x98, 0x56 } }, REV = { 0x7d9aca56, 0xcb68, 0x4807, { 0xb6, 0x32, 0xb1, 0x37, 0x35, 0x2e, 0x85, 0x96 } }, PARAM = { 0x26d95c66, 0x80f2, 0x499a, { 0xad, 0x54, 0x5a, 0xe7, 0xf0, 0x1c, 0x6d, 0x98 } };
+    HMODULE m = LoadLibraryA("xaudio2_9.dll"); HRESULT (WINAPI *make)(REFCLSID, Apo **, const void *, UINT32) = m ? (void *)GetProcAddress(m, "CreateFX") : NULL; Apo *a = NULL; ApoP *p = NULL; const WAVEFORMATEX f = { WAVE_FORMAT_IEEE_FLOAT, 2, 48000, 384000, 8, 32, 0 }; const XLock l = { &f, 480 }; double pk;
+    check(make && make(&GUID_NULL, &a, NULL, 0) == REGDB_E_CLASSNOTREG, "CreateFX: CLSID lạ"); if (!make) return;
+    check(make(&EQ, &a, NULL, 0) == S_OK && a->v->in_ok(a, &f, &f, NULL) == S_OK && a->v->lock(a, 1, &l, 1, &l) == S_OK && a->v->qi(a, &PARAM, (void **)&p) == S_OK, "FXEQ"); if (!a || !p) return;
+    near_to(fx_gain(a, 1000, 0.1, NULL), 1, 1e-6, "FXEQ mặc định không đổi tiếng"); float e[12] = { 100, 1, 1, 1000, 1, 1, 4000, 0.25f, 1, 12000, 1, 1 }; p->v->set(p, e, sizeof e);
+    p->v->set(p, (float[12]){ 100, 1, 1, 1000, 4, 1, 4000, 1, 1, 12000, 1, 1 }, 48); near_to(fx_gain(a, 1000, 0.1, NULL), 4, 0.02, "FXEQ nâng 12 dB ở 1000 Hz"); p->v->set(p, e, sizeof e); /* hai dải kề nhau chồng lên nhau nên đo từng dải */ near_to(fx_gain(a, 4000, 0.1, NULL), 0.25, 0.02, "FXEQ hạ 12 dB ở 4000 Hz"); near_to(fx_gain(a, 60, 0.1, NULL), 1, 0.05, "FXEQ không đụng tới 60 Hz"); float back[12]; p->v->get(p, back, sizeof back); check(!memcmp(back, e, sizeof e), "FXEQ GetParameters"); p->v->rel(p); a->v->unlock(a); check(!a->v->rel(a), "FXEQ trả hết");
+    check(make(&LIM, &a, NULL, 0) == S_OK && a->v->lock(a, 1, &l, 1, &l) == S_OK && a->v->qi(a, &PARAM, (void **)&p) == S_OK, "FXMasteringLimiter"); near_to(fx_gain(a, 500, 0.5, NULL), 1, 1e-4, "nén đỉnh: tiếng nhỏ giữ nguyên"); fx_gain(a, 500, 3, &pk); check(pk <= 1.0001 && pk > 0.9, "nén đỉnh: tiếng to bị chặn ở 1"); p->v->rel(p); a->v->rel(a);
+    check(make(&REV, &a, NULL, 0) == S_OK && a->v->lock(a, 1, &l, 1, &l) == S_OK, "FXReverb"); memset(fx_in, 0, sizeof fx_in); fx_in[0] = fx_in[1] = 1; for (int at = 0; at < 48000; at += 480) { XProc i = { fx_in + at * 2, 2, 480 }, o = { fx_out + at * 2, 0, 480 }; a->v->run(a, 1, &i, 1, &o, TRUE); }
+    double e1 = 0, e2 = 0, e3 = 0; for (int i = 200; i < 96000; i++) { const double v = fx_out[i] * fx_out[i]; if (i < 19200) e1 += v; else if (i < 48000) e2 += v; else e3 += v; } check(e1 > 1e-5 && e2 > 1e-9 && e2 < e1 && e3 < e2, "FXReverb: có đuôi vọng và tắt dần"); a->v->rel(a);
+}
+
+// ==== thu lại tiếng đang phát ====
+static void test_loopback(void) {
+    IMMDeviceEnumerator *en = NULL; IMMDevice *dev = NULL; IAudioClient *ac = NULL; IAudioCaptureClient *cc = NULL; WAVEFORMATEX *f = NULL; UINT32 n; DWORD fl; BYTE *p; static short wav[48000]; static WAVEFORMATEX wf = { WAVE_FORMAT_PCM, 1, 48000, 96000, 2, 16, 0 }; WAVEHDR h = { (LPSTR)wav, sizeof wav, 0, 0, 0, 0, 0, 0 }; HWAVEOUT wo = NULL; double hit = 0, all = 0; UINT32 got = 0;
+    check(CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &IID_IMMDeviceEnumerator, (void **)&en) == S_OK && IMMDeviceEnumerator_GetDefaultAudioEndpoint(en, eRender, eConsole, &dev) == S_OK && IMMDevice_Activate(dev, &IID_IAudioClient, CLSCTX_ALL, NULL, (void **)&ac) == S_OK && IAudioClient_GetMixFormat(ac, &f) == S_OK && IAudioClient_Initialize(ac, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 5000000, 0, f, NULL) == S_OK && IAudioClient_GetService(ac, &IID_IAudioCaptureClient, (void **)&cc) == S_OK, "loopback: mở"); if (!cc) return;
+    for (int i = 0; i < 48000; i++) wav[i] = (short)lrint(6000 * sin(2 * 3.14159265358979 * 1500 * i / 48000)); segment("loopback", 1500, 6000 / 32768., 6000 / 32768.); IAudioClient_Start(ac); waveOutOpen(&wo, WAVE_MAPPER, &wf, 0, 0, 0); waveOutPrepareHeader(wo, &h, sizeof h); waveOutWrite(wo, &h, sizeof h);
+    double s1 = 0, c1 = 0; for (int k = 0; k < 80; k++) { Sleep(10); while (IAudioCaptureClient_GetNextPacketSize(cc, &n) == S_OK && n) { if (IAudioCaptureClient_GetBuffer(cc, &p, &n, &fl, NULL, NULL) != S_OK) break; const float *x = (const float *)p; for (UINT32 i = 0; i < n && !(fl & AUDCLNT_BUFFERFLAGS_SILENT); i++, got++) { const double w = 2 * 3.14159265358979 * 1500 * got / 48000; s1 += x[i * 2] * sin(w); c1 += x[i * 2] * cos(w); all += x[i * 2] * x[i * 2]; } IAudioCaptureClient_ReleaseBuffer(cc, n); } }
+    hit = got ? 2 * (s1 * s1 + c1 * c1) / got : 0; check(got > 20000 && all > 0 && hit / all > 0.9, "loopback: thu đúng tiếng 1500 Hz đang phát"); if (!(all > 0 && hit / all > 0.9)) printf("      %u khung, tỉ lệ %g\n", got, all > 0 ? hit / all : 0);
+    waveOutReset(wo); waveOutUnprepareHeader(wo, &h, sizeof h); waveOutClose(wo); IAudioClient_Stop(ac); IAudioCaptureClient_Release(cc); IAudioClient_Release(ac); IMMDevice_Release(dev); IMMDeviceEnumerator_Release(en); CoTaskMemFree(f);
+}
+
 int main(void) {
     SetConsoleOutputCP(CP_UTF8);
     HANDLE lw = CreateThread(NULL, 0, lag_watch, NULL, 0, NULL); SetThreadPriority(lw, THREAD_PRIORITY_NORMAL);
@@ -362,7 +394,7 @@ int main(void) {
     HANDLE raised = mm ? mm("Pro Audio", &task) : NULL;
     check(raised && undo && undo(raised), "avrt");
     check(SUCCEEDED(CoInitializeEx(NULL, COINIT_MULTITHREADED)), "CoInitializeEx");
-    test_x3d(); test_wasapi(); test_xaudio2(); test_dsound(); test_wave(); test_activate();
+    test_x3d(); test_wasapi(); test_xaudio2(); test_dsound(); test_wave(); test_activate(); test_effects(); Sleep(200); test_loopback();
     Sleep(100);
     CoUninitialize();
     printf("%d mục, %d sai\n", checks, fails);
