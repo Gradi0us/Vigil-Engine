@@ -4,7 +4,9 @@ Engine viết từ số không để chạy EXE Windows x64 trên máy ARM64, kh
 
 ![Demo 3D của một EXE Windows, chạy trên bản ARM64](docs/anh/khoi-arm64.png)
 
-**Tình trạng:** chạy đúng các EXE thử viết bằng C, C++ (mingw và kiểu MSVC), Go và Lua trên ARM64 mô phỏng (qemu): cửa sổ, chữ, hộp thoại, tiếng, mạng, tiến trình con, Vulkan, Direct3D 9, 11 và 12. Direct3D hiện còn cần DXVK và VKD3D-Proton đặt cạnh EXE; lớp Direct3D của riêng engine đang được viết. Chưa chạy trên điện thoại, chưa gắn vào app Vigil PC.
+**Tình trạng:** chạy đúng các EXE thử 32 và 64 bit viết bằng C, C++ (mingw và kiểu MSVC), Go và Lua trên ARM64 mô phỏng (qemu): cửa sổ, chữ, hộp thoại, tiếng, phim, mạng, tiến trình con, Vulkan, OpenGL, Direct3D 8 tới 12. Direct3D là lớp tự viết trên Vulkan, không cần DXVK hay VKD3D-Proton. Có 9.350 trên 19.288 hàm Windows (Wine: 12.829). **Chưa chạy trên điện thoại, chưa chạy game thật, chưa gắn vào app Vigil PC.**
+
+**Muốn làm tiếp:** bắt đầu từ [docs/KE-HOACH-CLAUDE-CODE.md](docs/KE-HOACH-CLAUDE-CODE.md), việc còn dở ở [docs/CON-THIEU.md](docs/CON-THIEU.md), chạy trên điện thoại theo [docs/CHAY-TREN-DIEN-THOAI.md](docs/CHAY-TREN-DIEN-THOAI.md).
 
 ## Dùng thử
 
@@ -12,7 +14,7 @@ Cần Ubuntu 24.04 với `gcc gcc-aarch64-linux-gnu qemu-user mingw-w64`.
 
 ```
 cd engine
-make all arm64 guest
+make all arm64 guest vkguest w32
 ./build/vigil-run build/guest/hello.exe a "b c"
 qemu-aarch64 -L /usr/aarch64-linux-gnu build/vigil-run-arm64 --stats build/guest/cpu.exe
 make test
