@@ -316,6 +316,7 @@ static void *live(void *path) {
             else if (!strncmp(line, "pad ", 4)) pad_line(PAD_NOW, line + 4);
             else if (!strncmp(line, "shot ", 5)) atomic_store(&shot_now, strtoull(line + 5, NULL, 10));
             else if (!strncmp(line, "ram", 3)) { extern void ram_report(FILE *f); ram_report(stderr); }
+            else if (!strncmp(line, "jit ", 4)) { extern void jit_map(FILE *f) __attribute__((weak)); line[strcspn(line, "\r\n")] = 0; FILE *h = jit_map ? fopen(line + 4, "wb") : NULL; if (h) { jit_map(h); fclose(h); } } // bản đồ mã đã dịch
             else if (!strncmp(line, "malloc", 6)) { extern int malloc_info(int, FILE *); const char *to = getenv("VIGIL_MALLOC"); FILE *h = to ? fopen(to, "wb") : NULL; if (h) { malloc_info(0, h); fclose(h); } } // từng cỡ khối đang giữ
             else if (!strncmp(line, "frames", 6)) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); fprintf(stderr, "khung %llu lúc %.3f\n", (unsigned long long)screen_frames(), (double)t.tv_sec + (double)t.tv_nsec / 1e9); }
         }

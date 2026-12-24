@@ -3649,6 +3649,12 @@ int jit_sync(Cpu *c, void *ucontext) {
         if (q[0] == 0x46508001) { memcpy(c->x, q + 4 + 16 * 4, sizeof c->x); x87_slow(c); return 1; }
     return -1;
 }
+void jit_map(FILE *f);
+void jit_map(FILE *f) { // để đo: mỗi khối gồm chỗ thật, số byte, địa chỉ khách, rồi mã
+    pthread_mutex_lock(&mu);
+    for (u32 h = 0; h < sizeof hash / sizeof *hash; h++) for (Block *b = atomic_load(&hash[h]); b; b = b->next) { const u64 at = (u64)b->code, n = b->size - (u32)sizeof(Block), row[3] = { at, n, b->rip }; fwrite(row, sizeof row, 1, f); fwrite(b + 1, 1, n, f); }
+    pthread_mutex_unlock(&mu);
+}
 void jit_link(void) {}                                                  // việc nối khối nằm trong jit_block
 void jit_flush(void) { // bỏ tất cả
     pthread_mutex_lock(&mu);
