@@ -599,6 +599,17 @@ static bool near32(u32 a, u32 b) { // RCP và RSQRT chỉ là gần đúng
     return fabsf(x - y) <= 0.0004f * fabsf(y);
 }
 
+// Engine theo Intel. AMD khác ở ba chỗ: rep với ECX = 0 không xóa nửa cao RCX, RSI, RDI, DPPS/DPPD chọn NaN khác, và MXCSR_MASK có bit MISALIGNSSE
+static bool host_amd(void) { static int v = -1; if (v < 0) { v = 0;
+#ifdef __x86_64__
+    u32 a = 0, b, c, d; __asm__("cpuid" : "+a"(a), "=b"(b), "=c"(c), "=d"(d)); v = b == 0x68747541 || b == 0x6f677948;
+#endif
+    } return v; }
+static bool nan_swap(int op, const V128 *a, const V128 *b) {
+    if (op == O_V_DPPS) { for (int l = 0; l < 4; l++) if (a->d[l] != b->d[l] && ((a->d[l] & 0x7fffffff) <= 0x7f800000 || (b->d[l] & 0x7fffffff) <= 0x7f800000)) return false; return true; }
+    if (op == O_V_DPPD) { for (int l = 0; l < 2; l++) if (a->q[l] != b->q[l] && (a->q[l] << 1 <= 0xffe0000000000000ull || b->q[l] << 1 <= 0xffe0000000000000ull)) return false; return true; }
+    return false;
+}
 static void one(const Enc *t) {
     Gen g; Insn in; Cpu c, s;
     char msg[256];
@@ -632,7 +643,8 @@ static void one(const Enc *t) {
         if (fpu || t->op == O_LDMXCSR || t->op == O_FXRSTOR) rest_mxcsr();
         memcpy(win2, (void *)WIN, WINSZ);
         // Chỗ được phép khác
-        if (t->op == O_FXSAVE) { u8 *a = win1 + (g.target - WIN), *b = win2 + (g.target - WIN); memset(a + 5, 0, 19); memset(b + 5, 0, 19); memset(a + 24, 0, 4); memset(b + 24, 0, 4); memcpy(a + 416, b + 416, 96); }
+        if (t->op == O_FXSAVE) { u8 *a = win1 + (g.target - WIN), *b = win2 + (g.target - WIN); memset(a + 5, 0, 19); memset(b + 5, 0, 19); memset(a + 24, 0, 4); memset(b + 24, 0, 4); memcpy(a + 416, b + 416, 96); if (host_amd()) a[30] &= ~2; }
+        if (host_amd() && (t->op == O_STOS || t->op == O_LODS || t->op == O_SCAS || t->op == O_CMPS || t->op == O_MOVS) && !(u32)s.r[1]) { static const int rr[3] = { 1, 6, 7 }; for (int k = 0; k < 3; k++) if (nc.r[rr[k]] == s.r[rr[k]] && c.r[rr[k]] == (u32)s.r[rr[k]]) nc.r[rr[k]] = c.r[rr[k]]; }
         if (t->op == O_STMXCSR) { win1[g.target - WIN] &= 0xc0; win2[g.target - WIN] &= 0xc0; }
         u32 um = undef_flags(&in, &s) | 0x10;
         if ((in.op == O_SHLD || in.op == O_SHRD) && in.size == 2 && ((in.cond ? s.r[RCX] : in.imm) & 31) > 16) continue; // kết quả không được định nghĩa
@@ -649,13 +661,13 @@ static void one(const Enc *t) {
         for (int r = 0; r < 16 && !what; r++) {
             V128 v; memcpy(&v, nc.fx + 160 + 16 * r, 16);
             if (approx) { bool all = true; for (int l = 0; l < 4; l++) all &= near32(c.x[r].d[l], v.d[l]); if (all) continue; }
-            if (memcmp(&v, &c.x[r], 16)) { V128 a = s.x[in.d & 15], b = s.x[in.s & 15]; if (in.sk == K_M) memcpy(&b, win0 + (g.target - WIN), 16); what = msg;
+            if (memcmp(&v, &c.x[r], 16) && !(host_amd() && nan_swap(t->op, &v, &c.x[r]))) { V128 a = s.x[in.d & 15], b = s.x[in.s & 15]; if (in.sk == K_M) memcpy(&b, win0 + (g.target - WIN), 16); what = msg;
                 snprintf(msg, sizeof msg, "xmm%d = %016llx %016llx, CPU %016llx %016llx (đích %016llx %016llx, nguồn %016llx %016llx, mxcsr %x)", r, (unsigned long long)c.x[r].q[1], (unsigned long long)c.x[r].q[0], (unsigned long long)v.q[1], (unsigned long long)v.q[0], (unsigned long long)a.q[1], (unsigned long long)a.q[0], (unsigned long long)b.q[1], (unsigned long long)b.q[0], s.mxcsr); }
         }
         for (int r = 0; r < 16 && !what && has_avx; r++) {
             const V128 *v = &nc.ymm[2 * r + 1];
             if (approx) { bool all = true; for (int l = 0; l < 4; l++) all &= near32(c.yh[r].d[l], v->d[l]); if (all) continue; }
-            if (memcmp(v, &c.yh[r], 16)) { what = msg; snprintf(msg, sizeof msg, "nửa cao ymm%d = %016llx %016llx, CPU %016llx %016llx", r, (unsigned long long)c.yh[r].q[1], (unsigned long long)c.yh[r].q[0], (unsigned long long)v->q[1], (unsigned long long)v->q[0]); }
+            if (memcmp(v, &c.yh[r], 16) && !(host_amd() && nan_swap(t->op, v, &c.yh[r]))) { what = msg; snprintf(msg, sizeof msg, "nửa cao ymm%d = %016llx %016llx, CPU %016llx %016llx", r, (unsigned long long)c.yh[r].q[1], (unsigned long long)c.yh[r].q[0], (unsigned long long)v->q[1], (unsigned long long)v->q[0]); }
         }
         if (!what && memcmp(win1, win2, WINSZ)) { int o = 0; while (win1[o] == win2[o]) o++; what = msg; snprintf(msg, sizeof msg, "bộ nhớ lệch ở +%d: %02x, CPU %02x (đích +%d)", o, win2[o], win1[o], (int)(g.target - WIN)); }
         if (!what && (t->op == O_LDMXCSR || t->op == O_FXRSTOR)) { u32 m; memcpy(&m, nc.fx + 24, 4); if ((m ^ c.mxcsr) & 0xffff) { what = msg; snprintf(msg, sizeof msg, "mxcsr %x, CPU %x", c.mxcsr, m); } }

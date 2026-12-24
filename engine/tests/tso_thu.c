@@ -21,9 +21,11 @@
 #define _GNU_SOURCE
 #endif
 #include "../nt.h"
+#include "../toi_uu.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/auxv.h>
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
@@ -53,6 +55,7 @@ static const Test tests[] = {
     { "R+mfence", 2, { { { 'W', X, 1 }, { 'W', Y, 1 } }, { { 'W', Y, 2 }, { 'F', 0, 0 }, { 'R', X, 0 } } }, "0.2", NULL },
     { "S", 2, { { { 'W', X, 2 }, { 'W', Y, 1 } }, { { 'R', Y, 0 }, { 'W', X, 1 } } }, "12.", NULL },
     { "IRIW", 4, { { { 'W', X, 1 } }, { { 'W', Y, 1 } }, { { 'R', X, 0 }, { 'R', Y, 0 } }, { { 'R', Y, 0 }, { 'R', X, 0 } } }, "1010..", NULL },
+    { "MP toàn véc tơ", 2, { { { 'U', X, 1 }, { 'U', Y, 1 } }, { { 'V', Y, 0 }, { 'V', X, 0 } } }, "10..", NULL },
     { "CoRR véc tơ", 2, { { { 'U', X, 1 }, { 'W', Y, 1 } }, { { 'V', Y, 0 }, { 'V', X, 0 } } }, "10..", NULL },
     { "WRC", 3, { { { 'W', X, 1 } }, { { 'R', X, 0 }, { 'W', Y, 1 } }, { { 'R', Y, 0 }, { 'R', X, 0 } } }, "110..", NULL },
 };
@@ -68,18 +71,22 @@ extern u32 jit_hot_words; void *jit_block(u64 rip); void jit_drop(u64 at, u64 by
 static u32 fake_dir;
 Module *module_at(u64 a) { static Module m; m.base = (u64)arena; m.size = 1 << 16; return fake_dir && a - m.base < m.size ? &m : NULL; }
 void *pe_dir(Module *m, int k, u32 *n) { (void)m; *n = k == 3 ? 12 : 0; return k == 3 ? arena + 0xf000 : NULL; }
-typedef struct { const char *name, *code; int len, prolog, load, vec, store; } Still;       // số LDAPR, số DMB ISHLD, số DMB ISHST phải có
+typedef struct { const char *name, *code; int len, prolog, load, vec, store, run; } Still; // run: cpu.vecto=1 bớt được 1: một rào đọc, 2: một rào ghi. load, vec, store: số LDAPR, số DMB ISHLD, số DMB ISHST phải có
 #define S(x) x, sizeof(x) - 1
 static const Still still[] = {
-    { "hàm kín: đọc ghi ô của mình", S("\x48\x8b\x44\x24\x08\x48\x89\x44\x24\x10\xc3"), 0, 0, 0, 0 },
-    { "chờ cờ trên ngăn xếp rồi đọc dữ liệu", S("\x48\x8d\x4c\x24\x20\x48\x89\x0b\x8b\x44\x24\x20\x85\xc0\x74\xf8\x48\x8b\x16\xc3"), 0, 2, 0, 1 }, // lea rcx,[rsp+32]; mov [rbx],rcx; L: mov eax,[rsp+32]; test; jz L; mov rdx,[rsi]
-    { "ghi dữ liệu rồi bật cờ trên ngăn xếp", S("\x48\x8d\x4c\x24\x20\x48\x89\x03\x89\x44\x24\x20\xc3"), 0, 0, 0, 2 },
-    { "đọc a, đọc b, đọc lại a", S("\x48\x8d\x4c\x24\x20\x48\x8b\x44\x24\x20\x48\x8b\x54\x24\x28\x4c\x8b\x44\x24\x20\xc3"), 0, 3, 0, 0 },
-    { "PUSH RSP cũng là lộ địa chỉ", S("\x54\x59\x48\x8b\x44\x24\x08\xc3"), 0, 1, 0, 0 },
-    { "ô vừa PUSH trong khối", S("\x50\x48\x8b\x14\x24\x59\x48\x8d\x4c\x24\x20\xc3"), 0, 0, 0, 0 },
-    { "hai lượt đọc véc tơ", S("\x0f\x28\x03\x0f\x28\x4b\x10\xc3"), 0, 0, 2, 0 },             // movaps xmm0,[rbx]; movaps xmm1,[rbx+16]
-    { "đọc véc tơ rồi đọc thường", S("\x0f\x28\x03\x48\x8b\x43\x20\xc3"), 0, 1, 1, 0 },
-    { "hai lượt đọc véc tơ, hàm kín", S("\x0f\x28\x04\x24\x0f\x28\x4c\x24\x10\xc3"), 0, 0, 0, 0 },
+    { "hàm kín: đọc ghi ô của mình", S("\x48\x8b\x44\x24\x08\x48\x89\x44\x24\x10\xc3"), 0, 0, 0, 0, 0 },
+    { "chờ cờ trên ngăn xếp rồi đọc dữ liệu", S("\x48\x8d\x4c\x24\x20\x48\x89\x0b\x8b\x44\x24\x20\x85\xc0\x74\xf8\x48\x8b\x16\xc3"), 0, 2, 0, 1, 0 }, // lea rcx,[rsp+32]; mov [rbx],rcx; L: mov eax,[rsp+32]; test; jz L; mov rdx,[rsi]
+    { "ghi dữ liệu rồi bật cờ trên ngăn xếp", S("\x48\x8d\x4c\x24\x20\x48\x89\x03\x89\x44\x24\x20\xc3"), 0, 0, 0, 2, 0 },
+    { "đọc a, đọc b, đọc lại a", S("\x48\x8d\x4c\x24\x20\x48\x8b\x44\x24\x20\x48\x8b\x54\x24\x28\x4c\x8b\x44\x24\x20\xc3"), 0, 3, 0, 0, 0 },
+    { "PUSH RSP cũng là lộ địa chỉ", S("\x54\x59\x48\x8b\x44\x24\x08\xc3"), 0, 1, 0, 0, 0 },
+    { "ô vừa PUSH trong khối", S("\x50\x48\x8b\x14\x24\x59\x48\x8d\x4c\x24\x20\xc3"), 0, 0, 0, 0, 0 },
+    { "hai lượt đọc véc tơ", S("\x0f\x28\x03\x0f\x28\x4b\x10\xc3"), 0, 0, 2, 0, 1 },          // movaps xmm0,[rbx]; movaps xmm1,[rbx+16]
+    { "hai lượt đọc véc tơ, hai nơi", S("\x0f\x28\x03\x0f\x28\x0e\xc3"), 0, 0, 2, 0, 0 },    // movaps xmm0,[rbx]; movaps xmm1,[rsi]
+    { "hai lượt ghi véc tơ", S("\x0f\x29\x03\x0f\x29\x4b\x10\xc3"), 0, 0, 0, 2, 2 },
+    { "hai lượt ghi véc tơ, hai nơi", S("\x0f\x29\x03\x0f\x29\x0e\xc3"), 0, 0, 0, 2, 0 },
+    { "ghi véc tơ rồi ghi thường", S("\x0f\x29\x03\x48\x89\x43\x10\xc3"), 0, 0, 0, 2, 0 },
+    { "đọc véc tơ rồi đọc thường", S("\x0f\x28\x03\x48\x8b\x43\x20\xc3"), 0, 1, 1, 0, 0 },
+    { "hai lượt đọc véc tơ, hàm kín", S("\x0f\x28\x04\x24\x0f\x28\x4c\x24\x10\xc3"), 0, 0, 0, 0, 0 },
 };
 static int still_wrong(void) { // đếm rào trong mã ARM, không cần máy lộ thứ tự
     int bad = 0; u32 v[3];
@@ -90,7 +97,10 @@ static int still_wrong(void) { // đếm rào trong mã ARM, không cần máy l
         fake_dir = 1; jit_flush(); jit_drop((u64)at_, 256);
         const u32 *w = jit_block((u64)at_);
         for (u32 k = 0; w && k + 2 < jit_hot_words; k++) { n[0] += (w[k] & 0x3f200c00) == 0x19000000 && w[k] >> 22 & 3; n[0] += (w[k] & 0x3ffffc00) == 0x38bfc000; n[1] += w[k] == 0xd50339bf; n[2] += w[k] == 0xd5033abf; n[3] += (w[k] & 0x3f200c00) == 0x19000000 && !(w[k] >> 22 & 3); }
+        for (u32 k = 0; w && k + 2 < jit_hot_words; k++) if ((w[k] & 0x3f200c00) == 0x1d000800) n[w[k] >> 22 & 1 ? 1 : 2]++; // LRCPC3: lượt đọc ghi véc tơ tự giữ thứ tự, thay cho một rào
+        const bool l3 = opt_on(OPT_CPU_L3) && getauxval(AT_HWCAP2) >> 46 & 1 && !(getenv("VG_TSO_MODE") && !strcmp(getenv("VG_TSO_MODE"), "dmb"));
         v[0] = (u32)t->load; v[1] = (u32)t->vec; v[2] = (u32)t->store;
+        if (opt_on(OPT_CPU_VEC) && t->run && !l3) v[t->run]--;
         const char *mode = getenv("VG_TSO_MODE"); bool ok;
         if (mode && !strcmp(mode, "dmb")) ok = n[0] == 0 && n[1] >= v[0] && n[2] == v[2]; else ok = n[0] >= v[0] && (v[0] || !n[0]) && n[1] == v[1] && n[2] + n[3] == v[2]; // vòng lặp chép thân nhiều lần nên có thể thừa, không được thiếu
         if (!w || !ok) { printf("  tĩnh sai: %s: LDAPR %u/%u, ISHLD %u/%u, ISHST %u/%u\n", t->name, n[0], v[0], n[1], v[1], n[2] + n[3], v[2]); bad++; }
@@ -124,7 +134,17 @@ static const u8 *make(const Test *t, int who, int *reads) {
     *reads = n;
     return start;
 }
-static _Atomic u32 gate;
+static _Atomic u32 gate; static void *worker(void *arg);
+static int odd_wrong(void) { // địa chỉ lệch bất kỳ: LDAPUR, STLUR báo lỗi ở chỗ vắt qua mốc 16 byte, on_bus phải vá cho ra đúng từng byte
+    enum { N = 1000, D = 45 }; static u8 from[N * D + 64], to[N * D + 64]; for (size_t k = 0; k < sizeof from; k++) from[k] = (u8)(k * 131 + (k >> 8)), to[k] = 0;
+    p = arena; const u8 *start = p;
+    B("\x0f\x10\x07\x0f\x11\x06\xf3\x0f\x10\x4f\x11\xf3\x0f\x11\x4e\x11\xf2\x0f\x10\x57\x17\xf2\x0f\x11\x56\x17"); // movups [rdi] -> [rsi]; movss +17; movsd +23
+    B("\x48\x83\xc7\x2d\x48\x83\xc6\x2d\x49\xff\xc8\x75"); { const i64 back = start - (p + 1); *p++ = (u8)back; } B("\xf4"); // rdi += 45; rsi += 45; dec r8; jnz
+    jit_flush(); Cpu *c = &side[0].cpu; u64 keep = c->host_sp; memset(c, 0, sizeof *c); c->host_sp = keep; c->mxcsr = 0x1f80; c->rip = (u64)start; c->r[RDI] = (u64)from; c->r[RSI] = (u64)to; c->r[R8] = N; c->r[RSP] = (u64)arena + 65000;
+    pthread_t th; if (pthread_create(&th, NULL, worker, &side[0])) die("không mở được luồng"); pthread_join(th, NULL);
+    int bad = 0; for (int k = 0; k < N; k++) { const u8 *a = from + k * D, *b_ = to + k * D; bad += memcmp(a, b_, 16) || memcmp(a + 17, b_ + 17, 4) || memcmp(a + 23, b_ + 23, 8) || b_[16] || b_[21] || b_[31]; }
+    printf("địa chỉ lệch: %d/%d vòng sai\n", bad, N); return bad != 0;
+}
 static void *worker(void *arg) {
     Side *s = arg; Cpu *c = &s->cpu;
     for (int k = 0; k < 100000 && c->stop != 9; k++) { if (!jit_run(c, false)) { Insn i; decode((void *)c->rip, c->rip, &i); execute(c, &i, c->rip + i.len); } if (c->stop & 1 || c->r[R8] == 0) break; }
@@ -138,7 +158,7 @@ int main(int argc, char **argv) {
     out_all = calloc(4 * ROUNDS * 2, 8);
     if (arena == MAP_FAILED || cells == MAP_FAILED || !out_all || !jit_init()) die("không dựng được");
     enable_tso(); tso = true;
-    wrong += still_wrong();
+    wrong += still_wrong() + odd_wrong();
     printf("cách giữ thứ tự: %s\n%-12s %10s %8s %8s  %s\n", mode ? mode : "mặc định", "bài", "lượt", "bị cấm", "lỏng", "số kiểu kết quả đã gặp");
     for (size_t q = 0; q < sizeof tests / sizeof *tests; q++) {
         const Test *t = &tests[q]; const u8 *code[4]; int reads[4]; u64 runs = 0, bad = 0, weak = 0; bool seen[729] = { 0 }; const int rounds = t->threads > 2 ? ROUNDS / 16 : ROUNDS;

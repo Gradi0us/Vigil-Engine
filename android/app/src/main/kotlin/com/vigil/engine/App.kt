@@ -5,12 +5,11 @@ import android.content.Context
 import android.system.ErrnoException
 import android.system.Os
 import android.util.Log
-import java.io.File
 
 class App : Application() {
     override fun attachBaseContext(base: Context) {
         super.attachBaseContext(base)
-        if (!getProcessName().endsWith(":engine")) return
+        if (android.os.Build.VERSION.SDK_INT < 29 || !getProcessName().endsWith(":engine")) return
         // Vài phần của engine đọc biến môi trường ngay lúc nạp thư viện, nên đặt biến trước rồi mới nạp
         try {
             Store.envFile(this).takeIf { it.isFile }?.readLines()?.forEach { row ->

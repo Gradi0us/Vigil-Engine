@@ -200,12 +200,14 @@ typedef struct Lane { // một dòng việc của GPU
 } Lane;
 enum { J_BUFFER, J_IMAGE, J_VIEW, J_BVIEW, J_MEM, J_POOL_DESC, J_POOL_QUERY, J_PIPE };
 typedef struct Smp { struct Smp *next; SampDesc d; VkSampler h; } Smp;
+typedef struct { _Atomic u64 lo, n; _Atomic(struct Res *) r; } VaEnt; // một buffer trong sổ địa chỉ GPU
+typedef struct VaTab { struct VaTab *old; int cap; VaEnt e[]; } VaTab;
 struct Device {
     Com o; Dev *d; pthread_mutex_t mu; pthread_cond_t cv, work;
     Lane lane[LANES]; int lane_of[4], nlane; int held; pthread_mutex_t unit_mu; Unit *spare[4], *husk, *orphan, *limbo, **limbo_tail; u32 nspare; u64 busy_ns, busy_all; // lane_of: loại command list -> làn. held: số danh sách lệnh còn giữ lại để gộp
     Done *done, **done_tail; Junk *junk, **junk_tail; Queue *queues; Res *init;
     bool mut, tail; int nsets, set_counter, set_samp, set_static; u32 lean, texel; VkDescriptorSetLayout layout[SETS_MAX]; u32 cap_view, cap_samp;
-    Smp *samplers; pthread_rwlock_t va_mu; Res **va; int va_n, va_cap;
+    Smp *samplers; pthread_rwlock_t va_mu; _Atomic(struct VaTab *) va; _Atomic int va_n; _Atomic u32 va_seq;
     Res *ring; u64 ring_used[8]; u32 ring_n; struct { VkPipelineLayout layout; VkPipeline pipe; } help; bool sparse_buf, sparse_img; PFN_vkCmdDrawMeshTasksEXT mesh_draw; PFN_vkCmdDrawMeshTasksIndirectEXT mesh_indirect; PFN_vkCmdDrawMeshTasksIndirectCountEXT mesh_count; PFN_vkQueueBindSparse bind_sparse; PFN_vkGetImageSparseMemoryRequirements2 sparse_req; // ring: 32 MB chia 512 khúc 64 KB
     PFN_vkGetDeviceBufferMemoryRequirements buf_req; PFN_vkGetDeviceImageMemoryRequirements img_req;
 };
@@ -222,6 +224,19 @@ static void *com_new(size_t size, u32 kind, Device *dev) { Com *o = calloc(1, si
 
 // ======== nộp lệnh, fence ========
 static i64 now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000000ll + t.tv_nsec; }
+// Dòng thời gian: lệnh "luot N" của VIGIL_LIVE ghi N việc kế tiếp rồi in ra, để thấy CPU với GPU chồng nhau hay chờ nhau
+typedef struct { i64 t; u32 id; const char *what; u64 a, b; } Mark; enum { MARKS = 65536 };
+static Mark *marks; static _Atomic u32 mark_n; _Atomic u32 mark_end;
+void mark_put(const char *what, u64 a, u64 b); __attribute__((noinline)) void mark_put(const char *what, u64 a, u64 b) { const u32 k = atomic_fetch_add(&mark_n, 1); if (k < MARKS) marks[k] = (Mark){ now_ns(), self ? self->id : 0, what, a, b }; if (k + 1 >= atomic_load(&mark_end)) atomic_store(&mark_end, 0); }
+#define MARK(what, a, b) do { if (__builtin_expect(atomic_load_explicit(&mark_end, memory_order_relaxed) != 0, 0)) mark_put(what, (u64)(a), (u64)(b)); } while (0)
+void d12_line(u32 n); void d12_line(u32 n) {
+    if (!marks && !(marks = calloc(MARKS, sizeof *marks))) return;
+    atomic_store(&mark_n, 0); atomic_store(&mark_end, MIN(n, (u32)MARKS)); for (int k = 0; k < 300 && atomic_load(&mark_end); k++) usleep(10000);
+    atomic_store(&mark_end, 0); usleep(1000); const u32 have = MIN(atomic_load(&mark_n), MIN(n, (u32)MARKS));
+    const char *live = getenv("VIGIL_LIVE"); char p[1024]; FILE *f = live && snprintf(p, sizeof p, "%s.luot", live) < (int)sizeof p ? fopen(p, "we") : NULL; if (!f) f = stderr; // trong app không ai đọc stderr
+    for (u32 k = 0; k < have; k++) fprintf(f, "luot %8.2f [%u] %s %llu %llu\n", (double)(marks[k].t - marks[0].t) / 1e6, marks[k].id, marks[k].what, (unsigned long long)marks[k].a, (unsigned long long)marks[k].b);
+    if (f != stderr) fclose(f);
+}
 static _Atomic i64 up_n, up_bytes, junk_n, junk_bytes; // buffer tải lên game còn giữ; bộ nhớ đã bỏ mà còn chờ GPU
 void d12_ram_report(FILE *f) { fprintf(f, "  Direct3D 12: game còn giữ %lld buffer tải lên, %.1f MB; đã bỏ mà chờ GPU %lld khối, %.1f MB\n", (long long)atomic_load(&up_n), (double)atomic_load(&up_bytes) / 1048576.0, (long long)atomic_load(&junk_n), (double)atomic_load(&junk_bytes) / 1048576.0);
     if (!the_dev) return;
@@ -249,13 +264,13 @@ static void junk_free(Device *dev, Junk *j) {
     free(j);
 }
 static void fence_set(Fence *f, u64 v) { // dev->mu đang giữ
-    f->value = v;
+    f->value = v; MARK("fence toi", (u64)f >> 4 & 0xffff, v);
     for (Waiter **p = &f->wait; *p;) { Waiter *w = *p; if (w->v > v) { p = &w->next; continue; } *p = w->next; if (w->from) frame_wait_gpu((u64)(now_ns() - w->from)); if (w->done) atomic_fetch_sub(w->done, 1); else if (w->ev) signal_handle(w->ev); free(w); }
 }
 static void pump(Device *dev); static void unit_tidy(Device *dev);
 static bool lane_seen(Device *dev, Lane *l) { // cập nhật chỗ GPU đã xong; cộng thời gian GPU bận
     u64 at = 0; if (dev->d->vkGetSemaphoreCounterValue(dev->d->h, l->tl, &at) || at <= l->seen) return false;
-    i64 t = now_ns(), from = MAX(l->sent_at[(l->seen + 1) & 63], l->idle_from); if (t > from && from && l == dev->lane) dev->busy_ns += (u64)(t - from), dev->busy_all += (u64)(t - from); l->idle_from = t; l->seen = at; return true;
+    i64 t = now_ns(), from = MAX(l->sent_at[(l->seen + 1) & 63], l->idle_from); if (t > from && from && l == dev->lane) dev->busy_ns += (u64)(t - from), dev->busy_all += (u64)(t - from); l->idle_from = t; MARK("GPU xong", l - dev->lane, at); l->seen = at; return true;
 }
 static void settle(Device *dev) { // xử lý mọi việc GPU đã xong. dev->mu đang giữ
     bool any = false; for (int k = 0; k < dev->nlane; k++) lane_seen(dev, &dev->lane[k]);
@@ -313,6 +328,7 @@ static void submit(Device *dev, Lane *ln, const VkCommandBuffer *cb, u32 n) { //
     VkSubmitInfo2 q = VKS(VkSubmitInfo2, SUBMIT_INFO_2), .waitSemaphoreInfoCount = nw, .pWaitSemaphoreInfos = w, .commandBufferInfoCount = n + 1, .pCommandBufferInfos = l, .signalSemaphoreInfoCount = 1, .pSignalSemaphoreInfos = &s };
     pthread_mutex_lock(ln->mu); VkResult r = v->vkQueueSubmit2(ln->q, 1, &q, VK_NULL_HANDLE); pthread_mutex_unlock(ln->mu); frame_submit();
     if (r) warn("vkQueueSubmit2 trả %d", r); else ln->sent_at[++ln->sent & 63] = now_ns();
+    MARK("nop", (ln - dev->lane) * 1000 + n, ln->sent);
     if (l != one) free(l);
 }
 static void bind_run(Device *dev, Lane *ln, Bind *b) { // gắn ô nhớ, xếp giữa các lần nộp của làn
@@ -358,22 +374,40 @@ static void queue_push(Queue *q, QOp *o) {
 }
 
 // ======== tài nguyên ========
+// Sổ địa chỉ GPU: bên đọc (mỗi hằng số, mỗi vertex buffer một lượt) không lấy khoá, chỉ đọc lại nếu va_seq đổi giữa chừng. Bên ghi giữ va_mu.
+// Bảng cũ không giải phóng vì có thể còn người đọc; mỗi bảng gấp đôi bảng trước nên tổng phần bỏ lại nhỏ hơn bảng đang dùng.
+static void va_open(Device *dev) { pthread_rwlock_wrlock(&dev->va_mu); atomic_store_explicit(&dev->va_seq, dev->va_seq + 1, memory_order_relaxed); atomic_thread_fence(memory_order_release); }
+static void va_close(Device *dev) { atomic_fetch_add_explicit(&dev->va_seq, 1, memory_order_release); pthread_rwlock_unlock(&dev->va_mu); }
+static void va_set(VaEnt *e, u64 lo, u64 n, Res *r) { atomic_store_explicit(&e->lo, lo, memory_order_relaxed); atomic_store_explicit(&e->n, n, memory_order_relaxed); atomic_store_explicit(&e->r, r, memory_order_relaxed); }
 static void va_add(Res *r) {
-    Device *dev = r->o.dev; pthread_rwlock_wrlock(&dev->va_mu);
-    if (dev->va_n == dev->va_cap) { int cap = dev->va_cap ? dev->va_cap * 2 : 256; Res **p = realloc(dev->va, (size_t)cap * 8); if (!p) { pthread_rwlock_unlock(&dev->va_mu); return; } dev->va = p; dev->va_cap = cap; }
-    int i = dev->va_n++; for (; i > 0 && dev->va[i - 1]->va > r->va; i--) dev->va[i] = dev->va[i - 1];
-    dev->va[i] = r; pthread_rwlock_unlock(&dev->va_mu);
+    Device *dev = r->o.dev; va_open(dev); VaTab *t = dev->va; int n = dev->va_n;
+    if (!t || n == t->cap) {
+        int cap = t ? t->cap * 2 : 256; VaTab *b = calloc(1, sizeof *b + (size_t)cap * sizeof(VaEnt)); if (!b) { va_close(dev); return; }
+        b->cap = cap; if (t) memcpy(b->e, t->e, (size_t)n * sizeof(VaEnt)); b->old = t; atomic_store_explicit(&dev->va, b, memory_order_release); t = b;
+    }
+    int i = n; for (; i > 0 && t->e[i - 1].lo > r->va; i--) va_set(&t->e[i], t->e[i - 1].lo, t->e[i - 1].n, t->e[i - 1].r);
+    va_set(&t->e[i], r->va, r->size, r); atomic_store_explicit(&dev->va_n, n + 1, memory_order_relaxed); va_close(dev);
 }
 static void va_del(Res *r) {
-    Device *dev = r->o.dev; pthread_rwlock_wrlock(&dev->va_mu); int i = 0; while (i < dev->va_n && dev->va[i] != r) i++;
-    if (i < dev->va_n) { memmove(dev->va + i, dev->va + i + 1, (size_t)(dev->va_n - i - 1) * 8); dev->va_n--; } pthread_rwlock_unlock(&dev->va_mu);
+    Device *dev = r->o.dev; va_open(dev); VaTab *t = dev->va; int i = 0, n = dev->va_n; while (i < n && t->e[i].r != r) i++;
+    if (i < n) { for (; i + 1 < n; i++) va_set(&t->e[i], t->e[i + 1].lo, t->e[i + 1].n, t->e[i + 1].r); atomic_store_explicit(&dev->va_n, n - 1, memory_order_relaxed); }
+    va_close(dev);
+}
+#define RLX(x) atomic_load_explicit(&(x), memory_order_relaxed)
+static Res *va_look(Device *dev, u64 va, u64 *off) {
+    VaTab *t = RLX(dev->va); if (!t) return NULL; int lo = 0, hi = MIN(RLX(dev->va_n), t->cap);
+    while (lo < hi) { int m = (lo + hi) / 2; if (RLX(t->e[m].lo) <= va) lo = m + 1; else hi = m; }
+    for (int i = lo - 1; i >= 0 && i >= lo - 8; i--) { u64 at = RLX(t->e[i].lo); if (va - at < RLX(t->e[i].n)) { *off = va - at; return RLX(t->e[i].r); } } // buffer đặt chồng lên nhau: lấy cái gần nhất còn chứa được
+    return NULL;
 }
 static Res *va_find(Device *dev, u64 va, u64 *off) { // địa chỉ GPU -> buffer chứa nó
-    Res *hit = NULL; if (!va) return NULL; pthread_rwlock_rdlock(&dev->va_mu); int lo = 0, hi = dev->va_n;
-    while (lo < hi) { int m = (lo + hi) / 2; if (dev->va[m]->va <= va) lo = m + 1; else hi = m; }
-    for (int i = lo - 1; i >= 0 && i >= lo - 8 && !hit; i--) if (va - dev->va[i]->va < dev->va[i]->size) hit = dev->va[i]; // buffer đặt chồng lên nhau: lấy cái gần nhất còn chứa được
-    if (hit) *off = va - hit->va;
-    pthread_rwlock_unlock(&dev->va_mu); return hit;
+    if (!va) return NULL;
+    for (int k = opt_on(OPT_GPU_LOOK) ? 64 : 0; k > 0; k--) {
+        u32 s = RLX(dev->va_seq); atomic_thread_fence(memory_order_acquire); if (s & 1) continue; // không dùng nạp-acquire: LDAR phải đợi mọi lần ghi STLR trước đó xả hết
+        u64 o = 0; Res *r = va_look(dev, va, &o); atomic_thread_fence(memory_order_acquire);
+        if (RLX(dev->va_seq) == s) { if (r) *off = o; return r; }
+    }
+    pthread_rwlock_rdlock(&dev->va_mu); Res *r = va_look(dev, va, off); pthread_rwlock_unlock(&dev->va_mu); return r;
 }
 static int heap_kind(const HeapProps *p) { switch (p->type) { case 2: return MEM_UPLOAD; case 3: return MEM_LIVE; case 4: return p->page == 2 ? MEM_UPLOAD : p->page == 3 ? MEM_LIVE : MEM_GPU; case 5: return MEM_UPLOAD; } return MEM_GPU; }
 static u32 max_mips(const ResDesc *d) { u64 m = MAX(d->w, d->dim == 2 ? 1 : d->h); if (d->dim == 4) m = MAX(m, d->layers); u32 n = 1; while (m > 1) { m >>= 1; n++; } return n; }
@@ -652,8 +686,19 @@ static void batch_put(Batch *b, u32 at, const Desc *d) {
         k = b->n++; b->w[k] = b->w[k - 1]; b->w[k].dstSet = b->h->set[dev->set_counter]; b->w[k].dstBinding = 1; b->w[k].pBufferInfo = &b->u[k].b; b->u[k].b = (VkDescriptorBufferInfo){ (VkBuffer)d->counter, d->counter_at * 4ull, 4 };
     }
 }
-static pthread_rwlock_t dheap_mu = PTHREAD_RWLOCK_INITIALIZER; static DHeap *visible[256]; static int visible_n; // heap shader thấy được: tra từ CPU handle ra heap
-static DHeap *heap_of(const Desc *d) { DHeap *h = NULL; pthread_rwlock_rdlock(&dheap_mu); for (int i = 0; i < visible_n && !h; i++) if (d >= visible[i]->at && d < visible[i]->at + visible[i]->d.n) h = visible[i]; pthread_rwlock_unlock(&dheap_mu); return h; }
+static pthread_rwlock_t dheap_mu = PTHREAD_RWLOCK_INITIALIZER; static DHeap *visible[256]; static int visible_n; static _Atomic u32 dheap_seq; static struct { _Atomic u64 lo, hi; _Atomic(DHeap *) h; } span[256]; static _Atomic int span_n; // heap shader thấy được: tra từ CPU handle ra heap
+static void spans(void) { // gọi khi đang giữ dheap_mu để ghi: chép visible sang bảng đọc không khoá
+    atomic_store_explicit(&dheap_seq, dheap_seq + 1, memory_order_relaxed); atomic_thread_fence(memory_order_release);
+    for (int i = 0; i < visible_n; i++) { atomic_store_explicit(&span[i].lo, (u64)visible[i]->at, memory_order_relaxed); atomic_store_explicit(&span[i].hi, (u64)(visible[i]->at + visible[i]->d.n), memory_order_relaxed); atomic_store_explicit(&span[i].h, visible[i], memory_order_relaxed); }
+    atomic_store_explicit(&span_n, visible_n, memory_order_relaxed); atomic_fetch_add_explicit(&dheap_seq, 1, memory_order_release);
+}
+static DHeap *heap_of(const Desc *d) {
+    for (int k = opt_on(OPT_GPU_LOOK) ? 64 : 0; k > 0; k--) {
+        u32 s = RLX(dheap_seq); atomic_thread_fence(memory_order_acquire); if (s & 1) continue;
+        DHeap *h = NULL; int n = RLX(span_n); for (int i = 0; i < n && !h; i++) if ((u64)d >= RLX(span[i].lo) && (u64)d < RLX(span[i].hi)) h = RLX(span[i].h);
+        atomic_thread_fence(memory_order_acquire); if (RLX(dheap_seq) == s) return h;
+    }
+    DHeap *h = NULL; pthread_rwlock_rdlock(&dheap_mu); for (int i = 0; i < visible_n && !h; i++) if (d >= visible[i]->at && d < visible[i]->at + visible[i]->d.n) h = visible[i]; pthread_rwlock_unlock(&dheap_mu); return h; }
 static _Thread_local u32 desc_same; // số ô trùng, dồn lại rồi mới báo
 static void desc_dup(u32 n) { desc_same += n; if (desc_same >= 256) { opt_count(OPT_GPU_DEDUP, desc_same); desc_same = 0; } }
 static void desc_put(u64 handle, const Desc *d) { Desc *at = (Desc *)handle; if (!at || (handle & 63)) return; if (d->serial && !memcmp(at, d, sizeof *d) && opt_on(OPT_GPU_DEDUP)) { desc_dup(1); return; } *at = *d; DHeap *h = d->kind < D_RTV ? heap_of(at) : NULL; if (h) { Batch b; b.n = 0; b.h = h; batch_put(&b, (u32)(at - h->at), d); batch_flush(&b); } }
@@ -711,12 +756,12 @@ F(dev_CreateDescriptorHeap) {
             h->lean = buf_make(dev, d->n * 4ull, 2); if (!h->lean || !h->lean->map) { com_put(h); return E_OUTOFMEMORY; } memset(h->lean->map, 0, d->n * 4ull);
             VkDescriptorBufferInfo bi = { h->lean->buf, 0, d->n * 4ull }; VkWriteDescriptorSet w = VKS(VkWriteDescriptorSet, WRITE_DESCRIPTOR_SET), .dstSet = h->set[dev->set_counter], .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi }; v->vkUpdateDescriptorSets(v->h, 1, &w, 0, NULL);
         }
-        pthread_rwlock_wrlock(&dheap_mu); bool room = visible_n < COUNT(visible); if (room) visible[visible_n++] = h; pthread_rwlock_unlock(&dheap_mu); if (!room) { com_put(h); return E_OUTOFMEMORY; }
+        pthread_rwlock_wrlock(&dheap_mu); bool room = visible_n < COUNT(visible); if (room) { visible[visible_n++] = h; spans(); } pthread_rwlock_unlock(&dheap_mu); if (!room) { com_put(h); return E_OUTOFMEMORY; }
     }
     return com_give(h, P(Guid, 2), P(void *, 3));
 }
 static void dheap_kill(DHeap *h) {
-    pthread_rwlock_wrlock(&dheap_mu); for (int i = 0; i < visible_n; i++) if (visible[i] == h) { visible[i] = visible[--visible_n]; break; } pthread_rwlock_unlock(&dheap_mu);
+    pthread_rwlock_wrlock(&dheap_mu); for (int i = 0; i < visible_n; i++) if (visible[i] == h) { visible[i] = visible[--visible_n]; spans(); break; } pthread_rwlock_unlock(&dheap_mu);
     junk_add(h->o.dev, J_POOL_DESC, (u64)h->pool, NULL); free(h->at); com_put(h->lean);
 }
 F(dh_GetDesc) { *P(DHeapDesc, 1) = P(DHeap, 0)->d; return arg(c, 1); }
@@ -1696,8 +1741,8 @@ static u32 list_open(List *l, Alloc *a, Pso *pso) {
     if (!cb_next(l)) return E_OUTOFMEMORY;
     l->open = true; return D3D_OK;
 }
-F(cl_Close) { List *l = L; if (!l->open) return E_FAIL; if (!l->bundle) { cond_end(l); outside(l); if (l->rss) mem_barrier(l, l->rss, 0, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0); l->rss = 0; if (l->dup) opt_count(OPT_GPU_DEDUP, l->dup); l->dup = 0; if (l->o.dev->d->vkEndCommandBuffer(l->cb)) l->bad = true; } l->open = false; return l->bad ? E_INVALIDARG : D3D_OK; }
-F(cl_Reset) { List *l = L; Alloc *a = as(P(void, 1), K_ALLOC); if (!a) return E_INVALIDARG; if (l->open) return E_FAIL; if (a->type != l->type) return E_INVALIDARG; return list_open(l, a, as(P(void, 2), K_PSO)); }
+F(cl_Close) { MARK("ghi xong", 0, 0); List *l = L; if (!l->open) return E_FAIL; if (!l->bundle) { cond_end(l); outside(l); if (l->rss) mem_barrier(l, l->rss, 0, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0); l->rss = 0; if (l->dup) opt_count(OPT_GPU_DEDUP, l->dup); l->dup = 0; if (l->o.dev->d->vkEndCommandBuffer(l->cb)) l->bad = true; } l->open = false; return l->bad ? E_INVALIDARG : D3D_OK; }
+F(cl_Reset) { MARK("bat dau ghi", 0, 0); List *l = L; Alloc *a = as(P(void, 1), K_ALLOC); if (!a) return E_INVALIDARG; if (l->open) return E_FAIL; if (a->type != l->type) return E_INVALIDARG; return list_open(l, a, as(P(void, 2), K_PSO)); }
 F(cl_ClearState) { DIRECT; List *l = L; cond_end(l); outside(l); list_state(l, as(P(void, 1), K_PSO)); return 0; }
 F(cl_GetType) { return P(List, 0)->type; }
 F(alloc_Reset) { Alloc *a = P(Alloc, 0); for (int k = 0; k < a->n; k++) if (hold_end(&a->cb[k])) unit_spare(a->o.dev, a->cb[k].u); a->n = 0; alloc_clear(a, false); return D3D_OK; }
@@ -1809,9 +1854,9 @@ F(q_ExecuteCommandLists) {
         }
         o->cb[o->n++] = l->cb;
     }
-    queue_push(q, o); return 0;
+    MARK("game nop lenh", q->lane, n); queue_push(q, o); return 0;
 }
-static u32 queue_fence(Queue *q, Fence *f, u64 v, int kind) { if (!f) return E_INVALIDARG; QOp *o = calloc(1, sizeof *o); if (!o) return E_OUTOFMEMORY; o->kind = kind; o->f = f; o->v = v; atomic_fetch_add(&f->o.ref, 1ull << 32); queue_push(q, o); return D3D_OK; }
+static u32 queue_fence(Queue *q, Fence *f, u64 v, int kind) { if (!f) return E_INVALIDARG; QOp *o = calloc(1, sizeof *o); if (!o) return E_OUTOFMEMORY; o->kind = kind; o->f = f; o->v = v; MARK(kind == OP_WAIT ? "hang doi cho fence" : "hang doi bao fence", (u64)f >> 4 & 0xffff, v); atomic_fetch_add(&f->o.ref, 1ull << 32); queue_push(q, o); return D3D_OK; }
 F(q_Signal) { return queue_fence(P(Queue, 0), as(P(void, 1), K_FENCE), arg(c, 2), OP_SIGNAL); }
 F(q_Wait) { return queue_fence(P(Queue, 0), as(P(void, 1), K_FENCE), arg(c, 2), OP_WAIT); }
 F(q_GetTimestampFrequency) { if (!P(u64, 1)) return E_INVALIDARG; *P(u64, 1) = (u64)(1e9 / (double)P(Queue, 0)->o.dev->d->props.limits.timestampPeriod + 0.5); return D3D_OK; }
@@ -1828,10 +1873,10 @@ F(dev_CreateCommandQueue) {
     Device *dev = P(Device, 0); const u32 *d = P(u32, 1); if (!d || d[0] > 6 || d[0] == 1) return E_INVALIDARG; Queue *q = com_new(sizeof *q, K_QUEUE, dev); if (!q) return E_OUTOFMEMORY; q->type = d[0]; q->prio = (i32)d[1]; q->flags = d[2]; q->node = d[3] ? d[3] : 1; q->tail = &q->head; q->lane = dev->lane_of[q->type & 3];
     LOCK(dev->mu); q->next = dev->queues; dev->queues = q; UNLOCK(dev->mu); return com_give(q, P(Guid, 2), P(void *, 3));
 }
-F(f_GetCompletedValue) { Fence *f = P(Fence, 0); Device *dev = f->o.dev; LOCK(dev->mu); if (dev->done) settle(dev); u64 v = f->value; UNLOCK(dev->mu); return v; }
+F(f_GetCompletedValue) { Fence *f = P(Fence, 0); Device *dev = f->o.dev; LOCK(dev->mu); if (dev->done) settle(dev); u64 v = f->value; UNLOCK(dev->mu); if (atomic_load_explicit(&mark_end, memory_order_relaxed)) { static __thread u64 was; if (was != ((u64)f ^ v)) { was = (u64)f ^ v; MARK("game hoi fence", (u64)f >> 4 & 0xffff, v); } } return v; }
 static void wait_done(Device *dev, _Atomic int *left) { LOCK(dev->mu); while (atomic_load(left) > 0) { settle(dev); if (atomic_load(left) <= 0) break; pthread_cond_wait(&dev->cv, &dev->mu); } UNLOCK(dev->mu); }
 static u32 fence_watch(Fence *f, u64 v, u64 ev, _Atomic int *done) { // báo event, hoặc giảm bộ đếm, khi fence tới v
-    Device *dev = f->o.dev; LOCK(dev->mu); if (dev->done) settle(dev); bool now = f->value >= v; Waiter *w = now ? NULL : calloc(1, sizeof *w); if (w) { w->v = v; w->ev = ev; w->done = done; w->from = now_ns(); w->next = f->wait; f->wait = w; if (dev->held) pump(dev); } UNLOCK(dev->mu);
+    Device *dev = f->o.dev; LOCK(dev->mu); if (dev->done) settle(dev); bool now = f->value >= v; Waiter *w = now ? NULL : calloc(1, sizeof *w); if (w) { w->v = v; w->ev = ev; w->done = done; w->from = now_ns(); MARK(ev ? "game cho fence bang event" : "game ngu cho fence", (u64)f >> 4 & 0xffff, v); w->next = f->wait; f->wait = w; if (dev->held) pump(dev); } UNLOCK(dev->mu);
     if (now) { if (done) atomic_fetch_sub(done, 1); else if (ev) signal_handle(ev); } return now || w ? D3D_OK : E_OUTOFMEMORY;
 }
 F(f_SetEventOnCompletion) { Fence *f = P(Fence, 0); if (arg(c, 2)) return fence_watch(f, arg(c, 1), arg(c, 2), NULL); _Atomic int left = 1; u32 e = fence_watch(f, arg(c, 1), 0, &left); if (!e) wait_done(f->o.dev, &left); return e; }
@@ -2122,9 +2167,9 @@ static void *pr_backbuffer(void *device, u32 w, u32 h, u32 fmt, u32 usage, u32 i
     Queue *q = as(device, K_QUEUE); if (!q) return NULL; ResDesc d = { .dim = 3, .w = w, .h = h, .layers = 1, .mips = 1, .samples = 1, .fmt = fmt, .flags = 1 | (usage & 0x40 ? 4u : 0) }; HeapProps hp = { .type = 1, .create = 1, .visible = 1 }; Res *r = NULL; return res_new(q->o.dev, &d, &hp, 0, NULL, 0, &r) ? NULL : r;
 }
 static u32 pr_present(void *device, void *backbuffer, Swap *s, int interval, u32 flags UNUSED) {
-    Queue *q = as(device, K_QUEUE); Res *r = as(backbuffer, K_RES); if (!q || !r || !r->img) return DXGI_ERROR_INVALID_CALL; Device *dev = q->o.dev;
+    Queue *q = as(device, K_QUEUE); Res *r = as(backbuffer, K_RES); if (!q || !r || !r->img) return DXGI_ERROR_INVALID_CALL; Device *dev = q->o.dev; MARK("trinh: vao", interval, 0);
     LOCK(dev->mu); pump(dev); while (q->head) pthread_cond_wait(&dev->cv, &dev->mu); Lane *ln = &dev->lane[q->lane]; bool need = r->fresh; for (int k = 0; k < LANES; k++) need |= ln->wait[k] != 0; if (need) submit(dev, ln, NULL, 0); u64 busy = dev->busy_ns; dev->busy_ns = 0; UNLOCK(dev->mu); if (busy) frame_gpu_busy(busy); // việc của hàng đợi phải vào GPU trước khi đưa ảnh ra
-    return swap_present(s, r->img, VK_IMAGE_LAYOUT_GENERAL, r->fmt, (u32)r->d.w, r->d.h, interval);
+    MARK("trinh: hang doi rong", busy / 1000, 0); const u32 e = swap_present(s, r->img, VK_IMAGE_LAYOUT_GENERAL, r->fmt, (u32)r->d.w, r->d.h, interval); MARK("trinh: ra", e, 0); return e;
 }
 const DxPresent *d3d12_presenter(void *unknown) { static const DxPresent p = { pr_backbuffer, pr_present, NULL }; return as(unknown, K_QUEUE) ? &p : NULL; }
 

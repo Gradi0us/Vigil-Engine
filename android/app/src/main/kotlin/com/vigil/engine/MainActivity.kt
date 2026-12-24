@@ -118,10 +118,7 @@ class MainActivity : Activity() {
     private fun play(exe: File, args: List<String>) {
         if (busy) { toast("Đang chạy phép thử, chờ xong đã"); return }
         if (!exe.canRead()) { toast("Không đọc được ${exe.path}. Cấp lại quyền truy cập mọi tệp"); return }
-        val p = Store.prefs(this)
-        Store.envFile(this).writeText(Store.env(this).entries.joinToString("\n") { "${it.key}=${it.value.replace("\n", "")}" })
-        startActivity(Intent(this, PlayActivity::class.java).putExtra(PlayActivity.EXE, exe.path).putExtra(PlayActivity.ARGS, args.toTypedArray()).putExtra(PlayActivity.SCREEN, Store.env(this)["VIGIL_SCREEN"])
-            .putExtra(PlayActivity.PAD, p.getInt("pad", 0)).putExtra(PlayActivity.DRAG, p.getBoolean("drag", false)).putExtra(PlayActivity.FPS, true).putExtra(PlayActivity.HINT, p.getBoolean("hint", true)).putExtra(PlayActivity.FLAGS, Store.flags(this).joinToString(" ")))
+        startActivity(Launch.intent(this, exe, args))
     }
     private fun more(dir: File, exe: File) {
         val rows = mutableListOf("Mở kèm tham số", "Chạy như cửa sổ lệnh, xem chữ in ra", "Kiểm hàm Windows còn thiếu")

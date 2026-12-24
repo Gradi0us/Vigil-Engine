@@ -89,6 +89,7 @@ void main_report(void) {
 
 static _Noreturn void run(const char *exe, bool check, bool force_tso) {
     pe_start(exe, check);
+    gate_init();
     use_jit = !opt_interp && jit_init();
     if (force_tso) enable_tso();
     seh_install_signals();
@@ -96,6 +97,7 @@ static _Noreturn void run(const char *exe, bool check, bool force_tso) {
     modules_attach(self, 1);
     u64 peb = *(u64 *)(self->teb + TEB_PEB);
     if (!main_module->entry) die("EXE không có điểm vào");
+    atomic_store(&self->cpu.in_api, 1);                                 // như run_stages() trong nt_thread.c
     process_exit((u32)guest_call(&self->cpu, main_module->entry, 1, &peb));
 }
 static void opt_begin(const char *exe) { // thư mục gốc đã biết

@@ -3523,7 +3523,14 @@ F(GetProcessIoCounters) { memset(P(void, 1), 0, 48); return 1; }
 F(QueryProcessCycleTime) { struct rusage r; getrusage(RUSAGE_SELF, &r); *P(u64, 1) = ((u64)(r.ru_utime.tv_sec + r.ru_stime.tv_sec) * 1000000 + (u64)(r.ru_utime.tv_usec + r.ru_stime.tv_usec)) * 2800; return 1; }
 F(GetProcessGroupAffinity) { u16 *n = P(u16, 1); if (*n < 1) { *n = 1; return fail(c, E_SMALLBUF); } *n = 1; *P(u16, 2) = 0; return 1; }
 F(GetProcessInformation) { return fail(c, E_PARAM); }
-F(GetSystemCpuSetInformation) { if (P(u32, 2)) *P(u32, 2) = 0; return fail(c, E_NOTSUPPORTED); }
+F(GetSystemCpuSetInformation) { // 32 byte mỗi nhân, mã bắt đầu từ 256. Trả lỗi ở đây thì game tưởng máy có một nhân và dồn mọi việc vào một luồng
+    const u32 n = (u32)cpu_count(), need = n * 32; u8 *o = P(u8, 0);
+    if (P(u32, 2)) *P(u32, 2) = need;
+    if (!o || U32(1) < need) return fail(c, E_SMALLBUF);
+    memset(o, 0, need);
+    for (u32 i = 0; i < n; i++, o += 32) { *(u32 *)o = 32; *(u32 *)(o + 8) = 256 + i; o[14] = o[15] = (u8)i; } // khớp GetLogicalProcessorInformation: mỗi nhân một luồng, chung bộ đệm L3 và nút NUMA 0
+    return 1;
+}
 F(GetProcessDefaultCpuSets) { if (P(u32, 3)) *P(u32, 3) = 0; return 1; }
 F(SetProcessDefaultCpuSets) { return 1; }
 static void bare_free(Obj *o) { free(o); }

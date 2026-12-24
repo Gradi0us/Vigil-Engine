@@ -137,11 +137,11 @@ static bool lse, crc, aes, pmull, sha2;
 // dự án trên điện thoại (bộ dịch cũ) cũng cho đọc bằng LDAPR cộng ghi bằng DMB ISHST là nhanh nhất.
 // LDAPR báo lỗi khi địa chỉ vắt qua mốc 16 byte (chip không có LSE2 thì khi lệch hàng): on_bus() vá riêng chỗ đó thành bản dùng rào.
 // Véc tơ 16 byte không có dạng LDAPR trước LRCPC3: đọc thường rồi để DMB ISHLD dồn tới ngay trước lượt đọc ghi kế tiếp mà luồng khác thấy được, hay trước khi
-// ra khỏi khối. Ngăn xếp chỉ khỏi rào khi chắc chắn là của riêng luồng: xem private_at(). VG_TSO_STRICT=1 rào mọi chỗ.
+// ra khỏi khối. Có LRCPC3 (cpu.l3) thì LDAPUR và STLUR nhận thẳng thanh ghi véc tơ: không cần rào nào, mà vẫn đúng thứ tự của x86. Ngăn xếp chỉ khỏi rào khi chắc chắn là của riêng luồng: xem private_at(). VG_TSO_STRICT=1 rào mọi chỗ.
 enum { TSO_DMB, TSO_RCPC, TSO_STLR };
 static bool ret_guess = true, fuse = true, idiom = true;                // công tắc cpu.ve, cpu.gop, cpu.chep
 static bool tidy = true;                                                // VG_TIDY=0: tắt việc xếp lại lệnh, để tìm lỗi
-static int tso_mode, low_off; static bool rcpc2, strict;                // low_off: số âm nhỏ nhất mà LDAPUR nhận
+static int tso_mode, low_off; static bool rcpc2, rcpc3, strict;                // low_off: số âm nhỏ nhất mà LDAPUR nhận
 bool jit_run(Cpu *c, bool call);
 void jit_drop(u64 at, u64 bytes);
 void jit_out(Cpu *c, bool out);
@@ -224,6 +224,9 @@ static struct { u64 v; int reg; } pin[2]; static int npin; static bool k24pin;
 static int loop_last;                                                    // nhánh cuối cùng quay về đầu khối: sau nó thì hết vòng lặp, hằng số đặt sẵn không còn dùng. -1: không có vòng
 extern u32 jit_loop_words;
 static u64 loop_code;                                                   // đầu vòng lặp, sau phần đặt sẵn. 0: không có
+static bool vloose, vrun, vtouch;                                       // cpu.vecto. vrun: từ rào ghi gần nhất tới giờ chỉ có lượt ghi véc tơ. vtouch: lệnh đang dịch vừa đọc ghi véc tơ
+static u32 vrk, vwk; static i64 vrd, vwd;                                // địa chỉ gốc và độ dời của lượt đọc, lượt ghi véc tơ đầu dãy. NOKEY: chưa có
+#define NOKEY 0xffffffffu
 static bool vpend;                                                      // có lượt đọc véc tơ chưa được rào
 static bool own;                                                        // lệnh này đã ghi cờ của chính nó
 static u8 gap;                                                          // lệnh bị gộp kế tiếp để lại số bit trên bằng 0 từ đâu, như gz
@@ -392,14 +395,26 @@ static void st(int lg, int t) {
         return;
     }
     if (tso && !E.stk) w(A_DMB_ISHST);
+    vrun = false;
     mem(0, 0, lg, t, E);
 }
+static u32 ordered_vec(bool load, int lg, int t, int n, int off) { return 0x1d000800u | (lg < 4 ? (u32)lg << 30 : 1u << 23) | (u32)load << 22 | ((u32)off & 0x1ff) << 12 | (u32)n << 5 | (u32)t; } // LDAPUR, STLUR của thanh ghi véc tơ
+static bool vec_acq(void) { return rcpc3 && tso && !E.stk && tso_mode != TSO_DMB && !odd_place(); }
 static void vld(int lg, int t) {
+    vtouch = true;
+    if (vec_acq()) { one_reg(lg, true); mark(); w(ordered_vec(true, lg, t, E.n, E.off)); return; }
     if (tso && !E.stk && lg < 4 && tso_mode != TSO_DMB && !odd_place()) { ldx(1, lg, 0); r2(lg == 3 ? A_FMOV_DX : A_FMOV_SW, t, 0); return; }
     mem(1, 1, lg, t, E);
     if (tso && !E.stk) { if (strict) w(A_DMB_ISHLD); else vpend = true; }
 }
-static void vst(int lg, int t) { if (tso && !E.stk) w(A_DMB_ISHST); mem(1, 0, lg, t, E); }
+static void vst_rail(void) { // rào trước một lượt ghi véc tơ. Lượt ghi thường luôn tự rào trước nó, nên chỉ cần rào ở lượt véc tơ đầu của mỗi dãy
+    if (tso && !E.stk && !(vloose && vrun)) w(A_DMB_ISHST);
+    if (!E.stk) vrun = true;
+    vtouch = true;
+}
+static void vst(int lg, int t) {
+    if (vec_acq()) { one_reg(lg, true); mark(); w(ordered_vec(false, lg, t, E.n, E.off)); vrun = false; vtouch = true; return; } // lượt ghi thường ngay sau vẫn phải tự rào
+    vst_rail(); mem(1, 0, lg, t, E); }
 static void cpu_ld(int lg, int t, size_t o) { mem(0, 1, lg, t, (Ea){ RCPU, -1, 0, (int)o, true }); }
 static void cpu_st(int lg, int t, size_t o) { mem(0, 0, lg, t, (Ea){ RCPU, -1, 0, (int)o, true }); }
 
@@ -2088,7 +2103,12 @@ static void pair_place(void) { // E về dạng mà LDP, STP của NEON nhận
     if (E.m >= 0 || E.off & 15 || E.off < -1024 || E.off > 1008) one_reg(4, false);
 }
 static u32 pair_off(void) { return ((u32)(E.off >> 4) & 0x7f) << 15; }
-static void ymm_load(int lo_, int hi_) { w(A_LDPQ | pair_off() | (u32)hi_ << 10 | (u32)E.n << 5 | (u32)lo_); if (tso && !E.stk) { if (strict) w(A_DMB_ISHLD); else vpend = true; } }
+static void vec_two(bool load, int lo_, int hi_) { // hai nửa của lệnh 32 byte. Nạp nửa cao trước: vấp trang cấm thì thanh ghi đích còn nguyên
+    if (E.off < low_off || E.off + 16 > 255) one_reg(4, false);
+    mark(); if (load) w(ordered_vec(true, 4, hi_, E.n, E.off + 16)); w(ordered_vec(load, 4, lo_, E.n, E.off)); if (!load) w(ordered_vec(false, 4, hi_, E.n, E.off + 16));
+    vrun = false; vtouch = true;
+}
+static void ymm_load(int lo_, int hi_) { if (vec_acq()) { vec_two(true, lo_, hi_); return; } w(A_LDPQ | pair_off() | (u32)hi_ << 10 | (u32)E.n << 5 | (u32)lo_); if (tso && !E.stk) { if (strict) w(A_DMB_ISHLD); else vpend = true; } vtouch = true; }
 static int two_src(const Insn *i, int *shi) { // nguồn thứ hai của lệnh 256 bit: trả về nửa thấp, *shi là nửa cao
     if (i->sk == K_X) { *shi = hi_get(i->s); return VR(i->s); }
     E = ea(i, 4); pair_place();
@@ -2194,7 +2214,7 @@ static bool vex(const Insn *i) {
         if (!y) break;
         if (i->dk == K_X && i->sk == K_X) { if (i->d == i->s) return true; hi_put(i->d, hi_get(i->s)); vmov(d, VR(i->s)); vnew = vz[i->s]; return true; }
         if (i->sk == K_M) { E = ea(i, 4); pair_place(); hs = hi_tmp(); mark(); ymm_load(d, hs); hi_put(i->d, hs); return true; }
-        { int t = hi_get(i->s); E = ea(i, 4); pair_place(); if (tso && !E.stk) w(A_DMB_ISHST); mark(); w(A_STPQ | pair_off() | (u32)t << 10 | (u32)E.n << 5 | (u32)VR(i->s)); }
+        { int t = hi_get(i->s); E = ea(i, 4); pair_place(); if (vec_acq()) { vec_two(false, VR(i->s), t); return true; } vst_rail(); mark(); w(A_STPQ | pair_off() | (u32)t << 10 | (u32)E.n << 5 | (u32)VR(i->s)); }
         return true;
     case O_V_XOR: if (i->sk == K_X && i->s == i->v) { hi_zero(i->d); vzero(d); vnew = 1; return true; } break;
     case O_V_PCMPEQB: case O_V_PCMPEQW: case O_V_PCMPEQD: if (y && i->sk == K_X && i->s == i->v) { r3(venc[op], d, 0, 0); hi_put(i->d, d); return true; } break;
@@ -2867,7 +2887,7 @@ static void emit(u64 rip, u64 pc, bool cut, bool again) { // again: bản chậm
         cold[ncold++] = (Cold){ .site = fwd(cbz(4, true, TB)), .rip = rip, .what = C_POLL };
     }
 body:
-    nat = N_NONE; canon = true; vpend = false; skip = 0; gap = 0; gnew = vnew = 0; src1 = -1; hc_forget();
+    nat = N_NONE; canon = true; vpend = vrun = false; vrk = vwk = NOKEY; skip = 0; gap = 0; gnew = vnew = 0; src1 = -1; hc_forget();
     memset(gz, 0, sizeof gz); memset(vz, 0, sizeof vz);
     for (cur = 0; cur < n_in; cur++) {
         const Insn *i = &in[cur];
@@ -2875,7 +2895,15 @@ body:
         slot[nslot++] = (Slot){ (u16)(ep - start), (u8)(canon ? N_NONE : nat), i->len, (i32)(at[cur] - rip) };
         if (skip) { skip--; if (i->op == O_MOVZX) gnew = 8; if (gap) gnew = gap; gap = 0; track(i); continue; }
         LO = lo[cur]; TH = LO & ~flag_def(i); NEXT = at[cur] + i->len; own = false; UP = ulo[cur]; UQ = uhi[cur]; UR = used[cur];
-        if (vpend && in_order(i)) settle();
+        const bool ord = in_order(i); bool copy = vloose && ord && op_is_vec(i->op) && (i->dk == K_X || i->sk == K_X) && (i->dk == K_M || i->sk == K_M);
+        if (vloose && (!op_is_vec(i->op) || i->dk == K_R)) vrk = vwk = NOKEY; // lệnh thường xen giữa có thể đổi địa chỉ gốc hay thử một cờ vừa đọc: hết dãy
+        if (copy) { // chỉ bỏ rào trong một dãy chép: cùng địa chỉ gốc, cách lượt đầu dưới 128 byte. Hai nơi khác nhau có thể là dữ liệu và cờ báo (tso_thu: CoRR véc tơ)
+            const u32 key = i->base | (u32)i->index << 8 | (u32)i->scale << 16 | (u32)i->seg << 24; const i64 d = (i64)i->disp;
+            if (i->sk == K_M) { copy = vrk == key && d - vrd < 128 && vrd - d < 128; if (!copy) { vrk = key; vrd = d; } }
+            else { copy = vrk != NOKEY; if (vwk != key || d - vwd >= 128 || vwd - d >= 128) { vrun = false; vwk = key; vwd = d; } }
+        }
+        if (vpend && ord && !copy) settle();
+        vtouch = false;
         if (xfast && (i->dk == K_M || i->sk == K_M || ends(i) || i->op == O_JCC || i->op == O_DIV || i->op == O_IDIV)) x_flush(); // lệnh có thể vấp lỗi hay rời khối
         bool moved = src1 >= 0;
         if (moved && i->dk == K_X) asrc = VR(src1);
@@ -2889,6 +2917,7 @@ body:
             call_helper(i, leaves(i->op));
         }
         if (moved) src1 = -1;
+        if (ord && !vtouch) vrun = false;                               // đọc ghi thường, gọi hàm, rẽ nhánh: lượt ghi véc tơ sau đó phải rào lại
         track(i);
         if (xfast && xdead) return;
         if (xfast && i->op == O_CALL && cur + 1 < n_in) { to_canon(); branch(A_B, NEXT, false); return; } // hàm được gọi có thể để lại kết quả trên ngăn xếp x87: phần sau là khối khác, tự kiểm lại
@@ -3206,7 +3235,8 @@ static void stubs(void) { // các đoạn dùng chung, không bao giờ bị b�
     w(A_MOVZ | 1u << 5); ordered(false, 0, offsetof(Cpu, in_api));
     mov(8, 0, RCPU); r2(A_BLR, 0, TB);
     cpu_st(3, 0, 0);
-    ordered(false, ZR, offsetof(Cpu, in_api)); ordered(true, 0, offsetof(Cpu, poll)); // tắt in_api rồi mới xem poll, không được đảo
+    if (gate_light) { cpu_st(2, ZR, offsetof(Cpu, in_api)); cpu_ld(2, 0, offsetof(Cpu, poll)); w(A_DMB_ISHLD); w(A_DMB_ISHLD); } // bên muốn dừng đã gọi stop_fence. Hai rào cho đủ bốn lệnh như nhánh kia
+    else { ordered(false, ZR, offsetof(Cpu, in_api)); ordered(true, 0, offsetof(Cpu, poll)); } // tắt in_api rồi mới xem poll, không được đảo
     u32 *stopped = fwd(cbz(4, true, 0));
     load_state();
     pop(TA);
@@ -3215,6 +3245,7 @@ static void stubs(void) { // các đoạn dùng chung, không bao giờ bị b�
     u32 *other = fwd(bcond(NE)); set_at(other, st_miss);
     w(A_RET);
     bind(stopped);                                                      // có bên muốn dừng luồng này: trả về như hàm C rồi ra ngoài
+    w(A_DMB_ISH);
     cpu_ld(3, 1, 8 * RSP); w(A_LDST_POST | 3u << 30 | 1u << 22 | 8u << 12 | 1u << 5);
     cpu_st(3, 1, 8 * RSP); cpu_st(3, 0, offsetof(Cpu, rip));
     w(branch_to(A_B, st_leave));
@@ -3330,8 +3361,9 @@ static void on_bus(int sig, siginfo_t *si, void *uc) {
     mcontext_t *m = &((ucontext_t *)uc)->uc_mcontext;
     u64 o = m->pc - (u64)space - (u64)rx;
     if (o >= STUBS && o < fixes()) {
-        u32 *p = word((u32)o), x = *p, size = x >> 30, plain, store = 0;
+        u32 *p = word((u32)o), x = *p, size = x >> 30, plain, store = 0, vec = 0;
         if ((x & 0x3f200c00) == 0x19000000) plain = A_LDST_S | (x & 0xc0dff3ff), store = !(x >> 22 & 3); // LDAPUR, STLUR
+        else if ((x & 0x3f200c00) == 0x1d000800) plain = 0x3c000000u | (x & 0xc0dff3ff), store = !(x >> 22 & 1), size = x >> 23 & 1 ? 4 : size, vec = 1; // bản véc tơ của LRCPC3
         else if ((x & 0x3ffffc00) == 0x38bfc000) plain = A_LDST_S | size << 30 | 1u << 22 | (x & 1023); // LDAPR
         else if ((x & 0x3ffffc00) == 0x089ffc00) plain = A_LDST_S | size << 30 | (x & 1023), store = 1; // STLR
         else if ((x & 0xfc000000) == A_B) return;                           // lệnh nhảy không vấp lỗi căn hàng: luồng khác vừa vá xong chỗ này, chạy lại là qua
@@ -3352,7 +3384,14 @@ static void on_bus(int sig, siginfo_t *si, void *uc) {
         }
         pthread_mutex_unlock(&mu);
         // Hết chỗ vá: làm hộ lượt đọc ghi này rồi đi tiếp
-        u32 rt = x & 31, rn = x >> 5 & 31; i64 off = (x & 0x3f200c00) == 0x19000000 ? (i64)((i32)(x << 11) >> 23) : 0; u32 opc = plain >> 22 & 3;
+        u32 rt = x & 31, rn = x >> 5 & 31; i64 off = vec || (x & 0x3f200c00) == 0x19000000 ? (i64)((i32)(x << 11) >> 23) : 0; u32 opc = plain >> 22 & 3;
+        if (vec) {
+            struct fpsimd_context *fp = NULL; for (struct _aarch64_ctx *h = (void *)m->__reserved; h->magic; h = (void *)((u8 *)h + h->size)) if (h->magic == FPSIMD_MAGIC) fp = (void *)h;
+            if (!fp) goto other;
+            __asm__ volatile("dmb ish" ::: "memory");
+            if (store) memcpy((void *)(m->regs[rn] + (u64)off), &fp->vregs[rt], 1u << size); else { fp->vregs[rt] = 0; memcpy(&fp->vregs[rt], (void *)(m->regs[rn] + (u64)off), 1u << size); }
+            __asm__ volatile("dmb ish" ::: "memory"); m->pc += 4; return;
+        }
         u8 *a = (u8 *)(m->regs[rn] + (u64)off); u64 v = rt == 31 ? 0 : m->regs[rt];
         __asm__ volatile("dmb ish" ::: "memory");
         if (store) memcpy(a, &v, 1u << size);
@@ -3378,6 +3417,7 @@ static bool left_code(u64 e) { // mọi luồng đều đã xoá sạch dấu v�
 static u64 retire(void) { // gọi sau khi đã gỡ khối: báo cho mọi luồng
     u64 e = atomic_fetch_add(&epoch, 1) + 1;
     for (Jt *j = threads; j; j = j->next) atomic_store(&j->c->poll, 1);
+    stop_fence();                                                       // sau đây in_api mới tin được
     return e;
 }
 static void unhash(Block *b) {
@@ -3458,8 +3498,9 @@ bool jit_init(void) {
         __asm__ volatile(".inst 0xd95f8020" : "=r"(got) : "r"(p) : "memory"); // ldapur x0, [x1, #-8]
         low_off = got == 1 ? -256 : 0;
     }
+    rcpc3 = rcpc2 && getauxval(AT_HWCAP2) >> 46 & 1 && opt_on(OPT_CPU_L3); // HWCAP2_LRCPC3
     tso_mode = !rcpc || (mode && !strcmp(mode, "dmb")) ? TSO_DMB : mode && !strcmp(mode, "stlr") ? TSO_STLR : TSO_RCPC;
-    strict = getenv("VG_TSO_STRICT") != NULL || !opt_on(OPT_CPU_FENCE);
+    strict = getenv("VG_TSO_STRICT") != NULL || !opt_on(OPT_CPU_FENCE); vloose = opt_on(OPT_CPU_VEC) && !strict;
     ret_guess = opt_on(OPT_CPU_RET); fuse = opt_on(OPT_CPU_FUSE); idiom = opt_on(OPT_CPU_IDIOM);
     tidy = fuse && (!getenv("VG_TIDY") || atoi(getenv("VG_TIDY")));
     for (size_t k = 0; k < sizeof vops / sizeof *vops; k++) venc[vops[k].op] = vops[k].enc, vswap[vops[k].op] = vops[k].swap;
@@ -3467,7 +3508,7 @@ bool jit_init(void) {
     if (!waiting || !page_head || pipe2(probe_fd, O_CLOEXEC | O_NONBLOCK)) return false;
     if (!map_space()) return false;
     if (opt_on(OPT_CPU_CACHE)) {
-        u64 o[] = { lse, crc, aes, pmull, sha2, (u64)tso_mode, (u64)low_off, rcpc2, strict, tidy, cpu_avx, wow_on, opt_on(OPT_CPU_FENCE), opt_on(OPT_CPU_RET), opt_on(OPT_CPU_FUSE), opt_on(OPT_CPU_IDIOM), opt_on(OPT_CPU_X87),
+        u64 o[] = { gate_light, vloose, lse, crc, aes, pmull, sha2, (u64)tso_mode, (u64)low_off, rcpc2, rcpc3, strict, tidy, cpu_avx, wow_on, opt_on(OPT_CPU_FENCE), opt_on(OPT_CPU_RET), opt_on(OPT_CPU_FUSE), opt_on(OPT_CPU_IDIOM), opt_on(OPT_CPU_X87),
                     st_exit - (u64)space - (u64)rx, st_look - st_exit, st_help - st_exit, st_helpx - st_exit, st_miss - st_exit, st_full - st_exit, st_native - st_exit, st_return - st_exit, st_strings_end - st_exit };
         cache_start(cache_hash(sizeof(Block) + sizeof(Slot), o, sizeof o)); caching = true; opt_unit(OPT_CPU_CACHE, "lệnh x86");
     }
@@ -3648,6 +3689,19 @@ int jit_sync(Cpu *c, void *ucontext) {
     for (const u32 *q = (const u32 *)m->__reserved; q[0] && q[1]; q += q[1] / 4) // các bản ghi {số hiệu, cỡ}; FPSIMD là fpsr, fpcr, v0..v31
         if (q[0] == 0x46508001) { memcpy(c->x, q + 4 + 16 * 4, sizeof c->x); x87_slow(c); return 1; }
     return -1;
+}
+void jit_try(const char *how);
+void jit_try(const char *how) { // để đo: đổi cách giữ thứ tự ngay lúc đang chạy rồi dịch lại tất cả. "none" là không giữ gì, chỉ để biết trần
+    if (*how == '?') { // miếng mã đang ở trạng thái nào, và luồng nào chưa rời mã cũ
+        pthread_mutex_lock(&mu); fprintf(stderr, "mã dịch: kỷ nguyên %llu, %s chỗ ghi, %u miếng %zu KB:", (unsigned long long)atomic_load(&epoch), ep ? "còn" : "HẾT", nchunk, (size_t)chunk_size >> 10);
+        for (u32 k = 0; k < nchunk; k++) fprintf(stderr, " %d", (int)chunk[k].state);
+        fprintf(stderr, "\n");
+        for (Jt *j = threads; j; j = j->next) if (atomic_load(&j->seen) < atomic_load(&epoch)) fprintf(stderr, "  luồng %u thấy %llu, trong API %u, ở ngoài %d, poll %u, dừng %u, rip %llx\n", ((Thread *)j->c)->id, (unsigned long long)atomic_load(&j->seen), atomic_load(&j->c->in_api), (int)atomic_load(&j->out), atomic_load(&j->c->poll), j->c->stop, (unsigned long long)j->c->rip);
+        pthread_mutex_unlock(&mu); return;
+    }
+    pthread_mutex_lock(&mu); caching = false;
+    if (!strncmp(how, "vecto=", 6)) vloose = how[6] == '1'; else if (!strncmp(how, "l3=", 3)) rcpc3 = how[3] == '1' && getauxval(AT_HWCAP2) >> 46 & 1; else { tso = strcmp(how, "none"); tso_mode = !strcmp(how, "dmb") ? TSO_DMB : !strcmp(how, "stlr") ? TSO_STLR : TSO_RCPC; }
+    pthread_mutex_unlock(&mu); jit_flush();
 }
 void jit_map(FILE *f);
 void jit_map(FILE *f) { // để đo: mỗi khối gồm chỗ thật, số byte, địa chỉ khách, rồi mã

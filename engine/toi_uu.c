@@ -2,6 +2,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 typedef struct { const char *name, *what; u8 def, live; } Info;
 static const Info info[OPT_COUNT] = {
@@ -24,14 +26,15 @@ bool opt_pinned(int id) { return pinned[id] != 0; }
 void opt_info(int id, const char **name, bool *def, bool *live) { if (name) *name = info[id].name; if (def) *def = info[id].def; if (live) *live = info[id].live; }
 
 // Mức "cao": mọi công tắc tăng tốc đang tắt sẵn vì tốn pin hay chưa đo đủ máy. Không cái nào đụng tới hình.
-static const u8 fast[] = { OPT_SYNC_CORE, OPT_SYNC_PARK, OPT_SYNC_BUFFER, OPT_IO_AHEAD, OPT_MEM_FILE, OPT_MEM_COLD };
+static const u8 fast[] = { OPT_SYNC_CORE, OPT_SYNC_PARK, OPT_SYNC_BUFFER, OPT_IO_AHEAD, OPT_MEM_FILE, OPT_MEM_COLD, OPT_CPU_VEC, OPT_CPU_L3 };
+static const u8 slow[] = { OPT_SYNC_PACE }; // mức "cao" tắt: giữ khung cho đều là bắt luồng chính của game ngủ, game nghẽn CPU thì mất hẳn chừng đó thời gian (đo: 16,9 -> 19,5 khung/giây)
 bool opt_fast(int id) { for (size_t k = 0; k < sizeof fast; k++) if (fast[k] == id) return true; return false; }
 bool opt_ready(int id) { return id != OPT_CPU_HOT && id != OPT_CPU_MAP && id != OPT_GPU_THREAD; } // ba cái này mới có tên, chưa có mã
 static void put(int k, bool on, u8 who) { if (pinned[k] <= who) { vg_opt[k] = on; pinned[k] = who; } }
 static void apply(char *s, u8 who) {
     for (char *save, *p = strtok_r(s, ";, \t\r\n", &save); p; p = strtok_r(NULL, ";, \t\r\n", &save)) {
         if (!strcasecmp(p, "tat") || !strcasecmp(p, "bat")) { for (int k = 0; k < OPT_COUNT; k++) put(k, p[0] == 'b' || p[0] == 'B', who); continue; }
-        if (!strcasecmp(p, "cao")) { for (size_t k = 0; k < sizeof fast; k++) put(fast[k], true, who); continue; }
+        if (!strcasecmp(p, "cao")) { for (size_t k = 0; k < sizeof fast; k++) put(fast[k], true, who); for (size_t k = 0; k < sizeof slow; k++) put(slow[k], false, who); continue; }
         char *eq = strchr(p, '='); if (eq) *eq = 0;
         int k = opt_find(p);
         if (k < 0) fprintf(stderr, "vigil: không có công tắc \"%s\"\n", p); else put(k, !eq || atoi(eq + 1) != 0, who);
@@ -45,6 +48,7 @@ __attribute__((constructor)) void opt_init(void) {
     char s[1024]; snprintf(s, sizeof s, "%s", e);
     apply(s, 2);
 }
+void opt_live(char *line) { apply(line, 2); }
 void opt_load(const char *path) {
     FILE *f = fopen(path, "re");
     char s[512];
@@ -64,4 +68,12 @@ void opt_report(FILE *f) {
         cell(f, info[k].name, 15); cell(f, vg_opt[k] ? "bật" : "tắt", 5); cell(f, hits, 14); cell(f, gain, 24);
         fprintf(f, "%s%s\n", info[k].what, pinned[k] == 2 ? " (đặt tay)" : pinned[k] ? " (đặt trong tệp)" : "");
     }
+}
+
+// ---- cửa API không rào (toi_uu.h) ----
+bool gate_light;
+void gate_init(void) { gate_light = opt_on(OPT_CPU_GATE) && !syscall(SYS_membarrier, 16, 0, 0); } // MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED
+void stop_fence(void) { // mọi luồng của tiến trình đều qua một rào chắn đầy đủ trước khi hàm này về
+    atomic_thread_fence(memory_order_seq_cst);
+    if (gate_light && syscall(SYS_membarrier, 8, 0, 0)) { perror("vigil: membarrier"); abort(); } // MEMBARRIER_CMD_PRIVATE_EXPEDITED: đã đăng ký thì không hỏng được
 }

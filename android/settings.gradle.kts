@@ -4,4 +4,4 @@ dependencyResolutionManagement {
     repositories { google(); mavenCentral() }
 }
 rootProject.name = "vigil-engine"
-include(":app")
+include(":app", ":lib")

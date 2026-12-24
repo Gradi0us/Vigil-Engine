@@ -173,7 +173,7 @@ class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputM
     }
     private fun report() {
         val f = File(Store.results(this), "bang-${Store.stamp()}.txt")
-        f.writeBytes(SelfTest.device(this).toByteArray() + (Engine.optReport() ?: ByteArray(0)))
+        f.writeBytes(DeviceReport.device(this).toByteArray() + (Engine.optReport() ?: ByteArray(0)))
         Toast.makeText(this, "Đã ghi ${f.name}", Toast.LENGTH_LONG).show()
     }
 

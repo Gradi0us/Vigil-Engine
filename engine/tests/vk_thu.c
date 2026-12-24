@@ -94,6 +94,9 @@ static void memory(void) {
 }
 // Đường swapchain của driver (VIGIL_VK_WSI=driver) không đi qua gui_present_image: đọc ngược ảnh ngay trước khi driver nhận nó
 static PFN_vkQueuePresentKHR real_present; static u32 seen_px;
+// Android xoay màn hình thì khung nào cũng trả SUBOPTIMAL: engine không được dựng lại swapchain vì thế (hai lần: mở, rồi đổi nhịp ở khung 3)
+static PFN_vkCreateSwapchainKHR real_chain; static int chains;
+static VkResult VKAPI_PTR spy_chain(VkDevice h, const VkSwapchainCreateInfoKHR *c, const VkAllocationCallbacks *a, VkSwapchainKHR *o) { chains++; return real_chain(h, c, a, o); }
 static VkResult VKAPI_PTR spy_present(VkQueue q, const VkPresentInfoKHR *p) { // nơi gọi đang giữ queue_mu
     VkImage im[8]; u32 n = 8; d->vkGetSwapchainImagesKHR(d->h, p->pSwapchains[0], &n, im); d->vkQueueWaitIdle(q);
     VkBufferCreateInfo bi = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 64 * 64 * 4, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT }; VkBuffer b; d->vkCreateBuffer(d->h, &bi, NULL, &b); GpuMem m;
@@ -105,7 +108,7 @@ static VkResult VKAPI_PTR spy_present(VkQueue q, const VkPresentInfoKHR *p) { //
     VkCommandBufferSubmitInfo cs = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cmd }; VkSubmitInfo2 si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .commandBufferInfoCount = 1, .pCommandBufferInfos = &cs }; d->vkQueueSubmit2(q, 1, &si, 0); d->vkQueueWaitIdle(q);
     seen_px = *(u32 *)m.map; shown++;
     d->vkDestroyCommandPool(d->h, pool, NULL); d->vkDestroyBuffer(d->h, b, NULL); gpu_free(d, &m);
-    return real_present(q, p);
+    const VkResult r = real_present(q, p); return r ? r : VK_SUBOPTIMAL_KHR;
 }
 static void show(VkFormat fmt, VkClearColorValue c, u32 want, int tol) {
     VkImageCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = fmt, .extent = { 64, 64, 1 }, .mipLevels = 1, .arrayLayers = 1, .samples = 1, .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT };
@@ -121,7 +124,7 @@ static void show(VkFormat fmt, VkClearColorValue c, u32 want, int tol) {
     d->vkCmdClearColorImage(cmd, im, VK_IMAGE_LAYOUT_GENERAL, &c, 1, &mb.subresourceRange); d->vkEndCommandBuffer(cmd);
     VkCommandBufferSubmitInfo cs = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cmd }; VkSubmitInfo2 si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .commandBufferInfoCount = 1, .pCommandBufferInfos = &cs };
     pthread_mutex_lock(&d->queue_mu); d->vkQueueSubmit2(d->queue, 1, &si, 0); pthread_mutex_unlock(&d->queue_mu);
-    Swap *s = swap_new(d, 1); const int from = shown; double t0 = ms(); u32 r = 0;
+    Swap *s = swap_new(d, 1); const int from = shown, had = chains; double t0 = ms(); u32 r = 0;
     for (int i = 0; i < 13; i++) r |= swap_present(s, im, VK_IMAGE_LAYOUT_GENERAL, fmt, 64, 64, i >= 3 ? 1 : 0);
     swap_wait_latency(s, 0);
     const double took = ms() - t0;
@@ -134,6 +137,7 @@ static void show(VkFormat fmt, VkClearColorValue c, u32 want, int tol) {
     }
     else { // dạng ảnh của surface có thể là RGBA hay BGRA
         CHECK(shown - from == 13, "driver nhận %d khung", shown - from);
+        CHECK(chains - had <= 2, "13 khung SUBOPTIMAL mà dựng swapchain %d lần", chains - had);
         const u32 other = (want & 0xff00) | (want & 0xff) << 16 | want >> 16; int off[2] = { 0, 0 };
         for (int k = 0; k < 24; k += 8) { const int v = (int)(seen_px >> k & 255), a = abs(v - (int)(want >> k & 255)), b = abs(v - (int)(other >> k & 255)); if (a > off[0]) off[0] = a; if (b > off[1]) off[1] = b; }
         CHECK(off[0] <= tol || off[1] <= tol, "dạng %d qua swapchain của driver: màu %08x, đáng lẽ %08x", fmt, seen_px, want);
@@ -165,7 +169,7 @@ int main(void) {
     printf("%s, Vulkan %u.%u, %d MB, họ hàng đợi %u; xfb %d clip %d border %d divisor %d robust2 %d null %d mutable %d cond %d dyn3 %d budget %d bc %d; %d/%d kiểu bộ nhớ/vùng\n", d->name, d->api >> 22, d->api >> 12 & 1023, d->gpu_memory_mb, d->family,
         d->xfb, d->depth_clip, d->custom_border, d->vertex_divisor, d->robust2, d->null_descriptor, d->mutable_desc, d->conditional, d->ext_dyn3, d->mem_budget, d->bc, d->mem.memoryTypeCount, d->mem.memoryHeapCount);
     formats(); memory(); cache();
-    if (getenv("VIGIL_VK_WSI")) { real_present = d->vkQueuePresentKHR; d->vkQueuePresentKHR = spy_present; }
+    if (getenv("VIGIL_VK_WSI")) { real_present = d->vkQueuePresentKHR; d->vkQueuePresentKHR = spy_present; real_chain = d->vkCreateSwapchainKHR; d->vkCreateSwapchainKHR = spy_chain; }
     const VkClearColorValue c = { .float32 = { 1, .5f, 0, 1 } };
     show(VK_FORMAT_B8G8R8A8_UNORM, c, 0xff8000, 1); show(VK_FORMAT_R8G8B8A8_UNORM, c, 0xff8000, 1); show(VK_FORMAT_R8G8B8A8_SRGB, c, 0xffbc00, 1); show(VK_FORMAT_A2B10G10R10_UNORM_PACK32, c, 0xff8000, 1);
     show(VK_FORMAT_R16G16B16A16_SFLOAT, c, 0xffbc00, 1); show(VK_FORMAT_R5G6B5_UNORM_PACK16, c, 0xff8000, 8);

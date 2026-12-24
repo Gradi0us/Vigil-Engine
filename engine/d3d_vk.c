@@ -783,7 +783,7 @@ struct Swap {
     u64 head, tail; bool threaded, quit, gone; VkResult lost; // head: khung sẽ nộp kế tiếp, tail: khung cũ nhất chưa hiện
     u32 *px; size_t px_n; u64 due; void (*told)(void *); void *who;
     // đường swapchain của driver
-    void *window; bool native; VkSurfaceKHR surface; VkSwapchainKHR chain; VkImage img[IMAGES]; VkSemaphore done[IMAGES]; u32 img_n, cw, ch; VkFormat cfmt; int cinterval; bool clinear, stale; VkImage mid; GpuMem midmem; // clinear: ảnh nguồn đọc ra ánh sáng tuyến tính, nên đích phải là dạng sRGB. mid: ảnh sRGB trung gian khi surface không có dạng đó
+    void *window; bool native; VkSurfaceKHR surface; VkSwapchainKHR chain; VkImage img[IMAGES]; VkSemaphore done[IMAGES]; u32 img_n, cw, ch; VkFormat cfmt; int cinterval; bool clinear, stale; VkSurfaceTransformFlagBitsKHR cturn; VkImage mid; GpuMem midmem; // clinear: ảnh nguồn đọc ra ánh sáng tuyến tính, nên đích phải là dạng sRGB. mid: ảnh sRGB trung gian khi surface không có dạng đó
 };
 
 static u8 *half_srgb; // số thực 16 bit tuyến tính -> 8 bit sRGB
@@ -953,6 +953,12 @@ static VkResult mid_make(Swap *s, u32 w, u32 h, VkFormat f) {
     VkBindImageMemoryInfo b = { .sType = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO, .image = s->mid, .memory = s->midmem.mem, .memoryOffset = s->midmem.off };
     return d->vkBindImageMemory2(d->h, 1, &b);
 }
+// VK_SUBOPTIMAL_KHR: ảnh vẫn lên màn hình đúng, chỉ chưa phải cách nhanh nhất. Android trả nó ở MỌI khung khi máy đang xoay ngang mà ta để hệ thống xoay hộ.
+// Làm lại swapchain phải chờ GPU rảnh hẳn, nên chỉ làm khi surface khác lúc dựng
+static bool chain_moved(Swap *s) {
+    VkSurfaceCapabilitiesKHR c; if (IFN(vkGetPhysicalDeviceSurfaceCapabilitiesKHR)(s->d->phys, s->surface, &c)) return true;
+    return c.currentTransform != s->cturn || (c.currentExtent.width != ~0u && (c.currentExtent.width != s->cw || c.currentExtent.height != s->ch));
+}
 static VkResult chain_make(Swap *s, u32 w, u32 h, int interval, bool linear) {
     Dev *d = s->d; VkSurfaceCapabilitiesKHR c; VkSurfaceFormatKHR f[64]; VkPresentModeKHR m[16]; u32 fn = 64, mn = 16; VkResult r;
     chain_drop(s, false);
@@ -976,21 +982,24 @@ static VkResult chain_make(Swap *s, u32 w, u32 h, int interval, bool linear) {
     for (u32 k = 0; k < s->img_n; k++) if ((r = d->vkCreateSemaphore(d->h, &g, NULL, &s->done[k]))) return r;
     const VkFormat gamma = pick.format == VK_FORMAT_R8G8B8A8_UNORM ? VK_FORMAT_R8G8B8A8_SRGB : pick.format == VK_FORMAT_B8G8R8A8_UNORM ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_UNDEFINED;
     if (linear && gamma && (r = mid_make(s, w, h, gamma))) return r;
-    s->cw = w; s->ch = h; s->cfmt = pick.format; s->cinterval = interval > 0; s->clinear = linear; s->stale = false;
+    s->cw = w; s->ch = h; s->cturn = c.currentTransform; s->cfmt = pick.format; s->cinterval = interval > 0; s->clinear = linear; s->stale = false;
     return 0;
 }
+extern _Atomic u32 mark_end __attribute__((weak)); void mark_put(const char *what, u64 a, u64 b) __attribute__((weak)); // dòng thời gian của nt_d3d12.c
+#define MARK(what, a, b) do { if (&mark_end && __builtin_expect(atomic_load_explicit(&mark_end, memory_order_relaxed) != 0, 0)) mark_put(what, (u64)(a), (u64)(b)); } while (0)
 static VkResult present_driver(Swap *s, VkImage src, VkImageLayout layout, VkFormat fmt, u32 w, u32 h, int interval, u32 ww, u32 wh) {
     Dev *d = s->d; Frame *f = &s->f[s->head % FRAMES]; VkResult r = 0; u32 at = 0;
     const bool linear = fmt == VK_FORMAT_R8G8B8A8_SRGB || fmt == VK_FORMAT_B8G8R8A8_SRGB || fmt == VK_FORMAT_R16G16B16A16_SFLOAT; // GPU tự đổi gamma khi chép giữa hai dạng, miễn đích cũng là sRGB
     const u64 deep = (u64)depth_of(DEPTH); Frame *o = s->head >= deep ? &s->f[(s->head - deep) % FRAMES] : NULL; const u64 t0 = now_ns();
     if (o && o != f && o->busy && (r = d->vkWaitForFences(d->h, 1, &o->fence, 1, ~0ull))) return r;
     if (f->busy) { if ((r = d->vkWaitForFences(d->h, 1, &f->fence, 1, ~0ull))) return r; d->vkResetFences(d->h, 1, &f->fence); f->busy = false; }
-    frame_wait_gpu(now_ns() - t0);
+    frame_wait_gpu(now_ns() - t0); MARK("trinh: het cho khung cu", deep, 0);
     if (!f->got) { VkSemaphoreCreateInfo g = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO }; if ((r = d->vkCreateSemaphore(d->h, &g, NULL, &f->got))) return r; }
     for (int turn_ = 0;; turn_++) {
         if ((!s->chain || s->stale || s->cinterval != (interval > 0) || s->clinear != linear) && (r = chain_make(s, ww, wh, interval, linear))) { chain_drop(s, false); return r == VK_NOT_READY ? 0 : r; } // làm dở thì bỏ hết, lần sau làm lại
         r = d->vkAcquireNextImageKHR(d->h, s->chain, ~0ull, f->got, VK_NULL_HANDLE, &at);
-        if (r == VK_SUBOPTIMAL_KHR) { s->stale = true; r = 0; }
+        MARK("trinh: co anh man hinh", at, s->img_n);
+        if (r == VK_SUBOPTIMAL_KHR) r = 0; // vkQueuePresentKHR cũng sẽ báo; xét một lần ở đó
         if (r != VK_ERROR_OUT_OF_DATE_KHR || turn_) break;
         s->stale = true;
     }
@@ -1013,8 +1022,9 @@ static VkResult present_driver(Swap *s, VkImage src, VkImageLayout layout, VkFor
     if ((r = d->vkEndCommandBuffer(f->cmd)) || (r = submit(d, f->cmd, f->got, s->done[at], f->fence))) return r;
     f->busy = true; s->head++; s->tail = s->head;
     VkPresentInfoKHR p = { .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1, .pWaitSemaphores = &s->done[at], .swapchainCount = 1, .pSwapchains = &s->chain, .pImageIndices = &at };
-    pace(interval); pthread_mutex_lock(&d->queue_mu); r = d->vkQueuePresentKHR(d->queue, &p); pthread_mutex_unlock(&d->queue_mu);
-    if (r == VK_SUBOPTIMAL_KHR || r == VK_ERROR_OUT_OF_DATE_KHR) { s->stale = true; r = 0; }
+    MARK("trinh: da nop lenh chep", 0, 0); pace(interval); MARK("trinh: het gian nhip", interval, 0); pthread_mutex_lock(&d->queue_mu); r = d->vkQueuePresentKHR(d->queue, &p); pthread_mutex_unlock(&d->queue_mu);
+    if (r == VK_ERROR_OUT_OF_DATE_KHR || (r == VK_SUBOPTIMAL_KHR && chain_moved(s))) s->stale = true;
+    if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) r = 0;
     if (!r && s->told) s->told(s->who); // vkAcquireNextImageKHR đã giữ nhịp
     return r;
 }

@@ -105,6 +105,12 @@ static bool clamp_min(u32 v) { SchedAttr a = { .size = sizeof a, .flags = KEEP_A
 typedef struct { cpu_set_t old; u8 way; } CoreHold;             // way 1: uclamp, 2: xếp nhân
 static __thread CoreHold *hold; static __thread bool core_tried; // cpu_set_t 128 byte, nên cấp động
 static _Atomic u32 core_threads;
+// Luồng con thừa hưởng danh sách nhân của luồng sinh ra nó: không trả lại thì cả đàn luồng phụ bị nhốt chung với luồng nặng vào vài nhân lớn
+void core_child(void) {
+    if (!atomic_load(&core_threads)) return;
+    cpu_set_t all; CPU_ZERO(&all); for (long i = 0, n = sysconf(_SC_NPROCESSORS_CONF); i < n && i < CPU_SETSIZE; i++) CPU_SET((size_t)i, &all);
+    sched_setaffinity(0, sizeof all, &all); // nhân nào hệ thống không cho dùng thì cpuset tự bỏ ra
+}
 // Báo cho bộ xếp lịch rằng luồng này nặng (uclamp) là cách nhẹ tay nhất; máy không cho thì buộc hẳn vào cụm nhân lớn.
 static void core_follow(void) {
     const bool want = opt_on(OPT_SYNC_CORE);

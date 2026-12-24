@@ -109,7 +109,7 @@ static void do_canh(u64 mb, int rounds) {
 static int do_cao(void) { // mức "cao" chỉ bật nhóm của nó, và công tắc viết sau vẫn thắng
     char p[] = "/tmp/vgcaoXXXXXX"; int fd = mkstemp(p), bad = 0; if (fd < 0) return 1;
     const char *t = "cao;nhip.dem=0\n"; bad += write(fd, t, strlen(t)) < 0; close(fd); opt_load(p); unlink(p);
-    for (int k = 0; k < OPT_COUNT; k++) { const char *n; bool def; opt_info(k, &n, &def, NULL); const bool want = k == OPT_SYNC_BUFFER ? false : opt_fast(k) || def; if (opt_on(k) != want) { bad++; printf("SAI %s\n", n); } if (opt_fast(k) && !opt_ready(k)) { bad++; printf("SAI %s chưa có mã\n", n); } }
+    for (int k = 0; k < OPT_COUNT; k++) { const char *n; bool def; opt_info(k, &n, &def, NULL); const bool want = k == OPT_SYNC_BUFFER || k == OPT_SYNC_PACE ? false : opt_fast(k) || def; if (opt_on(k) != want) { bad++; printf("SAI %s\n", n); } if (opt_fast(k) && !opt_ready(k)) { bad++; printf("SAI %s chưa có mã\n", n); } }
     if (opt_on(OPT_GPU_ASTC)) { bad++; printf("SAI gpu.astc đổi hình, không được nằm trong mức cao\n"); }
     printf("mức cao: %d sai\n", bad); return bad;
 }

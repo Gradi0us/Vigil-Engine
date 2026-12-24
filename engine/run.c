@@ -1,5 +1,6 @@
 // Vòng chạy, gọi qua lại giữa mã Windows và mã C, và trạng thái luồng.
 #include "nt.h"
+#include "toi_uu.h"
 #include <signal.h>
 #include <stdarg.h>
 #include <sys/mman.h>
@@ -56,6 +57,14 @@ static bool traced(u32 k) {
     }
     return seen[k] == 1;
 }
+static inline bool api_leave(Cpu *c) { // true: có bên muốn dừng luồng này
+    if (!gate_light) { atomic_store(&c->in_api, 0); return atomic_load(&c->poll); }
+    atomic_store_explicit(&c->in_api, 0, memory_order_relaxed);
+    atomic_signal_fence(memory_order_seq_cst);
+    bool stop = atomic_load_explicit(&c->poll, memory_order_relaxed);
+    atomic_thread_fence(stop ? memory_order_seq_cst : memory_order_acquire); // dừng: bên kia phải thấy in_api tắt trước khi thấy thanh ghi đổi
+    return stop;
+}
 void native_call(Cpu *c, u32 k);
 void native_call(Cpu *c, u32 k) {
     if (k == STUB_RETURN) { c->stop = 1; return; }
@@ -74,8 +83,7 @@ void native_call(Cpu *c, u32 k) {
     c->rip = *(u64 *)c->r[RSP];
     c->r[RSP] += 8;
     // Một bên bật poll rồi xem in_api, bên này tắt in_api rồi xem poll: ít nhất một bên thấy bên kia.
-    atomic_store(&c->in_api, 0);
-    if (atomic_load(&c->poll)) c->stop |= 2;
+    if (api_leave(c)) c->stop |= 2;
 }
 
 // Cho jit.c gọi thẳng hàm C của một cửa API. NULL: phải đi qua native_call ở trên
@@ -141,9 +149,9 @@ void run_loop(Cpu *c) {
     c->stop = 0;
 }
 void run_first(Cpu *c) { // vào một hàm khách: thường thì nó chạy trọn trong lượt này
-    atomic_store(&c->in_api, 0);
+    bool halt = api_leave(c);
     c->stop = 0;
-    if (__builtin_expect(use_jit && !atomic_load(&c->poll), 1)) jit_run(c, true);
+    if (__builtin_expect(use_jit && !halt, 1)) jit_run(c, true);
     if (__builtin_expect(c->stop & 1, 1)) c->stop = 0; else run_loop(c);
 }
 

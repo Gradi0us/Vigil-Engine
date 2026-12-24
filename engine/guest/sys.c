@@ -20,6 +20,12 @@ static void check(int ok, const char *name, int line) {
 
 static void memory(void) {
     MEMORY_BASIC_INFORMATION i; DWORD old; SYSTEM_INFO s; GetSystemInfo(&s);
+    { // cách hỏi số nhân của game mới: phải khớp với GetSystemInfo
+        BYTE cs[64 * 32]; ULONG need = 0; BOOL (WINAPI *get)(void *, ULONG, ULONG *, HANDLE, ULONG) = (void *)GetProcAddress(GetModuleHandleA("kernel32"), "GetSystemCpuSetInformation");
+        BOOL r = get(NULL, 0, &need, GetCurrentProcess(), 0); DWORD e = GetLastError(); T("GetSystemCpuSetInformation: hỏi cỡ", !r && e == ERROR_INSUFFICIENT_BUFFER && need == s.dwNumberOfProcessors * 32);
+        T("GetSystemCpuSetInformation: đủ nhân", get(cs, sizeof cs, &need, GetCurrentProcess(), 0)); DWORD cores = 0; for (ULONG at = 0; at < need; at += *(DWORD *)(cs + at)) cores += *(DWORD *)(cs + at) == 32 && !*(DWORD *)(cs + at + 4) && cs[at + 14] == cores && cs[at + 15] == cores;
+        T("GetSystemCpuSetInformation: mỗi nhân một dòng", cores == s.dwNumberOfProcessors);
+    }
     T("GetSystemInfo", s.dwPageSize == 4096 && s.dwAllocationGranularity == 65536 && s.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_AMD64 && s.dwNumberOfProcessors >= 1);
     char *p = VirtualAlloc(NULL, 0x30000, MEM_RESERVE, PAGE_READWRITE); T("giữ chỗ, thẳng hàng 64 KB", p && !((ULONG_PTR)p & 0xffff));
     T("VirtualQuery vùng giữ chỗ", VirtualQuery(p + 0x1234, &i, sizeof i) == 48 && i.State == MEM_RESERVE && i.BaseAddress == p + 0x1000 && i.AllocationBase == p && i.RegionSize == 0x2f000 && i.Type == MEM_PRIVATE);

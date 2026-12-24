@@ -57,12 +57,15 @@ static i64 now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
 i64 deadline_ms(u32 ms) { return ms == ~0u ? -1 : ms ? now_ns() + ms * 1000000ll : 0; } // -1: vô hạn, 0: không chờ
 
 // Ngủ khi *a còn bằng val. false: đã quá mốc deadline
+extern _Atomic u32 mark_end __attribute__((weak)); void mark_put(const char *what, u64 a, u64 b) __attribute__((weak)); // dòng thời gian của nt_d3d12.c
+#define MARKING (&mark_end && __builtin_expect(atomic_load_explicit(&mark_end, memory_order_relaxed) != 0, 0))
 static bool futex_wait(void *a, u32 val, i64 deadline) {
-    struct timespec t = { deadline / 1000000000, deadline % 1000000000 };
+    struct timespec t = { deadline / 1000000000, deadline % 1000000000 }; const i64 from = MARKING ? now_ns() : 0;
     long r = syscall(SYS_futex, a, FUTEX_WAIT_BITSET | FUTEX_PRIVATE_FLAG, val, deadline < 0 ? NULL : &t, NULL, FUTEX_BITSET_MATCH_ANY);
+    if (from && MARKING) { const u64 us = (u64)(now_ns() - from) / 1000; if (us > 200) mark_put("ngu xong", (u64)a, us); }
     return r == 0 || errno != ETIMEDOUT;
 }
-static long futex_wake(void *a, int n) { return syscall(SYS_futex, a, FUTEX_WAKE_PRIVATE, n, NULL, NULL, 0); }
+static long futex_wake(void *a, int n) { if (MARKING) mark_put("danh thuc", (u64)a, (u64)n); return syscall(SYS_futex, a, FUTEX_WAKE_PRIVATE, n, NULL, NULL, 0); }
 
 typedef struct { _Atomic u32 v; } Lock; // 0 trống, 1 đang giữ, 2 đang giữ và có người ngủ chờ
 static void lock(Lock *l) {
@@ -749,10 +752,11 @@ void thread_priority_class(u32 cls) { // SetPriorityClass (nt_core.c) gọi
 // Ba chặng: chạy, dọn FLS, báo DllMain. ExitThread gọi ở chặng nào cũng nhảy về đây rồi sang chặng kế
 static void set_code(ThreadObj *o, u32 v) { lock(&big); if (!o->done && !o->killed) o->code = v; unlock(&big); }
 static void run_stages(ThreadObj *o) {
-    Thread *t = o->t;
+    Thread *t = o->t; core_child();
     sigsetjmp(o->exit_jb, 0);
     o->can_jump = true;
     t->frames = NULL; t->cpu.unwind = NULL; t->cpu.stop = 0;
+    atomic_store(&t->cpu.in_api, 1);                                    // ngoài các lần guest_call thì luồng ở trong C. Để 0 là jit.c tưởng nó còn đứng trong mã dịch và không bao giờ dùng lại được chỗ
     while (o->stage < 3) {
         int s = o->stage++;
         if (s == 0) {
@@ -940,7 +944,7 @@ void thread_poll(Cpu *c) {
 u32 thread_suspend(ThreadObj *o) {
     lock(&o->park);
     u32 v = atomic_fetch_add(&o->suspend, 1);
-    if (o->t) atomic_store(&o->t->cpu.poll, 1);
+    if (o->t && o != cur()) { atomic_store(&o->t->cpu.poll, 1); stop_fence(); } else if (o->t) atomic_store(&o->t->cpu.poll, 1);
     unlock(&o->park);
     return v;
 }

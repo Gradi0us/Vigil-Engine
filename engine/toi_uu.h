@@ -29,6 +29,9 @@
     X(MEM_CMD,     "mem.lenh",     1, 0, "danh sách lệnh Direct3D 12 đã ghi lại thì trả command buffer cũ ngay khi GPU xong, không đợi bộ cấp Reset") \
     X(MEM_JUNK,    "mem.huy",      1, 0, "bộ nhớ GPU đã bỏ thì chỉ đợi làn còn việc chưa nộp, không đợi cả làn đang rảnh") \
     X(MEM_TOGPU,   "mem.tepgpu",   1, 0, "tệp đi thẳng vào bộ nhớ GPU đọc được, không qua bản tạm") \
+    X(CPU_GATE,    "cpu.cua",      1, 0, "ra khỏi hàm API không chờ xả hàng ghi: bên muốn dừng luồng chịu phí bằng membarrier") \
+    X(CPU_L3,      "cpu.l3",       0, 0, "chip có LRCPC3 thì đọc ghi véc tơ bằng LDAPUR, STLUR: vẫn đủ thứ tự x86 mà không tốn lệnh rào") \
+    X(CPU_VEC,     "cpu.vecto",    0, 0, "trong một dãy chép véc tơ cùng địa chỉ gốc chỉ rào một lần; khác nơi, đọc ghi thường, gọi hàm và rẽ nhánh thì vẫn giữ đủ thứ tự") \
     X(CPU_X87,     "cpu.x87",      0, 0, "dịch thẳng phép tính x87 của EXE 32 bit thay vì gọi hàm") \
     X(CPU_MAP,     "cpu.anhxa",    0, 0, "chạy mã đã lưu ngay từ tệp ánh xạ: trang sạch, máy bỏ được mà không tốn swap") \
     X(GPU_ASTC,    "gpu.astc",     0, 0, "GPU không đọc được ảnh BC: mã hoá lại sang ASTC cùng cỡ thay vì mở nén ra gấp 4 tới 8 lần. Giảm nhẹ chất lượng ảnh, chỉ bật khi người dùng chọn") \
@@ -41,6 +44,7 @@
     X(GPU_ASYNC,   "gpu.dungnen",  1, 1, "dựng pipeline trước ở luồng nền ngay khi có shader") \
     X(GPU_PCACHE,  "gpu.cache",    1, 0, "lưu shader và pipeline đã dựng ra đĩa") \
     X(GPU_THREAD,  "gpu.luong",    0, 0, "ghi lệnh vẽ ở luồng riêng, luồng game khỏi chờ driver") \
+    X(GPU_LOOK,    "gpu.tra",      1, 1, "tra địa chỉ GPU và ngăn descriptor không lấy khoá") \
     X(GPU_SPV,     "gpu.shader",   1, 0, "rút gọn shader sau khi dịch: bỏ lệnh thừa, tính sẵn hằng") \
     X(GPU_DEDUP,   "gpu.trung",    1, 1, "bỏ trạng thái và descriptor đặt lại y như cũ") \
     X(SYNC_PACE,   "nhip.deu",     1, 1, "giãn đều lúc đưa khung lên màn hình") \
@@ -61,8 +65,14 @@ static inline bool opt_on(int id) { return atomic_load_explicit(&vg_opt[id], mem
 static inline void opt_count(int id, u64 gain) { atomic_fetch_add_explicit(&vg_opt_hits[id], 1, memory_order_relaxed); if (gain) atomic_fetch_add_explicit(&vg_opt_gain[id], gain, memory_order_relaxed); } // chỗ rất nóng thì tự cộng dồn rồi gọi một lần
 void opt_unit(int id, const char *unit);          // "byte", "lệnh", "lần chép"...
 void opt_init(void);                              // đọc VIGIL_OPT. Gọi lại nhiều lần không sao; tự chạy trước main
+// Ra khỏi hàm API: tắt in_api rồi xem poll, và hai việc này không được đảo. gate_light: luồng ra chỉ đọc ghi thường, còn bên bật poll gọi stop_fence()
+// sau khi bật và trước khi tin in_api (run.c). Không có membarrier thì gate_light tắt, luồng ra tự chờ như trước.
+extern bool gate_light;
+void gate_init(void);                             // trước khi có luồng thứ hai và trước jit_init
+void stop_fence(void);
 int opt_find(const char *name);                   // -1 nếu không có
 void opt_report(FILE *f);
+void opt_live(char *line);                       // đổi công tắc lúc đang chạy (lệnh "opt" của VIGIL_LIVE). Cùng cú pháp với VIGIL_OPT; chuỗi bị cắt vụn
 void opt_load(const char *path);                  // đọc tệp cấu hình; không có tệp thì thôi. Không đụng công tắc đã đặt bằng VIGIL_OPT
 bool opt_pinned(int id);                          // người dùng đã đặt tay: nhạc trưởng không được đổi
 void opt_info(int id, const char **name, bool *def, bool *live);
@@ -78,6 +88,7 @@ void frame_submit(void);                          // một lần nộp lệnh
 int frame_depth(int wanted);                      // số khung được phép bay cùng lúc, theo nhip.dem
 i64 frame_next_time(i64 now, i64 period);         // mốc nên trình khung này, theo nhip.deu. period: chu kỳ màn hình nhân interval của game, 0 là game không muốn chờ. Không bao giờ sớm hơn now; bên gọi tự ngủ
 void frame_gpu_name(const char *name);            // tên GPU, để nhạc trưởng nhớ kết quả riêng cho từng máy
+void core_child(void);                            // luồng mới gọi lúc bắt đầu: bỏ phần nhân thừa hưởng từ luồng đã được nhip.nhan xếp chỗ
 void frame_session(const char *exe);              // main.c gọi khi đã biết EXE và thư mục gốc
 void frame_report(FILE *f);                       // tóm tắt khung; không in gì nếu chương trình không vẽ khung nào
 // ---- luồng quay vòng chờ (nt_thread.c, theo nhip.ngu) ----
