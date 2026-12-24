@@ -7,6 +7,9 @@ import java.io.File
 object Launch {
     @JvmStatic fun fast(c: Context) = Store.fast(c)
     @JvmStatic fun setFast(c: Context, on: Boolean) = Store.setFast(c, on)
+    // gpu.astc: giảm nhẹ chất lượng ảnh nên chỉ người dùng mới được bật
+    @JvmStatic fun small(c: Context) = Store.optChoice(c, "gpu.astc") == true
+    @JvmStatic fun setSmall(c: Context, on: Boolean) = Store.setOpt(c, "gpu.astc", if (on) true else null)
 
     @JvmStatic fun intent(c: Context, exe: File, args: List<String>): Intent {
         val p = Store.prefs(c)
