@@ -6,6 +6,9 @@
 //   epoll theo sườn: thử rồi xếp hàng đều làm khi giữ s->mu, nên sườn đến giữa chừng phải chờ khóa và sẽ thấy lượt vừa xếp.
 #define _GNU_SOURCE
 #include "nt_ext.h"
+#include "nt_them_mang2.h"
+#include "nt_them_mang2_bang.h"
+#include <fnmatch.h>
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
@@ -2057,19 +2060,19 @@ F(DnsNameCompare_W) { char a[1100], b[1100]; w2a(P(u16, 0), -1, a, sizeof a); w2
 F(DnsFlushResolverCache) { return 1; }
 
 // ======== HTTP dùng chung cho winhttp và wininet ========
-// HTTP/1.1 trên socket thường, mỗi yêu cầu một kết nối. https báo lỗi kênh an toàn vì engine chưa chọn thư viện TLS.
+// HTTP/1.1, mỗi yêu cầu một kết nối. https đi qua TLS của nt_them_mang2_tls.c, mặc định từ chối mọi chứng chỉ không kiểm được.
 // Mã lỗi 12002..12157 của hai DLL trùng nhau, trừ lỗi TLS.
 enum { E_TIMEOUT = 12002, E_BAD_URL = 12005, E_BAD_SCHEME = 12006, E_NO_NAME = 12007, E_BAD_OPTION = 12009, E_CANCELLED = 12017, E_WRONG_TYPE = 12018, E_WRONG_STATE = 12019, E_NO_CONNECT = 12029, E_CONN_LOST = 12030, E_NO_HEADER = 12150, E_BAD_REPLY = 12152, E_REDIRECT = 12156, E_SECURE = 12157, E_AUTODETECT = 12180 };
-enum { K_SESSION = 1, K_CONNECT, K_REQUEST };
+enum { K_SESSION = 1, K_CONNECT, K_REQUEST, K_SOCKET };
 enum { B_NONE, B_LENGTH, B_CHUNKED, B_CLOSE };
 typedef struct Cookie { struct Cookie *next; char *domain, *name, *value; } Cookie;
-typedef struct Job { struct Job *next; int kind; u64 buf; u32 n; } Job;
+typedef struct Job { struct Job *next; int kind; u64 buf; u32 n, type; u8 *copy; } Job;
 typedef struct Inet {
     Obj o;
     int kind; bool win, async;               // win: wininet
     struct Inet *up;
     u64 handle, ctx, cb; u32 cb_mask;
-    pthread_mutex_t mu; pthread_cond_t cv; Job *jobs; bool worker;
+    pthread_mutex_t mu; pthread_cond_t cv; Job *jobs[2]; bool worker[2]; // hàng 1 dành cho lượt nhận của WebSocket, để nhận chờ lâu không giữ chân lượt gửi
     u32 connect_ms, send_ms, recv_ms;
     char *agent, *auth; Cookie *cookies;     // phiên
     char *host; u16 port;                    // kết nối
@@ -2078,15 +2081,19 @@ typedef struct Inet {
     _Atomic int fd; _Atomic bool closed;
     char *head; int status, mode; i64 left; bool first_chunk;
     u8 buf[16384]; int at, end; u32 avail;
+    pthread_mutex_t tmu; Tls *tls; u32 ignore, fail, protocols; X509 *peer[10]; int npeer; int tls_ver, tls_suite; // fail: lỗi chứng chỉ của lần bắt tay cuối
+    char *proxy, *bypass; bool upgrade; u64 ws_left; u32 ws_mask, ws_at; u8 ws_op, ws_key[4]; bool ws_fin, ws_masked, ws_text, ws_closed, ws_sent_close; u16 ws_status; u8 ws_reason[124]; u32 ws_reason_n; bool ws_mid; char ws_accept[32];
 } Inet;
 
 static void set_str(char **p, const char *s) { char *n = s ? strdup(s) : NULL; free(*p); *p = n; }
-static void inet_drop(Inet *h) { int fd = atomic_exchange(&h->fd, -1); if (fd >= 0) close(fd); }
+static void inet_drop(Inet *h) { int fd = atomic_exchange(&h->fd, -1); if (fd >= 0) close(fd); if (h->tls) { tls_free(h->tls); h->tls = NULL; } }
 static void inet_destroy(Obj *o) {
     Inet *h = (Inet *)o;
     inet_drop(h);
     for (Cookie *k; (k = h->cookies);) { h->cookies = k->next; free(k->domain); free(k->name); free(k->value); free(k); }
-    for (Job *j; (j = h->jobs);) { h->jobs = j->next; free(j); }
+    for (int q = 0; q < 2; q++) for (Job *j; (j = h->jobs[q]);) { h->jobs[q] = j->next; free(j); }
+    for (int i = 0; i < h->npeer; i++) x509_free(h->peer[i]);
+    free(h->proxy); free(h->bypass); pthread_mutex_destroy(&h->tmu);
     free(h->agent); free(h->auth); free(h->host); free(h->method); free(h->path); free(h->headers); free(h->body); free(h->head);
     pthread_mutex_destroy(&h->mu); pthread_cond_destroy(&h->cv);
     if (h->up) obj_put(&h->up->o);
@@ -2094,9 +2101,9 @@ static void inet_destroy(Obj *o) {
 }
 static Inet *inet_new(int kind, Inet *up, bool win) {
     Inet *h = calloc(1, sizeof *h);
-    obj_init(&h->o, OBJ_OTHER, inet_destroy); pthread_mutex_init(&h->mu, NULL); pthread_cond_init(&h->cv, NULL);
+    obj_init(&h->o, OBJ_OTHER, inet_destroy); pthread_mutex_init(&h->mu, NULL); pthread_mutex_init(&h->tmu, NULL); pthread_cond_init(&h->cv, NULL);
     h->kind = kind; h->win = win; h->fd = -1; h->connect_ms = 60000; h->send_ms = h->recv_ms = 30000;
-    if (up) { obj_ref(&up->o); h->up = up; h->ctx = up->ctx; h->cb = up->cb; h->cb_mask = up->cb_mask; h->async = up->async; h->connect_ms = up->connect_ms; h->send_ms = up->send_ms; h->recv_ms = up->recv_ms; }
+    if (up) { obj_ref(&up->o); h->up = up; h->ctx = up->ctx; h->cb = up->cb; h->cb_mask = up->cb_mask; h->async = up->async; h->connect_ms = up->connect_ms; h->send_ms = up->send_ms; h->recv_ms = up->recv_ms; h->ignore = up->ignore; h->protocols = up->protocols; }
     return h;
 }
 static u64 inet_publish(Inet *h) { u64 v = handle_new(&h->o); if (!v) obj_put(&h->o); else h->handle = v; return v; }
@@ -2107,6 +2114,9 @@ static Inet *inet_get(Cpu *c, u64 v, int kind) {
     return (Inet *)o;
 }
 static Inet *session_of(Inet *h) { while (h->up) h = h->up; return h; }
+static pthread_mutex_t jar_mu = PTHREAD_MUTEX_INITIALIZER; static Cookie *jar; // wininet: cả tiến trình chung một hũ cookie; winhttp: mỗi phiên một hũ
+#define JAR(h, s) (*((h)->win ? &jar : &(s)->cookies))
+#define JAR_MU(h, s) ((h)->win ? &jar_mu : &(s)->mu)
 
 static u32 http_wait(Inet *h, short ev, u32 ms) {
     int fd = atomic_load(&h->fd); struct pollfd p = { fd, ev, 0 };
@@ -2115,7 +2125,7 @@ static u32 http_wait(Inet *h, short ev, u32 ms) {
     while ((r = poll(&p, 1, left_ms(until))) < 0 && errno == EINTR) { }
     return atomic_load(&h->closed) ? E_CANCELLED : !r ? E_TIMEOUT : 0;
 }
-static u32 http_write(Inet *h, const void *p, size_t n) {
+static u32 raw_write(Inet *h, const void *p, size_t n) {
     for (const u8 *b = p; n;) {
         ssize_t r = send(h->fd, b, n, MSG_NOSIGNAL | MSG_DONTWAIT);
         if (r > 0) { b += r; n -= (size_t)r; continue; }
@@ -2125,10 +2135,42 @@ static u32 http_write(Inet *h, const void *p, size_t n) {
     }
     return 0;
 }
+static u32 tls_flush(Inet *h) { // đẩy hàng gửi của TLS ra mạng; khoá giữ thứ tự bản ghi khi hai luồng cùng ghi
+    pthread_mutex_lock(&h->tmu); Bytes *o = tls_out(h->tls); u32 e = o->n > o->at ? raw_write(h, o->p + o->at, o->n - o->at) : 0; bytes_eat(o, o->n - o->at); pthread_mutex_unlock(&h->tmu); return e;
+}
+static u32 http_write(Inet *h, const void *p, size_t n) {
+    if (!h->tls) return raw_write(h, p, n);
+    for (const u8 *b = p; n;) { size_t k = n < 65536 ? n : 65536; pthread_mutex_lock(&h->tmu); bool ok = tls_write(h->tls, b, k); pthread_mutex_unlock(&h->tmu); if (!ok) return E_CONN_LOST; u32 e = tls_flush(h); if (e) return e; b += k; n -= k; }
+    return 0;
+}
+// Một lượt đọc thô nuôi TLS. 0: có thêm byte
+static u32 tls_pull(Inet *h, u32 ms) {
+    u8 b[16384 + 512]; for (;;) {
+        ssize_t r = recv(h->fd, b, sizeof b, MSG_DONTWAIT); if (r == 0) return E_CONN_LOST;
+        if (r > 0) { pthread_mutex_lock(&h->tmu); bool ok = tls_feed(h->tls, b, (size_t)r); pthread_mutex_unlock(&h->tmu); u32 e = tls_flush(h); return ok ? e : E_SECURE; }
+        if (errno == EINTR) continue;
+        if (errno != EAGAIN) return E_CONN_LOST;
+        u32 e = http_wait(h, POLLIN, ms); if (e) return e;
+    }
+}
+static u32 tls_begin(Inet *h) {
+    int v = h->protocols ? (h->protocols & 0x800 ? TLS_12 : 0) | (h->protocols & 0x2000 ? TLS_13 : 0) : TLS_12 | TLS_13; h->fail = 0;
+    if (!v || !(h->tls = tls_new(h->host, v, h->ignore, (const char *const[]){ "http/1.1", NULL }))) return E_SECURE; // chương trình chỉ cho TLS 1.0, 1.1: engine không nói các bản đã bị rút đó
+    tls_start(h->tls); u32 e = tls_flush(h);
+    while (!e && !tls_ready(h->tls)) { e = tls_pull(h, h->recv_ms); if (!e && tls_ended(h->tls)) e = E_SECURE; }
+    h->fail = tls_cert_error(h->tls) & ~h->ignore & ~VE_PARTIAL; int n; X509 **k = tls_chain(h->tls, &n); for (int i = 0; i < h->npeer; i++) x509_free(h->peer[i]); h->npeer = n; for (int i = 0; i < n; i++) h->peer[i] = x509_ref(k[i]);
+    h->tls_ver = tls_version(h->tls); h->tls_suite = tls_suite(h->tls); if (e) log_api("tls %s: %s", h->host, tls_error(h->tls) ? tls_error(h->tls) : "đứt giữa chừng"); return e;
+}
 static u32 http_more(Inet *h) { // nạp thêm vào vùng đệm. end == at sau khi trả 0: đầu kia đã đóng
     if (h->at == h->end) h->at = h->end = 0;
     else if (h->end == sizeof h->buf) { memmove(h->buf, h->buf + h->at, (size_t)(h->end - h->at)); h->end -= h->at; h->at = 0; }
     if (h->end == sizeof h->buf) return E_BAD_REPLY;
+    if (h->tls) for (;;) {
+        pthread_mutex_lock(&h->tmu); Bytes *b = tls_plain(h->tls); size_t n = b->n - b->at, room = sizeof h->buf - (size_t)h->end; if (n > room) n = room; if (n) { memcpy(h->buf + h->end, b->p + b->at, n); bytes_eat(b, n); h->end += (int)n; } bool over = tls_ended(h->tls); pthread_mutex_unlock(&h->tmu);
+        if (n) return 0;
+        if (over) return E_CONN_LOST;
+        u32 e = tls_pull(h, h->recv_ms); if (e) return e;
+    }
     for (;;) {
         ssize_t r = recv(h->fd, h->buf + h->end, sizeof h->buf - (size_t)h->end, MSG_DONTWAIT);
         if (r >= 0) { h->end += (int)r; return r ? 0 : E_CONN_LOST; }
@@ -2183,28 +2225,45 @@ static void keep_cookies(Inet *h, const char *head) {
         if (!eq) continue;
         *eq++ = 0;
         for (char *a; (a = strtok_r(NULL, ";", &save));) { while (*a == ' ') a++; if (!strncasecmp(a, "domain=", 7) && domain_match(h->host, a[7] == '.' ? a + 8 : a + 7)) domain = a[7] == '.' ? a + 8 : a + 7; else if (!strncasecmp(a, "max-age=", 8)) gone = atoi(a + 8) <= 0; }
-        pthread_mutex_lock(&s->mu);
-        for (Cookie **p = &s->cookies; *p;) { Cookie *k = *p; if (strcmp(k->name, pair) || strcasecmp(k->domain, domain)) { p = &k->next; continue; } *p = k->next; free(k->domain); free(k->name); free(k->value); free(k); }
-        if (!gone) { Cookie *k = malloc(sizeof *k); *k = (Cookie){ s->cookies, strdup(domain), strdup(pair), strdup(eq) }; s->cookies = k; }
-        pthread_mutex_unlock(&s->mu);
+        pthread_mutex_lock(JAR_MU(h, s));
+        for (Cookie **p = &JAR(h, s); *p;) { Cookie *k = *p; if (strcmp(k->name, pair) || strcasecmp(k->domain, domain)) { p = &k->next; continue; } *p = k->next; free(k->domain); free(k->name); free(k->value); free(k); }
+        if (!gone) { Cookie *k = malloc(sizeof *k); *k = (Cookie){ JAR(h, s), strdup(domain), strdup(pair), strdup(eq) }; JAR(h, s) = k; }
+        pthread_mutex_unlock(JAR_MU(h, s));
     }
 }
 
-static u32 http_open(Inet *h) { // nối tới máy chủ của yêu cầu
-    Addr a[16]; u32 n, e;
+static bool proxy_for(Inet *h, char *host, size_t cap, u16 *port) { // "tên:cổng", "http=tên:cổng;https=tên:cổng"; danh sách bỏ qua có dấu * và <local>
+    const char *p = h->proxy, *skip = h->bypass; for (Inet *u = h->up; !p && u; u = u->up) p = u->proxy, skip = u->bypass;
+    if (!p || !*p) return false;
+    char t[512], *save, one[300] = ""; snprintf(t, sizeof t, "%s", skip ? skip : "");
+    for (char *k = strtok_r(t, "; ", &save); k; k = strtok_r(NULL, "; ", &save)) if (!strcasecmp(k, "<local>") ? !strchr(h->host, '.') : !fnmatch(k, h->host, FNM_CASEFOLD)) return false;
+    snprintf(t, sizeof t, "%s", p); const char *want = h->secure ? "https=" : "http=";
+    for (char *k = strtok_r(t, "; ", &save); k; k = strtok_r(NULL, "; ", &save)) { char *eq = strchr(k, '='); if (!eq) { if (!*one) snprintf(one, sizeof one, "%s", k); } else if (!strncasecmp(k, want, strlen(want))) snprintf(one, sizeof one, "%s", eq + 1); }
+    if (!*one) return false;
+    char *q = strstr(one, "://"); q = q ? q + 3 : one; char *colon = strrchr(q, ':'); *port = 80; if (colon) { *port = (u16)atoi(colon + 1); *colon = 0; } snprintf(host, cap, "%s", q); return *host && *port;
+}
+static u32 http_line(Inet *h, char *out, size_t cap);
+static u32 http_open(Inet *h) { // nối tới máy chủ của yêu cầu, hoặc tới proxy
+    Addr a[16]; u32 n, e; char via[256]; u16 vport = 0; bool px = proxy_for(h, via, sizeof via, &vport);
     inet_drop(h); h->at = h->end = 0;
-    if (h->secure) return E_SECURE;
-    if (resolve(h->host, 0, 0, a, 16, &n, NULL, 0)) return E_NO_NAME;
+    if (resolve(px ? via : h->host, 0, 0, a, 16, &n, NULL, 0)) return E_NO_NAME;
     e = E_NO_CONNECT;
     for (u32 i = 0; i < n && !atomic_load(&h->closed); i++) {
-        a[i].in.sin_port = htons(h->port);
+        a[i].in.sin_port = htons(px ? vport : h->port);
         if (net_check(&a[i])) continue;
         int fd = socket(a[i].sa.sa_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0), one = 1, bad = 0; socklen_t bl = sizeof bad;
         if (fd < 0) continue;
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
         atomic_store(&h->fd, fd);
-        if (!connect(fd, &a[i].sa, a[i].sa.sa_family == AF_INET6 ? 28 : 16)) return 0;
-        if (errno == EINPROGRESS && !(e = http_wait(h, POLLOUT, h->connect_ms))) { getsockopt(fd, SOL_SOCKET, SO_ERROR, &bad, &bl); if (!bad) return 0; e = E_NO_CONNECT; }
+        bool up = !connect(fd, &a[i].sa, a[i].sa.sa_family == AF_INET6 ? 28 : 16);
+        if (!up && errno == EINPROGRESS && !(e = http_wait(h, POLLOUT, h->connect_ms))) { getsockopt(fd, SOL_SOCKET, SO_ERROR, &bad, &bl); if (!bad) up = true; else e = E_NO_CONNECT; }
+        if (up) {
+            if (px && h->secure) { // đường hầm: proxy chỉ thấy tên máy chủ
+                char line[1024]; int st = 0; size_t k = (size_t)snprintf(line, sizeof line, "CONNECT %s:%d HTTP/1.1\r\nHost: %s:%d\r\n\r\n", h->host, h->port, h->host, h->port); if ((e = raw_write(h, line, k)) || (e = http_line(h, line, sizeof line))) return e;
+                sscanf(line, "HTTP/%*s %d", &st); while (!(e = http_line(h, line, sizeof line)) && *line) { } if (e) return e; if (st / 100 != 2) return E_NO_CONNECT; h->at = h->end = 0;
+            }
+            return h->secure ? tls_begin(h) : 0;
+        }
         inet_drop(h);
     }
     return atomic_load(&h->closed) ? E_CANCELLED : e;
@@ -2213,16 +2272,17 @@ static u32 http_send(Inet *h, u64 total) { // dòng yêu cầu, các dòng đầ
     u32 e = http_open(h); size_t n; Inet *s = session_of(h);
     if (e) return e;
     char *out = NULL; size_t cap = 0; FILE *f = open_memstream(&out, &cap);
-    fprintf(f, "%s %s HTTP/1.1\r\n", h->method, h->path);
-    if (!head_find(h->headers, "Host", 0, &n)) { bool six = strchr(h->host, ':'); if (h->port == 80) fprintf(f, six ? "Host: [%s]\r\n" : "Host: %s\r\n", h->host); else fprintf(f, six ? "Host: [%s]:%d\r\n" : "Host: %s:%d\r\n", h->host, h->port); }
+    char via[256]; u16 vp; if (!h->secure && proxy_for(h, via, sizeof via, &vp)) fprintf(f, "%s http://%s:%d%s HTTP/1.1\r\n", h->method, h->host, h->port, h->path); else fprintf(f, "%s %s HTTP/1.1\r\n", h->method, h->path);
+    if (!head_find(h->headers, "Host", 0, &n)) { bool six = strchr(h->host, ':'); if (h->port == (h->secure ? 443 : 80)) fprintf(f, six ? "Host: [%s]\r\n" : "Host: %s\r\n", h->host); else fprintf(f, six ? "Host: [%s]:%d\r\n" : "Host: %s:%d\r\n", h->host, h->port); }
     if (s->agent && *s->agent && !head_find(h->headers, "User-Agent", 0, &n)) fprintf(f, "User-Agent: %s\r\n", s->agent);
-    if (!head_find(h->headers, "Connection", 0, &n)) fputs("Connection: Keep-Alive\r\n", f);
+    if (h->upgrade) { static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"; u8 k[18] = { 0 }; char o[25]; m_random(k, 16); for (int i = 0, j = 0; i < 18; i += 3, j += 4) { u32 v = (u32)k[i] << 16 | (u32)k[i + 1] << 8 | k[i + 2]; o[j] = b64[v >> 18]; o[j + 1] = b64[v >> 12 & 63]; o[j + 2] = b64[v >> 6 & 63]; o[j + 3] = b64[v & 63]; } o[22] = o[23] = '='; o[24] = 0; fprintf(f, "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: %s\r\n", o); snprintf(h->ws_accept, sizeof h->ws_accept, "%s", o); }
+    else if (!head_find(h->headers, "Connection", 0, &n)) fputs("Connection: Keep-Alive\r\n", f);
     if (!head_find(h->headers, "Content-Length", 0, &n) && !head_find(h->headers, "Transfer-Encoding", 0, &n) && (total || !strcasecmp(h->method, "POST") || !strcasecmp(h->method, "PUT"))) fprintf(f, "Content-Length: %llu\r\n", (unsigned long long)total);
     if (h->auth && !head_find(h->headers, "Authorization", 0, &n)) fprintf(f, "Authorization: %s\r\n", h->auth);
     if (!h->no_cookies && !head_find(h->headers, "Cookie", 0, &n)) {
-        bool any = false; pthread_mutex_lock(&s->mu);
-        for (Cookie *k = s->cookies; k; k = k->next) if (domain_match(h->host, k->domain)) { fprintf(f, "%s%s=%s", any ? "; " : "Cookie: ", k->name, k->value); any = true; }
-        pthread_mutex_unlock(&s->mu); if (any) fputs("\r\n", f);
+        bool any = false; pthread_mutex_lock(JAR_MU(h, s));
+        for (Cookie *k = JAR(h, s); k; k = k->next) if (domain_match(h->host, k->domain)) { fprintf(f, "%s%s=%s", any ? "; " : "Cookie: ", k->name, k->value); any = true; }
+        pthread_mutex_unlock(JAR_MU(h, s)); if (any) fputs("\r\n", f);
     }
     if (h->headers) fputs(h->headers, f);
     fputs("\r\n", f); fclose(f);
@@ -2231,6 +2291,8 @@ static u32 http_send(Inet *h, u64 total) { // dòng yêu cầu, các dòng đầ
     if (!e && h->nbody) e = http_write(h, h->body, h->nbody);
     return e;
 }
+u64 cert_context_chain(X509 *const *x, int n); // nt_them_mang2_cert.c: CERT_CONTEXT mới, chương trình trả bằng CertFreeCertificateContext
+static char *text_arg(u64 p, i64 n, bool wide);
 
 typedef struct { int scheme; char host[256], user[128], pass[128]; u16 port; const char *path; } Url; // scheme: 1 http, 2 https, 3 ftp, 0 lạ
 static bool parse_url(const char *u, Url *o) {
@@ -2267,7 +2329,7 @@ static u32 http_receive(Inet *h) {
         if (h->no_redirect || (st != 301 && st != 302 && st != 303 && st != 307 && st != 308) || !(v = head_find(head, "Location", 0, &n)) || n >= sizeof line) return 0;
         if (++h->hops > 10) return E_REDIRECT;
         memcpy(line, v, n); line[n] = 0; Url u; char *hash = strchr(line, '#'); if (hash) *hash = 0;
-        if (parse_url(line, &u)) { if (!u.scheme || u.scheme == 3) return 0; bool away = strcasecmp(h->host, u.host) != 0; h->secure = u.scheme == 2; set_str(&h->host, u.host); h->port = u.port; char *p = NULL; if (asprintf(&p, "%s%s", *u.path == '/' ? "" : "/", u.path) < 0) return ERR_MEMORY; free(h->path); h->path = p; if (away) set_str(&h->auth, NULL); }
+        if (parse_url(line, &u)) { if (!u.scheme || u.scheme == 3 || (h->secure && u.scheme == 1 && !h->win)) return 0; bool away = strcasecmp(h->host, u.host) != 0; h->secure = u.scheme == 2; set_str(&h->host, u.host); h->port = u.port; char *p = NULL; if (asprintf(&p, "%s%s", *u.path == '/' ? "" : "/", u.path) < 0) return ERR_MEMORY; free(h->path); h->path = p; if (away) set_str(&h->auth, NULL); }
         else if (*line == '/' && line[1] != '/') set_str(&h->path, line);
         else { char *q = strchr(h->path, '?'); if (q) *q = 0; char *cut = strrchr(h->path, '/'), *p = NULL; if (asprintf(&p, "%.*s%s", cut ? (int)(cut - h->path) + 1 : 0, h->path, line) < 0) return ERR_MEMORY; free(h->path); h->path = p; }
         if (st == 303 || ((st == 301 || st == 302) && !strcasecmp(h->method, "POST"))) { if (strcasecmp(h->method, "HEAD")) set_str(&h->method, "GET"); free(h->body); h->body = NULL; h->nbody = 0; }
@@ -2371,54 +2433,115 @@ static u64 crack(Cpu *c, u64 url, u32 len, u8 *o, bool wide, bool win) {
 }
 
 // ---- winhttp ----
-static u32 for_winhttp(u32 e) { return e == E_SECURE ? 12175 : e; } // ERROR_WINHTTP_SECURE_FAILURE
-enum { CB_CLOSING = 0x800, CB_HEADERS = 0x20000, CB_DATA = 0x40000, CB_READ = 0x80000, CB_WRITE = 0x100000, CB_ERROR = 0x200000, CB_SENT = 0x400000 };
-enum { J_SEND = 1, J_RECEIVE, J_AVAIL, J_READ, J_WRITE };
+static u32 for_winhttp(u32 e) { return e == E_SECURE ? 12175 : e; }
+static u32 for_wininet(Inet *h, u32 e) { return e != E_SECURE || !h->fail ? e : h->fail & VE_DATE ? 12037 : h->fail & VE_UNTRUSTED ? 12045 : h->fail & VE_NAME ? 12038 : h->fail & VE_USAGE ? 12157 : 12169; } // DATE_INVALID, INVALID_CA, CN_INVALID, CHANNEL_ERROR, INVALID_CERT // ERROR_WINHTTP_SECURE_FAILURE
+enum { CB_CLOSING = 0x800, CB_HEADERS = 0x20000, CB_DATA = 0x40000, CB_READ = 0x80000, CB_WRITE = 0x100000, CB_ERROR = 0x200000, CB_SENT = 0x400000, CB_SECURE = 0x10000, CB_WSCLOSE = 0x2000000, CB_WSDOWN = 0x4000000 };
+enum { J_SEND = 1, J_RECEIVE, J_AVAIL, J_READ, J_WRITE, J_WSSEND, J_WSRECV, J_WSCLOSE, J_WSDOWN };
 static void notify(Inet *h, u32 status, u64 info, u32 len) { if (h->cb && h->cb_mask & status) guest_call(&self->cpu, h->cb, 5, (u64[]){ h->handle, h->ctx, status, info, len }); }
+static void secure_failed(Inet *h) { u32 f = h->fail, v = (f & VE_UNTRUSTED ? 8 : 0) | (f & VE_NAME ? 0x10 : 0) | (f & VE_DATE ? 0x20 : 0) | (f & VE_USAGE ? 0x40 : 0) | (f & VE_BAD ? 4 : 0); if (!v) v = 0x80000000u; notify(h, CB_SECURE, (u64)&v, 4); }
+// ---- WebSocket (RFC 6455) ----
+static u32 ws_frame(Inet *h, u8 op, const u8 *p, u32 n) { // khách luôn che dữ liệu bằng khoá ngẫu nhiên
+    u8 *b = malloc(n + 14ull), k[4]; if (!b) return ERR_MEMORY;
+    u32 at = 2; b[0] = op; if (n < 126) b[1] = (u8)(0x80 | n); else if (n < 65536) { b[1] = 0xfe; b[2] = (u8)(n >> 8); b[3] = (u8)n; at = 4; } else { b[1] = 0xff; memset(b + 2, 0, 4); for (int i = 0; i < 4; i++) b[6 + i] = (u8)(n >> (24 - 8 * i)); at = 10; }
+    m_random(k, 4); memcpy(b + at, k, 4); at += 4; for (u32 i = 0; i < n; i++) b[at + i] = p[i] ^ k[i & 3];
+    u32 e = http_write(h, b, at + (size_t)n); free(b); return e;
+}
+static u32 ws_get(Inet *h, u8 *o, u32 n) { while (n) { if (h->at == h->end) { u32 e = http_more(h); if (e) return e; } u32 k = (u32)(h->end - h->at); if (k > n) k = n; memcpy(o, h->buf + h->at, k); h->at += (int)k; o += k; n -= k; } return 0; }
+static u32 ws_receive(Inet *h, u8 *out, u32 cap, u32 *got, u32 *type) { // loại: 0 nhị phân trọn, 1 nhị phân còn tiếp, 2 chữ trọn, 3 chữ còn tiếp, 4 đóng
+    *got = 0; if (h->ws_closed) return 4317; // ERROR_INVALID_OPERATION: đã nhận khung đóng rồi
+    for (;;) {
+        if (!h->ws_mid) {
+            u8 b[8]; u32 e = ws_get(h, b, 2); if (e) return e;
+            u8 op = b[0] & 15; h->ws_fin = b[0] >> 7; h->ws_left = b[1] & 127; if (b[1] & 0x80 || b[0] & 0x70) return E_BAD_REPLY; // máy chủ không được che, không có phần mở rộng nào được thoả thuận
+            if (h->ws_left == 126) { if ((e = ws_get(h, b, 2))) return e; h->ws_left = (u32)b[0] << 8 | b[1]; } else if (h->ws_left == 127) { if ((e = ws_get(h, b, 8))) return e; h->ws_left = 0; for (int i = 0; i < 8; i++) h->ws_left = h->ws_left << 8 | b[i]; }
+            if (op >= 8) {
+                u8 c[125]; if (h->ws_left > 125 || !h->ws_fin) return E_BAD_REPLY;
+                u32 n = (u32)h->ws_left; if ((e = ws_get(h, c, n))) return e;
+                if (op == 9) { if ((e = ws_frame(h, 0x8a, c, n))) return e; }
+                else if (op == 8) { h->ws_closed = true; h->ws_status = n >= 2 ? (u16)(c[0] << 8 | c[1]) : 1005; h->ws_reason_n = n > 2 ? n - 2 : 0; memcpy(h->ws_reason, c + 2, h->ws_reason_n); if (!h->ws_sent_close) { h->ws_sent_close = true; ws_frame(h, 0x88, c, n >= 2 ? 2 : 0); } *type = 4; return 0; }
+                continue;
+            }
+            if (op == 1 || op == 2) h->ws_text = op == 1; else if (op) return E_BAD_REPLY;
+            h->ws_mid = true;
+        }
+        u32 n = h->ws_left < cap ? (u32)h->ws_left : cap; if (h->at == h->end && n) { u32 e = http_more(h); if (e) return e; } if (n > (u32)(h->end - h->at)) n = (u32)(h->end - h->at);
+        memcpy(out, h->buf + h->at, n); h->at += (int)n; h->ws_left -= n; *got = n; if (!h->ws_left) h->ws_mid = false;
+        if (!n && !h->ws_fin && !h->ws_left) continue;
+        *type = (h->ws_text ? 2 : 0) | (h->ws_left || !h->ws_fin ? 1 : 0); return 0;
+    }
+}
+static u32 ws_job(Inet *h, Job *j, u32 *out) {
+    u8 c[125]; u32 e, t = 0;
+    switch (j->kind) {
+    case J_WSSEND: { *out = j->n; bool text = j->type & 2, part = j->type & 1; u8 op = (u8)((h->ws_mask ? 0 : text ? 1 : 2) | (part ? 0 : 0x80)); h->ws_mask = part; return ws_frame(h, op, (u8 *)j->buf, j->n); } // ws_mask: đang giữa một thông điệp gửi dở
+    case J_WSRECV: e = ws_receive(h, (u8 *)j->buf, j->n, out, &t); j->type = t; return e;
+    default: // đóng: (mã, lý do). Close chờ khung đóng của bên kia, Shutdown thì không
+        c[0] = (u8)(j->type >> 8); c[1] = (u8)j->type; if (j->n) memcpy(c + 2, j->copy, j->n);
+        e = h->ws_sent_close ? 0 : ws_frame(h, 0x88, c, j->type ? j->n + 2 : 0); h->ws_sent_close = true;
+        if (j->kind == J_WSCLOSE) while (!e && !h->ws_closed) { u8 drop[4096]; u32 g; e = ws_receive(h, drop, sizeof drop, &g, &t); }
+        return e;
+    }
+}
 static u32 run_job(Inet *h, Job *j, u32 *out) {
     switch (j->kind) {
     case J_SEND: return http_send(h, j->buf);
     case J_RECEIVE: h->hops = 0; return http_receive(h);
     case J_AVAIL: return http_avail(h, out);
     case J_READ: return http_read(h, (void *)j->buf, j->n, out, false);
+    case J_WSSEND: case J_WSRECV: case J_WSCLOSE: case J_WSDOWN: return ws_job(h, j, out);
     default: *out = j->n; return http_write(h, (void *)j->buf, j->n);
     }
 }
+typedef struct { Inet *h; int q; } Work;
 static void http_worker(void *p) { // chế độ bất đồng bộ: mỗi yêu cầu một luồng gọi lại, để gọi lại không lồng nhau mãi trên một ngăn xếp
-    Inet *h = p;
+    Work w = *(Work *)p; Inet *h = w.h; free(p);
     for (;;) {
         pthread_mutex_lock(&h->mu);
-        while (!h->jobs && !atomic_load(&h->closed)) pthread_cond_wait(&h->cv, &h->mu);
-        Job *j = h->jobs; if (j) h->jobs = j->next;
+        while (!h->jobs[w.q] && !atomic_load(&h->closed)) pthread_cond_wait(&h->cv, &h->mu);
+        Job *j = h->jobs[w.q]; if (j) h->jobs[w.q] = j->next;
         pthread_mutex_unlock(&h->mu);
         if (!j) break;
         u32 n = 0, e = for_winhttp(run_job(h, j, &n));
-        if (atomic_load(&h->closed)) { free(j); break; }
+        if (atomic_load(&h->closed)) { free(j->copy); free(j); break; }
         static const u32 done[] = { 0, CB_SENT, CB_HEADERS, CB_DATA, CB_READ, CB_WRITE };
-        if (e) { u64 r[2] = { (u64)(j->kind == J_SEND ? 5 : j->kind == J_RECEIVE ? 1 : j->kind == J_AVAIL ? 2 : j->kind == J_READ ? 3 : 4), e }; notify(h, CB_ERROR, (u64)r, 16); }
+        if (e == 12175) secure_failed(h);
+        if (e && j->kind >= J_WSSEND) { u64 r[3] = { 0, e, (u64)(j->kind - J_WSSEND) }; notify(h, CB_ERROR, (u64)r, 24); } // WINHTTP_WEB_SOCKET_ASYNC_RESULT: kết quả rồi loại việc
+        else if (e) { u64 r[2] = { (u64)(j->kind == J_SEND ? 5 : j->kind == J_RECEIVE ? 1 : j->kind == J_AVAIL ? 2 : j->kind == J_READ ? 3 : 4), e }; notify(h, CB_ERROR, (u64)r, 16); }
+        else if (j->kind == J_WSSEND || j->kind == J_WSRECV) { u32 st[2] = { n, j->type }; notify(h, j->kind == J_WSSEND ? CB_WRITE : CB_READ, (u64)st, 8); } // WINHTTP_WEB_SOCKET_STATUS
+        else if (j->kind == J_WSCLOSE || j->kind == J_WSDOWN) notify(h, j->kind == J_WSCLOSE ? CB_WSCLOSE : CB_WSDOWN, 0, 0);
         else if (j->kind == J_AVAIL || j->kind == J_WRITE) notify(h, done[j->kind], (u64)&n, 4);
         else if (j->kind == J_READ) notify(h, CB_READ, j->buf, n);
         else notify(h, done[j->kind], 0, 0);
-        free(j);
+        free(j->copy); free(j);
     }
-    notify(h, CB_CLOSING, (u64)&h->handle, 8);
+    if (!w.q || !h->worker[0]) notify(h, CB_CLOSING, (u64)&h->handle, 8);
     obj_put(&h->o);
 }
-static u64 http_job(Cpu *c, Inet *h, int kind, u64 buf, u32 n, u32 *out) { // dùng luôn lượt giữ h của người gọi
-    Job j = { NULL, kind, buf, n }; u32 got = 0;
+static u64 http_queue(Cpu *c, Inet *h, Job j, u32 *out, u32 *type) { // dùng luôn lượt giữ h của người gọi
+    u32 got = 0;
     if (h->async && h->cb) {
-        Job *k = malloc(sizeof *k), **p; *k = j; bool start = false;
-        pthread_mutex_lock(&h->mu); for (p = &h->jobs; *p; p = &(*p)->next) { } *p = k; if (!h->worker) h->worker = start = true; pthread_cond_signal(&h->cv); pthread_mutex_unlock(&h->mu);
-        if (start) { obj_ref(&h->o); thread_start_host(http_worker, h); }
+        int q = j.kind == J_WSRECV; Job *k = malloc(sizeof *k), **p; *k = j; bool start = false;
+        pthread_mutex_lock(&h->mu); for (p = &h->jobs[q]; *p; p = &(*p)->next) { } *p = k; if (!h->worker[q]) h->worker[q] = start = true; pthread_cond_broadcast(&h->cv); pthread_mutex_unlock(&h->mu);
+        if (start) { obj_ref(&h->o); Work *w = malloc(sizeof *w); *w = (Work){ h, q }; thread_start_host(http_worker, w); }
         obj_put(&h->o);
         return 1;
     }
-    u32 e = for_winhttp(run_job(h, &j, &got));
+    u32 e = for_winhttp(run_job(h, &j, &got)); if (e == 12175) secure_failed(h);
     if (out) *out = got;
-    obj_put(&h->o);
+    if (type) *type = j.type;
+    free(j.copy); obj_put(&h->o);
     return e ? fail0(c, e) : 1;
 }
-F(WinHttpOpen) { Inet *h = inet_new(K_SESSION, NULL, false); h->agent = text_arg(arg(c, 0), -1, true); h->async = U32(4) & 0x10000000; h->connect_ms = 60000; h->send_ms = h->recv_ms = 30000; set_err(c, 0); return inet_publish(h); }
+static u64 http_job(Cpu *c, Inet *h, int kind, u64 buf, u32 n, u32 *out) { return http_queue(c, h, (Job){ .kind = kind, .buf = buf, .n = n }, out, NULL); }
+static u32 inet_options(Inet *h, u32 k, const void *p, u32 n, bool wide) { // phần chung của hai DLL: 0 là xong, ~0 là không biết mục này
+    u32 v = p && n >= 4 ? *(const u32 *)p : 0;
+    if (k == 31) { if (h->kind != K_REQUEST) return E_WRONG_TYPE; h->ignore = (v & 0x100 ? VE_UNTRUSTED | VE_PARTIAL : 0) | (v & 0x200 ? VE_USAGE : 0) | (v & 0x1000 ? VE_NAME : 0) | (v & 0x2000 ? VE_DATE : 0); return 0; } // chương trình tự nói bỏ qua lỗi nào thì chỉ lỗi đó
+    if (k == 84 && !h->win) { h->protocols = v; return 0; }
+    if (k == 38) { const u64 *q = p; if (n < 24) return ERR_BUFFER; free(h->proxy); free(h->bypass); u32 kind = *(const u32 *)q; h->proxy = kind == 3 ? text_arg(q[1], -1, wide) : strdup(""); h->bypass = kind == 3 ? text_arg(q[2], -1, wide) : NULL; return 0; } // {kiểu, proxy, bỏ qua}
+    if (k == 114 && !h->win) { if (h->kind != K_REQUEST) return E_WRONG_TYPE; h->upgrade = true; return 0; }
+    return ~0u;
+}
+F(WinHttpOpen) { Inet *h = inet_new(K_SESSION, NULL, false); h->agent = text_arg(arg(c, 0), -1, true); h->async = U32(4) & 0x10000000; if (U32(1) == 3) { h->proxy = text_arg(arg(c, 2), -1, true); h->bypass = text_arg(arg(c, 3), -1, true); } h->connect_ms = 60000; h->send_ms = h->recv_ms = 30000; set_err(c, 0); return inet_publish(h); }
 F(WinHttpConnect) {
     Inet *s = inet_get(c, arg(c, 0), K_SESSION); if (!s) return 0;
     if (!arg(c, 1)) { obj_put(&s->o); return fail0(c, ERR_PARAM); }
@@ -2468,7 +2591,7 @@ F(WinHttpQueryHeaders) { // (yêu cầu, mục, tên, ra, *cỡ, *thứ tự)
 static u64 inet_close(Cpu *c) {
     Inet *h = inet_get(c, arg(c, 0), 0); if (!h) return 0;
     atomic_store(&h->closed, true); int fd = atomic_load(&h->fd); if (fd >= 0) shutdown(fd, SHUT_RDWR); // cắt ngang lượt đọc ở luồng khác
-    pthread_mutex_lock(&h->mu); bool worker = h->worker; pthread_cond_broadcast(&h->cv); pthread_mutex_unlock(&h->mu);
+    pthread_mutex_lock(&h->mu); bool worker = h->worker[0] || h->worker[1]; pthread_cond_broadcast(&h->cv); pthread_mutex_unlock(&h->mu);
     if (!worker && !h->win) notify(h, CB_CLOSING, (u64)&h->handle, 8);
     handle_close(arg(c, 0)); obj_put(&h->o);
     return 1;
@@ -2480,6 +2603,8 @@ F(WinHttpSetOption) { // (handle, mục, giá trị, cỡ)
     u32 k = U32(1), v = arg(c, 2) && U32(3) >= 4 ? *P(u32, 2) : 0, e = 0;
     if (!arg(c, 0)) return 1;
     Inet *h = inet_get(c, arg(c, 0), 0); if (!h) return 0;
+    if ((e = inet_options(h, k, P(void, 2), U32(3), true)) != ~0u) { obj_put(&h->o); return e ? fail0(c, e) : 1; }
+    e = 0;
     switch (k) {
     case 3: h->connect_ms = v; break;
     case 5: h->send_ms = v; break;
@@ -2507,6 +2632,9 @@ static u64 query_option(Cpu *c, bool wide) { // (handle, mục, ra, *cỡ)
     if (arg(c, 0) && !h) return 0;
     if (!len) r = fail0(c, ERR_PARAM);
     else if (k == 34 && h && h->host) r = query_url(c, h, wide);
+    else if (h && (k == 78 || (k == 105 && h->win)) && h->kind >= K_REQUEST) { if (!h->npeer) r = fail0(c, E_WRONG_STATE); else if (*len < 8 || !arg(c, 2)) { *len = 8; r = fail0(c, ERR_BUFFER); } else { *P(u64, 2) = cert_context_chain(h->peer, h->npeer); *len = 8; } } // CERT_CONTEXT của máy chủ
+    else if (h && k == 31) { if (*len < 4 || !arg(c, 2)) r = fail0(c, ERR_BUFFER); else *P(u32, 2) = (h->secure ? 1 : 0) | (h->tls_suite ? 2 : 0) | (h->ignore & VE_UNTRUSTED ? 0x100 : 0) | (h->ignore & VE_USAGE ? 0x200 : 0) | (h->ignore & VE_NAME ? 0x1000 : 0) | (h->ignore & VE_DATE ? 0x2000 : 0); *len = 4; }
+    else if (h && k == 36 && h->tls_suite) { if (*len < 4 || !arg(c, 2)) r = fail0(c, ERR_BUFFER); else *P(u32, 2) = h->tls_suite == 0x1301 || h->tls_suite == 0xc02b || h->tls_suite == 0xc02f ? 128 : 256; *len = 4; }
     else if (k == 45 && h) { if (*len < 8) r = fail0(c, ERR_BUFFER); else *P(u64, 2) = h->ctx; *len = 8; }
     else {
         if (h) v = k == 3 || (k == 2 && h->win) ? h->connect_ms : k == 5 ? h->send_ms : k == 6 || k == 7 ? h->recv_ms : k == 9 ? (u32)h->kind : 0;
@@ -2532,7 +2660,7 @@ F(http_unsupported) { return fail0(c, ERR_UNSUPPORTED); }
 
 // ---- wininet ----
 static bool online(void) { if (net_level() != 2) return false; Nic k[16]; int n = nics(k, 16); for (int i = 0; i < n; i++) if (!(k[i].flags & IFF_LOOPBACK) && k[i].n) return true; return false; }
-static u64 inet_open(Cpu *c, bool wide) { Inet *h = inet_new(K_SESSION, NULL, true); h->agent = text_arg(arg(c, 0), -1, wide); set_err(c, 0); return inet_publish(h); }
+static u64 inet_open(Cpu *c, bool wide) { Inet *h = inet_new(K_SESSION, NULL, true); h->agent = text_arg(arg(c, 0), -1, wide); if (U32(1) == 3) { h->proxy = text_arg(arg(c, 2), -1, wide); h->bypass = text_arg(arg(c, 3), -1, wide); } set_err(c, 0); return inet_publish(h); }
 F(InternetOpenA) { return inet_open(c, false); }
 F(InternetOpenW) { return inet_open(c, true); }
 static u64 inet_connect(Cpu *c, bool wide) { // (phiên, máy chủ, cổng, tên, mật khẩu, dịch vụ, cờ, ngữ cảnh)
@@ -2548,7 +2676,7 @@ F(InternetConnectW) { return inet_connect(c, true); }
 static u64 http_open_request(Cpu *c, bool wide) { // (kết nối, phương thức, đường dẫn, bản, trang gốc, kiểu nhận, cờ, ngữ cảnh)
     Inet *k = inet_get(c, arg(c, 0), K_CONNECT); if (!k) return 0;
     u32 fl = U32(6); Inet *r = request_new(k, text_arg(arg(c, 1), -1, wide), text_arg(arg(c, 2), -1, wide), fl & 0x00800000); char *ref = text_arg(arg(c, 4), -1, wide), line[2100];
-    r->no_redirect = fl & 0x00200000; r->no_cookies = fl & 0x00080000; r->ctx = arg(c, 7);
+    r->no_redirect = fl & 0x00200000; r->no_cookies = fl & 0x00080000; r->ctx = arg(c, 7); r->ignore |= (fl & 0x1000 ? VE_NAME : 0) | (fl & 0x2000 ? VE_DATE : 0);
     if (ref && *ref) { snprintf(line, sizeof line, "Referer: %s", ref); add_headers(&r->headers, line, true); }
     free(ref);
     for (const u64 *t = P(u64, 5); t && *t; t++) { char *s = text_arg(*t, -1, wide); snprintf(line, sizeof line, "Accept: %s", s); add_headers(&r->headers, line, false); free(s); }
@@ -2563,7 +2691,7 @@ static u32 full_request(Inet *r) { r->hops = 0; u32 e = http_send(r, r->nbody); 
 static u64 http_send_request(Cpu *c, bool wide) { // (yêu cầu, dòng đầu, độ dài, thân, cỡ)
     Inet *r = inet_get(c, arg(c, 0), K_REQUEST); if (!r) return 0;
     char *s = text_arg(arg(c, 1), U32(2) == ~0u ? -1 : (i64)U32(2), wide); if (s) { add_headers(&r->headers, s, true); free(s); }
-    take_body(r, P(void, 3), U32(4)); u32 e = full_request(r); obj_put(&r->o);
+    take_body(r, P(void, 3), U32(4)); u32 e = for_wininet(r, full_request(r)); obj_put(&r->o);
     return e ? fail0(c, e) : 1;
 }
 F(HttpSendRequestA) { return http_send_request(c, false); }
@@ -2571,7 +2699,7 @@ F(HttpSendRequestW) { return http_send_request(c, true); }
 static u64 http_send_ex(Cpu *c, bool wide) { // INTERNET_BUFFERS {cỡ, next, dòng đầu, dài, tổng, vùng, cỡ vùng, tổng thân}
     Inet *r = inet_get(c, arg(c, 0), K_REQUEST); const u8 *b = P(u8, 1); if (!r) return 0;
     u64 total = 0; if (b) { char *s = text_arg(*(u64 *)(b + 16), *(u32 *)(b + 24) == ~0u ? -1 : (i64)*(u32 *)(b + 24), wide); if (s) { add_headers(&r->headers, s, true); free(s); } take_body(r, *(void **)(b + 32), *(u32 *)(b + 40)); total = *(u32 *)(b + 44); }
-    u32 e = http_send(r, total > r->nbody ? total : r->nbody); obj_put(&r->o);
+    u32 e = for_wininet(r, http_send(r, total > r->nbody ? total : r->nbody)); obj_put(&r->o);
     return e ? fail0(c, e) : 1;
 }
 F(HttpSendRequestExA) { return http_send_ex(c, false); }
@@ -2590,7 +2718,7 @@ static u64 inet_open_url(Cpu *c, bool wide) { // (phiên, url, dòng đầu, đ�
         char *path = strdup(*p.path ? p.path : "/"), *hash = strchr(path, '#'); if (hash) *hash = 0;
         Inet *r = request_new(k, NULL, path, p.scheme == 2); obj_put(&k->o); r->no_redirect = U32(4) & 0x00200000; r->no_cookies = U32(4) & 0x00080000; r->ctx = arg(c, 5);
         char *x = text_arg(arg(c, 2), U32(3) == ~0u ? -1 : (i64)U32(3), wide); add_headers(&r->headers, x, true); free(x);
-        if ((e = full_request(r))) obj_put(&r->o); else h = inet_publish(r);
+        if ((e = for_wininet(r, full_request(r)))) obj_put(&r->o); else h = inet_publish(r);
     }
     free(u); obj_put(&s->o);
     return e ? fail0(c, e) : h;
@@ -2608,6 +2736,7 @@ F(HttpQueryInfoW) { return http_query_info(c, true); }
 F(InternetCloseHandle) { return inet_close(c); }
 F(InternetSetOptionA) {
     Inet *h = arg(c, 0) ? inet_get(c, arg(c, 0), 0) : NULL; u32 k = U32(1), v = arg(c, 2) && U32(3) >= 4 ? *P(u32, 2) : 0; if (!h) return !arg(c, 0);
+    u32 e = inet_options(h, k, P(void, 2), U32(3), false); if (e != ~0u) { obj_put(&h->o); return e ? fail0(c, e) : 1; }
     if (k == 2) h->connect_ms = v; else if (k == 5) h->send_ms = v; else if (k == 6) h->recv_ms = v; else if (k == 45 && U32(3) >= 8) h->ctx = *P(u64, 2);
     obj_put(&h->o);
     return 1;
@@ -2637,16 +2766,48 @@ F(InternetGetLastResponseInfoA) { if (arg(c, 0)) *P(u32, 0) = 0; if (arg(c, 2)) 
 F(no_cache_entry) { return fail0(c, 2); }  // bộ đệm trên đĩa: chưa làm, coi như trống
 F(no_more_items) { return fail0(c, 259); }
 
-// ======== crypt32: kho chứng chỉ ========
-// Kho mở được nhưng rỗng, và không tạo hay kiểm chứng chỉ nào: thà báo thất bại còn hơn nói một chứng chỉ là hợp lệ.
-#define CRYPT_E_NOT_FOUND 0x80092004u
-static void bare_destroy(Obj *o) { free(o); }
-F(CertOpenStore) { Obj *o = calloc(1, sizeof *o); obj_init(o, OBJ_OTHER, bare_destroy); return handle_new(o); }
-F(CertCloseStore) { return arg(c, 0) ? handle_close(arg(c, 0)) : 1; }
-F(cert_none) { return fail0(c, CRYPT_E_NOT_FOUND); }
-F(cert_bad) { return fail0(c, 0x8009310B); } // CRYPT_E_ASN1_BADTAG: không đọc được chứng chỉ
-F(cert_chain) { return fail0(c, 0x80096001); } // TRUST_E_SYSTEM_ERROR
-F(cert_free) { return 1; }
+// ---- WebSocket của winhttp: các hàm trả thẳng mã lỗi ----
+F(WinHttpWebSocketCompleteUpgrade) {
+    Inet *r = inet_get(c, arg(c, 0), K_REQUEST); size_t n; const char *v; if (!r) return 0;
+    char in[96]; u8 d[20]; char want[32]; static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"; snprintf(in, sizeof in, "%s258EAFA5-E914-47DA-95CA-C5AB0DC85B11", r->ws_accept); mh_once(MH_SHA1, in, strlen(in), d);
+    for (int i = 0, j = 0; i < 20; i += 3, j += 4) { u32 x = (u32)d[i] << 16 | (u32)(i + 1 < 20 ? d[i + 1] : 0) << 8 | (i + 2 < 20 ? d[i + 2] : 0); want[j] = b64[x >> 18]; want[j + 1] = b64[x >> 12 & 63]; want[j + 2] = b64[x >> 6 & 63]; want[j + 3] = i + 2 < 20 ? b64[x & 63] : '='; } want[28] = 0;
+    if (r->status != 101 || !r->upgrade || !(v = head_find(r->head, "Sec-WebSocket-Accept", 0, &n)) || n != 28 || memcmp(v, want, 28)) { obj_put(&r->o); return fail0(c, r->status == 101 ? E_BAD_REPLY : E_WRONG_STATE); }
+    Inet *w = inet_new(K_SOCKET, r, false); w->host = strdup(r->host); w->port = r->port; w->secure = r->secure; if (arg(c, 1)) w->ctx = arg(c, 1); w->recv_ms = 0; // máy chủ im bao lâu cũng được
+    w->tls = r->tls; r->tls = NULL; atomic_store(&w->fd, atomic_exchange(&r->fd, -1)); memcpy(w->buf, r->buf, sizeof w->buf); w->at = r->at; w->end = r->end; r->at = r->end = 0; w->tls_suite = r->tls_suite; w->tls_ver = r->tls_ver; w->npeer = r->npeer; for (int i = 0; i < r->npeer; i++) w->peer[i] = x509_ref(r->peer[i]);
+    obj_put(&r->o); return inet_publish(w);
+}
+static u32 ws_call(Cpu *c, Job j, u32 *out, u32 *type) { Inet *h = inet_get(c, arg(c, 0), K_SOCKET); if (!h) { free(j.copy); return get_err(c); } return http_queue(c, h, j, out, type) ? 0 : get_err(c); }
+F(WinHttpWebSocketSend) { if (U32(1) > 3 || (U32(3) && !arg(c, 2))) return ERR_PARAM; return ws_call(c, (Job){ .kind = J_WSSEND, .buf = arg(c, 2), .n = U32(3), .type = U32(1) }, NULL, NULL); }
+F(WinHttpWebSocketReceive) { if (!arg(c, 1) || !U32(2)) return ERR_PARAM; return ws_call(c, (Job){ .kind = J_WSRECV, .buf = arg(c, 1), .n = U32(2) }, P(u32, 3), P(u32, 4)); }
+static u32 ws_end(Cpu *c, int kind) { u32 n = U32(3); if (n > 123 || (n && !arg(c, 2))) return ERR_PARAM; u8 *k = malloc(n + 1); if (n) memcpy(k, P(void, 2), n); return ws_call(c, (Job){ .kind = kind, .n = n, .type = U32(1) & 0xffff, .copy = k }, NULL, NULL); }
+F(WinHttpWebSocketClose) { return ws_end(c, J_WSCLOSE); }
+F(WinHttpWebSocketShutdown) { return ws_end(c, J_WSDOWN); }
+F(WinHttpWebSocketQueryCloseStatus) { Inet *h = inet_get(c, arg(c, 0), K_SOCKET); u32 e = 0; if (!h) return get_err(c); if (!h->ws_closed) e = 4317; else { if (arg(c, 1)) *P(u16, 1) = h->ws_status; if (arg(c, 4)) *P(u32, 4) = h->ws_reason_n; if (U32(3) < h->ws_reason_n) e = ERR_BUFFER; else if (h->ws_reason_n) memcpy(P(void, 2), h->ws_reason, h->ws_reason_n); } obj_put(&h->o); return e; }
+
+// ---- ghép URL và cookie ----
+static u64 create_url(Cpu *c, bool wide, bool win) { // (URL_COMPONENTS, cờ, ra, *cỡ)
+    const u8 *o = P(u8, 0); u32 *len = P(u32, 3); if (!o || !len || *(const u32 *)o < 104) return fail0(c, ERR_PARAM);
+    static const int off[6] = { 8, 24, 40, 56, 72, 88 }; char *t[6]; for (int i = 0; i < 6; i++) { u64 p = *(const u64 *)(o + off[i]); u32 n = *(const u32 *)(o + off[i] + 8); t[i] = p ? text_arg(p, n ? (i64)n : -1, wide) : NULL; }
+    i32 k = *(const i32 *)(o + 20); u16 port = *(const u16 *)(o + 36); const char *sch = t[0] && *t[0] ? t[0] : win ? (k == 1 ? "ftp" : k == 4 ? "https" : k == 5 ? "file" : "http") : k == 2 ? "https" : "http"; u16 def = !strcasecmp(sch, "https") ? 443 : !strcasecmp(sch, "ftp") ? 21 : 80;
+    char *out = NULL; size_t cap = 0; FILE *f = open_memstream(&out, &cap); bool six = t[1] && strchr(t[1], ':') && *t[1] != '['; fprintf(f, "%s://", sch); if (t[2]) { fputs(t[2], f); if (t[3]) fprintf(f, ":%s", t[3]); fputc('@', f); } fprintf(f, six ? "[%s]" : "%s", t[1] ? t[1] : ""); if (port && port != def) fprintf(f, ":%d", port);
+    for (int i = 4; i < 6; i++) if (t[i]) { if (i == 4 && *t[i] && *t[i] != '/') fputc('/', f); for (const u8 *p = (u8 *)t[i]; *p; p++) if (U32(1) & 0x80000000 && (*p <= ' ' || *p > 126 || strchr("\"<>\\^`{|}", *p))) fprintf(f, "%%%02X", *p); else fputc(*p, f); } fclose(f); // ICU_ESCAPE
+    for (int i = 0; i < 6; i++) free(t[i]);
+    u32 n = (u32)a2w(out, -1, NULL, 0), need = wide ? n : (u32)strlen(out); u64 ok = 1; bool badpw = !*(const u64 *)(o + 40) && *(const u64 *)(o + 56); // có mật khẩu mà không có tên
+    if (badpw) ok = fail0(c, ERR_PARAM); else if (!arg(c, 2) || *len <= need) { *len = need + 1; ok = fail0(c, ERR_BUFFER); } else { if (wide) a2w(out, -1, P(u16, 2), *len); else strcpy(P(char, 2), out); *len = need; } free(out); return ok;
+}
+F(WinHttpCreateUrl) { return create_url(c, true, false); } F(InternetCreateUrlA) { return create_url(c, false, true); } F(InternetCreateUrlW) { return create_url(c, true, true); }
+static u64 set_cookie(Cpu *c, bool wide) { // (url, tên hoặc NULL, dữ liệu)
+    char *u = text_arg(arg(c, 0), -1, wide), *n = text_arg(arg(c, 1), -1, wide), *d = text_arg(arg(c, 2), -1, wide), *line = NULL; Url p; u64 ok = 1;
+    if (!u || !d || !parse_url(u, &p)) ok = fail0(c, ERR_PARAM); else if (asprintf(&line, "Set-Cookie: %s%s%s\r\n", n ? n : "", n ? "=" : "", d) > 0) { Inet *h = inet_new(K_REQUEST, NULL, true); h->host = strdup(p.host); keep_cookies(h, line); obj_put(&h->o); }
+    free(u); free(n); free(d); free(line); return ok;
+}
+F(InternetSetCookieA) { return set_cookie(c, false); } F(InternetSetCookieW) { return set_cookie(c, true); }
+static u64 get_cookie(Cpu *c, bool wide) { // (url, tên hoặc NULL, ra, *cỡ)
+    char *u = text_arg(arg(c, 0), -1, wide), *want = text_arg(arg(c, 1), -1, wide), *out = NULL; u32 *len = P(u32, 3); size_t cap = 0; Url p; if (!u || !len || !parse_url(u, &p)) { free(u); free(want); return fail0(c, ERR_PARAM); }
+    FILE *f = open_memstream(&out, &cap); bool any = false; pthread_mutex_lock(&jar_mu); for (Cookie *k = jar; k; k = k->next) if (domain_match(p.host, k->domain) && (!want || !*want || !strcmp(want, k->name))) { fprintf(f, "%s%s=%s", any ? "; " : "", k->name, k->value); any = true; } pthread_mutex_unlock(&jar_mu); fclose(f);
+    u64 ok = 1; u32 unit = wide ? 2 : 1, n = (u32)strlen(out) + 1; if (!any) ok = fail0(c, 259); else if (!arg(c, 2)) *len = n * unit; else if (*len < n) { *len = n * unit; ok = fail0(c, ERR_BUFFER); } else { if (wide) a2w(out, -1, P(u16, 2), n); else memcpy(P(void, 2), out, n); *len = n; } free(out); free(u); free(want); return ok;
+}
+F(InternetGetCookieA) { return get_cookie(c, false); } F(InternetGetCookieW) { return get_cookie(c, true); }
 
 #define W(n) { "ws2_32", #n, f_##n, NULL }
 #define WA(n, f) { "ws2_32", #n, f_##f, NULL }
@@ -2661,7 +2822,9 @@ F(cert_free) { return 1; }
 #define HA(n, f) { "winhttp", #n, f_##f, NULL }
 #define N(n) { "wininet", #n, f_##n, NULL }
 #define NA(n, f) { "wininet", #n, f_##f, NULL }
-#define C(n, f) { "crypt32", #n, f_##f, NULL }
+#define X(d, n) { d, #n, m_##n, NULL },
+#define X0(d, n) u64 m_##n(Cpu *c);
+MANG2_EARLY(X0)
 const Api api_net[] = {
     W2(WSAStartup), W2(WSACleanup), W2(WSAGetLastError), W2(WSASetLastError), W2(WSAIsBlocking), W2(WSASetBlockingHook), W2(WSAUnhookBlockingHook), W2(WSACancelBlockingCall),
     W2(socket), W2(closesocket), W2(shutdown), W2(bind), W2(listen), W2(accept), W2(connect), W2(send), W2(sendto), W2(recv), W2(recvfrom), W2(select), W2(__WSAFDIsSet), W2(getsockopt), W(setsockopt), { "wsock32", "setsockopt", f_setsockopt1, NULL },
@@ -2687,18 +2850,15 @@ const Api api_net[] = {
 
     H(WinHttpOpen), H(WinHttpConnect), H(WinHttpOpenRequest), H(WinHttpAddRequestHeaders), H(WinHttpSendRequest), H(WinHttpWriteData), H(WinHttpReceiveResponse), H(WinHttpQueryDataAvailable), H(WinHttpReadData), H(WinHttpQueryHeaders), H(WinHttpCloseHandle), H(WinHttpSetTimeouts), H(WinHttpSetStatusCallback),
     H(WinHttpSetOption), H(WinHttpQueryOption), H(WinHttpCrackUrl), H(WinHttpSetCredentials), H(WinHttpGetIEProxyConfigForCurrentUser), H(WinHttpGetDefaultProxyConfiguration), HA(WinHttpSetDefaultProxyConfiguration, http_unsupported), H(WinHttpGetProxyForUrl), HA(WinHttpDetectAutoProxyConfigUrl, WinHttpGetProxyForUrl), HA(WinHttpCheckPlatform, ret_true),
-    HA(WinHttpQueryAuthSchemes, http_unsupported), HA(WinHttpCreateUrl, http_unsupported), HA(WinHttpWebSocketCompleteUpgrade, http_unsupported), HA(WinHttpCreateProxyResolver, WinHttpGetProxyForUrl),
+    HA(WinHttpQueryAuthSchemes, http_unsupported), H(WinHttpCreateUrl), H(WinHttpWebSocketCompleteUpgrade), H(WinHttpWebSocketSend), H(WinHttpWebSocketReceive), H(WinHttpWebSocketClose), H(WinHttpWebSocketShutdown), H(WinHttpWebSocketQueryCloseStatus), HA(WinHttpCreateProxyResolver, WinHttpGetProxyForUrl),
 
     N(InternetOpenA), N(InternetOpenW), N(InternetConnectA), N(InternetConnectW), N(HttpOpenRequestA), N(HttpOpenRequestW), N(HttpAddRequestHeadersA), N(HttpAddRequestHeadersW), N(HttpSendRequestA), N(HttpSendRequestW), N(HttpSendRequestExA), N(HttpSendRequestExW), N(HttpEndRequestA), NA(HttpEndRequestW, HttpEndRequestA),
     N(InternetWriteFile), N(InternetReadFile), N(InternetReadFileExA), NA(InternetReadFileExW, InternetReadFileExA), N(InternetQueryDataAvailable), N(InternetOpenUrlA), N(InternetOpenUrlW), N(HttpQueryInfoA), N(HttpQueryInfoW), N(InternetCloseHandle), N(InternetSetOptionA), NA(InternetSetOptionW, InternetSetOptionA), N(InternetQueryOptionA), N(InternetQueryOptionW),
     N(InternetSetStatusCallback), NA(InternetSetStatusCallbackA, InternetSetStatusCallback), NA(InternetSetStatusCallbackW, InternetSetStatusCallback), N(InternetCrackUrlA), N(InternetCrackUrlW), N(InternetCanonicalizeUrlA), N(InternetCanonicalizeUrlW), N(InternetGetConnectedState), N(InternetGetConnectedStateExA), NA(InternetGetConnectedStateEx, InternetGetConnectedStateExA), N(InternetGetConnectedStateExW),
-    N(InternetAttemptConnect), N(InternetCheckConnectionA), NA(InternetCheckConnectionW, InternetCheckConnectionA), N(InternetGetLastResponseInfoA), NA(InternetGetLastResponseInfoW, InternetGetLastResponseInfoA), NA(InternetSetCookieA, http_unsupported), NA(InternetSetCookieW, http_unsupported), NA(InternetGetCookieA, no_more_items), NA(InternetGetCookieW, no_more_items),
+    N(InternetAttemptConnect), N(InternetCheckConnectionA), NA(InternetCheckConnectionW, InternetCheckConnectionA), N(InternetGetLastResponseInfoA), NA(InternetGetLastResponseInfoW, InternetGetLastResponseInfoA), N(InternetSetCookieA), N(InternetSetCookieW), N(InternetGetCookieA), N(InternetGetCookieW), NA(InternetGetCookieExA, InternetGetCookieA), NA(InternetGetCookieExW, InternetGetCookieW), NA(InternetSetCookieExA, InternetSetCookieA), NA(InternetSetCookieExW, InternetSetCookieW), N(InternetCreateUrlA), N(InternetCreateUrlW),
     NA(InternetErrorDlg, http_unsupported), NA(DeleteUrlCacheEntryA, no_cache_entry), NA(DeleteUrlCacheEntryW, no_cache_entry), NA(DeleteUrlCacheEntry, no_cache_entry), NA(GetUrlCacheEntryInfoA, no_cache_entry), NA(GetUrlCacheEntryInfoW, no_cache_entry), NA(FindFirstUrlCacheEntryA, no_more_items), NA(FindFirstUrlCacheEntryW, no_more_items), NA(FindNextUrlCacheEntryA, no_more_items), NA(FindNextUrlCacheEntryW, no_more_items), NA(FindCloseUrlCache, ret_true),
     NA(FtpOpenFileA, http_unsupported), NA(FtpOpenFileW, http_unsupported), NA(FtpGetFileA, http_unsupported), NA(FtpGetFileW, http_unsupported), NA(FtpPutFileA, http_unsupported), NA(FtpPutFileW, http_unsupported),
 
-    C(CertOpenStore, CertOpenStore), C(CertOpenSystemStoreA, CertOpenStore), C(CertOpenSystemStoreW, CertOpenStore), C(CertCloseStore, CertCloseStore), C(CertEnumCertificatesInStore, cert_none), C(CertFindCertificateInStore, cert_none), C(CertGetSubjectCertificateFromStore, cert_none), C(CertGetIssuerCertificateFromStore, cert_none), C(CertEnumCRLsInStore, cert_none),
-    C(CertCreateCertificateContext, cert_bad), C(CertAddEncodedCertificateToStore, cert_bad), C(CertAddCertificateContextToStore, cert_bad), C(CertGetCertificateChain, cert_chain), C(CertVerifyCertificateChainPolicy, cert_chain), C(CertFreeCertificateContext, cert_free), C(CertFreeCertificateChain, cert_free), C(CertDeleteCertificateFromStore, cert_free),
-    C(CertDuplicateCertificateContext, cert_none), C(CertGetCertificateContextProperty, cert_none), C(CertSetCertificateContextProperty, cert_none), C(CertGetNameStringA, cert_none), C(CertGetNameStringW, cert_none), C(CertGetEnhancedKeyUsage, cert_none), C(CertAddStoreToCollection, cert_free), C(CertControlStore, cert_free),
-    C(CryptQueryObject, cert_bad), C(CryptMsgGetParam, cert_bad), C(CryptMsgClose, cert_free), C(PFXImportCertStore, cert_bad), C(CryptAcquireCertificatePrivateKey, cert_none),
+    MANG2_EARLY(X)
     { NULL, NULL, NULL, NULL }
 };
