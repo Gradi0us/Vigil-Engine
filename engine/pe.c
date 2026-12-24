@@ -61,7 +61,8 @@ static bool in_image(const Module *m, u64 at, u64 n) { return at >= m->base && a
 
 // ======== bảng API ========
 
-static const Api *const tables[] = { api_loader, api_core, api_proc, api_thread, api_seh, api_crt, api_snd, api_gui, api_com, api_net, api_vk };
+extern const Api api_dxgi[] __attribute__((weak)), api_d3d11[] __attribute__((weak)), api_d3d9[] __attribute__((weak)), api_d3d12[] __attribute__((weak)), api_d3dc[] __attribute__((weak)); // lớp Direct3D: bỏ tệp nào thì thiếu DLL đó
+static const Api *const tables[] = { api_loader, api_core, api_proc, api_thread, api_seh, api_crt, api_snd, api_gui, api_com, api_net, api_vk, api_dxgi, api_d3d11, api_d3d9, api_d3d12, api_d3dc };
 enum { TABLES = sizeof tables / sizeof *tables };
 typedef struct { const Api *a; u32 number; _Atomic u64 at; } Slot; // number: số của cửa API trong run.c
 static Slot *slots;
@@ -73,7 +74,7 @@ static Slot *slot_find(const char *dll, size_t dn, const char *name) {
 }
 int api_dlls(const char **out, int max) { // tên các DLL có trong bảng, không lặp
     int n = 0; const char *last = "";
-    for (int k = 0; k < TABLES; k++) for (const Api *a = tables[k]; a->name; a++) {
+    for (int k = 0; k < TABLES; k++) for (const Api *a = tables[k]; a && a->name; a++) {
         if (a->dll == last || !strcmp(a->dll, last)) continue;
         last = a->dll; int i = 0; while (i < n && strcmp(out[i], last)) i++;
         if (i == n && n < max) out[n++] = last;
@@ -82,11 +83,11 @@ int api_dlls(const char **out, int max) { // tên các DLL có trong bảng, kh�
 }
 static void index_tables(void) {
     u32 n = 0, cap = 1024;
-    for (int k = 0; k < TABLES; k++) for (const Api *a = tables[k]; a->name; a++) n++;
+    for (int k = 0; k < TABLES; k++) for (const Api *a = tables[k]; a && a->name; a++) n++;
     while (cap < n * 2) cap *= 2;
     slots = calloc(cap, sizeof(*slots)); slot_mask = cap - 1;
     if (!slots) die("hết bộ nhớ");
-    for (int k = 0; k < TABLES; k++) for (const Api *a = tables[k]; a->name; a++) {
+    for (int k = 0; k < TABLES; k++) for (const Api *a = tables[k]; a && a->name; a++) {
         size_t dn = strlen(a->dll);
         if (slot_find(a->dll, dn, a->name)) continue; // bảng đứng trước thắng
         u32 h = hash_name(a->dll, dn, a->name);
@@ -172,7 +173,7 @@ static const char *const alias[][2] = {
 };
 static const char *builtin_keys(const char *bare) { // NULL nếu engine không có DLL đó. bare: viết thường, không đuôi
     for (size_t k = 0; k < sizeof(alias) / sizeof(*alias); k++) if (!strcmp(alias[k][0], bare)) return alias[k][1];
-    for (int k = 0; k < TABLES; k++) for (const Api *a = tables[k]; a->name; a++) if (!strcmp(a->dll, bare)) return a->dll;
+    for (int k = 0; k < TABLES; k++) for (const Api *a = tables[k]; a && a->name; a++) if (!strcmp(a->dll, bare)) return a->dll;
     return NULL;
 }
 
@@ -340,7 +341,7 @@ static Image *image_build(const char *bare, const char *keys) { // đang giữ m
     if (!ex || !im) die("hết bộ nhớ");
     for (const char *k = keys; *k;) {
         size_t kn = strcspn(k, " ");
-        for (int t = 0; t < TABLES; t++) for (const Api *a = tables[t]; a->name; a++) {
+        for (int t = 0; t < TABLES; t++) for (const Api *a = tables[t]; a && a->name; a++) {
             if (!a->fn || strncmp(a->dll, k, kn) || a->dll[kn]) continue;
             Slot *s = slot_find(k, kn, a->name);
             if (s->a != a) continue;

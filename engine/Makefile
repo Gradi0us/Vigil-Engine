@@ -3,13 +3,15 @@
 # make guest      các EXE thử (x86_64-w64-mingw32-gcc)
 # make test       chạy mọi phép thử, trên cả hai bản nếu có qemu-aarch64
 OUT    ?= build
+# vulkan_core.h và spirv.h lấy từ gói libvulkan-dev, spirv-headers
+VKINC  ?= -idirafter /usr/include
 CC     ?= gcc
 ARMCC  ?= aarch64-linux-gnu-gcc
 WCC    ?= x86_64-w64-mingw32-gcc
 WCXX   ?= $(shell command -v x86_64-w64-mingw32-g++-posix || echo x86_64-w64-mingw32-g++)
 FLAGS   = -std=gnu11 -O2 -g -Wall -Wextra -ffp-contract=off -I../core -MMD -MP
 SRC     = main run pe decode interp x87 jit nt_core nt_crt nt_crt_stdio nt_thread nt_seh nt_shared nt_user nt_gdi nt_gui screen \
-          nt_proc nt_com nt_net nt_snd snd nt_vk
+          nt_proc nt_com nt_net nt_snd snd nt_vk $(basename $(wildcard d3d_*.c nt_dxgi.c nt_d3d*.c))
 X64     = $(SRC:%=$(OUT)/x64/%.o) $(OUT)/x64/nhip.o
 ARM     = $(SRC:%=$(OUT)/arm64/%.o) $(OUT)/arm64/nhip.o
 GUEST   = hello crt files sys threads seh gui khoi cpu toan proc com sec net snd chu dialog
@@ -21,13 +23,13 @@ guest: $(GUEST:%=$(OUT)/guest/%.exe)
 vkguest: $(VKGUEST:%=$(OUT)/guest/%.exe) # cần libvulkan-dev để có vulkan_core.h
 
 $(OUT)/vigil-run: $(X64)
-	$(CC) -o $@ $^ -lm -lpthread -ldl
+	$(CC) -o $@ $^ -lm -lpthread -ldl $(LDX)
 $(OUT)/vigil-run-arm64: $(ARM)
-	$(ARMCC) -o $@ $^ -lm -lpthread -ldl
+	$(ARMCC) -o $@ $^ -lm -lpthread -ldl $(LDX)
 $(OUT)/x64/%.o: %.c | $(OUT)/x64
 	$(CC) $(FLAGS) -c $< -o $@
 $(OUT)/arm64/%.o: %.c | $(OUT)/arm64
-	$(ARMCC) $(FLAGS) -c $< -o $@
+	$(ARMCC) $(FLAGS) $(VKINC) -c $< -o $@
 $(OUT)/x64/nhip.o: ../core/nhip.c | $(OUT)/x64
 	$(CC) $(FLAGS) -c $< -o $@
 $(OUT)/arm64/nhip.o: ../core/nhip.c | $(OUT)/arm64
