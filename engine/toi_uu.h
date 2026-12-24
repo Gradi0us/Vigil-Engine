@@ -24,6 +24,11 @@
     X(MEM_SINGLE,  "mem.motban",   1, 0, "ảnh và buffer đồ hoạ chỉ giữ một bản, không giữ thêm bản của CPU") \
     X(MEM_FILE,    "mem.tep",      0, 0, "đọc tệp lớn bằng ánh xạ, trang sạch bỏ được mà khỏi tốn swap") \
     X(MEM_TRIM,    "mem.apluc",    1, 1, "máy sắp thiếu RAM thì dọn cache của engine theo thứ tự rẻ trước") \
+    X(MEM_FRAME,   "mem.khe",      0, 1, "dọn RAM trong khe trống của khung, không dọn giữa lúc game đang dựng hình") \
+    X(MEM_TOGPU,   "mem.tepgpu",   0, 0, "tệp đi thẳng vào bộ nhớ GPU đọc được, không qua bản tạm") \
+    X(CPU_X87,     "cpu.x87",      0, 0, "dịch thẳng phép tính x87 của EXE 32 bit thay vì gọi hàm") \
+    X(CPU_MAP,     "cpu.anhxa",    0, 0, "chạy mã đã lưu ngay từ tệp ánh xạ: trang sạch, máy bỏ được mà không tốn swap") \
+    X(GPU_ASTC,    "gpu.astc",     0, 0, "GPU không đọc được ảnh BC: chuyển sang ASTC cùng cỡ thay vì mở nén ra gấp 4 tới 8 lần") \
     X(IO_DIR,      "io.thumuc",    1, 0, "nhớ danh sách thư mục, khỏi dò hoa thường mỗi lần mở tệp") \
     X(IO_AHEAD,    "io.doctruoc",  0, 1, "đọc trước tệp khi thấy đọc tuần tự") \
     X(GPU_MERGE,   "gpu.gop",      1, 1, "gộp các lượt vẽ cùng đích") \

@@ -63,10 +63,10 @@ static bool in_image(const Module *m, u64 at, u64 n) { return at >= m->base && a
 // ======== bảng API ========
 
 #define W __attribute__((weak))
-extern const Api api_dxgi[] W, api_d3d11[] W, api_d3d9[] W, api_d3d12[] W, api_d3dc[] W, api_dinput[] W, api_xaudio[] W, api_gl[] W, api_mf[] W, api_d2d[] W, api_dwrite[] W, api_wic[] W, api_gdiplus[] W, api_d3dx[] W, api_d3d8[] W, api_ddraw[] W, api_nhan[] W, api_cuaso[] W;
+extern const Api api_dxgi[] W, api_d3d11[] W, api_d3d9[] W, api_d3d12[] W, api_d3dc[] W, api_dinput[] W, api_xaudio[] W, api_gl[] W, api_mf[] W, api_d2d[] W, api_dwrite[] W, api_wic[] W, api_gdiplus[] W, api_d3dx[] W, api_d3d8[] W, api_ddraw[] W, api_nhan[] W, api_cuaso[] W, api_nhan2[] W, api_cuaso2[] W, api_mang2[] W, api_media2[] W, api_msvcp[] W, api_omp[] W, api_dstorage[] W;
 #undef W // lớp Direct3D: bỏ tệp nào thì thiếu DLL đó
 static const Api *const tables[] = { api_loader, api_core, api_proc, api_thread, api_seh, api_crt, api_snd, api_gui, api_com, api_net, api_vk, api_dxgi, api_d3d11, api_d3d9, api_d3d12, api_d3dc,
-    api_dinput, api_xaudio, api_gl, api_mf, api_d2d, api_dwrite, api_wic, api_gdiplus, api_d3dx, api_d3d8, api_ddraw, api_nhan, api_cuaso };
+    api_dinput, api_xaudio, api_gl, api_mf, api_d2d, api_dwrite, api_wic, api_gdiplus, api_d3dx, api_d3d8, api_ddraw, api_nhan, api_cuaso, api_nhan2, api_cuaso2, api_mang2, api_media2, api_msvcp, api_omp, api_dstorage };
 enum { TABLES = sizeof tables / sizeof *tables };
 typedef struct { const Api *a; u32 number; _Atomic u64 at; } Slot; // number: số của cửa API trong run.c
 static Slot *slots;
@@ -189,7 +189,7 @@ static const char *const alias[][2] = {
     { "vcruntime140", "vcruntime140 vcruntime140_1 crt" }, { "vcruntime140_1", "vcruntime140_1 vcruntime140" }, { "combase", "combase ole32" }, { "ole32", "ole32 combase" }, { "wintypes", "wintypes combase" }, { "coml2", "ole32" }, { "rpcrt4", "rpcrt4" },
     { "gdi32full", "gdi32" }, { "win32u", "win32u" }, { "xinput1_3", "xinput1_4" }, { "xinput1_2", "xinput1_4" }, { "xinput1_1", "xinput1_4" }, { "sspicli", "secur32" }, { "shfolder", "shell32" }, { "normaliz", "kernel32" }, { "synchronization", "kernel32" },
     { "shcore", "shcore shlwapi shell32" }, { "windows.storage", "shell32" }, { "winmmbase", "winmm" }, { "dbgcore", "dbgcore dbghelp" }, { "userenv", "userenv" }, { "cfgmgr32", "cfgmgr32" }, { "powrprof", "powrprof" }, { "avrt", "avrt" }, { "wsock32", "wsock32 ws2_32" },
-    { "d3d10_1", "d3d10_1" }, { "devobj", "cfgmgr32 setupapi" },
+    { "d3d10_1", "d3d10_1" }, { "dstoragecore", "dstorage" }, { "netutils", "netapi32" }, { "srvcli", "netapi32" }, { "wkscli", "netapi32" }, { "samcli", "netapi32" }, { "logoncli", "netapi32" }, { "devobj", "cfgmgr32 setupapi" },
 };
 static const char *builtin_keys(const char *bare) { // NULL nếu engine không có DLL đó. bare: viết thường, không đuôi
     for (size_t k = 0; k < sizeof(alias) / sizeof(*alias); k++) if (!strcmp(alias[k][0], bare)) return alias[k][1];
