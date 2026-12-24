@@ -194,7 +194,7 @@ F(AssocIsDangerous) { bool w = true; STR(a, 0); static const char *const bad[] =
 
 // Danh sách định danh của riêng engine: một mục chứa nguyên đường dẫn UTF-16, rồi mục rỗng
 static u64 pidl_new(const char *path) { char f[PMAX]; if (!path_full(path, f, sizeof f)) return 0; u32 n = (u32)a2w(f, -1, NULL, 0) * 2 + 2; u8 *p = heap_alloc(&proc_heap, n + 8, true); u16 cb = (u16)(n + 6); memcpy(p, &cb, 2); memcpy(p + 2, "VGPD", 4); u16 *t = a2w_dup(f); memcpy(p + 6, t, n); free(t); return (u64)p; }
-static bool pidl_path(const u8 *p, char *o, size_t cap) { u16 cb; if (!p) return false; memcpy(&cb, p, 2); if (!cb) { snprintf(o, cap, "C:\\Users\\vigil\\Desktop"); return true; } if (cb < 8 || memcmp(p + 2, "VGPD", 4)) return false; u16 *t = malloc(cb); memcpy(t, p + 6, cb - 6u); t[(cb - 6) / 2 - 1] = 0; w2a(t, -1, o, cap); free(t); return true; }
+static bool pidl_path(const u8 *p, char *o, size_t cap) { u16 cb; if (!p) return false; memcpy(&cb, p, 2); if (!cb) { snprintf(o, cap, "C:\\Users\\vigil\\Desktop"); return true; } for (u16 nb; cb >= 2; p += cb, cb = nb) { memcpy(&nb, p + cb, 2); if (!nb) break; } /* mục cuối mang đường dẫn đầy đủ */ if (cb < 8 || memcmp(p + 2, "VGPD", 4)) return false; u16 *t = malloc(cb); memcpy(t, p + 6, cb - 6u); t[(cb - 6) / 2 - 1] = 0; w2a(t, -1, o, cap); free(t); return true; }
 static u32 pidl_size(const u8 *p) { u32 n = 0; u16 cb; if (!p) return 0; while (memcpy(&cb, p + n, 2), cb) n += cb; return n + 2; }
 AW(ILCreateFromPath) { STR(p, 0); return p ? pidl_new(p) : 0; }
 F(SHSimpleIDListFromPath) { bool w = true; STR(p, 0); return p ? pidl_new(p) : 0; }

@@ -5,6 +5,7 @@
 //   nên nó vừa tìm ra lớp nên bật, vừa tìm ra lớp đang bật mà máy này lại lỗ.
 #define _GNU_SOURCE
 #include "toi_uu.h"
+#include "bo_nho.h"
 #include "../core/nhip.h"
 #include <dirent.h>
 #include <errno.h>
@@ -19,6 +20,11 @@
 #include <unistd.h>
 
 extern char vg_root[1024];
+// Phép thử nhạc trưởng liên kết tệp này không kèm bo_nho.c
+#pragma weak ram_frame
+#pragma weak ram_slot
+#pragma weak ram_watch
+#pragma weak ram_pressure
 
 // ---- đồng hồ chung ----
 static u64 hz;
@@ -35,6 +41,7 @@ static inline u64 ticks(void) {
 #endif
 }
 static u64 to_ticks(u64 ns) { return hz == 1000000000 ? ns : (u64)((u128)ns * hz / 1000000000); }
+static i64 mono(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000000ll + t.tv_nsec; }
 static double to_ms(u64 t) { return (double)t * 1000 / (double)hz; }
 
 // ---- sổ khung ----
@@ -229,6 +236,27 @@ static void lead_frame(double ms) {
     }
 }
 
+// ---- khe trống của khung, cho luồng dọn RAM (mem.khe) ----
+// Lần chờ dài nhất của mỗi khung nằm ở đâu so với lúc trình khung trước: lấy trung bình trượt của chỗ bắt đầu, độ dài và độ lệch rồi báo trước cho khung sau.
+static _Atomic i64 shown_at, wait_off, wait_len;      // của khung đang mở
+static double off_avg, off_dev, len_avg, len_dev;     // ns, giữ mu
+static void slot_learn(i64 now) {
+    const double off = (double)atomic_load(&wait_off), len = (double)atomic_exchange(&wait_len, 0), k = 1.0 / 8;
+    if (len > 0) { off_dev += k * (fabs(off - off_avg) - off_dev); off_avg += k * (off - off_avg); }
+    len_dev += k * (fabs(len - len_avg) - len_dev); len_avg += k * (len - len_avg);
+    atomic_store(&shown_at, now); if (!ram_frame || !ram_slot) return;
+    ram_frame(now);
+    const double from = off_avg + off_dev, to = off_avg + len_avg - len_dev; // chỉ nhận phần gần như chắc chắn
+    if (len_avg > 300e3 && to - from > 200e3) ram_slot(now + (i64)from, now + (i64)to); else ram_slot(0, 0);
+}
+static void slot_wait(i64 ns) { // vừa chờ xong ns
+    if (ns <= atomic_load(&wait_len)) return;
+    const i64 off = mono() - ns - atomic_load(&shown_at);
+    atomic_store(&wait_off, off > 0 ? off : 0); atomic_store(&wait_len, ns);
+}
+static _Atomic bool tight;                            // máy sắp thiếu RAM: không giữ thêm khung đệm
+static void pressure_changed(int level) { if (level >= 2) atomic_store(&tight, true); else if (!level) atomic_store(&tight, false); } // mở lại khi đã hết hẳn, không nhấp nháy ở mức 1
+
 // ---- nơi trình khung gọi ----
 void frame_session(const char *exe) { if (exe) snprintf(exe_path, sizeof exe_path, "%s", exe); }
 void frame_gpu_name(const char *name) { if (name && *name) { pthread_mutex_lock(&mu); snprintf(gpu_name, sizeof gpu_name, "%s", name); for (char *s = gpu_name; *s; s++) if (*s == '\n') *s = ' '; pthread_mutex_unlock(&mu); } }
@@ -247,10 +275,11 @@ void frame_present(void) {
     }
     last_at = now;
     nhip_open(led, f + 1, now);
+    slot_learn(mono());
     atomic_store_explicit(&frame_no, f + 1, memory_order_release);
     pthread_mutex_unlock(&mu);
 }
-void frame_wait_gpu(u64 ns) { if (led) nhip_add(led, atomic_load_explicit(&frame_no, memory_order_relaxed), NHIP_GPU_WAIT, to_ticks(ns)); }
+void frame_wait_gpu(u64 ns) { slot_wait((i64)ns); if (led) nhip_add(led, atomic_load_explicit(&frame_no, memory_order_relaxed), NHIP_GPU_WAIT, to_ticks(ns)); }
 void frame_gpu_busy(u64 ns) { if (led) nhip_add(led, atomic_load_explicit(&frame_no, memory_order_relaxed), NHIP_GPU_BUSY, to_ticks(ns)); }
 void frame_submit(void) {
     core_follow();
@@ -261,8 +290,10 @@ void frame_submit(void) {
 // Khung đệm thêm chỉ có ích khi CPU và GPU thay nhau chờ. GPU là chỗ nghẽn (CPU ngủ chờ GPU gần hết khung) hoặc khung đã dài
 // thì khung thêm chỉ nằm xếp hàng và làm điều khiển trễ đi, nên tự hạ.
 int frame_depth(int wanted) {
-    static bool given; static u64 since;
+    static bool given; static u64 since; static _Atomic bool asked;
     if (!opt_on(OPT_SYNC_BUFFER)) return wanted;
+    if (ram_watch && !atomic_exchange_explicit(&asked, true, memory_order_relaxed)) ram_watch(pressure_changed);
+    if (atomic_load_explicit(&tight, memory_order_relaxed) || (ram_pressure && ram_pressure() >= 2)) return wanted; // khung thêm là thêm một bộ ảnh và khối upload đang bay
     pthread_mutex_lock(&mu);
     if (sum.n >= WARM && sum.n >= since) {
         const double share = avg_ms > 0 ? avg_wait / avg_ms : 0, late = (wanted + 1) * avg_ms;
@@ -294,6 +325,7 @@ i64 frame_next_time(i64 now, i64 period) {
     }
     seen = sum.n;
     pthread_mutex_unlock(&mu);
+    if (ram_slot && at - now > 200000) ram_slot(now, at); // nơi gọi sẽ ngủ tới at: khe chắc chắn
     return at;
 }
 

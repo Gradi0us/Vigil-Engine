@@ -187,8 +187,10 @@ static void loader(void) {
     // API set
     T("API set trỏ về DLL chủ", LoadLibraryA("api-ms-win-core-synch-l1-2-0") == kb && GetModuleHandleA("api-ms-win-core-file-l1-2-99.dll") == kb && GetProcAddress(kb, "WaitOnAddress")); T("API set không có thật", !LoadLibraryA("api-ms-win-core-synch-l1-9-0.dll") && GetLastError() == ERROR_MOD_NOT_FOUND && !LoadLibraryA("ext-ms-win-khongco-l1-1-0.dll"));
     // PEB: kernel32 phải có trong danh sách, và đứng thứ ba theo thứ tự nạp
+#ifdef _WIN64
     BYTE *peb = (BYTE *)__readgsqword(0x60), *ldr = *(BYTE **)(peb + 0x18); LIST_ENTRY *h = (LIST_ENTRY *)(ldr + 0x10), *l = h->Flink; int count = 0, third = 0; for (; l != h && count < 500; l = l->Flink) if (++count == 3) third = *(void **)((BYTE *)l + 0x30) == (void *)k;
     T("danh sách module trong PEB", *(void **)(peb + 0x10) == (void *)GetModuleHandleA(NULL) && third && count >= 4 && count < 500);
+#endif
 
     GetModuleFileNameA(NULL, exe, sizeof exe); strcpy(dir, exe); PathRemoveFileSpecA(dir); CreateDirectoryA("C:\\nap", NULL); CreateDirectoryA("C:\\nap\\phu", NULL);
     make_dll("C:\\nap\\thu.dll", NULL, 0); T("LoadLibrary", (m = LoadLibraryA("C:\\nap\\thu.dll")) != NULL); if (!m) return;

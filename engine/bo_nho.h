@@ -24,3 +24,16 @@ void ram_tidy(u64 (*fn)(int level));              // gọi chừng 2 giây một
 u64 ram_present(u64 at, u64 size);                // số byte đang nằm trong RAM thật của khoảng này
 u64 ram_used(u64 at, u64 size);                   // như trên, kể cả phần đang ở swap
 void ram_cool(u64 at, u64 size);                  // chương trình nói khoảng này chưa cần: để máy lấy lại trước. Dữ liệu còn nguyên
+
+// ---- mem.khe: việc dọn chỉ chạy trong khe trống của khung ----
+// Khe là lúc luồng trình khung đang ngủ chờ (nhịp trình, vsync, fence) hoặc mọi luồng của game đều đang ngủ. Không có khung nào thì mọi thứ chạy tự do như cũ.
+bool ram_yield(void);                             // hàm dọn gọi giữa hai miếng (mỗi miếng dưới 100 µs), lúc KHÔNG giữ khóa mà luồng game cần. Hết khe thì ngủ tới khe sau; luôn trả true. Gọi ngoài luồng dọn thì về ngay
+void ram_free(void *p, u64 n);                    // munmap từng miếng: bỏ trang trước, nên khóa ghi của bản đồ bộ nhớ chỉ bị giữ rất ngắn
+void ram_hurry(int d);                            // +1 trước khi chờ một khóa mà luồng dọn có thể đang giữ, -1 khi đã có: luồng dọn khỏi ngủ chờ khe
+void ram_slot(i64 from, i64 to);                  // dieu_phoi.c: khoảng (ns, CLOCK_MONOTONIC) mà luồng trình khung sẽ rảnh
+void ram_frame(i64 now);                          // dieu_phoi.c: vừa trình một khung
+void ram_idle(bool on);                           // tùy chọn: ngay trước và ngay sau khi luồng trình khung ngủ chờ GPU hay vsync
+void ram_all_idle(bool on);                       // nt_thread.c: không còn luồng nào của chương trình đang chạy, và khi có luồng dậy
+u64 ram_cap(u64 usual);                           // trần của một cache dựng lại được, theo mức áp lực: 0 nguyên, 1 còn 3/4, 2 còn 1/2, 3 còn 1/4
+void ram_huge(void *p, u64 n);                    // mem.tranglon: xin trang 64 KB (mTHP) hay 2 MB cho vùng sẽ dùng gần hết
+void ram_burst(void);                             // vừa đổi cảnh hay sắp đọc dồn dập: xem ngay nhóm trang nào đang bị kéo về và kéo nốt cả nhóm

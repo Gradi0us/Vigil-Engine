@@ -593,8 +593,13 @@ F(NtQueryDirectoryFile) { // (handle, event, apc, ctx, *io, ra, cỡ, loại, m�
     if (!last) io[1] = 0;
     io[0] = r; obj_put(&f->o); return r;
 }
-F(NtDeviceIoControlFile) { u64 *io = P(u64, 4); if (io) { io[0] = 0xC0000010u; io[1] = 0; } return 0xC0000010u; }
-F(NtFsControlFile) { u64 *io = P(u64, 4); if (io) { io[0] = 0xC0000010u; io[1] = 0; } return 0xC0000010u; }
+static u64 nt_ioctl(Cpu *c) { // tay cầm, sự kiện, APC, ngữ cảnh, khối trạng thái, mã, vào, cỡ, ra, cỡ
+    u64 *io = P(u64, 4); u32 got = 0, e = nhan2_ioctl ? (u32)nhan2_ioctl(arg(c, 0), U32(5), P(void, 6), U32(7), P(void, 8), U32(9), &got) : 1;
+    u32 st = e == 1 ? 0xC0000010u : to_status(e); if (io) { io[0] = st; io[1] = got; }
+    return st;
+}
+F(NtDeviceIoControlFile) { return nt_ioctl(c); }
+F(NtFsControlFile) { return nt_ioctl(c); }
 F(NtAllocateLocallyUniqueId) { static _Atomic u64 n = 0x10000; *P(u64, 0) = atomic_fetch_add(&n, 1); return 0; }
 F(NtAllocateUuids) { random_fill(P(void, 0), 8); return 0; }
 F(NtQueryDefaultLocale) { *P(u32, 1) = LCID_US; return 0; }

@@ -303,13 +303,16 @@ static bool checkpoint(ThreadObj *me) {
 // Phần dưới đỉnh ngăn xếp là rác theo quy ước gọi hàm của Windows x64 (không có vùng đỏ), nhưng vẫn chiếm RAM rồi chiếm swap. Luồng ngủ qua hai lượt dọn thì trả nó về máy.
 // nap: 0 đang chạy, 1 đang ngủ, 2 luồng nền đang dọn; chủ muốn dậy phải đợi nó dọn xong (vài µs).
 void heap_park(void); void heap_unpark(void); // nt_core.c: ngăn heap của luồng này
+static _Atomic int awake;                         // số luồng của chương trình không nằm trong hàm chờ; về 0 là mọi luồng đều ngủ (mem.khe)
 static bool nap_in(ThreadObj *o) {
     if (!o || !opt_on(OPT_MEM_BACK)) return false;
+    if (atomic_fetch_sub_explicit(&awake, 1, memory_order_relaxed) == 1) ram_all_idle(true);
     o->nap_sp = (u64)__builtin_frame_address(0); o->naps++;
     heap_park(); atomic_store_explicit(&o->nap, 1, memory_order_release);
     return true;
 }
 static void nap_out(ThreadObj *o) {
+    if (atomic_fetch_add_explicit(&awake, 1, memory_order_relaxed) == 0) ram_all_idle(false);
     for (u32 e = 1; !atomic_compare_exchange_weak_explicit(&o->nap, &e, 0, memory_order_acquire, memory_order_relaxed); e = 1) sched_yield();
     heap_unpark();
 }
@@ -318,17 +321,19 @@ static u64 drop_below(u64 low, u64 top) { // trả [low, top)
     if (low >= top || (n = ram_used(low, top - low)) < 2 * pg) return 0;
     return madvise((void *)low, top - low, MADV_DONTNEED) ? 0 : n;
 }
-static u64 threads_tidy(int level) {
-    ThreadObj *pick[64]; int n = 0; u64 got = 0;
-    lock(&big);
-    for (ThreadObj *o = threads; o && n < 64; o = o->next) {
-        u32 e = 1; if (atomic_load_explicit(&o->nap, memory_order_acquire) != 1 || !o->t || o->nap_seen == o->naps * 2 + 1) continue;
-        if (o->nap_seen != o->naps * 2 && level < 2) { o->nap_seen = o->naps * 2; continue; }
-        if (atomic_compare_exchange_strong(&o->nap, &e, 2)) { o->nap_seen = o->naps * 2 + 1; pick[n++] = o; }
-    }
-    unlock(&big);
-    for (int i = 0; i < n; i++) {
-        ThreadObj *o = pick[i]; Thread *t = o->t; u64 sp = t->cpu.r[RSP];
+static u64 threads_tidy(int level) { // từng luồng một: luồng nào đang bị dọn mà muốn dậy thì chỉ phải đợi phần của chính nó
+    u64 got = 0;
+    for (int n = 0; n < 64; n++) {
+        ThreadObj *o; ram_yield();
+        lock(&big);
+        for (o = threads; o; o = o->next) {
+            u32 e = 1; if (atomic_load_explicit(&o->nap, memory_order_acquire) != 1 || !o->t || o->nap_seen == o->naps * 2 + 1) continue;
+            if (o->nap_seen != o->naps * 2 && level < 2) { if (!n) o->nap_seen = o->naps * 2; continue; } // chỉ lượt đầu đánh dấu, lượt dọn sau mới lấy
+            if (atomic_compare_exchange_strong(&o->nap, &e, 2)) { o->nap_seen = o->naps * 2 + 1; break; }
+        }
+        unlock(&big);
+        if (!o) break;
+        Thread *t = o->t; u64 sp = t->cpu.r[RSP];
         if (sp > t->stack_low + 65536 && sp <= t->stack_high) got += drop_below(t->stack_low + 32768, sp - 4096); // 32 KB cuối là trang canh. Chừa 4 KB: luồng khác có thể vừa đặt một khung ngay dưới đỉnh rồi mới SetThreadContext
         if (o->host_low && o->nap_sp > o->host_low + 131072) got += drop_below(o->host_low, o->nap_sp - 65536); // chừa chỗ cho park và cho tín hiệu của máy
         atomic_store_explicit(&o->nap, 1, memory_order_release);
@@ -772,7 +777,7 @@ static void thread_done(ThreadObj *o) {
     if (!o->done) { o->done = true; signal_obj(&o->w, &k); }
     unlock(&big); wakes_run(&k);
     atomic_store(&o->gone, 1); futex_wake(&o->gone, INT_MAX);
-    if (!o->host && atomic_fetch_sub(&live, 1) == 1) process_exit(o->code); // luồng cuối cùng kết thúc thì tiến trình kết thúc
+    if (!o->host && (atomic_fetch_sub(&awake, 1), atomic_fetch_sub(&live, 1)) == 1) process_exit(o->code); // luồng cuối cùng kết thúc thì tiến trình kết thúc
 }
 void modules_forget(Thread *t) __attribute__((weak)); // pe.c: bỏ t khỏi danh sách và trả TLS tĩnh của nó, không gọi DllMain
 static void *thread_main(void *p) {
@@ -828,14 +833,14 @@ static ThreadObj *spawn(u64 stack, u64 start, u64 param, void (*native)(void *),
     if (id) *id = o->id;
     if (handle) { obj_ref(&o->w.o); if (!(*handle = handle_new(&o->w.o))) obj_put(&o->w.o); }
     o->stack_bytes = t->stack_high - t->stack_low; ram_add(RAM_STACK, (i64)o->stack_bytes);
-    if (!o->host && atomic_fetch_add(&live, 1) == 15) { ram_tidy(threads_tidy); ram_start(); } // từ 16 luồng trở lên thì phần ngăn xếp bỏ không mới đáng dọn
+    if (!o->host && (atomic_fetch_add(&awake, 1), atomic_fetch_add(&live, 1)) == 15) { ram_tidy(threads_tidy); ram_start(); } // từ 16 luồng trở lên thì phần ngăn xếp bỏ không mới đáng dọn
     pthread_t p; pthread_attr_t a;
     pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 4 << 20);
     int r = pthread_create(&p, &a, thread_main, t);
     pthread_attr_destroy(&a);
     if (!r) return o; // chỉ để biết là được: luồng có thể đã xong
     ram_add(RAM_STACK, -(i64)o->stack_bytes);
-    if (!o->host) atomic_fetch_sub(&live, 1);
+    if (!o->host) { atomic_fetch_sub(&awake, 1); atomic_fetch_sub(&live, 1); }
     if (handle && *handle) handle_close(*handle), *handle = 0;
     lock(&big); *o->link = o->next; if (o->next) o->next->link = o->link; unlock(&big);
     t->obj = NULL; thread_free(t); obj_put(&o->w.o);

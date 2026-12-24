@@ -542,9 +542,10 @@ F(CryptImportPublicKeyInfo) { Rsa *r = spki_rsa(c, P(u8, 2)); return r ? rsa_key
 F(CryptImportPublicKeyInfoEx) { Rsa *r = spki_rsa(c, P(u8, 2)); return r ? rsa_key(c, r, P(u64, 6)) : 0; }
 F(CryptImportPublicKeyInfoEx2) { Rsa *r = spki_rsa(c, P(u8, 1)); return r ? rsa_key(c, r, P(u64, 4)) : 0; }
 static u64 decode_out(Cpu *c, const void *v, u32 n, u32 fl, u64 out, u32 *pn) { u32 cap; if (!pn) return fail(c, E_PARAM); cap = *pn; *pn = n; if (fl & 0x8000) { void *m = heap_alloc(&proc_heap, n, false); memcpy(m, v, n); *(u64 *)out = (u64)m; return 1; } if (!out) return 1; if (cap < n) return fail(c, 234); memcpy((void *)out, v, n); return 1; }
+extern u64 crypt_decode_more(Cpu *, u64, const u8 *, u32, u32, u64, u32 *) __attribute__((weak)); // nt_them_mang2.c: các kiểu còn lại
 static u64 decode_object(Cpu *c, u64 type, const u8 *p, u32 n, u32 fl, u64 out, u32 *pn) {
     u8 t; const u8 *v, *e = p + n; u32 k;
-    if (type >= 0x10000) { const char *s = (const char *)type; if (!strcmp(s, "1.2.840.113549.1.1.1")) type = 19; else return fail(c, 2); }
+    if (type >= 0x10000) { const char *s = (const char *)type; if (!strcmp(s, "1.2.840.113549.1.1.1")) type = 19; else return crypt_decode_more ? crypt_decode_more(c, type, p, n, fl, out, pn) : fail(c, 2); }
     if (type == 19) { Rsa *r = rsa_der(p, n); u8 b[1044]; if (!r) return fail(c, 0x8009310bu); u32 h[5] = { 0x206, 0xa400, 0x31415352, r->bytes * 8, r->e.v[0] }, z = 20 + r->bytes; memcpy(b, h, 20); big_to(&r->n, b + 20, r->bytes, true); free(r); return decode_out(c, b, z, fl, out, pn); } // RSA_CSP_PUBLICKEYBLOB
     if (type == 8) { // X509_PUBLIC_KEY_INFO
         const u8 *al, *bs, *oid; u32 an, bn, on; if (!der_next(&p, e, &t, &v, &k) || t != 0x30) return fail(c, 0x8009310bu); p = v; e = v + k; if (!der_next(&p, e, &t, &al, &an) || t != 0x30 || !der_next(&p, e, &t, &bs, &bn) || t != 3 || !bn) return fail(c, 0x8009310bu);
@@ -553,7 +554,7 @@ static u64 decode_object(Cpu *c, u64 type, const u8 *p, u32 n, u32 fl, u64 out, 
         u32 rest = (u32)(al + an - q), need = 48 + (u32)s + 1 + rest + bn - 1, cap; if (!pn) return fail(c, E_PARAM); cap = *pn; *pn = need; u8 *o = (u8 *)out; if (fl & 0x8000) { o = heap_alloc(&proc_heap, need, false); *(u64 *)out = (u64)o; } else { if (!out) return 1; if (cap < need) return fail(c, 234); }
         u8 *d = o + 48; memset(o, 0, 48); *(u64 *)(o + 0) = (u64)d; memcpy(d, name, s + 1); d += s + 1; *(u32 *)(o + 8) = rest; *(u64 *)(o + 16) = (u64)d; memcpy(d, q, rest); d += rest; *(u32 *)(o + 24) = bn - 1; *(u64 *)(o + 32) = (u64)d; memcpy(d, bs + 1, bn - 1); *(u32 *)(o + 40) = bs[0]; return 1;
     }
-    return fail(c, 2); // kiểu chưa đọc được
+    return crypt_decode_more ? crypt_decode_more(c, type, p, n, fl, out, pn) : fail(c, 2);
 }
 F(CryptDecodeObject) { return decode_object(c, arg(c, 1), P(u8, 2), U32(3), U32(4) & ~0x8000u, arg(c, 5), P(u32, 6)); }
 F(CryptDecodeObjectEx) { return decode_object(c, arg(c, 1), P(u8, 2), U32(3), U32(4), arg(c, 6), P(u32, 7)); }

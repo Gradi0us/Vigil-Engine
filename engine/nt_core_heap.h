@@ -117,7 +117,7 @@ static Slab *slab_new(void) {
                 u8 *q = (u8 *)(((u64)p + BAY - 1) & ~(u64)(BAY - 1));
                 if (q > p) munmap(p, (size_t)(q - p));
                 if (q < p + BAY) munmap(q + BAY, (size_t)(p + BAY - q));
-                if (opt_on(OPT_MEM_HUGE)) madvise(q, BAY, MADV_HUGEPAGE);
+                ram_huge(q, BAY);
                 for (int i = BAY / SLAB; i--;) slab_bin[slab_bin_n++] = (Slab *)(q + i * SLAB);
             }
         }
@@ -132,7 +132,7 @@ static Slab *slab_new(void) {
 static void slab_free(Slab *s) {
     ram_add(RAM_HEAP, -SLAB);
     if (s->mapped) {
-        madvise(s, SLAB, MADV_DONTNEED);
+        ram_yield(); madvise(s, SLAB, MADV_DONTNEED);
         pthread_mutex_lock(&slab_mu); bool kept = slab_bin_n < 4096; if (kept) slab_bin[slab_bin_n++] = s; pthread_mutex_unlock(&slab_mu);
         if (!kept) munmap(s, SLAB);
     } else if (!WOW_ON) free(s); else munmap(s, SLAB);
@@ -151,7 +151,7 @@ static Huge *big_new(u64 n, bool zero) {
         pthread_mutex_unlock(&keep_mu);
         if (g && zero) memset(g, 0, n);
     }
-    if (!g) { g = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0); if (g == MAP_FAILED) return NULL; if (opt_on(OPT_MEM_HUGE) && len >= 4 << 20) madvise(g, len, MADV_HUGEPAGE); }
+    if (!g) { g = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0); if (g == MAP_FAILED) return NULL; if (len >= 4 << 20) ram_huge(g, len); }
     g->maps = len; ram_add(RAM_HEAP, (i64)len);
     return g;
 }
@@ -170,10 +170,11 @@ static void big_free(Huge *g) {
     if (keep_all > 8 << 20) ram_start(); // cần luồng nền để thứ giữ tạm không nằm lại mãi
 }
 static u64 keep_drop(u32 older) { // trả các khối đã nằm lại quá older lượt
-    u64 got = 0;
+    u64 got = 0, n[KEEP_N]; Huge *g[KEEP_N]; int k = 0;
     pthread_mutex_lock(&keep_mu);
-    for (int i = 0; i < KEEP_N; i++) if (keep[i].g && keep[i].age++ >= older) { munmap(keep[i].g, keep[i].n); keep_all -= keep[i].n; got += keep[i].n; keep[i].g = NULL; }
+    for (int i = 0; i < KEEP_N; i++) if (keep[i].g && keep[i].age++ >= older) { g[k] = keep[i].g; got += n[k++] = keep[i].n; keep_all -= keep[i].n; keep[i].g = NULL; }
     pthread_mutex_unlock(&keep_mu);
+    while (k--) ram_free(g[k], n[k]); // ngoài khóa: trả 32 MB mất vài ms, HeapFree của game không được chờ chừng ấy
     return got;
 }
 static bool big_linked(Heap *h) { return h != &proc_heap || opt_on(OPT_MEM_HEAP); } // bản không tối ưu: heap của tiến trình không nối khối, cho khỏi tốn khóa
@@ -253,18 +254,23 @@ static void *heap_realloc(Heap *h, void *p, u64 n, bool zero, bool in_place) {
 }
 
 // ---- trả RAM về máy (mem.tra) ----
-static Heap *heap_list; static pthread_mutex_t tidy_mu = PTHREAD_MUTEX_INITIALIZER; // tidy_mu: mỗi lúc một người dọn, và heap không bị hủy giữa chừng
-static void lane_flush(Heap *h, Lane *l) { // dồn hết khối trống trong ngăn về kho chung. Người gọi đang là chủ của ngăn
-    for (u32 k = 0; k < CLS_N; k++) {
+static Heap *heap_list; static pthread_mutex_t tidy_mu = PTHREAD_MUTEX_INITIALIZER; // giữ danh sách heap, và heap không bị hủy giữa chừng. Luồng game cũng lấy, nên không bao giờ ngủ khi đang giữ
+static pthread_mutex_t clean_mu = PTHREAD_MUTEX_INITIALIZER; // mỗi lúc một người dọn. Lấy trước tidy_mu
+static bool lane_flush(Heap *h, Lane *l, u32 most) { // dồn khối trống trong ngăn về kho chung. Người gọi đang là chủ của ngăn. false: đã qua most khối mà chưa hết, vì chủ thật có thể đang đợi dậy
+    for (u32 k = 0, seen = 0; k < CLS_N; k++) {
         void *p = l->head[k], *q = p; if (!p) continue;
+        if (seen && seen + l->n[k] > most) return false;
+        seen += l->n[k];
         while (NEXT_FREE(q)) q = NEXT_FREE(q);
         pthread_mutex_lock(&h->mu); NEXT_FREE(q) = h->pool[k]; h->pool[k] = p; atomic_fetch_add_explicit(&h->pooled[k], l->n[k], memory_order_relaxed); pthread_mutex_unlock(&h->mu);
         l->head[k] = NULL; l->n[k] = 0;
     }
+    return true;
 }
 // Phiến nào mọi khối đều nằm trong kho thì trả. Cả kho được tháo ra trong một nhịp khóa ngắn rồi mới đếm, nên luồng khác không phải chờ: cùng lắm chúng cắt thêm phiến mới.
-static u64 heap_release(Heap *h) { // đang giữ tidy_mu
-    static u32 turn; void *list[CLS_N]; u32 left[CLS_N]; Slab *dead = NULL; u64 got = 0; turn++;
+static u64 slabs_free(Slab *dead) { u64 got = 0; for (Slab *n; dead; dead = n) { n = dead->next; slab_free(dead); got += SLAB; } return got; }
+static Slab *heap_release(Heap *h) { // đang giữ clean_mu; trả danh sách phiến đã gỡ, nơi gọi đưa cho slabs_free khi không còn giữ tidy_mu
+    static u32 turn; void *list[CLS_N]; u32 left[CLS_N]; Slab *dead = NULL; turn++;
     pthread_mutex_lock(&h->mu);
     for (u32 k = 0; k < CLS_N; k++) { list[k] = h->pool[k]; h->pool[k] = NULL; atomic_store_explicit(&h->pooled[k], 0, memory_order_relaxed); }
     pthread_mutex_unlock(&h->mu);
@@ -279,21 +285,24 @@ static u64 heap_release(Heap *h) { // đang giữ tidy_mu
         if (!keep_head) continue;
         pthread_mutex_lock(&h->mu); NEXT_FREE(keep_tail) = h->pool[k]; h->pool[k] = keep_head; atomic_fetch_add_explicit(&h->pooled[k], left[k], memory_order_relaxed); pthread_mutex_unlock(&h->mu);
     }
-    for (Slab *n; dead; dead = n) { n = dead->next; slab_free(dead); got += SLAB; }
-    return got;
+    return dead;
 }
 static u64 pool_bytes(Heap *h) { u64 n = 0; for (u32 k = 0; k < CLS_N; k++) n += (u64)atomic_load_explicit(&h->pooled[k], memory_order_relaxed) * cls_cap(k); return n; }
 static u64 heap_tidy(int level) { // luồng nền gọi. level 9: chương trình tự xin (HeapCompact)
     static u64 last[2]; u64 got = keep_drop(level ? 0 : 1);
-    pthread_mutex_lock(&tidy_mu);
+    pthread_mutex_lock(&clean_mu);
     pthread_mutex_lock(&lane_mu); Lane *l = lane_all; pthread_mutex_unlock(&lane_mu);
     for (; l; l = l->all) { // ngăn không bao giờ bị giải phóng nên đi danh sách không cần khóa
-        u32 e = 1; if (atomic_load_explicit(&l->nap, memory_order_relaxed) != 1 || !atomic_compare_exchange_strong(&l->nap, &e, 2)) continue;
-        if (l->seen == l->naps || level > 1) { if (l->seen == l->naps) l->seen--; lane_flush(&proc_heap, l); } else l->seen = l->naps; // vẫn giấc ngủ của lượt trước: ngủ lâu rồi
-        atomic_store_explicit(&l->nap, 1, memory_order_release);
+        for (bool done = false; !done;) {
+            u32 e = 1; if (atomic_load_explicit(&l->nap, memory_order_relaxed) != 1) break;
+            ram_yield(); if (!atomic_compare_exchange_strong(&l->nap, &e, 2)) break;
+            done = true;
+            if (l->seen == l->naps || level > 1) { if (lane_flush(&proc_heap, l, 512)) { if (l->seen == l->naps) l->seen--; } else done = false; } else l->seen = l->naps; // vẫn giấc ngủ của lượt trước: ngủ lâu rồi
+            atomic_store_explicit(&l->nap, 1, memory_order_release);
+        }
     }
     u64 now = pool_bytes(&proc_heap);
-    if (now >= SLAB && (level || now > last[0] + last[0] / 8 || now + now / 8 < last[0])) { got += heap_release(&proc_heap); now = pool_bytes(&proc_heap); }
+    if (now >= SLAB && (level || now > last[0] + last[0] / 8 || now + now / 8 < last[0])) { ram_yield(); got += slabs_free(heap_release(&proc_heap)); now = pool_bytes(&proc_heap); }
     last[0] = now;
     pthread_mutex_lock(&lane_mu); l = lane_all; pthread_mutex_unlock(&lane_mu);
     for (; l; l = l->all) { // phiến đang cắt dở của luồng ngủ mà không còn khối nào sống: buông ra, lượt sau trả
@@ -301,16 +310,23 @@ static u64 heap_tidy(int level) { // luồng nền gọi. level 9: chương trì
         if ((s = l->slab) && s->idle && s->idle == atomic_load(&s->cut)) { l->slab = NULL; l->at = l->end = NULL; atomic_store_explicit(&s->busy, 0, memory_order_release); last[0] = 0; }
         atomic_store_explicit(&l->nap, 1, memory_order_release);
     }
-    for (Heap *h = heap_list; h; h = h->next) {
-        if (!h->lane) continue;
-        if (level) for (int i = 0; i < LANES; i++) { u32 e = 0; if (atomic_compare_exchange_strong(&h->lane[i].busy, &e, 1)) { lane_flush(h, &h->lane[i]); atomic_store_explicit(&h->lane[i].busy, 0, memory_order_release); } }
-        if (pool_bytes(h) >= (level ? SLAB : 1 << 20)) got += heap_release(h);
+    for (u32 nth = 0;; nth++) { // từng heap một, thả khóa giữa hai heap: HeapCreate và HeapDestroy của game không phải chờ cả lượt dọn
+        ram_yield(); pthread_mutex_lock(&tidy_mu);
+        Heap *h = heap_list; for (u32 i = 0; h && i < nth; i++) h = h->next;
+        if (!h) { pthread_mutex_unlock(&tidy_mu); break; }
+        Slab *dead = NULL;
+        if (h->lane) {
+            if (level) for (int i = 0; i < LANES; i++) { u32 e = 0; if (atomic_compare_exchange_strong(&h->lane[i].busy, &e, 1)) { lane_flush(h, &h->lane[i], 512); atomic_store_explicit(&h->lane[i].busy, 0, memory_order_release); } }
+            if (pool_bytes(h) >= (level ? SLAB : 1 << 20)) dead = heap_release(h);
+        }
+        pthread_mutex_unlock(&tidy_mu);
+        got += slabs_free(dead);
     }
-    pthread_mutex_unlock(&tidy_mu);
+    pthread_mutex_unlock(&clean_mu);
     return got;
 }
 __attribute__((constructor)) static void heap_tidy_on(void) { ram_tidy(heap_tidy); }
-static u64 heap_compact(void) { if (my_lane) lane_flush(&proc_heap, my_lane); u64 n = heap_tidy(9); if (n) opt_count(OPT_MEM_BACK, n); return n; }
+static u64 heap_compact(void) { if (my_lane) lane_flush(&proc_heap, my_lane, ~0u); ram_hurry(1); u64 n = heap_tidy(9); ram_hurry(-1); if (n) opt_count(OPT_MEM_BACK, n); return n; }
 
 static Heap *heap_new(u32 flags) {
     Heap *h = calloc(1, sizeof *h); if (!h) return NULL;

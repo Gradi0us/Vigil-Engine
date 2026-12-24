@@ -1,6 +1,7 @@
 // Đo lớp tối ưu RAM. Không tham số: tự kiểm các hàm bộ nhớ (mã thoát là số phép hỏng).
 //   ram.exe a [MB cấp] [MB nóng] [giây]   phần nóng theo khung 16 ms, phần còn lại để nguội
 //   ram.exe b    cấp và thả nhiều cỡ rồi để yên      ram.exe c [MB]   nạp tệp lớn      ram.exe d   64 luồng ngủ
+//   ram.exe f [giây] [luồng]   nhiều luồng cấp, thả, đọc tệp, đổi quyền, bỏ trang lẫn lộn, mỗi khối có dấu riêng để soát
 //   ram.exe e [MB]   xin dần tới khi máy báo thiếu RAM (chỉ chạy trong nhóm có giới hạn)
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
@@ -67,7 +68,11 @@ static void self_test(void) {
     PERFORMANCE_INFORMATION pi; T("GetPerformanceInfo", K32GetPerformanceInfo(&pi, sizeof pi) && pi.PageSize == 4096 && pi.PhysicalTotal * 4096 == m.ullTotalPhys && pi.CommitTotal <= pi.CommitLimit && pi.ThreadCount >= 1);
     HANDLE lo = CreateMemoryResourceNotification(LowMemoryResourceNotification), hi = CreateMemoryResourceNotification(HighMemoryResourceNotification); BOOL a = 9, c = 9;
     T("CreateMemoryResourceNotification", lo && hi && QueryMemoryResourceNotification(lo, &a) && QueryMemoryResourceNotification(hi, &c) && !(a && c)); T("chờ trên hai sự kiện khớp với hỏi thẳng", (WaitForSingleObject(lo, 0) == WAIT_OBJECT_0) == a && (WaitForSingleObject(hi, 0) == WAIT_OBJECT_0) == c); CloseHandle(lo); CloseHandle(hi);
-    FILETIME i1, k1, u1, i2, k2, u2; GetSystemTimes(&i1, &k1, &u1); double t = now(); while (now() - t < 60) { } GetSystemTimes(&i2, &k2, &u2); T("GetSystemTimes tăng", CompareFileTime(&u2, &u1) >= 0 && CompareFileTime(&k2, &k1) >= 0 && (CompareFileTime(&u2, &u1) > 0 || CompareFileTime(&k2, &k1) > 0));
+    FILETIME i1, k1, u1, i2, k2, u2; GetSystemTimes(&i1, &k1, &u1); double t = now(); while (now() - t < 60) { } GetSystemTimes(&i2, &k2, &u2); { ULONGLONG id = ((ULONGLONG)i2.dwHighDateTime << 32 | i2.dwLowDateTime), kr = ((ULONGLONG)k2.dwHighDateTime << 32 | k2.dwLowDateTime); T("GetSystemTimes: giờ nhân gồm cả giờ rảnh", kr >= id && id > 0); }
+    { char dir[MAX_PATH], x[MAX_PATH + 20], y[MAX_PATH + 20]; GetTempPathA(MAX_PATH, dir); sprintf(x, "%sram_goc.tmp", dir); sprintf(y, "%sram_noi.tmp", dir); DeleteFileA(y); HANDLE f = CreateFileA(x, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); CloseHandle(f); // máy cấm nối cứng (Android) thì phải báo như FAT32, để bộ cài tự chuyển sang chép
+      SetLastError(0); BOOL ok = CreateHardLinkA(y, x, NULL); T("CreateHardLink được, hoặc báo ổ đĩa không hỗ trợ", ok ? GetFileAttributesA(y) != INVALID_FILE_ATTRIBUTES : GetLastError() == ERROR_INVALID_FUNCTION && GetFileAttributesA(y) == INVALID_FILE_ATTRIBUTES);
+      SetLastError(0); T("CreateHardLink từ tệp không có", !CreateHardLinkA(y, "C:\\khong-co-tep-nay", NULL)); DeleteFileA(x); DeleteFileA(y); }
+    T("GetSystemTimes tăng", CompareFileTime(&u2, &u1) >= 0 && CompareFileTime(&k2, &k1) >= 0 && (CompareFileTime(&u2, &u1) > 0 || CompareFileTime(&k2, &k1) > 0));
 }
 
 static void hot_cold(int all_mb, int hot_mb, int secs) { // nóng nằm rải trong khối lớn theo ô 4 MB, như dữ liệu thật; mỗi khung còn cấp và thả vài MB
@@ -129,10 +134,61 @@ static void squeeze(int most) { // chạy trong nhóm có giới hạn RAM: máy
     printf("E: máy có %.0f MB, lúc đầu báo còn nhiều: %d; báo thiếu sau khi xin %d MB; Offer %lu, Reclaim trả %lu (170 là đã bị lấy), vùng ấy %s\n", (double)m.ullTotalPhys / MB, calm, i, e0, e, z ? "còn dữ liệu" : "đã trống"); bad += i == most || (e == 0 && !z);
     VirtualFree(big, 0, MEM_RELEASE); double t = now(); DWORD w = WaitForSingleObject(hi, 20000); printf("E: trả lại xong, %.1f giây sau báo còn nhiều: %s\n", (now() - t) / 1000, w == WAIT_OBJECT_0 ? "có" : "KHÔNG"); bad += w != WAIT_OBJECT_0;
 }
+// Mỗi luồng giữ một mớ khối, khối nào cũng mang dấu tính từ số riêng của nó; bất kỳ việc dọn nào đụng nhầm thì dấu sai ngay.
+static volatile LONG over_all, wrong, turns; static char tape[MAX_PATH + 40]; static HANDLE priv;
+static ULONGLONG mark(ULONGLONG id, SIZE_T i) { return (id * 0x9E3779B97F4A7C15ull) ^ (i * 0xD6E8FEB86659FD93ull); }
+static void stamp(char *p, SIZE_T n, ULONGLONG id) { for (SIZE_T i = 0; i + 8 <= n; i += 512) *(ULONGLONG *)(p + i) = mark(id, i); }
+static int right(char *p, SIZE_T n, ULONGLONG id) { for (SIZE_T i = 0; i + 8 <= n; i += 512) if (*(ULONGLONG *)(p + i) != mark(id, i)) return 0; return 1; }
+static void miss(const char *what) { if (InterlockedIncrement(&wrong) < 10) { printf("SAI %s\n", what); fflush(stdout); } }
+typedef struct { char *p; SIZE_T n; ULONGLONG id; int kind; } Item; // kind 1 heap chung, 2 heap riêng, 3 VirtualAlloc
+static void drop(Item *a) { if (!a->p) return; if (!right(a->p, a->n, a->id)) miss("nội dung đổi trước khi thả"); if (a->kind == 3 ? !VirtualFree(a->p, 0, MEM_RELEASE) : !HeapFree(a->kind == 1 ? GetProcessHeap() : priv, 0, a->p)) miss("thả"); a->p = NULL; }
+static DWORD WINAPI mixer(LPVOID arg) {
+    ULONGLONG s = 0x1234567 + (ULONGLONG)(INT_PTR)arg * 7919, id = (ULONGLONG)(INT_PTR)arg << 40; Item it[48]; memset(it, 0, sizeof it); LONG n = 0; HMODULE k = GetModuleHandleA("kernel32"); Take discard = (Take)(void *)GetProcAddress(k, "DiscardVirtualMemory"); Offer offer = (Offer)(void *)GetProcAddress(k, "OfferVirtualMemory"); Take reclaim = (Take)(void *)GetProcAddress(k, "ReclaimVirtualMemory");
+#define R() (s ^= s << 13, s ^= s >> 7, s ^= s << 17, s >> 11)
+    HANDLE f = CreateFileA(tape, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    while (!over_all) {
+        Item *a = &it[R() % 48]; int what = (int)(R() % 16); DWORD old, got;
+        if (!a->p) { // cấp
+            a->id = ++id; a->kind = 1 + (int)(R() % 3); a->n = a->kind == 3 ? (1 + R() % 32) * 65536 : R() % 8 ? 16 + R() % 6000 : 1000000 + R() % 1500000;
+            a->p = a->kind == 3 ? VirtualAlloc(NULL, a->n, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) : HeapAlloc(a->kind == 1 ? GetProcessHeap() : priv, R() % 2 ? HEAP_ZERO_MEMORY : 0, a->n);
+            if (!a->p) { miss("cấp"); continue; }
+            if (a->kind == 3) for (SIZE_T i = 0; i < a->n; i += 4096) if (a->p[i]) { miss("trang mới cấp khác 0"); break; }
+            stamp(a->p, a->n, a->id);
+        } else if (what < 5) drop(a);
+        else if (what < 8) { if (!right(a->p, a->n, a->id)) miss("nội dung khối đang sống"); }
+        else if (what == 8 && a->kind != 3) { SIZE_T z = a->n * 2 > 3000000 ? a->n / 2 : a->n * 2; char *q = HeapReAlloc(a->kind == 1 ? GetProcessHeap() : priv, 0, a->p, z); if (!q) miss("HeapReAlloc"); else { a->p = q; if (!right(q, z < a->n ? z : a->n, a->id)) miss("nội dung sau HeapReAlloc"); a->n = z; stamp(q, z, a->id); } }
+        else if (what < 11 && a->kind == 3) { // khóa quyền một khúc rồi mở lại
+            SIZE_T o = R() % (a->n / 4096) * 4096, z = 4096 + R() % ((a->n - o) / 4096) * 4096; if (!VirtualProtect(a->p + o, z, R() % 2 ? PAGE_NOACCESS : PAGE_READONLY, &old) || old != PAGE_READWRITE) miss("VirtualProtect"); if (R() % 4 == 0) Sleep(0); if (!VirtualProtect(a->p + o, z, PAGE_READWRITE, &old)) miss("mở quyền"); if (!right(a->p, a->n, a->id)) miss("nội dung sau VirtualProtect");
+        } else if (what < 13 && a->kind == 3) { // bỏ rồi ghi lại; phần không bỏ phải nguyên
+            SIZE_T o = R() % (a->n / 4096) * 4096, z = a->n - o; if (what == 11 ? discard(a->p + o, z) != 0 : offer(a->p + o, z, 1 + (DWORD)(R() % 4)) != 0) miss("Discard, Offer"); if (!right(a->p, o, a->id)) miss("phần không bỏ");
+            if (what == 12) { DWORD e = reclaim(a->p + o, z); if (e && e != ERROR_BUSY) miss("Reclaim"); if (!e && !right(a->p, a->n, a->id)) miss("Reclaim báo còn mà mất"); }
+            stamp(a->p, a->n, a->id);
+        } else if (what == 13 && a->n >= 65536) { // đọc tệp đè lên rồi soát từng số
+            SIZE_T z = a->n < 1048576 ? a->n : 1048576, at = R() % 1024 * 4096; SetFilePointer(f, (LONG)at, NULL, FILE_BEGIN); if (!ReadFile(f, a->p, (DWORD)z, &got, NULL) || got != z) miss("ReadFile"); else for (SIZE_T i = 0; i + 4 <= z; i += 260) if (*(DWORD *)(a->p + i) != (DWORD)((at + i) / 4 * 2654435761u)) { miss("nội dung tệp"); break; }
+            stamp(a->p, a->n, a->id);
+        } else if (what == 14 && R() % 64 == 0) { if (R() % 2) HeapCompact(GetProcessHeap(), 0); else SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1); }
+        else if (what == 15 && R() % 16 == 0) Sleep(1 + (DWORD)(R() % 20));
+        n++;
+    }
+    for (int i = 0; i < 48; i++) drop(&it[i]);
+    CloseHandle(f); InterlockedExchangeAdd(&turns, n); return 0;
+}
+static void mix(int secs, int many) {
+    HANDLE t[64]; DWORD n; char dir[MAX_PATH]; GetTempPathA(MAX_PATH, dir); sprintf(tape, "%sram_tron.bin", dir); HANDLE f = CreateFileA(tape, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); DWORD *w = malloc(MB); for (DWORD i = 0; i < 5; i++) { for (DWORD j = 0; j < MB / 4; j++) w[j] = (i * (DWORD)(MB / 4) + j) * 2654435761u; WriteFile(f, w, (DWORD)MB, &n, NULL); } CloseHandle(f); free(w);
+    priv = HeapCreate(0, 0, 0); double r0 = own(), top = 0; if (many > 64) many = 64;
+    for (int round = 0; round < 2; round++) { // hai lượt y như nhau: lượt sau mà còn to hơn lượt trước là rò
+        over_all = 0; for (int i = 0; i < many; i++) t[i] = CreateThread(NULL, 0, mixer, (LPVOID)(INT_PTR)(i + 1 + round * 64), 0, NULL);
+        double a = now(); while (now() - a < secs * 500.0) { Sleep(100); double z = own(); if (z > top) top = z; }
+        over_all = 1; WaitForMultipleObjects((DWORD)many, t, TRUE, INFINITE); for (int i = 0; i < many; i++) CloseHandle(t[i]);
+        HeapCompact(priv, 0); HeapCompact(GetProcessHeap(), 0); Sleep(5000); HeapCompact(GetProcessHeap(), 0);
+        printf("F: lượt %d: %ld việc, đỉnh %.0f MB, xong còn %.1f MB (lúc đầu %.1f)\n", round + 1, turns, top, own(), r0); fflush(stdout); if (own() - r0 > 40) { printf("SAI rò RAM\n"); wrong++; }
+    }
+    HeapDestroy(priv); DeleteFileA(tape); printf("F: %ld sai\n", wrong); bad += wrong;
+}
 int main(int argc, char **argv) {
     char k = argc > 1 ? argv[1][0] : 0; SetConsoleOutputCP(65001);
     if (k == 'a') hot_cold(argc > 2 ? atoi(argv[2]) : 2048, argc > 3 ? atoi(argv[3]) : 200, argc > 4 ? atoi(argv[4]) : 20);
-    else if (k == 'b') churn(); else if (k == 'c') load(argc > 2 ? atoi(argv[2]) : 256); else if (k == 'd') sleepers(); else if (k == 'e') squeeze(argc > 2 ? atoi(argv[2]) : 2000);
+    else if (k == 'b') churn(); else if (k == 'c') load(argc > 2 ? atoi(argv[2]) : 256); else if (k == 'd') sleepers(); else if (k == 'f') mix(argc > 2 ? atoi(argv[2]) : 60, argc > 3 ? atoi(argv[3]) : 16); else if (k == 'e') squeeze(argc > 2 ? atoi(argv[2]) : 2000);
     else { self_test(); printf("%d phép thử, %d sai\n", total, bad); }
     return bad;
 }

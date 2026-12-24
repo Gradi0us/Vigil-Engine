@@ -569,14 +569,12 @@ static void *lease_main(void *unused) {
     for (;;) if (sigwaitinfo(&s, &i) > 0) lease_split(i.si_fd);
     return NULL;
 }
-static bool lease_ready(void) { // luồng canh có tín hiệu riêng, chặn sẵn trước khi sinh ra
-    static pthread_once_t once = PTHREAD_ONCE_INIT; static int made; void go(void) {
-        sigset_t s, old; pthread_t p; pthread_attr_t a; sigemptyset(&s); sigaddset(&s, lease_signal()); pthread_sigmask(SIG_BLOCK, &s, &old);
-        pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 256 << 10); made = !pthread_create(&p, &a, lease_main, NULL); pthread_attr_destroy(&a); pthread_sigmask(SIG_SETMASK, &old, NULL);
-        for (int k = 0; made && k < 200 && !atomic_load(&lease_tid); k++) usleep(500);
-    }
-    pthread_once(&once, go); return atomic_load(&lease_tid) != 0;
+static void lease_start(void) { // luồng canh có tín hiệu riêng, chặn sẵn trước khi sinh ra
+    sigset_t s, old; pthread_t p; pthread_attr_t a; sigemptyset(&s); sigaddset(&s, lease_signal()); pthread_sigmask(SIG_BLOCK, &s, &old);
+    pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 256 << 10); const bool made = !pthread_create(&p, &a, lease_main, NULL); pthread_attr_destroy(&a); pthread_sigmask(SIG_SETMASK, &old, NULL);
+    for (int k = 0; made && k < 200 && !atomic_load(&lease_tid); k++) usleep(500);
 }
+static bool lease_ready(void) { static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, lease_start); return atomic_load(&lease_tid) != 0; }
 static int lease_take(int file) { // đang giữ vm_mu. Trả fd đang giữ lease trên tệp này, -1 nếu máy không cho
     struct stat st; struct f_owner_ex who = { F_OWNER_TID, atomic_load(&lease_tid) };
     if (fstat(file, &st) || !S_ISREG(st.st_mode)) return -1;
@@ -612,11 +610,21 @@ static void drop_pages(Region *r, u64 a, u64 e) { // bỏ nội dung, trang vẫ
     if (r->filed && mmap((void *)a, e - a, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) != MAP_FAILED) { region_apply(r, (a - r->base) / PG, (e - a) / PG); span_forget(a, e); }
     else madvise((void *)a, e - a, MADV_DONTNEED);
 }
-static u64 offer_trim(int level UNUSED, void *who UNUSED) { // hàm dọn rẻ nhất: chương trình đã nói không cần
-    u64 got = 0;
-    LOCK(vm_mu);
-    for (u32 i = 0; i < offer_n; i++) { Offer *o = &offers[i]; Region *r; if (o->lost || !(r = region_at(o->at))) continue; got += ram_used(o->at, o->end - o->at); drop_pages(r, o->at, o->end); o->lost = true; }
-    UNLOCK(vm_mu);
+static u64 offer_trim(int level UNUSED, void *who UNUSED) { // hàm dọn rẻ nhất: chương trình đã nói không cần. Từng MB một, thả vm_mu ở giữa cho VirtualAlloc của game chen vào
+    enum { BIT = 1 << 20 }; u64 got = 0;
+    for (bool more = true; more;) {
+        more = false; ram_yield();
+        LOCK(vm_mu);
+        for (u32 i = 0; i < offer_n; i++) {
+            Offer *o = &offers[i]; Region *r; if (o->lost) continue;
+            if (!(r = region_at(o->at))) { o->lost = true; continue; }
+            if (o->end - o->at > BIT && offer_n < offer_cap) { offers[offer_n++] = (Offer){ o->at + BIT, o->end, false }; o->end = o->at + BIT; } // hết chỗ thì bỏ cả mẩu một lần
+            got += ram_used(o->at, o->end - o->at); drop_pages(r, o->at, o->end); o->lost = true;
+            for (u32 j = 0; j < offer_n; j++) if (j != i && offers[j].lost && offers[j].end == o->at) { offers[j].end = o->end; *o = offers[--offer_n]; break; } // nối các mẩu đã bỏ lại
+            more = true; break;
+        }
+        UNLOCK(vm_mu);
+    }
     return got;
 }
 static u32 vm_discardable(u64 a, u64 n, Region **out) { // đang giữ vm_mu. Ba hàm Offer, Reclaim, Discard đòi địa chỉ và cỡ tròn trang, vùng đã cam kết và ghi được
@@ -1257,6 +1265,7 @@ static bool share_ok(const struct stat *st, u32 access, u32 share) { // đang gi
     return true;
 }
 
+extern u64 nhan2_device_open(const char *name, u32 access, u32 *err) __attribute__((weak)); // nt_them_nhan2.c: \\.\PhysicalDriveN, \\.\C:, \\.\CdRom0
 static u64 file_open(Cpu *c, const char *name, u32 access, u32 share, u32 disp, u32 flags) {
     char h[PMAX]; struct stat st; const char *pipe; bool ex = true;
     if (!name || !*name) return failv(c, E_NOPATH, BAD_HANDLE);
@@ -1271,6 +1280,7 @@ static u64 file_open(Cpu *c, const char *name, u32 access, u32 share, u32 disp, 
         if (fd < 0) return failv(c, E_NOFILE, BAD_HANDLE);
         u64 r = handle_from_fd(fd, access, true); set_err(c, 0); return r;
     }
+    if (nhan2_device_open && !strncmp(name, "\\\\.\\", 4)) { u32 e = 0; u64 h2 = nhan2_device_open(name, access, &e); if (h2) { set_err(c, 0); return h2; } if (e) return failv(c, e, BAD_HANDLE); }
     if (disp < 1 || disp > 5) return failv(c, E_PARAM, BAD_HANDLE);
     if (bad_name(name)) return failv(c, E_NAME, BAD_HANDLE);
     bool rd = access & (A_READ | A_EXEC), wr = access & A_WRITE, ap = access & A_APPEND;
@@ -1782,7 +1792,8 @@ AW(ReplaceFile) {
 }
 // Android cấm app tạo liên kết cứng, thẻ nhớ FAT thì không có thứ đó: báo như ổ FAT của Windows để chương trình tự chép. Thư mục không có quyền ghi thì vẫn là "bị từ chối".
 static bool link_barred(const char *to, const char *from) { char d[PMAX]; struct stat st; snprintf(d, sizeof d, "%s", to); char *s = strrchr(d, '/'); if (!s) return false; s[s == d] = 0; return !access(d, W_OK | X_OK) && !stat(from, &st) && S_ISREG(st.st_mode); }
-AW(CreateHardLink) { HOST(a, 0); HOST(b, 1); if (!link(b, a)) return 1; int e = errno; if ((e == EPERM || e == EACCES || e == EOPNOTSUPP) && link_barred(a, b)) return fail(c, E_FUNCTION); return fail(c, e == ENOENT ? path_err(b) : errno_to_win(e)); }
+static bool forced(const char *what);
+AW(CreateHardLink) { HOST(a, 0); HOST(b, 1); if (!forced("link") && !link(b, a)) return 1; int e = forced("link") ? EACCES : errno; if ((e == EPERM || e == EACCES || e == EOPNOTSUPP) && link_barred(a, b)) return fail(c, E_FUNCTION); return fail(c, e == ENOENT ? path_err(b) : errno_to_win(e)); }
 AW(CreateSymbolicLink) { return fail(c, E_NOPRIV); }
 static bool stat_plain(const char *p, struct stat *st) { char f[PMAX], h[PMAX]; return p && *p && opt_on(OPT_IO_DIR) && !path_device(p) && path_plain(p, f, h, sizeof h) >= 0 && !stat(h, st); } // gõ đúng tên thì một lời gọi là đủ
 AW(GetFileAttributes) {
@@ -1951,7 +1962,12 @@ AW(GetVolumePathName) { STR(p, 0); char f[PMAX]; if (!p || !path_full(p, f, size
 AW(SetVolumeLabel) { return fail(c, E_ACCESS); }
 AW(QueryDosDevice) { STR(p, 0); if (!p) return fail(c, E_SMALLBUF); int d = drive_of(p); if (d != 'C' && d != 'Z') return fail(c, E_NOFILE); u32 r = str_out(P(void, 1), U32(2), d == 'C' ? "\\Device\\HarddiskVolume1" : "\\Device\\HarddiskVolume2", w); if (r >= U32(2)) return fail(c, E_SMALLBUF); return r + 2; }
 
-F(DeviceIoControl) { if (P(u32, 6)) *P(u32, 6) = 0; return fail(c, E_FUNCTION); }
+extern u64 nhan2_ioctl(u64 h, u32 code, const void *in, u32 nin, void *out, u32 nout, u32 *got) __attribute__((weak)); // nt_them_nhan2.c: 0 xong, 1 không biết mã, còn lại là mã lỗi
+F(DeviceIoControl) {
+    u32 got = 0, e = nhan2_ioctl ? (u32)nhan2_ioctl(arg(c, 0), U32(1), P(void, 2), U32(3), P(void, 4), U32(5), &got) : E_FUNCTION;
+    if (P(u32, 6)) *P(u32, 6) = got;
+    return e ? fail(c, e) : 1;
+}
 
 // ======== ánh xạ tệp ========
 
@@ -2454,8 +2470,9 @@ F(GetProcessTimes) {
     ft_put(P(FT, 3), (u64)r.ru_stime.tv_sec * 10000000 + (u64)r.ru_stime.tv_usec * 10); ft_put(P(FT, 4), (u64)r.ru_utime.tv_sec * 10000000 + (u64)r.ru_utime.tv_usec * 10);
     return 1;
 }
+static bool forced(const char *what) { const char *e = getenv("VIGIL_EP"); return e && strstr(e, what); } // chỉ để phép thử đi được vào nhánh mà máy phát triển không có: VIGIL_EP=stat,link
 F(GetSystemTimes) {
-    u64 idle = 0, k = 0, u = 0; unsigned long long a, n, s, i; FILE *f = fopen("/proc/stat", "r");
+    u64 idle = 0, k = 0, u = 0; unsigned long long a, n, s, i; FILE *f = forced("stat") ? NULL : fopen("/proc/stat", "r");
     if (f) { if (fscanf(f, "cpu %llu %llu %llu %llu", &a, &n, &s, &i) == 4) { u = (a + n) * 100000; k = (s + i) * 100000; idle = i * 100000; } fclose(f); }
     if (!u && !k) { // app Android không được đọc: tính như cả máy chỉ có tiến trình này, tổng vẫn đúng bằng giờ đã trôi nhân số nhân, và không bao giờ lùi
         struct timespec t; struct rusage r; clock_gettime(CLOCK_BOOTTIME, &t); getrusage(RUSAGE_SELF, &r);
@@ -3669,14 +3686,9 @@ AW(StrTrim) { STR(s, 0); STR(set, 1); char t[PMAX]; if (!s || !set) return 0; si
 
 AW(Shell_NotifyIcon) { return 1; }
 AW(SHBrowseForFolder) { return 0; }
-F(SHGetDesktopFolder) { *P(u64, 0) = 0; return 0x80004005; }
 F(SHOpenFolderAndSelectItems) { return 0x80004005; }
-F(SHCreateItemFromParsingName) { if (P(u64, 3)) *P(u64, 3) = 0; return 0x80004005; }
-F(SHGetPropertyStoreForWindow) { if (P(u64, 2)) *P(u64, 2) = 0; return 0x80004005; }
 F(SHAppBarMessage) { return 0; }
 F(SHGetStockIconInfo) { return 0x80004005; }
-AW(ExtractIcon) { return 0; }
-AW(ExtractIconEx) { return 0; }
 
 // ======== ntdll: phần thêm ========
 
@@ -3863,8 +3875,8 @@ const Api api_core[] = {
     S(StrStrW) S(StrStrIW) S(StrStrA) S(StrStrIA) S(StrChrW) S(StrChrA) S(StrRChrW) S2(StrCmpN) S2(StrCmpNI) S2(SHGetFolderPath) S2(SHGetSpecialFolderPath) S(SHGetKnownFolderPath)
     S2(SHCreateDirectoryEx) S(SHCreateDirectory) S(SHChangeNotify)
     S(CommandLineToArgvW) S2(Shell_NotifyIcon) S2(SHBrowseForFolder)
-    S(SHGetDesktopFolder) S(SHOpenFolderAndSelectItems) S(SHCreateItemFromParsingName) S(SHGetPropertyStoreForWindow) S(SHAppBarMessage) S(SHGetStockIconInfo) S2(ExtractIcon)
-    S2(ExtractIconEx)
+    S(SHOpenFolderAndSelectItems) S(SHAppBarMessage) S(SHGetStockIconInfo)
+   
     E2(GetFileVersionInfoSize) E2(GetFileVersionInfoSizeEx) E2(GetFileVersionInfo) E2(GetFileVersionInfoEx) E2(VerQueryValue) E2(VerLanguageName)
     ZW(Close) ZW(QuerySystemInformation) ZW(QueryInformationProcess) ZW(SetInformationProcess) ZW(AllocateVirtualMemory) ZW(FreeVirtualMemory) ZW(ProtectVirtualMemory) ZW(QueryVirtualMemory)
     ZW(FlushInstructionCache) ZW(QueryPerformanceCounter) ZW(QuerySystemTime) ZW(QueryTimerResolution) ZW(SetTimerResolution) ZW(TerminateProcess) ZW(ReadFile) ZW(WriteFile) ZW(CreateFile)

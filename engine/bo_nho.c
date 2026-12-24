@@ -4,12 +4,14 @@
 // (đo được 43 ms với 4 GB, game đứng hình chừng ấy), và smaps chỉ cho một con số cho cả vùng. Ở đây thăm dò từng ô 2 MB:
 // đẩy MỘT trang của ô ra swap rồi vài giây sau xem nó đã bị kéo về chưa. Về rồi là ô nóng, lần sau hỏi thưa gấp đôi.
 // Hai lượt liền không ai đụng thì cả ô là nguội, chờ tới lượt bị đẩy, nguội lâu nhất đi trước.
+#define _GNU_SOURCE
 #include "bo_nho.h"
 #include "toi_uu.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/futex.h>
 #include <pthread.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
@@ -25,7 +27,7 @@
 
 static _Atomic i64 held[RAM_KINDS], held_all;
 static _Atomic int level_now, hint_level; static _Atomic i64 hint_until, looked;
-static _Atomic u32 bell, started;
+static _Atomic u32 bell, started; static _Atomic bool burst;
 static i64 now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000ll + t.tv_nsec / 1000000; }
 static u64 page(void) { static u64 p; if (!p) p = (u64)sysconf(_SC_PAGESIZE); return p; }
 
@@ -133,44 +135,123 @@ static void ring(void) { atomic_fetch_add(&bell, 1); syscall(SYS_futex, &bell, F
 void ram_pressure_hint(int level) { atomic_store(&hint_level, level < 0 ? 0 : level > 3 ? 3 : level); atomic_store(&hint_until, now_ms() + 30000); atomic_store(&looked, 0); if (level > 0) ram_start(); ring(); }
 void ram_watch(void (*fn)(int)) { pthread_mutex_lock(&look_mu); int n = atomic_load(&watch_n); bool have = false; for (int i = 0; i < n; i++) have |= watchers[i] == fn; if (!have && n < 8) { watchers[n] = fn; atomic_store(&watch_n, n + 1); } pthread_mutex_unlock(&look_mu); }
 
+// ======== mem.khe: khe trống của khung ========
+//
+// Khe tới từ ba nơi: nhịp trình biết chắc luồng trình khung ngủ tới lúc nào; lần chờ GPU hay vsync của các khung trước cho đoán khung này chờ từ đâu và bao lâu;
+// và lúc mọi luồng của chương trình đều ngủ. Đoán sai thì luồng dọn làm lấn một miếng dưới 100 µs, không sai gì khác.
+enum { SLOT_KEEP = 40000 };                          // chừa lại cuối khe
+static _Atomic i64 slot_from, slot_to, all_until; static _Atomic u32 slot_bell; static _Atomic int hurry, sleeping;
+static _Atomic i64 frame_at; static _Atomic u32 frame_n; static _Atomic bool watch_faults; static _Atomic u64 own_faults; // own_faults: của chính luồng dọn, không được tính là game vấp
+static __thread bool tidier;                         // luồng dọn
+static i64 piece_at, piece_end, piece_cost = 60000; static bool piece_in; // chỉ luồng dọn đụng
+static u64 slot_pieces, slot_over, slot_over_ns, slot_worst, slot_free, slot_dole, slot_waits;
+static i64 now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000000ll + t.tv_nsec; }
+static void slot_ring(void) { atomic_fetch_add(&slot_bell, 1); if (atomic_load(&sleeping)) syscall(SYS_futex, &slot_bell, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0); }
+static bool framed(i64 t) { return atomic_load_explicit(&frame_n, memory_order_relaxed) >= 8 && t - atomic_load_explicit(&frame_at, memory_order_relaxed) < 400000000; } // nửa giây không có khung là đang nạp cảnh hoặc không còn vẽ
+void ram_slot(i64 from, i64 to) { atomic_store(&slot_to, 0); atomic_store(&slot_from, from); atomic_store(&slot_to, to); if (to > from && atomic_load(&sleeping)) slot_ring(); }
+void ram_idle(bool on) { i64 t = now_ns(); if (on) ram_slot(t, t + 2000000); else atomic_store(&slot_to, 0); } // chưa biết ngủ bao lâu: cho 2 ms, dậy thì đóng ngay
+void ram_all_idle(bool on) { if (!atomic_load_explicit(&frame_n, memory_order_relaxed)) return; atomic_store(&all_until, on ? now_ns() + 2000000 : 0); if (on && atomic_load(&sleeping)) slot_ring(); }
+void ram_hurry(int d) { atomic_fetch_add(&hurry, d); if (d > 0 && atomic_load(&sleeping)) slot_ring(); }
+void ram_burst(void) { if (!atomic_load_explicit(&started, memory_order_relaxed) || atomic_exchange(&burst, true)) return; ring(); slot_ring(); }
+void ram_frame(i64 t) {
+    atomic_store_explicit(&frame_at, t, memory_order_relaxed); atomic_fetch_add_explicit(&frame_n, 1, memory_order_relaxed);
+    if (!atomic_load_explicit(&watch_faults, memory_order_relaxed)) return;
+    static _Atomic u64 seen; struct rusage r; getrusage(RUSAGE_SELF, &r); u64 n = (u64)r.ru_majflt - atomic_load(&own_faults), was = atomic_exchange(&seen, n);
+    if (was && n > was && n - was >= 48) ram_burst();           // hơn 48 lần đọc swap trong một khung: đổi cảnh
+}
+static void piece_done(i64 t) {
+    if (!piece_in) return;
+    piece_in = false; i64 took = t - piece_at; slot_pieces++; if ((u64)took > slot_worst) slot_worst = (u64)took;
+    piece_cost += (took - piece_cost) / 8;
+    if (piece_end && t > piece_end) { slot_over++; slot_over_ns += (u64)(t - piece_end); }
+}
+bool ram_yield(void) {
+    if (!tidier) return true;
+    i64 t = now_ns(), begun = t; piece_done(t);
+    if (!opt_on(OPT_MEM_FRAME)) return true;
+    const int e = errno;
+    for (;; t = now_ns()) {
+        u32 b = atomic_load(&slot_bell); int level = atomic_load_explicit(&level_now, memory_order_relaxed);
+        i64 from = atomic_load(&slot_from), to = atomic_load(&slot_to), all = atomic_load(&all_until), cost = piece_cost < 300000 ? piece_cost : 300000;
+        piece_end = 0;
+        if (!framed(t)) break;
+        if (level >= 3 || atomic_load(&hurry) > 0) { slot_free++; break; } // rất thiếu RAM, hay có luồng game đang chờ khóa: làm luôn
+        if (t >= from && t + cost + SLOT_KEEP < to) { piece_end = to; break; }
+        if (t + cost < all) { piece_end = all; break; }
+        // Khung không có lúc nào trống (CPU là chỗ nghẽn): thỉnh thoảng làm một miếng, càng thiếu RAM càng thường
+        i64 left = begun + (level == 2 ? 2000000 : level == 1 ? 16000000 : 200000000) - t;
+        if (left <= 0) { slot_dole++; break; }
+        if (from > t && from < to && from - t < left) left = from - t;
+        struct timespec d = { left / 1000000000, left % 1000000000 };
+        atomic_store(&sleeping, 1); syscall(SYS_futex, &slot_bell, FUTEX_WAIT_PRIVATE, b, &d, NULL, 0); atomic_store(&sleeping, 0); slot_waits++;
+    }
+    if (piece_end) opt_count(OPT_MEM_FRAME, 0);
+    piece_at = now_ns(); piece_in = true; errno = e;
+    return true;
+}
+void ram_free(void *p, u64 n) {
+    enum { BIT = 256 << 10 };
+    if (tidier) for (u64 o = 0; o < n; o += BIT) { ram_yield(); madvise((u8 *)p + o, n - o < BIT ? n - o : BIT, MADV_DONTNEED); }
+    munmap(p, n);
+}
+u64 ram_cap(u64 usual) { static const u8 part[4] = { 4, 3, 2, 1 }; return opt_on(OPT_MEM_TRIM) ? usual / 4 * part[ram_pressure() & 3] : usual; }
+
+// Trang lớn. Trang 64 KB gần như không làm phình vì vùng của Windows cũng chia theo 64 KB; máy chỉ có trang 2 MB thì vẫn xin, nhưng chỉ cho phần tròn 2 MB.
+static bool sys_word(const char *path, const char *a, const char *b) { char s[128]; return slurp(path, s, sizeof s) && (strstr(s, a) || strstr(s, b)); }
+static int huge_kind(void) { // 0 không có, 1 trang 64 KB, 2 chỉ có trang 2 MB
+    static _Atomic int k = -1; int v = atomic_load_explicit(&k, memory_order_relaxed); if (v >= 0) return v;
+#define THP "/sys/kernel/mm/transparent_hugepage/"
+    bool all = sys_word(THP "enabled", "[always]", "[madvise]");
+    v = sys_word(THP "hugepages-64kB/enabled", "[always]", "[madvise]") || (all && sys_word(THP "hugepages-64kB/enabled", "[inherit]", "[inherit]")) ? 1 : all ? 2 : 0;
+    atomic_store(&k, v); return v;
+}
+void ram_huge(void *p, u64 n) {
+    if (!opt_on(OPT_MEM_HUGE) || !p || atomic_load_explicit(&level_now, memory_order_relaxed) > 1) return;
+    int k = huge_kind(); u64 unit = k == 1 ? 64 << 10 : 2 << 20, a = ((u64)p + unit - 1) & ~(unit - 1), z = ((u64)p + n) & ~(unit - 1);
+    if (!k || z <= a) return;
+    int e = errno; if (!madvise(p, n, MADV_HUGEPAGE)) opt_count(OPT_MEM_HUGE, z - a); // cả vùng chứ không chỉ phần tròn: chẻ vùng làm hai thì mremap không dời được nữa
+    errno = e;
+}
+
 // ======== hàng dọn ========
 
 typedef struct { const char *name; int cost; RamTrim fn; void *who; u64 calls, bytes; } Trimmer;
 static Trimmer trims[64]; static int trim_n; static pthread_mutex_t trim_mu = PTHREAD_MUTEX_INITIALIZER;
 static u64 (*tidies[8])(int); static int tidy_n; static u64 tidy_bytes;
 void ram_trimmer(const char *name, int cost, RamTrim fn, void *who) {
-    pthread_mutex_lock(&trim_mu);
+    ram_hurry(1); pthread_mutex_lock(&trim_mu); ram_hurry(-1);
     if (!fn) { int k = 0; for (int i = 0; i < trim_n; i++) if (trims[i].who != who || (name && strcmp(name, trims[i].name))) trims[k++] = trims[i]; trim_n = k; }
     else if (trim_n < 64) { int i = trim_n++; for (; i && trims[i - 1].cost > cost; i--) trims[i] = trims[i - 1]; trims[i] = (Trimmer){ name, cost, fn, who, 0, 0 }; }
     pthread_mutex_unlock(&trim_mu);
 }
-void ram_tidy(u64 (*fn)(int)) { pthread_mutex_lock(&trim_mu); bool have = false; for (int i = 0; i < tidy_n; i++) have |= tidies[i] == fn; if (!have && tidy_n < 8) tidies[tidy_n++] = fn; pthread_mutex_unlock(&trim_mu); }
+void ram_tidy(u64 (*fn)(int)) { ram_hurry(1); pthread_mutex_lock(&trim_mu); ram_hurry(-1); bool have = false; for (int i = 0; i < tidy_n; i++) have |= tidies[i] == fn; if (!have && tidy_n < 8) tidies[tidy_n++] = fn; pthread_mutex_unlock(&trim_mu); }
 static u64 trim_run(int level, u64 need) {
     u64 got = 0;
     pthread_mutex_lock(&trim_mu);
-    for (int i = 0; i < trim_n && got < need; i++) { u64 b = trims[i].fn(level, trims[i].who); trims[i].calls++; trims[i].bytes += b; got += b; opt_count(OPT_MEM_TRIM, b); }
+    for (int i = 0; i < trim_n && got < need; i++) { ram_yield(); u64 b = trims[i].fn(level, trims[i].who); trims[i].calls++; trims[i].bytes += b; got += b; opt_count(OPT_MEM_TRIM, b); }
     pthread_mutex_unlock(&trim_mu);
     return got;
 }
 static void tidy_run(int level) {
     pthread_mutex_lock(&trim_mu);
-    for (int i = 0; i < tidy_n; i++) { u64 b = tidies[i](level); tidy_bytes += b; if (b) opt_count(OPT_MEM_BACK, b); }
+    for (int i = 0; i < tidy_n; i++) { ram_yield(); u64 b = tidies[i](level); tidy_bytes += b; if (b) opt_count(OPT_MEM_BACK, b); }
     pthread_mutex_unlock(&trim_mu);
 }
 
 // ======== mem.nguoi ========
 
 enum { CHUNK = 2 << 20, PROBES = 4 };
-typedef struct { u64 at; u32 next; u16 pres, swp; u16 probe[PROBES]; u8 probes, quiet, back; bool out; } Chunk; // next: nhịp được hỏi lại. back: số lần đoán sai, mỗi lần chờ gấp đôi
+typedef struct { u64 at; u32 next, group; u16 pres, swp; u16 probe[PROBES]; u8 probes, quiet, back; bool out, ahead; u16 had; } Chunk; // group: đợt bị đẩy ra. next: nhịp được hỏi lại. back: số lần đoán sai, mỗi lần chờ gấp đôi
 static Chunk *chunks; static u32 chunk_n; // chỉ luồng nền đụng
-static u32 beat; static u64 cold_out, cold_back, cold_ahead, cold_probes; static i64 cold_mapped; static bool cold_dead;
+static u32 beat; static u64 cold_out, cold_back, cold_ahead, cold_probes; static i64 cold_mapped, fell_at; static bool cold_dead; static double falling; // falling: RAM còn dùng được đang tụt bao nhiêu byte mỗi giây
 static u64 rnd(void) { static u64 s = 0x9E3779B97F4A7C15ull; s ^= s << 13; s ^= s >> 7; return s ^= s << 17; }
 // Từng mẩu 64 KB rồi nghỉ một chút: mỗi lần gọi giữ khóa đọc của bản đồ bộ nhớ, để lâu thì VirtualAlloc và lỗi trang của game phải chờ.
 // Cũng vì khóa ấy mà luồng này KHÔNG hạ độ ưu tiên: bị cướp nhân giữa lúc đang giữ khóa thì game chờ còn lâu hơn.
-static void breathe(long us) { struct timespec d = { 0, us * 1000 }; nanosleep(&d, NULL); }
+// Nghỉ là phần bắt buộc: gọi liền tù tì thì người đang chờ khóa ghi (mmap, munmap của game) bị vượt mặt mãi, đo được trung bình 11 ms mỗi lần; nghỉ 60 µs còn 0,07 ms.
+static void breathe(long us) { struct timespec d = { 0, us * 1000 }; nanosleep(&d, NULL); if (opt_on(OPT_MEM_FRAME)) ram_yield(); }
 static bool page_out(u64 at, u64 size) {
     enum { BIT = 64 << 10 };
-    for (u64 o = 0; o < size; o += BIT) { if (madvise((void *)(at + o), size - o < BIT ? size - o : BIT, MADV_PAGEOUT) && errno == EINVAL) return false; breathe(150); }
+    for (u64 o = 0; o < size; o += BIT) { if (madvise((void *)(at + o), size - o < BIT ? size - o : BIT, MADV_PAGEOUT) && errno == EINVAL) return false; breathe(60); }
     return true;
 }
 static void cold_map(void) { // liệt kê các ô 2 MB nằm trọn trong vùng nhớ riêng đọc ghi được, giữ lại hiểu biết cũ
@@ -190,9 +271,48 @@ static void cold_map(void) { // liệt kê các ô 2 MB nằm trọn trong vùng
     fclose(f); free(chunks); chunks = n; chunk_n = k;
 }
 static int colder(const void *a, const void *b) { const Chunk *x = &chunks[*(const u32 *)a], *y = &chunks[*(const u32 *)b]; return x->quiet != y->quiet ? y->quiet - x->quiet : x->back != y->back ? x->back - y->back : y->pres - x->pres; }
+// Kéo trước theo nhóm: các ô bị đẩy ra cùng đợt thường là đồ của cùng một cảnh, nên một vài ô bị kéo về dồn dập thì kéo nốt cả đợt ở luồng này, game chỉ còn lỗi trang nhỏ.
+// Dùng POPULATE_READ chứ không WILLNEED: WILLNEED chỉ đưa vào bộ đệm swap, mà máy đang cạn thì chính các trang ấy (và phần còn sót lại của cảnh này, đang nằm cuối hàng) bị đuổi trước khi game đụng tới.
+// Cứ tám ô chừa một ô làm đối chứng: hai giây sau ô ấy có tự về không, đó là tỉ lệ đoán trúng thật. Trúng ít thì tự hạ suất.
+enum { AHEAD_BIT = 128 << 10 };
+static u64 ahead_cap = 64 << 20; static u32 ahead_beat, ahead_runs, ahead_seq; static u64 ahead_hit, ahead_all;
+static bool chunk_look(int fd, const Chunk *c, u32 *pres, u32 *swp) {
+    u64 pg = page(), per = CHUNK / pg, q[512]; *pres = *swp = 0;
+    if (pread(fd, q, per * 8, (off_t)(c->at / pg * 8)) != (ssize_t)(per * 8)) return false;
+    for (u64 j = 0; j < per; j++) { *pres += (u32)(q[j] >> 63); *swp += (u32)(q[j] >> 62 & 1); }
+    return true;
+}
+static bool ahead_on(void) { static _Atomic int k = -1; int v = atomic_load_explicit(&k, memory_order_relaxed); if (v < 0) { const char *e = getenv("VIGIL_KEO"); v = e && *e == '1'; atomic_store(&k, v); } return v; } // đo trên máy có zram thì chưa thấy lợi (giờ CPU thêm 40%, quay lại cảnh chậm hơn): chỉ bật bằng tay để đo tiếp trên điện thoại
+static void ahead_step(const RamInfo *s) {
+    u64 pg = page(), per = CHUNK / pg; int fd = map_fd(); u32 hot[16], first[16], hn = 0;
+    if (fd < 0 || per > 512 || !chunk_n) return;
+    for (u32 i = 0; i < chunk_n; i++) { // ô nào đang bị kéo về
+        Chunk *c = &chunks[i]; u32 pres, swp; if (c->swp < per / 32 || !chunk_look(fd, c, &pres, &swp)) continue;
+        if (swp + per / 32 <= c->swp && pres >= c->pres + per / 32) {
+            u32 k = 0; while (k < hn && hot[k] != c->group) k++;
+            if (k < 16) { if (k == hn) hn++; hot[k] = c->group; first[k] = i; } // giữ ô cuối: game đi tới đâu thì kéo tiếp từ đó
+        }
+        c->pres = (u16)pres; c->swp = (u16)swp;
+    }
+    if (!hn) return;
+    u64 room = s->avail / 4 < ahead_cap ? s->avail / 4 : ahead_cap; // chỉ khi máy có chỗ: đang cạn mà kéo thêm thì đuổi đúng thứ sắp cần (đo được lỗi trang gấp đôi, có lần bị máy giết vì hết RAM)
+    if (room < 8 << 20) return;
+    ahead_runs++; ahead_beat = beat;
+    for (u32 k = 0; k < hn && room; k++) for (u32 z = 1; z <= chunk_n && room; z++) {
+        Chunk *c = &chunks[(first[k] + z) % chunk_n]; if (c->group != hot[k] || !c->swp || c->ahead) continue;
+        u64 b = c->swp * pg; if (b > room) b = room;
+        c->ahead = true; c->had = c->pres;
+        if (++ahead_seq % 8 == 0) continue;
+        for (u64 o = 0; o < CHUNK; o += AHEAD_BIT) { if (madvise((void *)(c->at + o), AHEAD_BIT, 22)) madvise((void *)(c->at + o), AHEAD_BIT, MADV_WILLNEED); struct timespec d = { 0, 20000 }; nanosleep(&d, NULL); } // không chờ khe: game đang vấp đúng những trang này
+        c->had = 0xffff; room -= b; cold_ahead += b;
+        struct rusage r; if (!getrusage(RUSAGE_THREAD, &r)) atomic_store(&own_faults, (u64)r.ru_majflt);
+    }
+}
 static void cold_step(const RamInfo *s, int level, i64 t) {
     static const u16 ask[4] = { 0, 64, 128, 256 }, wait_ms[4] = { 0, 4000, 2000, 1000 }, push_mb[4] = { 0, 16, 32, 64 };
     u64 pg = page(), per = CHUNK / pg, q[512]; int fd = map_fd();
+    if (falling >= 8 << 20) fell_at = t;
+    if (!fell_at || t - fell_at > 10000) return; // RAM đứng yên đã lâu: thăm dò cũng tốn lỗi trang, thôi
     if (cold_dead || fd < 0 || pg > 4096 * 16 || s->swap_free < (s->swap_total / 16 > 32 << 20 ? s->swap_total / 16 : 32 << 20)) return;
     if (!cold_mapped || t - cold_mapped > 4000) { cold_map(); cold_mapped = t; }
     beat++;
@@ -202,14 +322,15 @@ static void cold_step(const RamInfo *s, int level, i64 t) {
         u32 i = (from + z) % chunk_n; Chunk *c = &chunks[i];
         if (pread(fd, q, per * 8, (off_t)(c->at / pg * 8)) != (ssize_t)(per * 8)) { c->pres = 0; continue; }
         u32 pres = 0, swp = 0; for (u64 j = 0; j < per; j++) { pres += (u32)(q[j] >> 63); swp += (u32)(q[j] >> 62 & 1); }
-        u32 was = c->pres; c->pres = (u16)pres; c->swp = (u16)swp;
+        u32 was = c->pres, gone = c->swp; c->pres = (u16)pres; c->swp = (u16)swp;
+        if (swp > gone + per / 16) c->group = beat / 8 + 1; // hai giây một đợt, ai đẩy cũng vậy
+        if (c->ahead && beat > ahead_beat + 8) { c->ahead = false; if (c->had != 0xffff) { ahead_all++; ahead_hit += pres > c->had + per / 16; } }
         if (c->out && pres > was + per / 16) { // đẩy nhầm: nhớ lấy, và kéo nốt phần còn lại về bằng luồng này cho game khỏi vấp từng trang
             c->out = false; c->quiet = c->probes = 0; if (c->back < 7) c->back++;
             c->next = beat + (40u << c->back); cold_back += (pres - was) * pg;
-            if (swp && pres * 4 > per && s->avail > (u64)swp * pg * 4) { madvise((void *)c->at, CHUNK, MADV_WILLNEED); cold_ahead += swp * pg; }
+            if (swp && ahead_on()) atomic_store(&burst, true);
             continue;
         }
-        if (!c->out && was && swp > 8 && pres > was + per / 8 && s->avail > (u64)swp * pg * 4) { madvise((void *)c->at, CHUNK, MADV_WILLNEED); cold_ahead += swp * pg; } // máy tự đẩy ra, nay bị kéo về dồn dập
         if (c->probes && beat >= c->next) { // tới hạn xem các trang thăm dò
             bool hot = false; for (int j = 0; j < c->probes; j++) hot |= q[c->probe[j]] >> 63;
             c->probes = 0;
@@ -223,10 +344,12 @@ static void cold_step(const RamInfo *s, int level, i64 t) {
             if (madvise((void *)(c->at + p * pg), pg, MADV_PAGEOUT)) { if (errno == EINVAL && !cold_out && !cold_probes) { cold_dead = true; free(pick); return; } break; } // nhân cũ hơn 5.4
             q[p] = 0; c->probe[c->probes++] = (u16)p; cold_probes++; break;
         }
-        if (c->probes) { if (++asked % 16 == 0) breathe(150); c->next = beat + wait; from = i + 1; }
+        if (c->probes) { if (++asked % 8 == 0) breathe(60); c->next = beat + wait; from = i + 1; }
     }
-    // Đẩy: nguội lâu nhất trước, tới khi dư ra khỏi mức 1 hoặc hết suất của nhịp này
-    u64 goal = gate_out(s, 1), need = s->avail < goal ? goal - s->avail : 0, room = (u64)push_mb[level] << 20, sent = 0;
+    if (ahead_all >= 6) { ahead_cap = ahead_hit * 2 >= ahead_all ? (ahead_cap < 256 << 20 ? ahead_cap * 2 : ahead_cap) : ahead_hit * 4 < ahead_all && ahead_cap > 4 << 20 ? ahead_cap / 2 : ahead_cap; ahead_all = ahead_hit = 0; }
+    // Đẩy: nguội lâu nhất trước, tới khi dư ra khỏi mức 1 hoặc hết suất của nhịp này. Chỉ khi RAM đang tụt: đứng yên ở mức thấp thì không ai xin thêm, đẩy ra chỉ tốn CPU nén (1,4 ms mỗi MB) mà không ai hưởng.
+    u64 goal = gate_out(s, 1), need = s->avail < goal ? goal - s->avail : 0, room = (u64)push_mb[level] << 20, sent = 0, soon = (u64)(falling * 2);
+    if (soon < 16 << 20) need = 0; else if (need > soon) need = soon;
     if (need > room) need = room;
     if (ready && need) {
         qsort(pick, ready, 4, colder);
@@ -246,17 +369,24 @@ static void cold_step(const RamInfo *s, int level, i64 t) {
 
 static void *ram_main(void *unused) {
     (void)unused;
-    prctl(PR_SET_NAME, "vg-ram");
-    i64 trimmed = 0, tidied = now_ms(); u64 had = 0;
+    prctl(PR_SET_NAME, "vg-ram"); tidier = true;
+    prctl(PR_SET_TIMERSLACK, 1000ul); // các lần nghỉ giữa hai miếng chỉ vài chục µs
+    i64 trimmed = 0, tidied = now_ms(), had_at = 0; u64 had = 0;
     for (;;) {
         RamInfo s; u32 b = atomic_load(&bell);
         pthread_mutex_lock(&look_mu); look(&s); pthread_mutex_unlock(&look_mu);
         int level = atomic_load(&level_now); i64 t = now_ms();
+        if (had && t - had_at >= 100) { double drop = had > s.avail ? (double)(had - s.avail) * 1000 / (double)(t - had_at) : 0; falling = drop > falling ? drop : falling * .7 + drop * .3; }
+        bool sample = !had || t - had_at >= 100;
         if (opt_on(OPT_MEM_BACK) && t - tidied >= (level ? 1000 : 2000)) { tidied = t; tidy_run(level); }
         u64 out = gate_out(&s, 1);
         if (level && opt_on(OPT_MEM_TRIM) && t - trimmed >= (level == 1 ? 5000 : level == 2 ? 1000 : 250)) { trimmed = t; trim_run(level, s.avail < out ? out - s.avail : 16 << 20); }
         if (level && opt_on(OPT_MEM_COLD)) cold_step(&s, level, t);
-        bool falling = s.avail + s.total / 20 < had; had = s.avail; i64 ms = level || falling ? 250 : 1000; /* RAM đang tụt nhanh thì đừng ngủ cả giây */ struct timespec d = { ms / 1000, ms % 1000 * 1000000 };
+        if (atomic_exchange(&burst, false) && opt_on(OPT_MEM_COLD) && ahead_on()) ahead_step(&s);
+        if (opt_on(OPT_MEM_COLD) && ahead_on() && s.swap_total > s.swap_free) atomic_store(&watch_faults, true); // có thứ ở swap rồi thì mỗi khung mới cần đếm lỗi trang
+        bool quick = s.avail + s.total / 20 < had; i64 ms = level || quick ? 250 : 1000; /* RAM đang tụt nhanh thì đừng ngủ cả giây */ struct timespec d = { ms / 1000, ms % 1000 * 1000000 };
+        if (sample) { had = s.avail; had_at = t; }
+        piece_done(now_ns());
         syscall(SYS_futex, &bell, FUTEX_WAIT_PRIVATE, b, &d, NULL, 0);
     }
     return NULL;
@@ -267,7 +397,7 @@ void ram_start(void) {
     if (pthread_create(&p, &a, ram_main, NULL)) atomic_store(&started, 0); // không có luồng nền: ram_pressure tự xem khi được hỏi
     pthread_attr_destroy(&a); errno = e;
 }
-__attribute__((constructor)) static void ram_units(void) { opt_unit(OPT_MEM_COLD, "byte"); opt_unit(OPT_MEM_BACK, "byte"); opt_unit(OPT_MEM_TRIM, "byte"); }
+__attribute__((constructor)) static void ram_units(void) { opt_unit(OPT_MEM_COLD, "byte"); opt_unit(OPT_MEM_BACK, "byte"); opt_unit(OPT_MEM_TRIM, "byte"); opt_unit(OPT_MEM_HUGE, "byte"); }
 
 void ram_report(FILE *f) {
     static const char *const name[RAM_KINDS] = { "vùng game tự xin", "heap", "ngăn xếp", "ảnh EXE, DLL", "tệp ánh xạ", "mã đã dịch", "ảnh đồ hoạ", "buffer đồ hoạ", "đệm tải lên", "shader", "phim, tiếng", "khác" };
@@ -276,7 +406,8 @@ void ram_report(FILE *f) {
             (double)i.rss / M, (double)i.anon / M, (double)i.file / M, (double)i.swap / M, (double)i.avail / M, (double)i.total / M, atomic_load(&level_now), (unsigned long long)i.majflt, fault_rate);
     fprintf(f, "  đã khai:"); for (int k = 0; k < RAM_KINDS; k++) if (ram_held(k)) fprintf(f, " %s %.1f;", name[k], (double)ram_held(k) / M);
     fprintf(f, " (MB)\n");
-    if (cold_probes || cold_dead) fprintf(f, "  mem.nguoi: %llu trang thăm dò, đẩy %.1f MB, bị kéo về %.1f MB, kéo trước %.1f MB%s\n", (unsigned long long)cold_probes, (double)cold_out / M, (double)cold_back / M, (double)cold_ahead / M, cold_dead ? ", nhân máy không hỗ trợ" : "");
+    if (cold_probes || cold_dead || ahead_runs) fprintf(f, "  mem.nguoi: %llu trang thăm dò, đẩy %.1f MB, bị kéo về %.1f MB, kéo trước %.1f MB trong %u đợt%s\n", (unsigned long long)cold_probes, (double)cold_out / M, (double)cold_back / M, (double)cold_ahead / M, ahead_runs, cold_dead ? ", nhân máy không hỗ trợ" : "");
+    if (slot_pieces) fprintf(f, "  mem.khe: %llu miếng, lâu nhất %.0f µs, lấn ra ngoài khe %llu lần (tổng %.0f µs), làm lúc không có khe %llu, làm gấp %llu, chờ khe %llu lượt\n", (unsigned long long)slot_pieces, (double)slot_worst / 1000, (unsigned long long)slot_over, (double)slot_over_ns / 1000, (unsigned long long)slot_dole, (unsigned long long)slot_free, (unsigned long long)slot_waits);
     if (tidy_bytes) fprintf(f, "  mem.tra: trả %.1f MB ở luồng nền\n", (double)tidy_bytes / M);
     for (int k = 0; k < trim_n; k++) if (trims[k].calls) fprintf(f, "  dọn %s: %llu lần, %.1f MB\n", trims[k].name, (unsigned long long)trims[k].calls, (double)trims[k].bytes / M);
 }

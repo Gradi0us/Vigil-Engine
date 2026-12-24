@@ -289,8 +289,8 @@ static void t_pool(void) {
     PTP_WORK w = CreateThreadpoolWork(pool_work, &hits, NULL); for (int i = 0; i < 500; i++) SubmitThreadpoolWork(w);
     WaitForThreadpoolWorkCallbacks(w, FALSE); check(hits == 500, "threadpool work"); CloseThreadpoolWork(w);
     PTP_TIMER t = CreateThreadpoolTimer(pool_timer, &ticks, NULL); FILETIME ft; ULARGE_INTEGER d; d.QuadPart = (ULONGLONG)-100000LL; ft.dwLowDateTime = d.LowPart; ft.dwHighDateTime = d.HighPart;
-    SetThreadpoolTimer(t, &ft, 10, 0); Sleep(100); SetThreadpoolTimer(t, NULL, 0, 0); WaitForThreadpoolTimerCallbacks(t, TRUE); LONG seen = ticks; Sleep(40);
-    check(seen >= 4 && seen <= 11 && ticks == seen, "threadpool timer lặp rồi dừng"); CloseThreadpoolTimer(t);
+    ULONGLONG t0 = GetTickCount64(); SetThreadpoolTimer(t, &ft, 10, 0); Sleep(100); SetThreadpoolTimer(t, NULL, 0, 0); WaitForThreadpoolTimerCallbacks(t, TRUE); LONG seen = ticks, most = (LONG)((GetTickCount64() - t0) / 10) + 2; Sleep(40); // máy bận thì Sleep(100) dài hơn, nên trần tính theo giờ thật
+    check(seen >= 4 && seen <= most && ticks == seen, "threadpool timer lặp rồi dừng"); CloseThreadpoolTimer(t);
     HANDLE e = CreateEventA(NULL, FALSE, FALSE, NULL); PTP_WAIT pw = CreateThreadpoolWait(pool_wait, pool_done, NULL); SetThreadpoolWait(pw, e, NULL); SetEvent(e);
     check(WaitForSingleObject(pool_done, 5000) == 0, "threadpool wait"); WaitForThreadpoolWaitCallbacks(pw, FALSE); CloseThreadpoolWait(pw);
     HANDLE rw; RegisterWaitForSingleObject(&rw, e, reg_wait, &waits, 30, WT_EXECUTEONLYONCE); Sleep(100); UnregisterWaitEx(rw, INVALID_HANDLE_VALUE); check(waits == 100, "RegisterWait hết giờ");
