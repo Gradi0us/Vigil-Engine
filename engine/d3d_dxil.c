@@ -3,6 +3,7 @@
 // Luồng: dxil_open -> read_module -> read_function (mọi hàm) -> signatures, resources -> emit_function (đường có cấu trúc, khó quá thì vòng lặp + switch).
 // Mọi lỗi của blob đi qua bail() (longjmp), nên không nơi nào phải trả lỗi từng tầng; mọi bộ nhớ nằm trong arena và Spv.
 #include "d3d_spv.h"
+bool spv_done(u32 **code, size_t *words, const ShOpts *o); bool spv_check(const u32 *code, size_t words); // d3d_spvopt.c
 #include <setjmp.h>
 #include <stdarg.h>
 #include <strings.h>
@@ -81,8 +82,8 @@ typedef struct { u8 k; u32 n, *e
 typedef struct { u8 enc; u64 v; } AOp;
 typedef struct { u32 n; AOp *op; } Abbrev;
 typedef struct { Abbrev *a; u32 n, cap; } AList;
-typedef struct Sig { u32 id; char name[48]; u8 comp, kind, interp, rows, cols; i32 row; u8 col; u32 idx[32]; u32 vars[32]; u32 base, stream; bool plain; struct Sig *twin; } Sig;
-typedef struct { ShRes r; u32 id; u32 sym; ShLoc loc, ctr; bool located, ctr_located, atomic, coherent, nonuni; u32 var, img, elem, ctrvar, elemvar[16]; } Res;
+typedef struct Sig { u32 id; char name[48]; u8 comp, kind, interp, rows, cols; i32 row; u8 col; u32 idx[32]; u32 vars[32]; u32 base, stream; bool plain, at_vertex; struct Sig *twin; } Sig;
+typedef struct { ShRes r; u32 id; u32 sym; ShLoc loc, ctr; bool located, ctr_located, atomic, coherent, nonuni; u32 var, img, elem, ctrvar, elemvar[16], long_elem, long_var; } Res;
 typedef struct Exit { struct Exit *next; u32 target; u32 *pos, npos, cap; bool pinned; } Exit;
 typedef struct { u32 header, cont, merge; Exit *exits; } Loop;
 typedef struct {
@@ -97,7 +98,7 @@ typedef struct {
     int stage; u32 sm_minor; const ShOpts *o; Shader *out; Sig *sig[3]; int nsig[3]; Res *res; u32 nres, res_cap; u64 flags; bool native16;
     u32 entry, patch_fn; const char *entry_name;
     // SPIR-V
-    Spv m; u32 *iface, niface, iface_cap; u32 bi[8][2]; int nbi; u32 u32t, i32t, f32t, boolt, push, clipvar[4], clipn[4]; u32 point_var;
+    u32 mesh_v, mesh_p, mesh_ix, payload, payload_ty; Spv m; u32 *iface, niface, iface_cap; u32 bi[8][2]; int nbi; u32 u32t, i32t, f32t, boolt, push, clipvar[4], clipn[4]; u32 point_var;
     u8 *nudone; u32 nucap; Func *f; u32 fi, bbnow, selvar; bool dispatch, bad; int depth, calls;
 } C;
 
@@ -607,6 +608,12 @@ static u32 sig_ptr(C *c, int w, Sig *s, u32 row, u32 col, u32 vertex, u32 *type)
     return k == 1 ? *var : spv_val(M, SpvOpAccessChain, spv_ptr(M, sc, elem), (int)k, ix);
 }
 static Sig *sig_find(C *c, int w, u32 id) { for (int k = 0; k < c->nsig[w]; k++) if (c->sig[w][k].id == id) return &c->sig[w][k]; bail(c, "không có phần tử chữ ký %u", id); }
+static u32 attr_ptr(C *c, Sig *s, u32 row, u32 col, u32 vertex) { // thuộc tính theo từng đỉnh của tam giác trong pixel shader: biến vào là mảng 3 đỉnh
+    if (row >= s->rows || col >= s->cols || c->stage != SH_PS || s->row < 0) bail(c, "GetAttributeAtVertex ngoài biên");
+    u32 *v = &s->vars[row], et = sig_type(c, s), vt = spv_vec(M, et, s->cols); spv_cap(M, SpvCapabilityFragmentBarycentricKHR);
+    if (!*v) { spv_ext(M, "SPV_KHR_fragment_shader_barycentric"); *v = global(c, SpvStorageClassInput, SPV_TYPE(M, SpvOpTypeArray, vt, UC(3))); SPV_DECO(M, *v, SpvDecorationLocation, (u32)s->row + row); if (s->col) SPV_DECO(M, *v, SpvDecorationComponent, s->col); spv_op(M, SPV_DECOS, SpvOpDecorate, 2, (u32[]){ *v, SpvDecorationPerVertexKHR }); }
+    u32 a[3] = { *v, vertex, UC(col) }; return spv_val(M, SpvOpAccessChain, spv_ptr(M, SpvStorageClassInput, et), s->cols > 1 ? 3 : 2, a);
+}
 static u32 sig_read(C *c, int w, u32 id, u32 rowv, u32 col, u32 vertex, u32 rty) { // rowv: giá trị DXIL
     Sig *s = sig_find(c, w, id); u32 want = sty(c, rty, 0), et; if (col >= s->cols) bail(c, "cột chữ ký ngoài biên"); bool in = w == S_IN;
     if (in && c->stage == SH_VS && (s->kind == 1 || s->kind == 2 || s->kind == 31 || s->kind == 32)) {
@@ -616,7 +623,7 @@ static u32 sig_read(C *c, int w, u32 id, u32 rowv, u32 col, u32 vertex, u32 rty)
     if (in && c->stage == SH_PS && s->kind == 13) return cast_to(c, VAL(SpvOpSelect, c->u32t, VAL(SpvOpLoad, c->boolt, builtin(c, SpvBuiltInFrontFacing, c->boolt, SpvStorageClassInput)), UC(~0u), UC(0)), c->u32t, want);
     u64 row = 0; bool fixed = idx_const(c, rowv, &row); if (fixed && row >= s->rows) bail(c, "hàng chữ ký ngoài biên"); u32 r = 0, dyn = fixed ? 0 : val(c, rowv);
     for (u32 k = fixed ? (u32)row : 0; k < (fixed ? (u32)row + 1 : s->rows); k++) {
-        u32 p = sig_ptr(c, w, s, k, col, vertex, &et), x = VAL(SpvOpLoad, et, p); if (s->kind == 3 && c->stage == SH_PS && col == 3) x = VAL(SpvOpFDiv, c->f32t, spv_f(M, 1), x); // Direct3D: w của SV_Position là w của clip, Vulkan đưa 1/w
+        u32 p = in && s->at_vertex ? (et = sig_type(c, s), attr_ptr(c, s, k, col, UC(0))) : sig_ptr(c, w, s, k, col, vertex, &et), x = VAL(SpvOpLoad, et, p); if (s->kind == 3 && c->stage == SH_PS && col == 3) x = VAL(SpvOpFDiv, c->f32t, spv_f(M, 1), x); // Direct3D: w của SV_Position là w của clip, Vulkan đưa 1/w
         x = to_ty(c, x, et, rty); r = r ? VAL(SpvOpSelect, want, VAL(SpvOpIEqual, c->boolt, dyn, UC(k)), x, r) : x;
     }
     return r;
@@ -658,7 +665,7 @@ static u32 res_var(C *c, Res *r, const ShLoc *l, u32 kind_sc, u32 elem) { // kha
     if (l->array || heap) { if (heap || !r->r.count) { spv_cap(M, SpvCapabilityRuntimeDescriptorArray); t = SPV_TYPE(M, SpvOpTypeRuntimeArray, elem); } else t = SPV_TYPE(M, SpvOpTypeArray, elem, UC(l->index + r->r.count)); }
     u32 v = global(c, (int)kind_sc, t); SPV_DECO(M, v, SpvDecorationDescriptorSet, l->set); SPV_DECO(M, v, SpvDecorationBinding, l->binding); return v;
 }
-typedef struct { u32 ptr, sc; bool nonuni; const Res *r; ShLoc l; } Ref; // ptr: con trỏ tới descriptor (đã chọn phần tử)
+typedef struct { u32 ptr, sc; bool nonuni; const Res *r; ShLoc l; u32 ix; } Ref; // ix: chỉ số trong mảng descriptor, 0 nếu không phải mảng; ptr: con trỏ tới descriptor (đã chọn phần tử)
 static u32 mark_nu(C *c, u32 id) { // SPIR-V cấm ghi NonUniform hai lần cho cùng một số
     if (id >= c->nucap) { u32 cap = id * 2 + 256; u8 *t = mem(c, cap); if (c->nucap) memcpy(t, c->nudone, c->nucap); c->nudone = t; c->nucap = cap; }
     if (!c->nudone[id]) { c->nudone[id] = 1; SPV_DECO(M, id, SpvDecorationNonUniform); }
@@ -691,7 +698,7 @@ static Ref ref(C *c, u32 hv, bool counter) {
     u32 ix = fixed ? UC(l->index + rel_) : add_u(c, val(c, h.index), UC(l->index - (lib ? 0 : r->r.reg))); if (heap) ix = add_u(c, ix, push_word(c, UC((l->offset & 0x7fffffffu) / 4)));
     if (!fixed || heap) spv_cap(M, (int)index_caps(r, false));
     if (o.nonuni) { spv_cap(M, SpvCapabilityShaderNonUniform); spv_cap(M, (int)index_caps(r, true)); mark_nu(c, ix); }
-    o.ptr = VAL(SpvOpAccessChain, spv_ptr(M, (int)o.sc, elem), *var, ix); if (o.nonuni) mark_nu(c, o.ptr); return o;
+    o.ix = ix; o.ptr = VAL(SpvOpAccessChain, spv_ptr(M, (int)o.sc, elem), *var, ix); if (o.nonuni) mark_nu(c, o.ptr); return o;
 }
 static u32 nu(C *c, const Ref *r, u32 id) { return r->nonuni ? mark_nu(c, id) : id; }
 static u32 addr_ptr(C *c, const Ref *r, u32 elem, u32 stride) { // LOC_ADDR: con trỏ GPU 64 bit nằm trong push constant
@@ -718,6 +725,7 @@ static bool is_array(int d) { return d == DIM_1DA || d == DIM_2DA || d == DIM_2D
 static u32 img_scalar(C *c, const Res *r) { return r->r.comp == 0 ? c->f32t : r->r.comp == 1 ? c->i32t : c->u32t; }
 static bool undef(C *c, u32 v) { return c->val[v].k == VK_UNDEF; }
 
+static u32 payload_var(C *c, u32 ty);
 // Con trỏ LLVM: alloca, groupshared, mảng hằng
 typedef struct { u32 id, ty, sc; } Ptr;
 static Ptr pointer(C *c, u32 v, int depth) {
@@ -731,6 +739,7 @@ static Ptr pointer(C *c, u32 v, int depth) {
     }
     if (i && i->op == 19) { if (!x->ids[0]) bail(c, "alloca chưa khai"); return (Ptr){ x->ids[0], i->l[0], SpvStorageClassFunction }; }
     if (i && i->op == 48) return pointer(c, i->v[0], depth + 1);
+    if (i && i->dx == 170) { const Ty *t = type_at(c, i->ty); if (t->k != TY_PTR || !t->n || c->stage != SH_MS) bail(c, "payload hỏng"); return (Ptr){ payload_var(c, t->e[0]), t->e[0], SpvStorageClassTaskPayloadWorkgroupEXT }; }
     if (i && i->op == 43) { e = i->v; n = i->nv; } else if (x->k == VK_GEP) { e = x->e; n = x->n; } else bail(c, "con trỏ dạng này chưa hỗ trợ");
     Ptr p = pointer(c, e[0], depth + 1); if (n < 2) return p; u64 k0; if (e[1] >= c->nval || !const_u(&c->val[e[1]], &k0) || k0) bail(c, "GEP: chỉ số đầu phải là 0"); if (n == 2) return p; if (n > 16) bail(c, "GEP quá sâu");
     u32 w[16], m = 0; w[m++] = p.id;
@@ -812,6 +821,8 @@ static void op_sample(C *c, const Inst *i) {
         case 63: op = SpvOpImageSampleExplicitLod; mask |= 4; x[nx++] = fvec(c, i, 10, sd); x[nx++] = fvec(c, i, 13, sd); clamp = 16; break;
         case 64: dref = true; a[n++] = (operand(c, i, 10), val(c, i->v[10])); if (ps) { op = SpvOpImageSampleDrefImplicitLod; clamp = 11; } else { op = SpvOpImageSampleDrefExplicitLod; mask |= 2; x[nx++] = spv_f(M, 0); } break;
         case 65: dref = true; a[n++] = (operand(c, i, 10), val(c, i->v[10])); op = SpvOpImageSampleDrefExplicitLod; mask |= 2; x[nx++] = spv_f(M, 0); break;
+        case 254: dref = true; a[n++] = (operand(c, i, 16), val(c, i->v[10])); op = SpvOpImageSampleDrefExplicitLod; mask |= 4; x[nx++] = fvec(c, i, 11, sd); x[nx++] = fvec(c, i, 14, sd); clamp = 17; break;
+        case 255: dref = true; a[n++] = (operand(c, i, 11), val(c, i->v[10])); x[nx++] = val(c, i->v[11]); if (ps) { op = SpvOpImageSampleDrefImplicitLod; mask |= 1; clamp = 12; } else { op = SpvOpImageSampleDrefExplicitLod; mask |= 2; } break;
         default: dref = true; a[n++] = (operand(c, i, 11), val(c, i->v[10])); op = SpvOpImageSampleDrefExplicitLod; mask |= 2; x[nx++] = val(c, i->v[11]); break;
         }
         if (clamp && clamp < i->nv && !undef(c, i->v[clamp]) && !(idx_const(c, i->v[clamp], &z) || (c->val[i->v[clamp]].k == VK_FP && !(c->val[i->v[clamp]].u << 33)))) { mask |= 0x80; spv_cap(M, SpvCapabilityMinLod); }
@@ -839,9 +850,15 @@ static void op_dimensions(C *c, const Inst *i) {
     }
     for (u32 k = 0; k < 4; k++) if (wants(c, i, k)) defc(c, i, k, o[k]);
 }
+static u32 long_ptr(C *c, Ref *r, u32 a, u32 b) { // con trỏ tới một số 64 bit của buffer thô: khai thêm một biến nhìn cùng binding theo kiểu 64 bit
+    u32 L = u64t(c), at = VAL(SpvOpShiftRightLogical, c->u32t, raw_byte(c, r->r, a, b), UC(3)), P, sc = SpvStorageClassStorageBuffer, base; Res *q = (Res *)r->r; if (r->l.how == LOC_ADDR) { sc = SpvStorageClassPhysicalStorageBuffer; base = addr_ptr(c, r, L, 8); }
+    else { if (!q->long_elem) { q->long_elem = block_of(c, L, 8, 0, false); q->long_var = res_var(c, q, &r->l, sc, q->long_elem); spv_op(M, SPV_DECOS, SpvOpDecorate, 2, (u32[]){ q->long_var, SpvDecorationAliased }); if (q->var) spv_op(M, SPV_DECOS, SpvOpDecorate, 2, (u32[]){ q->var, SpvDecorationAliased }); } base = r->ix ? nu(c, r, VAL(SpvOpAccessChain, spv_ptr(M, (int)sc, q->long_elem), q->long_var, r->ix)) : q->long_var; }
+    P = spv_ptr(M, (int)sc, L); return nu(c, r, VAL(SpvOpAccessChain, P, base, UC(0), at));
+}
 static void op_atomic(C *c, const Inst *i) { // 78: op, handle, phép, c0, c1, c2, giá trị. 79: op, handle, c0, c1, c2, so sánh, mới
-    bool cas = i->dx == 79; u32 at = cas ? 2 : 3; operand(c, i, 6); Ref r = ref(c, i->v[1], false); u32 p, t = c->u32t; if (r.r->r.cls != RES_UAV || r.l.how == LOC_PUSH) bail(c, "phép nguyên tử trên tài nguyên không hợp"); if (width(c, i->ty) != 32) bail(c, "phép nguyên tử %u bit chưa hỗ trợ", width(c, i->ty));
-    if (is_buf(r.r)) p = word_ptr(c, &r, raw_word(c, r.r, i->v[at], i->v[at + 1]));
+    bool cas = i->dx == 79; u32 at = cas ? 2 : 3; operand(c, i, 6); Ref r = ref(c, i->v[1], false); u32 p, t = c->u32t; if (r.r->r.cls != RES_UAV || r.l.how == LOC_PUSH) bail(c, "phép nguyên tử trên tài nguyên không hợp"); bool big = width(c, i->ty) == 64; if (width(c, i->ty) != 32 && !(big && is_buf(r.r))) bail(c, "phép nguyên tử %u bit trên ảnh chưa hỗ trợ", width(c, i->ty));
+    if (big) { spv_cap(M, SpvCapabilityInt64Atomics); t = u64t(c); p = long_ptr(c, &r, i->v[at], i->v[at + 1]); }
+    else if (is_buf(r.r)) p = word_ptr(c, &r, raw_word(c, r.r, i->v[at], i->v[at + 1]));
     else { int d = r.r->r.dim, n = space_dims(d) + is_array(d); t = img_scalar(c, r.r); p = nu(c, &r, VAL(SpvOpImageTexelPointer, spv_ptr(M, SpvStorageClassImage, t), r.ptr, icoord(c, i, at, n, 0), UC(0))); }
     u32 want = sty(c, i->ty, 0), v, x = cast_to(c, val(c, i->v[6]), want, t);
     if (cas) v = VAL(SpvOpAtomicCompareExchange, t, p, UC(1), UC(0), UC(0), x, cast_to(c, val(c, i->v[5]), want, t));
@@ -866,6 +883,77 @@ static void op_wave(C *c, const Inst *i) {
     case 122: { NEED(2); spv_cap(M, SpvCapabilityGroupNonUniformQuad); def(c, i, VAL(SpvOpGroupNonUniformQuadBroadcast, t, sg, x, val(c, i->v[2]))); break; }
     case 123: { u32 k = arg_u(c, i, 2); if (k > 2) bail(c, "phép quad lạ"); spv_cap(M, SpvCapabilityGroupNonUniformQuad); def(c, i, VAL(SpvOpGroupNonUniformQuadSwap, t, sg, x, UC(k))); break; }
     case 135: case 136: NEED(1); spv_cap(M, SpvCapabilityGroupNonUniformBallot); def(c, i, VAL(SpvOpGroupNonUniformBallotBitCount, c->u32t, sg, i->dx == 136 ? SpvGroupOperationExclusiveScan : SpvGroupOperationReduce, VAL(SpvOpGroupNonUniformBallot, v4, sg, x))); break;
+    }
+}
+// Nhóm luồng cùng giá trị (WaveMatch) hay cùng mặt nạ (WaveMultiPrefix): mỗi vòng lấy khóa của luồng đầu, ai trùng khóa thì làm rồi thoát, còn lại vòng sau
+static void op_wave_multi(C *c, const Inst *i) {
+    u32 sg = UC(SpvScopeSubgroup), v4 = spv_vec(M, c->u32t, 4), b4 = spv_vec(M, c->boolt, 4), t = i->dx == 166 ? sty(c, i->ty, 0) : c->u32t, x, key, kt, n = 1; operand(c, i, i->dx == 165 ? 1 : 5); x = val(c, i->v[1]);
+    spv_cap(M, SpvCapabilityGroupNonUniform); spv_cap(M, SpvCapabilityGroupNonUniformBallot); spv_cap(M, SpvCapabilityGroupNonUniformVote);
+    if (i->dx == 165) { u32 ty = c->val[i->v[1]].ty, w = width(c, ty), st = sty(c, ty, 0); kt = w == 1 ? c->boolt : w == 64 ? u64t(c) : w == 16 && c->native16 ? (spv_cap(M, SpvCapabilityInt16), spv_int(M, 16, false)) : c->u32t; key = cast_to(c, x, st, kt); }
+    else { u32 e[4]; for (u32 k = 0; k < 4; k++) e[k] = val(c, i->v[2 + k]); key = vec_of(c, c->u32t, 4, e); kt = v4; n = 4; }
+    u32 pre = label(c), hd = label(c), body = label(c), hit = label(c), cont = label(c), out = label(c); br(c, pre); at_label(c, pre); br(c, hd);
+    at_label(c, hd); ST(SpvOpLoopMerge, out, cont, 0); br(c, body); at_label(c, body); u32 f = VAL(SpvOpGroupNonUniformBroadcastFirst, kt, sg, key), eq = n == 4 ? VAL(SpvOpAll, c->boolt, VAL(SpvOpIEqual, b4, key, f)) : VAL(kt == c->boolt ? SpvOpLogicalEqual : SpvOpIEqual, c->boolt, key, f);
+    u32 bal = i->dx == 165 ? VAL(SpvOpGroupNonUniformBallot, v4, sg, eq) : 0, r = bal; ST(SpvOpBranchConditional, eq, hit, cont); at_label(c, hit);
+    if (i->dx == 167) r = VAL(SpvOpGroupNonUniformBallotBitCount, c->u32t, sg, SpvGroupOperationExclusiveScan, VAL(SpvOpGroupNonUniformBallot, v4, sg, x));
+    else if (i->dx == 166) { u32 k = arg_u(c, i, 6); if (k > 4) bail(c, "phép wave %u lạ", k); spv_cap(M, SpvCapabilityGroupNonUniformArithmetic); static const u16 in[5] = { SpvOpGroupNonUniformIAdd, SpvOpGroupNonUniformBitwiseAnd, SpvOpGroupNonUniformBitwiseOr, SpvOpGroupNonUniformBitwiseXor, SpvOpGroupNonUniformIMul }; bool ii = is_int(c, i->ty); if (!ii && k != 0 && k != 4) bail(c, "phép wave bit trên số thực");
+        r = VAL(ii ? in[k] : k ? SpvOpGroupNonUniformFMul : SpvOpGroupNonUniformFAdd, t, sg, SpvGroupOperationExclusiveScan, x); }
+    br(c, out); at_label(c, cont); br(c, hd); at_label(c, out); if (i->dx == 165) ret_vec(c, i, r, c->u32t, 4); else def(c, i, r);
+}
+// Vị trí mẫu chuẩn của Direct3D (phần 16 pixel), xếp theo 1, 2, 4, 8, 16 mẫu; ngoài biên là (0, 0)
+static void op_sample_pos(C *c, const Inst *i) {
+    static const i8 xy[31][2] = { { 0, 0 }, { 4, 4 }, { -4, -4 }, { -2, -6 }, { 6, -2 }, { -6, 2 }, { 2, 6 }, { 1, -3 }, { -1, 3 }, { 5, 1 }, { -3, -5 }, { -5, 5 }, { -7, -1 }, { 3, 7 }, { 7, -7 }, { 1, 1 }, { -1, -3 }, { -3, 2 }, { 4, -1 }, { -5, -2 }, { 2, 5 }, { 5, 3 }, { 3, -5 }, { -2, 6 }, { 0, -7 }, { -4, -6 }, { -6, 4 }, { -8, 0 }, { 7, -4 }, { 6, 7 }, { -7, -8 } };
+    u32 v2 = spv_vec(M, c->f32t, 2), at = SPV_TYPE(M, SpvOpTypeArray, v2, UC(32)), n, ix, w[34]; w[0] = at; for (int k = 0; k < 32; k++) w[k + 1] = spv_unique(M, SpvOpConstantComposite, true, 3, (u32[]){ v2, spv_f(M, k < 31 ? (float)xy[k][0] / 16 : 0), spv_f(M, k < 31 ? (float)xy[k][1] / 16 : 0) });
+    if (i->dx == 75) { operand(c, i, 2); Ref r = ref(c, i->v[1], false); if (r.r->r.dim != DIM_2DMS && r.r->r.dim != DIM_2DMSA) bail(c, "GetSamplePosition trên ảnh không có mẫu"); spv_cap(M, SpvCapabilityImageQuery); n = VAL(SpvOpImageQuerySamples, c->u32t, img_load(c, &r)); ix = val(c, i->v[2]); } else { operand(c, i, 1); n = UC(1); ix = val(c, i->v[1]); }
+    u32 init = spv_unique(M, SpvOpConstantComposite, true, 33, w), var = spv_id(M); SPV_OP(M, SPV_GLOBALS, SpvOpVariable, spv_ptr(M, SpvStorageClassPrivate, at), var, SpvStorageClassPrivate, init); PUSH(c, c->iface, c->niface, c->iface_cap) = var;
+    u32 k = VAL(SpvOpSelect, c->u32t, VAL(SpvOpULessThan, c->boolt, ix, n), GLSL(GLSLstd450UMin, c->u32t, VAL(SpvOpIAdd, c->u32t, VAL(SpvOpISub, c->u32t, n, UC(1)), ix), UC(31)), UC(31));
+    ret_vec(c, i, VAL(SpvOpLoad, v2, VAL(SpvOpAccessChain, spv_ptr(M, SpvStorageClassPrivate, v2), var, k)), c->f32t, 2);
+}
+static void op_attr_at(C *c, const Inst *i) { // GetAttributeAtVertex
+    operand(c, i, 4); Sig *s = sig_find(c, S_IN, arg_u(c, i, 1)); u32 row = arg_u(c, i, 2), col = arg_u(c, i, 3), et = sig_type(c, s);
+    def(c, i, to_ty(c, VAL(SpvOpLoad, et, attr_ptr(c, s, row, col, from_ty(c, i->v[4], c->u32t))), et, i->ty));
+}
+// ---- mesh và amplification shader ----
+static void mesh_store(C *c, int w, const Inst *i) { // 171, 172: op, phần tử, hàng, cột, giá trị, đỉnh hay hình thứ mấy
+    operand(c, i, 5); Sig *s = sig_find(c, w, arg_u(c, i, 1)); u32 col = arg_u(c, i, 3), n = w == S_OUT ? c->mesh_v : c->mesh_p, at = val(c, i->v[5]); if (col >= s->cols) bail(c, "cột chữ ký ngoài biên"); if (!n) return;
+    u64 row = 0; bool fixed = idx_const(c, i->v[2], &row); if (fixed && row >= s->rows) bail(c, "hàng chữ ký ngoài biên");
+    for (u32 k = fixed ? (u32)row : 0; k < (fixed ? (u32)row + 1 : s->rows); k++) {
+        u32 bi = ~0u, et = sig_type(c, s), nc = s->cols, idx = col, *var = &s->vars[k]; bool arr = false;
+        switch (s->kind) {
+        case 3: bi = SpvBuiltInPosition; nc = 4; break; case 4: bi = SpvBuiltInLayer; spv_cap(M, SpvCapabilityShaderLayer); et = c->i32t; break; case 5: bi = SpvBuiltInViewportIndex; spv_cap(M, SpvCapabilityShaderViewportIndex); et = c->i32t; break; case 10: bi = SpvBuiltInPrimitiveId; et = c->i32t; break;
+        case 6: case 7: { int cull = s->kind == 7; bi = cull ? SpvBuiltInCullDistance : SpvBuiltInClipDistance; spv_cap(M, cull ? SpvCapabilityCullDistance : SpvCapabilityClipDistance); var = &c->clipvar[2 + cull]; nc = c->clipn[2 + cull]; idx = s->base + k * s->cols + col; arr = true; if (idx >= nc) bail(c, "clip distance ngoài biên"); break; }
+        case 30: bi = SpvBuiltInCullPrimitiveEXT; et = c->boolt; break; case 29: bail(c, "SV_ShadingRate trong mesh shader chưa hỗ trợ");
+        }
+        if (!*var) {
+            if (s->kind == 30) { // spirv-val chỉ nhận dạng khối { bool }[n]
+                u32 st = spv_id(M); SPV_OP(M, SPV_GLOBALS, SpvOpTypeStruct, st, et); SPV_DECO(M, st, SpvDecorationBlock); SPV_DECO_M(M, st, 0, SpvDecorationBuiltIn, bi); spv_op(M, SPV_DECOS, SpvOpMemberDecorate, 3, (u32[]){ st, 0, SpvDecorationPerPrimitiveEXT });
+                *var = global(c, SpvStorageClassOutput, SPV_TYPE(M, SpvOpTypeArray, st, UC(n))); goto have;
+            }
+            u32 t = arr ? SPV_TYPE(M, SpvOpTypeArray, et, UC(nc)) : spv_vec(M, et, (int)nc); *var = global(c, SpvStorageClassOutput, SPV_TYPE(M, SpvOpTypeArray, t, UC(n)));
+            if (bi != ~0u) SPV_DECO(M, *var, SpvDecorationBuiltIn, bi); else { u32 loc = (s->row < 0 ? 0 : (u32)s->row + k), top = 0; if (w == S_PC) for (int j = 0; j < c->nsig[1]; j++) { const Sig *q = &c->sig[1][j]; if (q->row >= 0 && (u32)q->row + q->rows > top) top = (u32)q->row + q->rows; } SPV_DECO(M, *var, SpvDecorationLocation, loc + top); if (s->col) SPV_DECO(M, *var, SpvDecorationComponent, s->col); }
+            if (w == S_PC) spv_op(M, SPV_DECOS, SpvOpDecorate, 2, (u32[]){ *var, SpvDecorationPerPrimitiveEXT });
+        }
+    have:;
+        u32 a[3] = { *var, at, UC(s->kind == 30 ? 0 : idx) }, p = spv_val(M, SpvOpAccessChain, spv_ptr(M, SpvStorageClassOutput, et), nc > 1 || arr || s->kind == 30 ? 3 : 2, a), y;
+        if (et == c->boolt) { y = val(c, i->v[4]); if (width(c, c->val[i->v[4]].ty) != 1) y = to_bool(c, from_ty(c, i->v[4], c->u32t)); } else y = from_ty(c, i->v[4], et);
+        if (!fixed) y = VAL(SpvOpSelect, et, VAL(SpvOpIEqual, c->boolt, val(c, i->v[2]), UC(k)), y, VAL(SpvOpLoad, et, p));
+        ST(SpvOpStore, p, y);
+    }
+}
+static u32 payload_var(C *c, u32 ty) { if (!c->payload) { c->payload = global(c, SpvStorageClassTaskPayloadWorkgroupEXT, sty(c, ty, 0)); c->payload_ty = ty; } else if (sty(c, ty, 0) != sty(c, c->payload_ty, 0)) bail(c, "payload có hai kiểu"); return c->payload; }
+static void copy_tree(C *c, u32 to, u32 to_sc, u32 from, u32 from_sc, u32 ty, int depth) { // chép từng số: hai vùng nhớ khác loại
+    const Ty *t = type_at(c, ty); if (depth > 8) bail(c, "payload lồng quá sâu"); u32 st = sty(c, ty, 0);
+    if (t->k != TY_STRUCT && t->k != TY_ARRAY) { ST(SpvOpStore, to, VAL(SpvOpLoad, st, from)); return; }
+    u32 n = t->k == TY_ARRAY ? t->a : t->n; if (n > 4096) bail(c, "payload quá lớn"); for (u32 k = 0; k < n; k++) { u32 e = t->k == TY_ARRAY ? t->e[0] : t->e[k], et = sty(c, e, 0); copy_tree(c, VAL(SpvOpAccessChain, spv_ptr(M, (int)to_sc, et), to, UC(k)), to_sc, VAL(SpvOpAccessChain, spv_ptr(M, (int)from_sc, et), from, UC(k)), from_sc, e, depth + 1); }
+}
+static void op_mesh(C *c, const Inst *i) {
+    if (c->stage != SH_MS && !(c->stage == SH_AS && i->dx == 173)) bail(c, "lệnh mesh ngoài mesh shader");
+    switch (i->dx) {
+    case 168: operand(c, i, 2); ST(SpvOpSetMeshOutputsEXT, val(c, i->v[1]), val(c, i->v[2])); break;
+    case 169: { bool line = c->out->gs_out == 1; operand(c, i, line ? 3 : 4); if (!c->mesh_p) break; u32 n = line ? 2 : 3, vt = spv_vec(M, c->u32t, (int)n), e[3]; for (u32 k = 0; k < n; k++) e[k] = val(c, i->v[2 + k]);
+        if (!c->mesh_ix) { c->mesh_ix = global(c, SpvStorageClassOutput, SPV_TYPE(M, SpvOpTypeArray, vt, UC(c->mesh_p))); SPV_DECO(M, c->mesh_ix, SpvDecorationBuiltIn, line ? SpvBuiltInPrimitiveLineIndicesEXT : SpvBuiltInPrimitiveTriangleIndicesEXT); }
+        ST(SpvOpStore, VAL(SpvOpAccessChain, spv_ptr(M, SpvStorageClassOutput, vt), c->mesh_ix, val(c, i->v[1])), vec_of(c, c->u32t, (int)n, e)); break; }
+    case 171: mesh_store(c, S_OUT, i); break; case 172: mesh_store(c, S_PC, i); break;
+    case 173: { operand(c, i, 4); Ptr p = pointer(c, i->v[4], 0); u32 v = payload_var(c, p.ty), l; copy_tree(c, v, SpvStorageClassTaskPayloadWorkgroupEXT, p.id, p.sc, p.ty, 0); u32 x = val(c, i->v[1]), y = val(c, i->v[2]), z = val(c, i->v[3]); ST(SpvOpEmitMeshTasksEXT, x, y, z, v); l = label(c); at_label(c, l); break; } // lệnh này kết thúc khối; phần sau không ai tới
     }
 }
 static u32 bitfield(C *c, u32 *w, u32 *o, u32 wv, u32 ov) { *o = VAL(SpvOpBitwiseAnd, c->u32t, val(c, ov), UC(31)); u32 a = VAL(SpvOpBitwiseAnd, c->u32t, val(c, wv), UC(31)), room = VAL(SpvOpISub, c->u32t, UC(32), *o); return *w = GLSL(GLSLstd450UMin, c->u32t, a, room); }
@@ -902,9 +990,15 @@ static void emit_dx(C *c, const Inst *i) {
     case 51: case 52: { operand(c, i, 3); u32 w, o; bitfield(c, &w, &o, i->v[1], i->v[2]); u32 v = A(3); if (i->dx == 52) def(c, i, VAL(SpvOpBitFieldUExtract, u, v, o, w)); else def(c, i, VAL(SpvOpBitcast, u, VAL(SpvOpBitFieldSExtract, c->i32t, VAL(SpvOpBitcast, c->i32t, v), o, w))); break; }
     case 53: { operand(c, i, 4); u32 w, o; bitfield(c, &w, &o, i->v[1], i->v[2]); u32 v = A(3), b = A(4); def(c, i, VAL(SpvOpBitFieldInsert, u, b, v, o, w)); break; }
     case 54: case 55: case 56: { int n = i->dx - 52; u32 x = fvec(c, i, 1, n), y = fvec(c, i, 1 + (u32)n, n); def(c, i, VAL(SpvOpDot, t, x, y)); break; }
-    case 57: case 160: case 216: case 217: case 218: break; // dựng lại ở nơi dùng
+    case 57: case 160: case 170: case 216: case 217: case 218: break; // dựng lại ở nơi dùng
+    case 75: case 76: op_sample_pos(c, i); break; case 77: def(c, i, UC(1)); break; // số mẫu của đích vẽ: Vulkan không cho shader biết
+    case 137: op_attr_at(c, i); break;
+    case 162: { operand(c, i, 5); u32 e[4]; for (u32 k = 0; k < 4; k++) e[k] = from_ty(c, i->v[2 + k], c->f32t); u32 a = A(1); def(c, i, VAL(SpvOpFAdd, t, VAL(SpvOpFAdd, t, a, VAL(SpvOpFMul, t, e[0], e[2])), VAL(SpvOpFMul, t, e[1], e[3]))); break; }
+    case 165: case 166: case 167: op_wave_multi(c, i); break;
+    case 168: case 169: case 171: case 172: case 173: op_mesh(c, i); break;
+    case 256: case 257: spv_cap(M, SpvCapabilityDrawParameters); if (c->stage != SH_VS) bail(c, "vị trí vẽ ngoài vertex shader"); def(c, i, VAL(SpvOpBitcast, t, VAL(SpvOpLoad, c->i32t, builtin(c, i->dx == 256 ? SpvBuiltInBaseVertex : SpvBuiltInBaseInstance, c->i32t, SpvStorageClassInput)))); break;
     case 58: case 59: op_cbuffer(c, i); break;
-    case 60: case 61: case 62: case 63: case 64: case 65: case 73: case 74: case 223: case 224: op_sample(c, i); break;
+    case 60: case 61: case 62: case 63: case 64: case 65: case 73: case 74: case 223: case 224: case 254: case 255: op_sample(c, i); break;
     case 66: op_texture_load(c, i); break;
     case 219: { bool sg = arg_u(c, i, 1) & 1; u32 x = A(2), it = sg ? c->i32t : u; for (u32 k = 0; k < 4; k++) if (wants(c, i, k)) defc(c, i, k, to_ty(c, VAL(sg ? SpvOpBitFieldSExtract : SpvOpBitFieldUExtract, it, cast_to(c, x, u, it), UC(8 * k), UC(8)), it, ety(c, i, k))); break; }
     case 220: { u32 mode = arg_u(c, i, 1), r = UC(0); for (u32 k = 0; k < 4; k++) { operand(c, i, 2 + k); u32 x = from_ty(c, i->v[2 + k], c->i32t); if (mode) x = GLSL(GLSLstd450SClamp, c->i32t, x, spv_i(M, mode == 1 ? 0 : -128), spv_i(M, mode == 1 ? 255 : 127)); r = VAL(SpvOpBitFieldInsert, u, r, VAL(SpvOpBitcast, u, x), UC(8 * k), UC(8)); } def(c, i, r); break; }
@@ -918,7 +1012,7 @@ static void emit_dx(C *c, const Inst *i) {
     case 72: op_dimensions(c, i); break;
     case 78: case 79: op_atomic(c, i); break;
     case 80: { u32 k = arg_u(c, i, 1), sem = SpvMemorySemanticsAcquireReleaseMask, sc = k & 2 ? SpvScopeDevice : SpvScopeWorkgroup; if (k & 6) sem |= SpvMemorySemanticsUniformMemoryMask | SpvMemorySemanticsImageMemoryMask; if (k & 8) sem |= SpvMemorySemanticsWorkgroupMemoryMask; if (sem == SpvMemorySemanticsAcquireReleaseMask) sem |= SpvMemorySemanticsWorkgroupMemoryMask;
-        if (c->stage != SH_CS) sem &= ~(u32)SpvMemorySemanticsWorkgroupMemoryMask;
+        if (c->stage != SH_CS && c->stage != SH_MS && c->stage != SH_AS) sem &= ~(u32)SpvMemorySemanticsWorkgroupMemoryMask;
         if (k & 1) ST(SpvOpControlBarrier, UC(SpvScopeWorkgroup), UC(sc), UC(sem)); else ST(SpvOpMemoryBarrier, UC(sc), UC(sem)); break; }
     case 81: { operand(c, i, 6); if (c->stage != SH_PS) { def(c, i, spv_f(M, 0)); break; } Ref x = ref(c, i->v[1], false), s = ref(c, i->v[2], false); if (is_buf(x.r) || x.r->r.cls != RES_SRV || s.r->r.cls != RES_SAMPLER || x.r->r.dim == DIM_TBUF) bail(c, "calculateLOD trên loại lạ"); spv_cap(M, SpvCapabilityImageQuery); u32 im = img_load(c, &x), sm = img_load(c, &s), co = fvec(c, i, 3, space_dims(x.r->r.dim)); def(c, i, VAL(SpvOpCompositeExtract, c->f32t, VAL(SpvOpImageQueryLod, spv_vec(M, c->f32t, 2), VAL(SpvOpSampledImage, SPV_TYPE(M, SpvOpTypeSampledImage, x.r->elem), im, sm), co), arg_u(c, i, 6) & 1 ? 0 : 1)); break; }
     case 82: { u32 k = A(1), a = label(c), b = label(c); ST(SpvOpSelectionMerge, b, 0); ST(SpvOpBranchConditional, k, a, b); at_label(c, a); if (c->o->demote) { spv_cap(M, SpvCapabilityDemoteToHelperInvocation); spv_op(M, SPV_CODE, SpvOpDemoteToHelperInvocation, 0, NULL); br(c, b); } else spv_op(M, SPV_CODE, SpvOpKill, 0, NULL); at_label(c, b); break; }
@@ -926,7 +1020,8 @@ static void emit_dx(C *c, const Inst *i) {
     case 87: case 88: case 89: { u32 id = arg_u(c, i, 1), row = arg_u(c, i, 2), col = arg_u(c, i, 3), et; Sig *s = sig_find(c, S_IN, id); if (row >= s->rows || col >= s->cols || c->stage != SH_PS || s->kind == 13) bail(c, "nội suy lại ngoài biên"); u32 p = sig_ptr(c, S_IN, s, row, col, 0, &et); if (et != c->f32t || s->interp == 1) { def(c, i, cast_to(c, VAL(SpvOpLoad, et, p), et, t)); break; } spv_cap(M, SpvCapabilityInterpolationFunction);
         if (i->dx == 89) def(c, i, GLSL(GLSLstd450InterpolateAtCentroid, t, p)); else if (i->dx == 88) def(c, i, GLSL(GLSLstd450InterpolateAtSample, t, p, A(4))); else { u32 x = VAL(SpvOpConvertSToF, t, A(4)), y = VAL(SpvOpConvertSToF, t, A(5)), k = spv_f(M, 1 / 16.f), e[2] = { VAL(SpvOpFMul, t, x, k), VAL(SpvOpFMul, t, y, k) }; def(c, i, GLSL(GLSLstd450InterpolateAtOffset, t, p, vec_of(c, t, 2, e))); } break; }
     case 90: spv_cap(M, SpvCapabilitySampleRateShading); c->out->sample_rate = true; def(c, i, bi_load(c, SpvBuiltInSampleId)); break;
-    case 91: case 92: { u32 v = builtin(c, SpvBuiltInSampleMask, SPV_TYPE(M, SpvOpTypeArray, u, UC(1)), SpvStorageClassInput), m = VAL(SpvOpLoad, u, VAL(SpvOpAccessChain, spv_ptr(M, SpvStorageClassInput, u), v, UC(0))); if (i->dx == 92) bail(c, "SV_InnerCoverage chưa hỗ trợ"); def(c, i, m); break; }
+    case 92: spv_cap(M, SpvCapabilityFragmentFullyCoveredEXT); spv_ext(M, "SPV_EXT_fragment_fully_covered"); def(c, i, VAL(SpvOpSelect, u, VAL(SpvOpLoad, c->boolt, builtin(c, SpvBuiltInFullyCoveredEXT, c->boolt, SpvStorageClassInput)), UC(1), UC(0))); break;
+    case 91: { u32 v = builtin(c, SpvBuiltInSampleMask, SPV_TYPE(M, SpvOpTypeArray, u, UC(1)), SpvStorageClassInput), m = VAL(SpvOpLoad, u, VAL(SpvOpAccessChain, spv_ptr(M, SpvStorageClassInput, u), v, UC(0))); def(c, i, m); break; }
     case 93: def(c, i, bi_comp(c, SpvBuiltInGlobalInvocationId, arg_u(c, i, 1))); break; case 94: def(c, i, bi_comp(c, SpvBuiltInWorkgroupId, arg_u(c, i, 1))); break; case 95: def(c, i, bi_comp(c, SpvBuiltInLocalInvocationId, arg_u(c, i, 1))); break; case 96: def(c, i, bi_load(c, SpvBuiltInLocalInvocationIndex)); break;
     case 97: emit_vertex(c, i, true, false); break; case 98: emit_vertex(c, i, false, true); break; case 99: emit_vertex(c, i, true, true); break;
     case 100: case 107: def(c, i, bi_load(c, SpvBuiltInInvocationId)); break;
@@ -942,7 +1037,7 @@ static void emit_dx(C *c, const Inst *i) {
     case 130: { u32 e[2] = { A(1), spv_f(M, 0) }; def(c, i, GLSL(GLSLstd450PackHalf2x16, u, vec_of(c, c->f32t, 2, e))); break; }
     case 131: def(c, i, VAL(SpvOpCompositeExtract, c->f32t, GLSL(GLSLstd450UnpackHalf2x16, spv_vec(M, c->f32t, 2), A(1)), 0)); break;
     case 132: def(c, i, VAL(SpvOpFConvert, t, A(1))); break; case 133: def(c, i, VAL(SpvOpConvertFToS, t, A(1))); break; case 134: def(c, i, VAL(SpvOpConvertFToU, t, A(1))); break;
-    case 138: def(c, i, UC(0)); break; // ViewID: view instancing chưa hỗ trợ, luôn là view 0
+    case 138: if (c->o->spec[6] & 1) { spv_cap(M, SpvCapabilityMultiView); def(c, i, bi_load(c, SpvBuiltInViewIndex)); } else def(c, i, UC(0)); break; // ViewID: nơi gọi vẽ bằng multiview thì bật spec[6], không thì luôn là view 0
     case 163: case 164: { u32 a = A(1), x = A(2), y = A(3), it = i->dx == 163 ? c->i32t : u; for (u32 k = 0; k < 4; k++) { u32 p = VAL(i->dx == 163 ? SpvOpBitFieldSExtract : SpvOpBitFieldUExtract, it, cast_to(c, x, u, it), UC(8 * k), UC(8)), q = VAL(i->dx == 163 ? SpvOpBitFieldSExtract : SpvOpBitFieldUExtract, it, cast_to(c, y, u, it), UC(8 * k), UC(8)); a = VAL(SpvOpIAdd, u, a, VAL(SpvOpIMul, u, p, q)); } def(c, i, a); break; }
     case 221: if (!c->o->demote) { def(c, i, VAL(SpvOpLoad, c->boolt, builtin(c, SpvBuiltInHelperInvocation, c->boolt, SpvStorageClassInput))); break; } spv_cap(M, SpvCapabilityDemoteToHelperInvocation); spv_ext(M, "SPV_EXT_demote_to_helper_invocation"); { u32 id = spv_id(M); SPV_OP(M, SPV_CODE, SpvOpIsHelperInvocationEXT, c->boolt, id); def(c, i, id); } break;
     default: bail(c, i->dx >= 141 && i->dx <= 161 ? "ray tracing chưa hỗ trợ (dx.op %d)" : i->dx >= 168 && i->dx <= 173 ? "mesh shader chưa hỗ trợ (dx.op %d)" : "dx.op %d chưa hỗ trợ", i->dx);
@@ -985,8 +1080,8 @@ static void emit_inst(C *c, const Inst *i) {
         def(c, i, r); break; }
     case 20: { Ptr p = pointer(c, i->v[0], 0); u32 st = sty(c, p.ty, 0), t = sty(c, i->ty, 0); const Ty *q = type_at(c, i->ty); if (q->k != TY_INT && q->k != TY_FP) bail(c, "load cả mảng hay struct chưa hỗ trợ"); u32 x = VAL(SpvOpLoad, st, p.id); def(c, i, cast_to(c, x, st, t)); break; }
     case 44: { Ptr p = pointer(c, i->v[0], 0); u32 st = sty(c, p.ty, 0), ty = c->val[i->v[1]].ty; const Ty *q = type_at(c, ty); if (q->k != TY_INT && q->k != TY_FP) bail(c, "store cả mảng hay struct chưa hỗ trợ"); if (c->val[i->v[0]].k == VK_GLOBAL && c->val[i->v[0]].constant) bail(c, "ghi vào hằng"); ST(SpvOpStore, p.id, cast_to(c, val(c, i->v[1]), sty(c, ty, 0), st)); break; }
-    case 38: { static const u16 ops[11] = { SpvOpAtomicExchange, SpvOpAtomicIAdd, SpvOpAtomicISub, SpvOpAtomicAnd, 0, SpvOpAtomicOr, SpvOpAtomicXor, SpvOpAtomicSMax, SpvOpAtomicSMin, SpvOpAtomicUMax, SpvOpAtomicUMin }; Ptr p = pointer(c, i->v[0], 0); u32 st = sty(c, p.ty, 0), t = sty(c, i->ty, 0); if (i->sub > 10 || !ops[i->sub] || p.sc != SpvStorageClassWorkgroup || width(c, p.ty) != 32 || (st == c->f32t && i->sub)) bail(c, "atomicrmw dạng này chưa hỗ trợ"); def(c, i, cast_to(c, VAL(ops[i->sub], st, p.id, UC(SpvScopeWorkgroup), UC(0), cast_to(c, val(c, i->v[1]), t, st)), st, t)); break; }
-    case 46: { Ptr p = pointer(c, i->v[0], 0); u32 st = sty(c, p.ty, 0); if (st != c->u32t || p.sc != SpvStorageClassWorkgroup) bail(c, "cmpxchg dạng này chưa hỗ trợ"); u32 k = val(c, i->v[1]), n = val(c, i->v[2]), r = VAL(SpvOpAtomicCompareExchange, st, p.id, UC(SpvScopeWorkgroup), UC(0), UC(0), n, k); defc(c, i, 0, r); defc(c, i, 1, VAL(SpvOpIEqual, c->boolt, r, k)); break; }
+    case 38: { static const u16 ops[11] = { SpvOpAtomicExchange, SpvOpAtomicIAdd, SpvOpAtomicISub, SpvOpAtomicAnd, 0, SpvOpAtomicOr, SpvOpAtomicXor, SpvOpAtomicSMax, SpvOpAtomicSMin, SpvOpAtomicUMax, SpvOpAtomicUMin }; Ptr p = pointer(c, i->v[0], 0); u32 st = sty(c, p.ty, 0), t = sty(c, i->ty, 0); if (i->sub > 10 || !ops[i->sub] || p.sc != SpvStorageClassWorkgroup || (width(c, p.ty) != 32 && width(c, p.ty) != 64) || (!is_int(c, p.ty) && i->sub)) bail(c, "atomicrmw dạng này chưa hỗ trợ"); if (width(c, p.ty) == 64) spv_cap(M, SpvCapabilityInt64Atomics); def(c, i, cast_to(c, VAL(ops[i->sub], st, p.id, UC(SpvScopeWorkgroup), UC(0), cast_to(c, val(c, i->v[1]), t, st)), st, t)); break; }
+    case 46: { Ptr p = pointer(c, i->v[0], 0); u32 st = sty(c, p.ty, 0); if (!is_int(c, p.ty) || width(c, p.ty) < 32 || p.sc != SpvStorageClassWorkgroup) bail(c, "cmpxchg dạng này chưa hỗ trợ"); if (width(c, p.ty) == 64) spv_cap(M, SpvCapabilityInt64Atomics); u32 k = val(c, i->v[1]), n = val(c, i->v[2]), r = VAL(SpvOpAtomicCompareExchange, st, p.id, UC(SpvScopeWorkgroup), UC(0), UC(0), n, k); defc(c, i, 0, r); defc(c, i, 1, VAL(SpvOpIEqual, c->boolt, r, k)); break; }
     case 36: ST(SpvOpMemoryBarrier, UC(SpvScopeWorkgroup), UC(SpvMemorySemanticsAcquireReleaseMask | SpvMemorySemanticsWorkgroupMemoryMask)); break;
     case 34: { Func *g = &c->fn[i->callee]; if (!g->id) g->id = spv_id(M); const Ty *ft = type_at(c, g->ty); u32 a[65], n = 0; a[n++] = g->id; if (i->nv > 64 || comps(c, ft->e[0]) > 1) bail(c, "gọi hàm dạng này chưa hỗ trợ"); for (u32 k = 0; k < i->nv; k++) a[n++] = val(c, i->v[k]); u32 rt = type_at(c, ft->e[0])->k == TY_VOID ? spv_void(M) : sty(c, ft->e[0], 0), r = spv_val(M, SpvOpFunctionCall, rt, (int)n, a); def(c, i, r); break; }
     default: bail(c, "lệnh LLVM %u chưa hỗ trợ", i->op);
@@ -1133,8 +1228,7 @@ static const u8 *chunk(const u8 *b, size_t n, const char *tag, u32 *len) {
 }
 static void open_container(C *c, const void *blob, size_t size) {
     u32 n, v[6]; const u8 *p = chunk(blob, size, "DXIL", &n); if (!p) bail(c, "không có đoạn DXIL"); if (n < 24) bail(c, "đoạn DXIL quá ngắn"); memcpy(v, p, 24);
-    static const i8 st[16] = { SH_PS, SH_VS, SH_GS, SH_HS, SH_DS, SH_CS, -1, -1, -1, -1, -1, -1, -1, SH_MS, SH_AS, -1 }; u32 kind = v[0] >> 16; if (kind > 15 || st[kind] < 0) bail(c, "loại chương trình DXIL %u chưa hỗ trợ", kind); c->stage = st[kind]; c->sm_minor = v[0] & 15;
-    if (c->stage == SH_MS || c->stage == SH_AS) bail(c, "mesh shader chưa hỗ trợ");
+    static const i8 st[16] = { SH_PS, SH_VS, SH_GS, SH_HS, SH_DS, SH_CS, -1, -1, -1, -1, -1, -1, -1, SH_MS, SH_AS, -1 }; u32 kind = v[0] >> 16; if (kind == 6) bail(c, "thư viện shader (lib_6_x) cần ray tracing hay work graph của driver, chưa hỗ trợ"); if (kind > 15 || st[kind] < 0) bail(c, "loại chương trình DXIL %u chưa hỗ trợ", kind); c->stage = st[kind]; c->sm_minor = v[0] & 15;
     if (v[2] != 0x4C495844) bail(c, "đầu chương trình DXIL hỏng");
     if (v[4] > n - 8 || v[5] > n - 8 - v[4] || v[5] < 8) bail(c, "độ dài bitcode hỏng");
     c->p = p + 8 + v[4]; c->bits = (u64)(v[5] & ~3u) * 8; if (memcmp(c->p, "BC\xC0\xDE", 4)) bail(c, "thiếu dấu bitcode"); c->at = 32; c->limit = (64ul << 20) + size * 64;
@@ -1148,11 +1242,12 @@ static void state(C *c) { // metadata của điểm vào
         else if (tag == 1) { o->gs_in = (u32)md_num(c, v, 0, 3); o->gs_max = (u32)md_num(c, v, 1, 0); o->gs_out = (u32)md_num(c, v, 3, 5); o->cp_out = (u32)md_num(c, v, 4, 1); }
         else if (tag == 2) { o->domain = (u32)md_num(c, v, 0, 0); o->cp_in = (u32)md_num(c, v, 1, 0); }
         else if (tag == 3) { const Md *f = md_kid(c, v, 0); if (f->k == 2 && f->v < c->nmod && c->val[f->v].k == VK_FUNC) c->patch_fn = (u32)c->val[f->v].u; o->cp_in = (u32)md_num(c, v, 1, 0); o->cp_out = (u32)md_num(c, v, 2, 0); o->domain = (u32)md_num(c, v, 3, 0); o->partition = (u32)md_num(c, v, 4, 1); o->out_prim = (u32)md_num(c, v, 5, 3); }
+        else if (tag == 9 || tag == 10) { const Md *g = md_kid(c, v, 0); for (u32 j = 0; j < 3; j++) o->local[j] = (u32)md_num(c, g, j, 1); if (tag == 9) { c->mesh_v = (u32)md_num(c, v, 1, 0); c->mesh_p = (u32)md_num(c, v, 2, 0); o->gs_out = (u32)md_num(c, v, 3, 2); o->gs_max = c->mesh_v; if (c->mesh_v > 256 || c->mesh_p > 256) bail(c, "mesh shader quá nhiều đỉnh hay hình"); } }
         else if (tag == 4) for (u32 j = 0; j < 3; j++) o->local[j] = (u32)md_num(c, v, j, 1);
     }
     if (o->cp_in > 32 || o->cp_out > 32) bail(c, "số điểm điều khiển hỏng");
     o->early_z = c->flags >> 3 & 1; c->native16 = c->flags >> 23 & 1;
-    if (c->stage == SH_CS && (!o->local[0] || !o->local[1] || !o->local[2] || o->local[0] > 1024 || o->local[1] > 1024 || o->local[2] > 1024)) bail(c, "numthreads hỏng");
+    bool grp = c->stage == SH_CS || c->stage == SH_MS || c->stage == SH_AS; if (grp && (!o->local[0] || !o->local[1] || !o->local[2] || o->local[0] > 1024 || o->local[1] > 1024 || o->local[2] > 1024)) bail(c, "numthreads hỏng");
     for (int k = 0; k < 3; k++) c->nsig[k] = read_sig(c, md_kid(c, sg, (u32)k), &c->sig[k]);
     for (int w = 0; w < 2; w++) { u32 n[2] = { 0 }; for (int k = 0; k < c->nsig[w]; k++) { Sig *s = &c->sig[w][k]; if (s->kind == 6 || s->kind == 7) { s->base = n[s->kind - 6]; n[s->kind - 6] += (u32)s->rows * s->cols; } } for (int k = 0; k < 2; k++) { if (n[k] > 8) bail(c, "quá 8 clip distance"); c->clipn[w * 2 + k] = n[k]; } }
     for (int k = 0; k < c->nsig[0]; k++) { Sig *s = &c->sig[0][k]; if (c->stage != SH_PS && (s->kind == 4 || s->kind == 5 || s->kind == 10)) s->plain = true; }
@@ -1168,6 +1263,8 @@ static void modes(C *c, u32 id) {
     switch (c->stage) {
     case SH_PS: MODE(SpvExecutionModeOriginUpperLeft); if (o->early_z) MODE(SpvExecutionModeEarlyFragmentTests); if (o->writes_depth) MODE(SpvExecutionModeDepthReplacing);
         for (int k = 0; k < c->nsig[1]; k++) { const Sig *s = &c->sig[1][k]; if (s->kind == 18 && s->vars[0]) MODE(SpvExecutionModeDepthLess); if (s->kind == 19 && s->vars[0]) MODE(SpvExecutionModeDepthGreater); if (s->kind == 20 && s->vars[0]) { spv_cap(M, SpvCapabilityStencilExportEXT); spv_ext(M, "SPV_EXT_shader_stencil_export"); MODE(SpvExecutionModeStencilRefReplacingEXT); } } break;
+    case SH_MS: MODE(SpvExecutionModeOutputVertices, c->mesh_v ? c->mesh_v : 1); MODE(SpvExecutionModeOutputPrimitivesEXT, c->mesh_p ? c->mesh_p : 1); MODE(o->gs_out == 1 ? SpvExecutionModeOutputLinesEXT : SpvExecutionModeOutputTrianglesEXT); /* fall through */
+    case SH_AS: spv_cap(M, SpvCapabilityMeshShadingEXT); spv_ext(M, "SPV_EXT_mesh_shader"); /* fall through */
     case SH_CS: MODE(SpvExecutionModeLocalSize, o->local[0], o->local[1], o->local[2]); break;
     case SH_HS: MODE(SpvExecutionModeOutputVertices, o->cp_out ? o->cp_out : 1); MODE(o->partition == 3 ? SpvExecutionModeSpacingFractionalOdd : o->partition == 4 ? SpvExecutionModeSpacingFractionalEven : SpvExecutionModeSpacingEqual); if (o->domain != 1) MODE(o->out_prim == 4 ? SpvExecutionModeVertexOrderCcw : SpvExecutionModeVertexOrderCw); if (o->out_prim == 1) MODE(SpvExecutionModePointMode); break;
     case SH_GS: { spv_cap(M, SpvCapabilityGeometry); static const struct { u8 prim, n; u8 mode; } in[] = { { 1, 1, SpvExecutionModeInputPoints }, { 2, 2, SpvExecutionModeInputLines }, { 3, 3, SpvExecutionModeTriangles }, { 6, 4, SpvExecutionModeInputLinesAdjacency }, { 7, 6, SpvExecutionModeInputTrianglesAdjacency } };
@@ -1184,6 +1281,7 @@ static void run(C *c, const void *blob, size_t size) {
     state(c); if (c->stage == SH_GS) { static const u8 n[8] = { 0, 1, 2, 3, 0, 0, 4, 6 }; o->gs_in = o->gs_in < 8 ? n[o->gs_in] : 0; if (!o->gs_in) bail(c, "kiểu đầu vào GS lạ"); }
     for (u32 k = 0; k < c->nfn; k++) read_function(c, k);
     scan_uses(c);
+    if (c->stage == SH_PS) for (u32 k = 0; k < c->nin; k++) if (c->in[k].dx == 137) { u64 id; if (c->in[k].nv > 1 && c->in[k].v[1] < c->nval && const_u(&c->val[c->in[k].v[1]], &id)) sig_find(c, S_IN, (u32)id)->at_vertex = true; } // chỗ khác đọc thường thì lấy đỉnh đầu
     if (c->entry >= c->nfn || !c->fn[c->entry].parsed) bail(c, "điểm vào không có thân");
     check_calls(c, c->entry, 0); if (c->stage == SH_HS && c->patch_fn != ~0u) check_calls(c, c->patch_fn, 0);
     spv_begin(M); c->u32t = spv_int(M, 32, false); c->i32t = spv_int(M, 32, true); c->f32t = spv_float(M, 32); c->boolt = spv_bool(M); c->bad = getenv("VIGIL_DXIL_DISPATCH") != NULL;
@@ -1196,7 +1294,7 @@ static void run(C *c, const void *blob, size_t size) {
     VAL(SpvOpFunctionCall, vd, ids[0]);
     if (ids[1]) { ST(SpvOpControlBarrier, UC(SpvScopeWorkgroup), UC(SpvScopeInvocation), UC(0)); u32 a = label(c), b = label(c), q = VAL(SpvOpIEqual, c->boolt, bi_load(c, SpvBuiltInInvocationId), UC(0)); ST(SpvOpSelectionMerge, b, 0); ST(SpvOpBranchConditional, q, a, b); at_label(c, a); VAL(SpvOpFunctionCall, vd, ids[1]); br(c, b); at_label(c, b); }
     spv_op(M, SPV_CODE, SpvOpReturn, 0, NULL); spv_op(M, SPV_CODE, SpvOpFunctionEnd, 0, NULL); modes(c, mainf);
-    static const u8 model[] = { SpvExecutionModelVertex, SpvExecutionModelTessellationControl, SpvExecutionModelTessellationEvaluation, SpvExecutionModelGeometry, SpvExecutionModelFragment, SpvExecutionModelGLCompute };
+    static const u16 model[] = { SpvExecutionModelVertex, SpvExecutionModelTessellationControl, SpvExecutionModelTessellationEvaluation, SpvExecutionModelGeometry, SpvExecutionModelFragment, SpvExecutionModelGLCompute, SpvExecutionModelTaskEXT, SpvExecutionModelMeshEXT };
     if (c->niface > 60000) bail(c, "quá nhiều biến");
     spv_put(M, SPV_ENTRY, (u32)(5 + c->niface) << 16 | SpvOpEntryPoint); spv_put(M, SPV_ENTRY, model[c->stage]); spv_put(M, SPV_ENTRY, mainf); u32 nm[2]; spv_str(nm, "main"); spv_put(M, SPV_ENTRY, nm[0]); spv_put(M, SPV_ENTRY, nm[1]); for (u32 k = 0; k < c->niface; k++) spv_put(M, SPV_ENTRY, c->iface[k]);
     if (c->nres && !(o->res = calloc(c->nres, sizeof *o->res))) bail(c, "hết bộ nhớ");
@@ -1204,7 +1302,11 @@ static void run(C *c, const void *blob, size_t size) {
     o->res_n = (int)c->nres;
     list_sig(c, 0, o->in, 32, &o->in_n, c->stage); list_sig(c, 1, o->out, 64, &o->out_n, c->stage); list_sig(c, 2, o->patch, 32, &o->patch_n, c->stage);
     if (!(o->code = spv_finish(M, &o->words))) bail(c, "hết bộ nhớ");
+    if (!spv_check(o->code, o->words)) bail(c, "shader hỏng: có phép tính sai kiểu");
+    if (!spv_done(&o->code, &o->words, c->o)) bail(c, "hết bộ nhớ");
 }
+bool dxil_mesh_ready(void);
+bool dxil_mesh_ready(void) { return true; }               // nt_d3d12.c hỏi để báo MeshShaderTier
 bool shader_dxil(const void *blob, size_t size, const ShOpts *o, Shader *out) {
     memset(out, 0, sizeof *out); C *c = calloc(1, sizeof *c); if (!c) return false; c->o = o; c->out = out; c->limit = 1 << 20; bool ok = !setjmp(c->jb); // c nằm trên heap nên giữ nguyên qua longjmp
     if (ok) run(c, blob, size); else { free(out->res); out->res = NULL; out->res_n = 0; free(out->code); out->code = NULL; out->words = 0; snprintf(out->err, sizeof out->err, "DXIL: %s", c->err); }

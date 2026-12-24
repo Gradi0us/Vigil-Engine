@@ -1,11 +1,14 @@
 // d3dcompiler_47.dll của engine: HLSL -> DXBC mức 4.0 tới 5.0, cùng phần đọc lại (reflection) và các hàm làm việc với blob.
 // Đường đi: chữ -> tiền xử lý -> chuỗi từ -> cây cú pháp đã kiểm kiểu -> lệnh SM5 trên thanh ghi ảo (inline mọi hàm, tính sẵn hằng) -> dọn -> cấp thanh ghi -> token -> hộp DXBC.
 #include "d3d.h"
+#include "toi_uu.h"
+extern _Atomic u8 vg_opt[OPT_COUNT] __attribute__((weak)); extern _Atomic u64 vg_opt_hits[OPT_COUNT] __attribute__((weak)), vg_opt_gain[OPT_COUNT] __attribute__((weak)); // vài phép thử dùng riêng tệp này
 #pragma GCC diagnostic ignored "-Wmisleading-indentation" // nhiều câu ngắn chung dòng
 #include <ctype.h>
 #include <math.h>
 #include <setjmp.h>
 #include <stdarg.h>
+#include <strings.h>
 
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
 
@@ -806,7 +809,7 @@ static Stmt *statement(void) {
 done: s->unroll |= a.unroll; s->loop |= a.loop; s->flatten |= a.flatten; s->branch |= a.branch; if (a.count) s->count = a.count; cc->depth--; return s;
 }
 static int cb_size(const Type *t); 
-static int cb_place(int off, const Type *t) { int z = cb_size(t); bool big = t->k == K_ARR || t->k == K_STRUCT || (t->k == K_NUM && t->sh == 2 && (t->rowm ? t->r : t->c) > 1); return big || (off & 15) + z > 16 ? (off + 15) & ~15 : off; }
+static int cb_place(int off, const Type *t) { int z = cb_size(t); bool big = t->k == K_ARR || t->k == K_STRUCT || (t->k == K_NUM && t->sh == 2 && (t->rowm ? t->r : t->c) > 1); return big || cc->major < 4 || (off & 15) + z > 16 ? (off + 15) & ~15 : off; }
 static int cb_size(const Type *t) {
     if (t->k == K_NUM) return t->sh < 2 ? t->c * 4 : t->rowm ? (t->r - 1) * 16 + t->c * 4 : (t->c - 1) * 16 + t->r * 4;
     if (t->k == K_ARR) { int e = cb_size(t->el); return (t->count - 1) * ((e + 15) & ~15) + e; }
@@ -1056,11 +1059,13 @@ static Val vconv(Val v, Type *t) {
 static Val freeze(Val v) { for (int i = 0; i < v.n; i++) if (v.o[i].f == F_TEMP && (cc->slot[v.o[i].i].var || v.o[i].rel >= 0)) { int m = v.t->k == K_NUM ? (v.col ? v.t->r : v.t->c) : slot_type(v.t, i)->c; v.o[i] = OP(MOV, m, v.o[i]); } return v; }
 
 // ---- chỗ chứa ----
+static __thread u8 *icb_ty; // kiểu của từng ô trong bảng hằng, SM3 cần
 enum { R_SLOT, R_CB, R_ICB, R_BUF, R_TEX, R_OBJ, R_VAL };
 typedef struct { u8 k, nsw, sw[4]; bool col, xr, dc; Type *t; int slot, rel, relc, off; Var *v; Op addr, dyn, ri; Val val; } Ref; // xr: một hàng của ma trận xếp cột (ri: số hàng); dc: thành phần động (ri)
 static Val gen(Expr *e); static Ref gen_ref(Expr *e); static void store(Ref r, Val v); static Val load(Ref r);
 static Op scalar(Expr *e) { return pick(gen(e).o[0], 0); }
 static Op dyn_comp(Op v, int n, Op i) { // v[i] với i động
+    if (cc->major < 4) { Op r = pick(v, 0); for (int k = 1; k < n; k++) r = OP(MOVC, 1, OP(IEQ, 1, i, immu((u32)k)), pick(v, k), r); return pick(r, 0); }
     Op m = OP(IEQ, n, i, imm4(0, 1, 2, 3)); Op a = OP(AND, n, plain(v, n), m); if (n == 1) return a;
     Op x = OP(OR, 1, pick(a, 0), pick(a, 1)); if (n == 2) return x;
     Op y = n == 3 ? pick(a, 2) : OP(OR, 1, pick(a, 2), pick(a, 3)); return OP(OR, 1, x, y);
@@ -1208,7 +1213,7 @@ static Ref gen_ref(Expr *e) {
             if (r.k == R_SLOT && r.rel < 0) { // mảng hằng đã biết hết: để vào bảng hằng của shader
                 Var *rv = root_var(e->a); if (rv && rv->is_const && !rv->alias && !rv->in) {
                     int base = cc->slot[r.slot].root, len = cc->slot[base].len; bool all = len + cc->nicb <= 4096; for (int k = 0; k < len && all; k++) { int nc = slot_type(rv->t, k)->c; if ((cc->slot[base + k].known & ((1 << nc) - 1)) != (1 << nc) - 1) all = false; }
-                    if (all && rv->slot == base && !rv->col) { if (rv->icb < 0 || rv->epoch != base + 1) { if (!cc->icb) cc->icb = al(4096 * 16); rv->icb = cc->nicb; rv->epoch = base + 1; for (int k = 0; k < len; k++) for (int c = 0; c < 4; c++) cc->icb[(cc->nicb + k) * 4 + c] = cc->slot[base + k].known >> c & 1 ? cc->slot[base + k].v[c] : 0; cc->nicb += len; } r.k = R_ICB; r.slot = rv->icb + r.slot - base; }
+                    if (all && rv->slot == base && !rv->col) { if (rv->icb < 0 || rv->epoch != base + 1) { if (!cc->icb) cc->icb = al(4096 * 16); rv->icb = cc->nicb; rv->epoch = base + 1; for (int k = 0; k < len; k++) for (int c = 0; c < 4; c++) cc->icb[(cc->nicb + k) * 4 + c] = cc->slot[base + k].known >> c & 1 ? cc->slot[base + k].v[c] : 0; if (cc->major < 4) { if (!cc->nicb) icb_ty = al(4096); for (int k = 0; k < len; k++) icb_ty[cc->nicb + k] = slot_type(rv->t, k)->base; } cc->nicb += len; } r.k = R_ICB; r.slot = rv->icb + r.slot - base; }
                 }
             }
             add_dyn(&r, i, r.k == R_CB ? st / 16 : st); return r;
@@ -1277,6 +1282,7 @@ static Op binop(u32 op, int n, Op a, Op b, int base) {
     case '*': return f ? mul(n, a, b) : imul(n, a, b);
     case '/': case '%': {
         if (f) { if (op == '/') return b.f == F_IMM && b.im[0] && b.im[1] && b.im[2] && b.im[3] ? mul(n, a, OP(DIV, n, immf(1), b)) : OP(DIV, n, a, b); Op q = OP(ROUND_Z, n, OP(DIV, n, a, b)); return mad(n, fneg(q), b, a); }
+        if (cc->major < 4 && !(a.f == F_IMM && b.f == F_IMM) && !(u && b.f == F_IMM && isu(b, b.im[0]) && b.im[0] && !(b.im[0] & (b.im[0] - 1)) && op == '/')) { Op t = OP(FTOI, n, mul(n, OP(DIV, n, OP(ITOF, n, a), OP(ITOF, n, b)), immf(1.0000005f))); return op == '/' ? t : iadd(n, a, OP(INEG, n, imul(n, t, b))); } // SM3 chỉ có số thực; nhích lên một chút để thương nguyên không bị hụt
         Op q, r; if (u) { udivmod(n, a, b, op == '/' ? &q : NULL, op == '%' ? &r : NULL); return op == '/' ? q : r; }
         Op ua = OP(IMAX, n, a, OP(INEG, n, a)), ub = OP(IMAX, n, b, OP(INEG, n, b)); udivmod(n, ua, ub, op == '/' ? &q : NULL, op == '%' ? &r : NULL);
         Op sg = OP(ILT, n, op == '/' ? OP(XOR, n, a, b) : a, immu(0)), x = op == '/' ? q : r; return OP(MOVC, n, sg, OP(INEG, n, x), x);
@@ -1572,11 +1578,11 @@ static int after_loop(const Stmt *s) { // sau một vòng hay switch có return 
 }
 static void kill_ins(int i) { cc->ins[i].dead = true; }
 static bool try_unroll(Stmt *s, int *code) {
-    int ni = cc->ni, nl = cc->nl, blk = cc->blk; int cap = s->unroll ? (s->count ? s->count : 1024) : 64, room = s->unroll ? 120000 : 2500; int i0 = cc->nicb; (void)i0;
+    int ni = cc->ni, nl = cc->nl, blk = cc->blk; int cap = s->unroll ? (s->count ? s->count : 1024) : cc->major < 4 ? 1024 : 64, room = s->unroll || cc->major < 3 ? 120000 : cc->major < 4 ? 6000 : 2500; int i0 = cc->nicb; (void)i0;
     int p = cc->ni; emit(LOOP, 0, 0); block_in(); Frame f; frame_push(&f, 2, s); int log0 = cc->nl; bool ok = true, stop = false; *code = 0; bool any_cont = false;
     for (int it = 0; !stop; it++) {
         if (s->k != S_DO || it) { if (s->e) { Op c = scalar(s->e); if (c.f != F_IMM) { ok = false; break; } if (!c.im[0]) break; } else if (!s->unroll) { ok = false; break; } }
-        if (it >= cap) { if (s->count) break; ok = false; break; }
+        if (it >= cap) { if (s->unroll && s->count) break; ok = false; break; }
         int q = cc->ni; emit(LOOP, 0, 0); block_in(); f.blk = cc->blk; f.dyn_cont = false; bool cont = false; int lg = cc->nl; f.broken = false; cc->fail = false;
         int c = gen_list(s->a); if (c == 3) { cont = true; c = 0; } // 3: continue chắc chắn
         block_out(); if (f.dyn_cont) { any_cont = true; emit(BREAK, 0, 0); emit(ENDLOOP, 0, 0); forget_since(lg); c = 0; } else kill_ins(q);
@@ -1609,6 +1615,17 @@ static int gen_switch(Stmt *s) {
         if (f.dyn_break) { emit(BREAK, 0, 0); emit(ENDLOOP, 0, 0); forget_since(log0); code = 0; } else kill_ins(p);
         if (code == 1) code = 0;
         int a = after_loop(s); return a ? a : code;
+    }
+    if (cc->major < 4) { // không có switch: mỗi nhóm nhãn thành một if
+        v = pick(OP(MOV, 1, v), 0); Op none = immu(~0u); for (Stmt *x = s->a; x; x = x->next) if (x->k == S_CASE && !x->is_default) none = OP(AND, 1, none, OP(INE, 1, v, immu((u32)x->val)));
+        for (Stmt *x = s->a, *prev = NULL; x; prev = x, x = x->next) {
+            if (x->k != S_CASE || (prev && prev->k == S_CASE)) continue;
+            Op k = immu(0); for (Stmt *y = x; y && y->k == S_CASE; y = y->next) k = OP(OR, 1, k, y->is_default ? none : OP(IEQ, 1, v, immu((u32)y->val)));
+            Ins *q = emit(IF_, 0, 1); q->ctl = NZ_BIT; q->s[0] = k; block_in(); int p = cc->ni, l1 = cc->nl; emit(LOOP, 0, 0); block_in(); frame_push(&f, 4, s); gen_list(x); cc->frame = f.up; block_out();
+            if (f.dyn_break) { emit(BREAK, 0, 0); emit(ENDLOOP, 0, 0); forget_since(l1); } else kill_ins(p);
+            block_out(); emit(ENDIF, 0, 0); forget_since(log0);
+        }
+        return after_loop(s);
     }
     Ins *i = emit(SWITCH, 0, 1); i->s[0] = v; frame_push(&f, 1, s); bool open = false, has = false; int c = 0;
     for (Stmt *x = s->a; x; x = x->next) {
@@ -1706,6 +1723,14 @@ static int sig_add(int dir, const char *sem, int idx, const Type *t, int interp,
     if (*n >= 250) err(cc->where, 4502, "too many shader inputs or outputs");
     size_t l = strlen(sem), k = l; while (k && isdigit((u8)sem[k - 1])) k--;
     int num = k < l ? atoi(sem + k) : 0; Sig s = { .name = dupn(sem, k), .idx = num + idx, .type = t->base == B_FLOAT ? 3 : t->base == B_INT ? 2 : 1, .mask = (u8)((1 << t->c) - 1), .spec = -1, .reg = -1, .stream = stream, .rows = 1 };
+    if (cc->major < 4) { // tên semantic của Direct3D 9
+        #define NM(x) (k == strlen(x) && ieq(sem, x, k))
+        bool ps = cc->kind == SH_PS; if (NM("SV_Position")) { if (ps) s.sys = 201; else { s.name = "POSITION"; } }
+        if (ps && dir == IO_IN && (NM("VPOS") || s.sys == 201)) s.sys = 201; else if (ps && dir == IO_IN && (NM("VFACE") || NM("SV_IsFrontFace"))) s.sys = 202;
+        if (ps && dir == IO_OUT) { if (NM("COLOR") || NM("SV_Target")) s.sys = 64, s.name = "COLOR"; else if (NM("DEPTH") || NM("SV_Depth")) s.sys = 65, s.name = "DEPTH", s.spec = 12; else err(cc->where, 4502, "invalid ps output semantic '%s'", sem); }
+        s.interp = 2; for (int i = 0; i < *n; i++) if ((*arr)[i].idx == s.idx && !strcasecmp((*arr)[i].name, s.name)) { if (dir == IO_IN) return i; err(cc->where, 4504, "duplicate semantic '%s%d'", s.name, s.idx); }
+        (*arr)[*n] = s; return (*n)++;
+    }
     for (size_t i = 0; i < COUNT(sysn); i++) if (strlen(sysn[i].n) == k && ieq(sem, sysn[i].n, k)) { s.sys = sysn[i].sys; }
     if (!s.sys && k > 3 && ieq(sem, "SV_", 3)) err(cc->where, 4502, "invalid system value semantic '%s'", sem);
     if (cc->compat && !s.sys) { if (dir == IO_OUT && cc->kind != SH_PS && k == 8 && ieq(sem, "POSITION", 8) && !s.idx) s.sys = 1, s.name = "SV_Position"; if (dir == IO_OUT && cc->kind == SH_PS && k == 5 && ieq(sem, "COLOR", 5)) s.sys = 64, s.name = "SV_Target"; if (dir == IO_OUT && cc->kind == SH_PS && k == 5 && ieq(sem, "DEPTH", 5)) s.sys = 65, s.name = "SV_Depth"; }
@@ -1786,19 +1811,26 @@ static void gen_entry(Func *f, bool pcf) {
     for (int i = 0; i < f->n; i++) {
         Var *p = f->p[i]; cc->where = p->at; p->alias = NULL; int n = 0, k = 0;
         if (p->t->k == K_OBJ) { if (p->t->ob >= O_POINTS && p->t->ob <= O_TRIS && cc->kind == SH_GS) { if (en.ns >= 4) err(p->at, 4502, "too many streams"); en.stream[en.ns] = p; en.smap[en.ns] = al(4 * 1024); io_walk(p->t->el, NULL, &k, 0, IO_OUT, en.ns, en.smap[en.ns], &n); cc->gs_top = p->t->ob == O_POINTS ? 1 : p->t->ob == O_LINES ? 3 : 5; en.ns++; continue; } if ((hs || ds) && (p->t->ob == O_INPATCH || p->t->ob == O_OUTPATCH)) { en.pmap[i] = al(4 * 1024); if (hs && p->t->ob == O_OUTPATCH) { en.pmap[i] = hs_map; continue; } cc->icps = (u32)p->t->count; if (pcf && cc->nin) { static __thread int *im; (void)im; } io_walk(p->t->el, NULL, &k, 0, IO_IN, 0, en.pmap[i], &n); continue; } err(p->at, 3502, "'%s': this object cannot be an entry point parameter", p->name); }
-        en.pmap[i] = al(4 * 1024); if (p->is_static) { en.pmap[i] = NULL; if (!p->cb) cb_add(globals_cb(), p, -1); continue; } // uniform ở hàm chính
+        en.pmap[i] = al(4 * 1024); if (p->is_static) { en.pmap[i] = NULL; if (p->counter) continue; if (!p->cb) cb_add(globals_cb(), p, -1); continue; } // uniform ở hàm chính
         Type *t = p->t; if (cc->kind == SH_GS && t->k == K_ARR && p->prim) { cc->gs_prim = (u32)p->prim; cc->icps = (u32)t->count; t = t->el; } else if (cc->kind == SH_GS && t->k == K_ARR) { cc->gs_prim = t->count == 1 ? 1 : t->count == 2 ? 2 : t->count == 3 ? 3 : t->count == 4 ? 6 : 7; cc->icps = (u32)t->count; t = t->el; }
         if (p->in && p->out) { io_walk(t, p->sem, &k, p->interp, IO_IN, 0, en.pmap[i], &n); int *o = al(4 * 1024); n = k = 0; io_walk(t, p->sem, &k, p->interp, IO_OUT, 0, o, &n); p->rid = -2; en.pmap[i + 0] = o; int *m2 = al(4 * 1024); n = k = 0; (void)m2; err(p->at, 4502, "inout parameters on entry points are not supported"); }
         io_walk(t, p->sem, &k, p->interp, p->out ? (pcf ? IO_PCOUT : IO_OUT) : PCDIR(p), 0, en.pmap[i], &n);
     }
     if (hs || ds) sig_pack(cc->pc, cc->npc, 1);
-    if (!pcf) sig_pack(cc->in, cc->nin, cc->kind == SH_VS ? 0 : 1), sig_pack(cc->out, cc->nout, ps ? 2 : 1);
+    if (!pcf) sig_pack(cc->in, cc->nin, cc->kind == SH_VS || cc->major < 4 ? 0 : 1), sig_pack(cc->out, cc->nout, ps ? 2 : cc->major < 4 ? 0 : 1);
     statics();
+    for (int i = 0; i < f->n; i++) if (f->p[i]->counter) { Var *p = f->p[i]; Val v = gen(p->init); var_slots(p, v.col); store((Ref){ .k = R_SLOT, .t = p->t, .slot = p->slot, .rel = -1, .col = p->col }, v); } // tham số uniform đã cho giá trị (compile vs_3_0 VS(1, true))
     for (int i = 0; i < f->n; i++) {
         Var *p = f->p[i]; if (!en.pmap[i]) continue; cc->where = p->at; if (p->t->k == K_OBJ) { patch_in(p, p->t->el, en.pmap[i], p->t->count, hs && p->t->ob == O_OUTPATCH ? IO_OUT : IO_IN); continue; }
         if (p->out) { var_slots(p, false); continue; }
         Val v; if (cc->kind == SH_GS && p->t->k == K_ARR) { int per = slots_of(p->t->el), at; v = vnew(p->t, slots_of(p->t)); for (int k = 0; k < p->t->count; k++) { at = 0; Val x = in_val(p->t->el, en.pmap[i], &at, k, true, IO_IN); memcpy(v.o + k * per, x.o, sizeof(Op) * (size_t)per); } } else { int at = 0; v = in_val(p->t, en.pmap[i], &at, -1, false, PCDIR(p)); }
         var_slots(p, v.col); store((Ref){ .k = R_SLOT, .t = p->t, .slot = p->slot, .rel = -1, .col = p->col }, v);
+    }
+    if (cc->major < 4) { // SM3 không có ret giữa chừng: chạy thân hàm như một hàm được gọi rồi mới ghi ngõ ra
+        Inl in = { .f = f, .ret = -1, .flag = -1 }; Frame fr; int at = 0, log0 = 0; in.wrap = !tail_ok(f->body);
+        if (in.wrap) { if (loop_ret(f->body)) { in.flag = slots_new(1, 1, true); u8 z = 0; slot_put(in.flag, -1, 0, &z, 1, immu(0)); } at = cc->ni; log0 = cc->nl; emit(LOOP, 0, 0); block_in(); frame_push(&fr, 3, NULL); in.base = &fr; }
+        cc->inl = &in; gen_list(f->body); cc->inl = NULL; if (in.wrap) { block_out(); if (fr.dyn_break) { emit(BREAK, 0, 0); emit(ENDLOOP, 0, 0); forget_since(log0); } else kill_ins(at); }
+        cc->frame = NULL; Val v = { .t = &t_void }; if (f->ret->k != K_VOID) { if (in.ret < 0) err(f->at, 3507, "'%s': Not all control paths return a value", f->name); v = load((Ref){ .k = R_SLOT, .t = f->ret, .slot = in.ret, .rel = -1, .col = in.nret }); } entry_return(&v); return;
     }
     int c = gen_list(f->body); if (!c) { Val z = { .t = &t_void }; if (f->ret->k != K_VOID) err(f->at, 3507, "'%s': Not all control paths return a value", f->name); entry_return(&z); }
 }
@@ -1811,7 +1843,9 @@ static bool float_src(int op, int k) { return op == ADD || op == DIV || (op >= D
 static bool scalar_src(int op, int k) {
     switch (op) { case IF_: case BREAKC: case DISCARD: case SWITCH: case CASE: case LD_RAW: case RESINFO: case STORE_RAW: return k == 0; case SAMPLE_L: case SAMPLE_B: case SAMPLE_C: case SAMPLE_C_LZ: case GATHER4_C: return k == 3; case GATHER4_PO_C: return k == 4; case LD_MS: return k == 2; case LD_STRUCTURED: case STORE_STRUCTURED: return k < 2; case SAMPLE_POS: case EVAL_SAMPLE_INDEX: return k == 1; default: return (op >= ATOMIC_AND && op <= 177 && k >= 1) || (op >= IMM_ATOMIC_IADD && op <= 189 && k >= 1); }
 }
+static int s3_need(const Ins *i, int k);
 static int need_mask(const Ins *i, int k) { // các cột mà lệnh thật sự đọc ở nguồn k
+    if (i->op >= 512) return s3_need(i, k);
     if (scalar_src(i->op, k)) return 1;
     if (lanewise(i->op)) return i->nd == 2 ? (i->d[0].f == F_TEMP ? i->d[0].mask : 0) | (i->d[1].f == F_TEMP ? i->d[1].mask : 0) : i->d[0].mask;
     if (i->op >= DP2 && i->op <= DP2 + 2) return (1 << (i->op - DP2 + 2)) - 1;
@@ -1821,6 +1855,47 @@ static int need_mask(const Ins *i, int k) { // các cột mà lệnh thật sự
 }
 static bool anc(int a, int b) { while (b > a) b = cc->bpar[b]; return a == b; }
 static bool is_dyn(int slot) { return cc->slot[cc->slot[slot].root].dyn; }
+static bool s3_takes(const Ins *i, int k, const Op *r) { // nguồn này có nhận được toán hạng r không (texld, texkill đòi thanh ghi trần)
+    if (i->op == 512 + 65 || r->f == F_SPEC || r->f == F_ICB) return false;
+    if (i->op == 512 + 66 || i->op == 512 + 93 || i->op == 512 + 95) return k && i->op != 512 + 93 ? false : cc->major >= 3 && (r->f == F_TEMP || r->f == F_IN) && !r->neg && !r->abs && !i->s[k].neg && !i->s[k].abs;
+    return true;
+}
+static bool lane3(int op) { return op == 513 || op == 514 || op == 515 || op == 516 || op == 517 || (op >= 522 && op <= 525) || op == 531 || op == 512 + 35 || op == 512 + 88 || op == 512 + 91 || op == 512 + 92; }
+static bool repl(int op) { return (op >= DP2 && op <= DP2 + 2) || (op >= 518 && op <= 521) || op == 526 || op == 527 || op == 512 + 90; } // một số ra mọi cột
+static bool flow_op(int op) { return op == IF_ || op == ELSE || op == ENDIF || op == LOOP || op == ENDLOOP || op == BREAK || op == BREAKC || op == CONTINUE || op == SWITCH || op == CASE || op == DEFAULT || op == ENDSWITCH || op == RET || op == EMIT || op == CUT || op == EMIT_STREAM || op == CUT_STREAM || op == SYNC || (op >= 512 + 38 && op <= 512 + 45); }
+static int coalesced;
+// Gộp mul + add thành mad, và cho lệnh ghi thẳng vào đích thay vì qua một thanh ghi trung gian rồi mov. Giá trị tính ra không đổi.
+static void tighten(int lo, int hi) {
+    int ns = cc->ns, *use = al(sizeof(int) * (size_t)ns), *cnt = al(sizeof(int) * (size_t)ns), *def = al(sizeof(int) * (size_t)ns); 
+    for (int i = lo; i < hi; i++) { Ins *x = &cc->ins[i]; if (x->dead) continue; for (int k = 0; k < x->ns; k++) { Op *o = &x->s[k]; if (o->f == F_TEMP) use[o->i]++; if (o->rel >= 0) use[o->rel] += 2; if (o->vrel >= 0) use[o->vrel] += 2; } for (int d = 0; d < x->nd; d++) { if (x->d[d].f == F_TEMP) { cnt[x->d[d].i]++; def[x->d[d].i] = i; } if (x->d[d].rel >= 0) use[x->d[d].rel] += 2; } }
+    #define ONE(o) ((o)->f == F_TEMP && (o)->rel < 0 && !is_dyn((o)->i) && use[(o)->i] == 1 && cnt[(o)->i] == 1)
+    for (int i = lo; i < hi; i++) {
+        Ins *x = &cc->ins[i]; if (x->dead || x->nd != 1) continue; int M = x->op >= 512 ? 517 : MUL, m = x->d[0].mask;
+        if (x->op == ADD || x->op == 514) for (int k = 0; k < 2; k++) {
+            Op *t = &x->s[k]; if (!ONE(t) || t->abs) continue; Ins *w = &cc->ins[def[t->i]]; if (w->op != M || w->sat || w->blk != x->blk || def[t->i] >= i) continue;
+            bool ok = true; int nm = 0; for (int q = 0; q < 4; q++) if (m >> q & 1) nm |= 1 << t->sw[q]; for (int c = 0; c < 2 && ok; c++) { Op *o = &w->s[c]; if (o->f == F_TEMP && (o->rel >= 0 || is_dyn(o->i) || (cc->slot[o->i].var && i - def[t->i] > 1))) ok = false; if (o->rel >= 0) ok = false; } // nguồn của mul không được đổi giữa chừng
+            if (ok && nm != w->d[0].mask) { if (nm & ~w->d[0].mask) ok = false; }
+            if (!ok) continue;
+            Op a = w->s[0], b = w->s[1], c = x->s[1 - k]; for (int q = 0; q < 4; q++) { int z = m >> q & 1 ? t->sw[q] : t->sw[__builtin_ctz((u32)m)]; a.sw[q] = w->s[0].sw[z]; a.im[q] = w->s[0].im[z]; b.sw[q] = w->s[1].sw[z]; b.im[q] = w->s[1].im[z]; }
+            if (t->neg) a = fneg(a);
+            for (int c2 = 0; c2 < 2; c2++) if (w->s[c2].f == F_TEMP) { cnt[w->s[c2].i] += 0; } 
+            w->dead = true; x->op = x->op >= 512 ? 516 : MAD; x->ns = 3; x->s[0] = a; x->s[1] = b; x->s[2] = c; coalesced++; break;
+        }
+        if ((x->op == MOV || x->op == 513) && ONE(&x->s[0]) && !x->s[0].neg && !x->s[0].abs && x->d[0].rel < 0 && (x->d[0].f == F_TEMP || x->d[0].f == F_OUT) && !(x->d[0].f == F_TEMP && is_dyn(x->d[0].i))) {
+            Op t = x->s[0], d = x->d[0]; int at = def[t.i]; if (at >= i || at < lo || i - at > 200) continue; Ins *w = &cc->ins[at]; if (w->dead || w->blk != x->blk || w->nd != 1) continue;
+            bool lane = (w->op < 512 && lanewise(w->op) && w->op != SINCOS) || lane3(w->op), rp = repl(w->op), id = true; for (int q = 0; q < 4; q++) if (m >> q & 1 && t.sw[q] != q) id = false;
+            bool other = w->op >= 512 ? w->op == 512 + 66 || w->op == 512 + 93 || w->op == 512 + 95 : w->op == SAMPLE || w->op == SAMPLE_L || w->op == SAMPLE_B || w->op == SAMPLE_D || w->op == LD || w->op == LD_RAW || w->op == LD_STRUCTURED;
+            if (!lane && !rp && !(other && id)) continue;
+            if (d.f == F_OUT && (cc->major < 4 || x->op == 513)) { if (w->op >= 512 && (other || (cc->kind == SH_PS && m != 15))) continue; }
+            if (x->sat && (w->op >= 512 ? other : !(w->op == ADD || w->op == MUL || w->op == MAD || w->op == DIV || rp || w->op == MIN || w->op == MAX || w->op == EXP || w->op == SQRT || w->op == RSQ))) continue;
+            int have = 0; for (int q = 0; q < 4; q++) if (m >> q & 1) have |= 1 << t.sw[q]; if (have & ~w->d[0].mask) continue; if (other && have != w->d[0].mask && cc->major < 3) continue;
+            bool ok = true; for (int j = at + 1; j < i && ok; j++) { Ins *y = &cc->ins[j]; if (y->dead) continue; if (flow_op(y->op) || y->blk != x->blk) { ok = false; break; } for (int k = 0; k < y->ns + y->nd; k++) { Op *o = k < y->ns ? &y->s[k] : &y->d[k - y->ns]; if (o->f == d.f && o->i == d.i && (d.f != F_OUT || o->vrelc == d.vrelc)) { if (k >= y->ns && !(o->mask & m)) continue; if (k < y->ns) { int nm = need_mask(y, k), rd = 0; for (int q = 0; q < 4; q++) if (nm >> q & 1) rd |= 1 << o->sw[q]; if (!(rd & m)) continue; } ok = false; } if (o->rel >= 0 && d.f == F_TEMP && o->rel == d.i) ok = false; } }
+            if (!ok) continue;
+            if (lane) { Ins o = *w; for (int k = 0; k < w->ns; k++) { if (scalar_src(w->op, k)) continue; for (int q = 0; q < 4; q++) { int z = m >> q & 1 ? t.sw[q] : t.sw[__builtin_ctz((u32)m)]; w->s[k].sw[q] = o.s[k].sw[z]; w->s[k].im[q] = o.s[k].im[z]; } } }
+            w->d[0] = d; w->sat |= x->sat; x->dead = true; if (d.f == F_TEMP) { def[d.i] = at; } use[t.i] = 0; coalesced++;
+        }
+    }
+}
 static void optimize(int lo, int hi) {
     int ns = cc->ns; int *def = al(sizeof(int) * (size_t)ns * 4), *cnt = al(sizeof(int) * (size_t)ns * 4); // def: chỗ ghi duy nhất của từng thành phần
     for (int i = lo; i < hi; i++) { Ins *x = &cc->ins[i]; if (x->dead) continue; for (int d = 0; d < x->nd; d++) if (x->d[d].f == F_TEMP) for (int c = 0; c < 4; c++) if (x->d[d].mask >> c & 1) { cnt[x->d[d].i * 4 + c]++; def[x->d[d].i * 4 + c] = i; } }
@@ -1833,22 +1908,22 @@ static void optimize(int lo, int hi) {
             for (int q = 0; q < 4 && ok; q++) {
                 if (!(m >> q & 1)) continue;
                 int c = s->i * 4 + s->sw[q]; if (cnt[c] != 1 || def[c] >= i) { ok = false; break; }
-                Ins *w = &cc->ins[def[c]]; if (w->op != MOV || w->sat || !anc(w->blk, x->blk)) { ok = false; break; }
+                Ins *w = &cc->ins[def[c]]; if ((w->op != MOV && w->op != 513) || w->sat || !anc(w->blk, x->blk)) { ok = false; break; }
                 Op t = w->s[0]; int tc = t.sw[s->sw[q]]; u32 im = t.im[s->sw[q]];
                 if (t.f == F_CB || t.f == F_ICB) { if (t.rel >= 0) ok = false; } else if (t.f == F_TEMP) { if (t.rel >= 0 || is_dyn(t.i) || cnt[t.i * 4 + tc] != 1 || def[t.i * 4 + tc] >= def[c]) ok = false; } else if (t.f != F_IMM && t.f != F_IN && t.f != F_SPEC) ok = false;
                 if (first) { r = t; first = false; } else if (!same_reg(&r, &t)) ok = false;
                 if (ok) { r.sw[q] = (u8)tc; r.im[q] = im; }
             }
-            if (!ok) break;
+            if (!ok || (x->op >= 512 && !s3_takes(x, k, &r))) break;
             for (int q = 0; q < 4; q++) if (!(m >> q & 1)) { int f = __builtin_ctz((u32)m); r.sw[q] = r.sw[f]; r.im[q] = r.im[f]; }
             if ((s->neg || s->abs) && r.f == F_IMM) { if (s->abs) for (int q = 0; q < 4; q++) r.im[q] &= 0x7fffffff; if (s->neg) for (int q = 0; q < 4; q++) r.im[q] ^= 0x80000000u; r.neg = r.abs = false; }
-            else { if ((r.neg || r.abs) && !float_src(x->op, k)) break; if (s->abs) { r.abs = true; r.neg = s->neg; } else r.neg ^= s->neg; }
+            else { if ((r.neg || r.abs) && x->op < 512 && !float_src(x->op, k)) break; if (s->abs) { r.abs = true; r.neg = s->neg; } else r.neg ^= s->neg; }
             *s = r;
         }
     }
     u8 *used = al((size_t)ns); 
     for (int round = 0; round < 64; round++) { // bỏ lệnh không ai dùng kết quả
-        bool change = false; memset(used, 0, (size_t)ns);
+        bool change = false; if (!round && !(cc->flags & 4) && (!vg_opt || opt_on(OPT_GPU_SPV))) { int c0 = coalesced; tighten(lo, hi); tighten(lo, hi); if (vg_opt && coalesced != c0) opt_count(OPT_GPU_SPV, (u64)(coalesced - c0)); } memset(used, 0, (size_t)ns);
         #define USE(o, m) do { if ((o)->f == F_TEMP) { for (int q_ = 0; q_ < 4; q_++) if ((m) >> q_ & 1) used[(o)->i] |= (u8)(1 << (o)->sw[q_]); if (is_dyn((o)->i)) used[cc->slot[(o)->i].root] = 15; } if ((o)->rel >= 0) used[(o)->rel] |= (u8)(1 << (o)->relc); if ((o)->vrel >= 0) used[(o)->vrel] |= (u8)(1 << (o)->vrelc); } while (0)
         for (int i = hi; i-- > lo; ) {
             Ins *x = &cc->ins[i]; if (x->dead) continue;
@@ -1873,7 +1948,7 @@ static int alloc_regs(int lo, int hi, int *reg, int *xid, int *nx) { // ô -> r#
     #define READ(s, c) do { TOUCH(s); if (wb[(s) * 4 + (c)] < 0 || !anc(wb[(s) * 4 + (c)], x->blk)) l[s].carried = true; } while (0)
     for (int i = lo; i < hi; i++) {
         Ins *x = &cc->ins[i]; if (x->dead) continue;
-        if (x->op == LOOP && sp < 255) { loop = grow(loop, nl, &cl, sizeof *loop); loop[nl][0] = i; loop[nl][1] = hi; st[sp++] = nl++; } else if (x->op == ENDLOOP && sp) loop[st[--sp]][1] = i;
+        if ((x->op == LOOP || x->op == 512 + 38) && sp < 255) { loop = grow(loop, nl, &cl, sizeof *loop); loop[nl][0] = i; loop[nl][1] = hi; st[sp++] = nl++; } else if ((x->op == ENDLOOP || x->op == 512 + 39) && sp) loop[st[--sp]][1] = i;
         for (int k = 0; k < x->ns; k++) { Op *o = &x->s[k]; if (o->f == F_TEMP) { if (is_dyn(o->i)) { int r = cc->slot[o->i].root; if (xid[r] < 0) xid[r] = (*nx)++; } else { int m = need_mask(x, k); for (int q = 0; q < 4; q++) if (m >> q & 1) READ(o->i, o->sw[q]); } } if (o->rel >= 0) READ(o->rel, o->relc); if (o->vrel >= 0) READ(o->vrel, o->vrelc); }
         for (int k = 0; k < x->nd; k++) { Op *o = &x->d[k]; if (o->rel >= 0) READ(o->rel, o->relc); if (o->f != F_TEMP) continue; if (is_dyn(o->i)) { int r = cc->slot[o->i].root; if (xid[r] < 0) xid[r] = (*nx)++; continue; } TOUCH(o->i); for (int c = 0; c < 4; c++) if (o->mask >> c & 1) { int *w = &wb[o->i * 4 + c]; if (*w < 0 || !anc(*w, x->blk)) *w = x->blk; } }
     }
@@ -2084,25 +2159,357 @@ static void rdef(Buf *out) {
     memcpy(r.b.s, tab, need); *out = r.b;
 }
 
+// ======== Shader Model 2 và 3 ========
+// Hạ mã SM5 (đã dọn) xuống lệnh SM3 trên cùng loại thanh ghi ảo. SM3 chỉ có số thực: số nguyên giữ bằng số thực cùng giá trị, đúng/sai là 1/0.
+enum { N_MOV = 512 + 1, N_ADD, N_SUB, N_MAD, N_MUL, N_RCP, N_RSQ, N_DP3, N_DP4, N_MIN, N_MAX, N_SLT, N_SGE, N_EXP, N_LOG, N_FRC = 512 + 19, N_ABS = 512 + 35, N_SINCOS = 512 + 37, N_REP = 512 + 38, N_ENDREP, N_IFC = 512 + 41, N_ELSE, N_ENDIF, N_BREAK, N_BREAKC, N_MOVA, N_TEXKILL = 512 + 65, N_TEX, N_CMP = 512 + 88, N_DP2ADD = 512 + 90, N_DSX, N_DSY, N_TEXLDD, N_TEXLDL = 512 + 95 };
+enum { C_GT = 1, C_EQ, C_GE, C_LT, C_NE, C_LE };
+typedef struct { u8 kind; bool broke; int slot, inv; } S3Lv; // kind 0: if đã trải phẳng, 1: vòng chạy đúng một lần đã trải phẳng, 2: vòng thật, 3: if thật, 4: vòng một lần thật
+typedef struct { u8 *ty; int nty; int *fblk, *def, *cnt; S3Lv lv[96]; int n, eff, neff; int rel, relc, relblk; int lo, hi; bool vs, icb, rep1, rep; int icb_at; } S3;
+static __thread S3 *s3;
+static int s3_need(const Ins *i, int k) {
+    switch (i->op) {
+    case N_RCP: case N_RSQ: case N_EXP: case N_LOG: case N_IFC: case N_BREAKC: case N_MOVA: return 1; case N_SINCOS: return k ? 15 : 1;
+    case N_DP3: return 7; case N_DP4: return 15; case N_DP2ADD: return k == 2 ? 1 : 3; case N_TEXKILL: return 7;
+    case N_TEX: case N_TEXLDL: case N_TEXLDD: return k == 1 ? 15 : i->of[0]; default: return i->d[0].mask;
+    }
+}
+static Op s3_t(int n) { return opn(F_TEMP, slots_new(1, n, false)); }
+static Ins *s3_e(int op, Op d, int mask, int ns, const Op *s) { Ins *i = emit(op, d.f != F_NONE, ns); if (d.f != F_NONE) i->d[0] = dmask(d, mask); for (int k = 0; k < ns; k++) i->s[k] = s[k]; return i; }
+#define E3(op, d, mask, ...) s3_e(op, d, mask, (int)(sizeof((Op[]){ __VA_ARGS__ }) / sizeof(Op)), (Op[]){ __VA_ARGS__ })
+static Op l3(int op, int mask, int ns, const Op *s) { Op t = s3_t(4); s3_e(op, t, mask, ns, s); return t; }
+#define L3(op, mask, ...) l3(op, mask, (int)(sizeof((Op[]){ __VA_ARGS__ }) / sizeof(Op)), (Op[]){ __VA_ARGS__ })
+static Op n3(Op o) { return fneg(o); }
+static Op abs3(Op o, int m) { if (o.f == F_IMM) return fabs_(o); if (cc->major >= 3) { o.neg = false; o.abs = true; return o; } return L3(N_ABS, m, o); }
+static int want_ty(int op, int k) { // 1 thực, 2 nguyên, 3 đúng/sai, 0 tuỳ
+    if (op == MOVC) return k ? 0 : 3;
+    if (op == MOV || op == AND || op == OR || op == XOR || op == NOT || op == IEQ || op == INE) return 0;
+    if (op == IF_ || op == BREAKC || op == DISCARD) return 3;
+    return (op >= IADD && op <= ITOF) || op == UTOF || op == UDIV || op == ULT || op == UGE || (op >= UMAX && op <= USHR) || op == SWITCH ? 2 : 1;
+}
+static int made_ty(int op) {
+    if (op == MOV || op == MOVC || op == AND || op == OR || op == XOR || op == NOT) return 0;
+    if (op == LT || op == GE || op == EQ || op == NE || op == IEQ || op == IGE || op == ILT || op == INE || op == ULT || op == UGE) return 3;
+    return op == FTOI || op == FTOU || (op >= IADD && op <= ISHR) || op == UDIV || (op >= UMAX && op <= USHR) ? 2 : 1;
+}
+static int s3_ty(const Op *o, int q) { return o->f == F_TEMP ? s3->ty[o->i * 4 + o->sw[q]] : o->f == F_ICB ? 0 : 0; }
+static int s3_ty_of(const Op *o, int m) { for (int q = 0; q < 4; q++) if (m >> q & 1) { int t = s3_ty(o, q); if (t) return t; } return 0; }
+static int imm_kind(const Op *o, int m) { for (int q = 0; q < 4; q++) if (m >> q & 1 && o->im[q] && o->im[q] != ~0u) return o->im[q] > 0xffffff && o->im[q] < 0xff000000u ? 1 : 2; return 0; }
+static void s3_types(int lo, int hi) {
+    for (int round = 0; round < 24; round++) {
+        bool ch = false;
+        #define SETT(o, q, t) do { if ((o)->f == F_TEMP && (t)) { u8 *p_ = &s3->ty[(o)->i * 4 + (q)]; if (!*p_) { *p_ = (u8)(t); ch = true; } } } while (0)
+        for (int i = lo; i < hi; i++) {
+            Ins *x = &cc->ins[i]; if (x->dead) continue; int mt = made_ty(x->op);
+            if (mt) for (int d = 0; d < x->nd; d++) for (int q = 0; q < 4; q++) if (x->d[d].mask >> q & 1) SETT(&x->d[d], q, mt);
+            for (int k = 0; k < x->ns; k++) { int w = want_ty(x->op, k), m = need_mask(x, k); if (w) for (int q = 0; q < 4; q++) if (m >> q & 1) SETT(&x->s[k], x->s[k].sw[q], w); if (x->s[k].rel >= 0) { u8 *p = &s3->ty[x->s[k].rel * 4 + x->s[k].relc]; if (!*p) *p = 2, ch = true; } }
+            if (x->op == MOV || x->op == MOVC) for (int q = 0; q < 4; q++) { if (!(x->d[0].mask >> q & 1)) continue; int t = x->d[0].f == F_TEMP ? s3->ty[x->d[0].i * 4 + q] : 1; for (int k = x->op == MOVC; k < x->ns; k++) if (!t) t = s3_ty(&x->s[k], q); SETT(&x->d[0], q, t); for (int k = x->op == MOVC; k < x->ns; k++) SETT(&x->s[k], x->s[k].sw[q], t); }
+            if (x->op == AND || x->op == OR || x->op == XOR || x->op == NOT) { int m = x->d[0].mask, a = s3_ty_of(&x->s[0], m), b = x->ns > 1 ? s3_ty_of(&x->s[1], m) : a, t = 0; if (x->ns > 1 && x->s[1].f == F_IMM && !(b = imm_kind(&x->s[1], m))) b = 3; if (x->ns > 1 && x->s[0].f == F_IMM && !(a = imm_kind(&x->s[0], m))) a = 3; if (x->op == AND) t = a == 3 ? (b ? b : 3) : b == 3 ? a : a; else t = a ? a : b; for (int q = 0; q < 4; q++) if (m >> q & 1) SETT(&x->d[0], q, t); }
+        }
+        if (!ch) break;
+    }
+}
+static Op s3_lit(Op o, int t) { for (int q = 0; q < 4; q++) o.im[q] = t == 3 ? fu(o.im[q] ? 1.f : 0.f) : t == 2 ? fu((float)(i32)o.im[q]) : o.im[q]; return o; }
+static int cb_extent(const Op *o) { Cb *b = cc->cbs[o->i]; int end = o->j + 1; for (int i = 0; i < b->n; i++) if (o->j * 16 >= (b->v[i]->off & ~15) && o->j * 16 < b->v[i]->off + cb_size(b->v[i]->t)) end = (b->v[i]->off + cb_size(b->v[i]->t) + 15) / 16; return end - o->j; }
+static Op s3_chain(Op o, int m, int n, Op (*at)(const Op *o, int k)) { // chỉ số động ở nơi SM3 không có: so với từng chỉ số
+    Op ix = pick(opn(F_TEMP, o.rel), o.relc), r = s3_t(4); cc->slot[r.i].var = true; if (n > 256) err(cc->where, 3511, "dynamic index range is too large for this target"); E3(N_MOV, r, m, immf(0));
+    for (int k = 0; k < n; k++) {
+        Op e = at(&o, k); e.rel = -1; e.neg = o.neg; e.abs = o.abs; for (int q = 0; q < 4; q++) e.sw[q] = o.sw[q]; if (e.f == F_IMM) { Op z = e; for (int q = 0; q < 4; q++) z.im[q] = e.im[o.sw[q]]; e = z; if (o.neg) e = fneg(e); e.neg = e.abs = false; } else if (e.abs) e = abs3(e, m);
+        if (s3->vs) { Op g = L3(N_MUL, 1, L3(N_SGE, 1, ix, immf((float)k)), L3(N_SGE, 1, immf((float)k), ix)); E3(N_MAD, r, m, pick(g, 0), e, r); }
+        else E3(N_CMP, r, m, n3(pick(abs3(L3(N_ADD, 1, ix, immf((float)-k)), 1), 0)), e, r);
+    }
+    r.neg = r.abs = false; return r;
+}
+static Op at_slot(const Op *o, int k) { return opn(F_TEMP, cc->slot[o->i].root + k); }
+static Op at_cb(const Op *o, int k) { Op r = opn(F_CB, o->i); r.j = o->j + k; return r; }
+static Op icb_imm(int j) { Op r = opn(F_IMM, 0); bool ok = j >= 0 && j < cc->nicb; int t = ok && icb_ty ? icb_ty[j] : B_FLOAT; for (int q = 0; q < 4; q++) r.im[q] = ok ? cc->icb[j * 4 + q] : 0; return s3_lit(r, t == B_FLOAT ? 1 : t == B_BOOL ? 3 : 2); }
+static Op at_icb(const Op *o, int k) { return icb_imm(o->j + k); }
+static void s3_a0(const Op *o) { if (s3->rel == o->rel && s3->relc == o->relc && s3->relblk == cc->blk) return; Op a = opn(F_SPEC, 100); E3(N_MOVA, a, 1, pick(opn(F_TEMP, o->rel), o->relc)); s3->rel = o->rel; s3->relc = o->relc; s3->relblk = cc->blk; }
+static Op s3_src(Op o, int m, int t) { // một nguồn đã đúng kiểu, dùng được trong SM3
+    if (o.f == F_IMM) { o = s3_lit(o, t); if (o.abs) for (int q = 0; q < 4; q++) o.im[q] &= 0x7fffffff; if (o.neg) o = (o.neg = false, fneg(o)); o.abs = false; return o; }
+    if (o.f == F_TEMP && t == 2 && s3_ty_of(&o, m) == 3) o.neg = !o.neg; // mặt nạ ~0 đọc như số nguyên là -1
+    if (o.rel >= 0) {
+        if (o.f == F_TEMP) return s3_chain(o, m, cc->slot[cc->slot[o.i].root].len - (o.i - cc->slot[o.i].root) > 0 ? cc->slot[cc->slot[o.i].root].len : 1, at_slot);
+        if (o.f == F_ICB) { if (!s3->vs) return s3_chain(o, m, cc->nicb - o.j < 64 ? cc->nicb - o.j : 64, at_icb); s3->icb = true; }
+        else if (o.f == F_CB && !s3->vs) return s3_chain(o, m, cb_extent(&o), at_cb);
+        s3_a0(&o); Op v = L3(N_MOV, m, o); return v;
+    }
+    if (o.f == F_ICB) { Op r = icb_imm(o.j), z = r; for (int q = 0; q < 4; q++) z.im[q] = r.im[o.sw[q]]; return o.neg ? fneg(z) : z; }
+    if (o.abs && cc->major < 3) { bool g = o.neg; o.neg = false; o.abs = false; o = L3(N_ABS, m, o); o.neg = g; }
+    return o;
+}
+static bool s3_stable(const Op *o, int m) { if (o->rel >= 0) return false; if (o->f == F_IMM || o->f == F_CB || o->f == F_IN) return true; if (o->f != F_TEMP) return false; for (int q = 0; q < 4; q++) if (m >> q & 1 && s3->cnt[o->i * 4 + o->sw[q]] != 1) return false; return true; }
+// Điều kiện sinh ra từ đúng một phép so sánh: lấy lại hai vế để gộp vào lệnh dùng nó
+static Ins *s3_cmp_of(const Op *c, int m, Op *a, Op *b, int at) {
+    if (c->f != F_TEMP || c->neg || c->abs || c->rel >= 0) return NULL;
+    int d = -1; for (int q = 0; q < 4; q++) if (m >> q & 1) { int z = c->i * 4 + c->sw[q]; if (z >= s3->nty * 4 || s3->cnt[z] != 1 || (d >= 0 && s3->def[z] != d)) return NULL; d = s3->def[z]; }
+    if (d < 0 || d >= at) return NULL;
+    Ins *w = &cc->ins[d]; if (made_ty(w->op) != 3 || !anc(w->blk, cc->blk)) return NULL;
+    *a = w->s[0]; *b = w->s[1]; int need = 0; for (int q = 0; q < 4; q++) if (m >> q & 1) need |= 1 << c->sw[q];
+    if (!s3_stable(a, need) || !s3_stable(b, need)) return NULL;
+    int t = w->op == LT || w->op == GE || w->op == EQ || w->op == NE ? 1 : 2; if (w->op == IEQ || w->op == INE) { if (s3_ty_of(a, need) == 3 || s3_ty_of(b, need) == 3) t = 3; }
+    Op x = *a, y = *b; for (int q = 0; q < 4; q++) { x.sw[q] = a->sw[c->sw[q]]; x.im[q] = a->im[c->sw[q]]; y.sw[q] = b->sw[c->sw[q]]; y.im[q] = b->im[c->sw[q]]; }
+    *a = s3_src(x, m, t); *b = s3_src(y, m, t); return w;
+}
+static bool zero3(const Op *o, int m) { if (o->f != F_IMM) return false; for (int q = 0; q < 4; q++) if (m >> q & 1 && uf(o->im[q]) != 0) return false; return true; }
+static Op diff3(Op a, Op b, int m) { return zero3(&b, m) ? a : zero3(&a, m) ? n3(b) : L3(N_ADD, m, a, n3(b)); }
+static Op sel3_ps(int op, Op a, Op b, Op x, Op y, int m) { // ps: (a op b) ? x : y
+    Op d = diff3(a, b, m); if (op == EQ || op == IEQ || op == NE || op == INE) { d = n3(abs3(d, m)); if (op == NE || op == INE) { Op t = x; x = y; y = t; } } else if (op == LT || op == ILT || op == ULT) { Op t = x; x = y; y = t; }
+    return L3(N_CMP, m, d, x, y);
+}
+static Op test3(int op, Op a, Op b, int m) { // 1 hoặc 0
+    if (!s3->vs) return sel3_ps(op, a, b, immf(1), immf(0), m);
+    if (op == LT || op == ILT || op == ULT) return L3(N_SLT, m, a, b);
+    if (op == GE || op == IGE || op == UGE) return L3(N_SGE, m, a, b);
+    if (op == EQ || op == IEQ) return L3(N_MUL, m, L3(N_SGE, m, a, b), L3(N_SGE, m, b, a));
+    return L3(N_ADD, m, L3(N_SLT, m, a, b), L3(N_SLT, m, b, a));
+}
+static Op sel3(Op c, Op x, Op y, int m) { // c là 1 hoặc 0
+    if (!s3->vs) return L3(N_CMP, m, n3(c), y, x);
+    if (zero3(&y, m)) return L3(N_MUL, m, c, x);
+    return L3(N_MAD, m, L3(N_ADD, m, immf(1), n3(c)), y, L3(N_MUL, m, c, x));
+}
+static int s3_eff(void) { // điều kiện chung của các tầng đã trải phẳng; -1 là luôn chạy
+    if (s3->eff != -2) return s3->eff;
+    int s = -1; for (int i = 0; i < s3->n; i++) { S3Lv *l = &s3->lv[i]; if (l->kind > 1 || (l->kind == 1 && !l->broke)) continue; if (s < 0) { if (l->kind == 1) { Op t = s3_t(1); E3(N_MOV, t, 1, pick(opn(F_TEMP, l->slot), 0)); s = t.i; } else s = l->slot; } else { Op t = s3_t(1); E3(N_MUL, t, 1, pick(opn(F_TEMP, s), 0), pick(opn(F_TEMP, l->slot), 0)); s = t.i; } }
+    return s3->eff = s;
+}
+static void s3_put(const Op *d, int m, bool sat, Op v, int op, int ns, const Op *s) { // ghi kết quả của lệnh; op 0: v là giá trị có sẵn
+    Op mv[1] = { v }; if (!op) { op = N_MOV; ns = 1; s = mv; }
+    if (sat && s3->vs && cc->major < 3) { Op t = l3(op, m, ns, s); t = L3(N_MAX, m, t, immf(0)); mv[0] = L3(N_MIN, m, t, immf(1)); op = N_MOV; ns = 1; s = mv; sat = false; }
+    if (d->f == F_TEMP && d->rel >= 0) { // ghi vào mảng bằng chỉ số động
+        Op t = s3_t(4); s3_e(op, t, m, ns, s)->sat = sat; int r = cc->slot[d->i].root, n = cc->slot[r].len, off = d->i - r; Op ix = pick(opn(F_TEMP, d->rel), d->relc); int e = s3_eff(); (void)off; if (n > 256) err(cc->where, 3511, "dynamic index range is too large for this target");
+        for (int k = 0; off + k < n; k++) { Op g = test3(IEQ, ix, immf((float)k), 1); if (e >= 0) g = L3(N_MUL, 1, pick(g, 0), pick(opn(F_TEMP, e), 0)); Op q = opn(F_TEMP, d->i + k); E3(N_MOV, q, m, sel3(pick(g, 0), t, q, m)); }
+        return;
+    }
+    int e = d->f == F_TEMP && d->i < s3->nty && cc->slot[d->i].var ? s3_eff() : -1;
+    if (e >= 0) { bool br = false, first = true; for (int i = 0; i < s3->n; i++) if (s3->lv[i].kind == 1 && s3->lv[i].broke) br = true; for (int q = 0; q < 4; q++) if (m >> q & 1 && s3->fblk[d->i * 4 + q] != cc->blk) first = false; if (first && !br && !is_dyn(d->i)) e = -1; }
+    if (e < 0) { s3_e(op, *d, m, ns, s)->sat = sat; return; }
+    Op t = s3_t(4); s3_e(op, t, m, ns, s)->sat = sat; Op p = pick(opn(F_TEMP, e), 0), old = opn(F_TEMP, d->i);
+    if (!s3->vs) E3(N_CMP, *d, m, n3(p), old, t); else { if (s3->neff < 0) { Op z = L3(N_ADD, 1, immf(1), n3(p)); s3->neff = z.i; } Op u = L3(N_MUL, m, t, p); E3(N_MAD, *d, m, pick(opn(F_TEMP, s3->neff), 0), old, u); }
+}
+static void s3_dirty(void) { s3->eff = -2; s3->neff = -1; }
+static bool s3_once(int at, int end) { // vòng chỉ chạy một lượt: BREAK đứng ngay trước ENDLOOP
+    int q = end - 1; while (q > at && cc->ins[q].dead) q--;
+    return q > at && cc->ins[q].op == BREAK && cc->ins[q].blk == cc->ins[end].blk + 0 ? true : q > at && cc->ins[q].op == BREAK && cc->bpar[cc->ins[q].blk] == cc->ins[at].blk;
+}
+static int s3_end(int at, int hi) { int d = 0, op = cc->ins[at].op, e = op == IF_ ? ENDIF : ENDLOOP; for (int i = at; i < hi; i++) { if (cc->ins[i].dead) continue; if (cc->ins[i].op == op) d++; else if (cc->ins[i].op == e && !--d) return i; } return hi; }
+static void s3_tex(Ins *x, int op) {
+    Var *v = res_of(&x->s[2]); Var *tv = res_of(&x->s[1]); Type *o = obj_of(tv); int cm = o->ob == O_1D ? 1 : o->ob == O_2D ? 3 : 7, m = x->d[0].mask; (void)v; if (o->ob != O_1D && o->ob != O_2D && o->ob != O_3D && o->ob != O_CUBE) err(x->at, 3000, "this texture type needs shader model 4");
+    if (x->off) err(x->at, 3515, "texture offsets need shader model 4"); if (cc->kind == SH_VS && cc->major < 3) err(x->at, 3570, "texture reads in vertex shaders need vs_3_0");
+    Op uv = s3_src(x->s[0], cm, 1), dx = immf(0), dy = immf(0); int need = cm, ctl = 0, code = N_TEX;
+    if (op == SAMPLE_L || op == SAMPLE_B) { Op w = s3_src(x->s[3], 1, 1); need = cm | 8; if (same_reg(&uv, &w) && uv.f != F_IMM && !uv.neg && !uv.abs) uv.sw[3] = w.sw[0]; else { Op t = s3_t(4); E3(N_MOV, t, 8, pick(w, 0)); E3(N_MOV, t, cm, uv); uv = t; } if (op == SAMPLE_L) { code = N_TEXLDL; if (cc->major < 3) err(x->at, 3570, "tex2Dlod needs shader model 3"); } else ctl = 2; }
+    if (op == SAMPLE_D) { dx = s3_src(x->s[3], cm, 1); dy = s3_src(x->s[4], cm, 1); code = N_TEXLDD; if (cc->major < 3 && !cc->minor) err(x->at, 3570, "tex2Dgrad needs ps_2_a or shader model 3"); }
+    for (int q = 0; q < 4; q++) if (!(need >> q & 1)) uv.sw[q] = cc->major < 3 ? (u8)q : uv.sw[0];
+    bool idt = true; for (int q = 0; q < 4; q++) if (uv.sw[q] != q && need >> q & 1) idt = false;
+    if (uv.f == F_IMM || uv.neg || uv.abs || (cc->major < 3 && (!idt || uv.f == F_CB)) || uv.f == F_CB) { Op t = s3_t(4); E3(N_MOV, t, need, uv); uv = t; }
+    bool full = cc->major < 3 && m != 15; Op s[4] = { uv, x->s[2], dx, dy }, t = s3_t(4); Ins *i;
+    int e = x->d[0].f == F_TEMP && cc->slot[x->d[0].i].var ? s3_eff() : -1;
+    if (full || e >= 0) { i = s3_e(code, t, 15, code == N_TEXLDD ? 4 : 2, s); i->ctl = (u32)ctl; i->of[0] = (i8)need; s3_put(&x->d[0], m, x->sat, t, 0, 0, NULL); }
+    else { i = s3_e(code, x->d[0], m, code == N_TEXLDD ? 4 : 2, s); i->ctl = (u32)ctl; i->of[0] = (i8)need; i->sat = x->sat; }
+}
+static Op s3_floor(Op a, int m) { return L3(N_ADD, m, a, n3(L3(N_FRC, m, a))); }
+static void s3_each(const Ins *x, int code, Op a, int m, Op *res) { *res = s3_t(4); (void)x; for (int q = 0; q < 4; q++) if (m >> q & 1) { bool dup = false; for (int p = 0; p < q; p++) if (m >> p & 1 && a.f != F_IMM && a.sw[p] == a.sw[q]) dup = true; (void)dup; E3(code, *res, 1 << q, pick(a, q)); } }
+static Op s3_cond(Ins *x, int k, int at) { // điều kiện của IF, BREAKC, DISCARD dưới dạng 1/0
+    bool z = !(x->ctl & NZ_BIT); Op a, b; Ins *w = s3_cmp_of(&x->s[k], 1, &a, &b, at); if (w && !s3->vs) return pick(sel3_ps(w->op, a, b, immf(z ? 0 : 1), immf(z ? 1 : 0), 1), 0);
+    int t = s3_ty_of(&x->s[k], 1); Op c = s3_src(x->s[k], 1, 3); if ((t == 3 || c.f == F_IMM) && !z) return pick(c, 0); return pick(test3(z ? EQ : NE, c, immf(0), 1), 0);
+}
+static void s3_branch(int code, Ins *x, int at) { // if_xx, break_xx
+    static const u8 rev[] = { 0, C_LE, C_NE, C_LT, C_GE, C_EQ, C_GT }; bool z = !(x->ctl & NZ_BIT); Op a, b; Ins *w = s3_cmp_of(&x->s[0], 1, &a, &b, at); int c = C_NE;
+    if (w) { switch (w->op) { case LT: case ILT: case ULT: c = C_LT; break; case GE: case IGE: case UGE: c = C_GE; break; case EQ: case IEQ: c = C_EQ; break; default: c = C_NE; } }
+    else { a = s3_cond(x, 0, at); z = false; if (a.f == F_IMM) b = immf(0); else b = fneg(a); }
+    Op none = { 0 }; none.rel = none.vrel = -1; Ins *i = s3_e(code, none, 0, 2, (Op[]){ pick(a, 0), pick(b, 0) }); i->ctl = (u32)(z ? rev[c] : c);
+}
+static void s3_lower(int lo, int hi) {
+    s3->lo = lo; s3->hi = hi; s3->nty = cc->ns; size_t z = (size_t)cc->ns * 4 + 4; s3->ty = al(z); s3->fblk = al(z * 4); s3->def = al(z * 4); s3->cnt = al(z * 4); s3_dirty(); s3->rel = -1; s3->relblk = -1; for (size_t i = 0; i < z; i++) s3->fblk[i] = -1;
+    for (int i = lo; i < hi; i++) { Ins *x = &cc->ins[i]; if (x->dead) continue; for (int d = 0; d < x->nd; d++) if (x->d[d].f == F_TEMP) for (int q = 0; q < 4; q++) if (x->d[d].mask >> q & 1) { int c = x->d[d].i * 4 + q; s3->cnt[c]++; s3->def[c] = i; if (s3->fblk[c] < 0) s3->fblk[c] = x->blk; } }
+    s3_types(lo, hi);
+    for (int i = lo; i < hi; i++) {
+        if (cc->ins[i].dead) continue; Ins y = cc->ins[i], *x = &y; cc->blk = x->blk; cc->where = x->at; Op none = { 0 }; none.rel = none.vrel = -1; int op = x->op, m = x->nd ? x->d[0].mask : 0; Op *d = &x->d[0]; Op a = none, b = none, c = none, r;
+        #define A(t) a = s3_src(x->s[0], need_mask(x, 0), t)
+        #define B2(t) b = s3_src(x->s[1], need_mask(x, 1), t)
+        #define C3(t) c = s3_src(x->s[2], need_mask(x, 2), t)
+        #define OUT(code, ...) s3_put(d, m, x->sat, none, code, (int)(sizeof((Op[]){ __VA_ARGS__ }) / sizeof(Op)), (Op[]){ __VA_ARGS__ })
+        #define VAL(v) s3_put(d, m, x->sat, v, 0, 0, NULL)
+        switch (op) {
+        case MOV: { int t = d->f == F_TEMP ? s3->ty[d->i * 4 + __builtin_ctz((u32)m)] : 1; if (!t && x->s[0].f == F_IMM) t = imm_kind(&x->s[0], m); if (x->s[0].f == F_IMM && d->f == F_TEMP) { Op k = x->s[0]; for (int q = 0; q < 4; q++) if (m >> q & 1) { Op one = s3_lit(x->s[0], s3->ty[d->i * 4 + q] ? s3->ty[d->i * 4 + q] : t); k.im[q] = one.im[q]; } a = s3_src(k, m, 1); } else A(t == 2 && s3_ty_of(&x->s[0], m) == 3 ? 1 : t); if (a.f == F_TEMP && a.i >= s3->nty) { VAL(a); break; } OUT(N_MOV, a); break; }
+        case ADD: A(1); B2(1); OUT(N_ADD, a, b); break; case IADD: A(2); B2(2); OUT(N_ADD, a, b); break;
+        case MUL: A(1); B2(1); OUT(N_MUL, a, b); break; case MAD: A(1); B2(1); C3(1); OUT(N_MAD, a, b, c); break; case IMAD: A(2); B2(2); C3(2); OUT(N_MAD, a, b, c); break;
+        case IMUL: { d = &x->d[1]; m = d->mask; if (d->f == F_NULL) break; a = s3_src(x->s[0], m, 2); b = s3_src(x->s[1], m, 2); OUT(N_MUL, a, b); break; }
+        case INEG: A(2); VAL(n3(a)); break;
+        case DIV: { B2(1); s3_each(x, N_RCP, b, m, &r); if (isf(x->s[0], 1)) { VAL(r); break; } A(1); OUT(N_MUL, a, r); break; }
+        case RCP: case RSQ: case EXP: case LOG: A(1); s3_each(x, op == RCP ? N_RCP : op == RSQ ? N_RSQ : op == EXP ? N_EXP : N_LOG, a, m, &r); VAL(r); break;
+        case SQRT: { A(1); s3_each(x, N_RSQ, a, m, &r); Op u; s3_each(x, N_RCP, r, m, &u); VAL(u); break; }
+        case MIN: case MAX: case IMIN: case IMAX: case UMIN: case UMAX: { int t = op == MIN || op == MAX ? 1 : 2; A(t); B2(t); OUT(op == MIN || op == IMIN || op == UMIN ? N_MIN : N_MAX, a, b); break; }
+        case FRC: A(1); OUT(N_FRC, a); break; case ROUND_NI: A(1); VAL(s3_floor(a, m)); break; case ROUND_PI: A(1); OUT(N_ADD, a, L3(N_FRC, m, n3(a))); break; case ROUND_NE: A(1); VAL(s3_floor(L3(N_ADD, m, a, immf(.5f)), m)); break;
+        case ROUND_Z: case FTOI: case FTOU: { A(1); Op p = L3(N_MOV, m, abs3(a, m)), f = s3_floor(p, m); if (!s3->vs) OUT(N_CMP, a, f, n3(f)); else { Op g = L3(N_SGE, m, a, immf(0)); OUT(N_MUL, f, L3(N_MAD, m, g, immf(2), immf(-1))); } break; }
+        case ITOF: case UTOF: A(2); VAL(a); break;
+        case ISHL: { if (x->s[1].f != F_IMM) err(x->at, 3535, "variable bit shifts are not supported on this target"); A(2); b = x->s[1]; for (int q = 0; q < 4; q++) b.im[q] = fu(ldexpf(1, (int)(b.im[q] & 31))); OUT(N_MUL, a, b); break; }
+        case ISHR: case USHR: { if (x->s[1].f != F_IMM) err(x->at, 3535, "variable bit shifts are not supported on this target"); A(2); b = x->s[1]; for (int q = 0; q < 4; q++) b.im[q] = fu(ldexpf(1, -(int)(b.im[q] & 31))); VAL(s3_floor(L3(N_MUL, m, a, b), m)); break; }
+        case DP2: { A(1); B2(1); if (!s3->vs) { OUT(N_DP2ADD, a, b, immf(0)); break; } r = L3(N_MUL, 3, a, b); OUT(N_ADD, pick(r, 0), pick(r, 1)); break; }
+        case DP2 + 1: A(1); B2(1); OUT(N_DP3, a, b); break; case DP2 + 2: A(1); B2(1); OUT(N_DP4, a, b); break;
+        case LT: case GE: case EQ: case NE: A(1); B2(1); VAL(test3(op, a, b, m)); break;
+        case ILT: case IGE: case ULT: case UGE: A(2); B2(2); VAL(test3(op, a, b, m)); break;
+        case IEQ: case INE: { int t = s3_ty_of(&x->s[0], m) == 3 || s3_ty_of(&x->s[1], m) == 3 ? 3 : 2; A(t); B2(t); if (t == 3 && op == INE && zero3(&b, m)) { VAL(a); break; } VAL(test3(op, a, b, m)); break; }
+        case NOT: if (s3_ty_of(&x->s[0], m) != 3) err(x->at, 3535, "bitwise operations are not supported on this target"); A(3); OUT(N_ADD, immf(1), n3(a)); break;
+        case AND: case OR: case XOR: {
+            int ta = s3_ty_of(&x->s[0], m), tb = s3_ty_of(&x->s[1], m); if (x->s[0].f == F_IMM) { ta = imm_kind(&x->s[0], m); if (!ta) ta = 3; } if (x->s[1].f == F_IMM) { tb = imm_kind(&x->s[1], m); if (!tb) tb = 3; }
+            if (op == AND && ta != 3 && tb == 3) { A(ta ? ta : 1); B2(3); VAL(sel3(b, a, immf(0), m)); break; } if (op == AND && ta == 3 && tb != 3) { A(3); B2(tb ? tb : 1); if (isf(b, 1)) { VAL(a); break; } VAL(sel3(a, b, immf(0), m)); break; }
+            if (ta != 3 || tb != 3) err(x->at, 3535, "bitwise operations are not supported on this target");
+            A(3); B2(3); if (op == AND) OUT(N_MUL, a, b); else if (op == OR) OUT(N_MAX, a, b); else VAL(test3(NE, a, b, m)); break;
+        }
+        case MOVC: {
+            int t = d->f == F_TEMP ? s3->ty[d->i * 4 + __builtin_ctz((u32)m)] : 1; if (!t) t = 1; Op p, q; Ins *w = s3->vs ? NULL : s3_cmp_of(&x->s[0], m, &p, &q, i); B2(t); C3(t);
+            if (w) { VAL(sel3_ps(w->op, p, q, b, c, m)); break; }
+            bool bl = s3_ty_of(&x->s[0], m) == 3; A(3); if (!bl) a = test3(NE, a, immf(0), m); VAL(sel3(a, b, c, m)); break;
+        }
+        case SINCOS: {
+            int mm = (x->d[0].f == F_NULL ? 0 : x->d[0].mask) | (x->d[1].f == F_NULL ? 0 : x->d[1].mask); a = s3_src(x->s[0], mm, 1); a = L3(N_MAD, mm, a, immf(0.159154943f), immf(.5f)); a = L3(N_FRC, mm, a); a = L3(N_MAD, mm, a, immf(6.28318548f), immf(-3.14159274f));
+            Op sn = s3_t(4), cs = s3_t(4); for (int q = 0; q < 4; q++) if (mm >> q & 1) { Op u = s3_t(4); Op k[3] = { pick(a, q), imm4(fu(-1.5500992e-006f), fu(-2.1701389e-005f), fu(0.0026041667f), fu(0.00026041668f)), imm4(fu(-0.020833334f), fu(-0.125f), fu(1.0f), fu(0.5f)) }; s3_e(N_SINCOS, u, 3, cc->major < 3 ? 3 : 1, k); E3(N_MOV, cs, 1 << q, pick(u, 0)); E3(N_MOV, sn, 1 << q, pick(u, 1)); }
+            if (x->d[0].f != F_NULL) s3_put(&x->d[0], x->d[0].mask, false, sn, 0, 0, NULL);
+            if (x->d[1].f != F_NULL) s3_put(&x->d[1], x->d[1].mask, false, cs, 0, 0, NULL);
+            break;
+        }
+        case DERIV_RTX: case DERIV_RTY: if (cc->major < 3 && !cc->minor) err(x->at, 3570, "ddx and ddy need ps_2_a or ps_3_0"); A(1); OUT(op == DERIV_RTX ? N_DSX : N_DSY, a); break;
+        case SAMPLE: case SAMPLE_L: case SAMPLE_B: case SAMPLE_D: s3_tex(x, op); break;
+        case DISCARD: { a = s3_cond(x, 0, i); int e = s3_eff(); if (e >= 0) a = pick(L3(N_MUL, 1, a, pick(opn(F_TEMP, e), 0)), 0); r = L3(N_MOV, 15, n3(a)); E3(N_TEXKILL, none, 0, r); break; }
+        case IF_: {
+            int end = s3_end(i, hi), n = 0; bool loop = false, tex = false, brk = false; for (int k = i + 1; k < end; k++) if (!cc->ins[k].dead) { n++; if (cc->ins[k].op == LOOP && !s3_once(k, s3_end(k, hi))) loop = true; if (cc->ins[k].op == SAMPLE || cc->ins[k].op == SAMPLE_B || cc->ins[k].op == DERIV_RTX || cc->ins[k].op == DERIV_RTY) tex = true; if (cc->ins[k].op == BREAK || cc->ins[k].op == BREAKC) brk = true; } (void)brk;
+            if (s3->n >= 90) err(x->at, 3511, "nesting too deep");
+            if (cc->major < 3 || (!loop && (n <= 16 || tex))) { a = s3_cond(x, 0, i); Op t = s3_t(1); E3(N_MOV, t, 1, a); s3->lv[s3->n++] = (S3Lv){ .kind = 0, .slot = t.i }; s3_dirty(); }
+            else { int e = s3_eff(); if (e >= 0) { a = pick(L3(N_MUL, 1, s3_cond(x, 0, i), pick(opn(F_TEMP, e), 0)), 0); s3_e(N_IFC, none, 0, 2, (Op[]){ a, fneg(a) })->ctl = C_NE; } else s3_branch(N_IFC, x, i); s3->lv[s3->n++] = (S3Lv){ .kind = 3, .slot = e }; }
+            break;
+        }
+        case ELSE: { S3Lv *l = &s3->lv[s3->n - 1]; if (l->kind == 3) { if (l->slot >= 0) err(x->at, 3511, "unable to flatten this branch on this target"); E3(N_ELSE, none, 0, none)->ns = 0; s3->rel = -1; break; } cc->blk = cc->bpar[x->blk]; Op t = s3_t(1); E3(N_ADD, t, 1, immf(1), n3(pick(opn(F_TEMP, l->slot), 0))); l->slot = t.i; s3_dirty(); break; }
+        case ENDIF: { S3Lv *l = &s3->lv[--s3->n]; if (l->kind == 3) E3(N_ENDIF, none, 0, none)->ns = 0; s3_dirty(); break; }
+        case LOOP: {
+            int end = s3_end(i, hi); if (s3->n >= 90) err(x->at, 3511, "nesting too deep");
+            if (s3_once(i, end)) { Op t = s3_t(1); cc->slot[t.i].var = true; E3(N_MOV, t, 1, immf(1)); s3->lv[s3->n++] = (S3Lv){ .kind = 1, .slot = t.i }; break; }
+            if (cc->major < 3) err(x->at, 3511, "unable to unroll loop, which is required on this target"); if (s3_eff() >= 0) err(x->at, 3511, "loop inside a flattened branch is not supported on this target");
+            s3->rep = true; E3(N_REP, none, 0, none)->ns = 0; s3->lv[s3->n++] = (S3Lv){ .kind = 2 }; break;
+        }
+        case ENDLOOP: { S3Lv *l = &s3->lv[--s3->n]; if (l->kind == 2) E3(N_ENDREP, none, 0, none)->ns = 0; s3_dirty(); break; }
+        case BREAK: case BREAKC: {
+            int k = s3->n - 1; while (k >= 0 && s3->lv[k].kind != 1 && s3->lv[k].kind != 2) k--; if (k < 0) break; int e = s3_eff();
+            if (s3->lv[k].kind == 2) { if (op == BREAKC && e < 0) { s3_branch(N_BREAKC, x, i); break; } if (op == BREAK && e < 0) { E3(N_BREAK, none, 0, none)->ns = 0; break; } a = op == BREAKC ? s3_cond(x, 0, i) : immf(1); a = pick(L3(N_MUL, 1, a, pick(opn(F_TEMP, e), 0)), 0); s3_e(N_BREAKC, none, 0, 2, (Op[]){ a, fneg(a) })->ctl = C_NE; break; }
+            int nx = i + 1; while (nx < hi && cc->ins[nx].dead) nx++; if (op == BREAK && nx < hi && cc->ins[nx].op == ENDLOOP) break;
+            a = op == BREAKC ? s3_cond(x, 0, i) : immf(1); if (e >= 0) a = L3(N_MUL, 1, pick(a, 0), pick(opn(F_TEMP, e), 0)); Op al_ = opn(F_TEMP, s3->lv[k].slot); E3(N_MUL, al_, 1, pick(al_, 0), L3(N_ADD, 1, immf(1), n3(pick(a, 0)))); s3->lv[k].broke = true; s3_dirty(); break;
+        }
+        case CONTINUE: err(x->at, 3511, "'continue' in a loop that cannot be unrolled is not supported on this target");
+        case RET: break;
+        default: err(x->at, 3000, "this operation (%d) needs shader model 4 or later", op);
+        }
+        if (op == IF_ || op == ELSE || op == ENDIF || op == LOOP || op == ENDLOOP) s3->rel = -1;
+    }
+}
+// ---- token SM2/SM3 ----
+typedef struct { Buf b; float lit[256][4]; u8 have[256]; int nlit, base; u16 regof[64][256]; int creg[512]; } S3Out;
+static int usage_of(const char *n) { static const char *const u[] = { "POSITION", "BLENDWEIGHT", "BLENDINDICES", "NORMAL", "PSIZE", "TEXCOORD", "TANGENT", "BINORMAL", "TESSFACTOR", "POSITIONT", "COLOR", "FOG", "DEPTH", "SAMPLE" }; for (size_t i = 0; i < COUNT(u); i++) if (strlen(n) == strlen(u[i]) && ieq(n, u[i], strlen(n))) return (int)i; return -1; }
+static u32 rtok(u32 type, u32 num) { return 1u << 31 | (type & 7) << 28 | (type >> 3 & 3) << 11 | (num & 0x7ff); }
+static void in_reg(const Sig *s, u32 *type, u32 *num) {
+    if (s->sys == 201 || s->sys == 202) { *type = 17; *num = s->sys == 202; return; }
+    *type = 1; *num = (u32)s->reg; if (cc->kind == SH_PS && cc->major < 3) { int u = usage_of(s->name); *num = (u32)s->idx; *type = u == 5 ? 3 : 1; }
+}
+static void out_reg(const Op *o, u32 *type, u32 *num) {
+    if (o->f == F_SPEC) { if (o->i == 100) { *type = 3; *num = 0; return; } *type = 9; *num = 0; return; }
+    Sig *s = &cc->out[o->i]; if (cc->kind == SH_PS) { *type = 8; *num = (u32)s->idx; return; }
+    if (cc->major >= 3) { *type = 6; *num = (u32)s->reg; return; }
+    int u = usage_of(s->name); *num = (u32)s->idx; if (u == 0) { *type = 4; *num = 0; } else if (u == 11) { *type = 4; *num = 1; } else if (u == 4) { *type = 4; *num = 2; } else if (u == 10) *type = 5; else if (u == 5) *type = 6; else err(cc->where, 4502, "output semantic '%s' needs vs_3_0", s->name);
+}
+static int s3_litreg(S3Out *t, Op *o, int need) { // tìm hoặc thêm hằng số; đổi swizzle của o cho đúng
+    for (int g = 0; g < 2; g++) for (int r = 0; r < 256; r++) {
+        if (r >= t->nlit) { if (!g) break; if (r >= 224) err(cc->where, 4510, "too many literal constants"); t->nlit = r + 1; }
+        u8 have = t->have[r]; float v[4]; memcpy(v, t->lit[r], 16); u8 sw[4] = { 0 }; bool ok = true;
+        for (int q = 0; q < 4 && ok; q++) { if (!(need >> q & 1)) continue; int hit = -1; for (int k = 0; k < 4; k++) if (have >> k & 1 && !memcmp(&v[k], &o->im[q], 4)) hit = k; if (hit < 0 && g) for (int k = 0; k < 4 && hit < 0; k++) if (!(have >> k & 1)) { have |= (u8)(1 << k); memcpy(&v[k], &o->im[q], 4); hit = k; } if (hit < 0) ok = false; else sw[q] = (u8)hit; }
+        if (!ok) continue; memcpy(t->lit[r], v, 16); t->have[r] = have; memcpy(o->sw, sw, 4); return r;
+    }
+    return 0;
+}
+static int s3_const(S3Out *t, const Op *o) { Cb *b = cc->cbs[o->i]; for (int i = 0; i < b->n; i++) { Var *v = b->v[i]; int s = v->off / 16, e = (v->off + cb_size(v->t) + 15) / 16; if (o->j >= s && o->j < e) return t->regof[o->i][i < 256 ? i : 255] + o->j - s; } return 0; }
+static void s3_src_tok(S3Out *t, const int *reg, Op o, int need, bool scalar) {
+    u32 type = 0, num = 0; bool rel = false; int f = need ? __builtin_ctz((u32)need) : 0; if (scalar) need = 1, f = 0;
+    if (o.f == F_IMM) { bool nz = false; Op w = o; for (int q = 0; q < 4; q++) if (!(need >> q & 1)) w.im[q] = w.im[f]; (void)nz; for (int q = 0; q < 4; q++) if (w.im[q] == 0x80000000u) w.im[q] = 0; num = (u32)(t->base + s3_litreg(t, &w, need)); type = 2; o = w; o.neg = o.abs = false; }
+    else if (o.f == F_TEMP) num = (u32)(reg[o.i] < 0 ? 0 : reg[o.i]); else if (o.f == F_CB) { type = 2; num = (u32)s3_const(t, &o); rel = o.rel >= 0; } else if (o.f == F_ICB) { type = 2; num = (u32)(s3->icb_at + o.j); rel = o.rel >= 0; }
+    else if (o.f == F_IN) in_reg(&cc->in[o.i], &type, &num); else if (o.f == F_SAMP) { type = 10; num = (u32)(res_of(&o)->reg + o.j); need = 15; }
+    u32 sw = 0; for (int q = 0; q < 4; q++) sw |= (u32)o.sw[need >> q & 1 ? q : f] << (2 * q); if (o.f == F_SAMP) sw = 0xe4;
+    buf_u32(&t->b, rtok(type, num) | sw << 16 | (u32)(o.abs ? (o.neg ? 12 : 11) : o.neg ? 1 : 0) << 24 | (rel ? 1u << 13 : 0)); if (rel) buf_u32(&t->b, rtok(3, 0));
+}
+static void s3_encode(S3Out *t, const int *reg, int lo, int hi) {
+    for (int i = lo; i < hi; i++) {
+        Ins *x = &cc->ins[i]; if (x->dead) continue; cc->where = x->at; size_t at = t->b.n; int op = x->op - 512; if (op < 0 || op > 95) err(x->at, 3000, "internal opcode"); buf_u32(&t->b, 0);
+        if (x->op == N_REP) buf_u32(&t->b, rtok(7, 0) | 0xe4u << 16);
+        if (x->nd) { Op *d = &x->d[0]; u32 ty = 0, n = 0; if (d->f == F_TEMP) n = (u32)(reg[d->i] < 0 ? 0 : reg[d->i]); else out_reg(d, &ty, &n); buf_u32(&t->b, rtok(ty, n) | (u32)d->mask << 16 | (x->sat ? 1u << 20 : 0)); }
+        if (x->op == N_TEXKILL) { buf_u32(&t->b, rtok(0, (u32)(reg[x->s[0].i] < 0 ? 0 : reg[x->s[0].i])) | 15u << 16); }
+        else for (int k = 0; k < x->ns; k++) { int nm = s3_need(x, k); bool sc = nm == 1 && (x->op == N_RCP || x->op == N_RSQ || x->op == N_EXP || x->op == N_LOG || x->op == N_IFC || x->op == N_BREAKC || x->op == N_MOVA || x->op == N_SINCOS || x->op == N_DP2ADD); s3_src_tok(t, reg, x->s[k], nm, sc); }
+        u32 h = (u32)op | x->ctl << 16 | (u32)((t->b.n - at) / 4 - 1) << 24; memcpy(t->b.s + at, &h, 4);
+    }
+}
+static u32 ct_type(Rd *r, const Type *t) {
+    int el = 1; const Type *e = t; while (e->k == K_ARR) { el *= e->count; e = e->el; } u32 mem = 0; int nf = 0;
+    if (e->k == K_STRUCT) { nf = e->nf; u32 *m = al(8 * (size_t)(nf + 1)); for (int i = 0; i < nf; i++) { m[i * 2] = rd_str(r, e->f[i].name); align4(&r->b); m[i * 2 + 1] = ct_type(r, e->f[i].t); } align4(&r->b); mem = (u32)r->b.n; buf_put(&r->b, m, 8 * (size_t)nf); }
+    static const u8 vt[] = { 1, 2, 2, 3 }; u32 cls, ty; int rows = 1, cols = 1;
+    if (e->k == K_STRUCT) { cls = 5; ty = 0; cols = comps(e); } else if (e->k == K_OBJ) { cls = 4; ty = 10; } else { cls = e->sh == 0 ? 0 : e->sh == 1 ? 1 : e->rowm ? 2 : 3; ty = vt[e->base]; rows = e->r; cols = e->c; }
+    align4(&r->b); u32 at = (u32)r->b.n; buf_u32(&r->b, cls | ty << 16); buf_u32(&r->b, (u32)rows | (u32)cols << 16); buf_u32(&r->b, (u32)el | (u32)nf << 16); buf_u32(&r->b, mem); return at;
+}
+static void s3_ctab(Buf *out, S3Out *t, const char *target) {
+    typedef struct { const char *name; u32 set, reg, cnt; const Type *t; Var *v; } Row; Row *row = al(sizeof(Row) * 1100); int n = 0;
+    for (int b = 0; b < cc->ncb; b++) for (int i = 0; i < cc->cbs[b]->n && i < 256; i++) { Var *v = cc->cbs[b]->v[i]; if (v->used && n < 1000) row[n++] = (Row){ v->name, 2, t->regof[b][i], (u32)(cb_size(v->t) + 15) / 16, v->t, v }; }
+    for (int i = 0; i < 256 && res_tab[i]; i++) { Var *v = res_tab[i]; if (v->used && res_class(v) == 2) row[n++] = (Row){ v->name, 3, (u32)v->reg, (u32)v->count, v->t, v }; }
+    for (int i = 1; i < n; i++) for (int j = i; j > 0 && strcmp(row[j].name, row[j - 1].name) < 0; j--) { Row x = row[j]; row[j] = row[j - 1]; row[j - 1] = x; }
+    Rd *r = al(sizeof(Rd)); buf_put(&r->b, NULL, 28 + 20 * (size_t)n); u32 *inf = al(20 * (size_t)n + 4);
+    for (int i = 0; i < n; i++) {
+        inf[i * 5] = rd_str(r, row[i].name); inf[i * 5 + 1] = row[i].set | row[i].reg << 16; inf[i * 5 + 2] = row[i].cnt; inf[i * 5 + 3] = ct_type(r, row[i].t); 
+        if (row[i].set == 3) { Type *o = obj_of(row[i].v->pair ? row[i].v->pair : row[i].v); u16 ty = o->ob == O_1D ? 11 : o->ob == O_3D ? 13 : o->ob == O_CUBE ? 14 : 12; memcpy(r->b.s + inf[i * 5 + 3] + 2, &ty, 2); }
+        else if (row[i].v->init) { u32 z = row[i].cnt * 16; u8 *d = al(z + 16); cb_default(d, (int)z, row[i].t, 0, row[i].v->init); const Type *e = row[i].t; while (e->k == K_ARR) e = e->el; if (e->k == K_NUM && e->base != B_FLOAT) for (u32 q = 0; q < z / 4; q++) { u32 u; memcpy(&u, d + q * 4, 4); float f = e->base == B_BOOL ? (u ? 1.f : 0.f) : (float)(i32)u; memcpy(d + q * 4, &f, 4); } align4(&r->b); inf[i * 5 + 4] = (u32)r->b.n; buf_put(&r->b, d, z); }
+    }
+    u32 cr = rd_str(r, "Vigil HLSL Shader Compiler 1.0"), tg = rd_str(r, target); align4(&r->b); u32 h[7] = { 28, cr, (cc->kind == SH_VS ? 0xfffe0000u : 0xffff0000u) | (u32)cc->major << 8 | (u32)cc->minor, (u32)n, 28, cc->flags & 0xffff, tg }; memcpy(r->b.s, h, 28); memcpy(r->b.s + 28, inf, 20 * (size_t)n);
+    if (r->b.n / 4 + 1 < 0x8000) { buf_u32(out, 0xfffe | (u32)(r->b.n / 4 + 1) << 16); buf_put(out, "CTAB", 4); buf_put(out, r->b.s, r->b.n); } free(r->b.s);
+}
+static __thread u32 s3_instr;
+static void s3_body(Func *f, const char *target, Buf *out) {
+    s3 = al(sizeof(S3)); s3->vs = cc->kind == SH_VS; gen_entry(f, false); int hi = cc->ni; optimize(0, hi); s3_lower(0, hi); int end = cc->ni; for (int i = 0; i < cc->ns; i++) cc->slot[i].dyn = false; 
+    for (int i = 0; i < cc->nin; i++) cc->in[i].used = 0;
+    optimize(hi, end); mark_used(hi, end); bind_slots();
+    S3Out *t = al(sizeof(S3Out)); int lim = cc->kind == SH_VS ? 256 : cc->major < 3 ? 32 : 224; u8 busy[2048] = { 0 }; int top = 0;
+    for (int pass = 0; pass < 2; pass++) for (int b = 0; b < cc->ncb; b++) for (int i = 0; i < cc->cbs[b]->n; i++) { // register(c#) trước, còn lại lấy chỗ trống
+        Cb *cb = cc->cbs[b]; Var *v = cb->v[i]; if (!v->used) continue; if (i >= 256) err(v->at, 4510, "too many constants"); int n = (cb_size(v->t) + 15) / 16; bool fix = v->reg >= 0; if (fix == !!pass) continue; int r = fix ? v->reg : 0;
+        if (!fix) for (;; r++) { int k = 0; while (k < n && r + k < 2048 && !busy[r + k]) k++; if (k == n || r + n > 1024) break; }
+        if (r + n > 1024) err(v->at, 4510, "maximum constant register index exceeded"); for (int k = 0; k < n; k++) busy[r + k] = 1; if (r + n > top) top = r + n; t->regof[b][i] = (u16)r;
+    }
+    int *reg = al(sizeof(int) * (size_t)(cc->ns + 1)), *xid = al(sizeof(int) * (size_t)(cc->ns + 1)), nx; for (int i = 0; i < cc->ns; i++) xid[i] = -1; int nr = alloc_regs(hi, end, reg, xid, &nx); if (nr > 32) err(f->at, 4505, "maximum temp register index exceeded");
+    int gap = 0; if (s3->icb) { s3->icb_at = top; top += cc->nicb; gap = cc->nicb; } t->base = top; s3_encode(t, reg, hi, end); if (top + t->nlit > (lim > 224 ? 256 : lim > 32 ? 224 : 64)) err(f->at, 4510, "maximum constant register index exceeded");
+    buf_u32(out, (cc->kind == SH_VS ? 0xfffe0000u : 0xffff0000u) | (u32)cc->major << 8 | (u32)cc->minor); s3_ctab(out, t, target);
+    for (int i = 0; i < gap; i++) { Op v = icb_imm(i); buf_u32(out, 81 | 5u << 24); buf_u32(out, rtok(2, (u32)(s3->icb_at + i)) | 15u << 16); buf_put(out, v.im, 16); }
+    for (int i = 0; i < t->nlit; i++) { buf_u32(out, 81 | 5u << 24); buf_u32(out, rtok(2, (u32)(t->base + i)) | 15u << 16); buf_put(out, t->lit[i], 16); }
+    if (s3->rep) { static const i32 v[4] = { 255, 0, 0, 0 }; buf_u32(out, 48 | 5u << 24); buf_u32(out, rtok(7, 0) | 15u << 16); buf_put(out, v, 16); }
+    for (int i = 0; i < cc->nin; i++) { Sig *s = &cc->in[i]; if (!s->used) continue; u32 ty, n; in_reg(s, &ty, &n); bool misc = ty == 17; int u = misc ? 0 : usage_of(s->name); if (u < 0) err(f->at, 4502, "input semantic '%s' is not supported on this target", s->name); bool two = cc->kind == SH_PS && cc->major < 3; if (two && u != 5 && u != 10) err(f->at, 4502, "input semantic '%s' needs ps_3_0", s->name); buf_u32(out, 31 | 2u << 24); buf_u32(out, 1u << 31 | (misc || two ? 0 : (u32)u | (u32)s->idx << 16)); buf_u32(out, rtok(ty, n) | (u32)(two ? s->used : cc->kind == SH_VS ? 15 : s->used) << 16); }
+    if (cc->kind == SH_VS && cc->major >= 3) for (int i = 0; i < cc->nout; i++) { Sig *s = &cc->out[i]; int u = usage_of(s->name); if (u < 0) err(f->at, 4502, "output semantic '%s' is not supported on this target", s->name); buf_u32(out, 31 | 2u << 24); buf_u32(out, 1u << 31 | (u32)u | (u32)s->idx << 16); buf_u32(out, rtok(6, (u32)s->reg) | (u32)s->mask << 16); }
+    for (int i = 0; i < 256 && res_tab[i]; i++) { Var *v = res_tab[i]; if (!v->used || res_class(v) != 2) continue; Type *o = obj_of(v->pair ? v->pair : v); u32 ty = o->ob == O_3D ? 4 : o->ob == O_CUBE ? 3 : 2; for (int k = 0; k < v->count; k++) { buf_u32(out, 31 | 2u << 24); buf_u32(out, 1u << 31 | ty << 27); buf_u32(out, rtok(10, (u32)(v->reg + k)) | 15u << 16); } }
+    s3_instr = 0; for (int i = hi; i < end; i++) if (!cc->ins[i].dead) s3_instr++;
+    buf_put(out, t->b.s, t->b.n); free(t->b.s); buf_u32(out, 0xffff);
+}
+
 // ======== biên dịch ========
 static void globals_reset(void) { memset(res_tab, 0, sizeof res_tab); memset(cb_max, 0, sizeof cb_max); memset(cb_dyn, 0, sizeof cb_dyn); }
 static bool parse_target(const char *t) {
     static const struct { const char *n; int k; } ks[] = { { "vs", SH_VS }, { "ps", SH_PS }, { "cs", SH_CS }, { "gs", SH_GS }, { "hs", SH_HS }, { "ds", SH_DS } }; int hit = 0;
     if (!t || strlen(t) < 6 || t[2] != '_') return false;
     for (size_t i = 0; i < COUNT(ks); i++) if (!strncmp(t, ks[i].n, 2)) { cc->kind = ks[i].k; hit = 1; }
-    cc->major = t[3] - '0'; cc->minor = t[5] - '0'; if (t[4] != '_' || !hit) return false; if (strstr(t, "level_9")) cc->compat = true; if (cc->flags & 1u << 12) cc->compat = true;
+    cc->major = t[3] - '0'; cc->minor = t[5] - '0'; if (t[4] != '_' || !hit) return false;
+    if (cc->major < 4) { if (cc->major < 1 || (cc->kind != SH_VS && cc->kind != SH_PS)) return false; if (cc->major == 1) { cc->major = 2; cc->minor = 0; } if (t[5] == 'a' || t[5] == 'b' || t[5] == 'x') cc->minor = 1; else if (t[5] == 's') cc->minor = 0; return cc->minor == 0 || (cc->major == 2 && cc->minor == 1); } /* đời 1.x dịch ra 2.0 */ if (strstr(t, "level_9")) cc->compat = true; if (cc->flags & 1u << 12) cc->compat = true;
     if (cc->major == 4 && cc->minor > 1) return false; if (cc->major == 5 && cc->minor > 1) return false;
     if (cc->minor == 1 && cc->major == 5) cc->minor = 0; // mã sinh ra không dùng gì riêng của 5.1
     return cc->major >= 2 && cc->major <= 5;
 }
 static void shader_body(Tb *t, Func *f, const Attr *a);
+static __thread const char *uargs; // giá trị cho các tham số uniform của hàm chính, dạng chữ
 static void compile(const char *src, size_t len, const char *file, const char *entry, const char *target, Buf *shex, Tb *t) {
     cc->main_file = file; src_push(src, len, file, file, NULL); preprocess(); (void)target;
     for (int i = 0; i < 1; i++) cc->rowm = !!(cc->flags & 8);
     cc->blk = 0; cc->bpar = NULL; block_in(); Attr hit = { 0 }; cc->at = 0; cc->scope = 0;
     while (tk()->k != TK_EOF) { Attr a = { 0 }; global_decl(&a); if (a.f && a.f->body && !strcmp(a.f->name, entry)) { if (hit.f == a.f && !a.group[0]) continue; hit = a; } }
     if (!hit.f) { cc->where = NULL; Tok z = { .file = NULL }; err(&z, 3501, "'%s': entrypoint not found", entry); }
-    if (cc->major < 4) err(NULL, 3539, "%s target is not supported by this compiler, only 4_0 and later", target);
+    if (uargs && *uargs) { cc->tok = NULL; cc->nt = cc->ct = cc->at = 0; src_push(uargs, strlen(uargs), file, file, NULL); preprocess(); for (int k = 0; tk()->k != TK_EOF; k++) { Expr *e = assign_expr(); while (k < hit.f->n && !hit.f->p[k]->is_static) k++; if (k < hit.f->n) { hit.f->p[k]->init = mk_cast(e, hit.f->p[k]->t, false); hit.f->p[k]->counter = true; } if (!eat(',')) break; } }
+    if (cc->major < 4) { s3_body(hit.f, target, shex); return; }
     memcpy(cc->group, hit.group, 12); cc->early = hit.early; cc->gs_max = hit.maxv; cc->gs_inst = hit.inst; if (cc->kind == SH_CS && !cc->group[0]) err(hit.f->at, 3659, "'%s': compute shaders must have the numthreads attribute", entry);
     shader_body(t, hit.f, &hit); static const u8 vk[] = { [SH_PS] = 0, [SH_VS] = 1, [SH_GS] = 2, [SH_HS] = 3, [SH_DS] = 4, [SH_CS] = 5 };
     buf_u32(shex, (u32)vk[cc->kind] << 16 | (u32)cc->major << 4 | (u32)cc->minor); buf_u32(shex, (u32)t->n + 2); buf_put(shex, t->w, (size_t)t->n * 4);
@@ -2151,11 +2558,12 @@ static u32 run(const char *src, size_t len, const char *file0, const MacroIn *de
             buf_str(&text, "\n"); *blob = text.s; *size = text.n + 1; text.s = NULL;
         } else {
             if (!parse_target(target)) { Tok z = { 0 }; err(&z, 3506, "unrecognized compiler target '%s'", target ? target : ""); }
-            Tb t = { 0 }; strcpy(ch[5].tag, "STAT"); compile(src, len, file, entry, target, &ch[4].b, &t); int n = 5; strcpy(ch[4].tag, cc->major >= 5 ? "SHEX" : "SHDR");
+            Tb t = { 0 }; strcpy(ch[5].tag, "STAT"); compile(src, len, file, entry, target, &ch[4].b, &t); int n = 5; if (cc->major < 4) { if (blob) { *blob = ch[4].b.s; *size = ch[4].b.n; ch[4].b.s = NULL; } goto out; } strcpy(ch[4].tag, cc->major >= 5 ? "SHEX" : "SHDR");
             strcpy(ch[0].tag, "RDEF"); rdef(&ch[0].b); strcpy(ch[1].tag, "ISGN"); sig_chunk(&ch[1].b, cc->in, cc->nin, false, false); bool st = cc->kind == SH_GS && cc->major >= 5; strcpy(ch[2].tag, st ? "OSG5" : "OSGN"); sig_chunk(&ch[2].b, cc->out, cc->nout, true, st);
             if (cc->kind == SH_HS || cc->kind == SH_DS) { strcpy(ch[3].tag, "PCSG"); sig_chunk(&ch[3].b, cc->pc, cc->npc, cc->kind == SH_HS, false); n = 6; } else { ch[3] = ch[4]; ch[4] = ch[5]; memset(&ch[5], 0, sizeof ch[5]); }
             t.stat[23] = (int)cc->gs_prim; t.stat[24] = (int)cc->gs_top; t.stat[25] = (int)cc->gs_max; t.stat[29] = (int)(cc->gs_inst ? cc->gs_inst : cc->kind == SH_GS); buf_put(&ch[n - 1].b, t.stat, cc->major >= 5 ? 148 : 116);
             if (blob) { *blob = box(ch, n, size); if (!*blob) hr = E_OUTOFMEMORY; }
+            out:;
         }
     } else hr = j == 2 ? E_OUTOFMEMORY : E_FAIL;
     for (int i = 0; i < 8; i++) free(ch[i].b.s);
@@ -2163,6 +2571,11 @@ static u32 run(const char *src, size_t len, const char *file0, const MacroIn *de
     if (msg && me->msg.n) { *msg = me->msg.s; me->msg.s = NULL; } free(me->msg.s);
     for (Blk *b = me->mem; b; ) { Blk *x = b->next; free(b); b = x; } free(me); cc = old; return hr;
 }
+// Cho nt_d3dx.c: defs là mảng D3D_SHADER_MACRO, inc là ID3DInclude của chương trình (NULL, hoặc 1 là đọc tệp cạnh nguồn), args là giá trị cho tham số uniform
+u32 hlsl_compile9(const char *src, size_t len, const char *file, const void *defs, void *inc, const char *entry, const char *target, u32 flags, const char *args, void **out, size_t *size, char **msg);
+u32 hlsl_compile9(const char *src, size_t len, const char *file, const void *defs, void *inc, const char *entry, const char *target, u32 flags, const char *args, void **out, size_t *size, char **msg) { uargs = args; u32 r = run(src, len, file, defs, inc, entry ? entry : "main", target, flags, false, out, size, msg); uargs = NULL; return r; }
+u32 hlsl_preprocess(const char *src, size_t len, const char *file, const void *defs, void *inc, void **out, size_t *size, char **msg);
+u32 hlsl_preprocess(const char *src, size_t len, const char *file, const void *defs, void *inc, void **out, size_t *size, char **msg) { return run(src, len, file, defs, inc, NULL, NULL, 0, true, out, size, msg); }
 u32 hlsl_compile(const char *src, size_t len, const char *file, const char *entry, const char *target, u32 flags, void **blob, size_t *size, char **messages) { return run(src, len, file, NULL, NULL, entry ? entry : "main", target, flags, false, blob, size, messages); }
 
 // ======== đọc hộp DXBC, in mã ========

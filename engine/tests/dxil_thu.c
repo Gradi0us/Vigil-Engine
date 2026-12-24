@@ -1,8 +1,9 @@
 // Thử bộ dịch DXIL trong máy: dxil_thu in.dxil [ra.spv] [chay [x y z]] : dịch, ghi SPIR-V; "chay" thì tạo tài nguyên theo mẫu, chạy compute, in nội dung UAV.
 // dxil_thu pha in.dxil <số lần> <hạt>: lật byte ngẫu nhiên, đếm số lần dịch được và số lần báo lỗi (sập thì tiến trình chết).
-// gcc -std=gnu11 -O2 -I. tests/dxil_thu.c d3d_dxil.c -o /tmp/dxil_thu -lvulkan
+// gcc -std=gnu11 -O2 -I. tests/dxil_thu.c d3d_dxil.c d3d_spvopt.c toi_uu.c -o /tmp/dxil_thu -lvulkan -lpthread
 #include <vulkan/vulkan.h>
 #include "../d3d.h"
+__attribute__((weak)) bool wow_on; // chạy riêng ngoài engine: không có chế độ 32 bit
 
 static u32 rnd(u32 *r) { *r = *r * 1664525u + 1013904223u; return *r >> 8; }
 static bool locate(void *who, int stage, const ShRes *r, ShLoc *o) { // CBV 0.., SRV 16.., UAV 32.., sampler 48.., bộ đếm 64..; mỗi space cách 100

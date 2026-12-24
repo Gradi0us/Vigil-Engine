@@ -1,8 +1,10 @@
 // Thiết bị Vulkan dùng chung cho mọi lớp Direct3D: mở driver, cấp bộ nhớ GPU, bảng định dạng, đưa ảnh ra cửa sổ.
 #define _GNU_SOURCE
 #include "d3d.h"
+#include "toi_uu.h"
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <math.h>
 #include <stddef.h>
@@ -114,7 +116,7 @@ static const ExtRow rows_ext[] = {
 static const char *const plain_ext[] = { // không có struct tính năng
     "VK_KHR_swapchain", "VK_EXT_shader_stencil_export", "VK_EXT_conservative_rasterization", "VK_EXT_memory_budget", "VK_EXT_sampler_filter_minmax", "VK_EXT_shader_viewport_index_layer", "VK_KHR_draw_indirect_count",
     "VK_KHR_sampler_mirror_clamp_to_edge", "VK_KHR_spirv_1_4", "VK_KHR_shader_float_controls", "VK_KHR_create_renderpass2", "VK_KHR_depth_stencil_resolve", "VK_KHR_image_format_list", "VK_KHR_driver_properties", "VK_KHR_format_feature_flags2",
-    "VK_KHR_copy_commands2", "VK_KHR_shader_non_semantic_info", "VK_KHR_pipeline_library", "VK_KHR_portability_subset",
+    "VK_KHR_copy_commands2", "VK_KHR_shader_non_semantic_info", "VK_KHR_pipeline_library", "VK_KHR_portability_subset", "VK_EXT_load_store_op_none", "VK_KHR_load_store_op_none",
 };
 typedef struct { VkBaseOutStructure head; VkBool32 b[40]; } Feat;
 static struct { VkPhysicalDeviceFeatures2 f2; Feat r12[LEN(rows12)], r13[LEN(rows13)], ext[LEN(rows_ext)]; } fe;
@@ -264,6 +266,7 @@ static void dev_open(void) {
     d->vkGetDeviceQueue(d->h, d->family, 0, &d->queue);
     formats_patch(d);
     cache_open(d);
+    frame_gpu_name(d->name);
     ready = d;
     log_api("GPU: %s, Vulkan %u.%u, %d MB", d->name, VK_API_VERSION_MAJOR(d->api), VK_API_VERSION_MINOR(d->api), d->gpu_memory_mb);
 out:
@@ -310,6 +313,68 @@ static void *cache_save(void *arg) {
     }
     atomic_store(&cache_busy, false);
     return NULL;
+}
+// ==== kho SPIR-V đã dịch ====
+// Một tệp nối đuôi cho mỗi bản engine: [đầu mục][Shader phẳng]. Khóa là băm hai lượt của mã gốc và salt. Mỗi mục có mã kiểm riêng, hỏng thì bỏ qua và dịch lại.
+bool spv_cache_get(const void *blob, size_t n, u64 salt, Shader *out);
+void spv_cache_put(const void *blob, size_t n, u64 salt, const Shader *in);
+u64 spv_opts_key(const ShOpts *o);
+typedef struct { u64 k0, k1; u32 bytes, magic; u64 sum; } SpvHead;
+typedef struct { u64 k0, k1; u64 at; u32 bytes; u64 sum; } SpvRow;
+static pthread_mutex_t spv_mu = PTHREAD_MUTEX_INITIALIZER; static SpvRow *spv; static u32 spv_n, spv_cap; static int spv_fd = -1; static u64 spv_end; static bool spv_tried;
+enum { SPV_MAGIC = 0x56505356, SPV_MOST = 256 << 20 };
+static u64 spv_build(void) { // bản engine nào dịch: đổi mã dịch là đổi tên tệp
+    Dl_info i; struct stat st; u64 v[4] = { sizeof(Shader), sizeof(ShRes), 0, 0 };
+    if (dladdr((void *)&spv_build, &i) && i.dli_fname && (!stat(i.dli_fname, &st) || !stat("/proc/self/exe", &st))) { v[2] = (u64)st.st_size; v[3] = (u64)st.st_mtim.tv_sec * 1000000000ull + (u64)st.st_mtim.tv_nsec; }
+    return hash_of((const u8 *)v, sizeof v);
+}
+static void spv_add(SpvRow r) { // bảng băm mở, cỡ lũy thừa 2
+    if (spv_n * 2 >= spv_cap) {
+        u32 cap = spv_cap ? spv_cap * 2 : 1024; SpvRow *t = calloc(cap, sizeof *t); if (!t) return;
+        for (u32 k = 0; k < spv_cap; k++) if (spv[k].bytes) { u32 j = (u32)spv[k].k0; while (t[j & (cap - 1)].bytes) j++; t[j & (cap - 1)] = spv[k]; }
+        free(spv); spv = t; spv_cap = cap;
+    }
+    u32 j = (u32)r.k0; while (spv[j & (spv_cap - 1)].bytes) j++;
+    spv[j & (spv_cap - 1)] = r; spv_n++;
+}
+static const SpvRow *spv_find(u64 a, u64 b) { if (spv_cap) for (u32 j = (u32)a; spv[j & (spv_cap - 1)].bytes; j++) if (spv[j & (spv_cap - 1)].k0 == a && spv[j & (spv_cap - 1)].k1 == b) return &spv[j & (spv_cap - 1)]; return NULL; }
+static void spv_open(void) { // giữ spv_mu
+    spv_tried = true; struct stat st; char dir[1100], path[1200];
+    if (!opt_on(OPT_GPU_PCACHE) || !*vg_root || stat(vg_root, &st)) return;
+    snprintf(dir, sizeof dir, "%s/ProgramData", vg_root); mkdir(dir, 0755); snprintf(path, sizeof path, "%s/vigil-spv-%016llx.bin", dir, (unsigned long long)spv_build());
+    char old[1200]; snprintf(old, sizeof old, "%s/vigil-spv.ten", dir); FILE *f = fopen(old, "r"); char was[1200] = ""; if (f) { if (!fgets(was, sizeof was, f)) *was = 0; fclose(f); }
+    if (strcmp(was, path)) { if (strstr(was, "/vigil-spv-") && !strncmp(was, dir, strlen(dir)) && !strstr(was + strlen(dir) + 1, "/")) unlink(was); if ((f = fopen(old, "w"))) { fputs(path, f); fclose(f); } } // kho của bản engine trước: bỏ
+    spv_fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0644); if (spv_fd < 0 || fstat(spv_fd, &st)) return;
+    SpvHead h; for (spv_end = 0; pread(spv_fd, &h, sizeof h, (off_t)spv_end) == sizeof h && h.magic == SPV_MAGIC && h.bytes && spv_end + sizeof h + h.bytes <= (u64)st.st_size; spv_end += sizeof h + h.bytes) if (!spv_find(h.k0, h.k1)) spv_add((SpvRow){ h.k0, h.k1, spv_end + sizeof h, h.bytes, h.sum });
+}
+u64 spv_opts_key(const ShOpts *o) {
+    if (o->xfb && o->so_count) return 0;
+    u32 v[16] = { o->push_size, o->demote, o->sample_shading, o->point_size, o->float_controls, o->xfb, opt_on(OPT_GPU_SPV), 5 }; memcpy(v + 8, o->spec, sizeof o->spec); u64 h = hash_of((const u8 *)v, sizeof v); return h ? h : 1;
+}
+static void spv_key(const void *blob, size_t n, u64 salt, u64 k[2]) { k[0] = hash_of(blob, n) ^ salt * 0x9E3779B97F4A7C15ull; u64 h = salt ^ 0xD6E8FEB86659FD93ull ^ n; const u8 *p = blob; for (; n >= 8; p += 8, n -= 8) { u64 w; memcpy(&w, p, 8); h = (h ^ w) * 0xff51afd7ed558ccdull; h ^= h >> 33; } for (; n; n--) h = (h ^ *p++) * 0xc4ceb9fe1a85ec53ull; k[1] = h; }
+bool spv_cache_get(const void *blob, size_t n, u64 salt, Shader *out) {
+    if (!opt_on(OPT_GPU_PCACHE) || !salt || !blob || !n) return false;
+    u64 k[2]; spv_key(blob, n, salt, k); pthread_mutex_lock(&spv_mu); if (!spv_tried) spv_open();
+    const SpvRow *r = spv_fd >= 0 ? spv_find(k[0], k[1]) : NULL; SpvRow row = r ? *r : (SpvRow){ 0 }; pthread_mutex_unlock(&spv_mu); if (!r || row.bytes < sizeof(Shader)) return false;
+    u8 *p = malloc(row.bytes); bool ok = p && pread(spv_fd, p, row.bytes, (off_t)row.at) == (ssize_t)row.bytes && hash_of(p, row.bytes) == row.sum;
+    if (ok) {
+        Shader s; memcpy(&s, p, sizeof s); u64 rest = row.bytes - sizeof s;
+        ok = s.words && s.words <= rest / 4 && s.res_n >= 0 && (u64)s.res_n * sizeof(ShRes) == rest - s.words * 4 && s.stage >= 0 && s.stage < SH_STAGES && s.in_n >= 0 && s.in_n <= 32 && s.out_n >= 0 && s.out_n <= 64 && s.patch_n >= 0 && s.patch_n <= 32;
+        if (ok) { s.code = malloc(s.words * 4); s.res = s.res_n ? malloc((size_t)s.res_n * sizeof(ShRes)) : NULL; ok = s.code && (s.res || !s.res_n); if (ok) { memcpy(s.code, p + sizeof s, s.words * 4); if (s.res_n) memcpy(s.res, p + sizeof s + s.words * 4, (size_t)s.res_n * sizeof(ShRes)); *out = s; } else { free(s.code); free(s.res); } }
+    }
+    free(p); if (ok) { opt_unit(OPT_GPU_PCACHE, "byte SPIR-V"); opt_count(OPT_GPU_PCACHE, out->words * 4); } return ok;
+}
+void spv_cache_put(const void *blob, size_t n, u64 salt, const Shader *in) {
+    if (!opt_on(OPT_GPU_PCACHE) || !salt || !blob || !n || !in->code || !in->words || in->words > 16u << 20 || in->res_n < 0) return;
+    const size_t bytes = sizeof *in + in->words * 4 + (size_t)in->res_n * sizeof(ShRes); u8 *p = malloc(sizeof(SpvHead) + bytes); if (!p) return;
+    u64 k[2]; spv_key(blob, n, salt, k); Shader s = *in; s.code = NULL; s.res = NULL; u8 *q = p + sizeof(SpvHead); memcpy(q, &s, sizeof s); memcpy(q + sizeof s, in->code, in->words * 4); if (in->res_n) memcpy(q + sizeof s + in->words * 4, in->res, (size_t)in->res_n * sizeof(ShRes));
+    SpvHead h = { k[0], k[1], (u32)bytes, SPV_MAGIC, hash_of(q, bytes) }; memcpy(p, &h, sizeof h);
+    pthread_mutex_lock(&spv_mu); if (!spv_tried) spv_open();
+    if (spv_fd >= 0 && spv_end + sizeof h + bytes <= SPV_MOST && !spv_find(k[0], k[1])) {
+        const ssize_t w = pwrite(spv_fd, p, sizeof h + bytes, (off_t)spv_end); // hai tiến trình cùng ghi thì mục sau đè mục trước: mã kiểm lo phần hỏng
+        if (w == (ssize_t)(sizeof h + bytes)) { spv_add((SpvRow){ k[0], k[1], spv_end + sizeof h, (u32)bytes, h.sum }); spv_end += sizeof h + bytes; } else if (ftruncate(spv_fd, (off_t)spv_end)) spv_fd = -1;
+    }
+    pthread_mutex_unlock(&spv_mu); free(p);
 }
 static void cache_tick(Dev *d, bool now) { // ghi đĩa ở luồng riêng, 10 giây một lần, và khi swapchain đóng
     const u64 t = now_ns();
@@ -366,10 +431,12 @@ static Block *block_new(Dev *d, Pool *p, u32 type, u64 size, VkImage image, VkBu
     *whole = k;
     return b;
 }
-static int type_score(const Dev *d, u32 t, int kind, u64 size) { // âm: không dùng
+static bool shared_mem(const Dev *d) { return d->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU || d->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU; } // CPU và GPU chung một bộ nhớ
+static int type_score(const Dev *d, u32 t, int kind, u64 size, bool direct) { // âm: không dùng
     const VkMemoryPropertyFlags f = d->mem.memoryTypes[t].propertyFlags;
     const bool local = f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, seen = f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, cached = f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT, coherent = f & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     if (f & (VK_MEMORY_PROPERTY_PROTECTED_BIT | VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT | VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD | VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD)) return -1;
+    if (kind == MEM_GPU && direct) return local * 8 + seen * 4 + coherent * 2 + !cached;
     if (kind == MEM_GPU) return local * 8 + !seen * 2 + !cached;
     if (!seen) return -1;
     if (kind == MEM_READBACK) return cached * 8 + coherent * 4 + !local;
@@ -378,9 +445,9 @@ static int type_score(const Dev *d, u32 t, int kind, u64 size) { // âm: không 
 }
 bool gpu_alloc(Dev *d, const VkMemoryRequirements *q, int kind, bool linear, bool dedicated, VkImage image, VkBuffer buffer, GpuMem *out) {
     u8 order[VK_MAX_MEMORY_TYPES]; int score[VK_MAX_MEMORY_TYPES], n = 0; u64 fp = fp_enter();
-    memset(out, 0, sizeof(*out));
+    memset(out, 0, sizeof(*out)); const bool direct = kind == MEM_GPU && linear && buffer && opt_on(OPT_MEM_DIRECT) && shared_mem(d); if (direct) opt_count(OPT_MEM_DIRECT, 0);
     for (u32 t = 0; t < d->mem.memoryTypeCount; t++) {
-        const int s = q->memoryTypeBits >> t & 1 ? type_score(d, t, kind, q->size) : -1;
+        const int s = q->memoryTypeBits >> t & 1 ? type_score(d, t, kind, q->size, direct) : -1;
         if (s < 0) continue;
         int k = n++;
         while (k && score[k - 1] < s) { score[k] = score[k - 1]; order[k] = order[k - 1]; k--; }
@@ -540,8 +607,9 @@ void d3d9_swizzle(u32 d3dfmt, u8 out[4]) {
 
 // ==== đưa ảnh ra cửa sổ ====
 // Hai đường. Có cửa sổ thật của máy: swapchain của driver, GPU chép thẳng. Không có: GPU chép về bộ đệm CPU đọc nhanh,
-// một luồng riêng chờ GPU xong, đổi màu rồi gui_present_image và giữ nhịp. Nơi gọi chỉ phải đứng lại khi đã có FRAMES khung xếp hàng.
-enum { FRAMES = 3, IMAGES = 8 };
+// một luồng riêng chờ GPU xong, đổi màu rồi gui_present_image và giữ nhịp. Nơi gọi chỉ phải đứng lại khi đã có đủ số khung xếp hàng.
+enum { FRAMES = 4, DEPTH = 3, IMAGES = 8 }; // DEPTH: số khung bay cùng lúc khi không bật thêm khung đệm (nhip.dem)
+static int depth_of(int wanted) { const int n = frame_depth(wanted); return n < 1 ? 1 : n > FRAMES ? FRAMES : n; }
 typedef struct {
     VkCommandPool pool; VkCommandBuffer cmd; VkFence fence;
     VkBuffer buf; GpuMem mem; u64 room;
@@ -594,17 +662,21 @@ static const u32 *to_bgrx(VkFormat f, const void *src, u32 *restrict o, size_t n
 }
 static VkResult submit(Dev *d, VkCommandBuffer cmd, VkSemaphore wait, VkSemaphore signal, VkFence fence) {
     VkCommandBufferSubmitInfo c = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cmd };
-    VkSemaphoreSubmitInfo w = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = wait, .stageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT }, g = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = signal, .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT };
+    VkSemaphoreSubmitInfo w = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = wait, .stageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT }, g = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = signal, .stageMask = opt_on(OPT_GPU_BARRIER) ? VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT };
     VkSubmitInfo2 i = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .waitSemaphoreInfoCount = wait != VK_NULL_HANDLE, .pWaitSemaphoreInfos = &w, .commandBufferInfoCount = 1, .pCommandBufferInfos = &c, .signalSemaphoreInfoCount = signal != VK_NULL_HANDLE, .pSignalSemaphoreInfos = &g };
     pthread_mutex_lock(&d->queue_mu); VkResult r = d->vkQueueSubmit2(d->queue, 1, &i, fence); pthread_mutex_unlock(&d->queue_mu);
     return r;
 }
 static VkImageMemoryBarrier2 turn(VkImage i, VkImageLayout a, VkImageLayout b, bool to_copy, bool dst) { // to_copy: trước lúc chép
-    const VkAccessFlags2 x = dst ? VK_ACCESS_2_TRANSFER_WRITE_BIT : VK_ACCESS_2_TRANSFER_READ_BIT;
-    return (VkImageMemoryBarrier2){ .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, .srcStageMask = to_copy ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, .srcAccessMask = to_copy ? VK_ACCESS_2_MEMORY_WRITE_BIT : x,
-        .dstStageMask = to_copy ? VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, .dstAccessMask = to_copy ? x : VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT, .oldLayout = a, .newLayout = b,
+    const VkAccessFlags2 x = dst ? VK_ACCESS_2_TRANSFER_WRITE_BIT : VK_ACCESS_2_TRANSFER_READ_BIT; const VkPipelineStageFlags2 all = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, copy = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+    // Trong lệnh trình khung, thứ tự với bên ngoài đã do semaphore ở tầng chép lo (ảnh của surface), hoặc nơi gọi đã đưa ảnh sang TRANSFER_SRC. Chỉ layout lạ mới phải chờ mọi tầng.
+    const bool own = opt_on(OPT_GPU_BARRIER) && (to_copy ? a : b) != VK_IMAGE_LAYOUT_GENERAL && ((to_copy && (a == VK_IMAGE_LAYOUT_UNDEFINED || a == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)) || (!to_copy && b == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR && dst));
+    if (own) opt_count(OPT_GPU_BARRIER, 0);
+    return (VkImageMemoryBarrier2){ .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, .srcStageMask = to_copy && !own ? all : copy, .srcAccessMask = to_copy ? own ? a == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_2_TRANSFER_WRITE_BIT : VK_ACCESS_2_MEMORY_WRITE_BIT : x,
+        .dstStageMask = to_copy || own ? copy : all, .dstAccessMask = to_copy ? x : own ? 0 : VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT, .oldLayout = a, .newLayout = b,
         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = i, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
 }
+static bool still(VkImageLayout l) { return opt_on(OPT_GPU_BARRIER) && l == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL; } // ảnh nguồn đã sẵn sàng để chép và giữ nguyên layout: khỏi rào chắn
 static void barriers(Dev *d, VkCommandBuffer c, const VkImageMemoryBarrier2 *m, u32 n, const VkMemoryBarrier2 *g) {
     VkDependencyInfo i = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = g != NULL, .pMemoryBarriers = g, .imageMemoryBarrierCount = n, .pImageMemoryBarriers = m };
     d->vkCmdPipelineBarrier2(c, &i);
@@ -638,6 +710,11 @@ static VkResult frame_room(Dev *d, Frame *f, u64 need) {
     return 0;
 }
 static void sleep_until(u64 t) { struct timespec w = { (time_t)(t / 1000000000), (long)(t % 1000000000) }; while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &w, NULL) == EINTR) {} }
+static void pace(int interval) { // nhip.deu: giãn đều lúc đưa khung lên. Đang chụp theo số khung thì thôi
+    static int shot = -1; if (shot < 0) shot = getenv("VIGIL_SHOT") != NULL;
+    if (interval <= 0 || shot) return;
+    const i64 t = (i64)now_ns(), at = frame_next_time(t, 16666667ll * interval); if (at > t && at - t < 1000000000) sleep_until((u64)at);
+}
 static void frame_show(Swap *s, Frame *f) { // chạy trên luồng trình; khung này không ai khác đụng tới
     Dev *d = s->d; VkResult r = d->vkWaitForFences(d->h, 1, &f->fence, 1, ~0ull);
     if (r) { pthread_mutex_lock(&s->m); s->lost = r; pthread_mutex_unlock(&s->m); return; }
@@ -646,6 +723,7 @@ static void frame_show(Swap *s, Frame *f) { // chạy trên luồng trình; khun
     const size_t n = (size_t)f->w * f->h;
     if (s->px_n < n) { free(s->px); s->px = malloc(n * 4); s->px_n = s->px ? n : 0; }
     const u32 *px = s->px ? to_bgrx(f->fmt, f->mem.map, s->px, n) : NULL;
+    pace(f->interval);
     if (px && !gui_present_image(s->hwnd, px, (int)f->w, (int)f->h, (int)f->w * 4)) __atomic_store_n(&s->gone, true, __ATOMIC_RELAXED);
     if (f->interval > 0) { // 60 khung mỗi giây, mốc cộng dồn để sai số không tích lại
         const u64 t = now_ns();
@@ -744,7 +822,10 @@ static VkResult chain_make(Swap *s, u32 w, u32 h, int interval, bool linear) {
 static VkResult present_driver(Swap *s, VkImage src, VkImageLayout layout, VkFormat fmt, u32 w, u32 h, int interval, u32 ww, u32 wh) {
     Dev *d = s->d; Frame *f = &s->f[s->head % FRAMES]; VkResult r = 0; u32 at = 0;
     const bool linear = fmt == VK_FORMAT_R8G8B8A8_SRGB || fmt == VK_FORMAT_B8G8R8A8_SRGB || fmt == VK_FORMAT_R16G16B16A16_SFLOAT; // GPU tự đổi gamma khi chép giữa hai dạng, miễn đích cũng là sRGB
+    const u64 deep = (u64)depth_of(DEPTH); Frame *o = s->head >= deep ? &s->f[(s->head - deep) % FRAMES] : NULL; const u64 t0 = now_ns();
+    if (o && o != f && o->busy && (r = d->vkWaitForFences(d->h, 1, &o->fence, 1, ~0ull))) return r;
     if (f->busy) { if ((r = d->vkWaitForFences(d->h, 1, &f->fence, 1, ~0ull))) return r; d->vkResetFences(d->h, 1, &f->fence); f->busy = false; }
+    frame_wait_gpu(now_ns() - t0);
     if (!f->got) { VkSemaphoreCreateInfo g = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO }; if ((r = d->vkCreateSemaphore(d->h, &g, NULL, &f->got))) return r; }
     for (int turn_ = 0;; turn_++) {
         if ((!s->chain || s->stale || s->cinterval != (interval > 0) || s->clinear != linear) && (r = chain_make(s, ww, wh, interval, linear))) { chain_drop(s, false); return r == VK_NOT_READY ? 0 : r; } // làm dở thì bỏ hết, lần sau làm lại
@@ -756,7 +837,7 @@ static VkResult present_driver(Swap *s, VkImage src, VkImageLayout layout, VkFor
     if (r == VK_ERROR_SURFACE_LOST_KHR) { chain_drop(s, true); return 0; } // lần trình sau mở lại
     if (r || (r = frame_init(d, f))) return r;
     VkImageMemoryBarrier2 a[3] = { turn(src, layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, true, false), turn(s->img[at], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, true, true), turn(s->mid, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, true, true) };
-    barriers(d, f->cmd, a, s->mid ? 3 : 2, NULL);
+    { const u32 skip = still(layout); if (skip) opt_count(OPT_GPU_BARRIER, 0); barriers(d, f->cmd, a + skip, (s->mid ? 3 : 2) - skip, NULL); }
     VkImageBlit2 z = { .sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2, .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .srcOffsets = { { 0 }, { (i32)w, (i32)h, 1 } }, .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .dstOffsets = { { 0 }, { (i32)s->cw, (i32)s->ch, 1 } } };
     VkBlitImageInfo2 b = { .sType = VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2, .srcImage = src, .srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, .dstImage = s->mid ? s->mid : s->img[at], .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, .regionCount = 1, .pRegions = &z, .filter = w == s->cw && h == s->ch ? VK_FILTER_NEAREST : VK_FILTER_LINEAR };
     d->vkCmdBlitImage2(f->cmd, &b);
@@ -768,11 +849,11 @@ static VkResult present_driver(Swap *s, VkImage src, VkImageLayout layout, VkFor
         d->vkCmdCopyImage2(f->cmd, &m);
     }
     a[0] = turn(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, layout, false, false); a[1] = turn(s->img[at], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, false, true);
-    barriers(d, f->cmd, a, 2, NULL);
+    { const u32 skip = still(layout); barriers(d, f->cmd, a + skip, 2 - skip, NULL); }
     if ((r = d->vkEndCommandBuffer(f->cmd)) || (r = submit(d, f->cmd, f->got, s->done[at], f->fence))) return r;
     f->busy = true; s->head++; s->tail = s->head;
     VkPresentInfoKHR p = { .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1, .pWaitSemaphores = &s->done[at], .swapchainCount = 1, .pSwapchains = &s->chain, .pImageIndices = &at };
-    pthread_mutex_lock(&d->queue_mu); r = d->vkQueuePresentKHR(d->queue, &p); pthread_mutex_unlock(&d->queue_mu);
+    pace(interval); pthread_mutex_lock(&d->queue_mu); r = d->vkQueuePresentKHR(d->queue, &p); pthread_mutex_unlock(&d->queue_mu);
     if (r == VK_SUBOPTIMAL_KHR || r == VK_ERROR_OUT_OF_DATE_KHR) { s->stale = true; r = 0; }
     if (!r && s->told) s->told(s->who); // vkAcquireNextImageKHR đã giữ nhịp
     return r;
@@ -780,18 +861,18 @@ static VkResult present_driver(Swap *s, VkImage src, VkImageLayout layout, VkFor
 static VkResult present_copy(Swap *s, VkImage src, VkImageLayout layout, VkFormat fmt, u32 w, u32 h, int interval) {
     Dev *d = s->d; VkResult r; const u32 each = show_bytes(fmt);
     if (!each) { log_api("swap_present: chưa đổi được định dạng %d ra màn hình", fmt); return VK_ERROR_FORMAT_NOT_SUPPORTED; }
-    wait_room(s, FRAMES - 1);
+    { const u64 t0 = now_ns(); wait_room(s, (u64)depth_of(DEPTH) - 1); frame_wait_gpu(now_ns() - t0); }
     if (s->lost) return s->lost;
     Frame *f = &s->f[s->head % FRAMES];
     if ((r = frame_room(d, f, (u64)w * h * each)) || (r = frame_init(d, f))) return r;
     VkImageMemoryBarrier2 a = turn(src, layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, true, false);
-    barriers(d, f->cmd, &a, 1, NULL);
+    if (still(layout)) opt_count(OPT_GPU_BARRIER, 0); else barriers(d, f->cmd, &a, 1, NULL);
     VkBufferImageCopy2 z = { .sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2, .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { w, h, 1 } };
     VkCopyImageToBufferInfo2 c = { .sType = VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2, .srcImage = src, .srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, .dstBuffer = f->buf, .regionCount = 1, .pRegions = &z };
     d->vkCmdCopyImageToBuffer2(f->cmd, &c);
     a = turn(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, layout, false, false);
     VkMemoryBarrier2 g = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT, .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT, .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT };
-    barriers(d, f->cmd, &a, 1, &g);
+    barriers(d, f->cmd, &a, !still(layout), &g);
     if ((r = d->vkEndCommandBuffer(f->cmd)) || (r = submit(d, f->cmd, VK_NULL_HANDLE, VK_NULL_HANDLE, f->fence))) return r;
     f->fmt = fmt; f->w = w; f->h = h; f->interval = interval;
     pthread_mutex_lock(&s->m);
@@ -845,7 +926,7 @@ u32 swap_present(Swap *s, VkImage src, VkImageLayout layout, VkFormat fmt, u32 w
         if (w != s->window) chain_drop(s, true);
         if (!s->surface && !window_open(s)) { fp_leave(fp); return DXGI_STATUS_OCCLUDED; }
     }
-    cache_tick(s->d, false);
+    cache_tick(s->d, false); frame_present();
     VkResult r = s->surface ? present_driver(s, src, layout, fmt, w, h, interval, (u32)ww, (u32)wh) : present_copy(s, src, layout, fmt, w, h, interval);
     fp_leave(fp);
     if (r) log_api("swap_present: %d", r);
@@ -853,6 +934,7 @@ u32 swap_present(Swap *s, VkImage src, VkImageLayout layout, VkFormat fmt, u32 w
 }
 void swap_wait_latency(Swap *s, int frames) {
     if (!s) return;
+    if (frames > 0) frames = depth_of(frames);
     u64 fp = fp_enter();
     if (!s->surface) wait_room(s, frames > 0 ? (u64)frames : 0);
     else for (int i = frames > 0 ? frames : 0; i < FRAMES && (u64)i < s->head; i++) { // khung cũ hơn `frames` lượt phải xong

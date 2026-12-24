@@ -49,6 +49,7 @@ typedef struct C {
     u32 label[256], has[2], gs_inst; u8 intype[32], outtype[8]; struct { u8 stream, reg, start, count; u32 var; } xo[128]; int nxo;
 } C;
 
+bool spv_done(u32 **code, size_t *words, const ShOpts *o); // d3d_spvopt.c
 static bool fail(C *c, const char *fmt, ...) {
     if (!c->bad) { va_list a; va_start(a, fmt); vsnprintf(c->out->err, sizeof c->out->err, fmt, a); va_end(a); }
     c->bad = true; return false;
@@ -1212,7 +1213,7 @@ bool shader_dxbc(const void *blob, size_t size, const ShOpts *o, Shader *out) {
         for (int k = 0; k < 2 && r >= 0; k++) if ((q = dxbc_chunk(blob, size, pt[k], &len))) { r = out->patch_n = dxbc_signature(q, len, pt[k], out->patch, 32); break; }
         if (r < 0) fail(c, "chữ ký hỏng"); else ok = parse(c) && scan(c) && build(c);
     }
-    if (ok) { out->code = spv_finish(&c->m, &out->words); if (!out->code) ok = fail(c, "hết bộ nhớ"); }
+    if (ok) { out->code = spv_finish(&c->m, &out->words); if (!out->code) ok = fail(c, "hết bộ nhớ"); else if (!spv_done(&out->code, &out->words, c->o)) ok = fail(c, "hết bộ nhớ"); }
     if (ok && c->nres) { out->res = malloc((size_t)c->nres * sizeof *out->res); if (out->res) { out->res_n = c->nres; for (int k = 0; k < c->nres; k++) out->res[k] = c->res[k].r; } else ok = fail(c, "hết bộ nhớ"); }
     if (!ok) { free(out->code); out->code = NULL; out->words = 0; if (out->in_n < 0) out->in_n = 0; if (out->out_n < 0) out->out_n = 0; if (out->patch_n < 0) out->patch_n = 0; spv_drop(&c->m); }
     free(c->ins); free(c->op); free(c->res); free(c->icb); free(c->iface); free(c->r.one); free(c->v.one); free(c->vo.one); free(c->pc.one); for (int k = 0; k < 64; k++) free(c->x[k].one);

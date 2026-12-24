@@ -4,10 +4,11 @@
 // - Mọi ảnh luôn ở layout GENERAL. Trạng thái tài nguyên của D3D12 chỉ còn là rào bộ nhớ, nên thăng cấp ngầm, rào tách đôi,
 //   và nhiều danh sách ghi song song đều đúng mà không phải theo dõi layout.
 // - Descriptor heap là descriptor set lớn cập nhật sau khi gắn; bảng descriptor chỉ là một chỉ số 32 bit trong push constant.
-// - Một hàng đợi Vulkan cho mọi ID3D12CommandQueue. Wait trên fence chưa ai báo thì giữ việc lại trong danh sách của hàng đợi đó.
-// - Một timeline semaphore cho cả thiết bị; fence của D3D12 (được phép đi lùi) suy từ số thứ tự lần nộp.
+// - Ba làn: đồ hoạ, compute, chép. Driver có hàng đợi riêng thì mỗi làn một hàng đợi, không thì chung một. Mỗi làn một timeline semaphore;
+//   fence của D3D12 (được phép đi lùi) suy từ số thứ tự lần nộp của làn đã báo nó. Wait trên fence chưa ai báo thì giữ việc lại trong danh sách của hàng đợi đó.
 #define _GNU_SOURCE
 #include "d3d.h"
+#include "toi_uu.h"
 #include <errno.h>
 #include <math.h>
 #include <signal.h>
@@ -15,6 +16,7 @@
 #include <stddef.h>
 #include <strings.h>
 #include <time.h>
+#include <unistd.h>
 
 #define UNUSED __attribute__((unused))
 #define F(n) static u64 f_##n(Cpu *c UNUSED)
@@ -146,56 +148,77 @@ F(ok) { return D3D_OK; }
 F(nop) { return 0; }
 
 // ======== đối tượng ========
-typedef struct View { struct View *next; VkImageViewCreateInfo ci; VkImageUsageFlags usage; VkImageView iv; VkBufferView bv; } View;
+static _Atomic u32 serials = 1;
+typedef struct View { struct View *next; u32 serial; VkImageViewCreateInfo ci; VkImageUsageFlags usage; VkImageView iv; VkBufferView bv; } View;
 typedef struct Res {
     Com o; ResDesc d; HeapProps hp; u32 hflags; VkBuffer buf; VkImage img; GpuMem mem; bool own; struct MemHeap *heap; u64 heap_off;
-    void *map; u64 va, size; const DxFmt *f; VkFormat fmt; VkImageAspectFlags aspect; View *views; bool fresh; // fresh: chưa chuyển sang GENERAL
-    struct Res *init_next;
+    u32 serial; void *map; u64 va, size; const DxFmt *f; VkFormat fmt; VkImageAspectFlags aspect; View *views; bool fresh; // fresh: chưa chuyển sang GENERAL
+    struct Res *init_next; struct Tiles *tiles;     // tiles: tài nguyên dành chỗ (reserved)
 } Res;
+typedef struct Tiles { u32 w, h, d, std, packed, per_layer, total; u64 tail_off, tail_step; bool one_tail; struct { u32 first, w, h, d; } mip[16]; struct { struct MemHeap *heap; u32 at; } *map; } Tiles; // w, h, d: một ô 64 KB tính bằng điểm ảnh. std: số mip đứng riêng; packed: số ô của phần mip gộp. map: ô nào đang trỏ vào đâu
 typedef struct MemHeap { Com o; HeapDesc d; GpuMem mem; int kind; } MemHeap;
 enum { D_NONE, D_BUF, D_TEXEL, D_IMAGE, D_SAMPLER, D_RTV, D_DSV };
-typedef struct Desc { u8 kind, ro; u16 layers; u32 type; Res *res; u64 h, off, size, counter, counter_off; u32 fmt; u16 mip, layer; } Desc; // một ô descriptor, CPU handle trỏ thẳng vào đây
+typedef struct Desc { u8 kind, ro; u16 layers; u32 type; Res *res; u64 h, off, size, counter; u32 counter_at, serial; u32 fmt; u16 mip, layer; } Desc; // một ô descriptor, CPU handle trỏ thẳng vào đây. counter_at: đơn vị 4 byte. serial: số hiệu của view hay buffer Vulkan, không bao giờ dùng lại
 _Static_assert(sizeof(Desc) == 64, "cỡ một ô descriptor");
 enum { SETS_MAX = 9 };
 typedef struct DHeap { Com o; DHeapDesc d; Desc *at; VkDescriptorPool pool; VkDescriptorSet set[SETS_MAX]; } DHeap;
 typedef struct QHeap { Com o; u32 type, n; VkQueryPool pool; VkQueryType vk; u8 *used; } QHeap;
-typedef struct Waiter { struct Waiter *next; u64 v, ev; _Atomic int *done; } Waiter;
-typedef struct Fence { Com o; u64 value, sent; u32 flags; Waiter *wait; } Fence;
-typedef struct QOp { struct QOp *next; int kind; Fence *f; u64 v; u32 n; VkCommandBuffer cb[]; } QOp;
-enum { OP_RUN, OP_SIGNAL, OP_WAIT };
-typedef struct Queue { Com o; u32 type; i32 prio; u32 flags, node; QOp *head, **tail; struct Queue *next; } Queue;
-typedef struct Alloc { Com o; u32 type; VkCommandPool pool; VkCommandBuffer *cb; int n, used; } Alloc;
+typedef struct Waiter { struct Waiter *next; u64 v, ev; _Atomic int *done; i64 from; } Waiter;
+typedef struct Fence { Com o; u64 value, sent; u32 flags; Waiter *wait; int lane; u64 at; } Fence; // lane, at: lần nộp đứng trước tín hiệu mới nhất
+typedef struct Bind { VkBuffer buf; VkImage img; u32 nb, no, ni; VkSparseMemoryBind *mem; VkSparseImageMemoryBind *tex; } Bind; // nb: ô của buffer, no: ô của phần mip gộp, ni: ô của ảnh
+typedef struct QOp { struct QOp *next; int kind; Fence *f; u64 v; Bind *bind; u32 n; VkCommandBuffer cb[]; } QOp;
+enum { OP_RUN, OP_SIGNAL, OP_WAIT, OP_BIND };
+typedef struct Queue { Com o; u32 type; i32 prio; u32 flags, node; QOp *head, **tail; struct Queue *next; int lane; } Queue;
+typedef struct { struct Res *r; bool busy; } Tmp;
+typedef struct Alloc { Com o; u32 type; VkCommandPool pool; VkCommandBuffer *cb; int n, used; Tmp *tmp; int ntmp; u32 ring_at, ring_end; struct { u32 at, n; } *ring; int nring; } Alloc; // tmp: buffer tạm của lệnh. ring: phần đã xin trong vòng uniform của thiết bị
+
+typedef struct { u64 a, b; } Key;                    // băm 128 bit
 typedef struct { u32 type, n, base, space, flags, off; } RsRange;
-typedef struct { u32 type, vis, a, b, n; u32 r0, nr; u32 push; } RsParam; // a: thanh ghi, b: space, n: số hằng hoặc cờ. push: chỗ trong push constant
+typedef struct { u32 type, vis, a, b, n; u32 r0, nr; u32 push; u32 spill, at; } RsParam; // a: thanh ghi, b: space, n: số hằng hoặc cờ. push: chỗ trong push constant. spill: 0, hoặc 1 + số thứ tự uniform buffer khi hằng số không nằm trong push constant; at: chỗ của nó trong khối uniform
 typedef struct { u32 ver, flags; u32 np, nr, ns; RsParam *p; RsRange *r; u32 (*s)[13]; } RootDesc;
-typedef struct Root { Com o; RootDesc d; u32 push_size; VkPipelineLayout layout; VkDescriptorSetLayout statics; VkDescriptorPool pool; VkDescriptorSet set; } Root;
-typedef struct Pso { Com o; Root *root; VkPipeline pipe; bool compute; u32 nrt; bool depth; u32 topo_type, patch; bool cut, bounds, so; u32 so_stride[4]; VkFormat rt[8], ds; } Pso;
-typedef struct Sig { Com o; u32 stride, kind, off; } Sig;
+typedef struct Root { Com o; Key key; RootDesc d; u32 want, nspill, block; _Atomic int used; u32 push_size; VkPipelineLayout layout; VkDescriptorSetLayout statics; VkDescriptorPool pool; VkDescriptorSet set; } Root;
+typedef struct Pipe { struct Pipe *next; Key key; VkPipeline h; _Atomic int refs, state; struct Build *job; } Pipe; // pipeline Vulkan thật; nhiều PSO giống hệt nhau dùng chung một cái. state: xem P_*
+enum { P_WAIT, P_BUSY, P_READY, P_BAD };
+typedef struct Pso { Com o; Root *root; Pipe *pp; bool compute, uav, mesh; u32 nrt; bool depth; u32 topo_type, patch; bool cut, bounds, so; u32 so_stride[4]; VkFormat rt[8], ds; } Pso;
+typedef struct Sig { Com o; u32 stride, kind, off; Root *root; u32 npat, pat[16][4]; } Sig; // pat: {chỗ trong tham số gián tiếp, tham số root, ô đầu, số ô} tính bằng dword
 typedef struct Blob { Com o; u64 n; u8 *p; } Blob;
 typedef struct Deser { Com o; void *d10, *d11; u32 ver; } Deser;
-typedef struct LibItem { struct LibItem *next; Pso *pso; u16 name[]; } LibItem;
-typedef struct Lib { Com o; LibItem *items; } Lib;
-typedef struct Done { struct Done *next; u64 at; Fence *f; u64 v; } Done;
-typedef struct Junk { struct Junk *next; u64 at; int kind; u64 h; GpuMem mem; } Junk;
+typedef struct LibItem { struct LibItem *next; Pso *pso; Key key; u32 len; u16 name[]; } LibItem; // len: số byte của tên, kể cả số 0 cuối
+typedef struct Lib { Com o; LibItem *items; u8 *save; size_t save_n; } Lib;
+enum { LANES = 3 };
+typedef struct Done { struct Done *next; int lane; u64 at; Fence *f; u64 v; } Done;
+typedef struct Junk { struct Junk *next; u64 at[LANES]; int kind; u64 h; GpuMem mem; } Junk;
+typedef struct Lane { // một dòng việc của GPU
+    VkQueue q; u32 family; pthread_mutex_t *mu; VkSemaphore tl; u64 sent, seen, wait[LANES]; i64 idle_from; // wait: phải chờ làn kia tới đâu ở lần nộp kế tiếp. seen: chỗ GPU đã xong lần xem gần nhất
+    VkCommandPool pool; struct { VkCommandBuffer cb; u64 at; } pro[64]; int pro_n; VkCommandBuffer full; pthread_t reaper; struct Device *dev; i64 sent_at[64];
+} Lane;
 enum { J_BUFFER, J_IMAGE, J_VIEW, J_BVIEW, J_MEM, J_POOL_DESC, J_POOL_CMD, J_POOL_QUERY, J_PIPE };
 typedef struct Smp { struct Smp *next; SampDesc d; VkSampler h; } Smp;
 struct Device {
-    Com o; Dev *d; pthread_mutex_t mu; pthread_cond_t cv, work; pthread_t reaper;
-    VkSemaphore tl; u64 sent;                       // số lần nộp
+    Com o; Dev *d; pthread_mutex_t mu; pthread_cond_t cv, work;
+    Lane lane[LANES]; int lane_of[4], nlane; int held; u64 busy_ns; // lane_of: loại command list -> làn. held: số danh sách lệnh còn giữ lại để gộp
     Done *done, **done_tail; Junk *junk, **junk_tail; Queue *queues; Res *init;
     bool mut; int nsets, set_counter, set_samp, set_static; VkDescriptorSetLayout layout[SETS_MAX]; u32 cap_view, cap_samp;
-    VkCommandPool pool; struct { VkCommandBuffer cb; u64 at; } pro[64]; int pro_n; VkCommandBuffer full;
     Smp *samplers; pthread_rwlock_t va_mu; Res **va; int va_n, va_cap;
+    Res *ring; u64 ring_used[8]; u32 ring_n; struct { VkPipelineLayout layout; VkPipeline pipe; } help; bool sparse_buf, sparse_img; PFN_vkCmdDrawMeshTasksEXT mesh_draw; PFN_vkCmdDrawMeshTasksIndirectEXT mesh_indirect; PFN_vkCmdDrawMeshTasksIndirectCountEXT mesh_count; PFN_vkQueueBindSparse bind_sparse; PFN_vkGetImageSparseMemoryRequirements2 sparse_req; // ring: 32 MB chia 512 khúc 64 KB
     PFN_vkGetDeviceBufferMemoryRequirements buf_req; PFN_vkGetDeviceImageMemoryRequirements img_req;
 };
+typedef struct Mod { struct Mod *next; Key key; VkShaderModule m; Shader s; bool uav; } Mod; // shader đã dịch
+static Key hash_of(const void *p, size_t n, Key k) { // hai dòng nhân-xoay độc lập, đủ để coi trùng băm là trùng nội dung
+    const u8 *b = p; k.a ^= n * 0x9E3779B97F4A7C15ull; k.b += n;
+    while (n) { u64 x = 0; size_t t = MIN(n, (size_t)8); memcpy(&x, b, t); b += t; n -= t; k.a = (k.a ^ x) * 0xff51afd7ed558ccdull; k.a ^= k.a >> 32; k.b = (k.b + x) * 0xc4ceb9fe1a85ec53ull; k.b = (k.b << 31 | k.b >> 33) + k.a; }
+    return k;
+}
+static bool key_eq(Key x, Key y) { return x.a == y.a && x.b == y.b; }
 static Device *the_dev; static pthread_mutex_t dev_mu = PTHREAD_MUTEX_INITIALIZER;
 #define VKD Dev *v = dev->d
 static void *com_new(size_t size, u32 kind, Device *dev) { Com *o = calloc(1, size); if (!o) return NULL; o->vt = vtable_of(kind); atomic_init(&o->ref, 1); o->kind = kind; o->dev = dev; if (dev) com_ref(dev); return o; }
 
 // ======== nộp lệnh, fence ========
+static i64 now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000000ll + t.tv_nsec; }
 static void junk_add(Device *dev, int kind, u64 h, const GpuMem *m) { // hủy sau khi GPU xong mọi việc đã nộp
     Junk *j = calloc(1, sizeof *j); if (!j || (!h && !m)) { free(j); return; } j->kind = kind; j->h = h; if (m) j->mem = *m;
-    LOCK(dev->mu); j->at = dev->sent; *dev->junk_tail = j; dev->junk_tail = &j->next; UNLOCK(dev->mu);
+    LOCK(dev->mu); for (int k = 0; k < dev->nlane; k++) j->at[k] = dev->lane[k].sent + (dev->held != 0); *dev->junk_tail = j; dev->junk_tail = &j->next; UNLOCK(dev->mu);
 }
 static void junk_free(Device *dev, Junk *j) {
     VKD;
@@ -214,27 +237,37 @@ static void junk_free(Device *dev, Junk *j) {
 }
 static void fence_set(Fence *f, u64 v) { // dev->mu đang giữ
     f->value = v;
-    for (Waiter **p = &f->wait; *p;) { Waiter *w = *p; if (w->v > v) { p = &w->next; continue; } *p = w->next; if (w->done) atomic_fetch_sub(w->done, 1); else if (w->ev) signal_handle(w->ev); free(w); }
+    for (Waiter **p = &f->wait; *p;) { Waiter *w = *p; if (w->v > v) { p = &w->next; continue; } *p = w->next; if (w->from) frame_wait_gpu((u64)(now_ns() - w->from)); if (w->done) atomic_fetch_sub(w->done, 1); else if (w->ev) signal_handle(w->ev); free(w); }
+}
+static void pump(Device *dev);
+static bool lane_seen(Device *dev, Lane *l) { // cập nhật chỗ GPU đã xong; cộng thời gian GPU bận
+    u64 at = 0; if (dev->d->vkGetSemaphoreCounterValue(dev->d->h, l->tl, &at) || at <= l->seen) return false;
+    i64 t = now_ns(), from = MAX(l->sent_at[(l->seen + 1) & 63], l->idle_from); if (t > from && from && l == dev->lane) dev->busy_ns += (u64)(t - from); l->idle_from = t; l->seen = at; return true;
 }
 static void settle(Device *dev) { // xử lý mọi việc GPU đã xong. dev->mu đang giữ
-    u64 now = 0; VKD; if (v->vkGetSemaphoreCounterValue(v->h, dev->tl, &now)) return;
-    bool any = false;
-    while (dev->done && dev->done->at <= now) {
-        Done *d = dev->done; dev->done = d->next; if (!dev->done) dev->done_tail = &dev->done;
-        fence_set(d->f, d->v); any = true; com_unhold(d->f); free(d);
+    bool any = false; for (int k = 0; k < dev->nlane; k++) lane_seen(dev, &dev->lane[k]);
+    for (Done **p = &dev->done; *p;) { // tín hiệu của cùng một fence phải theo thứ tự; khác fence thì làn nào xong trước báo trước
+        Done *d = *p; bool ok = d->at <= dev->lane[d->lane].seen; if (ok && dev->nlane > 1) for (Done *e = dev->done; e != d && ok; e = e->next) ok = e->f != d->f;
+        if (!ok) { if (dev->nlane == 1) break; p = &d->next; continue; }
+        *p = d->next; if (!*p) dev->done_tail = p; fence_set(d->f, d->v); any = true; com_unhold(d->f); free(d);
     }
-    while (dev->junk && dev->junk->at <= now) { Junk *j = dev->junk; dev->junk = j->next; if (!dev->junk) dev->junk_tail = &dev->junk; junk_free(dev, j); }
+    for (Junk *j; (j = dev->junk);) { bool ok = true; for (int k = 0; k < dev->nlane; k++) ok &= j->at[k] <= dev->lane[k].seen; if (!ok) break; dev->junk = j->next; if (!dev->junk) dev->junk_tail = &dev->junk; junk_free(dev, j); }
     if (any) pthread_cond_broadcast(&dev->cv);
 }
 static void *reaper_main(void *p) {
-    Device *dev = p; VKD; sigset_t all; sigfillset(&all); pthread_sigmask(SIG_BLOCK, &all, NULL);
+    Lane *ln = p; Device *dev = ln->dev; int me = (int)(ln - dev->lane); VKD; sigset_t all; sigfillset(&all); pthread_sigmask(SIG_BLOCK, &all, NULL);
     LOCK(dev->mu);
     for (;;) {
-        while (!dev->done) { if (dev->junk) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); t.tv_sec++; pthread_cond_timedwait(&dev->work, &dev->mu, &t); settle(dev); } else pthread_cond_wait(&dev->work, &dev->mu); }
-        u64 at = dev->done->at; UNLOCK(dev->mu);
-        VkSemaphoreWaitInfo w = VKS(VkSemaphoreWaitInfo, SEMAPHORE_WAIT_INFO), .semaphoreCount = 1, .pSemaphores = &dev->tl, .pValues = &at }; VkResult r = v->vkWaitSemaphores(v->h, &w, 1000000000ull);
+        Done *d = dev->done; while (d && d->lane != me) d = d->next;
+        if (!d) {
+            if ((dev->junk || dev->held) && !me) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); if (dev->held) t.tv_nsec += 1000000; else t.tv_sec++; if (t.tv_nsec >= 1000000000) { t.tv_nsec -= 1000000000; t.tv_sec++; } pthread_cond_timedwait(&dev->work, &dev->mu, &t); if (dev->held) pump(dev); else settle(dev); }
+            else pthread_cond_wait(&dev->work, &dev->mu);
+            continue;
+        }
+        u64 at = d->at; UNLOCK(dev->mu);
+        VkSemaphoreWaitInfo w = VKS(VkSemaphoreWaitInfo, SEMAPHORE_WAIT_INFO), .semaphoreCount = 1, .pSemaphores = &ln->tl, .pValues = &at }; VkResult r = v->vkWaitSemaphores(v->h, &w, 1000000000ull);
         if (r != VK_SUCCESS && r != VK_TIMEOUT) { struct timespec t = { 0, 10000000 }; nanosleep(&t, NULL); }
-        LOCK(dev->mu); settle(dev);
+        LOCK(dev->mu); if (dev->held) pump(dev); else settle(dev);
     }
     return NULL;
 }
@@ -247,44 +280,67 @@ static void image_general(Dev *v, VkCommandBuffer cb, const Res *r) { // nội d
         .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_GENERAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = r->img, .subresourceRange = { r->aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS } };
     VkDependencyInfo d = VKS(VkDependencyInfo, DEPENDENCY_INFO), .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &m }; v->vkCmdPipelineBarrier2(cb, &d);
 }
-static VkCommandBuffer prologue(Device *dev) { // lệnh đứng đầu mỗi lần nộp: rào toàn phần, và đưa tài nguyên mới về trạng thái dùng được
-    VKD; if (!dev->init) return dev->full;
-    u64 now = 0; v->vkGetSemaphoreCounterValue(v->h, dev->tl, &now); int k = 0; while (k < dev->pro_n && dev->pro[k].at > now) k++;
-    if (k == dev->pro_n) {
-        if (k == COUNT(dev->pro)) { u64 at = dev->pro[k = 0].at; for (int i = 1; i < dev->pro_n; i++) if (dev->pro[i].at < at) at = dev->pro[k = i].at; VkSemaphoreWaitInfo w = VKS(VkSemaphoreWaitInfo, SEMAPHORE_WAIT_INFO), .semaphoreCount = 1, .pSemaphores = &dev->tl, .pValues = &at }; v->vkWaitSemaphores(v->h, &w, ~0ull); }
-        else { VkCommandBufferAllocateInfo a = VKS(VkCommandBufferAllocateInfo, COMMAND_BUFFER_ALLOCATE_INFO), .commandPool = dev->pool, .commandBufferCount = 1 }; if (v->vkAllocateCommandBuffers(v->h, &a, &dev->pro[k].cb)) return dev->full; dev->pro_n++; }
+static VkCommandBuffer prologue(Device *dev, Lane *l) { // lệnh đứng đầu mỗi lần nộp: rào toàn phần, và đưa tài nguyên mới về trạng thái dùng được
+    VKD; if (!dev->init) return l->full;
+    u64 now = 0; v->vkGetSemaphoreCounterValue(v->h, l->tl, &now); int k = 0; while (k < l->pro_n && l->pro[k].at > now) k++;
+    if (k == l->pro_n) {
+        if (k == COUNT(l->pro)) { u64 at = l->pro[k = 0].at; for (int i = 1; i < l->pro_n; i++) if (l->pro[i].at < at) at = l->pro[k = i].at; VkSemaphoreWaitInfo w = VKS(VkSemaphoreWaitInfo, SEMAPHORE_WAIT_INFO), .semaphoreCount = 1, .pSemaphores = &l->tl, .pValues = &at }; v->vkWaitSemaphores(v->h, &w, ~0ull); }
+        else { VkCommandBufferAllocateInfo a = VKS(VkCommandBufferAllocateInfo, COMMAND_BUFFER_ALLOCATE_INFO), .commandPool = l->pool, .commandBufferCount = 1 }; if (v->vkAllocateCommandBuffers(v->h, &a, &l->pro[k].cb)) return l->full; l->pro_n++; }
     }
-    VkCommandBuffer cb = dev->pro[k].cb; dev->pro[k].at = dev->sent + 1; VkCommandBufferBeginInfo b = VKS(VkCommandBufferBeginInfo, COMMAND_BUFFER_BEGIN_INFO), .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT }; v->vkBeginCommandBuffer(cb, &b);
+    VkCommandBuffer cb = l->pro[k].cb; l->pro[k].at = l->sent + 1; VkCommandBufferBeginInfo b = VKS(VkCommandBufferBeginInfo, COMMAND_BUFFER_BEGIN_INFO), .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT }; v->vkBeginCommandBuffer(cb, &b);
     for (Res *r = dev->init; r; r = r->init_next) { r->fresh = false; if (r->img) image_general(v, cb, r); else v->vkCmdFillBuffer(cb, r->buf, 0, VK_WHOLE_SIZE, 0); }
-    dev->init = NULL; full_barrier(v, cb); v->vkEndCommandBuffer(cb); return cb;
+    dev->init = NULL; full_barrier(v, cb); v->vkEndCommandBuffer(cb); for (int i = 0; i < dev->nlane; i++) if (&dev->lane[i] != l) dev->lane[i].wait[l - dev->lane] = l->sent + 1; return cb; // làn khác dùng tài nguyên mới thì phải sau chỗ này
 }
-static void submit(Device *dev, const VkCommandBuffer *cb, u32 n) { // dev->mu đang giữ
+static void submit(Device *dev, Lane *ln, const VkCommandBuffer *cb, u32 n) { // dev->mu đang giữ
     VKD; VkCommandBufferSubmitInfo one[64], *l = n + 1 > 64 ? malloc((n + 1) * sizeof *l) : one; if (!l) return;
-    l[0] = VKS(VkCommandBufferSubmitInfo, COMMAND_BUFFER_SUBMIT_INFO), .commandBuffer = prologue(dev) }; for (u32 i = 0; i < n; i++) { l[i + 1] = l[0]; l[i + 1].commandBuffer = cb[i]; }
-    VkSemaphoreSubmitInfo s = VKS(VkSemaphoreSubmitInfo, SEMAPHORE_SUBMIT_INFO), .semaphore = dev->tl, .value = dev->sent + 1, .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT };
-    VkSubmitInfo2 q = VKS(VkSubmitInfo2, SUBMIT_INFO_2), .commandBufferInfoCount = n + 1, .pCommandBufferInfos = l, .signalSemaphoreInfoCount = 1, .pSignalSemaphoreInfos = &s };
-    LOCK(v->queue_mu); VkResult r = v->vkQueueSubmit2(v->queue, 1, &q, VK_NULL_HANDLE); UNLOCK(v->queue_mu);
-    if (r) warn("vkQueueSubmit2 trả %d", r); else dev->sent++;
+    l[0] = VKS(VkCommandBufferSubmitInfo, COMMAND_BUFFER_SUBMIT_INFO), .commandBuffer = prologue(dev, ln) }; for (u32 i = 0; i < n; i++) { l[i + 1] = l[0]; l[i + 1].commandBuffer = cb[i]; }
+    VkSemaphoreSubmitInfo s = VKS(VkSemaphoreSubmitInfo, SEMAPHORE_SUBMIT_INFO), .semaphore = ln->tl, .value = ln->sent + 1, .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT }, w[LANES]; u32 nw = 0;
+    for (int k = 0; k < dev->nlane; k++) if (ln->wait[k] > dev->lane[k].seen) { w[nw] = s; w[nw].semaphore = dev->lane[k].tl; w[nw++].value = ln->wait[k]; }
+    memset(ln->wait, 0, sizeof ln->wait);
+    VkSubmitInfo2 q = VKS(VkSubmitInfo2, SUBMIT_INFO_2), .waitSemaphoreInfoCount = nw, .pWaitSemaphoreInfos = w, .commandBufferInfoCount = n + 1, .pCommandBufferInfos = l, .signalSemaphoreInfoCount = 1, .pSignalSemaphoreInfos = &s };
+    pthread_mutex_lock(ln->mu); VkResult r = v->vkQueueSubmit2(ln->q, 1, &q, VK_NULL_HANDLE); pthread_mutex_unlock(ln->mu); frame_submit();
+    if (r) warn("vkQueueSubmit2 trả %d", r); else ln->sent_at[++ln->sent & 63] = now_ns();
     if (l != one) free(l);
 }
+static void bind_run(Device *dev, Lane *ln, Bind *b) { // gắn ô nhớ, xếp giữa các lần nộp của làn
+    VkSemaphore ws[LANES + 1], ss = ln->tl; u64 wv[LANES + 1], sv = ln->sent + 1; u32 nw = 0; ln->wait[ln - dev->lane] = ln->sent; for (int k = 0; k < dev->nlane; k++) if (ln->wait[k] > dev->lane[k].seen) { ws[nw] = dev->lane[k].tl; wv[nw++] = ln->wait[k]; }
+    memset(ln->wait, 0, sizeof ln->wait);
+    VkTimelineSemaphoreSubmitInfo t = VKS(VkTimelineSemaphoreSubmitInfo, TIMELINE_SEMAPHORE_SUBMIT_INFO), .waitSemaphoreValueCount = nw, .pWaitSemaphoreValues = wv, .signalSemaphoreValueCount = 1, .pSignalSemaphoreValues = &sv }; VkSparseBufferMemoryBindInfo bi = { b->buf, b->nb, b->mem }; VkSparseImageOpaqueMemoryBindInfo oi = { b->img, b->no, b->mem }; VkSparseImageMemoryBindInfo ii = { b->img, b->ni, b->tex };
+    VkBindSparseInfo i = VKS(VkBindSparseInfo, BIND_SPARSE_INFO), .pNext = &t, .waitSemaphoreCount = nw, .pWaitSemaphores = ws, .bufferBindCount = b->nb != 0, .pBufferBinds = &bi, .imageOpaqueBindCount = b->no != 0, .pImageOpaqueBinds = &oi, .imageBindCount = b->ni != 0, .pImageBinds = &ii, .signalSemaphoreCount = 1, .pSignalSemaphores = &ss };
+    pthread_mutex_lock(ln->mu); VkResult r = dev->bind_sparse(ln->q, 1, &i, VK_NULL_HANDLE); pthread_mutex_unlock(ln->mu); if (r) warn("vkQueueBindSparse trả %d", r); else { ln->sent_at[++ln->sent & 63] = now_ns(); ln->wait[ln - dev->lane] = ln->sent; } // lần nộp sau phải chờ việc gắn
+    free(b->mem); free(b->tex); free(b);
+}
 static void pump(Device *dev) { // chạy việc của mọi hàng đợi tới khi ai cũng xong hoặc đang chờ. dev->mu đang giữ
+    dev->held = 0;
     for (bool more = true; more;) {
         more = false;
         for (Queue *q = dev->queues; q; q = q->next) while (q->head) {
-            QOp *o = q->head;
+            QOp *o = q->head; Lane *ln = &dev->lane[q->lane];
             if (o->kind == OP_WAIT && o->f->sent < o->v && o->f->value < o->v) break;
-            if (o->kind == OP_RUN) submit(dev, o->cb, o->n);
-            if (o->kind == OP_SIGNAL) {
-                o->f->sent = o->v; Done *d = calloc(1, sizeof *d);
-                if (d) { d->at = dev->sent; d->f = o->f; d->v = o->v; *dev->done_tail = d; dev->done_tail = &d->next; } // lượt giữ chuyển sang Done
+            if (o->kind == OP_RUN) { // các lần nộp liền nhau, không có tín hiệu ở giữa thì chương trình không phân biệt được: nộp một lần
+                u32 n = 0, k = 0; QOp *e = o; for (; e && e->kind == OP_RUN; e = e->next) { n += e->n; k++; if (!opt_on(OPT_SYNC_BATCH)) break; }
+                if (k > 1) { VkCommandBuffer *all = malloc((n + 1) * sizeof *all); if (all) { n = 0; for (u32 i = 0; i < k; i++) { QOp *x = q->head; memcpy(all + n, x->cb, x->n * sizeof *all); n += x->n; q->head = x->next; free(x); } if (!q->head) q->tail = &q->head; submit(dev, ln, all, n); free(all); opt_count(OPT_SYNC_BATCH, k - 1); more = true; continue; } }
+                submit(dev, ln, o->cb, o->n);
             }
-            if (o->kind == OP_WAIT) com_unhold(o->f);
+            if (o->kind == OP_BIND) bind_run(dev, ln, o->bind);
+            if (o->kind == OP_SIGNAL) {
+                o->f->sent = o->v; o->f->lane = q->lane; o->f->at = ln->sent; Done *d = calloc(1, sizeof *d);
+                if (d) { d->lane = q->lane; d->at = ln->sent; d->f = o->f; d->v = o->v; *dev->done_tail = d; dev->done_tail = &d->next; } // lượt giữ chuyển sang Done
+                for (int k = 0; k < dev->nlane && d; k++) if (ln->wait[k] > dev->lane[k].seen && (k != q->lane || ln->wait[k] < ln->sent)) { submit(dev, ln, NULL, 0); d->at = o->f->at = ln->sent; } // Wait rồi Signal mà không có việc ở giữa: tín hiệu vẫn phải sau làn kia
+            }
+            if (o->kind == OP_WAIT) { if (o->f->lane != q->lane && o->f->sent >= o->v) ln->wait[o->f->lane] = MAX(ln->wait[o->f->lane], o->f->at); com_unhold(o->f); }
             q->head = o->next; if (!q->head) q->tail = &q->head; free(o); more = true;
         }
     }
-    settle(dev); pthread_cond_signal(&dev->work); pthread_cond_broadcast(&dev->cv);
+    settle(dev); pthread_cond_broadcast(&dev->work); pthread_cond_broadcast(&dev->cv);
 }
-static void queue_push(Queue *q, QOp *o) { LOCK(q->o.dev->mu); *q->tail = o; q->tail = &o->next; pump(q->o.dev); UNLOCK(q->o.dev->mu); }
+static void queue_push(Queue *q, QOp *o) {
+    Device *dev = q->o.dev; LOCK(dev->mu); *q->tail = o; q->tail = &o->next; Lane *ln = &dev->lane[q->lane];
+    // GPU còn đang bận thì chưa vội nộp: đợi lần nộp kế, tín hiệu, Present, hoặc 1 ms
+    bool hold = o->kind == OP_RUN && opt_on(OPT_SYNC_BATCH) && dev->held < 32 && (ln->seen < ln->sent && (lane_seen(dev, ln), ln->seen < ln->sent));
+    if (hold) { if (!dev->held) pthread_cond_broadcast(&dev->work); dev->held += (int)MAX(o->n, 1u); } else pump(dev);
+    UNLOCK(dev->mu);
+}
 
 // ======== tài nguyên ========
 static void va_add(Res *r) {
@@ -326,7 +382,13 @@ static VkImageAspectFlags fmt_aspect(VkFormat f) {
     switch (f) { case VK_FORMAT_D16_UNORM: case VK_FORMAT_D32_SFLOAT: case VK_FORMAT_X8_D24_UNORM_PACK32: return VK_IMAGE_ASPECT_DEPTH_BIT;
     case VK_FORMAT_D24_UNORM_S8_UINT: case VK_FORMAT_D32_SFLOAT_S8_UINT: case VK_FORMAT_D16_UNORM_S8_UINT: return VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT; case VK_FORMAT_S8_UINT: return VK_IMAGE_ASPECT_STENCIL_BIT; default: return VK_IMAGE_ASPECT_COLOR_BIT; }
 }
-static VkImageCreateInfo img_info(const ResDesc *d, const DxFmt *f) {
+typedef struct { VkImageFormatListCreateInfo i; VkFormat f[12]; } FmtList;
+static void fmt_family(const DxFmt *f, FmtList *o) { // mọi định dạng mà view được phép nhìn ảnh này: cùng họ typeless. Có danh sách thì driver giữ được nén dù ảnh cho đổi định dạng
+    o->i = VKS(VkImageFormatListCreateInfo, IMAGE_FORMAT_LIST_CREATE_INFO), .pViewFormats = o->f }; u32 n = 0; o->f[n++] = f->vk;
+    for (u32 k = 1; k < 116; k++) { const DxFmt *x = dx_format(k); if (!x || !(x == f || (f->typeless && x->typeless == f->typeless) || dx_format(f->typeless) == x)) continue; const VkFormat v[3] = { x->vk, x->srgb, x->uint }; for (int j = 0; j < 3; j++) { bool have = !v[j]; for (u32 q = 0; q < n; q++) have |= o->f[q] == v[j]; if (!have) { if (n == COUNT(o->f)) { o->i.viewFormatCount = 0; return; } o->f[n++] = v[j]; } } }
+    o->i.viewFormatCount = n;
+}
+static VkImageCreateInfo img_info(const ResDesc *d, const DxFmt *f, FmtList *fl) {
     VkFormat vf = img_format(d, f); bool ds = fmt_aspect(vf) != VK_IMAGE_ASPECT_COLOR_BIT;
     VkImageCreateInfo i = VKS(VkImageCreateInfo, IMAGE_CREATE_INFO), .imageType = d->dim == 2 ? VK_IMAGE_TYPE_1D : d->dim == 3 ? VK_IMAGE_TYPE_2D : VK_IMAGE_TYPE_3D, .format = vf, .extent = { (u32)d->w, d->h, d->dim == 4 ? d->layers : 1 }, .mipLevels = d->mips, .arrayLayers = d->dim == 4 ? 1 : d->layers,
         .samples = (VkSampleCountFlagBits)d->samples, .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT };
@@ -338,6 +400,7 @@ static VkImageCreateInfo img_info(const ResDesc *d, const DxFmt *f) {
     if (d->dim == 3 && d->w == d->h && d->layers >= 6 && d->samples == 1) i.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
     if (d->dim == 4 && (d->flags & 1)) i.flags |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
     if (d->flags & 0x20) i.flags |= VK_IMAGE_CREATE_ALIAS_BIT;
+    if (fl && !ds && opt_on(OPT_GPU_PACKED)) { fmt_family(f, fl); if (fl->i.viewFormatCount) { i.pNext = &fl->i; } }
     return i;
 }
 static bool res_req(Device *dev, const ResDesc *d, VkMemoryRequirements *q) {
@@ -345,7 +408,7 @@ static bool res_req(Device *dev, const ResDesc *d, VkMemoryRequirements *q) {
     if (d->dim == 1) { VkBufferCreateInfo b = buf_info(v, d->w); VkDeviceBufferMemoryRequirements i = VKS(VkDeviceBufferMemoryRequirements, DEVICE_BUFFER_MEMORY_REQUIREMENTS), .pCreateInfo = &b }; dev->buf_req(v->h, &i, &r); }
     else {
         const DxFmt *f = dx_format(d->fmt); if (!f || !img_format(d, f)) return false;
-        VkImageCreateInfo m = img_info(d, f); VkDeviceImageMemoryRequirements i = VKS(VkDeviceImageMemoryRequirements, DEVICE_IMAGE_MEMORY_REQUIREMENTS), .pCreateInfo = &m, .planeAspect = VK_IMAGE_ASPECT_COLOR_BIT }; dev->img_req(v->h, &i, &r);
+        FmtList fl; VkImageCreateInfo m = img_info(d, f, &fl); VkDeviceImageMemoryRequirements i = VKS(VkDeviceImageMemoryRequirements, DEVICE_IMAGE_MEMORY_REQUIREMENTS), .pCreateInfo = &m, .planeAspect = VK_IMAGE_ASPECT_COLOR_BIT }; dev->img_req(v->h, &i, &r);
     }
     *q = r.memoryRequirements; return true;
 }
@@ -353,6 +416,7 @@ static u32 res_new(Device *dev, const ResDesc *desc, const HeapProps *hp, u32 hf
     VKD; ResDesc d = *desc; u32 e = res_check(&d); if (e) return e;
     if (d.layout == 2 || d.layout == 3) return E_NOTIMPL; // ô 64 KB (tiled resource)
     Res *r = com_new(sizeof *r, K_RES, dev); if (!r) return E_OUTOFMEMORY;
+    r->serial = atomic_fetch_add(&serials, 1);
     r->hp = heap ? heap->d.p : *hp; r->hflags = hflags; r->own = !heap; r->heap_off = heap_off; int kind = heap_kind(&r->hp);
     if (!d.align) d.align = d.samples > 1 ? 4 << 20 : 65536;
     r->d = d; VkMemoryRequirements2 q = VKS(VkMemoryRequirements2, MEMORY_REQUIREMENTS_2) };
@@ -362,7 +426,7 @@ static u32 res_new(Device *dev, const ResDesc *desc, const HeapProps *hp, u32 hf
     } else {
         r->f = dx_format(d.fmt); if (!r->f || !(r->fmt = img_format(&d, r->f))) { com_put(r); return E_INVALIDARG; }
         if (kind != MEM_GPU && r->hp.type != 4) { com_put(r); return E_INVALIDARG; } // heap UPLOAD, READBACK chỉ chứa buffer
-        r->aspect = fmt_aspect(r->fmt); VkImageCreateInfo i = img_info(&d, r->f); VkResult vr = v->vkCreateImage(v->h, &i, NULL, &r->img);
+        r->aspect = fmt_aspect(r->fmt); FmtList fl; VkImageCreateInfo i = img_info(&d, r->f, &fl); VkResult vr = v->vkCreateImage(v->h, &i, NULL, &r->img);
         if (vr) { warn("vkCreateImage định dạng %s trả %d", r->f->name, vr); com_put(r); return vr == VK_ERROR_FORMAT_NOT_SUPPORTED ? E_INVALIDARG : E_OUTOFMEMORY; }
         VkImageMemoryRequirementsInfo2 m = VKS(VkImageMemoryRequirementsInfo2, IMAGE_MEMORY_REQUIREMENTS_INFO_2), .image = r->img }; v->vkGetImageMemoryRequirements2(v->h, &m, &q); kind = MEM_GPU;
     }
@@ -389,6 +453,7 @@ static void res_kill(Res *r) {
     LOCK(dev->mu); for (Res **p = &dev->init; r->fresh && *p; p = &(*p)->init_next) if (*p == r) { *p = r->init_next; break; } UNLOCK(dev->mu);
     for (View *w = r->views, *n; w; w = n) { n = w->next; junk_add(dev, J_VIEW, (u64)w->iv, NULL); junk_add(dev, J_BVIEW, (u64)w->bv, NULL); free(w); }
     junk_add(dev, J_BUFFER, (u64)r->buf, NULL); junk_add(dev, J_IMAGE, (u64)r->img, NULL);
+    if (r->tiles) { free(r->tiles->map); free(r->tiles); }
     if (r->own && r->mem.mem) junk_add(dev, J_MEM, 0, &r->mem);
     if (r->heap) com_unhold(r->heap);
 }
@@ -398,6 +463,7 @@ static VkExtent3D mip_size(const Res *r, u32 mip) { return (VkExtent3D){ MAX((u3
 
 F(res_Map) {
     Res *r = P(Res, 0); void **out = P(void *, 3); if (U32(1) >= (r->buf ? 1 : res_subs(r))) return E_INVALIDARG;
+    if (r->img && !out && r->hp.type == 4 && r->hp.page >= 2) return D3D_OK; // ảnh xếp kiểu riêng của GPU: Map chỉ để dùng WriteToSubresource
     if (!r->map) { if (out) *out = NULL; return E_INVALIDARG; }
     if (!r->mem.coherent) { VkMappedMemoryRange m = VKS(VkMappedMemoryRange, MAPPED_MEMORY_RANGE), .memory = r->mem.mem, .offset = 0, .size = VK_WHOLE_SIZE }; r->o.dev->d->vkInvalidateMappedMemoryRanges(r->o.dev->d->h, 1, &m); }
     if (out) *out = r->map;
@@ -419,7 +485,7 @@ static View *view_get(Res *r, const VkImageViewCreateInfo *ci, VkImageUsageFlags
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; LOCK(mu);
     View *w = r->views; while (w && (w->usage != usage || memcmp(&w->ci, &key, sizeof key))) w = w->next;
     if (!w && (w = calloc(1, sizeof *w))) {
-        VkResult e; w->ci = key; w->usage = usage;
+        VkResult e; w->ci = key; w->usage = usage; w->serial = atomic_fetch_add(&serials, 1);
         if (ci) { VkImageViewUsageCreateInfo u = VKS(VkImageViewUsageCreateInfo, IMAGE_VIEW_USAGE_CREATE_INFO), .usage = usage }; VkImageViewCreateInfo i = *ci; i.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO; i.pNext = &u; i.image = r->img; e = v->vkCreateImageView(v->h, &i, NULL, &w->iv); }
         else { VkBufferViewCreateInfo b = *bi; b.sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO; b.buffer = r->buf; e = v->vkCreateBufferView(v->h, &b, NULL, &w->bv); }
         if (e) { warn("tạo view trả %d", e); free(w); w = NULL; } else { w->next = r->views; r->views = w; }
@@ -443,10 +509,10 @@ static Desc buffer_desc(Device *dev, Res *r, bool uav, u32 fmt, u64 first, u32 n
     if (d.kind == D_TEXEL) {
         u64 most = (u64)v->props.limits.maxTexelBufferElements * one; VkBufferViewCreateInfo b = { .format = f ? f->vk : VK_FORMAT_R32_UINT, .offset = d.off, .range = MIN(d.size, most) };
         if (d.off % v->props.limits.minTexelBufferOffsetAlignment) warn("typed buffer lệch %llu byte: driver không nhận", (unsigned long long)d.off);
-        View *w = view_get(r, NULL, 0, &b); d.h = w ? (u64)w->bv : 0;
+        View *w = view_get(r, NULL, 0, &b); d.h = w ? (u64)w->bv : 0; d.serial = w ? w->serial : 0;
     } else {
         if (d.off % v->props.limits.minStorageBufferOffsetAlignment) warn("buffer bắt đầu ở byte %llu, driver chỉ nhận bội của %u", (unsigned long long)d.off, (u32)v->props.limits.minStorageBufferOffsetAlignment);
-        d.h = (u64)r->buf; d.size = MIN(d.size, v->props.limits.maxStorageBufferRange);
+        d.h = (u64)r->buf; d.serial = r->serial; d.size = MIN(d.size, v->props.limits.maxStorageBufferRange);
     }
     return d;
 }
@@ -473,7 +539,7 @@ static Desc srv_desc(Device *dev, Res *r, const SrvDesc *in) {
     if (s.dim >= 9 && (q->layerCount % 6 || !q->layerCount)) return d;
     if (r->aspect != VK_IMAGE_ASPECT_COLOR_BIT) { bool st = stencil_view(s.fmt) && (r->aspect & VK_IMAGE_ASPECT_STENCIL_BIT); q->aspectMask = st ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT; i.format = r->fmt; i.components = mapping(s.map, NULL, st); }
     else { q->aspectMask = VK_IMAGE_ASPECT_COLOR_BIT; i.components = mapping(s.map, f, false); }
-    View *w = view_get(r, &i, VK_IMAGE_USAGE_SAMPLED_BIT, NULL); d.h = w ? (u64)w->iv : 0; return d;
+    View *w = view_get(r, &i, VK_IMAGE_USAGE_SAMPLED_BIT, NULL); d.h = w ? (u64)w->iv : 0; d.serial = w ? w->serial : 0; return d;
 }
 static Desc uav_desc(Device *dev, Res *r, Res *counter, const UavDesc *in) {
     UavDesc s = { 0 };
@@ -481,7 +547,7 @@ static Desc uav_desc(Device *dev, Res *r, Res *counter, const UavDesc *in) {
     if (s.dim == 1) {
         if (r && !r->buf) r = NULL;
         Desc d = buffer_desc(dev, r, true, s.fmt, s.x.buf.first, s.x.buf.n, s.x.buf.stride, s.x.buf.flags);
-        if (counter && counter->buf && s.x.buf.counter < counter->d.w && counter->d.w - s.x.buf.counter >= 4) { d.counter = (u64)counter->buf; d.counter_off = s.x.buf.counter; }
+        if (counter && counter->buf && s.x.buf.counter < counter->d.w && counter->d.w - s.x.buf.counter >= 4) { d.counter = (u64)counter->buf; d.counter_at = (u32)(s.x.buf.counter / 4); d.serial = d.serial * 0x9E3779B1u ^ counter->serial; }
         return d;
     }
     Desc d = { .kind = D_IMAGE, .type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .res = r }; if (!r || !r->img || r->aspect != VK_IMAGE_ASPECT_COLOR_BIT) return d;
@@ -496,7 +562,7 @@ static Desc uav_desc(Device *dev, Res *r, Res *counter, const UavDesc *in) {
     }
     q->layerCount = clamp_n(q->baseArrayLayer, q->layerCount, L); if (q->baseMipLevel >= r->d.mips || !q->layerCount) return d;
     d.mip = (u16)q->baseMipLevel; d.layer = (u16)q->baseArrayLayer; d.layers = (u16)q->layerCount; d.fmt = s.fmt ? s.fmt : r->d.fmt;
-    View *w = view_get(r, &i, VK_IMAGE_USAGE_STORAGE_BIT, NULL); d.h = w ? (u64)w->iv : 0; return d;
+    View *w = view_get(r, &i, VK_IMAGE_USAGE_STORAGE_BIT, NULL); d.h = w ? (u64)w->iv : 0; d.serial = w ? w->serial : 0; return d;
 }
 static Desc target_desc(Res *r, u32 fmt, u32 dim, const u32 *u, bool ds, u32 flags) { // RTV, DSV. dim theo số của RTV
     Desc d = { .kind = ds ? D_DSV : D_RTV, .res = r, .ro = (u8)flags }; if (!r || !r->img) return d;
@@ -543,20 +609,25 @@ static void batch_put(Batch *b, u32 at, const Desc *d) {
     if (d->kind == D_BUF) b->u[k].b = (VkDescriptorBufferInfo){ (VkBuffer)d->h, d->h ? d->off : 0, d->h ? d->size : VK_WHOLE_SIZE }; else if (d->kind == D_TEXEL) b->u[k].t = (VkBufferView)d->h;
     else b->u[k].i = (VkDescriptorImageInfo){ d->kind == D_SAMPLER ? (VkSampler)d->h : VK_NULL_HANDLE, d->kind == D_SAMPLER ? VK_NULL_HANDLE : (VkImageView)d->h, VK_IMAGE_LAYOUT_GENERAL };
     if (dev->set_counter >= 0 && d->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && d->counter) {
-        k = b->n++; b->w[k] = b->w[k - 1]; b->w[k].dstSet = b->h->set[dev->set_counter]; b->w[k].pBufferInfo = &b->u[k].b; b->u[k].b = (VkDescriptorBufferInfo){ (VkBuffer)d->counter, d->counter_off, 4 };
+        k = b->n++; b->w[k] = b->w[k - 1]; b->w[k].dstSet = b->h->set[dev->set_counter]; b->w[k].pBufferInfo = &b->u[k].b; b->u[k].b = (VkDescriptorBufferInfo){ (VkBuffer)d->counter, d->counter_at * 4ull, 4 };
     }
 }
 static pthread_rwlock_t dheap_mu = PTHREAD_RWLOCK_INITIALIZER; static DHeap *visible[256]; static int visible_n; // heap shader thấy được: tra từ CPU handle ra heap
 static DHeap *heap_of(const Desc *d) { DHeap *h = NULL; pthread_rwlock_rdlock(&dheap_mu); for (int i = 0; i < visible_n && !h; i++) if (d >= visible[i]->at && d < visible[i]->at + visible[i]->d.n) h = visible[i]; pthread_rwlock_unlock(&dheap_mu); return h; }
-static void desc_put(u64 handle, const Desc *d) { Desc *at = (Desc *)handle; if (!at || (handle & 63)) return; *at = *d; DHeap *h = d->kind < D_RTV ? heap_of(at) : NULL; if (h) { Batch b; b.n = 0; b.h = h; batch_put(&b, (u32)(at - h->at), d); batch_flush(&b); } }
-static void desc_copy(Desc *to, const Desc *from, u32 n) {
+static _Thread_local u32 desc_same; // số ô trùng, dồn lại rồi mới báo
+static void desc_dup(u32 n) { desc_same += n; if (desc_same >= 256) { opt_count(OPT_GPU_DEDUP, desc_same); desc_same = 0; } }
+static void desc_put(u64 handle, const Desc *d) { Desc *at = (Desc *)handle; if (!at || (handle & 63)) return; if (d->serial && !memcmp(at, d, sizeof *d) && opt_on(OPT_GPU_DEDUP)) { desc_dup(1); return; } *at = *d; DHeap *h = d->kind < D_RTV ? heap_of(at) : NULL; if (h) { Batch b; b.n = 0; b.h = h; batch_put(&b, (u32)(at - h->at), d); batch_flush(&b); } }
+static void desc_copy_in(Batch *b, Desc *to, const Desc *from, u32 n) { // b giữ các lần ghi lại để nộp một lần cho cả chuỗi dải
     if (!to || !from || ((u64)to & 63) || ((u64)from & 63)) return;
-    memmove(to, from, (size_t)n * sizeof *to); DHeap *h = heap_of(to); if (!h) return;
-    Batch b; b.n = 0; b.h = h; u32 at = (u32)(to - h->at); n = MIN(n, h->d.n - at); for (u32 i = 0; i < n; i++) batch_put(&b, at + i, to + i); batch_flush(&b);
+    bool same = opt_on(OPT_GPU_DEDUP); DHeap *h = b->h && to >= b->h->at && to < b->h->at + b->h->d.n ? b->h : heap_of(to); if (!h) { memmove(to, from, (size_t)n * sizeof *to); return; }
+    if (h != b->h) { if (b->h) batch_flush(b); b->h = h; b->n = 0; }
+    u32 at = (u32)(to - h->at), dup = 0; n = MIN(n, h->d.n - at); if (from < to && from + n > to) { memmove(to, from, (size_t)n * sizeof *to); for (u32 i = 0; i < n; i++) batch_put(b, at + i, to + i); return; }
+    for (u32 i = 0; i < n; i++) { if (same && from[i].serial && !memcmp(&to[i], &from[i], sizeof *to)) { dup++; continue; } to[i] = from[i]; batch_put(b, at + i, to + i); } if (dup) desc_dup(dup);
 }
+static void desc_copy(Desc *to, const Desc *from, u32 n) { Batch b; b.n = 0; b.h = NULL; desc_copy_in(&b, to, from, n); if (b.h) batch_flush(&b); }
 F(dev_CreateConstantBufferView) {
     Device *dev = P(Device, 0); VKD; const struct { u64 at; u32 size; } *d = P(void, 1); Desc o = { .kind = D_BUF, .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER }; u64 off; Res *r = d ? va_find(dev, d->at, &off) : NULL;
-    if (r) { o.res = r; o.h = (u64)r->buf; o.off = off; o.size = MIN(MIN(d->size ? d->size : 65536, r->size - off), v->props.limits.maxUniformBufferRange); } desc_put(arg(c, 2), &o); return 0;
+    if (r) { o.res = r; o.h = (u64)r->buf; o.serial = r->serial; o.off = off; o.size = MIN(MIN(d->size ? d->size : 65536, r->size - off), v->props.limits.maxUniformBufferRange); } desc_put(arg(c, 2), &o); return 0;
 }
 F(dev_CreateShaderResourceView) { Desc d = srv_desc(P(Device, 0), as(P(void, 1), K_RES), P(SrvDesc, 2)); desc_put(arg(c, 3), &d); return 0; }
 F(dev_CreateUnorderedAccessView) { Desc d = uav_desc(P(Device, 0), as(P(void, 1), K_RES), as(P(void, 2), K_RES), P(UavDesc, 3)); desc_put(arg(c, 4), &d); return 0; }
@@ -566,11 +637,13 @@ F(dev_CreateSampler) { if (!P(void, 1)) return 0; Desc d = { .kind = D_SAMPLER, 
 F(dev_CopyDescriptorsSimple) { desc_copy(P(Desc, 2), P(Desc, 3), U32(1)); return 0; }
 F(dev_CopyDescriptors) {
     u32 dn = U32(1), sn = U32(4), di = 0, si = 0, dat = 0, sat = 0; u64 *ds = P(u64, 2), *ss = P(u64, 5); u32 *dc = P(u32, 3), *sc = P(u32, 6); if (!ds || !ss) return 0;
+    Batch bt; bt.n = 0; bt.h = NULL;
     while (di < dn && si < sn) {
         u32 a = (dc ? dc[di] : 1) - dat, b = (sc ? sc[si] : 1) - sat, n = MIN(a, b);
-        if (n) desc_copy((Desc *)ds[di] + dat, (Desc *)ss[si] + sat, n);
+        if (n) desc_copy_in(&bt, (Desc *)ds[di] + dat, (Desc *)ss[si] + sat, n);
         dat += n; sat += n; if (n == a) { di++; dat = 0; } if (n == b) { si++; sat = 0; }
     }
+    if (bt.h) batch_flush(&bt);
     return 0;
 }
 F(dev_CreateDescriptorHeap) {
@@ -691,30 +764,54 @@ F(vdeser_at) { Deser *d = P(Deser, 0); u64 *o = P(u64, 2); if (!o) return E_INVA
 F(vdeser_raw) { Deser *d = P(Deser, 0); return (u64)(d->ver == 1 ? d->d10 : d->d11); }
 
 // ======== root signature: chỗ đặt tài nguyên ========
-static u32 root_new(Device *dev, const void *blob, size_t n, Root **out) {
-    VKD; RootDesc d; if (!rs_parse(blob, n, &d)) return E_INVALIDARG;
-    Root *r = com_new(sizeof *r, K_ROOT, dev); if (!r) { rs_free(&d); return E_OUTOFMEMORY; } r->d = d;
+enum { RING_CHUNK = 65536, RING_CHUNKS = 512 };
+static u32 res_new(Device *dev, const ResDesc *desc, const HeapProps *hp, u32 hflags, struct MemHeap *heap, u64 heap_off, Res **out);
+static Res *buf_make(Device *dev, u64 n, u32 type) { ResDesc d = { .dim = 1, .w = MAX(n, 16ull), .h = 1, .layers = 1, .mips = 1, .samples = 1, .layout = 1, .flags = 4 }; HeapProps hp = { .type = type, .create = 1, .visible = 1 }; Res *r = NULL; return res_new(dev, &d, &hp, 0x1000, NULL, 0, &r) ? NULL : r; }
+static bool ring_open(Device *dev) { static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; LOCK(mu); if (!dev->ring) { dev->ring = buf_make(dev, RING_CHUNK * RING_CHUNKS, 2); if (dev->ring && !dev->ring->map) { com_put(dev->ring); dev->ring = NULL; } } UNLOCK(mu); return dev->ring != NULL; }
+static u32 root_layout(Root *r) { // chia chỗ cho tham số root rồi tạo pipeline layout. Gọi lại được khi chưa có pipeline nào dùng
+    Device *dev = r->o.dev; VKD; RootDesc d = r->d; const char *few = getenv("VIGIL_D3D12_PUSH"); u32 most = MIN(v->props.limits.maxPushConstantsSize, few ? (u32)atoi(few) : 256u); // biến này chỉ để thử đường tràn
+    u32 fixed = 0, room, al = (u32)MAX(v->props.limits.minUniformBufferOffsetAlignment, 16ull); r->nspill = r->block = 0;
+    for (u32 i = 0; i < d.np; i++) { fixed += d.p[i].type >= 2 ? 8 : d.p[i].type ? d.p[i].n * 4 : 4; d.p[i].spill = 0; }
+    if (fixed > 256) return E_INVALIDARG; // quá 64 DWORD
+    room = fixed;
+    for (;;) { // hằng số nào to nhất, hoặc bị command signature đổi, thì chuyển sang uniform buffer
+        int pick = -1; for (u32 i = 0; i < d.np; i++) if (d.p[i].type == 1 && !d.p[i].spill && d.p[i].n) { if (i < 32 && r->want >> i & 1) { pick = (int)i; break; } if (room > most && (pick < 0 || d.p[i].n > d.p[pick].n)) pick = (int)i; }
+        if (pick < 0) break;
+        d.p[pick].spill = ++r->nspill; d.p[pick].at = r->block; r->block += (u32)align_up(d.p[pick].n * 4, al); room -= d.p[pick].n * 4;
+    }
+    if (room > most || r->block > 4096 || r->nspill > v->props.limits.maxDescriptorSetUniformBuffersDynamic) { warn("root signature dài %u byte, driver chỉ có %u byte push constant", fixed, most); return E_NOTIMPL; }
+    if (r->nspill && !ring_open(dev)) return E_OUTOFMEMORY;
     u32 at = 0; for (u32 i = 0; i < d.np; i++) if (d.p[i].type >= 2) { d.p[i].push = at; at += 8; } // địa chỉ 8 byte đứng trước để khỏi lệch
-    for (u32 i = 0; i < d.np; i++) if (d.p[i].type < 2) { d.p[i].push = at; if (d.p[i].type == 1 && d.p[i].n > 64) { com_put(r); return E_INVALIDARG; } at += d.p[i].type ? d.p[i].n * 4 : 4; }
-    r->push_size = at; if (at > 256) { com_put(r); return E_INVALIDARG; } // quá 64 DWORD
-    if (at > v->props.limits.maxPushConstantsSize) { warn("root signature dài %u byte, driver chỉ có %u byte push constant", at, v->props.limits.maxPushConstantsSize); com_put(r); return E_NOTIMPL; }
-    for (u32 i = 0; i < d.np; i++) { u32 next = 0; for (u32 k = 0; k < d.p[i].nr; k++) { RsRange *g = &d.r[d.p[i].r0 + k]; if (g->type > 3) { com_put(r); return E_INVALIDARG; } if (g->off == ~0u) g->off = next; next = g->off + g->n; } } // nối tiếp dải trước
-    VkDescriptorSetLayoutBinding *b = calloc(d.ns + 1, sizeof *b); VkSampler *sm = calloc(d.ns + 1, sizeof *sm); if (!b || !sm) { free(b); free(sm); com_put(r); return E_OUTOFMEMORY; }
+    for (u32 i = 0; i < d.np; i++) if (d.p[i].type < 2 && !d.p[i].spill) { d.p[i].push = at; at += d.p[i].type ? d.p[i].n * 4 : 4; }
+    r->push_size = at; u32 z[2] = { r->want, most }; r->key = hash_of(z, 8, hash_of(d.s, d.ns * sizeof *d.s, hash_of(d.r, d.nr * sizeof *d.r, hash_of(d.p, d.np * sizeof *d.p, (Key){ d.np, d.nr }))));
+    if (r->layout) v->vkDestroyPipelineLayout(v->h, r->layout, NULL);
+    if (r->statics) v->vkDestroyDescriptorSetLayout(v->h, r->statics, NULL);
+    if (r->pool) v->vkDestroyDescriptorPool(v->h, r->pool, NULL);
+    r->layout = VK_NULL_HANDLE; r->statics = VK_NULL_HANDLE; r->pool = VK_NULL_HANDLE; r->set = VK_NULL_HANDLE;
+    u32 nb = d.ns + r->nspill; VkDescriptorSetLayoutBinding *b = calloc(nb + 1, sizeof *b); VkSampler *sm = calloc(d.ns + 1, sizeof *sm); if (!b || !sm) { free(b); free(sm); return E_OUTOFMEMORY; }
     bool bad = false;
     for (u32 i = 0; i < d.ns; i++) {
         const u32 *s = d.s[i]; SampDesc q; memcpy(&q, s, 28); static const float bc[3][4] = { { 0, 0, 0, 0 }, { 0, 0, 0, 1 }, { 1, 1, 1, 1 } }; memcpy(q.border, bc[MIN(s[7], 2u)], 16); memcpy(&q.minlod, s + 8, 8);
         sm[i] = sampler_get(dev, &q); bad |= !sm[i]; b[i] = (VkDescriptorSetLayoutBinding){ i, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_ALL, &sm[i] };
     }
-    VkDescriptorSetLayoutCreateInfo li = VKS(VkDescriptorSetLayoutCreateInfo, DESCRIPTOR_SET_LAYOUT_CREATE_INFO), .bindingCount = d.ns, .pBindings = b }; if (!bad) bad = v->vkCreateDescriptorSetLayout(v->h, &li, NULL, &r->statics); free(b); free(sm);
+    for (u32 i = 0; i < r->nspill; i++) b[d.ns + i] = (VkDescriptorSetLayoutBinding){ d.ns + i, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_ALL, NULL };
+    VkDescriptorSetLayoutCreateInfo li = VKS(VkDescriptorSetLayoutCreateInfo, DESCRIPTOR_SET_LAYOUT_CREATE_INFO), .bindingCount = nb, .pBindings = b }; if (!bad) bad = v->vkCreateDescriptorSetLayout(v->h, &li, NULL, &r->statics); free(b); free(sm);
     VkDescriptorSetLayout l[SETS_MAX]; memcpy(l, dev->layout, sizeof l); l[dev->set_static] = r->statics;
     VkPushConstantRange pr = { VK_SHADER_STAGE_ALL, 0, at }; VkPipelineLayoutCreateInfo pi = VKS(VkPipelineLayoutCreateInfo, PIPELINE_LAYOUT_CREATE_INFO), .setLayoutCount = (u32)dev->nsets, .pSetLayouts = l, .pushConstantRangeCount = at > 0, .pPushConstantRanges = &pr };
     if (!bad) bad = v->vkCreatePipelineLayout(v->h, &pi, NULL, &r->layout);
-    if (!bad && d.ns) {
-        VkDescriptorPoolSize s = { VK_DESCRIPTOR_TYPE_SAMPLER, d.ns }; VkDescriptorPoolCreateInfo q = VKS(VkDescriptorPoolCreateInfo, DESCRIPTOR_POOL_CREATE_INFO), .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &s }; bad = v->vkCreateDescriptorPool(v->h, &q, NULL, &r->pool);
+    if (!bad && nb) {
+        VkDescriptorPoolSize s[2] = { { VK_DESCRIPTOR_TYPE_SAMPLER, MAX(d.ns, 1u) }, { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, MAX(r->nspill, 1u) } }; VkDescriptorPoolCreateInfo q = VKS(VkDescriptorPoolCreateInfo, DESCRIPTOR_POOL_CREATE_INFO), .maxSets = 1, .poolSizeCount = 2, .pPoolSizes = s }; bad = v->vkCreateDescriptorPool(v->h, &q, NULL, &r->pool);
         VkDescriptorSetAllocateInfo a = VKS(VkDescriptorSetAllocateInfo, DESCRIPTOR_SET_ALLOCATE_INFO), .descriptorPool = r->pool, .descriptorSetCount = 1, .pSetLayouts = &r->statics }; if (!bad) bad = v->vkAllocateDescriptorSets(v->h, &a, &r->set);
+        for (u32 i = 0; i < d.np && !bad; i++) if (d.p[i].spill) { VkDescriptorBufferInfo bi = { dev->ring->buf, 0, align_up(d.p[i].n * 4, 16) }; VkWriteDescriptorSet w = VKS(VkWriteDescriptorSet, WRITE_DESCRIPTOR_SET), .dstSet = r->set, .dstBinding = d.ns + d.p[i].spill - 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, .pBufferInfo = &bi }; v->vkUpdateDescriptorSets(v->h, 1, &w, 0, NULL); }
     }
-    if (bad) { com_put(r); return E_OUTOFMEMORY; }
-    *out = r; return D3D_OK;
+    return bad ? E_OUTOFMEMORY : 0;
+}
+static u32 root_new(Device *dev, const void *blob, size_t n, Root **out) {
+    RootDesc d; if (!rs_parse(blob, n, &d)) return E_INVALIDARG;
+    Root *r = com_new(sizeof *r, K_ROOT, dev); if (!r) { rs_free(&d); return E_OUTOFMEMORY; } r->d = d;
+    for (u32 i = 0; i < d.np; i++) if (d.p[i].type == 1 && d.p[i].n > 64) { com_put(r); return E_INVALIDARG; }
+    for (u32 i = 0; i < d.np; i++) { u32 next = 0; for (u32 k = 0; k < d.p[i].nr; k++) { RsRange *g = &d.r[d.p[i].r0 + k]; if (g->type > 3) { com_put(r); return E_INVALIDARG; } if (g->off == ~0u) g->off = next; next = g->off + g->n; } } // nối tiếp dải trước
+    u32 e = root_layout(r); if (e) { com_put(r); return e; } *out = r; return D3D_OK;
 }
 F(dev_CreateRootSignature) { Root *r = NULL; u32 e = root_new(P(Device, 0), P(void, 2), arg(c, 3), &r); if (e) { if (P(void *, 5)) *P(void *, 5) = NULL; return e; } return com_give(r, P(Guid, 4), P(void *, 5)); }
 typedef struct { const Root *root; int stage; } Where;
@@ -736,6 +833,7 @@ static bool locate(void *who, int stage, const ShRes *r, ShLoc *o) {
     for (u32 i = 0; i < root->d.np; i++) {
         const RsParam *p = &root->d.p[i]; if (p->vis && p->vis != vis && stage != SH_CS) continue;
         if (p->type == param_of[r->cls] && p->a == r->reg && p->b == r->space) { if (r->counter && r->dim == DIM_NONE) return false; *o = (ShLoc){ .how = LOC_ADDR, .offset = p->push }; return true; }
+        if (p->type == 1 && r->cls == RES_CBV && p->a == r->reg && p->b == r->space && p->spill) { *o = (ShLoc){ .how = LOC_SET, .set = (u32)dev->set_static, .binding = root->d.ns + p->spill - 1 }; return true; }
         if (p->type == 1 && r->cls == RES_CBV && p->a == r->reg && p->b == r->space) { *o = (ShLoc){ .how = LOC_PUSH, .offset = p->push }; return true; }
         if (p->type) continue;
         for (u32 k = 0; k < p->nr; k++) {
@@ -749,18 +847,34 @@ static bool locate(void *who, int stage, const ShRes *r, ShLoc *o) {
 }
 
 // ======== pipeline ========
-static VkShaderModule shader_make(Device *dev, const Code *code, const Root *root, const SoDesc *so, bool dual, int want, Shader *s, bool *ok) {
-    VKD; memset(s, 0, sizeof *s); if (!code->p || !code->n) return VK_NULL_HANDLE;
-    Where w = { root, want }; ShOpts o = { .who = &w, .locate = locate, .push_size = root->push_size, .demote = v->f13.shaderDemoteToHelperInvocation, .point_size = true, .float_controls = v->props12.shaderSignedZeroInfNanPreserveFloat32, .spec = { dual, !v->f.shaderStorageImageReadWithoutFormat } };
+// Kho SPIR-V trên đĩa nằm ở d3d_vk.c, dùng chung với Direct3D 9 và 11
+extern bool spv_cache_get(const void *blob, size_t n, u64 salt, Shader *out) __attribute__((weak)); extern void spv_cache_put(const void *blob, size_t n, u64 salt, const Shader *in) __attribute__((weak)); extern u64 spv_opts_key(const ShOpts *o) __attribute__((weak));
+static struct { pthread_mutex_t mu; Mod *tab[1024]; } mods = { .mu = PTHREAD_MUTEX_INITIALIZER };
+static void mod_free(Dev *v, Mod *m) { if (!m) return; if (m->m) v->vkDestroyShaderModule(v->h, m->m, NULL); shader_free(&m->s); free(m); }
+static Mod *shader_make(Device *dev, const Code *code, const Root *root, const SoDesc *so, bool dual, int want, Key *mix) { // NULL: hỏng. GPU_DEDUP bật thì trả bản dùng chung, đừng hủy
+    VKD; Where w = { root, want }; ShOpts o = { .who = &w, .locate = locate, .push_size = root->push_size, .demote = v->f13.shaderDemoteToHelperInvocation, .point_size = true, .float_controls = v->props12.shaderSignedZeroInfNanPreserveFloat32, .spec = { dual, !v->f.shaderStorageImageReadWithoutFormat } };
     if (so && so->n && so->decl && v->xfb) { o.xfb = true; o.so_decl = so->decl; o.so_count = MIN(so->n, 512u); for (u32 k = 0; k < 4 && k < so->ns && so->stride; k++) o.so_stride[k] = so->stride[k]; o.so_raster = (int)so->raster; }
-    VkShaderModule m = VK_NULL_HANDLE; *ok = false;
-    if (!shader_dxbc(code->p, code->n, &o, s)) { warn("dịch shader hỏng: %s", s->err[0] ? s->err : "không rõ"); shader_free(s); memset(s, 0, sizeof *s); return m; }
-    if (s->stage != want) { warn("shader đặt sai tầng"); shader_free(s); memset(s, 0, sizeof *s); return m; }
+    u32 flags[8] = { dual, (u32)want, dev->mut, opt_on(OPT_GPU_SPV), o.demote, o.push_size }; Key k = hash_of(flags, sizeof flags, hash_of(code->p, code->n, root->key));
+    if (o.xfb) { const struct { u32 stream; u32 pad; const char *name; u32 index; u8 b[4]; } *e = so->decl; for (u32 i = 0; i < o.so_count; i++) { if (e[i].name) k = hash_of(e[i].name, strlen(e[i].name), k); u32 x[2] = { e[i].stream, e[i].index }; k = hash_of(e[i].b, 3, hash_of(x, 8, k)); } k = hash_of(o.so_stride, 16, hash_of(&o.so_raster, 4, k)); }
+    *mix = hash_of(&k, sizeof k, *mix); bool share = opt_on(OPT_GPU_DEDUP);
+    LOCK(mods.mu); Mod *m = share ? mods.tab[k.a & 1023] : NULL; while (m && !key_eq(m->key, k)) m = m->next;
+    if (m) { UNLOCK(mods.mu); opt_count(OPT_GPU_DEDUP, 1); return m; }
+    m = calloc(1, sizeof *m); UNLOCK(mods.mu); if (!m) return NULL;
+    u64 salt = opt_on(OPT_GPU_PCACHE) && spv_opts_key && spv_cache_get && spv_cache_put ? spv_opts_key(&o) : 0; if (salt) { u64 x[4] = { salt, root->key.a, root->key.b, (u64)want | (u64)dev->mut << 8 | (u64)opt_on(OPT_GPU_SPV) << 9 }; salt = hash_of(x, sizeof x, (Key){ 5, 6 }).a | 1; }
+    bool hit = salt && spv_cache_get(code->p, code->n, salt, &m->s);
+    m->key = k; Shader *s = &m->s;
+    if (!hit && !shader_dxbc(code->p, code->n, &o, s)) { warn("dịch shader hỏng: %s", s->err[0] ? s->err : "không rõ"); mod_free(v, m); return NULL; }
+    if (s->stage != want) { warn("shader đặt sai tầng"); mod_free(v, m); return NULL; }
+    for (int i = 0; i < s->res_n; i++) m->uav |= s->res[i].cls == RES_UAV;
+    if (salt && !hit) spv_cache_put(code->p, code->n, salt, s);
     const char *dump = getenv("VIGIL_SPV"); if (dump) { static _Atomic int n; char f[600]; snprintf(f, sizeof f, "%s/d12_%03d_%d.spv", dump, atomic_fetch_add(&n, 1), want); FILE *h = fopen(f, "wb"); if (h) { fwrite(s->code, 4, s->words, h); fclose(h); } }
-    VkShaderModuleCreateInfo i = VKS(VkShaderModuleCreateInfo, SHADER_MODULE_CREATE_INFO), .codeSize = s->words * 4, .pCode = s->code }; *ok = !v->vkCreateShaderModule(v->h, &i, NULL, &m); return m;
+    VkShaderModuleCreateInfo i = VKS(VkShaderModuleCreateInfo, SHADER_MODULE_CREATE_INFO), .codeSize = s->words * 4, .pCode = s->code }; if (v->vkCreateShaderModule(v->h, &i, NULL, &m->m)) { mod_free(v, m); return NULL; }
+    LOCK(mods.mu);
+    if (share) { Mod *t = mods.tab[k.a & 1023]; while (t && !key_eq(t->key, k)) t = t->next; if (t) { UNLOCK(mods.mu); mod_free(v, m); return t; } free(s->code); s->code = NULL; free(s->res); s->res = NULL; s->res_n = 0; m->next = mods.tab[k.a & 1023]; mods.tab[k.a & 1023] = m; }
+    UNLOCK(mods.mu); return m;
 }
 static Root *root_for(Device *dev, void *given, const Code *code) { // PSO không kèm root signature thì lấy trong shader. Trả một lượt giữ
-    Root *r = as(given, K_ROOT); if (r) { com_ref(r); return r; } r = NULL; if (code->p) root_new(dev, code->p, code->n, &r); return r;
+    Root *r = as(given, K_ROOT); if (r) { atomic_store(&r->used, 1); com_ref(r); return r; } r = NULL; if (code->p) root_new(dev, code->p, code->n, &r); return r;
 }
 static const u8 v_blend[32] = { [1] = VK_BLEND_FACTOR_ZERO, [2] = VK_BLEND_FACTOR_ONE, [3] = VK_BLEND_FACTOR_SRC_COLOR, [4] = VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR, [5] = VK_BLEND_FACTOR_SRC_ALPHA, [6] = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, [7] = VK_BLEND_FACTOR_DST_ALPHA, [8] = VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA, [9] = VK_BLEND_FACTOR_DST_COLOR, [10] = VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR,
     [11] = VK_BLEND_FACTOR_SRC_ALPHA_SATURATE, [14] = VK_BLEND_FACTOR_CONSTANT_COLOR, [15] = VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR, [16] = VK_BLEND_FACTOR_SRC1_COLOR, [17] = VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR, [18] = VK_BLEND_FACTOR_SRC1_ALPHA, [19] = VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA, [20] = VK_BLEND_FACTOR_CONSTANT_ALPHA, [21] = VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA };
@@ -769,65 +883,113 @@ static const u8 v_logic[16] = { VK_LOGIC_OP_CLEAR, VK_LOGIC_OP_SET, VK_LOGIC_OP_
 static VkCompareOp cmp_of(u32 f) { return f ? (VkCompareOp)((f - 1) & 7) : VK_COMPARE_OP_ALWAYS; }
 static VkStencilOpState stencil_of(const StencilSide *s, u8 rm, u8 wm) { return (VkStencilOpState){ (VkStencilOp)((s->fail - 1) & 7), (VkStencilOp)((s->pass - 1) & 7), (VkStencilOp)((s->zfail - 1) & 7), cmp_of(s->func), rm, wm, 0 }; }
 typedef struct { GfxDesc g; Code cs, as, ms; u32 bounds; bool compute; } PsoDesc;
+// Mọi thứ vkCreate*Pipelines cần, gom vào một khối trên heap để dựng được ở luồng nền sau khi hàm tạo đã trả về
+typedef struct Build {
+    struct Build *next; Device *dev; Pso *pso; Pipe *pp; bool own; Mod *mod[8]; int nmod;
+    VkPipelineShaderStageCreateInfo si[5]; VkVertexInputAttributeDescription at[32]; VkVertexInputBindingDescription bd[32]; VkVertexInputBindingDivisorDescriptionEXT dv[32]; VkPipelineVertexInputDivisorStateCreateInfoEXT di; VkPipelineVertexInputStateCreateInfo vi;
+    VkPipelineInputAssemblyStateCreateInfo ia; VkPipelineTessellationStateCreateInfo ts; VkPipelineTessellationDomainOriginStateCreateInfo origin; VkPipelineViewportStateCreateInfo vp; VkPipelineRasterizationDepthClipStateCreateInfoEXT dc; VkPipelineRasterizationStateCreateInfo rs;
+    VkSampleMask mask[1]; VkPipelineMultisampleStateCreateInfo ms; VkPipelineDepthStencilStateCreateInfo ds; VkPipelineColorBlendAttachmentState ba[8]; VkFormat cf[8]; VkPipelineColorBlendStateCreateInfo cb; VkPipelineDynamicStateCreateInfo dn; VkPipelineRenderingCreateInfo ri;
+    VkGraphicsPipelineCreateInfo gi; VkComputePipelineCreateInfo ci;
+} Build;
+static struct { pthread_mutex_t mu; pthread_cond_t work, done; Build *head, **tail; int threads; Pipe *tab[4096]; } pipes = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER, NULL, NULL, 0, { NULL } };
+static void pipe_build(Build *b) { // không giữ khóa nào
+    Device *dev = b->dev; VKD; VkResult q = b->pso->compute ? v->vkCreateComputePipelines(v->h, v->cache, 1, &b->ci, NULL, &b->pp->h) : v->vkCreateGraphicsPipelines(v->h, v->cache, 1, &b->gi, NULL, &b->pp->h); if (q) { warn("driver dựng pipeline trả %d", q); b->pp->h = VK_NULL_HANDLE; }
+    if (b->own) for (int k = 0; k < b->nmod; k++) mod_free(v, b->mod[k]);
+    LOCK(pipes.mu); atomic_store(&b->pp->state, q ? P_BAD : P_READY); b->pp->job = NULL; pthread_cond_broadcast(&pipes.done); UNLOCK(pipes.mu); com_unhold(b->pso); free(b);
+}
+static void *pipe_main(void *p UNUSED) {
+    sigset_t all; sigfillset(&all); pthread_sigmask(SIG_BLOCK, &all, NULL); if (nice(5) == -1) { } // nhường luồng của chương trình
+    for (;;) { LOCK(pipes.mu); while (!pipes.head) pthread_cond_wait(&pipes.work, &pipes.mu); Build *b = pipes.head; pipes.head = b->next; if (!pipes.head) pipes.tail = &pipes.head; atomic_store(&b->pp->state, P_BUSY); UNLOCK(pipes.mu); pipe_build(b); }
+    return NULL;
+}
+static VkPipeline pipe_get(Pipe *pp) { // chờ pipeline xong; còn nằm trong hàng thì dựng luôn tại đây
+    if (atomic_load_explicit(&pp->state, memory_order_acquire) == P_READY) return pp->h;
+    LOCK(pipes.mu); if (atomic_load(&pp->state) == P_WAIT && pp->job) { for (Build **q = &pipes.head; *q; q = &(*q)->next) if (*q == pp->job) { *q = pp->job->next; if (!*q) pipes.tail = q; break; } Build *b = pp->job; atomic_store(&pp->state, P_BUSY); UNLOCK(pipes.mu); pipe_build(b); LOCK(pipes.mu); }
+    while (atomic_load(&pp->state) < P_READY) pthread_cond_wait(&pipes.done, &pipes.mu);
+    UNLOCK(pipes.mu); return pp->h;
+}
+static void pipe_put(Device *dev, Pipe *pp) {
+    if (!pp) return;
+    LOCK(pipes.mu); bool last = atomic_fetch_sub(&pp->refs, 1) == 1; if (last) for (Pipe **q = &pipes.tab[pp->key.a & 4095]; *q; q = &(*q)->next) if (*q == pp) { *q = pp->next; break; }
+    UNLOCK(pipes.mu); if (last) { junk_add(dev, J_PIPE, (u64)pp->h, NULL); free(pp); }
+}
+static u32 pso_finish(Build *b, Key key, Pso **out) { // b đã điền xong; trả PSO, pipeline có thể còn đang dựng ở luồng nền
+    Pso *p = b->pso; bool share = opt_on(OPT_GPU_DEDUP); LOCK(pipes.mu); Pipe *t = share ? pipes.tab[key.a & 4095] : NULL; while (t && (!key_eq(t->key, key) || atomic_load(&t->state) == P_BAD)) t = t->next;
+    if (t) { atomic_fetch_add(&t->refs, 1); UNLOCK(pipes.mu); p->pp = t; opt_count(OPT_GPU_DEDUP, 1); if (b->own) for (int k = 0; k < b->nmod; k++) mod_free(b->dev->d, b->mod[k]); free(b); *out = p; return D3D_OK; }
+    UNLOCK(pipes.mu); t = calloc(1, sizeof *t); if (!t) { free(b); com_put(p); return E_OUTOFMEMORY; }
+    t->key = key; atomic_init(&t->refs, 1); b->pp = p->pp = t; atomic_fetch_add(&p->o.ref, 1ull << 32); // luồng dựng giữ PSO tới khi xong
+    bool later = opt_on(OPT_GPU_ASYNC); LOCK(pipes.mu); if (share) { t->next = pipes.tab[key.a & 4095]; pipes.tab[key.a & 4095] = t; }
+    if (later && !pipes.threads) {
+        if (!pipes.tail) pipes.tail = &pipes.head;
+        long cpu = sysconf(_SC_NPROCESSORS_ONLN); int want = cpu > 6 ? 4 : cpu > 2 ? 2 : 1; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 4 << 20); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); // trình dịch của driver ăn nhiều ngăn xếp
+        for (int k = 0; k < want; k++) { pthread_t h; if (!pthread_create(&h, &a, pipe_main, NULL)) pipes.threads++; } pthread_attr_destroy(&a); opt_unit(OPT_GPU_ASYNC, "pipeline");
+    }
+    if (later && pipes.threads) { t->job = b; *pipes.tail = b; pipes.tail = &b->next; pthread_cond_signal(&pipes.work); UNLOCK(pipes.mu); opt_count(OPT_GPU_ASYNC, 1); *out = p; return D3D_OK; }
+    atomic_store(&t->state, P_BUSY); UNLOCK(pipes.mu); pipe_build(b); if (atomic_load(&t->state) == P_BAD) { com_put(p); return E_INVALIDARG; } *out = p; return D3D_OK;
+}
 
+static bool mesh_ok(Device *dev) { extern bool dxil_mesh_ready(void) __attribute__((weak)); VKD; return dxil_mesh_ready && dxil_mesh_ready() && dev_ext(v, "VK_EXT_mesh_shader") && dev->mesh_draw && dev->mesh_indirect; } // cần cả driver lẫn bộ dịch AS, MS
 static u32 pso_graphics(Device *dev, const PsoDesc *in, Pso **out) {
-    VKD; const GfxDesc *g = &in->g; if (in->ms.p) return E_NOTIMPL; if (!g->vs.p || !g->vs.n || g->nrt > 8 || !g->samples || g->samples > 32) return E_INVALIDARG;
-    Pso *p = com_new(sizeof *p, K_PSO, dev); if (!p) return E_OUTOFMEMORY; p->root = root_for(dev, g->root, &g->vs); if (!p->root) { com_put(p); return E_INVALIDARG; }
+    VKD; const GfxDesc *g = &in->g; bool mesh = in->ms.p && in->ms.n; if (mesh && !mesh_ok(dev)) return E_NOTIMPL;
+    const Code *lead = mesh ? &in->ms : &g->vs; if (!lead->p || !lead->n || g->nrt > 8 || !g->samples || g->samples > 32) return E_INVALIDARG;
+    Pso *p = com_new(sizeof *p, K_PSO, dev); if (!p) return E_OUTOFMEMORY; p->root = root_for(dev, g->root, lead); p->mesh = mesh; if (!p->root) { com_put(p); return E_INVALIDARG; }
     bool dual = false; for (int k = 0; k < 1; k++) { const RtBlend *b = &g->blend.rt[k]; if (b->on) dual = (b->src >= 16 && b->src <= 19) || (b->dst >= 16 && b->dst <= 19) || (b->srca >= 16 && b->srca <= 19) || (b->dsta >= 16 && b->dsta <= 19); }
-    static const u8 st[5] = { SH_VS, SH_HS, SH_DS, SH_GS, SH_PS }; static const VkShaderStageFlagBits vs[5] = { VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, VK_SHADER_STAGE_GEOMETRY_BIT, VK_SHADER_STAGE_FRAGMENT_BIT };
-    const Code *code[5] = { &g->vs, &g->hs, &g->ds, &g->gs, &g->ps }; Shader sh[5]; VkShaderModule mod[5] = { 0 }; VkPipelineShaderStageCreateInfo si[5]; u32 n = 0; bool good = true; memset(sh, 0, sizeof sh);
+    static const u8 st_v[5] = { SH_VS, SH_HS, SH_DS, SH_GS, SH_PS }, st_m[5] = { SH_AS, SH_MS, SH_DS, SH_GS, SH_PS }; const u8 *st = mesh ? st_m : st_v; static const VkShaderStageFlagBits vs_m[5] = { VK_SHADER_STAGE_TASK_BIT_EXT, VK_SHADER_STAGE_MESH_BIT_EXT, 0, 0, VK_SHADER_STAGE_FRAGMENT_BIT }, vs_v[5] = { VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, VK_SHADER_STAGE_GEOMETRY_BIT, VK_SHADER_STAGE_FRAGMENT_BIT };
+    const VkShaderStageFlagBits *vs = mesh ? vs_m : vs_v; static const Code none_c; const Code *code[5] = { mesh ? &in->as : &g->vs, mesh ? &in->ms : &g->hs, mesh ? &none_c : &g->ds, mesh ? &none_c : &g->gs, &g->ps }; static const Shader none; const Shader *sh[5] = { &none, &none, &none, &none, &none }; Mod *mod[5] = { 0 }; u32 n = 0; bool good = true; Build *B = calloc(1, sizeof *B); if (!B) { com_put(p); return E_OUTOFMEMORY; } B->dev = dev; B->pso = p; B->own = !opt_on(OPT_GPU_DEDUP); Key key = p->root->key;
     int last = g->gs.n && g->gs.p ? 3 : g->ds.n && g->ds.p ? 2 : 0;
-    for (int k = 0; k < 5 && good; k++) { if (!code[k]->p || !code[k]->n) continue; mod[k] = shader_make(dev, code[k], p->root, k == last ? &g->so : NULL, k == 4 && dual, st[k], &sh[k], &good); if (good) si[n++] = VKS(VkPipelineShaderStageCreateInfo, PIPELINE_SHADER_STAGE_CREATE_INFO), .stage = vs[k], .module = mod[k], .pName = "main" }; }
+    for (int k = 0; k < 5 && good; k++) { if (!code[k]->p || !code[k]->n) continue; key.a += (u64)k + 1; mod[k] = shader_make(dev, code[k], p->root, k == last ? &g->so : NULL, k == 4 && dual, st[k], &key); if (!mod[k]) { good = false; break; } B->mod[B->nmod++] = mod[k]; sh[k] = &mod[k]->s; p->uav |= mod[k]->uav; B->si[n++] = VKS(VkPipelineShaderStageCreateInfo, PIPELINE_SHADER_STAGE_CREATE_INFO), .stage = vs[k], .module = mod[k]->m, .pName = "main" }; }
 
     // Đầu vào đỉnh: khớp tên và số ngữ nghĩa với chữ ký của VS
-    VkVertexInputAttributeDescription at[32]; VkVertexInputBindingDescription bd[32]; VkVertexInputBindingDivisorDescriptionEXT dv[32]; u32 na = 0, nb = 0, ndv = 0, next[32] = { 0 };
-    for (u32 i = 0; good && g->il.e && i < g->il.n && i < 32; i++) {
+    VkVertexInputAttributeDescription *at = B->at; VkVertexInputBindingDescription *bd = B->bd; VkVertexInputBindingDivisorDescriptionEXT *dv = B->dv; u32 na = 0, nb = 0, ndv = 0, next[32] = { 0 };
+    for (u32 i = 0; good && !mesh && g->il.e && i < g->il.n && i < 32; i++) {
         const InputElem *e = &g->il.e[i]; const DxFmt *f = dx_format(e->fmt); if (!e->name || !f || e->slot >= 32) { good = false; break; }
         u32 off = e->off == ~0u ? (u32)align_up(next[e->slot], MIN(4, f->bytes)) : e->off; next[e->slot] = off + f->bytes;
         char name[64]; snprintf(name, sizeof name, "%s", e->name); size_t l = strlen(name), z = l; while (z > 1 && name[z - 1] >= '0' && name[z - 1] <= '9') z--; u32 idx = e->index; if (z < l && !idx) { idx = (u32)strtoul(name + z, NULL, 10); name[z] = 0; }
-        const ShElem *hit = NULL; for (int k = 0; k < sh[0].in_n; k++) if (!strcasecmp(sh[0].in[k].name, name) && sh[0].in[k].index == idx) hit = &sh[0].in[k];
+        const ShElem *hit = NULL; for (int k = 0; k < sh[0]->in_n; k++) if (!strcasecmp(sh[0]->in[k].name, name) && sh[0]->in[k].index == idx) hit = &sh[0]->in[k];
         u32 b = 0; while (b < nb && bd[b].binding != e->slot) b++;
         if (b == nb) { bd[nb++] = (VkVertexInputBindingDescription){ e->slot, 0, e->cls ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX }; if (e->cls && e->step != 1 && v->vertex_divisor) dv[ndv++] = (VkVertexInputBindingDivisorDescriptionEXT){ e->slot, e->step }; }
         if (hit) { bool twice = false; for (u32 k = 0; k < na; k++) twice |= at[k].location == hit->reg; if (!twice) at[na++] = (VkVertexInputAttributeDescription){ hit->reg, e->slot, f->vk, off }; }
     }
-    VkPipelineVertexInputDivisorStateCreateInfoEXT di = VKS(VkPipelineVertexInputDivisorStateCreateInfoEXT, PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_EXT), .vertexBindingDivisorCount = ndv, .pVertexBindingDivisors = dv };
-    VkPipelineVertexInputStateCreateInfo vi = VKS(VkPipelineVertexInputStateCreateInfo, PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO), .pNext = ndv ? &di : NULL, .vertexBindingDescriptionCount = nb, .pVertexBindingDescriptions = bd, .vertexAttributeDescriptionCount = na, .pVertexAttributeDescriptions = at };
+    B->di = VKS(VkPipelineVertexInputDivisorStateCreateInfoEXT, PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_EXT), .vertexBindingDivisorCount = ndv, .pVertexBindingDivisors = dv };
+    B->vi = VKS(VkPipelineVertexInputStateCreateInfo, PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO), .pNext = ndv ? &B->di : NULL, .vertexBindingDescriptionCount = nb, .pVertexBindingDescriptions = bd, .vertexAttributeDescriptionCount = na, .pVertexAttributeDescriptions = at };
     static const VkPrimitiveTopology topo[5] = { VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_PRIMITIVE_TOPOLOGY_POINT_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_LIST, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_PRIMITIVE_TOPOLOGY_PATCH_LIST };
-    bool tess = mod[1] && mod[2]; p->topo_type = tess ? 4 : g->topo <= 4 ? g->topo : 3; p->patch = tess ? MAX(sh[1].cp_in, 1u) : 0; p->cut = g->cut != 0; p->so = g->so.n && v->xfb; for (u32 k = 0; k < 4 && k < g->so.ns && g->so.stride; k++) p->so_stride[k] = g->so.stride[k];
-    VkPipelineInputAssemblyStateCreateInfo ia = VKS(VkPipelineInputAssemblyStateCreateInfo, PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO), .topology = topo[p->topo_type] };
-    VkPipelineTessellationStateCreateInfo ts = VKS(VkPipelineTessellationStateCreateInfo, PIPELINE_TESSELLATION_STATE_CREATE_INFO), .patchControlPoints = MAX(p->patch, 1u) };
-    VkPipelineTessellationDomainOriginStateCreateInfo origin = VKS(VkPipelineTessellationDomainOriginStateCreateInfo, PIPELINE_TESSELLATION_DOMAIN_ORIGIN_STATE_CREATE_INFO), .domainOrigin = VK_TESSELLATION_DOMAIN_ORIGIN_UPPER_LEFT }; ts.pNext = &origin;
-    VkPipelineViewportStateCreateInfo vp = VKS(VkPipelineViewportStateCreateInfo, PIPELINE_VIEWPORT_STATE_CREATE_INFO) };
+    bool tess = mod[1] && mod[2]; p->topo_type = tess ? 4 : g->topo <= 4 ? g->topo : 3; p->patch = tess ? MAX(sh[1]->cp_in, 1u) : 0; p->cut = g->cut != 0; p->so = g->so.n && v->xfb; for (u32 k = 0; k < 4 && k < g->so.ns && g->so.stride; k++) p->so_stride[k] = g->so.stride[k];
+    B->ia = VKS(VkPipelineInputAssemblyStateCreateInfo, PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO), .topology = topo[p->topo_type] };
+    B->ts = VKS(VkPipelineTessellationStateCreateInfo, PIPELINE_TESSELLATION_STATE_CREATE_INFO), .patchControlPoints = MAX(p->patch, 1u) };
+    B->origin = VKS(VkPipelineTessellationDomainOriginStateCreateInfo, PIPELINE_TESSELLATION_DOMAIN_ORIGIN_STATE_CREATE_INFO), .domainOrigin = VK_TESSELLATION_DOMAIN_ORIGIN_UPPER_LEFT }; B->ts.pNext = &B->origin;
+    B->vp = VKS(VkPipelineViewportStateCreateInfo, PIPELINE_VIEWPORT_STATE_CREATE_INFO) };
     const RasterDesc *r = &g->rs;
-    VkPipelineRasterizationDepthClipStateCreateInfoEXT dc = VKS(VkPipelineRasterizationDepthClipStateCreateInfoEXT, PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT), .depthClipEnable = r->clip != 0 };
-    VkPipelineRasterizationStateCreateInfo rs = VKS(VkPipelineRasterizationStateCreateInfo, PIPELINE_RASTERIZATION_STATE_CREATE_INFO), .pNext = v->depth_clip ? &dc : NULL, .depthClampEnable = v->f.depthClamp && (v->depth_clip || !r->clip), .rasterizerDiscardEnable = p->so && g->so.raster == ~0u, .polygonMode = r->fill == 2 && v->f.fillModeNonSolid ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL,
+    B->dc = VKS(VkPipelineRasterizationDepthClipStateCreateInfoEXT, PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT), .depthClipEnable = r->clip != 0 };
+    B->rs = VKS(VkPipelineRasterizationStateCreateInfo, PIPELINE_RASTERIZATION_STATE_CREATE_INFO), .pNext = v->depth_clip ? &B->dc : NULL, .depthClampEnable = v->f.depthClamp && (v->depth_clip || !r->clip), .rasterizerDiscardEnable = p->so && g->so.raster == ~0u, .polygonMode = r->fill == 2 && v->f.fillModeNonSolid ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL,
         .cullMode = r->cull == 2 ? VK_CULL_MODE_FRONT_BIT : r->cull == 3 ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE, .frontFace = r->ccw ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE, .depthBiasEnable = r->bias || r->slope != 0, .depthBiasConstantFactor = (float)r->bias, .depthBiasClamp = v->f.depthBiasClamp ? r->clamp : 0, .depthBiasSlopeFactor = r->slope, .lineWidth = 1 };
-    VkSampleMask mask[1] = { g->mask }; VkPipelineMultisampleStateCreateInfo ms = VKS(VkPipelineMultisampleStateCreateInfo, PIPELINE_MULTISAMPLE_STATE_CREATE_INFO), .rasterizationSamples = (VkSampleCountFlagBits)g->samples, .pSampleMask = mask, .alphaToCoverageEnable = g->blend.a2c != 0, .sampleShadingEnable = sh[4].sample_rate && v->f.sampleRateShading, .minSampleShading = 1 };
+    B->mask[0] = g->mask; B->ms = VKS(VkPipelineMultisampleStateCreateInfo, PIPELINE_MULTISAMPLE_STATE_CREATE_INFO), .rasterizationSamples = (VkSampleCountFlagBits)g->samples, .pSampleMask = B->mask, .alphaToCoverageEnable = g->blend.a2c != 0, .sampleShadingEnable = sh[4]->sample_rate && v->f.sampleRateShading, .minSampleShading = 1 };
     const DxFmt *zf = g->dsv ? dx_format(g->dsv) : NULL; VkFormat zv = zf ? (zf->depth ? zf->depth : zf->vk) : VK_FORMAT_UNDEFINED; VkImageAspectFlags za = zv ? fmt_aspect(zv) : 0; if (za & VK_IMAGE_ASPECT_COLOR_BIT) { zv = VK_FORMAT_UNDEFINED; za = 0; }
     const u32 *z = g->dsd.v; u8 rm = (u8)z[4], wm = (u8)(z[4] >> 8); p->bounds = in->bounds && v->f.depthBounds && zv;
-    VkPipelineDepthStencilStateCreateInfo ds = VKS(VkPipelineDepthStencilStateCreateInfo, PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO), .depthTestEnable = z[0] && zv, .depthWriteEnable = z[0] && z[1] && zv, .depthCompareOp = cmp_of(z[2]), .stencilTestEnable = z[3] && (za & VK_IMAGE_ASPECT_STENCIL_BIT), .depthBoundsTestEnable = p->bounds, .front = stencil_of(&g->dsd.f, rm, wm), .back = stencil_of(&g->dsd.b, rm, wm), .maxDepthBounds = 1 };
-    VkPipelineColorBlendAttachmentState ba[8] = { 0 }; VkFormat cf[8] = { 0 };
+    B->ds = VKS(VkPipelineDepthStencilStateCreateInfo, PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO), .depthTestEnable = z[0] && zv, .depthWriteEnable = z[0] && z[1] && zv, .depthCompareOp = cmp_of(z[2]), .stencilTestEnable = z[3] && (za & VK_IMAGE_ASPECT_STENCIL_BIT), .depthBoundsTestEnable = p->bounds, .front = stencil_of(&g->dsd.f, rm, wm), .back = stencil_of(&g->dsd.b, rm, wm), .maxDepthBounds = 1 };
+    VkPipelineColorBlendAttachmentState *ba = B->ba; VkFormat *cf = B->cf;
     for (u32 k = 0; k < g->nrt; k++) {
-        const RtBlend *b = &g->blend.rt[g->blend.indep ? k : 0]; const DxFmt *f = g->rtv[k] ? dx_format(g->rtv[k]) : NULL; cf[k] = f ? f->vk : VK_FORMAT_UNDEFINED; p->rt[k] = cf[k]; bool in_ps = false; for (int e = 0; e < sh[4].out_n; e++) in_ps |= sh[4].out[e].sysval == 64 && (sh[4].out[e].index == k || sh[4].out[e].reg == k); if (!sh[4].out_n) in_ps = true;
+        const RtBlend *b = &g->blend.rt[g->blend.indep ? k : 0]; const DxFmt *f = g->rtv[k] ? dx_format(g->rtv[k]) : NULL; cf[k] = f ? f->vk : VK_FORMAT_UNDEFINED; p->rt[k] = cf[k]; bool in_ps = false; for (int e = 0; e < sh[4]->out_n; e++) in_ps |= sh[4]->out[e].sysval == 64 && (sh[4]->out[e].index == k || sh[4]->out[e].reg == k); if (!sh[4]->out_n) in_ps = true;
         ba[k] = (VkPipelineColorBlendAttachmentState){ .blendEnable = b->on && f && f->kind == 0, .srcColorBlendFactor = v_blend[b->src & 31], .dstColorBlendFactor = v_blend[b->dst & 31], .colorBlendOp = (VkBlendOp)((b->op - 1) & 7), .srcAlphaBlendFactor = alpha_factor(v_blend[b->srca & 31]), .dstAlphaBlendFactor = alpha_factor(v_blend[b->dsta & 31]), .alphaBlendOp = (VkBlendOp)((b->opa - 1) & 7), .colorWriteMask = in_ps && f ? b->mask & 15u : 0 };
         if (!b->on) { ba[k].colorBlendOp = ba[k].alphaBlendOp = VK_BLEND_OP_ADD; } if (ba[k].colorBlendOp > 4 || ba[k].alphaBlendOp > 4) good = false;
     }
     p->nrt = g->nrt; p->depth = zv != 0; p->ds = zv;
-    VkPipelineColorBlendStateCreateInfo cb = VKS(VkPipelineColorBlendStateCreateInfo, PIPELINE_COLOR_BLEND_STATE_CREATE_INFO), .logicOpEnable = g->blend.rt[0].logic && v->f.logicOp, .logicOp = (VkLogicOp)v_logic[g->blend.rt[0].lop & 15], .attachmentCount = g->nrt, .pAttachments = ba };
-    VkDynamicState dy[] = { VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT, VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT, VK_DYNAMIC_STATE_BLEND_CONSTANTS, VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY, VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE, VK_DYNAMIC_STATE_DEPTH_BOUNDS, VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE };
-    VkPipelineDynamicStateCreateInfo dn = VKS(VkPipelineDynamicStateCreateInfo, PIPELINE_DYNAMIC_STATE_CREATE_INFO), .dynamicStateCount = COUNT(dy), .pDynamicStates = dy };
-    VkPipelineRenderingCreateInfo ri = VKS(VkPipelineRenderingCreateInfo, PIPELINE_RENDERING_CREATE_INFO), .colorAttachmentCount = g->nrt, .pColorAttachmentFormats = cf, .depthAttachmentFormat = za & VK_IMAGE_ASPECT_DEPTH_BIT ? zv : VK_FORMAT_UNDEFINED, .stencilAttachmentFormat = za & VK_IMAGE_ASPECT_STENCIL_BIT ? zv : VK_FORMAT_UNDEFINED };
-    VkGraphicsPipelineCreateInfo gi = VKS(VkGraphicsPipelineCreateInfo, GRAPHICS_PIPELINE_CREATE_INFO), .pNext = &ri, .stageCount = n, .pStages = si, .pVertexInputState = &vi, .pInputAssemblyState = &ia, .pTessellationState = tess ? &ts : NULL, .pViewportState = &vp, .pRasterizationState = &rs, .pMultisampleState = &ms, .pDepthStencilState = &ds, .pColorBlendState = &cb, .pDynamicState = &dn, .layout = p->root->layout };
-    u32 e = good ? D3D_OK : E_INVALIDARG; if (good) { VkResult q = v->vkCreateGraphicsPipelines(v->h, v->cache, 1, &gi, NULL, &p->pipe); if (q) { warn("vkCreateGraphicsPipelines trả %d", q); e = E_INVALIDARG; } }
-    for (int k = 0; k < 5; k++) { if (mod[k]) v->vkDestroyShaderModule(v->h, mod[k], NULL); shader_free(&sh[k]); }
-    if (e) { com_put(p); return e; } *out = p; return D3D_OK;
+    B->cb = VKS(VkPipelineColorBlendStateCreateInfo, PIPELINE_COLOR_BLEND_STATE_CREATE_INFO), .logicOpEnable = g->blend.rt[0].logic && v->f.logicOp, .logicOp = (VkLogicOp)v_logic[g->blend.rt[0].lop & 15], .attachmentCount = g->nrt, .pAttachments = ba };
+    static const VkDynamicState dy[] = { VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT, VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT, VK_DYNAMIC_STATE_BLEND_CONSTANTS, VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_DEPTH_BOUNDS, VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY, VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE, VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE }; // mesh shader không có ba cái cuối
+    B->dn = VKS(VkPipelineDynamicStateCreateInfo, PIPELINE_DYNAMIC_STATE_CREATE_INFO), .dynamicStateCount = mesh ? 5 : COUNT(dy), .pDynamicStates = dy };
+    B->ri = VKS(VkPipelineRenderingCreateInfo, PIPELINE_RENDERING_CREATE_INFO), .colorAttachmentCount = g->nrt, .pColorAttachmentFormats = cf, .depthAttachmentFormat = za & VK_IMAGE_ASPECT_DEPTH_BIT ? zv : VK_FORMAT_UNDEFINED, .stencilAttachmentFormat = za & VK_IMAGE_ASPECT_STENCIL_BIT ? zv : VK_FORMAT_UNDEFINED };
+    B->gi = VKS(VkGraphicsPipelineCreateInfo, GRAPHICS_PIPELINE_CREATE_INFO), .pNext = &B->ri, .stageCount = n, .pStages = B->si, .pVertexInputState = mesh ? NULL : &B->vi, .pInputAssemblyState = mesh ? NULL : &B->ia, .pTessellationState = tess ? &B->ts : NULL, .pViewportState = &B->vp, .pRasterizationState = &B->rs, .pMultisampleState = &B->ms, .pDepthStencilState = &B->ds, .pColorBlendState = &B->cb, .pDynamicState = &B->dn, .layout = p->root->layout };
+    if (!good) { if (B->own) for (int k = 0; k < B->nmod; k++) mod_free(v, B->mod[k]); free(B); com_put(p); return E_INVALIDARG; }
+    // Khóa của pipeline: mọi trạng thái đã đổi sang Vulkan (không có con trỏ), cộng băm của shader và root signature
+    key = hash_of(at, na * sizeof *at, hash_of(bd, nb * sizeof *bd, hash_of(dv, ndv * sizeof *dv, key))); key = hash_of(ba, g->nrt * sizeof *ba, hash_of(cf, sizeof B->cf, key)); key = hash_of(&B->ds.flags, sizeof B->ds - offsetof(VkPipelineDepthStencilStateCreateInfo, flags), key);
+    key = hash_of(&B->rs.flags, sizeof B->rs - offsetof(VkPipelineRasterizationStateCreateInfo, flags), key); u32 rest[12] = { p->topo_type, p->patch, B->ms.rasterizationSamples, B->ms.alphaToCoverageEnable, B->ms.sampleShadingEnable, B->mask[0], zv, B->cb.logicOpEnable, B->cb.logicOp, B->dc.depthClipEnable, g->nrt, n }; key = hash_of(rest, sizeof rest, key);
+    return pso_finish(B, key, out);
 }
 static u32 pso_compute(Device *dev, void *root, const Code *cs, Pso **out) {
-    VKD; if (!cs->p || !cs->n) return E_INVALIDARG; Pso *p = com_new(sizeof *p, K_PSO, dev); if (!p) return E_OUTOFMEMORY; p->compute = true; p->root = root_for(dev, root, cs); if (!p->root) { com_put(p); return E_INVALIDARG; }
-    Shader s; bool good = true; VkShaderModule m = shader_make(dev, cs, p->root, NULL, false, SH_CS, &s, &good); u32 e = E_INVALIDARG;
-    if (good) { VkComputePipelineCreateInfo i = VKS(VkComputePipelineCreateInfo, COMPUTE_PIPELINE_CREATE_INFO), .stage = VKS(VkPipelineShaderStageCreateInfo, PIPELINE_SHADER_STAGE_CREATE_INFO), .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m, .pName = "main" }, .layout = p->root->layout }; VkResult q = v->vkCreateComputePipelines(v->h, v->cache, 1, &i, NULL, &p->pipe); if (q) warn("vkCreateComputePipelines trả %d", q); else e = D3D_OK; }
-    if (m) v->vkDestroyShaderModule(v->h, m, NULL);
-    shader_free(&s); if (e) { com_put(p); return e; } *out = p; return D3D_OK;
+    if (!cs->p || !cs->n) return E_INVALIDARG;
+    Pso *p = com_new(sizeof *p, K_PSO, dev); if (!p) return E_OUTOFMEMORY;
+    p->compute = true; p->root = root_for(dev, root, cs); if (!p->root) { com_put(p); return E_INVALIDARG; }
+    Build *b = calloc(1, sizeof *b); if (!b) { com_put(p); return E_OUTOFMEMORY; } b->dev = dev; b->pso = p; b->own = !opt_on(OPT_GPU_DEDUP); Key key = p->root->key; key.b ^= 0xC5; Mod *m = shader_make(dev, cs, p->root, NULL, false, SH_CS, &key); if (!m) { free(b); com_put(p); return E_INVALIDARG; }
+    b->mod[b->nmod++] = m; b->ci = VKS(VkComputePipelineCreateInfo, COMPUTE_PIPELINE_CREATE_INFO), .stage = VKS(VkPipelineShaderStageCreateInfo, PIPELINE_SHADER_STAGE_CREATE_INFO), .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m->m, .pName = "main" }, .layout = p->root->layout }; return pso_finish(b, key, out);
 }
 static u32 pso_give(u32 e, Pso *p, const Guid *iid, void **out) { if (e) { if (out) *out = NULL; return e; } if (!out) { com_put(p); return 1; } return com_give(p, iid, out); } // out NULL: chỉ kiểm, S_FALSE
 F(dev_CreateGraphicsPipelineState) { const GfxDesc *g = P(GfxDesc, 1); if (!g) return E_INVALIDARG; PsoDesc d; memset(&d, 0, sizeof d); d.g = *g; Pso *p = NULL; u32 e = pso_graphics(P(Device, 0), &d, &p); return pso_give(e, p, P(Guid, 2), P(void *, 3)); }
@@ -851,18 +1013,46 @@ static u32 pso_stream(Device *dev, const u8 *b, u64 n, Pso **out) { // D3D12_PIP
     return d.compute ? pso_compute(dev, g->root, &d.cs, out) : pso_graphics(dev, &d, out);
 }
 F(dev_CreatePipelineState) { const struct { u64 n; const u8 *p; } *s = P(void, 1); if (!s) return E_INVALIDARG; Pso *p = NULL; u32 e = pso_stream(P(Device, 0), s->p, s->n, &p); return pso_give(e, p, P(Guid, 2), P(void *, 3)); }
-F(pso_GetCachedBlob) { if (!P(void *, 1)) return E_POINTER; static const char m[16] = "VigilD3D12PSO1"; return (*P(void *, 1) = blob_new(m, sizeof m)) ? D3D_OK : E_OUTOFMEMORY; } // driver Vulkan tự giữ cache; blob chỉ để chương trình lưu lại
+typedef struct { char tag[16]; u8 uuid[16]; u32 vendor, device, driver, n; Key sum; u64 cache; } LibHead; // theo sau: n mục {khóa, số byte tên, tên}, rồi tới VkPipelineCache
+static void lib_head(Device *dev, LibHead *h, const char *tag) { VKD; memset(h, 0, sizeof *h); memcpy(h->tag, tag, strlen(tag)); memcpy(h->uuid, v->props.pipelineCacheUUID, 16); h->vendor = v->props.vendorID; h->device = v->props.deviceID; h->driver = v->props.driverVersion; }
+F(pso_GetCachedBlob) { Pso *p = P(Pso, 0); if (!P(void *, 1)) return E_POINTER; struct { LibHead h; Key k; } b; lib_head(p->o.dev, &b.h, "VigilD3D12PSO2"); b.k = p->pp->key; return (*P(void *, 1) = blob_new(&b, sizeof b)) ? D3D_OK : E_OUTOFMEMORY; } // mã máy nằm trong cache pipeline chung; blob mang khóa của PSO
 
-// Thư viện pipeline: nhớ trong bộ nhớ, bản ghi ra đĩa chỉ có phần đầu
-F(dev_CreatePipelineLibrary) { Lib *l = com_new(sizeof *l, K_LIB, P(Device, 0)); return l ? com_give(l, P(Guid, 3), P(void *, 4)) : E_OUTOFMEMORY; }
-static Pso *lib_find(Lib *l, const u16 *name) { for (LibItem *i = l->items; i; i = i->next) { size_t k = 0; while (i->name[k] && i->name[k] == name[k]) k++; if (i->name[k] == name[k]) return i->pso; } return NULL; }
-F(lib_Store) {
-    Lib *l = P(Lib, 0); u16 *n = P(u16, 1); Pso *p = as(P(void, 2), K_PSO); if (!n || !p) return E_INVALIDARG; LOCK(priv_mu); u32 e = lib_find(l, n) ? E_INVALIDARG : 0; size_t len = wlen(n) * 2 + 2; LibItem *i = e ? NULL : malloc(sizeof *i + len);
-    if (i) { memcpy(i->name, n, len); i->pso = p; atomic_fetch_add(&p->o.ref, 1ull << 32); i->next = l->items; l->items = i; } UNLOCK(priv_mu); return e ? e : i ? D3D_OK : E_OUTOFMEMORY;
+// Thư viện pipeline. Lưu ra: tên, khóa của từng PSO, và cả VkPipelineCache để lần sau driver khỏi dịch lại
+#define D3D12_ERROR_ADAPTER_NOT_FOUND 0x887E0001u
+#define D3D12_ERROR_DRIVER_VERSION_MISMATCH 0x887E0002u
+static LibItem *lib_find(Lib *l, const u16 *name) { u32 len = (u32)wlen(name) * 2 + 2; for (LibItem *i = l->items; i; i = i->next) if (i->len == len && !memcmp(i->name, name, len)) return i; return NULL; }
+static bool lib_add(Lib *l, const void *name, u32 len, Key key, Pso *p) { LibItem *i = malloc(sizeof *i + len); if (!i) return false; memcpy(i->name, name, len); i->len = len; i->key = key; i->pso = p; if (p) atomic_fetch_add(&p->o.ref, 1ull << 32); i->next = l->items; l->items = i; return true; }
+static u32 lib_read(Lib *l, const u8 *b, size_t n) {
+    Device *dev = l->o.dev; VKD; LibHead h, own; if (n < sizeof h) return E_INVALIDARG; memcpy(&h, b, sizeof h); lib_head(dev, &own, "VigilD3D12Lib2"); if (memcmp(h.tag, own.tag, 16)) return E_INVALIDARG; if (h.vendor != own.vendor || h.device != own.device) return D3D12_ERROR_ADAPTER_NOT_FOUND; if (h.driver != own.driver || memcmp(h.uuid, own.uuid, 16)) return D3D12_ERROR_DRIVER_VERSION_MISMATCH;
+    if (h.cache > n - sizeof h || !key_eq(h.sum, hash_of(b + sizeof h, n - sizeof h, (Key){ 3, 4 }))) return E_INVALIDARG;
+    size_t at = sizeof h, end = n - h.cache; for (u32 i = 0; i < h.n; i++) { Key k; u32 len; if (end - at < sizeof k + 4) return E_INVALIDARG; memcpy(&k, b + at, sizeof k); memcpy(&len, b + at + sizeof k, 4); at += sizeof k + 4; if (len < 2 || len & 1 || len > end - at || b[at + len - 1] || b[at + len - 2]) return E_INVALIDARG; if (!lib_add(l, b + at, len, k, NULL)) return E_OUTOFMEMORY; at += len; }
+    PFN_vkMergePipelineCaches merge = (PFN_vkMergePipelineCaches)v->vkGetDeviceProcAddr(v->h, "vkMergePipelineCaches"); VkPipelineCacheCreateInfo ci = VKS(VkPipelineCacheCreateInfo, PIPELINE_CACHE_CREATE_INFO), .initialDataSize = h.cache, .pInitialData = b + end }; VkPipelineCache pc;
+    if (h.cache && merge && v->cache && !v->vkCreatePipelineCache(v->h, &ci, NULL, &pc)) { merge(v->h, v->cache, 1, &pc); v->vkDestroyPipelineCache(v->h, pc, NULL); }
+    return D3D_OK;
 }
-F(lib_Load) { if (!P(u16, 1)) return E_INVALIDARG; LOCK(priv_mu); Pso *p = lib_find(P(Lib, 0), P(u16, 1)); if (p) com_ref(p); UNLOCK(priv_mu); if (!p) { if (P(void *, 4)) *P(void *, 4) = NULL; return E_INVALIDARG; } return com_give(p, P(Guid, 3), P(void *, 4)); }
-F(lib_Size) { return 16; }
-F(lib_Serialize) { if (!P(void, 1) || arg(c, 2) < 16) return E_INVALIDARG; memcpy(P(void, 1), "VigilD3D12Lib1\0", 16); return D3D_OK; }
+F(dev_CreatePipelineLibrary) {
+    void **out = P(void *, 4); if (out) *out = NULL; Lib *l = com_new(sizeof *l, K_LIB, P(Device, 0)); if (!l) return E_OUTOFMEMORY; u32 e = P(void, 1) && arg(c, 2) ? lib_read(l, P(u8, 1), arg(c, 2)) : 0; if (e) { com_put(l); return e; } if (!out) { com_put(l); return 1; } return com_give(l, P(Guid, 3), out);
+}
+F(lib_Store) {
+    Lib *l = P(Lib, 0); u16 *n = P(u16, 1); Pso *p = as(P(void, 2), K_PSO); if (!n || !p) return E_INVALIDARG; LOCK(priv_mu); u32 e = lib_find(l, n) ? E_INVALIDARG : lib_add(l, n, (u32)wlen(n) * 2 + 2, p->pp->key, p) ? 0 : E_OUTOFMEMORY; UNLOCK(priv_mu); return e;
+}
+static u32 lib_load(Cpu *c, int kind) { // tên có trong thư viện mà mô tả lại khác thì từ chối, đúng như Windows
+    Lib *l = P(Lib, 0); void **out = P(void *, 4); if (out) *out = NULL; if (!P(u16, 1) || !P(void, 2)) return E_INVALIDARG;
+    LOCK(priv_mu); LibItem *i = lib_find(l, P(u16, 1)); Pso *had = i ? i->pso : NULL; Key key = i ? i->key : (Key){ 0 }; if (had) atomic_fetch_add(&had->o.ref, 1ull << 32); UNLOCK(priv_mu); if (!i) return E_INVALIDARG;
+    Pso *p = NULL; u32 e; if (kind == 0) { PsoDesc d; memset(&d, 0, sizeof d); d.g = *P(GfxDesc, 2); e = pso_graphics(l->o.dev, &d, &p); } else if (kind == 1) { const CompDesc *g = P(CompDesc, 2); e = pso_compute(l->o.dev, g->root, &g->cs, &p); } else { const struct { u64 n; const u8 *p; } *s = P(void, 2); e = pso_stream(l->o.dev, s->p, s->n, &p); }
+    if (!e && !key_eq(p->pp->key, key)) { com_put(p); e = E_INVALIDARG; } if (had) { if (!e) { com_put(p); com_ref(had); p = had; } com_unhold(had); } return e ? e : pso_give(0, p, P(Guid, 3), out);
+}
+F(lib_LoadG) { return lib_load(c, 0); }
+F(lib_LoadC) { return lib_load(c, 1); }
+F(lib_LoadS) { return lib_load(c, 2); }
+static void lib_snap(Lib *l) { // priv_mu đang giữ. Chụp một bản để cỡ báo ra và nội dung ghi ra khớp nhau
+    Device *dev = l->o.dev; VKD; Out o = { 0 }; LibHead h; lib_head(dev, &h, "VigilD3D12Lib2"); for (size_t k = 0; k < sizeof h; k += 4) put32(&o, 0);
+    for (LibItem *i = l->items; i; i = i->next) { u32 w[4]; memcpy(w, &i->key, 16); for (int k = 0; k < 4; k++) put32(&o, w[k]); put32(&o, i->len); h.n++; size_t at = o.n; for (u32 k = 0; k < i->len; k += 4) put32(&o, 0); if (o.n - at >= i->len) { memcpy(o.b + at, i->name, i->len); o.n = at + i->len; } }
+    size_t n = 0, end = o.n; if (v->cache && !v->vkGetPipelineCacheData(v->h, v->cache, &n, NULL) && n) { u8 *b = realloc(o.b, o.n + n); if (b) { o.b = b; VkResult r = v->vkGetPipelineCacheData(v->h, v->cache, &n, b + o.n); if (r == VK_SUCCESS) { h.cache = n; o.n += n; } } }
+    if (!o.b || end < sizeof h) { free(o.b); return; } h.sum = hash_of(o.b + sizeof h, o.n - sizeof h, (Key){ 3, 4 }); memcpy(o.b, &h, sizeof h); free(l->save); l->save = o.b; l->save_n = o.n;
+}
+F(lib_Size) { Lib *l = P(Lib, 0); LOCK(priv_mu); lib_snap(l); u64 n = l->save_n; UNLOCK(priv_mu); return n; }
+F(lib_Serialize) { Lib *l = P(Lib, 0); LOCK(priv_mu); if (!l->save) lib_snap(l); u32 e = !P(void, 1) || !l->save || arg(c, 2) < l->save_n ? E_INVALIDARG : 0; if (!e) memcpy(P(void, 1), l->save, l->save_n); UNLOCK(priv_mu); return e; }
 
 // ======== danh sách lệnh ========
 typedef struct { u64 buf, off; u32 size, stride; bool set; } Vb;
@@ -870,16 +1060,74 @@ typedef struct Rec { struct Rec *next; int op; u64 a[8]; u32 n; u8 data[]; } Rec
 typedef struct { Desc d; VkClearValue v; VkImageAspectFlags aspect; } Pend;       // clear còn hoãn, để gộp vào loadOp
 typedef struct List {
     Com o; u32 type; bool open, bad, bundle; Alloc *al; VkCommandBuffer cb; Rec *rec, **rec_tail;
-    Pso *pso; bool pso_dirty[2]; Pso *bound[2]; Root *root[2]; u32 push[2][64]; int push_owner; bool push_dirty[2], set_dirty[2]; u32 set_ok[2]; DHeap *heap[2];
+    Pso *pso; bool pso_dirty[2]; Pso *bound[2]; Root *root[2]; u32 push[2][64]; u32 over_at[2]; bool over_dirty[2]; int push_owner; bool push_dirty[2], set_dirty[2]; u32 set_ok[2]; DHeap *heap[2];
     VkViewport vp[16]; VkRect2D sc[16]; u32 nvp, nsc; float blend[4], zmin, zmax; u32 sref, topo; bool dyn_dirty;
     Vb vb[32]; u32 vb_lo, vb_hi; Vb ib; VkIndexType ib_type; bool ib_dirty;
     Desc rt[8], ds; u32 nrt; bool in_pass, pass_ds, att_dirty; u32 pass_nrt; Pend pend[9]; int npend;
     struct { u64 buf, off, size, cbuf, coff; } so[4]; u32 nso; bool xfb_on, cond; Res *xd[16]; int nxd;
+    VkPipelineStageFlags2 bss, bds, rss; VkAccessFlags2 bsa, bda; // rào còn hoãn; rss: tầng đọc của các rào đọc-sang-đọc đã bỏ, rào sau phải chờ thay
+    Res *cp[32], *hz[32]; int ncp, nhz; Res *gone[8]; int ngone; bool pass_uav; u32 dup; struct { u64 at; u32 size, stride; } vraw[32]; struct { u64 at; u32 size, fmt; } iraw; u32 push_lo[2], push_hi[2]; // cp: vừa chép vào, chưa có rào. hz: đã có rào sẵn cho mọi kiểu đọc. gone: vừa DiscardResource
+   
     u8 *rp_rt; u32 rp_n; struct { u32 type; Res *src, *dst; u32 fmt, n; u32 sub[16][2]; } rp_end[8]; // BeginRenderPass
+    u32 over[2][1024]; // giá trị của hằng root tràn
 } List;
 #define VKL Dev *v = l->o.dev->d
 static void mem_barrier(List *l, VkPipelineStageFlags2 ss, VkAccessFlags2 sa, VkPipelineStageFlags2 ds, VkAccessFlags2 da) {
     VKL; VkMemoryBarrier2 m = VKS(VkMemoryBarrier2, MEMORY_BARRIER_2), .srcStageMask = ss, .srcAccessMask = sa, .dstStageMask = ds, .dstAccessMask = da }; VkDependencyInfo d = VKS(VkDependencyInfo, DEPENDENCY_INFO), .memoryBarrierCount = 1, .pMemoryBarriers = &m }; v->vkCmdPipelineBarrier2(l->cb, &d);
+}
+static Res *tmp_get(List *l, u64 n, u32 type) { // buffer tạm, sống tới khi bộ cấp lệnh Reset; dùng lại qua các khung
+    Alloc *a = l->al; Res *hit = NULL; if (!a) return NULL; LOCK(priv_mu); int best = -1; for (int k = 0; k < a->ntmp; k++) if (!a->tmp[k].busy && a->tmp[k].r->hp.type == type && a->tmp[k].r->d.w >= n && a->tmp[k].r->d.w <= n * 4 + 65536 && (best < 0 || a->tmp[k].r->d.w < a->tmp[best].r->d.w)) best = k;
+    if (best >= 0) { a->tmp[best].busy = true; hit = a->tmp[best].r; } UNLOCK(priv_mu); if (hit) return hit;
+    hit = buf_make(l->o.dev, align_up(n, 4096), type); if (!hit) return NULL; LOCK(priv_mu); Tmp *t = realloc(a->tmp, (size_t)(a->ntmp + 1) * sizeof *t); if (t) { a->tmp = t; t[a->ntmp].r = hit; t[a->ntmp++].busy = true; } UNLOCK(priv_mu); if (!t) { com_put(hit); return NULL; } return hit;
+}
+static u32 ring_get(List *l, u32 n) { // byte đầu của một khúc trong vòng uniform, ~0 nếu hết
+    Alloc *a = l->al; Device *dev = l->o.dev; u32 al = (u32)MAX(dev->d->props.limits.minUniformBufferOffsetAlignment, 256ull); n = (u32)align_up(n, al); LOCK(priv_mu); u32 at = a->ring_at; if (at + n <= a->ring_end && a->ring_end) { a->ring_at += n; UNLOCK(priv_mu); return at; }
+    u32 want = (n + RING_CHUNK - 1) / RING_CHUNK, run = 0, k = 0; for (; k < RING_CHUNKS && run < want; k++) run = dev->ring_used[k / 64] >> (k % 64) & 1 ? 0 : run + 1; void *g = run == want ? realloc(a->ring, (size_t)(a->nring + 1) * sizeof *a->ring) : NULL; at = ~0u;
+    if (g) { a->ring = g; k -= want; a->ring[a->nring].at = k; a->ring[a->nring++].n = want; for (u32 i = k; i < k + want; i++) dev->ring_used[i / 64] |= 1ull << (i % 64); at = k * RING_CHUNK; a->ring_at = at + n; a->ring_end = at + want * RING_CHUNK; } else warn("hết chỗ cho hằng số root tràn (32 MB)");
+    UNLOCK(priv_mu); return at;
+}
+static void alloc_clear(Alloc *a, bool dying) { // GPU đã xong mọi lệnh của bộ cấp này
+    LOCK(priv_mu); for (int k = 0; k < a->nring; k++) for (u32 i = 0; i < a->ring[k].n; i++) { u32 b = a->ring[k].at + i; a->o.dev->ring_used[b / 64] &= ~(1ull << (b % 64)); } a->nring = 0; a->ring_at = a->ring_end = 0; for (int k = 0; k < a->ntmp; k++) a->tmp[k].busy = false; UNLOCK(priv_mu);
+    if (dying) { for (int k = 0; k < a->ntmp; k++) com_put(a->tmp[k].r); free(a->tmp); free(a->ring); a->tmp = NULL; a->ntmp = 0; }
+}
+// Chương trình compute phụ, viết riêng cho engine (GLSL: xem docs của lớp này). Việc 0: chép tham số gián tiếp từng lệnh, quá bộ đếm thì ghi 0; trải khối hằng root cho từng lệnh. Việc 1: gộp vị ngữ 64 bit thành 32 bit
+typedef struct { u64 src, dst, cnt, root, base, pat; u32 n, stride, words, mode, skip, step, rwords, npat; } Help;
+static const u32 help_code[] = {
+    0x7230203,67072,0x8000b,265,0,0x20011,1,0x20011,5347,0x6000b,1,0x4c534c47,0x6474732e,0x3035342e,0,0x3000e,5348,1,0x7000f,5,4,0x6e69616d,0,11,19,0x60010,4,17,64,1,1,0x40047,11,11,28,0x30047,17,2,0x50048,17,0,35,0,0x50048,17,1,35,8,0x50048,17,2,35,16,
+    0x50048,17,3,35,24,0x50048,17,4,35,32,0x50048,17,5,35,40,0x50048,17,6,35,48,0x50048,17,7,35,52,0x50048,17,8,35,56,0x50048,17,9,35,60,0x50048,17,10,35,64,0x50048,17,11,35,68,0x50048,17,12,35,72,0x50048,17,13,35,76,0x40047,39,6,4,0x30047,40,2,0x50048,
+    40,0,35,0,0x20013,2,0x30021,3,2,0x40015,6,32,0,0x40017,9,6,3,0x40020,10,1,9,0x4003b,10,11,1,0x4002b,6,12,0,0x40020,13,1,6,0x40017,16,6,2,0x10001e,17,16,16,16,16,16,16,6,6,6,6,6,6,6,6,0x40020,18,9,17,0x4003b,18,19,9,0x40015,20,32,1,0x4002b,20,21,9,
+    0x40020,22,9,6,0x4002b,6,25,1,0x20014,26,0x4002b,20,34,1,0x40020,35,9,16,0x30027,38,5349,0x3001d,39,6,0x3001e,40,39,0x40020,38,5349,40,0x4002b,20,42,0,0x40020,46,5349,6,0x4002b,20,60,6,0x4002b,20,68,2,0x4002b,20,94,8,0x4002b,20,117,7,0x4002b,20,121,
+    10,0x4002b,20,134,12,0x4002b,20,151,3,0x4002b,20,156,11,0x4002b,20,162,4,0x4002b,20,179,13,0x4002b,20,184,5,0x4002b,6,189,3,0x4002b,6,208,2,0x50036,2,4,0,3,0x200f8,5,0x300f7,252,0,0x300fb,12,253,0x200f8,253,0x50041,13,14,11,12,0x4003d,6,15,14,
+    0x50041,22,23,19,21,0x4003d,6,24,23,0x500aa,26,27,24,25,0x300f7,29,0,0x400fa,27,28,29,0x200f8,28,0x500aa,26,31,15,12,0x300f7,33,0,0x400fa,31,32,33,0x200f8,32,0x50041,35,36,19,34,0x4003d,16,37,36,0x4007c,38,41,37,0x50041,35,43,19,42,0x4003d,16,44,43,
+    0x4007c,38,45,44,0x60041,46,47,45,42,42,0x6003d,6,48,47,2,4,0x60041,46,52,45,42,34,0x6003d,6,53,52,2,4,0x500c5,6,54,48,53,0x500ab,26,55,54,12,0x600a9,6,56,55,25,12,0x60041,46,57,41,42,42,0x5003e,57,56,2,4,0x200f9,33,0x200f8,33,0x200f9,252,0x200f8,29,
+    0x50041,22,61,19,60,0x4003d,6,62,61,0x500ae,26,63,15,62,0x300f7,65,0,0x400fa,63,64,65,0x200f8,64,0x200f9,252,0x200f8,65,0x60041,22,69,19,68,12,0x4003d,6,70,69,0x60041,22,71,19,68,25,0x4003d,6,72,71,0x500c5,6,73,70,72,0x500ab,26,74,73,12,0x300f7,77,0,
+    0x400fa,74,76,83,0x200f8,76,0x50041,35,78,19,68,0x4003d,16,79,78,0x4007c,38,80,79,0x60041,46,81,80,42,42,0x6003d,6,82,81,2,4,0x200f9,77,0x200f8,83,0x200f9,77,0x200f8,77,0x700f5,6,258,82,76,62,83,0x200f9,88,0x200f8,88,0x700f5,6,259,12,77,133,91,
+    0x50041,22,95,19,94,0x4003d,6,96,95,0x500b0,26,97,259,96,0x400f6,90,91,0,0x400fa,97,89,90,0x200f8,89,0x50041,35,98,19,34,0x4003d,16,99,98,0x4007c,38,100,99,0x50084,6,104,15,96,0x50080,6,106,104,259,0x500b0,26,109,15,258,0x300f7,112,0,0x400fa,109,111,
+    129,0x200f8,111,0x50041,35,113,19,42,0x4003d,16,114,113,0x4007c,38,115,114,0x50041,22,118,19,117,0x4003d,6,119,118,0x50084,6,120,15,119,0x50041,22,122,19,121,0x4003d,6,123,122,0x50080,6,124,120,123,0x50080,6,126,124,259,0x60041,46,127,115,42,126,
+    0x6003d,6,128,127,2,4,0x200f9,112,0x200f8,129,0x200f9,112,0x200f8,112,0x700f5,6,264,128,111,12,129,0x60041,46,131,100,42,106,0x5003e,131,264,2,4,0x200f9,91,0x200f8,91,0x50080,6,133,259,34,0x200f9,88,0x200f8,90,0x50041,22,135,19,134,0x4003d,6,136,135,
+    0x500aa,26,137,136,12,0x300f7,139,0,0x400fa,137,138,139,0x200f8,138,0x200f9,252,0x200f8,139,0x200f9,142,0x200f8,142,0x700f5,6,260,12,139,171,143,0x500b0,26,150,260,136,0x400f6,144,143,0,0x400fa,150,143,144,0x200f8,143,0x50041,35,152,19,151,0x4003d,
+    16,153,152,0x4007c,38,154,153,0x50041,22,157,19,156,0x4003d,6,158,157,0x50084,6,159,15,158,0x50080,6,161,159,260,0x50041,35,163,19,162,0x4003d,16,164,163,0x4007c,38,165,164,0x60041,46,167,165,42,260,0x6003d,6,168,167,2,4,0x60041,46,169,154,42,161,
+    0x5003e,169,168,2,4,0x50080,6,171,260,34,0x200f9,142,0x200f8,144,0x200f9,173,0x200f8,173,0x700f5,6,261,12,144,249,176,0x50041,22,180,19,179,0x4003d,6,181,180,0x500b0,26,182,261,181,0x400f6,175,176,0,0x400fa,182,174,175,0x200f8,174,0x50041,35,185,19,
+    184,0x4003d,16,186,185,0x4007c,38,187,186,0x50084,6,190,261,189,0x60041,46,191,187,42,190,0x6003d,6,192,191,2,4,0x50080,6,199,190,25,0x60041,46,200,187,42,199,0x6003d,6,201,200,2,4,0x50080,6,209,190,208,0x60041,46,210,187,42,209,0x6003d,6,211,210,2,
+    4,0x200f9,213,0x200f8,213,0x700f5,6,262,12,174,247,214,0x500b0,26,220,262,211,0x400f6,215,214,0,0x400fa,220,214,215,0x200f8,214,0x50041,35,221,19,151,0x4003d,16,222,221,0x4007c,38,223,222,0x50041,22,225,19,156,0x4003d,6,226,225,0x50084,6,227,15,226,
+    0x50080,6,229,227,201,0x50080,6,231,229,262,0x50041,35,232,19,42,0x4003d,16,233,232,0x4007c,38,234,233,0x50041,22,236,19,117,0x4003d,6,237,236,0x50084,6,238,15,237,0x50080,6,240,238,192,0x50080,6,242,240,262,0x60041,46,243,234,42,242,0x6003d,6,244,
+    243,2,4,0x60041,46,245,223,42,231,0x5003e,245,244,2,4,0x50080,6,247,262,34,0x200f9,213,0x200f8,215,0x200f9,176,0x200f8,176,0x50080,6,249,261,34,0x200f9,173,0x200f8,175,0x200f9,252,0x200f8,252,65789,65592,
+};
+static bool help_open(Device *dev) {
+    VKD; static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; LOCK(mu); if (dev->help.pipe) { UNLOCK(mu); return true; }
+    VkPushConstantRange pr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Help) }; VkPipelineLayoutCreateInfo pi = VKS(VkPipelineLayoutCreateInfo, PIPELINE_LAYOUT_CREATE_INFO), .pushConstantRangeCount = 1, .pPushConstantRanges = &pr }; VkShaderModuleCreateInfo mi = VKS(VkShaderModuleCreateInfo, SHADER_MODULE_CREATE_INFO), .codeSize = sizeof help_code, .pCode = help_code }; VkShaderModule m = VK_NULL_HANDLE;
+    bool ok = (dev->help.layout || !v->vkCreatePipelineLayout(v->h, &pi, NULL, &dev->help.layout)) && !v->vkCreateShaderModule(v->h, &mi, NULL, &m);
+    VkComputePipelineCreateInfo ci = VKS(VkComputePipelineCreateInfo, COMPUTE_PIPELINE_CREATE_INFO), .stage = VKS(VkPipelineShaderStageCreateInfo, PIPELINE_SHADER_STAGE_CREATE_INFO), .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m, .pName = "main" }, .layout = dev->help.layout };
+    VkPipeline h = VK_NULL_HANDLE; if (ok && v->vkCreateComputePipelines(v->h, v->cache, 1, &ci, NULL, &h)) { warn("dựng chương trình phụ hỏng"); ok = false; } dev->help.pipe = h; if (m) v->vkDestroyShaderModule(v->h, m, NULL); UNLOCK(mu); return ok;
+}
+static void help_run(List *l, const Help *h, u32 n, VkPipelineStageFlags2 ds, VkAccessFlags2 da) { // đang ở ngoài pass. Xong thì trạng thái compute của danh sách phải gắn lại
+    VKL; Device *dev = l->o.dev; mem_barrier(l, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT); v->vkCmdBindPipeline(l->cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->help.pipe); v->vkCmdPushConstants(l->cb, dev->help.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof *h, h);
+    v->vkCmdDispatch(l->cb, (n + 63) / 64, 1, 1); mem_barrier(l, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT, ds, da); l->bound[1] = NULL; l->push_owner = -1; l->set_dirty[1] = l->set_dirty[0] = true;
+}
+static void bar_flush(List *l) { // phát rào còn hoãn. Chỉ gọi khi đang ở ngoài pass
+    if (!l->bss && !l->rss) return;
+    if (!l->bss) return; // chỉ có rào đọc-sang-đọc đã bỏ: để dành tới rào thật kế tiếp
+    mem_barrier(l, l->bss | l->rss, l->bsa, l->bds, l->bda); l->bss = l->bds = l->rss = 0; l->bsa = l->bda = 0;
 }
 static void end_pass(List *l) {
     if (!l->in_pass) return;
@@ -893,51 +1141,67 @@ static VkRenderingAttachmentInfo attach(const Desc *d, VkAttachmentLoadOp load, 
 #define ATT_STAGES (VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT)
 #define ATT_WRITE (VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT)
 #define ATT_READ (VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT)
-static void att_order(List *l) { if (l->att_dirty) mem_barrier(l, ATT_STAGES, ATT_WRITE, ATT_STAGES, ATT_WRITE | ATT_READ); l->att_dirty = false; }
+#define READ_STAGES (VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT)
+#define READ_ACCESS (VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_2_INDEX_READ_BIT | VK_ACCESS_2_UNIFORM_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT)
+static bool res_take(Res **a, int *n, Res *r) { for (int k = 0; k < *n; k++) if (a[k] == r) { a[k] = a[--*n]; return true; } return false; }
+static void att_order(List *l) { bar_flush(l); if (l->att_dirty) mem_barrier(l, ATT_STAGES, ATT_WRITE, ATT_STAGES, ATT_WRITE | ATT_READ); l->att_dirty = false; }
 static void pass_one(List *l, const Desc *d, const Pend *p) { // mở pass chỉ có một đích. p: xóa ngay lúc nạp
     VKL; att_order(l); VkImageAspectFlags as = d->kind == D_DSV ? d->res->aspect : VK_IMAGE_ASPECT_COLOR_BIT, on = p ? p->aspect : 0;
     VkRenderingAttachmentInfo c = attach(d, on & VK_IMAGE_ASPECT_COLOR_BIT ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD, p ? &p->v : NULL), z = attach(d, on & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD, p ? &p->v : NULL), s = attach(d, on & VK_IMAGE_ASPECT_STENCIL_BIT ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD, p ? &p->v : NULL);
     VkRenderingInfo i = VKS(VkRenderingInfo, RENDERING_INFO), .renderArea = { { 0, 0 }, { (u32)d->off, (u32)d->size } }, .layerCount = d->layers, .colorAttachmentCount = d->kind == D_RTV, .pColorAttachments = d->kind == D_RTV ? &c : NULL, .pDepthAttachment = as & VK_IMAGE_ASPECT_DEPTH_BIT ? &z : NULL, .pStencilAttachment = as & VK_IMAGE_ASPECT_STENCIL_BIT ? &s : NULL };
     v->vkCmdBeginRendering(l->cb, &i);
 }
-static void outside(List *l) { // về ngoài pass, và làm hết các clear còn hoãn
-    end_pass(l); VKL; for (int k = 0; k < l->npend; k++) { pass_one(l, &l->pend[k].d, &l->pend[k]); v->vkCmdEndRendering(l->cb); l->att_dirty = true; } l->npend = 0;
+static void outside(List *l) { // về ngoài pass, làm hết các clear còn hoãn, phát rào còn hoãn
+    end_pass(l); VKL; bar_flush(l); for (int k = 0; k < l->npend; k++) { pass_one(l, &l->pend[k].d, &l->pend[k]); v->vkCmdEndRendering(l->cb); l->att_dirty = true; } l->npend = 0;
 }
 static Pend *pend_of(List *l, const Desc *d) { for (int k = 0; k < l->npend; k++) if (l->pend[k].d.h == d->h) return &l->pend[k]; return NULL; }
 static void begin_pass(List *l, u32 nrt, bool depth) {
     if (l->in_pass && l->pass_nrt == nrt && l->pass_ds == depth) return;
     end_pass(l); VKL; Pend keep[9]; int nk = 0; // clear của đích sắp gắn thì gộp, còn lại làm trước
     for (int k = 0; k < l->npend; k++) { bool here = depth && l->ds.h == l->pend[k].d.h; for (u32 i = 0; i < nrt && i < l->nrt; i++) here |= l->rt[i].h == l->pend[k].d.h; if (here) keep[nk++] = l->pend[k]; else { pass_one(l, &l->pend[k].d, &l->pend[k]); v->vkCmdEndRendering(l->cb); l->att_dirty = true; } }
-    memcpy(l->pend, keep, sizeof keep); l->npend = nk; att_order(l);
+    memcpy(l->pend, keep, sizeof keep); l->npend = nk;
+    if (l->ncp && opt_on(OPT_GPU_MERGE)) { // có bản chép chưa rào: rào luôn bây giờ, để rào của chương trình tới giữa pass thì khỏi cắt pass
+        l->bss |= VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT; l->bsa |= VK_ACCESS_2_TRANSFER_WRITE_BIT; l->bds |= READ_STAGES; l->bda |= READ_ACCESS; for (int k = 0; k < l->ncp; k++) if (l->nhz < COUNT(l->hz)) l->hz[l->nhz++] = l->cp[k]; l->ncp = 0; }
+    att_order(l); l->pass_uav = false;
     VkRenderingAttachmentInfo c[8], z = { 0 }, s = { 0 }; u32 w = ~0u, h = ~0u, layers = ~0u; Desc none = { 0 };
-    for (u32 i = 0; i < nrt; i++) { const Desc *d = i < l->nrt ? &l->rt[i] : &none; Pend *p = d->h ? pend_of(l, d) : NULL; c[i] = attach(d, p ? VK_ATTACHMENT_LOAD_OP_CLEAR : d->h ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE, p ? &p->v : NULL); if (d->h) { w = MIN(w, (u32)d->off); h = MIN(h, (u32)d->size); layers = MIN(layers, d->layers); } else c[i].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE; }
+    for (u32 i = 0; i < nrt; i++) { const Desc *d = i < l->nrt ? &l->rt[i] : &none; Pend *p = d->h ? pend_of(l, d) : NULL; bool gone = d->h && l->ngone && res_take(l->gone, &l->ngone, d->res); c[i] = attach(d, p ? VK_ATTACHMENT_LOAD_OP_CLEAR : d->h && !gone ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE, p ? &p->v : NULL); if (gone && !p) opt_count(OPT_GPU_LOAD, d->off * d->size * 4); if (d->h) { w = MIN(w, (u32)d->off); h = MIN(h, (u32)d->size); layers = MIN(layers, d->layers); } else c[i].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE; }
     bool hz = depth && l->ds.h, hs = hz && (l->ds.res->aspect & VK_IMAGE_ASPECT_STENCIL_BIT);
-    if (hz) { Pend *p = pend_of(l, &l->ds); VkImageAspectFlags on = p ? p->aspect : 0; z = attach(&l->ds, on & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD, p ? &p->v : NULL); s = attach(&l->ds, on & VK_IMAGE_ASPECT_STENCIL_BIT ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD, p ? &p->v : NULL); w = MIN(w, (u32)l->ds.off); h = MIN(h, (u32)l->ds.size); layers = MIN(layers, l->ds.layers); }
+    if (hz) { Pend *p = pend_of(l, &l->ds); VkImageAspectFlags on = p ? p->aspect : 0; VkAttachmentLoadOp keep_op = l->ngone && res_take(l->gone, &l->ngone, l->ds.res) ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD; if (keep_op) opt_count(OPT_GPU_LOAD, l->ds.off * l->ds.size * 4); z = attach(&l->ds, on & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_ATTACHMENT_LOAD_OP_CLEAR : keep_op, p ? &p->v : NULL); s = attach(&l->ds, on & VK_IMAGE_ASPECT_STENCIL_BIT ? VK_ATTACHMENT_LOAD_OP_CLEAR : keep_op, p ? &p->v : NULL); w = MIN(w, (u32)l->ds.off); h = MIN(h, (u32)l->ds.size); layers = MIN(layers, l->ds.layers); }
     if (w == ~0u) { w = v->props.limits.maxFramebufferWidth; h = v->props.limits.maxFramebufferHeight; layers = 1; }
     if (l->nso) mem_barrier(l, VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT, VK_ACCESS_2_TRANSFORM_FEEDBACK_WRITE_BIT_EXT | VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT, VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, VK_ACCESS_2_TRANSFORM_FEEDBACK_WRITE_BIT_EXT | VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_READ_BIT_EXT);
     VkRenderingInfo i = VKS(VkRenderingInfo, RENDERING_INFO), .renderArea = { { 0, 0 }, { w, h } }, .layerCount = layers, .colorAttachmentCount = nrt, .pColorAttachments = c, .pDepthAttachment = hz && (l->ds.res->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ? &z : NULL, .pStencilAttachment = hs ? &s : NULL };
     v->vkCmdBeginRendering(l->cb, &i); l->npend = 0; l->in_pass = true; l->pass_nrt = nrt; l->pass_ds = depth;
 }
+static void bind_static(List *l, int comp, u32 at) {
+    Root *r = l->root[comp]; VKL; u32 dyn[64], n = 0; for (u32 k = 1; k <= r->nspill && k <= 64; k++) for (u32 i = 0; i < r->d.np; i++) if (r->d.p[i].spill == k) dyn[n++] = at + r->d.p[i].at;
+    v->vkCmdBindDescriptorSets(l->cb, comp ? VK_PIPELINE_BIND_POINT_COMPUTE : VK_PIPELINE_BIND_POINT_GRAPHICS, r->layout, (u32)l->o.dev->set_static, 1, &r->set, n, dyn);
+}
 static void push_flush(List *l, int comp) {
     Root *r = l->root[comp]; VKL; if (!r) return;
-    if (r->push_size && (l->push_dirty[comp] || l->push_owner != comp)) v->vkCmdPushConstants(l->cb, r->layout, VK_SHADER_STAGE_ALL, 0, r->push_size, l->push[comp]);
-    l->push_dirty[comp] = false; l->push_owner = comp;
+    if (l->push_owner != comp || !opt_on(OPT_GPU_DEDUP)) { l->push_lo[comp] = 0; l->push_hi[comp] = r->push_size; l->push_dirty[comp] = true; }
+    if (l->push_dirty[comp] && l->push_lo[comp] < l->push_hi[comp]) v->vkCmdPushConstants(l->cb, r->layout, VK_SHADER_STAGE_ALL, l->push_lo[comp], l->push_hi[comp] - l->push_lo[comp], (u8 *)l->push[comp] + l->push_lo[comp]);
+    l->push_dirty[comp] = false; l->push_lo[comp] = 256; l->push_hi[comp] = 0; l->push_owner = comp;
+    if (r->nspill && l->over_dirty[comp]) { // hằng tràn đổi giá trị: khối mới trong vòng uniform, chỉ đổi độ lệch động
+        u32 at = ring_get(l, r->block); if (at == ~0u) return;
+        u8 *to = (u8 *)l->o.dev->ring->map + at; for (u32 i = 0; i < r->d.np; i++) if (r->d.p[i].spill) memcpy(to + r->d.p[i].at, (u8 *)l->over[comp] + r->d.p[i].at, r->d.p[i].n * 4);
+        l->over_at[comp] = at; l->over_dirty[comp] = false; if (!l->set_dirty[comp]) bind_static(l, comp, at);
+    }
     if (!l->set_dirty[comp]) return;
     l->set_dirty[comp] = false; VkPipelineBindPoint bp = comp ? VK_PIPELINE_BIND_POINT_COMPUTE : VK_PIPELINE_BIND_POINT_GRAPHICS;
-    for (int k = 0; k < l->o.dev->nsets; k++) { VkDescriptorSet s = k == l->o.dev->set_static ? r->set : k == l->o.dev->set_samp ? (l->heap[1] ? l->heap[1]->set[k] : VK_NULL_HANDLE) : l->heap[0] ? l->heap[0]->set[k] : VK_NULL_HANDLE; if (s) v->vkCmdBindDescriptorSets(l->cb, bp, r->layout, (u32)k, 1, &s, 0, NULL); }
+    for (int k = 0; k < l->o.dev->nsets; k++) { if (k == l->o.dev->set_static && r->nspill) { bind_static(l, comp, l->over_at[comp]); continue; } VkDescriptorSet s = k == l->o.dev->set_static ? r->set : k == l->o.dev->set_samp ? (l->heap[1] ? l->heap[1]->set[k] : VK_NULL_HANDLE) : l->heap[0] ? l->heap[0]->set[k] : VK_NULL_HANDLE; if (s) v->vkCmdBindDescriptorSets(l->cb, bp, r->layout, (u32)k, 1, &s, 0, NULL); }
 }
 static bool strip(u32 t) { return t == 3 || t == 5 || t == 11 || t == 13 || t == 6; }
 static bool prep_draw(List *l, bool indexed) {
-    VKL; Pso *p = l->pso; if (!p || p->compute || !l->root[0]) { warn("lệnh vẽ khi chưa đặt pipeline hoặc root signature"); return false; } if (!l->topo || (indexed && !l->ib.buf)) return false;
+    VKL; Pso *p = l->pso; if (!p || p->compute || !l->root[0]) { warn("lệnh vẽ khi chưa đặt pipeline hoặc root signature"); return false; } if (!p->mesh && (!l->topo || (indexed && !l->ib.buf))) return false;
     begin_pass(l, p->nrt, p->depth);
-    if (l->bound[0] != p) { v->vkCmdBindPipeline(l->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pipe); l->bound[0] = p; l->dyn_dirty = true; }
+    if (l->bound[0] != p) { if (!l->bound[0] || l->bound[0]->topo_type != p->topo_type || l->bound[0]->cut != p->cut) l->dyn_dirty = true; bool same = l->bound[0] && l->bound[0]->pp == p->pp; l->bound[0] = p; VkPipeline h = pipe_get(p->pp); if (!h) { l->bound[0] = NULL; return false; } if (!same) v->vkCmdBindPipeline(l->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, h); } if (p->uav) { l->pass_uav = true; l->ngone = 0; }
     push_flush(l, 0);
     if (l->dyn_dirty) {
         l->dyn_dirty = false; VkViewport vp[16]; VkRect2D sc[16]; u32 n = MAX(l->nvp, 1u); if (!v->f.multiViewport) n = 1; memset(vp, 0, sizeof vp); memset(sc, 0, sizeof sc);
         for (u32 k = 0; k < n; k++) { vp[k] = k < l->nvp ? l->vp[k] : (VkViewport){ 0, 0, 1, 1, 0, 1 }; if (!(vp[k].width > 0)) vp[k].width = 1; vp[k].y += vp[k].height; vp[k].height = -vp[k].height; if (k < l->nsc) sc[k] = l->sc[k]; }
         v->vkCmdSetViewportWithCount(l->cb, n, vp); v->vkCmdSetScissorWithCount(l->cb, n, sc); v->vkCmdSetBlendConstants(l->cb, l->blend); v->vkCmdSetStencilReference(l->cb, VK_STENCIL_FACE_FRONT_AND_BACK, l->sref); v->vkCmdSetDepthBounds(l->cb, l->zmin, l->zmax);
         static const u8 topo[14] = { [1] = VK_PRIMITIVE_TOPOLOGY_POINT_LIST, [2] = VK_PRIMITIVE_TOPOLOGY_LINE_LIST, [3] = VK_PRIMITIVE_TOPOLOGY_LINE_STRIP, [4] = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, [5] = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, [6] = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN, [10] = VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY, [11] = VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY, [12] = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY, [13] = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY };
-        v->vkCmdSetPrimitiveTopology(l->cb, p->topo_type == 4 ? VK_PRIMITIVE_TOPOLOGY_PATCH_LIST : l->topo < 14 ? (VkPrimitiveTopology)topo[l->topo] : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST); v->vkCmdSetPrimitiveRestartEnable(l->cb, p->cut && strip(l->topo));
+        if (!p->mesh) { v->vkCmdSetPrimitiveTopology(l->cb, p->topo_type == 4 ? VK_PRIMITIVE_TOPOLOGY_PATCH_LIST : l->topo < 14 ? (VkPrimitiveTopology)topo[l->topo] : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST); v->vkCmdSetPrimitiveRestartEnable(l->cb, p->cut && strip(l->topo)); }
     }
     if (l->vb_lo < l->vb_hi) {
         u32 most = MIN(32u, v->props.limits.maxVertexInputBindings);
@@ -957,33 +1221,59 @@ static bool prep_draw(List *l, bool indexed) {
 }
 static bool prep_dispatch(List *l) {
     VKL; Pso *p = l->pso; if (!p || !p->compute || !l->root[1]) { warn("Dispatch khi chưa đặt pipeline compute hoặc root signature"); return false; }
-    outside(l); if (l->bound[1] != p) { v->vkCmdBindPipeline(l->cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->pipe); l->bound[1] = p; } push_flush(l, 1); return true;
+    outside(l); l->ngone = 0; if (l->bound[1] != p) { VkPipeline h = pipe_get(p->pp); if (!h) return false; l->bound[1] = p; v->vkCmdBindPipeline(l->cb, VK_PIPELINE_BIND_POINT_COMPUTE, h); } push_flush(l, 1); return true;
 }
 // Lệnh được phép nằm trong bundle đi qua một chỗ: danh sách thường thì làm ngay, bundle thì ghi lại để phát sau
-enum { C_PSO, C_TOPO, C_VB, C_IB, C_ROOT, C_TABLE, C_CONST, C_ADDR, C_DRAW, C_DRAWI, C_DISPATCH, C_INDIRECT, C_HEAPS, C_BLEND, C_SREF, C_BOUNDS };
+enum { C_PSO, C_TOPO, C_VB, C_IB, C_ROOT, C_TABLE, C_CONST, C_ADDR, C_DRAW, C_DRAWI, C_DISPATCH, C_INDIRECT, C_HEAPS, C_BLEND, C_SREF, C_BOUNDS, C_MESH };
 static void indirect(List *l, const u64 *a) {
-    VKL; Sig *s = (Sig *)a[0]; u32 most = (u32)a[1]; Res *b = (Res *)a[2], *cr = (Res *)a[4]; u64 off = a[3] + s->off, coff = a[5]; u32 need = s->kind == 0 ? 16 : s->kind == 1 ? 20 : 12;
-    if (!most || off >= b->d.w || b->d.w - off < need) return;
-    most = (u32)MIN((u64)most, (b->d.w - off - need) / s->stride + 1); if (cr && (coff >= cr->d.w || cr->d.w - coff < 4)) return;
-    if (s->kind == 2) { if (!prep_dispatch(l)) return; if (cr) warn("ExecuteIndirect: Dispatch có bộ đếm, chạy đủ số tối đa"); for (u32 k = 0; k < most; k++) v->vkCmdDispatchIndirect(l->cb, b->buf, off + (u64)k * s->stride); return; }
+    VKL; Device *dev = l->o.dev; Sig *s = (Sig *)a[0]; u32 most = (u32)a[1]; Res *b = (Res *)a[2], *cr = (Res *)a[4]; u64 off = a[3], coff = a[5]; u32 need = s->kind == 0 ? 16 : s->kind == 1 ? 20 : 12; bool comp = s->kind == 2;
+    if (!most || off >= b->d.w || b->d.w - off < s->off + need) return;
+    most = (u32)MIN((u64)most, (b->d.w - off - s->off - need) / s->stride + 1); if (cr && (coff >= cr->d.w || cr->d.w - coff < 4)) return;
+    Root *rt = l->root[comp]; bool zero = cr && s->kind != 10 && (comp || !v->f12.drawIndirectCount), per = s->npat != 0; if (per && (!s->root || !rt || rt->want != s->root->want || rt->d.np != s->root->d.np)) { warn("ExecuteIndirect: root signature đang gắn khác với command signature"); return; }
+    if (per && s->kind == 10) { warn("ExecuteIndirect mesh đổi hằng root: chưa làm"); return; }
+    if (zero || per) { // chép tham số ra chỗ tạm bằng compute: lệnh vượt bộ đếm thành lệnh rỗng, hằng root trải riêng cho từng lệnh
+        if (most > 65536) { warn("ExecuteIndirect tối đa %u lệnh: chỉ chạy 65536", most); most = 65536; } if ((s->off + need + off) & 3 || !help_open(dev)) return;
+        Pso *p = l->pso; if (!p || p->compute != comp || !rt) return;
+        outside(l); Res *t = tmp_get(l, (u64)most * need, 1); if (!t) return;
+        Help h = { .src = b->va + off, .dst = t->va, .cnt = cr ? cr->va + coff : 0, .n = most, .stride = s->stride / 4, .words = need / 4, .skip = s->off / 4 }; h.root = h.base = h.pat = h.src; u32 ring = 0, step = (u32)align_up(rt->block, 256);
+        if (per) {
+            u32 np = 0, pat[256][3]; for (u32 k = 0; k < s->npat; k++) { const RsParam *q = &rt->d.p[s->pat[k][1]]; pat[np][0] = s->pat[k][0]; pat[np][1] = q->at / 4 + s->pat[k][2]; pat[np++][2] = s->pat[k][3]; }
+            ring = ring_get(l, step * most); Res *up = tmp_get(l, 8192, 2); if (ring == ~0u || !up || !up->map) return;
+            memcpy(up->map, pat, np * 12); memcpy((u8 *)up->map + 4096, l->over[comp], rt->block); memcpy((u8 *)up->map + 4092, &most, 4); if (!cr) h.cnt = up->va + 4092; h.root = dev->ring->va + ring; h.base = up->va + 4096; h.pat = up->va; h.step = step / 4; h.rwords = rt->block / 4; h.npat = np;
+        }
+        help_run(l, &h, most, VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_UNIFORM_READ_BIT);
+        if (comp ? !prep_dispatch(l) : !prep_draw(l, s->kind == 1)) return;
+        if (!per && !comp) { cr = NULL; b = t; off = 0; u32 st = need, one = v->f.multiDrawIndirect ? MIN(most, v->props.limits.maxDrawIndirectCount) : 1; for (u32 k = 0; k < most; k += one) { u32 n = MIN(one, most - k); if (s->kind) v->vkCmdDrawIndexedIndirect(l->cb, b->buf, (u64)k * st, n, st); else v->vkCmdDrawIndirect(l->cb, b->buf, (u64)k * st, n, st); } return; }
+        for (u32 k = 0; k < most; k++) { if (per) bind_static(l, comp, ring + k * step); if (comp) v->vkCmdDispatchIndirect(l->cb, t->buf, (u64)k * need); else if (s->kind) v->vkCmdDrawIndexedIndirect(l->cb, t->buf, (u64)k * need, 1, need); else v->vkCmdDrawIndirect(l->cb, t->buf, (u64)k * need, 1, need); }
+        if (per) l->over_dirty[comp] = true; // Windows trả các hằng về giá trị trước lệnh; khối cũ đã bị thay nên gắn lại
+        return;
+    }
+    off += s->off;
+    if (comp) { if (!prep_dispatch(l)) return; for (u32 k = 0; k < most; k++) v->vkCmdDispatchIndirect(l->cb, b->buf, off + (u64)k * s->stride); return; }
     if (!prep_draw(l, s->kind == 1)) return;
-    if (cr && v->f12.drawIndirectCount) { if (s->kind) v->vkCmdDrawIndexedIndirectCount(l->cb, b->buf, off, cr->buf, coff, most, s->stride); else v->vkCmdDrawIndirectCount(l->cb, b->buf, off, cr->buf, coff, most, s->stride); return; }
+    if (s->kind == 10) { if (cr && dev->mesh_count) dev->mesh_count(l->cb, b->buf, off, cr->buf, coff, most, s->stride); else dev->mesh_indirect(l->cb, b->buf, off, most, s->stride); return; }
+    if (cr) { if (s->kind) v->vkCmdDrawIndexedIndirectCount(l->cb, b->buf, off, cr->buf, coff, most, s->stride); else v->vkCmdDrawIndirectCount(l->cb, b->buf, off, cr->buf, coff, most, s->stride); return; }
     u32 step = v->f.multiDrawIndirect ? MIN(most, v->props.limits.maxDrawIndirectCount) : 1; for (u32 k = 0; k < most; k += step) { u32 n = MIN(step, most - k); if (s->kind) v->vkCmdDrawIndexedIndirect(l->cb, b->buf, off + (u64)k * s->stride, n, s->stride); else v->vkCmdDrawIndirect(l->cb, b->buf, off + (u64)k * s->stride, n, s->stride); }
+}
+static void push_set(List *l, int k, u32 at, const void *p, u32 n) { // at: byte trong khối push constant
+    u8 *to = (u8 *)l->push[k] + at; if (l->push_owner == k && !memcmp(to, p, n) && opt_on(OPT_GPU_DEDUP)) { l->dup++; return; }
+    memcpy(to, p, n); l->push_lo[k] = MIN(l->push_lo[k], at); l->push_hi[k] = MAX(l->push_hi[k], at + n); l->push_dirty[k] = true;
 }
 static void set_vb(List *l, Vb *x, u64 va, u32 size, u32 stride) { u64 off = 0; Res *r = va_find(l->o.dev, va, &off); *x = (Vb){ r ? (u64)r->buf : 0, off, r ? (u32)MIN((u64)size, r->size - off) : 0, stride, r != NULL }; }
 static void exec(List *l, int op, const u64 *a, const void *data, u32 n) {
     VKL;
     switch (op) {
-    case C_PSO: l->pso = (Pso *)a[0]; break;
+    case C_PSO: if (l->pso == (Pso *)a[0]) l->dup++; l->pso = (Pso *)a[0]; break;
     case C_TOPO: if (l->topo != (u32)a[0]) { l->topo = (u32)a[0]; l->dyn_dirty = true; } break;
-    case C_VB: { const struct { u64 at; u32 size, stride; } *w = data; u32 at = (u32)a[0], k = (u32)a[1]; for (u32 i = 0; i < k; i++) { if (w) set_vb(l, &l->vb[at + i], w[i].at, w[i].size, w[i].stride); else memset(&l->vb[at + i], 0, sizeof(Vb)); } l->vb_lo = MIN(l->vb_lo, at); l->vb_hi = MAX(l->vb_hi, at + k); break; }
-    case C_IB: set_vb(l, &l->ib, a[0], (u32)a[1], 0); l->ib_type = a[2] == 57 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32; l->ib_dirty = true; break;
-    case C_ROOT: { int k = (int)a[0]; if (l->root[k] == (Root *)a[1]) break; l->root[k] = (Root *)a[1]; memset(l->push[k], 0, sizeof l->push[k]); l->push_dirty[k] = l->set_dirty[k] = true; break; }
+    case C_VB: { const struct { u64 at; u32 size, stride; } *w = data; u32 at = (u32)a[0], k = (u32)a[1]; if (opt_on(OPT_GPU_DEDUP)) { if (w && !memcmp(&l->vraw[at], w, k * sizeof *w)) { l->dup++; break; } if (w) memcpy(&l->vraw[at], w, k * sizeof *w); else memset(&l->vraw[at], 0, k * sizeof *w); }
+        for (u32 i = 0; i < k; i++) { if (w) set_vb(l, &l->vb[at + i], w[i].at, w[i].size, w[i].stride); else memset(&l->vb[at + i], 0, sizeof(Vb)); } l->vb_lo = MIN(l->vb_lo, at); l->vb_hi = MAX(l->vb_hi, at + k); break; }
+    case C_IB: if (opt_on(OPT_GPU_DEDUP) && l->iraw.at && l->iraw.at == a[0] && l->iraw.size == (u32)a[1] && l->iraw.fmt == (u32)a[2]) { l->dup++; break; } l->iraw.at = a[0]; l->iraw.size = (u32)a[1]; l->iraw.fmt = (u32)a[2]; set_vb(l, &l->ib, a[0], (u32)a[1], 0); l->ib_type = a[2] == 57 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32; l->ib_dirty = true; break;
+    case C_ROOT: { int k = (int)a[0]; if (l->root[k] == (Root *)a[1]) { l->dup++; break; } l->root[k] = (Root *)a[1]; memset(l->push[k], 0, sizeof l->push[k]); l->push_lo[k] = 0; l->push_hi[k] = l->root[k]->push_size; l->push_dirty[k] = l->set_dirty[k] = l->over_dirty[k] = true; memset(l->over[k], 0, l->root[k]->block); break; }
     case C_TABLE: case C_ADDR: case C_CONST: {
-        int k = (int)a[0]; Root *r = l->root[k]; u32 i = (u32)a[1]; if (!r || i >= r->d.np) { warn("tham số root %u không có", i); break; } const RsParam *p = &r->d.p[i]; u8 *at = (u8 *)l->push[k] + p->push;
-        if (op == C_TABLE && !p->type) { u32 ix = 0; bool samp = p->nr && r->d.r[p->r0].type == 3; DHeap *h = l->heap[samp]; if (h && a[2] >= (u64)h->at && a[2] < (u64)(h->at + h->d.n)) ix = (u32)((a[2] - (u64)h->at) / sizeof(Desc)); else warn("bảng descriptor nằm ngoài heap đang gắn"); memcpy(at, &ix, 4); l->push_dirty[k] = true; }
-        else if (op == C_ADDR && p->type >= 2) { memcpy(at, &a[2], 8); l->push_dirty[k] = true; }
-        else if (op == C_CONST && p->type == 1 && a[2] <= p->n && n / 4 <= p->n - a[2]) { memcpy(at + 4 * a[2], data, n); l->push_dirty[k] = true; }
+        int k = (int)a[0]; Root *r = l->root[k]; u32 i = (u32)a[1]; if (!r || i >= r->d.np) { warn("tham số root %u không có", i); break; } const RsParam *p = &r->d.p[i];
+        if (op == C_TABLE && !p->type) { u32 ix = 0; bool samp = p->nr && r->d.r[p->r0].type == 3; DHeap *h = l->heap[samp]; if (h && a[2] >= (u64)h->at && a[2] < (u64)(h->at + h->d.n)) ix = (u32)((a[2] - (u64)h->at) / sizeof(Desc)); else warn("bảng descriptor nằm ngoài heap đang gắn"); push_set(l, k, p->push, &ix, 4); }
+        else if (op == C_ADDR && p->type >= 2) push_set(l, k, p->push, &a[2], 8);
+        else if (op == C_CONST && p->type == 1 && a[2] <= p->n && n / 4 <= p->n - a[2]) { if (p->spill) { u8 *to = (u8 *)l->over[k] + p->at + 4 * a[2]; if (!opt_on(OPT_GPU_DEDUP) || l->over_dirty[k] || memcmp(to, data, n)) { memcpy(to, data, n); l->over_dirty[k] = true; } else l->dup++; } else push_set(l, k, p->push + 4 * (u32)a[2], data, n); }
         else warn("đặt tham số root %u sai loại hoặc quá cỡ", i);
         break;
     }
@@ -991,7 +1281,8 @@ static void exec(List *l, int op, const u64 *a, const void *data, u32 n) {
     case C_DRAWI: if (a[0] && a[1] && prep_draw(l, true)) v->vkCmdDrawIndexed(l->cb, (u32)a[0], (u32)a[1], (u32)a[2], (i32)a[3], (u32)a[4]); break;
     case C_DISPATCH: { const u32 *m = v->props.limits.maxComputeWorkGroupCount; if (a[0] && a[1] && a[2] && a[0] <= m[0] && a[1] <= m[1] && a[2] <= m[2] && prep_dispatch(l)) v->vkCmdDispatch(l->cb, (u32)a[0], (u32)a[1], (u32)a[2]); break; }
     case C_INDIRECT: indirect(l, a); break;
-    case C_HEAPS: l->heap[0] = (DHeap *)a[0]; l->heap[1] = (DHeap *)a[1]; l->set_dirty[0] = l->set_dirty[1] = true; break;
+    case C_MESH: if (a[0] && a[1] && a[2] && l->pso && l->pso->mesh && prep_draw(l, false)) l->o.dev->mesh_draw(l->cb, (u32)a[0], (u32)a[1], (u32)a[2]); break;
+    case C_HEAPS: if (l->heap[0] == (DHeap *)a[0] && l->heap[1] == (DHeap *)a[1] && opt_on(OPT_GPU_DEDUP)) { l->dup++; break; } l->heap[0] = (DHeap *)a[0]; l->heap[1] = (DHeap *)a[1]; l->set_dirty[0] = l->set_dirty[1] = true; break;
     case C_BLEND: memcpy(l->blend, data, 16); l->dyn_dirty = true; break;
     case C_SREF: l->sref = (u32)a[0]; l->dyn_dirty = true; break;
     case C_BOUNDS: memcpy(&l->zmin, &a[0], 4); memcpy(&l->zmax, &a[1], 4); l->dyn_dirty = true; break;
@@ -1028,8 +1319,8 @@ F(cl_OMSetBlendFactor) { static const float one[4] = { 1, 1, 1, 1 }; CMD(L, C_BL
 F(cl_OMSetStencilRef) { CMD(L, C_SREF, NULL, 0, U32(1)); return 0; }
 F(cl_OMSetDepthBounds) { float a = argf(c, 1), b = argf(c, 2); u64 x = 0, y = 0; memcpy(&x, &a, 4); memcpy(&y, &b, 4); CMD(L, C_BOUNDS, NULL, 0, x, y); return 0; }
 F(cl_ExecuteBundle) { DIRECT; List *b = as(P(void, 1), K_LIST); if (!b || !b->bundle || b->open) return 0; for (Rec *r = b->rec; r; r = r->next) exec(L, r->op, r->a, r->n ? r->data : NULL, r->n); return 0; }
-F(cl_RSSetViewports) { DIRECT; u32 n = MIN(U32(1), 16u); if (!P(void, 2)) return 0; memcpy(L->vp, P(void, 2), n * sizeof(VkViewport)); L->nvp = n; L->dyn_dirty = true; return 0; }
-F(cl_RSSetScissorRects) { DIRECT; u32 n = MIN(U32(1), 16u); const Rect *r = P(Rect, 2); if (!r) return 0; for (u32 k = 0; k < n; k++) { i32 x = MAX(r[k].l, 0), y = MAX(r[k].t, 0); L->sc[k] = (VkRect2D){ { x, y }, { r[k].r > x ? (u32)(r[k].r - x) : 0, r[k].b > y ? (u32)(r[k].b - y) : 0 } }; } L->nsc = n; L->dyn_dirty = true; return 0; }
+F(cl_RSSetViewports) { DIRECT; u32 n = MIN(U32(1), 16u); if (!P(void, 2)) return 0; if (n == L->nvp && !memcmp(L->vp, P(void, 2), n * sizeof(VkViewport)) && opt_on(OPT_GPU_DEDUP)) { L->dup++; return 0; } memcpy(L->vp, P(void, 2), n * sizeof(VkViewport)); L->nvp = n; L->dyn_dirty = true; return 0; }
+F(cl_RSSetScissorRects) { DIRECT; u32 n = MIN(U32(1), 16u); const Rect *r = P(Rect, 2); if (!r) return 0; bool same = n == L->nsc && opt_on(OPT_GPU_DEDUP); for (u32 k = 0; k < n; k++) { i32 x = MAX(r[k].l, 0), y = MAX(r[k].t, 0); VkRect2D q = { { x, y }, { r[k].r > x ? (u32)(r[k].r - x) : 0, r[k].b > y ? (u32)(r[k].b - y) : 0 } }; same = same && !memcmp(&q, &L->sc[k], sizeof q); L->sc[k] = q; } if (same) { L->dup++; return 0; } L->nsc = n; L->dyn_dirty = true; return 0; }
 static Desc target_at(u64 h) { Desc d = { 0 }; if (h && !(h & 63)) d = *(Desc *)h; if (d.kind != D_RTV && d.kind != D_DSV) memset(&d, 0, sizeof d); return d; }
 static void set_targets(List *l, u32 n, const Desc *rt, Desc ds) {
     if (ds.kind != D_DSV) memset(&ds, 0, sizeof ds);
@@ -1055,7 +1346,8 @@ F(cl_ClearDepthStencilView) { DIRECT; Desc d = target_at(arg(c, 1)); if (d.kind 
 
 // ---- chép ----
 static void xfer(List *l, Res *to) { // đứng trước mỗi lệnh chép: hai lần ghi liền nhau vào cùng tài nguyên phải đúng thứ tự
-    outside(l); bool again = l->nxd == COUNT(l->xd); for (int k = 0; k < l->nxd; k++) again |= l->xd[k] == to;
+    outside(l); if (l->nhz) res_take(l->hz, &l->nhz, to); if (l->ngone) res_take(l->gone, &l->ngone, to); int have = 0; while (have < l->ncp && l->cp[have] != to) have++; if (have == l->ncp && l->ncp < COUNT(l->cp)) l->cp[l->ncp++] = to;
+    bool again = l->nxd == COUNT(l->xd); for (int k = 0; k < l->nxd; k++) again |= l->xd[k] == to;
     if (again) { mem_barrier(l, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT); l->nxd = 0; } l->xd[l->nxd++] = to;
 }
 static void copy_buf(List *l, Res *d, u64 doff, Res *s, u64 soff, u64 n) {
@@ -1063,12 +1355,18 @@ static void copy_buf(List *l, Res *d, u64 doff, Res *s, u64 soff, u64 n) {
     xfer(l, d); VkBufferCopy2 r = VKS(VkBufferCopy2, BUFFER_COPY_2), .srcOffset = soff, .dstOffset = doff, .size = n }; VkCopyBufferInfo2 i = VKS(VkCopyBufferInfo2, COPY_BUFFER_INFO_2), .srcBuffer = s->buf, .dstBuffer = d->buf, .regionCount = 1, .pRegions = &r }; v->vkCmdCopyBuffer2(l->cb, &i);
 }
 F(cl_CopyBufferRegion) { DIRECT; copy_buf(L, as(P(void, 1), K_RES), arg(c, 2), as(P(void, 3), K_RES), arg(c, 4), arg(c, 5)); return 0; }
+static bool plane_foot(const Res *r, u32 sub, const DxFmt *f, u32 *bytes) { VkImageAspectFlags a = sub_layers(r, sub).aspectMask; if (a == VK_IMAGE_ASPECT_STENCIL_BIT) { *bytes = 1; return true; } if (a == VK_IMAGE_ASPECT_DEPTH_BIT) { *bytes = r->fmt == VK_FORMAT_D16_UNORM ? 2 : 4; return true; } *bytes = f->bytes; return f->bytes != 0; }
 static void copy_img(List *l, Res *d, u32 ds, VkOffset3D at, Res *s, u32 ss, VkOffset3D from, VkExtent3D x) {
     VKL; VkImageCopy2 r = VKS(VkImageCopy2, IMAGE_COPY_2), .srcSubresource = sub_layers(s, ss), .dstSubresource = sub_layers(d, ds), .srcOffset = from, .dstOffset = at, .extent = x };
-    if (r.srcSubresource.aspectMask != r.dstSubresource.aspectMask) { warn("chép thẳng giữa ảnh màu và ảnh chiều sâu chưa làm"); return; }
+    if (r.srcSubresource.aspectMask != r.dstSubresource.aspectMask) { // Vulkan không cho chép thẳng giữa màu và chiều sâu: đi qua một buffer tạm
+        u32 bs = 0, bd = 0; if (!plane_foot(s, ss, s->f, &bs) || !plane_foot(d, ds, d->f, &bd) || bs != bd || s->d.samples > 1) { warn("chép giữa ảnh màu và chiều sâu khác cỡ ô"); return; }
+        Res *t = tmp_get(l, (u64)x.width * x.height * x.depth * bs, 1); if (!t) return;
+        VkBufferImageCopy2 q = VKS(VkBufferImageCopy2, BUFFER_IMAGE_COPY_2), .imageSubresource = r.srcSubresource, .imageOffset = from, .imageExtent = x }; VkCopyImageToBufferInfo2 o = VKS(VkCopyImageToBufferInfo2, COPY_IMAGE_TO_BUFFER_INFO_2), .srcImage = s->img, .srcImageLayout = VK_IMAGE_LAYOUT_GENERAL, .dstBuffer = t->buf, .regionCount = 1, .pRegions = &q }; v->vkCmdCopyImageToBuffer2(l->cb, &o);
+        mem_barrier(l, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT); q.imageSubresource = r.dstSubresource; q.imageOffset = at;
+        VkCopyBufferToImageInfo2 e = VKS(VkCopyBufferToImageInfo2, COPY_BUFFER_TO_IMAGE_INFO_2), .srcBuffer = t->buf, .dstImage = d->img, .dstImageLayout = VK_IMAGE_LAYOUT_GENERAL, .regionCount = 1, .pRegions = &q }; v->vkCmdCopyBufferToImage2(l->cb, &e); return;
+    }
     VkCopyImageInfo2 i = VKS(VkCopyImageInfo2, COPY_IMAGE_INFO_2), .srcImage = s->img, .srcImageLayout = VK_IMAGE_LAYOUT_GENERAL, .dstImage = d->img, .dstImageLayout = VK_IMAGE_LAYOUT_GENERAL, .regionCount = 1, .pRegions = &r }; v->vkCmdCopyImage2(l->cb, &i);
 }
-static bool plane_foot(const Res *r, u32 sub, const DxFmt *f, u32 *bytes) { VkImageAspectFlags a = sub_layers(r, sub).aspectMask; if (a == VK_IMAGE_ASPECT_STENCIL_BIT) { *bytes = 1; return true; } if (a == VK_IMAGE_ASPECT_DEPTH_BIT) { *bytes = r->fmt == VK_FORMAT_D16_UNORM ? 2 : 4; return true; } *bytes = f->bytes; return f->bytes != 0; }
 F(cl_CopyTextureRegion) {
     DIRECT; List *l = L; VKL; const TexLoc *d = P(TexLoc, 1), *s = P(TexLoc, 5); const Box *b = P(Box, 6); if (!d || !s) return 0; Res *dr = as(d->res, K_RES), *sr = as(s->res, K_RES); if (!dr || !sr) return 0; u32 x = U32(2), y = U32(3), z = U32(4);
     if (b && (b->r <= b->l || b->b <= b->t || b->k <= b->f)) return 0;
@@ -1079,7 +1377,12 @@ F(cl_CopyTextureRegion) {
         if (x >= dx.width || y >= dx.height || z >= dx.depth || sx.width > align_up(dx.width, dr->f->bw) - x || sx.height > align_up(dx.height, dr->f->bh) - y || sx.depth > dx.depth - z) { warn("CopyTextureRegion ra ngoài ảnh đích"); return 0; }
         xfer(l, dr); copy_img(l, dr, d->u.sub, (VkOffset3D){ (i32)x, (i32)y, (i32)z }, sr, s->u.sub, from, sx); return 0;
     }
-    if (dr->buf && sr->buf) { warn("CopyTextureRegion giữa hai buffer chưa làm"); return 0; }
+    if (dr->buf && sr->buf) { // hai footprint: chép từng hàng
+        if (d->type != 1 || s->type != 1) return 0;
+        const Footprint *fs = &s->u.p.f, *fd = &d->u.p.f; const DxFmt *q = dx_format(fs->fmt); if (!q || !q->bytes) return 0; u32 bw = MAX(q->bw, 1u), bh = MAX(q->bh, 1u); Box all = { 0, 0, 0, fs->w, fs->h, fs->d }; if (!b) b = &all; u64 n = (u64)((b->r - b->l + bw - 1) / bw) * q->bytes; if ((u64)(b->b - b->t) * (b->k - b->f) > 1 << 20) return 0;
+        for (u32 w = 0; w < b->k - b->f; w++) for (u32 h = 0; h < (b->b - b->t + bh - 1) / bh; h++) copy_buf(l, dr, d->u.p.off + (u64)(z + w) * fd->pitch * ((fd->h + bh - 1) / bh) + (u64)(y / bh + h) * fd->pitch + (u64)(x / bw) * q->bytes, sr, s->u.p.off + (u64)(b->f + w) * fs->pitch * ((fs->h + bh - 1) / bh) + (u64)(b->t / bh + h) * fs->pitch + (u64)(b->l / bw) * q->bytes, n);
+        return 0;
+    }
     bool up = dr->img != VK_NULL_HANDLE; Res *img = up ? dr : sr, *buf = up ? sr : dr; const TexLoc *it = up ? d : s, *bt = up ? s : d; if (it->type || bt->type != 1 || it->u.sub >= res_subs(img)) return 0;
     const Footprint *f = &bt->u.p.f; const DxFmt *ff = dx_format(f->fmt); u32 bytes; if (!ff || !plane_foot(img, it->u.sub, ff, &bytes) || f->pitch % bytes) { warn("footprint sai"); return 0; } bool depth = img->aspect != VK_IMAGE_ASPECT_COLOR_BIT; u32 bw = depth ? 1 : MAX(ff->bw, 1u), bh = depth ? 1 : MAX(ff->bh, 1u);
     VkExtent3D mx = mip_size(img, it->u.sub % img->d.mips), size; VkOffset3D io; u64 bo = bt->u.p.off;
@@ -1097,16 +1400,24 @@ F(cl_CopyResource) {
     DIRECT; Res *d = as(P(void, 1), K_RES), *s = as(P(void, 2), K_RES); if (!d || !s || d == s) return 0; if (d->buf && s->buf) { copy_buf(L, d, 0, s, 0, MIN(d->d.w, s->d.w)); return 0; }
     if (!d->img || !s->img || res_subs(d) != res_subs(s) || d->d.w != s->d.w || d->d.h != s->d.h || d->d.samples != s->d.samples) { warn("CopyResource giữa hai tài nguyên khác cỡ"); return 0; } xfer(L, d); for (u32 k = 0; k < res_subs(d); k++) copy_img(L, d, k, (VkOffset3D){ 0, 0, 0 }, s, k, (VkOffset3D){ 0, 0, 0 }, mip_size(d, k % d->d.mips)); return 0;
 }
-static void resolve(List *l, Res *d, u32 ds, i32 dx, i32 dy, Res *s, u32 ss, const Rect *q) {
+static void resolve(List *l, Res *d, u32 ds, i32 dx, i32 dy, Res *s, u32 ss, const Rect *q, u32 mode) { // mode: D3D12_RESOLVE_MODE
     VKL; if (!d || !s || !d->img || !s->img || ds >= res_subs(d) || ss >= res_subs(s)) return; VkExtent3D x = mip_size(s, ss % s->d.mips), y = mip_size(d, ds % d->d.mips); VkOffset3D o = { 0, 0, 0 };
-    if (d->aspect != VK_IMAGE_ASPECT_COLOR_BIT || s->aspect != d->aspect) { warn("resolve ảnh chiều sâu chưa làm"); return; }
+    if (s->aspect != d->aspect) { warn("resolve giữa ảnh màu và ảnh chiều sâu: định dạng không khớp"); return; }
     if (q && q->r > q->l && q->b > q->t) { o.x = MAX(q->l, 0); o.y = MAX(q->t, 0); x.width = MIN((u32)q->r, x.width) - (u32)MIN((u32)o.x, x.width); x.height = MIN((u32)q->b, x.height) - (u32)MIN((u32)o.y, x.height); } if (dx < 0 || dy < 0 || (u32)dx >= y.width || (u32)dy >= y.height) return;
     x.width = MIN(x.width, y.width - (u32)dx); x.height = MIN(x.height, y.height - (u32)dy); if (!x.width || !x.height) return;
     xfer(l, d); VkImageResolve2 r = VKS(VkImageResolve2, IMAGE_RESOLVE_2), .srcSubresource = sub_layers(s, ss), .srcOffset = o, .dstSubresource = sub_layers(d, ds), .dstOffset = { dx, dy, 0 }, .extent = x }; if (s->d.samples == 1) { copy_img(l, d, ds, r.dstOffset, s, ss, o, x); return; }
+    if (s->aspect != VK_IMAGE_ASPECT_COLOR_BIT) { // chiều sâu: driver gộp mẫu lúc đóng pass
+        if (dx != o.x || dy != o.y) { warn("resolve chiều sâu sang chỗ khác trong ảnh: chưa làm"); return; }
+        VkImageAspectFlags as = r.srcSubresource.aspectMask; VkImageViewCreateInfo vi = { .viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY, .format = s->fmt, .subresourceRange = { s->aspect, r.srcSubresource.mipLevel, 1, r.srcSubresource.baseArrayLayer, 1 } }, vo = vi; vo.subresourceRange.baseMipLevel = r.dstSubresource.mipLevel; vo.subresourceRange.baseArrayLayer = r.dstSubresource.baseArrayLayer;
+        View *a = view_get(s, &vi, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, NULL), *b = view_get(d, &vo, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, NULL); if (!a || !b) return; VkResolveModeFlags can = as & VK_IMAGE_ASPECT_STENCIL_BIT ? v->props12.supportedStencilResolveModes : v->props12.supportedDepthResolveModes; VkResolveModeFlagBits m = mode == 1 ? VK_RESOLVE_MODE_MIN_BIT : mode == 2 ? VK_RESOLVE_MODE_MAX_BIT : VK_RESOLVE_MODE_AVERAGE_BIT; if (!(can & m)) { warn("driver không gộp mẫu chiều sâu kiểu %u: lấy mẫu số 0", mode); m = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT; }
+        mem_barrier(l, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, ATT_STAGES, ATT_READ | ATT_WRITE); VkRenderingAttachmentInfo z = VKS(VkRenderingAttachmentInfo, RENDERING_ATTACHMENT_INFO), .imageView = a->iv, .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .resolveMode = m, .resolveImageView = b->iv, .resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE };
+        VkRenderingInfo ri = VKS(VkRenderingInfo, RENDERING_INFO), .renderArea = { { o.x, o.y }, { x.width, x.height } }, .layerCount = 1, .pDepthAttachment = as & VK_IMAGE_ASPECT_DEPTH_BIT ? &z : NULL, .pStencilAttachment = as & VK_IMAGE_ASPECT_STENCIL_BIT ? &z : NULL }; v->vkCmdBeginRendering(l->cb, &ri); v->vkCmdEndRendering(l->cb); mem_barrier(l, ATT_STAGES, ATT_WRITE, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT); return;
+    }
+    if (mode == 1 || mode == 2) warn("gộp mẫu màu kiểu nhỏ nhất, lớn nhất: dùng trung bình");
     VkResolveImageInfo2 i = VKS(VkResolveImageInfo2, RESOLVE_IMAGE_INFO_2), .srcImage = s->img, .srcImageLayout = VK_IMAGE_LAYOUT_GENERAL, .dstImage = d->img, .dstImageLayout = VK_IMAGE_LAYOUT_GENERAL, .regionCount = 1, .pRegions = &r }; v->vkCmdResolveImage2(l->cb, &i);
 }
-F(cl_ResolveSubresource) { DIRECT; resolve(L, as(P(void, 1), K_RES), U32(2), 0, 0, as(P(void, 3), K_RES), U32(4), NULL); return 0; }
-F(cl_ResolveSubresourceRegion) { DIRECT; if (U32(9) > 1 && U32(9) != 3) warn("ResolveSubresourceRegion kiểu %u: dùng trung bình", U32(9)); resolve(L, as(P(void, 1), K_RES), U32(2), I32(3), I32(4), as(P(void, 5), K_RES), U32(6), P(Rect, 7)); return 0; }
+F(cl_ResolveSubresource) { DIRECT; resolve(L, as(P(void, 1), K_RES), U32(2), 0, 0, as(P(void, 3), K_RES), U32(4), NULL, 3); return 0; }
+F(cl_ResolveSubresourceRegion) { DIRECT; resolve(L, as(P(void, 1), K_RES), U32(2), I32(3), I32(4), as(P(void, 5), K_RES), U32(6), P(Rect, 7), U32(9)); return 0; }
 F(cl_AtomicCopy32) { DIRECT; copy_buf(L, as(P(void, 1), K_RES), arg(c, 2), as(P(void, 3), K_RES), arg(c, 4), 4); return 0; }
 F(cl_AtomicCopy64) { DIRECT; copy_buf(L, as(P(void, 1), K_RES), arg(c, 2), as(P(void, 3), K_RES), arg(c, 4), 8); return 0; }
 F(cl_WriteBufferImmediate) { DIRECT; List *l = L; VKL; const struct { u64 at; u32 val; u32 pad; } *w = P(void, 2); for (u32 k = 0; w && k < U32(1); k++) { u64 off; Res *r = va_find(l->o.dev, w[k].at, &off); if (!r || (off & 3) || r->d.w - off < 4) continue; outside(l); v->vkCmdUpdateBuffer(l->cb, r->buf, off, 4, &w[k].val); } return 0; }
@@ -1129,7 +1440,7 @@ static u64 clear_uav(List *l, const Desc *d, Res *r, const u32 *val, bool is_flo
 }
 F(cl_ClearUnorderedAccessViewUint) { DIRECT; return clear_uav(L, P(Desc, 2), as(P(void, 3), K_RES), P(u32, 4), false); }
 F(cl_ClearUnorderedAccessViewFloat) { DIRECT; return clear_uav(L, P(Desc, 2), as(P(void, 3), K_RES), P(u32, 4), true); }
-F(cl_DiscardResource) { DIRECT; Res *r = as(P(void, 1), K_RES); if (r && r->img && !P(void, 2)) { outside(L); image_general(L->o.dev->d, L->cb, r); } return 0; } // cũng là lần khởi tạo của ảnh đặt chồng
+F(cl_DiscardResource) { DIRECT; Res *r = as(P(void, 1), K_RES); if (r && r->img && !P(void, 2)) { outside(L); image_general(L->o.dev->d, L->cb, r); if (opt_on(OPT_GPU_LOAD)) { res_take(L->gone, &L->ngone, r); if (L->ngone < COUNT(L->gone)) L->gone[L->ngone++] = r; } } return 0; } // cũng là lần khởi tạo của ảnh đặt chồng
 
 // ---- rào ----
 static void state_masks(u32 s, bool src, VkPipelineStageFlags2 *st, VkAccessFlags2 *ac) {
@@ -1147,20 +1458,37 @@ static void state_masks(u32 s, bool src, VkPipelineStageFlags2 *st, VkAccessFlag
     if (s & 0x3C00) { *st |= VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT; *ac |= (s & 0x1400 ? VK_ACCESS_2_TRANSFER_WRITE_BIT : 0) | (s & 0x2800 ? VK_ACCESS_2_TRANSFER_READ_BIT : 0); }
     if (!*st) *st = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
 }
+static bool pend_has(const List *l, const Res *r) { for (int k = 0; k < l->npend; k++) if (l->pend[k].d.res == r) return true; return false; }
+static bool harmless(List *l, Res *r, u32 before, u32 after, bool in_pass) { // rào này bỏ được mà vẫn đúng
+    const u32 reads = 0x1 | 0x2 | 0x20 | 0x40 | 0x80 | 0x200 | 0x800, draw = 0x1 | 0x2 | 0x40 | 0x80 | 0x200;
+    if (before && !(before & ~reads) && after && !(after & ~before)) { VkAccessFlags2 none = 0; state_masks(before, true, &l->rss, &none); return true; } // đọc sang đọc hẹp hơn: ai đọc sau đều đã thấy rồi. Rào ghi về sau vẫn phải chờ các tầng đọc cũ, nên nhớ lại
+    if (in_pass && before == 0x400 && after && !(after & ~draw)) for (int k = 0; k < l->nhz; k++) if (l->hz[k] == r) return true; // bản chép xong trước pass, và đã rào ở đầu pass
+    return false;
+}
 F(cl_ResourceBarrier) {
-    DIRECT; List *l = L; VKL; const struct { u32 type, flags; Res *a; union { Res *b; struct { u32 sub, before; } t; } u; u32 after, pad; } *b = P(void, 2); VkPipelineStageFlags2 ss = 0, ds = 0; VkAccessFlags2 sa = 0, da = 0; Res *alias[64]; int na = 0;
+    DIRECT; List *l = L; VKL; const struct { u32 type, flags; Res *a; union { Res *b; struct { u32 sub, before; } t; } u; u32 after, pad; } *b = P(void, 2); VkPipelineStageFlags2 ss = 0, ds = 0; VkAccessFlags2 sa = 0, da = 0; Res *alias[64]; int na = 0; bool all = false, defer = opt_on(OPT_GPU_BARRIER), merge = opt_on(OPT_GPU_MERGE); u32 cut = 0;
     _Static_assert(sizeof *b == 32, "D3D12_RESOURCE_BARRIER"); if (!b) return 0;
     for (u32 k = 0; k < U32(1); k++) {
         if (b[k].flags & 1) continue; // nửa đầu của rào tách đôi: nửa sau làm trọn
-        if (b[k].type == 0) { state_masks(b[k].u.t.before, true, &ss, &sa); state_masks(b[k].after, false, &ds, &da); }
-        else if (b[k].type == 2) { state_masks(8, true, &ss, &sa); state_masks(8, false, &ds, &da); }
-        else if (b[k].type == 1) { state_masks(0, true, &ss, &sa); state_masks(0, false, &ds, &da); Res *r = as(b[k].u.b, K_RES); if (r && r->img && na < 64) alias[na++] = r; }
+        if (b[k].type == 0) {
+            u32 from = b[k].u.t.before, to = b[k].after; if (merge && harmless(l, b[k].a, from, to, l->in_pass)) { cut++; continue; }
+            state_masks(from, true, &ss, &sa); state_masks(to, false, &ds, &da); if (!l->in_pass && from == 0x400) res_take(l->cp, &l->ncp, b[k].a); all |= pend_has(l, b[k].a);
+        }
+        else if (b[k].type == 2) { state_masks(8, true, &ss, &sa); state_masks(8, false, &ds, &da); all |= !b[k].a; }
+        else if (b[k].type == 1) { state_masks(0, true, &ss, &sa); state_masks(0, false, &ds, &da); all = true; Res *r = as(b[k].u.b, K_RES); if (r && r->img && na < 64) alias[na++] = r; }
     }
+    if (cut) opt_count(OPT_GPU_MERGE, cut);
     if (!ss) return 0;
-    outside(l); if (!v->xfb) { VkAccessFlags2 x = VK_ACCESS_2_TRANSFORM_FEEDBACK_WRITE_BIT_EXT | VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT | VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_READ_BIT_EXT; ss &= ~VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT; ds &= ~VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT; sa &= ~x; da &= ~x; }
+    if (!v->xfb) { VkAccessFlags2 x = VK_ACCESS_2_TRANSFORM_FEEDBACK_WRITE_BIT_EXT | VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT | VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_READ_BIT_EXT; ss &= ~VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT; ds &= ~VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT; sa &= ~x; da &= ~x; }
     if (!v->conditional) { ss &= ~VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT; ds &= ~VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT; sa &= ~VK_ACCESS_2_CONDITIONAL_RENDERING_READ_BIT_EXT; da &= ~VK_ACCESS_2_CONDITIONAL_RENDERING_READ_BIT_EXT; }
-    const VkAccessFlags2 writes = VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT | ATT_WRITE | VK_ACCESS_2_TRANSFORM_FEEDBACK_WRITE_BIT_EXT | VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT; mem_barrier(l, ss, sa & writes, ds, da);
-    if (ss & VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT) { l->nxd = 0; l->att_dirty = false; } for (int k = 0; k < na; k++) image_general(v, l->cb, alias[k]); return 0;
+    const VkAccessFlags2 writes = VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT | ATT_WRITE | VK_ACCESS_2_TRANSFORM_FEEDBACK_WRITE_BIT_EXT | VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT;
+    if (defer && !na) { // hoãn: rào liền nhau gộp làm một. Clear còn hoãn mà không dính tới tài nguyên này thì để yên, nó đổi chỗ với rào được
+        if (all) outside(l); else end_pass(l);
+        if (l->bss) opt_count(OPT_GPU_BARRIER, 1);
+        l->bss |= ss; l->bsa |= sa & writes; l->bds |= ds; l->bda |= da;
+    } else { outside(l); mem_barrier(l, ss | l->rss, sa & writes, ds, da); l->rss = 0; }
+    if (ss & VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT) { l->nxd = 0; l->att_dirty = false; } for (int k = 0; k < na; k++) image_general(v, l->cb, alias[k]);
+    return 0;
 }
 
 // ---- truy vấn, vị ngữ, stream output, render pass ----
@@ -1184,7 +1512,10 @@ F(cl_ResolveQueryData) {
 static void cond_end(List *l) { if (l->cond) { outside(l); l->o.dev->d->vkCmdEndConditionalRenderingEXT(l->cb); l->cond = false; } }
 F(cl_SetPredication) {
     DIRECT; List *l = L; VKL; Res *r = as(P(void, 1), K_RES); u64 off = arg(c, 2); if (!v->conditional) { if (r) warn("SetPredication: driver không có conditional rendering"); return 0; } cond_end(l); if (!r || !r->buf || (off & 7) || off + 8 > r->d.w) return 0;
-    outside(l); VkConditionalRenderingBeginInfoEXT i = VKS(VkConditionalRenderingBeginInfoEXT, CONDITIONAL_RENDERING_BEGIN_INFO_EXT), .buffer = r->buf, .offset = off, .flags = U32(3) ? VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT : 0 }; v->vkCmdBeginConditionalRenderingEXT(l->cb, &i); l->cond = true; return 0; // chỉ xét 32 bit thấp
+    outside(l); VkBuffer pb = r->buf; Res *t = help_open(l->o.dev) ? tmp_get(l, 16, 1) : NULL; // Vulkan chỉ xét 32 bit thấp: gộp hai nửa trước
+    if (t) { Help h = { .src = r->va + off, .dst = t->va, .mode = 1, .n = 1 }; h.cnt = h.root = h.base = h.pat = h.src; // mọi con trỏ đều phải đọc được: có driver chạy cả hai nhánh rồi mới chọn
+        help_run(l, &h, 1, VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT, VK_ACCESS_2_CONDITIONAL_RENDERING_READ_BIT_EXT); pb = t->buf; off = 0; }
+    VkConditionalRenderingBeginInfoEXT i = VKS(VkConditionalRenderingBeginInfoEXT, CONDITIONAL_RENDERING_BEGIN_INFO_EXT), .buffer = pb, .offset = off, .flags = U32(3) ? VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT : 0 }; v->vkCmdBeginConditionalRenderingEXT(l->cb, &i); l->cond = true; return 0;
 }
 F(cl_SOSetTargets) {
     DIRECT; List *l = L; u32 at = U32(1), n = U32(2); const struct { u64 at, size, filled; } *w = P(void, 3); if (at >= 4 || n > 4 - at) return 0; end_pass(l);
@@ -1194,18 +1525,21 @@ F(cl_SOSetTargets) {
 F(cl_BeginRenderPass) { // RENDER_PASS_RENDER_TARGET_DESC 88 byte: handle, cách mở (24), cách đóng
     DIRECT; List *l = L; u32 n = MIN(U32(1), 8u); const u8 *r = P(u8, 2), *z = P(u8, 3); Desc rt[8] = { 0 }, ds = z ? target_at(*(const u64 *)z) : (Desc){ 0 }; if (!r) n = 0; for (u32 k = 0; k < n; k++) rt[k] = target_at(*(const u64 *)(r + 88 * k)); set_targets(l, n, rt, ds); l->rp_n = n;
     for (u32 k = 0; k < n; k++) {
-        const u8 *p = r + 88 * k; if (*(const u32 *)(p + 8) == 2 && rt[k].h) clear_target(l, &rt[k], color_value(&rt[k], (const float *)(p + 16)), VK_IMAGE_ASPECT_COLOR_BIT, 0, NULL);
+        const u8 *p = r + 88 * k; if (!*(const u32 *)(p + 8) && rt[k].h && opt_on(OPT_GPU_LOAD) && l->ngone < COUNT(l->gone)) l->gone[l->ngone++] = rt[k].res;
+        if (*(const u32 *)(p + 8) == 2 && rt[k].h) clear_target(l, &rt[k], color_value(&rt[k], (const float *)(p + 16)), VK_IMAGE_ASPECT_COLOR_BIT, 0, NULL);
         l->rp_end[k].type = *(const u32 *)(p + 32); l->rp_end[k].src = NULL; if (l->rp_end[k].type != 2) continue; const struct { Res *s, *d; u32 n; const struct { u32 s, d, x, y; Rect r; } *p; } *e = (const void *)(p + 40); l->rp_end[k].src = as(e->s, K_RES); l->rp_end[k].dst = as(e->d, K_RES); l->rp_end[k].n = e->p ? MIN(e->n, 16u) : 0; for (u32 i = 0; i < l->rp_end[k].n; i++) { l->rp_end[k].sub[i][0] = e->p[i].s; l->rp_end[k].sub[i][1] = e->p[i].d; }
     }
+    if (z && ds.h && !*(const u32 *)(z + 8) && (!*(const u32 *)(z + 32) || !(ds.res->aspect & VK_IMAGE_ASPECT_STENCIL_BIT)) && opt_on(OPT_GPU_LOAD) && l->ngone < COUNT(l->gone)) l->gone[l->ngone++] = ds.res;
     if (z && ds.h) { VkClearValue cv = { 0 }; VkImageAspectFlags a = 0; if (*(const u32 *)(z + 8) == 2) { cv.depthStencil.depth = *(const float *)(z + 16); a |= VK_IMAGE_ASPECT_DEPTH_BIT; } if (*(const u32 *)(z + 32) == 2) { cv.depthStencil.stencil = z[44]; a |= VK_IMAGE_ASPECT_STENCIL_BIT; } clear_target(l, &ds, cv, a & ds.res->aspect, 0, NULL); }
     return 0;
 }
-F(cl_EndRenderPass) { DIRECT; List *l = L; for (u32 k = 0; k < l->rp_n; k++) if (l->rp_end[k].type == 2) for (u32 i = 0; i < l->rp_end[k].n; i++) { outside(l); mem_barrier(l, ATT_STAGES, ATT_WRITE, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT); resolve(l, l->rp_end[k].dst, l->rp_end[k].sub[i][1], 0, 0, l->rp_end[k].src, l->rp_end[k].sub[i][0], NULL); } l->rp_n = 0; return 0; }
-F(cl_unsupported) { warn("lệnh dò tia, mesh shader hay meta command: chưa làm"); return 0; }
+F(cl_EndRenderPass) { DIRECT; List *l = L; l->ngone = 0; for (u32 k = 0; k < l->rp_n; k++) if (l->rp_end[k].type == 2) for (u32 i = 0; i < l->rp_end[k].n; i++) { outside(l); mem_barrier(l, ATT_STAGES, ATT_WRITE, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT); resolve(l, l->rp_end[k].dst, l->rp_end[k].sub[i][1], 0, 0, l->rp_end[k].src, l->rp_end[k].sub[i][0], NULL, 3); } l->rp_n = 0; return 0; }
+F(cl_DispatchMesh) { CMD(L, C_MESH, NULL, 0, U32(1), U32(2), U32(3)); return 0; }
+F(cl_unsupported) { warn("lệnh dò tia hay meta command: chưa làm"); return 0; }
 
 // ---- đời của danh sách ----
 static void list_state(List *l, Pso *pso) {
-    memset(&l->pso, 0, offsetof(List, rp_rt) - offsetof(List, pso)); l->pso = pso; l->push_owner = -1; l->dyn_dirty = l->ib_dirty = l->set_dirty[0] = l->set_dirty[1] = true; l->vb_lo = 0; l->vb_hi = 32; for (int k = 0; k < 4; k++) l->blend[k] = 1; l->zmax = 1; l->rp_n = 0; l->bad = false;
+    memset(&l->pso, 0, offsetof(List, rp_rt) - offsetof(List, pso)); l->pso = pso; l->push_owner = -1; l->dyn_dirty = l->ib_dirty = l->set_dirty[0] = l->set_dirty[1] = true; l->vb_lo = 0; l->vb_hi = 32; for (int k = 0; k < 4; k++) l->blend[k] = 1; l->push_lo[0] = l->push_lo[1] = 256; l->zmax = 1; l->rp_n = 0; l->bad = false;
 }
 static void rec_free(List *l) { for (Rec *r = l->rec, *n; r; r = n) { n = r->next; free(r); } l->rec = NULL; l->rec_tail = &l->rec; }
 static u32 list_open(List *l, Alloc *a, Pso *pso) {
@@ -1214,18 +1548,108 @@ static u32 list_open(List *l, Alloc *a, Pso *pso) {
     l->cb = a->used < a->n ? a->cb[a->used++] : VK_NULL_HANDLE; UNLOCK(priv_mu); if (!l->cb) return E_OUTOFMEMORY;
     VkCommandBufferBeginInfo b = VKS(VkCommandBufferBeginInfo, COMMAND_BUFFER_BEGIN_INFO) }; if (v->vkBeginCommandBuffer(l->cb, &b)) return E_OUTOFMEMORY; l->open = true; return D3D_OK;
 }
-F(cl_Close) { List *l = L; if (!l->open) return E_FAIL; if (!l->bundle) { cond_end(l); outside(l); if (l->o.dev->d->vkEndCommandBuffer(l->cb)) l->bad = true; } l->open = false; return l->bad ? E_INVALIDARG : D3D_OK; }
+F(cl_Close) { List *l = L; if (!l->open) return E_FAIL; if (!l->bundle) { cond_end(l); outside(l); if (l->rss) mem_barrier(l, l->rss, 0, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0); l->rss = 0; if (l->dup) opt_count(OPT_GPU_DEDUP, l->dup); l->dup = 0; if (l->o.dev->d->vkEndCommandBuffer(l->cb)) l->bad = true; } l->open = false; return l->bad ? E_INVALIDARG : D3D_OK; }
 F(cl_Reset) { List *l = L; Alloc *a = as(P(void, 1), K_ALLOC); if (!a) return E_INVALIDARG; if (l->open) return E_FAIL; if (a->type != l->type) return E_INVALIDARG; return list_open(l, a, as(P(void, 2), K_PSO)); }
 F(cl_ClearState) { DIRECT; List *l = L; cond_end(l); outside(l); list_state(l, as(P(void, 1), K_PSO)); return 0; }
 F(cl_GetType) { return P(List, 0)->type; }
-F(alloc_Reset) { Alloc *a = P(Alloc, 0); if (a->pool && a->o.dev->d->vkResetCommandPool(a->o.dev->d->h, a->pool, 0)) return E_FAIL; a->used = 0; return D3D_OK; }
+F(alloc_Reset) { Alloc *a = P(Alloc, 0); if (a->pool && a->o.dev->d->vkResetCommandPool(a->o.dev->d->h, a->pool, 0)) return E_FAIL; a->used = 0; alloc_clear(a, false); return D3D_OK; }
 F(dev_CreateCommandAllocator) {
     Device *dev = P(Device, 0); VKD; if (U32(1) > 6) return E_INVALIDARG; Alloc *a = com_new(sizeof *a, K_ALLOC, dev); if (!a) return E_OUTOFMEMORY; a->type = U32(1);
-    VkCommandPoolCreateInfo i = VKS(VkCommandPoolCreateInfo, COMMAND_POOL_CREATE_INFO), .queueFamilyIndex = v->family }; if (a->type != 1 && v->vkCreateCommandPool(v->h, &i, NULL, &a->pool)) { com_put(a); return E_OUTOFMEMORY; } return com_give(a, P(Guid, 2), P(void *, 3));
+    VkCommandPoolCreateInfo i = VKS(VkCommandPoolCreateInfo, COMMAND_POOL_CREATE_INFO), .queueFamilyIndex = dev->lane[dev->lane_of[a->type & 3]].family }; if (a->type != 1 && v->vkCreateCommandPool(v->h, &i, NULL, &a->pool)) { com_put(a); return E_OUTOFMEMORY; } return com_give(a, P(Guid, 2), P(void *, 3));
 }
 static List *list_new(Device *dev, u32 type) { List *l = com_new(sizeof *l, K_LIST, dev); if (l) { l->type = type; l->rec_tail = &l->rec; l->bundle = type == 1; } return l; }
 F(dev_CreateCommandList) { Alloc *a = as(P(void, 3), K_ALLOC); if (!a || U32(2) > 3 || a->type != U32(2)) return E_INVALIDARG; List *l = list_new(P(Device, 0), U32(2)); if (!l) return E_OUTOFMEMORY; u32 e = list_open(l, a, as(P(void, 4), K_PSO)); if (e) { com_put(l); return e; } return com_give(l, P(Guid, 5), P(void *, 6)); }
 F(dev_CreateCommandList1) { if (U32(2) > 3) return E_INVALIDARG; List *l = list_new(P(Device, 0), U32(2)); return l ? com_give(l, P(Guid, 4), P(void *, 5)) : E_OUTOFMEMORY; }
+
+static u32 sub_move(Res *r, u32 sub, const Box *b, u8 *p, u32 row, u32 slice, bool write) { // WriteToSubresource, ReadFromSubresource: đi qua buffer tạm và chờ xong ngay tại đây
+    Device *dev = r->o.dev; VKD; if (!r->img || r->hp.type != 4 || r->hp.page < 2 || sub >= res_subs(r) || !p) return E_INVALIDARG; u32 bytes; if (!plane_foot(r, sub, r->f, &bytes)) return E_INVALIDARG; VkExtent3D x = mip_size(r, sub % r->d.mips); Box all = { 0, 0, 0, x.width, x.height, x.depth }; if (!b) b = &all; if (b->r <= b->l || b->b <= b->t || b->k <= b->f) return D3D_OK; if (b->r > align_up(x.width, r->f->bw) || b->b > align_up(x.height, r->f->bh) || b->k > x.depth) return E_INVALIDARG;
+    bool z = r->aspect != VK_IMAGE_ASPECT_COLOR_BIT; u32 bw = z ? 1 : MAX(r->f->bw, 1u), bh = z ? 1 : MAX(r->f->bh, 1u), w = b->r - b->l, h = b->b - b->t, d = b->k - b->f, nx = (w + bw - 1) / bw, ny = (h + bh - 1) / bh; u64 line = (u64)nx * bytes; Res *t = buf_make(dev, line * ny * d, write ? 2 : 3); if (!t || !t->map) { com_put(t); return E_OUTOFMEMORY; }
+    if (write) { for (u32 k = 0; k < d; k++) for (u32 y = 0; y < ny; y++) memcpy((u8 *)t->map + line * (k * (u64)ny + y), p + (u64)k * slice + (u64)y * row, line); if (!t->mem.coherent) { VkMappedMemoryRange m = VKS(VkMappedMemoryRange, MAPPED_MEMORY_RANGE), .memory = t->mem.mem, .size = VK_WHOLE_SIZE }; v->vkFlushMappedMemoryRanges(v->h, 1, &m); } }
+    Lane *ln = &dev->lane[0]; LOCK(dev->mu); pump(dev); VkCommandBufferAllocateInfo a = VKS(VkCommandBufferAllocateInfo, COMMAND_BUFFER_ALLOCATE_INFO), .commandPool = ln->pool, .commandBufferCount = 1 }; VkCommandBuffer cb; bool ok = !v->vkAllocateCommandBuffers(v->h, &a, &cb); u64 at = 0;
+    if (ok) {
+        VkCommandBufferBeginInfo bi = VKS(VkCommandBufferBeginInfo, COMMAND_BUFFER_BEGIN_INFO) }; v->vkBeginCommandBuffer(cb, &bi); VkBufferImageCopy2 q = VKS(VkBufferImageCopy2, BUFFER_IMAGE_COPY_2), .bufferRowLength = nx * bw, .bufferImageHeight = ny * bh, .imageSubresource = sub_layers(r, sub), .imageOffset = { (i32)b->l, (i32)b->t, (i32)b->f }, .imageExtent = { MIN(w, x.width - b->l), MIN(h, x.height - b->t), d } };
+        if (write) { VkCopyBufferToImageInfo2 i = VKS(VkCopyBufferToImageInfo2, COPY_BUFFER_TO_IMAGE_INFO_2), .srcBuffer = t->buf, .dstImage = r->img, .dstImageLayout = VK_IMAGE_LAYOUT_GENERAL, .regionCount = 1, .pRegions = &q }; v->vkCmdCopyBufferToImage2(cb, &i); }
+        else { VkCopyImageToBufferInfo2 i = VKS(VkCopyImageToBufferInfo2, COPY_IMAGE_TO_BUFFER_INFO_2), .srcImage = r->img, .srcImageLayout = VK_IMAGE_LAYOUT_GENERAL, .dstBuffer = t->buf, .regionCount = 1, .pRegions = &q }; v->vkCmdCopyImageToBuffer2(cb, &i); }
+        full_barrier(v, cb); v->vkEndCommandBuffer(cb); submit(dev, ln, &cb, 1); at = ln->sent;
+    }
+    UNLOCK(dev->mu); if (!ok) { com_put(t); return E_OUTOFMEMORY; }
+    VkSemaphoreWaitInfo wi = VKS(VkSemaphoreWaitInfo, SEMAPHORE_WAIT_INFO), .semaphoreCount = 1, .pSemaphores = &ln->tl, .pValues = &at }; v->vkWaitSemaphores(v->h, &wi, ~0ull); LOCK(dev->mu); v->vkFreeCommandBuffers(v->h, ln->pool, 1, &cb); UNLOCK(dev->mu);
+    if (!write) { if (!t->mem.coherent) { VkMappedMemoryRange m = VKS(VkMappedMemoryRange, MAPPED_MEMORY_RANGE), .memory = t->mem.mem, .size = VK_WHOLE_SIZE }; v->vkInvalidateMappedMemoryRanges(v->h, 1, &m); } for (u32 k = 0; k < d; k++) for (u32 y = 0; y < ny; y++) memcpy(p + (u64)k * slice + (u64)y * row, (u8 *)t->map + line * (k * (u64)ny + y), line); }
+    com_put(t); return D3D_OK;
+}
+F(res_WriteToSubresource) { return sub_move(P(Res, 0), U32(1), P(Box, 2), P(u8, 3), U32(4), U32(5), true); }
+F(res_ReadFromSubresource) { return sub_move(P(Res, 0), U32(4), P(Box, 5), P(u8, 1), U32(2), U32(3), false); }
+
+// ======== tài nguyên dành chỗ (tiled) ========
+enum { TILE = 65536 };
+static u32 tier_of(Device *dev) { VKD; const VkPhysicalDeviceSparseProperties *p = &v->props.sparseProperties; if (!dev->sparse_buf || !dev->sparse_img || !p->residencyStandard2DBlockShape) return 0; return p->residencyNonResidentStrict && v->f.shaderResourceMinLod && v->f.shaderResourceResidency ? 2 : 1; }
+static u32 res_reserve(Device *dev, const ResDesc *desc, Res **out) {
+    VKD; ResDesc d = *desc; u32 e = res_check(&d); if (e) return e; if (!tier_of(dev)) return E_NOTIMPL; if (d.dim != 1 && (d.dim != 3 || d.samples > 1 || (d.flags & 2))) return E_INVALIDARG;
+    Res *r = com_new(sizeof *r, K_RES, dev); Tiles *t = calloc(1, sizeof *t); if (!r || !t) { free(t); com_put(r); return E_OUTOFMEMORY; } r->tiles = t; r->serial = atomic_fetch_add(&serials, 1); r->hp = (HeapProps){ .type = 1, .create = 1, .visible = 1 }; if (!d.align) d.align = TILE;
+    if (d.dim == 1) {
+        r->d = d; VkBufferCreateInfo b = buf_info(v, align_up(d.w, TILE)); b.flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT; if (v->vkCreateBuffer(v->h, &b, NULL, &r->buf)) { com_put(r); return E_OUTOFMEMORY; } r->size = d.w; *t = (Tiles){ .w = TILE, .h = 1, .d = 1, .std = 1, .per_layer = (u32)align_up(d.w, TILE) / TILE }; t->per_layer = (u32)(align_up(d.w, TILE) / TILE); t->total = t->per_layer; t->mip[0].w = t->total; t->mip[0].h = t->mip[0].d = 1;
+        VkBufferDeviceAddressInfo a = VKS(VkBufferDeviceAddressInfo, BUFFER_DEVICE_ADDRESS_INFO), .buffer = r->buf }; r->va = v->vkGetBufferDeviceAddress(v->h, &a); va_add(r);
+    } else {
+        r->f = dx_format(d.fmt); if (!r->f || !(r->fmt = img_format(&d, r->f))) { com_put(r); return E_INVALIDARG; } r->aspect = fmt_aspect(r->fmt); r->d = d; FmtList fl; VkImageCreateInfo i = img_info(&d, r->f, &fl); i.flags |= VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT; if (v->vkCreateImage(v->h, &i, NULL, &r->img)) { com_put(r); return E_INVALIDARG; }
+        VkImageSparseMemoryRequirementsInfo2 q = VKS(VkImageSparseMemoryRequirementsInfo2, IMAGE_SPARSE_MEMORY_REQUIREMENTS_INFO_2), .image = r->img }; VkSparseImageMemoryRequirements2 m[4]; for (int k = 0; k < 4; k++) m[k] = VKS(VkSparseImageMemoryRequirements2, SPARSE_IMAGE_MEMORY_REQUIREMENTS_2) }; u32 n = 4; dev->sparse_req(v->h, &q, &n, m); if (!n || !m[0].memoryRequirements.formatProperties.imageGranularity.width) { com_put(r); return E_INVALIDARG; }
+        const VkSparseImageMemoryRequirements *k = &m[0].memoryRequirements; VkExtent3D g = k->formatProperties.imageGranularity; t->w = g.width; t->h = g.height; t->d = g.depth; t->std = MIN(k->imageMipTailFirstLod, (u32)d.mips); t->packed = t->std < d.mips ? (u32)(align_up(k->imageMipTailSize, TILE) / TILE) : 0; t->tail_off = k->imageMipTailOffset; t->tail_step = k->imageMipTailStride; t->one_tail = k->formatProperties.flags & VK_SPARSE_IMAGE_FORMAT_SINGLE_MIPTAIL_BIT;
+        u32 at = 0; for (u32 j = 0; j < t->std && j < 16; j++) { VkExtent3D x = mip_size(r, j); t->mip[j].first = at; t->mip[j].w = (x.width + t->w - 1) / t->w; t->mip[j].h = (x.height + t->h - 1) / t->h; t->mip[j].d = 1; at += t->mip[j].w * t->mip[j].h; } t->per_layer = at + t->packed; t->total = t->per_layer * d.layers;
+        r->fresh = true; LOCK(dev->mu); r->init_next = dev->init; dev->init = r; UNLOCK(dev->mu);
+    }
+    t->map = calloc(t->total + 1, sizeof *t->map); if (!t->map) { com_put(r); return E_OUTOFMEMORY; } *out = r; return D3D_OK;
+}
+F(dev_CreateReservedResource) { void **o = P(void *, 5); if (o) *o = NULL; if (!P(void, 1)) return E_INVALIDARG; ResDesc d = { 0 }; memcpy(&d, P(void, 1), 52); Res *r = NULL; u32 e = res_reserve(P(Device, 0), &d, &r); if (e) return e; if (!o) { com_put(r); return 1; } return com_give(r, P(Guid, 4), o); }
+F(dev_CreateReservedResource1) { void **o = P(void *, 6); if (o) *o = NULL; if (!P(void, 1)) return E_INVALIDARG; ResDesc d = { 0 }; memcpy(&d, P(void, 1), 52); Res *r = NULL; u32 e = res_reserve(P(Device, 0), &d, &r); if (e) return e; if (!o) { com_put(r); return 1; } return com_give(r, P(Guid, 5), o); }
+F(dev_GetResourceTiling) {
+    Res *r = as(P(void, 1), K_RES); u32 *total = P(u32, 2), *shape = P(u32, 4), *cnt = P(u32, 5), first = U32(6); struct { u8 std, packed; u16 pad; u32 tiles, start; } *pk = P(void, 3); struct { u32 w; u16 h, d; u32 at; } *o = P(void, 7); const Tiles *t = r ? r->tiles : NULL;
+    if (!t) { if (total) *total = 0; if (cnt) *cnt = 0; if (pk) memset(pk, 0, 12); if (shape) memset(shape, 0, 12); return 0; }
+    if (total) *total = t->total;
+    if (shape) { bool only = !t->std; shape[0] = only ? 0 : t->w; shape[1] = only ? 0 : t->h; shape[2] = only ? 0 : t->d; } u32 mips = r->buf ? 1 : r->d.mips; if (pk) { memset(pk, 0, 12); if (!r->buf) { pk->std = (u8)t->std; pk->packed = (u8)(mips - t->std); pk->tiles = t->packed; pk->start = t->packed ? t->per_layer - t->packed : 0; } }
+    u32 subs = r->buf ? 1 : mips * r->d.layers; if (cnt) { u32 n = first < subs ? MIN(*cnt, subs - first) : 0; for (u32 k = 0; k < n && o; k++) { u32 m = (first + k) % mips, lay = (first + k) / mips; if (m < t->std) { o[k].w = t->mip[m].w; o[k].h = (u16)t->mip[m].h; o[k].d = (u16)t->mip[m].d; o[k].at = lay * t->per_layer + t->mip[m].first; } else { o[k].w = 0; o[k].h = o[k].d = 0; o[k].at = ~0u; } } *cnt = n; }
+    return 0;
+}
+typedef struct { u32 x, y, z, sub; } TileAt; typedef struct { u32 n, box, w; u16 h, d; } TileSize;
+static u32 tile_index(const Res *r, const TileAt *a, const TileSize *s, u32 k) { // ô thứ k của một vùng -> số thứ tự trong cả tài nguyên, ~0 nếu ra ngoài
+    const Tiles *t = r->tiles; u32 mips = r->buf ? 1 : r->d.mips, m = a->sub % mips, lay = a->sub / mips; if (a->sub >= mips * (r->buf ? 1 : r->d.layers)) return ~0u;
+    if (m >= t->std) { u32 i = a->x + k; return i < t->packed ? lay * t->per_layer + t->per_layer - t->packed + i : ~0u; }
+    if (s && s->box) { if (!s->w || !s->h) return ~0u; u32 x = a->x + k % s->w, y = a->y + k / s->w % s->h; return x < t->mip[m].w && y < t->mip[m].h && !(k / s->w / s->h) ? lay * t->per_layer + t->mip[m].first + y * t->mip[m].w + x : ~0u; }
+    u64 i = (u64)lay * t->per_layer + t->mip[m].first + (u64)a->y * t->mip[m].w + a->x + k; return i < t->total ? (u32)i : ~0u;
+}
+static bool tile_where(const Res *r, u32 i, VkSparseImageMemoryBind *b, u64 *opaque) { // ô thứ i nằm đâu trong ảnh. false: thuộc phần mip gộp, *opaque là byte
+    const Tiles *t = r->tiles; u32 lay = i / t->per_layer, q = i % t->per_layer; if (q >= t->per_layer - t->packed) { *opaque = t->tail_off + (t->one_tail ? 0 : lay * t->tail_step) + (u64)(q - (t->per_layer - t->packed)) * TILE; return false; }
+    u32 m = 0; while (m + 1 < t->std && q >= t->mip[m + 1].first) m++; q -= t->mip[m].first; VkExtent3D x = mip_size(r, m); b->subresource = (VkImageSubresource){ r->aspect, m, lay }; b->offset = (VkOffset3D){ (i32)(q % t->mip[m].w * t->w), (i32)(q / t->mip[m].w * t->h), 0 }; b->extent = (VkExtent3D){ MIN(t->w, x.width - (u32)b->offset.x), MIN(t->h, x.height - (u32)b->offset.y), 1 }; return true;
+}
+static Bind *bind_new(Res *r, u32 n) { Bind *b = calloc(1, sizeof *b); if (!b) return NULL; b->buf = r->buf; b->img = r->img; b->mem = calloc(n + 1, sizeof *b->mem); b->tex = calloc(n + 1, sizeof *b->tex); if (!b->mem || !b->tex) { free(b->mem); free(b->tex); free(b); return NULL; } return b; }
+static void bind_tile(Bind *b, Res *r, u32 i, MemHeap *h, u32 at) {
+    if (h && ((u64)at + 1) * TILE > align_up(h->d.size, TILE)) { warn("UpdateTileMappings: ô %u nằm ngoài heap", at); return; } r->tiles->map[i].heap = h; r->tiles->map[i].at = at; VkDeviceMemory mem = h ? h->mem.mem : VK_NULL_HANDLE; u64 off = h ? h->mem.off + (u64)at * TILE : 0, res_at = (u64)i * TILE;
+    if (r->img) { VkSparseImageMemoryBind *t = &b->tex[b->ni]; if (tile_where(r, i, t, &res_at)) { t->memory = mem; t->memoryOffset = off; b->ni++; return; } b->mem[b->no++] = (VkSparseMemoryBind){ res_at, TILE, mem, off, 0 }; return; }
+    VkSparseMemoryBind *p = b->nb ? &b->mem[b->nb - 1] : NULL; if (p && p->resourceOffset + p->size == res_at && p->memory == mem && (!mem || p->memoryOffset + p->size == off)) { p->size += TILE; return; } b->mem[b->nb++] = (VkSparseMemoryBind){ res_at, TILE, mem, off, 0 };
+}
+static void bind_push(Queue *q, Bind *b) { QOp *o = b->nb + b->no + b->ni ? calloc(1, sizeof *o) : NULL; if (!o) { free(b->mem); free(b->tex); free(b); return; } o->kind = OP_BIND; o->bind = b; queue_push(q, o); }
+F(q_UpdateTileMappings) {
+    Queue *q = P(Queue, 0); Res *r = as(P(void, 1), K_RES); u32 nr = U32(2), ng = U32(6); const TileAt *at = P(TileAt, 3); const TileSize *sz = P(TileSize, 4); MemHeap *h = as(P(void, 5), K_HEAP); const u32 *fl = P(u32, 7), *off = P(u32, 8), *cnt = P(u32, 9); if (!r || !r->tiles || !nr) return 0; u64 all = 0; static const TileAt zero; const TileSize whole = { r->tiles->total, 0, 0, 0, 0 }, one = { 1, 0, 0, 0, 0 };
+    for (u32 i = 0; i < nr; i++) all += sz ? sz[i].n : at ? 1 : r->tiles->total;
+    if (all > 1 << 24) return 0;
+    Bind *b = bind_new(r, (u32)all); if (!b) return 0; u32 g = 0, used = 0;
+    for (u32 i = 0; i < nr; i++) { const TileAt *a = at ? &at[i] : &zero; const TileSize *s = sz ? &sz[i] : at ? &one : &whole; for (u32 k = 0; k < s->n; k++) {
+        while (ng && g + 1 < ng && cnt && used >= cnt[g]) { g++; used = 0; } u32 f = fl && ng ? fl[g] : 0, t = tile_index(r, a, s, k), src = off && ng ? off[g] + (f & 4 ? 0 : used) : used; used++; if (t == ~0u || f & 2) continue; bind_tile(b, r, t, f & 1 ? NULL : h, src); } }
+    bind_push(q, b); return 0;
+}
+F(q_CopyTileMappings) {
+    Queue *q = P(Queue, 0); Res *d = as(P(void, 1), K_RES), *s = as(P(void, 3), K_RES); const TileAt *da = P(TileAt, 2), *sa = P(TileAt, 4); const TileSize *z = P(TileSize, 5); if (!d || !s || !d->tiles || !s->tiles || !da || !sa || !z || z->n > 1 << 24) return 0; Bind *b = bind_new(d, z->n); if (!b) return 0;
+    for (u32 k = 0; k < z->n; k++) { u32 i = tile_index(d, da, z, k), j = tile_index(s, sa, z, k); if (i != ~0u && j != ~0u) bind_tile(b, d, i, s->tiles->map[j].heap, s->tiles->map[j].at); } bind_push(q, b); return 0;
+}
+F(cl_CopyTiles) {
+    DIRECT; List *l = L; VKL; Res *r = as(P(void, 1), K_RES), *b = as(P(void, 4), K_RES); const TileAt *a = P(TileAt, 2); const TileSize *z = P(TileSize, 3); u64 off = arg(c, 5); u32 fl = U32(6); if (!r || !r->tiles || !b || !b->buf || !a || !z || !(fl & 6)) return 0; bool in = fl & 2;
+    for (u32 k = 0; k < z->n && off + (k + 1ull) * TILE <= b->d.w; k++) {
+        u32 i = tile_index(r, a, z, k); if (i == ~0u) continue; u64 bo = off + (u64)k * TILE, x = 0; if (r->buf) { u64 at = (u64)i * TILE, n = MIN((u64)TILE, r->d.w - at); if (in) copy_buf(l, r, at, b, bo, n); else copy_buf(l, b, bo, r, at, n); continue; }
+        VkSparseImageMemoryBind w; if (!tile_where(r, i, &w, &x)) { warn("CopyTiles với phần mip gộp: Windows cũng không cho"); continue; } xfer(l, in ? r : b);
+        VkBufferImageCopy2 q = VKS(VkBufferImageCopy2, BUFFER_IMAGE_COPY_2), .bufferOffset = bo, .bufferRowLength = r->tiles->w, .bufferImageHeight = r->tiles->h, .imageSubresource = { w.subresource.aspectMask, w.subresource.mipLevel, w.subresource.arrayLayer, 1 }, .imageOffset = w.offset, .imageExtent = w.extent };
+        if (in) { VkCopyBufferToImageInfo2 e = VKS(VkCopyBufferToImageInfo2, COPY_BUFFER_TO_IMAGE_INFO_2), .srcBuffer = b->buf, .dstImage = r->img, .dstImageLayout = VK_IMAGE_LAYOUT_GENERAL, .regionCount = 1, .pRegions = &q }; v->vkCmdCopyBufferToImage2(l->cb, &e); }
+        else { VkCopyImageToBufferInfo2 e = VKS(VkCopyImageToBufferInfo2, COPY_IMAGE_TO_BUFFER_INFO_2), .srcImage = r->img, .srcImageLayout = VK_IMAGE_LAYOUT_GENERAL, .dstBuffer = b->buf, .regionCount = 1, .pRegions = &q }; v->vkCmdCopyImageToBuffer2(l->cb, &e); }
+    }
+    return 0;
+}
 
 // ======== hàng đợi và fence ========
 F(q_ExecuteCommandLists) {
@@ -1240,21 +1664,20 @@ F(q_GetTimestampFrequency) { if (!P(u64, 1)) return E_INVALIDARG; *P(u64, 1) = (
 F(q_GetClockCalibration) { // đọc giờ GPU bằng một lệnh ngắn, giờ CPU theo QueryPerformanceCounter
     Queue *q = P(Queue, 0); Device *dev = q->o.dev; VKD; u64 *g = P(u64, 1), *t = P(u64, 2); if (!g || !t) return E_INVALIDARG; *g = *t = 0;
     VkQueryPoolCreateInfo qi = VKS(VkQueryPoolCreateInfo, QUERY_POOL_CREATE_INFO), .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 1 }; VkQueryPool qp; if (v->vkCreateQueryPool(v->h, &qi, NULL, &qp)) return E_FAIL;
-    LOCK(dev->mu); VkCommandBufferAllocateInfo a = VKS(VkCommandBufferAllocateInfo, COMMAND_BUFFER_ALLOCATE_INFO), .commandPool = dev->pool, .commandBufferCount = 1 }; VkCommandBuffer cb; bool ok = !v->vkAllocateCommandBuffers(v->h, &a, &cb); u64 at = 0;
-    if (ok) { VkCommandBufferBeginInfo b = VKS(VkCommandBufferBeginInfo, COMMAND_BUFFER_BEGIN_INFO) }; v->vkBeginCommandBuffer(cb, &b); v->vkCmdResetQueryPool(cb, qp, 0, 1); v->vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, qp, 0); v->vkEndCommandBuffer(cb); submit(dev, &cb, 1); at = dev->sent; } UNLOCK(dev->mu);
-    if (ok) { VkSemaphoreWaitInfo w = VKS(VkSemaphoreWaitInfo, SEMAPHORE_WAIT_INFO), .semaphoreCount = 1, .pSemaphores = &dev->tl, .pValues = &at }; v->vkWaitSemaphores(v->h, &w, ~0ull); v->vkGetQueryPoolResults(v->h, qp, 0, 1, 8, g, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT); LOCK(dev->mu); v->vkFreeCommandBuffers(v->h, dev->pool, 1, &cb); UNLOCK(dev->mu); }
+    Lane *ln = &dev->lane[0]; LOCK(dev->mu); pump(dev); VkCommandBufferAllocateInfo a = VKS(VkCommandBufferAllocateInfo, COMMAND_BUFFER_ALLOCATE_INFO), .commandPool = ln->pool, .commandBufferCount = 1 }; VkCommandBuffer cb; bool ok = !v->vkAllocateCommandBuffers(v->h, &a, &cb); u64 at = 0;
+    if (ok) { VkCommandBufferBeginInfo b = VKS(VkCommandBufferBeginInfo, COMMAND_BUFFER_BEGIN_INFO) }; v->vkBeginCommandBuffer(cb, &b); v->vkCmdResetQueryPool(cb, qp, 0, 1); v->vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, qp, 0); v->vkEndCommandBuffer(cb); submit(dev, ln, &cb, 1); at = ln->sent; } UNLOCK(dev->mu);
+    if (ok) { VkSemaphoreWaitInfo w = VKS(VkSemaphoreWaitInfo, SEMAPHORE_WAIT_INFO), .semaphoreCount = 1, .pSemaphores = &ln->tl, .pValues = &at }; v->vkWaitSemaphores(v->h, &w, ~0ull); v->vkGetQueryPoolResults(v->h, qp, 0, 1, 8, g, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT); LOCK(dev->mu); v->vkFreeCommandBuffers(v->h, ln->pool, 1, &cb); UNLOCK(dev->mu); }
     v->vkDestroyQueryPool(v->h, qp, NULL); u64 fn = api_address("kernel32", "QueryPerformanceCounter"); if (fn && self) { u64 r[1] = { (u64)t }; guest_call(&self->cpu, fn, 1, r); } return ok ? D3D_OK : E_FAIL;
 }
 F(q_GetDesc) { Queue *q = P(Queue, 0); u32 *o = P(u32, 1); o[0] = q->type; o[1] = (u32)q->prio; o[2] = q->flags; o[3] = q->node; return arg(c, 1); }
-F(q_tiles) { warn("UpdateTileMappings: chưa có tiled resource"); return 0; }
 F(dev_CreateCommandQueue) {
-    Device *dev = P(Device, 0); const u32 *d = P(u32, 1); if (!d || d[0] > 6 || d[0] == 1) return E_INVALIDARG; Queue *q = com_new(sizeof *q, K_QUEUE, dev); if (!q) return E_OUTOFMEMORY; q->type = d[0]; q->prio = (i32)d[1]; q->flags = d[2]; q->node = d[3] ? d[3] : 1; q->tail = &q->head;
+    Device *dev = P(Device, 0); const u32 *d = P(u32, 1); if (!d || d[0] > 6 || d[0] == 1) return E_INVALIDARG; Queue *q = com_new(sizeof *q, K_QUEUE, dev); if (!q) return E_OUTOFMEMORY; q->type = d[0]; q->prio = (i32)d[1]; q->flags = d[2]; q->node = d[3] ? d[3] : 1; q->tail = &q->head; q->lane = dev->lane_of[q->type & 3];
     LOCK(dev->mu); q->next = dev->queues; dev->queues = q; UNLOCK(dev->mu); return com_give(q, P(Guid, 2), P(void *, 3));
 }
 F(f_GetCompletedValue) { Fence *f = P(Fence, 0); Device *dev = f->o.dev; LOCK(dev->mu); if (dev->done) settle(dev); u64 v = f->value; UNLOCK(dev->mu); return v; }
 static void wait_done(Device *dev, _Atomic int *left) { LOCK(dev->mu); while (atomic_load(left) > 0) { settle(dev); if (atomic_load(left) <= 0) break; pthread_cond_wait(&dev->cv, &dev->mu); } UNLOCK(dev->mu); }
 static u32 fence_watch(Fence *f, u64 v, u64 ev, _Atomic int *done) { // báo event, hoặc giảm bộ đếm, khi fence tới v
-    Device *dev = f->o.dev; LOCK(dev->mu); if (dev->done) settle(dev); bool now = f->value >= v; Waiter *w = now ? NULL : calloc(1, sizeof *w); if (w) { w->v = v; w->ev = ev; w->done = done; w->next = f->wait; f->wait = w; pthread_cond_signal(&dev->work); } UNLOCK(dev->mu);
+    Device *dev = f->o.dev; LOCK(dev->mu); if (dev->done) settle(dev); bool now = f->value >= v; Waiter *w = now ? NULL : calloc(1, sizeof *w); if (w) { w->v = v; w->ev = ev; w->done = done; w->from = now_ns(); w->next = f->wait; f->wait = w; if (dev->held) pump(dev); } UNLOCK(dev->mu);
     if (now) { if (done) atomic_fetch_sub(done, 1); else if (ev) signal_handle(ev); } return now || w ? D3D_OK : E_OUTOFMEMORY;
 }
 F(f_SetEventOnCompletion) { Fence *f = P(Fence, 0); if (arg(c, 2)) return fence_watch(f, arg(c, 1), arg(c, 2), NULL); _Atomic int left = 1; u32 e = fence_watch(f, arg(c, 1), 0, &left); if (!e) wait_done(f->o.dev, &left); return e; }
@@ -1287,8 +1710,6 @@ static MemHeap *heap_new(Device *dev, const HeapDesc *d, u32 *e) {
 F(dev_CreateHeap) { u32 e = 0; MemHeap *h = heap_new(P(Device, 0), P(HeapDesc, 1), &e); if (!h) { if (P(void *, 3)) *P(void *, 3) = NULL; return e; } return com_give(h, P(Guid, 2), P(void *, 3)); }
 F(dev_CreateHeap1) { u32 e = 0; MemHeap *h = heap_new(P(Device, 0), P(HeapDesc, 1), &e); if (!h) { if (P(void *, 4)) *P(void *, 4) = NULL; return e; } return com_give(h, P(Guid, 3), P(void *, 4)); }
 F(dev_CreatePlacedResource) { MemHeap *h = as(P(void, 1), K_HEAP); if (!h || !P(ResDesc, 3)) return E_INVALIDARG; ResDesc d = { 0 }; memcpy(&d, P(void, 3), 52); Res *r; u32 e = res_new(P(Device, 0), &d, NULL, h->d.flags, h, arg(c, 2), &r); if (e) { if (P(void *, 7)) *P(void *, 7) = NULL; return e; } if (!P(void *, 7)) { com_put(r); return 1; } return com_give(r, P(Guid, 6), P(void *, 7)); } // tham số của CreatePlacedResource1 xếp y như vậy
-F(dev_CreateReservedResource) { warn("CreateReservedResource: tiled resource chưa làm"); int k = 5; if (P(void *, k)) *P(void *, k) = NULL; return E_NOTIMPL; }
-F(dev_CreateReservedResource1) { warn("CreateReservedResource: tiled resource chưa làm"); if (P(void *, 6)) *P(void *, 6) = NULL; return E_NOTIMPL; }
 F(dev_CreateCommittedResource2) { return f_dev_CreateCommittedResource1(c); }
 static void alloc_info(Device *dev, const u8 *d, u32 n, size_t step, u64 *out, u64 *each) { // out: tổng, căn lề. each: {lệch, căn lề, cỡ} từng cái
     u64 at = 0, al = 65536; bool bad = !d;
@@ -1316,11 +1737,34 @@ F(dev_CreateQueryHeap) {
     VkQueryPoolCreateInfo i = VKS(VkQueryPoolCreateInfo, QUERY_POOL_CREATE_INFO), .queryType = q->vk, .queryCount = q->n, .pipelineStatistics = k == 2 ? 0x7FF : 0 }; if (!q->used || v->vkCreateQueryPool(v->h, &i, NULL, &q->pool)) { com_put(q); return E_OUTOFMEMORY; } return com_give(q, P(Guid, 2), P(void *, 3));
 }
 F(dev_CreateCommandSignature) {
-    const struct { u32 stride, n; const u32 *a; } *d = P(void, 1); if (!d || !d->n || !d->a || d->stride & 3) return E_INVALIDARG; if (P(void *, 4)) *P(void *, 4) = NULL; u32 t = d->a[4 * (d->n - 1)], need = t == 0 ? 16 : t == 1 ? 20 : t == 2 ? 12 : 0;
-    if (d->n != 1 || !need) { warn("command signature đổi tham số root hoặc dùng mesh, dò tia: chưa làm"); return E_NOTIMPL; } if (d->stride < need) return E_INVALIDARG; Sig *s = com_new(sizeof *s, K_SIG, P(Device, 0)); if (!s) return E_OUTOFMEMORY; s->stride = d->stride; s->kind = t; return com_give(s, P(Guid, 3), P(void *, 4));
+    const struct { u32 stride, n; const u32 *a; } *d = P(void, 1); void **out = P(void *, 4); if (out) *out = NULL; if (!d || !d->n || !d->a || d->stride & 3 || d->n > 32) return E_INVALIDARG;
+    Root *root = as(P(void, 2), K_ROOT); u32 pat[16][4], np = 0, at = 0, kind = ~0u, off = 0, want = 0;
+    for (u32 i = 0; i < d->n; i++) {
+        const u32 *g = d->a + 4 * i; if (kind != ~0u) return E_INVALIDARG; // lệnh vẽ phải đứng cuối
+        if (g[0] <= 2 || (g[0] == 10 && mesh_ok(P(Device, 0)))) { kind = g[0]; off = at; at += g[0] == 0 ? 16 : g[0] == 1 ? 20 : 12; }
+        else if (g[0] == 5) { if (!root || g[1] >= root->d.np || g[1] >= 32 || root->d.p[g[1]].type != 1 || !g[3] || g[2] > root->d.p[g[1]].n || g[3] > root->d.p[g[1]].n - g[2] || np == 16) return E_INVALIDARG; pat[np][0] = at / 4; pat[np][1] = g[1]; pat[np][2] = g[2]; pat[np++][3] = g[3]; want |= 1u << g[1]; at += 4 * g[3]; }
+        else { warn("command signature đổi vertex buffer, địa chỉ root, mesh hoặc dò tia (loại %u): chưa làm", g[0]); return g[0] > 10 ? E_INVALIDARG : E_NOTIMPL; }
+    }
+    if (kind == ~0u || d->stride < at || (np && !root)) return E_INVALIDARG;
+    if (want & ~(root ? root->want : 0)) { // các hằng bị đổi phải nằm ở uniform buffer: chia lại chỗ, chỉ được khi root signature này chưa có pipeline
+        if (atomic_load(&root->used)) { warn("command signature đổi hằng của root signature đã có pipeline: chưa làm"); return E_NOTIMPL; } u32 old = root->want; root->want |= want; u32 e = root_layout(root); if (e) { root->want = old; root_layout(root); return e; }
+    }
+    Sig *s = com_new(sizeof *s, K_SIG, P(Device, 0)); if (!s) return E_OUTOFMEMORY;
+    s->stride = d->stride; s->kind = kind; s->off = off; s->npat = np; memcpy(s->pat, pat, sizeof pat); if (np) { s->root = root; com_ref(root); } if (!out) { com_put(s); return 1; } return com_give(s, P(Guid, 3), out);
 }
-F(dev_CreateSharedHandle) { if (P(u64, 5)) *P(u64, 5) = 0; return E_NOTIMPL; }
-F(dev_OpenSharedHandle) { if (P(void *, 3)) *P(void *, 3) = NULL; return E_NOTIMPL; }
+// Handle dùng chung: chỉ trong một tiến trình. Handle là một event thật để CloseHandle chạy đúng; bảng nhớ nó trỏ tới đối tượng nào
+static struct { u64 h; Com *o; u16 name[128]; } shared[64]; static int shared_n;
+F(dev_CreateSharedHandle) {
+    Com *o = P(Com, 1); u64 *out = P(u64, 5); const u16 *name = P(u16, 4); if (!out) return E_INVALIDARG; *out = 0; if (!as(o, K_RES) && !as(o, K_HEAP) && !as(o, K_FENCE)) return E_INVALIDARG;
+    bool ok = o->kind == K_FENCE ? ((Fence *)o)->flags & 1 : o->kind == K_HEAP ? ((MemHeap *)o)->d.flags & 1 : ((Res *)o)->hflags & 1; if (!ok) return E_INVALIDARG; // phải tạo với cờ SHARED
+    u64 fn = api_address("kernel32", "CreateEventA"), a[4] = { 0, 1, 0, 0 }, h = fn && self ? guest_call(&self->cpu, fn, 4, a) : 0; if (!h) return E_OUTOFMEMORY;
+    LOCK(priv_mu); int k = 0; while (k < shared_n && shared[k].h != h) k++; if (k == COUNT(shared)) { UNLOCK(priv_mu); return E_OUTOFMEMORY; } Com *old = k < shared_n ? shared[k].o : NULL; if (k == shared_n) shared_n++;
+    shared[k].h = h; shared[k].o = o; atomic_fetch_add(&o->ref, 1ull << 32); memset(shared[k].name, 0, sizeof shared[k].name); for (int i = 0; name && name[i] && i < 127; i++) shared[k].name[i] = name[i]; UNLOCK(priv_mu); if (old) com_unhold(old); *out = h; return D3D_OK;
+}
+F(dev_OpenSharedHandle) { void **out = P(void *, 3); if (out) *out = NULL; Com *o = NULL; LOCK(priv_mu); for (int k = 0; k < shared_n; k++) if (shared[k].h == arg(c, 1)) { o = shared[k].o; com_ref(o); } UNLOCK(priv_mu); return !o ? E_INVALIDARG : com_give(o, P(Guid, 2), out); }
+F(dev_OpenSharedHandleByName) {
+    const u16 *n = P(u16, 1); u64 *out = P(u64, 3); if (!n || !out) return E_INVALIDARG; *out = 0; LOCK(priv_mu); for (int k = 0; k < shared_n; k++) { int i = 0; while (shared[k].name[i] && shared[k].name[i] == n[i]) i++; if (i && !shared[k].name[i] && !n[i]) *out = shared[k].h; } UNLOCK(priv_mu); return *out ? D3D_OK : 0x80070002u;
+}
 F(dev_EnqueueMakeResident) { Fence *f = as(P(void, 4), K_FENCE); if (!f) return E_INVALIDARG; Device *dev = P(Device, 0); LOCK(dev->mu); fence_set(f, arg(c, 5)); f->sent = f->value; pump(dev); UNLOCK(dev->mu); return D3D_OK; }
 
 #ifndef D12_MAX_SM
@@ -1332,7 +1776,7 @@ static u32 samples_ok(Dev *v, u32 fmt) { // các cỡ MSAA dùng được
     const DxFmt *f = dx_format(fmt); if (!f) return 0; VkFormat vf = f->depth && fmt_aspect(f->vk) != VK_IMAGE_ASPECT_COLOR_BIT ? f->depth : f->vk; bool z = fmt_aspect(vf) != VK_IMAGE_ASPECT_COLOR_BIT; VkFormatFeatureFlags2 t = feat(v, vf, NULL); if (!(t & (z ? VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT : VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT))) return 1;
     VkPhysicalDeviceImageFormatInfo2 i = VKS(VkPhysicalDeviceImageFormatInfo2, PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2), .format = vf, .type = VK_IMAGE_TYPE_2D, .usage = z ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT }; VkImageFormatProperties2 p = VKS(VkImageFormatProperties2, IMAGE_FORMAT_PROPERTIES_2) }; return v->vkGetPhysicalDeviceImageFormatProperties2(v->phys, &i, &p) ? 1 : p.imageFormatProperties.sampleCounts;
 }
-static u32 format_support(Dev *v, u32 *o) {
+static u32 format_support(Dev *v, u32 *o, bool tiled) {
     const DxFmt *f = dx_format(o[0]); o[1] = o[2] = 0; if (!o[0]) { o[1] = 1; return D3D_OK; } if (!f) return E_FAIL; VkFormatFeatureFlags2 b, t = feat(v, f->vk, &b), z = f->depth ? feat(v, f->depth, NULL) : 0; u32 s = 0, q = 0; bool atom = o[0] == 42 || o[0] == 43 || o[0] == 41;
     if (b & VK_FORMAT_FEATURE_2_UNIFORM_TEXEL_BUFFER_BIT) s |= 1;
     if (b & VK_FORMAT_FEATURE_2_VERTEX_BUFFER_BIT) s |= 2 | 8;
@@ -1343,6 +1787,7 @@ static u32 format_support(Dev *v, u32 *o) {
     if (o[0] == 41 || o[0] == 56 || o[0] == 46 || o[0] == 21) s |= 0x400 | 0x4000000;
     if (t & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT) { s |= 0x2000000; if (v->f.shaderStorageImageReadWithoutFormat || atom) q |= 0x40; if (v->f.shaderStorageImageWriteWithoutFormat || atom) q |= 0x80; if (atom && t & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_ATOMIC_BIT) q |= o[0] == 41 ? 8 : 0x3f; }
     if (o[0] == 28 || o[0] == 29 || o[0] == 87 || o[0] == 91 || o[0] == 24 || o[0] == 10) s |= 0x80000 | 0x1000000;
+    if (tiled && t & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT) q |= 0x200;
     o[1] = s; o[2] = q; return D3D_OK;
 }
 F(dev_CheckFeatureSupport) {
@@ -1350,11 +1795,11 @@ F(dev_CheckFeatureSupport) {
 #define NEED(z) if (n != (z)) return E_INVALIDARG
 #define ZERO(z) NEED(z); memset(o, 0, z)
     switch (id) {
-    case 0: ZERO(60); o[0] = v->f.shaderFloat64; o[1] = v->f.logicOp; o[2] = v->f12.shaderFloat16 ? 2 : 0; o[3] = 0; o[4] = dev->cap_view >= 1000000 ? 3 : 2; o[5] = dev_ext(v, "VK_EXT_shader_stencil_export"); o[6] = v->f.shaderStorageImageReadWithoutFormat; o[9] = 40; o[13] = vert_layer; o[14] = 2; return D3D_OK;
+    case 0: ZERO(60); o[0] = v->f.shaderFloat64; o[1] = v->f.logicOp; o[2] = v->f12.shaderFloat16 ? 2 : 0; o[3] = tier_of(dev); o[4] = dev->cap_view >= 1000000 ? 3 : 2; o[5] = dev_ext(v, "VK_EXT_shader_stencil_export"); o[6] = v->f.shaderStorageImageReadWithoutFormat; o[9] = 40; o[13] = vert_layer; o[14] = 2; return D3D_OK;
     case 1: NEED(16); o[1] = 0; o[2] = o[3] = uma; return D3D_OK;
     case 16: NEED(20); o[1] = 0; o[2] = o[3] = uma; o[4] = 0; return D3D_OK;
     case 2: { NEED(24); u32 cnt = o[0], top = level_of(dev), best = 0; const u32 *l = *(const u32 **)(o + 2); if (!cnt || !l) return E_INVALIDARG; for (u32 i = 0; i < cnt; i++) if (l[i] <= top && l[i] > best) best = l[i]; if (!best) return E_INVALIDARG; o[4] = best; return D3D_OK; }
-    case 3: NEED(12); return format_support(v, o);
+    case 3: NEED(12); return format_support(v, o, tier_of(dev) > 0);
     case 4: { NEED(16); if (!o[1]) return E_INVALIDARG; o[3] = o[1] <= 32 && !(o[1] & (o[1] - 1)) && (samples_ok(v, o[0]) & o[1]) ? 1 : 0; return D3D_OK; }
     case 5: { NEED(8); const DxFmt *f = dx_format(o[0]); if (!f && o[0]) return E_INVALIDARG; ((u8 *)o)[4] = f && f->depth && fmt_aspect(f->depth) == 6 ? 2 : 1; return D3D_OK; }
     case 6: NEED(8); o[0] = o[1] = 40; return D3D_OK;
@@ -1372,7 +1817,7 @@ F(dev_CheckFeatureSupport) {
     case 25: ZERO(8); return D3D_OK;
     case 27: ZERO(12); return D3D_OK;
     case 30: ZERO(20); return D3D_OK;
-    case 32: ZERO(8); return D3D_OK;
+    case 32: ZERO(8); o[0] = mesh_ok(dev) ? 10 : 0; return D3D_OK;
     case 33: NEED(8); o[1] = 0; return D3D_OK;
     case 36: ZERO(4); return D3D_OK;
     case 37: ZERO(24); return D3D_OK;
@@ -1404,6 +1849,15 @@ static bool dev_layouts(Device *dev) {
     }
     return true;
 }
+extern bool dev_queue(Dev *d, int kind, VkQueue *q, u32 *family, pthread_mutex_t **mu) __attribute__((weak)); // d3d_vk.c: hàng đợi compute (1), chép (2) riêng nếu driver có
+static void lanes_find(Device *dev) {
+    VKD; const char *fake = getenv("VIGIL_D3D12_LAN"); dev->nlane = 1; dev->lane[0] = (Lane){ .q = v->queue, .family = v->family, .mu = &v->queue_mu, .dev = dev }; // VIGIL_D3D12_LAN=1: tách làn trên cùng một hàng đợi, để thử đồng bộ chéo trên máy chỉ có một
+    for (int k = 1; k < 3; k++) {
+        Lane l = { .dev = dev }; bool ok = dev_queue && dev_queue(v, k, &l.q, &l.family, &l.mu); if (!ok && fake && *fake == '1') { l = dev->lane[0]; ok = true; }
+        if (ok) { dev->lane[dev->nlane] = l; dev->lane_of[k + 1] = dev->nlane++; }
+    }
+    opt_unit(OPT_SYNC_BATCH, "lần nộp");
+}
 static Device *device_get(void) { // một ID3D12Device cho mỗi GPU, như Windows. Trả một lượt giữ
     LOCK(dev_mu); Device *dev = the_dev; if (dev) { com_ref(dev); UNLOCK(dev_mu); return dev; } Dev *v = dev_get();
     if (v && v->f12.timelineSemaphore && v->f12.bufferDeviceAddress && v->f12.descriptorIndexing && v->f13.dynamicRendering && v->f13.synchronization2 && (dev = com_new(sizeof *dev, K_DEVICE, NULL))) {
@@ -1411,10 +1865,17 @@ static Device *device_get(void) { // một ID3D12Device cho mỗi GPU, như Wind
         dev->buf_req = (PFN_vkGetDeviceBufferMemoryRequirements)v->vkGetDeviceProcAddr(v->h, "vkGetDeviceBufferMemoryRequirements"); dev->img_req = (PFN_vkGetDeviceImageMemoryRequirements)v->vkGetDeviceProcAddr(v->h, "vkGetDeviceImageMemoryRequirements");
         if (!dev->buf_req) dev->buf_req = (PFN_vkGetDeviceBufferMemoryRequirements)v->vkGetDeviceProcAddr(v->h, "vkGetDeviceBufferMemoryRequirementsKHR");
         if (!dev->img_req) dev->img_req = (PFN_vkGetDeviceImageMemoryRequirements)v->vkGetDeviceProcAddr(v->h, "vkGetDeviceImageMemoryRequirementsKHR");
-        VkSemaphoreTypeCreateInfo t = VKS(VkSemaphoreTypeCreateInfo, SEMAPHORE_TYPE_CREATE_INFO), .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE }; VkSemaphoreCreateInfo s = VKS(VkSemaphoreCreateInfo, SEMAPHORE_CREATE_INFO), .pNext = &t }; VkCommandPoolCreateInfo p = VKS(VkCommandPoolCreateInfo, COMMAND_POOL_CREATE_INFO), .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = v->family };
+        dev->mesh_draw = (PFN_vkCmdDrawMeshTasksEXT)v->vkGetDeviceProcAddr(v->h, "vkCmdDrawMeshTasksEXT"); dev->mesh_indirect = (PFN_vkCmdDrawMeshTasksIndirectEXT)v->vkGetDeviceProcAddr(v->h, "vkCmdDrawMeshTasksIndirectEXT"); dev->mesh_count = (PFN_vkCmdDrawMeshTasksIndirectCountEXT)v->vkGetDeviceProcAddr(v->h, "vkCmdDrawMeshTasksIndirectCountEXT");
+        VkQueueFamilyProperties qf[16]; u32 qn = 16; v->vkGetPhysicalDeviceQueueFamilyProperties(v->phys, &qn, qf); dev->bind_sparse = (PFN_vkQueueBindSparse)v->vkGetDeviceProcAddr(v->h, "vkQueueBindSparse"); dev->sparse_req = (PFN_vkGetImageSparseMemoryRequirements2)v->vkGetDeviceProcAddr(v->h, "vkGetImageSparseMemoryRequirements2");
+        bool sp = v->f.sparseBinding && v->family < qn && qf[v->family].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT && dev->bind_sparse && dev->sparse_req; dev->sparse_buf = sp && v->f.sparseResidencyBuffer; dev->sparse_img = sp && v->f.sparseResidencyImage2D;
+        VkSemaphoreTypeCreateInfo t = VKS(VkSemaphoreTypeCreateInfo, SEMAPHORE_TYPE_CREATE_INFO), .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE }; VkSemaphoreCreateInfo s = VKS(VkSemaphoreCreateInfo, SEMAPHORE_CREATE_INFO), .pNext = &t }; lanes_find(dev); VkCommandPoolCreateInfo p = VKS(VkCommandPoolCreateInfo, COMMAND_POOL_CREATE_INFO), .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = v->family };
         VkCommandBufferAllocateInfo a = VKS(VkCommandBufferAllocateInfo, COMMAND_BUFFER_ALLOCATE_INFO), .commandBufferCount = 1 }; VkCommandBufferBeginInfo b = VKS(VkCommandBufferBeginInfo, COMMAND_BUFFER_BEGIN_INFO), .flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT };
-        bool ok = dev->buf_req && dev->img_req && !v->vkCreateSemaphore(v->h, &s, NULL, &dev->tl) && !v->vkCreateCommandPool(v->h, &p, NULL, &dev->pool) && (a.commandPool = dev->pool, !v->vkAllocateCommandBuffers(v->h, &a, &dev->full)) && dev_layouts(dev);
-        if (ok) { v->vkBeginCommandBuffer(dev->full, &b); full_barrier(v, dev->full); v->vkEndCommandBuffer(dev->full); ok = !pthread_create(&dev->reaper, NULL, reaper_main, dev); }
+        bool ok = dev->buf_req && dev->img_req;
+        for (int k = 0; k < dev->nlane && ok; k++) {
+            Lane *l = &dev->lane[k]; p.queueFamilyIndex = l->family; ok = !v->vkCreateSemaphore(v->h, &s, NULL, &l->tl) && !v->vkCreateCommandPool(v->h, &p, NULL, &l->pool) && (a.commandPool = l->pool, !v->vkAllocateCommandBuffers(v->h, &a, &l->full));
+            if (ok) { v->vkBeginCommandBuffer(l->full, &b); full_barrier(v, l->full); v->vkEndCommandBuffer(l->full); }
+        }
+        ok = ok && dev_layouts(dev); for (int k = 0; k < dev->nlane && ok; k++) ok = !pthread_create(&dev->lane[k].reaper, NULL, reaper_main, &dev->lane[k]);
         if (ok) the_dev = dev; else dev = NULL; // hỏng thì bỏ luôn: chỉ xảy ra khi driver quá thiếu
     } else { if (v) warn("driver thiếu tính năng cần cho Direct3D 12"); dev = NULL; }
     UNLOCK(dev_mu); return dev;
@@ -1428,17 +1889,18 @@ static void com_kill(Com *o) {
     Device *dev = o->dev; if (o->kind == K_DEVICE) return; // thiết bị giữ lại để lần tạo sau dùng tiếp
     Dev *v = dev ? dev->d : NULL;
     switch (o->kind) {
-    case K_QUEUE: { Queue *q = (Queue *)o; LOCK(dev->mu); for (Queue **p = &dev->queues; *p; p = &(*p)->next) if (*p == q) { *p = q->next; break; } UNLOCK(dev->mu); for (QOp *a = q->head, *n; a; a = n) { n = a->next; free(a); } break; }
-    case K_ALLOC: junk_add(dev, J_POOL_CMD, (u64)((Alloc *)o)->pool, NULL); free(((Alloc *)o)->cb); break;
+    case K_QUEUE: { Queue *q = (Queue *)o; LOCK(dev->mu); pump(dev); for (Queue **p = &dev->queues; *p; p = &(*p)->next) if (*p == q) { *p = q->next; break; } UNLOCK(dev->mu); for (QOp *a = q->head, *n; a; a = n) { n = a->next; if (a->bind) { free(a->bind->mem); free(a->bind->tex); free(a->bind); } free(a); } break; }
+    case K_ALLOC: alloc_clear((Alloc *)o, true); junk_add(dev, J_POOL_CMD, (u64)((Alloc *)o)->pool, NULL); free(((Alloc *)o)->cb); break;
     case K_LIST: rec_free((List *)o); break;
+    case K_SIG: com_put(((Sig *)o)->root); break;
     case K_FENCE: for (Waiter *w = ((Fence *)o)->wait, *n; w; w = n) { n = w->next; free(w); } break;
     case K_HEAP: if (((MemHeap *)o)->mem.mem) junk_add(dev, J_MEM, 0, &((MemHeap *)o)->mem); break;
     case K_RES: res_kill((Res *)o); break;
     case K_DHEAP: dheap_kill((DHeap *)o); break;
     case K_QHEAP: junk_add(dev, J_POOL_QUERY, (u64)((QHeap *)o)->pool, NULL); free(((QHeap *)o)->used); break;
     case K_ROOT: { Root *r = (Root *)o; rs_free(&r->d); if (r->pool) junk_add(dev, J_POOL_DESC, (u64)r->pool, NULL); v->vkDestroyPipelineLayout(v->h, r->layout, NULL); v->vkDestroyDescriptorSetLayout(v->h, r->statics, NULL); break; }
-    case K_PSO: junk_add(dev, J_PIPE, (u64)((Pso *)o)->pipe, NULL); com_put(((Pso *)o)->root); break;
-    case K_LIB: for (LibItem *i = ((Lib *)o)->items, *n; i; i = n) { n = i->next; com_unhold(i->pso); free(i); } break;
+    case K_PSO: pipe_put(dev, ((Pso *)o)->pp); com_put(((Pso *)o)->root); break;
+    case K_LIB: for (LibItem *i = ((Lib *)o)->items, *n; i; i = n) { n = i->next; if (i->pso) com_unhold(i->pso); free(i); } free(((Lib *)o)->save); break;
     case K_BLOB: free(((Blob *)o)->p); break;
     case K_DESER: case K_VDESER: free(((Deser *)o)->d10); free(((Deser *)o)->d11); break;
     }
@@ -1450,26 +1912,26 @@ static void com_kill(Com *o) {
 #define CHILD OBJ, f_GetDevice
 static const ApiFn v_device[] = { OBJ, f_dev_GetNodeCount, f_dev_CreateCommandQueue, f_dev_CreateCommandAllocator, f_dev_CreateGraphicsPipelineState, f_dev_CreateComputePipelineState, f_dev_CreateCommandList, f_dev_CheckFeatureSupport, f_dev_CreateDescriptorHeap, f_dev_GetIncrement, f_dev_CreateRootSignature,
     f_dev_CreateConstantBufferView, f_dev_CreateShaderResourceView, f_dev_CreateUnorderedAccessView, f_dev_CreateRenderTargetView, f_dev_CreateDepthStencilView, f_dev_CreateSampler, f_dev_CopyDescriptors, f_dev_CopyDescriptorsSimple, f_dev_GetResourceAllocationInfo, f_dev_GetCustomHeapProperties, f_dev_CreateCommittedResource, f_dev_CreateHeap,
-    f_dev_CreatePlacedResource, f_dev_CreateReservedResource, f_dev_CreateSharedHandle, f_dev_OpenSharedHandle, f_dev_OpenSharedHandle, f_ok /* MakeResident */, f_ok /* Evict */, f_dev_CreateFence, f_ok /* GetDeviceRemovedReason */, f_dev_GetCopyableFootprints, f_dev_CreateQueryHeap, f_ok /* SetStablePowerState */, f_dev_CreateCommandSignature, f_nop /* GetResourceTiling */, f_dev_GetAdapterLuid,
+    f_dev_CreatePlacedResource, f_dev_CreateReservedResource, f_dev_CreateSharedHandle, f_dev_OpenSharedHandle, f_dev_OpenSharedHandleByName, f_ok /* MakeResident */, f_ok /* Evict */, f_dev_CreateFence, f_ok /* GetDeviceRemovedReason */, f_dev_GetCopyableFootprints, f_dev_CreateQueryHeap, f_ok /* SetStablePowerState */, f_dev_CreateCommandSignature, f_dev_GetResourceTiling, f_dev_GetAdapterLuid,
     f_dev_CreatePipelineLibrary, f_dev_SetEventOnMultipleFenceCompletion, f_ok /* SetResidencyPriority */, f_dev_CreatePipelineState, f_notimpl, f_notimpl, f_dev_EnqueueMakeResident, f_dev_CreateCommandList1, f_notimpl, f_dev_CreateCommittedResource1, f_dev_CreateHeap1, f_dev_CreateReservedResource1, f_dev_GetResourceAllocationInfo1,
     f_notimpl, f_nop /* RemoveDevice */, f_notimpl, f_notimpl, f_notimpl, f_notimpl /* CreateStateObject */, f_nop, f_nop, f_notimpl, f_notimpl, f_notimpl, f_dev_GetResourceAllocationInfo2, f_dev_CreateCommittedResource2, f_dev_CreatePlacedResource, f_nop, f_dev_GetCopyableFootprints };
-static const ApiFn v_queue[] = { CHILD, f_q_tiles, f_q_tiles, f_q_ExecuteCommandLists, f_nop, f_nop, f_nop, f_q_Signal, f_q_Wait, f_q_GetTimestampFrequency, f_q_GetClockCalibration, f_q_GetDesc };
+static const ApiFn v_queue[] = { CHILD, f_q_UpdateTileMappings, f_q_CopyTileMappings, f_q_ExecuteCommandLists, f_nop, f_nop, f_nop, f_q_Signal, f_q_Wait, f_q_GetTimestampFrequency, f_q_GetClockCalibration, f_q_GetDesc };
 static const ApiFn v_alloc[] = { CHILD, f_alloc_Reset };
 static const ApiFn v_fence[] = { CHILD, f_f_GetCompletedValue, f_f_SetEventOnCompletion, f_f_Signal, f_f_GetCreationFlags };
 static const ApiFn v_heap[] = { CHILD, f_heap_GetDesc, f_notimpl };
-static const ApiFn v_res[] = { CHILD, f_res_Map, f_res_Unmap, f_res_GetDesc, f_res_GetGPUVirtualAddress, f_notimpl /* WriteToSubresource */, f_notimpl, f_res_GetHeapProperties, f_notimpl, f_res_GetDesc1 };
+static const ApiFn v_res[] = { CHILD, f_res_Map, f_res_Unmap, f_res_GetDesc, f_res_GetGPUVirtualAddress, f_res_WriteToSubresource, f_res_ReadFromSubresource, f_res_GetHeapProperties, f_notimpl, f_res_GetDesc1 };
 static const ApiFn v_dheap[] = { CHILD, f_dh_GetDesc, f_dh_GetCPU, f_dh_GetGPU };
 static const ApiFn v_child[] = { CHILD };
 static const ApiFn v_pso[] = { CHILD, f_pso_GetCachedBlob };
-static const ApiFn v_lib[] = { CHILD, f_lib_Store, f_lib_Load, f_lib_Load, f_lib_Size, f_lib_Serialize, f_lib_Load };
+static const ApiFn v_lib[] = { CHILD, f_lib_Store, f_lib_LoadG, f_lib_LoadC, f_lib_Size, f_lib_Serialize, f_lib_LoadS };
 static const ApiFn v_blob[] = { f_qi, f_addref, f_release, f_blob_ptr, f_blob_size };
 static const ApiFn v_deser[] = { f_qi, f_addref, f_release, f_deser_get };
 static const ApiFn v_vdeser[] = { f_qi, f_addref, f_release, f_vdeser_at, f_vdeser_raw };
-static const ApiFn v_list[] = { CHILD, f_cl_GetType, f_cl_Close, f_cl_Reset, f_cl_ClearState, f_cl_DrawInstanced, f_cl_DrawIndexedInstanced, f_cl_Dispatch, f_cl_CopyBufferRegion, f_cl_CopyTextureRegion, f_cl_CopyResource, f_nop /* CopyTiles */, f_cl_ResolveSubresource, f_cl_IASetPrimitiveTopology, f_cl_RSSetViewports, f_cl_RSSetScissorRects,
+static const ApiFn v_list[] = { CHILD, f_cl_GetType, f_cl_Close, f_cl_Reset, f_cl_ClearState, f_cl_DrawInstanced, f_cl_DrawIndexedInstanced, f_cl_Dispatch, f_cl_CopyBufferRegion, f_cl_CopyTextureRegion, f_cl_CopyResource, f_cl_CopyTiles, f_cl_ResolveSubresource, f_cl_IASetPrimitiveTopology, f_cl_RSSetViewports, f_cl_RSSetScissorRects,
     f_cl_OMSetBlendFactor, f_cl_OMSetStencilRef, f_cl_SetPipelineState, f_cl_ResourceBarrier, f_cl_ExecuteBundle, f_cl_SetDescriptorHeaps, f_cl_SetComputeRootSignature, f_cl_SetGraphicsRootSignature, f_cl_SetComputeRootDescriptorTable, f_cl_SetGraphicsRootDescriptorTable, f_cl_SetComputeRoot32BitConstant, f_cl_SetGraphicsRoot32BitConstant,
     f_cl_SetComputeRoot32BitConstants, f_cl_SetGraphicsRoot32BitConstants, f_cl_SetComputeRootAddress, f_cl_SetGraphicsRootAddress, f_cl_SetComputeRootAddress, f_cl_SetGraphicsRootAddress, f_cl_SetComputeRootAddress, f_cl_SetGraphicsRootAddress, f_cl_IASetIndexBuffer, f_cl_IASetVertexBuffers, f_cl_SOSetTargets, f_cl_OMSetRenderTargets,
     f_cl_ClearDepthStencilView, f_cl_ClearRenderTargetView, f_cl_ClearUnorderedAccessViewUint, f_cl_ClearUnorderedAccessViewFloat, f_cl_DiscardResource, f_cl_BeginQuery, f_cl_EndQuery, f_cl_ResolveQueryData, f_cl_SetPredication, f_nop, f_nop, f_nop, f_cl_ExecuteIndirect,
-    f_cl_AtomicCopy32, f_cl_AtomicCopy64, f_cl_OMSetDepthBounds, f_nop /* SetSamplePositions */, f_cl_ResolveSubresourceRegion, f_nop /* SetViewInstanceMask */, f_cl_WriteBufferImmediate, f_nop, f_cl_BeginRenderPass, f_cl_EndRenderPass, f_cl_unsupported, f_cl_unsupported, f_cl_unsupported, f_cl_unsupported, f_cl_unsupported, f_cl_unsupported, f_cl_unsupported, f_nop, f_nop, f_cl_unsupported };
+    f_cl_AtomicCopy32, f_cl_AtomicCopy64, f_cl_OMSetDepthBounds, f_nop /* SetSamplePositions */, f_cl_ResolveSubresourceRegion, f_nop /* SetViewInstanceMask */, f_cl_WriteBufferImmediate, f_nop, f_cl_BeginRenderPass, f_cl_EndRenderPass, f_cl_unsupported, f_cl_unsupported, f_cl_unsupported, f_cl_unsupported, f_cl_unsupported, f_cl_unsupported, f_cl_unsupported, f_nop, f_nop, f_cl_DispatchMesh };
 _Static_assert(COUNT(v_device) == 73 && COUNT(v_list) == 80, "số hàm của ID3D12Device8, ID3D12GraphicsCommandList6");
 static u64 vtable_of(u32 kind) {
     static _Atomic u64 vt[16]; int k = (int)(kind - K_DEVICE); u64 at = atomic_load_explicit(&vt[k], memory_order_acquire); if (at) return at;
@@ -1485,7 +1947,7 @@ static void *pr_backbuffer(void *device, u32 w, u32 h, u32 fmt, u32 usage, u32 i
 }
 static u32 pr_present(void *device, void *backbuffer, Swap *s, int interval, u32 flags UNUSED) {
     Queue *q = as(device, K_QUEUE); Res *r = as(backbuffer, K_RES); if (!q || !r || !r->img) return DXGI_ERROR_INVALID_CALL; Device *dev = q->o.dev;
-    LOCK(dev->mu); pump(dev); while (q->head) pthread_cond_wait(&dev->cv, &dev->mu); if (r->fresh) submit(dev, NULL, 0); UNLOCK(dev->mu); // việc của hàng đợi phải vào GPU trước khi đưa ảnh ra
+    LOCK(dev->mu); pump(dev); while (q->head) pthread_cond_wait(&dev->cv, &dev->mu); Lane *ln = &dev->lane[q->lane]; bool need = r->fresh; for (int k = 0; k < LANES; k++) need |= ln->wait[k] != 0; if (need) submit(dev, ln, NULL, 0); u64 busy = dev->busy_ns; dev->busy_ns = 0; UNLOCK(dev->mu); if (busy) frame_gpu_busy(busy); // việc của hàng đợi phải vào GPU trước khi đưa ảnh ra
     return swap_present(s, r->img, VK_IMAGE_LAYOUT_GENERAL, r->fmt, (u32)r->d.w, r->d.h, interval);
 }
 const DxPresent *d3d12_presenter(void *unknown) { static const DxPresent p = { pr_backbuffer, pr_present, NULL }; return as(unknown, K_QUEUE) ? &p : NULL; }

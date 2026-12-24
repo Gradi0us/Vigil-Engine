@@ -1,6 +1,7 @@
 // d3d9.dll của engine: IDirect3D9(Ex), IDirect3DDevice9(Ex) và mọi tài nguyên. Vẽ qua máy vẽ d3d_gfx.c, shader qua d3d_sm3.c.
 // Tài nguyên đếm hai loại lượt giữ: ref là của chương trình, hold là của chính lớp này (đang gắn vào device, đang nằm trong state block).
 #include "d3d_sm3.h"
+#include "toi_uu.h"
 #include <math.h>
 #include <pthread.h>
 #include <time.h>
@@ -23,7 +24,7 @@ typedef struct { i32 l, t, r, b; } Rect; typedef struct { u32 l, t, r, b, f, k; 
 
 // ======== định dạng ========
 enum { SW_, SW0, SW1, SR, SG, SB, SA };
-enum { CV_NONE, CV_RGB24, CV_BC, CV_YUY2, CV_UYVY, CV_NULL, CV_L6V5U5, CV_X8L8V8U8, CV_AL44 };
+enum { CV_NONE, CV_RGB24, CV_BC, CV_YUY2, CV_UYVY, CV_NULL, CV_L6V5U5, CV_X8L8V8U8, CV_AL44, CV_P8, CV_A8P8 };
 typedef struct { u32 d3d; VkFormat vk, srgb; u8 bytes, bw; u8 sw[4]; u8 conv; bool depth, rt; } Fmt;
 #define F_(n) VK_FORMAT_##n
 static const Fmt fmts[] = {
@@ -45,6 +46,7 @@ static const Fmt fmts[] = {
     { FOURCC('A','T','I','1'), F_(BC4_UNORM_BLOCK), 0, 8, 4, { SR, SR, SR, SW1 }, 0, 0, 0 }, { FOURCC('A','T','I','2'), F_(BC5_UNORM_BLOCK), 0, 16, 4, { SG, SR, SW1, SW1 }, 0, 0, 0 },
     { FOURCC('Y','U','Y','2'), F_(B8G8R8A8_UNORM), 0, 2, 1, { 0 }, CV_YUY2, 0, 0 }, { FOURCC('U','Y','V','Y'), F_(B8G8R8A8_UNORM), 0, 2, 1, { 0 }, CV_UYVY, 0, 0 },
     { FOURCC('N','U','L','L'), F_(R8G8B8A8_UNORM), 0, 4, 1, { 0 }, CV_NULL, 0, 1 },
+    { 41, F_(B8G8R8A8_UNORM), 0, 1, 1, { 0 }, CV_P8, 0, 0 }, { 40, F_(B8G8R8A8_UNORM), 0, 2, 1, { 0 }, CV_A8P8, 0, 0 },
     { 80, F_(D16_UNORM), 0, 2, 1, { 0 }, 0, 1, 0 }, { 70, F_(D16_UNORM), 0, 2, 1, { 0 }, 0, 1, 0 }, { 75, F_(D24_UNORM_S8_UINT), 0, 4, 1, { 0 }, 0, 1, 0 }, { 77, F_(D24_UNORM_S8_UINT), 0, 4, 1, { 0 }, 0, 1, 0 }, { 79, F_(D24_UNORM_S8_UINT), 0, 4, 1, { 0 }, 0, 1, 0 }, { 73, F_(D24_UNORM_S8_UINT), 0, 2, 1, { 0 }, 0, 1, 0 },
     { 71, F_(D32_SFLOAT), 0, 4, 1, { 0 }, 0, 1, 0 }, { 82, F_(D32_SFLOAT), 0, 4, 1, { 0 }, 0, 1, 0 }, { 83, F_(D32_SFLOAT_S8_UINT), 0, 4, 1, { 0 }, 0, 1, 0 }, { 84, F_(D32_SFLOAT), 0, 4, 1, { 0 }, 0, 1, 0 },
     { FOURCC('I','N','T','Z'), F_(D24_UNORM_S8_UINT), 0, 4, 1, { SR, SR, SR, SR }, 0, 1, 0 }, { FOURCC('D','F','2','4'), F_(D24_UNORM_S8_UINT), 0, 4, 1, { SR, SR, SR, SR }, 0, 1, 0 }, { FOURCC('D','F','1','6'), F_(D16_UNORM), 0, 2, 1, { SR, SR, SR, SR }, 0, 1, 0 },
@@ -75,7 +77,7 @@ static u16 half(float f) { u32 b; memcpy(&b, &f, 4); u32 s = b >> 16 & 0x8000, e
 static u32 yuv(int y, int u, int v) { int c = 298 * (y - 16), d = u - 128, e = v - 128, r = (c + 409 * e + 128) >> 8, g = (c - 100 * d - 208 * e + 128) >> 8, b = (c + 516 * d + 128) >> 8;
 #define C8(x) (u32)((x) < 0 ? 0 : (x) > 255 ? 255 : (x))
     return C8(b) | C8(g) << 8 | C8(r) << 16 | 0xff000000u; }
-static u8 *convert(const Fmt *f, int conv, const u8 *s, size_t pitch, u32 w, u32 h, u32 *row) { // malloc
+static u8 *convert(const Fmt *f, int conv, const u32 *pal, const u8 *s, size_t pitch, u32 w, u32 h, u32 *row) { // malloc
     u32 px = conv == CV_L6V5U5 || conv == CV_X8L8V8U8 ? 8 : conv == CV_AL44 ? 2 : 4; *row = (w * px + 3) & ~3u; u8 *o = malloc((size_t)*row * h + 16); if (!o) return NULL;
     if (conv == CV_BC) {
         for (u32 y = 0; y < h; y += 4) for (u32 x = 0; x < w; x += 4) {
@@ -91,6 +93,7 @@ static u8 *convert(const Fmt *f, int conv, const u8 *s, size_t pitch, u32 w, u32
         const u8 *a = s + pitch * y; u8 *d = o + (size_t)*row * y;
         for (u32 x = 0; x < w; x++) switch (conv) {
             case CV_RGB24: d[4 * x] = a[3 * x]; d[4 * x + 1] = a[3 * x + 1]; d[4 * x + 2] = a[3 * x + 2]; d[4 * x + 3] = 255; break;
+            case CV_P8: case CV_A8P8: { u32 v = pal ? pal[a[conv == CV_P8 ? x : 2 * x]] : 0xffffffffu; v = (v & 0xff00ff00u) | (v & 255) << 16 | (v >> 16 & 255); if (conv == CV_A8P8) v = (v & 0xffffff) | (u32)a[2 * x + 1] << 24; memcpy(d + 4 * x, &v, 4); break; } // PALETTEENTRY: đỏ, lục, lam, alpha
             case CV_AL44: d[2 * x] = (u8)((a[x] & 15) * 17); d[2 * x + 1] = (u8)((a[x] >> 4) * 17); break;
             case CV_YUY2: case CV_UYVY: { const u8 *p = a + (x & ~1u) * 2; bool z = conv == CV_YUY2; u32 v = z ? yuv(p[(x & 1) * 2], p[1], p[3]) : yuv(p[1 + (x & 1) * 2], p[0], p[2]); memcpy(d + 4 * x, &v, 4); break; }
             case CV_L6V5U5: { u16 v = (u16)(a[2 * x] | a[2 * x + 1] << 8); int uu = v & 31, vv = v >> 5 & 31; u16 q[4] = { half(fmaxf((float)(uu > 15 ? uu - 32 : uu) / 15.f, -1)), half(fmaxf((float)(vv > 15 ? vv - 32 : vv) / 15.f, -1)), half((float)(v >> 10) / 63.f), 0x3c00 }; memcpy(d + 8 * x, q, 8); break; }
@@ -109,7 +112,7 @@ typedef struct Res { u64 vt; u8 kind; bool lost; _Atomic int ref, hold; Dev9 *de
 typedef struct Tex Tex;
 typedef struct { Res r; Tex *t; u32 level, layer; GView *rtv[2], *dsv; bool volume; u64 dc, bmp, oldbmp; u32 *dib; bool locked; } Surf;
 struct Tex {
-    Res r; u32 w, h, d, levels, layers; const Fmt *f; u32 usage, pool, ms; VkFormat vk; int conv; bool standalone, lockable, cube, vol, raw_depth, mips_dirty, any_dirty; u32 lod; void *container;
+    Res r; u32 w, h, d, levels, layers; const Fmt *f; u32 usage, pool, ms; VkFormat vk; int conv; bool standalone, lockable, cube, vol, raw_depth, mips_dirty, any_dirty; u32 lod, pal_seq; void *container;
     GTex *g; GView *srv[2]; u8 *sys; size_t *off, total; struct { bool dirty, gpu; Box b; } *st; Surf *subs;
 };
 typedef struct { Res r; u32 size, usage, pool, fvf, fmt; GBuf *g; u8 *sys; u32 lo, hi; int locks; bool dyn, mapped; } Buf;
@@ -121,27 +124,33 @@ typedef struct { Res r; u32 *code; size_t n; bool vs; int maj; Var *list; u16 dc
 typedef struct FfVar { struct FfVar *next; u64 hash; union { FfVs v; FfPs p; } k; u32 spec[8]; Var var; } FfVar;
 typedef struct { Res r; u32 type; GQuery *g, *g2; int state; bool issued; u64 last; } Query;
 typedef struct { u32 w, h, fmt, count, ms, msq, swap; u32 pad; u64 hwnd; u32 windowed, auto_ds, ds_fmt, flags, hz, interval; } PP;
-typedef struct { Res r; PP pp; Tex *bb[4]; int n; Swap *swap; u64 swap_wnd; GTex *single; u32 presents; bool implicit; } Chain;
+typedef struct { Res r; PP pp; Tex *bb[4]; int n; Swap *swap; u64 swap_wnd; GTex *single, *part, *tone; int part_w, part_h; u32 presents; bool lut_ok; bool implicit; } Chain;
 typedef struct { u32 index; bool set, on; u8 raw[104]; } Light;
 typedef struct {
     u32 rs[NRS], tss[8][33], samp[NTEX][14]; Tex *tex[NTEX];
     float vsc[256][4], psc[224][4]; u32 vsi[16][4], psi[16][4], vsb[16], psb[16];
     Buf *vb[16]; u32 vboff[16], stride[16], freq[16]; Buf *ib; Decl *decl; u32 fvf; Sh *vs, *ps;
-    float mtl[17]; Light light[NLIGHT]; int light_n; float mat[NMAT][16]; u32 vp[6]; Rect sc; float clip[6][4];
+    u32 vs8, ps8, base8; /* riêng cho D3D8: số shader, đỉnh gốc của chỉ số */ float mtl[17]; Light light[NLIGHT]; int light_n; float mat[NMAT][16]; u32 vp[6]; Rect sc; float clip[6][4];
 } St;
 typedef struct { u32 rs[8]; u64 tss[8]; u32 samp[NTEX]; u32 tex, vsc[8], psc[8], vsi, psi, vsb, psb, vb, freq; bool ib, decl, vs, ps, mtl, vp, sc; u32 light[2]; u32 mat[9]; u8 clip; } Mask;
 typedef struct { Res r; St st; Mask m; } Block;
 typedef struct SampC { struct SampC *next; u32 key[13]; GSamp *g; } SampC;
 enum { DI_RT = 1, DI_VP = 2, DI_BLEND = 4, DI_DEPTH = 8, DI_RASTER = 16, DI_VSC = 32, DI_PSC = 64, DI_VSIB = 128, DI_PSIB = 256, DI_TEX = 512, DI_INPUT = 1024, DI_FF = 2048, DI_SYS = 4096, DI_IB = 8192, DI_SHADER = 16384, DI_ALL = 0xffffff };
 typedef struct { GBuf *b; u32 size, at; void *p; } Ring;
-typedef struct D3D { u64 vt; _Atomic int ref; bool ex; } D3D;
+typedef struct D3D { u64 vt; _Atomic int ref; bool ex, d8; } D3D;
 struct Dev9 {
     u64 vt; _Atomic int ref; bool ex, dying; pthread_mutex_t mu; D3D *d3d; Dev *v; GCtx *g; u64 focus; u32 behavior, adapter; Chain *chain; Chain *extra[8];
     St st; Block *rec; Surf *rt[4], *ds; Surf *auto_ds; u32 dirty; bool in_scene, cursor_on; u64 cursor;
     Var *vsv, *psv; Decl *vsv_decl; FfVar *ffvs[64], *ffps[64]; SampC *samps[64];
     GBuf *cbv[3], *cbp[3], *cbff, *zero; u32 vsc_n, psc_n; Ring rv, ri; GTex *dummy[3]; GView *dummyv[3]; GSamp *gs[NTEX]; u32 bound_kind[8];
-    u32 pal[256]; u32 pal_cur; u8 gamma[1536]; u32 latency; float npatch; Decl *fvfs[64]; int fvf_n; bool softvp; Mask dummy_mask; bool up_draw; u32 shown_err; bool vb0_up; u64 vboff_up; GBuf *vb_up, *ib_up; u32 stride_up; bool was_points, was_rhw;
+    u32 pal_cur; u8 gamma[1536]; u32 latency; i32 prio; float npatch; Decl *fvfs[64]; int fvf_n; bool softvp; Mask dummy_mask; bool up_draw; u32 shown_err; bool vb0_up; u64 vboff_up; GBuf *vb_up, *ib_up; u32 stride_up; bool was_points, was_rhw;
+    bool d8; void *dd7; struct DSrf *rt7, *ds7, *tex7[8]; u32 ck7, at7; struct Obj8 *h8; int h8_n; u32 zbias; struct Pal *pals; int pal_n; u32 pal_seq; bool gamma_on, gamma_dirty; GTex *lut; GView *lutv; GShader *gvs, *gps; GBuf *gcb; GSamp *gsm;
+    u16 vsc_lo, vsc_hi, psc_lo, psc_hi; u32 mat_dirty[9]; float (*wvn)[7][4]; u32 tex_new, skips; bool in_up, tex_all;
 };
+static void d8_tex_vt(Tex *t); static void d8_free(Dev9 *d);
+typedef struct Pal { u32 id, e[256]; } Pal;
+static const u32 *pal_now(Dev9 *d);
+static u32 pal_set(Dev9 *d, u32 id, const u32 *e);
 static const Guid IID_UNK = { 0, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
 #define ID(n, a, b, c, ...) static const Guid IID_##n = { a, b, c, { __VA_ARGS__ } };
 ID(D3D9, 0x81BDCBCA, 0x64D4, 0x426D, 0xAE, 0x8D, 0xAD, 0x1, 0x47, 0xF4, 0x27, 0x5C) ID(D3D9Ex, 0x02177241, 0x69fc, 0x400c, 0x8f, 0xf1, 0x93, 0xa4, 0x4d, 0xf6, 0x86, 0x1d)
@@ -210,14 +219,18 @@ static void mark(Tex *t, u32 s, const Box *b) {
 }
 // Chép một vùng dữ liệu CPU (kiểu nằm của src) lên mức l, lớp layer của ảnh GPU
 static void tex_put(Tex *t, u32 layer, u32 l, const Box *b0, const u8 *base, u32 pitch, size_t slice) {
-    Dev9 *d = t->r.dev; if (!t->g || t->conv == CV_NULL || t->f->depth) return;
+    Dev9 *d = t->r.dev; if (!t->g || t->conv == CV_NULL || (t->f->depth && t->vk != F_(D16_UNORM) && t->vk != F_(D32_SFLOAT))) return;
     Box b = *b0; u32 w = dim(t->w, l), h = dim(t->h, l), bw = t->f->bw; if (bw == 4 || t->conv >= CV_YUY2) { b.l &= ~3u; b.t &= ~3u; b.r = (b.r + 3) & ~3u; b.b = (b.b + 3) & ~3u; }
     if (b.r > w) b.r = w; if (b.b > h) b.b = h; if (b.k > dim(t->d, l)) b.k = dim(t->d, l); if (b.l >= b.r || b.t >= b.b || b.f >= b.k) return;
     const u8 *p = base + slice * b.f + (size_t)pitch * (b.t / bw) + (size_t)t->f->bytes * (b.l / bw); VkOffset3D at = { (i32)b.l, (i32)b.t, (i32)b.f }; VkExtent3D e = { b.r - b.l, b.b - b.t, b.k - b.f };
     if (!t->conv) { gfx_update_tex(d->g, t->g, l, layer, &at, &e, p, pitch, (u32)slice); return; }
-    for (u32 z = b.f; z < b.k; z++) { u32 row; u8 *q = convert(t->f, t->conv, p + slice * (z - b.f), pitch, e.width, e.height, &row); if (!q) return; VkOffset3D a = { at.x, at.y, (i32)z }; VkExtent3D x = { e.width, e.height, 1 }; gfx_update_tex(d->g, t->g, l, layer, &a, &x, q, row, row * e.height); free(q); }
+    const u32 *pal = NULL; if (t->conv == CV_P8 || t->conv == CV_A8P8) { // giữ bản chỉ số để đổi bảng màu là dựng lại được
+        pal = pal_now(d); t->pal_seq = d->pal_seq; u8 *own = t->sys && base >= t->sys && base < t->sys + t->total ? NULL : sys_need(t) ? t->sys + t->off[sub_of(t, layer, l)] : NULL;
+        if (own) { u32 tp = tex_pitch(t, l); for (u32 y = b.t; y < b.b; y++) memcpy(own + (size_t)tp * y + (size_t)b.l * t->f->bytes, p + (size_t)pitch * (y - b.t), (size_t)(b.r - b.l) * t->f->bytes); } }
+    for (u32 z = b.f; z < b.k; z++) { u32 row; u8 *q = convert(t->f, t->conv, pal, p + slice * (z - b.f), pitch, e.width, e.height, &row); if (!q) return; VkOffset3D a = { at.x, at.y, (i32)z }; VkExtent3D x = { e.width, e.height, 1 }; gfx_update_tex(d->g, t->g, l, layer, &a, &x, q, row, row * e.height); free(q); }
 }
 static void tex_flush(Tex *t) { // đưa mọi vùng bẩn lên GPU
+    if ((t->conv == CV_P8 || t->conv == CV_A8P8) && t->sys && t->pal_seq != t->r.dev->pal_seq) for (u32 s = 0; s < t->layers * t->levels; s++) mark(t, s, NULL);
     if (t->any_dirty && t->sys && t->g) for (u32 s = 0; s < t->layers * t->levels; s++) if (t->st[s].dirty) { u32 l = s % t->levels; u32 p = tex_pitch(t, l); tex_put(t, s / t->levels, l, &t->st[s].b, t->sys + t->off[s], p, (size_t)p * tex_rows(t, l)); t->st[s].dirty = false; if (!l) t->mips_dirty = true; }
     t->any_dirty = false;
 }
@@ -246,7 +259,7 @@ static u32 tex_lock(Tex *t, u32 layer, u32 l, const Box *b, u32 flags, u8 **out,
     if (t->ms > 1 || !sys_need(t)) return t->ms > 1 ? INVALIDCALL : E_OUTOFMEMORY;
     u32 s = sub_of(t, layer, l), w = dim(t->w, l), h = dim(t->h, l), z = dim(t->d, l), bw = t->f->bw; if (b && (b->l >= b->r || b->t >= b->b || b->r > w || b->b > h || b->f >= b->k || b->k > z)) { if (t->pool == POOL_DEFAULT || t->standalone || b->l >= b->r || b->t >= b->b || b->r > w + 3 || b->b > h + 3) return INVALIDCALL; }
     *pitch = tex_pitch(t, l); *slice = *pitch * tex_rows(t, l);
-    if (t->st[s].gpu && !(flags & LK_DISCARD)) { if (!tex_read(t, s, t->sys + t->off[s], *pitch, flags & LK_NOWAIT)) { if (flags & LK_NOWAIT) return STILLDRAWING; } }
+    if (t->st[s].gpu && !t->conv && !(flags & LK_DISCARD)) { if (!tex_read(t, s, t->sys + t->off[s], *pitch, flags & LK_NOWAIT)) { if (flags & LK_NOWAIT) return STILLDRAWING; } }
     t->st[s].gpu = false; if (!(flags & (LK_READONLY | LK_NODIRTY))) mark(t, s, b);
     *out = t->sys + t->off[s] + (b ? (size_t)*slice * b->f + (size_t)*pitch * (b->t / bw) + (size_t)t->f->bytes * (b->l / bw) : 0); return 0;
 }
@@ -294,7 +307,7 @@ static u32 tex_new(Dev9 *d, int kind, u32 w, u32 h, u32 dp, u32 levels, u32 usag
         if (!t->g && t->conv != CV_NULL) { free(t->off); free(t->st); free(t->subs); free(t); return NOVIDMEM; }
     }
     if (pool != POOL_DEFAULT && !sys_need(t)) { if (t->g) gtex_free(t->g); free(t->off); free(t->st); free(t->subs); free(t); return E_OUTOFMEMORY; }
-    res_init(&t->r, d, kind, kind == K_CUBE ? vt_cube : kind == K_VOLTEX ? vt_voltex : vt_tex, tex_destroy, pub); *out = t; return 0;
+    res_init(&t->r, d, kind, kind == K_CUBE ? vt_cube : kind == K_VOLTEX ? vt_voltex : vt_tex, tex_destroy, pub); if (d->d8) d8_tex_vt(t); *out = t; return 0;
 }
 static u32 tex_levels(const Tex *t) { return t->usage & USE_AUTOGEN ? 1 : t->levels; }
 static u32 rtype(const Tex *t) { return t->standalone ? RT_SURFACE : t->vol ? RT_VOLUME : RT_SURFACE; }
@@ -442,10 +455,10 @@ static void st_copy(St *d, const St *s, const Mask *m) {
     for (int k = 0; k < 224; k++) if (HAS(m->psc, k)) memcpy(d->psc[k], s->psc[k], 16);
     for (int k = 0; k < 16; k++) { if (m->vsi >> k & 1) memcpy(d->vsi[k], s->vsi[k], 16); if (m->psi >> k & 1) memcpy(d->psi[k], s->psi[k], 16); if (m->vsb >> k & 1) d->vsb[k] = s->vsb[k]; if (m->psb >> k & 1) d->psb[k] = s->psb[k];
         if (m->vb >> k & 1) { set_ref(&d->vb[k], s->vb[k]); d->vboff[k] = s->vboff[k]; d->stride[k] = s->stride[k]; } if (m->freq >> k & 1) d->freq[k] = s->freq[k]; }
-    if (m->ib) set_ref(&d->ib, s->ib);
+    if (m->ib) { set_ref(&d->ib, s->ib); d->base8 = s->base8; }
     if (m->decl) { set_ref(&d->decl, s->decl); d->fvf = s->fvf; }
-    if (m->vs) set_ref(&d->vs, s->vs);
-    if (m->ps) set_ref(&d->ps, s->ps);
+    if (m->vs) { set_ref(&d->vs, s->vs); d->vs8 = s->vs8; }
+    if (m->ps) { set_ref(&d->ps, s->ps); d->ps8 = s->ps8; }
     if (m->mtl) memcpy(d->mtl, s->mtl, sizeof d->mtl);
     for (int k = 0; k < NMAT; k++) if (HAS(m->mat, k)) memcpy(d->mat[k], s->mat[k], 64);
     for (int k = 0; k < s->light_n; k++) if (HAS(m->light, k)) { int j = 0; while (j < d->light_n && d->light[j].index != s->light[k].index) j++; if (j == NLIGHT) continue; if (j == d->light_n) d->light_n++; d->light[j] = s->light[k]; }
@@ -473,6 +486,12 @@ R(sb_apply) { Block *b = P(Block, 0); Dev9 *d = b->r.dev; lock(d); Mask m = b->m
     d->dirty = DI_ALL; unlock(d); return 0; }
 
 // ======== shader theo trạng thái ========
+bool spv_optimize(u32 **code, size_t *words) __attribute__((weak));
+bool spv_cache_get(const void *blob, size_t n, u64 salt, Shader *out) __attribute__((weak)); void spv_cache_put(const void *blob, size_t n, u64 salt, const Shader *in) __attribute__((weak)); u64 spv_opts_key(const ShOpts *o) __attribute__((weak));
+static bool sm3_build(const u32 *code, size_t n, const ShOpts *o, Shader *x) { // đĩa trước, dịch sau
+    u64 salt = spv_opts_key ? spv_opts_key(o) : 0; bool disk = salt && spv_cache_get && spv_cache_put; if (disk) { salt = (salt ^ 0x5356ull) * 1099511628211ull; if (spv_cache_get(code, n * 4, salt, x)) return true; }
+    if (!shader_sm3(code, n, o, x)) return false; if (spv_optimize && opt_on(OPT_GPU_SPV)) spv_optimize(&x->code, &x->words); if (disk) spv_cache_put(code, n * 4, salt, x); return true;
+}
 static void var_fill(Var *v, Dev9 *d, Shader *s, bool ok, int stage) {
     v->bad = !ok; if (!ok) { if (d->shown_err++ < 20) fprintf(stderr, "d3d9: shader hỏng: %s\n", s->err); return; }
     const char *dir = getenv("VIGIL_SPV_DUMP"); if (dir) { static int n; char p[600]; snprintf(p, sizeof p, "%s/d9_%03d_%s.spv", dir, n++, stage == SH_VS ? "vs" : "ps"); FILE *f = fopen(p, "wb"); if (f) { fwrite(s->code, 4, s->words, f); fclose(f); } }
@@ -484,13 +503,13 @@ static void var_fill(Var *v, Dev9 *d, Shader *s, bool ok, int stage) {
 static Var *sh_var(Dev9 *d, Sh *s, const u32 key[8]) {
     for (Var *v = s->list; v; v = v->next) if (!memcmp(v->key, key, 32)) return v;
     Var *v = calloc(1, sizeof *v); if (!v) return NULL; memcpy(v->key, key, 32); v->uin = key[1]; v->sin = key[2]; ShOpts o = { 0 }; gfx_opts(d->v, &o); memcpy(o.spec, key, 32); if (s->vs) o.point_size = true;
-    Shader x; bool ok = shader_sm3(s->code, s->n, &o, &x); var_fill(v, d, &x, ok, s->vs ? SH_VS : SH_PS); v->next = s->list; s->list = v; return v;
+    Shader x; bool ok = sm3_build(s->code, s->n, &o, &x); var_fill(v, d, &x, ok, s->vs ? SH_VS : SH_PS); v->next = s->list; s->list = v; return v;
 }
 static Var *ff_var(Dev9 *d, bool vs, const void *key, size_t n, const u32 spec[8]) {
     u64 h = 14695981039346656037ull; for (size_t k = 0; k < n; k++) h = (h ^ ((const u8 *)key)[k]) * 1099511628211ull; for (int k = 0; k < 8; k++) h = (h ^ spec[k]) * 1099511628211ull;
     FfVar **t = &(vs ? d->ffvs : d->ffps)[h >> 32 & 63]; for (FfVar *v = *t; v; v = v->next) if (v->hash == h && !memcmp(&v->k, key, n) && !memcmp(v->spec, spec, 32)) return &v->var;
     FfVar *v = calloc(1, sizeof *v); if (!v) return NULL; v->hash = h; memcpy(&v->k, key, n); memcpy(v->spec, spec, 32); v->var.uin = spec[1]; v->var.sin = spec[2]; ShOpts o = { 0 }; gfx_opts(d->v, &o); memcpy(o.spec, spec, 32); if (vs) o.point_size = true;
-    Shader x; bool ok = vs ? ff_vs(&v->k.v, &o, &x) : ff_ps(&v->k.p, &o, &x); var_fill(&v->var, d, &x, ok, vs ? SH_VS : SH_PS); v->next = *t; *t = v; return &v->var;
+    Shader x; bool ok = vs ? ff_vs(&v->k.v, &o, &x) : ff_ps(&v->k.p, &o, &x); if (ok && spv_optimize && opt_on(OPT_GPU_SPV)) spv_optimize(&x.code, &x.words); var_fill(&v->var, d, &x, ok, vs ? SH_VS : SH_PS); v->next = *t; *t = v; return &v->var;
 }
 
 // ---- ma trận: vector hàng nhân bên trái như D3D9 ----
@@ -508,7 +527,8 @@ static void cb_put(Dev9 *d, GBuf **b, int stage, u32 slot, const void *p, u32 n,
 }
 static void ff_consts(Dev9 *d) { // mọi hằng số của tầng đỉnh cố định
     St *s = &d->st; float (*o)[4] = calloc(FFV_N, 16); if (!o) return; const float *view = s->mat[0]; u32 *rs = s->rs;
-    for (int k = 0; k < 4; k++) {
+    int nmat = opt_on(OPT_GPU_DEDUP) && !(rs[151] >= 1 && rs[151] <= 3) && !rs[167] ? 1 : 4; // không trộn đỉnh thì chỉ một ma trận thế giới được đọc
+    for (int k = 0; k < nmat; k++) {
         float wv[16], m[9]; mmul(wv, s->mat[10 + k], view); memcpy(o[FFV_WV + 4 * k], wv, 64);
 #define W(r, q) wv[4 * (r) + (q)]
         m[0] = W(1, 1) * W(2, 2) - W(1, 2) * W(2, 1); m[1] = W(1, 2) * W(2, 0) - W(1, 0) * W(2, 2); m[2] = W(1, 0) * W(2, 1) - W(1, 1) * W(2, 0); m[3] = W(2, 1) * W(0, 2) - W(2, 2) * W(0, 1); m[4] = W(2, 2) * W(0, 0) - W(2, 0) * W(0, 2); m[5] = W(2, 0) * W(0, 1) - W(2, 1) * W(0, 0); m[6] = W(0, 1) * W(1, 2) - W(0, 2) * W(1, 1); m[7] = W(0, 2) * W(1, 0) - W(0, 0) * W(1, 2); m[8] = W(0, 0) * W(1, 1) - W(0, 1) * W(1, 0);
@@ -535,7 +555,9 @@ static u32 elem_kind(Dev9 *d, int type) { static int bgra = -1; if (bgra < 0) { 
 static const Elem *decl_get(const Decl *de, u32 usage, u32 index) { if (de) for (int k = 0; k < de->n - 1; k++) { u32 u = de->e[k].usage; if ((u == usage || (u == 9 && usage == 0)) && de->e[k].index == index) return &de->e[k]; } return NULL; }
 static const u8 ff_usage[FFL_FOG + 1][2] = { { 0, 0 }, { 1, 0 }, { 2, 0 }, { 3, 0 }, { 4, 0 }, { 10, 0 }, { 10, 1 }, { 5, 0 }, { 5, 1 }, { 5, 2 }, { 5, 3 }, { 5, 4 }, { 5, 5 }, { 5, 6 }, { 5, 7 }, { 11, 0 } };
 static int clip_count(u32 m) { int n = 0; for (int k = 0; k < 6; k++) n += m >> k & 1; return n; }
+static bool pick_consts(Dev9 *d, Var *v, bool ffv);
 static bool pick_shaders(Dev9 *d, bool points) {
+    if (opt_on(OPT_GPU_DEDUP) && !(d->dirty & DI_SHADER) && d->vsv && d->psv && !d->vsv->bad && !d->psv->bad) return pick_consts(d, d->vsv, !d->st.vs || (d->st.decl && d->st.decl->rhw));
     St *s = &d->st; u32 *rs = s->rs, vk[8] = { 0 }, pk[8] = { 0 }; bool rhw = s->decl && s->decl->rhw, ffv = !s->vs || rhw, sm3ps = s->ps && s->ps->maj >= 3; int clips = rhw ? 0 : clip_count(rs[152]);
     bool sprite = points && rs[156], flat = rs[9] == 1; u32 fog = 0, vfog = 0;
     if (rs[28] && !sm3ps) { if (rs[35]) fog = rs[35] == 1 ? FOG_EXP : rs[35] == 2 ? FOG_EXP2 : FOG_LINEAR; else { fog = FOG_VERTEX; vfog = rs[140] == 0 || rhw ? FOG_VERTEX : rs[140] == 1 ? FOG_EXP : rs[140] == 2 ? FOG_EXP2 : FOG_LINEAR; } }
@@ -573,7 +595,10 @@ static bool pick_shaders(Dev9 *d, bool points) {
     if (!p || p->bad) return false;
     if (v != d->vsv) { gfx_shader(d->g, SH_VS, v->g); d->vsv = v; d->dirty |= DI_INPUT | DI_VSC | DI_VSIB | DI_SYS | DI_TEX | (ffv ? DI_FF : 0); }
     if (p != d->psv) { gfx_shader(d->g, SH_PS, p->g); if (!d->psv || d->psv->targets != p->targets) d->dirty |= DI_BLEND; d->psv = p; d->dirty |= DI_PSC | DI_PSIB | DI_SYS | DI_TEX; }
-    if (ffv && d->dirty & (DI_FF | DI_VSC)) ff_consts(d);
+    d->tex_all = true; return pick_consts(d, v, ffv);
+}
+static bool pick_consts(Dev9 *d, Var *v, bool ffv) {
+    St *s = &d->st; if (ffv && d->dirty & (DI_FF | DI_VSC)) ff_consts(d);
     else if (!ffv && d->dirty & DI_VSC && v->cb[CB_F]) { u32 n = v->cb[CB_F] > 256 ? 256 : v->cb[CB_F]; cb_put(d, &d->cbv[CB_F], SH_VS, CB_F, s->vsc, n * 16, 4096); }
     return true;
 }
@@ -612,9 +637,9 @@ static GView *dummy(Dev9 *d, int kind) { // ảnh đen thay cho chỗ chưa gắ
     GViewDesc v = { .tex = d->dummy[k], .type = k == 1 ? VK_IMAGE_VIEW_TYPE_CUBE : k == 2 ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D, .fmt = q.fmt, .mips = 1, .layers = q.layers }; return d->dummyv[k] = gview_new(d->v, &v, G_SRV);
 }
 static void put_textures(Dev9 *d) {
-    St *s = &d->st;
+    St *s = &d->st; bool part = d->dirty >> 31 == 0 && !(d->dirty & DI_SHADER) && d->tex_new && !d->tex_all && opt_on(OPT_GPU_DEDUP);
     for (int k = 0; k < NTEX; k++) {
-        bool vs = k > 16; if (k == 16) continue; Var *v = vs ? d->vsv : d->psv; int slot = vs ? k - 17 : k, want = v->kind[slot]; Tex *t = s->tex[k]; if (t) { tex_flush(t); if (t->mips_dirty) tex_mips(t); } if (!want) continue;
+        bool vs = k > 16; if (k == 16) continue; if (part && !(d->tex_new >> k & 1) && !(s->tex[k] && (s->tex[k]->any_dirty || s->tex[k]->mips_dirty))) continue; Var *v = vs ? d->vsv : d->psv; int slot = vs ? k - 17 : k, want = v->kind[slot]; Tex *t = s->tex[k]; if (t) { tex_flush(t); if (t->mips_dirty) tex_mips(t); } if (!want) continue;
         bool ok = tex_kind(t) == want; GView *g = ok ? tex_srv(t, s->samp[k][11] & 1) : dummy(d, want); int stage = vs ? SH_VS : SH_PS; gfx_srv(d->g, stage, (u32)slot, g); gfx_sampler(d->g, stage, (u32)slot, samp_get(d, s->samp[k], t && t->pool == POOL_MANAGED ? t->lod : 0, !vs && shadow_tex(t)));
     }
 }
@@ -653,12 +678,12 @@ static void put_output(Dev9 *d, bool rhw) {
         z.front.fail = st_op(rs[53]); z.front.zfail = st_op(rs[54]); z.front.pass = st_op(rs[55]); z.front.cmp = cmp_op(rs[56]); z.back = z.front; if (rs[185]) { z.back.fail = st_op(rs[186]); z.back.zfail = st_op(rs[187]); z.back.pass = st_op(rs[188]); z.back.cmp = cmp_op(rs[189]); }
         gfx_depth(d->g, &z); gfx_stencil_ref(d->g, rs[57] & 255);
     }
-    if (d->dirty & (DI_RASTER | DI_RT | DI_INPUT)) {
+    u32 also = opt_on(OPT_GPU_DEDUP) ? 0u : (u32)DI_INPUT; if (d->dirty & (DI_RASTER | DI_RT | also)) {
         float unit = d->ds && d->ds->t->vk == F_(D16_UNORM) ? 65536.f : d->ds && d->ds->t->vk != F_(D24_UNORM_S8_UINT) ? 8388608.f : 16777216.f, db = bitsf(rs[195]) * unit;
         GRaster r = { .cull = rs[22] == 2 ? VK_CULL_MODE_FRONT_BIT : rs[22] == 3 ? VK_CULL_MODE_BACK_BIT : 0, .wire = rs[8] == 2, .depth_clip = !rhw, .scissor = rs[174] != 0, .msaa = rs[161] != 0, .line_aa = rs[176] != 0, .bias = db > 2e9f ? 2000000000 : db < -2e9f ? -2000000000 : (i32)lrintf(db), .bias_slope = bitsf(rs[175]) };
         gfx_raster(d->g, &r);
     }
-    if (d->dirty & (DI_VP | DI_RT | DI_INPUT)) {
+    if (d->dirty & (DI_VP | DI_RT | also)) {
         VkViewport v = { (float)s->vp[0], (float)s->vp[1], (float)(s->vp[2] ? s->vp[2] : 1), (float)(s->vp[3] ? s->vp[3] : 1), rhw ? 0 : fminf(fmaxf(bitsf(s->vp[4]), 0), 1), rhw ? 1 : fminf(fmaxf(bitsf(s->vp[5]), 0), 1) }; gfx_viewports(d->g, &v, 1);
         Rect q = s->sc; if (q.l < 0) q.l = 0; if (q.t < 0) q.t = 0; VkRect2D c = { { q.l, q.t }, { q.r > q.l ? (u32)(q.r - q.l) : 0, q.b > q.t ? (u32)(q.b - q.t) : 0 } }; gfx_scissors(d->g, &c, 1);
     }
@@ -674,7 +699,7 @@ static bool ring(Dev9 *d, Ring *r, u32 use, u32 n, void **p, u32 *off) { // vòn
 }
 static u32 prim_verts(u32 prim, u32 n) { return prim == 1 ? n : prim == 2 ? 2 * n : prim == 3 ? n + 1 : prim == 4 ? 3 * n : n + 2; }
 static bool prep(Dev9 *d, u32 prim, u32 *inst) {
-    St *s = &d->st; if (!s->decl || (!d->rt[0] && !d->ds)) return false; bool points = prim == 1, rhw = s->decl->rhw; if (points != d->was_points) { d->was_points = points; d->dirty |= DI_SHADER | DI_SYS; } if (rhw != d->was_rhw) { d->was_rhw = rhw; d->dirty |= DI_RASTER | DI_VP | DI_SHADER; }
+    St *s = &d->st; if (!s->decl || (!d->rt[0] && !d->ds)) return false; if (d->in_up != d->vb0_up) { d->in_up = d->vb0_up; d->dirty |= DI_INPUT; } bool points = prim == 1, rhw = s->decl->rhw; if (points != d->was_points) { d->was_points = points; d->dirty |= DI_SHADER | DI_SYS; } if (rhw != d->was_rhw) { d->was_rhw = rhw; d->dirty |= DI_RASTER | DI_VP | DI_SHADER; }
     for (int k = 0; k < NTEX; k++) if (s->tex[k] && (s->tex[k]->any_dirty || s->tex[k]->mips_dirty)) d->dirty |= DI_TEX;
     if (d->dirty & (DI_SHADER | DI_TEX | DI_FF | DI_VSC | DI_INPUT | DI_VP) && !pick_shaders(d, points)) return false;
     put_consts(d, points); put_output(d, rhw);
@@ -683,7 +708,7 @@ static bool prep(Dev9 *d, u32 prim, u32 *inst) {
     for (u32 k = 0; k < 16; k++) if (s->vb[k] && !(k == 0 && d->vb0_up)) { buf_flush(s->vb[k]); if (d->dirty & DI_INPUT) gfx_vbuf(d->g, k, s->vb[k]->g, s->vboff[k], s->stride[k]); }
     if (d->vb0_up) gfx_vbuf(d->g, 0, d->rv.b, d->vboff_up, d->stride_up);
     static const u8 topo[] = { 0, VK_PRIMITIVE_TOPOLOGY_POINT_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_STRIP, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST }; gfx_topology(d->g, topo[prim], 0, false);
-    *inst = (s->freq[0] & 0xc0000000u) == 0x40000000u ? s->freq[0] & 0x3fffffff : 1; if (!*inst) *inst = 1; d->dirty = 0;
+    d->tex_new = 0; d->tex_all = false; *inst = (s->freq[0] & 0xc0000000u) == 0x40000000u ? s->freq[0] & 0x3fffffff : 1; if (!*inst) *inst = 1; d->dirty = 0;
     for (int k = 0; k < 4; k++) if (d->rt[k]) gpu_wrote(d->rt[k]);
     return true;
 }
@@ -695,20 +720,23 @@ static void draw_fan(Dev9 *d, u32 n, u32 inst, u32 start, i32 base, const u8 *sr
 }
 #define D(name) static u32 name##_(Dev9 *d UN, Cpu *c UN); static u64 name(Cpu *c) { Dev9 *d = P(Dev9, 0); lock(d); u32 r = name##_(d, c); unlock(d); return r; } static u32 name##_(Dev9 *d UN, Cpu *c UN)
 D(d_draw) { u32 prim = U32(1), start = U32(2), n = U32(3), inst; if (prim < 1 || prim > 6 || !d->st.decl) return INVALIDCALL; if (!n) return 0; if (!prep(d, prim, &inst)) return 0; if (prim == 6) draw_fan(d, n, inst, start, 0, NULL, 0, 0); else gfx_draw(d->g, prim_verts(prim, n), inst, start, 0); return 0; }
-D(d_draw_ix) {
-    u32 prim = U32(1), start = U32(5), n = U32(6), inst; i32 base = I32(2); Buf *b = d->st.ib; if (prim < 1 || prim > 6 || !d->st.decl || !b) return INVALIDCALL; if (!n) return 0; buf_flush(b); if (!prep(d, prim, &inst)) return 0; u32 isz = b->fmt == 101 ? 2 : 4;
+static u32 draw_ix(Dev9 *d, u32 prim, i32 base, u32 start, u32 n) {
+    u32 inst; Buf *b = d->st.ib; if (prim < 1 || prim > 6 || !d->st.decl || !b) return INVALIDCALL; if (!n) return 0; buf_flush(b); if (!prep(d, prim, &inst)) return 0; u32 isz = b->fmt == 101 ? 2 : 4;
     if (prim == 6) { bool m; const u8 *p = buf_read(b, &m); if (p) draw_fan(d, n, inst, start, base, p, isz, b->size); if (m && !b->mapped) gfx_unmap_buf(d->g, b->g); return 0; }
     gfx_ibuf(d->g, b->g, 0, isz == 2 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32); gfx_draw_indexed(d->g, prim_verts(prim, n), inst, start, base, 0); return 0;
 }
-static bool up_begin(Dev9 *d, const void *v, u64 n, u32 stride) { void *p; u32 off; if (n > 1u << 30 || !ring(d, &d->rv, G_VERTEX, (u32)n, &p, &off)) return false; memcpy(p, v, n); gfx_unmap_buf(d->g, d->rv.b); d->vb0_up = true; d->vboff_up = off; d->stride_up = stride; d->dirty |= DI_INPUT; return true; }
-static void up_end(Dev9 *d) { d->vb0_up = false; set_ref(&d->st.vb[0], NULL); d->st.stride[0] = d->st.vboff[0] = 0; d->dirty |= DI_INPUT; }
-D(d_draw_up) { u32 prim = U32(1), n = U32(2), st = U32(4), inst; if (prim < 1 || prim > 6 || !arg(c, 3) || !d->st.decl) return INVALIDCALL; if (!n) return 0; u32 vc = prim_verts(prim, n); if (!up_begin(d, P(void, 3), (u64)vc * st, st)) return E_OUTOFMEMORY; if (prep(d, prim, &inst)) { if (prim == 6) draw_fan(d, n, 1, 0, 0, NULL, 0, 0); else gfx_draw(d->g, vc, 1, 0, 0); } up_end(d); return 0; }
-D(d_draw_ixup) {
-    u32 prim = U32(1), minv = U32(2), vn = U32(3), n = U32(4), fmt = U32(6), st = U32(8), inst; const u8 *ix = P(u8, 5), *vd = P(u8, 7); if (prim < 1 || prim > 6 || !ix || !vd || !d->st.decl || (fmt != 101 && fmt != 102)) return INVALIDCALL; if (!n) return 0; u32 isz = fmt == 101 ? 2 : 4, cnt = prim_verts(prim, n);
+D(d_draw_ix) { return draw_ix(d, U32(1), I32(2), U32(5), U32(6)); }
+static bool up_begin(Dev9 *d, const void *v, u64 n, u32 stride) { void *p; u32 off; if (n > 1u << 30 || !ring(d, &d->rv, G_VERTEX, (u32)n, &p, &off)) return false; memcpy(p, v, n); gfx_unmap_buf(d->g, d->rv.b); d->vb0_up = true; d->vboff_up = off; d->stride_up = stride; if (!d->in_up || !opt_on(OPT_GPU_DEDUP)) d->dirty |= DI_INPUT; return true; }
+static void up_end(Dev9 *d) { d->vb0_up = false; set_ref(&d->st.vb[0], NULL); d->st.stride[0] = d->st.vboff[0] = 0; if (!opt_on(OPT_GPU_DEDUP)) d->dirty |= DI_INPUT; }
+static u32 draw_up(Dev9 *d, u32 prim, u32 n, const void *data, u32 st) { u32 inst; if (prim < 1 || prim > 6 || !data || !d->st.decl) return INVALIDCALL; if (!n) return 0; u32 vc = prim_verts(prim, n); if (!up_begin(d, data, (u64)vc * st, st)) return E_OUTOFMEMORY; if (prep(d, prim, &inst)) { if (prim == 6) draw_fan(d, n, 1, 0, 0, NULL, 0, 0); else gfx_draw(d->g, vc, 1, 0, 0); } up_end(d); return 0; }
+D(d_draw_up) { return draw_up(d, U32(1), U32(2), P(void, 3), U32(4)); }
+static u32 draw_ixup(Dev9 *d, u32 prim, u32 minv, u32 vn, u32 n, const u8 *ix, u32 fmt, const u8 *vd, u32 st) {
+    u32 inst; if (prim < 1 || prim > 6 || !ix || !vd || !d->st.decl || (fmt != 101 && fmt != 102)) return INVALIDCALL; if (!n) return 0; u32 isz = fmt == 101 ? 2 : 4, cnt = prim_verts(prim, n);
     if (!up_begin(d, vd, ((u64)minv + vn) * st, st)) return E_OUTOFMEMORY;
     if (prep(d, prim, &inst)) { if (prim == 6) draw_fan(d, n, 1, 0, 0, ix, isz, (size_t)cnt * isz); else { void *p; u32 off; if (cnt < 1u << 28 && ring(d, &d->ri, G_INDEX, cnt * isz, &p, &off)) { memcpy(p, ix, (size_t)cnt * isz); gfx_unmap_buf(d->g, d->ri.b); gfx_ibuf(d->g, d->ri.b, 0, isz == 2 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32); gfx_draw_indexed(d->g, cnt, 1, off / isz, 0, 0); } } }
     up_end(d); set_ref(&d->st.ib, NULL); return 0;
 }
+D(d_draw_ixup) { return draw_ixup(d, U32(1), U32(2), U32(3), U32(4), P(u8, 5), U32(6), P(u8, 7), U32(8)); }
 static void clip_rect(Rect *a, Rect b) { if (a->l < b.l) { a->l = b.l; } if (a->t < b.t) { a->t = b.t; } if (a->r > b.r) { a->r = b.r; } if (a->b > b.b) { a->b = b.b; } }
 D(d_clear) {
     u32 n = U32(1), fl = U32(3), col = U32(4), st = U32(6); const Rect *rc = P(Rect, 2); float z = argf(c, 5); if ((n && !rc) || (!n && rc) || fl & ~7u || (fl & 6 && !d->ds)) return n && !rc ? INVALIDCALL : (fl & 6 && !d->ds) ? INVALIDCALL : 0;
@@ -747,9 +775,9 @@ D(d_getrs) { if (U32(1) >= NRS || !arg(c, 2)) return INVALIDCALL; *P(u32, 2) = d
 D(d_settss) { u32 k = U32(1), t = U32(2), v = U32(3); if (k >= 8 || t >= 33) return INVALIDCALL; CUR; if (d->rec) m->tss[k] |= 1ull << t; else if (s->tss[k][t] == v) return 0; s->tss[k][t] = v; DIRTY((t >= 7 && t <= 10) || t == 22 || t == 23 || t == 32 ? DI_SYS : DI_SHADER | DI_FF); return 0; }
 D(d_gettss) { u32 k = U32(1), t = U32(2); if (k >= 8 || t >= 33 || !arg(c, 3)) return INVALIDCALL; *P(u32, 3) = d->st.tss[k][t]; return 0; }
 static int slot_of(u32 s) { return s < 16 ? (int)s : s == 256 ? 16 : s >= 257 && s <= 260 ? (int)s - 257 + 17 : -1; }
-D(d_setsamp) { int k = slot_of(U32(1)); u32 t = U32(2), v = U32(3); if (k < 0 || t >= 14) return INVALIDCALL; CUR; if (d->rec) m->samp[k] |= 1u << t; else if (s->samp[k][t] == v) return 0; s->samp[k][t] = v; DIRTY(DI_TEX); return 0; }
+D(d_setsamp) { int k = slot_of(U32(1)); u32 t = U32(2), v = U32(3); if (k < 0 || t >= 14) return INVALIDCALL; CUR; if (d->rec) m->samp[k] |= 1u << t; else if (s->samp[k][t] == v) return 0; else d->tex_new |= 1u << k; s->samp[k][t] = v; DIRTY(DI_TEX); return 0; }
 D(d_getsamp) { int k = slot_of(U32(1)); u32 t = U32(2); if (k < 0 || t >= 14 || !arg(c, 3)) return INVALIDCALL; *P(u32, 3) = d->st.samp[k][t]; return 0; }
-D(d_settex) { int k = slot_of(U32(1)); Tex *t = P(Tex, 2); if (k < 0) return INVALIDCALL; if (t && t->pool == POOL_SCRATCH) return INVALIDCALL; CUR; m->tex |= 1u << k; if (s->tex[k] == t) return 0; set_ref(&s->tex[k], t); DIRTY(DI_TEX | DI_SHADER | DI_FF); return 0; }
+D(d_settex) { int k = slot_of(U32(1)); Tex *t = P(Tex, 2); if (k < 0) return INVALIDCALL; if (t && t->pool == POOL_SCRATCH) return INVALIDCALL; CUR; m->tex |= 1u << k; if (s->tex[k] == t) return 0; if (!d->rec) d->tex_new |= 1u << k; bool light = !d->rec && opt_on(OPT_GPU_DEDUP) && t && s->tex[k] && tex_kind(t) == tex_kind(s->tex[k]) && shadow_tex(t) == shadow_tex(s->tex[k]); set_ref(&s->tex[k], t); if (light) { d->dirty |= DI_TEX; d->skips++; return 0; } DIRTY(DI_TEX | DI_SHADER | DI_FF); return 0; }
 D(d_gettex) { int k = slot_of(U32(1)); if (k < 0 || !arg(c, 2)) return INVALIDCALL; Tex *t = d->st.tex[k]; if (t) res_add(&t->r); *P(void *, 2) = t; return 0; }
 static int mat_of(u32 t) { return t == 2 ? 0 : t == 3 ? 1 : t >= 16 && t < 24 ? (int)t - 14 : t >= 256 && t < 512 ? (int)t - 246 : -1; }
 D(d_setmat) { int k = mat_of(U32(1)); if (k < 0 || !arg(c, 2)) return INVALIDCALL; CUR; BIT(m->mat, k); memcpy(s->mat[k], P(void, 2), 64); DIRTY(DI_FF | (k < 2 ? DI_SYS | DI_SHADER : 0)); return 0; }
@@ -776,11 +804,13 @@ D(d_beginsb) { if (d->rec) return INVALIDCALL; d->rec = block_new(d); return d->
 D(d_endsb) { if (!d->rec || !arg(c, 1)) return INVALIDCALL; *P(void *, 1) = d->rec; d->rec = NULL; return 0; }
 
 #define CONSTS(name, kind, reg, elem, cnt, words, flag) \
-D(name##_set) { u32 k = U32(1), n = U32(3); if (!arg(c, 2) || k >= (cnt) || n > (cnt) - k) return INVALIDCALL; CUR; memcpy(&s->reg[k], P(void, 2), (size_t)n * 4 * words); if (d->rec) for (u32 j = 0; j < n; j++) kind(m->reg, k + j); DIRTY(flag); return 0; } \
+D(name##_set) { u32 k = U32(1), n = U32(3); if (!arg(c, 2) || k >= (cnt) || n > (cnt) - k) return INVALIDCALL; CUR; if (!d->rec && opt_on(OPT_GPU_DEDUP) && !memcmp(&s->reg[k], P(void, 2), (size_t)n * 4 * words)) { d->skips++; return 0; } memcpy(&s->reg[k], P(void, 2), (size_t)n * 4 * words); if (d->rec) for (u32 j = 0; j < n; j++) kind(m->reg, k + j); DIRTY(flag); return 0; } \
 D(name##_get) { u32 k = U32(1), n = U32(3); if (!arg(c, 2) || k >= (cnt) || n > (cnt) - k) return INVALIDCALL; memcpy(P(void, 2), &d->st.reg[k], (size_t)n * 4 * words); return 0; }
 #define BIT1(a, n) ((a) |= 1u << (n))
 CONSTS(c_vf, BIT, vsc, float, 256u, 4, DI_VSC) CONSTS(c_pf, BIT, psc, float, 224u, 4, DI_PSC) CONSTS(c_vi, BIT1, vsi, u32, 16u, 4, DI_VSIB) CONSTS(c_pi, BIT1, psi, u32, 16u, 4, DI_PSIB) CONSTS(c_vb, BIT1, vsb, u32, 16u, 1, DI_VSIB) CONSTS(c_pb, BIT1, psb, u32, 16u, 1, DI_PSIB)
 
+static void vsc_touch(Dev9 *d, u32 a, u32 n) { if (d->rec) return; if (a < d->vsc_lo) d->vsc_lo = (u16)a; if (a + n > d->vsc_hi) d->vsc_hi = (u16)(a + n); }
+static void vsc_all(Dev9 *d) { d->vsc_lo = d->psc_lo = 0; d->vsc_hi = 256; d->psc_hi = 224; memset(d->mat_dirty, 255, sizeof d->mat_dirty); }
 static u32 give(void *o, void **out) { if (!out) return INVALIDCALL; if (o) res_add(res_of(o)); *out = o; return 0; }
 D(d_setvs) { CUR; m->vs = true; if (s->vs == P(Sh, 1)) return 0; set_ref(&s->vs, P(Sh, 1)); DIRTY(DI_SHADER | DI_SYS | DI_VSC | DI_FF); return 0; }
 D(d_getvs) { return give(d->st.vs, P(void *, 1)); }
@@ -791,11 +821,12 @@ D(d_newps) { return sh_new(d, P(u32, 1), false, P(void *, 2)); }
 D(d_newdecl) { if (!arg(c, 1) || !arg(c, 2)) return INVALIDCALL; Decl *o; u32 e = decl_new(d, P(Elem, 1), true, &o); *P(void *, 2) = o; return e; }
 D(d_setdecl) { CUR; m->decl = true; Decl *o = P(Decl, 1); if (s->decl != o) { set_ref(&s->decl, o); DIRTY(DI_INPUT | DI_SHADER | DI_FF); } s->fvf = o ? o->fvf : 0; return 0; }
 D(d_getdecl) { return give(d->st.decl, P(void *, 1)); }
-D(d_setfvf) {
-    u32 f = U32(1); CUR; if (!f) return 0; m->decl = true; Decl *o = NULL; for (int k = 0; k < d->fvf_n; k++) if (d->fvfs[k]->fvf == f) o = d->fvfs[k];
+static u32 fvf_use(Dev9 *d, u32 f) {
+    CUR; if (!f) return 0; m->decl = true; Decl *o = NULL; for (int k = 0; k < d->fvf_n; k++) if (d->fvfs[k]->fvf == f) o = d->fvfs[k];
     if (!o) { Elem e[20]; u32 st; fvf_decl(f, e, &st); u32 r = decl_new(d, e, false, &o); if (r) return r; o->fvf = f; if (d->fvf_n == 64) { unhold(d->fvfs[0]); memmove(d->fvfs, d->fvfs + 1, 63 * sizeof *d->fvfs); d->fvf_n--; } d->fvfs[d->fvf_n++] = o; }
     if (s->decl != o) { set_ref(&s->decl, o); DIRTY(DI_INPUT | DI_SHADER | DI_FF); } s->fvf = f; return 0;
 }
+D(d_setfvf) { return fvf_use(d, U32(1)); }
 D(d_getfvf) { if (!arg(c, 1)) return INVALIDCALL; *P(u32, 1) = d->st.fvf; return 0; }
 D(d_setstream) { u32 k = U32(1); if (k >= 16) return INVALIDCALL; CUR; m->vb |= 1u << k; Buf *b = P(Buf, 2); u32 o = U32(3), st = U32(4); if (s->vb[k] == b && s->vboff[k] == o && s->stride[k] == st) return 0; set_ref(&s->vb[k], b); if (b) { s->vboff[k] = o; s->stride[k] = st; } DIRTY(DI_INPUT); return 0; }
 D(d_getstream) { u32 k = U32(1); if (k >= 16 || !arg(c, 2)) return INVALIDCALL; if (arg(c, 3)) *P(u32, 3) = d->st.vboff[k]; if (arg(c, 4)) *P(u32, 4) = d->st.stride[k]; return give(d->st.vb[k], P(void *, 2)); }
@@ -803,15 +834,21 @@ D(d_setfreq) { u32 k = U32(1), v = U32(2); if (k >= 16 || !v || (!k && v >> 31) 
 D(d_getfreq) { u32 k = U32(1); if (k >= 16 || !arg(c, 2)) return INVALIDCALL; *P(u32, 2) = d->st.freq[k]; return 0; }
 D(d_setix) { CUR; m->ib = true; set_ref(&s->ib, P(Buf, 1)); return 0; }
 D(d_getix) { return give(d->st.ib, P(void *, 1)); }
-D(d_setpal) { if (U32(1) || !arg(c, 2)) return 0; memcpy(d->pal, P(void, 2), 1024); return 0; }
-D(d_getpal) { if (!arg(c, 2)) return INVALIDCALL; memcpy(P(void, 2), d->pal, 1024); return 0; }
-D(d_setcurpal) { d->pal_cur = U32(1); return 0; }
+static Pal *pal_find(Dev9 *d, u32 id) { for (int k = 0; k < d->pal_n; k++) if (d->pals[k].id == id) return &d->pals[k]; return NULL; }
+static const u32 *pal_now(Dev9 *d) { Pal *p = pal_find(d, d->pal_cur); return p ? p->e : NULL; }
+static u32 pal_set(Dev9 *d, u32 id, const u32 *e) { if (!e || id > 65535) return INVALIDCALL; Pal *p = pal_find(d, id); if (!p) { Pal *q = realloc(d->pals, (size_t)(d->pal_n + 1) * sizeof *q); if (!q) return E_OUTOFMEMORY; d->pals = q; p = &q[d->pal_n++]; p->id = id; } memcpy(p->e, e, 1024); if (id == d->pal_cur) { d->pal_seq++; d->dirty |= DI_TEX; } return 0; }
+D(d_setpal) { return pal_set(d, U32(1), P(u32, 2)); }
+D(d_getpal) { Pal *p = pal_find(d, U32(1)); if (!arg(c, 2) || !p) return INVALIDCALL; memcpy(P(void, 2), p->e, 1024); return 0; }
+D(d_setcurpal) { if (!pal_find(d, U32(1))) return INVALIDCALL; if (d->pal_cur != U32(1)) { d->pal_cur = U32(1); d->pal_seq++; d->dirty |= DI_TEX; } return 0; }
 D(d_getcurpal) { if (!arg(c, 1)) return INVALIDCALL; *P(u32, 1) = d->pal_cur; return 0; }
 D(d_setsoft) { d->softvp = U32(1); return 0; }
 D(d_getsoft) { return d->softvp; }
 R(d_setnp) { P(Dev9, 0)->npatch = argf(c, 1); return 0; }
 R(d_getnp) { return retf(c, P(Dev9, 0)->npatch); }
 D(d_notimpl) { return INVALIDCALL; }
+D(d_compose) { return INVALIDCALL; } // chỉ dùng với D3DFMT_A1, định dạng mà CheckDeviceFormat trả là không có
+// GPU đời Vulkan không có mảnh cong kiểu D3D9: caps không khai D3DDEVCAPS_RTPATCHES nên vẽ là lỗi gọi, xóa thì không có gì để xóa
+D(d_rectpatch) { return INVALIDCALL; } D(d_tripatch) { return INVALIDCALL; } D(d_delpatch) { return INVALIDCALL; }
 
 // ======== tạo tài nguyên ========
 static u32 fmt_check(Dev9 *d, u32 usage, u32 fmt, u32 pool) { const Fmt *f = fmt_find(fmt); (void)d; if (!f || !fmt) return INVALIDCALL; if (usage & USE_RT && !f->rt) return INVALIDCALL; if (usage & USE_DS && !f->depth) return INVALIDCALL; (void)pool; return 0; }
@@ -847,7 +884,7 @@ D(d_getrtdata) {
     Surf *a = P(Surf, 1), *b = P(Surf, 2); if (!a || !b || b->t->pool != POOL_SYSMEM || a->t->f != b->t->f || dim(a->t->w, a->level) != dim(b->t->w, b->level) || dim(a->t->h, a->level) != dim(b->t->h, b->level) || a->t->pool != POOL_DEFAULT) return INVALIDCALL;
     tex_flush(a->t); u32 s = sub_of(b->t, b->layer, b->level); if (!tex_read(a->t, sub_of(a->t, a->layer, a->level), b->t->sys + b->t->off[s], tex_pitch(b->t, b->level), false)) return E_FAIL; mark(b->t, s, NULL); return 0;
 }
-static u32 front(Chain *ch, Surf *b) { if (!b || b->t->pool == POOL_DEFAULT || b->t->f->bytes != 4) return INVALIDCALL; Tex *a = ch->bb[0]; u32 p = a->w * a->f->bytes; u8 *tmp = malloc((size_t)p * a->h); if (!tmp) return E_OUTOFMEMORY; if (!tex_read(a, 0, tmp, p, false)) { free(tmp); return E_FAIL; }
+static u32 front(Chain *ch, Surf *b) { if (!b || b->t->pool == POOL_DEFAULT || b->t->f->bytes != 4) return INVALIDCALL; Tex *a = ch->bb[ch->pp.swap == 2 ? ch->n - 1 : 0]; u32 p = a->w * a->f->bytes; u8 *tmp = malloc((size_t)p * a->h); if (!tmp) return E_OUTOFMEMORY; if (!tex_read(a, 0, tmp, p, false)) { free(tmp); return E_FAIL; }
     u8 *o = b->t->sys + b->t->off[0]; u32 q = tex_pitch(b->t, 0), w = a->w < b->t->w ? a->w : b->t->w; if (a->f->bytes == 4) for (u32 y = 0; y < a->h && y < b->t->h; y++) { memcpy(o + (size_t)q * y, tmp + (size_t)p * y, 4 * w); for (u32 x = 0; x < w; x++) o[(size_t)q * y + 4 * x + 3] = 255; } free(tmp); return 0; }
 static Chain *chain_of(Dev9 *d, u32 k) { return !k ? d->chain : k <= 8 ? d->extra[k - 1] : NULL; }
 D(d_front) { Chain *ch = chain_of(d, U32(1)); return ch ? front(ch, P(Surf, 2)) : INVALIDCALL; }
@@ -872,13 +909,62 @@ D(d_getds) { if (!arg(c, 1)) return INVALIDCALL; *P(void *, 1) = NULL; return d-
 
 // ======== chuỗi hoán đổi ========
 static void mode_now(u32 o[4]) { u32 w = (u32)GC("user32", "GetSystemMetrics", 0), h = (u32)GC("user32", "GetSystemMetrics", 1); o[0] = w ? w : 1920; o[1] = h ? h : 1080; o[2] = 60; o[3] = 22; }
-static u32 chain_present(Chain *ch, u64 wnd, u32 flags) {
-    Dev9 *d = ch->r.dev; if (!wnd) wnd = ch->pp.hwnd ? ch->pp.hwnd : d->focus; if (!ch->swap || wnd != ch->swap_wnd) { if (ch->swap) { gfx_finish(d->g); swap_free(ch->swap); } ch->swap = swap_new(d->v, wnd); ch->swap_wnd = wnd; }
-    if (!ch->swap) return 0; Tex *t = ch->bb[0]; tex_flush(t); GTex *g = t->g;
-    if (t->ms > 1) { if (!ch->single) { GTexDesc q = { t->w, t->h, 1, 1, 1, 1, 2, t->vk, G_SRV | G_RT, G_DEFAULT }; ch->single = gtex_new(d->v, &q, NULL); } if (ch->single) { gfx_resolve(d->g, ch->single, 0, 0, t->g, 0, 0, t->vk); g = ch->single; } }
-    u32 iv = ch->pp.interval; int n = iv >> 31 || flags & 0x200 ? 0 : iv >= 2 && iv <= 8 ? iv == 2 ? 2 : iv == 4 ? 3 : 4 : 1; ch->presents++; u32 r = gfx_present(d->g, ch->swap, g, n); d->dirty |= DI_RT; return r >> 31 ? 0 : r == 0x087A0001 && d->ex ? 0x08760878 : 0;
+static void gamma_set(Dev9 *d, const u8 *p) { memcpy(d->gamma, p, 1536); d->gamma_on = false; for (int k = 0; k < 768; k++) { u16 v; memcpy(&v, p + 2 * k, 2); int id = (k & 255) * 257; if (abs((int)v - id) > 128) d->gamma_on = true; } d->gamma_dirty = true; }
+static void gfx_lost(Dev9 *d) { d->dirty = DI_ALL; d->vsv = d->psv = NULL; } // vừa vẽ bằng trạng thái riêng của lớp này
+static bool tone_ready(Dev9 *d) { // bảng gamma 256 ô và hai shader ghép từ token
+    static const u32 vs[] = { 0xfffe0200, 0x0200001f, 0x80000000, 0x900f0000, 0x0200001f, 0x80000005, 0x900f0001, 0x02000001, 0xc00f0000, 0x90e40000, 0x02000001, 0xe00f0000, 0x90e40001, 0xffff };
+    static const u32 ps[] = { 0xffff0200, 0x05000051, 0xa00f0000, 0x3f7f0000, 0x3b000000, 0x3f800000, 0x3f000000, // c0 = 255/256, 0.5/256, 1, 0.5
+        0x0200001f, 0x80000000, 0xb0030000, 0x0200001f, 0x90000000, 0xa00f0800, 0x0200001f, 0x90000000, 0xa00f0801, 0x03000042, 0x800f0000, 0xb0e40000, 0xa0e40800,
+        0x04000004, 0x800f0000, 0x80e40000, 0xa0000000, 0xa0550000, 0x02000001, 0x80030001, 0x80000000, 0x02000001, 0x80030002, 0x80550000, 0x02000001, 0x80030003, 0x80aa0000,
+        0x03000042, 0x800f0001, 0x80e40001, 0xa0e40801, 0x03000042, 0x800f0002, 0x80e40002, 0xa0e40801, 0x03000042, 0x800f0003, 0x80e40003, 0xa0e40801,
+        0x02000001, 0x80020001, 0x80550002, 0x02000001, 0x80040001, 0x80aa0003, 0x02000001, 0x80080001, 0xa0aa0000, 0x02000001, 0x800f0800, 0x80e40001, 0xffff };
+    if (!d->gvs) { ShOpts o = { 0 }; gfx_opts(d->v, &o); o.point_size = true; Shader x; if (shader_sm3(vs, COUNT(vs), &o, &x)) { d->gvs = gshader_new(d->v, &x); shader_free(&x); } o.point_size = false; if (shader_sm3(ps, COUNT(ps), &o, &x)) { d->gps = gshader_new(d->v, &x); shader_free(&x); } else fprintf(stderr, "d3d9: gamma: %s\n", x.err);
+        d->gcb = gbuf_new(d->v, 4096, G_CONST, G_DEFAULT, (u8[4096]){ 0 }); VkSamplerCreateInfo i = { .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .maxAnisotropy = 1 }; d->gsm = gsamp_new(d->v, &i, (float[4]){ 0, 0, 0, 0 });
+        GTexDesc q = { 256, 1, 1, 1, 1, 1, 2, F_(R16G16B16A16_UNORM), G_SRV, G_DEFAULT }; d->lut = gtex_new(d->v, &q, NULL); if (d->lut) { GViewDesc v = { .tex = d->lut, .type = VK_IMAGE_VIEW_TYPE_2D, .fmt = q.fmt, .mips = 1, .layers = 1 }; d->lutv = gview_new(d->v, &v, G_SRV); } }
+    if (!d->gvs || !d->gps || !d->gcb || !d->gsm || !d->lutv) return false;
+    if (d->gamma_dirty) { u16 px[256][4]; for (int k = 0; k < 256; k++) { for (int j = 0; j < 3; j++) memcpy(&px[k][j], d->gamma + 512 * j + 2 * k, 2); px[k][3] = 0xffff; } gfx_update_tex(d->g, d->lut, 0, 0, &(VkOffset3D){ 0, 0, 0 }, &(VkExtent3D){ 256, 1, 1 }, px, 2048, 2048); d->gamma_dirty = false; }
+    return true;
 }
-static void chain_drop(Chain *ch) { for (int k = 0; k < ch->n; k++) if (ch->bb[k]) { ch->bb[k]->container = NULL; unhold(ch->bb[k]); ch->bb[k] = NULL; } if (ch->single) gtex_free(ch->single); ch->single = NULL; ch->n = 0; }
+static bool tone_draw(Dev9 *d, GTex *to, GTex *from, VkFormat fmt, u32 w, u32 h) {
+    if (!tone_ready(d)) return false; GViewDesc v = { .tex = to, .type = VK_IMAGE_VIEW_TYPE_2D, .fmt = fmt, .mips = 1, .layers = 1 }; GView *rv = gview_new(d->v, &v, G_RT); v.tex = from; GView *sv = gview_new(d->v, &v, G_SRV); void *p; u32 off; bool ok = false;
+    static const float q[4][8] = { { -1, 1, 0, 1, 0, 0, 0, 1 }, { 1, 1, 0, 1, 1, 0, 0, 1 }, { -1, -1, 0, 1, 0, 1, 0, 1 }, { 1, -1, 0, 1, 1, 1, 0, 1 } };
+    if (rv && sv && ring(d, &d->rv, G_VERTEX, sizeof q, &p, &off)) {
+        memcpy(p, q, sizeof q); gfx_unmap_buf(d->g, d->rv.b); gfx_targets(d->g, (GView *const[]){ rv }, 1, NULL); gfx_shader(d->g, SH_VS, d->gvs); gfx_shader(d->g, SH_PS, d->gps); for (u32 k = 0; k < 3; k++) { gfx_cbuf(d->g, SH_VS, k, d->gcb, 0, 4096); gfx_cbuf(d->g, SH_PS, k, d->gcb, 0, 4096); }
+        gfx_srv(d->g, SH_PS, 0, sv); gfx_srv(d->g, SH_PS, 1, d->lutv); gfx_sampler(d->g, SH_PS, 0, d->gsm); gfx_sampler(d->g, SH_PS, 1, d->gsm);
+        GAttr a[2] = { { .loc = 0, .slot = 0, .off = 0, .fmt = F_(R32G32B32A32_SFLOAT) }, { .loc = 1, .slot = 0, .off = 16, .fmt = F_(R32G32B32A32_SFLOAT) } }; gfx_input(d->g, a, 2); gfx_vbuf(d->g, 0, d->rv.b, off, 32); gfx_topology(d->g, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, 0, false);
+        GBlend b = { .sample_mask = ~0u }; b.rt[0].mask = 15; gfx_blend(d->g, &b); GDepth z = { 0 }; gfx_depth(d->g, &z); GRaster r = { .depth_clip = 1 }; gfx_raster(d->g, &r); VkViewport vp = { 0, 0, (float)w, (float)h, 0, 1 }; VkRect2D sc = { { 0, 0 }, { w, h } }; gfx_viewports(d->g, &vp, 1); gfx_scissors(d->g, &sc, 1); gfx_draw(d->g, 4, 1, 0, 0); ok = true;
+    }
+    gfx_lost(d); if (rv) gview_free(rv); if (sv) gview_free(sv); return ok;
+}
+static void bb_rotate(Chain *ch) { // FLIP nhiều buffer: nội dung xoay một nấc, đối tượng giữ nguyên chỗ
+    for (int k = 0; k + 1 < ch->n; k++) { Tex *a = ch->bb[k], *b = ch->bb[k + 1]; Surf *x = &a->subs[0], *y = &b->subs[0];
+#define SWP(p, q) do { __typeof__(p) t_ = p; p = q; q = t_; } while (0)
+        SWP(a->g, b->g); SWP(a->sys, b->sys); SWP(a->st[0], b->st[0]); SWP(a->srv[0], b->srv[0]); SWP(a->srv[1], b->srv[1]); SWP(x->rtv[0], y->rtv[0]); SWP(x->rtv[1], y->rtv[1]); }
+    ch->r.dev->dirty |= DI_RT | DI_TEX;
+}
+static Rect whole_or(const Rect *r, i32 w, i32 h) { Rect o = r ? *r : (Rect){ 0, 0, w, h }; clip_rect(&o, (Rect){ 0, 0, w, h }); return o; }
+static u32 chain_present(Chain *ch, const Rect *sr, const Rect *dr, u64 wnd, u32 flags) {
+    Dev9 *d = ch->r.dev; if (flags & 2) return 0; // D3DPRESENT_TEST
+    if (!wnd) wnd = ch->pp.hwnd ? ch->pp.hwnd : d->focus; if (!ch->swap || wnd != ch->swap_wnd) { if (ch->swap) { gfx_finish(d->g); swap_free(ch->swap); } ch->swap = swap_new(d->v, wnd); ch->swap_wnd = wnd; }
+    if (!ch->swap) return 0; Tex *t = ch->bb[0]; tex_flush(t); GTex *g = t->g; u32 w = t->w, h = t->h;
+    if (t->ms > 1) { if (!ch->single) { GTexDesc q = { t->w, t->h, 1, 1, 1, 1, 2, t->vk, G_SRV | G_RT, G_DEFAULT }; ch->single = gtex_new(d->v, &q, NULL); } if (ch->single) { gfx_resolve(d->g, ch->single, 0, 0, t->g, 0, 0, t->vk); g = ch->single; } }
+    bool rects = sr || dr;
+    if (rects) { // ô nguồn, ô đích: ghép vào ảnh cỡ cửa sổ, phần ngoài ô đích giữ khung trước
+        int cw = 0, chh = 0; gui_client_size(wnd, &cw, &chh); Rect a = whole_or(sr, (i32)w, (i32)h); if (cw < 1 || chh < 1) { cw = (int)w; chh = (int)h; } Rect b = dr ? *dr : (Rect){ 0, 0, cw, chh }; if (a.r <= a.l || a.b <= a.t || b.r <= b.l || b.b <= b.t) return INVALIDCALL;
+        Rect lim = b; clip_rect(&lim, (Rect){ 0, 0, cw, chh }); if (lim.r <= lim.l || lim.b <= lim.t) return 0;
+        if (memcmp(&lim, &b, sizeof b)) { float fx = (float)(a.r - a.l) / (float)(b.r - b.l), fy = (float)(a.b - a.t) / (float)(b.b - b.t); Rect n = { a.l + (i32)lrintf((float)(lim.l - b.l) * fx), a.t + (i32)lrintf((float)(lim.t - b.t) * fy), a.r - (i32)lrintf((float)(b.r - lim.r) * fx), a.b - (i32)lrintf((float)(b.b - lim.b) * fy) }; if (n.r <= n.l) n.r = n.l + 1; if (n.b <= n.t) n.b = n.t + 1; a = n; b = lim; }
+        if (!ch->part || ch->part_w != cw || ch->part_h != chh) { if (ch->part) gtex_free(ch->part); GTexDesc q = { (u32)cw, (u32)chh, 1, 1, 1, 1, 2, t->vk, G_SRV | G_RT, G_DEFAULT }; ch->part = gtex_new(d->v, &q, NULL); ch->part_w = cw; ch->part_h = chh; if (ch->part) { GViewDesc v = { .tex = ch->part, .type = VK_IMAGE_VIEW_TYPE_2D, .fmt = t->vk, .mips = 1, .layers = 1 }; GView *cv = gview_new(d->v, &v, G_RT); VkClearColorValue zc = { .float32 = { 0, 0, 0, 1 } }; if (cv) { gfx_clear_color(d->g, cv, &zc, NULL, 0); gview_free(cv); } } }
+        if (ch->part) { GViewDesc v = { .tex = g, .type = VK_IMAGE_VIEW_TYPE_2D, .fmt = t->vk, .mips = 1, .layers = 1 }; GView *sv = gview_new(d->v, &v, G_SRV); v.tex = ch->part; GView *dv = gview_new(d->v, &v, G_RT);
+            if (sv && dv) { VkRect2D p = { { b.l, b.t }, { (u32)(b.r - b.l), (u32)(b.b - b.t) } }, q = { { a.l, a.t }, { (u32)(a.r - a.l), (u32)(a.b - a.t) } }; gfx_blit(d->g, dv, &p, sv, &q, p.extent.width != q.extent.width || p.extent.height != q.extent.height); g = ch->part; w = (u32)cw; h = (u32)chh; }
+            if (sv) gview_free(sv); if (dv) gview_free(dv); gfx_lost(d); }
+    }
+    if (d->gamma_on && !ch->pp.windowed) { // bảng gamma chỉ có tác dụng toàn màn hình, như Windows
+        const GTexDesc *k = ch->tone ? gtex_desc(ch->tone) : NULL; if (!k || k->w != w || k->h != h) { if (ch->tone) gtex_free(ch->tone); GTexDesc q = { w, h, 1, 1, 1, 1, 2, t->vk, G_SRV | G_RT, G_DEFAULT }; ch->tone = gtex_new(d->v, &q, NULL); }
+        if (ch->tone && tone_draw(d, ch->tone, g, t->vk, w, h)) g = ch->tone;
+    }
+    u32 iv = ch->pp.interval; int n = iv >> 31 || flags & 0x200 ? 0 : iv >= 2 && iv <= 8 ? iv == 2 ? 2 : iv == 4 ? 3 : 4 : 1; ch->presents++; if (d->skips) { atomic_fetch_add_explicit(&vg_opt_hits[OPT_GPU_DEDUP], d->skips, memory_order_relaxed); d->skips = 0; } u32 r = gfx_present(d->g, ch->swap, g, n); if (ch->pp.swap == 2 && ch->n > 1) bb_rotate(ch); d->dirty |= DI_RT; return r >> 31 ? 0 : r == 0x087A0001 && d->ex ? 0x08760878 : 0;
+}
+static void chain_drop(Chain *ch) { for (int k = 0; k < ch->n; k++) if (ch->bb[k]) { ch->bb[k]->container = NULL; unhold(ch->bb[k]); ch->bb[k] = NULL; } if (ch->single) gtex_free(ch->single); if (ch->part) gtex_free(ch->part); if (ch->tone) gtex_free(ch->tone); ch->single = ch->part = ch->tone = NULL; ch->n = 0; }
 static u32 chain_fill(Chain *ch, PP *pp) {
     Dev9 *d = ch->r.dev; u32 m[4]; mode_now(m); if (!pp->hwnd) pp->hwnd = d->focus;
     if (pp->windowed) { int w = 0, h = 0; gui_client_size(pp->hwnd, &w, &h); if (!pp->w) pp->w = w > 0 ? (u32)w : 8; if (!pp->h) pp->h = h > 0 ? (u32)h : 8; if (!pp->fmt) pp->fmt = 22; } else if (!pp->w || !pp->h) return INVALIDCALL;
@@ -889,7 +975,7 @@ static u32 chain_fill(Chain *ch, PP *pp) {
 }
 static void chain_destroy(Res *r) { Chain *ch = (Chain *)r; Dev9 *d = r->dev; chain_drop(ch); if (ch->swap) { gfx_finish(d->g); swap_free(ch->swap); } for (int k = 0; k < 8; k++) if (d->extra[k] == ch) d->extra[k] = NULL; free(ch); }
 #define CH Chain *ch = P(Chain, 0); Dev9 *d = ch->r.dev; lock(d); u32 e = 0
-R(ch_present) { CH; e = chain_present(ch, arg(c, 3), U32(5)); unlock(d); return e; }
+R(ch_present) { CH; e = chain_present(ch, P(Rect, 1), P(Rect, 2), arg(c, 3), U32(5)); unlock(d); return e; }
 R(ch_front) { CH; e = front(ch, P(Surf, 1)); unlock(d); return e; }
 static u32 back(Chain *ch, u32 k, void **o) { if (!o) return INVALIDCALL; *o = NULL; if (!ch || k >= (u32)ch->n) return INVALIDCALL; return give(&ch->bb[k]->subs[0], o); }
 R(ch_back) { CH; e = back(ch, U32(1), P(void *, 3)); unlock(d); return e; }
@@ -899,6 +985,7 @@ R(ch_mode) { if (!arg(c, 1)) return INVALIDCALL; mode_now(P(u32, 1)); return 0; 
 R(ch_pp) { if (!arg(c, 1)) return INVALIDCALL; *P(PP, 1) = P(Chain, 0)->pp; return 0; }
 R(ch_count) { if (!arg(c, 1)) return INVALIDCALL; *P(u32, 1) = P(Chain, 0)->presents; return 0; }
 R(ch_stats) { if (!arg(c, 1)) return INVALIDCALL; memset(P(void, 1), 0, 32); *P(u32, 1) = P(Chain, 0)->presents; return 0; }
+static u32 vblank(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); u64 ns = (u64)t.tv_sec * 1000000000ull + (u64)t.tv_nsec, at = (ns / 16666667 + 1) * 16666667; t.tv_sec = (time_t)(at / 1000000000); t.tv_nsec = (long)(at % 1000000000); clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &t, NULL); return 0; }
 static u32 mode_ex(u32 *o, u32 *rot) { u32 m[4]; mode_now(m); if (o) { o[0] = 24; memcpy(o + 1, m, 16); o[5] = 1; } if (rot) *rot = 1; return 0; }
 R(ch_modeex) { return mode_ex(P(u32, 1), P(u32, 2)); }
 static const ApiFn v_chain[] = { r_qi, r_add, r_rel, ch_present, ch_front, ch_back, ch_raster, ch_mode, r_dev, ch_pp, ch_count, ch_stats, ch_modeex };
@@ -910,16 +997,20 @@ static u32 do_reset(Dev9 *d, PP *pp) {
     chain_drop(d->chain); u32 e = chain_fill(d->chain, pp); if (e) return e; e = auto_ds(d, pp); if (e) return e; defaults(d); return 0;
 }
 D(d_reset) { return do_reset(d, P(PP, 1)); }
-D(d_present) { return chain_present(d->chain, arg(c, 3), 0); }
-D(d_presentex) { return chain_present(d->chain, arg(c, 3), U32(5)); }
+D(d_present) { return chain_present(d->chain, P(Rect, 1), P(Rect, 2), arg(c, 3), 0); }
+D(d_presentex) { return chain_present(d->chain, P(Rect, 1), P(Rect, 2), arg(c, 3), U32(5)); }
 D(d_back) { return back(chain_of(d, U32(1)), U32(2), P(void *, 4)); }
 D(d_addchain) { PP *pp = P(PP, 1); void **o = P(void *, 2); if (!pp || !o || !pp->windowed) return INVALIDCALL; *o = NULL; int k = 0; while (k < 8 && d->extra[k]) k++; if (k == 8) return INVALIDCALL; Chain *ch; u32 e = chain_new(d, pp, true, &ch); if (!e) { d->extra[k] = ch; *o = ch; } return e; }
 D(d_getchain) { Chain *ch = chain_of(d, U32(1)); if (!arg(c, 2)) return INVALIDCALL; *P(void *, 2) = NULL; return ch && !U32(1) ? give(ch, P(void *, 2)) : INVALIDCALL; }
 R(d_nchain) { (void)c; return 1; }
 D(d_raster) { return raster(P(u32, 2)); }
-R(d_setgamma) { Dev9 *d = P(Dev9, 0); if (arg(c, 3)) memcpy(d->gamma, P(void, 3), 1536); return 0; }
+R(d_setgamma) { Dev9 *d = P(Dev9, 0); if (arg(c, 3)) { lock(d); gamma_set(d, P(u8, 3)); unlock(d); } return 0; }
 R(d_getgamma) { Dev9 *d = P(Dev9, 0); if (arg(c, 2)) memcpy(P(void, 2), d->gamma, 1536); return 0; }
 D(d_mode) { if (!arg(c, 2) || U32(1)) return INVALIDCALL; mode_now(P(u32, 2)); return 0; }
+R(d_vblank) { return U32(1) ? INVALIDCALL : vblank(); }
+D(d_state) { u64 w = arg(c, 1) ? arg(c, 1) : d->chain->pp.hwnd; return w && GC("user32", "IsIconic", w) ? 0x08760878 : 0; } // S_PRESENT_OCCLUDED
+D(d_resident) { return U32(2) && !arg(c, 1) ? INVALIDCALL : 0; }
+D(d_setprio) { i32 p = I32(1); if (p < -7 || p > 7) return INVALIDCALL; d->prio = p; return 0; }
 D(d_modeex) { return mode_ex(P(u32, 2), P(u32, 3)); }
 D(d_vidmem) { u32 mb = (u32)d->v->gpu_memory_mb; if (mb > 4095) mb = 4095; return (mb ? mb : 1024) << 20; }
 D(d_getd3d) { if (!arg(c, 1)) return INVALIDCALL; atomic_fetch_add(&d->d3d->ref, 1); *P(void *, 1) = d->d3d; return 0; }
@@ -948,8 +1039,8 @@ static const ApiFn v_query[] = { r_qi, r_add, r_rel, r_dev, q_type, q_size, q_is
 D(d_newquery) { u32 t = U32(1); void **o = P(void *, 2); if (t < 8 || t > 12) { if (o) *o = NULL; return NOTAVAILABLE; } if (!o) return 0; Query *q = calloc(1, sizeof *q); if (!q) return E_OUTOFMEMORY; q->type = t; if (t <= 10) { q->g = gquery_new(d->v, t == 8 ? Q_EVENT : t == 9 ? Q_OCCLUSION : Q_TIMESTAMP); if (!q->g) { free(q); return NOTAVAILABLE; } } res_init(&q->r, d, K_QUERY, com_vtable("IDirect3DQuery9", v_query, COUNT(v_query)), q_destroy, true); *o = q; return 0; }
 
 // ProcessVertices: chỉ phần cố định, tính trên CPU; vị trí ra XYZRHW, phần khác chép nguyên theo semantic
-D(d_procverts) {
-    u32 ss = U32(1), ds = U32(2), n = U32(3); Buf *o = P(Buf, 4); Decl *od = P(Decl, 5); St *s = &d->st; Decl *in = s->decl; if (!o || !in || s->vs || !o->sys) return INVALIDCALL; Elem tmp[20]; const Elem *oe; u32 ost = 0; int on; if (od) { oe = od->e; on = od->n - 1; for (int k = 0; k < on; k++) { u32 q = oe[k].off + decl_size(oe[k].type); if (q > ost) ost = q; } } else { if (!o->fvf) return INVALIDCALL; on = fvf_decl(o->fvf, tmp, &ost) - 1; oe = tmp; }
+static u32 procverts(Dev9 *d, u32 ss, u32 ds, u32 n, Buf *o, Decl *od, u32 flags) {
+    St *s = &d->st; Decl *in = s->decl; if (!o || !in || s->vs || !o->sys) return INVALIDCALL; Elem tmp[20]; const Elem *oe; u32 ost = 0; int on; if (od) { oe = od->e; on = od->n - 1; for (int k = 0; k < on; k++) { u32 q = oe[k].off + decl_size(oe[k].type); if (q > ost) ost = q; } } else { if (!o->fvf) return INVALIDCALL; on = fvf_decl(o->fvf, tmp, &ost) - 1; oe = tmp; }
     float m[16]; mmul(m, s->mat[10], s->mat[0]); mmul(m, m, s->mat[1]); if (((u64)ds + n) * ost > o->size) return INVALIDCALL;
     for (int k = 0; k < on; k++) {
         const Elem *e = decl_get(in, oe[k].usage == 9 ? 0 : oe[k].usage, oe[k].index); Buf *b = e ? s->vb[e->stream] : NULL; if (!b || (!b->sys)) continue; u32 st = s->stride[e->stream], sz = decl_size(e->type), oz = decl_size(oe[k].type);
@@ -957,8 +1048,9 @@ D(d_procverts) {
             if (oe[k].usage == 9 || !oe[k].usage) { float p[4] = { 0, 0, 0, 1 }, q[4]; memcpy(p, b->sys + a, sz > 12 ? 12 : sz); for (int r = 0; r < 4; r++) q[r] = p[0] * m[r] + p[1] * m[4 + r] + p[2] * m[8 + r] + m[12 + r]; float iw = q[3] != 0 ? 1 / q[3] : 1, z0 = bitsf(s->vp[4]), z1 = bitsf(s->vp[5]); q[0] = (q[0] * iw + 1) / 2 * (float)s->vp[2] + (float)s->vp[0]; q[1] = (1 - q[1] * iw) / 2 * (float)s->vp[3] + (float)s->vp[1]; q[2] = q[2] * iw * (z1 - z0) + z0; q[3] = iw; memcpy(w, q, oz > 16 ? 16 : oz); }
             else memcpy(w, b->sys + a, sz < oz ? sz : oz); }
     }
-    u32 lo = ds * ost, hi = lo + n * ost; if (o->hi <= o->lo) { o->lo = lo; o->hi = hi; } else { if (lo < o->lo) o->lo = lo; if (hi > o->hi) o->hi = hi; } return 0;
+    u32 lo = ds * ost, hi = lo + n * ost; if (o->hi <= o->lo) { o->lo = lo; o->hi = hi; } else { if (lo < o->lo) o->lo = lo; if (hi > o->hi) o->hi = hi; } (void)flags; return 0;
 }
+D(d_procverts) { return procverts(d, U32(1), U32(2), U32(3), P(Buf, 4), P(Decl, 5), U32(6)); }
 
 // ======== khả năng của thiết bị ========
 static void caps_fill(Dev *v, u32 ad, u32 *o) {
@@ -985,17 +1077,18 @@ static u32 dev_release(Dev9 *d) {
     if (d->g) { gfx_shader(d->g, SH_VS, NULL); gfx_shader(d->g, SH_PS, NULL); gfx_finish(d->g); }
     for (int k = 0; k < 64; k++) { for (int j = 0; j < 2; j++) for (FfVar *v = j ? d->ffvs[k] : d->ffps[k]; v;) { FfVar *x = v->next; if (v->var.g) gshader_free(v->var.g); free(v); v = x; } for (SampC *s = d->samps[k]; s;) { SampC *x = s->next; if (s->g) gsamp_free(s->g); free(s); s = x; } }
     for (int k = 0; k < 3; k++) { if (d->cbv[k]) gbuf_free(d->cbv[k]); if (d->cbp[k]) gbuf_free(d->cbp[k]); if (d->dummyv[k]) gview_free(d->dummyv[k]); if (d->dummy[k]) gtex_free(d->dummy[k]); } if (d->cbff) gbuf_free(d->cbff); if (d->zero) gbuf_free(d->zero); if (d->rv.b) gbuf_free(d->rv.b); if (d->ri.b) gbuf_free(d->ri.b);
+    d8_free(d); free(d->pals); free(d->wvn); if (d->lutv) gview_free(d->lutv); if (d->lut) gtex_free(d->lut); if (d->gvs) gshader_free(d->gvs); if (d->gps) gshader_free(d->gps); if (d->gcb) gbuf_free(d->gcb); if (d->gsm) gsamp_free(d->gsm);
     if (d->g) gfx_free(d->g); unlock(d); d3d_release(d->d3d); pthread_mutex_destroy(&d->mu); free(d); return 0;
 }
 R(d_rel) { return dev_release(P(Dev9, 0)); }
 D(d_newrtex) { return d_newrt_(d, c); } D(d_newdsex) { return d_newds_(d, c); } D(d_newplainex) { return d_newplain_(d, c); }
-D(d_setlat) { d->latency = U32(1); return 0; } D(d_getlat) { if (!arg(c, 1)) return INVALIDCALL; *P(u32, 1) = d->latency ? d->latency : 3; return 0; }
-D(d_getprio) { if (!arg(c, 1)) return INVALIDCALL; *P(u32, 1) = 0; return 0; }
+D(d_setlat) { if (U32(1) > 16) return INVALIDCALL; d->latency = U32(1); return 0; } D(d_getlat) { if (!arg(c, 1)) return INVALIDCALL; *P(u32, 1) = d->latency ? d->latency : 3; return 0; }
+D(d_getprio) { if (!arg(c, 1)) return INVALIDCALL; *P(i32, 1) = d->prio; return 0; }
 static const ApiFn v_dev[] = { d_qi, d_add, d_rel, d_ok, d_vidmem, d_ok, d_getd3d, d_caps, d_mode, d_params, d_cursorprop, d_cursorpos, d_showcursor, d_addchain, d_getchain, d_nchain, d_reset, d_present, d_back, d_raster, d_ok, d_setgamma, d_getgamma,
     d_newtex, d_newvol, d_newcube, d_newvb, d_newib, d_newrt, d_newds, d_updsurf, d_updtex, d_getrtdata, d_front, d_stretch, d_fill, d_newplain, d_setrt, d_getrt, d_setds, d_getds, d_begin, d_end, d_clear, d_setmat, d_getmat, d_mulmat, d_setvp, d_getvp, d_setmtl, d_getmtl, d_setlight, d_getlight, d_lighton, d_getlighton, d_setclip, d_getclip,
     d_setrs, d_getrs, d_newsb, d_beginsb, d_endsb, d_ok, d_getclipst, d_gettex, d_settex, d_gettss, d_settss, d_getsamp, d_setsamp, d_validate, d_setpal, d_getpal, d_setcurpal, d_getcurpal, d_setsc, d_getsc, d_setsoft, d_getsoft, d_setnp, d_getnp, d_draw, d_draw_ix, d_draw_up, d_draw_ixup, d_procverts,
-    d_newdecl, d_setdecl, d_getdecl, d_setfvf, d_getfvf, d_newvs, d_setvs, d_getvs, c_vf_set, c_vf_get, c_vi_set, c_vi_get, c_vb_set, c_vb_get, d_setstream, d_getstream, d_setfreq, d_getfreq, d_setix, d_getix, d_newps, d_setps, d_getps, c_pf_set, c_pf_get, c_pi_set, c_pi_get, c_pb_set, c_pb_get, d_notimpl, d_notimpl, d_ok, d_newquery,
-    d_ok, d_notimpl, d_presentex, d_getprio, d_ok, d_ok, d_ok, d_setlat, d_getlat, d_ok, d_newrtex, d_newplainex, d_newdsex, d_reset, d_modeex };
+    d_newdecl, d_setdecl, d_getdecl, d_setfvf, d_getfvf, d_newvs, d_setvs, d_getvs, c_vf_set, c_vf_get, c_vi_set, c_vi_get, c_vb_set, c_vb_get, d_setstream, d_getstream, d_setfreq, d_getfreq, d_setix, d_getix, d_newps, d_setps, d_getps, c_pf_set, c_pf_get, c_pi_set, c_pi_get, c_pb_set, c_pb_get, d_rectpatch, d_tripatch, d_delpatch, d_newquery,
+    d_notimpl, d_compose, d_presentex, d_getprio, d_setprio, d_vblank, d_resident, d_setlat, d_getlat, d_state, d_newrtex, d_newplainex, d_newdsex, d_reset, d_modeex };
 _Static_assert(sizeof v_dev / sizeof *v_dev == 134, "bảng IDirect3DDevice9Ex lệch");
 
 // ======== IDirect3D9 ========
@@ -1019,13 +1112,15 @@ R(o_format) {
     VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT; if (us & USE_RT) { if (!q->rt) return NOTAVAILABLE; need |= VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT; } if (us & 0x80000) need |= VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT; if (us & 0x20000) need |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT; if (us & 0x30000 && !q->srgb && us & 0x10000) return NOTAVAILABLE;
     if ((us & 0x10000 || us & 0x40000) && !q->srgb) return NOTAVAILABLE; VkFormat vf = bc_block(q->vk) && !v->bc ? F_(B8G8R8A8_UNORM) : q->vk; if (!vk_can(v, vf, need)) return NOTAVAILABLE; if (us & USE_AUTOGEN && !vk_can(v, vf, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) return 0x0876086Fu; return 0;
 }
-R(o_ms) { u32 f = U32(3), ms = U32(5); Dev *v = dev_get(); const Fmt *q = fmt_find(f); if (U32(1) || !v) return INVALIDCALL; if (arg(c, 6)) *P(u32, 6) = 1; if (!q || ms > 16) return q ? INVALIDCALL : NOTAVAILABLE; if (ms < 2) return 0; VkSampleCountFlags a = q->depth ? v->props.limits.framebufferDepthSampleCounts : v->props.limits.framebufferColorSampleCounts; return (q->depth || q->rt) && (ms == 2 || ms == 4 || ms == 8) && a & ms ? 0 : NOTAVAILABLE; }
+static u32 ms_check(u32 f, u32 ms) { Dev *v = dev_get(); const Fmt *q = fmt_find(f); if (!v) return INVALIDCALL; if (!q || ms > 16) return q ? INVALIDCALL : NOTAVAILABLE; if (ms < 2) return 0; VkSampleCountFlags a = q->depth ? v->props.limits.framebufferDepthSampleCounts : v->props.limits.framebufferColorSampleCounts; return (q->depth || q->rt) && (ms == 2 || ms == 4 || ms == 8) && a & ms ? 0 : NOTAVAILABLE; }
+R(o_ms) { if (U32(1)) return INVALIDCALL; if (arg(c, 6)) *P(u32, 6) = 1; return ms_check(U32(3), U32(5)); }
 R(o_dsmatch) { const Fmt *a = fmt_find(U32(4)), *b = fmt_find(U32(5)); return a && b && a->rt && b->depth ? 0 : NOTAVAILABLE; }
 R(o_conv) { const Fmt *a = fmt_find(U32(3)), *b = fmt_find(U32(4)); return a && b && b->rt && !a->depth ? 0 : NOTAVAILABLE; }
 R(o_caps) { Dev *v = dev_get(); if (!arg(c, 3) || U32(1)) return INVALIDCALL; if (!v) return NOTAVAILABLE; caps_fill(v, 0, P(u32, 3)); return 0; }
 R(o_mon) { (void)c; return GC("user32", "MonitorFromWindow", 0, 1); }
+static const ApiFn v8_dev[];
 static u32 dev_new(D3D *o, u64 wnd, u32 flags, PP *pp, void **out) {
-    if (!pp || !out) return INVALIDCALL; *out = NULL; Dev *v = dev_get(); if (!v) return NOTAVAILABLE; Dev9 *d = calloc(1, sizeof *d); if (!d) return E_OUTOFMEMORY; atomic_init(&d->ref, 1); d->v = v; d->ex = o->ex; d->vt = com_vtable(o->ex ? "IDirect3DDevice9Ex" : "IDirect3DDevice9", v_dev, o->ex ? 134 : 119); d->d3d = o; atomic_fetch_add(&o->ref, 1); d->focus = wnd ? wnd : pp->hwnd; d->behavior = flags;
+    if (!pp || !out) return INVALIDCALL; *out = NULL; Dev *v = dev_get(); if (!v) return NOTAVAILABLE; Dev9 *d = calloc(1, sizeof *d); if (!d) return E_OUTOFMEMORY; atomic_init(&d->ref, 1); d->v = v; d->ex = o->ex; d->d8 = o->d8; d->vt = o->d8 ? com_vtable("IDirect3DDevice8", v8_dev, 97) : com_vtable(o->ex ? "IDirect3DDevice9Ex" : "IDirect3DDevice9", v_dev, o->ex ? 134 : 119); d->d3d = o; atomic_fetch_add(&o->ref, 1); d->focus = wnd ? wnd : pp->hwnd; d->behavior = flags;
     pthread_mutexattr_t a; pthread_mutexattr_init(&a); pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE); pthread_mutex_init(&d->mu, &a); pthread_mutexattr_destroy(&a); for (int k = 0; k < 256; k++) for (int j = 0; j < 3; j++) { u16 q = (u16)(k * 257); memcpy(d->gamma + 512 * j + 2 * k, &q, 2); }
     d->g = gfx_new(v); u32 e = d->g ? chain_new(d, pp, false, &d->chain) : E_OUTOFMEMORY; if (!e) e = auto_ds(d, pp); if (e) { atomic_store(&d->ref, 1); dev_release(d); return e; } defaults(d); *out = d; return 0;
 }
@@ -1050,3 +1145,7 @@ const Api api_d3d9[] = {
     { "d3d9", "Direct3DCreate9", f_Direct3DCreate9, NULL }, { "d3d9", "Direct3DCreate9Ex", f_Direct3DCreate9Ex, NULL }, { "d3d9", "D3DPERF_BeginEvent", f_perf_begin, NULL }, { "d3d9", "D3DPERF_EndEvent", f_perf_end, NULL }, { "d3d9", "D3DPERF_GetStatus", f_zero, NULL },
     { "d3d9", "D3DPERF_QueryRepeatFrame", f_zero, NULL }, { "d3d9", "D3DPERF_SetMarker", f_zero, NULL }, { "d3d9", "D3DPERF_SetOptions", f_zero, NULL }, { "d3d9", "D3DPERF_SetRegion", f_zero, NULL }, { "d3d9", "DebugSetMute", f_zero, NULL }, { "d3d9", "Direct3DShaderValidatorCreate9", f_zero, NULL }, { 0 },
 };
+
+#define VIGIL_D3D9_INNER 1 // hai lớp cũ hơn dựng trên phần trên, cùng đơn vị dịch
+#include "nt_d3d8.c"
+#include "nt_ddraw.c"

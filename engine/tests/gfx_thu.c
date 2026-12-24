@@ -1,11 +1,13 @@
 // Thử máy vẽ d3d_gfx.c ngay trong máy, không qua EXE: vẽ, đọc ngược rồi so từng điểm ảnh. Shader viết bằng GLSL, dựng bằng glslangValidator theo đúng quy ước chỗ đặt.
-// Dựng: gcc -std=gnu11 -O1 -g -I. -I../core -o /tmp/gfx_thu tests/gfx_thu.c tests/gfx_soat.c d3d_gfx.c d3d_vk.c -lm -lpthread -ldl -no-pie -Wl,--unresolved-symbols=ignore-all,--wrap=gpu_alloc . Biến: GFX_THU_NOI in từng mục, GFX_THU_THIEU giả GPU thiếu phần mở rộng và có bộ nhớ riêng, GFX_THU_NHANH bỏ bộ soát để đo tốc độ.
+// Dựng: gcc -std=gnu11 -O1 -g -I. -I../core -o /tmp/gfx_thu tests/gfx_thu.c tests/gfx_soat.c d3d_gfx.c d3d_vk.c toi_uu.c -lm -lpthread -ldl -no-pie -Wl,--unresolved-symbols=ignore-all,--wrap=gpu_alloc . Biến: GFX_THU_NOI in từng mục, GFX_THU_THIEU giả GPU thiếu phần mở rộng và có bộ nhớ riêng, GFX_THU_NHANH bỏ bộ soát để đo tốc độ.
 #include "../d3d.h"
 #include <time.h>
 #include <unistd.h>
 
 char vg_root[1024]; bool trace_api; __thread Thread *self; void log_api(const char *f, ...) { (void)f; } // nt_core.c không có mặt ở đây
 int gfx_soat_errors(void); // tests/gfx_soat.c
+bool spv_cache_get(const void *blob, size_t n, u64 salt, Shader *out); void spv_cache_put(const void *blob, size_t n, u64 salt, const Shader *in); u64 spv_opts_key(const ShOpts *o); void gfx_discard(GCtx *g, GTex *t, GView *v);
+#include "../toi_uu.h"
 static Dev *d; static GCtx *g; static int fails, checks; static char dir[32];
 static void ok(bool c, const char *what) { checks++; if (getenv("GFX_THU_NOI")) printf("%3d  %s\n", checks, what); if (!c) { fails++; printf("HỎNG  %s\n", what); } }
 // Binding: PS và CS set 0, VS set 1, GS set 2, HS/DS set 3. CBV từ 0, sampler từ 16, SRV từ 32, UAV từ 160, bộ đếm từ 224.
@@ -33,7 +35,7 @@ static void raster(u8 cull) { gfx_raster(g, &(GRaster){ .cull = cull, .depth_cli
 
 int main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0); snprintf(dir, sizeof dir, "/tmp/gfx_thu.%d", getpid()); char cmd[128]; snprintf(cmd, sizeof cmd, "mkdir -p %s", dir); if (system(cmd)) return 2;
-    d = dev_get(); if (!d) { printf("máy không có Vulkan 1.3\n"); return 77; } printf("GPU: %s\n", d->name); if (getenv("GFX_THU_THIEU")) { d->null_descriptor = d->custom_border = false; d->props.limits.maxDescriptorSetUniformBuffersDynamic = 8; } // giả máy thiếu phần mở rộng
+    snprintf(vg_root, sizeof vg_root, "%s", dir); d = dev_get(); if (!d) { printf("máy không có Vulkan 1.3\n"); return 77; } printf("GPU: %s\n", d->name); if (getenv("GFX_THU_THIEU")) { d->null_descriptor = d->custom_border = false; d->props.limits.maxDescriptorSetUniformBuffersDynamic = 8; } // giả máy thiếu phần mở rộng
     g = gfx_new(d); if (!g) return 2;
     const ShRes cb0 = { .cls = RES_CBV, .size = 1, .count = 1 }, tx[2] = { { .cls = RES_SRV, .dim = DIM_2D, .count = 1 }, { .cls = RES_SAMPLER, .count = 1 } };
     GShader *vs = sh(SH_VS, "layout(location=0) in vec4 p; layout(location=1) in vec4 c; layout(location=0) out vec4 o; void main(){ gl_Position=vec4(p.xyz,1); o=c; }", NULL, 0);
@@ -133,6 +135,37 @@ int main(void) {
         GTex *cu = tex(16, 16, VK_FORMAT_R8G8B8A8_UNORM, G_RT | G_SRV | G_CUBE, G_DEFAULT, 1, 1, 6); GView *face = gview_new(d, &(GViewDesc){ .tex = cu, .type = VK_IMAGE_VIEW_TYPE_2D, .fmt = VK_FORMAT_R8G8B8A8_UNORM, .layer = 4, .layers = 1 }, G_RT), *cube = gview_new(d, &(GViewDesc){ .tex = cu, .type = VK_IMAGE_VIEW_TYPE_CUBE, .fmt = VK_FORMAT_R8G8B8A8_UNORM }, G_SRV); clear(face, 0, 1, 1, 1);
         const ShRes cr[2] = { { .cls = RES_SRV, .dim = DIM_CUBE, .count = 1 }, { .cls = RES_SAMPLER, .count = 1 } }; GShader *pcu = sh(SH_PS, "layout(set=0,binding=32) uniform textureCube t; layout(set=0,binding=16) uniform sampler s; layout(location=0) out vec4 o; void main(){ o=texture(samplerCube(t,s),vec3(0,0,1)); }", cr, 2); gfx_shader(g, SH_PS, pcu); gfx_srv(g, SH_PS, 0, cube); gfx_draw(g, 3, 1, 0, 0); want(rt, 0, 3, 3, 0xffffff00, 0, "vẽ một mặt rồi đọc ảnh khối"); gfx_srv(g, SH_PS, 0, NULL); gshader_free(pcu); gview_free(face); gview_free(cube); gtex_free(cu);
         GTex *ds = tex(16, 16, VK_FORMAT_D24_UNORM_S8_UINT, G_DEPTH, G_DEFAULT, 1, 1, 1); if (ds) { GView *dsv2 = view(ds, G_DEPTH, 0, 1); gfx_clear_depth(g, dsv2, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 1, 0xa5, NULL, 0); u32 e = px(ds, 0, 2, 2); ok(e == 0xa5ffffff, "đọc ngược depth và stencil gộp chung"); gfx_clear_depth(g, dsv2, VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0x11, NULL, 0); ok(px(ds, 0, 2, 2) == 0x11ffffff, "xóa riêng stencil"); gview_free(dsv2); gtex_free(ds); }
+    }
+    if (opt_on(OPT_GPU_PCACHE)) { // kho SPIR-V trên đĩa
+        ShRes rs[2] = { { .cls = RES_CBV, .size = 7, .count = 1 }, { .cls = RES_SRV, .dim = DIM_2D, .reg = 3, .count = 1 } }; u32 code[64]; for (u32 k = 0; k < 64; k++) code[k] = k * 77; Shader a = { .code = code, .words = 64, .stage = SH_PS, .res = rs, .res_n = 2, .out_n = 1, .early_z = true }, b = { 0 }; ShOpts so = { 0 }; gfx_opts(d, &so); const u64 salt = spv_opts_key(&so); const char blob[] = "DXBC giả để thử kho";
+        ok(!spv_cache_get(blob, sizeof blob, salt, &b), "kho shader lúc đầu trống"); spv_cache_put(blob, sizeof blob, salt, &a); ok(spv_cache_get(blob, sizeof blob, salt, &b) && b.words == 64 && !memcmp(b.code, code, 256) && b.res_n == 2 && b.res[1].reg == 3 && b.early_z && b.stage == SH_PS, "kho shader trả đúng"); ok(!spv_cache_get(blob, sizeof blob, salt + 1, &(Shader){ 0 }) && !spv_cache_get(blob, sizeof blob - 1, salt, &(Shader){ 0 }), "kho shader phân biệt khóa"); free(b.code); free(b.res);
+    }
+    { // bỏ nội dung cũ rồi vẽ lại; nội dung chép vào sau khi bỏ phải còn
+        gfx_targets(g, &rtv, 1, NULL); gfx_shader(g, SH_VS, vs); gfx_shader(g, SH_PS, ps); gfx_input(g, at, 2); gfx_vbuf(g, 0, vb, 0, 32); vp(64, 64); nodepth(); raster(0); gfx_topology(g, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, 0, false);
+        gfx_targets(g, NULL, 0, NULL); gfx_flush(g); gfx_discard(g, rt, NULL); clear(rtv, 0, 0, 1, 1); gfx_targets(g, &rtv, 1, NULL); gfx_draw(g, 3, 1, 0, 0); want(rt, 0, 3, 3, 0xff0000ff, 0, "vẽ sau khi bỏ nội dung"); want(rt, 0, 60, 60, 0xffff0000, 0, "xóa sau khi bỏ nội dung"); gfx_discard(g, NULL, rtv); static u32 fill[4096]; for (int k = 0; k < 4096; k++) fill[k] = 0xff010203; gfx_update_tex(g, rt, 0, 0, NULL, NULL, fill, 256, 16384); gfx_draw(g, 3, 1, 0, 0); want(rt, 0, 60, 60, 0xff010203, 0, "chép vào sau khi bỏ nội dung");
+    }
+    { // ảnh nén chuyển sang ảnh đủ quyền: nội dung cũ phải còn, cả khi đang là đích của pass đang mở
+        const ShRes ur1[] = { { .cls = RES_UAV, .dim = DIM_2D, .reg = 1, .written = 1, .count = 1 } }; GShader *c1 = sh(SH_CS, "layout(local_size_x=8,local_size_y=8) in; layout(set=0,binding=161,rgba8) uniform writeonly image2D o; void main(){ imageStore(o,ivec2(gl_GlobalInvocationID.xy),vec4(0,1,0,1)); }", ur1, 1);
+        GTex *pk = tex(64, 64, VK_FORMAT_R8G8B8A8_UNORM, G_RT | G_SRV | G_UAV | G_MUTABLE, G_DEFAULT, 1, 1, 1); GView *pr = view(pk, G_RT, 0, 1), *pv = view(pk, G_UAV, 0, 1), *pi = gview_new(d, &(GViewDesc){ .tex = pk, .type = VK_IMAGE_VIEW_TYPE_2D, .fmt = VK_FORMAT_R32_UINT, .mips = 1, .layers = 1 }, G_UAV); ok(pr && pv && pi, "tạo view cho ảnh nén");
+        clear(pr, 1, 0, 0, 1); gfx_targets(g, &pr, 1, NULL); gfx_shader(g, SH_VS, vs); gfx_shader(g, SH_PS, ps); gfx_input(g, at, 2); gfx_vbuf(g, 0, vb, 0, 32); vp(64, 64); nodepth(); raster(0); gfx_topology(g, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, 0, false); gfx_draw(g, 3, 1, 0, 0);
+        gfx_shader(g, SH_CS, c1); gfx_uav(g, SH_CS, 1, pv); gfx_dispatch(g, 1, 1, 1); gfx_uav(g, SH_CS, 1, NULL); want(pk, 0, 3, 3, 0xff00ff00, 0, "compute ghi lên ảnh từng nén"); want(pk, 0, 60, 60, 0xff0000ff, 0, "ảnh từng nén giữ nội dung cũ");
+        gfx_draw(g, 3, 1, 0, 0); want(pk, 0, 3, 3, 0xff0000ff, 0, "vẽ tiếp lên ảnh đã mở nén"); gfx_clear_uav(g, pi, &(VkClearColorValue){ .uint32 = { 0xff123456 } }, false); want(pk, 0, 9, 9, 0xff123456, 0, "xóa UAV bằng định dạng khác họ"); gview_free(pr); gview_free(pv); gview_free(pi); gtex_free(pk); gshader_free(c1);
+    }
+    { // D32_FLOAT_S8X24: đọc ngược phải có đủ depth và stencil, map hai lần vẫn đúng, ghi ngược lên lại
+        GTex *a = tex(5, 3, VK_FORMAT_D32_SFLOAT_S8_UINT, G_DEPTH, G_DEFAULT, 1, 1, 1), *b = tex(5, 3, VK_FORMAT_D32_SFLOAT_S8_UINT, 0, G_STAGING, 1, 1, 1); GView *av = view(a, G_DEPTH, 0, 1);
+        if (a && b && av) {
+            gfx_clear_depth(g, av, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, .25f, 0x5a, NULL, 0); gfx_copy_tex(g, b, 0, 0, (VkOffset3D){ 0 }, a, 0, 0, (VkOffset3D){ 0 }, (VkExtent3D){ 5, 3, 1 }); bool good = true; void *q; u32 row2, sl2;
+            for (int t = 0; t < 2; t++) { good &= gfx_map_tex(g, b, 0, 0, t ? 2 : 0, false, &q, &row2, &sl2) && row2 >= 40; for (int y = 0; good && y < 3; y++) for (int x = 0; x < 5; x++) { float z2f; u32 s2; memcpy(&z2f, (u8 *)q + y * (int)row2 + x * 8, 4); memcpy(&s2, (u8 *)q + y * (int)row2 + x * 8 + 4, 4); good &= z2f == .25f && s2 == 0x5a; } if (t && good) { float n = .75f; memcpy((u8 *)q + row2 + 16, &n, 4); ((u8 *)q)[row2 + 20] = 0x33; } gfx_unmap_tex(g, b, 0, 0); }
+            ok(good, "đọc ngược D32_S8 đủ depth và stencil"); gfx_copy_tex(g, a, 0, 0, (VkOffset3D){ 0 }, b, 0, 0, (VkOffset3D){ 0 }, (VkExtent3D){ 5, 3, 1 }); gfx_clear_depth(g, av, 0, 0, 0, NULL, 0); GTex *c = tex(5, 3, VK_FORMAT_D32_SFLOAT_S8_UINT, 0, G_STAGING, 1, 1, 1); gfx_copy_tex(g, c, 0, 0, (VkOffset3D){ 0 }, a, 0, 0, (VkOffset3D){ 0 }, (VkExtent3D){ 5, 3, 1 });
+            good = gfx_map_tex(g, c, 0, 0, 0, false, &q, &row2, &sl2); if (good) { float n; memcpy(&n, (u8 *)q + row2 + 16, 4); good = n == .75f && ((u8 *)q)[row2 + 20] == 0x33 && ((u8 *)q)[row2 + 12] == 0x5a; gfx_unmap_tex(g, c, 0, 0); } ok(good, "ghi D32_S8 lên GPU rồi đọc lại"); gtex_free(c);
+        }
+        gview_free(av); gtex_free(a); gtex_free(b);
+    }
+    { // StructuredBuffer bắt đầu ở phần tử lẻ, trên GPU chỉ nhận độ lệch chia hết cho 64
+        const VkDeviceSize was = d->props.limits.minStorageBufferOffsetAlignment; d->props.limits.minStorageBufferOffsetAlignment = 64; const ShRes one = { .cls = RES_SRV, .dim = DIM_STRUCT, .size = 16, .count = 1 };
+        GShader *p1 = sh(SH_PS, "layout(set=0,binding=32) readonly buffer S{vec4 s[];}; layout(location=0) out vec4 o; void main(){ o=s[0]; }", &one, 1); float el[32] = { 0 }; el[12] = 1; el[15] = 1; GBuf *e = gbuf_new(d, sizeof el, G_SRV, G_DEFAULT, el); GView *ev = gview_new(d, &(GViewDesc){ .buf = e, .off = 48, .size = 32 }, G_SRV);
+        clear(rtv, 0, 0, 0, 1); gfx_targets(g, &rtv, 1, NULL); gfx_shader(g, SH_PS, p1); gfx_srv(g, SH_PS, 0, ev); gfx_draw(g, 3, 1, 0, 0); want(rt, 0, 3, 3, 0xff0000ff, 0, "view buffer lệch lề"); float n[4] = { 0, 0, 1, 1 }; gfx_update_buf(g, e, 48, 16, n); gfx_draw(g, 3, 1, 0, 0); want(rt, 0, 3, 3, 0xffff0000, 0, "view buffer lệch lề sau khi sửa nội dung");
+        gfx_srv(g, SH_PS, 0, NULL); gview_free(ev); gbuf_free(e); gshader_free(p1); d->props.limits.minStorageBufferOffsetAlignment = was;
     }
     { // tốc độ phía CPU: mỗi lệnh vẽ kèm một lần đổi hằng số, tam giác nằm ngoài màn hình
         float away[4] = { 4, 4, 5, 5 }; gfx_shader(g, SH_VS, vs_id); gfx_shader(g, SH_PS, ps_cb); gfx_input(g, NULL, 0); gfx_cbuf(g, SH_VS, 0, cb, 0, 0); gfx_cbuf(g, SH_PS, 0, pc, 0, 0); gfx_finish(g); struct timespec t0, t1; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t0); enum { N = 8000 };

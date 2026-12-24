@@ -1,9 +1,11 @@
 // Thử bộ dịch shader DXBC (d3d_sm5.c) ngay trên máy: tự ghép token, dịch, chạy spirv-val, rồi chạy thật bằng compute và so với giá trị tính bằng C.
-// gcc -std=gnu11 -O1 -g -I. -I../core -o /tmp/shader_thu tests/shader_thu.c d3d_sm5.c -lm -ldl; VK_DRIVER_FILES=... /tmp/shader_thu [thư mục tạm] [số lượt shader hỏng]
+// gcc -std=gnu11 -O1 -g -I. -I../core -o /tmp/shader_thu tests/shader_thu.c d3d_sm5.c d3d_spvopt.c toi_uu.c -lm -ldl -lpthread; VK_DRIVER_FILES=... /tmp/shader_thu [thư mục tạm] [số lượt shader hỏng]
 // Kèm các bài viết bằng HLSL: thêm nt_d3dc.c -lpthread -no-pie -Wl,--unresolved-symbols=ignore-all. BO_ALU=1, BO_HLSL=1 để bỏ bớt.
 #include "../d3d.h"
+__attribute__((weak)) bool wow_on; // chạy riêng ngoài engine: không có chế độ 32 bit
 #include <math.h>
 #include <dlfcn.h>
+#include <time.h>
 __attribute__((weak)) u32 com_call(void *o, int s, int n, const u64 *a) { (void)o; (void)s; (void)n; (void)a; return 0; }
 __attribute__((weak)) bool shader_dxil(const void *b, size_t n, const ShOpts *o, Shader *out) { (void)b; (void)n; (void)o; snprintf(out->err, sizeof out->err, "không có DXIL"); return false; }
 
@@ -79,6 +81,7 @@ static u8 fuzz_box[6][65536]; static size_t fuzz_len[6]; static int fuzz_n; // g
 static bool xlate(Shader *s, const char *name) {
     static const char *const want[6] = { "bo_nho", "chi_so", "anh2", "gs", "hs", "ds" }; for (int k = 0; k < 6; k++) if (!strcmp(name, want[k]) && fuzz_n < 6) { memcpy(fuzz_box[fuzz_n], box, box_n); fuzz_len[fuzz_n++] = box_n; }
     if (!shader_dxbc(box, box_n, &opts, s)) { CHECK(false, "%s: không dịch được: %s", name, s->err); return false; }
+    if (getenv("LUU")) { char p[300]; snprintf(p, sizeof p, "%s/%s.spv", tmpdir, name); FILE *f = fopen(p, "wb"); if (f) { fwrite(s->code, 4, s->words, f); fclose(f); } } // giữ lại để đo lớp rút gọn
     bool v = valid(s, name); CHECK(v, "%s: spirv-val chê", name); return v;
 }
 
@@ -138,6 +141,17 @@ static bool vk_start(void) {
     VkSamplerCreateInfo si = { .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .magFilter = 1, .minFilter = 1, .mipmapMode = 1, .addressModeU = 0, .addressModeV = 0, .addressModeW = 0, .maxLod = 10 }; vkCreateSampler(dev, &si, NULL, &smp); si.compareEnable = 1; si.compareOp = VK_COMPARE_OP_LESS_OR_EQUAL; si.magFilter = si.minFilter = 0; vkCreateSampler(dev, &si, NULL, &smpc);
     return true;
 }
+static VkImageView more[16]; // ảnh các loại khác, theo DIM_*
+static void mkmore(int dim, VkImageType t, u32 w, u32 h, u32 d, u32 layers, u32 samples, VkImageViewType vt) { // nội dung texel(0, lớp hay z, x, y, kênh); ảnh nhiều mẫu thì xóa thành (5, 6, 7, 8)
+    VkImageCreateInfo i = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .flags = dim == DIM_CUBE || dim == DIM_CUBEA ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0, .imageType = t, .format = VK_FORMAT_R32G32B32A32_SFLOAT, .extent = { w, h, d }, .mipLevels = 1, .arrayLayers = layers, .samples = samples, .usage = 7 | (samples > 1 ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0) }; VkImage im; if (vkCreateImage(dev, &i, NULL, &im)) return;
+    VkMemoryRequirements r; vkGetImageMemoryRequirements(dev, im, &r); VkMemoryAllocateInfo a = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, r.size, memtype(r.memoryTypeBits, 0) }; VkDeviceMemory m; vkAllocateMemory(dev, &a, NULL, &m); vkBindImageMemory(dev, im, m, 0);
+    float *p = (float *)bpix.p; for (u32 z = 0; z < d * layers; z++) for (u32 y = 0; y < h; y++) for (u32 x = 0; x < w; x++) for (int c = 0; c < 4; c++) *p++ = texel(0, (int)z, (int)x, (int)y, c);
+    VkBufferImageCopy rg = { 0, 0, 0, { 1, 0, 0, layers }, { 0, 0, 0 }, { w, h, d } }; cbegin(); to_layout(im, 0, 7, 1, layers);
+    if (samples == 1) vkCmdCopyBufferToImage(cmd, bpix.b, im, 7, 1, &rg); else { PFN_vkCmdClearColorImage clr = (PFN_vkCmdClearColorImage)vkGetDeviceProcAddr(dev, "vkCmdClearColorImage"); clr(cmd, im, 7, &(VkClearColorValue){ { 5, 6, 7, 8 } }, 1, &(VkImageSubresourceRange){ 1, 0, 1, 0, layers }); }
+    to_layout(im, 7, 1, 1, layers); cend(); VkImageViewCreateInfo v = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = im, .viewType = vt, .format = i.format, .subresourceRange = { 1, 0, 1, 0, layers } }; vkCreateImageView(dev, &v, NULL, &more[dim]);
+}
+static double t_pipe, t_run; static int n_pipe; // thời gian dựng pipeline và chạy, để so trước và sau lớp rút gọn
+static double now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec * 1e3 + (double)t.tv_nsec / 1e6; }
 typedef struct { VkDescriptorSetLayout dl; VkPipelineLayout pl; VkDescriptorPool pool; VkDescriptorSet set; } Bind;
 static u32 push[32]; static u32 push_n;
 static Bind bind_res(Shader *const *s, int n) { // bố cục và descriptor suy từ danh sách tài nguyên của các shader
@@ -150,7 +164,7 @@ static Bind bind_res(Shader *const *s, int n) { // bố cục và descriptor suy
         lb[nb++] = (VkDescriptorSetLayoutBinding){ l.binding, t, count, VK_SHADER_STAGE_ALL, NULL };
         for (u32 e = 0; e < count; e++) {
             VBuf *v = cnt ? &bcnt : r.cls == RES_CBV ? &bcb : r.cls == RES_SRV ? &bin : r.dim == DIM_STRUCT ? &bstr : &bout; u64 off = l.array ? e * 256 : 0; bi[nw] = (VkDescriptorBufferInfo){ v->b, off, v->size - off }; if (t == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) bi[nw].range = v->size - off;
-            im[nw] = (VkDescriptorImageInfo){ r.compare ? smpc : smp, r.cls == RES_UAV ? uimg_view : r.dim == DIM_2DA ? arr_view : tex_view, 1 };
+            im[nw] = (VkDescriptorImageInfo){ r.compare ? smpc : smp, r.cls == RES_UAV ? uimg_view : r.dim == DIM_2DA ? arr_view : more[r.dim] ? more[r.dim] : tex_view, 1 };
             w[nw] = (VkWriteDescriptorSet){ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, 0, l.binding, e, 1, t, &im[nw], &bi[nw], r.cls == RES_UAV ? &butyp.v : &btyp.v }; nw++;
         }
     }
@@ -165,9 +179,9 @@ static void unbind(Bind *b) { vkDestroyDescriptorPool(dev, b->pool, NULL); vkDes
 static VkShaderModule module(const Shader *s) { VkShaderModuleCreateInfo i = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, s->words * 4, s->code }; VkShaderModule m = 0; vkCreateShaderModule(dev, &i, NULL, &m); return m; }
 static bool run_cs(Shader *s, u32 groups) {
     if (!have_vk) return false;
-    Bind b = bind_res(&s, 1); VkShaderModule m = module(s); VkComputePipelineCreateInfo ci = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, NULL, 0, { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_COMPUTE_BIT, m, "main", NULL }, b.pl, 0, 0 }; VkPipeline p = 0; vkCreateComputePipelines(dev, 0, 1, &ci, NULL, &p); if (!p) return false;
-    cbegin(); vkCmdBindPipeline(cmd, 1, p); vkCmdBindDescriptorSets(cmd, 1, b.pl, 0, 1, &b.set, 0, NULL); if (push_n) vkCmdPushConstants(cmd, b.pl, VK_SHADER_STAGE_ALL, 0, push_n * 4, push);
-    vkCmdDispatch(cmd, groups, 1, 1); cend(); vkDestroyPipeline(dev, p, NULL); vkDestroyShaderModule(dev, m, NULL); unbind(&b); return true;
+    Bind b = bind_res(&s, 1); VkShaderModule m = module(s); VkComputePipelineCreateInfo ci = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, NULL, 0, { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_COMPUTE_BIT, m, "main", NULL }, b.pl, 0, 0 }; VkPipeline p = 0; double t0 = now_ms(); vkCreateComputePipelines(dev, 0, 1, &ci, NULL, &p); t_pipe += now_ms() - t0; n_pipe++; if (!p) return false;
+    t0 = now_ms(); cbegin(); vkCmdBindPipeline(cmd, 1, p); vkCmdBindDescriptorSets(cmd, 1, b.pl, 0, 1, &b.set, 0, NULL); if (push_n) vkCmdPushConstants(cmd, b.pl, VK_SHADER_STAGE_ALL, 0, push_n * 4, push);
+    vkCmdDispatch(cmd, groups, 1, 1); cend(); t_run += now_ms() - t0; vkDestroyPipeline(dev, p, NULL); vkDestroyShaderModule(dev, m, NULL); unbind(&b); return true;
 }
 
 // ---- từng lệnh ALU ----
@@ -459,6 +473,39 @@ static u32 hv(int q, const u32 *v, const float *f, int c) { // giá trị cần 
     }
     return 0;
 }
+static void more_test(void) { // lệnh trước đây mới chỉ qua spirv-val
+    Asm a; static const double A[8] = { 1.5, -2.25, 1e100, 3, 0.1, 7, 4294967000.0, 1e-5 }, B[8] = { 2, 0.5, 1e99, 3, 0.3, -7, 4, 1e5 }; if (have_vk) for (int k = 0; k < 8; k++) { memcpy(bin.p + k * 8, &A[k], 8); memcpy(bin.p + k * 8 + 2, &B[k], 8); }
+    std_decl(&a, 10, 1); OP(&a, ISHL, D(TEMP, 0, 1), S0(TID, X4), I1(5)); OP(&a, LD_RAW, D(TEMP, 1, 15), S(TEMP, 0, X4), S(RSRC, 0, XYZW)); OP(&a, AND, D(TEMP, 4, 15), S0(TID, X4), I4(1, 2, 0, 0));
+    OP(&a, DMOVC, D(TEMP, 2, 15), S(TEMP, 4, XYZW), S(TEMP, 1, 0x44), S(TEMP, 1, 0xee)); out4(&a, 0, S(TEMP, 2, XYZW)); OP(&a, DFMA, D(TEMP, 2, 3), S(TEMP, 1, 0x44), S(TEMP, 1, 0xee), S(TEMP, 1, 0x44)); OP(&a, DRCP, D(TEMP, 2, 12), S(TEMP, 1, 0xee)); out4(&a, 1, S(TEMP, 2, XYZW));
+    OP(&a, DTOU, D(TEMP, 3, 1), S(TEMP, 1, 0x44)); OP(&a, DGE, D(TEMP, 3, 2), S(TEMP, 1, 0x44), S(TEMP, 1, 0xee)); OP(&a, DNE, D(TEMP, 3, 4), S(TEMP, 1, 0x44), S(TEMP, 1, 0xee)); OP(&a, MOV, D(TEMP, 3, 8), I1(9)); out4(&a, 2, S(TEMP, 3, XYZW)); OP(&a, IADD, D(TEMP, 3, 1), S0(TID, X4), I1(~0u)); OP(&a, UTOD, D(TEMP, 2, 3), S(TEMP, 3, X4)); out4(&a, 3, S(TEMP, 2, XYZW)); OP0(&a, RET);
+    cs_groups = 8; if (cs_go(&a, 0x50, "double2")) for (u32 k = 0; k < 8; k++) {
+        CHECK(bd(&OUTU(k, 0, 0)) == (k & 1 ? A[k] : B[k]) && bd(&OUTU(k, 0, 2)) == (k & 2 ? A[k] : B[k]), "dmovc %u: %g %g", k, bd(&OUTU(k, 0, 0)), bd(&OUTU(k, 0, 2)));
+        CHECK(fabs(bd(&OUTU(k, 1, 0)) - fma(A[k], B[k], A[k])) <= 1e-14 * fabs(fma(A[k], B[k], A[k])) && fabs(bd(&OUTU(k, 1, 2)) * B[k] - 1) < 1e-14, "dfma drcp %u: %g %g", k, bd(&OUTU(k, 1, 0)), bd(&OUTU(k, 1, 2)));
+        u32 q = A[k] <= 0 ? 0 : A[k] >= 4294967296.0 ? ~0u : (u32)A[k]; CHECK(OUTU(k, 2, 0) == q && OUTU(k, 2, 1) == M(A[k] >= B[k]) && OUTU(k, 2, 2) == M(A[k] != B[k]), "dtou dge dne %u: %u %x %x", k, OUTU(k, 2, 0), OUTU(k, 2, 1), OUTU(k, 2, 2)); CHECK(bd(&OUTU(k, 3, 0)) == (double)(k - 1u), "utod %u", k);
+    }
+    cs_groups = 16; std_decl(&a, 10, 1); OPT(&a, DCL_UAV_STR | 1 << 23, R1(UAV, 1), 16); OP(&a, CONSUME, D(TEMP, 1, 1), R1(UAV, 1)); OP(&a, MOV, D(TEMP, 1, 14), I4(0, 3, 3, 3)); out4(&a, 0, S(TEMP, 1, XYZW)); OP0(&a, RET); if (have_vk) bcnt.p[0] = 40;
+    if (cs_go(&a, 0x50, "consume")) { u32 seen = 0; for (u32 id = 0; id < 16; id++) { u32 v = OUTU(id, 0, 0); if (v >= 24 && v < 40) seen |= 1u << (v - 24); } CHECK(seen == 0xffff && bcnt.p[0] == 24, "imm_atomic_consume: %x còn %u", seen, bcnt.p[0]); }
+    if (have_vk) { mkmore(DIM_1D, VK_IMAGE_TYPE_1D, 4, 1, 1, 1, 1, VK_IMAGE_VIEW_TYPE_1D); mkmore(DIM_3D, VK_IMAGE_TYPE_3D, 4, 4, 4, 1, 1, VK_IMAGE_VIEW_TYPE_3D); mkmore(DIM_CUBE, VK_IMAGE_TYPE_2D, 4, 4, 1, 6, 1, VK_IMAGE_VIEW_TYPE_CUBE); mkmore(DIM_2DMS, VK_IMAGE_TYPE_2D, 4, 4, 1, 1, 4, VK_IMAGE_VIEW_TYPE_2D); }
+    static const float dir[6][3] = { { 1, 0, 0 }, { -1, 0, 0 }, { 0, 1, 0 }, { 0, -1, 0 }, { 0, 0, 1 }, { 0, 0, -1 } }; if (have_vk) for (int k = 0; k < 16; k++) for (int c = 0; c < 4; c++) ((float *)bin.p)[k * 4 + c] = c < 3 ? dir[k % 6][c] : 0;
+#define RES_(a, r, d) opx(a, DCL_RES | (d) << 11, (Tok[]){ R1(RSRC, r) }, 1, (u32[]){ 0x5555 }, 1)
+    std_decl(&a, 10, 1); sampler_dcl(&a, 0, 0); RES_(&a, 1, 2); RES_(&a, 2, 5); RES_(&a, 3, 6); RES_(&a, 4, 4);
+    OP(&a, AND, D(TEMP, 0, 1), S0(TID, X4), I1(3)); OP(&a, USHR, D(TEMP, 0, 2), S0(TID, X4), I1(2)); OP(&a, MOV, D(TEMP, 0, 12), I4(0, 0, 0, 0)); OP(&a, LD, D(TEMP, 1, 15), S(TEMP, 0, 0xc4), S(RSRC, 2, XYZW)); out4(&a, 0, S(TEMP, 1, XYZW)); // (x, y, x, mức 0)
+    OP(&a, LD, D(TEMP, 1, 3), S(TEMP, 0, 0xfc), S(RSRC, 1, XYZW)); OP(&a, ISHL, D(TEMP, 2, 1), S0(TID, X4), I1(4)); OP(&a, LD_RAW, D(TEMP, 2, 15), S(TEMP, 2, X4), S(RSRC, 0, XYZW)); OP(&a, SAMPLE_L, D(TEMP, 1, 12), S(TEMP, 2, XYZW), S(RSRC, 3, 0x44), R1(SAMP, 0), I1(0)); out4(&a, 1, S(TEMP, 1, XYZW));
+    OP(&a, LD_MS, D(TEMP, 1, 15), S(TEMP, 0, 0xf4), S(RSRC, 4, XYZW), S(TEMP, 0, X4)); out4(&a, 2, S(TEMP, 1, XYZW)); OP(&a, SAMPLE_POS, D(TEMP, 1, 3), S(RSRC, 4, XYZW), S(TEMP, 0, X4)); OP(&a, SAMPLE_INFO | 1 << 11, D(TEMP, 1, 4), S(RSRC, 4, 0)); OP(&a, SAMPLE_INFO, D(TEMP, 1, 8), S(RSRC, 4, 0)); out4(&a, 3, S(TEMP, 1, XYZW)); OP0(&a, RET);
+    if (cs_go(&a, 0x50, "anh_khac")) for (u32 id = 0; id < 16; id++) {
+        int x = (int)id & 3, y = (int)id >> 2; static const float ps[4][2] = { { -.125f, -.375f }, { .375f, -.125f }, { -.375f, .125f }, { .125f, .375f } };
+        CHECK(bf(OUTU(id, 0, 0)) == texel(0, x, x, y, 0) && bf(OUTU(id, 0, 3)) == texel(0, x, x, y, 3), "ld 3D id %u: %g", id, bf(OUTU(id, 0, 0))); CHECK(bf(OUTU(id, 1, 0)) == texel(0, 0, x, 0, 0), "ld 1D id %u: %g", id, bf(OUTU(id, 1, 0)));
+        CHECK(fabsf(bf(OUTU(id, 1, 2)) - ((float)(id % 6) * 100 + 16.5f)) < 0.2f, "sample cube id %u: %g", id, bf(OUTU(id, 1, 2))); CHECK(bf(OUTU(id, 2, 0)) == 5 && bf(OUTU(id, 2, 3)) == 8, "ld_ms id %u: %g", id, bf(OUTU(id, 2, 0)));
+        CHECK(bf(OUTU(id, 3, 0)) == ps[x][0] && bf(OUTU(id, 3, 1)) == ps[x][1], "samplepos id %u: %g %g", id, bf(OUTU(id, 3, 0)), bf(OUTU(id, 3, 1))); CHECK(OUTU(id, 3, 2) == 4 && bf(OUTU(id, 3, 3)) == 4, "sampleinfo id %u: %x %x", id, OUTU(id, 3, 2), OUTU(id, 3, 3));
+    }
+    std_decl(&a, 10, 1); sampler_dcl(&a, 1, 1); RES_(&a, 1, 3); OP(&a, AND, D(TEMP, 0, 1), S0(TID, X4), I1(3)); OP(&a, USHR, D(TEMP, 0, 2), S0(TID, X4), I1(2)); OP(&a, UTOF, D(TEMP, 2, 3), S(TEMP, 0, XYZW)); OP(&a, MAD, D(TEMP, 3, 3), S(TEMP, 2, XYZW), F4(0.25f, 0.25f, 0, 0), F4(0.125f, 0.125f, 0, 0)); OP(&a, MAD, D(TEMP, 2, 3), S(TEMP, 2, XYZW), F4(0.25f, 0.25f, 0, 0), F4(0.25f, 0.25f, 0, 0));
+    OP(&a, SAMPLE_C_LZ, D(TEMP, 1, 1), S(TEMP, 3, XYZW), S(RSRC, 1, X4), R1(SAMP, 1), I1(fb(12))); OP(&a, SAMPLE_C, D(TEMP, 1, 2), S(TEMP, 3, XYZW), S(RSRC, 1, X4), R1(SAMP, 1), I1(fb(21))); OP(&a, MOV, D(TEMP, 1, 12), I4(0, 0, 0, 0)); out4(&a, 0, S(TEMP, 1, XYZW)); Tok s1x = { { 2u | 2 << 2 | 0 << 4 | SAMP << 12 | 1u << 20, 1 }, 2 };
+    OP(&a, GATHER4_C, D(TEMP, 1, 15), S(TEMP, 2, XYZW), S(RSRC, 1, XYZW), s1x, I1(fb(12))); out4(&a, 1, S(TEMP, 1, XYZW)); OP(&a, GATHER4_PO_C, D(TEMP, 1, 15), S(TEMP, 2, XYZW), I4(1, 0, 0, 0), S(RSRC, 1, XYZW), s1x, I1(fb(12))); out4(&a, 2, S(TEMP, 1, XYZW)); OP0(&a, RET);
+    if (cs_go(&a, 0x50, "so_sanh")) for (u32 id = 0; id < 16; id++) {
+        int x = (int)id & 3, y = (int)id >> 2; float r = texel(0, 0, x, y, 0); CHECK(bf(OUTU(id, 0, 0)) == (12 <= r) && bf(OUTU(id, 0, 1)) == (21 <= r), "sample_c id %u: %g %g", id, bf(OUTU(id, 0, 0)), bf(OUTU(id, 0, 1)));
+        for (int o = 0; o < 2; o++) { int x0 = (x + o) & 3, x1 = (x + o + 1) & 3, y1 = (y + 1) & 3; float g[4] = { texel(0, 0, x0, y1, 0), texel(0, 0, x1, y1, 0), texel(0, 0, x1, y, 0), texel(0, 0, x0, y, 0) }; for (int c = 0; c < 4; c++) CHECK(bf(OUTU(id, 1 + o, c)) == (12 <= g[c]), "gather4_c%s id %u.%d: %g", o ? " có độ dời" : "", id, c, bf(OUTU(id, 1 + o, c))); }
+    }
+}
 static void hlsl_test(void) {
     if (!hlsl_compile) { printf("không kèm trình biên dịch HLSL: bỏ các bài HLSL\n"); return; }
     static const char *const cs[8] = {
@@ -503,6 +550,7 @@ int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0); if (argc > 1) tmpdir = argv[1];
     have_val = system("spirv-val --version > /dev/null 2>&1") == 0; have_vk = vk_start(); printf("spirv-val: %s, chạy thật: %s\n", have_val ? "có" : "không", have_vk ? "có" : "không");
     if (!getenv("BO_ALU")) for (int q = 0; q < (int)(sizeof alus / sizeof *alus); q++) for (int v = 0; v < 3; v++) alu_test(q, v);
-    flow_test(); mem_test(); dbl_test(); tex_test(); sm51_test(); gfx_test(); valid_test(); if (!getenv("BO_HLSL")) hlsl_test(); fuzz_test(argc > 2 ? (u32)atoi(argv[2]) : 20000);
+    flow_test(); mem_test(); dbl_test(); tex_test(); sm51_test(); gfx_test(); valid_test(); more_test(); if (!getenv("BO_HLSL")) hlsl_test(); fuzz_test(argc > 2 ? (u32)atoi(argv[2]) : 20000);
+    if (n_pipe) printf("dựng %d pipeline compute: %.1f ms, chạy: %.1f ms\n", n_pipe, t_pipe, t_run);
     printf("%d đạt, %d sai\n", good, bad); return bad != 0;
 }

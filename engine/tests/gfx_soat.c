@@ -1,9 +1,12 @@
 // Bộ soát lệnh Vulkan nhỏ, chỉ dùng khi thử: lavapipe bỏ qua layout và rào chắn nên lỗi loại này không lộ ra hình.
 // Dịch kèm tệp này thì d3d_gfx.c tự gọi gfx_soat(): mọi hàm vkCmd* liên quan bị bọc lại, lúc nộp lệnh thì đi lại từng sự kiện theo đúng thứ tự
 // và kiểm: layout khai đúng với layout thật, ghi rồi đọc phải có rào chắn đúng tầng, không copy/rào chắn/compute trong pass, định dạng pipeline khớp với pass.
+#define _GNU_SOURCE
 #include "../d3d.h"
 #include <stdarg.h>
-static Dev real; static int errs; static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+#define YEU __attribute__((weak))
+YEU void frame_present(void) {} YEU void frame_wait_gpu(u64 ns) { (void)ns; } YEU void frame_gpu_busy(u64 ns) { (void)ns; } YEU void frame_submit(void) {} YEU int frame_depth(int n) { return n; } YEU i64 frame_next_time(i64 now, i64 p) { (void)p; return now; } YEU void frame_gpu_name(const char *n) { (void)n; } YEU bool wow_on; // dieu_phoi.c, nt_wow.c không có mặt ở đây
+static Dev real; static int errs; static pthread_mutex_t mu = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP; // luồng nền cũng dựng pipeline
 static void bad(const char *f, ...) { if (++errs > 40) return; va_list a; va_start(a, f); fprintf(stderr, "SOÁT: "); vfprintf(stderr, f, a); fputc('\n', stderr); va_end(a); }
 int gfx_soat_errors(void) { return errs; }
 typedef struct { u64 k; void *v; } Ent; typedef struct { Ent *e; u32 n, cap; } Map;
@@ -12,6 +15,8 @@ static void **slot(Map *m, u64 k) { // thêm nếu chưa có
     u32 h = (u32)((k ^ k >> 17) * 0x9E3779B97F4A7C15ull >> 40); while (m->e[h % m->cap].k && m->e[h % m->cap].k != k) h++;
     Ent *e = &m->e[h % m->cap]; if (!e->k) { e->k = k; m->n++; } return &e->v;
 }
+static void *get(Map *m, u64 k) { pthread_mutex_lock(&mu); void *v = *slot(m, k); pthread_mutex_unlock(&mu); return v; }
+static void put(Map *m, u64 k, void *v) { pthread_mutex_lock(&mu); *slot(m, k) = v; pthread_mutex_unlock(&mu); }
 typedef struct { VkImageLayout lay; u64 ws, vis, rs; } Sub; typedef struct { u32 mips, layers; bool deep; VkFormat fmt; Sub *s; } Img;
 typedef struct { VkImage img; u32 m, mips, l, layers; VkFormat fmt; } Vw;
 typedef struct { int kind; VkImage img; u32 m, mips, l, layers; VkImageLayout a, b; u64 ss, ds; bool write; const char *what; } Ev; // kind 0 rào chắn ảnh, 1 rào chắn chung, 2 dùng
@@ -27,15 +32,16 @@ static void outside(Cb *c, const char *what) { if (c->pass) bad("%s nằm trong 
 
 static VkResult w_img(VkDevice d, const VkImageCreateInfo *i, const VkAllocationCallbacks *a, VkImage *o) { VkResult r = real.vkCreateImage(d, i, a, o); if (!r) { pthread_mutex_lock(&mu); Img *x = calloc(1, sizeof *x); x->mips = i->mipLevels; x->layers = i->arrayLayers; x->deep = i->imageType == VK_IMAGE_TYPE_3D; x->fmt = i->format; x->s = calloc((size_t)x->mips * x->layers, sizeof(Sub)); *slot(&imgs, (u64)*o) = x; pthread_mutex_unlock(&mu); } return r; }
 static VkResult w_view(VkDevice d, const VkImageViewCreateInfo *i, const VkAllocationCallbacks *a, VkImageView *o) { VkResult r = real.vkCreateImageView(d, i, a, o); if (!r) { pthread_mutex_lock(&mu); Vw *x = calloc(1, sizeof *x); const VkImageSubresourceRange *s = &i->subresourceRange; *x = (Vw){ i->image, s->baseMipLevel, s->levelCount, s->baseArrayLayer, s->layerCount, i->format }; Img *m = *slot(&imgs, (u64)i->image); if (m && m->deep) x->l = 0, x->layers = 1; *slot(&views, (u64)*o) = x; pthread_mutex_unlock(&mu); } else bad("vkCreateImageView %d", r); return r; }
-static VkResult w_pl(VkDevice d, const VkPipelineLayoutCreateInfo *i, const VkAllocationCallbacks *a, VkPipelineLayout *o) { VkResult r = real.vkCreatePipelineLayout(d, i, a, o); if (!r) { Lay *l = calloc(1, sizeof *l); l->n = i->setLayoutCount; for (u32 k = 0; k < l->n && k < 4; k++) l->dsl[k] = (u64)i->pSetLayouts[k]; *slot(&lays, (u64)*o) = l; } return r; }
-static VkResult w_dsl(VkDevice d, const VkDescriptorSetLayoutCreateInfo *i, const VkAllocationCallbacks *a, VkDescriptorSetLayout *o) { VkResult r = real.vkCreateDescriptorSetLayout(d, i, a, o); if (!r) *slot(&dsls, (u64)*o) = (void *)(uintptr_t)i->bindingCount; return r; }
-static VkResult w_gp(VkDevice d, VkPipelineCache c, u32 n, const VkGraphicsPipelineCreateInfo *i, const VkAllocationCallbacks *a, VkPipeline *o) { VkResult r = real.vkCreateGraphicsPipelines(d, c, n, i, a, o); if (!r) { const VkPipelineRenderingCreateInfo *q = i->pNext; Pi *p = calloc(1, sizeof *p); p->n = q->colorAttachmentCount; memcpy(p->rt, q->pColorAttachmentFormats, p->n * 4); p->z = q->depthAttachmentFormat; p->s = q->stencilAttachmentFormat; p->lay = i->layout; *slot(&pipes, (u64)*o) = p; } return r; }
-static VkResult w_cp(VkDevice d, VkPipelineCache c, u32 n, const VkComputePipelineCreateInfo *i, const VkAllocationCallbacks *a, VkPipeline *o) { VkResult r = real.vkCreateComputePipelines(d, c, n, i, a, o); if (!r) { Pi *p = calloc(1, sizeof *p); p->lay = i->layout; *slot(&pipes, (u64)*o) = p; } return r; }
+static VkResult w_pl(VkDevice d, const VkPipelineLayoutCreateInfo *i, const VkAllocationCallbacks *a, VkPipelineLayout *o) { VkResult r = real.vkCreatePipelineLayout(d, i, a, o); if (!r) { Lay *l = calloc(1, sizeof *l); l->n = i->setLayoutCount; for (u32 k = 0; k < l->n && k < 4; k++) l->dsl[k] = (u64)i->pSetLayouts[k]; put(&lays, (u64)*o, l); } return r; }
+static VkResult w_dsl(VkDevice d, const VkDescriptorSetLayoutCreateInfo *i, const VkAllocationCallbacks *a, VkDescriptorSetLayout *o) { VkResult r = real.vkCreateDescriptorSetLayout(d, i, a, o); if (!r) put(&dsls, (u64)*o, (void *)(uintptr_t)i->bindingCount); return r; }
+static VkResult w_gp(VkDevice d, VkPipelineCache c, u32 n, const VkGraphicsPipelineCreateInfo *i, const VkAllocationCallbacks *a, VkPipeline *o) { VkResult r = real.vkCreateGraphicsPipelines(d, c, n, i, a, o); if (!r) { const VkPipelineRenderingCreateInfo *q = i->pNext; Pi *p = calloc(1, sizeof *p); p->n = q->colorAttachmentCount; memcpy(p->rt, q->pColorAttachmentFormats, p->n * 4); p->z = q->depthAttachmentFormat; p->s = q->stencilAttachmentFormat; p->lay = i->layout; put(&pipes, (u64)*o, p); } return r; }
+static VkResult w_cp(VkDevice d, VkPipelineCache c, u32 n, const VkComputePipelineCreateInfo *i, const VkAllocationCallbacks *a, VkPipeline *o) { VkResult r = real.vkCreateComputePipelines(d, c, n, i, a, o); if (!r) { Pi *p = calloc(1, sizeof *p); p->lay = i->layout; put(&pipes, (u64)*o, p); } return r; }
 static VkResult w_alloc(VkDevice d, const VkDescriptorSetAllocateInfo *i, VkDescriptorSet *o) { VkResult r = real.vkAllocateDescriptorSets(d, i, o); if (!r) { void **p = slot(&sets, (u64)*o); if (*p) memset(*p, 0, sizeof(Set)); else *p = calloc(1, sizeof(Set)); } return r; }
 static void w_upd(VkDevice d, u32 n, const VkWriteDescriptorSet *w, u32 m, const VkCopyDescriptorSet *c) {
     for (u32 k = 0; k < n; k++) if (w[k].descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE || w[k].descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE || w[k].descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) { Set *s = *slot(&sets, (u64)w[k].dstSet); if (w[k].dstBinding < 1024) s->d[w[k].dstBinding] = (Ds){ w[k].pImageInfo->imageView, w[k].pImageInfo->imageLayout, w[k].descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE }; }
     real.vkUpdateDescriptorSets(d, n, w, m, c);
 }
+static bool fits(VkPipelineLayout a, VkPipelineLayout b, u32 k) { Lay *x = get(&lays, (u64)a), *y = get(&lays, (u64)b); if (a == b) return true; if (!x || !y || k >= x->n || k >= y->n) return false; return !memcmp(x->dsl, y->dsl, (k + 1) * 8); } // hai layout giống nhau tới set k thì dùng chung được
 static VkResult w_begin(VkCommandBuffer c, const VkCommandBufferBeginInfo *i) { Cb *x = cb_get(c); Ev *e = x->e; int cap = x->cap; memset(x, 0, sizeof *x); x->e = e; x->cap = cap; return real.vkBeginCommandBuffer(c, i); }
 static VkResult w_end(VkCommandBuffer c) { outside(cb_get(c), "vkEndCommandBuffer"); return real.vkEndCommandBuffer(c); }
 static void w_bar(VkCommandBuffer c, const VkDependencyInfo *i) {
@@ -51,13 +57,13 @@ static void w_render(VkCommandBuffer c, const VkRenderingInfo *i) {
     real.vkCmdBeginRendering(c, i);
 }
 static void w_endr(VkCommandBuffer c) { Cb *x = cb_get(c); if (!x->pass) bad("vkCmdEndRendering khi không có pass"); x->pass = false; real.vkCmdEndRendering(c); }
-static void w_bind(VkCommandBuffer c, VkPipelineBindPoint b, VkPipeline p) { cb_get(c)->pipe[b == VK_PIPELINE_BIND_POINT_COMPUTE] = *slot(&pipes, (u64)p); real.vkCmdBindPipeline(c, b, p); }
+static void w_bind(VkCommandBuffer c, VkPipelineBindPoint b, VkPipeline p) { cb_get(c)->pipe[b == VK_PIPELINE_BIND_POINT_COMPUTE] = get(&pipes, (u64)p); real.vkCmdBindPipeline(c, b, p); }
 static void w_sets(VkCommandBuffer c, VkPipelineBindPoint b, VkPipelineLayout l, u32 f, u32 n, const VkDescriptorSet *s, u32 dn, const u32 *dy) { Cb *x = cb_get(c); for (u32 k = 0; k < n; k++) { x->set[b == VK_PIPELINE_BIND_POINT_COMPUTE][f + k].s = *slot(&sets, (u64)s[k]); x->set[b == VK_PIPELINE_BIND_POINT_COMPUTE][f + k].lay = l; } real.vkCmdBindDescriptorSets(c, b, l, f, n, s, dn, dy); }
 static void work(VkCommandBuffer c, int cs) { // trước mỗi lệnh vẽ hay compute
     Cb *x = cb_get(c); Pi *p = x->pipe[cs]; if (!p) { bad("vẽ khi chưa gắn pipeline"); return; } if (cs) outside(x, "compute"); else if (!x->pass) bad("vẽ ngoài pass");
     if (!cs && (memcmp(p->rt, x->fm.rt, sizeof p->rt) || p->z != x->fm.z || p->s != x->fm.s || p->n != x->fm.n)) bad("định dạng pipeline khác với pass");
-    Lay *l = *slot(&lays, (u64)p->lay); static const u64 st[] = { VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT, VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT, VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT };
-    for (u32 k = 0; k < l->n; k++) { if (!*slot(&dsls, l->dsl[k])) continue; Set *s = x->set[cs][k].s; if (!s || x->set[cs][k].lay != p->lay) { bad("set %u chưa gắn đúng layout", k); continue; } for (int j = 0; j < 1024; j++) if (s->d[j].v) use_view(x, s->d[j].v, s->d[j].lay, cs ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT : st[k], s->d[j].uav, s->d[j].uav ? "UAV" : "SRV"); }
+    Lay *l = get(&lays, (u64)p->lay); static const u64 st[] = { VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT, VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT, VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT };
+    for (u32 k = 0; k < l->n; k++) { if (!get(&dsls, l->dsl[k])) continue; Set *s = x->set[cs][k].s; if (!s || !fits(x->set[cs][k].lay, p->lay, k)) { bad("set %u chưa gắn đúng layout", k); continue; } for (int j = 0; j < 1024; j++) if (s->d[j].v) use_view(x, s->d[j].v, s->d[j].lay, cs ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT : st[k], s->d[j].uav, s->d[j].uav ? "UAV" : "SRV"); }
 }
 static void w_draw(VkCommandBuffer c, u32 a, u32 b, u32 e, u32 f) { work(c, 0); real.vkCmdDraw(c, a, b, e, f); }
 static void w_drawi(VkCommandBuffer c, u32 a, u32 b, u32 e, i32 f, u32 g) { work(c, 0); real.vkCmdDrawIndexed(c, a, b, e, f, g); }
@@ -71,7 +77,7 @@ static void w_fill(VkCommandBuffer c, VkBuffer b, VkDeviceSize o, VkDeviceSize n
 static void w_cpi(VkCommandBuffer c, const VkCopyImageInfo2 *i) { Cb *x = cb_get(c); outside(x, "copy"); for (u32 k = 0; k < i->regionCount; k++) { use(x, i->srcImage, SUBR(i->pRegions[k].srcSubresource), i->srcImageLayout, VK_PIPELINE_STAGE_2_COPY_BIT, false, "nguồn copy"); use(x, i->dstImage, SUBR(i->pRegions[k].dstSubresource), i->dstImageLayout, VK_PIPELINE_STAGE_2_COPY_BIT, true, "đích copy"); } real.vkCmdCopyImage2(c, i); }
 static void w_res(VkCommandBuffer c, const VkResolveImageInfo2 *i) { Cb *x = cb_get(c); outside(x, "resolve"); use(x, i->srcImage, SUBR(i->pRegions[0].srcSubresource), i->srcImageLayout, VK_PIPELINE_STAGE_2_RESOLVE_BIT, false, "nguồn resolve"); use(x, i->dstImage, SUBR(i->pRegions[0].dstSubresource), i->dstImageLayout, VK_PIPELINE_STAGE_2_RESOLVE_BIT, true, "đích resolve"); real.vkCmdResolveImage2(c, i); }
 static void w_blit(VkCommandBuffer c, const VkBlitImageInfo2 *i) { Cb *x = cb_get(c); outside(x, "blit"); use(x, i->srcImage, SUBR(i->pRegions[0].srcSubresource), i->srcImageLayout, VK_PIPELINE_STAGE_2_BLIT_BIT, false, "nguồn blit"); use(x, i->dstImage, SUBR(i->pRegions[0].dstSubresource), i->dstImageLayout, VK_PIPELINE_STAGE_2_BLIT_BIT, true, "đích blit"); real.vkCmdBlitImage2(c, i); }
-static void w_b2i(VkCommandBuffer c, const VkCopyBufferToImageInfo2 *i) { Cb *x = cb_get(c); outside(x, "upload"); for (u32 k = 0; k < i->regionCount; k++) use(x, i->dstImage, SUBR(i->pRegions[k].imageSubresource), i->dstImageLayout, VK_PIPELINE_STAGE_2_COPY_BIT, true, "đích upload"); real.vkCmdCopyBufferToImage2(c, i); }
+static void w_b2i(VkCommandBuffer c, const VkCopyBufferToImageInfo2 *i) { Cb *x = cb_get(c); outside(x, "upload"); for (u32 k = 0; k < i->regionCount; k++) if (i->pRegions[k].imageSubresource.aspectMask != VK_IMAGE_ASPECT_STENCIL_BIT) use(x, i->dstImage, SUBR(i->pRegions[k].imageSubresource), i->dstImageLayout, VK_PIPELINE_STAGE_2_COPY_BIT, true, "đích upload"); real.vkCmdCopyBufferToImage2(c, i); }
 static void w_i2b(VkCommandBuffer c, const VkCopyImageToBufferInfo2 *i) { Cb *x = cb_get(c); outside(x, "readback"); for (u32 k = 0; k < i->regionCount; k++) use(x, i->srcImage, SUBR(i->pRegions[k].imageSubresource), i->srcImageLayout, VK_PIPELINE_STAGE_2_COPY_BIT, false, "nguồn readback"); real.vkCmdCopyImageToBuffer2(c, i); }
 static void w_clr(VkCommandBuffer c, VkImage m, VkImageLayout l, const VkClearColorValue *v, u32 n, const VkImageSubresourceRange *r) { Cb *x = cb_get(c); outside(x, "clear"); use(x, m, r->baseMipLevel, r->levelCount, r->baseArrayLayer, r->layerCount, l, VK_PIPELINE_STAGE_2_CLEAR_BIT, true, "clear"); real.vkCmdClearColorImage(c, m, l, v, n, r); }
 static u64 wide(u64 s) { if (s & VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT) s |= VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_BLIT_BIT | VK_PIPELINE_STAGE_2_RESOLVE_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT; return s & (1ull << 16) ? ~0ull : s; }
