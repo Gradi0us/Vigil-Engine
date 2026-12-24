@@ -88,7 +88,7 @@ static inline u64 ea(const Cpu *c, const Insn *i) {
     u64 a = i->disp;
     if (i->base != NOREG) a += c->r[i->base];
     if (i->index != NOREG) a += c->r[i->index] << i->scale;
-    if (i->a32) a = (u32)a;
+    if (i->a32) a = __builtin_expect(i->a32 == 2, 0) ? (u16)a : (u32)a;
     if (__builtin_expect(i->seg, 0)) a += i->seg == SEG_FS ? c->fs : c->gs;
     return a;
 }
@@ -290,13 +290,13 @@ static bool divide(Cpu *c, u64 b, int n, bool sign) { // false: #DE
 
 static void string_op(Cpu *c, const Insn *i) {
     int n = i->size, op = i->op;
-    u64 am = i->a32 ? 0xffffffffull : ~0ull, seg = seg_base(c, i);
+    u64 am = i->a32 == 2 ? 0xffff : i->a32 ? 0xffffffffull : ~0ull, seg = seg_base(c, i);
     u64 si = c->r[RSI] & am, di = c->r[RDI] & am, left = i->rep ? c->r[RCX] & am : 1;
     i64 step = c->df ? -n : n;
     bool to_si = op == O_MOVS || op == O_LODS || op == O_CMPS, to_di = op != O_LODS;
     if (!left) { if (i->a32) { c->r[RCX] = 0; if (op == O_MOVS || op == O_STOS) c->r[RDI] = di; if (op == O_MOVS) c->r[RSI] = si; } return; }
     // Đường nhanh: đi tới, không quấn địa chỉ, không vượt quá không gian người dùng.
-    bool flat = !c->df && !i->a32 && left < 1ull << 40;
+    bool flat = !c->df && (!i->a32 || (wow_on && i->a32 == 1)) && left < 1ull << 40;
     if (tso) full_fence();
 #define SAVE() do { if (to_si) c->r[RSI] = si; c->r[RDI] = di; if (i->rep) c->r[RCX] = left; barrier(); } while (0)
     switch (op) {
@@ -334,8 +334,9 @@ static void string_op(Cpu *c, const Insn *i) {
     }
     case O_SCAS: {
         u64 v = rr(c, K_R, RAX, n), m = 0;
-        if (n == 1 && !c->df && !i->a32 && i->rep == 3) { // strlen kiểu cũ: rcx thường là -1
+        if (n == 1 && !c->df && (!i->a32 || (wow_on && i->a32 == 1)) && i->rep == 3) { // strlen kiểu cũ: rcx thường là -1
             u64 room = left < (1ull << 47) ? left : (1ull << 47);
+            if (wow_on && room > (1ull << 32) - di) room = (1ull << 32) - di;
             u8 *hit = memchr((void *)di, (int)v, room);
             u64 k = hit ? (u64)(hit - (u8 *)di) + 1 : room;
             m = *(u8 *)(di + k - 1); di += k; left -= k;
@@ -1158,6 +1159,7 @@ done:
 // ---------------------------------------------------------------- vòng chính
 
 void execute(Cpu *c, const Insn *i, u64 next) {
+    if (__builtin_expect(wow_on, 0) && execute32(c, i, next)) return;
     const int n = i->size, op = i->op;
     u64 a, b, r, p = 0;
     if (i->dk == K_M || i->sk == K_M) p = ea(c, i);
@@ -1253,7 +1255,7 @@ void execute(Cpu *c, const Insn *i, u64 next) {
     case O_JCC: c->rip = cpu_cond(c, i->cond) ? i->imm : next; return;
     case O_CALL: a = SRC(8); sto(c->r[RSP] - 8, 8, next); c->r[RSP] -= 8; c->rip = a; return;
     case O_RET: a = ld(c->r[RSP], 8); c->r[RSP] += 8 + i->imm; c->rip = a; return;
-    case O_LEAVE: b = n == 2 ? 2 : 8; a = ld(c->r[RBP], (int)b); c->r[RSP] = c->r[RBP] + b; wr(c, K_R, RBP, (int)b, a); break;
+    case O_LEAVE: b = n; a = ld(c->r[RBP], (int)b); c->r[RSP] = c->r[RBP] + b; wr(c, K_R, RBP, (int)b, a); break;
     case O_ENTER: {
         u64 sp = c->r[RSP] - n, bp = c->r[RBP], frame = sp;
         int level = i->imm >> 16;

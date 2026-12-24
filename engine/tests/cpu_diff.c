@@ -980,6 +980,117 @@ static void crash(int sig, siginfo_t *si, void *u) {
     _exit(2);
 }
 
+// ---- mã 32 bit: chạy lệnh ở chế độ tương thích của CPU thật (đoạn mã 0x23) rồi so với decode() và execute() khi wow_on bật ----
+#ifdef __x86_64__
+enum { S32 = 0x20001200, BACK64 = 0x20001300, IN32 = 0x20001340, INSN32 = 0x20001400 }; // S32: 8 thanh ghi, cờ; +0x40: kết quả; +0x80: rsp của máy; +0xc0: ngăn xếp tạm
+void enter32(void); void exit32(void);
+__asm__(".text\n.globl enter32\nenter32:\npush %rbx\npush %rbp\npush %r12\npush %r13\npush %r14\npush %r15\npushfq\n"
+        "mov $0x20001280, %eax\nmov %rsp, (%rax)\nmov $0x2b, %ecx\nmov %ecx, %ds\nmov %ecx, %es\nmovl $0x20001340, 16(%rax)\nmovl $0x23, 20(%rax)\nljmpl *16(%rax)\n"
+        ".globl exit32\nexit32:\nmov $0x20001280, %eax\nmov (%rax), %rsp\nxor %ecx, %ecx\nmov %ecx, %ds\nmov %ecx, %es\ncld\npopfq\npop %r15\npop %r14\npop %r13\npop %r12\npop %rbp\npop %rbx\nret\n");
+static u8 *put32(u8 *p, const char *op, int n, u32 v) { memcpy(p, op, (size_t)n); memcpy(p + n, &v, 4); return p + n + 4; }
+static const u8 modop[8] = { 0x05, 0x0d, 0x15, 0x1d, 0x25, 0x2d, 0x35, 0x3d }; // ModRM của [địa chỉ tuyệt đối] với từng thanh ghi
+static u32 r32_(void) { u64 v = rnd(); switch (v >> 60) { case 0: return 0; case 1: return ~0u; case 2: return 0x80000000u; case 3: return (u32)v & 0xff; case 4: return 0x7fffffff; default: return (u32)v; } }
+// {mã, có ModRM: 1 thanh ghi hay bộ nhớ, 2 chỉ bộ nhớ, 3 chỉ thanh ghi; nhóm /x cho phép (bit), cỡ hằng số: 9 là theo cỡ toán hạng, cờ không xác định}
+typedef struct { const char *name; u8 n, op[2], rm, grp, imm; u32 undef; } Enc32;
+static void by_mode32(long rounds) {
+    static Enc32 t[600]; int n = 0;
+    #define E(nm, ...) t[n++] = (Enc32){ nm, __VA_ARGS__ }
+    for (int k = 0; k < 8; k++) { for (int j = 0; j < 4; j++) E("ALU", 1, { (u8)(k * 8 + j) }, 1, 0xff, 0, 0); E("ALU", 1, { (u8)(k * 8 + 4) }, 0, 0, 1, 0); E("ALU", 1, { (u8)(k * 8 + 5) }, 0, 0, 9, 0); }
+    for (int k = 0; k < 8; k++) { E("INC", 1, { (u8)(0x40 + k) }, 0, 0, 0, 0); E("DEC", 1, { (u8)(0x48 + k) }, 0, 0, 0, 0); E("PUSH", 1, { (u8)(0x50 + k) }, 0, 0, 0, 0); E("POP", 1, { (u8)(0x58 + k) }, 0, 0, 0, 0); E("MOV", 1, { (u8)(0xb0 + k) }, 0, 0, 1, 0); E("MOV", 1, { (u8)(0xb8 + k) }, 0, 0, 9, 0); E("BSWAP", 2, { 0x0f, (u8)(0xc8 + k) }, 0, 0, 0, 0); }
+    for (int k = 1; k < 8; k++) E("XCHG", 1, { (u8)(0x90 + k) }, 0, 0, 0, 0);
+    static const u8 seg[4] = { 0x06, 0x0e, 0x16, 0x1e }; for (int k = 0; k < 4; k++) E("PUSH đoạn", 1, { seg[k] }, 0, 0, 0, 0);
+    E("PUSHA", 1, { 0x60 }, 0, 0, 0, 0); E("POPA", 1, { 0x61 }, 0, 0, 0, 0); E("ARPL", 1, { 0x63 }, 1, 0xff, 0, 0); E("PUSH", 1, { 0x68 }, 0, 0, 9, 0); E("PUSH", 1, { 0x6a }, 0, 0, 1, 0);
+    E("IMUL3", 1, { 0x69 }, 1, 0xff, 9, 0xd4); E("IMUL3", 1, { 0x6b }, 1, 0xff, 1, 0xd4);
+    E("NHÓM1", 1, { 0x80 }, 1, 0xff, 1, 0); E("NHÓM1", 1, { 0x81 }, 1, 0xff, 9, 0); E("NHÓM1 82", 1, { 0x82 }, 1, 0xff, 1, 0); E("NHÓM1", 1, { 0x83 }, 1, 0xff, 1, 0);
+    for (int k = 0x84; k < 0x8c; k++) E("MOV", 1, { (u8)k }, 1, 0xff, 0, 0);
+    E("LEA", 1, { 0x8d }, 2, 0xff, 0, 0); E("POP m", 1, { 0x8f }, 2, 1, 0, 0); E("CBW", 1, { 0x98 }, 0, 0, 0, 0); E("CWD", 1, { 0x99 }, 0, 0, 0, 0); E("SAHF", 1, { 0x9e }, 0, 0, 0, 0);
+    for (int k = 0xa0; k < 0xa4; k++) E("MOV moffs", 1, { (u8)k }, 0, 0, 8, 0);
+    static const u8 str[] = { 0xa4, 0xa5, 0xa6, 0xa7, 0xaa, 0xab, 0xac, 0xad, 0xae, 0xaf }; for (size_t k = 0; k < sizeof str; k++) E("CHUỖI", 1, { str[k] }, 0, 0, 0, 0);
+    E("TEST", 1, { 0xa8 }, 0, 0, 1, 0); E("TEST", 1, { 0xa9 }, 0, 0, 9, 0); E("DỊCH", 1, { 0xc0 }, 1, 0xff, 1, 0x800); E("DỊCH", 1, { 0xc1 }, 1, 0xff, 1, 0x800); for (int k = 0xd0; k < 0xd4; k++) E("DỊCH", 1, { (u8)k }, 1, 0xff, 0, 0x800);
+    E("MOV", 1, { 0xc6 }, 1, 1, 1, 0); E("MOV", 1, { 0xc7 }, 1, 1, 9, 0); E("LEAVE", 1, { 0xc9 }, 0, 0, 0, 0); E("AAM", 1, { 0xd4 }, 0, 0, 1, 0x801); E("AAD", 1, { 0xd5 }, 0, 0, 1, 0x801); E("SALC", 1, { 0xd6 }, 0, 0, 0, 0); E("XLAT", 1, { 0xd7 }, 0, 0, 0, 0);
+    E("DAA", 1, { 0x27 }, 0, 0, 0, 0x800); E("DAS", 1, { 0x2f }, 0, 0, 0, 0x800); E("AAA", 1, { 0x37 }, 0, 0, 0, 0x8c4); E("AAS", 1, { 0x3f }, 0, 0, 0, 0x8c4);
+    E("TEST", 1, { 0xf6 }, 1, 3, 1, 0); E("TEST", 1, { 0xf7 }, 1, 3, 9, 0); E("NOT, MUL", 1, { 0xf6 }, 1, 0x3c, 0, 0xd4); E("NOT, MUL", 1, { 0xf7 }, 1, 0x3c, 0, 0xd4); E("INC", 1, { 0xfe }, 1, 3, 0, 0); E("INC, PUSH", 1, { 0xff }, 1, 0x43, 0, 0);
+    for (int k = 0; k < 16; k++) { E("CMOV", 2, { 0x0f, (u8)(0x40 + k) }, 1, 0xff, 0, 0); E("SETCC", 2, { 0x0f, (u8)(0x90 + k) }, 1, 0xff, 0, 0); }
+    static const u8 bt[4] = { 0xa3, 0xab, 0xb3, 0xbb }; for (int k = 0; k < 4; k++) E("BT", 2, { 0x0f, bt[k] }, 3, 0xff, 0, 0x8d4);
+    E("BT", 2, { 0x0f, 0xba }, 1, 0xf0, 1, 0x8d4); E("SHLD", 2, { 0x0f, 0xa4 }, 1, 0xff, 1, 0x800); E("SHRD", 2, { 0x0f, 0xac }, 1, 0xff, 1, 0x800); E("IMUL2", 2, { 0x0f, 0xaf }, 1, 0xff, 0, 0xd4);
+    static const u8 mv[] = { 0xb0, 0xb1, 0xb6, 0xb7, 0xbe, 0xbf, 0xc0, 0xc1 }; for (size_t k = 0; k < sizeof mv; k++) E("MOVZX, XADD", 2, { 0x0f, mv[k] }, 1, 0xff, 0, 0);
+    E("CMPXCHG8B", 2, { 0x0f, 0xc7 }, 2, 2, 0, 0); E("BSF", 2, { 0x0f, 0xbc }, 1, 0xff, 0, 0x895); E("BSR", 2, { 0x0f, 0xbd }, 1, 0xff, 0, 0x895);
+    E("RET", 1, { 0xc3 }, 0, 0, 0, 0); E("CALL", 1, { 0xe8 }, 0, 0, 7, 0); E("ENTER", 1, { 0xc8 }, 0, 0, 6, 0);
+    #undef E
+    if (!hash_mode) { u8 *b = (u8 *)(u64)BACK64; b[0] = 0x48; b[1] = 0xb8; u64 x = (u64)exit32; memcpy(b + 2, &x, 8); b[10] = 0xff; b[11] = 0xe0; }
+    u8 *e = (u8 *)(u64)IN32; // vào: nạp cờ rồi 8 thanh ghi
+    e = put32(e, "\xbc", 1, S32 + 0x20); *e++ = 0x9d;
+    for (int k = 0; k < 8; k++) if (k != 4) { u8 o[2] = { 0x8b, modop[k] }; e = put32(e, (char *)o, 2, S32 + 4 * (u32)k); }
+    e = put32(e, "\x8b\x25", 2, S32 + 16); e = put32(e, "\xe9", 1, INSN32 - ((u32)(u64)e + 5));
+    wow_on = true;
+    long done = 0, wrong = 0;
+    for (long r = 0; r < rounds; r++) for (int k = 0; k < n; k++) {
+        const Enc32 *q = &t[k]; u8 ins[24], *p = ins; u64 z = rnd(); u32 in[9], *io = (u32 *)(u64)S32, un = q->undef; static u8 m0[WINSZ], m1[WINSZ];
+        bool o16 = z & 7 ? false : true, str_ = !strcmp(q->name, "CHUỖI"), rep = str_ && (z >> 3 & 1); int mem_reg = -1, idx = -1;
+        if (!strcmp(q->name, "RET") || !strcmp(q->name, "CALL")) o16 = false;
+        for (int j = 0; j < 8; j++) in[j] = r32_();
+        in[4] = (u32)WIN + 512 + 4 * (z >> 8 & 15); in[8] = 0x202 | (u32)(z >> 16 & 0x8d5);
+        for (int j = 0; j < WINSZ; j += 8) { u64 v = rnd(); memcpy(m0 + j, &v, 8); }
+        if (o16) *p++ = 0x66;
+        if (rep) *p++ = z >> 4 & 1 ? 0xf3 : 0xf2;
+        bool a16 = !strcmp(q->name, "LEA") && (z >> 5 & 3) == 0; if (a16) *p++ = 0x67;
+        memcpy(p, q->op, q->n); p += q->n;
+        if (q->rm) {
+            bool mem = q->rm == 2 || (q->rm == 1 && z >> 24 & 1); int g; do g = (int)(rnd() >> 40 & 7); while (!(q->grp >> g & 1));
+            if (!mem) *p++ = (u8)(0xc0 | g << 3 | (rnd() >> 40 & 7));
+            else if (a16) { int mod = (int)(rnd() >> 40) % 3, rm = (int)(rnd() >> 40 & 7); *p++ = (u8)(mod << 6 | g << 3 | rm); u64 d = rnd(); int dn = mod == 0 ? rm == 6 ? 2 : 0 : mod; memcpy(p, &d, 8); p += dn; }
+            else { // [địa chỉ], [gốc + 8 bit], [gốc + chỉ số * hệ số + 32 bit]; tổng quấn vòng 32 bit
+                u32 at = (u32)WIN + 256 + (u32)(rnd() >> 40 & 127), kind = (u32)(rnd() >> 40) % 3;
+                do mem_reg = (int)(rnd() >> 40 & 7); while (mem_reg == 4);
+                do idx = (int)(rnd() >> 40 & 7); while (idx == 4 || idx == mem_reg);
+                if (kind == 0) { *p++ = (u8)(g << 3 | 5); memcpy(p, &at, 4); p += 4; mem_reg = idx = -1; }
+                else if (kind == 1) { i8 d = (i8)(rnd() >> 40); in[mem_reg] = at - (u32)(i32)d; *p++ = (u8)(0x40 | g << 3 | mem_reg); *p++ = (u8)d; idx = -1; }
+                else { int sc = (int)(rnd() >> 40 & 3); u32 d = r32_(); in[mem_reg] = at - d - (in[idx] << sc); *p++ = (u8)(0x80 | g << 3 | 4); *p++ = (u8)(sc << 6 | idx << 3 | mem_reg); memcpy(p, &d, 4); p += 4; }
+            }
+        }
+        if (str_ || !strcmp(q->name, "XLAT")) { in[6] = (u32)WIN + 300; in[7] = (u32)WIN + 640; in[1] = (u32)(rnd() >> 40 & 15); in[3] = (u32)WIN; if (in[8] & 0x400 && rnd() >> 63) in[8] &= ~0x400u; }
+        if (!strcmp(q->name, "LEAVE")) in[5] = (u32)WIN + 700;
+        if (!strcmp(q->name, "ENTER")) in[5] = (u32)WIN + 700;
+        u64 im = rnd(); int ni = q->imm == 9 ? o16 ? 2 : 4 : q->imm == 8 ? 4 : q->imm == 7 ? 4 : q->imm == 6 ? 3 : q->imm;
+        if (q->imm == 8) im = WIN + 100;
+        if (q->imm == 7) im = 0;
+        if (q->imm == 6) im = (im & 0x7f) | (im >> 40 & 3) << 16;
+        if (!strcmp(q->name, "AAM") && !(im & 0xff)) im = 10;
+        memcpy(p, &im, 8); p += ni;
+        int len = (int)(p - ins); u8 *c0 = (u8 *)(u64)INSN32; memcpy(c0, ins, (size_t)len);
+        u32 land = INSN32 + (u32)len;
+        if (!strcmp(q->name, "PUSH đoạn")) memset(m0 + in[4] - WIN - 4, 0, 4); // CPU đời mới chỉ ghi 2 byte, đời cũ ghi cả 4
+        if (!strcmp(q->name, "RET")) memcpy(m0 + in[4] - WIN, &land, 4);
+        u8 *a = c0 + len; // ra: cất thanh ghi, cờ, rồi nhảy xa về mã 64 bit
+        for (int j = 0; j < 8; j++) { u8 o[2] = { 0x89, modop[j] }; a = put32(a, (char *)o, 2, S32 + 0x40 + 4 * (u32)j); }
+        a = put32(a, "\xbc", 1, S32 + 0xf0); *a++ = 0x9c; a = put32(a, "\x8f\x05", 2, S32 + 0x60); a = put32(a, "\xea", 1, BACK64); *a++ = 0x33; *a++ = 0;
+        memcpy((void *)WIN, m0, WINSZ); memcpy(io, in, 36);
+        enter32();
+        u32 out[9]; memcpy(out, io + 16, 36); memcpy(m1, (void *)WIN, WINSZ);
+        memcpy((void *)WIN, m0, WINSZ);
+        Cpu c; memset(&c, 0, sizeof c); x87_reset(&c); for (int j = 0; j < 8; j++) c.r[j] = in[j];
+        c.mxcsr = 0x1f80; cpu_set_eflags(&c, in[8]); c.af = in[8] >> 4 & 1; c.rip = INSN32;
+        Insn i; bool ok = decode(c0, INSN32, &i); const char *what = NULL; char msg[120];
+        if (!ok || i.len != len) { what = msg; snprintf(msg, sizeof msg, "giải mã %d, dài %d thay vì %d", ok, i.len, len); }
+        else {
+            for (int guard_ = 0; guard_ < 40 && c.rip == INSN32; guard_++) execute(&c, &i, land);
+            if (c.rip != land) what = "sai chỗ đáp";
+            for (int j = 0; j < 8 && !what; j++) if (c.r[j] != out[j]) { what = msg; snprintf(msg, sizeof msg, "r%d = %llx, CPU %x (trước %x, eax %x, cờ %x)", j, (unsigned long long)c.r[j], out[j], in[j], in[0], in[8]); }
+            if (i.op >= O_ROL && i.op <= O_SAR) { u32 cnt = (i.sk == K_I ? (u32)i.imm : in[1]) & 31; if (cnt == 1 || !cnt) un = 0; if (cnt >= 8u * i.size) un |= 1; }
+            if ((i.op == O_SHLD || i.op == O_SHRD)) { u32 cnt = (u32)i.imm & 31; if (cnt > 8u * i.size) continue; if (!cnt) un = 0; }
+            if (i.op == O_NOT || i.op == O_NEG) un = 0;
+            u32 f = (cpu_eflags(&c) ^ out[8]) & 0xcc5 & ~un;
+            if (!what && f) { what = msg; snprintf(msg, sizeof msg, "cờ %x, CPU %x (trước %x, eax %x, ecx %x)", cpu_eflags(&c), out[8], in[8], in[0], in[1]); }
+            if (!what && memcmp((void *)WIN, m1, WINSZ)) what = "bộ nhớ";
+        }
+        done++; runs++; tested[i.op]++;
+        if (what) { bad++; if (wrong++ < 12) { printf("SAI 32 bit %s [", q->name); for (int j = 0; j < len; j++) printf("%02x ", ins[j]); printf("]: %s\n", what); } }
+    }
+    wow_on = false;
+    printf("mã 32 bit: %ld lệnh, %ld sai\n", done, wrong);
+}
+#endif
+
 int main(int argc, char **argv) {
     bool only87 = false;
     if (argc > 1 && !strcmp(argv[1], "--hash")) { hash_mode = true; argc--; argv++; }
@@ -1016,6 +1127,9 @@ int main(int argc, char **argv) {
     by_hand();
     atomics();
     if (hash_mode) { if (bad) fprintf(stderr, "cpu_diff: phần kiểm bằng tay sai %ld\n", bad); return bad != 0; }
+#ifdef __x86_64__
+    if (!only87) by_mode32(rounds);
+#endif
     int n = 0;
     for (int k = 0; k < O_COUNT; k++) if (!tested[k]) printf("%s%s", n++ ? " " : "chưa thử: ", op_name[k]);
     if (n) printf("\n");

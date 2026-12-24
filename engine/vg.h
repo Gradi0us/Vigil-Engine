@@ -45,6 +45,7 @@ typedef struct Cpu {
     V128 yh[16];               // nửa cao của YMM0..15
     _Atomic u32 in_api;        // đang ở trong một hàm C: trạng thái khách nằm yên trong Cpu
     u32 trap;                  // execute() ghi mã ngoại lệ Windows vào đây ngay trước raise(SIGILL): C000001D, C0000096, C000001E, C0000005, C0000409, 80000003, 80000004
+    u32 af;                    // chỉ ở chế độ 32 bit: cờ AF của phép tính byte gần nhất, cho DAA, AAA...
 } Cpu;
 
 // Quy ước của Insn cho lệnh AVX và lệnh mới (decode.c điền, interp.c và jit.c đọc)
@@ -111,7 +112,8 @@ typedef struct Cpu {
     X(V_AESENC) X(V_AESENCLAST) X(V_AESDEC) X(V_AESDECLAST) X(V_AESIMC) X(V_AESKEYGEN) X(V_PCLMULQDQ) \
     X(V_SHA1RNDS4) X(V_SHA1NEXTE) X(V_SHA1MSG1) X(V_SHA1MSG2) X(V_SHA256RNDS2) X(V_SHA256MSG1) X(V_SHA256MSG2) \
     X(ANDN) X(BEXTR) X(BLSI) X(BLSMSK) X(BLSR) X(BZHI) X(MULX) X(PDEP) X(PEXT) X(RORX) X(SARX) X(SHLX) X(SHRX) X(ADCX) X(ADOX) X(RDRAND) X(RDSEED) \
-    X(XSAVE) X(XRSTOR) X(ENTER) X(LAR) X(RETF) X(EMMS) X(MMX)
+    X(XSAVE) X(XRSTOR) X(ENTER) X(LAR) X(RETF) X(EMMS) X(MMX) \
+    X(PUSHA) X(POPA) X(BOUND) X(ARPL) X(BCD) X(INTO)
 #define X(n) O_##n,
 enum Op { OPS(X) O_COUNT };
 #undef X
@@ -134,6 +136,15 @@ typedef struct {
     u64 imm;
 } Insn;
 
+// Chế độ 32 bit (WOW64): cả tiến trình chạy mã 32 bit khi wow_on bật. Mặc định tắt, đường 64 bit chỉ thêm một lượt so cờ.
+//   - decode() tự hiểu mã i386: mọi địa chỉ có a32 = 1 (cắt về 32 bit), tiền tố 67 cho a32 = 2 (cắt về 16 bit). PUSH, POP, CALL, RET cỡ 4 (hoặc 2).
+//   - PUSHA, POPA, BOUND, ARPL, INTO và BCD (cond: 0 DAA, 1 DAS, 2 AAA, 3 AAS, 4 AAM imm, 5 AAD imm, 6 SALC) chỉ có ở mã 32 bit. x86_32.c chạy chúng.
+//   - Bộ dịch chưa hiểu chế độ này: khi wow_on bật thì luôn chạy bằng thông dịch.
+extern bool wow_on;                                   // decode.c
+extern u64 wow_stub_low, wow_stub_high;               // cửa API của tiến trình 32 bit
+bool execute32(Cpu *c, const Insn *i, u64 next);      // x86_32.c: false là lệnh chạy như ở mã 64 bit
+void wow_native(Cpu *c, u32 index);                   // nt_wow.c
+u64 wow_call(Cpu *c, u64 fn, int n, const u64 *arg);  // nt_wow.c: guest_call() cho mã 32 bit
 extern u64 stub_low, stub_high;                       // vùng cửa API của run.c: chỉ ở đó F4 mới là O_NATIVE, nơi khác là HLT. Chưa đặt thì mọi F4 là cửa API
 extern bool cpu_avx;                                  // interp.c: khai AVX, AVX2, FMA, F16C trong CPUID. VG_AVX=0 tắt
 void decode_init(void);
@@ -163,3 +174,28 @@ void jit_flush(void);
 void *jit_find(u64 rip);
 
 _Noreturn void die(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+
+// ---- bộ nhớ của tiến trình 32 bit ----
+// Mã 32 bit chỉ thấy được địa chỉ dưới 2 GB. Khi wow_on bật, mọi vùng mà engine tự xin (malloc, mmap không nêu địa chỉ) đều nằm dưới đó. Tắt thì là hàm của libc như thường.
+#include <malloc.h>
+#include <stdlib.h>
+#include <sys/mman.h>
+void *wow_malloc(size_t n) __attribute__((weak)); void *wow_calloc(size_t n, size_t k) __attribute__((weak)); void *wow_realloc(void *p, size_t n) __attribute__((weak)); void wow_free(void *p) __attribute__((weak));
+size_t wow_usable(void *p) __attribute__((weak)); char *wow_strdup(const char *s) __attribute__((weak)); void *wow_mmap(size_t n, int prot, int flags, int fd, off_t off) __attribute__((weak));
+#ifndef VG_PLAIN_MALLOC
+static inline void *vg_malloc(size_t n) { return __builtin_expect(wow_on, 0) ? wow_malloc(n) : malloc(n); }
+static inline void *vg_calloc(size_t n, size_t k) { return __builtin_expect(wow_on, 0) ? wow_calloc(n, k) : calloc(n, k); }
+static inline void *vg_realloc(void *p, size_t n) { return __builtin_expect(wow_on, 0) ? wow_realloc(p, n) : realloc(p, n); }
+static inline void vg_free(void *p) { if (__builtin_expect(wow_on, 0)) wow_free(p); else free(p); }
+static inline size_t vg_usable(void *p) { return __builtin_expect(wow_on, 0) ? wow_usable(p) : malloc_usable_size(p); }
+static inline char *vg_strdup(const char *s) { return __builtin_expect(wow_on, 0) ? wow_strdup(s) : strdup(s); }
+static inline void *vg_mmap(void *at, size_t n, int prot, int flags, int fd, off_t off) { return __builtin_expect(wow_on, 0) && !at ? wow_mmap(n, prot, flags, fd, off) : mmap(at, n, prot, flags, fd, off); }
+#define malloc(n) vg_malloc(n)
+#define calloc(n, k) vg_calloc(n, k)
+#define realloc(p, n) vg_realloc(p, n)
+#define free(p) vg_free(p)
+#undef strdup
+#define strdup(s) vg_strdup(s)
+#define malloc_usable_size(p) vg_usable(p)
+#define mmap(a, n, p, f, d, o) vg_mmap(a, n, p, f, d, o)
+#endif

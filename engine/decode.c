@@ -71,7 +71,8 @@ static const Row vex_rows[] = { // chỉ có ở dạng VEX
     T(0x4a,BLENDVPS,F_XE,16,W0),T(0x4b,BLENDVPD,F_XE,16,W0),T(0x4c,PBLENDVB,F_XE,16,W0),
 };
 static u16 lookup[3][4][256], vex_lookup[3][4][256]; // chỉ số + 1 trong rows và vex_rows
-u64 stub_low, stub_high = ~0ull;
+u64 stub_low, stub_high = ~0ull, wow_stub_low, wow_stub_high;
+bool wow_on;
 
 void decode_init(void) {
     for (size_t k = 0; k < sizeof(rows) / sizeof(*rows); k++)
@@ -79,17 +80,26 @@ void decode_init(void) {
     for (size_t k = 0; k < sizeof(vex_rows) / sizeof(*vex_rows); k++) vex_lookup[vex_rows[k].map - 1][1][vex_rows[k].opc] = k + 1; // mọi dòng đều có tiền tố 66
 }
 
-typedef struct { const u8 *p; u64 rip; Insn *i; int rex, o16, mod, reg, rm; const u8 *start; int vex, L, vv, sib; } D; // vex, L, vv: các trường của tiền tố VEX
+typedef struct { const u8 *p; u64 rip; Insn *i; int rex, o16, mod, reg, rm; const u8 *start; int vex, L, vv, sib; bool m32; int st; } D; // vex, L, vv: các trường của tiền tố VEX
 static u64 take(D *d, int n) { u64 v = 0; memcpy(&v, d->p, n); d->p += n; return v; }
 static i64 takes(D *d, int n) { u64 v = take(d, n); int s = 64 - 8 * n; return (i64)(v << s) >> s; }
 
 // ModRM. Trả về số byte hằng số còn đứng sau, vì địa chỉ RIP tính từ cuối lệnh.
+static void modrm16(D *d) { // địa chỉ 16 bit: BX, BP cộng SI, DI
+    static const u8 b[8] = { RBX, RBX, RBP, RBP, RSI, RDI, RBP, RBX }, x[8] = { RSI, RDI, RSI, RDI, NOREG, NOREG, NOREG, NOREG };
+    Insn *i = d->i;
+    i->base = b[d->rm]; i->index = x[d->rm];
+    if (d->rm == 6 && !d->mod) { i->base = NOREG; i->disp = take(d, 2); return; }
+    if (d->mod == 1) i->disp = takes(d, 1);
+    if (d->mod == 2) i->disp = takes(d, 2);
+}
 static void modrm(D *d, int tail) {
     Insn *i = d->i;
     u8 m = take(d, 1);
     i->modrm = m;
     d->mod = m >> 6; d->reg = (m >> 3 & 7) | (d->rex & 4) << 1; d->rm = m & 7;
     if (d->mod == 3) { d->rm |= (d->rex & 1) << 3; return; }
+    if (i->a32 == 2) { modrm16(d); return; }
     if (d->rm == 4) {
         u8 s = take(d, 1);
         d->sib = s;
@@ -100,7 +110,7 @@ static void modrm(D *d, int tail) {
         if ((s & 7) == 5 && !d->mod) i->disp = takes(d, 4);
     } else if (d->rm == 5 && !d->mod) {
         i->disp = takes(d, 4);
-        i->disp += d->rip + (d->p - d->start) + tail;
+        if (!d->m32) i->disp += d->rip + (d->p - d->start) + tail;
         return;
     } else i->base = d->rm | (d->rex & 1) << 3;
     if (d->mod == 1) i->disp = takes(d, 1);
@@ -125,7 +135,7 @@ static bool shift_imm(D *d, u8 opc) { // 66 0F 71..73: dịch bit với hằng s
 }
 static bool row(D *d, const Row *r) {
     Insn *i = d->i;
-    int W = d->rex >> 3 & 1, f = r->form & 15, g = W ? 8 : 4, vx = r->vx;
+    int W = d->rex >> 3 & 1, f = r->form & 15, g = W && !d->m32 ? 8 : 4, vx = r->vx;
     modrm(d, r->form & F_I ? 1 : 0);
     i->op = r->op;
     i->size = g;
@@ -218,6 +228,7 @@ static bool vex_other(D *d, int map, u8 o, int pfx) {
         return true;
     }
     if (d->L) return false; // từ đây là BMI
+    if (d->m32) g = 4;
     i->size = g;
     if (map == 3 && o == 0xf0 && pfx == 3) { modrm(d, 1); i->op = O_RORX; dst_g(d, g); src_e(d, g); i->imm = take(d, 1); return !d->vv; }
     if (map != 2) return false;
@@ -251,7 +262,7 @@ static bool vex(D *d, u8 first) { // C4, C5
         d->rex |= a >> 7 << 3;
     }
     d->vex = d->i->vex = 1;
-    d->vv = ~a >> 3 & 15; d->L = a >> 2 & 1; pfx = a & 3; // pfx cùng cách đánh số với tiền tố cũ: 66, F3, F2
+    d->vv = ~a >> 3 & (d->m32 ? 7 : 15); d->L = a >> 2 & 1; pfx = a & 3; // pfx cùng cách đánh số với tiền tố cũ: 66, F3, F2
     u8 o = take(d, 1);
     if (map < 1 || map > 3) return false;
     if (map == 1 && o >= 0x71 && o <= 0x73 && pfx == 1) return shift_imm(d, o);
@@ -263,11 +274,12 @@ static bool vex(D *d, u8 first) { // C4, C5
 }
 
 static bool trap(D *d, int kind) { d->i->op = O_UD2; d->i->cond = kind; return true; }
-static bool selector(D *d, int reg, int os) { // MOV r/m, <thanh ghi đoạn>: giá trị cố định của Windows x64
+static bool selector(D *d, int reg, int os) {
+    static const u8 sel32[6] = { 0x2b, 0x23, 0x2b, 0x2b, 0x53, 0x2b }; // MOV r/m, <thanh ghi đoạn>: giá trị cố định của Windows x64
     static const u8 sel[6] = { 0x2b, 0x33, 0x2b, 0x2b, 0x53, 0x2b };
     Insn *i = d->i;
     if (reg > 5) return false;
-    i->op = O_MOV; i->sk = K_I; i->imm = sel[reg];
+    i->op = O_MOV; i->sk = K_I; i->imm = d->m32 ? sel32[reg] : sel[reg];
     i->size = d->mod == 3 ? os : 2;
     dst_e(d, i->size);
     return true;
@@ -278,7 +290,7 @@ static bool two_byte(D *d, int pfx, int os) { // sau 0F
     u8 o = take(d, 1);
     i->size = os;
     if (o >= 0x40 && o < 0x50) { modrm(d, 0); i->op = O_CMOV; i->cond = o & 15; dst_g(d, os); src_e(d, os); return true; }
-    if (o >= 0x80 && o < 0x90) { i->op = O_JCC; i->cond = o & 15; i->imm = takes(d, 4); i->imm += d->rip + (d->p - d->start); return true; }
+    if (o >= 0x80 && o < 0x90) { i->op = O_JCC; i->cond = o & 15; i->imm = takes(d, 4); i->imm += d->rip + (d->p - d->start); if (d->m32) i->imm = (u32)i->imm; return true; }
     if (o >= 0x90 && o < 0xa0) { modrm(d, 0); i->op = O_SETCC; i->cond = o & 15; i->size = 1; dst_e(d, 1); return true; }
     if (o >= 0xc8 && o < 0xd0) { i->op = O_BSWAP; i->dk = K_R; i->d = (o & 7) | (d->rex & 1) << 3; return true; }
     switch (o) {
@@ -296,8 +308,8 @@ static bool two_byte(D *d, int pfx, int os) { // sau 0F
     case 0x20: case 0x21: case 0x22: case 0x23: { int r = take(d, 1) >> 3 & 7; return !(o & 1) && (r == 1 || r > 4) ? false : trap(d, T_PRIV); } // MOV CR, DR
     case 0x0b: return trap(d, T_ILLEGAL);
     case 0xb9: case 0xff: modrm(d, 0); i->base = i->index = NOREG; return trap(d, T_ILLEGAL); // UD1, UD0
-    case 0xa0: case 0xa8: i->op = O_PUSH; i->size = d->o16 && !(d->rex & 8) ? 2 : 8; i->dk = K_I; i->imm = o == 0xa0 ? 0x53 : 0x2b; return true;
-    case 0xa1: case 0xa9: i->op = O_LEA; i->disp = d->o16 && !(d->rex & 8) ? 2 : 8; i->size = 8; i->dk = K_R; i->d = RSP; i->sk = K_M; i->base = RSP; return true;
+    case 0xa0: case 0xa8: i->op = O_PUSH; i->size = d->st; i->dk = K_I; i->imm = o == 0xa0 ? 0x53 : 0x2b; return true;
+    case 0xa1: case 0xa9: i->op = O_LEA; i->disp = d->st; i->size = d->m32 ? 4 : 8; i->dk = K_R; i->d = RSP; i->sk = K_M; i->base = RSP; return true;
     case 0x77: i->op = O_EMMS; return !pfx;
     case 0x0d: case 0x18: case 0x19: case 0x1a: case 0x1b: case 0x1c: case 0x1d: case 0x1e: case 0x1f: modrm(d, 0); i->op = O_NOP; i->base = i->index = NOREG; return true;
     case 0x01: {
@@ -390,17 +402,50 @@ static bool can_lock(const Insn *i) {
     return false;
 }
 
-bool decode(const u8 *code, u64 rip, Insn *i) {
-    *i = (Insn){ .base = NOREG, .index = NOREG, .v = NOREG };
-    D d = { .p = code, .start = code, .rip = rip, .i = i };
+// Lệnh chỉ có ở mã 32 bit. 0: không phải, 1: xong, -1: lệnh lạ
+static int only32(D *d, u8 o, int os, int st) {
+    static const u8 seg[4] = { 0x2b, 0x23, 0x2b, 0x2b };
+    Insn *i = d->i;
+    if (o < 0x20 && (o & 6) == 6 && o != 0x0f) { // PUSH, POP ES CS SS DS
+        if (o & 1) { i->op = O_LEA; i->disp = st; i->size = 4; i->dk = K_R; i->d = RSP; i->sk = K_M; i->base = RSP; return 1; }
+        i->op = O_PUSH; i->size = st; i->dk = K_I; i->imm = seg[o >> 3];
+        return 1;
+    }
+    if (o >= 0x40 && o < 0x50) { i->op = o < 0x48 ? O_INC : O_DEC; i->size = os; i->dk = K_R; i->d = o & 7; return 1; }
+    switch (o) {
+    case 0x27: case 0x2f: case 0x37: case 0x3f: i->op = O_BCD; i->cond = o >> 3 & 3; return 1;
+    case 0xd4: case 0xd5: i->op = O_BCD; i->cond = o & 1 ? 5 : 4; i->imm = take(d, 1); return 1;
+    case 0xd6: i->op = O_BCD; i->cond = 6; return 1;
+    case 0xce: i->op = O_INTO; return 1;
+    case 0x60: case 0x61: i->op = o & 1 ? O_POPA : O_PUSHA; i->size = st; return 1;
+    case 0x62: modrm(d, 0); i->op = O_BOUND; i->size = os; dst_g(d, os); i->sk = K_M; i->msize = 2 * os; return d->mod == 3 ? -1 : 1;
+    case 0x63: modrm(d, 0); i->op = O_ARPL; i->size = 2; dst_e(d, 2); src_g(d, 2); return 1;
+    case 0x82: modrm(d, 1); i->op = O_ADD + (d->reg & 7); i->size = 1; dst_e(d, 1); i->sk = K_I; i->imm = takes(d, 1); return 1;
+    case 0xc4: case 0xc5: // LES, LDS: các thanh ghi đoạn không đổi được, chỉ lấy phần địa chỉ
+        modrm(d, 0); i->op = O_MOV; i->size = os; dst_g(d, os); i->sk = K_M; i->msize = os; return d->mod == 3 ? -1 : 1;
+    case 0x9a: case 0xea: { // gọi, nhảy xa: chỉ đoạn mã 32 bit
+        u32 to = take(d, os); int cs = take(d, 2);
+        if (cs != 0x23) return -1;
+        i->sk = K_I; i->imm = to; i->size = 4;
+        if (o == 0x9a) return -1;
+        i->op = O_JMP;
+        return 1;
+    }
+    }
+    return 0;
+}
+
+static inline __attribute__((always_inline)) bool decode_any(const u8 *code, u64 rip, Insn *i, const bool m32) {
+    *i = (Insn){ .base = NOREG, .index = NOREG, .v = NOREG, .a32 = m32 };
+    D d = { .p = code, .start = code, .rip = rip, .i = i, .m32 = m32 };
     int rep = 0;
     bool lock = false;
     u8 o;
     for (;; ) {
         o = take(&d, 1);
-        if (o >> 4 == 4) { d.rex = o; if (d.p - code > 14) goto too_long; continue; }
+        if (!m32 && o >> 4 == 4) { d.rex = o; if (d.p - code > 14) goto too_long; continue; }
         if (o == 0x66) d.o16 = 1;
-        else if (o == 0x67) i->a32 = 1;
+        else if (o == 0x67) i->a32 = m32 ? 2 : 1;
         else if (o == 0xf0) lock = true;
         else if (o == 0xf2) rep = 3;
         else if (o == 0xf3) rep = 2;
@@ -411,15 +456,17 @@ bool decode(const u8 *code, u64 rip, Insn *i) {
         d.rex = 0; // REX chỉ có nghĩa khi đứng ngay trước mã lệnh
         if (d.p - code > 14) goto too_long;
     }
-    if (o == 0xc4 || o == 0xc5) {
+    if ((o == 0xc4 || o == 0xc5) && (!m32 || *d.p >= 0xc0)) {
         if (d.rex || d.o16 || rep || lock || !vex(&d, o)) goto bad;
         goto ok;
     }
     int W = d.rex >> 3 & 1, os = W ? 8 : d.o16 ? 2 : 4, iz = os == 8 ? 4 : os; // iz: cỡ hằng số
-    int sz = o & 1 ? os : 1, st = os == 2 ? 2 : 8;                             // st: cỡ của PUSH, POP
+    int sz = o & 1 ? os : 1, st = os == 2 ? 2 : m32 ? 4 : 8;                   // st: cỡ của PUSH, POP
+    d.st = st;
     i->size = os;
     i->rep = rep;
     i->lock = lock;
+    if (m32) { int k = only32(&d, o, os, st); if (k < 0) goto bad; if (k) goto ok; }
     if (o < 0x40 && (o & 7) < 6) {
         i->op = O_ADD + (o >> 3); i->size = sz;
         switch (o & 7) {
@@ -462,8 +509,8 @@ bool decode(const u8 *code, u64 rip, Insn *i) {
     case 0x9d: i->op = O_POPF; i->size = st; break;
     case 0x9e: i->op = O_SAHF; break;
     case 0x9f: i->op = O_LAHF; break;
-    case 0xa0: case 0xa1: i->op = O_MOV; i->size = i->msize = sz; i->dk = K_R; i->d = RAX; i->sk = K_M; i->disp = take(&d, i->a32 ? 4 : 8); break;
-    case 0xa2: case 0xa3: i->op = O_MOV; i->size = i->msize = sz; i->sk = K_R; i->s = RAX; i->dk = K_M; i->disp = take(&d, i->a32 ? 4 : 8); break;
+    case 0xa0: case 0xa1: i->op = O_MOV; i->size = i->msize = sz; i->dk = K_R; i->d = RAX; i->sk = K_M; i->disp = take(&d, i->a32 == 2 ? 2 : i->a32 ? 4 : 8); break;
+    case 0xa2: case 0xa3: i->op = O_MOV; i->size = i->msize = sz; i->sk = K_R; i->s = RAX; i->dk = K_M; i->disp = take(&d, i->a32 == 2 ? 2 : i->a32 ? 4 : 8); break;
     case 0xa4: case 0xa5: i->op = O_MOVS; i->size = sz; break;
     case 0xa6: case 0xa7: i->op = O_CMPS; i->size = sz; break;
     case 0xa8: case 0xa9: i->op = O_TEST; i->size = sz; i->dk = K_R; i->d = RAX; i->sk = K_I; i->imm = takes(&d, sz == 1 ? 1 : iz); break;
@@ -485,11 +532,11 @@ bool decode(const u8 *code, u64 rip, Insn *i) {
     case 0xcd: trap(&d, T_INT); i->imm = take(&d, 1); break;
     case 0xd7: i->op = O_XLAT; break;
     case 0xe0: case 0xe1: case 0xe2: case 0xe3: i->op = o == 0xe3 ? O_JRCXZ : o == 0xe2 ? O_LOOP : o == 0xe1 ? O_LOOPE : O_LOOPNE; i->imm = takes(&d, 1); i->imm += rip + (d.p - code); break;
-    case 0xe8: i->op = O_CALL; i->sk = K_I; i->size = 8; i->imm = takes(&d, 4); i->imm += rip + (d.p - code); break;
+    case 0xe8: i->op = O_CALL; i->sk = K_I; i->size = m32 ? 4 : 8; i->imm = takes(&d, 4); i->imm += rip + (d.p - code); break;
     case 0xe9: i->op = O_JMP; i->sk = K_I; i->imm = takes(&d, 4); i->imm += rip + (d.p - code); break;
     case 0xeb: i->op = O_JMP; i->sk = K_I; i->imm = takes(&d, 1); i->imm += rip + (d.p - code); break;
     case 0xf4: // HLT. Trong vùng của run.c thì đây là cửa vào Windows API, theo sau là số thứ tự
-        if (rip < stub_low || rip >= stub_high) { trap(&d, T_PRIV); break; }
+        if (m32 ? rip < wow_stub_low || rip >= wow_stub_high : rip < stub_low || rip >= stub_high) { trap(&d, T_PRIV); break; }
         i->op = O_NATIVE; i->imm = take(&d, 4); break;
     case 0xf1: trap(&d, T_ICEBP); break;
     case 0xe4: case 0xe5: case 0xe6: case 0xe7: take(&d, 1); trap(&d, T_PRIV); break; // IN, OUT
@@ -513,13 +560,20 @@ bool decode(const u8 *code, u64 rip, Insn *i) {
         modrm(&d, 0);
         int g = d.reg & 7;
         if (g < 2) { i->op = O_INC + g; dst_e(&d, os); break; }
-        if (g == 2 || g == 4) { i->op = g == 2 ? O_CALL : O_JMP; i->size = 8; src_e(&d, 8); break; }
+        if (g == 2 || g == 4) { i->op = g == 2 ? O_CALL : O_JMP; i->size = m32 ? 4 : 8; src_e(&d, i->size); break; }
         if (g == 6) { i->op = O_PUSH; i->size = st; dst_e(&d, i->size); break; }
         goto bad;
     }
     default: goto bad;
     }
 ok:
+    if (m32) {
+        if (i->op == O_JMP || i->op == O_CALL || i->op == O_JCC || (i->op >= O_JRCXZ && i->op <= O_LOOPNE)) {
+            if (i->op != O_JRCXZ && i->op < O_JRCXZ && d.o16) goto bad; // đích 16 bit: không chương trình 32 bit nào dùng
+            i->imm = (u32)i->imm;
+        }
+        if (i->op == O_RETF && d.o16) goto bad;
+    }
     i->len = d.p - code;
     if (i->len > 15) goto too_long;
     if (lock && i->op != O_UD2 ? !can_lock(i) : lock && i->cond == T_PRIV) trap(&d, T_LOCK);
@@ -533,3 +587,5 @@ bad:
     i->len = d.p - code;
     return false;
 }
+static bool decode32(const u8 *code, u64 rip, Insn *i) { return decode_any(code, rip, i, true); }
+bool decode(const u8 *code, u64 rip, Insn *i) { return __builtin_expect(wow_on, 0) ? decode32(code, rip, i) : decode_any(code, rip, i, false); }
