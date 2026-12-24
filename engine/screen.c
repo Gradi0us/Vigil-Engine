@@ -1,0 +1,317 @@
+// Phần máy của màn hình ảo: đồng hồ, sổ khung, nhịp trình, backend headless (ghi ảnh, phát lại thao tác), thống kê.
+#define GUI_INTERNAL
+#include "screen.h"
+#include <errno.h>
+#include <math.h>
+#include <strings.h>
+#include <time.h>
+
+int screen_w = 1280, screen_h = 720, screen_poll_ms = 250;
+const ScreenBackend *screen_backend =
+#ifdef __ANDROID__
+    &screen_android;
+#else
+    &screen_headless;
+#endif
+nhip_ledger *screen_ledger;
+void (*audio_sink)(const void *, u32, u32, u32, u32);
+
+static nhip_ledger page __attribute__((aligned(4096)));
+static pthread_mutex_t show_lock = PTHREAD_MUTEX_INITIALIZER;
+static nhip_pacer pacer;
+static bool pace, stats, opened, begun;
+static _Atomic u64 frames;
+
+// ---- đồng hồ ----
+static u64 mono_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (u64)t.tv_sec * 1000000000u + (u64)t.tv_nsec;
+}
+double screen_ms(void) { return (double)mono_ns() / 1e6; }
+
+u64 screen_clock(void) {
+#ifdef __aarch64__
+    u64 v;
+    __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(v));
+    return v;
+#else
+    return mono_ns();
+#endif
+}
+static u64 clock_hz(void) {
+#ifdef __aarch64__
+    u64 v;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(v));
+    return v;
+#else
+    return 1000000000u;
+#endif
+}
+
+// ---- thống kê: giữ mọi khoảng cách khung, tính lúc thoát ----
+static float *gap;          // ms giữa hai lần trình
+static u32 gaps, gap_cap;
+static double first_ms, last_ms, work_sum;
+
+static void note(double now, double work) {
+    if (!first_ms) first_ms = now;
+    else if (stats) {
+        if (gaps == gap_cap) {
+            u32 cap = gap_cap ? gap_cap * 2 : 4096;
+            float *p = realloc(gap, cap * sizeof(float));
+            if (p) gap = p, gap_cap = cap;
+        }
+        if (gaps < gap_cap) gap[gaps++] = (float)(now - last_ms);
+    }
+    last_ms = now;
+    work_sum += work;
+}
+
+static int cmp_float(const void *a, const void *b) {
+    float x = *(const float *)a, y = *(const float *)b;
+    return (x > y) - (x < y);
+}
+
+static void script_load(void);
+static void shots_load(void);
+
+static void init_once(void) {
+    const char *e = getenv("VIGIL_SCREEN");
+    int w, h;
+    if (e && sscanf(e, "%dx%d", &w, &h) == 2 && w >= 160 && h >= 120 && w <= 8192 && h <= 8192) screen_w = w, screen_h = h;
+    screen_ledger = nhip_create(&page, sizeof(page), clock_hz());
+    e = getenv("VIGIL_PACE");
+    pace = e && *e == '1';
+    e = getenv("VIGIL_STATS");
+    stats = e && *e == '1';
+    nhip_pace_init(&pacer, 1000. / 60, 8);
+    script_load();
+    shots_load();
+}
+void screen_init(void) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, init_once);
+}
+u64 screen_frames(void) { return atomic_load_explicit(&frames, memory_order_relaxed); }
+
+// Mốc đầu khung là thông điệp hay nét vẽ đầu tiên sau lần trình trước, không phải lúc trình: thời gian ngồi chờ không tính vào khung.
+void screen_touch(void) {
+    if (begun || !screen_ledger) return;
+    begun = true;
+    nhip_open(screen_ledger, frames, screen_clock());
+}
+
+void screen_show(const u32 *px, int w, int h, int pitch) {
+    pthread_mutex_lock(&show_lock);
+    if (!opened) {
+        opened = true;
+        if (!screen_backend->open(screen_w, screen_h)) fprintf(stderr, "vigil: backend màn hình không mở được, dùng headless\n"), screen_backend = &screen_headless;
+    }
+    screen_touch();
+    u64 f = frames;
+    nhip_mark(screen_ledger, f, NHIP_CPU_LAST, screen_clock());
+    if (pace) {
+        double at = nhip_pace(&pacer, screen_ms());
+        struct timespec t = { (time_t)(at / 1000), (long)(fmod(at, 1000) * 1e6) };
+        while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &t, NULL) == EINTR) {}
+    }
+    screen_backend->present(px, w, h, pitch, f + 1);
+    nhip_mark(screen_ledger, f, NHIP_END, screen_clock());
+    u64 v[NHIP_FIELDS];
+    double work = nhip_read(screen_ledger, f, v) ? (double)(v[NHIP_CPU_LAST] - v[NHIP_BEGIN]) * 1000 / (double)screen_ledger->hz : 0;
+    note(screen_ms(), work);
+    begun = false;
+    atomic_store(&frames, f + 1);
+    pthread_mutex_unlock(&show_lock);
+}
+
+void gui_exit_report(void) {
+    static atomic_flag once = ATOMIC_FLAG_INIT;
+    if (!screen_ledger || atomic_flag_test_and_set(&once)) return;
+    win_flush(true);
+    if (!stats) return;
+    u64 n = screen_frames();
+    double mean = gaps ? (last_ms - first_ms) / gaps : 0, var = 0, p95 = 0;
+    for (u32 i = 0; i < gaps; i++) var += (gap[i] - mean) * (gap[i] - mean);
+    if (gaps) {
+        qsort(gap, gaps, sizeof(*gap), cmp_float);
+        p95 = gap[(u32)((gaps - 1) * .95)];
+        var /= gaps;
+    }
+    fprintf(stderr, "vigil: %llu khung, %.1f FPS, trung bình %.2f ms, p95 %.2f ms, lệch chuẩn %.2f ms, CPU mỗi khung %.2f ms\n",
+            (unsigned long long)n, mean > 0 ? 1000 / mean : 0, mean, p95, sqrt(var), n ? work_sum / (double)n : 0);
+}
+
+// ---- ghi ảnh ----
+static u32 crc_table[256];
+static u32 crc(u32 v, const u8 *p, size_t n) {
+    if (!crc_table[1])
+        for (u32 i = 0; i < 256; i++) {
+            u32 x = i;
+            for (int k = 0; k < 8; k++) x = x & 1 ? 0xedb88320u ^ x >> 1 : x >> 1;
+            crc_table[i] = x;
+        }
+    for (size_t i = 0; i < n; i++) v = crc_table[(v ^ p[i]) & 255] ^ v >> 8;
+    return v;
+}
+static void be32(u8 *p, u32 v) { p[0] = (u8)(v >> 24); p[1] = (u8)(v >> 16); p[2] = (u8)(v >> 8); p[3] = (u8)v; }
+static void chunk(FILE *f, const char *type, const u8 *p, u32 n) {
+    u8 h[8], t[4];
+    be32(h, n);
+    memcpy(h + 4, type, 4);
+    be32(t, ~crc(crc(~0u, h + 4, 4), p, n));
+    fwrite(h, 1, 8, f);
+    fwrite(p, 1, n, f);
+    fwrite(t, 1, 4, f);
+}
+
+// PNG với khối deflate không nén: tệp to nhưng không cần thư viện nào.
+bool screen_write(const char *path, const u32 *px, int w, int h, int pitch) {
+    size_t row = (size_t)w * 3 + 1, raw = row * (size_t)h, blocks = raw / 65535 + 1, cap = raw + blocks * 5 + 6;
+    u8 *img = malloc(raw), *z = malloc(cap);
+    FILE *f = img && z ? fopen(path, "wb") : NULL;
+    if (!f) { free(img); free(z); return false; }
+    for (int y = 0; y < h; y++) {
+        const u32 *s = (const u32 *)((const u8 *)px + (ptrdiff_t)y * pitch);
+        u8 *d = img + row * (size_t)y;
+        *d++ = 0;
+        for (int x = 0; x < w; x++, d += 3) d[0] = (u8)(s[x] >> 16), d[1] = (u8)(s[x] >> 8), d[2] = (u8)s[x];
+    }
+    size_t len = strlen(path);
+    if (len > 4 && !strcasecmp(path + len - 4, ".ppm")) {
+        fprintf(f, "P6\n%d %d\n255\n", w, h);
+        for (int y = 0; y < h; y++) fwrite(img + row * (size_t)y + 1, 1, row - 1, f);
+    } else {
+        u8 *o = z;
+        *o++ = 0x78; *o++ = 1;
+        u32 a = 1, b = 0;
+        for (size_t at = 0; at < raw;) {
+            u32 n = (u32)MIN(raw - at, (size_t)65535);
+            *o++ = at + n == raw;
+            *o++ = (u8)n; *o++ = (u8)(n >> 8); *o++ = (u8)~n; *o++ = (u8)(~n >> 8);
+            memcpy(o, img + at, n);
+            for (u32 i = 0; i < n;) {
+                u32 e = MIN(n, i + 5552);
+                for (; i < e; i++) a += o[i], b += a;
+                a %= 65521; b %= 65521;
+            }
+            o += n; at += n;
+        }
+        be32(o, b << 16 | a); o += 4;
+        u8 ih[13] = { 0 };
+        be32(ih, (u32)w); be32(ih + 4, (u32)h); ih[8] = 8; ih[9] = 2;
+        fwrite("\x89PNG\r\n\x1a\n", 1, 8, f);
+        chunk(f, "IHDR", ih, 13);
+        chunk(f, "IDAT", z, (u32)(o - z));
+        chunk(f, "IEND", z, 0);
+    }
+    free(img); free(z);
+    return fclose(f) == 0;
+}
+
+// ---- headless ----
+static char shot_path[1024];
+static u64 shot[256];
+static int shots;
+static void shots_load(void) { // VIGIL_SHOT="anh_%d.png:1,60,120"
+    const char *e = getenv("VIGIL_SHOT"), *colon = e ? strrchr(e, ':') : NULL;
+    if (!colon || (size_t)(colon - e) >= sizeof(shot_path)) return;
+    memcpy(shot_path, e, (size_t)(colon - e));
+    for (const char *p = colon + 1; *p && shots < 256;) {
+        char *end;
+        shot[shots] = strtoull(p, &end, 10);
+        if (end == p) break;
+        shots++;
+        p = *end ? end + 1 : end;
+    }
+}
+
+typedef struct { u64 frame; ScreenEvent e; } Script;
+static Script *script;
+static int script_n, script_at;
+static double script_skew, idle_from; // khung thêm vào khi chương trình ngồi chờ mà không vẽ
+
+static void script_add(u64 frame, ScreenEvent e) {
+    Script *p = realloc(script, (size_t)(script_n + 1) * sizeof(*p));
+    if (!p) return;
+    script = p;
+    int i = script_n++;
+    for (; i > 0 && script[i - 1].frame > frame; i--) script[i] = script[i - 1];
+    script[i] = (Script){ frame, e };
+}
+static void script_load(void) {
+    const char *path = getenv("VIGIL_INPUT");
+    FILE *f = path && *path ? fopen(path, "r") : NULL;
+    char line[512];
+    if (path && *path && !f) fprintf(stderr, "vigil: không mở được VIGIL_INPUT %s\n", path);
+    while (f && fgets(line, sizeof(line), f)) {
+        unsigned long long at;
+        char kind[16], a[32] = "", b[32] = "";
+        int used = 0, x = 0, y = 0;
+        if (line[0] == '#' || sscanf(line, "%llu %15s %n", &at, kind, &used) < 2) continue;
+        const char *rest = line + used;
+        ScreenEvent e = { 0 };
+        if (!strcmp(kind, "key")) {
+            if (sscanf(rest, "%31s %31s", a, b) < 1) continue;
+            e.type = SE_KEY;
+            e.key = (u16)strtoul(a, NULL, 0);
+            e.down = strcmp(b, "up") != 0;
+            script_add(at, e);
+            if (!strcmp(b, "press")) e.down = false, script_add(at, e);
+        } else if (!strcmp(kind, "mouse")) {
+            int n = sscanf(rest, "%d %d %31s %31s", &x, &y, a, b);
+            if (n < 2) continue;
+            e.type = SE_MOVE; e.x = x; e.y = y;
+            script_add(at, e);
+            if (n < 3) continue;
+            e.type = SE_BUTTON;
+            e.button = !strcmp(a, "right") ? 1 : !strcmp(a, "middle") ? 2 : !strcmp(a, "x1") ? 3 : !strcmp(a, "x2") ? 4 : 0;
+            e.down = strcmp(b, "up") != 0;
+            script_add(at, e);
+            if (!strcmp(b, "press")) e.down = false, script_add(at, e);
+        } else if (!strcmp(kind, "rel") && sscanf(rest, "%d %d", &x, &y) == 2) {
+            e.type = SE_RELATIVE; e.x = x; e.y = y;
+            script_add(at, e);
+        } else if (!strcmp(kind, "wheel") && sscanf(rest, "%d", &x) == 1) {
+            e.type = SE_WHEEL; e.wheel = x;
+            script_add(at, e);
+        } else if (!strcmp(kind, "text")) {
+            u16 u[512];
+            size_t n = a2w(rest, (i64)strcspn(rest, "\r\n"), u, 512);
+            for (size_t i = 0; i < n && i < 511; i++) e.type = SE_TEXT, e.ch = u[i], script_add(at, e);
+        } else if (!strcmp(kind, "close")) {
+            e.type = SE_CLOSE;
+            script_add(at, e);
+        }
+    }
+    if (f) fclose(f);
+    if (script_n && screen_backend == &screen_headless) screen_poll_ms = 5;
+}
+
+// Kịch bản đếm theo khung. Chương trình chỉ vẽ khi có thao tác thì khung đứng yên, nên lúc ngồi chờ đồng hồ trôi 60 khung mỗi giây.
+void screen_idle(void) {
+    double now = screen_ms();
+    static u64 seen;
+    if (seen != screen_frames() || !idle_from) seen = screen_frames(), idle_from = now;
+    if (now - idle_from > 1000. / 60) script_skew += (now - idle_from) * .06, idle_from = now;
+}
+
+static bool head_open(int w, int h) { (void)w; (void)h; return true; }
+static void head_present(const u32 *px, int w, int h, int pitch, u64 frame) {
+    for (int i = 0; i < shots; i++) {
+        if (shot[i] != frame) continue;
+        char path[1200], *mark = strstr(shot_path, "%d");
+        if (mark) snprintf(path, sizeof(path), "%.*s%llu%s", (int)(mark - shot_path), shot_path, (unsigned long long)frame, mark + 2);
+        else snprintf(path, sizeof(path), "%s", shot_path);
+        if (!screen_write(path, px, w, h, pitch)) fprintf(stderr, "vigil: không ghi được %s\n", path);
+    }
+}
+static bool head_poll(ScreenEvent *e) {
+    if (script_at >= script_n || (double)script[script_at].frame > (double)screen_frames() + script_skew) return false;
+    *e = script[script_at++].e;
+    return true;
+}
+const ScreenBackend screen_headless = { head_open, head_present, head_poll };
+
+void screen_wake(void) { gui_wake_all(); }
