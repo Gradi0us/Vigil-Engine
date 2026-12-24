@@ -1,38 +1,13 @@
-# comctl32: 36 trên 148 hàm đã có
+# comctl32: 43 trên 148 hàm đã có
 
 ## Có tên nhưng mới trả về hằng số
 
 - [ ] CreatePropertySheetPageA
 - [ ] CreatePropertySheetPageW
-- [ ] CreateStatusWindowA
-- [ ] CreateStatusWindowW
-- [ ] CreateToolbarEx
-- [ ] ImageList_Add
-- [ ] ImageList_AddMasked
-- [ ] ImageList_Create
-- [ ] ImageList_Destroy
-- [ ] ImageList_Draw
-- [ ] ImageList_DrawEx
-- [ ] ImageList_Duplicate
-- [ ] ImageList_GetBkColor
-- [ ] ImageList_GetIcon
-- [ ] ImageList_GetIconSize
-- [ ] ImageList_GetImageCount
-- [ ] ImageList_LoadImageA
-- [ ] ImageList_LoadImageW
-- [ ] ImageList_Remove
-- [ ] ImageList_ReplaceIcon
-- [ ] ImageList_SetBkColor
-- [ ] ImageList_SetIconSize
-- [ ] ImageList_SetImageCount
 - [ ] InitCommonControls
 - [ ] InitCommonControlsEx
-- [ ] LoadIconMetric
-- [ ] LoadIconWithScaleDown
 - [ ] PropertySheetA
 - [ ] PropertySheetW
-- [ ] TaskDialog
-- [ ] TaskDialogIndirect
 
 ## Chưa có
 
@@ -44,9 +19,7 @@
 - [ ] CreateMappedBitmap
 - [ ] CreateMRUListW
 - [ ] CreatePropertySheetPage
-- [ ] CreateStatusWindow
 - [ ] CreateToolbar
-- [ ] CreateUpDownControl
 - [ ] DestroyPropertySheetPage
 - [ ] DetachScrollBars
 - [ ] DllGetVersion
@@ -75,8 +48,6 @@
 - [ ] DrawShadowText
 - [ ] DrawSizeBox
 - [ ] DrawStatusText
-- [ ] DrawStatusTextA
-- [ ] DrawStatusTextW
 - [ ] DSA_Clone
 - [ ] DSA_Create
 - [ ] DSA_DeleteAllItems
@@ -116,17 +87,14 @@
 - [ ] ImageList_DragLeave
 - [ ] ImageList_DragMove
 - [ ] ImageList_DragShowNolock
-- [ ] ImageList_DrawIndirect
 - [ ] ImageList_EndDrag
 - [ ] ImageList_GetDragImage
 - [ ] ImageList_GetFlags
-- [ ] ImageList_GetImageInfo
 - [ ] ImageList_GetImageRect
 - [ ] ImageList_LoadImage
 - [ ] ImageList_Merge
 - [ ] ImageList_Read
 - [ ] ImageList_ReadEx
-- [ ] ImageList_Replace
 - [ ] ImageList_Resize
 - [ ] ImageList_SetDragCursorImage
 - [ ] ImageList_SetFilter

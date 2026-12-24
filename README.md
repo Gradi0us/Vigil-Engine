@@ -4,7 +4,7 @@ Engine viết từ số không để chạy EXE Windows x64 trên máy ARM64, kh
 
 ![Demo 3D của một EXE Windows, chạy trên bản ARM64](docs/anh/khoi-arm64.png)
 
-**Tình trạng:** chạy đúng các EXE thử viết bằng C, C++, Go và Lua trên ARM64 mô phỏng (qemu). Chưa chạy trên điện thoại, chưa gắn vào app Vigil PC.
+**Tình trạng:** chạy đúng các EXE thử viết bằng C, C++ (mingw và kiểu MSVC), Go và Lua trên ARM64 mô phỏng (qemu): cửa sổ, chữ, hộp thoại, tiếng, mạng, tiến trình con, Vulkan, Direct3D 9, 11 và 12. Direct3D hiện còn cần DXVK và VKD3D-Proton đặt cạnh EXE; lớp Direct3D của riêng engine đang được viết. Chưa chạy trên điện thoại, chưa gắn vào app Vigil PC.
 
 ## Dùng thử
 
@@ -27,6 +27,7 @@ make test
 | `engine/` | Engine. Bản đồ các tệp ở đầu `engine/vg.h`, luật viết ở `engine/CONTRACT.md` |
 | `engine/guest/` | Các EXE thử, viết bằng C, C++ và Go |
 | `engine/tests/` | So từng lệnh với CPU thật, so bản dịch với bộ thông dịch, chạy mọi EXE thử |
+| `android/` | Phần nối vào Android: màn hình, cảm ứng, tay cầm, tiếng. Chưa dựng thử bằng NDK |
 | `core/` | Sổ khung, nhạc trưởng và nhịp trình: phần đồng bộ CPU với GPU |
 | `tools/`, `sim/` | Công cụ đo, đếm độ phủ hàm Windows, mô hình khung hình |
 | `docs/KE-HOACH-5.x.md` | Kế hoạch tổng, tám mốc |

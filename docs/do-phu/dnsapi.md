@@ -1,4 +1,8 @@
-# dnsapi: 0 trên 288 hàm đã có
+# dnsapi: 10 trên 288 hàm đã có
+
+## Có tên nhưng mới trả về hằng số
+
+- [ ] DnsFlushResolverCache
 
 ## Chưa có
 
@@ -104,11 +108,9 @@
 - [ ] DnsExtractRecordsFromMessage_UTF8
 - [ ] DnsExtractRecordsFromMessage_W
 - [ ] DnsFindAuthoritativeZone
-- [ ] DnsFlushResolverCache
 - [ ] DnsFlushResolverCacheEntry_A
 - [ ] DnsFlushResolverCacheEntry_UTF8
 - [ ] DnsFlushResolverCacheEntry_W
-- [ ] DnsFree
 - [ ] DnsFreeAdaptersInfo
 - [ ] DnsFreeConfigStructure
 - [ ] DnsFreeNrptRule
@@ -143,10 +145,8 @@
 - [ ] DnsMapRcodeToStatus
 - [ ] DnsModifyRecordsInSet_A
 - [ ] DnsModifyRecordsInSet_UTF8
-- [ ] DnsModifyRecordsInSet_W
 - [ ] DnsNameCompare_A
 - [ ] DnsNameCompare_UTF8
-- [ ] DnsNameCompare_W
 - [ ] DnsNameCompareEx_A
 - [ ] DnsNameCompareEx_UTF8
 - [ ] DnsNameCompareEx_W
@@ -157,13 +157,8 @@
 - [ ] DnsNotifyResolver
 - [ ] DnsNotifyResolverClusterIp
 - [ ] DnsNotifyResolverEx
-- [ ] DnsQuery_A
-- [ ] DnsQuery_UTF8
-- [ ] DnsQuery_W
-- [ ] DnsQueryConfig
 - [ ] DnsQueryConfigAllocEx
 - [ ] DnsQueryConfigDword
-- [ ] DnsQueryEx
 - [ ] DnsQueryExA
 - [ ] DnsQueryExUTF8
 - [ ] DnsQueryExW
@@ -171,7 +166,6 @@
 - [ ] DnsRecordBuild_W
 - [ ] DnsRecordCompare
 - [ ] DnsRecordCopyEx
-- [ ] DnsRecordListFree
 - [ ] DnsRecordListUnmapV4MappedAAAAInPlace
 - [ ] DnsRecordSetCompare
 - [ ] DnsRecordSetCopyEx

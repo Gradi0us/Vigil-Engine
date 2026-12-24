@@ -1,4 +1,8 @@
-# setupapi: 0 trên 759 hàm đã có
+# setupapi: 10 trên 759 hàm đã có
+
+## Có tên nhưng mới trả về hằng số
+
+- [ ] SetupDiDestroyDeviceInfoList
 
 ## Chưa có
 
@@ -479,11 +483,8 @@
 - [ ] SetupDiDeleteDeviceInterfaceRegKey
 - [ ] SetupDiDeleteDevRegKey
 - [ ] SetupDiDestroyClassImageList
-- [ ] SetupDiDestroyDeviceInfoList
 - [ ] SetupDiDestroyDriverInfoList
 - [ ] SetupDiDrawMiniIcon
-- [ ] SetupDiEnumDeviceInfo
-- [ ] SetupDiEnumDeviceInterfaces
 - [ ] SetupDiEnumDriverInfoA
 - [ ] SetupDiEnumDriverInfoW
 - [ ] SetupDiGetActualModelsSectionA
@@ -499,10 +500,8 @@
 - [ ] SetupDiGetClassDescriptionW
 - [ ] SetupDiGetClassDevPropertySheetsA
 - [ ] SetupDiGetClassDevPropertySheetsW
-- [ ] SetupDiGetClassDevsA
 - [ ] SetupDiGetClassDevsExA
 - [ ] SetupDiGetClassDevsExW
-- [ ] SetupDiGetClassDevsW
 - [ ] SetupDiGetClassImageIndex
 - [ ] SetupDiGetClassImageList
 - [ ] SetupDiGetClassImageListExA
@@ -525,14 +524,10 @@
 - [ ] SetupDiGetDeviceInstanceIdA
 - [ ] SetupDiGetDeviceInstanceIdW
 - [ ] SetupDiGetDeviceInterfaceAlias
-- [ ] SetupDiGetDeviceInterfaceDetailA
-- [ ] SetupDiGetDeviceInterfaceDetailW
 - [ ] SetupDiGetDeviceInterfacePropertyKeys
 - [ ] SetupDiGetDeviceInterfacePropertyW
 - [ ] SetupDiGetDevicePropertyKeys
 - [ ] SetupDiGetDevicePropertyW
-- [ ] SetupDiGetDeviceRegistryPropertyA
-- [ ] SetupDiGetDeviceRegistryPropertyW
 - [ ] SetupDiGetDriverInfoDetailA
 - [ ] SetupDiGetDriverInfoDetailW
 - [ ] SetupDiGetDriverInstallParamsA
@@ -568,7 +563,6 @@
 - [ ] SetupDiOpenDeviceInterfaceA
 - [ ] SetupDiOpenDeviceInterfaceRegKey
 - [ ] SetupDiOpenDeviceInterfaceW
-- [ ] SetupDiOpenDevRegKey
 - [ ] SetupDiRegisterCoDeviceInstallers
 - [ ] SetupDiRegisterDeviceInfo
 - [ ] SetupDiRemoveDevice

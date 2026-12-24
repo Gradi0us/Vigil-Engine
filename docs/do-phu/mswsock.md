@@ -1,12 +1,10 @@
-# mswsock: 0 trên 63 hàm đã có
+# mswsock: 4 trên 63 hàm đã có
 
 ## Chưa có
 
-- [ ] AcceptEx
 - [ ] dn_expand
 - [ ] EnumProtocolsA
 - [ ] EnumProtocolsW
-- [ ] GetAcceptExSockaddrs
 - [ ] GetAddressByNameA
 - [ ] GetAddressByNameW
 - [ ] GetNameByTypeA
@@ -62,6 +60,4 @@
 - [ ] Tcpip6_WSHOpenSocket2
 - [ ] Tcpip6_WSHSetSocketInformation
 - [ ] Tcpip6_WSHStringToAddress
-- [ ] TransmitFile
-- [ ] WSARecvEx
 - [ ] WSPStartup

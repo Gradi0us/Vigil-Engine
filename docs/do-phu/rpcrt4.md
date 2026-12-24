@@ -1,4 +1,4 @@
-# rpcrt4: 0 trên 572 hàm đã có
+# rpcrt4: 14 trên 572 hàm đã có
 
 ## Chưa có
 
@@ -74,7 +74,6 @@
 - [ ] I_RpcInitImports
 - [ ] I_RpcInitNdrImports
 - [ ] I_RpcLogEvent
-- [ ] I_RpcMapWin32Status
 - [ ] I_RpcMarshalBindingHandleAndInterfaceForNDF
 - [ ] I_RpcMgmtEnableDedicatedThreadPool
 - [ ] I_RpcMgmtQueryDedicatedThreadPool
@@ -554,8 +553,6 @@
 - [ ] RpcStringBindingComposeW
 - [ ] RpcStringBindingParseA
 - [ ] RpcStringBindingParseW
-- [ ] RpcStringFreeA
-- [ ] RpcStringFreeW
 - [ ] RpcTestCancel
 - [ ] RpcUserFree
 - [ ] SimpleTypeAlignment
@@ -563,14 +560,3 @@
 - [ ] SimpleTypeMemorySize
 - [ ] TowerConstruct
 - [ ] TowerExplode
-- [ ] UuidCompare
-- [ ] UuidCreate
-- [ ] UuidCreateNil
-- [ ] UuidCreateSequential
-- [ ] UuidEqual
-- [ ] UuidFromStringA
-- [ ] UuidFromStringW
-- [ ] UuidHash
-- [ ] UuidIsNil
-- [ ] UuidToStringA
-- [ ] UuidToStringW

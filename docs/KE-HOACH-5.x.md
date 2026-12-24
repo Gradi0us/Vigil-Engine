@@ -6,14 +6,16 @@ Bản tổng. Chi tiết từng việc nằm ở sáu chương trong `docs/ke-ho
 
 ## 1. Đang ở đâu
 
-Bản 5.0 đầu tiên đã chạy EXE thật: C, C++, Go, Lua, nhiều luồng, ngoại lệ, DLL riêng, cửa sổ, demo 3D vẽ bằng CPU. Mới chạy trên ARM64 mô phỏng bằng qemu, **chưa chạy trên điện thoại**.
+Bản 5.0 sau vòng viết thứ hai đã chạy EXE thật: C, C++, Go, Lua, nhiều luồng, ngoại lệ, DLL riêng, cửa sổ, demo 3D vẽ bằng CPU. Mới chạy trên ARM64 mô phỏng bằng qemu, **chưa chạy trên điện thoại**.
 
 | Phần | Hiện có |
 |---|---|
-| Lõi CPU | Mọi lệnh x86-64 tới SSE4.2, dịch sang ARM64, đối chiếu với CPU thật |
+| Lõi CPU | Mọi lệnh x86-64 tới SSE4.2, AVX, AVX2, FMA, AES, SHA, dịch sang ARM64, đối chiếu với CPU thật |
 | Nhân Windows | Bộ nhớ, tệp, luồng, đồng bộ, ngoại lệ, nạp DLL, thư viện C |
-| Cửa sổ | user32 và gdi32 cơ bản, chữ một phông |
-| Hàm Windows | 4.634 trên 19.288 hàm của 60 DLL, trong đó 692 hàm mới trả hằng số |
+| Cửa sổ | user32, gdi32, phông TrueType thật, hộp thoại, menu, các điều khiển thường gặp |
+| Tiếng, mạng, COM, tiến trình con | Đã có, mỗi phần một EXE tự kiểm |
+| Đồ hoạ 3D | Cầu vulkan-1 riêng; Direct3D 9, 11, 12 ra hình qua DXVK và VKD3D-Proton trên Vulkan chạy bằng CPU |
+| Hàm Windows | 7.194 trên 19.288 hàm của 60 DLL, trong đó 495 hàm mới trả hằng số |
 
 ## 2. Tám mốc
 

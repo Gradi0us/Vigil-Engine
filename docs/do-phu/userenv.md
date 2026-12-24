@@ -1,47 +1,29 @@
-# userenv: 0 trên 54 hàm đã có
+# userenv: 19 trên 54 hàm đã có
 
 ## Chưa có
 
 - [ ] AreThereVisibleLogoffScripts
 - [ ] AreThereVisibleShutdownScripts
-- [ ] CreateAppContainerProfile
-- [ ] CreateEnvironmentBlock
 - [ ] CreateProfile
-- [ ] DeleteAppContainerProfile
 - [ ] DeleteProfileA
 - [ ] DeleteProfileW
-- [ ] DeriveAppContainerSidFromAppContainerName
-- [ ] DestroyEnvironmentBlock
 - [ ] DllGetContractDescription
 - [ ] EnterCriticalPolicySection
-- [ ] ExpandEnvironmentStringsForUserA
-- [ ] ExpandEnvironmentStringsForUserW
 - [ ] ForceSyncFgPolicy
 - [ ] FreeGPOListA
 - [ ] FreeGPOListW
 - [ ] GenerateGPNotification
 - [ ] GenerateRsopPolicy
-- [ ] GetAllUsersProfileDirectoryA
-- [ ] GetAllUsersProfileDirectoryW
 - [ ] GetAppContainerFolderPath
 - [ ] GetAppContainerRegistryLocation
 - [ ] GetAppliedGPOListA
 - [ ] GetAppliedGPOListW
-- [ ] GetDefaultUserProfileDirectoryA
-- [ ] GetDefaultUserProfileDirectoryW
 - [ ] GetGPOListA
 - [ ] GetGPOListW
 - [ ] GetNextFgPolicyRefreshInfo
 - [ ] GetPreviousFgPolicyRefreshInfo
-- [ ] GetProfilesDirectoryA
-- [ ] GetProfilesDirectoryW
-- [ ] GetProfileType
-- [ ] GetUserProfileDirectoryA
-- [ ] GetUserProfileDirectoryW
 - [ ] HasPolicyForegroundProcessingCompleted
 - [ ] LeaveCriticalPolicySection
-- [ ] LoadUserProfileA
-- [ ] LoadUserProfileW
 - [ ] ProcessGroupPolicyCompleted
 - [ ] ProcessGroupPolicyCompletedEx
 - [ ] RefreshPolicy
@@ -52,7 +34,6 @@
 - [ ] RsopLoggingEnabled
 - [ ] RsopResetPolicySettingStatus
 - [ ] RsopSetPolicySettingStatus
-- [ ] UnloadUserProfile
 - [ ] UnregisterGPNotification
 - [ ] WaitForMachinePolicyForegroundProcessing
 - [ ] WaitForUserPolicyForegroundProcessing

@@ -1,4 +1,4 @@
-# winmm: 105 trên 209 hàm đã có
+# winmm: 107 trên 209 hàm đã có
 
 ## Có tên nhưng mới trả về hằng số
 
@@ -63,11 +63,6 @@
 - [ ] mixerSetControlDetails
 - [ ] mmioOpenA
 - [ ] mmioOpenW
-- [ ] PlaySound
-- [ ] PlaySoundA
-- [ ] PlaySoundW
-- [ ] sndPlaySoundA
-- [ ] sndPlaySoundW
 - [ ] timeBeginPeriod
 - [ ] timeEndPeriod
 - [ ] waveInAddBuffer
@@ -81,11 +76,9 @@
 - [ ] waveInStart
 - [ ] waveInStop
 - [ ] waveInUnprepareHeader
-- [ ] waveOutBreakLoop
 - [ ] waveOutGetNumDevs
 - [ ] waveOutMessage
 - [ ] waveOutSetPitch
-- [ ] waveOutSetPlaybackRate
 
 ## Chưa có
 
@@ -182,8 +175,6 @@
 - [ ] waveInGetID
 - [ ] waveInGetPosition
 - [ ] waveInMessage
-- [ ] waveOutGetPitch
-- [ ] waveOutGetPlaybackRate
 - [ ] wid32Message
 - [ ] winmmDbgOut
 - [ ] WinmmLogoff

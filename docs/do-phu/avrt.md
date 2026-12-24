@@ -1,9 +1,7 @@
-# avrt: 0 trên 14 hàm đã có
+# avrt: 7 trên 14 hàm đã có
 
 ## Chưa có
 
-- [ ] AvQuerySystemResponsiveness
-- [ ] AvRevertMmThreadCharacteristics
 - [ ] AvRtCreateThreadOrderingGroup
 - [ ] AvRtCreateThreadOrderingGroupExA
 - [ ] AvRtCreateThreadOrderingGroupExW
@@ -11,8 +9,3 @@
 - [ ] AvRtJoinThreadOrderingGroup
 - [ ] AvRtLeaveThreadOrderingGroup
 - [ ] AvRtWaitOnThreadOrderingGroup
-- [ ] AvSetMmMaxThreadCharacteristicsA
-- [ ] AvSetMmMaxThreadCharacteristicsW
-- [ ] AvSetMmThreadCharacteristicsA
-- [ ] AvSetMmThreadCharacteristicsW
-- [ ] AvSetMmThreadPriority
