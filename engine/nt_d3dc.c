@@ -1936,14 +1936,15 @@ static const u8 sm_dim[] = { [O_1D] = 2, [O_2D] = 3, [O_2DMS] = 4, [O_3D] = 5, [
 static Type *obj_of(const Var *v) { Type *t = v->t; while (t->k == K_ARR) t = t->el; return t; }
 static int res_class(const Var *v) { Type *t = obj_of(v); return v->shared ? 3 : t->ob == O_SAMPLER || t->ob == O_SAMPCMP || t->ob == O_LEGACY ? 2 : t->rw ? 1 : 0; } // 0 t, 1 u, 2 s, 3 g
 static void bind_slots(void) { // tài nguyên không ghi register(): lấy chỗ trống nhỏ nhất, theo thứ tự khai báo
-    static __thread u8 busy[4][65536 / 8]; memset(busy, 0, sizeof busy); Var *list[512]; int n = 0;
+    u8 busy[4][16384 / 8] = { 0 }; Var *list[512]; int n = 0;
     #define BUSY(c, r) (busy[c][(r) >> 3] >> ((r) & 7) & 1)
     #define TAKE(c, r) (busy[c][(r) >> 3] |= (u8)(1 << ((r) & 7)))
     for (int i = 0; i < cc->ng && n < 500; i++) { Var *v = cc->glob[i]; if (v->used) list[n++] = v; if (v->pair && v->pair->used) list[n++] = v->pair; }
     static const int lim[4] = { 128, 64, 16, 4096 };
     for (int pass = 0; pass < 2; pass++) for (int i = 0; i < n; i++) {
         Var *v = list[i]; int c = res_class(v), k = c == 3 ? 1 : v->count; if ((v->reg >= 0) == !!pass) continue;
-        if (v->reg < 0) { int r = 0; for (;; r++) { bool ok = true; for (int q = 0; q < k && ok; q++) if (BUSY(c, r + q)) ok = false; if (ok) break; if (r > 65000) err(v->at, 4500, "out of registers"); } v->reg = r; }
+        if (k > lim[c]) err(v->at, 4500, "'%s' needs too many registers", v->name);
+        if (v->reg < 0) { int r = 0; for (;; r++) { bool ok = true; for (int q = 0; q < k && ok; q++) if (BUSY(c, r + q)) ok = false; if (ok) break; if (r > 8192) err(v->at, 4500, "out of registers"); } v->reg = r; }
         if (v->reg + k > lim[c]) err(v->at, 4509, "register index of '%s' is out of range", v->name);
         for (int q = 0; q < k; q++) TAKE(c, v->reg + q);
     }

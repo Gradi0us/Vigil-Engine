@@ -66,7 +66,7 @@ bool shared_page_touch(u64 at) {
     mprotect(page, page_size, PROT_READ | PROT_WRITE);
     update();
     pthread_t t; pthread_attr_t a;
-    pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 64 << 10);
+    pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 256 << 10); // phải chứa cả vùng __thread của engine, 64 KB là không đủ
     pthread_create(&t, &a, ticker, NULL);
     pthread_attr_destroy(&a);
     return true;
