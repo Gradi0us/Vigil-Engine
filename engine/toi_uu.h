@@ -31,6 +31,7 @@
     X(MEM_TOGPU,   "mem.tepgpu",   1, 0, "tệp đi thẳng vào bộ nhớ GPU đọc được, không qua bản tạm") \
     X(CPU_GATE,    "cpu.cua",      1, 0, "ra khỏi hàm API không chờ xả hàng ghi: bên muốn dừng luồng chịu phí bằng membarrier") \
     X(CPU_L3,      "cpu.l3",       0, 0, "chip có LRCPC3 thì đọc ghi véc tơ bằng LDAPUR, STLUR: vẫn đủ thứ tự x86 mà không tốn lệnh rào") \
+    X(CPU_LOCK,    "cpu.khoa",     0, 0, "lấy và nhả critical section, SRW ngay trong mã dịch; tắc khóa mới gọi hàm C") \
     X(CPU_VEC,     "cpu.vecto",    0, 0, "trong một dãy chép véc tơ cùng địa chỉ gốc chỉ rào một lần; khác nơi, đọc ghi thường, gọi hàm và rẽ nhánh thì vẫn giữ đủ thứ tự") \
     X(CPU_X87,     "cpu.x87",      0, 0, "dịch thẳng phép tính x87 của EXE 32 bit thay vì gọi hàm") \
     X(CPU_MAP,     "cpu.anhxa",    0, 0, "chạy mã đã lưu ngay từ tệp ánh xạ: trang sạch, máy bỏ được mà không tốn swap") \

@@ -1300,6 +1300,10 @@ static void srw_unlock(Srw *l, bool shared) {
     u32 sub = shared ? 1 : RW_MASK, s = atomic_fetch_sub_explicit(&l->s, sub, memory_order_release) - sub;
     if (shared ? s == RW_WRITERS || s == (RW_WRITERS | RW_READERS) : s != 0) srw_wake(l, s);
 }
+// jit.c nhả khóa ngay trong mã dịch, chỉ gọi vào đây khi có người đang ngủ chờ
+u64 api_cs_wake(Cpu *c); u64 api_srw_wake(Cpu *c);
+u64 api_cs_wake(Cpu *c) { futex_wake(&P(CritSec, 0)->lock, 1); return 0; }
+u64 api_srw_wake(Cpu *c) { Srw *l = P(Srw, 0); srw_wake(l, atomic_load(&l->s)); return 0; } // ai vừa lấy khóa thì srw_wake tự thôi, người đó lo tiếp
 API(InitializeSRWLock) { *P(u64, 0) = 0; return 0; }
 API(AcquireSRWLockExclusive) { srw_lock(P(Srw, 0), false); return 0; }
 API(AcquireSRWLockShared) { srw_lock(P(Srw, 0), true); return 0; }

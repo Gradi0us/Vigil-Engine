@@ -1207,6 +1207,50 @@ static bool bmi(const Insn *i) {
     return true;
 }
 static u64 cell_read(u64 a) { u64 v = 0; memcpy(&v, (void *)a, WORD); return v; } // ô của bảng nhập
+// Lấy và nhả khóa ngay trong mã dịch, đúng bố cục và giá trị của nt_thread.c. Tắc khóa hay có người chờ thì mới gọi hàm C.
+// CASAL và SWPAL giữ thứ tự hai phía như lệnh LOCK của x86, nên không cần rào ở cửa.
+u64 api_cs_wake(Cpu *) __attribute__((weak)); u64 api_srw_wake(Cpu *) __attribute__((weak));
+static void gate_to(void *fn) { lit_load(TB, (u64)fn, 0, false); lit_load(TA, at[cur], 0, false); w(branch_to(A_B, st_native)); }
+static void gate_back(void) { w(A_MOVZ | (u32)G(RAX)); pop(TA); ret_host(); }
+#define AT(n, d) (Ea){ n, -1, 0, d, true }
+static bool lock_fast;                                                  // công tắc cpu.khoa
+static bool lock_api(const char *name, void *fn) {
+    if (!lse || !api_cs_wake || !lock_fast) return false;
+    if (!strncmp(name, "Rtl", 3)) name += 3;
+    const int p = G(RCX);
+    if (!strcmp(name, "EnterCriticalSection")) {
+        cpu_ld(3, 1, offsetof(Cpu, gs)); mem(0, 1, 2, 1, AT(1, 0x48));
+        addi(8, false, false, 3, p, 8); w(A_MOVN | 0u << 5 | 0); w(A_MOVN | 1u << 5 | 2);    // -1 trống, -2 đang giữ
+        r3(A_CASAL | 2u << 30, 2, 3, 0); addi(4, false, true, ZR, 0, 1); u32 *held = fwd(bcond(NE));
+        mem(0, 0, 3, 1, AT(p, 16)); w(A_MOVZ | 1u << 5 | 2); mem(0, 0, 2, 2, AT(p, 12)); gate_back();
+        bind(held); mem(0, 1, 3, 0, AT(p, 16)); r3(A_SUBS | SF(8), ZR, 0, 1); u32 *other = fwd(bcond(NE));
+        mem(0, 1, 2, 0, AT(p, 12)); addi(4, false, false, 0, 0, 1); mem(0, 0, 2, 0, AT(p, 12)); gate_back();
+        bind(other); gate_to(fn);
+        return true;
+    }
+    if (!strcmp(name, "LeaveCriticalSection")) {
+        mem(0, 1, 2, 0, AT(p, 12)); addi(4, true, true, 0, 0, 1); mem(0, 0, 2, 0, AT(p, 12)); u32 *still = fwd(bcond(GT));
+        mem(0, 0, 3, ZR, AT(p, 16)); addi(8, false, false, 3, p, 8); w(A_MOVN | 0u << 5 | 1);
+        r3(A_SWPAL | 2u << 30, 0, 3, 1); addi(4, false, true, ZR, 0, 6); u32 *wake = fwd(bcond(EQ));    // -6: có người ngủ chờ
+        bind(still); gate_back();
+        bind(wake); gate_to((void *)api_cs_wake);
+        return true;
+    }
+    if (!strcmp(name, "AcquireSRWLockExclusive")) {
+        mov(4, 0, ZR); w(A_MOVN | 1u << 21 | 0xc000u << 5 | 2);                             // 0x3fffffff
+        r3(A_CASAL | 2u << 30, 2, p, 0); u32 *held = fwd(cbz(4, true, 0)); gate_back();
+        bind(held); gate_to(fn);
+        return true;
+    }
+    if (!strcmp(name, "ReleaseSRWLockExclusive")) {
+        w(A_MOVN | 1u << 21 | 0xc000u << 5 | 2); r3(A_SUB, 1, ZR, 2); r3(A_LDADDAL | 2u << 30, 0, p, 1);
+        r3(A_SUBS, ZR, 0, 2); u32 *wake = fwd(bcond(NE)); gate_back();
+        bind(wake); gate_to((void *)api_srw_wake);
+        return true;
+    }
+    return false;
+}
+#undef AT
 static bool native(const Insn *i) { // cửa API: gọi thẳng hàm C, không qua execute()
     nosave = true;                                                      // địa chỉ hàm C đổi theo từng lần chạy
     if (wow_on) return false;                                           // tham số phải đổi từ khung 32 bit: nt_wow.c lo
@@ -1219,8 +1263,8 @@ static bool native(const Insn *i) { // cửa API: gọi thẳng hàm C, không q
         pop(TA); ret_host();
         return true;
     }
-    lit_load(TB, (u64)fn, 0, false); lit_load(TA, at[cur], 0, false);
-    w(branch_to(A_B, st_native));
+    if (lock_api(name, fn)) return true;
+    gate_to(fn);
     return true;
 }
 static u32 venc[O_COUNT];
@@ -3498,6 +3542,7 @@ bool jit_init(void) {
         __asm__ volatile(".inst 0xd95f8020" : "=r"(got) : "r"(p) : "memory"); // ldapur x0, [x1, #-8]
         low_off = got == 1 ? -256 : 0;
     }
+    lock_fast = opt_on(OPT_CPU_LOCK);
     rcpc3 = rcpc2 && getauxval(AT_HWCAP2) >> 46 & 1 && opt_on(OPT_CPU_L3); // HWCAP2_LRCPC3
     tso_mode = !rcpc || (mode && !strcmp(mode, "dmb")) ? TSO_DMB : mode && !strcmp(mode, "stlr") ? TSO_STLR : TSO_RCPC;
     strict = getenv("VG_TSO_STRICT") != NULL || !opt_on(OPT_CPU_FENCE); vloose = opt_on(OPT_CPU_VEC) && !strict;
@@ -3700,7 +3745,7 @@ void jit_try(const char *how) { // để đo: đổi cách giữ thứ tự ngay
         pthread_mutex_unlock(&mu); return;
     }
     pthread_mutex_lock(&mu); caching = false;
-    if (!strncmp(how, "vecto=", 6)) vloose = how[6] == '1'; else if (!strncmp(how, "l3=", 3)) rcpc3 = how[3] == '1' && getauxval(AT_HWCAP2) >> 46 & 1; else { tso = strcmp(how, "none"); tso_mode = !strcmp(how, "dmb") ? TSO_DMB : !strcmp(how, "stlr") ? TSO_STLR : TSO_RCPC; }
+    if (!strncmp(how, "vecto=", 6)) vloose = how[6] == '1'; else if (!strncmp(how, "l3=", 3)) rcpc3 = how[3] == '1' && getauxval(AT_HWCAP2) >> 46 & 1; else if (!strncmp(how, "khoa=", 5)) lock_fast = how[5] == '1'; else { tso = strcmp(how, "none"); tso_mode = !strcmp(how, "dmb") ? TSO_DMB : !strcmp(how, "stlr") ? TSO_STLR : TSO_RCPC; }
     pthread_mutex_unlock(&mu); jit_flush();
 }
 void jit_map(FILE *f);
