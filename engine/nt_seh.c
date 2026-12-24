@@ -463,7 +463,7 @@ static _Noreturn void fault_entry(void) { // đã rời signal handler, đang �
     in_handler = 0;
     Cpu *c = &self->cpu; Rec r = { 0 }; XCtx xc; Ctx *x = &xc.c; bool bad_jump = false, memory = fault.sig == SIGSEGV || fault.sig == SIGBUS, overflow = false;
     if (memory) {
-        bad_jump = fault.addr - c->rip < 16; // không đọc được chính lệnh cần chạy: nhảy vào chỗ trống
+        bad_jump = fault.addr - c->rip < 16 || c->rip >> 47; // không đọc được chính lệnh cần chạy: nhảy vào chỗ trống. Địa chỉ quá 47 bit thì nhân không cho biết nó là gì (x64 báo 0, ARM64 bỏ byte cao)
         overflow = !bad_jump && guard_hit(fault.addr);
         r.code = overflow ? ST_STACK_OVERFLOW : !bad_jump && vm_guard_hit(fault.addr) ? ST_GUARD_PAGE : ST_ACCESS;
         r.n = 2; r.info[0] = bad_jump ? 8 : (u64)fault.write; r.info[1] = bad_jump ? c->rip : fault.addr;
@@ -838,7 +838,7 @@ typedef struct { i32 to; int kind; u32 action, obj; } UnwindV;       // kind 0: 
 typedef struct { i32 state, floor, ceil; int flags, n_try, n_uw; u64 frame; TryV *tries; UnwindV *uw; } View; // tries và uw nằm chung một vùng cấp phát
 
 typedef struct Catch { struct Catch *up; Mark *mark; u64 frame, obj, info, base; i32 state; } Catch;
-typedef struct { Catch *top; Rec *rec; Ctx *ctx; i32 processing; Rec rec_copy; } CxxThread;
+typedef struct { Catch *top; Rec *rec; Ctx *ctx; i32 processing; Rec rec_copy; void *notes; } CxxThread;
 static CxxThread *cxx(void) { return self->seh ? self->seh : (self->seh = calloc(1, sizeof(CxxThread))); }
 
 static void destroy_object(Cpu *c, u64 obj, u64 info, u64 base) {
@@ -1052,6 +1052,14 @@ API(__DestructExceptionObject) { // (EXCEPTION_RECORD, luôn hủy)
     if (r && r->code == (u32)CXX_CODE && r->n >= 4 && r->info[2]) destroy_object(c, r->info[1], r->info[2], r->info[3]);
     return 0;
 }
+// Vật ném đang nằm trong khối catch nào: danh sách FRAMEINFO { vật, kế tiếp } do nơi gọi cấp chỗ
+typedef struct FrameNote { u64 obj; struct FrameNote *next; } FrameNote;
+API(_CreateFrameInfo) { FrameNote *f = P(FrameNote, 0); CxxThread *t = cxx(); f->obj = arg(c, 1); f->next = t->notes; t->notes = f; return (u64)f; }
+API(_FindAndUnlinkFrame) { CxxThread *t = cxx(); for (FrameNote **p = (FrameNote **)&t->notes; *p; p = &(*p)->next) if (*p == P(FrameNote, 0)) { *p = (*p)->next; break; } return 0; }
+API(_IsExceptionObjectToBeDestroyed) { for (FrameNote *f = cxx()->notes; f; f = f->next) if (f->obj == arg(c, 0)) return 0; return 1; }
+API(__CxxDetectRethrow) { const Rec *r = P(const Rec, 0); return r && r->code == (u32)CXX_CODE && r->n >= 4 && r->info[0] >= CXX_MAGIC && r->info[0] <= CXX_MAGIC + 2 && !r->info[2]; } // "throw;" không mang kiểu
+static _Atomic u64 winrt_oom;
+API(_SetWinRTOutOfMemoryExceptionCallback) { atomic_store(&winrt_oom, arg(c, 0)); return 0; }
 
 #define K(n) { "kernel32", #n, f_##n, NULL }
 #define KN(n) { "kernel32", #n, f_##n, NULL }, { "ntdll", #n, f_##n, NULL }
@@ -1071,6 +1079,7 @@ const Api api_seh[] = {
     KN(__C_specific_handler), C(__C_specific_handler, __C_specific_handler),
     C(__CxxFrameHandler, __CxxFrameHandler3), C(__CxxFrameHandler2, __CxxFrameHandler3), C(__CxxFrameHandler3, __CxxFrameHandler3), C(__CxxFrameHandler4, __CxxFrameHandler4), { "vcruntime140_1", "__CxxFrameHandler4", f___CxxFrameHandler4, NULL }, C(__std_terminate, __std_terminate), C(_CxxThrowException, _CxxThrowException),
     C(__uncaught_exceptions, __uncaught_exceptions), C(__uncaught_exception, __uncaught_exception), C(__processing_throw, __processing_throw),
+    C(_CreateFrameInfo, _CreateFrameInfo), C(_FindAndUnlinkFrame, _FindAndUnlinkFrame), C(_IsExceptionObjectToBeDestroyed, _IsExceptionObjectToBeDestroyed), C(__CxxDetectRethrow, __CxxDetectRethrow), C(_SetWinRTOutOfMemoryExceptionCallback, _SetWinRTOutOfMemoryExceptionCallback),
     C(__AdjustPointer, __AdjustPointer), C(__DestructExceptionObject, __DestructExceptionObject), C(__current_exception, __current_exception), C(__current_exception_context, __current_exception_context),
     { 0 }
 };
