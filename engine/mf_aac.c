@@ -187,7 +187,7 @@ static void stereo(Aac *a, int mask) {
         const int cb = r->cb[g * 16 + k], i0 = of[k], i1 = of[k + 1]; const bool ms = mask == 2 || (mask == 1 && a->ms[g * 16 + k]);
         for (int w = w0; w < w0 + l->glen[g]; w++) {
             float *L = l->x + w * 128, *R = r->x + w * 128;
-            if (cb >= 14) { const float s = (float)pow(0.5, 0.25 * r->sf[g * 16 + k]) * ((cb == 14) != (mask == 1 && ms) ? -1.f : 1.f); for (int i = i0; i < i1; i++) R[i] = L[i] * s; }
+            if (cb >= 14) { const float s = (float)pow(0.5, 0.25 * r->sf[g * 16 + k]) * ((cb == 14) != (mask && ms) ? -1.f : 1.f); for (int i = i0; i < i1; i++) R[i] = L[i] * s; }
             else if (ms && cb != 13 && l->cb[g * 16 + k] != 13) for (int i = i0; i < i1; i++) { const float m = L[i], s = R[i]; L[i] = m + s; R[i] = m - s; }
         }
     }

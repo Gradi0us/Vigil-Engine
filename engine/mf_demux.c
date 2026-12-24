@@ -382,6 +382,7 @@ Dec *dec_open(Media *m, int k, const char **why) {
     } else if (t->codec == CC4('A','A','C',' ')) { d->aac = t->extra_n ? aac_new(t->extra, t->extra_n) : aac_new_plain(t->rate, t->ch); if (!d->aac) e = "AAC kiểu lạ (chỉ có AAC-LC)"; }
     else if (t->codec == CC4('M','P','3',' ')) d->mp3 = mp3_new();
     else if (t->codec != CC4('P','C','M',' ') && t->codec != CC4('F','L','T',' ') && t->codec != CC4('I','M','A',' ') && t->codec != CC4('M','S','A','D')) { char c[5] = { 0 }; for (int i = 0; i < 4; i++) { const u8 b = (u8)(t->codec >> (i * 8)); c[i] = b >= 32 && b < 127 ? (char)b : '?'; } snprintf(msg, sizeof msg, "codec %s: chưa giải mã được", c); e = msg; }
+    if (d->aac) { m->trk[k].ch = aac_channels(d->aac); m->trk[k].rate = aac_rate(d->aac); } // tệp ghi một đằng, luồng một nẻo: tin luồng
     if (e || (!d->h && t->kind == TRK_VIDEO)) { if (why) *why = e ? e : "hết bộ nhớ"; dec_free(d); return NULL; }
     if (t->kind == TRK_AUDIO) { d->pcm_cap = MAX(8192, MAX(t->per_block, t->rate / 10)) * 8; d->pcm = malloc((size_t)d->pcm_cap * sizeof(float)); if (!d->pcm) { dec_free(d); return NULL; } }
     return d;
@@ -417,7 +418,12 @@ int dec_audio(Dec *d, const float **pcm, i64 *pts) {
         const Unit *u = &t->u[d->next++]; const u8 *p = unit_load(d, u); int n = 0;
         if (!p) return 0;
         if (d->aac) n = aac_decode(d->aac, p, u->size, d->pcm);
-        else if (d->mp3) { n = mp3_decode(d->mp3, p, u->size, d->pcm); }
+        else if (d->mp3) {
+            Mp3Head h; n = mp3_decode(d->mp3, p, u->size, d->pcm);
+            if (n > 0 && mp3_head(p, u->size, &h) && h.ch != t->ch) { // tệp đổi số kênh giữa chừng: giữ số kênh đã khai
+                float *q = d->pcm; if (t->ch == 1) for (int i = 0; i < n; i++) q[i] = (q[i * 2] + q[i * 2 + 1]) * 0.5f; else if (t->ch == 2) for (int i = n; i-- > 0;) q[i * 2] = q[i * 2 + 1] = q[i]; else n = 0;
+            }
+        }
         else if (t->codec == CC4('I','M','A',' ')) n = ima_block(p, u->size, t->ch, MIN(t->per_block, d->pcm_cap / t->ch), d->pcm);
         else if (t->codec == CC4('M','S','A','D')) { i16 co[64]; const u32 k = MIN(t->extra_n / 4, 32); for (u32 i = 0; i < k * 2; i++) co[i] = (i16)l16(t->extra + i * 2); n = msadpcm_block(p, u->size, t->ch, MIN(t->per_block, d->pcm_cap / t->ch), co, (int)k, d->pcm); }
         else {
@@ -428,7 +434,7 @@ int dec_audio(Dec *d, const float **pcm, i64 *pts) {
         if (d->from != INT64_MIN) { // tua: cắt phần trước mốc
             const int rate = t->rate; const i64 cut = (d->from - u->pts) * rate / 10000000;
             if (cut >= n) continue;
-            const int ch = d->aac ? aac_channels(d->aac) : t->ch;
+            const int ch = t->ch;
             d->from = INT64_MIN;
             if (cut > 0) { *pcm = d->pcm + cut * ch; *pts = u->pts + cut * 10000000 / rate; return n - (int)cut; }
         }

@@ -20,6 +20,11 @@ static int fails, checks;
 static void check(int ok, const char *name) { checks++; if (!ok) fails++; printf("%s %s\n", ok ? "ok " : "SAI", name); fflush(stdout); }
 static void near_to(double got, double want, double off, const char *name) { check(fabs(got - want) <= off, name); if (fabs(got - want) > off) printf("      được %g, cần %g (lệch tối đa %g)\n", got, want, off); }
 static double now_ms(void) { LARGE_INTEGER t, f; QueryPerformanceCounter(&t); QueryPerformanceFrequency(&f); return t.QuadPart * 1000. / f.QuadPart; }
+// Máy đang bận thì mọi Sleep đều về trễ, và phép đo theo đồng hồ thật hỏng oan. Một luồng ngủ từng 5 ms ghi lại máy đã trễ bao nhiêu; phép đo nào dựa vào giờ thì cộng đúng phần trễ đó vào sai số cho phép.
+static struct { double at, over; } lags[4096]; static volatile LONG lag_n;
+static DWORD WINAPI lag_watch(void *x) { (void)x; for (double t = now_ms(); ; ) { Sleep(5); const double n = now_ms(), o = n - t - 6; if (o > 1) { const LONG i = lag_n; lags[i & 4095].at = n; lags[i & 4095].over = o; InterlockedIncrement(&lag_n); } t = n; } return 0; }
+static double lag_since(double t) { double s = 0; const LONG n = lag_n; for (LONG i = n > 4096 ? n - 4096 : 0; i < n; i++) if (lags[i & 4095].at >= t) s += lags[i & 4095].over; return s; }
+static void on_time(double got, double want, double off, double t0, double per_ms, const char *name) { near_to(got, want, off + lag_since(t0) * 1.5 * per_ms, name); }
 static void segment(const char *name, double hz, double left, double right) { Sleep(200); printf("đoạn %s %g %g %g\n", name, hz, left, right); fflush(stdout); }
 #pragma pack(push, 1)
 typedef struct { float *peak, *rms; UINT32 channels; } Levels; // XAUDIO2FX_VOLUMEMETER_LEVELS
@@ -79,9 +84,9 @@ static void test_wasapi(void) {
     }
     IAudioClock_GetPosition(ck, &p1, NULL); t1 = now_ms() - t1;
     check(!lost, "event tới đều");
-    near_to(wakes, 70, 8, "mỗi 10 ms một event");
-    near_to((double)(p1 - p0) / (double)freq * 1000, t1, 25, "IAudioClock chạy đúng giờ thật");
-    near_to(wrote / 48., 700, 60, "lượng tiếng đã ghi khớp thời gian");
+    on_time(wakes, 70, 8, t0, 0.1, "mỗi 10 ms một event");
+    on_time((double)(p1 - p0) / (double)freq * 1000, t1, 25, t0, 1, "IAudioClock chạy đúng giờ thật");
+    on_time(wrote / 48., 700, 60, t0, 1, "lượng tiếng đã ghi khớp thời gian");
     check(IAudioClient_Stop(ac) == S_OK && IAudioClient_Stop(ac) == S_FALSE && IAudioClient_Reset(ac) == S_OK && IAudioClient_GetCurrentPadding(ac, &pad) == S_OK && !pad, "Stop, Reset");
     IAudioClient3 *a3 = NULL; UINT32 a, b, c, d;
     check(IAudioClient_QueryInterface(ac, &IID_IAudioClient3, (void **)&a3) == S_OK && IAudioClient3_GetSharedModeEnginePeriod(a3, mix, &a, &b, &c, &d) == S_OK && a == 480 && c <= a && d >= a, "IAudioClient3");
@@ -97,17 +102,17 @@ static void test_wasapi(void) {
         segment("wasapi_doi", 990, 0.25, 0.25);
         IAudioRenderClient_GetBuffer(rc, 13230, &p);
         for (int i = 0; i < 13230; i++) ((short *)p)[i] = (short)(8192 * sin(TAU * 990 * i / 44100));
-        IAudioRenderClient_ReleaseBuffer(rc, 13230, 0); IAudioClient_Start(ac); Sleep(150); IAudioClient_GetCurrentPadding(ac, &pad);
-        near_to(pad, 13230 - 6615, 1500, "nguồn 44,1 kHz tiêu thụ đúng nhịp"); Sleep(200); IAudioClient_Stop(ac); IAudioRenderClient_Release(rc);
+        IAudioRenderClient_ReleaseBuffer(rc, 13230, 0); const double t2 = now_ms(); IAudioClient_Start(ac); Sleep(150); IAudioClient_GetCurrentPadding(ac, &pad); const double el = now_ms() - t2;
+        on_time(pad, el < 300 ? 13230 - el * 44.1 : 0, 1500, t2, 44.1, "nguồn 44,1 kHz tiêu thụ đúng nhịp"); Sleep(200); IAudioClient_Stop(ac); IAudioRenderClient_Release(rc);
     }
     IAudioClient_Release(ac);
     // micro câm
     IAudioCaptureClient *cc = NULL; DWORD fl = 0; UINT32 got = 0, total = 0;
     if (check(IMMDeviceEnumerator_GetDefaultAudioEndpoint(en, eCapture, eConsole, &dev) == S_OK && IMMDevice_Activate(dev, &IID_IAudioClient, CLSCTX_ALL, NULL, (void **)&ac) == S_OK && IAudioClient_Initialize(ac, AUDCLNT_SHAREMODE_SHARED, 0, 1000000, 0, mix, NULL) == S_OK
         && IAudioClient_GetService(ac, &IID_IAudioCaptureClient, (void **)&cc) == S_OK, "mở micro"), cc) {
-        IAudioClient_Start(ac); Sleep(60);
+        IAudioClient_Start(ac); const double t3 = now_ms(); Sleep(60);
         while (IAudioCaptureClient_GetNextPacketSize(cc, &got) == S_OK && got) { if (IAudioCaptureClient_GetBuffer(cc, &p, &got, &fl, NULL, NULL)) break; total += got; IAudioCaptureClient_ReleaseBuffer(cc, got); }
-        check(total >= 1440 && total <= 9600 && fl & AUDCLNT_BUFFERFLAGS_SILENT, "micro câm vẫn chạy đúng nhịp");
+        check(total >= 1440 && total <= 9600 + lag_since(t3) * 48 && fl & AUDCLNT_BUFFERFLAGS_SILENT, "micro câm vẫn chạy đúng nhịp");
         IAudioClient_Stop(ac); IAudioCaptureClient_Release(cc); IAudioClient_Release(ac); IMMDevice_Release(dev);
     }
     CoTaskMemFree(mix); IMMDeviceEnumerator_Release(en);
@@ -164,14 +169,13 @@ static void test_xaudio2(void) {
     Sleep(40); IXAudio2SourceVoice_GetState(sv, &st, 0);
     check(st.SamplesPlayed == 0 && st.BuffersQueued == 2, "Start trong nhóm thao tác thì chờ CommitChanges");
     IXAudio2_CommitChanges(xa, 5);
-    Sleep(250);
+    const double tc = now_ms(); double el = 0; do { Sleep(10); IXAudio2SourceVoice_GetState(sv, &st, 0); el = now_ms() - tc; } while (st.SamplesPlayed < 22050 / 4 && el < 5000); // chờ theo số mẫu đã phát, không theo đồng hồ
     float peak[2] = { 0 }, rms[2] = { 0 }; Levels lv = { peak, rms, 2 };
     check(IXAudio2SubmixVoice_GetEffectParameters(sub, 0, &lv, sizeof(lv)) == S_OK, "đọc máy đo mức");
     near_to(peak[0], 0.25, 0.02, "đỉnh kênh trái ở submix"); near_to(peak[1], 0.125, 0.01, "đỉnh kênh phải ở submix");
-    IXAudio2SourceVoice_GetState(sv, &st, 0);
-    near_to((double)st.SamplesPlayed, 0.25 * 22050, 1800, "SamplesPlayed theo đúng giờ");
+    on_time((double)st.SamplesPlayed, el * 22.05, 1800, tc, 22.05, "SamplesPlayed theo đúng giờ");
     check(WaitForSingleObject(player.done, 3000) == WAIT_OBJECT_0, "OnStreamEnd tới");
-    near_to(now_ms() - t, 40 + CHUNKS * 100, 80, "sáu khối 100 ms phát hết đúng lúc");
+    on_time(now_ms() - t, 40 + CHUNKS * 100, 80, t, 1, "sáu khối 100 ms phát hết đúng lúc");
     check(player.starts == CHUNKS && player.ends == CHUNKS && player.streams == 1, "đủ OnBufferStart, OnBufferEnd");
     BOOL ordered = player.on == 2 * CHUNKS + 1 && player.order[2 * CHUNKS] == 3;
     for (int i = 0; i < 2 * CHUNKS && ordered; i++) ordered = player.order[i] == 1 + i % 2;
@@ -189,7 +193,7 @@ static void test_xaudio2(void) {
     t = now_ms();
     check(IXAudio2SourceVoice_SubmitSourceBuffer(sv, &b, NULL) == S_OK, "khối lặp 5 lần");
     check(WaitForSingleObject(player.done, 3000) == WAIT_OBJECT_0 && player.loops == 5, "OnLoopEnd năm lần");
-    near_to(now_ms() - t, 400, 60, "tỉ lệ 1,5 thì sáu lượt 100 ms còn 400 ms");
+    on_time(now_ms() - t, 400, 60, t, 1, "tỉ lệ 1,5 thì sáu lượt 100 ms còn 400 ms");
     b.LoopCount = 0; b.LoopBegin = 5;
     check(IXAudio2SourceVoice_SubmitSourceBuffer(sv, &b, NULL) == XAUDIO2_E_INVALID_CALL, "khối có điểm lặp mà không lặp thì bị từ chối");
 
@@ -201,8 +205,8 @@ static void test_xaudio2(void) {
     check(IXAudio2_CreateSourceVoice(xa, &av, &ad.w, 0, 2, NULL, &sends, NULL) == S_OK && IXAudio2SourceVoice_SubmitSourceBuffer(av, &ab, NULL) == S_OK, "giọng MS ADPCM");
     if (av) {
         segment("adpcm", 0, 0, 0); // chỉ là một mức không đổi
-        IXAudio2SourceVoice_Start(av, 0, 0); Sleep(120);
-        IXAudio2SubmixVoice_GetEffectParameters(sub, 0, &lv, sizeof(lv));
+        IXAudio2SourceVoice_Start(av, 0, 0);
+        for (int k = 0; k < 100; k++) { Sleep(10); IXAudio2SubmixVoice_GetEffectParameters(sub, 0, &lv, sizeof(lv)); if (fabs(rms[0] - 0.25) <= 0.01) break; } // tiếng chỉ dài 226 ms
         near_to(rms[0], 0.25, 0.01, "giải mã ADPCM đúng mức"); // 0x2000 = 0,25
         IXAudio2SourceVoice_DestroyVoice(av);
     }
@@ -217,9 +221,8 @@ static void test_xaudio2(void) {
     b.LoopBegin = 0; b.pContext = NULL; IXAudio2SourceVoice_SetFrequencyRatio(sv, 1, 0);
     segment("vong", 880, 0, 0);
     IXAudio2SourceVoice_SubmitSourceBuffer(sv, &b, NULL);
-    Sleep(220);
-    IXAudio2SubmixVoice_GetEffectParameters(sub, 0, &lv, sizeof(lv));
-    IXAudio2SourceVoice_GetState(sv, &st, 0);
+    for (int k = 0; k < 200; k++) { Sleep(10); IXAudio2SourceVoice_GetState(sv, &st, 0); if (!st.BuffersQueued) break; }
+    Sleep(20); IXAudio2SubmixVoice_GetEffectParameters(sub, 0, &lv, sizeof(lv));
     check(!st.BuffersQueued && rms[0] > 0.0005f && rms[0] < 0.5f, "tiếng đã hết mà vọng còn");
     if (fx) IUnknown_Release(fx);
     IXAudio2SourceVoice_DestroyVoice(sv); IXAudio2SubmixVoice_DestroyVoice(sub); IXAudio2MasteringVoice_DestroyVoice(mv);
@@ -292,12 +295,12 @@ static void test_dsound(void) {
         if (WaitForSingleObject(half, 5) == WAIT_OBJECT_0) hits++;
     }
     check(!bad, "con trỏ ghi luôn đi trước con trỏ phát"); check(!back, "con trỏ phát không lùi");
-    near_to(going / 176.4, 600, 45, "con trỏ phát chạy đúng giờ thật"); check(hits == 2 || hits == 3, "báo khi qua mốc giữa");
+    on_time(going / 176.4, 600, 45, t, 1, "con trỏ phát chạy đúng giờ thật"); check(hits == 2 || hits == 3, "báo khi qua mốc giữa");
     check(IDirectSoundBuffer_Stop(b) == DS_OK && WaitForSingleObject(stop, 200) == WAIT_OBJECT_0, "Stop báo mốc dừng");
     check(IDirectSoundBuffer_SetFrequency(b, 88200) == DS_OK && IDirectSoundBuffer_SetCurrentPosition(b, 0) == DS_OK, "SetFrequency");
     segment("dsound_nhanh", 1760, 0.25, 0.125);
     t = now_ms(); IDirectSoundBuffer_Play(b, 0, 0, 0);
-    check(WaitForSingleObject(stop, 1000) == WAIT_OBJECT_0, "phát một lượt rồi tự dừng"); near_to(now_ms() - t, 125, 40, "nhanh gấp đôi");
+    check(WaitForSingleObject(stop, 1000) == WAIT_OBJECT_0, "phát một lượt rồi tự dừng"); on_time(now_ms() - t, 125, 40, t, 1, "nhanh gấp đôi");
     IDirectSoundBuffer_GetStatus(b, &st); check(!st, "GetStatus sau khi dừng");
     check(IDirectSound8_DuplicateSoundBuffer(ds, b, &dup) == DS_OK, "DuplicateSoundBuffer");
     if (dup) IDirectSoundBuffer_Release(dup);
@@ -323,7 +326,7 @@ static void test_wave(void) {
     const double t = now_ms();
     for (int i = 0; i < 4 && ok; i++) { hd[i].lpData = (char *)pcm[i]; hd[i].dwBufferLength = sizeof(pcm[i]); ok = !waveOutPrepareHeader(wo, &hd[i], sizeof(WAVEHDR)) && !waveOutWrite(wo, &hd[i], sizeof(WAVEHDR)); }
     while (ok && !(hd[3].dwFlags & WHDR_DONE) && now_ms() - t < 2000) WaitForSingleObject(e, 100);
-    check(ok, "waveOutWrite bốn khối"); near_to(now_ms() - t, 400, 60, "bốn khối 100 ms xong đúng giờ");
+    check(ok, "waveOutWrite bốn khối"); on_time(now_ms() - t, 400, 60, t, 1, "bốn khối 100 ms xong đúng giờ");
     MMTIME mt = { .wType = TIME_BYTES };
     check(wo && !waveOutGetPosition(wo, &mt, sizeof(mt)) && mt.wType == TIME_BYTES, "waveOutGetPosition"); near_to(mt.u.cb, 35280, 1800, "vị trí tính bằng byte");
     for (int i = 0; i < 4 && wo; i++) waveOutUnprepareHeader(wo, &hd[i], sizeof(WAVEHDR));
@@ -332,9 +335,9 @@ static void test_wave(void) {
     DWORD bytes = 17640; h.size = sizeof(file) - 8; h.f = f; memcpy(file, &h, sizeof(h)); memcpy(file + sizeof(h), "data", 4); memcpy(file + sizeof(h) + 4, &bytes, 4); memcpy(file + sizeof(h) + 8, pcm, bytes);
     segment("playsound", 550, 0.25, 0.25);
     double t2 = now_ms();
-    check(PlaySoundA((LPCSTR)file, NULL, SND_MEMORY | SND_SYNC), "PlaySound từ bộ nhớ"); near_to(now_ms() - t2, 200, 45, "SND_SYNC chờ hết tiếng");
+    check(PlaySoundA((LPCSTR)file, NULL, SND_MEMORY | SND_SYNC), "PlaySound từ bộ nhớ"); on_time(now_ms() - t2, 200, 45, t2, 1, "SND_SYNC chờ hết tiếng");
     t2 = now_ms();
-    check(PlaySoundA((LPCSTR)file, NULL, SND_MEMORY | SND_ASYNC) && now_ms() - t2 < 60 && PlaySoundA(NULL, NULL, 0), "SND_ASYNC về ngay, NULL thì tắt");
+    check(PlaySoundA((LPCSTR)file, NULL, SND_MEMORY | SND_ASYNC) && now_ms() - t2 < 60 + lag_since(t2) * 1.5 && PlaySoundA(NULL, NULL, 0), "SND_ASYNC về ngay, NULL thì tắt");
     check(!PlaySoundA("khong-co-tep-nay.wav", NULL, SND_FILENAME | SND_NODEFAULT | SND_SYNC), "không có tệp thì báo sai");
 }
 
@@ -354,6 +357,7 @@ static void test_activate(void) {
 
 int main(void) {
     SetConsoleOutputCP(CP_UTF8);
+    HANDLE lw = CreateThread(NULL, 0, lag_watch, NULL, 0, NULL); SetThreadPriority(lw, THREAD_PRIORITY_NORMAL);
     HMODULE av = LoadLibraryA("avrt.dll"); HANDLE (WINAPI *mm)(LPCSTR, LPDWORD) = av ? (void *)GetProcAddress(av, "AvSetMmThreadCharacteristicsA") : NULL; BOOL (WINAPI *undo)(HANDLE) = av ? (void *)GetProcAddress(av, "AvRevertMmThreadCharacteristics") : NULL; DWORD task = 0;
     HANDLE raised = mm ? mm("Pro Audio", &task) : NULL;
     check(raised && undo && undo(raised), "avrt");

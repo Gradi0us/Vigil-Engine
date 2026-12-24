@@ -3,6 +3,8 @@
 // Tệp hỏng không được làm sập: mọi chỉ số đọc từ luồng bit đều bị chặn, hết dữ liệu thì đọc ra số 0, macroblock thiếu lấy từ ảnh trước.
 #pragma GCC optimize("O3", "wrapv") // số nguyên tràn vì tệp hỏng thì cuộn vòng, không phải lỗi
 #include "mf_dec.h"
+#include "bo_nho.h"
+#include "mf_simd.h"
 
 #define INL static inline __attribute__((always_inline))
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
@@ -29,7 +31,7 @@ INL u32 te(Bits *b, int max) { return max > 1 ? ue(b) : !get(b, 1); }
 
 // ======== bảng ========
 
-static const i8 ctx_init[4][460][2] = { // bảng 9-12 tới 9-33 của H.264, chỉ phần ảnh nguyên khung: I, rồi cabac_init_idc 0, 1, 2
+static const i8 ctx_init[4][460][2] = {
     {
         {20,-15}, {2,54}, {3,74}, {20,-15}, {2,54}, {3,74}, {-28,127}, {-23,104}, {-6,53}, {-1,54}, {7,51}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64},
         {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64},
@@ -101,8 +103,8 @@ static const i8 ctx_init[4][460][2] = { // bảng 9-12 tới 9-33 của H.264, c
         {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64},
         {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64},
         {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {25,32},
-        {21,49}, {21,54}, {-5,85}, {-6,81}, {-10,77}, {-7,81}, {-17,80}, {-18,73}, {-4,74}, {-10,83}, {-9,71}, {-9,67}, {-1,61}, {-8,66}, {-14,66}, {0,59}, {2,59}, {21,-13}, {33,-14}, {39,-7},
-        {46,-2}, {51,2}, {60,6}, {61,17}, {55,34}, {42,62}, {-6,66}, {-7,35}, {-7,42}, {-8,45}, {-5,48}, {-12,56}, {-6,60}, {-5,62}, {-8,66}, {-8,76}, {0,64}, {0,64}, {0,64}, {0,64},
+        {21,49}, {21,54}, {-5,85}, {-6,81}, {-10,77}, {-7,81}, {-17,80}, {-18,73}, {-4,74}, {-10,83}, {-9,71}, {-9,67}, {-1,61}, {-8,66}, {-14,66}, {0,59}, {2,59}, {17,-10}, {32,-13}, {42,-9},
+        {49,-5}, {53,0}, {64,3}, {68,10}, {66,27}, {47,57}, {-5,71}, {0,24}, {-1,36}, {-2,42}, {-2,52}, {-9,57}, {-6,63}, {-4,65}, {-4,67}, {-7,82}, {0,64}, {0,64}, {0,64}, {0,64},
         {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64}, {0,64},
     },
     {
@@ -167,7 +169,7 @@ static u8 zig4[16], zig8[64];
 
 typedef struct { u8 len, val; } Vlc;
 static Vlc vlc_token[3][1 << 14], vlc_token0_long[1 << 7], vlc_cdc[256], vlc_tz[15][512], vlc_tzc[3][8], vlc_run[6][8]; // token: nC 0..1 có mã 16 bit, tra hai bước
-static u8 cabac_init_state[4][52][460], next_mps[128], next_lps[128];
+static u8 cabac_init_state[4][52][460], next_state[2][128];
 
 static void vlc_fill(Vlc *t, int bits, const u8 *len, const u8 *code, int n) {
     for (int i = 0; i < n; i++) if (len[i] && len[i] <= bits) {
@@ -187,9 +189,9 @@ static void tables_init(void) {
     for (int t = 0; t < 3; t++) vlc_fill(vlc_tzc[t], 3, tzc_len[t], tzc_code[t], 4 - t);
     for (int t = 0; t < 6; t++) vlc_fill(vlc_run[t], 3, run_len[t], run_code[t], t + 2);
     for (int s = 0; s < 64; s++) for (int m = 0; m < 2; m++) {
-        next_mps[s * 2 + m] = (u8)(MIN(s + 1, 62) * 2 + m);
-        if (s == 63) next_mps[s * 2 + m] = (u8)(126 + m);
-        next_lps[s * 2 + m] = (u8)(lps_next[s] * 2 + (s ? m : !m));
+        next_state[0][s * 2 + m] = (u8)(MIN(s + 1, 62) * 2 + m);
+        if (s == 63) next_state[0][s * 2 + m] = (u8)(126 + m);
+        next_state[1][s * 2 + m] = (u8)(lps_next[s] * 2 + (s ? m : !m));
     }
     for (int t = 0; t < 4; t++) for (int qp = 0; qp < 52; qp++) for (int i = 0; i < 460; i++) {
         const int p = clip3(1, 126, ((ctx_init[t][i][0] * qp) >> 4) + ctx_init[t][i][1]);
@@ -200,7 +202,7 @@ static void tables_init(void) {
 // ======== CABAC ========
 
 typedef struct { u64 val; u32 range; int left; const u8 *p, *end; u8 st[460]; } Cabac; // val giữ 9 + left bit
-static void cabac_refill(Cabac *c) {
+INL void cabac_refill(Cabac *c) {
     u32 v = 0;
     if (c->p + 4 <= c->end) { memcpy(&v, c->p, 4); v = __builtin_bswap32(v); }
     else for (int i = 0; i < 4; i++) v = v << 8 | (c->p + i < c->end ? c->p[i] : 0);
@@ -212,31 +214,28 @@ static bool cabac_start(Cabac *c, const u8 *p, const u8 *end) {
     cabac_refill(c);
     return true;
 }
-INL int cabac(Cabac *c, int ctx) {
-    const u32 s = c->st[ctx], lps = lps_range[s >> 1][c->range >> 6 & 3];
-    u32 r = c->range - lps;
-    int bit = s & 1;
-    const u64 edge = (u64)r << c->left;
-    if (__builtin_expect(c->val < edge, 1)) {
-        c->st[ctx] = next_mps[s];
-        if (r >= 256) { c->range = r; return bit; }
-        c->range = r << 1; c->left--;
-    } else {
-        c->val -= edge; bit ^= 1;
-        const int k = __builtin_clz(lps) - 23;
-        c->range = lps << k; c->left -= k; c->st[ctx] = next_lps[s];
-    }
-    if (c->left < 8) cabac_refill(c);
+// Không rẽ nhánh theo bit đọc ra: bit của hệ số gần như ngẫu nhiên, đoán sai một lần đắt hơn cả phép tính
+typedef struct { u64 val; u32 range; int left; } Reg;     // bản chép trong thanh ghi khi đọc nhiều bit liền
+INL int cabac_reg(Cabac *c, Reg *r, u8 *st) {
+    const u32 s = *st, lps = lps_range[s >> 1][r->range >> 6 & 3], mps = r->range - lps;
+    const u64 edge = (u64)mps << r->left; const u32 low = -(u32)(r->val >= edge);
+    const u32 g = mps ^ ((mps ^ lps) & low); const int k = __builtin_clz(g) - 23;
+    r->val -= edge & -(u64)(low & 1); r->range = g << k; r->left -= k;
+    *st = next_state[low & 1][s];
+    if (__builtin_expect(r->left < 8, 0)) { c->val = r->val; c->left = r->left; cabac_refill(c); r->val = c->val; r->left = c->left; }
+    return (int)((s ^ low) & 1);
+}
+INL int bypass_reg(Cabac *c, Reg *r) {
+    r->left--;
+    const u64 edge = (u64)r->range << r->left; const bool bit = r->val >= edge;
+    r->val -= edge & -(u64)bit;
+    if (__builtin_expect(r->left < 8, 0)) { c->val = r->val; c->left = r->left; cabac_refill(c); r->val = c->val; r->left = c->left; }
     return bit;
 }
-INL int bypass(Cabac *c) {
-    c->left--;
-    const u64 edge = (u64)c->range << c->left;
-    const int bit = c->val >= edge;
-    if (bit) c->val -= edge;
-    if (c->left < 8) cabac_refill(c);
-    return bit;
-}
+#define REG_IN(c) Reg R_ = { (c)->val, (c)->range, (c)->left }
+#define REG_OUT(c) ((c)->val = R_.val, (c)->range = R_.range, (c)->left = R_.left)
+INL int cabac(Cabac *c, int ctx) { REG_IN(c); const int b = cabac_reg(c, &R_, &c->st[ctx]); REG_OUT(c); return b; }
+INL int bypass(Cabac *c) { REG_IN(c); const int b = bypass_reg(c, &R_); REG_OUT(c); return b; }
 static int cabac_end(Cabac *c) { // mã kết thúc
     c->range -= 2;
     if (c->val >= (u64)c->range << c->left) return 1;
@@ -248,7 +247,7 @@ static int cabac_end(Cabac *c) { // mã kết thúc
 
 typedef struct {
     bool ok; int profile, level, id, log2_fn, poc_type, log2_poc; bool delta_zero; int off_nonref, off_tb, ncycle; i32 cycle[256];
-    int refs, mbw, mbh, crop[4]; bool gaps, frame_only, d8inf, mono, vui_reorder; int reorder, dpb, matrix, sar_w, sar_h; bool full; double fps;
+    int refs, mbw, mbh, crop[4]; bool gaps, frame_only, mbaff, d8inf, mono, vui_reorder; int reorder, dpb, matrix, sar_w, sar_h; bool full; double fps;
     bool scaling; u8 l4[6][16], l8[2][64];
 } Sps;
 typedef struct {
@@ -274,7 +273,7 @@ struct H264 {
     Sps sps[32]; Pps *pps[256]; const Sps *s; const Pps *p; int cur_sps; Sps act;
     int nal_len; bool avcc, open, any;
     int mbw, mbh, ls, cs; u32 mbn;
-    Pic *pics[36], *cur; int npic; i32 next_id;
+    Pic *pics[36], *cur; int npic; size_t pic_bytes; i32 next_id;
     Mb *mb; u8 (*mvd[2])[16][2]; SliceInfo *sl; int nsl, capsl; u32 done;
     u8 *rbsp; size_t rbsp_cap;
     i64 epoch, pts;
@@ -350,10 +349,10 @@ static void read_sps(H264 *h, Bits *b) {
     s->refs = (int)ue(b); s->gaps = get(b, 1);
     const u32 w = ue(b) + 1, hh = ue(b) + 1;
     s->frame_only = get(b, 1);
-    if (!s->frame_only) get(b, 1);
+    if (!s->frame_only) s->mbaff = get(b, 1);
     s->mbw = (int)w; s->mbh = (int)hh * (s->frame_only ? 1 : 2);
     s->d8inf = get(b, 1);
-    if (get(b, 1)) for (int i = 0; i < 4; i++) s->crop[i] = (int)ue(b) * 2;
+    if (get(b, 1)) for (int i = 0; i < 4; i++) s->crop[i] = (int)ue(b) * (i > 1 && !s->frame_only ? 4 : 2);
     s->matrix = 2; s->sar_w = s->sar_h = 1;
     if (get(b, 1)) {                               // VUI
         if (get(b, 1)) {
@@ -373,9 +372,8 @@ static void read_sps(H264 *h, Bits *b) {
         if (get(b, 1)) { get(b, 1); ue(b); ue(b); ue(b); ue(b); const u32 r = ue(b), d = ue(b); if (r <= 16 && d <= 16 && b->at <= b->bits) { s->vui_reorder = true; s->reorder = (int)r; s->dpb = (int)d; } }
     }
     if (s->log2_fn > 16 || s->log2_poc > 16 || s->refs > 16 || w > 512 || hh > 512 || s->mbw * s->mbh > 139264 / 2) { h->why = "SPS hỏng"; return; }
-    if (s->crop[0] + s->crop[1] >= s->mbw * 16 || s->crop[2] + s->crop[3] >= s->mbh * 16) memset(s->crop, 0, sizeof s->crop);
+    if ((s->crop[0] | s->crop[1] | s->crop[2] | s->crop[3]) >> 16 || s->crop[0] + s->crop[1] >= s->mbw * 16 || s->crop[2] + s->crop[3] >= s->mbh * 16) memset(s->crop, 0, sizeof s->crop);
     if (chroma > 1 || depth) { h->why = "H.264 10 bit, 4:2:2, 4:4:4 hoặc không mất dữ liệu: chưa giải mã được"; return; }
-    if (!s->frame_only) { h->why = "H.264 xen kẽ (interlace): chưa giải mã được"; }
     static const struct { u8 level; int mbs; } cap[] = { {9,396},{10,396},{11,900},{12,2376},{13,2376},{20,2376},{21,4752},{22,8100},{30,8100},{31,18000},{32,20480},{40,32768},{41,32768},{42,34816},{50,110400},{51,184320},{52,184320} };
     int mbs = 184320;
     for (size_t i = 0; i < sizeof cap / sizeof *cap; i++) if (cap[i].level == s->level) { mbs = cap[i].mbs; break; }
@@ -421,7 +419,7 @@ static void read_pps(H264 *h, Bits *b) {
 
 // ======== kho ảnh ========
 
-static void pics_free(H264 *h) { for (int i = 0; i < h->npic; i++) { free(h->pics[i]->mem); free(h->pics[i]); } h->npic = 0; h->cur = NULL; }
+static void pics_free(H264 *h) { for (int i = 0; i < h->npic; i++) { ram_add(RAM_MEDIA, -(i64)h->pic_bytes); free(h->pics[i]->mem); free(h->pics[i]); } h->npic = 0; h->cur = NULL; }
 static void release_unused(H264 *h) { for (int i = 0; i < h->npic; i++) { Pic *p = h->pics[i]; if (p != h->cur && p->state == REF_NONE && !p->wait && !p->lent) p->busy = false; } }
 static Pic *pic_new(H264 *h) {
     release_unused(h);
@@ -432,8 +430,9 @@ static Pic *pic_new(H264 *h) {
         p = calloc(1, sizeof *p);
         if (!p) return NULL;
         const size_t y = (size_t)h->ls * (size_t)h->mbh * 16, c = y / 4, n4 = h->mbn * 16, n8 = h->mbn * 4;
-        p->mem = malloc(y + 2 * c + n4 * 8 + n8 * 8 + n8 * 2 + h->mbn + 128);
+        h->pic_bytes = y + 2 * c + n4 * 8 + n8 * 8 + n8 * 2 + h->mbn + 128; p->mem = malloc(h->pic_bytes);
         if (!p->mem) { free(p); return NULL; }
+        ram_add(RAM_MEDIA, (i64)h->pic_bytes);
         u8 *q = (u8 *)(((uintptr_t)p->mem + 63) & ~(uintptr_t)63);
         memset(q, 128, y + 2 * c);
         p->pl[0] = q; p->pl[1] = q + y; p->pl[2] = q + y + c; q += y + 2 * c;
@@ -525,6 +524,11 @@ bool h264_get(H264 *h, VidFrame *f, bool drain) {
     if (!h->s) return false;
     int n = 0; Pic *p = NULL; i64 newest = -1;
     for (int i = 0; i < h->npic; i++) { Pic *q = h->pics[i]; if (!q->busy || !q->wait) continue; n++; if (!p || q->order < p->order) p = q; newest = MAX(newest, q->order >> 33); }
+    if (!p && drain) { // hết phim: trả ngay những ảnh không ai cần nữa
+        release_unused(h); int k = 0;
+        for (int i = 0; i < h->npic; i++) { Pic *q = h->pics[i]; if (q->busy) h->pics[k++] = q; else { ram_add(RAM_MEDIA, -(i64)h->pic_bytes); free(q->mem); free(q); } }
+        h->npic = k;
+    }
     if (!p || (!drain && n <= h->s->reorder && p->order >> 33 >= newest)) return false;
     p->wait = false; p->lent = true;
     const Sps *s = h->s;
@@ -663,9 +667,10 @@ static void slice(H264 *h, Bits *b, int nal_type, int nal_ref) {
     const u32 first = ue(b), type = ue(b), pid = ue(b);
     if (type > 9 || pid > 255 || !h->pps[pid] || !h->pps[pid]->ok) return;
     const Pps *p = h->pps[pid]; const Sps *s = &h->sps[p->sps];
-    if (!s->ok || !s->frame_only) return;
+    if (!s->ok) return;
     if (type % 5 > 2) { h->why = "H.264 lát SP/SI: không hỗ trợ"; return; }
     const int idr = nal_type == 5, fn = (int)get(b, s->log2_fn);
+    if (!s->frame_only && (get(b, 1) || s->mbaff)) { h->why = "H.264 xen kẽ (interlace): chưa giải mã được"; return; } // cho phép xen kẽ mà ảnh nào cũng nguyên khung thì vẫn chạy
     int idr_id = 0, lsb = 0, db = 0, dp[2] = { 0, 0 };
     if (idr) idr_id = (int)ue(b);
     if (!s->poc_type) { lsb = (int)get(b, s->log2_poc); if (p->bottom_poc) db = se(b); }
@@ -843,30 +848,31 @@ static int cabac_block(H264 *h, int cat, int cbf, int max, const u8 *zz, const i
     static const u8 sig_off[6] = { 0, 15, 29, 44, 47, 0 }, abs_off[6] = { 0, 10, 20, 30, 39, 0 };
     Cabac *c = &h->c;
     if (cat != 5 && !cabac(c, 85 + cat * 4 + cbf)) return 0;
-    int pos[64], n = 0;
+    u8 *const st = c->st; int pos[64], n = 0; REG_IN(c);
     if (cat == 5) {
         int i = 0;
-        for (; i < 63; i++) if (cabac(c, 402 + sig8_ctx[i])) { pos[n++] = i; if (cabac(c, 417 + last8_ctx[i])) break; }
+        for (; i < 63; i++) if (cabac_reg(c, &R_, st + 402 + sig8_ctx[i])) { pos[n++] = i; if (cabac_reg(c, &R_, st + 417 + last8_ctx[i])) break; }
         if (i == 63) pos[n++] = 63;
     } else {
         const int s = 105 + sig_off[cat], l = 166 + sig_off[cat]; int i = 0;
-        for (; i < max - 1; i++) { const int k = cat == 3 ? MIN(i, 2) : i; if (cabac(c, s + k)) { pos[n++] = i; if (cabac(c, l + k)) break; } }
+        for (; i < max - 1; i++) { const int k = cat == 3 ? MIN(i, 2) : i; if (cabac_reg(c, &R_, st + s + k)) { pos[n++] = i; if (cabac_reg(c, &R_, st + l + k)) break; } }
         if (i == max - 1) pos[n++] = i;
     }
     const int ab = cat == 5 ? 426 : 227 + abs_off[cat], top = cat == 3 ? 3 : 4;
     int eq1 = 0, gt1 = 0;
     for (int i = n - 1; i >= 0; i--) {
         int v = 1;
-        if (cabac(c, ab + (gt1 ? 0 : MIN(4, 1 + eq1)))) {
+        if (cabac_reg(c, &R_, st + ab + (gt1 ? 0 : MIN(4, 1 + eq1)))) {
             const int k = ab + 5 + MIN(top, gt1);
-            for (v = 2; v < 15 && cabac(c, k); v++) ;
-            if (v == 15) { int e = 0; while (bypass(c) && e < 20) { v += 1 << e; e++; } while (e--) v += bypass(c) << e; }
+            for (v = 2; v < 15 && cabac_reg(c, &R_, st + k); v++) ;
+            if (v == 15) { int e = 0; while (bypass_reg(c, &R_) && e < 20) { v += 1 << e; e++; } while (e--) v += bypass_reg(c, &R_) << e; }
             gt1++;
         } else eq1++;
-        if (bypass(c)) v = -v;
+        if (bypass_reg(c, &R_)) v = -v;
         const int at = zz[pos[i]];
         out[at] = (i16)(dq ? dqs == 4 ? (v * dq[at] + 8) >> 4 : (v * dq[at] + 32) >> 6 : v);
     }
+    REG_OUT(c);
     return n;
 }
 
@@ -941,38 +947,49 @@ static bool residual(H264 *h, int cbp) { // đọc mọi hệ số của macrobl
 
 // ======== biến đổi ngược ========
 
-static void idct4(u8 *d, int s, i16 *c) {
-    int t[16];
-    for (int i = 0; i < 4; i++) { const i16 *q = c + i * 4; const int a = q[0] + q[2], b = q[0] - q[2], e = (q[1] >> 1) - q[3], f = q[1] + (q[3] >> 1); t[i * 4] = a + f; t[i * 4 + 1] = b + e; t[i * 4 + 2] = b - e; t[i * 4 + 3] = a - f; }
-    for (int i = 0; i < 4; i++) {
-        const int a = t[i] + t[8 + i], b = t[i] - t[8 + i], e = (t[4 + i] >> 1) - t[12 + i], f = t[4 + i] + (t[12 + i] >> 1);
-        d[i] = clip8(d[i] + ((a + f + 32) >> 6)); d[s + i] = clip8(d[s + i] + ((b + e + 32) >> 6)); d[2 * s + i] = clip8(d[2 * s + i] + ((b - e + 32) >> 6)); d[3 * s + i] = clip8(d[3 * s + i] + ((a - f + 32) >> 6));
-    }
+static void idct4(u8 *d, int s, i16 *c) { // chuyển vị rồi làm bốn hàng một lúc
+    W a = ldw(c), b = ldw(c + 8), t0 = zip16l(a, b), t1 = zip16h(a, b), r01 = zip16l(t0, t1), r23 = zip16h(t0, t1);
+    // r01: cột 0 rồi cột 1 (bốn hàng mỗi cột), r23: cột 2 rồi cột 3
+#define STEP4() do { const W x0 = r01, x1 = zip64h(r01, r01), x2 = r23, x3 = zip64h(r23, r23), p = x0 + x2, q = x0 - x2, e = (x1 >> 1) - x3, f = x1 + (x3 >> 1); \
+        const W o0 = p + f, o1 = q + e, o2 = q - e, o3 = p - f; r01 = zip64l(o0, o1); r23 = zip64l(o2, o3); } while (0)
+    STEP4();
+    t0 = zip16l(r01, r23); t1 = zip16h(r01, r23); r01 = zip16l(t0, t1); r23 = zip16h(t0, t1);
+    STEP4();
+    r01 = (r01 + dup(32)) >> 6; r23 = (r23 + dup(32)) >> 6;
+    const W d01 = wlo((B)zip32l((W)ld4(d), (W)ld4(d + s))), d23 = wlo((B)zip32l((W)ld4(d + 2 * s), (W)ld4(d + 3 * s)));
+    const B o = pack(d01 + r01, d23 + r23); u8 z[16]; stb(z, o);
+    memcpy(d, z, 4); memcpy(d + s, z + 4, 4); memcpy(d + 2 * s, z + 8, 4); memcpy(d + 3 * s, z + 12, 4);
     memset(c, 0, 32);
 }
-static void dc_add(u8 *d, int s, int dc, int n) { const int v = (dc + 32) >> 6; for (int y = 0; y < n; y++) for (int x = 0; x < n; x++) d[y * s + x] = clip8(d[y * s + x] + v); }
+static void dc_add(u8 *d, int s, int dc, int n) {
+    const W v = dup((dc + 32) >> 6);
+    if (n == 8) for (int y = 0; y < 8; y++, d += s) { const W o = ld8w(d) + v; st8(d, pack(o, o)); }
+    else for (int y = 0; y < 4; y++, d += s) { const W o = wlo(ld4(d)) + v; st4(d, pack(o, o)); }
+}
 #define BUTTERFLY8(I, O) do { \
-    const int a0 = I(0) + I(4), a2 = I(0) - I(4), a4 = (I(2) >> 1) - I(6), a6 = I(2) + (I(6) >> 1); \
-    const int b0 = a0 + a6, b2 = a2 + a4, b4 = a2 - a4, b6 = a0 - a6; \
-    const int a1 = -I(3) + I(5) - I(7) - (I(7) >> 1), a3 = I(1) + I(7) - I(3) - (I(3) >> 1), a5 = -I(1) + I(7) + I(5) + (I(5) >> 1), a7 = I(3) + I(5) + I(1) + (I(1) >> 1); \
-    const int b1 = a1 + (a7 >> 2), b7 = a7 - (a1 >> 2), b3 = a3 + (a5 >> 2), b5 = (a3 >> 2) - a5; \
+    const W a0 = I(0) + I(4), a2 = I(0) - I(4), a4 = (I(2) >> 1) - I(6), a6 = I(2) + (I(6) >> 1); \
+    const W b0 = a0 + a6, b2 = a2 + a4, b4 = a2 - a4, b6 = a0 - a6; \
+    const W a1 = -I(3) + I(5) - I(7) - (I(7) >> 1), a3 = I(1) + I(7) - I(3) - (I(3) >> 1), a5 = -I(1) + I(7) + I(5) + (I(5) >> 1), a7 = I(3) + I(5) + I(1) + (I(1) >> 1); \
+    const W b1 = a1 + (a7 >> 2), b7 = a7 - (a1 >> 2), b3 = a3 + (a5 >> 2), b5 = (a3 >> 2) - a5; \
     O(0, b0 + b7); O(7, b0 - b7); O(1, b2 + b5); O(6, b2 - b5); O(2, b4 + b3); O(5, b4 - b3); O(3, b6 + b1); O(4, b6 - b1); } while (0)
+VI void turn8(W r[8]) { // chuyển vị 8x8
+    const W a0 = zip16l(r[0], r[4]), a1 = zip16h(r[0], r[4]), a2 = zip16l(r[1], r[5]), a3 = zip16h(r[1], r[5]), a4 = zip16l(r[2], r[6]), a5 = zip16h(r[2], r[6]), a6 = zip16l(r[3], r[7]), a7 = zip16h(r[3], r[7]);
+    const W b0 = zip16l(a0, a4), b1 = zip16h(a0, a4), b2 = zip16l(a1, a5), b3 = zip16h(a1, a5), b4 = zip16l(a2, a6), b5 = zip16h(a2, a6), b6 = zip16l(a3, a7), b7 = zip16h(a3, a7);
+    r[0] = zip16l(b0, b4); r[1] = zip16h(b0, b4); r[2] = zip16l(b1, b5); r[3] = zip16h(b1, b5); r[4] = zip16l(b2, b6); r[5] = zip16h(b2, b6); r[6] = zip16l(b3, b7); r[7] = zip16h(b3, b7);
+}
 static void idct8(u8 *d, int s, i16 *c) {
-    int t[64];
-    for (int i = 0; i < 8; i++) {
-#define I_(k) c[i * 8 + (k)]
-#define O_(k, v) t[i * 8 + (k)] = (v)
-        BUTTERFLY8(I_, O_);
+    W r[8], t[8];
+    for (int i = 0; i < 8; i++) r[i] = ldw(c + i * 8);
+    turn8(r);
+#define I_(k) r[k]
+#define O_(k, v) t[k] = (v)
+    BUTTERFLY8(I_, O_);
+    turn8(t);
+    memcpy(r, t, sizeof r);
+    BUTTERFLY8(I_, O_);
 #undef I_
 #undef O_
-    }
-    for (int i = 0; i < 8; i++) {
-#define I_(k) t[(k) * 8 + i]
-#define O_(k, v) d[(k) * s + i] = clip8(d[(k) * s + i] + (((v) + 32) >> 6))
-        BUTTERFLY8(I_, O_);
-#undef I_
-#undef O_
-    }
+    for (int i = 0; i < 8; i++, d += s) { const W o = ld8w(d) + ((t[i] + dup(32)) >> 6); st8(d, pack(o, o)); }
     memset(c, 0, 128);
 }
 
@@ -1099,15 +1116,37 @@ static bool predc(u8 *d, int s, int mode, bool l, bool t, bool tl) {
 // ======== bù chuyển động ========
 
 #define TAP(a, b, c, d, e, f) ((a) - 5 * (b) + 20 * (c) + 20 * (d) - 5 * (e) + (f))
-INL void mc_h(u8 *d, const u8 *s, int ss, int w, int h) { for (int y = 0; y < h; y++, d += 16, s += ss) for (int x = 0; x < w; x++) d[x] = clip8((TAP(s[x - 2], s[x - 1], s[x], s[x + 1], s[x + 2], s[x + 3]) + 16) >> 5); }
-INL void mc_v(u8 *d, const u8 *s, int ss, int w, int h) { for (int y = 0; y < h; y++, d += 16, s += ss) for (int x = 0; x < w; x++) d[x] = clip8((TAP(s[x - 2 * ss], s[x - ss], s[x], s[x + ss], s[x + 2 * ss], s[x + 3 * ss]) + 16) >> 5); }
-INL void mc_hv(u8 *d, const u8 *s, int ss, int w, int h) {
-    i16 t[21 * 16]; const u8 *q = s - 2 * ss;
-    for (int y = 0; y < h + 5; y++, q += ss) for (int x = 0; x < w; x++) t[y * 16 + x] = (i16)TAP(q[x - 2], q[x - 1], q[x], q[x + 1], q[x + 2], q[x + 3]);
-    for (int y = 0; y < h; y++, d += 16) for (int x = 0; x < w; x++) { const i16 *k = t + y * 16 + x; d[x] = clip8((TAP(k[0], k[16], k[32], k[48], k[64], k[80]) + 512) >> 10); }
+VI void put8(u8 *d, W v, int w) { const B o = pack(v, v); if (w >= 8) st8(d, o); else st4(d, o); }
+INL void mc_h(u8 *d, const u8 *s, int ss, int w, int h) {
+    for (int y = 0; y < h; y++, d += 16, s += ss) for (int x = 0; x < w; x += 8) {
+        const u8 *q = s + x; const W a = ld8w(q - 2) + ld8w(q + 3), b = ld8w(q - 1) + ld8w(q + 2), k = ld8w(q) + ld8w(q + 1);
+        put8(d + x, (a - b * dup(5) + k * dup(20) + dup(16)) >> 5, w);
+    }
 }
-INL void avg(u8 *d, int ds, const u8 *a, int as, const u8 *b, int bs, int w, int h) { for (int y = 0; y < h; y++, d += ds, a += as, b += bs) for (int x = 0; x < w; x++) d[x] = (u8)((a[x] + b[x] + 1) >> 1); }
-INL void copy(u8 *d, int ds, const u8 *a, int as, int w, int h) { for (int y = 0; y < h; y++, d += ds, a += as) memcpy(d, a, (size_t)w); }
+INL void mc_v(u8 *d, const u8 *s, int ss, int w, int h) {
+    for (int x = 0; x < w; x += 8) {
+        const u8 *q = s + x + 3 * ss; W r0 = ld8w(q - 5 * ss), r1 = ld8w(q - 4 * ss), r2 = ld8w(q - 3 * ss), r3 = ld8w(q - 2 * ss), r4 = ld8w(q - ss);
+        for (int y = 0; y < h; y++, q += ss) { const W r5 = ld8w(q); put8(d + y * 16 + x, (r0 + r5 - (r1 + r4) * dup(5) + (r2 + r3) * dup(20) + dup(16)) >> 5, w); r0 = r1; r1 = r2; r2 = r3; r3 = r4; r4 = r5; }
+    }
+}
+INL void mc_hv(u8 *d, const u8 *s, int ss, int w, int h) {
+    for (int x = 0; x < w; x += 8) {
+        const u8 *q = s + x - 2 * ss; W r[6];
+#define ROW(o) do { const W a_ = ld8w(q - 2) + ld8w(q + 3), b_ = ld8w(q - 1) + ld8w(q + 2), k_ = ld8w(q) + ld8w(q + 1); o = a_ - b_ * dup(5) + k_ * dup(20); q += ss; } while (0)
+        for (int i = 0; i < 5; i++) ROW(r[i]);
+        for (int y = 0; y < h; y++) {
+            ROW(r[5]);
+            const W a = r[0] + r[5], b = r[1] + r[4], k = r[2] + r[3];   // (a - 5b + 20k + 512) >> 10, chia làm hai nấc để vừa 16 bit mà vẫn đúng từng bit
+            put8(d + y * 16 + x, ((((((a - b) >> 2) - b + k) >> 2) + k + dup(32)) >> 6), w);
+            for (int i = 0; i < 5; i++) r[i] = r[i + 1];
+        }
+#undef ROW
+    }
+}
+INL void avg(u8 *d, int ds, const u8 *a, int as, const u8 *b, int bs, int w, int h) {
+    for (int y = 0; y < h; y++, d += ds, a += as, b += bs) { if (w == 16) stb(d, avgb(ldb(a), ldb(b))); else if (w == 8) st8(d, avgb(ld8(a), ld8(b))); else if (w == 4) st4(d, avgb(ld4(a), ld4(b))); else for (int x = 0; x < w; x++) d[x] = (u8)((a[x] + b[x] + 1) >> 1); }
+}
+INL void copy(u8 *d, int ds, const u8 *a, int as, int w, int h) { for (int y = 0; y < h; y++, d += ds, a += as) { if (w == 16) stb(d, ldb(a)); else if (w == 8) __builtin_memcpy(d, a, 8); else __builtin_memcpy(d, a, 4); } }
 INL void qpel(u8 *d, int ds, const u8 *s, int ss, int fx, int fy, int w, int h) {
     u8 a[256] __attribute__((aligned(16))), b[256] __attribute__((aligned(16)));
     if (!fx && !fy) { copy(d, ds, s, ss, w, h); return; }
@@ -1124,7 +1163,12 @@ static void qpel8(u8 *d, int ds, const u8 *s, int ss, int fx, int fy, int h) { q
 static void qpel4(u8 *d, int ds, const u8 *s, int ss, int fx, int fy, int h) { qpel(d, ds, s, ss, fx, fy, 4, h); }
 INL void cpel(u8 *d, int ds, const u8 *s, int ss, int fx, int fy, int w, int h) {
     const int a = (8 - fx) * (8 - fy), b = fx * (8 - fy), c = (8 - fx) * fy, e = fx * fy;
-    for (int y = 0; y < h; y++, d += ds, s += ss) for (int x = 0; x < w; x++) d[x] = (u8)((a * s[x] + b * s[x + 1] + c * s[x + ss] + e * s[x + ss + 1] + 32) >> 6);
+    if (w == 2) { for (int y = 0; y < h; y++, d += ds, s += ss) for (int x = 0; x < w; x++) d[x] = (u8)((a * s[x] + b * s[x + 1] + c * s[x + ss] + e * s[x + ss + 1] + 32) >> 6); return; }
+    const W A = dup(a), B_ = dup(b), C = dup(c), E = dup(e);
+#define LD(p) (w == 8 ? ld8w(p) : wlo(ld4(p)))
+    W p0 = LD(s), p1 = LD(s + 1);
+    for (int y = 0; y < h; y++, d += ds) { s += ss; const W q0 = LD(s), q1 = LD(s + 1); put8(d, (p0 * A + p1 * B_ + q0 * C + q1 * E + dup(32)) >> 6, w); p0 = q0; p1 = q1; }
+#undef LD
 }
 static void cpel8(u8 *d, int ds, const u8 *s, int ss, int fx, int fy, int h) { if (!(fx | fy)) copy(d, ds, s, ss, 8, h); else cpel(d, ds, s, ss, fx, fy, 8, h); }
 static void cpel4(u8 *d, int ds, const u8 *s, int ss, int fx, int fy, int h) { cpel(d, ds, s, ss, fx, fy, 4, h); }
@@ -1147,8 +1191,18 @@ static void mc_block(H264 *h, const Pic *r, const i16 *mv, int bx, int by, int w
         else cpel(o[p], os[1], s, ss, gx, gy, 2, ch);
     }
 }
-static void weigh1(u8 *d, int s, int w, int h, int lg, int wt, int off) { const int r = lg ? 1 << (lg - 1) : 0; for (int y = 0; y < h; y++, d += s) for (int x = 0; x < w; x++) d[x] = clip8(((d[x] * wt + r) >> lg) + off); }
-static void weigh2(u8 *d, int s, const u8 *a, const u8 *b, int bs, int w, int h, int lg, int w0, int w1, int off) { const int r = 1 << lg; for (int y = 0; y < h; y++, d += s, a += bs, b += bs) for (int x = 0; x < w; x++) d[x] = clip8(((a[x] * w0 + b[x] * w1 + r) >> (lg + 1)) + off); }
+static void weigh1(u8 *d, int s, int w, int h, int lg, int wt, int off) {
+    const int r = lg ? 1 << (lg - 1) : 0;
+    if (w < 8) { for (int y = 0; y < h; y++, d += s) for (int x = 0; x < w; x++) d[x] = clip8(((d[x] * wt + r) >> lg) + off); return; }
+    const W o = dup(off), z = { 0 }; const V4 R = { r, r, r, r };
+    for (int y = 0; y < h; y++, d += s) for (int x = 0; x < w; x += 8) { const W v = ld8w(d + x); put8(d + x, pack32((maddl(v, z, wt, 0) + R) >> lg, (maddh(v, z, wt, 0) + R) >> lg) + o, 8); }
+}
+static void weigh2(u8 *d, int s, const u8 *a, const u8 *b, int bs, int w, int h, int lg, int w0, int w1, int off) {
+    const int r = 1 << lg;
+    if (w < 8) { for (int y = 0; y < h; y++, d += s, a += bs, b += bs) for (int x = 0; x < w; x++) d[x] = clip8(((a[x] * w0 + b[x] * w1 + r) >> (lg + 1)) + off); return; }
+    const W o = dup(off); const V4 R = { r, r, r, r };
+    for (int y = 0; y < h; y++, d += s, a += bs, b += bs) for (int x = 0; x < w; x += 8) { const W p = ld8w(a + x), q = ld8w(b + x); put8(d + x, pack32((maddl(p, q, w0, w1) + R) >> (lg + 1), (maddh(p, q, w0, w1) + R) >> (lg + 1)) + o, 8); }
+}
 
 static void inter_block(H264 *h, int x4, int y4, int w, int hh) { // một khối cùng véc-tơ, ghi thẳng vào ảnh
     Pic *cur = h->cur;
@@ -1262,22 +1316,20 @@ static void direct_pred(H264 *h, u32 mask) { // mask: khối 8x8 nào dự đoá
         }
         const bool none = ref[0] < 0 && ref[1] < 0;
         if (none) ref[0] = ref[1] = 0;
+        i32 flat[2] = { 0, 0 }; for (int l = 0; l < 2; l++) if (!none && ref[l] >= 0) memcpy(&flat[l], mv[l], 4);
         const bool still = !none && col->state != REF_LONG;
         for (int b = 0; b < 4; b++) {
             if (!(mask >> b & 1)) continue;
             const int x = (b & 1) * 2, y = (b >> 1) * 2;
             set_ref(h, 0, b, ref[0]); set_ref(h, 1, b, ref[1]);
+            const int ci = r + (b >> 1) * rw + (b & 1), cl = col->ref[0][ci] >= 0 ? 0 : 1; const bool look = still && !col->intra[h->mi] && col->ref[cl][ci] == 0;
             for (int k = 0; k < 4; k++) {
-                const int bx = x + (k & 1), by = y + (k >> 1), at = inf ? corner[b] : by * 4 + bx, cx = at & 3, cy = at >> 2;
+                const int bx = x + (k & 1), by = y + (k >> 1), at = inf ? corner[b] : by * 4 + bx, gi = g + by * gw + bx;
                 bool zero = false;
-                if (still && !col->intra[h->mi]) {
-                    const int ci = r + (b >> 1) * rw + (b & 1), cl = col->ref[0][ci] >= 0 ? 0 : 1;
-                    if (col->ref[cl][ci] == 0) { const i16 *v = col->mv[cl][g + cy * gw + cx]; zero = v[0] >= -1 && v[0] <= 1 && v[1] >= -1 && v[1] <= 1; }
-                }
-                for (int l = 0; l < 2; l++) {
-                    static const i16 z[2];
-                    memcpy(cur->mv[l][g + by * gw + bx], none || ref[l] < 0 || (zero && !ref[l]) ? z : mv[l], 4);
-                }
+                if (look) { const i16 *v = col->mv[cl][g + (at >> 2) * gw + (at & 3)]; zero = (u32)(v[0] + 1) <= 2 && (u32)(v[1] + 1) <= 2; }
+                const i32 v0 = zero && !ref[0] ? 0 : flat[0], v1 = zero && !ref[1] ? 0 : flat[1];
+                if (inf) { const i32 p[2] = { v0, v0 }, q[2] = { v1, v1 }; memcpy(cur->mv[0][gi], p, 8); memcpy(cur->mv[0][gi + gw], p, 8); memcpy(cur->mv[1][gi], q, 8); memcpy(cur->mv[1][gi + gw], q, 8); break; }
+                memcpy(cur->mv[0][gi], &v0, 4); memcpy(cur->mv[1][gi], &v1, 4);
             }
         }
         return;
@@ -1607,38 +1659,75 @@ static void slice_data(H264 *h) {
 
 // ======== lọc khối ========
 
-INL void luma_edge(u8 *p, int dx, int dy, const u8 bs[4], int a, int b, const u8 *tc) { // dx: bước qua cạnh, dy: bước dọc cạnh
-    for (int i = 0; i < 16; i++, p += dy) {
-        const int s = bs[i >> 2];
-        if (!s) { p += 3 * dy; i += 3; continue; }
-        const int p0 = p[-dx], q0 = p[0], p1 = p[-2 * dx], q1 = p[dx];
-        if (abs(p0 - q0) >= a || abs(p1 - p0) >= b || abs(q1 - q0) >= b) continue;
-        const int p2 = p[-3 * dx], q2 = p[2 * dx]; const bool ap = abs(p2 - p0) < b, aq = abs(q2 - q0) < b;
-        if (s < 4) {
-            const int t0 = tc[s], t = t0 + ap + aq, d = clip3(-t, t, (((q0 - p0) * 4) + (p1 - q1) + 4) >> 3);
-            p[-dx] = clip8(p0 + d); p[0] = clip8(q0 - d);
-            if (ap) p[-2 * dx] = (u8)(p1 + clip3(-t0, t0, (p2 + ((p0 + q0 + 1) >> 1) - 2 * p1) >> 1));
-            if (aq) p[dx] = (u8)(q1 + clip3(-t0, t0, (q2 + ((p0 + q0 + 1) >> 1) - 2 * q1) >> 1));
-        } else {
-            const bool strong = abs(p0 - q0) < (a >> 2) + 2;
-            if (ap && strong) { const int p3 = p[-4 * dx]; p[-dx] = (u8)((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3); p[-2 * dx] = (u8)((p2 + p1 + p0 + q0 + 2) >> 2); p[-3 * dx] = (u8)((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3); }
-            else p[-dx] = (u8)((2 * p1 + p0 + q1 + 2) >> 2);
-            if (aq && strong) { const int q3 = p[3 * dx]; p[0] = (u8)((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3); p[dx] = (u8)((p0 + q0 + q1 + q2 + 2) >> 2); p[2 * dx] = (u8)((2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) >> 3); }
-            else p[0] = (u8)((2 * q1 + q0 + p1 + 2) >> 2);
-        }
+// Tám điểm một lúc, mỗi điểm một ô 16 bit. bs: cường độ từng điểm; các hàng p3..q3 đã mở rộng.
+VI bool luma8(W p[4], W q[4], W s, W a, W b, W t0, int alpha) {
+    const W p0 = p[0], p1 = p[1], p2 = p[2], q0 = q[0], q1 = q[1], q2 = q[2], d0 = absd(p0, q0);
+    const W on = (W)(s != 0) & (W)(d0 < a) & (W)(absd(p1, p0) < b) & (W)(absd(q1, q0) < b);
+    if (!any(on)) return false;
+    const W ap = (W)(absd(p2, p0) < b), aq = (W)(absd(q2, q0) < b), four = (W)(s == 4), m = on & ~four;
+    // bS 1..3
+    const W t = t0 - ap - aq, d = minw(maxw((((q0 - p0) << 2) + (p1 - q1) + 4) >> 3, -t), t) & m, h = (p0 + q0 + 1) >> 1;
+    W np0 = p0 + d, nq0 = q0 - d, np1 = p1 + (minw(maxw((p2 + h - (p1 << 1)) >> 1, -t0), t0) & ap & m), nq1 = q1 + (minw(maxw((q2 + h - (q1 << 1)) >> 1, -t0), t0) & aq & m);
+    np0 = maxw(minw(np0, dup(255)), (W){ 0 }); nq0 = maxw(minw(nq0, dup(255)), (W){ 0 });
+    const W f = on & four;
+    if (any(f)) {
+        const W big = (W)(d0 < dup((alpha >> 2) + 2)), sp = f & ap & big, sq = f & aq & big, mid = p0 + q0, p3 = p[3], q3 = q[3];
+        np0 = sel(f, sel(sp, (p2 + ((p1 + mid) << 1) + q1 + 4) >> 3, ((p1 << 1) + p0 + q1 + 2) >> 2), np0);
+        nq0 = sel(f, sel(sq, (q2 + ((q1 + mid) << 1) + p1 + 4) >> 3, ((q1 << 1) + q0 + p1 + 2) >> 2), nq0);
+        np1 = sel(sp, (p2 + p1 + mid + 2) >> 2, np1); nq1 = sel(sq, (q2 + q1 + mid + 2) >> 2, nq1);
+        p[2] = sel(sp, ((p3 << 1) + p2 * 3 + p1 + mid + 4) >> 3, p2); q[2] = sel(sq, ((q3 << 1) + q2 * 3 + q1 + mid + 4) >> 3, q2);
+    }
+    p[0] = np0; q[0] = nq0; p[1] = np1; q[1] = nq1;
+    return true;
+}
+#define PAIR(x, y, w) (W){ (i16)(x), (i16)(x), (i16)((w) == 4 ? (x) : (y)), (i16)((w) == 4 ? (x) : (y)), (i16)(y), (i16)(y), (i16)(y), (i16)(y) }
+static void luma_h(u8 *p, int s, const u8 bs[4], int a, int b, const u8 *tc) { // cạnh ngang
+    for (int i = 0; i < 2; i++, p += 8) {
+        const int x = bs[i * 2], y = bs[i * 2 + 1];
+        if (!(x | y)) continue;
+        W P[4], Q[4];
+        for (int k = 0; k < 4; k++) { P[k] = ld8w(p - (k + 1) * s); Q[k] = ld8w(p + k * s); }
+        if (!luma8(P, Q, PAIR(x, y, 4), dup(a), dup(b), PAIR(tc[x & 3], tc[y & 3], 4), a)) continue;
+        for (int k = 0; k < (x == 4 || y == 4 ? 3 : 2); k++) { st8(p - (k + 1) * s, pack(P[k], P[k])); st8(p + k * s, pack(Q[k], Q[k])); }
     }
 }
-static void luma_v(u8 *p, int s, const u8 bs[4], int a, int b, const u8 *tc) { luma_edge(p, 1, s, bs, a, b, tc); }
-static void luma_h(u8 *p, int s, const u8 bs[4], int a, int b, const u8 *tc) { luma_edge(p, s, 1, bs, a, b, tc); }
-static void chroma_edge(u8 *p, int dx, int dy, const u8 bs[4], int a, int b, const u8 *tc) {
-    for (int i = 0; i < 8; i++, p += dy) {
-        const int s = bs[i >> 1];
-        if (!s) { p += dy; i++; continue; }
-        const int p0 = p[-dx], q0 = p[0], p1 = p[-2 * dx], q1 = p[dx];
-        if (abs(p0 - q0) >= a || abs(p1 - p0) >= b || abs(q1 - q0) >= b) continue;
-        if (s < 4) { const int t = tc[s] + 1, d = clip3(-t, t, (((q0 - p0) * 4) + (p1 - q1) + 4) >> 3); p[-dx] = clip8(p0 + d); p[0] = clip8(q0 - d); }
-        else { p[-dx] = (u8)((2 * p1 + p0 + q1 + 2) >> 2); p[0] = (u8)((2 * q1 + q0 + p1 + 2) >> 2); }
+static void luma_v(u8 *p, int s, const u8 bs[4], int a, int b, const u8 *tc) { // cạnh dọc: chuyển vị, lọc, chuyển vị lại
+    p -= 4;
+    for (int i = 0; i < 2; i++, p += 8 * s) {
+        const int x = bs[i * 2], y = bs[i * 2 + 1];
+        if (!(x | y)) continue;
+        W r[8];
+        for (int k = 0; k < 8; k++) r[k] = ld8w(p + k * s);
+        turn8(r);
+        W P[4] = { r[3], r[2], r[1], r[0] }, Q[4] = { r[4], r[5], r[6], r[7] };
+        if (!luma8(P, Q, PAIR(x, y, 4), dup(a), dup(b), PAIR(tc[x & 3], tc[y & 3], 4), a)) continue;
+        r[1] = P[2]; r[2] = P[1]; r[3] = P[0]; r[4] = Q[0]; r[5] = Q[1]; r[6] = Q[2];
+        turn8(r);
+        for (int k = 0; k < 8; k++) st8(p + k * s, pack(r[k], r[k]));
     }
+}
+VI bool chroma8(W p1, W *p0, W *q0, W q1, W s, W a, W b, W t) {
+    const W p = *p0, q = *q0, on = (W)(s != 0) & (W)(absd(p, q) < a) & (W)(absd(p1, p) < b) & (W)(absd(q1, q) < b), f = (W)(s == 4);
+    if (!any(on)) return false;
+    const W d = minw(maxw((((q - p) << 2) + (p1 - q1) + 4) >> 3, -t), t);
+    *p0 = sel(on, sel(f, ((p1 << 1) + p + q1 + 2) >> 2, p + d), p); *q0 = sel(on, sel(f, ((q1 << 1) + q + p1 + 2) >> 2, q - d), q); // pack kẹp về 0..255
+    return true;
+}
+#define EACH2(v) (W){ (i16)v[0], (i16)v[0], (i16)v[1], (i16)v[1], (i16)v[2], (i16)v[2], (i16)v[3], (i16)v[3] }
+static void chroma_h(u8 *p, int s, const u8 bs[4], int a, int b, const u8 *tc) {
+    const int t[4] = { tc[bs[0] & 3] + 1, tc[bs[1] & 3] + 1, tc[bs[2] & 3] + 1, tc[bs[3] & 3] + 1 };
+    W p0 = ld8w(p - s), q0 = ld8w(p);
+    if (chroma8(ld8w(p - 2 * s), &p0, &q0, ld8w(p + s), EACH2(bs), dup(a), dup(b), EACH2(t))) { st8(p - s, pack(p0, p0)); st8(p, pack(q0, q0)); }
+}
+static void chroma_v(u8 *p, int s, const u8 bs[4], int a, int b, const u8 *tc) {
+    const int t[4] = { tc[bs[0] & 3] + 1, tc[bs[1] & 3] + 1, tc[bs[2] & 3] + 1, tc[bs[3] & 3] + 1 };
+    // bốn cột p1 p0 q0 q1 của tám hàng
+    B r[4]; for (int k = 0; k < 4; k++) r[k] = zip8l(ld4(p - 2 + k * s), ld4(p - 2 + (k + 4) * s));
+    const B x = zip8l(r[0], r[2]), y = zip8l(r[1], r[3]), u = zip8l(x, y), v = zip8h(x, y); // u: 8 điểm p1, 8 điểm p0; v: q0, q1. Thứ tự hàng 0 1 2 3 4 5 6 7
+    W p0 = whi(u), q0 = wlo(v);
+    if (!chroma8(wlo(u), &p0, &q0, whi(v), EACH2(bs), dup(a), dup(b), EACH2(t))) return;
+    u8 o[16]; stb(o, zip8l(pack(p0, p0), pack(q0, q0)));
+    for (int k = 0; k < 8; k++) memcpy(p - 1 + k * s, o + k * 2, 2);
 }
 INL bool far(const i16 *a, const i16 *b) { return abs(a[0] - b[0]) >= 4 || abs(a[1] - b[1]) >= 4; }
 static bool moved(const Pic *c, int gp, int gq, int rp, int rq) { // hai bên cạnh có dự đoán khác nhau đủ để lọc
@@ -1670,11 +1759,13 @@ static void deblock_mb(H264 *h, int mi) {
             if (intra || o->type & M_INTRA) memset(bs, e ? 3 : 4, 4);
             else {
                 if (e && m->type & M_FLAT && !m->nz) break;
-                const u32 nz = m->nz, nzo = o->nz; const bool flat = e && m->type & M_FLAT;
+                const u32 nz = m->nz, nzo = o->nz; const bool flat = m->type & M_FLAT && (e || o->type & M_FLAT); // mỗi bên chỉ có một véc-tơ: hỏi một lần
+                int one = 0; if (flat && !e) { const int gx = mx * 4, gy = my * 4, px = dir ? gx : gx - 1, py = dir ? gy - 1 : gy; one = moved(c, py * gw + px, gy * gw + gx, (py >> 1) * rw + (px >> 1), (gy >> 1) * rw + (gx >> 1)); }
+                if (flat && !one && !nz && !nzo) continue;
                 for (int k = 0; k < 4; k++) {
                     const int x = dir ? k : e, y = dir ? e : k, xo = dir ? k : e ? e - 1 : 3, yo = dir ? e ? e - 1 : 3 : k;
                     if (nz >> (y * 4 + x) & 1 || nzo >> (yo * 4 + xo) & 1) { bs[k] = 2; continue; }
-                    if (flat) { bs[k] = 0; continue; }
+                    if (flat) { bs[k] = (u8)one; continue; }
                     const int gx = mx * 4 + x, gy = my * 4 + y, px = dir ? gx : gx - 1, py = dir ? gy - 1 : gy;
                     bs[k] = moved(c, py * gw + px, gy * gw + gx, (py >> 1) * rw + (px >> 1), (gy >> 1) * rw + (gx >> 1));
                 }
@@ -1687,7 +1778,7 @@ static void deblock_mb(H264 *h, int mi) {
                 const int qa = clip3(0, 51, m->qp + si->cqp[k]), qb = clip3(0, 51, o->qp + si->cqp[k]), qc = ((qa < 30 ? qa : chroma_qp[qa - 30]) + (qb < 30 ? qb : chroma_qp[qb - 30]) + 1) >> 1;
                 const int ca = clip3(0, 51, qc + si->alpha), cb = clip3(0, 51, qc + si->beta);
                 if (!alpha_tab[ca] || !beta_tab[cb]) continue;
-                if (dir) chroma_edge(C[k] + e * 2 * h->cs, h->cs, 1, bs, alpha_tab[ca], beta_tab[cb], tc0_tab[ca]); else chroma_edge(C[k] + e * 2, 1, h->cs, bs, alpha_tab[ca], beta_tab[cb], tc0_tab[ca]);
+                (dir ? chroma_h : chroma_v)(dir ? C[k] + e * 2 * h->cs : C[k] + e * 2, h->cs, bs, alpha_tab[ca], beta_tab[cb], tc0_tab[ca]);
             }
         }
     }
