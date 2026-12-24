@@ -1,0 +1,544 @@
+// dxgi.dll: danh sách GPU, màn hình, và swapchain. Ảnh nền của swapchain do lớp Direct3D của thiết bị cấp (DxPresent), hình ra cửa sổ qua swap_* của d3d_vk.c.
+#include "d3d.h"
+#include <math.h>
+#include <stdarg.h>
+#include <stddef.h>
+#include <time.h>
+
+#define LEN(a) ((int)(sizeof(a) / sizeof(*(a))))
+#define M(cls, n) static u64 cls##_##n(__attribute__((unused)) Cpu *c)
+#define DXGI_STATUS_OCCLUDED 0x087A0001u
+#define DXGI_ERROR_NOT_CURRENTLY_AVAILABLE 0x887A0022u
+#define DXGI_ERROR_ALREADY_EXISTS 0x887A0036u
+
+const DxPresent *d3d11_presenter(void *unknown) __attribute__((weak));
+const DxPresent *d3d12_presenter(void *unknown) __attribute__((weak));
+u64 dvk_memory_used(void);
+void swap_notify(Swap *s, void (*fn)(void *), void *who); // d3d_vk.c: gọi mỗi khi một khung đã lên màn hình
+extern int screen_w, screen_h; void screen_init(void);     // screen.c
+u64 kcall(const char *name, int n, ...); u64 gcall(u64 fn, int n, ...); // nt_user.c
+#define user(name, n, ...) gcall(api_address("user32", name), n, __VA_ARGS__)
+
+typedef struct { i32 l, t, r, b; } Rect;
+typedef struct { u32 w, h, num, den, fmt, scan, scaling; } Mode;
+typedef struct { u32 w, h, num, den, fmt, scan, scaling, stereo; } Mode1;
+typedef struct { Mode mode; u32 samples, quality, usage, count; u64 hwnd; u32 windowed, effect, flags; } Desc0;
+typedef struct { u32 w, h, fmt, stereo, samples, quality, usage, count, scaling, effect, alpha, flags; } Desc1;
+typedef struct { u32 num, den, scan, scaling, windowed; } DescFull;
+_Static_assert(sizeof(Desc0) == 72 && offsetof(Desc0, hwnd) == 48 && sizeof(Desc1) == 48 && sizeof(DescFull) == 20 && sizeof(Mode) == 28, "bố cục DXGI");
+enum { FX_DISCARD, FX_SEQUENTIAL, FX_FLIP_SEQUENTIAL = 3, FX_FLIP_DISCARD };
+enum { SC_MODE_SWITCH = 2, SC_WAITABLE = 64, SC_TEARING = 2048 };
+enum { LUID_LOW = 0x5647, LUID_HIGH = 0 };
+
+static const Guid
+    IID_Unknown = { 0, 0, 0, { 0xc0, 0, 0, 0, 0, 0, 0, 0x46 } }, IID_Object = { 0xaec22fb8, 0x76f3, 0x4639, { 0x9b, 0xe0, 0x28, 0xeb, 0x43, 0xa6, 0x7a, 0x2e } }, IID_SubObject = { 0x3d3e0379, 0xf9de, 0x4d58, { 0xbb, 0x6c, 0x18, 0xd6, 0x29, 0x92, 0xf1, 0xa6 } },
+    IID_D3D10 = { 0x9b7e4c0f, 0x342c, 0x4106, { 0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0 } }, IID_D3D10_1 = { 0x9b7e4c8f, 0x342c, 0x4106, { 0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0 } },
+    iid_factory[] = { { 0x7b7166ec, 0x21c7, 0x44ae, { 0xb2, 0x1a, 0xc9, 0xae, 0x32, 0x1a, 0xe3, 0x69 } }, { 0x770aae78, 0xf26f, 0x4dba, { 0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87 } }, { 0x50c83a1c, 0xe072, 0x4c48, { 0x87, 0xb0, 0x36, 0x30, 0xfa, 0x36, 0xa6, 0xd0 } },
+        { 0x25483823, 0xcd46, 0x4c7d, { 0x86, 0xca, 0x47, 0xaa, 0x95, 0xb8, 0x37, 0xbd } }, { 0x1bc6ea02, 0xef36, 0x464f, { 0xbf, 0x0c, 0x21, 0xca, 0x39, 0xe5, 0x16, 0x8a } }, { 0x7632e1f5, 0xee65, 0x4dca, { 0x87, 0xfd, 0x84, 0xcd, 0x75, 0xf8, 0x83, 0x8d } },
+        { 0xc1b6694f, 0xff09, 0x44a9, { 0xb0, 0x3c, 0x77, 0x90, 0x0a, 0x0a, 0x1d, 0x17 } }, { 0xa4966eed, 0x76db, 0x44da, { 0x84, 0xc1, 0xee, 0x9a, 0x7a, 0xfb, 0x20, 0xa8 } } },
+    iid_adapter[] = { { 0x2411e7e1, 0x12ac, 0x4ccf, { 0xbd, 0x14, 0x97, 0x98, 0xe8, 0x53, 0x4d, 0xc0 } }, { 0x29038f61, 0x3839, 0x4626, { 0x91, 0xfd, 0x08, 0x68, 0x79, 0x01, 0x1a, 0x05 } }, { 0x0aa1ae0a, 0xfa0e, 0x4b84, { 0x86, 0x44, 0xe0, 0x5f, 0xf8, 0xe5, 0xac, 0xb5 } },
+        { 0x645967a4, 0x1392, 0x4310, { 0xa7, 0x98, 0x80, 0x53, 0xce, 0x3e, 0x93, 0xfd } }, { 0x3c8d99d1, 0x4fbf, 0x4181, { 0xa8, 0x2c, 0xaf, 0x66, 0xbf, 0x7b, 0xd2, 0x4e } } },
+    iid_output[] = { { 0xae02eedb, 0xc735, 0x4690, { 0x8d, 0x52, 0x5a, 0x8d, 0xc2, 0x02, 0x13, 0xaa } }, { 0x00cddea8, 0x939b, 0x4b83, { 0xa3, 0x40, 0xa6, 0x85, 0x22, 0x66, 0x66, 0xcc } }, { 0x595e39d1, 0x2724, 0x4663, { 0x99, 0xb1, 0xda, 0x96, 0x9d, 0xe2, 0x83, 0x64 } },
+        { 0x8a6bb301, 0x7e7e, 0x41f4, { 0xa8, 0xe0, 0x5b, 0x32, 0xf7, 0xf9, 0x9b, 0x18 } }, { 0xdc7dca35, 0x2196, 0x414d, { 0x9f, 0x53, 0x61, 0x78, 0x84, 0x03, 0x2a, 0x60 } }, { 0x80a07424, 0xab52, 0x42eb, { 0x83, 0x3c, 0x0c, 0x42, 0xfd, 0x28, 0x2d, 0x98 } },
+        { 0x068346e8, 0xaaec, 0x4b84, { 0xad, 0xd7, 0x13, 0x7f, 0x51, 0x3f, 0x77, 0xa1 } } },
+    iid_chain[] = { { 0x310d36a0, 0xd2e7, 0x4c0a, { 0xaa, 0x04, 0x6a, 0x9d, 0x23, 0xb8, 0x88, 0x6a } }, { 0x790a45f7, 0x0d42, 0x4876, { 0x98, 0x3a, 0x0a, 0x55, 0xcf, 0xe6, 0xf4, 0xaa } }, { 0xa8be2ac4, 0x199f, 0x4946, { 0xb3, 0x31, 0x79, 0x59, 0x9f, 0xb9, 0x8d, 0xe7 } },
+        { 0x94d99bdb, 0xf1f8, 0x4ab0, { 0xb2, 0x36, 0x7d, 0xa0, 0x17, 0x0e, 0xda, 0xb1 } }, { 0x3d585d5a, 0xbd4a, 0x489e, { 0xb1, 0xf4, 0x3d, 0xbc, 0xb6, 0x45, 0x2f, 0xfb } } },
+    iid_device[] = { { 0x54ec77fa, 0x1377, 0x44e6, { 0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c } }, { 0x77db970f, 0x6276, 0x48ba, { 0xba, 0x28, 0x07, 0x01, 0x43, 0xb4, 0x39, 0x2c } }, { 0x05008617, 0xfbfd, 0x4051, { 0xa7, 0x90, 0x14, 0x48, 0x84, 0xb4, 0xf6, 0xa9 } },
+        { 0x6007896c, 0x3244, 0x4afd, { 0xbf, 0x18, 0xa6, 0xd3, 0xbe, 0xda, 0x50, 0x23 } }, { 0x95b4f95f, 0xd8da, 0x4ca4, { 0x9e, 0xe6, 0x3b, 0x76, 0xd5, 0x96, 0x8a, 0x10 } } };
+
+static u64 now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (u64)t.tv_sec * 1000000000ull + (u64)t.tv_nsec; }
+static u32 com_qi(void *o, const Guid *iid, void **out) { u64 a[2] = { (u64)iid, (u64)out }; return com_call(o, 0, 2, a); }
+static u32 com_addref(void *o) { return o ? com_call(o, 1, 0, NULL) : 0; }
+static u32 com_release(void *o) { return o ? com_call(o, 2, 0, NULL) : 0; }
+
+// ==== phần chung của mọi đối tượng DXGI ====
+typedef struct Priv { struct Priv *next; Guid id; u32 size; void *iface; u8 data[]; } Priv; // iface khác NULL: giữ một đối tượng COM
+typedef struct Base { u64 vt; _Atomic u32 ref; const Guid *iid; int iid_n; bool sub; void *parent; Priv *priv; void (*destroy)(struct Base *); } Base;
+static pthread_mutex_t priv_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void base_init(Base *b, u64 vt, const Guid *iid, int n, void *parent, void (*destroy)(Base *)) { b->vt = vt; atomic_init(&b->ref, 1); b->iid = iid; b->iid_n = n; b->parent = parent; b->destroy = destroy; }
+static u32 base_addref(Base *b) { return atomic_fetch_add(&b->ref, 1) + 1; }
+static void priv_drop(Priv *p) { if (p) { com_release(p->iface); free(p); } }
+static void priv_clear(Base *b) { while (b->priv) { Priv *p = b->priv; b->priv = p->next; priv_drop(p); } }
+static u32 base_release(Base *b) {
+    const u32 n = atomic_fetch_sub(&b->ref, 1) - 1;
+    if (n) return n;
+    Base *up = b->parent;
+    if (b->destroy) b->destroy(b);
+    priv_clear(b);
+    free(b);
+    if (up) base_release(up);
+    return 0;
+}
+static u32 base_query(Base *b, const Guid *iid, void **out) {
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (!iid) return E_INVALIDARG;
+    bool ok = guid_eq(iid, &IID_Unknown) || guid_eq(iid, &IID_Object) || (b->sub && guid_eq(iid, &IID_SubObject));
+    for (int i = 0; i < b->iid_n && !ok; i++) ok = guid_eq(iid, &b->iid[i]);
+    if (!ok) { log_api("dxgi: không có giao diện %08x", iid->a); return E_NOINTERFACE; }
+    base_addref(b); *out = b;
+    return 0;
+}
+static u32 priv_set(Base *b, const Guid *id, u32 size, const void *data, void *iface) {
+    Priv *n = NULL, *old = NULL;
+    if (!id) return E_INVALIDARG;
+    if (data || iface) {
+        if (!(n = calloc(1, sizeof(*n) + size))) return E_OUTOFMEMORY;
+        n->id = *id; n->size = iface ? 8 : size; n->iface = iface;
+        if (data) memcpy(n->data, data, size);
+        com_addref(iface);
+    }
+    pthread_mutex_lock(&priv_mu);
+    for (Priv **p = &b->priv; *p; p = &(*p)->next) if (guid_eq(&(*p)->id, id)) { old = *p; *p = old->next; break; }
+    if (n) { n->next = b->priv; b->priv = n; }
+    pthread_mutex_unlock(&priv_mu);
+    priv_drop(old); // gọi mã Windows: phải ở ngoài khóa
+    return n || old ? D3D_OK : D3D_FALSE;
+}
+static u32 priv_get(Base *b, const Guid *id, u32 *size, void *data) {
+    if (!id || !size) return E_INVALIDARG;
+    u32 r = DXGI_ERROR_NOT_FOUND, have = 0; void *iface = NULL;
+    pthread_mutex_lock(&priv_mu);
+    for (Priv *p = b->priv; p; p = p->next) if (guid_eq(&p->id, id)) {
+        have = p->size;
+        r = !data ? D3D_OK : *size < have ? DXGI_ERROR_MORE_DATA : D3D_OK;
+        if (!r && data) { if (p->iface) iface = p->iface; else memcpy(data, p->data, have); }
+        break;
+    }
+    pthread_mutex_unlock(&priv_mu);
+    if (iface) { com_addref(iface); memcpy(data, &iface, 8); }
+    *size = have;
+    return r;
+}
+M(o, qi) { return base_query(P(Base, 0), P(Guid, 1), P(void *, 2)); }
+M(o, addref) { return base_addref(P(Base, 0)); }
+M(o, release) { return base_release(P(Base, 0)); }
+M(o, set_priv) { return priv_set(P(Base, 0), P(Guid, 1), U32(2), P(void, 3), NULL); }
+M(o, set_priv_iface) { return priv_set(P(Base, 0), P(Guid, 1), 0, NULL, P(void, 2)); }
+M(o, get_priv) { return priv_get(P(Base, 0), P(Guid, 1), P(u32, 2), P(void, 3)); }
+M(o, get_parent) { Base *b = P(Base, 0); if (!b->parent) { if (P(void *, 2)) *P(void *, 2) = NULL; return E_NOINTERFACE; } return base_query(b->parent, P(Guid, 1), P(void *, 2)); }
+#define OBJECT_ROWS o_qi, o_addref, o_release, o_set_priv, o_set_priv_iface, o_get_priv, o_get_parent
+M(all, ok) { return D3D_OK; }
+M(all, unsupported) { return DXGI_ERROR_UNSUPPORTED; }
+M(all, zero) { return 0; }
+M(all, cookie2) { static _Atomic u32 next = 1; if (!P(u32, 2)) return E_INVALIDARG; *P(u32, 2) = atomic_fetch_add(&next, 1); return D3D_OK; } // (handle, cookie*): màn hình và GPU ở đây không bao giờ đổi, nên không có gì để báo
+M(all, cookie3) { static _Atomic u32 next = 1; if (!P(u32, 3)) return E_INVALIDARG; *P(u32, 3) = atomic_fetch_add(&next, 1); return D3D_OK; } // (hwnd, msg, cookie*)
+
+typedef Base Factory, Adapter, Output;
+static Factory *factory_new(void); static Adapter *adapter_new(Factory *f); static Output *output_new(Adapter *a);
+
+// ==== màn hình ====
+static u32 mode_format(u32 f) { return f == 28 || f == 29 || f == 87 || f == 91 || f == 24 || f == 10 || f == 88; }
+static int modes(Mode1 *o, int max, u32 fmt) { // theo EnumDisplaySettings, tăng dần, không trùng
+    u8 dm[256]; int n = 0;
+    screen_init();
+    for (u32 i = 0; n < max; i++) {
+        u32 w, h; int at = 0; u16 size = 220;
+        memset(dm, 0, sizeof(dm)); memcpy(dm + 68, &size, 2);
+        if (!user("EnumDisplaySettingsW", 3, (u64)0, (u64)i, (u64)dm)) break;
+        memcpy(&w, dm + 172, 4); memcpy(&h, dm + 176, 4);
+        while (at < n && (o[at].w < w || (o[at].w == w && o[at].h < h))) at++;
+        if (at < n && o[at].w == w && o[at].h == h) continue;
+        memmove(o + at + 1, o + at, (size_t)(n - at) * sizeof(*o));
+        o[at] = (Mode1){ w, h, 60, 1, fmt, 1, 0, 0 };
+        n++;
+    }
+    return n;
+}
+static u32 mode_list(u32 fmt, u32 *count, void *out, size_t each) {
+    Mode1 all[33]; const int n = mode_format(fmt) ? modes(all, 32, fmt) : 0;
+    if (!count) return E_INVALIDARG;
+    if (!out) { *count = (u32)n; return D3D_OK; }
+    const u32 room = *count, k = room < (u32)n ? room : (u32)n;
+    for (u32 i = 0; i < k; i++) memcpy((u8 *)out + i * each, &all[i], each);
+    *count = k;
+    return k < (u32)n ? DXGI_ERROR_MORE_DATA : D3D_OK;
+}
+static u32 mode_closest(const Mode1 *want, Mode1 *out, void *device) {
+    if (!want->fmt && !device) return DXGI_ERROR_INVALID_CALL;
+    if (!want->w != !want->h) return DXGI_ERROR_INVALID_CALL;
+    Mode1 all[33]; const u32 fmt = want->fmt ? want->fmt : 28; const int n = mode_format(fmt) ? modes(all, 32, fmt) : 0;
+    if (!n) return DXGI_ERROR_NOT_FOUND;
+    const i64 w = want->w ? want->w : (u32)screen_w, h = want->h ? want->h : (u32)screen_h; i64 best = -1; int at = 0;
+    for (int i = 0; i < n; i++) { const i64 a = llabs(all[i].w - w) + llabs(all[i].h - h); if (best < 0 || a < best) best = a, at = i; }
+    *out = all[at];
+    out->scaling = want->scaling;
+    return D3D_OK;
+}
+static void output_desc(u8 *o) { // DXGI_OUTPUT_DESC, 96 byte
+    static const char name[] = "\\\\.\\DISPLAY1"; const u32 one = 1; const u64 mon = user("MonitorFromWindow", 2, (u64)0, (u64)1);
+    screen_init();
+    const Rect r = { 0, 0, screen_w, screen_h };
+    memset(o, 0, 96);
+    for (int i = 0; name[i]; i++) o[i * 2] = (u8)name[i];
+    memcpy(o + 64, &r, 16); memcpy(o + 80, &one, 4); memcpy(o + 84, &one, 4); memcpy(o + 88, &mon, 8);
+}
+static const u64 REFRESH = 16666667;
+M(out, GetDesc) { if (!arg(c, 1)) return E_INVALIDARG; output_desc(P(u8, 1)); return D3D_OK; }
+M(out, GetDisplayModeList) { return mode_list(U32(1), P(u32, 3), P(void, 4), sizeof(Mode)); }
+M(out, GetDisplayModeList1) { return mode_list(U32(1), P(u32, 3), P(void, 4), sizeof(Mode1)); }
+M(out, FindClosestMatchingMode) { Mode1 w = { 0 }, o; if (!arg(c, 1) || !arg(c, 2)) return E_INVALIDARG; memcpy(&w, P(void, 1), sizeof(Mode)); u32 r = mode_closest(&w, &o, P(void, 3)); if (!r) memcpy(P(void, 2), &o, sizeof(Mode)); return r; }
+M(out, FindClosestMatchingMode1) { Mode1 o; if (!arg(c, 1) || !arg(c, 2)) return E_INVALIDARG; u32 r = mode_closest(P(Mode1, 1), &o, P(void, 3)); if (!r) *P(Mode1, 2) = o; return r; }
+M(out, WaitForVBlank) { const u64 t = (now_ns() / REFRESH + 1) * REFRESH; struct timespec w = { (time_t)(t / 1000000000), (long)(t % 1000000000) }; clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &w, NULL); return D3D_OK; }
+M(out, GetGammaControlCapabilities) { if (!arg(c, 1)) return E_INVALIDARG; memset(P(void, 1), 0, 16 + 1025 * 4); return D3D_OK; } // 0 điểm: không chỉnh gamma được
+static u32 frame_stats(void *o, u32 shown) { // DXGI_FRAME_STATISTICS
+    if (!o) return E_INVALIDARG;
+    u64 qpc = 0; const u64 t = now_ns(); const u32 tick = (u32)(t / REFRESH);
+    kcall("QueryPerformanceCounter", 1, (u64)&qpc);
+    memset(o, 0, 32); memcpy(o, (u32[]){ shown, tick, tick }, 12); memcpy((u8 *)o + 16, &qpc, 8);
+    return D3D_OK;
+}
+M(out, GetFrameStatistics) { return frame_stats(P(void, 1), 0); }
+M(out, Overlay) { if (P(u32, 3)) *P(u32, 3) = 0; return D3D_OK; }
+M(out, OverlayColor) { if (P(u32, 4)) *P(u32, 4) = 0; return D3D_OK; }
+M(out, GetDesc1) { // SDR: 8 bit, Rec.709, 80 tới 300 nit
+    u8 *o = P(u8, 1); const u32 v[2] = { 8, 0 }; static const float f[11] = { .640f, .330f, .300f, .600f, .150f, .060f, .3127f, .3290f, .5f, 270, 270 };
+    if (!o) return E_INVALIDARG;
+    memset(o, 0, 152); output_desc(o); memcpy(o + 96, v, 8); memcpy(o + 104, f, 44);
+    return D3D_OK;
+}
+M(out, HardwareComposition) { if (!P(u32, 1)) return E_INVALIDARG; *P(u32, 1) = 0; return D3D_OK; }
+static Output *output_new(Adapter *a) {
+    static const ApiFn fn[] = { OBJECT_ROWS, out_GetDesc, out_GetDisplayModeList, out_FindClosestMatchingMode, out_WaitForVBlank, all_ok, all_zero, out_GetGammaControlCapabilities, all_unsupported, all_unsupported, all_unsupported, all_unsupported, out_GetFrameStatistics,
+        out_GetDisplayModeList1, out_FindClosestMatchingMode1, all_unsupported, all_unsupported, all_zero, out_Overlay, out_OverlayColor, all_unsupported, out_GetDesc1, out_HardwareComposition };
+    Output *o = calloc(1, sizeof(*o));
+    if (o) { base_addref(a); base_init(o, com_vtable("IDXGIOutput6", fn, LEN(fn)), iid_output, LEN(iid_output), a, NULL); }
+    return o;
+}
+
+// ==== GPU ====
+static void adapter_desc(void *out, int ver) { // DXGI_ADAPTER_DESC, DESC1, DESC2, DESC3 chung phần đầu
+    struct { u16 name[128]; u32 vendor, device, subsys, rev; u64 vram, sys, shared; u32 low, high, flags, gfx, compute; } d = { .vendor = 0x5647, .device = 0x500, .low = LUID_LOW, .high = LUID_HIGH };
+    const Dev *v = dev_get();
+    if (v) {
+        const bool own = v->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU; const u64 heap = (u64)v->gpu_memory_mb << 20; // GPU chung RAM với CPU: chia đôi, nửa coi như bộ nhớ riêng
+        a2w(v->name, -1, d.name, 128);
+        d.vendor = v->props.vendorID; d.device = v->props.deviceID; d.vram = own ? heap : heap / 2; d.shared = own ? 0 : heap / 2;
+        for (u32 i = 0; own && i < v->mem.memoryHeapCount; i++) if (!(v->mem.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)) d.shared += v->mem.memoryHeaps[i].size;
+    } else { a2w("Vigil Basic Display", -1, d.name, 128); d.flags = 2; }
+    memcpy(out, &d, ver == 0 ? 304 : ver == 1 ? 312 : 320);
+}
+M(adp, EnumOutputs) { void **o = P(void *, 2); if (!o) return E_INVALIDARG; *o = NULL; if (U32(1)) return DXGI_ERROR_NOT_FOUND; *o = output_new(P(Adapter, 0)); return *o ? D3D_OK : E_OUTOFMEMORY; }
+M(adp, GetDesc) { if (!arg(c, 1)) return E_INVALIDARG; adapter_desc(P(void, 1), 0); return D3D_OK; }
+M(adp, GetDesc1) { if (!arg(c, 1)) return E_INVALIDARG; adapter_desc(P(void, 1), 1); return D3D_OK; }
+M(adp, GetDesc2) { if (!arg(c, 1)) return E_INVALIDARG; adapter_desc(P(void, 1), 2); return D3D_OK; }
+M(adp, CheckInterfaceSupport) {
+    const Guid *g = P(Guid, 1);
+    if (!g) return E_INVALIDARG;
+    if (!guid_eq(g, &IID_D3D10) && !guid_eq(g, &IID_D3D10_1) && !guid_eq(g, &iid_device[0])) return DXGI_ERROR_UNSUPPORTED; // như Windows: chỉ hỏi được về D3D10
+    if (P(u64, 2)) *P(u64, 2) = 31ull << 48 | 0ull << 32 | 101ull << 16 | 5000;
+    return D3D_OK;
+}
+M(adp, QueryVideoMemoryInfo) {
+    u64 *o = P(u64, 3); Dev *d = dev_get(); u64 budget = 0, used = 0;
+    if (!o || U32(1) || U32(2) > 1) return E_INVALIDARG;
+    if (d && U32(2) == 0) {
+        budget = ((u64)d->gpu_memory_mb << 20) / 10 * 8; used = dvk_memory_used();
+        if (d->mem_budget) {
+            VkPhysicalDeviceMemoryBudgetPropertiesEXT b = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT }; VkPhysicalDeviceMemoryProperties2 m = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, .pNext = &b }; u32 at = 0;
+            d->vkGetPhysicalDeviceMemoryProperties2(d->phys, &m);
+            for (u32 i = 0; i < d->mem.memoryHeapCount; i++) if (d->mem.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT && d->mem.memoryHeaps[i].size > (d->mem.memoryHeaps[at].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT ? d->mem.memoryHeaps[at].size : 0)) at = i;
+            if (b.heapBudget[at]) budget = b.heapBudget[at];
+        }
+    } else if (d) for (u32 i = 0; i < d->mem.memoryHeapCount; i++) if (!(d->mem.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)) budget += d->mem.memoryHeaps[i].size / 2;
+    o[0] = budget; o[1] = used; o[2] = budget / 2; o[3] = 0;
+    return D3D_OK;
+}
+static Adapter *adapter_new(Factory *f) {
+    static const ApiFn fn[] = { OBJECT_ROWS, adp_EnumOutputs, adp_GetDesc, adp_CheckInterfaceSupport, adp_GetDesc1, adp_GetDesc2, all_cookie2, all_ok, adp_QueryVideoMemoryInfo, all_ok, all_cookie2, all_ok, adp_GetDesc2 };
+    Adapter *a = calloc(1, sizeof(*a));
+    if (a) { base_addref(f); base_init(a, com_vtable("IDXGIAdapter4", fn, LEN(fn)), iid_adapter, LEN(iid_adapter), f, NULL); }
+    return a;
+}
+void *dxgi_default_adapter(void) {
+    Factory *f = factory_new(); Adapter *a = f ? adapter_new(f) : NULL;
+    if (f) base_release(f); // adapter giữ factory
+    return a;
+}
+
+// ==== IDXGIDevice cho thiết bị D3D11 ====
+// Số đếm và QueryInterface là của thiết bị ngoài. Lớp vỏ gắn theo địa chỉ thiết bị và giữ lại dùng lại, nên không có lúc nào phải hủy.
+typedef struct Wrap { Base b; struct Wrap *next; void *outer; u32 latency; i32 priority; } Wrap;
+static Wrap *wraps; static pthread_mutex_t wrap_mu = PTHREAD_MUTEX_INITIALIZER;
+static Wrap *wrap_find(void *outer) { Wrap *w = wraps; while (w && w->outer != outer) w = w->next; return w; }
+static u32 wrap_latency(void *outer) { pthread_mutex_lock(&wrap_mu); Wrap *w = wrap_find(outer); const u32 n = w ? w->latency : 3; pthread_mutex_unlock(&wrap_mu); return n; }
+static bool wrap_iid(const Guid *iid) { bool ok = guid_eq(iid, &IID_Object); for (int i = 0; i < LEN(iid_device); i++) ok |= guid_eq(iid, &iid_device[i]); return ok; }
+M(dev, qi) { Wrap *w = P(Wrap, 0); void **o = P(void *, 2); if (!o) return E_POINTER; if (wrap_iid(P(Guid, 1))) { com_addref(w->outer); *o = w; return D3D_OK; } return com_qi(w->outer, P(Guid, 1), o); }
+M(dev, addref) { return com_addref(P(Wrap, 0)->outer); }
+M(dev, release) { return com_release(P(Wrap, 0)->outer); }
+M(dev, get_parent) { Adapter *a = dxgi_default_adapter(); if (!a) return E_FAIL; u32 r = base_query(a, P(Guid, 1), P(void *, 2)); base_release(a); return r; }
+M(dev, GetAdapter) { if (!P(void *, 1)) return E_INVALIDARG; *P(void *, 1) = dxgi_default_adapter(); return *P(void *, 1) ? D3D_OK : E_FAIL; }
+M(dev, QueryResourceResidency) { if (!P(u32, 2)) return E_INVALIDARG; for (u32 i = 0; i < U32(3); i++) P(u32, 2)[i] = 1; return D3D_OK; } // 1: nằm hẳn trong bộ nhớ GPU
+M(dev, SetGPUThreadPriority) { const i32 p = I32(1); if (p < -7 || p > 7) return E_INVALIDARG; P(Wrap, 0)->priority = p; return D3D_OK; }
+M(dev, GetGPUThreadPriority) { if (!P(i32, 1)) return E_INVALIDARG; *P(i32, 1) = P(Wrap, 0)->priority; return D3D_OK; }
+M(dev, SetMaximumFrameLatency) { if (U32(1) > 16) return DXGI_ERROR_INVALID_CALL; P(Wrap, 0)->latency = U32(1) ? U32(1) : 3; return D3D_OK; }
+M(dev, GetMaximumFrameLatency) { if (!P(u32, 1)) return DXGI_ERROR_INVALID_CALL; *P(u32, 1) = P(Wrap, 0)->latency; return D3D_OK; }
+M(dev, ReclaimResources) { if (P(u32, 3)) memset(P(u32, 3), 0, U32(1) * 4ull); return D3D_OK; } // không bao giờ bỏ nội dung nào
+M(dev, EnqueueSetEvent) { Dev *d = dev_get(); if (!d || !arg(c, 1)) return E_INVALIDARG; pthread_mutex_lock(&d->queue_mu); d->vkQueueWaitIdle(d->queue); pthread_mutex_unlock(&d->queue_mu); signal_handle(arg(c, 1)); return D3D_OK; }
+void dxgi_unwrap_device(void *d3d_device); // lớp Direct3D gọi lúc hủy thiết bị; không gọi thì vỏ được giữ lại và dùng cho thiết bị sau ở cùng địa chỉ
+void dxgi_unwrap_device(void *d3d_device) {
+    pthread_mutex_lock(&wrap_mu);
+    Wrap *w = NULL;
+    for (Wrap **p = &wraps; *p; p = &(*p)->next) if ((*p)->outer == d3d_device) { w = *p; *p = w->next; break; }
+    pthread_mutex_unlock(&wrap_mu);
+    if (w) { priv_clear(&w->b); free(w); }
+}
+u32 dxgi_wrap_device(void *d3d_device, const Guid *iid, void **out) {
+    static const ApiFn fn[] = { dev_qi, dev_addref, dev_release, o_set_priv, o_set_priv_iface, o_get_priv, dev_get_parent, dev_GetAdapter, NULL, dev_QueryResourceResidency, dev_SetGPUThreadPriority, dev_GetGPUThreadPriority, dev_SetMaximumFrameLatency, dev_GetMaximumFrameLatency,
+        all_ok, dev_ReclaimResources, dev_EnqueueSetEvent, all_ok, all_ok, dev_ReclaimResources };
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (!d3d_device || !iid) return E_INVALIDARG;
+    if (!wrap_iid(iid)) return E_NOINTERFACE;
+    pthread_mutex_lock(&wrap_mu);
+    Wrap *w = wrap_find(d3d_device);
+    if (!w && (w = calloc(1, sizeof(*w)))) { base_init(&w->b, com_vtable("IDXGIDevice4", fn, LEN(fn)), iid_device, LEN(iid_device), NULL, NULL); w->outer = d3d_device; w->latency = 3; w->next = wraps; wraps = w; }
+    pthread_mutex_unlock(&wrap_mu);
+    if (!w) return E_OUTOFMEMORY;
+    com_addref(d3d_device);
+    *out = w;
+    return D3D_OK;
+}
+
+// ==== swapchain ====
+typedef struct {
+    Base b; void *device; const DxPresent *dp; Swap *swap; u64 hwnd; Desc1 d; DescFull full;
+    void *buf[16]; u32 made, cur; bool cycle; _Atomic u32 count; // made: số ảnh có thật. cycle: kiểu D3D12, chương trình tự đi lần lượt qua từng ảnh
+    u32 latency; u64 sem; u32 src_w, src_h, rotation; float color[4], matrix[6]; u32 space;
+    u64 style, ex_style; Rect place; bool covering, switched;   // cách cửa sổ trước khi phủ màn hình
+} Chain;
+
+static bool flip(const Chain *s) { return s->d.effect >= FX_FLIP_SEQUENTIAL; }
+static void shown(void *who) { Chain *s = who; if (s->sem) kcall("ReleaseSemaphore", 3, s->sem, (u64)1, (u64)0); }
+static void buffers_drop(Chain *s) { for (u32 i = 0; i < s->made; i++) { const u32 left = com_release(s->buf[i]); if (left) log_api("dxgi: ảnh nền %u còn %u lượt giữ lúc đổi cỡ", i, left); s->buf[i] = NULL; } s->made = 0; s->cur = 0; }
+static u32 buffers_make(Chain *s) {
+    const u32 n = flip(s) && (s->cycle || s->dp->rotate) ? s->d.count : 1; // D3D11 không xoay ảnh thì một ảnh là đủ: lúc trình đã chép ra rồi
+    const u32 usage = (s->d.usage & 0xffffff) | (s->d.samples > 1 ? s->d.samples << 24 : 0); // khử răng cưa kiểu bitblt: số mẫu đi nhờ trong byte cao
+    for (; s->made < n; s->made++) if (!(s->buf[s->made] = s->dp->backbuffer(s->device, s->d.w, s->d.h, s->d.fmt, usage, s->made, s->d.flags))) { buffers_drop(s); return E_OUTOFMEMORY; }
+    return D3D_OK;
+}
+static void fill_size(const Chain *s, u32 *w, u32 *h) { // 0: lấy theo cửa sổ. Hỏi GetClientRect vì cửa sổ còn ẩn cũng phải có cỡ
+    Rect r = { 0 };
+    if (*w && *h) return;
+    user("GetClientRect", 2, s->hwnd, (u64)&r);
+    if (!*w) *w = r.r > 0 ? (u32)r.r : 8;
+    if (!*h) *h = r.b > 0 ? (u32)r.b : 8;
+}
+
+// Phủ kín màn hình: bỏ khung viền, đặt trên cùng. Cho đổi chế độ thì màn hình ảo đổi theo cỡ ảnh, không thì ảnh được giãn ra.
+static void display_mode(Chain *s, u32 w, u32 h) {
+    u8 dm[256] = { 0 }; const u16 size = 220; const u32 fields = 0x180000; Mode1 m; const Mode1 want = { .w = w, .h = h, .fmt = 28 };
+    if (mode_closest(&want, &m, NULL) || (m.w == (u32)screen_w && m.h == (u32)screen_h)) return;
+    memcpy(dm + 68, &size, 2); memcpy(dm + 72, &fields, 4); memcpy(dm + 172, &m.w, 4); memcpy(dm + 176, &m.h, 4);
+    if (!user("ChangeDisplaySettingsW", 2, (u64)dm, (u64)4)) s->switched = true; // 4: CDS_FULLSCREEN
+}
+static void cover(Chain *s) { screen_init(); user("SetWindowPos", 7, s->hwnd, ~0ull, (u64)0, (u64)0, (u64)(u32)screen_w, (u64)(u32)screen_h, (u64)0x0060); } // HWND_TOPMOST, FRAMECHANGED | SHOWWINDOW
+static void full_enter(Chain *s) {
+    if (s->covering) return;
+    s->covering = true;
+    s->style = user("GetWindowLongPtrW", 2, s->hwnd, (u64)-16); s->ex_style = user("GetWindowLongPtrW", 2, s->hwnd, (u64)-20);
+    user("GetWindowRect", 2, s->hwnd, (u64)&s->place);
+    if (s->d.flags & SC_MODE_SWITCH) display_mode(s, s->d.w, s->d.h);
+    user("SetWindowLongPtrW", 3, s->hwnd, (u64)-16, (s->style & ~0x00cf0000ull) | 0x80000000ull); // bỏ WS_OVERLAPPEDWINDOW, thêm WS_POPUP
+    user("SetWindowLongPtrW", 3, s->hwnd, (u64)-20, s->ex_style & ~0x301ull);
+    cover(s);
+}
+static void full_leave(Chain *s) {
+    if (!s->covering) return;
+    s->covering = false;
+    if (s->switched) { s->switched = false; user("ChangeDisplaySettingsW", 2, (u64)0, (u64)0); }
+    if (!user("IsWindow", 1, s->hwnd)) return;
+    user("SetWindowLongPtrW", 3, s->hwnd, (u64)-16, s->style); user("SetWindowLongPtrW", 3, s->hwnd, (u64)-20, s->ex_style);
+    user("SetWindowPos", 7, s->hwnd, s->ex_style & 8 ? ~0ull : ~0ull - 1, (u64)(i64)s->place.l, (u64)(i64)s->place.t, (u64)(u32)(s->place.r - s->place.l), (u64)(u32)(s->place.b - s->place.t), (u64)0x0070); // NOACTIVATE | FRAMECHANGED | SHOWWINDOW
+}
+static bool hidden(const Chain *s) { int w = 0, h = 0; return !gui_client_size(s->hwnd, &w, &h) || w <= 0 || h <= 0 || user("IsIconic", 1, s->hwnd); }
+
+static u32 present(Chain *s, u32 interval, u32 flags) {
+    if (interval > 4) return DXGI_ERROR_INVALID_CALL;
+    if (flags & 0x200 && (interval || !(s->d.flags & SC_TEARING) || !s->full.windowed)) return DXGI_ERROR_INVALID_CALL;
+    const bool out = hidden(s);
+    if (flags & 1) return out ? DXGI_STATUS_OCCLUDED : D3D_OK; // DXGI_PRESENT_TEST
+    u32 r = out ? DXGI_STATUS_OCCLUDED : s->dp->present(s->device, s->buf[s->cur], s->swap, (int)interval, flags);
+    if (r & 0x80000000u) return r;
+    atomic_fetch_add(&s->count, 1);
+    if (r == DXGI_STATUS_OCCLUDED) { shown(s); if (interval) { struct timespec w = { 0, REFRESH * interval }; nanosleep(&w, NULL); } } // không ai đưa hình lên: vẫn giữ nhịp để chương trình không quay hết tốc lực
+    if (s->made > 1) { if (!s->cycle) s->dp->rotate(s->device, s->buf, (int)s->made); else s->cur = (s->cur + 1) % s->made; }
+    if (!s->sem && r != DXGI_STATUS_OCCLUDED) { const u32 n = s->latency ? s->latency : wrap_latency(s->device); if (n < 3) swap_wait_latency(s->swap, (int)n); }
+    return r;
+}
+static u32 resize(Chain *s, u32 count, u32 w, u32 h, u32 fmt, u32 flags) {
+    if (count > 16 || (count == 1 && flip(s))) return DXGI_ERROR_INVALID_CALL;
+    if ((flags ^ s->d.flags) & SC_WAITABLE) return DXGI_ERROR_INVALID_CALL; // cờ này không đổi được sau khi tạo
+    if (fmt && !dx_format(fmt)) return DXGI_ERROR_INVALID_CALL;
+    fill_size(s, &w, &h);
+    if (w > 16384 || h > 16384) return DXGI_ERROR_INVALID_CALL;
+    const Desc1 old = s->d;
+    swap_wait_latency(s->swap, 0);
+    buffers_drop(s);
+    s->d.w = w; s->d.h = h; s->d.flags = flags;
+    if (count) s->d.count = count;
+    if (fmt) s->d.fmt = fmt;
+    s->src_w = w; s->src_h = h;
+    const u32 r = buffers_make(s);
+    if (r) { s->d = old; buffers_make(s); }
+    log_api("dxgi: đổi cỡ ảnh nền %ux%u, dạng %u, %u ảnh: %08x", w, h, s->d.fmt, s->d.count, r);
+    return r;
+}
+static void chain_destroy(Base *b) {
+    Chain *s = (Chain *)b;
+    full_leave(s);
+    swap_free(s->swap); // chờ khung cuối lên màn hình
+    buffers_drop(s);
+    if (s->sem) handle_close(s->sem);
+    com_release(s->device);
+}
+static Output *chain_output(void) { Adapter *a = dxgi_default_adapter(); Output *o = a ? output_new(a) : NULL; if (a) base_release(a); return o; }
+#define S Chain *s = P(Chain, 0)
+M(sc, GetDevice) { S; return com_qi(s->device, P(Guid, 1), P(void *, 2)); }
+M(sc, Present) { S; return present(s, U32(1), U32(2)); }
+M(sc, Present1) { S; return present(s, U32(1), U32(2)); } // vùng bẩn và vùng cuộn chỉ là gợi ý: luôn đưa cả ảnh
+M(sc, GetBuffer) { S; if (!P(void *, 3)) return DXGI_ERROR_INVALID_CALL; *P(void *, 3) = NULL; const u32 i = U32(1); return i >= (flip(s) ? s->d.count : 1) ? DXGI_ERROR_INVALID_CALL : com_qi(s->buf[i < s->made ? i : 0], P(Guid, 2), P(void *, 3)); }
+M(sc, SetFullscreenState) { S; if (!U32(1) && arg(c, 2)) return DXGI_ERROR_INVALID_CALL; if (U32(1) && user("IsIconic", 1, s->hwnd)) return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE; s->full.windowed = !U32(1); if (U32(1)) full_enter(s); else full_leave(s); return D3D_OK; }
+M(sc, GetFullscreenState) { S; if (P(u32, 1)) *P(u32, 1) = !s->full.windowed; if (P(void *, 2)) *P(void *, 2) = s->full.windowed ? NULL : chain_output(); return D3D_OK; }
+M(sc, GetDesc) { S; if (!arg(c, 1)) return E_INVALIDARG; *P(Desc0, 1) = (Desc0){ { s->d.w, s->d.h, s->full.num, s->full.den, s->d.fmt, s->full.scan, s->full.scaling }, s->d.samples, s->d.quality, s->d.usage, s->d.count, s->hwnd, s->full.windowed, s->d.effect, s->d.flags }; return D3D_OK; }
+M(sc, GetDesc1) { S; if (!arg(c, 1)) return E_INVALIDARG; *P(Desc1, 1) = s->d; return D3D_OK; }
+M(sc, GetFullscreenDesc) { S; if (!arg(c, 1)) return E_INVALIDARG; *P(DescFull, 1) = s->full; return D3D_OK; }
+M(sc, ResizeBuffers) { S; return resize(s, U32(1), U32(2), U32(3), U32(4), U32(5)); }
+M(sc, ResizeBuffers1) { S; return resize(s, U32(1), U32(2), U32(3), U32(4), U32(5)); } // một GPU, một hàng đợi: mặt nạ và danh sách hàng đợi không đổi gì
+M(sc, ResizeTarget) {
+    S; const Mode *m = P(Mode, 1);
+    if (!m) return DXGI_ERROR_INVALID_CALL;
+    if (!s->full.windowed) { if (s->d.flags & SC_MODE_SWITCH && m->w && m->h) display_mode(s, m->w, m->h); cover(s); return D3D_OK; }
+    if (!m->w || !m->h) return D3D_OK;
+    Rect r = { 0, 0, (i32)m->w, (i32)m->h };
+    user("AdjustWindowRectEx", 4, (u64)&r, user("GetWindowLongPtrW", 2, s->hwnd, (u64)-16), user("GetMenu", 1, s->hwnd) != 0 ? (u64)1 : (u64)0, user("GetWindowLongPtrW", 2, s->hwnd, (u64)-20));
+    user("SetWindowPos", 7, s->hwnd, (u64)0, (u64)0, (u64)0, (u64)(u32)(r.r - r.l), (u64)(u32)(r.b - r.t), (u64)0x0016); // NOMOVE | NOZORDER | NOACTIVATE
+    return D3D_OK;
+}
+M(sc, GetContainingOutput) { if (!P(void *, 1)) return E_INVALIDARG; *P(void *, 1) = chain_output(); return *P(void *, 1) ? D3D_OK : E_OUTOFMEMORY; }
+M(sc, GetFrameStatistics) { S; return frame_stats(P(void, 1), atomic_load(&s->count)); }
+M(sc, GetLastPresentCount) { S; if (!P(u32, 1)) return E_INVALIDARG; *P(u32, 1) = atomic_load(&s->count); return D3D_OK; }
+M(sc, GetHwnd) { S; if (!P(u64, 1)) return E_INVALIDARG; *P(u64, 1) = s->hwnd; return D3D_OK; }
+M(sc, GetCoreWindow) { if (P(void *, 2)) *P(void *, 2) = NULL; return DXGI_ERROR_INVALID_CALL; }
+M(sc, GetRestrictToOutput) { if (!P(void *, 1)) return E_INVALIDARG; *P(void *, 1) = NULL; return D3D_OK; }
+M(sc, SetBackgroundColor) { S; if (!arg(c, 1)) return E_INVALIDARG; memcpy(s->color, P(void, 1), 16); return D3D_OK; }
+M(sc, GetBackgroundColor) { S; if (!arg(c, 1)) return E_INVALIDARG; memcpy(P(void, 1), s->color, 16); return D3D_OK; }
+M(sc, SetRotation) { S; if (U32(1) < 1 || U32(1) > 4) return DXGI_ERROR_INVALID_CALL; if (U32(1) != 1) return DXGI_ERROR_UNSUPPORTED; s->rotation = 1; return D3D_OK; }
+M(sc, GetRotation) { S; if (!P(u32, 1)) return E_INVALIDARG; *P(u32, 1) = s->rotation; return D3D_OK; }
+M(sc, SetSourceSize) { S; if (!U32(1) || !U32(2) || U32(1) > s->d.w || U32(2) > s->d.h) return E_INVALIDARG; s->src_w = U32(1); s->src_h = U32(2); return D3D_OK; }
+M(sc, GetSourceSize) { S; if (!P(u32, 1) || !P(u32, 2)) return E_INVALIDARG; *P(u32, 1) = s->src_w; *P(u32, 2) = s->src_h; return D3D_OK; }
+M(sc, SetMaximumFrameLatency) {
+    S; const u32 n = U32(1);
+    if (!s->sem) return DXGI_ERROR_INVALID_CALL; // chỉ swapchain có đối tượng chờ mới chỉnh riêng được
+    if (!n || n > 16) return DXGI_ERROR_INVALID_CALL;
+    if (n > s->latency) kcall("ReleaseSemaphore", 3, s->sem, (u64)(n - s->latency), (u64)0);
+    for (u32 i = n; i < s->latency; i++) kcall("WaitForSingleObject", 2, s->sem, (u64)0);
+    s->latency = n;
+    return D3D_OK;
+}
+M(sc, GetMaximumFrameLatency) { S; if (!P(u32, 1)) return E_INVALIDARG; if (!s->sem) return DXGI_ERROR_INVALID_CALL; *P(u32, 1) = s->latency; return D3D_OK; }
+M(sc, GetFrameLatencyWaitableObject) { S; Obj *o = s->sem ? handle_get(s->sem, OBJ_SEMAPHORE) : NULL; if (!o) return 0; const u64 h = handle_new(o); if (!h) obj_put(o); return h; } // chương trình tự đóng handle của nó
+M(sc, SetMatrixTransform) { S; if (!arg(c, 1)) return E_INVALIDARG; memcpy(s->matrix, P(void, 1), 24); return D3D_OK; }
+M(sc, GetMatrixTransform) { S; if (!arg(c, 1)) return E_INVALIDARG; memcpy(P(void, 1), s->matrix, 24); return D3D_OK; }
+M(sc, GetCurrentBackBufferIndex) { S; return s->cur; }
+static bool space_ok(const Chain *s, u32 cs) { return s->d.fmt == 10 ? cs == 1 || cs == 0 : cs == 0; } // SDR: RGB gamma 2.2, và scRGB cho ảnh số thực
+M(sc, CheckColorSpaceSupport) { S; if (!P(u32, 2)) return E_INVALIDARG; *P(u32, 2) = space_ok(s, U32(1)); return D3D_OK; }
+M(sc, SetColorSpace1) { S; if (!space_ok(s, U32(1))) return E_INVALIDARG; s->space = U32(1); return D3D_OK; }
+M(sc, SetHDRMetaData) { const u32 t = U32(1); if (t > 2 || (t && !arg(c, 3))) return E_INVALIDARG; return D3D_OK; } // màn hình SDR: nhận rồi bỏ qua như Windows
+
+static u32 chain_new(Factory *f, void *device, u64 hwnd, const Desc1 *d, const DescFull *full, Chain **out) {
+    static const ApiFn fn[] = { OBJECT_ROWS, sc_GetDevice, sc_Present, sc_GetBuffer, sc_SetFullscreenState, sc_GetFullscreenState, sc_GetDesc, sc_ResizeBuffers, sc_ResizeTarget, sc_GetContainingOutput, sc_GetFrameStatistics, sc_GetLastPresentCount,
+        sc_GetDesc1, sc_GetFullscreenDesc, sc_GetHwnd, sc_GetCoreWindow, sc_Present1, all_zero, sc_GetRestrictToOutput, sc_SetBackgroundColor, sc_GetBackgroundColor, sc_SetRotation, sc_GetRotation,
+        sc_SetSourceSize, sc_GetSourceSize, sc_SetMaximumFrameLatency, sc_GetMaximumFrameLatency, sc_GetFrameLatencyWaitableObject, sc_SetMatrixTransform, sc_GetMatrixTransform,
+        sc_GetCurrentBackBufferIndex, sc_CheckColorSpaceSupport, sc_SetColorSpace1, sc_ResizeBuffers1, sc_SetHDRMetaData };
+    int w, h; u32 r;
+    *out = NULL;
+    if (!device || !d) return DXGI_ERROR_INVALID_CALL;
+    if (!hwnd || !gui_client_size(hwnd, &w, &h)) return DXGI_ERROR_INVALID_CALL;
+    const bool flips = d->effect >= FX_FLIP_SEQUENTIAL; const DxFmt *df = dx_format(d->fmt);
+    if (d->effect > FX_FLIP_DISCARD || d->effect == 2 || !d->count || d->count > 16 || d->samples > 32 || !df || df->typeless == d->fmt || df->bw > 1 || df->depth || d->w > 16384 || d->h > 16384) return DXGI_ERROR_INVALID_CALL;
+    if (flips && (d->count < 2 || d->samples > 1 || (d->fmt != 28 && d->fmt != 87 && d->fmt != 24 && d->fmt != 10))) return DXGI_ERROR_INVALID_CALL;
+    if (!flips && d->flags & (SC_WAITABLE | SC_TEARING)) return DXGI_ERROR_INVALID_CALL;
+    pthread_mutex_lock(&wrap_mu); // con trỏ IDXGIDevice cũng được nhận: đổi về thiết bị thật
+    for (Wrap *x = wraps; x; x = x->next) if ((void *)x == device) { device = x->outer; break; }
+    pthread_mutex_unlock(&wrap_mu);
+    const DxPresent *dp = d3d11_presenter ? d3d11_presenter(device) : NULL; bool twelve = false;
+    if (!dp && d3d12_presenter && (dp = d3d12_presenter(device))) twelve = true;
+    if (!dp) { log_api("dxgi: %p không phải thiết bị Direct3D 10, 11 hay hàng đợi Direct3D 12", device); return E_NOINTERFACE; }
+    if (twelve && !flips) return DXGI_ERROR_INVALID_CALL;
+    Dev *v = dev_get(); Chain *s = v ? calloc(1, sizeof(*s)) : NULL;
+    if (!s) return E_OUTOFMEMORY;
+    s->dp = dp; s->cycle = twelve; s->device = device; s->hwnd = hwnd; s->d = *d; s->rotation = 1; s->matrix[0] = s->matrix[3] = 1;
+    if (!s->d.samples) s->d.samples = 1;
+    s->full = full ? *full : (DescFull){ .windowed = 1 };
+    fill_size(s, &s->d.w, &s->d.h); s->src_w = s->d.w; s->src_h = s->d.h;
+    if (!(s->swap = swap_new(v, hwnd))) { free(s); return E_OUTOFMEMORY; }
+    if ((r = buffers_make(s))) { swap_free(s->swap); free(s); return r; }
+    if (d->flags & SC_WAITABLE) { s->latency = 1; s->sem = kcall("CreateSemaphoreW", 4, (u64)0, (u64)1, (u64)64, (u64)0); swap_notify(s->swap, shown, s); }
+    com_addref(device);
+    base_addref(f);
+    base_init(&s->b, com_vtable("IDXGISwapChain4", fn, LEN(fn)), iid_chain, LEN(iid_chain), f, chain_destroy); s->b.sub = true;
+    log_api("dxgi: swapchain %ux%u, dạng %u, %u ảnh, kiểu %u, cờ %x", s->d.w, s->d.h, s->d.fmt, s->d.count, s->d.effect, s->d.flags);
+    if (!s->full.windowed) full_enter(s);
+    *out = s;
+    return D3D_OK;
+}
+
+// ==== factory ====
+static u32 enum_adapter(Factory *f, u32 i, const Guid *iid, void **out) {
+    if (!out) return DXGI_ERROR_INVALID_CALL;
+    *out = NULL;
+    if (i) return DXGI_ERROR_NOT_FOUND;
+    Adapter *a = adapter_new(f);
+    if (!a) return E_OUTOFMEMORY;
+    if (!iid) { *out = a; return D3D_OK; }
+    const u32 r = base_query(a, iid, out);
+    base_release(a);
+    return r;
+}
+static u64 main_hwnd; static u32 main_flags; // MakeWindowAssociation
+M(fac, EnumAdapters) { return enum_adapter(P(Factory, 0), U32(1), NULL, P(void *, 2)); }
+M(fac, MakeWindowAssociation) { if (U32(2) > 7) return DXGI_ERROR_INVALID_CALL; main_hwnd = arg(c, 1); main_flags = U32(2); return D3D_OK; }
+M(fac, GetWindowAssociation) { if (!P(u64, 1)) return DXGI_ERROR_INVALID_CALL; *P(u64, 1) = main_hwnd; return D3D_OK; }
+M(fac, CreateSwapChain) {
+    const Desc0 *d = P(Desc0, 2); Chain **o = P(Chain *, 3);
+    if (!d || !o) return DXGI_ERROR_INVALID_CALL;
+    const Desc1 n = { d->mode.w, d->mode.h, d->mode.fmt, 0, d->samples, d->quality, d->usage, d->count, 0, d->effect, 0, d->flags }; const DescFull f = { d->mode.num, d->mode.den, d->mode.scan, d->mode.scaling, d->windowed != 0 };
+    return chain_new(P(Factory, 0), P(void, 1), d->hwnd, &n, &f, o);
+}
+M(fac, CreateSwapChainForHwnd) { Chain **o = P(Chain *, 6); return !o || !arg(c, 3) ? DXGI_ERROR_INVALID_CALL : chain_new(P(Factory, 0), P(void, 1), arg(c, 2), P(Desc1, 3), P(DescFull, 4), o); }
+M(fac, CreateSoftwareAdapter) { if (P(void *, 2)) *P(void *, 2) = NULL; return DXGI_ERROR_UNSUPPORTED; }
+M(fac, IsCurrent) { return 1; }
+M(fac, GetSharedResourceAdapterLuid) { if (!P(u32, 2)) return E_INVALIDARG; P(u32, 2)[0] = LUID_LOW; P(u32, 2)[1] = LUID_HIGH; return D3D_OK; }
+M(fac, EnumAdapterByLuid) { return enum_adapter(P(Factory, 0), U32(1) != LUID_LOW || arg(c, 1) >> 32 != LUID_HIGH, P(Guid, 2), P(void *, 3)); }
+M(fac, EnumWarpAdapter) { return enum_adapter(P(Factory, 0), 0, P(Guid, 1), P(void *, 2)); } // không có bộ vẽ mềm riêng: đưa GPU thật
+M(fac, EnumAdapterByGpuPreference) { return enum_adapter(P(Factory, 0), U32(1), P(Guid, 3), P(void *, 4)); }
+M(fac, CheckFeatureSupport) { if (U32(1) || !P(u32, 2) || U32(3) != 4) return DXGI_ERROR_INVALID_CALL; *P(u32, 2) = 1; return D3D_OK; } // 0: PRESENT_ALLOW_TEARING
+M(fac, Register2) { return all_cookie2(c); }
+static Factory *factory_new(void) {
+    static const ApiFn fn[] = { OBJECT_ROWS, fac_EnumAdapters, fac_MakeWindowAssociation, fac_GetWindowAssociation, fac_CreateSwapChain, fac_CreateSoftwareAdapter, fac_EnumAdapters, fac_IsCurrent,
+        all_zero, fac_CreateSwapChainForHwnd, all_unsupported, fac_GetSharedResourceAdapterLuid, all_cookie3, fac_Register2, all_ok, all_cookie3, fac_Register2, all_ok, all_unsupported,
+        all_zero, fac_EnumAdapterByLuid, fac_EnumWarpAdapter, fac_CheckFeatureSupport, fac_EnumAdapterByGpuPreference, fac_Register2, all_ok };
+    Factory *f = calloc(1, sizeof(*f));
+    if (f) base_init(f, com_vtable("IDXGIFactory7", fn, LEN(fn)), iid_factory, LEN(iid_factory), NULL, NULL);
+    return f;
+}
+static u32 factory_make(const Guid *iid, void **out) {
+    if (!out) return E_POINTER;
+    Factory *f = factory_new();
+    if (!f) return E_OUTOFMEMORY;
+    const u32 r = base_query(f, iid, out);
+    base_release(f);
+    return r;
+}
+M(f, CreateDXGIFactory) { return factory_make(P(Guid, 0), P(void *, 1)); }
+M(f, CreateDXGIFactory2) { return factory_make(P(Guid, 1), P(void *, 2)); }
+M(f, DXGIGetDebugInterface1) { if (P(void *, 2)) *P(void *, 2) = NULL; return E_NOINTERFACE; } // như máy không cài Graphics Tools
+M(f, DXGIDeclareAdapterRemovalSupport) { static _Atomic u32 said; return atomic_exchange(&said, 1) ? DXGI_ERROR_ALREADY_EXISTS : D3D_OK; }
+
+const Api api_dxgi[] = {
+    { "dxgi", "CreateDXGIFactory", f_CreateDXGIFactory, NULL }, { "dxgi", "CreateDXGIFactory1", f_CreateDXGIFactory, NULL }, { "dxgi", "CreateDXGIFactory2", f_CreateDXGIFactory2, NULL },
+    { "dxgi", "DXGIGetDebugInterface1", f_DXGIGetDebugInterface1, NULL }, { "dxgi", "DXGIDeclareAdapterRemovalSupport", f_DXGIDeclareAdapterRemovalSupport, NULL }, { "dxgi", "DXGIDisableVBlankVirtualization", all_ok, NULL },
+    { NULL, NULL, NULL, NULL }
+};

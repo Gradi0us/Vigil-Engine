@@ -452,7 +452,23 @@ static u64 rhook(__attribute__((unused)) Cpu *c) { return 0x90001; }
 static u64 rstation(__attribute__((unused)) Cpu *c) { return 0x80; }
 static u64 rdesk(__attribute__((unused)) Cpu *c) { return 0x84; }
 static u64 rfail(__attribute__((unused)) Cpu *c) { return 0x80004005u; }                      // E_FAIL
-static u64 rnopad(__attribute__((unused)) Cpu *c) { return 1167; }                            // ERROR_DEVICE_NOT_CONNECTED
+// Tay cầm: Android đưa vào qua vigil_pad (android/screen_android.c); bản chạy trên máy bàn không có hai hàm này thì coi như chưa cắm
+bool vigil_pad_read(int index, u32 *packet, void *xinput_gamepad) __attribute__((weak));
+void vigil_pad_rumble(int index, u16 low, u16 high) __attribute__((weak));
+static u32 pad_get(Cpu *c, u32 *packet, void *pad) { // mã lỗi Windows; 12 byte XINPUT_GAMEPAD
+    if (U32(0) > 3) return 160; // ERROR_BAD_ARGUMENTS
+    return vigil_pad_read && vigil_pad_read(I32(0), packet, pad) ? 0 : 1167; // ERROR_DEVICE_NOT_CONNECTED
+}
+static u64 pad_here(Cpu *c) { u32 n; u8 pad[12]; return pad_get(c, &n, pad); }
+static u64 pad_state(Cpu *c) { u32 n = 0, e; u8 pad[12] = { 0 }; if (!arg(c, 1)) return 160; if (!(e = pad_get(c, &n, pad))) { memcpy(P(u8, 1), &n, 4); memcpy(P(u8, 1) + 4, pad, 12); } return e; }
+static u64 pad_rumble(Cpu *c) { u64 e = pad_here(c); if (!arg(c, 1)) return 160; if (!e && vigil_pad_rumble) vigil_pad_rumble(I32(0), P(u16, 1)[0], P(u16, 1)[1]); return e; }
+static u64 pad_caps(Cpu *c) { // tay cầm thường, đủ nút, cần và rung
+    static const u8 caps[20] = { 1, 1, 0, 0, 0xff, 0xf3, 0xff, 0xff, 0xc0, 0xff, 0xc0, 0xff, 0xc0, 0xff, 0xc0, 0xff, 0xff, 0xff, 0xff, 0xff };
+    u64 e = pad_here(c); if (!arg(c, 2)) return 160; if (!e) memcpy(P(u8, 2), caps, 20); return e;
+}
+static u64 pad_battery(Cpu *c) { u64 e = pad_here(c); if (!arg(c, 2)) return 160; if (!e) { P(u8, 2)[0] = 1; P(u8, 2)[1] = 3; } return e; } // cắm dây, đầy
+static u64 pad_key(Cpu *c) { u64 e = U32(0) == 255 ? (c->r[RCX] = 0, pad_here(c)) : pad_here(c); return e ? e : 4306; } // ERROR_EMPTY: không giữ lịch sử phím
+static u64 pad_audio(Cpu *c) { u64 e = pad_here(c); if (!e) { if (P(u32, 2)) *P(u32, 2) = 0; if (P(u32, 4)) *P(u32, 4) = 0; } return e; }
 static u64 runplug(__attribute__((unused)) Cpu *c) { return 167; }                            // JOYERR_UNPLUGGED
 static u64 rbaddev(__attribute__((unused)) Cpu *c) { return 2; }                              // MMSYSERR_BADDEVICEID
 static u64 runsup(Cpu *c) { set_err(c, 120); return 0; }                                      // ERROR_CALL_NOT_IMPLEMENTED
@@ -655,12 +671,12 @@ static u64 runsup(Cpu *c) { set_err(c, 120); return 0; }                        
     Z(winmm, joyGetNumDevs, r16) \
     Z(winmm, joyGetPosEx, runplug) Z(winmm, joyGetPos, runplug) Z(winmm, joyGetDevCapsA, runplug) Z(winmm, joyGetDevCapsW, runplug) Z(winmm, joySetCapture, runplug) \
     Z(winmm, joyReleaseCapture, runplug) Z(winmm, joyConfigChanged, runplug) Z(winmm, joyGetThreshold, runplug) Z(winmm, joySetThreshold, runplug) \
-    Z(xinput1_4, XInputGetState, rnopad) Z(xinput1_4, XInputSetState, rnopad) Z(xinput1_4, XInputGetCapabilities, rnopad) Z(xinput1_4, XInputGetBatteryInformation, rnopad) \
-    Z(xinput1_4, XInputGetKeystroke, rnopad) Z(xinput1_4, XInputGetDSoundAudioDeviceGuids, rnopad) Z(xinput1_4, XInputGetAudioDeviceIds, rnopad) Z(xinput1_4, XInputGetStateEx, rnopad) \
+    Z(xinput1_4, XInputGetState, pad_state) Z(xinput1_4, XInputSetState, pad_rumble) Z(xinput1_4, XInputGetCapabilities, pad_caps) Z(xinput1_4, XInputGetBatteryInformation, pad_battery) \
+    Z(xinput1_4, XInputGetKeystroke, pad_key) Z(xinput1_4, XInputGetDSoundAudioDeviceGuids, pad_here) Z(xinput1_4, XInputGetAudioDeviceIds, pad_audio) Z(xinput1_4, XInputGetStateEx, pad_state) \
     Z(xinput1_4, XInputEnable, r0) \
-    Z(xinput9_1_0, XInputGetState, rnopad) Z(xinput9_1_0, XInputSetState, rnopad) Z(xinput9_1_0, XInputGetCapabilities, rnopad) Z(xinput9_1_0, XInputGetBatteryInformation, rnopad) \
-    Z(xinput9_1_0, XInputGetKeystroke, rnopad) Z(xinput9_1_0, XInputGetDSoundAudioDeviceGuids, rnopad) Z(xinput9_1_0, XInputGetAudioDeviceIds, rnopad) \
-    Z(xinput9_1_0, XInputGetStateEx, rnopad) \
+    Z(xinput9_1_0, XInputGetState, pad_state) Z(xinput9_1_0, XInputSetState, pad_rumble) Z(xinput9_1_0, XInputGetCapabilities, pad_caps) Z(xinput9_1_0, XInputGetBatteryInformation, pad_battery) \
+    Z(xinput9_1_0, XInputGetKeystroke, pad_key) Z(xinput9_1_0, XInputGetDSoundAudioDeviceGuids, pad_here) Z(xinput9_1_0, XInputGetAudioDeviceIds, pad_audio) \
+    Z(xinput9_1_0, XInputGetStateEx, pad_state) \
     Z(xinput9_1_0, XInputEnable, r0) \
     Z(imm32, ImmGetContext, r0) Z(imm32, ImmGetDefaultIMEWnd, r0) Z(imm32, ImmCreateContext, r0) Z(imm32, ImmAssociateContext, r0) Z(imm32, ImmGetOpenStatus, r0) \
     Z(imm32, ImmSetOpenStatus, r0) Z(imm32, ImmGetCompositionStringA, r0) Z(imm32, ImmGetCompositionStringW, r0) Z(imm32, ImmSetCompositionStringA, r0) Z(imm32, ImmSetCompositionStringW, r0) \

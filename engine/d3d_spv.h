@@ -80,6 +80,6 @@ static inline u32 *spv_finish(Spv *m, size_t *words) { // nối các phần; t�
     if (!m->s[SPV_MODEL].n) SPV_OP(m, SPV_MODEL, SpvOpMemoryModel, SpvAddressingModelLogical, SpvMemoryModelGLSL450);
     size_t n = 5; for (int k = 0; k < SPV_SECTIONS; k++) n += m->s[k].n;
     u32 *w = m->oom ? NULL : malloc(n * 4); size_t at = 5;
-    if (w) { w[0] = SpvMagicNumber; w[1] = 0x00010600; w[2] = 0; w[3] = m->next; w[4] = 0; for (int k = 0; k < SPV_SECTIONS; k++) { memcpy(w + at, m->s[k].w, m->s[k].n * 4); at += m->s[k].n; } }
+    if (w) { w[0] = SpvMagicNumber; w[1] = 0x00010600; w[2] = 0; w[3] = m->next; w[4] = 0; for (int k = 0; k < SPV_SECTIONS; k++) if (m->s[k].n) { memcpy(w + at, m->s[k].w, m->s[k].n * 4); at += m->s[k].n; } }
     *words = w ? n : 0; spv_drop(m); return w;
 }

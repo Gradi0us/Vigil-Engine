@@ -2699,6 +2699,6 @@ const Api api_net[] = {
     C(CertOpenStore, CertOpenStore), C(CertOpenSystemStoreA, CertOpenStore), C(CertOpenSystemStoreW, CertOpenStore), C(CertCloseStore, CertCloseStore), C(CertEnumCertificatesInStore, cert_none), C(CertFindCertificateInStore, cert_none), C(CertGetSubjectCertificateFromStore, cert_none), C(CertGetIssuerCertificateFromStore, cert_none), C(CertEnumCRLsInStore, cert_none),
     C(CertCreateCertificateContext, cert_bad), C(CertAddEncodedCertificateToStore, cert_bad), C(CertAddCertificateContextToStore, cert_bad), C(CertGetCertificateChain, cert_chain), C(CertVerifyCertificateChainPolicy, cert_chain), C(CertFreeCertificateContext, cert_free), C(CertFreeCertificateChain, cert_free), C(CertDeleteCertificateFromStore, cert_free),
     C(CertDuplicateCertificateContext, cert_none), C(CertGetCertificateContextProperty, cert_none), C(CertSetCertificateContextProperty, cert_none), C(CertGetNameStringA, cert_none), C(CertGetNameStringW, cert_none), C(CertGetEnhancedKeyUsage, cert_none), C(CertAddStoreToCollection, cert_free), C(CertControlStore, cert_free),
-    C(CryptQueryObject, cert_bad), C(CryptMsgGetParam, cert_bad), C(CryptMsgClose, cert_free), C(CryptDecodeObject, cert_bad), C(CryptDecodeObjectEx, cert_bad), C(PFXImportCertStore, cert_bad), C(CryptAcquireCertificatePrivateKey, cert_none),
+    C(CryptQueryObject, cert_bad), C(CryptMsgGetParam, cert_bad), C(CryptMsgClose, cert_free), C(PFXImportCertStore, cert_bad), C(CryptAcquireCertificatePrivateKey, cert_none),
     { NULL, NULL, NULL, NULL }
 };

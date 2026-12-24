@@ -1,4 +1,4 @@
-// Đọc lệnh x86-64, chế độ 64 bit: SSE tới SSE4.2, AVX, AVX2, FMA, F16C, BMI, ADX, AES, SHA. Không có MMX và AVX-512 (CPUID cũng không khai).
+// Đọc lệnh x86-64, chế độ 64 bit: SSE tới SSE4.2, AVX, AVX2, FMA, F16C, BMI, ADX, AES, SHA, MMX. Không có AVX-512 (CPUID cũng không khai).
 #include "vg.h"
 
 #define X(n) #n,
@@ -149,10 +149,44 @@ static bool row(D *d, const Row *r) {
     if (r->map == 3 && r->opc >= 0x4a && r->opc <= 0x4c) i->imm = i->imm >> 4 & 15; // VBLENDV: số thanh ghi mặt nạ
     return true;
 }
+// Lệnh trên thanh ghi mm. Toán hạng xếp theo quy ước của mmx_exec(): d là ô reg của ModRM, s là ô rm, sk = K_M nếu có bộ nhớ
+static bool mmx(D *d, int map, u8 o, int pfx) {
+    enum { MEM = 1, REG = 2 };
+    int only = 0, imm = 0, n = 8, g = d->rex >> 3 & 1 ? 8 : 4;
+    if (map == 2) { if (pfx || !(o < 0x0c || (o >= 0x1c && o <= 0x1e))) return false; }
+    else if (map == 3) { if (pfx || o != 0x0f) return false; imm = 1; }
+    else switch (o) {
+    case 0x2a: if (pfx > 1) return false; break;
+    case 0x2c: case 0x2d: if (pfx > 1) return false; n = pfx ? 16 : 8; break;
+    case 0xd6: if (pfx < 2) return false; only = REG; break;            // MOVQ2DQ, MOVDQ2Q
+    case 0x6e: case 0x7e: if (pfx) return false; n = g; break;
+    case 0x70: if (pfx) return false; imm = 1; break;
+    case 0x71: case 0x72: case 0x73: {
+        if (pfx) return false;
+        int k = *d->p >> 3 & 7;
+        if (k != 2 && k != 6 && (k != 4 || o == 0x73)) return false;
+        imm = 1; only = REG; break;
+    }
+    case 0xc4: if (pfx) return false; imm = 1; n = 2; break;
+    case 0xc5: if (pfx) return false; imm = 1; only = REG; break;
+    case 0xd7: case 0xf7: if (pfx) return false; only = REG; break;
+    case 0xe7: if (pfx) return false; only = MEM; break;
+    case 0xd0: case 0xe6: case 0xf0: case 0xff: return false;
+    default:
+        if (pfx || !((o >= 0x60 && o < 0x6c) || o == 0x6f || (o >= 0x74 && o < 0x77) || o == 0x7f || o >= 0xd1)) return false;
+    }
+    Insn *i = d->i;
+    modrm(d, imm);
+    i->op = O_MMX; i->size = g; i->msize = n; i->esc = o; i->cond = map - 1; i->rep = pfx;
+    i->d = d->reg; i->s = d->rm;
+    if (d->mod != 3) i->sk = K_M;
+    if (imm) i->imm = take(d, 1);
+    return only != (d->mod == 3 ? MEM : REG);
+}
 static bool sse(D *d, int map, u8 opc, int pfx) {
     if (map == 1 && opc >= 0x71 && opc <= 0x73 && pfx == 1) return shift_imm(d, opc);
     int k = lookup[map - 1][pfx][opc];
-    return k && row(d, &rows[k - 1]);
+    return k ? row(d, &rows[k - 1]) : mmx(d, map, opc, pfx);
 }
 
 // Lệnh VEX không nằm trong bảng: BMI, FMA, gather, VZEROUPPER, VLDMXCSR

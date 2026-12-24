@@ -373,7 +373,7 @@ static void cpuid(Cpu *c) {
         a = cpu_avx ? 0x000506e3 : 0x000106a5; b = 8 << 8 | (u32)cpus << 16;
         x = 1u << 0 | 1u << 1 | 1u << 9 | 1u << 13 | 1u << 19 | 1u << 20 | 1u << 22 | 1u << 23 | 1u << 25 | 1u << 30; // SSE3 PCLMUL SSSE3 CX16 SSE4.1 SSE4.2 MOVBE POPCNT AES RDRAND
         if (cpu_avx) x |= 1u << 12 | 1u << 26 | 1u << 27 | 1u << 28 | 1u << 29; // FMA XSAVE OSXSAVE AVX F16C
-        d = 1u << 0 | 1u << 4 | 1u << 8 | 1u << 15 | 1u << 19 | 1u << 24 | 1u << 25 | 1u << 26 | 1u << 28; // FPU TSC CX8 CMOV CLFSH FXSR SSE SSE2 HTT
+        d = 1u << 0 | 1u << 4 | 1u << 8 | 1u << 15 | 1u << 19 | 1u << 23 | 1u << 24 | 1u << 25 | 1u << 26 | 1u << 28; // FPU TSC CX8 CMOV CLFSH MMX FXSR SSE SSE2 HTT
         break;
     case 4: // bộ đệm: 32K, 32K, 1M, 8M
         if (sub < 4) {
@@ -1346,6 +1346,9 @@ void execute(Cpu *c, const Insn *i, u64 next) {
         break;
     }
     case O_RDRAND: case O_RDSEED: wr(c, K_R, i->d, n, random_bits()); put_flags(c, 0, 0, 1, 0, 1); break;
+    case O_MMX: // MASKMOVQ lấy địa chỉ ở RDI
+        mmx_exec(c, i, i->sk == K_M ? p : !i->cond && i->esc == 0xf7 ? seg_base(c, i) + (i->a32 ? (u32)c->r[RDI] : c->r[RDI]) : 0);
+        break;
     case O_X87: if (i->dk == K_M) x87_exec_mem(c, i, p); else x87_exec_reg(c, i); break;
     default: die("thiếu lệnh %s", op_name[op]);
     }

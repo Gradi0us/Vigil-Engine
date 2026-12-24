@@ -55,6 +55,7 @@ void shared_page_init(void) {
     memcpy(page + 0x26c, &major, 4);
     static const u8 have[] = { 2, 3, 6, 8, 10, 12, 13, 14 }; // PF_*: CX8, SSE, SSE2, SSE3, CX16, NX... giống IsProcessorFeaturePresent
     for (size_t k = 0; k < sizeof(have); k++) page[0x274 + have[k]] = 1;
+    if (cpu_avx) { page[0x274 + 17] = page[0x274 + 39] = page[0x274 + 40] = 1; page[0x3d8] = 7; } // XSAVE, AVX, AVX2; XState: x87, SSE, AVX
     memcpy(page + 0x2d0, &suite, 4); memcpy(page + 0x2d8, &session, 4); memcpy(page + 0x2e8, &pages, 4);
     memcpy(page + 0x300, &qpc, 8); memcpy(page + 0x3c0, &cpus, 4); page[0x3c4] = 1;
     mprotect(page, page_size, PROT_NONE);

@@ -14,8 +14,8 @@ SRC     = main run pe decode interp x87 jit nt_core nt_crt nt_crt_stdio nt_threa
           nt_proc nt_com nt_net nt_snd snd nt_vk $(basename $(wildcard d3d_*.c nt_dxgi.c nt_d3d*.c))
 X64     = $(SRC:%=$(OUT)/x64/%.o) $(OUT)/x64/nhip.o
 ARM     = $(SRC:%=$(OUT)/arm64/%.o) $(OUT)/arm64/nhip.o
-GUEST   = hello crt files sys threads seh gui khoi cpu toan proc com sec net snd chu dialog
-VKGUEST = vkinfo vkcube d3d11cube d3d11luong d3d12cube d3d9cube
+GUEST   = hello crt files sys threads seh gui khoi cpu toan proc com sec net snd chu dialog hlsl dxgi
+VKGUEST = vkinfo vkcube d3d11cube d3d11luong d3d12cube d3d9cube d9 d10 d11 d12
 
 all: $(OUT)/vigil-run
 arm64: $(OUT)/vigil-run-arm64
@@ -51,6 +51,12 @@ LIBS_d3d11cube = -mwindows -ld3d11 -ldxgi -ldxguid -luuid
 LIBS_d3d11luong = -mwindows -ld3d11 -ldxgi -ldxguid -luuid
 LIBS_d3d12cube = -mwindows -ld3d12 -ldxgi -ldxguid -luuid
 LIBS_d3d9cube = -mwindows -ld3d9
+LIBS_d9      = -mwindows -ld3d9 -luuid -ldxguid
+LIBS_d10     = -ld3d10 -ldxgi -ldxguid -luuid
+LIBS_d11     = -mwindows -ld3d11 -ldxgi -ldxguid -luuid
+LIBS_d12     = -ld3d12 -ldxgi -ldxguid -luuid
+LIBS_dxgi    = -ldxgi -ldxguid -luuid -lgdi32 -luser32
+LIBS_hlsl    = -ld3d11 -ld3dcompiler_47 -ldxguid -luuid
 $(OUT)/guest/%.exe: guest/%.c | $(OUT)/guest
 	$(WCC) -O2 -static -s -o $@ $< $(LIBS_$*)
 $(OUT)/guest/%.exe: guest/%.cpp | $(OUT)/guest
@@ -63,7 +69,7 @@ $(OUT)/guest/msvc.exe: guest/msvc.cpp guest/msvc/msvc_crt.def guest/msvc/msvc_vc
 $(OUT)/x64 $(OUT)/arm64 $(OUT)/guest:
 	mkdir -p $@
 
-test: all arm64 guest
+test: all arm64 guest vkguest $(OUT)/guest/msvc.exe
 	sh tests/run.sh
 
 clean:

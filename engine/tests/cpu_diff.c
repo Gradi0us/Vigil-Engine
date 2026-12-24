@@ -142,9 +142,9 @@ enum { B = 1, V = 2, W = 4, MO = 8, RO = 16, LK = 32, PLUS = 64, NOMOD = 128, A1
 // A16 bộ nhớ phải thẳng hàng 16, STK dùng ngăn xếp, D64 cỡ mặc định 64 (66 thành 16)
 enum { IZ = 8, IOS = 9, REL8 = 10, REL32 = 11, MOFF = 12, ENT = 13 };
 typedef struct { u16 op; u8 map, pfx, opc; i8 dig; u8 imm; u16 fl; u8 vex, L, W, nds; } Enc; // vex: 1 VEX thường, 2 gather
-static Enc enc[2400];
+static Enc enc[3200];
 static int encs;
-static void e(int op, int map, int pfx, int opc, int dig, int imm, int fl) { enc[encs++] = (Enc){ op, map, pfx, opc, dig, imm, fl, 0, 0, 0, 0 }; }
+static void e(int op, int map, int pfx, int opc, int dig, int imm, int fl) { if (encs == 3200) die("bảng lệnh đầy"); enc[encs++] = (Enc){ op, map, pfx, opc, dig, imm, fl, 0, 0, 0, 0 }; }
 
 static void make_table(void) {
     for (int g = 0; g < 8; g++) {
@@ -226,6 +226,28 @@ static void make_table(void) {
     X8(AESIMC,0xdb) X8(AESENC,0xdc) X8(AESENCLAST,0xdd) X8(AESDEC,0xde) X8(AESDECLAST,0xdf) X3(AESKEYGEN,0xdf,A16) X3(PCLMULQDQ,0x44,A16)
 #define X9(n, o) e(O_V_##n, 2, 0, o, -1, 0, A16);
     X9(SHA1NEXTE,0xc8) X9(SHA1MSG1,0xc9) X9(SHA1MSG2,0xca) X9(SHA256RNDS2,0xcb) X9(SHA256MSG1,0xcc) X9(SHA256MSG2,0xcd) e(O_V_SHA1RNDS4,3,0,0xcc,-1,1,A16);
+    // MMX: hỏi decode xem byte nào là lệnh, dạng nào hợp lệ
+    static const u8 mmx_pfx[4] = { 0, 0x66, 0xf3, 0xf2 };
+    for (int k = 0; k < 3 * 4 * 256; k++) {
+        int map = k / 1024 + 1, pp = k / 256 % 4, opc = k % 256;
+        if (map == 1 && (opc == 0x38 || opc == 0x3a)) continue; // hai byte này mở bảng kế
+        bool group = map == 1 && opc >= 0x71 && opc <= 0x73;
+        for (int g = 0; g < (group ? 8 : 1); g++) {
+            Insn i[2]; bool ok[2];
+            for (int t = 0; t < 2; t++) {
+                u8 b[16] = { 0 }; int n = 0;
+                if (pp) b[n++] = mmx_pfx[pp];
+                b[n++] = 0x0f; if (map > 1) b[n++] = map == 2 ? 0x38 : 0x3a;
+                b[n++] = (u8)opc; b[n++] = (u8)((t ? 0xc1 : 0x01) | g << 3);
+                ok[t] = decode(b, 0, &i[t]) && i[t].op == O_MMX;
+                if (ok[t]) i[t].len -= n;
+            }
+            if (!ok[0] && !ok[1]) continue;
+            bool wide = map == 1 && !pp && (opc == 0x6e || opc == 0x7e);
+            e(O_MMX, map, mmx_pfx[pp], opc, group ? g : -1, i[ok[1]].len > 0, (!ok[0] ? RO : !ok[1] ? MO : 0) | (wide ? W : 0) | (opc == 0x2c || opc == 0x2d ? A16 : 0));
+        }
+    }
+    e(O_EMMS, 1, 0, 0x77, -1, 0, NOMOD);
     if (!has_avx) return;
     // Mọi lệnh VEX mà decode nhận: thử từng tổ hợp bảng mã, tiền tố, W, L rồi xem nó cần những toán hạng nào
     for (int k = 0; k < 3 * 4 * 256 * 4; k++) {
@@ -273,8 +295,8 @@ static void gen(const Enc *t, Gen *g) {
     bool mod = !(t->fl & (NOMOD | PLUS));
     if (t->dig >= 0) g->reg = t->dig;
     g->mem = mod && (t->fl & MO || (!(t->fl & RO) && chance(50)));
-    g->a32 = (g->mem || t->fl & REP || t->imm == MOFF || t->op == O_JRCXZ || t->op == O_LOOP || t->op == O_LOOPE || t->op == O_LOOPNE || t->op == O_XLAT || t->op == O_V_MASKMOV) && chance(12);
-    bool addr = g->mem || t->fl & REP || t->imm == MOFF || t->op == O_XLAT || t->op == O_V_MASKMOV;
+    g->a32 = (g->mem || t->fl & REP || t->imm == MOFF || t->op == O_JRCXZ || t->op == O_LOOP || t->op == O_LOOPE || t->op == O_LOOPNE || t->op == O_XLAT || t->op == O_V_MASKMOV || (t->op == O_MMX && t->opc == 0xf7)) && chance(12);
+    bool addr = g->mem || t->fl & REP || t->imm == MOFF || t->op == O_XLAT || t->op == O_V_MASKMOV || (t->op == O_MMX && t->opc == 0xf7);
     if (addr && chance(12)) g->seg = g->a32 ? SEG_GS : 1 + below(2);
     u64 sb = !g->seg ? 0 : g->seg == SEG_FS ? fsbase : GSBASE;
     int modrm = 0, sib = -1, dsz = 0;
@@ -347,7 +369,7 @@ static void gen(const Enc *t, Gen *g) {
     if (mod) { byte(modrm); if (sib >= 0) byte(sib); patch = code_len; if (dsz) bytes((u64)g->disp, dsz); }
     int iz = g->os == 8 ? 4 : g->os;
     switch (t->imm) {
-    case 1: byte(t->op >= O_ROL && t->op <= O_SHRD && chance(20) ? 1 : t->op == O_V_PSLLDQ || t->op == O_V_PSRLDQ || t->op == O_V_PALIGNR || (t->op >= O_V_PSRLW && t->op <= O_V_PSLLQ) ? below(70) : (int)rnd()); break;
+    case 1: byte(t->op >= O_ROL && t->op <= O_SHRD && chance(20) ? 1 : t->op == O_V_PSLLDQ || t->op == O_V_PSRLDQ || t->op == O_V_PALIGNR || (t->op == O_MMX && t->opc != 0x70 && t->opc != 0xc4 && t->opc != 0xc5) || (t->op >= O_V_PSRLW && t->op <= O_V_PSLLQ) ? below(70) : (int)rnd()); break;
     case 2: bytes((u64)below(200), 2); break;
     case ENT: bytes((u64)below(100), 2); byte(chance(60) ? 0 : below(5)); break;
     case IZ: bytes(rnd_int(), iz); break;
@@ -364,6 +386,7 @@ static u8 win0[WINSZ], win1[WINSZ], win2[WINSZ];
 static u32 mx_now = 0x1f80;
 static bool is_fp(int op) { return (op >= O_V_ADDPS && op <= O_V_RCPSS) || (op >= O_V_COMISS && op <= O_V_TPD2DQ) || (op >= O_V_HADDPS && op <= O_V_ADDSUBPD) || (op >= O_V_ROUNDPS && op <= O_V_ROUNDSD) || op == O_V_DPPS || op == O_V_DPPD || (op >= O_V_FMADD && op <= O_V_CVTPS2PH); }
 
+static bool mmx_fp(const Enc *t) { return t->op == O_MMX && t->map == 1 && (t->opc == 0x2a || t->opc == 0x2c || t->opc == 0x2d); }
 static void rnd_x87(Cpu *c) {
     static const u8 pc[4] = { 0, 2, 3, 3 };
     c->fcw = chance(60) ? 0x37f : 0x7f | pc[below(4)] << 8 | (u32)below(4) << 10;
@@ -396,7 +419,7 @@ static bool prep(const Enc *t, const Gen *g, Cpu *c) {
     c->nzcv = (u32)rnd() & 0xf0000000u; c->pf = (u8)rnd(); c->gs = GSBASE; c->fs = fsbase; c->rip = INSN;
     c->fcw = 0x37f;
     c->mxcsr = 0x1f80;
-    if (is_fp(op) && chance(35)) c->mxcsr |= (u32)below(4) << 13 | (chance(20) ? 0x8000 : 0) | (chance(20) ? 0x40 : 0);
+    if ((is_fp(op) || mmx_fp(t)) && chance(35)) c->mxcsr |= (u32)below(4) << 13 | (chance(20) ? 0x8000 : 0) | (chance(20) ? 0x40 : 0);
     if (hash_mode && c->mxcsr & 0x8040) c->mxcsr |= 0x8040; // ARM chỉ có một công tắc cho cả FTZ lẫn DAZ
     for (int k = 0; k < WINSZ / 16; k++) { V128 v = rnd_v(op); memcpy(win0 + 16 * k, &v, 16); }
     u8 *at = win0 + (g->target - WIN);
@@ -463,6 +486,13 @@ static bool prep(const Enc *t, const Gen *g, Cpu *c) {
         memset(at, 0, 32); memcpy(at, &cw, 2); memcpy(at + 2, &st, 2); at[4] = tag; memcpy(at + 24, &mx, 4);
         for (int k = 0; k < 8; k++) { F80 f = rnd_f80(); memset(at + 32 + 16 * k, 0, 16); memcpy(at + 32 + 16 * k, &f.m, 8); memcpy(at + 40 + 16 * k, &f.se, 2); }
     }
+    if (op == O_MMX || op == O_EMMS) {
+        rnd_x87(c); c->fcw = 0x37f;
+        for (int k = 0; k < 8; k++) { V128 v = rnd_v(op); st_set(c, k, (F80){ v.q[0], (u16)rnd() }); }
+        int o = t->opc; u64 n_ = (u64)below(70);
+        if (t->map == 1 && ((o >= 0xd1 && o <= 0xd3) || o == 0xe1 || o == 0xe2 || (o >= 0xf1 && o <= 0xf3)) && chance(85)) { if (g->mem) memcpy(at, &n_, 8); else st_set(c, g->rm & 7, (F80){ n_, 0xffff }); }
+        if (t->map == 1 && o == 0xf7) c->r[RDI] = WIN + 256 + below(256) - sb + hi;
+    }
     if (op == O_FXSAVE || op == O_FXRSTOR) { rnd_x87(c); for (int k = 0; k < 8; k++) st_set(c, k, rnd_f80()); }
     if (op == O_DIV || op == O_IDIV) { // bỏ trường hợp #DE, phần đó thử riêng
         bool s = op == O_IDIV;
@@ -509,7 +539,7 @@ static long runs, bad, tested[O_COUNT], failed[O_COUNT];
 static void show_code(void) { for (int k = 0; k < code_len; k++) printf("%02x ", code[k]); }
 static bool report(int op, const char *what) {
     failed[op]++;
-    if (failed[op] > (op == O_X87 ? 12 : 3)) return false;
+    if (failed[op] > (op == O_X87 || op == O_MMX ? 12 : 3)) return false;
     printf("SAI %-10s ", op_name[op]); show_code(); printf(": %s\n", what);
     return true;
 }
@@ -596,9 +626,10 @@ static void one(const Enc *t) {
         run_native(&s);
         memcpy(win1, (void *)WIN, WINSZ);
         memcpy((void *)WIN, win0, WINSZ);
-        if (is_fp(t->op)) use_mxcsr(&c);
+        bool fpu = is_fp(t->op) || mmx_fp(t);
+        if (fpu) use_mxcsr(&c);
         execute(&c, &in, INSN + in.len);
-        if (is_fp(t->op) || t->op == O_LDMXCSR || t->op == O_FXRSTOR) rest_mxcsr();
+        if (fpu || t->op == O_LDMXCSR || t->op == O_FXRSTOR) rest_mxcsr();
         memcpy(win2, (void *)WIN, WINSZ);
         // Chỗ được phép khác
         if (t->op == O_FXSAVE) { u8 *a = win1 + (g.target - WIN), *b = win2 + (g.target - WIN); memset(a + 5, 0, 19); memset(b + 5, 0, 19); memset(a + 24, 0, 4); memset(b + 24, 0, 4); memcpy(a + 416, b + 416, 96); }
@@ -632,6 +663,11 @@ static void one(const Enc *t) {
             for (int r = 0; r < 8 && !what; r++) { F80 v = st_of(&c, (c.ftop + r) & 7); if (memcmp(&v.m, nc.fx + 32 + 16 * r, 8) || memcmp(&v.se, nc.fx + 40 + 16 * r, 2)) { what = msg; snprintf(msg, sizeof msg, "st%d sau FXRSTOR", r); } }
             u16 h[2]; memcpy(h, nc.fx, 4);
             if (!what && (h[0] != c.fcw || h[1] != ((c.fsw & 0x477f) | c.ftop << 11) || nc.fx[4] != c.ftag)) { what = msg; snprintf(msg, sizeof msg, "fcw/fsw/ftag sau FXRSTOR"); }
+        }
+        if (!what && (t->op == O_MMX || t->op == O_EMMS)) {
+            u16 h[2]; memcpy(h, nc.fx, 4);
+            for (int r = 0; r < 8 && !what; r++) { F80 v = st_of(&c, (c.ftop + r) & 7); if (memcmp(&v.m, nc.fx + 32 + 16 * r, 8) || memcmp(&v.se, nc.fx + 40 + 16 * r, 2)) { u64 m; memcpy(&m, nc.fx + 32 + 16 * r, 8); what = msg; snprintf(msg, sizeof msg, "mm%d = %016llx, CPU %016llx (mã %02x)", r, (unsigned long long)v.m, (unsigned long long)m, t->opc); } }
+            if (!what && (h[0] != c.fcw || h[1] != ((c.fsw & 0x477f) | c.ftop << 11) || nc.fx[4] != c.ftag)) { what = msg; snprintf(msg, sizeof msg, "fsw %x tag %x, CPU %x %x (mã %02x, trước %x %x)", (c.fsw & 0x477f) | c.ftop << 11, c.ftag, h[1], nc.fx[4], t->opc, (s.fsw & 0x477f) | s.ftop << 11, s.ftag); }
         }
         if (what) { bad++; report(t->op, msg); }
     }

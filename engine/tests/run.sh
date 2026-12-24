@@ -3,7 +3,7 @@
 # Mỗi EXE chạy trên bản x64 (thông dịch) và bản ARM64 (dịch mã, qua qemu-aarch64 nếu máy này không phải ARM64).
 cd "$(dirname "$0")/.." || exit 1
 OUT=${OUT:-build}; G=$OUT/guest; T=$OUT/test; mkdir -p "$T"
-export VIGIL_ROOT="$PWD/$T/c"
+export VIGIL_ROOT="$(cd "$T" && pwd)/c"
 X="$OUT/vigil-run"
 if [ "$(uname -m)" = aarch64 ]; then A="$X"; else A="qemu-aarch64 -cpu max -L /usr/aarch64-linux-gnu $OUT/vigil-run-arm64"; fi
 fail=0
@@ -62,5 +62,19 @@ if command -v go > /dev/null; then
 fi
 echo "== hình"
 VIGIL_SHOT="$T/khoi_%d.png:2,30" timeout 100 $A "$G/khoi.exe" 40 > "$T/khoi.txt" 2>&1 && [ -s "$T/khoi_30.png" ] && ok "khoi arm64: $(grep -a khung "$T/khoi.txt" | head -1 | tr -d '\r')" || no "khoi arm64"
+ICD=${VK_DRIVER_FILES:-/usr/share/vulkan/icd.d/lvp_icd.json}
+if [ -s "$G/d11.exe" ] && [ -f "$ICD" ]; then # lớp Direct3D của engine trên Vulkan của máy (lavapipe). Có "nhanh" thì bỏ bản ARM64, vì qemu rất chậm
+    echo "== Direct3D và Vulkan"
+    export VK_DRIVER_FILES=$ICD
+    if [ "$(uname -m)" = aarch64 ]; then V=$X; else V="qemu-aarch64 -cpu max $OUT/vigil-run-arm64"; fi # không -L: driver ARM64 nằm ở thư mục của máy
+    ve() { n=$1; shift; timeout 900 "$@" > "$T/$n.txt" 2> "$T/$n.err" && ok "$n: $(tail -1 "$T/$n.txt" | tr -d '\r')" || { no "$n"; grep -a SAI "$T/$n.txt" | head -5; tail -3 "$T/$n.err"; }; }
+    for n in hlsl dxgi d9 d10 d11 d12; do ve "$n.x64" $X "$G/$n.exe"; done
+    for n in vkcube d3d9cube d3d11cube d3d12cube; do VIGIL_SHOT="$T/$n.%d.png:5" ve "$n.x64" $X "$G/$n.exe" 8; done
+    ve d3d11luong.x64 $X "$G/d3d11luong.exe" 5
+    if [ "$1" != nhanh ]; then
+        for n in hlsl dxgi d9 d10 d11 d12; do ve "$n.arm64" $V "$G/$n.exe"; done
+        for n in d3d9cube d3d11cube d3d12cube; do VIGIL_SHOT="$T/$n.arm64.%d.png:5" ve "$n.arm64" $V "$G/$n.exe" 8; done
+    fi
+fi
 [ $fail = 0 ] && echo "TẤT CẢ ĐẠT" || echo "CÓ PHÉP THỬ SAI"
 exit $fail

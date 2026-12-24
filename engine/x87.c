@@ -657,7 +657,6 @@ void x87_exec_mem(Cpu *c, const Insn *i, u64 p) {
 // Mượn lệnh SSE cùng tên của interp.c: đặt hai toán hạng vào XMM0 và XMM1, chạy, lấy 64 bit kết quả, rồi trả XMM lại như cũ.
 // Insn cho mỗi lệnh: esc = byte sau 0F (hoặc sau 0F38, 0F3A), cond = 0, 1, 2 cho ba bảng ấy, rep = 0 không tiền tố, 1 là 66, 2 là F3, 3 là F2,
 // d và s là số thanh ghi trong ModRM kể cả REX, sk = K_M nếu có bộ nhớ (khi đó at là địa chỉ), size = 8 nếu REX.W, imm = imm8.
-void mmx_exec(Cpu *c, const Insn *i, u64 at);
 static u64 mm_get(const Cpu *c, int r) { return f80_get(c, r & 7).m; }
 static void mm_put(Cpu *c, int r, u64 v) { c->st[r & 7] = f80_ld((F80){ v, 0xffff }); }
 static V128 mm_sse(Cpu *c, int op, V128 a, V128 b, u64 imm) {
@@ -686,7 +685,7 @@ void mmx_exec(Cpu *c, const Insn *i, u64 at) {
     const bool mem = i->sk == K_M;
     int k = i->esc, op = 0;
     V128 a = { .q = { 0, 0 } }, b = a;
-    c->ftop = 0; c->ftag = 0xff;
+    if (!mem || i->cond || k != 0x2a) { c->ftop = 0; c->ftag = 0xff; } // CVTPI2PS, CVTPI2PD với nguồn ở bộ nhớ không đụng thanh ghi mm nên không đổi trạng thái x87
     if (!i->cond) switch (k) {
     case 0x77: c->ftag = 0; return;                          // EMMS
     case 0x6e: mm_put(c, i->d, mem ? ld(at, i->size == 8 ? 8 : 4) : i->size == 8 ? c->r[i->s] : (u32)c->r[i->s]); return;

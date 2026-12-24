@@ -1451,9 +1451,10 @@ FN(_setjmp) {
     memcpy(b, v, 88); memcpy(b + 88, m, 8); memcpy(b + 96, &c->x[6], 160);
     return 0;
 }
-// Không chạy khối __finally và hàm hủy nằm giữa đường, khác Windows khi Frame khác 0
+bool seh_longjmp(Cpu *c, const void *jump_buffer, int value);
 FN(longjmp) {
     const u8 *b = P(u8, 0); int val = I32(1); u64 v[11]; u32 m[2];
+    seh_longjmp(c, b, val); // Frame khác 0: gỡ dần, có chạy __finally và hàm hủy ở giữa. Quay về đây là không tìm thấy khung đích: nhảy thẳng
     memcpy(v, b, 88); memcpy(m, b + 88, 8); memcpy(&c->x[6], b + 96, 160);
     c->r[RBX] = v[1]; c->r[RSP] = v[2]; c->r[RBP] = v[3]; c->r[RSI] = v[4]; c->r[RDI] = v[5];
     c->r[R12] = v[6]; c->r[R13] = v[7]; c->r[R14] = v[8]; c->r[R15] = v[9]; c->rip = v[10];

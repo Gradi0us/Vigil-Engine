@@ -89,6 +89,8 @@ Swap *swap_new(Dev *d, u64 hwnd);                   // chọn đường: cửa s
 void swap_free(Swap *s);
 // Gọi khi mọi lệnh vẽ vào src đã nộp. src đang ở `layout`, được trả về đúng layout đó. interval 0: không chờ nhịp. Trả HRESULT (0, DXGI_STATUS_OCCLUDED...).
 u32 swap_present(Swap *s, VkImage src, VkImageLayout layout, VkFormat fmt, u32 w, u32 h, int interval);
+void d3d9_swizzle(u32 d3dfmt, u8 out[4]);           // VkComponentSwizzle cho L8, A8L8, ATI2...
+u64 dvk_memory_used(void);                          // byte GPU đã cấp
 void swap_wait_latency(Swap *s, int frames);        // chờ tới khi không quá `frames` khung đang bay
 
 // ======== shader -> SPIR-V ========
@@ -105,6 +107,7 @@ typedef struct {
 //   CBV: uniform buffer { vec4 a[] }, hoặc storage buffer nếu size > 4096.  SRV/UAV typed buffer: uniform/storage texel buffer.  RAW, STRUCT: storage buffer { uint a[] } (SRV thì NonWritable).
 //   Texture: sampled image và sampler TÁCH rời.  UAV texture: storage image.  Bộ đếm: storage buffer { uint n } ở chỗ khác, locate gọi thêm lần nữa với cls = RES_UAV, dim = DIM_NONE, counter = 1.
 enum { LOC_SET, LOC_PUSH, LOC_ADDR };               // LOC_SET: descriptor. LOC_PUSH: dữ liệu CBV nằm ngay trong push constant. LOC_ADDR: địa chỉ GPU 64 bit nằm trong push constant (root CBV/SRV/UAV)
+// LOC_SET với bit 31 của offset: chỉ số = index + u32 trong push constant tại byte (offset & 0x7fffffff) + chỉ số trong shader (bảng descriptor của D3D12). space = ~0: ResourceDescriptorHeap, SamplerDescriptorHeap.
 typedef struct { u8 how; u32 set, binding, index; u32 offset; bool array; } ShLoc; // index: phần tử đầu trong mảng descriptor; array: binding là mảng, chỉ số động được. offset: vị trí byte trong push constant
 typedef struct {
     void *who;
@@ -113,7 +116,7 @@ typedef struct {
     bool demote, sample_shading, point_size;        // demote: discard kiểu D3D (helper chạy tiếp). point_size: VS/DS/GS phải ghi PointSize = 1
     bool float_controls;                            // driver nhận SignedZeroInfNanPreserve 32 bit
     bool xfb; const void *so_decl; u32 so_count; u32 so_stride[4]; int so_raster; // stream output: D3D11_SO_DECLARATION_ENTRY[]
-    u32 spec[8];                                    // dành riêng cho từng bộ dịch (D3D9: alpha test, sương mù...)
+    u32 spec[8];                                    // riêng cho từng bộ dịch. DXBC: [0] = 1 là dual source (SV_Target1 thành Index 1), [1] = 1 là driver thiếu StorageImageReadWithoutFormat. D3D9: xem d3d_sm3.h
 } ShOpts;
 typedef struct { char name[32]; u8 index, reg, mask, used, sysval, type, stream; } ShElem; // type: 1 uint, 2 int, 3 float. sysval: số D3D_NAME (1 POSITION, 2 CLIP, 3 CULL, 4 RT_INDEX, 5 VP_INDEX, 6 VERTEXID, 8 INSTANCEID, 64 TARGET, 65 DEPTH, 66 COVERAGE...)
 typedef struct {
@@ -183,7 +186,7 @@ void gfx_update_buf(GCtx *g, GBuf *d, u64 off, u64 n, const void *p); void gfx_u
 bool gfx_map_buf(GCtx *g, GBuf *b, int mode, bool nowait, void **p); void gfx_unmap_buf(GCtx *g, GBuf *b);
 bool gfx_map_tex(GCtx *g, GTex *t, u32 mip, u32 layer, int mode, bool nowait, void **p, u32 *row, u32 *slice); void gfx_unmap_tex(GCtx *g, GTex *t, u32 mip, u32 layer);
 void gfx_copy_counter(GCtx *g, GBuf *d, u64 off, GView *uav); void gfx_set_counter(GCtx *g, GView *uav, u32 v);
-enum { Q_EVENT, Q_OCCLUSION, Q_OCCLUSION_BOOL, Q_TIMESTAMP, Q_PIPELINE, Q_SO };
+enum { Q_EVENT, Q_OCCLUSION, Q_OCCLUSION_BOOL, Q_TIMESTAMP, Q_PIPELINE, Q_SO }; // Q_TIMESTAMP trả nano giây
 GQuery *gquery_new(Dev *d, int kind); void gquery_free(GQuery *q); void gfx_query_begin(GCtx *g, GQuery *q); void gfx_query_end(GCtx *g, GQuery *q);
 bool gfx_query_get(GCtx *g, GQuery *q, bool flush, u64 out[16]); // Q_PIPELINE: 11 số theo thứ tự D3D11. Q_SO: ghi được, cần. false: chưa xong
 void gfx_flush(GCtx *g); void gfx_finish(GCtx *g);  // nộp lệnh; nộp và chờ xong
@@ -203,4 +206,5 @@ typedef struct {
 const DxPresent *d3d11_presenter(void *unknown);   // nt_d3d11.c: NULL nếu không phải thiết bị của mình
 const DxPresent *d3d12_presenter(void *unknown);   // nt_d3d12.c
 u32 dxgi_wrap_device(void *d3d_device, const Guid *iid, void **out); // nt_dxgi.c: IDXGIDevice .. IDXGIDevice4 cho thiết bị D3D11, gộp chung QueryInterface
+void dxgi_unwrap_device(void *d3d_device);         // gọi khi hủy ID3D11Device
 void *dxgi_default_adapter(void);                   // nt_dxgi.c: IDXGIAdapter của GPU đang dùng, có một lượt giữ

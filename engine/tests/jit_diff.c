@@ -157,6 +157,7 @@ static bool accept(const Insn *i, int only) {
     case O_MOVS: case O_STOS: case O_LODS: case O_SCAS: case O_CMPS: case O_DIV: case O_IDIV: case O_V_MASKMOV:
     case O_V_RCPPS: case O_V_RCPSS: case O_V_RSQRTPS: case O_V_RSQRTSS: return false;
     case O_X87: return !(uses(i) & taint) && ((i->esc == 0xda && i->modrm >= 0xc0 && i->modrm < 0xe0) || (i->esc == 0xdb && i->modrm >= 0xe8 && i->modrm < 0xf8)); // FCMOV, FCOMI
+    case O_MMX: return !fp && (i->cond || (i->esc != 0xf7 && i->esc != 0x2a && !((i->esc == 0x7e && i->sk != K_M && reserved(i->s)) || ((i->esc == 0xc5 || i->esc == 0xd7) && reserved(i->d)))));
     case O_XLAT: case O_RDRAND: case O_RDSEED: case O_ENTER: case O_RETF: case O_XSAVE: case O_XRSTOR: case O_EMMS: case O_XGETBV: case O_V_GATHER: return false;
     }
     if (uses(i) & taint) return false;

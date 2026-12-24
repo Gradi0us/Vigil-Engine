@@ -79,6 +79,8 @@ typedef struct Cpu {
 //   Thanh ghi thường bị ghi ngoài d: MULX cả v, ENTER rsp và rbp, RETF rsp, V_PCMP*STRI rcx. Ghi XMM ngoài d: V_GATHER xoá v, V_PCMP*STRM ghi XMM0,
 //     V_ZEROALL, V_ZEROUPPER, XRSTOR ghi tất cả.
 //   Khối phải dừng sau: O_UD2, O_BAD, O_RETF.
+//   - MMX: mọi lệnh có thanh ghi mm, kể cả EMMS dạng cũ vẫn là O_EMMS. Quy ước nằm ngay trên mmx_exec() trong x87.c. sk = K_M cả khi lệnh ghi ra bộ nhớ
+//     (7E, 7F, E7); esc và cond cho biết lệnh nào. Có thể ghi r[d] (C5, D7), r[s] (7E) hoặc x[d] (2A, D6 với F3).
 
 #define OPS(X) \
     X(BAD) X(ADD) X(OR) X(ADC) X(SBB) X(AND) X(SUB) X(XOR) X(CMP) X(TEST) X(MOV) X(LEA) X(XCHG) X(INC) X(DEC) X(NOT) X(NEG) \
@@ -109,7 +111,7 @@ typedef struct Cpu {
     X(V_AESENC) X(V_AESENCLAST) X(V_AESDEC) X(V_AESDECLAST) X(V_AESIMC) X(V_AESKEYGEN) X(V_PCLMULQDQ) \
     X(V_SHA1RNDS4) X(V_SHA1NEXTE) X(V_SHA1MSG1) X(V_SHA1MSG2) X(V_SHA256RNDS2) X(V_SHA256MSG1) X(V_SHA256MSG2) \
     X(ANDN) X(BEXTR) X(BLSI) X(BLSMSK) X(BLSR) X(BZHI) X(MULX) X(PDEP) X(PEXT) X(RORX) X(SARX) X(SHLX) X(SHRX) X(ADCX) X(ADOX) X(RDRAND) X(RDSEED) \
-    X(XSAVE) X(XRSTOR) X(ENTER) X(LAR) X(RETF) X(EMMS)
+    X(XSAVE) X(XRSTOR) X(ENTER) X(LAR) X(RETF) X(EMMS) X(MMX)
 #define X(n) O_##n,
 enum Op { OPS(X) O_COUNT };
 #undef X
@@ -142,6 +144,7 @@ void cpu_set_eflags(Cpu *c, u32 f);
 bool cpu_cond(const Cpu *c, int cc);
 void set_mxcsr(Cpu *c, u32 v);
 void x87_reset(Cpu *c);
+void mmx_exec(Cpu *c, const Insn *i, u64 at);         // x87.c
 
 // run.c
 void run_init(void);

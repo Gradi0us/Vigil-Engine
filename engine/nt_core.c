@@ -344,6 +344,7 @@ F(DuplicateHandle) {
     u64 *out = P(u64, 3); u32 opt = U32(6);
     Obj *o = handle_get(arg(c, 1), OBJ_ANY);
     if (!o) return 0;
+    if (!arg(c, 2)) { obj_put(o); return opt & 1 ? handle_close(arg(c, 1)) : fail(c, E_HANDLE); } // không có đích, chỉ xin đóng nguồn: Go làm vậy trước khi đọc ống của tiến trình con
     if (arg(c, 2) != ~0ull && arg(c, 0) != arg(c, 2)) { Obj *t = handle_get(arg(c, 2), OBJ_PROCESS); obj_put(t); if (!t) { obj_put(o); return fail(c, E_ACCESS); } } // sang tiến trình khác: chưa có
     u64 h = handle_new(o);
     if (!h) { obj_put(o); return fail(c, E_MEMORY); }
@@ -422,16 +423,24 @@ static bool region_apply(Region *r, u64 first, u64 n) {
 }
 
 // Giữ con trỏ dưới 47 bit như Windows: nhiều chương trình nhét dữ liệu vào các bit cao.
+// Đặt đúng chỗ at mà không đè lên vùng đang có. Trang 16 KB dưới qemu từ chối vùng chung không tròn trang khi ép địa chỉ, nên thử lại bằng lời gợi ý.
+static void *map_exact(u64 at, u64 size, int prot, int flags, int fd, i64 off) {
+    size = (size + host_page() - 1) & ~(host_page() - 1);
+    void *p = mmap((void *)at, size, prot, flags | MAP_FIXED_NOREPLACE, fd, off);
+    if (p == MAP_FAILED && errno == EINVAL && host_page() > PG && !(flags & MAP_ANONYMOUS)) p = mmap((void *)at, size, prot, flags, fd, off);
+    if (p == (void *)at) return p;
+    if (p != MAP_FAILED) { munmap(p, size); errno = EEXIST; }
+    return NULL;
+}
 static u64 next_at = 0x200000000ull; // đang giữ vm_mu
 static void *map_low(u64 size, int prot, int flags, int fd, i64 off) {
     u64 step = (size + GRAN - 1) & ~(GRAN - 1);
     for (int i = 0; i < 256; i++) {
         if (next_at + step > 0x7000000000ull) { if (step > 0x6000000000ull) break; next_at = 0x200000000ull; } // Android thường chỉ có 39 bit
         u64 at = next_at; next_at += step;
-        void *p = mmap((void *)at, size, prot, flags | MAP_FIXED_NOREPLACE, fd, off);
-        if (p == (void *)at) return p;
-        if (p != MAP_FAILED) munmap(p, size);
-        else if (errno != EEXIST && errno != EINVAL) return NULL;
+        void *p = map_exact(at, size, prot, flags, fd, off);
+        if (p) return p;
+        if (errno != EEXIST && errno != EINVAL) return NULL;
         if (i > 8) next_at += (u64)i * 0x1000000;
     }
     u64 big = size + GRAN;
@@ -444,11 +453,7 @@ static void *map_low(u64 size, int prot, int flags, int fd, i64 off) {
     return q;
 }
 static void *map_at(u64 at, u64 size, int prot, int flags, int fd, i64 off) {
-    if (!at) return map_low(size, prot, flags, fd, off);
-    void *p = mmap((void *)at, size, prot, flags | MAP_FIXED_NOREPLACE, fd, off);
-    if (p == (void *)at) return p;
-    if (p != MAP_FAILED) munmap(p, size);
-    return NULL;
+    return at ? map_exact(at, size, prot, flags, fd, off) : map_low(size, prot, flags, fd, off);
 }
 static u64 round_up(u64 v, u64 a) { return (v + a - 1) & ~(a - 1); }
 
@@ -511,6 +516,18 @@ static u32 vm_alloc(u64 *addr, u64 size, u32 type, u32 prot) { // trả về mã
     UNLOCK(vm_mu);
     return err;
 }
+// Trang con vừa bỏ [a, e) phải là 0 khi cấp lại. Trang của máy chỉ bỏ một phần thì không trả cho máy được: xóa bằng tay, quyền thật đặt lại ở region_apply.
+static void vm_forget(Region *r, u64 a, u64 e) {
+    u64 hp = host_page(), end = r->base + r->size;
+    for (u64 h = a & ~(hp - 1), run; h < e; h = run) {
+        bool used = false;
+        for (u64 p = h; p < h + hp && p < end; p += PG) used |= p >= r->base && r->pg[(p - r->base) / PG] != 0;
+        run = h + hp;
+        if (!used) { while (run >= a && run + hp <= e) run += hp; madvise((void *)h, run - h, MADV_DONTNEED); continue; }
+        u64 lo = h > a ? h : a, hi = run < e ? run : e;
+        if (!mprotect((void *)h, hp, PROT_READ | PROT_WRITE)) memset((void *)lo, 0, hi - lo);
+    }
+}
 static u32 vm_free(u64 *addr, u64 *size, u32 type) {
     u64 at = *addr; u32 err = 0;
     if (type != MEM_DECOMMIT && type != MEM_RELEASE) return E_PARAM;
@@ -522,9 +539,7 @@ static u32 vm_free(u64 *addr, u64 *size, u32 type) {
     if (e > r->base + r->size) { UNLOCK(vm_mu); return E_BADADDR; }
     for (u64 i = (a - base) / PG; i < (e - base) / PG; i++) { exec |= (r->pg[i] & PAGE_EXEC) != 0; if (type == MEM_DECOMMIT) r->pg[i] = 0; }
     if (type == MEM_DECOMMIT) {
-        // cấp lại phải thấy toàn 0
-        u64 ha = round_up(a, host_page()), he = e & ~(host_page() - 1);
-        if (he > ha) madvise((void *)ha, he - ha, MADV_DONTNEED);
+        vm_forget(r, a, e);
         region_apply(r, (a - base) / PG, (e - a) / PG);
     } else region_del(r);
     UNLOCK(vm_mu);
@@ -2145,11 +2160,12 @@ _Noreturn void process_kill_self(u32 code) { fflush(NULL); leave(code); } // Ter
 static u32 exit_code;
 static void *exit_watchdog(void *p) { (void)p; sleep(5); fprintf(stderr, "vigil: đóng tiến trình quá 5 giây, dừng hẳn\n"); leave(exit_code); return NULL; }
 // Đúng thứ tự của Windows: các luồng khác đứng lại, hàm dọn FLS, DllMain theo thứ tự ngược, rồi đẩy hết dữ liệu ra tệp
+_Atomic int process_ending; // khác 0 khi đang đóng tiến trình; RtlDllShutdownInProgress hỏi
 _Noreturn void process_exit(u32 code) {
     static _Atomic int once; static __thread bool mine;
     extern void crt_stdio_flush(void), gui_exit_report(void), main_report(void), fls_run_callbacks(void);
     if (atomic_exchange(&once, 1)) { if (mine) { fflush(NULL); leave(code); } for (;;) pause(); } // gọi lần hai từ trong DllMain thì xong ngay; luồng khác thì đợi
-    mine = true; exit_code = code;
+    mine = true; exit_code = code; atomic_store(&process_ending, 1);
     log_api("process_exit %u (0x%x)", code, code);
     if (self && main_module && code >> 30 != 3) { // đang chết vì ngoại lệ (mã 0xC...) thì không chạy thêm mã của chương trình
         pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 256 << 10);
@@ -2294,6 +2310,7 @@ F(GetLogicalProcessorInformationEx) {
 }
 F(IsProcessorFeaturePresent) { // FASTFAIL (23) báo không có để CRT kết thúc bằng đường bình thường
     static const u64 yes = 1ull << 2 | 1ull << 3 | 1ull << 6 | 1ull << 8 | 1ull << 9 | 1ull << 10 | 1ull << 12 | 1ull << 13 | 1ull << 14 | 1ull << 32 | 1ull << 36 | 1ull << 37 | 1ull << 38;
+    if (cpu_avx && (U32(0) == 17 || U32(0) == 39 || U32(0) == 40)) return 1; // XSAVE, AVX, AVX2: khớp với CPUID
     return U32(0) < 64 && (yes >> U32(0) & 1);
 }
 F(IsWow64Process) { *P(u32, 1) = 0; return 1; }
