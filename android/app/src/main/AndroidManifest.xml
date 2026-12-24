@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <uses-feature android:glEsVersion="0x00020000" android:required="false" />
+    <!-- allowNativeHeapPointerTagging: mã Windows cất dữ liệu ở byte cao của con trỏ -->
+    <application android:label="Vigil Thử" android:theme="@android:style/Theme.DeviceDefault.NoActionBar" android:allowNativeHeapPointerTagging="false"
+        android:largeHeap="true" android:hasFragileUserData="true" android:appCategory="game">
+        <activity android:name=".MainActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <!-- Tiến trình riêng: engine thay signal handler, chiếm địa chỉ cố định và kết thúc bằng _exit -->
+        <activity android:name=".EngineActivity" android:process=":engine" android:exported="false" android:launchMode="singleTask" android:excludeFromRecents="true"
+            android:screenOrientation="sensorLandscape" android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen"
+            android:configChanges="keyboard|keyboardHidden|orientation|screenSize|screenLayout|smallestScreenSize|density|navigation|uiMode" />
+    </application>
+</manifest>
