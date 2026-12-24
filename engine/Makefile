@@ -10,8 +10,8 @@ ARMCC  ?= aarch64-linux-gnu-gcc
 WCC    ?= x86_64-w64-mingw32-gcc
 WCXX   ?= $(shell command -v x86_64-w64-mingw32-g++-posix || echo x86_64-w64-mingw32-g++)
 FLAGS   = -std=gnu11 -O2 -g -Wall -Wextra -ffp-contract=off -I../core -MMD -MP
-SRC     = main run pe decode interp x87 jit nt_core nt_crt nt_crt_stdio nt_thread nt_seh nt_shared nt_user nt_gdi nt_gui screen \
-          nt_proc nt_com nt_net nt_snd snd nt_vk $(basename $(wildcard d3d_*.c nt_dxgi.c nt_d3d*.c))
+SRC     = main run pe decode interp x87 jit toi_uu dieu_phoi nt_core nt_crt nt_crt_stdio nt_thread nt_seh nt_shared nt_user nt_gdi nt_gui screen \
+          nt_proc nt_com nt_net nt_snd snd nt_vk $(basename $(wildcard d3d_*.c nt_dxgi.c nt_d3d*.c gl_*.c nt_gl*.c nt_mf*.c mf_*.c nt_dinput.c nt_xaudio.c nt_d2d.c nt_dwrite.c nt_wic.c nt_gdiplus.c nt_wow*.c x86_32*.c jit_*.c nt_them*.c nt_ddraw.c))
 X64     = $(SRC:%=$(OUT)/x64/%.o) $(OUT)/x64/nhip.o
 ARM     = $(SRC:%=$(OUT)/arm64/%.o) $(OUT)/arm64/nhip.o
 GUEST   = hello crt files sys threads seh gui khoi cpu toan proc com sec net snd chu dialog hlsl dxgi

@@ -61,8 +61,11 @@ static bool in_image(const Module *m, u64 at, u64 n) { return at >= m->base && a
 
 // ======== bảng API ========
 
-extern const Api api_dxgi[] __attribute__((weak)), api_d3d11[] __attribute__((weak)), api_d3d9[] __attribute__((weak)), api_d3d12[] __attribute__((weak)), api_d3dc[] __attribute__((weak)); // lớp Direct3D: bỏ tệp nào thì thiếu DLL đó
-static const Api *const tables[] = { api_loader, api_core, api_proc, api_thread, api_seh, api_crt, api_snd, api_gui, api_com, api_net, api_vk, api_dxgi, api_d3d11, api_d3d9, api_d3d12, api_d3dc };
+#define W __attribute__((weak))
+extern const Api api_dxgi[] W, api_d3d11[] W, api_d3d9[] W, api_d3d12[] W, api_d3dc[] W, api_dinput[] W, api_xaudio[] W, api_gl[] W, api_mf[] W, api_d2d[] W, api_dwrite[] W, api_wic[] W, api_gdiplus[] W, api_d3dx[] W, api_d3d8[] W, api_ddraw[] W, api_nhan[] W, api_cuaso[] W;
+#undef W // lớp Direct3D: bỏ tệp nào thì thiếu DLL đó
+static const Api *const tables[] = { api_loader, api_core, api_proc, api_thread, api_seh, api_crt, api_snd, api_gui, api_com, api_net, api_vk, api_dxgi, api_d3d11, api_d3d9, api_d3d12, api_d3dc,
+    api_dinput, api_xaudio, api_gl, api_mf, api_d2d, api_dwrite, api_wic, api_gdiplus, api_d3dx, api_d3d8, api_ddraw, api_nhan, api_cuaso };
 enum { TABLES = sizeof tables / sizeof *tables };
 typedef struct { const Api *a; u32 number; _Atomic u64 at; } Slot; // number: số của cửa API trong run.c
 static Slot *slots;

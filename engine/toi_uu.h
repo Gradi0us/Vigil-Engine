@@ -1,0 +1,60 @@
+// Các lớp tối ưu riêng của Vigil. Mỗi lớp là một công tắc: bật tắt được, đếm được, đo được trước và sau.
+// Luật: không lớp nào đổi hình hay đổi kết quả của chương trình; tắt hết thì engine chạy như bản không tối ưu; không lớp nào dành riêng cho một game hay một máy.
+//
+//   VIGIL_OPT="cpu.cache=0;gpu.merge=1"   đặt tay       VIGIL_OPT=tat   tắt hết       VIGIL_OPT=bat   bật hết
+//   VIGIL_STATS=1 hoặc vigil-run --toi-uu  in bảng khi đóng chương trình
+#pragma once
+#include "vg.h"
+#include <stdio.h>
+
+// X(mã, "tên", mặc định, đổi được giữa lúc chạy, "việc nó làm")
+#define OPTS(X) \
+    X(CPU_CACHE,   "cpu.cache",    0, 0, "lưu mã đã dịch ra đĩa, lần sau khỏi dịch lại") \
+    X(CPU_HOT,     "cpu.nong",     0, 0, "dịch lại phần chạy nhiều ở luồng nền, kỹ hơn") \
+    X(CPU_FENCE,   "cpu.rao",      1, 0, "bỏ rào chắn bộ nhớ ở chỗ chắc chắn không ai khác thấy") \
+    X(CPU_RET,     "cpu.ve",       1, 0, "đoán sẵn chỗ về của lời gọi hàm") \
+    X(CPU_FUSE,    "cpu.gop",      1, 0, "gộp nhiều lệnh x86 thành một lệnh ARM") \
+    X(CPU_IDIOM,   "cpu.chep",     1, 0, "nhận ra vòng chép, xóa, so bộ nhớ và thay bằng bản ARM64") \
+    X(MEM_HEAP,    "mem.heap",     1, 0, "HeapAlloc có ngăn riêng cho từng luồng, không giành khóa") \
+    X(MEM_HUGE,    "mem.tranglon", 0, 0, "xin trang lớn cho vùng mã dịch và heap lớn") \
+    X(MEM_DIRECT,  "mem.thang",    1, 0, "GPU đọc thẳng vùng CPU vừa ghi, bỏ một lần chép khi máy dùng chung bộ nhớ") \
+    X(IO_DIR,      "io.thumuc",    1, 0, "nhớ danh sách thư mục, khỏi dò hoa thường mỗi lần mở tệp") \
+    X(IO_AHEAD,    "io.doctruoc",  0, 1, "đọc trước tệp khi thấy đọc tuần tự") \
+    X(GPU_MERGE,   "gpu.gop",      1, 1, "gộp các lượt vẽ cùng đích") \
+    X(GPU_LOAD,    "gpu.nap",      1, 1, "không nạp và không lưu ảnh khi không ai cần nội dung cũ") \
+    X(GPU_BARRIER, "gpu.rao",      1, 1, "rào chắn đúng tầng cần, gộp lại một chỗ") \
+    X(GPU_PACKED,  "gpu.nen",      1, 0, "giữ ảnh ở dạng nén của GPU, chỉ mở khi thật sự cần") \
+    X(GPU_ASYNC,   "gpu.dungnen",  1, 1, "dựng pipeline trước ở luồng nền ngay khi có shader") \
+    X(GPU_PCACHE,  "gpu.cache",    1, 0, "lưu shader và pipeline đã dựng ra đĩa") \
+    X(GPU_THREAD,  "gpu.luong",    0, 0, "ghi lệnh vẽ ở luồng riêng, luồng game khỏi chờ driver") \
+    X(GPU_SPV,     "gpu.shader",   1, 0, "rút gọn shader sau khi dịch: bỏ lệnh thừa, tính sẵn hằng") \
+    X(GPU_DEDUP,   "gpu.trung",    1, 1, "bỏ trạng thái và descriptor đặt lại y như cũ") \
+    X(SYNC_PACE,   "nhip.deu",     1, 1, "giãn đều lúc đưa khung lên màn hình") \
+    X(SYNC_BUFFER, "nhip.dem",     0, 1, "thêm một khung đệm để CPU và GPU chạy gối nhau") \
+    X(SYNC_PARK,   "nhip.ngu",     1, 1, "luồng quay vòng chờ thì cho ngủ, nhường nhân cho luồng có việc") \
+    X(SYNC_CORE,   "nhip.nhan",    0, 1, "xếp luồng nặng của khung lên nhân lớn") \
+    X(SYNC_BATCH,  "nhip.nop",     1, 1, "gộp các lần nộp lệnh nhỏ cho GPU") \
+    X(SYNC_LEAD,   "nhip.tuchon",  0, 0, "nhạc trưởng tự bật thử từng công tắc và giữ cái làm khung ngắn đi")
+enum {
+#define X(id, name, def, live, what) OPT_##id,
+    OPTS(X)
+#undef X
+    OPT_COUNT
+};
+extern _Atomic u8 vg_opt[OPT_COUNT];              // 1 là đang bật
+extern _Atomic u64 vg_opt_hits[OPT_COUNT], vg_opt_gain[OPT_COUNT]; // số lần dùng tới, và lượng tiết kiệm (đơn vị do nơi đếm tự chọn, ghi bằng opt_unit)
+static inline bool opt_on(int id) { return atomic_load_explicit(&vg_opt[id], memory_order_relaxed); }
+static inline void opt_count(int id, u64 gain) { atomic_fetch_add_explicit(&vg_opt_hits[id], 1, memory_order_relaxed); if (gain) atomic_fetch_add_explicit(&vg_opt_gain[id], gain, memory_order_relaxed); } // chỗ rất nóng thì tự cộng dồn rồi gọi một lần
+void opt_unit(int id, const char *unit);          // "byte", "lệnh", "lần chép"...
+void opt_init(void);                              // đọc VIGIL_OPT. Gọi lại nhiều lần không sao; tự chạy trước main
+int opt_find(const char *name);                   // -1 nếu không có
+void opt_report(FILE *f);
+
+// ---- nhịp khung (dieu_phoi.c) ----
+// Nơi trình khung (dxgi, d3d9, d3d12, opengl, vulkan) gọi. Mọi hàm rẻ và gọi được từ nhiều luồng.
+void frame_present(void);                         // khung vừa được chương trình trình ra: chốt sổ khung này, mở sổ khung sau
+void frame_wait_gpu(u64 ns);                      // luồng chương trình vừa ngủ chờ GPU chừng này
+void frame_gpu_busy(u64 ns);                      // GPU vừa bận chừng này cho một khung
+void frame_submit(void);                          // một lần nộp lệnh
+int frame_depth(int wanted);                      // số khung được phép bay cùng lúc, theo nhip.dem
+i64 frame_next_time(i64 now, i64 period);         // mốc nên trình khung này, theo nhip.deu
