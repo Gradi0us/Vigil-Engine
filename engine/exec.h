@@ -21,18 +21,24 @@ static inline void before_store(void) { __asm__ volatile("" ::: "memory"); }
 static inline void full_fence(void) { __sync_synchronize(); }
 #endif
 
+// Bộ xử lý lỗi đọc Cpu ngay lúc một lượt đọc ghi vấp trang cấm, nên trình biên dịch không được dời việc ghi Cpu qua lượt đó.
+static inline void barrier(void) { __asm__ volatile("" ::: "memory"); }
 static inline u64 ld(u64 p, int n) {
     u64 v;
+    barrier();
     switch (n) { case 1: v = *(M8 *)p; break; case 2: v = *(M16 *)p; break; case 4: v = *(M32 *)p; break; default: v = *(M64 *)p; }
+    barrier();
     after_load();
     return v;
 }
 static inline void sto(u64 p, int n, u64 v) {
+    barrier();
     before_store();
     switch (n) { case 1: *(M8 *)p = v; break; case 2: *(M16 *)p = v; break; case 4: *(M32 *)p = v; break; default: *(M64 *)p = v; }
+    barrier();
 }
-static inline V128 ld16(u64 p) { V128 v; memcpy(&v, (void *)p, 16); after_load(); return v; }
-static inline void sto16(u64 p, const V128 *v) { before_store(); memcpy((void *)p, v, 16); }
+static inline V128 ld16(u64 p) { V128 v; barrier(); memcpy(&v, (void *)p, 16); barrier(); after_load(); return v; }
+static inline void sto16(u64 p, const V128 *v) { barrier(); before_store(); memcpy((void *)p, v, 16); barrier(); }
 
 static inline void put_flags(Cpu *c, bool n, bool z, bool cy, bool v, u8 pf) { c->nzcv = (u32)n << 31 | (u32)z << 30 | (u32)cy << 29 | (u32)v << 28; c->pf = pf; }
 

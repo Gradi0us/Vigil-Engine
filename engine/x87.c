@@ -1,7 +1,6 @@
 // x87: số thực 80 bit của Intel. MinGW, game cũ và mã 32 bit dùng nhiều.
 #include "exec.h"
-#include <fenv.h>
-#include <math.h>
+#include "x87_math.h"
 
 // Tính bằng số nguyên để hai loại máy cho cùng kết quả: long double của ARM64 là 128 bit, của x86 là 80 bit.
 
@@ -12,6 +11,8 @@ enum { XIE = 1, XDE = 2, XZE = 4, XOE = 8, XUE = 16, XPE = 32, XSF = 64, C0 = 0x
 #define TOPBIT (1ull << 63)
 static const F80 indef = { 0xc000000000000000ull, 0xffff };
 
+// Trên ARM64, long double là số 128 bit không có chỗ cho bit nguyên. Bit 48 (luôn thừa) báo rằng bit nguyên khác lẽ thường,
+// nhờ vậy cả mẫu bit lạ lẫn dữ liệu MMX, vốn nằm chung ô với x87, đều giữ nguyên được đủ 80 bit.
 static F80 f80_get(const Cpu *c, int r) {
     F80 f = { 0, 0 };
 #if __LDBL_MANT_DIG__ == 64
@@ -19,7 +20,7 @@ static F80 f80_get(const Cpu *c, int r) {
 #else
     u128 q; memcpy(&q, &c->st[r], 16);
     f.se = q >> 112;
-    f.m = ((u64)(q >> 49) & ~TOPBIT) | (f.se & 0x7fff ? TOPBIT : 0);
+    f.m = ((u64)(q >> 49) & ~TOPBIT) | (u64)(((f.se & 0x7fff) != 0) ^ ((u32)((u64)q >> 48) & 1)) << 63;
 #endif
     return f;
 }
@@ -28,26 +29,10 @@ static long double f80_ld(F80 f) {
 #if __LDBL_MANT_DIG__ == 64
     memcpy(&v, &f.m, 8); memcpy((u8 *)&v + 8, &f.se, 2);
 #else
-    int e = f.se & 0x7fff;
-    if (e && !(f.m >> 63)) f = indef;                        // không có chỗ cho mẫu bit lạ
-    if (!e && f.m >> 63) f.se |= 1;                          // số bé nhất dạng chuẩn viết kiểu lạ
-    u128 q = (u128)f.se << 112 | (u128)(f.m & ~TOPBIT) << 49;
+    u128 q = (u128)f.se << 112 | (u128)(f.m & ~TOPBIT) << 49 | (u64)(((f.se & 0x7fff) != 0) != f.m >> 63) << 48;
     memcpy(&v, &q, 16);
 #endif
     return v;
-}
-static F80 ld_f80(long double v) { // kết quả từ libm: làm tròn về 64 bit
-    F80 f = { 0, 0 };
-#if __LDBL_MANT_DIG__ == 64
-    memcpy(&f.m, &v, 8); memcpy(&f.se, (u8 *)&v + 8, 2);
-#else
-    u128 q, low, half = (u128)1 << 48; memcpy(&q, &v, 16);
-    low = q & (((u128)1 << 49) - 1); q -= low;
-    if (low > half || (low == half && (q >> 49 & 1))) q += (u128)1 << 49;
-    f.se = q >> 112;
-    f.m = ((u64)(q >> 49) & ~TOPBIT) | (f.se & 0x7fff ? TOPBIT : 0);
-#endif
-    return f;
 }
 static Fx unpack(F80 f) {
     Fx r = { f.m, (f.se & 0x7fff) - 16383, f.se >> 15, NUM, false };
@@ -95,16 +80,29 @@ static int round_x(Cpu *c, int s, int e, u128 m, int prec, int bias, u64 *out) {
     *out = (u64)(m >> 64);
     return be;
 }
-static F80 pack(Cpu *c, int s, int e, u128 m) { // m khác 0
-    int hi = m >> 64 ? __builtin_clzll((u64)(m >> 64)) : 64 + __builtin_clzll((u64)m);
-    static const u8 prec[4] = { 24, 64, 53, 64 };
-    u64 out;
-    int be = round_x(c, s, e - hi, m << hi, prec[c->fcw >> 8 & 3], 16383, &out);
+static F80 pack_as(Cpu *c, int s, int e, u128 m, int prec) { // m khác 0
+    int hi = clz128(m), be; u64 out;
+    m <<= hi; e -= hi; be = e + 16383;
+    if ((u32)(be - 1) < 0x7ffd && !(c->fcw & 0xc00)) {       // đường thường gặp: làm tròn tới số gần nhất, số mũ ở giữa
+        u64 low = (u64)m, odd = 1; out = m >> 64;
+        if (prec != 64) {                                    // dồn phần bỏ đi thành một số 64 bit, bit cuối là "còn gì nữa không"
+            odd = 1ull << (64 - prec);
+            low = (out & (odd - 1)) << prec | low >> (64 - prec) | (low << prec != 0);
+            out &= -odd;
+        }
+        if (low) {
+            c->fsw |= XPE;
+            if (low > TOPBIT || (low == TOPBIT && (out & odd))) { c->fsw |= C1; if (!(out += odd)) { out = TOPBIT; be++; } }
+        }
+        return mk80(s, be, out);
+    }
+    be = round_x(c, s, e, m, prec, 16383, &out);
     return mk80(s, be, out);
 }
-static F80 pack64(Cpu *c, int s, int e, u128 m) { // luôn 64 bit, bỏ qua PC của FCW
-    u32 f = c->fcw; c->fcw |= 0x300; F80 r = pack(c, s, e, m); c->fcw = f; return r;
-}
+static inline F80 pack(Cpu *c, int s, int e, u128 m) { static const u8 prec[4] = { 24, 64, 53, 64 }; return pack_as(c, s, e, m, prec[c->fcw >> 8 & 3]); }
+static inline F80 pack64(Cpu *c, int s, int e, u128 m) { return pack_as(c, s, e, m, 64); } // bỏ qua PC của FCW
+static inline bool usual(F80 f) { return (u32)((f.se & 0x7fff) - 1) < 0x7ffe && f.m >> 63; } // số thường, khác 0
+static inline Fx fx_of(F80 f) { return (Fx){ f.m, (f.se & 0x7fff) - 16383, f.se >> 15, NUM, false }; }
 static F80 pick_nan(Cpu *c, F80 a, F80 b) { // ít nhất một bên là NaN
     int x = unpack(a).k, y = unpack(b).k;
     if (x == SNAN || y == SNAN || x == JUNK || y == JUNK) c->fsw |= XIE;
@@ -120,25 +118,29 @@ static F80 pick_nan(Cpu *c, F80 a, F80 b) { // ít nhất một bên là NaN
 }
 static F80 invalid(Cpu *c) { c->fsw |= XIE; return indef; }
 
-static F80 x_add(Cpu *c, F80 a, F80 b, bool neg) { // a + b hoặc a - b
-    Fx x = unpack(a), y = unpack(b);
-    if (is_nan(x.k) || is_nan(y.k)) return pick_nan(c, a, b);
-    if (x.den || y.den) c->fsw |= XDE;
-    y.s ^= neg;
-    if (x.k == INF || y.k == INF) return x.k == y.k && x.s != y.s ? invalid(c) : x_inf(x.k == INF ? x.s : y.s);
-    int down = (c->fcw >> 10 & 3) == 1;
-    if (x.k == ZERO && y.k == ZERO) return x_zero(x.s == y.s ? x.s : down);
-    if (x.k == ZERO) return pack(c, y.s, y.e, (u128)y.m << 64);
-    if (y.k == ZERO) return pack(c, x.s, x.e, (u128)x.m << 64);
+static F80 add_num(Cpu *c, Fx x, Fx y) { // hai số khác 0
     if (y.e > x.e || (y.e == x.e && y.m > x.m)) { Fx t = x; x = y; y = t; }
     u128 p = (u128)x.m << 63, q = (u128)y.m << 63;
     int d = x.e - y.e;
     if (d) q = d > 126 ? 1 : q >> d | ((q << (128 - d)) != 0);
     p = x.s == y.s ? p + q : p - q;
-    if (!p) return x_zero(down);
+    if (!p) return x_zero((c->fcw >> 10 & 3) == 1);
     return pack(c, x.s, x.e + 1, p);
 }
+static F80 x_add(Cpu *c, F80 a, F80 b, bool neg) { // a + b hoặc a - b
+    if (usual(a) && usual(b)) { b.se ^= neg << 15; return add_num(c, fx_of(a), fx_of(b)); }
+    Fx x = unpack(a), y = unpack(b);
+    if (is_nan(x.k) || is_nan(y.k)) return pick_nan(c, a, b);
+    if (x.den || y.den) c->fsw |= XDE;
+    y.s ^= neg;
+    if (x.k == INF || y.k == INF) return x.k == y.k && x.s != y.s ? invalid(c) : x_inf(x.k == INF ? x.s : y.s);
+    if (x.k == ZERO && y.k == ZERO) return x_zero(x.s == y.s ? x.s : (c->fcw >> 10 & 3) == 1);
+    if (x.k == ZERO) return pack(c, y.s, y.e, (u128)y.m << 64);
+    if (y.k == ZERO) return pack(c, x.s, x.e, (u128)x.m << 64);
+    return add_num(c, x, y);
+}
 static F80 x_mul(Cpu *c, F80 a, F80 b) {
+    if (usual(a) && usual(b)) return pack(c, (a.se ^ b.se) >> 15, (a.se & 0x7fff) + (b.se & 0x7fff) - 2 * 16383 + 1, (u128)a.m * b.m);
     Fx x = unpack(a), y = unpack(b);
     if (is_nan(x.k) || is_nan(y.k)) return pick_nan(c, a, b);
     int s = x.s ^ y.s;
@@ -148,7 +150,17 @@ static F80 x_mul(Cpu *c, F80 a, F80 b) {
     if (x.k == ZERO || y.k == ZERO) return x_zero(s);
     return pack(c, s, x.e + y.e + 1, (u128)x.m * y.m);
 }
+static F80 div_num(Cpu *c, Fx x, Fx y) { // hai số khác 0
+    int s = x.s ^ y.s;
+    bool lt = x.m < y.m;
+    u128 n = (u128)x.m << (lt ? 64 : 63), r;
+    u64 q = hi64((u64)(n >> 64), recip(y.m)); q = q >> 63 ? ~0ull : q << 1;
+    for (r = n - (u128)q * y.m; r >> 127; r += y.m) q--;
+    for (; r >= y.m; r -= y.m) q++;
+    return pack(c, s, x.e - y.e - lt, (u128)q << 64 | (u128)(2 * r >= y.m) << 63 | (r != 0 && 2 * r != y.m));
+}
 static F80 x_div(Cpu *c, F80 a, F80 b) {
+    if (usual(a) && usual(b)) return div_num(c, fx_of(a), fx_of(b));
     Fx x = unpack(a), y = unpack(b);
     if (is_nan(x.k) || is_nan(y.k)) return pick_nan(c, a, b);
     int s = x.s ^ y.s;
@@ -157,12 +169,7 @@ static F80 x_div(Cpu *c, F80 a, F80 b) {
     if (x.den || y.den) c->fsw |= XDE;
     if (x.k == INF) return x_inf(s);
     if (x.k == ZERO || y.k == INF) return x_zero(s);
-    bool lt = x.m < y.m;
-    u128 num = (u128)x.m << (lt ? 64 : 63);
-    u64 q = (u64)(num / y.m), r = (u64)(num % y.m);
-    u128 more = (u128)r << 64;
-    u64 q2 = (u64)(more / y.m);
-    return pack(c, s, x.e - y.e - lt, (u128)q << 64 | q2 | (more % y.m != 0));
+    return div_num(c, x, y);
 }
 static F80 x_sqrt(Cpu *c, F80 a) {
     Fx x = unpack(a);
@@ -172,9 +179,9 @@ static F80 x_sqrt(Cpu *c, F80 a) {
     if (x.den) c->fsw |= XDE;
     if (x.k == INF) return a;
     int odd = x.e & 1, e = (x.e - odd) / 2;
-    u128 n = (u128)x.m << (63 + odd), rem = n, root = 0, bit = (u128)1 << 126;
-    while (bit) { if (rem >= root + bit) { rem -= root + bit; root = (root >> 1) + bit; } else root >>= 1; bit >>= 2; }
-    return pack(c, 0, e, root << 64 | (u128)(rem > root) << 63 | (rem != 0));
+    u128 n = (u128)x.m << (63 + odd);
+    u64 q = root64(n); u128 rem = n - (u128)q * q;
+    return pack(c, 0, e, (u128)q << 64 | (u128)(rem > q) << 63 | (rem != 0));
 }
 static F80 x_arith(Cpu *c, int op, F80 a, F80 b) { // op: số trong ModRM. a là ST0
     switch (op) {
@@ -187,6 +194,11 @@ static F80 x_arith(Cpu *c, int op, F80 a, F80 b) { // op: số trong ModRM. a l�
     }
 }
 static int x_cmp(Cpu *c, F80 a, F80 b, bool quiet) { // 0 lớn hơn, 1 nhỏ hơn, 2 bằng, 3 không so được
+    if (usual(a) && usual(b)) {
+        if ((a.se ^ b.se) >> 15) return a.se >> 15;
+        if (a.se == b.se && a.m == b.m) return 2;
+        return (a.se < b.se || (a.se == b.se && a.m < b.m)) ^ (a.se >> 15);
+    }
     Fx x = unpack(a), y = unpack(b);
     if (is_nan(x.k) || is_nan(y.k)) { if (!quiet || x.k > QNAN || y.k > QNAN) c->fsw |= XIE; return 3; }
     if (x.den || y.den) c->fsw |= XDE;
@@ -234,6 +246,10 @@ static F80 x_rndint(Cpu *c, F80 a) {
     r.se |= x.s << 15;
     return r;
 }
+static inline bool wide_usual(u64 v, int n, F80 *f) { // float hoặc double thường gặp
+    if (n == 8) { u32 e = v >> 52 & 0x7ff; *f = mk80(v >> 63, e + 15360, v << 11 | TOPBIT); return e - 1 < 0x7fe; }
+    u32 e = v >> 23 & 0xff; *f = mk80(v >> 31 & 1, e + 16256, v << 40 | TOPBIT); return e - 1 < 0xfe;
+}
 static F80 wide(Cpu *c, u64 bits, int n, bool load) { // float hoặc double sang 80 bit, luôn đúng tuyệt đối
     int fb = n == 4 ? 23 : 52, bias = n == 4 ? 127 : 1023, top = 2 * bias + 1;
     int s = bits >> (8 * n - 1) & 1, be = bits >> fb & top;
@@ -250,6 +266,11 @@ static F80 wide(Cpu *c, u64 bits, int n, bool load) { // float hoặc double san
     return mk80(s, 1 - bias - z + 16383, m << z);
 }
 static u64 narrow(Cpu *c, F80 a, int n) { // chiều ngược lại, có làm tròn
+    if (n == 8 && (a.se & 0x7fffu) - 15361 < 0x7fd && a.m >> 63 && !(c->fcw & 0xc00)) { // vừa tầm double: làm tròn 11 bit cuối
+        u64 low = a.m & 0x7ff, v = ((u64)(a.se & 0x7fff) - 15361) << 52, m = a.m >> 11;
+        if (low) { c->fsw |= XPE; if (low > 0x400 || (low == 0x400 && (m & 1))) { c->fsw |= C1; m++; } }
+        return (u64)(a.se >> 15) << 63 | (v + m);
+    }
     Fx x = unpack(a);
     int fb = n == 4 ? 23 : 52, bias = n == 4 ? 127 : 1023, be;
     u64 m = 0;
@@ -318,10 +339,77 @@ void x87_fxrstor(Cpu *c, u64 p) {
 }
 static void set_cc(Cpu *c, int r) { static const u16 t[4] = { 0, C0, C3, C0 | C2 | C3 }; c->fsw = (c->fsw & ~(u32)(C0 | C1 | C2 | C3)) | t[r]; }
 
-static F80 x_math(Cpu *c, long double v, bool in_nan) { // kết quả của libm
-    if (v != v && !in_nan) return invalid(c);
-    F80 r = ld_f80(v);
-    c->fsw |= XPE;
+// ---- hàm siêu việt ---- (kết quả với số đặc biệt và cờ đã dò trên CPU Intel thật)
+static F80 inexact(Cpu *c, F80 r) { c->fsw |= r.se & 0x7fff ? XPE : XPE | XUE; return r; }
+// CPU tính trong khoảng 70 bit rồi mới làm tròn theo RC: số sát ngay một số 64 bit được coi là chính số đó, nhưng vẫn báo PE.
+static F80 x_num(Cpu *c, bool s, Num v) {
+    const u128 half = (u128)1 << 47;
+    v = num(v.m, v.e);
+    if (v.m >= -half) v = (Num){ (u128)1 << 127, v.e + 1 }; else v.m = (v.m + half) & -(2 * half);
+    return inexact(c, pack64(c, s, v.e, v.m));
+}
+static F80 x_2xm1(Cpu *c, F80 a) {
+    Fx x = unpack(a);
+    if (x.k == ZERO) return a;
+    if (x.k == INF) return x.s ? mk80(1, 0x3fff, TOPBIT) : a;
+    if (x.den) c->fsw |= XDE;
+    if (x.e >= 0) { c->fsw |= XPE; return x.e || x.m != TOPBIT || !x.s ? a : mk80(1, 0x3ffe, TOPBIT); } // ngoài [-1, 1]: CPU để nguyên
+    return x_num(c, x.s, exp2m1(x.m, x.e, x.s));
+}
+static F80 x_ylog(Cpu *c, const Fx *y, Log l) {                  // y * l
+    int s = y->s ^ l.neg;
+    if (!l.exact) return x_num(c, s, (Num){ hi128(l.v.m, (u128)y->m << 64), l.v.e + y->e + 1 });
+    u128 p = (u128)y->m * (u32)(l.neg ? -l.v.e : l.v.e) << 32;
+    return inexact(c, pack64(c, s, y->e + 32, p - l.neg));       // log âm: CPU ra số hụt một chút rồi làm tròn lên
+}
+static F80 x_yl2x(Cpu *c, F80 a, F80 b, bool p1) {               // y log2(x), hoặc y log2(x + 1) khi p1
+    Fx x = unpack(a), y = unpack(b);
+    bool one = p1 ? x.k == ZERO : x.k == NUM && !x.s && !x.e && x.m == TOPBIT; // log2 bằng 0
+    bool neg = p1 ? x.s : x.k == NUM && x.e < 0;                 // log2 âm
+    if (!p1 && x.k == ZERO) {
+        if (y.k == ZERO) return invalid(c);
+        if (y.k == NUM) c->fsw |= XZE;
+        return x_inf(!y.s);
+    }
+    if (x.s && (!p1 || x.k == INF)) return invalid(c);
+    if ((x.k == INF && y.k == ZERO) || (one && y.k == INF)) return invalid(c);
+    if (x.den || y.den) c->fsw |= XDE;
+    if (x.k == INF || y.k == INF) return x_inf(y.s ^ neg);
+    if (one || y.k == ZERO) return x_zero(y.s ^ neg);
+    if (!p1) return x_ylog(c, &y, log2_of((u128)x.m << 64, x.e));
+    if (x.s && x.e >= 0) { c->fsw |= XPE; return a; }            // x <= -1: CPU trả lại chính x
+    u128 v = (u128)x.m << 64;
+    if (x.e < -6) return x_ylog(c, &y, (Log){ log_near((Num){ v, x.e }, x.s), x.s, false });
+    Num n = x.s ? num(-(v >> (-1 - x.e)), -1)                    // 1 - |x|
+          : x.e < 0 ? (Num){ v >> -x.e | (u128)1 << 127, 0 }
+          : num((v >> 1) + shr((u128)1 << 126, x.e), x.e + 1);
+    return x_ylog(c, &y, log2_of(n.m, n.e));
+}
+static F80 x_atan(Cpu *c, F80 a, F80 b) {                        // góc của điểm (a, b)
+    Fx x = unpack(a), y = unpack(b);
+    if (x.den || y.den) c->fsw |= XDE;
+    if (x.k != NUM || y.k != NUM) {                              // bội của pi/4
+        u32 n = y.k == ZERO || (x.k == INF && y.k != INF) ? 4 * x.s : x.k == INF ? 1 + 2 * x.s : 2;
+        return n ? x_num(c, y.s, (Num){ (PI_2 >> 1) * n, 1 }) : x_zero(y.s);
+    }
+    bool swap = y.e > x.e || (y.e == x.e && y.m > x.m);
+    Num t = swap ? atan_of(x.m, x.e, y.m, y.e) : atan_of(y.m, y.e, x.m, x.e);
+    if (!swap && !x.s) return x_num(c, y.s, t);
+    u128 f = shr(t.m, 1 - t.e);                                  // Q2.126
+    return x_num(c, y.s, (Num){ !swap ? 2 * PI_2 - f : x.s ? PI_2 + f : PI_2 - f, 1 });
+}
+static F80 x_trig(Cpu *c, F80 a, int op, F80 *second) {          // op như trong ModRM: 2 FPTAN, 11 FSINCOS, 14 FSIN, 15 FCOS
+    Fx x = unpack(a);
+    F80 one = mk80(0, 0x3fff, TOPBIT);
+    if (x.k == INF) return *second = invalid(c);
+    if (op == 2) *second = one;
+    if (x.k == ZERO) { if (op == 11) *second = one; return op == 15 ? one : a; }
+    if (x.den) c->fsw |= XDE;
+    Trig t = trig(x.m, x.e, x.s, op != 15, op != 14);
+    if (op == 2) return x_num(c, t.sneg ^ t.cneg, num_div(t.s, t.c));
+    if (op == 15) return x_num(c, t.cneg, t.c);
+    F80 r = x_num(c, t.sneg, t.s);
+    if (op == 11) { c->fsw &= ~(u32)C1; *second = x_num(c, t.cneg, t.c); }
     return r;
 }
 static F80 x_prem(Cpu *c, F80 a, F80 b, bool nearest) {
@@ -353,11 +441,9 @@ static F80 x_prem(Cpu *c, F80 a, F80 b, bool nearest) {
 static F80 x_scale(Cpu *c, F80 a, F80 b) {
     Fx x = unpack(a), y = unpack(b);
     if (is_nan(x.k) || is_nan(y.k)) return pick_nan(c, a, b);
-    if (y.k == INF) {
-        if (y.s ? x.k == INF : x.k == ZERO) return invalid(c);
-        return y.s ? x_zero(x.s) : x_inf(x.s);
-    }
+    if (y.k == INF && (y.s ? x.k == INF : x.k == ZERO)) return invalid(c);
     if (x.den || y.den) c->fsw |= XDE;
+    if (y.k == INF) return y.s ? x_zero(x.s) : x_inf(x.s);
     if (x.k != NUM || y.k == ZERO || y.e < 0) return a;
     int n = y.e > 16 ? 1 << 17 : (int)(y.m >> (63 - y.e));
     return pack64(c, x.s, x.e + (y.s ? -n : n), (u128)x.m << 64);
@@ -423,7 +509,6 @@ void x87_exec_reg(Cpu *c, const Insn *i) {
         else if (extra && full(c, 7)) { if (trig) c->fsw &= ~(u32)C2; }                             // hết chỗ cho kết quả thứ hai: cả hai đều hỏng
         else {
             Fx x = unpack(a), y = unpack(b);
-            long double lx = f80_ld(a), ly = f80_ld(b);
             bool n1 = is_nan(x.k), n2 = two && is_nan(y.k);
             if (trig) {
                 if (x.k == NUM && x.e >= 63) { c->fsw |= C2; return; } // quá lớn: để nguyên, báo C2
@@ -440,23 +525,10 @@ void x87_exec_reg(Cpu *c, const Insn *i) {
                 if (x.k == ZERO) { c->fsw |= XZE; r = x_inf(1); r2 = a; }
                 else if (x.k == INF) { r = x_inf(0); r2 = a; }
                 else { r = int_x(x.e); r2 = mk80(x.s, 16383, x.m); }
-            } else {
-                if (x.den || (two && y.den)) c->fsw |= XDE;
-                switch (op) {
-                case 0: r = x.k == ZERO ? a : x_math(c, expm1l(lx * 0.693147180559945309417232121458176568L), false); break;
-                case 1:
-                    if (x.k == ZERO && y.k != ZERO && y.k != INF) c->fsw |= XZE;
-                    if (x.k != ZERO && x.s) r = invalid(c);
-                    else r = x_math(c, ly * log2l(lx), false);
-                    break;
-                case 9: r = x_math(c, ly * (log1pl(lx) * 1.442695040888963407359924681001892137L), false); break;
-                case 3: r = x_math(c, atan2l(ly, lx), false); break;
-                case 2: r = x.k == INF ? invalid(c) : x.k == ZERO ? a : x_math(c, tanl(lx), false); r2 = x.k == INF ? indef : mk80(0, 0x3fff, TOPBIT); break;
-                case 14: r = x.k == INF ? invalid(c) : x.k == ZERO ? a : x_math(c, sinl(lx), false); break;
-                case 15: r = x.k == INF ? invalid(c) : x_math(c, cosl(lx), false); break;
-                case 11: r = x.k == INF ? invalid(c) : x.k == ZERO ? a : x_math(c, sinl(lx), false); r2 = x.k == INF ? indef : x_math(c, cosl(lx), false); break;
-                }
-            }
+            } else if (op == 0) r = x_2xm1(c, a);
+            else if (op == 3) r = x_atan(c, a, b);
+            else if (trig) r = x_trig(c, a, op, &r2);
+            else r = x_yl2x(c, a, b, op == 9);
         }
         if (pops) { put(c, 1, r); pop(c); }
         else { put(c, 0, r); if (extra) push(c, r2); if (e0) c->fsw &= ~(u32)C1; }
@@ -505,6 +577,13 @@ void x87_exec_mem(Cpu *c, const Insn *i, u64 p) {
     F80 a;
     if (!(esc & 1)) { // số học với bộ nhớ: float, int32, double, int16
         c->fsw &= ~(u32)C1;
+        F80 u;
+        if (!(esc & 2) && full(c, 0) && wide_usual(ld(p, esc ? 8 : 4), esc ? 8 : 4, &u)) {
+            a = get(c, 0);
+            if (g != 2 && g != 3) { put(c, 0, x_arith(c, g, a, u)); return; }
+            set_cc(c, x_cmp(c, a, u, false)); if (g == 3) pop(c);
+            return;
+        }
         bool e = empty(c, 0);
         F80 b;
         u32 keep = c->fsw;
@@ -519,13 +598,15 @@ void x87_exec_mem(Cpu *c, const Insn *i, u64 p) {
             if (g == 3) pop(c);
             return;
         }
+        c->fsw &= ~(u32)(XIE | XZE); // để thấy riêng cờ của phép này
         F80 r = e ? indef : x_arith(c, g, a, b);
-        if (den && !e && !is_nan(ka) && !is_nan(kb) && !(c->fsw & ~keep & (XIE | XZE))) c->fsw |= XDE;
+        if (den && !e && !is_nan(ka) && !is_nan(kb) && !(c->fsw & (XIE | XZE))) c->fsw |= XDE;
+        c->fsw |= keep & (XIE | XZE);
         put(c, 0, r);
         return;
     }
     switch (esc << 3 | g) {
-    case 010: case 050: { int n = esc == 1 ? 4 : 8; u64 v = ld(p, n); c->fsw &= ~(u32)C1; u32 f = c->fsw; a = wide(c, v, n, true); if (full(c, 7)) c->fsw = f; push(c, a); return; }
+    case 010: case 050: { int n = esc == 1 ? 4 : 8; u64 v = ld(p, n); c->fsw &= ~(u32)C1; u32 f = c->fsw; if (!wide_usual(v, n, &a)) a = wide(c, v, n, true); if (full(c, 7)) c->fsw = f; push(c, a); return; }
     case 012: case 013: case 052: case 053: {
         int n = esc == 1 ? 4 : 8;
         c->fsw &= ~(u32)C1;
@@ -570,4 +651,82 @@ void x87_exec_mem(Cpu *c, const Insn *i, u64 p) {
     }
     }
     die("lệnh x87 chưa hỗ trợ: %02x /%d tại %#llx", i->esc, g, (unsigned long long)c->rip);
+}
+
+// ---- MMX ----
+// Mượn lệnh SSE cùng tên của interp.c: đặt hai toán hạng vào XMM0 và XMM1, chạy, lấy 64 bit kết quả, rồi trả XMM lại như cũ.
+// Insn cho mỗi lệnh: esc = byte sau 0F (hoặc sau 0F38, 0F3A), cond = 0, 1, 2 cho ba bảng ấy, rep = 0 không tiền tố, 1 là 66, 2 là F3, 3 là F2,
+// d và s là số thanh ghi trong ModRM kể cả REX, sk = K_M nếu có bộ nhớ (khi đó at là địa chỉ), size = 8 nếu REX.W, imm = imm8.
+void mmx_exec(Cpu *c, const Insn *i, u64 at);
+static u64 mm_get(const Cpu *c, int r) { return f80_get(c, r & 7).m; }
+static void mm_put(Cpu *c, int r, u64 v) { c->st[r & 7] = f80_ld((F80){ v, 0xffff }); }
+static V128 mm_sse(Cpu *c, int op, V128 a, V128 b, u64 imm) {
+    V128 k0 = c->x[0], k1 = c->x[1]; u64 rip = c->rip;
+    Insn t = { .op = (u16)op, .size = 16, .msize = 16, .dk = K_X, .d = 0, .sk = K_X, .s = 1, .base = NOREG, .index = NOREG, .v = NOREG, .imm = imm };
+    c->x[0] = a; c->x[1] = b;
+    execute(c, &t, rip);
+    a = c->x[0]; c->x[0] = k0; c->x[1] = k1; c->rip = rip;
+    return a;
+}
+void mmx_exec(Cpu *c, const Insn *i, u64 at) {
+    enum { PAIR = 0x8000, HIGH = 0x4000 };                   // PAIR: đích và nguồn ghép thành một XMM. HIGH: lấy nửa cao của kết quả
+    static const u16 op0f[256] = {
+        [0x60] = O_V_PUNPCKLBW, [0x61] = O_V_PUNPCKLWD, [0x62] = O_V_UNPCKLPS, [0x63] = O_V_PACKSSWB | PAIR, [0x64] = O_V_PCMPGTB, [0x65] = O_V_PCMPGTW, [0x66] = O_V_PCMPGTD, [0x67] = O_V_PACKUSWB | PAIR,
+        [0x68] = O_V_PUNPCKLBW | HIGH, [0x69] = O_V_PUNPCKLWD | HIGH, [0x6a] = O_V_UNPCKLPS | HIGH, [0x6b] = O_V_PACKSSDW | PAIR, [0x74] = O_V_PCMPEQB, [0x75] = O_V_PCMPEQW, [0x76] = O_V_PCMPEQD,
+        [0xd1] = O_V_PSRLW, [0xd2] = O_V_PSRLD, [0xd3] = O_V_PSRLQ, [0xd4] = O_V_PADDQ, [0xd5] = O_V_PMULLW, [0xd8] = O_V_PSUBUSB, [0xd9] = O_V_PSUBUSW, [0xda] = O_V_PMINUB, [0xdb] = O_V_AND,
+        [0xdc] = O_V_PADDUSB, [0xdd] = O_V_PADDUSW, [0xde] = O_V_PMAXUB, [0xdf] = O_V_ANDN, [0xe0] = O_V_PAVGB, [0xe1] = O_V_PSRAW, [0xe2] = O_V_PSRAD, [0xe3] = O_V_PAVGW, [0xe4] = O_V_PMULHUW, [0xe5] = O_V_PMULHW,
+        [0xe8] = O_V_PSUBSB, [0xe9] = O_V_PSUBSW, [0xea] = O_V_PMINSW, [0xeb] = O_V_OR, [0xec] = O_V_PADDSB, [0xed] = O_V_PADDSW, [0xee] = O_V_PMAXSW, [0xef] = O_V_XOR, [0xf1] = O_V_PSLLW, [0xf2] = O_V_PSLLD,
+        [0xf3] = O_V_PSLLQ, [0xf4] = O_V_PMULUDQ, [0xf5] = O_V_PMADDWD, [0xf6] = O_V_PSADBW, [0xf8] = O_V_PSUBB, [0xf9] = O_V_PSUBW, [0xfa] = O_V_PSUBD, [0xfb] = O_V_PSUBQ, [0xfc] = O_V_PADDB, [0xfd] = O_V_PADDW, [0xfe] = O_V_PADDD,
+    };
+    static const u16 op38[32] = {
+        O_V_PSHUFB, O_V_PHADDW | PAIR, O_V_PHADDD | PAIR, O_V_PHADDSW | PAIR, O_V_PMADDUBSW, O_V_PHSUBW | PAIR, O_V_PHSUBD | PAIR, O_V_PHSUBSW | PAIR, O_V_PSIGNB, O_V_PSIGNW, O_V_PSIGND, O_V_PMULHRSW,
+        [0x1c] = O_V_PABSB, [0x1d] = O_V_PABSW, [0x1e] = O_V_PABSD
+    };
+    static const u16 shift[3][8] = { { [2] = O_V_PSRLW, [4] = O_V_PSRAW, [6] = O_V_PSLLW }, { [2] = O_V_PSRLD, [4] = O_V_PSRAD, [6] = O_V_PSLLD }, { [2] = O_V_PSRLQ, [6] = O_V_PSLLQ } };
+    const bool mem = i->sk == K_M;
+    int k = i->esc, op = 0;
+    V128 a = { .q = { 0, 0 } }, b = a;
+    c->ftop = 0; c->ftag = 0xff;
+    if (!i->cond) switch (k) {
+    case 0x77: c->ftag = 0; return;                          // EMMS
+    case 0x6e: mm_put(c, i->d, mem ? ld(at, i->size == 8 ? 8 : 4) : i->size == 8 ? c->r[i->s] : (u32)c->r[i->s]); return;
+    case 0x7e: a.q[0] = mm_get(c, i->d); if (mem) sto(at, i->size == 8 ? 8 : 4, a.q[0]); else c->r[i->s] = i->size == 8 ? a.q[0] : a.d[0]; return;
+    case 0x6f: mm_put(c, i->d, mem ? ld(at, 8) : mm_get(c, i->s)); return;
+    case 0x7f: if (!mem) { mm_put(c, i->s, mm_get(c, i->d)); return; } __attribute__((fallthrough));
+    case 0xe7: sto(at, 8, mm_get(c, i->d)); return;          // MOVNTQ
+    case 0xd6: if (i->rep == 2) c->x[i->d] = (V128){ .q = { mm_get(c, i->s), 0 } }; else mm_put(c, i->d, c->x[i->s].q[0]); return; // MOVQ2DQ, MOVDQ2Q
+    case 0xd7: a.q[0] = mm_get(c, i->s); { u32 v = 0; for (int n = 0; n < 8; n++) v |= (u32)(a.b[n] >> 7) << n; c->r[i->d] = v; } return;
+    case 0xc4: a.q[0] = mm_get(c, i->d); a.w[i->imm & 3] = mem ? (u16)ld(at, 2) : (u16)c->r[i->s]; mm_put(c, i->d, a.q[0]); return;
+    case 0xc5: a.q[0] = mm_get(c, i->s); c->r[i->d] = a.w[i->imm & 3]; return;
+    case 0xf7: a.q[0] = mm_get(c, i->d); b.q[0] = mm_get(c, i->s); for (int n = 0; n < 8; n++) if (b.b[n] >> 7) sto(at + (u64)n, 1, a.b[n]); return; // MASKMOVQ: at là DS:RDI
+    case 0x2a: // CVTPI2PS, CVTPI2PD
+        b.q[0] = mem ? ld(at, 8) : mm_get(c, i->s);
+        a = mm_sse(c, i->rep == 1 ? O_V_DQ2PD : O_V_DQ2PS, a, b, 0);
+        if (i->rep == 1) c->x[i->d] = a; else c->x[i->d].q[0] = a.q[0];
+        return;
+    case 0x2c: case 0x2d: // CVT(T)PS2PI, CVT(T)PD2PI
+        if (i->rep == 1) b = mem ? ld16(at) : c->x[i->s]; else b.q[0] = mem ? ld(at, 8) : c->x[i->s].q[0];
+        op = i->rep == 1 ? (k == 0x2c ? O_V_TPD2DQ : O_V_PD2DQ) : k == 0x2c ? O_V_TPS2DQ : O_V_PS2DQ;
+        mm_put(c, i->d, mm_sse(c, op, a, b, 0).q[0]);
+        return;
+    case 0x71: case 0x72: case 0x73: // dịch bit theo hằng số: đích nằm ở rm
+        op = shift[k - 0x71][i->modrm >> 3 & 7];
+        if (!op) break;
+        a.q[0] = mm_get(c, i->s); b.q[0] = (u8)i->imm;
+        mm_put(c, i->s, mm_sse(c, op, a, b, 0).q[0]);
+        return;
+    }
+    a.q[0] = mm_get(c, i->d); b.q[0] = mem ? ld(at, 8) : mm_get(c, i->s);
+    if (i->cond == 2 && k == 0x0f) { // PALIGNR
+        u32 n = 8 * (u32)(u8)i->imm; u128 v = (u128)a.q[0] << 64 | b.q[0];
+        mm_put(c, i->d, n > 127 ? 0 : (u64)(v >> n));
+        return;
+    }
+    if (!i->cond && k == 0x70) { mm_put(c, i->d, mm_sse(c, O_V_PSHUFLW, a, b, (u8)i->imm).q[0]); return; }
+    if (!op && i->cond < 2) op = i->cond ? (k < 32 ? op38[k] : 0) : op0f[k];
+    if (!op) die("lệnh MMX chưa hỗ trợ: bảng %d, %02x tại %#llx", i->cond, k, (unsigned long long)c->rip);
+    if (op & PAIR) a.q[1] = b.q[0];
+    if ((op & 0x3fff) == O_V_PSHUFB) b.q[0] &= 0x8787878787878787ull;
+    a = mm_sse(c, op & 0x3fff, a, b, 0);
+    mm_put(c, i->d, a.q[op & HIGH ? 1 : 0]);
 }

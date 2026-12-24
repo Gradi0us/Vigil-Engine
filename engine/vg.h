@@ -44,7 +44,41 @@ typedef struct Cpu {
     _Atomic u32 poll;          // luồng khác muốn luồng này dừng lại ở ranh giới lệnh gần nhất
     V128 yh[16];               // nửa cao của YMM0..15
     _Atomic u32 in_api;        // đang ở trong một hàm C: trạng thái khách nằm yên trong Cpu
+    u32 trap;                  // execute() ghi mã ngoại lệ Windows vào đây ngay trước raise(SIGILL): C000001D, C0000096, C000001E, C0000005, C0000409, 80000003, 80000004
 } Cpu;
+
+// Quy ước của Insn cho lệnh AVX và lệnh mới (decode.c điền, interp.c và jit.c đọc)
+//   - Dạng VEX của lệnh SSE dùng lại đúng tên O_V_* cũ, thêm vex = 1. Kết quả là đích = op(v, nguồn). v = NOREG: lệnh không có toán hạng vvvv,
+//     tức là lệnh một nguồn (V_MOV, V_SQRTPS, V_PSHUFD...). Lệnh SSE kiểu cũ luôn có vex = 0, v = NOREG, và đích = op(đích, nguồn).
+//   - size: 16 hoặc 32 là độ dài véc tơ. Riêng lệnh vô hướng (..SS, ..SD), lệnh có thanh ghi thường (V_MOVD, V_SI2SS, V_TSS2SI, V_PINSR*, V_PEXTR*, V_EXTRACTPS)
+//     và V_PCMPESTR* vẫn là 4 hoặc 8 theo bit W như bản SSE. V_MOVMSKPS, V_MOVMSKPD, V_PMOVMSKB là độ dài véc tơ, vì đích luôn xoá tới bit 63.
+//   - msize: số byte thật sự đọc hay ghi ở bộ nhớ. Dạng VEX 128 bit và vô hướng xoá yh của đích; lệnh SSE kiểu cũ giữ nguyên yh.
+//   - Lệnh đổi cỡ: size vẫn là độ dài véc tơ L. V_PD2PS, V_PD2DQ, V_TPD2DQ cỡ 32 đọc 32 byte, đích chỉ 16 byte. V_PS2PD, V_DQ2PD, V_PMOVSX/ZX* cỡ 32 đọc nửa hay ít hơn.
+//   - Dịch bit theo hằng số: sk = K_I, đích d, nguồn v. Dịch bit theo thanh ghi (V_PSRLW...): số bit luôn lấy ở 64 bit thấp của nguồn 16 byte, dùng chung cho cả hai nửa.
+//   - V_PBLENDVB, V_BLENDVPS, V_BLENDVPD dạng VEX: imm là số thanh ghi XMM/YMM làm mặt nạ (bản cũ dùng XMM0). V_CMP* dạng VEX dùng đủ 5 bit của imm.
+//   - VMOVSS/VMOVSD thanh ghi với thanh ghi: các ô trên lấy từ v. Dạng bộ nhớ: v = NOREG, các ô trên bằng 0. V_LOADL, V_LOADH, V_PINSR*, V_INSERTPS, V_SI2SS, V_SQRTSS...: phần còn lại lấy từ v.
+//   Lệnh chỉ có ở AVX (luôn vex = 1):
+//   - V_BROADCASTB/W/D/Q/F128: VBROADCASTSS và VPBROADCASTD là một, SD và Q là một, F128 và I128 là một.
+//   - V_PERM2F128, V_INSERTF128, V_EXTRACTF128: gồm cả bản I128. V_PERMILPS/PD: v = NOREG thì theo imm, không thì dữ liệu ở v, điều khiển ở nguồn.
+//   - V_PERMQ (cả VPERMPD): imm. V_PERMD (cả VPERMPS): chỉ số ở v, dữ liệu ở nguồn. VPBLENDD dùng chung V_BLENDPS.
+//   - V_MASKMOVD/Q (cả VMASKMOVPS/PD): mặt nạ ở v. sk = K_M là đọc, dk = K_M là ghi. Làn bị che không được chạm bộ nhớ.
+//   - V_GATHER: đích d, mặt nạ v, s = số thanh ghi XMM/YMM chứa chỉ số (index luôn là NOREG, địa chỉ nền là base + disp), scale như thường,
+//     msize = cỡ một phần tử (4, 8), cond = cỡ một chỉ số (4, 8). size là L; số phần tử là size / max(msize, cond).
+//   - V_SLLVD.. V_SRAVD: dữ liệu ở v, số bit ở nguồn.
+//   - V_FMADD, V_FMSUB, V_FNMADD, V_FNMSUB, V_FMADDSUB, V_FMSUBADD: cond 0 là 132 (d*s+v), 1 là 213 (v*d+s), 2 là 231 (v*s+d). esc bit 0: double, bit 1: vô hướng.
+//   - V_CVTPS2PH: imm chọn cách làm tròn (bit 2: theo MXCSR). V_CVTPH2PS cỡ L đọc L/2 byte.
+//   - V_AES*, V_PCLMULQDQ có cả dạng cũ lẫn VEX (cỡ 32 làm từng nửa). V_SHA* chỉ có dạng cũ; V_SHA256RNDS2 đọc thêm XMM0.
+//   Từ O_ANDN trở đi không phải lệnh véc tơ, dù số thứ tự lớn hơn O_V_MOV: dùng op_is_vec().
+//   - ANDN d = ~v & s. BEXTR, BZHI, SARX, SHLX, SHRX: d = op(s, điều khiển v). PDEP, PEXT: d = op(v, mặt nạ s). MULX: v = nửa thấp, d = nửa cao của rdx * s.
+//     BLSI, BLSMSK, BLSR: d là đích (đã lấy từ vvvv), nguồn s, v = NOREG. RORX: imm. ADCX, ADOX: d += s + cờ. RDRAND, RDSEED: đích d, cỡ size.
+//   - XSAVE: cond 0 XSAVE, 1 XSAVEOPT, 2 XSAVEC. ENTER: imm = cỡ | mức << 16. LAR: cond 0 LAR, 1 LSL, 2 VERR, 3 VERW. RETF: cond 1 là IRET. EMMS.
+//   - O_UD2 gồm mọi lệnh luôn sinh ngoại lệ: cond là một giá trị T_* dưới đây, imm là số của INT n. O_BAD (decode trả false) là byte không phải lệnh.
+//   - MOV r, <thanh ghi đoạn> thành O_MOV với hằng số; PUSH FS/GS thành O_PUSH hằng số; POP FS/GS thành O_LEA rsp.
+//   Cờ: ADCX chỉ đọc và ghi CF, ADOX chỉ OF. MULX, PDEP, PEXT, RORX, SARX, SHLX, SHRX, ENTER, XSAVE, XRSTOR, EMMS không đụng cờ. LAR chỉ ghi ZF.
+//     ANDN, BEXTR, BLS*, BZHI, RDRAND, RDSEED, V_PTEST, V_TESTPS/PD ghi hết. RETF có cond = 1 nạp lại mọi cờ.
+//   Thanh ghi thường bị ghi ngoài d: MULX cả v, ENTER rsp và rbp, RETF rsp, V_PCMP*STRI rcx. Ghi XMM ngoài d: V_GATHER xoá v, V_PCMP*STRM ghi XMM0,
+//     V_ZEROALL, V_ZEROUPPER, XRSTOR ghi tất cả.
+//   Khối phải dừng sau: O_UD2, O_BAD, O_RETF.
 
 #define OPS(X) \
     X(BAD) X(ADD) X(OR) X(ADC) X(SBB) X(AND) X(SUB) X(XOR) X(CMP) X(TEST) X(MOV) X(LEA) X(XCHG) X(INC) X(DEC) X(NOT) X(NEG) \
@@ -68,7 +102,14 @@ typedef struct Cpu {
     X(V_PBLENDVB) X(V_BLENDVPS) X(V_BLENDVPD) X(V_PTEST) X(V_PMOVSXBW) X(V_PMOVSXBD) X(V_PMOVSXBQ) X(V_PMOVSXWD) X(V_PMOVSXWQ) X(V_PMOVSXDQ) X(V_PMOVZXBW) X(V_PMOVZXBD) X(V_PMOVZXBQ) X(V_PMOVZXWD) X(V_PMOVZXWQ) X(V_PMOVZXDQ) \
     X(V_PMULDQ) X(V_PCMPEQQ) X(V_PACKUSDW) X(V_PCMPGTQ) X(V_PMINSB) X(V_PMINSD) X(V_PMINUW) X(V_PMINUD) X(V_PMAXSB) X(V_PMAXSD) X(V_PMAXUW) X(V_PMAXUD) X(V_PMULLD) X(V_PHMINPOSUW) \
     X(V_ROUNDPS) X(V_ROUNDPD) X(V_ROUNDSS) X(V_ROUNDSD) X(V_BLENDPS) X(V_BLENDPD) X(V_PBLENDW) X(V_PEXTRB) X(V_PEXTRD) X(V_EXTRACTPS) X(V_PINSRB) X(V_INSERTPS) X(V_PINSRD) X(V_DPPS) X(V_DPPD) X(V_MPSADBW) \
-    X(V_PCMPESTRM) X(V_PCMPESTRI) X(V_PCMPISTRM) X(V_PCMPISTRI)
+    X(V_PCMPESTRM) X(V_PCMPESTRI) X(V_PCMPISTRM) X(V_PCMPISTRI) \
+    X(V_BROADCASTB) X(V_BROADCASTW) X(V_BROADCASTD) X(V_BROADCASTQ) X(V_BROADCASTF128) X(V_PERM2F128) X(V_INSERTF128) X(V_EXTRACTF128) \
+    X(V_PERMILPS) X(V_PERMILPD) X(V_PERMQ) X(V_PERMD) X(V_MASKMOVD) X(V_MASKMOVQ) X(V_GATHER) X(V_SLLVD) X(V_SLLVQ) X(V_SRLVD) X(V_SRLVQ) X(V_SRAVD) \
+    X(V_FMADD) X(V_FMSUB) X(V_FNMADD) X(V_FNMSUB) X(V_FMADDSUB) X(V_FMSUBADD) X(V_CVTPH2PS) X(V_CVTPS2PH) X(V_TESTPS) X(V_TESTPD) X(V_ZEROUPPER) X(V_ZEROALL) \
+    X(V_AESENC) X(V_AESENCLAST) X(V_AESDEC) X(V_AESDECLAST) X(V_AESIMC) X(V_AESKEYGEN) X(V_PCLMULQDQ) \
+    X(V_SHA1RNDS4) X(V_SHA1NEXTE) X(V_SHA1MSG1) X(V_SHA1MSG2) X(V_SHA256RNDS2) X(V_SHA256MSG1) X(V_SHA256MSG2) \
+    X(ANDN) X(BEXTR) X(BLSI) X(BLSMSK) X(BLSR) X(BZHI) X(MULX) X(PDEP) X(PEXT) X(RORX) X(SARX) X(SHLX) X(SHRX) X(ADCX) X(ADOX) X(RDRAND) X(RDSEED) \
+    X(XSAVE) X(XRSTOR) X(ENTER) X(LAR) X(RETF) X(EMMS)
 #define X(n) O_##n,
 enum Op { OPS(X) O_COUNT };
 #undef X
@@ -76,6 +117,8 @@ extern const char *const op_name[];
 
 enum { K_NONE, K_R, K_H, K_M, K_I, K_X }; // không có, thanh ghi, nửa cao AH..BH, bộ nhớ, hằng số, XMM
 enum { NOREG = 0xff, SEG_FS = 1, SEG_GS = 2 };
+enum { T_ILLEGAL, T_PRIV, T_LOCK, T_INT, T_ICEBP, T_SYSCALL, T_LONG }; // cond của O_UD2: UD2, lệnh đặc quyền, LOCK sai chỗ, INT n, F1, SYSCALL, dài quá 15 byte
+static inline bool op_is_vec(int op) { return op >= O_V_MOV && op < O_ANDN; }
 
 typedef struct {
     u16 op;
@@ -89,8 +132,10 @@ typedef struct {
     u64 imm;
 } Insn;
 
+extern u64 stub_low, stub_high;                       // vùng cửa API của run.c: chỉ ở đó F4 mới là O_NATIVE, nơi khác là HLT. Chưa đặt thì mọi F4 là cửa API
+extern bool cpu_avx;                                  // interp.c: khai AVX, AVX2, FMA, F16C trong CPUID. VG_AVX=0 tắt
 void decode_init(void);
-bool decode(const u8 *p, u64 rip, Insn *i);           // false và op = O_BAD nếu không hiểu
+bool decode(const u8 *p, u64 rip, Insn *i);           // false và op = O_BAD nếu không hiểu. execute() một O_BAD sẽ báo SIGILL
 void execute(Cpu *c, const Insn *i, u64 next);        // chạy một lệnh, đặt c->rip
 u32 cpu_eflags(const Cpu *c);
 void cpu_set_eflags(Cpu *c, u32 f);
