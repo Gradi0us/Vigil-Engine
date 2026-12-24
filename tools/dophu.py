@@ -84,4 +84,4 @@ def main():
                     f.write("## Chưa có\n\n" + "".join(f"- [ ] {n}\n" for n in miss))
     lines.append(f"| **Tổng** | {total[0]} | {total[1]} | {total[2]} | {total[0] - total[1]} |")
     print("\n".join(lines))
-main()
+if __name__ == "__main__": main()

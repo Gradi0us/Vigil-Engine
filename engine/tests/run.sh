@@ -36,7 +36,7 @@ grep -q " 0 sai" "$T/cpu_diff.txt" || fail=1
 grep -q " 0 sai" "$T/jit_diff.txt" || fail=1
 
 echo "== EXE tự kiểm"
-for n in files sys threads seh gui proc com sec net chu gdip mf; do self $n; done
+for n in files sys threads seh gui proc com sec net chu gdip mf ram; do self $n; done
 [ -s "$G/msvc.exe" ] && self msvc
 for k in x64 arm64; do # hộp thoại: tự kiểm, hộp MessageBox thật, và bấm chuột theo kịch bản
     [ $k = x64 ] && R=$X || R=$A
@@ -53,7 +53,7 @@ if [ -s "$G/w32_crt.exe" ]; then
     for k in x64 arm64; do
         [ $k = x64 ] && R=$X || R=$A
         timeout 60 $R "$G/w32_crt.exe" 2> "$T/w32_crt.$k.err" | tr -d '\r' > "$T/w32_crt.$k.txt"; cmp -s "$T/w32_crt.want" "$T/w32_crt.$k.txt" && ok "w32_crt $k: giống hệt bản Linux" || no "w32_crt $k"
-        for n in w32_thr w32_gui w32_use; do timeout 60 $R "$G/$n.exe" > "$T/$n.$k.txt" 2> "$T/$n.$k.err" && ok "$n $k: $(tail -1 "$T/$n.$k.txt" | tr -d '\r')" || no "$n $k"; done
+        for n in w32_thr w32_gui w32_use dialog_32 files_32; do timeout 120 $R "$G/$n.exe" > "$T/$n.$k.txt" 2> "$T/$n.$k.err" && ok "$n $k: $(tail -1 "$T/$n.$k.txt" | tr -d '\r')" || no "$n $k"; done
     done
 fi
 echo "== EXE so với bản Linux"
@@ -68,7 +68,7 @@ if command -v x86_64-w64-mingw32-g++-posix > /dev/null; then
     same cpp
 fi
 if command -v go > /dev/null; then
-    (cd guest/go && GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -ldflags="-s -w" -o "$OLDPWD/$G/go.exe" . && go build -o "$OLDPWD/$T/go.native" .) && same go
+    (cd guest/go && GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -ldflags="-s -w" -o "$(cd "$OLDPWD" && realpath -m "$G")/go.exe" . && go build -o "$(cd "$OLDPWD" && realpath -m "$T")/go.native" .) && same go
 fi
 echo "== hình"
 VIGIL_SHOT="$T/khoi_%d.png:2,30" timeout 100 $A "$G/khoi.exe" 40 > "$T/khoi.txt" 2>&1 && [ -s "$T/khoi_30.png" ] && ok "khoi arm64: $(grep -a khung "$T/khoi.txt" | head -1 | tr -d '\r')" || no "khoi arm64"
@@ -79,10 +79,12 @@ if [ -s "$G/d11.exe" ] && [ -f "$ICD" ]; then # lớp Direct3D của engine trê
     if [ "$(uname -m)" = aarch64 ]; then V=$X; else V="qemu-aarch64 -cpu max $OUT/vigil-run-arm64"; fi # không -L: driver ARM64 nằm ở thư mục của máy
     ve() { n=$1; shift; timeout 900 "$@" > "$T/$n.txt" 2> "$T/$n.err" && ok "$n: $(tail -1 "$T/$n.txt" | tr -d '\r')" || { no "$n"; grep -a SAI "$T/$n.txt" | head -5; tail -3 "$T/$n.err"; }; }
     for n in hlsl dxgi d8 d9 d10 d11 d12 d3dx d2d gl; do ve "$n.x64" $X "$G/$n.exe"; done
+    for n in d9_32 d8_32 d3dx_32 hlsl_32; do [ -s "$G/$n.exe" ] && ve "$n.x64" $X "$G/$n.exe"; done
     for n in vkcube d3d9cube d3d11cube d3d12cube; do VIGIL_SHOT="$T/$n.%d.png:5" ve "$n.x64" $X "$G/$n.exe" 8; done
     ve d3d11luong.x64 $X "$G/d3d11luong.exe" 5
     if [ "$1" != nhanh ]; then
         for n in hlsl dxgi d8 d9 d10 d11 d12 d3dx d2d gl; do ve "$n.arm64" $V "$G/$n.exe"; done
+        for n in d9_32 d8_32 d3dx_32; do [ -s "$G/$n.exe" ] && ve "$n.arm64" $V "$G/$n.exe"; done
         for n in d3d9cube d3d11cube d3d12cube; do VIGIL_SHOT="$T/$n.arm64.%d.png:5" ve "$n.arm64" $V "$G/$n.exe" 8; done
     fi
 fi
