@@ -1,6 +1,7 @@
 // vigil-run: mở một EXE Windows x64.
 #include "nt_ext.h"
 #include "toi_uu.h"
+#include "bo_nho.h"
 #include <signal.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -78,7 +79,7 @@ static struct timespec began;
 static bool opt_table;
 void main_report(void);
 void main_report(void) {
-    if (opt_table) { frame_report(stderr); opt_report(stderr); }
+    if (opt_table) { frame_report(stderr); opt_report(stderr); ram_report(stderr); }
     if (!opt_stats) return;
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);

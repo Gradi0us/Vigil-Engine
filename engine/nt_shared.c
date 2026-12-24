@@ -60,7 +60,9 @@ void shared_page_init(void) {
     memcpy(page + 0x300, &qpc, 8); memcpy(page + 0x3c0, &cpus, 4); page[0x3c4] = 1;
     mprotect(page, page_size, PROT_NONE);
 }
+bool vm_split_wait(u64 at); // nt_core.c
 bool shared_page_touch(u64 at) {
+    if (vm_split_wait(at)) return true;
     if (!page || at - PAGE_AT >= page_size) return false;
     if (atomic_exchange(&opened, 1)) return mprotect(page, page_size, PROT_READ | PROT_WRITE) == 0;
     mprotect(page, page_size, PROT_READ | PROT_WRITE);

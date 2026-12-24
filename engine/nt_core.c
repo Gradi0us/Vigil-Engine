@@ -15,12 +15,14 @@
 #include <limits.h>
 #include <stddef.h>
 #include "toi_uu.h"
+#include "bo_nho.h"
 #include <malloc.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -379,7 +381,7 @@ enum { PAGE_NOACCESS = 1, PAGE_READONLY = 2, PAGE_READWRITE = 4, PAGE_WRITECOPY 
 #define GRAN 65536ull
 
 // pg[i]: quyền PAGE_* của từng trang 4 KB, 0 là mới giữ chỗ. PG_HOST: cấp qua vg_alloc, quyền thật tính từ PE nếu đó là module.
-typedef struct { u64 base, size; u32 alloc, type; u16 *pg; Obj *map; } Region;
+typedef struct { u64 base, size; u32 alloc, type; u16 *pg; Obj *map; bool filed; } Region; // filed: có trang nối thẳng từ tệp (mem.tep)
 static Region **regions; static int region_n, region_cap; // xếp theo base
 MUTEX(vm_mu);
 static u64 host_page(void) { static u64 p; if (!p) p = (u64)sysconf(_SC_PAGESIZE); return p; }
@@ -495,10 +497,189 @@ bool vm_guard_hit(u64 at) {
     return hit;
 }
 
+// Ghi lại đúng giá trị đang có, an toàn khi luồng khác cùng ghi: buộc máy tách bản riêng, hay hủy MADV_FREE. Không dùng fetch_or(0): gcc đổi nó thành một lệnh đọc.
+static void page_own(u64 p) { _Atomic u64 *a = (_Atomic u64 *)p; u64 v = atomic_load_explicit(a, memory_order_relaxed); while (!atomic_compare_exchange_weak(a, &v, v)) { } }
+// ---- vùng chương trình cho phép bỏ nội dung ----
+// OfferVirtualMemory: ghi sổ, còn dư RAM thì để yên, tới lúc máy thiếu mới bỏ thật (không tốn swap). Reclaim nói đúng là còn hay mất.
+typedef struct { u64 at, end; bool lost; } Offer;
+static Offer *offers; static u32 offer_n, offer_cap; // giữ vm_mu
+static void offer_forget(u64 a, u64 e) { // vùng bị trả hoặc cấp lại: hết hiệu lực
+    for (u32 i = 0; i < offer_n;) {
+        Offer *o = &offers[i];
+        if (o->end <= a || o->at >= e) { i++; continue; }
+        if (o->at < a && o->end > e && offer_n < offer_cap) { offers[offer_n++] = (Offer){ e, o->end, o->lost }; o->end = a; i++; }
+        else if (o->at < a) { o->end = a; i++; } else if (o->end > e) { o->at = e; i++; } else *o = offers[--offer_n];
+    }
+}
+// ---- trang nối thẳng từ tệp (mem.tep) ----
+// ReadFile lớn vào vùng VirtualAlloc: thay vì chép, đặt ánh xạ riêng của tệp ngay tại vùng đệm. Nội dung y hệt, ghi vào thì tự tách bản; trang chưa ghi thì máy bỏ được mà không tốn swap.
+// Windows đã chép rồi nên tệp có đổi về sau thì vùng đệm vẫn đứng yên. Ở đây máy bảo đảm điều đó: ta giữ F_RDLCK lease, chỉ xin được khi không ai (kể cả tiến trình khác)
+// đang mở tệp để ghi; ai mở để ghi hay cắt tệp thì nhân máy bắt họ đứng chờ cho tới khi luồng canh tách xong bản riêng rồi mới buông lease. Không xin được lease thì chép như thường.
+typedef struct { u64 at, end; int fd; } Span;
+static Span *spans; static u32 span_n, span_cap; // giữ vm_mu
+static struct { int fd; dev_t dev; ino_t ino; } leases[256]; static u32 lease_n; // giữ vm_mu
+static _Atomic int lease_tid; enum { SPANS = 4096 };
+static int lease_signal(void) { return SIGRTMIN + 9; }
+static void lease_sweep(void) { // lease nào không còn trang nào dùng thì buông
+    for (u32 i = 0; i < lease_n;) { bool used = false; for (u32 k = 0; k < span_n && !used; k++) used = spans[k].fd == leases[i].fd; if (used) { i++; continue; } fcntl(leases[i].fd, F_SETLEASE, F_UNLCK); close(leases[i].fd); leases[i] = leases[--lease_n]; }
+}
+static void span_forget(u64 a, u64 e) {
+    bool hit = false;
+    for (u32 i = 0; i < span_n;) {
+        Span *o = &spans[i]; if (o->end <= a || o->at >= e) { i++; continue; }
+        hit = true;
+        if (o->at < a && o->end > e && span_n < span_cap) { spans[span_n++] = (Span){ e, o->end, o->fd }; o->end = a; i++; }
+        else if (o->at < a) { o->end = a; i++; } else if (o->end > e) { o->at = e; i++; } else *o = spans[--span_n];
+    }
+    if (hit) lease_sweep();
+}
+// Có người sắp ghi hoặc cắt tệp: thay ánh xạ bằng trang thường mang đúng nội dung. Chỉ tách bản (COW) thì chưa đủ: cắt tệp làm Linux bỏ cả những trang đã tách.
+// Trong lúc chép, cả đoạn bị khóa ghi: luồng nào ghi vào thì vm_split_wait() giữ nó trong bộ bắt tín hiệu tới khi xong rồi cho làm lại. Đọc thì không vướng gì.
+static _Atomic u64 split_lo, split_hi; static _Atomic u32 split_turn;
+bool vm_split_wait(u64 at) { // nt_shared.c gọi trong SIGSEGV: chỉ được đụng biến nguyên tử
+    static __thread u32 seen; u32 turn = atomic_load(&split_turn);
+    if (turn != seen) { seen = turn; return true; } // vấp đúng lúc đang chép nhưng tới đây thì đã chép xong: cho làm lại một lần, lỗi thật thì sẽ vấp lại
+    if (at >= atomic_load(&split_hi) || at < atomic_load(&split_lo)) return false;
+    while (at < atomic_load(&split_hi) && at >= atomic_load(&split_lo)) sched_yield();
+    return true;
+}
+static void lease_split(int fd) {
+    enum { PIECE = 2 << 20 };
+    LOCK(vm_mu);
+    for (u32 i = 0; i < span_n; i++) {
+        Region *r; u64 a = spans[i].at, e = spans[i].end; if (spans[i].fd != fd || !(r = region_at(a))) continue;
+        atomic_store(&split_lo, a); atomic_store(&split_hi, e); atomic_fetch_add(&split_turn, 1);
+        mprotect((void *)a, e - a, PROT_READ);
+        for (u64 p = a, n; p < e; p += n) {
+            n = e - p < PIECE ? e - p : PIECE; void *t = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (t == MAP_FAILED) die("hết bộ nhớ khi tách tệp đang ánh xạ");
+            memcpy(t, (void *)p, n);
+            if (mremap(t, n, n, MREMAP_MAYMOVE | MREMAP_FIXED, (void *)p) == MAP_FAILED) die("không đặt được bản riêng của tệp đang ánh xạ");
+        }
+        region_apply(r, (a - r->base) / PG, (e - a) / PG); spans[i].fd = -1;
+        atomic_store(&split_hi, 0); atomic_store(&split_lo, 0);
+    }
+    for (u32 i = 0; i < span_n;) if (spans[i].fd < 0) spans[i] = spans[--span_n]; else i++;
+    lease_sweep();
+    UNLOCK(vm_mu);
+}
+static void *lease_main(void *unused) {
+    (void)unused; sigset_t s; siginfo_t i; prctl(PR_SET_NAME, "vg-tep"); sigemptyset(&s); sigaddset(&s, lease_signal());
+    atomic_store(&lease_tid, (int)syscall(SYS_gettid));
+    for (;;) if (sigwaitinfo(&s, &i) > 0) lease_split(i.si_fd);
+    return NULL;
+}
+static bool lease_ready(void) { // luồng canh có tín hiệu riêng, chặn sẵn trước khi sinh ra
+    static pthread_once_t once = PTHREAD_ONCE_INIT; static int made; void go(void) {
+        sigset_t s, old; pthread_t p; pthread_attr_t a; sigemptyset(&s); sigaddset(&s, lease_signal()); pthread_sigmask(SIG_BLOCK, &s, &old);
+        pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 256 << 10); made = !pthread_create(&p, &a, lease_main, NULL); pthread_attr_destroy(&a); pthread_sigmask(SIG_SETMASK, &old, NULL);
+        for (int k = 0; made && k < 200 && !atomic_load(&lease_tid); k++) usleep(500);
+    }
+    pthread_once(&once, go); return atomic_load(&lease_tid) != 0;
+}
+static int lease_take(int file) { // đang giữ vm_mu. Trả fd đang giữ lease trên tệp này, -1 nếu máy không cho
+    struct stat st; struct f_owner_ex who = { F_OWNER_TID, atomic_load(&lease_tid) };
+    if (fstat(file, &st) || !S_ISREG(st.st_mode)) return -1;
+    for (u32 i = 0; i < lease_n; i++) if (leases[i].dev == st.st_dev && leases[i].ino == st.st_ino) return fcntl(leases[i].fd, F_GETLEASE) == F_RDLCK ? leases[i].fd : -1;
+    char path[64]; snprintf(path, sizeof path, "/proc/self/fd/%d", file); if (lease_n == 256) return -1;
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK); if (fd < 0) return -1;
+    if (fcntl(fd, F_SETOWN_EX, &who) || fcntl(fd, F_SETSIG, lease_signal()) || fcntl(fd, F_SETLEASE, F_RDLCK)) { close(fd); return -1; }
+    leases[lease_n].fd = fd; leases[lease_n].dev = st.st_dev; leases[lease_n++].ino = st.st_ino; return fd;
+}
+// Đặt được phần nào của [p, p + n) thì trả vị trí và cỡ phần ấy; phần đầu và đuôi lẻ trang người gọi tự đọc
+static u64 span_read(int file, u64 p, u64 n, u64 off, u64 *skip) {
+    u64 hp = host_page(), a = round_up(p, hp), e = (p + n) & ~(hp - 1), fo = off + (a - p); struct stat st;
+    if (a >= e || fo & (hp - 1) || fstat(file, &st) || (u64)st.st_size <= fo) return 0;
+    if (e - a > (u64)st.st_size - fo) e = a + (((u64)st.st_size - fo) & ~(hp - 1)); // trang cuối tệp bị lẻ: để phần chép lo
+    if (e <= a || e - a < 256 << 10 || !lease_ready()) return 0;
+    LOCK(vm_mu);
+    Region *r = region_at(a); bool ok = r && r->type == MEM_PRIVATE && e <= r->base + r->size && span_n < SPANS; int fd;
+    for (u64 i = ok ? (a - r->base) / PG : 0, z = ok ? (e - r->base) / PG : 0; i < z && ok; i++) ok = r->pg[i] == PAGE_READWRITE;
+    if (ok && span_n + 2 > span_cap) { Span *t = realloc(spans, (span_cap + 256) * sizeof *t); if (t) { spans = t; span_cap += 256; } else ok = false; }
+    if (ok) { span_forget(a, e); offer_forget(a, e); }
+    ok = ok && (fd = lease_take(file)) >= 0;
+    if (ok && mmap((void *)a, e - a, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, (off_t)fo) == MAP_FAILED) ok = false;
+    if (ok) { r->filed = true; spans[span_n++] = (Span){ a, e, fd }; } else lease_sweep();
+    UNLOCK(vm_mu);
+    if (!ok) return 0;
+    if (madvise((void *)a, e - a, 22)) madvise((void *)a, e - a, MADV_WILLNEED); // MADV_POPULATE_READ: đọc xong ngay như ReadFile, không tách bản
+    opt_count(OPT_MEM_FILE, e - a); *skip = a - p;
+    return e - a;
+}
+
+static void drop_pages(Region *r, u64 a, u64 e) { // bỏ nội dung, trang vẫn cam kết, đọc lại ra 0
+    u64 hp = host_page(); a = round_up(a, hp); e &= ~(hp - 1); if (a >= e) return;
+    if (r->filed && mmap((void *)a, e - a, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) != MAP_FAILED) { region_apply(r, (a - r->base) / PG, (e - a) / PG); span_forget(a, e); }
+    else madvise((void *)a, e - a, MADV_DONTNEED);
+}
+static u64 offer_trim(int level UNUSED, void *who UNUSED) { // hàm dọn rẻ nhất: chương trình đã nói không cần
+    u64 got = 0;
+    LOCK(vm_mu);
+    for (u32 i = 0; i < offer_n; i++) { Offer *o = &offers[i]; Region *r; if (o->lost || !(r = region_at(o->at))) continue; got += ram_used(o->at, o->end - o->at); drop_pages(r, o->at, o->end); o->lost = true; }
+    UNLOCK(vm_mu);
+    return got;
+}
+static u32 vm_discardable(u64 a, u64 n, Region **out) { // đang giữ vm_mu. Ba hàm Offer, Reclaim, Discard đòi địa chỉ và cỡ tròn trang, vùng đã cam kết và ghi được
+    if (!n || (a | n) & (PG - 1)) return E_PARAM;
+    Region *r = region_at(a); if (!r || a + n > r->base + r->size || a + n < a) return E_PARAM;
+    for (u64 i = (a - r->base) / PG, e = i + n / PG; i < e; i++) if (!(prot_host(r->pg[i]) & PROT_WRITE) || !r->pg[i]) return E_PARAM;
+    *out = r; return 0;
+}
+static u32 vm_offer(u64 a, u64 n, u32 prio) {
+    static bool known; Region *r; u32 err;
+    if (prio < 1 || prio > 4) return E_PARAM;
+    LOCK(vm_mu);
+    if (!(err = vm_discardable(a, n, &r)) && opt_on(OPT_MEM_BACK)) {
+        offer_forget(a, a + n);
+        if (offer_n + 2 > offer_cap) { Offer *o = realloc(offers, (offer_cap + 64) * sizeof *o); if (o) { offers = o; offer_cap += 64; } }
+        if (offer_n < offer_cap) offers[offer_n++] = (Offer){ a, a + n, false };
+    }
+    bool first = !err && !known; if (first) known = true;
+    UNLOCK(vm_mu);
+    if (first) { ram_trimmer("vùng chương trình đã nhường", 0, offer_trim, NULL); ram_start(); }
+    return err;
+}
+static u32 vm_reclaim(u64 a, u64 n) {
+    Region *r; bool lost = false;
+    LOCK(vm_mu);
+    u32 err = vm_discardable(a, n, &r);
+    if (!err) { for (u32 i = 0; i < offer_n; i++) lost |= offers[i].lost && offers[i].at < a + n && offers[i].end > a; offer_forget(a, a + n); }
+    UNLOCK(vm_mu);
+    return err ? err : lost ? E_BUSY : 0;
+}
+static u32 vm_discard(u64 a, u64 n) {
+    Region *r;
+    LOCK(vm_mu);
+    u32 err = vm_discardable(a, n, &r);
+    if (!err && opt_on(OPT_MEM_BACK)) { opt_count(OPT_MEM_BACK, n); drop_pages(r, a, a + n); }
+    UNLOCK(vm_mu);
+    return err;
+}
+// MEM_RESET: nội dung không cần nữa, nhưng ghi vào là lại có giá trị, không cần báo trước. MADV_FREE đúng nghĩa ấy: máy lấy trang lúc nào cần, ghi vào thì hủy.
+// MEM_RESET_UNDO: chỉ được báo thành công khi chắc chắn còn nguyên. Ghi lại từng trang để hủy lệnh bỏ, rồi trang nào toàn 0 thì không dám nói là còn.
+static u32 vm_reset(u64 at, u64 size, bool undo) {
+    u64 a = at & ~(PG - 1), e = round_up(at + size, PG); Region *r; u32 err = 0;
+    LOCK(vm_mu);
+    if (!(r = region_at(a)) || e > r->base + r->size || r->type != MEM_PRIVATE) err = E_BADADDR;
+    for (u64 i = err ? 0 : (a - r->base) / PG, n = err ? 0 : (e - r->base) / PG; i < n && !err; i++) if (!r->pg[i]) err = E_BADADDR;
+    if (!err && opt_on(OPT_MEM_BACK)) {
+        u64 hp = host_page(), x = round_up(a, hp), y = e & ~(hp - 1); static bool used;
+        if (!undo) {
+            if (x < y) { used = true; opt_count(OPT_MEM_BACK, y - x); if (r->filed || ram_pressure() || madvise((void *)x, y - x, MADV_FREE)) drop_pages(r, x, y); }
+        } else if (used) for (u64 p = x; p < y && !err; p += hp) {
+            if (!(prot_host(r->pg[(p - r->base) / PG]) & PROT_WRITE)) { err = E_PARAM; break; }
+            page_own(p); u64 any = 0; for (u64 *q = (u64 *)p; q < (u64 *)(p + hp); q += 8) any |= q[0] | q[1] | q[2] | q[3] | q[4] | q[5] | q[6] | q[7];
+            if (!any) err = E_PARAM;
+        }
+    }
+    UNLOCK(vm_mu);
+    return err;
+}
+
 static u32 vm_alloc(u64 *addr, u64 size, u32 type, u32 prot) { // trả về mã lỗi Windows
     u64 at = *addr;
     if (!size || !prot_valid(prot)) return E_PARAM;
-    if (type & 0x1080000) return 0; // MEM_RESET, MEM_RESET_UNDO: chỉ là gợi ý
+    if (type & 0x1080000) return vm_reset(at, size, type & 0x1000000);
     if (type & 0x20000000) return E_NOPRIV; // trang lớn cần đặc quyền
     if (!(type & (MEM_COMMIT | MEM_RESERVE))) return E_PARAM;
     u32 err = 0;
@@ -508,13 +689,14 @@ static u32 vm_alloc(u64 *addr, u64 size, u32 type, u32 prot) { // trả về mã
         void *p = len < size || (at && !base) ? NULL : map_at(base, len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         Region *r = p ? region_add((u64)p, len, prot, MEM_PRIVATE, type & MEM_COMMIT ? (u16)prot : 0) : NULL;
         if (!r) { if (p) munmap(p, len); err = at ? E_BADADDR : E_MEMORY; }
-        else { if (type & MEM_COMMIT) region_apply(r, 0, len / PG); *addr = (u64)p; }
+        else { if (type & MEM_COMMIT) { region_apply(r, 0, len / PG); ram_add(RAM_GAME, (i64)len); } *addr = (u64)p; }
     } else {
         u64 a = at & ~(PG - 1), e = round_up(at + size, PG); Region *r = region_at(a);
         if (!r || e > r->base + r->size) err = E_BADADDR;
         else {
-            for (u64 i = (a - r->base) / PG, n = (e - r->base) / PG; i < n; i++) r->pg[i] = (u16)prot;
+            u64 fresh = 0; for (u64 i = (a - r->base) / PG, n = (e - r->base) / PG; i < n; i++) { fresh += !r->pg[i]; r->pg[i] = (u16)prot; }
             if (!region_apply(r, (a - r->base) / PG, (e - a) / PG)) err = E_MEMORY;
+            if (fresh && r->type == MEM_PRIVATE) ram_add(RAM_GAME, (i64)(fresh * PG));
             *addr = a;
         }
     }
@@ -528,7 +710,11 @@ static void vm_forget(Region *r, u64 a, u64 e) {
         bool used = false;
         for (u64 p = h; p < h + hp && p < end; p += PG) used |= p >= r->base && r->pg[(p - r->base) / PG] != 0;
         run = h + hp;
-        if (!used) { while (run >= a && run + hp <= e) run += hp; madvise((void *)h, run - h, MADV_DONTNEED); continue; }
+        if (!used) {
+            while (run >= a && run + hp <= e) run += hp;
+            if (!r->filed || mmap((void *)h, run - h, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) == MAP_FAILED) madvise((void *)h, run - h, MADV_DONTNEED); // trang nối từ tệp mà chỉ bỏ thì đọc lại ra nội dung tệp, không ra 0
+            continue;
+        }
         u64 lo = h > a ? h : a, hi = run < e ? run : e;
         if (!mprotect((void *)h, hp, PROT_READ | PROT_WRITE)) memset((void *)lo, 0, hi - lo);
     }
@@ -542,10 +728,16 @@ static u32 vm_free(u64 *addr, u64 *size, u32 type) {
     if (!r || r->type != MEM_PRIVATE || ((type == MEM_RELEASE || !*size) && at - r->base >= PG)) { UNLOCK(vm_mu); return E_BADADDR; }
     u64 a = *size ? at & ~(PG - 1) : r->base, e = *size ? round_up(at + *size, PG) : r->base + r->size, base = r->base; bool exec = false;
     if (e > r->base + r->size) { UNLOCK(vm_mu); return E_BADADDR; }
+    offer_forget(a, e);
+    u64 gone = 0; for (u64 i = (a - base) / PG; i < (e - base) / PG; i++) gone += r->pg[i] && !(r->pg[i] & PG_HOST);
+    if (gone) ram_add(RAM_GAME, -(i64)(gone * PG));
     for (u64 i = (a - base) / PG; i < (e - base) / PG; i++) { exec |= (r->pg[i] & PAGE_EXEC) != 0; if (type == MEM_DECOMMIT) r->pg[i] = 0; }
     if (type == MEM_DECOMMIT) {
         vm_forget(r, a, e);
         region_apply(r, (a - base) / PG, (e - a) / PG);
+        if (r->filed) span_forget(a, e);
+    } else if (r->filed) { // bỏ trang trước rồi mới buông lease: buông trước thì người ghi tệp chạy ngay
+        mmap((void *)a, round_up(e - a, host_page()), PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0); span_forget(a, e); region_del(r);
     } else region_del(r);
     UNLOCK(vm_mu);
     if (exec) code_changed(a, e - a);
@@ -568,6 +760,7 @@ u32 vm_protect(u64 at, u64 size, u32 prot, u32 *old) {
             for (u64 i = i0; i < i1; i++) { exec |= (page_prot(r, r->base + i * PG) & PAGE_EXEC) != 0; }
             for (u64 i = i0; i < i1; i++) r->pg[i] = (u16)prot;
             if (!region_apply(r, i0, i1 - i0)) err = E_PARAM;
+            if ((prot & 0xff) == PAGE_NOACCESS && e - a >= 65536 && opt_on(OPT_MEM_BACK)) ram_cool(a, e - a); // khóa lại nhưng còn nội dung: máy thiếu thì lấy phần này trước
         }
     } else {
         Module *m = module_at(a); // module nạp bằng mmap riêng: không có trong bảng
@@ -637,7 +830,11 @@ F(VirtualQuery) { return do_query(c, 0); }
 F(VirtualQueryEx) { return do_query(c, 1); }
 F(VirtualLock) { return 1; }
 F(VirtualUnlock) { return 1; }
-F(PrefetchVirtualMemory) { return 1; }
+F(PrefetchVirtualMemory) { // WIN32_MEMORY_RANGE_ENTRY: địa chỉ, cỡ. Kéo về bằng luồng gọi, khỏi vấp từng trang về sau
+    u64 n = arg(c, 1), *v = P(u64, 2), hp = host_page(); if (!n || !v || U32(3)) return fail(c, E_PARAM);
+    for (u64 i = 0; i < n && opt_on(OPT_MEM_BACK); i++) { u64 a = v[2 * i] & ~(hp - 1), e = round_up(v[2 * i] + v[2 * i + 1], hp); if (e > a) madvise((void *)a, e - a, MADV_WILLNEED); }
+    return 1;
+}
 F(FlushInstructionCache) { if (arg(c, 1)) code_changed(arg(c, 1), arg(c, 2)); return 1; }
 F(GetLargePageMinimum) { return 0x200000; }
 F(GetWriteWatch) { set_err(c, E_PARAM); return BAD32; }
@@ -703,7 +900,7 @@ F(HeapReAlloc) {
 F(HeapFree) { return heap_free(heap_at(c, 0), P(void, 2)) ? 1 : fail(c, E_PARAM); }
 F(HeapSize) { Blk *b = blk_of(P(void, 2)); if (!b) return failv(c, E_PARAM, ~0ull); return b->size; }
 F(HeapValidate) { return !arg(c, 2) || blk_of(P(void, 2)); }
-F(HeapCompact) { return 0x100000; }
+F(HeapCompact) { if (opt_on(OPT_MEM_BACK)) heap_compact(); return 0x100000; }
 F(HeapLock) { return 1; }
 F(HeapUnlock) { return 1; }
 F(HeapWalk) { // PROCESS_HEAP_ENTRY: con trỏ, cỡ, phần đầu, chỉ số vùng, cờ (4: đang dùng)
@@ -1180,6 +1377,14 @@ static u64 file_rw(Cpu *c, u64 h, void *buf, u32 n, u32 *got, Ov *ov, bool wr) {
     i64 off = -1; u64 done = 0; u32 err = 0;
     if (ov && f->type == FT_DISK) { off = (i64)((u64)ov->off_hi << 32 | ov->off); if (off < 0) off = wr && off == -1 ? lseek(f->fd, 0, SEEK_END) : 0; }
     if (wr && f->fd == 1) fflush(stdout);
+    if (!wr && n >= 256 << 10 && f->type == FT_DISK && !f->dir && opt_on(OPT_MEM_FILE)) {
+        u64 at = off < 0 ? (u64)lseek(f->fd, 0, SEEK_CUR) : (u64)off, skip = 0, got_ = span_read(f->fd, (u64)buf, n, at, &skip);
+        if (got_) { // phần đầu lẻ trang
+            bool ok = true; while (done < skip && ok) { ssize_t r = fd_io(f->fd, (u8 *)buf + done, skip - done, (i64)(at + done), false); if (r > 0) done += (u64)r; else ok = false; }
+            if (ok) done = skip + got_;
+            if (off < 0) lseek(f->fd, (off_t)(at + done), SEEK_SET);
+        }
+    }
     while (done < n) {
         ssize_t r = fd_io(f->fd, (u8 *)buf + done, n - done, off < 0 ? -1 : off + (i64)done, wr);
         if (r < 0) { err = errno_to_win(errno); break; }
@@ -1575,7 +1780,9 @@ AW(ReplaceFile) {
     if (arg(c, 2)) { HOST(k, 2); u32 e = do_move(a, k, 1); if (e) return fail(c, e); }
     RET(do_move(b, a, 1));
 }
-AW(CreateHardLink) { HOST(a, 0); HOST(b, 1); if (!link(b, a)) return 1; return fail(c, errno == ENOENT ? path_err(b) : errno_to_win(errno)); }
+// Android cấm app tạo liên kết cứng, thẻ nhớ FAT thì không có thứ đó: báo như ổ FAT của Windows để chương trình tự chép. Thư mục không có quyền ghi thì vẫn là "bị từ chối".
+static bool link_barred(const char *to, const char *from) { char d[PMAX]; struct stat st; snprintf(d, sizeof d, "%s", to); char *s = strrchr(d, '/'); if (!s) return false; s[s == d] = 0; return !access(d, W_OK | X_OK) && !stat(from, &st) && S_ISREG(st.st_mode); }
+AW(CreateHardLink) { HOST(a, 0); HOST(b, 1); if (!link(b, a)) return 1; int e = errno; if ((e == EPERM || e == EACCES || e == EOPNOTSUPP) && link_barred(a, b)) return fail(c, E_FUNCTION); return fail(c, e == ENOENT ? path_err(b) : errno_to_win(e)); }
 AW(CreateSymbolicLink) { return fail(c, E_NOPRIV); }
 static bool stat_plain(const char *p, struct stat *st) { char f[PMAX], h[PMAX]; return p && *p && opt_on(OPT_IO_DIR) && !path_device(p) && path_plain(p, f, h, sizeof h) >= 0 && !stat(h, st); } // gõ đúng tên thì một lời gọi là đủ
 AW(GetFileAttributes) {
@@ -1814,7 +2021,7 @@ static u64 map_view(Cpu *c, u64 h, u32 access, u64 off, u64 size, u64 at) {
         if (access & 0x20 && m->prot >= 0x10) pp <<= 4;
         LOCK(vm_mu);
         p = map_at(at, size, prot_host(pp), cow ? MAP_PRIVATE : MAP_SHARED, m->fd, (i64)(m->base + off));
-        if (!p) err = at ? E_BADADDR : E_MEMORY; else region_add((u64)p, size, pp, MEM_MAPPED, (u16)pp);
+        if (!p) err = at ? E_BADADDR : E_MEMORY; else { region_add((u64)p, size, pp, MEM_MAPPED, (u16)pp); ram_add(RAM_FILE, (i64)size); }
         UNLOCK(vm_mu);
     }
     obj_put(&m->o);
@@ -1831,6 +2038,7 @@ static u64 unmap_view(Cpu *c, u64 at) {
     region_del(r);
     UNLOCK(vm_mu);
     if (exec) code_changed(base, size);
+    ram_add(RAM_FILE, -(i64)size);
     munmap((void *)base, round_up(size, host_page()));
     return 1;
 }
@@ -2249,16 +2457,20 @@ F(GetProcessTimes) {
 F(GetSystemTimes) {
     u64 idle = 0, k = 0, u = 0; unsigned long long a, n, s, i; FILE *f = fopen("/proc/stat", "r");
     if (f) { if (fscanf(f, "cpu %llu %llu %llu %llu", &a, &n, &s, &i) == 4) { u = (a + n) * 100000; k = (s + i) * 100000; idle = i * 100000; } fclose(f); }
+    if (!u && !k) { // app Android không được đọc: tính như cả máy chỉ có tiến trình này, tổng vẫn đúng bằng giờ đã trôi nhân số nhân, và không bao giờ lùi
+        struct timespec t; struct rusage r; clock_gettime(CLOCK_BOOTTIME, &t); getrusage(RUSAGE_SELF, &r);
+        u64 all = ((u64)t.tv_sec * 10000000 + (u64)t.tv_nsec / 100) * (u64)cpu_count(); u = (u64)r.ru_utime.tv_sec * 10000000 + (u64)r.ru_utime.tv_usec * 10; k = (u64)r.ru_stime.tv_sec * 10000000 + (u64)r.ru_stime.tv_usec * 10;
+        idle = all > u + k ? all - u - k : 0; k += idle;
+    }
     ft_put(P(FT, 0), idle); ft_put(P(FT, 1), k); ft_put(P(FT, 2), u); return 1;
 }
-static u64 mem_counters(Cpu *c, int i) {
-    u64 *o = P(u64, i), rss = 0; u32 cb = U32(i + 1); unsigned long long size = 0, res = 0; struct rusage r;
+static u64 mem_counters(Cpu *c, int i) { // PROCESS_MEMORY_COUNTERS(_EX): WorkingSet là phần trong RAM, Pagefile và Private là phần riêng kể cả đang ở swap
+    static _Atomic u64 peak; u64 *o = P(u64, i); u32 cb = U32(i + 1); struct rusage r; RamInfo m;
     if (cb < 72) return fail(c, E_SMALLBUF);
-    FILE *f = fopen("/proc/self/statm", "r"); if (f) { if (fscanf(f, "%llu %llu", &size, &res) != 2) res = 0; fclose(f); }
-    getrusage(RUSAGE_SELF, &r); rss = res * host_page();
+    ram_info(&m); getrusage(RUSAGE_SELF, &r); u64 own = m.anon + m.swap, p = atomic_load(&peak); while (own > p && !atomic_compare_exchange_weak(&peak, &p, own)) { }
     memset(o, 0, cb < 80 ? 72 : 80);
-    ((u32 *)o)[0] = cb < 80 ? 72 : 80; ((u32 *)o)[1] = (u32)r.ru_minflt;
-    o[1] = (u64)r.ru_maxrss * 1024; o[2] = rss; o[7] = rss; o[8] = o[1]; if (cb >= 80) o[9] = rss;
+    ((u32 *)o)[0] = cb < 80 ? 72 : 80; ((u32 *)o)[1] = (u32)(m.minflt + m.majflt);
+    o[1] = (u64)r.ru_maxrss * 1024 > m.rss ? (u64)r.ru_maxrss * 1024 : m.rss; o[2] = m.rss; o[7] = own; o[8] = own > p ? own : p; if (cb >= 80) o[9] = own;
     return 1;
 }
 F(GetProcessMemoryInfo) { return mem_counters(c, 1); }
@@ -2270,7 +2482,14 @@ F(GetPriorityClass) { return prio_class; }
 F(SetPriorityClass) { u32 p = U32(1); if (p == 0x100000 || p == 0x200000) return 1; prio_class = p; thread_priority_class(p); return 1; }
 F(SetProcessPriorityBoost) { return 1; }
 F(GetProcessPriorityBoost) { *P(u32, 1) = 0; return 1; }
-F(SetProcessWorkingSetSize) { return 1; }
+static void ws_empty(void) { // Windows đưa trang sang danh sách chờ: còn trong RAM, đụng lại là có ngay, nhưng bị lấy trước tiên. MADV_COLD làm đúng vậy
+    if (!opt_on(OPT_MEM_BACK)) return;
+    heap_compact();
+    LOCK(vm_mu);
+    for (int i = 0; i < region_n; i++) if (regions[i]->type == MEM_PRIVATE && regions[i]->size >= 65536) ram_cool(regions[i]->base, regions[i]->size);
+    UNLOCK(vm_mu);
+}
+F(SetProcessWorkingSetSize) { if (arg(c, 1) == ~0ull && arg(c, 2) == ~0ull) ws_empty(); return 1; }
 F(GetProcessWorkingSetSize) { *P(u64, 1) = 200 * 1024; *P(u64, 2) = 1380 * 1024; return 1; }
 F(ProcessIdToSessionId) { *P(u32, 1) = 1; return 1; }
 F(WTSGetActiveConsoleSessionId) { return 1; }
@@ -2288,23 +2507,18 @@ typedef struct { u16 arch, r; u32 page; u64 min, max, mask; u32 n, type, gran; u
 _Static_assert(sizeof(SysInfo) == 48, "SYSTEM_INFO");
 F(GetSystemInfo) { *P(SysInfo, 0) = (SysInfo){ 9, 0, 4096, 0x10000, 0x7FFFFFFEFFFF, cpu_mask(), (u32)cpu_count(), 8664, 65536, 6, 0x170a }; return 0; }
 #define f_GetNativeSystemInfo f_GetSystemInfo
-static void mem_info(u64 *total, u64 *avail, u64 *swap) {
-    char l[128]; unsigned long long v; FILE *f = fopen("/proc/meminfo", "r"); u64 sf = 0; *total = 4ull << 30; *avail = 2ull << 30; *swap = 0;
-    while (f && fgets(l, sizeof l, f)) {
-        if (sscanf(l, "MemTotal: %llu", &v) == 1) *total = v << 10;
-        else if (sscanf(l, "MemAvailable: %llu", &v) == 1) *avail = v << 10;
-        else if (sscanf(l, "SwapFree: %llu", &v) == 1) sf = v << 10;
-    }
-    if (f) fclose(f);
-    *swap = sf;
+static void sys_ram(RamInfo *m) { // hỏi dồn (có game gọi mỗi khung) thì trả số cũ dưới 100 ms
+    static RamInfo last; static u64 at; MUTEX(mu); struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); u64 now = (u64)t.tv_sec * 1000 + (u64)t.tv_nsec / 1000000 + 1;
+    LOCK(mu); if (!at || now - at > 100) { ram_info(&last); at = now; } *m = last; UNLOCK(mu);
 }
+static void mem_info(u64 *total, u64 *avail, u64 *swap, u64 *swap_total) { RamInfo m; sys_ram(&m); *total = m.total; *avail = m.avail; *swap = m.swap_free; *swap_total = m.swap_total; }
 F(GlobalMemoryStatusEx) {
-    u32 *o = P(u32, 0); u64 t, a, s, *q = (u64 *)o; if (o[0] != 64) return fail(c, E_PARAM);
-    mem_info(&t, &a, &s); o[1] = (u32)(100 - a * 100 / t);
-    q[1] = t; q[2] = a; q[3] = t + s; q[4] = a + s; q[5] = 0x7FFFFFFE0000; q[6] = 0x7FFF00000000; q[7] = 0; return 1;
+    u32 *o = P(u32, 0); u64 t, a, s, st, *q = (u64 *)o; if (o[0] != 64) return fail(c, E_PARAM);
+    mem_info(&t, &a, &s, &st); o[1] = (u32)(100 - a * 100 / t);
+    q[1] = t; q[2] = a; q[3] = t + st; q[4] = a + s; q[5] = 0x7FFFFFFE0000; q[6] = 0x7FFF00000000; q[7] = 0; return 1;
 }
-F(GlobalMemoryStatus) { u32 *o = P(u32, 0); u64 t, a, s, *q = (u64 *)o; mem_info(&t, &a, &s); o[0] = 56; o[1] = (u32)(100 - a * 100 / t); q[1] = t; q[2] = a; q[3] = t + s; q[4] = a + s; q[5] = 0x7FFFFFFE0000; q[6] = 0x7FFF00000000; return 0; }
-F(GetPhysicallyInstalledSystemMemory) { u64 t, a, s; mem_info(&t, &a, &s); *P(u64, 0) = round_up(t, 1ull << 30) >> 10; return 1; }
+F(GlobalMemoryStatus) { u32 *o = P(u32, 0); u64 t, a, s, st, *q = (u64 *)o; mem_info(&t, &a, &s, &st); o[0] = 56; o[1] = (u32)(100 - a * 100 / t); q[1] = t; q[2] = a; q[3] = t + st; q[4] = a + s; q[5] = 0x7FFFFFFE0000; q[6] = 0x7FFF00000000; return 0; }
+F(GetPhysicallyInstalledSystemMemory) { u64 t, a, s, st; mem_info(&t, &a, &s, &st); *P(u64, 0) = round_up(t, 1ull << 30) >> 10; return 1; }
 F(GetCurrentProcessorNumber) { int n = sched_getcpu(); return n < 0 ? 0 : (u32)n % (u32)cpu_count(); }
 F(GetCurrentProcessorNumberEx) { int n = sched_getcpu(); *P(u32, 0) = (n < 0 ? 0 : (u32)n % (u32)cpu_count()) << 16; return 0; }
 F(GetActiveProcessorCount) { return (u32)cpu_count(); }
@@ -3120,8 +3334,15 @@ AW(GetMappedFileName) { return module_text(c, 1, true, w); }
 F(GetModuleInformation) { Module *m = module_at(arg(c, 1)); if (!m) return fail(c, E_HANDLE); u64 *o = P(u64, 2); if (U32(3) < 24) return fail(c, E_SMALLBUF); o[0] = m->base; o[1] = (u32)m->size; o[2] = m->entry; return 1; }
 AW(GetProcessImageFileName) { u32 cap = U32(2), r = str_out(P(void, 1), cap, main_module ? main_module->path : "", w); return r < cap ? r : 0; }
 AW(QueryFullProcessImageName) { WinProc o; const char *path = proc_info(arg(c, 0), &o) ? o.path : main_module ? main_module->path : ""; u32 *n = P(u32, 3), cap = *n, r = str_out(P(void, 2), cap, path, w); if (r >= cap) return fail(c, E_SMALLBUF); *n = r; return 1; }
-F(EmptyWorkingSet) { return 1; }
-F(GetPerformanceInfo) { memset(P(void, 0), 0, U32(1)); return 1; }
+F(EmptyWorkingSet) { ws_empty(); return 1; }
+F(GetPerformanceInfo) { // tính bằng trang 4 KB
+    u64 *o = P(u64, 0); if (U32(1) < 104) return fail(c, E_BADLENGTH);
+    RamInfo m; struct sysinfo s; sys_ram(&m); sysinfo(&s); memset(o, 0, 104); *(u32 *)o = 104;
+    u64 used = m.total - m.avail + m.swap_total - m.swap_free, cache = (u64)s.bufferram * s.mem_unit + (m.avail > (u64)s.freeram * s.mem_unit ? m.avail - (u64)s.freeram * s.mem_unit : 0);
+    o[1] = used / PG; o[2] = (m.total + m.swap_total) / PG; o[3] = o[1]; o[4] = m.total / PG; o[5] = m.avail / PG; o[6] = cache / PG; o[10] = PG;
+    u32 *t = (u32 *)(o + 11), ids[1024]; LOCK(slot_mu); for (u32 i = 0; i < slot_cap; i++) t[0] += slots[i].o != NULL; UNLOCK(slot_mu); t[1] = 1; int n = thread_ids(ids, 1024); t[2] = n > 0 ? (u32)n : 1;
+    return 1;
+}
 
 // ======== ntdll ========
 
@@ -3243,9 +3464,9 @@ F(AreFileApisANSI) { return 1; }
 F(SetFileApisToANSI) { return 0; }
 F(SetFileApisToOEM) { return 0; }
 F(SetHandleCount) { return U32(0); }
-F(DiscardVirtualMemory) { return 0; }
-F(OfferVirtualMemory) { return 0; }
-F(ReclaimVirtualMemory) { return 0; }
+F(DiscardVirtualMemory) { return vm_discard(arg(c, 0), arg(c, 1)); }
+F(OfferVirtualMemory) { return vm_offer(arg(c, 0), arg(c, 1), U32(2)); }
+F(ReclaimVirtualMemory) { return vm_reclaim(arg(c, 0), arg(c, 1)); }
 F(FlushProcessWriteBuffers) { atomic_thread_fence(memory_order_seq_cst); if (syscall(SYS_membarrier, 1, 0)) atomic_thread_fence(memory_order_seq_cst); return 0; } // MEMBARRIER_CMD_GLOBAL: mọi luồng đều thấy các ghi trước đó
 AW(GetCompressedFileSize) { STR(p, 0); char h[PMAX]; struct stat st; if (!host_of(c, p, h)) return BAD32; if (stat(h, &st)) return failv(c, path_err(h), BAD32); if (P(u32, 1)) *P(u32, 1) = (u32)((u64)st.st_size >> 32); set_err(c, 0); return (u32)st.st_size; }
 F(ReOpenFile) { // mở lại cùng tệp với quyền khác

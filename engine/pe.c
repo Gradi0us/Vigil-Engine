@@ -5,6 +5,7 @@
 //   DLL tích hợp có một ảnh PE thật trong bộ nhớ: cửa vào từng hàm nằm trong .text, bảng xuất nằm trong .rdata.
 #define _GNU_SOURCE
 #include "nt_ext.h"
+#include "bo_nho.h"
 #include <ctype.h>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -511,7 +512,7 @@ static u8 *module_space(u64 want, u64 size) {
     size = (size + 0xffff) & ~0xffffull;
     if (want) {
         u8 *b = mmap((void *)want, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
-        if (b == (u8 *)want) return b;
+        if (b == (u8 *)want) { ram_add(RAM_IMAGE, (i64)size); return b; }
         if (b != MAP_FAILED) munmap(b, size); // nhân cũ không biết cờ NOREPLACE
         return NULL;
     }
@@ -520,6 +521,7 @@ static u8 *module_space(u64 want, u64 size) {
     u8 *b = (u8 *)(((u64)big + 0xffff) & ~0xffffull);
     if (b > big) munmap(big, (size_t)(b - big));
     if (big + 0x10000 > b) munmap(b + size, (size_t)(big + 0x10000 - b));
+    ram_add(RAM_IMAGE, (i64)size);
     return b;
 }
 static u8 *vg_module_space(u64 size) { return module_space(0, size); }
@@ -543,7 +545,7 @@ static bool relocate(Image *im, u64 delta) {
     return true;
 }
 static void image_free(Image *im) { // chỉ khi chưa ai thấy ảnh này
-    if (im->m.base) munmap((void *)im->m.base, (im->m.size + 0xffff) & ~0xffffull);
+    if (im->m.base) { u64 n = (im->m.size + 0xffff) & ~0xffffull; munmap((void *)im->m.base, n); ram_add(RAM_IMAGE, -(i64)n); }
     free(im->sec); free(im->pg); free(im);
 }
 
@@ -864,7 +866,7 @@ static void discard(Image *im) {
     Module **deps = im->deps; int n = im->dep_n;
     im->deps = NULL; im->dep_n = 0;
     code_changed(im->m.base, im->m.size);
-    munmap((void *)im->m.base, (im->m.size + 0xffff) & ~0xffffull);
+    munmap((void *)im->m.base, (im->m.size + 0xffff) & ~0xffffull); ram_add(RAM_IMAGE, -(i64)((im->m.size + 0xffff) & ~0xffffull));
     for (int k = 0; k < n; k++) release(IMG(deps[k]));
     free(deps);
 }

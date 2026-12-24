@@ -191,7 +191,7 @@ F(ContinueDebugEvent) { return fail(c, E_PARAM); }
 F(FatalExit) { process_exit(U32(0)); }
 AW(FatalAppExit) { STR(s, 1); fprintf(stderr, "vigil: chương trình dừng: %s\n", s ? s : ""); process_exit(0); }
 F(GetProcessWorkingSetSizeEx) { *P(u64, 1) = 200 * PG; *P(u64, 2) = 1u << 30; if (P(u32, 3)) *P(u32, 3) = 0; return 1; }
-F(QueryWorkingSetEx) { u64 *v = P(u64, 1); for (u32 i = 0; i < U32(2) / 16; i++) { Mbi m; bool ok = vm_query(v[2 * i], &m) && m.state == 0x1000; v[2 * i + 1] = ok ? 1 | (u64)(m.prot & 0x7ff) << 4 | (m.type != 0x20000 ? 1ull << 15 : 0) : 0; } return 1; }
+F(QueryWorkingSetEx) { u64 *v = P(u64, 1); for (u32 i = 0; i < U32(2) / 16; i++) { Mbi m; bool ok = vm_query(v[2 * i], &m) && m.state == 0x1000; v[2 * i + 1] = ok ? (ram_present(v[2 * i] & ~(PG - 1), PG) != 0) | (u64)(m.prot & 0x7ff) << 4 | (m.type != 0x20000 ? 1ull << 15 : 0) : 0; } return 1; }
 F(QueryWorkingSet) { if (U32(2) >= 8) *P(u64, 1) = 1ull << 20; return fail(c, 24); }
 F(GetWsChanges) { return fail(c, E_NOTSUPPORTED); }
 F(GetWsChangesEx) { return fail(c, E_NOTSUPPORTED); }
@@ -214,8 +214,20 @@ F(GetNumaAvailableMemoryNode) { struct sysinfo s; sysinfo(&s); if (U32(0) & 0xff
 F(GetNumaProximityNode) { if (U32(0)) return fail(c, E_PARAM); *P(u8, 1) = 0; return 1; }
 F(GetNumaProximityNodeEx) { if (U32(0)) return fail(c, E_PARAM); *P(u16, 1) = 0; return 1; }
 F(GetNumaNodeNumberFromHandle) { *P(u16, 1) = 0; return 1; }
-F(CreateMemoryResourceNotification) { return handle_new(event_new(true, U32(0) == 1)); } // 0: thiếu bộ nhớ, không bao giờ bật; 1: còn nhiều, luôn bật
-F(QueryMemoryResourceNotification) { Obj *o = handle_get(arg(c, 0), OBJ_EVENT); if (!o) return 0; obj_put(o); *P(u32, 1) = !(u32)WIN("WaitForSingleObject", arg(c, 0), 0); return 1; }
+// Hai sự kiện dùng chung cho mọi handle: 0 bật khi máy sắp thiếu (mức 2 trở lên), 1 bật khi còn nhiều (mức 0). Luồng nền của bo_nho.c giữ cho đúng.
+void event_reset(Obj *o); void event_set(Obj *o);
+static Obj *ram_event[2]; MUTEX(ram_event_mu);
+static void ram_event_put(int level) { for (int i = 0; i < 2; i++) if (ram_event[i]) { if (i ? level == 0 : level >= 2) event_set(ram_event[i]); else event_reset(ram_event[i]); } }
+F(CreateMemoryResourceNotification) {
+    u32 k = U32(0); if (k > 1) return fail(c, E_PARAM);
+    LOCK(ram_event_mu);
+    if (!ram_event[k]) { int l = ram_pressure(); ram_event[k] = event_new(true, k ? l == 0 : l >= 2); if (ram_event[k]) { ram_watch(ram_event_put); ram_start(); } }
+    Obj *o = ram_event[k]; if (o) obj_ref(o);
+    UNLOCK(ram_event_mu);
+    u64 h = o ? handle_new(o) : 0; if (o && !h) obj_put(o);
+    return h ? h : fail(c, E_MEMORY);
+}
+F(QueryMemoryResourceNotification) { Obj *o = handle_get(arg(c, 0), OBJ_EVENT); if (!o) return 0; int k = o == ram_event[0] ? 0 : o == ram_event[1] ? 1 : -1; obj_put(o); if (k < 0) return fail(c, E_HANDLE); int l = ram_pressure(); *P(u32, 1) = k ? l == 0 : l >= 2; return 1; }
 F(AllocateUserPhysicalPages) { return fail(c, 1314); }
 F(MapUserPhysicalPages) { return fail(c, E_PARAM); }
 F(FreeUserPhysicalPages) { return fail(c, E_PARAM); }
