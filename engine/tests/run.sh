@@ -41,6 +41,7 @@ P2=$!
 wait $P1; wait $P2
 grep -q " 0 sai" "$T/cpu_diff.txt" || fail=1
 grep -q " 0 sai" "$T/jit_diff.txt" || fail=1
+VG_TSO_STRICT=0 ${A%% "$OUT"*} "$T/jit_diff" > "$T/jit_long.txt" 2>&1 && ok "chế độ lỏng: $(tail -1 "$T/jit_long.txt")" || no "jit_diff chế độ lỏng"
 
 fi
 if coi exe; then

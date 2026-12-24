@@ -16,7 +16,7 @@ static bool set_alg(NKey *k, const char *a) {
     if (!strcmp(a, "RSA")) { k->kind = 1; k->bits = 2048; return true; } for (size_t i = 0; i < 6; i++) if (!strcmp(a, t[i].n)) { k->kind = 2; k->curve = t[i].cv; k->ecdh = t[i].dh; k->bits = t[i].cv == CV_P521 ? 521 : ec_bytes(t[i].cv) * 8; return true; } return false;
 }
 static void key_name(const NKey *k, char *o) { if (k->kind == 1) strcpy(o, "RSA"); else sprintf(o, "%s_P%u", k->ecdh ? "ECDH" : "ECDSA", k->bits); }
-static void key_drop(NKey *k) { free(k->rsa); explicit_bzero(k, sizeof *k); free(k); }
+static void key_drop(NKey *k) { free(k->rsa); wipe(k, sizeof *k); free(k); }
 static void key_path(const char *name, char *o, size_t cap) { u8 h[32]; char d[1100]; mh_once(MH_SHA256, name, strlen(name), h); snprintf(d, sizeof d, "%s/.khoa", vg_root); mkdir(d, 0700); int n = snprintf(o, cap, "%s/", d); for (int i = 0; i < 16; i++) n += snprintf(o + n, cap - (size_t)n, "%02x", h[i]); }
 // ---- khối khoá theo khuôn BCRYPT_RSAKEY_BLOB và BCRYPT_ECCKEY_BLOB ----
 static u32 key_blob(const NKey *k, bool priv, u8 *o) { // o NULL: chỉ đo
@@ -34,7 +34,7 @@ bad: key_drop(k); return NULL;
 }
 static u32 key_save(NKey *k) { // 1 byte bản, u32 cỡ tên, tên, khối khoá; cả gói niêm bằng khoá riêng của ổ
     char p[1200]; u32 nn = (u32)strlen(k->name), bn = key_blob(k, true, NULL), n = 8 + nn + bn; u8 *b = calloc(1, n + 28), key[32]; char kp[1100]; snprintf(kp, sizeof kp, "%s/.khoa", vg_root); mkdir(kp, 0700); strcat(kp, "/goc"); FILE *f = fopen(kp, "rb"); if (!f || fread(key, 1, 32, f) != 32) { if (f) fclose(f); m_random(key, 32); mode_t old = umask(077); f = fopen(kp, "wb"); umask(old); if (!f || fwrite(key, 1, 32, f) != 32) { if (f) fclose(f); free(b); return PERM; } } fclose(f);
-    m_random(b, 12); u8 *q = b + 28; *(u32 *)q = 1; *(u32 *)(q + 4) = nn; memcpy(q + 8, k->name, nn); key_blob(k, true, q + 8 + nn); Aead a; aead_key(&a, AEAD_AES256, key); aead_seal(&a, b, NULL, 0, q, n, q, b + 12); key_path(k->name, p, sizeof p); mode_t old = umask(077); f = fopen(p, "wb"); umask(old); u32 e = f && fwrite(b, 1, n + 28, f) == n + 28 ? 0 : PERM; if (f && fclose(f)) e = PERM; free(b); explicit_bzero(key, 32); if (!e) k->saved = true; return e;
+    m_random(b, 12); u8 *q = b + 28; *(u32 *)q = 1; *(u32 *)(q + 4) = nn; memcpy(q + 8, k->name, nn); key_blob(k, true, q + 8 + nn); Aead a; aead_key(&a, AEAD_AES256, key); aead_seal(&a, b, NULL, 0, q, n, q, b + 12); key_path(k->name, p, sizeof p); mode_t old = umask(077); f = fopen(p, "wb"); umask(old); u32 e = f && fwrite(b, 1, n + 28, f) == n + 28 ? 0 : PERM; if (f && fclose(f)) e = PERM; free(b); wipe(key, 32); if (!e) k->saved = true; return e;
 }
 static NKey *key_load(const char *name) {
     char p[1200], kp[1100]; u8 key[32], *b = malloc(8192); NKey *k = NULL; key_path(name, p, sizeof p); snprintf(kp, sizeof kp, "%s/.khoa/goc", vg_root); FILE *f = fopen(kp, "rb"), *g = fopen(p, "rb"); if (f && g && b && fread(key, 1, 32, f) == 32) { size_t n = fread(b, 1, 8192, g); Aead a; aead_key(&a, AEAD_AES256, key); if (n > 36 && aead_open(&a, b, NULL, 0, b + 28, n - 28, b + 28, b + 12)) { u32 nn = *(u32 *)(b + 32); if (nn < n - 36 && nn == strlen(name) && !memcmp(b + 36, name, nn)) k = key_parse(b + 36 + nn, (u32)(n - 36 - nn)); } } if (f) fclose(f); if (g) fclose(g); free(b); if (k) { snprintf(k->name, sizeof k->name, "%s", name); k->saved = true; } return k;
@@ -44,7 +44,7 @@ API(ncrypt, NCryptCreatePersistedKey) { // (nơi giữ, *khoá, thuật toán, t
     char a[64], n[200]; if (!prov_ok(arg(c, 0))) return BADH; text(arg(c, 2), a, sizeof a); text(arg(c, 3), n, sizeof n); NKey *k = calloc(1, sizeof *k); if (!k) return NOMEM_; if (!set_alg(k, a)) { free(k); return NOSUP; } if (*n && !(U32(5) & 0x80)) { NKey *o = key_load(n); if (o) { key_drop(o); free(k); return EXISTS; } } k->magic = MG_KEY; snprintf(k->name, sizeof k->name, "%s", n); *P(u64, 1) = (u64)k; return 0;
 }
 API(ncrypt, NCryptFinalizeKey) { NKey *k = key_of(arg(c, 0)); if (!k) return BADH; if (k->ready) return 0x80090009u; if (k->kind == 1) { if (!(k->rsa = calloc(1, sizeof *k->rsa)) || !rsa_generate(k->rsa, k->bits)) return NOSUP; } else if (!ec_keygen(k->curve, k->d, k->pub)) return NOSUP; k->ready = k->priv = true; return *k->name ? key_save(k) : 0; }
-API(ncrypt, NCryptFreeObject) { u64 h = arg(c, 0); NKey *k = key_of(h); if (k) { key_drop(k); return 0; } if (prov_ok(h)) { *(u32 *)h = 0; proc_free((void *)h); return 0; } if (h > 0xffff && *(u32 *)h == MG_SECRET) { explicit_bzero((void *)h, sizeof(NSecret)); free((void *)h); return 0; } return BADH; }
+API(ncrypt, NCryptFreeObject) { u64 h = arg(c, 0); NKey *k = key_of(h); if (k) { key_drop(k); return 0; } if (prov_ok(h)) { *(u32 *)h = 0; proc_free((void *)h); return 0; } if (h > 0xffff && *(u32 *)h == MG_SECRET) { wipe((void *)h, sizeof(NSecret)); free((void *)h); return 0; } return BADH; }
 API(ncrypt, NCryptIsKeyHandle) { return key_of(arg(c, 0)) != NULL; }
 API(ncrypt, NCryptDeleteKey) { NKey *k = key_of(arg(c, 0)); if (!k) return BADH; if (k->saved) { char p[1200]; key_path(k->name, p, sizeof p); unlink(p); } key_drop(k); return 0; }
 API(ncrypt, NCryptIsAlgSupported) { char a[64]; NKey k = { 0 }; if (!prov_ok(arg(c, 0))) return BADH; text(arg(c, 1), a, sizeof a); return set_alg(&k, a) ? 0 : NOSUP; }

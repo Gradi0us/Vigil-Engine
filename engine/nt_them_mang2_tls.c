@@ -84,7 +84,7 @@ Tls *tls_new(const char *host, int versions, u32 ignore, const char *const *alpn
     for (; alpn && *alpn && t->nalpn < 4; alpn++) snprintf(t->alpn[t->nalpn++], 16, "%s", *alpn);
     m_random(t->crand, 32); m_random(t->sid, 32); ec_keygen(CV_X25519, t->xk, t->xp); return t;
 }
-void tls_free(Tls *t) { if (!t) return; for (int i = 0; i < t->nchain; i++) x509_free(t->chain[i]); bytes_free(&t->in); bytes_free(&t->out); bytes_free(&t->plain); bytes_free(&t->hs); bytes_free(&t->tr); explicit_bzero(t, sizeof *t); free(t); }
+void tls_free(Tls *t) { if (!t) return; for (int i = 0; i < t->nchain; i++) x509_free(t->chain[i]); bytes_free(&t->in); bytes_free(&t->out); bytes_free(&t->plain); bytes_free(&t->hs); bytes_free(&t->tr); wipe(t, sizeof *t); free(t); }
 void tls_start(Tls *t) { hello(t); }
 
 // ---- thông điệp bắt tay ----
@@ -114,7 +114,7 @@ static bool got_hello(Tls *t, const u8 *p, size_t n) {
     if (group == 29) { zn = 32; if (shn != 32 || !ec_shared(CV_X25519, t->xk, share, z)) return fail(t, 47, "khoá X25519 hỏng"); } else { zn = ec_bytes(t->pcurve); if (shn != 2 * zn + 1 || share[0] != 4 || !ec_shared(t->pcurve, t->pk, share + 1, z)) return fail(t, 47, "điểm không nằm trên đường cong"); }
     mh_hmac(t->ha, zero, hs, zero, hs, NULL, 0, e); mh_once(t->ha, "", 0, h); label(t->ha, e, "derived", h, hs, salt, hs); mh_hmac(t->ha, salt, hs, z, zn, NULL, 0, t->hsec);
     tr_hash(t, d); label(t->ha, t->hsec, "c hs traffic", d, hs, t->ctraf, hs); label(t->ha, t->hsec, "s hs traffic", d, hs, t->straf, hs); label(t->ha, t->hsec, "derived", h, hs, ds, hs); mh_hmac(t->ha, ds, hs, zero, hs, NULL, 0, t->master);
-    explicit_bzero(z, sizeof z); if (LEFT(&t->hs)) return fail(t, 10, "thông điệp dính qua lúc đổi khoá"); put_record(t, 20, (u8[1]){ 1 }, 1); use_traffic(t, true, t->straf); use_traffic(t, false, t->ctraf); t->state = S_ENC_EXT; return true; // CCS giả cho thiết bị giữa đường
+    wipe(z, sizeof z); if (LEFT(&t->hs)) return fail(t, 10, "thông điệp dính qua lúc đổi khoá"); put_record(t, 20, (u8[1]){ 1 }, 1); use_traffic(t, true, t->straf); use_traffic(t, false, t->ctraf); t->state = S_ENC_EXT; return true; // CCS giả cho thiết bị giữa đường
 }
 static bool got_certs(Tls *t, const u8 *p, size_t n, bool v13) {
     size_t at = 0; if (v13) { if (n < 1 || n < 1u + p[0]) return fail(t, 50, "Certificate cụt"); at = 1 + p[0]; } if (at + 3 > n || at + 3 + get24(p + at) != n) return fail(t, 50, "Certificate cụt"); at += 3;
@@ -138,14 +138,14 @@ static bool got_ske(Tls *t, const u8 *p, size_t n) { // ServerKeyExchange của 
     u8 z[66], pm[1]; (void)pm; if (g == 29) { if (pn != 32 || !ec_shared(CV_X25519, t->xk, p + 4, z)) return fail(t, 47, "khoá X25519 hỏng"); memcpy(t->master, z, 32); t->group = 29; }
     else if (g == 23 || g == 24) { t->pcurve = g == 23 ? CV_P256 : CV_P384; u32 b = ec_bytes(t->pcurve); if (pn != 2 * b + 1 || p[4] != 4 || !ec_keygen(t->pcurve, t->pk, t->pp) || !ec_shared(t->pcurve, t->pk, p + 5, z)) return fail(t, 47, "điểm không nằm trên đường cong"); memcpy(t->master, z, b); t->group = g; }
     else return fail(t, 47, "nhóm khoá không được đưa ra");
-    explicit_bzero(z, sizeof z); t->state = S_DONE12; return true;
+    wipe(z, sizeof z); t->state = S_DONE12; return true;
 }
 static bool finish12(Tls *t) { // ServerHelloDone: gửi khoá, đổi mã, Finished
     if (t->want_cert) send_hs(t, 11, (u8[3]){ 0, 0, 0 }, 3);
     u8 m[98], h[64], kb[88]; u32 b = t->group == 29 ? 32 : ec_bytes(t->pcurve), n = 0; if (t->group == 29) { m[0] = 32; memcpy(m + 1, t->xp, 32); n = 33; } else { m[0] = (u8)(2 * b + 1); m[1] = 4; memcpy(m + 2, t->pp, 2 * b); n = 2 * b + 2; } send_hs(t, 16, m, n);
-    u8 pm[48]; memcpy(pm, t->master, b); tr_hash(t, h); if (t->ems) prf(t->ha, pm, b, "extended master secret", h, mh_size(t->ha), NULL, 0, t->master, 48); else prf(t->ha, pm, b, "master secret", t->crand, 32, t->srand, 32, t->master, 48); explicit_bzero(pm, sizeof pm);
+    u8 pm[48]; memcpy(pm, t->master, b); tr_hash(t, h); if (t->ems) prf(t->ha, pm, b, "extended master secret", h, mh_size(t->ha), NULL, 0, t->master, 48); else prf(t->ha, pm, b, "master secret", t->crand, 32, t->srand, 32, t->master, 48); wipe(pm, sizeof pm);
     u32 ivn = suites[t->suite].kind == AEAD_CHACHA ? 12 : 4, kn = (u32)t->keyn; prf(t->ha, t->master, 48, "key expansion", t->srand, 32, t->crand, 32, kb, 2 * kn + 2 * ivn);
-    put_record(t, 20, (u8[1]){ 1 }, 1); aead_key(&t->wk, suites[t->suite].kind, kb); aead_key(&t->rk, suites[t->suite].kind, kb + kn); memcpy(t->wiv, kb + 2 * kn, ivn); memcpy(t->riv, kb + 2 * kn + ivn, ivn); t->wseq = 0; t->wenc = true; explicit_bzero(kb, sizeof kb);
+    put_record(t, 20, (u8[1]){ 1 }, 1); aead_key(&t->wk, suites[t->suite].kind, kb); aead_key(&t->rk, suites[t->suite].kind, kb + kn); memcpy(t->wiv, kb + 2 * kn, ivn); memcpy(t->riv, kb + 2 * kn + ivn, ivn); t->wseq = 0; t->wenc = true; wipe(kb, sizeof kb);
     tr_hash(t, h); u8 v[12]; prf(t->ha, t->master, 48, "client finished", h, mh_size(t->ha), NULL, 0, v, 12); send_hs(t, 20, v, 12); t->state = S_CCS12; return true;
 }
 static bool message(Tls *t, u8 type, const u8 *p, size_t n) { // transcript đã kể cả thông điệp này, trừ khi nói khác

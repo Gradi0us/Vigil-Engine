@@ -6,16 +6,19 @@ Bản tổng. Chi tiết từng việc nằm ở sáu chương trong `docs/ke-ho
 
 ## 1. Đang ở đâu
 
-Bản 5.0 sau vòng viết thứ hai đã chạy EXE thật: C, C++, Go, Lua, nhiều luồng, ngoại lệ, DLL riêng, cửa sổ, demo 3D vẽ bằng CPU. Mới chạy trên ARM64 mô phỏng bằng qemu, **chưa chạy trên điện thoại**.
+Cập nhật 24/12/2026 sau vòng viết thứ sáu, khoảng 136.000 dòng C. Mới chạy trên ARM64 mô phỏng bằng qemu, **chưa chạy trên điện thoại, chưa chạy game thật**.
 
 | Phần | Hiện có |
 |---|---|
-| Lõi CPU | Mọi lệnh x86-64 tới SSE4.2, AVX, AVX2, FMA, AES, SHA, dịch sang ARM64, đối chiếu với CPU thật |
-| Nhân Windows | Bộ nhớ, tệp, luồng, đồng bộ, ngoại lệ, nạp DLL, thư viện C |
-| Cửa sổ | user32, gdi32, phông TrueType thật, hộp thoại, menu, các điều khiển thường gặp |
-| Tiếng, mạng, COM, tiến trình con | Đã có, mỗi phần một EXE tự kiểm |
-| Đồ hoạ 3D | Cầu vulkan-1 riêng; Direct3D 9, 11, 12 ra hình qua DXVK và VKD3D-Proton trên Vulkan chạy bằng CPU |
-| Hàm Windows | 7.194 trên 19.288 hàm của 60 DLL, trong đó 495 hàm mới trả hằng số |
+| Lõi CPU | Mọi lệnh x86-64 tới SSE4.2, AVX, AVX2, FMA, AES, SHA và mã 32 bit, dịch sang ARM64, đối chiếu với CPU thật; mã dịch lưu ra đĩa |
+| Nhân Windows | Bộ nhớ, tệp, luồng, đồng bộ, ngoại lệ, tiến trình, nạp DLL, thư viện C, thư viện C++ của Visual C++ |
+| Cửa sổ, vỏ, COM | user32, gdi32, GDI+, Direct2D, DirectWrite, điều khiển, hộp thoại, RichEdit, docfile |
+| Tiếng, phim, mạng | WASAPI, XAudio2, DirectSound, H.264, AAC, MP3, MediaEngine, DirectShow; winsock, winhttp, TLS 1.2 và 1.3 |
+| Đồ hoạ 3D | Direct3D 8 tới 12, DirectDraw, D3DX, OpenGL, DirectStorage **tự viết** trên Vulkan. DXVK và VKD3D-Proton không còn cần, chỉ dùng làm thước đo |
+| RAM | Sổ RAM, dọn trong khe trống của khung, texture giữ một bản, tệp đi thẳng vào bộ nhớ GPU |
+| Hàm Windows | Có tên 13.372 trên 19.288 hàm của 60 DLL, khoảng 2.300 trong đó chỉ trả một câu cố định |
+
+Vì lớp Direct3D đã tự viết, mốc M2 và M4 dưới đây đọc là "qua lớp của engine" thay cho DXVK và VKD3D-Proton. Việc kế tiếp nằm ở [KE-HOACH-CLAUDE-CODE.md](KE-HOACH-CLAUDE-CODE.md).
 
 ## 2. Tám mốc
 

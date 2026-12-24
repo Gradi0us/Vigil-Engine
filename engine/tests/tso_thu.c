@@ -14,7 +14,7 @@
 //   LOCK, XCHG    LDADDAL, SWPAL, CASAL: [A];amo;[L] là rào đầy đủ. CASAL so hụt không ghi nên thêm DMB ISH; máy không có LSE: LDAXR, STLXR rồi DMB ISH
 //   MFENCE        DMB ISH
 //   IRIW, WRC     Arm là multi-copy atomic: một lượt ghi hiện ra cho mọi luồng khác cùng lúc, nên chỉ cần đọc -> đọc như trên
-// Chỗ mặc định còn lỏng hơn x86, VG_TSO_STRICT=1 (hoặc cpu.rao=0) thì siết lại:
+// Chỗ VG_TSO_STRICT=0 còn lỏng hơn x86. Mặc định (chặt) thì không có hai chỗ này:
 //   - hai lượt đọc véc tơ 16 byte liền nhau: rào dồn tới lượt đọc ghi khác loại kế tiếp, nên hai lượt đó có thể đảo.
 //   - đọc qua RSP không rào: một luồng chờ cờ nằm trên ngăn xếp của chính nó mà luồng khác bật, rồi đọc dữ liệu ngay sau đó, thì hai lượt đọc có thể đảo.
 // qemu trên máy x86 không lộ được đọc-đọc, đọc-ghi, ghi-ghi bị đảo (chip bên dưới vốn giữ), chỉ thấy SB. Muốn thử thật thì chạy trên điện thoại.

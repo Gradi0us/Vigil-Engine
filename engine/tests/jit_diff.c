@@ -565,8 +565,8 @@ static int approx_ops(void) { // RCP, RSQRT: chỉ với số bình thường, v
     return bad;
 }
 static int count_word(const u32 *w, u32 mask, u32 x) { int n = 0; for (u32 k = 0; k + 2 < jit_hot_words; k++) n += (w[k] & mask) == x; return n; } // jit_hot_words tính cả hai lệnh dò dừng đứng trước w
-static int barriers(void) { // có giữ thứ tự khi bật TSO, không có khi tắt hoặc khi đi qua RSP
-    int bad = 0;
+static int barriers(void) { // có giữ thứ tự khi bật TSO, không có khi tắt; đi qua RSP thì chỉ VG_TSO_STRICT=0 mới được bỏ
+    int bad = 0; const char *lo = getenv("VG_TSO_STRICT"); bool chat = !lo || *lo != '0' || !opt_on(OPT_CPU_FENCE);
     for (int on = 0; on < 2; on++) for (int sp = 0; sp < 2; sp++) {
         tso = on; jit_flush();
         code_at = start_at = p = code;
@@ -574,7 +574,7 @@ static int barriers(void) { // có giữ thứ tự khi bật TSO, không có kh
         while (((u64)p + 6) & 7) b1(0x90);
         put_end();
         const u32 *w = jit_block((u64)code);
-        int l = count_word(w, ~0u, 0xd50339bf) + count_word(w, 0xffe00c00, 0xd9400000), s = count_word(w, ~0u, 0xd5033abf) + count_word(w, 0xffe00c00, 0xd9000000), want = on && (!sp || !opt_on(OPT_CPU_FENCE));
+        int l = count_word(w, ~0u, 0xd50339bf) + count_word(w, 0xffe00c00, 0xd9400000), s = count_word(w, ~0u, 0xd5033abf) + count_word(w, 0xffe00c00, 0xd9000000), want = on && (!sp || chat);
         if (s != want || l != want) { printf("  rào sai: tso %d, rsp %d: đọc có thứ tự %d, ghi có thứ tự %d\n", on, sp, l, s); bad++; } // jmp [rip] đoán được đích nên không cần rào
     }
     tso = false; jit_flush();

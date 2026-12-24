@@ -2,6 +2,8 @@
 #pragma once
 #pragma GCC diagnostic ignored "-Wmisleading-indentation" // nhiều câu ngắn trên một dòng là cố ý
 #include "nt_ext.h"
+// Xoá khoá khỏi bộ nhớ mà trình dịch không được bỏ qua (Android không có explicit_bzero)
+static inline void wipe(void *p, size_t n) { memset(p, 0, n); __asm__ volatile("" : : "r"(p) : "memory"); }
 
 // ---- băm, HMAC, mã đối xứng (nt_them_mang2_ma.c) ----
 enum { MH_NONE, MH_MD5, MH_SHA1, MH_SHA256, MH_SHA384, MH_SHA512 };

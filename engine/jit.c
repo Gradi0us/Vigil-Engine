@@ -137,7 +137,7 @@ static bool lse, crc, aes, pmull, sha2;
 // dự án trên điện thoại (bộ dịch cũ) cũng cho đọc bằng LDAPR cộng ghi bằng DMB ISHST là nhanh nhất.
 // LDAPR báo lỗi khi địa chỉ vắt qua mốc 16 byte (chip không có LSE2 thì khi lệch hàng): on_bus() vá riêng chỗ đó thành bản dùng rào.
 // Véc tơ 16 byte không có dạng LDAPR trước LRCPC3: đọc thường rồi để DMB ISHLD dồn tới trước lượt đọc ghi khác loại hay trước khi ra khỏi khối. Hai lượt đọc
-// véc tơ liền nhau vì thế có thể đảo; VG_TSO_STRICT=1 rào từng lượt và tính cả ngăn xếp (RSP), mà mặc định coi là riêng của luồng.
+// véc tơ liền nhau vì thế có thể đảo. Mặc định rào từng lượt và tính cả ngăn xếp (RSP); VG_TSO_STRICT=0 bỏ hai thứ đó, nhanh hơn chừng 10% nhưng chỉ để đo.
 enum { TSO_DMB, TSO_RCPC, TSO_STLR };
 static bool ret_guess = true, fuse = true, idiom = true;                // công tắc cpu.ve, cpu.gop, cpu.chep
 static bool tidy = true;                                                // VG_TIDY=0: tắt việc xếp lại lệnh, để tìm lỗi
@@ -3144,7 +3144,7 @@ bool jit_init(void) {
         low_off = got == 1 ? -256 : 0;
     }
     tso_mode = !rcpc || (mode && !strcmp(mode, "dmb")) ? TSO_DMB : mode && !strcmp(mode, "stlr") ? TSO_STLR : TSO_RCPC;
-    strict = getenv("VG_TSO_STRICT") != NULL || !opt_on(OPT_CPU_FENCE);
+    const char *loose = getenv("VG_TSO_STRICT"); strict = !loose || *loose != '0' || !opt_on(OPT_CPU_FENCE); // mặc định chặt cho tới khi phân tích được ngăn xếp nào thật sự riêng của luồng: chế độ lỏng để lọt hai kiểu đảo thứ tự
     ret_guess = opt_on(OPT_CPU_RET); fuse = opt_on(OPT_CPU_FUSE); idiom = opt_on(OPT_CPU_IDIOM);
     tidy = fuse && (!getenv("VG_TIDY") || atoi(getenv("VG_TIDY")));
     for (size_t k = 0; k < sizeof vops / sizeof *vops; k++) venc[vops[k].op] = vops[k].enc, vswap[vops[k].op] = vops[k].swap;

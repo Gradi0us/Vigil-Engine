@@ -4,7 +4,7 @@ Engine viết từ số không để chạy EXE Windows x64 trên máy ARM64, kh
 
 ![Demo 3D của một EXE Windows, chạy trên bản ARM64](docs/anh/khoi-arm64.png)
 
-**Tình trạng:** chạy đúng các EXE thử 32 và 64 bit viết bằng C, C++ (mingw và kiểu MSVC), Go và Lua trên ARM64 mô phỏng (qemu): cửa sổ, chữ, hộp thoại, tiếng, phim, mạng, tiến trình con, Vulkan, OpenGL, Direct3D 8 tới 12. Direct3D là lớp tự viết trên Vulkan, không cần DXVK hay VKD3D-Proton. Có 9.350 trên 19.288 hàm Windows (Wine: 12.829). **Chưa chạy trên điện thoại, chưa chạy game thật, chưa gắn vào app Vigil PC.**
+**Tình trạng:** chạy đúng các EXE thử 32 và 64 bit viết bằng C, C++ (mingw và kiểu MSVC), Go và Lua trên ARM64 mô phỏng (qemu): cửa sổ, chữ, hộp thoại, tiếng, phim, mạng có TLS, tiến trình con, Vulkan, OpenGL, Direct3D 8 tới 12, DirectStorage. Direct3D là lớp tự viết trên Vulkan, không cần DXVK hay VKD3D-Proton. Có tên 13.372 trên 19.288 hàm Windows (Wine 12.829), khoảng 2.300 trong đó chỉ trả một câu cố định. **Chưa chạy trên điện thoại, chưa chạy game thật, chưa gắn vào app Vigil PC.**
 
 **Muốn làm tiếp:** bắt đầu từ [docs/KE-HOACH-CLAUDE-CODE.md](docs/KE-HOACH-CLAUDE-CODE.md), việc còn dở ở [docs/CON-THIEU.md](docs/CON-THIEU.md), chạy trên điện thoại theo [docs/CHAY-TREN-DIEN-THOAI.md](docs/CHAY-TREN-DIEN-THOAI.md).
 

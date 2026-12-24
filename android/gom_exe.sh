@@ -25,15 +25,27 @@ gui|ma|120||cửa sổ và thông điệp
 chu|ma|120||phông chữ
 dialog|ma|120||hộp thoại
 snd|ma|120||âm thanh
+ram|ma|120||RAM: trả vùng đã bỏ, báo thiếu RAM
+nhan2|ma|180||hàm nhân Windows thêm sau
+cuaso2|ma|180||hàm cửa sổ và vỏ thêm sau
+mang2|ma|240||mạng bảo mật, chứng chỉ, mã hoá
+msvcp|ma|120||thư viện C++ của Visual C++
+mf|ma|180||phim
 msvc|ma|60||chương trình dựng kiểu Visual C++
 khoi|ma|180|40|hình khối vẽ bằng CPU
 vkinfo|ma|60||driver Vulkan của máy
 hlsl|ma|180||dịch shader HLSL
 dxgi|ma|120||lớp màn hình của Direct3D
+d8|ma|240||Direct3D 8 và DirectDraw
 d9|ma|240||Direct3D 9
+d3dx|ma|240||D3DX 9
+luoi|ma|120||lưới và khung xương D3DX
+d2d|ma|180||Direct2D, DirectWrite, ảnh
+gl|ma|180||OpenGL
 d10|ma|240||Direct3D 10
 d11|ma|240||Direct3D 11
-d12|ma|240||Direct3D 12
+d12|ma|300||Direct3D 12
+dstorage|ma|180|16|DirectStorage: tệp đi thẳng vào GPU
 vkcube|ma|120|60|khối quay bằng Vulkan
 d3d9cube|ma|120|60|khối quay bằng Direct3D 9
 d3d11cube|ma|120|60|khối quay bằng Direct3D 11
@@ -49,7 +61,7 @@ while IFS='|' read -r name kind sec args what; do
 done < "$A/.goc"
 for f in "$G"/*.exe; do # cpp cần DLL 26 MB, go nặng 3 MB: chỉ chạy qua adb.sh
     name=$(basename "$f" .exe)
-    case $name in cpp | go) continue ;; esac
+    case $name in cpp | go | do | w32_use | w32_crt | com_32 | snd_32) continue ;; esac # do là công cụ đo, w32_use cần DLL đi kèm, bản 32 bit của com và snd còn vài mục sai
     grep -q "^$name|" "$A/.goc" && continue
     cp "$f" "$A/"; echo "$name|ma|240||$name" >> "$A/danh-sach.txt"; n=$((n + 1))
 done

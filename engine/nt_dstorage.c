@@ -284,7 +284,9 @@ static bool batch_submit(Batch *b, bool cpu_signals) { // dữ liệu đã tới
         else { u64 list = g->rec[b->rec].list; for (Cmd *k = b->first; k; k = k->next) if (k->kind == C_REQUEST && !k->dead && !k->hr && !k->direct && k->bytes) record(g, list, k);
             if (bad(V0(list, 9))) { for (Cmd *k = b->first; k; k = k->next) if (!k->direct) cmd_err(k, E_FAIL_); copies = false; } else V(g->queue, 10, 1, (u64)&list); }
     }
-    LOCK(); for (Cmd *k = b->first; k; k = k->next) if (k->kind == C_REQUEST && !k->dead && k->hr) fail(q, k, k->hr); UNLOCK();
+    LOCK(); for (Cmd *k = b->first; k; k = k->next) if (k->kind == C_REQUEST && !k->dead && k->hr) fail(q, k, k->hr);
+    for (Cmd *k = b->first; k; k = k->next) if (k->kind == C_REQUEST) { file_unhold(k->file); k->file = NULL; } // đọc xong: thả tệp trước khi báo hàng rào, vì chương trình có thể ghi đè tệp ngay sau đó
+    UNLOCK();
     bool late = cpu_signals; for (Cmd *k = b->first; k; k = k->next) { if (k->kind == C_STATUS || k->kind == C_EVENT) late = true; if (k->kind == C_SIGNAL && !late && copies) { V(g->queue, 14, k->obj, k->value); k->dead = true; } } // sau một ô trạng thái thì hàng rào phải chờ ô đó được ghi
     b->copies = copies; b->state = B_GPU; b->value = 0; if (copies) { b->value = ++g->value; V(g->queue, 14, g->fence, b->value); V(g->fence, 9, b->value, wake); }
     if (b->live && !copies) { staging_give(g, b->base); b->live = false; }
