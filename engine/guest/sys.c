@@ -213,6 +213,7 @@ static void loader(void) {
 }
 
 // shlwapi, shell32, version, userenv, wtsapi32, powrprof, và phần thêm của kernel32
+#undef GET
 #define GET(dll, ret, name, args) ret (WINAPI *name) args = (void *)GetProcAddress(LoadLibraryA(dll), #name)
 static int fmt_a(char *o, int n, const char *f, ...) { va_list a; va_start(a, f); int r = wvnsprintfA(o, n, f, a); va_end(a); return r; }
 static void shell(void) {
@@ -279,7 +280,56 @@ static void native2(void) {
     NTF(RtlCreateTimerQueue, (HANDLE *)); NTF(RtlCreateTimer, (HANDLE, HANDLE *, void *, void *, DWORD, DWORD, ULONG)); NTF(RtlDeleteTimerQueueEx, (HANDLE, HANDLE)); HANDLE q, tm; T("RtlCreateTimer", !RtlCreateTimerQueue(&q) && !RtlCreateTimer(q, &tm, timer_hit, &timer_hits, 5, 5, 0) && (Sleep(200), timer_hits >= 3) && !RtlDeleteTimerQueueEx(q, INVALID_HANDLE_VALUE));
 }
 
+// Hàm thêm ở nt_them_nhan.c, và hai lớp nhớ sẵn (heap theo luồng, danh sách thư mục): đúng cả khi tệp đổi tên, thêm, xóa
+static DWORD WINAPI heap_other(void *a) { void **v = a; int bad_ = 0; for (int i = 0; i < 4000; i++) { if (HeapSize(v[4000], 0, v[i]) != (SIZE_T)(i % 700 + 1) || *(unsigned char *)v[i] != (unsigned char)i) bad_++; HeapFree(v[4000], 0, v[i]); } return bad_; }
+static int gen_cmp(void *t, void *a, void *b) { (void)t; int x = *(int *)a, y = *(int *)b; return x < y ? 0 : x > y ? 1 : 2; }
+static void *gen_alloc(void *t, ULONG n) { (void)t; return malloc(n); }
+static void gen_free(void *t, void *p) { (void)t; free(p); }
+static BOOL CALLBACK mod_seen(PCSTR name, DWORD64 base, ULONG size, void *ctx) { (void)name; if (base && size) ++*(int *)ctx; return TRUE; }
+#undef GET
+#define GET(dll, ret, name, args) typedef ret (WINAPI *name##_t) args; name##_t name##_p = (name##_t)(ULONG_PTR)GetProcAddress(LoadLibraryA(dll), #name); T("có " #name, name##_p)
+static void more(void) {
+    static void *v[4001]; HANDLE h = HeapCreate(0, 0, 0), t; DWORD r = 9; v[4000] = h; int good = 1;
+    for (int i = 0; i < 4000; i++) { v[i] = HeapAlloc(h, i & 1 ? HEAP_ZERO_MEMORY : 0, i % 700 + 1); good &= !((ULONG_PTR)v[i] & 15) && (!(i & 1) || !((char *)v[i])[i % 700]); *(unsigned char *)v[i] = (unsigned char)i; }
+    PROCESS_HEAP_ENTRY e = { 0 }; int n = 0; SIZE_T sum = 0; while (HeapWalk(h, &e)) if (e.wFlags & PROCESS_HEAP_ENTRY_BUSY) n++, sum += e.cbData; SIZE_T want = 0; for (int i = 0; i < 4000; i++) want += i % 700 + 1;
+    T("4000 khối thẳng hàng 16, đúng số 0", good); T("HeapWalk đủ khối, đủ cỡ", n == 4000 && sum == want); t = CreateThread(NULL, 0, heap_other, v, 0, NULL); WaitForSingleObject(t, INFINITE); GetExitCodeThread(t, &r); CloseHandle(t); T("luồng khác thả khối", r == 0);
+    memset(&e, 0, sizeof e); T("heap trống sau khi thả", !HeapWalk(h, &e) && GetLastError() == ERROR_NO_MORE_ITEMS); HeapDestroy(h);
+    char *m = malloc(40); T("malloc nằm trong heap của tiến trình", HeapSize(GetProcessHeap(), 0, m) == 40); m = realloc(m, 9000); m[8999] = 1; free(m); m = _strdup("abc"); free(m);
+
+    CreateDirectoryA("C:\\nhan", NULL); CreateDirectoryA("C:\\nhan\\Kho", NULL); HANDLE f;
+#define MAKE(p) (f = CreateFileA(p, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL), CloseHandle(f))
+#define HAS(p) (GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES)
+    MAKE("C:\\nhan\\Kho\\Mot.Txt"); T("tên sai hoa thường", HAS("c:\\NHAN\\KHO\\MOT.TXT") && !HAS("C:\\nhan\\kho\\hai.txt")); MAKE("C:\\nhan\\kho\\Hai.Txt"); T("thấy ngay tệp vừa thêm", HAS("C:\\NHAN\\kho\\HAI.txt"));
+    MoveFileA("C:\\nhan\\kho\\hai.txt", "C:\\nhan\\kho\\Ba.Txt"); T("thấy ngay việc đổi tên", !HAS("C:\\nhan\\KHO\\hai.txt") && HAS("C:\\nhan\\KHO\\BA.TXT")); DeleteFileA("C:\\nhan\\KHO\\ba.txt"); T("thấy ngay việc xóa", !HAS("C:\\nhan\\KHO\\Ba.txt") && !HAS("C:\\nhan\\Kho\\Ba.Txt"));
+    WIN32_FIND_DATAA d; f = FindFirstFileA("C:\\nhan\\kho\\MOT.TXT", &d); T("FindFirstFile đúng một tên, trả tên thật", f != INVALID_HANDLE_VALUE && !strcmp(d.cFileName, "Mot.Txt") && !FindNextFileA(f, &d)); FindClose(f);
+    system("cmd /c copy C:\\nhan\\kho\\mot.txt C:\\nhan\\kho\\Bon.Txt > nul"); T("thấy tệp do tiến trình khác tạo", HAS("C:\\nhan\\KHO\\BON.txt")); system("cmd /c del C:\\nhan\\kho\\bon.txt"); T("thấy tệp do tiến trình khác xóa", !HAS("C:\\nhan\\kho\\bon.TXT"));
+    f = CreateFileA("C:\\nhan\\kho\\MOT.txt", GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL); FAILS("chia sẻ vẫn bị chặn", CreateFileA("C:\\nhan\\Kho\\Mot.Txt", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL) != INVALID_HANDLE_VALUE, ERROR_SHARING_VIOLATION); CloseHandle(f);
+    DeleteFileA("C:\\nhan\\kho\\mot.txt"); RemoveDirectoryA("C:\\nhan\\kho"); T("dọn", RemoveDirectoryA("C:\\NHAN"));
+
+    typedef struct { ULONG s[4], n[2]; UCHAR b[64], digest[16]; } MD4C; MD4C md; GET("advapi32", void, MD4Init, (MD4C *)); GET("advapi32", void, MD4Update, (MD4C *, const void *, UINT)); GET("advapi32", void, MD4Final, (MD4C *));
+    MD4Init_p(&md); MD4Update_p(&md, "abc", 3); MD4Final_p(&md); T("MD4 của \"abc\"", !memcmp(md.digest, "\xa4\x48\x01\x7a\xaf\x21\xd8\x52\x5f\xc1\x0a\xe8\x7a\xa6\x72\x9d", 16));
+    ULONG sha[32]; UCHAR hash[20]; GET("ntdll", void, A_SHAInit, (void *)); GET("ntdll", void, A_SHAUpdate, (void *, const void *, UINT)); GET("ntdll", void, A_SHAFinal, (void *, void *)); A_SHAInit_p(sha); A_SHAUpdate_p(sha, "abc", 3); A_SHAFinal_p(sha, hash); T("SHA-1 của \"abc\"", !memcmp(hash, "\xa9\x99\x3e\x36\x47\x06\x81\x6a\xba\x3e\x25\x71\x78\x50\xc2\x6c\x9c\xd0\xd8\x9d", 20));
+    struct { ULONG n, max; void *p; } da = { 9, 9, hash }, ke = { 3, 3, "Key" }; memcpy(hash, "Plaintext", 9); GET("advapi32", NTSTATUS, SystemFunction032, (void *, void *)); SystemFunction032_p(&da, &ke); T("RC4", !memcmp(hash, "\xBB\xF3\x16\xE8\xD9\x40\xAF\x0A\xD3", 9));
+    GET("ntdll", DWORD64, RtlCrc64, (const void *, SIZE_T, DWORD64)); T("CRC-64", RtlCrc64_p("123456789", 9, 0) == 0xAE8B14860A799888ull);
+    char tab[80]; GET("ntdll", void, RtlInitializeGenericTable, (void *, void *, void *, void *, void *)); GET("ntdll", void *, RtlInsertElementGenericTable, (void *, void *, ULONG, BOOLEAN *)); GET("ntdll", void *, RtlEnumerateGenericTableWithoutSplaying, (void *, void **)); GET("ntdll", BOOLEAN, RtlDeleteElementGenericTable, (void *, void *)); GET("ntdll", ULONG, RtlNumberGenericTableElements, (void *)); GET("ntdll", void *, RtlLookupElementGenericTable, (void *, void *));
+    RtlInitializeGenericTable_p(tab, gen_cmp, gen_alloc, gen_free, NULL); for (int i = 0; i < 500; i++) { int k = i * 37 % 500; BOOLEAN fresh; RtlInsertElementGenericTable_p(tab, &k, 4, &fresh); } for (int k = 0; k < 500; k += 2) RtlDeleteElementGenericTable_p(tab, &k); void *at = NULL; int last = -1, order = 1, count = 0; for (int *p; (p = RtlEnumerateGenericTableWithoutSplaying_p(tab, &at)); count++) { order &= *p > last && (*p & 1); last = *p; }
+    int k3 = 77, k4 = 78; T("bảng chung: thêm 500, xóa 250, duyệt theo thứ tự", order && count == 250 && RtlNumberGenericTableElements_p(tab) == 250 && RtlLookupElementGenericTable_p(tab, &k3) && !RtlLookupElementGenericTable_p(tab, &k4));
+    struct { ULONG64 n, *b; } bm; ULONG64 bits[3] = { 0 }; GET("ntdll", void, RtlInitializeBitMapEx, (void *, ULONG64 *, ULONG64)); GET("ntdll", ULONG64, RtlFindClearBitsAndSetEx, (void *, ULONG64, ULONG64)); GET("ntdll", ULONG64, RtlNumberOfSetBitsEx, (void *)); RtlInitializeBitMapEx_p(&bm, bits, 150); T("bản đồ bit 64", RtlFindClearBitsAndSetEx_p(&bm, 70, 0) == 0 && RtlFindClearBitsAndSetEx_p(&bm, 70, 0) == 70 && RtlFindClearBitsAndSetEx_p(&bm, 70, 0) == ~0ull && RtlNumberOfSetBitsEx_p(&bm) == 140);
+    typedef struct { USHORT len, max; WCHAR *p; } US_; US_ ex = { 10, 12, L"*.TXT" }, nm = { 14, 16, L"abc.txt" }; GET("ntdll", BOOLEAN, RtlIsNameInExpression, (US_ *, US_ *, BOOLEAN, void *)); T("RtlIsNameInExpression", RtlIsNameInExpression_p(&ex, &nm, TRUE, NULL) && !RtlIsNameInExpression_p(&ex, &nm, FALSE, NULL));
+    SYSTEMTIME st = { 2026, 12, 4, 24, 9, 5, 7, 0 }, s2; char tm[64]; GET("wininet", BOOL, InternetTimeFromSystemTimeA, (const SYSTEMTIME *, DWORD, char *, DWORD)); GET("wininet", BOOL, InternetTimeToSystemTimeA, (const char *, SYSTEMTIME *, DWORD)); T("giờ của HTTP", InternetTimeFromSystemTimeA_p(&st, 0, tm, 64) && !strcmp(tm, "Thu, 24 Dec 2026 09:05:07 GMT") && InternetTimeToSystemTimeA_p(tm, &s2, 0) && !memcmp(&st, &s2, 14));
+    BYTE len = 0; ULONG mask = 0; GET("iphlpapi", DWORD, ConvertIpv4MaskToLength, (ULONG, BYTE *)); GET("iphlpapi", DWORD, ConvertLengthToIpv4Mask, (ULONG, ULONG *)); T("mặt nạ mạng", !ConvertLengthToIpv4Mask_p(20, &mask) && mask == 0x00f0ffff && !ConvertIpv4MaskToLength_p(mask, &len) && len == 20 && ConvertIpv4MaskToLength_p(0x00ff00ff, &len) == 87);
+    GET("kernel32", HANDLE, CreateFileTransactedA, (LPCSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE, HANDLE, USHORT *, void *)); f = CreateFileTransactedA_p("C:\\gd.txt", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL, NULL, NULL, NULL); T("CreateFileTransactedA", f != INVALID_HANDLE_VALUE); CloseHandle(f);
+    GET("ucrtbase", void *, _o_malloc, (size_t)); GET("ntdll", size_t, strlen, (const char *)); GET("setupapi", DWORD, CM_Locate_DevNodeA, (DWORD *, char *, ULONG)); T("tên khác của cùng một hàm", strlen_p("bốn") == strlen("bốn"));
+    // hai sự kiện cùng tên qua ntdll và kernel32 là một
+    struct { ULONG n; HANDLE root; US_ *name; ULONG attr; void *a, *b; } oa = { 48, 0, 0, 0x40, 0, 0 }; US_ en = { 26, 28, L"nhan-su-kien1" }; oa.name = &en; HANDLE e1 = 0, e2; GET("ntdll", NTSTATUS, NtCreateEvent, (HANDLE *, ACCESS_MASK, void *, int, BOOLEAN)); GET("ntdll", NTSTATUS, NtSetEvent, (HANDLE, LONG *));
+    T("NtCreateEvent có tên", NtCreateEvent_p(&e1, EVENT_ALL_ACCESS, &oa, 1, 0) >= 0 && (e2 = OpenEventW(EVENT_ALL_ACCESS, FALSE, L"nhan-su-kien1")) && !NtSetEvent_p(e1, NULL) && WaitForSingleObject(e2, 0) == WAIT_OBJECT_0 && WaitForSingleObject(e1, 0) == WAIT_TIMEOUT); T("tạo lần hai: đã có sẵn", NtCreateEvent_p(&e2, EVENT_ALL_ACCESS, &oa, 1, 0) == 0x40000000);
+    // trình bắt lỗi: tệp dump
+    GET("dbghelp", BOOL, MiniDumpWriteDump, (HANDLE, DWORD, HANDLE, int, void *, void *, void *)); f = CreateFileA("C:\\loi.dmp", GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL); T("MiniDumpWriteDump", MiniDumpWriteDump_p(GetCurrentProcess(), GetCurrentProcessId(), f, 0, NULL, NULL, NULL));
+    DWORD hd[8] = { 0 }, got; SetFilePointer(f, 0, NULL, FILE_BEGIN); ReadFile(f, hd, 32, &got, NULL); T("tệp dump có chữ ký và luồng dữ liệu", hd[0] == 0x504d444d && hd[2] >= 4 && GetFileSize(f, NULL) > 2000); CloseHandle(f);
+    int seen = 0; GET("dbghelp", BOOL, EnumerateLoadedModulesEx, (HANDLE, void *, void *)); T("EnumerateLoadedModules", EnumerateLoadedModulesEx_p(GetCurrentProcess(), mod_seen, &seen) && seen > 3);
+}
+
 int main(void) {
-    memory(); clocks(); environment(); text(); registry(); registry2(); others(); shell(); native(); native2(); loader();
+    memory(); clocks(); environment(); text(); registry(); registry2(); others(); shell(); native(); native2(); loader(); more();
     printf("sys: %d phép thử, %d sai\n", total, bad); return bad;
 }

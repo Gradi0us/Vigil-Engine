@@ -6,6 +6,9 @@
 #include <oleauto.h>
 #include <shlobj.h>
 #include <shlwapi.h>
+#include <shobjidl.h>
+#include <usp10.h>
+#include <wbemcli.h>
 #include <rpc.h>
 #include <stdio.h>
 #include <math.h>
@@ -178,7 +181,23 @@ static void t_misc(void) {
     check("CoCreateFreeThreadedMarshaler", CoCreateFreeThreadedMarshaler((IUnknown *)&own, &ftm) == S_OK && IUnknown_QueryInterface(ftm, &mar, (void **)&im) == S_OK && own.ref == 2 && IUnknown_Release(im) == 1 && IUnknown_Release(ftm) == 0);
 }
 
+static void t_shell(void) { // thanh tác vụ, hộp chọn tệp, WMI, usp10, kéo thả
+    static const GUID bar = { 0x56fdf344, 0xfd6d, 0x11d0, { 0x95, 0x8a, 0, 0x60, 0x97, 0xc9, 0xa0, 0x90 } }, bar3 = { 0xea1afb91, 0x9e28, 0x4b86, { 0x90, 0xe9, 0x9e, 0x9f, 0x8a, 0x5e, 0xef, 0xaf } }, open = { 0xdc1c5a9c, 0xe88a, 0x4dde, { 0xa5, 0xa1, 0x60, 0xf8, 0x2a, 0x20, 0xae, 0xf7 } }, iopen = { 0xd57c7288, 0xd4ad, 0x4768, { 0xbe, 0x02, 0x9d, 0x96, 0x95, 0x32, 0xd9, 0x60 } };
+    static const GUID loc = { 0x4590f811, 0x1d3a, 0x11d0, { 0x89, 0x1f, 0, 0xaa, 0, 0x4b, 0x2e, 0x24 } }, iloc = { 0xdc12a687, 0x737f, 0x11cf, { 0x88, 0x4d, 0, 0xaa, 0, 0x4b, 0x2e, 0x24 } };
+    ITaskbarList3 *tb = NULL; check("ITaskbarList3", CoCreateInstance(&bar, NULL, CLSCTX_ALL, &bar3, (void **)&tb) == S_OK && ITaskbarList3_HrInit(tb) == S_OK && ITaskbarList3_SetProgressValue(tb, NULL, 1, 2) == S_OK && !ITaskbarList3_Release(tb));
+    IFileOpenDialog *d = NULL; DWORD opt = 0; IShellItem *it = NULL; check("IFileOpenDialog", CoCreateInstance(&open, NULL, CLSCTX_ALL, &iopen, (void **)&d) == S_OK && IFileOpenDialog_GetOptions(d, &opt) == S_OK && opt && IFileOpenDialog_SetTitle(d, L"Mở") == S_OK && IFileOpenDialog_GetResult(d, &it) != S_OK && IFileOpenDialog_GetFolder(d, &it) == S_OK);
+    LPWSTR w = NULL; check("IShellItem", it && IShellItem_GetDisplayName(it, SIGDN_FILESYSPATH, &w) == S_OK && w && !lstrcmpW(w, L"C:\\")); CoTaskMemFree(w); if (it) IShellItem_Release(it); if (d) check("thả hộp chọn tệp", !IFileOpenDialog_Release(d));
+    IWbemLocator *l = NULL; IWbemServices *s = NULL; IEnumWbemClassObject *e = NULL; IWbemClassObject *o = NULL; ULONG got = 0; VARIANT v; BSTR ns = SysAllocString(L"ROOT\\CIMV2"), ql = SysAllocString(L"WQL"), q = SysAllocString(L"SELECT * FROM Win32_VideoController");
+    check("WMI nối", CoCreateInstance(&loc, NULL, CLSCTX_ALL, &iloc, (void **)&l) == S_OK && IWbemLocator_ConnectServer(l, ns, NULL, NULL, NULL, 0, NULL, NULL, &s) == S_OK);
+    check("WMI hỏi card hình", s && IWbemServices_ExecQuery(s, ql, q, WBEM_FLAG_FORWARD_ONLY, NULL, &e) == S_OK && IEnumWbemClassObject_Next(e, 1000, 1, &o, &got) == S_OK && got == 1); VariantInit(&v);
+    check("WMI đọc tên", o && IWbemClassObject_Get(o, L"Name", 0, &v, NULL, NULL) == S_OK && v.vt == VT_BSTR && SysStringLen(v.bstrVal) > 3); VariantClear(&v); check("WMI đọc số", o && IWbemClassObject_Get(o, L"AdapterRAM", 0, &v, NULL, NULL) == S_OK && v.vt == VT_I4 && v.lVal); if (o) IWbemClassObject_Release(o);
+    check("WMI hết dòng", e && IEnumWbemClassObject_Next(e, 0, 1, &o, &got) == WBEM_S_FALSE && !got); if (e) IEnumWbemClassObject_Release(e); if (s) IWbemServices_Release(s); if (l) IWbemLocator_Release(l); SysFreeString(ns); SysFreeString(ql); SysFreeString(q);
+    HMODULE u = LoadLibraryA("usp10.dll"); HRESULT (WINAPI *item)(const WCHAR *, int, int, const SCRIPT_CONTROL *, const SCRIPT_STATE *, SCRIPT_ITEM *, int *) = (void *)GetProcAddress(u, "ScriptItemize"); SCRIPT_ITEM si[8]; int n = 0; check("ScriptItemize", item && item(L"Việt 123", 8, 8, NULL, NULL, si, &n) == S_OK && n == 2 && si[1].iCharPos == 5 && si[2].iCharPos == 8);
+    static const WCHAR files[] = L"C:\\a.txt\0C:\\b c.txt\0"; HGLOBAL h = GlobalAlloc(GPTR, sizeof(DROPFILES) + sizeof files); DROPFILES *df = GlobalLock(h); df->pFiles = sizeof *df; df->fWide = TRUE; df->pt.x = 7; memcpy(df + 1, files, sizeof files); GlobalUnlock(h);
+    char a[32]; POINT p; check("DragQueryFile", DragQueryFileW((HDROP)h, 0xffffffff, NULL, 0) == 2 && DragQueryFileW((HDROP)h, 1, NULL, 0) == 10 && DragQueryFileA((HDROP)h, 1, a, 32) == 10 && !strcmp(a, "C:\\b c.txt") && DragQueryPoint((HDROP)h, &p) && p.x == 7); DragFinish((HDROP)h);
+}
+
 int main(void) {
-    SetConsoleOutputCP(CP_UTF8); t_factory(); t_guid(); t_stream(); t_variant(); t_number(); t_array(); t_link(); t_winrt(); t_misc(); CoUninitialize();
+    SetConsoleOutputCP(CP_UTF8); t_factory(); t_guid(); t_stream(); t_variant(); t_number(); t_array(); t_link(); t_winrt(); t_misc(); t_shell(); CoUninitialize();
     printf("com: %d phép thử, %d sai\n", ran, bad); return bad != 0;
 }

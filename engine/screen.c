@@ -240,6 +240,62 @@ static void script_add(u64 frame, ScreenEvent e) {
     for (; i > 0 && script[i - 1].frame > frame; i--) script[i] = script[i - 1];
     script[i] = (Script){ frame, e };
 }
+// ---- tay cầm giả, để thử tự động: "khung pad số nút down|up|press", "khung pad số cắm|lx|ly|rx|ry|lt|rt giá-trị" ----
+typedef struct { u64 frame; u8 pad, what; i32 v; } PadStep; // what: 0..15 bit nút, 16 trái, 17 phải (cò), 18..21 cần, 22 cắm hoặc rút
+static PadStep *pad_step; static int pad_steps, pad_at;
+static struct { bool on; u32 packet; u16 buttons; u8 trig[2]; i16 axis[4]; u16 motor[2]; } sim[4];
+static pthread_mutex_t pad_lock = PTHREAD_MUTEX_INITIALIZER;
+bool vigil_pad_read(int index, u32 *packet, void *xinput_gamepad) __attribute__((weak)); // Android và backend khác đưa tay cầm thật vào
+void vigil_pad_rumble(int index, u16 low, u16 high) __attribute__((weak));
+
+static void pad_add(u64 at, int pad, int what, int v) {
+    PadStep *p = realloc(pad_step, (size_t)(pad_steps + 1) * sizeof(*p));
+    if (!p) return;
+    pad_step = p;
+    int i = pad_steps++;
+    for (; i > 0 && p[i - 1].frame > at; i--) p[i] = p[i - 1];
+    p[i] = (PadStep){ at, (u8)pad, (u8)what, v };
+}
+static void pad_line(u64 at, const char *rest) {
+    static const char *const name[23] = { "up", "down", "left", "right", "start", "back", "ls", "rs", "lb", "rb", "guide", "?", "a", "b", "x", "y", "lt", "rt", "lx", "ly", "rx", "ry", "plug" };
+    int pad; char what[16], v[16] = "";
+    if (sscanf(rest, "%d %15s %15s", &pad, what, v) < 2 || pad < 0 || pad > 3) return;
+    for (int i = 0; i < 23; i++) {
+        if (strcmp(what, name[i])) continue;
+        if (i >= 16) { pad_add(at, pad, i, atoi(v)); return; }
+        pad_add(at, pad, i, strcmp(v, "up") != 0);
+        if (!strcmp(v, "press")) pad_add(at + 1, pad, i, 0);
+        return;
+    }
+}
+bool screen_pad_read(int i, u32 *packet, void *out) { // như vigil_pad_read; kịch bản, nếu có, thắng tay cầm thật
+    if (i < 0 || i > 3) return false;
+    screen_init();
+    if (!pad_steps) return vigil_pad_read && vigil_pad_read(i, packet, out);
+    gui_lock(); screen_idle(); const double now = (double)screen_frames() + script_skew; gui_unlock();
+    pthread_mutex_lock(&pad_lock);
+    for (; pad_at < pad_steps && (double)pad_step[pad_at].frame <= now; pad_at++) {
+        const PadStep *s = &pad_step[pad_at]; const int p = s->pad;
+        if (s->what < 16) sim[p].buttons = (u16)((sim[p].buttons & ~(1 << s->what)) | s->v << s->what);
+        else if (s->what < 18) sim[p].trig[s->what - 16] = (u8)MIN(MAX(s->v, 0), 255);
+        else if (s->what < 22) sim[p].axis[s->what - 18] = (i16)MIN(MAX(s->v, -32768), 32767);
+        sim[p].on = s->what < 22 || s->v; sim[p].packet++;
+    }
+    const bool on = sim[i].on;
+    if (on) { u8 *o = out; *packet = sim[i].packet; memcpy(o, &sim[i].buttons, 2); memcpy(o + 2, sim[i].trig, 2); memcpy(o + 4, sim[i].axis, 8); }
+    pthread_mutex_unlock(&pad_lock);
+    return on;
+}
+void screen_pad_rumble(int i, u16 low, u16 high) {
+    if (i < 0 || i > 3) return;
+    if (!pad_steps) { if (vigil_pad_rumble) vigil_pad_rumble(i, low, high); return; }
+    pthread_mutex_lock(&pad_lock);
+    const bool same = sim[i].motor[0] == low && sim[i].motor[1] == high;
+    sim[i].motor[0] = low; sim[i].motor[1] = high;
+    pthread_mutex_unlock(&pad_lock);
+    if (!same) log_api("tay cầm %d rung %u %u", i, low, high);
+}
+
 static void script_load(void) {
     const char *path = getenv("VIGIL_INPUT");
     FILE *f = path && *path ? fopen(path, "r") : NULL;
@@ -280,7 +336,8 @@ static void script_load(void) {
             u16 u[512];
             size_t n = a2w(rest, (i64)strcspn(rest, "\r\n"), u, 512);
             for (size_t i = 0; i < n && i < 511; i++) e.type = SE_TEXT, e.ch = u[i], script_add(at, e);
-        } else if (!strcmp(kind, "close")) {
+        } else if (!strcmp(kind, "pad")) pad_line(at, rest);
+        else if (!strcmp(kind, "close")) {
             e.type = SE_CLOSE;
             script_add(at, e);
         }

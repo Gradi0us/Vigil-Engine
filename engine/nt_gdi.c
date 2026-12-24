@@ -1203,7 +1203,12 @@ GDI(gdi32_GetDIBits) {
     if (h->size >= 40 && !h->bpp) { // chỉ hỏi kích thước
         u32 size = h->size;
         *h = (DibHead){ .size = size, .w = s->w, .h = s->h, .planes = 1, .bpp = s->bpp, .bytes = (u32)(stride_of(s->w, s->bpp) * s->h) };
+        if (!obj_typed(arg(c, 1), T_BITMAP)->bmp.dib && s->bpp >= 16 && s->bpp != 24) h->comp = 3; // ảnh theo màn hình: BI_BITFIELDS, lần gọi sau hỏi ba mặt nạ
         return 1;
+    }
+    if (h->size >= 40 && h->comp == 3 && (h->bpp == 16 || h->bpp == 32)) { // ba mặt nạ nằm ngay sau 40 byte đầu, kể cả với tiêu đề V4, V5
+        const u32 m[3] = { h->bpp == 32 ? 0xff0000 : 0xf800, h->bpp == 32 ? 0xff00 : 0x7e0, h->bpp == 32 ? 0xff : 0x1f };
+        memcpy((u8 *)h + 40, m, 12);
     }
     if (h->size >= 40) h->bytes = (u32)(stride_of(h->w, h->bpp) * abs(h->h));
     if (h->size >= 40 && h->bpp <= 8) { // bảng màu đi trước, vì dib_view đọc nó
@@ -3118,4 +3123,60 @@ void gdi_draw_part(u64 h, const Surf *s, Rect from, Rect to, u32 level) { // m�
     gui_unlock();
 }
 
+// ==== cho nt_gdiplus.c, nt_themshell.c: nét chữ theo đơn vị của phông, vẽ từng hàng vào DC, đa giác thành vùng ====
+typedef struct { float x[3], y[3]; u8 op; } GSeg; // giống Seg của font.c
+_Static_assert(sizeof(GSeg) == sizeof(Seg), "GSeg");
+bool gfont_find(const u16 *name, int weight, bool italic, bool loose, const void **face, int *upem, int *asc, int *desc, int *line, bool *bold, bool *slant) { // loose: tên lạ thì lấy phông gần nhất. bold, slant: kiểu mà mặt chữ đã có sẵn
+    LogFont lf = { .height = -16, .weight = weight, .italic = italic }; const struct Subst *sub = NULL; bool ok = false; if (!name || wlen(name) > 31) return false;
+    memcpy(lf.face, name, wlen(name) * 2); gui_lock(); fonts_scan();
+    FontFace *f = NULL; for (int i = 0; i < face_n && !f; i++) if (!faces[i]->dead && face_named(faces[i], name)) f = faces[i];
+    if (f || loose || subst_of(name)) f = font_pick(&lf, &sub);
+    if (f) {
+        *face = f; *upem = sub ? 2048 : f->upem; *asc = sub ? sub->asc : f->win_asc; *desc = sub ? sub->desc : f->win_desc; ok = true; *bold = f->weight >= 600; *slant = f->italic;
+        const int gap = sub ? 0 : f->gap - (f->win_asc + f->win_desc - f->asc - f->desc); *line = *asc + *desc + MAX(gap, 0);
+    }
+    gui_unlock(); return ok;
+}
+int gfont_glyph(const void *face, u32 ch, bool gid, GSeg **out, double *advance, u32 *index) { // toạ độ theo em = 1, y hướng lên. Mượn phông khác khi thiếu chữ. Trả về số đoạn, *out thì free()
+    FontFace *f = (FontFace *)(uintptr_t)face; Outline o = { 0 }; gui_lock();
+    u32 g = gid ? ch : face_gid(f, ch); if (!g && !gid && ch > 32) { FontFace *b = borrow_face(ch, 1); if (b) f = b, g = face_gid(b, ch); }
+    if (index) *index = f == face ? g : 0;
+    const float k = 1.f / (float)f->upem; if (advance) *advance = face_advance(f, g) * (double)k;
+    if (out) { face_outline(f, g, &o); for (int i = 0; i < o.n; i++) for (int j = 0; j < 3; j++) o.s[i].x[j] *= k, o.s[i].y[j] *= k; *out = (GSeg *)(void *)o.s; }
+    gui_unlock(); return o.n;
+}
+int gfont_families(u16 (*out)[32], int max) { // tên họ, không lặp
+    int n = 0; gui_lock(); fonts_scan();
+    for (int i = 0; i < face_n; i++) { const FontFace *f = faces[i]; if (f->dead || !f->name_n || wlen(f->names[0]) > 31) continue; int k = 0; while (k < n && !wsame(out[k], f->names[0])) k++; if (k == n && n < max) memcpy(out[n++], f->names[0], wlen(f->names[0]) * 2 + 2); }
+    gui_unlock(); return n;
+}
+int gfont_add(const char *host, const void *mem, size_t n, u16 (*names)[32], int max) { // nạp phông riêng; trả về số họ mới, tên ghi ra names
+    gui_lock(); fonts_scan(); const int was = face_n; int got = 0, count = 0; if (host) font_add_path(host); else font_add_mem(mem, n, &count);
+    for (int i = 0; i < face_n; i++) { const FontFace *f = faces[i]; const bool mine = i >= was || (host && f->file->path && !strcmp(f->file->path, host)); if (!mine || !f->name_n || wlen(f->names[0]) > 31) continue; int k = 0; while (k < got && !wsame(names[k], f->names[0])) k++; if (k == got && got < max) memcpy(names[got++], f->names[0], wlen(f->names[0]) * 2 + 2); }
+    gui_unlock(); return got;
+}
+bool gfont_of(u64 hfont, u64 hdc, void *logfontw) { gui_lock(); DC *d = hdc ? dc_get(hdc) : NULL; const Obj *o = obj_typed(d ? d->st.font : hfont, T_FONT); if (o) memcpy(logfontw, &o->font, sizeof(LogFont)); gui_unlock(); return o != NULL; }
+bool gdi_dc_box(u64 hdc, Rect *r) { // vùng thấy được, theo điểm ảnh của DC. false: DC sai
+    gui_lock(); DC *d = dc_get(hdc); if (d) { *r = (Rect){ 0, 0, 0, 0 }; if (dc_begin(d)) { *r = rgn_box(&d->eff); *r = rect_move(*r, -d->org.x, -d->org.y); } } gui_unlock(); return d != NULL;
+}
+bool gdi_paint_rows(u64 hdc, Rect box, void (*row)(void *who, int x, int y, int n, u32 *px), void *who) { // row sửa px (0x??RRGGBB) tại chỗ; toạ độ theo điểm ảnh của DC
+    gui_lock(); DC *d = dc_get(hdc); const bool ok = dc_begin(d);
+    if (ok) {
+        const Rect at = rect_move(box, d->org.x, d->org.y);
+        for (int i = 0; i < d->eff.n; i++) {
+            const Rect r = rect_and(d->eff.r[i], at); if (rect_empty(r)) continue;
+            for (int y = r.t; y < r.b; y++) for (int x = r.l; x < r.r; x += 4096) {
+                const int n = MIN(r.r - x, 4096); if (d->s->fmt == F32) { row(who, x - d->org.x, y - d->org.y, n, (u32 *)(void *)surf_row(d->s, y) + x); continue; }
+                row_load(d->s, x, y, n, row_a, NULL); row(who, x - d->org.x, y - d->org.y, n, row_a); row_store(d->s, x, y, n, row_a);
+            }
+        }
+        dc_done(d, at, false);
+    }
+    gui_unlock(); return ok;
+}
+void gdi_poly_rgn(const double *xy, const int *count, int rings, bool winding, Rgn *out) { // mỗi vòng tự khép, tô theo tâm điểm ảnh
+    Edges g = { 0 }; const Dp *p = (const Dp *)(const void *)xy;
+    for (int i = 0; i < rings; p += count[i++]) for (int k = 0; k < count[i]; k++) edge_add(&g, p[k], p[(k + 1) % count[i]]);
+    edges_fill(&g, winding, out);
+}
 #include "nt_meta.c"

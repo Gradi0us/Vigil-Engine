@@ -63,6 +63,7 @@ typedef struct {
     uint32_t on;                       // các công tắc đang được giữ
     double sum[4], mean[4], g1, g2;    // g1, g2: tổng và tổng bình phương mức lợi từng vòng
     int kept[4];
+    int strikes, strikes_needed;       // số lần đoạn B vượt mức guard ở công tắc đang thử; đủ strikes_needed lần (nt_init đặt 1) mới kết là có hại
     nt_verdict verdict[NT_KNOBS];
     double gain[NT_KNOBS];             // mức khung ngắn đi đo được, 0.03 là 3%
 } nt_conductor;
@@ -72,6 +73,8 @@ void nt_init(nt_conductor *c, int knobs, nt_config cfg);
 uint32_t nt_frame(nt_conductor *c, double ms); // gọi khi xong mỗi khung, trả về các công tắc cho khung kế tiếp
 bool nt_done(const nt_conductor *c);
 void nt_retry(nt_conductor *c, int knob);      // đổi cảnh, đổi nhiệt độ: thử lại một công tắc
+
+void nt_preset(nt_conductor *c, int knob, nt_verdict v, double gain); // kết quả nhớ từ lần chơi trước; gọi ngay sau nt_init
 
 // ---- nhịp trình ----
 typedef struct { double interval, last, cushion, max_hold; } nhip_pacer;

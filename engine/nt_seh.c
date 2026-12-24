@@ -314,6 +314,9 @@ static bool vectored(Cpu *c, int which, Rec *rec, Ctx *ctx) {
     return false;
 }
 
+extern bool wow_on __attribute__((weak)); // decode.c: tiến trình đang chạy EXE 32 bit
+#define WOW_ON __builtin_expect(&wow_on && wow_on, 0)
+_Noreturn void wow_raise(Cpu *c, u32 code, u32 flags, u32 at, int n, const u32 *info) __attribute__((weak)); // nt_wow_seh.c
 static _Noreturn void raise_exception(Cpu *c, Rec *rec, Ctx *ctx);
 static _Noreturn void raise_more(Cpu *c, u32 code, Rec *why, Ctx *ctx) { // lỗi nảy ra ngay trong lúc xử lý lỗi
     Rec r = { .code = code, .flags = F_NONCONTINUABLE, .next = why, .addr = ctx->rip };
@@ -369,6 +372,11 @@ static _Noreturn void restore(Cpu *c, Ctx *x, Rec *rec) {
 }
 
 static _Noreturn void raise_exception(Cpu *c, Rec *rec, Ctx *ctx) {
+    if (WOW_ON) { // mã 32 bit: chuỗi fs:[0], CONTEXT và EXCEPTION_RECORD của i386 nằm ở nt_wow_seh.c
+        u32 v[15]; for (int k = 0; k < 15; k++) v[k] = (u32)rec->info[k];
+        memcpy(c->r, ctx->r, sizeof(c->r)); c->rip = ctx->rip;
+        wow_raise(c, rec->code, rec->flags, (u32)rec->addr, (int)rec->n, v);
+    }
     log_api("ngoại lệ 0x%08X tại 0x%llx", rec->code, (unsigned long long)rec->addr);
     if (++fault_depth > 32) { report(rec, ctx, false); _exit(3); } // ném lồng nhau không dứt
     bool go = dispatch(c, rec, ctx);

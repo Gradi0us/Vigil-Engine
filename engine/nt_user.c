@@ -2,7 +2,9 @@
 // Mỗi cửa sổ cấp cao nhất có mặt ảnh riêng, màn hình được ghép lúc trình, nên cửa sổ đè nhau không bắt chương trình vẽ lại.
 // Mọi WndProc được gọi khi không giữ khoá nào, vì nó có thể quay lại đây hoặc nhảy thẳng ra ngoài.
 #define GUI_INTERNAL
+#include "nt_obj.h"
 #include "screen.h"
+#include "toi_uu.h"
 #include <errno.h>
 #include <math.h>
 #include <stdarg.h>
@@ -50,6 +52,8 @@ struct Queue {
     Queue *next; Thread *t; u32 tid; pthread_cond_t cv; bool woken, quit; int quit_code;
     List posted, input; Sent *sent, *cur; u8 keys[256]; u32 time; Pt pt; u64 extra;
     u32 hook_at;                                    // móc đang chạy, để CallNextHookEx biết đi tiếp từ đâu
+    u64 event;                                      // có tín hiệu cùng lúc với cv, cho MsgWaitForMultipleObjects chờ chung với handle của chương trình
+    double spin_from, spin_last;                    // luồng đang hỏi PeekMessage liên tục mà không làm gì khác, từ lúc nào
 };
 typedef struct Prop { struct Prop *next; u16 *name; u64 value; } Prop;
 typedef struct Sub { struct Sub *next; u64 proc, id, data; bool dead; } Sub; // SetWindowSubclass
@@ -390,7 +394,7 @@ static Queue *queue(void) {
     return q;
 }
 const u8 *gui_keys(void) { return queue()->keys; }
-static void wake(Queue *q) { q->woken = true; pthread_cond_signal(&q->cv); }
+static void wake(Queue *q) { q->woken = true; pthread_cond_signal(&q->cv); if (q->event) signal_handle(q->event); }
 void gui_wake_all(void) { gui_lock(); for (Queue *q = queues; q; q = q->next) wake(q); gui_unlock(); }
 static void wait_q(Queue *q, double ms) { // đang giữ khoá đúng một lần
     if (!q->woken && ms > 0) {
@@ -1159,7 +1163,14 @@ static void move_cursor(int x, int y) {
     cursor = (Pt){ MIN(MAX(x, r.l), r.r - 1), MIN(MAX(y, r.t), r.b - 1) };
 }
 static void press(u8 *k, bool down) { if (down) { if (!(*k & 0x80)) *k ^= 1; *k |= 0x80; } else *k &= 0x7f; } // bit 7 đang giữ, bit 0 bật tắt
+void dinput_tap(const ScreenEvent *e);               // nt_dinput.c
+u32 gui_dik(int vk) { // mã DIK_* của DirectInput: mã quét, phím mở rộng thêm 0x80
+    return vk == 0x13 ? 0xc5 : vk == 0x2c ? 0xb7 : vk == 0x90 ? 0x45 : vk < 0 || vk > 255 || !vk_scan[vk] ? 0 : vk_scan[vk] | (vk_ext(vk) ? 0x80u : 0);
+}
+const u8 *gui_async(void) { return async_keys; }
 static void input_event(const ScreenEvent *e) { // giữ khoá
+    dinput_tap(e);
+    extern _Atomic u32 gui_last_input; gui_last_input = now32();
     static const u8 button_vk[5] = { 1, 2, 4, 5, 6 };
     static const u32 button_msg[5] = { WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MBUTTONDOWN, WM_XBUTTONDOWN, WM_XBUTTONDOWN };
     Win *w = key_target();
@@ -1246,7 +1257,10 @@ static bool low_hook(const ScreenEvent *e, bool injected) { // true: móc đã n
     deep--;
     return r != 0;
 }
+_Atomic u32 gui_last_input;                          // giờ của thao tác cuối, cho GetLastInputInfo
+void gui_pads_watch(void);                          // nt_gui.c
 static void pump_input(void) { // không giữ khoá
+    gui_pads_watch();
     for (ScreenEvent e;;) {
         gui_lock();
         const bool any = screen_backend->poll(&e);
@@ -1256,6 +1270,9 @@ static void pump_input(void) { // không giữ khoá
         if (!low_hook(&e, false)) { gui_lock(); input_event(&e); gui_unlock(); }
     }
 }
+
+void gui_devnodes(void) { gui_lock(); for (Win *w = tops; w; w = w->next) post(w->q, w->h, 0x219, 7, 0); gui_unlock(); }
+void gui_pump(void) { pump_input(); }                // cho ai hỏi phím thẳng, không qua thông điệp
 
 // Thông điệp chuột chỉ thành hình lúc chương trình lấy ra: khi đó mới hỏi WM_NCHITTEST được. false: bỏ thông điệp này.
 static bool finish_mouse(Msg *m) {
@@ -1422,23 +1439,43 @@ API(user32_GetMessageW) {
     while (!peek(q, m, h, lo, hi, true)) sleep_q(q, 1e9);
     return m->message != WM_QUIT;
 }
-API(user32_PeekMessageW) { return peek(queue(), P(Msg, 0), arg(c, 1), U32(2), U32(3), U32(4) & 1); }
+// Vòng PeekMessage rỗng: không có thông điệp, giữa hai lần hỏi cũng không làm gì (dưới 50 us), kéo dài quá 2 ms. Cho ngủ từng giấc 0,25 ms, có thông điệp là dậy ngay.
+static void spin_nap(Queue *q) {
+    if (!opt_on(OPT_SYNC_PARK)) return;
+    const double now = screen_ms();
+    if (now - q->spin_last > .05) q->spin_from = now;
+    q->spin_last = now;
+    if (now - q->spin_from < 2) return;
+    sleep_q(q, .25);
+    q->spin_last = screen_ms();
+    opt_count(OPT_SYNC_PARK, (u64)((q->spin_last - now) * 1000));
+}
+API(user32_PeekMessageW) { Queue *q = queue(); const u64 r = peek(q, P(Msg, 0), arg(c, 1), U32(2), U32(3), U32(4) & 1); if (!r) spin_nap(q); else q->spin_from = screen_ms(); return r; }
 API(user32_WaitMessage) { Queue *q = queue(); Msg m; while (!peek(q, &m, 0, 0, 0, false)) sleep_q(q, 1e9); return 1; }
 
 static u64 msg_wait(u32 n, u64 handles, bool all, u32 ms, bool alertable) {
     Queue *q = queue();
-    double end = ms == ~0u ? 1e18 : screen_ms() + ms;
+    const double end = ms == ~0u ? 1e18 : screen_ms() + ms;
+    const bool joint = n && n < 64 && !all; u64 list[64];
+    if (joint) { // chờ handle của chương trình và hàng đợi trong cùng một giấc ngủ
+        if (!q->event) { const u64 h = kcall("CreateEventW", 4, (u64)0, (u64)0, (u64)0, (u64)0); gui_lock(); q->event = h; gui_unlock(); }
+        memcpy(list, (void *)handles, n * 8); list[n] = q->event;
+    }
     for (Msg m;;) {
         double left = end - screen_ms();
-        if (n) { // xen kẽ: chờ handle từng mili giây rồi ngó hàng đợi
+        if (n) {
             u64 r = kcall("WaitForMultipleObjectsEx", 5, (u64)n, handles, (u64)all, (u64)0, (u64)alertable) & 0xffffffffu;
             if (r != 258) return r;
         }
         if (q->sent || peek(q, &m, 0, 0, 0, false)) return n;
         if (left <= 0) return 258;
         if (!n) { sleep_q(q, left); continue; }
-        u64 r = kcall("WaitForMultipleObjectsEx", 5, (u64)n, handles, (u64)all, (u64)(left >= 1), (u64)alertable) & 0xffffffffu;
-        if (r != 258) return r;
+        double nap = 1; // chờ đủ mọi handle: xen kẽ từng mili giây rồi ngó hàng đợi
+        if (joint && q->event) { gui_lock(); nap = q->sent || q->woken ? 0 : MIN(MIN(left, (double)screen_poll_ms), MAX(next_due(q) - screen_ms(), 0)); q->woken = false; gui_unlock(); }
+        const u32 whole = (u32)(nap + .999); // làm tròn lên: 0 thì vòng lại ngay
+        u64 r = joint && q->event ? kcall("WaitForMultipleObjectsEx", 5, (u64)n + 1, (u64)list, (u64)0, (u64)whole, (u64)alertable) & 0xffffffffu
+                                  : kcall("WaitForMultipleObjectsEx", 5, (u64)n, handles, (u64)all, (u64)(left >= 1), (u64)alertable) & 0xffffffffu;
+        if (r != 258 && !(joint && r == n)) return r;
         gui_lock(); screen_idle(); gui_unlock();
     }
 }
@@ -1768,6 +1805,7 @@ void gui_thread_exit(Thread *t) {
     gui_unlock();
     free(q->posted.m); free(q->input.m);
     pthread_cond_destroy(&q->cv);
+    if (q->event) kcall("CloseHandle", 1, q->event);
     free(q);
 }
 
@@ -2577,6 +2615,24 @@ API(user32_GetRawInputData) { // (handle, lệnh, *ra, *cỡ, cỡ đầu)
     if (*size < need) { *size = need; set_err(c, 122); return ~0u; }
     memcpy(P(u8, 2), r, need);
     return need;
+}
+API(user32_GetRawInputBuffer) { // rút hết WM_INPUT đang chờ, mỗi bản ghi canh 8 byte
+    u8 *o = P(u8, 0); u32 *size = P(u32, 1), used = 0, n = 0; Queue *q = queue();
+    if (!size) return ~0u;
+    pump_input();
+    gui_lock();
+    List *l = &q->input;
+    for (int i = 0; i < l->n;) {
+        if (l->m[i].message != WM_INPUT) { i++; continue; }
+        const u8 *r = raw_ring[l->m[i].lp & 255]; const u32 need = *(const u32 *)(const void *)(r + 4), room = (need + 7) & ~7u;
+        if (!o) { *size = need; break; }
+        if (used + need > *size) break;
+        memcpy(o + used, r, need); used += room; n++;
+        drop(l, i);
+    }
+    if (!o && !l->n) *size = 0;
+    gui_unlock();
+    return n;
 }
 
 // ==== thanh cuộn của cửa sổ ====

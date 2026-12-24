@@ -75,6 +75,22 @@ static Slot *slot_find(const char *dll, size_t dn, const char *name) {
     for (u32 h = hash_name(dll, dn, name); slots[h & slot_mask].a; h++) { const Api *a = slots[h & slot_mask].a; if (!strcmp(a->name, name) && !strncmp(a->dll, dll, dn) && !a->dll[dn]) return &slots[h & slot_mask]; }
     return NULL;
 }
+// Tên khác của cùng một hàm, như chính Windows xuất: _o_X của ucrtbase là X, Zw là Nt, setupapi nhắc lại CM_ của cfgmgr32, ncrypt nhắc lại BCrypt, ntdll có một phần CRT
+static Slot *slot_named(const char *dll, size_t dn, const char *name) {
+    Slot *s = slot_find(dll, dn, name);
+    if (s) return s;
+#define IS(x) (dn == sizeof(x) - 1 && !memcmp(dll, x, dn))
+    if (!strncmp(name, "_o_", 3)) return IS("crt") ? slot_find("crt", 3, name + 3) : NULL;
+    if (IS("ntdll")) {
+        char t[128];
+        if (name[0] == 'Z' && name[1] == 'w' && strlen(name) < sizeof t) { strcpy(t, name); t[0] = 'N'; t[1] = 't'; return slot_find(dll, dn, t); }
+        return name[0] == '_' || (name[0] >= 'a' && name[0] <= 'z') ? slot_find("crt", 3, name) : NULL;
+    }
+    if (IS("setupapi") && !strncmp(name, "CM_", 3)) return slot_find("cfgmgr32", 8, name);
+    if (IS("ncrypt") && !strncmp(name, "BCrypt", 6)) return slot_find("bcrypt", 6, name);
+#undef IS
+    return NULL;
+}
 int api_dlls(const char **out, int max) { // tên các DLL có trong bảng, không lặp
     int n = 0; const char *last = "";
     for (int k = 0; k < TABLES; k++) for (const Api *a = tables[k]; a && a->name; a++) {
@@ -303,6 +319,7 @@ u64 module_proc(Module *m, const char *name, u32 ordinal) {
     for (const char *k = IMG(m)->key; *k;) {
         size_t n = strcspn(k, " "); Slot *s = slot_find(k, n, name);
         if (s && !s->a->fn) return (u64)s->a->data;
+        if (!s && (s = slot_named(k, n, name))) return api_address(s->a->dll, s->a->name);
         k += n; if (*k) k++;
     }
     return 0;
@@ -606,6 +623,9 @@ bad:
     return NULL;
 }
 // Cho CreateProcess và GetBinaryType: 0 là EXE x64 chạy được. subsystem: 2 cửa sổ, 3 console
+extern bool wow_on __attribute__((weak)); // decode.c: tiến trình đang chạy EXE 32 bit
+#define WOW_ON __builtin_expect(&wow_on && wow_on, 0)
+extern int wow_load(const char *host, Module *m, u32 *subsystem) __attribute__((weak)); // nt_wow.c: nạp EXE 32 bit; 0 nếu không phải
 u32 pe_probe(const char *host, u32 *subsystem) {
     u8 h[4096]; int fd = open(host, O_RDONLY | O_CLOEXEC); u32 pe = 0, e = 0;
     if (fd < 0) return 2;
@@ -614,8 +634,10 @@ u32 pe_probe(const char *host, u32 *subsystem) {
     else if (n >= 0x40 && rd16(h) == 0x5a4d && rd32(h + 0x3c) > sizeof(h) - 0x108) { // vỏ DOS dài
         u8 t[0x108]; u32 at = rd32(h + 0x3c);
         if (pread(fd, t, sizeof(t), at) != (ssize_t)sizeof(t) || rd32(t) != 0x4550) e = 193;
-        else if (rd16(t + 4) != 0x8664) e = 216;
+        else if (rd16(t + 4) != 0x8664 && !(wow_load && rd16(t + 4) == 0x14c)) e = 216;
         else { if (rd16(t + 22) & 0x2000) e = 193; if (subsystem) *subsystem = rd16(t + 24 + 68); }
+    } else if (wow_load && n >= 0x40 && rd16(h) == 0x5a4d && rd32(h + 0x3c) + 0x108ull <= (u64)n && rd32(h + rd32(h + 0x3c)) == 0x4550 && rd16(h + rd32(h + 0x3c) + 4) == 0x14c) { // PE32: phần 32 bit chạy nó
+        pe = rd32(h + 0x3c); if (rd16(h + pe + 22) & 0x2000) e = 193; if (subsystem) *subsystem = rd16(h + pe + 24 + 68);
     } else if (!(e = check_header(h, (u64)n, &pe))) { if (rd16(h + pe + 22) & 0x2000) e = 193; if (subsystem) *subsystem = rd16(h + pe + 24 + 68); } // DLL không chạy được
     close(fd);
     return e;
@@ -739,7 +761,9 @@ static bool start_image(Thread *t, Image *im, bool fixed, const char **bad) {
     init_del(im); im->started = false;
     return false;
 }
+extern void wow_attach(Thread *t, u32 reason) __attribute__((weak));
 void modules_attach(Thread *t, u32 reason) {
+    if (WOW_ON) { wow_attach(t, reason); if (reason == 3) gui_thread_exit(t); return; }
     if (atomic_load(&closing) && atomic_load(&closing) != t) for (;;) pause();
     if (reason == 1 || reason == 2) tls_attach(t);
     pthread_mutex_lock(&load_lock);
@@ -1293,6 +1317,11 @@ void pe_start(const char *host_exe, bool check_only) {
     check_mode = check_only;
     index_tables();
     peb_init();
+    if (wow_load) {
+        Image *w = calloc(1, sizeof *w); u32 ss = 0;
+        if (w && wow_load(host_exe, &w->m, &ss)) { w->exe = true; w->subsystem = ss; main_module = &w->m; if (check_only) exit(0); self = thread_new(1 << 20); if (!self) die("không cấp được luồng chính"); return; }
+        free(w);
+    }
     u32 e;
     Image *im = map_image(host_exe, &e);
     if (!im) die("%s: %s", host_exe, load_error(e));

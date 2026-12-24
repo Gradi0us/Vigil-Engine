@@ -166,6 +166,7 @@ __asm__(".text\n.p2align 4\n.globl frame_run\n.hidden frame_run\n.type frame_run
 _Static_assert(sizeof(sigjmp_buf) >= 168, "chỗ cất trong CallFrame quá nhỏ");
 
 u64 guest_call(Cpu *c, u64 fn, int n, const u64 *a) {
+    if (__builtin_expect(wow_on, 0)) return wow_call(c, fn, n, a); // EXE 32 bit: nt_wow.c
     CallFrame f; // không khởi tạo cả jb: 300 byte
     f.prev = self->frames; f.rsp = c->r[RSP];
     u64 r[16], rip = c->rip;

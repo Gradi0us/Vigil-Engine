@@ -8,14 +8,17 @@ VKINC  ?= -idirafter /usr/include
 CC     ?= gcc
 ARMCC  ?= aarch64-linux-gnu-gcc
 WCC    ?= x86_64-w64-mingw32-gcc
+W32CC  ?= i686-w64-mingw32-gcc
+W32CXX ?= i686-w64-mingw32-g++-posix
 WCXX   ?= $(shell command -v x86_64-w64-mingw32-g++-posix || echo x86_64-w64-mingw32-g++)
 FLAGS   = -std=gnu11 -O2 -g -Wall -Wextra -ffp-contract=off -I../core -MMD -MP
 SRC     = main run pe decode interp x87 jit toi_uu dieu_phoi nt_core nt_crt nt_crt_stdio nt_thread nt_seh nt_shared nt_user nt_gdi nt_gui screen \
           nt_proc nt_com nt_net nt_snd snd nt_vk $(basename $(wildcard d3d_*.c nt_dxgi.c nt_d3d*.c gl_*.c nt_gl*.c nt_mf*.c mf_*.c nt_dinput.c nt_xaudio.c nt_d2d.c nt_dwrite.c nt_wic.c nt_gdiplus.c nt_wow*.c x86_32*.c jit_*.c nt_them*.c nt_ddraw.c))
 X64     = $(SRC:%=$(OUT)/x64/%.o) $(OUT)/x64/nhip.o
 ARM     = $(SRC:%=$(OUT)/arm64/%.o) $(OUT)/arm64/nhip.o
-GUEST   = hello crt files sys threads seh gui khoi cpu toan proc com sec net snd chu dialog hlsl dxgi
-VKGUEST = vkinfo vkcube d3d11cube d3d11luong d3d12cube d3d9cube d9 d10 d11 d12
+GUEST   = hello crt files sys threads seh gui khoi cpu toan proc com sec net snd chu dialog hlsl dxgi do mf pad gdip gl
+VKGUEST = vkinfo vkcube d3d11cube d3d11luong d3d12cube d3d9cube d9 d10 d11 d12 d8 d3dx d2d
+W32     = w32_crt w32_gui w32_thr w32_use # EXE 32 bit, cần gcc-mingw-w64-i686 và g++-mingw-w64-i686
 
 all: $(OUT)/vigil-run
 arm64: $(OUT)/vigil-run-arm64
@@ -52,6 +55,14 @@ LIBS_d3d11luong = -mwindows -ld3d11 -ldxgi -ldxguid -luuid
 LIBS_d3d12cube = -mwindows -ld3d12 -ldxgi -ldxguid -luuid
 LIBS_d3d9cube = -mwindows -ld3d9
 LIBS_d9      = -mwindows -ld3d9 -luuid -ldxguid
+LIBS_mf      = -lmfplat -lmfreadwrite -lmfuuid -lole32 -luuid
+LIBS_pad     = -ldinput8 -ldxguid -luuid -lole32 -lwinmm -lxinput -lgdi32
+LIBS_gdip    = -lgdiplus -lole32 -lgdi32
+LIBS_gl      = -lopengl32 -lgdi32
+LIBS_d8      = -mwindows -ldxguid -luuid
+LIBS_d3dx    = -ld3d9 -lgdi32 -luser32
+LIBS_d2d     = -lwindowscodecs -ld2d1 -ldwrite -ld3d11 -ldxgi -ldxguid -lole32 -loleaut32 -luuid -lgdi32
+LIBS_do      = -lwinmm
 LIBS_d10     = -ld3d10 -ldxgi -ldxguid -luuid
 LIBS_d11     = -mwindows -ld3d11 -ldxgi -ldxguid -luuid
 LIBS_d12     = -ld3d12 -ldxgi -ldxguid -luuid
@@ -61,6 +72,17 @@ $(OUT)/guest/%.exe: guest/%.c | $(OUT)/guest
 	$(WCC) -O2 -static -s -o $@ $< $(LIBS_$*)
 $(OUT)/guest/%.exe: guest/%.cpp | $(OUT)/guest
 	$(WCXX) -O2 -static -s -o $@ $< $(LIBS_$*)
+w32: $(W32:%=$(OUT)/guest/%.exe)
+$(OUT)/guest/w32_crt.exe: guest/w32_crt.c | $(OUT)/guest
+	$(W32CC) -O2 -static -s -o $@ $<
+$(OUT)/guest/w32_gui.exe: guest/w32_gui.c | $(OUT)/guest
+	$(W32CC) -O2 -static -s -o $@ $< -mwindows
+$(OUT)/guest/w32_thr.exe: guest/w32_thr.cpp | $(OUT)/guest
+	$(W32CXX) -O2 -static -s -o $@ $<
+$(OUT)/guest/w32_use.exe: guest/w32_use.c guest/w32_dll.c | $(OUT)/guest
+	$(W32CC) -O2 -shared -static-libgcc -s -o $(OUT)/guest/w32_a.dll guest/w32_dll.c -Wl,--out-implib,$(OUT)/guest/libw32_a.a
+	cp $(OUT)/guest/w32_a.dll $(OUT)/guest/w32_b.dll
+	$(W32CC) -O2 -static -s -o $@ $< $(OUT)/guest/libw32_a.a
 # EXE dựng theo kiểu MSVC (bảng SEH, C++ EH, TLS của Visual C++), bằng clang và lld-link
 $(OUT)/guest/msvc.exe: guest/msvc.cpp guest/msvc/msvc_crt.def guest/msvc/msvc_vc.def guest/msvc/msvc_k32.def | $(OUT)/guest
 	for k in crt vc k32; do x86_64-w64-mingw32-dlltool -d guest/msvc/msvc_$$k.def -l $(OUT)/guest/msvc_$$k.lib || exit 1; done
@@ -69,10 +91,10 @@ $(OUT)/guest/msvc.exe: guest/msvc.cpp guest/msvc/msvc_crt.def guest/msvc/msvc_vc
 $(OUT)/x64 $(OUT)/arm64 $(OUT)/guest:
 	mkdir -p $@
 
-test: all arm64 guest vkguest $(OUT)/guest/msvc.exe
+test: all arm64 guest vkguest w32 $(OUT)/guest/msvc.exe
 	sh tests/run.sh
 
 clean:
 	rm -rf ./build
-.PHONY: all arm64 guest vkguest test clean
+.PHONY: all arm64 guest vkguest w32 test clean
 -include $(wildcard $(OUT)/x64/*.d $(OUT)/arm64/*.d)

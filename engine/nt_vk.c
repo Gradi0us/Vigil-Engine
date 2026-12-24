@@ -9,6 +9,7 @@
 // và vài hàm Windows mà chỉ DXVK, VKD3D cần: SetupDi*, D3DKMT*.
 #define _GNU_SOURCE
 #include "nt_ext.h"
+#include "toi_uu.h"
 #include <dlfcn.h>
 #include <time.h>
 #include <unistd.h>
@@ -654,7 +655,8 @@ static i32 record_copy(Swapchain *s, Queue *q, u32 index) {
     if ((r = H(vkBeginCommandBuffer)(s->cmd, &b))) return r;
     VkImageMemoryBarrier m = { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT, .oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
         .srcQueueFamilyIndex = ~0u, .dstQueueFamilyIndex = ~0u, .image = s->img[index].h, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
-    H(vkCmdPipelineBarrier)(s->cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &m);
+    const bool tight = opt_on(OPT_GPU_BARRIER); if (tight) { m.srcAccessMask = 0; opt_count(OPT_GPU_BARRIER, 0); } // semaphore của chương trình được chờ đúng ở tầng chép (xem present)
+    H(vkCmdPipelineBarrier)(s->cmd, tight ? VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &m);
     VkBufferImageCopy z = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { s->w, s->h, 1 } };
     H(vkCmdCopyImageToBuffer)(s->cmd, s->img[index].h, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s->buf, 1, &z);
     m.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT; m.dstAccessMask = 0; m.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL; m.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
@@ -694,12 +696,13 @@ static u32 present_host(Queue *q, const VkPresentInfoKHR *p) {
 static u32 present(Queue *q, const VkPresentInfoKHR *p) {
     u64 cmd[16]; u32 n = p->swapchainCount; i32 r = 0, worst = 0;
     if (!n || n > 16) return (u32)VK_ERROR_OUT_OF_HOST_MEMORY;
+    frame_present();
     if (((Swapchain *)p->pSwapchains[0])->host) return present_host(q, p);
     Swapchain *first = (Swapchain *)p->pSwapchains[0]; u64 d = first->dev->h;
     for (u32 k = 0; k < n && !r; k++) { Swapchain *s = (Swapchain *)p->pSwapchains[k]; r = record_copy(s, q, p->pImageIndices[k]); cmd[k] = s->cmd; }
     u32 wait_few[16], *wait = p->waitSemaphoreCount <= 16 ? wait_few : malloc(p->waitSemaphoreCount * 4);
     if (!wait) return (u32)VK_ERROR_OUT_OF_HOST_MEMORY;
-    for (u32 k = 0; k < p->waitSemaphoreCount; k++) wait[k] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    for (u32 k = 0; k < p->waitSemaphoreCount; k++) wait[k] = opt_on(OPT_GPU_BARRIER) ? VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     VkSubmitInfo i = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = p->waitSemaphoreCount, .pWaitSemaphores = p->pWaitSemaphores, .pWaitDstStageMask = wait, .commandBufferCount = r ? 0 : n, .pCommandBuffers = cmd };
     q_lock(q); i32 e = H(vkQueueSubmit)(q->h, 1, &i, first->fence); q_unlock(q);
     if (!e) e = H(vkWaitForFences)(d, 1, &first->fence, 1, ~0ull);

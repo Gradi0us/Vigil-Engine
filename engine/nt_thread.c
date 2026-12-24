@@ -5,6 +5,7 @@
 //   Người báo hiệu tự lấy đối tượng hộ người chờ rồi mới gọi dậy, nên không ai dậy hụt và không ai phải tranh lại.
 #define _GNU_SOURCE
 #include "nt_obj.h"
+#include "toi_uu.h"
 #include <errno.h>
 #include <limits.h>
 #include <linux/futex.h>
@@ -81,6 +82,64 @@ static void park(_Atomic u32 *a, i64 deadline) {
     while (atomic_load_explicit(a, memory_order_acquire) == 2) if (!futex_wait(a, 2, deadline)) return;
 }
 static bool unpark(_Atomic u32 *a) { return atomic_exchange_explicit(a, 1, memory_order_release) == 2; } // true: cần futex_wake
+
+// ---- luồng quay vòng chờ (nhip.ngu) ----
+// Nhiều chương trình chờ bằng cách hỏi đi hỏi lại một ô nhớ, xen giữa là Sleep(0), SwitchToThread, PAUSE hay một lượt chờ 0 ms. Vòng đó đốt trọn một nhân.
+// Ta không biết ô nhớ nào, nên không thể ngủ tới đúng lúc. Thay vào đó luồng ngủ từng giấc ngắn, dài dần theo thời gian ĐÃ chờ (1/16, chặn trên 100 µs):
+// dù ngủ hụt thì cũng chỉ trễ thêm chừng 6% lượt chờ. Và khi có luồng nào vừa xong việc (sắp chờ, hay báo hiệu), nó rung chuông cho mọi giấc ngủ kết thúc ngay.
+typedef struct { i64 since, last; u64 native, sig, clock_native; u32 same, clocks, heard; } Spin; // heard: số chuông lúc trả quyền cho chương trình xem lại ô nhớ
+static __thread Spin spin;
+static _Atomic u32 bell; static _Atomic int nappers;
+enum { NAP_AFTER = 100000, NAP_MOST = 100000, CLOCK_AFTER = 500000, CLOCK_MOST = 25000 };
+
+static inline void bell_ring(void) { atomic_fetch_add(&bell, 1); if (atomic_load(&nappers)) futex_wake(&bell, INT_MAX); } // tăng rồi mới xem có ai ngủ; bên kia ghi tên rồi mới ngủ: không ai lỡ chuông
+static u64 spin_sig(const Cpu *c) { // thanh ghi mà hàm được gọi phải giữ nguyên: chờ suông thì chúng không đổi giữa hai vòng
+    static const u8 keep[] = { RBX, RBP, RSI, RDI, RSP, R12, R13, R14, R15 }; u64 h = 0;
+    for (size_t i = 0; i < sizeof keep; i++) h = (h ^ c->r[keep[i]]) * 0x9e3779b97f4a7c15ull, h ^= h >> 29;
+    return h;
+}
+// Một vòng nữa của lượt chờ. Trả về giấc ngủ nên có (ns), 0 là chưa nên ngủ. gap: vòng trước cách vòng này lâu hơn chừng này nghĩa là giữa hai vòng có việc thật
+static i64 spin_turn(i64 gap, i64 after, i64 most, u32 div) {
+    Spin *s = &spin; const i64 now = now_ns(); const u64 n = self->cpu.native, sig = spin_sig(&self->cpu);
+    const bool worked = now - s->last > gap || n - s->native > 4;
+    // Thanh ghi đứng yên vài vòng rồi mới đổi: chương trình vừa tiến được một bước, đây là lượt chờ mới. Đổi đều từng vòng thì chỉ là bộ đếm vòng
+    if (worked || (sig != s->sig && s->same > 2)) { s->since = now; if (worked) bell_ring(); }
+    s->same = sig == s->sig ? s->same + 1 : 0; s->sig = sig; s->native = n; s->last = now;
+    const i64 spent = now - s->since;
+    return spent < after ? 0 : spent / div < most ? spent / div : most;
+}
+static void spin_nap(i64 ns) {
+    atomic_fetch_add(&nappers, 1);
+    futex_wait(&bell, spin.heard, now_ns() + ns); // có ai rung từ lúc chương trình bắt đầu xem lại thì không ngủ nữa
+    atomic_fetch_sub(&nappers, 1);
+    opt_count(OPT_SYNC_PARK, (u64)ns / 1000);
+}
+static inline i64 spin_gap(void) { return use_jit ? 2000 : 8000; } // bản thông dịch chạy chậm hơn nên vòng chờ cũng thưa hơn
+static bool spin_yield(void) { // Sleep(0), SwitchToThread, NtYieldExecution
+    if (!self || !opt_on(OPT_SYNC_PARK)) return sched_yield() == 0;
+    const i64 nap = spin_turn(spin_gap(), NAP_AFTER, NAP_MOST, 16);
+    if (nap) spin_nap(nap); else sched_yield();
+    spin.heard = atomic_load(&bell);
+    spin.last = now_ns(); // thời gian mất nhân trong lúc nhường không phải là việc của chương trình
+    return true;
+}
+void spin_pause(u32 n) {
+    if (!self || !opt_on(OPT_SYNC_PARK)) return;
+    const i64 nap = spin_turn(spin_gap() + 200ll * n, NAP_AFTER, NAP_MOST, 16);
+    if (nap) { spin_nap(nap); spin.last = now_ns(); }
+    spin.heard = atomic_load(&bell);
+}
+// Vòng chỉ hỏi giờ thường là để canh đúng một mốc, nên dè hơn nhiều: sau nửa ms mới ngủ, mỗi giấc 1/64 thời gian đã chờ, tối đa 25 µs
+void spin_clock(void) {
+    if (!self || !opt_on(OPT_SYNC_PARK)) return;
+    Spin *s = &spin; const u64 n = self->cpu.native;
+    const bool tight = n - s->clock_native <= 1; s->clock_native = n;
+    if (!tight) { s->clocks = 0; return; }
+    if (++s->clocks < 64) return;
+    if (s->clocks == 64) { s->last = now_ns(); s->native = n; s->since = s->last; return; }
+    const i64 nap = spin_turn(use_jit ? 700 : 4000, CLOCK_AFTER, CLOCK_MOST, 64);
+    if (nap) { s->heard = atomic_load(&bell); spin_nap(nap); s->last = now_ns(); }
+}
 
 // ---- đối tượng chờ được ----
 // Những việc phải để tới lúc đã nhả khóa big: gọi dậy các luồng, và giao việc cho pool (có thể phải mở luồng mới, mà mở luồng thì lại cần khóa big)
@@ -273,6 +332,7 @@ static u32 wait_signal(Obj *first, int n, Obj **objs, bool all, i64 deadline, bo
         }
         if (me) me->active = w;
         unlock(&big); wakes_run(&k);
+        bell_ring(); // luồng này hết việc: ai đang ngủ gà chờ kết quả của nó thì dậy xem ngay
         park(&w->wake, until);
         if (atomic_load_explicit(&w->wake, memory_order_acquire) != 1) {
             lock(&big);
@@ -442,7 +502,14 @@ static u32 wait_handles(Cpu *c, int n, const u64 *h, bool all, i64 deadline, boo
             struct pollfd p = { handle_fd(h[0]), POLLIN, 0 };
             i64 left = deadline <= 0 ? deadline : (deadline - now_ns() + 999999) / 1000000;
             r = p.fd < 0 || poll(&p, 1, left > INT_MAX ? INT_MAX : (int)left) != 0 ? 0 : WAIT_TIMEOUT;
-        } else r = wait_objs(n, o, all && n > 1, deadline, alertable);
+        } else {
+            r = wait_objs(n, o, all && n > 1, deadline, alertable);
+            if (r == WAIT_TIMEOUT && !deadline && self && opt_on(OPT_SYNC_PARK)) { // hỏi mà không chờ, lặp mãi: chờ thật một giấc ngắn trên chính đối tượng đó, có tín hiệu là dậy ngay
+                const i64 nap = spin_turn(spin_gap(), NAP_AFTER, NAP_MOST, 16);
+                if (nap) { opt_count(OPT_SYNC_PARK, (u64)nap / 1000); r = wait_objs(n, o, all && n > 1, now_ns() + nap, alertable); }
+                spin.last = now_ns();
+            }
+        }
     }
     while (got) obj_put(o[--got]);
     return r;
@@ -464,12 +531,12 @@ API(SignalObjectAndWait) {
 }
 static u64 sleep_ms(u32 ms, bool alertable) {
     ThreadObj *me = cur();
-    if (!ms && !(alertable && me->apc)) { checkpoint(me); sched_yield(); return 0; }
+    if (!ms && !(alertable && me->apc)) { checkpoint(me); spin_yield(); return 0; }
     return wait_objs(0, NULL, false, deadline_ms(ms), alertable) == WAIT_APC ? WAIT_APC : 0;
 }
 API(Sleep) { return sleep_ms(U32(0), false); }
 API(SleepEx) { return sleep_ms(U32(0), U32(1)); }
-API(SwitchToThread) { checkpoint(cur()); return sched_yield() == 0; }
+API(SwitchToThread) { checkpoint(cur()); return spin_yield(); }
 
 // ---- đồng hồ báo: một luồng của máy ngủ tới giờ gần nhất ----
 static Lock alarm_lock;
@@ -1814,7 +1881,7 @@ API(NtDelayExecution) {
     if (t && !*t) return sleep_ms(0, U32(0) & 0xff);
     return wait_objs(0, NULL, false, due_opt(t), U32(0) & 0xff) == WAIT_APC ? WAIT_APC : 0;
 }
-API(NtYieldExecution) { sched_yield(); return 0; }
+API(NtYieldExecution) { spin_yield(); return 0; }
 API(NtCreateEvent) { *P(u64, 0) = handle_new(event_new(U32(3) == 0, U32(4) & 0xff)); return 0; }
 API(NtSetEvent) { if (arg(c, 1)) *P(u32, 1) = 0; return event_op(c, 0) ? 0 : 0xC0000008; }
 API(NtResetEvent) { return event_op(c, 1) ? 0 : 0xC0000008; }

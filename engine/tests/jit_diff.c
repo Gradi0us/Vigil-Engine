@@ -6,7 +6,8 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
-#include "../vg.h"
+#include "../nt.h"
+#include "../toi_uu.h"
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -38,6 +39,10 @@ _Noreturn void die(const char *f, ...) { va_list a; va_start(a, f); vprintf(f, a
 enum { DATA = 8192, CODE = 1 << 20, MID = DATA / 2 };
 static u8 *arena, *data, *code; // cùng một vùng: mã đi trước, dữ liệu theo sau, nên địa chỉ tính theo RIP với tới
 static u8 init[DATA], after[DATA];
+// Để thử việc lưu mã ra đĩa (VIGIL_OPT=cpu.cache=1): cả vùng mã đóng vai một module. Chạy hai lần liền thì lần sau dùng lại khối của lần trước
+extern _Atomic u64 cache_hits, cache_saved;
+char vg_root[1024];
+Module *module_at(u64 a) { static Module m; m.base = (u64)arena; m.size = CODE; return a - m.base < m.size ? &m : NULL; }
 static u64 END;
 static u64 rng;
 static u32 rnd(u32 n) { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return (u32)((rng * 0x2545f4914f6cdd1dull) >> 33) % n; }
@@ -102,7 +107,7 @@ static int spoils(const Insn *i) { // cờ không xác định sau lệnh
 }
 
 // ---- sinh mã ----
-typedef struct { _Atomic u64 cases, bad, blocks, insns, bytes, seen[O_COUNT]; } Sum;
+typedef struct { _Atomic u64 cases, bad, blocks, insns, bytes, hits, saved, seen[O_COUNT]; } Sum;
 static Sum *sum; // dùng chung giữa các tiến trình
 static u8 *p; static int taint; static bool fp, overflow, daz;
 static u32 vex_share = 35; // phần trăm lệnh mang tiền tố VEX
@@ -531,7 +536,7 @@ static int barriers(void) { // có giữ thứ tự khi bật TSO, không có kh
         while (((u64)p + 6) & 7) b1(0x90);
         put_end();
         const u32 *w = jit_block((u64)code);
-        int l = count_word(w, ~0u, 0xd50339bf) + count_word(w, 0xffe00c00, 0xd9400000), s = count_word(w, ~0u, 0xd5033abf) + count_word(w, 0xffe00c00, 0xd9000000), want = on && !sp;
+        int l = count_word(w, ~0u, 0xd50339bf) + count_word(w, 0xffe00c00, 0xd9400000), s = count_word(w, ~0u, 0xd5033abf) + count_word(w, 0xffe00c00, 0xd9000000), want = on && (!sp || !opt_on(OPT_CPU_FENCE));
         if (s != want || l != want) { printf("  rào sai: tso %d, rsp %d: đọc có thứ tự %d, ghi có thứ tự %d\n", on, sp, l, s); bad++; } // jmp [rip] đoán được đích nên không cần rào
     }
     tso = false; jit_flush();
@@ -618,7 +623,7 @@ static int drops(void) {
         for (int j = 0; j < 3; j++) { c.rip = (u64)f; run_jit(&c); if (c.r[RAX] != (u64)v + 1) { printf("  bỏ mã: lần %d, eax %llu, cần %d\n", k, (long long)c.r[RAX], v + 1); bad++; } }
         if (k && blocks_made - was > 2) { printf("  bỏ mã: dịch lại %llu khối\n", (long long)(blocks_made - was)); bad++; }
         jit_drop((u64)h + 100, 4000); jit_drop((u64)code + 100, 3000);               // không khối nào ở đó
-        if (blocks_made - was > 2) bad++;
+        if (blocks_made - was > 2u + !opt_on(OPT_CPU_RET)) bad++;
     }
     return bad;
 }
@@ -655,6 +660,72 @@ static void bench(void) {
 int jit_sync(Cpu *c, void *ucontext);
 static Cpu *sync_cpu; static int sync_got;
 static void on_fault(int s, siginfo_t *si, void *u) { (void)s; (void)si; sync_got = jit_sync(sync_cpu, u); siglongjmp(jb, 1); }
+// Vòng chép, xóa, dò: mọi kiểu chồng lấn, lệch hàng, đủ độ dài, và trang cấm ở mọi chỗ. So thanh ghi, bộ nhớ và nơi vấp lỗi với bộ chạy từng lệnh
+static const Loop copies[] = {
+    L("chép byte", 0, "\x0f\xb6\x0c\x06\x88\x0c\x07\x48\x83\xc0\x01\x48\x39\xd0\x75\xf0"),              // movzx ecx,[rsi+rax]; mov [rdi+rax],cl; add rax,1; cmp rax,rdx; jne
+    L("chép byte hai con trỏ", 0, "\x0f\xb6\x0e\x48\xff\xc6\x88\x0f\x48\xff\xc7\x48\xff\xca\x75\xf0"),      // movzx ecx,[rsi]; inc rsi; mov [rdi],cl; inc rdi; dec rdx; jne
+    L("chép dword, jb", 0, "\x8b\x0c\x86\x89\x0c\x87\x48\xff\xc0\x48\x39\xd0\x72\xf2"),                     // mov ecx,[rsi+rax*4]; mov [rdi+rax*4],ecx; inc rax; cmp rax,rdx; jb
+    L("chép qword, jl", 0, "\x48\x8b\x0c\x06\x48\x89\x0c\x07\x48\x83\xc0\x08\x48\x39\xd0\x7c\xef"),
+    L("chép SSE", 0, "\x0f\x10\x04\x06\x0f\x11\x04\x07\x48\x83\xc0\x10\x48\x39\xd0\x72\xef"),               // movups; movups; add rax,16; cmp; jb
+    L("xóa byte", 0, "\xc6\x04\x07\x00\x48\xff\xc0\x48\x39\xd0\x75\xf4"),                                   // mov byte [rdi+rax],0; inc rax; cmp; jne
+    L("đổ word", 0, "\x66\x89\x1f\x48\x83\xc7\x02\x48\xff\xca\x75\xf4"),                                      // mov [rdi],bx; add rdi,2; dec rdx; jne
+    L("đổ SSE", 0, "\x0f\x11\x0c\x07\x48\x83\xc0\x10\x48\x39\xd0\x72\xf3"),
+    L("strlen", 0, "\x48\xff\xc0\x80\x3c\x06\x00\x75\xf7"),                                                    // inc rax; cmp byte [rsi+rax],0; jne
+    L("tìm word", 0, "\x48\x83\xc6\x02\x66\x39\x1e\x75\xf7"),                                                  // add rsi,2; cmp [rsi],bx; jne
+};
+static __attribute__((noinline)) int attempt(Cpu *x, bool jit, u8 *hole, int prot) { // 1: vấp trang cấm. x là trạng thái lúc xong hoặc lúc vấp
+    struct sigaction old, sa = { .sa_sigaction = on_fault, .sa_flags = SA_SIGINFO | SA_NODEFER };
+    volatile int got = 0;
+    if (hole) mprotect(hole, 4096, prot);
+    sync_cpu = jit ? &live : x;
+    sigaction(SIGSEGV, &sa, &old);
+    if (sigsetjmp(jb, 1)) { got = 1; if (jit) *x = live; }
+    else if (jit) run_jit(x);
+    else { Insn i; while (x->rip != END) { decode((void *)x->rip, x->rip, &i); execute(x, &i, x->rip + i.len); } }
+    sigaction(SIGSEGV, &old, NULL);
+    if (hole) mprotect(hole, 4096, PROT_READ | PROT_WRITE);
+    return got;
+}
+static int fill_loops(void) {
+    enum { AREA = 7 * 4096 };
+    u8 *m = mmap(NULL, 3 * AREA, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0), *was = m + AREA, *want = m + 2 * AREA; int bad = 0; u64 used_ = vg_opt_hits[OPT_CPU_IDIOM];
+    static Cpu a, b;
+    for (int on = 0; on < 2; on++) {
+        tso = on; jit_flush();
+        for (size_t kind = 0; kind < sizeof copies / sizeof *copies; kind++) {
+            code_at = start_at = p = code + 64 * kind; bytes(copies[kind].b, copies[kind].len); put_end();
+            for (int k = 0; k < 60; k++) {
+                u64 s = 4096 * (1 + rnd(3)) - rnd(700), d = rnd(3) ? s + rnd(200) - 100 : 4096 * (1 + rnd(3)) - rnd(700), n = rnd(k & 1 ? 150 : 1500); int hole = (int)rnd(9), prot = k & 1 ? PROT_NONE : PROT_READ;
+                if (kind == 4 || kind == 7) { n = (n | 15) + 1; if (hole >= 1 && hole <= 5) d &= ~15ull; } // một lượt ghi 16 byte vắt qua trang cấm: bản C ghi được một phần
+                if (kind == 3) n = (n | 7) + 1;
+                if (kind == 2) n = n / 4 + 1;
+                if (kind == 6) n = n / 2 + 1;
+                if (!n) n = 1;
+                for (int j = 0; j < AREA; j++) was[j] = (u8)(j * 131 + (j >> 7) + 1) | 1;
+                was[s + n] = 0; was[(s + n) | 1] = 0; was[(s + n) & ~1ull] = 0;
+                Cpu *c[2] = { &a, &b }; int got[2]; u64 rip[2];
+                for (int j = 0; j < 2; j++) {
+                    memcpy(m, was, AREA);
+                    Cpu *x = c[j]; *x = base; x->rip = (u64)start_at; x->r[RSI] = (u64)m + s; x->r[RDI] = (u64)m + d; x->r[RAX] = 0; x->r[RDX] = n; x->r[RBX] = 0; x->r[RCX] = 5; x->r[RSP] = (u64)data + 4096;
+                    if (kind == 9) x->r[RSI] &= ~1ull;
+                    got[j] = attempt(x, j, hole >= 1 && hole <= 5 ? m + 4096 * hole : NULL, prot); rip[j] = x->rip;
+                    if (!j) memcpy(want, m, AREA);
+                }
+                bool ok = got[0] == got[1] && !memcmp(want, m, AREA), early = rip[1] == (u64)start_at && rip[0] != rip[1]; // báo ở đầu vòng: các biến đếm là của đầu lượt đó
+                if (ok && !(got[0] && early)) ok = !memcmp(a.r, b.r, sizeof a.r) && !memcmp(a.x, b.x, sizeof a.x) && rip[0] == rip[1];
+                else if (ok) { // chạy tiếp bằng bộ chạy từng lệnh từ trạng thái đó thì phải vấp đúng chỗ kia
+                    attempt(&b, false, m + 4096 * hole, prot);
+                    ok = !memcmp(a.r, b.r, sizeof a.r) && a.rip == b.rip;
+                }
+                if (!ok && bad++ < 6) printf("  vòng \"%s\" tso %d: nguồn %llu đích %llu dài %llu trang cấm %d: vấp %d/%d rip %llx/%llx rax %llx/%llx rcx %llx/%llx nhớ %s\n", copies[kind].name, on, (long long)s, (long long)d, (long long)n, hole, got[0], got[1],
+                    (long long)(rip[0] - (u64)start_at), (long long)(rip[1] - (u64)start_at), (long long)a.r[RAX], (long long)b.r[RAX], (long long)a.r[RCX], (long long)b.r[RCX], memcmp(want, m, AREA) ? "khác" : "giống");
+            }
+        }
+    }
+    if (opt_on(OPT_CPU_IDIOM) && opt_on(OPT_CPU_FENCE) && !opt_on(OPT_CPU_CACHE) && vg_opt_hits[OPT_CPU_IDIOM] - used_ < 10) { printf("  chỉ nhận ra %d vòng\n", (int)(vg_opt_hits[OPT_CPU_IDIOM] - used_)); bad++; }
+    tso = false; jit_flush(); munmap(m, 3 * AREA);
+    return bad;
+}
 static int faults(void) {
     static const struct { const char *b; int len, at; } t[] = {
 #define F(s, a) { s, sizeof(s) - 1, a }
@@ -684,6 +755,7 @@ static int faults(void) {
 
 int main(int argc, char **argv) {
     decode_init(); rng = 88172645463325252ull;
+    snprintf(vg_root, sizeof vg_root, "%s", getenv("VIGIL_ROOT") ? getenv("VIGIL_ROOT") : "/tmp");
     int proc = argc > 2 && !strcmp(argv[1], "one") ? atoi(argv[2]) : 0;
     sum = mmap(NULL, sizeof *sum, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     struct sigaction sa = { .sa_sigaction = on_signal, .sa_flags = SA_NODEFER | SA_SIGINFO };
@@ -714,7 +786,7 @@ int main(int argc, char **argv) {
             return 2;
         }
         int bad = 0; u64 n = 0;
-        if (proc == 0) bad += approx_ops() + barriers() + faults() + drops() + self_move();
+        if (proc == 0) bad += approx_ops() + barriers() + faults() + fill_loops() + drops() + self_move();
         if (proc < 4) bad += crossing();
         if (proc == 0 || proc == 2) bad += threads();
         code_at = code; jit_flush();
@@ -726,7 +798,7 @@ int main(int argc, char **argv) {
             if (r == 0 && ++bad <= 6) { printf("SAI tiến trình %d hạt %#llx\n", proc, (long long)seed); show(); compare(&last_a, &last_b, true); fflush(stdout); }
             if (!(seed & 63)) { clock_gettime(CLOCK_MONOTONIC, &t); if ((double)(t.tv_sec - t0.tv_sec) + (double)(t.tv_nsec - t0.tv_nsec) * 1e-9 > limit) break; }
         }
-        sum->cases += n; sum->bad += (u64)bad; sum->blocks += blocks_made; sum->insns += insns_made; sum->bytes += host_bytes;
+        sum->cases += n; sum->bad += (u64)bad; sum->blocks += blocks_made; sum->insns += insns_made; sum->bytes += host_bytes; sum->hits += cache_hits; sum->saved += cache_saved;
         fflush(stdout);
         _exit(0);
     }
@@ -737,6 +809,7 @@ int main(int argc, char **argv) {
     if (getenv("COVER")) for (int k = 1; k < O_COUNT; k++) if (!sum->seen[k]) { printf("%s ", op_name[k]); none++; }
     if (none) printf("\n%d lệnh chưa gặp trong phần ngẫu nhiên\n", none);
     printf("đã dịch %llu khối, %llu lệnh x86, %.1f byte ARM mỗi lệnh (kể cả lối phụ, hằng số và bản sao lệnh)\n", (long long)sum->blocks, (long long)sum->insns, sum->insns ? (double)sum->bytes / (double)sum->insns : 0);
+    if (opt_on(OPT_CPU_CACHE)) printf("lưu mã: ghi %llu khối, dùng lại %llu khối\n", (long long)sum->saved, (long long)sum->hits);
     printf("jit_diff: %llu khối, %d sai\n", (long long)sum->cases, bad);
     return bad != 0;
 }

@@ -231,14 +231,14 @@ typedef struct { u64 vt; const char *what; i32 dofree, pad; } Exc;
 static u64 vt_exc[4][3]; // mỗi lớp: [0] chỗ của RTTI (không có), [1] hàm hủy, [2] what
 enum { E_EXC, E_CAST, E_TYPEID, E_NONRTTI };
 static u64 exc_make(Cpu *c, int kind, const char *s, bool copy) { Exc *e = P(Exc, 0); e->vt = (u64)&vt_exc[kind][1]; e->dofree = copy && s; e->what = copy && s ? strdup(s) : s; return (u64)e; }
-static void exc_done(Exc *e) { if (e->dofree) free((void *)e->what); e->what = NULL; e->dofree = 0; }
+static void exc_done(Exc *e) { if (e->dofree) any_free((void *)e->what); e->what = NULL; e->dofree = 0; }
 static u64 exc_copy(Cpu *c, int kind) { const Exc *s = P(Exc, 1); return exc_make(c, kind, s->what, s->dofree != 0); }
 static u64 exc_assign(Cpu *c) { Exc *d = P(Exc, 0); const Exc *s = P(Exc, 1); if (d != s) { exc_done(d); d->dofree = s->dofree && s->what; d->what = d->dofree ? strdup(s->what) : s->what; } return (u64)d; }
 FN(exc_dtor) { exc_done(P(Exc, 0)); return 0; }
 FN(exc_delete) { // hàm hủy trong bảng: cờ 1 là trả bộ nhớ, cờ 2 là cả mảng
     Exc *e = P(Exc, 0); u32 f = U32(1);
-    if (f & 2) { u64 *n = (u64 *)e - 1; for (u64 k = *n; k-- > 0;) exc_done(e + k); if (f & 1) free(n); return (u64)n; }
-    exc_done(e); if (f & 1) free(e);
+    if (f & 2) { u64 *n = (u64 *)e - 1; for (u64 k = *n; k-- > 0;) exc_done(e + k); if (f & 1) any_free(n); return (u64)n; }
+    exc_done(e); if (f & 1) any_free(e);
     return (u64)e;
 }
 FN(exc_what) { const Exc *e = P(Exc, 0); return (u64)(e->what ? e->what : "Unknown exception"); }

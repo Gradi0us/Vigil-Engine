@@ -26,6 +26,8 @@ extern const ScreenBackend screen_android;                                  // s
 #endif
 extern const ScreenBackend *screen_backend;                                 // đổi trước khi chương trình tạo cửa sổ
 extern int screen_poll_ms;                                                  // luồng đang chờ thông điệp tự dậy hỏi sự kiện sau chừng này
+bool screen_pad_read(int index, u32 *packet, void *xinput_gamepad);          // tay cầm số 0..3: kịch bản VIGIL_INPUT trước, rồi tới vigil_pad_read của máy. false: chưa cắm
+void screen_pad_rumble(int index, u16 low, u16 high);
 void screen_wake(void);                                                     // backend gọi khi vừa có sự kiện mới
 extern void (*audio_sink)(const void *pcm, u32 bytes, u32 hz, u32 channels, u32 bits); // NULL: im lặng, waveOut vẫn chạy đúng nhịp
 

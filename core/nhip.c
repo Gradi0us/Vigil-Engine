@@ -66,7 +66,7 @@ static void start(nt_conductor *c) {
 static void next(nt_conductor *c) {
     c->trying = -1;
     for (int i = 0; i < c->knobs; i++) if (c->verdict[i] == NT_UNTRIED) { c->trying = i; break; }
-    c->rounds = 0;
+    c->rounds = c->strikes = 0;
     c->g1 = c->g2 = 0;
     start(c);
 }
@@ -74,6 +74,7 @@ static void next(nt_conductor *c) {
 void nt_init(nt_conductor *c, int knobs, nt_config cfg) {
     memset(c, 0, sizeof(*c));
     c->cfg = cfg;
+    c->strikes_needed = 1;
     c->knobs = knobs < 0 ? 0 : knobs > NT_KNOBS ? NT_KNOBS : knobs;
     next(c);
 }
@@ -100,7 +101,10 @@ uint32_t nt_frame(nt_conductor *c, double ms) {
         c->mean[p] = c->kept[p] ? c->sum[p] / c->kept[p] : 0;
         c->frames = 0;
         if ((p == 1 || p == 2) && c->mean[p] > c->mean[0] * (1 + c->cfg.guard)) {
-            settle_verdict(c, NT_HARMFUL, 1 - c->mean[p] / c->mean[0]);
+            // Tắt ngay. Một đoạn chậm có thể chỉ vì máy bận, nên nơi nào nhiễu nhiều thì đòi lặp lại, và lặp lại nhiều hơn số vòng êm, mới kết là có hại.
+            if (++c->strikes >= c->strikes_needed && c->strikes > c->rounds * (c->strikes_needed > 1)) settle_verdict(c, NT_HARMFUL, 1 - c->mean[p] / c->mean[0]);
+            else if (c->strikes > c->cfg.max_rounds) settle_verdict(c, NT_OFF, 0);
+            else start(c);
         } else if (++c->part == 4) {
             double a = (c->mean[0] + c->mean[3]) / 2, b = (c->mean[1] + c->mean[2]) / 2, g = a > 0 ? 1 - b / a : 0;
             c->g1 += g;
@@ -127,7 +131,15 @@ void nt_retry(nt_conductor *c, int knob) {
     if (knob == c->trying) { next(c); return; }
     c->on &= ~(1u << knob);
     c->verdict[knob] = NT_UNTRIED;
-    if (idle) next(c); else start(c), c->rounds = 0, c->g1 = c->g2 = 0; // mốc A vừa đổi, đo lại từ đầu
+    if (idle) next(c); else start(c), c->rounds = c->strikes = 0, c->g1 = c->g2 = 0; // mốc A vừa đổi, đo lại từ đầu
+}
+
+void nt_preset(nt_conductor *c, int knob, nt_verdict v, double gain) {
+    if (knob < 0 || knob >= c->knobs || v == NT_UNTRIED) return;
+    c->verdict[knob] = v;
+    c->gain[knob] = gain;
+    if (v == NT_ON) c->on |= 1u << knob; else c->on &= ~(1u << knob);
+    next(c);
 }
 
 void nhip_pace_init(nhip_pacer *p, double interval_ms, double max_hold_ms) {

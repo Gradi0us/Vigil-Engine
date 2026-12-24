@@ -16,26 +16,47 @@ _Atomic u8 vg_opt[OPT_COUNT] = {
 };
 _Atomic u64 vg_opt_hits[OPT_COUNT], vg_opt_gain[OPT_COUNT];
 static const char *unit[OPT_COUNT];
+static u8 pinned[OPT_COUNT]; // 1: đặt bằng tệp, 2: đặt bằng VIGIL_OPT
 
 int opt_find(const char *name) { for (int k = 0; k < OPT_COUNT; k++) if (!strcasecmp(info[k].name, name)) return k; return -1; }
 void opt_unit(int id, const char *u) { unit[id] = u; }
+bool opt_pinned(int id) { return pinned[id] != 0; }
+void opt_info(int id, const char **name, bool *def, bool *live) { if (name) *name = info[id].name; if (def) *def = info[id].def; if (live) *live = info[id].live; }
+
+static void put(int k, bool on, u8 who) { if (pinned[k] <= who) { vg_opt[k] = on; pinned[k] = who; } }
+static void apply(char *s, u8 who) {
+    for (char *save, *p = strtok_r(s, ";, \t\r\n", &save); p; p = strtok_r(NULL, ";, \t\r\n", &save)) {
+        if (!strcasecmp(p, "tat") || !strcasecmp(p, "bat")) { for (int k = 0; k < OPT_COUNT; k++) put(k, p[0] == 'b' || p[0] == 'B', who); continue; }
+        char *eq = strchr(p, '='); if (eq) *eq = 0;
+        int k = opt_find(p);
+        if (k < 0) fprintf(stderr, "vigil: không có công tắc \"%s\"\n", p); else put(k, !eq || atoi(eq + 1) != 0, who);
+    }
+}
 __attribute__((constructor)) void opt_init(void) {
     static bool done;
     const char *e = getenv("VIGIL_OPT");
     if (done || !e) return;
     done = true;
     char s[1024]; snprintf(s, sizeof s, "%s", e);
-    for (char *save, *p = strtok_r(s, ";, ", &save); p; p = strtok_r(NULL, ";, ", &save)) {
-        if (!strcasecmp(p, "tat") || !strcasecmp(p, "bat")) { for (int k = 0; k < OPT_COUNT; k++) vg_opt[k] = p[0] == 'b' || p[0] == 'B'; continue; }
-        char *eq = strchr(p, '='); if (eq) *eq = 0;
-        int k = opt_find(p);
-        if (k < 0) fprintf(stderr, "vigil: không có công tắc \"%s\"\n", p); else vg_opt[k] = !eq || atoi(eq + 1) != 0;
-    }
+    apply(s, 2);
 }
+void opt_load(const char *path) {
+    FILE *f = fopen(path, "re");
+    char s[512];
+    if (!f) return;
+    while (fgets(s, sizeof s, f)) { char *c = strchr(s, '#'); if (c) *c = 0; apply(s, 1); }
+    fclose(f);
+}
+
+static int width(const char *s) { int n = 0; for (; *s; s++) n += (*s & 0xc0) != 0x80; return n; } // số chữ thật, vì printf canh cột theo byte
+static void cell(FILE *f, const char *s, int w) { int pad = w - width(s); fprintf(f, "%s%*s", s, pad > 0 ? pad : 0, ""); }
 void opt_report(FILE *f) {
-    fprintf(f, "%-14s %-4s %12s %16s  %s\n", "công tắc", "", "số lần", "tiết kiệm", "việc làm");
+    cell(f, "công tắc", 15); cell(f, "", 5); cell(f, "số lần", 14); cell(f, "tiết kiệm", 24); fprintf(f, "việc làm\n");
     for (int k = 0; k < OPT_COUNT; k++) {
-        char gain[48] = "-"; if (vg_opt_gain[k]) snprintf(gain, sizeof gain, "%llu %s", (unsigned long long)vg_opt_gain[k], unit[k] ? unit[k] : "");
-        fprintf(f, "%-14s %-4s %12llu %16s  %s\n", info[k].name, vg_opt[k] ? "bật" : "tắt", (unsigned long long)vg_opt_hits[k], gain, info[k].what);
+        char gain[48] = "-", hits[24];
+        if (vg_opt_gain[k]) snprintf(gain, sizeof gain, "%llu %s", (unsigned long long)vg_opt_gain[k], unit[k] ? unit[k] : "");
+        snprintf(hits, sizeof hits, "%llu", (unsigned long long)vg_opt_hits[k]);
+        cell(f, info[k].name, 15); cell(f, vg_opt[k] ? "bật" : "tắt", 5); cell(f, hits, 14); cell(f, gain, 24);
+        fprintf(f, "%s%s\n", info[k].what, pinned[k] == 2 ? " (đặt tay)" : pinned[k] ? " (đặt trong tệp)" : "");
     }
 }

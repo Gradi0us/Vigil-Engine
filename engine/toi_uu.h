@@ -3,6 +3,7 @@
 //
 //   VIGIL_OPT="cpu.cache=0;gpu.merge=1"   đặt tay       VIGIL_OPT=tat   tắt hết       VIGIL_OPT=bat   bật hết
 //   VIGIL_STATS=1 hoặc vigil-run --toi-uu  in bảng khi đóng chương trình
+//   Tệp cấu hình (nếu có): $VIGIL_ROOT/ProgramData/Vigil/toi-uu.txt hoặc VIGIL_OPT_FILE, mỗi dòng một công tắc "tên=0" hay "tên=1", # là chú thích. VIGIL_OPT thắng tệp.
 #pragma once
 #include "vg.h"
 #include <stdio.h>
@@ -31,7 +32,7 @@
     X(GPU_DEDUP,   "gpu.trung",    1, 1, "bỏ trạng thái và descriptor đặt lại y như cũ") \
     X(SYNC_PACE,   "nhip.deu",     1, 1, "giãn đều lúc đưa khung lên màn hình") \
     X(SYNC_BUFFER, "nhip.dem",     0, 1, "thêm một khung đệm để CPU và GPU chạy gối nhau") \
-    X(SYNC_PARK,   "nhip.ngu",     1, 1, "luồng quay vòng chờ thì cho ngủ, nhường nhân cho luồng có việc") \
+    X(SYNC_PARK,   "nhip.ngu",     0, 1, "luồng quay vòng chờ thì cho ngủ, nhường nhân cho luồng có việc") \
     X(SYNC_CORE,   "nhip.nhan",    0, 1, "xếp luồng nặng của khung lên nhân lớn") \
     X(SYNC_BATCH,  "nhip.nop",     1, 1, "gộp các lần nộp lệnh nhỏ cho GPU") \
     X(SYNC_LEAD,   "nhip.tuchon",  0, 0, "nhạc trưởng tự bật thử từng công tắc và giữ cái làm khung ngắn đi")
@@ -49,12 +50,21 @@ void opt_unit(int id, const char *unit);          // "byte", "lệnh", "lần ch
 void opt_init(void);                              // đọc VIGIL_OPT. Gọi lại nhiều lần không sao; tự chạy trước main
 int opt_find(const char *name);                   // -1 nếu không có
 void opt_report(FILE *f);
+void opt_load(const char *path);                  // đọc tệp cấu hình; không có tệp thì thôi. Không đụng công tắc đã đặt bằng VIGIL_OPT
+bool opt_pinned(int id);                          // người dùng đã đặt tay: nhạc trưởng không được đổi
+void opt_info(int id, const char **name, bool *def, bool *live);
 
 // ---- nhịp khung (dieu_phoi.c) ----
-// Nơi trình khung (dxgi, d3d9, d3d12, opengl, vulkan) gọi. Mọi hàm rẻ và gọi được từ nhiều luồng.
+// Nơi trình khung (dxgi, d3d9, d3d12, opengl, vulkan) gọi. Mọi hàm rẻ và gọi được từ nhiều luồng. Mọi mốc giờ là ns của CLOCK_MONOTONIC.
 void frame_present(void);                         // khung vừa được chương trình trình ra: chốt sổ khung này, mở sổ khung sau
 void frame_wait_gpu(u64 ns);                      // luồng chương trình vừa ngủ chờ GPU chừng này
 void frame_gpu_busy(u64 ns);                      // GPU vừa bận chừng này cho một khung
 void frame_submit(void);                          // một lần nộp lệnh
 int frame_depth(int wanted);                      // số khung được phép bay cùng lúc, theo nhip.dem
-i64 frame_next_time(i64 now, i64 period);         // mốc nên trình khung này, theo nhip.deu
+i64 frame_next_time(i64 now, i64 period);         // mốc nên trình khung này, theo nhip.deu. period: chu kỳ màn hình nhân interval của game, 0 là game không muốn chờ. Không bao giờ sớm hơn now; bên gọi tự ngủ
+void frame_gpu_name(const char *name);            // tên GPU, để nhạc trưởng nhớ kết quả riêng cho từng máy
+void frame_session(const char *exe);              // main.c gọi khi đã biết EXE và thư mục gốc
+void frame_report(FILE *f);                       // tóm tắt khung; không in gì nếu chương trình không vẽ khung nào
+// ---- luồng quay vòng chờ (nt_thread.c, theo nhip.ngu) ----
+void spin_pause(u32 n);                           // luồng vừa chạy n lệnh PAUSE liền nhau
+void spin_clock(void);                            // luồng vừa hỏi giờ

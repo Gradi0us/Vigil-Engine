@@ -383,14 +383,44 @@ F(SymFromAddrW) { u64 b; const char *n = near_export(arg(c, 1), &b); return n &&
 F(SymGetSymFromAddr64) { u64 b; const char *n = near_export(arg(c, 1), &b); u8 *o = P(u8, 3); if (!n || !o) return fail(c, 487); if (P(u64, 2)) *P(u64, 2) = arg(c, 1) - b; *(u64 *)(o + 8) = b; snprintf((char *)o + 28, *(u32 *)(o + 24), "%s", n); return 1; }
 F(SymGetLineFromAddr64) { return fail(c, 487); }
 F(SymGetLineFromAddrW64) { return fail(c, 487); }
-F(SymFromName) { return fail(c, 126); }
-F(SymEnumSymbols) { return fail(c, 126); }
+F(SymFromName) { // "module!tên" hoặc tên
+    const char *q = P(char, 1), *bang = q ? strchr(q, '!') : NULL; char mod[64] = ""; if (!q || !P(u8, 2)) return fail(c, E_PARAM); if (bang) { snprintf(mod, sizeof mod, "%.*s", (int)(bang - q), q); q = bang + 1; }
+    for (Module *m = modules; m; m = m->next) { size_t k = strlen(mod); if (k && (cmpin(m->name, mod, k) || (m->name[k] && m->name[k] != '.'))) continue; u64 at = module_proc(m, q, 0); if (at) return sym_put(c, at, NULL, P(u8, 2), q, at, false); }
+    return fail(c, 126); }
+F(SymEnumSymbols) { // (tiến trình, gốc module, mẫu, hàm gọi lại, tham số): mọi hàm xuất khớp mẫu
+    Module *m = module_at(arg(c, 1)); u32 size = 0; u32 *e = m ? pe_dir(m, 0, &size) : NULL; if (!e || size < 40) return fail(c, 126); const char *pat = P(char, 2); u64 fn = arg(c, 3), ctx = arg(c, 4); u8 o[88 + 512]; if (pat && strchr(pat, '!')) pat = strchr(pat, '!') + 1;
+    u32 count = e[6], nm = e[8]; if ((u64)nm + 4ull * count > m->size) return fail(c, E_BADDATA); const u8 *b = (const u8 *)m->base;
+    for (u32 i = 0; i < count; i++) { u32 n; memcpy(&n, b + nm + 4 * i, 4); if (n >= m->size) continue; const char *t = (const char *)b + n; if (pat && *pat && !wild_match(pat, t)) continue; u64 at = module_proc(m, t, 0); if (!at) continue; memset(o, 0, sizeof o); *(u32 *)(void *)o = 88; *(u32 *)(void *)(o + 80) = 512; sym_put(c, at, NULL, o, t, at, false); if (!(u32)guest_call(c, fn, 3, (u64[]){ (u64)o, 0, ctx })) break; }
+    return 1; }
 F(StackWalk64) { // đi lùi một khung bằng bảng unwind
     u8 *s = P(u8, 3), *x = P(u8, 4); u64 pc, base = 0, fe, hd = 0, est = 0; if (U32(0) != 0x8664 || !s || !x) return fail(c, E_PARAM); u64 *f = (u64 *)(void *)s; u64 *rip = (u64 *)(void *)(x + 0xF8), *rsp = (u64 *)(void *)(x + 0x98), *rbp = (u64 *)(void *)(x + 0xA0);
     if (f[17]) { pc = *rip; if (!pc) return 0; fe = WIN("RtlLookupFunctionEntry", pc, (u64)&base, 0); if (fe) WIN("RtlVirtualUnwind", 0, base, pc, fe, (u64)x, (u64)&hd, (u64)&est, 0); else { if (bad_ptr(*rsp, 8, false)) return 0; *rip = *(u64 *)*rsp; *rsp += 8; } }
     pc = *rip; if (!pc || !module_at(pc)) return 0; f[17]++; f[0] = pc; ((u32 *)s)[3] = 3; f[4] = *rbp; ((u32 *)s)[11] = 3; f[6] = *rsp; ((u32 *)s)[15] = 3; fe = WIN("RtlLookupFunctionEntry", pc, (u64)&base, 0); f[10] = fe; u8 keep[1232] __attribute__((aligned(16))); memcpy(keep, x, sizeof keep); u64 t = 0; if (fe) { WIN("RtlVirtualUnwind", 0, base, pc, fe, (u64)keep, (u64)&hd, (u64)&est, 0); t = *(u64 *)(void *)(keep + 0xF8); } f[2] = t; ((u32 *)s)[7] = 3; return 1;
 }
-F(MiniDumpWriteDump) { return fail(c, 0x80070032u); }
+// Tệp MDMP tối thiểu mà WinDbg và breakpad đọc được: máy, danh sách module, luồng gây lỗi (thanh ghi và ngăn xếp), bản ghi ngoại lệ
+typedef struct { u8 *b; size_t n, cap; } Dump;
+static u32 dump_put(Dump *d, const void *p, size_t n) { size_t at = (d->n + 7) & ~(size_t)7; if (at + n > d->cap) d->b = realloc(d->b, d->cap = (at + n) * 2); memset(d->b + d->n, 0, at - d->n); if (p) memcpy(d->b + at, p, n); else memset(d->b + at, 0, n); d->n = at + n; return (u32)at; }
+static u32 dump_name(Dump *d, const char *s) { u16 t[1024]; u32 n = (u32)a2w(s, -1, t + 2, 1000), bytes; if (n > 999) n = 999; bytes = n * 2; memcpy(t, &bytes, 4); return dump_put(d, t, 6 + n * 2); }
+F(MiniDumpWriteDump) {
+    int fd = handle_fd(arg(c, 2)); void *info = P(void, 4); if (fd < 0) return fail(c, 0x80070006u);
+    enum { STREAMS = 5 }; Dump d = { 0 }; u32 dir = dump_put(&d, NULL, 32 + 12 * STREAMS) + 32, k = 0;
+#define STREAM(type, at, len) do { u32 v_[3] = { type, len, at }; memcpy(d.b + dir + 12 * k++, v_, 12); } while (0)
+    u8 sys[56] = { 9, 0, 6 }; sys[6] = (u8)sysconf(_SC_NPROCESSORS_ONLN); sys[7] = 1; { u32 v[5] = { 10, 0, 19045, 2, 0 }; memcpy(sys + 8, v, 20); } u32 csd = dump_name(&d, ""); memcpy(sys + 24, &csd, 4); u32 at = dump_put(&d, sys, 56); STREAM(7, at, 56);
+    u32 n = 0; for (Module *m = modules; m; m = m->next) n++;
+    u32 list = dump_put(&d, NULL, 8 + 108 * (size_t)n), i = 0; memcpy(d.b + list + 4, &n, 4); // danh sách bắt đầu ở +4 để phần tử thẳng hàng 8
+    for (Module *m = modules; m && i < n; m = m->next, i++) { u8 e[108] = { 0 }; const u8 *b = (const u8 *)m->base; u32 stamp, size = (u32)m->size, name = dump_name(&d, m->path); memcpy(&stamp, b + *(const u32 *)(const void *)(b + 60) + 8, 4); memcpy(e, &m->base, 8); memcpy(e + 8, &size, 4); memcpy(e + 16, &stamp, 4); memcpy(e + 20, &name, 4); memcpy(d.b + list + 8 + 108 * (size_t)i, e, 108); }
+    STREAM(4, list + 4, 4 + 108 * n);
+    u8 ctx[1232] __attribute__((aligned(16))) = { 0 }; u64 *ex = info ? *(u64 **)(void *)((u8 *)info + 4) : NULL; u32 tid = info ? *(u32 *)info : self->id; // MINIDUMP_EXCEPTION_INFORMATION gói sát 4 byte: luồng, EXCEPTION_POINTERS*, cờ
+    if (ex) memcpy(ctx, (void *)ex[1], 1232); else WIN("RtlCaptureContext", (u64)ctx);
+    u32 cat = dump_put(&d, ctx, 1232); u64 sp = *(u64 *)(void *)(ctx + 0x98), top = self->stack_high; if (sp < self->stack_low || sp >= top) sp = c->r[RSP]; if (top - sp > 1 << 20) top = sp + (1 << 20);
+    u32 sat = dump_put(&d, (void *)sp, top - sp), sn = (u32)(top - sp); u8 th[52] = { 1 }; u32 cn = 1232; memcpy(th + 4, &tid, 4); memcpy(th + 20, &c->gs, 8); memcpy(th + 28, &sp, 8); memcpy(th + 36, &sn, 4); memcpy(th + 40, &sat, 4); memcpy(th + 44, &cn, 4); memcpy(th + 48, &cat, 4); at = dump_put(&d, th, 52); STREAM(3, at, 52);
+    u8 mem[20] = { 1 }; memcpy(mem + 4, &sp, 8); memcpy(mem + 12, &sn, 4); memcpy(mem + 16, &sat, 4); at = dump_put(&d, mem, 20); STREAM(5, at, 20);
+    if (ex) { u8 x[168] = { 0 }; memcpy(x, &tid, 4); memcpy(x + 8, (void *)ex[0], 152); memcpy(x + 160, &cn, 4); memcpy(x + 164, &cat, 4); at = dump_put(&d, x, 168); STREAM(6, at, 168); }
+#undef STREAM
+    u32 head[8] = { 0x504d444d, 0xa793, k, dir, 0, (u32)time(NULL), 0, 0 }; memcpy(d.b, head, 32);
+    size_t done = 0; while (done < d.n) { ssize_t r = write(fd, d.b + done, d.n - done); if (r <= 0) { if (r < 0 && errno == EINTR) continue; break; } done += (size_t)r; }
+    bool ok = done == d.n; free(d.b); return ok ? 1 : fail(c, 0x80070070u); // hàm này báo lỗi bằng HRESULT
+}
 F(ImageNtHeader) { return win_call(c, "ntdll", "RtlImageNtHeader", 1, (u64[]){ arg(c, 0) }); }
 F(ImageDirectoryEntryToData) { return win_call(c, "ntdll", "RtlImageDirectoryEntryToData", 4, (u64[]){ arg(c, 0), U32(1), U32(2), arg(c, 3) }); }
 F(ImageDirectoryEntryToDataEx) { if (P(u64, 4)) *P(u64, 4) = 0; return win_call(c, "ntdll", "RtlImageDirectoryEntryToData", 4, (u64[]){ arg(c, 0), U32(1), U32(2), arg(c, 3) }); }

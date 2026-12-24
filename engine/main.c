@@ -1,5 +1,6 @@
 // vigil-run: mở một EXE Windows x64.
 #include "nt_ext.h"
+#include "toi_uu.h"
 #include <signal.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -16,7 +17,9 @@ static void usage(void) {
          "  --interp        chạy từng lệnh, không dịch sang ARM64 (chậm, để đối chiếu)\n"
          "  --tso           giữ thứ tự ghi nhớ kiểu x86 ngay từ đầu, không chờ tới luồng thứ hai\n"
          "  --trace         in mọi lời gọi Windows API ra stderr\n"
-         "  --stats         in thống kê khi xong");
+         "  --stats         in thống kê khi xong\n"
+         "  --toi-uu        in bảng các lớp tối ưu và tóm tắt khung khi xong (như VIGIL_STATS=1)\n"
+         "  --opt DANHSACH  bật tắt lớp tối ưu, ví dụ \"gpu.gop=0;nhip.dem=1\", \"tat\", \"bat\" (như VIGIL_OPT)");
 }
 
 // Ghép tham số theo đúng luật tách dòng lệnh của Windows
@@ -72,8 +75,10 @@ static void split_line(const char *s) {
 
 
 static struct timespec began;
+static bool opt_table;
 void main_report(void);
 void main_report(void) {
+    if (opt_table) { frame_report(stderr); opt_report(stderr); }
     if (!opt_stats) return;
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
@@ -92,6 +97,15 @@ static _Noreturn void run(const char *exe, bool check, bool force_tso) {
     if (!main_module->entry) die("EXE không có điểm vào");
     process_exit((u32)guest_call(&self->cpu, main_module->entry, 1, &peb));
 }
+static void opt_begin(const char *exe) { // thư mục gốc đã biết
+    const char *f = getenv("VIGIL_OPT_FILE"), *s = getenv("VIGIL_STATS"), *r = getenv("VIGIL_ROOT"), *h = getenv("HOME");
+    char path[1200];
+    if (vg_root[0]) r = vg_root;
+    if (r && *r) snprintf(path, sizeof(path), "%s/ProgramData/Vigil/toi-uu.txt", r); else snprintf(path, sizeof(path), "%s/.vigil/c/ProgramData/Vigil/toi-uu.txt", h && *h ? h : "/tmp");
+    opt_load(f && *f ? f : path);
+    if (s && *s && strcmp(s, "0")) opt_table = true;
+    frame_session(exe);
+}
 static void begin(void) { clock_gettime(CLOCK_MONOTONIC, &began); signal(SIGPIPE, SIG_IGN); run_init(); shared_page_init(); }
 
 // Tiến trình con: mọi thứ nằm trong gói khởi động mà mẹ đưa qua một fd
@@ -101,6 +115,7 @@ static _Noreturn void run_child(int fd) {
     opt_interp = b.interp; opt_stats = b.stats;
     cmdline_utf8 = b.line ? b.line : "";
     split_line(cmdline_utf8);
+    opt_begin(b.exe);
     begin();
     proc_start_handles();
     if (b.script) { u32 r; proc_begin(); r = cmd_main(b.script); proc_end(r); _exit(r & 255 ? (int)(r & 255) : r != 0); }
@@ -119,6 +134,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--tso")) force_tso = true;
         else if (!strcmp(a, "--trace")) trace_api = true;
         else if (!strcmp(a, "--stats")) opt_stats = true;
+        else if (!strcmp(a, "--toi-uu")) { opt_table = true; setenv("VIGIL_STATS", "1", 1); } // tiến trình con cũng in
+        else if (!strcmp(a, "--opt") && i + 1 < argc) setenv("VIGIL_OPT", argv[++i], 1);
         else { usage(); return strcmp(a, "--help") ? 2 : 0; }
     }
     if (i == argc) { usage(); return 2; }
@@ -130,9 +147,11 @@ int main(int argc, char **argv) {
         if (!realpath(vg_root, full) || strlen(full) >= sizeof(vg_root)) die("không dùng được thư mục %s", vg_root);
         strcpy(vg_root, full);
     }
-    begin();
     char exe[4096], win[1100];
     if (!realpath(argv[i], exe)) die("không mở được %s", argv[i]);
+    opt_init();
+    opt_begin(exe);
+    begin();
     path_win(exe, win, sizeof(win));
     g_argc = argc - i;
     g_argv = argv + i;

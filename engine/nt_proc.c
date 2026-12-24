@@ -457,6 +457,21 @@ F(ResetEvent) { Shared *x = shared_get(arg(c, 0)); return x ? shared_op(c, x, S_
 F(PulseEvent) { Shared *x = shared_get(arg(c, 0)); return x ? shared_op(c, x, S_EVENT, 2) : NEXT(PulseEvent); }
 F(ReleaseMutex) { Shared *x = shared_get(arg(c, 0)); return x ? shared_op(c, x, S_MUTEX, 0) : NEXT(ReleaseMutex); }
 F(ReleaseSemaphore) { Shared *x = shared_get(arg(c, 0)); return x ? shared_op(c, x, S_SEMAPHORE, 0) : NEXT(ReleaseSemaphore); }
+// Lối vào của ntdll: đối tượng dùng chung giữa các tiến trình đi cùng một đường với bản kernel32, còn lại về nt_thread.c
+static i64 nt_deadline(const i64 *t) { // đơn vị 100 ns; âm là tương đối, dương là giờ thật
+    if (!t) return -1;
+    if (*t <= 0) return now_ns() - *t * 100;
+    struct timespec r; clock_gettime(CLOCK_REALTIME, &r); i64 left = *t - 116444736000000000ll - ((i64)r.tv_sec * 10000000 + r.tv_nsec / 100);
+    return now_ns() + (left > 0 ? left * 100 : 0);
+}
+static u64 nt_result(Cpu *c, u64 ok) { return ok ? 0 : *(u32 *)(c->gs + TEB_ERR) == E_NOTOWNER ? 0xC0000046u : *(u32 *)(c->gs + TEB_ERR) == E_POSTS ? 0xC0000047u : 0xC0000008u; }
+#define NT_OP(n, type, op) F(n) { Shared *x = shared_get(arg(c, 0)); if (!x) return NEXT(n); if (type != S_SEMAPHORE && arg(c, 1)) *P(u32, 1) = 0; return nt_result(c, shared_op(c, x, type, op)); }
+NT_OP(NtSetEvent, S_EVENT, 0) NT_OP(NtPulseEvent, S_EVENT, 2) NT_OP(NtReleaseMutant, S_MUTEX, 0) NT_OP(NtReleaseSemaphore, S_SEMAPHORE, 0)
+F(NtResetEvent) { Shared *x = shared_get(arg(c, 0)); if (!x) return NEXT(NtResetEvent); if (arg(c, 1)) *P(u32, 1) = 0; return nt_result(c, shared_op(c, x, S_EVENT, 1)); }
+F(NtClearEvent) { Shared *x = shared_get(arg(c, 0)); return x ? nt_result(c, shared_op(c, x, S_EVENT, 1)) : NEXT(NtClearEvent); }
+static u64 nt_wait_code(u32 r) { return r == WAIT_TIMEOUT ? 0x102 : r == ~0u ? 0xC0000008u : r; }
+F(NtWaitForSingleObject) { Shared *x = shared_get(arg(c, 0)); if (!x) return NEXT(NtWaitForSingleObject); u32 r = sync_wait(x->s, nt_deadline(P(i64, 2)), U32(1) & 0xff); obj_put(&x->o); return nt_wait_code(r); }
+F(NtWaitForMultipleObjects) { u32 n = U32(0); return any_shared(n, P(u64, 1)) ? nt_wait_code((u32)mixed_wait(c, n, P(u64, 1), !(U32(2) & 0xff) && n > 1, nt_deadline(P(i64, 4)), U32(3) & 0xff)) : NEXT(NtWaitForMultipleObjects); }
 F(SignalObjectAndWait) {
     Shared *a = shared_get(arg(c, 0)), *b = shared_get(arg(c, 1));
     if (!a && !b) return NEXT(SignalObjectAndWait);
@@ -1434,5 +1449,7 @@ const Api api_proc[] = {
     K(CreatePipe) K2(CreateNamedPipe) K(ConnectNamedPipe) K(DisconnectNamedPipe) K2(WaitNamedPipe) K(PeekNamedPipe) K(SetNamedPipeHandleState) K2(GetNamedPipeHandleState) K(GetNamedPipeInfo) K(TransactNamedPipe) K2(CallNamedPipe)
     K(GetNamedPipeClientProcessId) K(GetNamedPipeServerProcessId) K(GetNamedPipeClientSessionId) K(GetNamedPipeServerSessionId) V(ImpersonateNamedPipeClient)
     K2(CreateJobObject) K2(OpenJobObject) K(AssignProcessToJobObject) K(IsProcessInJob) K(SetInformationJobObject) K(QueryInformationJobObject) K(TerminateJobObject)
+#define NZ(n) { "ntdll", "Nt" #n, f_Nt##n, NULL }, { "ntdll", "Zw" #n, f_Nt##n, NULL },
+    NZ(SetEvent) NZ(ResetEvent) NZ(ClearEvent) NZ(PulseEvent) NZ(ReleaseMutant) NZ(ReleaseSemaphore) NZ(WaitForSingleObject) NZ(WaitForMultipleObjects)
     { NULL, NULL, NULL, NULL }
 };

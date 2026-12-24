@@ -1,5 +1,6 @@
 // Phần còn lại của user32 (màn hình, tài nguyên, bộ nhớ tạm, chữ), các DLL nhỏ quanh nó, giờ của winmm (tiếng ở nt_snd.c), xinput, và bảng api_gui.
 #define GUI_INTERNAL
+#include "nt_ext.h"
 #include "screen.h"
 #include <ctype.h>
 #include <errno.h>
@@ -323,7 +324,6 @@ API(user32_GetKeyboardLayoutList) { if (I32(0) > 0 && P(u64, 1)) *P(u64, 1) = 0x
 API(user32_GetKeyboardLayoutNameA) { put_ascii(P(u8, 0), "00000409", false); return 1; }
 API(user32_GetKeyboardLayoutNameW) { put_ascii(P(u8, 0), "00000409", true); return 1; }
 API(user32_GetKeyboardType) { return U32(0) == 0 ? 4 : U32(0) == 2 ? 12 : 0; }
-API(user32_GetRawInputBuffer) { if (P(u32, 1)) *P(u32, 1) = 0; return 0; }
 API(user32_GetRawInputDeviceList) { // RAWINPUTDEVICELIST: handle, loại
     u32 *n = P(u32, 1); u64 *o = P(u64, 0);
     if (!o || *n < 2) { if (o) set_err(c, 122); *n = 2; return o ? ~0u : 0; }
@@ -452,26 +452,202 @@ static u64 rhook(__attribute__((unused)) Cpu *c) { return 0x90001; }
 static u64 rstation(__attribute__((unused)) Cpu *c) { return 0x80; }
 static u64 rdesk(__attribute__((unused)) Cpu *c) { return 0x84; }
 static u64 rfail(__attribute__((unused)) Cpu *c) { return 0x80004005u; }                      // E_FAIL
-// Tay cầm: Android đưa vào qua vigil_pad (android/screen_android.c); bản chạy trên máy bàn không có hai hàm này thì coi như chưa cắm
-bool vigil_pad_read(int index, u32 *packet, void *xinput_gamepad) __attribute__((weak));
-void vigil_pad_rumble(int index, u16 low, u16 high) __attribute__((weak));
-static u32 pad_get(Cpu *c, u32 *packet, void *pad) { // mã lỗi Windows; 12 byte XINPUT_GAMEPAD
-    if (U32(0) > 3) return 160; // ERROR_BAD_ARGUMENTS
-    return vigil_pad_read && vigil_pad_read(I32(0), packet, pad) ? 0 : 1167; // ERROR_DEVICE_NOT_CONNECTED
+// ==== tay cầm: XInput và joy* của winmm, cùng đọc screen_pad_read ====
+typedef struct { u16 buttons; u8 trig[2]; i16 axis[4]; } XPad; // XINPUT_GAMEPAD
+static _Atomic bool pad_muted;                                  // XInputEnable(FALSE): cần về giữa, không rung
+static u32 pad_get(u32 i, u32 *packet, XPad *pad) { // mã lỗi Windows
+    if (i > 3) return 160; // ERROR_BAD_ARGUMENTS
+    if (!screen_pad_read((int)i, packet, pad)) return 1167; // ERROR_DEVICE_NOT_CONNECTED
+    if (pad_muted) *pad = (XPad){ 0 };
+    return 0;
 }
-static u64 pad_here(Cpu *c) { u32 n; u8 pad[12]; return pad_get(c, &n, pad); }
-static u64 pad_state(Cpu *c) { u32 n = 0, e; u8 pad[12] = { 0 }; if (!arg(c, 1)) return 160; if (!(e = pad_get(c, &n, pad))) { memcpy(P(u8, 1), &n, 4); memcpy(P(u8, 1) + 4, pad, 12); } return e; }
-static u64 pad_rumble(Cpu *c) { u64 e = pad_here(c); if (!arg(c, 1)) return 160; if (!e && vigil_pad_rumble) vigil_pad_rumble(I32(0), P(u16, 1)[0], P(u16, 1)[1]); return e; }
+static u64 pad_here(Cpu *c) { u32 n; XPad pad; return pad_get(U32(0), &n, &pad); }
+static u64 pad_state_of(Cpu *c, bool guide) { u32 n = 0; XPad pad; if (!arg(c, 1)) return 160; const u32 e = pad_get(U32(0), &n, &pad); if (e) return e; if (!guide) pad.buttons &= (u16)~0x400; memcpy(P(u8, 1), &n, 4); memcpy(P(u8, 1) + 4, &pad, 12); return 0; }
+static u64 pad_state(Cpu *c) { return pad_state_of(c, false); }
+static u64 pad_state_ex(Cpu *c) { return pad_state_of(c, true); } // có cả nút giữa
+static u64 pad_rumble(Cpu *c) { const u64 e = pad_here(c); if (!arg(c, 1)) return 160; if (!e && !pad_muted) screen_pad_rumble(I32(0), P(u16, 1)[0], P(u16, 1)[1]); return e; }
+static u64 pad_enable(Cpu *c) { pad_muted = !U32(0); if (pad_muted) for (int i = 0; i < 4; i++) screen_pad_rumble(i, 0, 0); return 0; }
 static u64 pad_caps(Cpu *c) { // tay cầm thường, đủ nút, cần và rung
-    static const u8 caps[20] = { 1, 1, 0, 0, 0xff, 0xf3, 0xff, 0xff, 0xc0, 0xff, 0xc0, 0xff, 0xc0, 0xff, 0xc0, 0xff, 0xff, 0xff, 0xff, 0xff };
+    static const u8 caps[20] = { 1, 1, 1, 0, 0xff, 0xf3, 0xff, 0xff, 0xc0, 0xff, 0xc0, 0xff, 0xc0, 0xff, 0xc0, 0xff, 0xff, 0xff, 0xff, 0xff };
     u64 e = pad_here(c); if (!arg(c, 2)) return 160; if (!e) memcpy(P(u8, 2), caps, 20); return e;
 }
 static u64 pad_battery(Cpu *c) { u64 e = pad_here(c); if (!arg(c, 2)) return 160; if (!e) { P(u8, 2)[0] = 1; P(u8, 2)[1] = 3; } return e; } // cắm dây, đầy
-static u64 pad_key(Cpu *c) { u64 e = U32(0) == 255 ? (c->r[RCX] = 0, pad_here(c)) : pad_here(c); return e ? e : 4306; } // ERROR_EMPTY: không giữ lịch sử phím
+static u64 pad_key(Cpu *c) { // (số hoặc 255, dành riêng, XINPUT_KEYSTROKE): so với lần hỏi trước, giữ thì lặp như bàn phím
+    static const u16 bit_vk[16] = { 0x5810, 0x5811, 0x5812, 0x5813, 0x5814, 0x5815, 0x5816, 0x5817, 0x5805, 0x5804, 0, 0, 0x5800, 0x5801, 0x5802, 0x5803 };
+    static struct { u64 held; double next[34]; } was[4]; static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    u8 *o = P(u8, 2); const u32 want = U32(0); u32 err = 1167;
+    if (!o || (want > 3 && want != 255)) return 160;
+    for (u32 i = want == 255 ? 0 : want; i < (want == 255 ? 4 : want + 1); i++) {
+        u32 n; XPad p;
+        if (pad_get(i, &n, &p)) continue;
+        err = 4306; // ERROR_EMPTY
+        u64 now = p.buttons & 0xf3ffu; u16 vk[34] = { 0 };
+        memcpy(vk, bit_vk, sizeof(bit_vk));
+        for (int k = 0; k < 2; k++) { vk[16 + k] = (u16)(0x5806 + k); if (p.trig[k] > 30) now |= 1ull << (16 + k); }
+        for (int k = 0; k < 2; k++) { // hướng cần: lên, xuống, phải, trái, rồi bốn góc
+            const int x = p.axis[k * 2], y = p.axis[k * 2 + 1], dx = x > 7849 ? 1 : x < -7849 ? -1 : 0, dy = y > 7849 ? 1 : y < -7849 ? -1 : 0;
+            static const i8 slot[3][3] = { { 7, 1, 6 }, { 3, -1, 2 }, { 4, 0, 5 } }; // [dy + 1][dx + 1]
+            for (int s = 0; s < 8; s++) vk[18 + k * 8 + s] = (u16)(0x5820 + k * 16 + s);
+            if (slot[dy + 1][dx + 1] >= 0) now |= 1ull << (18 + k * 8 + slot[dy + 1][dx + 1]);
+        }
+        const double t = screen_ms();
+        pthread_mutex_lock(&mu);
+        for (int b = 0; b < 34; b++) {
+            const bool down = now >> b & 1, old = was[i].held >> b & 1; u16 flags;
+            if (down && !old) flags = 1, was[i].next[b] = t + 400;                          // XINPUT_KEYSTROKE_KEYDOWN
+            else if (!down && old) flags = 2;                                               // KEYUP
+            else if (down && t >= was[i].next[b]) flags = 5, was[i].next[b] = t + 100;      // giữ: KEYDOWN | REPEAT
+            else continue;
+            if (down) was[i].held |= 1ull << b; else was[i].held &= ~(1ull << b);
+            pthread_mutex_unlock(&mu);
+            const u16 v[3] = { vk[b], 0, flags };
+            memcpy(o, v, 6); o[6] = (u8)i; o[7] = 0;
+            return 0;
+        }
+        pthread_mutex_unlock(&mu);
+    }
+    return err;
+}
 static u64 pad_audio(Cpu *c) { u64 e = pad_here(c); if (!e) { if (P(u32, 2)) *P(u32, 2) = 0; if (P(u32, 4)) *P(u32, 4) = 0; } return e; }
+static u64 pad_guids(Cpu *c) { u64 e = pad_here(c); if (!e) { if (P(u8, 1)) memset(P(u8, 1), 0, 16); if (P(u8, 2)) memset(P(u8, 2), 0, 16); } return e; }
+static u64 joy_pos(Cpu *c) { // JOYINFO: X, Y, Z, bốn nút đầu
+    u32 n, *o = P(u32, 1); XPad p;
+    if (U32(0) > 15 || !o) return 165; // JOYERR_PARMS
+    if (pad_get(U32(0), &n, &p)) return 167;
+    o[0] = (u32)(p.axis[0] + 32768); o[1] = (u32)(32767 - p.axis[1]); o[2] = (u32)(32767 + (p.trig[0] - p.trig[1]) * 32767 / 255); o[3] = p.buttons >> 12;
+    return 0;
+}
+static u64 joy_pos_ex(Cpu *c) { // JOYINFOEX 52 byte
+    static const u16 bit[10] = { 0x1000, 0x2000, 0x4000, 0x8000, 0x100, 0x200, 0x20, 0x10, 0x40, 0x80 };
+    static const u16 hat[16] = { 65535, 0, 18000, 65535, 27000, 31500, 22500, 27000, 9000, 4500, 13500, 9000, 65535, 0, 18000, 65535 };
+    u32 n, *o = P(u32, 1), b = 0; XPad p;
+    if (U32(0) > 15 || !o || o[0] < 52) return 165;
+    if (pad_get(U32(0), &n, &p)) return 167;
+    for (int i = 0; i < 10; i++) if (p.buttons & bit[i]) b |= 1u << i;
+    const u32 v[10] = { (u32)(p.axis[0] + 32768), (u32)(32767 - p.axis[1]), (u32)(32767 + (p.trig[0] - p.trig[1]) * 32767 / 255), (u32)(p.axis[3] * -1 + 32767), (u32)(p.axis[2] + 32768), 0, b, (u32)__builtin_popcount(b), hat[p.buttons & 15], 0 };
+    memcpy(o + 2, v, 40); o[12] = 0;
+    return 0;
+}
+static u64 joy_caps(Cpu *c, bool wide) { // JOYCAPS
+    u8 *o = P(u8, 1); const u32 full = wide ? 728 : 404; const size_t k = wide ? 2 : 1; u8 b[728] = { 0 }; u32 n; XPad p;
+    if (!o || U32(0) > 15) return 165;
+    if (pad_get(U32(0), &n, &p)) return 167;
+    const u16 id[2] = { 0x45e, 0x28e }; const u32 v[19] = { 0, 65535, 0, 65535, 0, 65535, 10, 10, 1000, 0, 65535, 0, 65535, 0, 0, 0, 0, 0x1f, 6 }, tail[2] = { 5, 32 }; // Z, R, U, POV bốn hướng và tám hướng
+    memcpy(b, id, 4); put_ascii(b + 4, "Microsoft PC-joystick driver", wide); memcpy(b + 4 + 32 * k, v, 76); memcpy(b + 80 + 32 * k, tail, 8);
+    memcpy(o, b, MIN(U32(2), full));
+    return 0;
+}
+static u64 joy_caps_a(Cpu *c) { return joy_caps(c, false); }
+static u64 joy_caps_w(Cpu *c) { return joy_caps(c, true); }
+// ==== phần hay dùng còn lại của user32 ====
+API(user32_EnumDisplaySettingsExA) { return enum_settings(c, false); }
+API(user32_EnumDisplaySettingsExW) { return enum_settings(c, true); }
+extern _Atomic u32 gui_last_input;                    // nt_user.c
+API(user32_GetLastInputInfo) { u32 *o = P(u32, 0); if (!o || o[0] != 8) return 0; o[1] = gui_last_input ? gui_last_input : (u32)(u64)screen_ms(); return 1; }
+API(user32_GetCurrentInputMessageSource) { u32 *o = P(u32, 0); if (!o) return 0; o[0] = 0; o[1] = 0; return 1; } // loại thiết bị, nguồn: không rõ
+API(user32_GetPriorityClipboardFormat) { const u32 *f = P(u32, 0); if (!clip_n && !clip_str) return 0; for (int i = 0; i < I32(1); i++) for (int k = 0; k < clip_n; k++) if (clip[k].fmt == f[i] || (text_format(f[i]) && text_format(clip[k].fmt))) return f[i]; return ~0u; }
+API(user32_GetGuiResources) { return U32(1) == 0 ? 64 : U32(1) == 1 ? 32 : 0; }
+API(user32_IsCharLowerA) { return islower((int)arg(c, 0) & 127) != 0; }
+API(user32_IsCharUpperA) { return isupper((int)arg(c, 0) & 127) != 0; }
+API(user32_CharToOemW) { const u16 *s = P(u16, 0); w2a(s, -1, P(char, 1), wlen(s) * 3 + 1); return 1; }
+API(user32_OemToCharW) { const char *s = P(char, 0); a2w(s, -1, P(u16, 1), strlen(s) + 1); return 1; }
+API(user32_CharToOemBuffA) { memmove(P(char, 1), P(char, 0), U32(2)); return 1; }
+static u64 icon_info_ex(Cpu *c, bool wide) { // ICONINFOEX: phần đầu như ICONINFO, sau đó là số và tên trong tài nguyên
+    extern u64 user32_GetIconInfo(Cpu *); u8 *o = P(u8, 1); u32 size; u8 b[32]; u64 a[4] = { arg(c, 0), (u64)b };
+    memcpy(&size, o, 4);
+    if (size != (wide ? 1080u : 560u)) { set_err(c, 87); return 0; }
+    if (!(u32)gcall(api_address("user32", "GetIconInfo"), 2, a[0], a[1])) return 0;
+    memset(o + 4, 0, size - 4); memcpy(o + 4, b, 12); memcpy(o + 16, b + 16, 16);
+    return 1;
+}
+API(user32_GetIconInfoExA) { return icon_info_ex(c, false); }
+API(user32_GetIconInfoExW) { return icon_info_ex(c, true); }
+API(user32_ExitWindowsEx) { set_err(c, 1314); return 0; } // chương trình không được tắt máy: ERROR_PRIVILEGE_NOT_HELD
+API(user32_GetMouseMovePointsEx) { set_err(c, 1171); return ~0u; } // ERROR_POINT_NOT_FOUND
+API(user32_EnumDesktopWindows) { return gcall(api_address("user32", "EnumWindows"), 2, arg(c, 1), arg(c, 2)); }
+API(user32_CalculatePopupWindowPosition) { // (điểm neo, cỡ, cờ TPM_*, tránh, ra)
+    const i32 *p = P(i32, 0), *s = P(i32, 1); const u32 f = U32(2); Rect *o = P(Rect, 4);
+    screen_init();
+    int x = p[0] - (f & 4 ? s[0] / 2 : f & 8 ? s[0] : 0), y = p[1] - (f & 0x10 ? s[1] / 2 : f & 0x20 ? s[1] : 0);
+    x = MAX(MIN(x, screen_w - s[0]), 0); y = MAX(MIN(y, screen_h - s[1]), 0);
+    *o = (Rect){ x, y, x + s[0], y + s[1] };
+    return 1;
+}
+API(user32_GetWindowRgnEx) { extern u64 user32_GetWindowRgn(Cpu *); return user32_GetWindowRgn(c); }
+API(user32_GetAutoRotationState) { *P(u32, 0) = 0; return 1; }
+API(user32_GetDisplayAutoRotationPreferences) { *P(u32, 0) = 0; return 1; }
+API(user32_GetPointerDevices) { if (!P(u32, 0)) { set_err(c, 87); return 0; } *P(u32, 0) = 0; return 1; }
+API(user32_LoadCursorFromFileA) { set_err(c, 2); return 0; }
+API(user32_DrawStateW) { return 0; }
+
+// ---- imm32: engine không có bộ gõ riêng, chữ tiếng Việt đã ghép xong tới thẳng bằng WM_CHAR; ngữ cảnh vẫn phải có thật vì game hỏi rồi mới bật ô nhập ----
+static struct { u64 h, ctx; bool open; u32 conv, sentence; } imes[64]; static int ime_n;
+static int ime_slot(u64 h) { for (int i = 0; i < ime_n; i++) if (imes[i].h == h) return i; if (ime_n == 64) return -1; imes[ime_n].h = h; imes[ime_n].ctx = 0x60001 + (u64)ime_n; return ime_n++; }
+API(imm32_ImmGetContext) { gui_lock(); const int i = arg(c, 0) ? ime_slot(arg(c, 0)) : -1; const u64 r = i < 0 ? 0 : imes[i].ctx; gui_unlock(); return r; }
+API(imm32_ImmCreateContext) { static _Atomic u32 n; return 0x61001 + (u64)n++; }
+API(imm32_ImmAssociateContext) { gui_lock(); const int i = ime_slot(arg(c, 0)); u64 old = 0; if (i >= 0) old = imes[i].ctx, imes[i].ctx = arg(c, 1); gui_unlock(); return old; }
+API(imm32_ImmAssociateContextEx) { gui_lock(); const int i = ime_slot(arg(c, 0)); if (i >= 0) { if (U32(2) & 0x10) imes[i].ctx = 0x60001 + (u64)i; else imes[i].ctx = arg(c, 1); } gui_unlock(); return 1; } // IACE_DEFAULT
+static int ime_of(u64 ctx) { for (int i = 0; i < ime_n; i++) if (imes[i].ctx == ctx) return i; return -1; }
+API(imm32_ImmGetOpenStatus) { const int i = ime_of(arg(c, 0)); return i >= 0 && imes[i].open; }
+API(imm32_ImmSetOpenStatus) { const int i = ime_of(arg(c, 0)); if (i < 0) return 0; imes[i].open = U32(1) != 0; return 1; }
+API(imm32_ImmGetConversionStatus) { const int i = ime_of(arg(c, 0)); if (i < 0) return 0; if (P(u32, 1)) *P(u32, 1) = imes[i].conv; if (P(u32, 2)) *P(u32, 2) = imes[i].sentence; return 1; }
+API(imm32_ImmSetConversionStatus) { const int i = ime_of(arg(c, 0)); if (i < 0) return 0; imes[i].conv = U32(1); imes[i].sentence = U32(2); return 1; }
+API(imm32_ImmGetVirtualKey) { return 0xe5; }          // VK_PROCESSKEY: không giữ phím nào
+
+// ---- lưới con trỏ và cảm ứng: chuột là con trỏ số 1 ----
+static _Atomic bool mouse_pointer;
+API(user32_EnableMouseInPointer) { mouse_pointer = U32(0) != 0; return 1; }
+API(user32_IsMouseInPointerEnabled) { return mouse_pointer; }
+API(user32_GetPointerType) { if (U32(0) != 1 || !P(u32, 1)) { set_err(c, 87); return 0; } *P(u32, 1) = 4; return 1; } // PT_MOUSE
+API(user32_GetPointerInfo) { // POINTER_INFO 96 byte
+    u8 *o = P(u8, 1); i32 at[2]; const u8 *k = gui_keys();
+    if (U32(0) != 1 || !o) { set_err(c, 87); return 0; }
+    gcall(api_address("user32", "GetCursorPos"), 1, (u64)at);
+    const u32 fl = 0x2002 | (k[1] & 0x80 ? 0x14 : 0) | (k[2] & 0x80 ? 0x24 : 0), head[4] = { 4, 1, 0, fl }; // INRANGE, PRIMARY; đang chạm và nút nào
+    const u64 fg = gcall(api_address("user32", "GetForegroundWindow"), 0);
+    memset(o, 0, 96); memcpy(o, head, 16); memcpy(o + 24, &fg, 8);
+    for (int i = 0; i < 4; i++) memcpy(o + 32 + i * 8, at, 8);
+    const u32 t = (u32)(u64)screen_ms(), one = 1; memcpy(o + 64, &t, 4); memcpy(o + 68, &one, 4);
+    return 1;
+}
+
+// ---- báo cắm rút thiết bị ----
+void gui_devnodes(void);                             // nt_user.c: WM_DEVICECHANGE, DBT_DEVNODES_CHANGED tới mọi cửa sổ gốc
+typedef struct { u64 h, owner; Guid cls; bool all, live; } DevNote; static DevNote notes[32];
+static u64 device_note(Cpu *c) { // (cửa sổ, DEV_BROADCAST_*, cờ)
+    const u8 *f = P(u8, 1); int i = 0;
+    if (!f) { set_err(c, 13); return 0; }
+    gui_lock();
+    while (i < 32 && notes[i].live) i++;
+    if (i < 32) { notes[i] = (DevNote){ .h = 0x91001 + (u64)i, .owner = arg(c, 0), .all = U32(2) & 4, .live = true }; if (rd32(f) >= 28 && rd32(f + 4) == 5) memcpy(&notes[i].cls, f + 12, 16); }
+    gui_unlock();
+    return i < 32 && !(U32(2) & 1) ? notes[i].h : i < 32 ? notes[i].h : 0;
+}
+API(user32_RegisterDeviceNotificationA) { return device_note(c); }
+API(user32_RegisterDeviceNotificationW) { return device_note(c); }
+API(user32_UnregisterDeviceNotification) { const u64 i = arg(c, 0) - 0x91001; if (i >= 32 || !notes[i].live) return 0; notes[i].live = false; return 1; }
+void gui_pads_watch(void) { // nt_user.c gọi mỗi khi lấy sự kiện; nửa giây ngó tay cầm một lần, đổi thì báo WM_DEVICECHANGE như Windows
+    static _Atomic u32 next; static _Atomic int had = -1; const u32 now = (u32)(u64)screen_ms();
+    if ((i32)(now - next) < 0 && next) return;
+    next = now + 500;
+    int mask = 0; u32 n; XPad p;
+    for (int i = 0; i < 4; i++) if (screen_pad_read(i, &n, &p)) mask |= 1 << i;
+    const int old = atomic_exchange(&had, mask);
+    if (old < 0 || old == mask) return;
+    static const Guid hid = { 0x4d1e55b2, 0xf16f, 0x11cf, { 0x88, 0xcb, 0, 0x11, 0x11, 0, 0, 0x30 } };
+    static struct { u32 size, type, zero; Guid cls; u16 name[96]; } msg[8]; static _Atomic u32 at;
+    gui_devnodes();
+    for (int k = 0; k < 4; k++) {
+        if (!((old ^ mask) >> k & 1)) continue;
+        const u32 slot = at++ & 7;
+        msg[slot].size = sizeof(msg[0]); msg[slot].type = 5; msg[slot].cls = hid;
+        char s[96]; snprintf(s, sizeof(s), "\\\\?\\HID#VID_045E&PID_028E&IG_%02d#vigil#{4d1e55b2-f16f-11cf-88cb-001111000030}", k); a2w(s, -1, msg[slot].name, 96);
+        for (int i = 0; i < 32; i++) if (notes[i].live && (notes[i].all || guid_eq(&notes[i].cls, &hid))) gui_post(notes[i].owner, 0x219, mask >> k & 1 ? 0x8000 : 0x8004, (u64)&msg[slot]); // DBT_DEVICEARRIVAL, REMOVECOMPLETE
+    }
+}
+
 static u64 runplug(__attribute__((unused)) Cpu *c) { return 167; }                            // JOYERR_UNPLUGGED
 static u64 rbaddev(__attribute__((unused)) Cpu *c) { return 2; }                              // MMSYSERR_BADDEVICEID
-static u64 runsup(Cpu *c) { set_err(c, 120); return 0; }                                      // ERROR_CALL_NOT_IMPLEMENTED
 
 // ==== bảng ====
 // X: hàm có thân riêng. Y: tên khác của một hàm đã có. Z: tên trả một hằng số, tức là chưa làm gì.
@@ -581,7 +757,8 @@ static u64 runsup(Cpu *c) { set_err(c, 120); return 0; }                        
     X(comctl32, TaskDialog) X(comctl32, TaskDialogIndirect) X(comdlg32, CommDlgExtendedError) X(comdlg32, GetFileTitleA) X(comdlg32, GetFileTitleW) X(comdlg32, GetOpenFileNameA) \
     X(comdlg32, GetOpenFileNameW) X(comdlg32, GetSaveFileNameA) X(comdlg32, GetSaveFileNameW) X(shcore, GetDpiForMonitor) X(shcore, GetProcessDpiAwareness) \
     X(shcore, GetScaleFactorForMonitor) X(dwmapi, DwmFlush) X(dwmapi, DwmGetColorizationColor) X(dwmapi, DwmGetWindowAttribute) X(dwmapi, DwmIsCompositionEnabled) X(winmm, timeGetDevCaps) \
-    X(winmm, timeGetSystemTime) X(winmm, timeGetTime) X(winmm, timeKillEvent) X(winmm, timeSetEvent)
+    X(winmm, timeGetSystemTime) X(winmm, timeGetTime) X(winmm, timeKillEvent) X(winmm, timeSetEvent) \
+    X(user32, EnumDisplaySettingsExA) X(user32, EnumDisplaySettingsExW) X(user32, GetLastInputInfo) X(user32, GetCurrentInputMessageSource) X(user32, GetPriorityClipboardFormat) X(user32, GetGuiResources) X(user32, IsCharLowerA) X(user32, IsCharUpperA) X(user32, CharToOemW) X(user32, OemToCharW) X(user32, CharToOemBuffA) X(user32, GetIconInfoExA) X(user32, GetIconInfoExW) X(user32, ExitWindowsEx) X(user32, GetMouseMovePointsEx) X(user32, EnumDesktopWindows) X(user32, CalculatePopupWindowPosition) X(user32, GetWindowRgnEx) X(user32, GetAutoRotationState) X(user32, GetDisplayAutoRotationPreferences) X(user32, GetPointerDevices) X(user32, LoadCursorFromFileA) X(user32, DrawStateW) X(imm32, ImmGetContext) X(imm32, ImmCreateContext) X(imm32, ImmAssociateContext) X(imm32, ImmAssociateContextEx) X(imm32, ImmGetOpenStatus) X(imm32, ImmSetOpenStatus) X(imm32, ImmGetConversionStatus) X(imm32, ImmSetConversionStatus) X(imm32, ImmGetVirtualKey) X(user32, EnableMouseInPointer) X(user32, IsMouseInPointerEnabled) X(user32, GetPointerType) X(user32, GetPointerInfo) X(user32, RegisterDeviceNotificationA) X(user32, RegisterDeviceNotificationW) X(user32, UnregisterDeviceNotification)
 #define ALIAS(Y) \
     Y(user32, GetMessageA, user32_GetMessageW) Y(user32, PeekMessageA, user32_PeekMessageW) Y(user32, PostMessageA, user32_PostMessageW) \
     Y(user32, PostThreadMessageA, user32_PostThreadMessageW) Y(user32, SetClassLongPtrA, user32_SetClassLongPtrW) Y(user32, GetClassLongPtrA, user32_GetClassLongPtrW) \
@@ -602,6 +779,10 @@ static u64 runsup(Cpu *c) { set_err(c, 120); return 0; }                        
     Y(comctl32, _TrackMouseEvent, user32_TrackMouseEvent) Y(comctl32, CreateStatusWindow, comctl32_CreateStatusWindowA) \
     Y(user32, IsDialogMessageA, user32_IsDialogMessageW) Y(user32, IsDialogMessage, user32_IsDialogMessageW) Y(user32, LoadMenuIndirectA, user32_LoadMenuIndirectW) Y(user32, SetWindowsHookExA, user32_SetWindowsHookExW) Y(user32, SetWindowsHookA, user32_SetWindowsHookW) Y(user32, CallMsgFilterA, user32_CallMsgFilterW) Y(user32, CallMsgFilter, user32_CallMsgFilterW) Y(gdi32, AddFontResourceExA, gdi32_AddFontResourceA) Y(gdi32, AddFontResourceExW, gdi32_AddFontResourceW) Y(gdi32, RemoveFontResourceExA, gdi32_RemoveFontResourceA) Y(gdi32, RemoveFontResourceExW, gdi32_RemoveFontResourceW) Y(gdi32, GetKerningPairsA, gdi32_GetKerningPairsW) Y(gdi32, GetCharABCWidthsFloatA, gdi32_GetCharABCWidthsFloatW) Y(gdi32, EnumFontsA, gdi32_EnumFontFamiliesA) Y(gdi32, EnumFontsW, gdi32_EnumFontFamiliesW) Y(gdi32, FloodFill, gdi32_ExtFloodFill)
 #define FIXED(Z) \
+    Z(user32, DisableProcessWindowsGhosting, r1) Z(user32, SkipPointerFrameMessages, r1) Z(user32, SetProcessRestrictionExemption, r1) Z(user32, SetDisplayAutoRotationPreferences, r1) Z(user32, InitializeTouchInjection, r1) \
+    Z(user32, IsTouchWindow, r0) Z(user32, IsProcess16Bit, r0) Z(user32, IsWow64Message, r0) Z(user32, IsImmersiveProcess, r0) Z(user32, GetProcessDefaultLayout, r0) Z(user32, SetProcessDefaultLayout, r1) Z(user32, SetShellWindow, r0) \
+    Z(user32, GetWindowFeedbackSetting, r0) Z(user32, SetWindowFeedbackSetting, r1) Z(user32, RegisterPointerInputTarget, r0) Z(user32, UnregisterPointerInputTarget, r0) Z(user32, GetUnpredictedMessagePos, r0) Z(user32, IsWindowArranged, r0) \
+    Z(user32, SetWindowCompositionAttribute, r1) Z(user32, GetWindowCompositionAttribute, r0) Z(user32, RegisterSuspendResumeNotification, rhook) Z(user32, UnregisterSuspendResumeNotification, r1) Z(user32, RegisterPointerDeviceNotificationsEx, r1) \
     Z(user32, ShowOwnedPopups, r1) Z(user32, EndDeferWindowPos, r1) Z(user32, LockWindowUpdate, r1) Z(user32, OpenClipboard, r1) Z(user32, CloseClipboard, r1) \
     Z(user32, SetProcessDPIAware, r1) Z(user32, SetProcessDpiAwarenessContext, r1) Z(user32, IsProcessDPIAware, r1) Z(user32, EnableNonClientDpiScaling, r1) \
     Z(user32, AreDpiAwarenessContextsEqual, r1) Z(user32, IsValidDpiAwarenessContext, r1) Z(user32, LogicalToPhysicalPoint, r1) Z(user32, PhysicalToLogicalPoint, r1) \
@@ -609,10 +790,10 @@ static u64 runsup(Cpu *c) { set_err(c, 120); return 0; }                        
     Z(user32, SetCaretBlinkTime, r1) Z(user32, SetDoubleClickTime, r1) \
     Z(user32, DestroyAcceleratorTable, r1) Z(user32, CloseDesktop, r1) Z(user32, CloseWindowStation, r1) \
     Z(user32, SetThreadDesktop, r1) Z(user32, SwitchDesktop, r1) Z(user32, SetProcessWindowStation, r1) Z(user32, AllowSetForegroundWindow, r1) Z(user32, LockSetForegroundWindow, r1) \
-    Z(user32, UnregisterDeviceNotification, r1) Z(user32, UnregisterPowerSettingNotification, r1) Z(user32, RegisterHotKey, r1) \
+    Z(user32, UnregisterPowerSettingNotification, r1) Z(user32, RegisterHotKey, r1) \
     Z(user32, UnregisterHotKey, r1) Z(user32, FlashWindowEx, r1) Z(user32, MessageBeep, r1) Z(user32, SetSysColors, r1) \
     Z(user32, SetWindowDisplayAffinity, r1) Z(user32, ChangeWindowMessageFilter, r1) Z(user32, ChangeWindowMessageFilterEx, r1) Z(user32, RegisterTouchWindow, r1) \
-    Z(user32, UnregisterTouchWindow, r1) Z(user32, EnableMouseInPointer, r1) Z(user32, SetGestureConfig, r1) Z(user32, ShutdownBlockReasonCreate, r1) \
+    Z(user32, UnregisterTouchWindow, r1) Z(user32, SetGestureConfig, r1) Z(user32, ShutdownBlockReasonCreate, r1) \
     Z(user32, ShutdownBlockReasonDestroy, r1) Z(user32, AddClipboardFormatListener, r1) Z(user32, RemoveClipboardFormatListener, r1) \
     Z(user32, DrawCaption, r1) Z(user32, SetWindowContextHelpId, r1) Z(user32, SetMessageQueue, r1) Z(user32, RegisterShellHookWindow, r1) Z(user32, DeregisterShellHookWindow, r1) \
     Z(user32, AnimateWindow, r1) Z(user32, RegisterPointerDeviceNotifications, r1) Z(user32, EnumDesktopsW, r1) Z(user32, EnumWindowStationsW, r1) Z(user32, IsGUIThread, r1) \
@@ -621,8 +802,8 @@ static u64 runsup(Cpu *c) { set_err(c, 120); return 0; }                        
     Z(user32, GetOpenClipboardWindow, r0) Z(user32, GetClipboardViewer, r0) Z(user32, SetClipboardViewer, r0) Z(user32, ChangeClipboardChain, r0) \
     Z(user32, FlashWindow, r0) \
     Z(user32, DlgDirListA, r0) \
-    Z(user32, DlgDirListW, r0) Z(user32, BlockInput, r0) Z(user32, GetWindowContextHelpId, r0) Z(user32, GetPointerInfo, r0) Z(user32, GetPointerType, r0) \
-    Z(user32, GetPointerInfoHistory, r0) Z(user32, GetPointerFrameInfo, r0) Z(user32, GetPointerPenInfo, r0) Z(user32, GetPointerTouchInfo, r0) Z(user32, GetPointerDevices, r0) \
+    Z(user32, DlgDirListW, r0) Z(user32, BlockInput, r0) Z(user32, GetWindowContextHelpId, r0) \
+    Z(user32, GetPointerInfoHistory, r0) Z(user32, GetPointerFrameInfo, r0) Z(user32, GetPointerPenInfo, r0) Z(user32, GetPointerTouchInfo, r0) \
     Z(user32, GetTouchInputInfo, r0) Z(user32, CloseTouchInputHandle, r0) Z(user32, GetGestureInfo, r0) Z(user32, CloseGestureInfoHandle, r0) Z(user32, DefFrameProcA, r0) \
     Z(user32, DefFrameProcW, r0) Z(user32, DefMDIChildProcA, r0) Z(user32, DefMDIChildProcW, r0) Z(user32, TranslateMDISysAccel, r0) Z(user32, GetWindowModuleFileNameA, r0) \
     Z(user32, GetWindowModuleFileNameW, r0) Z(user32, SetWinEventHook, r0) Z(user32, UnhookWinEvent, r0) Z(user32, NotifyWinEvent, r0) Z(user32, IsHungAppWindow, r0) \
@@ -637,8 +818,8 @@ static u64 runsup(Cpu *c) { set_err(c, 120); return 0; }                        
     Z(user32, GetDpiAwarenessContextForProcess, raware) \
     Z(user32, GetKeyboardLayout, rlayout) Z(user32, ActivateKeyboardLayout, rlayout) Z(user32, LoadKeyboardLayoutA, rlayout) Z(user32, LoadKeyboardLayoutW, rlayout) \
     Z(user32, BeginDeferWindowPos, rmenu) \
-    Z(user32, RegisterDeviceNotificationA, rhook) \
-    Z(user32, RegisterDeviceNotificationW, rhook) Z(user32, RegisterPowerSettingNotification, rhook) \
+    \
+    Z(user32, RegisterPowerSettingNotification, rhook) \
     Z(user32, GetProcessWindowStation, rstation) Z(user32, OpenWindowStationA, rstation) Z(user32, OpenWindowStationW, rstation) Z(user32, CreateWindowStationW, rstation) \
     Z(user32, GetThreadDesktop, rdesk) Z(user32, OpenInputDesktop, rdesk) Z(user32, OpenDesktopA, rdesk) Z(user32, OpenDesktopW, rdesk) Z(user32, CreateDesktopA, rdesk) \
     Z(user32, CreateDesktopW, rdesk) \
@@ -653,9 +834,9 @@ static u64 runsup(Cpu *c) { set_err(c, 120); return 0; }                        
     Z(gdi32, ExtEscape, r0) Z(gdi32, ResetDCA, r0) Z(gdi32, ResetDCW, r0) \
     Z(gdi32, EnumObjects, r0) Z(gdi32, CreateScalableFontResourceA, r0) Z(gdi32, CreateScalableFontResourceW, r0) \
     Z(gdi32, GetAspectRatioFilterEx, r0) Z(gdi32, GetCharacterPlacementA, r0) Z(gdi32, GetCharacterPlacementW, r0) \
-    Z(gdi32, ChoosePixelFormat, runsup) Z(gdi32, SetPixelFormat, runsup) Z(gdi32, DescribePixelFormat, runsup) Z(gdi32, GetPixelFormat, runsup) Z(gdi32, SwapBuffers, runsup) \
+    \
     Z(winmm, timeBeginPeriod, r0) Z(winmm, timeEndPeriod, r0) Z(winmm, waveInGetNumDevs, r0) Z(winmm, midiOutGetNumDevs, r0) Z(winmm, midiInGetNumDevs, r0) Z(winmm, mixerGetNumDevs, r0) \
-    Z(winmm, auxGetNumDevs, r0) Z(winmm, mmioOpenA, r0) Z(winmm, mmioOpenW, r0) Z(winmm, mciGetErrorStringA, r0) Z(winmm, mciGetErrorStringW, r0) \
+    Z(winmm, auxGetNumDevs, r0) Z(winmm, mciGetErrorStringA, r0) Z(winmm, mciGetErrorStringW, r0) \
     Z(winmm, waveInOpen, rbaddev) Z(winmm, waveInClose, rbaddev) Z(winmm, waveInStart, rbaddev) Z(winmm, waveInStop, rbaddev) Z(winmm, waveInReset, rbaddev) \
     Z(winmm, waveInAddBuffer, rbaddev) Z(winmm, waveInPrepareHeader, rbaddev) Z(winmm, waveInUnprepareHeader, rbaddev) Z(winmm, waveInGetDevCapsA, rbaddev) \
     Z(winmm, waveInGetDevCapsW, rbaddev) Z(winmm, midiOutOpen, rbaddev) Z(winmm, midiOutClose, rbaddev) Z(winmm, midiOutReset, rbaddev) Z(winmm, midiOutShortMsg, rbaddev) \
@@ -669,24 +850,24 @@ static u64 runsup(Cpu *c) { set_err(c, 120); return 0; }                        
     Z(winmm, mciSendStringW, rbaddev) Z(winmm, mciSendCommandA, rbaddev) Z(winmm, mciSendCommandW, rbaddev) Z(winmm, auxGetDevCapsA, rbaddev) Z(winmm, auxGetDevCapsW, rbaddev) \
     Z(winmm, auxGetVolume, rbaddev) Z(winmm, auxSetVolume, rbaddev) \
     Z(winmm, joyGetNumDevs, r16) \
-    Z(winmm, joyGetPosEx, runplug) Z(winmm, joyGetPos, runplug) Z(winmm, joyGetDevCapsA, runplug) Z(winmm, joyGetDevCapsW, runplug) Z(winmm, joySetCapture, runplug) \
+    Z(winmm, joyGetPosEx, joy_pos_ex) Z(winmm, joyGetPos, joy_pos) Z(winmm, joyGetDevCapsA, joy_caps_a) Z(winmm, joyGetDevCapsW, joy_caps_w) Z(winmm, joySetCapture, runplug) \
     Z(winmm, joyReleaseCapture, runplug) Z(winmm, joyConfigChanged, runplug) Z(winmm, joyGetThreshold, runplug) Z(winmm, joySetThreshold, runplug) \
     Z(xinput1_4, XInputGetState, pad_state) Z(xinput1_4, XInputSetState, pad_rumble) Z(xinput1_4, XInputGetCapabilities, pad_caps) Z(xinput1_4, XInputGetBatteryInformation, pad_battery) \
-    Z(xinput1_4, XInputGetKeystroke, pad_key) Z(xinput1_4, XInputGetDSoundAudioDeviceGuids, pad_here) Z(xinput1_4, XInputGetAudioDeviceIds, pad_audio) Z(xinput1_4, XInputGetStateEx, pad_state) \
-    Z(xinput1_4, XInputEnable, r0) \
+    Z(xinput1_4, XInputGetKeystroke, pad_key) Z(xinput1_4, XInputGetDSoundAudioDeviceGuids, pad_guids) Z(xinput1_4, XInputGetAudioDeviceIds, pad_audio) Z(xinput1_4, XInputGetStateEx, pad_state_ex) \
+    Z(xinput1_4, XInputEnable, pad_enable) \
     Z(xinput9_1_0, XInputGetState, pad_state) Z(xinput9_1_0, XInputSetState, pad_rumble) Z(xinput9_1_0, XInputGetCapabilities, pad_caps) Z(xinput9_1_0, XInputGetBatteryInformation, pad_battery) \
-    Z(xinput9_1_0, XInputGetKeystroke, pad_key) Z(xinput9_1_0, XInputGetDSoundAudioDeviceGuids, pad_here) Z(xinput9_1_0, XInputGetAudioDeviceIds, pad_audio) \
-    Z(xinput9_1_0, XInputGetStateEx, pad_state) \
-    Z(xinput9_1_0, XInputEnable, r0) \
-    Z(imm32, ImmGetContext, r0) Z(imm32, ImmGetDefaultIMEWnd, r0) Z(imm32, ImmCreateContext, r0) Z(imm32, ImmAssociateContext, r0) Z(imm32, ImmGetOpenStatus, r0) \
-    Z(imm32, ImmSetOpenStatus, r0) Z(imm32, ImmGetCompositionStringA, r0) Z(imm32, ImmGetCompositionStringW, r0) Z(imm32, ImmSetCompositionStringA, r0) Z(imm32, ImmSetCompositionStringW, r0) \
+    Z(xinput9_1_0, XInputGetKeystroke, pad_key) Z(xinput9_1_0, XInputGetDSoundAudioDeviceGuids, pad_guids) Z(xinput9_1_0, XInputGetAudioDeviceIds, pad_audio) \
+    Z(xinput9_1_0, XInputGetStateEx, pad_state_ex) \
+    Z(xinput9_1_0, XInputEnable, pad_enable) \
+    Z(imm32, ImmGetDefaultIMEWnd, r0) \
+    Z(imm32, ImmGetCompositionStringA, r0) Z(imm32, ImmGetCompositionStringW, r0) Z(imm32, ImmSetCompositionStringA, r0) Z(imm32, ImmSetCompositionStringW, r0) \
     Z(imm32, ImmGetCandidateListA, r0) Z(imm32, ImmGetCandidateListW, r0) Z(imm32, ImmGetCandidateListCountW, r0) Z(imm32, ImmSetCandidateWindow, r0) Z(imm32, ImmGetCandidateWindow, r0) \
     Z(imm32, ImmSetCompositionWindow, r0) Z(imm32, ImmGetCompositionWindow, r0) Z(imm32, ImmSetCompositionFontA, r0) Z(imm32, ImmSetCompositionFontW, r0) Z(imm32, ImmNotifyIME, r0) \
-    Z(imm32, ImmIsIME, r0) Z(imm32, ImmGetConversionStatus, r0) Z(imm32, ImmSetConversionStatus, r0) Z(imm32, ImmGetIMEFileNameA, r0) Z(imm32, ImmGetIMEFileNameW, r0) \
+    Z(imm32, ImmIsIME, r0) Z(imm32, ImmGetIMEFileNameA, r0) Z(imm32, ImmGetIMEFileNameW, r0) \
     Z(imm32, ImmGetDescriptionA, r0) Z(imm32, ImmGetDescriptionW, r0) Z(imm32, ImmGetProperty, r0) Z(imm32, ImmEscapeA, r0) Z(imm32, ImmEscapeW, r0) Z(imm32, ImmIsUIMessageA, r0) \
     Z(imm32, ImmIsUIMessageW, r0) Z(imm32, ImmLockIMC, r0) Z(imm32, ImmUnlockIMC, r0) Z(imm32, ImmLockIMCC, r0) Z(imm32, ImmUnlockIMCC, r0) Z(imm32, ImmSimulateHotKey, r0) \
     Z(imm32, ImmGetGuideLineW, r0) \
-    Z(imm32, ImmReleaseContext, r1) Z(imm32, ImmDestroyContext, r1) Z(imm32, ImmAssociateContextEx, r1) Z(imm32, ImmDisableIME, r1) Z(imm32, ImmDisableTextFrameService, r1) \
+    Z(imm32, ImmReleaseContext, r1) Z(imm32, ImmDestroyContext, r1) Z(imm32, ImmDisableIME, r1) Z(imm32, ImmDisableTextFrameService, r1) \
     Z(shcore, SetProcessDpiAwareness, r0) Z(shcore, RegisterScaleChangeNotifications, r0) Z(shcore, UnregisterScaleChangeEvent, r0) \
     Z(dwmapi, DwmEnableComposition, r0) Z(dwmapi, DwmExtendFrameIntoClientArea, r0) Z(dwmapi, DwmSetWindowAttribute, r0) Z(dwmapi, DwmEnableBlurBehindWindow, r0) \
     Z(dwmapi, DwmDefWindowProc, r0) Z(dwmapi, DwmEnableMMCSS, r0) Z(dwmapi, DwmSetIconicThumbnail, r0) Z(dwmapi, DwmSetIconicLivePreviewBitmap, r0) Z(dwmapi, DwmInvalidateIconicBitmaps, r0) \
