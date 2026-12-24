@@ -1406,7 +1406,7 @@ static bool integer(const Insn *i) {
         return true;
     }
     case O_NATIVE: return native(i);
-    case O_RET: pop(TA); if (i->imm) add_const((int)WORD, G(RSP), G(RSP), (i64)i->imm); ret_host(); return true;
+    case O_RET: if (LO) to_canon(); pop(TA); if (i->imm) add_const((int)WORD, G(RSP), G(RSP), (i64)i->imm); ret_host(); return true;
     case O_JCC: jcc(i, cur == n_in - 1); return true;
     case O_JRCXZ:
         if (LO) to_canon();
@@ -2262,6 +2262,20 @@ static bool fetch(u64 a, Insn *i) {
     return decode(t, a, i) && i->len <= left;
 }
 
+static bool ends(const Insn *i);
+// Cờ mà mã ở rip chắc chắn đọc trước khi ghi. Ngược với live_at(): không chắc thì coi là không
+static u8 asks_at(u64 rip) {
+    u8 ask = 0, open = LALL;
+    Insn i;
+    for (int k = 0; k < 8 && open && fetch(rip, &i); k++) {
+        ask |= flag_use(&i) & open; open &= ~flag_def(&i);
+        rip += i.len;
+        if (i.op == O_JMP && i.sk == K_I) rip = i.imm; else if (ends(&i) || i.op == O_JCC) break;
+    }
+    return ask;
+}
+static bool ret_flags, ret_flags_new;                                   // có mã nhận kết quả của hàm qua cờ (hợp ngữ, bộ giải nén): RET phải giữ cờ. new: vừa thấy, cần bỏ mã đã dịch
+
 // Cờ nào còn được đọc nếu chạy tiếp từ rip. Chỉ nhìn vài lệnh; không chắc thì coi là còn.
 static u8 live_at(u64 rip, int depth) {
     u8 live = 0, open = LALL;
@@ -2271,7 +2285,9 @@ static u8 live_at(u64 rip, int depth) {
         live |= flag_use(&i) & open; open &= ~flag_def(&i);
         rip += i.len;
         switch (i.op) {
-        case O_CALL: case O_RET: case O_NATIVE: case O_UD2: case O_INT3: case O_RETF: return live;
+        case O_RET: return ret_flags ? live | open : live;
+        case O_CALL: return i.sk == K_I ? live | (asks_at(i.imm) & open) : live;
+        case O_NATIVE: case O_UD2: case O_INT3: case O_RETF: return live;
         case O_JMP: if (i.sk != K_I) return live | open; rip = i.imm; break;
         case O_JCC:
             if (!open) return live;
@@ -2704,21 +2720,29 @@ static Block *build(u64 rip) {
     else switch (last->op) {
     case O_JMP: live = last->sk == K_I ? live_at(last->imm, 2) : LALL; break;
     case O_JCC: case O_JRCXZ: case O_LOOP: case O_LOOPE: case O_LOOPNE: live = live_at(pc, 2); break; // nhánh nhảy được cộng ở dưới
+    case O_RET: live = ret_flags ? LALL : 0; break;
     default: live = 0;
     }
     u8 cut_live = live;
+    static u8 into[MAXI];                                               // cờ mà hàm được gọi đọc của bên gọi
+    for (int k = 0; k < n_in; k++) if (in[k].op == O_CALL) {
+        into[k] = in[k].sk == K_I ? asks_at(in[k].imm) : 0;
+        if (!asks_at(at[k] + in[k].len)) continue;
+        nosave = true;                                                  // bản lưu trên đĩa không nhắc lại được chuyện này
+        if (!ret_flags) ret_flags = ret_flags_new = true;
+    }
     if (tidy && !strict) forward();
     for (int k = n_in - 1; k >= 0; k--) {
         const Insn *i = &in[k];
         taken[k] = i->op == O_JCC || i->op == O_JRCXZ || i->op == O_LOOP || i->op == O_LOOPE || i->op == O_LOOPNE ? live_at(i->imm, 2) : 0;
-        if (i->op == O_CALL) live = 0;                                      // cờ không sống qua lời gọi hàm
+        if (i->op == O_CALL) live = into[k];                                // cờ không sống qua lời gọi hàm, trừ khi hàm đó đọc ngay
         lo[k] = live | taken[k];
         live = (lo[k] & ~flag_def(i)) | flag_use(i);
     }
     if (tidy) { gather_moves(); live = cut_live; }
     for (int k = n_in - 1; tidy && k >= 0; k--) { // thứ tự mới: tính lại
         const Insn *i = &in[k];
-        if (i->op == O_CALL) live = 0;
+        if (i->op == O_CALL) live = into[k];
         lo[k] = live | taken[k];
         live = (lo[k] & ~flag_def(i)) | flag_use(i);
     }
@@ -3020,6 +3044,7 @@ static void on_bus(int sig, siginfo_t *si, void *uc) {
         if ((x & 0x3f200c00) == 0x19000000) plain = A_LDST_S | (x & 0xc0dff3ff), store = !(x >> 22 & 3); // LDAPUR, STLUR
         else if ((x & 0x3ffffc00) == 0x38bfc000) plain = A_LDST_S | size << 30 | 1u << 22 | (x & 1023); // LDAPR
         else if ((x & 0x3ffffc00) == 0x089ffc00) plain = A_LDST_S | size << 30 | (x & 1023), store = 1; // STLR
+        else if (x >> 26 == A_B >> 26) return;                              // hai luồng cùng vấp một lệnh: luồng kia vừa vá xong, chạy lại
         else goto other;
         pthread_mutex_lock(&mu);                                            // luồng này đang đứng trong mã dịch nên không giữ khoá
         const Block *b; u32 n;
@@ -3223,7 +3248,7 @@ void *jit_block(u64 rip) {
         if (!ep || chunk_size - (u32)((u8 *)ep - chunk_at(open_chunk)) < ROOM) open_next();
         u32 *from = ep;
         memset(page_ok, 0, sizeof page_ok);
-        bool old = caching && ep && (b = revive(rip));
+        bool old = caching && !ret_flags && ep && (b = revive(rip));
         if (old || (ep && (b = build(rip)))) {
             clear_cache((u64)from + rx, (u64)(ep - from) * 4);
             chunk[b->chunk].live += b->size; chunk[b->chunk].used = (u32)((u8 *)ep - chunk_at(b->chunk)); hold(b->chunk);
@@ -3232,7 +3257,7 @@ void *jit_block(u64 rip) {
             atomic_store_explicit(&hash[h], b, memory_order_release);
             if (!page_note(b)) { drop_block(b); chunk[b->chunk].epoch = retire(); b = NULL; }
             else {
-                if (caching && !old && !nosave) cache_add(&(Cached){ .rip = rip, .code = (u8 *)(b + 1), .bytes = b->size - (u32)sizeof(Block), .slots = b->slots - (u32)sizeof(Block), .nslot = b->n,
+                if (caching && !old && !nosave && !ret_flags) cache_add(&(Cached){ .rip = rip, .code = (u8 *)(b + 1), .bytes = b->size - (u32)sizeof(Block), .slots = b->slots - (u32)sizeof(Block), .nslot = b->n,
                     .span = cspan, .fix = cfix, .link = clink, .nspan = (u16)ncspan, .nfix = (u16)ncfix, .nlink = (u16)nclink, .tso = tso });
                 remember(b, atomic_load(&gen));
                 for (u32 k = waiting[h], n; k; k = n) {                     // nối các chỗ đang chờ khối này
@@ -3243,7 +3268,9 @@ void *jit_block(u64 rip) {
         }
     }
     void *code = b ? b->code : NULL;
+    bool again = ret_flags_new; ret_flags_new = false;
     pthread_mutex_unlock(&mu);
+    if (again) jit_flush();                                             // hàm dịch trước lúc này không giữ cờ. find_code() thấy epoch đổi sẽ dịch lại
     return code;
 }
 void jit_enter(Cpu *c, void *code) { enter(c, code); }

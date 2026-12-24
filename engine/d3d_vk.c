@@ -133,6 +133,15 @@ static bool ext_on[LEN(rows_ext)];
 static void push(void **tail, void *s) { ((VkBaseOutStructure *)*tail)->pNext = s; *tail = s; ((VkBaseOutStructure *)s)->pNext = NULL; }
 static u32 bits_of(const Feat *f, u32 n) { u32 m = 0; for (u32 i = 0; i < n && i < 32; i++) m |= (f->b[i] != 0) << i; return m; }
 
+// Driver mới có khi chỉ còn báo tên KHR của phần mở rộng đã được nâng lên (Mali: vertex_attribute_divisor). Struct và số sType giữ nguyên, chỉ đổi tên
+static const char *ext_here(const VkExtensionProperties *e, u32 n, const char *name) {
+    static char khr[LEN(rows_ext)][64]; static u32 used; char t[64];
+    if (ext_in(e, n, name)) return name;
+    if (strncmp(name, "VK_EXT_", 7)) return NULL;
+    snprintf(t, sizeof t, "VK_KHR_%s", name + 7); if (!ext_in(e, n, t)) return NULL;
+    for (u32 i = 0; i < used; i++) if (!strcmp(khr[i], t)) return khr[i];
+    return used < LEN(khr) ? strcpy(khr[used++], t) : NULL;
+}
 static void features_ask(Dev *d, const VkExtensionProperties *e, u32 n) {
     memset(&fe, 0, sizeof(fe));
     fe.f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
@@ -141,7 +150,7 @@ static void features_ask(Dev *d, const VkExtensionProperties *e, u32 n) {
     else for (u32 i = 0; i < LEN(rows12); i++) if (!rows12[i].ext || ext_in(e, n, rows12[i].ext)) { fe.r12[i].head.sType = rows12[i].type; push(&tail, &fe.r12[i]); if (rows12[i].ext) enable(rows12[i].ext); }
     if (d->api >= VK_API_VERSION_1_3) { d->f13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES; push(&tail, &d->f13); }
     else for (u32 i = 0; i < LEN(rows13); i++) if (ext_in(e, n, rows13[i].ext)) { fe.r13[i].head.sType = rows13[i].type; push(&tail, &fe.r13[i]); enable(rows13[i].ext); }
-    for (u32 i = 0; i < LEN(rows_ext); i++) if (ext_in(e, n, rows_ext[i].ext)) { fe.ext[i].head.sType = rows_ext[i].type; push(&tail, &fe.ext[i]); }
+    for (u32 i = 0; i < LEN(rows_ext); i++) if (ext_here(e, n, rows_ext[i].ext)) { fe.ext[i].head.sType = rows_ext[i].type; push(&tail, &fe.ext[i]); }
     d->vkGetPhysicalDeviceFeatures2(d->phys, &fe.f2);
 
     // Nối lại chuỗi, chỉ giữ thứ sẽ bật
@@ -163,13 +172,14 @@ static void features_ask(Dev *d, const VkExtensionProperties *e, u32 n) {
         if (i == X_PAGE && !ext_on[X_PRIO]) continue; // phần này đòi có memory_priority
         if (!strcmp(rows_ext[i].ext, "VK_EXT_mesh_shader")) f->b[2] = f->b[3] = f->b[4] = 0; // các ô này đòi thêm multiview và shading rate
         if (i == X_ROBUST2 && !fe.f2.features.robustBufferAccess) f->b[0] = 0;
-        ext_on[i] = true; push(&tail, f); enable(rows_ext[i].ext);
+        ext_on[i] = true; push(&tail, f); enable(ext_here(e, n, rows_ext[i].ext));
     }
     for (u32 i = 0; i < LEN(plain_ext); i++) if (ext_in(e, n, plain_ext[i])) enable(plain_ext[i]);
     // Thứ chỉ tốn mà D3D không dùng
     fe.f2.features.inheritedQueries = 0;
     const char *no = getenv("VIGIL_VK_NOBC"); if (no && *no == '1') fe.f2.features.textureCompressionBC = 0; // coi như GPU điện thoại không đọc được ảnh BC, để thử đường của d3d_bc.c
     no = getenv("VIGIL_VK_NOASTC"); if (no && *no == '1') { fe.f2.features.textureCompressionASTC_LDR = 0; d->f13.textureCompressionASTC_HDR = 0; }
+    no = getenv("VIGIL_VK_NOCLIP"); if (no && *no == '1') fe.f2.features.shaderClipDistance = fe.f2.features.shaderCullDistance = 0; // như Mali, để thử d3d_clip.c
     d->f11.protectedMemory = 0;
     d->f12.bufferDeviceAddressCaptureReplay = d->f12.bufferDeviceAddressMultiDevice = 0;
     for (u32 i = 0; i < LEN(rows12); i++) if (rows12[i].type == ST(BUFFER_DEVICE_ADDRESS)) fe.r12[i].b[1] = fe.r12[i].b[2] = 0;
@@ -309,7 +319,7 @@ static void dev_open(void) {
         map_align = pp.align; if (map_align && map_align <= 65536) map_at = (PFN_vkMapMemory2KHR)d->vkGetDeviceProcAddr(d->h, "vkMapMemory2KHR");
     }
     ram_trimmer("khối GPU trống", 10, mem_trimmer, d);
-    bc_install(d);
+    bc_install(d); clip_install(d);
     formats_patch(d);
     cache_open(d);
     frame_gpu_name(d->name);
@@ -531,6 +541,7 @@ static int type_score(const Dev *d, u32 t, int kind, u64 size, bool direct) { //
     if (kind == MEM_GPU && direct) return local * 8 + seen * 4 + coherent * 2 + !cached;
     if (kind == MEM_GPU) return local * 8 + !seen * 2 + !cached;
     if (!seen) return -1;
+    if (kind == MEM_LIVE) return coherent * 8 + cached * 4 + !local;
     if (kind == MEM_READBACK) return cached * 8 + coherent * 4 + !local;
     const u64 heap = d->mem.memoryHeaps[d->mem.memoryTypes[t].heapIndex].size; // card rời kiểu cũ chỉ mở 256 MB cho CPU: để dành cho dữ liệu nhỏ
     return (local && (heap > 512ull << 20 || size <= 1 << 20)) * 8 + coherent * 4 + !cached;

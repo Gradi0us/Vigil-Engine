@@ -63,10 +63,12 @@ typedef struct Dev {
 #undef X
 } Dev;
 Dev *dev_get(void);                                 // tạo ở lần gọi đầu, dùng chung cả tiến trình; NULL nếu máy không có Vulkan 1.3 (hoặc 1.2 kèm đủ phần mở rộng)
+void clip_install(Dev *d);                          // d3d_clip.c: bù clip và cull distance khi GPU không có
 bool dev_ext(const Dev *d, const char *name);       // phần mở rộng đã bật
 
 typedef struct { VkDeviceMemory mem; u64 off, size; void *map; void *block; u32 type; bool coherent; } GpuMem; // map: NULL nếu CPU không thấy
-enum { MEM_GPU = 0, MEM_UPLOAD = 1, MEM_READBACK = 2 }; // MEM_UPLOAD: CPU ghi, GPU đọc; ưu tiên vừa DEVICE_LOCAL vừa HOST_VISIBLE. MEM_READBACK: phải HOST_CACHED
+enum { MEM_GPU = 0, MEM_UPLOAD = 1, MEM_READBACK = 2, MEM_LIVE = 3 }; // MEM_LIVE: như READBACK nhưng chương trình Map một lần rồi đọc mãi (D3D12), nên phải HOST_COHERENT kể cả khi mất bộ đệm (Mali không có loại đủ cả hai).
+// MEM_UPLOAD: CPU ghi, GPU đọc; ưu tiên vừa DEVICE_LOCAL vừa HOST_VISIBLE. MEM_READBACK: phải HOST_CACHED
 bool gpu_alloc(Dev *d, const VkMemoryRequirements *q, int kind, bool linear, bool dedicated, VkImage image, VkBuffer buffer, GpuMem *out); // cắt từ khối lớn; an toàn nhiều luồng
 void gpu_free(Dev *d, GpuMem *m);
 

@@ -1068,7 +1068,7 @@ static bool setup_res(C *c) {
 
 // ---- đầu vào, đầu ra ----
 static const ShElem *elem_of(const ShElem *e, int n, u32 reg, u32 mask, int stream) { for (int k = 0; k < n; k++) if (e[k].reg == reg && (e[k].mask & mask) && (stream < 0 || e[k].stream == stream)) return &e[k]; return NULL; }
-static int sig_t(const ShElem *e) { return !e || e->type == 3 ? F_ : e->type == 2 ? I_ : U_; }
+static int sm5_sig_t(const ShElem *e) { return !e || e->type == 3 ? F_ : e->type == 2 ? I_ : U_; }
 static bool setup_io(C *c) {
     Spv *m = &c->m; Shader *s = c->out; int st = c->stage; u32 f4 = ty(c, F_, 4);
     bool arrayed = st == SH_GS || st == SH_HS || st == SH_DS, pass = st == SH_HS && (!c->nph || c->ph[0].kind != OP_HS_CP);
@@ -1079,10 +1079,10 @@ static bool setup_io(C *c) {
         u32 user = 0; for (int k = 0; k < 4; k++) if (c->in_mask[r] >> k & 1) { int v = c->in_siv[r][k]; if (arrayed || !v || (st == SH_PS && (v == V_CLIP || v == V_CULL))) user |= 1u << k; }
         if (!user || st == SH_CS) continue;
         if (arrayed) { c->invar[r] = gvar(c, SpvStorageClassInput, tarr(c, f4, c->nvert)); SPV_DECO(m, c->invar[r], SpvDecorationLocation, r); continue; }
-        const ShElem *e = elem_of(s->in, s->in_n, r, user, -1); c->intype[r] = (u8)(st == SH_VS ? sig_t(e) : F_);
+        const ShElem *e = elem_of(s->in, s->in_n, r, user, -1); c->intype[r] = (u8)(st == SH_VS ? sm5_sig_t(e) : F_);
         c->invar[r] = gvar(c, SpvStorageClassInput, ty(c, c->intype[r], 4)); SPV_DECO(m, c->invar[r], SpvDecorationLocation, r);
         if (st != SH_PS) continue;
-        u32 mode = c->in_mode[r]; if (sig_t(e) != F_) c->in_mode[r] = mode = 1;
+        u32 mode = c->in_mode[r]; if (sm5_sig_t(e) != F_) c->in_mode[r] = mode = 1;
         if (mode == 1) SPV_DECO(m, c->invar[r], SpvDecorationFlat);
         if (mode == 4 || mode == 5 || mode == 7) SPV_DECO(m, c->invar[r], SpvDecorationNoPerspective);
         if (mode == 3 || mode == 5) SPV_DECO(m, c->invar[r], SpvDecorationCentroid);
@@ -1096,7 +1096,7 @@ static bool setup_io(C *c) {
 
     if (st == SH_PS) {
         for (u32 r = 0; r < 8; r++) if (c->out_mask[0][r]) {
-            const ShElem *e = elem_of(s->out, s->out_n, r, 15, -1); int t = sig_t(e); c->outtype[r] = (u8)t; c->ovar[0][r] = gvar(c, SpvStorageClassOutput, ty(c, t, 4));
+            const ShElem *e = elem_of(s->out, s->out_n, r, 15, -1); int t = sm5_sig_t(e); c->outtype[r] = (u8)t; c->ovar[0][r] = gvar(c, SpvStorageClassOutput, ty(c, t, 4));
             if (c->o->spec[0] == 1 && r == 1) { SPV_DECO(m, c->ovar[0][r], SpvDecorationLocation, 0); SPV_DECO(m, c->ovar[0][r], SpvDecorationIndex, 1); } else { SPV_DECO(m, c->ovar[0][r], SpvDecorationLocation, r); if (c->o->spec[0] == 1 && !r) SPV_DECO(m, c->ovar[0][r], SpvDecorationIndex, 0); }
         }
         return !c->bad;

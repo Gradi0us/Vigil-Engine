@@ -25,6 +25,10 @@ for e in exe/*.exe; do
     elif [ -f "mau/$n.want" ]; then # so từng byte với đáp án làm sẵn trên máy tính
         timeout 300 "$RUN" --root "$D/c" $OPT "$e" 2> ketqua/$n.err | tr -d '\r' > ketqua/$n.txt
         cmp -s ketqua/$n.txt "mau/$n.want"; note $? "$n: so với bản Linux, $(($(date +%s) - t)) giây"
+    elif [ $n = pad ]; then # tay cầm giả: chính nó in ra kịch bản bấm nút
+        "$RUN" --root "$D/c" "$e" --kich-ban > ketqua/pad.kich 2> /dev/null
+        VIGIL_INPUT="$D/ketqua/pad.kich" timeout 120 "$RUN" --root "$D/c" $OPT "$e" > ketqua/$n.txt 2> ketqua/$n.err; r=$?
+        note $r "$n (mã $r, $(($(date +%s) - t)) giây): $(tail -n 1 ketqua/$n.txt | tr -d '\r')"
     else # EXE tự kiểm: mã thoát 0 là đạt
         timeout 300 "$RUN" --root "$D/c" $OPT "$e" > ketqua/$n.txt 2> ketqua/$n.err; r=$?
         note $r "$n (mã $r, $(($(date +%s) - t)) giây): $(tail -n 1 ketqua/$n.txt | tr -d '\r')"

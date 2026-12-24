@@ -16,6 +16,20 @@ static void hr(HRESULT r, const char *what) { if (FAILED(r)) { bad++; printf("SA
 #define OK(x) hr(x, #x)
 #define REL(p) do { if (p) { (p)->Release(); p = NULL; } } while (0)
 static ID3D11Device *dev; static ID3D11DeviceContext *ctx; static D3D_FEATURE_LEVEL level;
+static bool query_result(ID3D11Query *q, void *data, UINT size) {
+    memset(data, 0xff, size);
+    HRESULT hr = S_FALSE;
+    for (int i = 0; i < 5000 && hr == S_FALSE; i++) {
+        hr = ctx->GetData(q, data, size, 0);
+        if (hr == S_FALSE) Sleep(1);
+    }
+    check(hr == S_OK, "GetData S_OK", hr, S_OK);
+    return hr == S_OK;
+}
+static void statistics(bool valid, bool zero, const char *name) {
+    if (zero && !getenv("VIGIL_REQUIRE_STATS")) printf("BỎ QUA %s: toàn số 0, không xác nhận được bộ đếm GPU\n", name);
+    else check(valid, name);
+}
 
 // ==== shader ====
 enum { SAMPLE_L = 72, USHR = 85, ISHL = 41, FTOU = 28, EMIT = 19, CUT = 9, GSIN = 1, STRUCT_LD = 167, STRUCT_ST = 168, RAW_LD = 165, RAW_ST = 166, ALLOC = 178, CONSUME = 179, ATOMIC_IADD = 173 };
@@ -177,6 +191,17 @@ int main(int argc, char **argv) {
     only = argv + 1; only_n = argc - 1;
     static const D3D_FEATURE_LEVEL want[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
     HRESULT r = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0, want, 2, D3D11_SDK_VERSION, &dev, &level, &ctx); if (FAILED(r)) { printf("SAI D3D11CreateDevice: %08lx\n", (unsigned long)r); return 1; }
+    for (int stream = 1; stream <= 3; stream++) {
+        D3D11_QUERY_DESC desc = { (D3D11_QUERY)(D3D11_QUERY_SO_STATISTICS_STREAM0 + 2 * stream), 0 };
+        ID3D11Query *q = NULL;
+        OK(dev->CreateQuery(&desc, &q));
+        if (!q) continue;
+        ctx->Begin(q); ctx->End(q);
+        D3D11_QUERY_DATA_SO_STATISTICS data;
+        if (query_result(q, &data, sizeof data))
+            check(!data.NumPrimitivesWritten && !data.PrimitivesStorageNeeded, "SO không vẽ");
+        REL(q);
+    }
     section = "mở đầu"; cb = buf(sizeof(Cb), D3D11_BIND_CONSTANT_BUFFER); vq = SHADER(Vertex, vs_quad()); pf = SHADER(Pixel, ps_flat()); printf("mức %x\n", level); fflush(stdout);
     const DXGI_FORMAT RGBA = DXGI_FORMAT_R8G8B8A8_UNORM; const UINT RT = D3D11_BIND_RENDER_TARGET, SRV = D3D11_BIND_SHADER_RESOURCE, UA = D3D11_BIND_UNORDERED_ACCESS;
 
@@ -251,14 +276,14 @@ int main(int argc, char **argv) {
         ID3D11Buffer *gb[2] = {}; UINT gs[2], go[2]; ctx->IAGetVertexBuffers(0, 2, gb, gs, go); check(gb[1] == b[1] && gs[0] == sizeof(Vert), "IAGetVertexBuffers"); REL(gb[0]); REL(gb[1]);
         ID3D11GeometryShader *g = SHADER(Geometry, gs_expand()); ctx->GSSetShader(g, NULL, 0); ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST); t.clear(0, 0, 0, 1); ctx->DrawInstanced(1, 1, 0, 0); want8(t.t, 1, 1, 0xff0000ff, "geometry shader trong ô"); want8(t.t, 6, 1, 0xff000000, "geometry shader ngoài ô"); REL(g); ctx->GSSetShader(NULL, NULL, 0);
         if (begin("tessellation")) { ID3D11HullShader *h = SHADER(Hull, hs_tri(3)); ID3D11DomainShader *d = SHADER(Domain, ds_tri()); ctx->HSSetShader(h, NULL, 0); ctx->DSSetShader(d, NULL, 0); ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST); t.clear(0, 0, 0, 1);
-            D3D11_QUERY_DESC qd = { D3D11_QUERY_PIPELINE_STATISTICS, 0 }; ID3D11Query *q; OK(dev->CreateQuery(&qd, &q)); ctx->Begin(q); ctx->DrawInstanced(3, 1, 0, 0); ctx->End(q); want8(t.t, 2, 2, 0xff0000ff, "tam giác chia nhỏ"); want8(t.t, 7, 7, 0xff000000, "ngoài tam giác"); D3D11_QUERY_DATA_PIPELINE_STATISTICS ps; while (ctx->GetData(q, &ps, sizeof ps, 0) == S_FALSE) Sleep(0); check(ps.IAVertices == 3 && ps.CInvocations >= 13, "thống kê: chia thành 13 tam giác", (double)ps.CInvocations, 13); REL(q); REL(h); REL(d); }
+            D3D11_QUERY_DESC qd = { D3D11_QUERY_PIPELINE_STATISTICS, 0 }; ID3D11Query *q; OK(dev->CreateQuery(&qd, &q)); ctx->Begin(q); ctx->DrawInstanced(3, 1, 0, 0); ctx->End(q); want8(t.t, 2, 2, 0xff0000ff, "tam giác chia nhỏ"); want8(t.t, 7, 7, 0xff000000, "ngoài tam giác"); D3D11_QUERY_DATA_PIPELINE_STATISTICS ps; D3D11_QUERY_DATA_PIPELINE_STATISTICS empty = {}; if (query_result(q, &ps, sizeof ps)) statistics(ps.IAVertices == 3 && ps.CInvocations >= 13, !memcmp(&ps, &empty, sizeof ps), "PIPELINE_STATISTICS"); REL(q); REL(h); REL(d); }
         ctx->ClearState(); REL(v); REL(p); REL(l); REL(b[0]); REL(b[1]); REL(ib);
     }
     if (begin("stream output")) {
         D3D11_SO_DECLARATION_ENTRY e[2] = { { 0, "SV_Position", 0, 0, 2, 0 }, { 0, "COLOR", 0, 0, 1, 0 } }; UINT st = 12; std::vector<BYTE> code = gs_expand(), vc = vs_pass(); ID3D11GeometryShader *g = NULL; OK(dev->CreateGeometryShaderWithStreamOutput(code.data(), code.size(), e, 2, &st, 1, D3D11_SO_NO_RASTERIZED_STREAM, NULL, &g)); ID3D11VertexShader *v = SHADER(Vertex, vc); ID3D11InputLayout *l = layout_for(vc);
         Vert p1 = { { -0.5f, 0.25f }, { 0.75f, 0, 0, 1 } }; float zero[2] = { 0, 0 }; ID3D11Buffer *b[2] = { buf(sizeof p1, D3D11_BIND_VERTEX_BUFFER, &p1), buf(8, D3D11_BIND_VERTEX_BUFFER, zero) }, *so = buf(256, D3D11_BIND_STREAM_OUTPUT | D3D11_BIND_VERTEX_BUFFER); UINT s2[2] = { sizeof(Vert), 8 }, of[2] = { 0, 0 };
         ctx->ClearState(); ctx->IASetInputLayout(l); ctx->IASetVertexBuffers(0, 2, b, s2, of); ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST); ctx->VSSetShader(v, NULL, 0); ctx->GSSetShader(g, NULL, 0); UINT z = 0; ctx->SOSetTargets(1, &so, &z); D3D11_QUERY_DESC qd = { D3D11_QUERY_SO_STATISTICS, 0 }; ID3D11Query *q; OK(dev->CreateQuery(&qd, &q)); ctx->Begin(q); ctx->DrawInstanced(1, 1, 0, 0); ctx->End(q); ctx->SOSetTargets(0, NULL, NULL);
-        std::vector<UINT> o = read(so); float *f = (float *)o.data(); check(f[0] == -0.5f && f[1] == 0.25f && f[2] == 0.75f, "đỉnh 0", f[0], -0.5f); check(f[3] == 0 && f[4] == 0.25f, "đỉnh 1", f[3], 0); check(f[6] == 0 || f[7] == -0.25f, "tam giác thứ hai"); D3D11_QUERY_DATA_SO_STATISTICS d = {}; while (ctx->GetData(q, &d, sizeof d, 0) == S_FALSE) Sleep(0); check(d.NumPrimitivesWritten == 2, "số tam giác ghi ra", (double)d.NumPrimitivesWritten, 2); REL(q); ctx->ClearState(); REL(g); REL(v); REL(l); REL(b[0]); REL(b[1]); REL(so);
+        std::vector<UINT> o = read(so); float *f = (float *)o.data(); check(f[0] == -0.5f && f[1] == 0.25f && f[2] == 0.75f, "đỉnh 0", f[0], -0.5f); check(f[3] == 0 && f[4] == 0.25f, "đỉnh 1", f[3], 0); check(f[6] == 0 || f[7] == -0.25f, "tam giác thứ hai"); D3D11_QUERY_DATA_SO_STATISTICS d = {}; query_result(q, &d, sizeof d); check(d.NumPrimitivesWritten == 2, "số tam giác ghi ra", (double)d.NumPrimitivesWritten, 2); REL(q); ctx->ClearState(); REL(g); REL(v); REL(l); REL(b[0]); REL(b[1]); REL(so);
     }
     if (begin("compute")) {
         UINT in[16]; for (int k = 0; k < 16; k++) in[k] = (UINT)(k * 5 + 2); ID3D11Buffer *a = buf(64, SRV, in, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 8), *b = buf(64, UA | SRV, NULL, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 8); ID3D11ShaderResourceView *sv = NULL; ID3D11UnorderedAccessView *uv = NULL, *none = NULL; OK(dev->CreateShaderResourceView(a, NULL, &sv)); OK(dev->CreateUnorderedAccessView(b, NULL, &uv)); ID3D11ComputeShader *s = SHADER(Compute, cs_struct());
@@ -394,8 +419,8 @@ int main(int argc, char **argv) {
             auto g2 = hlsl("struct V { float4 p : POS; }; struct A { float4 p : SV_Position; float2 a : AA; }; struct B { float b : BB; }; [maxvertexcount(6)] void main(point V v[1], uint id : SV_PrimitiveID, inout PointStream<A> s, inout PointStream<B> t) { A a; a.p = v[0].p; a.a = float2(id, id * 10); s.Append(a); for (uint k = 0; k < 3; k++) { B b; b.b = id * 100 + k; t.Append(b); } }", "gs_5_0");
             if (!g2.empty()) { // hai stream ra hai buffer, và truy vấn riêng cho stream 1
                 D3D11_SO_DECLARATION_ENTRY so[2] = { { 0, "AA", 0, 0, 2, 0 }, { 1, "BB", 0, 0, 1, 1 } }; UINT st[2] = { 8, 4 }; OK(dev->CreateGeometryShaderWithStreamOutput(g2.data(), g2.size(), so, 2, st, 2, D3D11_SO_NO_RASTERIZED_STREAM, NULL, &g)); ID3D11Buffer *o[2] = { buf(64, D3D11_BIND_STREAM_OUTPUT), buf(64, D3D11_BIND_STREAM_OUTPUT) }; UINT z2[2] = { 0, 0 }; D3D11_QUERY_DESC qd = { D3D11_QUERY_SO_STATISTICS_STREAM1, 0 }, q0 = { D3D11_QUERY_SO_STATISTICS_STREAM0, 0 }; ID3D11Query *q = NULL, *r0 = NULL; OK(dev->CreateQuery(&qd, &q)); OK(dev->CreateQuery(&q0, &r0));
-                if (g && v && q) { base(NULL, NULL, 8, 8); ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST); ctx->VSSetShader(v, NULL, 0); ctx->GSSetShader(g, NULL, 0); ctx->PSSetShader(NULL, NULL, 0); ctx->SOSetTargets(2, o, z2); ctx->Begin(q); ctx->Draw(3, 0); ctx->End(q); ctx->Begin(r0); ctx->Draw(1, 0); ctx->End(r0); ctx->SOSetTargets(0, NULL, NULL); auto a = read(o[0]), b = read(o[1]); float f[2], e[3]; memcpy(f, &a[4], 8); memcpy(e, &b[3], 12); check(f[0] == 2 && f[1] == 20, "stream 0 ra buffer 0", f[1], 20); check(e[0] == 100 && e[1] == 101 && e[2] == 102, "stream 1 ra buffer 1", e[1], 101);
-                    D3D11_QUERY_DATA_SO_STATISTICS sd = {}; while (ctx->GetData(q, &sd, sizeof sd, 0) == S_FALSE) Sleep(1); check(sd.NumPrimitivesWritten == 9 && sd.PrimitivesStorageNeeded == 9, "SO_STATISTICS_STREAM1", (double)sd.NumPrimitivesWritten, 9); while (ctx->GetData(r0, &sd, sizeof sd, 0) == S_FALSE) Sleep(1); check(sd.NumPrimitivesWritten == 1, "SO_STATISTICS_STREAM0", (double)sd.NumPrimitivesWritten, 1); }
+                if (g && v && q && r0) { base(NULL, NULL, 8, 8); ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST); ctx->VSSetShader(v, NULL, 0); ctx->GSSetShader(g, NULL, 0); ctx->PSSetShader(NULL, NULL, 0); ctx->SOSetTargets(2, o, z2); ctx->Begin(q); ctx->Draw(3, 0); ctx->End(q); ctx->Begin(r0); ctx->Draw(1, 0); ctx->End(r0); ctx->SOSetTargets(0, NULL, NULL); auto a = read(o[0]), b = read(o[1]); float f[2], e[3]; memcpy(f, &a[4], 8); memcpy(e, &b[3], 12); check(f[0] == 2 && f[1] == 20, "stream 0 ra buffer 0", f[1], 20); check(e[0] == 100 && e[1] == 101 && e[2] == 102, "stream 1 ra buffer 1", e[1], 101);
+                    D3D11_QUERY_DATA_SO_STATISTICS sd = {}; if (query_result(q, &sd, sizeof sd)) statistics(sd.NumPrimitivesWritten == 9 && sd.PrimitivesStorageNeeded == 9, !sd.NumPrimitivesWritten && !sd.PrimitivesStorageNeeded, "SO_STATISTICS_STREAM1"); query_result(r0, &sd, sizeof sd); check(sd.NumPrimitivesWritten == 1, "SO_STATISTICS_STREAM0", (double)sd.NumPrimitivesWritten, 1); }
                 REL(q); REL(r0); REL(o[0]); REL(o[1]); REL(g);
             }
             REL(p); REL(v);

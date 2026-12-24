@@ -565,6 +565,30 @@ static bool sock_name(struct sockaddr_un *a, socklen_t *len, const char *path) {
     *len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + strlen(a->sun_path) + 1);
     return true;
 }
+// Có nơi SELinux không cho tạo tệp socket (adb shell trong /data/local/tmp): khi đó dùng tên trừu tượng cùng nội dung, không cần tệp.
+static bool sock_abstract(struct sockaddr_un *a, socklen_t *len, const char *path) {
+    size_t n = strlen(path), max = sizeof(a->sun_path) - 1; if (n > max) { path += n - max; n = max; } // phần cuối là tên đã băm hoặc tên ống, đủ phân biệt
+    memset(a, 0, sizeof(*a)); a->sun_family = AF_UNIX; memcpy(a->sun_path + 1, path, n);
+    *len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + n); return true;
+}
+static int sock_bind(int fd, const char *path) {
+    struct sockaddr_un a; socklen_t len;
+    if (!sock_name(&a, &len, path)) return -1;
+    if (!bind(fd, (void *)&a, len)) return 0;
+    if (errno != EACCES && errno != EPERM) return -1;
+    sock_abstract(&a, &len, path); if (bind(fd, (void *)&a, len)) return -1;
+    int mark = open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0600); if (mark >= 0) close(mark); // WaitNamedPipe và lượt liệt kê tìm ống bằng tệp
+    return 0;
+}
+static int sock_connect(int fd, const char *path) { // errno là của lượt đầu nếu cả hai lượt đều không thấy ai
+    struct sockaddr_un a; socklen_t len;
+    if (!sock_name(&a, &len, path)) return -1;
+    if (!connect(fd, (void *)&a, len)) return 0;
+    int e = errno; if (e != ECONNREFUSED && e != ENOENT && e != EACCES && e != EPERM) return -1; // tệp đánh dấu báo ECONNREFUSED
+    sock_abstract(&a, &len, path); if (!connect(fd, (void *)&a, len)) return 0;
+    if (errno == ECONNREFUSED) errno = e; // tên trừu tượng không có chủ cũng báo như vậy
+    return -1;
+}
 const char *pipe_name(const char *p) { // phần sau "\\.\pipe\", NULL nếu không phải ống
     if ((p[0] != '\\' && p[0] != '/') || (p[1] != '\\' && p[1] != '/')) return NULL;
     const char *s = p + 2; size_t n = strcspn(s, "\\/");
@@ -580,7 +604,7 @@ static u64 pipe_handle(Cpu *c, int fd, u32 access, u32 flags, Pipe *p) {
     return h ? h : fail(c, E_MEMORY);
 }
 static int pipe_connect(const char *name, bool *message, u32 *err) {
-    char n[300], p[PATH_MAX]; struct sockaddr_un a; socklen_t len;
+    char n[300], p[PATH_MAX];
     snprintf(n, sizeof(n), "%s", name); lower(n);
     *err = E_NOFILE;
     if (!run_ready()) return -1;
@@ -588,7 +612,7 @@ static int pipe_connect(const char *name, bool *message, u32 *err) {
         run_path(p, sizeof(p), 'n', n, k ? ".b" : ".m");
         int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
         if (fd < 0) return -1;
-        if (sock_name(&a, &len, p) && !connect(fd, (void *)&a, len)) { *message = !k; return fd; }
+        if (!sock_connect(fd, p)) { *message = !k; return fd; }
         if (errno == EAGAIN) *err = E_PIPEBUSY;
         if (errno == ECONNREFUSED) unlink(p); // chủ ống đã chết mà không kịp dọn
         close(fd);
@@ -615,13 +639,13 @@ static u64 create_pipe(Cpu *c, bool w) {
     if (l) { if (open_mode & 0x80000) err = E_ACCESS; else if (l->message != !!(mode & 4)) err = E_ACCESS; else if (l->count >= l->max) err = E_PIPEBUSY; }
     else if (!run_ready()) err = E_NOTSUPPORTED;
     else {
-        struct sockaddr_un a; socklen_t len; bool message; u32 e;
+        bool message; u32 e;
         int probe = pipe_connect(name, &message, &e); // tiến trình khác đang giữ tên này
         if (probe >= 0) { close(probe); err = open_mode & 0x80000 ? E_ACCESS : E_PIPEBUSY; }
         else {
             run_path(path, sizeof(path), 'n', n, mode & 4 ? ".m" : ".b"); unlink(path);
             int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-            if (fd < 0 || !sock_name(&a, &len, path) || bind(fd, (void *)&a, len) || listen(fd, 64)) { err = errno_to_win(errno); if (fd >= 0) close(fd); }
+            if (fd < 0 || sock_bind(fd, path) || listen(fd, 64)) { err = errno_to_win(errno); if (fd >= 0) close(fd); }
             else { l = calloc(1, sizeof(*l) + strlen(n) + 1); if (!l) die("hết bộ nhớ"); l->fd = fd; l->max = max; l->message = mode & 4; strcpy(l->name, n); snprintf(l->path, sizeof(l->path), "%s", path); l->next = listeners; listeners = l; }
         }
     }

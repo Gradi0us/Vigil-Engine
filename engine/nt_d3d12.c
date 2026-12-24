@@ -365,7 +365,7 @@ static Res *va_find(Device *dev, u64 va, u64 *off) { // địa chỉ GPU -> buff
     if (hit) *off = va - hit->va;
     pthread_rwlock_unlock(&dev->va_mu); return hit;
 }
-static int heap_kind(const HeapProps *p) { switch (p->type) { case 2: return MEM_UPLOAD; case 3: return MEM_READBACK; case 4: return p->page == 2 ? MEM_UPLOAD : p->page == 3 ? MEM_READBACK : MEM_GPU; case 5: return MEM_UPLOAD; } return MEM_GPU; }
+static int heap_kind(const HeapProps *p) { switch (p->type) { case 2: return MEM_UPLOAD; case 3: return MEM_LIVE; case 4: return p->page == 2 ? MEM_UPLOAD : p->page == 3 ? MEM_LIVE : MEM_GPU; case 5: return MEM_UPLOAD; } return MEM_GPU; }
 static u32 max_mips(const ResDesc *d) { u64 m = MAX(d->w, d->dim == 2 ? 1 : d->h); if (d->dim == 4) m = MAX(m, d->layers); u32 n = 1; while (m > 1) { m >>= 1; n++; } return n; }
 static u32 res_check(ResDesc *d) { // điền các ô 0 theo Windows, và chặn số vô lý
     if (!d->samples) return E_INVALIDARG;
@@ -423,6 +423,14 @@ static bool heap_ready(MemHeap *h) { // xin bộ nhớ thật cho heap, một l�
     if (ok && h->prio > 0) gpu_priority(&h->mem, h->prio);
     UNLOCK(mu); return ok;
 }
+// Bộ nhớ có đệm mà không tự đồng bộ (loại đọc về của Mali): CPU ghi xong phải đẩy xuống, kể cả khi chỉ ghi số 0 lúc tạo. Nếu không, dòng đệm bẩn
+// về sau chép đè lên thứ GPU vừa ghi. Chỉ đụng đúng phần của tài nguyên này: cùng khối còn có tài nguyên khác đang dùng.
+static void res_sync(Res *r, bool to_gpu) {
+    if (!r || !r->map || r->mem.coherent) return;
+    Dev *v = r->o.dev->d; const u64 a = MAX(v->props.limits.nonCoherentAtomSize, 1ull), end = r->heap ? r->heap->mem.off + r->heap->mem.size : r->mem.off + r->mem.size, lo = r->mem.off / a * a; u64 hi = r->buf ? r->mem.off + r->d.w : end;
+    hi = (hi + a - 1) / a * a; VkMappedMemoryRange m = VKS(VkMappedMemoryRange, MAPPED_MEMORY_RANGE), .memory = r->mem.mem, .offset = lo, .size = hi > (end + a - 1) / a * a ? VK_WHOLE_SIZE : hi - lo };
+    VkResult e = to_gpu ? v->vkFlushMappedMemoryRanges(v->h, 1, &m) : v->vkInvalidateMappedMemoryRanges(v->h, 1, &m); if (e) warn("đồng bộ bộ nhớ trả %d", e);
+}
 static u32 res_new(Device *dev, const ResDesc *desc, const HeapProps *hp, u32 hflags, MemHeap *heap, u64 heap_off, Res **out) {
     VKD; ResDesc d = *desc; u32 e = res_check(&d); if (e) return e;
     if (d.layout == 2 || d.layout == 3) return E_NOTIMPL; // ô 64 KB (tiled resource)
@@ -454,7 +462,7 @@ static u32 res_new(Device *dev, const ResDesc *desc, const HeapProps *hp, u32 hf
     if (vr) { com_put(r); return E_OUTOFMEMORY; }
     if (r->buf) {
         VkBufferDeviceAddressInfo a = VKS(VkBufferDeviceAddressInfo, BUFFER_DEVICE_ADDRESS_INFO), .buffer = r->buf }; r->va = v->vkGetBufferDeviceAddress(v->h, &a); r->map = kind != MEM_GPU ? r->mem.map : NULL; va_add(r);
-        if (!heap && r->map) memset(r->map, 0, d.w); // Windows đưa bộ nhớ trắng
+        if (!heap && r->map) { memset(r->map, 0, d.w); res_sync(r, true); } // Windows đưa bộ nhớ trắng
     }
     if (r->img || (!heap && !r->map && !(hflags & 0x1000))) { r->fresh = true; LOCK(dev->mu); r->init_next = dev->init; dev->init = r; UNLOCK(dev->mu); } // 0x1000: CREATE_NOT_ZEROED
     *out = r; return D3D_OK;
@@ -477,7 +485,7 @@ F(res_Map) {
     Res *r = P(Res, 0); void **out = P(void *, 3); if (U32(1) >= (r->buf ? 1 : res_subs(r))) return E_INVALIDARG;
     if (r->img && !out && r->hp.type == 4 && r->hp.page >= 2) return D3D_OK; // ảnh xếp kiểu riêng của GPU: Map chỉ để dùng WriteToSubresource
     if (!r->map) { if (out) *out = NULL; return E_INVALIDARG; }
-    if (!r->mem.coherent) { VkMappedMemoryRange m = VKS(VkMappedMemoryRange, MAPPED_MEMORY_RANGE), .memory = r->mem.mem, .offset = 0, .size = VK_WHOLE_SIZE }; r->o.dev->d->vkInvalidateMappedMemoryRanges(r->o.dev->d->h, 1, &m); }
+    res_sync(r, false);
     if (out) *out = r->map;
     return D3D_OK;
 }
@@ -488,7 +496,7 @@ void *d3d12_direct(void *resource, u64 *size) { // con trỏ CPU ghi thẳng và
     if (size) *size = r->d.w;
     return r->mem.map;
 }
-F(res_Unmap) { Res *r = P(Res, 0); if (r->map && !r->mem.coherent) { VkMappedMemoryRange m = VKS(VkMappedMemoryRange, MAPPED_MEMORY_RANGE), .memory = r->mem.mem, .offset = 0, .size = VK_WHOLE_SIZE }; r->o.dev->d->vkFlushMappedMemoryRanges(r->o.dev->d->h, 1, &m); } return 0; }
+F(res_Unmap) { Res *r = P(Res, 0); res_sync(r, true); return 0; }
 F(res_GetDesc) { memcpy(P(void, 1), &P(Res, 0)->d, 56); return arg(c, 1); }
 F(res_GetDesc1) { memset(P(void, 1), 0, 72); memcpy(P(void, 1), &P(Res, 0)->d, 64); return arg(c, 1); }
 F(res_GetGPUVirtualAddress) { return P(Res, 0)->va; }
@@ -1293,7 +1301,7 @@ static void holes_drop(List *l) {
     for (Hole *h = l->hole, *n; h; h = n) { n = h->next; hole_put(h); }
     l->hole = NULL; l->hole_tail = &l->hole;
 }
-static void res_fresh(Res *r) { if (r && r->map && !r->mem.coherent) { VkMappedMemoryRange m = VKS(VkMappedMemoryRange, MAPPED_MEMORY_RANGE), .memory = r->mem.mem, .size = VK_WHOLE_SIZE }; r->o.dev->d->vkInvalidateMappedMemoryRanges(r->o.dev->d->h, 1, &m); } }
+static void res_fresh(Res *r) { res_sync(r, false); }
 static VkCommandBuffer hole_make(Device *dev, Lane *ln, Hole *h) { // dev->mu đang giữ; mọi phần trước đã nộp
     static struct { VkCommandPool pool; VkCommandBuffer cb; Lane *ln; u64 at; Device *dev; } *old; static int nold; VKD; int k = 0; // dùng lại khi GPU đã xong
     if (h->wait) { VkSemaphoreWaitInfo w = VKS(VkSemaphoreWaitInfo, SEMAPHORE_WAIT_INFO), .semaphoreCount = 1, .pSemaphores = &ln->tl, .pValues = &ln->sent }; if (v->vkWaitSemaphores(v->h, &w, ~0ull)) return VK_NULL_HANDLE; static _Atomic u64 count; if (atomic_fetch_add(&count, 1) == 0) warn("ExecuteIndirect đổi buffer mà tham số do GPU ghi: phải chờ GPU rồi mới ghi được lệnh, đúng nhưng chậm"); }
@@ -1597,7 +1605,7 @@ F(cl_ResourceBarrier) {
 }
 
 // ---- truy vấn, vị ngữ, stream output, render pass ----
-static bool query_ok(QHeap *q, u32 i) { return q && i < q->n; }
+static bool query_ok(QHeap *q, u32 i) { return q && q->pool && i < q->n; }
 F(cl_BeginQuery) {
     DIRECT; List *l = L; VKL; QHeap *q = as(P(void, 1), K_QHEAP); u32 t = U32(2), i = U32(3); if (!query_ok(q, i) || t == 2) return 0; outside(l); l->asking++; v->vkCmdResetQueryPool(l->cb, q->pool, i, 1);
     if (q->vk == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT) v->vkCmdBeginQueryIndexedEXT(l->cb, q->pool, i, 0, t >= 4 && t < 8 ? t - 4 : 0); else v->vkCmdBeginQuery(l->cb, q->pool, i, t == 0 && v->f.occlusionQueryPrecise ? VK_QUERY_CONTROL_PRECISE_BIT : 0); return 0;
@@ -1619,7 +1627,7 @@ F(cl_SetPredication) {
     DIRECT; List *l = L; VKL; Res *r = as(P(void, 1), K_RES); u64 off = arg(c, 2); if (!v->conditional) { if (r) warn("SetPredication: driver không có conditional rendering"); return 0; } cond_end(l); if (!r || !r->buf || (off & 7) || off + 8 > r->d.w) return 0;
     outside(l); VkBuffer pb = r->buf; Res *t = help_open(l->o.dev) ? tmp_get(l, 16, 1) : NULL; // Vulkan chỉ xét 32 bit thấp: gộp hai nửa trước
     if (t) { Help h = { .src = r->va + off, .dst = t->va, .mode = 1, .n = 1 }; h.cnt = h.root = h.base = h.pat = h.src; // mọi con trỏ đều phải đọc được: có driver chạy cả hai nhánh rồi mới chọn
-        help_run(l, &h, 1, VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT, VK_ACCESS_2_CONDITIONAL_RENDERING_READ_BIT_EXT); pb = t->buf; off = 0; }
+        help_run(l, &h, 1, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT); /* rào chỉ có tầng CONDITIONAL_RENDERING thì Mali vẫn đọc vị ngữ cũ */ pb = t->buf; off = 0; }
     VkConditionalRenderingBeginInfoEXT i = VKS(VkConditionalRenderingBeginInfoEXT, CONDITIONAL_RENDERING_BEGIN_INFO_EXT), .buffer = pb, .offset = off, .flags = U32(3) ? VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT : 0 }; v->vkCmdBeginConditionalRenderingEXT(l->cb, &i); l->cond = true; return 0;
 }
 F(cl_SOSetTargets) {
@@ -1668,7 +1676,7 @@ F(dev_CreateCommandList1) { if (U32(2) > 3) return E_INVALIDARG; List *l = list_
 static u32 sub_move(Res *r, u32 sub, const Box *b, u8 *p, u32 row, u32 slice, bool write) { // WriteToSubresource, ReadFromSubresource: đi qua buffer tạm và chờ xong ngay tại đây
     Device *dev = r->o.dev; VKD; if (!r->img || r->hp.type != 4 || r->hp.page < 2 || sub >= res_subs(r) || !p) return E_INVALIDARG; u32 bytes; if (!plane_foot(r, sub, r->f, &bytes)) return E_INVALIDARG; VkExtent3D x = mip_size(r, sub % r->d.mips); Box all = { 0, 0, 0, x.width, x.height, x.depth }; if (!b) b = &all; if (b->r <= b->l || b->b <= b->t || b->k <= b->f) return D3D_OK; if (b->r > align_up(x.width, r->f->bw) || b->b > align_up(x.height, r->f->bh) || b->k > x.depth) return E_INVALIDARG;
     bool z = r->aspect != VK_IMAGE_ASPECT_COLOR_BIT; u32 bw = z ? 1 : MAX(r->f->bw, 1u), bh = z ? 1 : MAX(r->f->bh, 1u), w = b->r - b->l, h = b->b - b->t, d = b->k - b->f, nx = (w + bw - 1) / bw, ny = (h + bh - 1) / bh; u64 line = (u64)nx * bytes; Res *t = buf_make(dev, line * ny * d, write ? 2 : 3); if (!t || !t->map) { com_put(t); return E_OUTOFMEMORY; }
-    if (write) { for (u32 k = 0; k < d; k++) for (u32 y = 0; y < ny; y++) memcpy((u8 *)t->map + line * (k * (u64)ny + y), p + (u64)k * slice + (u64)y * row, line); if (!t->mem.coherent) { VkMappedMemoryRange m = VKS(VkMappedMemoryRange, MAPPED_MEMORY_RANGE), .memory = t->mem.mem, .size = VK_WHOLE_SIZE }; v->vkFlushMappedMemoryRanges(v->h, 1, &m); } }
+    if (write) { for (u32 k = 0; k < d; k++) for (u32 y = 0; y < ny; y++) memcpy((u8 *)t->map + line * (k * (u64)ny + y), p + (u64)k * slice + (u64)y * row, line); res_sync(t, true); }
     Lane *ln = &dev->lane[0]; bc_lane(0); LOCK(dev->mu); pump(dev); VkCommandBufferAllocateInfo a = VKS(VkCommandBufferAllocateInfo, COMMAND_BUFFER_ALLOCATE_INFO), .commandPool = ln->pool, .commandBufferCount = 1 }; VkCommandBuffer cb; bool ok = !v->vkAllocateCommandBuffers(v->h, &a, &cb); u64 at = 0;
     if (ok) {
         VkCommandBufferBeginInfo bi = VKS(VkCommandBufferBeginInfo, COMMAND_BUFFER_BEGIN_INFO) }; v->vkBeginCommandBuffer(cb, &bi); VkBufferImageCopy2 q = VKS(VkBufferImageCopy2, BUFFER_IMAGE_COPY_2), .bufferRowLength = nx * bw, .bufferImageHeight = ny * bh, .imageSubresource = sub_layers(r, sub), .imageOffset = { (i32)b->l, (i32)b->t, (i32)b->f }, .imageExtent = { MIN(w, x.width - b->l), MIN(h, x.height - b->t), d } };
@@ -1678,7 +1686,7 @@ static u32 sub_move(Res *r, u32 sub, const Box *b, u8 *p, u32 row, u32 slice, bo
     }
     UNLOCK(dev->mu); if (!ok) { com_put(t); return E_OUTOFMEMORY; }
     VkSemaphoreWaitInfo wi = VKS(VkSemaphoreWaitInfo, SEMAPHORE_WAIT_INFO), .semaphoreCount = 1, .pSemaphores = &ln->tl, .pValues = &at }; v->vkWaitSemaphores(v->h, &wi, ~0ull); LOCK(dev->mu); v->vkFreeCommandBuffers(v->h, ln->pool, 1, &cb); UNLOCK(dev->mu);
-    if (!write) { if (!t->mem.coherent) { VkMappedMemoryRange m = VKS(VkMappedMemoryRange, MAPPED_MEMORY_RANGE), .memory = t->mem.mem, .size = VK_WHOLE_SIZE }; v->vkInvalidateMappedMemoryRanges(v->h, 1, &m); } for (u32 k = 0; k < d; k++) for (u32 y = 0; y < ny; y++) memcpy(p + (u64)k * slice + (u64)y * row, (u8 *)t->map + line * (k * (u64)ny + y), line); }
+    if (!write) { res_sync(t, false); for (u32 k = 0; k < d; k++) for (u32 y = 0; y < ny; y++) memcpy(p + (u64)k * slice + (u64)y * row, (u8 *)t->map + line * (k * (u64)ny + y), line); }
     com_put(t); return D3D_OK;
 }
 F(res_WriteToSubresource) { return sub_move(P(Res, 0), U32(1), P(Box, 2), P(u8, 3), U32(4), U32(5), true); }
@@ -1842,9 +1850,9 @@ F(dev_GetCopyableFootprints) {
     return 0;
 }
 F(dev_CreateQueryHeap) {
-    Device *dev = P(Device, 0); VKD; const u32 *d = P(u32, 1); if (!d || !d[1] || d[1] > 1 << 20) return E_INVALIDARG; static const u8 kind[6] = { 0, 1, 2, 3, 0, 1 }; if (d[0] > 5 || d[0] == 4) return E_INVALIDARG; int k = kind[d[0]]; if ((k == 2 && !v->f.pipelineStatisticsQuery) || (k == 3 && !v->xfb)) return E_NOTIMPL;
+    Device *dev = P(Device, 0); VKD; const u32 *d = P(u32, 1); if (!d || !d[1] || d[1] > 1 << 20) return E_INVALIDARG; static const u8 kind[6] = { 0, 1, 2, 3, 0, 1 }; if (d[0] > 5 || d[0] == 4) return E_INVALIDARG; int k = kind[d[0]]; bool blind = (k == 2 && !v->f.pipelineStatisticsQuery) || (k == 3 && !v->xfb); // GPU không đếm được: vẫn tạo như Windows, mọi số đếm là 0
     QHeap *q = com_new(sizeof *q, K_QHEAP, dev); if (!q) return E_OUTOFMEMORY; q->type = d[0]; q->n = d[1]; q->used = calloc(1, q->n); q->vk = k == 0 ? VK_QUERY_TYPE_OCCLUSION : k == 1 ? VK_QUERY_TYPE_TIMESTAMP : k == 2 ? VK_QUERY_TYPE_PIPELINE_STATISTICS : VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT;
-    VkQueryPoolCreateInfo i = VKS(VkQueryPoolCreateInfo, QUERY_POOL_CREATE_INFO), .queryType = q->vk, .queryCount = q->n, .pipelineStatistics = k == 2 ? 0x7FF : 0 }; if (!q->used || v->vkCreateQueryPool(v->h, &i, NULL, &q->pool)) { com_put(q); return E_OUTOFMEMORY; } return com_give(q, P(Guid, 2), P(void *, 3));
+    VkQueryPoolCreateInfo i = VKS(VkQueryPoolCreateInfo, QUERY_POOL_CREATE_INFO), .queryType = q->vk, .queryCount = q->n, .pipelineStatistics = k == 2 ? 0x7FF : 0 }; if (!q->used || (!blind && v->vkCreateQueryPool(v->h, &i, NULL, &q->pool))) { com_put(q); return E_OUTOFMEMORY; } return com_give(q, P(Guid, 2), P(void *, 3));
 }
 F(dev_CreateCommandSignature) {
     const struct { u32 stride, n; const u32 *a; } *d = P(void, 1); void **out = P(void *, 4); if (out) *out = NULL; if (!d || !d->n || !d->a || d->stride & 3 || d->n > 32) return E_INVALIDARG;
@@ -1895,7 +1903,8 @@ F(dev_EnqueueMakeResident) { Fence *f = as(P(void, 4), K_FENCE); if (!f || resid
 #ifndef D12_MAX_SM
 #define D12_MAX_SM 0x66 // mức shader cao nhất mà bộ dịch DXIL nhận
 #endif
-static u32 level_of(Device *dev) { VKD; const VkPhysicalDeviceLimits *l = &v->props.limits; bool big = dev->cap_view >= 1000000 || v->props12.maxPerStageDescriptorUpdateAfterBindSampledImages >= 500000; return v->f.geometryShader && v->f.tessellationShader && v->f.fillModeNonSolid && big && l->maxImageDimension2D >= 16384 && v->f.shaderStorageImageReadWithoutFormat ? 0xc000 : 0xb000; }
+// GPU điện thoại hay thiếu khung dây (fillModeNonSolid) và ô rời (tiled): khai riêng qua CheckFeatureSupport hoặc vẽ đặc thay, không vì thế mà hạ cả mức
+static u32 level_of(Device *dev) { VKD; const VkPhysicalDeviceLimits *l = &v->props.limits; bool big = dev->cap_view >= 1000000 || v->props12.maxPerStageDescriptorUpdateAfterBindSampledImages >= 500000; return v->f.geometryShader && v->f.tessellationShader && big && l->maxImageDimension2D >= 16384 && v->f.shaderStorageImageReadWithoutFormat ? 0xc000 : 0xb000; }
 static VkFormatFeatureFlags2 feat(Dev *v, VkFormat f, VkFormatFeatureFlags2 *buf) { if (buf) *buf = 0; if (!f) return 0; VkFormatProperties3 q = VKS(VkFormatProperties3, FORMAT_PROPERTIES_3) }; VkFormatProperties2 p = VKS(VkFormatProperties2, FORMAT_PROPERTIES_2), .pNext = &q }; v->vkGetPhysicalDeviceFormatProperties2(v->phys, f, &p); if (buf) *buf = q.bufferFeatures; return q.optimalTilingFeatures; }
 static u32 samples_ok(Dev *v, u32 fmt) { // các cỡ MSAA dùng được
     const DxFmt *f = dx_format(fmt); if (!f) return 0; VkFormat vf = f->depth && fmt_aspect(f->vk) != VK_IMAGE_ASPECT_COLOR_BIT ? f->depth : f->vk; bool z = fmt_aspect(vf) != VK_IMAGE_ASPECT_COLOR_BIT; VkFormatFeatureFlags2 t = feat(v, vf, NULL); if (!(t & (z ? VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT : VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT))) return 1;

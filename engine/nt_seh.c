@@ -499,24 +499,34 @@ static bool arm_stores(u32 i) { // dự phòng khi nhân không cho ESR: lệnh 
 
 // Vùng mã của các tệp đã nạp, để phân biệt lỗi trong mã C với lỗi trong mã do engine sinh ra. dladdr lấy khóa của ld.so
 // nên không gọi được trong signal handler. Đọc /proc/self/maps một lần lúc mở; gặp địa chỉ lạ (thư viện nạp sau) thì đọc lại.
-static struct { u64 lo, hi; } text[128];
+// Android nạp hàng trăm thư viện (vivo: 289 vùng trong adb shell, trong app còn hơn), nên bảng phải rộng. Đọc lại chỉ thêm vùng mới vào cuối:
+// luồng khác đang tra không bao giờ thấy bảng bị thu ngắn.
+#define NTEXT 4096
+static struct { u64 lo, hi; } text[NTEXT];
 static _Atomic int ntext;
+static atomic_flag text_busy = ATOMIC_FLAG_INIT;
+static void text_add(u64 lo, u64 hi) {
+    int n = atomic_load(&ntext);
+    for (int i = 0; i < n; i++) if (lo >= text[i].lo && hi <= text[i].hi) return;
+    if (n < NTEXT) { text[n].lo = lo; text[n].hi = hi; atomic_store(&ntext, n + 1); }
+}
 static bool hex(const char **p, u64 *v) { *v = 0; const char *s = *p; for (;; s++) { int d = *s >= '0' && *s <= '9' ? *s - '0' : *s >= 'a' && *s <= 'f' ? *s - 'a' + 10 : -1; if (d < 0) break; *v = *v << 4 | (u64)d; } bool ok = s != *p; *p = s; return ok; }
 static void text_scan(void) { // chỉ open, read, close: an toàn trong signal handler
-    char b[4096]; int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC), have = 0, n = 0; ssize_t r;
-    if (fd < 0) return;
-    while (n < 128 && (r = read(fd, b + have, sizeof b - 1 - (size_t)have)) > 0) {
+    while (atomic_flag_test_and_set(&text_busy)) sched_yield();
+    char b[4096]; int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC), have = 0; ssize_t r;
+    if (fd < 0) { atomic_flag_clear(&text_busy); return; }
+    while ((r = read(fd, b + have, sizeof b - 1 - (size_t)have)) > 0) {
         have += (int)r; b[have] = 0; char *line = b;
-        for (char *nl; n < 128 && (nl = strchr(line, '\n')); line = nl + 1) { // "lo-hi r-xp lệch thiết-bị inode tên"
+        for (char *nl; (nl = strchr(line, '\n')); line = nl + 1) { // "lo-hi r-xp lệch thiết-bị inode tên"
             const char *p = line; u64 lo, hi;
             if (!hex(&p, &lo) || *p++ != '-' || !hex(&p, &hi) || p[3] != 'x') continue;
             const char *name = memchr(p, '/', (size_t)(nl - p)); bool vdso = nl - line > 6 && !memcmp(nl - 6, "[vdso]", 6);
-            if (name || vdso) { text[n].lo = lo; text[n].hi = hi; atomic_store(&ntext, ++n); }
+            if (name || vdso) text_add(lo, hi);
         }
         have -= (int)(line - b); memmove(b, line, (size_t)have);
         if (have == (int)sizeof b - 1) have = 0; // dòng dài hơn cả vùng đệm: bỏ
     }
-    close(fd);
+    close(fd); atomic_flag_clear(&text_busy);
 }
 static bool in_text(u64 pc) {
     for (int again = 0; again < 2; again++) {

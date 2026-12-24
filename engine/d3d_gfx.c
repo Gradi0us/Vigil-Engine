@@ -1322,6 +1322,13 @@ static void seg_end(GCtx *g, int k) {
     g->seg[k] = NULL; if (k == SEG_SO || k > 3) g->d->vkCmdEndQueryIndexedEXT(cb_of(g, MAIN), s->p->h, (u32)s->i, k > 3 ? (u32)k - 3 : 0); else g->d->vkCmdEndQuery(cb_of(g, MAIN), s->p->h, (u32)s->i);
     seg_drop(s);
 }
+bool gfx_geometry_streams(Dev *d) {
+    if (!d->xfb) return false;
+    VkPhysicalDeviceTransformFeedbackFeaturesEXT xfb = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT };
+    VkPhysicalDeviceFeatures2 features = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &xfb };
+    d->vkGetPhysicalDeviceFeatures2(d->phys, &features);
+    return xfb.transformFeedback && xfb.geometryStreams;
+}
 GQuery *gquery_new(Dev *d, int kind) { GQuery *q = obj_new(sizeof *q, K_QUERY); if (q) { q->d = d; q->kind = kind & 255; q->stream = kind >> 8 & 3; } return q; }
 void gquery_free(GQuery *q) { drop(q); }
 static int q_seg(const GQuery *q) { const int kind = q->kind; return kind == Q_OCCLUSION || kind == Q_OCCLUSION_BOOL ? SEG_OCC : kind == Q_PIPELINE ? SEG_STAT : kind == Q_SO ? q->stream ? 3 + q->stream : SEG_SO : -1; }

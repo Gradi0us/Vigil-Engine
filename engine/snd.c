@@ -341,6 +341,62 @@ static void run_clock(const _Atomic bool *stop, u64 longest) {
     }
 }
 
+#if defined(__ANDROID__) || defined(SND_CLOCK_TEST)
+enum { RING_FRAMES = 32 * SND_BLOCK };
+static struct {
+    float data[2 * RING_FRAMES];
+    _Atomic u64 written, read;
+    _Atomic int request;
+    double level;
+} ring;
+
+static void ring_reset(void) { // chỉ khi loa đã đóng
+    atomic_store(&ring.written, 0);
+    atomic_store(&ring.read, 0);
+    atomic_store(&ring.request, 0);
+    ring.level = 0;
+}
+static void ring_read(float *out, int n) {
+    atomic_store(&ring.request, n);
+    const u64 r = atomic_load_explicit(&ring.read, memory_order_relaxed);
+    const int have = (int)(atomic_load_explicit(&ring.written, memory_order_acquire) - r);
+    const int take = have < n ? have : n, at = (int)(r % RING_FRAMES);
+    const int first = take < RING_FRAMES - at ? take : RING_FRAMES - at;
+    memcpy(out, ring.data + 2 * at, (size_t)first * 2 * sizeof(float));
+    if (take > first) memcpy(out + 2 * first, ring.data, (size_t)(take - first) * 2 * sizeof(float));
+    atomic_store_explicit(&ring.read, r + take, memory_order_release);
+    if (take < n) {
+        memset(out + 2 * take, 0, (size_t)(n - take) * 2 * sizeof(float));
+        atomic_fetch_add_explicit(&st_under, 1, memory_order_relaxed);
+    }
+}
+static int ring_pending(void) {
+    return (int)(atomic_load(&ring.written) - atomic_load_explicit(&ring.read, memory_order_acquire));
+}
+static void ring_latency(int hardware, int pending) {
+    // Lọc tổng hai đệm vì mỗi lượt lấy chuyển khung từ đệm này sang đệm kia.
+    int l = hardware + pending;
+    l = l < 0 ? 0 : l > SND_RATE ? SND_RATE : l;
+    const int old = atomic_load(&dev_latency);
+    atomic_store(&dev_latency, old ? (15 * old + l + 8) / 16 : l);
+}
+static u64 ring_tick(void) {
+    const u64 period = 1000000000ull * SND_BLOCK / SND_RATE;
+    const int queued = ring_pending();
+    if (queued > RING_FRAMES - SND_BLOCK) return period; // loa ngừng lấy, giữ nguyên nguồn
+    // Ngay trước khi ghi, mức đầy quét từ 0 tới một lượt lấy. Chừa 3 ms cho trễ lịch.
+    const double target = atomic_load(&ring.request) * .5 + SND_RATE * .003;
+    ring.level += (queued - ring.level) / 8;
+    double adjust = (ring.level - target) / (16 * SND_BLOCK);
+    if (adjust < -.02) adjust = -.02;
+    if (adjust > .02) adjust = .02;
+    const u64 w = atomic_load_explicit(&ring.written, memory_order_relaxed);
+    mix_block(ring.data + 2 * (w % RING_FRAMES), SND_BLOCK);
+    atomic_store_explicit(&ring.written, w + SND_BLOCK, memory_order_release);
+    return (u64)(period * (1 + adjust));
+}
+#endif
+
 #ifdef __ANDROID__
 // Nạp libaaudio lúc chạy: hỏng thì vẫn còn đồng hồ câm, và không ràng buộc bản Android tối thiểu lúc liên kết.
 #define AA(X) \
@@ -356,7 +412,7 @@ static struct { AA(X) void (*setUsage)(AAudioStreamBuilder *, i32); } aa; // set
 #undef X
 static _Atomic bool aa_broken;
 static _Atomic u64 aa_calls;
-static _Atomic int aa_bursts = 2, aa_xruns;
+static int aa_bursts = 2;
 
 static bool aa_load(void) {
     static int state;
@@ -371,16 +427,14 @@ static bool aa_load(void) {
     state = 1;
     return true;
 }
+// Máy mất tới hơn 200 ms mới mở xong loa. Trong lúc đó đồng hồ câm chạy thay, nếu không vị trí phát mà game đọc sẽ đứng im.
+static _Atomic bool aa_ready;
+static AAudioStream *aa_new;
 static aaudio_data_callback_result_t aa_data(AAudioStream *s, void *who, void *out, i32 n) {
-    (void)who;
-    for (float *p = out; n > 0; n -= SND_BLOCK, p += 2 * SND_BLOCK) mix_block(p, n < SND_BLOCK ? n : SND_BLOCK);
+    (void)s; (void)who;
+    ring_read(out, n);
     atomic_fetch_add(&aa_calls, 1);
-    const int x = aa.xruns(s);
-    if (x > atomic_load(&aa_xruns)) { // hụt: nới đệm thêm một nhịp của máy, tối đa 6
-        atomic_store(&aa_xruns, x);
-        const int b = atomic_load(&aa_bursts);
-        if (b < 6) { atomic_store(&aa_bursts, b + 1); aa.setBuffer(s, aa.burst(s) * (b + 1)); }
-    }
+    atomic_store(&aa_ready, true);
     return AAUDIO_CALLBACK_RESULT_CONTINUE;
 }
 static void aa_error(AAudioStream *s, void *who, aaudio_result_t e) { (void)s; (void)who; (void)e; atomic_store(&aa_broken, true); } // không được đóng luồng ở đây: luồng tiếng của engine sẽ mở lại
@@ -400,29 +454,47 @@ static AAudioStream *aa_open(int sharing, int mode) {
 static void aa_latency(AAudioStream *s) {
     i64 frame, ns;
     int l;
-    if (aa.stamp(s, CLOCK_MONOTONIC, &frame, &ns) == AAUDIO_OK) l = (int)(aa.written(s) - frame - ((i64)snd_now() - ns) * SND_RATE / 1000000000);
-    else l = aa.getBuffer(s);
-    atomic_store(&dev_latency, l < 0 ? 0 : l > SND_RATE ? SND_RATE : l);
+    if (aa.stamp(s, CLOCK_MONOTONIC, &frame, &ns) == AAUDIO_OK) {
+        const u64 calls = atomic_load(&aa_calls);
+        l = (int)(aa.written(s) - frame - ((i64)snd_now() - ns) * SND_RATE / 1000000000);
+        const int pending = ring_pending();
+        if (calls == atomic_load(&aa_calls)) ring_latency(l, pending);
+    } else ring_latency(aa.getBuffer(s), (int)ring.level);
+}
+static void *aa_opener(void *arg) {
+    static const int tries[][2] = { { AAUDIO_SHARING_MODE_EXCLUSIVE, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY }, { AAUDIO_SHARING_MODE_SHARED, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY }, { AAUDIO_SHARING_MODE_SHARED, AAUDIO_PERFORMANCE_MODE_NONE } };
+    AAudioStream *s = NULL; (void)arg;
+    for (int i = 0; i < 3 && !s; i++) s = aa_open(tries[i][0], tries[i][1]);
+    if (s) aa.setBuffer(s, aa.burst(s) * aa_bursts);
+    if (s && aa.start(s) != AAUDIO_OK) { aa.close(s); s = NULL; }
+    aa_new = s; if (!s) atomic_store(&aa_ready, true);
+    return NULL;
 }
 static bool run_aaudio(void) { // false: máy không mở được
-    static const int tries[][2] = { { AAUDIO_SHARING_MODE_EXCLUSIVE, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY }, { AAUDIO_SHARING_MODE_SHARED, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY }, { AAUDIO_SHARING_MODE_SHARED, AAUDIO_PERFORMANCE_MODE_NONE } };
-    AAudioStream *s = NULL;
-    atomic_store(&aa_broken, false); atomic_store(&aa_xruns, 0);
-    for (int i = 0; i < 3 && !s; i++) s = aa_open(tries[i][0], tries[i][1]);
+    ring_reset();
+    atomic_store(&aa_broken, false); atomic_store(&aa_ready, false); aa_new = NULL;
+    pthread_t t;
+    if (pthread_create(&t, NULL, aa_opener, NULL)) aa_opener(NULL);
+    else { run_clock(&aa_ready, 3000000000u); pthread_join(t, NULL); }
+    AAudioStream *s = aa_new;
     if (!s) return false;
-    aa.setBuffer(s, aa.burst(s) * atomic_load(&aa_bursts));
-    if (aa.start(s) != AAUDIO_OK) { aa.close(s); return false; }
     atomic_store(&backend, "aaudio");
     u64 calls = atomic_load(&aa_calls), quiet = snd_now(), moved = quiet, calm = quiet;
+    u64 next = quiet;
     int xruns = 0;
     while (!atomic_load(&aa_broken) && !atomic_load(&background)) {
-        nanosleep(&(struct timespec){ 0, 50000000 }, NULL);
+        sleep_until(next);
         const u64 now = snd_now(), k = atomic_load(&aa_calls);
         if (k != calls) { calls = k; moved = now; }
         else if (now - moved > 1000000000u) break; // có máy ngừng gọi lại mà không báo lỗi
         aa_latency(s);
-        if (atomic_load(&aa_xruns) != xruns) { xruns = atomic_load(&aa_xruns); calm = now; }
-        else if (now - calm > 60000000000u && atomic_load(&aa_bursts) > 2) { calm = now; aa.setBuffer(s, aa.burst(s) * (atomic_fetch_sub(&aa_bursts, 1) - 1)); }
+        if (now > next + 10000000u) { atomic_fetch_add(&st_late, 1); next = now; }
+        next += ring_tick();
+        const int x = aa.xruns(s);
+        if (x > xruns) {
+            xruns = x; calm = now;
+            if (aa_bursts < 6) aa.setBuffer(s, aa.burst(s) * ++aa_bursts);
+        } else if (now - calm > 60000000000u && aa_bursts > 2) { calm = now; aa.setBuffer(s, aa.burst(s) * --aa_bursts); }
         if (atomic_load(&voices_on)) quiet = now;
         else if (now - quiet > 5000000000u) break; // không ai phát: trả loa cho máy ngủ
     }

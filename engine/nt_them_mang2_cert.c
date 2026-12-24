@@ -67,10 +67,10 @@ API(crypt32, CertOpenSystemStoreA) { return arg(c, 1) ? store_named(c, P(char, 1
 API(crypt32, CertOpenSystemStoreW) { char t[256]; if (!arg(c, 1)) return bad(c, INVAL); w2a(P(u16, 1), -1, t, sizeof t); return store_named(c, t); }
 API(crypt32, CertCloseStore) { return arg(c, 0) ? handle_close(arg(c, 0)) : 1; }
 API(crypt32, CertDuplicateStore) { Store *s = store_get(c, arg(c, 0)); return s ? handle_new(&s->o) : 0; } // mỗi bản là một handle riêng tới cùng kho
-static Ctx *store_at(Cpu *c, u64 h, int *i) { // mục thứ *i, đi cả vào kho con; trả lượt giữ mới
-    Store *s = store_get(c, h); Ctx *k = NULL; if (!s) return NULL; if (*i < s->n) k = ctx_ref(s->v[*i]); else { *i -= s->n; for (int j = 0; j < s->ncol && !k; j++) k = store_at(c, s->col[j], i); } obj_put(&s->o); return k;
+static Ctx *store_at(Cpu *c, u64 h, int *i) { // mục thứ *i, đi cả vào kho con; trả lượt giữ mới. d2i_X509(NULL, &ctx->pbCertEncoded, …) của chương trình đẩy con trỏ đi, nên trả nó về chỗ cũ
+    Store *s = store_get(c, h); Ctx *k = NULL; if (!s) return NULL; if (*i < s->n) { k = ctx_ref(s->v[*i]); k->der = k->x->der; k->n = (u32)k->x->n; } else { *i -= s->n; for (int j = 0; j < s->ncol && !k; j++) k = store_at(c, s->col[j], i); } obj_put(&s->o); return k;
 }
-static int ctx_index(Cpu *c, u64 h, Ctx *p) { for (int i = 0;; i++) { int j = i; Ctx *k = store_at(c, h, &j); if (!k) return -1; bool hit = k == p || (k->n == p->n && !memcmp(k->der, p->der, k->n)); ctx_put(k); if (hit) return i; } }
+static int ctx_index(Cpu *c, u64 h, Ctx *p) { for (int i = 0;; i++) { int j = i; Ctx *k = store_at(c, h, &j); if (!k) return -1; bool hit = k == p || (k->x->n == p->x->n && !memcmp(k->x->der, p->x->der, k->x->n)); ctx_put(k); if (hit) return i; } }
 API(crypt32, CertEnumCertificatesInStore) { Ctx *p = ctx_ok(arg(c, 1)); pthread_mutex_lock(&mu); int i = p ? ctx_index(c, arg(c, 0), p) + 1 : 0; Ctx *k = store_at(c, arg(c, 0), &i); pthread_mutex_unlock(&mu); if (p) ctx_put(p); return k ? (u64)k : bad(c, NOT_FOUND); }
 static void name_text(Span n, char *o, size_t cap, u32 how, const char *sep);
 static bool name_attr(Span n, const char *oid, char *o, size_t cap);

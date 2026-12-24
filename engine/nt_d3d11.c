@@ -502,17 +502,21 @@ F(st_depth) { return state_desc(c, 13); } F(st_raster) { return state_desc(c, 10
 // ======== truy vấn ========
 enum { QT_EVENT, QT_OCCLUSION, QT_TIMESTAMP, QT_DISJOINT, QT_PIPELINE, QT_PREDICATE, QT_SO, QT_SO_OVER };
 static void part_to(Cx *x, Qry *q, bool v);
+extern bool gfx_geometry_streams(Dev *d);
 static u32 make_query(Dv *d, u32 type, u32 misc, u32 cx, bool pred, void **out) {
     static const u8 kind[8] = { Q_EVENT, Q_OCCLUSION, Q_TIMESTAMP, Q_EVENT, Q_PIPELINE, Q_OCCLUSION_BOOL, Q_SO, Q_SO };
     if (out) *out = NULL;
     if (type > 15 || misc > 1 || (pred && type != QT_PREDICATE && type != QT_SO_OVER && type < 8)) return E_INVALIDARG;
     u32 t = type;
     if (type >= 8) t = 6 + (type & 1);              // truy vấn riêng từng stream
-    if ((t == QT_SO || t == QT_SO_OVER) && !d->d->xfb) return E_NOTIMPL;
+    // Bộ đếm không có trên GPU: vẫn giữ Begin/End, không phát lệnh Vulkan.
+    bool zero = (t == QT_PIPELINE && !d->d->f.pipelineStatisticsQuery) ||
+                ((t == QT_SO || t == QT_SO_OVER) && type >= 10 && !gfx_geometry_streams(d->d));
+    if (!zero && (t == QT_SO || t == QT_SO_OVER) && !d->d->xfb) return E_NOTIMPL;
     if (!out) return D3D_FALSE;
     Qry *q = ob_new(d, sizeof *q, pred || type == QT_PREDICATE || t == QT_SO_OVER ? K_PRED : K_QUERY, 0); if (!q) return E_OUTOFMEMORY;
     q->type = type; q->misc = misc; q->ctx = cx;
-    if (t != QT_DISJOINT && !(q->q = gquery_new(d->d, kind[t] | (type >= 10 ? (int)(type - 8) / 2 << 8 : 0)))) { ob_rel(q); return E_OUTOFMEMORY; }
+    if (!zero && t != QT_DISJOINT && !(q->q = gquery_new(d->d, kind[t] | (type >= 10 ? (int)(type - 8) / 2 << 8 : 0)))) { ob_rel(q); return E_OUTOFMEMORY; }
     return (u32)give(out, q);
 }
 F(d_CreateQuery) { u32 *p = P(u32, 1); return p ? make_query(dv_of(c), p[0], p[1], 0, false, P(void *, 2)) : E_INVALIDARG; }
@@ -530,7 +534,7 @@ static u32 query_data(Cx *x, Qry *q, void *out, u32 size, u32 flags) {
     u64 v[16] = { 0 }; u32 t = q->type >= 8 ? 6 + (q->type & 1) : q->type;
     if (x->deferred || !q->ended) return DXGI_ERROR_INVALID_CALL;
     if (t == QT_DISJOINT) { v[0] = 1000000000; v[1] = 0; } // máy vẽ đã đổi mốc giờ ra nano giây
-    else if (!gfx_query_get(x->g, q->q, !(flags & 1), v)) return D3D_FALSE;
+    else if (q->q && !gfx_query_get(x->g, q->q, !(flags & 1), v)) return D3D_FALSE;
     if (!out) return D3D_OK;
     if (t == QT_EVENT) *(u32 *)out = 1;
     else if (t == QT_PREDICATE) *(u32 *)out = v[0] != 0;
@@ -942,6 +946,7 @@ static bool pred_hit(Cx *x, const Qry *q, bool val) { // đúng khi phải bỏ 
 static bool skipped(Cx *x) { // SetPredication: bỏ lệnh khi kết quả đúng bằng giá trị đã đặt
     const Qry *q = x->s.pred; bool hint = !q || q->misc & 1; // bản gợi ý: Windows cho phép cứ vẽ
     if (x->deferred) { part_to(x, hint ? NULL : x->s.pred, x->s.predv); return false; } // lúc phát danh sách mới biết kết quả
+    if (!hint && !q->q) return !x->s.predv; // GPU không có bộ đếm: coi như chưa tràn
     return !hint && pred_hit(x, q, x->s.predv);
 }
 static bool ready(Cx *x) {

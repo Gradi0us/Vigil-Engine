@@ -43,6 +43,19 @@ u64 native_stub(const char *dll, const char *name, ApiFn fn) { // fn NULL: hàm 
     return (u64)p;
 }
 
+// VIGIL_TRACE="d3d12,dxgi.,CreateFile": --trace chỉ in hàm có chứa một trong các mẩu này, hàm khác vẫn chạy đường nhanh
+static bool traced(u32 k) {
+    static const char *only; static u8 seen[STUB_MAX]; static bool asked;    // seen: 1 có, 2 không
+    if (!trace_api) return false;
+    if (!asked) { only = getenv("VIGIL_TRACE"); asked = true; }
+    if (!only) return true;
+    if (!seen[k]) {
+        char full[200]; bool yes = false; snprintf(full, sizeof full, "%s.%s", natives[k].dll ? natives[k].dll : "", natives[k].name ? natives[k].name : "");
+        for (const char *p = only; *p && !yes; ) { char t[64]; size_t n = strcspn(p, ","); snprintf(t, sizeof t, "%.*s", (int)n, p); yes = *t && strcasestr(full, t); p += n; if (*p) p++; }
+        seen[k] = yes ? 1 : 2;
+    }
+    return seen[k] == 1;
+}
 void native_call(Cpu *c, u32 k);
 void native_call(Cpu *c, u32 k) {
     if (k == STUB_RETURN) { c->stop = 1; return; }
@@ -53,9 +66,10 @@ void native_call(Cpu *c, u32 k) {
     if (!natives[k].fn) die("chưa có hàm %s.%s, bị gọi từ %#lx", natives[k].dll, natives[k].name, (long)*(u64 *)c->r[RSP]);
     c->native++;
     atomic_store_explicit(&c->in_api, 1, memory_order_release);
-    if (trace_api) fprintf(stderr, "[%u] %s.%s(%lx, %lx, %lx, %lx)\n", self->id, natives[k].dll, natives[k].name, (long)c->r[RCX], (long)c->r[RDX], (long)c->r[R8], (long)c->r[R9]);
+    bool show = traced(k);
+    if (show) fprintf(stderr, "[%u] %s.%s(%lx, %lx, %lx, %lx)\n", self->id, natives[k].dll, natives[k].name, (long)c->r[RCX], (long)c->r[RDX], (long)c->r[R8], (long)c->r[R9]);
     u64 v = natives[k].fn(c); // rip vẫn ở cửa API trong lúc này: phần ngoại lệ dựa vào đó
-    if (trace_api) fprintf(stderr, "[%u] %s = %lx\n", self->id, natives[k].name, (long)v);
+    if (show) fprintf(stderr, "[%u] %s = %lx\n", self->id, natives[k].name, (long)v);
     c->r[RAX] = v;
     c->rip = *(u64 *)c->r[RSP];
     c->r[RSP] += 8;
@@ -67,7 +81,7 @@ void native_call(Cpu *c, u32 k) {
 // Cho jit.c gọi thẳng hàm C của một cửa API. NULL: phải đi qua native_call ở trên
 const char *native_info(u32 k, void **fn);
 const char *native_info(u32 k, void **fn) {
-    if (k >= STUB_MAX || !natives[k].fn || trace_api) return NULL;
+    if (k >= STUB_MAX || !natives[k].fn || traced(k)) return NULL;
     memcpy(fn, &natives[k].fn, sizeof(*fn));
     return natives[k].name ? natives[k].name : "";
 }

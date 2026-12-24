@@ -3,6 +3,7 @@
 #ifndef CH
 #define _GNU_SOURCE
 #include "nt_obj.h"
+#include "nt_nls.h"
 #include "nt_crt_khach.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -516,6 +517,12 @@ static int utf8_len(const u8 *s, size_t n, u32 *cp) {
 }
 // strict: đúng luật của locale "C" (một byte một ký tự). Không strict: printf và bạn bè, khi đó chữ ngoài ASCII là UTF-8 như phần còn lại của engine
 size_t crt_widen(const char *s, size_t n, u16 *out, size_t cap, bool strict) {
+    if (crt_codepage && crt_codepage != 65001) {
+        bool bad = false;
+        size_t count = nls_dec(crt_codepage, (const u8 *)s, n, out, cap, &bad);
+        if (count < cap) out[count] = 0;
+        return strict && bad ? SIZE_MAX : count;
+    }
     size_t o = 0;
     bool utf8 = crt_codepage == 65001 || !strict;
     for (size_t i = 0; i < n;) {
@@ -533,6 +540,12 @@ size_t crt_widen(const char *s, size_t n, u16 *out, size_t cap, bool strict) {
     return o;
 }
 size_t crt_narrow(const u16 *s, size_t n, char *out, size_t cap, bool strict) {
+    if (crt_codepage && crt_codepage != 65001) {
+        bool bad = false;
+        size_t count = nls_enc(crt_codepage, s, n, (u8 *)out, cap, '?', &bad);
+        if (count < cap) out[count] = 0;
+        return strict && bad ? SIZE_MAX : count;
+    }
     size_t o = 0;
     for (size_t i = 0; i < n; i++) {
         u32 cp = s[i]; char b[4]; int k;
@@ -547,29 +560,59 @@ size_t crt_narrow(const u16 *s, size_t n, char *out, size_t cap, bool strict) {
     if (o < cap) out[o] = 0;
     return o;
 }
-static u64 mbcs_len(void) { return crt_codepage == 65001 ? 4 : 1; }
+static u64 mbcs_len(void) { return crt_codepage == 65001 ? 4 : nls_two(crt_codepage) ? 2 : 1; }
 
 static int var_mbmax = 1;
 static char loc_name[6][64] = { "C", "C", "C", "C", "C", "C" }; // 0 ALL (không dùng), 1 COLLATE, 2 CTYPE, 3 MONETARY, 4 NUMERIC, 5 TIME
 static pthread_mutex_t loc_mu = PTHREAD_MUTEX_INITIALIZER;
 static const char *const cat_name[] = { "", "LC_COLLATE", "LC_CTYPE", "LC_MONETARY", "LC_NUMERIC", "LC_TIME" };
-static int page_of(const char *n) {
-    if (!strcmp(n, "C")) return 0;
-    const char *d = strrchr(n, '.');
-    if (!d || strcasestr(d, "utf")) return 65001;
-    int v = atoi(d + 1);
-    return v ? v : 65001;
-}
+static u8 mbctype_tab[257];
+static const NlsLoc *loc_info[6];
+static u32 loc_page[6];
 static bool loc_put(int cat, const char *n) {
+    char buf[64], result[64], lang[128] = "English", country[128] = "United States", acp[16] = "1252";
+    const NlsLoc *l = NULL;
+    u32 page = 0;
     if (!*n) n = "English_United States.utf8";
-    if (!strcmp(n, "POSIX")) n = "C";
-    if (strlen(n) > 63) return false;
-    for (const char *p = n; *p; p++) if (!strchr("_-. @", *p) && !((*p | 32) >= 'a' && (*p | 32) <= 'z') && !(*p >= '0' && *p <= '9') && !((u8)*p & 0x80)) return false;
-    for (int i = 1; i < 6; i++) if (!cat || cat == i) strcpy(loc_name[i], n);
-    crt_codepage = page_of(loc_name[2]);
-    var_mbmax = (int)mbcs_len();
+    if (strlen(n) >= sizeof buf) return false;
+    if (!strcmp(n, "C") || !strcmp(n, "POSIX")) strcpy(result, "C");
+    else {
+        strcpy(buf, n);
+        char *suffix = strchr(buf, '.');
+        if (suffix) *suffix++ = 0;
+        l = nls_name(buf);
+        bool tag = l != NULL;
+        if (!*buf) l = nls_name("en-US");
+        else if (!l) {
+            char *region = strchr(buf, '_');
+            if (region) *region++ = 0;
+            l = nls_words(buf, region);
+        }
+        if (!l) return false;
+        nls_text(l, 0x1004, acp, sizeof acp);
+        if (!suffix) page = atoi(acp);
+        else if (!strcasecmp(suffix, "utf8") || !strcasecmp(suffix, "utf-8")) page = 65001;
+        else {
+            if (!*suffix || strlen(suffix) > 5 || suffix[strspn(suffix, "0123456789")]) return false;
+            page = atoi(suffix);
+        }
+        if (page != 65001 && !nls_page(page)) return false;
+        if (tag) strcpy(result, n);
+        else {
+            nls_text(l, 0x1001, lang, sizeof lang);
+            nls_text(l, 0x1002, country, sizeof country);
+            snprintf(acp, sizeof acp, "%u", page);
+            if (snprintf(result, sizeof result, "%s_%s.%s", lang, country, page == 65001 ? "utf8" : acp) >= (int)sizeof result) return false;
+        }
+    }
+    for (int i = 1; i < 6; i++) if (!cat || cat == i) {
+        strcpy(loc_name[i], result);
+        loc_info[i] = l;
+        loc_page[i] = page;
+    }
     return true;
 }
+static void update_lconv(void);
 static const char *do_setlocale(int cat, const char *n) {
     static char all[512];
     if (cat < 0 || cat > 5) return NULL;
@@ -577,15 +620,26 @@ static const char *do_setlocale(int cat, const char *n) {
     const char *r = NULL;
     bool ok = true;
     if (n && !strncmp(n, "LC_", 3)) { // chuỗi ghép do chính setlocale(LC_ALL, NULL) trả về
-        char t[512], *save;
+        char t[512], *save, previous[6][64];
+        memcpy(previous, loc_name, sizeof previous);
+        if (strlen(n) >= sizeof t) ok = false;
         snprintf(t, sizeof t, "%s", n);
         for (char *p = strtok_r(t, ";", &save); p; p = strtok_r(NULL, ";", &save)) {
             char *e = strchr(p, '=');
             if (!e) { ok = false; break; }
             *e = 0;
-            for (int i = 1; i < 6; i++) if (!strcmp(p, cat_name[i]) && (!cat || cat == i)) ok &= loc_put(i, e + 1);
+            int i = 1;
+            while (i < 6 && strcmp(p, cat_name[i])) i++;
+            if (i == 6 || (cat && cat != i) || !loc_put(i, e + 1)) { ok = false; break; }
         }
+        if (!ok) for (int i = 1; i < 6; i++) loc_put(i, previous[i]);
     } else if (n) ok = loc_put(cat, n);
+    if (ok && n) {
+        crt_codepage = loc_page[2];
+        var_mbmax = (int)mbcs_len();
+        for (int i = 0; i < 256; i++) mbctype_tab[i+1] = nls_lead(crt_codepage, i) ? 4 : 0;
+        update_lconv();
+    }
     if (ok && cat) r = loc_name[cat];
     else if (ok) {
         bool same = true;
@@ -614,15 +668,39 @@ static const u16 w_empty[1] = { 0 }, w_dot[2] = { '.', 0 };
 static Lconv lconv_c = {
     { ".", "", "", "", "", "", "", "", "", "" }, { 127, 127, 127, 127, 127, 127, 127, 127 }, { w_dot, w_empty, w_empty, w_empty, w_empty, w_empty, w_empty, w_empty }
 };
+static void update_lconv(void) {
+    static char narrow[2][32], group[16];
+    static u16 wide[2][16];
+    const NlsLoc *l = loc_info[4];
+    for (int i = 0; i < 2; i++) {
+        char text[32];
+        strcpy(text, i ? (l ? "," : "") : ".");
+        if (l) nls_text(l, 0xe + i, text, sizeof text);
+        a2w(text, -1, wide[i], 16);
+        crt_narrow(wide[i], wlen(wide[i]), narrow[i], sizeof narrow[i], false);
+        lconv_c.s[i] = narrow[i];
+        lconv_c.w[i] = wide[i];
+    }
+    char pattern[32] = "3;0";
+    if (l) nls_text(l, 0x10, pattern, sizeof pattern);
+    int k = 0;
+    if (l) for (char *p = pattern; *p && k < 15; p++) if (*p >= '0' && *p <= '9') group[k++] = *p - '0';
+    group[k] = 0;
+    lconv_c.s[2] = group;
+}
+FN(___lc_collate_cp_func) { return loc_page[1]; }
 FN(localeconv) { return (u64)&lconv_c; }
 FN(___lc_codepage_func) { return (u64)crt_codepage; }
 FN(___mb_cur_max_func) { return mbcs_len(); }
 FN(___lc_locale_name_func) {
-    static u16 name[] = { 'e', 'n', '-', 'U', 'S', 0 }; static u16 *v[6];
-    for (int i = 1; i < 6; i++) v[i] = strcmp(loc_name[i], "C") ? name : NULL;
+    static u16 names[6][64], *v[6];
+    for (int i = 1; i < 6; i++) {
+        v[i] = loc_info[i] ? names[i] : NULL;
+        if (v[i]) a2w(loc_info[i]->name, -1, v[i], 64);
+    }
     return (u64)v;
 }
-FN(___lc_handle_func) { static u32 v[6]; for (int i = 1; i < 6; i++) v[i] = strcmp(loc_name[i], "C") ? 0x409 : 0; return (u64)v; }
+FN(___lc_handle_func) { static u32 v[6]; for (int i = 1; i < 6; i++) v[i] = loc_info[i] ? loc_info[i]->lcid : 0; return (u64)v; }
 
 // ---- phân loại ký tự ----
 enum { C_UP = 1, C_LOW = 2, C_DIG = 4, C_SP = 8, C_PUN = 0x10, C_CTL = 0x20, C_BLK = 0x40, C_HEX = 0x80, C_ALPHA = 0x100 };
@@ -720,18 +798,29 @@ FN(__pwctype_func) { return (u64)var_pwctype; }
 FN(_get_current_locale) { // _locale_t: hai con trỏ, bản đầu mở ra được bằng macro của ucrt
     static struct { u16 *pctype; int mbmax; u32 page; } data = { ctab + 1, 1, 0 };
     static void *loc[2] = { &data, &data };
+    data.mbmax = var_mbmax; data.page = crt_codepage;
     return (u64)loc;
 }
 
 // ---- đổi từng ký tự và cả chuỗi giữa hẹp và rộng ----
 static i64 one_wide(u16 *out, const char *s, size_t n, u32 *keep) { // như mbrtowc. keep: byte dở dang, byte cao nhất là số lượng
     u8 b[8]; size_t k = 0, old;
-    if (keep && *keep) { k = *keep >> 24; memcpy(b, keep, k); }
+    if (keep && *keep) { k = *keep >> 24; if (k > 3) { *keep = 0; ERR = W_EILSEQ; return -1; } memcpy(b, keep, k); }
     old = k;
     if (!n) return -2;
-    if (crt_codepage != 65001) { if (out) *out = (u8)*s; return *s != 0; }
-    while (k < 4 && k - old < n) b[k] = (u8)s[k - old], k++;
-    u32 cp; int r = utf8_len(b, k, &cp);
+    u32 cp = 0;
+    int r = 0;
+    while (!r && k < 4 && k - old < n) {
+        b[k] = (u8)s[k - old]; k++;
+        if (crt_codepage == 65001) r = utf8_len(b, k, &cp);
+        else if (!crt_codepage) { cp = b[0]; r = 1; }
+        else if (k >= 2 || !nls_lead(crt_codepage, b[0])) {
+            bool bad = false;
+            u16 ch = 0;
+            nls_dec(crt_codepage, b, k, &ch, 1, &bad);
+            cp = ch; r = bad ? -1 : (int)k;
+        }
+    }
     if (r < 0) { if (keep) *keep = 0; ERR = W_EILSEQ; return -1; }
     if (!r) { if (keep) { u32 v = 0; memcpy(&v, b, k); *keep = v | (u32)k << 24; } return -2; }
     if (keep) *keep = 0;
@@ -739,7 +828,7 @@ static i64 one_wide(u16 *out, const char *s, size_t n, u32 *keep) { // như mbrt
     if (out) *out = (u16)cp;
     return cp ? r - (i64)old : 0;
 }
-static u32 mb_state;
+static __thread u32 mb_state;
 FN(mbrtowc) { u32 *st = P(u32, 3); if (!arg(c, 1)) { if (st) *st = 0; return 0; } return (u64)one_wide(P(u16, 0), P(char, 1), arg(c, 2), st ? st : &mb_state); }
 FN(mbrlen) { u32 *st = P(u32, 2); if (!arg(c, 0)) return 0; return (u64)one_wide(NULL, P(char, 0), arg(c, 1), st ? st : &mb_state); }
 FN(mbtowc) { if (!arg(c, 1) || !arg(c, 2)) return 0; i64 r = one_wide(P(u16, 0), P(char, 1), arg(c, 2), NULL); return r < 0 ? NEG : (u64)r; }
@@ -765,8 +854,8 @@ FN(wcrtomb_s) { // (size_t *n, buf, cỡ, ký tự, trạng thái)
     memcpy(P(char, 1), b, (size_t)n);
     return 0;
 }
-FN(btowc) { int ch = I32(0); return ch < 0 || (ch > 127 && crt_codepage == 65001) ? 0xffff : (u64)(u8)ch; }
-FN(wctob) { u32 ch = U32(0); return ch < 128 || (ch < 256 && crt_codepage != 65001) ? (u64)(i64)(i32)(i8)ch : NEG; }
+FN(btowc) { char b = (char)I32(0); u16 w; return U32(0) <= 255 && one_wide(&w, &b, 1, NULL) >= 0 ? w : 0xffff; }
+FN(wctob) { char b[8]; return one_narrow(b, (u16)arg(c, 0)) == 1 ? (u8)b[0] : NEG; }
 static size_t mbs_wide(u16 *out, const char *s, size_t cap) { // như mbstowcs
     size_t n = strlen(s), r = crt_widen(s, n, NULL, 0, true);
     if (r == SIZE_MAX) { ERR = W_EILSEQ; return r; }
@@ -964,12 +1053,43 @@ FN(wcscspn) { return (u64)(wbrk(P(u16, 0), P(u16, 1)) - P(u16, 0)); }
 FN(wcspbrk) { const u16 *r = wbrk(P(u16, 0), P(u16, 1)); return *r ? (u64)r : 0; }
 FN(__strncnt) { return strnlen(P(char, 0), arg(c, 1)); }
 
-// So chuỗi có byte dấu của họ _mbs: coi như một byte một ký tự
-FN(_mbsinc) { return arg(c, 0) + 1; }
-FN(_mbsdec) { return arg(c, 1) > arg(c, 0) ? arg(c, 1) - 1 : 0; }
-FN(_mbsnextc) { return *P(u8, 0); }
-FN(_mbsninc) { u8 *s = P(u8, 0); return (u64)(s + strnlen((char *)s, arg(c, 1))); }
-FN(_mbccpy) { *P(u8, 0) = *P(u8, 1); return 0; }
+static size_t mb_step(const u8 *s, size_t left) {
+    if (!left) return 0;
+    if (crt_codepage == 65001) {
+        u32 ch;
+        int n = utf8_len(s, left, &ch);
+        return n < 0 ? 1 : (size_t)n;
+    }
+    if (!nls_lead(crt_codepage, *s)) return 1;
+    return left < 2 ? 0 : s[1] ? 2 : 1;
+}
+static size_t mb_count(const u8 *s, size_t bytes, size_t chars, bool count_bytes) {
+    size_t i = 0, n = 0;
+    while (n < chars && i < bytes && s[i]) {
+        size_t k = mb_step(s+i, bytes-i);
+        if (!k) break;
+        i += k; n++;
+    }
+    return count_bytes ? i : n;
+}
+FN(_mbclen) { return mb_step(P(u8, 0), 4); }
+FN(_mbslen) { return mb_count(P(u8, 0), SIZE_MAX, SIZE_MAX, false); }
+FN(_mbsnccnt) { return mb_count(P(u8, 0), arg(c, 1), SIZE_MAX, false); }
+FN(_mbsnbcnt) { return mb_count(P(u8, 0), SIZE_MAX, arg(c, 1), true); }
+FN(_mbsinc) { return arg(c, 0) + crt__mbclen(c); }
+FN(_mbsdec) {
+    u8 *s = P(u8, 0), *end = P(u8, 1), *prev = NULL;
+    while (s < end) { prev = s; s += mb_step(s, 4); }
+    return (u64)prev;
+}
+FN(_mbsnextc) {
+    u8 *s = P(u8, 0); u32 val = 0;
+    for (size_t i = 0, n = mb_step(s, 4); i < n; i++) val = val << 8 | s[i];
+    return val;
+}
+FN(_mbsninc) { return arg(c, 0) + crt__mbsnbcnt(c); }
+FN(_ismbblead) { return nls_lead(crt_codepage, (u8)arg(c, 0)); }
+FN(_mbccpy) { memmove(P(u8, 0), P(u8, 1), mb_step(P(u8, 1), 4)); return 0; }
 
 // ---- _itoa, strtol và các bản rộng: sinh từ phần cuối tệp ----
 #define CH char
@@ -1555,7 +1675,7 @@ FN(ti_ne) { return strcmp(TI(0)->raw, TI(1)->raw) != 0; }
 FN(ti_before) { return strcmp(TI(0)->raw, TI(1)->raw) < 0; }
 
 static double var_huge = HUGE_VAL;
-static u8 mbctype_tab[257];
+
 FN(__p__mbctype) { return (u64)mbctype_tab; }
 static u32 var_osver = 19045, var_winver = 0x0a00, var_winmajor = 10, var_winminor, var_osplatform = 2;
 FN(maxstdio) { return 2048; }
@@ -1655,11 +1775,11 @@ const Api api_crt[] = {
     // môi trường
     X(getenv) X(_wgetenv) X(getenv_s) X(_wgetenv_s) X(_dupenv_s) X(_wdupenv_s) X(_putenv) X(_wputenv) X(_putenv_s) X(_wputenv_s) X(_searchenv) X(_wsearchenv) X(_searchenv_s) X(_wsearchenv_s) X(_getdrives)
     // locale, ký tự
-    X(setlocale) X(_wsetlocale) X(localeconv) X(___lc_codepage_func) A(___lc_collate_cp_func, ___lc_codepage_func) X(___mb_cur_max_func) A(___mb_cur_max_l_func, ___mb_cur_max_func) X(___lc_locale_name_func) X(___lc_handle_func)
-    X(_get_current_locale) A(_create_locale, _get_current_locale) A(_wcreate_locale, _get_current_locale) A(_free_locale, zero) A(_getmbcp, zero) A(_setmbcp, zero) A(__initialize_lconv_for_unsigned_char, zero) A(__lconv_init, zero)
+    X(setlocale) X(_wsetlocale) X(localeconv) X(___lc_codepage_func) X(___lc_collate_cp_func) X(___mb_cur_max_func) A(___mb_cur_max_l_func, ___mb_cur_max_func) X(___lc_locale_name_func) X(___lc_handle_func)
+    X(_get_current_locale) A(_create_locale, _get_current_locale) A(_wcreate_locale, _get_current_locale) A(_free_locale, zero) A(_getmbcp, ___lc_codepage_func) A(_setmbcp, zero) A(__initialize_lconv_for_unsigned_char, zero) A(__lconv_init, zero)
     XL(isalpha) XL(isupper) XL(islower) XL(isdigit) XL(isxdigit) XL(isspace) XL(ispunct) XL(iscntrl) XL(isalnum) XL(isgraph) XL(isprint) XL(isblank) XL(iswalpha) XL(iswupper) XL(iswlower) XL(iswdigit) XL(iswxdigit) XL(iswspace) XL(iswpunct) XL(iswcntrl)
     XL(iswalnum) XL(iswgraph) XL(iswprint) XL(iswblank) XU(_isctype) XL(iswctype) A(is_wctype, iswctype) X(__isascii) A(iswascii, __isascii) X(__toascii) X(__iscsym) X(__iscsymf) A(__iswcsym, __iscsym) A(__iswcsymf, __iscsymf) A(_iswcsym_l, __iscsym)
-    A(_iswcsymf_l, __iscsymf) A(isleadbyte, zero) A(_isleadbyte_l, zero) X(tolower) A(_tolower_l, tolower) X(toupper) A(_toupper_l, toupper) X(_tolower) X(_toupper) XL(towlower) XL(towupper) X(wctype) X(wctrans) X(towctrans) X(__pctype_func) X(__pwctype_func)
+    A(_iswcsymf_l, __iscsymf) A(isleadbyte, _ismbblead) A(_isleadbyte_l, _ismbblead) X(tolower) A(_tolower_l, tolower) X(toupper) A(_toupper_l, toupper) X(_tolower) X(_toupper) XL(towlower) XL(towupper) X(wctype) X(wctrans) X(towctrans) X(__pctype_func) X(__pwctype_func)
     X(mbrtowc) X(mbrlen) XL(mbtowc) XL(mblen) X(wcrtomb) XL(wctomb) X(wctomb_s) A(_wctomb_s_l, wctomb_s) X(wcrtomb_s) X(btowc) X(wctob) XL(mbstowcs) XL(wcstombs) X(mbsrtowcs) X(wcsrtombs) X(mbstowcs_s) A(_mbstowcs_s_l, mbstowcs_s)
     X(wcstombs_s) A(_wcstombs_s_l, wcstombs_s) X(mbsrtowcs_s) X(wcsrtombs_s) X(c16rtomb) X(c32rtomb) X(mbrtoc16) X(mbrtoc32) X(__p__mbctype) A(__p__mbcasemap, __p__mbctype)
 
@@ -1687,13 +1807,13 @@ const Api api_crt[] = {
     A(_strtoll_l, strtoll) A(_strtoull_l, strtoull) A(_wcstoll_l, wcstoll) A(_wcstoull_l, wcstoull) A(_strtoi64_l, strtoll) A(_strtoui64_l, strtoull) A(_wcstoi64_l, wcstoll) A(_wcstoui64_l, wcstoull) A(_strtoimax_l, strtoll) A(_strtoumax_l, strtoull)
     A(_wcstoimax_l, wcstoll) A(_wcstoumax_l, wcstoull) A(_strtod_l, strtod) A(_wcstod_l, wcstod) A(_strtof_l, strtof) A(_wcstof_l, wcstof) A(strtold, strtod) A(wcstold, wcstod) A(_strtold_l, strtod) A(_wcstold_l, wcstod)
     X(_ecvt) X(_fcvt) X(_gcvt) X(_ecvt_s) X(_fcvt_s) X(_gcvt_s) X(_atodbl) X(_atoldbl) X(_atoflt) A(_atodbl_l, _atodbl) A(_atoldbl_l, _atoldbl) A(_atoflt_l, _atoflt)
-    // _mbs: một byte một ký tự
-    A(_mbscpy, strcpy) A(_mbscat, strcat) A(_mbscmp, strcmp) A(_mbscoll, strcmp) A(_mbslen, strlen) A(_mbstrlen, strlen) A(_mbsnlen, strnlen) A(_mbstrnlen, strnlen) A(_mbschr, strchr) A(_mbsrchr, strrchr) A(_mbsstr, strstr) A(_mbsspn, strspn) A(_mbscspn, strcspn)
+    // _mbs
+    A(_mbscpy, strcpy) A(_mbscat, strcat) A(_mbscmp, strcmp) A(_mbscoll, strcmp) X(_mbslen) A(_mbstrlen, _mbslen) A(_mbsnlen, _mbsnccnt) A(_mbstrnlen, _mbsnccnt) A(_mbschr, strchr) A(_mbsrchr, strrchr) A(_mbsstr, strstr) A(_mbsspn, strspn) A(_mbscspn, strcspn)
     A(_mbspbrk, strpbrk) A(_mbsncpy, strncpy) A(_mbsnbcpy, strncpy) A(_mbsncat, strncat) A(_mbsnbcat, strncat) A(_mbsncmp, strncmp) A(_mbsnbcmp, strncmp) A(_mbsicmp, _stricmp) A(_mbsicoll, _stricmp) A(_mbsnicmp, _strnicmp) A(_mbsnbicmp, _strnicmp)
     A(_mbslwr, _strlwr) A(_mbsupr, _strupr) A(_mbslwr_s, _strlwr_s) A(_mbsupr_s, _strupr_s) A(_mbsrev, _strrev) A(_mbsset, _strset) A(_mbsdup, _strdup) A(_mbstok, strtok) A(_mbstok_s, strtok_s) A(_mbscpy_s, strcpy_s) A(_mbscat_s, strcat_s) A(_mbsncpy_s, strncpy_s)
-    A(_mbsnbcpy_s, strncpy_s) A(_mbsncat_s, strncat_s) A(_mbsnbcat_s, strncat_s) A(_mbsnbcnt, strnlen) A(_mbsnccnt, strnlen) X(_mbsinc) X(_mbsdec) X(_mbsnextc) X(_mbsninc) X(_mbccpy) A(_mbclen, one) A(_mbsnbcoll, strncmp) A(_mbsncoll, strncmp) A(_mbsnicoll, _strnicmp) A(_mbsnbicoll, _strnicmp) A(_mbsnset, _strnset) A(_mbsnbset, _strnset) A(_mbsset_s, _strset_s) A(_mbsnset_s, _strnset_s) A(_mbsnbset_s, _strnset_s)
+    A(_mbsnbcpy_s, strncpy_s) A(_mbsncat_s, strncat_s) A(_mbsnbcat_s, strncat_s) X(_mbsnbcnt) X(_mbsnccnt) X(_mbsinc) X(_mbsdec) X(_mbsnextc) X(_mbsninc) X(_mbccpy) X(_mbclen) A(_mbsnbcoll, strncmp) A(_mbsncoll, strncmp) A(_mbsnicoll, _strnicmp) A(_mbsnbicoll, _strnicmp) A(_mbsnset, _strnset) A(_mbsnbset, _strnset) A(_mbsset_s, _strset_s) A(_mbsnset_s, _strnset_s) A(_mbsnbset_s, _strnset_s)
     A(_mbctombb, same) A(_mbbtombc, same) A(_mbctolower, tolower) A(_mbctoupper, toupper)
-    A(_ismbblead, zero) A(_ismbbtrail, zero) A(_ismbblead_l, zero) A(_ismbbtrail_l, zero) A(_ismbslead, zero) A(_ismbstrail, zero) A(_ismbcspace, isspace) A(_ismbcdigit, isdigit) A(_ismbcalpha, isalpha) A(_ismbcalnum, isalnum) A(_ismbcupper, isupper)
+    X(_ismbblead) A(_ismbbtrail, zero) A(_ismbblead_l, _ismbblead) A(_ismbbtrail_l, zero) A(_ismbslead, zero) A(_ismbstrail, zero) A(_ismbcspace, isspace) A(_ismbcdigit, isdigit) A(_ismbcalpha, isalpha) A(_ismbcalnum, isalnum) A(_ismbcupper, isupper)
     A(_ismbclower, islower) A(_ismbcprint, isprint) A(_ismbcpunct, ispunct) A(_ismbcgraph, isgraph) A(_ismbclegal, one) A(_mbbtype, zero) A(_mbsbtype, zero)
 
     // toán

@@ -419,6 +419,39 @@ static void t_windows(void) {
     CHECK((_controlfp(0, 0) & _MCW_RC) == _RC_NEAR);
     CHECK(_getpid() == (int)GetCurrentProcessId());
     CHECK(!strcmp(setlocale(LC_ALL, NULL), "C") && localeconv()->decimal_point[0] == '.');
+    {
+        HMODULE lib = GetModuleHandleA("msvcrt.dll");
+        DLLFN(lib, unsigned, ___lc_codepage_func, void);
+        DLLFN(lib, int, ___mb_cur_max_func, void);
+        DLLFN(lib, wchar_t **, ___lc_locale_name_func, void);
+        DLLFN(lib, unsigned *, ___lc_handle_func, void);
+        DLLFN(lib, size_t, _mbclen, const unsigned char *);
+        const char *jp[] = { "Japanese", "Japanese_Japan.932", "ja-JP", ".932" };
+        const char *expected[] = { "Japanese_Japan.932", "Japanese_Japan.932", "ja-JP", "English_United States.932" };
+        char bytes[8]; wchar_t wide[4];
+        for (int i = 0; i < 4; i++) {
+            const char *name = setlocale(LC_ALL, jp[i]);
+            CHECK(name && !strcmp(name, expected[i]));
+            CHECK(___lc_codepage_func() == 932 && ___mb_cur_max_func() == 2);
+            CHECK(___lc_handle_func()[LC_CTYPE] == (i == 3 ? 0x409u : 0x411u));
+            wchar_t *tag = ___lc_locale_name_func()[LC_CTYPE];
+            CHECK(tag && !wcscmp(tag, i == 3 ? L"en-US" : L"ja-JP"));
+            CHECK(_mbclen((const unsigned char *)"\x82\xa0") == 2);
+            CHECK(mbstowcs(wide, "\x82\xa0", 4) == 1 && wide[0] == 0x3042 && !wide[1]);
+            CHECK(wcstombs(bytes, L"\x3042", 8) == 2 && !strcmp(bytes, "\x82\xa0"));
+            CHECK(mbtowc(wide, "\x82\xa0", 1) == -1 && mbtowc(wide, "\x82\xa0", 2) == 2 && wide[0] == 0x3042);
+            CHECK(wctomb(bytes, 0x3042) == 2 && !memcmp(bytes, "\x82\xa0", 2));
+            CHECK(!strcmp(localeconv()->thousands_sep, ",") && localeconv()->grouping[0] == 3);
+        }
+        CHECK(setlocale(LC_ALL, "ja-JP.UTF-8") && ___lc_codepage_func() == 65001 && ___mb_cur_max_func() == 4);
+        CHECK(mbtowc(wide, "\xe3\x81\x82", 3) == 3 && wide[0] == 0x3042);
+        CHECK(setlocale(LC_ALL, ".1252") && ___lc_codepage_func() == 1252 && ___mb_cur_max_func() == 1);
+        CHECK(!setlocale(LC_ALL, "Fake_Fake.932") && !setlocale(LC_ALL, ".99999"));
+        CHECK(mbtowc(wide, "\x80", 1) == 1 && wide[0] == 0x20ac && wctomb(bytes, 0x20ac) == 1 && (unsigned char)bytes[0] == 128);
+        CHECK(setlocale(LC_NUMERIC, "de-DE") && !strcmp(localeconv()->decimal_point, ",") && ___lc_codepage_func() == 1252);
+        CHECK(setlocale(LC_ALL, "") && ___lc_codepage_func() == 65001);
+        CHECK(setlocale(LC_ALL, "C") && !___lc_codepage_func() && !___lc_locale_name_func()[LC_CTYPE]);
+    }
 }
 #endif
 

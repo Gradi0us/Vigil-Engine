@@ -71,7 +71,10 @@ object SelfTest {
             val exe = File(dir, t.name + ".exe")
             if (!exe.isFile) { sum.append("thiếu  ${t.name}\n"); continue }
             say("$sum\nđang chạy ${t.name}: ${t.what}")
-            val r = Runner.exe(c, exe, t.args, emptyMap(), t.seconds)
+            val extra = if (t.name != "pad") emptyMap() else { // tay cầm giả: chính EXE in ra kịch bản bấm nút
+                val keys = File(dir, "pad.kich"); keys.writeText(Runner.exe(c, exe, listOf("--kich-ban"), emptyMap(), 60).out); mapOf("VIGIL_INPUT" to keys.path)
+            }
+            val r = Runner.exe(c, exe, t.args, extra, t.seconds)
             val want = File(dir, t.name + ".want")
             val ok = !r.cut && if (t.same) want.isFile && r.out.replace("\r", "") == want.readText() else r.ok
             ran++; if (ok) good++

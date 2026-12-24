@@ -1,5 +1,6 @@
 // Phần lõi của Windows API: handle, bộ nhớ, tệp, đường dẫn, console, giờ, biến môi trường, NLS, registry, và các DLL nhỏ đi kèm.
 #define _GNU_SOURCE
+#include "nt_nls.h"
 #include "nt_ext.h"
 #include <dirent.h>
 #include <errno.h>
@@ -2742,14 +2743,14 @@ AW(FormatMessage) {
 // ======== NLS ========
 
 static const u16 cp1252_hi[32] = { 0x20AC, 0x81, 0x201A, 0x192, 0x201E, 0x2026, 0x2020, 0x2021, 0x2C6, 0x2030, 0x160, 0x2039, 0x152, 0x8D, 0x17D, 0x8F, 0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x2DC, 0x2122, 0x161, 0x203A, 0x153, 0x9D, 0x17E, 0x178 };
-enum { CP_BAD, CP_U8, CP_1252, CP_LATIN1, CP_ASCII };
+enum { CP_BAD, CP_U8, CP_1252, CP_LATIN1, CP_ASCII, CP_TAB };
 static int cp_kind(u32 cp) {
     switch (cp) {
     case 0: case 1: case 2: case 3: case 65001: return CP_U8;
-    case 1252: case 1250: case 1251: case 1253: case 1254: case 1257: case 1258: case 437: case 850: return CP_1252; // chỉ có bảng 1252, các bảng khác đúng phần ASCII
+    case 1252: return CP_1252;
     case 28591: return CP_LATIN1;
     case 20127: return CP_ASCII;
-    default: return CP_BAD;
+    default: return nls_page(cp) ? CP_TAB : CP_BAD;
     }
 }
 F(MultiByteToWideChar) {
@@ -2758,6 +2759,7 @@ F(MultiByteToWideChar) {
     if (U32(1) & ~0xFu || (k == CP_U8 && U32(0) == 65001 && (U32(1) & ~8u))) return fail(c, E_BADFLAGS);
     size_t len = n < 0 ? strlen(s) + 1 : (size_t)n;
     if (k == CP_U8) need = dec8(s, len, cap ? o : NULL, (size_t)cap, &put, &bad);
+    else if (k == CP_TAB) need = nls_dec(U32(0), (const u8 *)s, len, o, (size_t)cap, &bad);
     else { need = len; for (size_t i = 0; i < len && i < (size_t)cap; i++) { u8 b = (u8)s[i]; o[i] = k == CP_1252 && b - 0x80u < 32 ? cp1252_hi[b - 0x80] : k == CP_ASCII ? b & 127 : b; } }
     if (bad && (U32(1) & 8)) return fail(c, E_NOUNICODE);
     if (cap && need > (size_t)cap) return fail(c, E_SMALLBUF);
@@ -2770,6 +2772,7 @@ F(WideCharToMultiByte) {
     if (k == CP_U8 && U32(0) == 65001 && (arg(c, 6) || arg(c, 7))) return fail(c, E_PARAM);
     size_t len = n < 0 ? wlen(s) + 1 : (size_t)n;
     if (k == CP_U8) need = enc8(s, len, cap ? o : NULL, (size_t)cap, &put, &bad);
+    else if (k == CP_TAB) need = nls_enc(U32(0), s, len, (u8 *)o, (size_t)cap, P(u8, 6) ? *P(u8, 6) : '?', &bad);
     else {
         char def = P(char, 6) ? *P(char, 6) : '?'; need = len;
         for (size_t i = 0; i < len; i++) {
@@ -2790,7 +2793,9 @@ F(GetOEMCP) { return 65001; }
 F(IsValidCodePage) { return U32(0) > 3 && cp_kind(U32(0)) != CP_BAD; }
 static bool cp_info(u32 cp, u8 *o) { // CPINFO 20 byte
     int k = cp_kind(cp); if (k == CP_BAD) return false;
-    memset(o, 0, 20); *(u32 *)o = k == CP_U8 ? 4 : 1; o[4] = '?'; return true;
+    memset(o, 0, 20); *(u32 *)o = k == CP_U8 ? 4 : nls_two(cp) ? 2 : 1; o[4] = '?';
+    for (int i = 0; i < nls_ndb; i++) if (nls_db[i].cp == cp) memcpy(o + 6, nls_db[i].lead, 6);
+    return true;
 }
 F(GetCPInfo) { return cp_info(U32(0), P(u8, 1)) ? 1 : fail(c, E_PARAM); }
 AW(GetCPInfoEx) {
@@ -2799,7 +2804,7 @@ AW(GetCPInfoEx) {
     *(u16 *)(o + 18) = '?'; *(u32 *)(o + 20) = cp; char n[40]; snprintf(n, sizeof n, "%u", cp); str_out(o + 24, 260, n, w); return 1;
 }
 F(IsDBCSLeadByte) { return 0; }
-F(IsDBCSLeadByteEx) { return 0; }
+F(IsDBCSLeadByteEx) { return nls_lead(U32(0), (u8)U32(1)); }
 
 // GetStringType
 static u16 ctype1(u16 u) {
@@ -2960,7 +2965,7 @@ F(NormalizeString) { // chưa ghép và tách dấu: trả nguyên văn
     memcpy(P(u16, 3), s, len * 2); set_err(c, 0); return len;
 }
 
-// Ngôn ngữ: chỉ có en-US
+// Ngôn ngữ: máy đặt en-US, các ngôn ngữ khác tra trong nt_nls_tab.c
 enum { LCID_US = 0x409 };
 static const struct { u32 id; const char *s; } loc[] = {
     { 0x1, "0409" }, { 0x2, "English (United States)" }, { 0x3, "ENU" }, { 0x4, "English (United States)" }, { 0x5, "1" }, { 0x6, "United States" }, { 0x7, "USA" }, { 0x8, "United States" }, { 0x9, "0409" }, { 0xA, "1" }, { 0xB, "65001" }, { 0xC, "," }, { 0xD, "1" },
@@ -2969,9 +2974,17 @@ static const struct { u32 id; const char *s; } loc[] = {
     { 0x67, "eng" }, { 0x68, "USA" }, { 0x69, "NaN" }, { 0x6A, "Infinity" }, { 0x6B, "-Infinity" }, { 0x72, "English" }, { 0x73, "English" }, { 0x79, "h:mm tt" }, { 0x1001, "English" }, { 0x1002, "United States" }, { 0x1003, "h:mm:ss tt" }, { 0x1004, "65001" }, { 0x1005, "0" }, { 0x1006, "MMMM yyyy" }, { 0x1007, "US Dollar" }, { 0x1008, "US Dollar" },
     { 0x1009, "1" }, { 0x100A, "0" }, { 0x100B, "1" }, { 0x100C, "6" }, { 0x100D, "0" }, { 0x1010, "1" }, { 0x1011, "65001" }, { 0x6D, "en-US" }, { 0x6E, "" }, { 0x70, "0" }, { 0x71, "2" },
 };
-static u64 locale_info(Cpu *c, u32 t, void *o, i32 cap, bool w) {
-    char b[32]; const char *s = NULL; u32 id = t & 0xffff;
-    if (id >= 0x2A && id <= 0x30) s = day_name[(id - 0x2A + 1) % 7];
+static const NlsLoc *us_loc(void) { static const NlsLoc *l; return l ? l : (l = nls_name("en-US")); }
+static const NlsLoc *loc_of(Cpu *c, int i, bool named) { // tham số thứ i là tên hay số. NULL: không có ngôn ngữ đó. Tên rỗng và LOCALE_INVARIANT dùng số liệu en-US
+    if (!named) { u32 l = U32(i); return !l || l == 0x400 || l == 0x800 || l == 0x7F || l == 0xC00 || l == 0x1000 ? us_loc() : nls_lcid(l); }
+    char b[90]; if (!P(u16, i)) return us_loc();
+    w2a(P(u16, i), -1, b, sizeof b); return !*b || *b == '!' ? us_loc() : nls_name(b);
+}
+static u64 locale_info(Cpu *c, const NlsLoc *l, u32 t, void *o, i32 cap, bool w) {
+    char b[32], own[256]; const char *s = NULL; u32 id = t & 0xffff;
+    if (!l) return fail(c, E_PARAM);
+    if (nls_text(l, id, own, sizeof own)) s = own;
+    else if (id >= 0x2A && id <= 0x30) s = day_name[(id - 0x2A + 1) % 7];
     else if (id >= 0x31 && id <= 0x37) { snprintf(b, sizeof b, "%.3s", day_name[(id - 0x31 + 1) % 7]); s = b; }
     else if (id >= 0x38 && id <= 0x43) s = month_name[id - 0x38];
     else if (id >= 0x44 && id <= 0x4F) { snprintf(b, sizeof b, "%.3s", month_name[id - 0x44]); s = b; }
@@ -2986,24 +2999,31 @@ static u64 locale_info(Cpu *c, u32 t, void *o, i32 cap, bool w) {
     }
     return nls_out(c, o, cap, s, w);
 }
-AW(GetLocaleInfo) { return locale_info(c, U32(1), P(void, 2), I32(3), w); }
-F(GetLocaleInfoEx) { return locale_info(c, U32(1), P(void, 2), I32(3), true); }
+AW(GetLocaleInfo) { return locale_info(c, loc_of(c, 0, false), U32(1), P(void, 2), I32(3), w); }
+F(GetLocaleInfoEx) { return locale_info(c, loc_of(c, 0, true), U32(1), P(void, 2), I32(3), true); }
 AW(SetLocaleInfo) { return 1; }
 F(GetUserDefaultLCID) { return LCID_US; }
 F(GetUserDefaultLocaleName) { return nls_out(c, P(void, 0), I32(1), "en-US", true); }
-F(LCIDToLocaleName) { u32 l = U32(0); if (l == 0x7F) return nls_out(c, P(void, 1), I32(2), "", true); return l == LCID_US || l == 0x400 || l == 0x800 || l == 9 || !l ? nls_out(c, P(void, 1), I32(2), l == 9 ? "en" : "en-US", true) : fail(c, E_PARAM); }
-F(LocaleNameToLCID) { char b[90]; const u16 *s = P(u16, 0); if (!s) return LCID_US; w2a(s, -1, b, sizeof b); return !*b ? 0x7F : !cmpi(b, "en") ? 9 : !cmpi(b, "en-US") || b[0] == '!' ? LCID_US : fail(c, E_PARAM); }
-F(ResolveLocaleName) { return nls_out(c, P(void, 1), I32(2), "en-US", true); }
-F(IsValidLocale) { u32 l = U32(0); return l == LCID_US || l == 0x400 || l == 0x800 || l == 9 || l == 0x7F; }
-F(IsValidLocaleName) { char b[90]; if (!P(u16, 0)) return 0; w2a(P(u16, 0), -1, b, sizeof b); return !cmpi(b, "en-US") || !cmpi(b, "en") || !*b; }
+F(LCIDToLocaleName) { if (U32(0) == 0x7F) return nls_out(c, P(void, 1), I32(2), "", true); const NlsLoc *l = loc_of(c, 0, false); return l ? nls_out(c, P(void, 1), I32(2), l->name, true) : fail(c, E_PARAM); }
+F(LocaleNameToLCID) { if (P(u16, 0) && !*P(u16, 0)) return 0x7F; const NlsLoc *l = loc_of(c, 0, true); return l ? l->lcid : fail(c, E_PARAM); }
+F(ResolveLocaleName) { const NlsLoc *l = loc_of(c, 0, true); char b[90]; if (l && l->neutral && nls_text(l, 0x5C, b, sizeof b) && nls_name(b)) l = nls_name(b); return nls_out(c, P(void, 1), I32(2), l && !l->neutral ? l->name : "en-US", true); }
+F(IsValidLocale) { return loc_of(c, 0, false) != NULL; }
+F(IsValidLocaleName) { return P(u16, 0) && loc_of(c, 0, true); }
 F(ConvertDefaultLocale) { u32 l = U32(0); return l == 0x400 || l == 0x800 || !l || l == 9 ? LCID_US : l; }
 F(SetThreadLocale) { return 1; }
 F(SetThreadUILanguage) { return LCID_US; }
 F(GetUserGeoID) { return 244; }
 static u64 call_string(Cpu *c, u64 fn, const char *s, bool w, int n, u64 a1, u64 a2) { u16 t[64]; char b[64]; a2w(s, -1, t, 64); snprintf(b, sizeof b, "%s", s); u64 v[3] = { w ? (u64)t : (u64)b, a1, a2 }; return guest_call(c, fn, n, v); }
-AW(EnumSystemLocales) { call_string(c, arg(c, 0), "00000409", w, 1, 0, 0); return 1; }
-F(EnumSystemLocalesEx) { call_string(c, arg(c, 0), "en-US", true, 3, 0x34, arg(c, 2)); return 1; } // LOCALE_WINDOWS | LOCALE_NEUTRAL...
-AW(EnumSystemCodePages) { static const char *const p[] = { "437", "1252", "20127", "28591", "65001" }; for (int i = 0; i < 5; i++) if (!(u32)call_string(c, arg(c, 0), p[i], w, 1, 0, 0)) break; return 1; }
+AW(EnumSystemLocales) { char b[12]; for (int i = 0; i < nls_nlocs; i++) if (!nls_locs[i].neutral) { snprintf(b, sizeof b, "%08X", nls_locs[i].lcid); if (!(u32)call_string(c, arg(c, 0), b, w, 1, 0, 0)) break; } return 1; }
+F(EnumSystemLocalesEx) { // LOCALE_ALL 0, LOCALE_WINDOWS 1, LOCALE_NEUTRALDATA 0x10, LOCALE_SPECIFICDATA 0x20
+    u32 f = U32(1); u64 fn = arg(c, 0), lp = arg(c, 2);
+    for (int i = 0; i < nls_nlocs; i++) { const NlsLoc *l = &nls_locs[i]; u32 k = l->neutral ? 0x11 : 0x21; if ((!f || f & k) && !(u32)call_string(c, fn, l->name, true, 3, k, lp)) break; }
+    return 1;
+}
+AW(EnumSystemCodePages) { static const char *const p[] = { "20127", "28591", "65001" }; char b[12];
+    for (int i = 0; i < 3; i++) if (!(u32)call_string(c, arg(c, 0), p[i], w, 1, 0, 0)) return 1;
+    for (int i = 0; i < nls_nsb + nls_ndb; i++) { snprintf(b, sizeof b, "%u", i < nls_nsb ? nls_sb[i].cp : nls_db[i - nls_nsb].cp); if (!(u32)call_string(c, arg(c, 0), b, w, 1, 0, 0)) break; }
+    return 1; }
 static u64 ui_langs(Cpu *c, int i) { // cờ, số ngôn ngữ, vùng ra, cỡ
     static const char id[] = "0409\0", name[] = "en-US\0"; bool by_id = U32(i) & 4; const char *s = by_id ? id : name; u32 n = by_id ? sizeof id : sizeof name, *cb = P(u32, i + 3);
     *P(u32, i + 1) = 1;
@@ -3013,18 +3033,24 @@ static u64 ui_langs(Cpu *c, int i) { // cờ, số ngôn ngữ, vùng ra, cỡ
 }
 F(GetUserPreferredUILanguages) { return ui_langs(c, 0); }
 F(SetThreadPreferredUILanguages) { if (P(u32, 2)) *P(u32, 2) = 1; return 1; }
-static u64 number_format(Cpu *c, const char *in, const u8 *f, void *o, i32 cap, bool w, const char *prefix) { // chỉ kiểu 1,234.56
+static u64 number_format(Cpu *c, const NlsLoc *l, const char *in, const u8 *f, void *o, i32 cap, bool w, const char *prefix) { // nhóm ba chữ số
     char d[64], r[256]; int digits = f ? *(const i32 *)f : 2; double v = strtod(in, NULL); size_t n = 0;
     snprintf(d, sizeof d, "%.*f", digits, v < 0 ? -v : v);
     size_t ip = strcspn(d, ".");
     n += (size_t)snprintf(r, sizeof r, "%s%s", v < 0 ? "-" : "", prefix);
     for (size_t i = 0; d[i]; i++) { if (i && i < ip && (ip - i) % 3 == 0) r[n++] = ','; r[n++] = d[i]; }
-    r[n] = 0; return nls_out(c, o, cap, r, w);
+    r[n] = 0;
+    char dot[16], sep[16], x[600]; size_t m = 0; bool money = *prefix;       // đổi dấu theo ngôn ngữ
+    if (!l) return fail(c, E_PARAM);
+    if (!nls_text(l, money ? 0x16 : 0xE, dot, sizeof dot)) strcpy(dot, ".");
+    if (!nls_text(l, money ? 0x17 : 0xF, sep, sizeof sep)) strcpy(sep, ",");
+    for (size_t i = 0; r[i]; i++) m += (size_t)(r[i] == ',' ? sprintf(x + m, "%s", sep) : r[i] == '.' ? sprintf(x + m, "%s", dot) : (x[m] = r[i], 1));
+    x[m] = 0; return nls_out(c, o, cap, x, w);
 }
-AW(GetNumberFormat) { STR(s, 2); return number_format(c, s, P(u8, 3), P(void, 4), I32(5), w, ""); }
-AW(GetCurrencyFormat) { STR(s, 2); return number_format(c, s, P(u8, 3), P(void, 4), I32(5), w, "$"); }
-F(GetNumberFormatEx) { bool w = true; STR(s, 2); return number_format(c, s, P(u8, 3), P(void, 4), I32(5), true, ""); }
-static u64 calendar_info(Cpu *c, int i, bool w) { return P(u32, i + 2) ? (*P(u32, i + 2) = 2049, w ? 2 : 4) : locale_info(c, 0x1F, P(void, i), I32(i + 1), w); }
+AW(GetNumberFormat) { STR(s, 2); return number_format(c, loc_of(c, 0, false), s, P(u8, 3), P(void, 4), I32(5), w, ""); }
+AW(GetCurrencyFormat) { STR(s, 2); return number_format(c, loc_of(c, 0, false), s, P(u8, 3), P(void, 4), I32(5), w, "$"); }
+F(GetNumberFormatEx) { bool w = true; STR(s, 2); return number_format(c, loc_of(c, 0, true), s, P(u8, 3), P(void, 4), I32(5), true, ""); }
+static u64 calendar_info(Cpu *c, int i, bool w) { return P(u32, i + 2) ? (*P(u32, i + 2) = 2049, w ? 2 : 4) : locale_info(c, us_loc(), 0x1F, P(void, i), I32(i + 1), w); }
 AW(GetCalendarInfo) { return calendar_info(c, 3, w); }
 
 // lstr*
@@ -3558,7 +3584,7 @@ F(GetNLSVersion) { u32 *o = P(u32, 2); if (o[0] < 12) return fail(c, E_SMALLBUF)
 F(GetNLSVersionEx) { u32 *o = P(u32, 2); if (o[0] < 12) return fail(c, E_SMALLBUF); memset(o + 1, 0, o[0] - 4); o[1] = 0x60305; o[2] = 0x60305; return 1; }
 F(IsNLSDefinedString) { return 1; }
 F(GetUserDefaultGeoName) { return nls_out(c, P(void, 0), I32(1), "US", true); }
-F(GetCalendarInfoEx) { return P(u32, 6) ? (*P(u32, 6) = 2049, 2) : locale_info(c, 0x1F, P(void, 4), I32(5), true); }
+F(GetCalendarInfoEx) { return P(u32, 6) ? (*P(u32, 6) = 2049, 2) : locale_info(c, us_loc(), 0x1F, P(void, 4), I32(5), true); }
 static u64 find_nls(Cpu *c, i32 *found) {
     u32 fl = U32(1), cmp = fl & 0x0F0F003Fu; const u16 *a = P(u16, 2), *b = P(u16, 4); if (!a || !b) return failv(c, E_PARAM, BAD32);
     i64 n = I32(3) < 0 ? (i64)wlen(a) : I32(3), m = I32(5) < 0 ? (i64)wlen(b) : I32(5); bool back = fl & 0x800000, one = fl & 0x300000;
