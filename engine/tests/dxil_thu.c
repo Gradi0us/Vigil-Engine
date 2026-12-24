@@ -1,13 +1,16 @@
 // Thử bộ dịch DXIL trong máy: dxil_thu in.dxil [ra.spv] [chay [x y z]] : dịch, ghi SPIR-V; "chay" thì tạo tài nguyên theo mẫu, chạy compute, in nội dung UAV.
 // dxil_thu pha in.dxil <số lần> <hạt>: lật byte ngẫu nhiên, đếm số lần dịch được và số lần báo lỗi (sập thì tiến trình chết).
-// gcc -std=gnu11 -O2 -I. tests/dxil_thu.c d3d_dxil.c d3d_spvopt.c toi_uu.c -o /tmp/dxil_thu -lvulkan -lpthread
+// gcc -std=gnu11 -O2 -I. tests/dxil_thu.c d3d_dxil.c d3d_sm5.c d3d_spvopt.c toi_uu.c -o /tmp/dxil_thu -lvulkan -lpthread -lm
 #include <vulkan/vulkan.h>
 #include "../d3d.h"
 __attribute__((weak)) bool wow_on; // chạy riêng ngoài engine: không có chế độ 32 bit
 
+bool shader_dxil_entry(const void *blob, size_t size, const char *entry, const ShOpts *o, Shader *out);
 static u32 rnd(u32 *r) { *r = *r * 1664525u + 1013904223u; return *r >> 8; }
+static u32 lech; // byte
 static bool locate(void *who, int stage, const ShRes *r, ShLoc *o) { // CBV 0.., SRV 16.., UAV 32.., sampler 48.., bộ đếm 64..; mỗi space cách 100
     (void)who; (void)stage; o->how = LOC_SET; o->binding = (u32[]){ 0, 16, 32, 48 }[r->cls] + r->reg + (r->counter && r->dim == DIM_NONE ? 32 : 0) + (r->space == ~0u ? 9 : r->space) * 100; o->array = r->count != 1; o->index = 0;
+    if (r->counter >= 2) { ShRes q = *r; q.counter = r->counter == 3; q.dim = q.counter ? DIM_NONE : DIM_RAW; if (!locate(who, stage, &q, o) || o->how != LOC_SET) return false; o->index = (o->binding % 1000) * 8 + (o->binding >= 2000 ? 4 : 0); if (r->space == ~0u) o->index = r->cls * 100 + 8 * r->comp; o->binding = 3000; o->array = false; return true; } // bảng độ lệch, bật bằng LECH=1
     if (r->cls == RES_CBV && r->space == 7) { o->how = LOC_PUSH; o->offset = 16; }
     if (r->space == 8) { o->how = LOC_ADDR; o->offset = r->cls == RES_CBV ? 0 : 8; }
     if (r->space == 9) { o->binding = 900 + r->cls; o->offset = 0x80000000u | 32; o->array = true; }
@@ -25,7 +28,7 @@ static void run(const Shader *s, u32 gx, u32 gy, u32 gz) {
     CK(vkCreateDevice(pd, &(VkDeviceCreateInfo){ .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f, .queueCreateInfoCount = 1, .pQueueCreateInfos = &(VkDeviceQueueCreateInfo){ .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1, .pQueuePriorities = &(float){ 1 } } }, NULL, &d)); VkQueue q; vkGetDeviceQueue(d, 0, 0, &q);
     VkDescriptorSetLayoutBinding lb[64]; u32 nb = 0; VkWriteDescriptorSet w[64]; memset(w, 0, sizeof w); static VkDescriptorBufferInfo bi[64]; static VkDescriptorImageInfo ii[64]; static VkBufferView bv[64]; void *maps[64]; u32 push[32] = { 0 }; float half[4] = { .5f, 1.5f, 2.5f, 3.5f }; memcpy(push + 4, half, 16); push[8] = 2; // push[8]: gốc bảng descriptor
     VkCommandPool cp; CK(vkCreateCommandPool(d, &(VkCommandPoolCreateInfo){ .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO }, NULL, &cp)); VkCommandBuffer cb; CK(vkAllocateCommandBuffers(d, &(VkCommandBufferAllocateInfo){ .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = cp, .commandBufferCount = 1 }, &cb)); vkBeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){ .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO });
-    int uavs[64], nu = 0; const ShRes *ur[64];
+    int uavs[64], nu = 0; const ShRes *ur[64]; u32 *table = NULL; if (lech) { void *tm; VkBuffer b = buffer(65536, &tm); table = tm; memset(tm, 0xff, 65536); lb[nb] = (VkDescriptorSetLayoutBinding){ .binding = 3000, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = 32 }; bi[nb] = (VkDescriptorBufferInfo){ b, 0, 65536 }; w[nb] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 3000, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi[nb] }; nb++; }
     for (int k = 0; k < s->res_n; k++) for (int ctr = 0; ctr <= (s->res[k].cls == RES_UAV && s->res[k].counter); ctr++) {
         ShRes r = s->res[k]; if (ctr) r.dim = DIM_NONE; else r.counter = 0;
         ShLoc l = { 0 }; locate(NULL, 5, &r, &l); u32 cnt = l.array ? 8 : 1; VkDescriptorType t = r.cls == RES_CBV ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : r.cls == RES_SAMPLER ? VK_DESCRIPTOR_TYPE_SAMPLER : r.dim == DIM_NONE || r.dim == DIM_RAW || r.dim == DIM_STRUCT ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : r.dim == DIM_TBUF ? (r.cls == RES_UAV ? VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER) : r.cls == RES_UAV ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
@@ -39,8 +42,8 @@ static void run(const Shader *s, u32 gx, u32 gy, u32 gz) {
                 CK(vkCreateImageView(d, &(VkImageViewCreateInfo){ .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = im, .viewType = arr ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D, .format = fm, .subresourceRange = { 1, 0, 1, 0, 1 } }, NULL, &ii[x].imageView)); ii[x].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
                 vkCmdPipelineBarrier(cb, 0x4000, 0x10000, 0, 0, NULL, 0, NULL, 1, &(VkImageMemoryBarrier){ .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_HOST_WRITE_BIT, .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, .oldLayout = VK_IMAGE_LAYOUT_PREINITIALIZED, .newLayout = VK_IMAGE_LAYOUT_GENERAL, .image = im, .subresourceRange = { 1, 0, 1, 0, 1 } });
             } else { // CBV: float k * 0.5; SRV: k * 3 + 1 (hoặc float như thế nếu là typed float); UAV: 0
-                VkBuffer b = buffer(4096, &maps[x]); u32 *p = maps[x]; for (u32 k2 = 0; k2 < 1024; k2++) { float v = r.cls == RES_CBV ? (float)k2 * .5f + (float)e * 1000 : (float)k2; if (r.cls == RES_CBV || (r.cls == RES_SRV && r.dim == DIM_TBUF && !r.comp)) memcpy(&p[k2], &v, 4); else p[k2] = r.cls == RES_SRV ? k2 * 3 + 1 + e * 1000 : 0; }
-                bi[x] = (VkDescriptorBufferInfo){ b, 0, 4096 }; if (r.dim == DIM_TBUF && r.cls != RES_CBV) CK(vkCreateBufferView(d, &(VkBufferViewCreateInfo){ .sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO, .buffer = b, .format = r.comp ? VK_FORMAT_R32_UINT : VK_FORMAT_R32_SFLOAT, .range = 4096 }, NULL, &bv[x]));
+                VkBuffer b = buffer(4096 + 256, &maps[x]); u32 *p = maps[x]; u32 sh = lech && t == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && r.cls != RES_CBV && l.how == LOC_SET ? lech + 16 * (x % 4) : 0; if (sh) { p += sh / 4; maps[x] = p; ShRes q = r; q.counter = ctr ? 3 : 2; q.dim = DIM_NONE; ShLoc ol; locate(NULL, 5, &q, &ol); table[ol.index + e] = sh; } for (u32 k2 = 0; k2 < 1024; k2++) { float v = r.cls == RES_CBV ? (float)k2 * .5f + (float)e * 1000 : (float)k2; if (r.cls == RES_CBV || (r.cls == RES_SRV && r.dim == DIM_TBUF && !r.comp)) memcpy(&p[k2], &v, 4); else p[k2] = r.cls == RES_SRV ? k2 * 3 + 1 + e * 1000 : 0; }
+                bi[x] = (VkDescriptorBufferInfo){ b, 0, 4096 + sh }; if (r.dim == DIM_TBUF && r.cls != RES_CBV) CK(vkCreateBufferView(d, &(VkBufferViewCreateInfo){ .sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO, .buffer = b, .format = r.comp ? VK_FORMAT_R32_UINT : VK_FORMAT_R32_SFLOAT, .range = 4096 }, NULL, &bv[x]));
                 if (l.how == LOC_ADDR) { u64 a = vkGetBufferDeviceAddress(d, &(VkBufferDeviceAddressInfo){ .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = b }); memcpy(push + l.offset / 4, &a, 8); }
                 if (r.cls == RES_UAV && !e) { ur[nu] = &s->res[k]; uavs[nu++] = (int)x; }
             }
@@ -58,7 +61,7 @@ static void run(const Shader *s, u32 gx, u32 gy, u32 gz) {
 }
 int main(int n, char **a) {
     if (n < 2) return 2;
-    ShOpts o = { .locate = locate, .push_size = 128, .demote = true, .point_size = true, .float_controls = true }; Shader s;
+    ShOpts o = { .locate = locate, .push_size = 128, .demote = true, .point_size = true, .float_controls = true }; Shader s; if (getenv("LECH")) { lech = (u32)atoi(getenv("LECH")); o.spec[2] = 1; } if (getenv("HINH")) o.spec[4] = (u32)atoi(getenv("HINH"));
     static const struct { u32 stream; const char *name; u32 index; u8 start, count, slot; } so[] = { { 0, "SV_POSITION", 0, 0, 4, 0 }, { 0, "TEXCOORD", 1, 0, 2, 0 } }; if (getenv("SO")) { o.xfb = true; o.so_decl = so; o.so_count = 2; }
     if (!strcmp(a[1], "pha")) {
         size_t len; u8 *b = slurp(a[2], &len), *c = malloc(len); int ok = 0, bad = 0; u32 r = (u32)atoi(a[4]) * 2654435761u + 1;
@@ -70,7 +73,7 @@ int main(int n, char **a) {
         int ok = 0, bad = 0; for (int k = 2; k < n; k++) { size_t len; u8 *b = slurp(a[k], &len); fprintf(stderr, "%s\n", a[k]); if (shader_dxil(b, len, &o, &s)) { ok++; char p[512]; snprintf(p, sizeof p, "%s.spv", a[k]); FILE *f = fopen(p, "wb"); if (f) { fwrite(s.code, 4, s.words, f); fclose(f); } } else { bad++; printf("%s\n", s.err); } free(b); free(s.code); free(s.res); }
         printf("dich duoc %d, bao loi %d\n", ok, bad); return 0;
     }
-    size_t len; u8 *b = slurp(a[1], &len); if (!shader_dxil(b, len, &o, &s)) { printf("LOI %s\n", s.err); return 1; }
+    size_t len; u8 *b = slurp(a[1], &len); if (!shader_dxil_entry(b, len, getenv("ENTRY"), &o, &s)) { printf("LOI %s\n", s.err); return 1; }
     if (n > 2) { FILE *f = fopen(a[2], "wb"); fwrite(s.code, 4, s.words, f); fclose(f); }
     if (getenv("SPV")) { size_t k; free(s.code); s.code = (u32 *)(void *)slurp(getenv("SPV"), &k); s.words = k / 4; } // chạy SPIR-V do bản khác (ARM64) dịch từ cùng shader
     if (n > 3) run(&s, n > 4 ? (u32)atoi(a[4]) : 1, n > 5 ? (u32)atoi(a[5]) : 1, n > 6 ? (u32)atoi(a[6]) : 1);

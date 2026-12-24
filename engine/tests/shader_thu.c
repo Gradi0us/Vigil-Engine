@@ -70,6 +70,13 @@ static void make(u32 kind, u32 ver, const Asm *a, const Sig *in, int nin, const 
 // ---- dịch ----
 static bool loc_plain(void *who, int stage, const ShRes *r, ShLoc *l) { (void)who; (void)stage; *l = (ShLoc){ LOC_SET, 0, r->cls * 16u + r->reg + (r->dim == DIM_NONE && r->cls == RES_UAV && r->counter ? 64 : 0), 0, 0, r->count != 1 }; if (l->array) { l->binding = r->cls * 16u + r->reg; } return r->reg < 16 || r->count != 1; }
 static ShOpts opts = { .locate = loc_plain, .demote = true };
+#define OFF_BIND 200
+static bool (*off_inner)(void *who, int stage, const ShRes *r, ShLoc *l);
+static bool loc_off(void *who, int stage, const ShRes *r, ShLoc *l) { // thêm bảng độ lệch (spec[2]): mỗi tài nguyên 8 ô, theo binding
+    if (r->dim != DIM_NONE || r->counter < 2) return off_inner(who, stage, r, l);
+    ShRes q = *r; q.counter = r->counter == 3; q.dim = q.counter ? DIM_NONE : DIM_RAW; if (!off_inner(who, stage, &q, l) || l->how != LOC_SET) return false;
+    *l = (ShLoc){ LOC_SET, 0, OFF_BIND, l->binding * 8 + l->index, l->offset, false }; return true;
+}
 static bool valid(const Shader *s, const char *name) {
     if (!have_val) return true;
     char path[300], cmd[700]; snprintf(path, sizeof path, "%s/shader_thu.spv", tmpdir); FILE *f = fopen(path, "wb"); if (!f) return false;
@@ -95,15 +102,15 @@ static bool xlate(Shader *s, const char *name) {
 VKI(X) VKD(X)
 #undef X
 static VkDevice dev; static VkQueue queue; static VkCommandBuffer cmd; static VkPhysicalDeviceMemoryProperties mp;
-typedef struct { VkBuffer b; u32 *p; u64 size, addr; VkBufferView v; } VBuf;
-static VBuf bin, bout, bstr, bcnt, bcb, btyp, butyp, bpix; static VkImageView tex_view, arr_view, uimg_view; static VkImage uimg; static VkSampler smp, smpc;
+typedef struct { VkBuffer b; u32 *p; u64 size, addr; VkBufferView v; u32 delta; } VBuf; // delta: nội dung bắt đầu lệch chừng này byte (p đã dời theo)
+static VBuf bin, bout, bstr, bcnt, bcb, btyp, butyp, bpix, boff; static VkImageView tex_view, arr_view, uimg_view; static VkImage uimg; static VkSampler smp, smpc;
 static u32 memtype(u32 bits, u32 want) { for (u32 k = 0; k < mp.memoryTypeCount; k++) if (bits >> k & 1 && (mp.memoryTypes[k].propertyFlags & want) == want) return k; return 0; }
 static VBuf mkbuf(u64 size, VkFormat f, bool stor) {
-    VBuf b = { .size = size }; VkBufferCreateInfo i = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, size, 0x1ff | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT, 0, 0, NULL }; vkCreateBuffer(dev, &i, NULL, &b.b);
+    VBuf b = { .size = size }; size += 256; VkBufferCreateInfo i = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, size, 0x1ff | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT, 0, 0, NULL }; vkCreateBuffer(dev, &i, NULL, &b.b);
     VkMemoryRequirements r; vkGetBufferMemoryRequirements(dev, b.b, &r); VkMemoryAllocateFlagsInfo fl = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, NULL, VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0 };
     VkMemoryAllocateInfo a = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &fl, r.size, memtype(r.memoryTypeBits, 6) }; VkDeviceMemory m; vkAllocateMemory(dev, &a, NULL, &m); vkBindBufferMemory(dev, b.b, m, 0); vkMapMemory(dev, m, 0, size, 0, (void **)&b.p); memset(b.p, 0, size);
     VkBufferDeviceAddressInfo ai = { VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, NULL, b.b }; b.addr = vkGetBufferDeviceAddress(dev, &ai);
-    if (f) { VkBufferViewCreateInfo v = { VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO, NULL, 0, b.b, f, 0, size }; vkCreateBufferView(dev, &v, NULL, &b.v); }
+    if (f) { VkBufferViewCreateInfo v = { VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO, NULL, 0, b.b, f, 0, size - 256 }; vkCreateBufferView(dev, &v, NULL, &b.v); }
     (void)stor; return b;
 }
 static void cbegin(void) { vkResetCommandBuffer(cmd, 0); VkCommandBufferBeginInfo b = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO }; vkBeginCommandBuffer(cmd, &b); }
@@ -132,7 +139,7 @@ static bool vk_start(void) {
     VKD(X)
 #undef X
     vkGetDeviceQueue(dev, 0, 0, &queue); VkCommandPoolCreateInfo cp = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, NULL, 2, 0 }; VkCommandPool pool; vkCreateCommandPool(dev, &cp, NULL, &pool); VkCommandBufferAllocateInfo ca = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL, pool, 0, 1 }; vkAllocateCommandBuffers(dev, &ca, &cmd);
-    bin = mkbuf(65536, 0, true); bout = mkbuf(65536, 0, true); bstr = mkbuf(4096, 0, true); bcnt = mkbuf(256, 0, true); bcb = mkbuf(65536, 0, false); btyp = mkbuf(1024, VK_FORMAT_R32G32B32A32_SFLOAT, false); butyp = mkbuf(1024, VK_FORMAT_R32_UINT, true); bpix = mkbuf(65536 * 4, 0, false);
+    bin = mkbuf(65536, 0, true); bout = mkbuf(65536, 0, true); bstr = mkbuf(4096, 0, true); bcnt = mkbuf(256, 0, true); bcb = mkbuf(65536, 0, false); btyp = mkbuf(1024, VK_FORMAT_R32G32B32A32_SFLOAT, false); butyp = mkbuf(1024, VK_FORMAT_R32_UINT, true); bpix = mkbuf(65536 * 4, 0, false); boff = mkbuf(8192, 0, true);
     VkImage tx = mkimg(4, 4, 3, 1, VK_FORMAT_R32G32B32A32_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_VIEW_TYPE_2D, &tex_view), ar = mkimg(4, 4, 1, 3, VK_FORMAT_R32G32B32A32_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_VIEW_TYPE_2D_ARRAY, &arr_view); uimg = mkimg(4, 4, 1, 1, VK_FORMAT_R32_UINT, VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_VIEW_TYPE_2D, &uimg_view);
     float *p = (float *)bpix.p; VkBufferImageCopy rg[6]; u64 at = 0; int k = 0;
     for (int mip = 0; mip < 3; mip++) { int w = 4 >> mip; rg[k++] = (VkBufferImageCopy){ at, 0, 0, { 1, (u32)mip, 0, 1 }, { 0, 0, 0 }, { (u32)w, (u32)w, 1 } }; for (int y = 0; y < w; y++) for (int x = 0; x < w; x++) for (int c = 0; c < 4; c++, at += 4) *p++ = texel(mip, 0, x, y, c); }
@@ -163,11 +170,12 @@ static Bind bind_res(Shader *const *s, int n) { // bố cục và descriptor suy
         VkDescriptorType t = r.cls == RES_CBV ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : r.cls == RES_SAMPLER ? VK_DESCRIPTOR_TYPE_SAMPLER : r.dim == DIM_RAW || r.dim == DIM_STRUCT || cnt ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : r.dim == DIM_TBUF ? (r.cls == RES_UAV ? VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER) : r.cls == RES_UAV ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
         lb[nb++] = (VkDescriptorSetLayoutBinding){ l.binding, t, count, VK_SHADER_STAGE_ALL, NULL };
         for (u32 e = 0; e < count; e++) {
-            VBuf *v = cnt ? &bcnt : r.cls == RES_CBV ? &bcb : r.cls == RES_SRV ? &bin : r.dim == DIM_STRUCT ? &bstr : &bout; u64 off = l.array ? e * 256 : 0; bi[nw] = (VkDescriptorBufferInfo){ v->b, off, v->size - off }; if (t == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) bi[nw].range = v->size - off;
+            VBuf *v = cnt ? &bcnt : r.cls == RES_CBV ? &bcb : r.cls == RES_SRV ? &bin : r.dim == DIM_STRUCT ? &bstr : &bout; u64 off = l.array ? e * 256 : 0; bi[nw] = (VkDescriptorBufferInfo){ v->b, off, v->size - off }; if (opts.spec[2] && t == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) { bi[nw].offset -= e * 16; bi[nw].range += e * 16 + v->delta; boff.p[l.binding * 8 + e] = e * 16 + v->delta; } if (t == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) bi[nw].range = v->size - off;
             im[nw] = (VkDescriptorImageInfo){ r.compare ? smpc : smp, r.cls == RES_UAV ? uimg_view : r.dim == DIM_2DA ? arr_view : more[r.dim] ? more[r.dim] : tex_view, 1 };
             w[nw] = (VkWriteDescriptorSet){ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, 0, l.binding, e, 1, t, &im[nw], &bi[nw], r.cls == RES_UAV ? &butyp.v : &btyp.v }; nw++;
         }
     }
+    if (opts.spec[2]) { lb[nb++] = (VkDescriptorSetLayoutBinding){ OFF_BIND, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_ALL, NULL }; bi[nw] = (VkDescriptorBufferInfo){ boff.b, 0, boff.size }; w[nw] = (VkWriteDescriptorSet){ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, 0, OFF_BIND, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NULL, &bi[nw], NULL }; nw++; }
     VkDescriptorSetLayoutCreateInfo di = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL, 0, (u32)nb, lb }; vkCreateDescriptorSetLayout(dev, &di, NULL, &b.dl); VkPushConstantRange pr = { VK_SHADER_STAGE_ALL, 0, push_n * 4 };
     VkPipelineLayoutCreateInfo pi = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 1, &b.dl, push_n ? 1 : 0, &pr }; vkCreatePipelineLayout(dev, &pi, NULL, &b.pl);
     VkDescriptorPoolSize ps[11]; for (u32 k = 0; k < 11; k++) ps[k] = (VkDescriptorPoolSize){ k, 64 };
@@ -354,11 +362,19 @@ static void sm51_test(void) {
     OP(&a, IMAD, D(TEMP, 9, 1), S0(TID, X4), I1(64), I1(0)); OP(&a, STORE_RAW, D2(UAV, 0, 0, 15), S(TEMP, 9, X4), S(TEMP, 1, XYZW)); OP0(&a, RET);
     if (cs_go(&a, 0x51, "mang51")) for (u32 id = 0; id < 16; id++) CHECK(OUTU(id, 0, 0) == (id & 3) * 64 + 8 && OUTU(id, 0, 3) == (id & 3) * 64 + 11, "mảng tài nguyên id %u: %u", id, OUTU(id, 0, 0));
     std_decl(&a, 10, 1); opx(&a, DCL_CB | 1 << 11, (Tok[]){ S2(CB, 0, 2, XYZW) }, 1, NULL, 0); opx(&a, DCL_CB | 1 << 11, (Tok[]){ S2(CB, 1, 16, XYZW) }, 1, NULL, 0); opx(&a, DCL_STR, (Tok[]){ R1(RSRC, 1) }, 1, (u32[]){ 16 }, 1); OP(&a, AND, D(TEMP, 0, 1), S0(TID, X4), I1(1)); out4(&a, 0, S2r(CB, 0, 0, XYZW, 0, 0)); out4(&a, 1, S2r(CB, 1, 1, XYZW, 0, 0)); OP(&a, LD_RAW, D(TEMP, 1, 15), I1(32), S(RSRC, 0, XYZW)); out4(&a, 2, S(TEMP, 1, XYZW)); OP(&a, LD_STR, D(TEMP, 1, 15), I1(1), I1(0), S(RSRC, 1, XYZW)); out4(&a, 3, S(TEMP, 1, XYZW)); OP0(&a, RET);
-    opts.locate = loc_push; opts.push_size = 52; push_n = 13; for (u32 k = 0; k < 8; k++) push[k] = 300 + k;
+    if (opts.spec[2]) off_inner = loc_push; else opts.locate = loc_push;
+    opts.push_size = 52; push_n = 13; for (u32 k = 0; k < 8; k++) push[k] = 300 + k;
     if (have_vk) { memcpy(push + 8, &bcb.addr, 8); memcpy(push + 10, &bin.addr, 8); }
     push[12] = 2;
     if (cs_go(&a, 0x50, "push")) for (u32 id = 0; id < 16; id++) { u32 q = id & 1; CHECK(OUTU(id, 0, 1) == 301 + q * 4, "cb push id %u: %u", id, OUTU(id, 0, 1)); CHECK(OUTU(id, 1, 2) == bcb.p[(q + 1) * 4 + 2], "cb địa chỉ id %u: %u", id, OUTU(id, 1, 2)); CHECK(OUTU(id, 2, 0) == 8, "srv địa chỉ id %u: %u", id, OUTU(id, 2, 0)); CHECK(OUTU(id, 3, 0) == 3 * 64 + 4, "bảng có gốc id %u: %u", id, OUTU(id, 3, 0)); }
-    opts.locate = loc_plain; opts.push_size = 0; push_n = 0;
+    if (opts.spec[2]) off_inner = loc_plain; else opts.locate = loc_plain;
+    opts.push_size = 0; push_n = 0;
+}
+
+static void off_test(void) { // chạy lại các bài về bộ nhớ với mọi buffer bắt đầu ở chỗ không tròn lề: kết quả phải y hệt
+    VBuf *v[] = { &bin, &bout, &bstr, &bcnt }; static const u32 d[] = { 20, 44, 8, 12 }; for (int k = 0; k < 4; k++) if (have_vk) { v[k]->delta = d[k]; v[k]->p += d[k] / 4; v[k]->addr += d[k]; }
+    off_inner = loc_plain; opts.locate = loc_off; opts.spec[2] = 1; flow_test(); mem_test(); dbl_test(); sm51_test();
+    opts.locate = loc_plain; opts.spec[2] = 0; for (int k = 0; k < 4; k++) if (have_vk) { v[k]->p -= d[k] / 4; v[k]->addr -= d[k]; v[k]->delta = 0; }
 }
 
 // ---- vẽ thật: VS, HS, DS, GS, PS, stream output ----
@@ -550,7 +566,7 @@ int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0); if (argc > 1) tmpdir = argv[1];
     have_val = system("spirv-val --version > /dev/null 2>&1") == 0; have_vk = vk_start(); printf("spirv-val: %s, chạy thật: %s\n", have_val ? "có" : "không", have_vk ? "có" : "không");
     if (!getenv("BO_ALU")) for (int q = 0; q < (int)(sizeof alus / sizeof *alus); q++) for (int v = 0; v < 3; v++) alu_test(q, v);
-    flow_test(); mem_test(); dbl_test(); tex_test(); sm51_test(); gfx_test(); valid_test(); more_test(); if (!getenv("BO_HLSL")) hlsl_test(); fuzz_test(argc > 2 ? (u32)atoi(argv[2]) : 20000);
+    flow_test(); mem_test(); dbl_test(); tex_test(); sm51_test(); gfx_test(); valid_test(); more_test(); off_test(); if (!getenv("BO_HLSL")) hlsl_test(); fuzz_test(argc > 2 ? (u32)atoi(argv[2]) : 20000);
     if (n_pipe) printf("dựng %d pipeline compute: %.1f ms, chạy: %.1f ms\n", n_pipe, t_pipe, t_run);
     printf("%d đạt, %d sai\n", good, bad); return bad != 0;
 }

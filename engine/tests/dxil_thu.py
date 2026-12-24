@@ -40,6 +40,9 @@ def module(kind, body, res=(), sigs=('null', 'null', 'null'), props='', minor=0,
         el = [node('i32 %d, !"%s", i8 %d, i8 %d, %s, i8 %d, i32 %d, i8 %d, i32 %d, i8 %d, null' % (k, nm, ct, sv, node(', '.join('i32 %d' % x for x in ix)), ip, len(ix), cols, row, col)) for k, (nm, ct, sv, ix, ip, cols, row, col) in enumerate(s)]; sig.append(node(', '.join(el)))
     sg = node(', '.join(sig)) if any(s != 'null' for s in sigs) else 'null'; props = re.sub(r'<<(.*?)>>', lambda m: node(m.group(1)), props); pr = node(props) if props else 'null'
     ver = node('i32 1, i32 %d' % minor); sm = node('!"%s", i32 6, i32 %d' % (kind, minor)); ent = node('void ()* @main, !"main", %s, %s, %s' % (sg, rs, pr))
+    if kind == 'lib': # nhiều điểm vào: lấy từ LIB_ENT (hàm, tên, thuộc tính)
+        md[-1] = '!%d = !{null}' % (n[0] - 1)
+        ent = ', '.join([node('null, !"", null, %s, null' % rs)] + [node('void ()* @%s, !"%s", null, null, %s' % (f, nm, node(re.sub(r'<<(.*?)>>', lambda m: node(m.group(1)), p)))) for f, nm, p in LIB_ENT])
     named = '!dx.version = !{%s}\n!dx.shaderModel = !{%s}\n!dx.entryPoints = !{%s}\n' % (ver, sm, ent) + ('!dx.resources = !{%s}\n' % rs if res else '')
     return 'target datalayout = "e"\ntarget triple = "dxil-ms-dx"\n' + TYPES + extra + '\n' + body + '\n' + declares(body) + '\n' + named + '\n'.join(md) + '\n'
 def H(i, cls, rid, idx, nu='false'): return '%%%s = call %%dx.types.Handle @dx.op.createHandle(i32 57, i8 %d, i32 %d, i32 %s, i1 %s)\n' % (i, cls, rid, idx, nu)
@@ -143,6 +146,31 @@ case('texture', cs(TID + H('u', 1, 0, 0) + H('t', 0, 0, 0) + H('s', 3, 0, 0) + '
 %v = fadd fast float %h, %fw
 ''' + ST('u', '%off', '%v', 'float') + 'ret void\n', (U0, ('srv', 0, 0, 0, 1, 2, 9), ('smp', 0, 0, 0, 1, 0, 0))),
   [f2u((i & 7) + 8 * (i >> 3) + (i & 7) + 8 * (i >> 3) + .5 + .25 + 8 + (lambda x, y: (max(x - .5, 0) if x < 8 else 7) + 8 * max(y - .5, 0))(min((i & 7) + 1, 7.5), i >> 3)) for i in range(16)])
+# thư viện có hai điểm vào compute: chỉ điểm vào được gọi tên mới chạy (ENTRY)
+LIB_ENT = [('mot', 'mot', 'i32 8, i32 5, i32 4, <<i32 16, i32 1, i32 1>>'), ('hai', 'hai', 'i32 8, i32 5, i32 4, <<i32 8, i32 1, i32 1>>'), ('tia', 'tia', 'i32 8, i32 7')]
+LIBM = module('lib', ''.join('define void @%s() {\n%s%%v = mul i32 %%tid, %d\n%sret void\n}\n' % (n, TID + H('u', 1, 0, 0), k, ST('u', '%off', '%v')) for n, k in (('mot', 3), ('hai', 5), ('tia', 7))), (U0,), minor=6)
+case('tv_mot', LIBM, [3 * i for i in range(16)]); case('tv_hai', LIBM, [5 * i if i < 8 else 0 for i in range(16)])
+# độ lệch lấy mẫu tính lúc chạy (6.7): sampleLevel và sampleGrad tại giữa texel (1 + tid % 4, 1 + tid / 8)
+case('lech_dong', cs(TID + H('u', 1, 0, 0) + H('t', 0, 0, 0) + H('s', 3, 0, 0) + '''%xi = and i32 %tid, 3
+%yi = lshr i32 %tid, 3
+%fx = uitofp i32 %xi to float
+%fy = uitofp i32 %yi to float
+%cx = fadd fast float %fx, 1.5
+%cy = fadd fast float %fy, 1.5
+%ux = fmul fast float %cx, 0.125
+%uy = fmul fast float %cy, 0.125
+%o2 = lshr i32 %tid, 2
+%oa = and i32 %o2, 1
+%ox = add i32 %oa, -1
+%oy = and i32 %tid, 1
+%q = call %dx.types.ResRet.f32 @dx.op.sampleLevel.f32(i32 62, %dx.types.Handle %t, %dx.types.Handle %s, float %ux, float %uy, float undef, float undef, i32 %ox, i32 %oy, i32 undef, float 0.0)
+%a = extractvalue %dx.types.ResRet.f32 %q, 0
+%p = call %dx.types.ResRet.f32 @dx.op.sampleGrad.f32(i32 63, %dx.types.Handle %t, %dx.types.Handle %s, float %ux, float %uy, float undef, float undef, i32 %oy, i32 %oa, i32 undef, float 0.125, float 0.0, float undef, float 0.0, float 0.125, float undef, float undef)
+%b = extractvalue %dx.types.ResRet.f32 %p, 0
+%bb = fmul fast float %b, 128.0
+%v = fadd fast float %a, %bb
+''' + ST('u', '%off', '%v', 'float') + 'ret void\n', (U0, ('srv', 0, 0, 0, 1, 2, 9), ('smp', 0, 0, 0, 1, 0, 0))),
+  [f2u((lambda x, y, a, b: x + a - 1 + 8 * (y + b) + 128 * (x + b + 8 * (y + a)))(1 + (i & 3), 1 + (i >> 3), i >> 2 & 1, i & 1)) for i in range(16)])
 case('typed', cs(TID + H('u', 1, 0, 0) + H('v', 1, 1, 1) + H('t', 0, 0, 0) + '''%r = call %dx.types.ResRet.i32 @dx.op.bufferLoad.i32(i32 68, %dx.types.Handle %t, i32 %tid, i32 undef)
 %a = extractvalue %dx.types.ResRet.i32 %r, 0
 call void @dx.op.bufferStore.i32(i32 69, %dx.types.Handle %v, i32 %tid, i32 undef, i32 %a, i32 %a, i32 %a, i32 %a, i8 15)
@@ -472,6 +500,9 @@ call void @dx.op.discard(i32 82, i1 %k)
 %s7 = select i1 %fc, float %s6, float %w
 ''' + SO(0, 0, 0, '%s7') + SO(0, 0, 1, '%s7') + SO(0, 0, 2, '%s7') + SO(0, 0, 3, '1.0') + SO(1, 0, 0, '%cov', 'i32') + SO(2, 0, 0, '%w'))
 case('ps', module('ps', ps, (('srv', 0, 0, 0, 1, 2, 9), ('srv', 1, 0, 1, 1, 7, 9), ('smp', 0, 0, 0, 1, 0, 0), ('smp', 1, 0, 1, 1, 1, 0)), ([POS, ('TEXCOORD', 9, 0, [0], 2, 2, 1, 0), ('SV_IsFrontFace', 5, 13, [0], 1, 1, 2, 0), ('MAU', 5, 0, [0], 1, 1, 1, 2)], [('SV_Target', 9, 16, [0], 0, 4, 0, 0), ('SV_Coverage', 5, 14, [0], 0, 1, -1, 0), ('SV_Depth', 9, 17, [0], 0, 1, -1, 0)], 'null'), 'i32 0, i64 0'))
+plech = fn(H('t', 0, 0, 0) + H('s', 3, 0, 0) + LI('u', 1, 0, 0) + LI('v', 1, 0, 1) + LI('m', 2, 0, 0, 'undef', 'i32') + ''.join('%%r%d = call %%dx.types.ResRet.f32 @dx.op.%s.f32(i32 %d, %%dx.types.Handle %%t, %%dx.types.Handle %%s, float %%u, float %%v, float undef, float undef, i32 %%m, i32 %%m, i32 undef, %s)\n%%x%d = extractvalue %%dx.types.ResRet.f32 %%r%d, 0\n' % (k, n, o, a, k, k) for k, (n, o, a) in enumerate((('sample', 60, 'float undef'), ('sampleBias', 61, 'float 1.0, float undef')))) + '%y = fadd fast float %x0, %x1\n' + ''.join(SO(0, 0, k, '%y') for k in range(4)))
+PL = module('ps', plech, (('srv', 0, 0, 0, 1, 2, 9), ('smp', 0, 0, 0, 1, 0, 0)), ([POS, ('TEXCOORD', 9, 0, [0], 2, 2, 1, 0), ('MAU', 5, 0, [0], 1, 1, 2, 0)], [('SV_Target', 9, 16, [0], 0, 4, 0, 0)], 'null'), 'i32 0, i64 0')
+case('ps_lech_dong', PL); case('hinh_ps', PL) # hinh_: hàng 2 đầu vào là giá trị theo từng hình của mesh shader (ShOpts.spec[4] = 4)
 gs = fn('br label %h\nh:\n%i = phi i32 [ 0, %0 ], [ %i2, %h ]\n' + ''.join(LI('p%d' % k, 0, 0, k, '%i') for k in range(4)) + LI('t', 1, 0, 0, '%i') + '%pid = call i32 @dx.op.primitiveID.i32(i32 108)\n' + ''.join(SO(0, 0, k, '%%p%d' % k) for k in range(4)) + SO(1, 0, 0, '%t') + SO(2, 0, 0, '%pid', 'i32') + 'call void @dx.op.emitStream(i32 97, i8 0)\n%i2 = add i32 %i, 1\n%c = icmp ult i32 %i2, 3\nbr i1 %c, label %h, label %e\ne:\ncall void @dx.op.cutStream(i32 98, i8 0)\n')
 case('gs', module('gs', gs, (), ([POS, ('TEXCOORD', 9, 0, [0], 2, 1, 1, 0)], [POS, ('TEXCOORD', 9, 0, [0], 2, 1, 1, 0), ('SV_RenderTargetArrayIndex', 5, 4, [0], 1, 1, 2, 0)], 'null'), 'i32 0, i64 0, i32 1, <<i32 3, i32 3, i32 1, i32 5, i32 1>>'))
 hs = fn('%i = call i32 @dx.op.outputControlPointID.i32(i32 107)\n' + ''.join(LI('p%d' % k, 0, 0, k, '%i') for k in range(4)) + ''.join(SO(0, 0, k, '%%p%d' % k) for k in range(4))) + '''define void @hang() {
@@ -549,6 +580,8 @@ def dup_edge(t, b, e, c):
     m = re.search(r'%%p%d = phi[^\n]*' % b, t); return t.replace(m.group(0), m.group(0).replace(e, ', '.join([e] * c)), 1)
 
 def once(name, text, want, disp, uav, env=ENV, keep=True):
+    if name.startswith('tv_'): env = dict(env, ENTRY=name[3:])
+    if name.startswith('hinh_'): env = dict(env, HINH='4')
     base = os.path.join(TMP, name); open(base + '.ll', 'w').write(text); d = dxil_ghep.assemble(text); open(base + '.dxil', 'wb').write(d); open(base + '.bc', 'wb').write(d[68:])
     if 'TOOL_ARM' in os.environ: subprocess.run(os.environ['TOOL_ARM'].split() + ['loat', base + '.dxil'], capture_output=True, env=env); env = dict(env, SPV=base + '.dxil.spv')
     r = subprocess.run(['timeout', '20', TOOL, base + '.dxil', base + '.spv'] + (['chay'] + [str(x) for x in disp] if want else []), capture_output=True, text=True, env=env)
