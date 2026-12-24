@@ -286,6 +286,7 @@ static void test_gdi(void) {
     // Chữ
     TEXTMETRICA tm;
     SIZE z;
+    HGDIOBJ sys = SelectObject(b, GetStockObject(SYSTEM_FIXED_FONT)); // đều cỡ, nên bề rộng là bội của tmAveCharWidth trên cả Windows thật
     GetTextMetricsA(b, &tm);
     GetTextExtentPoint32A(b, "Vigil", 5, &z);
     check(tm.tmHeight >= 8 && tm.tmAscent + tm.tmDescent == tm.tmHeight && z.cx == 5 * tm.tmAveCharWidth && z.cy == tm.tmHeight, "GetTextMetrics và GetTextExtentPoint32 khớp nhau");
@@ -297,6 +298,12 @@ static void test_gdi(void) {
     DeleteObject(big);
     int hh = DrawTextA(b, "mot hai\nba", -1, &box, DT_CALCRECT);
     check(hh == box.bottom && box.bottom == 2 * z.cy && box.right == 7 * z.cx / 5, "DrawText DT_CALCRECT hai dòng");
+    SelectObject(b, sys);
+    GetTextExtentPoint32A(b, "iiiii", 5, &z);
+    SIZE wide;
+    GetTextExtentPoint32A(b, "WWWWW", 5, &wide);
+    check(z.cx <= wide.cx, "đo chữ hẹp và chữ rộng bằng phông hệ thống");
+    SelectObject(b, GetStockObject(SYSTEM_FIXED_FONT));
     PatBlt(b, 0, 0, 32, 32, WHITENESS);
     SetBkMode(b, TRANSPARENT); SetTextColor(b, RGB(255, 0, 0));
     TextOutA(b, 0, 0, "H", 1);
@@ -452,6 +459,80 @@ static void test_mm(void) {
     check(joyGetPosEx(0, &j) != JOYERR_NOERROR, "không có tay cầm");
 }
 
+// ---- đường, phép biến đổi, siêu tệp, biểu tượng ----
+typedef struct { HDC dc; HBITMAP b; HGDIOBJ old; DWORD *px; int w, h; } Pic;
+static Pic pic_new(int w, int h, DWORD color) {
+    BITMAPINFO i = { .bmiHeader = { sizeof(BITMAPINFOHEADER), w, -h, 1, 32, 0, 0, 0, 0, 0, 0 } };
+    Pic p = { .w = w, .h = h };
+    p.dc = CreateCompatibleDC(NULL); p.b = CreateDIBSection(NULL, &i, 0, (void **)&p.px, NULL, 0); p.old = SelectObject(p.dc, p.b);
+    for (int k = 0; k < w * h; k++) p.px[k] = color;
+    return p;
+}
+static void pic_free(Pic *p) { SelectObject(p->dc, p->old); DeleteObject(p->b); DeleteDC(p->dc); }
+static DWORD at(const Pic *p, int x, int y) { return p->px[y * p->w + x] & 0xffffff; }
+static int count(const Pic *p, DWORD color) { int n = 0; for (int i = 0; i < p->w * p->h; i++) n += (p->px[i] & 0xffffff) == color; return n; }
+static BOOL near_(int a, int b, int d) { return a - b <= d && b - a <= d; }
+static DWORD crc_of(const BYTE *p, int n) { DWORD v = ~0u; while (n--) { v ^= *p++; for (int k = 0; k < 8; k++) v = v & 1 ? 0xedb88320u ^ v >> 1 : v >> 1; } return ~v; }
+static void put_be(BYTE *p, DWORD v) { p[0] = (BYTE)(v >> 24); p[1] = (BYTE)(v >> 16); p[2] = (BYTE)(v >> 8); p[3] = (BYTE)v; }
+static int make_png(BYTE *o) { // PNG 32x32 RGBA: nửa trái đỏ đặc, nửa phải xanh lá trong một nửa, bốn hàng cuối trong suốt
+    enum { RAW = 32 * 129 };
+    static BYTE raw[RAW]; BYTE *p = o; DWORD a = 1, b = 0; static const BYTE sig[8] = { 0x89, 'P', 'N', 'G', 13, 10, 26, 10 };
+    for (int y = 0; y < 32; y++) for (int x = 0; x < 32; x++) { BYTE *q = raw + y * 129 + 1 + x * 4; const BOOL left = x < 16; q[0] = left ? 255 : 0; q[1] = left ? 0 : 200; q[2] = 0; q[3] = y >= 28 ? 0 : left ? 255 : 128; }
+    for (int i = 0; i < RAW; i++) a = (a + raw[i]) % 65521, b = (b + a) % 65521;
+#define CHUNK(type, len) (put_be(p, len), CopyMemory(p + 4, type, 4), put_be(p + 8 + (len), crc_of(p + 4, (len) + 4)), p += (len) + 12)
+    CopyMemory(p, sig, 8); p += 8;
+    put_be(p + 8, 32); put_be(p + 12, 32); p[16] = 8; p[17] = 6; p[18] = p[19] = p[20] = 0; CHUNK("IHDR", 13);
+    p[8] = 0x78; p[9] = 1; p[10] = 1; p[11] = RAW & 255; p[12] = RAW >> 8; p[13] = (BYTE)~(RAW & 255); p[14] = (BYTE)~(RAW >> 8); CopyMemory(p + 15, raw, RAW); put_be(p + 15 + RAW, b << 16 | a); CHUNK("IDAT", 11 + RAW);
+    CHUNK("IEND", 0);
+#undef CHUNK
+    return (int)(p - o);
+}
+static DWORD emf[256]; static int emf_n;
+static void rec(DWORD type, int n, ...) { va_list v; va_start(v, n); emf[emf_n++] = type; emf[emf_n++] = (DWORD)(n + 2) * 4; for (int i = 0; i < n; i++) emf[emf_n++] = va_arg(v, DWORD); va_end(v); }
+static void test_shapes(void) {
+    const HBRUSH red = CreateSolidBrush(RGB(255, 0, 0)), blue = CreateSolidBrush(RGB(0, 0, 255)); const HPEN none = GetStockObject(NULL_PEN);
+    // sao năm cánh: tô xen kẽ thì để hở ruột, tô theo chiều quấn thì kín
+    static const POINT star[5] = { { 50, 5 }, { 79, 95 }, { 3, 39 }, { 97, 39 }, { 21, 95 } }; int full[2];
+    for (int k = 0; k < 2; k++) { Pic p = pic_new(100, 100, 0xffffff); SelectObject(p.dc, red); SetPolyFillMode(p.dc, k ? WINDING : ALTERNATE); BeginPath(p.dc); Polyline(p.dc, star, 5); CloseFigure(p.dc); EndPath(p.dc); FillPath(p.dc); full[k] = at(&p, 50, 55) == 0xff0000 ? count(&p, 0xff0000) : -count(&p, 0xff0000); SelectObject(p.dc, GetStockObject(WHITE_BRUSH)); pic_free(&p); }
+    check(full[0] < 0 && full[1] > -full[0], "FillPath: ALTERNATE để hở ruột sao, WINDING tô kín");
+    Pic p = pic_new(200, 200, 0xffffff);
+    BeginPath(p.dc); Ellipse(p.dc, 20, 20, 180, 180); EndPath(p.dc); SelectClipPath(p.dc, RGN_COPY); RECT all = { 0, 0, 200, 200 }; FillRect(p.dc, &all, blue); SelectClipRgn(p.dc, NULL);
+    check(at(&p, 22, 22) == 0xffffff && at(&p, 100, 22) == 0x0000ff && near_(count(&p, 0x0000ff), 20106, 350), "SelectClipPath theo hình tròn, diện tích đúng");
+    // xoay 90 độ quanh gốc rồi dời: hình chữ nhật nằm thành hình chữ nhật đứng
+    FillRect(p.dc, &all, GetStockObject(WHITE_BRUSH)); SetGraphicsMode(p.dc, GM_ADVANCED); XFORM x = { 0, 1, -1, 0, 100, 0 }; SetWorldTransform(p.dc, &x); SelectObject(p.dc, red); SelectObject(p.dc, none); RECT flat = { 10, 20, 90, 40 }; FillRect(p.dc, &flat, red); POINT q = { 10, 20 }; LPtoDP(p.dc, &q, 1);
+    ModifyWorldTransform(p.dc, NULL, MWT_IDENTITY); check(q.x == 80 && q.y == 10 && at(&p, 70, 50) == 0xff0000 && at(&p, 50, 30) == 0xffffff && near_(count(&p, 0xff0000), 1600, 40), "SetWorldTransform xoay 90 độ");
+    XFORM tilt = { .8f, .6f, -.6f, .8f, 60, 10 }; SetWorldTransform(p.dc, &tilt); FillRect(p.dc, &all, GetStockObject(WHITE_BRUSH)); ModifyWorldTransform(p.dc, NULL, MWT_IDENTITY); FillRect(p.dc, &all, GetStockObject(WHITE_BRUSH)); SetWorldTransform(p.dc, &tilt); Rectangle(p.dc, 0, 0, 100, 100); ModifyWorldTransform(p.dc, NULL, MWT_IDENTITY);
+    check(near_(count(&p, 0xff0000), 10000, 250) && at(&p, 70, 80) == 0xff0000 && at(&p, 100, 20) == 0xffffff, "SetWorldTransform nghiêng: diện tích giữ nguyên"); SetGraphicsMode(p.dc, GM_COMPATIBLE);
+    // ép kiểu ánh xạ
+    SetMapMode(p.dc, MM_ANISOTROPIC); SetWindowExtEx(p.dc, 1000, 1000, NULL); SetViewportExtEx(p.dc, 200, -200, NULL); SetViewportOrgEx(p.dc, 0, 200, NULL); q = (POINT){ 500, 250 }; LPtoDP(p.dc, &q, 1); check(q.x == 100 && q.y == 150, "MM_ANISOTROPIC, trục dọc hướng lên"); SetMapMode(p.dc, MM_TEXT); SetViewportOrgEx(p.dc, 0, 0, NULL);
+    // thu nhỏ bàn cờ: HALFTONE ra xám, COLORONCOLOR ra đen hoặc trắng
+    Pic s = pic_new(200, 200, 0); for (int i = 0; i < 200 * 200; i++) s.px[i] = (i % 200 + i / 200) & 1 ? 0xffffff : 0; SetStretchBltMode(p.dc, HALFTONE); StretchBlt(p.dc, 0, 0, 50, 50, s.dc, 0, 0, 200, 200, SRCCOPY); const DWORD g = at(&p, 25, 25); SetStretchBltMode(p.dc, COLORONCOLOR); StretchBlt(p.dc, 0, 0, 50, 50, s.dc, 0, 0, 200, 200, SRCCOPY); const DWORD bw = at(&p, 25, 25);
+    check(near_((int)(g & 255), 128, 3) && (bw == 0 || bw == 0xffffff), "StretchBlt HALFTONE lấy trung bình");
+    // xoay ảnh bằng PlgBlt, chép qua mặt nạ
+    for (int i = 0; i < 200 * 200; i++) s.px[i] = i % 200 < 100 ? 0x00ff00 : 0xff00ff;
+    FillRect(p.dc, &all, GetStockObject(WHITE_BRUSH)); const POINT corner[3] = { { 100, 0 }, { 100, 100 }, { 0, 0 } }; PlgBlt(p.dc, corner, s.dc, 0, 0, 200, 200, NULL, 0, 0); check(at(&p, 50, 20) == 0x00ff00 && at(&p, 50, 80) == 0xff00ff && at(&p, 150, 50) == 0xffffff, "PlgBlt xoay ảnh 90 độ");
+    static const BYTE stripes[8] = { 0xf0, 0, 0xf0, 0, 0xf0, 0, 0xf0, 0 }; HBITMAP mask = CreateBitmap(8, 4, 1, 1, stripes); FillRect(p.dc, &all, GetStockObject(WHITE_BRUSH)); MaskBlt(p.dc, 10, 10, 8, 4, s.dc, 0, 0, mask, 0, 0, MAKEROP4(SRCCOPY, 0xaa0029)); check(at(&p, 11, 11) == 0x00ff00 && at(&p, 15, 11) == 0xffffff && count(&p, 0x00ff00) == 16, "MaskBlt chỉ chép chỗ mặt nạ bằng 1"); DeleteObject(mask);
+    TRIVERTEX tv[2] = { { 0, 0, 0, 0, 0, 0 }, { 200, 50, 0xff00, 0x8000, 0, 0 } }; GRADIENT_RECT gr = { 0, 1 }; GdiGradientFill(p.dc, tv, 2, &gr, 1, GRADIENT_FILL_RECT_H); BOOL up = TRUE; for (int i = 1; i < 200; i++) up &= (at(&p, i, 20) >> 16) >= (at(&p, i - 1, 20) >> 16); check(up && (at(&p, 0, 0) >> 16) <= 1 && (at(&p, 199, 49) >> 16) >= 253 && near_((int)(at(&p, 199, 49) >> 8 & 255), 127, 2), "GradientFill tăng đều, đúng hai đầu");
+    // vùng
+    HRGN a = CreateEllipticRgn(0, 0, 100, 60), b = CreateRectRgn(50, 0, 150, 60), u = CreateRectRgn(0, 0, 0, 0); CombineRgn(u, a, b, RGN_XOR); RECT box; GetRgnBox(u, &box); FillRect(p.dc, &all, GetStockObject(WHITE_BRUSH)); FillRgn(p.dc, u, blue); const int one = count(&p, 0x0000ff); FillRgn(p.dc, a, red); FillRgn(p.dc, b, red); CombineRgn(u, a, b, RGN_OR); const int both = count(&p, 0xff0000); CombineRgn(u, a, b, RGN_AND); FillRgn(p.dc, u, blue); const int in = count(&p, 0x0000ff);
+    check(!PtInRegion(u, 20, 30) && PtInRegion(u, 60, 30) && one == both - in && near_(both, 6000 + 2356, 60), "CombineRgn: XOR bằng OR trừ AND"); DeleteObject(a); DeleteObject(b); DeleteObject(u);
+    // biểu tượng PNG, biểu tượng và con trỏ từ mặt nạ
+    static BYTE png[8192]; const int pn = make_png(png); HICON ic = CreateIconFromResourceEx(png, (DWORD)pn, TRUE, 0x30000, 0, 0, 0); FillRect(p.dc, &all, GetStockObject(WHITE_BRUSH)); DrawIconEx(p.dc, 4, 4, ic, 32, 32, 0, NULL, DI_NORMAL); ICONINFO ii = { 0 }; const BOOL info = GetIconInfo(ic, &ii); BITMAP bm = { 0 }; GetObjectA(ii.hbmColor, sizeof(bm), &bm);
+    check(ic && at(&p, 8, 8) == 0xff0000 && near_((int)(at(&p, 28, 8) >> 16), 127, 2) && near_((int)(at(&p, 28, 8) >> 8 & 255), 227, 3) && at(&p, 8, 34) == 0xffffff && info && ii.fIcon && bm.bmWidth == 32, "biểu tượng PNG: màu, độ trong, GetIconInfo"); DeleteObject(ii.hbmColor); DeleteObject(ii.hbmMask); DestroyIcon(ic);
+    static const BYTE and_[8] = { 0x0f, 0, 0x0f, 0, 0x0f, 0, 0x0f, 0 }, xor_[8] = { 0xc0, 0, 0xc0, 0, 0xc0, 0, 0xc0, 0 }; HCURSOR cu = CreateCursor(NULL, 3, 2, 8, 4, and_, xor_); GetIconInfo(cu, &ii); FillRect(p.dc, &all, blue); DrawIconEx(p.dc, 0, 0, cu, 0, 0, 0, NULL, DI_NORMAL); check(!ii.fIcon && ii.xHotspot == 3 && ii.yHotspot == 2 && at(&p, 0, 0) == 0xffffff && at(&p, 3, 0) == 0 && at(&p, 5, 0) == 0x0000ff, "CreateCursor: trắng, đen, trong suốt, điểm bấm"); DeleteObject(ii.hbmColor); DeleteObject(ii.hbmMask); DestroyCursor(cu);
+    // EMF tự ghép: nền xanh, hình chữ nhật đỏ, đa giác 16 bit; phát lại gấp đôi
+    ENHMETAHEADER eh = { .iType = 1, .nSize = 88, .rclBounds = { 0, 0, 99, 99 }, .rclFrame = { 0, 0, 10000, 10000 }, .dSignature = 0x464d4520, .nVersion = 0x10000, .nHandles = 3, .szlDevice = { 1000, 1000 }, .szlMillimeters = { 1000, 1000 } }; CopyMemory(emf, &eh, 88); emf_n = 22;
+    rec(37, 1, 0x80000000u | NULL_PEN); rec(39, 4, 1, BS_SOLID, RGB(0, 0, 255), 0); rec(37, 1, 1); rec(43, 4, 0, 0, 101, 101); rec(39, 4, 2, BS_SOLID, RGB(255, 0, 0), 0); rec(37, 1, 2); rec(33, 0); rec(10, 2, (DWORD)-20, (DWORD)-10); rec(43, 4, 0, 0, 31, 21); rec(34, 1, (DWORD)-1); rec(86, 8, 0, 0, 0, 0, 3, 50 | 60 << 16, 90 | 60 << 16, 50 | 90 << 16); rec(14, 3, 0, 0, 20);
+    ((ENHMETAHEADER *)emf)->nBytes = (DWORD)emf_n * 4; HENHMETAFILE mf = SetEnhMetaFileBits((UINT)emf_n * 4, (BYTE *)emf); RECT to = { 0, 0, 200, 200 }; FillRect(p.dc, &all, GetStockObject(WHITE_BRUSH)); const BOOL played = PlayEnhMetaFile(p.dc, mf, &to);
+    check(mf && played && at(&p, 5, 5) == 0x0000ff && at(&p, 42, 22) == 0xff0000 && at(&p, 98, 58) == 0xff0000 && at(&p, 104, 64) == 0x0000ff && at(&p, 110, 125) == 0xff0000 && at(&p, 170, 170) == 0x0000ff && GetGraphicsMode(p.dc) == GM_COMPATIBLE, "PlayEnhMetaFile: gốc dời, phóng to, trạng thái DC giữ nguyên"); check(DeleteEnhMetaFile(mf) && !PlayEnhMetaFile(p.dc, mf, &to), "DeleteEnhMetaFile"); emf[10] = 0; check(!SetEnhMetaFileBits((UINT)emf_n * 4, (BYTE *)emf), "SetEnhMetaFileBits từ chối dữ liệu hỏng");
+    static const WORD wmf[] = { 1, 9, 0x300, 34, 0, 1, 8, 0, 0, /*cọ*/ 7, 0, 0x2fc, 0, 0xff, 0, 0, /*chọn*/ 4, 0, 0x12d, 0, /*chữ nhật*/ 7, 0, 0x41b, 50, 60, 10, 20, /*hết*/ 3, 0, 0 }; HMETAFILE wm = SetMetaFileBitsEx(sizeof(wmf), (const BYTE *)wmf); FillRect(p.dc, &all, GetStockObject(WHITE_BRUSH)); PlayMetaFile(p.dc, wm); check(at(&p, 40, 30) == 0xff0000 && at(&p, 70, 30) == 0xffffff, "PlayMetaFile kiểu cũ"); DeleteMetaFile(wm);
+    // tốc độ, chỉ in ra
+    Pic big = pic_new(1280, 720, 0x336699), dst = pic_new(1280, 720, 0); LARGE_INTEGER f, t0, t1; QueryPerformanceFrequency(&f); BITMAPINFO bi = { .bmiHeader = { sizeof(BITMAPINFOHEADER), 1280, -720, 1, 32, 0, 0, 0, 0, 0, 0 } }; double ms[4];
+    for (int k = 0; k < 4; k++) { QueryPerformanceCounter(&t0); for (int i = 0; i < 10; i++) if (k == 0) BitBlt(dst.dc, 0, 0, 1280, 720, big.dc, 0, 0, SRCCOPY); else if (k == 1) StretchDIBits(dst.dc, 0, 0, 1280, 720, 0, 0, 1280, 720, big.px, &bi, 0, SRCCOPY); else if (k == 2) StretchDIBits(dst.dc, 0, 0, 1280, 720, 0, 0, 640, 360, big.px, &bi, 0, SRCCOPY); else { BLENDFUNCTION bf = { 0, 0, 128, 1 }; GdiAlphaBlend(dst.dc, 0, 0, 1280, 720, big.dc, 0, 0, 1280, 720, bf); } QueryPerformanceCounter(&t1); ms[k] = (double)(t1.QuadPart - t0.QuadPart) * 100 / (double)f.QuadPart; }
+    say("     1280x720: BitBlt %d us, StretchDIBits %d us, phóng đôi %d us, AlphaBlend %d us\n", (int)(ms[0] * 1000), (int)(ms[1] * 1000), (int)(ms[2] * 1000), (int)(ms[3] * 1000));
+    pic_free(&big); pic_free(&dst); pic_free(&s); pic_free(&p); DeleteObject(red); DeleteObject(blue);
+}
+
 int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show) {
     (void)prev; (void)show;
     script = !lstrcmpiA(cmd, "kichban");
@@ -471,6 +552,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show) {
     test_queue(h);
     test_threads(h);
     test_gdi();
+    test_shapes();
     test_children(h);
     test_windows(h);
     test_misc(h);

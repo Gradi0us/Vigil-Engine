@@ -66,6 +66,7 @@ void screen_init(void);
 void screen_touch(void);                            // chương trình bắt đầu làm khung kế tiếp
 void screen_show(const u32 *px, int w, int h, int pitch);
 void screen_idle(void);                             // chương trình đang ngồi chờ: đồng hồ kịch bản vẫn trôi
+bool screen_auto(void);                             // hộp thoại chặn phải tự trả lời vì không có ai bấm
 double screen_ms(void);                             // CLOCK_MONOTONIC, mili giây
 u64 screen_frames(void);
 bool screen_write(const char *path, const u32 *px, int w, int h, int pitch);
@@ -97,6 +98,7 @@ Surf *surf_from_bitmap(u64 hbitmap);                // không tăng ref
 u64 gdi_window_dc(u32 hwnd, bool whole, const Rgn *clip); // clip: vùng cần vẽ theo toạ độ client, NULL nếu không có
 void gdi_free_dc(u64 hdc);
 u32 gdi_dc_window(u64 hdc);
+bool gdi_dc_painting(u64 hdc);                       // DC của BeginPaint
 bool gdi_dc_reset(u64 hdc);                         // ReleaseDC: true nếu DC đã vẽ gì vào cửa sổ
 u64 gdi_stock(int i);
 u64 gdi_sys_brush(int i);                           // COLOR_*
@@ -106,6 +108,9 @@ void gdi_fill_color(u64 hdc, Rect r, u32 colorref);
 void gdi_text(u64 hdc, int x, int y, const u16 *s, int n, u32 colorref); // nền trong suốt
 int gdi_draw_text(u64 hdc, const u16 *s, int n, Rect *r, u32 flags);
 Pt gdi_text_size(u64 hdc, const u16 *s, int n);
+typedef struct { int height, ascent, ave; } FontInfo;
+FontInfo gdi_font_info(u64 hfont);                  // 0: phông mặc định của hệ thống
+int gdi_measure(u64 hfont, const u16 *s, int n, int *adv); // bề rộng chuỗi, không cần DC; adv: bề rộng từng ký tự, NULL nếu không cần
 u64 gdi_select(u64 hdc, u64 obj);
 void gdi_text_color(u64 hdc, u32 colorref);
 void gdi_blit_bitmap(u64 hdc, u64 hbitmap, Rect to);
@@ -121,6 +126,17 @@ u64 gdi_bitmap_of(Surf *s);                         // nhận luôn lượt gi�
 void gdi_label(u64 hdc, const u16 *s, Rect r, u32 flags, u32 colorref); // color ~0: màu mà WM_CTLCOLOR* đã đặt
 void gdi_paint_clip(u64 hdc, const Rgn *clip);      // DC riêng của cửa sổ (CS_OWNDC) trong lúc BeginPaint; NULL: thôi
 pthread_mutex_t *gui_mutex(void);
+u64 gdi_font_make(const char *face, int height, int weight, bool underline); // phông của engine, không bao giờ bị xoá
+void gdi_rgn_put(u64 hrgn, const Rgn *g);
+void gdi_clip_out(u64 hdc, const Rgn *g);
+void gdi_copy_dc(u64 to, int x, int y, int w, int h, u64 from);
+void gdi_copy_within(u64 hdc, Rect to, Pt from);
+void gdi_focus(u64 hdc, Rect r);                    // khung chấm
+void gdi_disc(u64 hdc, Rect r, u32 colorref);       // hình tròn đặc, viền mịn
+u32 gdi_text_color_of(u64 hdc);
+void gdi_back_color(u64 hdc, u32 colorref);
+void gdi_draw_bitmap(u64 hdc, u64 hbitmap, Rect to); // theo alpha nếu ảnh có
+void gdi_draw_part(u64 hdc, const Surf *s, Rect from, Rect to, u32 level);
 
 // ---- nt_user.c ----
 extern u32 win_gen;                                 // tăng mỗi khi vị trí, thứ tự, hay trạng thái hiện của cửa sổ đổi
@@ -134,6 +150,7 @@ u64 kcall(const char *name, int n, ...);            // gọi một hàm kernel32
 u64 gcall(u64 fn, int n, ...);                      // gọi mã Windows trên luồng này. Không được giữ khoá
 u64 gui_send(u64 hwnd, u32 msg, u64 wp, u64 lp, bool uni); // SendMessage; uni: chuỗi trong lp là UTF-16
 bool gui_post(u64 hwnd, u32 msg, u64 wp, u64 lp);
+bool gui_client_size(u64 hwnd, int *w, int *h);
 bool gui_post_thread(u32 tid, u32 msg, u64 wp, u64 lp);
 const u8 *gui_keys(void);                           // trạng thái phím theo thông điệp đã lấy
 void gui_set_mode(int w, int h);                    // đổi cỡ màn hình ảo và báo WM_DISPLAYCHANGE
@@ -150,6 +167,17 @@ u64 text_give(const u16 *s, u64 out, int cap, bool wide); // chép ra bộ đệ
 
 // ---- nt_gui.c ----
 bool thread_start_host(void (*fn)(void *), void *arg); // nt_thread.c: luồng máy có đủ TEB và ngăn xếp để gọi mã Windows
+const u8 *gui_resource(u64 inst, u32 type, u64 name, bool wide, u32 *size);
+u8 *gui_inflate(const u8 *src, u64 n, u64 limit, u64 *out_n); // DEFLATE trần
+Surf *surf_from_png(const u8 *p, u64 n);            // alpha đã nhân sẵn
+u64 gui_load_icon(u64 inst, u64 name);              // name: số hoặc chuỗi UTF-16. 0 nếu EXE không có
+u64 gui_load_bitmap(u64 inst, u64 name);
+void gui_icon_size(u64 hicon, int *cx, int *cy);
+void gui_icon_draw(u64 hdc, u64 hicon, Rect to);
+const Surf *gui_cursor_pic(u64 hcursor, Pt *hot);   // giữ khoá khi gọi và khi dùng
+Surf *gui_icon_surf(u64 hicon);                     // như trên
+u64 gui_icon_from(Surf *s);                         // nhận luôn lượt giữ của s; ảnh có alpha nhân sẵn
+bool gui_command_off(u64 hwnd, u32 id);             // nt_menu.c: lệnh này đang mờ trong menu của cửa sổ
 bool clip_text(u16 **out);
 void clip_put(const u16 *s, int n);
 #endif

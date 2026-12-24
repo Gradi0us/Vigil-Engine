@@ -297,6 +297,12 @@ void screen_idle(void) {
     if (now - idle_from > 1000. / 60) script_skew += (now - idle_from) * .06, idle_from = now;
 }
 
+bool screen_auto(void) { // hộp thoại chặn tự trả lời: khi không có ai bấm được (headless, không kịch bản), hoặc theo VIGIL_MSGBOX=auto|show
+    const char *e = getenv("VIGIL_MSGBOX");
+    screen_init();
+    return e && *e ? strcmp(e, "show") != 0 : screen_backend == &screen_headless && !script_n;
+}
+
 static bool head_open(int w, int h) { (void)w; (void)h; return true; }
 static void head_present(const u32 *px, int w, int h, int pitch, u64 frame) {
     for (int i = 0; i < shots; i++) {

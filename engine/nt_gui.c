@@ -1,8 +1,9 @@
-// Phần còn lại của user32 (màn hình, tài nguyên, bộ nhớ tạm, chữ), các DLL nhỏ quanh nó, winmm, xinput, và bảng api_gui.
+// Phần còn lại của user32 (màn hình, tài nguyên, bộ nhớ tạm, chữ), các DLL nhỏ quanh nó, giờ của winmm (tiếng ở nt_snd.c), xinput, và bảng api_gui.
 #define GUI_INTERNAL
 #include "screen.h"
 #include <ctype.h>
 #include <errno.h>
+#include <math.h>
 #include <time.h>
 
 // ==== tên -> số từ 0xC000, dùng cho thông điệp và định dạng bộ nhớ tạm ====
@@ -132,168 +133,8 @@ API(user32_SystemParametersInfoA) { return sys_params(c, false); }
 API(user32_SystemParametersInfoW) { return sys_params(c, true); }
 
 // ==== tài nguyên trong EXE: hình, chuỗi, phím tắt ====
-static bool res_entry(const u8 *root, u32 dir, u64 key, bool any, u32 *next) { // key < 65536 là số, không thì là chuỗi UTF-16
-    const u16 *h = (const u16 *)(const void *)(root + dir), *k = (const u16 *)key;
-    const u32 *e = (const u32 *)(const void *)(root + dir + 16);
-    for (int i = 0; i < h[6] + h[7]; i++, e += 2) {
-        bool ok = any;
-        if (!ok && e[0] >> 31 && key >= 0x10000) {
-            const u16 *s = (const u16 *)(const void *)(root + (e[0] & 0x7fffffff));
-            ok = wlen(k) == s[0];
-            for (int j = 0; ok && j < s[0]; j++) ok = wlow(s[1 + j]) == wlow(k[j]);
-        } else if (!ok) ok = key < 0x10000 && e[0] == (u32)key;
-        if (ok) { *next = e[1]; return true; }
-    }
-    return false;
-}
-static const u8 *resource(u64 inst, u32 type, u64 name, u32 *size) {
-    Module *m = inst ? module_at(inst & ~3ull) : main_module;
-    u32 bytes = 0, at = 0;
-    const u8 *root = m && !m->builtin ? pe_dir(m, 2, &bytes) : NULL;
-    if (!root || !res_entry(root, 0, type, false, &at) || !res_entry(root, at & 0x7fffffff, name, false, &at) || (at >> 31 && !res_entry(root, at & 0x7fffffff, 0, true, &at))) return NULL;
-    const u32 *d = (const u32 *)(const void *)(root + at);
-    *size = d[1];
-    return (const u8 *)(m->base + d[0]);
-}
-static u64 res_name(u64 p, bool wide, u16 **tmp) { // "#123" là số
-    *tmp = p < 0x10000 ? NULL : text_arg(p, wide);
-    if (!*tmp) return p;
-    if ((*tmp)[0] != '#') return (u64)*tmp;
-    u64 v = 0;
-    for (u16 *s = *tmp + 1; *s >= '0' && *s <= '9'; s++) v = v * 10 + *s - '0';
-    return v;
-}
-typedef struct { Surf *s; Pt hot; bool cursor; } Icon;
-static Icon icons[4096]; static u32 icon_n;
-enum { ICON_BASE = 0x40000 };
-static u64 icon_add(Surf *s, Pt hot, bool cur) {
-    if (!s) return 0;
-    gui_lock();
-    u32 k = 0;
-    while (k < icon_n && icons[k].s) k++;
-    if (k < 4096) { icons[k] = (Icon){ s, hot, cur }; icon_n = MAX(icon_n, k + 1); } else surf_unref(s);
-    gui_unlock();
-    return k < 4096 ? ICON_BASE + k * 4 : 0;
-}
-static Icon *icon_get(u64 h) { u32 k = ((u32)h - ICON_BASE) / 4; return h >= ICON_BASE && k < icon_n && icons[k].s ? &icons[k] : NULL; }
-static u16 rd16(const u8 *p) { u16 v; memcpy(&v, p, 2); return v; }
-static u32 rd32(const u8 *p) { u32 v; memcpy(&v, p, 4); return v; }
-static u64 icon_bits(const u8 *p, u32 n, bool cur) { // biểu tượng nén PNG (cỡ 256) chưa đọc
-    Pt hot = { 0, 0 };
-    if (cur && n > 4) hot = (Pt){ rd16(p), rd16(p + 2) }, p += 4, n -= 4;
-    return n > 40 && rd32(p) == 40 ? icon_add(surf_from_dib(p, n, true), hot, cur) : 0;
-}
-static u32 icon_pick(const u8 *g, u32 n, int want, bool cur) { // mục gần cỡ mong muốn nhất trong nhóm
-    u32 best = 0; int score = 1 << 30;
-    for (u32 i = 0; g && i < rd16(g + 4) && 6 + (i + 1) * 14 <= n; i++) {
-        const u8 *e = g + 6 + i * 14;
-        int w = cur ? rd16(e) : e[0] ? e[0] : 256, s = abs(w - want) * 64 - rd16(e + 6);
-        if (w < 256 && s < score) score = s, best = rd16(e + 12);
-    }
-    return best;
-}
-static u64 icon_group(u64 inst, u64 name, int want, bool cur) {
-    u32 n = 0;
-    const u8 *g = resource(inst, cur ? 12 : 14, name, &n);
-    u32 id = icon_pick(g, n, want, cur);
-    const u8 *p = id ? resource(inst, cur ? 1 : 3, id, &n) : NULL;
-    return p ? icon_bits(p, n, cur) : 0;
-}
-static u64 std_image(u64 id, bool cur) { return (cur ? STD_CURSOR : STD_ICON) + id; }
-static u64 load_icon(Cpu *c, bool wide, bool cur) {
-    u16 *t; u64 inst = arg(c, 0), n = res_name(arg(c, 1), wide, &t), h = inst ? icon_group(inst, n, 32, cur) : 0;
-    free(t);
-    return h ? h : std_image(!inst && n < 0x10000 ? n : 32512, cur); // thiếu hình thì dùng hình trơ, để chương trình đi tiếp
-}
-API(user32_LoadIconA) { return load_icon(c, false, false); }
-API(user32_LoadIconW) { return load_icon(c, true, false); }
-API(user32_LoadCursorA) { return load_icon(c, false, true); }
-API(user32_LoadCursorW) { return load_icon(c, true, true); }
-static u8 *read_file(u64 name, bool wide, size_t *n) {
-    char path[4096]; u16 *w = text_arg(name, wide); char *a = w2adup(w);
-    FILE *f = a && path_host(a, path, sizeof(path)) ? fopen(path, "rb") : NULL;
-    u8 *b = NULL; long len = 0;
-    free(w); free(a);
-    *n = 0;
-    if (!f) return NULL;
-    if (!fseek(f, 0, SEEK_END)) len = ftell(f);
-    rewind(f);
-    if (len > 0 && len < 1 << 28 && (b = malloc((size_t)len))) *n = fread(b, 1, (size_t)len, f);
-    fclose(f);
-    return b;
-}
-static u64 load_image(Cpu *c, bool wide) { // (inst, tên, loại, cx, cy, cờ)
-    const u64 inst = arg(c, 0), name = arg(c, 1); const u32 type = U32(2), fl = U32(5); const int cx = I32(3);
-    u64 r = 0; size_t n; u16 *t; u32 len;
-    if (fl & 0x10 && name >= 0x10000) { // LR_LOADFROMFILE
-        u8 *b = read_file(name, wide, &n);
-        if (b && !type && n > 54 && b[0] == 'B' && b[1] == 'M') r = gdi_bitmap_from_dib(memmove(b, b + 14, n - 14), n - 14); // dời về đầu cho đúng căn lề
-        else if (b && type && n > 22 && rd32(b + 18) < n && rd32(b + 14) <= n - rd32(b + 18)) len = rd32(b + 14), r = icon_bits(memmove(b, b + rd32(b + 18), len), len, false);
-        free(b);
-        if (!r) set_err(c, 2);
-        return r;
-    }
-    const u64 id = res_name(name, wide, &t);
-    if (!type) { const u8 *p = resource(inst, 2, id, &len); if (p) r = gdi_bitmap_from_dib(p, len); }
-    else if (!inst || (fl & 0x8000 && id >= 32512 && id < 32768)) r = id < 0x10000 ? std_image(id, type == 2) : 0;
-    else r = icon_group(inst, id, cx ? cx : 32, type == 2);
-    free(t);
-    if (!r) set_err(c, 1814);
-    return r;
-}
-API(user32_LoadImageA) { return load_image(c, false); }
-API(user32_LoadImageW) { return load_image(c, true); }
-static u64 load_bitmap(Cpu *c, bool wide) { u16 *t; u32 n; u64 id = res_name(arg(c, 1), wide, &t); const u8 *p = arg(c, 0) ? resource(arg(c, 0), 2, id, &n) : NULL; free(t); return p ? gdi_bitmap_from_dib(p, n) : 0; }
-API(user32_LoadBitmapA) { return load_bitmap(c, false); }
-API(user32_LoadBitmapW) { return load_bitmap(c, true); }
-API(user32_CreateIconIndirect) { // ICONINFO: loại, điểm bấm, mặt nạ, màu
-    const u8 *p = P(u8, 0);
-    const bool cur = !rd32(p); const Pt hot = { (i32)rd32(p + 4), (i32)rd32(p + 8) };
-    u64 hb[2];
-    memcpy(hb, p + 16, 16);
-    gui_lock();
-    Surf *mask = surf_from_bitmap(hb[0]), *col = surf_from_bitmap(hb[1]), *base = col ? col : mask;
-    Surf *o = base ? surf_new(base->w, col ? base->h : MAX(base->h / 2, 1)) : NULL, *m = mask && o ? surf_new(o->w, mask->h) : NULL;
-    if (o) {
-        const Surf *half = base; Surf low = *base;
-        if (!col) low.h = o->h, low.top = base->top + (ptrdiff_t)o->h * base->pitch, half = &low; // chỉ có mặt nạ: nửa dưới là hình
-        surf_stretch(o, (Rect){ 0, 0, o->w, o->h }, half, false);
-        if (m) surf_stretch(m, (Rect){ 0, 0, m->w, m->h }, mask, false);
-        u32 *q = (u32 *)(void *)o->top, any = 0; const u32 *k = m ? (const u32 *)(const void *)m->top : NULL;
-        const size_t n = (size_t)o->w * (size_t)o->h;
-        for (size_t i = 0; i < n; i++) any |= q[i] >> 24;
-        for (size_t i = 0; i < n && !any; i++) q[i] = k && k[i] & 0xffffff ? 0 : q[i] | 0xff000000;
-    }
-    surf_unref(m);
-    gui_unlock();
-    return icon_add(o, hot, cur);
-}
-static u64 blank_icon(int w, int h, Pt hot, bool cur) { return icon_add(surf_new(MAX(w, 1), MAX(h, 1)), hot, cur); } // con trỏ đen trắng kiểu cũ: trong suốt
-API(user32_CreateIcon) { return blank_icon(I32(1), I32(2), (Pt){ 0, 0 }, false); }
-API(user32_CreateCursor) { return blank_icon(I32(3), I32(4), (Pt){ I32(1), I32(2) }, true); }
-API(user32_CreateIconFromResourceEx) { return icon_bits(P(u8, 0), U32(1), !U32(2)); }
-API(user32_LookupIconIdFromDirectoryEx) { return icon_pick(P(u8, 0), ~0u, I32(2) ? I32(2) : 32, !U32(1)); }
-API(user32_LookupIconIdFromDirectory) { return icon_pick(P(u8, 0), ~0u, 32, !U32(1)); }
-API(user32_CopyIcon) { Icon *i = icon_get(arg(c, 0)); return i ? icon_add(surf_ref(i->s), i->hot, i->cursor) : arg(c, 0); }
-API(user32_CopyImage) {
-    if (U32(1)) return user32_CopyIcon(c);
-    Surf *s = surf_from_bitmap(arg(c, 0)), *o = s ? surf_new(I32(2) ? I32(2) : s->w, I32(3) ? I32(3) : s->h) : NULL;
-    if (o) surf_stretch(o, (Rect){ 0, 0, o->w, o->h }, s, false);
-    return o ? gdi_bitmap_of(o) : 0;
-}
-API(user32_DestroyIcon) { gui_lock(); Icon *i = icon_get(arg(c, 0)); if (i) { surf_unref(i->s); i->s = NULL; } gui_unlock(); return 1; }
-API(user32_GetIconInfo) {
-    const Icon *i = icon_get(arg(c, 0)); u8 *o = P(u8, 1);
-    const int w = i ? i->s->w : 32, h = i ? i->s->h : 32; const u32 head[3] = { !(i && i->cursor), i ? (u32)i->hot.x : 0, i ? (u32)i->hot.y : 0 };
-    Surf *m = surf_new(w, h), *k = surf_new(w, h);
-    if (i && k) surf_stretch(k, (Rect){ 0, 0, w, h }, i->s, false);
-    const u64 hb[2] = { gdi_bitmap_of(m), gdi_bitmap_of(k) };
-    memset(o, 0, 32); memcpy(o, head, 12); memcpy(o + 16, hb, 16);
-    return 1;
-}
-static u64 draw_icon(Cpu *c, int w, int h) { const Icon *i = icon_get(arg(c, 3)); const int x = I32(1), y = I32(2); if (i) gdi_draw_surf(arg(c, 0), i->s, (Rect){ x, y, x + (w ? w : i->s->w), y + (h ? h : i->s->h) }, true); return 1; }
-API(user32_DrawIconEx) { return draw_icon(c, I32(4), I32(5)); }
-API(user32_DrawIcon) { return draw_icon(c, 32, 32); }
+#define GUI_IMG
+#include "nt_img.c"
 
 static u64 load_string(Cpu *c, bool wide) { // 16 chuỗi một khối, mỗi chuỗi có độ dài đứng trước
     const u32 id = U32(1); const int cap = I32(3); u32 n;
@@ -325,7 +166,7 @@ API(user32_TranslateAcceleratorW) {
         const u8 *e = accels[k].e + i * accels[k].step, f = e[0]; // cờ: 1 phím ảo, 4 Shift, 8 Ctrl, 16 Alt
         if (rd16(e + 2) != key || (f & 1) != (msg != 0x102)) continue;
         if (f & 1 && (!(f & 4) != !(s[0x10] & 0x80) || !(f & 8) != !(s[0x11] & 0x80) || !(f & 16) != !(s[0x12] & 0x80))) continue;
-        gui_send(h, 0x111, rd16(e + 4) | 1u << 16, 0, true);
+        if (!gui_command_off(h, rd16(e + 4))) gui_send(h, 0x111, rd16(e + 4) | 1u << 16, 0, true);
         return 1;
     }
     return 0;
@@ -454,19 +295,6 @@ API(user32_wsprintfA) { u64 *a = arg_list(c, 2); return print_to(arg(c, 0), arg(
 API(user32_wvsprintfW) { return print_to(arg(c, 0), arg(c, 1), P(u64, 2), true); }
 API(user32_wvsprintfA) { return print_to(arg(c, 0), arg(c, 1), P(u64, 2), false); }
 
-static u64 message_box(u64 text, u64 title, u32 type, bool wide) { // chưa có hộp thoại thật: in ra và chọn câu trả lời giúp chương trình đi tiếp
-    u16 *w = text_arg(text, wide), *t = text_arg(title, wide); char *a = w2adup(w), *b = w2adup(t);
-    fprintf(stderr, "vigil: hộp thoại [%s] %s\n", b ? b : "", a ? a : "");
-    free(w); free(t); free(a); free(b);
-    static const u8 answer[8] = { 1, 1, 5, 6, 6, 2, 11, 1 }; // OK, OK, Bỏ qua, Có, Có, Hủy, Tiếp tục
-    return answer[type & 7];
-}
-API(user32_MessageBoxA) { return message_box(arg(c, 1), arg(c, 2), U32(3), false); }
-API(user32_MessageBoxW) { return message_box(arg(c, 1), arg(c, 2), U32(3), true); }
-static u64 box_indirect(const u8 *p, bool wide) { u64 v[2]; memcpy(v, p + 24, 16); return message_box(v[0], v[1], rd32(p + 40), wide); } // MSGBOXPARAMS
-API(user32_MessageBoxIndirectA) { return box_indirect(P(u8, 0), false); }
-API(user32_MessageBoxIndirectW) { return box_indirect(P(u8, 0), true); }
-
 // ==== hình chữ nhật ====
 static u64 rect_out(Rect *o, Rect r) { bool e = rect_empty(r); *o = e ? (Rect){ 0 } : r; return !e; }
 API(user32_SetRect) { *P(Rect, 0) = (Rect){ I32(1), I32(2), I32(3), I32(4) }; return 1; }
@@ -523,9 +351,6 @@ static u64 object_info(Cpu *c, bool wide) { // tên của desktop hay window sta
 }
 API(user32_GetUserObjectInformationA) { return object_info(c, false); }
 API(user32_GetUserObjectInformationW) { return object_info(c, true); }
-static Pt caret;
-API(user32_SetCaretPos) { caret = (Pt){ I32(0), I32(1) }; return 1; }
-API(user32_GetCaretPos) { *P(Pt, 0) = caret; return 1; }
 
 // ==== các DLL nhỏ ====
 API(shcore_GetProcessDpiAwareness) { if (P(u32, 1)) *P(u32, 1) = 2; return 0; }
@@ -614,151 +439,9 @@ API(winmm_timeKillEvent) {
     return hit ? 0 : 97;
 }
 
-// ==== winmm: sóng âm ====
-typedef struct WaveHdr { u64 data; u32 bytes, recorded; u64 user; u32 flags, loops; struct WaveHdr *next; u64 reserved; } WaveHdr; // WAVEHDR
-_Static_assert(sizeof(WaveHdr) == 48, "WAVEHDR");
-enum { WHDR_DONE = 1, WHDR_PREPARED = 2, WHDR_INQUEUE = 16 };
-typedef struct {
-    bool used, paused, closing, reset, resume; u32 hz, channels, bits, align, rate, flags, volume; u64 callback, inst;
-    WaveHdr *head, *tail; double left, until; u64 played; // left: mili giây còn lại của khối đang phát, until: lúc nó xong
-    pthread_cond_t cv;
-} Wave;
-static Wave waves[16];
-enum { WAVE_BASE = 0x80001 };
-static Wave *wave_get(u64 h) { u32 i = (u32)h - WAVE_BASE; return i < 16 && waves[i].used && !waves[i].closing ? &waves[i] : NULL; }
-static void wave_tell(Wave *w, u32 msg, u64 hdr) { // không giữ mm_lock
-    const u64 h = WAVE_BASE + (u64)(w - waves);
-    switch (w->flags & 0x70000) {
-    case 0x10000: gui_post(w->callback, msg, h, hdr); break;                                  // CALLBACK_WINDOW
-    case 0x20000: gui_post_thread((u32)w->callback, msg, h, hdr); break;                      // CALLBACK_THREAD
-    case 0x30000: gcall(w->callback, 5, h, (u64)msg, w->inst, hdr, (u64)0); break;            // CALLBACK_FUNCTION
-    case 0x50000: kcall("SetEvent", 1, w->callback); break;                                   // CALLBACK_EVENT
-    default: break;
-    }
-}
-static double block_ms(const Wave *w, const WaveHdr *p) { return w->rate ? p->bytes * 1000. / w->rate : 0; }
-static void wave_loop(void *arg) { // trả khối đúng lúc âm thanh thật sẽ phát xong nó
-    Wave *w = arg;
-    double at = 0;
-    pthread_mutex_lock(&mm_lock);
-    while (!w->closing || w->head) {
-        if (!w->head || (w->paused && !w->reset && !w->closing)) { at = 0; mm_wait(&w->cv, 1e18); continue; }
-        WaveHdr *p = w->head;
-        if (!at) { at = screen_ms(); if (!w->resume) w->left = block_ms(w, p); w->resume = false; }
-        const double end = w->until = at + w->left;
-        if (!w->reset && !w->closing && screen_ms() < end) { mm_wait(&w->cv, end); if (w->paused) w->left = MAX(end - screen_ms(), 0), w->resume = true; continue; }
-        w->head = p->next;
-        if (!w->head) w->tail = NULL;
-        w->played += p->bytes;
-        at = w->head && !w->reset ? end : 0; // khối sau nối liền khối trước, sai số không dồn
-        if (w->head && at) w->left = block_ms(w, w->head);
-        if (!w->head) w->reset = false;
-        p->flags = (p->flags & ~(u32)WHDR_INQUEUE) | WHDR_DONE;
-        pthread_mutex_unlock(&mm_lock);
-        wave_tell(w, 0x3bd, (u64)p); // WOM_DONE
-        pthread_mutex_lock(&mm_lock);
-        pthread_cond_broadcast(&mm_idle);
-    }
-    w->used = w->closing = false;
-    pthread_cond_broadcast(&mm_idle);
-    pthread_mutex_unlock(&mm_lock);
-}
-API(winmm_waveOutOpen) { // (*handle, thiết bị, WAVEFORMATEX, callback, dữ liệu, cờ)
-    const u8 *f = P(u8, 2); const u32 flags = U32(5); u64 *out = P(u64, 0); const u64 cb = arg(c, 3), inst = arg(c, 4);
-    if (!f) return 11;
-    const u32 tag = rd16(f);
-    if (tag != 1 && tag != 3 && tag != 0xfffe) return 32; // chỉ PCM, float
-    if (flags & 1) return 0; // WAVE_FORMAT_QUERY
-    mm_init();
-    pthread_mutex_lock(&mm_lock);
-    Wave *w = NULL;
-    for (int i = 0; i < 16 && !w; i++) if (!waves[i].used) w = &waves[i];
-    if (w) {
-        *w = (Wave){ .used = true, .channels = rd16(f + 2), .hz = rd32(f + 4), .rate = rd32(f + 8), .align = rd16(f + 12), .bits = rd16(f + 14), .flags = flags, .volume = ~0u, .callback = cb, .inst = inst };
-        pthread_condattr_t a;
-        pthread_condattr_init(&a);
-        pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
-        pthread_cond_init(&w->cv, &a);
-    }
-    pthread_mutex_unlock(&mm_lock);
-    if (!w || !out) return 4;
-    *out = WAVE_BASE + (u64)(w - waves);
-    if (!thread_start_host(wave_loop, w)) { w->used = false; return 7; }
-    wave_tell(w, 0x3bb, 0); // WOM_OPEN
-    return 0;
-}
-API(winmm_waveOutPrepareHeader) { WaveHdr *p = P(WaveHdr, 1); if (!wave_get(arg(c, 0))) return 5; p->flags = (p->flags & ~(u32)WHDR_DONE) | WHDR_PREPARED; return 0; }
-API(winmm_waveOutUnprepareHeader) { WaveHdr *p = P(WaveHdr, 1); if (!wave_get(arg(c, 0))) return 5; if (p->flags & WHDR_INQUEUE) return 33; p->flags &= ~(u32)WHDR_PREPARED; return 0; }
-API(winmm_waveOutWrite) {
-    WaveHdr *p = P(WaveHdr, 1);
-    pthread_mutex_lock(&mm_lock);
-    Wave *w = wave_get(arg(c, 0));
-    u32 r = !w ? 5 : !(p->flags & WHDR_PREPARED) ? 34 : p->flags & WHDR_INQUEUE ? 33 : 0;
-    if (!r) {
-        p->flags = (p->flags & ~(u32)WHDR_DONE) | WHDR_INQUEUE;
-        p->next = NULL;
-        if (w->tail) w->tail->next = p; else w->head = p;
-        w->tail = p;
-        if (audio_sink) audio_sink((const void *)p->data, p->bytes, w->hz, w->channels, w->bits);
-        pthread_cond_signal(&w->cv);
-    }
-    pthread_mutex_unlock(&mm_lock);
-    return r;
-}
-static u64 wave_state(Cpu *c, int what) { // 0 dừng, 1 tiếp, 2 bỏ hết khối, 3 đóng
-    pthread_mutex_lock(&mm_lock);
-    Wave *w = wave_get(arg(c, 0));
-    u32 r = !w ? 5 : what == 3 && w->head ? 33 : 0;
-    if (!r) {
-        if (what < 2) w->paused = !what;
-        else if (what == 2) { w->paused = false; if (w->head) w->reset = true; w->played = 0; }
-        else w->closing = true;
-        pthread_cond_signal(&w->cv);
-        const double end = screen_ms() + 500;
-        while (what == 2 && w->head && screen_ms() < end) mm_wait(&mm_idle, end); // waveOutReset chỉ về khi mọi khối đã được trả
-    }
-    pthread_mutex_unlock(&mm_lock);
-    if (!r && what == 3) wave_tell(w, 0x3bc, 0); // WOM_CLOSE
-    return r;
-}
-API(winmm_waveOutPause) { return wave_state(c, 0); }
-API(winmm_waveOutRestart) { return wave_state(c, 1); }
-API(winmm_waveOutReset) { return wave_state(c, 2); }
-API(winmm_waveOutClose) { return wave_state(c, 3); }
-API(winmm_waveOutGetPosition) { // MMTIME: loại, rồi hợp
-    u32 *o = P(u32, 1);
-    pthread_mutex_lock(&mm_lock);
-    const Wave *w = wave_get(arg(c, 0));
-    u64 b = w ? w->played : 0;
-    if (w && w->head && !w->paused) { const double done = block_ms(w, w->head) - (w->until - screen_ms()); b += (u64)(MAX(done, 0) * w->rate / 1000); }
-    pthread_mutex_unlock(&mm_lock);
-    if (!w || !o) return 5;
-    if (o[0] == 1) o[1] = w->rate ? (u32)(b * 1000 / w->rate) : 0;
-    else if (o[0] == 2) o[1] = w->align ? (u32)(b / w->align) : 0;
-    else o[0] = 4, o[1] = (u32)b;
-    return 0;
-}
-API(winmm_waveOutGetVolume) { const Wave *w = wave_get(arg(c, 0)); *P(u32, 1) = w ? w->volume : ~0u; return 0; }
-API(winmm_waveOutSetVolume) { Wave *w = wave_get(arg(c, 0)); if (w) w->volume = U32(1); return 0; }
-API(winmm_waveOutGetID) { *P(u32, 1) = 0; return 0; }
-static u64 wave_caps(Cpu *c, bool wide) { // WAVEOUTCAPS
-    u8 b[84] = { 0 }; const u32 formats = 0xfffff, support = 0x2c; const size_t name = 8, tail = name + (wide ? 64 : 32); const u16 ch = 2;
-    b[0] = 1; b[2] = 1; b[5] = 10;
-    put_ascii(b + name, "Vigil Audio", wide);
-    memcpy(b + tail, &formats, 4); memcpy(b + tail + 4, &ch, 2); memcpy(b + tail + 8, &support, 4);
-    if (P(u8, 1)) memcpy(P(u8, 1), b, MIN(U32(2), (u32)tail + 12));
-    return 0;
-}
-API(winmm_waveOutGetDevCapsA) { return wave_caps(c, false); }
-API(winmm_waveOutGetDevCapsW) { return wave_caps(c, true); }
-static u64 error_text(Cpu *c, bool wide) { u16 *w = a2wdup("MMSYSTEM error"); text_give(w, arg(c, 1), I32(2), wide); free(w); return 0; }
-API(winmm_waveOutGetErrorTextA) { return error_text(c, false); }
-API(winmm_waveOutGetErrorTextW) { return error_text(c, true); }
-
 // ==== hàm trả một hằng số ====
 static u64 r0(__attribute__((unused)) Cpu *c) { return 0; }
 static u64 r1(__attribute__((unused)) Cpu *c) { return 1; }
-static u64 rneg(__attribute__((unused)) Cpu *c) { return ~0ull; }
 static u64 r16(__attribute__((unused)) Cpu *c) { return 16; }
 static u64 r96(__attribute__((unused)) Cpu *c) { return 96; }
 static u64 r500(__attribute__((unused)) Cpu *c) { return 500; }
@@ -777,85 +460,112 @@ static u64 runsup(Cpu *c) { set_err(c, 120); return 0; }                        
 // ==== bảng ====
 // X: hàm có thân riêng. Y: tên khác của một hàm đã có. Z: tên trả một hằng số, tức là chưa làm gì.
 #define REAL(X) \
-    X(user32, SetTimer) X(user32, KillTimer) X(user32, GetMessageW) X(user32, PeekMessageW) X(user32, WaitMessage) X(user32, MsgWaitForMultipleObjects) X(user32, MsgWaitForMultipleObjectsEx) \
-    X(user32, GetQueueStatus) X(user32, GetInputState) X(user32, DispatchMessageW) X(user32, DispatchMessageA) X(user32, SendMessageW) X(user32, SendMessageA) X(user32, PostMessageW) \
-    X(user32, PostThreadMessageW) X(user32, PostQuitMessage) X(user32, SendMessageTimeoutW) X(user32, SendMessageTimeoutA) X(user32, SendNotifyMessageW) X(user32, SendNotifyMessageA) \
-    X(user32, SendMessageCallbackW) X(user32, SendMessageCallbackA) X(user32, InSendMessage) X(user32, InSendMessageEx) X(user32, ReplyMessage) X(user32, GetMessageTime) \
-    X(user32, GetMessagePos) X(user32, GetMessageExtraInfo) X(user32, SetMessageExtraInfo) X(user32, CallWindowProcW) X(user32, CallWindowProcA) X(user32, vg_button) X(user32, vg_static) \
-    X(user32, vg_edit) X(user32, vg_plain) X(user32, RegisterClassA) X(user32, RegisterClassW) X(user32, RegisterClassExA) X(user32, RegisterClassExW) X(user32, UnregisterClassA) \
-    X(user32, UnregisterClassW) X(user32, GetClassInfoA) X(user32, GetClassInfoW) X(user32, GetClassInfoExA) X(user32, GetClassInfoExW) X(user32, GetClassLongPtrW) \
-    X(user32, SetClassLongPtrW) X(user32, GetClassLongW) X(user32, SetClassLongW) X(user32, GetClassNameA) X(user32, GetClassNameW) X(user32, CreateWindowExA) X(user32, CreateWindowExW) \
-    X(user32, DestroyWindow) X(user32, ShowWindow) X(user32, CloseWindow) X(user32, OpenIcon) X(user32, UpdateWindow) X(user32, SetWindowPos) X(user32, MoveWindow) X(user32, DeferWindowPos) \
-    X(user32, BringWindowToTop) X(user32, SetForegroundWindow) X(user32, SetActiveWindow) X(user32, GetForegroundWindow) X(user32, GetActiveWindow) X(user32, GetFocus) X(user32, SetFocus) \
-    X(user32, GetDesktopWindow) X(user32, IsWindow) X(user32, IsChild) X(user32, GetAncestor) X(user32, GetWindow) X(user32, GetWindowThreadProcessId) X(user32, SetParent) \
-    X(user32, EnableWindow) X(user32, GetWindowLongPtrW) X(user32, SetWindowLongPtrW) X(user32, SetWindowLongPtrA) X(user32, GetWindowLongW) X(user32, SetWindowLongW) \
-    X(user32, SetWindowLongA) X(user32, SetWindowTextA) X(user32, SetWindowTextW) X(user32, GetWindowTextA) X(user32, GetWindowTextW) X(user32, InternalGetWindowText) \
-    X(user32, GetWindowTextLengthW) X(user32, GetClientRect) X(user32, GetWindowRect) X(user32, AdjustWindowRect) X(user32, AdjustWindowRectEx) X(user32, ClientToScreen) \
-    X(user32, ScreenToClient) X(user32, MapWindowPoints) X(user32, WindowFromPoint) X(user32, ChildWindowFromPoint) X(user32, RealChildWindowFromPoint) X(user32, ChildWindowFromPointEx) \
-    X(user32, GetWindowPlacement) X(user32, SetWindowPlacement) X(user32, FindWindowA) X(user32, FindWindowW) X(user32, FindWindowExA) X(user32, FindWindowExW) X(user32, EnumWindows) \
-    X(user32, EnumThreadWindows) X(user32, EnumChildWindows) X(user32, GetPropA) X(user32, GetPropW) X(user32, SetPropA) X(user32, SetPropW) X(user32, RemovePropA) X(user32, RemovePropW) \
-    X(user32, SetLayeredWindowAttributes) X(user32, GetLayeredWindowAttributes) X(user32, UpdateLayeredWindow) X(user32, SetWindowRgn) X(user32, GetDC) X(user32, GetWindowDC) \
-    X(user32, GetDCEx) X(user32, ReleaseDC) X(user32, WindowFromDC) X(user32, BeginPaint) X(user32, EndPaint) X(user32, InvalidateRect) X(user32, ValidateRect) X(user32, InvalidateRgn) \
-    X(user32, ValidateRgn) X(user32, RedrawWindow) X(user32, GetUpdateRect) X(user32, GetUpdateRgn) X(user32, ScrollWindowEx) X(user32, ScrollWindow) X(user32, PrintWindow) \
-    X(user32, DefWindowProcW) X(user32, DefWindowProcA) X(user32, vg_subclass) X(user32, GetKeyState) X(user32, GetAsyncKeyState) X(user32, GetKeyboardState) X(user32, SetKeyboardState) \
-    X(user32, TranslateMessage) X(user32, MapVirtualKeyW) X(user32, VkKeyScanW) X(user32, VkKeyScanA) X(user32, ToUnicode) X(user32, ToAscii) X(user32, GetKeyNameTextA) \
-    X(user32, GetKeyNameTextW) X(user32, GetCursorPos) X(user32, SetCursorPos) X(user32, ClipCursor) X(user32, GetClipCursor) X(user32, ShowCursor) X(user32, SetCursor) X(user32, GetCursor) \
-    X(user32, GetCursorInfo) X(user32, SetCapture) X(user32, ReleaseCapture) X(user32, GetCapture) X(user32, TrackMouseEvent) X(user32, SendInput) X(user32, keybd_event) \
-    X(user32, mouse_event) X(user32, RegisterRawInputDevices) X(user32, GetRegisteredRawInputDevices) X(user32, GetRawInputData) X(user32, GetDlgItem) X(user32, SetDlgItemTextA) \
-    X(user32, SetDlgItemTextW) X(user32, GetDlgItemTextA) X(user32, GetDlgItemTextW) X(user32, SetDlgItemInt) X(user32, GetDlgItemInt) X(user32, SendDlgItemMessageA) \
-    X(user32, SendDlgItemMessageW) X(user32, CheckDlgButton) X(user32, IsDlgButtonChecked) X(user32, SetScrollInfo) X(user32, GetScrollInfo) X(user32, SetScrollPos) X(user32, GetScrollPos) \
-    X(user32, SetScrollRange) X(user32, GetScrollRange) X(user32, SetMenu) X(user32, GetWindowInfo) X(user32, GetGUIThreadInfo) X(user32, IsWindowVisible) X(user32, IsWindowEnabled) \
-    X(user32, IsWindowUnicode) X(user32, IsIconic) X(user32, IsZoomed) X(user32, GetParent) X(user32, GetDlgCtrlID) X(user32, GetMenu) X(user32, GetLastActivePopup) X(user32, GetTopWindow) \
-    X(user32, InvertRect) X(user32, FillRect) X(user32, FrameRect) X(user32, DrawFocusRect) X(user32, DrawTextW) X(user32, DrawTextA) X(user32, DrawTextExW) X(user32, DrawTextExA) \
-    X(user32, TabbedTextOutW) X(user32, TabbedTextOutA) X(user32, GetTabbedTextExtentW) X(user32, GetTabbedTextExtentA) X(user32, RegisterWindowMessageW) X(user32, RegisterWindowMessageA) \
-    X(user32, GetClipboardFormatNameW) X(user32, GetClipboardFormatNameA) X(user32, EnumDisplaySettingsA) X(user32, EnumDisplaySettingsW) X(user32, ChangeDisplaySettingsA) \
-    X(user32, ChangeDisplaySettingsW) X(user32, ChangeDisplaySettingsExA) X(user32, ChangeDisplaySettingsExW) X(user32, EnumDisplayDevicesA) X(user32, EnumDisplayDevicesW) \
-    X(user32, MonitorFromWindow) X(user32, MonitorFromPoint) X(user32, GetMonitorInfoA) X(user32, GetMonitorInfoW) X(user32, EnumDisplayMonitors) X(user32, GetSystemMetrics) \
-    X(user32, GetSysColor) X(user32, GetSysColorBrush) X(user32, SystemParametersInfoA) X(user32, SystemParametersInfoW) X(user32, LoadIconA) X(user32, LoadIconW) X(user32, LoadCursorA) \
-    X(user32, LoadCursorW) X(user32, LoadImageA) X(user32, LoadImageW) X(user32, LoadBitmapA) X(user32, LoadBitmapW) X(user32, CreateIconIndirect) X(user32, CreateIcon) \
-    X(user32, CreateCursor) X(user32, CreateIconFromResourceEx) X(user32, LookupIconIdFromDirectoryEx) X(user32, LookupIconIdFromDirectory) X(user32, CopyIcon) X(user32, CopyImage) \
-    X(user32, DestroyIcon) X(user32, GetIconInfo) X(user32, DrawIconEx) X(user32, DrawIcon) X(user32, LoadStringA) X(user32, LoadStringW) X(user32, LoadAcceleratorsA) \
-    X(user32, LoadAcceleratorsW) X(user32, CreateAcceleratorTableW) X(user32, TranslateAcceleratorW) X(user32, EmptyClipboard) X(user32, SetClipboardData) X(user32, GetClipboardData) \
-    X(user32, IsClipboardFormatAvailable) X(user32, CountClipboardFormats) X(user32, EnumClipboardFormats) X(user32, GetClipboardSequenceNumber) X(user32, CharUpperA) X(user32, CharUpperW) \
-    X(user32, CharLowerA) X(user32, CharLowerW) X(user32, CharUpperBuffA) X(user32, CharUpperBuffW) X(user32, CharLowerBuffA) X(user32, CharLowerBuffW) X(user32, CharNextW) \
-    X(user32, CharPrevW) X(user32, CharNextA) X(user32, CharPrevA) X(user32, CharNextExA) X(user32, CharPrevExA) X(user32, CharToOemA) X(user32, IsCharAlphaW) X(user32, IsCharAlphaNumericW) \
-    X(user32, IsCharUpperW) X(user32, IsCharLowerW) X(user32, IsCharAlphaA) X(user32, IsCharAlphaNumericA) X(user32, wsprintfW) X(user32, wsprintfA) X(user32, wvsprintfW) \
-    X(user32, wvsprintfA) X(user32, MessageBoxA) X(user32, MessageBoxW) X(user32, MessageBoxIndirectA) X(user32, MessageBoxIndirectW) X(user32, SetRect) X(user32, SetRectEmpty) \
-    X(user32, CopyRect) X(user32, OffsetRect) X(user32, InflateRect) X(user32, IntersectRect) X(user32, UnionRect) X(user32, SubtractRect) X(user32, PtInRect) X(user32, IsRectEmpty) \
-    X(user32, EqualRect) X(user32, AdjustWindowRectExForDpi) X(user32, SystemParametersInfoForDpi) X(user32, GetKeyboardLayoutList) X(user32, GetKeyboardLayoutNameA) \
-    X(user32, GetKeyboardLayoutNameW) X(user32, GetKeyboardType) X(user32, GetRawInputBuffer) X(user32, GetRawInputDeviceList) X(user32, GetRawInputDeviceInfoA) \
-    X(user32, GetRawInputDeviceInfoW) X(user32, GetUserObjectInformationA) X(user32, GetUserObjectInformationW) X(user32, SetCaretPos) X(user32, GetCaretPos) \
-    X(comctl32, DefSubclassProc) X(comctl32, SetWindowSubclass) X(comctl32, GetWindowSubclass) X(comctl32, RemoveWindowSubclass) \
-    X(gdi32, BitBlt) X(gdi32, StretchBlt) X(gdi32, GdiAlphaBlend) X(gdi32, GdiTransparentBlt) X(gdi32, MaskBlt) X(gdi32, PatBlt) X(gdi32, StretchDIBits) X(gdi32, SetDIBitsToDevice) \
-    X(gdi32, CreateCompatibleBitmap) X(gdi32, CreateBitmap) X(gdi32, CreateBitmapIndirect) X(gdi32, CreateDIBSection) X(gdi32, CreateDIBitmap) X(gdi32, SetDIBits) X(gdi32, GetDIBits) \
-    X(gdi32, GetBitmapBits) X(gdi32, SetBitmapBits) X(gdi32, SetDIBColorTable) X(gdi32, GetDIBColorTable) X(gdi32, GetBitmapDimensionEx) X(gdi32, CreatePen) X(gdi32, CreatePenIndirect) \
-    X(gdi32, ExtCreatePen) X(gdi32, CreateSolidBrush) X(gdi32, CreateHatchBrush) X(gdi32, CreatePatternBrush) X(gdi32, CreateDIBPatternBrushPt) X(gdi32, CreateBrushIndirect) \
-    X(gdi32, CreateFontIndirectW) X(gdi32, CreateFontIndirectA) X(gdi32, CreateFontIndirectExW) X(gdi32, CreateFontIndirectExA) X(gdi32, CreateFontA) X(gdi32, CreateFontW) \
-    X(gdi32, GetStockObject) X(gdi32, DeleteObject) X(gdi32, GetObjectType) X(gdi32, GetObjectA) X(gdi32, GetObjectW) X(gdi32, SelectObject) X(gdi32, GetCurrentObject) \
-    X(gdi32, CreateCompatibleDC) X(gdi32, CreateDCA) X(gdi32, CreateDCW) X(gdi32, CreateICA) X(gdi32, CreateICW) X(gdi32, DeleteDC) X(gdi32, SaveDC) X(gdi32, RestoreDC) X(gdi32, GetMapMode) \
-    X(gdi32, SetMapMode) X(gdi32, OffsetViewportOrgEx) X(gdi32, OffsetWindowOrgEx) X(gdi32, GetDCOrgEx) X(gdi32, LPtoDP) X(gdi32, DPtoLP) X(gdi32, GetDeviceCaps) X(gdi32, CreateRectRgn) \
-    X(gdi32, CreateRectRgnIndirect) X(gdi32, SetRectRgn) X(gdi32, CreateEllipticRgn) X(gdi32, CreateEllipticRgnIndirect) X(gdi32, CreateRoundRectRgn) X(gdi32, CombineRgn) X(gdi32, OffsetRgn) \
-    X(gdi32, GetRgnBox) X(gdi32, PtInRegion) X(gdi32, RectInRegion) X(gdi32, EqualRgn) X(gdi32, GetRegionData) X(gdi32, ExtCreateRegion) X(gdi32, SelectClipRgn) X(gdi32, ExtSelectClipRgn) \
-    X(gdi32, IntersectClipRect) X(gdi32, ExcludeClipRect) X(gdi32, OffsetClipRgn) X(gdi32, GetClipRgn) X(gdi32, GetRandomRgn) X(gdi32, GetClipBox) X(gdi32, RectVisible) X(gdi32, PtVisible) \
-    X(gdi32, MoveToEx) X(gdi32, GetCurrentPositionEx) X(gdi32, LineTo) X(gdi32, Polyline) X(gdi32, PolylineTo) X(gdi32, PolyPolyline) X(gdi32, PolyBezier) X(gdi32, PolyBezierTo) \
-    X(gdi32, Polygon) X(gdi32, PolyPolygon) X(gdi32, CreatePolygonRgn) X(gdi32, Rectangle) X(gdi32, RoundRect) X(gdi32, Ellipse) X(gdi32, Arc) X(gdi32, Chord) X(gdi32, Pie) \
-    X(gdi32, SetPixel) X(gdi32, SetPixelV) X(gdi32, GetPixel) X(gdi32, FillRgn) X(gdi32, PaintRgn) X(gdi32, InvertRgn) X(gdi32, ExtFloodFill) X(gdi32, GdiGradientFill) X(gdi32, TextOutW) \
-    X(gdi32, TextOutA) X(gdi32, ExtTextOutW) X(gdi32, ExtTextOutA) X(gdi32, PolyTextOutA) X(gdi32, PolyTextOutW) X(gdi32, GetTextExtentPoint32A) X(gdi32, GetTextExtentPoint32W) \
-    X(gdi32, GetTextExtentExPointA) X(gdi32, GetTextExtentExPointW) X(gdi32, GetTextMetricsA) X(gdi32, GetTextMetricsW) X(gdi32, GetCharWidth32W) X(gdi32, GetCharWidthFloatW) \
-    X(gdi32, GetCharABCWidthsW) X(gdi32, GetTextFaceA) X(gdi32, GetTextFaceW) X(gdi32, GetGlyphIndicesW) X(gdi32, GetGlyphIndicesA) X(gdi32, GetGlyphOutlineW) X(gdi32, GetGlyphOutlineA) \
-    X(gdi32, EnumFontFamiliesExW) X(gdi32, EnumFontFamiliesExA) X(gdi32, CreatePalette) X(gdi32, CreateHalftonePalette) X(gdi32, SelectPalette) X(gdi32, GetPaletteEntries) \
-    X(gdi32, SetPaletteEntries) X(gdi32, GetNearestColor) X(gdi32, GetNearestPaletteIndex) X(gdi32, GetSystemPaletteEntries) X(gdi32, GetDeviceGammaRamp) X(gdi32, GdiFlush) \
-    X(gdi32, SetTextColor) X(gdi32, GetTextColor) X(gdi32, SetBkColor) X(gdi32, GetBkColor) X(gdi32, SetBkMode) X(gdi32, GetBkMode) X(gdi32, SetROP2) X(gdi32, GetROP2) \
-    X(gdi32, SetStretchBltMode) X(gdi32, GetStretchBltMode) X(gdi32, SetTextAlign) X(gdi32, GetTextAlign) X(gdi32, SetPolyFillMode) X(gdi32, GetPolyFillMode) X(gdi32, SetTextCharacterExtra) \
-    X(gdi32, GetTextCharacterExtra) X(gdi32, SetDCPenColor) X(gdi32, GetDCPenColor) X(gdi32, SetDCBrushColor) X(gdi32, GetDCBrushColor) X(gdi32, SetGraphicsMode) X(gdi32, GetGraphicsMode) \
-    X(gdi32, SetLayout) X(gdi32, GetLayout) X(gdi32, SetWindowOrgEx) X(gdi32, GetWindowOrgEx) X(gdi32, SetViewportOrgEx) X(gdi32, GetViewportOrgEx) X(gdi32, SetWindowExtEx) \
-    X(gdi32, GetWindowExtEx) X(gdi32, SetViewportExtEx) X(gdi32, GetViewportExtEx) X(gdi32, SetBrushOrgEx) X(gdi32, GetBrushOrgEx) \
-    X(shcore, GetProcessDpiAwareness) X(shcore, GetDpiForMonitor) X(shcore, GetScaleFactorForMonitor) \
-    X(dwmapi, DwmIsCompositionEnabled) X(dwmapi, DwmFlush) X(dwmapi, DwmGetWindowAttribute) X(dwmapi, DwmGetColorizationColor) \
-    X(winmm, timeGetTime) X(winmm, timeGetSystemTime) X(winmm, timeGetDevCaps) X(winmm, timeSetEvent) X(winmm, timeKillEvent) X(winmm, waveOutOpen) X(winmm, waveOutPrepareHeader) \
-    X(winmm, waveOutUnprepareHeader) X(winmm, waveOutWrite) X(winmm, waveOutPause) X(winmm, waveOutRestart) X(winmm, waveOutReset) X(winmm, waveOutClose) X(winmm, waveOutGetPosition) \
-    X(winmm, waveOutGetVolume) X(winmm, waveOutSetVolume) X(winmm, waveOutGetID) X(winmm, waveOutGetDevCapsA) X(winmm, waveOutGetDevCapsW) X(winmm, waveOutGetErrorTextA) \
-    X(winmm, waveOutGetErrorTextW)
+    X(user32, AdjustWindowRect) X(user32, AdjustWindowRectEx) X(user32, AdjustWindowRectExForDpi) X(user32, AppendMenuA) X(user32, AppendMenuW) X(user32, BeginPaint) \
+    X(user32, BringWindowToTop) X(user32, CallMsgFilterW) X(user32, CallNextHookEx) X(user32, CallWindowProcA) X(user32, CallWindowProcW) X(user32, ChangeDisplaySettingsA) \
+    X(user32, ChangeDisplaySettingsExA) X(user32, ChangeDisplaySettingsExW) X(user32, ChangeDisplaySettingsW) X(user32, CharLowerA) X(user32, CharLowerBuffA) X(user32, CharLowerBuffW) \
+    X(user32, CharLowerW) X(user32, CharNextA) X(user32, CharNextExA) X(user32, CharNextW) X(user32, CharPrevA) X(user32, CharPrevExA) X(user32, CharPrevW) X(user32, CharToOemA) \
+    X(user32, CharUpperA) X(user32, CharUpperBuffA) X(user32, CharUpperBuffW) X(user32, CharUpperW) X(user32, CheckDlgButton) X(user32, CheckMenuItem) X(user32, CheckMenuRadioItem) \
+    X(user32, CheckRadioButton) X(user32, ChildWindowFromPoint) X(user32, ChildWindowFromPointEx) X(user32, ClientToScreen) X(user32, ClipCursor) X(user32, CloseWindow) X(user32, CopyIcon) \
+    X(user32, CopyImage) X(user32, CopyRect) X(user32, CountClipboardFormats) X(user32, CreateAcceleratorTableW) X(user32, CreateCaret) X(user32, CreateCursor) \
+    X(user32, CreateDialogIndirectParamA) X(user32, CreateDialogIndirectParamW) X(user32, CreateDialogParamA) X(user32, CreateDialogParamW) X(user32, CreateIcon) \
+    X(user32, CreateIconFromResourceEx) X(user32, CreateIconIndirect) X(user32, CreateMenu) X(user32, CreatePopupMenu) X(user32, CreateWindowExA) X(user32, CreateWindowExW) \
+    X(user32, DefDlgProcA) X(user32, DefDlgProcW) X(user32, DefWindowProcA) X(user32, DefWindowProcW) X(user32, DeferWindowPos) X(user32, DeleteMenu) X(user32, DestroyCaret) \
+    X(user32, DestroyIcon) X(user32, DestroyMenu) X(user32, DestroyWindow) X(user32, DialogBoxIndirectParamA) X(user32, DialogBoxIndirectParamW) X(user32, DialogBoxParamA) \
+    X(user32, DialogBoxParamW) X(user32, DispatchMessageA) X(user32, DispatchMessageW) X(user32, DrawEdge) X(user32, DrawFocusRect) X(user32, DrawFrameControl) X(user32, DrawIcon) \
+    X(user32, DrawIconEx) X(user32, DrawMenuBar) X(user32, DrawTextA) X(user32, DrawTextExA) X(user32, DrawTextExW) X(user32, DrawTextW) X(user32, EmptyClipboard) X(user32, EnableMenuItem) \
+    X(user32, EnableScrollBar) X(user32, EnableWindow) X(user32, EndDialog) X(user32, EndMenu) X(user32, EndPaint) X(user32, EnumChildWindows) X(user32, EnumClipboardFormats) \
+    X(user32, EnumDisplayDevicesA) X(user32, EnumDisplayDevicesW) X(user32, EnumDisplayMonitors) X(user32, EnumDisplaySettingsA) X(user32, EnumDisplaySettingsW) X(user32, EnumThreadWindows) \
+    X(user32, EnumWindows) X(user32, EqualRect) X(user32, ExcludeUpdateRgn) X(user32, FillRect) X(user32, FindWindowA) X(user32, FindWindowExA) X(user32, FindWindowExW) \
+    X(user32, FindWindowW) X(user32, FrameRect) X(user32, GetActiveWindow) X(user32, GetAncestor) X(user32, GetAsyncKeyState) X(user32, GetCapture) X(user32, GetCaretPos) \
+    X(user32, GetClassInfoA) X(user32, GetClassInfoExA) X(user32, GetClassInfoExW) X(user32, GetClassInfoW) X(user32, GetClassLongPtrW) X(user32, GetClassLongW) X(user32, GetClassNameA) \
+    X(user32, GetClassNameW) X(user32, GetClientRect) X(user32, GetClipCursor) X(user32, GetClipboardData) X(user32, GetClipboardFormatNameA) X(user32, GetClipboardFormatNameW) \
+    X(user32, GetClipboardSequenceNumber) X(user32, GetComboBoxInfo) X(user32, GetCursor) X(user32, GetCursorInfo) X(user32, GetCursorPos) X(user32, GetDC) X(user32, GetDCEx) \
+    X(user32, GetDesktopWindow) X(user32, GetDialogBaseUnits) X(user32, GetDlgCtrlID) X(user32, GetDlgItem) X(user32, GetDlgItemInt) X(user32, GetDlgItemTextA) X(user32, GetDlgItemTextW) \
+    X(user32, GetFocus) X(user32, GetForegroundWindow) X(user32, GetGUIThreadInfo) X(user32, GetIconInfo) X(user32, GetInputState) X(user32, GetKeyNameTextA) X(user32, GetKeyNameTextW) \
+    X(user32, GetKeyState) X(user32, GetKeyboardLayoutList) X(user32, GetKeyboardLayoutNameA) X(user32, GetKeyboardLayoutNameW) X(user32, GetKeyboardState) X(user32, GetKeyboardType) \
+    X(user32, GetLastActivePopup) X(user32, GetLayeredWindowAttributes) X(user32, GetMenu) X(user32, GetMenuCheckMarkDimensions) X(user32, GetMenuContextHelpId) X(user32, GetMenuDefaultItem) \
+    X(user32, GetMenuInfo) X(user32, GetMenuItemCount) X(user32, GetMenuItemID) X(user32, GetMenuItemInfoA) X(user32, GetMenuItemInfoW) X(user32, GetMenuItemRect) X(user32, GetMenuState) \
+    X(user32, GetMenuStringA) X(user32, GetMenuStringW) X(user32, GetMessageExtraInfo) X(user32, GetMessagePos) X(user32, GetMessageTime) X(user32, GetMessageW) X(user32, GetMonitorInfoA) \
+    X(user32, GetMonitorInfoW) X(user32, GetNextDlgGroupItem) X(user32, GetNextDlgTabItem) X(user32, GetParent) X(user32, GetPropA) X(user32, GetPropW) X(user32, GetQueueStatus) \
+    X(user32, GetRawInputBuffer) X(user32, GetRawInputData) X(user32, GetRawInputDeviceInfoA) X(user32, GetRawInputDeviceInfoW) X(user32, GetRawInputDeviceList) \
+    X(user32, GetRegisteredRawInputDevices) X(user32, GetScrollBarInfo) X(user32, GetScrollInfo) X(user32, GetScrollPos) X(user32, GetScrollRange) X(user32, GetSubMenu) \
+    X(user32, GetSysColor) X(user32, GetSysColorBrush) X(user32, GetSystemMenu) X(user32, GetSystemMetrics) X(user32, GetTabbedTextExtentA) X(user32, GetTabbedTextExtentW) \
+    X(user32, GetTopWindow) X(user32, GetUpdateRect) X(user32, GetUpdateRgn) X(user32, GetUserObjectInformationA) X(user32, GetUserObjectInformationW) X(user32, GetWindow) \
+    X(user32, GetWindowDC) X(user32, GetWindowInfo) X(user32, GetWindowLongPtrW) X(user32, GetWindowLongW) X(user32, GetWindowPlacement) X(user32, GetWindowRect) X(user32, GetWindowRgn) \
+    X(user32, GetWindowRgnBox) X(user32, GetWindowTextA) X(user32, GetWindowTextLengthW) X(user32, GetWindowTextW) X(user32, GetWindowThreadProcessId) X(user32, HideCaret) \
+    X(user32, HiliteMenuItem) X(user32, InSendMessage) X(user32, InSendMessageEx) X(user32, InflateRect) X(user32, InsertMenuA) X(user32, InsertMenuItemA) X(user32, InsertMenuItemW) \
+    X(user32, InsertMenuW) X(user32, InternalGetWindowText) X(user32, IntersectRect) X(user32, InvalidateRect) X(user32, InvalidateRgn) X(user32, InvertRect) X(user32, IsCharAlphaA) \
+    X(user32, IsCharAlphaNumericA) X(user32, IsCharAlphaNumericW) X(user32, IsCharAlphaW) X(user32, IsCharLowerW) X(user32, IsCharUpperW) X(user32, IsChild) \
+    X(user32, IsClipboardFormatAvailable) X(user32, IsDialogMessageW) X(user32, IsDlgButtonChecked) X(user32, IsIconic) X(user32, IsMenu) X(user32, IsRectEmpty) X(user32, IsWindow) \
+    X(user32, IsWindowEnabled) X(user32, IsWindowUnicode) X(user32, IsWindowVisible) X(user32, IsZoomed) X(user32, KillTimer) X(user32, LoadAcceleratorsA) X(user32, LoadAcceleratorsW) \
+    X(user32, LoadBitmapA) X(user32, LoadBitmapW) X(user32, LoadCursorA) X(user32, LoadCursorW) X(user32, LoadIconA) X(user32, LoadIconW) X(user32, LoadImageA) X(user32, LoadImageW) \
+    X(user32, LoadMenuA) X(user32, LoadMenuIndirectW) X(user32, LoadMenuW) X(user32, LoadStringA) X(user32, LoadStringW) X(user32, LookupIconIdFromDirectory) \
+    X(user32, LookupIconIdFromDirectoryEx) X(user32, MapDialogRect) X(user32, MapVirtualKeyW) X(user32, MapWindowPoints) X(user32, MenuItemFromPoint) X(user32, MessageBoxA) \
+    X(user32, MessageBoxIndirectA) X(user32, MessageBoxIndirectW) X(user32, MessageBoxW) X(user32, ModifyMenuA) X(user32, ModifyMenuW) X(user32, MonitorFromPoint) \
+    X(user32, MonitorFromWindow) X(user32, MoveWindow) X(user32, MsgWaitForMultipleObjects) X(user32, MsgWaitForMultipleObjectsEx) X(user32, OffsetRect) X(user32, OpenIcon) \
+    X(user32, PeekMessageW) X(user32, PostMessageW) X(user32, PostQuitMessage) X(user32, PostThreadMessageW) X(user32, PrintWindow) X(user32, PtInRect) X(user32, RealChildWindowFromPoint) \
+    X(user32, RedrawWindow) X(user32, RegisterClassA) X(user32, RegisterClassExA) X(user32, RegisterClassExW) X(user32, RegisterClassW) X(user32, RegisterRawInputDevices) \
+    X(user32, RegisterWindowMessageA) X(user32, RegisterWindowMessageW) X(user32, ReleaseCapture) X(user32, ReleaseDC) X(user32, RemoveMenu) X(user32, RemovePropA) X(user32, RemovePropW) \
+    X(user32, ReplyMessage) X(user32, ScreenToClient) X(user32, ScrollDC) X(user32, ScrollWindow) X(user32, ScrollWindowEx) X(user32, SendDlgItemMessageA) X(user32, SendDlgItemMessageW) \
+    X(user32, SendInput) X(user32, SendMessageA) X(user32, SendMessageCallbackA) X(user32, SendMessageCallbackW) X(user32, SendMessageTimeoutA) X(user32, SendMessageTimeoutW) \
+    X(user32, SendMessageW) X(user32, SendNotifyMessageA) X(user32, SendNotifyMessageW) X(user32, SetActiveWindow) X(user32, SetCapture) X(user32, SetCaretPos) X(user32, SetClassLongPtrW) \
+    X(user32, SetClassLongW) X(user32, SetClipboardData) X(user32, SetCursor) X(user32, SetCursorPos) X(user32, SetDlgItemInt) X(user32, SetDlgItemTextA) X(user32, SetDlgItemTextW) \
+    X(user32, SetFocus) X(user32, SetForegroundWindow) X(user32, SetKeyboardState) X(user32, SetLayeredWindowAttributes) X(user32, SetMenu) X(user32, SetMenuContextHelpId) \
+    X(user32, SetMenuDefaultItem) X(user32, SetMenuInfo) X(user32, SetMenuItemBitmaps) X(user32, SetMenuItemInfoA) X(user32, SetMenuItemInfoW) X(user32, SetMessageExtraInfo) \
+    X(user32, SetParent) X(user32, SetPropA) X(user32, SetPropW) X(user32, SetRect) X(user32, SetRectEmpty) X(user32, SetScrollInfo) X(user32, SetScrollPos) X(user32, SetScrollRange) \
+    X(user32, SetTimer) X(user32, SetWindowLongA) X(user32, SetWindowLongPtrA) X(user32, SetWindowLongPtrW) X(user32, SetWindowLongW) X(user32, SetWindowPlacement) X(user32, SetWindowPos) \
+    X(user32, SetWindowRgn) X(user32, SetWindowTextA) X(user32, SetWindowTextW) X(user32, SetWindowsHookExW) X(user32, SetWindowsHookW) X(user32, ShowCaret) X(user32, ShowCursor) \
+    X(user32, ShowScrollBar) X(user32, ShowWindow) X(user32, SubtractRect) X(user32, SystemParametersInfoA) X(user32, SystemParametersInfoForDpi) X(user32, SystemParametersInfoW) \
+    X(user32, TabbedTextOutA) X(user32, TabbedTextOutW) X(user32, ToAscii) X(user32, ToUnicode) X(user32, TrackMouseEvent) X(user32, TrackPopupMenu) X(user32, TrackPopupMenuEx) \
+    X(user32, TranslateAcceleratorW) X(user32, TranslateMessage) X(user32, UnhookWindowsHook) X(user32, UnhookWindowsHookEx) X(user32, UnionRect) X(user32, UnregisterClassA) \
+    X(user32, UnregisterClassW) X(user32, UpdateLayeredWindow) X(user32, UpdateWindow) X(user32, ValidateRect) X(user32, ValidateRgn) X(user32, VkKeyScanA) X(user32, VkKeyScanW) \
+    X(user32, WaitMessage) X(user32, WindowFromDC) X(user32, WindowFromPoint) X(user32, keybd_event) X(user32, mouse_event) X(user32, vg_button) X(user32, vg_combo) X(user32, vg_dialog) \
+    X(user32, vg_edit) X(user32, vg_header) X(user32, vg_link) X(user32, vg_listbox) X(user32, vg_listview) X(user32, vg_menuwin) X(user32, vg_plain) X(user32, vg_progress) \
+    X(user32, vg_scrollbar) X(user32, vg_static) X(user32, vg_statusbar) X(user32, vg_subclass) X(user32, vg_tab) X(user32, vg_toolbar) X(user32, vg_tooltip) X(user32, vg_trackbar) \
+    X(user32, vg_treeview) X(user32, vg_updown) X(user32, wsprintfA) X(user32, wsprintfW) X(user32, wvsprintfA) X(user32, wvsprintfW) X(gdi32, AbortPath) X(gdi32, AddFontMemResourceEx) \
+    X(gdi32, AddFontResourceA) X(gdi32, AddFontResourceW) X(gdi32, AngleArc) X(gdi32, Arc) X(gdi32, ArcTo) X(gdi32, BeginPath) X(gdi32, BitBlt) X(gdi32, Chord) X(gdi32, CloseFigure) \
+    X(gdi32, CombineRgn) X(gdi32, CombineTransform) X(gdi32, CreateBitmap) X(gdi32, CreateBitmapIndirect) X(gdi32, CreateBrushIndirect) X(gdi32, CreateCompatibleBitmap) \
+    X(gdi32, CreateCompatibleDC) X(gdi32, CreateDCA) X(gdi32, CreateDCW) X(gdi32, CreateDIBPatternBrushPt) X(gdi32, CreateDIBSection) X(gdi32, CreateDIBitmap) X(gdi32, CreateEllipticRgn) \
+    X(gdi32, CreateEllipticRgnIndirect) X(gdi32, CreateFontA) X(gdi32, CreateFontIndirectA) X(gdi32, CreateFontIndirectExA) X(gdi32, CreateFontIndirectExW) X(gdi32, CreateFontIndirectW) \
+    X(gdi32, CreateFontW) X(gdi32, CreateHalftonePalette) X(gdi32, CreateHatchBrush) X(gdi32, CreateICA) X(gdi32, CreateICW) X(gdi32, CreatePalette) X(gdi32, CreatePatternBrush) \
+    X(gdi32, CreatePen) X(gdi32, CreatePenIndirect) X(gdi32, CreatePolyPolygonRgn) X(gdi32, CreatePolygonRgn) X(gdi32, CreateRectRgn) X(gdi32, CreateRectRgnIndirect) \
+    X(gdi32, CreateRoundRectRgn) X(gdi32, CreateSolidBrush) X(gdi32, DPtoLP) X(gdi32, DeleteDC) X(gdi32, DeleteEnhMetaFile) X(gdi32, DeleteMetaFile) X(gdi32, DeleteObject) X(gdi32, Ellipse) \
+    X(gdi32, EndPath) X(gdi32, EnumEnhMetaFile) X(gdi32, EnumFontFamiliesA) X(gdi32, EnumFontFamiliesExA) X(gdi32, EnumFontFamiliesExW) X(gdi32, EnumFontFamiliesW) X(gdi32, EqualRgn) \
+    X(gdi32, ExcludeClipRect) X(gdi32, ExtCreatePen) X(gdi32, ExtCreateRegion) X(gdi32, ExtFloodFill) X(gdi32, ExtSelectClipRgn) X(gdi32, ExtTextOutA) X(gdi32, ExtTextOutW) \
+    X(gdi32, FillPath) X(gdi32, FillRgn) X(gdi32, FlattenPath) X(gdi32, FrameRgn) X(gdi32, GdiAlphaBlend) X(gdi32, GdiFlush) X(gdi32, GdiGradientFill) X(gdi32, GdiTransparentBlt) \
+    X(gdi32, GetArcDirection) X(gdi32, GetBitmapBits) X(gdi32, GetBitmapDimensionEx) X(gdi32, GetBkColor) X(gdi32, GetBkMode) X(gdi32, GetBrushOrgEx) X(gdi32, GetCharABCWidthsFloatW) \
+    X(gdi32, GetCharABCWidthsI) X(gdi32, GetCharABCWidthsW) X(gdi32, GetCharWidth32W) X(gdi32, GetCharWidthFloatW) X(gdi32, GetCharWidthI) X(gdi32, GetClipBox) X(gdi32, GetClipRgn) \
+    X(gdi32, GetCurrentObject) X(gdi32, GetCurrentPositionEx) X(gdi32, GetDCBrushColor) X(gdi32, GetDCOrgEx) X(gdi32, GetDCPenColor) X(gdi32, GetDIBColorTable) X(gdi32, GetDIBits) \
+    X(gdi32, GetDeviceCaps) X(gdi32, GetDeviceGammaRamp) X(gdi32, GetEnhMetaFileA) X(gdi32, GetEnhMetaFileBits) X(gdi32, GetEnhMetaFileHeader) X(gdi32, GetEnhMetaFileW) X(gdi32, GetFontData) \
+    X(gdi32, GetFontLanguageInfo) X(gdi32, GetFontUnicodeRanges) X(gdi32, GetGlyphIndicesA) X(gdi32, GetGlyphIndicesW) X(gdi32, GetGlyphOutlineA) X(gdi32, GetGlyphOutlineW) \
+    X(gdi32, GetGraphicsMode) X(gdi32, GetKerningPairsW) X(gdi32, GetLayout) X(gdi32, GetMapMode) X(gdi32, GetMetaFileA) X(gdi32, GetMetaFileBitsEx) X(gdi32, GetMetaFileW) \
+    X(gdi32, GetMiterLimit) X(gdi32, GetNearestColor) X(gdi32, GetNearestPaletteIndex) X(gdi32, GetObjectA) X(gdi32, GetObjectType) X(gdi32, GetObjectW) X(gdi32, GetOutlineTextMetricsA) \
+    X(gdi32, GetOutlineTextMetricsW) X(gdi32, GetPaletteEntries) X(gdi32, GetPath) X(gdi32, GetPixel) X(gdi32, GetPolyFillMode) X(gdi32, GetRandomRgn) X(gdi32, GetRasterizerCaps) \
+    X(gdi32, GetRegionData) X(gdi32, GetRgnBox) X(gdi32, GetStockObject) X(gdi32, GetStretchBltMode) X(gdi32, GetSystemPaletteEntries) X(gdi32, GetTextAlign) X(gdi32, GetTextCharacterExtra) \
+    X(gdi32, GetTextCharset) X(gdi32, GetTextCharsetInfo) X(gdi32, GetTextColor) X(gdi32, GetTextExtentExPointA) X(gdi32, GetTextExtentExPointW) X(gdi32, GetTextExtentPoint32A) \
+    X(gdi32, GetTextExtentPoint32W) X(gdi32, GetTextExtentPointI) X(gdi32, GetTextFaceA) X(gdi32, GetTextFaceW) X(gdi32, GetTextMetricsA) X(gdi32, GetTextMetricsW) X(gdi32, GetViewportExtEx) \
+    X(gdi32, GetViewportOrgEx) X(gdi32, GetWindowExtEx) X(gdi32, GetWindowOrgEx) X(gdi32, GetWorldTransform) X(gdi32, IntersectClipRect) X(gdi32, InvertRgn) X(gdi32, LPtoDP) \
+    X(gdi32, LineDDA) X(gdi32, LineTo) X(gdi32, MaskBlt) X(gdi32, ModifyWorldTransform) X(gdi32, MoveToEx) X(gdi32, OffsetClipRgn) X(gdi32, OffsetRgn) X(gdi32, OffsetViewportOrgEx) \
+    X(gdi32, OffsetWindowOrgEx) X(gdi32, PaintRgn) X(gdi32, PatBlt) X(gdi32, PathToRegion) X(gdi32, Pie) X(gdi32, PlayEnhMetaFile) X(gdi32, PlayMetaFile) X(gdi32, PlgBlt) \
+    X(gdi32, PolyBezier) X(gdi32, PolyBezierTo) X(gdi32, PolyDraw) X(gdi32, PolyPolygon) X(gdi32, PolyPolyline) X(gdi32, PolyTextOutA) X(gdi32, PolyTextOutW) X(gdi32, Polygon) \
+    X(gdi32, Polyline) X(gdi32, PolylineTo) X(gdi32, PtInRegion) X(gdi32, PtVisible) X(gdi32, RectInRegion) X(gdi32, RectVisible) X(gdi32, Rectangle) X(gdi32, RemoveFontMemResourceEx) \
+    X(gdi32, RemoveFontResourceA) X(gdi32, RemoveFontResourceW) X(gdi32, RestoreDC) X(gdi32, RoundRect) X(gdi32, SaveDC) X(gdi32, ScaleViewportExtEx) X(gdi32, ScaleWindowExtEx) \
+    X(gdi32, SelectClipPath) X(gdi32, SelectClipRgn) X(gdi32, SelectObject) X(gdi32, SelectPalette) X(gdi32, SetArcDirection) X(gdi32, SetBitmapBits) X(gdi32, SetBkColor) X(gdi32, SetBkMode) \
+    X(gdi32, SetBrushOrgEx) X(gdi32, SetDCBrushColor) X(gdi32, SetDCPenColor) X(gdi32, SetDIBColorTable) X(gdi32, SetDIBits) X(gdi32, SetDIBitsToDevice) X(gdi32, SetEnhMetaFileBits) \
+    X(gdi32, SetGraphicsMode) X(gdi32, SetLayout) X(gdi32, SetMapMode) X(gdi32, SetMetaFileBitsEx) X(gdi32, SetMiterLimit) X(gdi32, SetPaletteEntries) X(gdi32, SetPixel) X(gdi32, SetPixelV) \
+    X(gdi32, SetPolyFillMode) X(gdi32, SetRectRgn) X(gdi32, SetStretchBltMode) X(gdi32, SetTextAlign) X(gdi32, SetTextCharacterExtra) X(gdi32, SetTextColor) X(gdi32, SetTextJustification) \
+    X(gdi32, SetViewportExtEx) X(gdi32, SetViewportOrgEx) X(gdi32, SetWindowExtEx) X(gdi32, SetWindowOrgEx) X(gdi32, SetWorldTransform) X(gdi32, StretchBlt) X(gdi32, StretchDIBits) \
+    X(gdi32, StrokeAndFillPath) X(gdi32, StrokePath) X(gdi32, TextOutA) X(gdi32, TextOutW) X(gdi32, TranslateCharsetInfo) X(gdi32, WidenPath) X(comctl32, CreateStatusWindowA) \
+    X(comctl32, CreateStatusWindowW) X(comctl32, CreateToolbarEx) X(comctl32, CreateUpDownControl) X(comctl32, DefSubclassProc) X(comctl32, DrawStatusTextA) X(comctl32, DrawStatusTextW) \
+    X(comctl32, GetWindowSubclass) X(comctl32, ImageList_Add) X(comctl32, ImageList_AddMasked) X(comctl32, ImageList_Create) X(comctl32, ImageList_Destroy) X(comctl32, ImageList_Draw) \
+    X(comctl32, ImageList_DrawEx) X(comctl32, ImageList_DrawIndirect) X(comctl32, ImageList_Duplicate) X(comctl32, ImageList_GetBkColor) X(comctl32, ImageList_GetIcon) \
+    X(comctl32, ImageList_GetIconSize) X(comctl32, ImageList_GetImageCount) X(comctl32, ImageList_GetImageInfo) X(comctl32, ImageList_LoadImageA) X(comctl32, ImageList_LoadImageW) \
+    X(comctl32, ImageList_Remove) X(comctl32, ImageList_Replace) X(comctl32, ImageList_ReplaceIcon) X(comctl32, ImageList_SetBkColor) X(comctl32, ImageList_SetIconSize) \
+    X(comctl32, ImageList_SetImageCount) X(comctl32, LoadIconMetric) X(comctl32, LoadIconWithScaleDown) X(comctl32, RemoveWindowSubclass) X(comctl32, SetWindowSubclass) \
+    X(comctl32, TaskDialog) X(comctl32, TaskDialogIndirect) X(comdlg32, CommDlgExtendedError) X(comdlg32, GetFileTitleA) X(comdlg32, GetFileTitleW) X(comdlg32, GetOpenFileNameA) \
+    X(comdlg32, GetOpenFileNameW) X(comdlg32, GetSaveFileNameA) X(comdlg32, GetSaveFileNameW) X(shcore, GetDpiForMonitor) X(shcore, GetProcessDpiAwareness) \
+    X(shcore, GetScaleFactorForMonitor) X(dwmapi, DwmFlush) X(dwmapi, DwmGetColorizationColor) X(dwmapi, DwmGetWindowAttribute) X(dwmapi, DwmIsCompositionEnabled) X(winmm, timeGetDevCaps) \
+    X(winmm, timeGetSystemTime) X(winmm, timeGetTime) X(winmm, timeKillEvent) X(winmm, timeSetEvent)
 #define ALIAS(Y) \
     Y(user32, GetMessageA, user32_GetMessageW) Y(user32, PeekMessageA, user32_PeekMessageW) Y(user32, PostMessageA, user32_PostMessageW) \
     Y(user32, PostThreadMessageA, user32_PostThreadMessageW) Y(user32, SetClassLongPtrA, user32_SetClassLongPtrW) Y(user32, GetClassLongPtrA, user32_GetClassLongPtrW) \
@@ -870,81 +580,66 @@ static u64 runsup(Cpu *c) { set_err(c, 120); return 0; }                        
     Y(user32, RegisterClipboardFormatW, user32_RegisterWindowMessageW) Y(user32, MonitorFromRect, user32_MonitorFromWindow) Y(user32, GetSystemMetricsForDpi, user32_GetSystemMetrics) \
     Y(user32, OemToCharA, user32_CharToOemA) Y(user32, MessageBoxExA, user32_MessageBoxA) Y(user32, MessageBoxTimeoutA, user32_MessageBoxA) Y(user32, MessageBoxExW, user32_MessageBoxW) \
     Y(user32, MessageBoxTimeoutW, user32_MessageBoxW) Y(gdi32, GetTextExtentPointA, gdi32_GetTextExtentPoint32A) Y(gdi32, GetTextExtentPointW, gdi32_GetTextExtentPoint32W) \
-    Y(gdi32, GetTextExtentPointI, gdi32_GetTextExtentPoint32W) Y(gdi32, GetCharWidth32A, gdi32_GetCharWidth32W) Y(gdi32, GetCharWidthA, gdi32_GetCharWidth32W) \
+    Y(gdi32, GetCharWidth32A, gdi32_GetCharWidth32W) Y(gdi32, GetCharWidthA, gdi32_GetCharWidth32W) \
     Y(gdi32, GetCharWidthW, gdi32_GetCharWidth32W) Y(gdi32, GetCharWidthFloatA, gdi32_GetCharWidthFloatW) Y(gdi32, GetCharABCWidthsA, gdi32_GetCharABCWidthsW) \
     Y(msimg32, AlphaBlend, gdi32_GdiAlphaBlend) Y(msimg32, TransparentBlt, gdi32_GdiTransparentBlt) Y(msimg32, GradientFill, gdi32_GdiGradientFill) \
-    Y(comctl32, _TrackMouseEvent, user32_TrackMouseEvent)
+    Y(comctl32, _TrackMouseEvent, user32_TrackMouseEvent) Y(comctl32, CreateStatusWindow, comctl32_CreateStatusWindowA) \
+    Y(user32, IsDialogMessageA, user32_IsDialogMessageW) Y(user32, IsDialogMessage, user32_IsDialogMessageW) Y(user32, LoadMenuIndirectA, user32_LoadMenuIndirectW) Y(user32, SetWindowsHookExA, user32_SetWindowsHookExW) Y(user32, SetWindowsHookA, user32_SetWindowsHookW) Y(user32, CallMsgFilterA, user32_CallMsgFilterW) Y(user32, CallMsgFilter, user32_CallMsgFilterW) Y(gdi32, AddFontResourceExA, gdi32_AddFontResourceA) Y(gdi32, AddFontResourceExW, gdi32_AddFontResourceW) Y(gdi32, RemoveFontResourceExA, gdi32_RemoveFontResourceA) Y(gdi32, RemoveFontResourceExW, gdi32_RemoveFontResourceW) Y(gdi32, GetKerningPairsA, gdi32_GetKerningPairsW) Y(gdi32, GetCharABCWidthsFloatA, gdi32_GetCharABCWidthsFloatW) Y(gdi32, EnumFontsA, gdi32_EnumFontFamiliesA) Y(gdi32, EnumFontsW, gdi32_EnumFontFamiliesW) Y(gdi32, FloodFill, gdi32_ExtFloodFill)
 #define FIXED(Z) \
-    Z(user32, ShowOwnedPopups, r1) Z(user32, EndDeferWindowPos, r1) Z(user32, ExcludeUpdateRgn, r1) Z(user32, LockWindowUpdate, r1) Z(user32, OpenClipboard, r1) Z(user32, CloseClipboard, r1) \
+    Z(user32, ShowOwnedPopups, r1) Z(user32, EndDeferWindowPos, r1) Z(user32, LockWindowUpdate, r1) Z(user32, OpenClipboard, r1) Z(user32, CloseClipboard, r1) \
     Z(user32, SetProcessDPIAware, r1) Z(user32, SetProcessDpiAwarenessContext, r1) Z(user32, IsProcessDPIAware, r1) Z(user32, EnableNonClientDpiScaling, r1) \
     Z(user32, AreDpiAwarenessContextsEqual, r1) Z(user32, IsValidDpiAwarenessContext, r1) Z(user32, LogicalToPhysicalPoint, r1) Z(user32, PhysicalToLogicalPoint, r1) \
-    Z(user32, AttachThreadInput, r1) Z(user32, UnhookWindowsHookEx, r1) Z(user32, UnhookWindowsHook, r1) Z(user32, CreateCaret, r1) Z(user32, DestroyCaret, r1) Z(user32, ShowCaret, r1) \
-    Z(user32, HideCaret, r1) Z(user32, SetCaretBlinkTime, r1) Z(user32, SetDoubleClickTime, r1) Z(user32, AppendMenuA, r1) Z(user32, AppendMenuW, r1) Z(user32, InsertMenuA, r1) \
-    Z(user32, InsertMenuW, r1) Z(user32, InsertMenuItemA, r1) Z(user32, InsertMenuItemW, r1) Z(user32, ModifyMenuA, r1) Z(user32, ModifyMenuW, r1) Z(user32, DeleteMenu, r1) \
-    Z(user32, RemoveMenu, r1) Z(user32, DestroyMenu, r1) Z(user32, DrawMenuBar, r1) Z(user32, SetMenuItemInfoA, r1) Z(user32, SetMenuItemInfoW, r1) Z(user32, SetMenuDefaultItem, r1) \
-    Z(user32, SetMenuInfo, r1) Z(user32, CheckMenuRadioItem, r1) Z(user32, EndMenu, r1) Z(user32, DestroyAcceleratorTable, r1) Z(user32, CloseDesktop, r1) Z(user32, CloseWindowStation, r1) \
+    Z(user32, AttachThreadInput, r1) \
+    Z(user32, SetCaretBlinkTime, r1) Z(user32, SetDoubleClickTime, r1) \
+    Z(user32, DestroyAcceleratorTable, r1) Z(user32, CloseDesktop, r1) Z(user32, CloseWindowStation, r1) \
     Z(user32, SetThreadDesktop, r1) Z(user32, SwitchDesktop, r1) Z(user32, SetProcessWindowStation, r1) Z(user32, AllowSetForegroundWindow, r1) Z(user32, LockSetForegroundWindow, r1) \
-    Z(user32, EndDialog, r1) Z(user32, MapDialogRect, r1) Z(user32, UnregisterDeviceNotification, r1) Z(user32, UnregisterPowerSettingNotification, r1) Z(user32, RegisterHotKey, r1) \
-    Z(user32, UnregisterHotKey, r1) Z(user32, ShowScrollBar, r1) Z(user32, EnableScrollBar, r1) Z(user32, FlashWindowEx, r1) Z(user32, MessageBeep, r1) Z(user32, SetSysColors, r1) \
+    Z(user32, UnregisterDeviceNotification, r1) Z(user32, UnregisterPowerSettingNotification, r1) Z(user32, RegisterHotKey, r1) \
+    Z(user32, UnregisterHotKey, r1) Z(user32, FlashWindowEx, r1) Z(user32, MessageBeep, r1) Z(user32, SetSysColors, r1) \
     Z(user32, SetWindowDisplayAffinity, r1) Z(user32, ChangeWindowMessageFilter, r1) Z(user32, ChangeWindowMessageFilterEx, r1) Z(user32, RegisterTouchWindow, r1) \
     Z(user32, UnregisterTouchWindow, r1) Z(user32, EnableMouseInPointer, r1) Z(user32, SetGestureConfig, r1) Z(user32, ShutdownBlockReasonCreate, r1) \
-    Z(user32, ShutdownBlockReasonDestroy, r1) Z(user32, AddClipboardFormatListener, r1) Z(user32, RemoveClipboardFormatListener, r1) Z(user32, DrawFrameControl, r1) Z(user32, DrawEdge, r1) \
+    Z(user32, ShutdownBlockReasonDestroy, r1) Z(user32, AddClipboardFormatListener, r1) Z(user32, RemoveClipboardFormatListener, r1) \
     Z(user32, DrawCaption, r1) Z(user32, SetWindowContextHelpId, r1) Z(user32, SetMessageQueue, r1) Z(user32, RegisterShellHookWindow, r1) Z(user32, DeregisterShellHookWindow, r1) \
     Z(user32, AnimateWindow, r1) Z(user32, RegisterPointerDeviceNotifications, r1) Z(user32, EnumDesktopsW, r1) Z(user32, EnumWindowStationsW, r1) Z(user32, IsGUIThread, r1) \
     Z(user32, UpdatePerUserSystemParameters, r1) Z(user32, GetAwarenessFromDpiAwarenessContext, r1) \
     Z(user32, GetShellWindow, r0) Z(user32, WaitForInputIdle, r0) Z(user32, SwapMouseButton, r0) Z(user32, DragDetect, r0) Z(user32, DefRawInputProc, r0) Z(user32, GetClipboardOwner, r0) \
-    Z(user32, GetOpenClipboardWindow, r0) Z(user32, GetClipboardViewer, r0) Z(user32, SetClipboardViewer, r0) Z(user32, ChangeClipboardChain, r0) Z(user32, CallNextHookEx, r0) \
-    Z(user32, FlashWindow, r0) Z(user32, CheckMenuItem, r0) Z(user32, GetSystemMenu, r0) Z(user32, GetSubMenu, r0) Z(user32, GetMenuItemInfoA, r0) Z(user32, GetMenuItemInfoW, r0) \
-    Z(user32, GetMenuStringA, r0) Z(user32, GetMenuStringW, r0) Z(user32, GetMenuDefaultItem, r0) Z(user32, TrackPopupMenu, r0) Z(user32, TrackPopupMenuEx, r0) Z(user32, GetMenuInfo, r0) \
-    Z(user32, GetMenuItemRect, r0) Z(user32, HiliteMenuItem, r0) Z(user32, IsMenu, r0) Z(user32, CreateDialogParamA, r0) Z(user32, CreateDialogParamW, r0) \
-    Z(user32, CreateDialogIndirectParamA, r0) Z(user32, CreateDialogIndirectParamW, r0) Z(user32, IsDialogMessageA, r0) Z(user32, IsDialogMessageW, r0) Z(user32, IsDialogMessage, r0) \
-    Z(user32, DefDlgProcA, r0) Z(user32, DefDlgProcW, r0) Z(user32, GetNextDlgTabItem, r0) Z(user32, GetNextDlgGroupItem, r0) Z(user32, CheckRadioButton, r0) Z(user32, DlgDirListA, r0) \
+    Z(user32, GetOpenClipboardWindow, r0) Z(user32, GetClipboardViewer, r0) Z(user32, SetClipboardViewer, r0) Z(user32, ChangeClipboardChain, r0) \
+    Z(user32, FlashWindow, r0) \
+    Z(user32, DlgDirListA, r0) \
     Z(user32, DlgDirListW, r0) Z(user32, BlockInput, r0) Z(user32, GetWindowContextHelpId, r0) Z(user32, GetPointerInfo, r0) Z(user32, GetPointerType, r0) \
     Z(user32, GetPointerInfoHistory, r0) Z(user32, GetPointerFrameInfo, r0) Z(user32, GetPointerPenInfo, r0) Z(user32, GetPointerTouchInfo, r0) Z(user32, GetPointerDevices, r0) \
     Z(user32, GetTouchInputInfo, r0) Z(user32, CloseTouchInputHandle, r0) Z(user32, GetGestureInfo, r0) Z(user32, CloseGestureInfoHandle, r0) Z(user32, DefFrameProcA, r0) \
     Z(user32, DefFrameProcW, r0) Z(user32, DefMDIChildProcA, r0) Z(user32, DefMDIChildProcW, r0) Z(user32, TranslateMDISysAccel, r0) Z(user32, GetWindowModuleFileNameA, r0) \
     Z(user32, GetWindowModuleFileNameW, r0) Z(user32, SetWinEventHook, r0) Z(user32, UnhookWinEvent, r0) Z(user32, NotifyWinEvent, r0) Z(user32, IsHungAppWindow, r0) \
-    Z(user32, GetKBCodePage, r0) Z(user32, UnloadKeyboardLayout, r0) Z(user32, GetWindowRgnBox, r0) Z(user32, GetWindowRgn, r0) Z(user32, GetComboBoxInfo, r0) Z(user32, GetScrollBarInfo, r0) \
+    Z(user32, GetKBCodePage, r0) Z(user32, UnloadKeyboardLayout, r0) \
     Z(user32, WindowFromPhysicalPoint, r0) Z(user32, GetThreadDpiHostingBehavior, r0) Z(user32, SetThreadDpiHostingBehavior, r0) Z(user32, GetWindowDpiHostingBehavior, r0) \
     Z(user32, GetDialogDpiChangeBehavior, r0) Z(user32, SetDialogDpiChangeBehavior, r0) Z(user32, BroadcastSystemMessageA, r0) Z(user32, BroadcastSystemMessageW, r0) \
     Z(user32, GetWindowDisplayAffinity, r0) Z(user32, QueryDisplayConfig, r0) Z(user32, GetDisplayConfigBufferSizes, r0) Z(user32, DisplayConfigGetDeviceInfo, r0) \
     Z(user32, SetDisplayConfig, r0) Z(user32, GetAltTabInfoW, r0) Z(user32, GetTitleBarInfo, r0) Z(user32, GetListBoxInfo, r0) Z(user32, GetMenuBarInfo, r0) Z(user32, SetSystemCursor, r0) \
-    Z(user32, DialogBoxParamA, rneg) Z(user32, DialogBoxParamW, rneg) Z(user32, DialogBoxIndirectParamA, rneg) Z(user32, DialogBoxIndirectParamW, rneg) Z(user32, GetMenuState, rneg) \
-    Z(user32, GetMenuItemCount, rneg) Z(user32, GetMenuItemID, rneg) Z(user32, EnableMenuItem, rneg) Z(user32, MenuItemFromPoint, rneg) \
     Z(user32, GetDpiForWindow, r96) Z(user32, GetDpiForSystem, r96) Z(user32, GetSystemDpiForProcess, r96) Z(user32, GetDpiFromDpiAwarenessContext, r96) \
     Z(user32, GetDoubleClickTime, r500) Z(user32, GetCaretBlinkTime, r500) \
     Z(user32, GetThreadDpiAwarenessContext, raware) Z(user32, GetWindowDpiAwarenessContext, raware) Z(user32, SetThreadDpiAwarenessContext, raware) \
     Z(user32, GetDpiAwarenessContextForProcess, raware) \
     Z(user32, GetKeyboardLayout, rlayout) Z(user32, ActivateKeyboardLayout, rlayout) Z(user32, LoadKeyboardLayoutA, rlayout) Z(user32, LoadKeyboardLayoutW, rlayout) \
-    Z(user32, CreateMenu, rmenu) Z(user32, CreatePopupMenu, rmenu) Z(user32, LoadMenuA, rmenu) Z(user32, LoadMenuW, rmenu) Z(user32, LoadMenuIndirectA, rmenu) \
-    Z(user32, LoadMenuIndirectW, rmenu) Z(user32, BeginDeferWindowPos, rmenu) \
-    Z(user32, SetWindowsHookExA, rhook) Z(user32, SetWindowsHookExW, rhook) Z(user32, SetWindowsHookA, rhook) Z(user32, SetWindowsHookW, rhook) Z(user32, RegisterDeviceNotificationA, rhook) \
+    Z(user32, BeginDeferWindowPos, rmenu) \
+    Z(user32, RegisterDeviceNotificationA, rhook) \
     Z(user32, RegisterDeviceNotificationW, rhook) Z(user32, RegisterPowerSettingNotification, rhook) \
     Z(user32, GetProcessWindowStation, rstation) Z(user32, OpenWindowStationA, rstation) Z(user32, OpenWindowStationW, rstation) Z(user32, CreateWindowStationW, rstation) \
     Z(user32, GetThreadDesktop, rdesk) Z(user32, OpenInputDesktop, rdesk) Z(user32, OpenDesktopA, rdesk) Z(user32, OpenDesktopW, rdesk) Z(user32, CreateDesktopA, rdesk) \
     Z(user32, CreateDesktopW, rdesk) \
-    Z(gdi32, AddFontResourceA, r1) Z(gdi32, AddFontResourceW, r1) Z(gdi32, AddFontResourceExA, r1) Z(gdi32, AddFontResourceExW, r1) Z(gdi32, RemoveFontResourceA, r1) \
-    Z(gdi32, RemoveFontResourceW, r1) Z(gdi32, RemoveFontResourceExA, r1) Z(gdi32, RemoveFontResourceExW, r1) Z(gdi32, AddFontMemResourceEx, r1) Z(gdi32, RemoveFontMemResourceEx, r1) \
     Z(gdi32, SetBitmapDimensionEx, r1) Z(gdi32, SetDeviceGammaRamp, r1) Z(gdi32, UnrealizeObject, r1) Z(gdi32, SetICMMode, r1) Z(gdi32, ResizePalette, r1) Z(gdi32, GdiSetBatchLimit, r1) \
-    Z(gdi32, GdiGetBatchLimit, r1) Z(gdi32, SetMiterLimit, r1) Z(gdi32, SetMapperFlags, r1) Z(gdi32, UpdateColors, r1) Z(gdi32, CancelDC, r1) Z(gdi32, SetArcDirection, r1) \
-    Z(gdi32, SetSystemPaletteUse, r1) Z(gdi32, GetSystemPaletteUse, r1) Z(gdi32, ColorMatchToTarget, r1) Z(gdi32, SetTextJustification, r1) \
-    Z(gdi32, RealizePalette, r0) Z(gdi32, AnimatePalette, r0) Z(gdi32, BeginPath, r0) Z(gdi32, EndPath, r0) Z(gdi32, AbortPath, r0) Z(gdi32, CloseFigure, r0) Z(gdi32, FillPath, r0) \
-    Z(gdi32, StrokePath, r0) Z(gdi32, StrokeAndFillPath, r0) Z(gdi32, FlattenPath, r0) Z(gdi32, WidenPath, r0) Z(gdi32, PathToRegion, r0) Z(gdi32, SelectClipPath, r0) Z(gdi32, GetPath, r0) \
-    Z(gdi32, SetWorldTransform, r0) Z(gdi32, ModifyWorldTransform, r0) Z(gdi32, GetWorldTransform, r0) Z(gdi32, GetOutlineTextMetricsA, r0) Z(gdi32, GetOutlineTextMetricsW, r0) \
-    Z(gdi32, GetKerningPairsA, r0) Z(gdi32, GetKerningPairsW, r0) Z(gdi32, GetFontUnicodeRanges, r0) Z(gdi32, GetFontLanguageInfo, r0) Z(gdi32, GetTextCharsetInfo, r0) \
-    Z(gdi32, GetICMProfileA, r0) Z(gdi32, GetICMProfileW, r0) Z(gdi32, GetCharABCWidthsFloatA, r0) Z(gdi32, GetCharABCWidthsFloatW, r0) Z(gdi32, GetCharABCWidthsI, r0) \
-    Z(gdi32, CreateEnhMetaFileA, r0) Z(gdi32, CreateEnhMetaFileW, r0) Z(gdi32, CloseEnhMetaFile, r0) Z(gdi32, DeleteEnhMetaFile, r0) Z(gdi32, PlayEnhMetaFile, r0) \
-    Z(gdi32, GetEnhMetaFileA, r0) Z(gdi32, GetEnhMetaFileW, r0) Z(gdi32, CreateMetaFileA, r0) Z(gdi32, CreateMetaFileW, r0) Z(gdi32, CloseMetaFile, r0) Z(gdi32, DeleteMetaFile, r0) \
-    Z(gdi32, PlayMetaFile, r0) Z(gdi32, StartDocA, r0) Z(gdi32, StartDocW, r0) Z(gdi32, EndDoc, r0) Z(gdi32, StartPage, r0) Z(gdi32, EndPage, r0) Z(gdi32, AbortDoc, r0) Z(gdi32, Escape, r0) \
-    Z(gdi32, ExtEscape, r0) Z(gdi32, ResetDCA, r0) Z(gdi32, ResetDCW, r0) Z(gdi32, PlgBlt, r0) Z(gdi32, GetTextCharset, r0) Z(gdi32, FrameRgn, r0) Z(gdi32, AngleArc, r0) Z(gdi32, ArcTo, r0) \
-    Z(gdi32, PolyDraw, r0) Z(gdi32, EnumObjects, r0) Z(gdi32, CreateScalableFontResourceA, r0) Z(gdi32, CreateScalableFontResourceW, r0) Z(gdi32, GetRasterizerCaps, r0) \
+    Z(gdi32, GdiGetBatchLimit, r1) Z(gdi32, SetMapperFlags, r1) Z(gdi32, UpdateColors, r1) Z(gdi32, CancelDC, r1) \
+    Z(gdi32, SetSystemPaletteUse, r1) Z(gdi32, GetSystemPaletteUse, r1) Z(gdi32, ColorMatchToTarget, r1) \
+    Z(gdi32, RealizePalette, r0) Z(gdi32, AnimatePalette, r0) \
+    Z(gdi32, GetICMProfileA, r0) Z(gdi32, GetICMProfileW, r0) \
+    Z(gdi32, CreateEnhMetaFileA, r0) Z(gdi32, CreateEnhMetaFileW, r0) Z(gdi32, CloseEnhMetaFile, r0) \
+    Z(gdi32, CreateMetaFileA, r0) Z(gdi32, CreateMetaFileW, r0) Z(gdi32, CloseMetaFile, r0) \
+    Z(gdi32, StartDocA, r0) Z(gdi32, StartDocW, r0) Z(gdi32, EndDoc, r0) Z(gdi32, StartPage, r0) Z(gdi32, EndPage, r0) Z(gdi32, AbortDoc, r0) Z(gdi32, Escape, r0) \
+    Z(gdi32, ExtEscape, r0) Z(gdi32, ResetDCA, r0) Z(gdi32, ResetDCW, r0) \
+    Z(gdi32, EnumObjects, r0) Z(gdi32, CreateScalableFontResourceA, r0) Z(gdi32, CreateScalableFontResourceW, r0) \
     Z(gdi32, GetAspectRatioFilterEx, r0) Z(gdi32, GetCharacterPlacementA, r0) Z(gdi32, GetCharacterPlacementW, r0) \
     Z(gdi32, ChoosePixelFormat, runsup) Z(gdi32, SetPixelFormat, runsup) Z(gdi32, DescribePixelFormat, runsup) Z(gdi32, GetPixelFormat, runsup) Z(gdi32, SwapBuffers, runsup) \
-    Z(gdi32, GetFontData, rneg) \
     Z(winmm, timeBeginPeriod, r0) Z(winmm, timeEndPeriod, r0) Z(winmm, waveInGetNumDevs, r0) Z(winmm, midiOutGetNumDevs, r0) Z(winmm, midiInGetNumDevs, r0) Z(winmm, mixerGetNumDevs, r0) \
-    Z(winmm, auxGetNumDevs, r0) Z(winmm, mmioOpenA, r0) Z(winmm, mmioOpenW, r0) Z(winmm, mciGetErrorStringA, r0) Z(winmm, mciGetErrorStringW, r0) Z(winmm, waveOutSetPlaybackRate, r0) \
-    Z(winmm, waveOutSetPitch, r0) Z(winmm, waveOutBreakLoop, r0) Z(winmm, waveOutMessage, r0) \
-    Z(winmm, waveOutGetNumDevs, r1) Z(winmm, PlaySoundA, r1) Z(winmm, PlaySoundW, r1) Z(winmm, PlaySound, r1) Z(winmm, sndPlaySoundA, r1) Z(winmm, sndPlaySoundW, r1) \
+    Z(winmm, auxGetNumDevs, r0) Z(winmm, mmioOpenA, r0) Z(winmm, mmioOpenW, r0) Z(winmm, mciGetErrorStringA, r0) Z(winmm, mciGetErrorStringW, r0) \
     Z(winmm, waveInOpen, rbaddev) Z(winmm, waveInClose, rbaddev) Z(winmm, waveInStart, rbaddev) Z(winmm, waveInStop, rbaddev) Z(winmm, waveInReset, rbaddev) \
     Z(winmm, waveInAddBuffer, rbaddev) Z(winmm, waveInPrepareHeader, rbaddev) Z(winmm, waveInUnprepareHeader, rbaddev) Z(winmm, waveInGetDevCapsA, rbaddev) \
     Z(winmm, waveInGetDevCapsW, rbaddev) Z(winmm, midiOutOpen, rbaddev) Z(winmm, midiOutClose, rbaddev) Z(winmm, midiOutReset, rbaddev) Z(winmm, midiOutShortMsg, rbaddev) \
@@ -991,19 +686,13 @@ static u64 runsup(Cpu *c) { set_err(c, 120); return 0; }                        
     Z(uxtheme, GetThemeColor, rfail) Z(uxtheme, GetThemeFont, rfail) Z(uxtheme, GetThemeInt, rfail) Z(uxtheme, GetThemeMetric, rfail) Z(uxtheme, GetThemeMargins, rfail) \
     Z(uxtheme, GetThemePartSize, rfail) Z(uxtheme, GetThemeSysFont, rfail) Z(uxtheme, GetThemeBackgroundContentRect, rfail) Z(uxtheme, GetThemeBackgroundExtent, rfail) \
     Z(uxtheme, GetThemeTextExtent, rfail) Z(uxtheme, GetCurrentThemeName, rfail) Z(uxtheme, GetThemeTransitionDuration, rfail) \
-    Z(comctl32, InitCommonControls, r1) Z(comctl32, InitCommonControlsEx, r1) Z(comctl32, ImageList_Destroy, r1) Z(comctl32, ImageList_Draw, r1) Z(comctl32, ImageList_DrawEx, r1) \
-    Z(comctl32, ImageList_SetIconSize, r1) Z(comctl32, ImageList_Remove, r1) Z(comctl32, ImageList_SetImageCount, r1) \
-    Z(comctl32, ImageList_GetImageCount, r0) Z(comctl32, ImageList_GetIconSize, r0) Z(comctl32, ImageList_SetBkColor, r0) Z(comctl32, ImageList_GetBkColor, r0) \
-    Z(comctl32, ImageList_GetIcon, r0) Z(comctl32, ImageList_LoadImageA, r0) Z(comctl32, ImageList_LoadImageW, r0) Z(comctl32, PropertySheetA, r0) Z(comctl32, PropertySheetW, r0) \
-    Z(comctl32, CreateStatusWindowA, r0) Z(comctl32, CreateStatusWindowW, r0) Z(comctl32, CreateToolbarEx, r0) Z(comctl32, CreatePropertySheetPageA, r0) \
+    Z(comctl32, InitCommonControls, r1) Z(comctl32, InitCommonControlsEx, r1) \
+    Z(comctl32, PropertySheetA, r0) Z(comctl32, PropertySheetW, r0) \
+    Z(comctl32, CreatePropertySheetPageA, r0) \
     Z(comctl32, CreatePropertySheetPageW, r0) \
-    Z(comctl32, ImageList_Add, rneg) Z(comctl32, ImageList_AddMasked, rneg) Z(comctl32, ImageList_ReplaceIcon, rneg) \
-    Z(comctl32, ImageList_Create, rmenu) Z(comctl32, ImageList_Duplicate, rmenu) \
-    Z(comctl32, TaskDialog, rfail) Z(comctl32, TaskDialogIndirect, rfail) Z(comctl32, LoadIconMetric, rfail) Z(comctl32, LoadIconWithScaleDown, rfail) \
-    Z(comdlg32, GetOpenFileNameA, r0) Z(comdlg32, GetOpenFileNameW, r0) Z(comdlg32, GetSaveFileNameA, r0) Z(comdlg32, GetSaveFileNameW, r0) Z(comdlg32, ChooseColorA, r0) \
+    Z(comdlg32, ChooseColorA, r0) \
     Z(comdlg32, ChooseColorW, r0) Z(comdlg32, ChooseFontA, r0) Z(comdlg32, ChooseFontW, r0) Z(comdlg32, PrintDlgA, r0) Z(comdlg32, PrintDlgW, r0) Z(comdlg32, PageSetupDlgA, r0) \
-    Z(comdlg32, PageSetupDlgW, r0) Z(comdlg32, CommDlgExtendedError, r0) Z(comdlg32, FindTextA, r0) Z(comdlg32, FindTextW, r0) Z(comdlg32, ReplaceTextA, r0) Z(comdlg32, ReplaceTextW, r0) \
-    Z(comdlg32, GetFileTitleA, r0) Z(comdlg32, GetFileTitleW, r0) \
+    Z(comdlg32, PageSetupDlgW, r0) Z(comdlg32, FindTextA, r0) Z(comdlg32, FindTextW, r0) Z(comdlg32, ReplaceTextA, r0) Z(comdlg32, ReplaceTextW, r0) \
     Z(comdlg32, PrintDlgExA, rfail) Z(comdlg32, PrintDlgExW, rfail)
 
 #define DECL(dll, name) u64 dll##_##name(Cpu *);
