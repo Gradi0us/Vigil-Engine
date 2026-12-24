@@ -86,7 +86,8 @@ static u32 item_new(const char *path, Item **o);
     F(pre##_add) { return atomic_fetch_add(&P(T, 0)->ref, 1) + 1; } \
     F(pre##_rel) { T *t = P(T, 0); const u32 n = atomic_fetch_sub(&t->ref, 1) - 1; if (!n) { drop; free(t); } return n; }
 COMMON(Item, it, guid_eq(g, &IID_ShellItem), free(t->path))
-F(it_bind) { if (P(u64, 4)) *P(u64, 4) = 0; return HR(HR_NOITF); }
+u32 shell_item_bind(const char *path, const Guid *bhid, const Guid *iid, void **o) __attribute__((weak)); // nt_them_cuaso2_vo.c
+F(it_bind) { if (P(u64, 4)) *P(u64, 4) = 0; return shell_item_bind ? shell_item_bind(P(Item, 0)->path, P(Guid, 2), P(Guid, 3), P(void *, 4)) : HR(HR_NOITF); }
 F(it_parent) { const Item *t = P(Item, 0); char d[4096]; snprintf(d, sizeof d, "%s", t->path); char *s = strrchr(d, '\\'); if (!arg(c, 1)) return HR(HR_POINTER); *P(u64, 1) = 0; if (!s || !s[1]) return HR(HR_NOTIMPL); s[s == d + 2 ? 1 : 0] = 0; return item_new(d, P(Item *, 1)); }
 F(it_name) { const Item *t = P(Item, 0); if (!arg(c, 2)) return HR(HR_POINTER); const u32 k = U32(1); const char *s = strrchr(t->path, '\\'); char u[4200]; const char *r = t->path; if (k == 0 || k == 0x80018001 || k == 0x80031001) r = s && s[1] ? s + 1 : t->path; else if (k == 0x80068000) { snprintf(u, sizeof u, "file:///%.4000s", t->path); for (char *q = u; *q; q++) if (*q == '\\') *q = '/'; r = u; } return (*P(u64, 2) = (u64)task_w(r)) ? 0 : HR(HR_MEM); }
 F(it_attr) { char h[4096]; if (!arg(c, 2)) return HR(HR_POINTER); u16 *w = task_w(P(Item, 0)->path); const u32 a = (u32)WINCALL("kernel32", "GetFileAttributesW", (u64)w); proc_free(w); (void)h; u32 v = a == ~0u ? 0 : a & 0x10 ? 0x70000177 : 0x40400177; v &= U32(1); *P(u32, 2) = v; return v == U32(1) ? 0 : 1; }
@@ -97,6 +98,11 @@ COMMON(Items, ia, guid_eq(g, &IID_ShellItemArray), for (int i = 0; i < t->n; i++
 F(ia_count) { if (!arg(c, 1)) return HR(HR_POINTER); *P(u32, 1) = (u32)P(Items, 0)->n; return 0; }
 F(ia_at) { const Items *t = P(Items, 0); if (!arg(c, 2)) return HR(HR_POINTER); *P(u64, 2) = 0; if (U32(1) >= (u32)t->n) return HR(HR_ARG); atomic_fetch_add(&t->it[U32(1)]->ref, 1); *P(Item *, 2) = t->it[U32(1)]; return 0; }
 static u32 items_new(char **path, int n, Items **o) { static const ApiFn fn[] = { f_ia_qi, f_ia_add, f_ia_rel, NULL, NULL, NULL, NULL, f_ia_count, f_ia_at, NULL }; Items *t = calloc(1, sizeof *t); if (!t || !(t->it = calloc((size_t)n + 1, 8))) { free(t); return HR(HR_MEM); } t->vt = com_vtable("IShellItemArray", fn, 10); atomic_init(&t->ref, 1); for (int i = 0; i < n; i++) if (!item_new(path[i], &t->it[t->n])) t->n++; *o = t; return 0; }
+// cho nt_them_cuaso2_vo.c
+u32 shell_item_new(const char *path, void **o); u32 shell_items_new(char **path, int n, void **o); const char *shell_item_path(void *item);
+u32 shell_item_new(const char *path, void **o) { Item *t = NULL; const u32 r = item_new(path, &t); *o = t; return r; }
+u32 shell_items_new(char **path, int n, void **o) { Items *t = NULL; const u32 r = items_new(path, n, &t); *o = t; return r; }
+const char *shell_item_path(void *item) { return ((Item *)item)->path; }
 typedef struct { u64 vt; _Atomic u32 ref; bool save; u32 opt, type; u16 *title, *name, *ext, *dir, *filter; char **got; int n; } Dialog;
 static void dlg_wipe(Dialog *t) { for (int i = 0; i < t->n; i++) free(t->got[i]); free(t->got); t->got = NULL; t->n = 0; }
 static const Guid IID_ModalWindow = { 0xb4db1657, 0x70d7, 0x485e, { 0x8e, 0x3e, 0x6f, 0xcb, 0x5a, 0x5c, 0x18, 0x02 } }, IID_FileDialog = { 0x42f85136, 0xdb7e, 0x439c, { 0x85, 0xf1, 0xe4, 0x07, 0x5d, 0x13, 0x5f, 0xc8 } }, IID_OpenDialog = { 0xd57c7288, 0xd4ad, 0x4768, { 0xbe, 0x02, 0x9d, 0x96, 0x95, 0x32, 0xd9, 0x60 } }, IID_SaveDialog = { 0x84bccd23, 0x5fde, 0x4cdb, { 0xae, 0xa4, 0xaf, 0x64, 0xb8, 0x3d, 0x78, 0xab } };

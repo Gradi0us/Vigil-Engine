@@ -222,7 +222,7 @@ static u64 static_proc(u32 h, u32 msg, u64 wp, u64 lp, bool uni) {
 typedef struct {
     int *line, lines, cap; bool stale;              // chỗ bắt đầu của từng dòng hiện trên màn hình
     int sel0, sel1, limit, top, xoff, goal, ml, mr; // sel1 là phía con nháy đứng. goal: cột mong muốn khi đi lên, xuống
-    bool modified, drag, typing, back_set; u32 back; u16 pass, *cue, *old; int old0, old1;
+    bool modified, drag, typing, back_set; u32 back, events; u16 pass, *cue, *old; int old0, old1;
     u8 lead[4]; int lead_n, lead_want;
 } Edit;
 static Edit *edit_of(Win *w) { Edit *e = w->ctl; if (!e && (e = w->ctl = calloc(1, sizeof(*e)))) e->limit = w->style & 4 ? 0x7ffffffe : 30000, e->stale = true, e->goal = -1, e->ml = e->mr = 2, e->pass = w->style & 0x20 ? 0x25cf : 0; return e; }
@@ -548,6 +548,17 @@ static u64 edit_proc(u32 h, u32 msg, u64 wp, u64 lp, bool uni) {
     case 0x437: { const i32 *q = (const i32 *)lp; return send(h, EM_SETSEL, q[0], q[1]); }                   // EM_EXSETSEL
     case 0x436: return (u64)edit_line_of(e, (i32)lp);                                                         // EM_EXLINEFROMCHAR
     case 0x443: r = e->back_set ? e->back : 0xffffff; e->back_set = !wp; e->back = (u32)lp; redraw(h); return r; // EM_SETBKGNDCOLOR
+    case 0x43e: { const int lo = MIN(e->sel0, e->sel1), hi = MAX(e->sel0, e->sel1); if (!lp) return 0; const u16 *t = edit_text(w); if (uni) { memcpy((void *)lp, t + lo, (size_t)(hi - lo) * 2); ((u16 *)lp)[hi - lo] = 0; return (u64)(hi - lo); } char *q = (char *)lp; const size_t k = hi > lo ? w2a(t + lo, hi - lo, NULL, 0) : 0; if (k) w2a(t + lo, hi - lo, q, k + 1); q[k] = 0; return k; } // EM_GETSELTEXT
+    case 0x44b: { const i32 *q = (const i32 *)lp; const int lo = MAX(q[0], 0), hi = q[1] < 0 ? len : MIN(q[1], len); u8 *o; memcpy(&o, q + 2, 8); if (!o || hi < lo) return 0; const u16 *t = edit_text(w); if (uni) { memcpy(o, t + lo, (size_t)(hi - lo) * 2); ((u16 *)(void *)o)[hi - lo] = 0; return (u64)(hi - lo); } const size_t k = hi > lo ? w2a(t + lo, hi - lo, NULL, 0) : 0; if (k) w2a(t + lo, hi - lo, (char *)o, k + 1); o[k] = 0; return k; } // EM_GETTEXTRANGE
+    case 0x45f: { const u32 *g = (const u32 *)wp; if (!g) return 0x80070057u; int n = len; const u16 *t = edit_text(w); if (!(g[0] & 1)) for (int i = 0; i < len; i++) n -= t[i] == '\r' && t[i + 1] == '\n'; return (u64)(g[0] & 16 ? n * (g[1] == 1200 ? 2 : 1) : n); } // EM_GETTEXTLENGTHEX, GTL_USECRLF 1, GTL_NUMBYTES 16
+    case 0x461: { const u32 *g = (const u32 *)wp; const bool wide = g && g[1] == 1200, sel = g && g[0] & 2; u16 *t = wide ? wdup((const u16 *)lp) : a2wdup(lp ? (const char *)lp : ""); if (t && !memcmp(t, u"{\\rtf", 10)) { char *x = malloc(wlen(t) * 4 + 1); if (x) { w2a(t, -1, x, wlen(t) * 4 + 1); u16 *z = rtf_text(x, strlen(x)); free(t); t = z; free(x); } } send(h, sel ? 0xc2 : WM_SETTEXT, 0, t); free(t); return 1; } // EM_SETTEXTEX, ST_SELECTION 2
+    case 0x445: r = e->events; e->events = (u32)lp; return r;                                               // EM_SETEVENTMASK
+    case 0x43b: return e->events;                                                                             // EM_GETEVENTMASK
+    case 0x444: case 0x447: case 0x45b: return 1;                                                             // EM_SETCHARFORMAT, EM_SETPARAFORMAT, EM_AUTOURLDETECT: khung chữ một kiểu
+    case 0x43a: { u32 *f = (u32 *)lp; if (!f || f[0] < 60) return 0; const FontInfo i = gdi_font_info(edit_font(w)); f[1] = 0xe000001f; f[2] = 0; f[3] = (u32)i.height * 15; f[4] = 0; f[5] = 0; return f[1]; } // EM_GETCHARFORMAT
+    case 0x442: return e->sel0 == e->sel1 ? 0 : abs(e->sel0 - e->sel1) > 1 ? 5 : 1;                              // EM_SELECTIONTYPE: SEL_TEXT, SEL_MULTICHAR
+    case 0x432: return !(w->style & 0x800) && gcall(api_address("user32", "IsClipboardFormatAvailable"), 1, (u64)13) != 0; // EM_CANPASTE
+    case 0x44d: case 0x44e: return w->style & 0x800;                                                          // EM_SETOPTIONS, EM_GETOPTIONS
     case 0x449: { // EM_STREAMIN: chữ thuần, hoặc RTF đã bỏ định dạng
         struct { u64 cookie; u32 err, pad; u64 fn; } *es = (void *)lp; char *buf = NULL; size_t n = 0, cap = 0; u8 *chunk = malloc(4096); i32 got = 1;
         while (chunk && got > 0) { got = 0; es->err = (u32)gcall(es->fn, 4, es->cookie, (u64)chunk, (u64)4096, (u64)&got); if (es->err || got <= 0) break; if (n + (size_t)got + 2 > cap) { cap = (n + (size_t)got) * 2 + 2; char *q = realloc(buf, cap); if (!q) break; buf = q; } memcpy(buf + n, chunk, (size_t)got); n += (size_t)got; }

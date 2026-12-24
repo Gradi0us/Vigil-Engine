@@ -476,10 +476,6 @@ F(CreateBindCtx) { if (P(u64, 1)) *P(u64, 1) = 0; return E_NOTIMPL; }
 F(MkParseDisplayName) { if (P(u64, 3)) *P(u64, 3) = 0; return 0x800401E4u; } // MK_E_SYNTAX
 F(CreateItemMoniker) { if (P(u64, 2)) *P(u64, 2) = 0; return E_NOTIMPL; }
 F(CreateFileMoniker) { if (P(u64, 1)) *P(u64, 1) = 0; return E_NOTIMPL; }
-F(StgCreateDocfile) { if (P(u64, 3)) *P(u64, 3) = 0; return E_NOTIMPL; }
-F(StgCreateStorageEx) { if (P(u64, 7)) *P(u64, 7) = 0; return E_NOTIMPL; }
-F(StgOpenStorage) { if (P(u64, 5)) *P(u64, 5) = 0; return E_NOTIMPL; }
-F(StgOpenStorageEx) { if (P(u64, 7)) *P(u64, 7) = 0; return E_NOTIMPL; }
 F(StgIsStorageFile) { char n[2048], h[4096]; u8 b[8] = { 0 }; w2a(P(u16, 0), -1, n, sizeof(n)); FILE *f = path_host(n, h, sizeof(h)) ? fopen(h, "re") : NULL; if (!f) return 0x80030002u; size_t k = fread(b, 1, 8, f); fclose(f); return k == 8 && !memcmp(b, "\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", 8) ? S_OK : S_FALSE; }
 F(OleRun) { return S_OK; }
 F(OleIsRunning) { return 1; }
@@ -692,12 +688,14 @@ static bool num_text(const u16 *w, u32 n, double *d, i64 *i, bool *whole) { // s
     *d = strtod(p, &e); if (*e) return false;
     *whole = !strpbrk(p, ".eE"); *i = *whole ? (i64)strtoll(p, NULL, 10) : 0; return true;
 }
+u32 var_dec_change(void *out, u16 to, const void *in, u16 from) __attribute__((weak)); // nt_them_cuaso2_var.c: DECIMAL
 static i64 round_even(double v) { return (i64)nearbyint(v); } // Windows làm tròn về số chẵn
 static u32 var_change(Var *out, const Var *src, u16 vt) {
     Var v, r = { .vt = vt }; u32 e = var_deref(&v, src); double d = 0; i64 i = 0; u64 u = 0; bool real = false, big = false;
     if (e) return e;
     if (v.vt == vt) { Var t = { 0 }; if ((e = var_copy(&t, &v))) return e; if (out == src || out->vt) var_clear(out); *out = t; return S_OK; }
     if ((v.vt | vt) & VT_ARRAY || !vt_ok(vt)) return DISP_E_TYPEMISMATCH;
+    if ((v.vt == VT_DECIMAL || vt == VT_DECIMAL) && v.vt != VT_NULL && var_dec_change) { Var t = { 0 }; if ((e = var_dec_change(vt == VT_DECIMAL ? (void *)&t : (void *)&t.q, vt, v.vt == VT_DECIMAL ? (const void *)&v : (const void *)&v.q, v.vt))) return e; t.vt = vt; if (out != src || !(src->vt & VT_BYREF)) var_clear(out); *out = t; return S_OK; }
     switch (v.vt) {
     case VT_EMPTY: break;
     case VT_NULL: return DISP_E_TYPEMISMATCH;
@@ -885,19 +883,11 @@ F(PSStringFromPropertyKey) { char t[60]; const PropKey *k = P(PropKey, 0); guid_
 F(PSPropertyKeyFromString) { char t[80]; w2a(P(u16, 0), -1, t, sizeof(t)); PropKey k; char *e; if (strlen(t) < 40) return E_INVALIDARG; char keep = t[38]; t[38] = 0; bool ok = guid_parse(t, &k.fmt); t[38] = keep; k.pid = (u32)strtoul(t + 38 + strspn(t + 38, " ,"), &e, 10); if (!ok || *e) return E_INVALIDARG; *P(PropKey, 1) = k; return S_OK; }
 F(PSGetNameFromPropertyKey) { if (P(u64, 1)) *P(u64, 1) = 0; return 0x8002802Bu; } // TYPE_E_ELEMENTNOTFOUND
 F(PSGetPropertyKeyFromName) { return 0x8002802Bu; }
-F(PSCreateMemoryPropertyStore) { if (P(u64, 1)) *P(u64, 1) = 0; return E_NOTIMPL; }
 F(PSGetPropertyDescription) { if (P(u64, 2)) *P(u64, 2) = 0; return 0x8002802Bu; }
 
 // ======== cfgmgr32: cây thiết bị trống ========
 
 enum { CR_NO_SUCH_DEVNODE = 13, CR_INVALID_NOTIFY = 0x1d };
-F(CM_none) { return CR_NO_SUCH_DEVNODE; }
-F(CM_list_size) { *P(u32, 0) = 1; return 0; }
-static u64 cm_list(Cpu *c, int i, bool w) { if (!U32(i + 1)) return 0x1a; if (w) *P(u16, i) = 0; else *P(u8, i) = 0; return 0; }
-F(CM_Get_Device_Interface_ListA) { return cm_list(c, 2, false); }
-F(CM_Get_Device_Interface_ListW) { return cm_list(c, 2, true); }
-F(CM_Get_Device_ID_ListA) { return cm_list(c, 1, false); }
-F(CM_Get_Device_ID_ListW) { return cm_list(c, 1, true); }
 F(CM_Register_Notification) { if (P(u64, 3)) *P(u64, 3) = 0x434D4E; return 0; } // không có thiết bị nào cắm vào rút ra để báo
 F(CM_Unregister_Notification) { return arg(c, 0) == 0x434D4E ? 0 : CR_INVALID_NOTIFY; }
 F(CM_MapCrToWin32Err) { return U32(0) ? U32(1) : 0; }
@@ -1039,7 +1029,7 @@ const Api api_com[] = {
     O(CoGetCurrentLogicalThreadId) O(CoGetTreatAsClass) O(CoTreatAsClass) O(CoGetPSClsid) O(CoRegisterPSClsid) O(CoGetContextToken) O(CoGetObjectContext) O(CoGetDefaultContext)
     O(CoIncrementMTAUsage) O(CoDecrementMTAUsage) O(CoEnableCallCancellation) O(CoDisableCallCancellation) O(CoCancelCall) O(CoTestCancel) O(CoFileTimeNow) O(CoWaitForMultipleHandles)
     O(CoWaitForMultipleObjects) O(CoGetInstanceFromFile) O(CoGetObject) O(GetRunningObjectTable) O(CreateBindCtx) O(MkParseDisplayName) O(CreateItemMoniker) O(CreateFileMoniker)
-    O(StgCreateDocfile) O(StgCreateStorageEx) O(StgOpenStorage) O(StgOpenStorageEx) O(StgIsStorageFile) O(OleRun) O(OleIsRunning) O(OleSetContainedObject) O(OleDuplicateData)
+    O(StgIsStorageFile) O(OleRun) O(OleIsRunning) O(OleSetContainedObject) O(OleDuplicateData)
     O(ReleaseStgMedium) O(RegisterDragDrop) O(RevokeDragDrop) O(DoDragDrop) O(OleFlushClipboard) O(OleSetClipboard) O(OleGetClipboard) O(OleIsCurrentClipboard) O(OleTranslateColor)
     O(PropVariantClear) O(FreePropVariantArray) O(PropVariantCopy)
     CB(WindowsCreateString) CB(WindowsCreateStringReference) CB(WindowsDeleteString) CB(WindowsDuplicateString) CB(WindowsGetStringLen) CB(WindowsGetStringRawBuffer) CB(WindowsIsStringEmpty)
@@ -1079,13 +1069,13 @@ const Api api_com[] = {
     OA(VarUI8FromBool) OA(VarUI8FromI1) OA(VarUI8FromUI2) OA(VarUI8FromUI4)
     PS(PropVariantToStringAlloc) PS(PropVariantToString) PS(PropVariantToUInt32) PS(PropVariantToInt32) PS(PropVariantToUInt64) PS(PropVariantToInt64) PS(PropVariantToDouble) PS(PropVariantToBoolean)
     PS(PropVariantToUInt32WithDefault) PS(PropVariantToInt32WithDefault) PS(PropVariantToBooleanWithDefault) PS(PropVariantToGUID) PS(PSStringFromPropertyKey) PS(PSPropertyKeyFromString)
-    PS(PSGetNameFromPropertyKey) PS(PSGetPropertyKeyFromName) PS(PSCreateMemoryPropertyStore) PS(PSGetPropertyDescription)
-    CM(CM_Get_Device_Interface_ListA, CM_Get_Device_Interface_ListA) CM(CM_Get_Device_Interface_ListW, CM_Get_Device_Interface_ListW) CM(CM_Get_Device_ID_ListA, CM_Get_Device_ID_ListA) CM(CM_Get_Device_ID_ListW, CM_Get_Device_ID_ListW)
+    PS(PSGetNameFromPropertyKey) PS(PSGetPropertyKeyFromName) PS(PSGetPropertyDescription)
+       
     CM(CM_Register_Notification, CM_Register_Notification) CM(CM_Unregister_Notification, CM_Unregister_Notification) CM(CM_MapCrToWin32Err, CM_MapCrToWin32Err)
-    CM(CM_Get_Device_Interface_List_SizeA, CM_list_size) CM(CM_Get_Device_Interface_List_SizeW, CM_list_size) CM(CM_Get_Device_ID_List_SizeA, CM_list_size) CM(CM_Get_Device_ID_List_SizeW, CM_list_size)
-    CM(CM_Locate_DevNodeA, CM_none) CM(CM_Locate_DevNodeW, CM_none) CM(CM_Get_Parent, CM_none) CM(CM_Get_Child, CM_none) CM(CM_Get_Sibling, CM_none) CM(CM_Get_DevNode_Status, CM_none)
-    CM(CM_Get_Device_IDA, CM_none) CM(CM_Get_Device_IDW, CM_none) CM(CM_Get_Device_ID_Size, CM_none) CM(CM_Get_DevNode_PropertyW, CM_none) CM(CM_Get_DevNode_Registry_PropertyA, CM_none)
-    CM(CM_Get_DevNode_Registry_PropertyW, CM_none) CM(CM_Get_Device_Interface_PropertyW, CM_none) CM(CM_Open_DevNode_Key, CM_none) CM(CM_Reenumerate_DevNode, CM_none) CM(CM_Request_Device_EjectW, CM_none)
+       
+         
+        
+        
     { "shell32", "SHGetMalloc", f_CoGetMallocOnly, NULL },
     { NULL, NULL, NULL, NULL }
 };

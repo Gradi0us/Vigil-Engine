@@ -155,6 +155,8 @@ API(user32_LoadStringW) { return load_string(c, true); }
 
 static struct { const u8 *e; int n, step; } accels[64]; static int accel_n; // mỗi mục: cờ, phím, lệnh (u16); trong tài nguyên thêm 2 byte đệm
 static u64 accel_add(const u8 *e, int n, int step) { if (!e || accel_n >= 64) return 0; accels[accel_n].e = e; accels[accel_n].n = n; accels[accel_n].step = step; return 0x70001 + (u64)accel_n++; }
+int gui_accel(u64 h, const u8 **e, int *step); // nt_them_cuaso2_win.c: CopyAcceleratorTable
+int gui_accel(u64 h, const u8 **e, int *step) { const u64 k = h - 0x70001; if (k >= (u64)accel_n) return -1; *e = accels[k].e; *step = accels[k].step; return accels[k].n; }
 static u64 load_accel(Cpu *c, bool wide) { u16 *t; u32 n = 0; u64 id = res_name(arg(c, 1), wide, &t); const u8 *p = resource(arg(c, 0), 9, id, &n); free(t); return accel_add(p, (int)(n / 8), 8); }
 API(user32_LoadAcceleratorsA) { return load_accel(c, false); }
 API(user32_LoadAcceleratorsW) { return load_accel(c, true); }

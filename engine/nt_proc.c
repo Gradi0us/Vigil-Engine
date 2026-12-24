@@ -913,7 +913,8 @@ static u64 call_pipe(Cpu *c, bool w) {
 }
 F(CallNamedPipeA) { return call_pipe(c, false); }
 F(CallNamedPipeW) { return call_pipe(c, true); }
-bool pipe_flush(File *f) { int n = 1; while (f->fd >= 0 && !ioctl(f->fd, TIOCOUTQ, &n) && n > 0) { struct pollfd q = { f->fd, 0, 0 }; if (poll(&q, 1, 0) > 0 && (q.revents & POLLHUP)) return false; wait_objs(0, NULL, false, deadline_ms(1), false); } return true; }
+// Đầu kia đóng: chỉ hỏng khi còn dữ liệu chưa ai đọc (nhân báo ECONNRESET). Đọc hết rồi mới đóng là việc thường
+bool pipe_flush(File *f) { int n = 1; while (f->fd >= 0 && !ioctl(f->fd, TIOCOUTQ, &n) && n > 0) { struct pollfd q = { f->fd, 0, 0 }; if (poll(&q, 1, 0) > 0 && (q.revents & POLLHUP)) { int e = 0; socklen_t l = sizeof e; if (!getsockopt(f->fd, SOL_SOCKET, SO_ERROR, &e, &l) && !e) return true; errno = EPIPE; return false; } wait_objs(0, NULL, false, deadline_ms(1), false); } return true; }
 F(CreatePipe) { // cặp socket thay cho pipe(): xem trước được nội dung bằng PeekNamedPipe
     int p[2], size = (int)U32(3); if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, p)) { set_errno_err(c); return 0; }
     shutdown(p[0], SHUT_WR); if (size > 212992) setsockopt(p[1], SOL_SOCKET, SO_SNDBUF, &size, sizeof(size));

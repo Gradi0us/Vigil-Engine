@@ -951,6 +951,7 @@ static u64 dib_colors(const DibHead *h, u32 *bytes) { // chỗ bắt đầu đi�
 static bool dib_view(Surf *o, const DibHead *h, const void *bits, bool pal_index, const DC *d) {
     memset(o, 0, sizeof(*o));
     const u8 *after = (const u8 *)h + h->size;
+    if ((h->size == 12 ? ((const u16 *)h)[5] : h->bpp) > 32) return false; // o->bpp chỉ 8 bit: 0x108 sẽ thành 8 và đọc một bảng màu không có
     if (h->size == 12) {
         const u16 *k = (const u16 *)(const void *)((const u8 *)h + 4);
         o->w = k[0]; o->h = k[1]; o->bpp = (u8)k[3]; o->bottom_up = true;
