@@ -1,5 +1,6 @@
 // Phần máy của màn hình ảo: đồng hồ, sổ khung, nhịp trình, backend headless (ghi ảnh, phát lại thao tác), thống kê.
 #define GUI_INTERNAL
+#include <unistd.h>
 #include "screen.h"
 #include <errno.h>
 #include <math.h>
@@ -248,7 +249,16 @@ static pthread_mutex_t pad_lock = PTHREAD_MUTEX_INITIALIZER;
 bool vigil_pad_read(int index, u32 *packet, void *xinput_gamepad) __attribute__((weak)); // Android và backend khác đưa tay cầm thật vào
 void vigil_pad_rumble(int index, u16 low, u16 high) __attribute__((weak));
 
+static void pad_set(const PadStep *s) { // đang giữ pad_lock
+    const int p = s->pad;
+    if (s->what < 16) sim[p].buttons = (u16)((sim[p].buttons & ~(1 << s->what)) | s->v << s->what);
+    else if (s->what < 18) sim[p].trig[s->what - 16] = (u8)MIN(MAX(s->v, 0), 255);
+    else if (s->what < 22) sim[p].axis[s->what - 18] = (i16)MIN(MAX(s->v, -32768), 32767);
+    sim[p].on = s->what < 22 || s->v; sim[p].packet++;
+}
+#define PAD_NOW UINT64_MAX
 static void pad_add(u64 at, int pad, int what, int v) {
+    if (at == PAD_NOW) { pthread_mutex_lock(&pad_lock); pad_set(&(PadStep){ 0, (u8)pad, (u8)what, v }); pthread_mutex_unlock(&pad_lock); return; }
     PadStep *p = realloc(pad_step, (size_t)(pad_steps + 1) * sizeof(*p));
     if (!p) return;
     pad_step = p;
@@ -275,11 +285,7 @@ bool screen_pad_read(int i, u32 *packet, void *out) { // như vigil_pad_read; k�
     gui_lock(); screen_idle(); const double now = (double)screen_frames() + script_skew; gui_unlock();
     pthread_mutex_lock(&pad_lock);
     for (; pad_at < pad_steps && (double)pad_step[pad_at].frame <= now; pad_at++) {
-        const PadStep *s = &pad_step[pad_at]; const int p = s->pad;
-        if (s->what < 16) sim[p].buttons = (u16)((sim[p].buttons & ~(1 << s->what)) | s->v << s->what);
-        else if (s->what < 18) sim[p].trig[s->what - 16] = (u8)MIN(MAX(s->v, 0), 255);
-        else if (s->what < 22) sim[p].axis[s->what - 18] = (i16)MIN(MAX(s->v, -32768), 32767);
-        sim[p].on = s->what < 22 || s->v; sim[p].packet++;
+        pad_set(&pad_step[pad_at]);
     }
     const bool on = sim[i].on;
     if (on) { u8 *o = out; *packet = sim[i].packet; memcpy(o, &sim[i].buttons, 2); memcpy(o + 2, sim[i].trig, 2); memcpy(o + 4, sim[i].axis, 8); }
@@ -296,7 +302,30 @@ void screen_pad_rumble(int i, u16 low, u16 high) {
     if (!same) log_api("tay cầm %d rung %u %u", i, low, high);
 }
 
+// VIGIL_LIVE=tệp: điều khiển lúc đang chạy, mỗi lần đọc phần mới thêm vào cuối tệp.
+// "pad số nút down|up|press|giá-trị", "shot N" (chụp khung kế vào %d của VIGIL_SHOT), "frames" (in số khung và giờ)
+static _Atomic u64 shot_now;
+static void *live(void *path) {
+    long at = 0;
+    for (;; usleep(20000)) {
+        FILE *f = fopen(path, "r"); char line[128]; if (!f) continue;
+        fseek(f, at, SEEK_SET);
+        while (fgets(line, sizeof line, f) && strchr(line, '\n')) {
+            at = ftell(f); char *press = strstr(line, "press");
+            if (!strncmp(line, "pad ", 4) && press) { strcpy(press, "down"); pad_line(PAD_NOW, line + 4); usleep(150000); strcpy(press, "up"); pad_line(PAD_NOW, line + 4); usleep(50000); }
+            else if (!strncmp(line, "pad ", 4)) pad_line(PAD_NOW, line + 4);
+            else if (!strncmp(line, "shot ", 5)) atomic_store(&shot_now, strtoull(line + 5, NULL, 10));
+            else if (!strncmp(line, "ram", 3)) { extern void ram_report(FILE *f); ram_report(stderr); }
+            else if (!strncmp(line, "malloc", 6)) { extern int malloc_info(int, FILE *); const char *to = getenv("VIGIL_MALLOC"); FILE *h = to ? fopen(to, "wb") : NULL; if (h) { malloc_info(0, h); fclose(h); } } // từng cỡ khối đang giữ
+            else if (!strncmp(line, "frames", 6)) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); fprintf(stderr, "khung %llu lúc %.3f\n", (unsigned long long)screen_frames(), (double)t.tv_sec + (double)t.tv_nsec / 1e9); }
+        }
+        fclose(f);
+    }
+    return NULL;
+}
 static void script_load(void) {
+    const char *lp = getenv("VIGIL_LIVE"); pthread_t lt;
+    if (lp && *lp && !pthread_create(&lt, NULL, live, (void *)lp)) { pthread_detach(lt); pad_add(0, 0, 22, 1); }
     const char *path = getenv("VIGIL_INPUT");
     FILE *f = path && *path ? fopen(path, "r") : NULL;
     char line[512];
@@ -362,10 +391,11 @@ bool screen_auto(void) { // hộp thoại chặn tự trả lời: khi không c�
 
 static bool head_open(int w, int h) { (void)w; (void)h; return true; }
 static void head_present(const u32 *px, int w, int h, int pitch, u64 frame) {
-    for (int i = 0; i < shots; i++) {
-        if (shot[i] != frame) continue;
+    u64 asked = atomic_exchange(&shot_now, 0);
+    for (int i = asked ? -1 : 0; i < shots; i++) {
+        if (i >= 0 && shot[i] != frame) continue;
         char path[1200], *mark = strstr(shot_path, "%d");
-        if (mark) snprintf(path, sizeof(path), "%.*s%llu%s", (int)(mark - shot_path), shot_path, (unsigned long long)frame, mark + 2);
+        if (mark) snprintf(path, sizeof(path), "%.*s%llu%s", (int)(mark - shot_path), shot_path, (unsigned long long)(i < 0 ? asked : frame), mark + 2);
         else snprintf(path, sizeof(path), "%s", shot_path);
         if (!screen_write(path, px, w, h, pitch)) fprintf(stderr, "vigil: không ghi được %s\n", path);
     }

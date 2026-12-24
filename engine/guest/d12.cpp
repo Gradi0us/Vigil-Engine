@@ -420,6 +420,22 @@ static void t_bc(void) { // ảnh nén BC: nạp từng mức, vùng con, đọc
         t->Release(); t2->Release(); u->Release(); up->Release(); rb->Release();
     }
 }
+static void t_reuse(void) { // danh sách lệnh ghi lại ngay sau khi nộp, bộ cấp Reset trước hay sau danh sách, danh sách bị bỏ giữa chừng: mỗi lượt chép phải ra đúng số của nó
+    enum { N = 600, L = 5 }; printf("Dùng lại command buffer\n"); static UINT src[N]; for (UINT i = 0; i < N; i++) src[i] = i * 2654435761u + 7; ID3D12Resource *up = upload(src, sizeof src), *rb = readback(sizeof src);
+    ID3D12CommandAllocator *a[L]; ID3D12GraphicsCommandList *l[L]; bool ok = true;
+    for (UINT k = 0; k < L; k++) { OK(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, ID(ID3D12CommandAllocator, &a[k]))); OK(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, a[k], NULL, ID(ID3D12GraphicsCommandList, &l[k]))); }
+    for (UINT i = 0; i < N; i++) {
+        UINT k = i % L; l[k]->CopyBufferRegion(rb, i * 4ull, up, i * 4ull, 4); ok &= SUCCEEDED(l[k]->Close()); ID3D12CommandList *x = l[k]; queue->ExecuteCommandLists(1, &x); queue->Signal(fence, ++mark);
+        if (i % 41 == 40) { // mọi việc xong: bộ cấp về đầu trước, danh sách mở lại sau
+            wait(mark); ok &= SUCCEEDED(a[k]->Reset());
+        } else if (i % 97 == 50) { // bỏ hẳn danh sách ngay lúc GPU có thể còn đang chạy nó, rồi tạo cái khác trên cùng bộ cấp
+            l[k]->Release(); ok &= SUCCEEDED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, a[k], NULL, ID(ID3D12GraphicsCommandList, &l[k]))); continue;
+        }
+        ok &= SUCCEEDED(l[k]->Reset(a[k], NULL)); // cùng bộ cấp chưa Reset: lệnh cũ còn trên GPU không được hỏng
+    }
+    wait(mark); check(ok, "mọi lần Reset, Close đều được"); UINT *m = NULL, bad_at = N; if (OK(rb->Map(0, NULL, (void **)&m))) { for (UINT i = 0; i < N; i++) if (m[i] != src[i]) { bad_at = i; break; } rb->Unmap(0, NULL); } check(bad_at == N, "%d lượt chép qua %d danh sách, sai đầu tiên ở %u", (int)N, (int)L, bad_at);
+    ID3D12CommandAllocator *z = NULL; dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, ID(ID3D12CommandAllocator, &z)); ok = z != NULL; for (UINT k = 0; k < L; k++) { l[k]->Close(); ok &= SUCCEEDED(l[k]->Reset(z, NULL)) && SUCCEEDED(l[k]->Close()); a[k]->Release(); } check(ok, "danh sách chuyển sang bộ cấp khác, bộ cấp cũ bỏ đi"); for (UINT k = 0; k < L; k++) l[k]->Release(); z->Release(); up->Release(); rb->Release();
+}
 int main(int argc, char **argv) {
     SetConsoleOutputCP(CP_UTF8); if (!OK(D3D12CreateDevice(NULL, D3D_FEATURE_LEVEL_11_0, ID(ID3D12Device, &dev)))) return 1; D3D12_COMMAND_QUEUE_DESC qd = {}; OK(dev->CreateCommandQueue(&qd, ID(ID3D12CommandQueue, &queue))); qd.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE; OK(dev->CreateCommandQueue(&qd, ID(ID3D12CommandQueue, &queue2))); OK(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, ID(ID3D12CommandAllocator, &al))); OK(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, al, NULL, ID(ID3D12GraphicsCommandList, &list))); OK(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, ID(ID3D12Fence, &fence))); event = CreateEventA(NULL, FALSE, FALSE, NULL);
     views = heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 64, true); samps = heap(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 8, true); rtvs = heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 8, false); dsvs = heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 2, false); cpu = heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4, false); vstep = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV); rstep = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV); vc = views->GetCPUDescriptorHandleForHeapStart(); vg = views->GetGPUDescriptorHandleForHeapStart(); rc = rtvs->GetCPUDescriptorHandleForHeapStart(); dc = dsvs->GetCPUDescriptorHandleForHeapStart(); cc = cpu->GetCPUDescriptorHandleForHeapStart();
@@ -431,6 +447,6 @@ int main(int argc, char **argv) {
         { { -1, 1, 0.5f, 1 }, { 0, 0, 0, 1 } }, { { 1, 1, 0.5f, 1 }, { 1, 0, 0, 1 } }, { { -1, -1, 0.5f, 1 }, { 0, 1, 0, 1 } }, { { 1, 1, 0.5f, 1 }, { 1, 0, 0, 1 } }, { { 1, -1, 0.5f, 1 }, { 1, 1, 0, 1 } }, { { -1, -1, 0.5f, 1 }, { 0, 1, 0, 1 } } };
     vb = upload(v, sizeof(v)); vbv = { vb->GetGPUVirtualAddress(), sizeof(v), sizeof(Vert) };
     if (argc > 1 && !strcmp(argv[1], "do")) { t_bench(); return bad; }
-    t_device(); t_root(); t_draw(); t_bind(); t_compute(); t_copy(); t_sync(); t_more(); t_new(); t_hlsl(); if (compile) { t_stage(); t_lean(); } t_bc();
+    t_device(); t_root(); t_draw(); t_bind(); t_compute(); t_copy(); t_sync(); t_reuse(); t_more(); t_new(); t_hlsl(); if (compile) { t_stage(); t_lean(); } t_bc();
     printf("%s: %d đạt, %d sai\n", bad ? "SAI" : "đạt", good, bad); fflush(stdout); return bad ? 1 : 0;
 }

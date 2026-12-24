@@ -4,7 +4,7 @@ import android.view.Surface
 
 /** Cửa vào engine (vigil_android.c). Mỗi tiến trình chạy được một chương trình; chương trình xong là cả tiến trình kết thúc. */
 object Engine {
-    interface Listener { fun rumble(pad: Int, low: Int, high: Int) }
+    interface Listener { fun rumble(pad: Int, low: Int, high: Int); fun renew() }
     @Volatile var listener: Listener? = null
 
     const val DOWN = 0
@@ -38,13 +38,14 @@ object Engine {
     @JvmStatic external fun optReport(): ByteArray?
     @JvmStatic external fun sound(): IntArray?
 
-    // Engine gọi hai hàm này từ luồng của nó
+    // Engine gọi ba hàm này từ luồng của nó
     @JvmStatic fun onLog(utf8: ByteArray) {} // đã có trong tệp nhật ký và logcat
     @JvmStatic fun onRumble(pad: Int, low: Int, high: Int) { listener?.rumble(pad, low, high) }
+    @JvmStatic fun onRenew() { listener?.renew() }
 
-    class Opt(val name: String, val def: Boolean, val live: Boolean, val on: Boolean, val hits: Long, val what: String)
+    class Opt(val name: String, val def: Boolean, val live: Boolean, val on: Boolean, val hits: Long, val what: String, val fast: Boolean)
     fun optList(): List<Opt> = opts()?.toString(Charsets.UTF_8)?.lines()?.mapNotNull { row ->
         val f = row.split('\t')
-        if (f.size < 6) null else Opt(f[0], f[1] == "1", f[2] == "1", f[3] == "1", f[4].toLongOrNull() ?: 0, f[5])
+        if (f.size < 8 || f[7] != "1") null else Opt(f[0], f[1] == "1", f[2] == "1", f[3] == "1", f[4].toLongOrNull() ?: 0, f[5], f[6] == "1")
     } ?: emptyList()
 }

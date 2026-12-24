@@ -176,17 +176,21 @@ class MainActivity : Activity() {
     // ---- tối ưu ----
     private fun tune() {
         page.addView(row(button("Đo nhanh") { measure(false) }, button("Đo từng công tắc") { measure(true) }, button("Dừng") { stop = true }, button("Gửi bảng") { send("last-tune") }))
-        page.addView(label("Các công tắc dưới đây áp cho lần mở chương trình sau. Không công tắc nào đổi hình hay giảm chất lượng.", 12f))
+        page.addView(label("Các công tắc dưới đây áp cho lần mở chương trình sau. Trừ gpu.astc, không công tắc nào đổi hình.", 12f))
         val rows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val p = Store.prefs(this)
         rows.addView(Switch(this).apply { text = "Gợi ý hiệu năng cho Android (ADPF)\ncần Android 13 trở lên"; isChecked = p.getBoolean("hint", true); setOnCheckedChangeListener { _, on -> p.edit().putBoolean("hint", on).apply() } })
         val list = try { Engine.optList() } catch (e: UnsatisfiedLinkError) { rows.addView(label("Không nạp được engine: ${e.message}")); emptyList() }
+        rows.addView(Switch(this).apply {
+            text = "HIỆU NĂNG CAO\nBật cùng lúc: ${list.filter { it.fast }.joinToString(", ") { it.name }}. Không đổi hình. Nóng máy và tốn pin hơn"; textSize = 16f; setPadding(0, dp(10), 0, dp(10))
+            isChecked = Store.fast(context); setOnCheckedChangeListener { _, on -> Store.setFast(context, on); for (o in list) if (o.fast) Store.setOpt(context, o.name, null); show() }
+        })
         for (o in list) rows.addView(Switch(this).apply {
             text = "${o.name}${if (o.def) "" else " (mặc định tắt)"}\n${o.what}"; setPadding(0, dp(6), 0, dp(6))
-            isChecked = Store.optChoice(context, o.name) ?: o.def
-            setOnCheckedChangeListener { _, on -> Store.setOpt(context, o.name, if (on == o.def) null else on) }
+            isChecked = Store.optChoice(context, o.name) ?: (o.def || o.fast && Store.fast(context))
+            setOnCheckedChangeListener { _, on -> Store.setOpt(context, o.name, if (on == (o.def || o.fast && Store.fast(context))) null else on) }
         })
-        rows.addView(button("Trả hết về mặc định") { for (o in list) Store.setOpt(this, o.name, null); show() })
+        rows.addView(button("Trả hết về mặc định") { Store.setFast(this, false); for (o in list) Store.setOpt(this, o.name, null); show() })
         page.addView(ScrollView(this).apply { addView(rows) }, LinearLayout.LayoutParams(-1, 0, 1f))
         page.addView(console(), LinearLayout.LayoutParams(-1, 0, 1f))
     }

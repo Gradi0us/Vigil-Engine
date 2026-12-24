@@ -4,6 +4,10 @@
 #include <stdarg.h>
 #include <stddef.h>
 #include <time.h>
+#include "bo_nho.h"
+#include "toi_uu.h"
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+static bool tight(const Dev *d) { return d && opt_on(OPT_MEM_BUDGET) && d->props.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU; } // GPU ăn chung RAM với game: ngân sách phải theo RAM thật
 
 #define LEN(a) ((int)(sizeof(a) / sizeof(*(a))))
 #define M(cls, n) static u64 cls##_##n(__attribute__((unused)) Cpu *c)
@@ -276,6 +280,7 @@ static void adapter_desc(const Adapter *a, void *out, int ver) { // DXGI_ADAPTER
         const bool own = v->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU; const u64 heap = (u64)v->gpu_memory_mb << 20; // GPU chung RAM với CPU: chia đôi, nửa coi như bộ nhớ riêng
         a2w(v->name, -1, d.name, 128);
         d.vendor = v->props.vendorID; d.device = v->props.deviceID; d.vram = own ? heap : heap / 2; d.shared = own ? 0 : heap / 2;
+        if (tight(v)) { RamInfo r; ram_info(&r); if (r.total / 4 && d.vram > r.total / 4) d.vram = r.total / 4; }
         for (u32 i = 0; own && i < v->mem.memoryHeapCount; i++) if (!(v->mem.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)) d.shared += v->mem.memoryHeaps[i].size;
     } else { a2w("Vigil Basic Display", -1, d.name, 128); d.flags = 2; }
     if (a->warp) { memset(d.name, 0, sizeof d.name); a2w("Microsoft Basic Render Driver", -1, d.name, 128); d.vendor = 0x1414; d.device = 0x8c; d.low = LUID_WARP; d.flags = 2; } // DXGI_ADAPTER_FLAG_SOFTWARE: chương trình nhận ra bằng các số này
@@ -301,6 +306,7 @@ static u64 local_budget(Dev *d) { // máy có VK_EXT_memory_budget thì hỏi th
         for (u32 i = 0; i < d->mem.memoryHeapCount; i++) if (d->mem.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT && d->mem.memoryHeaps[i].size > (d->mem.memoryHeaps[at].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT ? d->mem.memoryHeaps[at].size : 0)) at = i;
         if (b.heapBudget[at]) budget = b.heapBudget[at];
     }
+    if (tight(d)) { RamInfo r; ram_info(&r); const u64 room = dvk_memory_used() + r.avail / 2, most = r.total / 4; if (r.total) { budget = MIN(budget, MIN(room, most)); opt_count(OPT_MEM_BUDGET, 0); } }
     return budget;
 }
 M(adp, QueryVideoMemoryInfo) {

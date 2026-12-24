@@ -24,11 +24,14 @@
     X(MEM_SINGLE,  "mem.motban",   1, 0, "ảnh và buffer đồ hoạ chỉ giữ một bản, không giữ thêm bản của CPU") \
     X(MEM_FILE,    "mem.tep",      0, 0, "đọc tệp lớn bằng ánh xạ, trang sạch bỏ được mà khỏi tốn swap") \
     X(MEM_TRIM,    "mem.apluc",    1, 1, "máy sắp thiếu RAM thì dọn cache của engine theo thứ tự rẻ trước") \
+    X(MEM_BUDGET,  "mem.ngansach", 0, 0, "GPU chung RAM: báo cho game bộ nhớ đồ hoạ theo RAM thật của máy, để game tự chọn mức vừa") \
     X(MEM_FRAME,   "mem.khe",      1, 1, "dọn RAM trong khe trống của khung, không dọn giữa lúc game đang dựng hình") \
+    X(MEM_CMD,     "mem.lenh",     1, 0, "danh sách lệnh Direct3D 12 đã ghi lại thì trả command buffer cũ ngay khi GPU xong, không đợi bộ cấp Reset") \
+    X(MEM_JUNK,    "mem.huy",      1, 0, "bộ nhớ GPU đã bỏ thì chỉ đợi làn còn việc chưa nộp, không đợi cả làn đang rảnh") \
     X(MEM_TOGPU,   "mem.tepgpu",   1, 0, "tệp đi thẳng vào bộ nhớ GPU đọc được, không qua bản tạm") \
     X(CPU_X87,     "cpu.x87",      0, 0, "dịch thẳng phép tính x87 của EXE 32 bit thay vì gọi hàm") \
     X(CPU_MAP,     "cpu.anhxa",    0, 0, "chạy mã đã lưu ngay từ tệp ánh xạ: trang sạch, máy bỏ được mà không tốn swap") \
-    X(GPU_ASTC,    "gpu.astc",     0, 0, "GPU không đọc được ảnh BC: mã hoá lại sang ASTC cùng cỡ thay vì mở nén ra gấp 4 tới 8 lần. Có mất chút chất lượng, chỉ bật khi người dùng chọn") \
+    X(GPU_ASTC,    "gpu.astc",     0, 0, "GPU không đọc được ảnh BC: mã hoá lại sang ASTC cùng cỡ thay vì mở nén ra gấp 4 tới 8 lần. Giảm nhẹ chất lượng ảnh, chỉ bật khi người dùng chọn") \
     X(IO_DIR,      "io.thumuc",    1, 0, "nhớ danh sách thư mục, khỏi dò hoa thường mỗi lần mở tệp") \
     X(IO_AHEAD,    "io.doctruoc",  0, 1, "đọc trước tệp khi thấy đọc tuần tự") \
     X(GPU_MERGE,   "gpu.gop",      1, 1, "gộp các lượt vẽ cùng đích") \
@@ -63,6 +66,8 @@ void opt_report(FILE *f);
 void opt_load(const char *path);                  // đọc tệp cấu hình; không có tệp thì thôi. Không đụng công tắc đã đặt bằng VIGIL_OPT
 bool opt_pinned(int id);                          // người dùng đã đặt tay: nhạc trưởng không được đổi
 void opt_info(int id, const char **name, bool *def, bool *live);
+bool opt_fast(int id);                            // nằm trong mức "cao"
+bool opt_ready(int id);                           // false: mới đặt tên, chưa có mã
 
 // ---- nhịp khung (dieu_phoi.c) ----
 // Nơi trình khung (dxgi, d3d9, d3d12, opengl, vulkan) gọi. Mọi hàm rẻ và gọi được từ nhiều luồng. Mọi mốc giờ là ns của CLOCK_MONOTONIC.

@@ -19,7 +19,7 @@ object Tune {
     fun run(c: Context, each: Boolean, rounds: Int, stopped: () -> Boolean, say: (String) -> Unit): File {
         val dir = SelfTest.unpack(c); val opts = Engine.optList()
         val cases = LinkedHashMap<String, String>()
-        cases["tắt hết"] = "tat"; cases["mặc định"] = opts.joinToString(";") { "${it.name}=${if (it.def) 1 else 0}" }; cases["bật hết"] = "bat"
+        cases["tắt hết"] = "tat"; cases["mặc định"] = opts.joinToString(";") { "${it.name}=${if (it.def) 1 else 0}" }; cases["hiệu năng cao"] = cases["mặc định"] + ";cao"
         Store.optString(c).takeIf { it.isNotEmpty() }?.let { cases["bạn chọn"] = cases["mặc định"] + ";" + it }
         if (each) for (o in opts) cases[(if (o.def) "tắt riêng " else "bật riêng ") + o.name] = cases["mặc định"] + ";" + o.name + "=" + (if (o.def) 0 else 1)
         val b = StringBuilder(SelfTest.device(c)); val csv = StringBuilder("chuong_trinh,cau_hinh,luot,ma,ms,fps,cpu_ms_moi_khung\n")

@@ -132,6 +132,12 @@ class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputM
     }
     override fun surfaceDestroyed(h: SurfaceHolder) { Engine.surface(null) } // về khi khung đang chép đã xong
 
+    /** CPU đã vẽ lên mặt này nên Vulkan không nối được: ẩn rồi hiện lại để Android cấp mặt mới. */
+    override fun renew() = runOnUiThread {
+        screen.visibility = View.INVISIBLE
+        screen.post { screen.visibility = View.VISIBLE; screen.requestFocus(); if (drag) screen.requestPointerCapture() }
+    }
+
     // ---- rung: ưu tiên rung của chính tay cầm ----
     override fun rumble(pad: Int, low: Int, high: Int) {
         var v: Vibrator? = null

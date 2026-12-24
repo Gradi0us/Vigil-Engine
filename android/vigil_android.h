@@ -50,4 +50,5 @@ VIGIL_API int vigil_hinted(void);                       // số luồng đang đ
 void vigil_hint_start(void);
 void vigil_frame_shown(void);
 
+VIGIL_API void vigil_on_renew(void (*fn)(void *who), void *who); // engine cần mặt vẽ mới cho GPU: app huỷ mặt cũ rồi gọi lại vigil_surface
 VIGIL_API void vigil_on_rumble(void (*fn)(void *who, int index, int low, int high), void *who);

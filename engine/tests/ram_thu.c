@@ -106,8 +106,16 @@ static void do_canh(u64 mb, int rounds) {
     faults(&mi, &ma);
     printf("đổi cảnh tb %.0f ms, khung nặng nhất %.1f ms, lỗi trang lớn %llu, nhỏ %llu, giờ CPU %.0f ms\n", load / (rounds - 2), worst, (unsigned long long)(ma - ma0), (unsigned long long)(mi - mi0), cpu_ms() - c0);
 }
+static int do_cao(void) { // mức "cao" chỉ bật nhóm của nó, và công tắc viết sau vẫn thắng
+    char p[] = "/tmp/vgcaoXXXXXX"; int fd = mkstemp(p), bad = 0; if (fd < 0) return 1;
+    const char *t = "cao;nhip.dem=0\n"; bad += write(fd, t, strlen(t)) < 0; close(fd); opt_load(p); unlink(p);
+    for (int k = 0; k < OPT_COUNT; k++) { const char *n; bool def; opt_info(k, &n, &def, NULL); const bool want = k == OPT_SYNC_BUFFER ? false : opt_fast(k) || def; if (opt_on(k) != want) { bad++; printf("SAI %s\n", n); } if (opt_fast(k) && !opt_ready(k)) { bad++; printf("SAI %s chưa có mã\n", n); } }
+    if (opt_on(OPT_GPU_ASTC)) { bad++; printf("SAI gpu.astc đổi hình, không được nằm trong mức cao\n"); }
+    printf("mức cao: %d sai\n", bad); return bad;
+}
 int main(int argc, char **argv) {
     opt_init();
+    if (argc > 1 && !strcmp(argv[1], "cao")) return do_cao();
     if (argc > 1 && !strcmp(argv[1], "khe")) do_khe(argc > 2 ? atof(argv[2]) : 5, argc > 3 ? strtoull(argv[3], NULL, 10) : 64, argc > 4 ? atof(argv[4]) : 6);
     else if (argc > 1 && !strcmp(argv[1], "canh")) do_canh(argc > 2 ? strtoull(argv[2], NULL, 10) : 300, argc > 3 ? atoi(argv[3]) : 6);
     else if (argc > 1 && !strcmp(argv[1], "ve")) do_ve(argc > 2 ? strtoull(argv[2], NULL, 10) : 280, argc > 3 ? atoi(argv[3]) : 5);

@@ -53,7 +53,7 @@ static inline void fp_leave(u64 v) {
 #else
 #define SURFACE_EXT "VK_EXT_headless_surface"
 #endif
-void *gui_native_window(u64 hwnd) __attribute__((weak));
+void *gui_native_window(u64 hwnd) __attribute__((weak)); void gui_native_release(void) __attribute__((weak));
 
 static PFN_vkGetInstanceProcAddr gipa;
 static Dev the_dev, *ready;
@@ -287,6 +287,45 @@ bool dev_queue(Dev *d, int kind, VkQueue *q, u32 *family, pthread_mutex_t **mu) 
     if (kind < 0 || kind > 2 || !side_q[kind].on) return false;
     *q = side_q[kind].q; *family = side_q[kind].family; *mu = side_q[kind].mu; return true;
 }
+static pthread_mutex_t mem_mu = PTHREAD_MUTEX_INITIALIZER; // canh sổ bộ nhớ GPU
+// Driver tự khai từng khối GPU nó giữ và giữ cho loại đối tượng nào (VK_EXT_device_memory_report). Chỉ bật khi in thống kê.
+static _Atomic i64 drv_mem[64], drv_num[64]; static bool drv_on;
+static VKAPI_ATTR void VKAPI_CALL drv_note(const VkDeviceMemoryReportCallbackDataEXT *r, void *u) {
+    const u32 k = (u32)r->objectType < 63 ? (u32)r->objectType : 63; const bool add = r->type == VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_ALLOCATE_EXT, sub = r->type == VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_FREE_EXT;
+    // lúc trả, driver chỉ chắc chắn đưa mã khối: nhớ cỡ và loại theo mã
+    (void)u; static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; static struct Seen { struct Seen *next; u64 id, n; u32 k; } *tab[4096];
+    if (!add && !sub) return;
+    pthread_mutex_lock(&mu); struct Seen **q = &tab[r->memoryObjectId * 0x9E3779B97F4A7C15ull >> 52], *s; while (*q && (*q)->id != r->memoryObjectId) q = &(*q)->next;
+    if (add && !*q && (s = malloc(sizeof *s))) { *s = (struct Seen){ NULL, r->memoryObjectId, r->size, k }; *q = s; atomic_fetch_add(&drv_mem[k], (i64)s->n); atomic_fetch_add(&drv_num[k], 1); }
+    else if (sub && (s = *q)) { *q = s->next; atomic_fetch_sub(&drv_mem[s->k], (i64)s->n); atomic_fetch_sub(&drv_num[s->k], 1); free(s); }
+    pthread_mutex_unlock(&mu);
+}
+static void who_report(FILE *f);
+void dvk_driver_report(FILE *f) {
+    static const char *const nm[] = { "không rõ", "instance", "máy", "thiết bị", "hàng đợi", "semaphore", "command buffer", "fence", "bộ nhớ engine xin", "buffer", "ảnh", "event", "query pool", "buffer view", "image view", "shader module", "pipeline cache", "pipeline layout", "render pass", "pipeline", "set layout", "sampler", "descriptor pool", "descriptor set", "framebuffer", "command pool" };
+    if (!drv_on) return;
+    fprintf(f, "  driver GPU khai:"); for (u32 k = 0; k < 64; k++) if (atomic_load(&drv_num[k])) { if (k < LEN(nm)) fprintf(f, " %s", nm[k]); else fprintf(f, " loại %u", k); fprintf(f, " %.1f (%lld);", (double)atomic_load(&drv_mem[k]) / 1048576.0, (long long)atomic_load(&drv_num[k])); }
+    fprintf(f, " (MB, số khối)\n"); who_report(f);
+}
+// Khối đang sống xếp theo loại và cỡ: biết ngay chương trình xin gì mà tốn. Chỉ ghi khi in thống kê, canh bằng mem_mu.
+static struct { u64 size; int n; u8 ram, kind; } who[1024];
+static void who_note(u8 ram, u8 kind, u64 size, int add) {
+    if (!drv_on) return;
+    for (u32 i = (u32)((size * 4 + ram) * 0x9E3779B97F4A7C15ull >> 54), k = 0; k < LEN(who); k++, i = (i + 1) % LEN(who)) {
+        if (who[i].size && (who[i].size != size || who[i].ram != ram || who[i].kind != kind)) continue;
+        who[i].size = size; who[i].ram = ram; who[i].kind = kind; who[i].n += add; return;
+    }
+}
+static void who_report(FILE *f) {
+    static const char *const nm[] = { "GPU", "tải lên", "đọc về", "đọc về giữ Map" }; bool done[LEN(who)] = { false };
+    fprintf(f, "  khối đồ hoạ lớn nhất:"); pthread_mutex_lock(&mem_mu);
+    for (int row = 0; row < 24; row++) {
+        int b = -1; for (int i = 0; i < (int)LEN(who); i++) if (!done[i] && who[i].n > 0 && (b < 0 || who[i].size * (u64)who[i].n > who[b].size * (u64)who[b].n)) b = i;
+        if (b < 0) break;
+        done[b] = true; fprintf(f, " %s%s %.2f x %d = %.0f;", nm[who[b].kind & 3], who[b].ram == RAM_TEXTURE ? " (ảnh)" : "", (double)who[b].size / 1048576.0, who[b].n, (double)who[b].size * who[b].n / 1048576.0);
+    }
+    pthread_mutex_unlock(&mem_mu); fprintf(f, " (MB)\n");
+}
 static void dev_open(void) {
     Dev *d = &the_dev; u64 fp = fp_enter(); u32 n = 0; const char *why = NULL;
     pthread_mutex_init(&d->queue_mu, NULL);
@@ -297,11 +336,14 @@ static void dev_open(void) {
     if (!e) goto out;
     d->vkEnumerateDeviceExtensionProperties(d->phys, NULL, &n, e);
     features_ask(d, e, n);
+    const char *st = getenv("VIGIL_STATS"); static VkPhysicalDeviceDeviceMemoryReportFeaturesEXT mf = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEVICE_MEMORY_REPORT_FEATURES_EXT, .deviceMemoryReport = VK_TRUE }; static VkDeviceDeviceMemoryReportCreateInfoEXT mr = { .sType = VK_STRUCTURE_TYPE_DEVICE_DEVICE_MEMORY_REPORT_CREATE_INFO_EXT, .pNext = &mf, .pfnUserCallback = drv_note };
+    if (st && *st == '1' && ext_in(e, n, "VK_EXT_device_memory_report") && enabled_n < LEN(enabled)) { enabled[enabled_n++] = "VK_EXT_device_memory_report"; drv_on = true; }
     if (!have_surface) for (u32 i = 0; i < enabled_n; i++) if (!strcmp(enabled[i], "VK_KHR_swapchain")) enabled[i] = enabled[--enabled_n];
     free(e);
     if (!d->f13.dynamicRendering || !d->f13.synchronization2 || !d->f12.timelineSemaphore || !d->f12.hostQueryReset) { why = "driver Vulkan quá cũ (cần 1.3, hoặc 1.2 kèm dynamic rendering và synchronization2)"; goto out; }
     const float one[4] = { 1, .5f, .5f, .5f }; VkDeviceQueueCreateInfo q[16]; const u32 qn = queues_plan(d, q, one);
     VkDeviceCreateInfo i = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &fe.f2, .queueCreateInfoCount = qn, .pQueueCreateInfos = q, .enabledExtensionCount = enabled_n, .ppEnabledExtensionNames = enabled };
+    if (drv_on) { mf.pNext = (void *)i.pNext; i.pNext = &mr; }
     VkResult r = d->vkCreateDevice(d->phys, &i, NULL, &d->h);
     if (r) { why = "driver Vulkan từ chối tạo thiết bị"; log_api("vkCreateDevice: %d", r); goto out; }
 #define X(n) if (!(d->n = (PFN_##n)dev_proc(d, #n))) { why = "driver Vulkan thiếu hàm " #n; goto out; }
@@ -443,11 +485,10 @@ static void cache_tick(Dev *d, bool now) { // ghi đĩa ở luồng riêng, 10 g
 // Khối lớn cắt thành mảnh. Mỗi mảnh biết hai mảnh kề nó theo địa chỉ, mảnh trống nằm thêm trong giỏ theo cỡ (log2) của pool.
 // Bật mem.motban: cỡ khối lớn dần theo nhu cầu (khối mới không quá một phần tư số đang dùng), khối trống lâu trả về máy, chọn mảnh vừa khít nhất thay vì mảnh đầu tiên gặp.
 typedef struct Block Block;
-typedef struct Chunk { struct Chunk *prev, *next, *bprev, *bnext; Block *block; u64 off, size; u32 want; u8 free, ram; } Chunk; // want: phần thật sự xin, tính theo byte còn thiếu so với size
+typedef struct Chunk { struct Chunk *prev, *next, *bprev, *bnext; Block *block; u64 off, size; u32 want; u8 free, ram, kind; } Chunk; // want: phần thật sự xin, tính theo byte còn thiếu so với size
 typedef struct { Chunk *bin[40]; int empties; u64 total; Block *blocks; } Pool;
 struct Block { Pool *pool; Block *next; VkDeviceMemory mem; void *map; u64 size, used, idle; u32 type; float prio; }; // idle: ns lúc khối trống hẳn
 static Pool pools[VK_MAX_MEMORY_TYPES][3];                  // 0: ảnh, 1: buffer (và ảnh khi chung khối được), 2: vùng tạm của CPU, để riêng vì sống ngắn, nằm lẫn sẽ khoét lỗ giữa đồ sống lâu
-static pthread_mutex_t mem_mu = PTHREAD_MUTEX_INITIALIZER;
 static struct { u64 used, held, held_peak, pad, blocks, blocks_peak, allocs, frees; } ms; // canh bằng mem_mu. pad: phí vì canh lề và làm tròn
 u64 dvk_memory_used(void) { pthread_mutex_lock(&mem_mu); u64 n = ms.used; pthread_mutex_unlock(&mem_mu); return n; }
 void dvk_memory_stats(u64 out[8]) { pthread_mutex_lock(&mem_mu); memcpy(out, &ms, sizeof ms); pthread_mutex_unlock(&mem_mu); } // đang dùng, đang giữ của driver, đỉnh, phí canh lề, số khối, đỉnh số khối, số lần xin, số lần trả khối
@@ -586,7 +627,7 @@ bool gpu_alloc(Dev *d, const VkMemoryRequirements *q, int kind, bool linear, boo
             break;
         }
         if (k) {
-            k->ram = ram; k->want = (u32)(k->size - (q->size < k->size ? q->size : k->size)); k->block->used += k->size;
+            k->ram = ram; k->kind = (u8)kind; who_note(ram, (u8)kind, k->size, 1); k->want = (u32)(k->size - (q->size < k->size ? q->size : k->size)); k->block->used += k->size;
             ms.used += k->size; ms.pad += k->want; ms.allocs++; ram_add(ram, (i64)k->size); ram_add(RAM_OTHER, -(i64)k->size);
         }
         pthread_mutex_unlock(&mem_mu);
@@ -604,7 +645,7 @@ void gpu_free(Dev *d, GpuMem *m) {
     if (!k) return;
     Block *b = k->block; Pool *p = b->pool; bool drop = !p;
     pthread_mutex_lock(&mem_mu);
-    ms.used -= k->size; ms.pad -= k->want; k->want = 0; b->used -= k->size; ram_add(k->ram, -(i64)k->size); ram_add(RAM_OTHER, (i64)k->size);
+    who_note(k->ram, k->kind, k->size, -1); ms.used -= k->size; ms.pad -= k->want; k->want = 0; b->used -= k->size; ram_add(k->ram, -(i64)k->size); ram_add(RAM_OTHER, (i64)k->size);
     if (p) {
         Chunk *o = k->prev;
         if (o && o->free) { bin_out(p, o); o->size += k->size; o->next = k->next; if (k->next) k->next->prev = o; free(k); k = o; }
@@ -890,8 +931,8 @@ static bool window_open(Swap *s) {
     f = (void *)gipa(s->d->inst, "vkCreateHeadlessSurfaceEXT");
 #endif
     if (f) r = ((VkResult(VKAPI_PTR *)(VkInstance, const void *, const void *, VkSurfaceKHR *))f)(s->d->inst, &i, NULL, &s->surface);
-    if (r) { s->surface = VK_NULL_HANDLE; return false; }
-    if (IFN(vkGetPhysicalDeviceSurfaceSupportKHR)(s->d->phys, s->d->family, s->surface, &can) || !can) { IFN(vkDestroySurfaceKHR)(s->d->inst, s->surface, NULL); s->surface = VK_NULL_HANDLE; return false; }
+    if (r) { log_api("vkCreateSurface: %d, chép khung qua CPU", r); s->surface = VK_NULL_HANDLE; if (s->window && gui_native_release) gui_native_release(); return false; }
+    if (IFN(vkGetPhysicalDeviceSurfaceSupportKHR)(s->d->phys, s->d->family, s->surface, &can) || !can) { IFN(vkDestroySurfaceKHR)(s->d->inst, s->surface, NULL); s->surface = VK_NULL_HANDLE; if (s->window && gui_native_release) gui_native_release(); return false; }
     return s->native = true;
 }
 static void chain_drop(Swap *s, bool whole) {
@@ -1020,7 +1061,7 @@ void swap_free(Swap *s) {
     s->quit = true; pthread_cond_broadcast(&s->cv);
     while (s->threaded) pthread_cond_wait(&s->cv, &s->m);
     pthread_mutex_unlock(&s->m);
-    chain_drop(s, true);
+    chain_drop(s, true); if (s->native && gui_native_release) gui_native_release();
     cache_tick(d, true);
     for (int i = 0; i < FRAMES; i++) {
         Frame *f = &s->f[i];

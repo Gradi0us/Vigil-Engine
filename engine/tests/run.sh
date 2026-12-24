@@ -31,6 +31,7 @@ same() { # so từng byte với bản dịch thẳng cho Linux
 if coi loi; then
 gcc -std=gnu11 -O2 -Wall -Wextra tests/snd_clock.c -pthread -lm -o "$T/snd_clock" &&
     "$T/snd_clock" > "$T/snd_clock.txt" && ok snd_clock || no snd_clock
+gcc -std=gnu11 -O2 -I. -I../core -o "$T/ram_thu" tests/ram_thu.c bo_nho.c dieu_phoi.c toi_uu.c ../core/nhip.c -lm -lpthread && "$T/ram_thu" cao > "$T/cao.txt" 2>&1 && ok "$(tail -1 "$T/cao.txt")" || no "mức cao"
 if command -v clang > /dev/null && [ -d /usr/aarch64-linux-gnu ]; then # NDK của Android là clang: soát trước để khỏi vấp lúc dựng APK
     for f in *.c; do clang --target=aarch64-linux-gnu --sysroot=/usr/aarch64-linux-gnu -isystem /usr/aarch64-linux-gnu/include -idirafter /usr/include -I. -I../core -fsyntax-only -std=gnu11 -w "$f" 2>> "$T/clang.txt" || echo "$f"; done > "$T/clang.sai" 2>&1
     [ -s "$T/clang.sai" ] && no "clang: $(tr '\n' ' ' < "$T/clang.sai")" || ok "clang dịch được mọi tệp"

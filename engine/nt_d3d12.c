@@ -173,7 +173,10 @@ typedef struct QOp { struct QOp *next; int kind; Fence *f; u64 v; Bind *bind; st
 enum { OP_RUN, OP_SIGNAL, OP_WAIT, OP_BIND, OP_HOLE }; // OP_HOLE: ExecuteIndirect phải đọc tham số bằng CPU ngay trước lúc chạy
 typedef struct Queue { Com o; u32 type; i32 prio; u32 flags, node; QOp *head, **tail; struct Queue *next; int lane; } Queue;
 typedef struct { struct Res *r; bool busy; } Tmp;
-typedef struct Alloc { Com o; u32 type; VkCommandPool pool; VkCommandBuffer *cb; int n, used; Tmp *tmp; int ntmp; u32 ring_at, ring_end; struct { u32 at, n; } *ring; int nring; } Alloc; // tmp: buffer tạm của lệnh. ring: phần đã xin trong vòng uniform của thiết bị
+// Một command buffer cùng pool của riêng nó, dùng lại được khắp thiết bị. life chẵn: đang thuộc một bản ghi; lẻ: đã trả. Ai cầm Hold cũ hơn life thì hết quyền, nên danh sách lệnh và bộ cấp cùng trả một cái cũng không hỏng
+typedef struct Unit { struct Unit *next; VkCommandPool pool; VkCommandBuffer cb; _Atomic u32 life; u32 lane; u64 at[4]; } Unit;
+typedef struct { Unit *u; u32 life; } Hold;
+typedef struct Alloc { Com o; u32 type; Hold *cb; int n, cap; Tmp *tmp; int ntmp; u32 ring_at, ring_end; struct { u32 at, n; } *ring; int nring; } Alloc; // tmp: buffer tạm của lệnh. ring: phần đã xin trong vòng uniform của thiết bị
 
 typedef struct { u64 a, b; } Key;                    // băm 128 bit
 typedef struct { u32 type, n, base, space, flags, off; } RsRange;
@@ -195,11 +198,11 @@ typedef struct Lane { // một dòng việc của GPU
     VkQueue q; u32 family; pthread_mutex_t *mu; VkSemaphore tl; u64 sent, seen, wait[LANES]; i64 idle_from; // wait: phải chờ làn kia tới đâu ở lần nộp kế tiếp. seen: chỗ GPU đã xong lần xem gần nhất
     VkCommandPool pool; struct { VkCommandBuffer cb; u64 at; } pro[64]; int pro_n; VkCommandBuffer full; pthread_t reaper; struct Device *dev; i64 sent_at[64];
 } Lane;
-enum { J_BUFFER, J_IMAGE, J_VIEW, J_BVIEW, J_MEM, J_POOL_DESC, J_POOL_CMD, J_POOL_QUERY, J_PIPE };
+enum { J_BUFFER, J_IMAGE, J_VIEW, J_BVIEW, J_MEM, J_POOL_DESC, J_POOL_QUERY, J_PIPE };
 typedef struct Smp { struct Smp *next; SampDesc d; VkSampler h; } Smp;
 struct Device {
     Com o; Dev *d; pthread_mutex_t mu; pthread_cond_t cv, work;
-    Lane lane[LANES]; int lane_of[4], nlane; int held; u64 busy_ns; // lane_of: loại command list -> làn. held: số danh sách lệnh còn giữ lại để gộp
+    Lane lane[LANES]; int lane_of[4], nlane; int held; pthread_mutex_t unit_mu; Unit *spare[4], *husk, *orphan, *limbo, **limbo_tail; u32 nspare; u64 busy_ns; // lane_of: loại command list -> làn. held: số danh sách lệnh còn giữ lại để gộp
     Done *done, **done_tail; Junk *junk, **junk_tail; Queue *queues; Res *init;
     bool mut, tail; int nsets, set_counter, set_samp, set_static; u32 lean, texel; VkDescriptorSetLayout layout[SETS_MAX]; u32 cap_view, cap_samp;
     Smp *samplers; pthread_rwlock_t va_mu; Res **va; int va_n, va_cap;
@@ -219,9 +222,13 @@ static void *com_new(size_t size, u32 kind, Device *dev) { Com *o = calloc(1, si
 
 // ======== nộp lệnh, fence ========
 static i64 now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000000ll + t.tv_nsec; }
+static _Atomic i64 up_n, up_bytes, junk_n, junk_bytes; // buffer tải lên game còn giữ; bộ nhớ đã bỏ mà còn chờ GPU
+void d12_ram_report(FILE *f) { fprintf(f, "  Direct3D 12: game còn giữ %lld buffer tải lên, %.1f MB; đã bỏ mà chờ GPU %lld khối, %.1f MB\n", (long long)atomic_load(&up_n), (double)atomic_load(&up_bytes) / 1048576.0, (long long)atomic_load(&junk_n), (double)atomic_load(&junk_bytes) / 1048576.0); }
 static void junk_add(Device *dev, int kind, u64 h, const GpuMem *m) { // hủy sau khi GPU xong mọi việc đã nộp
-    Junk *j = calloc(1, sizeof *j); if (!j || (!h && !m)) { free(j); return; } j->kind = kind; j->h = h; if (m) j->mem = *m;
-    LOCK(dev->mu); for (int k = 0; k < dev->nlane; k++) j->at[k] = dev->lane[k].sent + (dev->held != 0); *dev->junk_tail = j; dev->junk_tail = &j->next; UNLOCK(dev->mu);
+    Junk *j = calloc(1, sizeof *j); if (!j || (!h && !m)) { free(j); return; } j->kind = kind; j->h = h; if (m) { j->mem = *m; atomic_fetch_add(&junk_n, 1); atomic_fetch_add(&junk_bytes, (i64)m->size); }
+    LOCK(dev->mu); for (int k = 0; k < dev->nlane; k++) j->at[k] = dev->lane[k].sent + (dev->held && !opt_on(OPT_MEM_JUNK));
+    if (opt_on(OPT_MEM_JUNK)) for (Queue *q = dev->queues; q; q = q->next) if (q->head) j->at[q->lane] = dev->lane[q->lane].sent + 1; // chỉ làn còn việc chưa nộp mới phải đợi thêm một lần: làn rảnh có khi rất lâu mới nộp tiếp, bắt đợi nó là giữ bộ nhớ vô cớ
+    *dev->junk_tail = j; dev->junk_tail = &j->next; UNLOCK(dev->mu);
 }
 static void junk_free(Device *dev, Junk *j) {
     VKD;
@@ -230,9 +237,8 @@ static void junk_free(Device *dev, Junk *j) {
     case J_IMAGE: v->vkDestroyImage(v->h, (VkImage)j->h, NULL); break;
     case J_VIEW: v->vkDestroyImageView(v->h, (VkImageView)j->h, NULL); break;
     case J_BVIEW: v->vkDestroyBufferView(v->h, (VkBufferView)j->h, NULL); break;
-    case J_MEM: gpu_free(v, &j->mem); break;
+    case J_MEM: atomic_fetch_sub(&junk_n, 1); atomic_fetch_sub(&junk_bytes, (i64)j->mem.size); gpu_free(v, &j->mem); break;
     case J_POOL_DESC: v->vkDestroyDescriptorPool(v->h, (VkDescriptorPool)j->h, NULL); break;
-    case J_POOL_CMD: v->vkDestroyCommandPool(v->h, (VkCommandPool)j->h, NULL); break;
     case J_POOL_QUERY: v->vkDestroyQueryPool(v->h, (VkQueryPool)j->h, NULL); break;
     case J_PIPE: v->vkDestroyPipeline(v->h, (VkPipeline)j->h, NULL); break;
     }
@@ -242,7 +248,7 @@ static void fence_set(Fence *f, u64 v) { // dev->mu đang giữ
     f->value = v;
     for (Waiter **p = &f->wait; *p;) { Waiter *w = *p; if (w->v > v) { p = &w->next; continue; } *p = w->next; if (w->from) frame_wait_gpu((u64)(now_ns() - w->from)); if (w->done) atomic_fetch_sub(w->done, 1); else if (w->ev) signal_handle(w->ev); free(w); }
 }
-static void pump(Device *dev);
+static void pump(Device *dev); static void unit_tidy(Device *dev);
 static bool lane_seen(Device *dev, Lane *l) { // cập nhật chỗ GPU đã xong; cộng thời gian GPU bận
     u64 at = 0; if (dev->d->vkGetSemaphoreCounterValue(dev->d->h, l->tl, &at) || at <= l->seen) return false;
     i64 t = now_ns(), from = MAX(l->sent_at[(l->seen + 1) & 63], l->idle_from); if (t > from && from && l == dev->lane) dev->busy_ns += (u64)(t - from); l->idle_from = t; l->seen = at; return true;
@@ -337,7 +343,7 @@ static void pump(Device *dev) { // chạy việc của mọi hàng đợi tới 
             q->head = o->next; if (!q->head) q->tail = &q->head; free(o); more = true;
         }
     }
-    settle(dev); pthread_cond_broadcast(&dev->work); pthread_cond_broadcast(&dev->cv);
+    unit_tidy(dev); settle(dev); pthread_cond_broadcast(&dev->work); pthread_cond_broadcast(&dev->cv);
 }
 static void queue_push(Queue *q, QOp *o) {
     Device *dev = q->o.dev; LOCK(dev->mu); *q->tail = o; q->tail = &o->next; Lane *ln = &dev->lane[q->lane];
@@ -455,6 +461,7 @@ static u32 res_new(Device *dev, const ResDesc *desc, const HeapProps *hp, u32 hf
         r->heap = heap; atomic_fetch_add(&heap->o.ref, 1ull << 32); r->mem = heap->mem; r->mem.off += heap_off; if (r->mem.map) r->mem.map = (u8 *)heap->mem.map + heap_off;
     } else {
         if (!gpu_alloc(v, &q.memoryRequirements, kind, d.dim == 1, d.dim != 1 && (d.flags & 3) && q.memoryRequirements.size > 1 << 20, r->img, r->buf, &r->mem)) { r->own = false; com_put(r); return E_OUTOFMEMORY; }
+        if (heap_kind(&r->hp) != MEM_GPU) { atomic_fetch_add(&up_n, 1); atomic_fetch_add(&up_bytes, (i64)r->mem.size); }
     }
     VkResult vr;
     if (r->buf) { VkBindBufferMemoryInfo b = VKS(VkBindBufferMemoryInfo, BIND_BUFFER_MEMORY_INFO), .buffer = r->buf, .memory = r->mem.mem, .memoryOffset = r->mem.off }; vr = v->vkBindBufferMemory2(v->h, 1, &b); }
@@ -474,7 +481,7 @@ static void res_kill(Res *r) {
     for (View *w = r->views, *n; w; w = n) { n = w->next; junk_add(dev, J_VIEW, (u64)w->iv, NULL); junk_add(dev, J_BVIEW, (u64)w->bv, NULL); free(w); }
     junk_add(dev, J_BUFFER, (u64)r->buf, NULL); junk_add(dev, J_IMAGE, (u64)r->img, NULL);
     if (r->tiles) { free(r->tiles->map); free(r->tiles); }
-    if (r->own && r->mem.mem) junk_add(dev, J_MEM, 0, &r->mem);
+    if (r->own && r->mem.mem) { if (heap_kind(&r->hp) != MEM_GPU) { atomic_fetch_sub(&up_n, 1); atomic_fetch_sub(&up_bytes, (i64)r->mem.size); } junk_add(dev, J_MEM, 0, &r->mem); }
     if (r->heap) com_unhold(r->heap);
 }
 static u32 res_subs(const Res *r) { return (u32)r->d.mips * (r->d.dim == 4 ? 1 : r->d.layers) * (r->aspect == 6 ? 2 : 1); }
@@ -1099,7 +1106,7 @@ typedef struct { u64 buf, off; u32 size, stride; bool set; } Vb;
 typedef struct Rec { struct Rec *next; int op; u64 a[8]; u32 n; u8 data[]; } Rec; // một lệnh của bundle
 typedef struct { Desc d; VkClearValue v; VkImageAspectFlags aspect; } Pend;       // clear còn hoãn, để gộp vào loadOp
 typedef struct List {
-    Com o; u32 type; bool open, bad, bundle; Alloc *al; VkCommandBuffer cb; Rec *rec, **rec_tail; struct Hole *hole, **hole_tail; int asking; // hole: những chỗ command buffer bị cắt ra. asking: số query đang mở
+    Com o; u32 type; bool open, bad, bundle; Alloc *al; Hold *mine; int nmine, cmine; VkCommandBuffer cb; Rec *rec, **rec_tail; struct Hole *hole, **hole_tail; int asking; // hole: những chỗ command buffer bị cắt ra. asking: số query đang mở
     Pso *pso; bool pso_dirty[2]; Pso *bound[2]; Root *root[2]; u32 push[2][64]; u32 over_at[2]; bool over_dirty[2]; int push_owner; bool push_dirty[2], set_dirty[2]; u32 set_ok[2]; DHeap *heap[2];
     VkViewport vp[16]; VkRect2D sc[16]; u32 nvp, nsc; float blend[4], zmin, zmax; u32 sref, topo; bool dyn_dirty;
     Vb vb[32]; u32 vb_lo, vb_hi; Vb ib; VkIndexType ib_type; bool ib_dirty;
@@ -1287,9 +1294,34 @@ static void wide_run(List *l, const Sig *s, u32 most, const Res *b, u64 off, con
         }
     }
 }
-static bool cb_next(List *l) { // command buffer kế tiếp của bộ cấp lệnh, đã mở
-    VKL; Alloc *a = l->al; LOCK(priv_mu); if (a->used == a->n) { VkCommandBuffer *p = realloc(a->cb, (size_t)(a->n + 8) * sizeof *p); if (p) { a->cb = p; VkCommandBufferAllocateInfo i = VKS(VkCommandBufferAllocateInfo, COMMAND_BUFFER_ALLOCATE_INFO), .commandPool = a->pool, .commandBufferCount = 8 }; if (!v->vkAllocateCommandBuffers(v->h, &i, p + a->n)) a->n += 8; } }
-    l->cb = a->used < a->n ? a->cb[a->used++] : VK_NULL_HANDLE; UNLOCK(priv_mu); VkCommandBufferBeginInfo b = VKS(VkCommandBufferBeginInfo, COMMAND_BUFFER_BEGIN_INFO) }; return l->cb && !v->vkBeginCommandBuffer(l->cb, &b);
+// ---- kho command buffer ----
+// Direct3D 12 cho ghi lại danh sách ngay sau khi nộp, và chương trình có thể giữ hàng nghìn bộ cấp lệnh mà lâu không Reset. Nếu mỗi bản ghi giữ command buffer riêng tới lúc bộ cấp Reset
+// thì driver giữ vài chục KB RAM và bộ nhớ GPU không tráo được cho từng cái. Bản ghi đã bị thay thì không ai nộp lại được nữa: GPU chạy xong là dùng lại.
+static void unit_husk(Device *dev, Unit *u) { if (u->pool) dev->d->vkDestroyCommandPool(dev->d->h, u->pool, NULL); u->pool = VK_NULL_HANDLE; u->cb = VK_NULL_HANDLE; LOCK(dev->unit_mu); u->next = dev->husk; dev->husk = u; UNLOCK(dev->unit_mu); } // chỉ bỏ phần của driver: Hold cũ còn có thể nhìn vào life, nên vỏ không bao giờ free
+static void unit_spare(Device *dev, Unit *u) { LOCK(dev->unit_mu); bool keep = dev->nspare < 256; if (keep) { u->next = dev->spare[u->lane]; dev->spare[u->lane] = u; dev->nspare++; } UNLOCK(dev->unit_mu); if (!keep) unit_husk(dev, u); }
+static bool hold_end(Hold *h) { u32 was = h->life; return atomic_compare_exchange_strong(&h->u->life, &was, was + 1); } // đúng một bên được trả
+static void unit_orphan(Device *dev, Hold *h, int n) { for (int k = 0; k < n; k++) if (hold_end(&h[k])) { Unit *u = h[k].u; LOCK(dev->unit_mu); u->next = dev->orphan; dev->orphan = u; UNLOCK(dev->unit_mu); } } // có thể còn nằm trong hàng đợi hay trên GPU
+static void unit_tidy(Device *dev) { // dev->mu đang giữ
+    LOCK(dev->unit_mu); Unit *o = dev->orphan; bool wait = dev->held != 0; for (Queue *q = dev->queues; q && !wait; q = q->next) wait = q->head != NULL; if (wait) o = NULL; else dev->orphan = NULL; UNLOCK(dev->unit_mu);
+    for (Unit *n; o; o = n) { n = o->next; o->next = NULL; for (int k = 0; k < dev->nlane; k++) o->at[k] = dev->lane[k].sent; if (!dev->limbo) dev->limbo_tail = &dev->limbo; *dev->limbo_tail = o; dev->limbo_tail = &o->next; } // hàng đợi rỗng: mọi lần dùng đều đã nộp, chậm nhất là lần nộp cuối
+    if (dev->limbo) for (int k = 0; k < dev->nlane; k++) lane_seen(dev, &dev->lane[k]);
+    for (Unit *u; (u = dev->limbo);) { bool done = true; for (int k = 0; k < dev->nlane; k++) done &= u->at[k] <= dev->lane[k].seen; if (!done) break; dev->limbo = u->next; unit_spare(dev, u); }
+}
+static Unit *unit_take(Device *dev, u32 lane) {
+    VKD; if (!pthread_mutex_trylock(&dev->mu)) { unit_tidy(dev); UNLOCK(dev->mu); } // luồng khác đang nộp thì thôi, không đứng chờ
+    LOCK(dev->unit_mu); Unit *u = dev->spare[lane]; if (u) { dev->spare[lane] = u->next; dev->nspare--; } UNLOCK(dev->unit_mu);
+    if (u) { if (!v->vkResetCommandPool(v->h, u->pool, 0)) { atomic_fetch_add(&u->life, 1); opt_count(OPT_MEM_CMD, 1); return u; } unit_husk(dev, u); }
+    LOCK(dev->unit_mu); u = dev->husk; if (u) dev->husk = u->next; UNLOCK(dev->unit_mu); if (!u) { if (!(u = calloc(1, sizeof *u))) return NULL; atomic_init(&u->life, 1); }
+    u->lane = lane; VkCommandPoolCreateInfo i = VKS(VkCommandPoolCreateInfo, COMMAND_POOL_CREATE_INFO), .queueFamilyIndex = dev->lane[lane].family }; if (v->vkCreateCommandPool(v->h, &i, NULL, &u->pool)) { u->pool = VK_NULL_HANDLE; unit_husk(dev, u); return NULL; }
+    VkCommandBufferAllocateInfo a = VKS(VkCommandBufferAllocateInfo, COMMAND_BUFFER_ALLOCATE_INFO), .commandPool = u->pool, .commandBufferCount = 1 }; if (v->vkAllocateCommandBuffers(v->h, &a, &u->cb)) { unit_husk(dev, u); return NULL; } atomic_fetch_add(&u->life, 1);
+    return u;
+}
+static bool hold_add(Hold **h, int *n, int *cap, Hold x) { if (*n == *cap) { int c = *cap ? *cap * 2 : 2; Hold *p = realloc(*h, (size_t)c * sizeof *p); if (!p) return false; *h = p; *cap = c; } (*h)[(*n)++] = x; return true; }
+static bool cb_next(List *l) { // command buffer kế tiếp của bản ghi, đã mở. Mỗi bộ cấp chỉ một luồng dùng (luật của Direct3D 12) nên không cần khóa
+    VKL; Alloc *a = l->al; Device *dev = l->o.dev; l->cb = VK_NULL_HANDLE; if (a->n >= 64 && a->n == a->cap) { int k = 0; for (int i = 0; i < a->n; i++) if (atomic_load(&a->cb[i].u->life) == a->cb[i].life) a->cb[k++] = a->cb[i]; a->n = k; } // bộ cấp không Reset: bỏ các dòng đã trả
+    Unit *u = unit_take(dev, (u32)dev->lane_of[a->type & 3]); if (!u) return false;
+    Hold h = { u, atomic_load(&u->life) }; if (!hold_add(&a->cb, &a->n, &a->cap, h)) { if (hold_end(&h)) unit_spare(dev, u); return false; } if (opt_on(OPT_MEM_CMD)) hold_add(&l->mine, &l->nmine, &l->cmine, h);
+    l->cb = u->cb; VkCommandBufferBeginInfo b = VKS(VkCommandBufferBeginInfo, COMMAND_BUFFER_BEGIN_INFO) }; return !v->vkBeginCommandBuffer(l->cb, &b);
 }
 static void cb_fresh(List *l) { // trạng thái Vulkan không đi theo sang command buffer mới: gắn lại hết
     l->bound[0] = l->bound[1] = NULL; l->push_owner = -1; l->dyn_dirty = l->ib_dirty = l->set_dirty[0] = l->set_dirty[1] = l->att_dirty = true; l->vb_lo = 0; l->vb_hi = 32; l->in_pass = false; l->npend = l->nxd = l->ncp = l->nhz = l->ngone = 0; l->bss = l->bds = l->rss = 0; l->bsa = l->bda = 0;
@@ -1656,7 +1688,7 @@ static void list_state(List *l, Pso *pso) {
 }
 static void rec_free(List *l) { for (Rec *r = l->rec, *n; r; r = n) { n = r->next; free(r); } l->rec = NULL; l->rec_tail = &l->rec; }
 static u32 list_open(List *l, Alloc *a, Pso *pso) {
-    list_state(l, pso); l->al = a; rec_free(l); holes_drop(l); l->asking = 0; l->bundle = l->type == 1; if (l->bundle) { l->open = true; if (pso) CMD(l, C_PSO, NULL, 0, (u64)pso); return D3D_OK; }
+    list_state(l, pso); l->al = a; rec_free(l); holes_drop(l); unit_orphan(l->o.dev, l->mine, l->nmine); l->nmine = 0; l->asking = 0; l->bundle = l->type == 1; if (l->bundle) { l->open = true; if (pso) CMD(l, C_PSO, NULL, 0, (u64)pso); return D3D_OK; }
     if (!cb_next(l)) return E_OUTOFMEMORY;
     l->open = true; return D3D_OK;
 }
@@ -1664,10 +1696,10 @@ F(cl_Close) { List *l = L; if (!l->open) return E_FAIL; if (!l->bundle) { cond_e
 F(cl_Reset) { List *l = L; Alloc *a = as(P(void, 1), K_ALLOC); if (!a) return E_INVALIDARG; if (l->open) return E_FAIL; if (a->type != l->type) return E_INVALIDARG; return list_open(l, a, as(P(void, 2), K_PSO)); }
 F(cl_ClearState) { DIRECT; List *l = L; cond_end(l); outside(l); list_state(l, as(P(void, 1), K_PSO)); return 0; }
 F(cl_GetType) { return P(List, 0)->type; }
-F(alloc_Reset) { Alloc *a = P(Alloc, 0); if (a->pool && a->o.dev->d->vkResetCommandPool(a->o.dev->d->h, a->pool, 0)) return E_FAIL; a->used = 0; alloc_clear(a, false); return D3D_OK; }
+F(alloc_Reset) { Alloc *a = P(Alloc, 0); for (int k = 0; k < a->n; k++) if (hold_end(&a->cb[k])) unit_spare(a->o.dev, a->cb[k].u); a->n = 0; alloc_clear(a, false); return D3D_OK; }
 F(dev_CreateCommandAllocator) {
-    Device *dev = P(Device, 0); VKD; if (U32(1) > 6) return E_INVALIDARG; Alloc *a = com_new(sizeof *a, K_ALLOC, dev); if (!a) return E_OUTOFMEMORY; a->type = U32(1);
-    VkCommandPoolCreateInfo i = VKS(VkCommandPoolCreateInfo, COMMAND_POOL_CREATE_INFO), .queueFamilyIndex = dev->lane[dev->lane_of[a->type & 3]].family }; if (a->type != 1 && v->vkCreateCommandPool(v->h, &i, NULL, &a->pool)) { com_put(a); return E_OUTOFMEMORY; } return com_give(a, P(Guid, 2), P(void *, 3));
+    Device *dev = P(Device, 0); if (U32(1) > 6) return E_INVALIDARG; Alloc *a = com_new(sizeof *a, K_ALLOC, dev); if (!a) return E_OUTOFMEMORY; a->type = U32(1);
+    return com_give(a, P(Guid, 2), P(void *, 3));
 }
 static List *list_new(Device *dev, u32 type) { List *l = com_new(sizeof *l, K_LIST, dev); if (l) { l->type = type; l->rec_tail = &l->rec; l->bundle = type == 1; } return l; }
 F(dev_CreateCommandList) { Alloc *a = as(P(void, 3), K_ALLOC); if (!a || U32(2) > 3 || a->type != U32(2)) return E_INVALIDARG; List *l = list_new(P(Device, 0), U32(2)); if (!l) return E_OUTOFMEMORY; u32 e = list_open(l, a, as(P(void, 4), K_PSO)); if (e) { com_put(l); return e; } return com_give(l, P(Guid, 5), P(void *, 6)); }
@@ -2000,7 +2032,7 @@ static void lanes_find(Device *dev) {
 static Device *device_get(void) { // một ID3D12Device cho mỗi GPU, như Windows. Trả một lượt giữ
     LOCK(dev_mu); Device *dev = the_dev; if (dev) { com_ref(dev); UNLOCK(dev_mu); return dev; } Dev *v = dev_get();
     if (v && v->f12.timelineSemaphore && v->f12.bufferDeviceAddress && v->f12.descriptorIndexing && v->f13.dynamicRendering && v->f13.synchronization2 && (dev = com_new(sizeof *dev, K_DEVICE, NULL))) {
-        dev->d = v; pthread_mutex_init(&dev->mu, NULL); pthread_cond_init(&dev->cv, NULL); pthread_cond_init(&dev->work, NULL); pthread_rwlock_init(&dev->va_mu, NULL); dev->done_tail = &dev->done; dev->junk_tail = &dev->junk; dev->o.dev = dev;
+        dev->d = v; pthread_mutex_init(&dev->mu, NULL); pthread_mutex_init(&dev->unit_mu, NULL); pthread_cond_init(&dev->cv, NULL); pthread_cond_init(&dev->work, NULL); pthread_rwlock_init(&dev->va_mu, NULL); dev->done_tail = &dev->done; dev->junk_tail = &dev->junk; dev->o.dev = dev;
         dev->buf_req = (PFN_vkGetDeviceBufferMemoryRequirements)v->vkGetDeviceProcAddr(v->h, "vkGetDeviceBufferMemoryRequirements"); dev->img_req = (PFN_vkGetDeviceImageMemoryRequirements)v->vkGetDeviceProcAddr(v->h, "vkGetDeviceImageMemoryRequirements");
         if (!dev->buf_req) dev->buf_req = (PFN_vkGetDeviceBufferMemoryRequirements)v->vkGetDeviceProcAddr(v->h, "vkGetDeviceBufferMemoryRequirementsKHR");
         if (!dev->img_req) dev->img_req = (PFN_vkGetDeviceImageMemoryRequirements)v->vkGetDeviceProcAddr(v->h, "vkGetDeviceImageMemoryRequirementsKHR");
@@ -2030,8 +2062,8 @@ static void com_kill(Com *o) {
     Dev *v = dev ? dev->d : NULL;
     switch (o->kind) {
     case K_QUEUE: { Queue *q = (Queue *)o; LOCK(dev->mu); pump(dev); for (Queue **p = &dev->queues; *p; p = &(*p)->next) if (*p == q) { *p = q->next; break; } UNLOCK(dev->mu); for (QOp *a = q->head, *n; a; a = n) { n = a->next; if (a->bind) { free(a->bind->mem); free(a->bind->tex); free(a->bind); } free(a); } break; }
-    case K_ALLOC: alloc_clear((Alloc *)o, true); junk_add(dev, J_POOL_CMD, (u64)((Alloc *)o)->pool, NULL); free(((Alloc *)o)->cb); break;
-    case K_LIST: rec_free((List *)o); holes_drop((List *)o); break;
+    case K_ALLOC: alloc_clear((Alloc *)o, true); unit_orphan(dev, ((Alloc *)o)->cb, ((Alloc *)o)->n); free(((Alloc *)o)->cb); break;
+    case K_LIST: rec_free((List *)o); holes_drop((List *)o); unit_orphan(dev, ((List *)o)->mine, ((List *)o)->nmine); free(((List *)o)->mine); break;
     case K_SIG: com_put(((Sig *)o)->root); break;
     case K_FENCE: for (Waiter *w = ((Fence *)o)->wait, *n; w; w = n) { n = w->next; free(w); } break;
     case K_HEAP: if (((MemHeap *)o)->mem.mem) junk_add(dev, J_MEM, 0, &((MemHeap *)o)->mem); break;

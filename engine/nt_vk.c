@@ -120,6 +120,7 @@ static const void *chain_copy(Arena *a, const void *p, u32 drop, u32 drop2) {
 }
 
 // ==== phần mở rộng ====
+void gui_native_release(void) __attribute__((weak)); // trả mặt vẽ lại cho phần giao diện
 #ifdef __ANDROID__
 #define HOST_SURFACE_EXT "VK_KHR_android_surface"
 void *gui_native_window(u64 hwnd) __attribute__((weak)); // ANativeWindow của cửa sổ, do phần giao diện Android cấp
@@ -425,6 +426,7 @@ static u64 host_surface(u64 inst, u64 hwnd) {
     f = host_gipa(inst, "vkCreateHeadlessSurfaceEXT");
 #endif
     if (f) r = ((i32 (*)(u64, const void *, const void *, u64 *))f)(inst, &i, NULL, &out);
+    if (r && gui_native_release) gui_native_release();
     return r ? 0 : out;
 }
 VK(vkCreateWin32SurfaceKHR) {
@@ -436,7 +438,7 @@ VK(vkCreateWin32SurfaceKHR) {
     *P(u64, 3) = (u64)s;
     return 0;
 }
-VK(vkDestroySurfaceKHR) { Surface *s = P(Surface, 1); if (s && s->host) H(vkDestroySurfaceKHR)(arg(c, 0), s->host, NULL); free(s); return 0; }
+VK(vkDestroySurfaceKHR) { Surface *s = P(Surface, 1); if (s && s->host) { H(vkDestroySurfaceKHR)(arg(c, 0), s->host, NULL); if (gui_native_release) gui_native_release(); } free(s); return 0; }
 VK(vkGetPhysicalDeviceWin32PresentationSupportKHR) { (void)c; return 1; }
 VK(vkGetPhysicalDeviceSurfaceSupportKHR) {
     Surface *s = P(Surface, 2);

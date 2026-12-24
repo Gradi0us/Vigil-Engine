@@ -116,7 +116,7 @@ void vigil_stop(void) {
 void vigil_background(bool on) { snd_background(on); } // chưa đóng băng luồng Windows (AND-13): chương trình vẫn chạy, chỉ im tiếng
 
 // ======== JNI: com.vigil.engine.Engine ========
-static JavaVM *vm; static jclass engine; static jmethodID on_log, on_rumble;
+static JavaVM *vm; static jclass engine; static jmethodID on_log, on_rumble, on_renew;
 static JNIEnv *env_here(void) { // luồng của engine lần đầu gọi sang Java thì gắn vào máy ảo, và ở lại tới khi tiến trình tắt
     JNIEnv *e = NULL;
     if ((*vm)->GetEnv(vm, (void **)&e, JNI_VERSION_1_6) == JNI_OK) return e;
@@ -131,6 +131,13 @@ static void java_log(void *who, const char *text, int n) { // gửi mảng byte:
     (*e)->CallStaticVoidMethod(e, engine, on_log, a);
     if ((*e)->ExceptionCheck(e)) (*e)->ExceptionClear(e);
     (*e)->DeleteLocalRef(e, a);
+}
+static void java_renew(void *who) {
+    (void)who;
+    JNIEnv *e = env_here();
+    if (!e) return;
+    (*e)->CallStaticVoidMethod(e, engine, on_renew);
+    if ((*e)->ExceptionCheck(e)) (*e)->ExceptionClear(e);
 }
 static void java_rumble(void *who, int i, int low, int high) {
     (void)who;
@@ -158,7 +165,7 @@ static jint j_start(JNIEnv *e, jclass c, jstring exe, jobjectArray args, jstring
     if (n > ARGS) n = ARGS;
     for (int i = 0; i < n; i++) { jstring a = (jstring)(*e)->GetObjectArrayElement(e, args, i); v[i] = copy_text(e, a); if (!v[i]) v[i] = strdup(""); (*e)->DeleteLocalRef(e, a); }
     char *t[5] = { copy_text(e, exe), copy_text(e, root), copy_text(e, tmp), copy_text(e, log), copy_text(e, options) };
-    vigil_on_rumble(java_rumble, NULL);
+    vigil_on_rumble(java_rumble, NULL); vigil_on_renew(java_renew, NULL);
     const VigilStart s = { t[0], (const char *const *)v, t[1], t[2], t[3], t[4], java_log, NULL };
     const int r = vigil_start(&s);
     for (int i = 0; i < 5; i++) free(t[i]);
@@ -190,11 +197,11 @@ static jint j_gaps(JNIEnv *e, jclass c, jfloatArray out) {
 }
 static jint j_hint(JNIEnv *e, jclass c, jboolean on, jlong ns) { (void)e; (void)c; vigil_hint(on, ns); return vigil_hinted(); }
 static jbyteArray bytes_of(JNIEnv *e, const char *p, size_t n) { jbyteArray a = (*e)->NewByteArray(e, (jsize)n); if (a) (*e)->SetByteArrayRegion(e, a, 0, (jsize)n, (const jbyte *)p); return a; }
-static jbyteArray j_opts(JNIEnv *e, jclass c) { // mỗi dòng: tên, mặc định, đổi được khi đang chạy, đang bật, số lần, việc nó làm
+static jbyteArray j_opts(JNIEnv *e, jclass c) { // mỗi dòng: tên, mặc định, đổi được khi đang chạy, đang bật, số lần, việc nó làm, thuộc mức "cao", đã có mã
     (void)c;
     char *b = malloc(OPT_COUNT * 512u); size_t n = 0;
     if (!b) return NULL;
-#define X(id, name, def, live, what) n += (size_t)snprintf(b + n, 512, "%s\t%d\t%d\t%d\t%llu\t%.300s\n", name, def, live, opt_on(OPT_##id), (unsigned long long)atomic_load(&vg_opt_hits[OPT_##id]), what);
+#define X(id, name, def, live, what) n += (size_t)snprintf(b + n, 512, "%s\t%d\t%d\t%d\t%llu\t%.300s\t%d\t%d\n", name, def, live, opt_on(OPT_##id), (unsigned long long)atomic_load(&vg_opt_hits[OPT_##id]), what, opt_fast(OPT_##id), opt_ready(OPT_##id));
     OPTS(X)
 #undef X
     jbyteArray a = bytes_of(e, b, n); free(b);
@@ -243,6 +250,6 @@ VIGIL_API jint JNI_OnLoad(JavaVM *v, void *x) {
     jclass k = (*e)->FindClass(e, "com/vigil/engine/Engine");
     if (!k || (*e)->RegisterNatives(e, k, fn, sizeof fn / sizeof *fn)) return JNI_ERR;
     engine = (jclass)(*e)->NewGlobalRef(e, k);
-    on_log = (*e)->GetStaticMethodID(e, k, "onLog", "([B)V"); on_rumble = (*e)->GetStaticMethodID(e, k, "onRumble", "(III)V");
-    return engine && on_log && on_rumble ? JNI_VERSION_1_6 : JNI_ERR;
+    on_log = (*e)->GetStaticMethodID(e, k, "onLog", "([B)V"); on_rumble = (*e)->GetStaticMethodID(e, k, "onRumble", "(III)V"); on_renew = (*e)->GetStaticMethodID(e, k, "onRenew", "()V");
+    return engine && on_log && on_rumble && on_renew ? JNI_VERSION_1_6 : JNI_ERR;
 }

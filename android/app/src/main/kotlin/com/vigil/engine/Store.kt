@@ -31,7 +31,10 @@ object Store {
     // ---- công tắc tối ưu: chỉ lưu những cái người dùng đổi khác mặc định ----
     fun optChoice(c: Context, name: String): Boolean? = prefs(c).getString("opt.$name", null)?.let { it == "1" }
     fun setOpt(c: Context, name: String, on: Boolean?) { prefs(c).edit().apply { if (on == null) remove("opt.$name") else putString("opt.$name", if (on) "1" else "0") }.apply() }
-    fun optString(c: Context): String = prefs(c).all.keys.filter { it.startsWith("opt.") }.sorted().joinToString(";") { "${it.substring(4)}=${prefs(c).getString(it, "0")}" }
+    /** Mức hiệu năng cao: engine tự biết gồm những công tắc nào. Công tắc chỉnh riêng đứng sau nên vẫn thắng. */
+    fun fast(c: Context): Boolean = prefs(c).getBoolean("cao", false)
+    fun setFast(c: Context, on: Boolean) { prefs(c).edit().putBoolean("cao", on).apply() }
+    fun optString(c: Context): String = (if (fast(c)) listOf("cao") else emptyList()).plus(prefs(c).all.keys.filter { it.startsWith("opt.") }.sorted().joinToString(";") { "${it.substring(4)}=${prefs(c).getString(it, "0")}" }).filter { it.isNotEmpty() }.joinToString(";")
 
     /** Biến môi trường cho một lần chạy. Phần gõ tay đứng sau nên thắng. */
     fun env(c: Context): LinkedHashMap<String, String> {
@@ -42,7 +45,7 @@ object Store {
         e["VIGIL_SCREEN"] = screen(c)
         e["VIGIL_STATS"] = "1"
         optString(c).takeIf { it.isNotEmpty() }?.let { e["VIGIL_OPT"] = it }
-        for (w in extra(c).split(' ', '\n')) { val at = w.indexOf('='); if (at > 0 && !w.startsWith("--")) e[w.substring(0, at)] = w.substring(at + 1) }
+        for (w in extra(c).split(' ', '\n')) { val at = w.indexOf('='); if (at > 0 && !w.startsWith("--")) w.substring(0, at).let { k -> e[k] = if (k == "VIGIL_OPT" && e[k] != null) e[k] + ";" + w.substring(at + 1) else w.substring(at + 1) } }
         return e
     }
     fun flags(c: Context): List<String> = extra(c).split(' ', '\n').filter { it.startsWith("--") }

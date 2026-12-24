@@ -3,6 +3,7 @@
 #include "screen.h"
 #include "vigil_android.h"
 #include <android/native_window.h>
+#include <time.h>
 
 extern int screen_w, screen_h;                      // cỡ màn hình ảo hiện tại (screen.c)
 
@@ -10,15 +11,20 @@ extern int screen_w, screen_h;                      // cỡ màn hình ảo hi�
 static pthread_mutex_t win_mu = PTHREAD_MUTEX_INITIALIZER;
 static ANativeWindow *win;
 static bool taken;                                  // Vulkan đã nối vào mặt vẽ: CPU không được khoá nó nữa
+static bool touched;                                // CPU đã khoá mặt vẽ này: Android gắn nó với CPU tới khi bị huỷ, driver Vulkan sẽ từ chối
+static bool asking;                                 // đang chờ app thay mặt vẽ mới cho Vulkan: CPU không được đụng vào mặt mới
+static pthread_cond_t win_cv = PTHREAD_COND_INITIALIZER;
+static void (*renew)(void *); static void *renew_who;
 static u32 *last; static int last_w, last_h;        // khung cuối, để vẽ lại khi có mặt vẽ mới mà chương trình đang đứng yên
 static bool relayed;                                // tiến trình con đang giữ màn hình (chuyen_man.c)
 bool relay_event(const ScreenEvent *e);
 
 static void show(void) { // giữ win_mu
     ANativeWindow_Buffer b;
-    if (!win || taken || !last) return;
+    if (!win || taken || asking || !last) return;
     if (ANativeWindow_getWidth(win) <= 0 || ANativeWindow_setBuffersGeometry(win, last_w, last_h, WINDOW_FORMAT_RGBX_8888)) return;
     if (ANativeWindow_lock(win, &b, NULL)) return;  // mặt vẽ vừa mất: bỏ khung này
+    touched = true;
     const int w = b.width < last_w ? b.width : last_w, h = b.height < last_h ? b.height : last_h;
     for (int y = 0; y < h; y++) memcpy((u32 *)b.bits + (size_t)y * (size_t)b.stride, last + (size_t)y * (size_t)last_w, (size_t)w * 4);
     ANativeWindow_unlockAndPost(win);
@@ -50,8 +56,9 @@ void vigil_surface(ANativeWindow *w) {
     if (w) ANativeWindow_acquire(w);
     pthread_mutex_lock(&win_mu);
     ANativeWindow *old = win;
-    win = w; taken = false;
+    win = w; taken = touched = false;
     show();
+    pthread_cond_broadcast(&win_cv);
     pthread_mutex_unlock(&win_mu);
     if (old) ANativeWindow_release(old);
 }
@@ -60,12 +67,22 @@ void *gui_native_window(u64 hwnd) { // nt_vk.c: mặt vẽ cho VkSurfaceKHR, ch�
     static ANativeWindow *lent;                     // giữ hộ tới lần hỏi sau, để app thả mặt vẽ giữa chừng thì driver chưa cầm con trỏ chết
     (void)hwnd;
     pthread_mutex_lock(&win_mu);
+    if (win && touched && !taken && !asking && renew) { // CPU đã vẽ lên đây (nền cửa sổ, màn chờ): xin app mặt vẽ mới tinh rồi mới cho mượn
+        struct timespec t; clock_gettime(CLOCK_REALTIME, &t); t.tv_sec += 2;
+        asking = true; pthread_mutex_unlock(&win_mu); renew(renew_who); pthread_mutex_lock(&win_mu);
+        while (!win || touched) if (pthread_cond_timedwait(&win_cv, &win_mu, &t)) break; // app xuống nền thì không có mặt mới: thôi chờ, đi đường chép
+        asking = false;
+    }
     if (win != lent) { if (lent) ANativeWindow_release(lent); if ((lent = win)) ANativeWindow_acquire(lent); }
     taken = win != NULL;
     ANativeWindow *w = win;
     pthread_mutex_unlock(&win_mu);
     return w;
 }
+
+void gui_native_release(void);
+void gui_native_release(void) { pthread_mutex_lock(&win_mu); taken = false; show(); pthread_mutex_unlock(&win_mu); } // Vulkan không nối được hoặc đã thôi dùng: CPU vẽ tiếp
+void vigil_on_renew(void (*fn)(void *), void *who) { renew_who = who; renew = fn; }
 
 // ---- hàng đợi thao tác: app ghi, luồng chờ thông điệp của engine đọc trong lúc giữ khoá giao diện ----
 enum { RING = 1024 };
