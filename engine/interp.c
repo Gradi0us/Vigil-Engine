@@ -6,6 +6,7 @@
 //   - x87: st[] đánh số theo thanh ghi vật lý, ST(i) = st[(ftop + i) & 7]. ftag: bit n = 1 nghĩa là st[n] đang có giá trị.
 //     TOP nằm ở ftop, không nằm trong fsw.
 #include "exec.h"
+extern void spin_pause(u32 n) __attribute__((weak)); // nt_thread.c: luồng đang quay vòng chờ
 #include <fenv.h>
 #include <math.h>
 #include <signal.h>
@@ -1315,7 +1316,9 @@ void execute(Cpu *c, const Insn *i, u64 next) {
 
     case O_MOVS: case O_STOS: case O_LODS: case O_SCAS: case O_CMPS: string_op(c, i); break;
     case O_XLAT: wr(c, K_R, RAX, 1, ld(seg_base(c, i) + (i->a32 ? (u32)(c->r[RBX] + (u8)c->r[RAX]) : c->r[RBX] + (u8)c->r[RAX]), 1)); break;
-    case O_NOP: break;
+    case O_NOP:
+        if (i->rep == 2 && i->len == 2 && spin_pause && !c->pauses--) { c->pauses = 63; c->rip = next; spin_pause(64); return; } // PAUSE
+        break;
     case O_NATIVE: native_call(c, (u32)i->imm); return;
     case O_INT3: { u64 at = next - i->len; c->rip = at; raise(SIGTRAP); if (c->rip != at) return; break; }
     case O_BAD: case O_UD2: trap(c, i, next); return;

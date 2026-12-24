@@ -29,6 +29,7 @@ static u64 plus_seven(Cpu *c) { // như native_call ở trên nhưng theo kiểu
 #endif
     return c->r[RAX] + 7;
 }
+void wow_native(Cpu *c, u32 k) { (void)k; c->rip = *(u32 *)c->r[RSP]; c->r[RSP] += 4; c->r[RAX] = (u32)(c->r[RAX] + 7); c->native++; }
 const char *native_info(u32 k, void **fn);
 const char *native_info(u32 k, void **fn) { u64 (*f)(Cpu *) = plus_seven; memcpy(fn, &f, sizeof f); return k == 2 ? "plus_seven" : NULL; }
 bool jit_run(Cpu *c, bool call);
@@ -107,7 +108,7 @@ static int spoils(const Insn *i) { // cờ không xác định sau lệnh
 }
 
 // ---- sinh mã ----
-typedef struct { _Atomic u64 cases, bad, blocks, insns, bytes, hits, saved, seen[O_COUNT]; } Sum;
+typedef struct { _Atomic u64 cases, bad, blocks, insns, bytes, hits, saved, seen[O_COUNT];  _Atomic u64 low; } Sum;
 static Sum *sum; // dùng chung giữa các tiến trình
 static u8 *p; static int taint; static bool fp, overflow, daz;
 static u32 vex_share = 35; // phần trăm lệnh mang tiền tố VEX
@@ -117,7 +118,7 @@ static void b1(int v) { *p++ = (u8)v; }
 static void b4(i64 v) { i32 x = (i32)v; memcpy(p, &x, 4); p += 4; }
 static void bytes(const char *s, int n) { memcpy(p, s, n); p += n; }
 #define B(s) bytes(s, sizeof(s) - 1)
-static bool reserved(int r) { return r == RSP || r == RBX || r == RBP || r == R12 || r == R13 || r == R14 || r == R15; }
+static bool reserved(int r) { if (wow_on) return r == RSP || r == RBX || r == RBP || r == RSI || r == RDI; return r == RSP || r == RBX || r == RBP || r == R12 || r == R13 || r == R14 || r == R15; }
 
 static bool fp_op(int op) { // phép số thực: NaN có thể khác dấu
     switch (op) {
@@ -164,6 +165,7 @@ static bool accept(const Insn *i, int only) {
     case O_X87: return !(uses(i) & taint) && ((i->esc == 0xda && i->modrm >= 0xc0 && i->modrm < 0xe0) || (i->esc == 0xdb && i->modrm >= 0xe8 && i->modrm < 0xf8)); // FCMOV, FCOMI
     case O_MMX: return !fp && (i->cond || (i->esc != 0xf7 && i->esc != 0x2a && !((i->esc == 0x7e && i->sk != K_M && reserved(i->s)) || ((i->esc == 0xc5 || i->esc == 0xd7) && reserved(i->d)))));
     case O_XLAT: case O_RDRAND: case O_RDSEED: case O_ENTER: case O_RETF: case O_XSAVE: case O_XRSTOR: case O_EMMS: case O_XGETBV: case O_V_GATHER: return false;
+    case O_POPA: case O_BOUND: case O_INTO: case O_BCD: return false;
     }
     if (uses(i) & taint) return false;
     bool wr = op != O_CMP && op != O_TEST && op != O_BT && op != O_PUSH && op != O_NOP;
@@ -189,10 +191,10 @@ static u64 odd_value(void) {
 
 // Một lệnh ngẫu nhiên. only >= 0: chỉ nhận lệnh này
 static void gen_insn(int only) {
-    static const u8 ptr[] = { RBX, RBX, RBP, R12, R13, RSP };
+    static const u8 ptr[] = { RBX, RBX, RBP, R12, R13, RSP }, ptr32[] = { RBX, RBX, RBX, RBP, RBP, RSP };
     for (;;) {
         u8 *s = p;
-        int pick = rnd(100), map = pick < 45 ? 0 : pick < 78 ? 1 : pick < 90 ? 2 : 3, opc = rnd(256), rex = rnd(2) ? 0x40 | rnd(16) : 0, pre = rnd(100);
+        int pick = rnd(100), map = pick < 45 ? 0 : pick < 78 ? 1 : pick < 90 ? 2 : 3, opc = rnd(256), rex = !wow_on && rnd(2) ? 0x40 | rnd(16) : 0, pre = rnd(100);
         bool lock = false; u8 *fix = NULL;
         if (fp && pick < 60) map = rnd(5) ? 1 : 3;
         if (map == 1 && rnd(3) && (fp || rnd(2))) { opc = fp ? (rnd(4) ? 0x50 + rnd(16) : 0x10 + rnd(32)) : 0x60 + rnd(16) + (rnd(2) ? 0x70 + rnd(32) : 0); if (opc > 255) opc = 0xff; }
@@ -200,26 +202,26 @@ static void gen_insn(int only) {
         if (only < 0 && rnd(7) == 0) { map = rnd(3) ? 1 : 0; opc = map ? (rnd(2) ? 0x40 : 0x90) + rnd(16) : 0x10 + rnd(16); }
         if (pre < 25) b1(0x66); else if (pre < 38) b1(0xf2); else if (pre < 51) b1(0xf3); else if (pre < 58) { b1(0xf0); lock = true; if (!map && rnd(2)) opc = rnd(0x34); if (map == 1 && rnd(2)) opc = 0xb0 + rnd(2) + rnd(2) * 16; }
         int seg = !rnd(40);
-        if (seg) b1(0x65);
-        bool a32 = !seg && (u64)arena < 1ull << 32 && !rnd(30);
+        if (seg) b1(wow_on ? 0x64 : 0x65);
+        bool a32 = !wow_on && !seg && (u64)arena < 1ull << 32 && !rnd(30);
         if (a32) b1(0x67);
-        int reg = rnd(8), mod = lock || seg || rnd(100) < 50 ? rnd(3) : 3, base = ptr[rnd(6)], rm = rnd(8), idx = -1, sc = rnd(4);
+        int reg = rnd(8), mod = lock || seg || rnd(100) < 50 ? rnd(3) : 3, base = (wow_on ? ptr32 : ptr)[rnd(6)], rm = rnd(8), idx = -1, sc = rnd(4);
         bool rip = false, none = false;
         if (mod != 3) {
             if (seg) none = true, mod = 0; else if (!rnd(6)) rip = true, mod = 0;
             if (!rip && !none) {
-                if (rnd(3) == 0) idx = R14;
+                if (rnd(3) == 0) idx = wow_on ? RSI : R14;
                 if ((base & 7) == 5 && !mod) mod = 1;
-                rex = (rex & ~3) | base >> 3 | (idx >= 0 ? 2 : 0) | (rex || base > 7 || idx >= 0 ? 0x40 : 0);
+                if (!wow_on) rex = (rex & ~3) | base >> 3 | (idx >= 0 ? 2 : 0) | (rex || base > 7 || idx >= 0 ? 0x40 : 0);
             } else rex &= ~3;
         }
         if (only < 0 && !lock && pre >= 58 && rnd(100) < vex_share) { // tiền tố VEX: AVX, AVX2, FMA, BMI
             static const u8 lim[4][6] = { { 0 }, { 0x10, 8, 0x28, 8, 0x50, 176 }, { 0x00, 0x48, 0x58, 3, 0x8c, 0x34 }, { 0x00, 0x23, 0x38, 2, 0x40, 13 } };
             map = 1 + (rnd(100) > 45) + (rnd(100) > 80); int k = rnd(4) ? map == 2 ? rnd(2) * 2 : map == 1 ? 2 : 0 : rnd(3);
             opc = lim[map][2 * k] + rnd(lim[map][2 * k + 1]);
-            int pp = rnd(3) ? 1 : rnd(4), W = rnd(3) == 0, L = rnd(2), vv = rnd(2) ? 0 : rnd(16);
+            int pp = rnd(3) ? 1 : rnd(4), W = rnd(3) == 0, L = rnd(2), vv = rnd(2) ? 0 : rnd(wow_on ? 8 : 16);
             if (map == 2 && rnd(5) == 0) opc = rnd(2) ? 0xf2 + rnd(6) : 0xdb + rnd(5); else if (map == 2 && rnd(12) == 0) opc = 0x78 + rnd(2);
-            if (map == 2 && opc >= 0xf2) { L = 0; pp = rnd(4); if (rnd(2)) vv = rnd(16); }
+            if (map == 2 && opc >= 0xf2) { L = 0; pp = rnd(4); if (rnd(2)) vv = rnd(wow_on ? 8 : 16); }
             if (map == 3 && rnd(12) == 0) { opc = 0xf0; pp = 3; L = 0; vv = 0; }
             if (map == 1 && rnd(40) == 0) { opc = 0x77; pp = 0; vv = 0; }
             if (map == 1 && !W && !(rex & 3) && rnd(2)) { b1(0xc5); b1((rex & 4 ? 0 : 0x80) | (~vv & 15) << 3 | L << 2 | pp); }
@@ -229,7 +231,7 @@ static void gen_insn(int only) {
             goto operand;
         }
         if (rex) b1(rex);
-        if (!map && (opc == 0x0f || opc >> 4 == 4 || opc >> 2 == 0x19 || (opc & 0xe7) == 0x26 || opc >> 2 == 0x3c)) opc = 0x8b; // các byte này là tiền tố, không phải mã lệnh
+        if (!map && (opc == 0x0f || (!wow_on && opc >> 4 == 4) || opc >> 2 == 0x19 || (opc & 0xe7) == 0x26 || opc >> 2 == 0x3c)) opc = 0x8b; // các byte này là tiền tố, không phải mã lệnh
         if (map) b1(0x0f);
         if (map == 2) b1(0x38);
         if (map == 3) b1(0x3a);
@@ -250,7 +252,7 @@ static void gen_insn(int only) {
         Insn i;
         if (decode(s, (u64)s, &i) && accept(&i, only) && (only < 0 || i.op == only)) {
             p = s + i.len;
-            if (fix && fix + 4 <= p) { i64 d = (i64)(data + MID + (i32)rnd(1024) - 512) - (i64)p; i32 x = (i32)d; memcpy(fix, &x, 4); }
+            if (fix && fix + 4 <= p) { i64 d = (i64)(data + MID + (i32)rnd(1024) - 512) - (wow_on ? 0 : (i64)p); i32 x = (i32)d; memcpy(fix, &x, 4); }
             taint = (taint & ~sets(&i)) | spoils(&i);
             sum->seen[i.op]++;
             return;
@@ -356,6 +358,37 @@ static void gen_special(void) {
 }
 
 typedef struct { u8 *at; int left, taint; bool near_; } Join;
+static void lea32(int r, int off) { b1(0x8d); b1(0x80 | r << 3 | RBX); b4(off); }
+static void gen_special32(void) { // ngăn xếp 4 byte, gọi và về, lệnh chỉ có ở mã 32 bit
+    int n = (int)rnd(40); u8 *a;
+    switch (rnd(16)) {
+    case 0: B("\xe8\x02\x00\x00\x00\xeb\x02\x40\xc3"); taint = ALL; break;                                    // call f; jmp xong; f: inc eax; ret
+    case 1: b1(0x68); b4((i32)rnd64()); B("\xe8\x02\x00\x00\x00\xeb\x04\x41\xc2\x04\x00"); taint = ALL; break;  // push; call f; jmp; f: inc ecx; ret 4
+    case 2: b1(0xb8); a = p; b4(0); B("\xff\xd0\xeb\x03\x31\xd2\xc3"); { i32 at = (i32)(u64)(a + 8); memcpy(a, &at, 4); } taint = ALL; break; // mov eax, f; call eax; jmp; f: xor edx,edx; ret
+    case 3: B("\xff\x15"); a = p; b4(0); B("\xeb\x09"); b4(0); B("\x83\xc2\x05\xc3\x90"); { i32 at = (i32)(u64)(a + 6); memcpy(a, &at, 4); at += 4; memcpy(a + 6, &at, 4); } taint = ALL; break; // call [ô]
+    case 4: B("\xe8\x02\x00\x00\x00\xeb\x05\xf4\x02\x00\x00\x00"); taint = ALL; break;                         // gọi một cửa API
+    case 5: B("\x55\x89\xe5\x50\x51\xc9"); break;                                                              // push ebp; mov ebp,esp; push eax; push ecx; leave
+    case 6: B("\x00\xc8\x27"); taint = O_; break;                                                              // add al,cl; daa
+    case 7: B("\x28\xc8\x2f"); taint = O_; break;                                                              // sub al,cl; das
+    case 8: b1(rnd(2) ? 0xd4 : 0xd5); b1(1 + (int)rnd(30)); taint = O_ | C_; break;                            // aam, aad
+    case 9: B("\x04\x09"); b1(rnd(2) ? 0x37 : 0x3f); taint = ALL & ~C_; break;                                 // add al,9; aaa hoặc aas
+    case 10: B("\xe3\x02\x89\xc8\x40"); taint |= 0; taint = (taint & C_); break;                               // jecxz; mov eax,ecx; inc eax
+    case 11: B("\xb9"); b4(1 + n % 7); B("\x01\xd0\xe2\xfc"); taint = 0; break;                               // mov ecx,n; add eax,edx; loop
+    case 14: case 15: // chia
+        if (rnd(4)) { if (rnd(2)) B("\x31\xd2"); else b1(0x99); }
+        taint = ALL; b1(0xf6 | (rnd(8) != 0)); b1(0xc0 | (6 + (int)rnd(2)) << 3 | (rnd(3) ? RCX : RSI));
+        break;
+    case 12: case 13:                                                                                          // rep movs, stos
+        B("\x56\x57"); lea32(RSI, (int)rnd(200) - 400); lea32(RDI, (int)rnd(200) - 400); b1(0xb9); b4(n);
+        b1(0xf3); { static const u8 op[4] = { 0xa4, 0xa5, 0xaa, 0xab }; b1(op[rnd(4)]); }
+        B("\x5f\x5e");
+        break;
+    }
+    if (rnd(3) == 0) { b1(0x50 | (int)rnd(3)); if (rnd(2)) b1(0x50 | (int)rnd(3)); if (rnd(2)) b1(0x58 | (int)rnd(3)); }
+    if (rnd(12) == 0) B("\x60\x83\xc4\x20");                                                                   // pusha; add esp,32
+    else return;
+    taint = 0;
+}
 static u8 *start_at, *code_at;
 static void gen_case(void) {
     if (code_at > code + CODE - 4096) { code_at = code; jit_flush(); }
@@ -379,7 +412,7 @@ static void gen_case(void) {
                 continue;
             }
         }
-        if (r >= 14 && r < 19) gen_special(); else gen_insn(-1);
+        if (r >= 14 && r < 19) { if (wow_on) gen_special32(); else gen_special(); } else gen_insn(-1);
     }
     for (int q = 0; q < nj; q++) if (j[q].left >= 0) {
         i64 d = p - j[q].at - (j[q].near_ ? 1 : 4);
@@ -387,11 +420,12 @@ static void gen_case(void) {
         taint |= j[q].taint;
     }
     if (head) { // dec r15d; jnz đầu vòng
-        B("\x41\xff\xcf\x0f\x85"); b4(0); i32 d = (i32)(head - p); memcpy(p - 4, &d, 4);
+        if (wow_on) B("\x4f\x0f\x85"); else B("\x41\xff\xcf\x0f\x85"); b4(0); // 32 bit: dec edi
+        i32 d = (i32)(head - p); memcpy(p - 4, &d, 4);
         taint &= C_;
     }
-    if (rnd(10) < 7) { B("\xff\x25"); b4(0); } // jmp [rip]: cờ vẫn còn cần
-    else { B("\xff\x35"); b4(1); b1(0xc3); taint = ALL; }
+    if (rnd(10) < 7) { B("\xff\x25"); b4(wow_on ? (i64)p + 4 : 0); } // jmp [rip]: cờ vẫn còn cần
+    else { B("\xff\x35"); b4(wow_on ? (i64)p + 5 : 1); b1(0xc3); taint = ALL; }
     memcpy(p, &END, 8); p += 8;
     code_at = p + rnd(16);
 }
@@ -424,6 +458,10 @@ static void gen_state(void) {
     if (rnd(2)) base.r[RDX] = base.r[RAX] = rnd(2) ? base.r[RAX] : base.r[RCX];
     if (!rnd(20)) { base.r[RAX] = rnd(2) ? 1ull << 63 : 0x80000000; base.r[RCX] = base.r[RSI] = ~0ull; } // thương tràn
     base.nzcv = rnd(16) << 28; base.pf = rnd(256); base.gs = m; base.fs = m;
+    if (wow_on) {
+        for (int k = 0; k < 16; k++) base.r[k] = k < 8 ? (u32)base.r[k] : 0;
+        base.r[RSI] = rnd(2) ? (u32)(rnd(16) - 8) : rnd(16); base.r[RDI] = 1 + rnd(6);
+    }
     base.rip = (u64)start_at; base.stop = 0; base.df = 0;
 }
 
@@ -762,17 +800,20 @@ int main(int argc, char **argv) {
     static const int sig[] = { SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGTRAP };
     for (int k = 0; k < 5; k++) sigaction(sig[k], &sa, NULL);
     bool single = argc > 1;
-    int kids = single ? 1 : 4;
+    int kids = single ? 1 : 6;                                              // tiến trình 4 và 5: mã 32 bit
     double limit = getenv("SECS") ? atof(getenv("SECS")) : 28;
     fflush(stdout);
     for (int k = 0; k < kids; k++) {
         if (!single && fork()) continue;
         if (!single) proc = k;
-        u64 want = proc & 1 ? 0x140000000 : 0x10000000;
+        wow_on = proc >= 4;
+        if (wow_on && !single) rng += (u64)proc;
+        u64 want = proc & 1 && !wow_on ? 0x140000000 : 0x10000000;
         arena = mmap((void *)want, CODE + DATA + 8192, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
         if (arena == MAP_FAILED) die("không xin được vùng nhớ ở %#llx", (long long)want);
         code = arena; data = arena + CODE + 4096; END = (u64)arena + CODE + 64; code_at = code;
         if (proc >= 2) setenv("VG_NO_LSE", "1", 1);          // máy không có lệnh nguyên tử LSE
+        if (proc == 4) unsetenv("VG_NO_LSE");
         if (proc == 3) setenv("VG_JIT_DUAL", "1", 1);        // máy cấm trang vừa ghi vừa chạy
         if (proc == 1) setenv("VG_TSO_MODE", "dmb", 1);
         if (proc == 3) setenv("VG_TSO_MODE", "stlr", 1);
@@ -798,6 +839,7 @@ int main(int argc, char **argv) {
             if (r == 0 && ++bad <= 6) { printf("SAI tiến trình %d hạt %#llx\n", proc, (long long)seed); show(); compare(&last_a, &last_b, true); fflush(stdout); }
             if (!(seed & 63)) { clock_gettime(CLOCK_MONOTONIC, &t); if ((double)(t.tv_sec - t0.tv_sec) + (double)(t.tv_nsec - t0.tv_nsec) * 1e-9 > limit) break; }
         }
+        if (wow_on) sum->low += n;
         sum->cases += n; sum->bad += (u64)bad; sum->blocks += blocks_made; sum->insns += insns_made; sum->bytes += host_bytes; sum->hits += cache_hits; sum->saved += cache_saved;
         fflush(stdout);
         _exit(0);
@@ -810,6 +852,7 @@ int main(int argc, char **argv) {
     if (none) printf("\n%d lệnh chưa gặp trong phần ngẫu nhiên\n", none);
     printf("đã dịch %llu khối, %llu lệnh x86, %.1f byte ARM mỗi lệnh (kể cả lối phụ, hằng số và bản sao lệnh)\n", (long long)sum->blocks, (long long)sum->insns, sum->insns ? (double)sum->bytes / (double)sum->insns : 0);
     if (opt_on(OPT_CPU_CACHE)) printf("lưu mã: ghi %llu khối, dùng lại %llu khối\n", (long long)sum->saved, (long long)sum->hits);
+    printf("trong đó mã 32 bit: %llu khối\n", (long long)sum->low);
     printf("jit_diff: %llu khối, %d sai\n", (long long)sum->cases, bad);
     return bad != 0;
 }

@@ -37,6 +37,7 @@ typedef struct Cpu {
     u32 stop, mxcsr;           // stop: bit 0 vòng chạy trong cùng phải trả về, bit 1 về C để xem poll
     u32 df;
     u32 fcw, fsw, ftop, ftag;
+    u32 pauses;                // còn bấy nhiêu lệnh PAUSE nữa thì báo spin_pause(). Nằm trong chỗ đệm trước st: không trường nào dời chỗ
     long double st[8];
     struct Thread *thread;
     sigjmp_buf *unwind;        // RtlUnwindEx nhảy về vòng chạy
