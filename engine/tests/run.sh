@@ -36,9 +36,19 @@ grep -q " 0 sai" "$T/cpu_diff.txt" || fail=1
 grep -q " 0 sai" "$T/jit_diff.txt" || fail=1
 
 echo "== EXE tự kiểm"
-self files; self sys; self threads; self seh; self gui
+for n in files sys threads seh gui proc com sec net chu; do self $n; done
+[ -s "$G/msvc.exe" ] && self msvc
+for k in x64 arm64; do # hộp thoại: tự kiểm, hộp MessageBox thật, và bấm chuột theo kịch bản
+    [ $k = x64 ] && R=$X || R=$A
+    timeout 100 $R "$G/dialog.exe" > "$T/dialog.$k.txt" 2>&1 && VIGIL_MSGBOX=show timeout 60 $R "$G/dialog.exe" hop >> "$T/dialog.$k.txt" 2>&1 &&
+    timeout 60 $R "$G/dialog.exe" viet > "$T/dialog.kich" 2> /dev/null && VIGIL_INPUT="$T/dialog.kich" timeout 60 $R "$G/dialog.exe" tay >> "$T/dialog.$k.txt" 2>&1 &&
+        ok "dialog $k: $(tail -1 "$T/dialog.$k.txt" | tr -d '\r')" || { no "dialog $k"; grep -a SAI "$T/dialog.$k.txt"; }
+    VIGIL_WAV="$T/snd.$k.wav" timeout 100 $R "$G/snd.exe" > "$T/snd.$k.txt" 2> "$T/snd.$k.err" && python3 -I tests/wavcheck.py "$T/snd.$k.wav" "$T/snd.$k.txt" > "$T/snd.$k.wavcheck" 2>&1 &&
+        ok "snd $k: $(tail -1 "$T/snd.$k.txt" | tr -d '\r')" || { no "snd $k"; grep -a SAI "$T/snd.$k.txt" "$T/snd.$k.wavcheck"; }
+done
 echo "== EXE so với bản Linux"
 gcc -O2 -msse2 -o "$T/cpu.native" guest/cpu.c -lm && same cpu
+gcc -O2 -o "$T/toan.native" guest/toan.c -lm && same toan
 gcc -O2 -o "$T/crt.native" guest/crt.c -lm && {
     "$T/crt.native" > "$T/crt.want" 2> /dev/null
     for k in x64 arm64; do [ $k = x64 ] && R=$X || R=$A; timeout 60 $R "$G/crt.exe" 2> /dev/null > "$T/crt.$k.txt"; cmp -s "$T/crt.want" "$T/crt.$k.txt" && ok "crt $k: giống hệt bản Linux" || no "crt $k"; done; }

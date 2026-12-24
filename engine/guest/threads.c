@@ -311,8 +311,86 @@ static void t_fibers(void) {
     check(fiber_trace == 121212 && keep == 1.5, "đổi qua lại giữa ba fiber"); DeleteFiber(a); DeleteFiber(b); ConvertFiberToThread();
 }
 
+// ---- giết luồng ở mọi tư thế ----
+static volatile LONG spinning; static HANDLE dead_mutex;
+static DWORD WINAPI spin_forever(void *p) { (void)p; spinning = 1; for (;;) spinning++; }
+static DWORD WINAPI sleep_forever(void *p) { if (p) WaitForSingleObject(p, INFINITE); else Sleep(INFINITE); return 5; }
+static DWORD WINAPI hold_and_wait(void *p) { WaitForSingleObject(dead_mutex, INFINITE); InterlockedIncrement((LONG *)p); Sleep(INFINITE); return 0; }
+static DWORD WINAPI wait_word(void *p) { LONG z = 0; InterlockedIncrement((LONG *)p); static LONG w; WaitOnAddress(&w, &z, 4, INFINITE); return 5; }
+static CRITICAL_SECTION kill_cs; static SRWLOCK kill_srw = SRWLOCK_INIT; static CONDITION_VARIABLE kill_cv = CONDITION_VARIABLE_INIT; static volatile LONG kill_in;
+static DWORD WINAPI wait_lock(void *p) {
+    InterlockedIncrement(&kill_in);
+    if (p == (void *)1) EnterCriticalSection(&kill_cs);
+    else if (p == (void *)2) AcquireSRWLockExclusive(&kill_srw);
+    else if (p == (void *)3) AcquireSRWLockShared(&kill_srw);
+    else { EnterCriticalSection(&kill_cs); SleepConditionVariableCS(&kill_cv, &kill_cs, INFINITE); }
+    InterlockedIncrement(&kill_in); return 5;
+}
+static DWORD WINAPI take_locks(void *p) { EnterCriticalSection(&kill_cs); LeaveCriticalSection(&kill_cs); AcquireSRWLockExclusive(&kill_srw); ReleaseSRWLockExclusive(&kill_srw); AcquireSRWLockShared(&kill_srw); ReleaseSRWLockShared(&kill_srw); return (DWORD)(INT_PTR)p; }
+static int kill_it(HANDLE h) { DWORD c = 0; Sleep(20); BOOL ok = TerminateThread(h, 66); ok &= WaitForSingleObject(h, 3000) == 0 && GetExitCodeThread(h, &c) && c == 66; CloseHandle(h); return ok; }
+static void t_kill(void) {
+    LONG n = 0; HANDLE e = CreateEventA(NULL, TRUE, FALSE, NULL);
+    check(kill_it(go(spin_forever, NULL)), "TerminateThread khi đang quay vòng"); LONG a = spinning; Sleep(20); check(a == spinning, "luồng bị giết thì dừng hẳn");
+    check(kill_it(go(sleep_forever, e)) && kill_it(go(sleep_forever, NULL)) && kill_it(go(wait_word, &n)), "TerminateThread khi đang chờ, đang ngủ, đang WaitOnAddress");
+    dead_mutex = CreateMutexA(NULL, FALSE, NULL); HANDLE h = go(hold_and_wait, &n); while (n < 2) Sleep(1);
+    check(kill_it(h) && WaitForSingleObject(dead_mutex, 3000) == WAIT_ABANDONED, "mutex của luồng bị giết thành bỏ rơi"); ReleaseMutex(dead_mutex); CloseHandle(dead_mutex);
+    h = CreateThread(NULL, 0, ret_plus, NULL, CREATE_SUSPENDED, NULL); check(kill_it(h), "TerminateThread khi còn treo"); CloseHandle(e);
+    InitializeCriticalSection(&kill_cs); EnterCriticalSection(&kill_cs); AcquireSRWLockExclusive(&kill_srw);
+    HANDLE w[4], later = go(take_locks, (void *)9); for (int i = 0; i < 3; i++) w[i] = go(wait_lock, (void *)(INT_PTR)(i + 1));
+    while (kill_in < 3) Sleep(1);
+    DWORD t0 = GetTickCount(); int dead = kill_it(w[0]) & kill_it(w[1]) & kill_it(w[2]); check(dead && kill_in == 3, "TerminateThread khi đang ngủ ở critical section và SRW");
+    printf("    ba lần giết: %lu ms\n", GetTickCount() - t0);
+    LeaveCriticalSection(&kill_cs); ReleaseSRWLockExclusive(&kill_srw);
+    DWORD got = 0; check(WaitForSingleObject(later, 3000) == 0 && GetExitCodeThread(later, &got) && got == 9, "người còn lại vẫn lấy được khóa"); CloseHandle(later);
+    w[3] = go(wait_lock, (void *)4); while (kill_in < 4) Sleep(1);
+    dead = kill_it(w[3]); check(dead && TryEnterCriticalSection(&kill_cs), "giết luồng đang SleepConditionVariableCS không để khóa bị kẹt"); LeaveCriticalSection(&kill_cs);
+}
+
+// ---- pool: pool riêng có trần, nhiều lượt chờ, nhiều hẹn giờ ----
+static volatile LONG in_now, in_max, seq_bad, seq_next, order_n, order_bad; static double order_last; static CRITICAL_SECTION order_cs;
+static void CALLBACK one_by_one(PTP_CALLBACK_INSTANCE i, void *ctx) { (void)i; LONG k = InterlockedIncrement(&in_now); if (k > in_max) in_max = k; if ((LONG)(INT_PTR)ctx != seq_next) seq_bad++; seq_next++; if ((INT_PTR)ctx % 16 == 0) Sleep(1); InterlockedDecrement(&in_now); }
+static void CALLBACK count_wait(void *ctx, BOOLEAN timed) { InterlockedExchangeAdd((LONG *)ctx, timed ? 1000000 : 1); }
+static void CALLBACK timed_in_order(void *ctx, BOOLEAN x) { (void)x; EnterCriticalSection(&order_cs); if (now() * 1e3 < *(double *)ctx - 0.5) order_bad++; order_n++; LeaveCriticalSection(&order_cs); }
+static SYNCHRONIZATION_BARRIER barrier; static volatile LONG bar_last, bar_bad, bar_at[4];
+static DWORD WINAPI bar_user(void *p) { int me = (int)(INT_PTR)p; for (int i = 0; i < 300; i++) { bar_at[me] = i; if (EnterSynchronizationBarrier(&barrier, 0)) InterlockedIncrement(&bar_last); for (int k = 0; k < 4; k++) if (bar_at[k] < i) InterlockedIncrement(&bar_bad); } return 0; }
+typedef LONG (WINAPI *AlertFn)(ULONG_PTR); typedef LONG (WINAPI *AlertWaitFn)(void *, LARGE_INTEGER *); static AlertWaitFn alert_wait_fn;
+static DWORD WINAPI alerted(void *p) { return (DWORD)alert_wait_fn(p, NULL); }
+static volatile LONG ctrl_seen; static BOOL WINAPI on_ctrl(DWORD ev) { ctrl_seen = 10 + (LONG)ev; return TRUE; }
+static void t_pool2(void) {
+    PTP_POOL pool = CreateThreadpool(NULL); TP_CALLBACK_ENVIRON env; InitializeThreadpoolEnvironment(&env); SetThreadpoolCallbackPool(&env, pool); SetThreadpoolThreadMaximum(pool, 1); SetThreadpoolThreadMinimum(pool, 1);
+    for (int i = 0; i < 400; i++) TrySubmitThreadpoolCallback(one_by_one, (void *)(INT_PTR)i, &env);
+    for (int i = 0; i < 3000 && seq_next < 400; i++) Sleep(1);
+    check(seq_next == 400 && in_max == 1 && !seq_bad, "pool riêng trần 1: chạy lần lượt, đúng thứ tự"); CloseThreadpool(pool);
+    static HANDLE ev[300], wt[300]; static LONG hits[300]; int ok = 1; LONG many = 0;
+    for (int i = 0; i < 300; i++) { ev[i] = CreateEventA(NULL, FALSE, FALSE, NULL); ok &= RegisterWaitForSingleObject(&wt[i], ev[i], count_wait, &hits[i], i % 3 == 2 ? 60 : INFINITE, i % 3 ? WT_EXECUTEONLYONCE : 0); }
+    for (int r = 0; r < 3; r++) { for (int i = 0; i < 300; i++) if (i % 3 != 2) SetEvent(ev[i]); Sleep(30); } Sleep(60);
+    for (int i = 0; i < 300; i++) { ok &= UnregisterWaitEx(wt[i], INVALID_HANDLE_VALUE); CloseHandle(ev[i]); many += hits[i] != (i % 3 == 0 ? 3 : i % 3 == 1 ? 1 : 1000000); }
+    check(ok && !many, "300 lượt RegisterWait: lặp, một lần, hết giờ"); if (many) printf("    sai %ld lượt\n", many);
+    InitializeCriticalSection(&order_cs); HANDLE q = CreateTimerQueue(), t; static double due[2000]; double base = now() * 1e3;
+    for (int i = 0; i < 2000; i++) { DWORD d = (DWORD)(i * 7919 % 150); due[i] = base + d; CreateTimerQueueTimer(&t, q, timed_in_order, &due[i], d, 0, WT_EXECUTEDEFAULT); }
+    for (int i = 0; i < 400 && order_n < 2000; i++) Sleep(5);
+    check(order_n == 2000 && !order_bad, "2000 hẹn giờ, không cái nào nổ sớm"); DeleteTimerQueueEx(q, INVALID_HANDLE_VALUE);
+    HANDLE h[4]; InitializeSynchronizationBarrier(&barrier, 4, -1); for (int i = 0; i < 4; i++) h[i] = go(bar_user, (void *)(INT_PTR)i); WaitForMultipleObjects(4, h, TRUE, 20000); for (int i = 0; i < 4; i++) CloseHandle(h[i]);
+    check(bar_last == 300 && !bar_bad, "rào chắn bốn luồng, 300 vòng"); DeleteSynchronizationBarrier(&barrier);
+    AlertFn alert = (AlertFn)(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtAlertThreadByThreadId"); alert_wait_fn = (AlertWaitFn)(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtWaitForAlertByThreadId");
+    if (alert && alert_wait_fn) { DWORD id, c = 0; h[0] = CreateThread(NULL, 0, alerted, &id, 0, &id); Sleep(10); alert(id); WaitForSingleObject(h[0], 5000); GetExitCodeThread(h[0], &c); CloseHandle(h[0]); LARGE_INTEGER d; d.QuadPart = -100000; check(c == 0x101 && alert_wait_fn(NULL, &d) == 0x102, "NtAlertThreadByThreadId"); }
+    if (SetConsoleCtrlHandler(on_ctrl, TRUE) && GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, 0)) { for (int i = 0; i < 200 && !ctrl_seen; i++) Sleep(5); check(ctrl_seen == 11, "SetConsoleCtrlHandler được gọi"); SetConsoleCtrlHandler(on_ctrl, FALSE); } else printf("    chưa có Ctrl+C, bỏ qua\n");
+}
+
+// ---- độ trễ: không chấm điểm, chỉ in số ----
+static SRWLOCK pp_srw; static CONDITION_VARIABLE pp_cv; static volatile int pp_turn;
+static DWORD WINAPI pp_other(void *p) { (void)p; for (int i = 0; i < 5000; i++) { AcquireSRWLockExclusive(&pp_srw); while (pp_turn != 1) SleepConditionVariableSRW(&pp_cv, &pp_srw, INFINITE, 0); pp_turn = 0; ReleaseSRWLockExclusive(&pp_srw); WakeConditionVariable(&pp_cv); } return 0; }
+static int cmp_double(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return x < y ? -1 : x > y; }
+static void t_latency(void) {
+    HANDLE h = go(pp_other, NULL); double t = now();
+    for (int i = 0; i < 5000; i++) { AcquireSRWLockExclusive(&pp_srw); pp_turn = 1; ReleaseSRWLockExclusive(&pp_srw); WakeConditionVariable(&pp_cv); AcquireSRWLockExclusive(&pp_srw); while (pp_turn != 0) SleepConditionVariableSRW(&pp_cv, &pp_srw, INFINITE, 0); ReleaseSRWLockExclusive(&pp_srw); }
+    t = now() - t; join(h); printf("    SRW và condition variable, một lượt đi về: %.2f us\n", t / 5000 * 1e6);
+    static double d[300]; for (int i = 0; i < 300; i++) { double a = now(); Sleep(1); d[i] = (now() - a) * 1e3; } qsort(d, 300, sizeof *d, cmp_double);
+    printf("    Sleep(1): trung vị %.3f ms, 99%% dưới %.3f ms\n", d[150], d[296]); check(d[0] >= 0.99, "Sleep(1) không dậy sớm");
+}
+
 int main(int argc, char **argv) {
-    static const struct { const char *name; void (*fn)(void); } all[] = { { "threads", t_threads }, { "objects", t_objects }, { "timers", t_timers }, { "locks", t_locks }, { "misc", t_misc }, { "tls", t_tls }, { "order", t_order }, { "pool", t_pool }, { "fibers", t_fibers } };
+    static const struct { const char *name; void (*fn)(void); } all[] = { { "threads", t_threads }, { "objects", t_objects }, { "timers", t_timers }, { "locks", t_locks }, { "misc", t_misc }, { "tls", t_tls }, { "order", t_order }, { "pool", t_pool }, { "fibers", t_fibers }, { "kill", t_kill }, { "pool2", t_pool2 }, { "latency", t_latency } };
     for (int i = 0; i < (int)(sizeof all / sizeof *all); i++) if (argc < 2 || !strcmp(argv[1], all[i].name)) { printf("[%s]\n", all[i].name); all[i].fn(); }
     printf("%ld đúng, %ld sai\n", passed, fails);
     return (int)fails;

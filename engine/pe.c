@@ -1,10 +1,15 @@
 // Nạp EXE và DLL x64, nối hàm nhập, TLS tĩnh, DllMain, tài nguyên, và các hàm LoadLibrary, GetProcAddress...
+//
+//   Mọi địa chỉ tương đối (RVA) đọc từ tệp đều đi qua at_rva hoặc str_rva: tệp hỏng cho lỗi 193, không làm sập engine.
+//   Những gì cần sau lúc nạp (bảng section, thư mục dữ liệu) được chép riêng vào Image, vì có chương trình xóa header của chính nó.
+//   DLL tích hợp có một ảnh PE thật trong bộ nhớ: cửa vào từng hàm nằm trong .text, bảng xuất nằm trong .rdata.
 #define _GNU_SOURCE
 #include "nt_ext.h"
 #include <ctype.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifndef MAP_FIXED_NOREPLACE
@@ -19,70 +24,81 @@ char *cmdline_utf8;
 int g_argc;
 char **g_argv;
 
-typedef struct { // phần riêng của pe.c, đi kèm mỗi Module
-    Module m;
-    u8 *tls_init; u64 tls_bytes, tls_zero; int tls_index; u64 *tls_callbacks;
-    bool started, quiet, exe;                 // quiet: DisableThreadLibraryCalls
-    struct Image *next_init;                  // thứ tự khởi tạo
-    char dll[32];                             // builtin: tên trong bảng API
+typedef struct Search Search;
+typedef struct { u32 rva, size; } Dir;
+typedef struct { u32 va, size, flags; } Sec;
+typedef struct Image {
+    Module m;                                 // phải đứng đầu
+    Dir dir[16]; Sec *sec; int sec_n; u16 *pg; // pg: quyền từng trang sau khi chương trình gọi VirtualProtect, 0 là theo section
+    u32 stamp; u64 stack; u16 subsystem, sub_major, sub_minor;
+    u8 *tls_init; u64 tls_bytes, tls_zero, tls_callbacks; int tls_index;
+    bool started, quiet, exe, data, linked;   // quiet: DisableThreadLibraryCalls. data: chỉ nạp để đọc tài nguyên
+    struct Image *next_init, *next_made;      // thứ tự khởi tạo; các ảnh tích hợp đã dựng
+    const char *key;                          // DLL tích hợp: các tên trong bảng API, cách nhau bằng dấu cách
+    Module **deps; int dep_n;                 // DLL mà bảng nhập cần, mỗi cái một lượt giữ
+    dev_t dev; ino_t ino;
     u8 *ldr;
-} ImageBase;
-typedef struct Image { ImageBase i; } Image;
-static Image *init_first, **init_last = &init_first;
+} Image;
+static u8 *vg_module_space(u64 size);
+static Image *init_first;                     // theo đúng thứ tự DllMain đã được gọi
 static pthread_mutex_t load_lock;
 #define IMG(mod) ((Image *)(mod))
 static u32 rd32(const void *p) { u32 v; memcpy(&v, p, 4); return v; }
 static u16 rd16(const void *p) { u16 v; memcpy(&v, p, 2); return v; }
 static u64 rd64(const void *p) { u64 v; memcpy(&v, p, 8); return v; }
+static void wr16(void *p, u16 v) { memcpy(p, &v, 2); }
+static void wr32(void *p, u32 v) { memcpy(p, &v, 4); }
+static void wr64(void *p, u64 v) { memcpy(p, &v, 8); }
+
+// n byte ở RVA này, NULL nếu ra ngoài ảnh
+static u8 *at_rva(const Module *m, u64 rva, u64 n) { return rva < m->size && n <= m->size - rva ? (u8 *)m->base + rva : NULL; }
+static const char *str_rva(const Module *m, u64 rva) { // chuỗi phải kết thúc trong ảnh
+    const char *s = (const char *)at_rva(m, rva, 1);
+    u64 left = s ? m->size - rva : 0;
+    return s && memchr(s, 0, left < 4096 ? left : 4096) ? s : NULL;
+}
+static bool in_image(const Module *m, u64 at, u64 n) { return at >= m->base && at_rva(m, at - m->base, n); }
 
 // ======== bảng API ========
 
-static const Api *const tables[] = { api_loader, api_core, api_thread, api_seh, api_crt, api_gui, api_proc, api_com, api_net, api_snd, api_vk };
-typedef struct { const Api *a; _Atomic u64 at; } Slot;
+static const Api *const tables[] = { api_loader, api_core, api_proc, api_thread, api_seh, api_crt, api_snd, api_gui, api_com, api_net, api_vk };
+enum { TABLES = sizeof tables / sizeof *tables };
+typedef struct { const Api *a; u32 number; _Atomic u64 at; } Slot; // number: số của cửa API trong run.c
 static Slot *slots;
 static u32 slot_mask;
-static u32 hash_name(const char *dll, const char *n) { u32 h = 2166136261u; for (; *dll; dll++) h = (h ^ (u8)*dll) * 16777619u; h = (h ^ '!') * 16777619u; for (; *n; n++) h = (h ^ (u8)*n) * 16777619u; return h ^ h >> 15; }
-static void index_tables(void) {
-    u32 n = 0;
-    for (size_t k = 0; k < sizeof(tables) / sizeof(*tables); k++) for (const Api *a = tables[k]; a->name; a++) n++;
-    u32 cap = 1024; while (cap < n * 2) cap *= 2;
-    slots = calloc(cap, sizeof(*slots)); slot_mask = cap - 1;
-    if (!slots) die("hết bộ nhớ");
-    for (size_t k = 0; k < sizeof(tables) / sizeof(*tables); k++) for (const Api *a = tables[k]; a->name; a++) {
-        u32 h = hash_name(a->dll, a->name);
-        while (slots[h & slot_mask].a) { const Api *o = slots[h & slot_mask].a; if (!strcmp(o->name, a->name) && !strcmp(o->dll, a->dll)) goto dup; h++; }
-        slots[h & slot_mask].a = a;
-        dup:;
-    }
-}
-static Slot *slot_find(const char *dll, const char *name) {
-    for (u32 h = hash_name(dll, name); slots[h & slot_mask].a; h++) { const Api *a = slots[h & slot_mask].a; if (!strcmp(a->name, name) && !strcmp(a->dll, dll)) return &slots[h & slot_mask]; }
+static u32 hash_name(const char *dll, size_t dn, const char *n) { u32 h = 2166136261u; while (dn--) h = (h ^ (u8)*dll++) * 16777619u; h = (h ^ '!') * 16777619u; for (; *n; n++) h = (h ^ (u8)*n) * 16777619u; return h ^ h >> 15; }
+static Slot *slot_find(const char *dll, size_t dn, const char *name) {
+    for (u32 h = hash_name(dll, dn, name); slots[h & slot_mask].a; h++) { const Api *a = slots[h & slot_mask].a; if (!strcmp(a->name, name) && !strncmp(a->dll, dll, dn) && !a->dll[dn]) return &slots[h & slot_mask]; }
     return NULL;
 }
-static u64 slot_address(Slot *s) {
-    if (!s) return 0;
-    if (!s->a->fn) return (u64)s->a->data;
-    u64 at = atomic_load(&s->at);
-    if (at) return at;
-    u64 made = native_stub(s->a->dll, s->a->name, s->a->fn), none = 0;
-    return atomic_compare_exchange_strong(&s->at, &none, made) ? made : none; // địa chỉ một hàm luôn chỉ có một, chương trình hay so sánh
+int api_dlls(const char **out, int max) { // tên các DLL có trong bảng, không lặp
+    int n = 0; const char *last = "";
+    for (int k = 0; k < TABLES; k++) for (const Api *a = tables[k]; a->name; a++) {
+        if (a->dll == last || !strcmp(a->dll, last)) continue;
+        last = a->dll; int i = 0; while (i < n && strcmp(out[i], last)) i++;
+        if (i == n && n < max) out[n++] = last;
+    }
+    return n;
 }
-u64 api_address(const char *dll, const char *name) { return slot_address(slot_find(dll, name)); }
-
-// Hàm Windows nằm rải ở nhiều DLL "chuyển tiếp": tìm đúng tên DLL trước, rồi các DLL họ hàng.
-static u64 builtin_proc(const char *dll, const char *name) {
-    u64 v = api_address(dll, name);
-    if (v) return v;
-    static const char *const near[] = { "kernel32", "ntdll", "advapi32", "user32", "gdi32", "ole32", "shlwapi", "shell32", "crt", "vcruntime140", "winmm", "version", "psapi", "bcrypt", "oleaut32", "secur32", "bcryptprimitives", "shcore", "comctl32" };
-    if (!strncmp(name, "_o_", 3)) return builtin_proc(dll, name + 3); // api-ms-win-crt-private
-    for (size_t k = 0; k < sizeof(near) / sizeof(*near); k++) if ((v = api_address(near[k], name))) return v;
-    return 0;
+static void index_tables(void) {
+    u32 n = 0, cap = 1024;
+    for (int k = 0; k < TABLES; k++) for (const Api *a = tables[k]; a->name; a++) n++;
+    while (cap < n * 2) cap *= 2;
+    slots = calloc(cap, sizeof(*slots)); slot_mask = cap - 1;
+    if (!slots) die("hết bộ nhớ");
+    for (int k = 0; k < TABLES; k++) for (const Api *a = tables[k]; a->name; a++) {
+        size_t dn = strlen(a->dll);
+        if (slot_find(a->dll, dn, a->name)) continue; // bảng đứng trước thắng
+        u32 h = hash_name(a->dll, dn, a->name);
+        while (slots[h & slot_mask].a) h++;
+        slots[h & slot_mask].a = a;
+    }
 }
 
 // ======== tên module ========
 
 static void base_name(const char *s, char *out, size_t cap) { // bỏ thư mục, viết thường, thêm .dll nếu thiếu đuôi
-    for (const char *p = s; *p; p++) if (*p == '\\' || *p == '/') s = p + 1;
+    for (const char *p = s; *p; p++) if (*p == '\\' || *p == '/' || (*p == ':' && p == s + 1)) s = p + 1;
     size_t n = 0;
     for (; s[n] && n + 5 < cap; n++) out[n] = (char)tolower((u8)s[n]);
     out[n] = 0;
@@ -90,212 +106,560 @@ static void base_name(const char *s, char *out, size_t cap) { // bỏ thư mục
     else if (!strchr(out, '.')) strcat(out, ".dll");
 }
 static bool starts(const char *s, const char *p) { return !strncmp(s, p, strlen(p)); }
+static bool has_word(const char *list, const char *w) { // w là một từ trong danh sách cách nhau bằng dấu cách
+    size_t n = strlen(w);
+    for (const char *p = list; (p = strstr(p, w)); p += n) if ((p == list || p[-1] == ' ') && (p[n] == ' ' || !p[n])) return true;
+    return false;
+}
 
-// Tên DLL hệ thống (viết thường, không đuôi) -> tên trong bảng API; NULL nếu engine không có DLL đó
-static const char *builtin_name(const char *n) {
-    static const char *const map[][2] = {
-        { "kernelbase", "kernel32" }, { "msvcrt", "crt" }, { "ucrtbase", "crt" }, { "ucrtbased", "crt" }, { "msvcr120", "crt" }, { "msvcr110", "crt" }, { "msvcr100", "crt" }, { "msvcr90", "crt" }, { "msvcr80", "crt" },
-        { "vcruntime140_1", "vcruntime140" }, { "combase", "ole32" }, { "cryptbase", "advapi32" }, { "cryptsp", "advapi32" }, { "sechost", "advapi32" }, { "rpcrt4", "ole32" }, { "gdi32full", "gdi32" }, { "win32u", "user32" },
-        { "xinput1_3", "xinput1_4" }, { "xinput1_2", "xinput1_4" }, { "xinput1_1", "xinput1_4" }, { "sspicli", "secur32" }, { "userenv", "advapi32" }, { "cfgmgr32", "kernel32" }, { "normaliz", "kernel32" }, { "synchronization", "kernel32" }, { "powrprof", "kernel32" }, { "avrt", "kernel32" }, { "ntoskrnl", "ntdll" },
-    };
-    if (starts(n, "api-ms-win-crt-")) return "crt";
-    if (starts(n, "api-ms-win-core-com-")) return "ole32";
-    if (starts(n, "api-ms-win-core-registry-") || starts(n, "api-ms-win-security-") || starts(n, "api-ms-win-eventing-") || starts(n, "api-ms-win-service-")) return "advapi32";
-    if (starts(n, "api-ms-win-core-shlwapi-") || starts(n, "api-ms-win-core-path-")) return "shlwapi";
-    if (starts(n, "api-ms-win-core-version-")) return "version";
-    if (starts(n, "api-ms-win-ntuser-") || starts(n, "ext-ms-win-ntuser-")) return "user32";
-    if (starts(n, "api-ms-win-shcore-")) return "shcore";
-    if (starts(n, "api-ms-win-mm-")) return "winmm";
-    if (starts(n, "api-ms-win-") || starts(n, "ext-ms-")) return "kernel32";
-    for (size_t k = 0; k < sizeof(map) / sizeof(*map); k++) if (!strcmp(map[k][0], n)) return map[k][1];
-    for (size_t k = 0; k < sizeof(tables) / sizeof(*tables); k++) for (const Api *a = tables[k]; a->name; a++) if (!strcmp(a->dll, n)) return a->dll;
+// API set: tên hợp đồng -> DLL chủ. Số cuối cùng của tên không tính, như bộ nạp của Windows. Danh sách là của Windows 10 19045.
+typedef struct { const char *host, *sets; } ApiSet;
+static const ApiSet api_sets[] = { // bỏ "api-ms-win-"; số sau cùng là bản cao nhất của hợp đồng
+    { "ucrtbase", "crt-conio-l1-1 crt-convert-l1-1 crt-environment-l1-1 crt-filesystem-l1-1 crt-heap-l1-1 crt-locale-l1-1 crt-math-l1-1 crt-multibyte-l1-1 crt-private-l1-1 crt-process-l1-1 crt-runtime-l1-1 crt-stdio-l1-1 crt-string-l1-1 crt-time-l1-1 crt-utility-l1-1" },
+    { "kernelbase", "core-appcompat-l1-1 core-appinit-l1-1 core-comm-l1-1 core-console-l1-2 core-console-l2-2 core-console-l3-2 core-datetime-l1-1 core-debug-l1-1 core-delayload-l1-1 core-enclave-l1-1 core-errorhandling-l1-1 core-fibers-l1-1 core-fibers-l2-1 "
+        "core-file-fromapp-l1-1 core-file-l1-2 core-file-l2-1 core-handle-l1-1 core-heap-l1-2 core-heap-l2-1 core-interlocked-l1-2 core-io-l1-1 core-job-l1-1 core-kernel32-legacy-l1-1 core-kernel32-private-l1-1 core-largeinteger-l1-1 core-libraryloader-l1-2 core-libraryloader-l2-1 "
+        "core-localization-l1-2 core-localization-l2-1 core-localization-obsolete-l1-3 core-memory-l1-1 core-misc-l1-1 core-namedpipe-l1-2 core-namespace-l1-1 core-normalization-l1-1 core-path-l1-1 core-processenvironment-l1-2 core-processsecurity-l1-1 core-processsnapshot-l1-1 "
+        "core-processthreads-l1-1 core-processtopology-l1-2 core-profile-l1-1 core-psapi-ansi-l1-1 core-psapi-l1-1 core-psapi-obsolete-l1-1 core-quirks-l1-1 core-realtime-l1-1 core-registry-l1-1 core-registry-private-l1-1 core-shlwapi-legacy-l1-1 core-shlwapi-obsolete-l1-2 "
+        "core-sidebyside-l1-1 core-slapi-l1-1 core-string-l1-1 core-string-l2-1 core-stringansi-l1-1 core-stringloader-l1-1 core-synch-l1-2 core-sysinfo-l1-2 core-systemtopology-l1-1 core-threadpool-l1-2 core-threadpool-legacy-l1-1 core-threadpool-private-l1-1 core-timezone-l1-1 core-url-l1-1 "
+        "core-util-l1-1 core-version-l1-1 core-versionansi-l1-1 core-windowsceip-l1-1 core-windowserrorreporting-l1-1 core-wow64-l1-1 core-xstate-l2-1 eventing-classicprovider-l1-1 eventing-provider-l1-1 security-base-l1-2 security-appcontainer-l1-1 appmodel-identity-l1-2 appmodel-runtime-l1-1" },
+    { "kernel32", "core-atoms-l1-1 core-calendar-l1-1 core-console-ansi-l2-1 core-file-ansi-l1-1 core-file-ansi-l2-1 core-firmware-l1-1 core-heap-obsolete-l1-1 core-job-l2-1 core-kernel32-legacy-ansi-l1-1 core-localization-ansi-l1-1 core-namedpipe-ansi-l1-1 core-namespace-ansi-l1-1 "
+        "core-privateprofile-l1-1 core-processenvironment-ansi-l1-1 core-processtopology-obsolete-l1-1 core-sidebyside-ansi-l1-1 core-string-obsolete-l1-1 core-synch-ansi-l1-1 core-toolhelp-l1-1" },
+    { "ntdll", "core-apiquery-l1-1 core-crt-l1-1 core-rtlsupport-l1-2 core-xstate-l1-1" },
+    { "combase", "core-com-l1-1 core-com-midlproxystub-l1-1 core-com-private-l1-3 core-marshal-l1-1 core-winrt-l1-1 core-winrt-error-l1-1 core-winrt-errorprivate-l1-1 core-winrt-registration-l1-1 core-winrt-roparameterizediid-l1-1 core-winrt-string-l1-1" },
+    { "ole32", "core-com-l2-1" }, { "wintypes", "core-winrt-robuffer-l1-1 ro-typeresolution-l1-1" },
+    { "advapi32", "core-registry-l2-2 core-shutdown-l1-1 eventing-legacy-l1-1 security-systemfunctions-l1-1" },
+    { "sechost", "eventing-consumer-l1-1 eventing-controller-l1-1 security-lsalookup-l1-1 security-lsalookup-l2-1 security-lsalookup-ansi-l2-1 security-sddl-l1-1 security-sddl-ansi-l1-1 security-credentials-l1-1 security-credentials-l2-1 service-core-l1-1 service-management-l1-1 service-management-l2-1 service-winsvc-l1-2 service-private-l1-1" },
+    { "ntmarta", "security-provider-l1-1 security-provider-ansi-l1-1" }, { "cryptsp", "security-cryptoapi-l1-1" },
+    { "shlwapi", "core-registryuserspecific-l1-1" }, { "shcore", "core-featurestaging-l1-1 shcore-comhelpers-l1-1 shcore-obsolete-l1-1 shcore-path-l1-1 shcore-registry-l1-1 shcore-scaling-l1-1 shcore-stream-l1-1 shcore-stream-winrt-l1-1 shcore-sysinfo-l1-1 shcore-taskpool-l1-1 shcore-thread-l1-1 shcore-unicodeansi-l1-1" },
+    { "user32", "ntuser-rectangle-l1-1 ntuser-sysparams-l1-1 rtcore-ntuser-private-l1-1 rtcore-ntuser-window-l1-1 rtcore-ntuser-syscolors-l1-1" },
+    { "winmm", "mm-joystick-l1-1 mm-mci-l1-1 mm-misc-l1-1 mm-misc-l2-1 mm-mme-l1-1 mm-playsound-l1-1 mm-time-l1-1" },
+    { "cfgmgr32", "devices-config-l1-1 devices-query-l1-1 devices-swdevice-l1-1" }, { "powrprof", "power-base-l1-1 power-setting-l1-1" }, { "dbgcore", "core-debug-minidump-l1-1" }, { "shell32", "shell-shellfolders-l1-1 shell-changenotify-l1-1" },
+};
+static bool is_api_set(const char *n) { return starts(n, "api-") || starts(n, "ext-"); }
+// n viết thường, có thể có đuôi .dll. NULL: Windows 10 không có hợp đồng này
+static const char *api_set_host(const char *n) {
+    char t[128];
+    snprintf(t, sizeof(t), "%s", n);
+    char *dot = strrchr(t, '.'); if (dot && !strcmp(dot, ".dll")) *dot = 0;
+    char *last = strrchr(t, '-'), *minor;
+    if (!last) return NULL;
+    *last = 0;
+    if (starts(t, "ext-ms-win-ntuser-") || starts(t, "ext-ms-win-rtcore-ntuser-")) return "user32";
+    if (starts(t, "ext-ms-win-gdi-") || starts(t, "ext-ms-win-rtcore-gdi-")) return "gdi32";
+    if (starts(t, "ext-ms-win-kernel32-")) return "kernel32";
+    if (starts(t, "ext-ms-win-shell32-")) return "shell32";
+    if (starts(t, "ext-ms-win-com-ole32-")) return "ole32";
+    if (starts(t, "ext-ms-win-uxtheme-")) return "uxtheme";
+    if (!starts(t, "api-ms-win-") || !(minor = strrchr(t, '-'))) return NULL;
+    int want = atoi(minor + 1); size_t stem = (size_t)(minor + 1 - (t + 11));
+    for (size_t k = 0; k < sizeof(api_sets) / sizeof(*api_sets); k++)
+        for (const char *p = api_sets[k].sets; *p;) {
+            size_t len = strcspn(p, " ");
+            if (len > stem && !strncmp(p, t + 11, stem) && want >= 1 && want <= atoi(p + stem)) return api_sets[k].host;
+            p += len; if (*p) p++;
+        }
     return NULL;
 }
 
+// DLL tích hợp có tên khác, hoặc gộp hàm của nhiều bảng: tên tệp -> các tên trong bảng API
+static const char *const alias[][2] = {
+    { "kernelbase", "kernelbase kernel32 advapi32 shlwapi version ole32 shcore" }, { "kernel32", "kernel32 version" }, { "sechost", "advapi32" }, { "cryptbase", "advapi32" }, { "cryptsp", "advapi32" }, { "ntmarta", "advapi32" },
+    { "msvcrt", "crt vcruntime140" }, { "ucrtbase", "crt vcruntime140" }, { "ucrtbased", "crt vcruntime140" }, { "msvcr120", "crt vcruntime140" }, { "msvcr110", "crt vcruntime140" }, { "msvcr100", "crt vcruntime140" }, { "msvcr90", "crt vcruntime140" }, { "msvcr80", "crt vcruntime140" },
+    { "vcruntime140", "vcruntime140 vcruntime140_1 crt" }, { "vcruntime140_1", "vcruntime140_1 vcruntime140" }, { "combase", "combase ole32" }, { "ole32", "ole32 combase" }, { "wintypes", "wintypes combase" }, { "coml2", "ole32" }, { "rpcrt4", "rpcrt4" },
+    { "gdi32full", "gdi32" }, { "win32u", "win32u" }, { "xinput1_3", "xinput1_4" }, { "xinput1_2", "xinput1_4" }, { "xinput1_1", "xinput1_4" }, { "sspicli", "secur32" }, { "shfolder", "shell32" }, { "normaliz", "kernel32" }, { "synchronization", "kernel32" },
+    { "shcore", "shcore shlwapi shell32" }, { "windows.storage", "shell32" }, { "winmmbase", "winmm" }, { "dbgcore", "dbgcore dbghelp" }, { "userenv", "userenv" }, { "cfgmgr32", "cfgmgr32" }, { "powrprof", "powrprof" }, { "avrt", "avrt" }, { "wsock32", "wsock32 ws2_32" },
+    { "d3d10_1", "d3d10_1" }, { "devobj", "cfgmgr32 setupapi" },
+};
+static const char *builtin_keys(const char *bare) { // NULL nếu engine không có DLL đó. bare: viết thường, không đuôi
+    for (size_t k = 0; k < sizeof(alias) / sizeof(*alias); k++) if (!strcmp(alias[k][0], bare)) return alias[k][1];
+    for (int k = 0; k < TABLES; k++) for (const Api *a = tables[k]; a->name; a++) if (!strcmp(a->dll, bare)) return a->dll;
+    return NULL;
+}
+
+// DLL nào được lấy tệp đi kèm chương trình thay cho bản tích hợp. VIGIL_DLL="dxgi=n;d3d11=b;ten=tat":
+// n là tệp của game trước, b là chỉ dùng bản tích hợp, tat là coi như không có.
+enum { USE_FILE_FIRST, USE_BUILTIN, USE_NOTHING };
+static int dll_policy(const char *bare) {
+    static const char *env; static bool asked;
+    if (!asked) { env = getenv("VIGIL_DLL"); asked = true; }
+    size_t n = strlen(bare);
+    for (const char *p = env; p && *p; p += strcspn(p, ";,"), p += *p != 0)
+        if (!strncasecmp(p, bare, n) && p[n] == '=') return p[n + 1] == 'b' ? USE_BUILTIN : p[n + 1] == 't' ? USE_NOTHING : USE_FILE_FIRST;
+    // KnownDLLs của Windows, và thư viện C: bản tích hợp chạy thẳng trên ARM64 và hiểu cách engine bắt ngoại lệ
+    static const char known[] = "kernel32 ntdll kernelbase user32 gdi32 gdi32full win32u advapi32 sechost cryptbase cryptsp rpcrt4 ole32 oleaut32 combase shell32 shlwapi shcore ws2_32 msvcrt comdlg32 imm32 psapi normaliz setupapi cfgmgr32 bcryptprimitives ucrtbase "
+        "vcruntime140 vcruntime140_1 msvcr120 msvcr110 msvcr100 msvcr90 msvcr80 ucrtbased";
+    return has_word(known, bare) ? USE_BUILTIN : USE_FILE_FIRST;
+}
+
+static bool same_text(const char *a, const char *b) { return !strcasecmp(a, b); }
+static bool has_dir(const char *s) { return strpbrk(s, "\\/") || (s[0] && s[1] == ':'); }
 Module *module_find(const char *name) {
-    char n[64];
+    char n[64], full[4096]; const char *host;
     base_name(name, n, sizeof(n));
-    for (Module *m = atomic_load((Module *_Atomic *)&modules); m; m = m->next) if (!strcmp(m->name, n)) return m;
+    if (is_api_set(n) && (host = api_set_host(n))) base_name(host, n, sizeof(n));
+    bool dir = has_dir(name) && path_full(name, full, sizeof(full));
+    if (dir && !strchr(full + (strrchr(full, '\\') ? strrchr(full, '\\') - full : 0), '.')) strcat(full, ".dll");
+    for (Module *m = atomic_load((Module *_Atomic *)&modules); m; m = m->next) if (!strcmp(m->name, n) && (!dir || same_text(m->path, full))) return m;
     return NULL;
 }
 Module *module_at(u64 a) { // không khóa: nt_core gọi trong lúc giữ khóa của nó
     for (Module *m = atomic_load((Module *_Atomic *)&modules); m; m = m->next) if (a - m->base < m->size) return m;
     return NULL;
 }
+static Module *module_handle(u64 h) { Module *m = h ? module_at(h & ~3ull) : main_module; return m && m->base == (h ? h & ~3ull : m->base) ? m : NULL; }
 static void link_module(Module *m) {
     Module **p = &modules;
     while (*p) p = &(*p)->next;
+    m->next = NULL;
     atomic_store((Module *_Atomic *)p, m);
+    IMG(m)->linked = true;
 }
 
 // ======== đọc PE ========
 
-static u8 *opt_header(Module *m) { return (u8 *)m->base + rd32((u8 *)m->base + 0x3c) + 24; }
 void *pe_dir(Module *m, int k, u32 *size) {
-    if (!m || m->builtin) return NULL;
-    u8 *o = opt_header(m);
-    if ((u32)k >= rd32(o + 108)) return NULL;
-    u32 rva = rd32(o + 112 + 8 * k), n = rd32(o + 116 + 8 * k);
-    if (!rva || !n || (u64)rva + n > m->size) return NULL;
-    if (size) *size = n;
-    return (u8 *)m->base + rva;
+    if (!m || (u32)k >= 16) return NULL;
+    Dir d = IMG(m)->dir[k]; void *p = d.rva && d.size ? at_rva(m, d.rva, d.size) : NULL;
+    if (p && size) *size = d.size;
+    return p;
+}
+// Quyền của một địa chỉ trong module: theo VirtualProtect nếu đã đổi, không thì theo bảng section. left: khoảng liền sau có cùng quyền (VirtualQuery)
+static u32 image_prot(Image *im, const u16 *pg, u64 rva, u64 *end) {
+    *end = rva + 0x1000;
+    if (pg && pg[rva >> 12]) return pg[rva >> 12];
+    for (int k = 0; k < im->sec_n; k++) {
+        Sec s = im->sec[k]; u64 e = ((u64)s.va + s.size + 0xfff) & ~0xfffull;
+        if (rva < s.va || rva >= e) continue;
+        if (!pg) *end = e;
+        return s.flags >> 29 & 1 ? s.flags >> 31 ? 0x40 : 0x20 : s.flags >> 31 ? 0x04 : 0x02;
+    }
+    return 0x02;
+}
+u32 module_prot(Module *m, u64 at, u64 *left) {
+    u64 rva = (at - m->base) & ~0xfffull, end, e;
+    u16 *pg = atomic_load((u16 *_Atomic *)&IMG(m)->pg);
+    u32 prot = image_prot(IMG(m), pg, rva, &end);
+    while (left && end < m->size && image_prot(IMG(m), pg, end, &e) == prot) end = e;
+    if (left) *left = end - rva;
+    return prot;
+}
+void module_set_prot(Module *m, u64 at, u64 size, u32 prot) { // at, size tròn trang và nằm trong module
+    u16 *pg = IMG(m)->pg, *none = NULL;
+    if (!pg) { pg = calloc((m->size + 0xffff) >> 12, 2); if (!pg) return; if (!atomic_compare_exchange_strong((u16 *_Atomic *)&IMG(m)->pg, &none, pg)) { free(pg); pg = none; } }
+    for (u64 k = (at - m->base) >> 12, n = k + (size >> 12); k < n; k++) pg[k] = (u16)prot;
+}
+int pe_subsystem(void) { return IMG(main_module)->subsystem; }
+
+static Module *load(const char *name, const Search *s, u32 *err, int depth);
+static u64 forwarded(const char *text, int depth);
+static u64 find_export(Module *m, const char *name, u32 ordinal, int hint, int depth) {
+    u32 size; u8 *e = pe_dir(m, 0, &size);
+    if (!e || size < 40) return 0;
+    u32 first = rd32(e + 16), nf = rd32(e + 20), nn = rd32(e + 24), k = ordinal - first;
+    u8 *fns = at_rva(m, rd32(e + 28), (u64)nf * 4);
+    if (!fns) return 0;
+    if (name) {
+        u8 *names = at_rva(m, rd32(e + 32), (u64)nn * 4), *ords = at_rva(m, rd32(e + 36), (u64)nn * 2);
+        const char *s; u32 lo = 0, hi = nn;
+        if (!names || !ords || !nn) return 0;
+        if (hint >= 0 && (u32)hint < nn && (s = str_rva(m, rd32(names + 4 * hint))) && !strcmp(s, name)) lo = (u32)hint;
+        else {
+            while (lo < hi) { // tên trong bảng xuất xếp theo thứ tự byte
+                u32 mid = (lo + hi) / 2;
+                if (!(s = str_rva(m, rd32(names + 4 * mid)))) return 0;
+                if (strcmp(s, name) < 0) lo = mid + 1; else hi = mid;
+            }
+            if (lo == nn || !(s = str_rva(m, rd32(names + 4 * lo))) || strcmp(s, name)) return 0;
+        }
+        k = rd16(ords + 2 * lo);
+    }
+    if (k >= nf) return 0;
+    u32 rva = rd32(fns + 4 * (u64)k), at = IMG(m)->dir[0].rva;
+    if (!rva) return 0;
+    if (rva - at >= size) return m->base + rva; // bảng xuất có thể bị thư viện móc hàm sửa cho trỏ ra ngoài ảnh
+    const char *f = str_rva(m, rva); // nằm trong thư mục xuất: chuyển tiếp "DLL.Ten" hoặc "DLL.#so"
+    return f ? forwarded(f, depth + 1) : 0;
+}
+static u64 forwarded(const char *text, int depth) {
+    char fwd[300]; u32 e = 0;
+    if (depth > 16 || strlen(text) >= sizeof(fwd)) return 0;
+    strcpy(fwd, text);
+    char *dot = strrchr(fwd, '.');
+    if (!dot || dot == fwd) return 0;
+    *dot = 0;
+    Module *t = module_find(fwd);
+    if (!t) t = load(fwd, NULL, &e, depth);
+    return !t ? 0 : dot[1] == '#' ? find_export(t, NULL, (u32)atoi(dot + 2), -1, depth) : find_export(t, dot + 1, 0, -1, depth);
 }
 
+// Tìm đúng trong DLL được hỏi. Biến xuất của thư viện C nằm ngoài ảnh nên không có trong bảng xuất: tìm riêng.
 u64 module_proc(Module *m, const char *name, u32 ordinal) {
-    if (m->builtin) {
-        if (name) return builtin_proc(IMG(m)->i.dll, name);
-        static const struct { const char *dll; u32 n; const char *name; } by[] = {
-            { "oleaut32", 2, "SysAllocString" }, { "oleaut32", 4, "SysAllocStringLen" }, { "oleaut32", 6, "SysFreeString" }, { "oleaut32", 7, "SysStringLen" }, { "oleaut32", 8, "VariantInit" }, { "oleaut32", 9, "VariantClear" }, { "oleaut32", 149, "SysStringByteLen" }, { "oleaut32", 150, "SysAllocStringByteLen" },
-            { "comctl32", 17, "InitCommonControls" }, { "comctl32", 410, "SetWindowSubclass" }, { "comctl32", 411, "GetWindowSubclass" }, { "comctl32", 412, "RemoveWindowSubclass" }, { "comctl32", 413, "DefSubclassProc" }, { "xinput1_4", 2, "XInputGetState" }, { "xinput1_4", 3, "XInputSetState" }, { "xinput1_4", 100, "XInputGetState" },
-        };
-        for (size_t k = 0; k < sizeof(by) / sizeof(*by); k++) if (by[k].n == ordinal && !strcmp(by[k].dll, IMG(m)->i.dll)) return api_address(by[k].dll, by[k].name);
-        return 0;
+    u64 v = find_export(m, name, ordinal, -1, 0);
+    if (v || !m->builtin || !name) return v;
+    for (const char *k = IMG(m)->key; *k;) {
+        size_t n = strcspn(k, " "); Slot *s = slot_find(k, n, name);
+        if (s && !s->a->fn) return (u64)s->a->data;
+        k += n; if (*k) k++;
     }
-    u32 size;
-    u8 *b = (u8 *)m->base, *e = pe_dir(m, 0, &size);
-    if (!e) return 0;
-    u32 first = rd32(e + 16), nf = rd32(e + 20), nn = rd32(e + 24), k;
-    u8 *fns = b + rd32(e + 28), *names = b + rd32(e + 32), *ords = b + rd32(e + 36);
-    if (name) {
-        u32 lo = 0, hi = nn; // tên trong bảng xuất xếp theo thứ tự byte
-        while (lo < hi) { u32 mid = (lo + hi) / 2; if (strcmp((char *)b + rd32(names + 4 * mid), name) < 0) lo = mid + 1; else hi = mid; }
-        if (lo == nn || strcmp((char *)b + rd32(names + 4 * lo), name)) return 0;
-        k = rd16(ords + 2 * lo);
-    } else k = ordinal - first;
-    if (k >= nf) return 0;
-    u32 rva = rd32(fns + 4 * k);
-    if (!rva) return 0;
-    if (b + rva < e || b + rva >= e + size) return m->base + rva;
-    char fwd[300], *dot; // chuyển tiếp: "DLL.Ten" hoặc "DLL.#so"
-    snprintf(fwd, sizeof(fwd), "%s", (char *)b + rva);
-    dot = strrchr(fwd, '.');
-    if (!dot) return 0;
-    *dot = 0;
-    Module *t = module_load(fwd, NULL);
-    return !t ? 0 : dot[1] == '#' ? module_proc(t, NULL, (u32)atoi(dot + 2)) : module_proc(t, dot + 1, 0);
+    return 0;
 }
+
+// ======== DLL tích hợp ========
+
+// Số thứ tự cố định của vài DLL cũ: có chương trình nhập theo số
+static const struct { const char *dll, *names; } ordinals[] = { // "số Tên", cách nhau bằng dấu cách
+    { "oleaut32", "2 SysAllocString 3 SysReAllocString 4 SysAllocStringLen 5 SysReAllocStringLen 6 SysFreeString 7 SysStringLen 8 VariantInit 9 VariantClear 10 VariantCopy 11 VariantCopyInd 12 VariantChangeType 13 VariantTimeToDosDateTime 14 DosDateTimeToVariantTime 15 SafeArrayCreate 16 SafeArrayDestroy "
+        "17 SafeArrayGetDim 18 SafeArrayGetElemsize 19 SafeArrayGetUBound 20 SafeArrayGetLBound 21 SafeArrayLock 22 SafeArrayUnlock 23 SafeArrayAccessData 24 SafeArrayUnaccessData 25 SafeArrayGetElement 26 SafeArrayPutElement 27 SafeArrayCopy 28 DispGetParam 29 DispGetIDsOfNames 30 DispInvoke 31 CreateDispTypeInfo "
+        "32 CreateStdDispatch 33 RegisterActiveObject 34 RevokeActiveObject 35 GetActiveObject 36 SafeArrayAllocDescriptor 37 SafeArrayAllocData 38 SafeArrayDestroyDescriptor 39 SafeArrayDestroyData 40 SafeArrayRedim 41 SafeArrayAllocDescriptorEx 42 SafeArrayCreateEx 43 SafeArrayCreateVectorEx 44 SafeArraySetRecordInfo "
+        "45 SafeArrayGetRecordInfo 77 SafeArrayGetVartype 94 VarDateFromStr 114 VarBstrFromDate 146 DispCallFunc 147 VariantChangeTypeEx 148 SafeArrayPtrOfIndex 149 SysStringByteLen 150 SysAllocStringByteLen 161 LoadTypeLib 162 LoadRegTypeLib 163 RegisterTypeLib 164 QueryPathOfRegTypeLib 165 LHashValOfNameSys 166 LHashValOfNameSysA "
+        "170 OaBuildVersion 183 LoadTypeLibEx 184 SystemTimeToVariantTime 185 VariantTimeToSystemTime 186 UnRegisterTypeLib 200 GetErrorInfo 201 SetErrorInfo 202 CreateErrorInfo 313 VarBstrCat 314 VarBstrCmp 411 SafeArrayCreateVector 418 OleLoadPicture 419 OleCreatePictureIndirect 420 OleCreateFontIndirect" },
+    { "ws2_32", "1 accept 2 bind 3 closesocket 4 connect 5 getpeername 6 getsockname 7 getsockopt 8 htonl 9 htons 10 ioctlsocket 11 inet_addr 12 inet_ntoa 13 listen 14 ntohl 15 ntohs 16 recv 17 recvfrom 18 select 19 send 20 sendto 21 setsockopt 22 shutdown 23 socket 51 gethostbyaddr 52 gethostbyname 53 getprotobyname 54 getprotobynumber "
+        "55 getservbyname 56 getservbyport 57 gethostname 101 WSAAsyncSelect 102 WSAAsyncGetHostByAddr 103 WSAAsyncGetHostByName 104 WSAAsyncGetProtoByNumber 105 WSAAsyncGetProtoByName 106 WSAAsyncGetServByPort 107 WSAAsyncGetServByName 108 WSACancelAsyncRequest 109 WSASetBlockingHook 110 WSAUnhookBlockingHook 111 WSAGetLastError "
+        "112 WSASetLastError 113 WSACancelBlockingCall 114 WSAIsBlocking 115 WSAStartup 116 WSACleanup 151 __WSAFDIsSet" },
+    { "wsock32", "1 accept 2 bind 3 closesocket 4 connect 5 getpeername 6 getsockname 7 getsockopt 8 htonl 9 htons 10 inet_addr 11 inet_ntoa 12 ioctlsocket 13 listen 14 ntohl 15 ntohs 16 recv 17 recvfrom 18 select 19 send 20 sendto 21 setsockopt 22 shutdown 23 socket 51 gethostbyaddr 52 gethostbyname 53 getprotobyname 54 getprotobynumber "
+        "55 getservbyname 56 getservbyport 57 gethostname 101 WSAAsyncSelect 111 WSAGetLastError 112 WSASetLastError 115 WSAStartup 116 WSACleanup 151 __WSAFDIsSet" },
+    { "comctl32", "13 MakeDragList 14 LBItemFromPt 15 DrawInsert 16 CreateUpDownControl 17 InitCommonControls 71 Alloc 72 ReAlloc 73 Free 74 GetSize 320 DSA_Create 328 DPA_Create 329 DPA_Destroy 332 DPA_GetPtr 334 DPA_InsertPtr 336 DPA_DeletePtr 338 DPA_Sort 380 LoadIconMetric 410 SetWindowSubclass 411 GetWindowSubclass 412 RemoveWindowSubclass 413 DefSubclassProc" },
+    { "dsound", "1 DirectSoundCreate 2 DirectSoundEnumerateA 3 DirectSoundEnumerateW 4 DllCanUnloadNow 5 DllGetClassObject 6 DirectSoundCaptureCreate 7 DirectSoundCaptureEnumerateA 8 DirectSoundCaptureEnumerateW 9 GetDeviceID 10 DirectSoundFullDuplexCreate 11 DirectSoundCreate8 12 DirectSoundCaptureCreate8" },
+    { "xinput1_4", "2 XInputGetState 3 XInputSetState 4 XInputGetCapabilities 5 XInputEnable 7 XInputGetBatteryInformation 8 XInputGetKeystroke 10 XInputGetAudioDeviceIds 100 XInputGetStateEx" },
+    { "xinput1_3", "2 XInputGetState 3 XInputSetState 4 XInputGetCapabilities 5 XInputEnable 6 XInputGetDSoundAudioDeviceGuids 7 XInputGetBatteryInformation 8 XInputGetKeystroke 100 XInputGetStateEx" },
+    { "d3d12", "101 D3D12CreateDevice 102 D3D12GetDebugInterface" },
+    { "shlwapi", "12 SHCreateMemStream 176 IUnknown_QueryService 219 QISearch 437 IsOS 487 SHCreateMemStream" },
+    { "shell32", "28 SHILCreateFromPath 155 ILFree 157 ILCreateFromPathW 165 SHCreateDirectory 680 IsUserAnAdmin" },
+};
+static const struct { const char *dll, *to, *name; } same_as[] = { { "xinput1_4", "XInputGetState", "XInputGetStateEx" }, { "xinput1_3", "XInputGetState", "XInputGetStateEx" } };
+
+typedef struct { const char *name; u32 number, ordinal, rva; } Export;
+static int by_name(const void *a, const void *b) { return strcmp(((const Export *)a)->name, ((const Export *)b)->name); }
+static Image *made; // mọi ảnh tích hợp đã dựng
+static pthread_mutex_t made_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// Dựng ảnh PE cho một DLL tích hợp. Mỗi hàm một cửa 16 byte: 5 byte nop để thư viện móc hàm có chỗ ghi lệnh nhảy, rồi F4 <số>.
+static Image *image_build(const char *bare, const char *keys) { // đang giữ made_lock
+    int cap = 256, n = 0; Export *ex = malloc((size_t)cap * sizeof(*ex));
+    Image *im = calloc(1, sizeof(*im));
+    if (!ex || !im) die("hết bộ nhớ");
+    for (const char *k = keys; *k;) {
+        size_t kn = strcspn(k, " ");
+        for (int t = 0; t < TABLES; t++) for (const Api *a = tables[t]; a->name; a++) {
+            if (!a->fn || strncmp(a->dll, k, kn) || a->dll[kn]) continue;
+            Slot *s = slot_find(k, kn, a->name);
+            if (s->a != a) continue;
+            if (!s->number) s->number = rd32((u8 *)native_stub(a->dll, a->name, a->fn) + 1) + 1;
+            if (n == cap && !(ex = realloc(ex, (size_t)(cap *= 2) * sizeof(*ex)))) die("hết bộ nhớ");
+            ex[n++] = (Export){ a->name, s->number, 0, 0 };
+        }
+        k += kn; if (*k) k++;
+    }
+    for (size_t k = 0; k < sizeof(same_as) / sizeof(*same_as); k++) if (!strcmp(same_as[k].dll, bare)) // hàm chỉ có số thứ tự, cùng thân với hàm khác
+        for (int i = 0; i < n; i++) if (!strcmp(ex[i].name, same_as[k].to)) { ex = realloc(ex, (size_t)(n + 2) * sizeof(*ex)); if (!ex) die("hết bộ nhớ"); cap = n + 2; ex[n] = ex[i]; ex[n++].name = same_as[k].name; break; }
+    qsort(ex, (size_t)n, sizeof(*ex), by_name);
+    int uniq = 0; // cùng tên ở hai bảng: qsort không giữ thứ tự nên lấy số nhỏ hơn, tức bảng đứng trước
+    for (int i = 0; i < n; i++) { if (uniq && !strcmp(ex[uniq - 1].name, ex[i].name)) { if (ex[i].number < ex[uniq - 1].number) ex[uniq - 1] = ex[i]; } else ex[uniq++] = ex[i]; }
+    n = uniq;
+    u32 top = 0; size_t text = 0, chars = strlen(bare) + 8;
+    for (size_t k = 0; k < sizeof(ordinals) / sizeof(*ordinals); k++) if (!strcmp(ordinals[k].dll, bare)) {
+        char w[64];
+        for (const char *p = ordinals[k].names; *p;) {
+            u32 o = (u32)strtoul(p, (char **)&p, 10); size_t w_n = strcspn(++p, " ");
+            snprintf(w, sizeof(w), "%.*s", (int)w_n, p); p += w_n; if (*p) p++;
+            Export *e = bsearch(&(Export){ .name = w }, ex, (size_t)n, sizeof(*ex), by_name);
+            if (e && !e->ordinal) e->ordinal = o;
+            if (o > top) top = o;
+        }
+    }
+    u32 next = top; // hàm không có số riêng thì đánh số tiếp theo thứ tự tên
+    for (int i = 0; i < n; i++) { if (!ex[i].ordinal) ex[i].ordinal = ++next; chars += strlen(ex[i].name) + 1; }
+    u32 last = next ? next : 1;
+    text = ((size_t)n * 16 + 0xfff) & ~0xfffull; if (!text) text = 0x1000;
+    size_t edata = 40 + (size_t)last * 4 + (size_t)n * 6 + chars, size = (0x1000 + text + edata + 0xffff) & ~0xffffull;
+    u8 *b = vg_module_space(size);
+    if (!b) die("hết bộ nhớ");
+    u32 at_e = 0x1000 + (u32)text, at_f = at_e + 40, at_n = at_f + last * 4, at_o = at_n + (u32)n * 4, at_s = at_o + (u32)n * 2;
+    // header
+    memcpy(b, "MZ", 2); wr16(b + 0x18, 0x40); wr32(b + 0x3c, 0x80);
+    u8 *h = b + 0x80, *o = h + 24, *s = o + 240;
+    memcpy(h, "PE\0\0\x64\x86", 6); wr16(h + 6, 2); wr32(h + 8, 0x5f5e1000); wr16(h + 20, 240); wr16(h + 22, 0x2022);
+    wr16(o, 0x20b); o[2] = 14; wr32(o + 4, (u32)text); wr32(o + 20, 0x1000); wr64(o + 24, (u64)b); wr32(o + 32, 0x1000); wr32(o + 36, 0x200); wr16(o + 40, 10); wr16(o + 48, 10); wr32(o + 56, (u32)size); wr32(o + 60, 0x400); wr16(o + 68, 3); wr16(o + 70, 0x4160);
+    wr64(o + 72, 0x40000); wr64(o + 80, 0x1000); wr64(o + 88, 0x100000); wr64(o + 96, 0x1000); wr32(o + 108, 16);
+    wr32(o + 112, at_e); wr32(o + 116, (u32)edata);
+    memcpy(s, ".text", 5); wr32(s + 8, (u32)text); wr32(s + 12, 0x1000); wr32(s + 16, (u32)text); wr32(s + 20, 0x400); wr32(s + 36, 0x60000020);
+    s += 40; memcpy(s, ".rdata", 6); wr32(s + 8, (u32)edata); wr32(s + 12, at_e); wr32(s + 16, (u32)edata); wr32(s + 20, 0x400 + (u32)text); wr32(s + 36, 0x40000040);
+    // cửa vào và bảng xuất
+    u8 *e = b + at_e; u32 str = at_s; char file[64];
+    snprintf(file, sizeof(file), "%s.dll", bare);
+    wr32(e + 4, 0x5f5e1000); wr32(e + 12, str); wr32(e + 16, 1); wr32(e + 20, last); wr32(e + 24, (u32)n); wr32(e + 28, at_f); wr32(e + 32, at_n); wr32(e + 36, at_o);
+    strcpy((char *)b + str, file); str += (u32)strlen(file) + 1;
+    for (int i = 0; i < n; i++) {
+        u32 stub = 0x1000 + 16 * (u32)i, num = ex[i].number - 1;
+        memcpy(b + stub, "\x0f\x1f\x44\0\0\xf4", 6); wr32(b + stub + 6, num); memset(b + stub + 10, 0xcc, 6);
+        wr32(b + at_f + 4 * (ex[i].ordinal - 1), stub); wr32(b + at_n + 4 * (u32)i, str); wr16(b + at_o + 2 * (u32)i, (u16)(ex[i].ordinal - 1));
+        strcpy((char *)b + str, ex[i].name); str += (u32)strlen(ex[i].name) + 1;
+    }
+    free(ex);
+    im->m.base = (u64)b; im->m.size = size; im->m.builtin = true; im->tls_index = -1; im->started = true; im->key = keys; im->stamp = 0x5f5e1000;
+    im->dir[0] = (Dir){ at_e, (u32)edata };
+    im->sec = calloc(2, sizeof(Sec)); im->sec_n = 2;
+    if (!im->sec) die("hết bộ nhớ");
+    im->sec[0] = (Sec){ 0x1000, (u32)text, 0x60000020 }; im->sec[1] = (Sec){ at_e, (u32)edata, 0x40000040 };
+    snprintf(im->m.name, sizeof(im->m.name), "%s", file);
+    snprintf(im->m.path, sizeof(im->m.path), "C:\\Windows\\System32\\%s", file);
+    im->next_made = made; made = im;
+    return im;
+}
+static Image *builtin_image(const char *bare) { // dựng một lần; NULL nếu engine không có DLL đó
+    char file[64]; Image *im;
+    snprintf(file, sizeof(file), "%s.dll", bare);
+    pthread_mutex_lock(&made_lock);
+    for (im = made; im && strcmp(im->m.name, file); im = im->next_made) {}
+    const char *keys = im ? NULL : builtin_keys(bare);
+    if (keys) im = image_build(bare, keys);
+    pthread_mutex_unlock(&made_lock);
+    return im;
+}
+// Địa chỉ chính thức của một hàm: cửa vào nằm trong DLL mang tên bảng. Chương trình hay so con trỏ hàm nên chỉ được có một.
+u64 api_address(const char *dll, const char *name) {
+    Slot *s = slot_find(dll, strlen(dll), name);
+    if (!s) return 0;
+    if (!s->a->fn) return (u64)s->a->data;
+    u64 v = atomic_load(&s->at);
+    if (v) return v;
+    Image *im = builtin_image(!strcmp(dll, "crt") ? "ucrtbase" : dll);
+    v = im ? find_export(&im->m, name, 0, -1, 0) : 0;
+    atomic_store(&s->at, v);
+    return v;
+}
+
+// ======== tìm tệp DLL ========
+
+struct Search { const char *first; u32 flags; }; // first: thư mục đứng thay thư mục EXE. flags: LOAD_LIBRARY_SEARCH_*
+enum { IN_DLL_DIR = 0x100, IN_APP = 0x200, IN_USER = 0x400, IN_SYSTEM = 0x800, IN_DEFAULT = 0x1000 };
+typedef struct UserDir { struct UserDir *next; char path[]; } UserDir;
+static UserDir *user_dirs;      // AddDllDirectory
+static char *dll_dir;           // SetDllDirectory: NULL là chưa đặt, "" là bỏ thư mục hiện tại
+static u32 default_flags;       // SetDefaultDllDirectories
+static pthread_mutex_t dir_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static bool file_exists(const char *p) { struct stat s; return !stat(p, &s) && S_ISREG(s.st_mode); }
-static bool find_file(const char *name, char *host, size_t cap) { // như Windows: cạnh EXE, thư mục hiện tại, System32
-    char t[1400], f[1100];
-    snprintf(f, sizeof(f), "%s", name);
-    const char *slash = strrchr(name, '\\'), *tail = strrchr(slash ? slash : name, '/') ? strrchr(slash ? slash : name, '/') : slash ? slash : name - 1;
-    if (!strchr(tail + 1, '.')) strcat(f, ".dll");
-    if (tail != name - 1) return path_host(f, host, cap) && file_exists(host);
-    if (main_module) {
-        snprintf(t, sizeof(t), "%s", main_module->path);
-        char *s = strrchr(t, '\\');
-        if (s) { snprintf(s + 1, sizeof(t) - (size_t)(s + 1 - t), "%s", f); if (path_host(t, host, cap) && file_exists(host)) return true; }
+bool pe_stub_file(const char *host); // nt_core.c: tệp đại diện của DLL tích hợp, chỉ để chương trình nhìn thấy
+static bool real_file(const char *p) { const char *d = strrchr(p, '/'); return file_exists(p) && !(d && d - p > 8 && !strncasecmp(d - 8, "system32", 8) && pe_stub_file(p)); }
+static bool file_in(const char *dir, const char *file, char *host, size_t cap) { // dir kiểu Windows, có hay không có \ ở cuối
+    char t[4096]; size_t n = strlen(dir);
+    if (n + strlen(file) + 2 > sizeof(t)) return false;
+    memcpy(t, dir, n);
+    if (n && t[n - 1] != '\\' && t[n - 1] != '/') t[n++] = '\\';
+    strcpy(t + n, file);
+    return path_host(t, host, cap) && real_file(host);
+}
+static void app_dir(char *out, size_t cap) { snprintf(out, cap, "%s", main_module ? main_module->path : ""); char *s = strrchr(out, '\\'); if (s) *s = 0; }
+enum { FOUND_NONE, FOUND_FILE, FOUND_BUILTIN };
+// file: tên có đuôi, có thể kèm thư mục tương đối. can_builtin: engine có DLL này và được phép dùng
+static int find_dll(const char *file, bool can_builtin, bool can_file, const Search *s, char *host, size_t cap) {
+    char d[4096]; int r = FOUND_NONE;
+    u32 fl = s ? s->flags : 0;
+    pthread_mutex_lock(&dir_lock);
+    if (!fl) fl = default_flags;
+    if (fl & IN_DEFAULT) fl |= IN_APP | IN_USER | IN_SYSTEM;
+    #define TRY(dir) (!r && can_file && file_in((dir), file, host, cap) ? (void)(r = FOUND_FILE) : (void)0)
+    #define SYSTEM() do { if (!r && can_builtin) r = FOUND_BUILTIN; TRY("C:\\Windows\\System32"); } while (0)
+    app_dir(d, sizeof(d));
+    if (fl) {
+        if ((fl & IN_DLL_DIR) && s && s->first) TRY(s->first);
+        if (fl & IN_APP) TRY(d);
+        if (fl & IN_USER) { if (dll_dir && *dll_dir) TRY(dll_dir); for (UserDir *u = user_dirs; u; u = u->next) TRY(u->path); }
+        if (fl & IN_SYSTEM) SYSTEM();
+    } else {
+        TRY(s && s->first ? s->first : d);
+        if (dll_dir && *dll_dir) TRY(dll_dir);
+        SYSTEM();
+        TRY("C:\\Windows");
+        if (!dll_dir) TRY(".");
+        char *path = r ? NULL : env_dup("PATH");
+        for (char *p = path, *e; p && *p && !r; p = e) { e = p + strcspn(p, ";"); if (*e) *e++ = 0; if (*p) TRY(p); }
+        free(path);
     }
-    if (path_host(f, host, cap) && file_exists(host)) return true;
-    snprintf(t, sizeof(t), "C:\\Windows\\System32\\%s", f);
-    return path_host(t, host, cap) && file_exists(host);
+    #undef TRY
+    #undef SYSTEM
+    pthread_mutex_unlock(&dir_lock);
+    return r;
 }
 
+// ======== ánh xạ một tệp ========
+
+// Vùng cho module, bội của 64 KB như Windows. want = 0: đâu cũng được
+static u8 *module_space(u64 want, u64 size) {
+    size = (size + 0xffff) & ~0xffffull;
+    if (want) {
+        u8 *b = mmap((void *)want, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+        if (b == (u8 *)want) return b;
+        if (b != MAP_FAILED) munmap(b, size); // nhân cũ không biết cờ NOREPLACE
+        return NULL;
+    }
+    u8 *big = mmap(NULL, size + 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (big == MAP_FAILED) return NULL;
+    u8 *b = (u8 *)(((u64)big + 0xffff) & ~0xffffull);
+    if (b > big) munmap(big, (size_t)(b - big));
+    if (big + 0x10000 > b) munmap(b + size, (size_t)(big + 0x10000 - b));
+    return b;
+}
+static u8 *vg_module_space(u64 size) { return module_space(0, size); }
+
+static bool relocate(Image *im, u64 delta) {
+    Module *m = &im->m; Dir r = im->dir[5];
+    for (u64 p = r.rva, end = (u64)r.rva + r.size; p + 8 <= end;) {
+        u8 *h = at_rva(m, p, 8);
+        if (!h) return false;
+        u32 page = rd32(h), n = rd32(h + 4); u8 *v = at_rva(m, p, n);
+        if (n < 8) break; // có trình nối để một khối rỗng ở cuối
+        if (!v) return false;
+        for (u32 q = 8; q + 2 <= n; q += 2) {
+            u16 e = rd16(v + q); u64 at = (u64)page + (e & 0xfff); u8 *t;
+            if (e >> 12 == 10) { if (!(t = at_rva(m, at, 8))) return false; wr64(t, rd64(t) + delta); }
+            else if (e >> 12 == 3) { if (!(t = at_rva(m, at, 4))) return false; wr32(t, rd32(t) + (u32)delta); }
+            else if (e >> 12) return false; // kiểu lạ: tệp hỏng hoặc không phải x64
+        }
+        p += n;
+    }
+    return true;
+}
+static void image_free(Image *im) { // chỉ khi chưa ai thấy ảnh này
+    if (im->m.base) munmap((void *)im->m.base, (im->m.size + 0xffff) & ~0xffffull);
+    free(im->sec); free(im->pg); free(im);
+}
+
+// Đọc header, không ánh xạ. Trả về mã lỗi Windows. pe nhận vị trí của "PE\0\0"
+static u32 check_header(const u8 *f, u64 len, u32 *pe) {
+    if (len < 0x40 || rd16(f) != 0x5a4d) return 193;
+    u32 at = rd32(f + 0x3c);
+    if (at < 4 || at > len || len - at < 0x18 || rd32(f + at) != 0x4550) return 193;
+    if (rd16(f + at + 4) != 0x8664) return 216; // EXE 32 bit hoặc ARM
+    if (len - at < 0x108 || rd16(f + at + 24) != 0x20b || rd16(f + at + 20) < 112) return 193;
+    *pe = at;
+    return 0;
+}
 // Ánh xạ tệp vào bộ nhớ và dời địa chỉ. Chưa nối hàm nhập.
 static Image *map_image(const char *host, u32 *err) {
     *err = 126;
     int fd = open(host, O_RDONLY | O_CLOEXEC);
     struct stat st;
     if (fd < 0 || fstat(fd, &st)) { if (fd >= 0) close(fd); return NULL; }
-    size_t len = (size_t)st.st_size;
-    u8 *f = len >= 0x200 ? mmap(NULL, len, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+    u64 len = (u64)st.st_size;
+    u8 *f = len >= 0x40 && len < 1ull << 32 ? mmap(NULL, len, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
     close(fd);
     *err = 193; // không phải chương trình Win64 hợp lệ
     if (f == MAP_FAILED) return NULL;
-    u32 pe = rd32(f + 0x3c);
-    u8 *b = NULL;
-    if (rd16(f) != 0x5a4d || pe > len - 0x108 || rd32(f + pe) != 0x4550) goto bad;
-    if (rd16(f + pe + 4) != 0x8664 || rd16(f + pe + 24) != 0x20b) { *err = 216; goto bad; } // EXE 32 bit hoặc ARM
-    u8 *o = f + pe + 24;
-    u32 sections = rd16(f + pe + 6), size = rd32(o + 56), headers = rd32(o + 60), flags = rd16(f + pe + 22);
-    u64 want = rd64(o + 24);
-    u8 *s = o + rd16(f + pe + 20);
-    if (!size || size > 0x7fffffff || headers > len || headers > size || (u64)(s - f) + 40ull * sections > len) goto bad;
-    u64 all = ((u64)size + 0xffff) & ~0xffffull;
-    b = mmap((void *)want, all, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
-    if (b != MAP_FAILED && (u64)b != want) { munmap(b, all); b = MAP_FAILED; } // nhân cũ không biết cờ NOREPLACE
-    if (b == MAP_FAILED) {
-        u8 *big = mmap(NULL, all + 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-        if (big == MAP_FAILED) { b = NULL; *err = 8; goto bad; }
-        b = (u8 *)(((u64)big + 0xffff) & ~0xffffull); // Windows luôn đặt module ở bội của 64 KB
-        if (b > big) munmap(big, (size_t)(b - big));
-        if (big + 0x10000 > b) munmap(b + all, (size_t)(big + 0x10000 - b));
-    }
-    memcpy(b, f, headers);
+    Image *im = calloc(1, sizeof(*im)); u32 pe;
+    if (!im) die("hết bộ nhớ");
+    if ((*err = check_header(f, len, &pe))) goto bad;
+    *err = 193;
+    const u8 *o = f + pe + 24, *s = o + rd16(f + pe + 20);
+    u32 sections = rd16(f + pe + 6), size = rd32(o + 56), headers = rd32(o + 60), flags = rd16(f + pe + 22), align = rd32(o + 32), entry = rd32(o + 16), dirs = rd32(o + 108);
+    u64 want = rd64(o + 24), table = (u64)(s - f) + 40ull * sections;
+    if (!size || size > 0x7fffffff || !sections || sections > 96 || table > len || table > size || headers > size || pe + 0x108ull > size || want & 0xffff || entry >= size) goto bad;
+    u64 copy = headers > table ? headers : table;
+    if (copy < pe + 0x108ull) copy = pe + 0x108ull;
+    if (copy > len) copy = len;
+    u8 *b = want >= 0x10000 && want < 0x7fff00000000ull ? module_space(want, size) : NULL;
+    if (!b && !(b = module_space(0, size))) { *err = 8; goto bad; }
+    im->m.base = (u64)b; im->m.size = size;
+    if (align < 0x1000) memcpy(b, f, len < size ? len : size); // ảnh căn lề nhỏ: tệp nằm nguyên trong bộ nhớ
+    else memcpy(b, f, copy);
+    im->sec = calloc(sections, sizeof(Sec)); im->sec_n = (int)sections;
+    if (!im->sec) die("hết bộ nhớ");
     for (u32 k = 0; k < sections; k++, s += 40) {
         u64 va = rd32(s + 12), raw = rd32(s + 16), at = rd32(s + 20), vs = rd32(s + 8);
-        if (vs && raw > ((vs + 0xfff) & ~0xfffull)) raw = (vs + 0xfff) & ~0xfffull;
-        if (at > len) continue;
+        if (!vs) vs = raw;
+        if (va >= size ? vs != 0 : vs > size - va) goto bad;
+        im->sec[k] = (Sec){ (u32)va, (u32)vs, rd32(s + 36) };
+        if (align < 0x1000 || !raw || va >= size) continue;
+        at &= ~0x1ffull;
+        if (raw > ((vs + 0xfff) & ~0xfffull)) raw = (vs + 0xfff) & ~0xfffull;
+        if (at >= len || raw > len - at + 0x1ff) goto bad; // tệp bị cắt cụt. Thiếu phần đệm cuối tệp thì bỏ qua
         if (raw > len - at) raw = len - at;
-        if (va >= size) goto bad;
         if (raw > size - va) raw = size - va;
         memcpy(b + va, f + at, raw);
     }
-    u32 rel = rd32(o + 108) > 5 ? rd32(o + 112 + 40) : 0, reln = rel ? rd32(o + 116 + 40) : 0;
+    if (dirs > 16) dirs = 16;
+    if (rd16(f + pe + 20) < 112 + 8 * dirs) dirs = (rd16(f + pe + 20) - 112u) / 8;
+    for (u32 k = 0; k < dirs; k++) im->dir[k] = (Dir){ rd32(o + 112 + 8 * k), rd32(o + 116 + 8 * k) };
+    im->stamp = rd32(f + pe + 8); im->stack = rd64(o + 72); im->subsystem = rd16(o + 68); im->sub_major = rd16(o + 48); im->sub_minor = rd16(o + 50);
     if ((u64)b != want) {
-        if (!rel || flags & 1) { *err = 487; goto bad; }
-        u64 d = (u64)b - want;
-        for (u64 p = rel, end = (u64)rel + reln; p + 8 <= end && end <= size;) {
-            u32 page = rd32(b + p), n = rd32(b + p + 4);
-            if (n < 8) break;
-            for (u64 q = p + 8; q + 2 <= p + n; q += 2) {
-                u16 v = rd16(b + q); u64 at = (u64)page + (v & 0xfff);
-                if (at + 8 > size) continue;
-                if (v >> 12 == 10) { u64 x = rd64(b + at) + d; memcpy(b + at, &x, 8); }
-                else if (v >> 12 == 3) { u32 x = rd32(b + at) + (u32)d; memcpy(b + at, &x, 4); }
-            }
-            p += n;
-        }
-        memcpy(b + pe + 24 + 24, &b, 8); // ImageBase trong header theo chỗ nằm thật
+        if (!im->dir[5].rva || flags & 1) { *err = 487; goto bad; }
+        if (!relocate(im, (u64)b - want)) goto bad;
+        wr64(b + pe + 24 + 24, (u64)b); // ImageBase trong header theo chỗ nằm thật
     }
     munmap(f, len);
-    Image *im = calloc(1, sizeof(*im));
-    if (!im) die("hết bộ nhớ");
-    im->i.m.base = (u64)b;
-    im->i.m.size = size;
-    u32 entry = rd32(b + pe + 24 + 16);
-    im->i.m.entry = entry ? (u64)b + entry : 0;
-    im->i.m.refs = 1;
-    im->i.tls_index = -1;
-    path_win(host, im->i.m.path, sizeof(im->i.m.path));
-    base_name(im->i.m.path, im->i.m.name, sizeof(im->i.m.name));
+    im->m.entry = entry ? (u64)b + entry : 0;
+    im->m.refs = 1;
+    im->tls_index = -1;
+    im->dev = st.st_dev; im->ino = st.st_ino;
+    path_win(host, im->m.path, sizeof(im->m.path));
+    base_name(im->m.path, im->m.name, sizeof(im->m.name));
     *err = 0;
     return im;
 bad:
-    if (b) munmap(b, ((u64)rd32(f + pe + 24 + 56) + 0xffff) & ~0xffffull);
     munmap(f, len);
+    image_free(im);
     return NULL;
+}
+// Cho CreateProcess và GetBinaryType: 0 là EXE x64 chạy được. subsystem: 2 cửa sổ, 3 console
+u32 pe_probe(const char *host, u32 *subsystem) {
+    u8 h[4096]; int fd = open(host, O_RDONLY | O_CLOEXEC); u32 pe = 0, e = 0;
+    if (fd < 0) return 2;
+    struct stat st; ssize_t n = pread(fd, h, sizeof(h), 0);
+    if (n < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode)) e = 5;
+    else if (n >= 0x40 && rd16(h) == 0x5a4d && rd32(h + 0x3c) > sizeof(h) - 0x108) { // vỏ DOS dài
+        u8 t[0x108]; u32 at = rd32(h + 0x3c);
+        if (pread(fd, t, sizeof(t), at) != (ssize_t)sizeof(t) || rd32(t) != 0x4550) e = 193;
+        else if (rd16(t + 4) != 0x8664) e = 216;
+        else { if (rd16(t + 22) & 0x2000) e = 193; if (subsystem) *subsystem = rd16(t + 24 + 68); }
+    } else if (!(e = check_header(h, (u64)n, &pe))) { if (rd16(h + pe + 22) & 0x2000) e = 193; if (subsystem) *subsystem = rd16(h + pe + 24 + 68); } // DLL không chạy được
+    close(fd);
+    return e;
 }
 
 // ======== TLS tĩnh ========
 
-enum { TLS_MAX = 256 };
+enum { TLS_MAX = 1024 };
 static Image *tls_mods[TLS_MAX];
 static int tls_count;
 typedef struct Attached { Thread *t; u64 *vec; struct Attached *next; } Attached;
 static Attached *attached;
 static pthread_mutex_t attached_lock = PTHREAD_MUTEX_INITIALIZER;
 
-static void tls_block(u64 *vec, Image *im) {
+static bool tls_block(u64 *vec, Image *im) {
     void *p = NULL;
-    if (posix_memalign(&p, 64, im->i.tls_bytes + im->i.tls_zero + 64)) die("hết bộ nhớ cho TLS");
-    memcpy(p, im->i.tls_init, im->i.tls_bytes);
-    memset((u8 *)p + im->i.tls_bytes, 0, im->i.tls_zero);
-    atomic_store((_Atomic u64 *)&vec[im->i.tls_index], (u64)p);
+    if (posix_memalign(&p, 64, im->tls_bytes + im->tls_zero + 64)) return false;
+    memcpy(p, im->tls_init, im->tls_bytes);
+    memset((u8 *)p + im->tls_bytes, 0, im->tls_zero);
+    atomic_store((_Atomic u64 *)&vec[im->tls_index], (u64)p);
+    return true;
 }
-static void tls_register(Image *im) {
-    u32 n; u8 *d = pe_dir(&im->i.m, 9, &n);
-    if (!d) return;
-    if (tls_count == TLS_MAX) die("quá nhiều module dùng TLS");
-    im->i.tls_init = (u8 *)rd64(d); im->i.tls_bytes = rd64(d + 8) - rd64(d); im->i.tls_zero = rd32(d + 32);
-    im->i.tls_callbacks = (u64 *)rd64(d + 24);
-    im->i.tls_index = tls_count;
-    if (rd64(d + 16)) *(u32 *)rd64(d + 16) = (u32)tls_count;
+static u32 tls_register(Image *im) { // mã lỗi Windows
+    Dir t = im->dir[9]; u8 *d = t.rva ? at_rva(&im->m, t.rva, 40) : NULL; u32 err = 0;
+    if (!t.rva) return 0;
+    if (!d) return 193;
+    u64 from = rd64(d), to = rd64(d + 8), index = rd64(d + 16);
+    if (to < from || (to > from && !in_image(&im->m, from, to - from)) || rd32(d + 32) > 1u << 28 || (index && !in_image(&im->m, index, 4))) return 193;
+    im->tls_init = (u8 *)from; im->tls_bytes = to - from; im->tls_zero = rd32(d + 32); im->tls_callbacks = rd64(d + 24);
     pthread_mutex_lock(&attached_lock);
-    tls_mods[tls_count++] = im;
-    for (Attached *a = attached; a; a = a->next) tls_block(a->vec, im); // luồng đang sống cũng phải có ngay
+    int k = 0; while (k < tls_count && tls_mods[k]) k++; // chỗ của DLL đã gỡ thì dùng lại
+    if (k == TLS_MAX) err = 8;
+    else {
+        im->tls_index = k;
+        if (index) wr32((void *)index, (u32)k);
+        for (Attached *a = attached; a && !err; a = a->next) if (!tls_block(a->vec, im)) err = 8; // luồng đang sống cũng phải có ngay
+        tls_mods[k] = im; if (k == tls_count) tls_count++;
+    }
     pthread_mutex_unlock(&attached_lock);
+    return err;
+}
+static void tls_forget(Image *im) {
+    if (im->tls_index < 0) return;
+    pthread_mutex_lock(&attached_lock);
+    tls_mods[im->tls_index] = NULL;
+    for (Attached *a = attached; a; a = a->next) free((void *)atomic_exchange((_Atomic u64 *)&a->vec[im->tls_index], 0));
+    pthread_mutex_unlock(&attached_lock);
+    im->tls_index = -1;
 }
 static void tls_attach(Thread *t) {
     Attached *a = calloc(1, sizeof(*a));
@@ -303,7 +667,7 @@ static void tls_attach(Thread *t) {
     if (!a || !a->vec) die("hết bộ nhớ cho TLS");
     a->t = t;
     pthread_mutex_lock(&attached_lock);
-    for (int k = 0; k < tls_count; k++) if (tls_mods[k]) tls_block(a->vec, tls_mods[k]);
+    for (int k = 0; k < tls_count; k++) if (tls_mods[k] && !tls_block(a->vec, tls_mods[k])) die("hết bộ nhớ cho TLS");
     a->next = attached; attached = a;
     *(u64 *)(t->teb + TEB_TLS) = (u64)a->vec;
     pthread_mutex_unlock(&attached_lock);
@@ -319,23 +683,74 @@ static void tls_detach(Thread *t) {
     }
     pthread_mutex_unlock(&attached_lock);
 }
+void modules_forget(Thread *t);
+void modules_forget(Thread *t) { tls_detach(t); } // luồng bị TerminateThread: gỡ mà không gọi DllMain
+static void nothing(Cpu *c, void *out) { (void)c; (void)out; }
+static Thread *_Atomic closing; // luồng đang đóng tiến trình: từ lúc đó không luồng nào khác được mở hay đóng thêm
+int thread_ids(u32 *out, int max) { int n = 0; pthread_mutex_lock(&attached_lock); for (Attached *a = attached; a && n < max; a = a->next) out[n++] = a->t->id; pthread_mutex_unlock(&attached_lock); return n; }
+// Dừng mọi luồng khác của chương trình ở ranh giới lệnh, để DllMain lúc đóng tiến trình chạy một mình như trên Windows
+void threads_freeze(void) {
+    extern u32 thread_suspend(void *o) __attribute__((weak));
+    extern int thread_peek(void *o, void *out, void (*copy)(Cpu *, void *)) __attribute__((weak));
+    void *list[256]; int n = 0;
+    if (!thread_suspend || !thread_peek || !self) return;
+    atomic_store(&closing, self);
+    pthread_mutex_lock(&load_lock); // như Windows: giữ khóa bộ nạp trước, để không luồng nào bị dừng khi đang ở giữa DllMain
+    pthread_mutex_lock(&attached_lock);
+    for (Attached *a = attached; a && n < 256; a = a->next) if (a->t != self && a->t->obj) { thread_suspend(a->t->obj); list[n++] = obj_ref(a->t->obj); }
+    pthread_mutex_unlock(&attached_lock);
+    for (int k = 0; k < n; k++) { thread_peek(list[k], NULL, nothing); obj_put(list[k]); } // chờ tới khi nó đứng yên hoặc đang nằm trong một hàm C
+}
 
-static bool notify(Thread *t, Image *im, u32 reason) {
-    u64 a[3] = { im->i.m.base, reason, 0 };
-    for (u64 *p = im->i.tls_callbacks; p && *p; p++) guest_call(&t->cpu, *p, 3, a);
-    if (im->i.exe || !im->i.m.entry || (im->i.quiet && reason >= 2)) return true;
-    a[2] = reason < 2 && !init_first->i.exe ? 1 : 0;
-    return (u32)guest_call(&t->cpu, im->i.m.entry, 3, a) != 0 || reason != 1;
+// ======== DllMain ========
+
+static bool notify(Thread *t, Image *im, u32 reason, bool fixed) { // fixed: nạp cùng EXE, hoặc đóng vì tiến trình thoát
+    u64 a[3] = { im->m.base, reason, fixed && reason < 2 };
+    for (u64 p = im->tls_callbacks; p && in_image(&im->m, p, 8) && rd64((void *)p); p += 8) guest_call(&t->cpu, rd64((void *)p), 3, a);
+    if (im->exe || im->m.builtin || !im->m.entry || (im->quiet && reason >= 2)) return true;
+    return (u32)guest_call(&t->cpu, im->m.entry, 3, a) != 0 || reason != 1;
+}
+static u8 *ldr;
+static void list_add(u64 head, u64 at) { u64 last = *(u64 *)(head + 8); *(u64 *)at = head; *(u64 *)(at + 8) = last; *(u64 *)(head + 8) = at; *(u64 *)last = at; }
+static void init_add(Image *im) {
+    Image **p = &init_first;
+    while (*p) p = &(*p)->next_init;
+    im->next_init = NULL; *p = im;
+    if (im->ldr && !im->exe) { list_add((u64)ldr + 0x30, (u64)im->ldr + 0x20); *(u32 *)(im->ldr + 0x68) |= 0x84000; }
+}
+static void init_del(Image *im) {
+    for (Image **p = &init_first; *p; p = &(*p)->next_init) if (*p == im) { *p = im->next_init; break; }
+    if (im->ldr) { u64 *l = (u64 *)(im->ldr + 0x20); if (l[0]) { *(u64 *)l[1] = l[0]; *(u64 *)(l[0] + 8) = l[1]; l[0] = l[1] = 0; } }
+}
+// DLL phụ thuộc trước, rồi tới nó. false: có DllMain từ chối, *bad là tên
+static bool start_image(Thread *t, Image *im, bool fixed, const char **bad) {
+    if (im->started) return true;
+    im->started = true; // đặt trước: hai DLL có thể cần lẫn nhau
+    for (int k = 0; k < im->dep_n; k++) if (!start_image(t, IMG(im->deps[k]), fixed, bad)) return false;
+    init_add(im);
+    log_api("DllMain %s", im->m.name);
+    if (notify(t, im, 1, fixed)) return true;
+    *bad = im->m.name;
+    notify(t, im, 0, fixed);
+    init_del(im); im->started = false;
+    return false;
 }
 void modules_attach(Thread *t, u32 reason) {
+    if (atomic_load(&closing) && atomic_load(&closing) != t) for (;;) pause();
     if (reason == 1 || reason == 2) tls_attach(t);
-    Image *list[1024]; int n = 0;
     pthread_mutex_lock(&load_lock);
-    for (Image *i = init_first; i && n < 1024; i = i->i.next_init) if (reason == 1 ? !i->i.started : i->i.started) list[n++] = i;
     if (reason == 1) {
-        for (int k = 0; k < n; k++) { list[k]->i.started = true; if (!notify(t, list[k], 1)) die("%s không khởi động được", list[k]->i.m.name); }
-    } else if (reason == 2) { for (int k = 0; k < n; k++) notify(t, list[k], 2); }
-    else for (int k = n; k--;) notify(t, list[k], reason);
+        const char *bad = "?";
+        if (!start_image(t, IMG(main_module), true, &bad)) { fprintf(stderr, "vigil: %s không khởi động được\n", bad); process_exit(0xC0000142); }
+    } else {
+        int n = 0; for (Image *i = init_first; i; i = i->next_init) n++;
+        Image **list = malloc(((size_t)n + 1) * sizeof(*list));
+        if (!list) die("hết bộ nhớ");
+        n = 0; for (Image *i = init_first; i; i = i->next_init) list[n++] = i;
+        if (reason == 2) { for (int k = 0; k < n; k++) notify(t, list[k], 2, false); }
+        else for (int k = n; k--;) notify(t, list[k], reason, true);
+        free(list);
+    }
     pthread_mutex_unlock(&load_lock);
     if (reason == 3) { gui_thread_exit(t); tls_detach(t); }
 }
@@ -344,144 +759,184 @@ void modules_attach(Thread *t, u32 reason) {
 
 static u32 missing_functions;
 static bool check_mode;
-static u64 import_one(Module *from, Module *dll, const char *dll_name, u64 entry) {
-    const char *name = entry >> 63 ? NULL : (char *)from->base + (u32)entry + 2;
-    u64 v = module_proc(dll, name, (u16)entry);
-    if (v) return v;
+// Chỉ dùng khi nối bảng nhập: hàm có thật nhưng engine xếp ở bảng của DLL họ hàng
+static u64 near_proc(const char *name) {
+    static const char *const near[] = { "kernel32", "ntdll", "advapi32", "user32", "gdi32", "ole32", "shlwapi", "shell32", "crt", "vcruntime140", "winmm", "version", "psapi", "bcrypt", "oleaut32", "secur32", "bcryptprimitives", "shcore", "comctl32", "rpcrt4", "cfgmgr32", "powrprof", "userenv" };
+    u64 v;
+    if (starts(name, "_o_")) return api_address("crt", name + 3); // api-ms-win-crt-private
+    for (size_t k = 0; k < sizeof(near) / sizeof(*near); k++) if ((v = api_address(near[k], name))) return v;
+    return 0;
+}
+static bool import_one(Module *from, Module *dll, const char *dll_name, u64 entry, u64 *out) { // false: bảng nhập hỏng
+    const u8 *h = entry >> 63 ? NULL : at_rva(from, entry, 3); const char *name = h ? str_rva(from, entry + 2) : NULL;
+    if (!(entry >> 63) && !name) return false;
+    u64 v = find_export(dll, name, (u16)entry, h ? rd16(h) : -1, 0);
+    if (!v && dll->builtin && name) {
+        if (!(v = module_proc(dll, name, 0)) && (v = near_proc(name))) log_api("%s nhập %s.%s: lấy ở DLL khác", from->name, dll_name, name);
+    }
+    if ((*out = v)) return true;
     missing_functions++;
     char shown[32];
     if (!name) snprintf(shown, sizeof(shown), "#%u", (u16)entry);
     const char *keep = strdup(name ? name : shown);
     if (check_mode) printf("  thiếu %s.%s\n", dll_name, keep);
     log_api("%s cần %s.%s, engine chưa có", from->name, dll_name, keep);
-    return native_stub(strdup(dll_name), keep, NULL); // chỉ dừng nếu chương trình thật sự gọi tới
+    *out = native_stub(strdup(dll_name), keep, NULL); // chỉ dừng nếu chương trình thật sự gọi tới
+    return true;
 }
-static Module *load(const char *name, u32 *err, int depth);
-static bool bind_imports(Image *im, u32 *err, int depth) {
-    Module *m = &im->i.m;
-    u8 *b = (u8 *)m->base, *d = pe_dir(m, 1, NULL);
-    for (; d && rd32(d + 12); d += 20) {
-        const char *dll = (char *)b + rd32(d + 12);
-        Module *t = load(dll, err, depth + 1);
-        if (!t) {
-            fprintf(check_mode ? stdout : stderr, check_mode ? "  thiếu cả thư viện %s\n" : "vigil: không tìm thấy %s\n", dll);
-            if (!check_mode) return false;
+static void release(Image *im);
+static u32 bind_imports(Image *im, const Search *s, int depth) { // mã lỗi Windows
+    Module *m = &im->m; Dir t = im->dir[1]; u32 err = 0;
+    if (!t.rva) return 0;
+    for (u64 at = t.rva;; at += 20) {
+        u8 *d = at_rva(m, at, 20);
+        if (!d) return 193;
+        u32 name = rd32(d + 12), iat = rd32(d + 16), look = rd32(d) ? rd32(d) : iat;
+        if (!name) return 0;
+        if (!iat) return 0;
+        const char *dll = str_rva(m, name);
+        if (!dll || !*dll) return 193;
+        Module *x = load(dll, s, &err, depth + 1);
+        if (!x) {
+            if (check_mode) printf("  thiếu cả thư viện %s\n", dll);
+            else if (!self) fprintf(stderr, err == 193 || err == 216 ? "vigil: %s không phải DLL x64 hợp lệ\n" : "vigil: không tìm thấy %s\n", dll); // lúc mở EXE; sau đó thì LoadLibrary tự báo lỗi
+            if (!check_mode) return err ? err : 126;
             missing_functions++;
             continue;
         }
-        u8 *iat = b + rd32(d + 16), *look = rd32(d) ? b + rd32(d) : iat;
-        for (u64 v; (v = rd64(look)); look += 8, iat += 8) { u64 a = import_one(m, t, dll, v); memcpy(iat, &a, 8); }
+        Module **more = realloc(im->deps, ((size_t)im->dep_n + 1) * sizeof(*more));
+        if (!more) die("hết bộ nhớ");
+        im->deps = more; im->deps[im->dep_n++] = x;
+        for (u64 k = 0;; k += 8) {
+            u8 *from = at_rva(m, look + k, 8), *to = at_rva(m, iat + k, 8); u64 v, got;
+            if (!from || !to) return 193;
+            if (!(v = rd64(from))) break;
+            if (!import_one(m, x, dll, v, &got)) return 193;
+            wr64(to, got);
+        }
     }
-    return true;
 }
-static void protect_sections(Module *m) {
-    u8 *pe = (u8 *)m->base + rd32((u8 *)m->base + 0x3c), *s = pe + 24 + rd16(pe + 20);
-    for (int n = rd16(pe + 6); n--; s += 40) {
-        u32 f = rd32(s + 36), size = rd32(s + 8) > rd32(s + 16) ? rd32(s + 8) : rd32(s + 16), old;
-        if (f >> 31 || !size) continue;
-        vm_protect(m->base + rd32(s + 12), size, f >> 29 & 1 ? 0x20 : 0x02, &old);
+static void protect_sections(Image *im) {
+    u32 old;
+    for (int k = 0; k < im->sec_n; k++) {
+        Sec s = im->sec[k];
+        if (!(s.flags >> 31) && s.size && !(s.va & 0xfff)) vm_protect(im->m.base + s.va, s.size, s.flags >> 29 & 1 ? 0x20 : 0x02, &old);
     }
 }
 static void ldr_add(Image *im);
+static void ldr_del(Image *im);
 
-static Module *load_builtin(const char *file, const char *dll) {
-    Image *im = calloc(1, sizeof(*im));
-    // Có chương trình đọc header PE của kernel32: cho nó một vỏ PE hợp lệ mà không có section hay bảng xuất.
-    u8 *b = mmap(NULL, 0x20000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (!im || b == MAP_FAILED) die("hết bộ nhớ");
-    b = (u8 *)(((u64)b + 0xffff) & ~0xffffull);
-    memcpy(b, "MZ", 2); b[0x3c] = 0x80;
-    u8 *h = b + 0x80, *o = h + 24;
-    memcpy(h, "PE\0\0\x64\x86", 6); h[20] = 0xf0; h[22] = 0x22; h[23] = 0x20;
-    memcpy(o, "\x0b\x02", 2); memcpy(o + 24, &b, 8); o[33] = 0x10; o[37] = 0x02; o[57] = 0x10; o[61] = 0x02; o[68] = 2; o[108] = 16;
-    im->i.m.base = (u64)b; im->i.m.size = 0x1000; im->i.m.builtin = true; im->i.m.refs = 1; im->i.tls_index = -1; im->i.started = true;
-    snprintf(im->i.m.name, sizeof(im->i.m.name), "%s", file);
-    snprintf(im->i.m.path, sizeof(im->i.m.path), "C:\\Windows\\System32\\%s", file);
-    snprintf(im->i.dll, sizeof(im->i.dll), "%s", dll);
-    link_module(&im->i.m);
-    ldr_add(im);
-    return &im->i.m;
-}
 static void unlink_image(Image *im) {
-    for (Module **p = &modules; *p; p = &(*p)->next) if (*p == &im->i.m) { atomic_store((Module *_Atomic *)p, im->i.m.next); break; }
-    for (Image **p = &init_first; *p; p = &(*p)->i.next_init) if (*p == im) { *p = im->i.next_init; break; }
-    for (init_last = &init_first; *init_last; init_last = &(*init_last)->i.next_init) {}
+    for (Module **p = &modules; *p; p = &(*p)->next) if (*p == &im->m) { atomic_store((Module *_Atomic *)p, im->m.next); break; }
+    im->linked = false;
 }
-static Module *load(const char *name, u32 *err, int depth) {
-    char file[64], bare[64], host[1200];
+// Bỏ hẳn một ảnh đọc từ tệp. Vỏ Image để lại: luồng khác có thể đang đi qua danh sách module
+static void discard(Image *im) {
+    init_del(im); unlink_image(im); ldr_del(im); tls_forget(im);
+    Module **deps = im->deps; int n = im->dep_n;
+    im->deps = NULL; im->dep_n = 0;
+    code_changed(im->m.base, im->m.size);
+    munmap((void *)im->m.base, (im->m.size + 0xffff) & ~0xffffull);
+    for (int k = 0; k < n; k++) release(IMG(deps[k]));
+    free(deps);
+}
+static void release(Image *im) { // bỏ một lượt giữ
+    if (im->m.builtin || im->exe || --im->m.refs > 0) return;
+    if (im->started && self) notify(self, im, 0, false);
+    im->started = false;
+    discard(im);
+}
+
+static Module *load(const char *name, const Search *s, u32 *err, int depth) {
+    char file[64], bare[64], rel[1024], host[4096], full[4096];
+    *err = 126;
+    if (depth > 64 || !*name || strlen(name) >= sizeof(rel)) return NULL;
     base_name(name, file, sizeof(file));
-    Module *m = module_find(file);
+    bool path = has_dir(name);
+    if (!path && is_api_set(file)) {
+        const char *h = api_set_host(file);
+        if (!h && depth && starts(file, "api-ms-win-")) h = "kernelbase"; // nhập tĩnh từ hợp đồng lạ: cứ thử, thiếu hàm nào sẽ báo hàm đó
+        if (!h) return NULL;
+        base_name(h, file, sizeof(file)); name = file;
+    }
+    Module *m = path ? NULL : module_find(name);
     if (m) { m->refs++; return m; }
-    if (depth > 64) { *err = 126; return NULL; }
     snprintf(bare, sizeof(bare), "%s", file);
     char *dot = strrchr(bare, '.');
     if (dot && !strcmp(dot, ".dll")) *dot = 0;
-    const char *dll = builtin_name(bare);
-    if (dll) return load_builtin(file, dll);
-    *err = 126;
-    if (!find_file(name, host, sizeof(host))) return NULL;
+    int policy = dll_policy(bare); bool have = policy != USE_NOTHING && builtin_keys(bare);
+    snprintf(rel, sizeof(rel), "%s", name);
+    { char *t = rel; for (char *p = rel; *p; p++) if (*p == '\\' || *p == '/') t = p + 1; size_t n = strlen(rel); if (n && rel[n - 1] == '.') rel[n - 1] = 0; else if (!strchr(t, '.') && n + 5 < sizeof(rel)) strcat(rel, ".dll"); }
+    int found = FOUND_NONE;
+    if (policy == USE_NOTHING) return NULL;
+    if (path && (rel[1] == ':' || rel[0] == '\\' || rel[0] == '/')) { // đường dẫn đầy đủ
+        if (!path_full(rel, full, sizeof(full))) return NULL;
+        for (m = modules; m; m = m->next) if (!IMG(m)->data && same_text(m->path, full)) { m->refs++; return m; }
+        bool system = starts(full, "C:\\") && (!strncasecmp(full + 3, "Windows\\System32\\", 17) || !strncasecmp(full + 3, "Windows\\Sysnative\\", 18)) && !strchr(full + 21, '\\');
+        if (system && have) found = FOUND_BUILTIN;
+        else if (path_host(full, host, sizeof(host)) && real_file(host)) found = FOUND_FILE;
+    } else if (have && policy == USE_BUILTIN && !path) found = FOUND_BUILTIN;
+    else found = find_dll(rel, have && !path, true, s, host, sizeof(host));
+    if (found == FOUND_BUILTIN) {
+        Image *im = builtin_image(bare);
+        if (!im) return NULL;
+        im->m.refs++;
+        if (!im->linked) { link_module(&im->m); ldr_add(im); init_add(im); }
+        return &im->m;
+    }
+    if (found == FOUND_NONE) return NULL;
+    struct stat st;
+    if (!stat(host, &st)) for (m = modules; m; m = m->next) if (!m->builtin && !IMG(m)->data && IMG(m)->ino == st.st_ino && IMG(m)->dev == st.st_dev) { m->refs++; return m; }
     Image *im = map_image(host, err);
     if (!im) return NULL;
-    link_module(&im->i.m); // trước khi nối: hai DLL có thể cần lẫn nhau
-    if (!bind_imports(im, err, depth)) { unlink_image(im); return NULL; }
-    tls_register(im);
-    if (!check_mode) protect_sections(&im->i.m);
-    *init_last = im; init_last = &im->i.next_init; // DLL phụ thuộc đã vào danh sách trước
+    link_module(&im->m); // trước khi nối: hai DLL có thể cần lẫn nhau
     ldr_add(im);
-    return &im->i.m;
+    Search own = { NULL, s ? s->flags : 0 };
+    if (s) own.first = s->first;
+    if (!(*err = bind_imports(im, s ? &own : NULL, depth))) *err = tls_register(im);
+    if (*err) { discard(im); return NULL; }
+    if (!check_mode) protect_sections(im);
+    return &im->m;
 }
-Module *module_load(const char *name, u32 *err) {
-    u32 e = 0;
+static Module *load_and_start(const char *name, const Search *s, u32 *err) {
+    u32 e = 0; const char *bad = "?";
     pthread_mutex_lock(&load_lock);
-    Module *m = load(name, &e, 0);
-    for (Image *i = init_first; m && self && i; i = i->i.next_init) if (!i->i.started && !i->i.exe) {
-        i->i.started = true;
-        if (!notify(self, i, 1)) { e = 1114; if (&i->i.m == m) { unlink_image(i); m = NULL; break; } }
-    }
+    Module *m = load(name, s, &e, 0);
+    if (m && self && !start_image(self, IMG(m), false, &bad)) { log_api("DllMain của %s trả về 0", bad); e = 1114; IMG(m)->started = false; release(IMG(m)); m = NULL; }
     pthread_mutex_unlock(&load_lock);
-    if (err) *err = e;
+    if (err) *err = m ? 0 : e;
     return m;
 }
-static bool module_unload(Module *m) {
-    pthread_mutex_lock(&load_lock);
-    bool gone = !m->builtin && !IMG(m)->i.exe && --m->refs == 0;
-    if (gone) {
-        Image *im = IMG(m);
-        notify(self, im, 0);
-        unlink_image(im);
-        if (im->i.tls_index >= 0) { pthread_mutex_lock(&attached_lock); tls_mods[im->i.tls_index] = NULL; pthread_mutex_unlock(&attached_lock); }
-        if (im->i.ldr) for (int k = 0; k < 3; k++) { u64 *l = (u64 *)(im->i.ldr + 16 * k); *(u64 *)l[1] = l[0]; *(u64 *)(l[0] + 8) = l[1]; }
-        code_changed(m->base, m->size);
-        munmap((void *)m->base, (m->size + 0xffff) & ~0xffffull); // Module để lại: luồng khác có thể đang đi qua danh sách
-    }
-    pthread_mutex_unlock(&load_lock);
-    return true;
-}
+Module *module_load(const char *name, u32 *err) { return load_and_start(name, NULL, err); }
 
 // ======== PEB: có chương trình đi thẳng vào đây để tìm module và dòng lệnh ========
 
-static u8 *peb, *ldr;
+static u8 *peb;
 static void uni(u8 *at, const char *s) { // UNICODE_STRING
     size_t n = a2w(s, -1, NULL, 0);
     u16 *w = calloc(n + 1, 2);
     if (!w) die("hết bộ nhớ");
     a2w(s, -1, w, n + 1);
-    u16 b = (u16)(n * 2), c = (u16)(b + 2);
-    memcpy(at, &b, 2); memcpy(at + 2, &c, 2); memcpy(at + 8, &w, 8);
+    wr16(at, (u16)(n * 2)); wr16(at + 2, (u16)(n * 2 + 2)); wr64(at + 8, (u64)w);
 }
 static void ldr_add(Image *im) {
-    if (!ldr) return;
+    if (!ldr || im->ldr) return;
     u8 *e = calloc(1, 0x140);
     if (!e) return;
-    im->i.ldr = e;
-    for (int k = 0; k < 3; k++) { // ba danh sách vòng: thứ tự nạp, thứ tự bộ nhớ, thứ tự khởi tạo
-        u64 head = (u64)ldr + 0x10 + 16 * (u64)k, at = (u64)e + 16 * (u64)k, last = *(u64 *)(head + 8);
-        *(u64 *)at = head; *(u64 *)(at + 8) = last;
-        *(u64 *)(head + 8) = at; *(u64 *)last = at;
-    }
-    *(u64 *)(e + 0x30) = im->i.m.base; *(u64 *)(e + 0x38) = im->i.m.entry; *(u32 *)(e + 0x40) = (u32)im->i.m.size;
-    uni(e + 0x48, im->i.m.path); uni(e + 0x58, im->i.m.name);
-    *(u32 *)(e + 0x68) = 0x84004; *(u16 *)(e + 0x6c) = 1; *(i16 *)(e + 0x6e) = (i16)im->i.tls_index;
+    im->ldr = e;
+    for (int k = 0; k < 2; k++) list_add((u64)ldr + 0x10 + 16 * (u64)k, (u64)e + 16 * (u64)k); // thứ tự nạp và thứ tự bộ nhớ; thứ tự khởi tạo do init_add
+    u64 hash = (u64)ldr + 0x80; (void)hash;
+    *(u64 *)(e + 0x30) = im->m.base; *(u64 *)(e + 0x38) = im->m.entry; *(u32 *)(e + 0x40) = (u32)im->m.size;
+    uni(e + 0x48, im->m.path); uni(e + 0x58, im->m.name);
+    *(u32 *)(e + 0x68) = im->exe ? 0x4000 : 0x4; *(u16 *)(e + 0x6c) = im->exe ? 0xffff : 1; *(i16 *)(e + 0x6e) = im->tls_index >= 0 || im->dir[9].rva ? -1 : 0;
+    *(u64 *)(e + 0x70) = *(u64 *)(e + 0x78) = (u64)e + 0x70; *(u32 *)(e + 0x80) = im->stamp; *(u64 *)(e + 0xf8) = im->m.base;
+}
+static void ldr_del(Image *im) {
+    u8 *e = im->ldr;
+    if (!e) return;
+    for (int k = 0; k < 2; k++) { u64 *l = (u64 *)(e + 16 * k); *(u64 *)l[1] = l[0]; *(u64 *)(l[0] + 8) = l[1]; }
+    im->ldr = NULL;
+    free((void *)rd64(e + 0x50)); free((void *)rd64(e + 0x60)); free(e);
 }
 static void peb_init(void) {
     peb = calloc(1, 0x1000); ldr = calloc(1, 0x100);
@@ -493,27 +948,31 @@ static void peb_init(void) {
     *(u32 *)(peb + 0xb8) = (u32)sysconf(_SC_NPROCESSORS_ONLN);
     *(u32 *)(peb + 0x118) = 10; *(u16 *)(peb + 0x120) = 19045; *(u32 *)(peb + 0x124) = 2;
     *(u32 *)(peb + 0x2c0) = 1;
+    *(u64 *)(peb + 0xc8) = 0x100000; *(u64 *)(peb + 0xd0) = 0x2000; *(u32 *)(peb + 0xe8) = 1; *(u32 *)(peb + 0xec) = 16; // cỡ heap mặc định, số heap
 }
-static void peb_finish(void) {
-    u8 *p = calloc(1, 0x500), *o = opt_header(main_module);
-    if (!p) die("hết bộ nhớ");
+static void peb_finish(const StartInfo *si) {
+    u8 *p = calloc(1, 0x500); Image *im = IMG(main_module); u64 *heaps = calloc(16, 8);
+    if (!p || !heaps) die("hết bộ nhớ");
     *(u64 *)(peb + 0x10) = main_module->base;
     *(u64 *)(peb + 0x20) = (u64)p;
-    *(u32 *)(peb + 0x128) = rd16(o + 68);
+    *(u32 *)(peb + 0x128) = im->subsystem; *(u32 *)(peb + 0x12c) = im->sub_major; *(u32 *)(peb + 0x130) = im->sub_minor;
     u64 heap = api_address("kernel32", "GetProcessHeap");
-    if (heap) *(u64 *)(peb + 0x30) = guest_call(&self->cpu, heap, 0, NULL);
+    if (heap) *(u64 *)(peb + 0x30) = heaps[0] = guest_call(&self->cpu, heap, 0, NULL);
+    *(u64 *)(peb + 0xf0) = (u64)heaps;
     *(u32 *)p = *(u32 *)(p + 4) = 0x440; *(u32 *)(p + 8) = 1;
     for (int k = 0; k < 3; k++) *(u64 *)(p + 0x20 + 8 * k) = std_handle(k);
-    char dir[1100]; snprintf(dir, sizeof(dir), "%s", main_module->path);
-    char *s = strrchr(dir, '\\'); if (s) s[1] = 0;
-    uni(p + 0x38, dir); uni(p + 0x50, dir); uni(p + 0x60, main_module->path); uni(p + 0x70, cmdline_utf8);
+    char dir[4096]; cwd_get(dir, sizeof(dir) - 1);
+    if (dir[0] && dir[strlen(dir) - 1] != '\\') strcat(dir, "\\");
+    uni(p + 0x38, dir); uni(p + 0x50, ""); uni(p + 0x60, main_module->path); uni(p + 0x70, cmdline_utf8);
+    uni(p + 0xb0, si->title ? si->title : main_module->path); uni(p + 0xc0, "Winsta0\\Default"); uni(p + 0xd0, "");
+    memcpy(p + 0x88, si->v, 32); *(u32 *)(p + 0xa8) = si->show;
     u64 env = api_address("kernel32", "GetEnvironmentStringsW");
     if (env) *(u64 *)(p + 0x80) = guest_call(&self->cpu, env, 0, NULL);
 }
 
 // ======== LoadLibrary và họ hàng ========
 
-#define F(n) static u64 f_##n(Cpu *c)
+#define F(n) static u64 f_##n(__attribute__((unused)) Cpu *c)
 static u64 fail(Cpu *c, u32 e) { set_err(c, e); return 0; }
 static char *str_arg(Cpu *c, int i, bool w) { // người gọi free
     if (!w) return strdup(P(char, i));
@@ -532,42 +991,57 @@ F(GetModuleHandleA) { return get_module(c, false); }
 F(GetModuleHandleW) { return get_module(c, true); }
 static u64 get_module_ex(Cpu *c, bool w) {
     u32 fl = U32(0); u64 *out = P(u64, 2); Module *m;
-    if (!out) return fail(c, 87);
+    if (!out || fl & ~7u || (fl & 3) == 3) return fail(c, 87);
     *out = 0;
+    pthread_mutex_lock(&load_lock);
     if (!arg(c, 1)) m = main_module;
     else if (fl & 4) m = module_at(arg(c, 1));
     else { char *s = str_arg(c, 1, w); m = module_find(s); free(s); }
+    if (m) { if (fl & 1) m->refs = 1 << 29; else if (!(fl & 2)) m->refs++; }
+    pthread_mutex_unlock(&load_lock);
     if (!m) return fail(c, 126);
-    if (fl & 1) m->refs = 1 << 29; else if (!(fl & 2)) m->refs++;
     *out = m->base;
     return 1;
 }
 F(GetModuleHandleExA) { return get_module_ex(c, false); }
 F(GetModuleHandleExW) { return get_module_ex(c, true); }
 static u64 module_file(Cpu *c, bool w) {
-    Module *m = arg(c, 0) ? module_at(arg(c, 0)) : main_module; u32 cap = U32(2);
+    Module *m = module_handle(arg(c, 0)); u32 cap = U32(2);
     if (!m) return fail(c, 126);
     if (!cap) return fail(c, 122);
-    size_t n = w ? a2w(m->path, -1, P(u16, 1), cap) : (size_t)snprintf(P(char, 1), cap, "%s", m->path);
+    size_t n;
+    if (w) { n = a2w(m->path, -1, P(u16, 1), cap); } else { n = strlen(m->path); snprintf(P(char, 1), cap, "%s", m->path); }
     if (n >= cap) { set_err(c, 122); return cap; }
     set_err(c, 0);
     return n;
 }
 F(GetModuleFileNameA) { return module_file(c, false); }
 F(GetModuleFileNameW) { return module_file(c, true); }
+
 static u64 load_library(Cpu *c, bool w, u32 flags) {
-    if (!arg(c, 0)) return fail(c, 87);
-    char *s = str_arg(c, 0, w); u32 e = 0;
-    if (flags & 0x62) { // chỉ xem như dữ liệu: không chạy, không nối
-        char host[1200]; Module *m = module_find(s);
-        if (!m && find_file(s, host, sizeof(host))) {
+    if (!arg(c, 0) || (flags & 8 && flags & 0x1f00)) return fail(c, 87);
+    char *s = str_arg(c, 0, w), full[4096]; u32 e = 0; u64 r = 0;
+    for (size_t n = strlen(s); n && s[n - 1] == ' ';) s[--n] = 0;
+    if (flags & 0x62) { // chỉ xem như dữ liệu: không chạy, không nối. Windows đánh dấu bằng bit thấp của handle
+        char host[4096], rel[1100]; Search q = { NULL, flags & 0x1f00 };
+        snprintf(rel, sizeof(rel), "%s", s);
+        char *tail = strrchr(rel, '\\'); if (!strchr(tail ? tail : rel, '.')) strcat(rel, ".dll");
+        bool full_path = rel[0] && (rel[1] == ':' || rel[0] == '\\' || rel[0] == '/');
+        if (full_path ? path_host(rel, host, sizeof(host)) && file_exists(host) : find_dll(rel, false, true, &q, host, sizeof(host)) == FOUND_FILE) {
             Image *im = map_image(host, &e);
-            if (im) { im->i.started = im->i.quiet = true; im->i.m.entry = 0; pthread_mutex_lock(&load_lock); link_module(&im->i.m); pthread_mutex_unlock(&load_lock); m = &im->i.m; }
-        } else if (!m) e = 2;
+            if (im) { im->started = im->quiet = im->data = true; im->m.entry = 0; im->m.name[0] = 0; pthread_mutex_lock(&load_lock); link_module(&im->m); pthread_mutex_unlock(&load_lock); r = im->m.base | (flags & 0x20 ? 2 : 1); }
+        } else { // DLL tích hợp: không có tệp, nhưng ảnh trong bộ nhớ đọc được
+            Module *m = module_find(s);
+            if (!m) m = module_load(s, &e);
+            if (m && m->builtin) r = m->base; else { if (m) { pthread_mutex_lock(&load_lock); release(IMG(m)); pthread_mutex_unlock(&load_lock); } e = 2; }
+        }
         free(s);
-        return m ? m->base : fail(c, e);
+        return r ? r : fail(c, e ? e : 2);
     }
-    Module *m = module_load(s, &e);
+    Search q = { NULL, flags & 0x1f00 }; char first[4096];
+    if ((flags & (8 | IN_DLL_DIR)) && has_dir(s) && path_full(s, full, sizeof(full))) { strcpy(first, full); char *t = strrchr(first, '\\'); if (t) *t = 0; q.first = first; }
+    else if (flags & IN_DLL_DIR) { free(s); return fail(c, 87); }
+    Module *m = load_and_start(s, &q, &e);
     log_api("LoadLibrary %s = %lx (%u)", s, m ? (long)m->base : 0, e);
     free(s);
     return m ? m->base : fail(c, e ? e : 126);
@@ -576,96 +1050,194 @@ F(LoadLibraryA) { return load_library(c, false, 0); }
 F(LoadLibraryW) { return load_library(c, true, 0); }
 F(LoadLibraryExA) { return load_library(c, false, U32(2)); }
 F(LoadLibraryExW) { return load_library(c, true, U32(2)); }
-F(FreeLibrary) { Module *m = module_at(arg(c, 0)); return m ? module_unload(m) : fail(c, 6); }
-F(DisableThreadLibraryCalls) { Module *m = module_at(arg(c, 0)); if (!m) return fail(c, 126); IMG(m)->i.quiet = true; return 1; }
+F(LoadPackagedLibrary) { return fail(c, 15700); } // APPMODEL_ERROR_NO_PACKAGE
+static u32 free_library(u64 h) {
+    pthread_mutex_lock(&load_lock);
+    Module *m = h ? module_handle(h) : NULL;
+    if (m) release(IMG(m));
+    pthread_mutex_unlock(&load_lock);
+    return m ? 0 : 6;
+}
+F(FreeLibrary) { u32 e = free_library(arg(c, 0)); return e ? fail(c, e) : 1; }
+F(DisableThreadLibraryCalls) { Module *m = module_handle(arg(c, 0)); if (!m) return fail(c, 126); if (!IMG(m)->tls_callbacks) IMG(m)->quiet = true; return 1; }
+static u64 proc_locked(Module *m, const char *name, u32 ordinal) { // chuyển tiếp có thể phải nạp thêm DLL
+    pthread_mutex_lock(&load_lock); u64 v = module_proc(m, name, ordinal); pthread_mutex_unlock(&load_lock);
+    return v;
+}
 F(GetProcAddress) {
-    Module *m = arg(c, 0) ? module_at(arg(c, 0)) : main_module; u64 n = arg(c, 1);
-    u64 v = !m ? 0 : n >> 16 ? module_proc(m, (char *)n, 0) : module_proc(m, NULL, (u32)n);
+    Module *m = module_handle(arg(c, 0)); u64 n = arg(c, 1);
+    u64 v = !m ? 0 : n >> 16 ? proc_locked(m, (char *)n, 0) : proc_locked(m, NULL, (u32)n);
     if (!v && n >> 16) log_api("GetProcAddress %s.%s: không có", m ? m->name : "?", (char *)n);
     return v ? v : fail(c, m ? 127 : 126);
 }
-// __delayload trên Windows mới: nối một hàm nạp trễ
-F(ResolveDelayLoadedAPI) {
-    Module *m = module_at(arg(c, 0)); u8 *d = P(u8, 1); u64 *slot = P(u64, 4), b = arg(c, 0);
-    if (!m) return 0;
-    u64 k = (u64)slot - (b + rd32(d + 12)), entry = rd64((u8 *)b + rd32(d + 16) + k);
-    const char *dll = (char *)b + rd32(d + 4); u32 e;
-    Module *t = module_load(dll, &e);
-    if (!t) die("không tìm thấy %s (nạp trễ)", dll);
-    *(u64 *)(b + rd32(d + 8)) = t->base;
-    return *slot = import_one(m, t, dll, entry);
+F(GetProcAddressForCaller) { return f_GetProcAddress(c); }
+
+// Thư mục tìm DLL
+static u64 set_dll_dir(Cpu *c, bool w) {
+    char *s = arg(c, 0) ? str_arg(c, 0, w) : NULL;
+    if (s && strchr(s, ';')) { free(s); return fail(c, 87); }
+    pthread_mutex_lock(&dir_lock); free(dll_dir); dll_dir = s; pthread_mutex_unlock(&dir_lock);
+    return 1;
 }
-F(LdrGetDllHandle) { u8 *s = P(u8, 2); char n[600]; w2a((u16 *)rd64(s + 8), rd16(s) / 2, n, sizeof(n)); Module *m = module_find(n); if (!m) return 0xc0000135; *P(u64, 3) = m->base; return 0; }
-F(LdrLoadDll) { u8 *s = P(u8, 2); char n[600]; w2a((u16 *)rd64(s + 8), rd16(s) / 2, n, sizeof(n)); Module *m = module_load(n, NULL); if (!m) return 0xc0000135; *P(u64, 3) = m->base; return 0; }
+F(SetDllDirectoryA) { return set_dll_dir(c, false); }
+F(SetDllDirectoryW) { return set_dll_dir(c, true); }
+static u64 get_dll_dir(Cpu *c, bool w) {
+    pthread_mutex_lock(&dir_lock); char *s = strdup(dll_dir ? dll_dir : ""); pthread_mutex_unlock(&dir_lock);
+    size_t n = w ? a2w(s, -1, NULL, 0) : strlen(s); u32 cap = U32(0);
+    if (cap > n && arg(c, 1)) { if (w) a2w(s, -1, P(u16, 1), cap); else memcpy(P(char, 1), s, n + 1); } else n++;
+    free(s);
+    return n;
+}
+F(GetDllDirectoryA) { return get_dll_dir(c, false); }
+F(GetDllDirectoryW) { return get_dll_dir(c, true); }
+F(SetDefaultDllDirectories) { u32 fl = U32(0); if (!fl || fl & ~0x1e00u) return fail(c, 87); default_flags = fl; return 1; }
+F(AddDllDirectory) {
+    char *s = str_arg(c, 0, true), host[4096]; struct stat st;
+    bool full = s && s[0] && (s[1] == ':' || (s[0] == '\\' && s[1] == '\\'));
+    if (!full || !path_host(s, host, sizeof(host)) || stat(host, &st) || !S_ISDIR(st.st_mode)) { free(s); return fail(c, full ? 2 : 87); }
+    UserDir *u = malloc(sizeof(*u) + strlen(s) + 1);
+    if (!u) die("hết bộ nhớ");
+    strcpy(u->path, s); free(s);
+    pthread_mutex_lock(&dir_lock); u->next = user_dirs; user_dirs = u; pthread_mutex_unlock(&dir_lock);
+    return (u64)u;
+}
+F(RemoveDllDirectory) {
+    UserDir *hit = NULL;
+    pthread_mutex_lock(&dir_lock);
+    for (UserDir **p = &user_dirs; *p; p = &(*p)->next) if (*p == P(UserDir, 0)) { hit = *p; *p = hit->next; break; }
+    pthread_mutex_unlock(&dir_lock);
+    free(hit);
+    return hit ? 1 : fail(c, 87);
+}
+F(IsApiSetImplemented) { char n[128]; base_name(P(char, 0), n, sizeof(n)); return is_api_set(n) && api_set_host(n); }
+
+// __delayload trên Windows mới: nối một hàm nạp trễ. Hỏng thì hỏi hàm móc của chương trình, rồi ném ngoại lệ như Windows.
+static u64 delay_fail(Cpu *c, const char *dll, const char *name, u32 ordinal, u64 slot, u32 err) {
+    u64 info[9] = { 72, arg(c, 1), slot, (u64)dll, name != NULL, name ? (u64)name : ordinal, 0, 0, err }, hook = arg(c, 2), sys = arg(c, 3), a[4] = { name ? 4 : 3, (u64)info };
+    u64 v = hook ? guest_call(c, hook, 2, a) : 0;
+    if (!v && sys) { a[0] = (u64)dll; a[1] = name ? (u64)name : ordinal; v = guest_call(c, sys, 2, a); }
+    if (v) return *(u64 *)slot = v;
+    u64 raise = api_address("kernel32", "RaiseException"), ptr = (u64)info, r[4] = { err == 126 ? 0xC06D007E : 0xC06D007F, 0, 1, (u64)&ptr };
+    if (raise) guest_call(c, raise, 4, r);
+    return 0;
+}
+F(ResolveDelayLoadedAPI) {
+    Module *m = module_handle(arg(c, 0)); u8 *d = P(u8, 1); u64 *slot = P(u64, 4), v = 0; u32 e = 0;
+    if (!m) return 0;
+    const char *dll = str_rva(m, rd32(d + 4));
+    u64 k = (u64)slot - (m->base + rd32(d + 12)); u8 *at = at_rva(m, rd32(d + 16) + k, 8), *home = at_rva(m, rd32(d + 8), 8);
+    if (!dll || !at || !home) return 0;
+    u64 entry = rd64(at); const char *name = entry >> 63 ? NULL : str_rva(m, entry + 2);
+    Module *t = rd64(home) ? module_at(rd64(home)) : module_load(dll, &e);
+    if (!t) return delay_fail(c, dll, name, (u16)entry, (u64)slot, 126);
+    wr64(home, t->base);
+    pthread_mutex_lock(&load_lock); v = module_proc(t, name, (u16)entry); pthread_mutex_unlock(&load_lock);
+    if (!v && t->builtin && name) v = near_proc(name);
+    return v ? (*slot = v) : delay_fail(c, dll, name, (u16)entry, (u64)slot, 127);
+}
+#define f_LdrResolveDelayLoadedAPI f_ResolveDelayLoadedAPI
+F(QueryOptionalDelayLoadedAPI) { Module *m = module_find(P(char, 1)); if (!m) m = module_load(P(char, 1), NULL); return m && proc_locked(m, P(char, 2), 0); }
+
+// ntdll
+enum { ST_NO_DLL = 0xc0000135, ST_NO_ENTRY = 0xc0000139 };
+static void ustr(const u8 *s, char *out, size_t cap) { w2a((u16 *)rd64(s + 8), rd16(s) / 2, out, cap); }
+F(LdrGetDllHandle) { char n[2048]; ustr(P(u8, 2), n, sizeof(n)); Module *m = module_find(n); if (!m) return ST_NO_DLL; *P(u64, 3) = m->base; return 0; }
+F(LdrGetDllHandleEx) { char n[2048]; ustr(P(u8, 3), n, sizeof(n)); Module *m = module_find(n); if (!m) return ST_NO_DLL; if (U32(0) & 2) m->refs = 1 << 29; else if (!(U32(0) & 1)) m->refs++; if (P(u64, 4)) *P(u64, 4) = m->base; return 0; }
+F(LdrLoadDll) { char n[2048]; u32 e; ustr(P(u8, 2), n, sizeof(n)); Module *m = module_load(n, &e); if (!m) return e == 193 || e == 216 ? 0xc000007b : e == 1114 ? 0xc0000142 : ST_NO_DLL; *P(u64, 3) = m->base; return 0; }
+F(LdrUnloadDll) { return free_library(arg(c, 0)) ? ST_NO_DLL : 0; }
+F(LdrAddRefDll) { Module *m = module_handle(arg(c, 1)); if (!m) return ST_NO_DLL; if (U32(0) & 1) m->refs = 1 << 29; else m->refs++; return 0; }
+F(LdrDisableThreadCalloutsForDll) { return f_DisableThreadLibraryCalls(c) ? 0 : ST_NO_DLL; }
 F(LdrGetProcedureAddress) {
-    Module *m = module_at(arg(c, 0)); u8 *s = P(u8, 1); char n[300] = "";
+    Module *m = module_handle(arg(c, 0)); u8 *s = P(u8, 1); char n[512] = "";
     if (s) snprintf(n, sizeof(n), "%.*s", rd16(s), (char *)rd64(s + 8));
-    u64 v = m ? module_proc(m, s ? n : NULL, U32(2)) : 0;
-    if (!v) return 0xc0000139;
+    u64 v = m ? proc_locked(m, s ? n : NULL, U32(2)) : 0;
+    if (!v) return ST_NO_ENTRY;
     *P(u64, 3) = v;
     return 0;
 }
+#define f_LdrGetProcedureAddressEx f_LdrGetProcedureAddress
+#define f_LdrGetProcedureAddressForCaller f_LdrGetProcedureAddress
+F(LdrLockLoaderLock) { if (P(u32, 1)) *P(u32, 1) = 1; if (P(u64, 2)) *P(u64, 2) = self->id; pthread_mutex_lock(&load_lock); return 0; }
+F(LdrUnlockLoaderLock) { pthread_mutex_unlock(&load_lock); return 0; }
+F(LdrRegisterDllNotification) { if (P(u64, 3)) *P(u64, 3) = 0x4c4e; return 0; } // chưa báo nạp và gỡ
+F(LdrUnregisterDllNotification) { return 0; }
 
-// ---- tài nguyên: cây ba tầng loại, tên, ngôn ngữ ----
-static u8 *res_root(Module *m, u32 *size) { return pe_dir(m, 2, size); }
-static bool res_same(u8 *root, u32 id, u64 want, bool w) {
-    if (!(want >> 16)) return id == want;
-    char t[64]; int n = 0;
-    for (;; n++) { u32 ch = w ? ((u16 *)want)[n] : ((u8 *)want)[n]; if (!ch || n == 63) break; t[n] = (char)toupper((int)(ch < 128 ? ch : '?')); }
-    t[n] = 0;
-    if (t[0] == '#') return id == (u32)atoi(t + 1);
-    if (!(id >> 31)) return false;
-    u8 *s = root + (id & 0x7fffffff);
-    if (rd16(s) != n) return false;
-    for (int k = 0; k < n; k++) { u32 ch = rd16(s + 2 + 2 * k); if (toupper((int)(ch < 128 ? ch : '?')) != t[k]) return false; }
+// ---- tài nguyên: cây ba tầng loại, tên, ngôn ngữ. Mọi độ lệch tính từ gốc cây ----
+static u8 *res_at(Module *m, u64 off, u64 n) { u32 rva = IMG(m)->dir[2].rva; return rva && IMG(m)->dir[2].size ? at_rva(m, rva + off, n) : NULL; }
+static int res_count(Module *m, u64 dir) { // số mục thật sự đọc được, -1 nếu bảng hỏng
+    u8 *d = res_at(m, dir, 16);
+    if (!d) return -1;
+    int n = rd16(d + 12) + rd16(d + 14);
+    return res_at(m, dir + 16, 8 * (u64)n) || !n ? n : -1;
+}
+static u16 *res_name(Module *m, u32 id, int *n) { // id có bit cao: chỗ của tên
+    u8 *s = res_at(m, id & 0x7fffffff, 2); *n = s ? rd16(s) : 0;
+    return s ? (u16 *)res_at(m, (u64)(id & 0x7fffffff) + 2, 2 * (u64)*n) : NULL;
+}
+static bool res_same(Module *m, u32 id, u64 want, const u16 *text, size_t len) {
+    if (!(want >> 16)) return !(id >> 31) && (u16)id == want;
+    if (text[0] == '#') { u32 v = 0; for (size_t k = 1; k < len; k++) v = v * 10 + (u32)(text[k] - '0'); return id == v; }
+    int n; u16 *s = id >> 31 ? res_name(m, id, &n) : NULL;
+    if (!s || (size_t)n != len) return false;
+    for (int k = 0; k < n; k++) if (upper16(rd16(s + k)) != upper16(text[k])) return false;
     return true;
 }
-static u8 *res_step(u8 *root, u8 *dir, u64 want, bool w, bool any) {
-    int n = rd16(dir + 12) + rd16(dir + 14);
-    for (int k = 0; k < n; k++) { u8 *e = dir + 16 + 8 * k; if (any || res_same(root, rd32(e), want, w)) return root + (rd32(e + 4) & 0x7fffffff); }
-    return NULL;
+// Đi xuống một tầng. want: số, hoặc con trỏ chữ. false nếu không có; *out là độ lệch của tầng dưới
+static bool res_step(Module *m, u64 dir, u64 want, bool w, u64 *out) {
+    int n = res_count(m, dir); u16 *text = NULL, *own = NULL; size_t len = 0; bool ok = false;
+    if (want >> 16) {
+        if (w) { text = (u16 *)want; len = wlen(text); }
+        else { len = a2w((char *)want, -1, NULL, 0); own = text = malloc((len + 1) * 2); if (!own) return false; a2w((char *)want, -1, own, len + 1); }
+    }
+    for (int k = 0; k < n && !ok; k++) { u8 *e = res_at(m, dir + 16 + 8 * (u64)k, 8); if (res_same(m, rd32(e), want, text, len)) { *out = rd32(e + 4) & 0x7fffffff; ok = true; } }
+    free(own);
+    return ok;
 }
 static u64 find_resource(Cpu *c, u64 type, u64 name, u32 lang, bool w) {
-    Module *m = arg(c, 0) ? module_at(arg(c, 0) & ~3ull) : main_module; u32 size;
-    u8 *root = m ? res_root(m, &size) : NULL;
-    if (!root) return fail(c, 1812);
-    u8 *t = res_step(root, root, type, w, false);
-    if (!t) return fail(c, 1813);
-    u8 *n = res_step(root, t, name, w, false);
-    if (!n) return fail(c, 1814);
-    u8 *l = lang ? res_step(root, n, lang, w, false) : NULL;
-    if (!l) l = res_step(root, n, 0, w, true);
-    return l ? (u64)l : fail(c, 1815);
+    Module *m = module_handle(arg(c, 0)); u64 d;
+    if (!m) return fail(c, 126);
+    if (res_count(m, 0) < 0) return fail(c, 1812);
+    if (!res_step(m, 0, type, w, &d)) return fail(c, 1813);
+    if (!res_step(m, d, name, w, &d)) return fail(c, 1814);
+    u32 neutral = lang == 0 || lang == 0x400 || lang == 0x800; u64 l;
+    u32 order[] = { lang, lang & 0x3ff, 0, 0x409, 9 };
+    for (int k = 0; k < (neutral ? 5 : 3); k++) if (res_step(m, d, order[k], w, &l)) goto found;
+    if (!neutral || res_count(m, d) < 1) return fail(c, 1815);
+    l = rd32(res_at(m, d + 16, 8) + 4) & 0x7fffffff; // không có ngôn ngữ nào hợp: lấy cái đầu tiên
+found:;
+    u8 *leaf = res_at(m, l, 16);
+    return leaf && at_rva(m, rd32(leaf), rd32(leaf + 4)) ? (u64)leaf : fail(c, 1812);
 }
 F(FindResourceA) { return find_resource(c, arg(c, 2), arg(c, 1), 0, false); }
 F(FindResourceW) { return find_resource(c, arg(c, 2), arg(c, 1), 0, true); }
 F(FindResourceExA) { return find_resource(c, arg(c, 1), arg(c, 2), U32(3) & 0xffff, false); }
 F(FindResourceExW) { return find_resource(c, arg(c, 1), arg(c, 2), U32(3) & 0xffff, true); }
-F(LoadResource) { Module *m = arg(c, 0) ? module_at(arg(c, 0) & ~3ull) : main_module; return m && arg(c, 1) ? m->base + rd32(P(u8, 1)) : 0; }
+static u8 *res_leaf(Cpu *c, Module **m) { *m = module_handle(arg(c, 0)); u64 h = arg(c, 1); return *m && h && in_image(*m, h, 16) ? (u8 *)h : NULL; }
+F(LoadResource) { Module *m; u8 *l = res_leaf(c, &m), *p = l ? at_rva(m, rd32(l), rd32(l + 4)) : NULL; return p ? (u64)p : fail(c, 1812); }
 F(LockResource) { return arg(c, 0); }
-F(SizeofResource) { return arg(c, 1) ? rd32(P(u8, 1) + 4) : 0; }
-F(FreeResource) { (void)c; return 0; }
-static u64 res_id(u8 *root, u32 id, bool w) { // người nhận chỉ dùng trong lúc callback: để rò vài byte cho chữ có tên
-    if (!(id >> 31)) return id;
-    u8 *s = root + (id & 0x7fffffff); int n = rd16(s);
-    if (w) { u16 *t = calloc((size_t)n + 1, 2); if (t) memcpy(t, s + 2, (size_t)n * 2); return (u64)t; }
-    char *t = calloc((size_t)n + 1, 4); if (t) w2a((u16 *)(s + 2), n, t, (size_t)n * 4 + 1); return (u64)t;
-}
+F(SizeofResource) { Module *m; u8 *l = res_leaf(c, &m); return l ? rd32(l + 4) : fail(c, 1812); }
+F(FreeResource) { return 0; }
 static u64 enum_res(Cpu *c, int level, bool w) { // 0 loại, 1 tên, 2 ngôn ngữ
-    Module *m = arg(c, 0) ? module_at(arg(c, 0) & ~3ull) : main_module; u32 size;
-    u8 *root = m ? res_root(m, &size) : NULL, *d = root;
+    Module *m = module_handle(arg(c, 0)); u64 d = 0, r = 1;
     u64 mod = arg(c, 0), a1 = arg(c, 1), a2 = arg(c, 2), fn = arg(c, level + 1), param = arg(c, level + 2);
-    if (!root) return fail(c, 1812);
-    if (level > 0) d = res_step(root, d, a1, w, false);
-    if (d && level > 1) d = res_step(root, d, a2, w, false);
-    if (!d) return fail(c, level > 1 ? 1814 : 1813);
-    for (int k = 0, n = rd16(d + 12) + rd16(d + 14); k < n; k++) {
-        u64 id = res_id(root, rd32(d + 16 + 8 * k), w), a[5] = { mod, id, param };
-        if (level == 1) { a[1] = a1; a[2] = id; a[3] = param; }
-        if (level == 2) { a[1] = a1; a[2] = a2; a[3] = id; a[4] = param; }
-        if (!(u32)guest_call(c, fn, 3 + level, a)) return 0;
+    if (!m || res_count(m, 0) < 0) return fail(c, 1812);
+    if (level > 0 && !res_step(m, d, a1, w, &d)) return fail(c, 1813);
+    if (level > 1 && !res_step(m, d, a2, w, &d)) return fail(c, 1814);
+    for (int k = 0, n = res_count(m, d); k < n && r; k++) {
+        u32 id = rd32(res_at(m, d + 16 + 8 * (u64)k, 8)); u64 shown = (u16)id; char *own = NULL; int len;
+        if (id >> 31) { // tên không có số 0 ở cuối: chép ra
+            u16 *s = res_name(m, id, &len);
+            if (!s || !(own = calloc((size_t)len + 1, 4))) continue;
+            if (w) memcpy(own, s, (size_t)len * 2); else w2a(s, len, own, (size_t)len * 4 + 1);
+            shown = (u64)own;
+        }
+        u64 a[5] = { mod, shown, param };
+        if (level == 1) { a[1] = a1; a[2] = shown; a[3] = param; }
+        if (level == 2) { a[1] = a1; a[2] = a2; a[3] = shown; a[4] = param; }
+        r = (u32)guest_call(c, fn, 3 + level, a) != 0;
+        free(own);
     }
-    return 1;
+    return r;
 }
 F(EnumResourceTypesA) { return enum_res(c, 0, false); }
 F(EnumResourceTypesW) { return enum_res(c, 0, true); }
@@ -673,22 +1245,41 @@ F(EnumResourceNamesA) { return enum_res(c, 1, false); }
 F(EnumResourceNamesW) { return enum_res(c, 1, true); }
 F(EnumResourceLanguagesA) { return enum_res(c, 2, false); }
 F(EnumResourceLanguagesW) { return enum_res(c, 2, true); }
+F(LdrFindResource_U) { // {loại, tên, ngôn ngữ}
+    u64 *id = P(u64, 1); Module *m = module_handle(arg(c, 0));
+    if (!m || U32(2) != 3) return 0xc000000d;
+    u64 v = find_resource(c, id[0], id[1], (u32)id[2], true);
+    if (!v) return get_err(c) == 1813 ? 0xc000008a : get_err(c) == 1814 ? 0xc000008b : 0xc0000204;
+    *P(u64, 3) = v; return 0;
+}
+F(LdrAccessResource) { Module *m; u8 *l = res_leaf(c, &m); if (!l) return 0xc0000089; if (P(u64, 2)) *P(u64, 2) = m->base + rd32(l); if (P(u32, 3)) *P(u32, 3) = rd32(l + 4); return 0; }
+F(RtlImageNtHeader) { u64 b = arg(c, 0); Module *m = module_at(b); if (!b || rd16((void *)b) != 0x5a4d) return 0; u32 at = rd32((void *)(b + 0x3c)); return !m || at_rva(m, at, 0x108) ? b + at : 0; }
+F(RtlImageDirectoryEntryToData) { // (gốc, đã ánh xạ, số thư mục, cỡ)
+    Module *m = module_at(arg(c, 0) & ~3ull); u32 n = 0; void *p = m ? pe_dir(m, U32(2) & 0xffff, &n) : NULL;
+    if (P(u32, 3)) *P(u32, 3) = n;
+    return (u64)p;
+}
+F(RtlImageRvaToVa) { Module *m = module_at(arg(c, 1)); return m && U32(2) < m->size ? m->base + U32(2) : 0; }
 
 #define K(n) { "kernel32", #n, f_##n, NULL },
 #define N(n) { "ntdll", #n, f_##n, NULL },
 const Api api_loader[] = {
     K(GetModuleHandleA) K(GetModuleHandleW) K(GetModuleHandleExA) K(GetModuleHandleExW) K(GetModuleFileNameA) K(GetModuleFileNameW)
-    K(LoadLibraryA) K(LoadLibraryW) K(LoadLibraryExA) K(LoadLibraryExW) K(FreeLibrary) K(DisableThreadLibraryCalls) K(GetProcAddress) K(ResolveDelayLoadedAPI)
+    K(LoadLibraryA) K(LoadLibraryW) K(LoadLibraryExA) K(LoadLibraryExW) K(LoadPackagedLibrary) K(FreeLibrary) K(DisableThreadLibraryCalls) K(GetProcAddress) K(GetProcAddressForCaller)
+    K(SetDllDirectoryA) K(SetDllDirectoryW) K(GetDllDirectoryA) K(GetDllDirectoryW) K(SetDefaultDllDirectories) K(AddDllDirectory) K(RemoveDllDirectory) K(IsApiSetImplemented)
+    K(ResolveDelayLoadedAPI) K(QueryOptionalDelayLoadedAPI)
     K(FindResourceA) K(FindResourceW) K(FindResourceExA) K(FindResourceExW) K(LoadResource) K(LockResource) K(SizeofResource) K(FreeResource)
     K(EnumResourceTypesA) K(EnumResourceTypesW) K(EnumResourceNamesA) K(EnumResourceNamesW) K(EnumResourceLanguagesA) K(EnumResourceLanguagesW)
-    N(LdrGetDllHandle) N(LdrLoadDll) N(LdrGetProcedureAddress)
+    N(LdrGetDllHandle) N(LdrGetDllHandleEx) N(LdrLoadDll) N(LdrUnloadDll) N(LdrAddRefDll) N(LdrDisableThreadCalloutsForDll) N(LdrGetProcedureAddress) N(LdrGetProcedureAddressEx) N(LdrGetProcedureAddressForCaller)
+    N(LdrLockLoaderLock) N(LdrUnlockLoaderLock) N(LdrRegisterDllNotification) N(LdrUnregisterDllNotification) N(LdrResolveDelayLoadedAPI) N(LdrFindResource_U) N(LdrAccessResource)
+    N(RtlImageNtHeader) N(RtlImageDirectoryEntryToData) N(RtlImageRvaToVa)
     { NULL, NULL, NULL, NULL }
 };
 
 // ======== mở EXE ========
 
 static const char *load_error(u32 e) {
-    return e == 216 ? "đây không phải EXE x64 (có thể là bản 32 bit)" : e == 193 ? "tệp không phải EXE Windows hợp lệ" : e == 487 ? "vùng địa chỉ EXE cần đã bị chiếm" : e == 8 ? "không đủ bộ nhớ" : "không mở được tệp";
+    return e == 216 ? "đây không phải EXE x64 (có thể là bản 32 bit)" : e == 193 ? "tệp không phải EXE Windows hợp lệ" : e == 487 ? "vùng địa chỉ EXE cần đã bị chiếm" : e == 8 ? "không đủ bộ nhớ" : e == 126 ? "thiếu thư viện" : "không mở được tệp";
 }
 // Nạp EXE và mọi DLL nó cần. check_only: chỉ in những hàm engine còn thiếu.
 void pe_start(const char *host_exe, bool check_only) {
@@ -701,21 +1292,22 @@ void pe_start(const char *host_exe, bool check_only) {
     u32 e;
     Image *im = map_image(host_exe, &e);
     if (!im) die("%s: %s", host_exe, load_error(e));
-    im->i.exe = true;
-    main_module = &im->i.m;
+    im->exe = true;
+    main_module = &im->m;
     link_module(main_module);
     ldr_add(im); // EXE luôn đứng đầu danh sách của PEB
-    load("ntdll.dll", &e, 0); load("kernel32.dll", &e, 0);
-    if (!bind_imports(im, &e, 0)) die("không chạy được %s", main_module->name);
-    tls_register(im);
+    load("ntdll.dll", NULL, &e, 0);
+    Module *k32 = load("kernel32.dll", NULL, &e, 0);
+    load("kernelbase.dll", NULL, &e, 0);
+    init_del(IMG(k32)); init_add(IMG(k32)); // Windows khởi tạo kernelbase trước kernel32, có mã đi theo danh sách này
+    if ((e = bind_imports(im, NULL, 0)) || (e = tls_register(im))) die("không chạy được %s: %s", main_module->name, load_error(e));
     if (check_only) {
         printf("%s: %u hàm hoặc thư viện còn thiếu\n", main_module->name, missing_functions);
         exit(missing_functions != 0);
     }
-    protect_sections(main_module);
-    *init_last = im; init_last = &im->i.next_init;
-    u8 *o = opt_header(main_module);
-    self = thread_new(rd64(o + 72) < 1 << 20 ? 1 << 20 : rd64(o + 72));
+    protect_sections(im);
+    u64 stack = im->stack < 1 << 20 ? 1 << 20 : im->stack > 256 << 20 ? 256 << 20 : im->stack;
+    self = thread_new(stack);
     if (!self) die("không cấp được luồng chính");
-    peb_finish();
+    peb_finish(&start_info);
 }

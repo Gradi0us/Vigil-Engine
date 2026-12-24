@@ -1,8 +1,16 @@
 // Phần lõi của Windows API: handle, bộ nhớ, tệp, đường dẫn, console, giờ, biến môi trường, NLS, registry, và các DLL nhỏ đi kèm.
 #define _GNU_SOURCE
-#include "nt_obj.h"
+#include "nt_ext.h"
 #include <dirent.h>
 #include <errno.h>
+#include <strings.h>
+#include <pthread.h>
+#include <arpa/inet.h>
+#include <poll.h>
+#include <sys/eventfd.h>
+#include <sys/inotify.h>
+#include <math.h>
+#include <sys/file.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <malloc.h>
@@ -16,6 +24,7 @@
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <sys/sysinfo.h>
+#include <sys/uio.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -69,6 +78,7 @@ void log_api(const char *fmt, ...) {
 // ======== chữ ========
 
 static i16 up_delta[65536], lo_delta[65536]; // chênh lệch tới chữ hoa, chữ thường
+u16 upper16(u16 u) { return (u16)(u + up_delta[u]); }
 static inline u16 up16(u16 u) { return (u16)(u + up_delta[u]); }
 static inline u16 lo16(u16 u) { return (u16)(u + lo_delta[u]); }
 
@@ -289,7 +299,7 @@ static void named_destroy(Obj *o) {
 static Obj *named_find(const char *name) {
     name = bare_name(name);
     for (Named *n = named; n; n = n->next)
-        if (!cmpi(n->name, name)) {
+        if (!strcmp(n->name, name)) { // tên đối tượng của nhân có phân biệt hoa thường
             int r = atomic_load(&n->o->refcount);
             while (r > 0) if (atomic_compare_exchange_weak(&n->o->refcount, &r, r + 1)) return n->o;
         }
@@ -310,13 +320,34 @@ bool named_set(const char *name, Obj *o) {
     return !old;
 }
 
+void handle_flag(u64 h, u32 set) { LOCK(slot_mu); Slot *s = slot_at(h); if (s) s->flags |= set; UNLOCK(slot_mu); }
+int handle_inheritable(u64 *out, int max) { int n = 0; LOCK(slot_mu); for (u32 i = 0; i < slot_cap && n < max; i++) if (slots[i].o && slots[i].flags & 1) out[n++] = (u64)(i + 1) * 4; UNLOCK(slot_mu); return n; }
+bool handle_put(u64 h, Obj *o, u32 flags) { // đặt vào đúng số đã biết: handle thừa kế từ tiến trình mẹ
+    u32 want = (u32)(h >> 2); bool ok = false;
+    if (!want || h >> 32 || want > 1u << 22) return false;
+    LOCK(slot_mu);
+    if (want > slot_cap) {
+        u32 n = slot_cap ? slot_cap : 256; while (n < want) n *= 2;
+        Slot *s = realloc(slots, n * sizeof *s);
+        if (!s) { UNLOCK(slot_mu); return false; }
+        for (u32 i = slot_cap; i < n; i++) s[i] = (Slot){ NULL, 0, i + 1 < n ? i + 2 : slot_free };
+        slot_free = slot_cap + 1; slots = s; slot_cap = n;
+    }
+    for (u32 *p = &slot_free; *p; p = &slots[*p - 1].next) if (*p == want) { *p = slots[want - 1].next; slots[want - 1] = (Slot){ o, flags, 0 }; ok = true; break; }
+    UNLOCK(slot_mu);
+    return ok;
+}
+bool named_is(Obj *o, void (*destroy)(Obj *)) { bool r = false; LOCK(named_mu); for (Named *n = named; n; n = n->next) r |= n->o == o && n->destroy == destroy; UNLOCK(named_mu); return r; } // đối tượng có tên thì destroy đã bị thay
+
 F(CloseHandle) { return handle_close(arg(c, 0)); }
 F(DuplicateHandle) {
     u64 *out = P(u64, 3); u32 opt = U32(6);
     Obj *o = handle_get(arg(c, 1), OBJ_ANY);
     if (!o) return 0;
+    if (arg(c, 2) != ~0ull && arg(c, 0) != arg(c, 2)) { Obj *t = handle_get(arg(c, 2), OBJ_PROCESS); obj_put(t); if (!t) { obj_put(o); return fail(c, E_ACCESS); } } // sang tiến trình khác: chưa có
     u64 h = handle_new(o);
     if (!h) { obj_put(o); return fail(c, E_MEMORY); }
+    if (U32(5)) handle_flag(h, 1);
     if (opt & 1) handle_close(arg(c, 1));
     if (out) *out = h; else handle_close(h);
     return 1;
@@ -437,25 +468,11 @@ void vg_unalloc(void *p, u64 size) {
     munmap(p, round_up(size, host_page()));
 }
 
-// Quyền của một địa chỉ trong module, đọc từ bảng section
-static u32 module_prot(Module *m, u64 at, u64 *left) {
-    const u8 *b = (const u8 *)m->base; u64 rva = (at - m->base) & ~(PG - 1);
-    const u8 *nt = b + *(const u32 *)(b + 0x3C), *s = nt + 24 + *(const u16 *)(nt + 20); int n = *(const u16 *)(nt + 6);
-    if (left) *left = PG;
-    for (int i = 0; i < n; i++, s += 40) {
-        u32 size = *(const u32 *)(s + 8), va = *(const u32 *)(s + 12), raw = *(const u32 *)(s + 16), f = *(const u32 *)(s + 36);
-        u64 end = round_up((u64)va + (size > raw ? size : raw), PG);
-        if (rva < va || rva >= end) continue;
-        if (left) *left = end - rva;
-        return f >> 29 & 1 ? (f >> 31 ? 0x40 : 0x20) : f >> 31 ? PAGE_READWRITE : PAGE_READONLY;
-    }
-    return PAGE_READONLY;
-}
 static u32 page_prot(Region *r, u64 at) {
     u32 p = r->pg[(at - r->base) / PG];
     if (!(p & PG_HOST)) return p;
     Module *m = module_at(at);
-    return m && !m->builtin ? module_prot(m, at, NULL) : PAGE_READWRITE;
+    return m ? module_prot(m, at, NULL) : PAGE_READWRITE;
 }
 
 // SIGSEGV ở trang canh: gỡ PAGE_GUARD rồi báo true để SEH ném STATUS_GUARD_PAGE_VIOLATION
@@ -534,11 +551,12 @@ u32 vm_protect(u64 at, u64 size, u32 prot, u32 *old) {
         }
     } else {
         Module *m = module_at(a); // module nạp bằng mmap riêng: không có trong bảng
-        if (!m || m->builtin) err = E_BADADDR;
+        if (!m || e > m->base + round_up(m->size, PG)) err = E_BADADDR;
         else {
-            *old = module_prot(m, a, NULL); exec = true;
+            *old = module_prot(m, a, NULL); exec = (*old & PAGE_EXEC) != 0;
             u64 hp = host_page(), ha = a & ~(hp - 1), he = round_up(e, hp);
             if (mprotect((void *)ha, he - ha, prot_host(prot) | (hp > PG ? PROT_READ | PROT_WRITE : 0))) err = errno_to_win(errno);
+            else module_set_prot(m, a, e - a, prot);
         }
     }
     UNLOCK(vm_mu);
@@ -563,7 +581,7 @@ static bool vm_query(u64 at, Mbi *m) {
         m->state = p ? MEM_COMMIT : MEM_RESERVE; m->prot = p; m->type = mod ? MEM_IMAGE : r->type;
     } else if (mod) {
         m->alloc_base = mod->base; m->alloc_prot = 0x80; m->state = MEM_COMMIT; m->type = MEM_IMAGE; m->size = PG;
-        m->prot = mod->builtin ? 0x20 : module_prot(mod, a, &m->size);
+        m->prot = module_prot(mod, a, &m->size);
     } else if (self && a >= self->stack_low && a < self->stack_high) {
         m->alloc_base = self->stack_low; m->alloc_prot = m->prot = PAGE_READWRITE; m->size = self->stack_high - a; m->state = MEM_COMMIT; m->type = MEM_PRIVATE;
     } else {
@@ -604,8 +622,15 @@ F(FlushInstructionCache) { if (arg(c, 1)) code_changed(arg(c, 1), arg(c, 2)); re
 F(GetLargePageMinimum) { return 0x200000; }
 F(GetWriteWatch) { set_err(c, E_PARAM); return BAD32; }
 F(ResetWriteWatch) { set_err(c, E_PARAM); return BAD32; }
+static u64 other_memory(Cpu *c, u32 pid, bool wr) { // bộ nhớ của tiến trình Windows khác, địa chỉ hai bên như nhau
+    struct iovec a = { P(void, 2), arg(c, 3) }, b = { P(void, 1), arg(c, 3) };
+    ssize_t n = syscall(wr ? SYS_process_vm_writev : SYS_process_vm_readv, (pid_t)pid, &a, 1ul, &b, 1ul, 0ul);
+    if (P(u64, 4)) *P(u64, 4) = n > 0 ? (u64)n : 0;
+    return n == (ssize_t)arg(c, 3) ? 1 : fail(c, n >= 0 || errno == EFAULT ? 299 : E_ACCESS);
+}
 F(ReadProcessMemory) {
-    if (arg(c, 0) != ~0ull) { Obj *p = handle_get(arg(c, 0), OBJ_PROCESS); if (!p) return 0; bool me = p == &process_obj; obj_put(p); if (!me) return fail(c, E_ACCESS); }
+    WinProc other; if (arg(c, 0) != ~0ull && proc_info(arg(c, 0), &other)) return other_memory(c, other.pid, false);
+    if (arg(c, 0) != ~0ull) { Obj *p = handle_get(arg(c, 0), OBJ_PROCESS); if (!p) return 0; obj_put(p); }
     Mbi m; u64 at = arg(c, 1), end = at + arg(c, 3);
     for (u64 a = at; a < end; a = m.base + m.size) if (!vm_query(a, &m) || m.state != MEM_COMMIT || !prot_host(m.prot)) return fail(c, 299);
     memcpy(P(void, 2), (void *)at, arg(c, 3));
@@ -613,7 +638,8 @@ F(ReadProcessMemory) {
     return 1;
 }
 F(WriteProcessMemory) {
-    if (arg(c, 0) != ~0ull) { Obj *p = handle_get(arg(c, 0), OBJ_PROCESS); if (!p) return 0; bool me = p == &process_obj; obj_put(p); if (!me) return fail(c, E_ACCESS); }
+    WinProc other; if (arg(c, 0) != ~0ull && proc_info(arg(c, 0), &other)) return other_memory(c, other.pid, true);
+    if (arg(c, 0) != ~0ull) { Obj *p = handle_get(arg(c, 0), OBJ_PROCESS); if (!p) return 0; obj_put(p); }
     Mbi m; u64 at = arg(c, 1), n = arg(c, 3), end = at + n; bool exec = false;
     for (u64 a = at; a < end; a = m.base + m.size) { if (!vm_query(a, &m) || m.state != MEM_COMMIT) return fail(c, E_NOACCESS); exec |= (m.prot & PAGE_EXEC) != 0; }
     u32 old = 0, dummy; bool ro = n && (!vm_query(at, &m) || !(prot_host(m.prot) & PROT_WRITE));
@@ -680,6 +706,10 @@ static void *heap_realloc(Heap *h, void *p, u64 n, bool zero, bool in_place) {
     if (zero && n > old) memset((u8 *)(b + 1) + old, 0, n - old);
     return b + 1;
 }
+void *proc_alloc(u64 n, bool zero) { return heap_alloc(&proc_heap, n, zero); }
+bool proc_free(void *p) { return heap_free(&proc_heap, p); }
+void *proc_realloc(void *p, u64 n) { return heap_realloc(&proc_heap, p, n, false, false); }
+u64 proc_size(const void *p) { Blk *b = blk_of(p); return b ? b->size : ~0ull; }
 static Heap *heap_at(Cpu *c, int i) { Heap *h = P(Heap, i); return h && h->magic == HEAP_MAGIC ? h : &proc_heap; }
 
 F(GetProcessHeap) { return (u64)&proc_heap; }
@@ -755,6 +785,7 @@ static void mkdirs(const char *host) {
     for (char *p = b + 1; *p; p++) if (*p == '/') { *p = 0; mkdir(b, 0777); *p = '/'; }
     mkdir(b, 0777);
 }
+static void stubs_make(void); // nt_core_shell.h
 static void root_setup(void) {
     static const char *const dirs[] = { "Windows/System32/drivers/etc", "Windows/SysWOW64", "Windows/Temp", "Windows/Fonts", "Program Files/Common Files", "Program Files (x86)/Common Files", "ProgramData",
         "Users/Public/Documents", "Users/vigil/AppData/Local/Temp", "Users/vigil/AppData/LocalLow", "Users/vigil/AppData/Roaming", "Users/vigil/Documents", "Users/vigil/Desktop",
@@ -766,6 +797,7 @@ static void root_setup(void) {
     if (vg_root[0] != '/') { char b[1024], cwd[512]; if (getcwd(cwd, sizeof cwd) && snprintf(b, sizeof b, "%s/%.500s", cwd, vg_root) > 0) strcpy(vg_root, b); }
     for (size_t n = strlen(vg_root); n > 1 && vg_root[n - 1] == '/';) vg_root[--n] = 0;
     for (size_t i = 0; i < sizeof dirs / sizeof *dirs; i++) { char b[PMAX]; snprintf(b, sizeof b, "%s/%s", vg_root, dirs[i]); mkdirs(b); }
+    stubs_make();
 }
 static const char *root_dir(void) { static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, root_setup); return vg_root; }
 
@@ -783,7 +815,7 @@ void path_win(const char *host, char *out, size_t cap) {
     while (n > 3 && out[n - 1] == '\\') out[--n] = 0;
 }
 
-static void cwd_get(char *out, size_t cap) {
+void cwd_get(char *out, size_t cap) {
     LOCK(cwd_mu);
     if (!cur_dir[0]) { char h[PMAX]; path_win(getcwd(h, sizeof h) ? h : "/", cur_dir, sizeof cur_dir); }
     snprintf(out, cap, "%s", cur_dir);
@@ -801,7 +833,7 @@ static int path_device(const char *p) {
 }
 
 // Đường dẫn bất kỳ -> dạng đầy đủ "X:\a\b", đã gộp "." và "..", bỏ dấu chấm và dấu cách ở cuối tên
-static bool path_full(const char *p, char *out, size_t cap) {
+bool path_full(const char *p, char *out, size_t cap) {
     char cwd[PMAX]; bool raw = false; size_t n;
     if (!strncmp(p, "\\\\?\\", 4) || !strncmp(p, "\\??\\", 4)) { p += 4; raw = true; }
     else if (!strncmp(p, "\\\\.\\", 4) || !strncmp(p, "//?/", 4)) p += 4;
@@ -917,17 +949,17 @@ static u64 real_name(Cpu *c, bool w) { // GetLongPathName và GetShortPathName: 
 }
 AW(GetLongPathName) { return real_name(c, w); }
 AW(GetShortPathName) { return real_name(c, w); }
-AW(GetCurrentDirectory) { char d[PMAX]; cwd_get(d, sizeof d); return str_out(P(void, 1), U32(0), d, w); }
-AW(SetCurrentDirectory) {
-    STR(p, 0); char h[PMAX], f[PMAX]; struct stat st;
-    if (!host_of(c, p, h)) return 0;
-    if (stat(h, &st)) return fail(c, path_err(h));
-    if (!S_ISDIR(st.st_mode)) return fail(c, E_NOTADIR);
-    if (!path_full(p, f, sizeof f)) return fail(c, E_NOPATH);
-    if (chdir(h)) { set_errno_err(c); return 0; }
+u32 cwd_set(const char *p) {
+    char h[PMAX], f[PMAX]; struct stat st;
+    if (!p || !*p || !path_host(p, h, sizeof h) || !path_full(p, f, sizeof f)) return E_NOPATH;
+    if (stat(h, &st)) return path_err(h);
+    if (!S_ISDIR(st.st_mode)) return E_NOTADIR;
+    if (chdir(h)) return errno_to_win(errno);
     LOCK(cwd_mu); snprintf(cur_dir, sizeof cur_dir, "%s", f); UNLOCK(cwd_mu);
-    return 1;
+    return 0;
 }
+AW(GetCurrentDirectory) { char d[PMAX]; cwd_get(d, sizeof d); return str_out(P(void, 1), U32(0), d, w); }
+AW(SetCurrentDirectory) { STR(p, 0); u32 e = cwd_set(p); return e ? fail(c, e) : 1; }
 
 // ======== giờ ========
 
@@ -935,23 +967,18 @@ AW(SetCurrentDirectory) {
 static u64 ts_ft(struct timespec t) { return ((u64)t.tv_sec + EPOCH_1601) * 10000000 + (u64)t.tv_nsec / 100; }
 static struct timespec ft_ts(u64 v) { return (struct timespec){ .tv_sec = (time_t)(v / 10000000) - (time_t)EPOCH_1601, .tv_nsec = (long)(v % 10000000) * 100 }; }
 static u64 now_ft(void) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); return ts_ft(t); }
-static u64 mono_100ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (u64)t.tv_sec * 10000000 + (u64)t.tv_nsec / 100; }
+static i64 mono_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (i64)t.tv_sec * 1000000000 + t.tv_nsec; }
+static u64 since_boot(int clock) { struct timespec t; clock_gettime(clock, &t); return (u64)t.tv_sec * 10000000 + (u64)t.tv_nsec / 100; }
+#define mono_100ns() since_boot(CLOCK_MONOTONIC)
+#define tick_100ns() since_boot(CLOCK_BOOTTIME) // cùng đồng hồ với trang KUSER_SHARED_DATA: tính cả lúc máy ngủ
 
 // ======== tệp ========
 
 enum { FT_DISK = 1, FT_CHAR = 2, FT_PIPE = 3 };
 enum { A_READ = 1, A_WRITE = 2, A_APPEND = 4, A_EXEC = 0x20, A_DELETE = 0x10000 };
-typedef struct Range { struct Range *next; u64 off, len; bool excl; } Range;
-typedef struct Port Port;
-typedef struct { u64 internal, bytes; u32 off, off_hi; u64 event; } Ov; // OVERLAPPED
-typedef struct File {
-    Obj o;
-    struct File *next, *prev;       // danh sách tệp đang mở, để xét quyền chia sẻ
-    int fd; u32 access, share, flags; u8 type, notify; bool own, dir, del;
-    dev_t dev; ino_t ino; char *host;
-    Range *locks; char **names; int name_n, name_i; // names: đang liệt kê thư mục qua handle
-    Port *port; u64 key;
-} File;
+// nt_net.c có thể chưa được ghép vào: khi đó handle socket không tồn tại
+extern __typeof__(socket_file_io) socket_file_io __attribute__((weak));
+extern __typeof__(socket_bind_port) socket_bind_port __attribute__((weak));
 static File files = { .next = &files, .prev = &files };
 MUTEX(file_mu);
 
@@ -959,10 +986,13 @@ typedef struct Packet { struct Packet *next; u64 key, ov, status; u32 bytes; } P
 struct Port { Obj o; pthread_mutex_t mu; pthread_cond_t cv; Packet *head, **tail; };
 
 static void names_free(char **v, int n) { for (int i = 0; i < n; i++) free(v[i]); free(v); }
+static void watch_file_gone(File *f); static int watch_cancel(File *f, u64 ov); static bool ex_finish(u64 ov, u32 err, u32 n); // nt_core_ext.h
 static void file_destroy(Obj *o) {
     File *f = (File *)o;
     LOCK(file_mu); f->next->prev = f->prev; f->prev->next = f->next; UNLOCK(file_mu);
     if (f->del && f->host) { if (f->dir) rmdir(f->host); else unlink(f->host); }
+    if (f->pipe) pipe_destroy(f->pipe);
+    if (f->dir) watch_file_gone(f);
     if (f->own && f->fd >= 0) close(f->fd);
     for (Range *r = f->locks, *n; r; r = n) { n = r->next; free(r); }
     names_free(f->names, f->name_n);
@@ -987,6 +1017,13 @@ u64 handle_from_fd(int fd, u32 access, bool own) {
     if (!h) obj_put(&f->o);
     return h;
 }
+Obj *file_obj(int fd, u32 access, u32 flags, Pipe *pipe, const char *host) {
+    if (access & 0x80000000u) access |= A_READ;
+    if (access & 0x50000000u) access |= A_WRITE;
+    LOCK(file_mu); File *f = file_new(fd, access, true, host); f->flags = flags; f->pipe = pipe; if (pipe) f->type = FT_PIPE; UNLOCK(file_mu);
+    return &f->o;
+}
+u64 file_wrap(int fd, u32 access, u32 flags, Pipe *pipe) { Obj *o = file_obj(fd, access, flags, pipe, NULL); u64 h = handle_new(o); if (!h) obj_put(o); return h; }
 static File *file_get(Cpu *c, u64 h, u32 need) {
     File *f = (File *)handle_get(h, OBJ_FILE);
     if (f && need && !(f->access & need)) { obj_put(&f->o); set_err(c, E_ACCESS); return NULL; }
@@ -1007,8 +1044,9 @@ static bool share_ok(const struct stat *st, u32 access, u32 share) { // đang gi
 }
 
 static u64 file_open(Cpu *c, const char *name, u32 access, u32 share, u32 disp, u32 flags) {
-    char h[PMAX]; struct stat st;
+    char h[PMAX]; struct stat st; const char *pipe;
     if (!name || !*name) return failv(c, E_NOPATH, BAD_HANDLE);
+    if ((pipe = pipe_name(name))) return pipe_open(c, pipe, access, flags);
     if (access & 0x12000000) access |= 0x1F01FF; // GENERIC_ALL, MAXIMUM_ALLOWED
     if (access & 0x80000000) access |= 0x120089;
     if (access & 0x40000000) access |= 0x120116;
@@ -1058,28 +1096,29 @@ static u64 file_open(Cpu *c, const char *name, u32 access, u32 share, u32 disp, 
     set_err(c, ex && (disp == 2 || disp == 4) ? E_EXISTS : 0);
     return r;
 }
-AW(CreateFile) { STR(p, 0); return file_open(c, p, U32(1), U32(2), U32(4), U32(5)); }
-F(CreateFile2) { bool w = true; STR(p, 0); u32 *e = P(u32, 4); return file_open(c, p, U32(1), U32(2), U32(3), e ? e[1] | e[2] : 0); }
+static u64 keep_inherit(u64 h, u64 sa) { if (h && h != BAD_HANDLE && sa && *(u32 *)(sa + 16)) handle_flag(h, 1); return h; } // SECURITY_ATTRIBUTES.bInheritHandle
+AW(CreateFile) { STR(p, 0); return keep_inherit(file_open(c, p, U32(1), U32(2), U32(4), U32(5)), arg(c, 3)); }
+F(CreateFile2) { bool w = true; STR(p, 0); u32 *e = P(u32, 4); return keep_inherit(file_open(c, p, U32(1), U32(2), U32(3), e ? e[1] | e[2] : 0), e ? *(u64 *)(e + 4) : 0); }
 
 // Báo xong cho OVERLAPPED: sự kiện của người gọi, rồi cổng hoàn tất
-static void event_set(Cpu *c, u64 h) {
-    static ApiFn fn; Cpu t;
-    if (!fn) for (const Api *a = api_thread; a->name; a++) if (!strcmp(a->name, "SetEvent")) fn = a->fn;
-    if (!fn) return;
-    memset(&t, 0, sizeof t);
-    t.gs = c->gs; t.r[RSP] = c->r[RSP]; t.thread = c->thread; t.r[RCX] = h;
-    u32 e = get_err(c); fn(&t); set_err(c, e);
-}
 static void port_post(Port *p, u64 key, u64 ov, u32 bytes, u64 status) {
     Packet *k = malloc(sizeof *k); *k = (Packet){ NULL, key, ov, status, bytes };
     LOCK(p->mu); *p->tail = k; p->tail = &k->next; pthread_cond_signal(&p->cv); UNLOCK(p->mu);
 }
-static void ov_done(Cpu *c, File *f, Ov *ov, u32 err, u64 n) {
+static u32 to_status(u32 e);
+static void ov_done(Cpu *c UNUSED, File *f, Ov *ov, u32 err, u64 n) {
     if (!ov) return;
     ov->bytes = n;
-    atomic_store_explicit((_Atomic u64 *)&ov->internal, err == 0 ? 0 : err == E_EOF ? 0xC0000011 : 0xC0000001, memory_order_release);
-    if (ov->event & ~1ull) event_set(c, ov->event & ~1ull);
+    atomic_store_explicit((_Atomic u64 *)&ov->internal, to_status(err), memory_order_release);
+    if (ov->event & ~1ull) signal_handle(ov->event & ~1ull);
     if (f->port && !(ov->event & 1) && !(f->notify & 1) && !err) port_post(f->port, f->key, (u64)ov, (u32)n, 0);
+}
+void io_done(File *f, u64 at, u32 err, u32 n) { // như ov_done nhưng gọi được từ luồng của engine, và báo cả việc hỏng vào cổng
+    Ov *ov = (Ov *)at; u32 st = to_status(err); u64 ev = ov->event;
+    ov->bytes = n; atomic_store_explicit((_Atomic u64 *)&ov->internal, st, memory_order_release);
+    if (ex_finish(at, err, n)) return;
+    if (ev & ~1ull) signal_handle(ev & ~1ull);
+    if (f->port && !(ev & 1)) port_post(f->port, f->key, at, n, st);
 }
 
 // Đọc ghi thẳng vào bộ nhớ của chương trình. Trang đang bị khóa ghi (bộ dịch canh mã tự sửa) làm kernel trả EFAULT: đi qua vùng đệm.
@@ -1097,8 +1136,13 @@ static ssize_t fd_io(int fd, void *p, size_t n, i64 off, bool write_) {
 }
 static u64 file_rw(Cpu *c, u64 h, void *buf, u32 n, u32 *got, Ov *ov, bool wr) {
     if (got) *got = 0;
+    Obj *any = handle_get(h, OBJ_ANY);
+    if (!any) return 0;
+    if (any->type == OBJ_SOCKET && socket_file_io) { u64 r = socket_file_io(c, any, buf, n, got, (u64)ov, wr); obj_put(any); return r; }
+    obj_put(any);
     File *f = file_get(c, h, wr ? A_WRITE | A_APPEND : A_READ | A_EXEC);
     if (!f) return 0;
+    if (f->pipe) { u64 r = pipe_rw(c, f, buf, n, got, ov, wr); obj_put(&f->o); return r; }
     i64 off = -1; u64 done = 0; u32 err = 0;
     if (ov && f->type == FT_DISK) { off = (i64)((u64)ov->off_hi << 32 | ov->off); if (off < 0) off = wr && off == -1 ? lseek(f->fd, 0, SEEK_END) : 0; }
     if (wr && f->fd == 1) fflush(stdout);
@@ -1119,17 +1163,34 @@ static u64 file_rw(Cpu *c, u64 h, void *buf, u32 n, u32 *got, Ov *ov, bool wr) {
 }
 F(ReadFile) { return file_rw(c, arg(c, 0), P(void, 1), U32(2), P(u32, 3), P(Ov, 4), false); }
 F(WriteFile) { return file_rw(c, arg(c, 0), P(void, 1), U32(2), P(u32, 3), P(Ov, 4), true); }
-static u64 ov_result(Cpu *c, u32 *bytes) {
-    Ov *ov = P(Ov, 1); u64 s = atomic_load_explicit((_Atomic u64 *)&ov->internal, memory_order_acquire);
+u32 wait_objs(int n, Obj **objs, bool all, i64 deadline, bool alertable); // nt_thread.c
+i64 deadline_ms(u32 ms);
+static u64 ov_result(Cpu *c, u32 *bytes, u32 ms, bool alertable) {
+    Ov *ov = P(Ov, 1); u32 s, r; i64 end = deadline_ms(ms);
+    while ((s = (u32)atomic_load_explicit((_Atomic u64 *)&ov->internal, memory_order_acquire)) == 0x103 && ms) {
+        i64 now = mono_ns(), step = now + 1000000;
+        if (end >= 0 && now >= end) return fail(c, E_TIMEOUT);
+        if (end >= 0 && end < step) step = end;
+        Obj *e = ov->event & ~1ull ? handle_get(ov->event & ~1ull, OBJ_EVENT) : NULL;
+        r = wait_objs(e != NULL, &e, false, e ? end : step, alertable); // không có event thì hỏi lại mỗi mili giây
+        if (e) { obj_put(e); if (r == 0 && (u32)atomic_load((_Atomic u64 *)&ov->internal) == 0x103) wait_objs(0, NULL, false, step, false); } // event bị bật trước khi việc xong
+        if (r == 0xC0) return fail(c, 0xC0);
+    }
     if (bytes) *bytes = (u32)ov->bytes;
-    return !s ? 1 : fail(c, s == 0x103 ? E_IOINCOMPLETE : s == 0xC0000011 ? E_EOF : s == 0xC0000120 ? 995 : 31);
+    return s == 0x103 ? fail(c, E_IOINCOMPLETE) : s >> 30 == 3 ? fail(c, nt_to_win(s)) : 1;
 }
-F(GetOverlappedResult) { return ov_result(c, P(u32, 2)); }
-F(GetOverlappedResultEx) { return ov_result(c, P(u32, 2)); }
-F(CancelIo) { return 1; }
-F(CancelIoEx) { return fail(c, E_NOTFOUND); }
+F(GetOverlappedResult) { return ov_result(c, P(u32, 2), U32(3) ? ~0u : 0, false); }
+F(GetOverlappedResultEx) { return ov_result(c, P(u32, 2), U32(3), U32(4)); }
+bool socket_cancel(Obj *socket, u64 overlapped, u32 tid); void socket_notify_modes(Obj *socket, u8 modes); // nt_net.c
+void thread_priority_class(u32 cls);                            // nt_thread.c
+F(CancelIo) { Obj *so = handle_get(arg(c, 0), OBJ_SOCKET); if (so) { socket_cancel(so, 0, self->id); obj_put(so); return 1; }
+    File *f = file_get(c, arg(c, 0), 0); if (!f) return 0; if (f->pipe) pipe_cancel(f, 0); else if (f->dir) watch_cancel(f, 0); obj_put(&f->o); return 1; }
+F(CancelIoEx) { Obj *so = handle_get(arg(c, 0), OBJ_SOCKET); if (so) { bool hit = socket_cancel(so, arg(c, 1), 0); obj_put(so); return hit ? 1 : fail(c, E_NOTFOUND); }
+    File *f = file_get(c, arg(c, 0), 0); if (!f) return 0; int n = f->pipe ? pipe_cancel(f, arg(c, 1)) : f->dir ? watch_cancel(f, arg(c, 1)) : 0; obj_put(&f->o); return n ? 1 : fail(c, E_NOTFOUND); }
 F(CancelSynchronousIo) { return fail(c, E_NOTFOUND); }
 
+static void port_destroy(Obj *o);
+void port_complete(Obj *port, u64 key, u64 overlapped, u32 bytes, u32 status) { if (port) port_post((Port *)port, key, overlapped, bytes, status); }
 static void port_destroy(Obj *o) { Port *p = (Port *)o; for (Packet *k = p->head, *n; k; k = n) { n = k->next; free(k); } pthread_mutex_destroy(&p->mu); pthread_cond_destroy(&p->cv); free(p); }
 F(CreateIoCompletionPort) {
     u64 fh = arg(c, 0), ph = arg(c, 1); Port *p;
@@ -1140,10 +1201,12 @@ F(CreateIoCompletionPort) {
         obj_ref(&p->o); ph = handle_new(&p->o);
     }
     if (fh != BAD_HANDLE) {
-        File *f = file_get(c, fh, 0);
-        if (!f) { obj_put(&p->o); return 0; }
-        if (!f->port) { f->port = (Port *)obj_ref(&p->o); f->key = arg(c, 2); }
-        obj_put(&f->o);
+        Obj *o = handle_get(fh, OBJ_ANY); bool ok = false;
+        if (o && o->type == OBJ_SOCKET) { if (!(ok = socket_bind_port && socket_bind_port(o, &p->o, arg(c, 2)))) set_err(c, E_PARAM); }
+        else if (o && o->type == OBJ_FILE) { File *f = (File *)o; if ((ok = !f->port)) { f->key = arg(c, 2); f->port = (Port *)obj_ref(&p->o); } else set_err(c, E_PARAM); }
+        else if (o) set_err(c, E_HANDLE);
+        obj_put(o);
+        if (!ok) { obj_put(&p->o); if (!arg(c, 1)) handle_close(ph); return 0; }
     }
     obj_put(&p->o);
     return ph;
@@ -1165,7 +1228,7 @@ F(GetQueuedCompletionStatus) {
     int n = port_take(p, &k, 1, U32(4)); obj_put(&p->o);
     if (!n) { *P(u64, 3) = 0; return fail(c, E_TIMEOUT); }
     *P(u32, 1) = k.bytes; *P(u64, 2) = k.key; *P(u64, 3) = k.ov;
-    return 1;
+    return k.status >> 30 != 3 ? 1 : fail(c, nt_to_win((u32)k.status));
 }
 F(GetQueuedCompletionStatusEx) {
     Port *p = port_get(c, arg(c, 0)); Packet k[64]; u64 *e = P(u64, 1); u32 max = U32(2);
@@ -1175,7 +1238,8 @@ F(GetQueuedCompletionStatusEx) {
     for (int i = 0; i < n; i++, e += 4) { e[0] = k[i].key; e[1] = k[i].ov; e[2] = k[i].status; e[3] = k[i].bytes; }
     return n ? 1 : fail(c, E_TIMEOUT);
 }
-F(SetFileCompletionNotificationModes) { File *f = file_get(c, arg(c, 0), 0); if (!f) return 0; f->notify = (u8)U32(1); obj_put(&f->o); return 1; }
+F(SetFileCompletionNotificationModes) { Obj *so = handle_get(arg(c, 0), OBJ_SOCKET); if (so) { socket_notify_modes(so, (u8)U32(1)); obj_put(so); return 1; }
+    File *f = file_get(c, arg(c, 0), 0); if (!f) return 0; f->notify = (u8)U32(1); obj_put(&f->o); return 1; }
 
 static i64 file_seek(Cpu *c, u64 h, i64 d, u32 how) { // -1 khi hỏng
     File *f = file_get(c, h, 0); i64 r = -1;
@@ -1204,7 +1268,7 @@ F(GetFileSizeEx) { struct stat st; if (!file_stat(c, arg(c, 0), &st, NULL)) retu
 F(GetFileType) { File *f = file_get(c, arg(c, 0), 0); if (!f) return 0; u32 t = f->type; obj_put(&f->o); set_err(c, 0); return t; }
 F(FlushFileBuffers) {
     File *f = file_get(c, arg(c, 0), A_WRITE | A_APPEND); if (!f) return 0;
-    int r = f->type == FT_DISK ? fdatasync(f->fd) : 0; if (r) set_errno_err(c);
+    int r = f->pipe ? !pipe_flush(f) : f->type == FT_DISK ? fdatasync(f->fd) : 0; if (r) set_errno_err(c);
     obj_put(&f->o); return !r;
 }
 F(SetEndOfFile) {
@@ -1255,7 +1319,7 @@ static u64 file_unlock(Cpu *c, u64 h, u64 off, u64 len) {
 #define U64LH(l, h) ((u64)U32(h) << 32 | U32(l))
 F(LockFile) { return file_lock(c, arg(c, 0), U64LH(1, 2), U64LH(3, 4), 3); }
 F(UnlockFile) { return file_unlock(c, arg(c, 0), U64LH(1, 2), U64LH(3, 4)); }
-F(LockFileEx) { Ov *o = P(Ov, 5); u64 r = file_lock(c, arg(c, 0), (u64)o->off_hi << 32 | o->off, U64LH(3, 4), U32(1)); o->internal = r ? 0 : 0xC0000054; if (r && (o->event & ~1ull)) event_set(c, o->event & ~1ull); return r; }
+F(LockFileEx) { Ov *o = P(Ov, 5); u64 r = file_lock(c, arg(c, 0), (u64)o->off_hi << 32 | o->off, U64LH(3, 4), U32(1)); o->internal = r ? 0 : 0xC0000054; if (r && (o->event & ~1ull)) signal_handle(o->event & ~1ull); return r; }
 F(UnlockFileEx) { Ov *o = P(Ov, 4); return file_unlock(c, arg(c, 0), (u64)o->off_hi << 32 | o->off, U64LH(2, 3)); }
 
 F(GetFileTime) {
@@ -1361,9 +1425,6 @@ AW(FindFirstFile) { STR(p, 0); return find_first(c, p, P(void, 1), 0, w); }
 AW(FindFirstFileEx) { STR(p, 0); return find_first(c, p, P(void, 2), U32(3), w); }
 AW(FindNextFile) { Find *f = (Find *)handle_get(arg(c, 0), OBJ_FIND); if (!f) return 0; bool ok = find_step(f, P(void, 1), w); obj_put(&f->o); return ok ? 1 : fail(c, E_NOMOREFILES); }
 F(FindClose) { Obj *o = handle_get(arg(c, 0), OBJ_FIND); if (!o) return 0; obj_put(o); return handle_close(arg(c, 0)); }
-AW(FindFirstChangeNotification) { return failv(c, E_NOTSUPPORTED, BAD_HANDLE); }
-F(ReadDirectoryChangesW) { return fail(c, E_NOTSUPPORTED); }
-F(FindFirstStreamW) { return failv(c, E_EOF, BAD_HANDLE); }
 
 static u32 do_delete(const char *h, bool dir) {
     struct stat st;
@@ -1415,6 +1476,41 @@ static u32 do_move(const char *a, const char *b, u32 flags) {
     if (!e && unlink(a)) e = errno_to_win(errno);
     return e;
 }
+// Cho cmd nhỏ và SHFileOperation: đường dẫn kiểu Windows, trả mã lỗi
+static u32 tree_delete(const char *h) {
+    DIR *d = opendir(h); u32 r = 0;
+    for (struct dirent *e; d && (e = readdir(d));) {
+        char b[PMAX]; struct stat st;
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        snprintf(b, sizeof b, "%s/%s", h, e->d_name);
+        if (lstat(b, &st)) continue;
+        u32 k = S_ISDIR(st.st_mode) ? tree_delete(b) : do_delete(b, false); if (k) r = k;
+    }
+    if (d) closedir(d);
+    return r ? r : do_delete(h, true);
+}
+static u32 fs_two(const char *a, const char *b, char *ha, char *hb, bool rename_) { // b là thư mục thì giữ tên của a
+    char t[PMAX * 2]; struct stat st;
+    if (!path_host(a, ha, PMAX)) return E_NOPATH;
+    const char *base = a; for (const char *q = a; *q; q++) if (is_sep(*q) || *q == ':') base = q + 1;
+    if (rename_ && !strpbrk(b, "\\/:")) { snprintf(t, sizeof t, "%.*s%s", (int)(base - a), a, b); return path_host(t, hb, PMAX) ? 0 : E_NOPATH; }
+    if (!path_host(b, hb, PMAX)) return E_NOPATH;
+    if (!stat(hb, &st) && S_ISDIR(st.st_mode)) { snprintf(t, sizeof t, "%s\\%s", b, base); if (!path_host(t, hb, PMAX)) return E_NOPATH; }
+    return 0;
+}
+u32 fs_mkdir(const char *p) { char h[PMAX]; if (!path_host(p, h, sizeof h)) return E_NOPATH; struct stat st; if (!stat(h, &st)) return E_EXISTS; mkdirs(h); return stat(h, &st) ? E_ACCESS : 0; }
+u32 fs_delete(const char *p, bool dir, bool tree) { char h[PMAX]; if (!path_host(p, h, sizeof h) || strlen(h) <= strlen(vg_root) + 1) return E_NOPATH; return tree ? tree_delete(h) : do_delete(h, dir); }
+static u32 dir_copy(const char *a, const char *b, int depth) { // hai đường dẫn của máy
+    struct stat st; if (stat(a, &st)) return path_err(a);
+    if (!S_ISDIR(st.st_mode)) return do_copy(a, b, false);
+    size_t n = strlen(a); if (depth > 100 || (!strncmp(a, b, n) && (b[n] == '/' || !b[n]))) return E_PARAM; // chép vào chính nó
+    mkdirs(b); int k = 0; char **v = dir_list(a, "*", false, &k); u32 e = 0; if (!v) return errno_to_win(errno);
+    for (int i = 0; i < k && !e; i++) { char *x = NULL, *y = NULL; if (asprintf(&x, "%s/%s", a, v[i]) > 0 && asprintf(&y, "%s/%s", b, v[i]) > 0) e = dir_copy(x, y, depth + 1); free(x); free(y); }
+    names_free(v, k); return e;
+}
+u32 fs_copy(const char *a, const char *b) { char x[PMAX], y[PMAX]; u32 e = fs_two(a, b, x, y, false); return e ? e : do_copy(x, y, false); }
+static u32 fs_copy_tree(const char *a, const char *b) { char x[PMAX], y[PMAX]; u32 e = fs_two(a, b, x, y, false); return e ? e : dir_copy(x, y, 0); }
+u32 fs_move(const char *a, const char *b, bool rename_) { char x[PMAX], y[PMAX]; u32 e = fs_two(a, b, x, y, rename_); return e ? e : do_move(x, y, 3); }
 #define HOST(v, i) char v[PMAX]; { STR(p_##v, i); if (!host_of(c, p_##v, v)) return 0; }
 #define RET(e) do { u32 e_ = (e); return e_ ? fail(c, e_) : 1; } while (0)
 AW(DeleteFile) { HOST(h, 0); RET(do_delete(h, false)); }
@@ -1604,36 +1700,34 @@ AW(GetVolumePathName) { STR(p, 0); char f[PMAX]; if (!p || !path_full(p, f, size
 AW(SetVolumeLabel) { return fail(c, E_ACCESS); }
 AW(QueryDosDevice) { STR(p, 0); if (!p) return fail(c, E_SMALLBUF); int d = drive_of(p); if (d != 'C' && d != 'Z') return fail(c, E_NOFILE); u32 r = str_out(P(void, 1), U32(2), d == 'C' ? "\\Device\\HarddiskVolume1" : "\\Device\\HarddiskVolume2", w); if (r >= U32(2)) return fail(c, E_SMALLBUF); return r + 2; }
 
-// Ống
-F(CreatePipe) {
-    int p[2]; if (pipe2(p, O_CLOEXEC)) { set_errno_err(c); return 0; }
-    *P(u64, 0) = handle_from_fd(p[0], 0x80000000u, true); *P(u64, 1) = handle_from_fd(p[1], 0x40000000, true);
-    return 1;
-}
-F(PeekNamedPipe) {
-    File *f = file_get(c, arg(c, 0), 0); int n = 0; if (!f) return 0;
-    int r = ioctl(f->fd, FIONREAD, &n); obj_put(&f->o);
-    if (r) return fail(c, E_FUNCTION);
-    if (P(u32, 3)) *P(u32, 3) = 0; // không xem trước được nội dung, chỉ biết số byte
-    if (P(u32, 4)) *P(u32, 4) = (u32)n;
-    if (P(u32, 5)) *P(u32, 5) = 0;
-    return 1;
-}
-AW(CreateNamedPipe) { return failv(c, E_NOTSUPPORTED, BAD_HANDLE); }
-AW(WaitNamedPipe) { return fail(c, E_NOFILE); }
-F(SetNamedPipeHandleState) { return 1; }
 F(DeviceIoControl) { if (P(u32, 6)) *P(u32, 6) = 0; return fail(c, E_FUNCTION); }
 
 // ======== ánh xạ tệp ========
 
-typedef struct { Obj o; int fd; u64 size; u32 prot; } Mapping;
-static void mapping_destroy(Obj *o) { Mapping *m = (Mapping *)o; close(m->fd); free(m); }
+static void mapping_destroy(Obj *o) { Mapping *m = (Mapping *)o; if (m->hold >= 0) { named_section_close(m->hold, m->name); close(m->hold); } if (m->fd != m->hold) close(m->fd); free(m->name); free(m); }
+static Mapping *mapping_make(int fd, u64 size, u32 prot, u64 base, int hold, const char *name) {
+    Mapping *m = calloc(1, sizeof *m); obj_init(&m->o, OBJ_MAPPING, mapping_destroy);
+    m->fd = fd; m->size = size; m->prot = prot; m->base = base; m->hold = hold; m->name = name ? strdup(name) : NULL;
+    return m;
+}
+static Mapping *mapping_named(const char *name, bool create, const char *target, int target_fd, u64 size, u32 prot, bool *old) { // qua thư mục chạy, thấy được từ tiến trình khác
+    char path[PMAX]; int hold = named_section(name, create, target, &size, &prot, old), fd = hold;
+    if (hold < 0) return NULL;
+    if (named_section_file(hold, path, sizeof path)) { fd = *old || target_fd < 0 ? open(path, prot == PAGE_READWRITE || prot == 0x40 ? O_RDWR | O_CLOEXEC : O_RDONLY | O_CLOEXEC) : fcntl(target_fd, F_DUPFD_CLOEXEC, 3); if (fd < 0) { close(hold); return NULL; } }
+    return mapping_make(fd, size, prot, fd == hold ? 0x10000 : 0, hold, name);
+}
+Obj *mapping_obj(int fd, u64 size, u32 prot, const char *name, bool shifted) { // thừa kế từ tiến trình mẹ
+    bool old; Mapping *m = name ? mapping_named(name, false, NULL, -1, 0, 0, &old) : NULL;
+    if (m) { close(fd); named_set(name, &m->o); return &m->o; }
+    return &mapping_make(fd, size, prot, shifted ? 0x10000 : 0, -1, NULL)->o;
+}
 static u64 mapping_new(Cpu *c, u64 h, u32 prot, u64 size, const char *name) {
-    int fd; u32 p = prot & 0xFF; bool wr = p == PAGE_READWRITE || p == 0x40;
+    int fd; u32 p = prot & 0xFF; bool wr = p == PAGE_READWRITE || p == 0x40, old = false; char host[PMAX] = ""; Mapping *m;
     if (!prot_valid(p) || p == PAGE_NOACCESS || p == 0x10) return fail(c, E_PARAM);
     if (name) { Obj *o = named_get(name); if (o) { if (o->type != OBJ_MAPPING) { obj_put(o); return fail(c, E_HANDLE); } u64 r = handle_new(o); set_err(c, E_EXISTS); return r; } }
     if (h == BAD_HANDLE) {
         if (!size) return fail(c, E_PARAM);
+        if (name && (m = mapping_named(name, true, NULL, -1, size, p, &old))) goto made;
         fd = (int)syscall(SYS_memfd_create, "vigil", 1u);
         if (fd < 0) return fail(c, errno_to_win(errno));
         if (ftruncate(fd, (off_t)round_up(size, PG))) { set_errno_err(c); close(fd); return 0; }
@@ -1641,21 +1735,27 @@ static u64 mapping_new(Cpu *c, u64 h, u32 prot, u64 size, const char *name) {
         struct stat st; File *f = file_get(c, h, 0);
         if (!f) return 0;
         if ((wr && !(f->access & A_WRITE)) || !(f->access & (A_READ | A_EXEC))) { obj_put(&f->o); return fail(c, E_ACCESS); }
-        fd = fcntl(f->fd, F_DUPFD_CLOEXEC, 3); obj_put(&f->o);
+        fd = fcntl(f->fd, F_DUPFD_CLOEXEC, 3); if (f->host) snprintf(host, sizeof host, "%s", f->host); obj_put(&f->o);
         if (fd < 0 || fstat(fd, &st)) { set_errno_err(c); if (fd >= 0) close(fd); return 0; }
         if (!size && !st.st_size) { close(fd); return fail(c, E_EMPTYFILE); }
         if (!size) size = (u64)st.st_size;
         else if (size > (u64)st.st_size) { if (!wr) { close(fd); return fail(c, E_MEMORY); } if (ftruncate(fd, (off_t)size)) { set_errno_err(c); close(fd); return 0; } }
     }
-    Mapping *m = calloc(1, sizeof *m); obj_init(&m->o, OBJ_MAPPING, mapping_destroy);
-    m->fd = fd; m->size = size; m->prot = p;
+    if (name && *host && (m = mapping_named(name, true, host, fd, size, p, &old))) close(fd); else m = mapping_make(fd, size, p, 0, -1, name);
+made:
     if (name) named_set(name, &m->o);
-    u64 r = handle_new(&m->o); set_err(c, 0); return r;
+    u64 r = handle_new(&m->o); set_err(c, old ? E_EXISTS : 0); return r;
 }
-AW(CreateFileMapping) { STR(n, 5); return mapping_new(c, arg(c, 0), U32(2), U64LH(4, 3), n && *n ? n : NULL); }
+AW(CreateFileMapping) { STR(n, 5); return keep_inherit(mapping_new(c, arg(c, 0), U32(2), U64LH(4, 3), n && *n ? n : NULL), arg(c, 1)); }
 F(CreateFileMapping2) { bool w = true; STR(n, 6); return mapping_new(c, arg(c, 0), U32(3), arg(c, 5), n && *n ? n : NULL); }
 F(CreateFileMappingFromApp) { bool w = true; STR(n, 4); return mapping_new(c, arg(c, 0), U32(2), arg(c, 3), n && *n ? n : NULL); }
-AW(OpenFileMapping) { STR(n, 2); Obj *o = n ? named_get(n) : NULL; if (!o) return fail(c, E_NOFILE); if (o->type != OBJ_MAPPING) { obj_put(o); return fail(c, E_HANDLE); } return handle_new(o); }
+AW(OpenFileMapping) {
+    STR(n, 2); bool old; Obj *o = n ? named_get(n) : NULL;
+    if (!o && n && *n) { Mapping *m = mapping_named(n, false, NULL, -1, 0, 0, &old); if (m) { o = &m->o; named_set(n, o); } }
+    if (!o) return fail(c, E_NOFILE);
+    if (o->type != OBJ_MAPPING) { obj_put(o); return fail(c, E_HANDLE); }
+    return handle_new(o);
+}
 static u64 map_view(Cpu *c, u64 h, u32 access, u64 off, u64 size, u64 at) {
     Mapping *m = (Mapping *)handle_get(h, OBJ_MAPPING); u32 err = 0; void *p = NULL;
     if (!m) return 0;
@@ -1669,7 +1769,7 @@ static u64 map_view(Cpu *c, u64 h, u32 access, u64 off, u64 size, u64 at) {
         u32 pp = cow ? PAGE_WRITECOPY : wr ? PAGE_READWRITE : PAGE_READONLY;
         if (access & 0x20 && m->prot >= 0x10) pp <<= 4;
         LOCK(vm_mu);
-        p = map_at(at, size, prot_host(pp), cow ? MAP_PRIVATE : MAP_SHARED, m->fd, (i64)off);
+        p = map_at(at, size, prot_host(pp), cow ? MAP_PRIVATE : MAP_SHARED, m->fd, (i64)(m->base + off));
         if (!p) err = at ? E_BADADDR : E_MEMORY; else region_add((u64)p, size, pp, MEM_MAPPED, (u16)pp);
         UNLOCK(vm_mu);
     }
@@ -1707,6 +1807,7 @@ static u32 con_mode[2] = { 0x1F7, 3 }; static u16 con_attr = 7; static u32 con_c
 static struct termios tty_saved; static bool tty_changed;
 static void std_init(void) { for (int i = 0; i < 3; i++) if (fcntl(i, F_GETFD) != -1) std_h[i] = handle_from_fd(i, 0xC0000000, false); }
 u64 std_handle(int i) { static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, std_init); return std_h[i]; }
+void std_handle_set(int i, u64 h) { std_handle(i); std_h[i] = h; }
 F(GetStdHandle) { for (int i = 0; i < 3; i++) if (std_id[i] == U32(0)) return std_handle(i); return failv(c, E_HANDLE, BAD_HANDLE); }
 F(SetStdHandle) { for (int i = 0; i < 3; i++) if (std_id[i] == U32(0)) { std_handle(i); std_h[i] = arg(c, 1); return 1; } return fail(c, E_HANDLE); }
 
@@ -1792,8 +1893,6 @@ F(SetConsoleOutputCP) { con_cp[1] = U32(0); return 1; }
 static char con_title[512] = "Vigil";
 AW(SetConsoleTitle) { STR(p, 0); snprintf(con_title, sizeof con_title, "%s", p ? p : ""); if (isatty(1)) dprintf(1, "\033]0;%s\007", con_title); return 1; }
 AW(GetConsoleTitle) { u32 n = str_out(P(void, 0), U32(1), con_title, w); return n < U32(1) ? n : 0; }
-F(SetConsoleCtrlHandler) { if (!arg(c, 0)) signal(SIGINT, U32(1) ? SIG_IGN : SIG_DFL); return 1; } // hàm của chương trình được nhận nhưng chưa gọi
-F(GenerateConsoleCtrlEvent) { return fail(c, E_NOTSUPPORTED); }
 F(AllocConsole) { return 1; }
 F(FreeConsole) { return 1; }
 F(AttachConsole) { return isatty(1) ? 1 : fail(c, E_HANDLE); }
@@ -1860,10 +1959,10 @@ F(GetTimeZoneInformationForYear) { tz_info(P(u8, 2)); return 1; }
 F(GetDynamicTimeZoneInformation) { u8 *o = P(u8, 0); memset(o, 0, 432); u32 r = tz_info(o); memcpy(o + 172, o + 4, 64); return r; }
 F(QueryPerformanceCounter) { *P(u64, 0) = mono_100ns(); return 1; }
 F(QueryPerformanceFrequency) { *P(u64, 0) = 10000000; return 1; }
-F(QueryInterruptTime) { *P(u64, 0) = mono_100ns(); return 0; }
+F(QueryInterruptTime) { *P(u64, 0) = tick_100ns(); return 0; }
 F(QueryUnbiasedInterruptTime) { *P(u64, 0) = mono_100ns(); return 1; }
-F(GetTickCount) { return (u32)(mono_100ns() / 10000); }
-F(GetTickCount64) { return mono_100ns() / 10000; }
+F(GetTickCount) { return (u32)(tick_100ns() / 10000); }
+F(GetTickCount64) { return tick_100ns() / 10000; }
 F(GetSystemTimeAdjustment) { if (P(u32, 0)) *P(u32, 0) = 156250; if (P(u32, 1)) *P(u32, 1) = 156250; if (P(u32, 2)) *P(u32, 2) = 1; return 1; }
 
 static const char *const day_name[] = { "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
@@ -1948,7 +2047,16 @@ static void env_init(void) {
         free(s);
     }
 }
-static void env_lock(void) { static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, env_init); LOCK(env_mu); }
+static bool env_given; // tiến trình con: môi trường do mẹ đưa, không dựng lại
+static void env_first(void) { if (!env_given) env_init(); }
+static void env_lock(void) { static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, env_first); LOCK(env_mu); }
+void env_replace(char **v, int n) {
+    env_given = true; env_lock();
+    while (env_n) free(env[--env_n]);
+    for (int i = 0; i < n; i++) { char *t = strdup(v[i]), *e = *t ? strchr(t + 1, '=') : NULL; if (e) { *e = 0; env_put(t, e + 1); } free(t); }
+    UNLOCK(env_mu);
+}
+char **env_copy(int *n) { env_lock(); char **v = malloc(((size_t)env_n + 1) * sizeof *v); for (int i = 0; i < env_n; i++) v[i] = strdup(env[i]); *n = env_n; UNLOCK(env_mu); return v; } // người gọi giải phóng từng chuỗi rồi cả mảng
 char *env_dup(const char *name) { env_lock(); int i = env_find(name, strlen(name)); char *r = i >= 0 ? strdup(env[i] + strlen(name) + 1) : NULL; UNLOCK(env_mu); return r; }
 bool env_set(const char *name, const char *v) { if (!*name || strchr(name + 1, '=')) return false; env_lock(); bool had = env_find(name, strlen(name)) >= 0; env_put(name, v); UNLOCK(env_mu); return v || had; }
 AW(GetEnvironmentVariable) {
@@ -2028,33 +2136,37 @@ AW(GetUserNameEx) { return name_out(c, "VIGIL\\vigil", w, 1, 2, false); }
 
 // ======== tiến trình và hệ thống ========
 
-_Noreturn void process_exit(u32 code) {
-    static _Atomic int once; bool first = !atomic_exchange(&once, 1);
-    extern void crt_stdio_flush(void), gui_exit_report(void), main_report(void);
-    // báo cho DLL biết tiến trình đóng, trừ khi đang chết vì ngoại lệ (mã 0xC...)
-    if (first && self && code >> 30 != 3) modules_attach(self, 0);
-    if (first) { crt_stdio_flush(); gui_exit_report(); main_report(); }
-    fflush(NULL);
+static _Noreturn void leave(u32 code) { // mã 32 bit nằm trong trang nhớ chung, Linux chỉ giữ 8 bit
     if (tty_changed) tcsetattr(0, TCSANOW, &tty_saved);
+    proc_end(code);
+    _exit(code & 255 ? (int)(code & 255) : code ? 1 : 0);
+}
+_Noreturn void process_kill_self(u32 code) { fflush(NULL); leave(code); } // TerminateProcess: không báo cho DLL nào
+static u32 exit_code;
+static void *exit_watchdog(void *p) { (void)p; sleep(5); fprintf(stderr, "vigil: đóng tiến trình quá 5 giây, dừng hẳn\n"); leave(exit_code); return NULL; }
+// Đúng thứ tự của Windows: các luồng khác đứng lại, hàm dọn FLS, DllMain theo thứ tự ngược, rồi đẩy hết dữ liệu ra tệp
+_Noreturn void process_exit(u32 code) {
+    static _Atomic int once; static __thread bool mine;
+    extern void crt_stdio_flush(void), gui_exit_report(void), main_report(void), fls_run_callbacks(void);
+    if (atomic_exchange(&once, 1)) { if (mine) { fflush(NULL); leave(code); } for (;;) pause(); } // gọi lần hai từ trong DllMain thì xong ngay; luồng khác thì đợi
+    mine = true; exit_code = code;
     log_api("process_exit %u (0x%x)", code, code);
-    _exit(code & 255 ? (int)(code & 255) : code ? 1 : 0); // Linux chỉ giữ 8 bit
+    if (self && main_module && code >> 30 != 3) { // đang chết vì ngoại lệ (mã 0xC...) thì không chạy thêm mã của chương trình
+        pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 256 << 10);
+        pthread_create(&t, &a, exit_watchdog, NULL); pthread_attr_destroy(&a);
+        threads_freeze();
+        fls_run_callbacks();
+        modules_attach(self, 0);
+    }
+    crt_stdio_flush(); gui_exit_report(); main_report();
+    fflush(NULL);
+    leave(exit_code);
 }
 static u64 start_ft;
 __attribute__((constructor)) static void start_init(void) { start_ft = now_ft(); }
 F(ExitProcess) { process_exit(U32(0)); }
-F(TerminateProcess) {
-    Obj *o = handle_get(arg(c, 0), OBJ_PROCESS); if (!o) return 0;
-    if (o != &process_obj) { obj_put(o); return fail(c, E_ACCESS); }
-    log_api("TerminateProcess %x", U32(1));
-    fflush(NULL); if (tty_changed) tcsetattr(0, TCSANOW, &tty_saved);
-    _exit(U32(1) & 255 ? (int)(U32(1) & 255) : U32(1) ? 1 : 0);
-}
 F(GetCurrentProcess) { return ~0ull; }
 F(GetCurrentProcessId) { return (u32)getpid(); }
-F(GetProcessId) { Obj *o = handle_get(arg(c, 0), OBJ_PROCESS); if (!o) return 0; obj_put(o); return (u32)getpid(); }
-F(OpenProcess) { return U32(2) == (u32)getpid() ? handle_new(obj_ref(&process_obj)) : fail(c, E_PARAM); }
-F(GetExitCodeProcess) { Obj *o = handle_get(arg(c, 0), OBJ_PROCESS); if (!o) return 0; obj_put(o); *P(u32, 1) = 259; return 1; } // STILL_ACTIVE
-AW(CreateProcess) { STR(p, 0); STR(l, 1); fprintf(stderr, "[vigil] CreateProcess chưa có: %s %s\n", p ? p : "", l ? l : ""); return fail(c, E_NOTSUPPORTED); }
 typedef struct { u32 cb, pad; u64 reserved, desktop, title; u32 v[8]; u16 show, cb2; u32 pad2; u64 reserved2, in, out, err; } StartupInfo;
 _Static_assert(sizeof(StartupInfo) == 104, "STARTUPINFO");
 static u64 startup_info(Cpu *c, bool w) {
@@ -2080,6 +2192,7 @@ F(GetThreadErrorMode) { return err_mode; }
 F(GetLastError) { return get_err(c); }
 F(SetLastError) { set_err(c, U32(0)); return 0; }
 F(GetProcessTimes) {
+    WinProc o; if (arg(c, 0) != ~0ull && proc_info(arg(c, 0), &o)) { ft_put(P(FT, 1), o.born); ft_put(P(FT, 2), o.died); ft_put(P(FT, 3), 0); ft_put(P(FT, 4), 0); return 1; }
     struct rusage r; getrusage(RUSAGE_SELF, &r);
     ft_put(P(FT, 1), start_ft); ft_put(P(FT, 2), 0);
     ft_put(P(FT, 3), (u64)r.ru_stime.tv_sec * 10000000 + (u64)r.ru_stime.tv_usec * 10); ft_put(P(FT, 4), (u64)r.ru_utime.tv_sec * 10000000 + (u64)r.ru_utime.tv_usec * 10);
@@ -2106,7 +2219,7 @@ F(GetProcessAffinityMask) { *P(u64, 1) = *P(u64, 2) = cpu_mask(); return 1; }
 F(SetProcessAffinityMask) { return arg(c, 1) & cpu_mask() ? 1 : fail(c, E_PARAM); }
 static u32 prio_class = 0x20;
 F(GetPriorityClass) { return prio_class; }
-F(SetPriorityClass) { u32 p = U32(1); if (p == 0x100000 || p == 0x200000) return 1; prio_class = p; return 1; }
+F(SetPriorityClass) { u32 p = U32(1); if (p == 0x100000 || p == 0x200000) return 1; prio_class = p; thread_priority_class(p); return 1; }
 F(SetProcessPriorityBoost) { return 1; }
 F(GetProcessPriorityBoost) { *P(u32, 1) = 0; return 1; }
 F(SetProcessWorkingSetSize) { return 1; }
@@ -2229,11 +2342,6 @@ F(DecodePointer) { u64 v = arg(c, 0); return v == 0x5647ull << 48 ? 0 : v ^ 0x56
 #define f_DecodeSystemPointer f_DecodePointer
 F(EncodeRemotePointer) { *P(u64, 2) = arg(c, 1); return 0; }
 F(DecodeRemotePointer) { *P(u64, 2) = arg(c, 1); return 0; }
-AW(SetDllDirectory) { return 1; }
-AW(GetDllDirectory) { if (U32(0)) { if (w) *P(u16, 1) = 0; else *P(char, 1) = 0; } return 0; }
-F(SetDefaultDllDirectories) { return 1; }
-F(AddDllDirectory) { return 1; }
-F(RemoveDllDirectory) { return 1; }
 F(SetSearchPathMode) { return 1; }
 F(MulDiv) {
     i64 a = I32(0), b = I32(1), d = I32(2);
@@ -2738,193 +2846,11 @@ AW(WritePrivateProfileString) { STR(sec, 0); STR(key, 1); STR(val, 2); STR(path,
 AW(GetProfileString) { STR(sec, 0); STR(key, 1); STR(def, 2); size_t n; char *v = sec && key ? ini_get(NULL, sec, key, false, &n) : NULL; u64 r = v ? ini_out(P(void, 3), U32(4), v, n, false, w) : ini_out(P(void, 3), U32(4), def ? def : "", def ? strlen(def) : 0, false, w); free(v); return r; }
 AW(GetProfileInt) { return U32(2); }
 
-// ======== registry trong bộ nhớ ========
+// ======== registry ========
 
-enum { REG_SZ = 1, REG_EXPAND_SZ = 2, REG_BINARY = 3, REG_DWORD = 4, REG_MULTI_SZ = 7, REG_QWORD = 11 };
-typedef struct Val { struct Val *next; char *name; u32 type, size; u8 *data; } Val; // chữ cất bằng UTF-16, như Windows
-typedef struct Key { struct Key *next, *child, *up; char *name; Val *vals; u64 time; bool dead; } Key;
-typedef struct { Obj o; Key *k; } KeyObj;
-static Key hive[8] = { { .name = "HKCR" }, { .name = "HKCU" }, { .name = "HKLM" }, { .name = "HKU" }, { .name = "HKPD" }, { .name = "HKCC" }, { .name = "HKDD" }, { .name = "HKCULS" } };
-static Key *hkcr; // HKLM\Software\Classes
-MUTEX(reg_mu);
-
-static Key *key_child(Key *k, const char *name, size_t n) { for (Key *i = k->child; i; i = i->next) if (strlen(i->name) == n && !cmpin(i->name, name, n)) return i; return NULL; }
-static Key *key_walk(Key *k, const char *path, bool make, bool *made) {
-    if (made) *made = false;
-    while (path && *path) {
-        size_t n = strcspn(path, "\\");
-        if (n) {
-            Key *i = key_child(k, path, n);
-            if (!i) {
-                if (!make) return NULL;
-                i = calloc(1, sizeof *i); i->name = strndup(path, n); i->up = k; i->time = now_ft();
-                Key **t = &k->child; while (*t && cmpi((*t)->name, i->name) < 0) t = &(*t)->next;
-                i->next = *t; *t = i; if (made) *made = true;
-            }
-            k = i;
-        }
-        path += n; if (*path) path++;
-    }
-    return k;
-}
-static Val *val_find(Key *k, const char *name) { for (Val *v = k->vals; v; v = v->next) if (!cmpi(v->name, name ? name : "")) return v; return NULL; }
-static void val_set(Key *k, const char *name, u32 type, const void *data, u32 size) {
-    Val *v = val_find(k, name);
-    if (!v) { v = calloc(1, sizeof *v); v->name = strdup(name ? name : ""); Val **t = &k->vals; while (*t) t = &(*t)->next; *t = v; }
-    u8 *d = malloc(size + 2); if (size) memcpy(d, data, size);
-    free(v->data); v->data = d; v->size = size; v->type = type; k->time = now_ft();
-}
-static void reg_str(const char *path, const char *name, const char *s) { u16 *t = a2w_dup(s); val_set(key_walk(&hive[path[0] - '0'], path + 2, true, NULL), name, REG_SZ, t, (u32)(wlen(t) + 1) * 2); free(t); }
-static void reg_dw(const char *path, const char *name, u32 v) { val_set(key_walk(&hive[path[0] - '0'], path + 2, true, NULL), name, REG_DWORD, &v, 4); }
-static void reg_init(void) {
-    #define NTV "2 SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"
-    #define WCV "2 SOFTWARE\\Microsoft\\Windows\\CurrentVersion"
-    #define CPU0 "2 HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0"
-    #define SHF "1 Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders"
-    #define USF "1 Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders"
-    static const char *const v[][3] = {
-        { NTV, "ProductName", "Windows 10 Pro" }, { NTV, "CurrentVersion", "6.3" }, { NTV, "CurrentBuild", "19045" }, { NTV, "CurrentBuildNumber", "19045" }, { NTV, "DisplayVersion", "22H2" }, { NTV, "ReleaseId", "2009" },
-        { NTV, "EditionID", "Professional" }, { NTV, "InstallationType", "Client" }, { NTV, "SystemRoot", "C:\\Windows" }, { NTV, "PathName", "C:\\Windows" }, { NTV, "BuildLab", "19041.vb_release.191206-1406" },
-        { WCV, "ProgramFilesDir", "C:\\Program Files" }, { WCV, "ProgramFilesDir (x86)", "C:\\Program Files (x86)" }, { WCV, "CommonFilesDir", "C:\\Program Files\\Common Files" }, { WCV, "ProgramW6432Dir", "C:\\Program Files" },
-        { CPU0, "ProcessorNameString", "Vigil x86-64 Processor" }, { CPU0, "VendorIdentifier", "GenuineIntel" }, { CPU0, "Identifier", "Intel64 Family 6 Model 23 Stepping 10" },
-        { "2 SOFTWARE\\Microsoft\\Cryptography", "MachineGuid", "5647494c-0000-4000-8000-000000000050" }, { "2 SOFTWARE\\Microsoft\\DirectX", "Version", "4.09.00.0904" },
-        { "2 SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment", "OS", "Windows_NT" }, { "2 SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment", "PROCESSOR_ARCHITECTURE", "AMD64" },
-        { "2 SYSTEM\\CurrentControlSet\\Control\\Nls\\CodePage", "ACP", "65001" }, { "2 SYSTEM\\CurrentControlSet\\Control\\Nls\\CodePage", "OEMCP", "65001" }, { "2 SYSTEM\\CurrentControlSet\\Control\\Nls\\Language", "Default", "0409" },
-        { "2 SYSTEM\\CurrentControlSet\\Control\\ComputerName\\ComputerName", "ComputerName", "VIGIL" }, { "2 SYSTEM\\CurrentControlSet\\Control\\ProductOptions", "ProductType", "WinNT" },
-        { "1 Control Panel\\Desktop", "FontSmoothing", "2" }, { "1 Control Panel\\Mouse", "MouseSpeed", "1" }, { "1 Control Panel\\International", "LocaleName", "en-US" }, { "1 Environment", "TEMP", "C:\\Users\\vigil\\AppData\\Local\\Temp" },
-        { SHF, "Personal", "C:\\Users\\vigil\\Documents" }, { SHF, "AppData", "C:\\Users\\vigil\\AppData\\Roaming" }, { SHF, "Local AppData", "C:\\Users\\vigil\\AppData\\Local" }, { SHF, "Desktop", "C:\\Users\\vigil\\Desktop" },
-        { USF, "Personal", "C:\\Users\\vigil\\Documents" }, { USF, "AppData", "C:\\Users\\vigil\\AppData\\Roaming" }, { USF, "Local AppData", "C:\\Users\\vigil\\AppData\\Local" }, { USF, "Desktop", "C:\\Users\\vigil\\Desktop" },
-    };
-    for (size_t i = 0; i < sizeof v / sizeof *v; i++) reg_str(v[i][0], v[i][1], v[i][2]);
-    reg_dw(NTV, "CurrentMajorVersionNumber", 10); reg_dw(NTV, "CurrentMinorVersionNumber", 0); reg_dw(NTV, "UBR", 5011); reg_dw(CPU0, "~MHz", 2800); reg_dw("2 SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System", "EnableLUA", 1);
-    key_walk(&hive[1], "Software\\Classes", true, NULL); key_walk(&hive[3], ".DEFAULT\\Software", true, NULL);
-    hkcr = key_walk(&hive[2], "SOFTWARE\\Classes", true, NULL);
-}
-static void reg_lock(void) { static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, reg_init); LOCK(reg_mu); }
-static Key *key_of(u64 h, Obj **hold) { // đang giữ reg_mu
-    *hold = NULL;
-    if ((u32)h - 0x80000000u < 8 && (h >> 32 == 0 || h >> 32 == 0xffffffff)) return (u32)h == 0x80000000u ? hkcr : &hive[h & 7];
-    KeyObj *o = (KeyObj *)handle_get(h, OBJ_KEY);
-    if (!o) return NULL;
-    *hold = &o->o; return o->k;
-}
-static void keyobj_free(Obj *o) { free(o); }
-#define REG_BEGIN(k, h) Obj *hold; reg_lock(); Key *k = key_of(h, &hold); u32 rc = k ? k->dead ? 1018 : 0 : E_HANDLE
-#define REG_END() do { UNLOCK(reg_mu); obj_put(hold); return rc; } while (0)
-
-static u64 reg_open(Cpu *c, u64 h, const char *path, bool make, u64 *out, u32 *disp) {
-    bool made; REG_BEGIN(k, h); if (!out) rc = E_PARAM;
-    if (!rc) {
-        Key *t = key_walk(k, path, make, &made);
-        if (!t) rc = E_NOFILE;
-        else { KeyObj *o = calloc(1, sizeof *o); obj_init(&o->o, OBJ_KEY, keyobj_free); o->k = t; *out = handle_new(&o->o); if (disp) *disp = made ? 1 : 2; }
-    }
-    if (rc && out) *out = 0;
-    (void)c; REG_END();
-}
-AW(RegOpenKeyEx) { STR(p, 1); return reg_open(c, arg(c, 0), p, false, P(u64, 4), NULL); }
-AW(RegOpenKey) { STR(p, 1); return reg_open(c, arg(c, 0), p, false, P(u64, 2), NULL); }
-AW(RegCreateKeyEx) { STR(p, 1); return reg_open(c, arg(c, 0), p, true, P(u64, 7), P(u32, 8)); }
-AW(RegCreateKey) { STR(p, 1); return reg_open(c, arg(c, 0), p, true, P(u64, 2), NULL); }
-F(RegOpenCurrentUser) { *P(u64, 1) = 0xFFFFFFFF80000001ull; return 0; }
-F(RegCloseKey) { u64 h = arg(c, 0); if ((u32)h - 0x80000000u < 8) return 0; Obj *o = handle_get(h, OBJ_KEY); if (!o) return E_HANDLE; obj_put(o); handle_close(h); return 0; }
-F(RegFlushKey) { return 0; }
-F(RegNotifyChangeKeyValue) { return 0; }
-F(RegDisablePredefinedCache) { return 0; }
-
-static bool is_text(u32 t) { return t == REG_SZ || t == REG_EXPAND_SZ || t == REG_MULTI_SZ; }
-static u32 val_out(const Val *v, u32 *type, void *out, u32 *cb, bool w) {
-    u32 need = is_text(v->type) && !w ? (u32)enc8((u16 *)v->data, v->size / 2, NULL, 0, NULL, NULL) : v->size, cap = cb ? *cb : 0;
-    if (type) *type = v->type;
-    if (cb) *cb = need;
-    if (!out) return 0;
-    if (!cb) return E_PARAM;
-    if (cap < need) return E_MOREDATA;
-    if (need != v->size || (is_text(v->type) && !w)) enc8((u16 *)v->data, v->size / 2, out, cap, NULL, NULL); else memcpy(out, v->data, need);
-    return 0;
-}
-AW(RegQueryValueEx) {
-    STR(n, 1); REG_BEGIN(k, arg(c, 0));
-    if (!rc) { Val *v = val_find(k, n); rc = v ? val_out(v, P(u32, 3), P(void, 4), P(u32, 5), w) : E_NOFILE; }
-    REG_END();
-}
-AW(RegQueryValue) { STR(p, 1); REG_BEGIN(k, arg(c, 0)); if (!rc) { Key *t = key_walk(k, p, false, NULL); Val *v = t ? val_find(t, NULL) : NULL; rc = v ? val_out(v, NULL, P(void, 2), P(u32, 3), w) : E_NOFILE; } REG_END(); }
-AW(RegGetValue) {
-    STR(p, 1); STR(n, 2); u32 fl = U32(3); REG_BEGIN(k, arg(c, 0));
-    if (!rc) {
-        Key *t = key_walk(k, p, false, NULL); Val *v = t ? val_find(t, n) : NULL;
-        if (!v) rc = E_NOFILE;
-        else {
-            u32 bit = v->type == 0 ? 1 : v->type == REG_SZ ? 2 : v->type == REG_EXPAND_SZ ? fl & 0x10000000 ? 4 : 6 : v->type == REG_BINARY ? 8 : v->type == REG_DWORD ? 0x10 : v->type == REG_MULTI_SZ ? 0x20 : v->type == REG_QWORD ? 0x40 : 0;
-            Val tmp = *v; u16 *own = NULL;
-            if ((fl & 0xFFFF) && !(fl & bit)) rc = 1630; // ERROR_UNSUPPORTED_TYPE
-            else {
-                if (v->type == REG_EXPAND_SZ && !(fl & 0x10000000)) { char *a = w2a_dup((u16 *)v->data, (i64)wnlen((u16 *)v->data, v->size / 2)), *e = env_expand(a); own = a2w_dup(e); tmp.data = (u8 *)own; tmp.size = (u32)(wlen(own) + 1) * 2; tmp.type = REG_SZ; free(a); free(e); }
-                rc = val_out(&tmp, P(u32, 4), P(void, 5), P(u32, 6), w); free(own);
-            }
-        }
-    }
-    REG_END();
-}
-static u32 reg_store(Key *k, const char *name, u32 type, const void *data, u32 size, bool w) {
-    if (!data && size) return E_NOACCESS;
-    if (is_text(type) && !w) { size_t n = dec8(data, size, NULL, 0, NULL, NULL); u16 *t = malloc(n * 2 + 2); dec8(data, size, t, n, NULL, NULL); val_set(k, name, type, t, (u32)n * 2); free(t); }
-    else val_set(k, name, type, data, size);
-    return 0;
-}
-AW(RegSetValueEx) { STR(n, 1); REG_BEGIN(k, arg(c, 0)); if (!rc) rc = reg_store(k, n, U32(3), P(void, 4), U32(5), w); REG_END(); }
-AW(RegSetKeyValue) { STR(p, 1); STR(n, 2); REG_BEGIN(k, arg(c, 0)); if (!rc) rc = reg_store(key_walk(k, p, true, NULL), n, U32(3), P(void, 4), U32(5), w); REG_END(); }
-AW(RegSetValue) { STR(p, 1); REG_BEGIN(k, arg(c, 0)); if (!rc) rc = reg_store(key_walk(k, p, true, NULL), NULL, REG_SZ, P(void, 3), P(void, 3) ? w ? (u32)(wlen(P(u16, 3)) + 1) * 2 : (u32)strlen(P(char, 3)) + 1 : 0, w); REG_END(); }
-static u32 val_del(Key *k, const char *n) { for (Val **t = &k->vals; *t; t = &(*t)->next) if (!cmpi((*t)->name, n ? n : "")) { Val *v = *t; *t = v->next; free(v->name); free(v->data); free(v); return 0; } return E_NOFILE; }
-AW(RegDeleteValue) { STR(n, 1); REG_BEGIN(k, arg(c, 0)); if (!rc) rc = val_del(k, n); REG_END(); }
-AW(RegDeleteKeyValue) { STR(p, 1); STR(n, 2); REG_BEGIN(k, arg(c, 0)); if (!rc) { Key *t = key_walk(k, p, false, NULL); rc = t ? val_del(t, n) : E_NOFILE; } REG_END(); }
-static void key_kill(Key *k) { // Key còn có thể nằm trong handle đang mở: chỉ đánh dấu, không free
-    while (k->child) key_kill(k->child);
-    while (k->vals) val_del(k, k->vals->name);
-    k->dead = true;
-    if (k->up) for (Key **t = &k->up->child; *t; t = &(*t)->next) if (*t == k) { *t = k->next; break; }
-}
-static u64 reg_delete(Cpu *c, bool w, bool tree) {
-    STR(p, 1); REG_BEGIN(k, arg(c, 0));
-    if (!rc) {
-        Key *t = key_walk(k, p, false, NULL); bool self_ = !p || !*p;
-        if (!t) rc = E_NOFILE;
-        else if (tree && self_) { while (t->child) key_kill(t->child); while (t->vals) val_del(t, t->vals->name); }
-        else if (!t->up || (!tree && (t->child || self_))) rc = E_ACCESS;
-        else key_kill(t);
-    }
-    REG_END();
-}
-AW(RegDeleteKey) { return reg_delete(c, w, false); }
-AW(RegDeleteKeyEx) { return reg_delete(c, w, false); }
-AW(RegDeleteTree) { return reg_delete(c, w, true); }
-static u32 name_put(void *o, u32 *cch, const char *s, bool w) { u32 n = (u32)(w ? a2w(s, -1, NULL, 0) : strlen(s)); if (*cch <= n) return E_MOREDATA; str_out(o, *cch, s, w); *cch = n; return 0; }
-AW(RegEnumKeyEx) {
-    REG_BEGIN(k, arg(c, 0)); u32 i = U32(1);
-    if (!rc) { Key *t = k->child; while (t && i--) t = t->next; rc = t ? name_put(P(void, 2), P(u32, 3), t->name, w) : E_NOMOREITEMS; if (!rc) ft_put(P(FT, 7), t->time); }
-    REG_END();
-}
-AW(RegEnumKey) { REG_BEGIN(k, arg(c, 0)); u32 i = U32(1), n = U32(3); if (!rc) { Key *t = k->child; while (t && i--) t = t->next; rc = t ? name_put(P(void, 2), &n, t->name, w) : E_NOMOREITEMS; } REG_END(); }
-AW(RegEnumValue) {
-    REG_BEGIN(k, arg(c, 0)); u32 i = U32(1);
-    if (!rc) { Val *v = k->vals; while (v && i--) v = v->next; rc = v ? name_put(P(void, 2), P(u32, 3), v->name, w) : E_NOMOREITEMS; if (!rc) rc = val_out(v, P(u32, 5), P(void, 6), P(u32, 7), w); }
-    REG_END();
-}
-AW(RegQueryInfoKey) {
-    REG_BEGIN(k, arg(c, 0));
-    if (!rc) {
-        u32 kn = 0, kl = 0, vn = 0, vl = 0, dl = 0, n;
-        for (Key *t = k->child; t; t = t->next, kn++) if ((n = (u32)a2w(t->name, -1, NULL, 0)) > kl) kl = n;
-        for (Val *v = k->vals; v; v = v->next, vn++) { if ((n = (u32)a2w(v->name, -1, NULL, 0)) > vl) vl = n; if (v->size > dl) dl = v->size; }
-        if (P(void, 1) && P(u32, 2) && *P(u32, 2)) { if (w) *P(u16, 1) = 0; else *P(char, 1) = 0; *P(u32, 2) = 0; }
-        const u32 out[] = { kn, kl, 0, vn, vl, w ? dl : dl * 2, 0 };
-        for (int i = 0; i < 7; i++) if (P(u32, 4 + i)) *P(u32, 4 + i) = out[i];
-        ft_put(P(FT, 11), k->time);
-    }
-    REG_END();
-}
-AW(RegLoadKey) { return E_NOPRIV; }
-AW(RegConnectRegistry) { if (arg(c, 0)) return 53; *P(u64, 2) = arg(c, 1); return 0; }
+static void random_fill(void *p, size_t n);
+static void guid_text(const u8 *g, char *o) { sprintf(o, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", *(const u32 *)g, *(const u16 *)(g + 4), *(const u16 *)(g + 6), g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15]); }
+#include "nt_core_reg.h"
 
 // ======== advapi32: ngẫu nhiên, quyền, dịch vụ, ghi vết ========
 
@@ -2933,73 +2859,10 @@ static void random_fill(void *p, size_t n) {
     for (u8 *b = p; n;) { ssize_t r = read(fd, b, n); if (r > 0) { b += r; n -= (size_t)r; } else if (r < 0 && errno != EINTR) die("không đọc được /dev/urandom"); }
 }
 F(SystemFunction036) { random_fill(P(void, 0), U32(1)); return 1; }
-AW(CryptAcquireContext) { *P(u64, 0) = 0x43525950; return 1; }
-F(CryptReleaseContext) { return 1; }
-F(CryptGenRandom) { random_fill(P(void, 2), U32(1)); return 1; }
-F(BCryptGenRandom) { if (!P(void, 1)) return 0xC000000D; random_fill(P(void, 1), U32(2)); return 0; }
-F(BCryptOpenAlgorithmProvider) { char b[32]; w2a(P(u16, 1), -1, b, sizeof b); if (cmpi(b, "RNG")) return 0xC0000225; *P(u64, 0) = 0x524E47; return 0; } // chỉ có số ngẫu nhiên
-F(BCryptCloseAlgorithmProvider) { return 0; }
 F(ProcessPrng) { random_fill(P(void, 0), arg(c, 1)); return 1; }
 
-enum { TOKEN = 0x544F4B45 };
-static void token_free(Obj *o) { free(o); }
-static u64 token_open(u64 *out) { Obj *o = calloc(1, sizeof *o); obj_init(o, OBJ_OTHER, token_free); *out = handle_new(o); return 1; }
-F(OpenProcessToken) { return token_open(P(u64, 2)); }
-F(OpenThreadToken) { return fail(c, 1008); }
-static const u8 user_sid[28] = { 1, 5, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 0x50, 0x47, 0x49, 0x56, 1, 0, 0, 0, 2, 0, 0, 0, 0xE9, 3, 0, 0 };
-F(GetTokenInformation) {
-    u32 cls = U32(1), cap = U32(3), *ret = P(u32, 4); u8 b[64] = { 0 }; u32 n = 4; u64 at = arg(c, 2);
-    if (cls == 1 || cls == 4 || cls == 5) { n = 16 + 28; *(u64 *)b = at + 16; memcpy(b + 16, user_sid, 28); if (cls != 1) *(u64 *)b = at + 16; } // người dùng, chủ, nhóm chính
-    else if (cls == 25) { static const u8 il[12] = { 1, 1, 0, 0, 0, 0, 0, 16, 0, 0x20, 0, 0 }; n = 28; *(u64 *)b = at + 16; *(u32 *)(b + 8) = 0x20; memcpy(b + 16, il, 12); } // mức tin cậy trung bình
-    else if (cls == 8) *(u32 *)b = 1;
-    else if (cls == 12) *(u32 *)b = 1;
-    else if (cls == 18) *(u32 *)b = 1;
-    else if (cls == 20 || cls == 29 || cls == 24 || cls == 26) *(u32 *)b = 0; // không nâng quyền, không phải AppContainer
-    else return fail(c, E_PARAM);
-    if (ret) *ret = n;
-    if (cap < n || !at) return fail(c, E_SMALLBUF);
-    memcpy((void *)at, b, n); return 1;
-}
-AW(LookupPrivilegeValue) { *P(u64, 2) = 20; return 1; }
-F(AdjustTokenPrivileges) { set_err(c, 1300); return 1; } // ERROR_NOT_ALL_ASSIGNED
-F(CheckTokenMembership) { *P(u32, 2) = 0; return 1; }
-F(PrivilegeCheck) { *P(u32, 2) = 0; return 1; }
-F(GetLengthSid) { return 8u + 4u * P(u8, 0)[1]; }
-F(IsValidSid) { return P(u8, 0) && P(u8, 0)[0] == 1 && P(u8, 0)[1] <= 15; }
-F(EqualSid) { const u8 *a = P(u8, 0), *b = P(u8, 1); return a[1] == b[1] && !memcmp(a, b, 8u + 4u * a[1]); }
-F(CopySid) { u32 n = 8u + 4u * P(u8, 2)[1]; if (U32(0) < n) return fail(c, E_SMALLBUF); memcpy(P(void, 1), P(void, 2), n); return 1; }
-F(AllocateAndInitializeSid) {
-    u32 n = U32(1) & 0xff; if (n > 8) return fail(c, 1337);
-    u8 *s = heap_alloc(&proc_heap, 8 + 4 * n, true); s[0] = 1; s[1] = (u8)n; memcpy(s + 2, P(void, 0), 6);
-    for (u32 i = 0; i < n; i++) ((u32 *)s)[2 + i] = U32(2 + (int)i);
-    *P(u64, 10) = (u64)s; return 1;
-}
-F(FreeSid) { heap_free(&proc_heap, P(void, 0)); return 0; }
-F(InitializeSid) { u8 *s = P(u8, 0); s[0] = 1; s[1] = (u8)U32(2); memcpy(s + 2, P(void, 1), 6); return 1; }
-F(GetSidSubAuthority) { return arg(c, 0) + 8 + 4ull * (U32(1) & 0xff); }
-F(GetSidSubAuthorityCount) { return arg(c, 0) + 1; }
-F(GetSidLengthRequired) { return 8 + 4 * (U32(0) & 0xff); }
-F(ConvertSidToStringSidW) {
-    const u8 *s = P(u8, 0); char b[256]; size_t n = (size_t)snprintf(b, sizeof b, "S-%u-%u", s[0], s[7]);
-    for (int i = 0; i < s[1] && i < 15; i++) n += (size_t)snprintf(b + n, sizeof b - n, "-%u", ((const u32 *)s)[2 + i]);
-    u16 *o = heap_alloc(&proc_heap, (n + 1) * 2, true); a2w(b, -1, o, n + 1); *P(u64, 1) = (u64)o; return 1;
-}
-F(InitializeSecurityDescriptor) { memset(P(void, 0), 0, 40); P(u8, 0)[0] = 1; return 1; }
-F(SetSecurityDescriptorDacl) { *(u16 *)(P(u8, 0) + 2) |= 4; *(u64 *)(P(u8, 0) + 32) = arg(c, 2); return 1; }
-F(SetSecurityDescriptorOwner) { return 1; }
-F(SetSecurityDescriptorGroup) { return 1; }
-F(SetSecurityDescriptorSacl) { return 1; }
-F(IsValidSecurityDescriptor) { return P(u8, 0) && P(u8, 0)[0] == 1; }
-F(InitializeAcl) { u16 *a = P(u16, 0); if (U32(1) < 8) return fail(c, E_SMALLBUF); a[0] = 2; a[1] = (u16)U32(1); a[2] = a[3] = 0; return 1; }
-F(AddAccessAllowedAce) { return 1; }
-AW(ConvertStringSecurityDescriptorToSecurityDescriptor) { u8 *d = heap_alloc(&proc_heap, 40, true); d[0] = 1; *P(u64, 2) = (u64)d; if (P(u32, 3)) *P(u32, 3) = 40; return 1; }
-AW(SetFileSecurity) { return 1; }
-AW(SetEntriesInAcl) { u8 *a = heap_alloc(&proc_heap, 8, true); a[0] = 2; a[2] = 8; *P(u64, 3) = (u64)a; return 0; }
-AW(SetNamedSecurityInfo) { return 0; }
-F(SetSecurityInfo) { return 0; }
-AW(OpenSCManager) { return fail(c, E_ACCESS); }
-AW(OpenService) { return fail(c, 1060); }
-F(CloseServiceHandle) { return 1; }
+#include "nt_core_crypt.h"
+#include "nt_core_sec.h"
 AW(RegisterEventSource) { return 0x45564E54; }
 F(DeregisterEventSource) { return 1; }
 AW(ReportEvent) { return 1; }
@@ -3104,6 +2967,10 @@ static const struct { u8 csidl; u32 id; const char *path; } folders[] = { // id:
     { 0x07, 0xB97D20BB, "Users\\vigil\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup" }, { 0x02, 0xA77F5D77, "Users\\vigil\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs" }, { 0x0B, 0x625B53C3, "Users\\vigil\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu" },
     { 0x06, 0x1777F761, "Users\\vigil\\Favorites" }, { 0x20, 0x352481E8, "Users\\vigil\\AppData\\Local\\Microsoft\\Windows\\INetCache" }, { 0x21, 0x2B0F765D, "Users\\vigil\\AppData\\Local\\Microsoft\\Windows\\INetCookies" }, { 0x19, 0xC4AA340D, "Users\\Public\\Desktop" }, { 0x15, 0xA63293E8, "Users\\vigil\\AppData\\Roaming\\Microsoft\\Windows\\Templates" },
     { 0xFF, 0x374DE290, "Users\\vigil\\Downloads" }, { 0xFF, 0x4C5C32FF, "Users\\vigil\\Saved Games" }, { 0xFF, 0xDFDF76A2, "Users\\Public" }, { 0xFF, 0x0762D272, "Users" },
+    { 0x08, 0xAE50C081, "Users\\vigil\\AppData\\Roaming\\Microsoft\\Windows\\Recent" }, { 0x09, 0x8983036C, "Users\\vigil\\AppData\\Roaming\\Microsoft\\Windows\\SendTo" }, { 0x16, 0xA4115719, "ProgramData\\Microsoft\\Windows\\Start Menu" }, { 0x17, 0x0139D44E, "ProgramData\\Microsoft\\Windows\\Start Menu\\Programs" },
+    { 0x18, 0x82A5EA35, "ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Startup" }, { 0x2D, 0xB94237E7, "ProgramData\\Microsoft\\Windows\\Templates" }, { 0x35, 0x3214FAB5, "Users\\Public\\Music" }, { 0x36, 0xB6EBFB86, "Users\\Public\\Pictures" }, { 0x37, 0x2400183A, "Users\\Public\\Videos" },
+    { 0x22, 0xD9DC8A3B, "Users\\vigil\\AppData\\Local\\Microsoft\\Windows\\History" }, { 0x30, 0x724EF170, "Users\\vigil\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Administrative Tools" }, { 0x3B, 0x9E52AB10, "Users\\vigil\\AppData\\Local\\Microsoft\\Windows\\Burn\\Burn" },
+    { 0xFF, 0x5CD7AEE2, "Users\\vigil\\AppData\\Local\\Programs" }, { 0xFF, 0xBCBD3057, "Users\\vigil\\AppData\\Local\\Programs\\Common" }, { 0xFF, 0x3D644C9B, "Users\\Public\\Downloads" }, { 0xFF, 0xB7BEDE81, "Users\\vigil\\Pictures\\Screenshots" }, { 0xFF, 0xBFB9D5E0, "Users\\vigil\\Links" }, { 0xFF, 0x56784854, "Users\\vigil\\Contacts" },
 };
 static bool folder_path(int i, char *o, size_t cap) { char h[PMAX]; snprintf(o, cap, "C:\\%s", folders[i].path); if (path_host(o, h, sizeof h)) mkdirs(h); return true; }
 static int folder_csidl(u32 id) { for (size_t i = 0; i < sizeof folders / sizeof *folders; i++) if (folders[i].csidl == (id & 0xff)) return (int)i; return -1; }
@@ -3117,14 +2984,7 @@ F(SHGetKnownFolderPath) {
 static u64 dir_deep(Cpu *c, int i, bool w) { HOST(h, i); struct stat st; if (!stat(h, &st)) return S_ISDIR(st.st_mode) ? E_EXISTS : E_FILEEXISTS; mkdirs(h); return stat(h, &st) ? E_NOPATH : 0; }
 AW(SHCreateDirectoryEx) { return dir_deep(c, 1, w); }
 F(SHCreateDirectory) { return dir_deep(c, 1, true); }
-AW(ShellExecute) { STR(f, 2); log_api("ShellExecute %s: chưa có", f ? f : ""); return 31; } // SE_ERR_NOASSOC
-AW(ShellExecuteEx) { *(u64 *)(P(u8, 0) + 56) = 31; return fail(c, 1155); }
-AW(SHGetFileInfo) { if (P(void, 2)) memset(P(void, 2), 0, U32(3)); return 0; }
-AW(SHFileOperation) { return E_NOTIMPL; }
-F(SHGetMalloc) { *P(u64, 0) = 0; return 0x80004001; }
 F(SHChangeNotify) { return 0; }
-F(IsUserAnAdmin) { return 0; }
-F(SetCurrentProcessExplicitAppUserModelID) { return 0; }
 F(CommandLineToArgvW) { // luật của Microsoft: 2n dấu \ rồi " là n dấu \, 2n+1 thì " là chữ
     const u16 *s = P(u16, 0); size_t len = wlen(s), max = len / 2 + 2, n = 0;
     if (!len) { static u16 self_w[1024]; if (main_module) a2w(main_module->path, -1, self_w, 1024); s = self_w; len = wlen(s); max = len / 2 + 2; }
@@ -3146,39 +3006,6 @@ F(CommandLineToArgvW) { // luật của Microsoft: 2n dấu \ rồi " là n dấ
     *P(u32, 1) = (u32)n; return (u64)v;
 }
 
-// ======== ole32 ========
-
-static __thread u32 com_init;
-F(CoInitializeEx) { return com_init++ ? 1 : 0; }
-F(CoInitialize) { return com_init++ ? 1 : 0; }
-F(CoUninitialize) { if (com_init) com_init--; return 0; }
-#define f_OleInitialize f_CoInitialize
-#define f_OleUninitialize f_CoUninitialize
-F(CoInitializeSecurity) { return 0; }
-F(CoTaskMemAlloc) { return (u64)heap_alloc(&proc_heap, arg(c, 0), false); }
-F(CoTaskMemFree) { heap_free(&proc_heap, P(void, 0)); return 0; }
-F(CoTaskMemRealloc) { if (!arg(c, 0)) return (u64)heap_alloc(&proc_heap, arg(c, 1), false); if (!arg(c, 1)) { heap_free(&proc_heap, P(void, 0)); return 0; } return (u64)heap_realloc(&proc_heap, P(void, 0), arg(c, 1), false, false); }
-F(CoCreateGuid) { u8 *g = P(u8, 0); random_fill(g, 16); g[7] = (u8)((g[7] & 15) | 0x40); g[8] = (u8)((g[8] & 63) | 0x80); return 0; }
-F(CoCreateInstance) { if (P(u64, 4)) *P(u64, 4) = 0; log_api("CoCreateInstance %08x: chưa có lớp COM nào", *P(u32, 0)); return 0x80040154; }
-F(CoCreateInstanceEx) { return 0x80040154; }
-F(CoGetClassObject) { if (P(u64, 4)) *P(u64, 4) = 0; return 0x80040154; }
-F(CoFreeUnusedLibraries) { return 0; }
-F(CoGetApartmentType) { if (!com_init) return 0x800401F0; *P(u32, 0) = 1; *P(u32, 1) = 0; return 0; }
-F(PropVariantClear) { u8 *v = P(u8, 0); u16 t = *(u16 *)v; if (t == 30 || t == 31 || t == 72) heap_free(&proc_heap, *(void **)(v + 8)); memset(v, 0, 24); return 0; }
-static void guid_text(const u8 *g, char *o) { sprintf(o, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", *(const u32 *)g, *(const u16 *)(g + 4), *(const u16 *)(g + 6), g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15]); }
-F(StringFromGUID2) { char t[40]; if (I32(2) < 39) return 0; guid_text(P(u8, 0), t); a2w(t, -1, P(u16, 1), 39); return 39; }
-F(StringFromCLSID) { char t[40]; guid_text(P(u8, 0), t); u16 *o = heap_alloc(&proc_heap, 78, false); a2w(t, -1, o, 39); *P(u64, 1) = (u64)o; return 0; }
-F(CLSIDFromString) {
-    char s[64]; unsigned a, b, d, e[8]; u8 *g = P(u8, 1);
-    memset(g, 0, 16); if (!P(u16, 0)) return 0;
-    w2a(P(u16, 0), -1, s, sizeof s);
-    if (strlen(s) != 38 || sscanf(s, "{%8x-%4x-%4x-%2x%2x-%2x%2x%2x%2x%2x%2x}", &a, &b, &d, e, e + 1, e + 2, e + 3, e + 4, e + 5, e + 6, e + 7) != 11) return 0x800401F3;
-    *(u32 *)g = a; *(u16 *)(g + 4) = (u16)b; *(u16 *)(g + 6) = (u16)d; for (int i = 0; i < 8; i++) g[8 + i] = (u8)e[i];
-    return 0;
-}
-#define f_IIDFromString f_CLSIDFromString
-F(IsEqualGUID) { return !memcmp(P(void, 0), P(void, 1), 16); }
-
 // ======== version: đọc RT_VERSION từ tệp PE trên đĩa ========
 
 static u8 *version_read(const char *win, u32 *size) { // NULL nếu không có; người gọi free
@@ -3190,16 +3017,16 @@ static u8 *version_read(const char *win, u32 *size) { // NULL nếu không có; 
     #define IN(at, len) ((u64)(at) + (len) <= n)
     #define RD32(at) (*(const u32 *)(b + (at)))
     #define RD16(at) (*(const u16 *)(b + (at)))
-    u32 pe = RD32(0x3C); if (b[0] != 'M' || !IN(pe, 264) || RD32(pe) != 0x4550) goto end;
-    u32 opt = pe + 24, dir = opt + (RD16(opt) == 0x20B ? 112 : 96) + 16, rva = RD32(dir), sec = opt + RD16(pe + 20), ns = RD16(pe + 6), root = 0, delta = 0;
-    for (u32 i = 0; i < ns && IN(sec + i * 40, 40); i++) { u32 s = sec + i * 40, va = RD32(s + 12), vs = RD32(s + 8) > RD32(s + 16) ? RD32(s + 8) : RD32(s + 16); if (rva >= va && rva < va + vs) { delta = va - RD32(s + 20); root = rva - delta; } }
+    u32 pe = RD32(0x3C); if (b[0] != 'M' || b[1] != 'Z' || !IN(pe, 264) || RD32(pe) != 0x4550) goto end;
+    u32 opt = pe + 24, dir = opt + (RD16(opt) == 0x20B ? 112 : 96) + 16, rva = RD32(dir), sec = opt + RD16(pe + 20), ns = RD16(pe + 6), root = 0, delta = 0; // pe nhỏ hơn cỡ tệp nên các tổng này không tràn
+    for (u32 i = 0; i < ns && IN(sec + i * 40, 40); i++) { u32 s = sec + i * 40, va = RD32(s + 12), vs = RD32(s + 8) > RD32(s + 16) ? RD32(s + 8) : RD32(s + 16); if (rva >= va && rva - va < vs) { delta = va - RD32(s + 20); root = rva - delta; } }
     u32 at = root; if (!rva || !root) goto end;
     for (int level = 0; level < 3; level++) { // loại 16, rồi mục đầu, rồi ngôn ngữ đầu
         if (!IN(at, 16)) goto end;
         u32 cnt = RD16(at + 12) + RD16(at + 14), hit = 0;
         for (u32 i = 0; i < cnt && IN(at + 16 + i * 8, 8); i++) if (level || RD32(at + 16 + i * 8) == 16) { hit = RD32(at + 20 + i * 8); break; }
         if (!hit) goto end;
-        at = root + (hit & 0x7fffffff);
+        at = root + (hit & 0x7fffffff); if (at < root) goto end;
     }
     if (IN(at, 8)) { u32 off = RD32(at) - delta, len = RD32(at + 4); if (IN(off, len) && len > 92) { r = malloc(len); memcpy(r, b + off, len); *size = len; } }
 end:
@@ -3216,7 +3043,7 @@ AW(VerQueryValue) { // khối: độ dài, độ dài giá trị, loại, tên U
     STR(path, 1); u8 *b = P(u8, 0), *base = b; char name[128];
     for (const char *p = path ? path : "\\";;) {
         while (is_sep(*p)) p++;
-        u16 vlen = *(u16 *)(b + 2), type = *(u16 *)(b + 4); size_t k = wlen((u16 *)(b + 6)); u8 *val = base + round_up((u64)(b - base) + 6 + (k + 1) * 2, 4), *end = b + *(u16 *)b;
+        u16 vlen = *(u16 *)(b + 2), type = *(u16 *)(b + 4); u8 *end = b + *(u16 *)b, *top = base + *(u16 *)base; if (end > top) end = top; size_t k = end > b + 6 ? wnlen((u16 *)(b + 6), (size_t)(end - b - 6) / 2) : 0; u8 *val = base + round_up((u64)(b - base) + 6 + (k + 1) * 2, 4); if (val > end) return fail(c, 13);
         if (!*p) {
             if (w || type != 1) { *P(u64, 2) = (u64)val; if (P(u32, 3)) *P(u32, 3) = vlen; return 1; }
             // bản A: đổi sang UTF-8 ở nửa sau của vùng đệm, cùng chỗ mỗi lần
@@ -3224,7 +3051,7 @@ AW(VerQueryValue) { // khối: độ dài, độ dài giá trị, loại, tên U
             *P(u64, 2) = (u64)t; if (P(u32, 3)) *P(u32, 3) = vlen ? (u32)n + 1 : 0; return 1;
         }
         size_t n = strcspn(p, "\\/"); u8 *kid = base + round_up((u64)(val - base) + (type == 1 ? vlen * 2u : vlen), 4), *hit = NULL;
-        for (; kid + 6 < end && *(u16 *)kid; kid = base + round_up((u64)(kid - base) + *(u16 *)kid, 4)) { w2a((u16 *)(kid + 6), -1, name, sizeof name); if (strlen(name) == n && !cmpin(name, p, n)) { hit = kid; break; } }
+        for (; kid + 8 < end && *(u16 *)kid; kid = base + round_up((u64)(kid - base) + *(u16 *)kid, 4)) { w2a((u16 *)(kid + 6), (i64)wnlen((u16 *)(kid + 6), 64), name, sizeof name); if (strlen(name) == n && !cmpin(name, p, n)) { hit = kid; break; } }
         if (!hit) { if (P(u32, 3)) *P(u32, 3) = 0; return fail(c, E_NORESTYPE); }
         b = hit; p += n;
     }
@@ -3236,14 +3063,14 @@ AW(VerLanguageName) { return str_out(P(void, 1), U32(2), "English (United States
 static u64 enum_modules(Cpu *c) { u64 *o = P(u64, 1); u32 cap = U32(2) / 8, n = 0; for (Module *m = modules; m; m = m->next, n++) if (n < cap) o[n] = m->base; if (main_module && cap) for (u32 i = 1; i < n && i < cap; i++) if (o[i] == main_module->base) { o[i] = o[0]; o[0] = main_module->base; } *P(u32, 3) = n * 8; return 1; }
 F(EnumProcessModules) { return enum_modules(c); }
 F(EnumProcessModulesEx) { return enum_modules(c); }
-F(EnumProcesses) { u32 n = U32(1) >= 4; if (n) *P(u32, 0) = (u32)getpid(); *P(u32, 2) = n * 4; return 1; }
+F(EnumProcesses) { WinProc *v = malloc(256 * sizeof *v); int n = proc_list(v, 256); u32 k = 0; for (; k < (u32)n && k < U32(1) / 4; k++) P(u32, 0)[k] = v[k].pid; free(v); *P(u32, 2) = k * 4; return 1; }
 static u64 module_text(Cpu *c, int i, bool full, bool w) { Module *m = arg(c, i) ? module_at(arg(c, i)) : main_module; if (!m) return fail(c, E_HANDLE); const char *s = m->path, *b = strrchr(s, '\\'); if (!full && b) s = b + 1; u32 cap = U32(i + 2), r = str_out(P(void, i + 1), cap, s, w); return r < cap ? r : cap; }
 AW(GetModuleBaseName) { return module_text(c, 1, false, w); }
 AW(GetModuleFileNameEx) { return module_text(c, 1, true, w); }
 AW(GetMappedFileName) { return module_text(c, 1, true, w); }
 F(GetModuleInformation) { Module *m = module_at(arg(c, 1)); if (!m) return fail(c, E_HANDLE); u64 *o = P(u64, 2); if (U32(3) < 24) return fail(c, E_SMALLBUF); o[0] = m->base; o[1] = (u32)m->size; o[2] = m->entry; return 1; }
 AW(GetProcessImageFileName) { u32 cap = U32(2), r = str_out(P(void, 1), cap, main_module ? main_module->path : "", w); return r < cap ? r : 0; }
-AW(QueryFullProcessImageName) { u32 *n = P(u32, 3), cap = *n, r = str_out(P(void, 2), cap, main_module ? main_module->path : "", w); if (r >= cap) return fail(c, E_SMALLBUF); *n = r; return 1; }
+AW(QueryFullProcessImageName) { WinProc o; const char *path = proc_info(arg(c, 0), &o) ? o.path : main_module ? main_module->path : ""; u32 *n = P(u32, 3), cap = *n, r = str_out(P(void, 2), cap, path, w); if (r >= cap) return fail(c, E_SMALLBUF); *n = r; return 1; }
 F(EmptyWorkingSet) { return 1; }
 F(GetPerformanceInfo) { memset(P(void, 0), 0, U32(1)); return 1; }
 
@@ -3254,10 +3081,12 @@ static const struct { u32 st, err; } nt_err[] = {
     { 0, 0 }, { 0x103, E_PENDING }, { 0x102, E_TIMEOUT }, { 0x80000005, E_MOREDATA }, { 0x80000006, E_NOMOREFILES }, { 0x8000001A, E_NOMOREITEMS }, { 0xC0000001, 31 }, { 0xC0000002, E_FUNCTION }, { 0xC0000003, E_PARAM }, { 0xC0000004, E_BADLENGTH }, { 0xC0000005, E_NOACCESS },
     { 0xC0000008, E_HANDLE }, { 0xC000000D, E_PARAM }, { 0xC000000E, E_NOFILE }, { 0xC000000F, E_NOFILE }, { 0xC0000010, E_FUNCTION }, { 0xC0000011, E_EOF }, { 0xC0000017, E_MEMORY }, { 0xC0000018, E_BADADDR }, { 0xC000001C, E_FUNCTION }, { 0xC0000022, E_ACCESS }, { 0xC0000023, E_SMALLBUF },
     { 0xC0000024, E_HANDLE }, { 0xC0000033, E_NAME }, { 0xC0000034, E_NOFILE }, { 0xC0000035, E_EXISTS }, { 0xC000003A, E_NOPATH }, { 0xC0000043, E_SHARING }, { 0xC0000045, E_PARAM }, { 0xC0000054, E_LOCKED }, { 0xC000007A, 127 }, { 0xC000007B, 193 }, { 0xC000007F, E_DISKFULL }, { 0xC000009A, E_NOSYSRES },
-    { 0xC00000BA, E_ACCESS }, { 0xC00000BB, E_NOTSUPPORTED }, { 0xC0000101, E_NOTEMPTY }, { 0xC0000103, E_NOTADIR }, { 0xC0000120, 995 }, { 0xC0000135, 126 }, { 0xC0000139, 127 }, { 0xC000014B, E_BROKENPIPE }, { 0xC0000225, E_NOTFOUND }, { 0xC00000FD, 1001 },
+    { 0xC00000BA, E_ACCESS }, { 0xC00000BB, E_NOTSUPPORTED }, { 0xC0000101, E_NOTEMPTY }, { 0xC0000103, E_NOTADIR }, { 0xC0000120, 995 }, { 0xC0000135, 126 }, { 0xC0000139, 127 }, { 0xC000014B, E_BROKENPIPE }, { 0xC0000225, E_NOTFOUND }, { 0xC00000FD, 1001 }, { 0xC00000B5, 121 }, { 0xC000013B, 64 }, { 0xC000013C, 64 }, { 0xC000020C, 64 }, { 0xC000020D, 64 },
+    { 0xC0000236, 1225 }, { 0xC000023C, 1231 }, { 0xC000023D, 1232 }, { 0xC0000240, 1235 }, { 0xC0000241, 1236 }, { 0xC00000B1, 231 }, { 0xC00000B0, 233 }, { 0xC00000AC, 231 }, { 0xC00000AD, 230 }, { 0xC00000AE, 231 }, { 0xC00000B2, 535 }, { 0xC00000B3, 536 }, { 0xC00000D9, 232 },
 };
 static u32 to_status(u32 e) { if (!e) return 0; for (size_t i = 0; i < sizeof nt_err / sizeof *nt_err; i++) if (nt_err[i].err == e && nt_err[i].st >> 30 == 3) return nt_err[i].st; return 0xC0000001; }
-F(RtlNtStatusToDosError) { u32 s = U32(0); if (s >> 16 == 0xC007 || s >> 16 == 0x8007) return s & 0xffff; for (size_t i = 0; i < sizeof nt_err / sizeof *nt_err; i++) if (nt_err[i].st == s) return nt_err[i].err; return 317; }
+u32 nt_to_win(u32 s) { if (s >> 16 == 0xC007 || s >> 16 == 0x8007) return s & 0xffff; for (size_t i = 0; i < sizeof nt_err / sizeof *nt_err; i++) if (nt_err[i].st == s) return nt_err[i].err; return 317; }
+F(RtlNtStatusToDosError) { return nt_to_win(U32(0)); }
 #define f_RtlNtStatusToDosErrorNoTeb f_RtlNtStatusToDosError
 F(RtlGetLastWin32Error) { return get_err(c); }
 #define f_RtlSetLastWin32Error f_SetLastError
@@ -3282,7 +3111,7 @@ F(NtQuerySystemInformation) {
 F(NtQueryInformationProcess) {
     u32 cls = U32(1), cap = U32(3), n = 8; u64 v[6] = { 0 };
     switch (cls) {
-    case 0: n = 48; v[0] = 0x103; v[1] = *(u64 *)(c->gs + TEB_PEB); v[2] = cpu_mask(); v[3] = 8; v[4] = (u32)getpid(); v[5] = (u32)getppid(); break;
+    case 0: n = 48; v[0] = 0x103; v[1] = *(u64 *)(c->gs + TEB_PEB); v[2] = cpu_mask(); v[3] = 8; v[4] = (u32)getpid(); v[5] = proc_parent(); break;
     case 7: case 26: break; // cổng gỡ lỗi, WOW64: không
     case 30: return 0xC0000353; // không có đối tượng gỡ lỗi
     case 31: n = 4; v[0] = 1; break;
@@ -3369,16 +3198,12 @@ F(DiscardVirtualMemory) { return 0; }
 F(OfferVirtualMemory) { return 0; }
 F(ReclaimVirtualMemory) { return 0; }
 F(FlushProcessWriteBuffers) { atomic_thread_fence(memory_order_seq_cst); if (syscall(SYS_membarrier, 1, 0)) atomic_thread_fence(memory_order_seq_cst); return 0; } // MEMBARRIER_CMD_GLOBAL: mọi luồng đều thấy các ghi trước đó
-F(GetEnabledXStateFeatures) { return 3; } // x87 và SSE
-F(GetXStateFeaturesMask) { *P(u64, 1) = 3; return 1; }
 AW(GetCompressedFileSize) { STR(p, 0); char h[PMAX]; struct stat st; if (!host_of(c, p, h)) return BAD32; if (stat(h, &st)) return failv(c, path_err(h), BAD32); if (P(u32, 1)) *P(u32, 1) = (u32)((u64)st.st_size >> 32); set_err(c, 0); return (u32)st.st_size; }
 F(ReOpenFile) { // mở lại cùng tệp với quyền khác
     File *f = file_get(c, arg(c, 0), 0); char p[PMAX]; if (!f) return BAD_HANDLE;
     if (f->host) path_win(f->host, p, sizeof p); else *p = 0;
     obj_put(&f->o); return file_open(c, p, U32(1), U32(2), 3, U32(3));
 }
-F(ReadFileEx) { return fail(c, E_NOTSUPPORTED); }
-F(WriteFileEx) { return fail(c, E_NOTSUPPORTED); }
 AW(GetVolumeNameForVolumeMountPoint) { STR(p, 0); int d = drive_of(p); if (d != 'C' && d != 'Z') return fail(c, E_NAME); char t[64]; snprintf(t, sizeof t, "\\\\?\\Volume{56474c00-0000-0000-0000-0000000000%02x}\\", d); if (U32(2) < strlen(t) + 1) return fail(c, E_TOOLONG); str_out(P(void, 1), U32(2), t, w); return 1; }
 AW(GetBinaryType) { STR(p, 0); char h[PMAX]; if (!host_of(c, p, h)) return 0; if (access(h, R_OK)) return fail(c, path_err(h)); *P(u32, 1) = 6; return 1; }
 F(GetProcessIoCounters) { memset(P(void, 1), 0, 48); return 1; }
@@ -3388,14 +3213,8 @@ F(GetProcessInformation) { return fail(c, E_PARAM); }
 F(GetSystemCpuSetInformation) { if (P(u32, 2)) *P(u32, 2) = 0; return fail(c, E_NOTSUPPORTED); }
 F(GetProcessDefaultCpuSets) { if (P(u32, 3)) *P(u32, 3) = 0; return 1; }
 F(SetProcessDefaultCpuSets) { return 1; }
-F(IsProcessInJob) { *P(u32, 2) = 0; return 1; }
 static void bare_free(Obj *o) { free(o); }
 static u64 bare_object(void) { Obj *o = calloc(1, sizeof *o); obj_init(o, OBJ_OTHER, bare_free); return handle_new(o); }
-AW(CreateJobObject) { return bare_object(); }
-F(AssignProcessToJobObject) { return 1; }
-F(SetInformationJobObject) { return 1; }
-F(QueryInformationJobObject) { if (P(void, 2)) memset(P(void, 2), 0, U32(3)); return 1; }
-F(TerminateJobObject) { return fail(c, E_ACCESS); }
 AW(CreateActCtx) { return 0x41435458; }
 F(ActivateActCtx) { if (P(u64, 1)) *P(u64, 1) = 1; return 1; }
 F(DeactivateActCtx) { return 1; }
@@ -3418,10 +3237,6 @@ F(AppPolicyGetProcessTerminationMethod) { *P(u32, 1) = 0; return 0; }
 F(AppPolicyGetThreadInitializationType) { *P(u32, 1) = 0; return 0; }
 F(AppPolicyGetShowDeveloperDiagnostic) { *P(u32, 1) = 0; return 0; }
 F(AppPolicyGetWindowingModel) { *P(u32, 1) = 3; return 0; }
-F(InitializeProcThreadAttributeList) { u64 *n = P(u64, 3), have = *n; *n = 24 + 24ull * U32(1); if (!arg(c, 0) || have < *n) return fail(c, E_SMALLBUF); memset(P(void, 0), 0, *n); return 1; }
-F(UpdateProcThreadAttribute) { return 1; }
-F(DeleteProcThreadAttributeList) { return 0; }
-F(WinExec) { return 2; }
 F(IsSystemResumeAutomatic) { return 0; }
 F(GetDevicePowerState) { *P(u32, 1) = 1; return 1; }
 AW(GetConsoleOriginalTitle) { u32 n = str_out(P(void, 0), U32(1), con_title, w); return n < U32(1) ? n : 0; }
@@ -3508,15 +3323,25 @@ F(OpenFile) {
 }
 
 // Ảnh chụp hệ thống: chỉ thấy tiến trình này, module của nó và luồng đang gọi
-typedef struct { Obj o; u32 flags; int p, m, t; } Snap;
-F(CreateToolhelp32Snapshot) { Snap *s = calloc(1, sizeof *s); obj_init(&s->o, OBJ_OTHER, bare_free); s->flags = U32(0); return handle_new(&s->o); }
-static Snap *snap_get(Cpu *c) { return (Snap *)handle_get(arg(c, 0), OBJ_OTHER); }
-static u64 snap_process(Cpu *c, bool first, bool w) {
+typedef struct { Obj o; u32 flags; int p, m, t, pn, tn; WinProc *procs; u32 *threads; } Snap; // chụp lúc tạo, như Windows
+static void snap_free(Obj *o) { Snap *s = (Snap *)o; free(s->procs); free(s->threads); free(s); }
+F(CreateToolhelp32Snapshot) {
+    u32 fl = U32(0), pid = U32(1);
+    if (fl & 0x18 && pid && pid != (u32)getpid()) return failv(c, 299, BAD_HANDLE); // module của tiến trình khác: không đọc được
+    Snap *s = calloc(1, sizeof *s); obj_init(&s->o, OBJ_OTHER, snap_free); s->flags = fl;
+    if (fl & 2) { s->procs = calloc(256, sizeof *s->procs); s->pn = s->procs ? proc_list(s->procs, 255) : 0; }
+    if (fl & 4) { s->threads = calloc(1024, 4); s->tn = s->threads ? thread_ids(s->threads, 1024) : 0; }
+    return handle_new(&s->o);
+}
+static Snap *snap_get(Cpu *c) { Snap *s = (Snap *)handle_get(arg(c, 0), OBJ_OTHER); if (s && s->o.destroy != snap_free) { obj_put(&s->o); set_err(c, E_HANDLE); return NULL; } return s; }
+static u64 snap_process(Cpu *c, bool first, bool w) { // dòng đầu là explorer.exe, mẹ của chương trình mở từ ngoài
     Snap *s = snap_get(c); u8 *o = P(u8, 1); if (!s) return 0;
     if (first) s->p = 0;
-    int i = s->flags & 2 ? s->p++ : 9; obj_put(&s->o); if (i > 1) return fail(c, E_NOMOREFILES);
-    memset(o + 4, 0, w ? 564 : 300); *(u32 *)(o + 8) = i ? (u32)getpid() : (u32)getppid(); *(u32 *)(o + 28) = 1; *(u32 *)(o + 32) = i ? (u32)getppid() : 1; *(i32 *)(o + 36) = 8;
-    str_out(o + 44, 260, i ? main_module ? main_module->name : "" : "explorer.exe", w); return 1;
+    int i = s->flags & 2 ? s->p++ : 1 << 30; WinProc *q = i && i <= s->pn ? &s->procs[i - 1] : NULL;
+    if (i > s->pn) { obj_put(&s->o); return fail(c, E_NOMOREFILES); }
+    memset(o + 4, 0, w ? 564 : 300); *(u32 *)(o + 8) = q ? q->pid : 4; *(u32 *)(o + 28) = 1; *(u32 *)(o + 32) = q ? q->parent : 0; *(i32 *)(o + 36) = 8;
+    const char *n = q ? strrchr(q->path, '\\') : NULL;
+    str_out(o + 44, 260, q ? n ? n + 1 : q->path : "explorer.exe", w); obj_put(&s->o); return 1;
 }
 F(Process32First) { return snap_process(c, true, false); }
 F(Process32Next) { return snap_process(c, false, false); }
@@ -3536,7 +3361,13 @@ F(Module32First) { return snap_module(c, true, false); }
 F(Module32Next) { return snap_module(c, false, false); }
 F(Module32FirstW) { return snap_module(c, true, true); }
 F(Module32NextW) { return snap_module(c, false, true); }
-static u64 snap_thread(Cpu *c, bool first) { Snap *s = snap_get(c); u32 *o = P(u32, 1); if (!s) return 0; if (first) s->t = 0; int i = s->flags & 4 ? s->t++ : 1; obj_put(&s->o); if (i || !self) return fail(c, E_NOMOREFILES); o[1] = 0; o[2] = self->id; o[3] = (u32)getpid(); o[4] = 8; o[5] = o[6] = 0; return 1; }
+static u64 snap_thread(Cpu *c, bool first) {
+    Snap *s = snap_get(c); u32 *o = P(u32, 1); if (!s) return 0;
+    if (first) s->t = 0;
+    int i = s->t++; u32 id = i < s->tn ? s->threads[i] : 0; obj_put(&s->o);
+    if (!id) return fail(c, E_NOMOREFILES);
+    o[1] = 0; o[2] = id; o[3] = (u32)getpid(); o[4] = 8; o[5] = o[6] = 0; return 1;
+}
 F(Thread32First) { return snap_thread(c, true); }
 F(Thread32Next) { return snap_thread(c, false); }
 
@@ -3563,19 +3394,12 @@ F(StrCpyW) { return f_lstrcpyW(c); }
 F(StrCatW) { return f_lstrcatW(c); }
 F(StrCpyNW) { return f_lstrcpynW(c); }
 AW(StrTrim) { STR(s, 0); STR(set, 1); char t[PMAX]; if (!s || !set) return 0; size_t a = strspn(s, set), n = strlen(s); while (n > a && strchr(set, s[n - 1])) n--; if (n - a == strlen(s)) return 0; snprintf(t, sizeof t, "%.*s", (int)(n - a), s + a); str_out(P(void, 0), PMAX, t, w); return 1; }
-AW(SHGetValue) { STR(p, 1); STR(n, 2); REG_BEGIN(k, arg(c, 0)); if (!rc) { Key *t = key_walk(k, p, false, NULL); Val *v = t ? val_find(t, n) : NULL; rc = v ? val_out(v, P(u32, 3), P(void, 4), P(u32, 5), w) : E_NOFILE; } REG_END(); }
-AW(SHSetValue) { STR(p, 1); STR(n, 2); REG_BEGIN(k, arg(c, 0)); if (!rc) rc = reg_store(key_walk(k, p, true, NULL), n, U32(3), P(void, 4), U32(5), w); REG_END(); }
-AW(SHDeleteKey) { return reg_delete(c, w, true); }
 
 // ======== shell32: phần thêm ========
 
 AW(Shell_NotifyIcon) { return 1; }
 AW(SHBrowseForFolder) { return 0; }
-AW(SHGetPathFromIDList) { return 0; }
-F(SHGetSpecialFolderLocation) { if (P(u64, 2)) *P(u64, 2) = 0; return 0x80004005; }
-F(SHGetFolderLocation) { if (P(u64, 4)) *P(u64, 4) = 0; return 0x80004005; }
 F(SHGetDesktopFolder) { *P(u64, 0) = 0; return 0x80004005; }
-F(SHParseDisplayName) { if (P(u64, 2)) *P(u64, 2) = 0; return 0x80004005; }
 F(SHOpenFolderAndSelectItems) { return 0x80004005; }
 F(SHCreateItemFromParsingName) { if (P(u64, 3)) *P(u64, 3) = 0; return 0x80004005; }
 F(SHGetPropertyStoreForWindow) { if (P(u64, 2)) *P(u64, 2) = 0; return 0x80004005; }
@@ -3583,35 +3407,6 @@ F(SHAppBarMessage) { return 0; }
 F(SHGetStockIconInfo) { return 0x80004005; }
 AW(ExtractIcon) { return 0; }
 AW(ExtractIconEx) { return 0; }
-AW(FindExecutable) { return 31; }
-
-// ======== ole32: phần thêm ========
-
-#define f_StringFromIID f_StringFromCLSID
-F(CLSIDFromProgID) { memset(P(void, 1), 0, 16); return 0x800401F3; }
-F(RegisterDragDrop) { return 0; }
-F(RevokeDragDrop) { return 0; }
-F(CoRegisterMessageFilter) { if (P(u64, 1)) *P(u64, 1) = 0; return 0; }
-F(CoLockObjectExternal) { return 0; }
-F(CoDisconnectObject) { return 0; }
-F(CoSetProxyBlanket) { return 0; }
-F(CoGetCurrentProcess) { return (u32)getpid(); }
-F(CreateStreamOnHGlobal) { *P(u64, 2) = 0; return 0x80004001; }
-F(OleFlushClipboard) { return 0; }
-
-// ======== oleaut32 ========
-
-static u64 bstr(const void *s, u32 bytes) { u8 *p = heap_alloc(&proc_heap, bytes + 20ull, false); if (!p) return 0; p += 16; ((u32 *)p)[-1] = bytes; if (s) memcpy(p, s, bytes); p[bytes] = p[bytes + 1] = 0; return (u64)p; } // độ dài nằm ngay trước chữ
-static void bstr_free(u64 s) { if (s) heap_free(&proc_heap, (u8 *)s - 16); }
-F(SysAllocString) { return arg(c, 0) ? bstr(P(void, 0), (u32)wlen(P(u16, 0)) * 2) : 0; }
-F(SysAllocStringLen) { return bstr(P(void, 0), U32(1) * 2); }
-F(SysAllocStringByteLen) { return bstr(P(void, 0), U32(1)); }
-F(SysFreeString) { bstr_free(arg(c, 0)); return 0; }
-F(SysStringLen) { return arg(c, 0) ? P(u32, 0)[-1] / 2 : 0; }
-F(SysStringByteLen) { return arg(c, 0) ? P(u32, 0)[-1] : 0; }
-F(SysReAllocString) { u64 n = arg(c, 1) ? bstr(P(void, 1), (u32)wlen(P(u16, 1)) * 2) : 0; bstr_free(*P(u64, 0)); *P(u64, 0) = n; return 1; }
-F(VariantInit) { memset(P(void, 0), 0, 24); return 0; }
-F(VariantClear) { u8 *v = P(u8, 0); if (*(u16 *)v == 8) bstr_free(*(u64 *)(v + 8)); memset(v, 0, 24); return 0; }
 
 // ======== ntdll: phần thêm ========
 
@@ -3621,7 +3416,7 @@ static u64 nt_rw(Cpu *c, bool wr) {
     if (!file_rw(c, arg(c, 0), P(void, 5), n, &got, at ? &ov : NULL, wr)) st = to_status(get_err(c));
     else if (!wr && n && !got) st = 0xC0000011;
     set_err(c, old); io[0] = st; io[1] = got;
-    if (arg(c, 1)) event_set(c, arg(c, 1));
+    if (arg(c, 1)) signal_handle(arg(c, 1));
     return st;
 }
 F(NtReadFile) { return nt_rw(c, false); }
@@ -3638,8 +3433,9 @@ static u64 nt_open(Cpu *c, u32 share, u32 disp, u32 opt, u32 attr) {
     if (opt & 0x41) { struct stat st; File *f = (File *)handle_get(h, OBJ_FILE); fstat(f->fd, &st); obj_put(&f->o); bool dir = S_ISDIR(st.st_mode); if (dir != !!(opt & 1)) { handle_close(h); return dir ? 0xC00000BA : 0xC0000103; } }
     *P(u64, 0) = h; io[0] = 0; io[1] = e == E_EXISTS || disp == 1 ? 1 : 2; return 0;
 }
-F(NtCreateFile) { return nt_open(c, U32(6), U32(7), U32(8), U32(5)); }
-F(NtOpenFile) { return nt_open(c, U32(4), 1, U32(5), 0); }
+static bool nt_pipe_open(Cpu *c, u64 *out, u32 access, u32 opt, u64 *r); // nt_core_more.h
+F(NtCreateFile) { u64 r; return nt_pipe_open(c, P(u64, 0), U32(1), U32(8), &r) ? r : nt_open(c, U32(6), U32(7), U32(8), U32(5)); }
+F(NtOpenFile) { u64 r; return nt_pipe_open(c, P(u64, 0), U32(1), U32(5), &r) ? r : nt_open(c, U32(4), 1, U32(5), 0); }
 // Lớp thông tin của tệp: Go và vài bộ cài gọi thẳng ntdll
 F(NtQueryInformationFile) {
     u64 *io = P(u64, 1); u8 *b = P(u8, 2); u32 n = U32(3), k = U32(4), old = get_err(c); struct stat st;
@@ -3682,6 +3478,9 @@ F(NtSetInformationFile) {
 // ======== bảng xuất ========
 
 #define R(d, n) { d, #n, f_##n, NULL },
+#include "nt_core_ext.h"
+#include "nt_core_shell.h"
+#include "nt_core_more.h"
 #define K(n) R("kernel32", n)
 #define K2(n) K(n##A) K(n##W)
 #define V(n) R("advapi32", n)
@@ -3699,11 +3498,9 @@ F(NtSetInformationFile) {
 #define L2(n) L(n##A) L(n##W)
 #define S(n) R("shell32", n)
 #define S2(n) S(n##A) S(n##W)
-#define O(n) R("ole32", n)
 #define E(n) R("version", n)
 #define E2(n) E(n##A) E(n##W)
 #define ZW(n) { "ntdll", "Zw" #n, f_Nt##n, NULL },
-#define OA(n) R("oleaut32", n)
 const Api api_core[] = {
     K(CloseHandle) K(DuplicateHandle) K(GetHandleInformation) K(SetHandleInformation) K(CompareObjectHandles) K(VirtualAlloc) K(VirtualAllocEx) K(VirtualFree) K(VirtualFreeEx) K(VirtualProtect)
     K(VirtualProtectEx) K(VirtualQuery) K(VirtualQueryEx) K(VirtualLock) K(VirtualUnlock) K(PrefetchVirtualMemory) K(FlushInstructionCache) K(GetLargePageMinimum) K(GetWriteWatch) K(ResetWriteWatch)
@@ -3714,15 +3511,15 @@ const Api api_core[] = {
     K(GetOverlappedResult) K(GetOverlappedResultEx) K(CancelIo) K(CancelIoEx) K(CancelSynchronousIo) K(CreateIoCompletionPort) K(PostQueuedCompletionStatus) K(GetQueuedCompletionStatus)
     K(GetQueuedCompletionStatusEx) K(SetFileCompletionNotificationModes) K(SetFilePointer) K(SetFilePointerEx) K(GetFileSize) K(GetFileSizeEx) K(GetFileType) K(FlushFileBuffers) K(SetEndOfFile)
     K(SetFileValidData) K(LockFile) K(UnlockFile) K(LockFileEx) K(UnlockFileEx) K(GetFileTime) K(SetFileTime) K(GetFileInformationByHandle) K2(FindFirstFile) K2(FindFirstFileEx) K2(FindNextFile)
-    K(FindClose) K2(FindFirstChangeNotification) K(ReadDirectoryChangesW) K(FindFirstStreamW) K2(DeleteFile) K2(RemoveDirectory) K2(CreateDirectory) K2(CreateDirectoryEx) K2(MoveFile) K2(MoveFileEx)
+    K(FindClose) K2(DeleteFile) K2(RemoveDirectory) K2(CreateDirectory) K2(CreateDirectoryEx) K2(MoveFile) K2(MoveFileEx)
     K2(MoveFileWithProgress) K2(CopyFile) K2(CopyFileEx) K2(ReplaceFile) K2(CreateHardLink) K2(CreateSymbolicLink) K2(GetFileAttributes) K2(GetFileAttributesEx) K2(SetFileAttributes)
     K(GetFileInformationByHandleEx) K(SetFileInformationByHandle) K2(GetFinalPathNameByHandle) K2(GetDriveType) K(GetLogicalDrives) K2(GetLogicalDriveStrings) K2(GetDiskFreeSpaceEx)
-    K2(GetDiskFreeSpace) K2(GetVolumeInformation) K(GetVolumeInformationByHandleW) K2(GetVolumePathName) K2(SetVolumeLabel) K2(QueryDosDevice) K(CreatePipe) K(PeekNamedPipe) K2(CreateNamedPipe) K2(WaitNamedPipe)
-    K(SetNamedPipeHandleState) K(DeviceIoControl) K2(CreateFileMapping) K(CreateFileMapping2) K(CreateFileMappingFromApp) K2(OpenFileMapping) K(MapViewOfFile) K(MapViewOfFileEx)
+    K2(GetDiskFreeSpace) K2(GetVolumeInformation) K(GetVolumeInformationByHandleW) K2(GetVolumePathName) K2(SetVolumeLabel) K2(QueryDosDevice)
+    K(DeviceIoControl) K2(CreateFileMapping) K(CreateFileMapping2) K(CreateFileMappingFromApp) K2(OpenFileMapping) K(MapViewOfFile) K(MapViewOfFileEx)
     K(MapViewOfFileFromApp) K(UnmapViewOfFile) K(UnmapViewOfFileEx) K(UnmapViewOfFile2) K(FlushViewOfFile) K(GetStdHandle) K(SetStdHandle) K2(WriteConsole) K2(ReadConsole) K(GetConsoleMode)
     K(SetConsoleMode) K(GetConsoleScreenBufferInfo) K(GetConsoleScreenBufferInfoEx) K(GetLargestConsoleWindowSize) K(GetConsoleCursorInfo) K(SetConsoleCursorInfo) K(SetConsoleTextAttribute)
     K(SetConsoleCursorPosition) K2(FillConsoleOutputCharacter) K(FillConsoleOutputAttribute) K(GetNumberOfConsoleInputEvents) K2(ReadConsoleInput) K2(PeekConsoleInput) K(FlushConsoleInputBuffer)
-    K(GetConsoleCP) K(GetConsoleOutputCP) K(SetConsoleCP) K(SetConsoleOutputCP) K2(SetConsoleTitle) K2(GetConsoleTitle) K(SetConsoleCtrlHandler) K(GenerateConsoleCtrlEvent) K(AllocConsole)
+    K(GetConsoleCP) K(GetConsoleOutputCP) K(SetConsoleCP) K(SetConsoleOutputCP) K2(SetConsoleTitle) K2(GetConsoleTitle)   K(AllocConsole)
     K(FreeConsole) K(AttachConsole) K(GetConsoleWindow) K(GetConsoleProcessList) K(SetConsoleScreenBufferSize) K(SetConsoleWindowInfo) K(SetConsoleActiveScreenBuffer) K(GetCurrentConsoleFontEx)
     K(SetCurrentConsoleFontEx) K2(OutputDebugString) K(GetSystemTimeAsFileTime) K(GetSystemTimePreciseAsFileTime) K(GetSystemTime) K(GetLocalTime) K(SetSystemTime) K(SetLocalTime)
     K(FileTimeToSystemTime) K(SystemTimeToFileTime) K(FileTimeToLocalFileTime) K(LocalFileTimeToFileTime) K(SystemTimeToTzSpecificLocalTime) K(TzSpecificLocalTimeToSystemTime) K(CompareFileTime)
@@ -3730,7 +3527,7 @@ const Api api_core[] = {
     K(QueryPerformanceFrequency) K(QueryInterruptTime) K(QueryUnbiasedInterruptTime) K(GetTickCount) K(GetTickCount64) K(GetSystemTimeAdjustment) K2(GetDateFormat) K2(GetTimeFormat) K(GetDateFormatEx)
     K(GetTimeFormatEx) K2(GetEnvironmentVariable) K2(SetEnvironmentVariable) K(GetEnvironmentStrings) K(GetEnvironmentStringsA) K(GetEnvironmentStringsW) K2(FreeEnvironmentStrings)
     K2(ExpandEnvironmentStrings) K2(GetTempPath) K2(GetTempPath2) K2(GetTempFileName) K2(GetWindowsDirectory) K2(GetSystemWindowsDirectory) K2(GetSystemDirectory) K2(GetSystemWow64Directory)
-    K2(GetComputerName) K2(GetComputerNameEx) K(ExitProcess) K(TerminateProcess) K(GetCurrentProcess) K(GetCurrentProcessId) K(GetProcessId) K(OpenProcess) K(GetExitCodeProcess) K2(CreateProcess)
+    K2(GetComputerName) K2(GetComputerNameEx) K(ExitProcess) K(GetCurrentProcess) K(GetCurrentProcessId)
     K(GetStartupInfoA) K(GetStartupInfoW) K(GetCommandLineA) K(GetCommandLineW) K(IsDebuggerPresent) K(CheckRemoteDebuggerPresent) K(GetProcessHandleCount) K(GetProcessVersion) K(SetErrorMode)
     K(GetErrorMode) K(SetThreadErrorMode) K(GetThreadErrorMode) K(GetLastError) K(SetLastError) K(GetProcessTimes) K(GetSystemTimes) K(GetProcessAffinityMask) K(SetProcessAffinityMask)
     K(GetPriorityClass) K(SetPriorityClass) K(SetProcessPriorityBoost) K(GetProcessPriorityBoost) K(SetProcessWorkingSetSize) K(GetProcessWorkingSetSize) K(ProcessIdToSessionId)
@@ -3740,8 +3537,8 @@ const Api api_core[] = {
     K(GetMaximumProcessorGroupCount) K(GetNumaHighestNodeNumber) K(GetNumaNodeProcessorMask) K(GetNumaProcessorNode) K(GetLogicalProcessorInformation) K(GetLogicalProcessorInformationEx)
     K(IsProcessorFeaturePresent) K(IsWow64Process) K(IsWow64Process2) K(Wow64DisableWow64FsRedirection) K(Wow64RevertWow64FsRedirection) K(GetVersion) K2(GetVersionEx) K(VerSetConditionMask)
     K2(VerifyVersionInfo) K(GetProductInfo) K(GetCurrentPackageId) K(GetCurrentPackageFullName) K(GetCurrentPackageFamilyName) K2(GetFirmwareEnvironmentVariable) K(GetFirmwareType)
-    K(GetSystemFirmwareTable) K(EncodePointer) K(DecodePointer) K(EncodeSystemPointer) K(DecodeSystemPointer) K(EncodeRemotePointer) K(DecodeRemotePointer) K2(SetDllDirectory) K2(GetDllDirectory)
-    K(SetDefaultDllDirectories) K(AddDllDirectory) K(RemoveDllDirectory) K(SetSearchPathMode) K(MulDiv) K(Beep) K2(SearchPath) K2(FormatMessage) K(MultiByteToWideChar) K(WideCharToMultiByte) K(GetACP)
+    K(GetSystemFirmwareTable) K(EncodePointer) K(DecodePointer) K(EncodeSystemPointer) K(DecodeSystemPointer) K(EncodeRemotePointer) K(DecodeRemotePointer)
+    K(SetSearchPathMode) K(MulDiv) K(Beep) K2(SearchPath) K2(FormatMessage) K(MultiByteToWideChar) K(WideCharToMultiByte) K(GetACP)
     K(GetOEMCP) K(IsValidCodePage) K(GetCPInfo) K2(GetCPInfoEx) K(IsDBCSLeadByte) K(IsDBCSLeadByteEx) K(GetStringTypeW) K(GetStringTypeExW) K(GetStringTypeA) K(GetStringTypeExA) K(CompareStringW)
     K(CompareStringEx) K(CompareStringA) K(CompareStringOrdinal) K(FindStringOrdinal) K(LCMapStringW) K(LCMapStringEx) K(LCMapStringA) K(FoldStringW) K(IsNormalizedString) K(NormalizeString)
     K2(GetLocaleInfo) K(GetLocaleInfoEx) K2(SetLocaleInfo) K(GetUserDefaultLCID) K(GetUserDefaultLocaleName) K(LCIDToLocaleName) K(LocaleNameToLCID) K(ResolveLocaleName) K(IsValidLocale)
@@ -3752,26 +3549,26 @@ const Api api_core[] = {
     K(GetSystemDefaultLCID) K(GetThreadLocale) K(GetUserDefaultLangID) K(GetSystemDefaultLangID) K(GetUserDefaultUILanguage) K(GetSystemDefaultUILanguage) K(GetThreadUILanguage)
     K(GetSystemDefaultLocaleName) K(GetSystemPreferredUILanguages) K(GetThreadPreferredUILanguages) K(GetProcessPreferredUILanguages) K(SetProcessPreferredUILanguages) K(VirtualAllocExNuma)
     K(MapViewOfFileExNuma) K(RestoreLastError) K(SetProcessWorkingSetSizeEx) K(IsValidUILanguage) K(AreFileApisANSI) K(SetFileApisToANSI) K(SetFileApisToOEM) K(SetHandleCount) K(DiscardVirtualMemory)
-    K(OfferVirtualMemory) K(ReclaimVirtualMemory) K(FlushProcessWriteBuffers) K(GetEnabledXStateFeatures) K(GetXStateFeaturesMask) K2(GetCompressedFileSize) K(ReOpenFile) K(ReadFileEx) K(WriteFileEx)
+    K(OfferVirtualMemory) K(ReclaimVirtualMemory) K(FlushProcessWriteBuffers)   K2(GetCompressedFileSize) K(ReOpenFile)
     K2(GetVolumeNameForVolumeMountPoint) K2(GetBinaryType) K(GetProcessIoCounters) K(QueryProcessCycleTime) K(GetProcessGroupAffinity) K(GetProcessInformation) K(GetSystemCpuSetInformation)
-    K(GetProcessDefaultCpuSets) K(SetProcessDefaultCpuSets) K(IsProcessInJob) K2(CreateJobObject) K(AssignProcessToJobObject) K(SetInformationJobObject) K(QueryInformationJobObject)
-    K(TerminateJobObject) K2(CreateActCtx) K(ActivateActCtx) K(DeactivateActCtx) K(ReleaseActCtx) K(AddRefActCtx) K(GetCurrentActCtx) K(QueryActCtxW) K2(FindActCtxSectionString) K(PowerCreateRequest)
+    K(GetProcessDefaultCpuSets) K(SetProcessDefaultCpuSets)
+    K2(CreateActCtx) K(ActivateActCtx) K(DeactivateActCtx) K(ReleaseActCtx) K(AddRefActCtx) K(GetCurrentActCtx) K(QueryActCtxW) K2(FindActCtxSectionString) K(PowerCreateRequest)
     K(PowerSetRequest) K(PowerClearRequest) K(UnregisterApplicationRestart) K(RegisterApplicationRecoveryCallback) K(WerSetFlags) K(WerGetFlags) K(WerRegisterMemoryBlock) K(WerRegisterFile)
     K(WerRegisterRuntimeExceptionModule) K(AppPolicyGetProcessTerminationMethod) K(AppPolicyGetThreadInitializationType) K(AppPolicyGetShowDeveloperDiagnostic) K(AppPolicyGetWindowingModel)
-    K(InitializeProcThreadAttributeList) K(UpdateProcThreadAttribute) K(DeleteProcThreadAttributeList) K(WinExec) K(IsSystemResumeAutomatic) K(GetDevicePowerState) K2(GetConsoleOriginalTitle)
+    K(IsSystemResumeAutomatic) K(GetDevicePowerState) K2(GetConsoleOriginalTitle)
     K(GetConsoleDisplayMode) K(GetNumberOfConsoleMouseButtons) K(SetConsoleScreenBufferInfoEx) K(CreateConsoleScreenBuffer) K2(ScrollConsoleScreenBuffer) K2(WriteConsoleInput) K2(ReadConsoleOutput)
     K2(ReadConsoleOutputCharacter) K(WriteConsoleOutputAttribute) K2(WriteConsoleOutputCharacter) K2(WriteConsoleOutput) K2(EnumDateFormats) K2(EnumTimeFormats) K2(EnumUILanguages) K(GetNLSVersion)
     K(GetNLSVersionEx) K(IsNLSDefinedString) K(GetUserDefaultGeoName) K(GetCalendarInfoEx) K(FindNLSString) K(FindNLSStringEx) K2(GlobalAddAtom) K2(GlobalFindAtom) K2(AddAtom) K2(FindAtom)
     K(GlobalDeleteAtom) K(DeleteAtom) K2(GlobalGetAtomName) K2(GetAtomName) K(_lopen) K(_lcreat) K(_lclose) K(_lread) K(_lwrite) K(_llseek) K(_hread) K(_hwrite) K(OpenFile) K(CreateToolhelp32Snapshot)
     K(Process32First) K(Process32Next) K(Process32FirstW) K(Process32NextW) K(Module32First) K(Module32Next) K(Module32FirstW) K(Module32NextW) K(Thread32First) K(Thread32Next)
-    V2(GetUserName) V2(RegOpenKeyEx) V2(RegOpenKey) V2(RegCreateKeyEx) V2(RegCreateKey) V(RegOpenCurrentUser) V(RegCloseKey) V(RegFlushKey) V(RegNotifyChangeKeyValue) V(RegDisablePredefinedCache)
-    V2(RegQueryValueEx) V2(RegQueryValue) V2(RegGetValue) V2(RegSetValueEx) V2(RegSetKeyValue) V2(RegSetValue) V2(RegDeleteValue) V2(RegDeleteKeyValue) V2(RegDeleteKey) V2(RegDeleteKeyEx)
-    V2(RegDeleteTree) V2(RegEnumKeyEx) V2(RegEnumKey) V2(RegEnumValue) V2(RegQueryInfoKey) V2(RegLoadKey) V2(RegConnectRegistry) V(SystemFunction036) V2(CryptAcquireContext) V(CryptReleaseContext)
-    V(CryptGenRandom) V(OpenProcessToken) V(OpenThreadToken) V(GetTokenInformation) V2(LookupPrivilegeValue) V(AdjustTokenPrivileges) V(CheckTokenMembership) V(PrivilegeCheck) V(GetLengthSid)
-    V(IsValidSid) V(EqualSid) V(CopySid) V(AllocateAndInitializeSid) V(FreeSid) V(InitializeSid) V(GetSidSubAuthority) V(GetSidSubAuthorityCount) V(GetSidLengthRequired) V(ConvertSidToStringSidW)
-    V(InitializeSecurityDescriptor) V(SetSecurityDescriptorDacl) V(SetSecurityDescriptorOwner) V(SetSecurityDescriptorGroup) V(SetSecurityDescriptorSacl) V(IsValidSecurityDescriptor) V(InitializeAcl)
-    V(AddAccessAllowedAce) V2(ConvertStringSecurityDescriptorToSecurityDescriptor) V2(SetFileSecurity) V2(SetEntriesInAcl) V2(SetNamedSecurityInfo) V(SetSecurityInfo) V2(OpenSCManager) V2(OpenService)
-    V(CloseServiceHandle) V2(RegisterEventSource) V(DeregisterEventSource) V2(ReportEvent) V(EventRegister) V(EventUnregister) V(EventWrite) V(EventWriteTransfer) V(EventSetInformation)
+    V2(GetUserName)
+   
+    V(SystemFunction036)
+   
+    V(ConvertSidToStringSidW)
+   
+   
+    V2(RegisterEventSource) V(DeregisterEventSource) V2(ReportEvent) V(EventRegister) V(EventUnregister) V(EventWrite) V(EventWriteTransfer) V(EventSetInformation)
     V(EventEnabled) V(EventProviderEnabled) V(EventActivityIdControl)
     U2(GetUserNameEx)
     I(GetProcessMemoryInfo) I(EnumProcessModules) I(EnumProcessModulesEx) I(EnumProcesses) I2(GetModuleBaseName) I2(GetModuleFileNameEx) I2(GetMappedFileName) I(GetModuleInformation)
@@ -3786,26 +3583,27 @@ const Api api_core[] = {
     N(RtlEqualUnicodeString) N(RtlUpcaseUnicodeChar) N(RtlDowncaseUnicodeChar) N(RtlAllocateHeap) N(RtlFreeHeap) N(RtlReAllocateHeap) N(RtlSizeHeap) N(RtlValidateHeap) N(RtlZeroMemory)
     N(RtlFillMemory) N(RtlMoveMemory) N(RtlCopyMemory) N(RtlCompareMemory) N(RtlRandomEx) N(RtlRandom) N(RtlUniform) N(RtlTimeToSecondsSince1970) N(RtlSecondsSince1970ToTime)
     N(RtlFlushSecureMemoryCache) N(NtReadFile) N(NtWriteFile) N(NtCreateFile) N(NtOpenFile) N(NtQueryInformationFile) N(NtSetInformationFile) N(RtlGetNativeSystemInformation)
-    B(BCryptGenRandom) B(BCryptOpenAlgorithmProvider) B(BCryptCloseAlgorithmProvider)
+   
     BP(ProcessPrng)
     L2(PathFileExists) L2(PathIsDirectory) L2(PathFindFileName) L2(PathFindExtension) L2(PathCombine) L2(PathAppend) L2(PathCanonicalize) L2(PathRemoveFileSpec) L2(PathRemoveExtension)
     L2(PathRenameExtension) L2(PathAddExtension) L2(PathAddBackslash) L2(PathRemoveBackslash) L2(PathStripPath) L2(PathIsRelative) L2(PathIsRoot) L2(PathIsUNC) L2(PathMatchSpec) L2(PathQuoteSpaces)
     L2(PathUnquoteSpaces) L2(PathStripToRoot) L2(PathGetDriveNumber) L(StrStrW) L(StrStrIW) L(StrStrA) L(StrStrIA) L(StrChrW) L(StrChrA) L(StrRChrW) L2(StrCmpI) L(StrCmpW) L2(StrCmpN) L2(StrCmpNI)
     L(StrCmpLogicalW) L2(StrToInt) L2(StrToIntEx) L2(StrDup) L2(PathGetArgs) L2(PathIsDirectoryEmpty) L2(PathIsFileSpec) L2(PathRemoveBlanks) L2(PathRelativePathTo) L(StrFormatByteSizeA)
-    L(StrFormatByteSizeW) L(StrFormatByteSize64A) L(StrCpyW) L(StrCatW) L(StrCpyNW) L2(StrTrim) L2(SHGetValue) L2(SHSetValue) L2(SHDeleteKey)
+    L(StrFormatByteSizeW) L(StrFormatByteSize64A) L(StrCpyW) L(StrCatW) L(StrCpyNW) L2(StrTrim)
     S(StrStrW) S(StrStrIW) S(StrStrA) S(StrStrIA) S(StrChrW) S(StrChrA) S(StrRChrW) S2(StrCmpN) S2(StrCmpNI) S2(SHGetFolderPath) S2(SHGetSpecialFolderPath) S(SHGetKnownFolderPath)
-    S2(SHCreateDirectoryEx) S(SHCreateDirectory) S2(ShellExecute) S2(ShellExecuteEx) S2(SHGetFileInfo) S2(SHFileOperation) S(SHGetMalloc) S(SHChangeNotify) S(IsUserAnAdmin)
-    S(SetCurrentProcessExplicitAppUserModelID) S(CommandLineToArgvW) S2(Shell_NotifyIcon) S2(SHBrowseForFolder) S2(SHGetPathFromIDList) S(SHGetSpecialFolderLocation) S(SHGetFolderLocation)
-    S(SHGetDesktopFolder) S(SHParseDisplayName) S(SHOpenFolderAndSelectItems) S(SHCreateItemFromParsingName) S(SHGetPropertyStoreForWindow) S(SHAppBarMessage) S(SHGetStockIconInfo) S2(ExtractIcon)
-    S2(ExtractIconEx) S2(FindExecutable)
-    O(CoInitializeEx) O(CoInitialize) O(CoUninitialize) O(OleInitialize) O(OleUninitialize) O(CoInitializeSecurity) O(CoTaskMemAlloc) O(CoTaskMemFree) O(CoTaskMemRealloc) O(CoCreateGuid)
-    O(CoCreateInstance) O(CoCreateInstanceEx) O(CoGetClassObject) O(CoFreeUnusedLibraries) O(CoGetApartmentType) O(PropVariantClear) O(StringFromGUID2) O(StringFromCLSID) O(CLSIDFromString)
-    O(IIDFromString) O(IsEqualGUID) O(StringFromIID) O(CLSIDFromProgID) O(RegisterDragDrop) O(RevokeDragDrop) O(CoRegisterMessageFilter) O(CoLockObjectExternal) O(CoDisconnectObject)
-    O(CoSetProxyBlanket) O(CoGetCurrentProcess) O(CreateStreamOnHGlobal) O(OleFlushClipboard)
+    S2(SHCreateDirectoryEx) S(SHCreateDirectory) S(SHChangeNotify)
+    S(CommandLineToArgvW) S2(Shell_NotifyIcon) S2(SHBrowseForFolder)
+    S(SHGetDesktopFolder) S(SHOpenFolderAndSelectItems) S(SHCreateItemFromParsingName) S(SHGetPropertyStoreForWindow) S(SHAppBarMessage) S(SHGetStockIconInfo) S2(ExtractIcon)
+    S2(ExtractIconEx)
     E2(GetFileVersionInfoSize) E2(GetFileVersionInfoSizeEx) E2(GetFileVersionInfo) E2(GetFileVersionInfoEx) E2(VerQueryValue) E2(VerLanguageName)
     ZW(Close) ZW(QuerySystemInformation) ZW(QueryInformationProcess) ZW(SetInformationProcess) ZW(AllocateVirtualMemory) ZW(FreeVirtualMemory) ZW(ProtectVirtualMemory) ZW(QueryVirtualMemory)
     ZW(FlushInstructionCache) ZW(QueryPerformanceCounter) ZW(QuerySystemTime) ZW(QueryTimerResolution) ZW(SetTimerResolution) ZW(TerminateProcess) ZW(ReadFile) ZW(WriteFile) ZW(CreateFile)
     ZW(OpenFile)
-    OA(SysAllocString) OA(SysAllocStringLen) OA(SysAllocStringByteLen) OA(SysFreeString) OA(SysStringLen) OA(SysStringByteLen) OA(SysReAllocString) OA(VariantInit) OA(VariantClear)
+    REG_TABLE
+    CRYPT_TABLE
+    SEC_TABLE
+    EXT_TABLE
+    SHELL_TABLE
+    MORE_TABLE
     { NULL, NULL, NULL, NULL }
 };

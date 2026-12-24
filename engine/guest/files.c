@@ -163,10 +163,44 @@ static void async(void) {
     T("ghi xong báo qua cổng hoàn tất", io && (r || GetLastError() == ERROR_IO_PENDING) && GetQueuedCompletionStatus(io, &n, &key, &po, 1000) && po == &o && key == 77 && n == 2); CloseHandle(io); CloseHandle(h);
 }
 
+// ReadDirectoryChangesW, FindFirstChangeNotification, ReadFileEx
+static BOOL saw(BYTE *b, DWORD n, DWORD action, const wchar_t *name) { for (DWORD at = 0; n;) { FILE_NOTIFY_INFORMATION *i = (void *)(b + at); if (i->Action == action && i->FileNameLength == wcslen(name) * 2 && !memcmp(i->FileName, name, i->FileNameLength)) return TRUE; if (!i->NextEntryOffset) break; at += i->NextEntryOffset; } return FALSE; }
+static DWORD WINAPI late_write(void *a) { Sleep(60); put(a, "x"); return 0; }
+static LONG done_n; static DWORD done_err, done_bytes; static void *done_ov;
+static void CALLBACK on_done(DWORD e, DWORD n, OVERLAPPED *o) { done_n++; done_err = e; done_bytes = n; done_ov = o; }
+static void watching(void) {
+    CreateDirectoryA("canh", NULL); CreateDirectoryA("canh\\phu", NULL); BYTE __attribute__((aligned(8))) b[4096]; DWORD n = 0; OVERLAPPED o = { 0 }; o.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL); const DWORD all = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE;
+    HANDLE d = mk("canh", FILE_LIST_DIRECTORY, 7, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED), t;
+    T("ReadDirectoryChangesW bất đồng bộ", ReadDirectoryChangesW(d, b, sizeof b, TRUE, all, NULL, &o, NULL) && WaitForSingleObject(o.hEvent, 30) == WAIT_TIMEOUT); put("canh\\moi.txt", "abc");
+    T("báo tệp mới", WaitForSingleObject(o.hEvent, 3000) == 0 && GetOverlappedResult(d, &o, &n, FALSE) && saw(b, n, FILE_ACTION_ADDED, L"moi.txt"));
+    T("yêu cầu tiếp theo", ReadDirectoryChangesW(d, b, sizeof b, TRUE, all, NULL, &o, NULL)); Sleep(80); if (HasOverlappedIoCompleted(&o)) ReadDirectoryChangesW(d, b, sizeof b, TRUE, all, NULL, &o, NULL); // phần ghi của tệp mới có thể tới riêng
+    MoveFileA("canh\\moi.txt", "canh\\doi.txt"); T("báo đổi tên", GetOverlappedResult(d, &o, &n, TRUE) && saw(b, n, FILE_ACTION_RENAMED_OLD_NAME, L"moi.txt") && saw(b, n, FILE_ACTION_RENAMED_NEW_NAME, L"doi.txt"));
+    ReadDirectoryChangesW(d, b, sizeof b, TRUE, all, NULL, &o, NULL); put("canh\\phu\\sau.txt", "1"); T("thư mục con", GetOverlappedResult(d, &o, &n, TRUE) && saw(b, n, FILE_ACTION_ADDED, L"phu\\sau.txt")); Sleep(50);
+    do { ReadDirectoryChangesW(d, b, sizeof b, TRUE, all, NULL, &o, NULL); Sleep(30); } while (HasOverlappedIoCompleted(&o));
+    CreateDirectoryA("canh\\phu2", NULL); GetOverlappedResult(d, &o, &n, TRUE); ReadDirectoryChangesW(d, b, sizeof b, TRUE, all, NULL, &o, NULL); put("canh\\phu2\\a", "1"); T("thư mục con mới tạo cũng được canh", GetOverlappedResult(d, &o, &n, TRUE) && saw(b, n, FILE_ACTION_ADDED, L"phu2\\a"));
+    do { ReadDirectoryChangesW(d, b, sizeof b, TRUE, all, NULL, &o, NULL); Sleep(30); } while (HasOverlappedIoCompleted(&o));
+    T("CancelIoEx", CancelIoEx(d, &o) && !GetOverlappedResult(d, &o, &n, TRUE) && GetLastError() == ERROR_OPERATION_ABORTED);
+    HANDLE port = CreateIoCompletionPort(d, NULL, 77, 1); ULONG_PTR key = 0; OVERLAPPED *po = NULL, o2 = { 0 }; ReadDirectoryChangesW(d, b, sizeof b, TRUE, all, NULL, &o2, NULL); DeleteFileA("canh\\doi.txt"); T("qua cổng hoàn tất", GetQueuedCompletionStatus(port, &n, &key, &po, 3000) && key == 77 && po == &o2 && saw(b, n, FILE_ACTION_REMOVED, L"doi.txt"));
+    ReadDirectoryChangesW(d, b, sizeof b, TRUE, all, NULL, &o2, NULL); CloseHandle(d); T("đóng handle thì yêu cầu kết thúc", !GetQueuedCompletionStatus(port, &n, &key, &po, 3000) && po == &o2); CloseHandle(port);
+    d = mk("canh", FILE_LIST_DIRECTORY, 7, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED); memset(&o2, 0, sizeof o2); ReadDirectoryChangesW(d, b, sizeof b, FALSE, all, NULL, &o2, on_done); put("canh\\apc.txt", "1"); DWORD r = SleepEx(3000, TRUE); T("hàm hoàn tất", r == WAIT_IO_COMPLETION && done_n == 1 && done_ov == &o2 && !done_err && saw(b, done_bytes, FILE_ACTION_ADDED, L"apc.txt")); CloseHandle(d);
+    d = mk("canh", FILE_LIST_DIRECTORY, 7, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS); t = CreateThread(NULL, 0, late_write, "canh\\dong bo.txt", 0, NULL); T("ReadDirectoryChangesW đồng bộ", ReadDirectoryChangesW(d, b, sizeof b, FALSE, all, &n, NULL, NULL) && saw(b, n, FILE_ACTION_ADDED, L"dong bo.txt")); WaitForSingleObject(t, INFINITE); CloseHandle(t); CloseHandle(d);
+    HANDLE f = mk("canh\\dong bo.txt", GENERIC_READ, 7, OPEN_EXISTING, 0); FAILS("không phải thư mục", ReadDirectoryChangesW(f, b, sizeof b, FALSE, all, &n, NULL, NULL), ERROR_INVALID_PARAMETER); CloseHandle(f);
+    HANDLE c = FindFirstChangeNotificationA("canh", FALSE, FILE_NOTIFY_CHANGE_FILE_NAME); T("FindFirstChangeNotification", c != INVALID_HANDLE_VALUE && WaitForSingleObject(c, 30) == WAIT_TIMEOUT); put("canh\\lan1", "1"); T("có đổi thì bật", WaitForSingleObject(c, 3000) == 0); T("FindNextChangeNotification", FindNextChangeNotification(c) && WaitForSingleObject(c, 30) == WAIT_TIMEOUT); DeleteFileA("canh\\lan1"); T("lần nữa", WaitForSingleObject(c, 3000) == 0 && FindCloseChangeNotification(c));
+    FAILS("canh thư mục không có", INVALID(FindFirstChangeNotificationA("khong co", FALSE, 1)), ERROR_FILE_NOT_FOUND);
+    put("ex.bin", "0123456789"); f = mk("ex.bin", GENERIC_READ | GENERIC_WRITE, 7, OPEN_EXISTING, FILE_FLAG_OVERLAPPED); char x[8] = { 0 }; OVERLAPPED e = { 0 }; e.Offset = 3; done_n = 0; T("ReadFileEx chưa gọi ngay", ReadFileEx(f, x, 4, &e, on_done) && done_n == 0); T("ReadFileEx báo khi chờ", SleepEx(0, TRUE) == WAIT_IO_COMPLETION && done_n == 1 && done_bytes == 4 && !memcmp(x, "3456", 4)); e.Offset = 0; T("WriteFileEx", WriteFileEx(f, "AB", 2, &e, on_done) && SleepEx(0, TRUE) == WAIT_IO_COMPLETION && done_n == 2 && done_bytes == 2);
+    e.Offset = 100; T("ReadFileEx quá cuối", ReadFileEx(f, x, 4, &e, on_done) && SleepEx(0, TRUE) == WAIT_IO_COMPLETION && done_err == ERROR_HANDLE_EOF); CloseHandle(f); CloseHandle(o.hEvent);
+    const char *rm[] = { "canh\\phu\\sau.txt", "canh\\phu2\\a", "canh\\apc.txt", "canh\\dong bo.txt", "ex.bin" }; for (int i = 0; i < 5; i++) DeleteFileA(rm[i]); RemoveDirectoryA("canh\\phu"); RemoveDirectoryA("canh\\phu2"); T("dọn thư mục canh", RemoveDirectoryA("canh"));
+}
+static void volumes(void) {
+    char v[100], p[10]; DWORD n; HANDLE h = FindFirstVolumeA(v, sizeof v); T("FindFirstVolume", h != INVALID_HANDLE_VALUE && !strncmp(v, "\\\\?\\Volume{", 11)); T("GetVolumePathNamesForVolumeName", GetVolumePathNamesForVolumeNameA(v, p, sizeof p, &n) && !strcmp(p, "C:\\") && !p[4]); int k = 1; while (FindNextVolumeA(h, v, sizeof v)) k++; T("FindNextVolume dừng đúng lỗi", k == 2 && GetLastError() == ERROR_NO_MORE_FILES && FindVolumeClose(h));
+    put("a b.txt", "nguồn"); T("CopyFile2", CopyFile2(L"a b.txt", L"ban sao.txt", NULL) == S_OK && GetFileAttributesA("ban sao.txt") != INVALID_FILE_ATTRIBUTES); T("CopyFile2 thiếu nguồn", CopyFile2(L"khong", L"x", NULL) == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)); WIN32_FIND_STREAM_DATA sd; h = FindFirstStreamW(L"a b.txt", FindStreamInfoStandard, &sd, 0); T("FindFirstStream", h != INVALID_HANDLE_VALUE && !wcscmp(sd.cStreamName, L"::$DATA")); FAILS("FindNextStream", FindNextStreamW(h, &sd), ERROR_HANDLE_EOF); FindClose(h); DeleteFileA("a b.txt"); DeleteFileA("ban sao.txt");
+    struct { int a; char b[6]; } s = { 1234567, "vigil" }, r = { 0 }; char ini[300]; GetFullPathNameA("st.ini", 300, ini, NULL); T("PrivateProfileStruct", WritePrivateProfileStructA("s", "k", &s, sizeof s, ini) && GetPrivateProfileStructA("s", "k", &r, sizeof r, ini) && !memcmp(&s, &r, sizeof s) && !GetPrivateProfileStructA("s", "k", &r, 4, ini)); char sec[100]; T("WritePrivateProfileSection", WritePrivateProfileSectionA("t", "x=1\0y=hai\0", ini) && GetPrivateProfileSectionA("t", sec, 100, ini) == 10 && !memcmp(sec, "x=1\0y=hai\0", 11)); DeleteFileA(ini);
+}
+
 int main(void) {
-    char dir[MAX_PATH + 40], tmp[MAX_PATH]; GetTempPathA(MAX_PATH, tmp); sprintf(dir, "%svigil-files-%lu", tmp, GetTickCount());
+    setvbuf(stdout, NULL, _IONBF, 0); char dir[MAX_PATH + 40], tmp[MAX_PATH]; GetTempPathA(MAX_PATH, tmp); sprintf(dir, "%svigil-files-%lu", tmp, GetTickCount());
     T("thư mục thử", CreateDirectoryA(dir, NULL) && SetCurrentDirectoryA(dir));
-    basic(); names(); dirs(); info(); locks(); maps(); async(); misc();
+    basic(); names(); dirs(); info(); locks(); maps(); async(); watching(); volumes(); misc();
     WIN32_FIND_DATAW d; HANDLE h = FindFirstFileW(L"*", &d); do DeleteFileW(d.cFileName); while (FindNextFileW(h, &d)); FindClose(h);
     SetCurrentDirectoryA(tmp); T("dọn thư mục thử", RemoveDirectoryA(dir));
     printf("files: %d phép thử, %d sai\n", total, bad); return bad;

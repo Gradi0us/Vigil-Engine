@@ -3,6 +3,7 @@
 #ifndef CH
 #define _GNU_SOURCE
 #include "nt_obj.h"
+#include "nt_crt_khach.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <malloc.h>
@@ -83,13 +84,16 @@ FN(_set_errno) { tls.err = I32(0); return 0; }
 FN(_get_doserrno) { if (!arg(c, 0)) return W_EINVAL; *P(u32, 0) = tls.doserr; return 0; }
 FN(_set_doserrno) { tls.doserr = U32(0); return 0; }
 
-// Thật ra ucrt sẽ dừng chương trình khi không có handler; ở đây chỉ trả lỗi
+// ucrt thật dừng hẳn chương trình khi không có handler. Mặc định ở đây chỉ trả lỗi, vì game lỏng lẻo hay vấp; VG_CRT_STRICT=1 thì làm đúng như ucrt.
 static u64 bad_param_fn; static __thread u64 bad_param_tls;
 void crt_invalid(Cpu *c, int e) {
     u64 fn = bad_param_tls ? bad_param_tls : bad_param_fn;
     ERR = e;
     log_api("crt: tham số sai, errno %d", e);
-    if (fn) { u64 a[5] = { 0 }; guest_call(c, fn, 5, a); }
+    if (fn) { u64 a[5] = { 0 }; guest_call(c, fn, 5, a); return; }
+    static int strict = -1;
+    if (strict < 0) { const char *s = getenv("VG_CRT_STRICT"); strict = s && *s && *s != '0'; }
+    if (strict && crt_ucrt) { fprintf(stderr, "vigil: tham số sai trong hàm của ucrt, errno %d, gọi từ %#llx\n", e, (unsigned long long)*(u64 *)c->r[RSP]); process_exit(0xc0000409); }
 }
 static u64 swap64(u64 *p, u64 v) { u64 old = *p; *p = v; return old; }
 FN(_set_invalid_parameter_handler) { return swap64(&bad_param_fn, arg(c, 0)); }
@@ -159,9 +163,11 @@ static void env_room(int need) {
     if (env_n) { memcpy(a, env_a, (size_t)env_n * 8); memcpy(w, env_w, (size_t)env_n * 8); }
     env_a = a; env_w = w; env_cap = cap;
 }
+static void khach_start(Cpu *c);
 static void crt_start(Cpu *c) {
     if (started) return;
     started = true;
+    khach_start(c);
     u16 *block = (u16 *)K32("GetEnvironmentStringsW", 0);
     env_room(1);
     if (block) {
@@ -309,7 +315,12 @@ FN(__p__fmode) { return (u64)&crt_fmode; }
 FN(__p__commode) { return (u64)&var_commode; }
 FN(_set_fmode) { int m = I32(0); if (m != 0x4000 && m != 0x8000) return W_EINVAL; crt_fmode = m; return 0; }
 FN(_get_fmode) { *P(int, 0) = crt_fmode ? crt_fmode : 0x4000; return 0; }
-FN(_configthreadlocale) { return 2; }
+FN(_configthreadlocale) { // chỉ nhớ lựa chọn: setlocale vẫn đổi chung cho mọi luồng
+    static __thread int mode = 2; int v = I32(0), old = mode;
+    if (v < 0 || v > 2) { ERR = W_EINVAL; return NEG; }
+    if (v) mode = v;
+    return (u64)old;
+}
 static int new_mode; static u64 new_handler;
 FN(_set_new_mode) { int o = new_mode; new_mode = I32(0); return (u64)o; }
 FN(_query_new_mode) { return (u64)new_mode; }
@@ -319,6 +330,7 @@ FN(_callnewh) { u64 n = arg(c, 0); return new_handler ? (u32)guest_call(c, new_h
 
 FN(_initterm) {
     u64 *p = P(u64, 0), *e = P(u64, 1);
+    khach_start(c);
     for (; p < e; p++) if (*p) guest_call(c, *p, 0, NULL);
     return 0;
 }
@@ -461,7 +473,7 @@ FN(_set_purecall_handler) { return swap64(&purecall_fn, arg(c, 0)); }
 FN(_get_purecall_handler) { return purecall_fn; }
 FN(_purecall) { if (purecall_fn) guest_call(c, purecall_fn, 0, NULL); to_stderr("runtime error R6025\r\n- pure virtual function call\r\n"); do_abort(c); }
 FN(_amsg_exit) { char t[64]; snprintf(t, sizeof t, "\r\nruntime error R60%02d\r\n", I32(0)); to_stderr(t); process_exit(255); }
-FN(_invalid_parameter_noinfo_noreturn) { crt_invalid(c, W_EINVAL); process_exit(0xc0000417); }
+FN(_invalid_parameter_noinfo_noreturn) { crt_invalid(c, W_EINVAL); process_exit(crt_ucrt ? 0xc0000409 : 0xc0000417); }
 FN(__report_gsfailure) { process_exit(0xc0000409); }
 FN(_assert) {
     char t[2048];
@@ -1050,8 +1062,16 @@ FN(_atodbl) { *P(double, 0) = strtod(P(char, 1), NULL); return 0; }
 FN(_atoflt) { *P(float, 0) = strtof(P(char, 1), NULL); return 0; }
 
 // ======================== toán ========================
-#define M1(n) FN(n) { return retd(c, n(argd(c, 0))); } FN(n##f) { return retf(c, n##f(argf(c, 0))); }
-#define M2(n) FN(n) { return retd(c, n(argd(c, 0), argd(c, 1))); } FN(n##f) { return retf(c, n##f(argf(c, 0), argf(c, 1))); }
+// Lỗi kiểu Windows: tham số ngoài miền cho -nan(ind) và EDOM, tràn hay chia cho 0 cho ERANGE. NaN mặc định của ARM64 mang dấu dương nên phải sửa lại.
+static __attribute__((noinline)) double math_err(double r, double a, double b) {
+    if (isnan(a) || isnan(b)) return r;
+    if (isnan(r)) { ERR = W_EDOM; u64 ind = 0xfff8000000000000ull; memcpy(&r, &ind, 8); }
+    else if (isfinite(a) && isfinite(b)) ERR = W_ERANGE;
+    return r;
+}
+static inline double mcheck(double r, double a, double b) { return __builtin_expect(isfinite(r), 1) ? r : math_err(r, a, b); }
+#define M1(n) FN(n) { double a = argd(c, 0); return retd(c, mcheck(n(a), a, 0)); } FN(n##f) { float a = argf(c, 0); return retf(c, (float)mcheck((double)n##f(a), (double)a, 0)); }
+#define M2(n) FN(n) { double a = argd(c, 0), b = argd(c, 1); return retd(c, mcheck(n(a, b), a, b)); } FN(n##f) { float a = argf(c, 0), b = argf(c, 1); return retf(c, (float)mcheck((double)n##f(a, b), (double)a, (double)b)); }
 M1(acos) M1(asin) M1(atan) M1(cos) M1(cosh) M1(exp) M1(fabs) M1(log) M1(log10) M1(sin) M1(sinh) M1(sqrt) M1(tan) M1(tanh) M1(ceil) M1(floor) M1(trunc) M1(round)
 M1(acosh) M1(asinh) M1(atanh) M1(cbrt) M1(erf) M1(erfc) M1(exp2) M1(expm1) M1(lgamma) M1(log1p) M1(log2) M1(logb) M1(tgamma)
 M2(atan2) M2(fmod) M2(pow) M2(hypot) M2(copysign) M2(fdim) M2(fmax) M2(fmin) M2(nextafter) M2(remainder)
@@ -1072,7 +1092,7 @@ FN(lroundf) { return to_int(roundf(argf(c, 0)), false); }
 FN(llround) { return to_int(round(argd(c, 0)), true); }
 FN(llroundf) { return to_int(roundf(argf(c, 0)), true); }
 FN(frexp) { int e = 0; double v = frexp(argd(c, 0), &e); *P(int, 1) = e; return retd(c, v); }
-FN(ldexp) { return retd(c, ldexp(argd(c, 0), I32(1))); }
+FN(ldexp) { double a = argd(c, 0), r = ldexp(a, I32(1)); if (r == 0 && a != 0) ERR = W_ERANGE; return retd(c, mcheck(r, a, 0)); }
 FN(scalbnf) { return retf(c, scalbnf(argf(c, 0), I32(1))); }
 FN(modf) { double ip, v = modf(argd(c, 0), &ip); *P(double, 1) = ip; return retd(c, v); }
 FN(modff) { float ip, v = modff(argf(c, 0), &ip); *P(float, 1) = ip; return retf(c, v); }
@@ -1185,83 +1205,15 @@ FN(rand_s) {
     if (syscall(SYS_getrandom, o, 4, 0) != 4) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); *o = (u32)t.tv_nsec * 2654435761u; }
     return 0;
 }
-// Hàm so sánh có thể longjmp ra ngoài: không được giữ khóa hay vùng nhớ cấp phát trong lúc gọi
-typedef struct { Cpu *c; u64 fn, ctx; bool s; size_t w; } Cmp;
-static int call_cmp(const Cmp *k, const void *a, const void *b) {
-    u64 v[3] = { k->ctx, (u64)a, (u64)b };
-    return (int)(u32)(k->s ? guest_call(k->c, k->fn, 3, v) : guest_call(k->c, k->fn, 2, v + 1));
+// qsort, bsearch, _lfind, _lsearch là mã Windows nằm trong nt_crt_khach.h (nguồn: guest/xep.c), không có bản C ở đây.
+// Bảng gỡ khung của chúng phải được khai trước khi hàm so sánh ném ngoại lệ đi qua.
+static void exc_start(void);
+static void khach_start(Cpu *c) {
+    static _Atomic bool done;
+    if (atomic_exchange(&done, true)) return;
+    exc_start();
+    K32("RtlAddFunctionTable", (u64)khach_code + KHACH_PDATA, KHACH_COUNT, (u64)khach_code);
 }
-static void swap_el(char *a, char *b, size_t w) {
-    if (a == b) return;
-    while (w >= 8) { u64 x, y; memcpy(&x, a, 8); memcpy(&y, b, 8); memcpy(a, &y, 8); memcpy(b, &x, 8); a += 8; b += 8; w -= 8; }
-    while (w--) { char t = *a; *a++ = *b; *b++ = t; }
-}
-static void sift(const Cmp *k, char *base, size_t i, size_t n) {
-    for (size_t j; (j = 2 * i + 1) < n; i = j) {
-        if (j + 1 < n && call_cmp(k, base + j * k->w, base + (j + 1) * k->w) < 0) j++;
-        if (call_cmp(k, base + i * k->w, base + j * k->w) >= 0) return;
-        swap_el(base + i * k->w, base + j * k->w, k->w);
-    }
-}
-static void sort(const Cmp *k, char *base, size_t n, int depth) {
-    const size_t w = k->w;
-    while (n > 8) {
-        if (!depth--) { // chia quá lệch: chuyển sang vun đống
-            for (size_t i = n / 2; i-- > 0;) sift(k, base, i, n);
-            for (size_t i = n; i-- > 1;) { swap_el(base, base + i * w, w); sift(k, base, 0, i); }
-            return;
-        }
-        char *lo = base, *mid = base + n / 2 * w, *hi = base + (n - 1) * w;
-        if (call_cmp(k, lo, mid) > 0) swap_el(lo, mid, w);
-        if (call_cmp(k, mid, hi) > 0) { swap_el(mid, hi, w); if (call_cmp(k, lo, mid) > 0) swap_el(lo, mid, w); }
-        char *pv = hi - w, *i = lo, *j = pv;
-        swap_el(mid, pv, w);
-        for (;;) {
-            do i += w; while (i < pv && call_cmp(k, i, pv) < 0);
-            do j -= w; while (j > lo && call_cmp(k, j, pv) > 0);
-            if (i >= j) break;
-            swap_el(i, j, w);
-        }
-        swap_el(i, pv, w);
-        size_t left = (size_t)(i - base) / w, right = n - left - 1;
-        if (left < right) { sort(k, base, left, depth); base = i + w; n = right; } else { sort(k, i + w, right, depth); n = left; }
-    }
-    for (size_t i = 1; i < n; i++) for (size_t j = i; j && call_cmp(k, base + (j - 1) * w, base + j * w) > 0; j--) swap_el(base + (j - 1) * w, base + j * w, w);
-}
-static u64 do_qsort(Cpu *c, bool s) {
-    char *base = P(char, 0); u64 n = arg(c, 1);
-    Cmp k = { c, arg(c, 3), s ? arg(c, 4) : 0, s, arg(c, 2) };
-    if ((!base && n) || !k.w || !k.fn) { crt_invalid(c, W_EINVAL); return 0; }
-    if (n > 1) sort(&k, base, n, 2 * (64 - __builtin_clzll(n)));
-    return 0;
-}
-FN(qsort) { return do_qsort(c, false); }
-FN(qsort_s) { return do_qsort(c, true); }
-static u64 do_bsearch(Cpu *c, bool s) {
-    const char *key = P(char, 0), *base = P(char, 1); u64 n = arg(c, 2);
-    Cmp k = { c, arg(c, 4), s ? arg(c, 5) : 0, s, arg(c, 3) };
-    while (n) {
-        const char *m = base + n / 2 * k.w;
-        int r = call_cmp(&k, key, m);
-        if (!r) return (u64)m;
-        if (r > 0) { base = m + k.w; n -= n / 2 + 1; } else n /= 2;
-    }
-    return 0;
-}
-FN(bsearch) { return do_bsearch(c, false); }
-FN(bsearch_s) { return do_bsearch(c, true); }
-static u64 do_lfind(Cpu *c, bool add, bool s) { // số phần tử là unsigned *
-    const char *key = P(char, 0); char *base = P(char, 1); u32 *n = P(u32, 2);
-    Cmp k = { c, arg(c, 4), s ? arg(c, 5) : 0, s, s ? arg(c, 3) : U32(3) };
-    for (u32 i = 0; i < *n; i++) if (!call_cmp(&k, key, base + i * k.w)) return (u64)(base + i * k.w);
-    if (!add) return 0;
-    memcpy(base + *n * k.w, key, k.w);
-    return (u64)(base + (*n)++ * k.w);
-}
-FN(_lfind) { return do_lfind(c, false, false); }
-FN(_lsearch) { return do_lfind(c, true, false); }
-FN(_lfind_s) { return do_lfind(c, false, true); }
-FN(_lsearch_s) { return do_lfind(c, true, true); }
 
 // ======================== thời gian ========================
 static const char *const day_name[] = { "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
@@ -1531,9 +1483,11 @@ FN(__threadid) { static __thread u32 id; id = self->id; return (u64)&id; }
 FN(__threadhandle) { return (u64)-2; }
 FN(_getpid) { return *(u32 *)(self->teb + TEB_PID); }
 FN(_sleep) { u32 n = U32(0); K32("Sleep", n); return 0; }
-FN(_beep) { return 0; }
-// Không có cmd.exe: chỉ làm được vài lệnh mà chương trình console hay gọi
-static u64 do_system(const char *s) {
+FN(_beep) { K32("Beep", U32(0), U32(1)); return 0; }
+// Vài lệnh của cmd mà chương trình console hay gọi thì tự làm, còn lại là chạy chương trình con
+u64 crt_run_line(Cpu *c, const char *line, const u64 *std);
+u64 crt_wait_child(Cpu *c, u64 process);
+static u64 do_system(Cpu *c, const char *s) {
     crt_stdio_flush();
     if (!s) return 0;
     while (*s == ' ') s++;
@@ -1545,14 +1499,11 @@ static u64 do_system(const char *s) {
     }
     if (!strcasecmp(s, "cls")) return write(1, "\x1b[H\x1b[2J", 7) < 0;
     if (!strncasecmp(s, "chcp", 4) || !strncasecmp(s, "color", 5) || !strncasecmp(s, "title", 5) || !strncasecmp(s, "mode ", 5)) return 0;
-    log_api("system(\"%s\"): chưa hỗ trợ", s);
-    ERR = W_ENOENT;
-    return NEG;
+    u64 p = crt_run_line(c, s, NULL);
+    return p ? crt_wait_child(c, p) : ERR == W_ENOENT ? 1 : NEG; // cmd trả 1 khi không thấy lệnh
 }
-FN(system) { return do_system(P(char, 0)); }
-FN(_wsystem) { if (!arg(c, 0)) return do_system(NULL); char *s = dup_a(P(u16, 0)); u64 r = do_system(s); free(s); return r; }
-FN(nofile0) { ERR = W_ENOENT; return 0; }    // _popen: không mở được tiến trình con
-FN(nofile) { ERR = W_ENOENT; return NEG; }   // _spawn*, _exec*
+FN(system) { return do_system(c, P(char, 0)); }
+FN(_wsystem) { if (!arg(c, 0)) return do_system(c, NULL); char *s = dup_a(P(u16, 0)); u64 r = do_system(c, s); free(s); return r; }
 
 // ======================== vcruntime: kiểu và ngoại lệ của C++ ========================
 typedef struct { const char *what; bool dofree; } ExcData;
@@ -1608,6 +1559,8 @@ __attribute__((constructor)) static void errlist_init(void) { for (int i = 0; i 
 FN(__sys_nerr) { return (u64)&var_sys_nerr; }
 FN(__sys_errlist) { return (u64)var_sys_errlist; }
 
+#include "nt_crt_ext.h"
+
 // ======================== bảng xuất ========================
 // Các hàm nằm ở nt_crt_stdio.c
 #define STDIO(X) \
@@ -1627,6 +1580,8 @@ FN(__sys_errlist) { return (u64)var_sys_errlist; }
     X(scanf) X(scanf_s) X(vscanf) X(wscanf) X(wscanf_s) X(fscanf) X(fscanf_s) X(vfscanf) X(fwscanf) X(fwscanf_s) X(_scanf_l) X(_wscanf_l) X(_fscanf_l) X(_fwscanf_l) X(_scanf_s_l) X(_wscanf_s_l) X(_fscanf_s_l) X(_fwscanf_s_l) X(sscanf) X(sscanf_s) X(vsscanf) X(_sscanf_l) X(_sscanf_s_l) \
     X(swscanf) X(swscanf_s) X(_swscanf_l) X(_swscanf_s_l) X(_snscanf) X(_snwscanf) X(_snscanf_s) X(_snwscanf_s) X(__stdio_common_vsscanf) X(__stdio_common_vswscanf) X(__stdio_common_vfscanf) X(__stdio_common_vfwscanf) \
     X(_getch) X(_getche) X(_ungetch) X(_kbhit) X(_putch) X(_putwch) X(_cputs) X(_cputws) X(_cprintf) X(_cwprintf) X(__conio_common_vcprintf) X(__conio_common_vcwprintf) \
+    X(_vcprintf) X(_vcwprintf) X(_cprintf_l) X(_cwprintf_l) X(_vcprintf_l) X(_vcwprintf_l) X(_cscanf) X(_cwscanf) X(_cscanf_s) X(_cwscanf_s) X(_cscanf_l) X(_cwscanf_l) X(_cscanf_s_l) X(_cwscanf_s_l) \
+    X(__conio_common_vcscanf) X(__conio_common_vcwscanf) X(_cgets) X(_cgetws) X(_cgets_s) X(_cgetws_s) X(_popen) X(_wpopen) X(_pclose) X(_snprintf_c_l) X(_vsnprintf_c_l) X(_snscanf_l) X(_snwscanf_l) X(_snscanf_s_l) X(_snwscanf_s_l) \
     X(remove) X(_wremove) X(rename) X(_wrename) X(_mkdir) X(_wmkdir) X(_rmdir) X(_wrmdir) X(_access) X(_waccess) X(_access_s) X(_waccess_s) X(_chmod) X(_wchmod) \
     X(_stat64) X(_stat64i32) X(_stat32) X(_stat32i64) X(_wstat64) X(_wstat64i32) X(_wstat32) X(_wstat32i64) X(_fstat64) X(_fstat64i32) X(_fstat32) X(_fstat32i64) \
     X(_utime64) X(_utime32) X(_wutime64) X(_wutime32) X(_futime64) X(_futime32) \
@@ -1663,6 +1618,12 @@ const Api api_crt[] = {
     A(__stdio_common_vfprintf_s, __stdio_common_vfprintf) A(__stdio_common_vfwprintf_s, __stdio_common_vfwprintf) A(__stdio_common_vfprintf_p, __stdio_common_vfprintf) A(__stdio_common_vfwprintf_p, __stdio_common_vfwprintf)
     A(__stdio_common_vsprintf_p, __stdio_common_vsprintf_s) A(__stdio_common_vswprintf_p, __stdio_common_vswprintf_s) A(__conio_common_vcprintf_s, __conio_common_vcprintf) A(__conio_common_vcwprintf_s, __conio_common_vcwprintf)
     A(_getch_nolock, _getch) A(_getche_nolock, _getche) A(_putch_nolock, _putch) A(_getwch, _getch) A(_getwche, _getche) A(_getwch_nolock, _getch) A(_getwche_nolock, _getche) A(_ungetwch, _ungetch) A(_ungetch_nolock, _ungetch) A(_ungetwch_nolock, _ungetch) A(_putwch_nolock, _putwch) A(_vcprintf, vprintf) A(_vcwprintf, vwprintf) A(_cprintf_s, _cprintf)
+
+    // mã Windows của riêng engine (guest/xep.c). Đứng trước các dòng cùng tên phía dưới nên được chọn
+#define G(n, k) D(n, (const u8 *)khach_code + KHACH_##k)
+    G(qsort, qsort) G(qsort_s, qsort_s) G(bsearch, bsearch) G(bsearch_s, bsearch_s) G(_lfind, lfind) G(_lsearch, lsearch) G(_lfind_s, lfind_s) G(_lsearch_s, lsearch_s)
+#define GL(n) G(n, n) G(_##n##_l, n)
+    GL(isupper) GL(islower) GL(isdigit) GL(isalpha) GL(isalnum) GL(isxdigit) GL(isspace) GL(tolower) GL(toupper) G(abs, abs) G(labs, abs) G(llabs, llabs) G(_abs64, llabs) G(imaxabs, llabs)
 
     // khởi động, kết thúc
     X(__getmainargs) X(__wgetmainargs) X(_initterm) X(_initterm_e) X(__set_app_type) X(_set_app_type) X(_query_app_type) X(__setusermatherr) X(_configthreadlocale) X(_configure_narrow_argv) A(_configure_wide_argv, _configure_narrow_argv)
@@ -1737,7 +1698,7 @@ const Api api_crt[] = {
     X(_chgsign) X(_chgsignf) X(_j0) X(_j1) X(_jn) X(_y0) X(_y1) X(_yn) X(_cabs) X(_finite) X(_finitef) X(_isnan) X(_isnanf) X(_fpclass) X(_fpclassf) X(_dclass) X(_fdclass) A(_ldclass, _dclass) X(_dtest) X(_fdtest) A(_ldtest, _dtest) X(_dsign) X(_fdsign) A(_ldsign, _dsign)
     X(_dpcomp) X(_fdpcomp) A(_ldpcomp, _dpcomp) X(abs) A(labs, abs) X(llabs) A(_abs64, llabs) A(imaxabs, llabs) X(div) A(ldiv, div) X(lldiv) A(imaxdiv, lldiv) X(_rotl) X(_rotr) A(_lrotl, _rotl) A(_lrotr, _rotr) X(_rotl64) X(_rotr64) X(_byteswap_ushort) X(_byteswap_ulong) X(_byteswap_uint64)
     X(_controlfp) X(_control87) X(_controlfp_s) A(_set_controlfp, _controlfp) X(_statusfp) X(_clearfp) X(_fpreset) X(fegetround) X(fesetround) X(fegetenv) X(fesetenv) X(feholdexcept) X(fetestexcept) X(feclearexcept) X(fegetexceptflag) X(fesetexceptflag) A(__fpe_flt_rounds, one)
-    X(rand) X(srand) X(rand_s) X(qsort) X(qsort_s) X(bsearch) X(bsearch_s) X(_lfind) X(_lsearch) X(_lfind_s) X(_lsearch_s)
+    X(rand) X(srand) X(rand_s)
 
     // thời gian
     X(_time64) A(time, _time64) X(_time32) X(clock) X(difftime) A(_difftime64, difftime) X(_difftime32) X(_gmtime64) A(gmtime, _gmtime64) X(_gmtime32) X(_localtime64) A(localtime, _localtime64) X(_localtime32) X(_gmtime64_s) X(_gmtime32_s) X(_localtime64_s) X(_localtime32_s)
@@ -1748,15 +1709,16 @@ const Api api_crt[] = {
 
     // setjmp, luồng, tiến trình
     X(_setjmp) A(_setjmpex, _setjmp) A(setjmp, _setjmp) A(__intrinsic_setjmp, _setjmp) A(__intrinsic_setjmpex, _setjmp) X(longjmp)
-    X(_beginthread) X(_beginthreadex) X(_endthread) X(_endthreadex) X(__threadid) X(__threadhandle) X(_getpid) X(_sleep) X(_beep) X(system) X(_wsystem) A(_popen, nofile0) A(_wpopen, nofile0) A(_pclose, minus1) A(_cwait, minus1)
-#define CHILD(M) M(l) M(le) M(lp) M(lpe) M(v) M(ve) M(vp) M(vpe)
-#define KID(x) A(_spawn##x, nofile) A(_wspawn##x, nofile) A(_exec##x, nofile) A(_wexec##x, nofile)
-    CHILD(KID)
+    X(_beginthread) X(_beginthreadex) X(_endthread) X(_endthreadex) X(__threadid) X(__threadhandle) X(_getpid) X(_sleep) X(_beep) X(system) X(_wsystem) 
+
+    CRT_EXT
+    CRT_EXT_L
 
     // C++ của msvcrt
     X(__std_exception_copy) X(__std_exception_destroy) X(__std_type_info_name) X(__std_type_info_compare) X(__std_type_info_hash) A(__std_type_info_destroy_list, zero) A(__unDName, zero) A(__unDNameEx, zero)
     A(??1type_info@@UEAA@XZ, zero) A(??8type_info@@QEBAHAEBV0@@Z, ti_eq) A(??9type_info@@QEBAHAEBV0@@Z, ti_ne) A(?name@type_info@@QEBAPEBDXZ, ti_name) A(?raw_name@type_info@@QEBAPEBDXZ, ti_raw) A(?before@type_info@@QEBAHAEBV1@@Z, ti_before)
 
+    V(__RTDynamicCast) V(__RTtypeid) V(__RTCastToVoid) V(_set_se_translator)
     V(memcpy) { "vcruntime140", "memmove", crt_memcpy, NULL }, V(memset) V(memcmp) V(memchr) V(strchr) V(strrchr) V(strstr) V(wcschr) V(wcsrchr) V(wcsstr) V(longjmp) V(_purecall) V(_set_purecall_handler) V(_get_purecall_handler)
     V(__std_exception_copy) V(__std_exception_destroy) V(__std_type_info_name) V(__std_type_info_compare) V(__std_type_info_hash) V(__report_gsfailure)
     { "vcruntime140", "__std_type_info_destroy_list", crt_zero, NULL }, { "vcruntime140", "__intrinsic_setjmp", crt__setjmp, NULL }, { "vcruntime140", "__intrinsic_setjmpex", crt__setjmp, NULL }, { "vcruntime140", "_setjmp", crt__setjmp, NULL },

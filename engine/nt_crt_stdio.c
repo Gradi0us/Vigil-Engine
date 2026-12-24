@@ -1204,6 +1204,45 @@ static void cut(Digits *g, int nd, bool even) { // giữ nd chữ số, làm tr�
     g->d[0] = '1'; g->e++;
     if (!nd) g->n = 1;
 }
+static inline void two_digits(char *o, u32 v) { u32 t = v * 205 >> 11; o[0] = (char)('0' + t); o[1] = (char)('0' + v - 10 * t); } // v < 100
+static char *dec(char *e, u64 v) { // viết v lùi từ e, trả về chữ số đầu; v = 0 thì không viết gì
+    while (v >> 32) { u64 q = v / 100; two_digits(e -= 2, (u32)(v - q * 100)); v = q; }
+    u32 w = (u32)v;
+    while (w >= 100) { two_digits(e -= 2, w % 100); w /= 100; }
+    if (w >= 10) { two_digits(e -= 2, w); return e; }
+    if (w) *--e = (char)('0' + w);
+    return e;
+}
+// 18 chữ số đầu của v, cắt cụt, cộng một chữ số '1' nếu phía sau còn khác 0: đủ để làm tròn đúng khi giữ từ 17 chữ số trở xuống.
+// Tính bằng số nguyên 128 bit nên chỉ nhận 1e-9 < v < 1e44; ngoài khoảng ấy trả false.
+static bool digits_fast(double v, Digits *g) {
+    static const u64 five[] = { 1, 5, 25, 125, 625, 3125, 15625, 78125, 390625, 1953125, 9765625, 48828125, 244140625, 1220703125, 6103515625, 30517578125, 152587890625, 762939453125, 3814697265625, 19073486328125,
+        95367431640625, 476837158203125, 2384185791015625, 11920928955078125, 59604644775390625, 298023223876953125, 1490116119384765625, 7450580596923828125 };
+    u64 bits, q; memcpy(&bits, &v, 8);
+    int e = (int)(bits >> 52 & 0x7ff) - 1075;
+    u64 m = (bits & ((1ull << 52) - 1)) | 1ull << 52;
+    if (e < -82 || e > 93) return false;
+    int x = ((e + 52) * 1233) >> 12;  // log10, thiếu nhiều nhất một
+    bool rest;
+    for (;; x++) {
+        int k = 17 - x, sh = e + k;
+        if (k > 27 || k < -27) return false;
+        if (k >= 0) {
+            u128 n = (u128)m * five[k];
+            if (sh >= 0) { n <<= sh; rest = false; } else { rest = (n & (((u128)1 << -sh) - 1)) != 0; n >>= -sh; }
+            q = n >> 64 ? ~0ull : (u64)n;
+        } else {
+            u128 n = (u128)m << sh, r = n / five[-k];
+            rest = r * five[-k] != n; q = r >> 64 ? ~0ull : (u64)r;
+        }
+        if (q < 1000000000000000000ull) break;
+    }
+    if (q < 100000000000000000ull) return false;
+    dec(g->d + 18, q);
+    g->d[18] = rest ? '1' : '0';
+    g->n = 19; g->e = x;
+    return true;
+}
 static void digits_of(double v, int nd, Digits *g) { // nd chữ số có nghĩa, máy chủ làm tròn đúng
     char t[1200];
     if (nd < 1) nd = 1;
@@ -1263,10 +1302,15 @@ static size_t fmt_float(char *b, double v, char conv, int prec, bool alt, u32 op
         g.n = (int)strlen(s); g.e = 0;
         memcpy(g.d, s, (size_t)g.n);
     } else {
-        digits_of(v, legacy ? 17 : 41, &g);
-        if (!legacy) {
+        bool fast = v == 0 ? (g.d[0] = '0', g.n = 1, g.e = 0, true) : digits_fast(v, &g);
+        if (legacy) { if (fast) cut(&g, 17, true); else digits_of(v, 17, &g); }
+        else {
             int nd = lower == 'f' ? g.e + 1 + prec : lower == 'e' ? prec + 1 : prec;
-            if (nd + 30 > g.n && g.n < 1150) { if (nd > 1100) nd = 1100; digits_of(v, nd + 30, &g); }
+            if (!fast || (nd > 17 && g.n == 19 && g.d[18] != '0')) {
+                digits_of(v, 41, &g);
+                nd = lower == 'f' ? g.e + 1 + prec : lower == 'e' ? prec + 1 : prec;
+                if (nd + 30 > g.n) { if (nd > 1100) nd = 1100; digits_of(v, nd + 30, &g); }
+            }
         }
     }
     if (lower == 'g') {
@@ -1396,7 +1440,7 @@ static void format(Out *o, const void *fmt, const u64 *ap, u32 opt) {
             u32 base = conv == 'o' ? 8 : conv == 'x' || conv == 'X' || conv == 'p' ? 16 : 10;
             const char *dg = conv == 'x' ? "0123456789abcdef" : "0123456789ABCDEF";
             char *e = b + 80, *s = e;
-            for (u64 x = v; x; x /= base) *--s = dg[x % base];
+            if (base == 10) s = dec(e, v); else for (u64 x = v; x; x >>= base == 8 ? 3 : 4) *--s = dg[x & (base - 1)];
             size_t n = (size_t)(e - s);
             if (base == 16 && alt && v) { pre[pn++] = '0'; pre[pn++] = (char)conv; }
             if (prec >= 0) zero = false; else prec = 1;
@@ -1510,7 +1554,7 @@ PRINT_RAW(_swprintf, true, 0, false) PRINT_RAW(_vswprintf, true, 0, true)
 PRINT_N(_snprintf, false, 0, false, R_OLD) PRINT_N(_vsnprintf, false, 0, true, R_OLD) PRINT_N(_snprintf_l, false, 1, false, R_OLD) PRINT_N(_vsnprintf_l, false, 1, true, R_OLD)
 PRINT_N(_snwprintf, true, 0, false, R_OLD) PRINT_N(_vsnwprintf, true, 0, true, R_OLD) PRINT_N(_snwprintf_l, true, 1, false, R_OLD) PRINT_N(_vsnwprintf_l, true, 1, true, R_OLD)
 PRINT_N(snprintf, false, 0, false, R_C99) PRINT_N(vsnprintf, false, 0, true, R_C99)
-PRINT_N(_snprintf_c, false, 0, false, R_CUT) PRINT_N(_vsnprintf_c, false, 0, true, R_CUT) PRINT_N(_swprintf_c, true, 0, false, R_CUT) PRINT_N(_vswprintf_c, true, 0, true, R_CUT)
+PRINT_N(_snprintf_c, false, 0, false, R_CUT) PRINT_N(_vsnprintf_c, false, 0, true, R_CUT) PRINT_N(_snprintf_c_l, false, 1, false, R_CUT) PRINT_N(_vsnprintf_c_l, false, 1, true, R_CUT) PRINT_N(_swprintf_c, true, 0, false, R_CUT) PRINT_N(_vswprintf_c, true, 0, true, R_CUT)
 PRINT_N(_swprintf_l, true, 1, false, R_CUT) PRINT_N(_vswprintf_l, true, 1, true, R_CUT)
 // (buf, cỡ, fmt), tràn là lỗi
 #define PRINT_S(name, w, l, v) FN(name) { u64 n = arg(c, 1); return pr_buf_s(c, P(void, 0), n, n ? n : 1, P(void, 2), va(c, 3 + l, v), OPT_OLD, w); }
@@ -1752,6 +1796,10 @@ FN(_snscanf) { return sc_str(c, P(void, 0), arg(c, 1), P(void, 2), arg_list(c, 3
 FN(_snwscanf) { return sc_str(c, P(void, 0), arg(c, 1), P(void, 2), arg_list(c, 3), true, false); }
 FN(_snscanf_s) { return sc_str(c, P(void, 0), arg(c, 1), P(void, 2), arg_list(c, 3), false, true); }
 FN(_snwscanf_s) { return sc_str(c, P(void, 0), arg(c, 1), P(void, 2), arg_list(c, 3), true, true); }
+FN(_snscanf_l) { return sc_str(c, P(void, 0), arg(c, 1), P(void, 2), arg_list(c, 4), false, false); }
+FN(_snwscanf_l) { return sc_str(c, P(void, 0), arg(c, 1), P(void, 2), arg_list(c, 4), true, false); }
+FN(_snscanf_s_l) { return sc_str(c, P(void, 0), arg(c, 1), P(void, 2), arg_list(c, 4), false, true); }
+FN(_snwscanf_s_l) { return sc_str(c, P(void, 0), arg(c, 1), P(void, 2), arg_list(c, 4), true, true); }
 // ucrt: tùy chọn bit 0 là bản _s, bit 1 là %s rộng trong hàm rộng
 static u64 u_vsscanf(Cpu *c, bool w) {
     u64 o = arg(c, 0); const void *s = P(void, 1);
@@ -1793,11 +1841,87 @@ FN(_putwch) { u16 ch = (u16)arg(c, 0); char b[8]; size_t n = crt_narrow(&ch, 1, 
 FN(_cputws) { const u16 *s = P(u16, 0); lockf_(OUT); bool ok = file_putws(OUT, s, wlen(s)); file_flush(OUT); unlockf_(OUT); return ok ? 0 : NEG; }
 FN(_cputs) { const char *s = P(char, 0); file_flush(OUT); raw_write(&fds[1], s, strlen(s)); return 0; }
 static u64 con_print(Cpu *c, const void *fmt, const u64 *ap, u32 opt, bool w) { u64 r = pr_file(c, OUT, fmt, ap, opt, w); file_flush(OUT); return r; }
-FN(_cprintf) { return con_print(c, P(void, 0), arg_list(c, 1), OPT_OLD, false); }
-FN(_cwprintf) { return con_print(c, P(void, 0), arg_list(c, 1), OPT_OLD, true); }
+#define CON_PRINT(name, w, l, v) FN(name) { return con_print(c, P(void, 0), va(c, 1 + l, v), OPT_OLD, w); }
+CON_PRINT(_cprintf, false, 0, false) CON_PRINT(_cwprintf, true, 0, false) CON_PRINT(_vcprintf, false, 0, true) CON_PRINT(_vcwprintf, true, 0, true)
+CON_PRINT(_cprintf_l, false, 1, false) CON_PRINT(_cwprintf_l, true, 1, false) CON_PRINT(_vcprintf_l, false, 1, true) CON_PRINT(_vcwprintf_l, true, 1, true)
 FN(__conio_common_vcprintf) { return con_print(c, P(void, 1), P(u64, 3), uopt(arg(c, 0)), false); }
 FN(__conio_common_vcwprintf) { return con_print(c, P(void, 1), P(u64, 3), uopt(arg(c, 0)), true); }
 int crt_pause_key(void) { return con_key(false); }
+SCAN_FILE(_cscanf, false, IN, 0, 0, false, false) SCAN_FILE(_cwscanf, true, IN, 0, 0, false, false) SCAN_FILE(_cscanf_s, false, IN, 0, 0, false, true) SCAN_FILE(_cwscanf_s, true, IN, 0, 0, false, true)
+SCAN_FILE(_cscanf_l, false, IN, 0, 1, false, false) SCAN_FILE(_cwscanf_l, true, IN, 0, 1, false, false) SCAN_FILE(_cscanf_s_l, false, IN, 0, 1, false, true) SCAN_FILE(_cwscanf_s_l, true, IN, 0, 1, false, true)
+static u64 u_vcscanf(Cpu *c, bool w) { u64 o = arg(c, 0); In in = { .f = IN }; crt_ucrt = true; return do_scan(c, &in, P(void, 1), P(u64, 3), w, o & 1, !(o & 2)); }
+FN(__conio_common_vcscanf) { return u_vcscanf(c, false); }
+FN(__conio_common_vcwscanf) { return u_vcscanf(c, true); }
+// Đọc một dòng ở console, bỏ ký tự xuống dòng. Trả về số ký tự, -1 nếu hết đầu vào.
+static i64 con_line(void *out, size_t cap, bool w) {
+    size_t n = 0; int ch;
+    lockf_(IN);
+    while ((ch = w ? file_getwc(IN) : file_getc(IN)) >= 0 && ch != '\n') if (n + 1 < cap) put_at(out, n++, w, (u32)ch);
+    unlockf_(IN);
+    if (cap) put_at(out, n, w, 0);
+    return ch < 0 && !n ? -1 : (i64)n;
+}
+static u64 cgets_old(Cpu *c, bool w) { // ô đầu là chỗ chứa, ô thứ hai nhận độ dài, chữ bắt đầu từ ô thứ ba
+    void *b = P(void, 0);
+    if (!b || !at(b, 0, w)) { crt_invalid(c, W_EINVAL); return 0; }
+    u8 *text = (u8 *)b + (w ? 4 : 2);
+    i64 n = con_line(text, at(b, 0, w), w);
+    put_at(b, 1, w, n < 0 ? 0 : (u32)n);
+    return n < 0 ? 0 : (u64)text;
+}
+FN(_cgets) { return cgets_old(c, false); }
+FN(_cgetws) { return cgets_old(c, true); }
+static u64 cgets_new(Cpu *c, bool w) { // (đích, cỡ, *số đã đọc)
+    size_t *got = P(size_t, 2); if (got) *got = 0;
+    if (!arg(c, 0) || !arg(c, 1) || !got) { crt_invalid(c, W_EINVAL); return W_EINVAL; }
+    i64 n = con_line(P(void, 0), arg(c, 1), w);
+    if (n < 0) return (u64)ERR;
+    *got = (size_t)n;
+    return 0;
+}
+FN(_cgets_s) { return cgets_new(c, false); }
+FN(_cgetws_s) { return cgets_new(c, true); }
+
+// ---- _popen: chạy chương trình con, một đầu ống là FILE ----
+u64 crt_run_line(Cpu *c, const char *line, const u64 *std); // nt_crt.c
+static struct { GFile *f; u64 process; } kids[64];
+static u64 popen_api(Cpu *c, bool w) {
+    char mode[8] = "", *line; int fd[2]; bool rd;
+    if (!arg(c, 0) || !arg(c, 1)) { crt_invalid(c, W_EINVAL); return 0; }
+    if (w) { size_t n = w2a(P(u16, 0), -1, NULL, 0) + 1; line = malloc(n); w2a(P(u16, 0), -1, line, n); w2a(P(u16, 1), -1, mode, sizeof mode); } else { line = strdup(P(char, 0)); copy_str(mode, sizeof mode, P(char, 1)); }
+    const char *m = mode + strspn(mode, " ");
+    rd = *m == 'r';
+    if ((!rd && *m != 'w') || pipe2(fd, O_CLOEXEC)) { free(line); ERR = W_EINVAL; return 0; }
+    // rd: mình đọc fd[0], con ghi fd[1]
+    u64 child = handle_from_fd(fd[rd], rd ? 0x40000000 : 0x80000000, true), std[3], r = 0;
+    for (int k = 0; k < 3; k++) std[k] = std_handle(k);
+    std[rd] = child;
+    u64 p = crt_run_line(c, line, std);
+    free(line);
+    handle_close(child);
+    if (!p) { close(fd[!rd]); return 0; }
+    int slot = fd_add((Fd){ .host = fd[!rd], .text = strchr(m, 'b') ? false : strchr(m, 't') ? true : crt_fmode != 0x8000 });
+    GFile *f = slot < 0 ? NULL : file_new();
+    if (!f) { if (slot >= 0) fd_close(slot); else close(fd[!rd]); return 0; }
+    f->file = slot; f->flag = rd ? F_READ : F_WRITE;
+    pthread_mutex_lock(&file_mu);
+    for (size_t k = 0; k < sizeof kids / sizeof *kids; k++) if (!kids[k].f) { kids[k].f = f; kids[k].process = p; r = (u64)f; break; }
+    pthread_mutex_unlock(&file_mu);
+    if (!r) { file_close(f, false); ERR = 24; }
+    return r;
+}
+FN(_popen) { return popen_api(c, false); }
+FN(_wpopen) { return popen_api(c, true); }
+u64 crt_wait_child(Cpu *c, u64 process); // nt_crt.c
+FN(_pclose) {
+    GFile *f = P(GFile, 0); u64 p = 0;
+    pthread_mutex_lock(&file_mu);
+    for (size_t k = 0; k < sizeof kids / sizeof *kids; k++) if (f && kids[k].f == f) { p = kids[k].process; kids[k].f = NULL; break; }
+    pthread_mutex_unlock(&file_mu);
+    if (!p) { crt_invalid(c, W_EINVAL); return NEG; }
+    lockf_(f); file_close(f, false);
+    return crt_wait_child(c, p);
+}
 
 // ======================== tệp và thư mục ========================
 #define HOST(var, i, w, bad) char var[PMAX]; if (!host_arg(c, P(void, i), w, var)) return bad

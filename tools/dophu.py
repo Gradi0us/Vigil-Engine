@@ -38,11 +38,11 @@ def engine_list(root):
     with tempfile.TemporaryDirectory() as t:
         c = os.path.join(t, "l.c")
         with open(c, "w") as f:
-            f.write('#include "nt.h"\nvoid main_report(void); void main_report(void) {}\nint main(void) { const Api *t[] = { api_loader, api_core, api_thread, api_seh, api_crt, api_gui };'
-                    ' for (int k = 0; k < 6; k++) for (const Api *a = t[k]; a->name; a++) printf("%s %s\\n", a->dll, a->name); }\n')
+            f.write('#include "nt_ext.h"\nvoid main_report(void); void main_report(void) {}\nint main(void) { const Api *t[] = { api_loader, api_core, api_thread, api_seh, api_crt, api_gui, api_proc, api_com, api_net, api_snd, api_vk };'
+                    ' for (int k = 0; k < 11; k++) for (const Api *a = t[k]; a->name; a++) printf("%s %s\\n", a->dll, a->name); }\n')
         files = [os.path.join(src, f) for f in os.listdir(src) if f.endswith(".c") and f != "main.c"] + [os.path.join(root, "core/nhip.c")]
         exe = os.path.join(t, "l")
-        subprocess.run(["gcc", "-std=gnu11", "-w", "-I" + src, "-I" + os.path.join(root, "core"), "-o", exe, c, *files, "-lm", "-lpthread"], check=True)
+        subprocess.run(["gcc", "-std=gnu11", "-w", "-I" + src, "-I" + os.path.join(root, "core"), "-o", exe, c, *files, "-lm", "-lpthread", "-ldl"], check=True)
         rows = subprocess.run([exe], capture_output=True, text=True, check=True).stdout.split("\n")
     have = {}
     for r in rows:

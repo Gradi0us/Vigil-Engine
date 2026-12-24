@@ -10,6 +10,7 @@
 #include <linux/futex.h>
 #include <poll.h>
 #include <sched.h>
+#include <signal.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
@@ -30,7 +31,10 @@ _Noreturn void thread_exit(u32 code);
 void fls_run_callbacks(void);
 bool thread_start_host(void (*fn)(void *), void *arg); // luồng của engine nhưng gọi được mã Windows (guest_call). Không giữ tiến trình sống
 Thread *thread_of_obj(Obj *o);
-void seh_thread_signals(void); // nt_seh.c
+void seh_thread_signals(void); void seh_thread_done(void); void seh_stack_changed(u64 low, u64 high, u8 *state); // nt_seh.c
+void thread_priority_class(u32 cls);
+void thread_queue_apc(Obj *thread, u64 fn, int n, const u64 *a); // hàm Windows chạy trên luồng đó khi nó chờ kiểu báo được
+bool thread_checkpoint(void);  // gọi giữa hai lượt chờ dài trong hàm C: đứng lại nếu có ai SuspendThread; true là phải trả về ngay vì TerminateThread
 
 // ---- futex và khóa của engine ----
 static inline void relax(void) {
@@ -79,27 +83,36 @@ static void park(_Atomic u32 *a, i64 deadline) {
 static bool unpark(_Atomic u32 *a) { return atomic_exchange_explicit(a, 1, memory_order_release) == 2; } // true: cần futex_wake
 
 // ---- đối tượng chờ được ----
+// Những việc phải để tới lúc đã nhả khóa big: gọi dậy các luồng, và giao việc cho pool (có thể phải mở luồng mới, mà mở luồng thì lại cần khóa big)
+typedef struct Later { struct Later *next; struct Work *w; } Later;
+typedef struct { int n; Later *later; _Atomic u32 *a[32]; } Wakes;
+static void later_run(Later *l);
+static void wakes_run(Wakes *k) { for (int i = 0; i < k->n; i++) futex_wake(k->a[i], 1); k->n = 0; if (k->later) { later_run(k->later); k->later = NULL; } }
 typedef struct Node { struct Node *next, *prev; struct Waiter *w; } Node;
 typedef struct { Obj o; Node *head, *tail; } Waitable;
 typedef struct { Waitable w; bool manual, set; } Event;
 typedef struct { Waitable w; i32 count, max; } Semaphore;
 typedef struct Mutex { Waitable w; struct ThreadObj *owner; u32 depth; bool abandoned; struct Mutex *next, **link; } Mutex;
-typedef struct Alarm { struct Alarm *next; i64 due, period; void (*fire)(struct Alarm *); bool on; } Alarm;
+typedef struct Alarm { i64 due, period; u64 seq; void (*fire)(struct Alarm *); _Atomic int at; } Alarm; // at: chỗ trong đống hẹn giờ, 0 là đang tắt
 typedef struct { Waitable w; bool manual, set; i64 due, period; Alarm apc; struct ThreadObj *apc_to; u64 apc_fn, apc_arg; } Timer; // due < 0: không chạy
 
 enum { MAX_WAIT = 65 }; // 64 của Windows, thêm một cho hàng đợi thông điệp
-typedef struct Waiter { _Atomic u32 wake; u32 result; int n; bool all, alertable; struct ThreadObj *thr; Obj **objs; Node node[MAX_WAIT]; } Waiter;
-typedef struct Apc { struct Apc *next; u64 fn, a[3]; } Apc;
+typedef struct Waiter { _Atomic u32 wake; u32 result; int n; bool all, alertable; struct ThreadObj *thr; Obj **objs; void (*notify)(struct Waiter *, Wakes *); Node node[MAX_WAIT]; } Waiter; // notify: không có luồng nào ngủ, xong thì gọi hàm này (đang giữ khóa big)
+typedef struct Apc { struct Apc *next; u64 fn, a[4]; } Apc;
 
 enum { FLS_MAX = 256, TLS_MAX = 64 + 1024 };
 typedef struct ThreadObj {
     Waitable w;
-    bool done, main, killed;
+    _Atomic bool done, killed;
+    bool main;
     bool host, in_pool;               // host: luồng của engine; in_pool: đang phục vụ pool
     bool can_jump;                    // exit_jb đã sẵn
-    Thread *t;
-    u32 id, code;
-    int stage, prio, tid;
+    Thread *t;                        // đổi dưới big lẫn park; giữ một trong hai thì Thread chưa bị giải phóng
+    u32 id, code;                     // code: ghi dưới big, và thôi ghi khi đã killed, để mã của TerminateThread không bị đè
+    int stage, ideal; bool no_boost;
+    _Atomic int prio, tid;
+    _Atomic u32 alert;                // NtAlertThreadByThreadId
+    _Atomic u32 gone;                 // 1: không còn chạy mã nào của chương trình
     _Atomic u32 suspend, parked;      // parked: đang đứng yên ở ranh giới lệnh, trạng thái nằm trọn trong Cpu
     Lock park;
     void *pending;                    // SetThreadContext khi luồng còn ở trong API: áp vào lúc nó ra
@@ -120,9 +133,6 @@ typedef struct ThreadObj {
 static Lock big;                      // khóa chung cho mọi đối tượng ở trên
 static ThreadObj *threads;
 static _Atomic int live = 1;          // số luồng thường còn chạy, kể cả luồng chính
-
-typedef struct { int n; _Atomic u32 *a[32]; } Wakes;
-static void wakes_run(Wakes *k) { for (int i = 0; i < k->n; i++) futex_wake(k->a[i], 1); k->n = 0; }
 
 static bool waitable(const Obj *o) { return (o->type >= OBJ_EVENT && o->type <= OBJ_THREAD) || o->type == OBJ_TIMER; }
 
@@ -188,6 +198,7 @@ static void unlink_waiter(Waiter *w) {
 static void finish(Waiter *w, u32 result, Wakes *k) {
     unlink_waiter(w);
     w->result = result;
+    if (w->notify) { w->notify(w, k); return; }
     _Atomic u32 *a = &w->wake;
     if (!unpark(a)) return;
     if (k->n < 32) k->a[k->n++] = a; else futex_wake(a, 1);
@@ -216,20 +227,23 @@ static void run_apcs(ThreadObj *me) {
         unlock(&big);
         if (!a) return;
         Apc x = *a; free(a);
-        guest_call(&self->cpu, x.fn, 3, x.a);
+        guest_call(&self->cpu, x.fn, 4, x.a);
     }
 }
-static void checkpoint(ThreadObj *me) { // trước và sau khi ngủ trong một hàm chờ
-    if (!me) return;
-    if (me->killed) { me->stage = 3; thread_exit(me->code); }
-    for (u32 s; (s = atomic_load(&me->suspend));) futex_wait(&me->suspend, s, -1);
+// Trước và sau khi ngủ trong một hàm chờ. true: luồng đã bị TerminateThread, hàm C phải trả về ngay (trả lại mọi thứ đang giữ);
+// ra tới ranh giới API thì thread_poll sẽ cho luồng dừng hẳn
+static bool checkpoint(ThreadObj *me) {
+    if (!me) return false;
+    for (u32 s; (s = atomic_load(&me->suspend)) && !me->killed;) futex_wait(&me->suspend, s, -1);
+    return me->killed;
 }
 
 static u32 wait_signal(Obj *first, int n, Obj **objs, bool all, i64 deadline, bool alertable) {
     ThreadObj *me = cur();
     Waiter local, *w = me ? &me->waiter : &local;
+    w->notify = NULL;
     alertable = alertable && me;
-    checkpoint(me);
+    if (checkpoint(me)) return WAIT_FAILED;
     for (;;) {
         Wakes k = { 0 };
         lock(&big);
@@ -265,13 +279,14 @@ static u32 wait_signal(Obj *first, int n, Obj **objs, bool all, i64 deadline, bo
             if (atomic_load_explicit(&w->wake, memory_order_relaxed) != 1) { unlink_waiter(w); w->result = until == deadline ? WAIT_TIMEOUT : WAIT_AGAIN; }
             unlock(&big);
         }
-        checkpoint(me);
+        if (checkpoint(me)) return WAIT_FAILED;
         if (w->result == WAIT_AGAIN) continue;
         r = w->result;
         if (r == WAIT_APC) run_apcs(me);
         return r;
     }
 }
+bool thread_checkpoint(void) { return checkpoint(cur()); }
 u32 wait_objs(int n, Obj **objs, bool all, i64 deadline, bool alertable) { return wait_signal(NULL, n, objs, all, deadline, alertable); }
 
 // ---- tạo đối tượng ----
@@ -458,16 +473,26 @@ API(SwitchToThread) { checkpoint(cur()); return sched_yield() == 0; }
 
 // ---- đồng hồ báo: một luồng của máy ngủ tới giờ gần nhất ----
 static Lock alarm_lock;
-static Alarm *alarms;
+static Alarm **heap;                 // đống nhị phân theo giờ nổ, đánh số từ 1; cùng giờ thì ai đặt trước nổ trước
+static int heap_n, heap_cap;
+static u64 heap_seq;
 static _Atomic u32 alarm_seq;
 static bool alarm_running;
 static __thread bool in_alarm;       // luồng báo giờ gọi lại alarm_set từ trong fire: khóa đang giữ sẵn
 
-static void alarm_insert(Alarm *a) {
-    Alarm **p = &alarms;
-    while (*p && (*p)->due <= a->due) p = &(*p)->next;
-    a->next = *p; *p = a; a->on = true;
+static bool sooner(const Alarm *a, const Alarm *b) { return a->due != b->due ? a->due < b->due : a->seq < b->seq; }
+static void heap_put(int i, Alarm *a) { heap[i] = a; atomic_store_explicit(&a->at, i, memory_order_relaxed); }
+static void heap_fix(int i, Alarm *a) { // a đang muốn đứng ở ô i: đẩy lên hay xuống tới đúng chỗ
+    for (; i > 1 && sooner(a, heap[i / 2]); i /= 2) heap_put(i, heap[i / 2]);
+    for (int k; (k = 2 * i) <= heap_n; i = k) { if (k < heap_n && sooner(heap[k + 1], heap[k])) k++; if (!sooner(heap[k], a)) break; heap_put(i, heap[k]); }
+    heap_put(i, a);
 }
+static void alarm_insert(Alarm *a) {
+    if (heap_n + 1 >= heap_cap) { heap_cap = heap_cap ? heap_cap * 2 : 64; heap = realloc(heap, (size_t)heap_cap * sizeof *heap); if (!heap) die("hết bộ nhớ"); }
+    a->seq = heap_seq++; heap_n++;
+    heap_fix(heap_n, a);
+}
+static void alarm_remove(Alarm *a) { int i = a->at; if (!i) return; Alarm *last = heap[heap_n--]; atomic_store_explicit(&a->at, 0, memory_order_relaxed); if (last != a) heap_fix(i, last); }
 static void *alarm_main(void *unused) {
     (void)unused;
     in_alarm = true; prctl(PR_SET_NAME, "vg-alarm"); prctl(PR_SET_TIMERSLACK, 1);
@@ -475,12 +500,12 @@ static void *alarm_main(void *unused) {
         lock(&alarm_lock);
         u32 seq = atomic_load(&alarm_seq);
         i64 now = now_ns();
-        for (Alarm *a; (a = alarms) && a->due <= now;) {
-            alarms = a->next; a->on = false;
+        for (Alarm *a; heap_n && (a = heap[1])->due <= now;) {
+            alarm_remove(a);
             if (a->period) { a->due += a->period; if (a->due <= now) a->due = now + a->period; alarm_insert(a); }
             a->fire(a);
         }
-        i64 until = alarms ? alarms->due : -1;
+        i64 until = heap_n ? heap[1]->due : -1;
         unlock(&alarm_lock);
         futex_wait(&alarm_seq, seq, until);
     }
@@ -495,11 +520,11 @@ static void host_thread(void *(*fn)(void *), void *arg) {
 static void alarm_set(Alarm *a, i64 due, i64 period) {
     if (due < 0 && !a->fire) return;
     if (!in_alarm) lock(&alarm_lock);
-    if (a->on) { Alarm **p = &alarms; while (*p != a) p = &(*p)->next; *p = a->next; a->on = false; }
+    alarm_remove(a);
     bool kick = false;
     if (due >= 0) {
         a->due = due; a->period = period; alarm_insert(a);
-        kick = alarms == a;
+        kick = heap[1] == a;
         if (!alarm_running) { alarm_running = true; host_thread(alarm_main, NULL); }
         if (kick) atomic_fetch_add(&alarm_seq, 1);
     }
@@ -516,8 +541,8 @@ static i64 due_ns(i64 ft) {
 }
 static i64 due_opt(const i64 *t) { return !t ? -1 : *t == 0 ? 0 : due_ns(*t); } // tham số LARGE_INTEGER* của hàm Nt
 
-static void queue_apc(ThreadObj *o, u64 fn, u64 a, u64 b, u64 d) {
-    Apc *x = malloc(sizeof *x); *x = (Apc){ NULL, fn, { a, b, d } };
+void thread_queue_apc(Obj *thread, u64 fn, int n, const u64 *a) { // n <= 4
+    ThreadObj *o = (ThreadObj *)thread; Apc *x = calloc(1, sizeof *x); x->fn = fn; memcpy(x->a, a, (size_t)n * 8);
     Wakes k = { 0 };
     lock(&big);
     if (!o->apc) o->apc_end = &o->apc;
@@ -525,6 +550,7 @@ static void queue_apc(ThreadObj *o, u64 fn, u64 a, u64 b, u64 d) {
     if (o->active && o->active->alertable) finish(o->active, WAIT_APC, &k);
     unlock(&big); wakes_run(&k);
 }
+static void queue_apc(ThreadObj *o, u64 fn, u64 a, u64 b, u64 d) { thread_queue_apc(&o->w.o, fn, 3, (u64[]){ a, b, d }); }
 static void timer_apc(Alarm *a) {
     Timer *t = (Timer *)((char *)a - offsetof(Timer, apc)); u64 ft = filetime_now();
     queue_apc(t->apc_to, t->apc_fn, t->apc_arg, (u32)ft, ft >> 32);
@@ -564,6 +590,10 @@ static ThreadObj *thread_obj_new(Thread *t) {
     lock(&big); o->next = threads; o->link = &threads; if (threads) threads->link = &o->next; threads = o; unlock(&big);
     return o;
 }
+// TerminateThread tới một luồng đang ngủ trong read, poll, accept...: tín hiệu này không làm gì, chỉ để lời gọi nhân trả EINTR
+static int nudge_signal(void) { return SIGRTMIN + 5; }
+static void nudged(int sig) { (void)sig; }
+static void nudge(int tid) { if (tid) syscall(SYS_tgkill, getpid(), tid, nudge_signal()); }
 static ThreadObj *adopt(void) { // luồng chính, hoặc luồng do tệp khác tự mở
     ThreadObj *o = thread_obj_new(self);
     o->main = true; o->tid = (int)syscall(SYS_gettid);
@@ -575,6 +605,8 @@ static __attribute__((constructor)) void thread_init(void) {
     ncpu = (int)sysconf(_SC_NPROCESSORS_ONLN); if (ncpu < 1) ncpu = 1;
     if (ncpu == 1) spin_limit = 0;
     pseudo_thread_obj = current_thread_obj;
+    struct sigaction a = { .sa_handler = nudged, .sa_flags = SA_ONSTACK }; // không SA_RESTART
+    sigemptyset(&a.sa_mask); sigaction(nudge_signal(), &a, NULL);
 }
 Thread *thread_of_obj(Obj *o) { return o && o->type == OBJ_THREAD ? ((ThreadObj *)o)->t : NULL; }
 
@@ -591,13 +623,20 @@ void fls_run_callbacks(void) {
     }
 }
 
+static _Atomic int class_nice;        // phần của lớp tiến trình
 static void apply_priority(ThreadObj *o) {
     static const i8 nice_of[] = { 10, 5, 0, -4, -8 };
-    int p = o->prio, n = p <= -15 ? 19 : p >= 15 ? -16 : nice_of[(p < -2 ? -2 : p > 2 ? 2 : p) + 2];
-    if (o->tid) setpriority(PRIO_PROCESS, o->tid, n); // không được phép thì thôi
+    int p = o->prio, n = atomic_load(&class_nice) + (p <= -15 ? 19 : p >= 15 ? -16 : nice_of[(p < -2 ? -2 : p > 2 ? 2 : p) + 2]);
+    if (o->tid) setpriority(PRIO_PROCESS, o->tid, n < -20 ? -20 : n > 19 ? 19 : n); // không được phép thì thôi
+}
+void thread_priority_class(u32 cls) { // SetPriorityClass (nt_core.c) gọi
+    int n = cls == 0x40 ? 10 : cls == 0x4000 ? 5 : cls == 0x8000 ? -3 : cls == 0x80 ? -6 : cls == 0x100 ? -10 : 0;
+    if (atomic_exchange(&class_nice, n) == n) return;
+    cur(); lock(&big); for (ThreadObj *o = threads; o; o = o->next) apply_priority(o); unlock(&big);
 }
 
 // Ba chặng: chạy, dọn FLS, báo DllMain. ExitThread gọi ở chặng nào cũng nhảy về đây rồi sang chặng kế
+static void set_code(ThreadObj *o, u32 v) { lock(&big); if (!o->done && !o->killed) o->code = v; unlock(&big); }
 static void run_stages(ThreadObj *o) {
     Thread *t = o->t;
     sigsetjmp(o->exit_jb, 0);
@@ -608,8 +647,8 @@ static void run_stages(ThreadObj *o) {
         if (s == 0) {
             modules_attach(t, 2);
             run_apcs(o);
-            if (o->native) { o->native((void *)o->param); o->code = 0; }
-            else { u64 p = o->param; o->code = 0; u32 r = (u32)guest_call(&t->cpu, o->start, 1, &p); o->code = r; }
+            if (o->native) { o->native((void *)o->param); set_code(o, 0); }
+            else { u64 p = o->param; set_code(o, 0); set_code(o, (u32)guest_call(&t->cpu, o->start, 1, &p)); }
         } else if (s == 1) fls_run_callbacks();
         else modules_attach(t, 3);
     }
@@ -622,31 +661,36 @@ static void thread_done(ThreadObj *o) {
     lock(&big);
     o->cpu_ns = t.tv_sec * 1000000000ull + t.tv_nsec; o->died = filetime_now();
     for (Mutex *m; (m = o->owned);) { o->owned = m->next; if (m->next) m->next->link = &o->owned; m->owner = NULL; m->depth = 0; m->abandoned = true; signal_obj(&m->w, &k); }
-    o->t = NULL; o->tid = 0; *o->link = o->next; if (o->next) o->next->link = o->link;
+    lock(&o->park); o->t = NULL; o->tid = 0; unlock(&o->park);
+    *o->link = o->next; if (o->next) o->next->link = o->link;
     if (!o->done) { o->done = true; signal_obj(&o->w, &k); }
     unlock(&big); wakes_run(&k);
+    atomic_store(&o->gone, 1); futex_wake(&o->gone, INT_MAX);
     if (!o->host && atomic_fetch_sub(&live, 1) == 1) process_exit(o->code); // luồng cuối cùng kết thúc thì tiến trình kết thúc
 }
+void modules_forget(Thread *t) __attribute__((weak)); // pe.c: bỏ t khỏi danh sách và trả TLS tĩnh của nó, không gọi DllMain
 static void *thread_main(void *p) {
     Thread *t = p; ThreadObj *o = t->obj;
     self = t;
     o->tid = (int)syscall(SYS_gettid);
     prctl(PR_SET_TIMERSLACK, 1);
     seh_thread_signals();
-    if (o->prio) apply_priority(o);
+    if (o->prio || atomic_load(&class_nice)) apply_priority(o);
     for (u32 s; (s = atomic_load(&o->suspend));) futex_wait(&o->suspend, s, -1);
     if (o->killed) o->stage = 3;
     run_stages(o);
+    if (o->killed && modules_forget) modules_forget(t); // bị TerminateThread: không có DLL_THREAD_DETACH, nhưng pe.c phải quên t trước khi t bị giải phóng
     thread_done(o);
+    seh_thread_done();
     t->obj = NULL;
-    thread_free(t);
+    if (!o->killed || modules_forget) thread_free(t); // pe.c còn trỏ tới t thì thà bỏ lại một khối nhớ
     self = NULL;
     obj_put(&o->w.o);
     return NULL;
 }
 _Noreturn void thread_exit(u32 code) {
     ThreadObj *o = cur();
-    o->code = code;
+    set_code(o, code);
     if (o->can_jump) siglongjmp(o->exit_jb, 1);
     if (!o->stage) o->stage = 1; // luồng chính: không có khung nào để nhảy về, dọn dẹp ngay tại đây
     run_stages(o);
@@ -705,15 +749,10 @@ API(FreeLibraryAndExitThread) {
 API(GetCurrentThread) { return ~0ull - 1; }
 API(GetCurrentThreadId) { return self->id; }
 
+static ThreadObj *thread_by_id(u32 id);
 static ThreadObj *thread_arg(Cpu *c, int i) { return (ThreadObj *)handle_get(arg(c, i), OBJ_THREAD); }
 API(OpenThread) {
-    u32 id = U32(2);
-    cur();
-    lock(&big);
-    ThreadObj *o = threads;
-    while (o && o->id != id) o = o->next;
-    if (o) obj_ref(&o->w.o);
-    unlock(&big);
+    ThreadObj *o = thread_by_id(U32(2));
     if (!o) return fail(c, ERR_PARAM);
     u64 h = handle_new(&o->w.o);
     if (!h) obj_put(&o->w.o);
@@ -732,14 +771,25 @@ API(TerminateThread) {
     ThreadObj *o = thread_arg(c, 0); u32 code = U32(1);
     if (!o) return 0;
     if (o == cur()) { obj_put(&o->w.o); thread_exit(code); }
-    Wakes k = { 0 };
     lock(&big);
-    if (!o->done) { o->code = code; o->killed = true; o->done = true; signal_obj(&o->w, &k); if (o->active) finish(o->active, WAIT_AGAIN, &k); }
-    unlock(&big); wakes_run(&k);
-    lock(&o->park);
-    if (o->t) atomic_store(&o->t->cpu.poll, 1); // đang chạy thì dừng ở ranh giới lệnh gần nhất
+    if (!o->done && !o->killed) { o->code = code; o->killed = true; }
+    unlock(&big);
     if (atomic_exchange(&o->suspend, 0)) futex_wake(&o->suspend, INT_MAX);
-    unlock(&o->park);
+    // Handle chỉ được báo khi luồng kia dừng hẳn (thread_done): chương trình đợi handle rồi mới giải phóng dữ liệu của nó.
+    // Lượt gọi dậy có thể tới ngay trước khi nó ngủ nên phải lặp lại. Kẹt hẳn trong một hàm C thì báo thay sau 200 ms.
+    ThreadObj *me = cur();
+    for (i64 from = now_ns(), t; !atomic_load(&o->gone) && !me->killed;) {
+        bool stuck = false; Wakes k = { 0 };
+        lock(&big); if (o->active) finish(o->active, WAIT_AGAIN, &k); unlock(&big); wakes_run(&k);
+        lock(&o->park);
+        if (o->t) { atomic_store(&o->t->cpu.poll, 1); stuck = atomic_load(&o->t->cpu.in_api); nudge(o->tid); }
+        unlock(&o->park);
+        futex_wait(&o->gone, 0, now_ns() + 1000000);
+        if ((t = now_ns() - from) < 200000000 || (!stuck && t < 5000000000)) continue;
+        k = (Wakes){ 0 };
+        lock(&big); if (!o->done) { o->done = true; signal_obj(&o->w, &k); } unlock(&big); wakes_run(&k);
+        break;
+    }
     obj_put(&o->w.o);
     return 1;
 }
@@ -789,29 +839,33 @@ u32 thread_resume(ThreadObj *o) {
 }
 // Chép trạng thái của một luồng đang bị dừng. 1: xong, 2: xong nhưng nó đang ở trong API, 0: không bắt được
 int thread_peek(ThreadObj *o, void *out, void (*copy)(Cpu *, void *)) {
-    Thread *t = o->t;
-    if (!t || o->done) return 0;
-    if (!t->frames) { copy(&t->cpu, out); return 1; } // chưa từng chạy
     for (i64 until = now_ns() + 200000000;;) {
-        if (atomic_load(&o->parked)) { copy(&t->cpu, out); return 1; }
-        if (atomic_load(&t->cpu.in_api)) {
+        int got = 0;
+        lock(&o->park); // giữ park thì luồng kia không thể kết thúc và giải phóng Thread giữa chừng
+        Thread *t = o->t;
+        if (!t || o->done) { unlock(&o->park); return 0; }
+        if (!t->frames || atomic_load(&o->parked)) { copy(&t->cpu, out); got = 1; } // chưa từng chạy, hoặc đang đứng yên
+        else if (atomic_load(&t->cpu.in_api)) {
             u64 n = atomic_load(&t->cpu.native);
             copy(&t->cpu, out);
             atomic_thread_fence(memory_order_seq_cst);
-            if (atomic_load(&t->cpu.in_api) && atomic_load(&t->cpu.native) == n) return 2;
+            if (atomic_load(&t->cpu.in_api) && atomic_load(&t->cpu.native) == n) got = 2;
         }
+        unlock(&o->park);
+        if (got) return got;
         if (now_ns() > until) return 0;
         for (int i = 0; i < 64; i++) relax();
         if (!atomic_load(&o->parked)) futex_wait(&o->parked, 0, now_ns() + 50000);
     }
 }
 bool thread_poke(ThreadObj *o, const void *x, size_t n) {
-    Thread *t = o->t;
-    if (!t || o->done || !atomic_load(&o->suspend)) return false;
+    bool ok = false;
     lock(&o->park);
-    bool here = atomic_load(&o->parked) || !t->frames, ok = true;
-    if (here) ctx_apply(&t->cpu, x);
-    else { void *p = malloc(n); ok = p && atomic_load(&t->cpu.in_api); if (ok) { memcpy(p, x, n); free(o->pending); o->pending = p; } else free(p); }
+    Thread *t = o->t;
+    if (t && !o->done && atomic_load(&o->suspend)) {
+        if (atomic_load(&o->parked) || !t->frames) { ctx_apply(&t->cpu, x); ok = true; }
+        else if (atomic_load(&t->cpu.in_api)) { void *p = malloc(n); if (p) { memcpy(p, x, n); free(o->pending); o->pending = p; ok = true; } }
+    }
     unlock(&o->park);
     return ok;
 }
@@ -859,12 +913,23 @@ API(GetThreadGroupAffinity) {
     memset(P(u8, 1), 0, 16); *P(u64, 1) = o->affinity; obj_put(&o->w.o);
     return 1;
 }
-API(SetThreadIdealProcessor) { return 0; }
-API(SetThreadIdealProcessorEx) { if (arg(c, 2)) *P(u32, 2) = 0; return 1; }
-API(GetThreadIdealProcessorEx) { *P(u32, 1) = 0; return 1; }
-API(SetThreadPriorityBoost) { return 1; }
-API(GetThreadPriorityBoost) { *P(u32, 1) = 0; return 1; }
-API(SetThreadInformation) { return 1; }
+static u64 ideal(Cpu *c, u32 want, u32 *old) { // PROCESSOR_NUMBER {nhóm:16, số:8, 0:8}: chỉ nhớ, không ghim
+    ThreadObj *o = thread_arg(c, 0); if (!o) return 0;
+    u32 was = (u32)o->ideal; if (want < (u32)ncpu) o->ideal = (int)want;
+    obj_put(&o->w.o); *old = was; return want <= 64 ? 1 : fail(c, ERR_PARAM);
+}
+API(SetThreadIdealProcessor) { u32 old; return ideal(c, U32(1), &old) ? old : ~0u; }
+API(SetThreadIdealProcessorEx) { u32 old; if (!ideal(c, *P(u32, 1) >> 16 & 0xff, &old)) return 0; if (arg(c, 2)) *P(u32, 2) = old << 16; return 1; }
+API(GetThreadIdealProcessorEx) { u32 old; if (!ideal(c, 64, &old)) return 0; *P(u32, 1) = old << 16; return 1; }
+API(SetThreadPriorityBoost) { ThreadObj *o = thread_arg(c, 0); if (!o) return 0; o->no_boost = U32(1); obj_put(&o->w.o); return 1; }
+API(GetThreadPriorityBoost) { ThreadObj *o = thread_arg(c, 0); if (!o) return 0; *P(u32, 1) = o->no_boost; obj_put(&o->w.o); return 1; }
+API(SetThreadInformation) { // 0 ưu tiên bộ nhớ, 3 tiết kiệm điện {bản, mặt nạ, trạng thái}
+    ThreadObj *o = thread_arg(c, 0); if (!o) return 0;
+    const u32 *v = P(u32, 2); if (I32(1) == 3 && v && U32(3) >= 12 && o->tid) { if (v[1] & v[2] & 1) setpriority(PRIO_PROCESS, (id_t)o->tid, 15); else apply_priority(o); }
+    obj_put(&o->w.o); return 1;
+}
+API(GetThreadInformation) { ThreadObj *o = thread_arg(c, 0); if (!o) return 0; obj_put(&o->w.o); if (I32(1) || U32(3) < 4) return fail(c, ERR_PARAM); *P(u32, 2) = 5; return 1; } // MEMORY_PRIORITY_NORMAL
+API(SetThreadSelectedCpuSets) { return 1; }
 API(GetThreadIOPendingFlag) { *P(u32, 1) = 0; return 1; }
 API(SetThreadStackGuarantee) { if (arg(c, 0)) *P(u32, 0) = 0; return 1; }
 API(GetCurrentThreadStackLimits) { *P(u64, 0) = *(u64 *)(c->gs + TEB_STACKLIMIT); *P(u64, 1) = *(u64 *)(c->gs + TEB_STACKBASE); return 0; }
@@ -910,6 +975,7 @@ API(GetThreadTimes) {
 }
 API(QueryThreadCycleTime) { ThreadObj *o = thread_arg(c, 0); if (!o) return 0; *P(u64, 1) = thread_cpu_ns(o) * 3; obj_put(&o->w.o); return 1; }
 API(QueueUserAPC) { ThreadObj *o = thread_arg(c, 1); if (!o) return 0; bool ok = !o->done; if (ok) queue_apc(o, arg(c, 0), arg(c, 2), 0, 0); obj_put(&o->w.o); return ok; }
+API(QueueUserAPC2) { return f_QueueUserAPC(c); }
 API(NtTestAlert) { run_apcs(cur()); return 0; }
 
 // ---- TLS và FLS ----
@@ -998,6 +1064,9 @@ API(FlsSetValue) {
 typedef struct { u64 debug; _Atomic i32 lock; i32 depth; _Atomic u64 owner; u64 sem, spin; } CritSec;
 enum { CS_FREE = -1, CS_HELD = -2, CS_WAITED = -6 };
 
+// Windows nâng ưu tiên cho luồng giữ khóa để luồng ưu tiên thấp không giam luồng ưu tiên cao. Ở đây chưa làm: mỗi lần tắc khóa sẽ tốn
+// thêm hai lời gọi setpriority, và futex PI không ghép được với ba giá trị LockCount ở trên. apply_priority giữ khoảng cách nice hẹp
+// nên luồng giữ khóa vẫn có phần CPU. Nếu đo thấy một game bị nghẽn kiểu này thì chỗ cần sửa là cs_sleep và cs_leave.
 static inline bool cs_try(CritSec *s, u32 me) {
     i32 e = CS_FREE;
     if (atomic_load_explicit(&s->lock, memory_order_relaxed) != CS_FREE || !atomic_compare_exchange_strong_explicit(&s->lock, &e, CS_HELD, memory_order_acquire, memory_order_relaxed)) return false;
@@ -1005,8 +1074,13 @@ static inline bool cs_try(CritSec *s, u32 me) {
     return true;
 }
 // Lấy khóa bằng đường ngủ. Luôn để lại dấu -6 vì có thể còn người ngủ phía sau
+// Luồng bị TerminateThread khi đang ngủ ở khóa thì đi ra tay không, và chuyền lượt đánh thức nó có thể đã nhận cho người khác.
+static bool dying(void) { ThreadObj *me = self->obj; return me && me->killed; }
 static void cs_sleep(CritSec *s, u32 me) {
-    while (atomic_exchange_explicit(&s->lock, CS_WAITED, memory_order_acquire) != CS_FREE) futex_wait(&s->lock, (u32)CS_WAITED, -1);
+    while (atomic_exchange_explicit(&s->lock, CS_WAITED, memory_order_acquire) != CS_FREE) {
+        futex_wait(&s->lock, (u32)CS_WAITED, -1);
+        if (dying()) { futex_wake(&s->lock, 1); return; }
+    }
     atomic_store_explicit(&s->owner, me, memory_order_relaxed); s->depth = 1;
 }
 static void cs_enter(CritSec *s) {
@@ -1064,6 +1138,10 @@ static void srw_wake(Srw *l, u32 s) { // vừa trống mà có người ngủ: �
     }
     if (s == RW_READERS && atomic_compare_exchange_strong(&l->s, &s, 0)) futex_wake(&l->s, INT_MAX);
 }
+static void srw_quit(Srw *l) { // người ghi bị giết khi đang ngủ
+    u32 s = atomic_load(&l->s);
+    if (!srw_wake_writer(l) && s && !(s & RW_MASK)) srw_wake(l, s);
+}
 static bool srw_try_write(Srw *l) { u32 s = atomic_load_explicit(&l->s, memory_order_relaxed); return !(s & RW_MASK) && atomic_compare_exchange_strong_explicit(&l->s, &s, s | RW_MASK, memory_order_acquire, memory_order_relaxed); }
 static bool srw_can_read(u32 s) { return (s & RW_MASK) < RW_MASK - 1 && !(s & ~RW_MASK); }
 static bool srw_try_read(Srw *l) {
@@ -1085,6 +1163,7 @@ static void srw_write_slow(Srw *l, u32 mark) { // mark = RW_WRITERS khi có th�
         s = atomic_load_explicit(&l->s, memory_order_relaxed);
         if (!(s & RW_MASK) || !(s & RW_WRITERS)) continue;
         futex_wait(&l->turn, turn, -1);
+        if (dying()) { srw_quit(l); return; }
     }
 }
 static void srw_read_slow(Srw *l) {
@@ -1094,6 +1173,7 @@ static void srw_read_slow(Srw *l) {
         if (srw_can_read(s)) { if (atomic_compare_exchange_weak_explicit(&l->s, &s, s + 1, memory_order_acquire, memory_order_relaxed)) return; continue; }
         if (!(s & RW_READERS) && !atomic_compare_exchange_weak_explicit(&l->s, &s, s | RW_READERS, memory_order_relaxed, memory_order_relaxed)) continue;
         futex_wait(&l->s, s | RW_READERS, -1);
+        if (dying()) return;
     }
 }
 static void srw_lock(Srw *l, bool shared) { if (shared) { if (!srw_try_read(l)) srw_read_slow(l); } else if (!srw_try_write(l)) srw_write_slow(l, 0); }
@@ -1150,6 +1230,7 @@ static bool sleep_cs(_Atomic u64 *cv, CritSec *s, i64 deadline) {
     i32 depth = s->depth; u32 seq = cv_join(cv, (u64)&s->lock);
     s->depth = 1; cs_leave(s);
     bool ok = cv_sleep(cv, seq, deadline);
+    if (dying()) return ok;
     cs_sleep(s, self->id); // giữ dấu -6 để người bị dời sang đây được gọi tiếp
     s->depth = depth;
     return ok;
@@ -1158,6 +1239,7 @@ static bool sleep_srw(_Atomic u64 *cv, Srw *l, i64 deadline, bool shared) {
     u32 seq = cv_join(cv, shared ? 0 : (u64)&l->turn);
     srw_unlock(l, shared);
     bool ok = cv_sleep(cv, seq, deadline);
+    if (dying()) return ok;
     if (shared) srw_lock(l, true); else srw_write_slow(l, RW_WRITERS);
     return ok;
 }
@@ -1221,7 +1303,7 @@ static bool address_wait(const void *a, const void *cmp, size_t n, i64 deadline)
     struct Lot *l = lot_of((u64)a); Parked p = { .addr = (u64)a };
     u64 want = 0, have = 0;
     memcpy(&want, cmp, n);
-    checkpoint(cur());
+    if (checkpoint(cur())) return false;
     atomic_fetch_add(&l->n, 1); // trước khi đọc *a, để người ghi xong rồi gọi sẽ thấy mình
     lock(&l->l);
     switch (n) {
@@ -1262,6 +1344,35 @@ API(RtlWaitOnAddress) { return bad_size(arg(c, 2)) ? 0xC000000D : address_wait(P
 API(WakeByAddressSingle) { address_wake(arg(c, 0), false); return 0; }
 API(WakeByAddressAll) { address_wake(arg(c, 0), true); return 0; }
 
+// ---- rào chắn, RunOnce của ntdll, gọi dậy theo số luồng ----
+typedef struct { _Atomic u32 phase, waiting; u32 total; _Atomic u32 inside; u64 pad[2]; } Barrier; // 32 byte như SYNCHRONIZATION_BARRIER
+API(InitializeSynchronizationBarrier) { if (I32(1) < 1) return fail(c, ERR_PARAM); *P(Barrier, 0) = (Barrier){ .total = U32(1) }; return 1; }
+API(EnterSynchronizationBarrier) { // người tới sau cùng nhận TRUE
+    Barrier *b = P(Barrier, 0); u32 phase = atomic_load(&b->phase); bool last;
+    atomic_fetch_add(&b->inside, 1);
+    if ((last = atomic_fetch_add(&b->waiting, 1) + 1 == b->total)) { atomic_store(&b->waiting, 0); atomic_fetch_add(&b->phase, 1); futex_wake(&b->phase, INT_MAX); }
+    else for (int i = 0; atomic_load(&b->phase) == phase; i++) if (i < spin_limit) relax(); else futex_wait(&b->phase, phase, -1);
+    if (atomic_fetch_sub(&b->inside, 1) == 1) futex_wake(&b->inside, INT_MAX);
+    return last;
+}
+API(DeleteSynchronizationBarrier) { Barrier *b = P(Barrier, 0); for (u32 n; (n = atomic_load(&b->inside));) futex_wait(&b->inside, n, -1); return 1; }
+API(RtlRunOnceExecuteOnce) { return f_InitOnceExecuteOnce(c) ? 0 : 0xC0000001; }
+API(RtlRunOnceBeginInitialize) { // (once, cờ, *context)
+    u32 pending = 0; u64 out = arg(c, 2); c->r[R8] = (u64)&pending; c->r[R9] = out;
+    return f_InitOnceBeginInitialize(c) ? pending ? 0x103 : 0 : 0xC0000001;
+}
+API(RtlRunOnceComplete) { return f_InitOnceComplete(c) ? 0 : 0xC0000001; }
+static ThreadObj *thread_by_id(u32 id) { // thêm một lượt giữ
+    cur(); lock(&big); ThreadObj *o = threads; while (o && o->id != id) o = o->next; if (o) obj_ref(&o->w.o); unlock(&big);
+    return o;
+}
+API(NtAlertThreadByThreadId) { ThreadObj *o = thread_by_id(U32(0)); if (!o) return 0xC000000B; atomic_store(&o->alert, 1); futex_wake(&o->alert, 1); obj_put(&o->w.o); return 0; }
+API(NtWaitForAlertByThreadId) { // (địa chỉ, chỉ để gỡ lỗi; hạn)
+    ThreadObj *o = cur(); i64 until = due_opt(P(i64, 1));
+    while (!atomic_exchange(&o->alert, 0)) { if (checkpoint(o)) return 0xC0000001; if (!until || !futex_wait(&o->alert, 0, until)) return atomic_exchange(&o->alert, 0) ? 0x101 : 0x102; }
+    return 0x101;
+}
+
 // ---- SList ----
 // Đầu danh sách 16 byte: {độ dài:16, số lần đổi:48}, {phần tử đầu}. Lấy ra phải đọc next của phần tử đầu, nên các lượt
 // lấy đi qua một khóa ngắn: phần tử không thể bị người khác lấy rồi trả bộ nhớ giữa chừng. Đẩy vào không cần khóa.
@@ -1287,7 +1398,7 @@ static Lock *slist_lock_of(u64 h) { return &slist_lock[h >> 4 & 31]; }
 static Pair slist_read(const Pair *h) { return (Pair){ __atomic_load_n(&h->lo, __ATOMIC_ACQUIRE), __atomic_load_n(&h->hi, __ATOMIC_ACQUIRE) }; }
 static u64 slist_push(Pair *h, u64 first, u64 last, u32 n) {
     Pair o = slist_read(h);
-    do *(u64 *)last = o.hi; while (!cas128(h, &o, (Pair){ ((o.lo & ~0xffffull) + 0x10000) | ((o.lo + n) & 0xffff), first }));
+    do __atomic_store_n((u64 *)last, o.hi, __ATOMIC_RELAXED); while (!cas128(h, &o, (Pair){ ((o.lo & ~0xffffull) + 0x10000) | ((o.lo + n) & 0xffff), first }));
     return o.hi;
 }
 API(InitializeSListHead) { *P(Pair, 0) = (Pair){ 0, 0 }; return 0; }
@@ -1297,7 +1408,7 @@ API(InterlockedPopEntrySList) {
     Pair *h = P(Pair, 0); Lock *l = slist_lock_of((u64)h);
     lock(l);
     Pair o = slist_read(h);
-    while (o.hi && !cas128(h, &o, (Pair){ ((o.lo & ~0xffffull) + 0x10000) | ((o.lo - 1) & 0xffff), *(u64 *)o.hi })) { }
+    while (o.hi && !cas128(h, &o, (Pair){ ((o.lo & ~0xffffull) + 0x10000) | ((o.lo - 1) & 0xffff), __atomic_load_n((u64 *)o.hi, __ATOMIC_RELAXED) })) { }
     unlock(l);
     return o.hi;
 }
@@ -1313,7 +1424,7 @@ API(QueryDepthSList) { return *P(u16, 0); }
 API(RtlFirstEntrySList) { return P(Pair, 0)->hi; }
 
 // ---- pool luồng ----
-enum { W_ITEM, W_SIMPLE, W_WORK, W_TIMER, W_WAIT, W_QUEUE_TIMER, W_REG_WAIT };
+enum { W_ITEM, W_SIMPLE, W_WORK, W_TIMER, W_WAIT, W_IO, W_QUEUE_TIMER, W_REG_WAIT, W_IO_DONE, W_IO_BOUND };
 typedef struct Work {
     struct Work *next;
     int kind, queued, running;
@@ -1322,14 +1433,22 @@ typedef struct Work {
     _Atomic u32 idle;                 // tăng mỗi khi hết việc, là futex
     Alarm alarm;
     struct Group *group; struct Work *gnext, **glink;
+    struct Pool *pool;                // pool riêng có trần số luồng; NULL là pool chung
     struct Watch *watch; u32 wait_ms, wait_flags;
+    u64 io_ov, io_n; struct Work *up; // W_IO_DONE: lượt đọc ghi vừa xong của đối tượng TP_IO up
 } Work;
+// Mọi pool chung một đàn luồng. Pool riêng chỉ khác ở trần: đủ số việc đang chạy thì việc mới nằm chờ ở đây (nhiều chương trình đặt trần 1 để chạy lần lượt)
+typedef struct Pool { int max, running; Work *head, **end; } Pool;
 typedef struct Group { Work *head; u64 cancel_cb; } Group;
-typedef struct Watch { Work *w; Obj *obj, *cancel; i64 deadline; u32 ms; bool again, stopped; } Watch; // w chỉ còn dùng được khi chưa stopped
+// Lượt chờ đăng ký (RegisterWaitForSingleObject, SetThreadpoolWait): nằm trong hàng chờ của đối tượng như một luồng, nhưng không tốn luồng nào.
+// Đồng hồ và đối tượng không xếp hàng được thì hỏi lại mỗi vài mili giây. armed, stopped: đang giữ khóa big
+typedef struct Watch { Waiter wt; Alarm alarm; Work *w; Obj *obj; i64 deadline; bool armed, polled, stopped; } Watch;
 typedef struct Idle { struct Idle *next; _Atomic u32 wake; } Idle;
 typedef struct { Work *w; u64 event, sem, mutex, cs, lib; u32 sem_n; } Instance; // PTP_CALLBACK_INSTANCE
 
 static void pool_worker(void *);
+static void watch_again(Work *w);
+static void io_done_end(Work *io);
 static void pool_grow(Alarm *a);
 static Lock pool;
 static Work *pool_head, **pool_end = &pool_head;
@@ -1348,29 +1467,44 @@ static void pool_grow(Alarm *a) { // cả 10 ms không ai lấy thêm việc: c�
     if (add) pool_spawn();
     if (again) alarm_set(a, now_ns() + 10000000, 0);
 }
-static void pool_push(Work *w) { w->next = NULL; *pool_end = w; pool_end = &w->next; }
-static void submit_unlock(Work *w) { // gọi khi đang giữ khóa pool; nhả khóa
+static void pool_push(Work *w) { // vào hàng chung, hoặc hàng riêng nếu pool của nó đã chạm trần
+    Pool *p = w->pool; w->next = NULL;
+    if (p && p->running >= p->max) { *p->end = w; p->end = &w->next; return; }
+    if (p) p->running++;
+    *pool_end = w; pool_end = &w->next;
+}
+static void pool_kick(void) { // hàng vừa có thêm việc: gọi một luồng rảnh, hoặc mở luồng. Gọi khi đang giữ khóa pool; nhả khóa
     bool add = false, crowded = false; _Atomic u32 *wake = NULL;
-    if (w->closed && w->kind >= W_WORK) { unlock(&pool); return; }
-    if (!w->queued++) pool_push(w);
     if (pool_idle) { wake = &pool_idle->wake; pool_idle = pool_idle->next; if (!unpark(wake)) wake = NULL; }
     else if (pool_threads < (ncpu < 4 ? 4 : ncpu)) { pool_threads++; add = true; }
     else crowded = true;
     unlock(&pool);
     if (wake) futex_wake(wake, 1);
     if (add) pool_spawn();
-    if (crowded && !pool_alarm.on) alarm_set(&pool_alarm, now_ns() + 10000000, 0);
+    if (crowded && !atomic_load(&pool_alarm.at)) alarm_set(&pool_alarm, now_ns() + 10000000, 0);
+}
+static void submit_unlock(Work *w) { // gọi khi đang giữ khóa pool; nhả khóa
+    if (w->closed && w->kind >= W_WORK && w->kind < W_IO_DONE) { unlock(&pool); return; }
+    if (!w->queued++) pool_push(w);
+    pool_kick();
 }
 static void submit(Work *w) { lock(&pool); submit_unlock(w); }
 static bool work_unused(Work *w) { return w->closed && !w->queued && !w->running; }
-static void work_free(Work *w) { free(w); }
-static void work_end(Work *w) { // gọi khi đang giữ khóa pool; nhả khóa
+static void work_free(Work *w) { if (w->watch) { obj_put(w->watch->obj); free(w->watch); } free(w); }
+static void pool_release(Pool *p) { // một chỗ dưới trần vừa trống
+    p->running--;
+    Work *w = p->head;
+    if (w && p->running < p->max) { if (!(p->head = w->next)) p->end = &p->head; pool_push(w); }
+}
+static void work_drop(Work *w) { // bớt một lượt giữ. Gọi khi đang giữ khóa pool; nhả khóa
     w->running--;
     if (!w->running && !w->queued) { atomic_fetch_add(&w->idle, 1); futex_wake(&w->idle, INT_MAX); }
     bool dead = work_unused(w);
     unlock(&pool);
     if (dead) work_free(w);
 }
+static void work_end(Work *w) { if (w->pool) pool_release(w->pool); work_drop(w); } // callback vừa chạy xong
+static void later_run(Later *l) { for (Later *n; l; l = n) { n = l->next; submit(l->w); lock(&pool); work_drop(l->w); free(l); } }
 static void instance_end(Cpu *c, Instance *in) {
     Obj *o;
     if (in->cs) cs_leave((CritSec *)in->cs);
@@ -1379,16 +1513,19 @@ static void instance_end(Cpu *c, Instance *in) {
     if (in->event && (o = handle_get(in->event, OBJ_EVENT))) { event_set(o); obj_put(o); }
     u64 fn; if (in->lib && (fn = api_address("kernel32", "FreeLibrary"))) guest_call(c, fn, 1, &in->lib);
 }
-static void run_work(Work *w) {
+static void run_work(Work *w) { // chạy ngoài mọi khóa
     Instance in = { .w = w }; Cpu *c = &self->cpu; u64 i = (u64)&in;
     switch (w->kind) {
     case W_ITEM: guest_call(c, w->cb, 1, &w->ctx); break;
     case W_QUEUE_TIMER: guest_call(c, w->cb, 2, (u64[]){ w->ctx, 1 }); break;
     case W_REG_WAIT: guest_call(c, w->cb, 2, (u64[]){ w->ctx, w->result != 0 }); break;
+    case W_IO_DONE: guest_call(c, w->cb, 6, (u64[]){ i, w->ctx, w->io_ov, w->result, w->io_n, (u64)w->up }); break;
+    case W_IO_BOUND: guest_call(c, w->cb, 3, (u64[]){ w->result, w->io_n, w->io_ov }); break;
     case W_SIMPLE: guest_call(c, w->cb, 2, (u64[]){ i, w->ctx }); break;
     default: guest_call(c, w->cb, 4, (u64[]){ i, w->ctx, (u64)w, w->result });
     }
     instance_end(c, &in);
+    if (w->kind == W_REG_WAIT && !(w->wait_flags & 8)) watch_again(w);
 }
 static void pool_worker(void *unused) {
     ThreadObj *me = cur(); (void)unused; me->in_pool = true;
@@ -1413,6 +1550,7 @@ static void pool_worker(void *unused) {
         unlock(&pool);
         run_work(w);
         me->work = NULL;
+        if (w->kind == W_IO_DONE) io_done_end(w->up);
         lock(&pool); work_end(w);
     }
 }
@@ -1424,22 +1562,26 @@ static void pool_thread_gone(ThreadObj *o) { // hết việc quá lâu, hoặc c
 static Work *work_new(int kind, u64 cb, u64 ctx, u64 env) {
     Work *w = calloc(1, sizeof *w); w->kind = kind; w->cb = cb; w->ctx = ctx;
     Group *g = env ? *(Group **)(env + 16) : NULL; // TP_CALLBACK_ENVIRON.CleanupGroup
+    w->pool = env ? *(Pool **)(env + 8) : NULL;
     if (g && kind != W_SIMPLE) { lock(&pool); g->cancel_cb = *(u64 *)(env + 24); w->group = g; w->gnext = g->head; w->glink = &g->head; if (g->head) g->head->glink = &w->gnext; g->head = w; unlock(&pool); }
     return w;
 }
 static void work_wait(Work *w, bool cancel) {
     lock(&pool);
     if (cancel && w->queued) {
-        Work **p = &pool_head; while (*p != w) p = &(*p)->next;
-        if (!(*p = w->next)) pool_end = p;
+        Pool *q = w->pool; Work **p = &pool_head; while (*p && *p != w) p = &(*p)->next;
+        if (*p) { if (!(*p = w->next)) pool_end = p; if (q) { pool_release(q); w->queued = 0; pool_kick(); lock(&pool); } }
+        else if (q) { p = &q->head; while (*p != w) p = &(*p)->next; if (!(*p = w->next)) q->end = p; }
         w->queued = 0;
     }
     while (w->queued || w->running) { u32 v = atomic_load(&w->idle); unlock(&pool); futex_wait(&w->idle, v, -1); lock(&pool); }
     unlock(&pool);
 }
 static void watch_stop(Work *w) {
-    lock(&pool); Watch *x = w->watch; w->watch = NULL; Obj *e = x ? obj_ref(x->cancel) : NULL; if (x) x->stopped = true; unlock(&pool);
-    if (e) { event_set(e); obj_put(e); }
+    Watch *x = w->watch;
+    if (!x) return;
+    lock(&big); x->stopped = true; if (x->armed) { unlink_waiter(&x->wt); x->armed = false; } unlock(&big);
+    alarm_set(&x->alarm, -1, 0); // sau dòng này watch_tick chắc chắn không còn chạy
 }
 static void work_close(Work *w) {
     alarm_set(&w->alarm, -1, 0); watch_stop(w);
@@ -1460,45 +1602,64 @@ API(WaitForThreadpoolCallbacks) { work_wait(P(Work, 0), U32(1)); return 0; }
 API(CloseThreadpoolObject) { work_close(P(Work, 0)); return 0; }
 API(CreateThreadpoolTimer) { Work *w = work_new(W_TIMER, arg(c, 0), arg(c, 1), arg(c, 2)); w->alarm.fire = work_alarm; return (u64)w; }
 API(SetThreadpoolTimer) { alarm_set(&P(Work, 0)->alarm, arg(c, 1) ? due_ns(*P(i64, 1)) : -1, U32(2) * 1000000ll); return 0; }
-API(SetThreadpoolTimerEx) { bool was = P(Work, 0)->alarm.on; f_SetThreadpoolTimer(c); return was; }
-API(IsThreadpoolTimerSet) { return P(Work, 0)->alarm.on; }
+API(SetThreadpoolTimerEx) { bool was = atomic_load(&P(Work, 0)->alarm.at) != 0; f_SetThreadpoolTimer(c); return was; }
+API(IsThreadpoolTimerSet) { return atomic_load(&P(Work, 0)->alarm.at) != 0; }
 
-// Mỗi lượt chờ đăng ký có một luồng nhỏ của máy đứng chờ hộ
-static void *watch_main(void *p) {
-    Watch *x = p; Obj *o[2] = { x->cancel, x->obj };
-    prctl(PR_SET_NAME, "vg-watch");
-    for (;;) {
-        u32 r = wait_objs(2, o, false, x->deadline, false);
-        if (r == 0) break;
-        lock(&pool);
-        if (x->stopped) { unlock(&pool); break; }
-        Work *w = x->w; u32 v = atomic_load(&w->idle);
-        w->result = r == WAIT_TIMEOUT ? WAIT_TIMEOUT : 0;
-        if (!x->again) w->watch = NULL;
-        submit_unlock(w);
-        if (!x->again) break;
-        // chờ callback xong rồi mới canh tiếp, nếu không event thủ công sẽ làm ngập hàng đợi
-        futex_wait(&w->idle, v, now_ns() + 1000000000ll);
-        x->deadline = deadline_ms(x->ms);
+static void watch_done(Watch *x, u32 result, Wakes *k) { // đang giữ big. running giữ cho việc không bị trả bộ nhớ tới khi later_run giao xong
+    Later *l = malloc(sizeof *l); *l = (Later){ k->later, x->w }; k->later = l;
+    lock(&pool); x->w->result = result == WAIT_TIMEOUT ? WAIT_TIMEOUT : 0; x->w->running++; unlock(&pool);
+}
+static void watch_fired(Waiter *wt, Wakes *k) { Watch *x = (Watch *)((char *)wt - offsetof(Watch, wt)); x->armed = false; watch_done(x, wt->result, k); }
+static void watch_tick(Alarm *a) { // tới hạn, hoặc tới lượt hỏi lại
+    Watch *x = (Watch *)((char *)a - offsetof(Watch, alarm)); Wakes k = { 0 }; i64 next = -1;
+    lock(&big);
+    bool over = x->deadline >= 0 && now_ns() >= x->deadline;
+    if (x->armed && !x->stopped) {
+        if (x->polled && ready(x->obj, NULL)) { take(x->obj, NULL); x->armed = false; watch_done(x, 0, &k); }
+        else if (!over) next = x->polled ? now_ns() + 5000000 : x->deadline;
+        else if (x->polled) { x->armed = false; watch_done(x, WAIT_TIMEOUT, &k); }
+        else finish(&x->wt, WAIT_TIMEOUT, &k);
     }
-    obj_put(x->cancel); obj_put(x->obj); free(x);
-    return NULL;
+    unlock(&big); wakes_run(&k);
+    if (next >= 0) alarm_set(a, next, 0);
+}
+static void watch_arm(Watch *x, i64 deadline) {
+    i64 at = -1; Wakes k = { 0 };
+    lock(&big);
+    x->deadline = deadline;
+    if (x->stopped) { unlock(&big); return; }
+    if (ready(x->obj, NULL)) { take(x->obj, NULL); watch_done(x, 0, &k); }
+    else if (!deadline) watch_done(x, WAIT_TIMEOUT, &k);
+    else {
+        Waiter *w = &x->wt; x->armed = true; at = deadline;
+        x->polled = !waitable(x->obj) || x->obj->type == OBJ_TIMER;
+        if (x->polled) { at = now_ns() + 5000000; if (deadline >= 0 && deadline < at) at = deadline; w->n = 0; }
+        else {
+            Waitable *o = (Waitable *)x->obj; Node *nd = &w->node[0];
+            *w = (Waiter){ .n = 1, .objs = &x->obj, .notify = watch_fired };
+            nd->w = w; nd->next = NULL; nd->prev = o->tail; *(o->tail ? &o->tail->next : &o->head) = nd; o->tail = nd;
+        }
+    }
+    unlock(&big); wakes_run(&k);
+    if (at >= 0) alarm_set(&x->alarm, at, 0);
 }
 static bool watch_start(Work *w, u64 h, i64 deadline) {
-    Obj *o = handle_get(h, OBJ_ANY);
+    Obj *o = handle_get(h, OBJ_ANY), *old = NULL; Watch *x = w->watch;
     if (!o) return false;
-    Watch *x = malloc(sizeof *x); *x = (Watch){ w, o, event_new(true, false), deadline, w->wait_ms, w->kind == W_REG_WAIT && !(w->wait_flags & 8), false };
-    lock(&pool); w->watch = x; unlock(&pool);
-    host_thread(watch_main, x);
+    if (!x) { x = calloc(1, sizeof *x); x->w = w; x->alarm.fire = watch_tick; w->watch = x; }
+    lock(&big); old = x->obj; x->obj = o; x->stopped = false; unlock(&big);
+    obj_put(old);
+    watch_arm(x, deadline);
     return true;
 }
+static void watch_again(Work *w) { Watch *x = w->watch; if (x) watch_arm(x, deadline_ms(w->wait_ms)); } // callback xong mới canh tiếp, nếu không event thủ công sẽ làm ngập hàng đợi
 API(CreateThreadpoolWait) { return (u64)work_new(W_WAIT, arg(c, 0), arg(c, 1), arg(c, 2)); }
 API(SetThreadpoolWait) { Work *w = P(Work, 0); watch_stop(w); if (arg(c, 1)) watch_start(w, arg(c, 1), due_opt(P(i64, 2))); return 0; }
-API(SetThreadpoolWaitEx) { bool was = P(Work, 0)->watch; f_SetThreadpoolWait(c); return was; }
+API(SetThreadpoolWaitEx) { Watch *x = P(Work, 0)->watch; lock(&big); bool was = x && x->armed; unlock(&big); f_SetThreadpoolWait(c); return was; }
 API(RegisterWaitForSingleObject) {
     Work *w = work_new(W_REG_WAIT, arg(c, 2), arg(c, 3), 0); w->wait_ms = U32(4); w->wait_flags = U32(5);
-    if (!watch_start(w, arg(c, 1), deadline_ms(w->wait_ms))) { free(w); return 0; }
-    *P(u64, 0) = (u64)w;
+    *P(u64, 0) = (u64)w; // trước khi canh: callback có thể đọc ô này
+    if (!watch_start(w, arg(c, 1), deadline_ms(w->wait_ms))) { *P(u64, 0) = 0; free(w); return 0; }
     return 1;
 }
 // Đóng việc hẹn giờ hay chờ. done = -1: đợi callback xong; handle khác: báo event đó
@@ -1542,11 +1703,48 @@ API(DeleteTimerQueueEx) {
 API(DeleteTimerQueue) { group_close(c, P(Group, 0), true, false, 0); free(P(Group, 0)); return 1; }
 API(CloseThreadpoolCleanupGroupMembers) { group_close(c, P(Group, 0), U32(1), true, arg(c, 2)); return 0; }
 API(CloseThreadpoolCleanupGroup) { free(P(Group, 0)); return 0; }
-// Pool riêng dùng chung luồng với pool mặc định; chỉ cần một con trỏ khác 0
-API(CreateThreadpool) { return (u64)calloc(1, 16); }
-API(CloseThreadpool) { free(P(void, 0)); return 0; }
+API(CreateThreadpool) { Pool *p = calloc(1, sizeof *p); p->max = 500; p->end = &p->head; return (u64)p; }
+API(CloseThreadpool) { return 0; } // có thể còn việc đang trỏ tới: để lại vài chục byte còn hơn dùng vùng nhớ đã trả
 API(SetThreadpoolThreadMinimum) { return 1; }
-API(SetThreadpoolThreadMaximum) { return 0; }
+API(SetThreadpoolThreadMaximum) {
+    Pool *p = P(Pool, 0); if (!p) return 0;
+    lock(&pool); p->max = U32(1) ? (int)(U32(1) > 500 ? 500 : U32(1)) : 1;
+    for (Work *w; p->running < p->max && (w = p->head);) { if (!(p->head = w->next)) p->end = &p->head; pool_push(w); }
+    pool_kick();
+    return 0;
+}
+
+// ---- đọc ghi chồng lấp báo về pool ----
+// Một cổng hoàn tất chung của engine; một luồng lấy gói tin ra rồi giao cho pool chạy callback
+static u64 io_port;
+static void io_reader(void *unused) {
+    (void)unused; Cpu *c = &self->cpu; u64 get = api_address("kernel32", "GetQueuedCompletionStatusEx"), to_dos = api_address("ntdll", "RtlNtStatusToDosError");
+    u64 sp = c->r[RSP]; c->r[RSP] -= 0x900; u64 *e = (u64 *)(c->r[RSP] + 0x40); u32 *n = (u32 *)(c->r[RSP] + 0x20); // OVERLAPPED_ENTRY {khóa, ov, trạng thái, số byte}
+    for (;;) {
+        if (!(u32)guest_call(c, get, 6, (u64[]){ io_port, (u64)e, 64, (u64)n, ~0u, 0 })) continue;
+        for (u32 i = 0; i < *n; i++) {
+            Work *io = (Work *)e[4 * i]; u64 st = e[4 * i + 2] ? e[4 * i + 2] : e[4 * i + 1] ? *(u64 *)e[4 * i + 1] : 0;
+            Work *w = calloc(1, sizeof *w); w->closed = true; w->cb = io->cb; w->ctx = io->ctx; w->pool = io->pool; w->up = io; w->io_ov = e[4 * i + 1]; w->io_n = (u32)e[4 * i + 3];
+            w->kind = io->kind == W_IO ? W_IO_DONE : W_IO_BOUND; w->result = !st ? 0 : to_dos ? (u32)guest_call(c, to_dos, 1, &st) : 31;
+            submit(w);
+        }
+    }
+    c->r[RSP] = sp;
+}
+static bool io_bind(Cpu *c, u64 file, Work *io) {
+    static Lock once; u64 fn = api_address("kernel32", "CreateIoCompletionPort");
+    if (!fn) return false;
+    lock(&once);
+    if (!io_port && (io_port = guest_call(c, fn, 4, (u64[]){ ~0ull, 0, 0, 0 }))) thread_start_host(io_reader, NULL);
+    unlock(&once);
+    return io_port && guest_call(c, fn, 4, (u64[]){ file, io_port, (u64)io, 0 });
+}
+// w->running của một TP_IO đếm các lượt StartThreadpoolIo chưa báo xong
+static void io_done_end(Work *io) { lock(&pool); if (io->running > 0) work_drop(io); else unlock(&pool); }
+API(CreateThreadpoolIo) { Work *w = work_new(W_IO, arg(c, 1), arg(c, 2), arg(c, 3)); if (io_bind(c, arg(c, 0), w)) return (u64)w; work_close(w); return 0; }
+API(StartThreadpoolIo) { Work *w = P(Work, 0); lock(&pool); w->running++; unlock(&pool); return 0; }
+API(CancelThreadpoolIo) { io_done_end(P(Work, 0)); return 0; }
+API(BindIoCompletionCallback) { Work *w = work_new(W_IO_BOUND, arg(c, 1), 0, 0); if (io_bind(c, arg(c, 0), w)) return 1; work_close(w); return 0; }
 API(CallbackMayRunLong) { return 1; }
 API(DisassociateCurrentThreadFromCallback) { return 0; }
 API(SetEventWhenCallbackReturns) { P(Instance, 0)->event = arg(c, 1); return 0; }
@@ -1558,12 +1756,12 @@ API(FreeLibraryWhenCallbackReturns) { P(Instance, 0)->lib = arg(c, 1); return 0;
 // ---- fiber ----
 // Đổi fiber là đổi thanh ghi trong Cpu rồi trả về như thường: vòng chạy lấy địa chỉ về từ ngăn xếp mới.
 // Chỉ đúng khi SwitchToFiber được gọi từ mã Windows chạy thẳng trong luồng, không nằm trong callback lồng nhau.
-typedef struct Fiber { u64 data, r[16]; V128 x[10]; u32 mxcsr; u64 low, high, frame_rsp; void *mem; bool started; } Fiber; // data phải đứng đầu: GetFiberData()
+typedef struct Fiber { u64 data, r[16]; V128 x[10]; u32 mxcsr; u64 low, high, frame_rsp; void *mem; bool started, root; u8 guard; } Fiber; // data phải đứng đầu: GetFiberData()
 enum { TEB_FIBER = 0x20 };
 static u64 fiber_adopt(Cpu *c, u64 data) {
     if (cur()->fiber) return fail(c, 1280);
     Fiber *f = aligned_alloc(16, (sizeof *f + 15) & ~15ul); memset(f, 0, sizeof *f);
-    f->data = data; f->started = true; f->low = self->stack_low; f->high = self->stack_high;
+    f->data = data; f->started = f->root = true; f->low = self->stack_low; f->high = self->stack_high;
     cur()->fiber = (u64)f; *(u64 *)(c->gs + TEB_FIBER) = (u64)f;
     return (u64)f;
 }
@@ -1601,7 +1799,7 @@ API(SwitchToFiber) {
     if (fr) { from->frame_rsp = fr->rsp; fr->rsp = to->frame_rsp; }
     memcpy(c->r, to->r, sizeof c->r); memcpy(c->x + 6, to->x, sizeof to->x); set_mxcsr(c, to->mxcsr);
     if (!to->started) { to->started = true; c->r[RCX] = to->data; }
-    self->stack_low = to->low; self->stack_high = to->high;
+    self->stack_low = to->low; self->stack_high = to->high; seh_stack_changed(to->low, to->high, to->root ? NULL : &to->guard);
     *(u64 *)(c->gs + TEB_STACKLIMIT) = to->low; *(u64 *)(c->gs + TEB_STACKBASE) = to->high; *(u64 *)(c->gs + TEB_FIBER) = (u64)to;
     o->fiber = (u64)to;
     return 0;
@@ -1622,6 +1820,100 @@ API(NtSetEvent) { if (arg(c, 1)) *P(u32, 1) = 0; return event_op(c, 0) ? 0 : 0xC
 API(NtResetEvent) { return event_op(c, 1) ? 0 : 0xC0000008; }
 API(NtReleaseSemaphore) { return f_ReleaseSemaphore(c) ? 0 : 0xC0000008; }
 
+enum { ST_HANDLE = 0xC0000008, ST_PARAM = 0xC000000D, ST_CLASS = 0xC0000003 };
+API(NtClearEvent) { return event_op(c, 1) ? 0 : ST_HANDLE; }
+API(NtPulseEvent) { if (arg(c, 1)) *P(u32, 1) = 0; return event_op(c, 2) ? 0 : ST_HANDLE; }
+API(NtCreateSemaphore) { if (I32(4) <= 0 || I32(3) < 0 || I32(3) > I32(4)) return ST_PARAM; *P(u64, 0) = handle_new(semaphore_new(I32(3), I32(4))); return 0; }
+API(NtCreateMutant) { *P(u64, 0) = handle_new(mutex_new(U32(3) & 0xff)); return 0; }
+API(NtReleaseMutant) { if (arg(c, 1)) *P(u32, 1) = 0; return f_ReleaseMutex(c) ? 0 : get_err(c) == ERR_NOT_OWNER ? 0xC0000046 : ST_HANDLE; }
+API(NtCreateThreadEx) { // (*handle, quyền, thuộc tính, tiến trình, hàm, tham số, cờ, 0, ngăn xếp, tối đa, danh sách)
+    if (arg(c, 3) != ~0ull) return 0xC0000022;
+    u64 h = thread_create(arg(c, 8), arg(c, 4), arg(c, 5), U32(6) & 1 ? 4 : 0, NULL);
+    if (!h) return 0xC0000017;
+    *P(u64, 0) = h; return 0;
+}
+API(RtlCreateUserThread) { // (tiến trình, bảo mật, treo, 0, giữ chỗ, cam kết, hàm, tham số, *handle, *CLIENT_ID)
+    if (arg(c, 0) != ~0ull) return 0xC0000022;
+    u32 id; u64 h = thread_create(arg(c, 4), arg(c, 6), arg(c, 7), U32(2) & 0xff ? 4 : 0, &id);
+    if (!h) return 0xC0000017;
+    if (arg(c, 8)) *P(u64, 8) = h; else handle_close(h);
+    if (arg(c, 9)) P(u64, 9)[0] = *(u64 *)(c->gs + TEB_PID), P(u64, 9)[1] = id;
+    return 0;
+}
+API(NtOpenThread) { ThreadObj *o = arg(c, 3) ? thread_by_id((u32)P(u64, 3)[1]) : NULL; if (!o) return 0xC000000B; u64 h = handle_new(&o->w.o); if (!h) obj_put(&o->w.o); *P(u64, 0) = h; return h ? 0 : 0xC0000017; }
+API(NtTerminateThread) { if (!arg(c, 0)) thread_exit(U32(1)); return f_TerminateThread(c) ? 0 : ST_HANDLE; }
+static u64 nt_count(Cpu *c, u32 v) { if (v == ~0u) return ST_HANDLE; if (arg(c, 1)) *P(u32, 1) = v; return 0; }
+API(NtSuspendThread) { return nt_count(c, (u32)f_SuspendThread(c)); }
+API(NtResumeThread) { return nt_count(c, (u32)f_ResumeThread(c)); }
+API(NtQueueApcThread) { ThreadObj *o = thread_arg(c, 0); if (!o) return ST_HANDLE; bool ok = !o->done; if (ok) queue_apc(o, arg(c, 1), arg(c, 2), arg(c, 3), arg(c, 4)); obj_put(&o->w.o); return ok ? 0 : 0xC000004B; }
+API(NtQueryInformationThread) { // (luồng, loại, ra, cỡ, *cỡ thật)
+    ThreadObj *o = thread_arg(c, 0); u32 k = U32(1), n = 0; u64 v[6] = { 0 };
+    if (!o) return ST_HANDLE;
+    switch (k) {
+    case 0: lock(&big); v[0] = o->done ? o->code : 0x103; v[1] = o->t ? (u64)o->t->teb : 0; unlock(&big); v[2] = *(u64 *)(c->gs + TEB_PID); v[3] = o->id; v[4] = o->affinity; v[5] = (u32)(8 + o->prio) | 8ull << 32; n = 48; break;
+    case 1: v[0] = o->born; v[1] = o->died; v[3] = thread_cpu_ns(o) / 100; n = 32; break;
+    case 9: v[0] = o->start; n = 8; break;                 // ThreadQuerySetWin32StartAddress
+    case 12: v[0] = atomic_load(&live) == 1; n = 4; break; // ThreadAmILastThread
+    case 17: case 16: n = k == 17 ? 1 : 4; break;          // ThreadHideFromDebugger, ThreadIsIoPending
+    case 35: v[0] = atomic_load(&o->suspend); n = 4; break;
+    }
+    obj_put(&o->w.o);
+    if (!n) return ST_CLASS;
+    if (arg(c, 4)) *P(u32, 4) = n;
+    if (U32(3) < n) return 0xC0000004;
+    memcpy(P(void, 2), v, n);
+    return 0;
+}
+API(NtSetInformationThread) { // (luồng, loại, vào, cỡ)
+    ThreadObj *o = thread_arg(c, 0); u32 k = U32(1); if (!o) return ST_HANDLE;
+    u32 st = 0;
+    if (k == 3 && U32(3) >= 4) { o->prio = *P(i32, 2); apply_priority(o); }
+    else if (k == 4 && U32(3) >= 8) o->affinity = *P(u64, 2);
+    else if (k != 17 && k != 5 && k != 6 && k != 14 && k != 18 && k != 22 && k != 24 && k != 38 && k != 43) st = ST_CLASS; // 17: ThreadHideFromDebugger, 38: tên
+    obj_put(&o->w.o);
+    return st;
+}
+
+// ---- Ctrl+C và đóng cửa sổ dòng lệnh ----
+// Tín hiệu của máy chỉ bật một ô nhớ; một luồng của engine đứng chờ ở đó rồi mới gọi hàm của chương trình, hàm đăng ký sau được hỏi trước
+static u64 ctrl_fn[64]; static int ctrl_n; static Lock ctrl_lock; static bool ctrl_ignore; static _Atomic u32 ctrl_seq, ctrl_bits;
+static void ctrl_post(u32 event) { atomic_fetch_or(&ctrl_bits, 1u << event); atomic_fetch_add(&ctrl_seq, 1); futex_wake(&ctrl_seq, 1); }
+static void ctrl_signal(int sig) { int e = errno; ctrl_post(sig == SIGINT ? 0 : sig == SIGQUIT ? 1 : 2); errno = e; }
+static void ctrl_watch(void *unused) {
+    (void)unused;
+    for (;;) {
+        u32 seq = atomic_load(&ctrl_seq), bits = atomic_exchange(&ctrl_bits, 0);
+        if (!bits) { futex_wait(&ctrl_seq, seq, -1); continue; }
+        for (u64 ev = 0; ev < 7; ev++) if (bits >> ev & 1 && !(ev == 0 && ctrl_ignore)) {
+            u64 fn[64]; bool handled = false; lock(&ctrl_lock); int n = ctrl_n; memcpy(fn, ctrl_fn, sizeof fn); unlock(&ctrl_lock);
+            while (n && !handled) handled = (u32)guest_call(&self->cpu, fn[--n], 1, &ev) != 0;
+            if (!handled || ev >= 2) process_exit(0xC000013A); // STATUS_CONTROL_C_EXIT
+        }
+    }
+}
+static void ctrl_start(void) {
+    static bool on; if (on) return;
+    on = true; struct sigaction a = { .sa_handler = ctrl_signal, .sa_flags = SA_ONSTACK | SA_RESTART }; sigemptyset(&a.sa_mask);
+    sigaction(SIGINT, &a, NULL); sigaction(SIGQUIT, &a, NULL); sigaction(SIGTERM, &a, NULL); sigaction(SIGHUP, &a, NULL);
+    thread_start_host(ctrl_watch, NULL);
+}
+API(SetConsoleCtrlHandler) {
+    u64 fn = arg(c, 0); u64 ok = 1; bool start = false;
+    lock(&ctrl_lock);
+    if (!fn) ctrl_ignore = U32(1);
+    else if (U32(1)) { if (ctrl_n < 64) ctrl_fn[ctrl_n++] = fn, start = true; else ok = 0; }
+    else { int i = ctrl_n; while (i && ctrl_fn[i - 1] != fn) i--; if (!i) ok = 0; else { memmove(ctrl_fn + i - 1, ctrl_fn + i, (size_t)(ctrl_n - i) * 8); ctrl_n--; } }
+    unlock(&ctrl_lock);
+    if (start || ctrl_ignore) ctrl_start();
+    return ok ? 1 : fail(c, ERR_PARAM);
+}
+API(GenerateConsoleCtrlEvent) { // (0 Ctrl+C, 1 Ctrl+Break; nhóm): chỉ gửi cho chính tiến trình này
+    if (U32(0) > 1) return fail(c, ERR_PARAM);
+    if (U32(1) && U32(1) != *(u32 *)(c->gs + TEB_PID)) return fail(c, ERR_UNSUPPORTED);
+    ctrl_start(); ctrl_post(U32(0));
+    return 1;
+}
+
 #define K(n) { "kernel32", #n, f_##n, NULL }
 #define KA(n, f) { "kernel32", #n, f_##f, NULL }
 #define N(n) { "ntdll", #n, f_##n, NULL }
@@ -1630,7 +1922,8 @@ const Api api_thread[] = {
     K(CreateThread), K(CreateRemoteThread), K(CreateRemoteThreadEx), K(ExitThread), K(FreeLibraryAndExitThread), K(GetCurrentThread), K(GetCurrentThreadId), K(OpenThread),
     K(GetThreadId), K(GetProcessIdOfThread), K(GetExitCodeThread), K(TerminateThread), K(ResumeThread), K(SuspendThread), K(SetThreadPriority), K(GetThreadPriority),
     K(SetThreadAffinityMask), K(SetThreadGroupAffinity), K(GetThreadGroupAffinity), K(SetThreadIdealProcessor), K(SetThreadIdealProcessorEx), K(GetThreadIdealProcessorEx),
-    K(SetThreadPriorityBoost), K(GetThreadPriorityBoost), K(SetThreadInformation), K(GetThreadIOPendingFlag), K(SetThreadStackGuarantee), K(GetCurrentThreadStackLimits),
+    K(SetThreadPriorityBoost), K(GetThreadPriorityBoost), K(SetThreadInformation), K(GetThreadInformation), K(SetThreadSelectedCpuSets), K(QueueUserAPC2), K(SetConsoleCtrlHandler), K(GenerateConsoleCtrlEvent),
+    K(InitializeSynchronizationBarrier), K(EnterSynchronizationBarrier), K(DeleteSynchronizationBarrier), K(GetThreadIOPendingFlag), K(SetThreadStackGuarantee), K(GetCurrentThreadStackLimits),
     K(SetThreadDescription), K(GetThreadDescription), K(GetThreadTimes), K(QueryThreadCycleTime), K(QueueUserAPC), K(Sleep), K(SleepEx), K(SwitchToThread),
     K(CreateEventA), K(CreateEventW), K(CreateEventExA), K(CreateEventExW), K(OpenEventA), K(OpenEventW), K(SetEvent), K(ResetEvent), K(PulseEvent),
     K(CreateMutexA), K(CreateMutexW), K(CreateMutexExA), K(CreateMutexExW), K(OpenMutexA), K(OpenMutexW), K(ReleaseMutex),
@@ -1647,6 +1940,7 @@ const Api api_thread[] = {
     K(QueueUserWorkItem), K(TrySubmitThreadpoolCallback), K(CreateThreadpoolWork), K(SubmitThreadpoolWork), KA(WaitForThreadpoolWorkCallbacks, WaitForThreadpoolCallbacks), KA(CloseThreadpoolWork, CloseThreadpoolObject),
     K(CreateThreadpoolTimer), K(SetThreadpoolTimer), K(SetThreadpoolTimerEx), K(IsThreadpoolTimerSet), KA(WaitForThreadpoolTimerCallbacks, WaitForThreadpoolCallbacks), KA(CloseThreadpoolTimer, CloseThreadpoolObject),
     K(CreateThreadpoolWait), K(SetThreadpoolWait), K(SetThreadpoolWaitEx), KA(WaitForThreadpoolWaitCallbacks, WaitForThreadpoolCallbacks), KA(CloseThreadpoolWait, CloseThreadpoolObject),
+    K(CreateThreadpoolIo), K(StartThreadpoolIo), K(CancelThreadpoolIo), KA(WaitForThreadpoolIoCallbacks, WaitForThreadpoolCallbacks), KA(CloseThreadpoolIo, CloseThreadpoolObject), K(BindIoCompletionCallback),
     K(RegisterWaitForSingleObject), K(UnregisterWait), K(UnregisterWaitEx), KA(CreateTimerQueue, CreateGroup), K(CreateTimerQueueTimer), K(ChangeTimerQueueTimer), K(DeleteTimerQueueTimer), K(DeleteTimerQueue), K(DeleteTimerQueueEx),
     KA(CreateThreadpoolCleanupGroup, CreateGroup), K(CloseThreadpoolCleanupGroupMembers), K(CloseThreadpoolCleanupGroup), K(CreateThreadpool), K(CloseThreadpool), K(SetThreadpoolThreadMinimum), K(SetThreadpoolThreadMaximum),
     K(CallbackMayRunLong), K(DisassociateCurrentThreadFromCallback), K(SetEventWhenCallbackReturns), K(ReleaseSemaphoreWhenCallbackReturns), K(ReleaseMutexWhenCallbackReturns), K(LeaveCriticalSectionWhenCallbackReturns), K(FreeLibraryWhenCallbackReturns),
@@ -1662,5 +1956,8 @@ const Api api_thread[] = {
     NA(RtlInterlockedPushListSListEx, InterlockedPushListSListEx), NA(RtlQueryDepthSList, QueryDepthSList), N(RtlFirstEntrySList), NA(RtlExitUserThread, ExitThread),
     N(NtWaitForSingleObject), NA(ZwWaitForSingleObject, NtWaitForSingleObject), N(NtWaitForMultipleObjects), N(NtDelayExecution), NA(ZwDelayExecution, NtDelayExecution), N(NtYieldExecution), NA(ZwYieldExecution, NtYieldExecution),
     N(NtCreateEvent), N(NtSetEvent), N(NtResetEvent), N(NtReleaseSemaphore), N(NtTestAlert),
+    N(NtClearEvent), N(NtPulseEvent), N(NtCreateSemaphore), N(NtCreateMutant), N(NtReleaseMutant), N(NtCreateThreadEx), N(RtlCreateUserThread), N(NtOpenThread), N(NtTerminateThread), N(NtSuspendThread), N(NtResumeThread), N(NtQueueApcThread),
+    N(NtQueryInformationThread), NA(ZwQueryInformationThread, NtQueryInformationThread), N(NtSetInformationThread), NA(ZwSetInformationThread, NtSetInformationThread), N(NtAlertThreadByThreadId), N(NtWaitForAlertByThreadId),
+    N(RtlRunOnceExecuteOnce), N(RtlRunOnceBeginInitialize), N(RtlRunOnceComplete),
     { 0 }
 };

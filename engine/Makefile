@@ -7,16 +7,18 @@ CC     ?= gcc
 ARMCC  ?= aarch64-linux-gnu-gcc
 WCC    ?= x86_64-w64-mingw32-gcc
 WCXX   ?= $(shell command -v x86_64-w64-mingw32-g++-posix || echo x86_64-w64-mingw32-g++)
-FLAGS   = -std=gnu11 -O2 -g -Wall -Wextra -I../core -MMD -MP
+FLAGS   = -std=gnu11 -O2 -g -Wall -Wextra -ffp-contract=off -I../core -MMD -MP
 SRC     = main run pe decode interp x87 jit nt_core nt_crt nt_crt_stdio nt_thread nt_seh nt_shared nt_user nt_gdi nt_gui screen \
           nt_proc nt_com nt_net nt_snd snd nt_vk
 X64     = $(SRC:%=$(OUT)/x64/%.o) $(OUT)/x64/nhip.o
 ARM     = $(SRC:%=$(OUT)/arm64/%.o) $(OUT)/arm64/nhip.o
-GUEST   = hello crt files sys threads seh gui khoi cpu
+GUEST   = hello crt files sys threads seh gui khoi cpu toan proc com sec net snd chu dialog
+VKGUEST = vkinfo vkcube d3d11cube d3d11luong d3d12cube d3d9cube
 
 all: $(OUT)/vigil-run
 arm64: $(OUT)/vigil-run-arm64
 guest: $(GUEST:%=$(OUT)/guest/%.exe)
+vkguest: $(VKGUEST:%=$(OUT)/guest/%.exe) # cần libvulkan-dev để có vulkan_core.h
 
 $(OUT)/vigil-run: $(X64)
 	$(CC) -o $@ $^ -lm -lpthread -ldl
@@ -35,10 +37,27 @@ LIBS_sys     = -lole32 -lshell32 -lshlwapi -lpsapi -luuid
 LIBS_threads = -lsynchronization
 LIBS_gui     = -mwindows -lgdi32 -luser32 -lwinmm
 LIBS_khoi    = -mwindows -lgdi32 -luser32 -lwinmm
+LIBS_com     = -lole32 -loleaut32 -luuid -lshlwapi -lrpcrt4
+LIBS_sec     = -lbcrypt -lcrypt32 -ladvapi32
+LIBS_net     = -lws2_32 -lmswsock -liphlpapi -ldnsapi -lwinhttp -lwininet
+LIBS_snd     = -lole32 -ldsound -lwinmm -luuid
+LIBS_chu     = -mwindows -lgdi32 -luser32
+LIBS_dialog  = -mwindows -lgdi32 -luser32 -lcomctl32 -lcomdlg32
+LIBS_vkinfo  = -idirafter /usr/include
+LIBS_vkcube  = -mwindows -idirafter /usr/include
+LIBS_d3d11cube = -mwindows -ld3d11 -ldxgi -ldxguid -luuid
+LIBS_d3d11luong = -mwindows -ld3d11 -ldxgi -ldxguid -luuid
+LIBS_d3d12cube = -mwindows -ld3d12 -ldxgi -ldxguid -luuid
+LIBS_d3d9cube = -mwindows -ld3d9
 $(OUT)/guest/%.exe: guest/%.c | $(OUT)/guest
 	$(WCC) -O2 -static -s -o $@ $< $(LIBS_$*)
 $(OUT)/guest/%.exe: guest/%.cpp | $(OUT)/guest
 	$(WCXX) -O2 -static -s -o $@ $< $(LIBS_$*)
+# EXE dựng theo kiểu MSVC (bảng SEH, C++ EH, TLS của Visual C++), bằng clang và lld-link
+$(OUT)/guest/msvc.exe: guest/msvc.cpp guest/msvc/msvc_crt.def guest/msvc/msvc_vc.def guest/msvc/msvc_k32.def | $(OUT)/guest
+	for k in crt vc k32; do x86_64-w64-mingw32-dlltool -d guest/msvc/msvc_$$k.def -l $(OUT)/guest/msvc_$$k.lib || exit 1; done
+	clang --target=x86_64-pc-windows-msvc -O1 -fexceptions -fcxx-exceptions -fms-extensions -c $< -o $(OUT)/guest/msvc.obj
+	lld-link /entry:start /subsystem:console /nodefaultlib /out:$@ $(OUT)/guest/msvc.obj $(OUT)/guest/msvc_crt.lib $(OUT)/guest/msvc_vc.lib $(OUT)/guest/msvc_k32.lib
 $(OUT)/x64 $(OUT)/arm64 $(OUT)/guest:
 	mkdir -p $@
 
@@ -47,5 +66,5 @@ test: all arm64 guest
 
 clean:
 	rm -rf ./build
-.PHONY: all arm64 guest test clean
+.PHONY: all arm64 guest vkguest test clean
 -include $(wildcard $(OUT)/x64/*.d $(OUT)/arm64/*.d)

@@ -8,13 +8,22 @@
 #define _GNU_SOURCE
 #include "nt_obj.h"
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <signal.h>
+#include <sys/auxv.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <ucontext.h>
 #include <unistd.h>
 
 void seh_install_signals(void);
-void seh_thread_signals(void);
+void seh_thread_signals(void);                  // luồng mới gọi trước khi chạy mã Windows: ngăn xếp cho tín hiệu, và trang canh ngăn xếp
+void seh_thread_done(void);                     // luồng sắp thoát
+void seh_stack_changed(u64 low, u64 high, u8 *state); // fiber đổi ngăn xếp. state: 0 chưa canh, 1 đang canh, 2 trang canh đã bị chạm
+bool seh_longjmp(Cpu *c, const void *jump_buffer, int value); // longjmp có chạy __finally và hàm hủy ở giữa. false: không có khung đích, người gọi tự nhảy thẳng
+u64 crt_se_translator(void) __attribute__((weak));   // nt_crt.c: hàm mà _set_se_translator đặt
+void x87_fxsave(Cpu *c, u64 p);                 // x87.c
+void x87_fxrstor(Cpu *c, u64 p);
 _Noreturn void seh_raise(Cpu *c, u32 code, u32 flags, int nargs, const u64 *args);
 Thread *thread_of_obj(Obj *o); // nt_thread.c
 // jit.c có thể cài đặt sau. Trả về 1: lỗi nằm trong mã đã dịch và c đã được chép lại đúng; 0: không phải mã đã dịch; -1: phải nhưng không khôi phục được
@@ -23,6 +32,8 @@ int jit_sync(Cpu *c, void *ucontext) __attribute__((weak));
 enum { F_NONCONTINUABLE = 1, F_UNWINDING = 2, F_EXIT = 4, F_BAD_STACK = 8, F_NESTED = 0x10, F_TARGET = 0x20, F_COLLIDED = 0x40, F_UNWIND = 0x66 };
 enum { CONTINUE_EXECUTION = 0, CONTINUE_SEARCH = 1 };
 #define ST_GUARD_PAGE 0x80000001u // chạm trang PAGE_GUARD, nt_core.c đã gỡ canh
+#define ST_SINGLE_STEP 0x80000004u
+#define ST_FAST_FAIL 0xC0000409u
 #define ST_BREAKPOINT 0x80000003u
 #define ST_LONGJUMP 0x80000026u
 #define ST_CONSOLIDATE 0x80000029u
@@ -49,18 +60,39 @@ typedef struct { u64 pc, base; const RtFn *fe; u64 frame, target; Ctx *ctx; u64 
 _Static_assert(sizeof(Ctx) == 1232 && offsetof(Ctx, r) == 0x78 && offsetof(Ctx, fx) == 0x100 && offsetof(Ctx, vec) == 0x300, "CONTEXT");
 _Static_assert(sizeof(Rec) == 152 && sizeof(Disp) == 80 && sizeof(Fx) == 512, "EXCEPTION_RECORD");
 
+// CONTEXT mở rộng: sau CONTEXT là CONTEXT_EX (ba cặp {lệch, dài} tính từ chính nó), rồi vùng XSAVE có 64 byte đầu mục và nửa cao của YMM0..15
+typedef struct { i32 off; u32 len; } Chunk;
+typedef struct { Chunk all, legacy, xstate; } CtxEx;
+typedef struct { u64 mask, compact, rest[6]; V128 high[16]; } XArea;
+typedef struct { Ctx c; CtxEx ex; u8 pad[24]; XArea x; } __attribute__((aligned(64))) XCtx;
+_Static_assert(offsetof(XCtx, ex) == 1232 && offsetof(XCtx, x) == 1280 && sizeof(XArea) == 320, "CONTEXT_EX");
+enum { HAS_XSTATE = 0x40 };
+
 static void ctx_from_cpu(Cpu *c, Ctx *x) {
     memset(x, 0, sizeof *x);
-    x->flags = 0x10000F; x->mxcsr = x->fx.mxcsr = c->mxcsr; x->fx.mask = 0xffff; x->eflags = cpu_eflags(c);
     static const u16 seg[6] = { 0x33, 0x2b, 0x2b, 0x53, 0x2b, 0x2b };
+    x->flags = 0x10000F; x->eflags = cpu_eflags(c);
     memcpy(x->seg, seg, sizeof seg); memcpy(x->r, c->r, sizeof x->r); x->rip = c->rip;
-    x->fx.cw = c->fcw; x->fx.sw = c->fsw; memcpy(x->fx.x, c->x, sizeof c->x);
+    x87_fxsave(c, (u64)&x->fx);
+    if (!self || c != &self->cpu) x->fx.mxcsr = c->mxcsr; // cờ lỗi số thực của luồng khác không nằm ở nhân này
+    x->mxcsr = x->fx.mxcsr;
 }
+static void ctx_extend(Cpu *c, XCtx *x) { // thêm phần AVX vào CONTEXT đã có
+    if (!cpu_avx) return;
+    x->c.flags |= HAS_XSTATE;
+    x->ex = (CtxEx){ { -(i32)sizeof(Ctx), sizeof *x }, { -(i32)sizeof(Ctx), sizeof(Ctx) }, { offsetof(XCtx, x) - offsetof(XCtx, ex), sizeof(XArea) } };
+    memset(&x->x, 0, sizeof x->x); x->x.mask = 4; x->x.compact = 1ull << 63 | 4; memcpy(x->x.high, c->yh, sizeof c->yh);
+}
+static XArea *ctx_xarea(const Ctx *x) { // vùng AVX của một CONTEXT do chương trình hay engine dựng, NULL nếu không có
+    const CtxEx *e = (const CtxEx *)(x + 1);
+    return (x->flags & (0x100000 | HAS_XSTATE)) == (0x100000 | HAS_XSTATE) && e->xstate.len >= sizeof(XArea) ? (XArea *)((u8 *)e + e->xstate.off) : NULL;
+}
+static void ctx_put_high(Cpu *c, const Ctx *x) { const XArea *a = ctx_xarea(x); if (!a) return; if (a->mask & 4) memcpy(c->yh, a->high, sizeof c->yh); else memset(c->yh, 0, sizeof c->yh); }
 // Trạng thái ngay sau lệnh call vào API đang chạy, tức là của người gọi
 static void ctx_of_caller(Cpu *c, Ctx *x) { ctx_from_cpu(c, x); x->rip = *(u64 *)x->r[RSP]; x->r[RSP] += 8; }
-static void ctx_to_cpu(Cpu *c, const Ctx *x) {
-    memcpy(c->r, x->r, sizeof c->r); c->rip = x->rip; memcpy(c->x, x->fx.x, sizeof c->x);
-    set_mxcsr(c, x->mxcsr); cpu_set_eflags(c, x->eflags);
+static void ctx_to_cpu(Cpu *c, Ctx *x) {
+    memcpy(c->r, x->r, sizeof c->r); c->rip = x->rip;
+    x->fx.mxcsr = x->mxcsr & 0xffff; x87_fxrstor(c, (u64)&x->fx); cpu_set_eflags(c, x->eflags);
 }
 
 // ---- tra bảng hàm ----
@@ -97,6 +129,23 @@ static const RtFn *lookup(u64 pc, u64 *base) {
 }
 static bool in_module(u64 pc) { Module *m = module_at(pc); return m && !m->builtin; }
 static bool on_stack(u64 p) { return p >= self->stack_low && p + 8 <= self->stack_high; }
+
+// ---- trang canh ở đáy ngăn xếp ----
+// Vài chục KB cuối bị khóa. Chạm vào là tràn ngăn xếp: mở ra cho handler có chỗ chạy, và khóa lại khi đã rút lên khỏi đó.
+static __thread u8 guard_own, *guard_state = NULL; // NULL: ngăn xếp gốc của luồng, trạng thái ở guard_own
+static u64 guard_size(void) { return self->stack_high - self->stack_low >= 256 << 10 ? 32 << 10 : 16 << 10; }
+static u8 *guard_at(void) { return guard_state ? guard_state : &guard_own; }
+static void guard_arm(void) { if (self->stack_high - self->stack_low >= 128 << 10 && !mprotect((void *)self->stack_low, guard_size(), PROT_NONE)) *guard_at() = 1; }
+void seh_stack_changed(u64 low, u64 high, u8 *state) { // gọi sau khi self->stack_low, stack_high đã đổi
+    (void)low; (void)high; guard_state = state;
+    if (!*guard_at()) guard_arm();
+}
+static bool guard_hit(u64 at) { // chạm trang canh: mở khóa
+    if (*guard_at() != 1 || at < self->stack_low || at - self->stack_low >= guard_size()) return false;
+    *guard_at() = 2;
+    return !mprotect((void *)self->stack_low, guard_size(), PROT_READ | PROT_WRITE);
+}
+static void guard_rearm(u64 sp) { if (*guard_at() == 2 && on_stack(sp) && sp - self->stack_low > guard_size() + 0x2000) guard_arm(); }
 
 // ---- lùi một khung ----
 static void note(u64 **ptrs, int slot, u64 at) { if (ptrs) ptrs[slot] = (u64 *)at; }
@@ -206,7 +255,7 @@ static bool cross(Ctx *x, CallFrame **f, Mark **mark) {
     *f = (*f)->prev;
     if (!(sp & 15) && on_stack(sp + sizeof *k - 8) && k->magic == MAGIC && k->self == sp) {
         *mark = k;
-        if (k->kind != MARK_UNWIND) *x = *k->ctx;
+        if (k->kind != MARK_UNWIND) { *x = *k->ctx; x->flags &= ~(u32)HAS_XSTATE; } // bản chép không kèm phần AVX nằm sau nó
     } else { x->rip = *(u64 *)sp; x->r[RSP] = sp + 8; }
     return true;
 }
@@ -274,6 +323,7 @@ static _Noreturn void raise_more(Cpu *c, u32 code, Rec *why, Ctx *ctx) { // lỗ
 static bool dispatch(Cpu *c, Rec *rec, Ctx *ctx) {
     if (vectored(c, 0, rec, ctx)) return true;
     Ctx x = *ctx; CallFrame *f = self->frames; u64 nested = 0;
+    x.flags &= ~(u32)HAS_XSTATE;
     undo_bad_jump(rec, &x);
     while (x.rip && on_stack(x.r[RSP])) {
         u64 base = 0, frame, handler; void *data = NULL; u32 scope = 0; Disp dc;
@@ -308,12 +358,13 @@ static _Noreturn void restore(Cpu *c, Ctx *x, Rec *rec) {
     if (rec && rec->code == ST_LONGJUMP && rec->n) { // info[0] là _JUMP_BUFFER
         const u64 *j = (const u64 *)rec->info[0]; static const u8 to[10] = { RBX, RSP, RBP, RSI, RDI, R12, R13, R14, R15, 0xff };
         for (int i = 0; to[i] != 0xff; i++) x->r[to[i]] = j[1 + i];
-        x->rip = j[10]; x->mxcsr = (u32)j[11]; memcpy(&x->fx.x[6], j + 12, 160);
+        x->rip = j[10]; x->mxcsr = (u32)j[11]; x->fx.cw = (u16)(j[11] >> 32); memcpy(&x->fx.x[6], j + 12, 160);
     } else if (rec && rec->code == ST_CONSOLIDATE && rec->n) { // info[0]: hàm chạy trên ngăn xếp cũ và trả về nơi chạy tiếp
         u64 a = (u64)rec; x->rip = call_marked(c, MARK_CATCH, x, NULL, rec->info[0], 1, &a);
     }
     fault_depth = 0; fault.pc = 0;
     ctx_to_cpu(c, x);
+    guard_rearm(c->r[RSP]);
     guest_resume(c);
 }
 
@@ -327,16 +378,16 @@ static _Noreturn void raise_exception(Cpu *c, Rec *rec, Ctx *ctx) {
         if (r == 1) process_exit(rec->code);
         go = r == -1;
     }
-    if (go) { vectored(c, 1, rec, ctx); restore(c, ctx, NULL); }
+    if (go) { vectored(c, 1, rec, ctx); ctx_put_high(c, ctx); restore(c, ctx, NULL); }
     report(rec, ctx, true);
     process_exit(rec->code);
 }
 
 _Noreturn void seh_raise(Cpu *c, u32 code, u32 flags, int nargs, const u64 *args) {
-    Ctx x; Rec r = { .code = code, .flags = flags, .addr = c->rip, .n = (u32)nargs };
+    XCtx x; Rec r = { .code = code, .flags = flags, .addr = c->rip, .n = (u32)nargs };
     if (nargs) memcpy(r.info, args, nargs * 8);
-    ctx_from_cpu(c, &x);
-    raise_exception(c, &r, &x);
+    ctx_from_cpu(c, &x.c); ctx_extend(c, &x);
+    raise_exception(c, &r, &x.c);
 }
 
 // ---- lượt 2: dọn dẹp tới khung đích rồi chạy tiếp ----
@@ -402,22 +453,30 @@ static u32 divide_error(Cpu *c) { // chia cho 0 hay thương quá to: nhìn lạ
 
 static _Noreturn void fault_entry(void) { // đã rời signal handler, đang ở ngăn xếp thường của máy
     in_handler = 0;
-    Cpu *c = &self->cpu; Rec r = { 0 }; Ctx x;
-    switch (fault.sig) {
-    case SIGFPE: r.code = divide_error(c); break;
-    case SIGTRAP: r.code = ST_BREAKPOINT; r.n = 1; break;
-    case SIGILL: r.code = ST_ILLEGAL; break;
-    default: r.code = fault.addr - c->rip >= 16 && vm_guard_hit(fault.addr) ? ST_GUARD_PAGE : ST_ACCESS; r.n = 2; r.info[0] = fault.addr - c->rip < 16 ? 8 : (u64)fault.write; r.info[1] = r.info[0] == 8 ? c->rip : fault.addr;
+    Cpu *c = &self->cpu; Rec r = { 0 }; XCtx xc; Ctx *x = &xc.c; bool bad_jump = false, memory = fault.sig == SIGSEGV || fault.sig == SIGBUS, overflow = false;
+    if (memory) {
+        bad_jump = fault.addr - c->rip < 16; // không đọc được chính lệnh cần chạy: nhảy vào chỗ trống
+        overflow = !bad_jump && guard_hit(fault.addr);
+        r.code = overflow ? ST_STACK_OVERFLOW : !bad_jump && vm_guard_hit(fault.addr) ? ST_GUARD_PAGE : ST_ACCESS;
+        r.n = 2; r.info[0] = bad_jump ? 8 : (u64)fault.write; r.info[1] = bad_jump ? c->rip : fault.addr;
+    } else if (fault.sig == SIGFPE) r.code = divide_error(c);
+    else if (fault.sig == SIGTRAP) { r.code = ST_BREAKPOINT; r.n = 1; }
+    else { // SIGILL do execute() báo: mã nằm sẵn trong c->trap. Bằng 0 thì là lệnh lạ trong chính mã C của engine
+        r.code = c->trap ? c->trap : ST_ILLEGAL; if (c->trap) fault.pc = 0;
+        if (r.code == ST_ACCESS) { r.n = 2; r.info[1] = ~0ull; } // #GP: Windows không biết địa chỉ nên ghi -1
+        if (r.code == ST_BREAKPOINT) r.n = 1;
+        c->trap = 0;
     }
-    bool bad_jump = fault.addr - c->rip < 16; // không đọc được chính lệnh cần chạy: nhảy vào chỗ trống
-    if (fault.jit || bad_jump || !in_native(c->rip)) ctx_from_cpu(c, &x); else ctx_of_caller(c, &x); // lỗi trong một hàm API: tính cho người gọi nó
-    r.addr = x.rip;
-    if (fault.jit < 0) { fprintf(stderr, "engine: lỗi bộ nhớ trong mã đã dịch, rip chỉ gần đúng\n"); report(&r, &x, false); _exit(3); }
-    if (r.code == ST_ACCESS && fault.addr < self->stack_low && self->stack_low - fault.addr < 0x20000 && x.r[RSP] < self->stack_low + 0x4000) {
-        r.code = ST_STACK_OVERFLOW; report(&r, &x, true); process_exit(r.code); // không còn chỗ để gọi handler
+    if (fault.jit || bad_jump || !in_native(c->rip)) ctx_from_cpu(c, x); else ctx_of_caller(c, x); // lỗi trong một hàm API: tính cho người gọi nó
+    ctx_extend(c, &xc);
+    r.addr = x->rip;
+    if (fault.jit < 0) { fprintf(stderr, "engine: lỗi bộ nhớ trong mã đã dịch, rip chỉ gần đúng\n"); report(&r, x, false); _exit(3); }
+    if (r.code == ST_FAST_FAIL) { r.flags = F_NONCONTINUABLE; r.n = 1; r.info[0] = x->r[RCX]; report(&r, x, true); process_exit(r.code); } // __fastfail: không handler nào được gọi
+    if (r.code == ST_ACCESS && memory && fault.addr < self->stack_low + guard_size() && self->stack_low - fault.addr + guard_size() < 0x20000 && x->r[RSP] < self->stack_low + guard_size() + 0x4000) {
+        r.code = ST_STACK_OVERFLOW; report(&r, x, true); process_exit(r.code); // tràn lần nữa khi trang canh đã dùng: không còn chỗ để gọi handler
     }
     if (fault.sig == SIGTRAP || fault.sig == SIGFPE) fault.pc = 0; // engine tự báo, không phải lỗi của engine
-    raise_exception(c, &r, &x);
+    raise_exception(c, &r, x);
 }
 
 #if defined(__aarch64__)
@@ -429,6 +488,35 @@ static bool arm_stores(u32 i) { // dự phòng khi nhân không cho ESR: lệnh 
     return !(i >> 22 & 1);                                        // LDP, STP, LDXR, STLR, và LDR/STR của NEON
 }
 #endif
+
+// Vùng mã của các tệp đã nạp, để phân biệt lỗi trong mã C với lỗi trong mã do engine sinh ra. dladdr lấy khóa của ld.so
+// nên không gọi được trong signal handler. Đọc /proc/self/maps một lần lúc mở; gặp địa chỉ lạ (thư viện nạp sau) thì đọc lại.
+static struct { u64 lo, hi; } text[128];
+static _Atomic int ntext;
+static bool hex(const char **p, u64 *v) { *v = 0; const char *s = *p; for (;; s++) { int d = *s >= '0' && *s <= '9' ? *s - '0' : *s >= 'a' && *s <= 'f' ? *s - 'a' + 10 : -1; if (d < 0) break; *v = *v << 4 | (u64)d; } bool ok = s != *p; *p = s; return ok; }
+static void text_scan(void) { // chỉ open, read, close: an toàn trong signal handler
+    char b[4096]; int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC), have = 0, n = 0; ssize_t r;
+    if (fd < 0) return;
+    while (n < 128 && (r = read(fd, b + have, sizeof b - 1 - (size_t)have)) > 0) {
+        have += (int)r; b[have] = 0; char *line = b;
+        for (char *nl; n < 128 && (nl = strchr(line, '\n')); line = nl + 1) { // "lo-hi r-xp lệch thiết-bị inode tên"
+            const char *p = line; u64 lo, hi;
+            if (!hex(&p, &lo) || *p++ != '-' || !hex(&p, &hi) || p[3] != 'x') continue;
+            const char *name = memchr(p, '/', (size_t)(nl - p)); bool vdso = nl - line > 6 && !memcmp(nl - 6, "[vdso]", 6);
+            if (name || vdso) { text[n].lo = lo; text[n].hi = hi; atomic_store(&ntext, ++n); }
+        }
+        have -= (int)(line - b); memmove(b, line, (size_t)have);
+        if (have == (int)sizeof b - 1) have = 0; // dòng dài hơn cả vùng đệm: bỏ
+    }
+    close(fd);
+}
+static bool in_text(u64 pc) {
+    for (int again = 0; again < 2; again++) {
+        for (int i = 0, n = atomic_load(&ntext); i < n; i++) if (pc >= text[i].lo && pc < text[i].hi) return true;
+        if (!again) text_scan();
+    }
+    return false;
+}
 
 bool shared_page_touch(u64 at); // nt_shared.c
 static void on_signal(int sig, siginfo_t *si, void *uc_) {
@@ -448,8 +536,7 @@ static void on_signal(int sig, siginfo_t *si, void *uc_) {
         if (write(2, s, n)) { }
         _exit(3);
     }
-    Dl_info d;
-    if (!jit && !dladdr((void *)pc, &d)) jit = -1; // không nằm trong tệp nào: là mã đã dịch
+    if (!jit && !in_text(pc)) jit = -1; // không nằm trong tệp nào: là mã đã dịch
     in_handler = 1;
     fault.sig = sig; fault.write = wr; fault.addr = (u64)si->si_addr; fault.pc = pc; fault.jit = jit;
     // Không xử lý ngay trong signal handler: đổi chỗ chạy tiếp sang fault_entry
@@ -460,15 +547,27 @@ static void on_signal(int sig, siginfo_t *si, void *uc_) {
 #endif
 }
 
-// Mỗi luồng cần một ngăn xếp riêng cho tín hiệu, vì lỗi có thể là do tràn chính ngăn xếp của nó
+// Mỗi luồng cần một ngăn xếp riêng cho tín hiệu, vì lỗi có thể là do tràn chính ngăn xếp của nó.
+// Cấp bằng mmap chứ không để trong TLS: khung tín hiệu của máy có SVE tới vài chục KB, còn TLS lớn làm mọi luồng của engine tốn theo.
+static __thread stack_t alt;
 void seh_thread_signals(void) {
-    static __thread u8 alt[32768] __attribute__((aligned(16)));
-    stack_t s = { .ss_sp = alt, .ss_size = sizeof alt };
-    sigaltstack(&s, NULL);
+    size_t need = getauxval(51), size = 64 << 10; // AT_MINSIGSTKSZ
+    if (need + (32 << 10) > size) size = (need + (48 << 10)) & ~16383ul;
+    alt.ss_sp = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0); alt.ss_size = size;
+    if (alt.ss_sp == MAP_FAILED) { alt.ss_sp = NULL; return; }
+    sigaltstack(&alt, NULL);
+    guard_state = NULL; guard_own = 0;
+    if (self && self->cpu.r[RSP] > self->stack_low + guard_size() + 0x2000) guard_arm();
+}
+void seh_thread_done(void) {
+    if (!alt.ss_sp) return;
+    stack_t off = { .ss_flags = SS_DISABLE };
+    sigaltstack(&off, NULL); munmap(alt.ss_sp, alt.ss_size); alt.ss_sp = NULL;
 }
 void seh_install_signals(void) {
     static const int sig[] = { SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGTRAP };
     struct sigaction a = { .sa_sigaction = on_signal, .sa_flags = SA_SIGINFO | SA_ONSTACK };
+    text_scan();
     seh_thread_signals();
     sigemptyset(&a.sa_mask);
     for (size_t i = 0; i < sizeof sig / sizeof *sig; i++) sigaction(sig[i], &a, NULL);
@@ -484,10 +583,10 @@ API(RaiseException) {
         return 0;
     }
     if (code == 0x40010006 || code == 0x4001000A) return 0; // OutputDebugString khi không có ai gỡ lỗi
-    Ctx x; ctx_of_caller(c, &x);
-    Rec r = { .code = code & ~0x10000000u, .flags = U32(1) & F_NONCONTINUABLE, .addr = x.rip };
+    XCtx x; ctx_of_caller(c, &x.c); ctx_extend(c, &x);
+    Rec r = { .code = code & ~0x10000000u, .flags = U32(1) & F_NONCONTINUABLE, .addr = x.c.rip };
     if (a) { r.n = n > 15 ? 15 : n; memcpy(r.info, a, r.n * 8); }
-    raise_exception(c, &r, &x);
+    raise_exception(c, &r, &x.c);
 }
 API(RaiseFailFastException) { // chết ngay, không cho ai bắt
     Rec own = { .code = 0xC0000602, .flags = 1 }, *r = arg(c, 0) ? P(Rec, 0) : &own; Ctx x;
@@ -495,11 +594,34 @@ API(RaiseFailFastException) { // chết ngay, không cho ai bắt
     if (!r->addr) r->addr = x.rip;
     report(r, &x, false); process_exit(r->code);
 }
-API(RtlRaiseException) { Ctx x; Rec *r = P(Rec, 0); ctx_of_caller(c, &x); r->addr = x.rip; raise_exception(c, r, &x); }
-API(RtlRaiseStatus) { Ctx x; ctx_of_caller(c, &x); Rec r = { .code = U32(0), .flags = F_NONCONTINUABLE, .addr = x.rip }; raise_exception(c, &r, &x); }
+API(RtlRaiseException) { XCtx x; Rec *r = P(Rec, 0); ctx_of_caller(c, &x.c); ctx_extend(c, &x); r->addr = x.c.rip; raise_exception(c, r, &x.c); }
+API(RtlRaiseStatus) { XCtx x; ctx_of_caller(c, &x.c); ctx_extend(c, &x); Rec r = { .code = U32(0), .flags = F_NONCONTINUABLE, .addr = x.c.rip }; raise_exception(c, &r, &x.c); }
 API(RtlCaptureContext) { Ctx x; ctx_of_caller(c, &x); memcpy(P(void, 0), &x, sizeof x); return 0; }
-API(RtlRestoreContext) { Ctx x; memcpy(&x, P(void, 0), sizeof x); restore(c, &x, P(Rec, 1)); }
-API(NtContinue) { Ctx x; memcpy(&x, P(void, 0), sizeof x); restore(c, &x, NULL); }
+static void ctx_parts(Ctx *d, const Ctx *s, u32 want);
+static _Noreturn void continue_at(Cpu *c, const Ctx *from, Rec *rec) { // CONTEXT của chương trình: chỉ nhận phần mà ContextFlags khai
+    Ctx now; ctx_from_cpu(c, &now); ctx_put_high(c, from);
+    ctx_parts(&now, from, from->flags & 15 ? from->flags : 15); // cờ trống là chương trình tự dựng CONTEXT mà quên khai
+    restore(c, &now, rec);
+}
+API(RtlRestoreContext) { continue_at(c, P(Ctx, 0), P(Rec, 1)); }
+API(NtContinue) { continue_at(c, P(Ctx, 0), NULL); }
+API(_local_unwind) { unwind_to(c, arg(c, 0), arg(c, 1), NULL, 0, NULL, NULL); }
+
+bool seh_longjmp(Cpu *c, const void *buf, int value) {
+    const u64 *j = buf; u64 target = j[0]; Ctx x; CallFrame *f = self->frames;
+    if (!target || !on_stack(target)) return false;
+    ctx_of_caller(c, &x);
+    for (;;) { // dò thử: có khung nào mang đúng địa chỉ đó không
+        u64 base, frame; Mark *k; const RtFn *fe;
+        if (!x.rip || !on_stack(x.r[RSP])) return false;
+        if ((fe = lookup(x.rip, &base))) { virt_unwind(0, base, x.rip, fe, &x, NULL, &frame, NULL); if (frame == target) break; if (frame > target) return false; }
+        else if (in_module(x.rip)) { x.rip = *(u64 *)x.r[RSP]; x.r[RSP] += 8; }
+        else if (!cross(&x, &f, &k)) return false;
+        else if (k && k->kind == MARK_UNWIND) x = *k->dc->ctx;
+    }
+    Rec r = { .code = ST_LONGJUMP, .n = 1, .info = { (u64)buf } };
+    unwind_to(c, target, j[10], &r, (u32)(value ? value : 1), NULL, NULL);
+}
 API(RtlUnwind) { unwind_to(c, arg(c, 0), arg(c, 1), P(Rec, 2), arg(c, 3), NULL, NULL); }
 API(RtlUnwindEx) { unwind_to(c, arg(c, 0), arg(c, 1), P(Rec, 2), arg(c, 3), NULL, NULL); }
 API(RtlLookupFunctionEntry) {
@@ -595,36 +717,76 @@ static void ctx_parts(Ctx *d, const Ctx *s, u32 want) {
     if (want & 2) { memcpy(d->r, s->r, sizeof d->r); d->r[RSP] = sp; }
     if (want & 1) { d->r[RSP] = s->r[RSP]; d->rip = s->rip; d->eflags = s->eflags; memcpy(d->seg, s->seg, sizeof d->seg); }
     if (want & 8) { d->mxcsr = s->mxcsr; d->fx = s->fx; }
+    d->flags |= want & 15;
 }
 void ctx_apply(Cpu *c, const void *x); // người gọi lo chế độ làm tròn của máy: set_mxcsr chỉ có tác dụng với luồng đang gọi
 void ctx_apply(Cpu *c, const void *x) {
     Ctx now;
-    ctx_from_cpu(c, &now); ctx_parts(&now, x, ((const Ctx *)x)->flags);
-    memcpy(c->r, now.r, sizeof c->r); c->rip = now.rip; memcpy(c->x, now.fx.x, sizeof c->x); c->mxcsr = now.mxcsr; cpu_set_eflags(c, now.eflags);
+    ctx_from_cpu(c, &now); ctx_parts(&now, x, ((const Ctx *)x)->flags); ctx_put_high(c, x);
+    ctx_to_cpu(c, &now);
+    if (self && c != &self->cpu) set_mxcsr(&self->cpu, self->cpu.mxcsr); // trả lại chế độ làm tròn cho luồng đang gọi
 }
 struct ThreadObj;
-static void ctx_copy(Cpu *c, void *x) { ctx_from_cpu(c, x); }
+static void ctx_copy(Cpu *c, void *x) { ctx_from_cpu(c, &((XCtx *)x)->c); ctx_extend(c, x); }
 u32 thread_suspend(struct ThreadObj *o); u32 thread_resume(struct ThreadObj *o);
 int thread_peek(struct ThreadObj *o, void *out, void (*copy)(Cpu *, void *));
 bool thread_poke(struct ThreadObj *o, const void *x, size_t n);
 
 API(GetThreadContext) {
-    Obj *o = handle_get(arg(c, 0), OBJ_THREAD); Thread *t = thread_of_obj(o); Ctx x, *out = P(Ctx, 1); bool ok = false;
-    if (t == self) { ctx_of_caller(c, &x); ok = true; }
+    Obj *o = handle_get(arg(c, 0), OBJ_THREAD); Thread *t = thread_of_obj(o); XCtx x; Ctx *out = P(Ctx, 1); bool ok = false;
+    if (t && t == self) { ctx_of_caller(c, &x.c); ctx_extend(c, &x); ok = true; }
     else if (t) { // luồng chưa bị dừng thì dừng nó một thoáng, để không đọc phải trạng thái dở dang
         thread_suspend((void *)o); ok = thread_peek((void *)o, &x, ctx_copy) != 0; thread_resume((void *)o);
     }
-    if (ok) ctx_parts(out, &x, out->flags); else if (o) set_err(c, 31);
+    if (ok) { ctx_parts(out, &x.c, out->flags); XArea *a = ctx_xarea(out); if (a && x.c.flags & HAS_XSTATE) { a->mask |= 4; memcpy(a->high, x.x.high, sizeof a->high); } }
+    else if (o) set_err(c, 31);
     obj_put(o);
     return ok;
 }
 API(SetThreadContext) { // luồng phải đang bị SuspendThread
-    Obj *o = handle_get(arg(c, 0), OBJ_THREAD); Thread *t = thread_of_obj(o); Ctx x;
-    memcpy(&x, P(void, 1), sizeof x);
+    Obj *o = handle_get(arg(c, 0), OBJ_THREAD); Thread *t = thread_of_obj(o); XCtx x; const XArea *a = ctx_xarea(P(Ctx, 1));
+    memcpy(&x.c, P(void, 1), sizeof x.c); x.c.flags &= ~(u32)HAS_XSTATE;
+    if (a) { ctx_extend(c, &x); x.x.mask = a->mask; memcpy(x.x.high, a->high, sizeof x.x.high); }
     bool ok = t && t != self && thread_poke((void *)o, &x, sizeof x);
     if (!ok && o) set_err(c, 31);
     obj_put(o);
     return ok;
+}
+
+// ---- CONTEXT mở rộng do chương trình tự cấp ----
+API(GetEnabledXStateFeatures) { return cpu_avx ? 7 : 3; } // x87, SSE, AVX
+static u64 init_context(Cpu *c, u64 features) { // (vùng nhớ, cờ, **CONTEXT, *cỡ)
+    u64 buf = arg(c, 0); u32 flags = U32(1), *len = P(u32, 3); bool ext = (flags & (0x100000 | HAS_XSTATE)) == (0x100000 | HAS_XSTATE) && features & 4 && cpu_avx;
+    u32 need = (u32)(ext ? offsetof(XCtx, x) + sizeof(XArea) + 63 : sizeof(Ctx) + sizeof(CtxEx) + 15);
+    if (!len) { set_err(c, 87); return 0; }
+    if (!buf || *len < need) { *len = need; set_err(c, 122); return 0; }
+    Ctx *x = (Ctx *)(ext ? (buf + 63) & ~63ull : (buf + 15) & ~15ull); CtxEx *e = (CtxEx *)(x + 1);
+    x->flags = ext ? flags : flags & ~(u32)HAS_XSTATE;
+    *e = (CtxEx){ { -(i32)sizeof(Ctx), ext ? sizeof(XCtx) : sizeof(Ctx) + sizeof(CtxEx) }, { -(i32)sizeof(Ctx), sizeof(Ctx) }, { offsetof(XCtx, x) - offsetof(XCtx, ex), ext ? sizeof(XArea) : 0 } };
+    if (ext) memset((u8 *)e + e->xstate.off, 0, 64);
+    *P(u64, 2) = (u64)x; *len = need;
+    return 1;
+}
+API(InitializeContext) { return init_context(c, 7); }
+API(InitializeContext2) { return init_context(c, arg(c, 4)); }
+API(LocateXStateFeature) { // (CONTEXT, tính năng, *cỡ): 0 x87, 1 SSE, 2 nửa cao YMM
+    Ctx *x = P(Ctx, 0); XArea *a = ctx_xarea(x); u32 k = U32(1), n = k == 0 ? 160 : k == 1 ? 256 : k == 2 && a ? 256 : 0;
+    if (arg(c, 2)) *P(u32, 2) = n;
+    return !n ? 0 : k == 0 ? (u64)&x->fx : k == 1 ? (u64)x->fx.x : (u64)a->high;
+}
+API(GetXStateFeaturesMask) { XArea *a = ctx_xarea(P(Ctx, 0)); if (!arg(c, 1)) return 0; *P(u64, 1) = a ? (a->mask & 4) | 3 : P(Ctx, 0)->flags & 8 ? 3 : 0; return 1; }
+API(SetXStateFeaturesMask) {
+    Ctx *x = P(Ctx, 0); XArea *a = ctx_xarea(x); u64 m = arg(c, 1);
+    if (m & 4 && !a) return 0;
+    if (m & 3) x->flags |= 0x100008;
+    if (a) { a->mask = m & 4; if (!(m & 4)) memset(a->high, 0, sizeof a->high); }
+    return 1;
+}
+API(CopyContext) { // (đích, cờ, nguồn)
+    Ctx *d = P(Ctx, 0), *s = P(Ctx, 2); u32 f = U32(1); XArea *a = ctx_xarea(d), *b = ctx_xarea(s);
+    ctx_parts(d, s, f & s->flags);
+    if (f & HAS_XSTATE) { if (!a) { set_err(c, 87); return 0; } a->mask = b ? b->mask : 0; if (b) memcpy(a->high, b->high, sizeof a->high); }
+    return 1;
 }
 
 // Handler của __try/__except/__finally. Bảng khối: {đầu, cuối, bộ lọc hay hàm finally, nơi nhảy tới (0 là finally)}
@@ -824,6 +986,13 @@ static u64 cxx_handler(Cpu *c, bool packed) {
     bool is_cxx = rec->code == (u32)CXX_CODE && rec->n >= 4 && rec->info[0] >= CXX_MAGIC && rec->info[0] <= CXX_MAGIC + 2;
     const ThrowInfo *ti = is_cxx ? (const ThrowInfo *)rec->info[2] : NULL;
     if (!is_cxx && v.flags & 1) v.n_try = 0; // dịch với /EHs: catch (...) không nhận lỗi phần cứng
+    u64 translate = !is_cxx && crt_se_translator ? crt_se_translator() : 0;
+    for (int i = 0; translate && i < v.n_try; i++) if (v.state >= v.tries[i].lo && v.state <= v.tries[i].hi) { // hàm này thường ném luôn một ngoại lệ C++ thay chỗ, và không trở về
+        free(v.tries); u64 p[2] = { (u64)rec, arg(c, 2) };
+        guest_call(c, translate, 2, (u64[]){ rec->code, (u64)p });
+        if (!(packed ? view4(&v, dc, own, (const u8 *)info) : view3(&v, dc, own, (const FuncInfo *)info))) return CONTINUE_SEARCH;
+        translate = 0;
+    }
     for (int i = 0; i < v.n_try; i++) {
         TryV tr = v.tries[i];
         if (v.state < tr.lo || v.state > tr.hi || tr.lo <= v.floor || tr.catch_hi > v.ceil) continue;
@@ -851,13 +1020,13 @@ static u64 cxx_handler(Cpu *c, bool packed) {
 API(__CxxFrameHandler3) { return cxx_handler(c, false); }
 API(__CxxFrameHandler4) { return cxx_handler(c, true); }
 API(_CxxThrowException) {
-    Ctx x; Rec r = { .code = (u32)CXX_CODE, .flags = F_NONCONTINUABLE, .n = 4, .info = { CXX_MAGIC, arg(c, 0), arg(c, 1) } };
-    ctx_of_caller(c, &x); r.addr = x.rip;
+    XCtx xc; Ctx *x = &xc.c; Rec r = { .code = (u32)CXX_CODE, .flags = F_NONCONTINUABLE, .n = 4, .info = { CXX_MAGIC, arg(c, 0), arg(c, 1) } };
+    ctx_of_caller(c, x); ctx_extend(c, &xc); r.addr = x->rip;
     CxxThread *t = cxx();
     if (r.info[2]) { Module *m = module_at(r.info[2]); r.info[3] = m ? m->base : 0; }
     else if (t->top) { r.info[1] = t->top->obj; r.info[2] = t->top->info; r.info[3] = t->top->base; } // throw; trong khối catch
     t->processing++;
-    raise_exception(c, &r, &x);
+    raise_exception(c, &r, x);
 }
 API(__std_terminate) { u64 fn = api_address("crt", "terminate"); if (fn) guest_call(c, fn, 0, NULL); process_exit(3); }
 API(__uncaught_exceptions) { return (u32)cxx()->processing; }
@@ -865,6 +1034,16 @@ API(__uncaught_exception) { return cxx()->processing > 0; }
 API(__processing_throw) { return (u64)&cxx()->processing; }
 API(__current_exception) { return (u64)&cxx()->rec; }
 API(__current_exception_context) { return (u64)&cxx()->ctx; }
+API(__AdjustPointer) { // (con trỏ, PMD {mdisp, pdisp, vdisp}): dời sang lớp cha, kể cả kế thừa ảo
+    u64 p = arg(c, 0); const i32 *d = P(const i32, 1); u64 r = p + (i64)d[0];
+    if (d[1] >= 0) r += d[1] + (i64)*(i32 *)(*(u64 *)(p + d[1]) + d[2]);
+    return r;
+}
+API(__DestructExceptionObject) { // (EXCEPTION_RECORD, luôn hủy)
+    const Rec *r = P(const Rec, 0);
+    if (r && r->code == (u32)CXX_CODE && r->n >= 4 && r->info[2]) destroy_object(c, r->info[1], r->info[2], r->info[3]);
+    return 0;
+}
 
 #define K(n) { "kernel32", #n, f_##n, NULL }
 #define KN(n) { "kernel32", #n, f_##n, NULL }, { "ntdll", #n, f_##n, NULL }
@@ -879,9 +1058,11 @@ const Api api_seh[] = {
     NA(RtlAddVectoredExceptionHandler, AddVectoredExceptionHandler), NA(RtlRemoveVectoredExceptionHandler, RemoveVectoredExceptionHandler),
     NA(RtlAddVectoredContinueHandler, AddVectoredContinueHandler), NA(RtlRemoveVectoredContinueHandler, RemoveVectoredContinueHandler),
     KN(SetUnhandledExceptionFilter), KN(UnhandledExceptionFilter), NA(RtlSetUnhandledExceptionFilter, SetUnhandledExceptionFilter), K(GetThreadContext), K(SetThreadContext), N(NtContinue), NA(ZwContinue, NtContinue),
+    K(GetEnabledXStateFeatures), K(InitializeContext), K(InitializeContext2), K(LocateXStateFeature), K(GetXStateFeaturesMask), K(SetXStateFeaturesMask), K(CopyContext),
+    N(_local_unwind), C(_local_unwind, _local_unwind),
     KN(__C_specific_handler), C(__C_specific_handler, __C_specific_handler),
     C(__CxxFrameHandler, __CxxFrameHandler3), C(__CxxFrameHandler2, __CxxFrameHandler3), C(__CxxFrameHandler3, __CxxFrameHandler3), C(__CxxFrameHandler4, __CxxFrameHandler4), { "vcruntime140_1", "__CxxFrameHandler4", f___CxxFrameHandler4, NULL }, C(__std_terminate, __std_terminate), C(_CxxThrowException, _CxxThrowException),
     C(__uncaught_exceptions, __uncaught_exceptions), C(__uncaught_exception, __uncaught_exception), C(__processing_throw, __processing_throw),
-    C(__current_exception, __current_exception), C(__current_exception_context, __current_exception_context),
+    C(__AdjustPointer, __AdjustPointer), C(__DestructExceptionObject, __DestructExceptionObject), C(__current_exception, __current_exception), C(__current_exception_context, __current_exception_context),
     { 0 }
 };

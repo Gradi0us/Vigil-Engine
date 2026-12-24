@@ -144,6 +144,51 @@ static void t_unwind() {
     jmp_buf j; volatile int k = 0; Guard *keep = new Guard('x'); int r = setjmp(j); if (r < 5) { k++; longjmp(j, r + 1); } delete keep; trace.clear(); check(k == 5, "setjmp, longjmp");
 }
 
+// ---- CONTEXT: x87, AVX, lệnh lạ, tràn ngăn xếp ----
+#ifndef CONTEXT_XSTATE
+#define CONTEXT_XSTATE (CONTEXT_AMD64 | 0x40)
+#endif
+typedef BOOL (WINAPI *InitCtx)(void *, DWORD, CONTEXT **, DWORD *); typedef void *(WINAPI *Locate)(CONTEXT *, DWORD, DWORD *); typedef DWORD64 (WINAPI *Features)(void); typedef BOOL (WINAPI *SetMask)(CONTEXT *, DWORD64); typedef BOOL (WINAPI *CopyCtx)(CONTEXT *, DWORD, CONTEXT *);
+static InitCtx init_ctx; static Locate locate; static Features features; static SetMask set_mask; static CopyCtx copy_ctx;
+static volatile int ctx_mode; static double st_seen; static WORD cw_seen; static unsigned high_seen[4]; static CONTEXT safe; static volatile int recovered;
+static LONG CALLBACK veh_context(EXCEPTION_POINTERS *p) {
+    CONTEXT *c = p->ContextRecord; last_code = p->ExceptionRecord->ExceptionCode; info1 = p->ExceptionRecord->NumberParameters > 1 ? p->ExceptionRecord->ExceptionInformation[1] : 0;
+    if (last_code == 0xE0000002) return EXCEPTION_CONTINUE_EXECUTION;
+    if (ctx_mode == 1) { // thêm 1 vào ST(0), và đọc từ điều khiển
+        long double v; memcpy(&v, &c->FltSave.FloatRegisters[0], 10); st_seen = (double)v; cw_seen = c->FltSave.ControlWord; v += 1; memcpy(&c->FltSave.FloatRegisters[0], &v, 10); c->Rip += 2; return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (ctx_mode == 2) { // nửa cao của YMM3
+        DWORD n = 0; unsigned *h = locate ? (unsigned *)locate(c, 2, &n) : NULL; if (h && n == 256) { memcpy(high_seen, h + 12, 16); h[12] = 0xABCD; } c->Rip += 2; return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (ctx_mode == 3) { *c = safe; recovered++; return EXCEPTION_CONTINUE_EXECUTION; }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+static NOINLINE int sink(int n) { volatile char pad[2000]; pad[n % 2000] = (char)n; return zero ? 0 : sink(n + 1) + pad[(n + 7) % 2000]; }
+static NOINLINE int overflow_once() { volatile int before = recovered; RtlCaptureContext(&safe); if (recovered != before) return 1; return sink(1) & 2; }
+static NOINLINE void ymm_fault(const unsigned *in, unsigned *out) { __asm__ volatile("vmovdqu (%0), %%ymm3\n ud2\n vmovdqu %%ymm3, (%1)\n vzeroupper" : : "r"(in), "r"(out) : "xmm3", "memory"); }
+static volatile int spin_go, spin_up;
+static DWORD WINAPI ymm_spin(void *) { static const unsigned v[8] = { 1, 2, 3, 4, 50, 60, 70, 80 }; __asm__ volatile("vmovdqu (%0), %%ymm5\n movl $1, (%2)\n 1: cmpl $0, (%1)\n je 1b\n vzeroupper" : : "r"(v), "r"(&spin_go), "r"(&spin_up) : "xmm5", "memory", "cc"); return 0; }
+static void t_context() {
+    HMODULE k = GetModuleHandleA("kernel32.dll"); init_ctx = (InitCtx)(void *)GetProcAddress(k, "InitializeContext"); locate = (Locate)(void *)GetProcAddress(k, "LocateXStateFeature"); features = (Features)(void *)GetProcAddress(k, "GetEnabledXStateFeatures"); set_mask = (SetMask)(void *)GetProcAddress(k, "SetXStateFeaturesMask"); copy_ctx = (CopyCtx)(void *)GetProcAddress(k, "CopyContext");
+    void *h = AddVectoredExceptionHandler(1, veh_context); double out = 0;
+    ctx_mode = 1; __asm__ volatile("fldl %1\n ud2\n fstpl %0" : "=m"(out) : "m"(*(const double[]){ 41.5 }) : "st");
+    check(last_code == EXCEPTION_ILLEGAL_INSTRUCTION && st_seen == 41.5 && out == 42.5 && (cw_seen & 0x3f) == 0x3f, "handler đọc và sửa thanh ghi x87");
+    bool avx = features && features() & 4;
+    if (avx) {
+        unsigned in[8] = { 1, 2, 3, 4, 5, 6, 7, 8 }, o[8] = {}; ctx_mode = 2; ymm_fault(in, o); check(high_seen[0] == 5 && high_seen[3] == 8 && o[4] == 0xABCD && o[5] == 6 && o[0] == 1, "handler đọc và sửa nửa cao của YMM");
+        DWORD n = 0; CONTEXT *c = NULL; check(!init_ctx(NULL, CONTEXT_ALL | CONTEXT_XSTATE, &c, &n) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && n > sizeof(CONTEXT) + 256, "InitializeContext hỏi cỡ");
+        void *buf = malloc(n + 8); HANDLE t = CreateThread(NULL, 0, ymm_spin, NULL, 0, NULL); while (!spin_up) Sleep(1);
+        bool ok = init_ctx((char *)buf + 8, CONTEXT_ALL | CONTEXT_XSTATE, &c, &n) && set_mask(c, 4); SuspendThread(t); ok = ok && GetThreadContext(t, c); ResumeThread(t); spin_go = 1; WaitForSingleObject(t, 5000); CloseHandle(t);
+        DWORD len = 0; unsigned *hi = ok ? (unsigned *)locate(c, 2, &len) : NULL; check(hi && len == 256 && hi[20] == 50 && hi[23] == 80 && c->Xmm5.Low == 0x200000001ull, "GetThreadContext thấy YMM của luồng đang chạy");
+        CONTEXT *d = NULL; void *b2 = malloc(n); init_ctx(b2, CONTEXT_ALL | CONTEXT_XSTATE, &d, &n); check(copy_ctx && copy_ctx(d, CONTEXT_ALL | CONTEXT_XSTATE, c) && ((unsigned *)locate(d, 2, NULL))[20] == 50 && d->Rip == c->Rip, "CopyContext"); free(b2); free(buf);
+    } else printf("    không khai AVX, bỏ qua phần YMM\n");
+    ctx_mode = 3; int a = overflow_once(), b = overflow_once(); check(a == 1 && b == 1 && recovered == 2 && last_code == EXCEPTION_STACK_OVERFLOW, "tràn ngăn xếp: vectored handler cứu được hai lần");
+    RemoveVectoredExceptionHandler(h); ctx_mode = 0;
+    char me[MAX_PATH], line[MAX_PATH + 16]; GetModuleFileNameA(NULL, me, sizeof me); snprintf(line, sizeof line, "\"%s\" fastfail", me); STARTUPINFOA si = {}; si.cb = sizeof si; si.dwFlags = STARTF_USESTDHANDLES; PROCESS_INFORMATION pi;
+    if (CreateProcessA(me, line, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) { DWORD code = 0; WaitForSingleObject(pi.hProcess, 20000); GetExitCodeProcess(pi.hProcess, &code); check(code == 0xC0000409, "__fastfail: mã thoát 0xC0000409"); CloseHandle(pi.hProcess); CloseHandle(pi.hThread); }
+    else printf("    chưa mở được tiến trình con, bỏ qua __fastfail\n");
+}
+
 static LONG WINAPI filter_exit(EXCEPTION_POINTERS *p) { printf("ok  bộ lọc cuối cùng nhận 0x%lx\n%d đúng, %d sai\n", p->ExceptionRecord->ExceptionCode, passed + 1, fails); fflush(stdout); ExitProcess(fails); }
 
 #if defined(_GLIBCXX_HAS_GTHREADS)
@@ -165,8 +210,9 @@ static void t_std() {
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "crash")) { int *volatile p = (int *)16; *p = 1; return 0; }
     if (argc > 1 && !strcmp(argv[1], "jump")) { void (*volatile f)() = (void (*)())(ULONG_PTR)zero; f(); return 0; }
+    if (argc > 1 && !strcmp(argv[1], "fastfail")) { AddVectoredExceptionHandler(1, veh_context); __asm__ volatile("movl $7, %%ecx\n int $0x29" : : : "ecx"); return 0; }
     if (argc > 1 && !strcmp(argv[1], "raise")) { RaiseException(0xE0000001, 0, 0, NULL); return 0; }
-    printf("[cpp]\n"); t_cpp(); printf("[callback]\n"); t_callback(); printf("[rtti]\n"); t_rtti(); printf("[vectored]\n"); t_vectored(); printf("[unwind]\n"); t_unwind();
+    printf("[cpp]\n"); t_cpp(); printf("[callback]\n"); t_callback(); printf("[rtti]\n"); t_rtti(); printf("[vectored]\n"); t_vectored(); printf("[unwind]\n"); t_unwind(); printf("[context]\n"); t_context();
 #if defined(_GLIBCXX_HAS_GTHREADS)
     printf("[std]\n"); t_std();
 #endif

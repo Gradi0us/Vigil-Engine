@@ -26,6 +26,7 @@
 #include <io.h>
 #include <malloc.h>
 #include <process.h>
+#include <search.h>
 #include <sys/stat.h>
 #include <windows.h>
 #endif
@@ -120,7 +121,7 @@ static void t_wide(void) {
     wchar_t w[64], *e;
     char b[64];
     wcscpy(w, L"rộng"); wcscat(w, L"-abc");
-    printf("%d %d %d\n", (int)wcslen(w), wcscmp(w, L"rộng"), wcschr(w, L'-') == w + 4);
+    printf("%d %d %d\n", (int)wcslen(w), wcscmp(w, L"rộng") > 0, wcschr(w, L'-') == w + 4);
     printf("%d %.2f\n", (int)wcstol(L" 123x", &e, 10), wcstod(L"4.75", NULL));
     printf("%d %s\n", (int)wcstombs(b, L"plain", sizeof b), b);
     printf("%d %d\n", (int)mbstowcs(w, "ascii", 64), w[4] == L'i');
@@ -237,6 +238,121 @@ static int vjoin(char *o, const char *f, ...) { va_list a; va_start(a, f); int n
 #define SAME(want, ...) do { char o_[256]; sprintf(o_, __VA_ARGS__); if (strcmp(o_, want)) { failed++; printf("SAI dòng %d: '%s' cần '%s'\n", __LINE__, o_, want); } } while (0)
 static volatile LONG ran;
 static unsigned __stdcall worker(void *p) { errno = 5; srand(1); ran = rand() + (int)(intptr_t)p; _endthreadex(33); return 0; }
+// Tên mà tiêu đề của mingw không khai: lấy thẳng địa chỉ trong DLL
+#define DLLFN(dll, ret, name, ...) ret (*name)(__VA_ARGS__) = (ret (*)(__VA_ARGS__))(void *)GetProcAddress(dll, #name); CHECK(name != NULL)
+typedef struct { double re, im; } Zd;
+typedef struct { float re, im; } Zf;
+typedef struct Exc { void **vt; const char *what; int dofree; } Exc;
+static int near_(double a, double b) { return fabs(a - b) <= 1e-12 * (1 + fabs(b)); }
+static int by_ctx(void *ctx, const void *a, const void *b) { ++*(int *)ctx; return by_int(b, a); }
+typedef struct { int key; char pad[9]; } Odd; // cỡ lẻ, để thử đổi chỗ từng byte
+static int by_odd(const void *a, const void *b) { return by_int(a, b); }
+
+static void t_sort_more(HMODULE m) {
+    DLLFN(m, void, qsort_s, void *, size_t, size_t, int (*)(void *, const void *, const void *), void *);
+    DLLFN(m, void *, bsearch_s, const void *, const void *, size_t, size_t, int (*)(void *, const void *, const void *), void *);
+    enum { N = 5000 };
+    static int v[N]; static Odd o[N]; unsigned s = 1; int calls_ = 0;
+    // các dạng đầu vào hay làm quicksort chậm: đã xếp, xếp ngược, ít giá trị, hình chuông, đỉnh ở giữa
+    for (int kind = 0; kind < 6; kind++) {
+        unsigned sum = 0, sum2 = 0;
+        for (int i = 0; i < N; i++) {
+            s = s * 1103515245u + 12345u;
+            v[i] = kind == 0 ? (int)(s >> 8) : kind == 1 ? i : kind == 2 ? N - i : kind == 3 ? (int)(s >> 16 & 3) : kind == 4 ? (i < N / 2 ? i : N - i) : (i & 1 ? i : -i);
+            sum += (unsigned)v[i] * 2654435761u; o[i].key = v[i]; memset(o[i].pad, v[i], sizeof o[i].pad);
+        }
+        calls_ = 0;
+        qsort_s(v, N, sizeof *v, by_ctx, &calls_);
+        CHECK(calls_ < N * 18);
+        for (int i = 0; i < N; i++) { if (i && v[i - 1] < v[i]) { CHECK(!"qsort_s sai thứ tự"); break; } sum2 += (unsigned)v[i] * 2654435761u; }
+        CHECK(sum == sum2);
+        qsort(o, N, sizeof *o, by_odd);
+        for (int i = 0; i < N; i++) if ((i && o[i - 1].key > o[i].key) || o[i].pad[0] != (char)o[i].key || o[i].pad[8] != (char)o[i].key) { CHECK(!"qsort cỡ lẻ sai"); break; }
+        int key = v[77], *hit = bsearch_s(&key, v, N, sizeof *v, by_ctx, &calls_);
+        CHECK(hit && *hit == key);
+    }
+    qsort(v, 0, 4, by_int); qsort(v, 1, 4, by_int);
+    unsigned n = 3; int list[8] = { 5, 7, 9 }, k7 = 7, k8 = 8;
+    CHECK(_lfind(&k7, list, &n, 4, by_int) == list + 1 && !_lfind(&k8, list, &n, 4, by_int) && _lsearch(&k8, list, &n, 4, by_int) == list + 3 && n == 4 && list[3] == 8);
+}
+
+static void t_dll_only(void) {
+    HMODULE m = GetModuleHandleA("msvcrt.dll"), u = LoadLibraryA("ucrtbase.dll"), vc = LoadLibraryA("vcruntime140.dll");
+    if (!m) m = LoadLibraryA("msvcrt.dll");
+    CHECK(m && u && vc);
+    t_sort_more(m);
+    // lớp exception của msvcrt cũ
+    Exc e, d; const char *text = "lỗi thử";
+    Exc *(*make)(Exc *, const char *const *) = (void *)GetProcAddress(m, "??0exception@@QEAA@AEBQEBD@Z");
+    Exc *(*copy)(Exc *, const Exc *) = (void *)GetProcAddress(m, "??0exception@@QEAA@AEBV0@@Z");
+    Exc *(*cast)(Exc *, const char *) = (void *)GetProcAddress(m, "??0bad_cast@@QEAA@PEBD@Z");
+    const char *(*what)(const Exc *) = (void *)GetProcAddress(m, "?what@exception@@UEBAPEBDXZ");
+    void (*done)(Exc *) = (void *)GetProcAddress(m, "??1exception@@UEAA@XZ");
+    void **vt = (void **)GetProcAddress(m, "??_7exception@@6B@");
+    CHECK(make && copy && cast && what && done && vt);
+    make(&e, &text); CHECK(e.vt == vt && e.what != text && !strcmp(what(&e), text));
+    copy(&d, &e); CHECK(d.what != e.what && !strcmp(((const char *(*)(const Exc *))d.vt[1])(&d), text)); done(&e); done(&d);
+    Exc *heap = cast(((void *(*)(size_t))(void *)GetProcAddress(m, "??2@YAPEAX_K@Z"))(sizeof *heap), "sai kiểu");
+    CHECK(heap->vt != vt && !strcmp(what(heap), "sai kiểu")); ((void *(*)(Exc *, unsigned))heap->vt[0])(heap, 1);
+    // số phức: 16 byte qua con trỏ, 8 byte trong thanh ghi
+    DLLFN(u, Zd, csqrt, Zd); DLLFN(u, Zd, cexp, Zd); DLLFN(u, Zd, cpow, Zd, Zd); DLLFN(u, double, cabs, Zd); DLLFN(u, Zd, _Cbuild, double, double); DLLFN(u, Zd, _Cmulcc, Zd, Zd); DLLFN(u, Zd, _Cmulcr, Zd, double);
+    DLLFN(u, float, cabsf, Zf); DLLFN(u, unsigned long long, csqrtf, Zf); DLLFN(u, unsigned long long, _FCbuild, float, float); DLLFN(u, double, norm, Zd);
+    Zd z = csqrt((Zd){ -3, 4 }); CHECK(near_(z.re, 1) && near_(z.im, 2));
+    z = cexp((Zd){ 0, 3.14159265358979323846 }); CHECK(near_(z.re, -1) && near_(z.im, 0));
+    z = cpow((Zd){ 0, 1 }, (Zd){ 2, 0 }); CHECK(near_(z.re, -1) && near_(z.im, 0));
+    z = _Cbuild(1.5, -2); CHECK(z.re == 1.5 && z.im == -2);
+    z = _Cmulcc((Zd){ 1, 2 }, (Zd){ 3, 4 }); CHECK(z.re == -5 && z.im == 10);
+    z = _Cmulcr((Zd){ 1, 2 }, 3); CHECK(z.re == 3 && z.im == 6);
+    CHECK(cabs((Zd){ 3, 4 }) == 5 && cabsf((Zf){ 6, 8 }) == 10 && norm((Zd){ 3, 4 }) == 25);
+    unsigned long long bits = csqrtf((Zf){ -4, 0 }); Zf zf; memcpy(&zf, &bits, 8); CHECK(zf.re == 0 && zf.im == 2);
+    bits = _FCbuild(1, 2); memcpy(&zf, &bits, 8); CHECK(zf.re == 1 && zf.im == 2);
+    // lỗi của hàm toán: errno và dấu của NaN
+    DLLFN(u, double, acos, double); DLLFN(u, double, log, double); DLLFN(u, double, pow, double, double); DLLFN(u, float, sqrtf, float); DLLFN(u, double, ldexp, double, int);
+    double bad = acos(2); memcpy(&bits, &bad, 8); float badf = sqrtf(-1); unsigned bitf; memcpy(&bitf, &badf, 4); int *(*err)(void) = (void *)GetProcAddress(u, "_errno");
+    CHECK(bits == 0xfff8000000000000ull && *err() == EDOM && bitf == 0xffc00000u);
+    *err() = 0; CHECK(log(0) == -HUGE_VAL && *err() == ERANGE); *err() = 0; CHECK(pow(10, 400) == HUGE_VAL && *err() == ERANGE); *err() = 0; CHECK(ldexp(1, -2000) == 0 && *err() == ERANGE);
+    *err() = 0; CHECK(pow(2, 10) == 1024 && isnan(log(NAN)) && *err() == 0);
+    // hàm nội bộ mà msvcp140 gọi
+    DLLFN(u, short, _dexp, double *, double, long); DLLFN(u, double, _dsin, double, unsigned); DLLFN(u, double, _dpoly, double, const double *, int); DLLFN(u, short, _dunscale, short *, double *); DLLFN(u, short, _d_int, double *, short);
+    double x = 1; CHECK(_dexp(&x, 2, 3) == -1 && near_(x, 16 * 2.718281828459045)); CHECK(near_(_dsin(0.5, 1), cos(0.5)) && near_(_dsin(0.5, 2), -sin(0.5)));
+    static const double poly[] = { 2, 3, 4 }; CHECK(_dpoly(10, poly, 2) == 234);
+    short ex = 0; x = 40; CHECK(_dunscale(&ex, &x) == -1 && x == 0.625 && ex == 6); x = 2.75; CHECK(_d_int(&x, 1) == -1 && x == 2.5 && _d_int(&x, 1) == 0);
+    // hàm chuyển sang kernel32, và họ _l
+    struct { unsigned total, avail, sectors, bytes; } df; char b[64];
+    DLLFN(m, unsigned, _getdiskfree, unsigned, void *); CHECK(_getdiskfree(0, &df) == 0 && df.total >= df.avail && df.bytes >= 512);
+    DLLFN(m, int, __crtLCMapStringA, unsigned, unsigned, const char *, int, char *, int, unsigned, int); CHECK(__crtLCMapStringA(0x409, 0x200, "abc", -1, b, 64, 0, 0) == 4 && !strcmp(b, "ABC"));
+    DLLFN(m, unsigned char *, _mbschr_l, const unsigned char *, unsigned, void *); CHECK(!strcmp((char *)_mbschr_l((const unsigned char *)"a=b", '=', NULL), "=b"));
+    DLLFN(m, int, _snprintf_c_l, char *, size_t, const char *, void *, ...); CHECK(_snprintf_c_l(b, 4, "%d", NULL, 123456) == -1 && !strcmp(b, "123"));
+    DLLFN(m, int, _snscanf_l, const char *, size_t, const char *, void *, ...); int got = 0; CHECK(_snscanf_l("12345", 3, "%d", NULL, &got) == 1 && got == 123);
+    DLLFN(vc, void *, __RTDynamicCast, void *, long, void *, void *, int); CHECK(!__RTDynamicCast(NULL, 0, NULL, NULL, 0));
+}
+
+// Chương trình con: chính tệp này, gọi lại với tham số
+static void t_child(const char *self_) {
+    char line[600], b[64] = "";
+    SetLastError(0);
+    intptr_t r = _spawnl(_P_WAIT, self_, "con", "thoat", "7", NULL);
+    if (r == -1 && GetLastError() == ERROR_NOT_SUPPORTED) return; // engine chưa có CreateProcess
+    CHECK(r == 7);
+    CHECK(_spawnl(_P_WAIT, "khong_co_tep_nay.exe", "x", NULL) == -1 && errno == ENOENT);
+    const char *env[] = { "VG_CON=xin chào", NULL }, *args[] = { "con", "bien", NULL };
+    CHECK(_spawnve(_P_WAIT, self_, args, env) == 3);
+    intptr_t p = _spawnv(_P_NOWAIT, self_, (const char *const[]){ "con", "thoat", "9", NULL }); int code = 0;
+    CHECK(p != -1 && _cwait(&code, p, 0) == p && code == 9);
+    sprintf(line, "\"%s\" noi", self_);
+    FILE *f = _popen(line, "r"); CHECK(f != NULL);
+    if (f) { CHECK(fgets(b, sizeof b, f) && !strcmp(b, "tiếng của con\n") && !fgets(b, sizeof b, f)); CHECK(_pclose(f) == 5); }
+    sprintf(line, "\"%s\" nghe", self_);
+    f = _popen(line, "w"); if (f) { fputs("42\n", f); CHECK(_pclose(f) == 42); }
+}
+static int child(int argc, char **argv) {
+    if (argc > 2 && !strcmp(argv[1], "thoat")) return atoi(argv[2]);
+    if (!strcmp(argv[1], "bien")) return getenv("VG_CON") && !strcmp(getenv("VG_CON"), "xin chào") ? 3 : 1;
+    if (!strcmp(argv[1], "noi")) { printf("tiếng của con\n"); return 5; }
+    if (!strcmp(argv[1], "nghe")) { int v = 0; return scanf("%d", &v) == 1 ? v : 1; }
+    return 100;
+}
+
 static void t_windows(void) {
     // LCG của MSVC
     static const int want[] = { 41, 18467, 6334, 26500, 19169, 15724, 11478, 29358 };
@@ -306,17 +422,20 @@ static void t_windows(void) {
 }
 #endif
 
-int main(void) {
+int main(int argc, char **argv) {
     char b[64];
+    (void)argc; (void)argv;
 #ifdef _WIN32
     _setmode(_fileno(stdout), _O_BINARY); // để so được với bản Linux từng byte
+    if (argc > 1) return child(argc, argv);
 #endif
     t_printf(); t_sort(); t_setjmp(); t_string(); t_wide(); t_scan(); t_file(); t_time(); t_math(); t_memory();
     printf("%d", vjoin(b, "%d %s %.1f %lld", 1, "hai", 3.0, 4ll)); printf(" %s\n", b);
     CHECK(signal(SIGTERM, on_term) == SIG_DFL);
     raise(SIGTERM);
 #ifdef _WIN32
-    t_windows();
+    t_windows(); t_child(argv[0]);
+    t_dll_only();
 #endif
     atexit(bye1); atexit(bye2);
     printf("sai: %d\n", failed);
