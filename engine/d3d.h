@@ -116,7 +116,7 @@ typedef struct {
     bool demote, sample_shading, point_size;        // demote: discard kiểu D3D (helper chạy tiếp). point_size: VS/DS/GS phải ghi PointSize = 1
     bool float_controls;                            // driver nhận SignedZeroInfNanPreserve 32 bit
     bool xfb; const void *so_decl; u32 so_count; u32 so_stride[4]; int so_raster; // stream output: D3D11_SO_DECLARATION_ENTRY[]
-    u32 spec[8];                                    // riêng cho từng bộ dịch. DXBC: [0] = 1 là dual source (SV_Target1 thành Index 1), [1] = 1 là driver thiếu StorageImageReadWithoutFormat. D3D9: xem d3d_sm3.h
+    u32 spec[8];                                    // riêng cho từng bộ dịch. DXBC: [0] = 1 là dual source (SV_Target1 thành Index 1), [1] = 1 là driver thiếu StorageImageReadWithoutFormat, [2] = 1 là buffer thô/cấu trúc có độ lệch byte (hỏi locate với counter 2, 3), [3] = số mẫu của đích vẽ, [4] = hàng vào PS theo từng primitive. D3D9: xem d3d_sm3.h
 } ShOpts;
 typedef struct { char name[32]; u8 index, reg, mask, used, sysval, type, stream; } ShElem; // type: 1 uint, 2 int, 3 float. sysval: số D3D_NAME (1 POSITION, 2 CLIP, 3 CULL, 4 RT_INDEX, 5 VP_INDEX, 6 VERTEXID, 8 INSTANCEID, 64 TARGET, 65 DEPTH, 66 COVERAGE...)
 typedef struct {
