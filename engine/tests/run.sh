@@ -45,6 +45,7 @@ P2=$!
 wait $P1; wait $P2
 grep -q " 0 sai" "$T/cpu_diff.txt" || fail=1
 grep -q " 0 sai" "$T/jit_diff.txt" || fail=1
+${ARMCC:-aarch64-linux-gnu-gcc} -std=gnu11 -O2 -Wall -Wextra -o "$T/jit_split" tests/jit_split.c jit_*.c interp.c x87.c decode.c toi_uu.c x86_32*.c -lm -lpthread && timeout 120 ${A%% "$OUT"*} "$T/jit_split" > "$T/jit_split.txt" 2>&1 && ok "$(tail -1 "$T/jit_split.txt")" || no jit_split
 TACH=1 VIGIL_OPT=cpu.goc=1 ${A%% "$OUT"*} "$T/jit_diff" > "$T/jit_tach.txt" 2>&1 && ok "tách vùng mã, dịch thẳng lệnh hệ thống: $(tail -1 "$T/jit_tach.txt")" || no "jit_diff tách vùng mã"
 VG_TSO_STRICT=1 ${A%% "$OUT"*} "$T/jit_diff" > "$T/jit_chat.txt" 2>&1 && ok "rào mọi chỗ: $(tail -1 "$T/jit_chat.txt")" || no "jit_diff rào mọi chỗ"
 ${ARMCC:-aarch64-linux-gnu-gcc} -std=gnu11 -O2 -o "$T/tso_thu" tests/tso_thu.c jit.c $(ls jit_*.c 2> /dev/null) interp.c x87.c decode.c toi_uu.c $(ls x86_32*.c 2> /dev/null) -lm -lpthread && ${A%% "$OUT"*} "$T/tso_thu" > "$T/tso_thu.txt" 2>&1 && ok "$(tail -1 "$T/tso_thu.txt")" || no tso_thu
