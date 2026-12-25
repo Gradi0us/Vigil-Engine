@@ -1123,7 +1123,7 @@ static u32 spawn(const char *exe, const char *script, const char *line, const ch
     for (int i = 0; i < 3; i++) if (std[i] >= 0) close(std[i]);
     if (err) { unlink(rec_new); munmap(r, REC_SIZE); return err; }
     r->pid = (u32)pid; r->parent = (u32)getpid(); r->tid = 0x100; r->born = now_ft(); // con sẽ tự ghi lại; điền trước để OpenProcess thấy ngay
-    if (exe) path_win(exe, r->path, sizeof(r->path)); else strcpy(r->path, "C:\\Windows\\System32\\cmd.exe");
+    if (exe) path_win(exe, r->path, sizeof(r->path)); else strcpy(r->path,script && !strcmp(script,"@msiexec")?"C:\\Windows\\System32\\msiexec.exe":"C:\\Windows\\System32\\cmd.exe");
     r->magic = REC_MAGIC;
     snprintf(rec_final, sizeof(rec_final), "%s/p/%u", run_dir, (u32)pid);
     if (rename(rec_new, rec_final)) unlink(rec_new);
@@ -1134,6 +1134,10 @@ static u32 spawn(const char *exe, const char *script, const char *line, const ch
 static bool is_script(const char *p) { const char *e = strrchr(p, '.'); return e && (!strcasecmp(e, ".bat") || !strcasecmp(e, ".cmd")); }
 static bool is_file(const char *win, char *host, size_t cap) { struct stat s; return path_host(win, host, cap) && !stat(host, &s) && S_ISREG(s.st_mode); }
 static const char *tail_of(const char *p) { const char *t = p; for (; *p; p++) if (*p == '\\' || *p == '/' || *p == ':') t = p + 1; return t; }
+static bool is_msi(const char *p) {
+    const char *t = tail_of(p);
+    return !strcasecmp(t,"msiexec") || !strcasecmp(t,"msiexec.exe");
+}
 static bool is_cmd(const char *p) { const char *t = tail_of(p); return !strcasecmp(t, "cmd.exe") || !strcasecmp(t, "cmd"); }
 // Tìm EXE theo tên trong dòng lệnh: cạnh chương trình, thư mục hiện tại, System32, Windows, PATH
 static bool search_exe(const char *name, char *host, size_t cap) {
@@ -1159,14 +1163,15 @@ static u32 choose(const char *app, const char *line, char *exe, size_t cap, char
             size_t n = 0; bool ok = false;
             for (;;) {
                 n += strcspn(line + n, " \t"); snprintf(name, sizeof(name), "%.*s", (int)n, line);
-                if (is_cmd(name) || (ok = search_exe(name, exe, cap)) || !line[n] || n >= sizeof(name) - 1) break;
+                if (is_cmd(name) || is_msi(name) || (ok = search_exe(name, exe, cap)) || !line[n] || n >= sizeof(name) - 1) break;
                 n++;
             }
-            if (!ok && !is_cmd(name)) { snprintf(name, sizeof(name), "%.*s", (int)strcspn(line, " \t"), line); }
+            if (!ok && !is_cmd(name) && !is_msi(name)) { snprintf(name, sizeof(name), "%.*s", (int)strcspn(line, " \t"), line); }
             rest = line;
         }
     }
     if (!*name) return E_NOFILE;
+    if (is_msi(name)) { *script = strdup("@msiexec"); return *script ? 0 : E_MEMORY; }
     if (is_cmd(name)) { // cmd.exe tích hợp: phần sau tên chương trình
         const char *p = rest; if (app && !is_cmd("")) {}
         while (*p == ' ') p++;

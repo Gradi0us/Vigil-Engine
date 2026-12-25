@@ -52,8 +52,10 @@ ${ARMCC:-aarch64-linux-gnu-gcc} -std=gnu11 -O2 -o "$T/tso_thu" tests/tso_thu.c j
 
 fi
 if coi exe; then
+gcc -std=gnu11 -O2 -Wall -Wextra tests/msi_read.c nt_msi_goi.c -o "$T/msi_read" &&
+    timeout 2 "$T/msi_read" && ok msi_read || no msi_read
 echo "== EXE tự kiểm"
-for n in files sys threads seh gui proc com sec dichvu net chu gdip ram nhan2 cuaso2 mang2 nls; do self $n; done
+for n in files sys threads seh gui proc com sec dichvu msi net chu gdip ram nhan2 cuaso2 mang2 nls; do self $n; done
 VIGIL_OPT="ban.chung=1" self ban
 [ -s tests/mau/p.mp4 ] && self mf tests/mau/p.mp4 || self mf
 [ -s "$G/msvc.exe" ] && self msvc
@@ -76,7 +78,7 @@ if coi w32 && [ -s "$G/w32_crt.exe" ]; then
     for k in x64 arm64; do
         [ $k = x64 ] && R=$X || R=$A
         timeout 60 $R "$G/w32_crt.exe" 2> "$T/w32_crt.$k.err" | tr -d '\r' > "$T/w32_crt.$k.txt"; cmp -s "$T/w32_crt.want" "$T/w32_crt.$k.txt" && ok "w32_crt $k: giống hệt bản Linux" || no "w32_crt $k"
-        for n in w32_thr w32_gui w32_use dialog_32 files_32 threads_32 gdip_32 chu_32 mf_32; do timeout 120 $R "$G/$n.exe" > "$T/$n.$k.txt" 2> "$T/$n.$k.err" && ok "$n $k: $(tail -1 "$T/$n.$k.txt" | tr -d '\r')" || no "$n $k"; done
+        for n in w32_thr w32_gui w32_use dialog_32 msi_32 files_32 threads_32 gdip_32 chu_32 mf_32; do timeout 120 $R "$G/$n.exe" > "$T/$n.$k.txt" 2> "$T/$n.$k.err" && ok "$n $k: $(tail -1 "$T/$n.$k.txt" | tr -d '\r')" || no "$n $k"; done
     done
 fi
 if coi linux; then

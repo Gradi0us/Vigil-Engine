@@ -1374,13 +1374,18 @@ void pe_start(const char *host_exe, bool check_only) {
     check_mode = check_only;
     index_tables();
     peb_init();
-    if (wow_load) {
+    if (host_exe && wow_load) {
         Image *w = calloc(1, sizeof *w); u32 ss = 0;
         if (w && wow_load(host_exe, &w->m, &ss)) { w->exe = true; w->subsystem = ss; main_module = &w->m; if (check_only) exit(0); self = thread_new(1 << 20); if (!self) die("không cấp được luồng chính"); return; }
         free(w);
     }
     u32 e;
-    Image *im = map_image(host_exe, NULL, 0, &e);
+    Image *im = host_exe ? map_image(host_exe, NULL, 0, &e) : builtin_image("msi");
+    if (!host_exe) {
+        if (!im) die("msi.dll");
+        strcpy(im->m.path, "C:\\Windows\\System32\\msiexec.exe");
+        im->subsystem = 2;
+    }
     if (!im) die("%s: %s", host_exe, load_error(e));
     im->exe = true;
     main_module = &im->m;
@@ -1395,7 +1400,7 @@ void pe_start(const char *host_exe, bool check_only) {
         printf("%s: %u hàm hoặc thư viện còn thiếu\n", main_module->name, missing_functions);
         exit(missing_functions != 0);
     }
-    protect_sections(im);
+    if (host_exe) protect_sections(im);
     u64 stack = im->stack < 1 << 20 ? 1 << 20 : im->stack > 256 << 20 ? 256 << 20 : im->stack;
     self = thread_new(stack);
     if (!self) die("không cấp được luồng chính");
