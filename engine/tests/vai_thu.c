@@ -40,7 +40,7 @@ int main(void) {
 
     Choice c = {-1,-1,0};
     choose_cpu(&c, triple, 8);
-    Core big = {1000,3000,-1};
+    Core big = { .capacity = 1000, .max = 3000, .fd = -1, .now_fd = -1 };
     triple[7] = effective(big, 2100);
     for (int i = 0; i < 3; i++) choose_cpu(&c, triple, 8);
     assert(c.current == 7);
@@ -51,6 +51,19 @@ int main(void) {
     triple[7] = effective(big, 3000);
     choose_cpu(&c, triple, 8); assert(c.current == 4);
     choose_cpu(&c, triple, 8); assert(c.current == 7 && c.changes == 2);
+
+    // Máy giấu trần xung: nhân đỉnh đo được 1,5 trên 4,2 GHz thì phải nhường tầng dưới, một phút sau thử lại
+    Core hot[8]; Clock clocks[8] = {0}; double live[8];
+    for (int i = 0; i < 8; i++) hot[i] = (Core){ .capacity = i < 4 ? 477 : i < 7 ? 871 : 1024, .max = i < 4 ? 2700 : i < 7 ? 3500 : 4210, .fd = -1, .now_fd = -1 };
+    read_power(hot, live, 8, 1); assert(live[7] == 1024 && live[4] == 871);
+    clocks[7] = (Clock){ 1500 * 40, 40 }; clocks[5] = (Clock){ 100 * 3, 3 }; // quá ít mẫu thì bỏ
+    clock_done(hot, clocks, 8, 1); read_power(hot, live, 8, 2);
+    assert(live[7] < 370 && live[5] == 871 && !clocks[7].count);
+    c = (Choice){7,-1,0}; choose_cpu(&c, live, 8); choose_cpu(&c, live, 8); assert(c.current == 4);
+    clocks[5] = (Clock){ 2400 * 40, 40 }; clock_done(hot, clocks, 8, 3); read_power(hot, live, 8, 4);
+    assert(live[4] == live[6] && live[4] < 600); choose_cpu(&c, live, 8); choose_cpu(&c, live, 8); assert(c.current == 4);
+    read_power(hot, live, 8, 60000000002ll); assert(live[7] == 1024);
+    assert(running_on((int)syscall(SYS_gettid)) >= 0);
 
     Choice lead = {-1,-1,0};
     int sequence[] = {1,1,2,1,2,1,2,2};

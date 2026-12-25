@@ -13,8 +13,8 @@ android {
         applicationId = "com.vigil.engine"        // tên riêng: cài song song, không đụng app Vigil PC
         minSdk = 29                               // dưới Android 10, mỗi biến __thread là một lời gọi hàm có thể cấp bộ nhớ, không dùng được trong signal handler
         targetSdk = (providers.gradleProperty("vigilTarget").orNull ?: "34").toInt() // 34: từ 35 máy ép tràn viền mọi màn hình, chưa cần cho bản cài tay
-        versionCode = 500
-        versionName = "5.0"
+        versionCode = 501
+        versionName = "1.0-rc"
         ndk { abiFilters += "arm64-v8a" }
         externalNativeBuild { cmake { targets += listOf("vigilengine", "vigilrun", "vigil-probe"); arguments += "-DANDROID_STL=none" } }
     }

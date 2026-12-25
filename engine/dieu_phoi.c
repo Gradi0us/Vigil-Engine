@@ -178,7 +178,7 @@ static bool key_ok;
 static __thread Member *mine;
 static Member *members;
 static cpu_set_t initial;
-static bool have_initial, running, active, loading, requested;
+static bool have_initial, running, active, loading, requested, main_busy;
 static _Atomic unsigned moved_count;
 static _Atomic i64 shown_at;
 static Choice primary = {-1,-1,0}, fastest = {-1,-1,0};
@@ -287,7 +287,7 @@ static void core_follow(void) {
 }
 
 // Giữ fd của trần xung, mỗi hai giây chỉ đọc lại giá trị.
-typedef struct { double capacity, max; int fd; } Core;
+typedef struct { double capacity, max; int fd, now_fd; double seen; i64 seen_at; } Core; // seen: xung thật lúc luồng chính bận trên nhân này
 static int probe_roles(Core *cores, double *power, Tiers *tiers) {
     const char *base = getenv("VIGIL_CPU_DIR");
     if (!base) base = "/sys/devices/system/cpu";
@@ -301,7 +301,7 @@ static int probe_roles(Core *cores, double *power, Tiers *tiers) {
         long max = read_long(path);
         if (cap <= 0 && max <= 0) break;
         if (cap <= 0) use_freq = true;
-        cores[n] = (Core){cap, max, -1};
+        cores[n] = (Core){ .capacity = cap, .max = max, .fd = -1, .now_fd = -1 };
     }
     for (int i = 0; i < n; i++) {
         if (use_freq) cores[i].capacity = cores[i].max;
@@ -314,21 +314,51 @@ static int probe_roles(Core *cores, double *power, Tiers *tiers) {
         char path[512];
         snprintf(path, sizeof path, "%s/cpu%d/cpufreq/scaling_max_freq", base, i);
         cores[i].fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (cores[i].fd >= 0) continue;
+        snprintf(path, sizeof path, "%s/cpu%d/cpufreq/scaling_cur_freq", base, i); // có máy giấu trần xung: đo xung đang chạy thay vào
+        cores[i].now_fd = open(path, O_RDONLY | O_CLOEXEC);
     }
     return n;
 }
 static double effective(Core c, long limit) {
     return limit > 0 && c.max > 0 ? c.capacity * limit / c.max : c.capacity;
 }
-static void read_power(Core *cores, double *power, int n) {
+static long fd_long(int fd) {
+    char buf[32];
+    ssize_t len = fd < 0 ? -1 : pread(fd, buf, sizeof buf - 1, 0);
+    if (len <= 0) return -1;
+    buf[len] = 0;
+    return strtol(buf, NULL, 10);
+}
+static void read_power(Core *cores, double *power, int n, i64 now) {
     for (int i = 0; i < n; i++) {
-        char buf[32];
-        ssize_t len = cores[i].fd < 0 ? -1 : pread(cores[i].fd, buf, sizeof buf - 1, 0);
-        if (len > 0) buf[len] = 0;
-        power[i] = effective(cores[i], len > 0 ? strtol(buf, NULL, 10) : -1);
+        const bool fresh = cores[i].seen > 0 && now - cores[i].seen_at < 60000000000ll; // quá một phút thì coi như đã nguội, thử lại
+        power[i] = effective(cores[i], cores[i].fd >= 0 ? fd_long(cores[i].fd) : fresh ? (long)cores[i].seen : -1);
     }
 }
-static void sample_threads(bool first) {
+// Gom xung của nhân đang chạy luồng chính. Chỉ tin khi luồng ấy bận: rảnh thì máy hạ xung cho đỡ pin, không phải vì nóng
+typedef struct { double sum; int count; } Clock;
+static int running_on(int tid) {
+    char path[64], buf[512];
+    snprintf(path, sizeof path, "/proc/self/task/%d/stat", tid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    ssize_t len = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (len <= 0) return -1;
+    buf[len] = 0;
+    char *p = strrchr(buf, ')');
+    for (int field = 2; p && field < 39; field++) p = strchr(p + 1, ' ');
+    return p ? atoi(p + 1) : -1;
+}
+static void clock_done(Core *cores, Clock *clocks, int n, i64 now) {
+    for (int i = 0; i < n; i++) {
+        if (clocks[i].count >= 10) for (int k = 0; k < n; k++) // nhân cùng cụm chạy chung một xung
+            if (cores[k].capacity == cores[i].capacity && cores[k].max == cores[i].max) { cores[k].seen = clocks[i].sum / clocks[i].count; cores[k].seen_at = now; }
+        clocks[i] = (Clock){0};
+    }
+}
+static void sample_threads(bool first, i64 span) {
     Winner winner = {-1,0};
     for (Member *r = members; r; r = r->next) if (r->role == GAME) {
         struct timespec t;
@@ -340,6 +370,7 @@ static void sample_threads(bool first) {
         r->sampled = true;
     }
     nominate(&primary, winner.tid);
+    main_busy = !first && winner.tid >= 0 && winner.tid == primary.current && winner.ns * 10 > (u64)span * 7;
     if (!first) opt_count(OPT_SYNC_ROLE, 0);
 }
 static void stop_roles(void) {
@@ -353,6 +384,7 @@ static void *role_loop(void *unused) {
     Core cores[CPU_SETSIZE];
     double power[CPU_SETSIZE] = {0};
     Tiers tiers = {0};
+    Clock clocks[CPU_SETSIZE] = {0};
     role_background();
     int n = probe_roles(cores, power, &tiers);
     pthread_mutex_lock(&role_mu);
@@ -367,9 +399,16 @@ static void *role_loop(void *unused) {
         i64 now = mono();
         bool update = false;
         if (!active) sample_at = power_at = 0;
+        const int busy_tid = active && main_busy ? primary.current : -1;
+        pthread_mutex_unlock(&role_mu);
+        const int on = busy_tid < 0 ? -1 : running_on(busy_tid);
+        const long hz = on >= 0 && on < n ? fd_long(cores[on].now_fd) : -1;
+        if (hz > 0) { clocks[on].sum += (double)hz; clocks[on].count++; }
+        pthread_mutex_lock(&role_mu);
         if (now >= power_at) {
             pthread_mutex_unlock(&role_mu);
-            read_power(cores, power, n);
+            clock_done(cores, clocks, n, now);
+            read_power(cores, power, n, now);
             pthread_mutex_lock(&role_mu);
             if (!opt_on(OPT_SYNC_ROLE)) break;
             if (!active) sample_at = 0;
@@ -383,7 +422,7 @@ static void *role_loop(void *unused) {
             power_at = now + 2000000000ll;
         }
         if (now >= sample_at) {
-            sample_threads(!active);
+            sample_threads(!active, sample_at ? now - sample_at + 1000000000ll : 1000000000ll);
             sample_at = now + 1000000000ll;
             update = true;
         }
@@ -401,7 +440,10 @@ static void *role_loop(void *unused) {
     if (active) stop_roles();
     running = false;
     pthread_mutex_unlock(&role_mu);
-    for (int i = 0; i < n; i++) if (cores[i].fd >= 0) close(cores[i].fd);
+    for (int i = 0; i < n; i++) {
+        if (cores[i].fd >= 0) close(cores[i].fd);
+        if (cores[i].now_fd >= 0) close(cores[i].now_fd);
+    }
     return NULL;
 }
 void role_refresh(void) {
