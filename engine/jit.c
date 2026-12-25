@@ -37,6 +37,8 @@ void jit_out(Cpu *c, bool out);
 void jit_out(Cpu *c, bool out) { (void)c; (void)out; }
 void jit_thread_free(Cpu *c);
 void jit_thread_free(Cpu *c) { (void)c; }
+void jit_help_print(void);
+void jit_help_print(void) {}
 #else
 #include <errno.h>
 #include <fcntl.h>
@@ -1137,7 +1139,7 @@ static bool bits(const Insn *i) {
     switch (op) {
     case O_BT: case O_BTS: case O_BTR: case O_BTC: {
         if (i->lock || (i->dk == K_M && i->sk != K_I)) return direct && bit_mem(i);
-        if (sz < 4) return false;
+        if (sz < 4 && (op != O_BT || i->sk != K_I)) return false;
         if (LO) { if (TH) to_canon(); }
         if (has_mem(i)) E = ea(i, LG(sz));
         int a = dst(i, 0), c = (int)i->imm & (sz * 8 - 1);
@@ -1174,10 +1176,11 @@ static bool bits(const Insn *i) {
         return true;
     }
     case O_POPCNT: {
-        if (sz < 4) return false;
         if (has_mem(i)) E = ea(i, LG(sz));
-        int s = get(i->sk, i->s, sz, 0), d = G(i->d);
+        int s = get(i->sk, i->s, sz, 0), d = sz < 4 ? 2 : G(i->d);
+        if (sz < 4) { ubfx(2, s, 0, 16); s = 2; }
         r2(sz == 8 ? A_FMOV_DX : A_FMOV_SW, 0, s); r2(A_VCNT, 0, 0); r2(A_VADDV, 0, 0); r2(A_FMOV_WS, d, 0);
+        if (sz < 4) put(i, d);
         if (LO) { r3(A_ANDS, ZR, d, d); made(N_LOGIC); if (LO & LP) mov_imm(4, RPF, 1); }
         return true;
     }
@@ -3332,12 +3335,30 @@ static void load_state(void) {
     for (int k = 0; k < 16; k += 2) w(A_LDPQ | (u32)(offsetof(Cpu, x) / 16 + k) << 15 | (u32)VR(k + 1) << 10 | RCPU << 5 | (u32)VR(k));
 }
 static void sp_pair(bool load, int a, int b, int off) { w((load ? A_LDPX : A_STPX) | (u32)(off / 8) << 15 | (u32)b << 10 | ZR << 5 | (u32)a); }
+// --stats: đếm lệnh nào đang phải nhờ C lúc chạy thật. Thường thì không đi qua đây
+extern bool opt_stats __attribute__((weak));                              // bài thử riêng bộ dịch không có nt_proc.c
+static _Atomic u64 help_n[O_COUNT], help_at[O_COUNT];
+static void execute_count(Cpu *c, const Insn *i, u64 next) {
+    atomic_fetch_add_explicit(&help_n[i->op], 1, memory_order_relaxed);
+    atomic_store_explicit(&help_at[i->op], next - i->len, memory_order_relaxed);
+    execute(c, i, next);
+}
+void jit_help_print(void) {
+    static bool shown[O_COUNT];
+    for (int k = 0; k < 12; k++) {
+        int best = 0;
+        for (int o = 1; o < O_COUNT; o++) if (!shown[o] && help_n[o] > help_n[best]) best = o;
+        if (shown[best] || !help_n[best]) break;
+        shown[best] = true;
+        fprintf(stderr, "  nhờ C: %-12s %12llu lần, ví dụ ở %llx\n", op_name[best], (unsigned long long)help_n[best], (unsigned long long)help_at[best]);
+    }
+}
 static void call_execute(void) { // x1 = bản sao lệnh, sau nó là rip của lệnh và rip kế
     w(A_LDST_U | 3u << 30 | (u32)(SLOT / 8 + 1) << 10 | ZR << 5 | 1); mov(8, 0, RCPU);
     w(A_LDPX | 5u << 15 | 2u << 10 | 1u << 5 | 3);
     cpu_st(3, 3, offsetof(Cpu, rip));                                   // đang chạy lệnh nào, để SIGSEGV và ngoại lệ biết chỗ
     k24ok = false;
-    lit_load(TA, (u64)execute, 0, false); r2(A_BLR, 0, TA);        // hằng số nằm riêng: các đoạn chung dài như nhau ở mọi lần chạy, nên bản lưu trên đĩa trỏ tới được
+    lit_load(TA, (u64)(&opt_stats && opt_stats ? execute_count : execute), 0, false); r2(A_BLR, 0, TA);        // hằng số nằm riêng: các đoạn chung dài như nhau ở mọi lần chạy, nên bản lưu trên đĩa trỏ tới được
     cpu_ld(3, TA, offsetof(Cpu, rip)); cpu_ld(2, TB, offsetof(Cpu, stop));
 }
 // Vùng ngăn trả về của một luồng: canh theo 64 KB. Nửa trên dùng 16 KB cuối (bit 14 của con trỏ bằng 1), 16 KB ngay dưới là chỗ trượt trước khi bị thấy
