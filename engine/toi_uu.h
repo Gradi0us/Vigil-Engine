@@ -27,6 +27,7 @@
     X(MEM_BUDGET,  "mem.ngansach", 0, 0, "GPU chung RAM: báo cho game bộ nhớ đồ hoạ theo RAM thật của máy, để game tự chọn mức vừa") \
     X(MEM_FRAME,   "mem.khe",      1, 1, "dọn RAM trong khe trống của khung, không dọn giữa lúc game đang dựng hình") \
     X(MEM_CMD,     "mem.lenh",     1, 0, "danh sách lệnh Direct3D 12 đã ghi lại thì trả command buffer cũ ngay khi GPU xong, không đợi bộ cấp Reset") \
+    X(MEM_LEAN,    "mem.lenhdu",   1, 1, "command buffer nghỉ chỉ giữ vừa đủ số đang cần, phần thừa trả RAM lại cho driver") \
     X(MEM_JUNK,    "mem.huy",      1, 0, "bộ nhớ GPU đã bỏ thì chỉ đợi làn còn việc chưa nộp, không đợi cả làn đang rảnh") \
     X(MEM_TOGPU,   "mem.tepgpu",   1, 0, "tệp đi thẳng vào bộ nhớ GPU đọc được, không qua bản tạm") \
     X(CPU_GATE,    "cpu.cua",      1, 0, "ra khỏi hàm API không chờ xả hàng ghi: bên muốn dừng luồng chịu phí bằng membarrier") \

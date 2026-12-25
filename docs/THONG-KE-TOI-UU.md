@@ -124,3 +124,33 @@ Các công tắc mới:
 - Trang lớn: luồng chính chờ TLB 5,2% (dữ liệu) và 1,2% (mã). Máy đã tự cấp trang 64 KB cho bộ nhớ riêng.
 
 Trần xung là của hệ thống, theo nhiệt độ vỏ. Một luồng quay một mình, không có game: vỏ từ 36 độ trở lên chỉ được 2,3 GHz, từ 35,5 xuống tới 32,2 độ được 2,75 GHz, trong khi nhân lớn nhất ghi 4,21 GHz.
+
+## 8. Trưa 25/12: dồn swap mới là thứ kéo FPS xuống
+
+**Kết luận:** command buffer nghỉ trong driver giữ hơn 700 MB. Trả lại chỗ đó (`mem.lenhdu`, mặc định bật) thì cảnh trong map của Elden Ring từ trung bình 16,1 lên 22,3 FPS, không đụng tới hình.
+
+Đo ở máy vivo, cùng cảnh, mức cao, `gpu.astc`, chạy ngầm, mỗi lượt 3 mốc:
+
+| Lượt | `mem.lenhdu` | FPS | Trang kéo từ swap mỗi giây |
+|---|---|---|---|
+| 1 | tắt | 17,0 / 13,6 / 13,7 | 63.000 / 70.000 / 59.000 |
+| 2 | bật | 22,7 / 23,7 / 20,6 | 9.000 / 8.000 / 26.000 |
+| 3 | tắt | 16,6 / 13,2 / 22,7 | 67.000 / 87.000 / 25.000 |
+
+Trong một lượt, FPS đi ngược với số trang kéo từ swap. Lượt nào swap yên thì cũng được khoảng 23 FPS.
+
+Heap của tiến trình lúc ở trong map (`mallinfo`), khoảng 2.060 MB khi tắt, 1.340 MB khi bật mà chỉ bỏ số bản thừa; bật đầy đủ còn trả cả RAM cũ của bản dùng lại:
+
+| Ai giữ | MB |
+|---|---|
+| 132 command buffer nằm không, mỗi bản giữ mức lớn nhất từng ghi | 635 |
+| 8.800 pipeline | 366 |
+| Khoảng 7.000 shader module (gồm bản SPIR-V của engine cho khoảng cắt) | 123 |
+| Kho pipeline của driver | 57 |
+| Phần của engine | khoảng 340 |
+
+`vkResetCommandPool` thường không trả gì trên driver này; phải có `RELEASE_RESOURCES`.
+
+Mức cao có thêm `cpu.goc` (dịch thẳng RDTSC, MXCSR, PUSHF/POPF, lệnh bit trên bộ nhớ, TlsGetValue): bớt khoảng 1% chu kỳ, FPS không đổi ngoài sai số.
+
+Giá của lệnh ARM giữ thứ tự nhớ, đo bằng vòng lặp riêng: `LDAPUR` gần như miễn phí ở mọi nhân; `LDR + DMB ISHLD` khoảng 8 chu kỳ ở nhân lớn, 14 ở nhân nhỏ; `DMB ISHST + STR` hơn ghi thường khoảng 5; `STLUR` khoảng 17 ở nhân lớn nhưng không tốn gì ở bốn nhân nhỏ.
