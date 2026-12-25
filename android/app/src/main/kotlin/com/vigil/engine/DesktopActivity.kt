@@ -305,6 +305,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
         val left = order.toMutableList(); val out = ArrayList<DockView.Item>()
         out.add(own(Tile.Kind.APPS, t("Ứng dụng", "Apps")) { if (sheet != null && sheetName == "start") closeSheet() else openStart() })
         out.add(own(Tile.Kind.FILES, t("Tệp", "Files")) { openFiles(Store.root(this)) })
+        if (host != null) out.add(own(Tile.Kind.SHOP, t("Kho game", "Game library")) { openHost("library") })
         out.add(own(Tile.Kind.GEAR, t("Cài đặt", "Settings")) { openSettings() })
         if (pins.isNotEmpty()) out.add(DockView.Item(View(this).apply { setBackgroundColor(0x40FFFFFF) }, {}, null, true))
         for (p in pins) { val w = left.firstOrNull { owner[it.pid]?.exe == p.exe }; if (w != null) left.remove(w); out.add(DockView.Item(view(p.name, if (w == null) 0 else if (w.active && !w.small) 2 else 1) { spots[p.exe.path] = it; icon(p, it) }, { if (w != null) flip(w) else run(p, null, spots[p.exe.path]) }, { v -> if (w != null) windowMenu(v, w) else programMenu(v, p) })) }
@@ -416,7 +417,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
         val fill = Runnable {
             val q = find.text.toString().trim(); val some = programs.filter { it.name.contains(q, true) }
             grid.adapter = Tiles(some, dp(64)); grid.visibility = if (some.isEmpty()) View.GONE else View.VISIBLE; none.visibility = if (some.isEmpty()) View.VISIBLE else View.GONE
-            none.text = if (q.isNotEmpty()) t("Không có chương trình nào tên “$q”", "No program named “$q”") else t("Chưa có chương trình nào. Mở Tệp, tới thư mục có tệp EXE và chạm vào nó.", "No programs yet. Open Files, go to a folder with an EXE and tap it.")
+            none.text = if (q.isNotEmpty()) t("Không có chương trình nào tên “$q”", "No program named “$q”") else if (host != null) t("Chưa có chương trình nào. Mở Kho game để thêm, hoặc mở Tệp và chạm vào một tệp EXE.", "No programs yet. Add one in Game library, or open Files and tap an EXE.") else t("Chưa có chương trình nào. Mở Tệp, tới thư mục có tệp EXE và chạm vào nó.", "No programs yet. Open Files, go to a folder with an EXE and tap it.")
         }
         v.tag = fill
         find.addTextChangedListener(object : TextWatcher { override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}; override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}; override fun afterTextChanged(s: Editable?) = fill.run() })
@@ -429,6 +430,31 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
         if (wins.isNotEmpty() && System.currentTimeMillis() - asked > 4000) { asked = System.currentTimeMillis(); toast(t("${wins.size} cửa sổ đang mở. Bấm Tắt máy lần nữa để đóng hết", "${wins.size} windows are open. Tap Shut down again to close them")); return }
         val v = View(this).apply { setBackgroundColor(Color.BLACK); alpha = 0f; isClickable = true }; box.addView(v, FrameLayout.LayoutParams(-1, -1)); v.elevation = dp(40).toFloat()
         v.animate().alpha(1f).setDuration(220).withEndAction { finishAndRemoveTask() }
+    }
+    // ---- màn hình của app chứa engine (kho game, cài đặt), mở thành cửa sổ nổi trên màn hình này ----
+    private val host by lazy { @Suppress("DEPRECATION") packageManager.queryIntentActivities(Intent("com.vigil.engine.HOST").setPackage(packageName), 0).firstOrNull()?.activityInfo?.let { android.content.ComponentName(it.packageName, it.name) } }
+    private var hosted = false
+    private fun openHost(screen: String) {
+        closeSheet(); val to = host ?: return
+        try { startActivity(Intent().setComponent(to).putExtra("screen", screen).addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION or Intent.FLAG_ACTIVITY_SINGLE_TOP)); hosted = true } catch (e: RuntimeException) { android.util.Log.w("Vigil", "host", e) }
+    }
+    /** Chương trình toàn màn hình vừa kết thúc: tự đóng ngay hoặc gặp lỗi thì nói rõ, đừng để người dùng đoán. */
+    private fun explain() {
+        if (Build.VERSION.SDK_INT < 30) return
+        val note = Store.lastRun(this); val exe = File(try { note.readText() } catch (_: IOException) { return }); val from = note.lastModified()
+        val end = getSystemService(ActivityManager::class.java).getHistoricalProcessExitReasons(packageName, 0, 8).firstOrNull { it.processName.endsWith(":engine") && it.timestamp > from } ?: return
+        note.delete()
+        val secs = (end.timestamp - from) / 1000; val name = Programs.tidy(exe.nameWithoutExtension)
+        val why = when (end.reason) {
+            android.app.ApplicationExitInfo.REASON_LOW_MEMORY -> t("Máy hết RAM nên Android đã đóng chương trình. Đóng bớt app khác rồi mở lại.", "The phone ran out of memory, so Android closed the program. Close other apps and try again.")
+            android.app.ApplicationExitInfo.REASON_CRASH_NATIVE, android.app.ApplicationExitInfo.REASON_CRASH, android.app.ApplicationExitInfo.REASON_ANR -> t("Chương trình gặp lỗi sau $secs giây.", "The program crashed after $secs seconds.")
+            android.app.ApplicationExitInfo.REASON_SIGNALED -> if (end.status == 9) return else t("Chương trình gặp lỗi sau $secs giây.", "The program crashed after $secs seconds.")
+            android.app.ApplicationExitInfo.REASON_EXIT_SELF -> { if (secs > 25 || end.status == 0) return; t("Chương trình tự đóng sau $secs giây.", "The program closed itself after $secs seconds.") }
+            else -> return
+        }
+        val guard = exe.parentFile?.listFiles()?.firstOrNull { it.name.endsWith(".sys", true) }?.name
+        val more = if (guard == null) "" else "\n\n" + t("Nó đi kèm driver Windows $guard, thường là phần chống gian lận. Driver này cần nhân Windows thật nên chưa chạy được ở đây.", "It ships a Windows driver, $guard, usually anti-cheat. That driver needs a real Windows kernel, so it can't run here.")
+        runOnUiThread { if (!dead) android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle(name).setMessage(why + more).setPositiveButton(t("Đã hiểu", "OK"), null).show() }
     }
     private fun openWindows(): Unit = openSheet("windows", box.width - dp(48), dp(270)) { v ->
         v.addView(text(t("Cửa sổ đang mở", "Open windows"), 15f, Look.TEXT, true).apply { setPadding(dp(20), dp(14), dp(20), dp(2)) })
@@ -469,6 +495,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
         pick(was); line(t("Cỡ chữ và cửa sổ", "Text and window size"), "", sizes)
         val m = ActivityManager.MemoryInfo().also { getSystemService(ActivityManager::class.java).getMemoryInfo(it) }
         line(t("Bộ nhớ", "Memory"), t("Còn trống %.1f GB trên %.1f GB", "%.1f GB free of %.1f GB").format(m.availMem / 1073741824f, m.totalMem / 1073741824f), android.widget.Space(this))
+        if (host != null) line(t("Game và engine", "Games and engine"), t("Kho game, engine cho từng game, đồ hoạ, bộ nhớ.", "Library, engine per game, graphics, memory."), text(t("Mở", "Open"), 13.5f, Look.TEXT, true).apply { gravity = Gravity.CENTER; setPadding(dp(18), dp(9), dp(18), dp(9)); background = Look.press(dp(12).toFloat(), Look.round(0x24FFFFFF, dp(12).toFloat())); setOnClickListener { openHost("settings") } })
         val d = android.os.StatFs(filesDir.path); line(t("Ổ C:", "Drive C:"), t("Còn trống %.0f GB", "%.0f GB free").format(d.availableBytes / 1073741824f), android.widget.Space(this))
         line(t("Máy này", "This PC"), "${Build.MODEL}, Android ${Build.VERSION.RELEASE}, Vigil Engine, $wide × $high", android.widget.Space(this))
         v.addView(ScrollView(this).apply { addView(list) }, LinearLayout.LayoutParams(-1, 0, 1f))
@@ -569,10 +596,11 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
         else @Suppress("DEPRECATION") { window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_LAYOUT_STABLE or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION }
     }
     override fun onNewIntent(i: Intent?) { super.onNewIntent(i); i?.getStringExtra(RUN)?.let { run(Program(Programs.tidy(File(it).nameWithoutExtension), File(it)), false) } }
-    override fun onStart() { super.onStart(); leaving = false; full?.let { m -> full = null; box.postDelayed({ m.close() }, 80) }; shown = true; registerReceiver(minute, IntentFilter(Intent.ACTION_TIME_TICK)); tick(); box.post(peek); if (ready) worker.execute { reload() } }
+    override fun onStart() { super.onStart(); leaving = false; full?.let { m -> full = null; box.postDelayed({ m.close() }, 80) }; shown = true; registerReceiver(minute, IntentFilter(Intent.ACTION_TIME_TICK)); tick(); box.post(peek) }
+    override fun onResume() { super.onResume(); hosted = false; if (ready) worker.execute { reload(); explain() } else worker.execute { explain() } }
     override fun onStop() {
         shown = false; unregisterReceiver(minute); super.onStop()
-        if (leaving) box.postDelayed({ if (leaving && Engine.deskAlive() == 0) { stopService(Intent(this, DeskKeep::class.java)); android.os.Process.killProcess(android.os.Process.myPid()) } }, 2000) // vào game một mình: trả hết RAM của màn hình nền, Android dựng lại khi quay về
+        if (leaving || hosted) box.postDelayed({ if ((leaving || hosted) && Engine.deskAlive() == 0) { stopService(Intent(this, DeskKeep::class.java)); android.os.Process.killProcess(android.os.Process.myPid()) } }, 2000) // vào game một mình: trả hết RAM của màn hình nền, Android dựng lại khi quay về
     }
     override fun onTrimMemory(level: Int) { super.onTrimMemory(level); if (level >= TRIM_MEMORY_UI_HIDDEN) pics.evictAll() }
     override fun onDestroy() {

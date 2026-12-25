@@ -182,7 +182,7 @@ class Glass(private val scene: Scene, private val v: View, var r: Float, private
 
 /** Biểu tượng bo góc nhiều màu cho các mục của Vigil, và khay sáng cho biểu tượng Windows không vuông. */
 object Tile {
-    enum class Kind { APPS, FILES, GEAR, WINDOWS }
+    enum class Kind { APPS, FILES, GEAR, WINDOWS, SHOP }
     fun shape(s: Float): Path { // bo góc liên tục: |x|^5 + |y|^5 = 1
         val q = Path(); val h = s / 2
         for (i in 0..96) { val a = Math.PI * 2 * i / 96; val c = cos(a); val n = sin(a); val x = h + h * Math.signum(c).toFloat() * Math.abs(c).pow(.42).toFloat(); val y = h + h * Math.signum(n).toFloat() * Math.abs(n).pow(.42).toFloat(); if (i == 0) q.moveTo(x, y) else q.lineTo(x, y) }
@@ -201,6 +201,9 @@ object Tile {
         Kind.FILES -> base(s, 0xFF7CC8FF.toInt(), 0xFF1F74E8.toInt()) { c, p, u ->
             p.color = 0xFFDDF0FF.toInt(); val q = Path(); q.moveTo(20 * u, 36 * u); q.quadTo(20 * u, 29 * u, 27 * u, 29 * u); q.lineTo(41 * u, 29 * u); q.lineTo(48 * u, 36 * u); q.lineTo(73 * u, 36 * u); q.quadTo(80 * u, 36 * u, 80 * u, 43 * u); q.lineTo(80 * u, 60 * u); q.lineTo(20 * u, 60 * u); q.close(); c.drawPath(q, p)
             p.shader = LinearGradient(0f, 43 * u, 0f, 73 * u, -1, 0xFFC4E2FF.toInt(), Shader.TileMode.CLAMP); p.setShadowLayer(3 * u, 0f, -u, 0x330A3C80); c.drawRoundRect(20 * u, 43 * u, 80 * u, 73 * u, 7 * u, 7 * u, p); p.clearShadowLayer(); p.shader = null }
+        Kind.SHOP -> base(s, 0xFF4FE0C6.toInt(), 0xFF0E8C7A.toInt()) { c, p, u -> // tay cầm
+            p.color = -1; p.setShadowLayer(4 * u, 0f, u, 0x44003830); c.drawRoundRect(17 * u, 33 * u, 83 * u, 69 * u, 18 * u, 18 * u, p); p.clearShadowLayer(); p.color = 0xFF0E8C7A.toInt()
+            c.drawRoundRect(28 * u, 48 * u, 46 * u, 54 * u, 2 * u, 2 * u, p); c.drawRoundRect(34 * u, 42 * u, 40 * u, 60 * u, 2 * u, 2 * u, p); c.drawCircle(70 * u, 45 * u, 4 * u, p); c.drawCircle(61 * u, 56 * u, 4 * u, p) }
         Kind.GEAR -> base(s, 0xFFB9C2CE.toInt(), 0xFF6B7685.toInt()) { c, p, u ->
             p.color = 0xFFF6F8FA.toInt(); c.save(); c.translate(50 * u, 50 * u); repeat(8) { c.drawRoundRect(-6 * u, -31 * u, 6 * u, -15 * u, 3 * u, 3 * u, p); c.rotate(45f) }; c.restore(); p.style = Paint.Style.STROKE; p.strokeWidth = 11 * u; c.drawCircle(50 * u, 50 * u, 17 * u, p); p.style = Paint.Style.FILL }
         Kind.WINDOWS -> base(s, 0xFF9B86FF.toInt(), 0xFF5A3FC0.toInt()) { c, p, u ->
