@@ -106,7 +106,7 @@ Elden Ring, cùng chỗ đứng trong map, 1280x720, chạy trong app Vigil PC t
 | 3 | Vigil Engine, mức cao, `gpu.astc` | 21,7 | 1,75 / 2,20 GHz |
 | 4 | Wine + Box64 (R11) | 19,4 | 1,77 / 2,20 GHz |
 
-Hơn khoảng 11%. Hai điều phải kèm theo con số này: engine mới có nén ảnh ASTC (giảm nhẹ chất lượng), và tắt `gpu.astc` thì Android đóng game vì thiếu RAM trước khi vào map. Mỗi lượt của bản cũ chỉ có một tới hai mốc FPS.
+**Đo lại buổi trưa thì hai bên ngang nhau, xem mục 9.** Ở lượt đo sáng này hơn khoảng 11%. Hai điều phải kèm theo con số này: engine mới có nén ảnh ASTC (giảm nhẹ chất lượng), và tắt `gpu.astc` thì Android đóng game vì thiếu RAM trước khi vào map. Mỗi lượt của bản cũ chỉ có một tới hai mốc FPS.
 
 Các công tắc mới:
 
@@ -154,3 +154,18 @@ Heap của tiến trình lúc ở trong map (`mallinfo`), khoảng 2.060 MB khi 
 Mức cao có thêm `cpu.goc` (dịch thẳng RDTSC, MXCSR, PUSHF/POPF, lệnh bit trên bộ nhớ, TlsGetValue): bớt khoảng 1% chu kỳ, FPS không đổi ngoài sai số.
 
 Giá của lệnh ARM giữ thứ tự nhớ, đo bằng vòng lặp riêng: `LDAPUR` gần như miễn phí ở mọi nhân; `LDR + DMB ISHLD` khoảng 8 chu kỳ ở nhân lớn, 14 ở nhân nhỏ; `DMB ISHST + STR` hơn ghi thường khoảng 5; `STLUR` khoảng 17 ở nhân lớn nhưng không tốn gì ở bốn nhân nhỏ.
+
+## 9. So lại với Wine + Box64, trưa 25/12, trong app
+
+Elden Ring, cùng chỗ đứng, 1280x720, engine mới có `mem.lenhdu`, mức cao và `gpu.astc`. Mỗi lượt đo 24 giây, tắt game giữa các lượt.
+
+| Lượt | Engine | FPS | Số nhân CPU dùng | RAM và swap cả máy | Nhân 7 / nhân 5 | Vỏ |
+|---|---|---|---|---|---|---|
+| 1 | Wine + Box64 (R11) | 21,8 | 4,70 | 14,35 GB | 2,05 / 2,40 GHz | 39,4 độ |
+| 2 | Vigil Engine | Android đóng vì thiếu RAM | | | | |
+| 3 | Vigil Engine | 21,5 | 4,33 | 17,29 GB | 1,93 / 2,20 GHz | 40,8 độ |
+| 4 | Wine + Box64 (R11) | 22,1 | 4,78 | 13,95 GB | 2,10 / 2,40 GHz | 40,0 độ |
+
+Ngang nhau về FPS. Con số hơn 11% buổi sáng không lặp lại. Engine mới tốn ít CPU hơn khoảng 7% mỗi khung nhưng nhiều hơn khoảng 3 GB, và còn bị đóng vì thiếu RAM. Lượt đo riêng trước đó trong app, máy mát hơn: 23,1 FPS khi đứng yên, 23,8 khi di chuyển.
+
+Lúc chưa mở game, máy đang dùng 7,9 GB.

@@ -6,7 +6,7 @@ import android.system.ErrnoException
 import android.system.Os
 import android.util.Log
 
-class App : Application() {
+open class App : Application() {
     override fun attachBaseContext(base: Context) {
         super.attachBaseContext(base)
         if (android.os.Build.VERSION.SDK_INT < 29 || !getProcessName().endsWith(":engine")) return

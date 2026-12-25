@@ -2,7 +2,7 @@
 
 Hướng dẫn cho người dùng: [docs/CHAY-TREN-DIEN-THOAI.md](../docs/CHAY-TREN-DIEN-THOAI.md). Tệp này nói phần bên trong.
 
-Trạng thái: **chưa dựng bằng NDK, chưa có APK, chưa chạy trên điện thoại nào.** Máy viết mã này không có NDK và SDK. Đã làm được tới đây:
+Trạng thái: đã dựng bằng NDK và chạy trên một điện thoại (vivo X300 Pro, Android 17), cả app riêng lẫn trong Vigil PC. Gắn vào app khác: [docs/TICH-HOP.md](../docs/TICH-HOP.md). Những gì đã kiểm trên máy tính trước đó:
 
 - Engine cùng phần C ở đây dịch và liên kết được bằng đúng `CMakeLists.txt` này với gcc ARM64 và đầu tệp Android giả, rồi chạy qua qemu với mặt vẽ giả: đếm khung, gợi ý hiệu năng, thay mặt vẽ, game do chương trình khác mở.
 - Dưới một bộ lọc lời gọi nhân kiểu Android (bản x64): không có phần xử lý SIGSYS thì chết ngay, có thì `sys.exe` và `proc.exe` đạt hết.
@@ -20,6 +20,7 @@ Trạng thái: **chưa dựng bằng NDK, chưa có APK, chưa chạy trên đi�
 | `hieu_nang.c` | Sổ nhịp khung, và gợi ý hiệu năng ADPF |
 | `bionic.c` | Tắt thẻ con trỏ của `malloc`; lời gọi nhân bị Android chặn thành lỗi ENOSYS; thay `memfd_create` khi máy chặn nó |
 | `khronos/` | Đầu tệp chuẩn SPIR-V và Vulkan 1.3.275 của Khronos (giấy phép ghi trong từng tệp). NDK không có `spirv.h` |
+| `lib/` | Thư viện Android để gắn vào app khác, dùng chung mã với `app/` |
 | `app/` | App Kotlin, chỉ dùng thư viện có sẵn của Android |
 | `gom_exe.sh` | Gom EXE thử vào `app/src/main/assets/tu-kiem`. Chạy lại mỗi khi EXE thử đổi |
 | `soat_jni.py`, `soat_bionic.py` | Soát tên hàm JNI, soát hàm thư viện C. Chạy trước khi đẩy mã |

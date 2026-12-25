@@ -9,3 +9,12 @@ android/app/build/
 android/app/.cxx/
 android/build/
 android/local.properties
+*.orig
+android/lib/build/
+android/lib/.cxx/
+engine/d2d.raw
+engine/g.bmp
+engine/g.gif
+engine/g.jpg
+engine/g.png
+engine/g.tif

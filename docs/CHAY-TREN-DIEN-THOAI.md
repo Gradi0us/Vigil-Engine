@@ -2,9 +2,7 @@
 
 Dành cho máy tính Windows đã có Android Studio. App tên **Vigil Engine** (`com.vigil.engine`), cài riêng, không đụng tới app Vigil PC.
 
-> **Chưa kiểm trên máy thật.** Mã được viết trên một máy không có NDK và không có điện thoại, nên tới giờ chưa có APK nào được dựng và chưa dòng nào chạy trên Android.
-> Đã kiểm được: engine và phần C của app dịch, liên kết được cho ARM64 Linux và chạy qua trình giả lập với mặt vẽ giả; mã Kotlin dịch được với lớp Android giả; tên hàm giữa Kotlin và C khớp nhau; mọi hàm thư viện C mà engine gọi đều có trên Android 10 theo bảng tra tay.
-> Lần dựng đầu có thể vấp lỗi nhỏ. Gửi lại nguyên văn lỗi là đủ để sửa.
+> Đã dựng và chạy trên một điện thoại: vivo X300 Pro, Android 17. Máy khác chưa thử. Muốn gắn engine vào app của mình thì xem [TICH-HOP.md](TICH-HOP.md).
 
 Cần: điện thoại ARM64 chạy Android 10 trở lên, cáp USB, chừng 10 GB trống trên máy tính nếu chưa có NDK.
 

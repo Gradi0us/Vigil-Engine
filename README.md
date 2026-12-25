@@ -1,38 +1,101 @@
-# Vigil Engine 5.0
+<p align="center"><img src="docs/anh/banner.svg" alt="Vigil Engine" width="100%"></p>
 
-Engine viết từ số không để chạy EXE Windows x64 trên máy ARM64, không dùng Wine hay Box64. Địa chỉ bộ nhớ của chương trình Windows là địa chỉ thật của máy, Windows API là hàm C chạy thẳng trên ARM64, chỉ mã x86-64 của chương trình là phải dịch.
+Vigil Engine là bộ tổ hợp hoàn chỉnh để điện thoại ARM64 chơi game PC x86-64: bộ nhớ, dịch CPU, Windows API, Direct3D, âm thanh và tay cầm nằm chung trong một engine, thay cho cả chuỗi Wine, Box64, DXVK và VKD3D ghép lại. Có sẵn trong app Vigil PC và gắn được vào app Android khác.
 
-![Demo 3D của một EXE Windows, chạy trên bản ARM64](docs/anh/khoi-arm64.png)
+**[Tích hợp vào app của bạn](docs/TICH-HOP.md)** · [Chạy trên điện thoại](docs/CHAY-TREN-DIEN-THOAI.md) · [Số đo](docs/THONG-KE-TOI-UU.md) · [Việc còn thiếu](docs/CON-THIEU.md) · [English](#english)
 
-**Tình trạng:** chạy đúng các EXE thử 32 và 64 bit viết bằng C, C++ (mingw và kiểu MSVC), Go và Lua trên ARM64 mô phỏng (qemu): cửa sổ, chữ, hộp thoại, tiếng, phim, mạng có TLS, tiến trình con, Vulkan, OpenGL, Direct3D 8 tới 12, DirectStorage. Direct3D là lớp tự viết trên Vulkan, không cần DXVK hay VKD3D-Proton. Có tên 13.372 trên 19.288 hàm Windows (Wine 12.829), khoảng 2.300 trong đó chỉ trả một câu cố định. **Chưa chạy trên điện thoại, chưa chạy game thật, chưa gắn vào app Vigil PC.**
+## Đang ở đâu
 
-**Muốn làm tiếp:** bắt đầu từ [docs/KE-HOACH-CLAUDE-CODE.md](docs/KE-HOACH-CLAUDE-CODE.md), việc còn dở ở [docs/CON-THIEU.md](docs/CON-THIEU.md), chạy trên điện thoại theo [docs/CHAY-TREN-DIEN-THOAI.md](docs/CHAY-TREN-DIEN-THOAI.md).
+Bản nghiên cứu. Chạy được, chưa ổn định cho mọi game.
 
-## Dùng thử
+- Vào map và chơi được Elden Ring trong app Vigil PC, trên vivo X300 Pro (Dimensity 9500, 12 GB RAM, Android 17).
+- **RAM là điểm yếu lớn nhất.** Trong bốn lần mở game đó gần nhất, một lần Android đóng game vì thiếu RAM. Cả bốn lần đều đã bật `gpu.astc`, công tắc nén lại ảnh nên giảm nhẹ chất lượng; tắt nó thì chưa vào map được.
+- **Mới thử trên đúng một điện thoại.** Engine dò khả năng của máy lúc chạy, không viết riêng cho máy hay game nào, nhưng Snapdragon, Exynos và máy ít RAM hơn chưa được kiểm.
+- Không vượt, không giả và không tắt hệ thống chống gian lận. Game cần chúng có thể không chạy.
+
+## So với Wine + Box64
+
+Đối chiếu là chuỗi Wine 11, Box64 và VKD3D trong Vigil PC R11. Cùng điện thoại, cùng chỗ đứng trong Elden Ring, 1280x720, đo xen kẽ ngày 25/12/2026.
+
+| | Wine + Box64 | Vigil Engine | Chênh |
+|---|---|---|---|
+| FPS | 21,8 và 22,1 | 21,5 | ngang nhau |
+| CPU dùng cho mỗi khung | 216 ms | 201 ms | **-7%** |
+| RAM và swap cả máy đang dùng | 14,2 GB | 17,3 GB | +22%, kém hơn |
+| Số lệnh ARM cho cùng một đoạn mã x86 (sáu bài tính) | | | **-8% tới -24%** |
+
+- Vigil Engine đo hai lượt nhưng chỉ một lượt có số, lượt kia bị đóng vì thiếu RAM. Nó chạy với hiệu năng cao và `gpu.astc`, nên hai bên không cùng chất lượng ảnh.
+- Lúc đo, nhân lớn nhất của lượt Vigil Engine chạy 1,93 GHz, hai lượt kia 2,05 và 2,10 GHz do máy nóng.
+- Số lệnh đếm trên máy tính, không phải trên điện thoại. Ít lệnh hơn không có nghĩa là nhanh hơn đúng chừng đó.
+- Phần đồ hoạ chưa đo riêng so với DXVK và VKD3D nên chưa có số.
+
+Bước tăng gần nhất: trả lại bộ nhớ của lệnh vẽ đã xong đưa cảnh này từ trung bình 16,1 lên 22,3 FPS (+38%, đo khi chạy ngầm). Cách đo và mọi số khác ở [docs/THONG-KE-TOI-UU.md](docs/THONG-KE-TOI-UU.md).
+
+## Ba lớp
+
+| Lớp | Việc |
+|---|---|
+| Bộ nhớ | Địa chỉ của chương trình Windows là địa chỉ thật của máy. Đẩy phần nguội ra swap, trả lại phần bỏ đi trước khi máy cạn RAM |
+| CPU | Dịch x86-64 sang ARM64, giữ đúng thứ tự nhớ của x86, lưu mã đã dịch ra đĩa để lần sau vào nhanh |
+| Đồ hoạ | Direct3D 8 tới 12, OpenGL và Vulkan. Dịch DXBC, DXIL sang SPIR-V |
+
+Mỗi cách tăng tốc là một công tắc có tên trong [`engine/toi_uu.h`](engine/toi_uu.h): bật tắt được, đo được trước và sau.
+
+## Gắn vào app Android
+
+```groovy
+// settings.gradle
+include ':vigilengine'
+project(':vigilengine').projectDir = file('../Vigil-Engine/android/lib')
+
+// app/build.gradle
+dependencies { implementation project(':vigilengine') }
+```
+
+```kotlin
+startActivity(Launch.intent(context, File("/đường/dẫn/game.exe"), emptyList()))
+```
+
+Còn vài dòng cấu hình bắt buộc, quyền đọc tệp và cách giữ save: xem [hướng dẫn tích hợp](docs/TICH-HOP.md).
+
+## Chạy thử trên máy tính
 
 Cần Ubuntu 24.04 với `gcc gcc-aarch64-linux-gnu qemu-user mingw-w64`.
 
-```
+```sh
 cd engine
 make all arm64 guest vkguest w32
 ./build/vigil-run build/guest/hello.exe a "b c"
-qemu-aarch64 -L /usr/aarch64-linux-gnu build/vigil-run-arm64 --stats build/guest/cpu.exe
+./build/vigil-run --check game.exe   # liệt kê hàm Windows mà EXE cần nhưng engine chưa có
 make test
 ```
 
-`vigil-run --check game.exe` liệt kê những hàm Windows mà EXE cần nhưng engine chưa có, không chạy EXE.
+![Demo 3D của một EXE Windows, chạy trên bản ARM64](docs/anh/khoi-arm64.png)
 
-## Có gì trong kho
+## Trong kho
 
 | Thư mục | Nội dung |
 |---|---|
-| `engine/` | Engine. Bản đồ các tệp ở đầu `engine/vg.h`, luật viết ở `engine/CONTRACT.md` |
-| `engine/guest/` | Các EXE thử, viết bằng C, C++ và Go |
-| `engine/tests/` | So từng lệnh với CPU thật, so bản dịch với bộ thông dịch, chạy mọi EXE thử |
-| `android/` | Phần nối vào Android: màn hình, cảm ứng, tay cầm, tiếng. Chưa dựng thử bằng NDK |
-| `core/` | Sổ khung, nhạc trưởng và nhịp trình: phần đồng bộ CPU với GPU |
-| `tools/`, `sim/` | Công cụ đo, đếm độ phủ hàm Windows, mô hình khung hình |
-| `docs/KE-HOACH-5.x.md` | Kế hoạch tổng, tám mốc |
-| `docs/ke-hoach/` | Sáu chương chi tiết và mục lục mọi việc |
-| `docs/do-phu/` | Từng hàm Windows còn thiếu, theo DLL |
-| `docs/PLAN-v5.0-duet-Engine-Dong-Bo.md` | Nghiên cứu về đồng bộ bộ nhớ, CPU, GPU |
+| `engine/` | Engine bằng C11. Bản đồ các tệp ở đầu `vg.h`, luật viết ở `CONTRACT.md` |
+| `engine/guest/`, `engine/tests/` | Chương trình Windows để thử, và bộ kiểm tra |
+| `android/lib/` | Thư viện Android để gắn vào app |
+| `android/app/` | App Vigil Engine riêng: tự kiểm, đo, mở EXE |
+| `docs/` | Hướng dẫn, số đo, kế hoạch |
+
+## Góp ý
+
+Báo lỗi trong [Issues](https://github.com/Gradi0us/Vigil-Engine/issues), kèm tên máy, chip, phiên bản Android và nhật ký chạy. Đừng gửi tệp game, tệp save hay thông tin tài khoản.
+
+Muốn sửa mã thì đọc `engine/CONTRACT.md` trước. Không nhận mã chép từ Wine, ReactOS, DXVK, VKD3D, Box64, FEX hay Mesa.
+
+## Giấy phép
+
+Kho **chưa có giấy phép mã nguồn mở**. Bạn xem được mã trên GitHub, còn muốn dùng lại, sửa hay phát hành trong sản phẩm của mình thì hãy hỏi chủ kho trước. Đầu tệp Vulkan và SPIR-V trong `android/khronos/` thuộc Khronos Group, theo giấy phép ghi trong từng tệp. Gradle Wrapper theo Apache 2.0.
+
+Dự án độc lập, không liên quan tới Microsoft, Valve hay hãng làm game nào.
+
+## English
+
+Vigil Engine runs Windows x64 and 32-bit programs on ARM64 Android and Linux without Wine or Box64. The Windows API is native ARM64 C, Direct3D 8 to 12 is implemented on Vulkan, and only the program's own x86 code is translated.
+
+It is a research build, tested on a single phone so far. In Elden Ring at 1280x720 on a Dimensity 9500 it runs at about the same frame rate as Wine + Box64 (21.5 against 22 FPS) with 7% less CPU time per frame, but it uses about 3 GB more memory, and Android closed one of the last four sessions for low memory. Those runs used slightly reduced texture quality. To embed it in an Android app, follow the [integration guide](docs/TICH-HOP.md) (in Vietnamese, code samples included). There is no open-source licence yet, so please ask before reusing the code.
