@@ -228,4 +228,5 @@ Không tìm được ca thực tế của công ty khác có số liệu đủ t
 | Version | Document | Focus | Status |
 |---|---|---|---|
 | | PLAN-v5.0-duet-Engine-Dong-Bo.md | Thiết kế gốc | Còn dùng, mục 2 và 10 cần đọc cùng tài liệu này |
-| v1 | SOLUTION-v1 (tệp này) | Rà theo số đo thật | Current |
+| v1 | SOLUTION-v1 (tệp này) | Rà theo số đo thật | Còn dùng cho số FPS và RAM |
+| v2 | SOLUTION-v2-vigil-engine-diem-nang-cap.md | Đo thêm, sửa hai điểm của v1: luồng chính có chờ khoảng 18% khung, và 30 FPS cần bớt khoảng một phần ba số xung | Current |
