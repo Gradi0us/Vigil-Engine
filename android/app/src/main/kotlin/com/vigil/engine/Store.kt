@@ -17,6 +17,7 @@ object Store {
     fun results(c: Context) = File(c.getExternalFilesDir(null) ?: c.filesDir, "ketqua").apply { mkdirs() }
     fun tmp(c: Context) = File(c.cacheDir, "tmp").apply { mkdirs() }
     fun envFile(c: Context) = File(c.filesDir, "run.env")
+    fun deskEnv(c: Context) = File(c.filesDir, "desk.env")
     fun log(c: Context) = File(results(c), "nhat-ky.txt")
     fun runner(c: Context) = File(c.applicationInfo.nativeLibraryDir, "libvigilrun.so")
     fun stamp(): String = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())

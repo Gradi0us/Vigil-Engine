@@ -1824,6 +1824,11 @@ static u32 make_window(const Make *k_, u32 *error) {
             Rect f = frame_of(style, ex, menu != 0);
             x = cx > screen_w ? -f.l : (screen_w - cx) / 2;
             y = cy > screen_h ? -f.t : (screen_h - cy) / 2;
+            if (ban_on && cx < screen_w && cy < screen_h) { // nhiều chương trình chung màn hình: xếp lệch nhau để còn thấy cửa sổ dưới
+                u32 l[BAN_WINS]; BanWin b; int n = 0; const int all = ban_list(l, BAN_WINS);
+                for (int i = 0; i < all; i++) n += ban_get(l[i], &b) && b.flags & BAN_SHOWN && (b.style & WS_CAPTION) == WS_CAPTION && !b.owner;
+                const int d = (n % 8 - (n ? 4 : 0)) * CAPTION_H; x = MIN(MAX(x + d, 0), screen_w - cx); y = MIN(MAX(y + d, 0), screen_h - cy);
+            }
         }
     }
     const u32 h = w->h; const u64 cls_menu = !child && !menu ? k->menu : 0, cls_inst = k->inst; const bool cls_uni = k->uni;

@@ -26,7 +26,7 @@ typedef struct {
 typedef struct { _Atomic u32 state; _Atomic bool left; i32 from, to; u32 h, msg; bool uni, wait; u64 wp, lp, r; i32 len; } Call; // left: người gửi không chờ nữa
 typedef struct {
     u32 magic; bool auto_answer; _Atomic i32 lock;                     // pid đang giữ, 0 là trống
-    _Atomic i32 host; _Atomic u32 change, poke;      // change: đếm lần đổi. poke: chủ chờ ở đây
+    _Atomic i32 host; _Atomic u32 change, poke, table; // change: đếm lần đổi. poke: chủ chờ ở đây. table: danh sách cửa sổ đổi, thanh dưới của app chờ ở đây
     i32 base_w, base_h, w, h, mode_pid;
     u32 active; Pt cursor;
     i32 order_n; u16 order[BAN_WINS];
@@ -68,6 +68,7 @@ static void lock(void) {
 static void unlock(void) { atomic_store(&sh->lock, 0); fwake(&sh->lock); pthread_mutex_unlock(&home); }
 static void ring(int p) { atomic_fetch_add(&sh->proc[p].bell, 1); fwake(&sh->proc[p].bell); }
 static void poke(void) { atomic_fetch_add(&sh->poke, 1); fwake(&sh->poke); }
+static void table(void) { atomic_fetch_add(&sh->table, 1); fwake(&sh->table); }
 void ban_changed(void) { atomic_fetch_add(&sh->change, 1); poke(); }
 
 static u8 *pic(int s, int i) {
@@ -86,7 +87,7 @@ static void drop_at(int k) { // giữ khoá
     const int s = sh->order[k];
     sh->order_n--; memmove(sh->order + k, sh->order + k + 1, (size_t)(sh->order_n - k) * sizeof(sh->order[0]));
     if (sh->active == sh->win[s].w.h) sh->active = 0;
-    sh->win[s].w.h = 0; sh->win[s].drawn = false; sh->win[s].size[0].w = sh->win[s].size[1].w = 0;
+    table(); sh->win[s].w.h = 0; sh->win[s].drawn = false; sh->win[s].size[0].w = sh->win[s].size[1].w = 0;
     fallocate(sh_fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)(HEAD + (size_t)CALLS * BAN_DATA + (size_t)s * PICS * PIC), (off_t)(PICS * PIC)); // trả RAM của ảnh
 }
 
@@ -103,7 +104,11 @@ void ban_put(const BanWin *w) {
             memmove(sh->order + k + 1, sh->order + k, (size_t)(sh->order_n - k) * sizeof(sh->order[0])); sh->order[k] = (u16)s; sh->order_n++;
         }
     }
-    if (s < BAN_WINS) sh->win[s].w = *w;
+    if (s < BAN_WINS) {
+        const BanWin *o = &sh->win[s].w;
+        if (o->h != w->h || o->style != w->style || o->ex != w->ex || o->owner != w->owner || (o->flags ^ w->flags) & BAN_SHOWN || memcmp(o->title, w->title, sizeof w->title)) table();
+        sh->win[s].w = *w;
+    }
     unlock();
 }
 void ban_drop(u32 h) { lock(); for (int i = 0; i < sh->order_n; i++) if (sh->win[sh->order[i]].w.h == h) { drop_at(i); break; } unlock(); ban_changed(); }
@@ -128,6 +133,7 @@ void ban_order(const u32 *mine, int n, u32 raised) {
         while (r < b && sh->win[rest[r]].w.flags & BAN_TOP) sh->order[o++] = rest[r++];
         for (int i = 0; i < a; i++) if (!(sh->win[up[i]].w.flags & BAN_TOP)) sh->order[o++] = up[i];
         while (r < b) sh->order[o++] = rest[r++];
+        table();
         break;
     }
     unlock();
@@ -141,7 +147,7 @@ static bool hit(const BanWin *w, int x, int y) {
 }
 u32 ban_at(int x, int y) { lock(); u32 h = 0; for (int i = 0; i < sh->order_n && !h; i++) if (hit(&sh->win[sh->order[i]].w, x, y)) h = sh->win[sh->order[i]].w.h; unlock(); return h; }
 u32 ban_active(void) { lock(); const u32 h = sh->active; unlock(); return h; }
-u32 ban_set_active(u32 h, u32 from) { lock(); const u32 was = sh->active; if (!from || from == was) sh->active = h; unlock(); return was; }
+u32 ban_set_active(u32 h, u32 from) { lock(); const u32 was = sh->active; if (!from || from == was) sh->active = h; if (sh->active != was) table(); unlock(); return was; }
 Pt ban_cursor(void) { lock(); const Pt p = sh->cursor; unlock(); return p; }
 void ban_set_cursor(Pt p) { lock(); sh->cursor = p; unlock(); }
 u32 ban_count(void) { return atomic_load(&sh->change); }
@@ -190,8 +196,12 @@ static int layers(Layer *l, int max, int w, int h) { // chép danh sách rồi n
     return n;
 }
 static void layers_free(const Layer *l, int n) { while (n--) atomic_fetch_sub(&sh->win[l[n].s].reading[l[n].i], 1); }
+static pthread_mutex_t wall_mu = PTHREAD_MUTEX_INITIALIZER; static u32 *wall; static int wall_w, wall_h; // hình nền, chỉ tiến trình chủ có
 static void paint(u32 *px, int w, int h, const Layer *l, int n) {
-    for (size_t i = 0, k = (size_t)w * (size_t)h; i < k; i++) px[i] = BACK;
+    pthread_mutex_lock(&wall_mu);
+    if (wall && wall_w == w && wall_h == h) memcpy(px, wall, (size_t)w * (size_t)h * 4);
+    else for (size_t i = 0, k = (size_t)w * (size_t)h; i < k; i++) px[i] = BACK;
+    pthread_mutex_unlock(&wall_mu);
     while (n--) {
         const Layer *t = &l[n]; const u32 *p = (const u32 *)(const void *)pic(t->s, t->i); if (!p) continue;
         const Rect all = { 0, 0, t->pw, t->ph }; const bool shaped = t->w.flags & BAN_SHAPED, plain = t->w.alpha == 255 && !(t->w.flags & (BAN_KEYED | BAN_PIXEL));
@@ -278,6 +288,7 @@ static void *listen_main(void *arg) {
         lock(); const int w = sh->w, h = sh->h; unlock(); if (w != screen_w || h != screen_h) ban_on_mode(w, h);
         gui_wake_all(); // có thao tác mới, hoặc có trả lời
         fwait(&p->bell, v, 5000);
+        if (atomic_load(&p->bell) == v && gone(atomic_load(&sh->host))) _exit(137); // chủ bị giết ngang: không còn màn hình nào để hiện
     }
     return NULL;
 }
@@ -403,6 +414,77 @@ static void init_once(void) {
     if (!run(listen_main, 256 << 10) || (host && !run(host_main, 512 << 10))) { ban_on = false; atomic_store(&sh->proc[s].pid, 0); if (host) screen_backend = base; }
 }
 void ban_init(void) { screen_init(); static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, init_once); }
+// ---- cho thanh dưới và bảng chuyển cửa sổ của app: chỉ gọi trong tiến trình chủ ----
+u32 ban_wait(u32 seen, int ms) { if (!ban_on) return seen; if (atomic_load(&sh->table) == seen) fwait(&sh->table, seen, ms); return atomic_load(&sh->table); }
+static int utf8(char *o, const u16 *s) {
+    char *p = o;
+    for (int i = 0; i < 255 && s[i]; i++) {
+        u32 c = s[i];
+        if (c >= 0xd800 && c < 0xdc00 && (s[i + 1] & 0xfc00) == 0xdc00) c = 0x10000 + ((c & 0x3ff) << 10 | (s[++i] & 0x3ff)); else if ((c & 0xf800) == 0xd800) c = 0xfffd;
+        if (c < 0x20) c = ' ';
+        if (c < 0x80) *p++ = (char)c; else if (c < 0x800) *p++ = (char)(0xc0 | c >> 6), *p++ = (char)(0x80 | (c & 63));
+        else if (c < 0x10000) *p++ = (char)(0xe0 | c >> 12), *p++ = (char)(0x80 | (c >> 6 & 63)), *p++ = (char)(0x80 | (c & 63));
+        else *p++ = (char)(0xf0 | c >> 18), *p++ = (char)(0x80 | (c >> 12 & 63)), *p++ = (char)(0x80 | (c >> 6 & 63)), *p++ = (char)(0x80 | (c & 63));
+    }
+    *p = 0; return (int)(p - o);
+}
+int ban_rows(char *out, int cap) { // mỗi dòng: số hiệu, tiến trình, trạng thái (1 đang chọn, 2 thu nhỏ, 4 phóng to, 8 đổi cỡ được), l, t, r, b, tiêu đề. Trên cùng đứng đầu
+    int n = 0;
+    if (!ban_on || cap <= 0) return 0;
+    out[0] = 0; lock();
+    u32 act = sh->active; // hộp thoại đang chọn thì cửa sổ mẹ sáng
+    for (int i = 0; i < 16 && act; i++) { const int s = find(act); if (s < 0 || !sh->win[s].w.owner || find(sh->win[s].w.owner) < 0) break; act = sh->win[s].w.owner; }
+    for (int i = 0; i < sh->order_n && n < cap - 1200; i++) {
+        const BanWin *w = &sh->win[sh->order[i]].w; const bool app = w->ex & 0x40000;
+        if (!(w->style & 0x10000000) || w->flags & BAN_MSG || (!app && (w->ex & 0x8000080 || (w->owner && find(w->owner) >= 0)))) continue; // như thanh tác vụ của Windows
+        n += snprintf(out + n, 200, "%u\t%u\t%d\t%d\t%d\t%d\t%d\t", w->h, w->pid, (w->h == act) | (w->style & 0x20000000 ? 2 : 0) | (w->style & 0x1000000 ? 4 : 0) | (w->style & 0x40000 ? 8 : 0), w->wr.l, w->wr.t, w->wr.r, w->wr.b);
+        n += utf8(out + n, w->title); out[n++] = '\n'; out[n] = 0;
+    }
+    unlock();
+    return n;
+}
+void ban_do_rect(u32 h, int what, int l, int t, int rr, int b) {
+    const Rect r = { l, t, rr, b };
+    BanWin w;
+    if (!ban_on || !ban_get(h, &w)) return;
+    if (what == BAN_DO_FRONT) ban_call(h, BAN_ACTIVATE, 0, 0, true, false, NULL, 0);
+    else if (what == BAN_DO_SMALL) ban_call(h, BAN_SHOW, 6, 0, true, false, NULL, 0);
+    else if (what == BAN_DO_FULL) ban_call(h, BAN_SHOW, w.style & 0x1000000 ? 9 : 3, 0, true, false, NULL, 0);
+    else if (what == BAN_DO_CLOSE) ban_post(&(BanPost){ h, 0, 0x112, 0xf060, 0 }); // WM_SYSCOMMAND, SC_CLOSE
+    else if (what == BAN_DO_KILL) kill((pid_t)w.pid, SIGKILL);
+    else if (what == BAN_DO_PLACE) {
+        if (w.style & 0x21000000) ban_call(h, BAN_SHOW, 9, 0, true, false, NULL, 0);
+        const i32 v[5] = { r.l, r.t, r.r - r.l, r.b - r.t, w.style & 0x40000 ? 4 : 5 }; // SWP_NOZORDER; cửa sổ cỡ cố định thì chỉ dời chỗ
+        ban_call(h, BAN_POS, 0, 0, true, false, v, sizeof v); ban_call(h, BAN_ACTIVATE, 0, 0, true, false, NULL, 0);
+    }
+}
+bool ban_thumb(u32 h, u32 *px, int w, int k) { // ảnh nhỏ của một cửa sổ, vừa khít w × k, mỗi điểm là trung bình của 4 mẫu
+    if (!ban_on || w <= 0 || k <= 0) return false;
+    lock();
+    const int s = find(h); int i = 0, sw = 0, sh_ = 0;
+    if (s >= 0 && sh->win[s].drawn) { i = (int)sh->win[s].front; sw = sh->win[s].size[i].w; sh_ = sh->win[s].size[i].h; atomic_fetch_add(&sh->win[s].reading[i], 1); }
+    unlock();
+    if (sw <= 0) return false;
+    const u32 *p = (const u32 *)(const void *)pic(s, i);
+    for (int y = 0; y < k && p; y++) for (int x = 0; x < w; x++) {
+        const int x0 = (4 * x + 1) * sw / (4 * w), x1 = (4 * x + 3) * sw / (4 * w), y0 = (4 * y + 1) * sh_ / (4 * k), y1 = (4 * y + 3) * sh_ / (4 * k);
+        const u32 a = p[(size_t)y0 * (size_t)sw + (size_t)x0], b = p[(size_t)y0 * (size_t)sw + (size_t)x1], c = p[(size_t)y1 * (size_t)sw + (size_t)x0], d = p[(size_t)y1 * (size_t)sw + (size_t)x1];
+        const u32 rb = ((a & 0xff00ff) + (b & 0xff00ff) + (c & 0xff00ff) + (d & 0xff00ff)) >> 2 & 0xff00ff, g = ((a >> 8 & 0xff) + (b >> 8 & 0xff) + (c >> 8 & 0xff) + (d >> 8 & 0xff)) >> 2;
+        px[y * w + x] = 0xff000000 | rb | g << 8;
+    }
+    atomic_fetch_sub(&sh->win[s].reading[i], 1);
+    return p != NULL;
+}
+bool ban_wall(const u32 *px, int w, int h) {
+    u32 *n = px && w > 0 && h > 0 && w <= BAN_MAX_W && h <= BAN_MAX_H ? malloc((size_t)w * (size_t)h * 4) : NULL;
+    if (px && !n) return false;
+    if (n) memcpy(n, px, (size_t)w * (size_t)h * 4);
+    pthread_mutex_lock(&wall_mu); u32 *old = wall; wall = n; wall_w = w; wall_h = h; pthread_mutex_unlock(&wall_mu);
+    free(old); if (ban_on) ban_changed();
+    return true;
+}
+int ban_alive(void) { int n = 0; if (ban_on) for (int i = 0; i < BAN_PROCS; i++) { const i32 p = atomic_load(&sh->proc[i].pid); n += p && p != me && !gone(p); } return n; }
+
 static _Atomic i32 kids[64];
 void ban_kid(int pid) { for (int i = 0; i < 64; i++) { i32 k = atomic_load(&kids[i]); if ((!k || gone(k)) && atomic_compare_exchange_strong(&kids[i], &k, pid)) return; } }
 bool ban_linger(bool cut) {

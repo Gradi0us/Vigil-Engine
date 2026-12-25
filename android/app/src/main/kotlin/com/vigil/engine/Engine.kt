@@ -37,6 +37,16 @@ object Engine {
     @JvmStatic external fun optSet(name: String, on: Boolean): Boolean
     @JvmStatic external fun optReport(): ByteArray?
     @JvmStatic external fun sound(): IntArray?
+    // Màn hình nền (DesktopActivity)
+    @JvmStatic external fun deskOpen(root: String, tmp: String, log: String?): Int
+    @JvmStatic external fun deskRun(exe: String, args: Array<String>?, flags: String): Int
+    @JvmStatic external fun deskRows(): ByteArray?
+    @JvmStatic external fun deskWait(seen: Int, ms: Int): Int
+    @JvmStatic external fun deskDo(window: Int, what: Int, l: Int, t: Int, r: Int, b: Int)
+    @JvmStatic external fun deskThumb(window: Int, out: IntArray, w: Int, h: Int): Boolean
+    @JvmStatic external fun deskWall(px: IntArray?, w: Int, h: Int): Boolean
+    @JvmStatic external fun deskAlive(): Int
+    @JvmStatic external fun deskEnd()
 
     // Engine gọi ba hàm này từ luồng của nó
     @JvmStatic fun onLog(utf8: ByteArray) {} // đã có trong tệp nhật ký và logcat

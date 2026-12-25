@@ -46,6 +46,15 @@ void ban_kid(int pid);                              // chủ vừa mở tiến t
 bool ban_linger(bool cut);                          // chủ sắp thoát: còn tiến trình khác trên mặt bàn không. cut: đóng hết
 void ban_init(void);                                // gọi một lần trước cửa sổ đầu tiên
 
+// Mặt bàn không có EXE nào ở tiến trình chủ (android/man_nen.c)
+u32 ban_wait(u32 seen, int ms);                     // chờ danh sách cửa sổ đổi, trả về số đếm mới
+int ban_rows(char *out, int cap);
+bool ban_thumb(u32 h, u32 *px, int w, int k);
+bool ban_wall(const u32 *px, int w, int h);         // hình nền, cỡ bằng màn hình ảo
+int ban_alive(void);                                // số tiến trình khác đang trên mặt bàn
+enum { BAN_DO_FRONT, BAN_DO_SMALL, BAN_DO_FULL, BAN_DO_CLOSE, BAN_DO_KILL, BAN_DO_PLACE };
+void ban_do_rect(u32 h, int what, int l, int t, int r, int b);
+
 #ifdef GUI_INTERNAL
 #define API(n) u64 n(__attribute__((unused)) Cpu *c)
 #define MIN(a, b) ((a) < (b) ? (a) : (b))

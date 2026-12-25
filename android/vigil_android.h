@@ -19,6 +19,9 @@ typedef struct {
 } VigilStart;
 
 VIGIL_API int vigil_start(const VigilStart *s);         // 0: đã chạy trên luồng mới. -1: đang chạy rồi, -2: thiếu tham số, -3: không tạo được luồng
+// Màn hình nền: mở một mặt bàn trống trong tiến trình này, rồi mỗi chương trình chạy ở một tiến trình riêng và hiện chung trên đó. Cần biến VIGIL_CHILD là đường dẫn libvigilrun.so
+VIGIL_API int vigil_desk_open(const char *root, const char *tmp, const char *log);
+VIGIL_API int vigil_desk_run(const char *exe, const char *const *args, const char *flags); // trả về số tiến trình, âm là hỏng
 VIGIL_API void vigil_stop(void);                        // xin chương trình đóng cửa sổ; sau 3 giây mà chưa đóng thì cắt
 VIGIL_API void vigil_background(bool on);               // app ra nền hay trở lại
 // Thay mặt vẽ. NULL: thả mặt cũ, và chỉ về khi không còn khung nào đang chép dở.

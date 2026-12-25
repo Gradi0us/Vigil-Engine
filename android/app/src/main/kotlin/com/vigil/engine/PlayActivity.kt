@@ -2,7 +2,6 @@ package com.vigil.engine
 
 import android.app.Activity
 import android.app.AlertDialog
-import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.hardware.input.InputManager
@@ -13,7 +12,6 @@ import android.os.Looper
 import android.os.PowerManager
 import android.os.VibrationEffect
 import android.os.Vibrator
-import android.text.InputType
 import android.util.SparseIntArray
 import android.view.Gravity
 import android.view.InputDevice
@@ -21,14 +19,10 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.SurfaceHolder
-import android.view.SurfaceView
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
-import android.view.inputmethod.BaseInputConnection
-import android.view.inputmethod.EditorInfo
-import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
 import android.widget.TextView
@@ -50,7 +44,7 @@ class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputM
         const val HINT = "hint"
         const val FLAGS = "flags"
     }
-    private lateinit var screen: Screen
+    private lateinit var screen: ScreenView
     private lateinit var keys: PadView
     private lateinit var corner: TextView
     private var started = false
@@ -66,7 +60,7 @@ class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputM
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         Regex("(\\d+)x(\\d+)").matchEntire(intent.getStringExtra(SCREEN) ?: "")?.let { wide = max(160, it.groupValues[1].toInt()); high = max(120, it.groupValues[2].toInt()) }
         drag = intent.getBooleanExtra(DRAG, false); hint = intent.getBooleanExtra(HINT, true)
-        screen = Screen(this); screen.holder.addCallback(this)
+        screen = ScreenView(this, wide, high, drag); screen.holder.addCallback(this)
         keys = PadView(this, screen); keys.mode = PadView.Mode.entries.getOrElse(intent.getIntExtra(PAD, 0)) { PadView.Mode.NONE }
         corner = TextView(this).apply { setTextColor(Color.WHITE); setShadowLayer(4f, 0f, 0f, Color.BLACK); textSize = 12f; visibility = if (intent.getBooleanExtra(FPS, true)) View.VISIBLE else View.GONE }
         val box = FrameLayout(this)
@@ -156,7 +150,7 @@ class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputM
             when (i) {
                 0 -> { screen.requestFocus(); getSystemService(InputMethodManager::class.java).showSoftInput(screen, 0) }
                 1 -> keys.mode = PadView.Mode.entries[(keys.mode.ordinal + 1) % PadView.Mode.entries.size]
-                2 -> { drag = !drag; screen.cancel(); if (drag) screen.requestPointerCapture() else screen.releasePointerCapture() }
+                2 -> { drag = !drag; screen.drag = drag; screen.cancel(); if (drag) screen.requestPointerCapture() else screen.releasePointerCapture() }
                 3 -> corner.visibility = if (corner.visibility == View.VISIBLE) View.GONE else View.VISIBLE
                 4 -> hint = !hint
                 5 -> liveOpts()
@@ -228,83 +222,5 @@ class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputM
         p.hat = (if (hy < -.5f) 1 else 0) or (if (hy > .5f) 2 else 0) or (if (hx < -.5f) 4 else 0) or (if (hx > .5f) 8 else 0)
         send(s)
         return true
-    }
-
-    /** Mặt vẽ giữ đúng tỉ lệ của màn hình ảo, nhận chạm, chuột và bàn phím mềm. */
-    private inner class Screen(c: Context) : SurfaceView(c), PadView.Mouse {
-        private var mouse = 0
-        init { isFocusable = true; isFocusableInTouchMode = true }
-        override fun onMeasure(w: Int, h: Int) {
-            var mw = MeasureSpec.getSize(w); var mh = MeasureSpec.getSize(h)
-            if (mw.toLong() * high > mh.toLong() * wide) mw = (mh.toLong() * wide / high).toInt() else mh = (mw.toLong() * high / wide).toInt()
-            setMeasuredDimension(mw, mh)
-        }
-
-        // ---- ngón tay: toạ độ của khung chứa, tự trừ lề ----
-        private var first = -1; private var second = -1; private var px = 0f; private var py = 0f; private var moved = 0f; private var since = 0L; private var twice = false
-        private fun nx(x: Float) = (x - left) / max(1, width); private fun ny(y: Float) = (y - top) / max(1, height)
-        override fun down(id: Int, x: Float, y: Float) {
-            if (first < 0) { first = id; px = x; py = y; moved = 0f; since = System.currentTimeMillis(); twice = false; if (!drag) Engine.touch(Engine.DOWN, 0, nx(x), ny(y)) }
-            else if (second < 0) { second = id; twice = true; if (!drag) Engine.touch(Engine.DOWN, 1, nx(x), ny(y)) }
-        }
-        override fun move(id: Int, x: Float, y: Float) {
-            if (!drag) { if (id == first || id == second) Engine.touch(Engine.MOVE, if (id == first) 0 else 1, nx(x), ny(y)); return }
-            if (id != first) return
-            val dx = ((x - px) * wide / max(1, width)).roundToInt(); val dy = ((y - py) * high / max(1, height)).roundToInt()
-            moved += abs(x - px) + abs(y - py)
-            if (dx != 0) px = x
-            if (dy != 0) py = y                  // phần lẻ để dành cho lần sau
-            Engine.motion(dx, dy)
-        }
-        override fun up(id: Int, x: Float, y: Float) {
-            if (id != first && id != second) return
-            if (!drag) Engine.touch(Engine.UP, if (id == first) 0 else 1, nx(x), ny(y))
-            else if (id == first && moved < 24 && System.currentTimeMillis() - since < 250) { val b = if (twice) 1 else 0; Engine.button(b, true); postDelayed({ Engine.button(b, false) }, 40) } // chạm nhanh là bấm; hai ngón là chuột phải
-            if (id == first) first = -1 else second = -1
-        }
-        override fun cancel() { if (first >= 0 || second >= 0) { first = -1; second = -1; Engine.touch(Engine.CANCEL, 0, 0f, 0f) } }
-
-        // ---- chuột thật ----
-        private fun buttonsOf(e: MotionEvent) {
-            val now = e.buttonState; val diff = now xor mouse
-            intArrayOf(MotionEvent.BUTTON_PRIMARY, MotionEvent.BUTTON_SECONDARY, MotionEvent.BUTTON_TERTIARY, MotionEvent.BUTTON_BACK, MotionEvent.BUTTON_FORWARD).forEachIndexed { i, b -> if (diff and b != 0) Engine.button(i, now and b != 0) }
-            mouse = now
-        }
-        private fun mouseAt(e: MotionEvent) { Engine.pointer(e.x / max(1, width), e.y / max(1, height)); buttonsOf(e) }
-        override fun onTouchEvent(e: MotionEvent): Boolean {
-            if (e.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE) { mouseAt(e); if (drag && !hasPointerCapture()) requestPointerCapture(); return true }
-            val i = e.actionIndex
-            when (e.actionMasked) {
-                MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> down(e.getPointerId(i), e.getX(i) + left, e.getY(i) + top)
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> up(e.getPointerId(i), e.getX(i) + left, e.getY(i) + top)
-                MotionEvent.ACTION_CANCEL -> cancel()
-                MotionEvent.ACTION_MOVE -> for (k in 0 until e.pointerCount) move(e.getPointerId(k), e.getX(k) + left, e.getY(k) + top)
-            }
-            return true
-        }
-        override fun onGenericMotionEvent(e: MotionEvent): Boolean {
-            if (!e.isFromSource(InputDevice.SOURCE_CLASS_POINTER)) return super.onGenericMotionEvent(e)
-            if (e.actionMasked == MotionEvent.ACTION_SCROLL) Engine.wheel((e.getAxisValue(MotionEvent.AXIS_VSCROLL) * 120).roundToInt()) else mouseAt(e)
-            return true
-        }
-        override fun onCapturedPointerEvent(e: MotionEvent): Boolean { // chuột bị bắt: x, y là độ dời
-            if (e.actionMasked == MotionEvent.ACTION_SCROLL) { Engine.wheel((e.getAxisValue(MotionEvent.AXIS_VSCROLL) * 120).roundToInt()); return true }
-            var dx = e.x; var dy = e.y
-            for (i in 0 until e.historySize) { dx += e.getHistoricalX(i); dy += e.getHistoricalY(i) }
-            Engine.motion(dx.roundToInt(), dy.roundToInt()); buttonsOf(e)
-            return true
-        }
-
-        // ---- bàn phím mềm: chữ đã ghép xong mới gửi, nên gõ tiếng Việt có dấu được ----
-        override fun onCheckIsTextEditor() = true
-        override fun onCreateInputConnection(out: EditorInfo): InputConnection {
-            out.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-            out.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN or EditorInfo.IME_FLAG_NO_EXTRACT_UI
-            return object : BaseInputConnection(this, false) {
-                override fun commitText(s: CharSequence, at: Int): Boolean { s.toString().codePoints().forEach { Engine.text(it) }; return true }
-                override fun setComposingText(s: CharSequence, at: Int) = true
-                override fun deleteSurroundingText(before: Int, after: Int): Boolean { repeat(before) { Engine.key(KeyEvent.KEYCODE_DEL, true); Engine.key(KeyEvent.KEYCODE_DEL, false) }; return true }
-            }
-        }
     }
 }

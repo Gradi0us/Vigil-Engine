@@ -11,14 +11,31 @@ object Launch {
     @JvmStatic fun small(c: Context) = Store.optChoice(c, "gpu.astc") == true
     @JvmStatic fun setSmall(c: Context, on: Boolean) = Store.setOpt(c, "gpu.astc", if (on) true else null)
 
-    @JvmStatic fun intent(c: Context, exe: File, args: List<String>): Intent {
-        val p = Store.prefs(c)
-        val env = Store.env(c)
+    private fun write(c: Context, env: Map<String, String>, to: File) {
         val tmp = File.createTempFile("run", ".tmp", c.filesDir)
         try {
             tmp.writeText(env.entries.joinToString("\n") { "${it.key}=${it.value.replace("\n", "")}" })
-            android.system.Os.rename(tmp.path, Store.envFile(c).path)
+            android.system.Os.rename(tmp.path, to.path)
         } finally { tmp.delete() }
+    }
+    /** Màn hình nền Windows. exe: mở luôn chương trình này, null nếu chỉ mở máy. */
+    @JvmStatic fun desktop(c: Context, exe: File?): Intent {
+        val env = Store.env(c); env["VIGIL_SCREEN"] = DesktopActivity.size(c)
+        write(c, env, Store.deskEnv(c))
+        return Intent(c, DesktopActivity::class.java).apply { if (exe != null) putExtra(DesktopActivity.RUN, exe.path) }
+    }
+    /** App chứa engine đưa thư viện game của nó ra màn hình nền. Mỗi mục: tên, đường dẫn EXE, đường dẫn ảnh bìa hoặc rỗng. */
+    @JvmStatic fun shelf(c: Context, names: Array<String>, exes: Array<String>, covers: Array<String>) {
+        fun clean(s: String) = s.replace('\t', ' ').replace('\n', ' ')
+        val f = Programs.shelf(c); val tmp = File(f.path + ".tmp")
+        tmp.writeText(names.indices.joinToString("\n") { "${clean(names[it])}\t${exes[it]}\t${covers[it]}" })
+        if (!tmp.renameTo(f)) tmp.delete()
+    }
+
+    @JvmStatic fun intent(c: Context, exe: File, args: List<String>): Intent {
+        val p = Store.prefs(c)
+        val env = Store.env(c)
+        write(c, env, Store.envFile(c))
         return Intent(c, PlayActivity::class.java)
             .putExtra(PlayActivity.EXE, exe.path)
             .putExtra(PlayActivity.ARGS, args.toTypedArray())

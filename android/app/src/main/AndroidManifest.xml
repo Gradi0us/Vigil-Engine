@@ -31,6 +31,12 @@
         <activity android:name=".PlayActivity" android:process=":engine" android:exported="false" android:launchMode="singleTask" android:taskAffinity="com.vigil.engine.choi"
             android:screenOrientation="sensorLandscape" android:theme="@style/Vigil.Play" android:resizeableActivity="true"
             android:configChanges="keyboard|keyboardHidden|orientation|screenSize|screenLayout|smallestScreenSize|density|navigation|uiMode|touchscreen|fontScale|locale|layoutDirection" />
+        <activity android:name=".DesktopActivity" android:process=":desk" android:exported="false" android:launchMode="singleTask" android:taskAffinity="com.vigil.engine.may"
+            android:screenOrientation="sensorLandscape" android:theme="@style/Vigil.Play" android:resizeableActivity="true" android:windowSoftInputMode="adjustNothing"
+            android:configChanges="keyboard|keyboardHidden|orientation|screenSize|screenLayout|smallestScreenSize|density|navigation|uiMode|touchscreen|fontScale|locale|layoutDirection" />
+        <service android:name=".DeskKeep" android:process=":desk" android:exported="false" android:foregroundServiceType="specialUse">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="Giữ các chương trình Windows đang mở chạy tiếp khi chuyển sang app khác" />
+        </service>
         <service android:name=".KeepService" android:process=":engine" android:exported="false" android:foregroundServiceType="specialUse">
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="Giữ chương trình Windows của người dùng chạy tiếp khi chuyển sang app khác" />
         </service>

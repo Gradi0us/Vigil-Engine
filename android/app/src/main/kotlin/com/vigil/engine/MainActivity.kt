@@ -81,7 +81,7 @@ class MainActivity : Activity() {
     // ---- danh sách chương trình ----
     private fun programs() {
         val p = Store.prefs(this)
-        page.addView(row(button("Thêm thư mục game") { addFolder() }, button("Chép game vào app") { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), COPY) }))
+        page.addView(row(button("Máy Windows") { startActivity(Launch.desktop(this, null)) }, button("Thêm thư mục game") { addFolder() }, button("Chép game vào app") { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), COPY) }))
         val size = Spinner(this).apply {
             val all = SIZES.split(' ')
             adapter = ArrayAdapter(context, android.R.layout.simple_spinner_dropdown_item, all); setSelection(all.indexOf(Store.screen(context)).coerceAtLeast(0))

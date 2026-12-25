@@ -8,8 +8,10 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <jni.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -112,6 +114,56 @@ int vigil_start(const VigilStart *s) {
     if (desk) ban_init();                // chủ là tiến trình của app, kể cả khi EXE đầu tiên không có cửa sổ mà chỉ mở EXE khác
     return thread_run(run_main, exe, 16 << 20) ? 0 : -3;
 }
+// ---- màn hình nền: tiến trình này chỉ giữ mặt bàn chung, mỗi chương trình là một tiến trình con ----
+static char *desk_root;
+int vigil_desk_open(const char *root, const char *tmp, const char *log) {
+    static atomic_flag once = ATOMIC_FLAG_INIT;
+    if (!root || !tmp) return -2;
+    if (atomic_flag_test_and_set(&once)) return -1;
+    setenv("HOME", tmp, 1); setenv("TMPDIR", tmp, 1); mkdir(tmp, 0700);
+    const char *o = getenv("VIGIL_OPT"); char all[2048];
+    snprintf(all, sizeof all, "%s%sban.chung=1", o ? o : "", o && *o ? ";" : ""); setenv("VIGIL_OPT", all, 1); // cho các tiến trình con
+    char on[] = "ban.chung=1"; opt_init(); opt_live(on); // thư viện đã đọc VIGIL_OPT lúc nạp
+    desk_root = strdup(root);
+    log_open(log, tmp, NULL, NULL);
+    spots_free(); bionic_begin();
+    screen_backend = &screen_android;
+    ban_init();
+    return ban_on ? 0 : -3;
+}
+static void *reap_main(void *arg) { // nhận mã thoát, không thì con chết mà vẫn nằm lại trong bảng tiến trình
+    const pid_t p = (pid_t)(intptr_t)arg; int st = 0;
+    while (waitpid(p, &st, 0) < 0 && errno == EINTR) {}
+    if (WIFSIGNALED(st) || WEXITSTATUS(st)) fprintf(stderr, "vigil: tiến trình %d xong, mã %d, tín hiệu %d\n", p, WIFEXITED(st) ? WEXITSTATUS(st) : -1, WIFSIGNALED(st) ? WTERMSIG(st) : 0);
+    ban_input();
+    return NULL;
+}
+int vigil_desk_run(const char *exe, const char *const *args, const char *flags) {
+    const char *run = getenv("VIGIL_CHILD"), *cut = exe ? strrchr(exe, '/') : NULL;
+    if (!ban_on || !run || !cut) return -2;
+    char *v[ARGS + 8], *f = strdup(flags ? flags : ""), *save = NULL, dir[1100]; int n = 0;
+    if (!f) return -3;
+    v[n++] = (char *)run; v[n++] = "--root"; v[n++] = desk_root;
+    for (char *w = strtok_r(f, " ", &save); w && n < ARGS; w = strtok_r(NULL, " ", &save)) if (!strncmp(w, "--", 2)) v[n++] = w;
+    v[n++] = (char *)exe;
+    for (const char *const *a = args; a && *a && n < ARGS + 7; a++) v[n++] = (char *)*a;
+    v[n] = NULL;
+    snprintf(dir, sizeof dir, "%.*s", (int)(cut - exe), exe);
+    const pid_t p = fork();
+    if (!p) { // chỉ dùng lời gọi nhân tới lúc exec: luồng khác có thể đang giữ khoá của malloc
+        sigset_t none; sigemptyset(&none); sigprocmask(SIG_SETMASK, &none, NULL);
+        for (int s = 1; s < 32; s++) if (s != SIGPIPE) signal(s, SIG_DFL);
+        if (chdir(dir)) {}
+        execv(run, v);
+        static const char bad[] = "vigil: không mở được libvigilrun.so\n"; if (write(2, bad, sizeof bad - 1) < 0) {}
+        _exit(127);
+    }
+    free(f);
+    if (p < 0) return -3;
+    if (!thread_run(reap_main, (void *)(intptr_t)p, 64 << 10)) signal(SIGCHLD, SIG_IGN);
+    return p;
+}
+
 static void *stop_main(void *arg) { (void)arg; nap(3000); fprintf(stderr, "vigil: chương trình không chịu đóng sau 3 giây, cắt\n"); fflush(NULL); relay_stop(); _exit(130); }
 void vigil_stop(void) {
     static atomic_flag once = ATOMIC_FLAG_INIT;
@@ -240,6 +292,38 @@ static jintArray j_sound(JNIEnv *e, jclass c) { // hụt, mở lại, độ tr�
     jintArray a = (*e)->NewIntArray(e, 4); if (a) (*e)->SetIntArrayRegion(e, a, 0, 4, v);
     return a;
 }
+static jint j_desk_open(JNIEnv *e, jclass c, jstring root, jstring tmp, jstring log) {
+    (void)c; char *t[3] = { copy_text(e, root), copy_text(e, tmp), copy_text(e, log) };
+    const int r = vigil_desk_open(t[0], t[1], t[2]);
+    for (int i = 0; i < 3; i++) free(t[i]);
+    return r;
+}
+static jint j_desk_run(JNIEnv *e, jclass c, jstring exe, jobjectArray args, jstring flags) {
+    (void)c; char *v[ARGS + 1] = { 0 }; int n = args ? (*e)->GetArrayLength(e, args) : 0;
+    if (n > ARGS) n = ARGS;
+    for (int i = 0; i < n; i++) { jstring a = (jstring)(*e)->GetObjectArrayElement(e, args, i); v[i] = copy_text(e, a); if (!v[i]) v[i] = strdup(""); (*e)->DeleteLocalRef(e, a); }
+    char *x = copy_text(e, exe), *f = copy_text(e, flags);
+    const int r = vigil_desk_run(x, (const char *const *)v, f);
+    free(x); free(f); for (int i = 0; i < n; i++) free(v[i]);
+    return r;
+}
+static jbyteArray j_desk_rows(JNIEnv *e, jclass c) { (void)c; enum { CAP = 128 << 10 }; char *b = malloc(CAP); if (!b) return NULL; const int n = ban_rows(b, CAP); jbyteArray a = bytes_of(e, b, (size_t)n); free(b); return a; }
+static jint j_desk_wait(JNIEnv *e, jclass c, jint seen, jint ms) { (void)e; (void)c; return (jint)ban_wait((u32)seen, ms); }
+static void j_desk_do(JNIEnv *e, jclass c, jint h, jint what, jint l, jint t, jint r, jint b) { (void)e; (void)c; ban_do_rect((u32)h, what, l, t, r, b); }
+static jboolean j_desk_thumb(JNIEnv *e, jclass c, jint h, jintArray out, jint w, jint k) {
+    (void)c; if (w <= 0 || k <= 0 || w > 2048 || k > 2048 || (*e)->GetArrayLength(e, out) < w * k) return JNI_FALSE;
+    u32 *p = malloc((size_t)w * (size_t)k * 4); const bool ok = p && ban_thumb((u32)h, p, w, k);
+    if (ok) (*e)->SetIntArrayRegion(e, out, 0, w * k, (const jint *)p);
+    free(p); return ok;
+}
+static jboolean j_desk_wall(JNIEnv *e, jclass c, jintArray px, jint w, jint k) {
+    (void)c; if (!px) return ban_wall(NULL, 0, 0);
+    if (w <= 0 || k <= 0 || w > 4096 || k > 4096 || (*e)->GetArrayLength(e, px) < w * k) return JNI_FALSE;
+    jint *p = (*e)->GetPrimitiveArrayCritical(e, px, NULL); if (!p) return JNI_FALSE;
+    const bool ok = ban_wall((const u32 *)p, w, k); (*e)->ReleasePrimitiveArrayCritical(e, px, p, JNI_ABORT); return ok;
+}
+static jint j_desk_alive(JNIEnv *e, jclass c) { (void)e; (void)c; return ban_alive(); }
+static void j_desk_end(JNIEnv *e, jclass c) { (void)e; (void)c; ban_linger(true); fflush(NULL); relay_stop(); _exit(0); }
 VIGIL_API jint JNI_OnLoad(JavaVM *v, void *x) {
     (void)x;
     static const JNINativeMethod fn[] = {
@@ -248,7 +332,10 @@ VIGIL_API jint JNI_OnLoad(JavaVM *v, void *x) {
         { "touch", "(IIFF)V", (void *)j_touch }, { "pointer", "(FF)V", (void *)j_pointer }, { "motion", "(II)V", (void *)j_motion }, { "button", "(IZ)V", (void *)j_button }, { "wheel", "(I)V", (void *)j_wheel },
         { "key", "(IZ)Z", (void *)j_key }, { "text", "(I)V", (void *)j_text }, { "pad", "(IZIIIIIII)V", (void *)j_pad },
         { "vk", "(IZ)V", (void *)j_vk }, { "frames", "()J", (void *)j_frames }, { "gaps", "([F)I", (void *)j_gaps }, { "hint", "(ZJ)I", (void *)j_hint },
-        { "opts", "()[B", (void *)j_opts }, { "optSet", "(Ljava/lang/String;Z)Z", (void *)j_opt_set }, { "optReport", "()[B", (void *)j_opt_report }, { "sound", "()[I", (void *)j_sound } };
+        { "opts", "()[B", (void *)j_opts }, { "optSet", "(Ljava/lang/String;Z)Z", (void *)j_opt_set }, { "optReport", "()[B", (void *)j_opt_report }, { "sound", "()[I", (void *)j_sound },
+        { "deskOpen", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I", (void *)j_desk_open }, { "deskRun", "(Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;)I", (void *)j_desk_run },
+        { "deskRows", "()[B", (void *)j_desk_rows }, { "deskWait", "(II)I", (void *)j_desk_wait }, { "deskDo", "(IIIIII)V", (void *)j_desk_do }, { "deskThumb", "(I[III)Z", (void *)j_desk_thumb },
+        { "deskWall", "([III)Z", (void *)j_desk_wall }, { "deskAlive", "()I", (void *)j_desk_alive }, { "deskEnd", "()V", (void *)j_desk_end } };
     spots_hold();
     vm = v;
     JNIEnv *e;
