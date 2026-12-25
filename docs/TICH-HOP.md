@@ -2,7 +2,7 @@
 
 Dành cho người đã có một app Android và muốn mở EXE Windows trong app đó. Vigil PC gắn engine theo đúng cách này.
 
-Kho chưa có giấy phép mã nguồn mở: hỏi chủ kho trước khi phát hành app có engine.
+Engine theo giấy phép Apache 2.0: phát hành app thì kèm tệp `LICENSE` và `NOTICE` của kho này.
 
 ## Cần gì
 

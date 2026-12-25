@@ -1,0 +1,5 @@
+Vigil Engine
+Copyright 2026 Gradi0us
+
+android/khronos/ chứa đầu tệp Vulkan và SPIR-V của The Khronos Group Inc., theo giấy phép ghi trong từng tệp.
+android/gradlew, android/gradlew.bat, android/gradle/wrapper/ thuộc Gradle, theo Apache License 2.0.

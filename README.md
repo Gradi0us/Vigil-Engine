@@ -90,7 +90,7 @@ Muốn sửa mã thì đọc `engine/CONTRACT.md` trước. Không nhận mã ch
 
 ## Giấy phép
 
-Kho **chưa có giấy phép mã nguồn mở**. Bạn xem được mã trên GitHub, còn muốn dùng lại, sửa hay phát hành trong sản phẩm của mình thì hãy hỏi chủ kho trước. Đầu tệp Vulkan và SPIR-V trong `android/khronos/` thuộc Khronos Group, theo giấy phép ghi trong từng tệp. Gradle Wrapper theo Apache 2.0.
+[Apache License 2.0](LICENSE). Bạn được dùng, sửa và phát hành lại, kể cả trong sản phẩm bán ra, miễn là giữ thông báo bản quyền, tệp [NOTICE](NOTICE) và ghi rõ tệp nào đã sửa. Đầu tệp Vulkan và SPIR-V trong `android/khronos/` thuộc Khronos Group, theo giấy phép ghi trong từng tệp. Gradle Wrapper theo Apache 2.0.
 
 Dự án độc lập, không liên quan tới Microsoft, Valve hay hãng làm game nào.
 
@@ -98,4 +98,4 @@ Dự án độc lập, không liên quan tới Microsoft, Valve hay hãng làm g
 
 Vigil Engine runs Windows x64 and 32-bit programs on ARM64 Android and Linux without Wine or Box64. The Windows API is native ARM64 C, Direct3D 8 to 12 is implemented on Vulkan, and only the program's own x86 code is translated.
 
-It is a research build, tested on a single phone so far. In Elden Ring at 1280x720 on a Dimensity 9500 it runs at about the same frame rate as Wine + Box64 (21.5 against 22 FPS) with 7% less CPU time per frame, but it uses about 3 GB more memory, and Android closed one of the last four sessions for low memory. Those runs used slightly reduced texture quality. To embed it in an Android app, follow the [integration guide](docs/TICH-HOP.md) (in Vietnamese, code samples included). There is no open-source licence yet, so please ask before reusing the code.
+It is a research build, tested on a single phone so far. In Elden Ring at 1280x720 on a Dimensity 9500 it runs at about the same frame rate as Wine + Box64 (21.5 against 22 FPS) with 7% less CPU time per frame, but it uses about 3 GB more memory, and Android closed one of the last four sessions for low memory. Those runs used slightly reduced texture quality. To embed it in an Android app, follow the [integration guide](docs/TICH-HOP.md) (in Vietnamese, code samples included). Licensed under Apache 2.0.
