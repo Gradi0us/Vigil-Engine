@@ -27,7 +27,7 @@
     X(MEM_BUDGET,  "mem.ngansach", 0, 0, "GPU chung RAM: báo cho game bộ nhớ đồ hoạ theo RAM thật của máy, để game tự chọn mức vừa") \
     X(MEM_GUEST,   "mem.maygame",  0, 1, "báo cho game số RAM còn lại sau phần của điện thoại và của GPU, để game tự giữ cache vừa sức; không từ chối lần xin nào") \
     X(MEM_SHADER,  "mem.shaderxong", 0, 1, "pipeline dựng xong thì trả shader module của driver, lúc cần lại nạp từ đĩa") \
-    X(MEM_DISK,    "mem.odia",     0, 1, "phần nguội mà máy đã đẩy vào zram thì chuyển hẳn xuống ổ đĩa, trả RAM thật cho máy; nội dung y nguyên") \
+    X(MEM_DISK,    "mem.odia",     1, 1, "phần nguội mà máy đã đẩy vào zram thì chuyển hẳn xuống ổ đĩa, trả RAM thật cho máy; nội dung y nguyên") \
     X(MEM_FRAME,   "mem.khe",      1, 1, "dọn RAM trong khe trống của khung, không dọn giữa lúc game đang dựng hình") \
     X(MEM_CMD,     "mem.lenh",     1, 0, "danh sách lệnh Direct3D 12 đã ghi lại thì trả command buffer cũ ngay khi GPU xong, không đợi bộ cấp Reset") \
     X(MEM_LEAN,    "mem.lenhdu",   1, 1, "command buffer nghỉ chỉ giữ vừa đủ số đang cần, phần thừa trả RAM lại cho driver") \

@@ -79,6 +79,7 @@ static u64 disk_next(u64 at) { // ô đáng xem kế tiếp từ at, 0 là hết
 }
 static void *disk_main(void *unused UNUSED) {
     sigset_t all; sigfillset(&all); sigdelset(&all, SIGSEGV); sigdelset(&all, SIGBUS); pthread_sigmask(SIG_BLOCK, &all, NULL);
+    extern void role_background(void) __attribute__((weak)); if (role_background) role_background();
     prctl(PR_SET_NAME, "vg-odia"); if (nice(5) == -1) { }
     char p[600]; int map = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC); u8 *copy = MAP_FAILED; RamInfo m;
     if (map < 0) return NULL;
