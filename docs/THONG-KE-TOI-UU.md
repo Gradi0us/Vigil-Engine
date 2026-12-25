@@ -94,3 +94,33 @@ Triệu lệnh ARM, trong ngoặc là số lượt đọc và ghi có giữ th�
 | mô phỏng thiên thể | 8,93 (1,53) | 8,99 (1,63) | 9,01 (1,63) |
 
 Đúng thứ tự như bản rào mọi chỗ. Lợi nhiều ở mã gọi hàm dày, gần như không đổi ở mã tính toán. Thêm công tắc `cpu.x87`: EXE 32 bit dùng số thực kiểu cũ nhanh hơn ít nhất 3 lần ở bài tính nặng, kết quả khớp từng bit, vẫn để tắt cho tới khi thử với game thật.
+
+## 7. Đo trên điện thoại, sáng 25/12
+
+Elden Ring, cùng chỗ đứng trong map, 1280x720, chạy trong app Vigil PC trên màn hình thật, máy nóng (vỏ 41 tới 43 độ).
+
+| Lượt | Engine | FPS | Xung nhân 7 / nhân 5 |
+|---|---|---|---|
+| 1 | Wine + Box64 (R11) | 19,9 | 1,93 / 2,20 GHz |
+| 2 | Vigil Engine, mức cao, `gpu.astc` | 21,8 | 1,83 / 2,20 GHz |
+| 3 | Vigil Engine, mức cao, `gpu.astc` | 21,7 | 1,75 / 2,20 GHz |
+| 4 | Wine + Box64 (R11) | 19,4 | 1,77 / 2,20 GHz |
+
+Hơn khoảng 11%. Hai điều phải kèm theo con số này: engine mới có nén ảnh ASTC (giảm nhẹ chất lượng), và tắt `gpu.astc` thì Android đóng game vì thiếu RAM trước khi vào map. Mỗi lượt của bản cũ chỉ có một tới hai mốc FPS.
+
+Các công tắc mới:
+
+| Công tắc | Kết quả | Ghi chú |
+|---|---|---|
+| `gpu.hoi` | GPU 41,9 xuống 36,5 ms mỗi khung (-13%), số pass 297 xuống 167 | có trong mức cao |
+| `gpu.nho` | 7 luồng dựng hình bớt khoảng 2,5% chu kỳ | có trong mức cao |
+| `cpu.cuahinh` | bớt khoảng 0,5%: phần chờ chuyển sang chỗ đọc descriptor | có trong mức cao |
+| `cpu.tach` | không gộp vào mức cao: một lần văng chưa rõ nguyên nhân | mặc định tắt |
+
+Đã đo và bỏ, để khỏi làm lại:
+
+- Ghi theo dãy bằng `STLUR`: dãy từ 4 lệnh ghi trở lên chỉ chiếm 0,4% luồng chính.
+- Nhả khoá bằng ghi thường: lợi khoảng 1%, nhưng mỗi lần có luồng ngủ chờ khoá phải gọi `membarrier`, nên dễ mất hết. Bỏ theo phép tính, chưa dựng thử.
+- Trang lớn: luồng chính chờ TLB 5,2% (dữ liệu) và 1,2% (mã). Máy đã tự cấp trang 64 KB cho bộ nhớ riêng.
+
+Trần xung là của hệ thống, theo nhiệt độ vỏ. Một luồng quay một mình, không có game: vỏ từ 36 độ trở lên chỉ được 2,3 GHz, từ 35,5 xuống tới 32,2 độ được 2,75 GHz, trong khi nhân lớn nhất ghi 4,21 GHz.
