@@ -135,11 +135,10 @@ static Node *nodes; static u32 nnodes, capnodes, freenode, *page_head;
 static bool lse, crc, aes, pmull, sha2;
 // Giữ thứ tự đọc ghi kiểu x86 (TSO) khi có hơn một luồng. Biến môi trường VG_TSO_MODE ép kiểu:
 //   dmb   đọc rồi DMB ISHLD, DMB ISHST rồi ghi. Đúng trên mọi chip.
-//   rcpc  đọc bằng LDAPR, LDAPUR; ghi vẫn DMB ISHST rồi STR. Mặc định khi chip có LRCPC.
-//   stlr  như rcpc, nhưng ghi bằng STLR, STLUR.
-// Vì sao chọn không cần đo: DMB ISHLD bắt mọi lượt đọc sau phải chờ mọi lượt đọc trước xong, tức là bỏ phí khả năng đọc song song của chip, còn LDAPR chỉ
-// ràng buộc chính nó. DMB ISHST chỉ xếp hàng bộ đệm ghi nên gần như không chặn gì, trong khi STLR trên nhiều nhân phải chờ bộ đệm ghi cạn. Số đo của
-// dự án trên điện thoại (bộ dịch cũ) cũng cho đọc bằng LDAPR cộng ghi bằng DMB ISHST là nhanh nhất.
+//   rcpc  đọc bằng LDAPR, LDAPUR; ghi vẫn DMB ISHST rồi STR. Dùng khi cpu.nha=0.
+//   stlr  ghi bằng STLR, STLUR; đọc bằng LDAPR không kèm độ lệch. Mặc định khi chip có LRCPC (cpu.nha).
+// Số đo vì sao (chu kỳ mỗi lượt, X925 và X4 / A725): DMB ISHST rồi STR 6 / 5, STLR 1 / 1. LDAPUR đứng sau STLR phải đợi 16 trên X925 và X4, còn LDAPR
+// không kèm độ lệch thì 1,3 tới 1,7, nên kiểu stlr luôn cộng địa chỉ trước rồi mới LDAPR. DMB ISHLD sau mỗi lượt đọc 8 / 14: chỉ dùng khi không có LDAPR.
 // LDAPR báo lỗi khi địa chỉ vắt qua mốc 16 byte (chip không có LSE2 thì khi lệch hàng): on_bus() vá riêng chỗ đó thành bản dùng rào.
 // Véc tơ 16 byte không có dạng LDAPR trước LRCPC3: đọc thường rồi để DMB ISHLD dồn tới ngay trước lượt đọc ghi kế tiếp mà luồng khác thấy được, hay trước khi
 // ra khỏi khối. Có LRCPC3 (cpu.l3) thì LDAPUR và STLUR nhận thẳng thanh ghi véc tơ: không cần rào nào, mà vẫn đúng thứ tự của x86. Ngăn xếp chỉ khỏi rào khi chắc chắn là của riêng luồng: xem private_at(). VG_TSO_STRICT=1 rào mọi chỗ.
@@ -391,8 +390,9 @@ static bool odd_place(void);                                            // chỗ
 static void ldx(u32 opc, int lg, int t) {
     if (!tso || E.stk) { mem(0, opc, lg, t, E); return; }
     if (tso_mode == TSO_DMB || odd_place()) { mem(0, opc, lg, t, E); w(A_DMB_ISHLD); return; }
-    one_reg(lg, true); mark();
-    if (rcpc2) { w(ordered_load(opc, lg, t, E.n, E.off)); return; }
+    const bool near_ = rcpc2 && tso_mode != TSO_STLR;                       // nhân lớn của Arm (đo trên X4, X925): LDAPUR sau STLR phải đợi 16 chu kỳ, LDAPR thì không
+    one_reg(lg, near_); mark();
+    if (near_) { w(ordered_load(opc, lg, t, E.n, E.off)); return; }
     w(0x38bfc000u | (u32)lg << 30 | (u32)E.n << 5 | (u32)t);                // LDAPR
     if (opc > 1) bf(A_SBFM, opc == 2 ? 8 : 4, t, t, 0, (8 << lg) - 1);
 }
@@ -401,6 +401,7 @@ static void st(int lg, int t) {
     if (tso && !E.stk && tso_mode == TSO_STLR && !odd_place()) {
         one_reg(lg, true); mark();
         w(rcpc2 ? ordered_load(0, lg, t, E.n, E.off) : 0x089ffc00u | (u32)lg << 30 | (u32)E.n << 5 | (u32)t);
+        vrun = false;
         return;
     }
     if (tso && !E.stk) w(A_DMB_ISHST);
@@ -3736,7 +3737,7 @@ bool jit_init(void) {
     lock_fast = opt_on(OPT_CPU_LOCK);
     direct = opt_on(OPT_CPU_DIRECT); tsc_self = getauxval(AT_HWCAP2) >> 19 & 1; // HWCAP2_ECV
     rcpc3 = rcpc2 && getauxval(AT_HWCAP2) >> 46 & 1 && opt_on(OPT_CPU_L3); // HWCAP2_LRCPC3
-    tso_mode = !rcpc || (mode && !strcmp(mode, "dmb")) ? TSO_DMB : mode && !strcmp(mode, "stlr") ? TSO_STLR : TSO_RCPC;
+    tso_mode = !rcpc || (mode && !strcmp(mode, "dmb")) ? TSO_DMB : mode && !strcmp(mode, "stlr") ? TSO_STLR : !mode && opt_on(OPT_CPU_RELEASE) ? TSO_STLR : TSO_RCPC;
     strict = getenv("VG_TSO_STRICT") != NULL || !opt_on(OPT_CPU_FENCE); vloose = opt_on(OPT_CPU_VEC) && !strict;
     ret_guess = opt_on(OPT_CPU_RET); fuse = opt_on(OPT_CPU_FUSE); idiom = opt_on(OPT_CPU_IDIOM);
     tidy = fuse && (!getenv("VG_TIDY") || atoi(getenv("VG_TIDY")));

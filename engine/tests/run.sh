@@ -5,9 +5,10 @@ cd "$(dirname "$0")/.." || exit 1
 # PHAN="loi exe w32 linux 3d arm3d" chọn phần chạy; đặt từng phần thì chạy song song được, mỗi phần một thư mục riêng
 OUT=${OUT:-build}; G=$OUT/guest; T=$OUT/test${PHAN:+/$(echo $PHAN | tr " " -)}; mkdir -p "$T"
 coi() { case " ${PHAN:-loi exe w32 linux 3d arm3d} " in *" $1 "*) return 0 ;; esac; return 1; }
-export VIGIL_ROOT="$(cd "$T" && pwd)/c"
+export VIGIL_ROOT="$(cd "$T" && pwd)/c"; rm -rf "$VIGIL_ROOT" # lượt trước bị ngắt giữa chừng thì để lại đồ cài dở
 X="$OUT/vigil-run"
 if [ "$(uname -m)" = aarch64 ]; then A="$X"; else A="qemu-aarch64 -cpu max -L /usr/aarch64-linux-gnu $OUT/vigil-run-arm64"; fi
+export QEMU_LD_PREFIX=${QEMU_LD_PREFIX:-/usr/aarch64-linux-gnu} # tiến trình con do EXE mở không có -L
 fail=0
 ok() { echo "đạt  $1"; }
 no() { echo "SAI  $1"; fail=1; }
@@ -47,6 +48,7 @@ grep -q " 0 sai" "$T/cpu_diff.txt" || fail=1
 grep -q " 0 sai" "$T/jit_diff.txt" || fail=1
 ${ARMCC:-aarch64-linux-gnu-gcc} -std=gnu11 -O2 -Wall -Wextra -o "$T/jit_split" tests/jit_split.c jit_*.c interp.c x87.c decode.c toi_uu.c x86_32*.c -lm -lpthread && timeout 120 ${A%% "$OUT"*} "$T/jit_split" > "$T/jit_split.txt" 2>&1 && ok "$(tail -1 "$T/jit_split.txt")" || no jit_split
 TACH=1 VIGIL_OPT=cpu.goc=1 ${A%% "$OUT"*} "$T/jit_diff" > "$T/jit_tach.txt" 2>&1 && ok "tách vùng mã, dịch thẳng lệnh hệ thống: $(tail -1 "$T/jit_tach.txt")" || no "jit_diff tách vùng mã"
+VIGIL_OPT=cpu.nha=0,cpu.vecto=1 ${A%% "$OUT"*} "$T/jit_diff" > "$T/jit_rao.txt" 2>&1 && ok "ghi bằng rào: $(tail -1 "$T/jit_rao.txt")" || no "jit_diff ghi bằng rào"
 VG_TSO_STRICT=1 ${A%% "$OUT"*} "$T/jit_diff" > "$T/jit_chat.txt" 2>&1 && ok "rào mọi chỗ: $(tail -1 "$T/jit_chat.txt")" || no "jit_diff rào mọi chỗ"
 ${ARMCC:-aarch64-linux-gnu-gcc} -std=gnu11 -O2 -o "$T/tso_thu" tests/tso_thu.c jit.c $(ls jit_*.c 2> /dev/null) interp.c x87.c decode.c toi_uu.c $(ls x86_32*.c 2> /dev/null) -lm -lpthread && ${A%% "$OUT"*} "$T/tso_thu" > "$T/tso_thu.txt" 2>&1 && ok "$(tail -1 "$T/tso_thu.txt")" || no tso_thu
 
@@ -56,7 +58,10 @@ gcc -std=gnu11 -O2 -Wall -Wextra tests/msi_read.c nt_msi_goi.c -o "$T/msi_read" 
     timeout 2 "$T/msi_read" && ok msi_read || no msi_read
 echo "== EXE tự kiểm"
 for n in files sys threads seh gui proc com sec dichvu msi net chu gdip ram nhan2 cuaso2 mang2 nls; do self $n; done
-VIGIL_OPT="ban.chung=1" self ban
+(case "$A" in qemu*) A=$X ;; esac; VIGIL_OPT="ban.chung=1" self ban; exit $fail) || fail=1 # hai tiến trình đọc nhớ của nhau: qemu không làm được, bản ARM64 thử trên điện thoại (android/chay-song-song.sh)
+# mã đã dịch được lưu lại: lượt sau hầu như không phải dịch gì. Lỗi từng gặp: một hàm trả kết quả bằng cờ làm cả bộ lưu bị bỏ mỗi lần chạy
+mkdir -p "$T/luu"; rm -rf "$T/luu"/*; for k in 1 2; do VIGIL_ROOT="$(cd "$T/luu" && pwd)/c" timeout 60 $A --stats "$G/cpu.exe" 1 2>&1 > /dev/null | grep -a 'lệnh x86 đã dịch' | sed 's/.*giây, \([0-9]*\) khối.*/\1/' > "$T/luu.$k"; done
+k1=$(cat "$T/luu.1") k2=$(cat "$T/luu.2"); [ "${k1:-0}" -gt 100 ] && [ "${k2:-$k1}" -lt $((k1 / 4)) ] && ok "mã lưu lại: lượt đầu dịch $k1 khối, lượt sau $k2" || no "mã lưu lại: lượt đầu dịch $k1 khối, lượt sau $k2"
 [ -s tests/mau/p.mp4 ] && self mf tests/mau/p.mp4 || self mf
 [ -s "$G/msvc.exe" ] && self msvc
 [ -s "$G/msvcp.exe" ] && self msvcp
