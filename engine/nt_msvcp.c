@@ -6,4 +6,4 @@
 extern const Api api_msvcp[];
 static u64 f_mark(Cpu *c) { (void)c; return 140; }
 #define MARK(dll) { dll, "__vigil_ban_dung_san", f_mark, NULL }
-const Api api_msvcp[] = { MARK("msvcp140"), MARK("msvcp140_1"), MARK("msvcp140_2"), MARK("msvcp140_atomic_wait"), MARK("msvcp140_codecvt_ids"), MARK("concrt140"), MARK("vgcpp140"), { 0 } };
+const Api api_msvcp[] = { MARK("msvcp140"), MARK("msvcp140_1"), MARK("msvcp140_2"), MARK("msvcp140_atomic_wait"), MARK("msvcp140_codecvt_ids"), MARK("concrt140"), MARK("vgcpp140"), MARK("msvcp120"), MARK("msvcp110"), MARK("msvcp100"), { 0 } };

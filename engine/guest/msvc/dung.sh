@@ -19,4 +19,8 @@ echo 'int pad = 1; int *keep = &pad;' | clang --target=x86_64-pc-windows-msvc -x
 names() { llvm-readobj --coff-exports "$tmp/msvcp140.dll" | sed -n 's/^ *Name: //p' | grep -E "$1"; }
 sat() { { echo "/dll"; echo "/noentry"; echo "/nodefaultlib"; echo "/noimplib"; echo "/timestamp:0"; echo "/machine:x64"; echo "/out:$tmp/$1.dll"; names "$2" | while read -r n; do echo "\"/export:$n=vgcpp140.$n\""; done; } > "$tmp/$1.rsp"; lld-link "@$tmp/$1.rsp" /include:keep "$tmp/pad.obj"; }
 sat msvcp140_1 '^_(Una|A)ligned_'; sat msvcp140_2 '^__std_smf_'; sat msvcp140_atomic_wait '^__std_'; sat msvcp140_codecvt_ids '^\?id@\?\$codecvt@_[SU]'
-python3 "$here/thanh_c.py" "$out" "$tmp/msvcp140.dll" "$tmp/concrt140.dll" "$tmp/msvcp140_1.dll" "$tmp/msvcp140_2.dll" "$tmp/msvcp140_atomic_wait.dll" "$tmp/msvcp140_codecvt_ids.dll"
+# Visual C++ 2010-2013: chỉ chuyển tiếp hàm có chữ ký y hệt và không đụng tới cách xếp đối tượng STL (iostream, locale, thread của các bản đó xếp khác 140)
+cu() { sat "$1" '^\?(_Syserror_map|_Xlength_error|_Xout_of_range|_Xinvalid_argument|_Xoverflow_error|_Xruntime_error|_Xbad_alloc|_Xbad_function_call|_Xregex_error|_Random_device|uncaught_exception|_Debug_message)@std@@|^\?__ExceptionPtr|^\?\?[01]_Lockit@std@@|^\?_Lockit_[cd]tor@_Lockit@std@@'
+    echo '"/export:?_Winerror_map@std@@YAPEBDH@Z=vgcpp140.vg_winerror_text"' >> "$tmp/$1.rsp"; lld-link "@$tmp/$1.rsp" "$tmp/pad.obj"; }
+cu msvcp120; cu msvcp110; cu msvcp100
+python3 "$here/thanh_c.py" "$out" "$tmp/msvcp140.dll" "$tmp/concrt140.dll" "$tmp/msvcp140_1.dll" "$tmp/msvcp140_2.dll" "$tmp/msvcp140_atomic_wait.dll" "$tmp/msvcp140_codecvt_ids.dll" "$tmp/msvcp120.dll" "$tmp/msvcp110.dll" "$tmp/msvcp100.dll"
