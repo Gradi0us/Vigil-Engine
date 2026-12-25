@@ -354,18 +354,21 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
             else { Engine.deskDo(pid, HOLD, 0, 0, 0, 0); owner[pid] = p; waits[pid] = m; box.postDelayed({ if (waits.remove(pid, m)) m.close(); Engine.deskDo(pid, FREE, 0, 0, 0, 0) }, 8000) }
         }, 32)
     }
-    private fun splash(p: Program, at: View?): Morph { // tấm kính mang biểu tượng, đứng đúng chỗ cửa sổ sắp hiện
-        val r = places[p.exe.path] ?: android.graphics.RectF(box.width * .125f, box.height * .125f, box.width * .875f, box.height * .875f)
-        val v = FrameLayout(this); val g = Glass.on(v, scene, dp(12).toFloat(), 0x8C101722.toInt(), 0f, .8f, 16f); val pic = pics.get(p.exe.path)
+    private fun splash(p: Program, at: View?, whole: android.graphics.RectF? = null): Morph { // tấm kính mang biểu tượng, đứng đúng chỗ cửa sổ sắp hiện
+        val r = whole ?: places[p.exe.path] ?: android.graphics.RectF(box.width * .125f, box.height * .125f, box.width * .875f, box.height * .875f)
+        val v = FrameLayout(this); val g = Glass.on(v, scene, if (whole != null) 0f else dp(12).toFloat(), if (whole != null) 0xCC080C12.toInt() else 0x8C101722.toInt(), 0f, if (whole != null) 0f else .8f, 16f); val pic = pics.get(p.exe.path)
         v.addView(ImageView(this).apply { icon(p, this) }, FrameLayout.LayoutParams(dp(64), dp(64), Gravity.CENTER))
         box.addView(v, box.indexOfChild(dock), FrameLayout.LayoutParams(r.width().roundToInt(), r.height().roundToInt()).apply { leftMargin = r.left.roundToInt(); topMargin = r.top.roundToInt(); rightMargin = -box.width; bottomMargin = -box.height })
-        return Morph(box, v, r, dp(12).toFloat(), g, pic, { spots[p.exe.path]?.takeIf { at == null || !at.isAttachedToWindow || !at.isShown } ?: at }).apply { open() }
+        return Morph(box, v, r, if (whole != null) 0f else dp(12).toFloat(), g, pic, { spots[p.exe.path]?.takeIf { at == null || !at.isAttachedToWindow || !at.isShown } ?: at }).apply { open() }
     }
     private fun alone(p: Program, at: View?) { // GPU vẽ thẳng lên màn hình: nhanh nhất cho game
-        val grow = at?.takeIf { it.isAttachedToWindow && it.width > 0 }?.let { android.app.ActivityOptions.makeScaleUpAnimation(it, 0, 0, it.width, it.height).toBundle() }
-        try { startActivity(Launch.intent(this, p.exe, p.args), grow) } catch (e: IOException) { toast(e.message ?: "?"); return }
-        leaving = true
+        val i = try { Launch.intent(this, p.exe, p.args) } catch (e: IOException) { toast(e.message ?: "?"); return }
+        // Mỗi hãng có kiểu chuyển màn hình riêng: tự bung tấm kính cho phủ kín rồi mới mở, không dùng hiệu ứng của máy.
+        full?.drop(); var gone = false; full = splash(p, at, android.graphics.RectF(0f, 0f, box.width.toFloat(), box.height.toFloat()))
+        val go = { if (!gone && !dead) { gone = true; startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION), android.app.ActivityOptions.makeCustomAnimation(this, 0, 0).toBundle()); leaving = true } }
+        box.postDelayed(go, 330)
     }
+    private var full: Morph? = null
 
     // ---- các tấm nổi ----
     private fun openSheet(name: String, w: Int, h: Int, fill: (LinearLayout) -> Unit) { // "start" phủ kín màn hình, còn lại là cửa sổ kính; tất cả bung ra từ biểu tượng trên Dock
@@ -566,7 +569,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
         else @Suppress("DEPRECATION") { window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_LAYOUT_STABLE or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION }
     }
     override fun onNewIntent(i: Intent?) { super.onNewIntent(i); i?.getStringExtra(RUN)?.let { run(Program(Programs.tidy(File(it).nameWithoutExtension), File(it)), false) } }
-    override fun onStart() { super.onStart(); leaving = false; shown = true; registerReceiver(minute, IntentFilter(Intent.ACTION_TIME_TICK)); tick(); box.post(peek); if (ready) worker.execute { reload() } }
+    override fun onStart() { super.onStart(); leaving = false; full?.let { m -> full = null; box.postDelayed({ m.close() }, 80) }; shown = true; registerReceiver(minute, IntentFilter(Intent.ACTION_TIME_TICK)); tick(); box.post(peek); if (ready) worker.execute { reload() } }
     override fun onStop() {
         shown = false; unregisterReceiver(minute); super.onStop()
         if (leaving) box.postDelayed({ if (leaving && Engine.deskAlive() == 0) { stopService(Intent(this, DeskKeep::class.java)); android.os.Process.killProcess(android.os.Process.myPid()) } }, 2000) // vào game một mình: trả hết RAM của màn hình nền, Android dựng lại khi quay về
