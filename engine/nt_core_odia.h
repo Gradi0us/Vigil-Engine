@@ -2,8 +2,9 @@
 // zram nằm trong RAM: trang bị đẩy ra đó vẫn tốn chừng nửa chỗ. Ô 2 MB nào máy đã tự đẩy gần hết ra swap thì là ô nguội thật: ghi nó vào một tệp rồi đặt ánh xạ riêng
 // của tệp ngay tại chỗ. Chương trình thấy y nguyên: đọc thì lấy từ tệp, ghi thì tự tách bản. Không dừng luồng nào: chỉ khóa ghi đúng ô ấy trong lúc so lại và đổi ánh xạ
 // (dưới 1 ms), ai ghi vào thì vm_split_wait() giữ tới khi xong. Chỉ đụng vùng VirtualAlloc đọc ghi thường; mọi chỗ bỏ hay trả trang đã biết đường xử lý nhờ Region.filed.
-// Ổ của điện thoại có hạn ghi: tối đa 8 GB mỗi giờ (cộng qua các lần chạy), luôn chừa 3 GB trống cho người dùng.
+// Ổ của điện thoại có hạn ghi: tối đa 16 GB mỗi giờ (cộng qua các lần chạy; một lần mở game nặng ghi chừng 2,5 GB), luôn chừa 3 GB trống cho người dùng.
 enum { DISK_CHUNK = 2 << 20, DISK_SLOTS = 4096 };
+#define DISK_HOUR (16ull << 30)
 typedef struct { u64 at; u32 since, wait; } DiskSlot;           // at 0: trống. since, wait: giây; ô bị ghi lại thì lần sau phải nguội lâu hơn
 static DiskSlot disk_slot[DISK_SLOTS]; static u32 disk_top;      // giữ vm_mu
 static int disk_fd = -1, disk_log = -1; static u32 disk_max;
@@ -21,8 +22,8 @@ static bool disk_quota(u64 n) {
     DiskMinute m[61] = { 0 }; const u64 now = (u64)time(NULL) / 60; u64 sum = 0; bool ok = false; struct statvfs v;
     if (fstatvfs(disk_fd, &v) || (u64)v.f_bavail * v.f_frsize < (3ull << 30) + n || flock(disk_log, LOCK_EX | LOCK_NB)) return false;
     if (pread(disk_log, m, sizeof m, 0) < 0) goto out;
-    for (int i = 0; i < 61; i++) { if (m[i].minute > now || m[i].bytes > 8ull << 30) m[i] = (DiskMinute){ 0 }; if (now - m[i].minute <= 60) sum += m[i].bytes; }
-    if (sum + n > 8ull << 30) goto out;
+    for (int i = 0; i < 61; i++) { if (m[i].minute > now || m[i].bytes > DISK_HOUR) m[i] = (DiskMinute){ 0 }; if (now - m[i].minute <= 60) sum += m[i].bytes; }
+    if (sum + n > DISK_HOUR) goto out;
     DiskMinute *k = &m[now % 61]; if (k->minute != now) *k = (DiskMinute){ now, 0 };
     k->bytes += n; ok = pwrite(disk_log, m, sizeof m, 0) == (ssize_t)sizeof m;
 out: flock(disk_log, LOCK_UN); return ok;

@@ -169,3 +169,46 @@ Elden Ring, cùng chỗ đứng, 1280x720, engine mới có `mem.lenhdu`, mức 
 Ngang nhau về FPS. Con số hơn 11% buổi sáng không lặp lại. Engine mới tốn ít CPU hơn khoảng 7% mỗi khung nhưng nhiều hơn khoảng 3 GB, và còn bị đóng vì thiếu RAM. Lượt đo riêng trước đó trong app, máy mát hơn: 23,1 FPS khi đứng yên, 23,8 khi di chuyển.
 
 Lúc chưa mở game, máy đang dùng 7,9 GB.
+
+## 10. Bản 1.0-rc, chiều 25/12: phần nguội xuống bộ nhớ máy, chia luồng theo sức nhân
+
+**Kết luận:** `mem.odia` bớt chừng 4 GB mà không mất FPS, bật mặc định. `nhip.vai` thêm 1 tới 2% FPS, nằm trong mức cao.
+
+### `mem.odia`
+
+zram nằm ngay trong RAM, nên trang bị đẩy ra đó vẫn tốn chỗ. Ô 2 MB nào máy đã tự đẩy ra từ 3/4 trở lên thì engine chuyển hẳn xuống một tệp trong bộ nhớ máy. Đo ngầm, mức cao và `gpu.astc`, cùng cảnh:
+
+| Lượt | `mem.odia` | FPS | RAM và swap cả máy |
+|---|---|---|---|
+| 1 | tắt | 26,8 | 17,8 GB |
+| 2 | bật | 21,8 | 14,0 GB |
+| 3 | bật | 25,9 | 13,5 GB |
+| 4 | tắt | 24,9 | 17,9 GB |
+| 5 | bật | 25,3 | 14,2 GB |
+
+Lượt 2 có bật thêm `mem.shaderxong` và chậm hơn hẳn, chưa rõ vì sao; lượt 3 và 5 không lặp lại. `mem.shaderxong` và `mem.maygame` chưa cho thấy lợi gì nên vẫn tắt.
+
+### `nhip.vai`
+
+Engine đọc sức từng nhân lúc chạy. Luồng game bận nhất được ở tầng nhân mạnh, luồng khác nhường nhân mạnh nhất, việc nền ở tầng yếu. Bật tắt xen kẽ trong cùng một phiên, mỗi đoạn 10 giây:
+
+| Phiên | Tắt | Bật | Số cặp |
+|---|---|---|---|
+| Máy đang nóng dần | 23,1 | 23,6 | 7 |
+| Máy nóng hẳn (vỏ 41 độ), có đo xung thật | 22,4 | 22,5 | 6 |
+
+Lợi ít vì bộ xếp lịch của Android vốn đã đặt luồng này lên nhân lớn, lúc nóng còn tự chuyển sang nhân kế.
+
+### So với Wine + Box64 trong app
+
+Lượt nào cũng chờ vỏ xuống dưới 28 độ rồi mới mở game, đo 24 giây khi đứng yên trong map.
+
+| Lượt | Engine | FPS | Số nhân CPU dùng | RAM và swap cả máy | Vỏ lúc đo xong |
+|---|---|---|---|---|---|
+| 1 | Wine + Box64 | 22,6 | 4,78 | 13,64 GB | 39,8 độ |
+| 2 | Vigil Engine | 22,3 | 4,18 | 12,60 GB | 39,2 độ |
+| 3 | Wine + Box64 | 22,5 | 4,75 | 14,17 GB | 39,4 độ |
+| 4 | Vigil Engine | 23,1 | 4,26 | 16,28 GB (hết hạn mức ghi 8 GB mỗi giờ) | 38,9 độ |
+| 5 | Vigil Engine, hạn mức 16 GB | 22,5 | 4,27 | 13,55 GB | 39,0 độ |
+
+Hai lượt khác bắt đầu lúc máy còn nóng nên không tính.

@@ -6,36 +6,38 @@ Vigil Engine là bộ tổ hợp hoàn chỉnh để điện thoại ARM64 chơi
 
 ## Đang ở đâu
 
-Bản nghiên cứu. Chạy được, chưa ổn định cho mọi game.
+**Phiên bản 1.0-rc** (25/12/2026), bản thử trước 1.0. Chạy được, chưa ổn định cho mọi game.
 
 - Vào map và chơi được Elden Ring trong app Vigil PC, trên vivo X300 Pro (Dimensity 9500, 12 GB RAM, Android 17).
-- **RAM là điểm yếu lớn nhất.** Trong bốn lần mở game đó gần nhất, một lần Android đóng game vì thiếu RAM. Cả bốn lần đều đã bật `gpu.astc`, công tắc nén lại ảnh nên giảm nhẹ chất lượng; tắt nó thì chưa vào map được.
+- **RAM vẫn là chỗ căng nhất.** Từ 1.0-rc, phần nguội của game được chuyển từ RAM nén xuống bộ nhớ máy, năm lần mở Elden Ring trong app sau đó không lần nào bị Android đóng. Cả năm lần đều bật `gpu.astc`, công tắc nén lại ảnh nên giảm nhẹ chất lượng; lần gần nhất thử tắt nó, trước bản này, thì chưa vào map được.
+- Mỗi lần mở game nặng, engine ghi chừng 2,5 GB xuống bộ nhớ máy, tối đa 16 GB mỗi giờ và luôn chừa 3 GB trống. Tắt bằng `mem.odia=0`.
 - **Mới thử trên đúng một điện thoại.** Engine dò khả năng của máy lúc chạy, không viết riêng cho máy hay game nào, nhưng Snapdragon, Exynos và máy ít RAM hơn chưa được kiểm.
 - Không vượt, không giả và không tắt hệ thống chống gian lận. Game cần chúng có thể không chạy.
 
 ## So với Wine + Box64
 
-Đối chiếu là chuỗi Wine 11, Box64 và VKD3D trong Vigil PC R11. Cùng điện thoại, cùng chỗ đứng trong Elden Ring, 1280x720, đo xen kẽ ngày 25/12/2026.
+Đối chiếu là chuỗi Wine 11, Box64 và VKD3D trong Vigil PC R11. Cùng điện thoại, cùng chỗ đứng trong Elden Ring, 1280x720, chiều 25/12/2026. Lượt nào cũng chờ vỏ máy nguội xuống dưới 28 độ mới mở game.
 
-| | Wine + Box64 | Vigil Engine | Chênh |
+| | Wine + Box64 | Vigil Engine 1.0-rc | Chênh |
 |---|---|---|---|
-| FPS | 21,8 và 22,1 | 21,5 | ngang nhau |
-| CPU dùng cho mỗi khung | 216 ms | 201 ms | **-7%** |
-| RAM và swap cả máy đang dùng | 14,2 GB | 17,3 GB | +22%, kém hơn |
+| FPS | 22,6 và 22,5 | 22,3, 23,1 và 22,5 | ngang nhau |
+| CPU dùng cho mỗi khung | 211 ms | 187 ms | **-11%** |
+| RAM và swap cả máy đang dùng | 13,9 GB | 13,1 GB | **-6%** |
 | Số lệnh ARM cho cùng một đoạn mã x86 (sáu bài tính) | | | **-8% tới -24%** |
 
-- Vigil Engine đo hai lượt nhưng chỉ một lượt có số, lượt kia bị đóng vì thiếu RAM. Nó chạy với hiệu năng cao và `gpu.astc`, nên hai bên không cùng chất lượng ảnh.
-- Lúc đo, nhân lớn nhất của lượt Vigil Engine chạy 1,93 GHz, hai lượt kia 2,05 và 2,10 GHz do máy nóng.
+- RAM của Vigil Engine lấy từ hai lượt. Lượt còn lại dùng 16,3 GB vì đã hết hạn mức ghi của giờ đó, lúc ấy còn là 8 GB; sau đó hạn mức được nâng lên 16 GB.
+- Vigil Engine chạy với hiệu năng cao và `gpu.astc`, nên hai bên không cùng chất lượng ảnh.
+- Khoảng một phút đầu Vigil Engine được 25 tới 26 FPS, máy nóng lên thì còn khoảng 22.
 - Số lệnh đếm trên máy tính, không phải trên điện thoại. Ít lệnh hơn không có nghĩa là nhanh hơn đúng chừng đó.
 - Phần đồ hoạ chưa đo riêng so với DXVK và VKD3D nên chưa có số.
 
-Bước tăng gần nhất: trả lại bộ nhớ của lệnh vẽ đã xong đưa cảnh này từ trung bình 16,1 lên 22,3 FPS (+38%, đo khi chạy ngầm). Cách đo và mọi số khác ở [docs/THONG-KE-TOI-UU.md](docs/THONG-KE-TOI-UU.md).
+Bản trước dùng 17,3 GB ở cùng cảnh. Cách đo và mọi số khác ở [docs/THONG-KE-TOI-UU.md](docs/THONG-KE-TOI-UU.md).
 
 ## Ba lớp
 
 | Lớp | Việc |
 |---|---|
-| Bộ nhớ | Địa chỉ của chương trình Windows là địa chỉ thật của máy. Đẩy phần nguội ra swap, trả lại phần bỏ đi trước khi máy cạn RAM |
+| Bộ nhớ | Địa chỉ của chương trình Windows là địa chỉ thật của máy. Chuyển phần nguội xuống bộ nhớ máy, trả lại phần bỏ đi trước khi máy cạn RAM |
 | CPU | Dịch x86-64 sang ARM64, giữ đúng thứ tự nhớ của x86, lưu mã đã dịch ra đĩa để lần sau vào nhanh |
 | Đồ hoạ | Direct3D 8 tới 12, OpenGL và Vulkan. Dịch DXBC, DXIL sang SPIR-V |
 
@@ -98,4 +100,4 @@ Dự án độc lập, không liên quan tới Microsoft, Valve hay hãng làm g
 
 Vigil Engine runs Windows x64 and 32-bit programs on ARM64 Android and Linux without Wine or Box64. The Windows API is native ARM64 C, Direct3D 8 to 12 is implemented on Vulkan, and only the program's own x86 code is translated.
 
-It is a research build, tested on a single phone so far. In Elden Ring at 1280x720 on a Dimensity 9500 it runs at about the same frame rate as Wine + Box64 (21.5 against 22 FPS) with 7% less CPU time per frame, but it uses about 3 GB more memory, and Android closed one of the last four sessions for low memory. Those runs used slightly reduced texture quality. To embed it in an Android app, follow the [integration guide](docs/TICH-HOP.md) (in Vietnamese, code samples included). Licensed under Apache 2.0.
+Version 1.0-rc is a release candidate, tested on a single phone so far. In Elden Ring at 1280x720 on a Dimensity 9500 it runs at the same frame rate as Wine + Box64 (about 22.5 FPS) with 11% less CPU time per frame and about 6% less memory in use, once cold game memory has been moved to storage (about 2.5 GB written per launch of a heavy game). Its runs used slightly reduced texture quality, the Wine + Box64 runs did not. To embed it in an Android app, follow the [integration guide](docs/TICH-HOP.md) (in Vietnamese, code samples included). Licensed under Apache 2.0.
