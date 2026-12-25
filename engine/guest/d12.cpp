@@ -494,6 +494,6 @@ int main(int argc, char **argv) {
         { { -1, 1, 0.5f, 1 }, { 0, 0, 0, 1 } }, { { 1, 1, 0.5f, 1 }, { 1, 0, 0, 1 } }, { { -1, -1, 0.5f, 1 }, { 0, 1, 0, 1 } }, { { 1, 1, 0.5f, 1 }, { 1, 0, 0, 1 } }, { { 1, -1, 0.5f, 1 }, { 1, 1, 0, 1 } }, { { -1, -1, 0.5f, 1 }, { 0, 1, 0, 1 } } };
     vb = upload(v, sizeof(v)); vbv = { vb->GetGPUVirtualAddress(), sizeof(v), sizeof(Vert) };
     if (argc > 1 && !strcmp(argv[1], "do")) { t_bench(); return bad; }
-    t_device(); t_root(); t_draw(); t_bind(); t_compute(); t_copy(); t_sync(); t_reuse(); t_burst(); t_near(); t_more(); t_new(); t_hlsl(); if (compile) { t_stage(); t_lean(); } t_bc();
+    t_device(); t_root(); t_draw(); t_bind(); t_compute(); t_copy(); t_sync(); t_reuse(); t_burst(); Sleep(4500); t_draw(); /* mem.shaderxong: module đã trả thì pipeline dựng lại vẫn phải vẽ đúng */ t_near(); t_more(); t_new(); t_hlsl(); if (compile) { t_stage(); t_lean(); } t_bc();
     printf("%s: %d đạt, %d sai\n", bad ? "SAI" : "đạt", good, bad); fflush(stdout); return bad ? 1 : 0;
 }

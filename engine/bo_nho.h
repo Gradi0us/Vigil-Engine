@@ -18,6 +18,7 @@ void ram_report(FILE *f);                         // in cùng opt_report: từng
 
 typedef struct { u64 total, avail, swap_total, swap_free, rss, swap, anon, file, minflt, majflt; } RamInfo; // byte, trừ hai số lỗi trang
 void ram_info(RamInfo *o);                        // đọc /proc ngay lúc gọi. Trong cgroup có giới hạn thì total và avail theo giới hạn đó
+void ram_guest(RamInfo *o);                       // mem.maygame: đổi total, avail và swap thành con số nên báo cho chương trình
 void ram_start(void);                             // bật luồng nền nếu chưa có. Tự bật khi các loại cộng lại quá 64 MB
 void ram_watch(void (*fn)(int level));            // gọi trên luồng nền mỗi khi mức đổi
 void ram_tidy(u64 (*fn)(int level));              // gọi chừng 2 giây một lần dù máy đang thoải mái, khi mem.tra bật: trả thứ chương trình đã bỏ

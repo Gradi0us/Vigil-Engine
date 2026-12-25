@@ -85,6 +85,23 @@ void ram_info(RamInfo *o) {
     if (slurp("/proc/self/status", b, sizeof b)) { o->rss = field(b, "VmRSS") << 10; o->swap = field(b, "VmSwap") << 10; o->anon = field(b, "RssAnon") << 10; o->file = (field(b, "RssFile") + field(b, "RssShmem")) << 10; }
     if (!getrusage(RUSAGE_SELF, &r)) { o->minflt = (u64)r.ru_minflt; o->majflt = (u64)r.ru_majflt; }
 }
+// Game chọn cỡ cache theo RAM của máy. Báo đủ 12 GB trên điện thoại thì game giữ luôn cả phần Android và GPU đang cần, rồi cả máy phải đảo swap.
+void ram_guest(RamInfo *o) {
+    if (!opt_on(OPT_MEM_GUEST) || o->total < 2ull << 30) return;
+    const u64 all = o->total, keep = all / 10 > 1ull << 30 ? all / 10 : 1ull << 30, least = 256ull << 20, own = o->anon + o->swap;
+#ifdef __ANDROID__
+    const u64 gpu = all / 5; // GPU điện thoại luôn ăn chung RAM
+#else
+    const u64 gpu = 0;
+#endif
+    o->total = all - keep - gpu > 1ull << 30 ? all - keep - gpu : 1ull << 30;
+    const u64 left = o->total > own ? o->total - own : 0, phone = o->avail > keep ? o->avail - keep : 0;
+    o->avail = left < phone ? left : phone;
+    if (o->avail < least) o->avail = least; // báo 0 thì có game tự thoát thay vì nhả bớt
+    if (o->swap_total > o->total / 2) o->swap_total = o->total / 2;
+    if (o->swap_free > o->swap_total) o->swap_free = o->swap_total;
+    opt_count(OPT_MEM_GUEST, 0);
+}
 static int map_fd(void) { static _Atomic int fd = -2; int v = atomic_load(&fd); if (v == -2) { v = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC); int e = -2; if (!atomic_compare_exchange_strong(&fd, &e, v)) { if (v >= 0) close(v); v = e; } } return v; }
 static u64 pages_in(u64 at, u64 size, u64 mask) {
     u64 pg = page(), q[256], n = 0; int fd = map_fd();

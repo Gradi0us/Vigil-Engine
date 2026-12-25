@@ -110,11 +110,15 @@ static void custom_add(Cmd *k) { // dữ liệu nén đã tới: giao cho chươ
     if (!ok) { cmd_err(k, E_MEM); batch_step(k->b); } else if (custom_event) signal_handle(custom_event);
 }
 static void job_run(Job *j) {
-    int i = 0; u64 off = j->off; struct iovec *v = j->v;
+    int i = 0; u64 off = j->off; struct iovec *v = j->v; bool poked = false;
     if (j->src) memcpy(v->iov_base, j->src, v->iov_len);
     else while (i < j->n) {
         ssize_t r = preadv(j->fd, v + i, j->n - i, (off_t)off);
         if (r < 0 && errno == EINTR) continue;
+        if (r < 0 && errno == EFAULT && !poked) { // trang đang tạm khóa ghi (mem.odia, mem.tep, mã tự sửa): tự ghi một chữ mỗi trang để bộ bắt lỗi mở khóa rồi đọc lại
+            poked = true; for (int k = i; k < j->n; k++) for (size_t o = 0; o < v[k].iov_len; o += 4096) ((volatile u8 *)v[k].iov_base)[o] = 0;
+            continue;
+        }
         if (r <= 0) { u32 hr = !r ? DS_E(X_EOF) : errno == EFAULT ? DS_E(X_ACCESS) : 0x80070000u | errno_to_win(errno); for (; i < j->n; i++) cmd_err(j->who[i], hr); break; }
         off += (u64)r; while (i < j->n && (size_t)r >= v[i].iov_len) r -= (ssize_t)v[i++].iov_len;
         if (r) { v[i].iov_base = (u8 *)v[i].iov_base + r; v[i].iov_len -= (size_t)r; }

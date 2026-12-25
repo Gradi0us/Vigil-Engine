@@ -56,6 +56,7 @@ for n in files sys threads seh gui proc com sec net chu gdip ram nhan2 cuaso2 ma
 [ -s "$G/msvc.exe" ] && self msvc
 [ -s "$G/msvcp.exe" ] && self msvcp
 VIGIL_EP=stat,link self ram # ép vào nhánh của Android
+VIGIL_ODIA_THU=1 VIGIL_OPT="$VIGIL_OPT;mem.odia=1" self ram g 8 # vùng nhớ bị chuyển xuống ổ liên tục trong lúc chương trình vẫn dùng
 for k in x64 arm64; do # hộp thoại: tự kiểm, hộp MessageBox thật, và bấm chuột theo kịch bản
     [ $k = x64 ] && R=$X || R=$A
     timeout 100 $R "$G/dialog.exe" > "$T/dialog.$k.txt" 2>&1 && VIGIL_MSGBOX=show timeout 60 $R "$G/dialog.exe" hop >> "$T/dialog.$k.txt" 2>&1 &&

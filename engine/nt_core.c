@@ -524,8 +524,9 @@ static int lease_signal(void) { return SIGRTMIN + 9; }
 static void lease_sweep(void) { // lease nào không còn trang nào dùng thì buông
     for (u32 i = 0; i < lease_n;) { bool used = false; for (u32 k = 0; k < span_n && !used; k++) used = spans[k].fd == leases[i].fd; if (used) { i++; continue; } fcntl(leases[i].fd, F_SETLEASE, F_UNLCK); close(leases[i].fd); leases[i] = leases[--lease_n]; }
 }
+static void disk_forget(u64 a, u64 e); // nt_core_odia.h
 static void span_forget(u64 a, u64 e) {
-    bool hit = false;
+    bool hit = false; disk_forget(a, e);
     for (u32 i = 0; i < span_n;) {
         Span *o = &spans[i]; if (o->end <= a || o->at >= e) { i++; continue; }
         hit = true;
@@ -611,6 +612,7 @@ static void drop_pages(Region *r, u64 a, u64 e) { // bỏ nội dung, trang vẫ
     if (r->filed && mmap((void *)a, e - a, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) != MAP_FAILED) { region_apply(r, (a - r->base) / PG, (e - a) / PG); span_forget(a, e); }
     else madvise((void *)a, e - a, MADV_DONTNEED);
 }
+#include "nt_core_odia.h"
 static u64 offer_trim(int level UNUSED, void *who UNUSED) { // hàm dọn rẻ nhất: chương trình đã nói không cần. Từng MB một, thả vm_mu ở giữa cho VirtualAlloc của game chen vào
     enum { BIT = 1 << 20 }; u64 got = 0;
     for (bool more = true; more;) {
@@ -710,6 +712,10 @@ static u32 vm_alloc(u64 *addr, u64 size, u32 type, u32 prot) { // trả về mã
         }
     }
     UNLOCK(vm_mu);
+    static _Atomic int disk; if (atomic_load_explicit(&disk, memory_order_relaxed) < 2) { // chương trình nhỏ thì khỏi có luồng này
+        static bool forced; if (!atomic_load(&disk)) { const char *t = getenv("VIGIL_ODIA_THU"); forced = t && *t == '1'; atomic_store(&disk, 1); }
+        int one = 1; if ((forced || ram_held(RAM_GAME) > 256ull << 20) && atomic_compare_exchange_strong(&disk, &one, 2)) disk_start();
+    }
     return err;
 }
 // Trang con vừa bỏ [a, e) phải là 0 khi cấp lại. Trang của máy chỉ bỏ một phần thì không trả cho máy được: xóa bằng tay, quyền thật đặt lại ở region_apply.
@@ -2527,7 +2533,7 @@ F(GetSystemInfo) { *P(SysInfo, 0) = (SysInfo){ 9, 0, 4096, 0x10000, 0x7FFFFFFEFF
 #define f_GetNativeSystemInfo f_GetSystemInfo
 static void sys_ram(RamInfo *m) { // hỏi dồn (có game gọi mỗi khung) thì trả số cũ dưới 100 ms
     static RamInfo last; static u64 at; MUTEX(mu); struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); u64 now = (u64)t.tv_sec * 1000 + (u64)t.tv_nsec / 1000000 + 1;
-    LOCK(mu); if (!at || now - at > 100) { ram_info(&last); at = now; } *m = last; UNLOCK(mu);
+    LOCK(mu); if (!at || now - at > 100) { ram_info(&last); ram_guest(&last); at = now; } *m = last; UNLOCK(mu);
 }
 static void mem_info(u64 *total, u64 *avail, u64 *swap, u64 *swap_total) { RamInfo m; sys_ram(&m); *total = m.total; *avail = m.avail; *swap = m.swap_free; *swap_total = m.swap_total; }
 F(GlobalMemoryStatusEx) {

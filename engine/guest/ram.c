@@ -65,6 +65,8 @@ static void self_test(void) {
     HANDLE hh = HeapCreate(0, 0, 0); for (int i = 0; i < 60000; i++) { s[i] = HeapAlloc(hh, 0, 100 + i % 3000); memset(s[i], i, 100); } for (int i = 0; i < 60000; i++) if (i % 7) HeapFree(hh, 0, s[i]); HeapCompact(hh, 0); for (int i = 0; i < 60000; i += 7) same &= s[i][99] == (char)i; T("heap riêng", same && HeapDestroy(hh));
 
     MEMORYSTATUSEX m = { .dwLength = sizeof m }; T("GlobalMemoryStatusEx", GlobalMemoryStatusEx(&m) && m.ullTotalPhys > 256 * MB && m.ullAvailPhys <= m.ullTotalPhys && m.dwMemoryLoad <= 100 && m.ullTotalPageFile >= m.ullTotalPhys && m.ullAvailPageFile <= m.ullTotalPageFile);
+    { ULONGLONG kb = 0; T("RAM lắp trong máy không nhỏ hơn RAM báo cho chương trình, còn trống ít nhất vài MB", GetPhysicallyInstalledSystemMemory(&kb) && kb * 1024 >= m.ullTotalPhys && m.ullAvailPhys > 4 * MB); }
+    printf("A: báo cho chương trình %.0f MB, trống %.0f MB\n", (double)m.ullTotalPhys / MB, (double)m.ullAvailPhys / MB);
     PERFORMANCE_INFORMATION pi; T("GetPerformanceInfo", K32GetPerformanceInfo(&pi, sizeof pi) && pi.PageSize == 4096 && pi.PhysicalTotal * 4096 == m.ullTotalPhys && pi.CommitTotal <= pi.CommitLimit && pi.ThreadCount >= 1);
     HANDLE lo = CreateMemoryResourceNotification(LowMemoryResourceNotification), hi = CreateMemoryResourceNotification(HighMemoryResourceNotification); BOOL a = 9, c = 9;
     T("CreateMemoryResourceNotification", lo && hi && QueryMemoryResourceNotification(lo, &a) && QueryMemoryResourceNotification(hi, &c) && !(a && c)); T("chờ trên hai sự kiện khớp với hỏi thẳng", (WaitForSingleObject(lo, 0) == WAIT_OBJECT_0) == a && (WaitForSingleObject(hi, 0) == WAIT_OBJECT_0) == c); CloseHandle(lo); CloseHandle(hi);
@@ -185,10 +187,35 @@ static void mix(int secs, int many) {
     }
     HeapDestroy(priv); DeleteFileA(tape); printf("F: %ld sai\n", wrong); bad += wrong;
 }
+// mem.odia: một vùng lớn bị chuyển xuống ổ liên tục trong lúc nhiều luồng vẫn đọc, ghi, bỏ, cấp lại và đọc tệp thẳng vào. Mỗi luồng giữ sổ riêng cho phần của nó.
+enum { DW = 4, DPART = 48 << 20, DPAGE = 4096, DN = DPART / DPAGE };
+static char *darea; static LONG dwrong, dturn; static double dend;
+static DWORD WINAPI diver(LPVOID x) {
+    int me = (int)(INT_PTR)x; char *base = darea + (SIZE_T)me * DPART; static DWORD book[DW][DN]; DWORD *b = book[me], seed = (DWORD)me * 7919 + 17, n = 0; HANDLE f = CreateFileA(tape, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    for (DWORD i = 0; i < DN; i++) { b[i] = i * 2654435761u | 1; for (DWORD j = 0; j < DPAGE / 4; j += 64) ((DWORD *)(base + (SIZE_T)i * DPAGE))[j] = b[i]; }
+    while (now() < dend) {
+        seed = seed * 1664525 + 1013904223; DWORD i = (seed >> 8) % DN, what = (seed >> 3) % 64; volatile DWORD *p = (volatile DWORD *)(base + (SIZE_T)i * DPAGE);
+        for (DWORD j = 0; j < DPAGE / 4; j += 64) if (p[j] != b[i]) { if (InterlockedIncrement(&dwrong) < 5) printf("SAI luồng %d trang %lu chữ %lu: %08lx, phải là %08lx\n", me, i, j, p[j], b[i]); b[i] = p[j]; }
+        if (what < 40) { b[i] = seed; for (DWORD j = 0; j < DPAGE / 4; j += 64) p[j] = seed; }
+        else if (what < 42) { DWORD m = i + 40 < DN ? 40 : DN - i; VirtualFree((void *)p, (SIZE_T)m * DPAGE, MEM_DECOMMIT); if (!VirtualAlloc((void *)p, (SIZE_T)m * DPAGE, MEM_COMMIT, PAGE_READWRITE)) InterlockedIncrement(&dwrong); for (DWORD k = 0; k < m; k++) b[i + k] = 0; }
+        else if (what < 46) { DWORD got = 0, at = seed % 1000; SetFilePointer(f, (LONG)(at * DPAGE), NULL, FILE_BEGIN); if (!ReadFile(f, (void *)p, DPAGE, &got, NULL) || got != DPAGE) { if (InterlockedIncrement(&dwrong) < 5) printf("SAI ReadFile %lu\n", GetLastError()); } b[i] = at * 77 + 5; }
+        else if (what == 46) { DWORD old; VirtualProtect((void *)p, DPAGE, PAGE_READONLY, &old); Sleep(0); VirtualProtect((void *)p, DPAGE, PAGE_READWRITE, &old); }
+        else if (what == 47) Sleep(1);
+        n++;
+    }
+    for (DWORD i = 0; i < DN; i++) if (*(volatile DWORD *)(base + (SIZE_T)i * DPAGE) != b[i]) InterlockedIncrement(&dwrong);
+    CloseHandle(f); InterlockedExchangeAdd(&dturn, (LONG)n); return 0;
+}
+static void dive(int secs) {
+    char dir[MAX_PATH]; DWORD n; GetTempPathA(MAX_PATH, dir); sprintf(tape, "%sram_odia.bin", dir); HANDLE t[DW], f = CreateFileA(tape, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); static DWORD w[DPAGE / 4];
+    for (DWORD i = 0; i < 1000; i++) { for (DWORD j = 0; j < DPAGE / 4; j++) w[j] = i * 77 + 5; WriteFile(f, w, DPAGE, &n, NULL); } CloseHandle(f);
+    for (int r = 0; r < 2; r++) { darea = VirtualAlloc(NULL, (SIZE_T)DW * DPART, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE); dend = now() + secs * 500.0; for (int i = 0; i < DW; i++) t[i] = CreateThread(NULL, 0, diver, (LPVOID)(INT_PTR)i, 0, NULL); WaitForMultipleObjects(DW, t, TRUE, INFINITE); for (int i = 0; i < DW; i++) CloseHandle(t[i]); VirtualFree(darea, 0, MEM_RELEASE); }
+    DeleteFileA(tape); printf("G: %ld lượt đọc ghi trên vùng đang chuyển xuống ổ, %ld sai\n", dturn, dwrong); bad += dwrong;
+}
 int main(int argc, char **argv) {
     char k = argc > 1 ? argv[1][0] : 0; SetConsoleOutputCP(65001);
     if (k == 'a') hot_cold(argc > 2 ? atoi(argv[2]) : 2048, argc > 3 ? atoi(argv[3]) : 200, argc > 4 ? atoi(argv[4]) : 20);
-    else if (k == 'b') churn(); else if (k == 'c') load(argc > 2 ? atoi(argv[2]) : 256); else if (k == 'd') sleepers(); else if (k == 'f') mix(argc > 2 ? atoi(argv[2]) : 60, argc > 3 ? atoi(argv[3]) : 16); else if (k == 'e') squeeze(argc > 2 ? atoi(argv[2]) : 2000);
+    else if (k == 'b') churn(); else if (k == 'c') load(argc > 2 ? atoi(argv[2]) : 256); else if (k == 'd') sleepers(); else if (k == 'f') mix(argc > 2 ? atoi(argv[2]) : 60, argc > 3 ? atoi(argv[3]) : 16); else if (k == 'g') dive(argc > 2 ? atoi(argv[2]) : 10); else if (k == 'e') squeeze(argc > 2 ? atoi(argv[2]) : 2000);
     else { self_test(); printf("%d phép thử, %d sai\n", total, bad); }
     return bad;
 }
