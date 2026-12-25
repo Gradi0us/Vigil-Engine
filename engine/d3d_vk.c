@@ -399,6 +399,7 @@ static void cache_open(Dev *d) {
     free(p);
 }
 static void *cache_save(void *arg) {
+    extern void role_background(void) __attribute__((weak)); if (role_background) role_background();
     Dev *d = arg; size_t n = 0; u8 *p; char tmp[1240];
     if (d->cache && *cache_path && !d->vkGetPipelineCacheData(d->h, d->cache, &n, NULL) && n > cache_saved && n > 64 && (p = malloc(n))) {
         if (!d->vkGetPipelineCacheData(d->h, d->cache, &n, p)) {

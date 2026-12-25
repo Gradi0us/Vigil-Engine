@@ -162,7 +162,8 @@ static void proc_finished(Proc *p, int st) {
     atomic_store(&p->done, true);
     event_set(p->ev);
 }
-static void *proc_watch(void *a) { // một luồng nhỏ cho mỗi tiến trình được theo dõi, tới khi nó chết
+static void *proc_watch(void *a) {
+    extern void role_worker(void) __attribute__((weak)); if (role_worker) role_worker(); // một luồng nhỏ cho mỗi tiến trình được theo dõi, tới khi nó chết
     Proc *p = a; int st = 0;
     if (p->child) { while (waitpid((pid_t)p->pid, &st, 0) < 0 && errno == EINTR) {} char f[PATH_MAX]; snprintf(f, sizeof(f), "%s/p/%u", run_dir, p->pid); unlink(f); }
     else { int fd = rec_open(p->pid); if (fd >= 0) { file_lock(fd, F_RDLCK, true); close(fd); } }
@@ -725,6 +726,7 @@ static u32 pipe_accept(File *f) { // 0 là đã có khách
 }
 static void op_finish(IoOp *o, u32 err, u32 n) { io_done(o->f, o->ov, err, n); obj_put(&o->f->o); free(o); }
 static void *op_main(void *u) {
+    extern void role_worker(void) __attribute__((weak)); if (role_worker) role_worker();
     (void)u;
     for (;;) {
         struct pollfd q[256]; IoOp *at[256]; int n = 1;
@@ -780,6 +782,7 @@ int pipe_cancel(File *f, u64 ov) { // số việc đã hủy; ov 0 là tất c�
 // Ghi OVERLAPPED: gửi được bao nhiêu hay bấy nhiêu, phần còn lại giao cho một luồng riêng để người gọi không bị giữ
 typedef struct { File *f; u8 *data; size_t n, sent; u64 ov; u32 total; } Rest;
 static void *write_rest(void *a) {
+    extern void role_worker(void) __attribute__((weak)); if (role_worker) role_worker();
     Rest *r = a; ssize_t k = full_io(r->f->fd, r->data + r->sent, r->n - r->sent, true);
     sem_post(&r->f->pipe->w);
     bool ok = k == (ssize_t)(r->n - r->sent);

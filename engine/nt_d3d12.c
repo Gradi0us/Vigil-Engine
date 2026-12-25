@@ -284,6 +284,7 @@ static void settle(Device *dev) { // xử lý mọi việc GPU đã xong. dev->m
     if (any) pthread_cond_broadcast(&dev->cv);
 }
 static void *reaper_main(void *p) {
+    extern void role_worker(void) __attribute__((weak)); if (role_worker) role_worker();
     Lane *ln = p; Device *dev = ln->dev; int me = (int)(ln - dev->lane); VKD; sigset_t all; sigfillset(&all); pthread_sigmask(SIG_BLOCK, &all, NULL);
     LOCK(dev->mu);
     for (;;) {
@@ -1041,6 +1042,7 @@ static void pipe_build(Build *b) { // không giữ khóa nào
 }
 static void *pipe_main(void *p UNUSED) {
     sigset_t all; sigfillset(&all); pthread_sigmask(SIG_BLOCK, &all, NULL); if (nice(5) == -1) { } // nhường luồng của chương trình
+    extern void role_background(void) __attribute__((weak)); if (role_background) role_background();
     for (;;) { LOCK(pipes.mu); while (!pipes.head) pthread_cond_wait(&pipes.work, &pipes.mu); Build *b = pipes.head; pipes.head = b->next; if (!pipes.head) pipes.tail = &pipes.head; atomic_store(&b->pp->state, P_BUSY); UNLOCK(pipes.mu); pipe_build(b); }
     return NULL;
 }

@@ -115,6 +115,7 @@ void bc_block(VkFormat f, const u8 *s, u8 *o) {
 }
 typedef struct { VkFormat f; const u8 *s; u64 row; u32 w, h; u8 *d; u64 drow; _Atomic u32 next; } Job;
 static void *job_run(void *p) {
+    extern void role_worker(void) __attribute__((weak)); if (role_worker) role_worker();
     Job *j = p; const u32 bb = bc_bytes(j->f), tb = bc_texel(j->f), bh = (j->h + 3) / 4, bw = (j->w + 3) / 4; u8 px[128];
     for (u32 y; (y = atomic_fetch_add(&j->next, 8)) < bh;) for (u32 r = y; r < bh && r < y + 8; r++) for (u32 x = 0; x < bw; x++) {
         bc_block(j->f, j->s + r * j->row + (u64)x * bb, px); u32 nx = MIN(4u, j->w - x * 4) * tb, ny = MIN(4u, j->h - r * 4);

@@ -48,7 +48,8 @@ __attribute__((constructor)) void opt_init(void) {
     char s[1024]; snprintf(s, sizeof s, "%s", e);
     apply(s, 2);
 }
-void opt_live(char *line) { apply(line, 2); }
+extern void role_refresh(void) __attribute__((weak));
+void opt_live(char *line) { apply(line, 2); if (role_refresh) role_refresh(); }
 void opt_load(const char *path) {
     FILE *f = fopen(path, "re");
     char s[512];

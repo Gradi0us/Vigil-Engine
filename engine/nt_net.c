@@ -279,6 +279,7 @@ static Sock *sock_get(Cpu *c, u64 h) {
 // ---- luồng epoll ----
 static void pump(Sock *s);
 static void *engine_main(void *unused) {
+    extern void role_worker(void) __attribute__((weak)); if (role_worker) role_worker();
     (void)unused;
     struct epoll_event ev[64];
     pthread_setname_np(pthread_self(), "vg-net");

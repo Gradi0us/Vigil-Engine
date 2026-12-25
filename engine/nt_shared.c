@@ -28,6 +28,7 @@ static void update(void) {
     put_time(0x320, up / 15625000); // mỗi nhịp 15,625 ms, khớp với hệ số ở 0x04
 }
 static void *ticker(void *p) {
+    extern void role_worker(void) __attribute__((weak)); if (role_worker) role_worker();
     (void)p;
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);

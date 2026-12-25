@@ -198,7 +198,8 @@ static void rumble_mix(Device *d) {                   // giữ khoá: cộng cá
     screen_pad_rumble(d->pad, (u16)(MIN(low, 1) * 65535), (u16)(MIN(high, 1) * 65535));
 }
 static bool worker_on;
-static void *worker(void *p) {                        // chỉ sống khi có tay cầm đang mở: báo sự kiện và tắt rung đúng giờ, 125 lần mỗi giây
+static void *worker(void *p) {
+    extern void role_worker(void) __attribute__((weak)); if (role_worker) role_worker();                        // chỉ sống khi có tay cầm đang mở: báo sự kiện và tắt rung đúng giờ, 125 lần mỗi giây
     (void)p;
     for (;;) {
         int n = 0; Device *hold[8];

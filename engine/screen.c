@@ -307,6 +307,7 @@ void screen_pad_rumble(int i, u16 low, u16 high) {
 // "pad số nút down|up|press|giá-trị", "shot N" (chụp khung kế vào %d của VIGIL_SHOT), "frames" (in số khung và giờ)
 static _Atomic u64 shot_now;
 static void *live(void *path) {
+    extern void role_worker(void) __attribute__((weak)); if (role_worker) role_worker();
     long at = 0;
     for (;; usleep(20000)) {
         FILE *f = fopen(path, "r"); char line[128]; if (!f) continue;

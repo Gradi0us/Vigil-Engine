@@ -245,7 +245,9 @@ static void reg_changed(Key *k) { // đang giữ reg_mu
         *p = w->next; signal_handle(w->event); handle_close(w->event); free(w);
     }
 }
-static void *watch_main(void *u) { (void)u; for (;;) { nanosleep(&(struct timespec){ 0, 200000000 }, NULL); LOCK(reg_mu); if (watches) log_read(); UNLOCK(reg_mu); } return NULL; } // thay đổi do tiến trình khác: hỏi nhật ký 5 lần mỗi giây
+static void *watch_main(void *u) {
+    extern void role_worker(void) __attribute__((weak)); if (role_worker) role_worker();
+    (void)u; for (;;) { nanosleep(&(struct timespec){ 0, 200000000 }, NULL); LOCK(reg_mu); if (watches) log_read(); UNLOCK(reg_mu); } return NULL; } // thay đổi do tiến trình khác: hỏi nhật ký 5 lần mỗi giây
 
 // ---- handle và các hàm Reg* ----
 static Key *key_of(u64 h, Obj **hold, Key **alt) { // đang giữ reg_mu
