@@ -566,7 +566,8 @@ static void fence_poll(Fen *f) { // giữ f->mu: GPU đã chạy tới đâu
     if (k) memmove(f->sig, f->sig + k, (size_t)(f->nsig -= k) * sizeof *f->sig);
 }
 static void fence_sleep(Fen *f, u64 serial, u64 ns) { VkSemaphoreWaitInfo w = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1, .pSemaphores = &f->sem, .pValues = &serial }; f->vk->vkWaitSemaphores(f->vk->h, &w, ns); }
-static void *fence_thread(void *p) { // chỉ sống khi có sự kiện đang chờ một Signal đã nộp
+static void *fence_thread(void *p) {
+    extern void role_worker(void) __attribute__((weak)); if (role_worker) role_worker(); // chỉ sống khi có sự kiện đang chờ một Signal đã nộp
     Fen *f = p; pthread_mutex_lock(&f->mu); fence_poll(f);
     while (f->nsig && f->wait) { u64 at = f->sig[0].serial; pthread_mutex_unlock(&f->mu); fence_sleep(f, at, 1000000000); pthread_mutex_lock(&f->mu); fence_poll(f); }
     f->watched = false; pthread_mutex_unlock(&f->mu); ob_drop(f); return NULL;

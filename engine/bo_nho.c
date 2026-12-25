@@ -368,6 +368,7 @@ static void cold_step(const RamInfo *s, int level, i64 t) {
 // ======== luồng nền ========
 
 static void *ram_main(void *unused) {
+    extern void role_background(void) __attribute__((weak)); if (role_background) role_background();
     (void)unused;
     prctl(PR_SET_NAME, "vg-ram"); tidier = true;
     prctl(PR_SET_TIMERSLACK, 1000ul); // các lần nghỉ giữa hai miếng chỉ vài chục µs

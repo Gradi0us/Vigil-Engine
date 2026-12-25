@@ -989,6 +989,7 @@ static VkPipelineLayout ahead_layout(Dev *d, const VkDescriptorSetLayout *set, u
     ah.lay[ah.nlay].key = key; ah.lay[ah.nlay++].h = h; return h;
 }
 static void *ahead_loop(void *arg) {
+    extern void role_background(void) __attribute__((weak)); if (role_background) role_background();
     (void)arg; pthread_mutex_lock(&ah.mu);
     for (;;) {
         Job *j = ah.head; if (!j) { pthread_cond_wait(&ah.work, &ah.mu); continue; }

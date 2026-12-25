@@ -462,6 +462,7 @@ static void aa_latency(AAudioStream *s) {
     } else ring_latency(aa.getBuffer(s), (int)ring.level);
 }
 static void *aa_opener(void *arg) {
+    extern void role_worker(void) __attribute__((weak)); if (role_worker) role_worker();
     static const int tries[][2] = { { AAUDIO_SHARING_MODE_EXCLUSIVE, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY }, { AAUDIO_SHARING_MODE_SHARED, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY }, { AAUDIO_SHARING_MODE_SHARED, AAUDIO_PERFORMANCE_MODE_NONE } };
     AAudioStream *s = NULL; (void)arg;
     for (int i = 0; i < 3 && !s; i++) s = aa_open(tries[i][0], tries[i][1]);
@@ -506,6 +507,7 @@ static bool run_aaudio(void) { // false: máy không mở được
 #endif
 
 static void *device_main(void *arg) {
+    extern void role_worker(void) __attribute__((weak)); if (role_worker) role_worker();
     (void)arg;
     setpriority(PRIO_PROCESS, 0, -16); // không được cũng không sao
     for (;;) {

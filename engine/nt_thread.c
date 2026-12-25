@@ -607,7 +607,9 @@ static void alarm_insert(Alarm *a) {
     heap_fix(heap_n, a);
 }
 static void alarm_remove(Alarm *a) { int i = a->at; if (!i) return; Alarm *last = heap[heap_n--]; atomic_store_explicit(&a->at, 0, memory_order_relaxed); if (last != a) heap_fix(i, last); }
+extern void role_worker(void);
 static void *alarm_main(void *unused) {
+    role_worker();
     (void)unused;
     in_alarm = true; prctl(PR_SET_NAME, "vg-alarm"); prctl(PR_SET_TIMERSLACK, 1);
     for (;;) {
@@ -752,7 +754,7 @@ void thread_priority_class(u32 cls) { // SetPriorityClass (nt_core.c) gọi
 // Ba chặng: chạy, dọn FLS, báo DllMain. ExitThread gọi ở chặng nào cũng nhảy về đây rồi sang chặng kế
 static void set_code(ThreadObj *o, u32 v) { lock(&big); if (!o->done && !o->killed) o->code = v; unlock(&big); }
 static void run_stages(ThreadObj *o) {
-    Thread *t = o->t; core_child();
+    Thread *t = o->t;
     sigsetjmp(o->exit_jb, 0);
     o->can_jump = true;
     t->frames = NULL; t->cpu.unwind = NULL; t->cpu.stop = 0;
@@ -784,10 +786,13 @@ static void thread_done(ThreadObj *o) {
     if (!o->host && (atomic_fetch_sub(&awake, 1), atomic_fetch_sub(&live, 1)) == 1) process_exit(o->code); // luồng cuối cùng kết thúc thì tiến trình kết thúc
 }
 void modules_forget(Thread *t) __attribute__((weak)); // pe.c: bỏ t khỏi danh sách và trả TLS tĩnh của nó, không gọi DllMain
+static void pool_worker(void *);
 static void *thread_main(void *p) {
     Thread *t = p; ThreadObj *o = t->obj;
     self = t;
     pthread_attr_t at; void *low; size_t room; if (!pthread_getattr_np(pthread_self(), &at)) { if (!pthread_attr_getstack(&at, &low, &room)) o->host_low = (u64)low; pthread_attr_destroy(&at); }
+    if (o->native && o->native != pool_worker) role_worker();
+    else core_child();
     o->tid = (int)syscall(SYS_gettid);
     prctl(PR_SET_TIMERSLACK, 1);
     seh_thread_signals();
@@ -1591,7 +1596,6 @@ typedef struct Watch { Waiter wt; Alarm alarm; Work *w; Obj *obj; i64 deadline; 
 typedef struct Idle { struct Idle *next; _Atomic u32 wake; } Idle;
 typedef struct { Work *w; u64 event, sem, mutex, cs, lib; u32 sem_n; } Instance; // PTP_CALLBACK_INSTANCE
 
-static void pool_worker(void *);
 static void watch_again(Work *w);
 static void io_done_end(Work *io);
 static void pool_grow(Alarm *a);

@@ -71,6 +71,7 @@ static void watch_answer(DirWatch *w, u32 err) { // đang giữ dir_mu
     if (fn) { ((Ov *)ov)->bytes = n; atomic_store((_Atomic u64 *)&((Ov *)ov)->internal, to_status(err)); thread_queue_apc(t, fn, 3, (u64[]){ err, n, ov }); obj_put(t); } else io_done(w->f, ov, err, n);
 }
 static void *dir_watch_main(void *a UNUSED) {
+    extern void role_worker(void) __attribute__((weak)); if (role_worker) role_worker();
     for (;;) {
         struct pollfd p[257]; int n = 1; p[0] = (struct pollfd){ watch_bell, POLLIN, 0 };
         LOCK(dir_mu); for (DirWatch *w = dir_watches; w && n < 257; w = w->next) if (w->ov || w->signal) p[n++] = (struct pollfd){ w->fd, POLLIN, 0 }; UNLOCK(dir_mu);

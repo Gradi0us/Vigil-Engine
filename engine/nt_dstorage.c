@@ -123,6 +123,7 @@ static void job_run(Job *j) {
     Batch *b = j->b; free(j); batch_step(b);
 }
 static void *job_main(void *p UNUSED) {
+    extern void role_worker(void) __attribute__((weak)); if (role_worker) role_worker();
     for (;;) {
         pthread_mutex_lock(&job_mu); while (!jobs) pthread_cond_wait(&job_cv, &job_mu);
         Job *j = jobs; if (!(jobs = j->next)) jobs_end = &jobs; pthread_mutex_unlock(&job_mu); job_run(j);
