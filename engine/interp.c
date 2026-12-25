@@ -465,7 +465,14 @@ static bool xrstor(Cpu *c, u64 p) { // false: #GP
     return true;
 }
 
+// RDTSC chạy 2,5 tỉ nhịp mỗi giây. Trên ARM lấy từ đồng hồ của chip, để mã dịch thẳng (jit.c) và chỗ này luôn cho cùng một dãy số
+#ifdef __aarch64__
+u64 tsc_step(void);
+u64 tsc_step(void) { static _Atomic u64 step; u64 s = atomic_load_explicit(&step, memory_order_relaxed), f; if (!s) { __asm__("mrs %0, cntfrq_el0" : "=r"(f)); s = (u64)(((unsigned __int128)2500000000ull << 32) / f); atomic_store_explicit(&step, s, memory_order_relaxed); } return s; }
+static u64 tsc(void) { u64 t; __asm__ volatile("isb\nmrs %0, cntvct_el0" : "=r"(t)); return (u64)((unsigned __int128)t * tsc_step() >> 32); }
+#else
 static u64 tsc(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); u64 ns = (u64)t.tv_sec * 1000000000ull + (u64)t.tv_nsec; return ns * 5 / 2; }
+#endif
 
 static u32 crc32c(u32 crc, u64 v, int n) {
     static const u32 t[16] = { 0x00000000, 0x105ec76f, 0x20bd8ede, 0x30e349b1, 0x417b1dbc, 0x5125dad3, 0x61c69362, 0x7198540d,

@@ -263,7 +263,41 @@ static void gen_insn(int only) {
 static void lea(int r, int off) { b1(0x48 | (r > 7 ? 4 : 0)); b1(0x8d); b1(0x80 | (r & 7) << 3 | RBX); b4(off); } // lea r, [rbx + off]
 static void movi(int r, u32 v) { if (r > 7) b1(0x41); b1(0xb8 | (r & 7)); b4(v); }
 
+static Cpu base;
+static void sys_case(void) { // các lệnh của công tắc cpu.goc
+    switch (rnd(4)) {
+    case 0: { // lệnh bit trên bộ nhớ, chỉ số trong thanh ghi hay hằng số, có và không có LOCK
+        int w = rnd(2), op = 4 + rnd(4), lk = op != 4 && rnd(2), off = rnd(4) ? rnd(16) * 8 : rnd(128);
+        if (rnd(3)) { // chỉ số có dấu từ -512 tới 511
+            b1(0x81); b1(0xe1); b4(1023); B("\x48\x81\xe9"); b4(512); // and ecx, 1023; sub rcx, 512
+            if (lk) b1(0xf0);
+            if (w) b1(0x48);
+            b1(0x0f); b1(0x83 | op << 3); b1(0x80 | RCX << 3 | RBX); b4(off);
+        } else { if (lk) b1(0xf0); if (w) b1(0x48); b1(0x0f); b1(0xba); b1(0x80 | op << 3 | RBX); b4(off); b1(rnd(256)); }
+        taint = (taint & Z_) | S_ | O_ | P_;
+        break;
+    }
+    case 1: lea(RSP, 0); b1(0x25); b4((i32)0xfffffbff); if (rnd(8) == 0) { b1(0x0d); b4(0x400); } B("\x50\x9d"); // and eax, bỏ DF; push rax; popf
+        if (rnd(2)) B("\x9c\x5a"); else { B("\x0f\x92\xc2\x9c\x5a"); }  // pushf; pop rdx
+        b1(0xfc); taint = 0;
+        break;
+    case 2: { // stmxcsr và ldmxcsr quanh một giá trị khác, có khi đổi cả cách làm tròn
+        u32 v = 0x1f80 | rnd(64) | (rnd(3) ? base.mxcsr & 0xe040 : rnd(4) << 13 | (rnd(2) ? 0x8040 : 0));
+        b1(0xc7); b1(0x83); b4(256); b4((i32)v); B("\x0f\xae\x93"); b4(256); B("\x0f\xae\x9b"); b4(260); // mov [rbx+256], v; ldmxcsr; stmxcsr [rbx+260]
+        b1(0xc7); b1(0x83); b4(264); b4((i32)(base.mxcsr & 0xffff)); B("\x0f\xae\x93"); b4(264);
+        break;
+    }
+    case 3: { // sbb, adc cỡ nhỏ, cờ dùng ngay
+        int sbb = rnd(2) * 8, sz = rnd(2), m = 0xc0 | (int)rnd(3) << 3 | (int)rnd(3); b1(0x01); b1(0xc8);
+        if (sz) b1(0x66);
+        b1(0x10 | sbb | sz); b1(rnd(3) ? m : 0x43 | (m & 0x38)); if (p[-1] < 0xc0) b1(rnd(64));
+        b1(0x0f); b1(0x90 | rnd(16)); b1(0xc2); taint = 0;
+        break;
+    }
+    }
+}
 static void gen_special(void) {
+    if (!rnd(4)) { sys_case(); return; }
     switch (rnd(fp ? 10 : 12)) {
     case 0: { // lệnh chuỗi
         static const u8 o[] = { 0xa4, 0xaa, 0xac, 0xa6, 0xae };

@@ -149,6 +149,8 @@ bool jit_run(Cpu *c, bool call);
 void jit_drop(u64 at, u64 bytes);
 void jit_out(Cpu *c, bool out);
 void jit_thread_free(Cpu *c);
+int native_getter(void *fn) __attribute__((weak));                   // nt_d3d12.c: hàm chỉ trả một ô 8 byte của đối tượng thì cho biết ô đó ở đâu, 0 là không phải
+static bool tsc_self;                                                   // chip có CNTVCTSS: đọc đồng hồ mà tự giữ thứ tự
 bool native_draw(u32 k) __attribute__((weak));                     // run.c: cửa của danh sách lệnh vẽ. Phép thử riêng bộ dịch không có run.c
 const char *native_info(u32 k, void **fn);                      // run.c: tên và hàm C của một cửa API, NULL nếu phải đi đường chậm
 
@@ -832,13 +834,23 @@ static void load_carry(bool inv) {
     to_canon();
     if (inv) { logi(4, 2, 3, RNZ, FC); w(A_MSR_NZCV | 3); nat = N_SUB; } else { w(A_MSR_NZCV | RNZ); nat = N_ADD; }
 }
+static bool direct;                                                     // công tắc cpu.goc
 static bool adc(const Insn *i) {
     int sz = i->size;
-    if (sz < 4 || i->lock) return false;
+    if (i->lock || (sz < 4 && !direct)) return false;
     if (has_mem(i)) E = ea(i, LG(sz));
     int a = dst(i, 0), b = src(i, 1), d = i->dk == K_R ? G(i->d) : 2;
     bool sub = i->op == O_SBB;
     load_carry(sub);
+    if (sz < 4) { // tính hai lần: một lần lấy kết quả, một lần dời lên đỉnh thanh ghi để lấy cờ
+        int n = sz * 8;
+        if (LO) { bf(A_UBFM, 4, 2, a, n, n - 1); bf(A_UBFM, 4, 3, b, n, n - 1); if (!sub) logi(4, 1, 3, 3, (1u << (32 - n)) - 1); } // cộng: lấp đầy 1 cho nhớ chạy qua
+        r3(sub ? A_SBC : A_ADC, 0, a, b); put(i, 0);
+        if (!LO) return true;
+        r3(sub ? A_SBCS : A_ADCS, 2, 2, 3); made(sub ? N_SUB : N_ADD); set_pf(0);
+        if (LO & LZ) { to_canon(); nat = N_NONE; r3s(A_ADDS, ZR, ZR, 0, LSL, 32 - n); cset(3, EQ); bfi(4, RNZ, 3, 30, 1); } // phần thấp có thể còn 1
+        return true;
+    }
     if (d == 2) { // ghi trước rồi mới đặt cờ: lượt ghi vấp trang cấm thì CF cũ phải còn để chạy lại
         r3((sub ? A_SBC : A_ADC) | SF(sz), 2, a, b); put(i, 2);
         if (LO) { r3((sub ? A_SBCS : A_ADCS) | SF(sz), LO & LP ? RPF : ZR, a, b); made(sub ? N_SUB : N_ADD); }
@@ -1081,11 +1093,39 @@ static bool divs(const Insn *i) {
     slow_done(from);
     return true;
 }
+// BT, BTS, BTR, BTC trên bộ nhớ khi có LOCK, hoặc khi chỉ số bit nằm trong thanh ghi: chỉ số có dấu và trỏ được ra ngoài ô
+static bool bit_mem(const Insn *i) {
+    int sz = i->size, lg = LG(sz), op = i->op, from = ncold, c = (int)i->imm & (sz * 8 - 1); bool reg = i->sk == K_R;
+    if (sz < 4 || i->dk != K_M || (i->lock && !lse) || (reg && i->a32)) return false;
+    if (TH) to_canon();
+    E = ea(i, 0); int at_ = ea_reg(E);
+    if (reg) {
+        shi(sz, ASR, 3, G(i->s), lg + 3);
+        if (sz == 8) r3s(A_ADD | SF(8), TA, at_, 3, LSL, 3); else r3(A_ADD | SF(8) | 1u << 21 | 6u << 13 | 2u << 10, TA, at_, 3); // add x16, at, w3, sxtw #2
+        at_ = TA;
+    }
+    if (op != O_BT) { if (reg) { mov_imm(4, 1, 1); r3(A_LSLV | SF(sz), 1, 1, G(i->s)); } else mov_imm(sz, 1, 1ull << c); }
+    if (i->lock) {
+        ubfx(3, at_, 0, lg); slow(cbz(4, true, 3));                      // lệch hàng: để execute() lo
+        r3((op == O_BTS ? A_LDSETAL : op == O_BTR ? A_LDCLRAL : A_LDEORAL) | (u32)lg << 30, 0, at_, 1);
+    } else {
+        E = (Ea){ at_, -1, 0, 0, false }; ld(lg, 0);
+        if (op != O_BT) { r3((op == O_BTS ? A_ORR : op == O_BTR ? A_BIC : A_EOR) | SF(sz), 2, 0, 1); st(lg, 2); }
+    }
+    if (LO) {
+        if (reg) r3(A_LSRV | SF(sz), 3, 0, G(i->s)); else ubfx(3, 0, c, 1);
+        if (TH) put_cf(3); else bf(A_UBFM, 4, RNZ, 3, 3, 0);
+        canon = true; nat = N_NONE;
+    }
+    slow_done(from);
+    return true;
+}
 static bool bits(const Insn *i) {
     int sz = i->size, op = i->op;
     switch (op) {
     case O_BT: case O_BTS: case O_BTR: case O_BTC: {
-        if (i->lock || sz < 4 || (i->dk == K_M && i->sk != K_I)) return false;
+        if (i->lock || (i->dk == K_M && i->sk != K_I)) return direct && bit_mem(i);
+        if (sz < 4) return false;
         if (LO) { if (TH) to_canon(); }
         if (has_mem(i)) E = ea(i, LG(sz));
         int a = dst(i, 0), c = (int)i->imm & (sz * 8 - 1);
@@ -1275,6 +1315,15 @@ static bool native(const Insn *i) { // cửa API: gọi thẳng hàm C, không q
         pop(TA); ret_host();
         return true;
     }
+    if (direct && !strcmp(name, "TlsGetValue")) {                       // như nt_thread.c: 64 ô đầu nằm ngay trong TEB, và xoá lỗi cũ
+        const int ix = G(RCX);
+        addi(4, true, true, ZR, ix, 64); u32 *far_ = fwd(bcond(CS));
+        cpu_ld(3, 1, offsetof(Cpu, gs)); mem(0, 0, 2, ZR, (Ea){ 1, -1, 0, 0x68, true });
+        r3(A_ADD | SF(8) | 1u << 21 | 2u << 13 | 3u << 10, 1, 1, ix); mem(0, 1, 3, G(RAX), (Ea){ 1, -1, 0, 0x1480, true }); // add x1, x1, w, uxtw #3
+        pop(TA); ret_host(); bind(far_);
+    }
+    int field = direct && native_getter ? native_getter(fn) : 0;
+    if (field) { mem(0, 1, 3, G(RAX), (Ea){ G(RCX), -1, 0, field, true }); pop(TA); ret_host(); return true; }
     if (lock_api(name, fn)) return true;
     if (st_native_d3d != st_native && native_draw && native_draw((u32)i->imm)) { u64 was = st_native; st_native = st_native_d3d; gate_to(fn); st_native = was; return true; }
     gate_to(fn);
@@ -1462,6 +1511,55 @@ static void x_guard(u64 rip) {
     cold[ncold++] = (Cold){ .site = fwd(cbz(4, true, 1)), .rip = rip, .what = C_XIN };
     xtop = mtop = xtop0; xtag = mtag = xtag0; xsgl = 0; xdead = false;
 }
+// Lệnh hệ thống mà chương trình thường gọi nhiều lần mỗi khung: đúng từng bước như execute() ở interp.c
+u64 tsc_step(void);                                                     // interp.c
+static bool system_op(const Insn *i) {
+    if (!direct) return false;
+    int sz = i->size, from = ncold;
+    switch (i->op) {
+    case O_RDTSC: case O_RDTSCP:
+        if (tsc_self) w(0xd53be0c0); else { w(0xd5033fdf); w(0xd53be040); }  // CNTVCTSS, hoặc ISB rồi CNTVCT: không đọc giờ sớm hơn lệnh trước
+        lit_load(1, tsc_step(), 0, false);
+        r3(A_MADD | SF(8) | ZR << 10, 2, 0, 1); r3(A_UMULH, 3, 0, 1); r3(A_EXTR | SF(8) | 1u << 22 | 32u << 10, 0, 3, 2);
+        mov(4, G(RAX), 0); shi(8, LSR, G(RDX), 0, 32); if (i->op == O_RDTSCP) mov(4, G(RCX), ZR);
+        return true;
+    case O_STMXCSR: // cờ ngoại lệ của máy: IOC DZC OFC UFC IXC ở bit 0..4; của x86: IE DE ZE OE UE PE
+        E = ea(i, 2);
+        w(0xd53b4420); logi(4, 0, 1, 0, 0x1e); ubfx(0, 0, 0, 1); r3s(A_ORR, 0, 0, 1, LSL, 1);
+        cpu_ld(2, 1, offsetof(Cpu, mxcsr)); r3(A_ORR, 0, 0, 1); cpu_st(2, 0, offsetof(Cpu, mxcsr));
+        st(2, 0);
+        return true;
+    case O_LDMXCSR: // chỉ khi cách làm tròn, FTZ và DAZ vẫn như đang đặt; đổi thì execute() lo FPCR
+        if (TH) to_canon();
+        if (nat == N_FCMP) nat = N_NONE;                                  // lối phụ không dựng lại được NZCV kiểu so số thực
+        E = ea(i, 2); ld(2, 0);
+        cpu_ld(2, 1, offsetof(Cpu, mxcsr)); r3(A_EOR, 1, 0, 1); logi(4, 0, 2, 1, 0xe000); logi(4, 0, 1, 1, 0x40); r3(A_ORR, 1, 1, 2);
+        slow(cbz(4, true, 1));
+        ubfx(0, 0, 0, 16); cpu_st(2, 0, offsetof(Cpu, mxcsr)); w(0xd51b4420 | ZR);
+        slow_done(from);
+        return true;
+    case O_PUSHF:
+        if (sz != (int)WORD) return false;
+        to_canon();
+        mov_imm(4, 1, 0x202); ubfx(3, RNZ, 29, 1); bfi(4, 1, 3, 0, 1);
+        parity(0); logi(4, 2, 0, 0, 1); bfi(4, 1, 0, 2, 1);
+        ubfx(3, RNZ, 30, 2); bfi(4, 1, 3, 6, 2); ubfx(3, RNZ, 28, 1); bfi(4, 1, 3, 11, 1);
+        cpu_ld(2, 3, offsetof(Cpu, df)); bfi(4, 1, 3, 10, 1);
+        push(1);
+        return true;
+    case O_POPF:
+        if (sz != (int)WORD) return false;
+        pop(0);
+        if (LO) {
+            ubfx(1, 0, 6, 2); bf(A_UBFM, 4, RNZ, 1, 2, 1); bfi(4, RNZ, 0, 29, 1); ubfx(1, 0, 11, 1); bfi(4, RNZ, 1, 28, 1);
+            ubfx(1, 0, 2, 1); logi(4, 2, RPF, 1, 1);
+        }
+        nat = N_NONE; canon = true;
+        ubfx(1, 0, 10, 1); cpu_st(2, 1, offsetof(Cpu, df));
+        return true;
+    }
+    return false;
+}
 static bool bcd_near;                                                   // khối có DAA, AAA...: các phép tính byte phải để lại AF, việc của execute32()
 static bool integer(const Insn *i) {
     int sz = i->size, lg = LG(sz);
@@ -1604,6 +1702,7 @@ static bool integer(const Insn *i) {
         if (i->op == O_CLC) logi(4, 0, RNZ, RNZ, ~(u32)FC); else logi(4, i->op == O_STC ? 1 : 2, RNZ, RNZ, FC);
         return true;
     case O_CLD: cpu_st(2, ZR, offsetof(Cpu, df)); return true;
+    case O_RDTSC: case O_RDTSCP: case O_STMXCSR: case O_LDMXCSR: case O_PUSHF: case O_POPF: return system_op(i);
     case O_MOVS: case O_STOS: return string(i);
     case O_NOP: // PAUSE: ISB làm chip nghỉ vài chục nhịp, YIELD thì phần lớn chip bỏ qua. Cứ 64 lần thì vào execute() để báo spin_pause()
         if (i->rep == 2 && i->len == 2) {
@@ -3581,6 +3680,7 @@ bool jit_init(void) {
         low_off = got == 1 ? -256 : 0;
     }
     lock_fast = opt_on(OPT_CPU_LOCK);
+    direct = opt_on(OPT_CPU_DIRECT); tsc_self = getauxval(AT_HWCAP2) >> 19 & 1; // HWCAP2_ECV
     rcpc3 = rcpc2 && getauxval(AT_HWCAP2) >> 46 & 1 && opt_on(OPT_CPU_L3); // HWCAP2_LRCPC3
     tso_mode = !rcpc || (mode && !strcmp(mode, "dmb")) ? TSO_DMB : mode && !strcmp(mode, "stlr") ? TSO_STLR : TSO_RCPC;
     strict = getenv("VG_TSO_STRICT") != NULL || !opt_on(OPT_CPU_FENCE); vloose = opt_on(OPT_CPU_VEC) && !strict;
@@ -3591,7 +3691,7 @@ bool jit_init(void) {
     if (!waiting || !page_head || pipe2(probe_fd, O_CLOEXEC | O_NONBLOCK)) return false;
     if (!map_space()) return false;
     if (opt_on(OPT_CPU_CACHE)) {
-        u64 o[] = { split, gate_light, vloose, lse, crc, aes, pmull, sha2, (u64)tso_mode, (u64)low_off, rcpc2, rcpc3, strict, tidy, cpu_avx, wow_on, opt_on(OPT_CPU_FENCE), opt_on(OPT_CPU_RET), opt_on(OPT_CPU_FUSE), opt_on(OPT_CPU_IDIOM), opt_on(OPT_CPU_X87),
+        u64 o[] = { split, gate_light, vloose, lse, crc, aes, pmull, sha2, (u64)tso_mode, (u64)low_off, rcpc2, rcpc3, strict, tidy, cpu_avx, wow_on, opt_on(OPT_CPU_FENCE), opt_on(OPT_CPU_RET), opt_on(OPT_CPU_FUSE), opt_on(OPT_CPU_IDIOM), opt_on(OPT_CPU_X87), direct, tsc_self,
                     st_exit - (u64)space - (u64)rx, st_look - st_exit, st_help - st_exit, st_helpx - st_exit, st_miss - st_exit, st_full - st_exit, st_native - st_exit, st_native_d3d - st_exit, st_return - st_exit, st_strings_end - st_exit };
         cache_start(cache_hash(sizeof(Block) + sizeof(Slot), o, sizeof o)); caching = true; opt_unit(OPT_CPU_CACHE, "lệnh x86");
     }
@@ -3819,7 +3919,7 @@ void jit_try(const char *how) { // để đo: đổi cách giữ thứ tự ngay
         pthread_mutex_unlock(&mu); return;
     }
     pthread_mutex_lock(&mu); caching = false;
-    if (!strncmp(how, "vecto=", 6)) vloose = how[6] == '1'; else if (!strncmp(how, "l3=", 3)) rcpc3 = how[3] == '1' && getauxval(AT_HWCAP2) >> 46 & 1; else if (!strncmp(how, "khoa=", 5)) lock_fast = how[5] == '1'; else { tso = strcmp(how, "none"); tso_mode = !strcmp(how, "dmb") ? TSO_DMB : !strcmp(how, "stlr") ? TSO_STLR : TSO_RCPC; }
+    if (!strncmp(how, "vecto=", 6)) vloose = how[6] == '1'; else if (!strncmp(how, "l3=", 3)) rcpc3 = how[3] == '1' && getauxval(AT_HWCAP2) >> 46 & 1; else if (!strncmp(how, "goc=", 4)) direct = how[4] == '1'; else if (!strncmp(how, "khoa=", 5)) lock_fast = how[5] == '1'; else { tso = strcmp(how, "none"); tso_mode = !strcmp(how, "dmb") ? TSO_DMB : !strcmp(how, "stlr") ? TSO_STLR : TSO_RCPC; }
     pthread_mutex_unlock(&mu); jit_flush();
 }
 void jit_map(FILE *f);

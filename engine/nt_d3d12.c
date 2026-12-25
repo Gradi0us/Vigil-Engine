@@ -559,6 +559,8 @@ F(res_Unmap) { Res *r = P(Res, 0); res_sync(r, true); return 0; }
 F(res_GetDesc) { memcpy(P(void, 1), &P(Res, 0)->d, 56); return arg(c, 1); }
 F(res_GetDesc1) { memset(P(void, 1), 0, 72); memcpy(P(void, 1), &P(Res, 0)->d, 64); return arg(c, 1); }
 F(res_GetGPUVirtualAddress) { return P(Res, 0)->va; }
+int native_getter(void *fn);
+int native_getter(void *fn) { u64 (*f)(Cpu *) = f_res_GetGPUVirtualAddress; return !memcmp(&f, &fn, sizeof fn) ? (int)offsetof(Res, va) : 0; } // jit.c đọc thẳng ô này
 F(res_GetHeapProperties) { Res *r = P(Res, 0); if (P(void, 1)) { memcpy(P(void, 1), &r->hp, 20); P(HeapProps, 1)->create = P(HeapProps, 1)->visible = 1; } if (P(u32, 2)) *P(u32, 2) = r->hflags; return D3D_OK; }
 F(heap_GetDesc) { memcpy(P(void, 1), &P(MemHeap, 0)->d, sizeof(HeapDesc)); return arg(c, 1); }
 F(notimpl) { return E_NOTIMPL; }

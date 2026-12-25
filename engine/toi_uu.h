@@ -33,6 +33,7 @@
     X(CPU_D3DGATE, "cpu.cuahinh",  0, 0, "ra khỏi hàm ghi lệnh vẽ Direct3D 12 chỉ giữ thứ tự của cờ dừng, không đợi mọi lần đọc trước đó về đủ") \
     X(CPU_L3,      "cpu.l3",       0, 0, "chip có LRCPC3 thì đọc ghi véc tơ bằng LDAPUR, STLUR: vẫn đủ thứ tự x86 mà không tốn lệnh rào") \
     X(CPU_LOCK,    "cpu.khoa",     0, 0, "lấy và nhả critical section, SRW ngay trong mã dịch; tắc khóa mới gọi hàm C") \
+    X(CPU_DIRECT,  "cpu.goc",      0, 0, "dịch thẳng các lệnh hệ thống và lệnh bit hay gặp, đọc thẳng ô mà hàm API một dòng trả về, thay vì gọi hàm C") \
     X(CPU_VEC,     "cpu.vecto",    0, 0, "trong một dãy chép véc tơ cùng địa chỉ gốc chỉ rào một lần; khác nơi, đọc ghi thường, gọi hàm và rẽ nhánh thì vẫn giữ đủ thứ tự") \
     X(CPU_X87,     "cpu.x87",      0, 0, "dịch thẳng phép tính x87 của EXE 32 bit thay vì gọi hàm") \
     X(CPU_SPLIT,   "cpu.tach",     0, 0, "xếp đường chính của các khối mã sát nhau, lối phụ và bảng tra để riêng, cho bộ nạp lệnh đỡ hụt") \
