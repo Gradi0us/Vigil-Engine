@@ -401,8 +401,21 @@ static Res *va_look(Device *dev, u64 va, u64 *off) {
     for (int i = lo - 1; i >= 0 && i >= lo - 8; i--) { u64 at = RLX(t->e[i].lo); if (va - at < RLX(t->e[i].n)) { *off = va - at; return RLX(t->e[i].r); } } // buffer đặt chồng lên nhau: lấy cái gần nhất còn chứa được
     return NULL;
 }
+// Mỗi luồng nhớ vài buffer vừa tra cùng số hiệu của sổ lúc đó: số hiệu chưa đổi thì câu trả lời cũ còn đúng, khỏi rào. Chỉ nhớ khi buffer tìm được là
+// buffer bắt đầu gần va nhất, và chỉ trong khoảng tới buffer kế: có buffer đặt chồng thì vẫn ra đúng cái như khi tra sổ.
+typedef struct { Device *dev; u32 seq; u64 lo, n; Res *r; } VaNear; static _Thread_local VaNear va_near[64];
+static void va_keep(Device *dev, u64 va, u32 s, VaNear *q) {
+    VaTab *t = RLX(dev->va); if (!t) return; int lo = 0, n = MIN(RLX(dev->va_n), t->cap), hi = n;
+    while (lo < hi) { int m = (lo + hi) / 2; if (RLX(t->e[m].lo) <= va) lo = m + 1; else hi = m; }
+    if (!lo) return;
+    VaNear a = { dev, s, RLX(t->e[lo - 1].lo), RLX(t->e[lo - 1].n), RLX(t->e[lo - 1].r) }; if (va - a.lo >= a.n) return;
+    if (lo < n) a.n = MIN(a.n, RLX(t->e[lo].lo) - a.lo);
+    atomic_thread_fence(memory_order_acquire); if (RLX(dev->va_seq) == s) *q = a;
+}
 static Res *va_find(Device *dev, u64 va, u64 *off) { // địa chỉ GPU -> buffer chứa nó
     if (!va) return NULL;
+    const bool near = opt_on(OPT_GPU_NEAR); VaNear *q = &va_near[(va >> 16 ^ va >> 22) & 63];
+    if (near) { const u32 s = RLX(dev->va_seq); if (q->dev == dev && q->seq == s && va - q->lo < q->n) { *off = va - q->lo; return q->r; } atomic_thread_fence(memory_order_acquire); if (!(s & 1)) va_keep(dev, va, s, q); }
     for (int k = opt_on(OPT_GPU_LOOK) ? 64 : 0; k > 0; k--) {
         u32 s = RLX(dev->va_seq); atomic_thread_fence(memory_order_acquire); if (s & 1) continue; // không dùng nạp-acquire: LDAR phải đợi mọi lần ghi STLR trước đó xả hết
         u64 o = 0; Res *r = va_look(dev, va, &o); atomic_thread_fence(memory_order_acquire);
@@ -693,7 +706,19 @@ static void spans(void) { // gọi khi đang giữ dheap_mu để ghi: chép vis
     for (int i = 0; i < visible_n; i++) { atomic_store_explicit(&span[i].lo, (u64)visible[i]->at, memory_order_relaxed); atomic_store_explicit(&span[i].hi, (u64)(visible[i]->at + visible[i]->d.n), memory_order_relaxed); atomic_store_explicit(&span[i].h, visible[i], memory_order_relaxed); }
     atomic_store_explicit(&span_n, visible_n, memory_order_relaxed); atomic_fetch_add_explicit(&dheap_seq, 1, memory_order_release);
 }
+// Như va_near: nhớ khoảng địa chỉ vừa tra và ngăn chứa nó (NULL là khoảng trống giữa các ngăn), dùng lại khi bảng chưa đổi
+static _Thread_local struct { u64 lo, hi; DHeap *h; u32 seq; } heap_near[4];
 static DHeap *heap_of(const Desc *d) {
+    if (opt_on(OPT_GPU_NEAR)) {
+        const u32 s = RLX(dheap_seq); for (int i = 0; i < 4; i++) if ((u64)d - heap_near[i].lo < heap_near[i].hi - heap_near[i].lo && heap_near[i].seq == s) return heap_near[i].h;
+        atomic_thread_fence(memory_order_acquire);
+        if (!(s & 1)) {
+            u64 lo = 0, hi = ~0ull; DHeap *h = NULL; int n = RLX(span_n);
+            for (int i = 0; i < n; i++) { u64 a = RLX(span[i].lo), b = RLX(span[i].hi); if ((u64)d >= a && (u64)d < b) { lo = a; hi = b; h = RLX(span[i].h); break; } if (b <= (u64)d) lo = MAX(lo, b); else hi = MIN(hi, a); }
+            atomic_thread_fence(memory_order_acquire);
+            if (RLX(dheap_seq) == s) { static _Thread_local u32 turn; const u32 k = turn++ & 3; heap_near[k].lo = lo; heap_near[k].hi = hi; heap_near[k].h = h; heap_near[k].seq = s; return h; }
+        }
+    }
     for (int k = opt_on(OPT_GPU_LOOK) ? 64 : 0; k > 0; k--) {
         u32 s = RLX(dheap_seq); atomic_thread_fence(memory_order_acquire); if (s & 1) continue;
         DHeap *h = NULL; int n = RLX(span_n); for (int i = 0; i < n && !h; i++) if ((u64)d >= RLX(span[i].lo) && (u64)d < RLX(span[i].hi)) h = RLX(span[i].h);
@@ -2147,7 +2172,7 @@ static void lanes_find(Device *dev) {
 static Device *device_get(void) { // một ID3D12Device cho mỗi GPU, như Windows. Trả một lượt giữ
     LOCK(dev_mu); Device *dev = the_dev; if (dev) { com_ref(dev); UNLOCK(dev_mu); return dev; } Dev *v = dev_get();
     if (v && v->f12.timelineSemaphore && v->f12.bufferDeviceAddress && v->f12.descriptorIndexing && v->f13.dynamicRendering && v->f13.synchronization2 && (dev = com_new(sizeof *dev, K_DEVICE, NULL))) {
-        dev->d = v; pthread_mutex_init(&dev->mu, NULL); pthread_mutex_init(&dev->unit_mu, NULL); pthread_cond_init(&dev->cv, NULL); pthread_cond_init(&dev->work, NULL); pthread_rwlock_init(&dev->va_mu, NULL); dev->done_tail = &dev->done; dev->junk_tail = &dev->junk; dev->o.dev = dev;
+        dev->d = v; { static _Atomic u32 nth; atomic_store(&dev->va_seq, atomic_fetch_add(&nth, 1u << 20)); } pthread_mutex_init(&dev->mu, NULL); pthread_mutex_init(&dev->unit_mu, NULL); pthread_cond_init(&dev->cv, NULL); pthread_cond_init(&dev->work, NULL); pthread_rwlock_init(&dev->va_mu, NULL); dev->done_tail = &dev->done; dev->junk_tail = &dev->junk; dev->o.dev = dev; // va_seq khác nhau từng thiết bị: thiết bị mới trùng địa chỉ cũ không ăn nhầm va_near
         dev->buf_req = (PFN_vkGetDeviceBufferMemoryRequirements)v->vkGetDeviceProcAddr(v->h, "vkGetDeviceBufferMemoryRequirements"); dev->img_req = (PFN_vkGetDeviceImageMemoryRequirements)v->vkGetDeviceProcAddr(v->h, "vkGetDeviceImageMemoryRequirements");
         if (!dev->buf_req) dev->buf_req = (PFN_vkGetDeviceBufferMemoryRequirements)v->vkGetDeviceProcAddr(v->h, "vkGetDeviceBufferMemoryRequirementsKHR");
         if (!dev->img_req) dev->img_req = (PFN_vkGetDeviceImageMemoryRequirements)v->vkGetDeviceProcAddr(v->h, "vkGetDeviceImageMemoryRequirementsKHR");

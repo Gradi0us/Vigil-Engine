@@ -121,7 +121,7 @@ static bool split; static u32 *ct, *hot_end; static bool too_many;     // ct: đ
 static u8 *space; static u32 chunk_size, nchunk;               // địa chỉ ghi của cả dải
 static i64 rx;                                                 // địa chỉ chạy trừ địa chỉ ghi
 static Chunk chunk[CHUNKS]; static u32 open_chunk; static u64 chunk_seq;
-static u64 st_exit, st_look, st_help, st_helpx, st_miss, st_full, st_native, st_return; // các đoạn dùng chung
+static u64 st_exit, st_look, st_help, st_helpx, st_miss, st_full, st_native, st_native_d3d, st_return; // các đoạn dùng chung
 static bool (*enter)(Cpu *, void *), (*enter_call)(Cpu *, void *); // luôn trả về true
 static _Atomic(void *) look[LOOK];                             // bảng tra trực tiếp: các bit thấp của rip -> mã
 static _Atomic(Block *) hash[HASH];
@@ -144,11 +144,12 @@ static bool lse, crc, aes, pmull, sha2;
 enum { TSO_DMB, TSO_RCPC, TSO_STLR };
 static bool ret_guess = true, fuse = true, idiom = true;                // công tắc cpu.ve, cpu.gop, cpu.chep
 static bool tidy = true;                                                // VG_TIDY=0: tắt việc xếp lại lệnh, để tìm lỗi
-static int tso_mode, low_off; static bool rcpc2, rcpc3, strict;                // low_off: số âm nhỏ nhất mà LDAPUR nhận
+static int tso_mode, low_off; static bool rcpc, rcpc2, rcpc3, strict;              // low_off: số âm nhỏ nhất mà LDAPUR nhận
 bool jit_run(Cpu *c, bool call);
 void jit_drop(u64 at, u64 bytes);
 void jit_out(Cpu *c, bool out);
 void jit_thread_free(Cpu *c);
+bool native_draw(u32 k) __attribute__((weak));                     // run.c: cửa của danh sách lệnh vẽ. Phép thử riêng bộ dịch không có run.c
 const char *native_info(u32 k, void **fn);                      // run.c: tên và hàm C của một cửa API, NULL nếu phải đi đường chậm
 
 static u64 here(void) { return (u64)ep + rx; }
@@ -1275,6 +1276,7 @@ static bool native(const Insn *i) { // cửa API: gọi thẳng hàm C, không q
         return true;
     }
     if (lock_api(name, fn)) return true;
+    if (st_native_d3d != st_native && native_draw && native_draw((u32)i->imm)) { u64 was = st_native; st_native = st_native_d3d; gate_to(fn); st_native = was; return true; }
     gate_to(fn);
     return true;
 }
@@ -3292,14 +3294,17 @@ static void stubs(void) { // các đoạn dùng chung, không bao giờ bị b�
     w(A_RET);
 
     // Cửa API: x17 = hàm C, x16 = rip của cửa. Làm đúng những gì native_call của run.c làm
-    st_native = here();
+    const bool draw = gate_light && rcpc && opt_on(OPT_CPU_D3DGATE);     // bản thứ hai cho hàm ghi lệnh vẽ (native_draw ở run.c)
+    for (int way = 0; way <= draw; way++) {
+    *(way ? &st_native_d3d : &st_native) = here(); if (!way) st_native_d3d = st_native;
     save_state();
     cpu_st(3, TA, offsetof(Cpu, rip));
     cpu_ld(3, 0, offsetof(Cpu, native)); addi(8, false, false, 0, 0, 1); cpu_st(3, 0, offsetof(Cpu, native));
     w(A_MOVZ | 1u << 5); ordered(false, 0, offsetof(Cpu, in_api));
     mov(8, 0, RCPU); r2(A_BLR, 0, TB);
     cpu_st(3, 0, 0);
-    if (gate_light) { cpu_st(2, ZR, offsetof(Cpu, in_api)); cpu_ld(2, 0, offsetof(Cpu, poll)); w(A_DMB_ISHLD); w(0xd503201f); } // bên muốn dừng đã gọi stop_fence. NOP cho đủ bốn lệnh như nhánh kia
+    if (way) { cpu_st(2, ZR, offsetof(Cpu, in_api)); addi(8, false, false, 1, RCPU, offsetof(Cpu, poll)); r2(0xb8bfc000u, 0, 1); } // LDAPR: các lần đọc sau đứng sau cờ dừng, còn các lần đọc trước thì khỏi đợi
+    else if (gate_light) { cpu_st(2, ZR, offsetof(Cpu, in_api)); cpu_ld(2, 0, offsetof(Cpu, poll)); w(A_DMB_ISHLD); w(0xd503201f); } // bên muốn dừng đã gọi stop_fence. NOP cho đủ bốn lệnh như nhánh kia
     else { ordered(false, ZR, offsetof(Cpu, in_api)); ordered(true, 0, offsetof(Cpu, poll)); } // tắt in_api rồi mới xem poll, không được đảo
     u32 *stopped = fwd(cbz(4, true, 0));
     load_state();
@@ -3313,6 +3318,7 @@ static void stubs(void) { // các đoạn dùng chung, không bao giờ bị b�
     cpu_ld(3, 1, 8 * RSP); w(A_LDST_POST | 3u << 30 | 1u << 22 | 8u << 12 | 1u << 5);
     cpu_st(3, 1, 8 * RSP); cpu_st(3, 0, offsetof(Cpu, rip));
     w(branch_to(A_B, st_leave));
+    }
 
     st_helpx = here();                                                  // lệnh có thể đổi rip
     save_state();
@@ -3566,7 +3572,7 @@ bool jit_init(void) {
     lse = h >> 8 & 1; crc = h >> 7 & 1; aes = h >> 3 & 1; pmull = h >> 4 & 1; sha2 = h >> 6 & 1;
     if (getenv("VG_NO_LSE")) lse = false;
     const char *mode = getenv("VG_TSO_MODE");
-    bool rcpc = h >> 15 & 1;
+    rcpc = h >> 15 & 1;
     rcpc2 = rcpc && h >> 26 & 1 && !getenv("VG_NO_LRCPC2");
     if (rcpc2) { // qemu 8.2 hiểu số âm trong LDAPUR thành số dương: thử thật rồi mới dùng
         u64 v[66]; memset(v, 0, sizeof v); v[0] = 1;
@@ -3586,7 +3592,7 @@ bool jit_init(void) {
     if (!map_space()) return false;
     if (opt_on(OPT_CPU_CACHE)) {
         u64 o[] = { split, gate_light, vloose, lse, crc, aes, pmull, sha2, (u64)tso_mode, (u64)low_off, rcpc2, rcpc3, strict, tidy, cpu_avx, wow_on, opt_on(OPT_CPU_FENCE), opt_on(OPT_CPU_RET), opt_on(OPT_CPU_FUSE), opt_on(OPT_CPU_IDIOM), opt_on(OPT_CPU_X87),
-                    st_exit - (u64)space - (u64)rx, st_look - st_exit, st_help - st_exit, st_helpx - st_exit, st_miss - st_exit, st_full - st_exit, st_native - st_exit, st_return - st_exit, st_strings_end - st_exit };
+                    st_exit - (u64)space - (u64)rx, st_look - st_exit, st_help - st_exit, st_helpx - st_exit, st_miss - st_exit, st_full - st_exit, st_native - st_exit, st_native_d3d - st_exit, st_return - st_exit, st_strings_end - st_exit };
         cache_start(cache_hash(sizeof(Block) + sizeof(Slot), o, sizeof o)); caching = true; opt_unit(OPT_CPU_CACHE, "lệnh x86");
     }
     return true;

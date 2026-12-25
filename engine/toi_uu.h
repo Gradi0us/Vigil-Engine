@@ -30,6 +30,7 @@
     X(MEM_JUNK,    "mem.huy",      1, 0, "bộ nhớ GPU đã bỏ thì chỉ đợi làn còn việc chưa nộp, không đợi cả làn đang rảnh") \
     X(MEM_TOGPU,   "mem.tepgpu",   1, 0, "tệp đi thẳng vào bộ nhớ GPU đọc được, không qua bản tạm") \
     X(CPU_GATE,    "cpu.cua",      1, 0, "ra khỏi hàm API không chờ xả hàng ghi: bên muốn dừng luồng chịu phí bằng membarrier") \
+    X(CPU_D3DGATE, "cpu.cuahinh",  0, 0, "ra khỏi hàm ghi lệnh vẽ Direct3D 12 chỉ giữ thứ tự của cờ dừng, không đợi mọi lần đọc trước đó về đủ") \
     X(CPU_L3,      "cpu.l3",       0, 0, "chip có LRCPC3 thì đọc ghi véc tơ bằng LDAPUR, STLUR: vẫn đủ thứ tự x86 mà không tốn lệnh rào") \
     X(CPU_LOCK,    "cpu.khoa",     0, 0, "lấy và nhả critical section, SRW ngay trong mã dịch; tắc khóa mới gọi hàm C") \
     X(CPU_VEC,     "cpu.vecto",    0, 0, "trong một dãy chép véc tơ cùng địa chỉ gốc chỉ rào một lần; khác nơi, đọc ghi thường, gọi hàm và rẽ nhánh thì vẫn giữ đủ thứ tự") \
@@ -47,6 +48,7 @@
     X(GPU_PCACHE,  "gpu.cache",    1, 0, "lưu shader và pipeline đã dựng ra đĩa") \
     X(GPU_THREAD,  "gpu.luong",    0, 0, "ghi lệnh vẽ ở luồng riêng, luồng game khỏi chờ driver") \
     X(GPU_LOOK,    "gpu.tra",      1, 1, "tra địa chỉ GPU và ngăn descriptor không lấy khoá") \
+    X(GPU_NEAR,    "gpu.nho",      0, 1, "mỗi luồng nhớ ngăn descriptor và buffer vừa tra: tra lại chỉ là so sánh, không có rào chắn") \
     X(GPU_SPV,     "gpu.shader",   1, 0, "rút gọn shader sau khi dịch: bỏ lệnh thừa, tính sẵn hằng") \
     X(GPU_ASK,     "gpu.hoi",      0, 1, "đếm điểm che khuất ngay trong pass đang vẽ, mốc giờ thì ghi lúc pass hết: khỏi cắt pass quanh từng query") \
     X(GPU_DEDUP,   "gpu.trung",    1, 1, "bỏ trạng thái và descriptor đặt lại y như cũ") \

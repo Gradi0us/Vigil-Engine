@@ -94,6 +94,11 @@ const char *native_info(u32 k, void **fn) {
     return natives[k].name ? natives[k].name : "";
 }
 
+// Hàm ghi lệnh vẽ và hàm của thiết bị D3D12: chỉ đọc tham số game đưa vào, mà luật API cấm luồng khác sửa chúng giữa chừng. Fence, Map, QueryInterface
+// của đối tượng khác không nằm trong nhóm này: game đọc chúng rồi đọc tiếp dữ liệu do bên khác ghi, nên thứ tự các lần đọc phải giữ.
+bool native_draw(u32 k);
+bool native_draw(u32 k) { return k < STUB_MAX && natives[k].dll && (!strcmp(natives[k].dll, "ID3D12GraphicsCommandList") || !strcmp(natives[k].dll, "ID3D12Device")); }
+
 void run_init(void) {
     decode_init();
     size_t n = STUB * (STUB_MAX + 1);

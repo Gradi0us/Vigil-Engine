@@ -26,7 +26,7 @@ bool opt_pinned(int id) { return pinned[id] != 0; }
 void opt_info(int id, const char **name, bool *def, bool *live) { if (name) *name = info[id].name; if (def) *def = info[id].def; if (live) *live = info[id].live; }
 
 // Mức "cao": mọi công tắc tăng tốc đang tắt sẵn vì tốn pin hay chưa đo đủ máy. Không cái nào đụng tới hình.
-static const u8 fast[] = { OPT_SYNC_CORE, OPT_SYNC_PARK, OPT_SYNC_BUFFER, OPT_IO_AHEAD, OPT_MEM_FILE, OPT_MEM_COLD, OPT_CPU_VEC, OPT_CPU_L3, OPT_CPU_LOCK, OPT_GPU_ASK };
+static const u8 fast[] = { OPT_SYNC_CORE, OPT_SYNC_PARK, OPT_SYNC_BUFFER, OPT_IO_AHEAD, OPT_MEM_FILE, OPT_MEM_COLD, OPT_CPU_VEC, OPT_CPU_L3, OPT_CPU_LOCK, OPT_GPU_ASK, OPT_CPU_D3DGATE, OPT_GPU_NEAR };
 static const u8 slow[] = { OPT_SYNC_PACE }; // mức "cao" tắt: giữ khung cho đều là bắt luồng chính của game ngủ, game nghẽn CPU thì mất hẳn chừng đó thời gian (đo: 16,9 -> 19,5 khung/giây)
 bool opt_fast(int id) { for (size_t k = 0; k < sizeof fast; k++) if (fast[k] == id) return true; return false; }
 bool opt_ready(int id) { return id != OPT_CPU_HOT && id != OPT_CPU_MAP && id != OPT_GPU_THREAD; } // ba cái này mới có tên, chưa có mã

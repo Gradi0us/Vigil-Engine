@@ -233,6 +233,15 @@ struct PipeLib : public ID3D12DeviceChild { // mingw chưa có ID3D12PipelineLib
 static const GUID IID_lib = { 0xc64226a8, 0x9201, 0x46af, { 0xb4, 0xcc, 0x53, 0xfb, 0x9f, 0xf7, 0x41, 0x4f } };
 static bool reach(UINT64 v) { if (fence->GetCompletedValue() < v) wait(v); return true; }
 static ID3D12Resource *defbuf(UINT64 n, D3D12_RESOURCE_STATES st = D3D12_RESOURCE_STATE_COMMON) { return make(bufdesc(n, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), D3D12_HEAP_TYPE_DEFAULT, st); }
+static void t_near(void) { // ngăn descriptor và buffer bỏ đi rồi tạo lại, thường trúng đúng địa chỉ cũ: chỗ nhớ kết quả tra (gpu.nho) không được trả lời theo bản đã bỏ
+    printf("Tạo lại ngăn và buffer cùng chỗ\n"); D3D12_DESCRIPTOR_RANGE cr = { D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 1, 2, 0, 0 }; D3D12_ROOT_PARAMETER p[3] = { par(D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, 0, 4), par(D3D12_ROOT_PARAMETER_TYPE_CBV, 1), table(&cr) }; ID3D12RootSignature *r = root_make(3, p); ID3D12PipelineState *s = pso_make(r, ps_cb());
+    int bad = 0, again = 0; SIZE_T was = 0; UINT64 va = 0; for (int i = 0; i < 12; i++) {
+        const float g = (float)(i * 20) / 255, b = (float)(250 - i * 20) / 255; float m[128] = {}, k[4] = { 0, 0, 0, 1 }; m[5] = g; m[64 + 2] = b; ID3D12Resource *cb = upload(m, sizeof m); ID3D12DescriptorHeap *h = heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, i & 1 ? 8 : 4, true); if (!cb || !h) { bad++; break; }
+        const SIZE_T at = h->GetCPUDescriptorHandleForHeapStart().ptr; const UINT64 v = cb->GetGPUVirtualAddress(); again += at == was || v == va; was = at; va = v;
+        D3D12_CONSTANT_BUFFER_VIEW_DESC cd = { v + 256, 256 }; if (i & 2) dev->CreateConstantBufferView(&cd, { at }); else { dev->CreateConstantBufferView(&cd, cc); dev->CopyDescriptorsSimple(1, { at }, cc, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV); }
+        clear(0, 0, 0, 0); target(); list->SetGraphicsRootSignature(r); list->SetDescriptorHeaps(1, &h); list->SetPipelineState(s); list->SetGraphicsRoot32BitConstants(0, 4, k, 0); list->SetGraphicsRootConstantBufferView(1, v); list->SetGraphicsRootDescriptorTable(2, h->GetGPUDescriptorHandleForHeapStart()); list->DrawInstanced(3, 1, 0, 0);
+        grab(); bad += !near8(px(5, 5), 0xff000000u | (UINT)(250 - i * 20) << 16 | (UINT)(i * 20) << 8); h->Release(); cb->Release(); }
+    check(!bad, "tạo lại 12 lần: %d lần vẽ sai (%d lần trúng địa chỉ cũ)", bad, again); }
 static std::vector<BYTE> cs_add(void) { // u0[id] += b0.x + id (byte address). Cộng nguyên tử: các Dispatch của một ExecuteIndirect chạy chồng lên nhau
     Code c; op(c, 89, { cbuf(0, 1, ALL) }); op(c, 157, { uav(0) }); cs_head(c, 16); op(c, ISHL, { dst(TEMP, 0, X), tid(0), immu(2, 2, 2, 2) }); 
     op(c, 30, { dst(TEMP, 0, Y), cbuf(0, 0, 0), tid(0) }); op(c, 173 /* ATOMIC_IADD */, { uav(0), srcr(TEMP, 0, 0), srcr(TEMP, 0, swz(1, 1, 1, 1)) }); op(c, RET, {}); return cs_make(c, 16); }
@@ -474,6 +483,6 @@ int main(int argc, char **argv) {
         { { -1, 1, 0.5f, 1 }, { 0, 0, 0, 1 } }, { { 1, 1, 0.5f, 1 }, { 1, 0, 0, 1 } }, { { -1, -1, 0.5f, 1 }, { 0, 1, 0, 1 } }, { { 1, 1, 0.5f, 1 }, { 1, 0, 0, 1 } }, { { 1, -1, 0.5f, 1 }, { 1, 1, 0, 1 } }, { { -1, -1, 0.5f, 1 }, { 0, 1, 0, 1 } } };
     vb = upload(v, sizeof(v)); vbv = { vb->GetGPUVirtualAddress(), sizeof(v), sizeof(Vert) };
     if (argc > 1 && !strcmp(argv[1], "do")) { t_bench(); return bad; }
-    t_device(); t_root(); t_draw(); t_bind(); t_compute(); t_copy(); t_sync(); t_reuse(); t_more(); t_new(); t_hlsl(); if (compile) { t_stage(); t_lean(); } t_bc();
+    t_device(); t_root(); t_draw(); t_bind(); t_compute(); t_copy(); t_sync(); t_reuse(); t_near(); t_more(); t_new(); t_hlsl(); if (compile) { t_stage(); t_lean(); } t_bc();
     printf("%s: %d đạt, %d sai\n", bad ? "SAI" : "đạt", good, bad); fflush(stdout); return bad ? 1 : 0;
 }
