@@ -115,7 +115,11 @@ F(NtSuspendProcess) { return 0xC0000022u; }
 F(NtResumeProcess) { return 0xC0000022u; }
 F(NtGetNextThread) { return 0x8000001Au; }
 F(NtGetNextProcess) { return 0x8000001Au; }
-F(NtQuerySystemInformationEx) { return 0xC0000003u; }
+F(NtQuerySystemInformationEx) { // (lớp, vào, cỡ, ra, cỡ, *cần): 107 là GetLogicalProcessorInformationEx, còn lại như hàm thường
+    u32 n = U32(4), old = get_err(c); if (U32(0) != 107) { u64 a[4] = { arg(c, 0), arg(c, 3), arg(c, 4), arg(c, 5) }; return guest_call(c, api_address("ntdll", "NtQuerySystemInformation"), 4, a); }
+    if (U32(2) < 4 || !P(u32, 1)) return ST_PARAM;
+    u32 r = WIN("GetLogicalProcessorInformationEx", *P(u32, 1), arg(c, 3), (u64)&n) ? 0 : get_err(c) == E_SMALLBUF ? 0xC0000004u : to_status(get_err(c)); set_err(c, old); if (P(u32, 5)) *P(u32, 5) = n; return r;
+}
 F(RtlQueueWorkItem) { return WIN("QueueUserWorkItem", arg(c, 0), arg(c, 1), U32(2)) ? 0 : to_status(get_err(c)); }
 F(RtlCreateTimerQueue) { u64 h = WIN("CreateTimerQueue", 0); if (!h) return 0xC0000017u; *P(u64, 0) = h; return 0; }
 F(RtlDeleteTimerQueue) { return WIN("DeleteTimerQueueEx", arg(c, 0), 0) ? 0 : to_status(get_err(c)); }

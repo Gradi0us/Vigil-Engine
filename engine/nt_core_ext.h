@@ -197,9 +197,11 @@ F(QueryWorkingSet) { if (U32(2) >= 8) *P(u64, 1) = 1ull << 20; return fail(c, 24
 F(GetWsChanges) { return fail(c, E_NOTSUPPORTED); }
 F(GetWsChangesEx) { return fail(c, E_NOTSUPPORTED); }
 F(InitializeProcessForWsWatch) { return fail(c, E_NOTSUPPORTED); }
-F(EnumDeviceDrivers) { u64 *o = P(u64, 0); if (U32(1) >= 8) o[0] = 0xFFFFF80000000000ull; *P(u32, 2) = 8; return 1; }
-AW(GetDeviceDriverBaseName) { return U32(2) ? str_out(P(void, 1), U32(2), "ntoskrnl.exe", w) : 0; }
-AW(GetDeviceDriverFileName) { return U32(2) ? str_out(P(void, 1), U32(2), "\\SystemRoot\\system32\\ntoskrnl.exe", w) : 0; }
+extern int nhan2_kernel_modules(KernelModule *out, int max) __attribute__((weak)); // nt_them_thietbi.c
+F(EnumDeviceDrivers) { KernelModule m[64]; int n = nhan2_kernel_modules ? nhan2_kernel_modules(m, 64) : 0; u64 *o = P(u64, 0); for (int i = 0; i < n && (u32)i < U32(1) / 8; i++) o[i] = m[i].base; *P(u32, 2) = (u32)n * 8; return 1; }
+static bool kernel_module(u64 base, KernelModule *o) { KernelModule m[64]; int n = nhan2_kernel_modules ? nhan2_kernel_modules(m, 64) : 0; for (int i = 0; i < n; i++) if (m[i].base == base) return *o = m[i], true; return false; }
+AW(GetDeviceDriverBaseName) { KernelModule m; return !kernel_module(arg(c, 0), &m) ? fail(c, E_HANDLE) : U32(2) ? str_out(P(void, 1), U32(2), strrchr(m.path, '\\') + 1, w) : 0; }
+AW(GetDeviceDriverFileName) { KernelModule m; return !kernel_module(arg(c, 0), &m) ? fail(c, E_HANDLE) : U32(2) ? str_out(P(void, 1), U32(2), m.path, w) : 0; }
 AW(EnumPageFiles) { u32 i[5] = { 20, 0, 1u << 20, 0, 0 }; u64 a[3] = { arg(c, 1), (u64)i, 0 }; u16 t[32]; char b[32] = "C:\\pagefile.sys"; a2w(b, -1, t, 32); a[2] = w ? (u64)t : (u64)b; guest_call(c, arg(c, 0), 3, a); return 1; }
 F(GetProcessDEPPolicy) { if (P(u32, 1)) *P(u32, 1) = 3; if (P(u32, 2)) *P(u32, 2) = 1; return 1; }
 F(GetProcessShutdownParameters) { *P(u32, 0) = 0x280; *P(u32, 1) = 0; return 1; }
@@ -594,13 +596,6 @@ F(NtQueryDirectoryFile) { // (handle, event, apc, ctx, *io, ra, cỡ, loại, m�
     if (!last) io[1] = 0;
     io[0] = r; obj_put(&f->o); return r;
 }
-static u64 nt_ioctl(Cpu *c) { // tay cầm, sự kiện, APC, ngữ cảnh, khối trạng thái, mã, vào, cỡ, ra, cỡ
-    u64 *io = P(u64, 4); u32 got = 0, e = nhan2_ioctl ? (u32)nhan2_ioctl(arg(c, 0), U32(5), P(void, 6), U32(7), P(void, 8), U32(9), &got) : 1;
-    u32 st = e == 1 ? 0xC0000010u : to_status(e); if (io) { io[0] = st; io[1] = got; }
-    return st;
-}
-F(NtDeviceIoControlFile) { return nt_ioctl(c); }
-F(NtFsControlFile) { return nt_ioctl(c); }
 F(NtAllocateLocallyUniqueId) { static _Atomic u64 n = 0x10000; *P(u64, 0) = atomic_fetch_add(&n, 1); return 0; }
 F(NtAllocateUuids) { random_fill(P(void, 0), 8); return 0; }
 F(NtQueryDefaultLocale) { *P(u32, 1) = LCID_US; return 0; }
