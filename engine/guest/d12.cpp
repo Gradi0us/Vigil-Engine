@@ -103,6 +103,21 @@ static void t_root(void) {
 static void t_draw(void) {
     printf("Vẽ\n"); D3D12_ROOT_PARAMETER none[1]; ID3D12RootSignature *r0 = root_make(0, none); ID3D12PipelineState *tri = pso_make(r0, ps_color()), *add = pso_make(r0, ps_color(), false, 1, D3D12_CULL_MODE_NONE, true), *cull = pso_make(r0, ps_color(), false, 1, D3D12_CULL_MODE_BACK);
     clear(0.25f, 0.5f, 0.75f, 1); D3D12_RECT rr = { 8, 8, 16, 16 }; const float red[4] = { 1, 0, 0, 1 }; list->ClearRenderTargetView(rat(0), red, 1, &rr); grab(); color("xóa cả ảnh", px(40, 40), 0xffbf8040); color("xóa một ô", px(10, 10), 0xff0000ff); color("ngoài ô", px(17, 10), 0xffbf8040);
+    D3D12_RECT full = { 0, 0, W_, W_ };
+    target(); list->SetGraphicsRootSignature(r0); list->SetPipelineState(tri); list->DrawInstanced(3, 1, 0, 0);
+    list->OMSetRenderTargets(0, NULL, FALSE, NULL); list->ClearRenderTargetView(rat(0), red, 1, &full);
+    grab(); color("tile: xóa sau đổi đích", px(5, 5), 0xff0000ff); color("tile: góc xa", px(63, 63), 0xff0000ff);
+    target(); list->SetGraphicsRootSignature(r0); list->SetPipelineState(tri); list->DrawInstanced(3, 1, 0, 0);
+    list->DiscardResource(rt, NULL); list->ClearRenderTargetView(rat(0), red, 1, &rr);
+    grab(); color("tile: ghi sau discard", px(9, 9), 0xff0000ff);
+    ID3D12Resource *other = make(texdesc(W_, W_, DXGI_FORMAT_R8G8B8A8_UNORM), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    clear(0, 0, 0, 1); target(); list->SetGraphicsRootSignature(r0); list->SetPipelineState(tri); list->DrawInstanced(3, 1, 0, 0);
+    barrier(other, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+    list->DrawInstanced(3, 1, 3, 0); barrier(rt, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    list->CopyResource(other, rt); barrier(other, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    tex_out(other, 0, back, 0, W_, W_, PITCH, DXGI_FORMAT_R8G8B8A8_UNORM);
+    barrier(rt, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET); run(); other->Release();
+    color("tile: trước rào", px(5, 5), 0xff00ff00); color("tile: sau rào", px(60, 60), 0xff000033);
     clear(0, 0, 0, 1); target(); list->SetGraphicsRootSignature(r0); list->SetPipelineState(tri); list->DrawInstanced(3, 1, 0, 0); list->SetPipelineState(add); list->DrawInstanced(3, 1, 3, 0); list->DrawInstanced(3, 1, 3, 0); grab();
     color("tam giác góc trên trái", px(5, 5), 0xff00ff00); color("ngoài tam giác", px(60, 60), 0xff000000 | 0x000066); color("hai lần trộn cộng", px(60, 40), 0xff000066);
     clear(0, 0, 0, 1); target(); list->SetGraphicsRootSignature(r0); list->SetPipelineState(cull); list->DrawInstanced(3, 1, 0, 0); list->DrawInstanced(3, 1, 6, 0); grab(); color("mặt trước thuận kim đồng hồ", px(5, 5), 0xff00ff00); color("mặt sau bị bỏ", px(60, 60), 0xff000000);

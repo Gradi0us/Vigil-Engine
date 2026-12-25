@@ -47,6 +47,7 @@
     X(IO_AHEAD,    "io.doctruoc",  0, 1, "đọc trước tệp khi thấy đọc tuần tự") \
     X(GPU_MERGE,   "gpu.gop",      1, 1, "gộp các lượt vẽ cùng đích") \
     X(GPU_LOAD,    "gpu.nap",      1, 1, "không nạp và không lưu ảnh khi không ai cần nội dung cũ") \
+    X(GPU_TILE,    "gpu.tile",     0, 0, "bớt nạp, lưu và cắt pass D3D12") \
     X(GPU_BARRIER, "gpu.rao",      1, 1, "rào chắn đúng tầng cần, gộp lại một chỗ") \
     X(GPU_PACKED,  "gpu.nen",      1, 0, "giữ ảnh ở dạng nén của GPU, chỉ mở khi thật sự cần") \
     X(GPU_ASYNC,   "gpu.dungnen",  1, 1, "dựng pipeline trước ở luồng nền ngay khi có shader") \
