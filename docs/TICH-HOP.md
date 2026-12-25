@@ -1,5 +1,7 @@
 # Gắn Vigil Engine vào app Android
 
+[English](INTEGRATION.md)
+
 Dành cho người đã có một app Android và muốn mở EXE Windows trong app đó. Vigil PC gắn engine theo đúng cách này.
 
 Engine theo giấy phép Apache 2.0: phát hành app thì kèm tệp `LICENSE` và `NOTICE` của kho này.
