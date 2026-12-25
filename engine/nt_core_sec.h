@@ -349,29 +349,87 @@ F(AccessCheck) { // (sd, token, quyền muốn, ánh xạ, bộ quyền, *cỡ, 
 }
 F(IsValidRelativeSecurityDescriptor) { return P(u8, 0) && P(u8, 0)[0] == 1 && sd_ctl(P(u8, 0)) & 0x8000 && sd_size(P(u8, 0)) <= U32(1); }
 
-// ======== dịch vụ: có trình quản lý, chưa có dịch vụ nào ========
-
-enum { SCM = 0x53434D31 };
-AW(OpenSCManager) { STR(m, 0); if (m && *m && strcmp(m, ".") && cmpi(m, "VIGIL") && cmpi(m, "localhost")) return fail(c, 1722); return SCM; }
-AW(OpenService) { (void)w; return fail(c, arg(c, 0) == SCM ? 1060 : E_HANDLE); }
-AW(CreateService) { (void)w; return fail(c, arg(c, 0) == SCM ? E_ACCESS : E_HANDLE); }
-F(CloseServiceHandle) { return arg(c, 0) == SCM ? 1 : fail(c, E_HANDLE); }
-static u64 no_service(Cpu *c) { return fail(c, E_HANDLE); }
-#define NOSVC(n) F(n) { return no_service(c); }
-NOSVC(DeleteService) NOSVC(ControlService) NOSVC(QueryServiceStatus) NOSVC(QueryServiceStatusEx) NOSVC(QueryServiceConfigA) NOSVC(QueryServiceConfigW) NOSVC(QueryServiceConfig2A) NOSVC(QueryServiceConfig2W) NOSVC(ChangeServiceConfigA) NOSVC(ChangeServiceConfigW) NOSVC(ChangeServiceConfig2A) NOSVC(ChangeServiceConfig2W) NOSVC(StartServiceA) NOSVC(StartServiceW)
-NOSVC(QueryServiceObjectSecurity) NOSVC(SetServiceObjectSecurity) NOSVC(NotifyServiceStatusChangeA) NOSVC(NotifyServiceStatusChangeW) NOSVC(SetServiceStatus)
-F(EnumServicesStatusW) { if (arg(c, 0) != SCM) return fail(c, E_HANDLE); *P(u32, 5) = 0; *P(u32, 6) = 0; if (P(u32, 7)) *P(u32, 7) = 0; return 1; }
-#define f_EnumServicesStatusA f_EnumServicesStatusW
-F(EnumServicesStatusExW) { if (arg(c, 0) != SCM) return fail(c, E_HANDLE); *P(u32, 6) = 0; *P(u32, 7) = 0; if (P(u32, 8)) *P(u32, 8) = 0; return 1; }
-#define f_EnumServicesStatusExA f_EnumServicesStatusExW
-F(StartServiceCtrlDispatcherA) { return fail(c, 1063); } // chạy như chương trình thường, không phải từ trình quản lý dịch vụ
-#define f_StartServiceCtrlDispatcherW f_StartServiceCtrlDispatcherA
-#define f_RegisterServiceCtrlHandlerA f_StartServiceCtrlDispatcherA
-#define f_RegisterServiceCtrlHandlerW f_StartServiceCtrlDispatcherA
-#define f_RegisterServiceCtrlHandlerExA f_StartServiceCtrlDispatcherA
-#define f_RegisterServiceCtrlHandlerExW f_StartServiceCtrlDispatcherA
-AW(GetServiceDisplayName) { (void)w; return fail(c, 1060); }
-AW(GetServiceKeyName) { (void)w; return fail(c, 1060); }
+// ======== dịch vụ (nt_dichvu.c) ========
+// Không đưa con trỏ Key/Val ra ngoài khóa registry.
+static Key *svc_key(const char *name, bool create) {
+    Key *root = key_walk(&hive[2], "SYSTEM\\CurrentControlSet\\Services", create, NULL);
+    return root && name ? key_walk(root, name, create, NULL) : root;
+}
+void *svc_read(const char *name, const char *field, u32 type, u32 *size) {
+    reg_lock();
+    Key *k = svc_key(name, false);
+    Val *v = k ? val_find(k, field) : NULL;
+    void *copy = NULL;
+    if (v && (v->type == type || (type == REG_SZ && v->type == REG_EXPAND_SZ))) {
+        copy = calloc(1, (size_t)v->size + 4);
+        if (copy) { memcpy(copy, v->data, v->size); if (size) *size = v->size; }
+    }
+    UNLOCK(reg_mu);
+    return copy;
+}
+void svc_write(const char *name, const char *field, u32 type, const void *data, u32 size) {
+    reg_lock();
+    Key *k = svc_key(name, field != NULL);
+    if (field) val_set(k, field, type, data, size);
+    else if (k) key_kill(k);
+    UNLOCK(reg_mu);
+}
+char *svc_names(void) {
+    reg_lock();
+    Key *root = svc_key(NULL, false), *first = root ? root->child : NULL;
+    size_t n = 1;
+    for (Key *k = first; k; k = k->next) n += strlen(k->name) + 1;
+    char *names = calloc(n, 1), *p = names;
+    if (p) for (Key *k = first; k; k = k->next)
+        if (val_find(k, "Type")) { strcpy(p, k->name); p += strlen(p) + 1; }
+    UNLOCK(reg_mu);
+    return names;
+}
+int svc_compare(const char *a, const char *b) { return cmpi(a, b); }
+extern u64 f_OpenSCManagerA(Cpu *);
+extern u64 f_OpenSCManagerW(Cpu *);
+extern u64 f_OpenServiceA(Cpu *);
+extern u64 f_OpenServiceW(Cpu *);
+extern u64 f_CreateServiceA(Cpu *);
+extern u64 f_CreateServiceW(Cpu *);
+extern u64 f_ControlServiceExA(Cpu *);
+extern u64 f_ControlServiceExW(Cpu *);
+extern u64 f_QueryServiceConfigA(Cpu *);
+extern u64 f_QueryServiceConfigW(Cpu *);
+extern u64 f_QueryServiceConfig2A(Cpu *);
+extern u64 f_QueryServiceConfig2W(Cpu *);
+extern u64 f_ChangeServiceConfigA(Cpu *);
+extern u64 f_ChangeServiceConfigW(Cpu *);
+extern u64 f_ChangeServiceConfig2A(Cpu *);
+extern u64 f_ChangeServiceConfig2W(Cpu *);
+extern u64 f_StartServiceA(Cpu *);
+extern u64 f_StartServiceW(Cpu *);
+extern u64 f_NotifyServiceStatusChangeA(Cpu *);
+extern u64 f_NotifyServiceStatusChangeW(Cpu *);
+extern u64 f_EnumDependentServicesA(Cpu *);
+extern u64 f_EnumDependentServicesW(Cpu *);
+extern u64 f_EnumServicesStatusA(Cpu *);
+extern u64 f_EnumServicesStatusW(Cpu *);
+extern u64 f_EnumServicesStatusExA(Cpu *);
+extern u64 f_EnumServicesStatusExW(Cpu *);
+extern u64 f_StartServiceCtrlDispatcherA(Cpu *);
+extern u64 f_StartServiceCtrlDispatcherW(Cpu *);
+extern u64 f_RegisterServiceCtrlHandlerA(Cpu *);
+extern u64 f_RegisterServiceCtrlHandlerW(Cpu *);
+extern u64 f_RegisterServiceCtrlHandlerExA(Cpu *);
+extern u64 f_RegisterServiceCtrlHandlerExW(Cpu *);
+extern u64 f_GetServiceDisplayNameA(Cpu *);
+extern u64 f_GetServiceDisplayNameW(Cpu *);
+extern u64 f_GetServiceKeyNameA(Cpu *);
+extern u64 f_GetServiceKeyNameW(Cpu *);
+extern u64 f_CloseServiceHandle(Cpu *);
+extern u64 f_DeleteService(Cpu *);
+extern u64 f_ControlService(Cpu *);
+extern u64 f_QueryServiceStatus(Cpu *);
+extern u64 f_QueryServiceStatusEx(Cpu *);
+extern u64 f_QueryServiceObjectSecurity(Cpu *);
+extern u64 f_SetServiceObjectSecurity(Cpu *);
+extern u64 f_SetServiceStatus(Cpu *);
 
 // ======== kho mật khẩu, nhật ký, LSA, phần lặt vặt ========
 
@@ -425,8 +483,8 @@ F(EventWriteEx) { return 0; }
     V(GetSecurityDescriptorControl) V(GetSecurityDescriptorLength) V(IsValidSecurityDescriptor) V(IsValidRelativeSecurityDescriptor) V(MakeSelfRelativeSD) V(MakeAbsoluteSD) V2(ConvertStringSecurityDescriptorToSecurityDescriptor) V2(ConvertSecurityDescriptorToStringSecurityDescriptor) \
     V2(GetFileSecurity) V(GetKernelObjectSecurity) V2(GetNamedSecurityInfo) V(GetSecurityInfo) V2(SetFileSecurity) V2(SetNamedSecurityInfo) V(SetSecurityInfo) V(SetKernelObjectSecurity) V2(SetEntriesInAcl) V(BuildTrusteeWithSidA) V(BuildTrusteeWithSidW) V(BuildTrusteeWithNameA) V(BuildTrusteeWithNameW) \
     V(BuildExplicitAccessWithNameA) V(BuildExplicitAccessWithNameW) V(MapGenericMask) V(AreAllAccessesGranted) V(AreAnyAccessesGranted) V(AccessCheck) US(GetUserObjectSecurity) US(SetUserObjectSecurity) K(CheckTokenMembershipEx) S(IsUserAnAdmin) \
-    V2(OpenSCManager) V2(OpenService) V2(CreateService) V(CloseServiceHandle) V(DeleteService) V(ControlService) V(QueryServiceStatus) V(QueryServiceStatusEx) V2(QueryServiceConfig) V2(QueryServiceConfig2) V2(ChangeServiceConfig) V2(ChangeServiceConfig2) V2(StartService) V(QueryServiceObjectSecurity) \
-    V(SetServiceObjectSecurity) V2(NotifyServiceStatusChange) V(SetServiceStatus) V2(EnumServicesStatus) V2(EnumServicesStatusEx) V2(StartServiceCtrlDispatcher) V2(RegisterServiceCtrlHandler) V2(RegisterServiceCtrlHandlerEx) V2(GetServiceDisplayName) V2(GetServiceKeyName) \
+    V2(OpenSCManager) V2(OpenService) V2(CreateService) V(CloseServiceHandle) V(DeleteService) V(ControlService) V2(ControlServiceEx) V(QueryServiceStatus) V(QueryServiceStatusEx) V2(QueryServiceConfig) V2(QueryServiceConfig2) V2(ChangeServiceConfig) V2(ChangeServiceConfig2) V2(StartService) V(QueryServiceObjectSecurity) \
+    V(SetServiceObjectSecurity) V2(NotifyServiceStatusChange) V(SetServiceStatus) V2(EnumDependentServices) V2(EnumServicesStatus) V2(EnumServicesStatusEx) V2(StartServiceCtrlDispatcher) V2(RegisterServiceCtrlHandler) V2(RegisterServiceCtrlHandlerEx) V2(GetServiceDisplayName) V2(GetServiceKeyName) \
     V2(CredRead) V2(CredWrite) V2(CredDelete) V2(CredEnumerate) V(CredFree) V2(InitiateSystemShutdown) V2(InitiateSystemShutdownEx) V2(InitiateShutdown) V2(AbortSystemShutdown) V2(GetCurrentHwProfile) V(LsaNtStatusToWinError) V(LsaOpenPolicy) V(LsaClose) V(LsaFreeMemory) V(IsTextUnicode) \
     V2(OpenEventLog) V(CloseEventLog) V2(StartTrace) V2(ControlTrace) V2(OpenTrace) V(EnableTraceEx2) V(EnableTraceEx) V(EnableTrace) V(ProcessTrace) V(CloseTrace) V2(RegisterTraceGuids) V(UnregisterTraceGuids) V(GetTraceLoggerHandle) V(GetTraceEnableLevel) V(GetTraceEnableFlags) V(TraceEvent) V(TraceMessage) V(EventWriteString) V(EventWriteEx) \
     N(NtOpenProcessToken) N(NtOpenProcessTokenEx) N(NtOpenThreadToken) N(NtOpenThreadTokenEx) N(NtQueryInformationToken) N(NtAdjustPrivilegesToken) N(NtQuerySecurityObject) N(NtSetSecurityObject) N(RtlAdjustPrivilege) N(RtlConvertSidToUnicodeString) N(RtlAllocateAndInitializeSid) \

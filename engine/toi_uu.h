@@ -58,6 +58,7 @@
     X(GPU_SPV,     "gpu.shader",   1, 0, "rút gọn shader sau khi dịch: bỏ lệnh thừa, tính sẵn hằng") \
     X(GPU_ASK,     "gpu.hoi",      0, 1, "đếm điểm che khuất ngay trong pass đang vẽ, mốc giờ thì ghi lúc pass hết: khỏi cắt pass quanh từng query") \
     X(GPU_DEDUP,   "gpu.trung",    1, 1, "bỏ trạng thái và descriptor đặt lại y như cũ") \
+    X(DESK_SHARE,  "ban.chung",    0, 0, "cửa sổ của mọi tiến trình nằm chung một màn hình, thấy nhau và gửi thư cho nhau được") \
     X(SYNC_PACE,   "nhip.deu",     1, 1, "giãn đều lúc đưa khung lên màn hình") \
     X(SYNC_BUFFER, "nhip.dem",     0, 1, "thêm một khung đệm để CPU và GPU chạy gối nhau") \
     X(SYNC_PARK,   "nhip.ngu",     0, 1, "luồng quay vòng chờ thì cho ngủ, nhường nhân cho luồng có việc") \

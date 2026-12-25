@@ -39,6 +39,13 @@ void gui_thread_exit(Thread *t);                                            // l
 // Cho DXGI, OpenGL, Vulkan sau này: chép một ảnh vào vùng client rồi trình. Ảnh khác cỡ thì tự co giãn.
 bool gui_present_image(u64 hwnd, const u32 *px, int w, int h, int pitch);
 
+// Mặt bàn chung (nt_ban.c), phần mà lớp vỏ của máy cần
+void ban_input(void);                               // backend của chủ vừa có thao tác
+extern bool ban_on;
+void ban_kid(int pid);                              // chủ vừa mở tiến trình con
+bool ban_linger(bool cut);                          // chủ sắp thoát: còn tiến trình khác trên mặt bàn không. cut: đóng hết
+void ban_init(void);                                // gọi một lần trước cửa sổ đầu tiên
+
 #ifdef GUI_INTERNAL
 #define API(n) u64 n(__attribute__((unused)) Cpu *c)
 #define MIN(a, b) ((a) < (b) ? (a) : (b))

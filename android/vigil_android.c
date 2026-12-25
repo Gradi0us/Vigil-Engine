@@ -14,6 +14,9 @@
 #include <unistd.h>
 
 int vigil_main(int argc, char **argv);                  // main.c, dịch với -Dmain=vigil_main
+void bionic_begin(void); void relay_join(void);
+__attribute__((visibility("default"))) int vigil_run_main(int argc, char **argv);
+int vigil_run_main(int argc, char **argv) { bionic_begin(); relay_join(); if (getenv("VIGIL_BAN")) ban_init(); return vigil_main(argc, argv); } // run_main.c gọi
 void bionic_begin(void);
 void relay_host(void); void relay_stop(void); // chuyen_man.c
 enum { ARGS = 64 };
@@ -101,9 +104,12 @@ int vigil_start(const VigilStart *s) {
     add(s->exe);
     for (const char *const *a = s->args; a && *a; a++) add(*a);
     log_open(s->log, s->tmp, s->line, s->who);
-    bionic_begin(); vigil_hint_start(); relay_host();
+    bionic_begin(); vigil_hint_start();
+    const bool desk = opt_on(OPT_DESK_SHARE);           // mặt bàn chung thay hẳn đường chuyển màn cũ
+    if (!desk) relay_host();
     const char *back = getenv("VIGIL_SCREEN_BACKEND");
     if (!back || strcmp(back, "headless")) screen_backend = &screen_android;
+    if (desk) ban_init();                // chủ là tiến trình của app, kể cả khi EXE đầu tiên không có cửa sổ mà chỉ mở EXE khác
     return thread_run(run_main, exe, 16 << 20) ? 0 : -3;
 }
 static void *stop_main(void *arg) { (void)arg; nap(3000); fprintf(stderr, "vigil: chương trình không chịu đóng sau 3 giây, cắt\n"); fflush(NULL); relay_stop(); _exit(130); }

@@ -56,6 +56,7 @@ pid_t __wrap_fork(void);                                     // cmake: -Wl,--wra
 pid_t __wrap_fork(void) {
     const pid_t p = __real_fork(); const int keep = errno;
     if (p > 0 && sh) for (int i = 0; i < KIDS; i++) { i32 was = atomic_load(&sh->kid[i]); if ((!was || (kill(was, 0) && errno == ESRCH)) && atomic_compare_exchange_strong(&sh->kid[i], &was, p)) break; }
+    if (p > 0 && ban_on) ban_kid(p);
     errno = keep;
     return p;
 }
@@ -124,5 +125,7 @@ _Noreturn void __wrap__exit(int code) {
         while (!atomic_load(&stopping) && any_kid()) usleep(200000); // trình khởi động đã xong, game còn chạy
         if (atomic_load(&stopping)) for (int i = 0; i < KIDS; i++) { const i32 k = atomic_load(&sh->kid[i]); if (k > 0 && !gone(k)) kill(k, SIGKILL); }
     }
+    while (!atomic_load(&stopping) && ban_linger(false)) usleep(200000);
+    if (atomic_load(&stopping)) ban_linger(true);
     __real__exit(code);
 }

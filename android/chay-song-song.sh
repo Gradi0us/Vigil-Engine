@@ -8,6 +8,6 @@ ADB=${ADB:-adb}; TO=${TO:-/data/local/tmp/vigil}; N=${1:-4}; [ $# -gt 0 ] && shi
 i=0; for n in "$@"; do k=$((i % N)); eval "L$k=\"\$L$k $n\""; i=$((i + 1)); done
 $ADB shell "chmod 755 $TO/libvigilrun.so $TO/vigil-probe" # tệp đẩy từ Windows không có quyền chạy
 k=0; while [ $k -lt $N ]; do
-    eval "l=\$L$k"; [ -n "$l" ] && $ADB shell "mkdir -p $TO/p$k && cd $TO/p$k && for f in exe mau libvigilrun.so vigil-probe; do ln -sfn ../\$f \$f; done; cp ../chay-thu.sh .; OPT='$OPT' $ENVS sh ./chay-thu.sh $l" < /dev/null 2>&1 | grep -avE '^[0-9]+/[0-9]+ đạt|^vigil 20' &
+    eval "l=\$L$k"; [ -n "$l" ] && $ADB shell "mkdir -p $TO/p$k && cd $TO/p$k && for f in exe mau libvigilrun.so libvigilengine.so vigil-probe; do ln -sfn ../\$f \$f; done; cp ../chay-thu.sh .; OPT='$OPT' $ENVS sh ./chay-thu.sh $l" < /dev/null 2>&1 | grep -avE '^[0-9]+/[0-9]+ đạt|^vigil 20' &
     k=$((k + 1)); done
 wait

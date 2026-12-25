@@ -66,6 +66,7 @@ void *gui_native_window(u64 hwnd);
 void *gui_native_window(u64 hwnd) { // nt_vk.c: mặt vẽ cho VkSurfaceKHR, chỉ cho mượn. Một cửa sổ Vulkan phủ cả màn hình, chưa ghép với cửa sổ khác
     static ANativeWindow *lent;                     // giữ hộ tới lần hỏi sau, để app thả mặt vẽ giữa chừng thì driver chưa cầm con trỏ chết
     (void)hwnd;
+    if (ban_on) return NULL;                        // mặt bàn chung ghép bằng CPU: ảnh của game đi đường chép
     pthread_mutex_lock(&win_mu);
     if (win && touched && !taken && !asking && renew) { // CPU đã vẽ lên đây (nền cửa sổ, màn chờ): xin app mặt vẽ mới tinh rồi mới cho mượn
         struct timespec t; clock_gettime(CLOCK_REALTIME, &t); t.tv_sec += 2;

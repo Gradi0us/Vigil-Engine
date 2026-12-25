@@ -1,6 +1,6 @@
 # Dịch Vigil Engine cho Android. Gọi bằng Android Studio, hoặc bằng cmake của NDK (xem README.md).
 #   libvigilengine.so   nạp vào tiến trình :engine của app
-#   libvigilrun.so      bản chạy dòng lệnh, đuôi .so chỉ để bộ cài giải nén nó cùng thư viện. adb shell cũng dùng bản này
+#   libvigilrun.so      bản chạy dòng lệnh, chỉ vài KB và mở libvigilengine.so nằm cạnh nó, đuôi .so chỉ để bộ cài giải nén nó cùng thư viện. adb shell cũng dùng bản này
 #   vigil-probe         dò khả năng của máy; trong APK tên là libvigilprobe.so
 cmake_minimum_required(VERSION 3.22.1)
 project(vigilengine C)
@@ -63,6 +63,9 @@ target_compile_options(engine PUBLIC -std=gnu11 -O2 -g -Wall -Wextra -ffp-contra
 
 # Trang 16 KB: Google Play đòi cho app nhắm Android 15, và máy dùng nhân 16 KB không nạp được tệp căn 4 KB
 set(LINK -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384 -Wl,-z,relro,-z,now -Wl,--no-undefined -Wl,--gc-sections -Wl,--build-id=sha1)
+if(ANDROID) # bảng định vị nén, máy từ Android 9 đọc được
+    list(APPEND LINK -Wl,--pack-dyn-relocs=relr -Wl,--use-android-relr-tags)
+endif()
 set(WRAP -Wl,--wrap=syscall -Wl,--wrap=_exit -Wl,--wrap=fork -Wl,--wrap=frame_present) # hieu_nang.c đếm khung, bionic.c thay memfd_create trên máy chặn nó, chuyen_man.c giữ app lại khi game con còn chạy
 
 add_library(vigilengine SHARED vigil_android.c)
@@ -71,8 +74,9 @@ target_link_options(vigilengine PRIVATE ${LINK} ${WRAP} -Wl,--version-script=${C
 set_target_properties(vigilengine PROPERTIES LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/vigil.map)
 
 add_executable(vigilrun run_main.c)
-target_link_libraries(vigilrun PRIVATE engine android m dl)
-target_link_options(vigilrun PRIVATE ${LINK} ${WRAP} -pie)
+target_link_libraries(vigilrun PRIVATE vigilengine)
+file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/run.rsp "--enable-new-dtags -rpath=$ORIGIN\n") # tìm thư viện ngay cạnh mình. Để trong tệp vì ninja và shell đều đổi dấu $
+target_link_options(vigilrun PRIVATE ${LINK} -pie -Wl,@${CMAKE_CURRENT_BINARY_DIR}/run.rsp)
 set_target_properties(vigilrun PROPERTIES OUTPUT_NAME vigilrun PREFIX lib SUFFIX .so)
 
 add_executable(vigil-probe probe.c)

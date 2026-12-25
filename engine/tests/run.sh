@@ -53,7 +53,8 @@ ${ARMCC:-aarch64-linux-gnu-gcc} -std=gnu11 -O2 -o "$T/tso_thu" tests/tso_thu.c j
 fi
 if coi exe; then
 echo "== EXE tự kiểm"
-for n in files sys threads seh gui proc com sec net chu gdip ram nhan2 cuaso2 mang2 nls; do self $n; done
+for n in files sys threads seh gui proc com sec dichvu net chu gdip ram nhan2 cuaso2 mang2 nls; do self $n; done
+VIGIL_OPT="ban.chung=1" self ban
 [ -s tests/mau/p.mp4 ] && self mf tests/mau/p.mp4 || self mf
 [ -s "$G/msvc.exe" ] && self msvc
 [ -s "$G/msvcp.exe" ] && self msvcp

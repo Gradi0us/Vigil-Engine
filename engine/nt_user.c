@@ -5,11 +5,13 @@
 #include "nt_obj.h"
 #include "screen.h"
 #include "toi_uu.h"
+#include "nt_ban.h"
 #include <errno.h>
 #include <math.h>
 #include <stdarg.h>
 #include <strings.h>
 #include <time.h>
+#include <unistd.h>
 
 enum {
     WM_CREATE = 1, WM_DESTROY, WM_MOVE, WM_SIZE = 5, WM_ACTIVATE, WM_SETFOCUS, WM_KILLFOCUS, WM_ENABLE = 0xa, WM_SETTEXT = 0xc, WM_GETTEXT, WM_GETTEXTLENGTH, WM_PAINT, WM_CLOSE,
@@ -24,7 +26,7 @@ enum {
     BM_GETIMAGE = 0xf6, BM_SETIMAGE, WM_SETREDRAW = 0xb, WM_CONTEXTMENU = 0x7b, WM_NCRBUTTONDOWN = 0xa4, WM_NCRBUTTONUP, WM_INITDIALOG = 0x110, WM_HSCROLL = 0x114, WM_VSCROLL, WM_INITMENU, WM_INITMENUPOPUP,
     WM_MENUSELECT = 0x11f, WM_MENUCHAR, WM_ENTERIDLE, WM_MENUCOMMAND = 0x126, WM_UNINITMENUPOPUP = 0x125, WM_RBUTTONUP = 0x205, WM_ENTERMENULOOP = 0x211, WM_EXITMENULOOP, WM_NEXTDLGCTL = 0x28, WM_MEASUREITEM = 0x2c, WM_DELETEITEM, WM_VKEYTOITEM,
     WM_CHARTOITEM, WM_COMPAREITEM = 0x39, WM_NOTIFY = 0x4e, WM_UNDO = 0x304, WM_PRINTCLIENT = 0x318, WM_CANCELMODE = 0x1f, WM_USER_LIST = 0x3f7, // tin nội bộ giữa danh sách và hộp sổ xuống
-    EM_GETSEL = 0xb0, EM_SETSEL, EM_GETMODIFY = 0xb8, EM_SETMODIFY, EM_GETLINECOUNT, EM_REPLACESEL = 0xc2, EM_SETLIMITTEXT = 0xc5, EM_SETREADONLY = 0xcf,
+    WM_COPYDATA = 0x4a, EM_GETSEL = 0xb0, EM_SETSEL, EM_GETMODIFY = 0xb8, EM_SETMODIFY, EM_GETLINECOUNT, EM_REPLACESEL = 0xc2, EM_SETLIMITTEXT = 0xc5, EM_SETREADONLY = 0xcf,
 };
 #define WS_POPUP 0x80000000u
 enum { WS_CHILD = 0x40000000, WS_MINIMIZE = 0x20000000, WS_VISIBLE = 0x10000000, WS_DISABLED = 0x8000000, WS_CLIPSIBLINGS = 0x4000000, WS_CLIPCHILDREN = 0x2000000, WS_MAXIMIZE = 0x1000000,
@@ -47,7 +49,7 @@ typedef struct Class {
 } Class;
 typedef struct { Msg *m; int n, cap; } List;
 typedef struct Queue Queue;
-typedef struct Sent { struct Sent *next; u32 h, msg; u64 wp, lp, result, callback, data; bool uni, done, lost, nowait; Queue *from; } Sent;
+typedef struct Sent { struct Sent *next; int ban; u32 h, msg; u64 wp, lp, result, callback, data; bool uni, done, lost, nowait; Queue *from; } Sent; // ban: số thư của tiến trình khác, cộng 1
 struct Queue {
     Queue *next; Thread *t; u32 tid; pthread_cond_t cv; bool woken, quit; int quit_code;
     List posted, input; Sent *sent, *cur; u8 keys[256]; u32 time; Pt pt; u64 extra;
@@ -70,6 +72,7 @@ struct Win {
     u32 painted;                                    // present_no lúc BeginPaint gần nhất
     double first_draw;                              // lần hiện đầu tiên mà chương trình chưa vẽ gì; 0: đã vẽ
     u64 font, image; int check; bool pushed, inside; // trạng thái của nút và nhãn
+    BanWin *pub; bool fresh;                        // bản đã đưa lên mặt bàn chung; fresh: ảnh đổi từ lần chép trước
     void *ctl, *dlg; void (*ctl_free)(Win *);       // dữ liệu riêng của điều khiển (nt_ctl.c), của hộp thoại (nt_dlg.c)
 };
 
@@ -130,7 +133,8 @@ static Win *win_new(void) {
         wins[win_n++] = w;
     }
     u32 i = w->idx;
-    *w = (Win){ .idx = i, .h = (u32)(++win_ver[i] & 0x7fff) << 16 | (0x100 + i * 2), .alpha = 255, .bar = { { .max = 100 }, { .max = 100 } } };
+    if (!(++win_ver[i] & (ban_on ? 0x3ff : 0x7fff))) win_ver[i]++;
+    *w = (Win){ .idx = i, .h = (ban_on ? (u32)ban_slot << 26 | (u32)(win_ver[i] & 0x3ff) << 16 : (u32)(win_ver[i] & 0x7fff) << 16) | (0x100 + i * 2), .alpha = 255, .bar = { { .max = 100 }, { .max = 100 } } };
     return w;
 }
 static Win **siblings(Win *w) { return w->parent ? &w->parent->child : &tops; }
@@ -164,6 +168,27 @@ bool win_rects(u64 h, Rect *window, Rect *client) {
 static bool pending(const Win *w) { return w->update.n > 0; }
 static void changed(void) { win_gen++; desk_stale = true; pend.dirty = true; }
 
+// ==== mặt bàn chung (nt_ban.c) ====
+static u32 ban_lift, ban_seen;                      // ban_lift: cửa sổ vừa được đưa lên trên mọi cửa sổ khác
+static void ban_sync(void) { // giữ khoá: đưa những gì đổi ở cửa sổ cấp cao nhất lên bảng chung. Không đổi gì thì chỉ là vài phép so
+    if (!ban_on) return;
+    static u32 last[BAN_WINS]; static int last_n; static BanWin b; u32 mine[BAN_WINS]; int n = 0; bool any = false;
+    for (Win *w = tops; w; w = w->next) {
+        if (!w->h || w->dying) continue;
+        memset(&b, 0, sizeof b);
+        b.h = w->h; b.pid = (u32)getpid(); b.tid = w->q->tid; b.owner = w->owner ? w->owner->h : 0; b.style = w->style; b.ex = w->ex; b.key = w->key; b.alpha = w->alpha; b.wr = w->wr; b.cr = w->cr;
+        b.flags = (shown(w) ? BAN_SHOWN : 0) | (w->keyed ? BAN_KEYED : 0) | (w->per_pixel ? BAN_PIXEL : 0) | (w->shaped ? BAN_SHAPED : 0) | (w->uni ? BAN_UNI : 0) | (w->ex & EX_TOPMOST ? BAN_TOP : 0) | (w->msgonly ? BAN_MSG : 0);
+        if (w->shaped) { if (w->shape.n <= BAN_SHAPE) memcpy(b.shape, w->shape.r, (size_t)(b.shape_n = w->shape.n) * sizeof(Rect)); else b.shape_n = 1, b.shape[0] = rgn_box(&w->shape); }
+        text_give(w->title, (u64)b.title, 256, true); if (w->cls) text_give(w->cls->name, (u64)b.cls, 128, true);
+        if (n < BAN_WINS) mine[n++] = w->h;
+        if (w->pub && !memcmp(w->pub, &b, sizeof b)) continue;
+        if (!w->pub && !(w->pub = malloc(sizeof b))) continue;
+        *w->pub = b; ban_put(&b); any = true;
+    }
+    if (ban_lift || n != last_n || memcmp(last, mine, (size_t)n * 4)) { memcpy(last, mine, (size_t)n * 4); last_n = n; ban_order(mine, n, ban_lift); ban_lift = 0; } else if (any) ban_changed();
+}
+static bool far_win(u64 h, BanWin *b) { return ban_foreign(h) && ban_get((u32)h, b); }
+
 static bool has_surf(Win *w) { // chỉ cho cửa sổ gốc
     int W = width(w->wr), H = height(w->wr);
     if (W <= 0 || H <= 0) return false;
@@ -173,14 +198,14 @@ static bool has_surf(Win *w) { // chỉ cho cửa sổ gốc
     for (int y = 0; w->surf && y < MIN(H, w->surf->h); y++)
         memcpy(s->top + (ptrdiff_t)y * s->pitch, w->surf->top + (ptrdiff_t)y * w->surf->pitch, (size_t)MIN(W, w->surf->w) * 4);
     surf_unref(w->surf);
-    w->surf = s;
+    w->surf = s; w->fresh = true;
     return true;
 }
 
 static void compose_desk(void);
 bool win_target(u32 h, bool whole, Surf **s, Pt *org, Pt *size, Rgn *vis) {
     if (!h || h == DESKTOP) {
-        if (!desk || desk_stale) compose_desk();
+        if (!desk || desk_stale || (ban_on && ban_seen != ban_count())) compose_desk();
         *s = desk; *org = (Pt){ 0, 0 }; *size = (Pt){ screen_w, screen_h };
         rgn_set(vis, screen_box());
         return desk != NULL;
@@ -252,9 +277,23 @@ static void compose_caret(void) {
     }
     rgn_free(&vis);
 }
+static void ban_pictures(void) { // giữ khoá: chép ảnh các cửa sổ vừa vẽ lên mặt bàn chung
+    static u32 blink; Win *top = caret_live() && caret_phase() ? root_of(win_get(caret.h)) : NULL, *old = blink ? win_get(blink) : NULL;
+    ban_sync();
+    if (top != old) { if (top) top->fresh = true; if (old) old->fresh = true; }
+    caret_drawn = top != NULL; blink = top ? top->h : 0;
+    for (Win *w = tops; w; w = w->next) {
+        if (!w->fresh || !shown(w) || !has_surf(w)) continue;
+        Rect c = { 0 };
+        if (w == top) { Surf *t; Pt o, size; Rgn vis = { 0 }; if (win_target(caret.h, false, &t, &o, &size, &vis)) c = rect_and(rect_move(caret.r, o.x, o.y), rgn_box(&vis)); rgn_free(&vis); }
+        ban_picture(w->h, (const u32 *)(const void *)w->surf->top, w->surf->w, w->surf->h, w->surf->pitch, w == top && !rect_empty(c) ? &c : NULL);
+        w->fresh = false;
+    }
+}
 static void compose_desk(void) {
     if (!desk || desk->w != screen_w || desk->h != screen_h) { surf_unref(desk); desk = surf_new(screen_w, screen_h); }
     if (!desk) return;
+    if (ban_on) { ban_pictures(); ban_seen = ban_count(); ban_compose((u32 *)(void *)desk->top, desk->w, desk->h); desk_stale = false; return; }
     Win *order[256];
     int n = 0;
     bool full = false;
@@ -286,6 +325,14 @@ static void present(void) {
     pend.dirty = pend.big = pend.blit = pend.hard = false;
     pend.since = 0;
     present_no++;
+    if (ban_on) {
+        static const u32 none; const int w = screen_w, h = screen_h;
+        ban_pictures(); desk_stale = true;
+        gui_unlock();
+        screen_show(&none, w, h, 0); // chủ mặt bàn ghép; ở đây chỉ giữ nhịp và sổ khung
+        last_show = screen_ms();
+        return;
+    }
     Surf *s = NULL;
     const u32 *px = NULL;
     for (Win *w = soft_cursor || caret_live() ? NULL : tops; w; w = w->next) { // cửa sổ trên cùng phủ kín thì đưa thẳng mặt ảnh của nó, khỏi chép
@@ -331,6 +378,7 @@ void win_blit_begin(u32 h, u64 dc, i64 area) {
 }
 static __thread int own_paint;                      // engine đang tự vẽ khung hay nền: chưa tính là chương trình đã vẽ
 void win_drawn(u32 h, u64 dc, i64 area, bool blit) {
+    if (ban_on) { Win *w = win_get(h); if (w) root_of(w)->fresh = true; }
     if (!own_paint) { screen_touch(); Win *w = win_get(h); if (w && (w = root_of(w))->first_draw) w->first_draw = 0; }
     pend.dirty = true;
     if (!pend.since) pend.since = screen_ms();
@@ -378,7 +426,7 @@ bool gui_client_size(u64 hwnd, int *w, int *h) {
 // ==== hàng đợi ====
 static Queue *queue(void) {
     if (self->gui) return self->gui;
-    screen_init();
+    ban_init();
     Queue *q = calloc(1, sizeof(*q));
     if (!q) die("hết bộ nhớ");
     pthread_condattr_t a;
@@ -387,7 +435,7 @@ static Queue *queue(void) {
     pthread_cond_init(&q->cv, &a);
     q->t = self; q->tid = self->id;
     gui_lock();
-    if (!queues) cursor = (Pt){ screen_w / 2, screen_h / 2 };
+    if (!queues) cursor = ban_on ? ban_cursor() : (Pt){ screen_w / 2, screen_h / 2 };
     q->next = queues; queues = q;
     self->gui = q;
     gui_unlock();
@@ -417,13 +465,13 @@ static bool post(Queue *q, u64 h, u32 msg, u64 wp, u64 lp) {
     wake(q);
     return ok;
 }
-bool gui_post(u64 h, u32 msg, u64 wp, u64 lp) { gui_lock(); Win *w = win_get(h); bool ok = w && post(w->q, h, msg, wp, lp); gui_unlock(); return ok; }
+bool gui_post(u64 h, u32 msg, u64 wp, u64 lp) { gui_lock(); Win *w = win_get(h); bool ok = w ? post(w->q, h, msg, wp, lp) : ban_foreign(h) && ban_post(&(BanPost){ (u32)h, 0, msg, wp, lp }); gui_unlock(); return ok; }
 bool gui_post_thread(u32 tid, u32 msg, u64 wp, u64 lp) {
     gui_lock();
     bool ok = false;
     for (Queue *q = queues; q && !ok; q = q->next) if (q->tid == tid) ok = post(q, 0, msg, wp, lp);
     gui_unlock();
-    return ok;
+    return ok || (ban_on && ban_post(&(BanPost){ 0, tid, msg, wp, lp }));
 }
 
 // ==== móc (SetWindowsHookEx), trong phạm vi tiến trình ====
@@ -499,6 +547,8 @@ static u64 call_proc(u64 proc, bool proc_uni, u32 h, u32 msg, u64 wp, u64 lp, bo
 }
 
 static void enqueue_sent(Queue *to, Sent *s);
+static u64 ban_run(Sent *s, Win *w);
+static void ban_answer(Sent *s, u64 r) { if (s->ban) ban_reply(s->ban - 1, r), s->ban = 0; }
 static void run_sent(Queue *q) { // không giữ khoá
     for (;;) {
         gui_lock();
@@ -517,7 +567,8 @@ static void run_sent(Queue *q) { // không giữ khoá
             if (!k) for (k = hooks[H_MOUSE_LL + 1]; k && k->h != box->hook;) k = k->next;
             if (k && !k->dead) r = hook_run(k, 0, box->wp, box->lp); else { gui_unlock(); r = 0; }
             if (s->lost) free((void *)s->lp);
-        } else r = w ? gui_send(s->h, s->msg, s->wp, s->lp, s->uni) : 0;
+        } else if (s->ban) { r = ban_run(s, w); ban_answer(s, r); }
+        else r = w ? gui_send(s->h, s->msg, s->wp, s->lp, s->uni) : 0;
         gui_lock();
         q->cur = up;
         if (!s->done) s->result = r;
@@ -555,11 +606,43 @@ static u64 send_cross(Queue *to, u32 h, u32 msg, u64 wp, u64 lp, bool uni, doubl
     if (ok) *ok = done;
     return r;
 }
+// SendMessage sang tiến trình khác. Chuỗi và WM_COPYDATA được chép qua vùng chung; thông điệp khác đi nguyên số như Windows.
+static u64 ban_send(u64 h, u32 msg, u64 wp, u64 lp, bool uni, double limit, bool wait, bool *ok) {
+    Queue *me = queue(); const void *data = NULL; u8 *box = NULL; int len = 0; u64 r = 0;
+    if (ok) *ok = false;
+    if (msg == WM_SETTEXT && lp) { data = (const void *)lp; len = uni ? (int)(wlen((const u16 *)lp) + 1) * 2 : (int)strlen((const char *)lp) + 1; }
+    else if (msg == WM_COPYDATA && lp) {
+        const struct { u64 tag; u32 n, pad; u64 p; } *d = (const void *)lp; const u32 n = d->p ? d->n : 0;
+        if (n > BAN_DATA - 16u || !(box = malloc(n + 16u))) return 0;
+        memcpy(box, &d->tag, 8); memcpy(box + 8, &(u64){ n }, 8); if (n) memcpy(box + 16, (const void *)d->p, n);
+        data = box; len = (int)n + 16;
+    }
+    if (len > BAN_DATA) { free(box); return 0; }
+    const int k = ban_call((u32)h, msg, msg == WM_GETTEXT ? MIN(wp, (u64)BAN_DATA / 4) : wp, lp, uni, wait, data, len);
+    free(box);
+    if (k < 0) return 0;
+    if (!wait) { if (ok) *ok = true; return 0; }
+    const double end = screen_ms() + limit; int done;
+    gui_lock();
+    while (!(done = ban_poll(k, &r))) {
+        if (me->sent) { gui_unlock(); run_sent(me); gui_lock(); continue; } // hai bên gửi cho nhau cùng lúc
+        const double left = end - screen_ms();
+        if (left <= 0) break;
+        wait_q(me, MIN(left, 500)); // 500 ms: ngó lại xem bên kia còn sống không
+    }
+    me->woken = true;
+    gui_unlock();
+    if (done > 0 && msg == WM_GETTEXT && lp && wp) { const u64 n = MIN(r, wp - 1); memcpy((void *)lp, ban_data(k), (size_t)n * (uni ? 2 : 1)); if (uni) ((u16 *)lp)[n] = 0; else ((char *)lp)[n] = 0; r = n; }
+    if (done <= 0) r = 0;
+    ban_free(k);
+    if (ok) *ok = done > 0;
+    return r;
+}
 u64 gui_send(u64 h, u32 msg, u64 wp, u64 lp, bool uni) {
     Queue *me = queue();
     gui_lock();
     Win *w = win_get(h);
-    if (!w) { gui_unlock(); return 0; }
+    if (!w) { gui_unlock(); return ban_foreign(h) ? ban_send(h, msg, wp, lp, uni, 1e15, true, NULL) : 0; }
     if (w->q != me) return send_cross(w->q, (u32)h, msg, wp, lp, uni, 1e15, NULL);
     u64 proc = w->proc; bool pu = w->uni;
     gui_unlock();
@@ -790,7 +873,7 @@ static bool owned_by(const Win *w, const Win *o) { for (w = w->owner; w; w = w->
 static void raise_win(Win *w) { // đưa lên trên cùng, các cửa sổ mà nó làm chủ vẫn nằm trên nó
     u32 up[64]; int n = 0;
     for (Win *o = tops; o && n < 64; o = o->next) if (owned_by(o, w)) up[n++] = o->h;
-    unlink_win(w); link_win(w, 0);
+    unlink_win(w); link_win(w, 0); ban_lift = w->h;
     while (n--) { Win *o = win_get(up[n]); if (o) unlink_win(o), link_win(o, 0); }
     changed();
 }
@@ -798,11 +881,18 @@ static Win *top_popup(Win *w) { // hộp thoại đang mở của w, nếu có
     for (Win *o = tops; o; o = o->next) if (o != w && owned_by(o, w) && shown(o) && !(o->style & WS_DISABLED) && !o->dying && !(o->ex & (EX_NOACTIVATE | EX_TOOL))) return o;
     return NULL;
 }
+static void ban_swap(u32 nh, u32 oh) { // vừa đổi cửa sổ hoạt động: tiến trình đang giữ nó phải nhả ra. Không giữ khoá
+    if (!ban_on) return;
+    const u32 was = ban_set_active(nh, nh ? 0 : oh);
+    if (nh && was != nh && ban_foreign(was)) ban_call(was, BAN_LEAVE, nh, 0, true, false, NULL, 0);
+}
 static void activate(u32 h, bool mouse) {
+    if (ban_foreign(h)) { ban_call(h, BAN_ACTIVATE, 0, 0, true, false, NULL, 0); return; }
     gui_lock();
     Win *w = win_get(h), *old = active;
     if (w) w = root_of(w);
     if (w && w->style & WS_DISABLED) { Win *p = top_popup(w); if (p) raise_win(w), w = p; } // chủ đang bị khoá: tới hộp thoại của nó
+    if (w && w == old && ban_on && ban_active() != w->h) { const u32 back = w->h; raise_win(w); ban_sync(); gui_unlock(); ban_swap(back, 0); return; } // tiến trình khác vừa giành, lời báo chưa tới
     if (w == old || (w && (w->style & WS_DISABLED || w->msgonly || w->dying))) { gui_unlock(); return; }
     if (hooked(H_CBT)) {
         struct { u32 mouse, pad; u64 active; } k = { mouse, 0, old ? old->h : 0 }; const u32 nh = w ? w->h : 0;
@@ -815,8 +905,10 @@ static void activate(u32 h, bool mouse) {
     u32 nh = w ? w->h : 0, oh = old ? old->h : 0, tid = old ? old->q->tid : 0;
     active = w;
     if (old) old->lit = false, old->nc_dirty = true;
-    if (w) { w->lit = w->nc_dirty = true; if (tops != w) raise_win(w); }
+    if (w) { w->lit = w->nc_dirty = true; if (tops != w || ban_on) raise_win(w); }
+    ban_sync();
     gui_unlock();
+    ban_swap(nh, oh);
     if (oh) { tell(oh, WM_NCACTIVATE, 0, nh); tell(oh, WM_ACTIVATE, 0, nh); if (!nh) tell(oh, WM_ACTIVATEAPP, 0, 0); }
     if (!nh) { set_focus(0); return; }
     if (!oh) tell(nh, WM_ACTIVATEAPP, 1, tid);
@@ -834,6 +926,9 @@ static void activate_next(const Win *gone) {
     u32 h = n ? n->h : 0;
     gui_unlock();
     activate(h, false);
+    if (h || !ban_on || (gone && ban_foreign(ban_active()))) return;
+    u32 l[BAN_WINS]; BanWin b; const int k = ban_list(l, BAN_WINS); // tiến trình này hết cửa sổ: nhường cho cửa sổ kế tiếp trên mặt bàn
+    for (int i = 0; i < k; i++) if (far_win(l[i], &b) && b.flags & BAN_SHOWN && !(b.style & WS_DISABLED) && !(b.ex & (EX_NOACTIVATE | EX_TOOL))) { activate(l[i], false); return; }
 }
 
 // ==== vị trí ====
@@ -859,6 +954,8 @@ static void nc_calc(u32 h, bool first) { // hỏi chương trình vùng client, 
     gui_unlock();
 }
 static bool set_pos(u32 h, u64 after, int x, int y, int cx, int cy, u32 fl) {
+    if (ban_foreign(h)) { const i32 v[5] = { x, y, cx, cy, (i32)fl }; return ban_call(h, BAN_POS, after, 0, true, false, v, sizeof v) >= 0; }
+    if (after < (u64)-2 && ban_foreign(after)) fl |= NOZORDER;
     gui_lock();
     Win *w = win_get(h);
     if (!w) { gui_unlock(); return false; }
@@ -878,6 +975,7 @@ static bool set_pos(u32 h, u64 after, int x, int y, int cx, int cy, u32 fl) {
     if (z) {
         Win *next = w->next, *top = *siblings(w);
         unlink_win(w); link_win(w, p.after);
+        if (!w->parent && (p.after == 0 || p.after == (u64)-1)) ban_lift = w->h;
         if (w->next == next && *siblings(w) == top) z = false;
     }
     w->wr = nr;
@@ -896,6 +994,7 @@ static bool set_pos(u32 h, u64 after, int x, int y, int cx, int cy, u32 fl) {
     gui_unlock();
     if (sized || fl & FRAMECHANGED) nc_calc(h, false);
     gui_lock();
+    ban_sync();
     if (!(w = win_get(h))) { gui_unlock(); return true; }
     p.x = w->wr.l; p.y = w->wr.t; p.cx = width(w->wr); p.cy = height(w->wr);
     if (vis && !(fl & NOREDRAW) && (sized || !was || fl & FRAMECHANGED || ((moved || z) && w->parent))) invalidate_all(w);
@@ -918,6 +1017,8 @@ static MinMax min_max(u32 h) {
     return m;
 }
 static bool show_window(u32 h, int cmd) {
+    BanWin far;
+    if (ban_foreign(h)) return far_win(h, &far) && ban_call(h, BAN_SHOW, (u32)cmd, 0, true, false, NULL, 0) >= 0 && far.style & WS_VISIBLE;
     gui_lock();
     Win *w = win_get(h);
     if (!w) { gui_unlock(); return false; }
@@ -940,7 +1041,7 @@ static bool show_window(u32 h, int cmd) {
     if (!was) send(h, WM_SHOWWINDOW, 1, 0);
     if (to_min) {
         gui_lock();
-        if ((w = win_get(h))) { if (!max && !min) w->normal = now; w->style |= WS_MINIMIZE; changed(); }
+        if ((w = win_get(h))) { if (!max && !min) w->normal = now; w->style |= WS_MINIMIZE; changed(); ban_sync(); }
         gui_unlock();
         if (!was) set_pos(h, 0, 0, 0, 0, 0, fl | NOSIZE | NOMOVE);
         if (!min) send(h, WM_SIZE, 1, 0);
@@ -968,6 +1069,7 @@ static void free_win(Win *w) { // giữ khoá; w đã rời danh sách
     if (capture == w) capture = NULL;
     if (focus == w) focus = NULL;
     if (active == w) active = NULL;
+    if (w->pub) ban_drop(w->h), free(w->pub), w->pub = NULL;
     surf_unref(w->surf); w->surf = NULL;
     rgn_free(&w->shape);
     free(w->title); w->title = NULL;
@@ -1161,6 +1263,7 @@ static void move_cursor(int x, int y) {
     Rect r = clipped ? rect_and(cursor_clip, screen_box()) : screen_box();
     if (rect_empty(r)) r = screen_box();
     cursor = (Pt){ MIN(MAX(x, r.l), r.r - 1), MIN(MAX(y, r.t), r.b - 1) };
+    if (ban_on) ban_set_cursor(cursor);
 }
 static void press(u8 *k, bool down) { if (down) { if (!(*k & 0x80)) *k ^= 1; *k |= 0x80; } else *k &= 0x7f; } // bit 7 đang giữ, bit 0 bật tắt
 void dinput_tap(const ScreenEvent *e);               // nt_dinput.c
@@ -1502,7 +1605,11 @@ API(user32_PostMessageW) {
     bool ok = true;
     gui_lock();
     if (!h) ok = post(q, 0, U32(1), arg(c, 2), arg(c, 3));
-    else if (h == 0xffff) for (Win *w = tops; w; w = w->next) post(w->q, w->h, U32(1), arg(c, 2), arg(c, 3));
+    else if (h == 0xffff) {
+        for (Win *w = tops; w; w = w->next) post(w->q, w->h, U32(1), arg(c, 2), arg(c, 3));
+        u32 l[BAN_WINS]; const int n = ban_on ? ban_list(l, BAN_WINS) : 0;
+        for (int i = 0; i < n; i++) if (ban_foreign(l[i])) gui_post(l[i], U32(1), arg(c, 2), arg(c, 3));
+    }
     else ok = gui_post(h, U32(1), arg(c, 2), arg(c, 3));
     gui_unlock();
     if (!ok) set_err(c, 1400);
@@ -1521,8 +1628,9 @@ static u64 send_timeout(Cpu *c, bool uni) { // (hwnd, msg, wp, lp, cờ, ms, *k�
     if (out) *out = 0;
     gui_lock();
     Win *w = win_get(h);
-    if (!w) { gui_unlock(); return h == 0xffff; }
     bool ok = true;
+    if (!w && ban_foreign(h)) { gui_unlock(); r = ban_send(h, msg, wp, lp, uni, ms, true, &ok); if (out) *out = r; if (!ok) set_err(c, 1460); return ok; }
+    if (!w) { gui_unlock(); return h == 0xffff; }
     if (w->q == me) { gui_unlock(); r = gui_send(h, msg, wp, lp, uni); } else r = send_cross(w->q, (u32)h, msg, wp, lp, uni, ms, &ok);
     if (out) *out = r;
     if (!ok) set_err(c, 1460);
@@ -1535,6 +1643,7 @@ static u64 send_notify(Cpu *c, bool uni, u64 callback, u64 data) {
     Queue *me = queue();
     gui_lock();
     Win *w = win_get(h);
+    if (!w && ban_foreign(h)) { bool ok; gui_unlock(); const u64 r = ban_send(h, msg, wp, lp, uni, 1e15, callback != 0, &ok); if (ok && callback) gcall(callback, 4, h, (u64)msg, data, r); return ok; }
     if (!w) { gui_unlock(); return 0; }
     if (w->q == me) { gui_unlock(); u64 r = gui_send(h, msg, wp, lp, uni); if (callback) gcall(callback, 4, h, (u64)msg, data, r); return 1; }
     Sent *s = calloc(1, sizeof(*s));
@@ -1554,6 +1663,7 @@ API(user32_ReplyMessage) { // người gửi được đi tiếp ngay, còn run_
     Sent *s = q->cur;
     bool ok = s && !s->done && !s->nowait;
     if (ok) {
+        ban_answer(s, arg(c, 0));
         s->result = arg(c, 0);
         s->done = s->lost = true; // lost: send_cross không giải phóng, run_sent sẽ làm
         if (s->from) wake(s->from);
@@ -1683,7 +1793,7 @@ API(user32_GetClassLongPtrW) { return class_long(c, false, true); }
 API(user32_SetClassLongPtrW) { return class_long(c, true, true); }
 API(user32_GetClassLongW) { return (u32)class_long(c, false, false); }
 API(user32_SetClassLongW) { return (u32)class_long(c, true, false); }
-static u64 class_name(Cpu *c, bool wide) { gui_lock(); Win *w = win_get(arg(c, 0)); u64 r = w && w->cls ? text_give(w->cls->name, arg(c, 1), I32(2), wide) : 0; gui_unlock(); return r; }
+static u64 class_name(Cpu *c, bool wide) { gui_lock(); Win *w = win_get(arg(c, 0)); BanWin b; u64 r = w && w->cls ? text_give(w->cls->name, arg(c, 1), I32(2), wide) : !w && far_win(arg(c, 0), &b) ? text_give(b.cls, arg(c, 1), I32(2), wide) : 0; gui_unlock(); return r; }
 API(user32_GetClassNameA) { return class_name(c, false); }
 API(user32_GetClassNameW) { return class_name(c, true); }
 
@@ -1754,6 +1864,7 @@ static u32 make_window(const Make *k_, u32 *error) {
     u64 size = ok ? size_lp(w) : 0, at = ok ? pack(w->cr.l, w->cr.t) : 0;
     u32 ph = ok && child && !(ex & EX_NOPARENTNOTIFY) ? w->parent->h : 0;
     if (ok) win_gen++;
+    ban_sync();
     gui_unlock();
     if (!ok) { *error = 1400; return 0; }
     send(h, WM_SIZE, 0, size);
@@ -1780,7 +1891,8 @@ API(user32_DestroyWindow) {
     Win *w = win_get(h);
     bool mine = w && w->q == q;
     gui_unlock();
-    if (!mine) { set_err(c, w ? 5 : 1400); return 0; }
+    BanWin b;
+    if (!mine) { set_err(c, w || far_win(h, &b) ? 5 : 1400); return 0; }
     return destroy_window(h);
 }
 void gui_thread_exit(Thread *t) {
@@ -1799,7 +1911,7 @@ void gui_thread_exit(Thread *t) {
     for (int i = 0; i < H_KINDS; i++) for (Hook *k = hooks[i]; k; k = k->next) if (k->q == q) k->dead = true;
     for (u32 i = 0; i < win_n; i++) if (wins[i]->h && wins[i]->q == q) unlink_win(wins[i]), free_win(wins[i]); // cửa sổ đang huỷ dở khi luồng tắt
     for (Queue **p = &queues; *p; p = &(*p)->next) if (*p == q) { *p = q->next; break; }
-    for (Sent *s = q->sent, *n; s; s = n) { n = s->next; s->done = true; if (s->from && !s->lost && !s->nowait) wake(s->from); else free(s); }
+    for (Sent *s = q->sent, *n; s; s = n) { n = s->next; s->done = true; ban_answer(s, 0); if (s->from && !s->lost && !s->nowait) wake(s->from); else free(s); }
     for (Queue *o = queues; o; o = o->next) for (Sent *s = o->sent; s; s = s->next) if (s->from == q) s->from = NULL, s->lost = true, s->callback = 0;
     t->gui = NULL;
     gui_unlock();
@@ -1820,9 +1932,9 @@ API(user32_SetWindowPos) { return pos_result(c, set_pos(U32(0), z_arg(arg(c, 1))
 API(user32_MoveWindow) { return pos_result(c, set_pos(U32(0), 0, I32(1), I32(2), I32(3), I32(4), NOZORDER | NOACTIVATE | (U32(5) ? 0 : NOREDRAW))); }
 API(user32_DeferWindowPos) { u64 h = arg(c, 0); set_pos(U32(1), z_arg(arg(c, 2)), I32(3), I32(4), I32(5), I32(6), U32(7)); return h; }
 API(user32_BringWindowToTop) { return pos_result(c, set_pos(U32(0), 0, 0, 0, 0, 0, NOSIZE | NOMOVE)); }
-API(user32_SetForegroundWindow) { u32 h = U32(0); if (!win_get(h)) return 0; activate(h, false); return 1; }
+API(user32_SetForegroundWindow) { u32 h = U32(0); BanWin b; queue(); if (!win_get(h) && !far_win(h, &b)) return 0; activate(h, false); return 1; }
 API(user32_SetActiveWindow) { u32 h = U32(0); Win *o = active; u32 old = o ? o->h : 0; activate(h, false); return old; }
-API(user32_GetForegroundWindow) { gui_lock(); u64 h = active ? active->h : 0; gui_unlock(); return h; }
+API(user32_GetForegroundWindow) { queue(); if (ban_on) return ban_active(); gui_lock(); u64 h = active ? active->h : 0; gui_unlock(); return h; }
 API(user32_GetActiveWindow) { Queue *q = queue(); gui_lock(); u64 h = active && active->q == q ? active->h : 0; gui_unlock(); return h; }
 API(user32_GetFocus) { Queue *q = queue(); gui_lock(); u64 h = focus && focus->q == q ? focus->h : 0; gui_unlock(); return h; }
 API(user32_SetFocus) {
@@ -1838,14 +1950,16 @@ API(user32_SetFocus) {
     return old;
 }
 API(user32_GetDesktopWindow) { return DESKTOP; }
-API(user32_IsWindow) { gui_lock(); bool ok = win_get(arg(c, 0)) || (u32)arg(c, 0) == DESKTOP; gui_unlock(); return ok; }
+API(user32_IsWindow) { gui_lock(); BanWin b; bool ok = win_get(arg(c, 0)) || (u32)arg(c, 0) == DESKTOP || far_win(arg(c, 0), &b); gui_unlock(); return ok; }
 #define WINGET(name, expr) API(user32_##name) { gui_lock(); Win *w = win_get(arg(c, 0)); u64 r = w ? (u64)(expr) : 0; if (!w) set_err(c, 1400); gui_unlock(); return r; }
-WINGET(IsWindowVisible, vis_style(w))
-WINGET(IsWindowEnabled, !(w->style & WS_DISABLED))
-WINGET(IsWindowUnicode, w->uni)
-WINGET(IsIconic, (w->style & WS_MINIMIZE) != 0)
-WINGET(IsZoomed, (w->style & WS_MAXIMIZE) != 0)
-WINGET(GetParent, w->parent ? w->parent->h : w->owner && w->style & WS_POPUP ? w->owner->h : 0)
+// như trên, và biết cả cửa sổ của tiến trình khác (b)
+#define WINGET2(name, expr, there) API(user32_##name) { gui_lock(); Win *w = win_get(arg(c, 0)); BanWin b; const bool far = !w && far_win(arg(c, 0), &b); u64 r = w ? (u64)(expr) : far ? (u64)(there) : 0; if (!w && !far) set_err(c, 1400); gui_unlock(); return r; }
+WINGET2(IsWindowVisible, vis_style(w), (b.style & WS_VISIBLE) != 0)
+WINGET2(IsWindowEnabled, !(w->style & WS_DISABLED), !(b.style & WS_DISABLED))
+WINGET2(IsWindowUnicode, w->uni, (b.flags & BAN_UNI) != 0)
+WINGET2(IsIconic, (w->style & WS_MINIMIZE) != 0, (b.style & WS_MINIMIZE) != 0)
+WINGET2(IsZoomed, (w->style & WS_MAXIMIZE) != 0, (b.style & WS_MAXIMIZE) != 0)
+WINGET2(GetParent, w->parent ? w->parent->h : w->owner && w->style & WS_POPUP ? w->owner->h : 0, b.style & WS_POPUP ? b.owner : 0)
 WINGET(GetDlgCtrlID, (u32)w->id)
 WINGET(GetMenu, w->menu)
 WINGET(GetLastActivePopup, top_popup(w) ? top_popup(w)->h : w->h)
@@ -1854,12 +1968,22 @@ API(user32_IsChild) { gui_lock(); Win *p = win_get(arg(c, 0)), *w = win_get(arg(
 API(user32_GetAncestor) {
     gui_lock();
     Win *w = win_get(arg(c, 0)); u64 r = 0; u32 k = U32(1);
+    BanWin b;
+    if (!w && far_win(arg(c, 0), &b)) { r = k == 1 ? DESKTOP : b.h; while (k == 3 && b.owner) { r = b.owner; if (!far_win(b.owner, &b)) break; } }
     if (w && k == 1) r = w->parent ? w->parent->h : DESKTOP;
     else if (w) { w = root_of(w); while (k == 3 && w->owner) w = root_of(w->owner); r = w->h; }
     gui_unlock();
     return r;
 }
+static u64 ban_window(u64 h, u32 k) { // GetWindow ở cấp cao nhất, qua mọi tiến trình
+    u32 l[BAN_WINS]; BanWin b; const int n = ban_list(l, BAN_WINS); int at = -1;
+    if (k == 4) return far_win(h, &b) ? b.owner : 0;
+    if ((u32)h == DESKTOP) return k == 5 && n ? l[0] : 0;
+    for (int i = 0; i < n; i++) if (l[i] == (u32)h) at = i;
+    return at < 0 ? 0 : k == 0 ? l[0] : k == 1 ? l[n - 1] : k == 2 && at + 1 < n ? l[at + 1] : k == 3 && at ? l[at - 1] : 0;
+}
 API(user32_GetWindow) {
+    if (ban_on) { gui_lock(); ban_sync(); const Win *t = win_get(arg(c, 0)); const u32 way = U32(1); gui_unlock(); if (t ? !t->parent && way < 4 : true) return ban_window(arg(c, 0), way); }
     gui_lock();
     Win *w = win_get(arg(c, 0)), *r = NULL; u32 k = U32(1);
     if ((u32)arg(c, 0) == DESKTOP && k == 5) r = tops;
@@ -1876,7 +2000,7 @@ API(user32_GetWindow) {
     gui_unlock();
     return o;
 }
-API(user32_GetWindowThreadProcessId) { gui_lock(); Win *w = win_get(arg(c, 0)); u32 tid = w ? w->q->tid : 0, *pid = P(u32, 1); gui_unlock(); if (pid) *pid = tid ? *(u32 *)(void *)(self->teb + TEB_PID) : 0; return tid; }
+API(user32_GetWindowThreadProcessId) { BanWin b; if (far_win(arg(c, 0), &b)) { if (P(u32, 1)) *P(u32, 1) = b.pid; return b.tid; } gui_lock(); Win *w = win_get(arg(c, 0)); u32 tid = w ? w->q->tid : 0, *pid = P(u32, 1); gui_unlock(); if (pid) *pid = tid ? *(u32 *)(void *)(self->teb + TEB_PID) : 0; return tid; }
 API(user32_SetParent) {
     gui_lock();
     Win *w = win_get(arg(c, 0)), *p = win_get(arg(c, 1));
@@ -1891,7 +2015,7 @@ static bool enable_window(u32 h, bool on) {
     bool was = false, held = false;
     gui_lock();
     Win *w = win_get(h);
-    if (w) { was = w->style & WS_DISABLED; w->style = on ? w->style & ~(u32)WS_DISABLED : w->style | WS_DISABLED; held = !on && focus == w; }
+    if (w) { was = w->style & WS_DISABLED; w->style = on ? w->style & ~(u32)WS_DISABLED : w->style | WS_DISABLED; held = !on && focus == w; ban_sync(); }
     gui_unlock();
     if (held) set_focus(0);
     if (w && was == on) send(h, WM_ENABLE, on, 0);
@@ -1906,7 +2030,9 @@ static u64 win_long(Cpu *c, bool set, bool q, bool uni) {
     Win *w = win_get(h);
     if (w && style) st.old = i == -16 ? w->style : w->ex;
     gui_unlock();
-    if (!w) { set_err(c, 1400); return 0; }
+    BanWin b;
+    if (!w && !set && far_win(h, &b)) return i == -16 ? b.style : i == -20 ? b.ex : i == -8 ? b.owner : 0;
+    if (!w) { set_err(c, ban_foreign(h) ? 5 : 1400); return 0; }
     if (set && style) { send(h, WM_STYLECHANGING, (i64)i, &st); v = st.now; }
     gui_lock();
     if (!(w = win_get(h))) { gui_unlock(); return 0; }
@@ -1920,6 +2046,7 @@ static u64 win_long(Cpu *c, bool set, bool q, bool uni) {
     case -21: old = w->user; if (set) w->user = v; break;
     default: old = bytes_at(w->extra, w->cls ? w->cls->wnd_extra : 0, i, v, set, q);
     }
+    if (set) ban_sync();
     gui_unlock();
     if (set && style) send(h, WM_STYLECHANGED, (i64)i, &st);
     return old;
@@ -1934,11 +2061,11 @@ API(user32_SetWindowLongA) { return (u32)win_long(c, true, false, false); }
 static u64 set_text(Cpu *c, bool uni) { return pos_result(c, gui_send(arg(c, 0), WM_SETTEXT, 0, arg(c, 1), uni) != 0); }
 API(user32_SetWindowTextA) { return set_text(c, false); }
 API(user32_SetWindowTextW) { return set_text(c, true); }
-static u64 get_text(Cpu *c, bool uni) { u64 out = arg(c, 1); int cap = I32(2); if (!out || cap <= 0) return 0; memset((void *)out, 0, uni ? 2 : 1); return (u32)gui_send(arg(c, 0), WM_GETTEXT, (u64)cap, out, uni); }
+static u64 get_text(Cpu *c, bool uni) { u64 out = arg(c, 1); int cap = I32(2); if (!out || cap <= 0) return 0; memset((void *)out, 0, uni ? 2 : 1); BanWin b; if (far_win(arg(c, 0), &b)) return text_give(b.title, out, cap, uni); return (u32)gui_send(arg(c, 0), WM_GETTEXT, (u64)cap, out, uni); }
 API(user32_GetWindowTextA) { return get_text(c, false); }
 API(user32_GetWindowTextW) { return get_text(c, true); }
 API(user32_InternalGetWindowText) { gui_lock(); Win *w = win_get(arg(c, 0)); u64 r = w ? text_give(w->title, arg(c, 1), I32(2), true) : 0; gui_unlock(); return r; }
-API(user32_GetWindowTextLengthW) { return (u32)gui_send(arg(c, 0), WM_GETTEXTLENGTH, 0, 0, true); }
+API(user32_GetWindowTextLengthW) { BanWin b; if (far_win(arg(c, 0), &b)) return wlen(b.title); return (u32)gui_send(arg(c, 0), WM_GETTEXTLENGTH, 0, 0, true); }
 
 static u64 get_rect(Cpu *c, bool client) {
     Rect *o = P(Rect, 1), r = { 0 };
@@ -1946,7 +2073,9 @@ static u64 get_rect(Cpu *c, bool client) {
     gui_lock();
     Win *w = win_get(arg(c, 0));
     bool ok = w || (u32)arg(c, 0) == DESKTOP;
-    if (ok) r = !w ? screen_box() : client ? client_box(w) : screen_rect(w);
+    BanWin b;
+    if (!ok && far_win(arg(c, 0), &b)) { ok = true; r = client ? (Rect){ 0, 0, width(b.cr), height(b.cr) } : b.wr; }
+    else if (ok) r = !w ? screen_box() : client ? client_box(w) : screen_rect(w);
     gui_unlock();
     if (!ok || !o) { set_err(c, 1400); return 0; }
     *o = r;
@@ -1957,9 +2086,10 @@ API(user32_GetWindowRect) { return get_rect(c, false); }
 static u64 adjust(Rect *r, u32 style, bool menu, u32 ex) { if (!r) return 0; Rect f = frame_of(style, ex, menu); *r = (Rect){ r->l - f.l, r->t - f.t, r->r + f.r, r->b + f.b }; return 1; }
 API(user32_AdjustWindowRect) { return adjust(P(Rect, 0), U32(1), U32(2), 0); }
 API(user32_AdjustWindowRectEx) { return adjust(P(Rect, 0), U32(1), U32(2), U32(3)); }
+static Pt org_of(u64 h) { BanWin b; return far_win(h, &b) ? (Pt){ b.cr.l, b.cr.t } : client_org(win_get(h)); }
 static u64 map_points(u64 from, u64 to, Pt *p, u32 n) {
     gui_lock();
-    Pt a = client_org(win_get(from)), b = client_org(win_get(to));
+    Pt a = org_of(from), b = org_of(to);
     gui_unlock();
     for (u32 i = 0; i < n; i++) p[i].x += a.x - b.x, p[i].y += a.y - b.y;
     return pack(a.x - b.x, a.y - b.y);
@@ -1967,7 +2097,7 @@ static u64 map_points(u64 from, u64 to, Pt *p, u32 n) {
 API(user32_ClientToScreen) { map_points(arg(c, 0), 0, P(Pt, 1), 1); return 1; }
 API(user32_ScreenToClient) { map_points(0, arg(c, 0), P(Pt, 1), 1); return 1; }
 API(user32_MapWindowPoints) { return map_points(arg(c, 0), arg(c, 1), P(Pt, 2), U32(3)); }
-API(user32_WindowFromPoint) { Pt p = { (i32)U32(0), (i32)(arg(c, 0) >> 32) }; gui_lock(); Win *w = at_point(tops, p.x, p.y, false); u64 h = w ? w->h : 0; gui_unlock(); return h; }
+API(user32_WindowFromPoint) { Pt p = { (i32)U32(0), (i32)(arg(c, 0) >> 32) }; if (ban_on) { const u32 t = ban_at(p.x, p.y); if (!t || ban_foreign(t)) return t; } gui_lock(); Win *w = at_point(tops, p.x, p.y, false); u64 h = w ? w->h : 0; gui_unlock(); return h; }
 static u64 child_at(Cpu *c, u32 skip) {
     Pt p = { (i32)U32(1), (i32)(arg(c, 1) >> 32) };
     gui_lock();
@@ -2004,8 +2134,23 @@ API(user32_SetWindowPlacement) {
     show_window(h, (int)p.show);
     return 1;
 }
+static u64 ban_find(u64 after, u64 cls, const u16 *t, bool wide) { // cấp cao nhất, qua mọi tiến trình
+    u32 l[BAN_WINS]; BanWin b; u64 r = 0; u16 *k = NULL; bool open = !after;
+    gui_lock(); ban_sync();
+    if (cls >= 0x10000) k = text_arg(cls, wide); else if (cls) { const Class *a = class_find(cls, wide, NULL); if (a) k = wdup(a->name); }
+    gui_unlock();
+    const int n = ban_list(l, BAN_WINS);
+    for (int i = 0; i < n && !r && (!cls || k); i++) {
+        if (open && ban_get(l[i], &b) && !(b.flags & BAN_MSG) && (!cls || wsame(b.cls, k)) && (!t || wsame(b.title, t))) r = l[i];
+        open |= l[i] == (u32)after;
+    }
+    free(k);
+    return r;
+}
 static u64 find_window(u64 parent, u64 after, u64 cls, u64 title, bool wide) {
     u16 *t = text_arg(title, wide);
+    queue();
+    if (ban_on && (!parent || (u32)parent == DESKTOP)) { const u64 r = ban_find(after, cls, t, wide); free(t); return r; }
     gui_lock();
     Win *p = win_get(parent), *w = win_get(after);
     Class *k = cls ? class_find(cls, wide, NULL) : NULL;
@@ -2026,12 +2171,14 @@ static int collect(Win *w, u32 *out, int n, bool deep, u32 tid) {
 static u64 enum_windows(u64 parent, u32 tid, u64 proc, u64 lp) {
     u32 *l = malloc(4096 * 4);
     if (!l) return 0;
-    gui_lock();
+    queue(); gui_lock();
     Win *w = win_get(parent);
-    int n = collect(w ? w->child : tops, l, 0, w != NULL, tid);
+    int n = 0; BanWin b;
+    if (!w && ban_on) { ban_sync(); u32 all[BAN_WINS]; const int k = ban_list(all, BAN_WINS); for (int i = 0; i < k; i++) if (ban_get(all[i], &b) && !(b.flags & BAN_MSG) && (!tid || b.tid == tid)) l[n++] = all[i]; }
+    else n = collect(w ? w->child : tops, l, 0, w != NULL, tid);
     gui_unlock();
     u64 ok = 1;
-    for (int i = 0; i < n && ok; i++) if (win_get(l[i])) ok = (u32)gcall(proc, 2, (u64)l[i], lp);
+    for (int i = 0; i < n && ok; i++) if (win_get(l[i]) || far_win(l[i], &b)) ok = (u32)gcall(proc, 2, (u64)l[i], lp);
     free(l);
     return ok;
 }
@@ -2079,7 +2226,7 @@ API(user32_UpdateLayeredWindow) { // (hwnd, dcDst, *vị trí, *cỡ, dcSrc, *g�
     if (w && has_surf(w)) {
         Surf *t = NULL; Pt o = { 0, 0 };
         w->per_pixel = f & 2 && blend && blend[3] & 1; w->alpha = f & 2 && blend ? blend[2] : 255; w->keyed = f & 1; w->key = rgb_pix(key & 0xffffff);
-        w->update.n = 0; w->nc_dirty = false; w->first_draw = 0;
+        w->update.n = 0; w->nc_dirty = false; w->first_draw = 0; w->fresh = true;
         if (sdc && gdi_dc_surf(sdc, &t, &o) && t->fmt == F32) {
             int sx = o.x + (src ? src->x : 0), sy = o.y + (src ? src->y : 0), n = MIN(w->surf->w, t->w - sx);
             for (int y = 0; y < w->surf->h && y + sy < t->h && n > 0 && sx >= 0 && sy >= 0; y++) memcpy(w->surf->top + (ptrdiff_t)y * w->surf->pitch, t->top + (ptrdiff_t)(y + sy) * t->pitch + (ptrdiff_t)sx * 4, (size_t)n * 4);
@@ -2376,7 +2523,7 @@ static u64 def_proc(u32 h, u32 msg, u64 wp, u64 lp, bool uni) {
     u64 r = 0;
     switch (msg) { // những việc chỉ đọc hay ghi trạng thái, làm luôn dưới khoá
     case WM_NCCREATE: { const Create *k = (const Create *)lp; free(w->title); w->title = k ? text_arg(k->name, uni) : NULL; r = 1; goto done; }
-    case WM_SETTEXT: free(w->title); w->title = text_arg(lp, uni); w->nc_dirty |= !w->parent; wake(w->q); r = 1; goto done;
+    case WM_SETTEXT: free(w->title); w->title = text_arg(lp, uni); ban_sync(); w->nc_dirty |= !w->parent; wake(w->q); r = 1; goto done;
     case WM_GETTEXT: r = text_give(w->title, lp, (int)wp, uni); goto done;
     case WM_GETTEXTLENGTH: r = !w->title ? 0 : uni ? wlen(w->title) : w2a(w->title, -1, NULL, 0); goto done;
     case WM_NCCALCSIZE: { Rect *k = (Rect *)lp, f = win_frame(w); if (k) *k = (Rect){ k->l + f.l, k->t + f.t, k->r - f.r, k->b - f.b }; goto done; }
@@ -2554,7 +2701,7 @@ static u64 key_name(Cpu *c, bool wide) {
 API(user32_GetKeyNameTextA) { return key_name(c, false); }
 API(user32_GetKeyNameTextW) { return key_name(c, true); }
 
-API(user32_GetCursorPos) { queue(); pump_input(); gui_lock(); *P(Pt, 0) = cursor; gui_unlock(); return 1; }
+API(user32_GetCursorPos) { queue(); pump_input(); if (ban_on) { *P(Pt, 0) = ban_cursor(); return 1; } gui_lock(); *P(Pt, 0) = cursor; gui_unlock(); return 1; }
 API(user32_SetCursorPos) { queue(); gui_lock(); Pt old = cursor; move_cursor(I32(0), I32(1)); if (old.x != cursor.x || old.y != cursor.y) mouse_msg(WM_MOUSEMOVE, 0); gui_unlock(); return 1; }
 API(user32_ClipCursor) { screen_init(); gui_lock(); const Rect *r = P(Rect, 0); clipped = r != NULL; if (r) cursor_clip = *r; move_cursor(cursor.x, cursor.y); gui_unlock(); return 1; }
 API(user32_GetClipCursor) { screen_init(); *P(Rect, 0) = clipped ? cursor_clip : screen_box(); return 1; }
@@ -2757,18 +2904,59 @@ API(user32_GetCaretPos) { gui_lock(); *P(Pt, 0) = (Pt){ caret.r.l, caret.r.t }; 
 API(user32_ShowCaret) { gui_lock(); const bool ok = caret.h && (!U32(0) || U32(0) == caret.h); if (ok && caret.hidden > 0 && --caret.hidden == 0) caret_moved(); gui_unlock(); return ok; }
 API(user32_HideCaret) { gui_lock(); const bool ok = caret.h && (!U32(0) || U32(0) == caret.h); if (ok && caret.hidden++ == 0) desk_stale = pend.dirty = true; gui_unlock(); return ok; }
 
-// ==== cửa cho nt_gui.c ====
-void gui_set_mode(int w, int h) { // đổi độ phân giải là đổi cỡ màn hình ảo, backend tự co giãn
+// ==== mặt bàn chung: thư từ tiến trình khác ====
+static u64 ban_run(Sent *s, Win *w) { // trên luồng có cửa sổ, không giữ khoá
+    BanCall k; ban_view(s->ban - 1, &k);
+    if (!w) return 0;
+    switch (s->msg) {
+    case BAN_ACTIVATE: if (w->style & WS_MINIMIZE) show_window(s->h, 9); else activate(s->h, false); return 1;
+    case BAN_SHOW: return show_window(s->h, (int)s->wp);
+    case BAN_POS: { i32 v[5]; memcpy(v, k.data, sizeof v); return set_pos(s->h, s->wp, v[0], v[1], v[2], v[3], (u32)v[4]); }
+    case BAN_LEAVE: // cửa sổ s->wp của tiến trình khác vừa lên trước
+        if (!ban_foreign(ban_active())) return 0; // mình vừa giành lại
+        gui_lock(); memset(async_keys, 0, sizeof async_keys); capture = NULL; gui_unlock(); // phím đang giữ sẽ nhả ở nơi khác
+        activate(0, false);
+        return 1;
+    case WM_SETTEXT: return gui_send(s->h, s->msg, s->wp, k.len ? (u64)k.data : 0, s->uni);
+    case WM_GETTEXT: return gui_send(s->h, s->msg, MIN(s->wp, (u64)BAN_DATA / 4), (u64)k.data, s->uni);
+    case WM_COPYDATA: { // chép vào vùng của tiến trình này: EXE 32 bit không với tới vùng chung
+        struct { u64 tag; u32 n, pad; u64 p; } d = { 0 }; u64 n = 0; void *own = NULL;
+        if (k.len < 16) return 0;
+        memcpy(&d.tag, k.data, 8); memcpy(&n, k.data + 8, 8); n = MIN(n, (u64)k.len - 16);
+        if (n && !(own = proc_alloc(n, false))) return 0;
+        if (n) memcpy(own, k.data + 16, n);
+        d.n = (u32)n; d.p = (u64)own;
+        const u64 r = gui_send(s->h, s->msg, s->wp, (u64)&d, s->uni);
+        if (own) proc_free(own);
+        return r; }
+    default: return gui_send(s->h, s->msg, s->wp, s->lp, s->uni);
+    }
+}
+void ban_on_post(const BanPost *m) { if (m->h) gui_post(m->h, m->msg, m->wp, m->lp); else { gui_lock(); for (Queue *q = queues; q; q = q->next) if (q->tid == m->tid) { post(q, 0, m->msg, m->wp, m->lp); break; } gui_unlock(); } }
+void ban_on_call(int n) {
+    BanCall k; ban_view(n, &k);
+    gui_lock();
+    Win *w = win_get(k.h); Sent *s = w ? calloc(1, sizeof(*s)) : NULL;
+    if (s) { *s = (Sent){ .ban = n + 1, .h = k.h, .msg = k.msg, .wp = k.wp, .lp = k.lp, .uni = k.uni, .nowait = !k.wait, .lost = true }; enqueue_sent(w->q, s); }
+    gui_unlock();
+    if (!s) ban_reply(n, 0);
+}
+static void mode_apply(int w, int h, bool far) { // far: tiến trình khác đổi. Luồng nghe không gọi được mã Windows nên chỉ xếp thư
     u32 list[256]; int n = 0;
     gui_lock();
     if (w == screen_w && h == screen_h) { gui_unlock(); return; }
     screen_w = w; screen_h = h;
     changed();
-    move_cursor(cursor.x, cursor.y);
+    if (!far) move_cursor(cursor.x, cursor.y);
     for (Win *t = tops; t && n < 256; t = t->next) list[n++] = t->h;
+    for (int i = 0; i < n && far; i++) { Win *t = win_get(list[i]); Sent *s = calloc(1, sizeof(*s)); if (s) { *s = (Sent){ .h = list[i], .msg = WM_DISPLAYCHANGE, .wp = 32, .lp = pack(w, h), .uni = true, .nowait = true }; enqueue_sent(t->q, s); } }
     gui_unlock();
-    for (int i = 0; i < n; i++) tell(list[i], WM_DISPLAYCHANGE, 32, pack(w, h));
+    for (int i = 0; i < n && !far; i++) tell(list[i], WM_DISPLAYCHANGE, 32, pack(w, h));
 }
+void ban_on_mode(int w, int h) { mode_apply(w, h, true); }
+
+// ==== cửa cho nt_gui.c ====
+void gui_set_mode(int w, int h) { if (ban_on) ban_mode(w, h); mode_apply(w, h, false); }
 API(user32_SetMenu) { u32 h = U32(0); gui_lock(); Win *w = win_get(h); const bool ok = w && !(w->style & WS_CHILD); if (ok) w->menu = arg(c, 1); gui_unlock(); return ok && set_pos(h, 0, 0, 0, 0, 0, NOSIZE | NOMOVE | NOZORDER | NOACTIVATE | FRAMECHANGED); }
 API(user32_GetWindowInfo) { // WINDOWINFO
     gui_lock();
