@@ -219,7 +219,7 @@ static Rec rec[MAXI * 5]; static int nrec;
 static int nat, freg, fbit, fsz; static bool canon, fflip;                    // canon: w26 và w27 đang đúng
 static u8 LO, TH;                                                      // cờ còn cần sau lệnh, và phần trong đó lệnh này không ghi
 static u64 k24, NEXT, block_rip, block_code; static bool k24ok;
-static Slot slot[MAXI * 4]; static int nslot; static u32 *start; static Block *made_block; // khối đang dịch
+static Slot slot[MAXI * (4 + 2 * 6)]; static int nslot; static u32 *start; static Block *made_block; // thêm tối đa hai mốc mỗi lối phụ
 // Những gì phải nhớ để cất khối ra đĩa
 enum { NFIX = MAXI * 50 };
 static bool caching, nosave; static CacheFix cfix[NFIX]; static CacheLink clink[MAXI * 6]; static CacheSpan cspan[64]; static u32 ncfix, nclink, ncspan;
@@ -630,9 +630,21 @@ static void call_helper(const Insn *i, bool leave) {
     nat = N_NONE; canon = true;
 }
 static u64 xslow_at;                                                    // bản chậm của khối: mỗi lệnh x87 gọi một hàm C
+static void cold_slot(const Cold *c) {
+    // Dùng mốc của nhánh gốc, kể cả khi đi qua cầu B của TBZ.
+    int lo_ = 0, hi = nslot;
+    while (lo_ + 1 < hi) {
+        int mid = (lo_ + hi) / 2;
+        if (slot[mid].host <= c->site - start) lo_ = mid; else hi = mid;
+    }
+    Slot s = c->what == C_POLL || c->what == C_XIN ? (Slot){0} : slot[lo_];
+    s.host = (u16)(ep - start); s.len = 0;
+    slot[nslot++] = s;
+}
 static void finish_cold(void) {
     for (int k = 0; k < ncold; k++) {
         Cold *c = &cold[k];
+        if (split) cold_slot(c);
         tie(c->site, here());
         switch (c->what) {
         case C_JUMP: w(branch_to(A_B, c->to)); continue;
@@ -3285,7 +3297,11 @@ static Block *build(u64 rip) {
     jit_hot_words = (u32)(ep - start);
     if (twice) { xslow_at = here(); set_at(xslow[0], xslow_at); xfast = false; emit(rip, pc, cut, true); }
     if (split) {
-        for (int k = 0; k < ncold; k++) if ((*cold[k].site & 0x7e000000) == 0x36000000) { set_at(cold[k].site, here()); cold[k].site = fwd(A_B); } // TBZ chỉ với tới 32 KB: đi qua một lệnh B
+        for (int k = 0; k < ncold; k++) if ((*cold[k].site & 0x7e000000) == 0x36000000) {
+            if (!reach(cold[k].site, rx, here())) return NULL;
+            cold_slot(&cold[k]);
+            set_at(cold[k].site, here()); cold[k].site = fwd(A_B);
+        }
         while (here() & 15) w(0);
         hot_end = ep;
     }
@@ -3479,11 +3495,12 @@ static u32 first = STUBS;                                               // miế
 static u8 *chunk_at(u32 k) { return space + first + (size_t)k * chunk_size; }
 static u32 filled(const Chunk *c) { return c->used + c->cold; }
 // Các đầu khối của một miếng nằm liền nhau trong đoạn này
-static u8 *list_lo(u32 k) { return split ? chunk_at(k) + chunk_size - chunk[k].cold : chunk_at(k); }
+static u8 *list_lo(u32 k) { return split ? chunk_at(k) + chunk_size - __atomic_load_n(&chunk[k].cold, __ATOMIC_ACQUIRE) : chunk_at(k); }
 static u8 *list_hi(u32 k) { return split ? chunk_at(k) + chunk_size : chunk_at(k) + chunk[k].used; }
 static void count_used(u32 k) { // ep và ct đang ở miếng k
-    chunk[k].used = (u32)((u8 *)ep - chunk_at(k));
-    if (split) chunk[k].cold = (u32)(chunk_at(k) + chunk_size - (u8 *)ct);
+    // Trình xử lý tín hiệu có thể duyệt miếng ngay khi đang thêm khối.
+    __atomic_store_n(&chunk[k].used, (u32)((u8 *)ep - chunk_at(k)), __ATOMIC_RELEASE);
+    if (split) __atomic_store_n(&chunk[k].cold, (u32)(chunk_at(k) + chunk_size - (u8 *)ct), __ATOMIC_RELEASE);
 }
 static bool map_space(void) {
     const char *mb = getenv("VG_JIT_MB");
@@ -3520,7 +3537,7 @@ static bool odd_place(void) { u32 h = odd_hash(at[cur]); return odd_rip[h >> 20]
 static bool find_slot(u64 o, const Block **block, u32 *n) { // lệnh khách của địa chỉ mã nằm ở o byte tính từ đầu dải
     if (o < first || o >= first + (u64)nchunk * chunk_size) return false;
     u32 k = (u32)((o - first) / chunk_size);
-    const u8 *p = space + o; bool main_ = split && p < chunk_at(k) + chunk[k].used;
+    const u8 *p = space + o; bool main_ = split && p < chunk_at(k) + __atomic_load_n(&chunk[k].used, __ATOMIC_ACQUIRE);
     for (const u8 *a = list_lo(k), *end = list_hi(k); a < end; ) {
         const Block *b = (const Block *)a;
         if (main_ ? o - b->hot >= b->nhot : p >= a + b->size) { a += b->size; continue; }
@@ -3693,7 +3710,8 @@ bool jit_init(void) {
     if (opt_on(OPT_CPU_CACHE)) {
         u64 o[] = { split, gate_light, vloose, lse, crc, aes, pmull, sha2, (u64)tso_mode, (u64)low_off, rcpc2, rcpc3, strict, tidy, cpu_avx, wow_on, opt_on(OPT_CPU_FENCE), opt_on(OPT_CPU_RET), opt_on(OPT_CPU_FUSE), opt_on(OPT_CPU_IDIOM), opt_on(OPT_CPU_X87), direct, tsc_self,
                     st_exit - (u64)space - (u64)rx, st_look - st_exit, st_help - st_exit, st_helpx - st_exit, st_miss - st_exit, st_full - st_exit, st_native - st_exit, st_native_d3d - st_exit, st_return - st_exit, st_strings_end - st_exit };
-        cache_start(cache_hash(sizeof(Block) + sizeof(Slot), o, sizeof o)); caching = true; opt_unit(OPT_CPU_CACHE, "lệnh x86");
+        cache_start(cache_hash(sizeof(Block) + sizeof(Slot) + split, o, sizeof o)); // bản tách cũ thiếu mốc lối phụ
+        caching = true; opt_unit(OPT_CPU_CACHE, "lệnh x86");
     }
     return true;
 }
@@ -3704,11 +3722,14 @@ static void remember(const Block *b, u64 g) { // đưa vào bảng tra; nếu v�
     if (atomic_load(&gen) != g) atomic_compare_exchange_strong(&look[b->rip & (LOOK - 1)], &was, nowhere);
 }
 void *jit_find(u64 rip) {
+    // Với mã tách, không cho gỡ khối giữa lúc tìm và lúc ghi look.
+    if (split) pthread_mutex_lock(&mu);
     u64 g = atomic_load(&gen);
     Block *b = find(rip);
-    if (!b) return NULL;
-    remember(b, g);
-    return b->code;
+    if (b) remember(b, g);
+    void *code = b ? b->code : NULL;
+    if (split) pthread_mutex_unlock(&mu);
+    return code;
 }
 static bool page_note(Block *b) { // ghi khối vào danh sách của mọi trang mà nó đọc mã
     u64 last = ~0ull; const Slot *s = (const Slot *)((const u8 *)b + b->slots);
