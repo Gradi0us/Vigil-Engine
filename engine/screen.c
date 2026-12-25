@@ -322,6 +322,7 @@ static void *live(void *path) {
             else if (!strncmp(line, "ram", 3)) { extern void ram_report(FILE *f); ram_report(stderr); }
             else if (!strncmp(line, "luot ", 5)) { extern void d12_line(u32) __attribute__((weak)); if (d12_line) d12_line((u32)strtoul(line + 5, NULL, 10)); }
             else if (!strncmp(line, "khoa ", 5)) { extern void lock_report(u32) __attribute__((weak)); if (lock_report) lock_report((u32)strtoul(line + 5, NULL, 10)); }
+            else if (!strncmp(line, "xep", 3)) { extern void stack_report(void) __attribute__((weak)); if (stack_report) stack_report(); }
             else if (!strncmp(line, "opt ", 4)) opt_live(line + 4);
             else if (!strncmp(line, "try ", 4)) { extern void jit_try(const char *) __attribute__((weak)); line[strcspn(line, "\r\n")] = 0; if (jit_try) jit_try(line + 4); }
             else if (!strncmp(line, "jit ", 4)) { extern void jit_map(FILE *f) __attribute__((weak)); line[strcspn(line, "\r\n")] = 0; FILE *h = jit_map ? fopen(line + 4, "wb") : NULL; if (h) { jit_map(h); fclose(h); } } // bản đồ mã đã dịch

@@ -821,6 +821,18 @@ static const u32 *to_bgrx(VkFormat f, const void *src, u32 *restrict o, size_t n
     }
     return o;
 }
+// Có driver cấp chỗ trong hàng đợi phần cứng cho cả lô rồi mới chạy lô: lô quá dài thì nó đợi chỗ mà chỉ chính lô đó chạy xong mới trả lại, tức là
+// vkQueueSubmit2 không bao giờ ra (Mali, lô 116 command buffer). Chia ra thì phần sau đợi phần trước xong là có chỗ. Rào chắn vẫn đúng: chúng tính theo
+// thứ tự nộp trong hàng đợi, không theo lô. Chờ semaphore thì chỉ có tác dụng trong lô mang nó, nên phần nào cũng chờ lại (timeline chờ bao nhiêu lần cũng được).
+enum { SUBMIT_MAX = 16 };
+VkResult gpu_submit(Dev *d, VkQueue q, const VkSubmitInfo2 *i, VkFence fence) {
+    const u32 n = i->commandBufferInfoCount; if (n <= SUBMIT_MAX) return d->vkQueueSubmit2(q, 1, i, fence);
+    for (u32 at = 0;; at += SUBMIT_MAX) {
+        const bool last = n - at <= SUBMIT_MAX; VkSubmitInfo2 p = *i; p.pCommandBufferInfos += at; p.commandBufferInfoCount = last ? n - at : SUBMIT_MAX;
+        if (!last) p.signalSemaphoreInfoCount = 0;
+        const VkResult r = d->vkQueueSubmit2(q, 1, &p, last ? fence : VK_NULL_HANDLE); if (r || last) return r;
+    }
+}
 static VkResult submit(Dev *d, VkCommandBuffer cmd, VkSemaphore wait, VkSemaphore signal, VkFence fence) {
     VkCommandBufferSubmitInfo c = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cmd };
     VkSemaphoreSubmitInfo w = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = wait, .stageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT }, g = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = signal, .stageMask = opt_on(OPT_GPU_BARRIER) ? VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT };
