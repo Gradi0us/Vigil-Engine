@@ -3215,8 +3215,7 @@ static Block *build(u64 rip) {
     for (int k = 0; k < n_in; k++) if (in[k].op == O_CALL) {
         into[k] = in[k].sk == K_I ? asks_at(in[k].imm) : 0;
         if (!asks_at(at[k] + in[k].len)) continue;
-        nosave = true;                                                  // bản lưu trên đĩa không nhắc lại được chuyện này
-        if (!ret_flags) ret_flags = ret_flags_new = true;
+        if (!ret_flags) nosave = ret_flags = ret_flags_new = true;      // bản lưu trên đĩa không nhắc lại được chuyện này, nên lần chạy nào cũng phải tự thấy một lần
     }
     if (tso) find_fresh(); else memset(fresh, 0, sizeof fresh);
     if (tidy && !strict) forward();
@@ -3343,8 +3342,10 @@ static void execute_count(Cpu *c, const Insn *i, u64 next) {
     atomic_store_explicit(&help_at[i->op], next - i->len, memory_order_relaxed);
     execute(c, i, next);
 }
+static _Atomic u64 bus_n;                                                // số lần chip báo đọc ghi lệch hàng
 void jit_help_print(void) {
     static bool shown[O_COUNT];
+    fprintf(stderr, "  mã lưu: dùng lại %llu khối, ghi thêm %llu; %llu lần vá chỗ đọc ghi lệch hàng\n", (unsigned long long)cache_hits, (unsigned long long)cache_saved, (unsigned long long)bus_n);
     for (int k = 0; k < 12; k++) {
         int best = 0;
         for (int o = 1; o < O_COUNT; o++) if (!shown[o] && help_n[o] > help_n[best]) best = o;
@@ -3552,14 +3553,28 @@ static bool map_space(void) {
     return true;
 }
 // ---- đọc lệch qua mốc 16 byte bằng LDAPR ----
-static u32 fix_used; static u32 odd_rip[4096];                          // băm của những lệnh khách đã vấp, để lần dịch sau dùng rào ngay
+static u32 fix_used; static u32 odd_rip[1 << 16], odd_n;                          // băm của những lệnh khách đã vấp, để lần dịch sau dùng rào ngay
 static u32 odd_hash(u64 rip) { return (u32)((rip * 0x9e3779b97f4a7c15ull) >> 32) | 1; }
-static bool odd_place(void) { u32 h = odd_hash(at[cur]); return odd_rip[h >> 20] == h; }
+static bool odd_known(u64 rip) { u32 h = odd_hash(rip); return odd_rip[h >> 16] == h; }
+static bool odd_place(void) { return odd_n && odd_known(at[cur]); }
+void jit_odd(u64 rip) { u32 h = odd_hash(rip); odd_n += odd_rip[h >> 16] != h; odd_rip[h >> 16] = h; } // cũng do jit_cache.c gọi, với những chỗ mà lần chạy trước đã vấp
+static u32 odd_count(u64 rip, const Slot *s, u32 n) { u32 c = 0; for (u32 k = 0; odd_n && k < n; k++) c += odd_known(rip + (u64)(i64)s[k].guest); return c; }
+// Khối đầu tiên (cpu.tach: cuối cùng) bắt đầu trong mỗi phần 1/128 của miếng, để tìm khối của một địa chỉ mà không dò cả miếng. Cất chỗ của đầu khối, 0 là chưa có
+static u32 head_in[CHUNKS][128];
+static void mark_block(const Block *b) {
+    u32 k = b->chunk, *m = &head_in[k][((split ? b->hot : where(b)) - where(chunk_at(k))) / (chunk_size / 128)];
+    if (split || !*m) __atomic_store_n(m, where(b), __ATOMIC_RELEASE);
+}
 static bool find_slot(u64 o, const Block **block, u32 *n) { // lệnh khách của địa chỉ mã nằm ở o byte tính từ đầu dải
     if (o < first || o >= first + (u64)nchunk * chunk_size) return false;
     u32 k = (u32)((o - first) / chunk_size);
     const u8 *p = space + o; bool main_ = split && p < chunk_at(k) + __atomic_load_n(&chunk[k].used, __ATOMIC_ACQUIRE);
-    for (const u8 *a = list_lo(k), *end = list_hi(k); a < end; ) {
+    const u8 *from = list_lo(k);
+    if (main_ || !split) for (int j = (int)((u32)(p - chunk_at(k)) / (chunk_size / 128)); j >= 0; j--) {
+        const u32 m = __atomic_load_n(&head_in[k][j], __ATOMIC_ACQUIRE);
+        if (m && (split || m <= o)) { from = space + m; break; }
+    }
+    for (const u8 *a = from, *end = list_hi(k); a < end; ) {
         const Block *b = (const Block *)a;
         if (main_ ? o - b->hot >= b->nhot : p >= a + b->size) { a += b->size; continue; }
         if (!main_ && p < a + sizeof(Block)) return false;
@@ -3588,9 +3603,10 @@ static void on_bus(int sig, siginfo_t *si, void *uc) {
         else if ((x & 0x3ffffc00) == 0x089ffc00) plain = A_LDST_S | size << 30 | (x & 1023), store = 1; // STLR
         else if ((x & 0xfc000000) == A_B) return;                           // lệnh nhảy không vấp lỗi căn hàng: luồng khác vừa vá xong chỗ này, chạy lại là qua
         else goto other;
+        atomic_fetch_add_explicit(&bus_n, 1, memory_order_relaxed);
         pthread_mutex_lock(&mu);                                            // luồng này đang đứng trong mã dịch nên không giữ khoá
         const Block *b; u32 n;
-        if (find_slot(o, &b, &n)) { const Slot *s = (const Slot *)((const u8 *)b + b->slots) + n; u32 h = odd_hash(b->rip + (u64)(i64)s->guest); odd_rip[h >> 20] = h; }
+        if (find_slot(o, &b, &n)) { const Slot *s = (const Slot *)((const u8 *)b + b->slots) + n; u64 g = b->rip + (u64)(i64)s->guest; jit_odd(g); if (caching) cache_odd(g); }
         if (*p != x) { pthread_mutex_unlock(&mu); return; }                  // luồng khác vừa vá rồi
         if (fix_used + 16 <= FIXES) {
             u32 *f = word((u32)fixes() + fix_used); fix_used += 16;
@@ -3699,7 +3715,7 @@ static void open_next(void) { // miếng đang ghi đã đầy: tìm miếng kh�
     for (u32 k = 0; k < nchunk && got == CHUNKS; k++) if (chunk[k].state == K_FREE) got = k;
     if (got == CHUNKS) { ep = NULL; return; }                              // chờ các luồng rời mã cũ; trong lúc đó run.c chạy từng lệnh
     give_back(got);
-    chunk[got] = (Chunk){ .state = K_OPEN }; open_chunk = got;
+    chunk[got] = (Chunk){ .state = K_OPEN }; open_chunk = got; memset(head_in[got], 0, sizeof head_in[got]);
     ep = (u32 *)chunk_at(got); ct = (u32 *)(chunk_at(got) + chunk_size);
 }
 
@@ -3794,9 +3810,10 @@ static Block *place(const Cached *c, const u64 *to, bool fresh_) { // fresh_: v�
     clear_cache((u64)q + (u64)rx, c->hot); clear_cache((u64)cold_ + (u64)rx, nc);
     return b;
 }
+static u32 kind(void) { return (u32)tso | (u32)ret_flags << 1; }          // hai cách dịch khác nhau của cùng một khối có hai bản lưu
 static Block *revive(u64 rip) { // dựng lại khối từ bản lưu trên đĩa: chép, sửa những chỗ trỏ ra ngoài khối
     Cached c; u64 to[MAXI * 6];
-    if (!cache_find(rip, tso, readable, &c)) return NULL;
+    if (!cache_find(rip, kind(), readable, &c)) return NULL;
     if ((c.bytes - c.hot) & 15 || (split ? c.hot < 16 || c.hot >= c.bytes || (c.hot & 15) != 8 || c.slots < c.hot : c.hot != 0) || c.bytes > ROOM - 256 || (u64)c.slots + (u64)c.nslot * sizeof(Slot) > c.bytes || c.nlink > MAXI * 6 || !c.nslot) return NULL;
     for (u32 k = 0; k < c.nlink; k++) {
         const CacheLink *l = &c.link[k];
@@ -3805,6 +3822,7 @@ static Block *revive(u64 rip) { // dựng lại khối từ bản lưu trên đ�
         if (l->cell) { if (!readable(l->cell) || !(to[k] = cell_read(l->cell)) || !readable(to[k])) return NULL; }
     }
     for (u32 k = 0; k < c.nfix; k++) if (c.fix[k].at + 8 > c.bytes || c.fix[k].at & 3 || (c.fix[k].to & FIX_CELL ? (c.fix[k].to & ~FIX_CELL) >= c.nlink : c.fix[k].to & FIX_IN ? !split || (c.fix[k].to & ~FIX_IN) >= c.bytes : c.fix[k].to >= STUBS)) return NULL;
+    if (odd_count(rip, (const Slot *)(c.code + c.slots), c.nslot) > c.odd) return NULL; // lưu rồi mới biết có chỗ lệch hàng: dịch lại, lần này dùng rào ngay
     if (split) { Block *b = place(&c, to, false); if (b) opt_count(OPT_CPU_CACHE, c.nslot); return b; }
     Block *b = made_block = (Block *)ep;
     *b = (Block){ .size = c.bytes + (u32)sizeof(Block), .slots = c.slots + (u32)sizeof(Block), .n = c.nslot, .chunk = open_chunk, .rip = rip };
@@ -3840,17 +3858,17 @@ void *jit_block(u64 rip) {
         if (!ep || (!split && chunk_size - (u32)((u8 *)ep - chunk_at(open_chunk)) < ROOM)) open_next();
         u32 *from = ep;
         memset(page_ok, 0, sizeof page_ok);
-        bool old = caching && !ret_flags && ep && (b = revive(rip));
+        bool old = caching && ep && (b = revive(rip));
         if (old || (ep && (b = split ? build_split(rip) : build(rip)))) {
             if (!split) clear_cache((u64)from + rx, (u64)(ep - from) * 4);
-            chunk[b->chunk].live += b->size; count_used(b->chunk); hold(b->chunk);
+            mark_block(b); chunk[b->chunk].live += b->size; count_used(b->chunk); hold(b->chunk);
             u32 h = bucket(rip);
             b->next = atomic_load(&hash[h]);
             atomic_store_explicit(&hash[h], b, memory_order_release);
             if (!page_note(b)) { drop_block(b); chunk[b->chunk].epoch = retire(); b = NULL; }
             else {
-                if (caching && !old && !nosave && !ret_flags) cache_add(&(Cached){ .rip = rip, .code = split ? space + b->hot : (u8 *)(b + 1), .cold = (u8 *)(b + 1), .hot = b->nhot, .bytes = b->size - (u32)sizeof(Block) + b->nhot, .slots = b->slots - (u32)sizeof(Block) + b->nhot, .nslot = b->n,
-                    .span = cspan, .fix = cfix, .link = clink, .nspan = (u16)ncspan, .nfix = (u16)ncfix, .nlink = (u16)nclink, .tso = tso });
+                if (caching && !old && !nosave) cache_add(&(Cached){ .rip = rip, .code = split ? space + b->hot : (u8 *)(b + 1), .cold = (u8 *)(b + 1), .hot = b->nhot, .bytes = b->size - (u32)sizeof(Block) + b->nhot, .slots = b->slots - (u32)sizeof(Block) + b->nhot, .nslot = b->n,
+                    .span = cspan, .fix = cfix, .link = clink, .nspan = (u16)ncspan, .nfix = (u16)ncfix, .nlink = (u16)nclink, .tso = (u16)kind(), .odd = odd_count(rip, (const Slot *)((const u8 *)b + b->slots), b->n) });
                 remember(b, atomic_load(&gen));
                 for (u32 k = waiting[h], n; k; k = n) {                     // nối các chỗ đang chờ khối này
                     n = links[k].next;
