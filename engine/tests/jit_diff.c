@@ -911,6 +911,7 @@ int main(int argc, char **argv) {
         if (proc == 3) setenv("VG_TSO_MODE", "stlr", 1);
         if (proc == 2) setenv("VG_NO_LRCPC2", "1", 1);
         if (proc) setenv("VG_JIT_MB", "4", 1);               // vùng mã bé: miếng cũ bị bỏ và dùng lại liên tục
+        if (getenv("TACH")) atomic_store(&vg_opt[OPT_CPU_SPLIT], 1);
         if (!jit_init()) die("jit_init hỏng");
         if (single) {
             if (!strcmp(argv[1], "bench")) { bench(); return 0; }

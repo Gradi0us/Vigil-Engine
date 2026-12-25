@@ -65,7 +65,7 @@ static bool futex_wait(void *a, u32 val, i64 deadline) {
     if (from && MARKING) { const u64 us = (u64)(now_ns() - from) / 1000; if (us > 200) mark_put("ngu xong", (u64)a, us); }
     return r == 0 || errno != ETIMEDOUT;
 }
-static long futex_wake(void *a, int n) { if (MARKING) mark_put("danh thuc", (u64)a, (u64)n); return syscall(SYS_futex, a, FUTEX_WAKE_PRIVATE, n, NULL, NULL, 0); }
+static long futex_wake(void *a, int n) { long r = syscall(SYS_futex, a, FUTEX_WAKE_PRIVATE, n, NULL, NULL, 0); if (MARKING) mark_put("danh thuc", (u64)a, (u64)r); return r; } // luot: số người dậy thật
 
 typedef struct { _Atomic u32 v; } Lock; // 0 trống, 1 đang giữ, 2 đang giữ và có người ngủ chờ
 static void lock(Lock *l) {
@@ -1202,8 +1202,30 @@ static void cs_sleep(CritSec *s, u32 me) {
     }
     atomic_store_explicit(&s->owner, me, memory_order_relaxed); s->depth = 1;
 }
+// Lệnh "khoa N" của VIGIL_LIVE: trong N giây đếm từng critical section mà luồng chính lấy, bao nhiêu lần luồng khác vừa cầm nó xong, bao nhiêu lần phải chờ
+typedef struct { _Atomic u64 at; _Atomic u32 n, moved, busy, last, others; } LockStat; enum { LOCKS = 4096 };
+static LockStat *lock_stat; static _Atomic u32 lock_watch; // lock_watch: số hiệu luồng chính (run.c phát số đầu tiên cho nó), 0 là tắt
+static __attribute__((noinline)) void lock_note(CritSec *s) {
+    const u64 a = (u64)s; const u32 me = self->id, main_ = atomic_load(&lock_watch);
+    for (u32 k = (u32)(a * 0x9e3779b97f4a7c15ull >> 52), t = 0; t < 16; t++, k++) {
+        LockStat *q = &lock_stat[k & (LOCKS - 1)]; u64 was = atomic_load(&q->at);
+        if (!was && atomic_compare_exchange_strong(&q->at, &was, a)) was = a;
+        if (was != a) continue;
+        const u32 last = atomic_exchange(&q->last, me);
+        if (me == main_) { atomic_fetch_add(&q->n, 1); if (last && last != me) atomic_fetch_add(&q->moved, 1); if (atomic_load(&s->lock) != CS_FREE && atomic_load(&s->owner) != me) atomic_fetch_add(&q->busy, 1); } else atomic_fetch_add(&q->others, 1);
+        return;
+    }
+}
+void lock_report(u32 secs); void lock_report(u32 secs) {
+    if (!lock_stat && !(lock_stat = calloc(LOCKS, sizeof *lock_stat))) return;
+    memset(lock_stat, 0, LOCKS * sizeof *lock_stat); atomic_store(&lock_watch, 0x100); sleep(secs); atomic_store(&lock_watch, 0); usleep(1000);
+    u64 n = 0, m = 0, b = 0; for (int k = 0; k < LOCKS; k++) n += lock_stat[k].n, m += lock_stat[k].moved, b += lock_stat[k].busy;
+    fprintf(stderr, "khoá: luồng chính lấy %llu lần trong %u giây, %llu lần từ tay luồng khác, %llu lần đang bận\n", (unsigned long long)n, secs, (unsigned long long)m, (unsigned long long)b);
+    for (int t = 0; t < 12; t++) { LockStat *q = lock_stat; for (int k = 1; k < LOCKS; k++) if (lock_stat[k].n > q->n) q = &lock_stat[k]; if (!q->n) break; fprintf(stderr, "  %llx: %u lần, từ tay luồng khác %u, bận %u, luồng khác lấy %u\n", (unsigned long long)q->at, q->n, q->moved, q->busy, q->others); q->n = 0; }
+}
 static void cs_enter(CritSec *s) {
     u32 me = self->id;
+    if (__builtin_expect(atomic_load_explicit(&lock_watch, memory_order_relaxed) != 0, 0)) lock_note(s);
     if (cs_try(s, me)) return;
     if (atomic_load_explicit(&s->owner, memory_order_relaxed) == me) { s->depth++; return; }
     u32 extra = s->spin & 0xffffff;

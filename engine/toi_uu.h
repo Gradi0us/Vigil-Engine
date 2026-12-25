@@ -34,6 +34,7 @@
     X(CPU_LOCK,    "cpu.khoa",     0, 0, "lấy và nhả critical section, SRW ngay trong mã dịch; tắc khóa mới gọi hàm C") \
     X(CPU_VEC,     "cpu.vecto",    0, 0, "trong một dãy chép véc tơ cùng địa chỉ gốc chỉ rào một lần; khác nơi, đọc ghi thường, gọi hàm và rẽ nhánh thì vẫn giữ đủ thứ tự") \
     X(CPU_X87,     "cpu.x87",      0, 0, "dịch thẳng phép tính x87 của EXE 32 bit thay vì gọi hàm") \
+    X(CPU_SPLIT,   "cpu.tach",     0, 0, "xếp đường chính của các khối mã sát nhau, lối phụ và bảng tra để riêng, cho bộ nạp lệnh đỡ hụt") \
     X(CPU_MAP,     "cpu.anhxa",    0, 0, "chạy mã đã lưu ngay từ tệp ánh xạ: trang sạch, máy bỏ được mà không tốn swap") \
     X(GPU_ASTC,    "gpu.astc",     0, 0, "GPU không đọc được ảnh BC: mã hoá lại sang ASTC cùng cỡ thay vì mở nén ra gấp 4 tới 8 lần. Giảm nhẹ chất lượng ảnh, chỉ bật khi người dùng chọn") \
     X(IO_DIR,      "io.thumuc",    1, 0, "nhớ danh sách thư mục, khỏi dò hoa thường mỗi lần mở tệp") \
@@ -47,6 +48,7 @@
     X(GPU_THREAD,  "gpu.luong",    0, 0, "ghi lệnh vẽ ở luồng riêng, luồng game khỏi chờ driver") \
     X(GPU_LOOK,    "gpu.tra",      1, 1, "tra địa chỉ GPU và ngăn descriptor không lấy khoá") \
     X(GPU_SPV,     "gpu.shader",   1, 0, "rút gọn shader sau khi dịch: bỏ lệnh thừa, tính sẵn hằng") \
+    X(GPU_ASK,     "gpu.hoi",      0, 1, "đếm điểm che khuất ngay trong pass đang vẽ, mốc giờ thì ghi lúc pass hết: khỏi cắt pass quanh từng query") \
     X(GPU_DEDUP,   "gpu.trung",    1, 1, "bỏ trạng thái và descriptor đặt lại y như cũ") \
     X(SYNC_PACE,   "nhip.deu",     1, 1, "giãn đều lúc đưa khung lên màn hình") \
     X(SYNC_BUFFER, "nhip.dem",     0, 1, "thêm một khung đệm để CPU và GPU chạy gối nhau") \

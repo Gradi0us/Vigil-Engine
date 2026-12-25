@@ -576,18 +576,26 @@ static const u32 bc_code[] = {
 #define XF VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT
 #define CS VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
 enum { NKIND = 10, LANES = 4, PLAIN_N = 16 << 20, RAW_N = 4 << 20 }; // vùng tạm: phần đã mở, rồi phần khối gốc (cho UINT -> BC)
-typedef struct Soft { struct Soft *next; VkImage h; VkFormat bc, vk; u32 w, he, de, mips, layers, bb, tb; bool d3, astc; _Atomic bool used, raw_ok; VkBuffer raw; GpuMem rm; u64 at[16], one; i64 held; } Soft;
+typedef struct Soft { struct Soft *next; VkImage h; VkFormat bc, vk; u32 w, he, de, mips, layers, bb, tb; bool d3, astc; _Atomic bool used, raw_ok; VkBuffer raw; GpuMem rm; u64 at[16], one; i64 held; u8 kind; } Soft;
 static Soft *soft[1024]; static pthread_rwlock_t soft_mu = PTHREAD_RWLOCK_INITIALIZER;
 static struct { VkBuffer h; GpuMem m; u64 va; } scr[LANES]; static __thread int lane_now;
 static pthread_mutex_t make_mu = PTHREAD_MUTEX_INITIALIZER; static VkPipelineLayout lay; static VkPipeline pipe_of[NKIND * 2]; static VkShaderModule mod;
 static PFN_vkCreateImage r_image; static PFN_vkDestroyImage r_unimage; static PFN_vkCreateImageView r_view; static PFN_vkCmdCopyBufferToImage2 r_put; static PFN_vkCmdCopyImageToBuffer2 r_get; static PFN_vkCmdCopyImage2 r_copy;
 static PFN_vkGetPhysicalDeviceFormatProperties2 r_fmt; static PFN_vkGetPhysicalDeviceImageFormatProperties2 r_imgfmt; static PFN_vkDestroyDevice r_undev; static Dev *dv;
+static _Atomic i64 st_kind[10][3]; // theo loại: số ảnh, byte đang giữ, byte của bản nén gốc
 static _Atomic u64 st_img, st_bytes, st_raw, st_ops, st_blocks, st_miss; static _Atomic bool raw_all;
 static u32 slot(VkImage h) { u64 v = (u64)h; return (u32)((v ^ v >> 13 ^ v >> 27) >> 4) & 1023; }
 static Soft *find(VkImage h) { pthread_rwlock_rdlock(&soft_mu); Soft *s = soft[slot(h)]; while (s && s->h != h) s = s->next; pthread_rwlock_unlock(&soft_mu); return s; }
 static u32 mipn(u32 v, u32 m) { v >>= m; return v ? v : 1; }
 static u32 blk(u32 v) { return (v + 3) / 4; }
 void bc_lane(int lane) { lane_now = lane & (LANES - 1); }
+void bc_ram_report(FILE *f); void bc_ram_report(FILE *f) {
+    static const char *const name[10] = { "BC1", "BC2", "BC3", "BC4", "BC4 có dấu", "BC5", "BC5 có dấu", "BC6H", "BC6H có dấu", "BC7" };
+    if (!st_img) return;
+    fprintf(f, "  ảnh BC:"); for (int k = 0; k < 10; k++) if (st_kind[k][0]) fprintf(f, " %s %lld ảnh %.0f MB (gốc %.0f);", name[k], (long long)st_kind[k][0], (double)st_kind[k][1] / 1048576.0, (double)st_kind[k][2] / 1048576.0);
+    fputc('\n', f);
+}
+static void kind_note(const Soft *s, i64 sign) { const int k = s->kind; atomic_fetch_add(&st_kind[k][0], sign); atomic_fetch_add(&st_kind[k][1], sign * s->held); atomic_fetch_add(&st_kind[k][2], sign * (i64)(s->one * s->layers)); }
 void bc_stats(u64 o[6]) { o[0] = st_img; o[1] = st_bytes; o[2] = st_raw; o[3] = st_ops; o[4] = st_blocks; o[5] = st_miss; }
 
 static bool buf_new(u64 n, VkBufferUsageFlags use, VkBuffer *h, GpuMem *m) {
@@ -712,13 +720,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL w_image(VkDevice h, const VkImageCreateInf
     VkResult e = r_image(h, &i, a, out); if (e) return e; Soft *s = calloc(1, sizeof *s); if (!s) { r_unimage(h, *out, a); *out = VK_NULL_HANDLE; return VK_ERROR_OUT_OF_HOST_MEMORY; }
     s->h = *out; s->bc = in->format; s->vk = i.format; s->astc = i.format == VK_FORMAT_ASTC_4x4_UNORM_BLOCK || i.format == VK_FORMAT_ASTC_4x4_SRGB_BLOCK; s->w = in->extent.width; s->he = in->extent.height; s->de = in->extent.depth; s->mips = MIN(in->mipLevels, 16u); s->layers = in->arrayLayers; s->d3 = in->imageType == VK_IMAGE_TYPE_3D; s->bb = bc_bytes(in->format); s->tb = bc_texel(in->format);
     u64 tx = 0; for (u32 m = 0; m < s->mips; m++) { s->at[m] = s->one; s->one += (u64)blk(mipn(s->w, m)) * blk(mipn(s->he, m)) * mipn(s->de, m) * s->bb; tx += (u64)mipn(s->w, m) * mipn(s->he, m) * mipn(s->de, m); }
-    u64 n = s->one * s->layers; s->held = (i64)(s->astc ? n * 16 / s->bb : tx * s->layers * s->tb); if (s->astc) opt_count(OPT_GPU_ASTC, tx * s->layers * 4 - (u64)s->held); atomic_fetch_add(&st_img, 1); atomic_fetch_add(&st_bytes, (u64)s->held);
+    u64 n = s->one * s->layers; s->held = (i64)(s->astc ? n * 16 / s->bb : tx * s->layers * s->tb); if (s->astc) opt_count(OPT_GPU_ASTC, tx * s->layers * 4 - (u64)s->held); atomic_fetch_add(&st_img, 1); atomic_fetch_add(&st_bytes, (u64)s->held); s->kind = (u8)kind_of(in->format); kind_note(s, 1);
     if (raw_want(n) && buf_new(n, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, &s->raw, &s->rm)) { s->raw_ok = true; atomic_fetch_add(&st_raw, n); }
     pthread_rwlock_wrlock(&soft_mu); Soft **p = &soft[slot(s->h)]; s->next = *p; *p = s; pthread_rwlock_unlock(&soft_mu); return VK_SUCCESS;
 }
 static VKAPI_ATTR void VKAPI_CALL w_unimage(VkDevice h, VkImage img, const VkAllocationCallbacks *a) {
     Soft *s = NULL; pthread_rwlock_wrlock(&soft_mu); for (Soft **p = &soft[slot(img)]; *p; p = &(*p)->next) if ((*p)->h == img) { s = *p; *p = s->next; break; } pthread_rwlock_unlock(&soft_mu);
-    if (s) { atomic_fetch_sub(&st_bytes, (u64)s->held); if (s->raw) { dv->vkDestroyBuffer(h, s->raw, NULL); gpu_free(dv, &s->rm); atomic_fetch_sub(&st_raw, s->one * s->layers); } free(s); } r_unimage(h, img, a);
+    if (s) { atomic_fetch_sub(&st_bytes, (u64)s->held); kind_note(s, -1); if (s->raw) { dv->vkDestroyBuffer(h, s->raw, NULL); gpu_free(dv, &s->rm); atomic_fetch_sub(&st_raw, s->one * s->layers); } free(s); } r_unimage(h, img, a);
 }
 static VKAPI_ATTR VkResult VKAPI_CALL w_view(VkDevice h, const VkImageViewCreateInfo *in, const VkAllocationCallbacks *a, VkImageView *out) {
     Soft *s = find(in->image); if (!s) return r_view(h, in, a, out); VkImageViewCreateInfo i = *in; i.format = bc_is(in->format) ? real_of(in->format, s->astc) : s->vk;

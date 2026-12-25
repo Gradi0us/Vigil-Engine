@@ -399,7 +399,7 @@ void ram_start(void) {
 }
 __attribute__((constructor)) static void ram_units(void) { opt_unit(OPT_MEM_COLD, "byte"); opt_unit(OPT_MEM_BACK, "byte"); opt_unit(OPT_MEM_TRIM, "byte"); opt_unit(OPT_MEM_HUGE, "byte"); }
 
-void d12_ram_report(FILE *f) __attribute__((weak)); void dvk_driver_report(FILE *f) __attribute__((weak)); // d3d_vk.c; bản thử không ghép phần đồ hoạ thì bỏ qua
+void d12_ram_report(FILE *f) __attribute__((weak)); void dvk_driver_report(FILE *f) __attribute__((weak)); void bc_ram_report(FILE *f) __attribute__((weak)); // d3d_vk.c; bản thử không ghép phần đồ hoạ thì bỏ qua
 void ram_report(FILE *f) {
     static const char *const name[RAM_KINDS] = { "vùng game tự xin", "heap", "ngăn xếp", "ảnh EXE, DLL", "tệp ánh xạ", "mã đã dịch", "ảnh đồ hoạ", "buffer đồ hoạ", "đệm tải lên", "shader", "phim, tiếng", "khác" };
     RamInfo i; ram_info(&i); const double M = 1048576.0;
@@ -407,6 +407,7 @@ void ram_report(FILE *f) {
             (double)i.rss / M, (double)i.anon / M, (double)i.file / M, (double)i.swap / M, (double)i.avail / M, (double)i.total / M, atomic_load(&level_now), (unsigned long long)i.majflt, fault_rate);
     fprintf(f, "  đã khai:"); for (int k = 0; k < RAM_KINDS; k++) if (ram_held(k)) fprintf(f, " %s %.1f;", name[k], (double)ram_held(k) / M);
     fprintf(f, " (MB)\n"); if (dvk_driver_report) dvk_driver_report(f);
+    if (bc_ram_report) bc_ram_report(f);
     if (d12_ram_report) d12_ram_report(f);
     if (cold_probes || cold_dead || ahead_runs) fprintf(f, "  mem.nguoi: %llu trang thăm dò, đẩy %.1f MB, bị kéo về %.1f MB, kéo trước %.1f MB trong %u đợt%s\n", (unsigned long long)cold_probes, (double)cold_out / M, (double)cold_back / M, (double)cold_ahead / M, ahead_runs, cold_dead ? ", nhân máy không hỗ trợ" : "");
     if (slot_pieces) fprintf(f, "  mem.khe: %llu miếng, lâu nhất %.0f µs, lấn ra ngoài khe %llu lần (tổng %.0f µs), làm lúc không có khe %llu, làm gấp %llu, chờ khe %llu lượt\n", (unsigned long long)slot_pieces, (double)slot_worst / 1000, (unsigned long long)slot_over, (double)slot_over_ns / 1000, (unsigned long long)slot_dole, (unsigned long long)slot_free, (unsigned long long)slot_waits);

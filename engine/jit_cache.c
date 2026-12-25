@@ -33,7 +33,7 @@ typedef struct {
     u32 magic, size;                                          // size: cả bản ghi, bội của 16
     u64 rip, source, body;                                    // source: băm các đoạn x86. body: băm phần sau đầu này
     u32 bytes, slots, nslot; u16 nspan, nfix, nlink, tso;
-    u32 pad; u64 check;                                       // băm của chính đầu này
+    u32 hot; u64 check;                                       // băm của chính đầu này
 } Head;
 typedef struct { u64 base, size; u8 *map; u32 tail, room; int fd; bool writer; u32 *index, mask, count; } Store;
 _Atomic u64 cache_hits, cache_saved;
@@ -184,7 +184,7 @@ bool cache_find(u64 rip, bool tso_, bool (*readable)(u64), Cached *o) {
     if (!at) return false;
     const Head *h = (const Head *)(f->map + at - 1); const u8 *p = (const u8 *)(h + 1); u64 s;
     if (!sane(h, f->room - (at - 1))) return false;             // tệp có thể bị người khác sửa sau khi đọc mục lục
-    *o = (Cached){ .rip = rip, .code = p, .bytes = h->bytes, .slots = h->slots, .nslot = h->nslot, .nspan = h->nspan, .nfix = h->nfix, .nlink = h->nlink, .tso = h->tso };
+    *o = (Cached){ .rip = rip, .code = p, .bytes = h->bytes, .hot = h->hot, .slots = h->slots, .nslot = h->nslot, .nspan = h->nspan, .nfix = h->nfix, .nlink = h->nlink, .tso = h->tso };
     o->span = (const CacheSpan *)(p + h->bytes); o->fix = (const CacheFix *)(o->span + h->nspan); o->link = (const CacheLink *)(o->fix + h->nfix);
     if (cache_hash(3, p, h->size - sizeof *h) != h->body) return false;
     if (!source_hash(o->span, h->nspan, readable, &s) || s != h->source) return false;
@@ -201,10 +201,12 @@ void cache_add(const Cached *c) {
         f->room = room;
     }
     u8 *q = f->map + f->tail, *p = q + sizeof(Head);
-    Head h = { .size = size, .magic = MAGIC, .rip = c->rip, .bytes = c->bytes, .slots = c->slots, .nslot = c->nslot, .nspan = c->nspan, .nfix = c->nfix, .nlink = c->nlink, .tso = c->tso };
+    Head h = { .size = size, .magic = MAGIC, .rip = c->rip, .bytes = c->bytes, .hot = c->hot, .slots = c->slots, .nslot = c->nslot, .nspan = c->nspan, .nfix = c->nfix, .nlink = c->nlink, .tso = c->tso };
     if (!source_hash(c->span, c->nspan, NULL, &h.source)) return;
     memset(q, 0, sizeof h);
-    memcpy(p, c->code, c->bytes); p += c->bytes;
+    const u32 one = c->hot ? c->hot : c->bytes;
+    memcpy(p, c->code, one); if (one < c->bytes) memcpy(p + one, c->cold, c->bytes - one);
+    p += c->bytes;
     memcpy(p, c->span, c->nspan * sizeof(CacheSpan)); p += c->nspan * sizeof(CacheSpan);
     memcpy(p, c->fix, c->nfix * sizeof(CacheFix)); p += c->nfix * sizeof(CacheFix);
     memcpy(p, c->link, c->nlink * sizeof(CacheLink)); p += c->nlink * sizeof(CacheLink);

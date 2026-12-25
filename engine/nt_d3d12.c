@@ -268,9 +268,10 @@ static void fence_set(Fence *f, u64 v) { // dev->mu đang giữ
     for (Waiter **p = &f->wait; *p;) { Waiter *w = *p; if (w->v > v) { p = &w->next; continue; } *p = w->next; if (w->from) frame_wait_gpu((u64)(now_ns() - w->from)); if (w->done) atomic_fetch_sub(w->done, 1); else if (w->ev) signal_handle(w->ev); free(w); }
 }
 static void pump(Device *dev); static void unit_tidy(Device *dev);
+_Atomic u64 d12_busy; // tổng ns GPU bận ở làn đồ hoạ, lệnh "frames" in ra
 static bool lane_seen(Device *dev, Lane *l) { // cập nhật chỗ GPU đã xong; cộng thời gian GPU bận
     u64 at = 0; if (dev->d->vkGetSemaphoreCounterValue(dev->d->h, l->tl, &at) || at <= l->seen) return false;
-    i64 t = now_ns(), from = MAX(l->sent_at[(l->seen + 1) & 63], l->idle_from); if (t > from && from && l == dev->lane) dev->busy_ns += (u64)(t - from), dev->busy_all += (u64)(t - from); l->idle_from = t; MARK("GPU xong", l - dev->lane, at); l->seen = at; return true;
+    i64 t = now_ns(), from = MAX(l->sent_at[(l->seen + 1) & 63], l->idle_from); if (t > from && from && l == dev->lane) dev->busy_ns += (u64)(t - from), dev->busy_all += (u64)(t - from), atomic_fetch_add(&d12_busy, (u64)(t - from)); l->idle_from = t; MARK("GPU xong", l - dev->lane, at); l->seen = at; return true;
 }
 static void settle(Device *dev) { // xử lý mọi việc GPU đã xong. dev->mu đang giữ
     bool any = false; for (int k = 0; k < dev->nlane; k++) lane_seen(dev, &dev->lane[k]);
@@ -1156,6 +1157,7 @@ typedef struct Rec { struct Rec *next; int op; u64 a[8]; u32 n; u8 data[]; } Rec
 typedef struct { Desc d; VkClearValue v; VkImageAspectFlags aspect; } Pend;       // clear còn hoãn, để gộp vào loadOp
 typedef struct List {
     Com o; u32 type; bool open, bad, bundle; Alloc *al; Hold *mine; int nmine, cmine; VkCommandBuffer cb; Rec *rec, **rec_tail; struct Hole *hole, **hole_tail; int asking; // hole: những chỗ command buffer bị cắt ra. asking: số query đang mở
+    struct QHeap *ask; u32 ask_at; bool ask_exact; struct { struct QHeap *q; u32 at, n; bool front; } seen[1024]; int nseen; bool ask_off; VkCommandBuffer front; struct { struct QHeap *q; u32 at, n; Res *r; u64 off; } late[256]; int nlate; // gpu.hoi: việc rơi vào giữa pass, làm khi pass tự hết: mốc giờ (n = 0), chép kết quả về CPU, và dấu 4 byte (q rỗng, at là giá trị). ask là query đang giữ lại chờ EndQuery, lệnh của nó nằm ở rec. seen: ô query danh sách này đã đụng tới. front: chạy trước cb, đặt lại các ô có front
     Pso *pso; bool pso_dirty[2]; Pso *bound[2]; Root *root[2]; u32 push[2][64]; u32 over_at[2]; bool over_dirty[2]; int push_owner; bool push_dirty[2], set_dirty[2]; u32 set_ok[2]; DHeap *heap[2];
     VkViewport vp[16]; VkRect2D sc[16]; u32 nvp, nsc; float blend[4], zmin, zmax; u32 sref, topo; bool dyn_dirty;
     Vb vb[32]; u32 vb_lo, vb_hi; Vb ib; VkIndexType ib_type; bool ib_dirty;
@@ -1227,11 +1229,14 @@ static void bar_flush(List *l) { // phát rào còn hoãn. Chỉ gọi khi đang
     if (!l->bss) return; // chỉ có rào đọc-sang-đọc đã bỏ: để dành tới rào thật kế tiếp
     mem_barrier(l, l->bss | l->rss, l->bsa, l->bds, l->bda); l->bss = l->bds = l->rss = 0; l->bsa = l->bda = 0;
 }
-static void end_pass(List *l) {
+static void stamp(List *l, QHeap *q, u32 i) { VKL; v->vkCmdResetQueryPool(l->cb, q->pool, i, 1); v->vkCmdWriteTimestamp2(l->cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, q->pool, i); }
+static void late_run(List *l);
+static void end_pass_at(List *l, int line) { // line: chỗ gọi, để "luot" chỉ ra ai cắt pass
     if (!l->in_pass) return;
+    MARK("het pass", line, 0);
     VKL;
     if (l->xfb_on) { VkBuffer b[4]; VkDeviceSize o[4]; u32 n = 0; for (; n < l->nso; n++) { b[n] = (VkBuffer)l->so[n].cbuf; o[n] = l->so[n].coff; } v->vkCmdEndTransformFeedbackEXT(l->cb, 0, n, b, o); l->xfb_on = false; }
-    v->vkCmdEndRendering(l->cb); l->in_pass = false; l->att_dirty = true;
+    v->vkCmdEndRendering(l->cb); l->in_pass = false; l->att_dirty = true; if (l->nlate) late_run(l);
 }
 static VkRenderingAttachmentInfo attach(const Desc *d, VkAttachmentLoadOp load, const VkClearValue *cv) {
     VkRenderingAttachmentInfo a = VKS(VkRenderingAttachmentInfo, RENDERING_ATTACHMENT_INFO), .imageView = (VkImageView)d->h, .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = load, .storeOp = VK_ATTACHMENT_STORE_OP_STORE }; if (cv) a.clearValue = *cv; return a;
@@ -1249,9 +1254,11 @@ static void pass_one(List *l, const Desc *d, const Pend *p) { // mở pass chỉ
     VkRenderingInfo i = VKS(VkRenderingInfo, RENDERING_INFO), .renderArea = { { 0, 0 }, { (u32)d->off, (u32)d->size } }, .layerCount = d->layers, .colorAttachmentCount = d->kind == D_RTV, .pColorAttachments = d->kind == D_RTV ? &c : NULL, .pDepthAttachment = as & VK_IMAGE_ASPECT_DEPTH_BIT ? &z : NULL, .pStencilAttachment = as & VK_IMAGE_ASPECT_STENCIL_BIT ? &s : NULL };
     v->vkCmdBeginRendering(l->cb, &i);
 }
-static void outside(List *l) { // về ngoài pass, làm hết các clear còn hoãn, phát rào còn hoãn
-    end_pass(l); VKL; bar_flush(l); for (int k = 0; k < l->npend; k++) { pass_one(l, &l->pend[k].d, &l->pend[k]); v->vkCmdEndRendering(l->cb); l->att_dirty = true; } l->npend = 0;
+#define end_pass(l) end_pass_at(l, __LINE__)
+static void outside_at(List *l, int line) { // về ngoài pass, làm hết các clear còn hoãn, phát rào còn hoãn
+    end_pass_at(l, line); VKL; bar_flush(l); for (int k = 0; k < l->npend; k++) { pass_one(l, &l->pend[k].d, &l->pend[k]); v->vkCmdEndRendering(l->cb); l->att_dirty = true; } l->npend = 0;
 }
+#define outside(l) outside_at(l, __LINE__)
 static Pend *pend_of(List *l, const Desc *d) { for (int k = 0; k < l->npend; k++) if (l->pend[k].d.h == d->h) return &l->pend[k]; return NULL; }
 static void begin_pass(List *l, u32 nrt, bool depth) {
     if (l->in_pass && l->pass_nrt == nrt && l->pass_ds == depth) return;
@@ -1268,6 +1275,9 @@ static void begin_pass(List *l, u32 nrt, bool depth) {
     if (w == ~0u) { w = v->props.limits.maxFramebufferWidth; h = v->props.limits.maxFramebufferHeight; layers = 1; }
     if (l->nso) mem_barrier(l, VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT, VK_ACCESS_2_TRANSFORM_FEEDBACK_WRITE_BIT_EXT | VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT, VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, VK_ACCESS_2_TRANSFORM_FEEDBACK_WRITE_BIT_EXT | VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_READ_BIT_EXT);
     VkRenderingInfo i = VKS(VkRenderingInfo, RENDERING_INFO), .renderArea = { { 0, 0 }, { w, h } }, .layerCount = layers, .colorAttachmentCount = nrt, .pColorAttachments = c, .pDepthAttachment = hz && (l->ds.res->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ? &z : NULL, .pStencilAttachment = hs ? &s : NULL };
+    if (__builtin_expect(atomic_load_explicit(&mark_end, memory_order_relaxed) != 0, 0)) { // cho "luot": cỡ đích, và từng đích nạp hay không (0 nạp, 1 xoá, 2 bỏ)
+        MARK("pass", (u64)w << 32 | h, nrt << 1 | hz); for (u32 k = 0; k < nrt; k++) if (k < l->nrt && l->rt[k].h) MARK("dich", l->rt[k].res->serial, (u64)c[k].loadOp << 32 | (u32)l->rt[k].res->fmt);
+        if (hz) MARK("dich", l->ds.res->serial, (u64)z.loadOp << 32 | (u32)l->ds.res->fmt); }
     v->vkCmdBeginRendering(l->cb, &i); l->npend = 0; l->in_pass = true; l->pass_nrt = nrt; l->pass_ds = depth;
 }
 static void bind_static(List *l, int comp, u32 at) {
@@ -1471,7 +1481,7 @@ static void exec(List *l, int op, const u64 *a, const void *data, u32 n) {
     }
     case C_DRAW: if (a[0] && a[1] && prep_draw(l, false)) v->vkCmdDraw(l->cb, (u32)a[0], (u32)a[1], (u32)a[2], (u32)a[3]); break;
     case C_DRAWI: if (a[0] && a[1] && prep_draw(l, true)) v->vkCmdDrawIndexed(l->cb, (u32)a[0], (u32)a[1], (u32)a[2], (i32)a[3], (u32)a[4]); break;
-    case C_DISPATCH: { const u32 *m = v->props.limits.maxComputeWorkGroupCount; if (a[0] && a[1] && a[2] && a[0] <= m[0] && a[1] <= m[1] && a[2] <= m[2] && prep_dispatch(l)) v->vkCmdDispatch(l->cb, (u32)a[0], (u32)a[1], (u32)a[2]); break; }
+    case C_DISPATCH: { MARK("tinh", 0, 0); const u32 *m = v->props.limits.maxComputeWorkGroupCount; if (a[0] && a[1] && a[2] && a[0] <= m[0] && a[1] <= m[1] && a[2] <= m[2] && prep_dispatch(l)) v->vkCmdDispatch(l->cb, (u32)a[0], (u32)a[1], (u32)a[2]); break; }
     case C_INDIRECT: indirect(l, a); break;
     case C_MESH: if (a[0] && a[1] && a[2] && l->pso && l->pso->mesh && prep_draw(l, false)) l->o.dev->mesh_draw(l->cb, (u32)a[0], (u32)a[1], (u32)a[2]); break;
     case C_HEAPS: if (l->heap[0] == (DHeap *)a[0] && l->heap[1] == (DHeap *)a[1] && opt_on(OPT_GPU_DEDUP)) { l->dup++; break; } l->heap[0] = (DHeap *)a[0]; l->heap[1] = (DHeap *)a[1]; l->set_dirty[0] = l->set_dirty[1] = true; break;
@@ -1480,14 +1490,42 @@ static void exec(List *l, int op, const u64 *a, const void *data, u32 n) {
     case C_BOUNDS: memcpy(&l->zmin, &a[0], 4); memcpy(&l->zmax, &a[1], 4); l->dyn_dirty = true; break;
     }
 }
+// ---- đếm điểm che khuất ngay trong pass (gpu.hoi) ----
+// Vulkan bắt một query mở và đóng trong cùng một pass, hoặc cả hai ở ngoài; lại chỉ cho đặt lại ô query ở ngoài pass. Làm thẳng tay thì mỗi query cắt pass hai lần, GPU theo ô phải ghi ra và nạp lại cả
+// đích. Nên: giữ các lệnh từ BeginQuery lại, tới EndQuery mới biết chúng có nằm gọn trong một pass không. Gọn thì mở query trong pass, việc đặt lại dồn về front. Không gọn thì làm như cũ.
+static bool ask_seen(List *l, QHeap *q, u32 at, u32 n) { for (int k = 0; k < l->nseen; k++) if (l->seen[k].q == q && at < l->seen[k].at + l->seen[k].n && l->seen[k].at < at + n) return true; return false; }
+static bool ask_note(List *l, QHeap *q, u32 at, u32 n, bool front) { // false: hết chỗ ghi, từ đây không dồn được nữa
+    if (l->ask_off) return false;
+    if (l->nseen && l->seen[l->nseen - 1].q == q && l->seen[l->nseen - 1].front == front && l->seen[l->nseen - 1].at + l->seen[l->nseen - 1].n == at) { l->seen[l->nseen - 1].n += n; return true; }
+    if (l->nseen == (int)COUNT(l->seen)) { l->ask_off = true; return false; }
+    l->seen[l->nseen].q = q; l->seen[l->nseen].at = at; l->seen[l->nseen].n = n; l->seen[l->nseen++].front = front; return true;
+}
+static void ask_play(List *l, Rec *r) { for (Rec *n; r; r = n) { n = r->next; exec(l, r->op, r->a, r->n ? r->data : NULL, r->n); free(r); } }
+static Rec *ask_take(List *l) { Rec *r = l->rec; l->rec = NULL; l->rec_tail = &l->rec; l->ask = NULL; return r; }
+static void ask_cut_at(List *l, int line) { // có việc không nằm trong pass được: mở query ở ngoài
+    MARK("hoi ngoai", line, l->nseen); VKL; QHeap *q = l->ask; Rec *r = ask_take(l); ask_note(l, q, l->ask_at, 1, false); outside(l); l->asking++; v->vkCmdResetQueryPool(l->cb, q->pool, l->ask_at, 1); v->vkCmdBeginQuery(l->cb, q->pool, l->ask_at, l->ask_exact ? VK_QUERY_CONTROL_PRECISE_BIT : 0); ask_play(l, r);
+}
+#define ask_cut(l) ask_cut_at(l, __LINE__)
+static bool ask_end(List *l) { // false: đã mở ở ngoài, đóng như cũ
+    VKL; Pso *p = l->pso, *use = NULL; bool one = !l->nso; for (Rec *r = l->rec; r; r = r->next) { if (r->op == C_PSO) p = (Pso *)r->a[0]; else if ((r->op == C_DRAW || r->op == C_DRAWI || r->op == C_MESH) && p && !p->compute) { if (use && (use->nrt != p->nrt || use->depth != p->depth)) one = false; use = p; } }
+    if (!use && !l->in_pass) one = false;
+    if (!one || !ask_note(l, l->ask, l->ask_at, 1, true)) { ask_cut(l); return false; }
+    QHeap *q = l->ask; Rec *r = ask_take(l); if (use) begin_pass(l, use->nrt, use->depth);
+    v->vkCmdBeginQuery(l->cb, q->pool, l->ask_at, l->ask_exact ? VK_QUERY_CONTROL_PRECISE_BIT : 0); ask_play(l, r); v->vkCmdEndQuery(l->cb, q->pool, l->ask_at); opt_count(OPT_GPU_ASK, 1); return true;
+}
+static void ask_front(List *l) { // lúc đóng danh sách
+    VKL; l->front = VK_NULL_HANDLE; int k = 0; while (k < l->nseen && !l->seen[k].front) k++; if (k == l->nseen) return;
+    VkCommandBuffer main = l->cb; if (cb_next(l)) { for (; k < l->nseen; k++) if (l->seen[k].front) v->vkCmdResetQueryPool(l->cb, l->seen[k].q->pool, l->seen[k].at, l->seen[k].n); if (v->vkEndCommandBuffer(l->cb)) l->bad = true; l->front = l->cb; } else l->bad = true; l->cb = main;
+}
 static void cmd_(List *l, int op, const u64 *a, int na, const void *data, u32 n) {
     if (!l->open) { warn("ghi lệnh vào danh sách đã đóng"); return; } u64 w[8] = { 0 }; memcpy(w, a, (size_t)na * 8);
-    if (!l->bundle) { exec(l, op, w, data, n); return; }
+    if (l->ask && (op == C_DISPATCH || op == C_INDIRECT)) ask_cut(l);
+    if (!l->bundle && !l->ask) { exec(l, op, w, data, n); return; }
     Rec *r = malloc(sizeof *r + n); if (!r) { l->bad = true; return; } r->next = NULL; r->op = op; memcpy(r->a, w, 64); r->n = n; if (n) memcpy(r->data, data, n); *l->rec_tail = r; l->rec_tail = &r->next;
 }
 #define CMD(l, op, data, n, ...) cmd_(l, op, (u64[]){ __VA_ARGS__ }, COUNT(((u64[]){ __VA_ARGS__ })), data, n)
 #define L P(List, 0)
-#define DIRECT if (!L->open || L->bundle) { L->bad = true; return 0; }
+#define DIRECT if (!L->open || L->bundle) { L->bad = true; return 0; } if (L->ask) ask_cut(L);
 F(cl_SetPipelineState) { Pso *p = as(P(void, 1), K_PSO); if (p) CMD(L, C_PSO, NULL, 0, (u64)p); return 0; }
 F(cl_IASetPrimitiveTopology) { CMD(L, C_TOPO, NULL, 0, U32(1)); return 0; }
 F(cl_IASetVertexBuffers) { u32 at = U32(1), n = U32(2); if (at < 32 && n <= 32 - at && n) CMD(L, C_VB, P(void, 3), P(void, 3) ? n * 16 : 0, at, n); return 0; }
@@ -1614,7 +1652,16 @@ F(cl_ResolveSubresource) { DIRECT; resolve(L, as(P(void, 1), K_RES), U32(2), 0, 
 F(cl_ResolveSubresourceRegion) { DIRECT; resolve(L, as(P(void, 1), K_RES), U32(2), I32(3), I32(4), as(P(void, 5), K_RES), U32(6), P(Rect, 7), U32(9)); return 0; }
 F(cl_AtomicCopy32) { DIRECT; copy_buf(L, as(P(void, 1), K_RES), arg(c, 2), as(P(void, 3), K_RES), arg(c, 4), 4); return 0; }
 F(cl_AtomicCopy64) { DIRECT; copy_buf(L, as(P(void, 1), K_RES), arg(c, 2), as(P(void, 3), K_RES), arg(c, 4), 8); return 0; }
-F(cl_WriteBufferImmediate) { DIRECT; List *l = L; VKL; const struct { u64 at; u32 val; u32 pad; } *w = P(void, 2); for (u32 k = 0; w && k < U32(1); k++) { u64 off; Res *r = va_find(l->o.dev, w[k].at, &off); if (!r || (off & 3) || r->d.w - off < 4) continue; outside(l); v->vkCmdUpdateBuffer(l->cb, r->buf, off, 4, &w[k].val); } return 0; }
+static void mark_order(List *l) { mem_barrier(l, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT); } // CPU thấy dấu thì phải thấy cả thứ đã chép trước nó
+F(cl_WriteBufferImmediate) {
+    DIRECT; List *l = L; VKL; const struct { u64 at; u32 val; u32 pad; } *w = P(void, 2); bool first = true;
+    for (u32 k = 0; w && k < U32(1); k++) {
+        u64 off; Res *r = va_find(l->o.dev, w[k].at, &off); if (!r || (off & 3) || r->d.w - off < 4) continue;
+        if (l->in_pass && !l->asking && r->hp.type == 3 && l->nlate < (int)COUNT(l->late) && opt_on(OPT_GPU_ASK)) { l->late[l->nlate].q = NULL; l->late[l->nlate].at = w[k].val; l->late[l->nlate].r = r; l->late[l->nlate++].off = off; opt_count(OPT_GPU_ASK, 1); continue; }
+        outside(l); if (first) mark_order(l); first = false; v->vkCmdUpdateBuffer(l->cb, r->buf, off, 4, &w[k].val);
+    }
+    return 0;
+}
 static float half_float(u16 h) { u32 s = (u32)(h >> 15) << 31, e = h >> 10 & 31, m = h & 1023; float f; u32 b; if (!e) { f = (float)m / 16777216.f; memcpy(&b, &f, 4); b |= s; } else b = s | (e == 31 ? 255u : e + 112u) << 23 | m << 13; memcpy(&f, &b, 4); return f; }
 static u64 clear_uav(List *l, const Desc *d, Res *r, const u32 *val, bool is_float) {
     VKL; if (!d || ((u64)d & 63) || !r || !val || !d->h) return 0; const DxFmt *f = d->fmt ? dx_format(d->fmt) : NULL;
@@ -1665,7 +1712,7 @@ F(cl_ResourceBarrier) {
     for (u32 k = 0; k < U32(1); k++) {
         if (b[k].flags & 1) continue; // nửa đầu của rào tách đôi: nửa sau làm trọn
         if (b[k].type == 0) {
-            u32 from = b[k].u.t.before, to = b[k].after; if (merge && harmless(l, b[k].a, from, to, l->in_pass)) { cut++; continue; }
+            u32 from = b[k].u.t.before, to = b[k].after; if (b[k].a) MARK("rao", b[k].a->serial, (u64)from << 32 | to); if (merge && harmless(l, b[k].a, from, to, l->in_pass)) { cut++; continue; }
             state_masks(from, true, &ss, &sa); state_masks(to, false, &ds, &da); if (!l->in_pass && from == 0x400) res_take(l->cp, &l->ncp, b[k].a); all |= pend_has(l, b[k].a);
         }
         else if (b[k].type == 2) { state_masks(8, true, &ss, &sa); state_masks(8, false, &ds, &da); all |= !b[k].a; }
@@ -1688,20 +1735,38 @@ F(cl_ResourceBarrier) {
 // ---- truy vấn, vị ngữ, stream output, render pass ----
 static bool query_ok(QHeap *q, u32 i) { return q && q->pool && i < q->n; }
 F(cl_BeginQuery) {
-    DIRECT; List *l = L; VKL; QHeap *q = as(P(void, 1), K_QHEAP); u32 t = U32(2), i = U32(3); if (!query_ok(q, i) || t == 2) return 0; outside(l); l->asking++; v->vkCmdResetQueryPool(l->cb, q->pool, i, 1);
+    DIRECT; List *l = L; VKL; QHeap *q = as(P(void, 1), K_QHEAP); u32 t = U32(2), i = U32(3); if (!query_ok(q, i) || t == 2) return 0;
+    if (t < 2 && q->vk == VK_QUERY_TYPE_OCCLUSION) { bool old = ask_seen(l, q, i, 1); MARK("hoi mo", i, (u32)old << 1 | l->ask_off); if (!old && !l->ask_off && opt_on(OPT_GPU_ASK)) { l->ask = q; l->ask_at = i; l->ask_exact = t == 0 && v->f.occlusionQueryPrecise; return 0; } if (!old) ask_note(l, q, i, 1, false); }
+    outside(l); l->asking++; v->vkCmdResetQueryPool(l->cb, q->pool, i, 1);
     if (q->vk == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT) v->vkCmdBeginQueryIndexedEXT(l->cb, q->pool, i, 0, t >= 4 && t < 8 ? t - 4 : 0); else v->vkCmdBeginQuery(l->cb, q->pool, i, t == 0 && v->f.occlusionQueryPrecise ? VK_QUERY_CONTROL_PRECISE_BIT : 0); return 0;
 }
 F(cl_EndQuery) {
-    DIRECT; List *l = L; VKL; QHeap *q = as(P(void, 1), K_QHEAP); u32 t = U32(2), i = U32(3); if (!query_ok(q, i)) return 0; outside(l); q->used[i] = 1; if (q->vk != VK_QUERY_TYPE_TIMESTAMP && l->asking) l->asking--;
-    if (q->vk == VK_QUERY_TYPE_TIMESTAMP) { v->vkCmdResetQueryPool(l->cb, q->pool, i, 1); v->vkCmdWriteTimestamp2(l->cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, q->pool, i); }
+    if (L->ask && L->ask == as(P(void, 1), K_QHEAP) && L->ask_at == U32(3)) { QHeap *w = L->ask; w->used[L->ask_at] = 1; if (ask_end(L)) return 0; }
+    DIRECT; List *l = L; VKL; QHeap *q = as(P(void, 1), K_QHEAP); u32 t = U32(2), i = U32(3); if (!query_ok(q, i)) return 0; MARK("hoi", q->vk, l->in_pass);
+    if (q->vk == VK_QUERY_TYPE_TIMESTAMP && opt_on(OPT_GPU_ASK)) { // GPU theo ô làm cả pass một lượt nên mốc giữa pass cũng chỉ có nghĩa là "lúc pass xong"; cắt pass để lấy nó thì phải ghi ra và nạp lại cả đích
+        q->used[i] = 1; if (l->in_pass && l->nlate == (int)COUNT(l->late)) end_pass(l); if (!l->in_pass) { stamp(l, q, i); return 0; } l->late[l->nlate].q = q; l->late[l->nlate].n = 0; l->late[l->nlate++].at = i; opt_count(OPT_GPU_ASK, 1); return 0; }
+    outside(l); q->used[i] = 1; if (q->vk != VK_QUERY_TYPE_TIMESTAMP && l->asking) l->asking--;
+    if (q->vk == VK_QUERY_TYPE_TIMESTAMP) stamp(l, q, i);
     else if (q->vk == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT) v->vkCmdEndQueryIndexedEXT(l->cb, q->pool, i, t >= 4 && t < 8 ? t - 4 : 0); else v->vkCmdEndQuery(l->cb, q->pool, i);
     return 0;
 }
-F(cl_ResolveQueryData) {
-    DIRECT; List *l = L; VKL; QHeap *q = as(P(void, 1), K_QHEAP); u32 at = U32(3), n = U32(4); Res *r = as(P(void, 5), K_RES); u64 off = arg(c, 6); if (!q || !r || !r->buf || at >= q->n || n > q->n - at || (off & 7)) return 0;
-    u32 one = q->vk == VK_QUERY_TYPE_PIPELINE_STATISTICS ? 88 : q->vk == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT ? 16 : 8; if (off > r->d.w || (u64)n * one > r->d.w - off) return 0; xfer(l, r);
+static u32 query_size(const QHeap *q) { return q->vk == VK_QUERY_TYPE_PIPELINE_STATISTICS ? 88 : q->vk == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT ? 16 : 8; }
+static void query_copy(List *l, QHeap *q, u32 at, u32 n, Res *r, u64 off) {
+    VKL; const u32 one = query_size(q); xfer(l, r);
     for (u32 k = 0; k < n;) { u32 m = k; bool u = q->used[at + k]; while (m < n && q->used[at + m] == u) m++; if (u) v->vkCmdCopyQueryPoolResults(l->cb, q->pool, at + k, m - k, r->buf, off + (u64)k * one, one, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT); else v->vkCmdFillBuffer(l->cb, r->buf, off + (u64)k * one, (u64)(m - k) * one, 0); k = m; } // ô chưa từng ghi thì chờ sẽ treo
-    return 0;
+}
+static void late_run(List *l) { // vừa ra khỏi pass. query_copy có thể gọi lại end_pass: xoá sổ trước
+    const int n = l->nlate; int mark = 0; l->nlate = 0; for (int k = 0; k < n; k++) if (!l->late[k].q) mark++; else if (l->late[k].n) query_copy(l, l->late[k].q, l->late[k].at, l->late[k].n, l->late[k].r, l->late[k].off); else stamp(l, l->late[k].q, l->late[k].at);
+    if (!mark) return;
+    VKL; mark_order(l); for (int k = 0; k < n; k++) if (!l->late[k].q) v->vkCmdUpdateBuffer(l->cb, l->late[k].r->buf, l->late[k].off, 4, &l->late[k].at); // dấu báo "xong rồi" đứng sau dữ liệu
+}
+F(cl_ResolveQueryData) {
+    DIRECT; List *l = L; QHeap *q = as(P(void, 1), K_QHEAP); u32 at = U32(3), n = U32(4); Res *r = as(P(void, 5), K_RES); u64 off = arg(c, 6); if (!q || !r || !r->buf || at >= q->n || n > q->n - at || (off & 7)) return 0; MARK("hoi chep", (u64)at << 32 | n, r->hp.type << 8 | l->in_pass << 1 | (l->asking != 0)); if (q->vk == VK_QUERY_TYPE_OCCLUSION && n && !ask_seen(l, q, at, n)) ask_note(l, q, at, n, false);
+    u32 one = query_size(q); if (off > r->d.w || (u64)n * one > r->d.w - off) return 0;
+    if (l->in_pass && !l->asking && r->hp.type == 3 && n && n <= 64 && l->nlate < (int)COUNT(l->late) && opt_on(OPT_GPU_ASK)) { // buffer đọc về CPU luôn ở trạng thái đích chép: không lệnh vẽ nào trong pass đọc được nó
+        bool all = true; for (u32 k = 0; k < n; k++) all &= q->used[at + k] != 0; for (int k = 0; k < l->nlate; k++) all &= l->late[k].q || l->late[k].r != r || l->late[k].off + 4 <= off || l->late[k].off >= off + (u64)n * one; // dấu chạy sau cùng: đừng để nó đè lên kết quả chép sau nó. Ô chưa ghi mà để tới sau thì có thể thành đã ghi, chờ sẽ treo
+        if (all) { l->late[l->nlate].q = q; l->late[l->nlate].at = at; l->late[l->nlate].n = n; l->late[l->nlate].r = r; l->late[l->nlate++].off = off; opt_count(OPT_GPU_ASK, 1); return 0; } }
+    query_copy(l, q, at, n, r, off); return 0;
 }
 static void cond_end(List *l) { if (l->cond) { outside(l); l->o.dev->d->vkCmdEndConditionalRenderingEXT(l->cb); l->cond = false; } }
 F(cl_SetPredication) {
@@ -1737,11 +1802,11 @@ static void list_state(List *l, Pso *pso) {
 }
 static void rec_free(List *l) { for (Rec *r = l->rec, *n; r; r = n) { n = r->next; free(r); } l->rec = NULL; l->rec_tail = &l->rec; }
 static u32 list_open(List *l, Alloc *a, Pso *pso) {
-    list_state(l, pso); l->al = a; rec_free(l); holes_drop(l); unit_orphan(l->o.dev, l->mine, l->nmine); l->nmine = 0; l->asking = 0; l->bundle = l->type == 1; if (l->bundle) { l->open = true; if (pso) CMD(l, C_PSO, NULL, 0, (u64)pso); return D3D_OK; }
+    list_state(l, pso); l->al = a; rec_free(l); holes_drop(l); unit_orphan(l->o.dev, l->mine, l->nmine); l->nmine = 0; l->asking = 0; l->ask = NULL; l->nseen = l->nlate = 0; l->ask_off = false; l->front = VK_NULL_HANDLE; l->bundle = l->type == 1; if (l->bundle) { l->open = true; if (pso) CMD(l, C_PSO, NULL, 0, (u64)pso); return D3D_OK; }
     if (!cb_next(l)) return E_OUTOFMEMORY;
     l->open = true; return D3D_OK;
 }
-F(cl_Close) { MARK("ghi xong", 0, 0); List *l = L; if (!l->open) return E_FAIL; if (!l->bundle) { cond_end(l); outside(l); if (l->rss) mem_barrier(l, l->rss, 0, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0); l->rss = 0; if (l->dup) opt_count(OPT_GPU_DEDUP, l->dup); l->dup = 0; if (l->o.dev->d->vkEndCommandBuffer(l->cb)) l->bad = true; } l->open = false; return l->bad ? E_INVALIDARG : D3D_OK; }
+F(cl_Close) { MARK("ghi xong", 0, 0); List *l = L; if (!l->open) return E_FAIL; if (!l->bundle) { if (l->ask) ask_cut(l); cond_end(l); outside(l); if (l->rss) mem_barrier(l, l->rss, 0, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0); l->rss = 0; if (l->dup) opt_count(OPT_GPU_DEDUP, l->dup); l->dup = 0; if (l->o.dev->d->vkEndCommandBuffer(l->cb)) l->bad = true; ask_front(l); } l->open = false; return l->bad ? E_INVALIDARG : D3D_OK; }
 F(cl_Reset) { MARK("bat dau ghi", 0, 0); List *l = L; Alloc *a = as(P(void, 1), K_ALLOC); if (!a) return E_INVALIDARG; if (l->open) return E_FAIL; if (a->type != l->type) return E_INVALIDARG; return list_open(l, a, as(P(void, 2), K_PSO)); }
 F(cl_ClearState) { DIRECT; List *l = L; cond_end(l); outside(l); list_state(l, as(P(void, 1), K_PSO)); return 0; }
 F(cl_GetType) { return P(List, 0)->type; }
@@ -1846,10 +1911,11 @@ F(cl_CopyTiles) {
 
 // ======== hàng đợi và fence ========
 F(q_ExecuteCommandLists) {
-    Queue *q = P(Queue, 0); void **p = P(void *, 2); u32 n = U32(1); if (!p || !n || n > 65536) return 0; QOp *o = calloc(1, sizeof *o + n * sizeof(VkCommandBuffer)); if (!o) return 0; o->kind = OP_RUN;
+    Queue *q = P(Queue, 0); void **p = P(void *, 2); u32 n = U32(1); if (!p || !n || n > 65536) return 0; QOp *o = calloc(1, sizeof *o + 2ul * n * sizeof(VkCommandBuffer)); if (!o) return 0; o->kind = OP_RUN;
     for (u32 i = 0; i < n; i++) { List *l = as(p[i], K_LIST); if (!l || l->open || l->bundle || !l->cb || l->bad) { warn("ExecuteCommandLists: danh sách chưa đóng hoặc hỏng"); continue; } 
+        if (l->front) o->cb[o->n++] = l->front;
         for (Hole *h = l->hole; h; h = h->next) {
-            QOp *e = calloc(1, sizeof *e), *m = calloc(1, sizeof *m + n * sizeof(VkCommandBuffer)); if (!e || !m) { free(e); free(m); break; }
+            QOp *e = calloc(1, sizeof *e), *m = calloc(1, sizeof *m + 2ul * n * sizeof(VkCommandBuffer)); if (!e || !m) { free(e); free(m); break; }
             o->cb[o->n++] = h->before; queue_push(q, o); atomic_fetch_add(&h->refs, 1); e->kind = OP_HOLE; e->hole = h; queue_push(q, e); m->kind = OP_RUN; o = m;
         }
         o->cb[o->n++] = l->cb;

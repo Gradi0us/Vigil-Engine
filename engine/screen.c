@@ -318,11 +318,12 @@ static void *live(void *path) {
             else if (!strncmp(line, "shot ", 5)) atomic_store(&shot_now, strtoull(line + 5, NULL, 10));
             else if (!strncmp(line, "ram", 3)) { extern void ram_report(FILE *f); ram_report(stderr); }
             else if (!strncmp(line, "luot ", 5)) { extern void d12_line(u32) __attribute__((weak)); if (d12_line) d12_line((u32)strtoul(line + 5, NULL, 10)); }
+            else if (!strncmp(line, "khoa ", 5)) { extern void lock_report(u32) __attribute__((weak)); if (lock_report) lock_report((u32)strtoul(line + 5, NULL, 10)); }
             else if (!strncmp(line, "opt ", 4)) opt_live(line + 4);
             else if (!strncmp(line, "try ", 4)) { extern void jit_try(const char *) __attribute__((weak)); line[strcspn(line, "\r\n")] = 0; if (jit_try) jit_try(line + 4); }
             else if (!strncmp(line, "jit ", 4)) { extern void jit_map(FILE *f) __attribute__((weak)); line[strcspn(line, "\r\n")] = 0; FILE *h = jit_map ? fopen(line + 4, "wb") : NULL; if (h) { jit_map(h); fclose(h); } } // bản đồ mã đã dịch
             else if (!strncmp(line, "malloc", 6)) { extern int malloc_info(int, FILE *); const char *to = getenv("VIGIL_MALLOC"); FILE *h = to ? fopen(to, "wb") : NULL; if (h) { malloc_info(0, h); fclose(h); } } // từng cỡ khối đang giữ
-            else if (!strncmp(line, "frames", 6)) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); fprintf(stderr, "khung %llu lúc %.3f\n", (unsigned long long)screen_frames(), (double)t.tv_sec + (double)t.tv_nsec / 1e9); }
+            else if (!strncmp(line, "frames", 6)) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); extern _Atomic u64 d12_busy __attribute__((weak)); fprintf(stderr, "khung %llu lúc %.3f gpu %.1f\n", (unsigned long long)screen_frames(), (double)t.tv_sec + (double)t.tv_nsec / 1e9, &d12_busy ? (double)atomic_load(&d12_busy) / 1e6 : 0); }
         }
         fclose(f);
     }
