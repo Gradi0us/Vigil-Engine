@@ -9,7 +9,7 @@
 #include <strings.h>
 #include <time.h>
 
-int screen_w = 1280, screen_h = 720, screen_poll_ms = 250;
+int screen_w = 1280, screen_h = 720, screen_top, screen_poll_ms = 250;
 const ScreenBackend *screen_backend =
 #ifdef __ANDROID__
     &screen_android;
@@ -83,6 +83,7 @@ static void init_once(void) {
     const char *e = getenv("VIGIL_SCREEN");
     int w, h;
     if (e && sscanf(e, "%dx%d", &w, &h) == 2 && w >= 160 && h >= 120 && w <= 8192 && h <= 8192) screen_w = w, screen_h = h;
+    const char *k = getenv("VIGIL_KHUNG"); if (k) screen_top = MIN(MAX(atoi(k), 0), screen_h / 4);
     screen_ledger = nhip_create(&page, sizeof(page), clock_hz());
     e = getenv("VIGIL_PACE");
     pace = e && *e == '1';

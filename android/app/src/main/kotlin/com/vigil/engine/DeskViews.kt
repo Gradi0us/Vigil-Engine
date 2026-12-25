@@ -29,7 +29,7 @@ object Look {
     const val LINE = 0x1FFFFFFF
     const val PRESS = 0x24FFFFFF
     const val TEXT = 0xFFECEEEE.toInt()
-    const val DIM = 0xFFA3ADAF.toInt()
+    const val DIM = 0xFFC3CCD2.toInt()
     const val TEAL = 0xFF3DC2AE.toInt()
     const val RED = 0xFFF0736A.toInt()
     val OUT = PathInterpolator(.23f, 1f, .32f, 1f)
@@ -57,44 +57,48 @@ object Look {
         p.alpha = 255
     }
 
-    /** Hình nền: mặt đồng hồ lớn lệch phải, vòng xanh quét theo giờ trong ngày. Vẽ lại mỗi phút, ngoài ra đứng yên. */
-    fun wall(c: Canvas, w: Int, h: Int, now: Calendar) {
-        val p = Paint(Paint.ANTI_ALIAS_FLAG); val hour = now.get(Calendar.HOUR_OF_DAY); val minute = now.get(Calendar.MINUTE)
-        p.shader = LinearGradient(0f, 0f, w * .7f, h.toFloat(), intArrayOf(0xFF0B0D0F.toInt(), 0xFF0E1517.toInt(), 0xFF11201F.toInt()), null, Shader.TileMode.CLAMP)
-        c.drawRect(0f, 0f, w.toFloat(), h.toFloat(), p); p.shader = null
-        val cx = w * .74f; val cy = h * .47f; val r = h * .36f
-        p.style = Paint.Style.STROKE
-        for (i in 0 until 96) { // vạch 15 phút, vạch giờ dài hơn
-            val a = Math.toRadians(i * 3.75 - 90); val big = i % 4 == 0; val r0 = r * 1.16f; val r1 = r0 + r * if (i % 24 == 0) .1f else if (big) .06f else .03f
-            p.strokeWidth = h * if (big) .0026f else .0018f; p.color = if (i * 15 <= hour * 60 + minute) 0x663DC2AE else 0x2EECEEEE
-            c.drawLine(cx + r0 * cos(a).toFloat(), cy + r0 * sin(a).toFloat(), cx + r1 * cos(a).toFloat(), cy + r1 * sin(a).toFloat(), p)
-        }
-        val part = (hour * 60 + minute) / 1440f; val box = RectF(cx - r, cy - r, cx + r, cy + r)
-        p.strokeWidth = r * .13f; p.color = 0x12ECEEEE; c.drawArc(box, 0f, 360f, false, p)
-        p.strokeCap = Paint.Cap.ROUND; p.color = 0xD93DC2AE.toInt(); c.drawArc(box, -90f, 360 * part, false, p)
-        val a = Math.toRadians(360.0 * part - 90); p.style = Paint.Style.FILL; p.color = TEXT; c.drawCircle(cx + r * cos(a).toFloat(), cy + r * sin(a).toFloat(), r * .1f, p)
-        p.typeface = Typeface.create("sans-serif-light", Typeface.NORMAL); p.textAlign = Paint.Align.CENTER; p.textSize = r * .56f; p.fontFeatureSettings = "tnum"
-        c.drawText(String.format(Locale.ROOT, "%02d:%02d", hour, minute), cx, cy + r * .13f, p)
-        p.typeface = Typeface.DEFAULT; p.textSize = r * .105f; p.color = DIM
-        c.drawText(java.text.DateFormat.getDateInstance(java.text.DateFormat.FULL).format(now.time), cx, cy + r * .4f, p)
+}
+
+/** Hình nền, ẩn khi có cửa sổ vì khi đó engine tự ghép bản của nó. */
+class WallView(c: Context) : View(c) {
+    private val p = Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG); private val to = RectF()
+    var picture: Bitmap? = null; set(b) { field = b; invalidate() }
+    override fun onDraw(c: Canvas) { val b = picture ?: return; to.set(0f, 0f, width.toFloat(), height.toFloat()); c.drawBitmap(b, null, to, p) }
+}
+
+/** Ba vòng: pin, bộ nhớ, ổ C:. */
+class Rings(c: Context) : View(c) {
+    private val p = Paint(Paint.ANTI_ALIAS_FLAG); private val d = resources.displayMetrics.density; private val part = FloatArray(3)
+    private val names = arrayOf(Look.t("Pin", "Battery"), "RAM", Look.t("Ổ C:", "Drive C:")); private val hue = intArrayOf(0xFF6BE58A.toInt(), 0xFF5AD8F0.toInt(), 0xFFFFC163.toInt())
+    fun read(c: Context) {
+        part[0] = c.getSystemService(android.os.BatteryManager::class.java).getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY).coerceIn(0, 100) / 100f
+        val m = android.app.ActivityManager.MemoryInfo().also { c.getSystemService(android.app.ActivityManager::class.java).getMemoryInfo(it) }; part[1] = 1 - m.availMem.toFloat() / m.totalMem
+        val s = android.os.StatFs(c.filesDir.path); part[2] = 1 - s.availableBytes.toFloat() / s.totalBytes
+        contentDescription = names.indices.joinToString { "${names[it]} ${(part[it] * 100).toInt()}%" }; invalidate()
     }
-    fun letter(name: String, size: Int): Bitmap { // chương trình không có biểu tượng
-        val b = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888); val c = Canvas(b); val p = Paint(Paint.ANTI_ALIAS_FLAG)
-        p.color = 0xFF24302F.toInt(); c.drawRoundRect(0f, 0f, size.toFloat(), size.toFloat(), size * .22f, size * .22f, p)
-        p.color = TEAL; p.textSize = size * .5f; p.textAlign = Paint.Align.CENTER; p.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-        c.drawText((name.firstOrNull { it.isLetterOrDigit() } ?: 'V').uppercase(), size / 2f, size / 2f - (p.ascent() + p.descent()) / 2, p)
-        return b
+    override fun onDraw(c: Canvas) {
+        val r = 20 * d
+        for (i in 0..2) { val x = width * (i * 2 + 1) / 6f; val y = height * .43f
+            p.style = Paint.Style.STROKE; p.strokeWidth = 5 * d; p.strokeCap = Paint.Cap.ROUND; p.color = 0x38FFFFFF; c.drawCircle(x, y, r, p); p.color = hue[i]; c.drawArc(x - r, y - r, x + r, y + r, -90f, 360 * part[i], false, p)
+            p.style = Paint.Style.FILL; p.textAlign = Paint.Align.CENTER; p.color = -1; p.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL); p.textSize = 12.5f * d; c.drawText("${(part[i] * 100).toInt()}", x, y + 4.5f * d, p)
+            p.textSize = 11 * d; p.color = 0xD9FFFFFF.toInt(); c.drawText(names[i], x, y + r + 15 * d, p) }
     }
 }
 
-/** Hình nền ở độ nét thật của máy, chỉ hiện khi chưa có cửa sổ nào. */
-class WallView(c: Context) : View(c) {
-    override fun onDraw(c: Canvas) = Look.wall(c, width, height, Calendar.getInstance())
+/** Nút đỏ đóng cửa sổ. */
+class CloseDot(c: Context, label: String) : View(c) {
+    private val p = Paint(Paint.ANTI_ALIAS_FLAG); private val d = resources.displayMetrics.density
+    init { contentDescription = label; isClickable = true }
+    override fun drawableStateChanged() { super.drawableStateChanged(); invalidate() }
+    override fun onDraw(c: Canvas) {
+        val x = width / 2f + 2 * d; val y = height / 2f; val r = 7.5f * d; p.style = Paint.Style.FILL; p.color = if (isPressed) 0xFFC9443C.toInt() else 0xFFFF5F57.toInt(); c.drawCircle(x, y, r, p)
+        p.style = Paint.Style.STROKE; p.strokeWidth = 1.4f * d; p.strokeCap = Paint.Cap.ROUND; p.color = 0x99500000.toInt(); val k = 2.7f * d; c.drawLine(x - k, y - k, x + k, y + k, p); c.drawLine(x + k, y - k, x - k, y + k, p)
+    }
 }
 
 /** Nút hình vẽ nét, cùng độ dày. */
 class Glyph(c: Context, private val kind: Kind, label: String) : View(c) {
-    enum class Kind { START, FILES, KEYS, WINDOWS, BACK, GEAR, POWER, PLUS, CLOSE, FOLDER, FILE }
+    enum class Kind { START, FILES, KEYS, WINDOWS, BACK, GEAR, POWER, PLUS, CLOSE, FOLDER, FILE, FIND }
     private val p = Paint(Paint.ANTI_ALIAS_FLAG)
     var tint = Look.TEXT; set(v) { field = v; invalidate() }
     init { contentDescription = label; isClickable = true; background = Look.press(12 * resources.displayMetrics.density) }
@@ -110,6 +114,7 @@ class Glyph(c: Context, private val kind: Kind, label: String) : View(c) {
             Kind.KEYS -> { r(-11f, -7f, 11f, 7f, 2.5f); for (i in -2..2) l(i * 3.7f, -2.5f, i * 3.7f + .1f, -2.5f); l(-5f, 3f, 5f, 3f) }
             Kind.WINDOWS -> { r(-9f, -5f, 5f, 8f, 2f); l(-4f, -8.5f, 9f, -8.5f, 9f, 3.5f) }
             Kind.BACK -> l(3f, -7f, -4f, 0f, 3f, 7f)
+            Kind.FIND -> { c.drawCircle(x - 1.5f * u, y - 1.5f * u, 6 * u, p); l(3.2f, 3.2f, 7.5f, 7.5f) }
             Kind.PLUS -> { l(-7f, 0f, 7f, 0f); l(0f, -7f, 0f, 7f) }
             Kind.CLOSE -> { l(-6f, -6f, 6f, 6f); l(6f, -6f, -6f, 6f) }
             Kind.GEAR -> { l(-9f, -5f, 9f, -5f); l(-9f, 5f, 9f, 5f); p.style = Paint.Style.FILL; c.drawCircle(x + 3 * u, y - 5 * u, 3.2f * u, p); c.drawCircle(x - 3 * u, y + 5 * u, 3.2f * u, p) }
