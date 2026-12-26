@@ -152,6 +152,8 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
         }
     }
     private var shown = false
+    private var plugged: (() -> Unit)? = null
+    private val plug = object : BroadcastReceiver() { override fun onReceive(c: Context?, i: Intent?) { plugged?.invoke() } }
     private val minute = object : BroadcastReceiver() { override fun onReceive(c: Context?, i: Intent?) = tick() }
     private var clock: TextView? = null; private var bigTime: TextView? = null; private var bigDay: TextView? = null
     private fun tick() {
@@ -495,6 +497,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
         line(t("Bộ nhớ", "Memory"), t("Còn trống %.1f GB trên %.1f GB", "%.1f GB free of %.1f GB").format(m.availMem / 1073741824f, m.totalMem / 1073741824f), android.widget.Space(this))
         if (host != null) line(t("Game và engine", "Games and engine"), t("Kho game, engine cho từng game, đồ hoạ, bộ nhớ.", "Library, engine per game, graphics, memory."), text(t("Mở", "Open"), 13.5f, Look.TEXT, true).apply { gravity = Gravity.CENTER; setPadding(dp(18), dp(9), dp(18), dp(9)); background = Look.press(dp(12).toFloat(), Look.round(0x24FFFFFF, dp(12).toFloat())); setOnClickListener { openHost("settings") } })
         val d = android.os.StatFs(filesDir.path); line(t("Ổ C:", "Drive C:"), t("Còn trống %.0f GB", "%.0f GB free").format(d.availableBytes / 1073741824f), android.widget.Space(this))
+        otg(::line)
         line(t("Máy này", "This PC"), "${Build.MODEL}, Android ${Build.VERSION.RELEASE}, Vigil Engine, $wide × $high", android.widget.Space(this))
         }
         var at = 0; lateinit var go: (Int) -> Unit
@@ -505,6 +508,25 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
         pages.forEachIndexed { i, n -> side.addView(text(n, 14f).apply { gravity = Gravity.CENTER_VERTICAL; maxLines = 1; setPadding(dp(12), 0, dp(8), 0); setOnClickListener { go(i) } }, LinearLayout.LayoutParams(-1, dp(44))) }
         v.addView(LinearLayout(this).apply { addView(ScrollView(context).apply { isVerticalScrollBarEnabled = false; addView(side) }, LinearLayout.LayoutParams(dp(150), -1)); addView(scroll, LinearLayout.LayoutParams(0, -1, 1f)) }, LinearLayout.LayoutParams(-1, 0, 1f))
         go(1)
+    }
+    /** Ổ và thiết bị cắm qua OTG, kèm chương trình đang dùng ổ. */
+    private fun otg(line: (String, String, View) -> Unit) {
+        val gb = { n: Long -> "%.0f".format(n / 1073741824f) }
+        val found = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.END }
+        line(t("Thiết bị OTG", "OTG devices"), t("Ổ rời, tay cầm, chuột, bàn phím đang cắm vào máy.", "Drives, gamepads, mice and keyboards plugged into this device."), found)
+        fun read() { worker.execute {
+            val disks = Otg.disks(this); val more = Otg.gadgets(this)
+            runOnUiThread { found.removeAllViews()
+                fun row(a: String, b: String, live: Boolean) { found.addView(text(a, 14f, Look.TEXT, true).apply { gravity = Gravity.END; maxLines = 1; ellipsize = TextUtils.TruncateAt.END; maxWidth = dp(260); setPadding(0, dp(4), 0, 0) }); if (b.isNotEmpty()) found.addView(text(b, 12.5f, if (live) Look.TEAL else Look.DIM).apply { gravity = Gravity.END; maxWidth = dp(260) }) }
+                for (d in disks) {
+                    val size = if (d.dir == null) t("Đang cắm, chưa đọc được", "Plugged in, not readable yet") else t("Còn trống ${gb(d.free)} / ${gb(d.total)} GB", "${gb(d.free)} of ${gb(d.total)} GB free")
+                    row(d.name, size + if (d.by.isNotEmpty()) t(". Đang mở: ", ". In use: ") + d.by.joinToString() else if (d.dir != null) t(". Chưa dùng", ". Not in use") else "", d.by.isNotEmpty())
+                }
+                for (n in more) row(n, t("Đang cắm", "Plugged in"), false)
+                if (disks.isEmpty() && more.isEmpty()) found.addView(text(t("Chưa cắm gì", "Nothing plugged in"), 13.5f, Look.DIM))
+            } } }
+        plugged = { if (found.isAttachedToWindow) read() }
+        read()
     }
     private fun head(v: LinearLayout, title: String, back: (() -> Unit)?): TextView { // nút đỏ đóng ở góc trái như macOS
         val label = text(title, 15f, Look.TEXT, true).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.START; gravity = Gravity.CENTER }
@@ -518,7 +540,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
     // ---- Tệp ----
     private fun openFiles(from: File): Unit = openSheet("files", dp(720), dp(400)) { v ->
         var here = from; var held: Pair<File, Boolean>? = null; lateinit var go: (File) -> Unit
-        val places = listOf(t("Ổ C:", "Drive C:") to Store.root(this), t("Game", "Games") to Store.games(this), t("Từ máy tính", "From computer") to Store.outside(this), t("Điện thoại", "Phone") to android.os.Environment.getExternalStorageDirectory()) + Store.folders(this).map { it.name to it }
+        val places = listOf(t("Ổ C:", "Drive C:") to Store.root(this), t("Game", "Games") to Store.games(this), t("Từ máy tính", "From computer") to Store.outside(this), t("Điện thoại", "Phone") to android.os.Environment.getExternalStorageDirectory()) + Otg.places(this) + Store.folders(this).map { it.name to it }
         val label = head(v, "", null)
         val list = ListView(this).apply { divider = null; isVerticalScrollBarEnabled = false; selector = ColorDrawable(0); setPadding(dp(4), 0, dp(10), dp(10)); clipToPadding = false }
         val none = text("", 14f, Look.DIM).apply { gravity = Gravity.CENTER; setPadding(dp(30), 0, dp(30), 0) }
@@ -602,10 +624,13 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
         else @Suppress("DEPRECATION") { window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_LAYOUT_STABLE or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION }
     }
     override fun onNewIntent(i: Intent?) { super.onNewIntent(i); i?.getStringExtra(RUN)?.let { run(Program(Programs.tidy(File(it).nameWithoutExtension), File(it)), false) } }
-    override fun onStart() { super.onStart(); leaving = false; full?.let { m -> full = null; box.postDelayed({ m.close() }, 80) }; shown = true; registerReceiver(minute, IntentFilter(Intent.ACTION_TIME_TICK)); tick(); box.post(peek) }
+    override fun onStart() { super.onStart(); leaving = false; full?.let { m -> full = null; box.postDelayed({ m.close() }, 80) }; shown = true; registerReceiver(minute, IntentFilter(Intent.ACTION_TIME_TICK))
+        registerReceiver(plug, IntentFilter(android.hardware.usb.UsbManager.ACTION_USB_DEVICE_ATTACHED).apply { addAction(android.hardware.usb.UsbManager.ACTION_USB_DEVICE_DETACHED) })
+        registerReceiver(plug, IntentFilter(Intent.ACTION_MEDIA_MOUNTED).apply { addAction(Intent.ACTION_MEDIA_REMOVED); addAction(Intent.ACTION_MEDIA_UNMOUNTED); addAction(Intent.ACTION_MEDIA_BAD_REMOVAL); addDataScheme("file") })
+        tick(); box.post(peek) }
     override fun onResume() { super.onResume(); hosted = false; if (ready) worker.execute { reload(); explain() } else worker.execute { explain() } }
     override fun onStop() {
-        shown = false; unregisterReceiver(minute); super.onStop()
+        shown = false; unregisterReceiver(minute); unregisterReceiver(plug); super.onStop()
         if (leaving || hosted) box.postDelayed({ if ((leaving || hosted) && Engine.deskAlive() == 0) { stopService(Intent(this, DeskKeep::class.java)); android.os.Process.killProcess(android.os.Process.myPid()) } }, 2000) // vào game một mình: trả hết RAM của màn hình nền, Android dựng lại khi quay về
     }
     override fun onTrimMemory(level: Int) { super.onTrimMemory(level); if (level >= TRIM_MEMORY_UI_HIDDEN) pics.evictAll() }
