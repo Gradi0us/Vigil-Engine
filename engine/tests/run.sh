@@ -193,6 +193,8 @@ if { coi 3d || coi arm3d; } && [ -s "$G/d11.exe" ] && [ -f "$ICD" ]; then # lớ
     VIGIL_STATS=1 VIGIL_OPT='gpu.tile=1;gpu.nap=0;gpu.gop=0' ve d12.tile $X "$G/d12.exe"
 gcc -std=gnu11 -O2 -I. -I../core -o "$T/vk_thu" tests/vk_thu.c d3d_vk.c d3d_bc.c d3d_clip.c bo_nho.c dieu_phoi.c toi_uu.c decode.c ../core/nhip.c -lpthread -ldl -lm > "$T/vk_thu.dung" 2>&1 &&
     "$T/vk_thu" > "$T/vk_thu.txt" 2>&1 && ok "vk_thu: $(tail -1 "$T/vk_thu.txt")" || { no vk_thu; grep -aE "HỎNG|error" "$T/vk_thu.txt" "$T/vk_thu.dung" | head -5; }
+make OUT="$T" "$T/net_thu" > "$T/net_thu.dung" 2>&1 &&
+    timeout 100 "$T/net_thu" > "$T/net_thu.txt" 2>&1 && ok "net_thu: $(tail -1 "$T/net_thu.txt")" || { no net_thu; tail -5 "$T/net_thu.dung" "$T/net_thu.txt"; }
 VIGIL_VK_WSI=driver timeout 100 "$T/vk_thu" > "$T/vk_wsi.txt" 2>&1 && ok "swapchain của driver: $(tail -1 "$T/vk_wsi.txt")" || { no "swapchain của driver"; grep -a HỎNG "$T/vk_wsi.txt" | head -5; }
     # Các guest này cũng thử GDeflate, effect, trộn đỉnh, LOD, indirect và HLSL.
     for n in hlsl dxgi d8 d9 d10 d11 d12 d3dx d2d gl luoi; do ve "$n.x64" $X "$G/$n.exe"; done

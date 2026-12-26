@@ -21,6 +21,15 @@ VKGUEST = vkinfo vkcube d3d11cube d3d11luong d3d12cube d3d9cube d9 d10 d11 d12 d
 W32     = d2d_32 sys_32 sec_32 net_32 dxgi_32 w32_eh w32_cpp w32_crt w32_gui w32_thr w32_use d9_32 d8_32 d3dx_32 hlsl_32 dialog_32 msi_32 files_32 luoi_32 threads_32 gl_32 gdip_32 chu_32 d10_32 d11_32 mf_32 snd_32 com_32 driver_32 # EXE 32 bit, cần gcc-mingw-w64-i686 và g++-mingw-w64-i686
 
 all: $(OUT)/vigil-run
+
+NET_SRC = tests/net_thu.c d3d_vk.c d3d_bc.c d3d_clip.c bo_nho.c dieu_phoi.c toi_uu.c decode.c ../core/nhip.c
+.PHONY: net_thu
+net_thu: $(OUT)/net_thu
+	VIGIL_VK_WSI=driver $(OUT)/net_thu
+
+$(OUT)/net_thu: $(NET_SRC) d3d_net.inc d3d_net_spv.h $(wildcard *.h ../core/*.h)
+	mkdir -p $(OUT)
+	$(CC) -std=gnu11 -O2 -Wall -Wextra -I. -I../core $(VKINC) -o $@ $(NET_SRC) -lpthread -ldl -lm
 arm64: $(OUT)/vigil-run-arm64
 guest: $(GUEST:%=$(OUT)/guest/%.exe)
 vkguest: $(VKGUEST:%=$(OUT)/guest/%.exe) # cần libvulkan-dev để có vulkan_core.h

@@ -549,7 +549,7 @@ M(sc, GetMatrixTransform) { S; if (!arg(c, 1)) return E_INVALIDARG; memcpy(P(voi
 M(sc, GetCurrentBackBufferIndex) { S; return s->cur; }
 static bool space_ok(const Chain *s, u32 cs) { return s->d.fmt == 10 ? cs == 1 || cs == 0 : cs == 0; } // SDR: RGB gamma 2.2, và scRGB cho ảnh số thực
 M(sc, CheckColorSpaceSupport) { S; if (!P(u32, 2)) return E_INVALIDARG; *P(u32, 2) = space_ok(s, U32(1)); return D3D_OK; }
-M(sc, SetColorSpace1) { S; if (!space_ok(s, U32(1))) return E_INVALIDARG; s->space = U32(1); return D3D_OK; }
+M(sc, SetColorSpace1) { S; if (!space_ok(s, U32(1))) return E_INVALIDARG; s->space = U32(1); swap_scrgb(s->swap, s->space == 1); return D3D_OK; }
 M(sc, SetHDRMetaData) { const u32 t = U32(1); if (t > 2 || (t && !arg(c, 3))) return E_INVALIDARG; return D3D_OK; } // màn hình SDR: nhận rồi bỏ qua như Windows
 
 static u32 chain_new(Factory *f, void *device, u64 hwnd, const Desc1 *d, const DescFull *full, Chain **out) {

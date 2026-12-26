@@ -1,0 +1,251 @@
+// Đọc lại swapchain headless ngay trước khi trình, đối chiếu với CPU.
+#include "../d3d.h"
+#include "../toi_uu.h"
+#include <math.h>
+
+bool trace_api;
+__thread Thread *self;
+char vg_root[1024];
+u64 dvk_memory_used(void);
+enum { N = 24, MAX_W = 72, MAX_H = 48 };
+static int width = 48, height = 48, shown;
+static Dev *d;
+static VkCommandPool pool;
+static VkCommandBuffer cmd;
+static VkBuffer buf;
+static GpuMem mem;
+static VkFormat output;
+static PFN_vkQueuePresentKHR present;
+static PFN_vkCreateSwapchainKHR create;
+static PFN_vkCreateGraphicsPipelines build;
+static int builds;
+static bool reject;
+static u32 input[N*N], pixels[MAX_W*MAX_H], original[MAX_W*MAX_H];
+#define REQUIRE(x) do { if (!(x)) { fprintf(stderr, "HỎNG dòng %d: %s\n", __LINE__, #x); exit(1); } } while (0)
+#define VK_OK(x) REQUIRE((x) == VK_SUCCESS)
+
+void log_api(const char *f, ...) { (void)f; }
+bool gui_client_size(u64 h, int *w, int *g) { *w = width; *g = height; return h == 1; }
+bool gui_present_image(u64 h, const u32 *p, int w, int g, int pitch) {
+    (void)h; (void)p; (void)w; (void)g; (void)pitch; return false;
+}
+bool thread_start_host(void (*fn)(void *), void *arg) { (void)fn; (void)arg; return false; }
+
+static VkResult VKAPI_PTR count_build(VkDevice h, VkPipelineCache cache, u32 count,
+        const VkGraphicsPipelineCreateInfo *ci, const VkAllocationCallbacks *a, VkPipeline *out) {
+    builds++;
+    if (reject) { *out = VK_NULL_HANDLE; return VK_ERROR_OUT_OF_DEVICE_MEMORY; }
+    return build(h, cache, count, ci, a, out);
+}
+static void begin(void) {
+    VK_OK(d->vkResetCommandPool(d->h, pool, 0));
+    VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    VK_OK(d->vkBeginCommandBuffer(cmd, &bi));
+}
+static void finish(void) {
+    VK_OK(d->vkEndCommandBuffer(cmd));
+    VkCommandBufferSubmitInfo cs = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cmd };
+    VkSubmitInfo2 si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .commandBufferInfoCount = 1, .pCommandBufferInfos = &cs };
+    VK_OK(d->vkQueueSubmit2(d->queue, 1, &si, 0));
+    VK_OK(d->vkQueueWaitIdle(d->queue));
+}
+static void transition(VkImage im, VkImageLayout a, VkImageLayout b) {
+    VkImageMemoryBarrier2 mb = { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, .image = im,
+        .oldLayout = a, .newLayout = b, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+        .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT };
+    VkDependencyInfo di = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &mb };
+    d->vkCmdPipelineBarrier2(cmd, &di);
+}
+static VkResult VKAPI_PTR capture_chain(VkDevice h, const VkSwapchainCreateInfoKHR *ci, const VkAllocationCallbacks *a, VkSwapchainKHR *out) {
+    VkSwapchainCreateInfoKHR i = *ci;
+    REQUIRE(i.imageExtent.width == (u32)width && i.imageExtent.height == (u32)height);
+    i.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    output = i.imageFormat;
+    return create(h, &i, a, out);
+}
+static VkResult VKAPI_PTR capture(VkQueue q, const VkPresentInfoKHR *p) {
+    VkImage images[8]; u32 count = 8;
+    VK_OK(d->vkGetSwapchainImagesKHR(d->h, p->pSwapchains[0], &count, images));
+    VkImage im = images[p->pImageIndices[0]];
+    VK_OK(d->vkQueueWaitIdle(q));
+    begin();
+    transition(im, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    VkBufferImageCopy2 z = { .sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2, .imageSubresource = { 1, 0, 0, 1 }, .imageExtent = { width, height, 1 } };
+    VkCopyImageToBufferInfo2 copy = { .sType = VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2,
+        .srcImage = im, .srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, .dstBuffer = buf, .regionCount = 1, .pRegions = &z };
+    d->vkCmdCopyImageToBuffer2(cmd, &copy);
+    transition(im, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+    VkMemoryBarrier2 host = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+        .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT, .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT, .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT };
+    VkDependencyInfo di = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &host };
+    d->vkCmdPipelineBarrier2(cmd, &di);
+    finish();
+    if (!mem.coherent) {
+        VkMappedMemoryRange range = { .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = mem.mem, .offset = mem.off, .size = mem.size };
+        VK_OK(d->vkInvalidateMappedMemoryRanges(d->h, 1, &range));
+    }
+    memcpy(pixels, mem.map, width*height*4);
+    shown++;
+    return present(q, p);
+}
+
+static VkImage upload(VkFormat fmt, GpuMem *m) {
+    VkImageCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = fmt,
+        .extent = { N, N, 1 }, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
+        .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT };
+    VkImage im;
+    VK_OK(d->vkCreateImage(d->h, &ci, NULL, &im));
+    VkImageMemoryRequirementsInfo2 qi = { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2, .image = im };
+    VkMemoryRequirements2 req = { .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2 };
+    d->vkGetImageMemoryRequirements2(d->h, &qi, &req);
+    REQUIRE(gpu_alloc(d, &req.memoryRequirements, MEM_GPU, false, false, 0, 0, m));
+    VkBindImageMemoryInfo bind = { .sType = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO, .image = im, .memory = m->mem, .memoryOffset = m->off };
+    VK_OK(d->vkBindImageMemory2(d->h, 1, &bind));
+    begin();
+    d->vkCmdUpdateBuffer(cmd, buf, 0, sizeof(input), input);
+    VkMemoryBarrier2 mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT, .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT };
+    VkDependencyInfo di = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb };
+    d->vkCmdPipelineBarrier2(cmd, &di);
+    transition(im, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+    VkBufferImageCopy2 z = { .sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2, .imageSubresource = { 1, 0, 0, 1 }, .imageExtent = { N, N, 1 } };
+    VkCopyBufferToImageInfo2 copy = { .sType = VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2,
+        .srcBuffer = buf, .dstImage = im, .dstImageLayout = VK_IMAGE_LAYOUT_GENERAL, .regionCount = 1, .pRegions = &z };
+    d->vkCmdCopyBufferToImage2(cmd, &copy);
+    finish();
+    return im;
+}
+
+static double texel(int x, int y, bool srgb) {
+    x = x < 0 ? 0 : x >= N ? N-1 : x;
+    y = y < 0 ? 0 : y >= N ? N-1 : y;
+    double c = (input[y*N+x] & 255)/255.;
+    return !srgb ? c : c <= .04045 ? c/12.92 : pow((c+.055)/1.055, 2.4);
+}
+static double sample_at(double x, double y, bool srgb) {
+    int i = floor(x), j = floor(y);
+    double u = x-i, v = y-j;
+    double c = (1-v)*((1-u)*texel(i,j,srgb)+u*texel(i+1,j,srgb)) +
+        v*((1-u)*texel(i,j+1,srgb)+u*texel(i+1,j+1,srgb));
+    return !srgb ? c : c <= .0031308 ? 12.92*c : 1.055*pow(c,1/2.4)-.055;
+}
+static double ramp(double a, double b, double x) {
+    double t = fmin(1, fmax(0, (x-a)/(b-a)));
+    return t*t*(3-2*t);
+}
+static double verify(int level, bool srgb, int pattern, double *contrast) {
+    double total = 0;
+    *contrast = 0;
+    for (int j = 0; j < height; j++) for (int i = 0; i < width; i++) {
+        double x = (i+.5)*N/width-.5, y = (j+.5)*N/height-.5;
+        double c = sample_at(x,y,srgb), lo = c, hi = c, sum = 0;
+        double p[] = { sample_at(x-1,y,srgb), sample_at(x+1,y,srgb), sample_at(x,y-1,srgb), sample_at(x,y+1,srgb) };
+        for (int k = 0; k < 4; k++) { lo = fmin(lo,p[k]); hi = fmax(hi,p[k]); sum += p[k]; }
+        double gain = level == 2 ? .85 : level == 1 ? .45 : 0;
+        double w = ramp(.008,.04,hi-lo)*(1-ramp(.2,.55,hi-lo));
+        double want = fmin(hi, fmax(lo, c + gain*w*(c-sum/4)));
+        u32 rgba = pixels[j*width+i];
+        int value = rgba & 255;
+        REQUIRE((rgba >> 24) == 189 && ((rgba >> 8) & 255) == (u32)value && ((rgba >> 16) & 255) == (u32)value);
+        REQUIRE(value >= lround(255*lo)-1 && value <= lround(255*hi)+1);
+        REQUIRE(labs(value-lround(255*want)) <= (pattern == 1 ? 3 : 1));
+        total += value;
+        *contrast += fabs(value-128.);
+    }
+    return total/(width*height);
+}
+static double exercise(int pattern, bool srgb) {
+    for (int y = 0; y < N; y++) for (int x = 0; x < N; x++) {
+        int value = pattern == 0 ? 106 : pattern == 1 ? ((x/3+y/3)%2 ? 144 : 112) :
+            ((x == 6 || x == 15 || (x > 6 && x < 15 && y == 12)) && y >= 3 && y <= 20 ? 0 : 255);
+        input[y*N+x] = 0xbd000000u | value*0x010101u;
+    }
+    VkFormat fmt = srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+    GpuMem m;
+    VkImage im = upload(fmt, &m);
+    Swap *s = swap_new(d, 1);
+    REQUIRE(s);
+    width = height = pattern == 2 ? N : 48;
+    int before = shown, old_builds = builds;
+    REQUIRE(!swap_present(s, im, VK_IMAGE_LAYOUT_GENERAL, fmt, N, N, 1));
+    REQUIRE(shown == before+1);
+    REQUIRE(output == VK_FORMAT_B8G8R8A8_UNORM || output == VK_FORMAT_R8G8B8A8_UNORM ||
+        output == VK_FORMAT_B8G8R8A8_SRGB || output == VK_FORMAT_R8G8B8A8_SRGB);
+    memcpy(original, pixels, sizeof(original));
+    int levels[] = {0,1,2,1,2,0,2};
+    double contrast[3] = {0}, mean = 0;
+    for (int i = 0; i < 7; i++) {
+        int level = levels[i];
+        char line[] = "hinh.net=0"; line[9] += level;
+        opt_live(line);
+        REQUIRE(image_level[IMAGE_NET] == level);
+        if (i == 6 && pattern == 1) width = MAX_W;
+        REQUIRE(!swap_present_image(s, im, VK_IMAGE_LAYOUT_GENERAL, fmt, N, N, 1, true, 1));
+        REQUIRE(shown == before+i+2);
+        if (i == 0) REQUIRE(builds == old_builds);
+        if (i == 1) REQUIRE(builds == old_builds+1);
+        if (!level) REQUIRE(!memcmp(original, pixels, width*height*4));
+        double avg = verify(level, srgb, pattern, &contrast[level]);
+        if (i == 2) {
+            mean = avg;
+            if (pattern == 1) REQUIRE(contrast[2] > contrast[1] && contrast[1] > contrast[0]);
+        }
+    }
+    swap_free(s);
+    if (pattern == 1) {
+        width = 48;
+        s = swap_new(d, 1);
+        REQUIRE(s);
+        reject = true;
+        old_builds = builds;
+        for (int k = 0; k < 2; k++) {
+            REQUIRE(!swap_present_image(s, im, VK_IMAGE_LAYOUT_GENERAL, fmt, N, N, 1, true, 1));
+            REQUIRE(builds == old_builds+1 && shown == before+9+k);
+            REQUIRE(!memcmp(original, pixels, width*height*4));
+        }
+        reject = false;
+        swap_free(s);
+    }
+    d->vkDestroyImage(d->h, im, NULL); gpu_free(d, &m);
+    return mean;
+}
+
+int main(void) {
+    static Thread fake;
+    self = &fake;
+    setenv("VIGIL_VK_WSI", "driver", 1);
+    char presets[] = "tat;bat;cao", off[] = "hinh.net=2;tat";
+    opt_live(presets); REQUIRE(!image_level[IMAGE_NET]);
+    opt_live(off); REQUIRE(!image_level[IMAGE_NET]);
+    d = dev_get(); REQUIRE(d && d->vkQueuePresentKHR && d->vkCreateSwapchainKHR);
+    u64 start = dvk_memory_used();
+    present = d->vkQueuePresentKHR; create = d->vkCreateSwapchainKHR;
+    build = d->vkCreateGraphicsPipelines; d->vkCreateGraphicsPipelines = count_build;
+    d->vkQueuePresentKHR = capture; d->vkCreateSwapchainKHR = capture_chain;
+    VkCommandPoolCreateInfo pi = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = d->family };
+    VK_OK(d->vkCreateCommandPool(d->h, &pi, NULL, &pool));
+    VkCommandBufferAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .commandBufferCount = 1 };
+    VK_OK(d->vkAllocateCommandBuffers(d->h, &ai, &cmd));
+    VkBufferCreateInfo bi = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = sizeof(pixels),
+        .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT };
+    VK_OK(d->vkCreateBuffer(d->h, &bi, NULL, &buf));
+    VkBufferMemoryRequirementsInfo2 qi = { .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2, .buffer = buf };
+    VkMemoryRequirements2 req = { .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2 };
+    d->vkGetBufferMemoryRequirements2(d->h, &qi, &req);
+    REQUIRE(gpu_alloc(d, &req.memoryRequirements, MEM_READBACK, true, false, 0, 0, &mem));
+    VkBindBufferMemoryInfo bind = { .sType = VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO, .buffer = buf, .memory = mem.mem, .memoryOffset = mem.off };
+    VK_OK(d->vkBindBufferMemory2(d->h, 1, &bind));
+    for (int i = 0; i < 3; i++) {
+        double a = exercise(i, false);
+        double b = exercise(i, true);
+        REQUIRE(fabs(a-b) <= 1);
+    }
+    d->vkQueuePresentKHR = present; d->vkCreateSwapchainKHR = create;
+    d->vkCreateGraphicsPipelines = build;
+    d->vkDestroyCommandPool(d->h, pool, NULL); d->vkDestroyBuffer(d->h, buf, NULL); gpu_free(d, &mem);
+    REQUIRE(dvk_memory_used() == start);
+    printf("ĐẠT %d khung headless\n", shown);
+    return 0;
+}

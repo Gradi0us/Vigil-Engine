@@ -90,8 +90,10 @@ u64 dx_row_pitch(const DxFmt *f, u32 w); u64 dx_slice_size(const DxFmt *f, u32 w
 typedef struct Swap Swap;
 Swap *swap_new(Dev *d, u64 hwnd);                   // chọn đường: cửa sổ thật của máy (vkCreateSwapchainKHR) hay chép về rồi gui_present_image
 void swap_free(Swap *s);
+void swap_scrgb(Swap *s, bool enabled);
 // Gọi khi mọi lệnh vẽ vào src đã nộp. src đang ở `layout`, được trả về đúng layout đó. interval 0: không chờ nhịp. Trả HRESULT (0, DXGI_STATUS_OCCLUDED...).
 u32 swap_present(Swap *s, VkImage src, VkImageLayout layout, VkFormat fmt, u32 w, u32 h, int interval);
+u32 swap_present_image(Swap *s, VkImage src, VkImageLayout layout, VkFormat fmt, u32 w, u32 h, int interval, bool sampled, u32 samples);
 void d3d9_swizzle(u32 d3dfmt, u8 out[4]);           // VkComponentSwizzle cho L8, A8L8, ATI2...
 u64 dvk_memory_used(void);                          // byte GPU đã cấp
 void swap_wait_latency(Swap *s, int frames);        // chờ tới khi không quá `frames` khung đang bay

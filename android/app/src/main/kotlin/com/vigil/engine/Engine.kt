@@ -34,7 +34,8 @@ object Engine {
     @JvmStatic external fun gaps(out: FloatArray): Int
     @JvmStatic external fun hint(on: Boolean, frameNs: Long): Int
     @JvmStatic external fun opts(): ByteArray?
-    @JvmStatic external fun optSet(name: String, on: Boolean): Boolean
+    @JvmStatic external fun optSet(name: String, level: Int): Boolean
+    fun optSet(name: String, on: Boolean) = optSet(name, if (on) 1 else 0)
     @JvmStatic external fun optReport(): ByteArray?
     @JvmStatic external fun sound(): IntArray?
     // Màn hình nền (DesktopActivity)

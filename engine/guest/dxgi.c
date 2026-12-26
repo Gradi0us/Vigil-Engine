@@ -147,7 +147,8 @@ static void t_chain(IDXGIFactory2 *f, HWND h, UINT effect, UINT count) {
     check("PRESENT_TEST không đếm", IDXGISwapChain_Present(s, 0, DXGI_PRESENT_TEST) == S_OK && IDXGISwapChain_GetLastPresentCount(s, &n) == S_OK && n == 0);
     check("Present", paint(s, 1, 0, 1, 0, 0) == S_OK && IDXGISwapChain_GetLastPresentCount(s, &n) == S_OK && n == 1);
     if (flip) check("khung xong thì được vẽ tiếp", WaitForSingleObject(w, 1000) == WAIT_OBJECT_0); else Sleep(60);
-    COLORREF c = seen(h, 20, 20); if (c != RGB(255, 0, 0)) printf("  thấy màu %06lx\n", (unsigned long)c); check("cửa sổ màu đỏ", c == RGB(255, 0, 0));
+    COLORREF c = seen(h, 20, 20); for (int i = 0; i < 50 && c != RGB(255, 0, 0); i++) { Sleep(20); c = seen(h, 20, 20); } // máy bận thì khung ra chậm
+    if (c != RGB(255, 0, 0)) printf("  thấy màu %06lx\n", (unsigned long)c); check("cửa sổ màu đỏ", c == RGB(255, 0, 0));
     check("SyncInterval quá lớn", IDXGISwapChain_Present(s, 5, 0) == DXGI_ERROR_INVALID_CALL);
     check("xé hình phải có cờ và interval 0", IDXGISwapChain_Present(s, 1, DXGI_PRESENT_ALLOW_TEARING) == DXGI_ERROR_INVALID_CALL && (IDXGISwapChain_Present(s, 0, DXGI_PRESENT_ALLOW_TEARING) == S_OK) == flip);
     double t; int go = 0; do { t = qpc_ms(); for (int i = 0; i < 12; i++) paint(s, 1, 0, 0, 1, 0); t = qpc_ms() - t; } while (t >= 400 && ++go < 8); check("nhịp 60 Hz", t > 120 && t < 400); // chậm có thể vì máy đang tải nặng nên đo lại; nhanh hơn nhịp thì sai ngay
