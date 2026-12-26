@@ -187,19 +187,20 @@ static bool source_hash(const CacheSpan *s, u32 n, bool (*readable)(u64), u64 *o
 }
 bool cache_find(u64 rip, u32 tso_, bool (*readable)(u64), Cached *o) {
     Store *f = file_of(rip);
-    if (!f || !f->index) return false;
+    if (!f || !f->index) { jit_note(JR_NOFILE); return false; }
     u32 at = 0;
     for (u32 k = spot(rip, tso_); f->index[k & f->mask]; k++) {
         const Head *h = (const Head *)(f->map + f->index[k & f->mask] - 1);
         if (h->rip == rip && h->tso == tso_) { at = f->index[k & f->mask]; break; }
     }
-    if (!at) return false;
+    if (!at) { jit_note(JR_NOKEY); return false; }
     const Head *h = (const Head *)(f->map + at - 1); const u8 *p = (const u8 *)(h + 1); u64 s;
-    if (!sane(h, f->room - (at - 1))) return false;             // tệp có thể bị người khác sửa sau khi đọc mục lục
+    if (!sane(h, f->room - (at - 1))) { jit_note(JR_CORRUPT); return false; }             // tệp có thể bị người khác sửa sau khi đọc mục lục
     *o = (Cached){ .rip = rip, .fd = f->fd, .offset = (u32)(p - f->map) + h->pad, .code = p + h->pad, .bytes = h->bytes, .hot = h->hot, .slots = h->slots, .nslot = h->nslot, .nspan = h->nspan, .nfix = h->nfix, .nlink = h->nlink, .tso = h->tso, .odd = h->odd };
     o->span = (const CacheSpan *)(o->code + h->bytes); o->fix = (const CacheFix *)(o->span + h->nspan); o->link = (const CacheLink *)(o->fix + h->nfix);
-    if (cache_hash(3, p, h->size - sizeof *h) != h->body) return false;
-    if (!source_hash(o->span, h->nspan, readable, &s) || s != h->source) return false;
+    if (cache_hash(3, p, h->size - sizeof *h) != h->body) { jit_note(JR_CORRUPT); return false; }
+    if (!source_hash(o->span, h->nspan, readable, &s)) { jit_note(JR_UNREADABLE); return false; }
+    if (s != h->source) { jit_note(JR_CHANGED); return false; }
     atomic_fetch_add_explicit(&cache_hits, 1, memory_order_relaxed);
     return true;
 }

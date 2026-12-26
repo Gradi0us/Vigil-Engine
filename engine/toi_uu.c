@@ -8,6 +8,9 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+CsSample *cs_samples;
+_Atomic u64 jit_reasons[JR_COUNT];
+_Atomic u64 wait_reasons[WR_COUNT];
 typedef struct { const char *name, *what; u8 def, live; } Info;
 static const Info info[OPT_COUNT] = {
 #define X(id, name, def, live, what) { name, what, def, live },
@@ -123,6 +126,10 @@ static int memory_mb(const char *key, int id) {
     return (int)n;
 }
 __attribute__((constructor)) void opt_init(void) {
+    const char *stats = getenv("VIGIL_STATS");
+    if (!cs_samples && stats && *stats && strcmp(stats, "0"))
+        cs_samples = (calloc)(CS_BUCKETS + CS_PROBES, sizeof *cs_samples);
+    opt_unit(OPT_SYNC_SHORT, "ns bớt yêu cầu ngủ");
     opt_unit(OPT_SYNC_AUDIO, "mẫu thiếu");
     opt_unit(OPT_GPU_THREAD, "lệnh xếp hàng");
     static bool done;
@@ -170,7 +177,50 @@ void man_sample(u64 gap, u64 period) {
     man_add(&display_stats, gap, period);
     pthread_mutex_unlock(&display_mu);
 }
+// Đồng bộ cách băm và độ dài dò với sample_enter trong jit.c. Ô cuối gom lượt tràn.
+void cs_sample(u64 addr, int field) {
+    CsSample *q = cs_samples + (((addr ^ (addr >> 17)) >> 3) & (CS_BUCKETS - 1));
+    for (int i = 0; i < CS_PROBES; i++, q++) {
+        u64 key = atomic_load_explicit(&q->key, memory_order_relaxed);
+        if (!key && atomic_compare_exchange_strong_explicit(&q->key, &key, addr, memory_order_relaxed, memory_order_relaxed)) break;
+        if (key == addr) break;
+        if (i == CS_PROBES - 1) { q = cs_samples + CS_BUCKETS + CS_PROBES - 1; break; }
+    }
+    atomic_fetch_add_explicit(&q->calls, 1, memory_order_relaxed);
+    if (field) atomic_fetch_add_explicit(field == 1 ? &q->busy : &q->nested, 1, memory_order_relaxed);
+}
+static void cs_summary(FILE *f) {
+    unsigned long long calls = 0, busy = 0, nested = 0, top = 0, key = 0;
+    unsigned keys = 0;
+    for (int i = 0; i < CS_BUCKETS + CS_PROBES; i++) {
+        CsSample *q = cs_samples + i;
+        u64 n = q->calls;
+        calls += n; busy += q->busy; nested += q->nested;
+        if (!q->key) continue;
+        keys++;
+        if (n > top) { top = n; key = q->key; }
+    }
+    fprintf(f, "CS Enter calls=%llu busy=%llu nested=%llu keys=%u top=%llx hits=%llu overflow=%llu\n",
+            calls, busy, nested, keys, key, top, (unsigned long long)cs_samples[CS_BUCKETS + CS_PROBES - 1].calls);
+}
 void opt_report(FILE *f) {
+    if (cs_samples) {
+        cs_summary(f);
+        static const char *const label[JR_COUNT] = {
+            "hash_hit", "look_collision", "built_by_peer", "build", "restore", "no_room",
+            "drop_range", "evict", "flush", "probe", "no_index", "no_entry", "bad_record",
+            "unreadable", "source_changed", "worker"
+        };
+        static const char *const reasons[WR_COUNT] = {
+            "futex_wait", "eagain", "wake_calls", "wake_zero", "woken", "cv", "address", "yield", "pause", "nap"
+        };
+        fputs("WAIT", f);
+        for (int i = 0; i < WR_COUNT; i++) fprintf(f, " %s=%llu", reasons[i], (unsigned long long)wait_reasons[i]);
+        fputc('\n', f);
+        fputs("JIT", f);
+        for (int i = 0; i < JR_COUNT; i++) fprintf(f, " %s=%llu", label[i], (unsigned long long)jit_reasons[i]);
+        fputc('\n', f);
+    }
     if (opt_on(OPT_SYNC_MAN)) {
         pthread_mutex_lock(&display_mu);
         ManStats s = display_stats;

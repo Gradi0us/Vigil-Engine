@@ -9,6 +9,24 @@
 #include "canh.h"
 #include <stdio.h>
 
+enum { CS_BUCKETS = 16384, CS_PROBES = 8 };
+typedef struct { _Atomic u64 key, calls, busy, nested; } CsSample;
+extern CsSample *cs_samples;
+enum JitReason { JR_HASH, JR_COLLISION, JR_RACE, JR_BUILD, JR_RESTORE, JR_NOSPACE,
+    JR_DROP, JR_EVICT, JR_FLUSH, JR_PROBE, JR_NOFILE, JR_NOKEY, JR_CORRUPT,
+    JR_UNREADABLE, JR_CHANGED, JR_QUEUE, JR_COUNT };
+extern _Atomic u64 jit_reasons[JR_COUNT];
+static inline void jit_note(enum JitReason reason) {
+    if (cs_samples) atomic_fetch_add_explicit(&jit_reasons[reason], 1, memory_order_relaxed);
+}
+void cs_sample(u64 addr, int field);
+enum WaitReason { WR_SLEEP, WR_RACE, WR_WAKE, WR_EMPTY, WR_WOKEN, WR_CV, WR_ADDR, WR_YIELD, WR_PAUSE, WR_NAP, WR_COUNT };
+extern _Atomic u64 wait_reasons[WR_COUNT];
+static inline void wait_note(enum WaitReason reason, u64 n) {
+    if (cs_samples) atomic_fetch_add_explicit(&wait_reasons[reason], n, memory_order_relaxed);
+}
+
+
 // X(mã, "tên", mặc định, đổi được giữa lúc chạy, "việc nó làm")
 #define IMAGE_SETTINGS(X) X(NET, "hinh.net", 3) \
     X(OPTICS, "hinh.optics", 5) \
@@ -71,6 +89,11 @@ void optics_frame(OpticsAuto *a, double gpu_ms, bool generated, bool compiled);
     X(CPU_D3DGATE, "cpu.cuahinh",  0, 0, "ra khỏi hàm ghi lệnh vẽ Direct3D 12 chỉ giữ thứ tự của cờ dừng, không đợi mọi lần đọc trước đó về đủ") \
     X(CPU_L3,      "cpu.l3",       0, 0, "chip có LRCPC3 thì đọc ghi véc tơ bằng LDAPUR, STLUR: vẫn đủ thứ tự x86 mà không tốn lệnh rào") \
     X(CPU_RELEASE, "cpu.nha",      1, 0, "ghi bằng STLR thay cho rào DMB rồi STR: vẫn đủ thứ tự x86, đoạn mã ghi nhiều đỡ khoảng nửa số chu kỳ") \
+    X(CPU_DEADREG, "cpu.boghi", 0, 0, "bỏ phép ghi thanh ghi chết khi cờ cũng không dùng") \
+    X(CPU_SSELOGIC,"cpu.gopsse", 0, 0, "gộp sao chép và logic SSE trên thanh ghi") \
+    X(CPU_LOOKHASH, "cpu.trabam", 0, 0, "trộn bit cao khi tra đích gián tiếp") \
+    X(CPU_BUILDTHREAD,"cpu.dichphu", 0, 0, "chuyển dựng khối hụt sang luồng dịch") \
+    X(CPU_LIGHTLOCK,"cpu.khoanhe", 0, 0, "dò khóa trước CAS và dịch TryEnter trực tiếp") \
     X(CPU_LOCK,    "cpu.khoa",     0, 0, "lấy và nhả critical section, SRW ngay trong mã dịch; tắc khóa mới gọi hàm C") \
     X(CPU_DIRECT,  "cpu.goc",      0, 0, "dịch thẳng các lệnh hệ thống và lệnh bit hay gặp, đọc thẳng ô mà hàm API một dòng trả về, thay vì gọi hàm C") \
     X(CPU_VEC,     "cpu.vecto",    0, 0, "trong một dãy chép véc tơ cùng địa chỉ gốc chỉ rào một lần; khác nơi, đọc ghi thường, gọi hàm và rẽ nhánh thì vẫn giữ đủ thứ tự") \
@@ -99,6 +122,8 @@ void optics_frame(OpticsAuto *a, double gpu_ms, bool generated, bool compiled);
     X(SYNC_AUDIO,  "nhip.tieng",   0, 0, "XAudio2 tăng đệm khi hụt và giảm dần khi đã êm") \
     X(SYNC_PACE,   "nhip.deu",     1, 1, "giãn đều lúc đưa khung lên màn hình") \
     X(SYNC_BUFFER, "nhip.dem",     0, 1, "thêm một khung đệm để CPU và GPU chạy gối nhau") \
+    X(SYNC_TAIL,   "nhip.cuoi",    0, 0, "với nhip.vai, ưu tiên nhân mạnh cho luồng vừa hoàn tất nhóm") \
+    X(SYNC_SHORT,  "nhip.ngungan", 0, 0, "với nhip.ngu, giới hạn ngủ khi quay chờ còn 25 us") \
     X(SYNC_PARK,   "nhip.ngu",     0, 1, "luồng quay vòng chờ thì cho ngủ, nhường nhân cho luồng có việc") \
     X(SYNC_ROLE,   "nhip.vai",     0, 1, "chia luồng theo sức nhân") \
     X(SYNC_CORE,   "nhip.nhan",    0, 1, "xếp luồng nặng của khung lên nhân lớn") \
@@ -158,6 +183,7 @@ void frame_submit(void);                          // một lần nộp lệnh
 int frame_depth(int wanted);                      // số khung được phép bay cùng lúc, theo nhip.dem
 i64 frame_next_time(i64 now, i64 period);         // mốc nên trình khung này, theo nhip.deu. period: chu kỳ màn hình nhân interval của game, 0 là game không muốn chờ. Không bao giờ sớm hơn now; bên gọi tự ngủ
 void frame_gpu_name(const char *name);            // tên GPU, để nhạc trưởng nhớ kết quả riêng cho từng máy
+void role_last(void);
 void core_child(void);                            // luồng mới gọi lúc bắt đầu: bỏ phần nhân thừa hưởng từ luồng đã được nhip.nhan xếp chỗ
 void frame_session(const char *exe);              // main.c gọi khi đã biết EXE và thư mục gốc
 void frame_report(FILE *f);                       // tóm tắt khung; không in gì nếu chương trình không vẽ khung nào

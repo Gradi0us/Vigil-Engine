@@ -575,8 +575,12 @@ static void branch(u32 x, u64 rip, bool spill) {
     cold[ncold++] = (Cold){ .site = s, .rip = rip, .what = C_EXIT, .nat = spill ? nat : N_NONE, .loop = loop };
 }
 static void jump_cold(u32 x, u64 to) { cold[ncold++] = (Cold){ .site = fwd(x), .what = C_JUMP, .to = to }; }
+enum { LOOK_SHIFT = 19 }; // tests/tra_map.py
+static bool hash_look, dead_reg, sse_logic;
+static u32 look_slot(u64 rip) { return (hash_look ? rip ^ (rip >> LOOK_SHIFT) : rip) & (LOOK - 1); }
 static void lookup(void) { // mã của rip trong x16 -> x17; trượt thì đi st_look
-    bf(A_UBFM, 4, TB, TA, 0, LOOK_BITS - 1);
+    if (hash_look) r3s(A_EOR | SF(8), TB, TA, TA, LSR, LOOK_SHIFT);
+    bf(A_UBFM, 4, TB, hash_look ? TB : TA, 0, LOOK_BITS - 1);
     w(A_LDST_R | 3u << 30 | 1u << 22 | 1u << 12 | TB << 16 | RLOOK << 5 | TB);
     w(A_LDST_S | 3u << 30 | 1u << 22 | (0x1f0u) << 12 | TB << 5);
     r3(A_SUBS | SF(8), ZR, 0, TA);
@@ -1295,19 +1299,59 @@ u64 api_cs_wake(Cpu *) __attribute__((weak)); u64 api_srw_wake(Cpu *) __attribut
 static void gate_to(void *fn) { lit_load(TB, (u64)fn, 0, false); lit_load(TA, at[cur], 0, false); w(branch_to(A_B, st_native)); }
 static void gate_back(void) { w(A_MOVZ | (u32)G(RAX)); pop(TA); ret_host(); }
 #define AT(n, d) (Ea){ n, -1, 0, d, true }
+u64 api_cs_missed(Cpu *) __attribute__((weak));
+static bool lock_light;
+static void sample_enter(bool nested) {
+    if (!cs_samples) return;
+    _Static_assert(sizeof(CsSample) == 32 && CS_BUCKETS == 16384, "CS hash");
+    const int p = G(RCX);
+    lit_load(0, (u64)cs_samples, 0, false);
+    r3s(A_EOR | SF(8), 1, p, p, LSR, 17); ubfx(1, 1, 3, 14);
+    r3s(A_ADD | SF(8), 0, 0, 1, LSL, 5);
+    w(A_MOVZ | CS_PROBES << 5 | 2);
+    u64 loop = here();
+    mem(0, 1, 3, 1, AT(0, 0));
+    u32 *full = fwd(cbz(8, true, 1));
+    r3(0xc8a07c00u, p, 0, 1); // CAS x1, p, [x0]
+    u32 *fresh = fwd(cbz(8, false, 1));
+    bind(full); r3(A_SUBS | SF(8), ZR, 1, p);
+    u32 *same = fwd(bcond(EQ));
+    addi(8, false, false, 0, 0, 32); addi(4, true, true, 2, 2, 1);
+    u32 *again = fwd(bcond(NE)); set_at(again, loop);
+    lit_load(0, (u64)&cs_samples[CS_BUCKETS + CS_PROBES - 1], 0, false);
+    bind(same); bind(fresh);
+    w(A_MOVZ | 1u << 5 | 1);
+    addi(8, false, false, 0, 0, 8);
+    r3(0xf8200000u, ZR, 0, 1); // STADD x1, [x0]
+    if (nested) { addi(8, false, false, 0, 0, 16); r3(0xf8200000u, ZR, 0, 1); }
+}
+static void acquired(bool attempt, bool nested) {
+    if (!attempt) { sample_enter(nested); gate_back(); return; }
+    w(A_MOVZ | 1u << 5 | (u32)G(RAX)); pop(TA); ret_host();
+}
 static bool lock_fast;                                                  // công tắc cpu.khoa
 static bool lock_api(const char *name, void *fn) {
     if (!lse || !api_cs_wake || !lock_fast) return false;
     if (!strncmp(name, "Rtl", 3)) name += 3;
     const int p = G(RCX);
-    if (!strcmp(name, "EnterCriticalSection")) {
+    bool attempt = lock_light && !strcmp(name, "TryEnterCriticalSection");
+    if (attempt || !strcmp(name, "EnterCriticalSection")) {
         cpu_ld(3, 1, offsetof(Cpu, gs)); mem(0, 1, 2, 1, AT(1, 0x48));
-        addi(8, false, false, 3, p, 8); w(A_MOVN | 0u << 5 | 0); w(A_MOVN | 1u << 5 | 2);    // -1 trống, -2 đang giữ
+        addi(8, false, false, 3, p, 8); w(A_MOVN | 0u << 5 | 0);    // -1 trống, -2 đang giữ
+        u32 *busy = NULL;
+        if (lock_light && rcpc && !attempt) {
+            w(0xb8bfc000u | 3u << 5 | 2); // LDAPR w2, [x3]
+            addi(4, false, true, ZR, 2, 1); busy = fwd(bcond(NE));
+        }
+        w(A_MOVN | 1u << 5 | 2);
         r3(A_CASAL | 2u << 30, 2, 3, 0); addi(4, false, true, ZR, 0, 1); u32 *held = fwd(bcond(NE));
-        mem(0, 0, 3, 1, AT(p, 16)); w(A_MOVZ | 1u << 5 | 2); mem(0, 0, 2, 2, AT(p, 12)); gate_back();
+        mem(0, 0, 3, 1, AT(p, 16)); w(A_MOVZ | 1u << 5 | 2); mem(0, 0, 2, 2, AT(p, 12)); acquired(attempt, false);
+        if (busy) { bind(busy); w(A_DMB_ISH); }
         bind(held); mem(0, 1, 3, 0, AT(p, 16)); r3(A_SUBS | SF(8), ZR, 0, 1); u32 *other = fwd(bcond(NE));
-        mem(0, 1, 2, 0, AT(p, 12)); addi(4, false, false, 0, 0, 1); mem(0, 0, 2, 0, AT(p, 12)); gate_back();
-        bind(other); gate_to(fn);
+        mem(0, 1, 2, 0, AT(p, 12)); addi(4, false, false, 0, 0, 1); mem(0, 0, 2, 0, AT(p, 12)); acquired(attempt, true);
+        bind(other);
+        if (attempt) gate_back();
+        else gate_to(cs_samples && api_cs_missed ? (void *)api_cs_missed : fn);
         return true;
     }
     if (!strcmp(name, "LeaveCriticalSection")) {
@@ -1319,8 +1363,13 @@ static bool lock_api(const char *name, void *fn) {
         return true;
     }
     if (!strcmp(name, "AcquireSRWLockExclusive")) {
+        u32 *busy = NULL;
+        if (lock_light && rcpc) {
+            w(0xb8bfc000u | (u32)p << 5); busy = fwd(cbz(4, true, 0));
+        }
         mov(4, 0, ZR); w(A_MOVN | 1u << 21 | 0xc000u << 5 | 2);                             // 0x3fffffff
         r3(A_CASAL | 2u << 30, 2, p, 0); u32 *held = fwd(cbz(4, true, 0)); gate_back();
+        if (busy) { bind(busy); w(A_DMB_ISH); }
         bind(held); gate_to(fn);
         return true;
     }
@@ -1369,6 +1418,8 @@ static bool fuse_mov(const Insn *i) {
     if (cur + 1 >= n_in || i->sk != i->dk || n->dk != i->dk || n->d != i->d || i->s == i->d || (n->sk == i->sk && n->s == i->d)) return false;
     if (i->dk == K_X) {
         bool one = n->op >= O_V_ADDPS && n->op <= O_V_MAXSD && !(n->op >= O_V_SQRTPS && n->op <= O_V_SQRTSD);
+        if (sse_logic && n->sk == K_X && (n->op == O_V_AND || n->op == O_V_ANDN ||
+                n->op == O_V_OR || n->op == O_V_XOR)) one = true;
         if (n->vex || (n->sk != K_X && n->sk != K_I) || !(one || n->op == O_V_CMPSS || n->op == O_V_CMPSD || in_lane(n->op))) return false;
     } else {
         if (i->size < 4 || n->size < 4 || n->size > i->size || n->lock || (n->sk != K_R && n->sk != K_I && n->sk != K_NONE)) return false;
@@ -1597,6 +1648,8 @@ static bool integer(const Insn *i) {
     switch (i->op) {
     case O_ADD: case O_SUB: case O_AND: case O_OR: case O_XOR: case O_CMP: case O_TEST:
         if (i->lock && i->dk == K_M && i->op != O_CMP && i->op != O_TEST) return atomic(i);
+        if (dead_reg && !LO && !i->lock && !has_mem(i) && i->dk == K_R &&
+                sz >= 4 && !(UR >> i->d & 1) && src1 < 0) return true;
         alu(i);
         return true;
     case O_ADC: case O_SBB: return adc(i);
@@ -1626,6 +1679,7 @@ static bool integer(const Insn *i) {
         return true;
     }
     case O_MOV:
+        if (dead_reg && i->dk == K_R && i->sk == K_I && sz >= 4 && !(UR >> i->d & 1)) return true;
         if (i->dk == K_R && i->sk == K_R && sz >= 4 && !(UR >> i->d & 1)) return true; // không ai đọc
         if (i->dk == K_R && i->sk == K_R && fuse_mov(i)) return true;
         if (sz >= 4 && ((i->dk == K_R && i->sk == K_M) || (i->dk == K_M && i->sk == K_R)) && pair_mem(i, lg, false)) return true;
@@ -1971,6 +2025,10 @@ static void scalar1(const Insn *i, u32 op, bool dbl, int n) { int t = lane(i, db
 static bool sse(const Insn *i) {
     int op = i->op, d = DR(i), a = asrc >= 0 ? asrc : d, s, k = (int)i->imm;
     if (venc[op]) {
+        if (sse_logic && !i->vex && (op == O_V_OR || op == O_V_AND) &&
+                i->sk == K_X && xsrc < 0 && i->s == i->d && a == d) {
+            vnew = vz[i->d]; return true;
+        }
         if (op == O_V_XOR && i->sk == K_X && xsrc < 0 && i->s == i->d && a == d) { vzero(d); vnew = 1; return true; }
         s = xs(i, 4);
         if (op == O_V_AND) vnew = i->sk == K_X && vz[i->s] && (!vz[i->d] || vz[i->s] < vz[i->d]) ? vz[i->s] : vz[i->d];
@@ -2561,6 +2619,7 @@ static u64 page_ok[16]; static int probe_fd[2];                         // chỉ
 static bool readable(u64 a) { // hỏi hệ điều hành bằng cách cho nó đọc một byte
     u64 p = a >> 12; u8 b;
     if (page_ok[p & 15] == p + 1) return true;
+    jit_note(JR_PROBE);
     if (write(probe_fd[1], (void *)a, 1) != 1) return false;
     if (read(probe_fd[0], &b, 1) != 1) return false;
     page_ok[p & 15] = p + 1;
@@ -3698,7 +3757,7 @@ static void unhash(Block *b) {
     if (p == b) atomic_store_explicit(h, b->next, memory_order_release);
     else { while (p->next != b) p = p->next; __atomic_store_n(&p->next, b->next, __ATOMIC_RELEASE); }
     void *was = b->code;
-    atomic_compare_exchange_strong(&look[b->rip & (LOOK - 1)], &was, nowhere);
+    atomic_compare_exchange_strong(&look[look_slot(b->rip)], &was, nowhere);
 }
 static void discard_block(Block *b) {
     b->dead = 1;
@@ -3745,7 +3804,7 @@ static void open_next(void) { // miếng đang ghi đã đầy: tìm miếng kh�
         for (u32 k = 0; k < nchunk; k++) if (chunk[k].state == K_FULL && (old == CHUNKS || chunk[k].seq < chunk[old].seq)) old = k;
         if (old == CHUNKS) break;
         atomic_fetch_add(&gen, 1);
-        for (u8 *p = list_lo(old), *end = list_hi(old); p < end; p += ((Block *)p)->size) if (!((Block *)p)->dead) drop_block((Block *)p);
+        for (u8 *p = list_lo(old), *end = list_hi(old); p < end; p += ((Block *)p)->size) if (!((Block *)p)->dead) { jit_note(JR_EVICT); drop_block((Block *)p); }
         atomic_fetch_add(&gen, 1);
         chunk[old].epoch = retire(); chunk[old].state = left_code(chunk[old].epoch) ? K_FREE : K_LIMBO;
     }
@@ -3756,6 +3815,52 @@ static void open_next(void) { // miếng đang ghi đã đầy: tìm miếng kh�
     ep = (u32 *)chunk_at(got); ct = (u32 *)(chunk_at(got) + chunk_size);
 }
 
+// Khối chưa có mã chạy phải chờ công bố. Không để con trỏ Cpu tồn tại sau khi trả lời.
+typedef struct Translation {
+    struct Translation *next;
+    pthread_cond_t ready;
+    const Cpu *cpu;
+    u64 rip;
+    void *code;
+    bool done;
+} Translation;
+static pthread_mutex_t jobs_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t jobs_wait = PTHREAD_COND_INITIALIZER;
+static Translation *jobs, **jobs_tail = &jobs;
+static bool jobs_on;
+static void *translate_loop(void *unused) {
+    (void)unused;
+    pthread_mutex_lock(&jobs_mu);
+    for (;;) {
+        while (!jobs) pthread_cond_wait(&jobs_wait, &jobs_mu);
+        Translation *job = jobs;
+        jobs = job->next;
+        if (!jobs) jobs_tail = &jobs;
+        pthread_mutex_unlock(&jobs_mu);
+        hint = job->cpu;
+        void *code = jit_block(job->rip);
+        hint = NULL;
+        pthread_mutex_lock(&jobs_mu);
+        job->code = code;
+        job->done = true;
+        pthread_cond_signal(&job->ready);
+    }
+    return NULL;
+}
+static void *translate_request(Cpu *c, u64 rip) {
+    if (!jobs_on) { hint = c; return jit_block(rip); }
+    Translation job = { .ready = PTHREAD_COND_INITIALIZER, .cpu = c, .rip = rip };
+    jit_note(JR_QUEUE);
+    pthread_mutex_lock(&jobs_mu);
+    *jobs_tail = &job;
+    jobs_tail = &job.next;
+    pthread_cond_signal(&jobs_wait);
+    while (!job.done) pthread_cond_wait(&job.ready, &jobs_mu);
+    pthread_mutex_unlock(&jobs_mu);
+    pthread_cond_destroy(&job.ready);
+    __asm__ volatile("isb" ::: "memory");
+    return job.code;
+}
 bool jit_init(void) {
     if (enter) return true;
     unsigned long h = getauxval(AT_HWCAP);
@@ -3770,7 +3875,10 @@ bool jit_init(void) {
         __asm__ volatile(".inst 0xd95f8020" : "=r"(got) : "r"(p) : "memory"); // ldapur x0, [x1, #-8]
         low_off = got == 1 ? -256 : 0;
     }
-    lock_fast = opt_on(OPT_CPU_LOCK);
+    dead_reg = opt_on(OPT_CPU_DEADREG); sse_logic = opt_on(OPT_CPU_SSELOGIC);
+    hash_look = opt_on(OPT_CPU_LOOKHASH);
+    lock_light = opt_on(OPT_CPU_LIGHTLOCK);
+    lock_fast = lock_light || opt_on(OPT_CPU_LOCK);
     direct = opt_on(OPT_CPU_DIRECT); tsc_self = getauxval(AT_HWCAP2) >> 19 & 1; // HWCAP2_ECV
     rcpc3 = rcpc2 && getauxval(AT_HWCAP2) >> 46 & 1 && opt_on(OPT_CPU_L3); // HWCAP2_LRCPC3
     tso_mode = !rcpc || (mode && !strcmp(mode, "dmb")) ? TSO_DMB : mode && !strcmp(mode, "stlr") ? TSO_STLR : !mode && opt_on(OPT_CPU_RELEASE) ? TSO_STLR : TSO_RCPC;
@@ -3789,17 +3897,24 @@ bool jit_init(void) {
             opt_unit(OPT_CPU_MAP, "byte ánh xạ");
         }
         u64 o[] = { split, gate_light, vloose, lse, crc, aes, pmull, sha2, (u64)tso_mode, (u64)low_off, rcpc2, rcpc3, strict, tidy, cpu_avx, wow_on, opt_on(OPT_CPU_FENCE), opt_on(OPT_CPU_RET), opt_on(OPT_CPU_FUSE), opt_on(OPT_CPU_IDIOM), opt_on(OPT_CPU_X87), direct, tsc_self,
-                    st_exit - (u64)space - (u64)rx, st_look - st_exit, st_help - st_exit, st_helpx - st_exit, st_miss - st_exit, st_full - st_exit, st_native - st_exit, st_native_d3d - st_exit, st_return - st_exit, st_strings_end - st_exit, marks_on };
+                    st_exit - (u64)space - (u64)rx, st_look - st_exit, st_help - st_exit, st_helpx - st_exit, st_miss - st_exit, st_full - st_exit, st_native - st_exit, st_native_d3d - st_exit, st_return - st_exit, st_strings_end - st_exit, marks_on, hash_look, dead_reg, sse_logic };
         cache_start(cache_hash(sizeof(Block) + sizeof(Slot) + split, o, sizeof o)); // bản tách cũ thiếu mốc lối phụ
         caching = true; opt_unit(OPT_CPU_CACHE, "lệnh x86");
+    }
+    if (opt_on(OPT_CPU_BUILDTHREAD)) {
+        pthread_t worker;
+        if (!pthread_create(&worker, NULL, translate_loop, NULL)) {
+            pthread_detach(worker);
+            jobs_on = true;
+        }
     }
     return true;
 }
 static void remember(const Block *b, u64 g) { // đưa vào bảng tra; nếu vừa có người gỡ khối thì rút lại
     void *was = b->code;
     if (g & 1) return;
-    atomic_store(&look[b->rip & (LOOK - 1)], b->code);
-    if (atomic_load(&gen) != g) atomic_compare_exchange_strong(&look[b->rip & (LOOK - 1)], &was, nowhere);
+    atomic_store(&look[look_slot(b->rip)], b->code);
+    if (atomic_load(&gen) != g) atomic_compare_exchange_strong(&look[look_slot(b->rip)], &was, nowhere);
 }
 void *jit_find(u64 rip) {
     // Với mã tách, không cho gỡ khối giữa lúc tìm và lúc ghi look.
@@ -3953,11 +4068,13 @@ static void perf_block(const Block *b) {
 void *jit_block(u64 rip) {
     pthread_mutex_lock(&mu);
     Block *b = find(rip);
+    if (b) jit_note(JR_RACE);
     if (!b) {
         if (!ep || (!split && chunk_size - (u32)((u8 *)ep - chunk_at(open_chunk)) < ROOM)) open_next();
         u32 *from = ep;
         memset(page_ok, 0, sizeof page_ok);
         bool old = caching && ep && (b = revive(rip));
+        jit_note(old ? JR_RESTORE : ep ? JR_BUILD : JR_NOSPACE);
         if (old || (ep && (b = split ? build_split(rip) : build(rip)))) {
             if (!split) clear_cache((u64)from + rx, (u64)(ep - from) * 4);
             mark_block(b); chunk[b->chunk].live += b->size; count_used(b->chunk); hold(b->chunk);
@@ -4022,11 +4139,15 @@ static __attribute__((noinline)) void *find_code(Cpu *c) { // đường chậm c
     for (u64 rip = c->rip;;) {
         u64 e = atomic_load(&epoch);
         if (atomic_load_explicit(&j->seen, memory_order_relaxed) != e) { forget_returns(j); __asm__ volatile("isb"); atomic_store(&j->seen, e); }
+        void *slot = cs_samples ? atomic_load_explicit(&look[look_slot(rip)], memory_order_acquire) : NULL;
         void *p = jit_find(rip);
-        if (p) return p;
+        if (p) {
+            jit_note(JR_HASH);
+            if (slot && slot != nowhere && slot != p) jit_note(JR_COLLISION);
+            return p;
+        }
         atomic_store(&j->out, 1);
-        hint = c;
-        p = jit_block(rip);
+        p = translate_request(c, rip);
         atomic_store(&j->out, 0);
         if (!p || atomic_load(&epoch) == e) return p;                       // khác: có thể chính khối vừa dịch đã bị bỏ
     }
@@ -4035,7 +4156,7 @@ static __attribute__((noinline)) bool run_slow(Cpu *c, bool call) { void *p = fi
 // Chạy tiếp từ c->rip tới khi có việc phải về C. call: vào từ guest_call. false: không dịch được lệnh ở đó
 bool jit_run(Cpu *c, bool call) {
     if (__builtin_expect(c->host_sp != 0, 1) && __builtin_expect(atomic_load_explicit(&jt(c)->seen, memory_order_relaxed) == atomic_load(&epoch), 1)) {
-        void *p = atomic_load_explicit(&look[c->rip & (LOOK - 1)], memory_order_acquire);
+        void *p = atomic_load_explicit(&look[look_slot(c->rip)], memory_order_acquire);
         if (__builtin_expect(((const u64 *)p)[-2] == c->rip, 1)) return (call ? enter_call : enter)(c, p);
     }
     return run_slow(c, call);
@@ -4098,7 +4219,7 @@ void jit_flush(void) { // bỏ tất cả
     if (ep == (u32 *)chunk_at(open_chunk) && chunk[open_chunk].state == K_OPEN && !chunk_seq) { pthread_mutex_unlock(&mu); return; } // chưa dịch gì
     atomic_fetch_add(&gen, 1);
     for (int k = 0; k < HASH; k++) atomic_store_explicit(&hash[k], NULL, memory_order_relaxed);
-    look_clear();
+    jit_note(JR_FLUSH); look_clear();
     memset(waiting, 0, HASH * sizeof *waiting); memset(page_head, 0, PAGES * sizeof *page_head);
     freelink = freenode = nlinks = nnodes = 0;
     if (links) nlinks = 1;
@@ -4132,7 +4253,7 @@ void jit_drop(u64 lo_, u64 bytes) { // mã khách ở [lo_, lo_ + bytes) vừa �
         for (u32 k = page_head[h]; k; ) {
             Block *b = (Block *)word(nodes[k].block);
             if (nodes[k].page < first || nodes[k].page > last || !touches(b, lo_, hi)) { k = nodes[k].next; continue; }
-            drop_block(b); any = true;
+            jit_note(JR_DROP); drop_block(b); any = true;
             k = page_head[h];                                               // danh sách vừa bị sửa
         }
     }
