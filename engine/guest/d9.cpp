@@ -202,10 +202,15 @@ static void t_palette() {
     rs(D3DRS_VERTEXBLEND,D3DVBF_1WEIGHTS); rs(D3DRS_INDEXEDVERTEXBLENDENABLE,TRUE);
     D3DLIGHT9 light={}; light.Type=D3DLIGHT_DIRECTIONAL; light.Direction.z=1; light.Diffuse.r=1;
     D3DMATERIAL9 mat={}; mat.Diffuse.r=mat.Diffuse.a=1;
-    dev->SetMaterial(&mat); dev->SetLight(0,&light); dev->LightEnable(0,TRUE); rs(D3DRS_LIGHTING,TRUE);
+    OK(dev->SetMaterial(&mat)); OK(dev->SetLight(0,&light)); OK(dev->LightEnable(0,TRUE)); rs(D3DRS_LIGHTING,TRUE);
     OK(dev->ProcessVertices(0,0,1,b,NULL,0)); p=NULL; OK(b->Lock(0,0,&p,D3DLOCK_READONLY));
     if (p) { check(((float *)p)[0]==40 && ((DWORD *)p)[4]==0xffff0000,"ProcessVertices có đèn và chỉ số"); b->Unlock(); }
+    // Đèn 0 được tạo sau khi lưu base, phải tắt trước phép thử tiếp theo.
+    OK(dev->LightEnable(0,FALSE));
     dev->SetStreamSource(0,NULL,0,0); a->Release(); b->Release(); fresh();
+    BOOL enabled=TRUE;
+    OK(dev->GetLightEnable(0,&enabled));
+    check(!enabled,"đèn 0 đã tắt sau ProcessVertices");
 }
 int main(int argc, char **argv) {
     loud = argc > 1 && !strcmp(argv[1], "-v"); setvbuf(stdout, NULL, _IONBF, 0); WNDCLASSA wc = {}; wc.lpfnWndProc = DefWindowProcA; wc.hInstance = GetModuleHandleA(NULL); wc.lpszClassName = "d9"; RegisterClassA(&wc); win = CreateWindowA("d9", "Tự kiểm Direct3D 9", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 20, 20, 300, 300, NULL, NULL, wc.hInstance, NULL);
