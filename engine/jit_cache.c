@@ -12,6 +12,8 @@
 #include "nt_wow.h"
 #include "toi_uu.h"
 #include "jit_cache.h"
+#include "danhdau.h"
+#pragma weak pe_mark
 #include <dirent.h>
 #include <elf.h>
 #include <errno.h>
@@ -168,8 +170,16 @@ static Store *file_of(u64 rip) {
 static bool source_hash(const CacheSpan *s, u32 n, bool (*readable)(u64), u64 *out) {
     u64 h = 7;
     for (u32 k = 0; k < n; k++) {
-        if (!s[k].len || s[k].len > 1 << 16) return false;
-        for (u64 p = s[k].at & ~4095ull; readable && p < s[k].at + s[k].len; p += 4096) if (!readable(p)) return false;
+        if (!s[k].len || s[k].len > 1 << 16 || s[k].at + s[k].len <= s[k].at) return false;
+        // Tính lại theo từng trang, kể cả khi DLL mới dùng lại địa chỉ cũ.
+        u64 last = (s[k].at + s[k].len - 1) >> 12;
+        for (u64 page = s[k].at >> 12; page <= last; page++) {
+            if (readable && !readable(page << 12)) return false;
+            if (pe_mark && !wow_on && opt_on(OPT_CPU_MARK)) {
+                u64 key = pe_mark(page << 12, 0);
+                h = cache_hash(h, &key, sizeof key);
+            }
+        }
         h = cache_hash(h ^ s[k].at, (const void *)s[k].at, s[k].len);
     }
     *out = h;

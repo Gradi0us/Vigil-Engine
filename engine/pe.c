@@ -7,6 +7,8 @@
 #include "nt_ext.h"
 #include "nt_thieu.h"
 #include "bo_nho.h"
+#include "jit_cache.h"
+#include "danhdau.h"
 #include <ctype.h>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -29,8 +31,14 @@ char **g_argv;
 typedef struct Search Search;
 typedef struct { u32 rva, size; } Dir;
 typedef struct { u32 va, size, flags; } Sec;
+typedef struct {
+    u32 np, nr, *points, *ranges;
+    u64 key, pages[];
+} Marks;
+static pthread_mutex_t mark_mu = PTHREAD_MUTEX_INITIALIZER;
 typedef struct Image {
     Module m;                                 // phải đứng đầu
+    Marks *marks;
     Dir dir[16]; Sec *sec; int sec_n; u16 *pg; // pg: quyền từng trang sau khi chương trình gọi VirtualProtect, 0 là theo section
     u32 stamp; u64 stack; u16 subsystem, sub_major, sub_minor;
     u8 *tls_init; u64 tls_bytes, tls_zero, tls_callbacks; int tls_index;
@@ -915,11 +923,108 @@ static u32 bind_imports(Image *im, const Search *s, int depth) { // mã lỗi Wi
         }
     }
 }
+// Chỉ nhận vùng mã có sẵn, không cho ghi. Chép bảng trước khi khách chạy.
+static Marks *read_marks(Image *im) {
+    Module *m = &im->m;
+    u32 size = 0;
+    const u8 *cfg = pe_dir(m, 10, &size);
+    if (!cfg || size < 0x108 || rd32(cfg) < 0x108 || rd32(cfg) > size) return NULL;
+    u64 va = rd64(cfg + 0x100);
+    if (!in_image(m, va, 24)) return NULL;
+    const u8 *h = (const u8 *)va;
+    u32 version = rd32(h + 4), a = rd32(h + 8), na = rd32(h + 12), b = rd32(h + 16), nb = rd32(h + 20);
+    if (rd32(h) != 24 || !(version == 1 || version == 0x10001 || version == 0x80028002 || version == 0x80038003)) return NULL;
+    if ((na & 3) || !nb || (nb & 7) || ((a == 0) != (na == 0)) || !b || (a && !at_rva(m, a, na)) || !at_rva(m, b, nb)) return NULL;
+    if (na && (u64)a < (u64)b + nb && (u64)b < (u64)a + na) return NULL;
+    size_t pages = (m->size + 4095) >> 12;
+    Marks *t = calloc(1, sizeof *t + pages * 8 + na + nb);
+    if (!t) return NULL;
+    t->points = (u32 *)(t->pages + pages); t->np = na / 4;
+    t->ranges = t->points + t->np; t->nr = nb / 8;
+    if (na) memcpy(t->points, (void *)(m->base + a), na);
+    memcpy(t->ranges, (void *)(m->base + b), nb);
+    u32 end = 0, j = 0;
+    for (u32 k = 0; k < t->nr; k++) {
+        u32 r = t->ranges[2*k], n = t->ranges[2*k+1];
+        if (!r || !n || r < end || !at_rva(m, r, n)) goto bad;
+        end = r + n;
+        int s = 0;
+        for (; s < im->sec_n; s++) {
+            Sec sec = im->sec[s];
+            if ((sec.flags & 0xa0000000u) == 0x20000000 && r >= sec.va && end <= sec.va + sec.size) break;
+        }
+        if (s == im->sec_n) goto bad;
+        while (j < t->np && t->points[j] < end) {
+            if (t->points[j] < r || (j && t->points[j] <= t->points[j-1])) goto bad;
+            j++;
+        }
+        for (u32 p = r >> 12; p <= (end-1) >> 12; p++)
+            if (!t->pages[p]) t->pages[p] = cache_hash(7, (void *)(m->base + p*4096ull), 4096);
+    }
+    if (j != t->np) goto bad;
+    t->key = cache_hash(cache_hash(9, h, 24), t->points, (size_t)na + nb) | 1;
+    return t;
+bad:
+    free(t);
+    return NULL;
+}
+
+static u32 upper_mark(const u32 *v, u32 n, u32 step, u32 x) {
+    u32 l = 0;
+    while (l < n) {
+        u32 mid = l + (n-l)/2;
+        if (v[mid*step] <= x) l = mid+1;
+        else n = mid;
+    }
+    return l;
+}
+
+// len = 0 kiểm lại cả trang một lần khi dựng khối hoặc đọc bản lưu.
+u64 pe_mark(u64 pc, u32 len) {
+    Module *m = module_at(pc);
+    if (!m || m->builtin) return 0;
+    u32 r = (u32)(pc - m->base), page = r >> 12;
+    u64 result = 0;
+    pthread_mutex_lock(&mark_mu);
+    Marks *t = IMG(m)->marks;
+    if (t && t->pages[page]) {
+        if (!len) {
+            if (cache_hash(7, (void *)(pc & ~4095ull), 4096) != t->pages[page]) t->pages[page] = 0;
+            else result = t->key;
+        } else {
+            u32 k = upper_mark(t->ranges, t->nr, 2, r);
+            if (k && (u64)r + len <= t->ranges[2*k-2] + t->ranges[2*k-1]) {
+                u32 j = upper_mark(t->points, t->np, 1, r);
+                result = j && t->points[j-1] == r ? MARK_ORDERED : MARK_PLAIN;
+            }
+        }
+    }
+    pthread_mutex_unlock(&mark_mu);
+    return result;
+}
+
+void pe_mark_drop(u64 first, u64 last) {
+    pthread_mutex_lock(&mark_mu);
+    for (Module *m = atomic_load((Module *_Atomic *)&modules); m; m = m->next) {
+        u64 lo = m->base >> 12, hi = (m->base + m->size - 1) >> 12;
+        if (m->builtin || last < lo || first > hi || !IMG(m)->marks) continue;
+        u64 start = first > lo ? first - lo : 0, stop = last < hi ? last - lo : hi - lo;
+        memset(IMG(m)->marks->pages + start, 0, (stop - start + 1) * 8);
+    }
+    pthread_mutex_unlock(&mark_mu);
+}
+
 static void protect_sections(Image *im) {
+    Marks *marks = opt_on(OPT_CPU_MARK) ? read_marks(im) : NULL;
     u32 old;
     for (int k = 0; k < im->sec_n; k++) {
         Sec s = im->sec[k];
         if (!(s.flags >> 31) && s.size && !(s.va & 0xfff)) vm_protect(im->m.base + s.va, s.size, s.flags >> 29 & 1 ? 0x20 : 0x02, &old);
+    }
+    if (marks) {
+        pthread_mutex_lock(&mark_mu);
+        im->marks = marks;
+        pthread_mutex_unlock(&mark_mu);
     }
 }
 static void ldr_add(Image *im);
@@ -931,6 +1036,9 @@ static void unlink_image(Image *im) {
 }
 // Bỏ hẳn một ảnh đọc từ tệp. Vỏ Image để lại: luồng khác có thể đang đi qua danh sách module
 static void discard(Image *im) {
+    pthread_mutex_lock(&mark_mu);
+    free(im->marks); im->marks = NULL;
+    pthread_mutex_unlock(&mark_mu);
     init_del(im); unlink_image(im); ldr_del(im); tls_forget(im);
     Module **deps = im->deps; int n = im->dep_n;
     im->deps = NULL; im->dep_n = 0;
