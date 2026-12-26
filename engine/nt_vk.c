@@ -517,7 +517,7 @@ enum { IMAGES = 8 };
 typedef struct { u64 h, mem; u8 state; } Image; // state: 0 rảnh, 1 chương trình đang giữ
 typedef struct {
     Device *dev; Surface *surf; u64 host;
-    u32 w, h, format, count, next; bool retired, coherent, fifo;
+    u32 w, h, format, count, next; _Atomic bool retired; bool coherent, fifo;
     Image img[IMAGES];
     u64 buf, bufmem; u32 *px, *turned;            // nơi driver chép khung ra; turned: bản đã đổi thứ tự màu
     u64 pool, cmd, fence; u32 pool_family;        // cấp ở lần trình đầu tiên
@@ -583,13 +583,18 @@ static i32 swapchain_images(Swapchain *s, const VkSwapchainCreateInfoKHR *i) {
 }
 VK(vkCreateSwapchainKHR) {
     const VkSwapchainCreateInfoKHR *i = P(VkSwapchainCreateInfoKHR, 1); Surface *surf = (Surface *)i->surface; Swapchain *old = (Swapchain *)i->oldSwapchain, *s; u32 w, h;
-    if (old) old->retired = true;
+    if (old) {
+        pthread_mutex_lock(&old->m);
+        old->retired = true;
+        pthread_cond_broadcast(&old->cv);
+        pthread_mutex_unlock(&old->m);
+    }
     if (!surface_size(surf, &w, &h)) return (u32)VK_ERROR_SURFACE_LOST_KHR;
     if (!i->imageExtent.width || !i->imageExtent.height) return (u32)VK_ERROR_INITIALIZATION_FAILED;
     if (!(s = calloc(1, sizeof(*s)))) return (u32)VK_ERROR_OUT_OF_HOST_MEMORY;
     pthread_condattr_t ca;
     pthread_condattr_init(&ca); pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
-    pthread_mutex_init(&s->m, NULL); pthread_cond_init(&s->cv, &ca);
+    pthread_mutex_init(&s->m, NULL); pthread_cond_init(&s->cv, &ca); pthread_condattr_destroy(&ca);
     s->dev = device_of(arg(c, 0)); s->surf = surf; s->w = i->imageExtent.width; s->h = i->imageExtent.height; s->format = i->imageFormat;
     s->fifo = i->presentMode == VK_PRESENT_MODE_FIFO_KHR || i->presentMode == VK_PRESENT_MODE_FIFO_RELAXED_KHR;
     i32 r; u64 fp = fp_enter();
@@ -624,20 +629,31 @@ static u32 acquire(Swapchain *s, u64 timeout, u64 semaphore, u64 fence, u32 *ind
     u64 end = now_ns() + timeout; bool forever = end < timeout; u32 k;
     pthread_mutex_lock(&s->m);
     for (;;) {
+        if (s->retired) { pthread_mutex_unlock(&s->m); return (u32)VK_ERROR_OUT_OF_DATE_KHR; }
         for (k = 0; k < s->count && s->img[(s->next + k) % s->count].state; k++) {}
         if (k < s->count) break;
-        struct timespec t = { (time_t)(end / 1000000000), (long)(end % 1000000000) };
-        if (!timeout || (!forever && now_ns() >= end)) { pthread_mutex_unlock(&s->m); return timeout ? VK_TIMEOUT : VK_NOT_READY; }
-        if (forever) pthread_cond_wait(&s->cv, &s->m); else pthread_cond_timedwait(&s->cv, &s->m, &t);
+        u64 now = now_ns();
+        if (!timeout || (!forever && now >= end)) { pthread_mutex_unlock(&s->m); return timeout ? VK_TIMEOUT : VK_NOT_READY; }
+        // Đổi cỡ cửa sổ không đánh thức luồng đang chờ ảnh.
+        u64 wake = !forever && end < now + 50000000 ? end : now + 50000000;
+        struct timespec t = { (time_t)(wake / 1000000000), (long)(wake % 1000000000) };
+        pthread_cond_timedwait(&s->cv, &s->m, &t);
+        if ((r = swapchain_state(s))) { pthread_mutex_unlock(&s->m); return (u32)r; }
     }
     k = (s->next + k) % s->count;
     s->img[k].state = 1; s->next = (k + 1) % s->count;
     pthread_mutex_unlock(&s->m);
-    *index = k;
     // Ảnh rảnh là dùng được ngay. Vulkan không có cách báo semaphore từ CPU, nên nộp một lần rỗng chỉ để báo.
     VkSubmitInfo i = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .signalSemaphoreCount = semaphore != 0, .pSignalSemaphores = &semaphore };
     Queue *q = queue_any(s->dev);
-    q_lock(q); r = H(vkQueueSubmit)(q->h, 1, &i, fence); q_unlock(q);
+    if (q) { q_lock(q); r = H(vkQueueSubmit)(q->h, 1, &i, fence); q_unlock(q); }
+    else r = VK_ERROR_OUT_OF_HOST_MEMORY;
+    if (r) {
+        pthread_mutex_lock(&s->m);
+        s->img[k].state = 0;
+        pthread_cond_broadcast(&s->cv);
+        pthread_mutex_unlock(&s->m);
+    } else *index = k;
     return (u32)r;
 }
 VK(vkAcquireNextImageKHR) { u64 fp = fp_enter(); u32 r = acquire(P(Swapchain, 1), arg(c, 2), arg(c, 3), arg(c, 4), P(u32, 5)); fp_leave(fp); return r; }
@@ -717,7 +733,7 @@ static u32 present(Queue *q, const VkPresentInfoKHR *p) {
         if (!r) show(s);
         pthread_mutex_lock(&s->m);
         s->img[p->pImageIndices[k]].state = 0;
-        if (id && id->pPresentIds && id->pPresentIds[k] > s->shown) s->shown = id->pPresentIds[k];
+        if (!r && id && id->pPresentIds && id->pPresentIds[k] > s->shown) s->shown = id->pPresentIds[k];
         pthread_cond_broadcast(&s->cv);
         pthread_mutex_unlock(&s->m);
         i32 one = r ? r : swapchain_state(s);

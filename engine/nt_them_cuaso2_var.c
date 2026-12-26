@@ -1,6 +1,7 @@
 // oleaut32: DECIMAL 96 bit, phép tính trên VARIANT, định dạng số và ngày, tách số trong chữ.
 #define _GNU_SOURCE
 #include "nt_them_cuaso2.h"
+#include "nt_thieu.h"
 #define OA(fn, ...) WIN("oleaut32", fn, __VA_ARGS__)
 #define DISP_E_DIVBYZERO 0x80020012u
 #define DISP_E_BADVARTYPE 0x80020008u
@@ -233,7 +234,12 @@ W(oleaut32, ClearCustData) { struct { u32 n, pad; u8 *it; } *d = P(void, 0); if 
 W(oleaut32, SafeArrayGetRecordInfo) { u8 *a = P(u8, 0); if (!a || !P(u64, 1)) return E_INVALIDARG; if (!(*(u16 *)(void *)(a + 2) & 0x20)) return E_INVALIDARG; void *r = *(void **)(void *)(a - 8); com_addref(r); *P(void *, 1) = r; return 0; }
 W(oleaut32, SafeArraySetRecordInfo) { u8 *a = P(u8, 0); if (!a || !(*(u16 *)(void *)(a + 2) & 0x20)) return E_INVALIDARG; com_addref(P(void, 1)); void **s = (void **)(void *)(a - 8); com_release(*s); *s = P(void, 1); return 0; }
 W(oleaut32, GetRecordInfoFromGuids) { if (P(u64, 5)) *P(u64, 5) = 0; return 0x8002801Du; }     // TYPE_E_LIBNOTREGISTERED
-W(oleaut32, GetRecordInfoFromTypeInfo) { if (P(u64, 1)) *P(u64, 1) = 0; return E_INVALIDARG; }
+W(oleaut32, GetRecordInfoFromTypeInfo) {
+    if (!arg(c, 0) || !arg(c, 1)) return E_INVALIDARG;
+    *P(u64, 1) = 0;
+    missing_event(c, "unsupported", "oleaut32.dll!GetRecordInfoFromTypeInfo");
+    return 0x80004001;
+}
 W(oleaut32, SetOaNoCache) { return 0; }
 W(oleaut32, UnRegisterTypeLibForUser) { return 0x8002801Cu; }                                      // TYPE_E_REGISTRYACCESS: chưa hề đăng ký
 W(oleaut32, CreateTypeLib) { if (P(u64, 2)) *P(u64, 2) = 0; return E_NOTIMPL; }

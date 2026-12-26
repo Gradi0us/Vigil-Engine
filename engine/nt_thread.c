@@ -849,7 +849,7 @@ static ThreadObj *spawn(u64 stack, u64 start, u64 param, void (*native)(void *),
     if (self) cur();
     lock(&first); if (!shared) { enable_tso(); shared = true; } unlock(&first);
     u64 def = default_stack();
-    if (!(flags & 0x10000) && stack < def) stack = def; // không có STACK_SIZE_PARAM_IS_A_RESERVATION: chỉ là phần cam kết
+    if (!stack || (!(flags & 0x10000) && stack < def)) stack = def; // không có STACK_SIZE_PARAM_IS_A_RESERVATION: chỉ là phần cam kết
     Thread *t = thread_new((stack + 0xffff) & ~0xffffull);
     if (!t) return NULL;
     static _Atomic u32 spare = 0x10000;
@@ -1084,7 +1084,21 @@ API(SetThreadInformation) { // 0 ưu tiên bộ nhớ, 3 tiết kiệm điện {
 API(GetThreadInformation) { ThreadObj *o = thread_arg(c, 0); if (!o) return 0; obj_put(&o->w.o); if (I32(1) || U32(3) < 4) return fail(c, ERR_PARAM); *P(u32, 2) = 5; return 1; } // MEMORY_PRIORITY_NORMAL
 API(SetThreadSelectedCpuSets) { return 1; }
 API(GetThreadIOPendingFlag) { *P(u32, 1) = 0; return 1; }
-API(SetThreadStackGuarantee) { if (arg(c, 0)) *P(u32, 0) = 0; return 1; }
+enum { TEB_GUARANTEE = 0x1748 };
+API(SetThreadStackGuarantee) {
+    u32 *p = P(u32, 0), *saved = (u32 *)(c->gs + TEB_GUARANTEE);
+    if (!p) return fail(c, 87);
+    u64 bytes = ((u64)*p + 4095) & ~4095ull;
+    *p = *saved;
+    if (bytes && bytes < 8192) bytes = 8192;
+    if (bytes >= self->stack_high - self->stack_low) return fail(c, 87);
+    if (bytes > *saved) {
+        extern bool seh_guarantee(u64 bytes);
+        if (!seh_guarantee(bytes)) return fail(c, 8);
+        *saved = (u32)bytes;
+    }
+    return 1;
+}
 API(GetCurrentThreadStackLimits) { *P(u64, 0) = *(u64 *)(c->gs + TEB_STACKLIMIT); *P(u64, 1) = *(u64 *)(c->gs + TEB_STACKBASE); return 0; }
 API(SetThreadDescription) {
     ThreadObj *o = thread_arg(c, 0);
@@ -2012,7 +2026,7 @@ API(FreeLibraryWhenCallbackReturns) { P(Instance, 0)->lib = arg(c, 1); return 0;
 // ---- fiber ----
 // Đổi fiber là đổi thanh ghi trong Cpu rồi trả về như thường: vòng chạy lấy địa chỉ về từ ngăn xếp mới.
 // Chỉ đúng khi SwitchToFiber được gọi từ mã Windows chạy thẳng trong luồng, không nằm trong callback lồng nhau.
-typedef struct Fiber { u64 data, r[16]; V128 x[10]; u32 mxcsr; u64 low, high, frame_rsp; void *mem; bool started, root; u8 guard; } Fiber; // data phải đứng đầu: GetFiberData()
+typedef struct Fiber { u64 data, r[16]; V128 x[10]; u32 mxcsr; u64 low, high, frame_rsp; void *mem; bool started, root; u8 guard; u32 guarantee; } Fiber; // data phải đứng đầu: GetFiberData()
 enum { TEB_FIBER = 0x20 };
 static u64 fiber_adopt(Cpu *c, u64 data) {
     if (cur()->fiber) return fail(c, 1280);
@@ -2055,7 +2069,10 @@ API(SwitchToFiber) {
     if (fr) { from->frame_rsp = fr->rsp; fr->rsp = to->frame_rsp; }
     memcpy(c->r, to->r, sizeof c->r); memcpy(c->x + 6, to->x, sizeof to->x); set_mxcsr(c, to->mxcsr);
     if (!to->started) { to->started = true; c->r[RCX] = to->data; }
+    from->guarantee = *(u32 *)(c->gs + TEB_GUARANTEE);
+    *(u32 *)(c->gs + TEB_GUARANTEE) = to->guarantee;
     self->stack_low = to->low; self->stack_high = to->high; seh_stack_changed(to->low, to->high, to->root ? NULL : &to->guard);
+    *(u64 *)(c->gs + 0x1478) = to->low;
     *(u64 *)(c->gs + TEB_STACKLIMIT) = to->low; *(u64 *)(c->gs + TEB_STACKBASE) = to->high; *(u64 *)(c->gs + TEB_FIBER) = (u64)to;
     o->fiber = (u64)to;
     return 0;

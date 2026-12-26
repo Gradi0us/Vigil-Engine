@@ -16,6 +16,7 @@
 #include <ucontext.h>
 #include <unistd.h>
 
+u32 module_prot(Module *m, u64 at, u64 *left);
 void seh_install_signals(void);
 void seh_thread_signals(void);                  // luồng mới gọi trước khi chạy mã Windows: ngăn xếp cho tín hiệu, và trang canh ngăn xếp
 void seh_thread_done(void);                     // luồng sắp thoát
@@ -29,7 +30,7 @@ Thread *thread_of_obj(Obj *o); // nt_thread.c
 // jit.c có thể cài đặt sau. Trả về 1: lỗi nằm trong mã đã dịch và c đã được chép lại đúng; 0: không phải mã đã dịch; -1: phải nhưng không khôi phục được
 int jit_sync(Cpu *c, void *ucontext) __attribute__((weak));
 
-enum { F_NONCONTINUABLE = 1, F_UNWINDING = 2, F_EXIT = 4, F_BAD_STACK = 8, F_NESTED = 0x10, F_TARGET = 0x20, F_COLLIDED = 0x40, F_UNWIND = 0x66 };
+enum { F_NONCONTINUABLE = 1, F_UNWINDING = 2, F_EXIT = 4, F_BAD_STACK = 8, F_NESTED = 0x10, F_TARGET = 0x20, F_COLLIDED = 0x40, F_SOFTWARE = 0x80, F_UNWIND = 0x66 };
 enum { CONTINUE_EXECUTION = 0, CONTINUE_SEARCH = 1 };
 #define ST_GUARD_PAGE 0x80000001u // chạm trang PAGE_GUARD, nt_core.c đã gỡ canh
 #define ST_SINGLE_STEP 0x80000004u
@@ -133,8 +134,23 @@ static bool on_stack(u64 p) { return p >= self->stack_low && p + 8 <= self->stac
 // ---- trang canh ở đáy ngăn xếp ----
 // Vài chục KB cuối bị khóa. Chạm vào là tràn ngăn xếp: mở ra cho handler có chỗ chạy, và khóa lại khi đã rút lên khỏi đó.
 static __thread u8 guard_own, *guard_state = NULL; // NULL: ngăn xếp gốc của luồng, trạng thái ở guard_own
-static u64 guard_size(void) { return self->stack_high - self->stack_low >= 256 << 10 ? 32 << 10 : 16 << 10; }
+static u64 guard_size(void) {
+    u64 min = self->stack_high - self->stack_low >= 256 << 10 ? 32 << 10 : 16 << 10;
+    u64 n = *(u32 *)(self->teb + 0x1748);
+    return n > min && n < self->stack_high - self->stack_low ? n : min;
+}
 static u8 *guard_at(void) { return guard_state ? guard_state : &guard_own; }
+bool seh_guarantee(u64 bytes);
+bool seh_guarantee(u64 bytes) {
+    if (bytes <= guard_size() && *guard_at() == 1) return true;
+    if (bytes < guard_size()) bytes = guard_size();
+    if (*guard_at() == 2 || self->cpu.r[RSP] <= self->stack_low + bytes + 0x2000) return false;
+    if (mprotect((void *)self->stack_low, bytes, PROT_NONE)) return false;
+    *guard_at() = 1;
+    return true;
+}
+u64 seh_guard_bytes(void);
+u64 seh_guard_bytes(void) { return *guard_at() == 1 ? guard_size() : 0; }
 static void guard_arm(void) { if (self->stack_high - self->stack_low >= 128 << 10 && !mprotect((void *)self->stack_low, guard_size(), PROT_NONE)) *guard_at() = 1; }
 void seh_stack_changed(u64 low, u64 high, u8 *state) { // gọi sau khi self->stack_low, stack_high đã đổi
     (void)low; (void)high; guard_state = state;
@@ -297,6 +313,19 @@ static void report(const Rec *rec, const Ctx *x, bool walk) {
     if (!walk) return;
     Ctx y = *x; CallFrame *f = self->frames;
     undo_bad_jump(rec, &y);
+    if (rec->code == ST_ACCESS && rec->n >= 2 && rec->info[0] == 8 && !in_module(y.rip)) {
+        // RET sai đã lấy mất địa chỉ về. Chỉ in gợi ý, không dùng để phục hồi.
+        u64 sp = x->r[RSP];
+        for (int i = 0, found = 0; i < 128 && found < 4 && on_stack(sp) && sp >= self->stack_low + guard_size(); i++, sp += 8) {
+            u64 v = *(u64 *)sp;
+            if (!in_module(v)) continue;
+            u64 left;
+            if (!(module_prot(module_at(v), v, &left) & 0xf0)) continue;
+            place(v, where, sizeof where);
+            fprintf(stderr, "  con trỏ mã [rsp+0x%x]: %s\n", i * 8, where);
+            found++;
+        }
+    }
     for (int i = 0; i < 24 && (i || y.rip == x->rip ? step(&y, &f) : true); i++) { place(y.rip, where, sizeof where); if (in_module(y.rip)) fprintf(stderr, "  gọi từ 0x%llx %s\n", (unsigned long long)y.rip, where); }
 }
 
@@ -400,7 +429,8 @@ _Noreturn void seh_raise(Cpu *c, u32 code, u32 flags, int nargs, const u64 *args
 
 // ---- lượt 2: dọn dẹp tới khung đích rồi chạy tiếp ----
 // cur: trạng thái bắt đầu. last: việc làm sau cùng trên ngăn xếp cũ, trả về nơi chạy tiếp (khối catch của C++)
-static _Noreturn void unwind_to(Cpu *c, u64 target, u64 target_ip, Rec *rec, u64 value, u64 (*last)(Cpu *, Ctx *, void *), void *last_arg) {
+static _Noreturn void unwind_ex(Cpu *c, u64 target, u64 target_ip, Rec *rec, u64 value,
+                                u64 (*last)(Cpu *, Ctx *, void *), void *last_arg, Ctx *out, void *history) {
     Ctx cur, prev; CallFrame *f = self->frames; Rec own;
     ctx_of_caller(c, &cur);
     if (!rec) { own = (Rec){ .code = ST_UNWIND, .addr = cur.rip }; rec = &own; }
@@ -425,7 +455,7 @@ static _Noreturn void unwind_to(Cpu *c, u64 target, u64 target_ip, Rec *rec, u64
         if (handler) {
             if (frame == target) flags |= F_TARGET;
             rec->flags = flags; cur.r[RAX] = value;
-            Disp dc = { pc, base, fe, frame, target_ip, &cur, handler, data, NULL, scope, 0 };
+            Disp dc = { pc, base, fe, frame, target_ip, &cur, handler, data, history, scope, 0 };
             u64 a[4] = { (u64)rec, frame, (u64)&cur, (u64)&dc };
             u32 r = (u32)call_marked(c, MARK_UNWIND, NULL, &dc, handler, 4, a);
             flags &= ~(F_COLLIDED | F_TARGET);
@@ -435,6 +465,7 @@ static _Noreturn void unwind_to(Cpu *c, u64 target, u64 target_ip, Rec *rec, u64
             cur.r[RAX] = value;
             if (rec->code != ST_CONSOLIDATE) cur.rip = target_ip;
             if (last) { cur.rip = last(c, &cur, last_arg); rec = NULL; }
+            if (out) memcpy(out, &cur, sizeof cur);
             restore(c, &cur, rec);
         }
         cur = prev;
@@ -442,6 +473,11 @@ static _Noreturn void unwind_to(Cpu *c, u64 target, u64 target_ip, Rec *rec, u64
     rec->flags = flags;
     if (!target) { report(rec, &cur, false); process_exit(rec->code); } // unwind kiểu thoát: hết ngăn xếp là hết tiến trình
     raise_more(c, ST_BAD_STACK, rec, &cur);
+}
+
+static _Noreturn void unwind_to(Cpu *c, u64 target, u64 ip, Rec *rec, u64 value,
+                                u64 (*last)(Cpu *, Ctx *, void *), void *last_arg) {
+    unwind_ex(c, target, ip, rec, value, last, last_arg, NULL, NULL);
 }
 
 // ---- tín hiệu của máy thành ngoại lệ Windows ----
@@ -604,7 +640,7 @@ API(RaiseException) {
     }
     if (code == 0x40010006 || code == 0x4001000A) return 0; // OutputDebugString khi không có ai gỡ lỗi
     XCtx x; ctx_of_caller(c, &x.c); ctx_extend(c, &x);
-    Rec r = { .code = code & ~0x10000000u, .flags = U32(1) & F_NONCONTINUABLE, .addr = x.c.rip };
+    Rec r = { .code = code & ~0x10000000u, .flags = F_SOFTWARE | (U32(1) & F_NONCONTINUABLE), .addr = x.c.rip };
     if (a) { r.n = n > 15 ? 15 : n; memcpy(r.info, a, r.n * 8); }
     raise_exception(c, &r, &x.c);
 }
@@ -643,7 +679,9 @@ bool seh_longjmp(Cpu *c, const void *buf, int value) {
     unwind_to(c, target, j[10], &r, (u32)(value ? value : 1), NULL, NULL);
 }
 API(RtlUnwind) { unwind_to(c, arg(c, 0), arg(c, 1), P(Rec, 2), arg(c, 3), NULL, NULL); }
-API(RtlUnwindEx) { unwind_to(c, arg(c, 0), arg(c, 1), P(Rec, 2), arg(c, 3), NULL, NULL); }
+API(RtlUnwindEx) {
+    unwind_ex(c, arg(c, 0), arg(c, 1), P(Rec, 2), arg(c, 3), NULL, NULL, P(Ctx, 4), P(void, 5));
+}
 API(RtlLookupFunctionEntry) {
     u64 pc = arg(c, 0), *base = P(u64, 1); Module *m = module_at(pc);
     *base = m ? m->base : 0;

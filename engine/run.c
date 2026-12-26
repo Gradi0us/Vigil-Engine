@@ -136,7 +136,7 @@ static void step(Cpu *c) {
         decoded_epoch = now;
     }
     Decoded *e = &decoded[(c->rip * 0x9e3779b97f4a7c15ull) >> 51 & (size - 1)];
-    if (e->rip != c->rip) {
+    if (!c->rip || e->rip != c->rip) { // 0 cũng là dấu ô trống, không được chạy lệnh cũ
         e->rip = 0; // decode có thể vấp trang cấm và nhảy ra ngoài: không để lại ô nửa vời
         bool ok = decode((const u8 *)c->rip, c->rip, &e->i);
         if (ok) e->rip = c->rip;
@@ -267,6 +267,7 @@ Thread *thread_new(u64 stack_size) {
     c->fcw = 0x27f; // Windows mở luồng với x87 làm tròn 53 bit
     *(u64 *)(m + TEB_STACKBASE) = t->stack_high;
     *(u64 *)(m + TEB_STACKLIMIT) = t->stack_low;
+    *(u64 *)(m + 0x1478) = t->stack_low; // DeallocationStack
     *(u64 *)(m + TEB_SELF) = (u64)m;
     *(u64 *)(m + TEB_PID) = (u64)getpid();
     *(u64 *)(m + TEB_TID) = t->id;
