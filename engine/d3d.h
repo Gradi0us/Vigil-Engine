@@ -166,6 +166,8 @@ void gfx_opts(Dev *d, ShOpts *o);                   // điền locate và các c
 bool gfx_so_compute(Dev *d);
 bool gshader_is_so(const GShader *s);
 GShader *gshader_so(Dev *d, Shader *s, const ShOpts *o);
+typedef bool (*GSpecialize)(Dev *, const void *, Shader *);
+GShader *gshader_variant(GShader *base, GSpecialize build, const void *data, size_t size);
 GShader *gshader_new(Dev *d, const Shader *s); void gshader_free(GShader *s);
 
 typedef struct { u32 loc, slot, off; VkFormat fmt; bool instance; u32 step; } GAttr;

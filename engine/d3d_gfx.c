@@ -72,7 +72,7 @@ typedef struct {
     u32 max, vertices, stride[4], slots[4], count;
     struct { u8 stream, slot, src, n; u32 off; } field[128];
 } SoLayout;
-struct GShader { GObj o; Dev *d; struct GShader *peer; u64 hash; bool listed; int stage; u32 id; VkShaderModule mod; VkDescriptorSetLayout dsl; Bind *b; int nb, ndyn; u32 in_mask, out_mask; u8 in_type[32]; bool xfb; u32 bytes; SoLayout *so; };
+struct GShader { GObj o; Dev *d; struct GShader *peer; u64 hash; bool listed; int stage; u32 id; VkShaderModule mod; VkDescriptorSetLayout dsl; Bind *b; int nb, ndyn; u32 in_mask, out_mask; u8 in_type[32]; bool xfb; u32 bytes; SoLayout *so; GShader *base; GSpecialize build; void *data; };
 typedef struct { // mọi thứ làm nên một pipeline, trừ phần trạng thái động
     u32 sh[5], vi, sample_mask; u8 topo, patch, samples, wire, clamp, a2c, logic, nrt; u32 zero_in; VkFormat rt[8], depth, stencil; struct { u8 on, src, dst, op, srca, dsta, opa, mask; } bl[8];
 } PKey;
@@ -528,6 +528,21 @@ bad:
     drop(g);
     return NULL;
 }
+// Biến thể giữ khóa riêng, dùng chung module và bố trí tài nguyên.
+GShader *gshader_variant(GShader *base, GSpecialize build, const void *data, size_t size) {
+    GShader *v = obj_new(sizeof *v, K_SHADER);
+    if (!v) return NULL;
+    v->data = malloc(size);
+    if (!v->data) { free(v); return NULL; }
+    memcpy(v->data, data, size);
+    v->base = hold(base); v->build = build; v->id = next_id++;
+    v->d = base->d; v->stage = base->stage; v->hash = base->hash;
+    v->dsl = base->dsl; v->mod = base->mod; v->b = base->b;
+    v->nb = base->nb; v->ndyn = base->ndyn;
+    v->in_mask = base->in_mask; v->out_mask = base->out_mask;
+    memcpy(v->in_type, base->in_type, sizeof v->in_type);
+    return v;
+}
 void gshader_free(GShader *s) { drop(s); }
 
 static void shadow_ram(GTex *t, int k, int sign) { const u32 m = (u32)k % t->t.mips; ram_add(RAM_TEXTURE, sign * (i64)((u64)host_slice(t, m) * mip(t->t.depth, m))); }
@@ -553,7 +568,7 @@ static void destroy(GObj *o) {
         free(v->bv); free(v->alt); drop(v->fix); drop(v->v.tex); drop(v->v.buf); drop(v->v.counter); drop(v->hidden); break; }
     case K_SAMP: ((GSamp *)o)->d->vkDestroySampler(((GSamp *)o)->d->h, ((GSamp *)o)->h, NULL); break;
     case K_SHADER: {
-        GShader *s = (GShader *)o; ahead_del(s); free(s->so); ram_add(RAM_SHADER, -(i64)s->bytes); if (s->mod) s->d->vkDestroyShaderModule(s->d->h, s->mod, NULL); free(s->b);
+        GShader *s = (GShader *)o; if (s->base) { drop(s->base); free(s->data); } else { ahead_del(s); ram_add(RAM_SHADER, -(i64)s->bytes); if (s->mod) s->d->vkDestroyShaderModule(s->d->h, s->mod, NULL); free(s->b); free(s->so); }
         pthread_mutex_lock(&life_mu); if (dead_n == dead_cap) { int cap = dead_cap ? dead_cap * 2 : 64; u32 *t = realloc(dead_ids, (size_t)cap * 4); if (t) { dead_ids = t; dead_cap = cap; } }
         if (dead_n < dead_cap) { dead_ids[dead_n++] = s->id; } pthread_mutex_unlock(&life_mu); shaders_dead++; break; }
     default: { GQuery *q = (GQuery *)o; for (int k = 0; k < q->n; k++) seg_drop(q->seg[k]); free(q->seg); }
@@ -571,7 +586,18 @@ typedef struct {
     GAttr attr[NATTR]; int nattr; VbBind vb[NVB]; GBuf *ib; u64 ib_off; VkIndexType ib_type; VkPrimitiveTopology topo; u32 patch; bool restart;
     GView *rt[8], *ds; int nrt; VkViewport vp[NVP]; int nvp; VkRect2D sc[NVP]; int nsc; GBlend blend; float bc[4]; GDepth depth; u32 sref; GRaster rs; GBuf *so[4]; u64 so_off[4]; int nso;
 } State;
-typedef struct Pipe { struct Pipe *next; u64 hash; PKey key; VkPipeline h; u64 last; } Pipe;
+typedef struct Pending {
+    _Atomic int refs;
+    _Atomic bool done;
+    VkPipeline h;
+} Pending;
+static void pending_drop(Dev *d, Pending *p) {
+    if (p && atomic_fetch_sub(&p->refs, 1) == 1) {
+        if (p->h) d->vkDestroyPipeline(d->h, p->h, NULL);
+        free(p);
+    }
+}
+typedef struct Pipe { Pending *pending; struct Pipe *next; u64 hash; PKey key; VkPipeline h; u64 last; } Pipe;
 typedef struct { VkImageMemoryBarrier2 *img; int n, cap; VkMemoryBarrier2 mem; bool any; u64 id; } Bars;
 typedef struct { GView *v; VkClearValue c; VkImageAspectFlags a; } Clear;
 enum { D_PIPE = 1, D_VP = 2, D_SC = 4, D_BC = 8, D_SREF = 16, D_DEPTH = 32, D_RASTER = 64, D_TOPO = 128, D_VB = 256, D_IB = 512, D_TARGETS = 1024, D_ALL = 0x7ff };
@@ -587,7 +613,7 @@ struct GCtx {
     struct { bool open, so, split, zkeep, zblind, zw, grown; GView *rt[8], *ds; int nrt, guess; u64 id, moved; u32 w, h, layers, samples; PKey fm; } pass; // split: có command buffer riêng. zkeep: không lưu depth. zblind: cũng không nạp depth
     VkCommandBuffer bef; bool main_rec, none_op; Guess guess[16]; struct { u64 key; u8 v; } zbad[64]; VkQueryPool ts; u64 ts_sum;
     Clear clr[16]; int nclr;
-    VkPipeline pipe_now, cs_now; VkPipelineLayout lay_now, cs_lay; u64 set_key[5]; VkDescriptorSet set_h[5]; u32 dyn[5][8]; bool set_on[5]; u32 live_now;
+    bool wait_variant; VkPipeline pipe_now, cs_now; VkPipelineLayout lay_now, cs_lay; u64 set_key[5]; VkDescriptorSet set_h[5]; u32 dyn[5][8]; bool set_on[5]; u32 live_now;
     struct { u32 v[NUAV]; VkBuffer h; u64 at, batch; } lean; // bảng độ lệch UAV ghi gần nhất
     Pipe *pt[1024]; int npipe; u32 dead_seen; bool no_drain; u32 trimmed; Vi *vi; int nvi, cvi; u32 vi_now; bool vi_dirty;
     struct { u64 key; VkPipelineLayout h; } *pl; int npl, cpl;
@@ -1028,7 +1054,7 @@ static VkPipeline pipe_build(Dev *d, GShader *const *s, const Vi *vi, const PKey
 // tới lúc vẽ chỉ việc lấy ra. Compute thì chỉ cần shader nên dựng trước được ngay từ lần đầu. Không bao giờ bỏ lệnh vẽ: chưa có thì dựng tại chỗ như cũ.
 typedef struct { u64 sh[5]; PKey k; Vi vi; } PRec;
 typedef struct { PRec r; u64 key; u32 next[5]; } PRow;
-typedef struct Job { struct Job *next, *same; u64 key; Dev *d; GShader *sh[6]; PKey k; Vi vi; VkPipeline h; int state; bool queued; } Job; // state: 0 chờ, 1 đang dựng, 2 xong, 3 đã lấy (dùng lại được khi shader được tạo lại)
+typedef struct Job { Pending *pending; struct Job *next, *same; u64 key; Dev *d; GShader *sh[6]; PKey k; Vi vi; VkPipeline h; int state; bool queued; } Job; // state: 0 chờ, 1 đang dựng, 2 xong, 3 đã lấy (dùng lại được khi shader được tạo lại)
 static struct { pthread_mutex_t mu; pthread_cond_t work, done; Job *head, **tail, *by[1024]; GShader *live[1024]; PRow *row; u32 n, cap, first[1024]; FILE *f; int crew; bool tried; struct { u64 key; VkPipelineLayout h; } *lay; int nlay, clay; } ah = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER, NULL, NULL, { 0 }, { 0 }, NULL, 0, 0, { 0 }, NULL, 0, false, NULL, 0, 0 };
 static VkPipeline compute_build(Dev *d, const GShader *h, VkPipelineLayout lay) {
     VkComputePipelineCreateInfo i = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = h->mod, .pName = "main" }, .layout = lay };
@@ -1040,6 +1066,30 @@ static VkPipelineLayout ahead_layout(Dev *d, const VkDescriptorSetLayout *set, u
     if (ah.nlay == ah.clay) { int cap = ah.clay ? ah.clay * 2 : 64; void *t = realloc(ah.lay, (size_t)cap * sizeof *ah.lay); if (!t) return h; ah.lay = t; ah.clay = cap; }
     ah.lay[ah.nlay].key = key; ah.lay[ah.nlay++].h = h; return h;
 }
+static VkPipeline build_variant(Job *j, VkPipelineLayout lay) {
+    GShader tmp[2] = {0}, *sh[6];
+    memcpy(sh, j->sh, sizeof sh);
+    Dev *d = j->d;
+    VkPipeline h = VK_NULL_HANDLE;
+    for (int i = 0; i < 2; i++) {
+        int stage = i ? SH_PS : SH_VS;
+        GShader *v = sh[stage];
+        if (!v || !v->base) continue;
+        Shader x = {0};
+        if (!v->build(d, v->data, &x)) goto end;
+        VkShaderModuleCreateInfo ci = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, x.words * 4, x.code };
+        VkResult r = d->vkCreateShaderModule(d->h, &ci, NULL, &tmp[i].mod);
+        free(x.code); free(x.res);
+        if (r != VK_SUCCESS) { tmp[i].mod = VK_NULL_HANDLE; goto end; }
+        tmp[i].in_mask = v->in_mask; tmp[i].out_mask = v->out_mask;
+        memcpy(tmp[i].in_type, v->in_type, sizeof v->in_type);
+        sh[stage] = &tmp[i];
+    }
+    h = pipe_build(d, sh, &j->vi, &j->k, lay);
+end:
+    for (int i = 0; i < 2; i++) if (tmp[i].mod) d->vkDestroyShaderModule(d->h, tmp[i].mod, NULL);
+    return h;
+}
 static void *ahead_loop(void *arg) {
     extern void role_background(void) __attribute__((weak)); if (role_background) role_background();
     (void)arg; pthread_mutex_lock(&ah.mu);
@@ -1049,8 +1099,16 @@ static void *ahead_loop(void *arg) {
         if (j->state != 0) continue;
         j->state = 1; const bool cs = j->sh[SH_CS] != NULL; VkDescriptorSetLayout set[4]; pthread_mutex_unlock(&ah.mu); u32 n = 1; if (cs) set[0] = j->sh[SH_CS]->dsl; else n = layout_sets(j->d, j->sh, set);
         pthread_mutex_lock(&ah.mu); VkPipelineLayout lay = ahead_layout(j->d, set, n); pthread_mutex_unlock(&ah.mu);
-        VkPipeline h = !lay ? VK_NULL_HANDLE : cs ? compute_build(j->d, j->sh[SH_CS], lay) : pipe_build(j->d, j->sh, &j->vi, &j->k, lay);
+        VkPipeline h = !lay ? VK_NULL_HANDLE : j->pending ? build_variant(j, lay) : cs ? compute_build(j->d, j->sh[SH_CS], lay) : pipe_build(j->d, j->sh, &j->vi, &j->k, lay);
         for (int k = 0; k < NSTAGE; k++) drop(j->sh[k]); // có thể hủy shader, nên phải nằm ngoài khóa
+        if (j->pending) {
+            j->pending->h = h;
+            atomic_store(&j->pending->done, true);
+            pending_drop(j->d, j->pending);
+            free(j);
+            pthread_mutex_lock(&ah.mu);
+            continue;
+        }
         pthread_mutex_lock(&ah.mu); memset(j->sh, 0, sizeof j->sh); j->h = h; j->state = 2; pthread_cond_broadcast(&ah.done); opt_count(OPT_GPU_ASYNC, 0);
     }
     return NULL;
@@ -1058,14 +1116,36 @@ static void *ahead_loop(void *arg) {
 static bool try_hold(GShader *s) { int n = atomic_load(&s->o.refs); while (n > 0) if (atomic_compare_exchange_weak(&s->o.refs, &n, n + 1)) return true; return false; } // shader đang chờ hủy thì thôi
 static bool job_busy(const Job *j) { return j && j->state != 3; }
 static Job *job_find(const Dev *d, u64 key) { for (Job *j = ah.by[key & 1023]; j; j = j->same) if (j->key == key && j->d == d) return j; return NULL; }
+static void ahead_wake(void) {
+    if (ah.crew < 2) { pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 4u << 20); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); if (!pthread_create(&t, &a, ahead_loop, NULL)) ah.crew++; pthread_attr_destroy(&a); }
+    pthread_cond_signal(&ah.work);
+}
+static Pending *queue_variant(GCtx *g, const PKey *k) {
+    Pending *p = calloc(1, sizeof *p);
+    Job *j = calloc(1, sizeof *j);
+    if (!p || !j) { free(p); free(j); return NULL; }
+    atomic_init(&p->refs, 2); atomic_init(&p->done, false);
+    j->pending = p; j->d = g->d; j->k = *k; j->vi = g->vi[k->vi];
+    for (int i = 0; i < 5; i++) if (k->sh[i]) j->sh[i] = hold(g->s.sh[i]);
+    pthread_mutex_lock(&ah.mu);
+    ahead_wake();
+    if (ah.crew) {
+        if (!ah.tail) ah.tail = &ah.head;
+        *ah.tail = j; ah.tail = &j->next;
+        pthread_mutex_unlock(&ah.mu);
+        return p;
+    }
+    pthread_mutex_unlock(&ah.mu);
+    for (int i = 0; i < 5; i++) drop(j->sh[i]);
+    free(j); free(p); return NULL;
+}
 static void job_put(Dev *d, u64 key, GShader *const sh[6], const PKey *k, const Vi *vi) { // giữ ah.mu; nhận luôn các lượt giữ shader. Không nhận được thì trả lại ở nơi gọi
     Job *j = job_find(d, key); const bool old = j != NULL; if (!j && !(j = calloc(1, sizeof *j))) return;
     j->key = key; j->d = d; j->state = 0; memcpy(j->sh, sh, sizeof j->sh); if (k) j->k = *k;
     if (vi) j->vi = *vi;
     if (!old) { j->same = ah.by[key & 1023]; ah.by[key & 1023] = j; }
     if (!j->queued) { if (!ah.tail) ah.tail = &ah.head; *ah.tail = j; ah.tail = &j->next; j->queued = true; }
-    if (ah.crew < 2) { pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 4u << 20); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); if (!pthread_create(&t, &a, ahead_loop, NULL)) ah.crew++; pthread_attr_destroy(&a); }
-    pthread_cond_signal(&ah.work);
+    ahead_wake();
 }
 static void row_put(const PRec *r, u64 key) { // giữ ah.mu
     if (ah.n == ah.cap) { u32 cap = ah.cap ? ah.cap * 2 : 256; PRow *t = realloc(ah.row, cap * sizeof *t); if (!t) return; ah.row = t; ah.cap = cap; }
@@ -1133,6 +1213,29 @@ static bool pipe_bind(GCtx *g) {
         int r = s->blend.independent ? j : 0; if (!k.rt[j] || !(live >> j & 1) || !(out >> j & 1)) continue; // PS không ghi, hoặc đích đã bị gỡ: giữ nguyên ảnh
         k.bl[j].mask = s->blend.rt[r].mask;
         if (s->blend.rt[r].on && s->blend.rt[r].mask && (fmt_feat(d, k.rt[j]) & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT)) { k.bl[j].on = 1; k.bl[j].src = s->blend.rt[r].src; k.bl[j].dst = s->blend.rt[r].dst; k.bl[j].op = s->blend.rt[r].op; k.bl[j].srca = s->blend.rt[r].srca; k.bl[j].dsta = s->blend.rt[r].dsta; k.bl[j].opa = s->blend.rt[r].opa; }
+    }
+    g->wait_variant = false;
+    // Giữ pipeline chung đến khi GPU dùng xong.
+    if (s->sh[SH_VS]->base || (s->sh[SH_PS] && s->sh[SH_PS]->base)) {
+        u64 id = hash64(&k, sizeof k);
+        Pipe **slot = &g->pt[id & (COUNT(g->pt) - 1)], *v = *slot;
+        while (v && (v->hash != id || memcmp(&k, &v->key, sizeof k))) v = v->next;
+        if (!v && (v = calloc(1, sizeof *v))) {
+            v->hash = id; v->key = k; v->pending = queue_variant(g, &k);
+            v->next = *slot; *slot = v; g->npipe++;
+        }
+        if (v) {
+            v->last = g->l->cur;
+            if (v->pending && atomic_load(&v->pending->done)) {
+                v->h = v->pending->h; v->pending->h = VK_NULL_HANDLE;
+                pending_drop(d, v->pending); v->pending = NULL;
+            }
+        }
+        if (!v || !v->h) {
+            for (int i = 0; i < 5; i++) if (k.sh[i] && s->sh[i]->base) k.sh[i] = s->sh[i]->base->id;
+            g->wait_variant = v && v->pending;
+            opt_count(OPT_GPU_COMMON, 0);
+        }
     }
     VkPipelineLayout lay = gfx_layout(g); u64 h = hash64(&k, sizeof k); Pipe **b = &g->pt[h & (COUNT(g->pt) - 1)], *p = *b; while (p && (p->hash != h || memcmp(&p->key, &k, sizeof k))) p = p->next;
     if (!p) { p = calloc(1, sizeof *p); if (!p) return false; p->hash = h; p->key = k; p->h = lay ? pipe_get(g, &k, lay) : VK_NULL_HANDLE; p->next = *b; *b = p; g->npipe++; }
@@ -1598,7 +1701,7 @@ static bool draw_ready(GCtx *g, bool indexed, GBuf *ind) {
     if (was_open && !g->pass.open) remark(g, ind);
     if (!g->pass.open && !begin_pass(g)) return false;
     g->dres &= 0x20; g->vres = false;
-    if (g->dirty & D_PIPE) { if (!pipe_bind(g)) return false; g->dirty &= ~(u32)D_PIPE; }
+    if (g->dirty & D_PIPE) { if (!pipe_bind(g)) return false; if (!g->wait_variant) g->dirty &= ~(u32)D_PIPE; }
     if (g->dset & 0x1f) {
         bool tess = s->topo == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST, ok = true; u32 m = g->dset; g->dset &= 0x20;
         if (s->sh[SH_PS] && (m >> SH_PS & 1)) ok &= set_bind(g, 0, SH_PS, -1, g->lay_now);
@@ -2014,7 +2117,7 @@ static void sweep_pipes(GCtx *g) { // shader đã chết thì pipeline dựng t�
     pthread_mutex_lock(&life_mu); u32 from = g->dead_seen, to = (u32)dead_n; u32 *ids = to > from ? malloc((to - from) * 4ul) : NULL; if (ids) memcpy(ids, dead_ids + from, (to - from) * 4ul); pthread_mutex_unlock(&life_mu); if (!ids) return;
     for (int b = 0; b < COUNT(g->pt); b++) for (Pipe **p = &g->pt[b]; *p;) {
         Pipe *q = *p; bool hit = false; for (u32 k = 0; k < to - from && !hit; k++) for (int j = 0; j < 5; j++) hit |= q->key.sh[j] == ids[k];
-        if (hit && q->last <= g->l->done) { *p = q->next; if (q->h) g->d->vkDestroyPipeline(g->d->h, q->h, NULL); free(q); g->npipe--; } else { if (hit) to = from; p = &q->next; } // còn đang chạy: để lần sau
+        if (hit && q->last <= g->l->done) { *p = q->next; if (q->h) g->d->vkDestroyPipeline(g->d->h, q->h, NULL); pending_drop(g->d, q->pending); free(q); g->npipe--; } else { if (hit) to = from; p = &q->next; } // còn đang chạy: để lần sau
     }
     if (to > from) for (int c = 0; c < g->ncp;) { bool hit = false; for (u32 k = 0; k < to - from; k++) hit |= g->cp[c].id == ids[k]; if (hit && g->cp[c].last <= g->l->done) { if (g->cp[c].h) g->d->vkDestroyPipeline(g->d->h, g->cp[c].h, NULL); g->cp[c] = g->cp[--g->ncp]; } else { if (hit) to = from; c++; } }
     if (to > from) g->dead_seen = to;
@@ -2045,7 +2148,7 @@ static _Atomic u32 trim_ask, trim_level;
 static u64 gfx_trimmer(int level, void *who) { (void)who; if (opt_on(OPT_MEM_TRIM)) { atomic_store(&trim_level, (u32)level); atomic_fetch_add(&trim_ask, 1); } return 0; }
 static void pools_trim(GCtx *g, u64 old) { // pipeline lâu không dùng (dựng lại được từ cache), descriptor pool thừa
     Dev *d = g->d; int gone = 0;
-    for (int b = 0; b < COUNT(g->pt); b++) for (Pipe **p = &g->pt[b]; *p;) { Pipe *q = *p; if (q->last + old < g->l->cur && q->last <= g->l->done) { *p = q->next; if (q->h) d->vkDestroyPipeline(d->h, q->h, NULL); free(q); g->npipe--; gone++; } else p = &q->next; }
+    for (int b = 0; b < COUNT(g->pt); b++) for (Pipe **p = &g->pt[b]; *p;) { Pipe *q = *p; if (q->last + old < g->l->cur && q->last <= g->l->done) { *p = q->next; if (q->h) d->vkDestroyPipeline(d->h, q->h, NULL); pending_drop(g->d, q->pending); free(q); g->npipe--; gone++; } else p = &q->next; }
     for (int k = 0; k < NBATCH; k++) { Batch *b = &g->b[k]; if ((k == g->bi && g->open) || b->val > g->l->done) continue; while (b->ndp > b->dpi + 1) d->vkDestroyDescriptorPool(d->h, b->dp[--b->ndp], NULL), gone++; }
     opt_unit(OPT_MEM_TRIM, "món đã bỏ"); if (gone) opt_count(OPT_MEM_TRIM, (u64)gone);
 }
@@ -2384,7 +2487,7 @@ void gfx_free(GCtx *g) {
     for (int k = 0; k < NBATCH; k++) { Batch *b = &g->b[k]; if (b->pool) d->vkDestroyCommandPool(d->h, b->pool, NULL); for (int j = 0; j < b->ndp; j++) d->vkDestroyDescriptorPool(d->h, b->dp[j], NULL); for (int j = 0; j < b->nup; j++) { d->vkDestroyBuffer(d->h, b->up[j].h, NULL); gpu_free(d, &b->up[j].m); } free(b->dp); free(b->up); free(b->skey); free(b->sval); free(b->all); free(b->seq); }
     if (g->ts) d->vkDestroyQueryPool(d->h, g->ts, NULL);
     for (int k = 0; k < g->nspare; k++) { d->vkDestroyBuffer(d->h, g->spare[k].h, NULL); gpu_free(d, &g->spare[k].m); }
-    for (int k = 0; k < COUNT(g->pt); k++) for (Pipe *p = g->pt[k], *n; p; p = n) { n = p->next; if (p->h) d->vkDestroyPipeline(d->h, p->h, NULL); free(p); }
+    for (int k = 0; k < COUNT(g->pt); k++) for (Pipe *p = g->pt[k], *n; p; p = n) { n = p->next; if (p->h) d->vkDestroyPipeline(d->h, p->h, NULL); pending_drop(d, p->pending); free(p); }
     for (int k = 0; k < g->ncp; k++) if (g->cp[k].h) d->vkDestroyPipeline(d->h, g->cp[k].h, NULL);
     for (int k = 0; k < g->npl; k++) d->vkDestroyPipelineLayout(d->h, g->pl[k].h, NULL);
     for (int k = 0; k < g->nmeta; k++) d->vkDestroyPipeline(d->h, g->meta[k].h, NULL);

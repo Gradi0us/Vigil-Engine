@@ -62,6 +62,7 @@ bool image_set(const char *name, int level);
     X(GPU_TILE,    "gpu.tile",     0, 0, "bớt nạp, lưu và cắt pass D3D12") \
     X(GPU_BARRIER, "gpu.rao",      1, 1, "rào chắn đúng tầng cần, gộp lại một chỗ") \
     X(GPU_PACKED,  "gpu.nen",      1, 0, "giữ ảnh ở dạng nén của GPU, chỉ mở khi thật sự cần") \
+    X(GPU_COMMON,  "gpu.chung",    0, 0, "dùng shader chung khi chờ pipeline D3D8/9") \
     X(GPU_ASYNC,   "gpu.dungnen",  1, 1, "dựng pipeline trước ở luồng nền ngay khi có shader") \
     X(GPU_PCACHE,  "gpu.cache",    1, 0, "lưu shader và pipeline đã dựng ra đĩa") \
     X(GPU_THREAD,  "gpu.luong",    0, 0, "ghi lệnh vẽ ở luồng riêng, luồng game khỏi chờ driver") \
