@@ -22,6 +22,21 @@ W32     = loader_32 ordinal_32 d2d_32 sys_32 sec_32 net_32 dxgi_32 w32_eh w32_cp
 
 all: $(OUT)/vigil-run
 
+INTERP_SRC = tests/interpolation.c nt_d3dc.c d3d_sm5.c d3d_dxil.c d3d_spvopt.c
+.PHONY: interpolation interpolation-val
+interpolation: $(OUT)/interpolation
+	mkdir -p $(OUT)/interp-spv
+	python3 -B tests/dxil_thu.py interpolation $(OUT)/interp-spv
+	$(OUT)/interpolation $(OUT)/interp-spv dxil
+	python3 -B tests/interpolation_edge.py $(OUT)/interp-spv
+
+interpolation-val: interpolation
+	set -e; for f in $(OUT)/interp-spv/uv-*.spv; do spirv-val --target-env vulkan1.3 "$$f"; done
+
+$(OUT)/interpolation: $(INTERP_SRC) $(wildcard *.h ../core/*.h)
+	mkdir -p $(OUT)
+	$(CC) -std=gnu11 -O2 -Wall -Wextra -I. -I../core $(VKINC) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ $(INTERP_SRC) -lm -lpthread
+
 NET_SRC = tests/net_thu.c d3d_vk.c d3d_bc.c d3d_clip.c bo_nho.c dieu_phoi.c toi_uu.c decode.c ../core/nhip.c
 .PHONY: net_thu
 net_thu: $(OUT)/net_thu

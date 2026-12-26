@@ -503,6 +503,18 @@ def SO(id_, row, col, v, t='float'): return 'call void @dx.op.storeOutput.%s(i32
 def LI(n, id_, row, col, vx='undef', t='float'): return '%%%s = call %s @dx.op.loadInput.%s(i32 4, i32 %d, i32 %s, i8 %d, i32 %s)\n' % (n, t, 'f32' if t == 'float' else t, id_, row, col, vx)
 def fn(b): return 'define void @main() {\n' + b + 'ret void\n}\n'
 POS = ('SV_Position', 9, 3, [0], 4, 4, 0, 0)
+if TOOL == 'interpolation':
+    for mode in range(1, 8):
+        uv = ('TEXCOORD', 9, 0, [0], mode, 1, 1, 2)
+        pos = ''.join(SO(0, 0, k, '1.0' if k == 3 else '0.0') for k in range(4))
+        vs_ir = module('vs', fn(pos + SO(1, 0, 0, '0.5')), (), ('null', [POS, uv], 'null'))
+        ps_ir = module('ps', fn(LI('u', 0, 0, 0) + SO(0, 0, 0, '%u')), (),
+                       ([uv], [('SV_Target', 9, 16, [0], 0, 1, 0, 0)], 'null'))
+        for stage, ir in enumerate((vs_ir, ps_ir)):
+            with open(os.path.join(TMP, 'uv-%d-%d.dxil' % (mode, stage)), 'wb') as f:
+                f.write(dxil_ghep.assemble(ir))
+    sys.exit(0)
+
 vs = fn(H('b', 2, 0, 0) + ''.join(LI('p%d' % k, 0, 0, k) for k in range(3)) + LI('vid', 2, 0, 0, t='i32') + LI('iid', 3, 0, 0, t='i32') + LI('uv', 1, 0, 1) + '''%s = add i32 %vid, %iid
 %f = uitofp i32 %s to float
 %c = call %dx.types.CBufRet.f32 @dx.op.cbufferLoadLegacy.f32(i32 59, %dx.types.Handle %b, i32 1)

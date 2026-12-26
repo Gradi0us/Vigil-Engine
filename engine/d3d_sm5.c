@@ -95,6 +95,70 @@ int dxbc_signature(const u8 *p, u32 len, const char *tag, ShElem *out, int max) 
 }
 void shader_free(Shader *s) { if (!s) return; free(s->code); free(s->res); memset(s, 0, sizeof *s); }
 
+// Chỉ ghép VS trực tiếp với PS. Giữ nội suy Vulkan khi cần đánh giá lại tại điểm khác.
+u32 dxbc_linear_mask(const void *blob, size_t size) {
+    u32 bytes, mask = 0, other = 0;
+    if (!blob || dxbc_chunk(blob, size, "DXIL", &bytes)) return 0;
+    const u8 *p = dxbc_chunk(blob, size, "SHEX", &bytes);
+    if (!p) p = dxbc_chunk(blob, size, "SHDR", &bytes);
+    if (!p || bytes < 8 || rd32(p) >> 16 || rd32(p+4) != bytes/4) return 0;
+    for (u32 i = 2; i < bytes/4;) {
+        const u8 *a = p + 4*i;
+        u32 t = rd32(a), op = t & 2047, n = t >> 24 & 127;
+        if (op == OP_CUSTOMDATA && i+1 < bytes/4) n = rd32(a+4);
+        if (!n || n > bytes/4-i || op == OP_EVAL_SNAPPED || op == OP_EVAL_SAMPLE || op == OP_EVAL_CENTROID) return 0;
+        if (op >= OP_DCL_INPUT_PS && op <= OP_DCL_INPUT_PS_SIV) {
+            if (n < 3 || t >> 31 || (rd32(a+4) & 0xfffff000u) != 0x00101000 || rd32(a+8) >= 32) return 0;
+            u32 bit = 1u << rd32(a+8);
+            if (op == OP_DCL_INPUT_PS && (t >> 11 & 15) == 4) mask |= bit;
+            else other |= bit;
+        }
+        i += n;
+    }
+    return mask & ~other;
+}
+
+// Chỉ đổi cả thanh ghi nếu VS ghi đúng kênh float mà PS đọc.
+bool dxbc_linear_pair(const void *vs, size_t nv, const void *ps, size_t np, u32 mask) {
+    if (!mask || dxbc_chunk(vs,nv,"DXIL",NULL)) return false;
+    ShElem out[64], in[32];
+    const char *tags[] = {"OSG1","OSG5","OSGN","ISG1","ISGN"};
+    int no = -1, ni = -1;
+    for (int i = 0; i < 5; i++) {
+        bool vertex = i < 3;
+        int *count = vertex ? &no : &ni;
+        if (*count >= 0) continue;
+        u32 len;
+        const u8 *p = dxbc_chunk(vertex ? vs : ps,vertex ? nv : np,tags[i],&len);
+        if (!p) continue;
+        int limit = vertex ? 64 : 32;
+        if (len < 8 || rd32(p) > (u32)limit) return false;
+        *count = dxbc_signature(p,len,tags[i],vertex ? out : in,limit);
+        if (*count < 0) return false;
+    }
+    bool position = false;
+    u32 matched = 0;
+    for (int j = 0; j < no; j++) {
+        const ShElem *v = &out[j];
+        if (v->sysval == V_POS && v->mask == 15 && !v->stream) position = true;
+    }
+    for (int i = 0; i < ni; i++) {
+        const ShElem *p = &in[i];
+        if (p->reg >= 32 || !(mask >> p->reg & 1)) continue;
+        if (p->sysval || p->type != 3 || !p->mask) return false;
+        int j = 0;
+        for (; j < no; j++) {
+            const ShElem *v = &out[j];
+            if (!v->stream && !v->sysval && v->type == 3 && v->reg == p->reg &&
+                v->index == p->index && !strcasecmp(v->name,p->name) &&
+                (v->mask & p->mask) == p->mask && !(v->used & p->used)) break;
+        }
+        if (j == no) return false;
+        matched |= 1u << p->reg;
+    }
+    return position && matched == mask;
+}
+
 bool dxbc_asks_samples(const void *blob, size_t size);
 bool dxbc_asks_samples(const void *blob, size_t size) { // PS có hỏi số mẫu hay chỗ đặt mẫu của đích vẽ không
     u32 len = 0; const u8 *p = dxbc_chunk(blob, size, "SHEX", &len); if (!p) p = dxbc_chunk(blob, size, "SHDR", &len);
@@ -1157,10 +1221,9 @@ static bool setup_io(C *c) {
         c->invar[r] = gvar(c, SpvStorageClassInput, ty(c, c->intype[r], 4)); SPV_DECO(m, c->invar[r], SpvDecorationLocation, r);
         if (st != SH_PS) continue;
         u32 mode = c->in_mode[r]; if (sm5_sig_t(e) != F_) c->in_mode[r] = mode = 1;
-        if (mode == 1) SPV_DECO(m, c->invar[r], SpvDecorationFlat);
-        if (mode == 4 || mode == 5 || mode == 7) SPV_DECO(m, c->invar[r], SpvDecorationNoPerspective);
-        if (mode == 3 || mode == 5) SPV_DECO(m, c->invar[r], SpvDecorationCentroid);
-        if (mode == 6 || mode == 7) { spv_cap(m, SpvCapabilitySampleRateShading); SPV_DECO(m, c->invar[r], SpvDecorationSample); s->sample_rate = true; }
+        if ((c->o->spec[6] >> r) & 1) {
+            if (mode != 4) return fail(c, "chế độ nội suy không khớp");
+        } else spv_interpolation(m, s, c->invar[r], mode);
     }
     // hằng patch đếm Location từ 31 xuống (giống d3d_dxil.c) để không đè lên đầu ra theo đỉnh
     for (u32 r = 0; r < 32 && (st == SH_HS || st == SH_DS); r++) if (c->patch_mask >> r & 1) { c->patch_var[r] = gvar(c, st == SH_HS ? SpvStorageClassOutput : SpvStorageClassInput, f4); SPV_DECO(m, c->patch_var[r], SpvDecorationLocation, 31 - r); spv_op(m, SPV_DECOS, SpvOpDecorate, 2, (u32[]){ c->patch_var[r], SpvDecorationPatch }); }
@@ -1219,7 +1282,18 @@ static u32 vo_load(C *c, u32 reg) { return load(c, ty(c, U_, 4), rf_ptr(c, &c->v
 static void store_outputs(C *c, u32 stream) { // chép thanh ghi ra sang biến Output (VS, DS, và mỗi lần emit của GS)
     Spv *m = &c->m; if (stream > 3) return;
     int raster = c->o->xfb && c->o->so_decl ? c->o->so_raster : 0; u32 clip = 0, cull = 0; u32 pf = spv_ptr(m, SpvStorageClassOutput, ty(c, F_, 1));
-    for (u32 r = 0; r < 32; r++) if (c->ovar[stream][r]) store(c, c->ovar[stream][r], cast(c, vo_load(c, r), U_, F_, 4));
+    // Qua phép cắt trong không gian clip, u*w vẫn tuyến tính. PS nhân lại với 1/w.
+    u32 mask = c->stage == SH_VS ? c->o->spec[6] : 0, w = 0;
+    if (mask) {
+        for (int k = 0; k < c->nod; k++) if (c->od[k].siv == V_POS && c->od[k].mask == 15)
+            w = elem(c, cast(c, vo_load(c, c->od[k].reg), U_, F_, 4), F_, 4, 3);
+        if (!w) { fail(c, "thiếu w để nội suy"); return; }
+    }
+    for (u32 r = 0; r < 32; r++) if (c->ovar[stream][r]) {
+        u32 v = cast(c, vo_load(c, r), U_, F_, 4);
+        if (mask >> r & 1) v = SPV_VAL(m, SpvOpVectorTimesScalar, ty(c, F_, 4), v, w);
+        store(c, c->ovar[stream][r], v);
+    }
     if ((int)stream == raster) {
         for (int k = 0; k < c->nod; k++) {
             const OutDecl *d = &c->od[k]; if (d->stream != stream || !d->siv || !d->mask) continue;
@@ -1256,6 +1330,12 @@ static void load_inputs(C *c) {
     if (st != SH_VS && st != SH_PS) return;
     for (u32 r = 0; r < 32 && !c->bad; r++) if (c->in_mask[r]) {
         u32 v = c->invar[r] ? cast(c, load(c, ty(c, c->intype[r], 4), c->invar[r]), c->intype[r], U_, 4) : nul(c, u4);
+        if (st == SH_PS && (c->o->spec[6] >> r & 1)) {
+            u32 f4 = ty(c, F_, 4);
+            u32 coord = load(c, f4, builtin(c, SpvStorageClassInput, SpvBuiltInFragCoord, f4));
+            u32 inv = elem(c, coord, F_, 4, 3);
+            v = cast(c, SPV_VAL(m, SpvOpVectorTimesScalar, f4, cast(c, v, U_, F_, 4), inv), F_, U_, 4);
+        }
         // dcl_input_ps_siv chỉ khai các kênh được đọc, có thể chỉ có z.
         u32 frag = 0;
         for (u32 k = 0; k < 4; k++) {
