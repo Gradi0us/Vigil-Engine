@@ -39,10 +39,42 @@ object Store {
     fun extra(c: Context): String = prefs(c).getString("extra", "") ?: ""
 
     // ---- công tắc tối ưu: chỉ lưu những cái người dùng đổi khác mặc định ----
-    fun sharpness(c: Context) = prefs(c).getString("opt.hinh.net", null)?.toIntOrNull()?.coerceIn(0, 3) ?: 0
+    fun sharpness(c: Context) = prefs(c).getString("opt.hinh.net", null)?.toIntOrNull()?.takeIf { it in 0..3 } ?: 0
     fun setSharpness(c: Context, level: Int) {
+        require(level in 0..3)
         prefs(c).edit().putString("opt.hinh.net", level.toString()).apply()
         Engine.optSet("hinh.net", level)
+    }
+    val ratios = listOf(50, 55, 67, 75, 85, 100)
+    fun optics(c: Context) = prefs(c).getString("opt.hinh.optics", null)?.toIntOrNull()?.takeIf { it in 0..5 } ?: 0
+    fun ratio(c: Context) = prefs(c).getString("opt.hinh.tile", null)?.toIntOrNull()?.takeIf { it in ratios } ?: 100
+    fun setOptics(c: Context, mode: Int, ratio: Int) {
+        require(mode in 0..5 && ratio in ratios)
+        prefs(c).edit().apply {
+            if (mode == 0) remove("opt.hinh.optics") else putString("opt.hinh.optics", mode.toString())
+            if (ratio == 100) remove("opt.hinh.tile") else putString("opt.hinh.tile", ratio.toString())
+        }.apply()
+    }
+    // Đọc cả phần gõ tay theo thứ tự engine nhận.
+    fun renderRatio(options: String?): Int {
+        var mode = 0
+        var percent = 100
+        for (item in options.orEmpty().split(';', ',', ' ', '\t', '\n', '\r')) {
+            val value = item.substringAfter('=', "").takeIf { it.length in 1..3 && it.all { ch -> ch in '0'..'9' } }?.toIntOrNull()
+            when (item.substringBefore('=').lowercase()) {
+                "tat" -> if ('=' !in item) { mode = 0; percent = 100 }
+                "hinh.optics" -> if (value != null && value in 0..5) mode = value
+                "hinh.tile" -> if (value != null && value in ratios) percent = value
+            }
+        }
+        return if (mode >= 2) percent else 100
+    }
+    fun renderSize(base: String, percent: Int): String {
+        if (percent == 100) return base
+        val w = base.substringBefore('x').toIntOrNull() ?: return base
+        val h = base.substringAfter('x').toIntOrNull() ?: return base
+        fun scaled(n: Int) = maxOf(2, (n * percent + 100) / 200 * 2)
+        return "${scaled(w)}x${scaled(h)}"
     }
     fun compression(c: Context): Int = when (val v = prefs(c).all["opt.gpu.astc"]) {
         true -> 1

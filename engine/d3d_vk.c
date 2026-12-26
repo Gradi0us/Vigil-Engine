@@ -833,6 +833,8 @@ struct Swap {
     Net net;
     _Atomic bool scrgb;
     bool drawable, variable_extent;
+    VkFormat fallback_gamma;
+    u32 logged_w, logged_h, output_w, output_h, virtual_w, virtual_h;
     Dev *d; u64 hwnd;
     Frame f[FRAMES];
     pthread_mutex_t m; pthread_cond_t cv;
@@ -1084,7 +1086,8 @@ static VkResult chain_make(Swap *s, u32 w, u32 h, int interval, bool linear) {
     VkSemaphoreCreateInfo g = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
     for (u32 k = 0; k < s->img_n; k++) if ((r = d->vkCreateSemaphore(d->h, &g, NULL, &s->done[k]))) return r;
     const VkFormat gamma = pick.format == VK_FORMAT_R8G8B8A8_UNORM ? VK_FORMAT_R8G8B8A8_SRGB : pick.format == VK_FORMAT_B8G8R8A8_UNORM ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_UNDEFINED;
-    if (linear && gamma && (r = mid_make(s, w, h, gamma))) return r;
+    s->fallback_gamma = linear ? gamma : VK_FORMAT_UNDEFINED;
+    s->logged_w = s->logged_h = 0;
     s->drawable = (i.imageUsage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && pick.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
     s->variable_extent = c.currentExtent.width == ~0u;
     s->cw = w; s->ch = h; s->cturn = c.currentTransform; s->cfmt = pick.format; s->cinterval = interval > 0; s->clinear = linear; s->stale = false;
@@ -1094,6 +1097,15 @@ extern _Atomic u32 mark_end __attribute__((weak)); void mark_put(const char *wha
 #define MARK(what, a, b) do { if (&mark_end && __builtin_expect(atomic_load_explicit(&mark_end, memory_order_relaxed) != 0, 0)) mark_put(what, (u64)(a), (u64)(b)); } while (0)
 static VkResult present_driver(Swap *s, VkImage src, VkImageLayout layout, VkFormat fmt, u32 w, u32 h, int interval, u32 ww, u32 wh, bool sampled, u32 samples) {
     const int level = atomic_load_explicit(&image_level[IMAGE_NET], memory_order_relaxed);
+    const int mode = image_level[IMAGE_OPTICS];
+    const int ratio = mode >= 2 ? image_level[IMAGE_TILE] : 100;
+    const bool upscale = mode >= 3 && ratio < 100;
+    if (ratio < 100 && ww == s->virtual_w && wh == s->virtual_h && s->output_w && s->output_h) {
+        ww = s->output_w;
+        wh = s->output_h;
+    }
+    int filter;
+    bool draw;
     Dev *d = s->d; Frame *f = &s->f[s->head % FRAMES]; VkResult r = 0; u32 at = 0;
     const bool linear = fmt == VK_FORMAT_R8G8B8A8_SRGB || fmt == VK_FORMAT_B8G8R8A8_SRGB || fmt == VK_FORMAT_R16G16B16A16_SFLOAT; // GPU tự đổi gamma khi chép giữa hai dạng, miễn đích cũng là sRGB
     const u64 deep = (u64)depth_of(DEPTH); Frame *o = s->head >= deep ? &s->f[(s->head - deep) % FRAMES] : NULL; const u64 t0 = now_ns();
@@ -1102,7 +1114,13 @@ static VkResult present_driver(Swap *s, VkImage src, VkImageLayout layout, VkFor
     frame_wait_gpu(now_ns() - t0); MARK("trinh: het cho khung cu", deep, 0);
     if (!f->got) { VkSemaphoreCreateInfo g = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO }; if ((r = d->vkCreateSemaphore(d->h, &g, NULL, &f->got))) return r; }
     for (int turn_ = 0;; turn_++) {
-        if ((!s->chain || s->stale || (level && s->variable_extent && (ww != s->cw || wh != s->ch)) || s->cinterval != (interval > 0) || s->clinear != linear) && (r = chain_make(s, ww, wh, interval, linear))) { chain_drop(s, false); return r == VK_NOT_READY ? 0 : r; } // làm dở thì bỏ hết, lần sau làm lại
+        if ((!s->chain || s->stale || ((level || ratio < 100) && s->variable_extent && (ww != s->cw || wh != s->ch)) || s->cinterval != (interval > 0) || s->clinear != linear) && (r = chain_make(s, ww, wh, interval, linear))) { chain_drop(s, false); return r == VK_NOT_READY ? 0 : r; } // làm dở thì bỏ hết, lần sau làm lại
+        // Chuẩn bị trước khi nhận ảnh để lỗi cấp phát không bỏ lại semaphore đã báo.
+        filter = upscale && (w < s->cw || h < s->ch) ? mode : 0;
+        draw = (level || filter) && net_prepare(s, src, fmt, sampled, samples, filter);
+        if (!draw && s->fallback_gamma && !s->mid) {
+            if ((r = mid_make(s, s->cw, s->ch, s->fallback_gamma))) { chain_drop(s, false); return r; }
+        }
         r = d->vkAcquireNextImageKHR(d->h, s->chain, ~0ull, f->got, VK_NULL_HANDLE, &at);
         MARK("trinh: co anh man hinh", at, s->img_n);
         if (r == VK_SUBOPTIMAL_KHR) r = 0; // vkQueuePresentKHR cũng sẽ báo; xét một lần ở đó
@@ -1111,10 +1129,14 @@ static VkResult present_driver(Swap *s, VkImage src, VkImageLayout layout, VkFor
     }
     if (r == VK_ERROR_SURFACE_LOST_KHR) { chain_drop(s, true); return 0; } // lần trình sau mở lại
     if (r || (r = frame_init(d, f))) return r;
-    const bool draw = level && net_draw(s, f, at, src, layout, fmt, sampled, samples, linear, level);
-    if (level && !draw) {
+    if (draw) net_draw(s, f, at, src, layout, linear, level, filter);
+    if (ratio < 100 && (s->logged_w != w || s->logged_h != h)) {
+        log_api("Vigil Optics %d: %ux%u -> %ux%u, RCAS %d", draw ? filter : 2, w, h, s->cw, s->ch, draw ? level : 0);
+        s->logged_w = w; s->logged_h = h;
+    }
+    if ((level || filter) && !draw) {
         static atomic_flag warned = ATOMIC_FLAG_INIT;
-        if (!atomic_flag_test_and_set(&warned)) log_api("Độ nét không khả dụng, dùng blit (nguồn %d, đích %d, mẫu %u)", fmt, s->cfmt, samples);
+        if (!atomic_flag_test_and_set(&warned)) log_api("Không lọc được ảnh, dùng blit (nguồn %d, đích %d, mẫu %u)", fmt, s->cfmt, samples);
     }
     if (!draw) {
         VkImageMemoryBarrier2 a[3] = { turn(src, layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, true, false), turn(s->img[at], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, true, true), turn(s->mid, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, true, true) };
@@ -1184,6 +1206,10 @@ Swap *swap_new(Dev *d, u64 hwnd) {
     Swap *s = d ? calloc(1, sizeof(*s)) : NULL;
     if (!s) return NULL;
     s->d = d; s->hwnd = hwnd;
+    const char *base = getenv("VIGIL_OPTICS_BASE"), *size = getenv("VIGIL_SCREEN");
+    if (base && size && sscanf(base, "%ux%u", &s->output_w, &s->output_h) == 2 &&
+        s->output_w <= 8192 && s->output_h <= 8192)
+        sscanf(size, "%ux%u", &s->virtual_w, &s->virtual_h);
     pthread_mutex_init(&s->m, NULL); pthread_cond_init(&s->cv, NULL);
     u64 fp = fp_enter(); window_open(s); fp_leave(fp);
     return s;
@@ -1218,6 +1244,8 @@ u32 swap_present(Swap *s, VkImage src, VkImageLayout layout, VkFormat fmt, u32 w
 u32 swap_present_image(Swap *s, VkImage src, VkImageLayout layout, VkFormat fmt, u32 w, u32 h, int interval, bool sampled, u32 samples) {
     int ww = 0, wh = 0;
     if (!s || !src || !w || !h) return DXGI_ERROR_INVALID_CALL;
+    // Cả blit lẫn sampler2D đều cần ảnh đã resolve.
+    if (samples > 1) { log_api("Cần resolve trước khi trình (%u mẫu)", samples); return DXGI_ERROR_INVALID_CALL; }
     dvk_memory_tick(s->d);
     if (!gui_client_size(s->hwnd, &ww, &wh) || ww <= 0 || wh <= 0) return DXGI_STATUS_OCCLUDED;
     u64 fp = fp_enter();

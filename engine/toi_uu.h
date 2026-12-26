@@ -9,7 +9,9 @@
 #include <stdio.h>
 
 // X(mã, "tên", mặc định, đổi được giữa lúc chạy, "việc nó làm")
-#define IMAGE_SETTINGS(X) X(NET, "hinh.net", 3)
+#define IMAGE_SETTINGS(X) X(NET, "hinh.net", 3) \
+    X(OPTICS, "hinh.optics", 5) \
+    X(TILE, "hinh.tile", 100)
 enum {
 #define X(id, name, maxval) IMAGE_##id,
     IMAGE_SETTINGS(X)
@@ -18,6 +20,25 @@ enum {
 };
 extern _Atomic u8 image_level[IMAGE_COUNT];
 bool image_set(const char *name, int level);
+
+static inline bool optics_ratio(int p) {
+    return p == 50 || p == 55 || p == 67 || p == 75 || p == 85 || p == 100;
+}
+static inline int optics_size(int n, int mode, int percent) {
+    if (mode < 2 || percent == 100) return n;
+    int pairs = (n * percent + 100) / 200;
+    return pairs ? pairs * 2 : 2;
+}
+
+// Mỗi chuỗi khung giữ một bộ đếm riêng. Chỉ đề nghị cỡ cho lần Reset tới.
+typedef struct {
+    double ms[120], budget;
+    int count, hot, cool, age, ratio, filter, ceiling;
+    bool calibrated, dirty;
+} OpticsAuto;
+void optics_calibrate(OpticsAuto *a, int ceiling, int fps, bool busy,
+                      double native_ms, int probe_ratio, double probe_ms);
+void optics_frame(OpticsAuto *a, double gpu_ms, bool generated, bool compiled);
 
 #define OPTS(X) \
     X(GPU_VET,     "gpu.vet",      0, 0, "ghi pass GPU khi mất thiết bị") \

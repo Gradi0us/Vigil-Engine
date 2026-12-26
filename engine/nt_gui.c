@@ -2,6 +2,7 @@
 #define GUI_INTERNAL
 #include "nt_ext.h"
 #include "screen.h"
+#include "toi_uu.h"
 #include <ctype.h>
 #include <strings.h>
 #include <errno.h>
@@ -69,7 +70,8 @@ static u64 change_settings(const u8 *p, bool wide, u32 flags) {
         memcpy(&f, p + name + 8, 4);
         if (f & 0x80000) memcpy(&w, p + tail + 4, 4);
         if (f & 0x100000) memcpy(&h, p + tail + 8, 4);
-        if (w < 320 || h < 200 || w > 8192 || h > 8192) return (u32)-2; // DISP_CHANGE_BADMODE
+        bool initial = image_level[IMAGE_OPTICS] >= 2 && w == first_w && h == first_h;
+        if ((!initial && (w < 320 || h < 200)) || w > 8192 || h > 8192) return (u32)-2; // DISP_CHANGE_BADMODE
     }
     if (!(flags & 2)) gui_set_mode(w, h); // CDS_TEST thì chỉ hỏi
     return 0;

@@ -20,7 +20,10 @@ object Launch {
     }
     /** Màn hình nền Windows. exe: mở luôn chương trình này, null nếu chỉ mở máy. */
     @JvmStatic fun desktop(c: Context, exe: File?): Intent {
-        val env = Store.env(c); env["VIGIL_SCREEN"] = DesktopActivity.size(c)
+        val env = Store.env(c)
+        val percent = Store.renderRatio(env["VIGIL_OPT"])
+        if (percent < 100) env["VIGIL_OPTICS_BASE"] = DesktopActivity.size(c, 100)
+        env["VIGIL_SCREEN"] = DesktopActivity.size(c, percent)
         write(c, env, Store.deskEnv(c))
         return Intent(c, DesktopActivity::class.java).apply { if (exe != null) putExtra(DesktopActivity.RUN, exe.path) }
     }
@@ -32,9 +35,31 @@ object Launch {
         if (!tmp.renameTo(f)) tmp.delete()
     }
 
+    // Chốt một lần trước khi game đọc kích thước. Surface đã trừ dải đen.
+    fun surfaceSize(screen: ScreenView, w: Int, h: Int) {
+        val percent = Store.renderRatio(android.system.Os.getenv("VIGIL_OPT"))
+        if (percent == 100 || w <= 0 || h <= 0) return
+        val base = "${w}x$h"
+        val size = Store.renderSize(base, percent)
+        val x = size.substringBefore('x').toInt()
+        val y = size.substringAfter('x').toInt()
+        if (x !in 160..8192 || y !in 120..8192) return
+        try {
+            android.system.Os.setenv("VIGIL_OPTICS_BASE", base, true)
+            android.system.Os.setenv("VIGIL_SCREEN", size, true)
+            screen.dragSize(x, y)
+        } catch (e: android.system.ErrnoException) { android.util.Log.w("Vigil", "Optics", e) }
+    }
+
     @JvmStatic fun intent(c: Context, exe: File, args: List<String>): Intent {
         val p = Store.prefs(c)
         val env = Store.env(c)
+        val percent = Store.renderRatio(env["VIGIL_OPT"])
+        if (percent < 100) {
+            val base = env.getValue("VIGIL_SCREEN")
+            env["VIGIL_OPTICS_BASE"] = base
+            env["VIGIL_SCREEN"] = Store.renderSize(base, percent)
+        }
         write(c, env, Store.envFile(c))
         return Intent(c, PlayActivity::class.java)
             .putExtra(PlayActivity.EXE, exe.path)

@@ -49,7 +49,7 @@ class EnginePanel(private val a: Activity, private val list: LinearLayout, priva
         names.forEachIndexed { i, s -> addView(words(s, 13.5f, if (i == now) Look.INK else Look.TEXT, i == now).apply { gravity = Gravity.CENTER; setPadding(dp(14), 0, dp(14), 0); minHeight = dp(40); background = Look.press(dp(9).toFloat(), if (i == now) Look.round(Look.TEAL, dp(9).toFloat()) else null); isSelected = i == now; setOnClickListener { if (i != now) pick(i) } }) }
     }
     @Suppress("DEPRECATION") private fun flip(on: Boolean, name: String, act: (Switch, Boolean) -> Unit) = Switch(a).apply { isChecked = on; contentDescription = name; setOnCheckedChangeListener { v, x -> if (v.isPressed || v.isAccessibilityFocused) act(this, x) } }
-    private fun reset() { Store.setSharpness(a, 0); Store.setCompression(a, 0); Store.setOpt(a, "hinh.net", null); Store.setFast(a, false); for (o in opts) Store.setOpt(a, o.name, null); for (o in opts) if (o.name != "ban.chung") apply(o, o.def); again() }
+    private fun reset() { Store.setOptics(a, 0, 100); Store.setSharpness(a, 0); Store.setCompression(a, 0); Store.setOpt(a, "hinh.net", null); Store.setFast(a, false); for (o in opts) Store.setOpt(a, o.name, null); for (o in opts) if (o.name != "ban.chung") apply(o, o.def); again() }
 
     fun show(p: Page) {
         if (opts.isEmpty()) { line(t("Không nạp được engine", "The engine could not be loaded"), t("Cài lại app rồi thử lại.", "Reinstall the app and try again."), null); return }
@@ -63,7 +63,7 @@ class EnginePanel(private val a: Activity, private val list: LinearLayout, priva
                 for (o in set) { Store.setOpt(a, o.name, if (x == normal(o)) null else x); apply(o, x) }
             })
         }
-        if (p == Page.SPEED && (Store.fast(a) || Store.sharpness(a) != 0 || Store.compression(a) != 0 || opts.any { Store.optChoice(a, it.name) != null })) line(t("Về mặc định", "Reset to default"), t("Cho mọi thiết lập của engine.", "For every engine setting."),
+        if (p == Page.SPEED && (Store.fast(a) || Store.optics(a) != 0 || Store.ratio(a) != 100 || Store.sharpness(a) != 0 || Store.compression(a) != 0 || opts.any { Store.optChoice(a, it.name) != null })) line(t("Về mặc định", "Reset to default"), t("Cho mọi thiết lập của engine.", "For every engine setting."),
             words(t("Đặt lại", "Reset"), 13.5f, Look.TEXT, true).apply { gravity = Gravity.CENTER; minHeight = dp(40); setPadding(dp(16), 0, dp(16), 0); background = Look.press(dp(12).toFloat(), Look.round(0x24FFFFFF, dp(12).toFloat())); setOnClickListener { reset() } })
         list.addView(words(t("Thay đổi có tác dụng với chương trình mở sau đó.", "Changes apply to programs opened afterwards."), 12.5f, Look.DIM).apply { setPadding(0, dp(10), 0, 0) })
     }
@@ -89,7 +89,50 @@ class EnginePanel(private val a: Activity, private val list: LinearLayout, priva
         names.forEachIndexed { i, s -> addView(words(s, 14f, if (i == now) Look.INK else Look.TEXT, true).apply { gravity = Gravity.CENTER; maxLines = 1; minHeight = dp(42); background = Look.press(dp(10).toFloat(), Look.round(if (i == now) Look.TEAL else 0x1FFFFFFF, dp(10).toFloat())); isSelected = i == now; setOnClickListener { if (i != now) pick(i) } }, LinearLayout.LayoutParams(0, -2, 1f).apply { if (i > 0) marginStart = dp(6) }) }
     }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
     private fun vigil() {
-        block("optics", "Vigil Optics", null) {}
+        val mode = Store.optics(a)
+        val percent = Store.ratio(a)
+        val names = listOf(t("Tắt", "Off"), t("Tự động", "Auto"), t("Chỉ giảm độ phân giải", "Lower resolution only"),
+            t("Siêu nhẹ", "Ultra light"), t("Cân bằng", "Balanced"), t("Cao cấp", "High quality"))
+        val notes = listOf(
+            t("Giữ nguyên độ phân giải dù đã chọn tỉ lệ thấp hơn.", "Keep the original resolution even if a lower ratio is saved."),
+            t("Giữ ở 100% vì chưa đo được thời gian GPU đủ chính xác.", "Stays at 100% until reliable GPU timings are available."),
+            t("Game vẽ ít điểm ảnh hơn rồi kéo hình lên như bình thường.", "Render fewer pixels and stretch the picture normally."),
+            t("Phóng ảnh nhanh, chi tiết nhỏ có thể hơi mềm.", "Scale up quickly with slightly softer details."),
+            t("Giữ đường viền rõ hơn khi phóng ảnh.", "Keep edges clearer as the picture scales up."),
+            t("Làm mượt cả đường chéo nhưng tốn thêm sức GPU.", "Smooth diagonal lines at a higher GPU cost."))
+        val modes = listOf(0, 3, 4, 5, 2)
+        block("optics", "Vigil Optics", names[mode]) {
+            addView(words(notes[mode], 12.5f, Look.DIM))
+            // Cuộn riêng từng hàng để tên dài vẫn đọc được trên màn hình hẹp.
+            fun row(labels: List<String>, selected: Int, pick: (Int) -> Unit) {
+                val strip = android.widget.HorizontalScrollView(a).apply { isHorizontalScrollBarEnabled = false }
+                val buttons = LinearLayout(a)
+                strip.addView(buttons)
+                labels.forEachIndexed { i, label ->
+                    val active = i == selected
+                    val button = words(label, 14f, if (active) Look.INK else Look.TEXT, true).apply {
+                        gravity = Gravity.CENTER
+                        minHeight = dp(44)
+                        minimumWidth = dp(52)
+                        setPadding(dp(12), 0, dp(12), 0)
+                        background = Look.press(dp(10).toFloat(), Look.round(if (active) Look.TEAL else 0x1FFFFFFF, dp(10).toFloat()))
+                        isSelected = active
+                        setOnClickListener { if (!active) pick(i) }
+                    }
+                    buttons.addView(button, LinearLayout.LayoutParams(-2, -2).apply { if (i > 0) marginStart = dp(6) })
+                    if (active) strip.post { strip.scrollTo(maxOf(0, button.right - strip.width), 0) }
+                }
+                addView(strip, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+            }
+            row(modes.map { names[it] }, modes.indexOf(mode)) { Store.setOptics(a, modes[it], percent); apply(); again() }
+            addView(words(t("Tỉ lệ dựng so với màn hình", "Render size relative to display"), 12.5f, Look.DIM).apply { setPadding(0, dp(12), 0, 0) })
+            row(Store.ratios.map { it.toString() + "%" }, Store.ratios.indexOf(percent)) {
+                Store.setOptics(a, mode, Store.ratios[it]); apply(); again()
+            }
+            val hint = if (mode >= 2 && percent == 100) t("Ở 100% ảnh không cần phóng. ", "No scaling at 100%. ") else ""
+            addView(words(hint + t("Áp dụng cho cả ảnh, kể cả chữ, từ lần mở game hoặc màn hình nền sau.",
+                "Applies to the full frame, including text, next time you open the game or desktop."), 12.5f, Look.DIM).apply { setPadding(0, dp(10), 0, 0) })
+        }
         val net = Store.sharpness(a); val nets = listOf(t("Tắt", "Off"), "Lite", "Medium", "Ultra")
         block("rcas", "Vigil RCAS", nets[net]) {
             addView(words(t("Làm nét viền và chi tiết của hình, không tạo viền trắng. Đổi được ngay khi đang chơi.", "Sharpens edges and detail without white halos. Can be changed while playing."), 12.5f, Look.DIM))

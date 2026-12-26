@@ -63,7 +63,10 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
         const val RUN = "run"                       // mở luôn EXE này
         private const val FRONT = 0; private const val SMALL = 1; private const val FULL = 2; private const val CLOSE = 3; private const val KILL = 4; private const val PLACE = 5; private const val HOLD = 6; private const val FREE = 7
         /** Màn hình ảo cùng tỉ lệ với máy, chiều cao theo cỡ người dùng chọn. */
-        fun size(c: Context): String = Store.wide(c, intArrayOf(540, 640, 800)[Store.prefs(c).getInt("ban.co", 1).coerceIn(0, 2)])
+        fun size(c: Context, percent: Int = Store.renderRatio(Store.optString(c))): String {
+            val base = Store.wide(c, intArrayOf(540, 640, 800)[Store.prefs(c).getInt("ban.co", 1).coerceIn(0, 2)])
+            return Store.renderSize(base, percent)
+        }
     }
     private class Win(val h: Int, val pid: Int, val state: Int, val l: Int, val t: Int, val r: Int, val b: Int, val title: String) { val active get() = state and 1 != 0; val small get() = state and 2 != 0; val full get() = state and 4 != 0 }
 

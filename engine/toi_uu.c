@@ -1,4 +1,6 @@
 #include "toi_uu.h"
+// Dùng chung danh sách tệp dịch hiện có của engine và Android.
+#include "opt_auto.c"
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -32,7 +34,7 @@ bool opt_fast(int id) { for (size_t k = 0; k < sizeof fast; k++) if (fast[k] == 
 bool opt_ready(int id) { return id >= 0 && id < OPT_COUNT; }
 static void put(int k, u8 on, u8 who) { if (pinned[k] <= who) { vg_opt[k] = on; pinned[k] = who; } }
 // Thiết lập đổi hình đứng ngoài các mức tối ưu.
-_Atomic u8 image_level[IMAGE_COUNT];
+_Atomic u8 image_level[IMAGE_COUNT] = { [IMAGE_TILE] = 100 };
 static struct { const char *name; int limit; _Atomic u8 pinned; } images[] = {
 #define X(id, name, maxval) [IMAGE_##id] = { name, maxval, 0 },
     IMAGE_SETTINGS(X)
@@ -40,7 +42,7 @@ static struct { const char *name; int limit; _Atomic u8 pinned; } images[] = {
 };
 static bool set_level(const char *name, int level, u8 who) {
     for (int i = 0; i < IMAGE_COUNT; i++) if (!strcasecmp(name, images[i].name)) {
-        if (level < 0 || level > images[i].limit) return false;
+        if (level < 0 || level > images[i].limit || (i == IMAGE_TILE && !optics_ratio(level))) return false;
         if (who >= images[i].pinned) {
             images[i].pinned = who;
             image_level[i] = (u8)level;
@@ -52,11 +54,17 @@ static bool set_level(const char *name, int level, u8 who) {
 bool image_set(const char *name, int level) { return set_level(name, level, 2); }
 static void apply(char *s, u8 who) {
     for (char *save, *p = strtok_r(s, ";, \t\r\n", &save); p; p = strtok_r(NULL, ";, \t\r\n", &save)) {
-        if (!strcasecmp(p, "tat")) for (int i = 0; i < IMAGE_COUNT; i++) set_level(images[i].name, 0, who);
+        if (!strcasecmp(p, "tat")) for (int i = 0; i < IMAGE_COUNT; i++) set_level(images[i].name, i == IMAGE_TILE ? 100 : 0, who);
         if (!strcasecmp(p, "tat") || !strcasecmp(p, "bat")) { for (int k = 0; k < OPT_COUNT; k++) if (k != OPT_GPU_ASTC || p[0] == 't' || p[0] == 'T') put(k, p[0] == 'b' || p[0] == 'B', who); continue; }
         if (!strcasecmp(p, "cao")) { for (size_t k = 0; k < sizeof fast; k++) put(fast[k], true, who); for (size_t k = 0; k < sizeof slow; k++) put(slow[k], false, who); continue; }
         char *eq = strchr(p, '='); if (eq) *eq = 0;
-        if (eq && eq[1] && !eq[2] && set_level(p, eq[1] - '0', who)) continue;
+        if (!strncasecmp(p, "hinh.", 5)) {
+            const char *v = eq ? eq + 1 : "";
+            size_t n = strspn(v, "0123456789");
+            if (!n || n > 3 || v[n] || !set_level(p, atoi(v), who))
+                fprintf(stderr, "vigil: giá trị không hợp lệ %s=%s\n", p, v);
+            continue;
+        }
         int k = opt_find(p);
         if (k < 0) fprintf(stderr, "vigil: không có công tắc \"%s\"\n", p); else if (k == OPT_GPU_ASTC) {
             if (eq && eq[1] >= '0' && eq[1] <= '3' && !eq[2]) put(k, (u8)(eq[1] - '0'), who);
@@ -78,9 +86,21 @@ void opt_live(char *line) { apply(line, 2); if (role_refresh) role_refresh(); }
 void opt_load(const char *path) {
     FILE *f = fopen(path, "re");
     char s[512];
-    if (!f) return;
-    while (fgets(s, sizeof s, f)) { char *c = strchr(s, '#'); if (c) *c = 0; apply(s, 1); }
-    fclose(f);
+    while (f && fgets(s, sizeof s, f)) { char *c = strchr(s, '#'); if (c) *c = 0; apply(s, 1); }
+    if (f) fclose(f);
+    // Android truyền sẵn cỡ ảo. Tiến trình con giữ nguyên cỡ của cha.
+    int mode = image_level[IMAGE_OPTICS], ratio = image_level[IMAGE_TILE];
+    if (mode == 1) fprintf(stderr, "Vigil Optics: 100%% (thiếu thời gian GPU tin cậy)\n");
+    if (mode < 2 || ratio == 100 || getenv("VIGIL_OPTICS_BASE")) return;
+    int w = 1280, h = 720;
+    const char *base = getenv("VIGIL_SCREEN");
+    if (base && (sscanf(base, "%dx%d", &w, &h) != 2 || w < 160 || h < 120 || w > 8192 || h > 8192)) return;
+    int x = optics_size(w, mode, ratio), y = optics_size(h, mode, ratio);
+    if (x < 160 || y < 120) return;
+    snprintf(s, sizeof s, "%dx%d", w, h);
+    if (setenv("VIGIL_OPTICS_BASE", s, 1)) return;
+    snprintf(s, sizeof s, "%dx%d", x, y);
+    setenv("VIGIL_SCREEN", s, 1);
 }
 
 static int width(const char *s) { int n = 0; for (; *s; s++) n += (*s & 0xc0) != 0x80; return n; } // số chữ thật, vì printf canh cột theo byte
