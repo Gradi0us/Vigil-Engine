@@ -165,7 +165,7 @@ static bool guard_hit(u64 at) { // chạm trang canh: mở khóa
 u32 seh_guard_set(u64 to, bool lock);
 u32 seh_guard_set(u64 to, bool lock) { // trả về quyền cũ
     const u32 was = *guard_at() == 1 ? 0x104 : 4;
-    if (lock) seh_guarantee(to - self->stack_low);
+    if (lock) { if (*guard_at() == 2) *guard_at() = 0; if (!seh_guarantee(to - self->stack_low) && !*guard_at()) *guard_at() = 2; } // 2: vừa mở ra, giờ khoá lại được ngay
     else if (was != 4 && !mprotect((void *)self->stack_low, guard_size(), PROT_READ | PROT_WRITE)) *guard_at() = 2;
     return was;
 }
