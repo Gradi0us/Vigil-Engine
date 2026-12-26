@@ -77,7 +77,7 @@ static void split_line(const char *s) {
 
 static struct timespec began;
 static bool opt_table;
-void main_report(void);
+void main_report(void); void jit_help_print(void);
 void main_report(void) {
     if (opt_table) { frame_report(stderr); opt_report(stderr); ram_report(stderr); }
     if (!opt_stats) return;
@@ -85,6 +85,7 @@ void main_report(void) {
     clock_gettime(CLOCK_MONOTONIC, &t);
     fprintf(stderr, "vigil: %.3f giây, %lu khối, %lu lệnh x86 đã dịch, %lu byte ARM64, %lu lần gọi API ở luồng cuối\n",
             (double)(t.tv_sec - began.tv_sec) + (double)(t.tv_nsec - began.tv_nsec) * 1e-9, (long)blocks_made, (long)insns_made, (long)host_bytes, self ? (long)self->cpu.native : 0);
+    jit_help_print();
 }
 
 static _Noreturn void run(const char *exe, bool check, bool force_tso) {

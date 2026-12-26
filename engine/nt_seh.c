@@ -1087,6 +1087,7 @@ const Api api_seh[] = {
     K(GetEnabledXStateFeatures), K(InitializeContext), K(InitializeContext2), K(LocateXStateFeature), K(GetXStateFeaturesMask), K(SetXStateFeaturesMask), K(CopyContext),
     N(_local_unwind), C(_local_unwind, _local_unwind),
     KN(__C_specific_handler), C(__C_specific_handler, __C_specific_handler),
+    { "crt", "__crtCapturePreviousContext", f_RtlCaptureContext, NULL }, { "crt", "__crtCaptureCurrentContext", f_RtlCaptureContext, NULL },
     C(__CxxFrameHandler, __CxxFrameHandler3), C(__CxxFrameHandler2, __CxxFrameHandler3), C(__CxxFrameHandler3, __CxxFrameHandler3), C(__CxxFrameHandler4, __CxxFrameHandler4), { "vcruntime140_1", "__CxxFrameHandler4", f___CxxFrameHandler4, NULL }, C(__std_terminate, __std_terminate), C(_CxxThrowException, _CxxThrowException),
     C(__uncaught_exceptions, __uncaught_exceptions), C(__uncaught_exception, __uncaught_exception), C(__processing_throw, __processing_throw),
     C(_CreateFrameInfo, _CreateFrameInfo), C(_FindAndUnlinkFrame, _FindAndUnlinkFrame), C(_IsExceptionObjectToBeDestroyed, _IsExceptionObjectToBeDestroyed), C(__CxxDetectRethrow, __CxxDetectRethrow), C(_SetWinRTOutOfMemoryExceptionCallback, _SetWinRTOutOfMemoryExceptionCallback),

@@ -896,6 +896,23 @@ static void by_hand(void) {
     alarm(5); c.r[RDI] = AREA + 0x9000 + 15; expect(O_INC, run_bytes(&c, "f0ff07") == 0, "khoá chung không được kẹt lại sau lỗi"); alarm(0);
     c.r[RDI] = (u64)ro - 40; c.r[RSI] = WIN; c.r[RCX] = 100; c.df = 0; run_bytes(&c, "f3a4"); expect(O_MOVS, c.r[RCX] == 60 && c.r[RDI] == (u64)ro && c.r[RSI] == WIN + 40, "rep movsb dừng đúng ở mép trang");
     c.r[RDI] = (u64)ro - 40; c.r[RCX] = 100; run_bytes(&c, "f3aa"); expect(O_STOS, c.r[RCX] == 60 && c.r[RDI] == (u64)ro, "rep stosb dừng đúng ở mép trang");
+    { // REP MOVS mà đích gối sau nguồn, và REPE CMPS: so với cách làm từng phần tử một
+        static u8 want[9000]; static const char *mv[4] = { "f3a4", "f366a5", "f3a5", "f348a5" }, *cp[4] = { "f3a6", "f366a7", "f3a7", "f348a7" };
+        u8 *w = (u8 *)ro - 12000; bool same = true, stop = true;
+        for (int t = 0; t < 4000; t++) {
+            u32 q = (u32)t * 2654435761u; int lg = t & 3, n = 1 << lg, dist = 1 + (int)(q >> 8) % (t & 4 ? 40 : 5000), cnt = (int)(q >> 20) % (3000 / n) + 1, off = (int)(q >> 4) % 1000;
+            for (int k = 0; k < 9000; k++) want[k] = w[k] = (u8)(k * 7 + (k >> 8) + t);
+            for (int k = 0; k < cnt; k++) { u64 v = 0; memcpy(&v, want + off + k * n, (size_t)n); memcpy(want + off + dist + k * n, &v, (size_t)n); }
+            c.r[RSI] = (u64)w + (u64)off; c.r[RDI] = c.r[RSI] + (u64)dist; c.r[RCX] = (u64)cnt; c.df = 0; run_bytes(&c, mv[lg]);
+            same &= !c.r[RCX] && c.r[RSI] == (u64)w + (u64)(off + cnt * n) && !memcmp(w, want, 9000);
+            int at = (int)(q >> 12) % cnt, len = cnt > 1500 / n ? 1500 / n : cnt; at %= len;
+            memcpy(w + 4000, w + off, 1600); bool cut = t & 8; if (cut) w[4000 + at * n] ^= 0x55;
+            c.r[RSI] = (u64)w + 4000; c.r[RDI] = (u64)want; memcpy(want, w + 4000, 1600); if (cut) want[at * n] ^= 0x55;
+            c.r[RCX] = (u64)len; run_bytes(&c, cp[lg]);
+            stop &= c.r[RCX] == (u64)(cut ? len - at - 1 : 0) && c.r[RSI] - (u64)w - 4000 == (u64)((cut ? at + 1 : len) * n) && !(c.nzcv >> 30 & 1) == cut;
+        }
+        expect(O_MOVS, same, "rep movs với đích gối sau nguồn"); expect(O_CMPS, stop, "repe cmps dừng đúng chỗ khác nhau đầu tiên");
+    }
     mprotect(ro, 0x1000, PROT_NONE);
     *(u16 *)(ro - 2) = 0x8001; c.r[RDI] = (u64)ro - 2; expect(O_MOVSX, run_bytes(&c, "666307") == 0 && (u16)c.r[RAX] == 0x8001, "66 63 chỉ đọc 2 byte");
     c.x[1].q[0] = 0x80000000; c.x[1].q[1] = 0; c.r[RDI] = (u64)ro - 4; *(u32 *)(ro - 4) = 77; expect(O_V_MASKMOVD, run_bytes(&c, "c4e2712c07") == 0 && c.x[0].d[0] == 77 && !c.x[0].d[1], "vmaskmovps bỏ qua làn nằm ở trang cấm");

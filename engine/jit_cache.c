@@ -26,14 +26,15 @@
 #pragma weak module_at
 #pragma weak vg_root
 #pragma weak wow_module_at
+#pragma weak jit_odd
 
-enum { MAGIC = 0x314d4756, FILE_MAX = 64 << 20, STEP = 128 << 10, FILES = 128 };
+enum { ODD = 4, MAGIC = 0x324d4756, FILE_MAX = 64 << 20, STEP = 128 << 10, FILES = 128 };
 static const u64 DIR_MAX = 384ull << 20;                      // cả thư mục: quá mức thì bỏ tệp lâu không dùng nhất
 typedef struct {
     u32 magic, size;                                          // size: cả bản ghi, bội của 16
     u64 rip, source, body;                                    // source: băm các đoạn x86. body: băm phần sau đầu này
     u32 bytes, slots, nslot; u16 nspan, nfix, nlink, tso;
-    u32 hot; u64 check;                                       // băm của chính đầu này
+    u32 hot, odd, pad; u64 check;                                       // băm của chính đầu này
 } Head;
 typedef struct { u64 base, size; u8 *map; u32 tail, room; int fd; bool writer; u32 *index, mask, count; } Store;
 _Atomic u64 cache_hits, cache_saved;
@@ -106,7 +107,7 @@ static bool place(void) { // thư mục chỉ biết được sau khi nt_core.c 
     state = 1;
     return true;
 }
-static u32 spot(u64 rip, u32 tso_) { return (u32)(((rip << 1 | tso_) * 0x9e3779b97f4a7c15ull) >> 32); }
+static u32 spot(u64 rip, u32 tso_) { return (u32)(((rip << 3 | tso_) * 0x9e3779b97f4a7c15ull) >> 32); }
 static void put(Store *f, u32 at) { // bản ghi sau thay bản ghi trước của cùng khối
     if ((f->count + 1) * 2 > f->mask + 1) {
         u32 n = f->index ? (f->mask + 1) * 2 : 1024, *was = f->index, wm = f->mask;
@@ -127,7 +128,7 @@ static void put(Store *f, u32 at) { // bản ghi sau thay bản ghi trước c�
 static bool sane(const Head *h, u64 left) {
     if (h->magic != MAGIC || h->check != head_check(h) || h->size > left || h->size & 15) return false;
     u64 need = sizeof *h + (u64)h->bytes + h->nspan * sizeof(CacheSpan) + h->nfix * sizeof(CacheFix) + h->nlink * sizeof(CacheLink);
-    return need <= h->size && !(h->bytes & 7) && h->tso < 2 && h->slots <= h->bytes;
+    return need <= h->size && !(h->bytes & 7) && h->tso <= ODD && h->slots <= h->bytes;
 }
 static bool file_open(Store *f) {
     u64 k = cache_hash(setup, &f->base, 16);                    // địa chỉ nạp và cỡ
@@ -147,6 +148,7 @@ static bool file_open(Store *f) {
         const Head *h = (const Head *)(f->map + f->tail);
         if (!sane(h, f->room - f->tail)) break;
         put(f, f->tail);
+        if (h->tso == ODD && jit_odd) jit_odd(h->rip);
         f->tail += h->size;
     }
     return true;
@@ -173,7 +175,7 @@ static bool source_hash(const CacheSpan *s, u32 n, bool (*readable)(u64), u64 *o
     *out = h;
     return true;
 }
-bool cache_find(u64 rip, bool tso_, bool (*readable)(u64), Cached *o) {
+bool cache_find(u64 rip, u32 tso_, bool (*readable)(u64), Cached *o) {
     Store *f = file_of(rip);
     if (!f || !f->index) return false;
     u32 at = 0;
@@ -184,7 +186,7 @@ bool cache_find(u64 rip, bool tso_, bool (*readable)(u64), Cached *o) {
     if (!at) return false;
     const Head *h = (const Head *)(f->map + at - 1); const u8 *p = (const u8 *)(h + 1); u64 s;
     if (!sane(h, f->room - (at - 1))) return false;             // tệp có thể bị người khác sửa sau khi đọc mục lục
-    *o = (Cached){ .rip = rip, .code = p, .bytes = h->bytes, .hot = h->hot, .slots = h->slots, .nslot = h->nslot, .nspan = h->nspan, .nfix = h->nfix, .nlink = h->nlink, .tso = h->tso };
+    *o = (Cached){ .rip = rip, .code = p, .bytes = h->bytes, .hot = h->hot, .slots = h->slots, .nslot = h->nslot, .nspan = h->nspan, .nfix = h->nfix, .nlink = h->nlink, .tso = h->tso, .odd = h->odd };
     o->span = (const CacheSpan *)(p + h->bytes); o->fix = (const CacheFix *)(o->span + h->nspan); o->link = (const CacheLink *)(o->fix + h->nfix);
     if (cache_hash(3, p, h->size - sizeof *h) != h->body) return false;
     if (!source_hash(o->span, h->nspan, readable, &s) || s != h->source) return false;
@@ -201,7 +203,7 @@ void cache_add(const Cached *c) {
         f->room = room;
     }
     u8 *q = f->map + f->tail, *p = q + sizeof(Head);
-    Head h = { .size = size, .magic = MAGIC, .rip = c->rip, .bytes = c->bytes, .hot = c->hot, .slots = c->slots, .nslot = c->nslot, .nspan = c->nspan, .nfix = c->nfix, .nlink = c->nlink, .tso = c->tso };
+    Head h = { .size = size, .magic = MAGIC, .rip = c->rip, .bytes = c->bytes, .hot = c->hot, .slots = c->slots, .nslot = c->nslot, .nspan = c->nspan, .nfix = c->nfix, .nlink = c->nlink, .tso = c->tso, .odd = c->odd };
     if (!source_hash(c->span, c->nspan, NULL, &h.source)) return;
     memset(q, 0, sizeof h);
     const u32 one = c->hot ? c->hot : c->bytes;
@@ -218,4 +220,14 @@ void cache_add(const Cached *c) {
     put(f, f->tail);
     f->tail += size;
     atomic_fetch_add_explicit(&cache_saved, 1, memory_order_relaxed);
+}
+void cache_odd(u64 rip) {
+    Store *f = file_of(rip);
+    if (!f || !f->writer) return;
+    for (u32 k = spot(rip, ODD); f->index && f->index[k & f->mask]; k++) {
+        const Head *h = (const Head *)(f->map + f->index[k & f->mask] - 1);
+        if (h->rip == rip && h->tso == ODD) return;
+    }
+    const CacheSpan one = { rip, 1, 0 };
+    cache_add(&(Cached){ .rip = rip, .code = (const u8 *)&one, .span = &one, .nspan = 1, .tso = ODD });
 }

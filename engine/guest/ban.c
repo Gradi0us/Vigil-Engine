@@ -44,8 +44,27 @@ static HWND seen[64]; static int seen_n;
 static BOOL CALLBACK each(HWND h, LPARAM l) { (void)l; if (seen_n < 64) seen[seen_n++] = h; return TRUE; }
 static VOID CALLBACK later(HWND h, UINT m, ULONG_PTR d, LRESULT r) { (void)h; (void)m; if (d == 5 && r == 30) answers += 100; }
 
+static int frames(void) { // chạy với VIGIL_KHUNG=64: thanh menu của app ở trên, khung sáng bo góc
+    RECT a, r; const int W = GetSystemMetrics(SM_CXSCREEN), H = GetSystemMetrics(SM_CYSCREEN); MONITORINFO mi = { sizeof mi };
+    T("vùng làm việc chừa thanh menu", SystemParametersInfoA(SPI_GETWORKAREA, 0, &a, 0) && a.top == 64 && a.bottom == H && a.right == W);
+    HWND back = make("nen", 0, 0, W, H, RGB(0, 0, 255)), h; WNDCLASSA k = { .lpfnWndProc = DefWindowProcA, .lpszClassName = "vg_khung", .hInstance = GetModuleHandleA(NULL), .hbrBackground = CreateSolidBrush(RGB(255, 0, 0)) }; RegisterClassA(&k);
+    GetMonitorInfoA(MonitorFromWindow(back, 1), &mi); T("rcWork", mi.rcWork.top == 64 && mi.rcMonitor.top == 0);
+    h = CreateWindowExA(0, "vg_khung", "Khung", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 200, 20, 500, 300, NULL, NULL, k.hInstance, NULL); SetForegroundWindow(h);
+    T("không chui dưới thanh menu", GetWindowRect(h, &r) && r.top == 64 && r.bottom == 364);
+    T("ruột cửa sổ", WAIT(at(450, 250) == RGB(255, 0, 0)));
+    T("viền kéo không vẽ, góc bo", at(202, 200) != RGB(255, 0, 0) && GetRValue(at(207, 65)) < 200 && GetBValue(at(208, 65)) > 100 && GetRValue(at(230, 70)) > 200);
+    COLORREF s = at(450, 366); T("có bóng đổ", GetRValue(s) == 0 && GetBValue(s) > 120 && GetBValue(s) < 250 && at(450, 420) == RGB(0, 0, 255));
+    int hit[3] = { 0 }; for (int i = 0; i < 3; i++) hit[i] = (int)SendMessageA(h, WM_NCHITTEST, 0, MAKELPARAM(226 + 30 * i, 84)); T("đèn: đóng, thu, phóng", hit[0] == HTCLOSE && hit[1] == HTMINBUTTON && hit[2] == HTMAXBUTTON);
+    COLORREF c = at(230, 83); T("đèn đóng màu đỏ", GetRValue(c) > 200 && GetBValue(c) < 120);
+    T("mép vô hình vẫn kéo được", SendMessageA(h, WM_NCHITTEST, 0, MAKELPARAM(202, 200)) == HTLEFT);
+    ShowWindow(h, SW_MAXIMIZE); T("phóng to nằm dưới thanh menu", WAIT(IsZoomed(h)) && GetWindowRect(h, &r) && r.top == 56 && r.bottom == H + 8 && r.left == -8 && WAIT(at(3, 200) == RGB(255, 0, 0)) && at(3, 60) == RGB(0, 0, 255));
+    RECT z = { 0, 0, 100, 100 }; AdjustWindowRect(&z, WS_OVERLAPPEDWINDOW, FALSE); T("AdjustWindowRect khớp khung", GetClientRect(h, &a) && a.right == r.right - r.left - (z.right - z.left - 100) && a.bottom == r.bottom - r.top - (z.bottom - z.top - 100));
+    printf("khung: %d phép thử, %d sai\n", total, bad); fflush(stdout); return bad != 0;
+}
+
 int main(int n, char **v) {
     MSG m;
+    if (n > 1 && !strcmp(v[1], "khung")) return frames();
     if (n > 1 && !strcmp(v[1], "con")) { make("con", 100, 100, 200, 150, RGB(255, 0, 0)); while (GetMessageA(&m, NULL, 0, 0) > 0) DispatchMessageA(&m); return 0; }
     if (n > 1 && !strcmp(v[1], "gui")) { // gửi cho cửa sổ chính rồi thoát với kết quả
         HWND h = FindWindowA("vg_ban", "chinh"); return h ? (int)SendMessageA(h, M_ADD, 40, 2) : 1; }

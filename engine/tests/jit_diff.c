@@ -608,7 +608,7 @@ static int barriers(void) { // có giữ thứ tự khi bật TSO, không có kh
         while (((u64)p + 6) & 7) b1(0x90);
         put_end();
         const u32 *w = jit_block((u64)code);
-        int l = count_word(w, ~0u, 0xd50339bf) + count_word(w, 0xffe00c00, 0xd9400000), s = count_word(w, ~0u, 0xd5033abf) + count_word(w, 0xffe00c00, 0xd9000000), want = on;
+        int l = count_word(w, ~0u, 0xd50339bf) + count_word(w, 0xffe00c00, 0xd9400000) + count_word(w, 0xfffffc00, 0xf8bfc000), s = count_word(w, ~0u, 0xd5033abf) + count_word(w, 0xffe00c00, 0xd9000000), want = on;
         if (s != want || l != want) { printf("  rào sai: tso %d, rsp %d: đọc có thứ tự %d, ghi có thứ tự %d\n", on, sp, l, s); bad++; } // jmp [rip] đoán được đích nên không cần rào
     }
     tso = false; jit_flush();
@@ -942,7 +942,7 @@ int main(int argc, char **argv) {
         if (proc == 4 || proc == 6) unsetenv("VG_NO_LSE");
         if (proc == 3) setenv("VG_JIT_DUAL", "1", 1);        // máy cấm trang vừa ghi vừa chạy
         if (proc == 1) setenv("VG_TSO_MODE", "dmb", 1);
-        if (proc == 3) setenv("VG_TSO_MODE", "stlr", 1);
+        if (proc == 3) setenv("VG_TSO_MODE", opt_on(OPT_CPU_RELEASE) ? "rcpc" : "stlr", 1); // luôn thử cả hai cách ghi
         if (proc == 2) setenv("VG_NO_LRCPC2", "1", 1);
         if (proc) setenv("VG_JIT_MB", "4", 1);               // vùng mã bé: miếng cũ bị bỏ và dùng lại liên tục
         if (getenv("TACH")) atomic_store(&vg_opt[OPT_CPU_SPLIT], 1);

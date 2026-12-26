@@ -24,6 +24,8 @@ EXP int __cdecl _Winerror_map(int e) { // mã Win32 -> errno
     for (auto &m : t) if (m[0] == e) return m[1]; return 0; }
 EXP unsigned long __cdecl _Winerror_message(unsigned long e, char *b, unsigned long n) { return FormatMessageA(0x1200, 0, e, 0, b, n, 0); }
 static String win_text(int v) { char t[300]; ulong n = _Winerror_message((ulong)v, t, sizeof t - 1); while (n && (u8)t[n - 1] <= 32) n--; t[n] = 0; return String(n ? t : "unknown error"); }
+// Visual C++ 2010-2013 khai báo _Winerror_map trả về chuỗi; cùng tên nhưng khác kiểu nên khác tên đã mã hóa. DLL chuyển tiếp msvcp100-120 trỏ về đây.
+extern "C" __declspec(dllexport) const char *__cdecl vg_winerror_text(int e) { int v = _Winerror_map(e); return v || !e ? _Syserror_map(v) : "unknown error"; }
 struct CatGeneric : error_category { CatGeneric() { addr = 3; } const char *name() const noexcept override { return "generic"; } String message(int v) const override { return String(_Syserror_map(v)); } };
 struct CatStream : error_category { CatStream() { addr = 5; } const char *name() const noexcept override { return "iostream"; } String message(int v) const override { return String(v == 1 ? "iostream stream error" : _Syserror_map(v)); } };
 struct CatSystem : error_category { CatSystem() { addr = 7; } const char *name() const noexcept override { return "system"; } String message(int v) const override { return win_text(v); } error_condition default_error_condition(int v) const noexcept override { int e = _Winerror_map(v); return e || !v ? error_condition{ e, &cat_generic } : error_condition{ v, &cat_system }; } };

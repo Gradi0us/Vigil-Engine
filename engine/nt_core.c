@@ -1063,6 +1063,31 @@ static bool dir_lookup(const char *dir, const char *name, char *hit, size_t cap)
     return ok;
 }
 
+// Thư mục đi qua được mà không liệt kê được (Android không cho app đọc /storage, /storage/emulated, /data): tìm tên thật trong những đường dẫn đã biết chữ,
+// là chỗ của EXE và các điểm gắn ổ. Thiếu bước này thì chương trình trên thẻ nhớ hay ổ USB gõ đường dẫn bằng chữ thường là mất hết tệp.
+static bool name_in(const char *path, const char *dir, size_t dn, const char *name, char *hit, size_t cap) {
+    if (strncmp(path, dir, dn) || path[dn] != '/') return false;
+    char part[NAME_MAX + 1], full[PMAX]; struct stat st; int k = (int)strcspn(path + dn + 1, "/");
+    if (!k || k > NAME_MAX) return false;
+    snprintf(part, sizeof part, "%.*s", k, path + dn + 1);
+    if (cmpi(part, name) || (size_t)snprintf(full, sizeof full, "%s/%s", dir, part) >= sizeof full || lstat(full, &st)) return false;
+    return (size_t)snprintf(hit, cap, "%s", part) < cap;
+}
+static bool dir_known(const char *dir, const char *name, char *hit, size_t cap) {
+    DIR *d = opendir(*dir ? dir : "/"); if (d) { closedir(d); return false; } // đọc được thì câu trả lời "không có" đã chắc
+    if (errno != EACCES && errno != EPERM) return false;
+    char p[PMAX]; size_t dn = strlen(dir); bool ok = false;
+    if (main_module && main_module->path[0] == 'Z') { snprintf(p, sizeof p, "%s", main_module->path + 2); for (char *s = p; *s; s++) if (*s == '\\') *s = '/'; ok = name_in(p, dir, dn, name, hit, cap); }
+    FILE *f = ok ? NULL : fopen("/proc/self/mounts", "re");
+    while (f && !ok && fgets(p, sizeof p, f)) {
+        char *at = strchr(p, ' ') ? strchr(p, ' ') + 1 : p, *o = at; at[strcspn(at, " \n")] = 0;
+        for (char *s = at; *s; s++) if (s[0] == '\\' && s[1] >= '0' && s[1] <= '3' && s[2] && s[3]) { *o++ = (char)((s[1] - '0') * 64 + (s[2] - '0') * 8 + (s[3] - '0')); s += 3; } else *o++ = *s; // dấu cách ghi là \040
+        *o = 0; ok = name_in(at, dir, dn, name, hit, cap);
+    }
+    if (f) fclose(f);
+    return ok;
+}
+
 // Chỉ ghép chữ, chưa hỏi đĩa. f: dạng Windows đầy đủ (PMAX byte); trả về độ dài phần gốc trong out, -1 nếu hỏng
 static int path_plain(const char *win, char *f, char *out, size_t cap) {
     if (!path_full(win, f, PMAX)) { errno = ENOENT; return -1; }
@@ -1097,7 +1122,7 @@ bool path_host(const char *win, char *out, size_t cap) {
         char probe[PMAX];
         snprintf(probe, sizeof probe, "%.*s/%s", (int)n, out, name);
         if (lstat(probe, &st)) {
-            if (!dir_lookup(out, name, hit, sizeof hit)) { // từ đây trở đi chưa có trên đĩa: giữ nguyên chữ
+            if (!dir_lookup(out, name, hit, sizeof hit) && !dir_known(out, name, hit, sizeof hit)) { // từ đây trở đi chưa có trên đĩa: giữ nguyên chữ
                 if (quick && !end) dir_map_put(typed, out);
                 name[k] = end; snprintf(out + n, cap - n, "%s", s);
                 for (char *p = out + n; *p; p++) if (*p == '\\') *p = '/';

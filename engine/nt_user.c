@@ -33,7 +33,8 @@ enum { WS_CHILD = 0x40000000, WS_MINIMIZE = 0x20000000, WS_VISIBLE = 0x10000000,
        WS_VSCROLL = 0x200000, WS_HSCROLL = 0x100000, WS_TABSTOP = 0x10000, WS_CAPTION = 0xc00000, WS_BORDER = 0x800000, WS_DLGFRAME = 0x400000, WS_SYSMENU = 0x80000, WS_THICKFRAME = 0x40000, WS_GROUP = 0x20000, WS_MINIMIZEBOX = 0x20000, WS_MAXIMIZEBOX = 0x10000 };
 enum { EX_DLGFRAME = 1, EX_NOPARENTNOTIFY = 4, EX_TOPMOST = 8, EX_TRANSPARENT = 0x20, EX_TOOL = 0x80, EX_CLIENTEDGE = 0x200, EX_STATICEDGE = 0x20000, EX_LAYERED = 0x80000, EX_NOACTIVATE = 0x8000000, EX_CONTROLPARENT = 0x10000, EX_LEFTSCROLL = 0x4000 };
 enum { NOSIZE = 1, NOMOVE = 2, NOZORDER = 4, NOREDRAW = 8, NOACTIVATE = 16, FRAMECHANGED = 32, SHOWWINDOW = 64, HIDEWINDOW = 128, NOSENDCHANGING = 1024 };
-enum { CAPTION_H = 23, MENU_H = 20, BAR_W = 17 }; // BAR_W: bề dày thanh cuộn
+#define CAPTION_H (screen_top ? 30 : 23)
+enum { MENU_H = 20, BAR_W = 17 }; // BAR_W: bề dày thanh cuộn
 enum { RAW_NONE, RAW_MOUSE, RAW_KEY, RAW_CALLBACK }; // Msg.raw & 255, chỉ dùng bên trong
 
 typedef struct { u64 hwnd; u32 message, raw; u64 wp, lp; u32 time; Pt pt; u32 priv; } Msg;                 // MSG
@@ -695,11 +696,12 @@ static Rect bar_box(const Win *w, bool vert) { // khung của một thanh cuộn
 static Rect menu_box(const Win *w) { const Rect b = win_border(w); return b.t < MENU_H || !w->menu || w->style & WS_CHILD || !menu_bar(w->menu) ? (Rect){ 0 } : (Rect){ b.l, b.t - MENU_H, width(w->wr) - b.r, b.t }; }
 static bool tool_window(const Win *w) { return w->ex & EX_TOOL; }
 static Rect button_box(const Win *w, int i) { // 0 đóng, 1 phóng, 2 thu; theo toạ độ cửa sổ
+    if (screen_top) { const int f = frame_of(w->style, w->ex, false).l, l = MAX(f - 1, 0) + 5 + (i == 0 ? 0 : i == 2 ? 30 : 60); return (Rect){ l, 0, l + 30, f + CAPTION_H }; } // đèn bên trái: đóng, thu, phóng
     int b = frame_of(w->style, w->ex, false).l, right = width(w->wr) - b - i * 34;
     return (Rect){ right - 34, w->style & WS_THICKFRAME ? 4 : b, right, b + CAPTION_H - 1 };
 }
 static int button_count(const Win *w) { return !(w->style & WS_SYSMENU) ? 0 : w->style & (WS_MINIMIZEBOX | WS_MAXIMIZEBOX) && !tool_window(w) ? 3 : 1; }
-static u64 nc_icon(const Win *w) { u64 k = w->small ? w->small : w->icon; return tool_window(w) || w->ex & EX_DLGFRAME || !(w->style & WS_SYSMENU) || (k >= STD_ICON && k < STD_ICON + 0x10000) ? 0 : k; }
+static u64 nc_icon(const Win *w) { u64 k = w->small ? w->small : w->icon; return screen_top || tool_window(w) || w->ex & EX_DLGFRAME || !(w->style & WS_SYSMENU) || (k >= STD_ICON && k < STD_ICON + 0x10000) ? 0 : k; }
 static void outline(u64 dc, Rect r, u32 color) {
     gdi_fill_color(dc, (Rect){ r.l, r.t, r.r, r.t + 1 }, color); gdi_fill_color(dc, (Rect){ r.l, r.b - 1, r.r, r.b }, color);
     gdi_fill_color(dc, (Rect){ r.l, r.t, r.l + 1, r.b }, color); gdi_fill_color(dc, (Rect){ r.r - 1, r.t, r.r, r.b }, color);
@@ -742,6 +744,20 @@ static int bar_hit(const Bar *b, Rect box, bool vert, int x, int y) { // 0 ngoà
     return at < g.arrow ? 1 : at >= len - g.arrow ? 2 : !g.thumb ? 0 : at < g.at ? 3 : at < g.at + g.thumb ? 5 : 4;
 }
 
+static void lamp(u64 dc, int X, int Y, u32 c, u32 back, int kind) { // chấm tròn đường kính 15, mép mịn; kind: hình nhỏ bên trong, -1 là tắt
+    for (int y = -8; y <= 8; y++) for (int x = -8, from = -8; x <= 9; x++) {
+        const int d2 = x * x + y * y; const bool in = d2 <= 44 && x <= 8;
+        if (!in && x > from) gdi_fill_color(dc, (Rect){ X + from, Y + y, X + x, Y + y + 1 }, c);
+        if (!in) from = x + 1;
+        if (!in && x <= 8 && d2 <= 72) { const int k = d2 <= 50 ? 170 : d2 <= 58 ? 105 : 40; u32 v = 0; for (int s = 16; s >= 0; s -= 8) v = v << 8 | (((c >> s & 255) * (u32)k + (back >> s & 255) * (u32)(255 - k)) / 255); gdi_fill_color(dc, (Rect){ X + x, Y + y, X + x + 1, Y + y + 1 }, v); }
+    }
+    if (kind < 0) return;
+    u32 ink = 0; for (int s = 16; s >= 0; s -= 8) ink = ink << 8 | (c >> s & 255) * 2 / 5;
+    for (int k = -3; k <= 3; k++) {
+        if (kind == 0) gdi_fill_color(dc, (Rect){ X + k, Y + k, X + k + 1, Y + k + 1 }, ink), gdi_fill_color(dc, (Rect){ X + k, Y - k, X + k + 1, Y - k + 1 }, ink);
+        else { gdi_fill_color(dc, (Rect){ X + k, Y, X + k + 1, Y + 1 }, ink); if (kind == 1) gdi_fill_color(dc, (Rect){ X, Y + k, X + 1, Y + k + 1 }, ink); }
+    }
+}
 static u64 caption_font(void) { static u64 f; if (!f) f = gdi_font_make("Segoe UI", -12, 400, false); return f; }
 static void nc_paint(u32 h) {
     gui_lock();
@@ -753,7 +769,7 @@ static void nc_paint(u32 h) {
     const bool cap = (w->style & WS_CAPTION) == WS_CAPTION, lit = w->parent ? holds_focus(w) : w->lit; const u32 ex = w->ex, style = w->style;
     u16 *title = wdup(w->title);
     const Rect box[3] = { button_box(w, 0), button_box(w, 1), button_box(w, 2) }; const Bar bars[2] = { w->bar[0], w->bar[1] };
-    const u32 edge = cap ? (lit ? 0x5a3d22 : 0x9a9a9a) : style & WS_THICKFRAME || style & WS_DLGFRAME ? 0xa0a0a0 : lit && ex & EX_CLIENTEDGE ? 0xd77800 : 0x8a8a8a; const u64 icon = cap ? nc_icon(w) : 0;
+    const u32 edge = cap && screen_top ? (lit ? 0xf2eeec : 0xf8f7f6) : cap ? (lit ? 0x5a3d22 : 0x9a9a9a) : style & WS_THICKFRAME || style & WS_DLGFRAME ? 0xa0a0a0 : lit && ex & EX_CLIENTEDGE ? 0xd77800 : 0x8a8a8a; const u64 icon = cap ? nc_icon(w) : 0;
     const u64 dc = gdi_window_dc(h, true, NULL);
     gui_unlock();
     own_paint++;
@@ -761,7 +777,13 @@ static void nc_paint(u32 h) {
     gdi_fill_color(dc, (Rect){ 0, 0, W, top }, edge); gdi_fill_color(dc, (Rect){ 0, H - f.b, W, H }, edge);
     gdi_fill_color(dc, (Rect){ 0, top, f.l, H - f.b }, edge); gdi_fill_color(dc, (Rect){ W - f.r, top, W, H - f.b }, edge);
     if (in > 0) for (int k = 1; k <= in; k++) outline(dc, (Rect){ k, k, W - k, H - k }, 0xffffff);
-    if (cap) {
+    if (cap && screen_top) {
+        const int crop = style & WS_MAXIMIZE ? f.l : 0, Y = (crop + top) / 2, side = n ? box[n == 3 ? 1 : 0].r + 6 : f.l + 8; static const u32 color[3] = { 0x575fff, 0x40c828, 0x2ebcfe };
+        static u64 bold; if (!bold) bold = gdi_font_make("Segoe UI", -13, 600, false);
+        for (int i = 0; i < n; i++) { const bool off = (i == 1 && !(style & WS_MAXIMIZEBOX)) || (i == 2 && !(style & WS_MINIMIZEBOX)); lamp(dc, (box[i].l + box[i].r) / 2, Y, lit && !off ? color[i] : 0xd2cecc, edge, lit && !off ? i : -1); }
+        gdi_select(dc, bold); gdi_label(dc, title, (Rect){ side, crop, W - side, top }, 0x20 | 4 | 1 | 0x800 | 0x8000, lit ? 0x2e2826 : 0x9a9492);
+        gdi_fill_color(dc, (Rect){ 0, top - 1, W, top }, 0xdedad8);
+    } else if (cap) {
         int x = f.l + 6;
         const int y = f.l - (f.l > 3 ? 4 : 0), mid = (y + top) / 2;
         gdi_select(dc, caption_font());
@@ -1010,9 +1032,10 @@ static MinMax min_max(u32 h) {
     gui_lock();
     Win *w = win_get(h);
     int f = w && (w->style & WS_CAPTION) == WS_CAPTION ? win_frame(w).l : 0;
+    const int area = f ? screen_top : 0; // cửa sổ có tiêu đề phóng to thì chừa thanh menu, game không viền thì phủ kín
     gui_unlock();
     // max_track rộng hơn Windows thật: game trên điện thoại hay xin vùng client đúng bằng màn hình rồi cộng thêm khung.
-    MinMax m = { .max_size = { screen_w + 2 * f, screen_h + 2 * f }, .max_pos = { -f, -f }, .min_track = { 136, 39 }, .max_track = { screen_w * 2 + 64, screen_h * 2 + 64 } };
+    MinMax m = { .max_size = { screen_w + 2 * f, screen_h - area + 2 * f }, .max_pos = { -f, area - f }, .min_track = { 136, 39 }, .max_track = { screen_w * 2 + 64, screen_h * 2 + 64 } };
     send(h, WM_GETMINMAXINFO, 0, &m);
     return m;
 }
@@ -1362,11 +1385,22 @@ static bool low_hook(const ScreenEvent *e, bool injected) { // true: móc đã n
 }
 _Atomic u32 gui_last_input;                          // giờ của thao tác cuối, cho GetLastInputInfo
 void gui_pads_watch(void);                          // nt_gui.c
+static _Atomic u32 filled;
+void gui_filled(u64 hwnd) { atomic_store(&filled, (u32)hwnd); }
+static void fit_input(ScreenEvent *e) { // giữ khoá. Người dùng chạm vào hình đã kéo giãn, còn chương trình tính theo chỗ thật của cửa sổ
+    if (e->type != SE_MOVE && e->type != SE_BUTTON) return;
+    static int all = -1; if (all < 0) all = getenv("VIGIL_PHU") != NULL; // chỉ để thử: cửa sổ đang dùng coi như được kéo kín
+    const Win *w = all ? active : win_get(atomic_load(&filled));
+    if (!w || !shown(w) || rect_empty(client_box(w))) return;
+    const Pt o = client_org(w);
+    e->x = o.x + (i32)((i64)e->x * width(w->cr) / screen_w); e->y = o.y + (i32)((i64)e->y * height(w->cr) / screen_h);
+}
 static void pump_input(void) { // không giữ khoá
     gui_pads_watch();
     for (ScreenEvent e;;) {
         gui_lock();
         const bool any = screen_backend->poll(&e);
+        if (any) fit_input(&e);
         if (any && !hooked(H_KEYBOARD_LL) && !hooked(H_MOUSE_LL)) { input_event(&e); gui_unlock(); continue; }
         gui_unlock();
         if (!any) return;
@@ -1823,7 +1857,7 @@ static u32 make_window(const Make *k_, u32 *error) {
         if (!child && !(style & WS_POPUP)) { // giữa màn hình; to quá thì canh cho vùng client khít góc trên trái
             Rect f = frame_of(style, ex, menu != 0);
             x = cx > screen_w ? -f.l : (screen_w - cx) / 2;
-            y = cy > screen_h ? -f.t : (screen_h - cy) / 2;
+            y = cy > screen_h ? -f.t : (screen_h + screen_top - cy) / 2;
             if (ban_on && cx < screen_w && cy < screen_h) { // nhiều chương trình chung màn hình: xếp lệch nhau để còn thấy cửa sổ dưới
                 u32 l[BAN_WINS]; BanWin b; int n = 0; const int all = ban_list(l, BAN_WINS);
                 for (int i = 0; i < all; i++) n += ban_get(l[i], &b) && b.flags & BAN_SHOWN && (b.style & WS_CAPTION) == WS_CAPTION && !b.owner;
@@ -1831,6 +1865,7 @@ static u32 make_window(const Make *k_, u32 *error) {
             }
         }
     }
+    if (screen_top && !child && (style & WS_CAPTION) == WS_CAPTION && y < screen_top && cy < screen_h) y = screen_top; // thanh tiêu đề không chui xuống dưới thanh menu
     const u32 h = w->h; const u64 cls_menu = !child && !menu ? k->menu : 0, cls_inst = k->inst; const bool cls_uni = k->uni;
     w->cls = k; w->q = q; w->proc = k->proc; w->uni = k->uni; w->style = style & ~(u32)(WS_VISIBLE | WS_MAXIMIZE | WS_MINIMIZE); w->ex = ex & ~(u32)EX_TOPMOST; w->inst = inst; w->icon = k->icon; w->small = k->small;
     if (child) w->id = menu, w->parent = p; else w->menu = menu, w->owner = p ? root_of(p) : NULL;
@@ -2501,6 +2536,8 @@ static void move_loop(u32 h, Pt grab) { // kéo tiêu đề, grab: chỗ bấm c
     Queue *q = queue();
     gui_lock();
     Win *w = win_get(h);
+    if (w && w->style & WS_MAXIMIZE) { gui_unlock(); return; } // đang phóng to thì không kéo
+    const bool child = w && w->parent;
     const Pt at = w ? (Pt){ w->wr.l, w->wr.t } : (Pt){ 0, 0 };
     capture = w;
     gui_unlock();
@@ -2510,7 +2547,7 @@ static void move_loop(u32 h, Pt grab) { // kéo tiêu đề, grab: chỗ bấm c
         if (!peek(q, &m, 0, 0, 0, true)) { if (!(async_keys[1] & 0x80)) break; sleep_q(q, 100); continue; }
         if (m.message == WM_QUIT) { gui_lock(); q->quit = true; q->quit_code = (int)m.wp; gui_unlock(); break; }
         if (m.message == WM_LBUTTONUP) break;
-        if (m.message == WM_MOUSEMOVE) set_pos(h, 0, at.x + m.pt.x - grab.x, at.y + m.pt.y - grab.y, 0, 0, NOSIZE | NOZORDER | NOACTIVATE);
+        if (m.message == WM_MOUSEMOVE) set_pos(h, 0, at.x + m.pt.x - grab.x, child ? at.y + m.pt.y - grab.y : MAX(at.y + m.pt.y - grab.y, screen_top ? screen_top : -0x7fff), 0, 0, NOSIZE | NOZORDER | NOACTIVATE);
         else if (m.hwnd) send(m.hwnd, m.message, m.wp, m.lp);
     }
     gui_lock(); if (capture == w) capture = NULL; gui_unlock();

@@ -821,6 +821,19 @@ static const u32 *to_bgrx(VkFormat f, const void *src, u32 *restrict o, size_t n
     }
     return o;
 }
+// Một lô nặng quá dài có thể làm driver Mali không bao giờ ra khỏi vkQueueSubmit2 (gặp ở lô 116 command buffer, 116 pass, 85 ảnh đổi trạng thái; GPU lúc đó
+// rảnh). Cùng bản đó, VIGIL_LO_GPU=1000 thì kẹt, chia 16 thì qua. Lô nhiều command buffer mà nhẹ (ep11, ep12) không kẹt, nên có vẻ là hết chỗ trong hàng đợi
+// phần cứng: đoán, chưa có mã driver để chắc. Chia ra thì rào chắn vẫn đúng: chúng tính theo thứ tự nộp trong hàng đợi, không theo lô. Chờ semaphore chỉ có
+// tác dụng trong lô mang nó, nên phần nào cũng chờ lại (timeline chờ bao nhiêu lần cũng được).
+VkResult gpu_submit(Dev *d, VkQueue q, const VkSubmitInfo2 *i, VkFence fence) {
+    static _Atomic u32 most; u32 most_ = atomic_load(&most); if (!most_) { const char *e = getenv("VIGIL_LO_GPU"); const int v = e ? atoi(e) : 0; atomic_store(&most, most_ = v > 0 ? (u32)v : 16); } // VIGIL_LO_GPU: để dò lỗi
+    const u32 n = i->commandBufferInfoCount; if (n <= most_) return d->vkQueueSubmit2(q, 1, i, fence);
+    for (u32 at = 0;; at += most_) {
+        const bool last = n - at <= most_; VkSubmitInfo2 p = *i; p.pCommandBufferInfos += at; p.commandBufferInfoCount = last ? n - at : most_;
+        if (!last) p.signalSemaphoreInfoCount = 0;
+        const VkResult r = d->vkQueueSubmit2(q, 1, &p, last ? fence : VK_NULL_HANDLE); if (r || last) return r;
+    }
+}
 static VkResult submit(Dev *d, VkCommandBuffer cmd, VkSemaphore wait, VkSemaphore signal, VkFence fence) {
     VkCommandBufferSubmitInfo c = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cmd };
     VkSemaphoreSubmitInfo w = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = wait, .stageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT }, g = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = signal, .stageMask = opt_on(OPT_GPU_BARRIER) ? VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT };

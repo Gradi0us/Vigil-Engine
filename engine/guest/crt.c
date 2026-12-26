@@ -455,6 +455,23 @@ static void t_windows(void) {
 }
 #endif
 
+#ifdef _WIN32
+static int msvc_seen; static int msvc_step(void) { msvc_seen++; return 0; }
+// Visual C++ 2010-2013: DLL tự giữ bảng hàm dọn dẹp, cấp bằng malloc của nó rồi để __dllonexit nới; msvcp của các bản đó có tên _Winerror_map riêng
+static void t_msvc_cu(void) {
+    static const char *const names[] = { "120", "110", "100" };
+    for (int k = 0; k < 3; k++) {
+        char d[32]; snprintf(d, sizeof d, "msvcr%s.dll", names[k]); HMODULE r = LoadLibraryA(d); snprintf(d, sizeof d, "msvcp%s.dll", names[k]); HMODULE p = LoadLibraryA(d); CHECK(r && p); if (!r || !p) continue;
+        void *(*alloc)(size_t, size_t) = (void *)GetProcAddress(r, "_calloc_crt"); void (*drop)(void *) = (void *)GetProcAddress(r, "free");
+        typedef int (*Fn)(void); Fn (*add)(Fn, Fn **, Fn **) = (void *)GetProcAddress(r, "__dllonexit"); CHECK(alloc && drop && add); if (!alloc || !drop || !add) continue;
+        Fn *first = alloc(32, sizeof(Fn)), *last = first; int bad = 0;
+        for (int i = 0; i < 300; i++) bad += add(msvc_step, &first, &last) != msvc_step;
+        CHECK(!bad && last - first == 300); msvc_seen = 0; while (last > first) (*--last)(); CHECK(msvc_seen == 300); drop(first);
+        const char *(*text)(int) = (void *)GetProcAddress(p, "?_Winerror_map@std@@YAPEBDH@Z"); CHECK(text && !strcmp(text(ERROR_ACCESS_DENIED), "permission denied") && !strcmp(text(123456), "unknown error"));
+    }
+}
+#endif
+
 int main(int argc, char **argv) {
     char b[64];
     (void)argc; (void)argv;
@@ -468,7 +485,7 @@ int main(int argc, char **argv) {
     raise(SIGTERM);
 #ifdef _WIN32
     t_windows(); t_child(argv[0]);
-    t_dll_only();
+    t_dll_only(); t_msvc_cu();
 #endif
     atexit(bye1); atexit(bye2);
     printf("sai: %d\n", failed);

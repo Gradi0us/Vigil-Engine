@@ -172,6 +172,44 @@ void ban_picture(u32 h, const u32 *px, int w, int h_, int pitch, const Rect *car
     unlock();
     opt_count(OPT_DESK_SHARE, (u64)cw * (u64)ch * 4);
 }
+// Khung sáng (screen_top): viền để nắm kéo thì không vẽ, góc bo, bóng đổ mềm. Chỉ cho cửa sổ có tiêu đề.
+enum { ROUND = 10, SHADE = 26 };
+static bool soft_look(const BanWin *w) { return screen_top && (w->style & 0xc00000) == 0xc00000 && !(w->style & 0x40000000) && w->alpha == 255 && !(w->flags & (BAN_KEYED | BAN_PIXEL | BAN_SHAPED)); }
+static Rect seen_of(const BanWin *w) { // phần thấy được, toạ độ màn hình
+    if (!soft_look(w)) return w->wr;
+    const int b = w->style & 0x1000000 ? 8 : w->style & 0x40000 ? 7 : 2; const Rect r = { w->wr.l + b, w->style & 0x1000000 ? MAX(w->wr.t, screen_top) : w->wr.t, w->wr.r - b, w->wr.b - b };
+    return rect_empty(r) ? w->wr : r;
+}
+static u32 mix(u32 a, u32 b, u32 k) { return (((a & 0xff00ff) * (256 - k) + (b & 0xff00ff) * k) >> 8 & 0xff00ff) | (((a >> 8 & 0xff) * (256 - k) + (b >> 8 & 0xff) * k) >> 8) << 8 | 0xff000000; } // k: phần của b, 0..256
+static int root(int v) { int r = 0; for (int b = 1 << 14; b; b >>= 1) if ((r + b) * (r + b) <= v) r += b; return r; }
+static void shade(u32 *px, int w, int h, Rect r, bool lit) { // bóng: xa mép thì nhạt theo bình phương; ở góc dùng khoảng cách tròn
+    static u8 fall[2][(SHADE + ROUND) * 16 + 1]; static bool made;
+    if (!made) { for (int i = 0; i <= (SHADE + ROUND) * 16; i++) { const int d = MAX(0, (SHADE + ROUND) * 16 - i); for (int k = 0; k < 2; k++) fall[k][i] = (u8)((i64)d * d * (k ? 96 : 52) / ((i64)(SHADE + ROUND) * 16 * (SHADE + ROUND) * 16)); } made = true; }
+    const Rect in = { r.l + ROUND, r.t + ROUND + 8, r.r - ROUND, r.b - ROUND + 8 }, out = rect_and((Rect){ r.l - SHADE, r.t - SHADE + 8, r.r + SHADE, r.b + SHADE + 8 }, (Rect){ 0, 0, w, h });
+    for (int y = out.t; y < out.b; y++) {
+        const int dy = y < in.t ? in.t - y : y >= in.b ? y - in.b + 1 : 0; u32 *d = px + (size_t)y * (size_t)w;
+        for (int x = out.l; x < out.r; x++) {
+            if (y >= r.t + ROUND && y < r.b - ROUND && x == MAX(r.l, out.l)) { x = r.r - 1; continue; } // dưới cửa sổ thì khỏi vẽ
+            const int dx = x < in.l ? in.l - x : x >= in.r ? x - in.r + 1 : 0, at = dx && dy ? root((dx * dx + dy * dy) * 256) : (dx + dy) * 16;
+            if (at <= (SHADE + ROUND) * 16) d[x] = mix(d[x], 0, fall[lit][at]);
+        }
+    }
+}
+static void soft_paint(u32 *px, int w, int h, const BanWin *b, const u32 *p, int pw, int ph) {
+    const Rect v = seen_of(b), r = rect_and(v, rect_and((Rect){ b->wr.l, b->wr.t, b->wr.l + pw, b->wr.t + ph }, (Rect){ 0, 0, w, h })); const bool big = b->style & 0x1000000;
+    if (!big) shade(px, w, h, v, b->h == sh->active);
+    for (int y = r.t; y < r.b && r.l < r.r; y++) {
+        const u32 *s = p + (ptrdiff_t)(y - b->wr.t) * pw - b->wr.l; u32 *d = px + (size_t)y * (size_t)w; const int e = big ? ROUND : MIN(y - v.t, v.b - 1 - y); int a = r.l, z = r.r;
+        if (e < ROUND) { // hàng nằm trong góc bo: 16 phần mỗi điểm
+            const int dy = 2 * (ROUND - e) - 1, off = ROUND * 16 - root(ROUND * ROUND * 256 - dy * dy * 64), n = off / 16; const u32 k = (u32)(16 - off % 16) * 16;
+            if (v.l + n >= a) { a = v.l + n + 1; if (v.l + n < z) d[v.l + n] = mix(d[v.l + n], s[v.l + n], k); }
+            if (v.r - 1 - n < z) { z = v.r - 1 - n; if (z >= a) d[z] = mix(d[z], s[z], k); }
+        }
+        if (z > a) memcpy(d + a, s + a, (size_t)(z - a) * 4);
+    }
+}
+static _Atomic i32 held_pid[16]; // chương trình vừa mở: app đang bay tấm kính tới, cửa sổ hiện ra khi tấm kính tới nơi
+static bool held(u32 pid) { for (int i = 0; i < 16; i++) if (atomic_load_explicit(&held_pid[i], memory_order_relaxed) == (i32)pid) return true; return false; }
 static void blend(u32 *restrict d, const u32 *restrict p, int n, const BanWin *w) {
     for (int x = 0; x < n; x++) {
         const u32 a = w->alpha, own = w->flags & BAN_PIXEL ? (p[x] >> 24) * a / 255 : w->flags & BAN_KEYED && (p[x] & 0xffffff) == w->key ? 0 : a;
@@ -186,11 +224,11 @@ static int layers(Layer *l, int max, int w, int h) { // chép danh sách rồi n
     lock();
     for (int k = 0; k < sh->order_n && n < max && !full; k++) {
         const int s = sh->order[k]; Slot *t = &sh->win[s];
-        if (!(t->w.flags & BAN_SHOWN) || !t->drawn || rect_empty(rect_and(t->w.wr, (Rect){ 0, 0, w, h }))) continue;
+        if (!(t->w.flags & BAN_SHOWN) || !t->drawn || held(t->w.pid) || rect_empty(rect_and(t->w.wr, (Rect){ 0, 0, w, h }))) continue;
         const int i = (int)t->front;
         l[n++] = (Layer){ t->w, s, i, t->size[i].w, t->size[i].h };
         atomic_fetch_add(&t->reading[i], 1);
-        full = t->w.alpha == 255 && !(t->w.flags & (BAN_KEYED | BAN_PIXEL | BAN_SHAPED)) && t->w.wr.l <= 0 && t->w.wr.t <= 0 && t->w.wr.r >= w && t->w.wr.b >= h && t->size[i].w >= t->w.wr.r - t->w.wr.l && t->size[i].h >= t->w.wr.b - t->w.wr.t;
+        full = t->w.alpha == 255 && !(t->w.flags & (BAN_KEYED | BAN_PIXEL | BAN_SHAPED)) && !soft_look(&t->w) && t->w.wr.l <= 0 && t->w.wr.t <= 0 && t->w.wr.r >= w && t->w.wr.b >= h && t->size[i].w >= t->w.wr.r - t->w.wr.l && t->size[i].h >= t->w.wr.b - t->w.wr.t;
     }
     unlock();
     return n;
@@ -204,6 +242,7 @@ static void paint(u32 *px, int w, int h, const Layer *l, int n) {
     pthread_mutex_unlock(&wall_mu);
     while (n--) {
         const Layer *t = &l[n]; const u32 *p = (const u32 *)(const void *)pic(t->s, t->i); if (!p) continue;
+        if (soft_look(&t->w)) { soft_paint(px, w, h, &t->w, p, t->pw, t->ph); continue; }
         const Rect all = { 0, 0, t->pw, t->ph }; const bool shaped = t->w.flags & BAN_SHAPED, plain = t->w.alpha == 255 && !(t->w.flags & (BAN_KEYED | BAN_PIXEL));
         for (int i = 0; i < (shaped ? t->w.shape_n : 1); i++) {
             const Rect r = rect_and(rect_move(rect_and(shaped ? t->w.shape[i] : all, all), t->w.wr.l, t->w.wr.t), (Rect){ 0, 0, w, h });
@@ -363,10 +402,11 @@ static void *host_main(void *arg) {
         if (now != seen) {
             static Layer l[64];
             seen = now;
+            if (screen_top) { static int had; lock(); int n = 0; for (int i = 0; i < sh->order_n; i++) { const BanWin *b = &sh->win[sh->order[i]].w; n += b->flags & BAN_SHOWN && soft_look(b); } unlock(); if (n < had) usleep(45000); had = n; } // có cửa sổ vừa biến mất: app kịp đặt ảnh thu về lên trước
             if (sh->w != w || sh->h != h || !px) { w = sh->w; h = sh->h; free(px); px = malloc((size_t)w * (size_t)h * 4); if (!px) { w = 0; usleep(100000); continue; } }
             const int n = layers(l, 64, w, h);
             const Layer *t = n == 1 ? l : NULL;
-            const u32 *only = t && t->w.alpha == 255 && !(t->w.flags & (BAN_KEYED | BAN_PIXEL | BAN_SHAPED)) && t->w.wr.l <= 0 && t->w.wr.t <= 0 && t->w.wr.l + t->pw >= w && t->w.wr.t + t->ph >= h ? (const u32 *)(const void *)pic(t->s, t->i) : NULL;
+            const u32 *only = t && !soft_look(&t->w) && t->w.alpha == 255 && !(t->w.flags & (BAN_KEYED | BAN_PIXEL | BAN_SHAPED)) && t->w.wr.l <= 0 && t->w.wr.t <= 0 && t->w.wr.l + t->pw >= w && t->w.wr.t + t->ph >= h ? (const u32 *)(const void *)pic(t->s, t->i) : NULL;
             if (only) base->present(only - (ptrdiff_t)t->w.wr.t * t->pw - t->w.wr.l, w, h, t->pw * 4, ++frame); // game phủ kín: đưa thẳng, khỏi ghép
             else { paint(px, w, h, l, n); base->present(px, w, h, w * 4, ++frame); }
             layers_free(l, n);
@@ -437,23 +477,26 @@ int ban_rows(char *out, int cap) { // mỗi dòng: số hiệu, tiến trình, t
     for (int i = 0; i < sh->order_n && n < cap - 1200; i++) {
         const BanWin *w = &sh->win[sh->order[i]].w; const bool app = w->ex & 0x40000;
         if (!(w->style & 0x10000000) || w->flags & BAN_MSG || (!app && (w->ex & 0x8000080 || (w->owner && find(w->owner) >= 0)))) continue; // như thanh tác vụ của Windows
-        n += snprintf(out + n, 200, "%u\t%u\t%d\t%d\t%d\t%d\t%d\t", w->h, w->pid, (w->h == act) | (w->style & 0x20000000 ? 2 : 0) | (w->style & 0x1000000 ? 4 : 0) | (w->style & 0x40000 ? 8 : 0), w->wr.l, w->wr.t, w->wr.r, w->wr.b);
+        const Rect r = seen_of(w);
+        n += snprintf(out + n, 200, "%u\t%u\t%d\t%d\t%d\t%d\t%d\t", w->h, w->pid, (w->h == act) | (w->style & 0x20000000 ? 2 : 0) | (w->style & 0x1000000 ? 4 : 0) | (w->style & 0x40000 ? 8 : 0), r.l, r.t, r.r, r.b);
         n += utf8(out + n, w->title); out[n++] = '\n'; out[n] = 0;
     }
     unlock();
     return n;
 }
 void ban_do_rect(u32 h, int what, int l, int t, int rr, int b) {
-    const Rect r = { l, t, rr, b };
     BanWin w;
+    if (what == BAN_DO_HOLD || what == BAN_DO_FREE) { for (int i = 0; i < 16; i++) { i32 was = what == BAN_DO_HOLD ? 0 : (i32)h; if (atomic_compare_exchange_strong(&held_pid[i], &was, what == BAN_DO_HOLD ? (i32)h : 0) && what == BAN_DO_HOLD) break; } if (ban_on) ban_changed(); return; }
     if (!ban_on || !ban_get(h, &w)) return;
+    const bool small = w.style & 0x21000000;
     if (what == BAN_DO_FRONT) ban_call(h, BAN_ACTIVATE, 0, 0, true, false, NULL, 0);
     else if (what == BAN_DO_SMALL) ban_call(h, BAN_SHOW, 6, 0, true, false, NULL, 0);
     else if (what == BAN_DO_FULL) ban_call(h, BAN_SHOW, w.style & 0x1000000 ? 9 : 3, 0, true, false, NULL, 0);
     else if (what == BAN_DO_CLOSE) ban_post(&(BanPost){ h, 0, 0x112, 0xf060, 0 }); // WM_SYSCOMMAND, SC_CLOSE
     else if (what == BAN_DO_KILL) kill((pid_t)w.pid, SIGKILL);
     else if (what == BAN_DO_PLACE) {
-        if (w.style & 0x21000000) ban_call(h, BAN_SHOW, 9, 0, true, false, NULL, 0);
+        const Rect s = (w.style &= ~0x1000000u, seen_of(&w)), r = { l - (s.l - w.wr.l), MAX(t, screen_top), rr + (w.wr.r - s.r), b + (w.wr.b - s.b) }; // khung thấy được nằm khít chỗ được giao
+        if (small) ban_call(h, BAN_SHOW, 9, 0, true, false, NULL, 0);
         const i32 v[5] = { r.l, r.t, r.r - r.l, r.b - r.t, w.style & 0x40000 ? 4 : 5 }; // SWP_NOZORDER; cửa sổ cỡ cố định thì chỉ dời chỗ
         ban_call(h, BAN_POS, 0, 0, true, false, v, sizeof v); ban_call(h, BAN_ACTIVATE, 0, 0, true, false, NULL, 0);
     }
@@ -461,13 +504,13 @@ void ban_do_rect(u32 h, int what, int l, int t, int rr, int b) {
 bool ban_thumb(u32 h, u32 *px, int w, int k) { // ảnh nhỏ của một cửa sổ, vừa khít w × k, mỗi điểm là trung bình của 4 mẫu
     if (!ban_on || w <= 0 || k <= 0) return false;
     lock();
-    const int s = find(h); int i = 0, sw = 0, sh_ = 0;
-    if (s >= 0 && sh->win[s].drawn) { i = (int)sh->win[s].front; sw = sh->win[s].size[i].w; sh_ = sh->win[s].size[i].h; atomic_fetch_add(&sh->win[s].reading[i], 1); }
+    const int s = find(h); int i = 0, sw = 0, sh_ = 0, ox = 0, oy = 0, cw = 0, ch = 0;
+    if (s >= 0 && sh->win[s].drawn) { i = (int)sh->win[s].front; sw = sh->win[s].size[i].w; sh_ = sh->win[s].size[i].h; const Rect a = sh->win[s].w.wr, v = seen_of(&sh->win[s].w); ox = MIN(MAX(v.l - a.l, 0), sw - 1); oy = MIN(MAX(v.t - a.t, 0), sh_ - 1); cw = MIN(v.r - v.l, sw - ox); ch = MIN(v.b - v.t, sh_ - oy); atomic_fetch_add(&sh->win[s].reading[i], 1); }
     unlock();
     if (sw <= 0) return false;
     const u32 *p = (const u32 *)(const void *)pic(s, i);
     for (int y = 0; y < k && p; y++) for (int x = 0; x < w; x++) {
-        const int x0 = (4 * x + 1) * sw / (4 * w), x1 = (4 * x + 3) * sw / (4 * w), y0 = (4 * y + 1) * sh_ / (4 * k), y1 = (4 * y + 3) * sh_ / (4 * k);
+        const int x0 = ox + (4 * x + 1) * cw / (4 * w), x1 = ox + (4 * x + 3) * cw / (4 * w), y0 = oy + (4 * y + 1) * ch / (4 * k), y1 = oy + (4 * y + 3) * ch / (4 * k);
         const u32 a = p[(size_t)y0 * (size_t)sw + (size_t)x0], b = p[(size_t)y0 * (size_t)sw + (size_t)x1], c = p[(size_t)y1 * (size_t)sw + (size_t)x0], d = p[(size_t)y1 * (size_t)sw + (size_t)x1];
         const u32 rb = ((a & 0xff00ff) + (b & 0xff00ff) + (c & 0xff00ff) + (d & 0xff00ff)) >> 2 & 0xff00ff, g = ((a >> 8 & 0xff) + (b >> 8 & 0xff) + (c >> 8 & 0xff) + (d >> 8 & 0xff)) >> 2;
         px[y * w + x] = 0xff000000 | rb | g << 8;

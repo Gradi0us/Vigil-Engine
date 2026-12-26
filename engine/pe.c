@@ -723,13 +723,13 @@ static u32 tls_register(Image *im) { // mã lỗi Windows
     if (to < from || (to > from && !in_image(&im->m, from, to - from)) || rd32(d + 32) > 1u << 28 || (index && !in_image(&im->m, index, 4))) return 193;
     im->tls_init = (u8 *)from; im->tls_bytes = to - from; im->tls_zero = rd32(d + 32); im->tls_callbacks = rd64(d + 24);
     pthread_mutex_lock(&attached_lock);
-    int k = 0; while (k < tls_count && tls_mods[k]) k++; // chỗ của DLL đã gỡ thì dùng lại
+    int k = !im->exe; while (k < tls_count && tls_mods[k]) k++; // chỗ của DLL đã gỡ thì dùng lại. Số 0 luôn để cho EXE: Visual C++ (/GL) viết cứng số đó vào mã của EXE, mà DLL lại đăng ký trước
     if (k == TLS_MAX) err = 8;
     else {
         im->tls_index = k;
         if (index) wr32((void *)index, (u32)k);
         for (Attached *a = attached; a && !err; a = a->next) if (!tls_block(a->vec, im)) err = 8; // luồng đang sống cũng phải có ngay
-        tls_mods[k] = im; if (k == tls_count) tls_count++;
+        tls_mods[k] = im; if (k >= tls_count) tls_count = k + 1;
     }
     pthread_mutex_unlock(&attached_lock);
     return err;
