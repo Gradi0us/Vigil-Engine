@@ -1228,6 +1228,54 @@ void lock_report(u32 secs); void lock_report(u32 secs) {
     fprintf(stderr, "khoá: luồng chính lấy %llu lần trong %u giây, %llu lần từ tay luồng khác, %llu lần đang bận\n", (unsigned long long)n, secs, (unsigned long long)m, (unsigned long long)b);
     for (int t = 0; t < 12; t++) { LockStat *q = lock_stat; for (int k = 1; k < LOCKS; k++) if (lock_stat[k].n > q->n) q = &lock_stat[k]; if (!q->n) break; fprintf(stderr, "  %llx: %u lần, từ tay luồng khác %u, bận %u, luồng khác lấy %u\n", (unsigned long long)q->at, q->n, q->moved, q->busy, q->others); q->n = 0; }
 }
+// Lệnh "xep" của VIGIL_LIVE: mỗi luồng đang ở hàm API nào, với tham số nào, và ai gọi nó. Dùng khi một chương trình đứng hình.
+// Luồng đang chạy mã dịch thì thanh ghi trong Cpu là của lần vào API gần nhất: vẫn đủ để biết nó ở quanh đâu.
+extern bool native_at(u64 rip, char *out, size_t cap); extern u32 module_prot(Module *m, u64 at, u64 *left);
+// Ngăn xếp phía máy: gửi tín hiệu cho từng luồng, nó tự ghi địa chỉ các tầng hàm rồi đi tiếp. Thấy được cả luồng đang kẹt trong driver.
+#include <dirent.h>
+#include <dlfcn.h>
+#include <unwind.h>
+enum { BT_MAX = 24 }; static u64 bt_pc[BT_MAX]; static int bt_n; static _Atomic int bt_want, bt_done;
+static _Unwind_Reason_Code bt_frame(struct _Unwind_Context *u, void *arg) { (void)arg; const u64 pc = _Unwind_GetIP(u); if (pc && bt_n < BT_MAX) bt_pc[bt_n++] = pc; return bt_n < BT_MAX ? _URC_NO_REASON : _URC_END_OF_STACK; }
+static void bt_signal(int sig) { (void)sig; const int e = errno; if (atomic_load(&bt_want) == (int)syscall(SYS_gettid)) { bt_n = 0; _Unwind_Backtrace(bt_frame, NULL); atomic_store(&bt_done, 1); } errno = e; }
+static void host_stacks(void) {
+    struct sigaction a = { .sa_handler = bt_signal, .sa_flags = SA_RESTART | SA_ONSTACK }, was; const int sig = SIGRTMIN + 11; sigfillset(&a.sa_mask);
+    if (sigaction(sig, &a, &was)) return;
+    DIR *d = opendir("/proc/self/task"); const int me = (int)syscall(SYS_gettid);
+    for (struct dirent *e; d && (e = readdir(d));) {
+        const int tid = atoi(e->d_name); if (tid <= 0 || tid == me) continue;
+        char p[64], comm[32] = ""; snprintf(p, sizeof p, "/proc/self/task/%d/comm", tid); FILE *f = fopen(p, "re"); if (f) { if (fgets(comm, sizeof comm, f)) comm[strcspn(comm, "\n")] = 0; fclose(f); }
+        atomic_store(&bt_done, 0); atomic_store(&bt_want, tid); if (syscall(SYS_tgkill, getpid(), tid, sig)) continue;
+        for (int i = 0; i < 200 && !atomic_load(&bt_done); i++) usleep(1000);
+        atomic_store(&bt_want, 0); fprintf(stderr, "máy %d %s:", tid, comm);
+        if (!atomic_load(&bt_done)) { fputs(" không trả lời\n", stderr); usleep(20000); continue; }
+        for (int i = 1; i < bt_n; i++) { Dl_info y; if (!dladdr((void *)bt_pc[i], &y) || !y.dli_fname) { fprintf(stderr, " < %llx", (unsigned long long)bt_pc[i]); continue; } const char *n = strrchr(y.dli_fname, '/'); fprintf(stderr, " < %s+%llx%s%s", n ? n + 1 : y.dli_fname, (unsigned long long)(bt_pc[i] - (u64)y.dli_fbase), y.dli_sname ? " " : "", y.dli_sname ? y.dli_sname : ""); }
+        fputc('\n', stderr);
+    }
+    if (d) closedir(d); // để nguyên bộ nhận tín hiệu: tín hiệu tới muộn mà về mặc định thì chết cả tiến trình
+}
+void stack_report(void); void stack_report(void) {
+    lock(&big);
+    for (ThreadObj *o = threads; o; o = o->next) {
+        Thread *t = o->t; if (!t) continue;
+        const Cpu *c = &t->cpu; const bool in = atomic_load(&c->in_api); char at[160], what[200]; const u64 sp = c->r[RSP];
+        if (!native_at(c->rip, at, sizeof at)) { Module *m = module_at(c->rip); snprintf(at, sizeof at, "%s+%llx", m ? m->name : "?", (unsigned long long)(c->rip - (m ? m->base : 0))); }
+        int n = 0; if (o->desc) for (const u16 *s = o->desc; *s && n < 40; s++) what[n++] = *s < 128 ? (char)*s : '?';
+        what[n] = 0;
+        fprintf(stderr, "xếp %u (tid %d) %s%s%s(%llx, %llx, %llx, %llx)", o->id, atomic_load(&o->tid), what, in ? " đợi trong " : " chạy quanh ", at, (unsigned long long)c->r[RCX], (unsigned long long)c->r[RDX], (unsigned long long)c->r[R8], (unsigned long long)c->r[R9]);
+        // địa chỉ về là giá trị trên ngăn xếp trỏ vào ngay sau một lệnh call của một module
+        if (sp >= t->stack_low && sp < t->stack_high) for (u64 a = sp & ~7ull, end = t->stack_high - a > 16384 ? a + 16384 : t->stack_high, k = 0; a < end && k < 14; a += 8) {
+            const u64 v = *(const u64 *)a; Module *m = module_at(v); u64 left = 0;
+            if (!m || v - m->base < 0x1000 || !(module_prot(m, v, &left) & 0xf0)) continue;
+            const u8 *q = (const u8 *)v; if (q[-5] != 0xe8 && !(q[-6] == 0xff && q[-5] == 0x15) && !(q[-2] == 0xff && (q[-1] & 0x38) == 0x10) && !(q[-3] == 0xff && (q[-2] & 0x38) == 0x10) && !(q[-6] == 0xff && (q[-5] & 0x38) == 0x10)) continue;
+            fprintf(stderr, " < %s+%llx", m->name, (unsigned long long)(v - m->base)); k++;
+        }
+        fputc('\n', stderr);
+    }
+    unlock(&big);
+    extern void gfx_report(FILE *) __attribute__((weak)); if (gfx_report) gfx_report(stderr);
+    host_stacks();
+}
 static void cs_enter(CritSec *s) {
     u32 me = self->id;
     if (__builtin_expect(atomic_load_explicit(&lock_watch, memory_order_relaxed) != 0, 0)) lock_note(s);

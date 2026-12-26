@@ -80,6 +80,7 @@ for k in x64 arm64; do # hộp thoại: tự kiểm, hộp MessageBox thật, v�
         ok "dialog $k: $(tail -1 "$T/dialog.$k.txt" | tr -d '\r')" || { no "dialog $k"; grep -a SAI "$T/dialog.$k.txt"; }
     VIGIL_WAV="$T/snd.$k.wav" timeout 100 $R "$G/snd.exe" > "$T/snd.$k.txt" 2> "$T/snd.$k.err" && python3 -I tests/wavcheck.py "$T/snd.$k.wav" "$T/snd.$k.txt" > "$T/snd.$k.wavcheck" 2>&1 &&
         ok "snd $k: $(tail -1 "$T/snd.$k.txt" | tr -d '\r')" || { no "snd $k"; grep -a SAI "$T/snd.$k.txt" "$T/snd.$k.wavcheck"; }
+    timeout 60 $R "$G/phu.exe" --kich-ban > "$T/phu.kich" 2> /dev/null && VIGIL_PHU=1 VIGIL_INPUT="$T/phu.kich" timeout 60 $R "$G/phu.exe" > "$T/phu.$k.txt" 2>&1 && ok "phu $k: chạm đúng chỗ trong cửa sổ được kéo kín màn hình" || { no "phu $k"; grep -a SAI "$T/phu.$k.txt" | head -5; }
     timeout 60 $R "$G/pad.exe" --kich-ban > "$T/pad.kich" 2> /dev/null && VIGIL_INPUT="$T/pad.kich" timeout 100 $R "$G/pad.exe" > "$T/pad.$k.txt" 2>&1 && ok "pad $k: $(tail -1 "$T/pad.$k.txt" | tr -d '\r')" || { no "pad $k"; grep -a SAI "$T/pad.$k.txt" | head -5; }
 done
 fi
@@ -129,9 +130,11 @@ VIGIL_VK_WSI=driver timeout 100 "$T/vk_thu" > "$T/vk_wsi.txt" 2>&1 && ok "swapch
     for n in d9_32 d8_32 d3dx_32 hlsl_32 luoi_32 gl_32 d10_32 d11_32; do [ -s "$G/$n.exe" ] && ve "$n.x64" $X "$G/$n.exe"; done
     for n in vkcube d3d9cube d3d11cube d3d12cube; do VIGIL_SHOT="$T/$n.%d.png:5" ve "$n.x64" $X "$G/$n.exe" 8; done
     ve d3d11luong.x64 $X "$G/d3d11luong.exe" 5
+    for n in ep11 ep12; do ve "$n.x64" $X "$G/$n.exe"; done
     fi
     if [ "$1" != nhanh ] && coi arm3d; then
         ve dstorage.arm64 $V "$G/dstorage.exe" 8
+        for n in ep11 ep12; do ve "$n.arm64" $V "$G/$n.exe"; done
         for n in hlsl dxgi d8 d9 d10 d11 d12 d3dx d2d gl luoi; do ve "$n.arm64" $V "$G/$n.exe"; done
         for n in d9_32 d8_32 d3dx_32 luoi_32 d11_32; do [ -s "$G/$n.exe" ] && ve "$n.arm64" $V "$G/$n.exe"; done
         for n in d3d9cube d3d11cube d3d12cube; do VIGIL_SHOT="$T/$n.arm64.%d.png:5" ve "$n.arm64" $V "$G/$n.exe" 8; done

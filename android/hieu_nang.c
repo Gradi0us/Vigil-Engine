@@ -47,7 +47,7 @@ static u64 thread_ticks(i32 tid) {
     const char *s = strrchr(b, ')'); unsigned long long user = 0, sys = 0; // tên luồng có thể chứa dấu cách và ngoặc
     return s && sscanf(s + 1, " %*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu", &user, &sys) == 2 ? user + sys : 0;
 }
-static int hot_threads(Hot *all, int *n, int cap, i32 *out) { // những luồng dùng nhiều CPU nhất trong giây vừa rồi
+static int hot_threads(Hot *all, int *n, int cap, i32 *out, bool *heavy) { // những luồng dùng nhiều CPU nhất trong giây vừa rồi. heavy: có luồng dùng quá nửa nhân
     DIR *d = opendir("/proc/self/task"); if (!d) return 0;
     const i32 me = (i32)syscall(SYS_gettid); int k = 0;
     for (struct dirent *e; (e = readdir(d));) {
@@ -58,6 +58,7 @@ static int hot_threads(Hot *all, int *n, int cap, i32 *out) { // những luồng
     }
     closedir(d);
     const u64 least = (u64)sysconf(_SC_CLK_TCK) / 10;        // dưới 10% một nhân thì không đáng gợi ý
+    *heavy = false; for (int i = 0; i < *n; i++) if (all[i].took > least * 5) *heavy = true;
     for (; k < HOT; k++) {
         int best = -1;
         for (int i = 0; i < *n; i++) if (all[i].took > least && (best < 0 || all[i].took > all[best].took)) best = i;
@@ -71,11 +72,17 @@ static void *hint_main(void *arg) {
     (void)arg; enum { CAP = 512 };
     Hot *all = calloc(CAP, sizeof *all); Manager *m = ph_load() ? ph.manager() : NULL;
     if (!all || !m) { free(all); return NULL; }
-    i32 had[HOT] = { 0 }; int had_n = 0, n = 0; u64 seen = 0; i64 goal = 0;
+    i32 had[HOT] = { 0 }; int had_n = 0, n = 0; u64 seen = 0; i64 goal = 0; bool loading = false;
     for (;;) {
-        nanosleep(&(struct timespec){ 1, 0 }, NULL);
-        const u64 f = atomic_load(&count); const bool on = atomic_load(&wanted) && f != seen; seen = f;
-        i32 now[HOT]; int k = hot_threads(all, &n, CAP, now);
+        // Đang tải thì không có khung nào để báo thời gian: báo đều rằng việc đang quá hạn, để máy giữ xung cho những luồng nặng
+        for (int i = 0; i < 10; i++) {
+            nanosleep(&(struct timespec){ 0, 100000000 }, NULL);
+            if (loading && session && atomic_load(&count) == seen) { pthread_mutex_lock(&ph_mu); ph.actual(session, 2 * goal); pthread_mutex_unlock(&ph_mu); }
+        }
+        const u64 f = atomic_load(&count); const bool fresh = f != seen; seen = f; bool heavy = false;
+        i32 now[HOT]; int k = hot_threads(all, &n, CAP, now, &heavy);
+        loading = !fresh && f && heavy && opt_on(OPT_SYNC_LOAD);
+        const bool on = atomic_load(&wanted) && (fresh || loading);
         if (n == CAP) n = 0;                                 // nhiều luồng đã chết: đếm lại từ đầu
         if (!on || !k) { if (!on && session) { pthread_mutex_lock(&ph_mu); ph.close(session); session = NULL; had_n = 0; atomic_store(&hinted, 0); pthread_mutex_unlock(&ph_mu); } continue; }
         qsort(now, (size_t)k, sizeof *now, by_tid);

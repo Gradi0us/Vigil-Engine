@@ -1385,11 +1385,22 @@ static bool low_hook(const ScreenEvent *e, bool injected) { // true: móc đã n
 }
 _Atomic u32 gui_last_input;                          // giờ của thao tác cuối, cho GetLastInputInfo
 void gui_pads_watch(void);                          // nt_gui.c
+static _Atomic u32 filled;
+void gui_filled(u64 hwnd) { atomic_store(&filled, (u32)hwnd); }
+static void fit_input(ScreenEvent *e) { // giữ khoá. Người dùng chạm vào hình đã kéo giãn, còn chương trình tính theo chỗ thật của cửa sổ
+    if (e->type != SE_MOVE && e->type != SE_BUTTON) return;
+    static int all = -1; if (all < 0) all = getenv("VIGIL_PHU") != NULL; // chỉ để thử: cửa sổ đang dùng coi như được kéo kín
+    const Win *w = all ? active : win_get(atomic_load(&filled));
+    if (!w || !shown(w) || rect_empty(client_box(w))) return;
+    const Pt o = client_org(w);
+    e->x = o.x + (i32)((i64)e->x * width(w->cr) / screen_w); e->y = o.y + (i32)((i64)e->y * height(w->cr) / screen_h);
+}
 static void pump_input(void) { // không giữ khoá
     gui_pads_watch();
     for (ScreenEvent e;;) {
         gui_lock();
         const bool any = screen_backend->poll(&e);
+        if (any) fit_input(&e);
         if (any && !hooked(H_KEYBOARD_LL) && !hooked(H_MOUSE_LL)) { input_event(&e); gui_unlock(); continue; }
         gui_unlock();
         if (!any) return;
