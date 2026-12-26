@@ -203,20 +203,29 @@ static void cs_summary(FILE *f) {
     fprintf(f, "CS Enter calls=%llu busy=%llu nested=%llu keys=%u top=%llx hits=%llu overflow=%llu\n",
             calls, busy, nested, keys, key, top, (unsigned long long)cs_samples[CS_BUCKETS + CS_PROBES - 1].calls);
 }
+_Atomic u64 jit_ticks[JT_COUNT], jit_freq, jit_frames;
 void opt_counters(FILE *f) { // bộ đếm khoá, chờ và tra mã; chỉ có khi VIGIL_DEM=1
     if (cs_samples) {
         cs_summary(f);
         static const char *const label[JR_COUNT] = {
             "hash_hit", "look_collision", "built_by_peer", "build", "restore", "no_room",
             "drop_range", "evict", "flush", "probe", "no_index", "no_entry", "bad_record",
-            "unreadable", "source_changed", "worker"
+            "unreadable", "source_changed", "worker", "vm_page", "denied", "hash_before", "hash_after", "page_reuse", "cluster"
         };
         static const char *const reasons[WR_COUNT] = {
-            "futex_wait", "eagain", "wake_calls", "wake_zero", "woken", "cv", "address", "yield", "pause", "nap"
+            "futex_wait", "eagain", "wake_calls", "wake_zero", "woken", "cv", "address", "yield", "pause", "nap", "wake_skip"
         };
         fputs("WAIT", f);
         for (int i = 0; i < WR_COUNT; i++) fprintf(f, " %s=%llu", reasons[i], (unsigned long long)wait_reasons[i]);
         fputc('\n', f);
+        u64 freq = atomic_load(&jit_freq), frames = atomic_load(&jit_frames);
+        if (freq) {
+            double scale = 1000.0 / (double)freq / (double)(frames ? frames : 1);
+            fprintf(f, "JIT_MAIN frames=%llu %s build=%.6f restore=%.6f clear=%.6f link=%.6f\n",
+                (unsigned long long)frames, frames ? "ms/frame" : "ms",
+                (double)jit_ticks[JT_BUILD] * scale, (double)jit_ticks[JT_RESTORE] * scale,
+                (double)jit_ticks[JT_CLEAR] * scale, (double)jit_ticks[JT_LINK] * scale);
+        }
         fputs("JIT", f);
         for (int i = 0; i < JR_COUNT; i++) fprintf(f, " %s=%llu", label[i], (unsigned long long)jit_reasons[i]);
         fputc('\n', f);

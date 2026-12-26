@@ -21,6 +21,8 @@
 #include "jit_cache.h"
 #include "danhdau.h"
 #pragma weak pe_mark
+#pragma weak vm_jit_pin
+#pragma weak vm_jit_page
 #pragma weak pe_mark_drop
 
 #ifndef __aarch64__
@@ -161,7 +163,26 @@ const char *native_info(u32 k, void **fn);                      // run.c: tên v
 
 static u64 here(void) { return (u64)ep + rx; }
 static void w(u32 x) { *ep++ = x; }
-static void clear_cache(u64 at, u64 n) { __builtin___clear_cache((char *)at, (char *)at + n); }
+// Chỉ luồng khởi tạo JIT. Chuyển mục khi lồng nhau để không cộng trùng.
+static __thread bool jtime_main, jtime_active;
+static __thread u64 jtime_from;
+static __thread int jtime_stage = JT_COUNT;
+static inline int jtime_switch(int next) {
+    int prev = jtime_stage;
+    if (jtime_active) {
+        u64 now;
+        __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(now) :: "memory");
+        if (prev != JT_COUNT) atomic_fetch_add_explicit(&jit_ticks[prev], now - jtime_from, memory_order_relaxed);
+        jtime_stage = next;
+        jtime_from = now;
+    }
+    return prev;
+}
+static void clear_cache(u64 at, u64 n) {
+    int prev = jtime_switch(JT_CLEAR);
+    __builtin___clear_cache((char *)at, (char *)at + n);
+    jtime_switch(prev);
+}
 
 // ---- bộ phát lệnh ----
 static void r3(u32 op, int d, int n, int m) { w(op | (u32)m << 16 | (u32)n << 5 | (u32)d); }
@@ -558,12 +579,14 @@ static void link_wait(u32 k, bool back) { // đứng chờ khối đích; back: 
     l->to = 0; l->hot = false; link_list(k);
 }
 static void link_new(u64 rip, u32 *at_, u32 *site, bool loop) {
+    int prev = jtime_switch(JT_LINK);
     u32 k = pool(&links, &nlinks, &caplinks, &freelink, sizeof *links);
-    if (!k) return;                                                     // không nối được thì tra bảng mỗi lần
+    if (!k) { jtime_switch(prev); return; }                             // không nối được thì tra bảng mỗi lần
     links[k] = (Link){ .rip = rip, .at = where(at_), .site = site ? where(site) : 0, .from = where(made_block), .onext = made_block->out, .loop = loop };
     made_block->out = k;
     Block *b = find(rip);
     if (b) link_tie(k, b, true); else link_wait(k, false);
+    jtime_switch(prev);
 }
 
 static bool loop_ok(void);
@@ -2616,9 +2639,22 @@ static bool vex(const Insn *i) {
 
 // ---- đọc mã khách ----
 static u64 page_ok[16]; static int probe_fd[2];                         // chỉ nhớ trong một lần dịch: trang có thể bị gỡ bất cứ lúc nào
-static bool readable(u64 a) { // hỏi hệ điều hành bằng cách cho nó đọc một byte
+static void source_pin(void) {
+    jit_pinned = vm_jit_pin && (opt_on(OPT_CPU_PAGEVM) || opt_on(OPT_CPU_PAGEHASH));
+    if (jit_pinned) vm_jit_pin(true);
+}
+static void source_unpin(void) {
+    if (jit_pinned) vm_jit_pin(false);
+    jit_pinned = false;
+}
+static bool readable(u64 a) {
     u64 p = a >> 12; u8 b;
     if (page_ok[p & 15] == p + 1) return true;
+    if (jit_pinned && opt_on(OPT_CPU_PAGEVM) && vm_jit_page) {
+        int access = vm_jit_page(a);
+        if (!access) { jit_note(JR_DENY); return false; }
+        if (access > 0) { jit_note(JR_VM); page_ok[p & 15] = p + 1; return true; }
+    }
     jit_note(JR_PROBE);
     if (write(probe_fd[1], (void *)a, 1) != 1) return false;
     if (read(probe_fd[0], &b, 1) != 1) return false;
@@ -3701,7 +3737,13 @@ static void on_bus(int sig, siginfo_t *si, void *uc) {
         atomic_fetch_add_explicit(&bus_n, 1, memory_order_relaxed);
         pthread_mutex_lock(&mu);                                            // luồng này đang đứng trong mã dịch nên không giữ khoá
         const Block *b; u32 n;
-        if (find_slot(o, &b, &n)) { const Slot *s = (const Slot *)((const u8 *)b + b->slots) + n; u64 g = b->rip + (u64)(i64)s->guest; jit_odd(g); if (caching) cache_odd(g); }
+        if (find_slot(o, &b, &n)) { const Slot *s = (const Slot *)((const u8 *)b + b->slots) + n; u64 g = b->rip + (u64)(i64)s->guest; jit_odd(g);
+            if (caching) {
+                source_pin();
+                if (!jit_pinned || (vm_jit_page && vm_jit_page(g) > 0)) cache_odd(g);
+                source_unpin();
+            }
+        }
         if (*p != x) { pthread_mutex_unlock(&mu); return; }                  // luồng khác vừa vá rồi
         if (fix_used + 16 <= FIXES) {
             u32 *f = word((u32)fixes() + fix_used); fix_used += 16;
@@ -3863,6 +3905,13 @@ static void *translate_request(Cpu *c, u64 rip) {
 }
 bool jit_init(void) {
     if (enter) return true;
+    const char *dem = cs_samples ? getenv("VIGIL_DEM") : NULL;
+    if (dem && !strcmp(dem, "1") && opt_on(OPT_CPU_JTIME)) {
+        u64 freq;
+        __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+        atomic_store(&jit_freq, freq);
+        jtime_main = true;
+    }
     unsigned long h = getauxval(AT_HWCAP);
     lse = h >> 8 & 1; crc = h >> 7 & 1; aes = h >> 3 & 1; pmull = h >> 4 & 1; sha2 = h >> 6 & 1;
     if (getenv("VG_NO_LSE")) lse = false;
@@ -4000,7 +4049,19 @@ static u32 map_prefix(const Cached *c) {
     opt_count(OPT_CPU_MAP, n);
     return n;
 }
-static Block *revive(u64 rip) { // dựng lại khối từ bản lưu trên đĩa: chép, sửa những chỗ trỏ ra ngoài khối
+enum { BATCH_LIMIT = 8 };
+typedef struct { u64 target[BATCH_LIMIT]; u32 n; } RestoreBatch;
+static void queue_edges(RestoreBatch *batch, const Cached *c) {
+    if (!batch) return;
+    for (u32 i = 0; i < c->nlink && batch->n < BATCH_LIMIT; i++) {
+        u64 rip = c->link[i].rip;
+        if (!rip || c->link[i].cell || find(rip)) continue;
+        u32 k = 0;
+        while (k < batch->n && batch->target[k] != rip) k++;
+        if (k == batch->n) batch->target[batch->n++] = rip;
+    }
+}
+static Block *revive(u64 rip, RestoreBatch *batch) { // dựng lại khối từ bản lưu trên đĩa: chép, sửa những chỗ trỏ ra ngoài khối
     Cached c; u64 to[MAXI * 6];
     if (!cache_find(rip, kind(), readable, &c)) return NULL;
     if ((c.bytes - c.hot) & 15 || (split ? c.hot < 16 || c.hot >= c.bytes || (c.hot & 15) != 8 || c.slots < c.hot : c.hot != 0) || c.bytes > ROOM - 256 || (u64)c.slots + (u64)c.nslot * sizeof(Slot) > c.bytes || c.nlink > MAXI * 6 || !c.nslot) return NULL;
@@ -4012,7 +4073,11 @@ static Block *revive(u64 rip) { // dựng lại khối từ bản lưu trên đ�
     }
     for (u32 k = 0; k < c.nfix; k++) if ((u64)c.fix[k].at + 8 > c.bytes || c.fix[k].at & 3 || (c.fix[k].to & FIX_CELL ? (c.fix[k].to & ~FIX_CELL) >= c.nlink : c.fix[k].to & FIX_IN ? !split || (c.fix[k].to & ~FIX_IN) >= c.bytes : c.fix[k].to >= STUBS)) return NULL;
     if (odd_count(rip, (const Slot *)(c.code + c.slots), c.nslot) > c.odd) return NULL; // lưu rồi mới biết có chỗ lệch hàng: dịch lại, lần này dùng rào ngay
-    if (split) { Block *b = place(&c, to, false); if (b) opt_count(OPT_CPU_CACHE, c.nslot); return b; }
+    if (split) {
+        Block *b = place(&c, to, false);
+        if (b) { opt_count(OPT_CPU_CACHE, c.nslot); queue_edges(batch, &c); }
+        return b;
+    }
     u32 mapped = map_page ? map_prefix(&c) : 0;
     Block *b = made_block = (Block *)ep;
     *b = (Block){ .size = c.bytes + (u32)sizeof(Block), .slots = c.slots + (u32)sizeof(Block), .n = c.nslot, .chunk = open_chunk, .rip = rip };
@@ -4030,6 +4095,7 @@ static Block *revive(u64 rip) { // dựng lại khối từ bản lưu trên đ�
         link_new(to[k], a, s, c.link[k].loop);
     }
     opt_count(OPT_CPU_CACHE, c.nslot);
+    queue_edges(batch, &c);
     return b;
 }
 static Block *build_split(u64 rip) { // dựng ở chỗ nháp rồi đưa về chỗ
@@ -4065,15 +4131,20 @@ static void perf_block(const Block *b) {
         (unsigned long long)(b->size - sizeof *b), (unsigned long long)b->rip);
     fflush(out);
 }
-void *jit_block(u64 rip) {
-    pthread_mutex_lock(&mu);
+static Block *load_block(u64 rip, bool extra, RestoreBatch *batch) {
     Block *b = find(rip);
     if (b) jit_note(JR_RACE);
     if (!b) {
+        // Không mở miếng mới khi đọc trước: không được đẩy chính khối gốc ra.
+        if (extra && (!ep || (split ? (size_t)((u8 *)ct - (u8 *)ep) :
+                chunk_size - (size_t)((u8 *)ep - chunk_at(open_chunk))) < ROOM)) return NULL;
         if (!ep || (!split && chunk_size - (u32)((u8 *)ep - chunk_at(open_chunk)) < ROOM)) open_next();
         u32 *from = ep;
         memset(page_ok, 0, sizeof page_ok);
-        bool old = caching && ep && (b = revive(rip));
+        if (caching && ep) jtime_switch(JT_RESTORE);
+        bool old = caching && ep && (b = revive(rip, batch));
+        if (!old && extra) { jtime_switch(JT_COUNT); return NULL; }
+        if (!old) jtime_switch(JT_BUILD);
         jit_note(old ? JR_RESTORE : ep ? JR_BUILD : JR_NOSPACE);
         if (old || (ep && (b = split ? build_split(rip) : build(rip)))) {
             if (!split) clear_cache((u64)from + rx, (u64)(ep - from) * 4);
@@ -4087,6 +4158,7 @@ void *jit_block(u64 rip) {
                 if (caching && !old && !nosave) cache_add(&(Cached){ .rip = rip, .code = split ? space + b->hot : (u8 *)(b + 1), .cold = (u8 *)(b + 1), .hot = b->nhot, .bytes = b->size - (u32)sizeof(Block) + b->nhot, .slots = b->slots - (u32)sizeof(Block) + b->nhot, .nslot = b->n,
                     .span = cspan, .fix = cfix, .link = clink, .nspan = (u16)ncspan, .nfix = (u16)ncfix, .nlink = (u16)nclink, .tso = (u16)kind(), .odd = odd_count(rip, (const Slot *)((const u8 *)b + b->slots), b->n) });
                 remember(b, atomic_load(&gen));
+                jtime_switch(JT_LINK);
                 for (u32 k = waiting[h], n; k; k = n) {                     // nối các chỗ đang chờ khối này
                     n = links[k].next;
                     if (links[k].rip == rip) { link_unlist(k); link_tie(k, b, false); }
@@ -4094,6 +4166,20 @@ void *jit_block(u64 rip) {
             }
         }
     }
+    jtime_switch(JT_COUNT);
+    return b;
+}
+void *jit_block(u64 rip) {
+    pthread_mutex_lock(&mu);
+    jtime_active = jtime_main;
+    RestoreBatch batch = { .target = { rip }, .n = 1 };
+    bool group = caching && opt_on(OPT_CPU_CLUSTER);
+    source_pin();
+    Block *b = load_block(rip, false, group ? &batch : NULL);
+    for (u32 i = 1; b && i < batch.n; i++)
+        if (load_block(batch.target[i], true, &batch)) jit_note(JR_EXTRA);
+    source_unpin();
+    jtime_active = false;
     void *code = b ? b->code : NULL;
     bool again = ret_flags_new; ret_flags_new = false;
     pthread_mutex_unlock(&mu);

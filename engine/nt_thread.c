@@ -76,6 +76,37 @@ static long futex_wake(void *a, int n) {
     return r;
 } // luot: số người dậy thật
 
+// Chỉ dùng với biến thứ tự tăng bằng seq_cst. Trùng ô chỉ gây gọi dư.
+static _Atomic u32 sleepers[1024];
+// Không đổi giao thức giữa lúc có luồng ngủ, kể cả khi đang đo A/B.
+static bool skip_wake(void) {
+    static _Atomic int mode;
+    int v = atomic_load_explicit(&mode, memory_order_relaxed);
+    if (!v) {
+        int initial = opt_on(OPT_SYNC_SKIPWAKE) ? 2 : 1;
+        if (atomic_compare_exchange_strong(&mode, &v, initial)) v = initial;
+    }
+    return v == 2;
+}
+static _Atomic u32 *sleep_bucket(const void *a) {
+    return &sleepers[(((u64)a >> 2) ^ ((u64)a >> 13)) & 1023];
+}
+static bool sleep_pending(const void *a) {
+    if (!skip_wake() || atomic_load(sleep_bucket(a))) return true;
+    wait_note(WR_SKIP, 1);
+    return false;
+}
+static void seq_wait(_Atomic u32 *a, u32 v) {
+    if (!skip_wake()) { futex_wait(a, v, -1); return; }
+    _Atomic u32 *n = sleep_bucket(a);
+    atomic_fetch_add(n, 1);
+    if (atomic_load(a) == v) futex_wait(a, v, -1);
+    atomic_fetch_sub(n, 1);
+}
+static void seq_wake(_Atomic u32 *a) {
+    if (sleep_pending(a)) futex_wake(a, INT_MAX);
+}
+
 typedef struct { _Atomic u32 v; } Lock; // 0 trống, 1 đang giữ, 2 đang giữ và có người ngủ chờ
 static void lock(Lock *l) {
     for (int i = 0; i <= spin_limit; i++) {
@@ -1477,7 +1508,14 @@ static bool cv_sleep(_Atomic u64 *cv, u32 seq, i64 deadline) {
     _Atomic u32 *a = (_Atomic u32 *)cv;
     bool ok = true;
     for (int i = 0; i < spin_limit; i++) { if (atomic_load_explicit(a, memory_order_acquire) != seq) goto out; relax(); }
-    ThreadObj *me = cur(); bool nap = nap_in(me); ok = futex_wait(a, seq, deadline); if (nap) nap_out(me);
+    ThreadObj *me = cur(); bool nap = nap_in(me);
+    if (skip_wake()) {
+        _Atomic u32 *n = sleep_bucket(cv);
+        atomic_fetch_add(n, 1);
+        if ((u32)atomic_load(cv) == seq) ok = futex_wait(a, seq, deadline);
+        atomic_fetch_sub(n, 1);
+    } else ok = futex_wait(a, seq, deadline);
+    if (nap) nap_out(me);
     if (!ok && atomic_load(a) != seq) ok = true; // có người gọi đúng lúc hết giờ: coi như được gọi
 out:
     cv_leave(cv);
@@ -1486,6 +1524,7 @@ out:
 static void cv_wake(_Atomic u64 *cv, bool all) {
     u64 v = atomic_load(cv), nv;
     do { if (!(v >> 52)) return; nv = (v & ~0xffffffffull) | (u32)(v + 1); } while (!atomic_compare_exchange_weak(cv, &v, nv));
+    if (!sleep_pending(cv)) return;
     if (!all) { futex_wake(cv, 1); return; }
     i64 off = (i64)((nv >> 32 & CV_OFF) << 44) >> 44;
     if (!off || syscall(SYS_futex, cv, FUTEX_CMP_REQUEUE_PRIVATE, 1, (void *)(long)INT_MAX, (u64)cv + off * 4, (u32)nv) < 0) futex_wake(cv, INT_MAX);
@@ -1615,13 +1654,13 @@ API(InitializeSynchronizationBarrier) { if (I32(1) < 1) return fail(c, ERR_PARAM
 API(EnterSynchronizationBarrier) { // người tới sau cùng nhận TRUE
     Barrier *b = P(Barrier, 0); u32 phase = atomic_load(&b->phase); bool last;
     atomic_fetch_add(&b->inside, 1);
-    if ((last = atomic_fetch_add(&b->waiting, 1) + 1 == b->total)) { atomic_store(&b->waiting, 0); atomic_fetch_add(&b->phase, 1); futex_wake(&b->phase, INT_MAX); }
-    else for (int i = 0; atomic_load(&b->phase) == phase; i++) if (i < spin_limit) relax(); else futex_wait(&b->phase, phase, -1);
+    if ((last = atomic_fetch_add(&b->waiting, 1) + 1 == b->total)) { atomic_store(&b->waiting, 0); atomic_fetch_add(&b->phase, 1); seq_wake(&b->phase); }
+    else for (int i = 0; atomic_load(&b->phase) == phase; i++) if (i < spin_limit) relax(); else seq_wait(&b->phase, phase);
     if (last && b->total > 1 && opt_on(OPT_SYNC_TAIL)) role_last();
-    if (atomic_fetch_sub(&b->inside, 1) == 1) futex_wake(&b->inside, INT_MAX);
+    if (atomic_fetch_sub(&b->inside, 1) == 1) seq_wake(&b->inside);
     return last;
 }
-API(DeleteSynchronizationBarrier) { Barrier *b = P(Barrier, 0); for (u32 n; (n = atomic_load(&b->inside));) futex_wait(&b->inside, n, -1); return 1; }
+API(DeleteSynchronizationBarrier) { Barrier *b = P(Barrier, 0); for (u32 n; (n = atomic_load(&b->inside));) seq_wait(&b->inside, n); return 1; }
 API(RtlRunOnceExecuteOnce) { return f_InitOnceExecuteOnce(c) ? 0 : 0xC0000001; }
 API(RtlRunOnceBeginInitialize) { // (once, cờ, *context)
     u32 pending = 0; u64 out = arg(c, 2); c->r[R8] = (u64)&pending; c->r[R9] = out;
@@ -1766,7 +1805,7 @@ static void pool_release(Pool *p) { // một chỗ dưới trần vừa trống
 }
 static void work_drop(Work *w) { // bớt một lượt giữ. Gọi khi đang giữ khóa pool; nhả khóa
     w->running--;
-    if (w->running == w->detached && !w->queued) { atomic_fetch_add(&w->idle, 1); futex_wake(&w->idle, INT_MAX); }
+    if (w->running == w->detached && !w->queued) { atomic_fetch_add(&w->idle, 1); seq_wake(&w->idle); }
     bool dead = work_unused(w);
     unlock(&pool);
     if (dead) work_free(w);
@@ -1847,7 +1886,7 @@ static void work_wait(Work *w, bool cancel) {
         else if (q) { p = &q->head; while (*p != w) p = &(*p)->next; if (!(*p = w->next)) q->end = p; }
         w->queued = 0;
     }
-    while (w->queued || w->running > w->detached) { u32 v = atomic_load(&w->idle); unlock(&pool); futex_wait(&w->idle, v, -1); lock(&pool); }
+    while (w->queued || w->running > w->detached) { u32 v = atomic_load(&w->idle); unlock(&pool); seq_wait(&w->idle, v); lock(&pool); }
     unlock(&pool);
 }
 static void watch_stop(Work *w) {
@@ -2036,7 +2075,7 @@ API(DisassociateCurrentThreadFromCallback) {
     if (w->kind == W_IO_DONE) work_drop(w->up);
     else {
         if (!w->queued && w->running == w->detached) {
-            atomic_fetch_add(&w->idle, 1); futex_wake(&w->idle, INT_MAX);
+            atomic_fetch_add(&w->idle, 1); seq_wake(&w->idle);
         }
         unlock(&pool);
     }

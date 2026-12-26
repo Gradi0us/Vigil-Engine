@@ -39,6 +39,8 @@ static pthread_mutex_t mark_mu = PTHREAD_MUTEX_INITIALIZER;
 typedef struct Image {
     Module m;                                 // phải đứng đầu
     Marks *marks;
+    u64 *sealed; // 0 chưa băm, UINT64_MAX đã đổi quyền
+    bool unknown_prot;
     Dir dir[16]; Sec *sec; int sec_n; u16 *pg; // pg: quyền từng trang sau khi chương trình gọi VirtualProtect, 0 là theo section
     u32 stamp; u64 stack; u16 subsystem, sub_major, sub_minor;
     u8 *tls_init; u64 tls_bytes, tls_zero, tls_callbacks; int tls_index;
@@ -283,10 +285,28 @@ u32 module_prot(Module *m, u64 at, u64 *left) {
     if (left) *left = end - rva;
     return prot;
 }
+u32 pe_jit_prot(u64 at) {
+    Module *m = module_at(at);
+    if (!m) return UINT32_MAX;
+    return IMG(m)->unknown_prot ? 0 : module_prot(m, at, NULL);
+}
+u64 *pe_jit_sealed(u64 at) { // giữ vm_mu, chỉ nhận quyền đã đặt thật bằng mprotect
+    Module *m = module_at(at);
+    if (!m || m->builtin || IMG(m)->unknown_prot || !IMG(m)->sealed) return NULL;
+    u64 k = (at - m->base) >> 12;
+    if (IMG(m)->pg[k] != 0x20 || IMG(m)->sealed[k] == UINT64_MAX) return NULL;
+    return &IMG(m)->sealed[k];
+}
 void module_set_prot(Module *m, u64 at, u64 size, u32 prot) { // at, size tròn trang và nằm trong module
     u16 *pg = IMG(m)->pg, *none = NULL;
-    if (!pg) { pg = calloc((m->size + 0xffff) >> 12, 2); if (!pg) return; if (!atomic_compare_exchange_strong((u16 *_Atomic *)&IMG(m)->pg, &none, pg)) { free(pg); pg = none; } }
-    for (u64 k = (at - m->base) >> 12, n = k + (size >> 12); k < n; k++) pg[k] = (u16)prot;
+    if (!pg) { pg = calloc((m->size + 0xffff) >> 12, 2); if (!pg) { IMG(m)->unknown_prot = true; return; } if (!atomic_compare_exchange_strong((u16 *_Atomic *)&IMG(m)->pg, &none, pg)) { free(pg); pg = none; } }
+    Image *im = IMG(m);
+    if (!im->sealed && !m->builtin && prot == 0x20 && opt_on(OPT_CPU_PAGEHASH) && sysconf(_SC_PAGESIZE) == 4096)
+        im->sealed = calloc((m->size + 4095) >> 12, sizeof *im->sealed);
+    for (u64 k = (at - m->base) >> 12, n = k + (size >> 12); k < n; k++) {
+        if (im->sealed && (pg[k] || prot != 0x20)) im->sealed[k] = UINT64_MAX;
+        pg[k] = (u16)prot;
+    }
 }
 int pe_subsystem(void) { return IMG(main_module)->subsystem; }
 
@@ -662,7 +682,7 @@ static bool relocate(Image *im, u64 delta) {
 }
 static void image_free(Image *im) { // chỉ khi chưa ai thấy ảnh này
     if (im->m.base) { u64 n = (im->m.size + 0xffff) & ~0xffffull; munmap((void *)im->m.base, n); ram_add(RAM_IMAGE, -(i64)n); }
-    free(im->sec); free(im->pg); free(im);
+    free(im->sec); free(im->sealed); free(im->pg); free(im);
 }
 
 // Đọc header, không ánh xạ. Trả về mã lỗi Windows. pe nhận vị trí của "PE\0\0"
@@ -1081,11 +1101,20 @@ static void discard(Image *im) {
     pthread_mutex_lock(&mark_mu);
     free(im->marks); im->marks = NULL;
     pthread_mutex_unlock(&mark_mu);
-    init_del(im); unlink_image(im); ldr_del(im); tls_forget(im);
+    init_del(im);
+    vm_jit_pin(true);
+    unlink_image(im);
+    vm_jit_forget();
+    free(im->sealed); im->sealed = NULL;
+    vm_jit_pin(false);
+    ldr_del(im); tls_forget(im);
     Module **deps = im->deps; int n = im->dep_n;
     im->deps = NULL; im->dep_n = 0;
     code_changed(im->m.base, im->m.size);
-    munmap((void *)im->m.base, (im->m.size + 0xffff) & ~0xffffull); ram_add(RAM_IMAGE, -(i64)((im->m.size + 0xffff) & ~0xffffull));
+    vm_jit_pin(true);
+    munmap((void *)im->m.base, (im->m.size + 0xffff) & ~0xffffull);
+    vm_jit_pin(false);
+    ram_add(RAM_IMAGE, -(i64)((im->m.size + 0xffff) & ~0xffffull));
     for (int k = 0; k < n; k++) release(IMG(deps[k]));
     free(deps);
 }

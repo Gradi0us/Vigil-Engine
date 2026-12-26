@@ -482,7 +482,63 @@ static void t_latency(void) {
     printf("    Sleep(1): trung vị %.3f ms, 99%% dưới %.3f ms\n", d[150], d[296]); check(d[0] >= 0.99, "Sleep(1) không dậy sớm");
 }
 
+#ifdef _WIN64
+// Dùng đúng byte lệnh để thay hằng số, không phụ thuộc cách dịch của trình biên dịch.
+__attribute__((naked,noinline,aligned(4096))) static int patch_target(void) {
+    __asm__ volatile(".byte 0xb8,37,0,0,0,0xc3");
+}
+static volatile LONG flip_stop;
+static DWORD WINAPI flip_neighbor(void *p) {
+    DWORD old;
+    for (unsigned i = 0; !InterlockedCompareExchange(&flip_stop, 0, 0); i++) {
+        DWORD prot = i % 3 == 0 ? PAGE_NOACCESS : i % 3 == 1 ? PAGE_READONLY | PAGE_GUARD : PAGE_READONLY;
+        if (!VirtualProtect(p, 4096, prot, &old)) return 1;
+        SwitchToThread();
+    }
+    return 0;
+}
+static void t_jit_pages(void) {
+    DWORD old, dummy, exit_code = 1;
+    int (*volatile run)(void) = patch_target;
+    unsigned char *code = (unsigned char *)(ULONG_PTR)run;
+    check(run() == 37, "đọc mã gốc PE");
+    for (int i = 0; i < 2; i++) {
+        if (!VirtualProtect(code, 6, PAGE_EXECUTE_READWRITE, &old)) { check(0, "mở trang mã"); return; }
+        code[1] = i ? 37 : 91;
+        check(VirtualProtect(code, 6, old, &dummy) && FlushInstructionCache(GetCurrentProcess(), code, 6)
+            && run() == (i ? 37 : 91), "đổi mã PE rồi phục hồi quyền");
+    }
+    unsigned char *mem = VirtualAlloc(NULL, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+    if (!mem) { check(0, "cấp trang mã"); return; }
+    unsigned char *end = mem + 4095;
+    *end = 0xc3;
+    MEMORY_BASIC_INFORMATION info;
+    for (int k = 0; k < 2; k++) {
+        DWORD prot = k ? PAGE_NOACCESS : PAGE_READONLY | PAGE_GUARD;
+        if (!VirtualProtect(mem + 4096, 4096, prot, &old)) { check(0, "đặt quyền trang kề"); break; }
+        FlushInstructionCache(GetCurrentProcess(), end, 1);
+        ((void (*)(void))(ULONG_PTR)end)();
+        check(VirtualQuery(mem + 4096, &info, sizeof info) && info.Protect == prot, "dò không làm mất guard");
+    }
+    HANDLE h = go(flip_neighbor, mem + 4096);
+    int ok = h != NULL;
+    for (int i = 0; ok && i < 256; i++) {
+        unsigned char *q = mem + 4090;
+        q[0] = 0xb8; q[1] = (unsigned char)i; q[2] = q[3] = q[4] = 0; q[5] = 0xc3;
+        run = (int (*)(void))(ULONG_PTR)q;
+        ok = FlushInstructionCache(GetCurrentProcess(), q, 6) && run() == i;
+    }
+    InterlockedExchange(&flip_stop, 1);
+    if (h) { WaitForSingleObject(h, INFINITE); GetExitCodeThread(h, &exit_code); CloseHandle(h); }
+    check(ok && !exit_code, "dịch sát trang đổi quyền đồng thời");
+    VirtualFree(mem, 0, MEM_RELEASE);
+}
+#endif
+
 int main(int argc, char **argv) {
+#ifdef _WIN64
+    if (argc == 2 && !strcmp(argv[1], "jit_pages")) { puts("jit_pages"); t_jit_pages(); return (int)fails; }
+#endif
     static const struct { const char *name; void (*fn)(void); } all[] = { { "threads", t_threads }, { "objects", t_objects }, { "timers", t_timers }, { "locks", t_locks }, { "cs_order", t_cs_order }, { "misc", t_misc }, { "tls", t_tls }, { "order", t_order }, { "pool", t_pool }, { "fibers", t_fibers }, { "kill", t_kill }, { "pool2", t_pool2 }, { "latency", t_latency }, { "event_latency", t_event_latency } };
     for (int i = 0; i < (int)(sizeof all / sizeof *all); i++) if (argc < 2 || !strcmp(argv[1], all[i].name)) { printf("[%s]\n", all[i].name); all[i].fn(); }
     printf("%ld đúng, %ld sai\n", passed, fails);
