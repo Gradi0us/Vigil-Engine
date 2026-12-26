@@ -1,0 +1,747 @@
+[handles]
+handle.CloseHandle(NULL) = 0 | 6
+handle.CloseHandle(bad) = 0 | 6
+handle.WaitForSingleObject(bad) = 4294967295 | 6
+handle.WaitForSingleObject(NULL) = 4294967295 | 6
+handle.SetEvent(bad) = 0 | 6
+handle.ReleaseMutex(bad) = 0 | 6
+handle.ReadFile(bad) = 0 | 6
+handle.WriteFile(bad) = 0 | 6
+handle.GetFileType(bad) = 0 | 6
+handle.GetFileSize(bad) = -1 | 6
+handle.GetHandleInformation(bad) = 0 | 6
+handle.GetExitCodeThread(bad) = 0 | 6
+handle.ReleaseMutex(event) = 0 | 6
+handle.ReleaseSemaphore(event) = 0 | 6
+handle.ReadFile(event) = 0 | 6
+handle.GetHandleInformation(event) = 0 | -
+handle.SetHandleInformation(protect) = 1 | -
+handle.CloseHandle(protected) = 0 | 6
+handle.DuplicateHandle(synchronize) = 1 | -
+handle.SetEvent(no right) = 0 | 5
+handle.Wait(synchronize) = 258 | -
+handle.SetEvent(closed) = 0 | 6
+[sync]
+sync.CreateSemaphore(5,3) = 0 | 87
+sync.CreateSemaphore(0,0) = 0 | 87
+sync.CreateSemaphore(-1,3) = 0 | 87
+sync.ReleaseSemaphore(over) = 0 | 298
+sync.prev = 77
+sync.ReleaseSemaphore(0) = 0 | 87
+sync.ReleaseSemaphore(-1) = 0 | 87
+sync.ReleaseSemaphore(1) = 1 | -
+sync.prev = 1
+sync.ReleaseMutex(not owner) = 0 | 288
+sync.CreateEvent(named) = 1 | 0
+sync.CreateEvent(exists) = 1 | 183
+sync.CreateMutex(name is event) = 0 | 6
+sync.OpenEvent(missing) = 0 | 2
+sync.OpenMutex(name is event) = 0 | 6
+sync.CreateEvent(bad name) = 0 | 3
+sync.CreateEvent(case) = 1 | 0
+sync.WaitMultiple(0) = -1 | 87
+sync.WaitMultiple(65) = -1 | 87
+sync.WaitMultiple(any) = 3 | -
+sync.WaitMultiple(all) = 258 | -
+sync.WaitMultiple(all, twice the same) = -1 | 87
+sync.WaitMultiple(any, twice the same) = 258 | -
+sync.SignalObjectAndWait(event) = 0 | -
+sync.PulseEvent = 1 | -
+sync.Wait(after pulse) = 258 | -
+sync.SetWaitableTimer(apc) = 1 | 0
+sync.SleepEx(timer apc) = 192 | -
+sync.fired = 1
+sync.SetWaitableTimer(period -1) = 0 | 87
+sync.CancelWaitableTimer(idle) = 1 | -
+sync.SetWaitableTimer(high resolution, apc) = 0 | 87
+sync.SleepEx(high resolution apc) = 0 | -
+sync.fired = 0
+sync.CreateWaitableTimerEx(bad flags) = 0 | 87
+sync.WaitOnAddress(timeout) = 0 | 1460
+sync.WaitOnAddress(differs) = 1 | -
+sync.WaitOnAddress(size 3) = 0 | 87
+sync.TryAcquireSRW = 1 | -
+sync.TryAcquireSRW(again) = 0 | -
+sync.TryAcquireSRWShared(owned) = 0 | -
+sync.SleepConditionVariableSRW = 0 | 1460
+sync.SRW owned : 01 00 00 00 00 00 00 00
+sync.SRW two shared : 21 00 00 00 00 00 00 00
+sync.InitOnceBeginInitialize = 1 | -
+sync.pending = 1
+sync.InitOnceComplete = 1 | -
+sync.InitOnceBegin(again) = 1 | -
+sync.pending = 0, ctx = 16
+sync.InitOnceComplete(again) = 0 | 31
+sync.InitOnceBegin(check only) = 0 | 31
+[threads]
+thread.GetExitCodeThread(alive) = 259 | -
+thread.SuspendThread = 1 | -
+thread.ResumeThread = 2 | -
+thread.ResumeThread = 1 | -
+thread.ResumeThread(ended) = 0 | -
+thread.GetExitCodeThread(ended) = 7 | -
+thread.SuspendThread(ended) = -1 | 5
+thread.TerminateThread(ended) = 1 | -
+thread.QueueUserAPC(ended) = 0 | 31
+thread.GetThreadPriority(ended) = 0 | -
+thread.SetThreadPriority(-15) = 1 | -
+thread.priority = -15
+thread.SetThreadPriority(-3) = 0 | 87
+thread.priority = -15
+thread.SetThreadPriority(-2) = 1 | -
+thread.priority = -2
+thread.SetThreadPriority(-1) = 1 | -
+thread.priority = -1
+thread.SetThreadPriority(0) = 1 | -
+thread.priority = 0
+thread.SetThreadPriority(1) = 1 | -
+thread.priority = 1
+thread.SetThreadPriority(2) = 1 | -
+thread.priority = 2
+thread.SetThreadPriority(3) = 0 | 87
+thread.priority = 2
+thread.SetThreadPriority(15) = 1 | -
+thread.priority = 15
+thread.SetThreadPriority(16) = 1 | -
+thread.priority = 15
+thread.SetThreadPriority(100) = 0 | 87
+thread.priority = 15
+thread.SetThreadAffinityMask(0) = 0 | 87
+thread.TlsGetValue(ok) = 0 | 0
+thread.TlsGetValue(5000) = 0 | 87
+thread.TlsSetValue(5000) = 0 | 87
+thread.TlsFree(5000) = 0 | 87
+thread.FlsFree(5000) = 0 | 87
+thread.FlsGetValue(0) = 0 | 87
+thread.SetThreadDescription = 268435456 | -
+thread.GetThreadDescription = 268435456 | -
+thread.description : 0076 0069 0067 0069 006c
+thread.OpenThread(0) = 0 | 87
+thread.OpenProcess(0) = 0 | 87
+thread.OpenProcess(3) = 0 | 87
+thread.GetPriorityClass = 32 | -
+thread.SleepEx(0) = 0 | -
+thread.GetProcessVersion = 1 | -
+[memory]
+mem.page 4096, granularity 65536, min 10000, max 7ffffffeffff, arch 9
+mem.reserve = 1 | -
+mem.aligned = 1
+mem.VirtualAlloc(0) = 0 | 87
+mem.VirtualAlloc(protect 0) = 0 | 87
+mem.VirtualAlloc(type 0) = 0 | 87
+mem.VirtualAlloc(writecopy) = 0 | 87
+mem.VirtualAlloc(too large) = 0 | 87
+mem.commit(middle) = 1 | -
+mem.reserve(again) = 0 | 487
+mem.commit(past end) = 0 | 487
+mem.VirtualQuery(+0) = 48: base +0, alloc +0, protect 4/0, size 1000, state 2000, type 20000
+mem.VirtualQuery(+1000) = 48: base +1000, alloc +0, protect 4/2, size 2000, state 1000, type 20000
+mem.VirtualQuery(+2fff) = 48: base +2000, alloc +0, protect 4/2, size 1000, state 1000, type 20000
+mem.VirtualQuery(+3000) = 48: base +3000, alloc +0, protect 4/0, size 2d000, state 2000, type 20000
+mem.VirtualProtect(reserved) = 0 | 487
+mem.VirtualProtect(across) = 0 | 487
+mem.VirtualProtect(ok) = 1 | -
+mem.old = 2
+mem.VirtualProtect(bad) = 0 | 87
+mem.VirtualProtect(no old) = 0 | 998
+mem.VirtualFree(decommit 0) = 0 | 487
+mem.VirtualFree(release sized) = 0 | 87
+mem.VirtualFree(release middle) = 0 | 487
+mem.VirtualFree(both) = 0 | 87
+mem.VirtualFree(release) = 1 | -
+mem.VirtualFree(twice) = 0 | 487
+mem.VirtualFree(NULL) = 0 | 487
+mem.VirtualLock(NULL) = 0 | 998
+mem.VirtualQuery(kernel) = 0 | 87
+mem.VirtualQuery(short) = 0 | 24
+mem.ReadProcessMemory(NULL) = 0 | 299
+mem.IsBadReadPtr(NULL) = 1 | -
+mem.IsBadReadPtr(NULL,0) = 0 | -
+mem.CreateFileMapping = 1 | -
+mem.CreateFileMapping(0) = 0 | 87
+mem.CreateFileMapping(protect 0) = 0 | 87
+mem.MapViewOfFile(offset 4096) = 0 | 1132
+mem.MapViewOfFile(too large) = 0 | 5
+mem.MapViewOfFile(past end) = 0 | 5
+mem.view: protect 4, size 5000, state 1000, type 40000
+mem.VirtualFree(view) = 0 | 87
+mem.UnmapViewOfFile(+10) = 1 | -
+mem.UnmapViewOfFile(again) = 0 | 487
+heap.HeapSize = 100 | -
+heap.HeapSize(0) = 0 | -
+heap.HeapValidate = 1 | -
+heap.HeapReAlloc(in place, large) = 0 | 8
+heap.HeapReAlloc(NULL) = 0 | 0
+heap.HeapAlloc(too large) = 0 | 8
+heap.HeapFree(NULL) = 1 | -
+heap.HeapDestroy = 1 | -
+heap.HeapDestroy(process) = 0 | 6
+heap.GlobalSize = 20 | -
+heap.GlobalFlags = 0 | -
+heap.GlobalLock = 1 | -
+heap.GlobalFlags(locked) = 1 | -
+heap.GlobalUnlock = 0 | 0
+heap.GlobalUnlock(again) = 0 | 158
+heap.GlobalFree = 0 | -
+heap.GlobalSize(NULL) = 0 | 6
+heap.LocalSize(NULL) = 0 | 6
+[files]
+file.CreateFile() = 0 | 3
+file.GetFileAttributes() = -1 | 3
+file.FindFirstFile() = 0 | 3
+file.CreateFile( ) = 0 | 3
+file.GetFileAttributes( ) = -1 | 3
+file.FindFirstFile( ) = 0 | 3
+file.CreateFile(khong-co) = 0 | 2
+file.GetFileAttributes(khong-co) = -1 | 2
+file.FindFirstFile(khong-co) = 0 | 2
+file.CreateFile(khong-co\tep) = 0 | 3
+file.GetFileAttributes(khong-co\tep) = -1 | 3
+file.FindFirstFile(khong-co\tep) = 0 | 3
+file.CreateFile(C:\) = 0 | 3
+file.GetFileAttributes(C:\) = 16 | -1
+file.FindFirstFile(C:\) = 0 | 2
+file.CreateFile(C:\Windows) = 0 | 5
+file.GetFileAttributes(C:\Windows) = 16 | -1
+file.FindFirstFile(C:\Windows) = 1 | -1
+file.CreateFile(C:\Windows\) = 0 | 3
+file.GetFileAttributes(C:\Windows\) = 16 | -1
+file.FindFirstFile(C:\Windows\) = 0 | 2
+file.CreateFile(C:\khong\co\tep) = 0 | 3
+file.GetFileAttributes(C:\khong\co\tep) = -1 | 3
+file.FindFirstFile(C:\khong\co\tep) = 0 | 3
+file.CreateFile(Z:\khong) = 0 | 3
+file.GetFileAttributes(Z:\khong) = -1 | 3
+file.FindFirstFile(Z:\khong) = 0 | 3
+file.CreateFile(a|b) = 0 | 123
+file.GetFileAttributes(a|b) = -1 | 123
+file.FindFirstFile(a|b) = 0 | 123
+file.CreateFile(a*b) = 0 | 123
+file.GetFileAttributes(a*b) = -1 | 123
+file.FindFirstFile(a*b) = 0 | 2
+file.CreateFile(a?b) = 0 | 123
+file.GetFileAttributes(a?b) = -1 | 123
+file.FindFirstFile(a?b) = 0 | 2
+file.CreateFile(con) = 1 | 0
+file.GetFileAttributes(con) = 0 | -1
+file.FindFirstFile(con) = 1 | -1
+file.CreateFile(nul) = 1 | 0
+file.GetFileAttributes(nul) = 0 | -1
+file.FindFirstFile(nul) = 1 | -1
+file.CreateFile(NUL.txt) = 0 | 2
+file.GetFileAttributes(NUL.txt) = -1 | 2
+file.FindFirstFile(NUL.txt) = 0 | 2
+file.CreateFile(C:\Windows\win.ini ) = 1 | 0
+file.GetFileAttributes(C:\Windows\win.ini ) = 0 | -1
+file.FindFirstFile(C:\Windows\win.ini ) = 1 | -1
+file.CreateFile(C:\Windows\win.ini.) = 1 | 0
+file.GetFileAttributes(C:\Windows\win.ini.) = 0 | -1
+file.FindFirstFile(C:\Windows\win.ini.) = 1 | -1
+file.CreateFile(C:\Windows\win.ini\) = 0 | 123
+file.GetFileAttributes(C:\Windows\win.ini\) = -1 | 123
+file.FindFirstFile(C:\Windows\win.ini\) = 0 | 267
+file.CreateFile(C:\Windows\win.ini\x) = 0 | 3
+file.GetFileAttributes(C:\Windows\win.ini\x) = -1 | 3
+file.FindFirstFile(C:\Windows\win.ini\x) = 0 | 267
+file.CreateFile(\\.\khongco) = 0 | 2
+file.GetFileAttributes(\\.\khongco) = -1 | 2
+file.FindFirstFile(\\.\khongco) = 0 | 123
+file.CreateFile(\\?\C:\Windows\khongco) = 0 | 2
+file.GetFileAttributes(\\?\C:\Windows\khongco) = -1 | 2
+file.FindFirstFile(\\?\C:\Windows\khongco) = 0 | 2
+path.GetFullPathName(C:\a\..\b) = 4 [C:\b] [b]
+path.GetFullPathName(C:\..\..\b) = 4 [C:\b] [b]
+path.GetFullPathName(C:/a//b/./c) = 8 [C:\a\b\c] [c]
+path.GetFullPathName(C:\a\b. ) = 6 [C:\a\b] [b]
+path.GetFullPathName(C:\a \b) = 7 [C:\a \b] [b]
+path.GetFullPathName(\\srv\share\..\x) = 13 [\\srv\share\x] [x]
+path.GetFullPathName(\\?\C:\a\..\b) = 8 [\\?\C:\b] [b]
+path.GetFullPathName(\\.\C:\a\..\b) = 8 [\\.\C:\b] [b]
+path.GetFullPathName(C:\a\nul) = 7 [\\.\nul] [NULL]
+path.GetFullPathName(nul) = 7 [\\.\nul] [NULL]
+path.GetFullPathName(C:\nul.txt) = 10 [C:\nul.txt] [nul.txt]
+path.GetFullPathName(C:\a...\b) = 9 [C:\a...\b] [b]
+path.GetFullPathName(C:\a\.) = 4 [C:\a] [a]
+path.GetFullPathName(C:\com1:) = 8 [C:\com1:] [com1:]
+path.GetFullPathName(empty) = 0 | 123
+path.GetFullPathName(short) = 7 | -
+path.GetDriveType(NULL) = 1 | -
+path.GetDriveType(C:) = 3 | -
+path.GetDriveType(bad) = 1 | -
+path.GetDriveType(Q) = 1 | -
+path.GetWindowsDirectory = 10 | -
+path.GetSystemDirectory(short) = 20 | -
+path.GetSystemDirectory = 19 | -
+path.GetLongPathName(missing) = 0 | 2
+path.GetShortPathName(missing) = 0 | 2
+path.SearchPath(missing) = 0 | 2
+file.DeleteFile(missing) = 0 | 2
+file.RemoveDirectory(missing) = 0 | 2
+file.CreateDirectory(C:\) = 0 | 5
+file.CreateDirectory(exists) = 0 | 183
+file.CreateDirectory(deep) = 0 | 3
+file.MoveFile(missing) = 0 | 2
+file.CopyFile(missing) = 0 | 2
+file.SetCurrentDirectory(missing) = 0 | 2
+file.WriteFile(read only) = 0 | 5
+file.SetFilePointer(-1) = -1 | 131
+file.SetFilePointer(100) = 100 | -
+file.SetFilePointer(method 9) = -1 | 87
+file.SetFilePointerEx(1T) = 1 | -
+file.ReadFile(past end) = 1 | -
+file.read = 0
+file.LockFile = 1 | -
+file.LockFile(again) = 0 | 33
+file.UnlockFile = 1 | -
+file.UnlockFile(again) = 0 | 158
+file.SetEndOfFile(read only) = 0 | 5
+file.FlushFileBuffers(read only) = 0 | 5
+file.ReadFile(overlapped, past end) = 0 | 38
+file.GetFileType(disk) = 1 | -
+file.GetFileInformationByHandle = 1 | -
+pipe.CreatePipe = 1 | -
+pipe.GetFileType = 3 | -
+pipe.WriteFile(0) = 1 | -
+pipe.PeekNamedPipe = 1 | -
+pipe.available = 3
+pipe.SetFilePointer = 0 | -
+pipe.ReadFile(data left) = 1 | -
+pipe.read = 3
+pipe.ReadFile(broken) = 0 | 109
+pipe.read = 0
+pipe.PeekNamedPipe(broken) = 0 | 109
+pipe.CreateFile(missing pipe) = 0 | 2
+pipe.WaitNamedPipe(missing) = 0 | 2
+env.GetEnvironmentVariable(missing) = 0 | 203
+env.SetEnvironmentVariable(a=b) = 0 | 87
+env.SetEnvironmentVariable(empty) = 0 | 87
+env.SetEnvironmentVariable(remove missing) = 1 | -
+env.GetEnvironmentVariable(empty value) = 0 | -
+env.Expand = 17 | -
+env.expanded [[12345%khongco%]]
+env.Expand(short) = 7 | -
+env.ExpandW(short) = 6 | -
+[modules]
+mod.GetModuleHandle(kernel32) = 1 | -
+mod.GetModuleHandle(KERNEL32.DLL) = 1 | -
+mod.GetModuleHandle(missing) = 0 | 126
+mod.GetModuleHandle(kernel32.) = 0 | 126
+mod.LoadLibrary(missing) = 0 | 126
+mod.LoadLibrary(empty) = 0 | 87
+mod.LoadLibrary(NULL) = 0 | 87
+mod.LoadLibrary(not a dll) = 0 | 193
+mod.LoadLibraryEx(bad flags) = 0 | 87
+mod.LoadLibraryEx(relative search) = 0 | 126
+mod.GetProcAddress(missing) = 0 | 127
+mod.GetProcAddress(ordinal 60000) = 0 | 182
+mod.GetProcAddress(case) = 0 | 127
+mod.FreeLibrary(NULL) = 0 | 126
+mod.GetModuleFileName(short) = 5 | 122
+mod.name [C:\W] 0
+mod.FindResource(missing) = 0 | 1812
+mod.FindResource(type missing) = 0 | 1813
+dll.advapi32 = 1 | 0
+dll.user32 = 1 | 0
+dll.gdi32 = 1 | 0
+dll.ole32 = 1 | 0
+dll.oleaut32 = 1 | 0
+dll.shell32 = 1 | 0
+dll.shlwapi = 1 | 0
+dll.ws2_32 = 1 | 0
+dll.winmm = 1 | 0
+dll.dinput8 = 1 | 0
+dll.xinput1_4 = 1 | 0
+dll.xinput1_3 = 1 | 0
+dll.xinput9_1_0 = 1 | 0
+dll.d3d9 = 1 | 0
+dll.d3d11 = 1 | 0
+dll.d3d12 = 1 | 0
+dll.dxgi = 1 | 0
+dll.d3dcompiler_47 = 1 | 0
+dll.d2d1 = 1 | 0
+dll.dwrite = 1 | 0
+dll.windowscodecs = 1 | 0
+dll.mfplat = 1 | 0
+dll.mf = 1 | 0
+dll.mfreadwrite = 1 | 0
+dll.xaudio2_9 = 1 | 0
+dll.bcrypt = 1 | 0
+dll.crypt32 = 1 | 0
+dll.wintrust = 1 | 0
+dll.winhttp = 1 | 0
+dll.wininet = 1 | 0
+dll.iphlpapi = 1 | 0
+dll.setupapi = 1 | 0
+dll.hid = 1 | 0
+dll.cfgmgr32 = 1 | 0
+dll.dbghelp = 1 | 0
+dll.psapi = 1 | 0
+dll.version = 1 | 0
+dll.imm32 = 1 | 0
+dll.uxtheme = 1 | 0
+dll.dwmapi = 1 | 0
+dll.propsys = 1 | 0
+dll.powrprof = 1 | 0
+dll.userenv = 1 | 0
+dll.wtsapi32 = 1 | 0
+dll.netapi32 = 1 | 0
+dll.secur32 = 1 | 0
+dll.msi = 1 | 0
+dll.opengl32 = 1 | 0
+dll.glu32 = 1 | 0
+dll.vulkan-1 = 1 | 0
+dll.avrt = 1 | 0
+dll.dsound = 1 | 0
+dll.ddraw = 1 | 0
+dll.comctl32 = 1 | 0
+dll.comdlg32 = 1 | 0
+dll.msacm32 = 1 | 0
+dll.msvfw32 = 1 | 0
+dll.avifil32 = 1 | 0
+dll.winspool.drv = 1 | 0
+dll.gdiplus = 1 | 0
+dll.msimg32 = 1 | 0
+dll.usp10 = 1 | 0
+dll.rpcrt4 = 1 | 0
+dll.ntdll = 1 | 0
+dll.kernelbase = 1 | 0
+dll.ucrtbase = 1 | 0
+dll.msvcrt = 1 | 0
+dll.combase = 1 | 0
+dll.shcore = 1 | 0
+dll.wevtapi = 1 | 0
+dll.pdh = 1 | 0
+dll.wer = 1 | 0
+dll.xmllite = 1 | 0
+dll.dcomp = 1 | 0
+dll.mmdevapi = 1 | 0
+dll.audioses = 1 | 0
+dll.dxva2 = 1 | 0
+dll.evr = 1 | 0
+dll.quartz = 1 | 0
+dll.normaliz = 1 | 0
+dll.webio = 1 | 0
+dll.ncrypt = 1 | 0
+dll.dnsapi = 1 | 0
+dll.mswsock = 1 | 0
+dll.fwpuclnt = 1 | 0
+dll.tdh = 1 | 0
+dll.wlanapi = 1 | 0
+dll.bluetoothapis = 1 | 0
+dll.gameinput = 1 | 0
+dll.directml = 1 | 0
+dll.mscoree = 1 | 0
+dll.wbemcli = 0 | 126
+[registry]
+reg.OpenKey(missing) = 2 | -
+reg.OpenKey(bad root) = 6 | -
+reg.OpenKey(leading slash) = 161 | -
+reg.OpenKey(trailing slash) = 0 | -
+reg.OpenKey(empty) = 0 | -
+reg.CloseKey(NULL) = 6 | -
+reg.CloseKey(root) = 0 | -
+reg.Query(missing) = 2 | -
+reg.Query(short) = 234 | -
+reg.need = 11, type 1
+reg.Query(no size) = 87 | -
+reg.GetValue(type) = 1630 | -
+reg.GetValue = 0 | -
+reg.size = 11, type 1
+reg.SetValue(read only key) = 5 | -
+reg.DeleteValue(read only key) = 5 | -
+reg.EnumKey(short) = 234 | -
+reg.EnumKey(past end) = 259 | -
+[text]
+text.MultiByteToWideChar(bad utf8) = 0 | 1113
+text.utf8 replaced : 0061 fffd 007a fffd 0000
+text.MultiByteToWideChar(short) = 0 | 122
+text.MultiByteToWideChar(len 0) = 0 | 87
+text.MultiByteToWideChar(cp 12345) = 0 | 87
+text.MultiByteToWideChar(flags) = 5 | -
+text.lone surrogate : 61 ef bf bd 7a 00
+text.WideCharToMultiByte(lone, strict) = 0 | 1113
+text.cp1252 : 80 64 3f e9 00
+text.used default = 1
+text.cp1252 strict : 2a 2a 00
+text.WideCharToMultiByte(utf8, default) = 2 | -
+text.CompareStringEx(en-US, 0): 1 1 1 1 1 1 1 ordinal 3 1
+text.CompareStringEx(en-US, 1): 1 2 1 1 1 2 1 ordinal 3 2
+text.CompareStringEx(en-US, 2): 3 3 1 3 3 3 3 ordinal 1 1
+text.CompareStringEx(en-US, 3): 1 1 1 1 1 1 3 ordinal 1 1
+text.CompareStringEx(en-US, 4): 3 3 3 2 3 3 3 ordinal 3 3
+text.CompareStringEx(en-US, 5): 3 3 3 3 2 2 3 ordinal 3 3
+text.CompareStringEx(en-US, 6): 1 1 1 1 1 1 1 ordinal 1 1
+text.CompareStringEx(en-US, 7): 1 1 1 1 1 1 1 ordinal 1 1
+text.CompareStringEx(en-US, 8): 3 3 3 2 3 3 3 ordinal 3 3
+text.CompareStringEx(en-US, 9): 1 1 1 1 1 1 1 ordinal 1 3
+text.CompareStringOrdinal(NULL) = 0 | 87
+text.LCMapStringEx(bad) = 1 | -
+text.upper : 00df 0131 0049 1ea0 03a3 01c4 0000
+text.upper tr : 0130 0049 0000
+text.fullwidth : ff21 ff11 3000 0000
+text.date 0 = 8 [29/2/24]
+text.date 1 = 27 [Thursday, 29 February 2024]
+text.date 2 = 16 [Thu Feb 24 A.D.]
+text.date 3 = 5 [d292]
+text.time = 16 [3:04:05 PM 15 P]
+text.time default [3:04:05 PM]
+text.GetDateFormat(31 Feb) = 0 | 87
+time.SystemTimeToFileTime(31 Feb) = 0 | 87
+time.filetime : e0 0a 74 89 20 6b da 01
+time.FileTimeToDosDateTime = 1 | -
+time.dos 585d 7883
+time.FileTimeToSystemTime(negative) = 0 | 87
+text.number 0 = 13 [1,234,567.89] | 0
+text.currency 0 = 14 [$1,234,567.89]
+text.number 1 = 6 [-0.50] | 0
+text.currency 1 = 8 [($0.50)]
+text.number 2 = 0 [] | 87
+text.currency 2 = 0 []
+text.number 3 = 6 [12.00] | 0
+text.currency 3 = 7 [$12.00]
+text.LocaleNameToLCID(vi-VN) = 1066 | -
+text.LocaleNameToLCID(xx) = 0 | 87
+text.IsValidLocaleName(zh-Hans-CN) = 1 | -
+text.FormatMessage(0) = [The operation completed successfully.] | 0
+text.FormatMessage(2) = [The system cannot find the file specified.] | 0
+text.FormatMessage(5) = [Access is denied.] | 0
+text.FormatMessage(57) = [The parameter is incorrect.] | 0
+text.FormatMessage(7a) = [The data area passed to a system call is too small.] | 0
+text.FormatMessage(7e) = [The specified module could not be found.] | 0
+text.FormatMessage(b7) = [Cannot create a file when that file already exists.] | 0
+text.FormatMessage(3e5) = [Overlapped I/O operation is in progress.] | 0
+text.FormatMessage(578) = [Invalid window handle.] | 0
+text.FormatMessage(80004005) = [Unspecified error] | 0
+text.FormatMessage(80070002) = [The system cannot find the file specified.] | 0
+text.FormatMessage(1869f) = [] | 317
+text.FormatMessage(insert) : 6d 6f 74 20 20 20 7c 30 30 30 34 32 25 20 0d 0a
+text.wsprintf 40 [-0042|ab   |ff|0XFF|z|   ab|4000000000|7]
+text.lstrcmpi = -1 | -
+text.lstrlen(NULL) = 0 | -
+text.MulDiv(1,1,0) = -1 | -
+text.MulDiv(7,3,2) = 11 | -
+text.MulDiv(-7,3,2) = -11 | -
+[window]
+win.CreateWindow(no class) = 0 | 1407
+win.RegisterClass = 1 | -
+win.RegisterClass(again) = 0 | 1410
+win.UnregisterClass(missing) = 0 | 1411
+win.DestroyWindow(NULL) = 0 | 1400
+win.IsWindow(NULL) = 0 | -
+win.GetWindowRect(bad) = 0 | 1400
+win.PostMessage(bad) = 0 | 1400
+win.SendMessage(bad) = 0 | 1400
+win.GetWindowLong(NULL) = 0 | 1400
+win.SetWindowPos(bad) = 0 | 1400
+win.messages of create:
+  msg 0024
+  msg 0081
+  msg 0083
+  msg 0001
+win.CreateWindow = 1 | -
+win.rect 10 20 410 320
+win.style = 80674816 | -
+win.exstyle = 256 | -
+win.GetWindowLong(bad index) = 0 | 1413
+win.SetWindowLong(bad index) = 0 | 1413
+win.IsWindowVisible = 0 | -
+win.GetParent = 0 | -
+  msg 000d
+win.GetWindowText(short) = 2 | -
+  msg 000e
+win.GetWindowTextLength = 3 | -
+win.messages of move:
+  msg 0046
+  msg 0083
+  msg 0047
+win.SetWindowPos = 1 | 0
+win.messages of style:
+  msg 007c
+  msg 007d
+win.messages of text:
+  msg 000c
+win.SetWindowText = 1 | -
+win.PeekMessage(posted before quit) = 799 | -
+win.quit = 1, code 7
+win.PeekMessage(empty) = 0 | -
+win.PostThreadMessage(bad) = 0 | 1444
+win.AdjustWindowRectEx = 1 | -
+win.adjusted -8 -31 648 488
+win.adjusted -5 -48 645 485
+win.messages of destroy:
+  msg 0090
+  msg 0002
+  msg 0082
+win.DestroyWindow = 1 | 0
+win.DestroyWindow(again) = 0 | 1400
+win.UnregisterClass = 1 | -
+rect.IntersectRect(touch) = 0 | -
+rect 0 0 0 0
+rect.UnionRect = 1 | -
+rect 0 0 20 10
+rect.PtInRect(edge) = 0 | -
+win.GetSystemMetrics(5) = 1
+win.GetSystemMetrics(4) = 23
+win.GetSystemMetrics(32) = 8
+win.GetSystemMetrics(92) = 0
+win.GetSystemMetrics(15) = 20
+win.GetSystemMetrics(2) = 17
+win.GetSystemMetrics(11) = 32
+win.GetSystemMetrics(49) = 16
+win.GetSystemMetrics(13) = 32
+win.GetSystemMetrics(34) = 136
+win.GetSystemMetrics(35) = 39
+win.GetSystemMetrics(36) = 4
+win.GetSystemMetrics(68) = 4
+win.GetSystemMetrics(45) = 2
+win.GetSystemMetrics(43) = 5
+win.GetSystemMetrics(73) = 0
+win.GetSystemMetrics(67) = 0
+win.GetSystemMetrics(9999) = 0
+key.41: scan 1e, ex 1e, char 41, name [A]
+key.0d: scan 1c, ex 1c, char d, name [Enter]
+key.20: scan 39, ex 39, char 20, name [Space]
+key.25: scan 4b, ex 4b, char 0, name [Num 4]
+key.74: scan 3f, ex 3f, char 0, name [F5]
+key.a0: scan 2a, ex 2a, char 0, name [Shift]
+key.a3: scan 1d, ex e01d, char 0, name [Ctrl]
+key.ba: scan 27, ex 27, char 3b, name [;]
+key.60: scan 52, ex 52, char 30, name [Num 0]
+key.5b: scan 5b, ex e05b, char 0, name []
+[gdi]
+gdi.DeleteObject(selected) = 1 | -
+gdi.DeleteObject(NULL) = 0 | -
+gdi.SelectObject(NULL) = 0 | -
+gdi.GetDeviceCaps(BITSPIXEL) = 32 | -
+gdi.SetPixel = 1122867 | -
+gdi.SetPixel(outside) = -1 | -
+gdi.GetPixel(outside) = -1 | -
+gdi.SetBkMode(9) = 2 | -
+gdi.SetTextColor = 0 | -
+gdi.GetStockObject(99) = 0 | -
+gdi.DeleteObject(stock) = 1 | -
+gdi.row  0: ffffffff ffffffff 000000 000000 000000 000000 000000 000000 000000 000000 000000 000000 000000 000000 000000 000000
+gdi.row  1: ffffffff ffffffff 000000 000000 000000 000000 000000 000000 000000 000000 ffffff ffffff ffffff ffffff ffffff 000000
+gdi.row  2: 000000 000000 ff0000 ff0000 ff0000 ff0000 ff0000 ff0000 ff0000 000000 ffffff 000000 000000 000000 ffffff 000000
+gdi.row  3: 000000 000000 ff0000 ff0000 ff0000 ff0000 ff0000 ff0000 ff0000 000000 ffffff 000000 000000 000000 ffffff 000000
+gdi.row  4: 000000 000000 ff0000 ff0000 ff0000 ff0000 ff0000 ff0000 ff0000 000000 ffffff 000000 000000 000000 ffffff 000000
+gdi.row  5: 000000 000000 ff0000 ff0000 ff0000 ff0000 ff0000 ff0000 ff0000 000000 ffffff ffffff ffffff ffffff ffffff 000000
+gdi.row  6: 000000 000000 ff0000 ff0000 ff0000 ff0000 ff0000 ff0000 ff0000 000000 000000 000000 000000 000000 000000 000000
+gdi.row  7: 000000 000000 000000 000000 000000 000000 000000 000000 000000 000000 000000 000000 000000 000000 000000 000000
+gdi.row  8: 000000 000000 000000 000000 000000 000000 000000 000000 000000 000000 000000 ffffff ffffff 000000 000000 000000
+gdi.row  9: 000000 000000 000000 000000 000000 000000 000000 000000 000000 ffffff ffffff 000000 000000 ffffff ffffff 000000
+gdi.row 10: 000000 000000 000000 000000 000000 000000 000000 000000 000000 ffffff 000000 000000 000000 000000 ffffff 000000
+gdi.row 11: 000000 000000 000000 000000 000000 000000 000000 ffffff ffffff 000000 000000 000000 000000 000000 000000 ffffff
+gdi.row 12: 000000 000000 000000 000000 000000 ffffff ffffff 000000 ffffff 000000 000000 000000 000000 000000 000000 ffffff
+gdi.row 13: 000000 000000 000000 ffffff ffffff 000000 000000 000000 000000 ffffff 000000 000000 000000 000000 ffffff 000000
+gdi.row 14: 000000 ffffff ffffff 000000 000000 000000 000000 000000 000000 ffffff ffffff 000000 000000 ffffff ffffff 000000
+gdi.row 15: ffffff 000000 000000 000000 000000 000000 000000 000000 000000 000000 000000 ffffff ffffff 000000 000000 000000
+gdi.CombineRgn(OR) = 3 | -
+gdi.CombineRgn(XOR self) = 1 | -
+gdi.GetRegionData(size) = 80 | -
+gdi.box 0 0 20 20
+gdi.DeleteDC = 1 | -
+gdi.DeleteDC(again) = 0 | -
+gdi.CreateDIBSection(24 bit) = 1 | -
+gdi.CreateDIBSection(13 bit) = 0 | -
+[net]
+net.socket(before startup) = -1 | 10093
+net.WSAStartup(9.9) = 0 | 0
+net.version 202 high 202
+net.closesocket(bad) = -1 | 10038
+net.socket(bad family) = -1 | 10047
+net.socket(bad type) = -1 | 10044
+net.recv(not connected) = -1 | 10057
+net.send(not connected) = -1 | 10057
+net.getsockname(unbound) = -1 | 10022
+net.getpeername = -1 | 10057
+net.listen(unbound) = -1 | 10022
+net.accept(not listening) = -1 | 10022
+net.getsockopt(SO_TYPE) = 0 | 0
+net.type 1 len 4
+net.getsockopt(short) = -1 | 10014
+net.setsockopt(bad) = -1 | 10042
+net.ioctlsocket(bad) = -1 | 10045
+net.select(empty) = -1 | 10022
+net.recv(closed) = -1 | 10038
+net.inet_addr(1.2) = 33554433 | -
+net.inet_addr(bad) = 4294967295 | -
+net.inet_pton(1.2) = 0 | -
+net.getaddrinfo(numeric only) = 11001 | 11001
+net.WSACleanup = 0 | 0
+net.WSACleanup(again) = -1 | 10093
+[native]
+nt.status 00000000 = 0
+nt.status 00000103 = 997
+nt.status 00000102 = 1460
+nt.status 80000005 = 234
+nt.status c0000001 = 31
+nt.status c0000005 = 998
+nt.status c0000008 = 6
+nt.status c000000d = 87
+nt.status c0000017 = 8
+nt.status c0000022 = 5
+nt.status c0000023 = 122
+nt.status c0000034 = 2
+nt.status c0000035 = 183
+nt.status c000003a = 3
+nt.status c0000043 = 32
+nt.status c00000ba = 5
+nt.status c00000bb = 50
+nt.status c0000103 = 267
+nt.status c0000120 = 995
+nt.status c0000135 = 126
+nt.status c0000139 = 127
+nt.status c0000225 = 1168
+nt.status c0000409 = 1282
+nt.status c0000719 = 1359
+nt.status deadbeef = 317
+nt.QuerySystemInformation(0, 4) = c0000004, asks more
+nt.QuerySystemInformation(1, 4) = c0000004, asks more
+nt.QuerySystemInformation(3, 4) = 00000000
+nt.QuerySystemInformation(5, 4) = c0000004, asks more
+nt.QuerySystemInformation(8, 4) = c0000004, asks more
+nt.QuerySystemInformation(11, 4) = c0000004, asks more
+nt.QuerySystemInformation(16, 4) = c0000004, asks more
+nt.QuerySystemInformation(35, 4) = 00000000
+nt.QuerySystemInformation(103, 4) = c0000004, asks more
+nt.QuerySystemInformation(9999, 4) = c0000003
+nt.QueryInformationProcess(0, 3) = c0000004
+nt.QueryInformationProcess(0, 8) = c0000004
+nt.QueryInformationProcess(7, 3) = c0000004
+nt.QueryInformationProcess(7, 8) = 00000000
+nt.QueryInformationProcess(12, 3) = c0000004
+nt.QueryInformationProcess(12, 8) = c0000004
+nt.QueryInformationProcess(20, 3) = c0000004
+nt.QueryInformationProcess(20, 8) = 00000000
+nt.QueryInformationProcess(24, 3) = c0000004
+nt.QueryInformationProcess(24, 8) = c0000004
+nt.QueryInformationProcess(26, 3) = c0000004
+nt.QueryInformationProcess(26, 8) = 00000000
+nt.QueryInformationProcess(27, 3) = c0000004
+nt.QueryInformationProcess(27, 8) = c0000004
+nt.QueryInformationProcess(29, 3) = c0000004
+nt.QueryInformationProcess(29, 8) = c0000004
+nt.QueryInformationProcess(30, 3) = c0000004
+nt.QueryInformationProcess(30, 8) = c0000353
+nt.QueryInformationProcess(31, 3) = c0000004
+nt.QueryInformationProcess(31, 8) = c0000004
+nt.QueryInformationProcess(36, 3) = c0000004
+nt.QueryInformationProcess(36, 8) = c0000004
+nt.QueryInformationProcess(9999, 3) = c0000003
+nt.QueryInformationProcess(9999, 8) = c0000003
+nt.NtClose(bad) = c0000008, NtClose(NULL) = c0000008
+nt.NtQueryObject(type) = 00000000 [Event]
+nt.NtDelayExecution(0) ok
+sys.IsProcessorFeaturePresent(10) = 1 | -
+sys.IsProcessorFeaturePresent(999) = 0 | -
+sys.GetErrorMode = 3 | -
+sys.SetErrorMode(1) = 3 | -
+sys.SetErrorMode(0) = 1 | -
+sys.GetACP is valid = 1 | -
+sys.IsDebuggerPresent = 0 | -
+sys.IsWow64Process = 1 | -
+sys.wow64 = 0
+sys.GetLogicalProcessorInformation(0) = 0 | 122
+sys.GlobalMemoryStatusEx(bad size) = 0 | 87
+sys.Beep-free QueryPerformanceFrequency = 1 | -

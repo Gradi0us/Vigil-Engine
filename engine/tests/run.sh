@@ -96,6 +96,14 @@ for k in x64 arm64; do # thư mục đi qua được mà không liệt kê đư�
     P=; [ "$(id -u)" = 0 ] && P="setpriv --reuid 65534 --regid 65534 --clear-groups"
     HOME="$K/r" VIGIL_ROOT="$K/r" $P $R "$K/FE4E-B880/Thu Muc/Kin.exe" > "$T/kin.$k.txt" 2>&1 && ok "kin $k: chữ thường dưới thư mục không liệt kê được" || no "kin $k"; rm -rf "$K"
 done
+if command -v python3 > /dev/null; then # so từng dòng với bản ghi trên Windows thật; TRAN chỉ được hạ, không được nâng
+    TRAN=136
+    for k in x64 arm64; do
+        [ $k = x64 ] && R=$X || R=$A
+        for p in handles sync threads memory files modules registry text window gdi net native; do timeout 120 $R "$G/that.exe" $p 2>> "$T/that.$k.err" || echo "[$p thoát với mã $?]"; done | tr -d '\r' > "$T/that.$k.txt"
+        PYTHONUTF8=1 python3 ../tools/so_that.py so tests/that/windows.txt "$T/that.$k.txt" tests/that/biet.txt $TRAN > "$T/that.$k.lech" && ok "that $k: $(tail -1 "$T/that.$k.lech")" || no "that $k: $(tail -1 "$T/that.$k.lech")"
+    done
+fi
 for n in files sys threads seh gui proc com sec dichvu msi net chu gdip ram nhan2 thietbi cuaso2 mang2 nls tls0; do self $n; done
 VIGIL_OPT="he.driver=1" self driver; VIGIL_OPT="he.driver=1" self kmdf; self driver tat # driver .sys chạy trong tiến trình riêng; tắt công tắc thì trả lỗi như trước
 (case "$A" in qemu*) A=$X ;; esac; VIGIL_OPT="ban.chung=1" self ban; exit $fail) || fail=1 # hai tiến trình đọc nhớ của nhau: qemu không làm được, bản ARM64 thử trên điện thoại (android/chay-song-song.sh)
