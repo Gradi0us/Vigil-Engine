@@ -175,6 +175,42 @@ static DWORD WINAPI wait_gate(void *p) {
     return 0;
 }
 static DWORD WINAPI wait_gate_cs(void *p) { (void)p; EnterCriticalSection(&cs); while (!gate) SleepConditionVariableCS(&gate_cv, &cs, INFINITE); through++; LeaveCriticalSection(&cs); return 0; }
+static CRITICAL_SECTION separate[2];
+static volatile LONG sent[2], seen[2], both_zero;
+static SYNCHRONIZATION_BARRIER phase;
+static DWORD WINAPI dekker_cs(void *arg) {
+    int k = (int)(INT_PTR)arg;
+    for (int i = 0; i < 5000; i++) {
+        sent[k] = 0;
+        EnterSynchronizationBarrier(&phase, 0);
+        sent[k] = 1;
+        EnterCriticalSection(&separate[k]);
+        LeaveCriticalSection(&separate[k]);
+        seen[k] = sent[1-k];
+        EnterSynchronizationBarrier(&phase, 0);
+        if (!k && !seen[0] && !seen[1]) both_zero++;
+    }
+    return 0;
+}
+static void t_cs_order(void) {
+    InitializeSynchronizationBarrier(&phase, 2, -1);
+    for (int k = 0; k < 2; k++) InitializeCriticalSection(&separate[k]);
+    HANDLE h = go(dekker_cs, (void *)1);
+    if (!h) { check(0, "tạo luồng Dekker"); return; }
+    dekker_cs(NULL); join(h);
+    check(!both_zero, "x64 Dekker qua hai critical section riêng");
+    DeleteSynchronizationBarrier(&phase);
+    for (int k = 0; k < 2; k++) {
+        DeleteCriticalSection(&separate[k]);
+        InitializeCriticalSection(&separate[k]);
+        EnterCriticalSection(&separate[k]);
+        BOOL ok = TryEnterCriticalSection(&separate[k]);
+        check(ok, "TryEnter lồng sau Delete và khởi tạo lại");
+        if (ok) LeaveCriticalSection(&separate[k]);
+        LeaveCriticalSection(&separate[k]);
+        DeleteCriticalSection(&separate[k]);
+    }
+}
 static void t_locks(void) {
     InitializeCriticalSection(&cs);
     EnterCriticalSection(&cs); EnterCriticalSection(&cs); check(run(try_cs, &cs) == 0, "critical section chặn luồng khác");
@@ -402,6 +438,42 @@ static void t_pool2(void) {
 static SRWLOCK pp_srw; static CONDITION_VARIABLE pp_cv; static volatile int pp_turn;
 static DWORD WINAPI pp_other(void *p) { (void)p; for (int i = 0; i < 5000; i++) { AcquireSRWLockExclusive(&pp_srw); while (pp_turn != 1) SleepConditionVariableSRW(&pp_cv, &pp_srw, INFINITE, 0); pp_turn = 0; ReleaseSRWLockExclusive(&pp_srw); WakeConditionVariable(&pp_cv); } return 0; }
 static int cmp_double(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return x < y ? -1 : x > y; }
+enum { SAMPLES_SET = 2000 };
+static HANDLE start_event, ack_event;
+static LARGE_INTEGER posted, arrived[SAMPLES_SET];
+static DWORD WINAPI receiver(void *p) {
+    (void)p;
+    for (int i = 0; i < SAMPLES_SET; i++) {
+        if (WaitForSingleObject(start_event, 5000) != WAIT_OBJECT_0) return 1;
+        QueryPerformanceCounter(&arrived[i]);
+        arrived[i].QuadPart -= posted.QuadPart;
+        SetEvent(ack_event);
+    }
+    return 0;
+}
+static void t_event_latency(void) {
+    LARGE_INTEGER f;
+    QueryPerformanceFrequency(&f);
+    start_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+    ack_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+    HANDLE h = start_event && ack_event ? go(receiver, NULL) : NULL;
+    int n = 0;
+    static double delta[SAMPLES_SET];
+    if (h) {
+        for (; n < SAMPLES_SET; n++) {
+            QueryPerformanceCounter(&posted);
+            if (!SetEvent(start_event) || WaitForSingleObject(ack_event, 5000) != WAIT_OBJECT_0) break;
+            delta[n] = 1e9 * arrived[n].QuadPart / f.QuadPart;
+        }
+        join(h);
+    }
+    if (start_event) CloseHandle(start_event);
+    if (ack_event) CloseHandle(ack_event);
+    qsort(delta, n, sizeof *delta, cmp_double);
+    check(n == SAMPLES_SET && delta[0] >= 0, "SetEvent tới luồng nhận");
+    if (n) printf("SetEvent -> WaitForSingleObject n=%d p50=%.0f p95=%.0f p99=%.0f ns\n",
+                  n, delta[n/2], delta[n*95/100], delta[n*99/100]);
+}
 static void t_latency(void) {
     HANDLE h = go(pp_other, NULL); double t = now();
     for (int i = 0; i < 5000; i++) { AcquireSRWLockExclusive(&pp_srw); pp_turn = 1; ReleaseSRWLockExclusive(&pp_srw); WakeConditionVariable(&pp_cv); AcquireSRWLockExclusive(&pp_srw); while (pp_turn != 0) SleepConditionVariableSRW(&pp_cv, &pp_srw, INFINITE, 0); ReleaseSRWLockExclusive(&pp_srw); }
@@ -411,7 +483,7 @@ static void t_latency(void) {
 }
 
 int main(int argc, char **argv) {
-    static const struct { const char *name; void (*fn)(void); } all[] = { { "threads", t_threads }, { "objects", t_objects }, { "timers", t_timers }, { "locks", t_locks }, { "misc", t_misc }, { "tls", t_tls }, { "order", t_order }, { "pool", t_pool }, { "fibers", t_fibers }, { "kill", t_kill }, { "pool2", t_pool2 }, { "latency", t_latency } };
+    static const struct { const char *name; void (*fn)(void); } all[] = { { "threads", t_threads }, { "objects", t_objects }, { "timers", t_timers }, { "locks", t_locks }, { "cs_order", t_cs_order }, { "misc", t_misc }, { "tls", t_tls }, { "order", t_order }, { "pool", t_pool }, { "fibers", t_fibers }, { "kill", t_kill }, { "pool2", t_pool2 }, { "latency", t_latency }, { "event_latency", t_event_latency } };
     for (int i = 0; i < (int)(sizeof all / sizeof *all); i++) if (argc < 2 || !strcmp(argv[1], all[i].name)) { printf("[%s]\n", all[i].name); all[i].fn(); }
     printf("%ld đúng, %ld sai\n", passed, fails);
     return (int)fails;

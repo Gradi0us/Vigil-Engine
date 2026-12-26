@@ -62,10 +62,19 @@ extern _Atomic u32 mark_end __attribute__((weak)); void mark_put(const char *wha
 static bool futex_wait(void *a, u32 val, i64 deadline) {
     struct timespec t = { deadline / 1000000000, deadline % 1000000000 }; const i64 from = MARKING ? now_ns() : 0;
     long r = syscall(SYS_futex, a, FUTEX_WAIT_BITSET | FUTEX_PRIVATE_FLAG, val, deadline < 0 ? NULL : &t, NULL, FUTEX_BITSET_MATCH_ANY);
+    wait_note(WR_SLEEP, 1);
+    if (r < 0 && errno == EAGAIN) wait_note(WR_RACE, 1);
     if (from && MARKING) { const u64 us = (u64)(now_ns() - from) / 1000; if (us > 200) mark_put("ngu xong", (u64)a, us); }
     return r == 0 || errno != ETIMEDOUT;
 }
-static long futex_wake(void *a, int n) { long r = syscall(SYS_futex, a, FUTEX_WAKE_PRIVATE, n, NULL, NULL, 0); if (MARKING) mark_put("danh thuc", (u64)a, (u64)r); return r; } // luot: số người dậy thật
+static long futex_wake(void *a, int n) {
+    long r = syscall(SYS_futex, a, FUTEX_WAKE_PRIVATE, n, NULL, NULL, 0);
+    wait_note(WR_WAKE, 1);
+    if (r == 0) wait_note(WR_EMPTY, 1);
+    if (r > 0) wait_note(WR_WOKEN, (u64)r);
+    if (MARKING) mark_put("danh thuc", (u64)a, (u64)r);
+    return r;
+} // luot: số người dậy thật
 
 typedef struct { _Atomic u32 v; } Lock; // 0 trống, 1 đang giữ, 2 đang giữ và có người ngủ chờ
 static void lock(Lock *l) {
@@ -113,6 +122,8 @@ static i64 spin_turn(i64 gap, i64 after, i64 most, u32 div) {
     return spent < after ? 0 : spent / div < most ? spent / div : most;
 }
 static void spin_nap(i64 ns) {
+    if (ns > 25000 && opt_on(OPT_SYNC_SHORT)) { opt_count(OPT_SYNC_SHORT, (u64)(ns - 25000)); ns = 25000; }
+    wait_note(WR_NAP, 1);
     atomic_fetch_add(&nappers, 1);
     futex_wait(&bell, spin.heard, now_ns() + ns); // có ai rung từ lúc chương trình bắt đầu xem lại thì không ngủ nữa
     atomic_fetch_sub(&nappers, 1);
@@ -120,6 +131,7 @@ static void spin_nap(i64 ns) {
 }
 static inline i64 spin_gap(void) { return use_jit ? 2000 : 8000; } // bản thông dịch chạy chậm hơn nên vòng chờ cũng thưa hơn
 static bool spin_yield(void) { // Sleep(0), SwitchToThread, NtYieldExecution
+    wait_note(WR_YIELD, 1);
     if (!self || !opt_on(OPT_SYNC_PARK)) return sched_yield() == 0;
     const i64 nap = spin_turn(spin_gap(), NAP_AFTER, NAP_MOST, 16);
     if (nap) spin_nap(nap); else sched_yield();
@@ -128,6 +140,7 @@ static bool spin_yield(void) { // Sleep(0), SwitchToThread, NtYieldExecution
     return true;
 }
 void spin_pause(u32 n) {
+    wait_note(WR_PAUSE, n);
     if (!self || !opt_on(OPT_SYNC_PARK)) return;
     const i64 nap = spin_turn(spin_gap() + 200ll * n, NAP_AFTER, NAP_MOST, 16);
     if (nap) { spin_nap(nap); spin.last = now_ns(); }
@@ -148,7 +161,7 @@ void spin_clock(void) {
 // ---- đối tượng chờ được ----
 // Những việc phải để tới lúc đã nhả khóa big: gọi dậy các luồng, và giao việc cho pool (có thể phải mở luồng mới, mà mở luồng thì lại cần khóa big)
 typedef struct Later { struct Later *next; struct Work *w; } Later;
-typedef struct { int n; Later *later; _Atomic u32 *a[32]; } Wakes;
+typedef struct { int n; bool last_event; Later *later; _Atomic u32 *a[32]; } Wakes;
 static void later_run(Later *l);
 static void wakes_run(Wakes *k) { for (int i = 0; i < k->n; i++) futex_wake(k->a[i], 1); k->n = 0; if (k->later) { later_run(k->later); k->later = NULL; } }
 typedef struct Node { struct Node *next, *prev; struct Waiter *w; } Node;
@@ -277,6 +290,7 @@ static void signal_obj(Waitable *o, Wakes *k) {
         u32 r;
         if (w->all) { if ((r = try_take(w->n, w->objs, true, w->thr)) == WAIT_TIMEOUT) continue; }
         else r = take(&o->o, w->thr) + (u32)(n - w->node);
+        if (w->all && w->n > 1 && o->o.type == OBJ_EVENT && !w->notify) k->last_event = true;
         finish(w, r, k);
     }
 }
@@ -420,6 +434,7 @@ void event_set(Obj *o) {
     Wakes k = { 0 };
     lock(&big); ((Event *)o)->set = true; signal_obj((Waitable *)o, &k); unlock(&big);
     wakes_run(&k);
+    if (k.last_event && opt_on(OPT_SYNC_TAIL)) role_last();
 }
 void event_reset(Obj *o) { lock(&big); ((Event *)o)->set = false; unlock(&big); }
 
@@ -1319,11 +1334,15 @@ void stack_report(void); void stack_report(void) {
     extern void gfx_report(FILE *) __attribute__((weak)); if (gfx_report) gfx_report(stderr);
     host_stacks();
 }
-static void cs_enter(CritSec *s) {
+static void cs_take(CritSec *s, bool missed) {
     u32 me = self->id;
     if (__builtin_expect(atomic_load_explicit(&lock_watch, memory_order_relaxed) != 0, 0)) lock_note(s);
-    if (cs_try(s, me)) return;
-    if (atomic_load_explicit(&s->owner, memory_order_relaxed) == me) { s->depth++; return; }
+    if (cs_try(s, me)) { if (cs_samples) cs_sample((u64)s, missed); return; }
+    if (atomic_load_explicit(&s->owner, memory_order_relaxed) == me) {
+        s->depth++; if (cs_samples) cs_sample((u64)s, 2);
+        return;
+    }
+    if (cs_samples) cs_sample((u64)s, 1);
     u32 extra = s->spin & 0xffffff;
     if (spin_limit) for (int i = spin_limit + (extra > 200 ? 200 : (int)extra); i > 0; i--) {
         // có người ngủ sẵn thì đừng quay lâu: khóa này đang tắc thật
@@ -1334,6 +1353,9 @@ static void cs_enter(CritSec *s) {
     }
     cs_sleep(s, me);
 }
+static void cs_enter(CritSec *s) { cs_take(s, false); }
+u64 api_cs_missed(Cpu *c);
+u64 api_cs_missed(Cpu *c) { cs_take(P(CritSec, 0), true); return 0; }
 static void cs_leave(CritSec *s) {
     if (--s->depth > 0) return;
     atomic_store_explicit(&s->owner, 0, memory_order_relaxed);
@@ -1451,6 +1473,7 @@ static void cv_leave(_Atomic u64 *cv) {
     while (v >> 52 && v >> 52 != 4095 && !atomic_compare_exchange_weak(cv, &v, v - ((u64)CV_ONE << 32))) { }
 }
 static bool cv_sleep(_Atomic u64 *cv, u32 seq, i64 deadline) {
+    wait_note(WR_CV, 1);
     _Atomic u32 *a = (_Atomic u32 *)cv;
     bool ok = true;
     for (int i = 0; i < spin_limit; i++) { if (atomic_load_explicit(a, memory_order_acquire) != seq) goto out; relax(); }
@@ -1541,6 +1564,7 @@ static void lot_remove(struct Lot *l, Parked *p) {
     atomic_fetch_sub(&l->n, 1);
 }
 static bool address_wait(const void *a, const void *cmp, size_t n, i64 deadline) {
+    wait_note(WR_ADDR, 1);
     struct Lot *l = lot_of((u64)a); Parked p = { .addr = (u64)a };
     u64 want = 0, have = 0;
     memcpy(&want, cmp, n);
@@ -1593,6 +1617,7 @@ API(EnterSynchronizationBarrier) { // người tới sau cùng nhận TRUE
     atomic_fetch_add(&b->inside, 1);
     if ((last = atomic_fetch_add(&b->waiting, 1) + 1 == b->total)) { atomic_store(&b->waiting, 0); atomic_fetch_add(&b->phase, 1); futex_wake(&b->phase, INT_MAX); }
     else for (int i = 0; atomic_load(&b->phase) == phase; i++) if (i < spin_limit) relax(); else futex_wait(&b->phase, phase, -1);
+    if (last && b->total > 1 && opt_on(OPT_SYNC_TAIL)) role_last();
     if (atomic_fetch_sub(&b->inside, 1) == 1) futex_wake(&b->inside, INT_MAX);
     return last;
 }

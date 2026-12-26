@@ -176,6 +176,7 @@ typedef struct Member {
     enum Role role;
     cpu_set_t old, applied;
     u64 previous, spent; // spent: ns CPU trong kỳ đo vừa rồi
+    i64 strong_until;
     bool sampled, heavy, moved, lowered, clamped;
 } Member;
 static pthread_mutex_t role_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -229,6 +230,7 @@ static void move_member(Member *r, const cpu_set_t *mask) {
 }
 static void position(Member *r) {
     enum Role role = r->tid == primary.current ? MAIN : r->role == GAME && r->heavy ? HEAVY : r->role;
+    if (role == GAME && r->strong_until && mono() < r->strong_until) role = HEAVY; // nhân đỉnh vẫn dành cho luồng chính
     bool enable = active && r->role != FREE;
     const cpu_set_t *mask = role_mask(&masks, role, loading, primary.current >= 0);
     if (role == MAIN && crowded_until) mask = &masks.wide;
@@ -259,6 +261,18 @@ static void join_role(enum Role role) {
     r->next = members;
     members = mine = r;
     if (active) position(r);
+    pthread_mutex_unlock(&role_mu);
+}
+// Chỉ biết ai tới cuối khi nhóm vừa xong. Giữ nhân cho lượt tiếp, không ghim vĩnh viễn.
+void role_last(void) {
+    if (!mine || !opt_on(OPT_SYNC_ROLE)) return;
+    pthread_mutex_lock(&role_mu);
+    if (active && mine->role == GAME && mine->tid != primary.current) {
+        i64 now = mono();
+        bool first = mine->strong_until <= now;
+        mine->strong_until = now + 50000000;
+        if (first) { position(mine); opt_count(OPT_SYNC_TAIL, 0); }
+    }
     pthread_mutex_unlock(&role_mu);
 }
 void core_child(void) { join_role(GAME); }
@@ -393,6 +407,11 @@ static void *role_loop(void *unused) {
             sample_at = now + 1000000000ll;
             update = true;
         }
+        if (opt_on(OPT_SYNC_TAIL)) for (Member *r = members; r; r = r->next)
+            if (r->strong_until && now >= r->strong_until) {
+                r->strong_until = 0;
+                position(r);
+            }
         bool idle = now - atomic_load(&shown_at) >= 400000000;
         if (update || loading != idle) {
             loading = idle;
