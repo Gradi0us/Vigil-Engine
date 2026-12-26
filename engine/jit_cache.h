@@ -13,9 +13,12 @@ typedef struct {
     u32 bytes, slots, nslot;                  // từ ngay sau đầu khối tới hết bảng Slot
     const CacheSpan *span; const CacheFix *fix; const CacheLink *link;
     u16 nspan, nfix, nlink, tso;
+    u32 odd;                                                  // số lệnh đọc ghi lệch hàng mà bộ dịch đã biết lúc dựng khối
 } Cached;
 void cache_start(u64 options);                                // options: băm của mọi lựa chọn làm mã sinh ra khác đi
-bool cache_find(u64 rip, bool tso, bool (*readable)(u64), Cached *out); // chỉ trả về khối mà mọi byte x86 đang nằm trong bộ nhớ khớp với lúc dịch
+bool cache_find(u64 rip, u32 tso, bool (*readable)(u64), Cached *out); // chỉ trả về khối mà mọi byte x86 đang nằm trong bộ nhớ khớp với lúc dịch
 void cache_add(const Cached *c);
+void cache_odd(u64 rip);                                      // lệnh ở rip hay đọc ghi lệch hàng: nhớ cho lần chạy sau
+void jit_odd(u64 rip);                                        // jit.c: nghe lại những chỗ đã nhớ, lúc mở tệp
 u64 cache_hash(u64 h, const void *p, size_t n);
 extern _Atomic u64 cache_hits, cache_saved;

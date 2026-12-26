@@ -339,7 +339,7 @@ static void submit(Device *dev, Lane *ln, const VkCommandBuffer *cb, u32 n) { //
     for (int k = 0; k < dev->nlane; k++) if (ln->wait[k] > dev->lane[k].seen) { w[nw] = s; w[nw].semaphore = dev->lane[k].tl; w[nw++].value = ln->wait[k]; }
     memset(ln->wait, 0, sizeof ln->wait);
     VkSubmitInfo2 q = VKS(VkSubmitInfo2, SUBMIT_INFO_2), .waitSemaphoreInfoCount = nw, .pWaitSemaphoreInfos = w, .commandBufferInfoCount = n + 1, .pCommandBufferInfos = l, .signalSemaphoreInfoCount = 1, .pSignalSemaphoreInfos = &s };
-    pthread_mutex_lock(ln->mu); VkResult r = v->vkQueueSubmit2(ln->q, 1, &q, VK_NULL_HANDLE); pthread_mutex_unlock(ln->mu); frame_submit();
+    pthread_mutex_lock(ln->mu); VkResult r = gpu_submit(v, ln->q, &q, VK_NULL_HANDLE); pthread_mutex_unlock(ln->mu); frame_submit();
     if (r) warn("vkQueueSubmit2 trả %d", r); else ln->sent_at[++ln->sent & 63] = now_ns();
     MARK("nop", (ln - dev->lane) * 1000 + n, ln->sent);
     if (l != one) free(l);

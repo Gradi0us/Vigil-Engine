@@ -77,7 +77,7 @@ static void split_line(const char *s) {
 
 static struct timespec began;
 static bool opt_table;
-void main_report(void);
+void main_report(void); void jit_help_print(void);
 void main_report(void) {
     if (opt_table) { frame_report(stderr); opt_report(stderr); ram_report(stderr); }
     if (!opt_stats) return;
@@ -85,6 +85,7 @@ void main_report(void) {
     clock_gettime(CLOCK_MONOTONIC, &t);
     fprintf(stderr, "vigil: %.3f giây, %lu khối, %lu lệnh x86 đã dịch, %lu byte ARM64, %lu lần gọi API ở luồng cuối\n",
             (double)(t.tv_sec - began.tv_sec) + (double)(t.tv_nsec - began.tv_nsec) * 1e-9, (long)blocks_made, (long)insns_made, (long)host_bytes, self ? (long)self->cpu.native : 0);
+    jit_help_print();
 }
 
 static _Noreturn void run(const char *exe, bool check, bool force_tso) {
@@ -96,6 +97,11 @@ static _Noreturn void run(const char *exe, bool check, bool force_tso) {
     proc_begin();
     modules_attach(self, 1);
     u64 peb = *(u64 *)(self->teb + TEB_PEB);
+    if (!exe) {
+        extern u32 msiexec_main(Cpu *);
+        atomic_store(&self->cpu.in_api, 1);
+        process_exit(msiexec_main(&self->cpu));
+    }
     if (!main_module->entry) die("EXE không có điểm vào");
     atomic_store(&self->cpu.in_api, 1);                                 // như run_stages() trong nt_thread.c
     process_exit((u32)guest_call(&self->cpu, main_module->entry, 1, &peb));
@@ -121,6 +127,7 @@ static _Noreturn void run_child(int fd) {
     opt_begin(b.exe);
     begin();
     proc_start_handles();
+    if (b.script && !strcmp(b.script,"@msiexec")) run(NULL, false, b.tso);
     if (b.script) { u32 r; proc_begin(); r = cmd_main(b.script); proc_end(r); _exit(r & 255 ? (int)(r & 255) : r != 0); }
     run(b.exe, false, b.tso);
 }

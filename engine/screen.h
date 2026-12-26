@@ -28,6 +28,7 @@ extern const ScreenBackend *screen_backend;                                 // �
 extern int screen_poll_ms;                                                  // luồng đang chờ thông điệp tự dậy hỏi sự kiện sau chừng này
 bool screen_pad_read(int index, u32 *packet, void *xinput_gamepad);          // tay cầm số 0..3: kịch bản VIGIL_INPUT trước, rồi tới vigil_pad_read của máy. false: chưa cắm
 void screen_pad_rumble(int index, u16 low, u16 high);
+void gui_filled(u64 hwnd);                                                  // vùng client của cửa sổ này đang được kéo kín màn hình: điểm chạm phải quy về nó. 0: thôi
 void screen_wake(void);                                                     // backend gọi khi vừa có sự kiện mới
 extern void (*audio_sink)(const void *pcm, u32 bytes, u32 hz, u32 channels, u32 bits); // NULL: im lặng, waveOut vẫn chạy đúng nhịp
 
@@ -52,7 +53,7 @@ int ban_rows(char *out, int cap);
 bool ban_thumb(u32 h, u32 *px, int w, int k);
 bool ban_wall(const u32 *px, int w, int h);         // hình nền, cỡ bằng màn hình ảo
 int ban_alive(void);                                // số tiến trình khác đang trên mặt bàn
-enum { BAN_DO_FRONT, BAN_DO_SMALL, BAN_DO_FULL, BAN_DO_CLOSE, BAN_DO_KILL, BAN_DO_PLACE };
+enum { BAN_DO_FRONT, BAN_DO_SMALL, BAN_DO_FULL, BAN_DO_CLOSE, BAN_DO_KILL, BAN_DO_PLACE, BAN_DO_HOLD, BAN_DO_FREE };
 void ban_do_rect(u32 h, int what, int l, int t, int r, int b);
 
 #ifdef GUI_INTERNAL
@@ -80,6 +81,7 @@ typedef struct Surf {
 
 // ---- screen.c ----
 extern int screen_w, screen_h;
+extern int screen_top;                                                      // VIGIL_KHUNG: app vẽ thanh menu cao chừng này ở trên, cửa sổ dùng khung sáng bo góc. 0: khung thường
 void screen_init(void);
 void screen_touch(void);                            // chương trình bắt đầu làm khung kế tiếp
 void screen_show(const u32 *px, int w, int h, int pitch);

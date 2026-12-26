@@ -85,7 +85,7 @@ API(user32_MonitorFromPoint) { screen_init(); return U32(1) || rect_has((Rect){ 
 static u64 monitor_info(Cpu *c, bool wide) {
     u32 *o = P(u32, 1), one = 1; const Rect r = { 0, 0, screen_w, screen_h };
     if (U32(0) != MONITOR || !o) { set_err(c, 1461); return 0; }
-    memcpy(o + 1, &r, 16); memcpy(o + 5, &r, 16); memcpy(o + 9, &one, 4);
+    memcpy(o + 1, &r, 16); memcpy(o + 5, &(Rect){ 0, screen_top, screen_w, screen_h }, 16); memcpy(o + 9, &one, 4);
     if (o[0] >= (wide ? 104u : 72u)) put_ascii((u8 *)(o + 10), "\\\\.\\DISPLAY1", wide);
     return 1;
 }
@@ -95,7 +95,7 @@ API(user32_EnumDisplayMonitors) { u64 dc = arg(c, 0), proc = arg(c, 2), lp = arg
 API(user32_GetSystemMetrics) {
     screen_init();
     const int i = I32(0);
-    switch (i) { case 0: case 16: case 78: return (u32)screen_w; case 1: case 79: return (u32)screen_h; case 17: return (u32)screen_h - 23; case 59: case 61: return (u32)screen_w + 16; case 60: case 62: return (u32)screen_h + 16; default: break; }
+    switch (i) { case 0: case 16: case 78: return (u32)screen_w; case 1: case 79: return (u32)screen_h; case 17: return (u32)(screen_h - screen_top) - (screen_top ? 30 : 23); case 4: return screen_top ? 30 : 23; case 59: case 61: return (u32)screen_w + 16; case 60: return (u32)screen_h + 16; case 62: return (u32)(screen_h - screen_top) + 16; default: break; }
     static const u8 v[93] = { [2] = 17, 17, 23, 1, 1, 3, 3, 17, 17, 32, 32, 32, 32, 20, [19] = 1, 17, 17, [28] = 136, 39, 36, 22, 4, 4, 136, 39, 4, 4, 75, 75, [43] = 5, [45] = 2, 2, 160, 28, 16, 16, 23, 22, 22, 19, 19, [57] = 160, 28,
                               [63] = 3, [68] = 4, 4, [71] = 15, 15, [75] = 1, [80] = 1, 1, [91] = 1, 4 };
     return i >= 0 && i < 93 ? v[i] : 0;
@@ -107,7 +107,7 @@ static u64 sys_params(Cpu *c, bool wide) {
     screen_init();
     if (!o) return 1;
     switch (act) {
-    case 0x30: { Rect r = { 0, 0, screen_w, screen_h }; memcpy(o, &r, 16); return 1; }        // vùng làm việc
+    case 0x30: { Rect r = { 0, screen_top, screen_w, screen_h }; memcpy(o, &r, 16); return 1; }        // vùng làm việc
     case 0x03: o[0] = 6; o[1] = 10; o[2] = 1; return 1;                                       // SPI_GETMOUSE
     case 0x70: *o = 10; return 1;                                                             // tốc độ chuột
     case 0x68: case 0x6c: *o = 3; return 1;                                                   // số dòng, số cột mỗi nấc bánh xe

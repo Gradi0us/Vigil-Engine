@@ -36,6 +36,7 @@
     X(CPU_GATE,    "cpu.cua",      1, 0, "ra khỏi hàm API không chờ xả hàng ghi: bên muốn dừng luồng chịu phí bằng membarrier") \
     X(CPU_D3DGATE, "cpu.cuahinh",  0, 0, "ra khỏi hàm ghi lệnh vẽ Direct3D 12 chỉ giữ thứ tự của cờ dừng, không đợi mọi lần đọc trước đó về đủ") \
     X(CPU_L3,      "cpu.l3",       0, 0, "chip có LRCPC3 thì đọc ghi véc tơ bằng LDAPUR, STLUR: vẫn đủ thứ tự x86 mà không tốn lệnh rào") \
+    X(CPU_RELEASE, "cpu.nha",      1, 0, "ghi bằng STLR thay cho rào DMB rồi STR: vẫn đủ thứ tự x86, đoạn mã ghi nhiều đỡ khoảng nửa số chu kỳ") \
     X(CPU_LOCK,    "cpu.khoa",     0, 0, "lấy và nhả critical section, SRW ngay trong mã dịch; tắc khóa mới gọi hàm C") \
     X(CPU_DIRECT,  "cpu.goc",      0, 0, "dịch thẳng các lệnh hệ thống và lệnh bit hay gặp, đọc thẳng ô mà hàm API một dòng trả về, thay vì gọi hàm C") \
     X(CPU_VEC,     "cpu.vecto",    0, 0, "trong một dãy chép véc tơ cùng địa chỉ gốc chỉ rào một lần; khác nơi, đọc ghi thường, gọi hàm và rẽ nhánh thì vẫn giữ đủ thứ tự") \
@@ -66,6 +67,7 @@
     X(SYNC_ROLE,   "nhip.vai",     0, 1, "chia luồng theo sức nhân") \
     X(SYNC_CORE,   "nhip.nhan",    0, 1, "xếp luồng nặng của khung lên nhân lớn") \
     X(SYNC_BATCH,  "nhip.nop",     1, 1, "gộp các lần nộp lệnh nhỏ cho GPU") \
+    X(SYNC_LOAD,   "nhip.tai",     0, 1, "lúc tải (không có khung mới mà vẫn có luồng nặng) vẫn giữ gợi ý hiệu năng, khỏi để máy hạ xung") \
     X(SYNC_LEAD,   "nhip.tuchon",  0, 0, "nhạc trưởng tự bật thử từng công tắc và giữ cái làm khung ngắn đi")
 enum {
 #define X(id, name, def, live, what) OPT_##id,

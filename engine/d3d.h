@@ -69,6 +69,7 @@ bool dev_ext(const Dev *d, const char *name);       // phần mở rộng đã b
 typedef struct { VkDeviceMemory mem; u64 off, size; void *map; void *block; u32 type; bool coherent; } GpuMem; // map: NULL nếu CPU không thấy
 enum { MEM_GPU = 0, MEM_UPLOAD = 1, MEM_READBACK = 2, MEM_LIVE = 3 }; // MEM_LIVE: như READBACK nhưng chương trình Map một lần rồi đọc mãi (D3D12), nên phải HOST_COHERENT kể cả khi mất bộ đệm (Mali không có loại đủ cả hai).
 // MEM_UPLOAD: CPU ghi, GPU đọc; ưu tiên vừa DEVICE_LOCAL vừa HOST_VISIBLE. MEM_READBACK: phải HOST_CACHED
+VkResult gpu_submit(Dev *d, VkQueue q, const VkSubmitInfo2 *i, VkFence fence); // như vkQueueSubmit2 một lô, chia nhỏ khi quá nhiều command buffer. Người gọi giữ khoá của hàng đợi; mọi semaphore chờ phải là timeline
 bool gpu_alloc(Dev *d, const VkMemoryRequirements *q, int kind, bool linear, bool dedicated, VkImage image, VkBuffer buffer, GpuMem *out); // cắt từ khối lớn; an toàn nhiều luồng
 void gpu_free(Dev *d, GpuMem *m);
 

@@ -159,55 +159,7 @@ F(GetPrintProcessorDirectoryA) { const char *s = "C:\\Windows\\system32\\spool\\
 FAILS2(ConfigurePort, 50)
 
 // ======== cabinet: đọc tệp .cab, kiểu không nén, MSZIP và LZX ========
-typedef struct { const u8 *p, *e; u64 bits; int n; } Bz; // deflate: bit thấp trước
-static u32 bz(Bz *b, int k) { while (b->n < k) { b->bits |= (u64)(b->p < b->e ? *b->p : 0) << b->n; if (b->p <= b->e) b->p++; b->n += 8; } u32 v = (u32)(b->bits & ((1ull << k) - 1)); b->bits >>= k; b->n -= k; return v; }
-typedef struct { u16 cnt[16], sym[288]; } Hf;
-static bool hf_make(Hf *h, const u8 *len, int n) { u16 off[16]; memset(h->cnt, 0, sizeof h->cnt); for (int i = 0; i < n; i++) h->cnt[len[i]]++; h->cnt[0] = 0; int left = 1; for (int i = 1; i < 16; i++) { left = left * 2 - h->cnt[i]; if (left < 0) return false; } off[1] = 0; for (int i = 1; i < 15; i++) off[i + 1] = (u16)(off[i] + h->cnt[i]); for (int i = 0; i < n; i++) if (len[i]) h->sym[off[len[i]]++] = (u16)i; return true; }
-static int hf_get(Bz *b, const Hf *h) { int code = 0, first = 0, at = 0; for (int i = 1; i < 16; i++) { code |= (int)bz(b, 1); int k = h->cnt[i]; if (code - k < first) return h->sym[at + code - first]; at += k; first = (first + k) << 1; code <<= 1; } return -1; }
-static bool inflate_block(const u8 *in, u32 n, u8 *base, u8 *out, u32 want) { // base..out là 32 KB đã giải trước đó
-    static const u16 lb[] = { 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258 }, db[] = { 1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577 };
-    static const u8 lx[] = { 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0 }, ord[] = { 16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15 }; Bz b = { in, in + n, 0, 0 }; u8 *o = out, *end = out + want; Hf l, d;
-    for (;;) { u32 last = bz(&b, 1), type = bz(&b, 2); u8 len[320] = { 0 }; if (type == 3) return false;
-        if (!type) { bz(&b, b.n & 7); u32 k = bz(&b, 16), nk = bz(&b, 16); if ((k ^ 0xffff) != nk || k > (u32)(end - o)) return false; while (k--) *o++ = (u8)bz(&b, 8); }
-        else { if (type == 1) { for (int i = 0; i < 288; i++) len[i] = i < 144 ? 8 : i < 256 ? 9 : i < 280 ? 7 : 8; hf_make(&l, len, 288); memset(len, 5, 30); hf_make(&d, len, 30); }
-            else { int nl = (int)bz(&b, 5) + 257, nd = (int)bz(&b, 5) + 1, nc = (int)bz(&b, 4) + 4, i = 0; if (nl > 286 || nd > 30) return false; for (; i < nc; i++) len[ord[i]] = (u8)bz(&b, 3); if (!hf_make(&l, len, 19)) return false; u8 t[320]; for (i = 0; i < nl + nd;) { int s = hf_get(&b, &l); if (s < 0) return false; if (s < 16) t[i++] = (u8)s; else { int rep, v = 0; if (s == 16) { if (!i) return false; v = t[i - 1]; rep = 3 + (int)bz(&b, 2); } else rep = s == 17 ? 3 + (int)bz(&b, 3) : 11 + (int)bz(&b, 7); if (i + rep > nl + nd) return false; while (rep--) t[i++] = (u8)v; } } if (!hf_make(&l, t, nl) || !hf_make(&d, t + nl, nd)) return false; }
-            for (;;) { int s = hf_get(&b, &l); if (s < 0 || b.p > b.e + 8) return false; if (s < 256) { if (o >= end) return false; *o++ = (u8)s; continue; } if (s == 256) break; s -= 257; if (s > 28) return false; u32 k = lb[s] + bz(&b, lx[s]); int q = hf_get(&b, &d); if (q < 0 || q > 29) return false; u32 far = db[q] + bz(&b, q < 2 ? 0 : q / 2 - 1); if (far > (u32)(o - base) || k > (u32)(end - o)) return false; while (k--) { *o = *(o - far); o++; } } }
-        if (last) return o == end; } }
-// LZX của cabinet: cửa sổ 2^15..2^21, bit cao trước theo từng từ 16 bit
-typedef struct { u8 *win; u32 size, pos; u32 r[3]; int slots; bool head, e8; u32 e8size, left, type; u8 ml[656], ll[249], al[8]; i32 done; } Lzx;
-typedef struct { const u8 *p, *e; u32 bits; int n; } Bx;
-static void bx_fill(Bx *b, int k) { while (b->n < k) { u32 v = b->p + 1 < b->e ? rd2(b->p) : 0; b->p += 2; b->bits |= v << (16 - b->n); b->n += 16; } }
-static u32 bx(Bx *b, int k) { if (!k) return 0; if (k > 16) { u32 h = bx(b, k - 16); return h << 16 | bx(b, 16); } bx_fill(b, k); u32 v = b->bits >> (32 - k); b->bits <<= k; b->n -= k; return v; }
-typedef struct { u16 cnt[17], sym[656]; } Hx;
-static bool hx_make(Hx *h, const u8 *len, int n) { u32 off[18]; memset(h->cnt, 0, sizeof h->cnt); for (int i = 0; i < n; i++) h->cnt[len[i]]++; h->cnt[0] = 0; off[1] = 0; for (int i = 1; i < 17; i++) off[i + 1] = off[i] + h->cnt[i]; for (int i = 0; i < n; i++) if (len[i]) h->sym[off[len[i]]++] = (u16)i; int left = 1; for (int i = 1; i < 17; i++) { left = left * 2 - h->cnt[i]; if (left < 0) return false; } return true; }
-static int hx_get(Bx *b, const Hx *h) { int code = 0, first = 0, at = 0; for (int i = 1; i < 17; i++) { code |= (int)bx(b, 1); int k = h->cnt[i]; if (code - k < first) return h->sym[at + code - first]; at += k; first = (first + k) << 1; code <<= 1; } return -1; }
-static bool lzx_lens(Bx *b, u8 *len, int from, int to) { u8 pl[20]; Hx h; for (int i = 0; i < 20; i++) pl[i] = (u8)bx(b, 4); if (!hx_make(&h, pl, 20)) return false; for (int i = from; i < to;) { int s = hx_get(b, &h), rep = 1, v; if (s < 0) return false; if (s == 17) { rep = 4 + (int)bx(b, 4); v = 0; } else if (s == 18) { rep = 20 + (int)bx(b, 5); v = 0; } else if (s == 19) { rep = 4 + (int)bx(b, 1); s = hx_get(b, &h); if (s < 0 || s > 16) return false; v = (len[i] - s + 17) % 17; } else v = (len[i] - s + 17) % 17; if (i + rep > to) return false; while (rep--) len[i++] = (u8)v; } return true; }
-static bool lzx_frame(Lzx *z, const u8 *in, u32 n, u8 *out, u32 want) {
-    Bx b = { in, in + n, 0, 0 }; u32 start = z->pos, got = 0, mask = z->size - 1; Hx *m = malloc(3 * sizeof *m), *l = m + 1, *a = m + 2; if (!m) return false; bool ok = false;
-    if (!z->head) { z->head = true; if (bx(&b, 1)) { z->e8 = true; z->e8size = bx(&b, 16) << 16; z->e8size |= bx(&b, 16); } }
-    if (z->left) { hx_make(m, z->ml, 256 + 8 * z->slots); hx_make(l, z->ll, 249); hx_make(a, z->al, 8); }
-    while (got < want) {
-        if (!z->left) { z->type = bx(&b, 3); z->left = bx(&b, 24); if (z->type < 1 || z->type > 3) goto out;
-            if (z->type == 2) for (int i = 0; i < 8; i++) z->al[i] = (u8)bx(&b, 3);
-            if (z->type != 3) { if (!lzx_lens(&b, z->ml, 0, 256) || !lzx_lens(&b, z->ml, 256, 256 + 8 * z->slots) || !lzx_lens(&b, z->ll, 0, 249)) goto out; hx_make(m, z->ml, 256 + 8 * z->slots); hx_make(l, z->ll, 249); hx_make(a, z->al, 8); }
-            else { if (b.n >= 16) b.p -= 2 * (b.n / 16); if (b.n % 16 == 0 && b.n < 16) { b.p += 2; } b.bits = 0; b.n = 0; if (b.e - b.p < 12) goto out; for (int i = 0; i < 3; i++, b.p += 4) z->r[i] = rd4(b.p); } }
-        if (z->type == 3) { u32 k = z->left < want - got ? z->left : want - got; if ((u64)(b.e - b.p) < k) goto out; for (u32 i = 0; i < k; i++) z->win[(z->pos + i) & mask] = b.p[i]; b.p += k; z->pos += k; got += k; z->left -= k; if (!z->left && k & 1) b.p++; continue; }
-        int s = hx_get(&b, m); if (s < 0 || b.p > b.e + 8) goto out; if (s < 256) { z->win[z->pos++ & mask] = (u8)s; got++; z->left--; continue; }
-        s -= 256; u32 k = s & 7, slot = (u32)s >> 3, far; if (k == 7) { int q = hx_get(&b, l); if (q < 0) goto out; k += (u32)q; } k += 2;
-        if (slot < 3) { far = z->r[slot]; z->r[slot] = z->r[0]; z->r[0] = far; }
-        else { u32 ex = slot < 4 ? 0 : slot >= 36 ? 17 : slot / 2 - 1, base = 0; for (u32 i = 0; i < slot; i++) base += 1u << (i < 4 ? 0 : i >= 36 ? 17 : i / 2 - 1); u32 v; if (z->type == 2 && ex >= 3) { v = bx(&b, (int)ex - 3) << 3; int q = hx_get(&b, a); if (q < 0) goto out; v += (u32)q; } else v = bx(&b, (int)ex); far = base + v - 2; z->r[2] = z->r[1]; z->r[1] = z->r[0]; z->r[0] = far; }
-        if (k > want - got || k > z->left || far > z->size || !far) goto out; for (u32 i = 0; i < k; i++, z->pos++) z->win[z->pos & mask] = z->win[(z->pos - far) & mask]; got += k; z->left -= k; }
-    for (u32 i = 0; i < want; i++) out[i] = z->win[(start + i) & mask];
-    if (z->e8 && z->e8size && z->done < 0x40000000 && want > 10) for (u32 i = 0; i < want - 10; i++) if (out[i] == 0xE8) { i32 at = z->done + (i32)i, v = (i32)rd4(out + i + 1); if (v >= -at && v < (i32)z->e8size) wr4(out + i + 1, (u32)(v >= 0 ? v - at : v + (i32)z->e8size)); i += 4; }
-    z->done += (i32)want; ok = true;
-out: free(m); return ok; }
-// mỗi lần giải một thư mục nén (folder) trọn vẹn ra bộ nhớ
-static u8 *cab_folder(const u8 *b, size_t n, u32 f, u32 *out_n) {
-    u32 at = 36, fl = rd2(b + 30), hr = 0, fr = 0, dr = 0; if (fl & 4) { hr = rd2(b + 36); fr = b[38]; dr = b[39]; at = 40 + hr; } for (int i = 0; i < ((fl & 1 ? 2 : 0) + (fl & 2 ? 2 : 0)); i++) { while (at < n && b[at]) at++; at++; }
-    at += f * (8 + fr); if (at + 8 > n) return NULL; u32 d = rd4(b + at), blocks = rd2(b + at + 4), comp = rd2(b + at + 6); u8 *o = malloc(32768ull + blocks * 32768ull + 1); u32 k = 0; if (!o) return NULL; Lzx *z = NULL; bool ok = (comp & 15) < 2 || (comp & 15) == 3;
-    if ((comp & 15) == 3) { u32 wb = comp >> 8 & 31; if (wb < 15 || wb > 21) ok = false; else { z = calloc(1, sizeof *z); z->size = 1u << wb; z->win = calloc(1, z->size); z->r[0] = z->r[1] = z->r[2] = 1; static const u8 sl[] = { 30, 32, 34, 36, 38, 42, 50 }; z->slots = sl[wb - 15]; } }
-    for (u32 i = 0; ok && i < blocks; i++) { if (d + 8 > n) { ok = false; break; } u32 c = rd2(b + d + 4), u = rd2(b + d + 6); d += 8 + dr; if (d + c > n || u > 32768) { ok = false; break; } u8 *w = o + k; if (!(comp & 15)) { if (c < u) ok = false; else memcpy(w, b + d, u); } else if (z) ok = lzx_frame(z, b + d, c, w, u); else ok = c > 2 && b[d] == 'C' && b[d + 1] == 'K' && inflate_block(b + d + 2, c - 2, k > 32768 ? w - 32768 : o, w, u); d += c; k += u; }
-    if (z) { free(z->win); free(z); } if (!ok) { free(o); return NULL; } *out_n = k; return o; }
+extern u8 *ms_cab_folder(const u8 *, size_t, u32, u32 *);
 static bool cab_ok(const u8 *b, size_t n) { return n >= 36 && rd4(b) == 0x4643534D && b[25] == 1; }
 // @dll cabinet
 typedef struct { u32 magic; u64 alloc, free_, open, read, write, close, seek, erf; } Fdi; enum { FDI_MAGIC = 0x49444656 };
@@ -222,7 +174,7 @@ F(FDICopy) { // (h, tên cab, thư mục, cờ, báo, giải mã, dữ liệu)
     u32 at = ok ? rd4(b + 16) : 0, nf = ok ? rd2(b + 28) : 0, cur = ~0u, fn = 0; u8 *data = NULL;
     for (u32 i = 0; ok && i < nf; i++) { if (at + 17 > n) { ok = false; err = 4; break; } u8 *e = b + at; u32 sz = rd4(e), off = rd4(e + 4), fo = rd2(e + 8); size_t nl = strnlen((char *)e + 16, n - at - 16); if (at + 16 + nl >= n) { ok = false; err = 4; break; } at += 16 + (u32)nl + 1; if (fo >= 0xFFFD) { memset(fd, 0, 64); wr8(fd + 8, (u64)(e + 16)); wr8(fd + 32, pv); guest_call(c, cb, 2, (u64[]){ 1, (u64)fd }); continue; } // tệp nối sang cab khác
         memset(fd, 0, 64); wr4(fd, sz); wr8(fd + 8, (u64)(e + 16)); wr8(fd + 32, pv); wr2(fd + 48, rd2(e + 10)); wr2(fd + 50, rd2(e + 12)); wr2(fd + 52, rd2(e + 14)); wr2(fd + 56, (u16)fo); u64 o = guest_call(c, cb, 2, (u64[]){ 2, (u64)fd }); if (!o) continue; if ((i64)o == -1 || (u32)o == ~0u) { ok = false; err = 11; break; }
-        if (fo != cur) { free(data); data = cab_folder(b, n, fo, &fn); cur = fo; } if (!data || off > fn || sz > fn - off) { guest_call(c, f->close, 1, &o); ok = false; err = 7; break; }
+        if (fo != cur) { free(data); data = ms_cab_folder(b, n, fo, &fn); cur = fo; } if (!data || off > fn || sz > fn - off) { guest_call(c, f->close, 1, &o); ok = false; err = 7; break; }
         u8 *t = proc_alloc(sz + 1ull, false); memcpy(t, data + off, sz); u32 w = 0; while (w < sz) { u32 k = sz - w < 32768 ? sz - w : 32768, r = (u32)guest_call(c, f->write, 3, (u64[]){ o, (u64)(t + w), k }); if (r != k) break; w += k; } proc_free(t); if (w < sz) { guest_call(c, f->close, 1, &o); ok = false; err = 8; break; }
         wr8(fd + 40, o); wr4(fd, (rd2(e + 14) & 0x40) != 0); if (!(u32)guest_call(c, cb, 2, (u64[]){ 3, (u64)fd })) { ok = false; err = 11; } }
     free(data); proc_free(fd); proc_free(b); proc_free(path); return ok ? (fdi_err(f, 0, 0), 1) : fdi_err(f, err, 0); }
@@ -239,7 +191,7 @@ static u64 iterate(Cpu *c, bool w) { // báo mã 0x11 cho từng tệp: 1 bỏ q
     char f[1100]; size_t n; if (!str_in(arg(c, 0), w, f, sizeof f)) return fail(c, 87); u8 *b = slurp(f, &n); u64 cb = arg(c, 2), ctx = arg(c, 3); if (!b) return fail(c, 2); if (!cab_ok(b, n)) { free(b); return fail(c, 13); }
     u32 at = rd4(b + 16), nf = rd2(b + 28), cur = ~0u, fn = 0, err = 0; u8 *data = NULL, *fi = proc_alloc(600, true); u64 cabn = str_heap(f, w); // FILE_IN_CABINET_INFO { tên, cỡ, lỗi, ngày, giờ, thuộc tính, đích[260] }
     for (u32 i = 0; !err && i < nf && at + 17 <= n; i++) { u8 *e = b + at; u32 sz = rd4(e), off = rd4(e + 4), fo = rd2(e + 8); size_t nl = strnlen((char *)e + 16, n - at - 16); at += 16 + (u32)nl + 1; if (at > n) { err = 13; break; } memset(fi, 0, 600); u64 nm = str_heap((char *)e + 16, w); wr8(fi, nm); wr4(fi + 8, sz); wr2(fi + 16, rd2(e + 10)); wr2(fi + 18, rd2(e + 12)); wr2(fi + 20, rd2(e + 14)); u32 r = (u32)guest_call(c, cb, 4, (u64[]){ ctx, 0x11, (u64)fi, cabn });
-        if (r == 0) err = 995; else if (r == 2) { char d[1100]; str_in((u64)(fi + 22), w, d, sizeof d); if (fo != cur) { free(data); data = cab_folder(b, n, fo, &fn); cur = fo; } if (!data || off > fn || sz > fn - off) err = 13; else if (!mk_parent(c, d) || !spit(d, data + off, sz)) err = 5; else { u8 *fp = proc_alloc(32, true); u64 dn = str_heap(d, w); wr8(fp, cabn); wr8(fp + 8, dn); err = (u32)guest_call(c, cb, 4, (u64[]){ ctx, 0x13, (u64)fp, 0 }); proc_free((void *)dn); proc_free(fp); } } else if (r != 1) err = r; proc_free((void *)nm); }
+        if (r == 0) err = 995; else if (r == 2) { char d[1100]; str_in((u64)(fi + 22), w, d, sizeof d); if (fo != cur) { free(data); data = ms_cab_folder(b, n, fo, &fn); cur = fo; } if (!data || off > fn || sz > fn - off) err = 13; else if (!mk_parent(c, d) || !spit(d, data + off, sz)) err = 5; else { u8 *fp = proc_alloc(32, true); u64 dn = str_heap(d, w); wr8(fp, cabn); wr8(fp + 8, dn); err = (u32)guest_call(c, cb, 4, (u64[]){ ctx, 0x13, (u64)fp, 0 }); proc_free((void *)dn); proc_free(fp); } } else if (r != 1) err = r; proc_free((void *)nm); }
     free(data); free(b); proc_free(fi); proc_free((void *)cabn); return err ? fail(c, err) : 1; }
 F(SetupIterateCabinetA) { return iterate(c, false); } F(SetupIterateCabinetW) { return iterate(c, true); }
 
@@ -248,17 +200,45 @@ F(SetupIterateCabinetA) { return iterate(c, false); } F(SetupIterateCabinetW) { 
 LZ(LZOpenFileA, 3) LZ(LZOpenFileW, 3) LZ(LZRead, 3) LZ(LZSeek, 3) LZ(LZClose, 1) LZ(LZCopy, 2) LZ(LZInit, 1) LZ(LZStart, 0) LZ(LZDone, 0) LZ(CopyLZFile, 2) LZ(GetExpandedNameA, 2) LZ(GetExpandedNameW, 2)
 // @also lz32: LZOpenFileA=lz_LZOpenFileA LZOpenFileW=lz_LZOpenFileW LZRead=lz_LZRead LZSeek=lz_LZSeek LZClose=lz_LZClose LZCopy=lz_LZCopy LZInit=lz_LZInit LZStart=lz_LZStart LZDone=lz_LZDone CopyLZFile=lz_CopyLZFile GetExpandedNameA=lz_GetExpandedNameA GetExpandedNameW=lz_GetExpandedNameW
 
-// ======== msi: chưa sản phẩm nào được cài qua Windows Installer ========
 // @dll msi
-E2(MsiInstallProduct, 1619) E2(MsiOpenPackage, 1619) E2(MsiOpenPackageEx, 1619) E2(MsiVerifyPackage, 1619) E2(MsiOpenProduct, 1605) E2(MsiConfigureProduct, 1605) E2(MsiConfigureProductEx, 1605) E2(MsiReinstallProduct, 1605) E2(MsiReinstallFeature, 1605) E2(MsiConfigureFeature, 1605) E2(MsiGetProductInfo, 1605) E2(MsiGetProductInfoEx, 1605)
-E2(MsiGetProductProperty, 6) E2(MsiIsProductElevated, 1605) E2(MsiApplyPatch, 1635) E2(MsiGetPatchInfo, 1647) E2(MsiGetFeatureUsage, 1605) E2(MsiGetUserInfo, ~0u) E2(MsiCollectUserInfo, 1605) E2(MsiSourceListAddSource, 1605) E2(MsiSourceListForceResolution, 1605) E2(MsiDetermineApplicablePatches, 1619) E2(MsiAdvertiseProduct, 1619)
-static u64 msi_guid(Cpu *c, bool w, u32 miss) { char s[64]; if (!str_in(arg(c, 0), w, s, sizeof s) || strlen(s) != 38 || s[0] != '{' || s[37] != '}') return (u64)(i64)-2; return miss; }
-F(MsiQueryProductStateA) { return (u64)(i64)(i32)msi_guid(c, false, ~0u); } F(MsiQueryProductStateW) { return (u64)(i64)(i32)msi_guid(c, true, ~0u); } E2(MsiQueryFeatureState, ~0ull) E2(MsiUseFeature, ~0ull) E2(MsiUseFeatureEx, ~0ull) E2(MsiGetComponentPath, ~0ull) E2(MsiLocateComponent, ~0ull) E2(MsiProvideComponent, 1605) E2(MsiProvideQualifiedComponent, 1607) E2(MsiGetShortcutTarget, 1627)
-E2(MsiEnumProducts, 259) E2(MsiEnumProductsEx, 259) E2(MsiEnumRelatedProducts, 259) E2(MsiEnumFeatures, 1605) E2(MsiEnumComponents, 259) E2(MsiEnumClients, 1607) E2(MsiEnumPatches, 259) E2(MsiEnumPatchesEx, 259) E2(MsiEnumComponentQualifiers, 1607) E2(MsiGetProductCode, 1607)
-static _Atomic u32 msi_ui = 5; F(MsiSetInternalUI) { u32 v = U32(0) & 0xff; return atomic_exchange(&msi_ui, v ? v : atomic_load(&msi_ui)); } static _Atomic u64 msi_cb; F(MsiSetExternalUIA) { return atomic_exchange(&msi_cb, arg(c, 0)); } F(MsiSetExternalUIW) { return atomic_exchange(&msi_cb, arg(c, 0)); } F(MsiSetExternalUIRecord) { if (P(u64, 3)) *P(u64, 3) = 0; return 0; }
-E2(MsiEnableLog, 0) F(MsiCloseHandle) { return arg(c, 0) ? 6 : 0; } E1(MsiCloseAllHandles, 0) E1(MsiGetLastErrorRecord, 0) E1(MsiViewClose, 6) E1(MsiViewFetch, 6) E1(MsiViewExecute, 6) E1(MsiDatabaseCommit, 6) E1(MsiGetActiveDatabase, 0) E1(MsiCreateRecord, 0) E1(MsiRecordGetInteger, 0x80000000u) E1(MsiGetLanguage, 0) E1(MsiGetMode, 0) E1(MsiProcessMessage, ~0ull) E1(MsiSetMode, 6)
-F(MsiOpenDatabaseA) { char f[1100]; size_t n; if (!str_in(arg(c, 0), false, f, sizeof f)) return 87; u8 *b = slurp(f, &n); free(b); return b ? 50 : 110; } F(MsiOpenDatabaseW) { char f[1100]; size_t n; if (!str_in(arg(c, 0), true, f, sizeof f)) return 87; u8 *b = slurp(f, &n); free(b); return b ? 50 : 110; }
-E2(MsiDatabaseOpenView, 6) E2(MsiGetProperty, 6) E2(MsiSetProperty, 6) E2(MsiDoAction, 1601) E2(MsiEvaluateCondition, 3) E2(MsiGetTargetPath, 6) E2(MsiSetTargetPath, 6) E2(MsiGetSourcePath, 6) E2(MsiRecordGetString, 6) E2(MsiRecordSetString, 6) E2(MsiGetSummaryInformation, 6) E2(MsiFormatRecord, 6) E1(MsiRecordSetInteger, 6) E1(MsiRecordReadStream, 6) E1(MsiRecordDataSize, 0) E1(MsiRecordIsNull, 0) E1(MsiRecordGetFieldCount, ~0u)
+AW(MsiReinstallFeature) { log_api("MSI: MsiReinstallFeature (chua ho tro)"); return 1605; }
+AW(MsiConfigureFeature) { log_api("MSI: MsiConfigureFeature (chua ho tro)"); return 1605; }
+AW(MsiGetProductInfoEx) { log_api("MSI: MsiGetProductInfoEx (chua ho tro)"); return 1605; }
+AW(MsiIsProductElevated) { log_api("MSI: MsiIsProductElevated (chua ho tro)"); return 1605; }
+AW(MsiApplyPatch) { log_api("MSI: MsiApplyPatch (chua ho tro)"); return 1635; }
+AW(MsiGetPatchInfo) { log_api("MSI: MsiGetPatchInfo (chua ho tro)"); return 1647; }
+AW(MsiGetFeatureUsage) { log_api("MSI: MsiGetFeatureUsage (chua ho tro)"); return 1605; }
+AW(MsiGetUserInfo) { log_api("MSI: MsiGetUserInfo (chua ho tro)"); return ~0u; }
+AW(MsiCollectUserInfo) { log_api("MSI: MsiCollectUserInfo (chua ho tro)"); return 1605; }
+AW(MsiSourceListAddSource) { log_api("MSI: MsiSourceListAddSource (chua ho tro)"); return 1605; }
+AW(MsiSourceListForceResolution) { log_api("MSI: MsiSourceListForceResolution (chua ho tro)"); return 1605; }
+AW(MsiDetermineApplicablePatches) { log_api("MSI: MsiDetermineApplicablePatches (chua ho tro)"); return 1619; }
+AW(MsiAdvertiseProduct) { log_api("MSI: MsiAdvertiseProduct (chua ho tro)"); return 1619; }
+AW(MsiUseFeature) { log_api("MSI: MsiUseFeature (chua ho tro)"); return ~0ull; }
+AW(MsiUseFeatureEx) { log_api("MSI: MsiUseFeatureEx (chua ho tro)"); return ~0ull; }
+AW(MsiGetComponentPath) { log_api("MSI: MsiGetComponentPath (chua ho tro)"); return ~0ull; }
+AW(MsiLocateComponent) { log_api("MSI: MsiLocateComponent (chua ho tro)"); return ~0ull; }
+AW(MsiProvideComponent) { log_api("MSI: MsiProvideComponent (chua ho tro)"); return 1605; }
+AW(MsiProvideQualifiedComponent) { log_api("MSI: MsiProvideQualifiedComponent (chua ho tro)"); return 1607; }
+AW(MsiGetShortcutTarget) { log_api("MSI: MsiGetShortcutTarget (chua ho tro)"); return 1627; }
+AW(MsiEnumProducts) { log_api("MSI: MsiEnumProducts (chua ho tro)"); return 259; }
+AW(MsiEnumProductsEx) { log_api("MSI: MsiEnumProductsEx (chua ho tro)"); return 259; }
+AW(MsiEnumRelatedProducts) { log_api("MSI: MsiEnumRelatedProducts (chua ho tro)"); return 259; }
+AW(MsiEnumFeatures) { log_api("MSI: MsiEnumFeatures (chua ho tro)"); return 1605; }
+AW(MsiEnumComponents) { log_api("MSI: MsiEnumComponents (chua ho tro)"); return 259; }
+AW(MsiEnumClients) { log_api("MSI: MsiEnumClients (chua ho tro)"); return 1607; }
+AW(MsiEnumPatches) { log_api("MSI: MsiEnumPatches (chua ho tro)"); return 259; }
+AW(MsiEnumPatchesEx) { log_api("MSI: MsiEnumPatchesEx (chua ho tro)"); return 259; }
+AW(MsiEnumComponentQualifiers) { log_api("MSI: MsiEnumComponentQualifiers (chua ho tro)"); return 1607; }
+AW(MsiGetProductCode) { log_api("MSI: MsiGetProductCode (chua ho tro)"); return 1607; }
+F(MsiCloseAllHandles) { log_api("MSI: MsiCloseAllHandles (chua ho tro)"); return 0; }
+F(MsiGetLastErrorRecord) { log_api("MSI: MsiGetLastErrorRecord (chua ho tro)"); return 0; }
+F(MsiDatabaseCommit) { log_api("MSI: MsiDatabaseCommit (chua ho tro)"); return 1627; }
+F(MsiGetLanguage) { log_api("MSI: MsiGetLanguage (chua ho tro)"); return 0; }
+F(MsiGetMode) { log_api("MSI: MsiGetMode (chua ho tro)"); return 0; }
+F(MsiProcessMessage) { log_api("MSI: MsiProcessMessage (chua ho tro)"); return ~0ull; }
+F(MsiSetMode) { log_api("MSI: MsiSetMode (chua ho tro)"); return 6; }
+static _Atomic u64 msi_cb; F(MsiSetExternalUIA) { return atomic_exchange(&msi_cb, arg(c, 0)); } F(MsiSetExternalUIW) { return atomic_exchange(&msi_cb, arg(c, 0)); } F(MsiSetExternalUIRecord) { if (P(u64, 3)) *P(u64, 3) = 0; return 0; }
 static u64 msi_hash(Cpu *c, bool w) { u32 *o = P(u32, 2); char f[1100]; size_t n; if (!o || o[0] != 20 || !str_in(arg(c, 0), w, f, sizeof f)) return 87; if (U32(1)) return 87; u8 *b = slurp(f, &n); if (!b) return 2; u8 x[104]; ADV("MD5Init", (u64)x); ADV("MD5Update", (u64)x, (u64)b, n); ADV("MD5Final", (u64)x); memcpy(o + 1, x + 88, 16); if (!n) memset(o + 1, 0, 16); free(b); return 0; }
 F(MsiGetFileHashA) { return msi_hash(c, false); } F(MsiGetFileHashW) { return msi_hash(c, true); }
 static u64 msi_ver(Cpu *c, bool w) { char f[1100]; u16 t[1100]; if (!str_in(arg(c, 0), w, f, sizeof f)) return 87; u32 z = 0, n = (u32)CALL("version", "GetFileVersionInfoSizeW", (u64)wide(f, t, 1100), (u64)&z); if (!n) return 1006 + 0 * z; u8 *b = proc_alloc(n + 16ull, true); u64 p = 0; u32 pl = 0; u16 root[2] = { '\\', 0 }; char v[64] = ""; if ((u32)CALL("version", "GetFileVersionInfoW", (u64)t, 0, n, (u64)b) && (u32)CALL("version", "VerQueryValueW", (u64)b, (u64)root, (u64)&p, (u64)&pl) && p) { u32 *x = (u32 *)p; snprintf(v, sizeof v, "%u.%u.%u.%u", x[2] >> 16, x[2] & 0xffff, x[3] >> 16, x[3] & 0xffff); } proc_free(b);
@@ -603,15 +583,11 @@ static const Api api_n2_dll[] = {
     { "setupapi", "SetupIterateCabinetW", f_SetupIterateCabinetW, NULL }, { "lz32", "LZOpenFileA", f_lz_LZOpenFileA, NULL }, { "lz32", "LZOpenFileW", f_lz_LZOpenFileW, NULL }, { "lz32", "LZRead", f_lz_LZRead, NULL },
     { "lz32", "LZSeek", f_lz_LZSeek, NULL }, { "lz32", "LZClose", f_lz_LZClose, NULL }, { "lz32", "LZCopy", f_lz_LZCopy, NULL }, { "lz32", "LZInit", f_lz_LZInit, NULL }, { "lz32", "LZStart", f_lz_LZStart, NULL },
     { "lz32", "LZDone", f_lz_LZDone, NULL }, { "lz32", "CopyLZFile", f_lz_CopyLZFile, NULL }, { "lz32", "GetExpandedNameA", f_lz_GetExpandedNameA, NULL }, { "lz32", "GetExpandedNameW", f_lz_GetExpandedNameW, NULL },
-    { "msi", "MsiInstallProductA", f_MsiInstallProductA, NULL }, { "msi", "MsiInstallProductW", f_MsiInstallProductW, NULL }, { "msi", "MsiOpenPackageA", f_MsiOpenPackageA, NULL },
-    { "msi", "MsiOpenPackageW", f_MsiOpenPackageW, NULL }, { "msi", "MsiOpenPackageExA", f_MsiOpenPackageExA, NULL }, { "msi", "MsiOpenPackageExW", f_MsiOpenPackageExW, NULL },
-    { "msi", "MsiVerifyPackageA", f_MsiVerifyPackageA, NULL }, { "msi", "MsiVerifyPackageW", f_MsiVerifyPackageW, NULL }, { "msi", "MsiOpenProductA", f_MsiOpenProductA, NULL },
-    { "msi", "MsiOpenProductW", f_MsiOpenProductW, NULL }, { "msi", "MsiConfigureProductA", f_MsiConfigureProductA, NULL }, { "msi", "MsiConfigureProductW", f_MsiConfigureProductW, NULL },
-    { "msi", "MsiConfigureProductExA", f_MsiConfigureProductExA, NULL }, { "msi", "MsiConfigureProductExW", f_MsiConfigureProductExW, NULL }, { "msi", "MsiReinstallProductA", f_MsiReinstallProductA, NULL },
-    { "msi", "MsiReinstallProductW", f_MsiReinstallProductW, NULL }, { "msi", "MsiReinstallFeatureA", f_MsiReinstallFeatureA, NULL }, { "msi", "MsiReinstallFeatureW", f_MsiReinstallFeatureW, NULL },
-    { "msi", "MsiConfigureFeatureA", f_MsiConfigureFeatureA, NULL }, { "msi", "MsiConfigureFeatureW", f_MsiConfigureFeatureW, NULL }, { "msi", "MsiGetProductInfoA", f_MsiGetProductInfoA, NULL },
-    { "msi", "MsiGetProductInfoW", f_MsiGetProductInfoW, NULL }, { "msi", "MsiGetProductInfoExA", f_MsiGetProductInfoExA, NULL }, { "msi", "MsiGetProductInfoExW", f_MsiGetProductInfoExW, NULL },
-    { "msi", "MsiGetProductPropertyA", f_MsiGetProductPropertyA, NULL }, { "msi", "MsiGetProductPropertyW", f_MsiGetProductPropertyW, NULL }, { "msi", "MsiIsProductElevatedA", f_MsiIsProductElevatedA, NULL },
+
+    { "msi", "MsiReinstallFeatureA", f_MsiReinstallFeatureA, NULL }, { "msi", "MsiReinstallFeatureW", f_MsiReinstallFeatureW, NULL },
+    { "msi", "MsiConfigureFeatureA", f_MsiConfigureFeatureA, NULL }, { "msi", "MsiConfigureFeatureW", f_MsiConfigureFeatureW, NULL },
+    { "msi", "MsiGetProductInfoExA", f_MsiGetProductInfoExA, NULL }, { "msi", "MsiGetProductInfoExW", f_MsiGetProductInfoExW, NULL },
+    { "msi", "MsiIsProductElevatedA", f_MsiIsProductElevatedA, NULL },
     { "msi", "MsiIsProductElevatedW", f_MsiIsProductElevatedW, NULL }, { "msi", "MsiApplyPatchA", f_MsiApplyPatchA, NULL }, { "msi", "MsiApplyPatchW", f_MsiApplyPatchW, NULL },
     { "msi", "MsiGetPatchInfoA", f_MsiGetPatchInfoA, NULL }, { "msi", "MsiGetPatchInfoW", f_MsiGetPatchInfoW, NULL }, { "msi", "MsiGetFeatureUsageA", f_MsiGetFeatureUsageA, NULL },
     { "msi", "MsiGetFeatureUsageW", f_MsiGetFeatureUsageW, NULL }, { "msi", "MsiGetUserInfoA", f_MsiGetUserInfoA, NULL }, { "msi", "MsiGetUserInfoW", f_MsiGetUserInfoW, NULL },
@@ -619,8 +595,8 @@ static const Api api_n2_dll[] = {
     { "msi", "MsiSourceListAddSourceW", f_MsiSourceListAddSourceW, NULL }, { "msi", "MsiSourceListForceResolutionA", f_MsiSourceListForceResolutionA, NULL },
     { "msi", "MsiSourceListForceResolutionW", f_MsiSourceListForceResolutionW, NULL }, { "msi", "MsiDetermineApplicablePatchesA", f_MsiDetermineApplicablePatchesA, NULL },
     { "msi", "MsiDetermineApplicablePatchesW", f_MsiDetermineApplicablePatchesW, NULL }, { "msi", "MsiAdvertiseProductA", f_MsiAdvertiseProductA, NULL }, { "msi", "MsiAdvertiseProductW", f_MsiAdvertiseProductW, NULL },
-    { "msi", "MsiQueryProductStateA", f_MsiQueryProductStateA, NULL }, { "msi", "MsiQueryProductStateW", f_MsiQueryProductStateW, NULL }, { "msi", "MsiQueryFeatureStateA", f_MsiQueryFeatureStateA, NULL },
-    { "msi", "MsiQueryFeatureStateW", f_MsiQueryFeatureStateW, NULL }, { "msi", "MsiUseFeatureA", f_MsiUseFeatureA, NULL }, { "msi", "MsiUseFeatureW", f_MsiUseFeatureW, NULL },
+
+    { "msi", "MsiUseFeatureA", f_MsiUseFeatureA, NULL }, { "msi", "MsiUseFeatureW", f_MsiUseFeatureW, NULL },
     { "msi", "MsiUseFeatureExA", f_MsiUseFeatureExA, NULL }, { "msi", "MsiUseFeatureExW", f_MsiUseFeatureExW, NULL }, { "msi", "MsiGetComponentPathA", f_MsiGetComponentPathA, NULL },
     { "msi", "MsiGetComponentPathW", f_MsiGetComponentPathW, NULL }, { "msi", "MsiLocateComponentA", f_MsiLocateComponentA, NULL }, { "msi", "MsiLocateComponentW", f_MsiLocateComponentW, NULL },
     { "msi", "MsiProvideComponentA", f_MsiProvideComponentA, NULL }, { "msi", "MsiProvideComponentW", f_MsiProvideComponentW, NULL }, { "msi", "MsiProvideQualifiedComponentA", f_MsiProvideQualifiedComponentA, NULL },
@@ -631,22 +607,14 @@ static const Api api_n2_dll[] = {
     { "msi", "MsiEnumComponentsW", f_MsiEnumComponentsW, NULL }, { "msi", "MsiEnumClientsA", f_MsiEnumClientsA, NULL }, { "msi", "MsiEnumClientsW", f_MsiEnumClientsW, NULL }, { "msi", "MsiEnumPatchesA", f_MsiEnumPatchesA, NULL },
     { "msi", "MsiEnumPatchesW", f_MsiEnumPatchesW, NULL }, { "msi", "MsiEnumPatchesExA", f_MsiEnumPatchesExA, NULL }, { "msi", "MsiEnumPatchesExW", f_MsiEnumPatchesExW, NULL },
     { "msi", "MsiEnumComponentQualifiersA", f_MsiEnumComponentQualifiersA, NULL }, { "msi", "MsiEnumComponentQualifiersW", f_MsiEnumComponentQualifiersW, NULL }, { "msi", "MsiGetProductCodeA", f_MsiGetProductCodeA, NULL },
-    { "msi", "MsiGetProductCodeW", f_MsiGetProductCodeW, NULL }, { "msi", "MsiSetInternalUI", f_MsiSetInternalUI, NULL }, { "msi", "MsiSetExternalUIA", f_MsiSetExternalUIA, NULL },
-    { "msi", "MsiSetExternalUIW", f_MsiSetExternalUIW, NULL }, { "msi", "MsiSetExternalUIRecord", f_MsiSetExternalUIRecord, NULL }, { "msi", "MsiEnableLogA", f_MsiEnableLogA, NULL },
-    { "msi", "MsiEnableLogW", f_MsiEnableLogW, NULL }, { "msi", "MsiCloseHandle", f_MsiCloseHandle, NULL }, { "msi", "MsiCloseAllHandles", f_MsiCloseAllHandles, NULL },
-    { "msi", "MsiGetLastErrorRecord", f_MsiGetLastErrorRecord, NULL }, { "msi", "MsiViewClose", f_MsiViewClose, NULL }, { "msi", "MsiViewFetch", f_MsiViewFetch, NULL }, { "msi", "MsiViewExecute", f_MsiViewExecute, NULL },
-    { "msi", "MsiDatabaseCommit", f_MsiDatabaseCommit, NULL }, { "msi", "MsiGetActiveDatabase", f_MsiGetActiveDatabase, NULL }, { "msi", "MsiCreateRecord", f_MsiCreateRecord, NULL },
-    { "msi", "MsiRecordGetInteger", f_MsiRecordGetInteger, NULL }, { "msi", "MsiGetLanguage", f_MsiGetLanguage, NULL }, { "msi", "MsiGetMode", f_MsiGetMode, NULL }, { "msi", "MsiProcessMessage", f_MsiProcessMessage, NULL },
-    { "msi", "MsiSetMode", f_MsiSetMode, NULL }, { "msi", "MsiOpenDatabaseA", f_MsiOpenDatabaseA, NULL }, { "msi", "MsiOpenDatabaseW", f_MsiOpenDatabaseW, NULL }, { "msi", "MsiDatabaseOpenViewA", f_MsiDatabaseOpenViewA, NULL },
-    { "msi", "MsiDatabaseOpenViewW", f_MsiDatabaseOpenViewW, NULL }, { "msi", "MsiGetPropertyA", f_MsiGetPropertyA, NULL }, { "msi", "MsiGetPropertyW", f_MsiGetPropertyW, NULL },
-    { "msi", "MsiSetPropertyA", f_MsiSetPropertyA, NULL }, { "msi", "MsiSetPropertyW", f_MsiSetPropertyW, NULL }, { "msi", "MsiDoActionA", f_MsiDoActionA, NULL }, { "msi", "MsiDoActionW", f_MsiDoActionW, NULL },
-    { "msi", "MsiEvaluateConditionA", f_MsiEvaluateConditionA, NULL }, { "msi", "MsiEvaluateConditionW", f_MsiEvaluateConditionW, NULL }, { "msi", "MsiGetTargetPathA", f_MsiGetTargetPathA, NULL },
-    { "msi", "MsiGetTargetPathW", f_MsiGetTargetPathW, NULL }, { "msi", "MsiSetTargetPathA", f_MsiSetTargetPathA, NULL }, { "msi", "MsiSetTargetPathW", f_MsiSetTargetPathW, NULL },
-    { "msi", "MsiGetSourcePathA", f_MsiGetSourcePathA, NULL }, { "msi", "MsiGetSourcePathW", f_MsiGetSourcePathW, NULL }, { "msi", "MsiRecordGetStringA", f_MsiRecordGetStringA, NULL },
-    { "msi", "MsiRecordGetStringW", f_MsiRecordGetStringW, NULL }, { "msi", "MsiRecordSetStringA", f_MsiRecordSetStringA, NULL }, { "msi", "MsiRecordSetStringW", f_MsiRecordSetStringW, NULL },
-    { "msi", "MsiGetSummaryInformationA", f_MsiGetSummaryInformationA, NULL }, { "msi", "MsiGetSummaryInformationW", f_MsiGetSummaryInformationW, NULL }, { "msi", "MsiFormatRecordA", f_MsiFormatRecordA, NULL },
-    { "msi", "MsiFormatRecordW", f_MsiFormatRecordW, NULL }, { "msi", "MsiRecordSetInteger", f_MsiRecordSetInteger, NULL }, { "msi", "MsiRecordReadStream", f_MsiRecordReadStream, NULL },
-    { "msi", "MsiRecordDataSize", f_MsiRecordDataSize, NULL }, { "msi", "MsiRecordIsNull", f_MsiRecordIsNull, NULL }, { "msi", "MsiRecordGetFieldCount", f_MsiRecordGetFieldCount, NULL },
+    { "msi", "MsiGetProductCodeW", f_MsiGetProductCodeW, NULL }, { "msi", "MsiSetExternalUIA", f_MsiSetExternalUIA, NULL },
+    { "msi", "MsiSetExternalUIW", f_MsiSetExternalUIW, NULL }, { "msi", "MsiSetExternalUIRecord", f_MsiSetExternalUIRecord, NULL },
+    { "msi", "MsiCloseAllHandles", f_MsiCloseAllHandles, NULL },
+    { "msi", "MsiGetLastErrorRecord", f_MsiGetLastErrorRecord, NULL },
+    { "msi", "MsiDatabaseCommit", f_MsiDatabaseCommit, NULL },
+    { "msi", "MsiGetLanguage", f_MsiGetLanguage, NULL }, { "msi", "MsiGetMode", f_MsiGetMode, NULL }, { "msi", "MsiProcessMessage", f_MsiProcessMessage, NULL },
+    { "msi", "MsiSetMode", f_MsiSetMode, NULL },
+
     { "msi", "MsiGetFileHashA", f_MsiGetFileHashA, NULL }, { "msi", "MsiGetFileHashW", f_MsiGetFileHashW, NULL }, { "msi", "MsiGetFileVersionA", f_MsiGetFileVersionA, NULL },
     { "msi", "MsiGetFileVersionW", f_MsiGetFileVersionW, NULL }, { "mpr", "WNetAddConnectionA", f_WNetAddConnectionA, NULL }, { "mpr", "WNetAddConnectionW", f_WNetAddConnectionW, NULL },
     { "mpr", "WNetAddConnection2A", f_WNetAddConnection2A, NULL }, { "mpr", "WNetAddConnection2W", f_WNetAddConnection2W, NULL }, { "mpr", "WNetAddConnection3A", f_WNetAddConnection3A, NULL },
