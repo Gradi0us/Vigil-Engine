@@ -107,10 +107,10 @@ static bool clamp_min(int tid, u32 v) { SchedAttr a = { .size = sizeof a, .flags
 #endif
 static _Atomic unsigned core_epoch;
 // ---- Chọn vai và nhân. Các hàm này chỉ dùng dữ liệu đầu vào. ----
-enum Role { GAME, WORKER, BACKGROUND, MAIN, FREE }; // FREE: hệ thống không cho đọc danh sách nhân, để yên
+enum Role { GAME, WORKER, BACKGROUND, MAIN, HEAVY, FREE }; // FREE: hệ thống không cho đọc danh sách nhân, để yên
 typedef struct { int current, pending; unsigned changes; } Choice;
 typedef struct { int count, tier[CPU_SETSIZE]; } Tiers;
-typedef struct { cpu_set_t main, worker, background; } Masks;
+typedef struct { cpu_set_t main, wide, strong, worker, background; } Masks; // main: nhân mạnh nhất; wide: chỗ né khi nhân ấy bị hệ thống chiếm; strong: các nhân mạnh kế tiếp cho luồng nặng
 
 static Tiers tiers_of(const double *power, int n) {
     Tiers t = {0};
@@ -132,11 +132,12 @@ static void nominate(Choice *c, int next) {
         c->pending = -1;
     }
 }
-static void choose_cpu(Choice *c, const double *power, int n) {
+// Xếp hạng theo sức nhân máy khai, không theo xung đang chạy: nhân đỉnh có đệm lớn và IPC cao hơn hẳn,
+// hạ xung vì nóng nó vẫn nhanh hơn nhân giữa (đo trên C1: mã đọc bộ nhớ và rẽ nhánh nhanh gấp 1,6 đến 2 lần).
+static int strongest_cpu(const double *power, int n) {
     int best = 0;
     for (int i = 1; i < n; i++) if (power[i] > power[best]) best = i;
-    if (c->current < 0) c->current = best;
-    nominate(c, power[best] * 100 > power[c->current] * 115 ? best : -1);
+    return best;
 }
 typedef struct { int tid; u64 ns; } Winner;
 static void compete(Winner *w, enum Role role, int tid, u64 ns) {
@@ -151,16 +152,20 @@ static bool make_masks(Masks *m, const Tiers *t, int n, int cpu) {
     for (int i = 0; i < n; i++) count += t->tier[i] == top;
     const int low = count == 1 && top + 1 < t->count ? top + 1 : top; // một nhân đỉnh + tầng vừa + tầng yếu: việc nền chỉ ở tầng yếu
     for (int i = 0; i < n; i++) {
-        if (t->tier[i] == top || (count == 1 && t->tier[i] == top + 1)) CPU_SET(i, &m->main); // cả tầng, để còn chỗ né khi nhân bị hệ thống chiếm
+        if (t->tier[i] == top || (count == 1 && t->tier[i] == top + 1)) CPU_SET(i, &m->wide);
+        if (count == 1 ? i == cpu : t->tier[i] == top) CPU_SET(i, &m->main); // nhiều nhân mạnh ngang nhau thì để hệ thống tự chọn
         if (i != cpu) CPU_SET(i, &m->worker);
         if (t->tier[i] > low) CPU_SET(i, &m->background);
     }
+    m->strong = m->wide;
+    CPU_CLR(cpu, &m->strong);
     return true;
 }
 static const cpu_set_t *role_mask(const Masks *m, enum Role role, bool loading, bool reserved) {
     if (role == FREE) return NULL;
     if (role == BACKGROUND) return loading ? NULL : &m->background;
     if (role == MAIN) return &m->main;
+    if (role == HEAVY && CPU_COUNT(&m->strong)) return &m->strong;
     return reserved ? &m->worker : NULL;
 }
 
@@ -170,8 +175,8 @@ typedef struct Member {
     int tid, old_nice;
     enum Role role;
     cpu_set_t old, applied;
-    u64 previous;
-    bool sampled, moved, lowered, clamped;
+    u64 previous, spent; // spent: ns CPU trong kỳ đo vừa rồi
+    bool sampled, heavy, moved, lowered, clamped;
 } Member;
 static pthread_mutex_t role_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_key_t member_key;
@@ -179,10 +184,12 @@ static bool key_ok;
 static __thread Member *mine;
 static Member *members;
 static cpu_set_t initial;
-static bool have_initial, running, active, loading, requested, main_busy;
+static bool have_initial, running, active, loading, requested;
+static i64 crowded_until; // nhân đỉnh đang bị việc khác giành: cho luồng chính sang nhân mạnh kế tiếp tới lúc này
 static _Atomic unsigned moved_count;
 static _Atomic i64 shown_at;
-static Choice primary = {-1,-1,0}, fastest = {-1,-1,0};
+static Choice primary = {-1,-1,0};
+static int fastest = -1;
 static Masks masks;
 static char tier_text[256] = "-";
 
@@ -221,9 +228,11 @@ static void move_member(Member *r, const cpu_set_t *mask) {
     r->applied = set;
 }
 static void position(Member *r) {
-    enum Role role = r->tid == primary.current ? MAIN : r->role;
+    enum Role role = r->tid == primary.current ? MAIN : r->role == GAME && r->heavy ? HEAVY : r->role;
     bool enable = active && r->role != FREE;
-    move_member(r, enable ? role_mask(&masks, role, loading, primary.current >= 0) : NULL);
+    const cpu_set_t *mask = role_mask(&masks, role, loading, primary.current >= 0);
+    if (role == MAIN && crowded_until) mask = &masks.wide;
+    move_member(r, enable ? mask : NULL);
     if (enable && role == BACKGROUND && !r->lowered) {
         errno = 0;
         r->old_nice = getpriority(PRIO_PROCESS, r->tid);
@@ -287,107 +296,85 @@ static void core_follow(void) {
     pthread_mutex_unlock(&role_mu);
 }
 
-// Giữ fd của trần xung, mỗi hai giây chỉ đọc lại giá trị.
-typedef struct { double capacity, max; int fd, now_fd; double seen; i64 seen_at; } Core; // seen: xung thật lúc luồng chính bận trên nhân này
-static int probe_roles(Core *cores, double *power, Tiers *tiers) {
+static int probe_roles(double *power, Tiers *tiers) {
     const char *base = getenv("VIGIL_CPU_DIR");
     if (!base) base = "/sys/devices/system/cpu";
     int n = 0;
     bool use_freq = false;
+    double max[CPU_SETSIZE];
     for (; n < CPU_SETSIZE; n++) {
         char path[512];
         snprintf(path, sizeof path, "%s/cpu%d/cpu_capacity", base, n);
-        long cap = read_long(path);
+        power[n] = (double)read_long(path);
         snprintf(path, sizeof path, "%s/cpu%d/cpufreq/cpuinfo_max_freq", base, n);
-        long max = read_long(path);
-        if (cap <= 0 && max <= 0) break;
-        if (cap <= 0) use_freq = true;
-        cores[n] = (Core){ .capacity = cap, .max = max, .fd = -1, .now_fd = -1 };
+        max[n] = (double)read_long(path);
+        if (power[n] <= 0 && max[n] <= 0) break;
+        if (power[n] <= 0) use_freq = true;
     }
     for (int i = 0; i < n; i++) {
-        if (use_freq) cores[i].capacity = cores[i].max;
-        if (cores[i].capacity <= 0) return 0;
-        power[i] = cores[i].capacity;
+        if (use_freq) power[i] = max[i];
+        if (power[i] <= 0) return 0;
     }
     *tiers = tiers_of(power, n);
-    if (n < 4 || tiers->count < 2) return n;
-    for (int i = 0; i < n; i++) if (cores[i].max > 0) {
-        char path[512];
-        snprintf(path, sizeof path, "%s/cpu%d/cpufreq/scaling_max_freq", base, i);
-        cores[i].fd = open(path, O_RDONLY | O_CLOEXEC);
-        if (cores[i].fd >= 0) continue;
-        snprintf(path, sizeof path, "%s/cpu%d/cpufreq/scaling_cur_freq", base, i); // có máy giấu trần xung: đo xung đang chạy thay vào
-        cores[i].now_fd = open(path, O_RDONLY | O_CLOEXEC);
-    }
     return n;
 }
-static double effective(Core c, long limit) {
-    return limit > 0 && c.max > 0 ? c.capacity * limit / c.max : c.capacity;
+// ns luồng đã sẵn sàng chạy mà phải xếp hàng đợi nhân
+static u64 queue_ns(int tid) {
+    char path[64]; unsigned long long run = 0, wait = 0;
+    snprintf(path, sizeof path, "/proc/self/task/%d/schedstat", tid);
+    FILE *f = fopen(path, "re");
+    if (!f) return 0;
+    if (fscanf(f, "%llu %llu", &run, &wait) != 2) wait = 0;
+    fclose(f);
+    return wait;
 }
-static long fd_long(int fd) {
-    char buf[32];
-    ssize_t len = fd < 0 ? -1 : pread(fd, buf, sizeof buf - 1, 0);
-    if (len <= 0) return -1;
-    buf[len] = 0;
-    return strtol(buf, NULL, 10);
-}
-static void read_power(Core *cores, double *power, int n, i64 now) {
-    for (int i = 0; i < n; i++) {
-        const bool fresh = cores[i].seen > 0 && now - cores[i].seen_at < 60000000000ll; // quá một phút thì coi như đã nguội, thử lại
-        power[i] = effective(cores[i], cores[i].fd >= 0 ? fd_long(cores[i].fd) : fresh ? (long)cores[i].seen : -1);
-    }
-}
-// Gom xung của nhân đang chạy luồng chính. Chỉ tin khi luồng ấy bận: rảnh thì máy hạ xung cho đỡ pin, không phải vì nóng
-typedef struct { double sum; int count; } Clock;
-static int running_on(int tid) {
-    char path[64], buf[512];
-    snprintf(path, sizeof path, "/proc/self/task/%d/stat", tid);
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return -1;
-    ssize_t len = read(fd, buf, sizeof buf - 1);
-    close(fd);
-    if (len <= 0) return -1;
-    buf[len] = 0;
-    char *p = strrchr(buf, ')');
-    for (int field = 2; p && field < 39; field++) p = strchr(p + 1, ' ');
-    return p ? atoi(p + 1) : -1;
-}
-static void clock_done(Core *cores, Clock *clocks, int n, i64 now) {
-    for (int i = 0; i < n; i++) {
-        if (clocks[i].count >= 10) for (int k = 0; k < n; k++) // nhân cùng cụm chạy chung một xung
-            if (cores[k].capacity == cores[i].capacity && cores[k].max == cores[i].max) { cores[k].seen = clocks[i].sum / clocks[i].count; cores[k].seen_at = now; }
-        clocks[i] = (Clock){0};
+// Chờ quá 1/8 thời gian thì nới sang các nhân mạnh trong 5 giây rồi thử ghim lại
+static bool crowded(u64 waited, i64 span) { return waited > (u64)span / 8; }
+// Các luồng nặng nhất sau luồng chính, nhiều nhất bằng số nhân mạnh còn lại. Vào từ 35%, ra dưới 20%, để không đổi chỗ liên tục
+static void pick_heavy(i64 span, int room) {
+    for (Member *r = members; r; r = r->next)
+        if (r->role != GAME || r->tid == primary.current || r->spent * 100 < (u64)span * (r->heavy ? 20 : 35)) r->heavy = false; else r->heavy = true;
+    for (;;) {
+        int count = 0; Member *least = NULL;
+        for (Member *r = members; r; r = r->next) if (r->heavy) { count++; if (!least || r->spent < least->spent) least = r; }
+        if (count <= room) break;
+        least->heavy = false;
     }
 }
 static void sample_threads(bool first, i64 span) {
     Winner winner = {-1,0};
     for (Member *r = members; r; r = r->next) if (r->role == GAME) {
+        r->spent = 0;
         struct timespec t;
         clockid_t clock = (clockid_t)(~(u32)r->tid << 3 | 6);
         if (clock_gettime(clock, &t)) { r->sampled = false; continue; }
         u64 ns = t.tv_sec * 1000000000ull + t.tv_nsec;
-        if (!first && r->sampled && ns > r->previous) compete(&winner, r->role, r->tid, ns - r->previous);
+        if (!first && r->sampled && ns > r->previous) { r->spent = ns - r->previous; compete(&winner, r->role, r->tid, r->spent); }
         r->previous = ns;
         r->sampled = true;
     }
     nominate(&primary, winner.tid);
-    main_busy = !first && winner.tid >= 0 && winner.tid == primary.current && winner.ns * 10 > (u64)span * 7;
+    pick_heavy(span, CPU_COUNT(&masks.strong));
+    static int queue_tid = -1; static u64 queue_was;
+    const u64 queued = primary.current >= 0 ? queue_ns(primary.current) : 0;
+    const i64 now = mono();
+    if (!first && queue_tid == primary.current && queued > queue_was && crowded(queued - queue_was, span)) crowded_until = now + 5000000000ll;
+    else if (now >= crowded_until) crowded_until = 0;
+    queue_tid = primary.current; queue_was = queued;
     if (!first) opt_count(OPT_SYNC_ROLE, 0);
 }
 static void stop_roles(void) {
     active = false;
-    primary.current = primary.pending = fastest.current = fastest.pending = -1;
+    primary.current = primary.pending = -1; crowded_until = 0;
     for (Member *r = members; r; r = r->next) position(r);
     atomic_fetch_add(&core_epoch, 1);
 }
 static void *role_loop(void *unused) {
     (void)unused;
-    Core cores[CPU_SETSIZE];
     double power[CPU_SETSIZE] = {0};
     Tiers tiers = {0};
-    Clock clocks[CPU_SETSIZE] = {0};
     role_background();
-    int n = probe_roles(cores, power, &tiers);
+    int n = probe_roles(power, &tiers);
     pthread_mutex_lock(&role_mu);
     size_t used = 0;
     for (int k = 1; k <= tiers.count && used < sizeof tier_text; k++) {
@@ -395,33 +382,12 @@ static void *role_loop(void *unused) {
         for (int i = 0; i < n; i++) size += tiers.tier[i] == k;
         used += snprintf(tier_text + used, sizeof tier_text - used, "%s%d", k == 1 ? "" : "+", size);
     }
-    i64 sample_at = 0, power_at = 0;
+    if (n >= 4 && tiers.count >= 2) { fastest = strongest_cpu(power, n); make_masks(&masks, &tiers, n, fastest); }
+    i64 sample_at = 0;
     while (opt_on(OPT_SYNC_ROLE) && n >= 4 && tiers.count >= 2) {
         i64 now = mono();
         bool update = false;
-        if (!active) sample_at = power_at = 0;
-        const int busy_tid = active && main_busy ? primary.current : -1;
-        pthread_mutex_unlock(&role_mu);
-        const int on = busy_tid < 0 ? -1 : running_on(busy_tid);
-        const long hz = on >= 0 && on < n ? fd_long(cores[on].now_fd) : -1;
-        if (hz > 0) { clocks[on].sum += (double)hz; clocks[on].count++; }
-        pthread_mutex_lock(&role_mu);
-        if (now >= power_at) {
-            pthread_mutex_unlock(&role_mu);
-            clock_done(cores, clocks, n, now);
-            read_power(cores, power, n, now);
-            pthread_mutex_lock(&role_mu);
-            if (!opt_on(OPT_SYNC_ROLE)) break;
-            if (!active) sample_at = 0;
-            int old = fastest.current;
-            choose_cpu(&fastest, power, n);
-            if (old != fastest.current) {
-                Tiers live = tiers_of(power, n);
-                make_masks(&masks, live.count > 1 ? &live : &tiers, n, fastest.current);
-                update = true;
-            }
-            power_at = now + 2000000000ll;
-        }
+        if (!active) sample_at = 0;
         if (now >= sample_at) {
             sample_threads(!active, sample_at ? now - sample_at + 1000000000ll : 1000000000ll);
             sample_at = now + 1000000000ll;
@@ -441,10 +407,6 @@ static void *role_loop(void *unused) {
     if (active) stop_roles();
     running = false;
     pthread_mutex_unlock(&role_mu);
-    for (int i = 0; i < n; i++) {
-        if (cores[i].fd >= 0) close(cores[i].fd);
-        if (cores[i].now_fd >= 0) close(cores[i].now_fd);
-    }
     return NULL;
 }
 void role_refresh(void) {
@@ -682,7 +644,7 @@ i64 frame_next_time(i64 now, i64 period) {
 void frame_report(FILE *f) {
     pthread_mutex_lock(&role_mu);
     fprintf(f, "nhip.vai: tầng %s, CHINH tid=%d, đổi luồng %u, đổi nhân %u\n",
-            tier_text, primary.current, primary.changes, fastest.changes);
+            tier_text, primary.current, primary.changes, fastest);
     pthread_mutex_unlock(&role_mu);
     opt_unit(OPT_SYNC_PACE, "µs giữ khung");
     pthread_mutex_lock(&mu);

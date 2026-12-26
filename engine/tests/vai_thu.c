@@ -6,13 +6,12 @@ char vg_root[1024]; bool wow_on;
 
 static void check_layout(double *power, int n, int top, int main_count, int bg_count) {
     Tiers t = tiers_of(power, n);
-    Choice c = {-1,-1,0};
-    choose_cpu(&c, power, n);
+    int best = strongest_cpu(power, n);
     Masks m;
-    bool enabled = make_masks(&m, &t, n, c.current);
+    bool enabled = make_masks(&m, &t, n, best);
     assert(enabled == (top >= 0));
     if (!enabled) return;
-    assert(c.current == top && CPU_ISSET(top, &m.main));
+    assert(best == top && CPU_ISSET(top, &m.main));
     assert(CPU_COUNT(&m.main) == main_count);
     assert(CPU_COUNT(&m.worker) == n - 1 && !CPU_ISSET(top, &m.worker));
     assert(CPU_COUNT(&m.background) == bg_count && !CPU_ISSET(top, &m.background));
@@ -29,7 +28,7 @@ int main(void) {
     double pair[] = {500,500,500,500,500,500,900,900};
     double equal[] = {800,800,800,800,800,800,800,800};
     double tiny[] = {400,900};
-    check_layout(triple, 8, 7, 4, 4);
+    check_layout(triple, 8, 7, 1, 4);
     check_layout(dual, 8, 4, 4, 4);
     check_layout(pair, 8, 6, 2, 6);
     check_layout(equal, 8, -1, 0, 0);
@@ -38,32 +37,27 @@ int main(void) {
     Tiers t = tiers_of(edge, 4);
     assert(t.count == 2 && t.tier[0] == 2 && t.tier[1] == 1);
 
-    Choice c = {-1,-1,0};
-    choose_cpu(&c, triple, 8);
-    Core big = { .capacity = 1000, .max = 3000, .fd = -1, .now_fd = -1 };
-    triple[7] = effective(big, 2100);
-    for (int i = 0; i < 3; i++) choose_cpu(&c, triple, 8);
-    assert(c.current == 7);
-    triple[7] = effective(big, 1800);
-    choose_cpu(&c, triple, 8); assert(c.current == 7);
-    choose_cpu(&c, triple, 8); assert(c.current == 4);
-    check_layout(triple, 8, 4, 3, 5);
-    triple[7] = effective(big, 3000);
-    choose_cpu(&c, triple, 8); assert(c.current == 4);
-    choose_cpu(&c, triple, 8); assert(c.current == 7 && c.changes == 2);
+    // Sức nhân do máy khai, không đọc xung đang chạy: nhân đỉnh hạ xung vẫn đứng đầu
+    double real[] = {533,533,533,533,871,871,896,1024};
+    check_layout(real, 8, 7, 1, 4);
+    t = tiers_of(real, 8);
+    make_masks(&masks, &t, 8, 7);
+    assert(CPU_COUNT(&masks.wide) == 4 && CPU_COUNT(&masks.strong) == 3 && !CPU_ISSET(7, &masks.strong) && !CPU_ISSET(3, &masks.strong));
+    assert(role_mask(&masks, HEAVY, false, true) == &masks.strong);
+    assert(!crowded(100000000, 1000000000) && crowded(200000000, 1000000000));
+    (void)queue_ns((int)syscall(SYS_gettid));
 
-    // Máy giấu trần xung: nhân đỉnh đo được 1,5 trên 4,2 GHz thì phải nhường tầng dưới, một phút sau thử lại
-    Core hot[8]; Clock clocks[8] = {0}; double live[8];
-    for (int i = 0; i < 8; i++) hot[i] = (Core){ .capacity = i < 4 ? 477 : i < 7 ? 871 : 1024, .max = i < 4 ? 2700 : i < 7 ? 3500 : 4210, .fd = -1, .now_fd = -1 };
-    read_power(hot, live, 8, 1); assert(live[7] == 1024 && live[4] == 871);
-    clocks[7] = (Clock){ 1500 * 40, 40 }; clocks[5] = (Clock){ 100 * 3, 3 }; // quá ít mẫu thì bỏ
-    clock_done(hot, clocks, 8, 1); read_power(hot, live, 8, 2);
-    assert(live[7] < 370 && live[5] == 871 && !clocks[7].count);
-    c = (Choice){7,-1,0}; choose_cpu(&c, live, 8); choose_cpu(&c, live, 8); assert(c.current == 4);
-    clocks[5] = (Clock){ 2400 * 40, 40 }; clock_done(hot, clocks, 8, 3); read_power(hot, live, 8, 4);
-    assert(live[4] == live[6] && live[4] < 600); choose_cpu(&c, live, 8); choose_cpu(&c, live, 8); assert(c.current == 4);
-    read_power(hot, live, 8, 60000000002ll); assert(live[7] == 1024);
-    assert(running_on((int)syscall(SYS_gettid)) >= 0);
+    // Bốn luồng nặng tranh ba chỗ, luồng chính không tính, luồng nhẹ và việc nền đứng ngoài
+    Member m[7] = {{0}};
+    u64 load[] = {90,80,40,60,50,30,99};
+    for (int i = 0; i < 7; i++) m[i] = (Member){ .next = i < 6 ? &m[i + 1] : NULL, .tid = 100 + i, .role = i == 6 ? BACKGROUND : GAME, .spent = load[i] * 10000000 };
+    members = m; primary.current = 100;
+    pick_heavy(1000000000, 3);
+    assert(!m[0].heavy && m[1].heavy && !m[2].heavy && m[3].heavy && m[4].heavy && !m[5].heavy && !m[6].heavy);
+    m[4].spent = 250000000; pick_heavy(1000000000, 4); assert(m[4].heavy && m[2].heavy); // chưa dưới 20% thì giữ chỗ
+    m[4].spent = 150000000; pick_heavy(1000000000, 4); assert(!m[4].heavy);
+    pick_heavy(1000000000, 0); assert(!m[1].heavy && !m[3].heavy);
+    members = NULL; primary = (Choice){-1,-1,0};
 
     Choice lead = {-1,-1,0};
     int sequence[] = {1,1,2,1,2,1,2,2};
