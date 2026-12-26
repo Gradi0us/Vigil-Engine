@@ -44,12 +44,22 @@ object Store {
         prefs(c).edit().putString("opt.hinh.net", level.toString()).apply()
         Engine.optSet("hinh.net", level)
     }
-    fun optChoice(c: Context, name: String): Boolean? = prefs(c).getString("opt.$name", null)?.let { it == "1" }
+    fun compression(c: Context): Int = when (val v = prefs(c).all["opt.gpu.astc"]) {
+        true -> 1
+        else -> v?.toString()?.toIntOrNull()?.takeIf { it in 0..3 } ?: 0
+    }
+    fun setCompression(c: Context, level: Int) {
+        require(level in 0..3)
+        prefs(c).edit().apply {
+            if (level == 0) remove("opt.gpu.astc") else putString("opt.gpu.astc", level.toString())
+        }.apply()
+    }
+    fun optChoice(c: Context, name: String): Boolean? = if (name == "gpu.astc") compression(c).takeIf { it > 0 }?.let { true } else prefs(c).getString("opt.$name", null)?.let { it == "1" }
     fun setOpt(c: Context, name: String, on: Boolean?) { prefs(c).edit().apply { if (on == null) remove("opt.$name") else putString("opt.$name", if (on) "1" else "0") }.apply() }
     /** Mức hiệu năng cao: engine tự biết gồm những công tắc nào. Công tắc chỉnh riêng đứng sau nên vẫn thắng. */
     fun fast(c: Context): Boolean = prefs(c).getBoolean("cao", false)
     fun setFast(c: Context, on: Boolean) { prefs(c).edit().putBoolean("cao", on).apply() }
-    fun optString(c: Context): String = (if (fast(c)) listOf("cao") else emptyList()).plus(prefs(c).all.keys.filter { it.startsWith("opt.") }.sorted().joinToString(";") { "${it.substring(4)}=${prefs(c).getString(it, "0")}" }).filter { it.isNotEmpty() }.joinToString(";")
+    fun optString(c: Context): String = (if (fast(c)) listOf("cao") else emptyList()).plus(prefs(c).all.keys.filter { it.startsWith("opt.") }.sorted().joinToString(";") { if (it == "opt.gpu.astc") "gpu.astc=${compression(c)}" else "${it.substring(4)}=${prefs(c).getString(it, "0")}" }).filter { it.isNotEmpty() }.joinToString(";")
 
     /** Biến môi trường cho một lần chạy. Phần gõ tay đứng sau nên thắng. */
     fun env(c: Context): LinkedHashMap<String, String> {

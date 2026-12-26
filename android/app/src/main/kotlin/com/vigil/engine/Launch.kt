@@ -8,8 +8,8 @@ object Launch {
     @JvmStatic fun fast(c: Context) = Store.fast(c)
     @JvmStatic fun setFast(c: Context, on: Boolean) = Store.setFast(c, on)
     // gpu.astc: giảm nhẹ chất lượng ảnh nên chỉ người dùng mới được bật
-    @JvmStatic fun small(c: Context) = Store.optChoice(c, "gpu.astc") == true
-    @JvmStatic fun setSmall(c: Context, on: Boolean) = Store.setOpt(c, "gpu.astc", if (on) true else null)
+    @JvmStatic fun small(c: Context) = Store.compression(c) > 0
+    @JvmStatic fun setSmall(c: Context, on: Boolean) = Store.setCompression(c, if (on) maxOf(1, Store.compression(c)) else 0)
 
     private fun write(c: Context, env: Map<String, String>, to: File) {
         val tmp = File.createTempFile("run", ".tmp", c.filesDir)
