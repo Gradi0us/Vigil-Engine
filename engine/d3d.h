@@ -119,6 +119,7 @@ typedef struct {
     bool float_controls;                            // driver nhận SignedZeroInfNanPreserve 32 bit
     bool xfb; const void *so_decl; u32 so_count; u32 so_stride[4]; int so_raster; // stream output: D3D11_SO_DECLARATION_ENTRY[]
     u32 spec[8];                                    // riêng cho từng bộ dịch. DXBC: [0] = 1 là dual source (SV_Target1 thành Index 1), [1] = 1 là driver thiếu StorageImageReadWithoutFormat, [2] = 1 là buffer thô/cấu trúc có độ lệch byte (hỏi locate với counter 2, 3), [3] = số mẫu của đích vẽ, [4] = hàng vào PS theo từng primitive. D3D9: xem d3d_sm3.h
+    const u32 *class_tables; u32 class_count;
 } ShOpts;
 typedef struct { char name[32]; u8 index, reg, mask, used, sysval, type, stream; } ShElem; // type: 1 uint, 2 int, 3 float. sysval: số D3D_NAME (1 POSITION, 2 CLIP, 3 CULL, 4 RT_INDEX, 5 VP_INDEX, 6 VERTEXID, 8 INSTANCEID, 64 TARGET, 65 DEPTH, 66 COVERAGE...)
 typedef struct {
@@ -151,7 +152,7 @@ GTex *gtex_new(Dev *d, const GTexDesc *t, const GInit *init /* layers x mips, ho
 VkImage gtex_image(GTex *t);
 // Một view cho mọi việc: SRV, UAV, RTV, DSV. viewType, fmt, dải mip và lớp. aspect 0: tự suy.
 typedef struct { GTex *tex; VkImageViewType type; VkFormat fmt; VkComponentMapping map; u32 mip, mips, layer, layers; VkImageAspectFlags aspect; bool read_depth, read_stencil; // DSV chỉ đọc
-                 GBuf *buf; u64 off, size; u32 stride; GBuf *counter; u64 counter_off; } GViewDesc; // buf: khi view nhìn buffer; fmt != 0 là typed
+                 GBuf *buf; u64 off, size; u32 stride; GBuf *counter; u64 counter_off; float min_lod; } GViewDesc; // buf: khi view nhìn buffer; fmt != 0 là typed
 GView *gview_new(Dev *d, const GViewDesc *v, u32 use); void gview_free(GView *v);
 GSamp *gsamp_new(Dev *d, const VkSamplerCreateInfo *i, const float border[4]); void gsamp_free(GSamp *s);
 // Shader của máy vẽ: đã dịch bằng gfx_opts() dưới đây, nên chỗ đặt tài nguyên theo quy ước chung: set 0, binding = gfx_slot(...)

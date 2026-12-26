@@ -97,7 +97,7 @@ enum { ST_PLACED_FEATURES = 1000272000, ST_PLACED_PROPS = 1000272001, ST_PLACED_
 typedef struct { VkStructureType sType; void *pNext; VkDeviceSize align; } PlacedProps; typedef struct { VkStructureType sType; const void *pNext; void *at; } PlacedInfo;
 // Phần mở rộng thêm cho D3D, ở mọi phiên bản. need: ô nào phải có thì mới bật (mặt nạ bit)
 typedef struct { const char *ext; VkStructureType type; u16 n; u32 need; } ExtRow;
-enum { X_XFB, X_CLIP, X_BORDER, X_DIVISOR, X_ROBUST2, X_MUTABLE, X_COND, X_DYN3, X_PRIO, X_PAGE, X_PLACED };
+enum { X_XFB, X_CLIP, X_BORDER, X_DIVISOR, X_ROBUST2, X_MUTABLE, X_COND, X_DYN3, X_PRIO, X_PAGE, X_PLACED, X_MAINT5, X_GENERATED };
 static const ExtRow rows_ext[] = {
     [X_XFB] = { "VK_EXT_transform_feedback", VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT, 2, 1 },
     [X_CLIP] = { "VK_EXT_depth_clip_enable", VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT, 1, 1 },
@@ -110,6 +110,8 @@ static const ExtRow rows_ext[] = {
     [X_PRIO] = { "VK_EXT_memory_priority", VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT, 1, 1 },
     [X_PAGE] = { "VK_EXT_pageable_device_local_memory", VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PAGEABLE_DEVICE_LOCAL_MEMORY_FEATURES_EXT, 1, 1 },
     [X_PLACED] = { "VK_EXT_map_memory_placed", (VkStructureType)ST_PLACED_FEATURES, 3, 1 }, // chỉ cho chương trình 32 bit, và chỉ khi đặt VIGIL_VK_PLACED=1: chưa thử được trên driver nào có nó
+    [X_MAINT5] = { "VK_KHR_maintenance5", (VkStructureType)1000470000, 1, 1 },
+    [X_GENERATED] = { "VK_EXT_device_generated_commands", (VkStructureType)1000572000, 2, 1 },
     { "VK_EXT_fragment_shader_interlock", VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_INTERLOCK_FEATURES_EXT, 3, 0 },
     { "VK_EXT_mesh_shader", VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT, 5, 0 },
     { "VK_EXT_primitive_topology_list_restart", VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT, 2, 1 },
@@ -169,6 +171,8 @@ static void features_ask(Dev *d, const VkExtensionProperties *e, u32 n) {
         if (!f->head.sType || (bits_of(f, rows_ext[i].n) & rows_ext[i].need) != rows_ext[i].need || !bits_of(f, rows_ext[i].n)) continue;
         if (i == X_PLACED && (!wow_on || !getenv("VIGIL_VK_PLACED") || !ext_in(e, n, "VK_KHR_map_memory2"))) continue;
         if (i == X_PLACED) enable("VK_KHR_map_memory2");
+        if ((i==X_MAINT5 || i==X_GENERATED) && (!opt_on(OPT_GPU_INDIRECT) || d->api<VK_API_VERSION_1_3)) continue;
+        if (i==X_GENERATED && !ext_on[X_MAINT5]) continue;
         if (i == X_PAGE && !ext_on[X_PRIO]) continue; // phần này đòi có memory_priority
         if (!strcmp(rows_ext[i].ext, "VK_EXT_mesh_shader")) f->b[2] = f->b[3] = f->b[4] = 0; // các ô này đòi thêm multiview và shading rate
         if (i == X_ROBUST2 && !fe.f2.features.robustBufferAccess) f->b[0] = 0;

@@ -30,7 +30,7 @@ enum { V_POS = 1, V_CLIP, V_CULL, V_LAYER, V_VPORT, V_VERTEX, V_PRIM, V_INST, V_
 enum { XO_DEPTH = 40, XO_MASK, XO_STENCIL, XO_N };  // chỗ riêng trong bộ thanh ghi ra cho oDepth, oMask, oStencilRef
 
 typedef struct { u8 type, comps, mode, mask, swz[4], mod, dim; bool nonuni; struct { u32 imm; int rel; } ix[3]; u32 val[4]; } Opnd; // rel: số thứ tự toán hạng chỉ số, -1 nếu không có
-typedef struct { u16 op; u8 n; u32 ctl; int first; u32 tail, ntail; i8 off[3]; } Ins; // tail: các từ nằm sau toán hạng của lệnh khai báo
+typedef struct { u16 op; u8 n; u32 ctl; int first; u32 tail, ntail, method; i8 off[3]; } Ins; // tail: các từ nằm sau toán hạng của lệnh khai báo
 typedef struct { ShRes r; ShLoc loc, cloc, oloc, coloc; u32 id, var, obj, cvar, ovar, covar; bool glc, atomic, off, coff; } Res; // obj: kiểu đối tượng trong descriptor. oloc, coloc: chỗ để số byte lệch của buffer và của bộ đếm, khi off, coff
 typedef struct { int n, st; bool arr; u32 var, *one; } RF; // bộ thanh ghi: mỗi thanh ghi một biến, hoặc một mảng khi có chỉ số động
 typedef struct { int kind, from, to; u32 temps, inst, fn; } Phase;
@@ -164,6 +164,7 @@ static bool parse(C *c) {
             e = c->tok[p++]; if ((e & 63) == 1) for (int k = 0; k < 3; k++) i->off[k] = (i8)((i32)(e << (19 - 4 * k)) >> 28);
         }
         Opnd tmp[12]; int n = 0, want = dcl_ops(op); u32 end = at + len;
+        if (op==OP_FCALL) { if (p==end) return fail(c,"thiếu số hàm"); i->method=c->tok[p++]; }
         while (p < end && (want < 0 || n < want)) { if (n == 12) return fail(c, "quá nhiều toán hạng"); if (!rd_op(c, &tmp[n], &p, end, 0)) return false; n++; }
         if (want > n) return fail(c, "khai báo thiếu toán hạng");
         i->first = c->nop; i->n = (u8)n; i->tail = p; i->ntail = end - p;
@@ -948,7 +949,40 @@ static Res *add_res(C *c, int cls, const Opnd *o, const Ins *i, int extra) { // 
     return r;
 }
 static u8 ret_comp(u32 t) { t &= 15; return t == 3 ? 1 : t == 4 ? 2 : 0; }
-static bool scan(C *c) { // đọc hết khai báo, và những gì cần biết trước khi sinh mã
+// Chọn thân hàm khi gắn class instance, rồi dùng CALL.
+static bool scan(C *c) {
+    const u32 *iface[256]={0}, *tables[256]={0};
+    for (int j=0;j<c->nins;j++) {
+        Ins *i=c->ins+j; const u32 *t=c->tok+i->tail;
+        if (i->op==OP_DCL_IFACE) {
+            if (i->ntail<4 || t[0]>=256 || (t[2]&65535)!=i->ntail-3 || iface[t[0]]) return fail(c,"bảng interface sai");
+            iface[t[0]]=t;
+        } else if (i->op==OP_DCL_FTABLE) {
+            if (i->ntail<3 || t[0]>=256 || t[1]!=i->ntail-2 || tables[t[0]]) return fail(c,"bảng hàm sai");
+            tables[t[0]]=t;
+        } else if (i->op==OP_DCL_FBODY && (i->ntail!=1 || t[0]>=256)) return fail(c,"thân hàm sai");
+    }
+    for (int j=0;j<c->nins;j++) {
+        Ins *i=c->ins+j;
+        if (i->op==OP_LABEL && i->n && c->op[i->first].type==R_FBODY) c->op[i->first].type=R_LABEL;
+        if (i->op!=OP_FCALL) continue;
+        if (i->n!=1) return fail(c,"lệnh gọi interface sai");
+        Opnd *a=c->op+i->first;
+        if (a->type!=R_IFACE || a->dim!=2 || a->ix[0].rel>=0 || a->ix[1].rel>=0 || a->ix[0].imm>=256)
+            return fail(c,"chưa hỗ trợ chỉ số interface tương đối");
+        const u32 *t=iface[a->ix[0].imm];
+        if (!t || a->ix[1].imm>=(t[2]>>16) || i->method>=t[1]) return fail(c,"interface ngoài biên");
+        u32 slot=t[0]+a->ix[1].imm, id=t[3];
+        if (c->o->class_tables) {
+            if (slot>=c->o->class_count) return fail(c,"thiếu class instance");
+            id=c->o->class_tables[slot];
+            u32 k=0; while (k<(t[2]&65535) && t[3+k]!=id) k++;
+            if (k==(t[2]&65535)) return fail(c,"class không khớp interface");
+        }
+        if (id>=256 || !tables[id] || tables[id][1]!=t[1] || tables[id][2+i->method]>=256) return fail(c,"sai bảng hàm");
+        a->type=R_LABEL; a->dim=1; a->ix[0].imm=tables[id][2+i->method]; i->op=OP_CALL;
+    }
+    // đọc hết khai báo, và những gì cần biết trước khi sinh mã
     Shader *s = c->out; int stream = 0; c->ph[0] = (Phase){ 0, 0, c->nins, 0, 1, 0 }; c->nph = 1; bool hs = c->stage == SH_HS;
     if (hs) c->nph = 0;
     for (int k = 0; k < c->nins && !c->bad; k++) {
@@ -994,7 +1028,7 @@ static bool scan(C *c) { // đọc hết khai báo, và những gì cần biết
                 c->out_mask[stream][reg] |= o->mask; if (c->nod == 128) return fail(c, "quá nhiều đầu ra");
                 c->od[c->nod++] = (OutDecl){ (u8)reg, o->mask, (u8)(siv < 24 ? siv : 0), (u8)stream }; break;
             }
-            case OP_DCL_IFACE: case OP_DCL_FTABLE: case OP_DCL_FBODY: return fail(c, "chưa hỗ trợ class linkage");
+            case OP_DCL_IFACE: case OP_DCL_FTABLE: case OP_DCL_FBODY: break;
             case OP_LABEL: c->has_label = true; break;
         }
 #undef TAIL

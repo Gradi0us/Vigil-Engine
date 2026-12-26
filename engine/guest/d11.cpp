@@ -379,7 +379,44 @@ int main(int argc, char **argv) {
     if (begin("trả lời đúng phần không có")) {
         ID3D11VideoDevice *vd = NULL; OK(dev->QueryInterface(__uuidof(ID3D11VideoDevice), (void **)&vd)); if (vd) { check(vd->GetVideoDecoderProfileCount() == 0, "không có bộ giải mã"); GUID g; check(FAILED(vd->GetVideoDecoderProfile(0, &g)), "hồ sơ 0"); BOOL ok = TRUE; check(vd->CheckVideoDecoderFormat(&g, DXGI_FORMAT_NV12, &ok) == S_OK && !ok, "NV12"); D3D11_VIDEO_DECODER_DESC dd = {}; D3D11_VIDEO_DECODER_CONFIG dc = {}; ID3D11VideoDecoder *de = (ID3D11VideoDecoder *)1; check(FAILED(vd->CreateVideoDecoder(&dd, &dc, &de)) && !de, "CreateVideoDecoder"); REL(vd); }
         ID3D11ClassLinkage *cl = NULL; OK(dev->CreateClassLinkage(&cl)); if (cl) { ID3D11ClassInstance *ci = (ID3D11ClassInstance *)1; check(FAILED(cl->GetClassInstance("x", 0, &ci)) && !ci, "GetClassInstance"); auto code = ps_flat(); ID3D11PixelShader *p = NULL; OK(dev->CreatePixelShader(code.data(), code.size(), cl, &p)); REL(p); REL(cl); }
-        ID3D11Texture2D *a = tex2d(8, 8, RGBA, SRV, 4, 1, 1, D3D11_RESOURCE_MISC_RESOURCE_CLAMP); ctx->SetResourceMinLOD(a, 1.5f); check(ctx->GetResourceMinLOD(a) == 1.5f, "GetResourceMinLOD", ctx->GetResourceMinLOD(a), 1.5); REL(a); a = tex2d(8, 8, RGBA, SRV, 4); ctx->SetResourceMinLOD(a, 1.5f); check(ctx->GetResourceMinLOD(a) == 0, "SetResourceMinLOD cần RESOURCE_CLAMP", ctx->GetResourceMinLOD(a), 0); REL(a);
+        {
+            Code body; globals(body); op(body,101,{dst(OUTPUT,0,XYZW)});
+            for (UINT i=0;i<2;i++) { op(body,144,{}, {i}); op(body,145,{}, {i,1,i}); }
+            op(body,146,{}, {0,1,0x10002,0,1});
+            op(body,120,{}, {0,19u<<12|2u<<20,0,0}); op(body,RET,{});
+            for (UINT i=0;i<2;i++) {
+                op(body,44,{}, {17u<<12|1u<<20,i}); op(body,MOV,{dst(OUTPUT,0,XYZW),imm(1-i,i,0,1)}); op(body,RET,{});
+            }
+            auto blob=dxbc(0,POSOUT,TARGET,body);
+            const UINT info[]={0x45434649,88,0,2,1,1,28,28,52,80,0,0,84,1,0,1,2,68,72,0x10000,0,1,'A','B'};
+            blob.insert(blob.begin()+44,4,0);
+            UINT *head=(UINT *)blob.data(); head[6]=(UINT)blob.size()+sizeof info; head[7]=4;
+            for (int i=8;i<11;i++) head[i]+=4;
+            head[11]=(UINT)blob.size(); blob.insert(blob.end(),(const BYTE *)info,(const BYTE *)(info+24));
+            ID3D11ClassLinkage *link=NULL; ID3D11PixelShader *shader=NULL; ID3D11ClassInstance *instance=NULL;
+            OK(dev->CreateClassLinkage(&link));
+            if (link) {
+                OK(dev->CreatePixelShader(blob.data(),blob.size(),link,&shader));
+                OK(link->CreateClassInstance("B",0,0,0,0,&instance));
+                if (instance && shader) {
+                    Target t(8,8); base(t.v,NULL,8,8); set_cb(full(0,0,0,1));
+                    ctx->PSSetShader(shader,&instance,1); ctx->Draw(4,0); want8(t.t,3,3,0xff00ff00,"class B");
+                    UINT n=1; ID3D11ClassInstance *got=NULL; ctx->PSGetShader(NULL,&got,&n);
+                    check(n==1 && got==instance,"PSGetShader class"); REL(got); ctx->PSSetShader(pf,NULL,0);
+                }
+                REL(instance); REL(shader); REL(link);
+            }
+        }
+        ID3D11Texture2D *a = tex2d(8, 8, RGBA, SRV, 4, 1, 1, D3D11_RESOURCE_MISC_RESOURCE_CLAMP); ctx->SetResourceMinLOD(a, 1.5f); check(ctx->GetResourceMinLOD(a) == 1.5f, "GetResourceMinLOD", ctx->GetResourceMinLOD(a), 1.5);
+        if (a) {
+            UINT pixel=0xff112233; ctx->UpdateSubresource(a,3,NULL,&pixel,4,0);
+            ID3D11ShaderResourceView *sv=NULL; OK(dev->CreateShaderResourceView(a,NULL,&sv));
+            Target t(8,8); base(t.v,NULL,8,8); auto ps=SHADER(Pixel,ps_sample(D2D)); auto sm=sampler(D3D11_FILTER_MIN_MAG_MIP_POINT);
+            ctx->PSSetSamplers(0,1,&sm); ctx->PSSetShader(ps,NULL,0); ctx->PSSetShaderResources(0,1,&sv);
+            set_cb(full(0,0,0,0)); ctx->SetResourceMinLOD(a,3); ctx->Draw(4,0); want8(t.t,3,3,pixel,"clamp mip 3");
+            REL(ps); REL(sm); REL(sv);
+        }
+        REL(a); a = tex2d(8, 8, RGBA, SRV, 4); ctx->SetResourceMinLOD(a, 1.5f); check(ctx->GetResourceMinLOD(a) == 0, "SetResourceMinLOD cần RESOURCE_CLAMP", ctx->GetResourceMinLOD(a), 0); REL(a);
         for (int k = 8; k < 16; k++) { D3D11_QUERY_DESC qd = { (D3D11_QUERY)k, 0 }; ID3D11Query *q = NULL; OK(dev->CreateQuery(&qd, &q)); if (q) check(q->GetDataSize() == (k & 1 ? 4u : 16u), "cỡ truy vấn SO theo stream", q->GetDataSize()); REL(q); }
     }
     if (begin("shader HLSL")) { // các lệnh ít gặp, chạy từ mã HLSL qua đúng đường của chương trình

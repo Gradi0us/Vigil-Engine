@@ -182,6 +182,26 @@ static In in[N]; static float got[N * 32], want[N * 32]; static int gi[N * 32], 
 static float dot3(const float *a, const float *b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
 static float sat(float x) { return x < 0 ? 0 : x > 1 ? 1 : x; }
 static void compute(void) {
+    {
+        float src[N], dst[N];
+        for (int i=0;i<N;i++) src[i]=(float)i;
+        run_cs("methods",
+            "struct Acc { float x; void add(float v) { x += v; } float scale(float k) { return this.x*k; } };"
+            "StructuredBuffer<float> In:register(t0); RWStructuredBuffer<float> Out:register(u0);"
+            "[numthreads(64,1,1)] void main(uint3 id:SV_DispatchThreadID) {"
+            "Acc a; a.x=In[id.x]; a.add(3); Out[id.x]=a.scale(2); }",
+            src,4,dst,4,NULL,0,N/64);
+        for (int i=0;i<N;i++) CHECK(dst[i]==2*(i+3),"method %d = %g",i,dst[i]);
+        D3D11_FEATURE_DATA_DOUBLES caps={0};
+        if (SUCCEEDED(ID3D11Device_CheckFeatureSupport(dev,D3D11_FEATURE_DOUBLES,&caps,sizeof caps)) && caps.DoublePrecisionFloatShaderOps) {
+            run_cs("double",
+                "StructuredBuffer<float> In:register(t0); RWStructuredBuffer<float> Out:register(u0);"
+                "[numthreads(64,1,1)] void main(uint3 id:SV_DispatchThreadID) {"
+                "double x=In[id.x]; double y=x+16777216.0L; Out[id.x]=(float)(y-16777216.0L); }",
+                src,4,dst,4,NULL,0,N/64);
+            for (int i=0;i<N;i++) CHECK(dst[i]==src[i],"double %d = %g",i,dst[i]);
+        }
+    }
     unsigned s = 12345; for (int k = 0; k < N; k++) for (int c = 0; c < 4; c++) { s = s * 1664525 + 1013904223; in[k].a[c] = (float)(int)(s >> 8) / 16777216.f * 8 - 4; s = s * 1664525 + 1013904223; in[k].b[c] = (float)(int)(s >> 8) / 16777216.f * 8 - 4; s = s * 1664525 + 1013904223; in[k].i[c] = (int)(s >> 20) - 2048; s = s * 1664525 + 1013904223; in[k].u[c] = s; }
     { // hàm toán
         static const char *const nm[] = { "sin", "cos", "sqrt", "exp", "log", "pow", "frac", "floor", "atan2", "asin", "acos", "atan", "lerp", "smoothstep", "step", "fmod", "dot", "len", "round", "sign", "rsqrt", "tanh", "tan", "radians" };
@@ -253,6 +273,31 @@ static void errors(void) {
     b = NULL; const char *pp = "#define A(x) x + 1\n#if 1\nint y = A(2);\n#endif\n"; r = D3DPreprocess(pp, strlen(pp), "p.hlsl", NULL, NULL, &b, NULL); CHECK(SUCCEEDED(r) && b && strstr(ID3D10Blob_GetBufferPointer(b), "int y = 2 + 1"), "D3DPreprocess"); if (b) ID3D10Blob_Release(b);
 }
 int main(int argc, char **argv) {
+    ID3DBlob *fp=build("double_mul","float main(float x:X):SV_Target { double d=x; return (float)(d*d); }","ps_5_0",NULL);
+    if (fp) ID3D10Blob_Release(fp);
+    ID3DBlob *sm=build("sm51","cbuffer C:register(b2,space2){float4 k;} Texture2D tex:register(t3,space3); SamplerState s:register(s1,space1);"
+        "float4 main(float2 uv:TEXCOORD):SV_Target {return tex.Sample(s,uv)*k;}","ps_5_1",NULL);
+    if (sm) {
+        const DWORD *w=ID3D10Blob_GetBufferPointer(sm);
+        size_t n=ID3D10Blob_GetBufferSize(sm)/4;
+        bool code=false,bindings=false;
+        for (size_t i=8;n>=8 && i<n && i-8<w[7];i++) {
+            size_t j=w[i]/4;
+            if (j>=n || n-j<3) continue;
+            if (w[j]==0x58454853) code=w[j+2]==0x51;
+            if (w[j]==0x46454452 && n-j>=13 && w[j+4]==3 && w[j+12]==40) {
+                size_t off=w[j+5]/4;
+                if (off>n-j-2 || n-j-2-off<30) continue;
+                const DWORD *r=w+j+2+off;
+                unsigned seen=0;
+                for (int k=0;k<3;k++,r+=10)
+                    if (r[8]==r[5] && r[8]<=3) seen|=1u<<r[8];
+                bindings=seen==14;
+            }
+        }
+        CHECK(code && bindings,"ps_5_1 SHEX/RDEF");
+        ID3D10Blob_Release(sm);
+    }
     for (size_t k = 0; k < sizeof samples / sizeof *samples; k++) { ID3DBlob *b = build(samples[k].name, samples[k].src, samples[k].target, NULL); if (b && argc > 1) { char p[512]; snprintf(p, sizeof p, "%s\\%s.dxbc", argv[1], samples[k].name); FILE *f = fopen(p, "wb"); if (f) { fwrite(ID3D10Blob_GetBufferPointer(b), 1, ID3D10Blob_GetBufferSize(b), f); fclose(f); } } if (b) ID3D10Blob_Release(b); }
     printf("biên dịch mẫu: %d đạt, %d sai\n", good, bad); reflect(); errors(); printf("cộng reflection và lỗi: %d đạt, %d sai\n", good, bad); fflush(stdout);
     HRESULT r = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0, NULL, 0, D3D11_SDK_VERSION, &dev, NULL, &ctx); if (FAILED(r)) { printf("bỏ qua phần chạy thật: không có Direct3D 11 (%08lx)\n", (unsigned long)r); } else {

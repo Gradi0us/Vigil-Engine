@@ -1,0 +1,13 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+layout(local_size_x=16) in;
+layout(buffer_reference, std430, buffer_reference_align=8) buffer Counters { uvec2 value[]; };
+layout(push_constant) uniform Params { Counters src, dst; uint count, binary; } p;
+void main() {
+    uint i=gl_LocalInvocationIndex;
+    if (i>=p.count) return;
+    uvec2 a=p.src.value[i], b=p.dst.value[i];
+    uint low=a.x+b.x;
+    uvec2 sum=uvec2(low,a.y+b.y+uint(low<a.x));
+    p.dst.value[i]=p.binary!=0 ? uvec2(uint((sum.x|sum.y)!=0),0) : sum;
+}

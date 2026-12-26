@@ -406,7 +406,17 @@ static void t_lean(void) {
         D3D12_ROOT_PARAMETER none[1]; ID3D12RootSignature *r0 = root_make(0, none); ID3D12PipelineState *tri = pso_make(r0, ps_color());
         clear(0, 0, 0, 1); target(); list->SetGraphicsRootSignature(r0); list->SetPipelineState(tri); list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST); list->ExecuteIndirect(cs, 2, ab, 0, NULL, 0); grab(); color("tam giác thứ nhất từ vertex buffer trong tham số", px(8, 8), 0xff00ff00); color("tam giác thứ hai từ vertex buffer khác", px(56, 56), 0xffff00ff);
         ID3D12Resource *g = defbuf(sizeof arg, D3D12_RESOURCE_STATE_COPY_DEST); clear(0, 0, 0, 1); target(); list->CopyBufferRegion(g, 0, ab, 0, sizeof arg); barrier(g, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT); list->SetGraphicsRootSignature(r0); list->SetPipelineState(tri); list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        list->ExecuteIndirect(cs, 1, g, 0, NULL, 0); list->IASetVertexBuffers(0, 1, &vbv); list->DrawInstanced(3, 1, 12, 0); grab(); color("vertex buffer trong tham số do GPU ghi", px(8, 8), 0xff00ff00); color("lệnh vẽ thường ngay sau nó", px(56, 56), 0xffff00ff);
+        D3D12_QUERY_HEAP_DESC qdesc={D3D12_QUERY_HEAP_TYPE_OCCLUSION,1,0}; ID3D12QueryHeap *heap=NULL;
+        OK(dev->CreateQueryHeap(&qdesc,ID(ID3D12QueryHeap,&heap)));
+        ID3D12Resource *counts=readback(8);
+        list->BeginQuery(heap,D3D12_QUERY_TYPE_OCCLUSION,0);
+        list->ExecuteIndirect(cs, 1, g, 0, NULL, 0);
+        list->EndQuery(heap,D3D12_QUERY_TYPE_OCCLUSION,0);
+        list->ResolveQueryData(heap,D3D12_QUERY_TYPE_OCCLUSION,0,1,counts,0);
+        list->IASetVertexBuffers(0, 1, &vbv); list->DrawInstanced(3, 1, 12, 0); grab(); color("vertex buffer trong tham số do GPU ghi", px(8, 8), 0xff00ff00); color("lệnh vẽ thường ngay sau nó", px(56, 56), 0xffff00ff);
+        UINT64 *samples=NULL; OK(counts->Map(0,NULL,(void **)&samples));
+        if (samples) { check(*samples>0,"ExecuteIndirect trong query"); counts->Unmap(0,NULL); }
+        counts->Release(); heap->Release();
         D3D12_DRAW_ARGUMENTS *late; clear(0, 0, 0, 1); target(); list->SetGraphicsRootSignature(r0); list->SetPipelineState(tri); list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST); list->ExecuteIndirect(cs, 1, ab, 0, NULL, 0); ab->Map(0, NULL, (void **)&late); memcpy(late, &arg[1], sizeof arg[1]); grab(); color("tham số ghi sau lúc gọi, trước lúc chạy", px(56, 56), 0xffff00ff);
     }
     { // ba hàng đợi: compute ghi, chép sang nơi khác, đồ hoạ cộng thêm, nối nhau bằng fence, 40 vòng
@@ -454,8 +464,40 @@ static void t_bc(void) { // ảnh nén BC: nạp từng mức, vùng con, đọc
         { DXGI_FORMAT_BC4_UNORM, DXGI_FORMAT_R32G32_UINT, 8, { 200, 200 }, 0xff0000c8, "BC4" }, { DXGI_FORMAT_BC5_UNORM, DXGI_FORMAT_R32G32B32A32_UINT, 16, { 200, 200, 0, 0, 0, 0, 0, 0, 100, 100 }, 0xff0064c8, "BC5" },
         { DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_R32G32B32A32_UINT, 16, { 0x40, 0xc0, 0x1f, 0xf0, 0x07, 0, 0, 0xfe }, 0, "BC7" } }; // BC7 chế độ 6: giá trị cần lấy từ chính nó, chỉ so byte
     D3D12_DESCRIPTOR_RANGE rg = { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 0, 0, 0 }; D3D12_ROOT_PARAMETER p[1] = { table(&rg) }; D3D12_STATIC_SAMPLER_DESC ss = {}; ss.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT; ss.AddressU = ss.AddressV = ss.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP; ss.MaxLOD = 100; ID3D12RootSignature *r = root_make(1, p, 1, &ss); ID3D12PipelineState *s = compile ? pso_make(r, hlsl("Texture2D t : register(t0); SamplerState q : register(s0); float4 main(float4 h : SV_Position, float4 c : COLOR) : SV_Target { return h.x < 32 ? t.SampleLevel(q, c.xy, 0) : t.SampleLevel(q, c.xy, 2); }", "ps_5_0")) : NULL;
+    if (s) {
+        const DXGI_FORMAT fmt=DXGI_FORMAT_R8G8B8A8_UNORM;
+        UINT data[192]={};
+        data[0]=data[1]=data[64]=data[65]=0xff0000ff;
+        data[128]=0xff00ff00;
+        auto up=upload(data,sizeof data);
+        auto t=make(texdesc(2,2,fmt,D3D12_RESOURCE_FLAG_NONE,1,2),D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_COPY_DEST);
+        if (up && t) {
+            for (UINT i=0;i<2;i++) {
+                D3D12_TEXTURE_COPY_LOCATION dst={},src={};
+                dst.pResource=t; dst.SubresourceIndex=i;
+                src.pResource=up; src.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                src.PlacedFootprint.Offset=512*i;
+                src.PlacedFootprint.Footprint={fmt,2u>>i,2u>>i,1,256};
+                list->CopyTextureRegion(&dst,0,0,0,&src,NULL);
+            }
+            barrier(t,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            D3D12_SHADER_RESOURCE_VIEW_DESC v={}; v.Format=fmt; v.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;
+            v.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING; v.Texture2D.MipLevels=2;
+            for (UINT i=0;i<2;i++) {
+                v.Texture2D.ResourceMinLODClamp=(float)i;
+                dev->CreateShaderResourceView(t,&v,vat(56));
+                clear(0,0,0,1); target(); list->SetGraphicsRootSignature(r); list->SetPipelineState(s);
+                list->SetDescriptorHeaps(1,&views); list->SetGraphicsRootDescriptorTable(0,gat(56));
+                list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                list->IASetVertexBuffers(0,1,&vbv); list->DrawInstanced(6,1,15,0); grab();
+                color("ResourceMinLODClamp",px(10,20),data[128*i]);
+            }
+        }
+        if (up) up->Release();
+        if (t) t->Release();
+    }
     for (auto &e : k) {
-        D3D12_FEATURE_DATA_FORMAT_SUPPORT fs = { e.f }; dev->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &fs, sizeof fs); check((fs.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE2D) && (fs.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE), "%s: CheckFeatureSupport báo có", e.n);
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT fs = {}; fs.Format = e.f; dev->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &fs, sizeof fs); check((fs.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE2D) && (fs.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE), "%s: CheckFeatureSupport báo có", e.n);
         D3D12_RESOURCE_DESC d = texdesc(64, 32, e.f, D3D12_RESOURCE_FLAG_NONE, 1, 4); D3D12_PLACED_SUBRESOURCE_FOOTPRINT f[4]; UINT rows[4]; UINT64 rs[4], total; dev->GetCopyableFootprints(&d, 0, 4, 0, f, rows, rs, &total); check(rows[0] == 8 && rs[0] == 16 * e.b && f[0].Footprint.RowPitch == 256 && rows[3] == 1 && rs[3] == 2 * e.b, "%s: footprint theo khối", e.n);
         ID3D12Resource *up = upload(NULL, total), *t = make(d, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST), *rb = readback(total * 2 + 65536); BYTE *m; if (!t || !OK(up->Map(0, NULL, (void **)&m))) continue;
         for (UINT q = 0; q < 4; q++) for (UINT y = 0; y < rows[q]; y++) for (UINT x = 0; x < rs[q] / e.b; x++) { BYTE *w = m + f[q].Offset + y * f[q].Footprint.RowPitch + x * e.b; memcpy(w, e.d, e.b); }

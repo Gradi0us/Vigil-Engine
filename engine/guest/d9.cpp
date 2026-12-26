@@ -186,11 +186,32 @@ static void t_managed() {
     }
     for (int i = 0; i < 5; i++) t[i]->Release();
 }
+static void t_palette() {
+    fresh();
+    struct Vertex { float x,y,z,w; DWORD indices; float nx,ny,nz; };
+    const Vertex v={0,0,0,0.25f,0x0106,0,0,-1};
+    DWORD fmt=D3DFVF_XYZB2|D3DFVF_LASTBETA_UBYTE4|D3DFVF_NORMAL;
+    IDirect3DVertexBuffer9 *a=NULL,*b=NULL;
+    OK(dev->CreateVertexBuffer(sizeof v,0,fmt,D3DPOOL_MANAGED,&a,NULL));
+    OK(dev->CreateVertexBuffer(20,0,D3DFVF_XYZRHW|D3DFVF_DIFFUSE,D3DPOOL_SYSTEMMEM,&b,NULL));
+    if (!a || !b) { if (a) a->Release(); if (b) b->Release(); return; }
+    void *p=NULL; OK(a->Lock(0,0,&p,0)); if (p) { memcpy(p,&v,sizeof v); a->Unlock(); }
+    D3DMATRIX m={}; m._11=m._22=m._33=m._44=1; m._41=1;
+    OK(dev->SetTransform(D3DTS_WORLDMATRIX(6),&m));
+    OK(dev->SetFVF(fmt)); OK(dev->SetStreamSource(0,a,0,sizeof v));
+    rs(D3DRS_VERTEXBLEND,D3DVBF_1WEIGHTS); rs(D3DRS_INDEXEDVERTEXBLENDENABLE,TRUE);
+    D3DLIGHT9 light={}; light.Type=D3DLIGHT_DIRECTIONAL; light.Direction.z=1; light.Diffuse.r=1;
+    D3DMATERIAL9 mat={}; mat.Diffuse.r=mat.Diffuse.a=1;
+    dev->SetMaterial(&mat); dev->SetLight(0,&light); dev->LightEnable(0,TRUE); rs(D3DRS_LIGHTING,TRUE);
+    OK(dev->ProcessVertices(0,0,1,b,NULL,0)); p=NULL; OK(b->Lock(0,0,&p,D3DLOCK_READONLY));
+    if (p) { check(((float *)p)[0]==40 && ((DWORD *)p)[4]==0xffff0000,"ProcessVertices có đèn và chỉ số"); b->Unlock(); }
+    dev->SetStreamSource(0,NULL,0,0); a->Release(); b->Release(); fresh();
+}
 int main(int argc, char **argv) {
     loud = argc > 1 && !strcmp(argv[1], "-v"); setvbuf(stdout, NULL, _IONBF, 0); WNDCLASSA wc = {}; wc.lpfnWndProc = DefWindowProcA; wc.hInstance = GetModuleHandleA(NULL); wc.lpszClassName = "d9"; RegisterClassA(&wc); win = CreateWindowA("d9", "Tự kiểm Direct3D 9", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 20, 20, 300, 300, NULL, NULL, wc.hInstance, NULL);
     d3d = Direct3DCreate9(D3D_SDK_VERSION); if (!d3d) { printf("SAI Direct3DCreate9\n"); return 1; }
     pp.BackBufferWidth = pp.BackBufferHeight = 128; pp.BackBufferFormat = D3DFMT_X8R8G8B8; pp.BackBufferCount = 1; pp.SwapEffect = D3DSWAPEFFECT_DISCARD; pp.hDeviceWindow = win; pp.Windowed = TRUE; pp.PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE; HRESULT r = d3d->CreateDevice(0, D3DDEVTYPE_HAL, win, D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp, &dev); if (FAILED(r)) { printf("SAI CreateDevice %08lx\n", (unsigned long)r); return 1; }
     OK(dev->CreateRenderTarget(64, 64, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE, &rt, NULL)); OK(dev->CreateDepthStencilSurface(64, 64, D3DFMT_D24S8, D3DMULTISAMPLE_NONE, 0, FALSE, &ds, NULL)); OK(dev->CreateOffscreenPlainSurface(64, 64, D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &sys, NULL)); OK(dev->CreateStateBlock(D3DSBT_ALL, &base)); rs(D3DRS_ZENABLE, TRUE); base->Release(); dev->SetRenderTarget(0, rt); dev->SetDepthStencilSurface(ds); OK(dev->CreateStateBlock(D3DSBT_ALL, &base));
-    OK(dev->BeginScene()); const char *only = argc > 2 ? argv[2] : ""; struct { const char *n; void (*f)(); } all[] = { { "fixed", t_fixed }, { "output", t_output }, { "tex", t_tex }, { "shader", t_shader }, { "misc", t_misc }, { "managed", t_managed }, { "more", t_more }, { "api", t_api } }; for (auto &t : all) if (!*only || !strcmp(only, t.n)) { printf("-- %s\n", t.n); t.f(); } dev->EndScene();
+    OK(dev->BeginScene()); const char *only = argc > 2 ? argv[2] : ""; struct { const char *n; void (*f)(); } all[] = { { "palette", t_palette }, { "fixed", t_fixed }, { "output", t_output }, { "tex", t_tex }, { "shader", t_shader }, { "misc", t_misc }, { "managed", t_managed }, { "more", t_more }, { "api", t_api } }; for (auto &t : all) if (!*only || !strcmp(only, t.n)) { printf("-- %s\n", t.n); t.f(); } dev->EndScene();
     base->Release(); rt->Release(); ds->Release(); sys->Release(); r = dev->Reset(&pp); check(r == D3D_OK, "Reset"); printf("%s: %d đạt, %d sai\n", bad ? "SAI" : "đạt", good, bad); return bad != 0;
 }

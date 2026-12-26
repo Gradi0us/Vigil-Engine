@@ -10,7 +10,7 @@
 static int good, bad; static HMODULE dx; static IDirect3DDevice9 *dev; static IDirect3DSurface9 *rt, *sys; static DWORD px[64][64];
 #define CHECK(c, ...) do { if (c) good++; else { bad++; printf("SAI "); printf(__VA_ARGS__); printf("\n"); } fflush(stdout); } while (0)
 template <class T> static T get(const char *n) { T p = (T)(void *)GetProcAddress(dx, n); if (!p) { bad++; printf("SAI thiếu hàm %s\n", n); fflush(stdout); ExitProcess(2); } return p; }
-#define FN(n) auto p##n = get<decltype(&n)>(#n)
+#define FN(n) auto p##n = get<decltype(&n)>(#n); (void)p##n
 static bool near_(float a, float b, float e = 1e-4f) { return fabsf(a - b) <= e * (1 + fabsf(b)); }
 static bool same(const float *a, const float *b, int n, float e = 1e-4f) { for (int i = 0; i < n; i++) if (!near_(a[i], b[i], e)) return false; return true; }
 static void mul(const float a[4][4], const float b[4][4], float o[4][4]) { for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) { double s = 0; for (int k = 0; k < 4; k++) s += (double)a[i][k] * b[k][j]; o[i][j] = (float)s; } }
@@ -65,6 +65,33 @@ static void effects() {
     D3DXVECTOR4 v; e->GetVector("Tint", &v); CHECK(v.y == 0.5f && v.z == 0.25f, "giá trị đầu"); float ks[3] = { 0 }; e->GetFloatArray("k", ks, 3); CHECK(near_(ks[2], 0.3f), "mảng"); D3DXMATRIX m; memset(&m, 0, sizeof m); m._11 = m._22 = m._33 = m._44 = 1; m._41 = 1; e->SetMatrix("W", &m); IDirect3DTexture9 *t = NULL; dev->CreateTexture(2, 1, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &t, NULL); D3DLOCKED_RECT l; t->LockRect(0, &l, NULL, 0); ((DWORD *)l.pBits)[0] = 0xffff0000; ((DWORD *)l.pBits)[1] = 0xff00ff00; t->UnlockRect(0); e->SetTexture("Tex", t); dev->SetFVF(D3DFVF_XYZW | D3DFVF_TEX1); dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
     UINT n = 0; dev->Clear(0, NULL, D3DCLEAR_TARGET, 0xff000000, 1, 0); e->SetTechnique("A"); dev->BeginScene(); e->Begin(&n, 0); CHECK(n == 1, "số pass %u", n); e->BeginPass(0); quad(); D3DXVECTOR4 w(0, 1, 1, 1); D3DXMATRIX m2 = m; m2._41 = -1.5f; e->SetVector("Tint", &w); e->SetMatrix("W", &m2); e->CommitChanges(); quad(); e->EndPass(); e->End(); dev->EndScene(); read(); at(50, 30, 0xff8040, "technique A"); at(5, 30, 0x00ffff, "CommitChanges"); at(24, 30, 0, "ngoài hình, W dịch sang phải");
     m._41 = 0; e->SetMatrix("W", &m); D3DXVECTOR4 z(0.25f, 0, 1, 1); e->SetVector("Tint", &z); dev->Clear(0, NULL, D3DCLEAR_TARGET, 0xff000000, 1, 0); CHECK(SUCCEEDED(e->SetTechnique(e->GetTechniqueByName("B"))), "chọn technique B"); dev->BeginScene(); e->Begin(&n, 0); CHECK(n == 2, "B có %u pass", n); for (UINT i = 0; i < n; i++) { e->BeginPass(i); quad(); e->EndPass(); } e->End(); dev->EndScene(); read(); at(10, 30, 0xff0066, "technique B nửa trái"); at(50, 30, 0x408066, "technique B nửa phải"); DWORD ab = 9; dev->GetRenderState(D3DRS_ALPHABLENDENABLE, &ab); CHECK(ab == FALSE, "End trả lại trạng thái"); e->Release(); t->Release();
+    FN(D3DXCreateEffectPool); ID3DXEffectPool *pool=NULL;
+    CHECK(pD3DXCreateEffectPool(&pool)==S_OK && pool,"EffectPool");
+    if (pool) {
+        const char src[]="struct Light { float power; float3 rgb; }; Light lights[2]; shared float gain; technique T { pass P {} }";
+        ID3DXEffect *a=NULL,*b=NULL;
+        CHECK(SUCCEEDED(pD3DXCreateEffect(dev,src,sizeof src-1,NULL,NULL,0,pool,&a,NULL)) &&
+              SUCCEEDED(pD3DXCreateEffect(dev,src,sizeof src-1,NULL,NULL,0,pool,&b,NULL)),"effect shared");
+        pool->Release();
+        if (a && b) {
+            float v=0; D3DXHANDLE l=a->GetParameterElement("lights",1);
+            CHECK(l && a->SetFloat(a->GetParameterByName(l,"power"),3)==S_OK &&
+                  a->GetFloat("lights[1].power",&v)==S_OK && v==3,"struct trong effect");
+            a->SetFloat("gain",7); a->Release(); a=NULL;
+            CHECK(b->GetFloat("gain",&v)==S_OK && v==7,"shared sau Release");
+        }
+        if (a) a->Release();
+        if (b) b->Release();
+    }
+    const DWORD binary[]={0xfeff0901,12,0,2,'T',0,1,0,0,4,0,1,0,0,0,0,0};
+    ID3DXEffect *bin=NULL;
+    CHECK(FAILED(pD3DXCreateEffect(dev,binary,sizeof binary-1,NULL,NULL,0,NULL,&bin,NULL)),"fxo thiếu byte");
+    CHECK(SUCCEEDED(pD3DXCreateEffect(dev,binary,sizeof binary,NULL,NULL,0,NULL,&bin,NULL)) &&
+          bin && bin->GetTechniqueByName("T"),"fxo 9.1");
+    if (bin) bin->Release();
+    DWORD corrupt[sizeof binary/sizeof *binary]; memcpy(corrupt,binary,sizeof binary);
+    corrupt[9]=0xfffffffcu; bin=NULL;
+    CHECK(FAILED(pD3DXCreateEffect(dev,corrupt,sizeof corrupt,NULL,NULL,0,NULL,&bin,NULL)) && !bin,"fxo sai vị trí tên");
     r = pD3DXCreateEffect(dev, "technique T { pass P { VertexShader = compile vs_2_0 khong(); } }", 66, NULL, NULL, 0, NULL, &e, &er); CHECK(FAILED(r) && er, "effect sai phải báo lỗi");
 }
 static void draw2d() {

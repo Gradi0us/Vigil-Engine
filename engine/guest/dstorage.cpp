@@ -10,6 +10,10 @@ template <class T, class U> static inline T min(T a, U b) { return a < (T)b ? a 
 
 struct OPTIONS { UINT8 CompressionFormat, Reserved1[7]; UINT64 SourceType : 1, DestinationType : 7, Reserved : 48; };
 struct IFile;
+struct ICodec : IUnknown {
+    virtual HRESULT WINAPI CompressBuffer(const void *,SIZE_T,INT,void *,SIZE_T,SIZE_T *) = 0;
+    virtual HRESULT WINAPI DecompressBuffer(const void *,SIZE_T,void *,SIZE_T,SIZE_T *) = 0;
+};
 struct REQUEST {
     OPTIONS Options;
     union { struct { IFile *Source; UINT64 Offset; UINT32 Size; } File; struct { const void *Source; UINT32 Size; } Memory; } Source;
@@ -28,7 +32,7 @@ struct IQueue : IUnknown {
     virtual void WINAPI EnqueueRequest(const REQUEST *) = 0; virtual void WINAPI EnqueueStatus(IStatus *, UINT32) = 0; virtual void WINAPI EnqueueSignal(ID3D12Fence *, UINT64) = 0; virtual void WINAPI Submit() = 0; virtual void WINAPI CancelRequestsWithTag(UINT64, UINT64) = 0;
     virtual void WINAPI Close() = 0; virtual HANDLE WINAPI GetErrorEvent() = 0; virtual void WINAPI RetrieveErrorRecord(ERROR_RECORD *) = 0; virtual void WINAPI Query(QUEUE_INFO *) = 0; virtual void WINAPI EnqueueSetEvent(HANDLE) = 0; virtual UINT32 WINAPI GetCompressionSupport(UINT8) = 0;
 };
-struct IFactory : IUnknown { virtual HRESULT WINAPI OpenFile(const WCHAR *, REFIID, void **) = 0; virtual HRESULT WINAPI CreateQueue(const QUEUE_DESC *, REFIID, void **) = 0; virtual HRESULT WINAPI CreateStatusArray(UINT32, const char *, REFIID, void **) = 0; virtual void WINAPI SetDebugFlags(UINT32) = 0; virtual HRESULT WINAPI SetStagingBufferSize(UINT32) = 0; };
+struct IFactory : IUnknown { virtual HRESULT WINAPI CreateQueue(const QUEUE_DESC *, REFIID, void **) = 0; virtual HRESULT WINAPI OpenFile(const WCHAR *, REFIID, void **) = 0; virtual HRESULT WINAPI CreateStatusArray(UINT32, const char *, REFIID, void **) = 0; virtual void WINAPI SetDebugFlags(UINT32) = 0; virtual HRESULT WINAPI SetStagingBufferSize(UINT32) = 0; };
 struct ICustom : IUnknown { virtual HANDLE WINAPI GetEvent() = 0; virtual HRESULT WINAPI GetRequests(UINT32, CREQ *, UINT32 *) = 0; virtual HRESULT WINAPI SetRequestResults(UINT32, CRES *) = 0; };
 static const GUID ID_Factory = { 0x6924ea0c, 0xc3cd, 0x4826, { 0xb1, 0x0a, 0xf6, 0x4f, 0x4e, 0xd9, 0x27, 0xc1 } }, ID_File = { 0x5de95e7b, 0x955a, 0x4868, { 0xa7, 0x3c, 0x24, 0x3b, 0x29, 0xf4, 0xb8, 0xda } }, ID_Queue = { 0xcfdbd83f, 0x9e06, 0x4fda, { 0x8e, 0xa5, 0x69, 0x04, 0x21, 0x37, 0xf4, 0x9b } };
 static const GUID ID_Queue1 = { 0xdd2f482c, 0x5eff, 0x41e8, { 0x9c, 0x9e, 0xd2, 0x37, 0x4b, 0x27, 0x81, 0x28 } }, ID_Status = { 0x82397587, 0x7cd5, 0x453b, { 0xa0, 0x2e, 0x31, 0x37, 0x9b, 0xd6, 0x46, 0x56 } }, ID_Custom = { 0x97179b2f, 0x2c21, 0x49ca, { 0x82, 0x91, 0x4e, 0x1b, 0xf4, 0xa1, 0x60, 0xdf } };
@@ -97,6 +101,48 @@ int main(int argc, char **argv) {
     { // nguồn trong bộ nhớ, giải nén do chương trình làm (đảo bit)
         QUEUE_DESC md = { 1, 0x80, 2, NULL, dev }; IQueue *mq; md.Priority = 0; want(fac->CreateQueue(&md, ID_Queue, (void **)&mq) == (HRESULT)0x89240024, "hàng đợi bộ nhớ chỉ nhận REALTIME"); md.Priority = 2; must(fac->CreateQueue(&md, ID_Queue, (void **)&mq), "hàng đợi bộ nhớ");
         ID3D12Resource *b = buffer(3 << 20, D3D12_HEAP_TYPE_DEFAULT); REQUEST r; memset(&r, 0, sizeof r); r.Options.SourceType = 1; r.Options.DestinationType = TO_BUFFER; r.Source.Memory.Source = raw; r.Source.Memory.Size = 2 << 20; r.Destination.Buffer.Resource = b; r.Destination.Buffer.Size = 2 << 20; mq->EnqueueRequest(&r); mq->EnqueueSignal(fence, ++mark); mq->Submit(); wait(mark); want(same(b, 0, raw, 2 << 20), "bộ nhớ tới buffer của GPU");
+        {
+            UINT stream[37]={0x0001fb04,5,136,3u|(0x8eu<<3)}; // Huffman tĩnh, 'A', hết
+            const GUID iid={0x84ef5121,0x9b43,0x4d03,{0xb5,0xc1,0xcc,0x34,0x60,0x6b,0x26,0x2d}};
+            using Create=HRESULT(WINAPI *)(UINT8,UINT32,REFIID,void **);
+            Create create=(Create)(void *)GetProcAddress(dll,"DStorageCreateCompressionCodec");
+            ICodec *codec=NULL;
+            want(create && create(1,2,iid,(void **)&codec)==S_OK && codec,"codec GDeflate");
+            if (codec) {
+                SIZE_T size=99; BYTE buf[3]={1,0,2};
+                want(FAILED(codec->DecompressBuffer(stream,sizeof stream,buf+1,0,&size)) && !size && !buf[1],"codec đích thiếu");
+                want(codec->DecompressBuffer(stream,sizeof stream,buf+1,1,&size)==S_OK && size==1 &&
+                     buf[0]==1 && buf[1]=='A' && buf[2]==2,"codec giải nén");
+                stream[3]=7;
+                want(FAILED(codec->DecompressBuffer(stream,sizeof stream,buf+1,1,&size)) && !size,"codec sai loại khối");
+                stream[3]=3u|(0x8eu<<3);
+                codec->Release();
+            }
+            BYTE dst[3]={1,0,2}; REQUEST z={}; z.Options.SourceType=1; z.Options.CompressionFormat=1;
+            z.Source.Memory.Source=stream; z.Source.Memory.Size=sizeof stream;
+            z.Destination.Memory.Buffer=dst+1; z.Destination.Memory.Size=z.UncompressedSize=1;
+            mq->EnqueueRequest(&z); mq->EnqueueStatus(st,5);
+            z.Source.Memory.Size=sizeof stream-1; mq->EnqueueRequest(&z); mq->EnqueueStatus(st,6);
+            mq->EnqueueSignal(fence,++mark); mq->Submit(); wait(mark);
+            want(st->GetHResult(5)==S_OK && dst[0]==1 && dst[1]=='A' && dst[2]==2 && st->GetHResult(6)==(HRESULT)0x89240030,"GDeflate");
+            ERROR_RECORD bad; mq->RetrieveErrorRecord(&bad);
+            // Ô đầu lặp A thêm 65535 lần ở khoảng cách 1, ô cuối chứa B.
+            UINT pair[74]={0x0002fb04,5,136,144,stream[3],0xa3u|(65532u<<8)};
+            pair[40]=3u|(0x4eu<<3);
+            static BYTE out[65539]; out[0]=1; out[65538]=2;
+            z.Source.Memory.Source=pair; z.Source.Memory.Size=sizeof pair;
+            z.Destination.Memory.Buffer=out+1; z.Destination.Memory.Size=z.UncompressedSize=65537;
+            mq->EnqueueRequest(&z); mq->EnqueueStatus(st,5);
+            mq->EnqueueSignal(fence,++mark); mq->Submit(); wait(mark);
+            bool valid=out[0]==1 && out[65537]=='B' && out[65538]==2;
+            for (UINT i=1;i<=65536;i++) valid &= out[i]=='A';
+            want(valid && st->GetHResult(5)==S_OK,"GDeflate hai ô");
+            pair[3]=0xfffffffcu;
+            mq->EnqueueRequest(&z); mq->EnqueueStatus(st,6);
+            mq->EnqueueSignal(fence,++mark); mq->Submit(); wait(mark);
+            want(st->GetHResult(6)==(HRESULT)0x89240030,"GDeflate sai vị trí ô");
+            mq->RetrieveErrorRecord(&bad);
+        }
         ICustom *cu; must(fac->QueryInterface(ID_Custom, (void **)&cu), "IDStorageCustomDecompressionQueue"); r = from(f, 4096, 65536, TO_BUFFER); r.Options.CompressionFormat = 0x80; r.UncompressedSize = 131072; r.Destination.Buffer.Resource = b; r.Destination.Buffer.Size = 131072; q->EnqueueRequest(&r); q->EnqueueSignal(fence, ++mark); q->Submit();
         want(WaitForSingleObject(cu->GetEvent(), 20000) == WAIT_OBJECT_0, "sự kiện giải nén"); CREQ cr[4]; UINT32 n = 0; want(cu->GetRequests(4, cr, &n) == S_OK && n == 1 && cr[0].SrcSize == 65536 && cr[0].DstSize == 131072 && cr[0].Format == 0x80, "GetRequests");
         BYTE *w = (BYTE *)malloc(131072); for (UINT i = 0; i < 131072; i++) w[i] = (BYTE)~raw[4096 + i / 2]; if (n) { for (UINT i = 0; i < 131072; i++) ((BYTE *)cr[0].Dst)[i] = (BYTE)~((const BYTE *)cr[0].Src)[i / 2]; CRES cs = { cr[0].Id, S_OK }; want(fence->GetCompletedValue() < mark && cu->SetRequestResults(1, &cs) == S_OK, "SetRequestResults"); wait(mark); want(same(b, 0, w, 131072), "dữ liệu tự giải nén tới buffer"); }
