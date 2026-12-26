@@ -301,14 +301,47 @@ bool dev_queue(Dev *d, int kind, VkQueue *q, u32 *family, pthread_mutex_t **mu) 
 static pthread_mutex_t mem_mu = PTHREAD_MUTEX_INITIALIZER; // canh sổ bộ nhớ GPU
 // Driver tự khai từng khối GPU nó giữ và giữ cho loại đối tượng nào (VK_EXT_device_memory_report). Chỉ bật khi in thống kê.
 static _Atomic i64 drv_mem[64], drv_num[64]; static bool drv_on;
+// Máy không có báo cáo byte của driver vẫn đếm được kho lệnh và pipeline.
+static PFN_vkCreateCommandPool make_pool;
+static PFN_vkDestroyCommandPool drop_pool;
+static PFN_vkCreateGraphicsPipelines make_graphics;
+static PFN_vkCreateComputePipelines make_compute;
+static PFN_vkDestroyPipeline drop_pipeline;
+static VKAPI_ATTR VkResult VKAPI_CALL count_pool(VkDevice d, const VkCommandPoolCreateInfo *i, const VkAllocationCallbacks *a, VkCommandPool *p) {
+    VkResult r = make_pool(d, i, a, p);
+    if (!r) ram_note(LOG_POOLS, 1);
+    return r;
+}
+static VKAPI_ATTR void VKAPI_CALL uncount_pool(VkDevice d, VkCommandPool p, const VkAllocationCallbacks *a) {
+    drop_pool(d, p, a);
+    if (p) ram_note(LOG_POOLS, -1);
+}
+static VKAPI_ATTR VkResult VKAPI_CALL count_graphics(VkDevice d, VkPipelineCache c, u32 n, const VkGraphicsPipelineCreateInfo *i, const VkAllocationCallbacks *a, VkPipeline *p) {
+    VkResult r = make_graphics(d, c, n, i, a, p);
+    for (u32 k = 0; k < n; k++) if (p[k]) ram_note(LOG_PIPES, 1);
+    return r;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL count_compute(VkDevice d, VkPipelineCache c, u32 n, const VkComputePipelineCreateInfo *i, const VkAllocationCallbacks *a, VkPipeline *p) {
+    VkResult r = make_compute(d, c, n, i, a, p);
+    for (u32 k = 0; k < n; k++) if (p[k]) ram_note(LOG_PIPES, 1);
+    return r;
+}
+static VKAPI_ATTR void VKAPI_CALL uncount_pipeline(VkDevice d, VkPipeline p, const VkAllocationCallbacks *a) {
+    drop_pipeline(d, p, a);
+    if (p) ram_note(LOG_PIPES, -1);
+}
+static void driver_bytes(u32 k, i64 n) {
+    if (k == VK_OBJECT_TYPE_COMMAND_BUFFER || k == VK_OBJECT_TYPE_COMMAND_POOL) ram_note(LOG_CMD, n);
+    if (k == VK_OBJECT_TYPE_PIPELINE) ram_note(LOG_PIPE, n);
+}
 static VKAPI_ATTR void VKAPI_CALL drv_note(const VkDeviceMemoryReportCallbackDataEXT *r, void *u) {
     const u32 k = (u32)r->objectType < 63 ? (u32)r->objectType : 63; const bool add = r->type == VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_ALLOCATE_EXT, sub = r->type == VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_FREE_EXT;
     // lúc trả, driver chỉ chắc chắn đưa mã khối: nhớ cỡ và loại theo mã
     (void)u; static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; static struct Seen { struct Seen *next; u64 id, n; u32 k; } *tab[4096];
     if (!add && !sub) return;
     pthread_mutex_lock(&mu); struct Seen **q = &tab[r->memoryObjectId * 0x9E3779B97F4A7C15ull >> 52], *s; while (*q && (*q)->id != r->memoryObjectId) q = &(*q)->next;
-    if (add && !*q && (s = malloc(sizeof *s))) { *s = (struct Seen){ NULL, r->memoryObjectId, r->size, k }; *q = s; atomic_fetch_add(&drv_mem[k], (i64)s->n); atomic_fetch_add(&drv_num[k], 1); }
-    else if (sub && (s = *q)) { *q = s->next; atomic_fetch_sub(&drv_mem[s->k], (i64)s->n); atomic_fetch_sub(&drv_num[s->k], 1); free(s); }
+    if (add && !*q && (s = malloc(sizeof *s))) { *s = (struct Seen){ NULL, r->memoryObjectId, r->size, k }; *q = s; atomic_fetch_add(&drv_mem[k], (i64)s->n); atomic_fetch_add(&drv_num[k], 1); driver_bytes(k, (i64)s->n); }
+    else if (sub && (s = *q)) { *q = s->next; atomic_fetch_sub(&drv_mem[s->k], (i64)s->n); atomic_fetch_sub(&drv_num[s->k], 1); driver_bytes(s->k, -(i64)s->n); free(s); }
     pthread_mutex_unlock(&mu);
 }
 static void who_report(FILE *f);
@@ -348,7 +381,11 @@ static void dev_open(void) {
     d->vkEnumerateDeviceExtensionProperties(d->phys, NULL, &n, e);
     features_ask(d, e, n);
     const char *st = getenv("VIGIL_STATS"); static VkPhysicalDeviceDeviceMemoryReportFeaturesEXT mf = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEVICE_MEMORY_REPORT_FEATURES_EXT, .deviceMemoryReport = VK_TRUE }; static VkDeviceDeviceMemoryReportCreateInfoEXT mr = { .sType = VK_STRUCTURE_TYPE_DEVICE_DEVICE_MEMORY_REPORT_CREATE_INFO_EXT, .pNext = &mf, .pfnUserCallback = drv_note };
-    if (st && *st == '1' && ext_in(e, n, "VK_EXT_device_memory_report") && enabled_n < LEN(enabled)) { enabled[enabled_n++] = "VK_EXT_device_memory_report"; drv_on = true; }
+    if (st && *st == '1' && ext_in(e, n, "VK_EXT_device_memory_report") && enabled_n < LEN(enabled)) {
+        VkPhysicalDeviceFeatures2 query = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &mf };
+        d->vkGetPhysicalDeviceFeatures2(d->phys, &query);
+        if (mf.deviceMemoryReport) { enabled[enabled_n++] = "VK_EXT_device_memory_report"; drv_on = true; }
+    }
     if (!have_surface) for (u32 i = 0; i < enabled_n; i++) if (!strcmp(enabled[i], "VK_KHR_swapchain")) enabled[i] = enabled[--enabled_n];
     const u32 original_n = enabled_n;
     void *original_features = fe.f2.pNext;
@@ -403,6 +440,14 @@ static void dev_open(void) {
         map_align = pp.align; if (map_align && map_align <= 65536) map_at = (PFN_vkMapMemory2KHR)d->vkGetDeviceProcAddr(d->h, "vkMapMemory2KHR");
     }
     ram_trimmer("khối GPU trống", 10, mem_trimmer, d);
+    if (atomic_load(&ram_stats)) {
+        atomic_store(&ram_driver, drv_on);
+        make_pool = d->vkCreateCommandPool; d->vkCreateCommandPool = count_pool;
+        drop_pool = d->vkDestroyCommandPool; d->vkDestroyCommandPool = uncount_pool;
+        make_graphics = d->vkCreateGraphicsPipelines; d->vkCreateGraphicsPipelines = count_graphics;
+        make_compute = d->vkCreateComputePipelines; d->vkCreateComputePipelines = count_compute;
+        drop_pipeline = d->vkDestroyPipeline; d->vkDestroyPipeline = uncount_pipeline;
+    }
     if (opt_on(OPT_GPU_VET)) vet_install(d);
     bc_install(d); clip_install(d);
     formats_patch(d);
@@ -529,7 +574,7 @@ static void cache_tick(Dev *d, bool now) { // ghi đĩa ở luồng riêng, 10 g
 // Khối lớn cắt thành mảnh. Mỗi mảnh biết hai mảnh kề nó theo địa chỉ, mảnh trống nằm thêm trong giỏ theo cỡ (log2) của pool.
 // Bật mem.motban: cỡ khối lớn dần theo nhu cầu (khối mới không quá một phần tư số đang dùng), khối trống lâu trả về máy, chọn mảnh vừa khít nhất thay vì mảnh đầu tiên gặp.
 typedef struct Block Block;
-typedef struct Chunk { struct Chunk *prev, *next, *bprev, *bnext; Block *block; u64 off, size; u32 want; u8 free, ram, kind; } Chunk; // want: phần thật sự xin, tính theo byte còn thiếu so với size
+typedef struct Chunk { struct Chunk *prev, *next, *bprev, *bnext; Block *block; u64 off, size; u32 want; u8 free, ram, kind, label; } Chunk; // want: phần thật sự xin, tính theo byte còn thiếu so với size
 typedef struct { Chunk *bin[40]; int empties; u64 total; Block *blocks; } Pool;
 struct Block { Pool *pool; Block *next; VkDeviceMemory mem; void *map; u64 size, used, idle; u32 type; float prio; }; // idle: ns lúc khối trống hẳn
 static Pool pools[VK_MAX_MEMORY_TYPES][3];                  // 0: ảnh, 1: buffer (và ảnh khi chung khối được), 2: vùng tạm của CPU, để riêng vì sống ngắn, nằm lẫn sẽ khoét lỗ giữa đồ sống lâu
@@ -597,6 +642,7 @@ static Block *block_new(Dev *d, Pool *p, u32 type, u64 size, VkImage image, VkBu
     if (!b || !k || mem_raw(d, type, size, image, buffer, address, low, &b->mem, &b->map)) { free(b); free(k); return NULL; }
     b->pool = p; b->size = k->size = size; b->type = type; k->block = b; b->prio = image ? 1.f : .5f;
     if (p) { b->next = p->blocks; p->blocks = b; p->total += size; }
+    if (p) ram_note(LOG_FREE, (i64)size);
     ms.held += size; ms.blocks++; if (ms.held > ms.held_peak) ms.held_peak = ms.held;
     if (ms.blocks > ms.blocks_peak) ms.blocks_peak = ms.blocks;
     ram_add(RAM_OTHER, (i64)size); // phần khối chưa ai dùng nằm ở mục "khác"
@@ -605,6 +651,7 @@ static Block *block_new(Dev *d, Pool *p, u32 type, u64 size, VkImage image, VkBu
 }
 static void block_drop(Dev *d, Block *b, Chunk *k) { // k: mảnh cuối cùng, phủ cả khối và không nằm trong giỏ
     Pool *p = b->pool; if (p) { for (Block **q = &p->blocks; *q; q = &(*q)->next) if (*q == b) { *q = b->next; break; } p->total -= b->size; }
+    if (p) ram_note(LOG_FREE, -(i64)b->size);
     ms.held -= b->size; ms.blocks--; ms.frees++; ram_add(RAM_OTHER, -(i64)b->size); d->vkFreeMemory(d->h, b->mem, NULL); free(b); free(k);
 }
 static u64 mem_trim(Dev *d, u64 older) { // trả các khối trống từ trước mốc `older` (ns)
@@ -637,6 +684,10 @@ static u64 block_size(const Pool *p, u64 need, u64 cap) { // khối kế tiếp:
     return n;
 }
 bool gpu_alloc(Dev *d, const VkMemoryRequirements *q, int kind, bool linear, bool dedicated, VkImage image, VkBuffer buffer, GpuMem *out) {
+    if (opt_on(OPT_MEM_EMPTY) && ram_guard(q->size)) {
+        u64 freed = mem_trim(d, now_ns());
+        opt_count(OPT_MEM_EMPTY, freed);
+    }
     u8 order[VK_MAX_MEMORY_TYPES]; int score[VK_MAX_MEMORY_TYPES], n = 0; u64 fp = fp_enter();
     memset(out, 0, sizeof(*out)); const bool direct = kind == MEM_GPU && linear && buffer && opt_on(OPT_MEM_DIRECT) && shared_mem(d), one = opt_on(OPT_MEM_SINGLE); if (direct) opt_count(OPT_MEM_DIRECT, 0);
     for (u32 t = 0; t < d->mem.memoryTypeCount; t++) {
@@ -671,6 +722,9 @@ bool gpu_alloc(Dev *d, const VkMemoryRequirements *q, int kind, bool linear, boo
             break;
         }
         if (k) {
+            k->label = ram == RAM_UPLOAD ? LOG_UP : linear ? LOG_BUF : LOG_IMG;
+            ram_note(k->label, (i64)k->size);
+            if (k->block->pool) ram_note(LOG_FREE, -(i64)k->size);
             k->ram = ram; k->kind = (u8)kind; who_note(ram, (u8)kind, k->size, 1); k->want = (u32)(k->size - (q->size < k->size ? q->size : k->size)); k->block->used += k->size;
             ms.used += k->size; ms.pad += k->want; ms.allocs++; ram_add(ram, (i64)k->size); ram_add(RAM_OTHER, -(i64)k->size);
         }
@@ -684,11 +738,22 @@ bool gpu_alloc(Dev *d, const VkMemoryRequirements *q, int kind, bool linear, boo
     fp_leave(fp);
     return false;
 }
+void gpu_label(const GpuMem *m, int label) {
+    Chunk *k = m->block;
+    if (k && atomic_load_explicit(&ram_stats, memory_order_relaxed)) {
+        ram_log_add(k->label, -(i64)k->size);
+        k->label = (u8)label;
+        ram_log_add(label, (i64)k->size);
+    }
+}
 void gpu_free(Dev *d, GpuMem *m) {
     Chunk *k = m->block;
     if (!k) return;
     Block *b = k->block; Pool *p = b->pool; bool drop = !p;
+    bool release = opt_on(OPT_MEM_EMPTY) && ram_guard(0);
     pthread_mutex_lock(&mem_mu);
+    ram_note(k->label, -(i64)k->size);
+    if (p) ram_note(LOG_FREE, (i64)k->size);
     who_note(k->ram, k->kind, k->size, -1); ms.used -= k->size; ms.pad -= k->want; k->want = 0; b->used -= k->size; ram_add(k->ram, -(i64)k->size); ram_add(RAM_OTHER, (i64)k->size);
     if (p) {
         Chunk *o = k->prev;
@@ -696,7 +761,7 @@ void gpu_free(Dev *d, GpuMem *m) {
         o = k->next;
         if (o && o->free) { bin_out(p, o); k->size += o->size; k->next = o->next; if (o->next) o->next->prev = k; free(o); }
         const bool empty = !k->prev && !k->next;
-        if (empty && p->empties >= 1) drop = true; // giữ lại một khối trống để khỏi xin đi xin lại
+        if (empty && (release || p->empties >= 1)) drop = true; // giữ lại một khối trống để khỏi xin đi xin lại
         else { bin_in(p, k); if (empty) { p->empties++; b->idle = now_ns(); } }
     }
     if (drop) block_drop(d, b, k);
@@ -886,15 +951,31 @@ static const u32 *to_bgrx(VkFormat f, const void *src, u32 *restrict o, size_t n
 // rảnh). Cùng bản đó, VIGIL_LO_GPU=1000 thì kẹt, chia 16 thì qua. Lô nhiều command buffer mà nhẹ (ep11, ep12) không kẹt, nên có vẻ là hết chỗ trong hàng đợi
 // phần cứng: đoán, chưa có mã driver để chắc. Chia ra thì rào chắn vẫn đúng: chúng tính theo thứ tự nộp trong hàng đợi, không theo lô. Chờ semaphore chỉ có
 // tác dụng trong lô mang nó, nên phần nào cũng chờ lại (timeline chờ bao nhiêu lần cũng được).
-VkResult gpu_submit(Dev *d, VkQueue q, const VkSubmitInfo2 *i, VkFence fence) {
+// Giữ nguyên ranh giới các lô thật (có thể có lượt vẽ tạm dừng rồi nối tiếp).
+static VkResult submit_marked(Dev *d, VkQueue q, const VkSubmitInfo2 *i, VkFence fence, const VkCommandBuffer *markers, bool first, bool last) {
+    if (!markers) return d->vkQueueSubmit2(q, 1, i, fence);
+    VkCommandBufferSubmitInfo cb[2] = {
+        { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = markers[0] },
+        { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = markers[1] }
+    };
+    VkSubmitInfo2 batch[3] = {
+        { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .commandBufferInfoCount = 1, .pCommandBufferInfos = cb,
+          .waitSemaphoreInfoCount = i->waitSemaphoreInfoCount, .pWaitSemaphoreInfos = i->pWaitSemaphoreInfos },
+        *i,
+        { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .commandBufferInfoCount = 1, .pCommandBufferInfos = cb + 1 }
+    };
+    return d->vkQueueSubmit2(q, 1u + first + last, batch + !first, fence);
+}
+static VkResult submit_parts(Dev *d, VkQueue q, const VkSubmitInfo2 *i, VkFence fence, const VkCommandBuffer *markers) {
     static _Atomic u32 most; u32 most_ = atomic_load(&most); if (!most_) { const char *e = getenv("VIGIL_LO_GPU"); const int v = e ? atoi(e) : 0; atomic_store(&most, most_ = v > 0 ? (u32)v : 16); } // VIGIL_LO_GPU: để dò lỗi
-    const u32 n = i->commandBufferInfoCount; if (n <= most_) return d->vkQueueSubmit2(q, 1, i, fence);
+    const u32 n = i->commandBufferInfoCount; if (n <= most_) return submit_marked(d, q, i, fence, markers, true, true);
     for (u32 at = 0;; at += most_) {
         const bool last = n - at <= most_; VkSubmitInfo2 p = *i; p.pCommandBufferInfos += at; p.commandBufferInfoCount = last ? n - at : most_;
         if (!last) p.signalSemaphoreInfoCount = 0;
-        const VkResult r = d->vkQueueSubmit2(q, 1, &p, last ? fence : VK_NULL_HANDLE); if (r || last) return r;
+        const VkResult r = submit_marked(d, q, &p, last ? fence : VK_NULL_HANDLE, markers, !at, last); if (r || last) return r;
     }
 }
+#include "gpu_time.inc"
 static VkResult submit(Dev *d, VkCommandBuffer cmd, VkSemaphore wait, VkSemaphore signal, VkFence fence, bool draw) {
     VkCommandBufferSubmitInfo c = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cmd };
     VkSemaphoreSubmitInfo w = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = wait, .stageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT }, g = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = signal, .stageMask = opt_on(OPT_GPU_BARRIER) ? VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT };
@@ -1115,7 +1196,7 @@ static VkResult present_driver(Swap *s, VkImage src, VkImageLayout layout, VkFor
     const u64 deep = (u64)depth_of(DEPTH); Frame *o = s->head >= deep ? &s->f[(s->head - deep) % FRAMES] : NULL; const u64 t0 = now_ns();
     if (o && o != f && o->busy && (r = d->vkWaitForFences(d->h, 1, &o->fence, 1, ~0ull))) return r;
     if (f->busy) { if ((r = d->vkWaitForFences(d->h, 1, &f->fence, 1, ~0ull))) return r; d->vkResetFences(d->h, 1, &f->fence); f->busy = false; }
-    frame_wait_gpu(now_ns() - t0); MARK("trinh: het cho khung cu", deep, 0);
+    { u64 elapsed = now_ns() - t0; timing_wait(elapsed); frame_wait_gpu(elapsed); } MARK("trinh: het cho khung cu", deep, 0);
     if (!f->got) { VkSemaphoreCreateInfo g = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO }; if ((r = d->vkCreateSemaphore(d->h, &g, NULL, &f->got))) return r; }
     for (int turn_ = 0;; turn_++) {
         if ((!s->chain || s->stale || ((level || ratio < 100) && s->variable_extent && (ww != s->cw || wh != s->ch)) || s->cinterval != (interval > 0) || s->clinear != linear) && (r = chain_make(s, ww, wh, interval, linear))) { chain_drop(s, false); return r == VK_NOT_READY ? 0 : r; } // làm dở thì bỏ hết, lần sau làm lại
@@ -1190,7 +1271,7 @@ static VkResult present_driver(Swap *s, VkImage src, VkImageLayout layout, VkFor
 static VkResult present_copy(Swap *s, VkImage src, VkImageLayout layout, VkFormat fmt, u32 w, u32 h, int interval) {
     Dev *d = s->d; VkResult r; const u32 each = show_bytes(fmt);
     if (!each) { log_api("swap_present: chưa đổi được định dạng %d ra màn hình", fmt); return VK_ERROR_FORMAT_NOT_SUPPORTED; }
-    { const u64 t0 = now_ns(); wait_room(s, (u64)depth_of(DEPTH) - 1); frame_wait_gpu(now_ns() - t0); }
+    { const u64 t0 = now_ns(); wait_room(s, (u64)depth_of(DEPTH) - 1); { u64 elapsed = now_ns() - t0; timing_wait(elapsed); frame_wait_gpu(elapsed); } }
     if (s->lost) return s->lost;
     Frame *f = &s->f[s->head % FRAMES];
     if ((r = frame_room(d, f, (u64)w * h * each)) || (r = frame_init(d, f))) return r;
@@ -1269,7 +1350,9 @@ u32 swap_present_image(Swap *s, VkImage src, VkImageLayout layout, VkFormat fmt,
         if (w != s->window) chain_drop(s, true);
         if (!s->surface && !window_open(s)) { fp_leave(fp); return DXGI_STATUS_OCCLUDED; }
     }
-    cache_tick(s->d, false); frame_present();
+    cache_tick(s->d, false);
+    if (atomic_load_explicit(&ram_stats, memory_order_relaxed)) time_close(s->d);
+    frame_present();
     VkResult r = s->surface ? present_driver(s, src, layout, fmt, w, h, interval, (u32)ww, (u32)wh, sampled, samples) : present_copy(s, src, layout, fmt, w, h, interval);
     fp_leave(fp);
     if (r) { vet_check(r, "present"); log_api("swap_present: %d", r); }

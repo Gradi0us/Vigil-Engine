@@ -70,6 +70,7 @@ static void t_output(IDXGIOutput *o) {
     check("GetDesc1 là SDR", IDXGIOutput6_GetDesc1(o6, &d1) == S_OK && d1.BitsPerColor == 8 && d1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 && d1.MaxLuminance > 100 && fabsf(d1.WhitePoint[0] - .3127f) < .001f && d1.Monitor == d.Monitor);
     drop(o6); free(l);
 }
+static int small_budget;
 static void t_adapter(IDXGIAdapter1 *a, IDXGIFactory1 *f) {
     static const IID *const all[] = { &IID_IDXGIObject, &IID_IDXGIAdapter, &IID_IDXGIAdapter1, &IID_IDXGIAdapter2, &IID_IDXGIAdapter3, &IID_IDXGIAdapter4 };
     check("IDXGIAdapter tới IDXGIAdapter4", qi_all(a, all, 6));
@@ -79,8 +80,25 @@ static void t_adapter(IDXGIAdapter1 *a, IDXGIFactory1 *f) {
     check("GetDesc1", IDXGIAdapter1_GetDesc1(a, &d1) == S_OK && !memcmp(&d, &d1, sizeof(d)) && !(d1.Flags & DXGI_ADAPTER_FLAG_SOFTWARE));
     IDXGIAdapter1_QueryInterface(a, &IID_IDXGIAdapter4, (void **)&a4);
     check("GetDesc3", IDXGIAdapter4_GetDesc3(a4, &d3) == S_OK && !wcscmp(d3.Description, d.Description) && !memcmp(&d3.AdapterLuid, &d.AdapterLuid, 8));
-    check("QueryVideoMemoryInfo", IDXGIAdapter4_QueryVideoMemoryInfo(a4, 0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &q) == S_OK && q.Budget > 64 << 20 && q.CurrentUsage < q.Budget);
+    check("QueryVideoMemoryInfo", IDXGIAdapter4_QueryVideoMemoryInfo(a4, 0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &q) == S_OK && (small_budget ? q.Budget <= q.CurrentUsage : q.Budget > 64 << 20 && q.CurrentUsage < q.Budget));
     check("QueryVideoMemoryInfo sai nút", IDXGIAdapter4_QueryVideoMemoryInfo(a4, 3, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &q) == E_INVALIDARG);
+    if (small_budget) {
+        HANDLE event = CreateEventA(NULL, FALSE, FALSE, NULL);
+        DWORD cookie = 0;
+        check("đăng ký budget", IDXGIAdapter4_RegisterVideoMemoryBudgetChangeNotificationEvent(a4, event, &cookie) == S_OK);
+        ID3D11Device *device = NULL;
+        ID3D11Buffer *buf = NULL;
+        D3D11_BUFFER_DESC desc = { .ByteWidth = 16 << 20, .BindFlags = D3D11_BIND_VERTEX_BUFFER };
+        HMODULE m = LoadLibraryA("d3d11.dll");
+        PFN_D3D11_CREATE_DEVICE make = m ? (void *)GetProcAddress(m, "D3D11CreateDevice") : NULL;
+        HRESULT hr = make ? make(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0, NULL, 0, D3D11_SDK_VERSION, &device, NULL, NULL) : E_FAIL;
+        if (SUCCEEDED(hr)) hr = ID3D11Device_CreateBuffer(device, &desc, NULL, &buf);
+        check("budget đổi cả khi không Present", SUCCEEDED(hr) && WaitForSingleObject(event, 4000) == WAIT_OBJECT_0);
+        IDXGIAdapter4_UnregisterVideoMemoryBudgetChangeNotification(a4, cookie);
+        CloseHandle(event);
+        if (buf) drop(buf);
+        if (device) drop(device);
+    }
     drop(a4);
     check("CheckInterfaceSupport", IDXGIAdapter1_CheckInterfaceSupport(a, &IID_IDXGIDevice, &v) == S_OK && v.QuadPart && IDXGIAdapter1_CheckInterfaceSupport(a, &IID_ID3D11Device, &v) == DXGI_ERROR_UNSUPPORTED);
     IDXGIFactory1 *p; check("GetParent là factory", IDXGIAdapter1_GetParent(a, &IID_IDXGIFactory1, (void **)&p) == S_OK && p == f); if (p) drop(p);
@@ -210,9 +228,10 @@ static void t_swap(void) {
     check("thông báo đổi cỡ", sized > 8);
     drop(ctx); drop(dev);
 }
-int main(void) {
+int main(int argc, char **argv) {
+    small_budget = argc > 1 && !lstrcmpA(argv[1], "budget");
     SetConsoleOutputCP(65001);
-    t_factory(); t_swap();
+    t_factory(); if (!small_budget) t_swap();
     printf("%s: %d kiểm, %d sai\n", bad ? "SAI" : "ĐẠT", ran, bad);
     return bad != 0;
 }

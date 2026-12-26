@@ -21,7 +21,9 @@ class FpsLog(private val c: Context, exe: String) {
     private var last = began; private var frames = 0L; private var room = Float.NaN; private var ticks = 0
     var line = "-- FPS"; private set
 
-    init { write("giay,fps,trung_binh_ms,p95_ms,lau_nhat_ms,muc_nhiet,suc_nong,luong_goi_y,hut_tieng,do_tre_tieng_ms\n") }
+    private val stats = Store.env(c)["VIGIL_STATS"] == "1"
+    private val columns = if (stats) ",gpu_ms,present_cpu_ms,present_ngu_ms,cho_gpu_ms" else ""
+    init { write("giay,fps,trung_binh_ms,p95_ms,lau_nhat_ms,muc_nhiet,suc_nong,luong_goi_y,hut_tieng,do_tre_tieng_ms$columns\n") }
     private fun write(s: String) { try { out?.write(s.toByteArray()) } catch (_: IOException) { } }
 
     /** Gọi chừng hai lần mỗi giây. */
@@ -36,7 +38,10 @@ class FpsLog(private val c: Context, exe: String) {
         val mean = if (second.isEmpty()) 0.0 else second.average(); val p95 = if (second.isEmpty()) 0f else second[(second.size - 1) * 95 / 100]; val worst = second.lastOrNull() ?: 0f
         val s = Engine.sound()
         line = String.format(Locale.US, "%.0f FPS  %.1f ms (p95 %.1f)%s", fps, mean, p95, if (room.isNaN()) "" else String.format(Locale.US, "  nóng %.0f%%", room * 100))
-        write(String.format(Locale.US, "%d,%.1f,%.2f,%.2f,%.2f,%d,%.2f,%d,%d,%.1f\n", (now - began) / 1000, fps, mean, p95, worst, power.currentThermalStatus, room, hinted, s?.getOrNull(0) ?: 0, (s?.getOrNull(2) ?: 0) / 48.0))
+        val extra = if (stats) Engine.timings()?.joinToString(",", prefix = ",") {
+            if (it < 0) "" else String.format(Locale.US, "%.3f", it)
+        } ?: ",,,," else ""
+        write(String.format(Locale.US, "%d,%.1f,%.2f,%.2f,%.2f,%d,%.2f,%d,%d,%.1f%s\n", (now - began) / 1000, fps, mean, p95, worst, power.currentThermalStatus, room, hinted, s?.getOrNull(0) ?: 0, (s?.getOrNull(2) ?: 0) / 48.0, extra))
         second.clear()
     }
 

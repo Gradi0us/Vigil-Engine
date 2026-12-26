@@ -58,6 +58,11 @@ void optics_frame(OpticsAuto *a, double gpu_ms, bool generated, bool compiled);
     X(MEM_SINGLE,  "mem.motban",   1, 0, "ảnh và buffer đồ hoạ chỉ giữ một bản, không giữ thêm bản của CPU") \
     X(MEM_FILE,    "mem.tep",      0, 0, "đọc tệp lớn bằng ánh xạ, trang sạch bỏ được mà khỏi tốn swap") \
     X(MEM_TRIM,    "mem.apluc",    1, 1, "máy sắp thiếu RAM thì dọn cache của engine theo thứ tự rẻ trước") \
+    X(MEM_EMPTY,   "mem.rong",    0, 0, "trả khối Vulkan rỗng khi ít RAM") \
+    X(MEM_DRAIN,   "mem.doigpu",  0, 0, "chờ phần đã nộp để thu hồi khi sát ngưỡng RAM") \
+    X(MEM_POOL,    "mem.bolenh",  0, 0, "trả kho lệnh đã nghỉ khi ít RAM") \
+    X(MEM_ROOM,    "mem.conlai",  0, 0, "giới hạn ngân sách DXGI theo RAM còn dùng được") \
+    X(MEM_REAL,    "mem.ramthat", 0, 0, "báo RAM khả dụng không nâng sàn") \
     X(MEM_BUDGET,  "mem.ngansach", 0, 0, "GPU chung RAM: báo cho game bộ nhớ đồ hoạ theo RAM thật của máy, để game tự chọn mức vừa") \
     X(MEM_GUEST,   "mem.maygame",  0, 1, "báo cho game số RAM còn lại sau phần của điện thoại và của GPU, để game tự giữ cache vừa sức; không từ chối lần xin nào") \
     X(MEM_SHADER,  "mem.shaderxong", 0, 1, "pipeline dựng xong thì trả shader module của driver, lúc cần lại nạp từ đĩa") \

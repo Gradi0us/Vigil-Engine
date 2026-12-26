@@ -23,6 +23,7 @@
 
 extern char vg_root[1024];
 // Phép thử nhạc trưởng liên kết tệp này không kèm bo_nho.c
+#pragma weak timing_present
 #pragma weak ram_frame
 #pragma weak ram_slot
 #pragma weak ram_watch
@@ -609,6 +610,7 @@ void frame_session(const char *exe) {
 }
 void frame_gpu_name(const char *name) { if (name && *name) { pthread_mutex_lock(&mu); snprintf(gpu_name, sizeof gpu_name, "%s", name); for (char *s = gpu_name; *s; s++) if (*s == '\n') *s = ' '; pthread_mutex_unlock(&mu); } }
 void frame_present(void) {
+    if (timing_present) timing_present();
     if (!led) return;
     core_follow();
     const u64 now = ticks();

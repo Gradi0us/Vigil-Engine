@@ -79,6 +79,7 @@ enum { MEM_GPU = 0, MEM_UPLOAD = 1, MEM_READBACK = 2, MEM_LIVE = 3 }; // MEM_LIV
 // MEM_UPLOAD: CPU ghi, GPU đọc; ưu tiên vừa DEVICE_LOCAL vừa HOST_VISIBLE. MEM_READBACK: phải HOST_CACHED
 VkResult gpu_submit(Dev *d, VkQueue q, const VkSubmitInfo2 *i, VkFence fence); // như vkQueueSubmit2 một lô, chia nhỏ khi quá nhiều command buffer. Người gọi giữ khoá của hàng đợi; mọi semaphore chờ phải là timeline
 bool gpu_alloc(Dev *d, const VkMemoryRequirements *q, int kind, bool linear, bool dedicated, VkImage image, VkBuffer buffer, GpuMem *out); // cắt từ khối lớn; an toàn nhiều luồng
+void gpu_label(const GpuMem *m, int label);
 void gpu_free(Dev *d, GpuMem *m);
 
 typedef struct { // một dòng cho mỗi DXGI_FORMAT

@@ -1666,7 +1666,7 @@ static VkResult create_bc(VkDevice h, const VkImageCreateInfo *in, const VkAlloc
             free(s); r_unimage(h, *out, a); *out = VK_NULL_HANDLE; return VK_ERROR_OUT_OF_DEVICE_MEMORY;
         }
         s->raw_ok = true;
-        atomic_fetch_add(&st_raw, n);
+        atomic_fetch_add(&st_raw, n); ram_note(LOG_BC, (i64)n);
     }
     s->held = (i64)held;
     if (codec) opt_count(OPT_GPU_ASTC, plain > held ? plain - held : 0);
@@ -1685,7 +1685,7 @@ static VKAPI_ATTR void VKAPI_CALL w_unimage(VkDevice h, VkImage img, const VkAll
     if (s) {
         atomic_fetch_sub(&st_bytes, (u64)s->held);
         kind_note(s, -1);
-        if (s->raw || s->cold) atomic_fetch_sub(&st_raw, s->one * s->layers);
+        if (s->raw || s->cold) { atomic_fetch_sub(&st_raw, s->one * s->layers); ram_note(LOG_BC, -(i64)(s->one * s->layers)); }
         if (s->cold) cold_drop(s);
         if (s->raw) { dv->vkDestroyBuffer(h, s->raw, NULL); gpu_free(dv, &s->rm); }
         free(s);

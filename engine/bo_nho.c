@@ -31,7 +31,26 @@ static _Atomic u32 bell, started; static _Atomic bool burst;
 static i64 now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000ll + t.tv_nsec / 1000000; }
 static u64 page(void) { static u64 p; if (!p) p = (u64)sysconf(_SC_PAGESIZE); return p; }
 
+_Atomic bool ram_stats, ram_driver;
+static _Atomic i64 live[LOG_COUNT], high[LOG_COUNT];
+void ram_log_add(int k, i64 delta) {
+    i64 n = atomic_fetch_add_explicit(&live[k], delta, memory_order_relaxed) + delta;
+    i64 old = atomic_load_explicit(&high[k], memory_order_relaxed);
+    while (n > old && !atomic_compare_exchange_weak_explicit(&high[k], &old, n, memory_order_relaxed, memory_order_relaxed)) {}
+}
+void ram_stats_start(void) {
+    const char *s = getenv("VIGIL_STATS");
+    if (s && *s == '1') { atomic_store(&ram_stats, true); ram_start(); }
+}
 void ram_add(int kind, i64 bytes) {
+    if (atomic_load_explicit(&ram_stats, memory_order_relaxed)) {
+        switch (kind) {
+        case RAM_HEAP: ram_log_add(LOG_HEAP, bytes); break;
+        case RAM_CODE: ram_log_add(LOG_CODE, bytes); break;
+        case RAM_FILE: ram_log_add(LOG_FILE, bytes); break;
+        case RAM_SHADER: ram_log_add(LOG_SHADER, bytes); break;
+        }
+    }
     atomic_fetch_add_explicit(&held[kind], bytes, memory_order_relaxed);
     if (kind == RAM_STACK) return; // giữ chỗ chứ chưa đụng: không phải lý do để bật luồng nền
     i64 all = atomic_fetch_add_explicit(&held_all, bytes, memory_order_relaxed) + bytes;
@@ -87,6 +106,11 @@ void ram_info(RamInfo *o) {
 }
 // Game chọn cỡ cache theo RAM của máy. Báo đủ 12 GB trên điện thoại thì game giữ luôn cả phần Android và GPU đang cần, rồi cả máy phải đảo swap.
 void ram_guest(RamInfo *o) {
+    if (opt_on(OPT_MEM_REAL)) {
+        u64 a = ram_room(o);
+        if (a < o->avail) o->avail = a;
+        return;
+    }
     if (!opt_on(OPT_MEM_GUEST) || o->total < 2ull << 30) return;
     const u64 all = o->total, keep = all / 10 > 1ull << 30 ? all / 10 : 1ull << 30, least = 256ull << 20, own = o->anon + o->swap;
 #ifdef __ANDROID__
@@ -123,6 +147,35 @@ void ram_cool(u64 at, u64 size) { if (inside(&at, &size)) { int e = errno; madvi
 // Ngưỡng theo phần nghìn RAM còn dùng được, có trần để máy nhiều RAM không báo động sớm vô ích
 static const struct { u16 part; u16 cap_mb; } gate[4] = { { 0, 0 }, { 120, 2048 }, { 70, 1200 }, { 40, 700 } };
 static u64 gate_at(const RamInfo *s, int l) { u64 v = s->total / 1000 * gate[l].part, cap = (u64)gate[l].cap_mb << 20; return v < cap ? v : cap; }
+static pthread_once_t guard_once = PTHREAD_ONCE_INIT;
+static u64 system_low, test_cap;
+static void guard_init(void) {
+    const char *s = getenv("VIGIL_LOW_BYTES"), *t = getenv("VIGIL_TEST_MB");
+    if (s) system_low = strtoull(s, NULL, 10);
+    if (t) test_cap = strtoull(t, NULL, 10) << 20;
+}
+static u64 reserve_bytes(const RamInfo *s) {
+    u64 floor = s->total / 12;
+    return system_low > floor ? system_low : floor;
+}
+u64 ram_room(const RamInfo *s) {
+    pthread_once(&guard_once, guard_init);
+    u64 low = reserve_bytes(s), a = test_cap && test_cap < s->avail ? test_cap : s->avail;
+    return a > low ? a - low : 0;
+}
+int ram_guard(u64 need) {
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    static RamInfo sample;
+    static i64 due;
+    i64 t = now_ms();
+    pthread_mutex_lock(&mu);
+    if (t >= due) { sys_info(&sample); due = t + 50; }
+    RamInfo s = sample;
+    pthread_mutex_unlock(&mu);
+    u64 room = ram_room(&s);
+    int p = ram_pressure();
+    return room <= need || p >= 3 ? 2 : room - need < s.total / 24 || p >= 2 ? 1 : 0;
+}
 static u64 gate_out(const RamInfo *s, int l) { return gate_at(s, l) / 10 * 13; } // ra khỏi mức phải thừa hơn lúc vào 30%
 static double psi(const char *b, const char *kind) { const char *p = strstr(b, kind); return p && (p = strstr(p, "avg10=")) ? strtod(p + 6, NULL) : 0; }
 static double fault_rate; static u64 faults_seen; static i64 faults_at; static int lower_ms; // luồng nền hoặc người giữ look_mu
@@ -384,16 +437,87 @@ static void cold_step(const RamInfo *s, int level, i64 t) {
 
 // ======== luồng nền ========
 
+// Các làn có thể hoàn tất trái thứ tự nộp.
+static int by_start(const void *a, const void *b) {
+    u64 x = ((const GpuSpan *)a)->start, y = ((const GpuSpan *)b)->start;
+    return (x > y) - (x < y);
+}
+u64 timing_union(GpuSpan *s, int n) {
+    qsort(s, (size_t)n, sizeof *s, by_start);
+    u64 total = 0, end = 0;
+    for (int k = 0; k < n; k++) {
+        u64 a = s[k].start > end ? s[k].start : end;
+        if (s[k].end > a) { total += s[k].end - a; end = s[k].end; }
+    }
+    return total;
+}
+static pthread_mutex_t timing_mu = PTHREAD_MUTEX_INITIALIZER;
+static u64 measured[4], cpu_frames, gpu_frames;
+static _Thread_local u64 waited, last_wall, last_cpu;
+void timing_wait(u64 ns) { if (atomic_load_explicit(&ram_stats, memory_order_relaxed)) waited += ns; }
+void timing_gpu(u64 ns) {
+    pthread_mutex_lock(&timing_mu);
+    measured[0] += ns; gpu_frames++;
+    pthread_mutex_unlock(&timing_mu);
+}
+static u64 clock_ns(clockid_t id) {
+    struct timespec t;
+    if (clock_gettime(id, &t)) return 0;
+    return (u64)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+void timing_present(void) {
+    if (!atomic_load_explicit(&ram_stats, memory_order_relaxed)) return;
+    u64 t = clock_ns(CLOCK_MONOTONIC), c = clock_ns(CLOCK_THREAD_CPUTIME_ID);
+    if (last_wall && last_cpu && t > last_wall && c >= last_cpu) {
+        u64 span = t - last_wall, busy = c - last_cpu;
+        if (busy > span) busy = span;
+        pthread_mutex_lock(&timing_mu);
+        measured[1] += busy; measured[2] += span - busy; measured[3] += waited;
+        cpu_frames++;
+        pthread_mutex_unlock(&timing_mu);
+    }
+    last_cpu = c; last_wall = t; waited = 0;
+}
+void timing_read(double out[4]) {
+    pthread_mutex_lock(&timing_mu);
+    for (int k = 0; k < 4; k++) {
+        u64 n = k ? cpu_frames : gpu_frames;
+        out[k] = n ? (double)measured[k] / (1e6 * n) : -1.;
+        measured[k] = 0;
+    }
+    cpu_frames = gpu_frames = 0;
+    pthread_mutex_unlock(&timing_mu);
+}
+void ram_line(FILE *out) {
+    static const char *names[] = { "image","buffer","upload","target","free","pending","bc","cmd","pipeline","odia","heap","jit","mapped","shader","cmd_pools_n","pipelines_n" };
+    _Static_assert(sizeof names / sizeof *names == LOG_COUNT, "ram");
+    RamInfo r; ram_info(&r);
+    char status[4096] = {0}, line[1024];
+    slurp("/proc/self/status", status, sizeof status);
+    int n = snprintf(line, sizeof line, "RAM bytes MemAvailable=%llu RssAnon=%llu RssFile=%llu VmSwap=%llu",
+        (unsigned long long)r.avail, (unsigned long long)r.anon, (unsigned long long)(field(status,"RssFile") << 10), (unsigned long long)r.swap);
+    for (int k = 0; k < LOG_COUNT && n >= 0 && (size_t)n < sizeof line; k++) {
+        if ((k == LOG_CMD || k == LOG_PIPE) && !atomic_load(&ram_driver)) {
+            n += snprintf(line+n, sizeof line-n, " %s=NA", names[k]);
+            continue;
+        }
+        n += snprintf(line+n, sizeof line-n, " %s=%lld/%lld", names[k], (long long)atomic_load(&live[k]), (long long)atomic_load(&high[k]));
+    }
+    fprintf(out, "%s\n", line);
+}
+extern void dxgi_budget_poll(void) __attribute__((weak));
 static void *ram_main(void *unused) {
     extern void role_background(void) __attribute__((weak)); if (role_background) role_background();
     (void)unused;
     prctl(PR_SET_NAME, "vg-ram"); tidier = true;
     prctl(PR_SET_TIMERSLACK, 1000ul); // các lần nghỉ giữa hai miếng chỉ vài chục µs
-    i64 trimmed = 0, tidied = now_ms(), had_at = 0; u64 had = 0;
+    i64 report = 0, trimmed = 0, tidied = now_ms(), had_at = 0; u64 had = 0;
     for (;;) {
         RamInfo s; u32 b = atomic_load(&bell);
         pthread_mutex_lock(&look_mu); look(&s); pthread_mutex_unlock(&look_mu);
         int level = atomic_load(&level_now); i64 t = now_ms();
+        if (dxgi_budget_poll && opt_on(OPT_MEM_ROOM)) dxgi_budget_poll();
+        if (atomic_load(&ram_stats) && t >= report) { ram_line(stderr); report = t + 2000; }
         if (had && t - had_at >= 100) { double drop = had > s.avail ? (double)(had - s.avail) * 1000 / (double)(t - had_at) : 0; falling = drop > falling ? drop : falling * .7 + drop * .3; }
         bool sample = !had || t - had_at >= 100;
         if (opt_on(OPT_MEM_BACK) && t - tidied >= (level ? 1000 : 2000)) { tidied = t; tidy_run(level); }

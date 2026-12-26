@@ -1,6 +1,7 @@
 // Khởi động engine trong tiến trình của app Android, và lớp JNI mỏng phủ lên vigil_android.h.
 #include "vigil_android.h"
 #include "screen.h"
+#include "bo_nho.h"
 #include "snd.h"
 #include "toi_uu.h"
 #include <android/log.h>
@@ -247,6 +248,14 @@ static void j_pad(JNIEnv *e, jclass c, jint i, jboolean on, jint buttons, jint l
 }
 static void j_vk(JNIEnv *e, jclass c, jint vk, jboolean down) { (void)e; (void)c; vigil_key(vk, down); }
 static jlong j_frames(JNIEnv *e, jclass c) { (void)e; (void)c; return (jlong)vigil_frames(); }
+static jdoubleArray j_timings(JNIEnv *e, jclass c) {
+    (void)c;
+    if (!atomic_load(&ram_stats)) return NULL;
+    double t[4]; timing_read(t);
+    jdoubleArray a = (*e)->NewDoubleArray(e, 4);
+    if (a) (*e)->SetDoubleArrayRegion(e, a, 0, 4, t);
+    return a;
+}
 static jint j_gaps(JNIEnv *e, jclass c, jfloatArray out) {
     (void)c;
     float g[512]; const jsize cap = (*e)->GetArrayLength(e, out); const int n = vigil_gaps(g, cap < 512 ? cap : 512);
@@ -333,7 +342,7 @@ VIGIL_API jint JNI_OnLoad(JavaVM *v, void *x) {
         { "surface", "(Landroid/view/Surface;)V", (void *)j_surface }, { "stop", "()V", (void *)j_stop }, { "background", "(Z)V", (void *)j_background },
         { "touch", "(IIFF)V", (void *)j_touch }, { "pointer", "(FF)V", (void *)j_pointer }, { "motion", "(II)V", (void *)j_motion }, { "button", "(IZ)V", (void *)j_button }, { "wheel", "(I)V", (void *)j_wheel },
         { "key", "(IZ)Z", (void *)j_key }, { "text", "(I)V", (void *)j_text }, { "pad", "(IZIIIIIII)V", (void *)j_pad },
-        { "vk", "(IZ)V", (void *)j_vk }, { "frames", "()J", (void *)j_frames }, { "gaps", "([F)I", (void *)j_gaps }, { "hint", "(ZJ)I", (void *)j_hint },
+        { "vk", "(IZ)V", (void *)j_vk }, { "frames", "()J", (void *)j_frames }, { "timings", "()[D", (void *)j_timings }, { "gaps", "([F)I", (void *)j_gaps }, { "hint", "(ZJ)I", (void *)j_hint },
         { "opts", "()[B", (void *)j_opts }, { "optSet", "(Ljava/lang/String;I)Z", (void *)j_opt_set }, { "optReport", "()[B", (void *)j_opt_report }, { "sound", "()[I", (void *)j_sound },
         { "deskOpen", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I", (void *)j_desk_open }, { "deskRun", "(Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;)I", (void *)j_desk_run },
         { "deskRows", "()[B", (void *)j_desk_rows }, { "deskWait", "(II)I", (void *)j_desk_wait }, { "deskDo", "(IIIIII)V", (void *)j_desk_do }, { "deskThumb", "(I[III)Z", (void *)j_desk_thumb },

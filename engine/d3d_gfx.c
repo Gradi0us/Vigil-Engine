@@ -101,6 +101,13 @@ static void drop(void *p) {
         GBuf *b = p; Slice *z = b->old_n ? &b->old[(b->old_at + b->old_n - 1) % b->old_cap] : NULL; if (z && z->last > o->last) { o->last = z->last; o->line = z->line; }
     }
     if (idle(o)) { destroy(o); return; }
+    if (atomic_load_explicit(&ram_stats, memory_order_relaxed)) {
+        if (o->kind == K_TEX) gpu_label(&((GTex *)p)->m, LOG_PENDING);
+        if (o->kind == K_BUF) {
+            GBuf *b = p;
+            for (u32 k = 0; k < b->nblk; k++) gpu_label(&b->blk[k].m, LOG_PENDING);
+        }
+    }
     pthread_mutex_lock(&life_mu);
     if (trash_n == trash_cap) { int cap = trash_cap ? trash_cap * 2 : 256; GObj **t = realloc(trash, (size_t)cap * sizeof *t); if (!t) { pthread_mutex_unlock(&life_mu); return; } trash = t; trash_cap = cap; }
     trash[trash_n++] = o; pthread_mutex_unlock(&life_mu);
@@ -277,6 +284,7 @@ static bool image_make(GTex *t, bool full, VkImage *h, GpuMem *mem, const GInit 
     VkMemoryDedicatedRequirements ded = { .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS }; VkMemoryRequirements2 r = { VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, &ded, { 0, 0, 0 } };
     VkImageMemoryRequirementsInfo2 mi = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2, NULL, *h }; d->vkGetImageMemoryRequirements2(d->h, &mi, &r);
     if (gpu_alloc(d, &r.memoryRequirements, MEM_GPU, false, ded.requiresDedicatedAllocation || (ded.prefersDedicatedAllocation && (e->use & (G_RT | G_DEPTH))), *h, VK_NULL_HANDLE, mem)) {
+        if (e->use & (G_RT | G_DEPTH)) gpu_label(mem, LOG_RT);
         VkBindImageMemoryInfo b = { VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO, NULL, *h, mem->mem, mem->off }; if (d->vkBindImageMemory2(d->h, 1, &b) == VK_SUCCESS) return true;
         gpu_free(d, mem);
     }
@@ -641,7 +649,7 @@ static int side_of(GCtx *g, const GObj *o) { return o->line != g->l || o->main !
 static void wait_for(GCtx *g, Line *l, u64 v) {
     if (l == g->l && v >= l->cur) gfx_flush(g);
     if (v <= l->done) return;
-    u64 t = now_ns(); VkSemaphoreWaitInfo i = { VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, NULL, 0, 1, &l->sem, &v }; g->d->vkWaitSemaphores(g->d->h, &i, ~0ull); line_poll(l); frame_wait_gpu(now_ns() - t);
+    u64 t = now_ns(); VkSemaphoreWaitInfo i = { VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, NULL, 0, 1, &l->sem, &v }; g->d->vkWaitSemaphores(g->d->h, &i, ~0ull); line_poll(l); { u64 elapsed = now_ns() - t; timing_wait(elapsed); frame_wait_gpu(elapsed); }
 }
 static bool up_new(GCtx *g, u64 need, Up *u) {
     for (int k = 0; k < g->nspare; k++) if (g->spare[k].size >= need) { *u = g->spare[k]; g->spare[k] = g->spare[--g->nspare]; u->at = 0; return true; }
@@ -682,12 +690,12 @@ static void cb_open(GCtx *g) {
     Batch *b = &g->b[g->bi]; Dev *d = g->d; if (g->open) return;
     if (b->val > g->l->done) wait_for(g, g->l, b->val);
     ts_read(g, b, g->bi);
-    if (!b->pool) { VkCommandPoolCreateInfo i = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, NULL, VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, d->family }; d->vkCreateCommandPool(d->h, &i, NULL, &b->pool); } else d->vkResetCommandPool(d->h, b->pool, 0);
+    if (!b->pool) { VkCommandPoolCreateInfo i = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, NULL, VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, d->family }; d->vkCreateCommandPool(d->h, &i, NULL, &b->pool); } else d->vkResetCommandPool(d->h, b->pool, opt_on(OPT_MEM_POOL) && ram_guard(0) ? VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT : 0);
     for (int k = 0; k < b->ndp && k <= b->dpi; k++) d->vkResetDescriptorPool(d->h, b->dp[k], 0);
     b->dpi = 0; if (b->skey) memset(b->skey, 0, b->scap * 8); b->sn = 0;
     for (int k = 0; k < b->nup; k++) { // vùng upload trả về kho; chỉ giữ lại một ít
         if (g->nspare == g->cspare) { int cap = g->cspare ? g->cspare * 2 : 16; Up *t = realloc(g->spare, (size_t)cap * sizeof *t); if (t) { g->spare = t; g->cspare = cap; } }
-        if (g->nspare < g->cspare && g->nspare < 8 && b->up[k].size <= 16u << 20) b->up[k].last = g->l->cur, g->spare[g->nspare++] = b->up[k]; else { d->vkDestroyBuffer(d->h, b->up[k].h, NULL); gpu_free(d, &b->up[k].m); }
+        if (!(opt_on(OPT_MEM_DRAIN) && ram_guard(0)) && g->nspare < g->cspare && g->nspare < 8 && b->up[k].size <= 16u << 20) b->up[k].last = g->l->cur, g->spare[g->nspare++] = b->up[k]; else { d->vkDestroyBuffer(d->h, b->up[k].h, NULL); gpu_free(d, &b->up[k].m); }
     }
     b->nup = 0; b->used = 0; b->nseq = 0; b->pre = cb_new(g); b->main = cb_new(g); seq_put(b, 0, b->main); g->bef = VK_NULL_HANDLE; g->main_rec = false;
     g->open = true; g->pre_used = g->main_used = false; g->dirty = D_ALL; g->dset = 0x3f; g->dres = 0x3f; g->vres = true; g->pipe_now = g->cs_now = VK_NULL_HANDLE; g->lay_now = g->cs_lay = VK_NULL_HANDLE; g->batch_draws = 0; g->batch_up = 0;
@@ -815,7 +823,7 @@ static void load_now(GTex *t) { // ảnh vừa tạo, chưa giao cho ai: chép b
     if (!own) own = gfx_new(t->d);
     if (own) {
         static u64 sum, mark; sum += t->init ? t->init->size : 0; copy_init(own, t); own->no_drain = true; gfx_flush(own);
-        if (sum > 16u << 20 && opt_on(OPT_MEM_SINGLE)) { if (!own->dead && mark) wait_for(own, own->l, mark); mark = own->l->cur - 1; sum = 0; sweep(); } // CPU nạp nhanh hơn GPU chép: đứng chờ đợt trước, bản tạm không bao giờ quá hai đợt 16 MB
+        if ((sum > 16u << 20 && opt_on(OPT_MEM_SINGLE)) || (opt_on(OPT_MEM_DRAIN) && ram_guard(sum) == 2)) { if (!own->dead && mark) wait_for(own, own->l, mark); mark = own->l->cur - 1; sum = 0; sweep(); } // CPU nạp nhanh hơn GPU chép: đứng chờ đợt trước, bản tạm không bao giờ quá hai đợt 16 MB
     }
     pthread_mutex_unlock(&mu);
 }
@@ -2211,6 +2219,7 @@ void gfx_flush(GCtx *g) {
     b->val = g->l->cur++; g->bi = (g->bi + 1) % NBATCH; g->open = false; g->asked = 0; g->st.submits++;
     if (e != VK_SUCCESS) { fprintf(stderr, "vigil-run: GPU không nhận lệnh vẽ (%d)\n", e); g->dead = true; g->l->done = b->val; }
     const u32 ask = atomic_load(&trim_ask); if (ask != g->trimmed) { g->trimmed = ask; line_poll(g->l); spare_trim(g, 0); buf_trim(g); shadow_trim(g, 1); pools_trim(g, atomic_load(&trim_level) >= 3 ? 64 : 1024); }
+    if (opt_on(OPT_MEM_DRAIN) && ram_guard(0)) spare_trim(g, 0);
     if (opt_on(OPT_MEM_SINGLE)) { spare_trim(g, NBATCH * 2); if (g->l->cur % TRIM_EVERY == 0) { line_poll(g->l); buf_trim(g); shadow_trim(g, TRIM_EVERY * 4); } }
     line_poll(g->l); sweep(); if (g->dead_seen != (u32)dead_n) sweep_pipes(g);
 }

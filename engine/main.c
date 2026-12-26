@@ -79,6 +79,7 @@ static struct timespec began;
 static bool opt_table;
 void main_report(void); void jit_help_print(void);
 void main_report(void) {
+    if (atomic_load(&ram_stats)) ram_line(stderr);
     if (opt_table) { frame_report(stderr); opt_report(stderr); ram_report(stderr); }
     if (!opt_stats) return;
     struct timespec t;
@@ -127,6 +128,7 @@ static void opt_begin(const char *exe) { // thư mục gốc đã biết
     if (r && *r) snprintf(path, sizeof(path), "%s/ProgramData/Vigil/toi-uu.txt", r); else snprintf(path, sizeof(path), "%s/.vigil/c/ProgramData/Vigil/toi-uu.txt", h && *h ? h : "/tmp");
     opt_load(f && *f ? f : path);
     if (s && *s && strcmp(s, "0")) opt_table = true;
+    ram_stats_start();
     frame_session(exe);
 }
 static void begin(void) { clock_gettime(CLOCK_MONOTONIC, &began); signal(SIGPIPE, SIG_IGN); run_init(); shared_page_init(); }

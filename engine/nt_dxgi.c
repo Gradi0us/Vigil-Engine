@@ -333,6 +333,11 @@ static u64 local_budget(Dev *d) { // máy có VK_EXT_memory_budget thì hỏi th
         if (b.heapBudget[at]) budget = b.heapBudget[at];
     }
     if (tight(d)) { RamInfo r; ram_info(&r); const u64 room = dvk_memory_used() + r.avail / 2, most = r.total / 4; if (r.total) { budget = MIN(budget, MIN(room, most)); opt_count(OPT_MEM_BUDGET, 0); } }
+    if (opt_on(OPT_MEM_ROOM) && d->props.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
+        RamInfo r; ram_info(&r);
+        u64 allowed = dvk_memory_used() + ram_room(&r) / 2;
+        if (r.total && allowed < budget) budget = allowed;
+    }
     return budget;
 }
 M(adp, QueryVideoMemoryInfo) {
@@ -340,6 +345,10 @@ M(adp, QueryVideoMemoryInfo) {
     if (!o || U32(1) || U32(2) > 1) return E_INVALIDARG;
     if (d && U32(2) == 0) { budget = local_budget(d); used = dvk_memory_used(); }
     else if (d) for (u32 i = 0; i < d->mem.memoryHeapCount; i++) if (!(d->mem.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)) budget += d->mem.memoryHeaps[i].size / 2;
+    if (U32(2) && opt_on(OPT_MEM_ROOM)) {
+        RamInfo r; ram_info(&r); u64 cap = ram_room(&r) / 2;
+        if (cap < budget) budget = cap;
+    }
     o[0] = budget; o[1] = used; o[2] = budget / 2; o[3] = U32(2) ? 0 : P(Adapter, 0)->reserve;
     return D3D_OK;
 }
@@ -348,10 +357,13 @@ typedef struct { u64 event; u32 cookie; } Watch; static Watch watch[16]; static 
 static void budget_tick(void) {
     static _Atomic u64 next; const u64 t = now_ns(); if (t < atomic_load_explicit(&next, memory_order_relaxed)) return;
     atomic_store(&next, t + 1000000000ull); pthread_mutex_lock(&watch_mu); bool any = false; for (int i = 0; i < 16; i++) any |= watch[i].cookie != 0;
-    if (any) { const u64 b = local_budget(dev_get()), gap = b > budget_was ? b - budget_was : budget_was - b; if (!budget_was) budget_was = b; else if (gap > budget_was / 16) { budget_was = b; for (int i = 0; i < 16; i++) if (watch[i].cookie) signal_handle(watch[i].event); } }
+    if (any) { const u64 b = local_budget(dev_get()), gap = b > budget_was ? b - budget_was : budget_was - b; if (!budget_was && !opt_on(OPT_MEM_ROOM)) budget_was = b; else if (gap > budget_was / 16) { budget_was = b; for (int i = 0; i < 16; i++) if (watch[i].cookie) signal_handle(watch[i].event); } }
     pthread_mutex_unlock(&watch_mu);
 }
-M(adp, WatchBudget) { u32 *o = P(u32, 2); if (!arg(c, 1) || !o) return DXGI_ERROR_INVALID_CALL; *o = 0; pthread_mutex_lock(&watch_mu); for (int i = 0; i < 16 && !*o; i++) if (!watch[i].cookie) watch[i] = (Watch){ arg(c, 1), *o = ++watch_next }; budget_was = local_budget(dev_get()); pthread_mutex_unlock(&watch_mu); return *o ? D3D_OK : E_OUTOFMEMORY; }
+// Khi nạp bản đồ có thể không hề Present trong nhiều giây.
+void dxgi_budget_poll(void);
+void dxgi_budget_poll(void) { budget_tick(); }
+M(adp, WatchBudget) { u32 *o = P(u32, 2); if (!arg(c, 1) || !o) return DXGI_ERROR_INVALID_CALL; *o = 0; pthread_mutex_lock(&watch_mu); for (int i = 0; i < 16 && !*o; i++) if (!watch[i].cookie) watch[i] = (Watch){ arg(c, 1), *o = ++watch_next }; budget_was = local_budget(dev_get()); pthread_mutex_unlock(&watch_mu); if (*o && opt_on(OPT_MEM_ROOM)) ram_start(); return *o ? D3D_OK : E_OUTOFMEMORY; }
 M(adp, UnwatchBudget) { pthread_mutex_lock(&watch_mu); for (int i = 0; i < 16; i++) if (watch[i].cookie && watch[i].cookie == U32(1)) watch[i].cookie = 0; pthread_mutex_unlock(&watch_mu); return 0; }
 M(adp, SetVideoMemoryReservation) { if (U32(1) || U32(2) > 1) return E_INVALIDARG; if (U32(2) == 0) { if (arg(c, 3) > local_budget(dev_get()) / 2) return E_INVALIDARG; P(Adapter, 0)->reserve = arg(c, 3); } return D3D_OK; }
 static Adapter *adapter_new(Factory *f, bool warp) {

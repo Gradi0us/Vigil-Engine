@@ -12,7 +12,7 @@ static _Atomic u64 disk_wrote, disk_back; static bool disk_try;  // disk_try: đ
 
 static void disk_forget(u64 a, u64 e) { // giữ vm_mu. Bỏ một phần ô thì phần kia vẫn đang nằm trên tệp: chưa cho dùng lại chỗ
     u32 top = 0;
-    for (u32 i = 0; i < disk_top; i++) { DiskSlot *s = &disk_slot[i]; if (s->at && s->at >= a && s->at + DISK_CHUNK <= e) s->at = 0; if (s->at) top = i + 1; }
+    for (u32 i = 0; i < disk_top; i++) { DiskSlot *s = &disk_slot[i]; if (s->at && s->at >= a && s->at + DISK_CHUNK <= e) { s->at = 0; ram_note(LOG_ODIA, -(i64)DISK_CHUNK); } if (s->at) top = i + 1; }
     disk_top = top;
 }
 static u32 disk_sec(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (u32)t.tv_sec; }
@@ -59,6 +59,7 @@ static int disk_move(u64 at, u8 *copy) {
             if (blank) { drop_pages(r, at, at + DISK_CHUNK); done = 1; }
             else if (mmap((void *)at, DISK_CHUNK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED | MAP_NORESERVE, disk_fd, (off_t)slot * DISK_CHUNK) != MAP_FAILED) {
                 span_forget(at, at + DISK_CHUNK); // cũng trả ngăn cũ của chính ô này
+                ram_note(LOG_ODIA, DISK_CHUNK);
                 disk_slot[slot] = (DiskSlot){ at, t, disk_try ? 0 : old < 0 ? 30 : wait < 600 ? wait * 2 : wait }; if (disk_top <= (u32)slot) disk_top = (u32)slot + 1;
                 r->filed = true; done = 1; if (old >= 0) atomic_fetch_add(&disk_back, 1);
             }

@@ -3,6 +3,23 @@
 #pragma once
 #include "vg.h"
 #include <stdio.h>
+#include <stdatomic.h>
+
+enum { LOG_IMG, LOG_BUF, LOG_UP, LOG_RT, LOG_FREE, LOG_PENDING, LOG_BC, LOG_CMD, LOG_PIPE,
+       LOG_ODIA, LOG_HEAP, LOG_CODE, LOG_FILE, LOG_SHADER, LOG_POOLS, LOG_PIPES, LOG_COUNT };
+extern _Atomic bool ram_stats, ram_driver;
+void ram_log_add(int key, i64 delta);
+static inline void ram_note(int key, i64 delta) {
+    if (__builtin_expect(atomic_load_explicit(&ram_stats, memory_order_relaxed), 0)) ram_log_add(key, delta);
+}
+void ram_stats_start(void);
+void ram_line(FILE *out);
+void timing_wait(u64 ns);
+void timing_present(void);
+void timing_read(double out[4]);
+void timing_gpu(u64 ns);
+typedef struct { u64 start, end; } GpuSpan;
+u64 timing_union(GpuSpan *spans, int n);
 
 enum { RAM_GAME, RAM_HEAP, RAM_STACK, RAM_IMAGE, RAM_FILE, RAM_CODE, RAM_TEXTURE, RAM_BUFFER, RAM_UPLOAD, RAM_SHADER, RAM_MEDIA, RAM_OTHER, RAM_KINDS };
 void ram_add(int kind, i64 bytes);                // cộng, trừ số byte đang giữ. Rẻ, gọi được từ nhiều luồng
@@ -18,6 +35,8 @@ void ram_report(FILE *f);                         // in cùng opt_report: từng
 
 typedef struct { u64 total, avail, swap_total, swap_free, rss, swap, anon, file, minflt, majflt; } RamInfo; // byte, trừ hai số lỗi trang
 void ram_info(RamInfo *o);                        // đọc /proc ngay lúc gọi. Trong cgroup có giới hạn thì total và avail theo giới hạn đó
+int ram_guard(u64 need);
+u64 ram_room(const RamInfo *s);
 void ram_guest(RamInfo *o);                       // mem.maygame: đổi total, avail và swap thành con số nên báo cho chương trình
 void ram_start(void);                             // bật luồng nền nếu chưa có. Tự bật khi các loại cộng lại quá 64 MB
 void ram_watch(void (*fn)(int level));            // gọi trên luồng nền mỗi khi mức đổi

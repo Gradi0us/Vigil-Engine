@@ -105,6 +105,9 @@ object Store {
         e["VIGIL_SCREEN"] = screen(c)
         e["VIGIL_FRAME"] = frame(c).toString()
         e["VIGIL_STATS"] = "1"
+        val info = android.app.ActivityManager.MemoryInfo()
+        c.getSystemService(android.app.ActivityManager::class.java).getMemoryInfo(info)
+        e["VIGIL_LOW_BYTES"] = info.threshold.toString()
         optString(c).takeIf { it.isNotEmpty() }?.let { e["VIGIL_OPT"] = it }
         for (w in extra(c).split(' ', '\n')) { val at = w.indexOf('='); if (at > 0 && !w.startsWith("--")) w.substring(0, at).let { k -> e[k] = if (k == "VIGIL_OPT" && e[k] != null) e[k] + ";" + w.substring(at + 1) else w.substring(at + 1) } }
         return e

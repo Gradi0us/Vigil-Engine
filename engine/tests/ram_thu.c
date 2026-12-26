@@ -115,6 +115,31 @@ static int do_cao(void) { // mức "cao" chỉ bật nhóm của nó, và công 
 }
 int main(int argc, char **argv) {
     opt_init();
+    if (argc > 1 && !strcmp(argv[1], "ledger")) {
+        ram_stats_start();
+        ram_add(RAM_HEAP, 456); ram_add(RAM_HEAP, -123);
+        ram_note(LOG_BC, 800); ram_note(LOG_BC, -800);
+        ram_line(stdout);
+        return 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "room")) {
+        RamInfo s = { .total = 1200ull << 20, .avail = 450ull << 20 };
+        if (ram_room(&s) != (250ull << 20)) return 1;
+        ram_guest(&s);
+        if (s.avail != (250ull << 20)) return 2;
+        s.avail = 150ull << 20;
+        ram_guest(&s);
+        return s.avail != 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "timing")) {
+        GpuSpan t[] = { {7,12}, {2,8}, {4,5}, {16,19}, {7,12} };
+        if (timing_union(t, 5) != 13) return 1;
+        ram_stats_start(); timing_gpu(3000000); timing_gpu(5000000);
+        timing_present(); usleep(2000); timing_wait(1000000); timing_present();
+        double m[4]; timing_read(m);
+        if (m[0] != 4 || m[1] < 0 || m[2] < 0 || m[3] != 1) return 2;
+        timing_read(m); return m[0] >= 0 || m[1] >= 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "cao")) return do_cao();
     if (argc > 1 && !strcmp(argv[1], "khe")) do_khe(argc > 2 ? atof(argv[2]) : 5, argc > 3 ? strtoull(argv[3], NULL, 10) : 64, argc > 4 ? atof(argv[4]) : 6);
     else if (argc > 1 && !strcmp(argv[1], "canh")) do_canh(argc > 2 ? strtoull(argv[2], NULL, 10) : 300, argc > 3 ? atoi(argv[3]) : 6);

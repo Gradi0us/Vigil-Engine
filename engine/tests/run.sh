@@ -36,6 +36,10 @@ gcc -std=gnu11 -O2 -Wall -Wextra tests/snd_clock.c -pthread -lm -o "$T/snd_clock
     "$T/snd_clock" > "$T/snd_clock.txt" && ok snd_clock || no snd_clock
 gcc -std=gnu11 -O2 -o "$T/vai_thu" tests/vai_thu.c toi_uu.c ../core/nhip.c -lm -lpthread 2> "$T/vai_thu.dung" && "$T/vai_thu" > /dev/null 2>&1 && ok "vai_thu: chọn nhân theo sức" || no "vai_thu"
 gcc -std=gnu11 -O2 -I. -I../core -o "$T/ram_thu" tests/ram_thu.c bo_nho.c dieu_phoi.c toi_uu.c ../core/nhip.c -lm -lpthread && "$T/ram_thu" cao > "$T/cao.txt" 2>&1 && ok "$(tail -1 "$T/cao.txt")" || no "mức cao"
+VIGIL_STATS=1 "$T/ram_thu" ledger > "$T/ledger.txt" &&
+    grep -q 'MemAvailable=.*RssAnon=.*RssFile=.*VmSwap=.*bc=0/800 .*heap=333/456' "$T/ledger.txt" && ok "R1 đỉnh RAM" || no "R1 sổ RAM"
+VIGIL_LOW_BYTES=209715200 VIGIL_OPT=mem.ramthat=1 "$T/ram_thu" room && ok "R3 ngưỡng RAM" || no "R3 ngưỡng RAM"
+VIGIL_STATS=1 "$T/ram_thu" timing && ok "R4 hợp khoảng và thời gian luồng" || no "R4 thời gian"
 if command -v clang > /dev/null && [ -d /usr/aarch64-linux-gnu ]; then # NDK của Android là clang: soát trước để khỏi vấp lúc dựng APK
     for f in *.c; do clang --target=aarch64-linux-gnu --sysroot=/usr/aarch64-linux-gnu -isystem /usr/aarch64-linux-gnu/include -idirafter /usr/include -I. -I../core -fsyntax-only -std=gnu11 -w "$f" 2>> "$T/clang.txt" || echo "$f"; done > "$T/clang.sai" 2>&1
     [ -s "$T/clang.sai" ] && no "clang: $(tr '\n' ' ' < "$T/clang.sai")" || ok "clang dịch được mọi tệp"
@@ -146,6 +150,9 @@ for n in files sys threads seh gui proc sec dichvu net chu gdip ram nhan2 thietb
 VIGIL_OPT="he.driver=1" self driver; VIGIL_OPT="he.driver=1" self kmdf; self driver tat # driver .sys chạy trong tiến trình riêng; tắt công tắc thì trả lỗi như trước
 (case "$A" in qemu*) A=$X ;; esac; VIGIL_OPT="ban.chung=1" self ban; exit $fail) || fail=1 # hai tiến trình đọc nhớ của nhau: qemu không làm được, bản ARM64 thử trên điện thoại (android/chay-song-song.sh)
 # mã đã dịch được lưu lại: lượt sau hầu như không phải dịch gì. Lỗi từng gặp: một hàm trả kết quả bằng cờ làm cả bộ lưu bị bỏ mỗi lần chạy
+mapdir=$(mktemp -d "$T/perf.XXXXXX")
+[ -n "$mapdir" ] && TMPDIR="$(cd "$mapdir" && pwd)" VIGIL_PERFMAP=1 timeout 90 $A "$G/cpu.exe" 1 > "$T/perf.txt" 2>&1 &&
+    grep -Eq '^[0-9a-f]+ [0-9a-f]+ exe_[0-9a-f]+' "$mapdir"/perf-*.map && ok "R4 perf map" || no "R4 perf map"
 mkdir -p "$T/luu"; rm -rf "$T/luu"/*; for k in 1 2; do VIGIL_ROOT="$(cd "$T/luu" && pwd)/c" timeout 60 $A --stats "$G/cpu.exe" 1 2>&1 > /dev/null | grep -a 'lệnh x86 đã dịch' | sed 's/.*giây, \([0-9]*\) khối.*/\1/' > "$T/luu.$k"; done
 k1=$(cat "$T/luu.1") k2=$(cat "$T/luu.2"); [ "${k1:-0}" -gt 100 ] && [ "${k2:-$k1}" -lt $((k1 / 4)) ] && ok "mã lưu lại: lượt đầu dịch $k1 khối, lượt sau $k2" || no "mã lưu lại: lượt đầu dịch $k1 khối, lượt sau $k2"
 self msi
@@ -243,20 +250,27 @@ if { coi 3d || coi arm3d; } && [ -s "$G/d11.exe" ] && [ -f "$ICD" ]; then # lớ
     if coi 3d; then
     gcc -std=gnu11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections tests/d12_tile.c -Wl,--gc-sections -o "$T/d12_tile" && "$T/d12_tile" && ok d12_tile || no d12_tile
     gcc -std=gnu11 -O2 -Wall -Wextra tests/d3d_area.c -o "$T/d3d_area" && "$T/d3d_area" && ok d3d_area || no d3d_area
+    VIGIL_TEST_MB=1 VIGIL_OPT="mem.conlai=1" ve dxgi.budget "$X" "$G/dxgi.exe" budget
     # In hex không mất bit, bỏ phần đệm hàng. Giữ nguyên mọi công tắc khác giữa các lần chạy.
     for api in d11 d12; do
-        modes="tat vung xoa chung"
+        modes="tat vung xoa chung ram"
         rows=100
         if [ "$api" = d12 ]; then modes="$modes noi"; rows=332; fi
         for mode in $modes; do
             switches="gpu.vung=0;gpu.noi=0;gpu.xoa=0"
             case $mode in
                 tat) ;;
+                ram) switches="$switches;mem.rong=1;mem.doigpu=1;mem.bolenh=1" ;;
                 chung) switches="gpu.vung=1;gpu.noi=1;gpu.xoa=1" ;;
                 *) switches="$switches;gpu.$mode=1" ;;
             esac
             tag=$api.gpu.$mode
-            VIGIL_AREA_GRID=8 VIGIL_VK_DEBUG=1 VIGIL_STATS=1 VIGIL_OPT="$switches" ve "$tag" "$X" "$G/$api.exe" gpu.bytes
+            cap=0
+            if [ "$mode" = ram ]; then cap=1; fi
+            VIGIL_TEST_MB=$cap VIGIL_AREA_GRID=8 VIGIL_VK_DEBUG=1 VIGIL_STATS=1 VIGIL_OPT="$switches" ve "$tag" "$X" "$G/$api.exe" gpu.bytes
+            if [ "$mode" = ram ]; then
+                awk '$1=="mem.rong" && $3+0>0 {ok=1} END {exit !ok}' "$T/$tag.err" || no "$tag chưa vào nhánh RAM thấp"
+            fi
             grep -a '^GPU ' "$T/$tag.txt" > "$T/$tag.hex"
             [ "$(wc -l < "$T/$tag.hex")" -eq "$rows" ] || no "$tag thiếu dữ liệu"
             if [ "$mode" != tat ]; then

@@ -3926,6 +3926,30 @@ static Block *build_split(u64 rip) { // dựng ở chỗ nháp rồi đưa về 
     for (u32 k = 0; k < nclink; k++) to[k] = clink[k].rip;
     return place(&(Cached){ .rip = rip, .code = (u8 *)start, .bytes = bytes, .hot = b->nhot, .slots = b->slots - (u32)sizeof(Block) - 8, .nslot = b->n, .fix = cfix, .link = clink, .nfix = (u16)ncfix, .nlink = (u16)nclink }, to, true);
 }
+// Đang giữ mu, cả mã vừa dịch lẫn khối lấy từ bộ lưu đều qua đây.
+static void perf_block(const Block *b) {
+    static FILE *out;
+    static bool tried;
+    if (!tried) {
+        tried = true;
+        const char *s = getenv("VIGIL_PERFMAP");
+        if (!s || *s != '1') return;
+        const char *dir = getenv("TMPDIR");
+        char path[4096];
+        int len = snprintf(path, sizeof path, "%s/perf-%d.map", dir && *dir ? dir : "/tmp", getpid());
+        if (len < 0 || (size_t)len >= sizeof path) return;
+        int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (fd < 0) return;
+        out = fdopen(fd, "w");
+        if (!out) { close(fd); return; }
+        fprintf(stderr, "VIGIL_PERFMAP %s\n", path);
+    }
+    if (!out) return;
+    if (split) fprintf(out, "%llx %x exe_%llx_hot\n", (unsigned long long)b->code - 8, (unsigned)b->nhot, (unsigned long long)b->rip);
+    fprintf(out, "%llx %llx exe_%llx\n", (unsigned long long)(b + 1) + rx,
+        (unsigned long long)(b->size - sizeof *b), (unsigned long long)b->rip);
+    fflush(out);
+}
 void *jit_block(u64 rip) {
     pthread_mutex_lock(&mu);
     Block *b = find(rip);
@@ -3942,6 +3966,7 @@ void *jit_block(u64 rip) {
             atomic_store_explicit(&hash[h], b, memory_order_release);
             if (!page_note(b)) { drop_block(b); chunk[b->chunk].epoch = retire(); b = NULL; }
             else {
+                perf_block(b);
                 if (caching && !old && !nosave) cache_add(&(Cached){ .rip = rip, .code = split ? space + b->hot : (u8 *)(b + 1), .cold = (u8 *)(b + 1), .hot = b->nhot, .bytes = b->size - (u32)sizeof(Block) + b->nhot, .slots = b->slots - (u32)sizeof(Block) + b->nhot, .nslot = b->n,
                     .span = cspan, .fix = cfix, .link = clink, .nspan = (u16)ncspan, .nfix = (u16)ncfix, .nlink = (u16)nclink, .tso = (u16)kind(), .odd = odd_count(rip, (const Slot *)((const u8 *)b + b->slots), b->n) });
                 remember(b, atomic_load(&gen));
