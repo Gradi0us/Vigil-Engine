@@ -354,6 +354,27 @@ void dvk_driver_report(FILE *f) {
 }
 // Khối đang sống xếp theo loại và cỡ: biết ngay chương trình xin gì mà tốn. Chỉ ghi khi in thống kê, canh bằng mem_mu.
 static struct { u64 size; int n; u8 ram, kind; } who[1024];
+// Theo mảnh thật của bộ cấp phát, kể cả scratch và bản BC. Không phụ thuộc tiện ích báo RAM của driver.
+typedef struct { i64 n, bytes; } MemBin;
+static MemBin mem_bins[4][4];
+static void bin_note(int label, int kind, u64 bytes, int sign) {
+    if (label != LOG_BUF && label != LOG_UP) return;
+    unsigned b = bytes<=65536 ? 0 : bytes<=1048576 ? 1 : bytes<=16777216 ? 2 : 3;
+    MemBin *p=&mem_bins[kind&3][b];
+    p->n+=sign;
+    p->bytes+=sign*(i64)bytes;
+}
+void dvk_buffer_report(FILE *out) {
+    MemBin snap[4][4];
+    if (pthread_mutex_trylock(&mem_mu)) return;
+    memcpy(snap,mem_bins,sizeof snap);
+    pthread_mutex_unlock(&mem_mu);
+    const char *types[]={"GPU","UPLOAD","READBACK","LIVE"};
+    const char *sizes[]={"<=64KiB","64KiB-1MiB","1-16MiB",">16MiB"};
+    for (int t=0;t<4;t++) for (int b=0;b<4;b++) if (snap[t][b].n)
+        fprintf(out,"RAM VK buffer=%s size=%s n=%lld bytes=%lld\n",types[t],sizes[b],
+            (long long)snap[t][b].n,(long long)snap[t][b].bytes);
+}
 static void who_note(u8 ram, u8 kind, u64 size, int add) {
     if (!drv_on) return;
     for (u32 i = (u32)((size * 4 + ram) * 0x9E3779B97F4A7C15ull >> 54), k = 0; k < LEN(who); k++, i = (i + 1) % LEN(who)) {
@@ -725,6 +746,7 @@ bool gpu_alloc(Dev *d, const VkMemoryRequirements *q, int kind, bool linear, boo
         if (k) {
             k->label = ram == RAM_UPLOAD ? LOG_UP : linear ? LOG_BUF : LOG_IMG;
             ram_note(k->label, (i64)k->size);
+            if (atomic_load(&ram_stats)) bin_note(k->label, kind, k->size, 1);
             if (k->block->pool) ram_note(LOG_FREE, -(i64)k->size);
             k->ram = ram; k->kind = (u8)kind; who_note(ram, (u8)kind, k->size, 1); k->want = (u32)(k->size - (q->size < k->size ? q->size : k->size)); k->block->used += k->size;
             ms.used += k->size; ms.pad += k->want; ms.allocs++; ram_add(ram, (i64)k->size); ram_add(RAM_OTHER, -(i64)k->size);
@@ -742,9 +764,15 @@ bool gpu_alloc(Dev *d, const VkMemoryRequirements *q, int kind, bool linear, boo
 void gpu_label(const GpuMem *m, int label) {
     Chunk *k = m->block;
     if (k && atomic_load_explicit(&ram_stats, memory_order_relaxed)) {
-        ram_log_add(k->label, -(i64)k->size);
-        k->label = (u8)label;
-        ram_log_add(label, (i64)k->size);
+        pthread_mutex_lock(&mem_mu);
+        if (k->label != label) {
+            ram_log_add(k->label, -(i64)k->size);
+            bin_note(k->label, k->kind, k->size, -1);
+            k->label = (u8)label;
+            bin_note(k->label, k->kind, k->size, 1);
+            ram_log_add(label, (i64)k->size);
+        }
+        pthread_mutex_unlock(&mem_mu);
     }
 }
 void gpu_free(Dev *d, GpuMem *m) {
@@ -754,6 +782,7 @@ void gpu_free(Dev *d, GpuMem *m) {
     bool release = opt_on(OPT_MEM_EMPTY) && ram_guard(0);
     pthread_mutex_lock(&mem_mu);
     ram_note(k->label, -(i64)k->size);
+    if (atomic_load(&ram_stats)) bin_note(k->label, k->kind, k->size, -1);
     if (p) ram_note(LOG_FREE, (i64)k->size);
     who_note(k->ram, k->kind, k->size, -1); ms.used -= k->size; ms.pad -= k->want; k->want = 0; b->used -= k->size; ram_add(k->ram, -(i64)k->size); ram_add(RAM_OTHER, (i64)k->size);
     if (p) {

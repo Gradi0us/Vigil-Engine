@@ -37,6 +37,7 @@ gcc -std=gnu11 -O2 -Wall -Wextra tests/snd_clock.c -pthread -lm -o "$T/snd_clock
 gcc -std=gnu11 -O2 -o "$T/vai_thu" tests/vai_thu.c toi_uu.c ../core/nhip.c -lm -lpthread 2> "$T/vai_thu.dung" && "$T/vai_thu" > /dev/null 2>&1 && ok "vai_thu: chọn nhân theo sức" || no "vai_thu"
 gcc -std=gnu11 -O2 -I. -I../core -o "$T/ram_thu" tests/ram_thu.c bo_nho.c dieu_phoi.c toi_uu.c ../core/nhip.c -lm -lpthread && "$T/ram_thu" cao > "$T/cao.txt" 2>&1 && ok "$(tail -1 "$T/cao.txt")" || no "mức cao"
 VIGIL_STATS=1 "$T/ram_thu" ledger > "$T/ledger.txt" &&
+    grep -q 'pending=49680/30474240 .*pending_MiB=0.0474/29.0625' "$T/ledger.txt" &&
     grep -q 'MemAvailable=.*RssAnon=.*RssFile=.*VmSwap=.*bc=0/800 .*heap=333/456' "$T/ledger.txt" && ok "R1 đỉnh RAM" || no "R1 sổ RAM"
 VIGIL_LOW_BYTES=209715200 VIGIL_OPT=mem.ramthat=1 "$T/ram_thu" room && ok "R3 ngưỡng RAM" || no "R3 ngưỡng RAM"
 VIGIL_STATS=1 "$T/ram_thu" timing && ok "R4 hợp khoảng và thời gian luồng" || no "R4 thời gian"
@@ -250,7 +251,7 @@ if { coi 3d || coi arm3d; } && [ -s "$G/d11.exe" ] && [ -f "$ICD" ]; then # lớ
     if coi 3d; then
     gcc -std=gnu11 -O2 -Wall -Wextra tests/fluidmotion_case.c chen_khung.c chen_khung_canh.c -lm -o "$T/fluid_case" && "$T/fluid_case" && ok fluid_case || no fluid_case
     gcc -std=gnu11 -O2 -Wall -Wextra -DTEST_SCENE canh.c tests/optics_case.c -o "$T/scene_case" && "$T/scene_case" && ok scene_case || no scene_case
-    gcc -std=gnu11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections tests/d12_tile.c canh.c -Wl,--gc-sections -o "$T/d12_tile" && "$T/d12_tile" && ok d12_tile || no d12_tile
+    gcc -std=gnu11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections tests/d12_tile.c canh.c -Wl,--gc-sections -lpthread -o "$T/d12_tile" && "$T/d12_tile" && ok d12_tile || no d12_tile
     gcc -std=gnu11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections tests/d11_scene.c canh.c -Wl,--gc-sections -o "$T/d11_scene" && "$T/d11_scene" && ok d11_scene || no d11_scene
     gcc -std=gnu11 -O2 -Wall -Wextra tests/d3d_area.c -o "$T/d3d_area" && "$T/d3d_area" && ok d3d_area || no d3d_area
     VIGIL_TEST_MB=1 VIGIL_OPT="mem.conlai=1" ve dxgi.budget "$X" "$G/dxgi.exe" budget
@@ -297,6 +298,12 @@ if { coi 3d || coi arm3d; } && [ -s "$G/d11.exe" ] && [ -f "$ICD" ]; then # lớ
             fi
         done
     done
+    VIGIL_VK_NOBC=1 VIGIL_STATS=1 VIGIL_OPT='gpu.bctep=1;gpu.astc=0' ve d12.bcfile "$X" "$G/d12.exe" bc.file
+    grep -q 'RAM BC bytes file=0 written=129024 .*failures_n=0 peak=129024 ' "$T/d12.bcfile.err" &&
+        grep -q 'RAM D12 image=' "$T/d12.bcfile.err" && grep -q 'RAM D12 buffer=' "$T/d12.bcfile.err" &&
+        ok "D12 BC ra tệp đúng một lần và sổ chi tiết" || no "D12 BC ra tệp"
+    VIGIL_VK_NOBC=1 VIGIL_OPT='gpu.bctep=0;gpu.astc=0' ve d12.bcbase "$X" "$G/d12.exe" bc.file
+    VIGIL_VK_NOBC=1 VIGIL_STATS=1 VIGIL_OPT='mem.capdan=1' ve d12.pages "$X" "$G/d12.exe"
     VIGIL_D12_CPU_STATS=1 ve d12.stats $X "$G/d12.exe"
     VIGIL_REQUIRE_STATS=1 VIGIL_D11_SO_COMPUTE=1 ve d11.compute $X "$G/d11.exe"
     VIGIL_OPT="gpu.indirect=1;gpu.hoi=1" ve d12.indirect $X "$G/d12.exe"

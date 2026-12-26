@@ -14,6 +14,7 @@ static inline void ram_note(int key, i64 delta) {
 }
 void ram_stats_start(void);
 void ram_line(FILE *out);
+void ram_detail(FILE *out);
 void timing_wait(u64 ns);
 void timing_present(void);
 void timing_read(double out[4]);

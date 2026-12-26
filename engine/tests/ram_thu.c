@@ -119,6 +119,7 @@ int main(int argc, char **argv) {
         ram_stats_start();
         ram_add(RAM_HEAP, 456); ram_add(RAM_HEAP, -123);
         ram_note(LOG_BC, 800); ram_note(LOG_BC, -800);
+        ram_note(LOG_PENDING, 30474240); ram_note(LOG_PENDING, 49680-30474240);
         ram_line(stdout);
         return 0;
     }

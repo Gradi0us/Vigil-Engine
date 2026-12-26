@@ -15,3 +15,7 @@ typedef struct { VkImageFormatListCreateInfo l; VkFormat f[16]; } BcList;
 bool bc_image_info(const Dev *d, VkImageCreateInfo *i, BcList *keep); // đổi mô tả ảnh BC sang dạng sẽ tạo thật. false: không phải ảnh BC, hoặc GPU đọc được
 void bc_stats(u64 out[6]);                         // ảnh, byte ảnh thật, byte bản gốc giữ kèm, lượt mở, khối đã mở, lần đọc ngược hụt
 VkResult bc_initial(Dev *d, const VkImageCreateInfo *i, VkImage *out, bool fixed, const GInit *init);
+
+VkResult bc_image12(Dev *d, const VkImageCreateInfo *i, VkImage *out);
+void bc_retire(VkCommandBuffer cb);
+u64 bc_payload(VkImage img);

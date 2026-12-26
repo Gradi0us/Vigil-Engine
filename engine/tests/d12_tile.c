@@ -75,7 +75,34 @@ static void scene_slots(void) {
     free(trace.state);
 }
 
+static void ram_alias(void) {
+    RamItem *h=detail_add((RamRow){.heap=1,.type=1,.req=1024});
+    RamRow row={.heap=1,.type=1,.dim=1,.mode=1,.off=128,.req=256,.payload=240};
+    RamItem *a=detail_add(row);
+    row.off=256;
+    RamItem *b=detail_add(row);
+    row.off=768;
+    RamItem *c=detail_add(row);
+    RamItem *img=detail_add((RamRow){.dim=3,.fmt=28,.type=1,.req=4096,.payload=1024});
+    assert(h && a && b && c && img);
+    Res r={.detail=img};
+    detail_touch(&r,1);
+    detail_touch(&r,4);
+    char *s=NULL;
+    size_t len=0;
+    FILE *f=open_memstream(&s,&len);
+    assert(f);
+    d12_detail(f);
+    fclose(f);
+    assert(strstr(s,"placed_union=640 used_pct=62.50"));
+    assert(strstr(s,"n=3 req=768 payload=720"));
+    assert(strstr(s,"delta=3072 no_copy=0 no_read_rt=4096 no_view_or_read_rt=0 untouched=0"));
+    free(s);
+    detail_drop(b); detail_drop(h); detail_drop(img); detail_drop(a); detail_drop(c);
+    assert(!detail_count && !details);
+}
 int main(void) {
+    ram_alias();
     assert(back_flags12(0x20) == 1 && back_flags12(0x60) == 1);
     assert(back_flags12(0x420) == 5 && back_flags12(0x460) == 5);
     scene_slots();

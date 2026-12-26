@@ -542,6 +542,58 @@ static void t_bench(void) {
         for (int f = 0; f < 10; f++) { clear(0, 0, 0, 1, 6); list->CopyBufferRegion(bf, 0, cb, 0, 65536); target(NULL, 6); list->SetGraphicsRootSignature(r); list->SetPipelineState(ps[0]); for (int i = 0; i < 200; i++) { D3D12_RESOURCE_STATES A = D3D12_RESOURCE_STATE_COPY_DEST, B = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, C = D3D12_RESOURCE_STATE_INDEX_BUFFER; barrier(bf, i ? (D3D12_RESOURCE_STATES)(B | C) : A, i == 199 ? A : (D3D12_RESOURCE_STATES)(B | C)); list->DrawInstanced(3, 1, 0, 0); } double a = ms_now(); run(); a = ms_now() - a; if (!f || a < sum) sum = a; }
         printf("  200 lệnh vẽ xen 200 rào, ảnh 1024: %.2f ms mỗi khung\n", sum); }
 }
+// 6 mặt x 3 mip BC3, có đệm hàng ở mip cuối. Reset allocator giữa nạp và đọc.
+static void t_bc_file(void) {
+    static BYTE bytes[6*22528];
+    for (UINT i=0; i<sizeof bytes; i++) bytes[i]=(BYTE)(i*37+(i>>8));
+    const DXGI_FORMAT fmt=DXGI_FORMAT_BC3_UNORM;
+    auto t=make(texdesc(128,128,fmt,D3D12_RESOURCE_FLAG_NONE,6,3),D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_COPY_DEST);
+    auto src=upload(bytes,sizeof bytes), dst=readback(sizeof bytes);
+    if (!t || !src || !dst) return;
+    D3D12_TEXTURE_COPY_LOCATION a={}, b={};
+    a.pResource=t; a.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    b.pResource=src; b.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    const UINT base[]={0,16384,20480};
+    for (UINT i=0; i<18; i++) {
+        UINT w=128>>(i%3);
+        a.SubresourceIndex=i;
+        b.PlacedFootprint.Offset=(i/3)*22528+base[i%3];
+        b.PlacedFootprint.Footprint={fmt,w,w,1,w==128 ? 512u : 256u};
+        list->CopyTextureRegion(&a,0,0,0,&b,NULL);
+    }
+    barrier(t,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COPY_SOURCE);
+    run();
+    for (int pass=0; pass<2; pass++) {
+        if (pass) {
+            barrier(t,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COPY_DEST);
+            a.SubresourceIndex=17;
+            b.PlacedFootprint.Offset=0;
+            b.PlacedFootprint.Footprint={fmt,128,128,1,512};
+            D3D12_BOX box={4,4,0,16,12,1};
+            list->CopyTextureRegion(&a,8,12,0,&b,&box);
+            for (UINT y=0; y<2; y++)
+                memcpy(bytes+5*22528+20480+(y+3)*256+32,bytes+(y+1)*512+16,48);
+            barrier(t,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COPY_SOURCE);
+        }
+        for (UINT i=0; i<18; i++) {
+            UINT w=128>>(i%3);
+            tex_out(t,i,dst,(i/3)*22528+base[i%3],w,w,w==128 ? 512 : 256,fmt);
+        }
+        run();
+        BYTE *map=NULL;
+        bool same=OK(dst->Map(0,NULL,(void **)&map)) && map;
+        for (UINT i=0; same && i<18; i++) {
+            UINT w=128>>(i%3);
+            for (UINT y=0; same && y<w/4; y++) {
+                UINT off=(i/3)*22528+base[i%3]+y*(w==128 ? 512 : 256);
+                same=!memcmp(bytes+off,map+off,w*4);
+            }
+        }
+        if (map) dst->Unmap(0,NULL);
+        check(same,"BC cube 6 lớp 3 mip đúng từng byte, lượt %d",pass);
+    }
+    t->Release(); src->Release(); dst->Release();
+}
 static void t_bc(void) { // ảnh nén BC: nạp từng mức, vùng con, đọc ngược, BC <-> UINT, view sRGB. Trên GPU không có BC thì cũng phải ra y như vậy
     printf("Ảnh nén BC\n"); static const struct { DXGI_FORMAT f, u; UINT b; BYTE d[16]; UINT want; const char *n; } k[] = {
         { DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_R32G32_UINT, 8, { 0x00, 0xf8, 0x1f, 0x00, 0, 0, 0, 0 }, 0xff0000ff, "BC1" }, { DXGI_FORMAT_BC3_UNORM, DXGI_FORMAT_R32G32B32A32_UINT, 16, { 0x80, 0x80, 0, 0, 0, 0, 0, 0, 0xe0, 0x07, 0xe0, 0x07 }, 0x8000ff00, "BC3" },
@@ -763,6 +815,7 @@ int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "tachcanh")) return scene_test12(false);
     if (argc > 1 && !strcmp(argv[1], "tachcanh.cs")) return scene_test12(true);
     if (argc > 1 && !strcmp(argv[1], "tachcanh.uv")) return scene_test12(false,true);
+    if (argc > 1 && !strcmp(argv[1], "bc.file")) { t_bc_file(); return bad != 0; }
     if (argc > 1 && !strcmp(argv[1], "gpu.bytes")) { gpu_bytes(); return bad != 0; }
     if (argc > 1 && !strcmp(argv[1], "do")) { t_bench(); return bad; }
     t_device(); t_root(); t_draw(); t_bind(); t_compute(); t_copy(); t_sync(); t_reuse(); t_burst(); Sleep(4500); t_draw(); /* mem.shaderxong: module đã trả thì pipeline dựng lại vẫn phải vẽ đúng */ t_near(); t_more(); t_new(); t_hlsl(); if (compile) { t_stage(); t_lean(); } t_bc();
