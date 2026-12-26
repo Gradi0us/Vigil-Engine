@@ -58,7 +58,7 @@ struct Cx {
     struct DrawQueue *draws;
 };
 _Static_assert(offsetof(Cx, o) == 0, "Cx must start with the COM object");
-struct Dv { Ob o; Gam *gam; Sub mt, note, video; Dev *d; Cx *imm; u32 level, flags, except; bool d10, prot; pthread_mutex_t mu, ctx_mu; Ob *states[256]; };
+struct Dv { Ob o; Gam *gam; Sub mt, note, video; Dev *d; Cx *imm; u32 level, flags, except; bool d10, prot; pthread_mutex_t mu, ctx_mu; Ob *states[256]; bool so_compute; };
 typedef struct { u32 left, top, front, right, bottom, back; } Box;
 typedef struct { u64 p; u32 row, slice; } Mapped;
 
@@ -360,7 +360,8 @@ static u32 make_shader(Dv *d, int stage, const void *code, u64 size, const void 
     if (!code || size < 32 || size > 1u << 30) return E_INVALIDARG;
     ShOpts o; opts_for(d, &o);
     if (so_n) {
-        if (!d->d->xfb) return E_NOTIMPL;
+        o.so_compute = raster == ~0u && d->so_compute;
+        if (!o.so_compute && !d->d->xfb) return E_NOTIMPL;
         o.xfb = true; o.so_decl = so; o.so_count = so_n; o.so_raster = (int)raster;
         for (u32 k = 0; k < 4 && k < nstride && strides; k++) o.so_stride[k] = strides[k];
     }
@@ -371,8 +372,8 @@ static u32 make_shader(Dv *d, int stage, const void *code, u64 size, const void 
     Sha *h = ob_new(d, sizeof *h, K_SHADER, stage); if (!h) { shader_free(&s); return E_OUTOFMEMORY; }
     for (int k = 0; k < s.res_n; k++) if (s.res[k].cls == RES_UAV) h->uav = true;
     if (stage == SH_PS) { for (int k = 0; k < s.out_n; k++) h->dual |= s.out[k].reg == 1 && !strncasecmp(s.out[k].name, "SV_Target", 9); h->count = dxbc_asks_samples(code, size); }
-    if (h->dual || h->count) { if ((h->blob = malloc(size))) { memcpy(h->blob, code, size); h->size = size; } else h->dual = h->count = false; }
-    h->s = gshader_new(d->d, &s); shader_free(&s);
+    if (h->dual || h->count || (stage == SH_VS && d->so_compute)) { if ((h->blob = malloc(size))) { memcpy(h->blob, code, size); h->size = size; } else h->dual = h->count = false; }
+    h->s = o.so_compute ? gshader_so(d->d, &s, &o) : gshader_new(d->d, &s); shader_free(&s);
     if (!h->s) { ob_rel(h); return E_FAIL; }
     return (u32)give(out, h);
 }
@@ -531,7 +532,7 @@ F(st_depth) { return state_desc(c, 13); } F(st_raster) { return state_desc(c, 10
 // ======== truy vấn ========
 enum { QT_EVENT, QT_OCCLUSION, QT_TIMESTAMP, QT_DISJOINT, QT_PIPELINE, QT_PREDICATE, QT_SO, QT_SO_OVER };
 static void part_to(Cx *x, Qry *q, bool v);
-extern bool gfx_geometry_streams(Dev *d);
+
 static u32 make_query(Dv *d, u32 type, u32 misc, u32 cx, bool pred, void **out) {
     static const u8 kind[8] = { Q_EVENT, Q_OCCLUSION, Q_TIMESTAMP, Q_EVENT, Q_PIPELINE, Q_OCCLUSION_BOOL, Q_SO, Q_SO };
     if (out) *out = NULL;
@@ -539,9 +540,7 @@ static u32 make_query(Dv *d, u32 type, u32 misc, u32 cx, bool pred, void **out) 
     u32 t = type;
     if (type >= 8) t = 6 + (type & 1);              // truy vấn riêng từng stream
     // Bộ đếm không có trên GPU: vẫn giữ Begin/End, không phát lệnh Vulkan.
-    bool zero = (t == QT_PIPELINE && !d->d->f.pipelineStatisticsQuery) ||
-                ((t == QT_SO || t == QT_SO_OVER) && type >= 10 && !gfx_geometry_streams(d->d));
-    if (!zero && (t == QT_SO || t == QT_SO_OVER) && !d->d->xfb) return E_NOTIMPL;
+    bool zero = t == QT_PIPELINE && !d->d->f.pipelineStatisticsQuery;
     if (!out) return D3D_FALSE;
     Qry *q = ob_new(d, sizeof *q, pred || type == QT_PREDICATE || t == QT_SO_OVER ? K_PRED : K_QUERY, 0); if (!q) return E_OUTOFMEMORY;
     q->type = type; q->misc = misc; q->ctx = cx;
@@ -948,13 +947,26 @@ static GShader *ps_variant(Sha *h, bool two, u32 samples) { // hiếm: trộn ha
     GShader *none = NULL; if (!atomic_compare_exchange_strong(at, &none, g)) { gshader_free(g); g = none; }
     return g;
 }
+static GShader *vs_compute(Sha *h) {
+    GShader *g = atomic_load(&h->two);
+    if (g || !h->blob) return g;
+    ShOpts o; opts_for(h->o.dev, &o); o.so_compute = true;
+    Shader s = { 0 };
+    if (shader_dxbc(h->blob, h->size, &o, &s)) g = gshader_so(h->o.dev->d, &s, &o);
+    shader_free(&s);
+    GShader *none = NULL;
+    if (g && !atomic_compare_exchange_strong(&h->two, &none, g)) { gshader_free(g); g = none; }
+    return g;
+}
 static void push(Cx *x) {
     St *t = &x->s; GCtx *g = x->g; u32 d = x->dirty;
     if (d & D_BLEND || x->dsh >> SH_PS & 1) { // trộn hai nguồn cần bản shader khác: SV_Target1 thành nguồn thứ hai của ô 0
         bool want = uses_src1(t->bs) && t->sh[SH_PS] && t->sh[SH_PS]->dual; if (want != x->two) { x->two = want; x->dsh |= 1u << SH_PS; }
     }
     if (d & D_RT) { u32 n = t->dsv ? t->dsv->res->samples : 1; for (int k = 0; k < 8; k++) if (t->rtv[k]) { n = t->rtv[k]->res->samples; break; } if (n != x->samples) { x->samples = n; if (t->sh[SH_PS] && t->sh[SH_PS]->count) x->dsh |= 1u << SH_PS; } }
-    for (u32 m = x->dsh & 0x1f; m; m &= m - 1) { int s = __builtin_ctz(m); Sha *h = t->sh[s]; gfx_shader(g, s, !h ? NULL : s == SH_PS && (x->two || h->count) ? ps_variant(h, x->two, x->samples) : h->s); }
+    if (x->dsh & (1u << SH_GS)) x->dsh |= 1u << SH_VS;
+    bool compute = t->sh[SH_GS] && gshader_is_so(t->sh[SH_GS]->s);
+    for (u32 m = x->dsh & 0x1f; m; m &= m - 1) { int s = __builtin_ctz(m); Sha *h = t->sh[s]; gfx_shader(g, s, !h ? NULL : s == SH_VS && compute ? vs_compute(h) : s == SH_PS && (x->two || h->count) ? ps_variant(h, x->two, x->samples) : h->s); }
     x->dsh &= 0x20;
     for (int s = SH_VS; s <= SH_PS; s++) if (x->dcb[s] | x->dsamp[s] | x->dsrv[s][0] | x->dsrv[s][1] | x->duav[0]) push_stage(x, s, 0);
     x->duav[0] = 0;
@@ -1794,7 +1806,7 @@ static u32 make_device(bool d10, u32 flags, const u32 *levels, u32 n, Dv **out) 
     if (!lv) return DXGI_ERROR_UNSUPPORTED;
     Dv *d = calloc(1, sizeof *d); if (!d) return E_OUTOFMEMORY;
     tables_init();
-    d->o.kind = K_DEV; d->o.dev = d; atomic_init(&d->o.ref, 1); d->d10 = d10; d->prot = d10 && !(flags & 1); d->o.vt = vt_dev[d10][d->prot && d10]; d->mt = (Sub){ vt_mt, &d->o }; d->video = (Sub){ vt_video, &d->o }; d->d = g; d->level = lv; d->flags = flags;
+    d->o.kind = K_DEV; d->o.dev = d; atomic_init(&d->o.ref, 1); d->d10 = d10; d->prot = d10 && !(flags & 1); d->o.vt = vt_dev[d10][d->prot && d10]; d->mt = (Sub){ vt_mt, &d->o }; d->video = (Sub){ vt_video, &d->o }; d->d = g; d->so_compute = gfx_so_compute(g); d->level = lv; d->flags = flags;
     pthread_mutexattr_t a; pthread_mutexattr_init(&a); pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE); pthread_mutex_init(&d->mu, &a); pthread_mutex_init(&d->ctx_mu, &a); pthread_mutexattr_destroy(&a);
     if (!(d->imm = make_ctx(d, false, 0))) { ob_rel(d); return E_OUTOFMEMORY; }
     ob_hold(d->imm); ob_rel(d->imm); // chỉ thiết bị giữ ngữ cảnh; chương trình lấy qua GetImmediateContext

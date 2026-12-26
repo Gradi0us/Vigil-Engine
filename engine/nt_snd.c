@@ -1660,14 +1660,18 @@ F(dsb_qi) {
     return f_com_qi(c); // IKsPropertySet (EAX) rơi vào đây: không có
 }
 F(dsb_caps) { const DsBuf *b = THIS(DsBuf); u32 *o = P(u32, 1); if (!o || o[0] < 20) return E_INVALIDARG; o[1] = b->flags | (b->flags & DSB_PRIMARY ? 0 : 8); o[2] = b->bytes; o[3] = o[4] = 0; return S_OK; } // DSBCAPS_LOCSOFTWARE
-F(dsb_position) {
-    DsBuf *b = THIS(DsBuf);
+static u32 ds_cursors(DsBuf *b, u32 *read_pos) {
     const bool on = atomic_load(&b->playing);
     const u64 t = atomic_load(&b->total), since = t - MIN(t, atomic_load(&b->seek)); const double heard = b->voice ? snd_pos(b->voice) : 0;
     u64 lag = on && heard < (double)t ? t - (u64)heard : 0; if (lag > since) lag = since; // phần đã lấy đi trộn mà loa chưa phát
-    const u64 at = atomic_load(&b->base) + t, n = b->frames;
-    if (P(u32, 1)) *P(u32, 1) = (u32)((at + n * (1 + lag / n) - lag) % n) * b->f.align;
-    if (P(u32, 2)) *P(u32, 2) = (u32)((at + (on ? MIN((u64)b->freq / 100, n / 2) : 0)) % n) * b->f.align; // chừa thêm một khối trộn: từ đây trở đi ghi vào là chắc chắn kịp
+    const u64 n = b->frames, play = (atomic_load(&b->base) + t - lag) % n;
+    const u64 lead = on ? snd_write_lead(n, b->freq, lag) : 0;
+    if (read_pos) *read_pos = (u32)play * b->f.align;
+    return (u32)((play + lead) % n) * b->f.align;
+}
+F(dsb_position) {
+    u32 write_pos = ds_cursors(THIS(DsBuf), P(u32, 1));
+    if (P(u32, 2)) *P(u32, 2) = write_pos;
     return S_OK;
 }
 F(dsb_format) { const DsBuf *b = THIS(DsBuf); if (P(u8, 1)) { const u32 n = MIN(U32(2), b->wfx_n); memcpy(P(u8, 1), b->wfx, n); if (P(u32, 3)) *P(u32, 3) = n; } else if (P(u32, 3)) *P(u32, 3) = b->wfx_n; else return E_INVALIDARG; return S_OK; }
@@ -1680,7 +1684,7 @@ F(dsb_lock) { // (chỗ, số byte, **p1, *n1, **p2, *n2, cờ)
     DsBuf *b = THIS(DsBuf); u32 at = U32(1), n = U32(2); const u32 fl = U32(7);
     if (!P(u64, 3) || !P(u32, 4)) return E_INVALIDARG;
     if (!b->mem) return DSERR(70); // bộ đệm chính chỉ mở cho DSSCL_WRITEPRIMARY
-    if (fl & 1) { const u32 k = b->f.align; at = (u32)((atomic_load(&b->base) + atomic_load(&b->total)) % b->frames) * k; } // DSBLOCK_FROMWRITECURSOR
+    if (fl & 1) at = ds_cursors(b, NULL); // DSBLOCK_FROMWRITECURSOR
     if (fl & 2) n = b->bytes;
     if (at >= b->bytes || !n || n > b->bytes) return E_INVALIDARG;
     const u32 a = MIN(n, b->bytes - at);

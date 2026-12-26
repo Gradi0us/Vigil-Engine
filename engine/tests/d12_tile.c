@@ -4,6 +4,25 @@
 _Atomic u64 vg_opt_hits[OPT_COUNT], vg_opt_gain[OPT_COUNT];
 
 int main(void) {
+    assert(ia_primitives(5, 6) == 4 && ia_primitives(4, 6) == 2);
+    assert(!ia_primitives(5, 1) && ia_primitives(13, 8) == 2 && ia_primitives(36, 12) == 3);
+    Pso p = { .stages = VK_SHADER_STAGE_VERTEX_BIT };
+    List stats = { .nstats = 2, .topo = 4, .pso = &p };
+    count_draw(&stats, 6, 1);
+    assert(stats.soft_stat[1].value[0] == 6 && stats.soft_stat[1].value[1] == 2);
+    stats.nstats = 1;
+    stats.topo = 5;
+    count_draw(&stats, 6, 3);
+    assert(stats.soft_stat[0].value[0] == 24 && stats.soft_stat[0].value[1] == 14);
+    assert(stats.soft_stat[0].value[2] == 24 && stats.soft_stat[0].value[7] == 0);
+    assert(stats.soft_stat[1].value[2] == 6);
+    assert(stats.soft_stat[0].value[5] == 14);
+    p.discard = true;
+    count_draw(&stats, 6, 1);
+    assert(stats.soft_stat[0].value[5] == 14);
+    p.threads = 64;
+    count_dispatch(&stats, 2, 3, 4);
+    assert(stats.soft_stat[0].value[10] == 1536 && !stats.soft_stat[1].value[10]);
     u32 ps[] = {
         0x50, 27, 0x04000064, 0x101032, 1, 1, 0x04001858, 0x107000, 2, 0x5555,
         0x0500001b, 0x100032, 0, 0x101e46, 1, 0x05000036, 0x100082, 0, 0x4001, 0,

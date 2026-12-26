@@ -198,6 +198,8 @@ if { coi 3d || coi arm3d; } && [ -s "$G/d11.exe" ] && [ -f "$ICD" ]; then # lớ
     ve() { n=$1; shift; timeout 900 "$@" > "$T/$n.txt" 2> "$T/$n.err" && ok "$n: $(tail -1 "$T/$n.txt" | tr -d '\r')" || { no "$n"; grep -a SAI "$T/$n.txt" | head -5; tail -3 "$T/$n.err"; }; }
     if coi 3d; then
     gcc -std=gnu11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections tests/d12_tile.c -Wl,--gc-sections -o "$T/d12_tile" && "$T/d12_tile" && ok d12_tile || no d12_tile
+    VIGIL_D12_CPU_STATS=1 ve d12.stats $X "$G/d12.exe"
+    VIGIL_REQUIRE_STATS=1 VIGIL_D11_SO_COMPUTE=1 ve d11.compute $X "$G/d11.exe"
     VIGIL_OPT="gpu.indirect=1;gpu.hoi=1" ve d12.indirect $X "$G/d12.exe"
     VIGIL_STATS=1 VIGIL_OPT='gpu.tile=1;gpu.nap=0;gpu.gop=0' ve d12.tile $X "$G/d12.exe"
 gcc -std=gnu11 -O2 -I. -I../core -o "$T/vk_thu" tests/vk_thu.c d3d_vk.c d3d_bc.c d3d_clip.c bo_nho.c dieu_phoi.c toi_uu.c decode.c ../core/nhip.c -lpthread -ldl -lm > "$T/vk_thu.dung" 2>&1 &&

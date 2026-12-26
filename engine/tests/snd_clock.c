@@ -77,6 +77,65 @@ static void slow_open(int done_ms, int ready_ms, int expected_ms) {
     snd_close(probe_voice);
 }
 
+static void latency_jump(int ms) {
+    u64 sent = 0;
+    ticks = 1;
+    done_at = ready_at = ticks + 210000000;
+    atomic_store(&opening.done, false);
+    atomic_store(&opening.ready, false);
+    ring_reset();
+    atomic_store(&dev_latency, 0);
+    probe_voice = snd_open(fill, &sent, SND_RATE, 2);
+    assert(probe_voice);
+    atomic_store(&probe_voice->on, true);
+    u64 next = run_clock(&opening, 0);
+    double last = snd_pos(probe_voice);
+    assert(next == 210000001 && fabs(last - 210 * 48) < 1);
+    for (int phase = 0; phase < 2; phase++) {
+        int delay = phase ? 0 : ms * 48;
+        atomic_store(&dev_latency, delay);
+        assert(snd_latency_frames() == SND_BLOCK + delay);
+        for (int i = 0; i < 1010; i++) {
+            float out[2 * SND_BLOCK];
+            u64 period = ring_tick(), start = next;
+            next += period;
+            ring_read(out, SND_BLOCK);
+            for (int part = 1; part <= 10; part++) {
+                ticks = start + period * part / 10;
+                double pos = snd_pos(probe_voice);
+                assert(pos - last >= 46.79 && pos - last <= 49.21);
+                u64 lead = snd_write_lead(12000, SND_RATE, sent - (u64)pos);
+                assert(lead > 0 && lead <= 80 * 48);
+                last = pos;
+            }
+        }
+        assert(fabs(last - ((double)sent - delay)) < 1);
+    }
+    atomic_store(&probe_voice->on, false);
+    snd_close(probe_voice);
+}
+
+static void warm_start(void) {
+    u64 sent = 0;
+    ticks = 1;
+    atomic_store(&dev_latency, 250 * 48);
+    SndVoice *v = snd_open(fill, &sent, SND_RATE, 2);
+    assert(v);
+    atomic_store(&v->on, true);
+    for (int i = 0; i < 70; i++) {
+        float out[2 * SND_BLOCK];
+        mix_block(out, SND_BLOCK, 10000000);
+        ticks += 10000000;
+        double ms = snd_pos(v) / 48;
+        if (i == 38) assert(fabs(ms * 88.2 - 35280) <= 1800); // đầu khối cuối của waveOut
+        if (i == 59) assert(fabs(ms - 600) <= 45);
+        if (i == 69) assert(fabs(ms - 700) <= 25);
+    }
+    assert(snd_write_lead(2, 44100, 11025) == 1);
+    atomic_store(&v->on, false);
+    snd_close(v);
+}
+
 static void simulate(int n, double speed, bool pause) {
     u64 sent = 0, received = 0;
     SndVoice *v = snd_open(fill, &sent, SND_RATE, 2);
@@ -159,6 +218,9 @@ int main(void) {
     slow_open(80, 215, 220);
     slow_open(3200, 3200, 3200);
     slow_open(210, 9999, 1210);
+    latency_jump(144);
+    latency_jump(250);
+    warm_start();
     stalled();
     for (int i = -1; i <= 1; i++) {
         simulate(1536, 1 + .005*i, true);

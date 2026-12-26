@@ -9,6 +9,14 @@
 
 enum { SND_RATE = 48000, SND_BLOCK = 480, SND_MAX_CH = 8 };
 
+// Giữ khoảng ghi trong nửa vòng, tối đa 60 ms kể cả khi loa Bluetooth trễ hơn.
+static inline u64 snd_write_lead(u64 frames, u32 freq, u64 lag) {
+    u64 lead = lag + freq / 100 + 1, cap = (u64)freq * 60 / 1000;
+    if (!cap) cap = 1;
+    if (lead > cap) lead = cap;
+    return lead > frames / 2 ? frames / 2 : lead;
+}
+
 // ---- nguồn phát ----
 void snd_rate(SndVoice *v, double rate);           // đổi tần số nguồn ngay cả khi đang phát
 void snd_count_underruns(SndVoice *v, bool on);    // tắt cho nguồn mà hết dữ liệu là chuyện bình thường
