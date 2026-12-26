@@ -2,6 +2,8 @@
 #define _GNU_SOURCE
 #include "nt_ext.h"
 #include <errno.h>
+#include <sys/socket.h>
+#include <stddef.h>
 #include <fcntl.h>
 #include <math.h>
 #include <strings.h>
@@ -42,7 +44,7 @@ typedef struct VTable { struct VTable *next; const ApiFn *fn; int n; char iface[
 static VTable *vtables;
 MUTEX(vt_mu);
 // fn có thể nằm trong bảng static của người gọi: cùng bảng, cùng tên thì trả lại bảng cũ. Ô NULL là hàm trả E_NOTIMPL.
-F(not_impl) { return E_NOTIMPL; }
+F(not_impl) { log_api("COM: E_NOTIMPL"); return E_NOTIMPL; }
 u64 com_vtable(const char *iface, const ApiFn *fn, int n) {
     LOCK(vt_mu);
     for (VTable *v = vtables; v; v = v->next) if (v->fn == fn && v->n == n && !strcmp(v->iface, iface)) { UNLOCK(vt_mu); return (u64)v->at; }
@@ -112,12 +114,21 @@ static u32 factory_new(ComCreate create, const Guid *iid, u64 *out) {
 }
 
 // Lớp do chính chương trình đăng ký bằng CoRegisterClassObject
-typedef struct Reg { struct Reg *next; Guid id; void *factory; u32 cookie, flags; } Reg;
+typedef struct Reg { struct Reg *next; Guid id; void *factory; u32 cookie, flags,context; int fd; _Atomic u32 refs; } Reg;
+static int endpoint(u32,const Guid *,bool);
+static u32 local_server(const Guid *,const Guid *,u64 *);
+static void reg_put(Reg *r) {
+    if (atomic_fetch_sub(&r->refs,1)==1) { com_release(r->factory); free(r); }
+}
 static Reg *regs; static u32 next_cookie = 1;
 F(CoRegisterClassObject) {
-    if (!arg(c, 1) || !arg(c, 4)) return E_INVALIDARG;
+    if (!arg(c,0) || !arg(c, 1) || !arg(c, 4)) return E_INVALIDARG;
     Reg *r = calloc(1, sizeof *r); if (!r) return E_OUTOFMEMORY;
     r->id = *P(Guid, 0); r->factory = P(void, 1); r->flags = U32(3);
+    atomic_init(&r->refs,1);
+    r->context=U32(2) | ((U32(3)&1)?1:0);
+    r->fd=-1;
+    if ((r->context&4) && (r->fd=endpoint(0,&r->id,true))<0) { free(r); return 0x800401fbu; }
     com_addref(r->factory);
     LOCK(class_mu); r->cookie = next_cookie++; r->next = regs; regs = r; UNLOCK(class_mu);
     *P(u32, 4) = r->cookie; return S_OK;
@@ -126,48 +137,59 @@ F(CoRevokeClassObject) {
     Reg *hit = NULL;
     LOCK(class_mu); for (Reg **p = &regs; *p; p = &(*p)->next) if ((*p)->cookie == U32(0)) { hit = *p; *p = hit->next; break; } UNLOCK(class_mu);
     if (!hit) return E_INVALIDARG;
-    com_release(hit->factory); free(hit); return S_OK;
+    if (hit->fd>=0) shutdown(hit->fd,SHUT_RDWR);
+    reg_put(hit); return S_OK;
 }
-F(CoResumeClassObjects) { return S_OK; }
-F(CoSuspendClassObjects) { return S_OK; }
+static void suspend_classes(bool pause) {
+    LOCK(class_mu);
+    for (Reg *r=regs;r;r=r->next) if (pause) r->flags|=4; else r->flags&=~4u;
+    UNLOCK(class_mu);
+}
+F(CoResumeClassObjects) { suspend_classes(false); return S_OK; }
+F(CoSuspendClassObjects) { suspend_classes(true); return S_OK; }
 
-static u32 class_object(const Guid *id, const Guid *iid, u64 *out) {
+static u32 class_object(u32 ctx,const Guid *id, const Guid *iid, u64 *out) {
     *out = 0;
-    ComCreate make = class_find(id);
+    ComCreate make = (ctx&3)?class_find(id):NULL;
     if (make) return factory_new(make, iid, out);
-    void *f = NULL;
-    LOCK(class_mu); for (Reg *r = regs; r && !f; r = r->next) if (guid_eq(&r->id, id)) f = r->factory; UNLOCK(class_mu);
-    if (f) return com_qi(f, iid, (void **)out);
+    Reg *f=NULL;
+    LOCK(class_mu);
+    for (Reg *r=regs;r && !f;r=r->next) if (!(r->flags&4) && (ctx&r->context) && guid_eq(&r->id,id)) {
+        f=r; atomic_fetch_add(&f->refs,1);
+    }
+    UNLOCK(class_mu);
+    if (f) { u32 hr=com_qi(f->factory,iid,(void **)out); reg_put(f); return hr; }
     char t[40], p[100]; guid_text(id, t); snprintf(p, sizeof(p), "0 CLSID\\%s\\InprocServer32", t);
-    char *dll = reg_text(p, NULL); // DLL mà trình cài đặt đã ghi vào HKCR
+    char *dll = (ctx&3)?reg_text(p, NULL):NULL; // DLL mà trình cài đặt đã ghi vào HKCR
     if (dll) {
         u64 a = (u64)dll, h = guest_call(&self->cpu, api_address("kernel32", "LoadLibraryA"), 1, &a); free(dll);
         u64 b[2] = { h, (u64)"DllGetClassObject" }, get = h ? guest_call(&self->cpu, api_address("kernel32", "GetProcAddress"), 2, b) : 0;
         if (!get) return 0x800401F8u; // CO_E_DLLNOTFOUND
         u64 k[3] = { (u64)id, (u64)iid, (u64)out }; return (u32)guest_call(&self->cpu, get, 3, k);
     }
+    if (ctx&4) return local_server(id,iid,out);
     log_api("lớp COM %s chưa có", t);
     return REGDB_E_CLASSNOTREG;
 }
-static u32 create_instance(const Guid *id, u64 outer, const Guid *iid, u64 *out) {
+static u32 create_instance(u32 ctx,const Guid *id, u64 outer, const Guid *iid, u64 *out) {
     if (!out) return E_POINTER;
     *out = 0;
-    ComCreate make = class_find(id);
+    ComCreate make = (ctx&3)?class_find(id):NULL;
     if (make) return outer ? CLASS_E_NOAGGREGATION : make(iid, (void **)out);
-    u64 f; u32 r = class_object(id, &IID_IClassFactory, &f);
+    u64 f; u32 r = class_object(ctx,id, &IID_IClassFactory, &f);
     if (r) return r;
     u64 a[3] = { outer, (u64)iid, (u64)out };
     r = com_call((void *)f, 3, 3, a);
     com_release((void *)f);
     return r;
 }
-F(CoCreateInstance) { return create_instance(P(Guid, 0), arg(c, 1), P(Guid, 3), P(u64, 4)); }
-F(CoGetClassObject) { return P(u64, 4) ? class_object(P(Guid, 0), P(Guid, 3), P(u64, 4)) : E_POINTER; }
+F(CoCreateInstance) { return create_instance(U32(2),P(Guid, 0), arg(c, 1), P(Guid, 3), P(u64, 4)); }
+F(CoGetClassObject) { return P(u64, 4) ? class_object(U32(1),P(Guid, 0), P(Guid, 3), P(u64, 4)) : E_POINTER; }
 typedef struct { const Guid *iid; void *itf; u32 hr, pad; } MultiQi;
 F(CoCreateInstanceEx) {
     u32 n = U32(4), good = 0; MultiQi *q = P(MultiQi, 5); u64 o;
     if (!n || !q) return E_INVALIDARG;
-    u32 r = create_instance(P(Guid, 0), arg(c, 1), &IID_IUnknown, &o);
+    u32 r = create_instance(U32(2),P(Guid, 0), arg(c, 1), &IID_IUnknown, &o);
     for (u32 i = 0; i < n; i++) { q[i].itf = NULL; q[i].hr = r ? r : com_qi((void *)o, q[i].iid, &q[i].itf); good += !q[i].hr; }
     if (r) return r;
     com_release((void *)o);
@@ -360,24 +382,29 @@ F(IStream_Size) { u64 st[10]; u64 a[2] = { (u64)st, 1 }; u32 e = com_call(P(void
 // ======== chuyển con trỏ giữa các luồng. Mọi luồng cùng một không gian nhớ nên chỉ cần giữ lượt ========
 
 static const Guid IID_IMarshal = { 3, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } }, CLSID_InProcFreeMarshaler = { 0x0000033a, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
-typedef struct { u32 magic, flags; u64 itf; } Moved;
+typedef struct { u32 magic,flags,pid,pad; u64 token; Guid iid; } Moved;
+static u32 export_ref(void *,const Guid *,u32,Moved *);
+static u32 import_ref(const Moved *,const Guid *,void **);
+static u32 drop_ref(const Moved *);
 enum { MOVED = 0x4d455247 };
 static u32 marshal_to(void *stream, const Guid *iid, void *unk, u32 flags) {
-    Moved m = { MOVED, flags, 0 }; void *itf; u32 e = com_qi(unk, iid, &itf);
+    Moved m={0}; void *itf; u32 e = com_qi(unk, iid, &itf);
     if (e) return e;
-    m.itf = (u64)itf; e = istream_all(stream, &m, sizeof(m), true); if (e) com_release(itf);
+    e=export_ref(itf,iid,flags,&m);
+    if (e) { com_release(itf); return e; }
+    e=istream_all(stream,&m,sizeof m,true);
+    if (e) drop_ref(&m);
     return e;
 }
 static u32 marshal_from(void *stream, const Guid *iid, void **out) {
     Moved m; *out = NULL; u32 e = istream_all(stream, &m, sizeof(m), false);
     if (e || m.magic != MOVED) return 0x8003001Eu;
-    if (out) e = com_qi((void *)m.itf, iid, out);
-    if (!(m.flags & 1)) com_release((void *)m.itf); // MSHLFLAGS_TABLESTRONG: còn lấy ra nhiều lần
+    e=import_ref(&m,iid,out); // MSHLFLAGS_TABLESTRONG: còn lấy ra nhiều lần
     return e;
 }
 F(CoMarshalInterface) { return marshal_to(P(void, 0), P(Guid, 1), P(void, 2), U32(5)); }
 F(CoUnmarshalInterface) { return P(void *, 2) ? marshal_from(P(void, 0), P(Guid, 1), P(void *, 2)) : E_INVALIDARG; }
-F(CoReleaseMarshalData) { Moved m; if (istream_all(P(void, 0), &m, sizeof(m), false) || m.magic != MOVED) return 0x8003001Eu; com_release((void *)m.itf); return S_OK; }
+F(CoReleaseMarshalData) { Moved m; if (istream_all(P(void, 0), &m, sizeof(m), false) || m.magic != MOVED) return 0x8003001Eu; return drop_ref(&m); }
 F(CoGetMarshalSizeMax) { *P(u32, 0) = sizeof(Moved); return S_OK; }
 F(CoMarshalInterThreadInterfaceInStream) {
     if (!arg(c, 2)) return E_INVALIDARG;
@@ -469,13 +496,11 @@ F(CoWaitForMultipleHandles) { // (cờ, ms, số, mảng, *chỉ số)
     return S_OK;
 }
 F(CoWaitForMultipleObjects) { return f_CoWaitForMultipleHandles(c); }
+#include "nt_com_moniker.h"
 F(CoGetInstanceFromFile) { return E_NOTIMPL; }
-F(CoGetObject) { if (P(u64, 3)) *P(u64, 3) = 0; return 0x800401EAu; } // MK_E_CANTOPENFILE
 F(GetRunningObjectTable) { if (P(u64, 1)) *P(u64, 1) = 0; return E_UNEXPECTED; }
 F(CreateBindCtx) { if (P(u64, 1)) *P(u64, 1) = 0; return E_NOTIMPL; }
-F(MkParseDisplayName) { if (P(u64, 3)) *P(u64, 3) = 0; return 0x800401E4u; } // MK_E_SYNTAX
 F(CreateItemMoniker) { if (P(u64, 2)) *P(u64, 2) = 0; return E_NOTIMPL; }
-F(CreateFileMoniker) { if (P(u64, 1)) *P(u64, 1) = 0; return E_NOTIMPL; }
 F(StgIsStorageFile) { char n[2048], h[4096]; u8 b[8] = { 0 }; w2a(P(u16, 0), -1, n, sizeof(n)); FILE *f = path_host(n, h, sizeof(h)) ? fopen(h, "re") : NULL; if (!f) return 0x80030002u; size_t k = fread(b, 1, 8, f); fclose(f); return k == 8 && !memcmp(b, "\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", 8) ? S_OK : S_FALSE; }
 F(OleRun) { return S_OK; }
 F(OleIsRunning) { return 1; }
@@ -760,15 +785,8 @@ F(VarCmp) { Var a, b, x = { 0 }, y = { 0 }; u32 e; if ((e = var_deref(&a, P(Var,
 F(LHashValOfNameSysA) { u32 h = 0x0DEADBEE; for (const char *s = P(char, 2); s && *s; s++) h = h * 37 + (u32)(*s >= 'a' && *s <= 'z' ? *s - 32 : *s); return (u32)U32(0) << 24 | (h % 65599); }
 F(LHashValOfNameSys) { u32 h = 0x0DEADBEE; for (const u16 *s = P(u16, 2); s && *s; s++) h = h * 37 + upper16(*s); return (u32)U32(0) << 24 | (h % 65599); }
 F(OaBuildVersion) { return 0x23A00000u | 0x0FA8; }
-F(LoadTypeLib) { if (P(u64, 1)) *P(u64, 1) = 0; return 0x80029C4Au; } // TYPE_E_CANTLOADLIBRARY
-F(LoadTypeLibEx) { if (P(u64, 2)) *P(u64, 2) = 0; return 0x80029C4Au; }
-F(LoadRegTypeLib) { if (P(u64, 4)) *P(u64, 4) = 0; return 0x8002801Du; } // TYPE_E_LIBNOTREGISTERED
-F(QueryPathOfRegTypeLib) { if (P(u64, 4)) *P(u64, 4) = 0; return 0x8002801Du; }
-F(RegisterTypeLib) { return S_OK; }
-#define f_RegisterTypeLibForUser f_RegisterTypeLib
-F(UnRegisterTypeLib) { return S_OK; }
-F(DispGetIDsOfNames) { return 0x80020006u; }
-F(DispInvoke) { return E_NOTIMPL; }
+#include "nt_com_rpc.h"
+#include "nt_com_typelib.h"
 F(CreateStdDispatch) { if (P(u64, 3)) *P(u64, 3) = 0; return E_NOTIMPL; }
 F(CreateDispTypeInfo) { if (P(u64, 2)) *P(u64, 2) = 0; return E_NOTIMPL; }
 F(DispGetParam) { // (DISPPARAMS, vị trí, kiểu, out, *lỗi)
@@ -1028,7 +1046,7 @@ const Api api_com[] = {
     O(CoRevertToSelf) O(CoQueryClientBlanket) O(CoRegisterMessageFilter) O(CoRegisterInitializeSpy) O(CoRevokeInitializeSpy) O(CoRegisterSurrogate) O(CoGetCurrentProcess)
     O(CoGetCurrentLogicalThreadId) O(CoGetTreatAsClass) O(CoTreatAsClass) O(CoGetPSClsid) O(CoRegisterPSClsid) O(CoGetContextToken) O(CoGetObjectContext) O(CoGetDefaultContext)
     O(CoIncrementMTAUsage) O(CoDecrementMTAUsage) O(CoEnableCallCancellation) O(CoDisableCallCancellation) O(CoCancelCall) O(CoTestCancel) O(CoFileTimeNow) O(CoWaitForMultipleHandles)
-    O(CoWaitForMultipleObjects) O(CoGetInstanceFromFile) O(CoGetObject) O(GetRunningObjectTable) O(CreateBindCtx) O(MkParseDisplayName) O(CreateItemMoniker) O(CreateFileMoniker)
+    O(CoWaitForMultipleObjects) O(CoGetInstanceFromFile) O(CoGetObject) O(GetRunningObjectTable) O(CreateBindCtx) O(MkParseDisplayName) O(CreateItemMoniker) O(CreateFileMoniker) O(CreateClassMoniker) O(BindMoniker)
     O(StgIsStorageFile) O(OleRun) O(OleIsRunning) O(OleSetContainedObject) O(OleDuplicateData)
     O(ReleaseStgMedium) O(RegisterDragDrop) O(RevokeDragDrop) O(DoDragDrop) O(OleFlushClipboard) O(OleSetClipboard) O(OleGetClipboard) O(OleIsCurrentClipboard) O(OleTranslateColor)
     O(PropVariantClear) O(FreePropVariantArray) O(PropVariantCopy)

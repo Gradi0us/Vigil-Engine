@@ -654,6 +654,7 @@ static u64 rbaddev(__attribute__((unused)) Cpu *c) { return 2; }                
 // ==== bảng ====
 // X: hàm có thân riêng. Y: tên khác của một hàm đã có. Z: tên trả một hằng số, tức là chưa làm gì.
 #define REAL(X) \
+    X(comctl32, PropertySheetA) X(comctl32, PropertySheetW) X(comctl32, CreatePropertySheetPageA) X(comctl32, CreatePropertySheetPageW) \
     X(user32, AdjustWindowRect) X(user32, AdjustWindowRectEx) X(user32, AdjustWindowRectExForDpi) X(user32, AppendMenuA) X(user32, AppendMenuW) X(user32, BeginPaint) \
     X(user32, BringWindowToTop) X(user32, CallMsgFilterW) X(user32, CallNextHookEx) X(user32, CallWindowProcA) X(user32, CallWindowProcW) X(user32, ChangeDisplaySettingsA) \
     X(user32, ChangeDisplaySettingsExA) X(user32, ChangeDisplaySettingsExW) X(user32, ChangeDisplaySettingsW) X(user32, CharLowerA) X(user32, CharLowerBuffA) X(user32, CharLowerBuffW) \
@@ -886,9 +887,6 @@ static u64 rbaddev(__attribute__((unused)) Cpu *c) { return 2; }                
     Z(uxtheme, GetThemePartSize, rfail) Z(uxtheme, GetThemeSysFont, rfail) Z(uxtheme, GetThemeBackgroundContentRect, rfail) Z(uxtheme, GetThemeBackgroundExtent, rfail) \
     Z(uxtheme, GetThemeTextExtent, rfail) Z(uxtheme, GetCurrentThemeName, rfail) Z(uxtheme, GetThemeTransitionDuration, rfail) \
     Z(comctl32, InitCommonControls, r1) Z(comctl32, InitCommonControlsEx, r1) \
-    Z(comctl32, PropertySheetA, r0) Z(comctl32, PropertySheetW, r0) \
-    Z(comctl32, CreatePropertySheetPageA, r0) \
-    Z(comctl32, CreatePropertySheetPageW, r0) \
     Z(comdlg32, ChooseColorA, r0) \
     Z(comdlg32, ChooseColorW, r0) Z(comdlg32, ChooseFontA, r0) Z(comdlg32, ChooseFontW, r0) Z(comdlg32, PrintDlgA, r0) Z(comdlg32, PrintDlgW, r0) Z(comdlg32, PageSetupDlgA, r0) \
     Z(comdlg32, PageSetupDlgW, r0) Z(comdlg32, FindTextA, r0) Z(comdlg32, FindTextW, r0) Z(comdlg32, ReplaceTextA, r0) Z(comdlg32, ReplaceTextW, r0) \

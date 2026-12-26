@@ -55,7 +55,16 @@ if coi exe; then
 gcc -std=gnu11 -O2 -Wall -Wextra tests/msi_read.c nt_msi_goi.c -o "$T/msi_read" &&
     timeout 2 "$T/msi_read" && ok msi_read || no msi_read
 echo "== EXE tự kiểm"
-for n in files sys threads seh gui proc com sec dichvu msi net chu gdip ram nhan2 cuaso2 mang2 nls; do self $n; done
+for n in files sys threads seh gui proc sec dichvu net chu gdip ram nhan2 cuaso2 mang2 nls; do self $n; done
+self msi
+self com
+self com typelib
+self dialog sheet
+for k in x64 arm64; do
+    [ "$k" = x64 ] && R=$X || R=$A
+    timeout 60 $R "$G/dichvu.exe" auto-install &&
+        timeout 60 $R "$G/dichvu.exe" auto-check && ok "AUTO_START $k" || no "AUTO_START $k"
+done
 VIGIL_OPT="ban.chung=1" self ban
 [ -s tests/mau/p.mp4 ] && self mf tests/mau/p.mp4 || self mf
 [ -s "$G/msvc.exe" ] && self msvc

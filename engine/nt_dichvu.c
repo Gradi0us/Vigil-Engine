@@ -544,7 +544,9 @@ AW(EnumDependentServices) { return enumerate(c,w,false,true); }
 
 typedef struct Parent { const char *name; struct Parent *prev; } Parent;
 static u32 start(Cpu *c, const char *name, Parent *path, bool w, i64 until) {
-    for (Parent *p=path;p;p=p->prev) if (!svc_compare(p->name,name)) return 1059;
+    int depth=0;
+    for (Parent *p=path;p;p=p->prev)
+        if (++depth>SLOTS || !svc_compare(p->name,name)) return 1059;
     if (now() >= until) return 1053;
     int fd AUTO(leave) = enter(until);
     if (fd<0) return 1053;
@@ -612,6 +614,60 @@ AW(StartService) {
     REQUIRE(1,START);
     u32 e=start(c,h->slot->name,NULL,w,now()+30000);
     return e ? fail(c,e) : 1;
+}
+// Một khóa đọc cho mỗi tiến trình gốc. Khóa riêng tuần tự hóa mở/tắt.
+static _Atomic int boot_fd=-1;
+static bool boot_lock(int fd) {
+    i64 until=now()+30000;
+    do {
+        if (lock_byte(fd,F_WRLCK,SLOTS+1)) return true;
+        if (errno!=EAGAIN && errno!=EACCES) break;
+        delay();
+    } while (now()<until);
+    return false;
+}
+void svc_boot(Cpu *c) {
+    int fd=enter(now()+3000);
+    if (fd<0) return;
+    lock_byte(fd,F_UNLCK,0);
+    if (!boot_lock(fd)) { close(fd); return; }
+    bool first=lock_byte(fd,F_WRLCK,SLOTS+2);
+    if (!lock_byte(fd,F_RDLCK,SLOTS+2)) { close(fd); return; }
+    if (first) {
+        STRING(names,svc_names());
+        Parent root={"",NULL};
+        EACH(n,names) if (number(n,"Start")==2 && (number(n,"Type")&0x30)) {
+            u32 err=start(c,n,&root,true,now()+30000);
+            if (err) log_api("AUTO_START %s: %u",n,err);
+        }
+    }
+    lock_byte(fd,F_UNLCK,SLOTS+1);
+    atomic_store(&boot_fd,fd);
+}
+void svc_shutdown(void) {
+    int fd AUTO(leave)=atomic_exchange(&boot_fd,-1);
+    if (fd<0 || !boot_lock(fd) || !lock_byte(fd,F_WRLCK,SLOTS+2)) return;
+    bool sent[SLOTS]={0};
+    i64 until=now()+3000;
+    while (now()<until) {
+        int guard AUTO(leave)=enter(until);
+        if (guard<0) return;
+        bool pending=false;
+        for (int i=0;i<SLOTS;i++) {
+            Slot *s=slots+i;
+            refresh(s);
+            if (!s->status.pid) continue;
+            pending=true;
+            if (sent[i] || s->command || s->status.state==STOPPING || needed(s->name)) continue;
+            u32 cmd=s->status.accepted&4?5:s->status.accepted&1?1:0;
+            if (!cmd) continue;
+            ++s->serial; s->command=cmd; sent[i]=true;
+        }
+        if (!pending) return;
+        leave(&guard);
+        delay();
+    }
+    log_api("AUTO_START: qua han dung dich vu");
 }
 static u64 control(Cpu *c, bool ex) {
     u32 cmd=U32(1);
