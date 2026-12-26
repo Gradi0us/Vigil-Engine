@@ -62,6 +62,16 @@ typedef struct Range { struct Range *next; u64 off, len; bool excl; } Range;
 typedef struct Port Port;
 typedef struct Pipe Pipe;
 typedef struct { u64 internal, bytes; u32 off, off_hi; u64 event; } Ov; // OVERLAPPED
+// Thiết bị: File có ops thì không có fd, mọi việc đi qua đây (nt_core_dev.h)
+struct File;
+enum { DEV_READ, DEV_WRITE, DEV_IOCTL, DEV_FSCTL, DEV_FLUSH };
+typedef struct { u64 iosb, event, apc, ctx; Obj *thread; bool nt; } DevIo; // iosb: IO_STATUS_BLOCK, cũng là đầu của OVERLAPPED. nt: gọi từ NtXxxFile
+typedef struct {
+    // trả NTSTATUS. q NULL: phải chờ xong. q khác NULL: được trả 0x103, chép q lại, giữ File, rồi gọi dev_finish đúng một lần
+    u32 (*io)(struct File *f, int op, u32 code, u64 off, const void *in, u32 nin, void *out, u32 nout, u64 *info, const DevIo *q);
+    int (*cancel)(struct File *f, u64 iosb); // iosb 0: mọi yêu cầu. Trả số yêu cầu đã báo hủy
+    void (*close)(struct File *f);
+} DevOps;
 typedef struct File {
     Obj o;
     struct File *next, *prev;       // danh sách tệp đang mở, để xét quyền chia sẻ
@@ -70,7 +80,10 @@ typedef struct File {
     Range *locks; char **names; int name_n, name_i; // names: đang liệt kê thư mục qua handle
     Port *port; u64 key;
     Pipe *pipe;                     // ống có tên: đọc ghi đi qua nt_proc.c. fd = -1 khi chưa có khách
+    const DevOps *ops; void *dev_data;
 } File;
+Obj *dev_obj(const DevOps *ops, void *data, u32 access, u8 type); // type: 1 đĩa, 2 thiết bị ký tự
+void dev_finish(File *f, const DevIo *q, u32 status, u64 info);
 typedef struct { Obj o; int fd; u64 size; u32 prot; u64 base; int hold; char *name; } Mapping; // dữ liệu nằm từ byte base của fd; hold: tệp giữ tên chung, -1 nếu không có
 Obj *file_obj(int fd, u32 access, u32 flags, Pipe *pipe, const char *host);
 u64 file_wrap(int fd, u32 access, u32 flags, Pipe *pipe);
@@ -109,6 +122,8 @@ typedef struct { char *exe, *script, *line; bool interp, tso, stats; } StartBlob
 bool proc_start_read(int fd, StartBlob *o);       // tiến trình con: gói khởi động mẹ đưa
 void proc_start_handles(void);
 extern bool opt_interp, opt_stats;
+
+typedef struct { u64 base; u32 size; u16 loads; char path[300]; } KernelModule; // ntoskrnl, hal và các driver đang chạy trong tiến trình riêng
 
 typedef struct { u32 v[8]; u16 show; char *title; } StartInfo; // v: dwX..dwFlags của STARTUPINFO, đúng thứ tự
 extern StartInfo start_info;

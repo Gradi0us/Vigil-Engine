@@ -1365,6 +1365,29 @@ const Api api_loader[] = {
     { NULL, NULL, NULL, NULL }
 };
 
+// Ảnh .sys cho máy chủ driver: không DllMain, không TLS, hàm nhập lấy ở bảng của nhân qua find. missing: số hàm chưa có, từng hàm đã báo ra stderr
+Module *pe_driver_load(const char *host, u64 (*find)(const char *, const char *, u32), u32 *missing, u32 *err);
+Module *pe_driver_load(const char *host, u64 (*find)(const char *, const char *, u32), u32 *missing, u32 *err) {
+    Image *im = map_image(host, NULL, 0, err); *missing = 0; if (!im) return NULL;
+    Module *m = &im->m; Dir t = im->dir[1]; *err = 193;
+    for (u64 at = t.rva; t.rva; at += 20) {
+        u8 *d = at_rva(m, at, 20); if (!d) return NULL;
+        u32 name = rd32(d + 12), iat = rd32(d + 16), look = rd32(d) ? rd32(d) : iat; if (!name || !iat) break;
+        const char *dll = str_rva(m, name); if (!dll) return NULL;
+        for (u64 k = 0;; k += 8) {
+            u8 *from = at_rva(m, look + k, 8), *to = at_rva(m, iat + k, 8); if (!from || !to) return NULL;
+            u64 v = rd64(from), got; if (!v) break;
+            const char *fn = v >> 63 ? NULL : str_rva(m, v + 2); if (!(v >> 63) && !fn) return NULL;
+            if (!(got = find(dll, fn, (u16)v))) { if (fn) fprintf(stderr, "vigil: driver %s cần %s!%s, engine chưa có\n", m->name, dll, fn); else fprintf(stderr, "vigil: driver %s cần %s!#%u, engine chưa có\n", m->name, dll, (u16)v); ++*missing; }
+            wr64(to, got);
+        }
+    }
+    u32 lc = im->dir[10].rva; u8 *cfg = lc ? at_rva(m, lc, 0x60) : NULL; u64 at = cfg ? rd64(cfg + 0x58) : 0; // cookie chống tràn: trình nạp của nhân phải đặt giá trị ngẫu nhiên
+    if (at && in_image(m, at, 8)) { struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now); wr64((void *)at, ((u64)now.tv_nsec * 0x9E3779B97F4A7C15ull ^ (u64)getpid() << 20 ^ m->base) >> 16 | 1); }
+    link_module(m); ldr_add(im); protect_sections(im);
+    *err = 0; return m;
+}
+
 // ======== mở EXE ========
 
 static const char *load_error(u32 e) {
@@ -1387,7 +1410,7 @@ void pe_start(const char *host_exe, bool check_only) {
     Image *im = host_exe ? map_image(host_exe, NULL, 0, &e) : builtin_image("msi");
     if (!host_exe) {
         if (!im) die("msi.dll");
-        strcpy(im->m.path, "C:\\Windows\\System32\\msiexec.exe");
+        strcpy(im->m.path, !strncmp(cmdline_utf8, "@vigil-driver", 13) ? "C:\\Windows\\System32\\vigil-driver.exe" : "C:\\Windows\\System32\\msiexec.exe");
         im->subsystem = 2;
     }
     if (!im) die("%s: %s", host_exe, load_error(e));
