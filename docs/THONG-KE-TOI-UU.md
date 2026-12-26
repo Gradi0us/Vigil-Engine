@@ -238,3 +238,16 @@ Nhân nhỏ: SQLite -34%, zstd -21%, OpenTTD -5%. Phép thử thứ tự bộ nh
 - Một hàm trả kết quả bằng cờ từng làm cả bộ lưu bị bỏ: OpenTTD dịch lại 27.215 khối mỗi lần mở, nay khoảng 155.
 - Chỗ đọc ghi lệch mốc 16 byte được nhớ lại: 867 lần vấp mỗi lần mở, nay 6.
 - `REP MOVS` chồng lấn chép theo khối tăng gấp đôi thay vì từng byte. Ba việc cộng lại: OpenTTD bớt 24 đến 26% chu kỳ, chưa kể `cpu.nha`.
+
+## FluidMotion và mã tự sửa (26–27/12)
+
+Elden Ring trong app, 1600x720, `cao`, `gpu.astc=3`, `gpu.bctep=1`, cùng điện thoại. Mỗi dòng một lượt nên chênh dưới 2 FPS chưa kết luận được.
+
+| Cấu hình | FPS thật, đứng yên | Ghi chú |
+|---|---|---|
+| `cpu.tusua=0` | 27 đến 30 | mốc |
+| `cpu.tusua=1`, bản đầu | 20 đến 22 | coi cả mã trong EXE là tự sửa, đã bỏ |
+| `cpu.tusua=1`, bản hiện tại | 25 đến 28 | chỉ theo dõi mã sinh lúc chạy |
+| `hinh.fluid=2` | 20 đến 24, hiện ra 30 đến 41 | GPU thêm 9 đến 18 ms mỗi khung sinh |
+
+Khi nhân vật chạy liên tục (40 giây): trung bình 25,3, thấp nhất 9, nửa sau 30,1. Từ nay số FPS trong game đo lúc di chuyển.

@@ -27,7 +27,10 @@ Vigil Engine là bộ tổ hợp hoàn chỉnh để điện thoại ARM64 chơi
 ### Mới sau 1.0-rc
 
 - **Cài môi trường ngay trong app.** Trang Môi trường liệt kê Java, Visual C++, DirectX và các gói khác, cho biết từng game cần gì, tải từ trang của chính nhà phát hành, kiểm tệp rồi mới cài, và ghi lại thứ đã cài để gỡ được. Gói nào engine chưa chạy được thì trang ghi rõ là chưa.
+- **Chạy được chương trình Java.** Java 17 có cửa sổ Swing đã chạy trên điện thoại. Engine giờ tự thấy khi chương trình sửa mã của chính nó, việc Java và Unity làm liên tục.
+- **Vigil FluidMotion 2×** (mặc định tắt) chèn một khung vào giữa hai khung thật, dùng được với mọi game. Trong Elden Ring, 20 đến 24 khung thật thành 30 đến 41 khung hiện ra. Đổi lại mất vài khung thật, bấm nút trễ hơn một chút và viền vật chuyển động nhanh có thể nhoè. Bộ đếm hiện cả hai số.
 - **Chín mức độ phân giải**, từ 848x480 đến 2560x1440.
+- **Khi di chuyển, FPS không đều như bảng dưới.** Chạy vào vùng mới trong Elden Ring có lúc tụt còn 9 đến 16 FPS chừng mười giây rồi trở lại 25 đến 35. Đang sửa.
 
 ## So với Wine + Box64
 

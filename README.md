@@ -29,7 +29,10 @@ The guide to adding it to your app is in English. The other linked docs are stil
 ### New since 1.0-rc
 
 - **Runtimes you can install from the app.** The Environment page lists Java, Visual C++, DirectX and others, says what each game asks for, downloads from the publisher's own site, checks the file, and remembers what it installed so you can remove it. Some of them can't run on the engine yet, and the page says so instead of pretending.
+- **Java programs run.** Java 17 with a Swing window works on the phone. The engine now notices when a program rewrites its own code, which Java and Unity do all the time.
+- **Vigil FluidMotion 2×** (off by default) adds a frame between every two real ones, for any game. In Elden Ring we saw 20 to 24 real frames turn into 30 to 41 shown. It costs a few real frames, adds a little input delay, and can blur edges around fast movement. The counter shows both numbers.
 - **Nine resolutions**, from 848x480 to 2560x1440.
+- **FPS while moving is less even than the table below.** Running into a new area in Elden Ring dropped to 9 to 16 FPS for about ten seconds, then went back to 25 to 35. We're working on it.
 
 ## Compared with Wine + Box64
 

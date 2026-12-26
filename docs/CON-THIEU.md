@@ -12,6 +12,7 @@ Cập nhật 24/12/2026 sau vòng sáu. Xếp theo mức chặn game thật. M�
 
 ## 2. Chặn một số game
 
+- **Java**: Java 17 (x64) đã chạy trên máy thật, gồm cửa sổ Swing. Java 8 mới thử trên máy tính; các bản khác chưa thử.
 - **.NET**: chưa có, EXE viết bằng .NET báo rõ rồi dừng.
 - **DirectStorage nén GDEFLATE**: trả lỗi, game nén tài nguyên kiểu này chưa chạy.
 - **ExecuteIndirect** do GPU ghi: đúng kết quả nhưng phải chờ GPU giữa khung; nằm giữa một query thì bị bỏ qua, có nhật ký.
