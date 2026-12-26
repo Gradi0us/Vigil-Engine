@@ -1,4 +1,4 @@
-# Dựng PE32 bằng ABI i686 MSVC, dùng chung danh sách nhập với x64. Kết quả nt_msvcp32_anh.inc nằm sẵn trong kho; chỉ chạy lại khi sửa guest/msvc:
+# Dựng PE32 bằng ABI i686 MSVC, dùng chung danh sách nhập với x64. Kết quả nt_msvcp32_anh.inc; chỉ chạy lại khi sửa guest/msvc:
 #   DLLTOOL="llvm-dlltool -m i386" python3 guest/msvc/dung32.py nt_msvcp32_anh.inc    (cần clang, lld-link, llvm-readobj)
 from pathlib import Path
 import os, re, shlex, subprocess, sys, tempfile
@@ -45,10 +45,17 @@ with tempfile.TemporaryDirectory(dir=out.parent) as d:
             '/include:_keep','/def:old.def','/out:'+name+'.dll','pad.obj')
         files.append(name+'.dll')
     run(sys.executable,'-X','utf8',here/'thanh_c.py','image.c',*files)
-    text = (tmp/'image.c').read_text(encoding='utf8').replace('pe_nhung','pe_nhung32').replace('x64','x86').replace('dung.sh','dung32.py')
+    text = (tmp/'image.c').read_text(encoding='utf8').replace('pe_nhung','pe_nhung32').replace('PE x64','PE x86',1).replace('dung.sh','dung32.py')
     for name in ['vgcpp140',*(Path(f).stem for f in files)]:
         text = text.replace('"'+name+'"','"'+name+'.dll"')
     for suffix in ['_1','_2','_atomic_wait','_codecvt_ids']:
         text = text.replace('if (!strcmp(bare, "msvcp140.dll")', 'if (!strcmp(bare, "msvcp140.dll") || !strcmp(bare, "msvcp140'+suffix+'.dll")')
+    # So từng byte để bắt cả lỗi thay x64 trong các hằng 0x64... của ảnh.
+    for f in files:
+        array = text.split('pe_'+Path(f).stem+'[] = {',1)[1].split('};',1)[0]
+        data = b''.join(int(x,0).to_bytes(8,'little') for x in array.split(',') if x.strip())
+        original = (tmp/f).read_bytes()
+        if data != original + bytes(-len(original) % 8):
+            raise ValueError('Ảnh nhúng khác DLL gốc: '+f)
     (tmp/'output.inc').write_text(text,encoding='utf8')
     (tmp/'output.inc').replace(out)

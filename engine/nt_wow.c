@@ -319,6 +319,19 @@ static pthread_mutex_t nat_mu = PTHREAD_MUTEX_INITIALIZER;
 static const char *sig_find(const char *name) {
     // HCRYPTPROV, HCRYPTKEY và HCRYPTHASH có kiểu ULONG_PTR nhưng giữ handle.
     static const struct { const char *name, *sig; } overrides[] = {
+        // R: OBJECT_ATTRIBUTES có UNICODE_STRING lồng bên trong. 0g: hai WORD và con trỏ.
+        {"NtCreateSection","siPiRpiip"}, {"NtMapViewOfSection","sippPiipPiii"},
+        {"NtDuplicateObject","sipppPiii"}, {"NtQueryDirectoryFile","sippppS3bpiiiT0gi"},
+        {"NtCreateIoCompletion","siPiRi"}, {"NtRemoveIoCompletion","sipPPS3bp"},
+        {"NtOpenFile","siPiRS3bii"}, {"NtCreateNamedPipeFile","siPiRS3biiiiiiiiip"},
+        {"NtCreateEvent","siPiRii"}, {"RtlCreateTimerQueue","siP"}, {"RtlCreateTimer","sipPppiii"},
+        {"RtlIntegerToUnicodeString","siiiS0g"}, {"RtlUnicodeStringToInteger","siT0gip"},
+        {"RtlAppendUnicodeToString","siS0gp"}, {"RtlUpcaseUnicodeString","siS0gT0gi"},
+        {"RtlGUIDFromString","siT0gp"}, {"RtlDosPathNameToNtPathName_U_WithStatus","sipS0gPp"},
+        {"RtlFindClearBitsAndSet","siT0gii"}, {"RtlIsNameInExpression","siT0gT0gip"},
+        {"RtlEnumerateGenericTableWithoutSplaying","sppP"},
+        {"RtlInitializeBitMapEx","sippq"}, {"RtlFindClearBitsAndSetEx","sqpqq"},
+        {"RtlNumberOfSetBitsEx","sqp"},
         {"DWriteCreateFactory","siipJ1"},
         {"CryptCreateHash","sipipiP"}, {"CryptDeriveKey","sipipiP"},
         {"CryptDestroyHash","sip"}, {"CryptDestroyKey","sip"}, {"CryptReleaseContext","sipi"},
@@ -443,6 +456,24 @@ static u64 thunk(Cpu *c, Nat *x, ApiFn fn, u32 *a, u32 sp) {
             if (!at) { v[n++] = 0; break; }
             if (at < 0x10000 || outs == 8) { v[n++] = at; break; }
             out[outs].at = at; out[outs].iface = f; out[outs].val = wow_ptr64(*(u32 *)(u64)at); v[n++] = (u64)&out[outs++].val;
+            break;
+        }
+        case 'R': {
+            u32 *src = (u32 *)(u64)*q++;
+            if (!src) { v[n++] = 0; break; }
+            u64 *oa = alloca(8 * sizeof *oa);
+            oa[0] = src[0] == 24 ? 48 : src[0];
+            oa[1] = wow_ptr64(src[1]);
+            oa[2] = 0;
+            if (src[2]) {
+                oa[2] = (u64)(oa + 6);
+                oa[6] = 0;
+                wow_conv(&wow_layouts[16], oa + 6, (void *)(u64)src[2], true);
+            }
+            oa[3] = src[3];
+            oa[4] = wow_ptr64(src[4]);
+            oa[5] = wow_ptr64(src[5]);
+            v[n++] = (u64)oa;
             break;
         }
         case 'S': case 'T': {

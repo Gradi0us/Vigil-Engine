@@ -210,7 +210,12 @@ int main(int argc, char **argv) {
             }
             words[32] = 42;
             auto actual = read(dynamic);
-            check(actual.size() == 33 && !memcmp(actual.data(), words, sizeof words), "NO_OVERWRITE sau CopyResource");
+            if (actual.size() != 33) check(false, "số phần tử sau CopyResource", actual.size(), 33);
+            else {
+                size_t i = 0;
+                while (i < 33 && actual[i] == words[i]) ++i;
+                check(i == 33, "NO_OVERWRITE sau CopyResource", i == 33 ? 0 : actual[i], i == 33 ? 0 : words[i]);
+            }
         }
         REL(source); REL(dynamic);
     }

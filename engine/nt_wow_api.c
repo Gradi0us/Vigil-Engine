@@ -320,6 +320,11 @@ X(BCryptVerify) X(MemoryInfo) X(Modules) X(DecodeEx) X(StringPair) X(NetworkPara
 X(MfAmType) X(GdipEncoders) X(GdipDecoders) X(TokenInfo) X(ProcAttr) X(WorkingSetEx) X(BarInit) X(BarEnter) X(BarDelete) X(OtmA) X(OtmW) X(CrackH) X(MakeH) X(CrackA) X(CrackW) X(MakeA) X(MakeW) X(AdaptersInfo) X(AdaptersAddresses) X(ArgvW)
 #undef X
 
+// FormatMessage chèn theo chỉ số, không dùng cách đọc tuần tự của printf.
+extern u64 nt_format_message(Cpu *c, bool w, const u32 *a);
+S(FormatMessageA) { RET(nt_format_message(c, false, a)); }
+S(FormatMessageW) { RET(nt_format_message(c, true, a)); }
+
 const WowSpecial wow_specials[] = {
 #define A(n, b) { #n, b, s_##n },
     { "__p__acmdln", -1, s_p_acmdln }, { "__p__wcmdln", -1, s_p_wcmdln }, { "__p__pgmptr", -1, s_p_pgmptr }, { "__p__wpgmptr", -1, s_p_wpgmptr }, { "__p___argc", -1, s_p_argc }, { "__p___argv", -1, s_p_argv }, { "__p___wargv", -1, s_p_wargv },
@@ -327,6 +332,7 @@ const WowSpecial wow_specials[] = {
     { "__iob_func", -1, s_iob_func }, { "__p__iob", -1, s_iob_func }, { "__acrt_iob_func", -1, s_acrt_iob }, { "_errno", -1, s_errno_ }, { "__getmainargs", -1, s_getmainargs }, { "__wgetmainargs", -1, s_wgetmainargs },
     { "_initterm", -1, s_initterm }, { "_initterm_e", -1, s_initterm_e }, { "__dllonexit", -1, s_dllonexit }, { "qsort", -1, s_qsort }, { "bsearch", -1, s_bsearch }, { "_lfind", -1, s_lfind }, { "_lsearch", -1, s_lsearch },
     A(isupper, -1) A(islower, -1) A(isdigit, -1) A(isalpha, -1) A(isalnum, -1) A(isxdigit, -1) A(isspace, -1) A(tolower, -1) A(toupper, -1) A(abs, -1) { "labs", -1, s_abs }, { "_abs64", -1, s_llabs }, { "llabs", -1, s_llabs }, { "_ftol", -1, s_ftol }, { "_ftol2", -1, s_ftol }, { "_ftol2_sse", -1, s_ftol },
+    A(FormatMessageA, 28) A(FormatMessageW, 28)
     A(LoadLibraryA, 4) A(LoadLibraryW, 4) { "LoadLibraryExA", 12, s_LoadLibraryA }, { "LoadLibraryExW", 12, s_LoadLibraryW }, A(GetModuleHandleA, 4) A(GetModuleHandleW, 4) A(GetModuleHandleExA, 12) A(GetModuleHandleExW, 12)
     A(GetModuleFileNameA, 12) A(GetModuleFileNameW, 12) A(GetProcAddress, 8) A(FreeLibrary, 4) A(DisableThreadLibraryCalls, 4)
     A(InterlockedIncrement, 4) A(InterlockedDecrement, 4) A(InterlockedExchange, 8) A(InterlockedExchangeAdd, 8) A(InterlockedCompareExchange, 12) A(InterlockedCompareExchange64, 20)

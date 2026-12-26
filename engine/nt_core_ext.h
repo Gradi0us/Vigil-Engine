@@ -550,6 +550,13 @@ F(NtQueryObject) { // 0 cơ bản, 1 tên, 2 loại, 4 cờ
     else if (cls == 2) { const char *s = t > 0 && t <= OBJ_OTHER && kind[t] ? kind[t] : "File"; u32 k = (u32)a2w(s, -1, (u16 *)(b + 104), 40) * 2; *(UStr *)(void *)b = (UStr){ (u16)k, (u16)(k + 2), 0, at + 104 }; n = 104 + k + 2; }
     else if (cls == 4) { u32 fl = 0; WIN("GetHandleInformation", arg(c, 0), (u64)&fl); b[0] = fl & 1; b[1] = fl >> 1 & 1; n = 2; }
     else return 0xC0000003u;
+    if (WOW_ON && (cls == 1 || cls == 2)) {
+        // UNICODE_STRING ngắn hơn 8 byte, các trường thống kê còn lại giữ nguyên.
+        u32 ptr = (b[0] || b[1]) ? (u32)at + (cls == 1 ? 8 : 96) : 0;
+        memcpy(b + 4, &ptr, 4);
+        memmove(b + 8, b + 16, n - 16);
+        n -= 8;
+    }
     if (P(u32, 4)) *P(u32, 4) = n;
     if (cap < n) return 0xC0000004u;
     memcpy((void *)at, b, n); return 0;

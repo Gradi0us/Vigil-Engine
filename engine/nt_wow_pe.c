@@ -399,6 +399,8 @@ int wow_load(const char *host, Module *out, u32 *subsystem) { // pe.c gọi khi 
     u32 err; Mod32 *m = map32(host, &err);
     if (!m) die("%s: không nạp được EXE 32 bit (mã lỗi %u)", host, err);
     m->exe = true; wow_modules = m;
+    // GetModuleHandle phải thấy ntdll ngay cả khi EXE chỉ nhập kernel32.
+    if (!module_load("ntdll.dll", &err)) die("không nạp được ntdll (mã lỗi %u)", err);
     if (!bind(m)) die("%s: bảng nhập hỏng", m->name);
     protect(m);
     const u8 *pe = (u8 *)(u64)m->base + r32((u8 *)(u64)m->base + 0x3c);

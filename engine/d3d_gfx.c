@@ -216,7 +216,7 @@ static bool buf_rename(GBuf *b) { // đổi sang lát GPU không đụng tới. 
         if (b->old_n == b->old_cap) { u32 cap = b->old_cap * 2; Slice *s = malloc(cap * sizeof *s); if (!s) return false; for (u32 j = 0; j < b->old_n; j++) s[j] = b->old[(b->old_at + j) % b->old_cap]; free(b->old); b->old = s; b->old_at = 0; b->old_cap = cap; }
     }
     b->old[(b->old_at + b->old_n++) % b->old_cap] = now;
-    buf_pick(b, pick); b->o.last = 0; b->o.main = 0; b->o.pid = 0; memset(&b->st, 0, sizeof b->st); return true;
+    buf_pick(b, pick); b->last_write = b->o.last = 0; b->o.main = 0; b->o.pid = 0; memset(&b->st, 0, sizeof b->st); return true;
 }
 GBuf *gbuf_new(Dev *d, u64 size, u32 use, int usage, const void *init) {
     GBuf *b = size > 1ull << 32 ? NULL : obj_new(sizeof *b, K_BUF); if (!b) return NULL;
@@ -696,7 +696,7 @@ static int buf_use(GCtx *g, GBuf *b, u64 stage, u64 acc, bool write, int want) {
         if (b->use & (G_CONST | G_SRV)) bs |= VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, ba |= A_SHREAD;
     }
     if (st_next(&b->st, VK_IMAGE_LAYOUT_UNDEFINED, bs, ba, write, &ss, &sa)) bar_mem(g, side, ss, sa, bs, ba);
-    if (write) { b->ver++; b->last_write = g->l->cur; b->shadow_ok = false; g->dres = 0x3f; g->vres = true; g->host_wr |= b->usage == G_STAGING; }
+    if (write) { b->ver++; b->last_write = g->l->cur; b->shadow_ok = false; g->dres = 0x3f; g->vres = true; g->host_wr |= b->usage == G_STAGING || b->usage == G_DYNAMIC; }
     if (want != MAIN && side == MAIN && g->pass.open) { end_pass(g); g->st.cuts++; }
     side = side_max(side, want); mark_at(g, &b->o, side); return side;
 }
@@ -1759,10 +1759,11 @@ bool gfx_map_buf(GCtx *g, GBuf *b, int mode, bool nowait, void **p) {
         g->dmap[k].o = &b->o; g->dmap[k].p = m; *p = m; return true;
     }
     b->map_mode = mode;
-    if (b->usage == G_STAGING) {
-        u64 v = mode == 0 ? b->last_write : b->o.last; Line *l = b->o.line;
+    // NO_OVERWRITE bỏ qua lượt đọc nhưng phải đợi GPU ghi xong trước khi x86 lấy bản sao.
+    if (b->usage == G_STAGING || (mode == 4 && b->usage == G_DYNAMIC && b->map && !b->init && b->last_write)) {
+        u64 v = mode == 0 || b->usage == G_DYNAMIC ? b->last_write : b->o.last; Line *l = b->o.line;
         if (l && v > l->done) { line_poll(l); if (v > l->done) { if (nowait) { if (l == g->l && v >= l->cur) gfx_flush(g); return false; } wait_for(g, l, v); } }
-        host_sync(g->d, b->mem, 0, b->size, false); *p = b->map; return b->map != NULL;
+        host_sync(g->d, b->mem, b->off, b->size, false); *p = b->map; return b->map != NULL;
     }
     if (b->map && (b->usage == G_DYNAMIC || (mode == 3 && b->rename) || idle_now(&b->o)) && !b->init) {
         if (mode == 3) { if (!b->rename || !buf_rename(b)) { if (nowait && !idle(&b->o)) return false; wait_for(g, b->o.line ? b->o.line : g->l, b->o.last); } else renamed(g, b); }

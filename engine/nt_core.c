@@ -2728,16 +2728,28 @@ static void insert_arg(Text *t, u64 v, const char *spec, size_t sn, bool w) { //
         int n = snprintf(b, sizeof b, f, ll || k == 'p' ? (long long)v : sg ? (long long)(i32)v : (long long)(u32)v); text_add(t, b, (size_t)n);
     }
 }
-AW(FormatMessage) {
-    u32 fl = U32(0), cap = U32(5), width = fl & 0xFF; char *own = NULL; const char *src; Text t = { 0 };
-    if ((fl & 0x100) && !arg(c, 4)) return fail(c, E_PARAM);
-    if (fl & 0x400) { src = w ? (own = w2a_dup(P(u16, 1), -1)) : P(char, 1); }
+static u64 message_arg(u64 args, int index, bool x86) {
+    return x86 ? ((u32 *)args)[index] : ((u64 *)args)[index];
+}
+// Lời gọi nội bộ của engine vẫn có ô 8 byte khi đang chạy EXE 32 bit.
+u64 nt_format_message(Cpu *c, bool w, const u32 *a);
+AW(FormatMessage) { return nt_format_message(c, w, NULL); }
+u64 nt_format_message(Cpu *c, bool w, const u32 *a) {
+    bool x86 = a != NULL;
+    u32 fl = a ? a[0] : U32(0), cap = a ? a[5] : U32(5), width = fl & 0xFF;
+    u64 source = a ? a[1] : arg(c, 1), out = a ? a[4] : arg(c, 4);
+    char *own = NULL; const char *src; Text t = { 0 };
+    if ((fl & 0x100) && !out) return fail(c, E_PARAM);
+    if (fl & 0x400) { src = w ? (own = w2a_dup((u16 *)source, -1)) : (char *)source; }
     else {
-        src = fl & 0x1000 ? message_text(U32(2)) : NULL; // bảng thông điệp trong module chưa đọc
+        src = fl & 0x1000 ? message_text(a ? a[2] : U32(2)) : NULL; // bảng thông điệp trong module chưa đọc
         if (!src) return fail(c, 317);
         own = malloc(strlen(src) + 3); sprintf(own, "%s\r\n", src); src = own;
     }
-    u64 *args = P(u64, 6); if (args && !(fl & 0x2000)) args = *(u64 **)args; // va_list của Windows là con trỏ tới mảng ô 8 byte
+    // Mảng truyền trực tiếp, còn va_list truyền qua con trỏ. Chỉ đọc ô được tham chiếu.
+    u64 args = a ? a[6] : arg(c, 6);
+    if (fl & 0x200) args = 0;
+    if (args && !(fl & 0x2000)) args = x86 ? *(u32 *)args : *(u64 *)args;
     text_add(&t, "", 0); int extra = 0;
     for (const char *p = src; *p;) {
         if (*p == '\r' || *p == '\n') {
@@ -2753,8 +2765,8 @@ AW(FormatMessage) {
             if (*p == '!') { const char *e = strchr(p + 1, '!'); if (e) { spec = p + 1; sn = (size_t)(e - spec); p = e + 1; } }
             if (!args) { free(own); free(t.s); return fail(c, E_PARAM); }
             char sb[40]; size_t so = 0; // dấu * trong khuôn lấy thêm một tham số
-            for (size_t j = 0; j < sn && so < 24; j++) if (spec[j] == '*') so += (size_t)snprintf(sb + so, sizeof sb - so, "%d", (int)args[i - 1 + extra++]); else sb[so++] = spec[j];
-            insert_arg(&t, args[i - 1 + extra], sb, so, w);
+            for (size_t j = 0; j < sn && so < 24; j++) if (spec[j] == '*') so += (size_t)snprintf(sb + so, sizeof sb - so, "%d", (int)message_arg(args, i - 1 + extra++, x86)); else sb[so++] = spec[j];
+            insert_arg(&t, message_arg(args, i - 1 + extra, x86), sb, so, w);
             continue;
         }
         if (k >= '1' && k <= '9') { text_add(&t, p, 2); p += 2; continue; }
@@ -2763,8 +2775,8 @@ AW(FormatMessage) {
         if (k == 'n') text_add(&t, "\r\n", 2); else if (k == 'r') text_add(&t, "\r", 1); else if (k == 't') text_add(&t, "\t", 1); else text_add(&t, &k, 1);
     }
     free(own);
-    size_t n = w ? a2w(t.s, -1, NULL, 0) : t.n; u64 out = arg(c, 4);
-    if (fl & 0x100) { out = (u64)heap_alloc(&proc_heap, ((n + 1 > cap ? n + 1 : cap)) * (w ? 2 : 1), true); *P(u64, 4) = out; }
+    size_t n = w ? a2w(t.s, -1, NULL, 0) : t.n;
+    if (fl & 0x100) { out = (u64)heap_alloc(&proc_heap, ((n + 1 > cap ? n + 1 : cap)) * (w ? 2 : 1), true); if (x86) *(u32 *)(u64)a[4] = (u32)out; else *P(u64, 4) = out; }
     else if (n + 1 > cap) { free(t.s); return fail(c, E_SMALLBUF); }
     if (w) a2w(t.s, -1, (u16 *)out, n + 1); else memcpy((void *)out, t.s, n + 1);
     free(t.s);
