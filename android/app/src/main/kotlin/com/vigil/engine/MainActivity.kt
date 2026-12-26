@@ -84,7 +84,7 @@ class MainActivity : Activity() {
         page.addView(row(button("Máy Windows") { startActivity(Launch.desktop(this, null)) }, button("Thêm thư mục game") { addFolder() }, button("Chép game vào app") { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), COPY) }))
         val size = Spinner(this).apply {
             val all = SIZES.split(' ')
-            adapter = ArrayAdapter(context, android.R.layout.simple_spinner_dropdown_item, all); setSelection(all.indexOf(Store.screen(context)).coerceAtLeast(0))
+            adapter = ArrayAdapter(context, android.R.layout.simple_spinner_dropdown_item, all); setSelection(all.indexOf(Store.base(context)).coerceAtLeast(0))
             onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
                 override fun onItemSelected(a: AdapterView<*>?, v: View?, i: Int, id: Long) { p.edit().putString("screen", all[i]).apply() }
                 override fun onNothingSelected(a: AdapterView<*>?) {}

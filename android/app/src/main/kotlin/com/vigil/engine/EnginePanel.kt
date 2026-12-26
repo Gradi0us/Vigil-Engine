@@ -77,7 +77,10 @@ class EnginePanel(private val a: Activity, private val list: LinearLayout, priva
         line(t("Hiện FPS", "Show FPS"), t("Số khung hình ở cạnh trên khi chơi.", "Frame rate at the top while playing."), flip(prefs.getBoolean("fps", true), "FPS") { _, x -> prefs.edit().putBoolean("fps", x).apply() })
     }
     private fun image() {
+        val prefs = Store.prefs(a)
         val sizes = listOf("1280x720", "1600x900", "1920x1080")
-        line(t("Độ phân giải game", "Game resolution"), t("Cho game mở toàn màn hình. Cao hơn thì nét hơn nhưng nặng hơn.", "For full-screen games. Higher is sharper but slower."), choice(listOf("720p", "900p", "1080p"), sizes.indexOf(Store.screen(a))) { i -> Store.prefs(a).edit().putString("screen", sizes[i]).apply(); again() })
+        line(t("Độ phân giải game", "Game resolution"), t("Cho game mở toàn màn hình. Cao hơn thì nét hơn nhưng nặng hơn.", "For full-screen games. Higher is sharper but slower."), choice(listOf("720p", "900p", "1080p"), sizes.indexOf(Store.base(a))) { i -> prefs.edit().putString("screen", sizes[i]).apply(); again() })
+        line(t("Khung hình", "Picture shape"), if (Store.full(a)) t("Lấp đầy màn hình, game chạy ở ${Store.screen(a)}. Game chỉ có hình 16:9 sẽ bị kéo rộng ra.", "Fills the screen, games run at ${Store.screen(a)}. Games limited to 16:9 are stretched.") else t("Giữ hình 16:9, có dải đen hai bên. Nhẹ hơn một chút.", "Keeps 16:9 with black bars at the sides. Slightly lighter."),
+            choice(listOf(t("Đầy màn hình", "Fill screen"), t("Giữ 16:9", "Keep 16:9")), if (Store.full(a)) 0 else 1) { i -> prefs.edit().putBoolean("day", i == 0).apply(); again() })
     }
 }

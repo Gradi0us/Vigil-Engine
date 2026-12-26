@@ -29,6 +29,16 @@ API(user32_GetClipboardFormatNameA) { return format_name(c, false); }
 static const u16 modes[][2] = { { 640, 480 }, { 800, 600 }, { 1024, 768 }, { 1280, 720 }, { 1280, 800 }, { 1280, 960 }, { 1366, 768 }, { 1600, 900 }, { 1920, 1080 } };
 static int first_w, first_h; // cỡ gốc, trước mọi lần game đổi
 static void first_mode(void) { screen_init(); gui_lock(); if (!first_w) first_w = screen_w, first_h = screen_h; gui_unlock(); }
+// Màn hình rộng hay hẹp hơn các cỡ trên thì thêm cỡ cùng tỉ lệ với máy, để game chọn được hình lấp đầy mà không méo.
+static bool own_mode(u32 i, int *w, int *h) {
+    static const u16 highs[] = { 540, 600, 720, 900, 1080 };
+    for (u32 k = 0; k < sizeof(highs) / sizeof(*highs); k++) {
+        const int b = highs[k], a = (first_w * b + first_h / 2) / first_h / 8 * 8; bool seen = b == first_h;
+        for (u32 j = 0; j < sizeof(modes) / sizeof(*modes); j++) seen |= modes[j][1] == b && abs(modes[j][0] - a) < 24;
+        if (!seen && !i--) { *w = a; *h = b; return true; }
+    }
+    return false;
+}
 static void devmode(u8 *p, bool wide, int w, int h) { // DEVMODEA 156 byte, DEVMODEW 220 byte
     const size_t name = wide ? 64 : 32, tail = wide ? 168 : 104;
     u16 head[4] = { 0x401, 0x401, wide ? 220 : 156, 0 };
@@ -38,12 +48,13 @@ static void devmode(u8 *p, bool wide, int w, int h) { // DEVMODEA 156 byte, DEVM
     memcpy(p + name, head, 8); memcpy(p + name + 8, &fields, 4); memcpy(p + tail, v, 20);
 }
 static u64 enum_settings(Cpu *c, bool wide) {
-    const u32 i = U32(1), n = sizeof(modes) / sizeof(*modes); u8 *o = P(u8, 2);
+    const u32 i = U32(1), n = sizeof(modes) / sizeof(*modes); u8 *o = P(u8, 2); int w, h;
     first_mode();
     if (!o) return 0;
     if (i == ~0u) devmode(o, wide, screen_w, screen_h);
     else if (i == ~1u || i == n) devmode(o, wide, first_w, first_h);
     else if (i < n) devmode(o, wide, modes[i][0], modes[i][1]);
+    else if (own_mode(i - n - 1, &w, &h)) devmode(o, wide, w, h);
     else return 0;
     return 1;
 }

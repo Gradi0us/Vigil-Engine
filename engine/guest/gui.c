@@ -397,6 +397,9 @@ static void test_windows(HWND h) {
     GetMonitorInfoA(MonitorFromWindow(h, MONITOR_DEFAULTTOPRIMARY), &mi);
     DEVMODEA dm = { .dmSize = sizeof(dm) };
     EnumDisplaySettingsA(NULL, ENUM_CURRENT_SETTINGS, &dm);
+    { DEVMODEA m = { .dmSize = sizeof(m) }; int near_ = 0, bad = 0; // có cỡ cùng tỉ lệ với màn hình để game lấp đầy, và đổi thử được mọi cỡ đã nêu
+      for (DWORD i = 0; EnumDisplaySettingsA(NULL, i, &m); i++) { near_ += abs((int)(m.dmPelsWidth * dm.dmPelsHeight / m.dmPelsHeight) - (int)dm.dmPelsWidth) < 24; bad += ChangeDisplaySettingsA(&m, CDS_TEST) != DISP_CHANGE_SUCCESSFUL; }
+      check(near_ >= 3 && !bad, "danh sách cỡ màn hình có cỡ cùng tỉ lệ với máy"); }
     SystemParametersInfoA(SPI_GETWORKAREA, 0, &mon, 0);
     check(mi.rcMonitor.right == GetSystemMetrics(SM_CXSCREEN) && dm.dmPelsHeight == (DWORD)GetSystemMetrics(SM_CYSCREEN) && dm.dmBitsPerPel == 32 && mon.right == mi.rcWork.right, "các hàm hỏi màn hình khớp nhau");
 }

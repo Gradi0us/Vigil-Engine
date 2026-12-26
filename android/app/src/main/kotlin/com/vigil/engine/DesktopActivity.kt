@@ -62,11 +62,8 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
     companion object {
         const val RUN = "run"                       // mở luôn EXE này
         private const val FRONT = 0; private const val SMALL = 1; private const val FULL = 2; private const val CLOSE = 3; private const val KILL = 4; private const val PLACE = 5; private const val HOLD = 6; private const val FREE = 7
-        fun size(c: Context): String { // màn hình ảo cùng tỉ lệ với máy, chiều cao theo cỡ người dùng chọn
-            val m = c.resources.displayMetrics; val b = c.getSystemService(WindowManager::class.java).let { if (Build.VERSION.SDK_INT >= 30) it.maximumWindowMetrics.bounds else android.graphics.Rect(0, 0, m.widthPixels, m.heightPixels) }
-            val high = intArrayOf(540, 640, 800)[Store.prefs(c).getInt("ban.co", 1).coerceIn(0, 2)]
-            return "${maxOf(b.width(), b.height()) * high / minOf(b.width(), b.height()) / 8 * 8}x$high"
-        }
+        /** Màn hình ảo cùng tỉ lệ với máy, chiều cao theo cỡ người dùng chọn. */
+        fun size(c: Context): String = Store.wide(c, intArrayOf(540, 640, 800)[Store.prefs(c).getInt("ban.co", 1).coerceIn(0, 2)])
     }
     private class Win(val h: Int, val pid: Int, val state: Int, val l: Int, val t: Int, val r: Int, val b: Int, val title: String) { val active get() = state and 1 != 0; val small get() = state and 2 != 0; val full get() = state and 4 != 0 }
 

@@ -38,7 +38,7 @@ object Runner {
         }
     }
     fun exe(c: Context, exe: File, args: List<String>, extra: Map<String, String>, seconds: Long): Result {
-        val env = Store.env(c); env["VIGIL_SCREEN_BACKEND"] = "headless"; env["VIGIL_ROOT"] = Store.root(c).path
+        val env = Store.env(c); env["VIGIL_SCREEN_BACKEND"] = "headless"; env["VIGIL_SCREEN"] = Store.base(c); env["VIGIL_ROOT"] = Store.root(c).path
         env.putAll(extra)
         return program(Store.runner(c), listOf("--root", Store.root(c).path) + Store.flags(c) + exe.path + args, env, exe.parentFile ?: c.filesDir, seconds)
     }
