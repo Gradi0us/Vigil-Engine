@@ -1,8 +1,12 @@
 // Luồng, khóa, biến điều kiện, exception_ptr, đồng hồ, chờ trên biến nguyên tử, phần PPL nằm trong msvcp140
 #pragma once
 struct _Thrd_t { void *_Hnd; unsigned _Id; }; struct xtime { i64 sec; long nsec; };
-struct _Mtx_internal_imp_t { int type; int pad; void *unused, *srw; char room[sizeof(void *) == 8 ? 48 : 24]; long owner; int count; }; typedef _Mtx_internal_imp_t *_Mtx_t; static_assert(sizeof(void *) == 4 || sizeof(_Mtx_internal_imp_t) == 80, "mutex");
-struct _Cnd_internal_imp_t { void *unused, *cv; char room[sizeof(void *) == 8 ? 56 : 32]; }; typedef _Cnd_internal_imp_t *_Cnd_t; static_assert(sizeof(void *) == 4 || sizeof(_Cnd_internal_imp_t) == 72, "cond");
+struct _Mtx_internal_imp_t { int type;
+#ifdef _WIN64
+    int pad;
+#endif
+    void *unused, *srw; char room[sizeof(void *) == 8 ? 48 : 28]; long owner; int count; }; typedef _Mtx_internal_imp_t *_Mtx_t; static_assert(sizeof(_Mtx_internal_imp_t) == (sizeof(void *) == 4 ? 48 : 80), "mutex");
+struct _Cnd_internal_imp_t { void *unused, *cv; char room[sizeof(void *) == 8 ? 56 : 32]; }; typedef _Cnd_internal_imp_t *_Cnd_t; static_assert(sizeof(_Cnd_internal_imp_t) == (sizeof(void *) == 4 ? 40 : 72), "cond");
 typedef unsigned(__stdcall *_Thrd_callback_t)(void *); typedef int(__cdecl *_Thrd_start_t)(void *); enum { T_OK, T_NOMEM, T_TIMEDOUT, T_BUSY, T_ERROR };
 static i64 now_ticks() { u64 t; GetSystemTimePreciseAsFileTime(&t); return (i64)t - 116444736000000000ll; }
 static ulong ms_until(const xtime *t) { i64 n = now_ticks(), w = t->sec * 10000000 + (t->nsec + 99) / 100; if (w <= n) return 0; w = (w - n + 9999) / 10000; return w > 0x7ffffffe ? 0x7ffffffe : (ulong)w; }
@@ -116,7 +120,7 @@ EXP int __cdecl _Schedule_chore(_Threadpool_chore *c) { if (!(c->_M_work = Creat
 EXP void __cdecl _ReportUnobservedException() { terminate(); } EXP bool __cdecl _IsNonBlockingThread() { return false; }
 namespace platform { EXP long __cdecl GetCurrentThreadId() { return (long)::GetCurrentThreadId(); } EXP unsigned __cdecl GetNextAsyncId() { static unsigned n; return aadd(&n, 1u) + 1; } EXP usize __cdecl CaptureCallstack(void **, usize, usize) { return 0; } }
 class EXP _ContextCallback { public: void _CallInContext(std::function<void()> f, bool) const { if (f.impl) f.impl->call(); } private: static bool __cdecl _IsCurrentOriginSTA() { return false; } void _Assign(void *p) { _M_pContextCallback = p; } void _Capture() { _M_pContextCallback = 0; } void _Reset() { _M_pContextCallback = 0; } void *_M_pContextCallback = 0; };
-class EXP _TaskEventLogger { public: void _LogScheduleTask(bool) {} void _LogCancelTask() {} void _LogTaskCompleted() {} void _LogTaskExecutionCompleted() {} void _LogWorkItemStarted() {} void _LogWorkItemCompleted() {} private: const void *_M_task; bool _M_scheduled, _M_post; };
+class EXP _TaskEventLogger { public: void _LogScheduleTask(bool) {} void _LogCancelTask() {} void _LogTaskCompleted() {} void _LogTaskExecutionCompleted() {} void _LogWorkItemStarted() {} void _LogWorkItemCompleted() {} private: [[maybe_unused]] const void *_M_task; [[maybe_unused]] bool _M_scheduled, _M_post; };
 struct PoolJob { void(__cdecl *f)(void *); void *p; }; static void __stdcall job_run(void *, void *c) { PoolJob j = *(PoolJob *)c; free(c); j.f(j.p); }
 struct Ambient : scheduler_interface { void schedule(void(__cdecl *f)(void *), void *p) override { PoolJob *j = (PoolJob *)malloc(sizeof *j); if (j) { j->f = f; j->p = p; if (TrySubmitThreadpoolCallback((void *)job_run, j, 0)) return; free(j); } f(p); } }; static Ambient ambient; static scheduler_interface *chosen;
 }

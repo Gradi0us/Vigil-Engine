@@ -230,7 +230,7 @@ public:
     GET(bool) GET(unsigned short) GET(unsigned int) GET(long) GET(unsigned long) GET(long long) GET(unsigned long long) GET(float) GET(double) GET(long double) GET(void *)
 protected:
     ~num_get() noexcept override {} void _Init(const _Locinfo &) {}
-    virtual I do_get(I a, I b, ios_base &s, int &st, bool &v) const {
+    virtual I do_get(I a, I b, ios_base &s, int &st, bool &v) const { (void)b;
         if (!(s.flags() & F_ALPHA)) { u64 x = 0; bool neg; a = whole(a, s, st, x, neg, 0xffffffff); v = x != 0; if (x > 1) st |= 2; return a; }
         const numpunct<E> &p = facet_of<numpunct<E>>(s.getloc()); typename numpunct<E>::Out n[2] = { p.do_falsename(), p.do_truename() }; bool on[2] = { true, true }; usize i = 0; int hit = -1;
         for (;; i++) { for (int k = 0; k < 2; k++) if (on[k] && i == n[k].n) { hit = k; on[k] = false; } if ((!on[0] && !on[1]) || a.end()) break; E c = a.peek(); bool more = false; for (int k = 0; k < 2; k++) { on[k] = on[k] && ((const E *)n[k].c())[i] == c; more |= on[k]; } if (!more) break; a.next(); }

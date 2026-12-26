@@ -344,14 +344,14 @@ S(WSAIoctl) { // chỉ câu hỏi "cho con trỏ hàm mở rộng" cần đổi:
 static u64 pad64(u32 at, u32 flags, u64 *t) {
     const u32 *p = PTR(u32, at);
     if (!at) return 0;
-    if (!(flags & 14)) { if (p[0] != 60 && p[0] != 64) return at; u32 *q = (u32 *)t; memset(t, 0, 96); q[0] = 88; q[1] = p[1]; t[1] = p[2]; q[4] = p[3]; t[3] = p[4]; q[8] = p[5]; t[5] = p[6]; q[12] = p[7]; t[7] = p[8]; q[16] = p[9]; q[17] = p[10]; memcpy(&t[9], PTR(u8, at) + (p[0] == 64 ? 48 : 44), 8); q[20] = p[p[0] == 64 ? 14 : 13]; return (u64)t; }
+    if (!(flags & 14)) { if (p[0] != 56 && p[0] != 60 && p[0] != 64) return at; u32 *q = (u32 *)t; memset(t, 0, 96); q[0] = 88; q[1] = p[1]; t[1] = p[2]; q[4] = p[3]; t[3] = p[4]; q[8] = p[5]; t[5] = p[6]; q[12] = p[7]; t[7] = p[8]; q[16] = p[9]; q[17] = p[10]; memcpy(&t[9], PTR(u8, at) + (p[0] == 64 ? 48 : 44), 8); q[20] = p[p[0] == 64 ? 14 : 13]; return (u64)t; }
     t[0] = p[0];
     if (flags & 4) { t[1] = p[1]; t[2] = p[2]; } else if (flags & 8) t[1] = p[1];
     return (u64)t;
 }
-static void pad_back(u32 at, u32 flags, const u64 *t) { if (at && !(flags & 14) && (PTR(u32, at)[0] == 60 || PTR(u32, at)[0] == 64)) { u32 *p = PTR(u32, at); const u32 *q = (const u32 *)t; p[10] = q[17]; memcpy(PTR(u8, at) + (p[0] == 64 ? 48 : 44), &t[9], 8); p[p[0] == 64 ? 14 : 13] = q[20]; } }
+static void pad_back(u32 at, u32 flags, const u64 *t) { if (at && !(flags & 14) && (PTR(u32, at)[0] == 56 || PTR(u32, at)[0] == 60 || PTR(u32, at)[0] == 64)) { u32 *p = PTR(u32, at); const u32 *q = (const u32 *)t; p[10] = q[17]; memcpy(PTR(u8, at) + (p[0] == 64 ? 48 : 44), &t[9], 8); p[p[0] == 64 ? 14 : 13] = q[20]; } }
 static bool bcrypt_go(Cpu *c, const char *dll, const char *name, u32 *a, u64 *out) { // (khoá, vào, cỡ, pad, iv, cỡ iv, ra, cỡ ra, *số byte, cờ)
-    u64 t[12]; *out = engine(c, dll, name, 10, (u64[]){ wow_ptr64(a[0]), a[1], a[2], pad64(a[3], a[9], t), a[4], a[5], a[6], a[7], a[8], a[9] });
+    u64 t[12] = {0}; *out = engine(c, dll, name, 10, (u64[]){ wow_ptr64(a[0]), a[1], a[2], pad64(a[3], a[9], t), a[4], a[5], a[6], a[7], a[8], a[9] });
     pad_back(a[3], a[9], t);
     return true;
 }
@@ -492,7 +492,144 @@ S(AdaptersInfo) {
     free(t);
     RET(r);
 }
-S(AdaptersAddresses) { log_api("GetAdaptersAddresses: chưa đổi được danh sách này cho chương trình 32 bit"); RET(50); } // ERROR_NOT_SUPPORTED, chương trình lùi về GetAdaptersInfo
+// Các con trỏ do nt_net.c trả đều nằm trong cùng khối. Thu gọn từng nút
+// tại chỗ để giữ địa chỉ của chuỗi, socket và nút kế tiếp.
+static u32 low_field(const u8 *p) { u32 v; memcpy(&v,p,4); return v; }
+static void address_list(u32 node, u32 bytes) {
+    while (node) {
+        u8 *p = PTR(u8,node);
+        u32 next = low_field(p+8), addr = low_field(p+16), len = low_field(p+24);
+        memcpy(p,&bytes,4); memcpy(p+12,&addr,4); memcpy(p+16,&len,4);
+        if (bytes == 48) memmove(p+20,p+32,25);
+        node = next;
+    }
+}
+S(AdaptersAddresses) {
+    if (!a[4] || a[2]) RET(87);
+    u32 r = (u32)engine(c,"iphlpapi","GetAdaptersAddresses",5,(u64[]){a[0],a[1],0,a[3],a[4]});
+    if (r) RET(r);
+    for (u32 at = a[3]; at; ) {
+        u8 *p = PTR(u8,at);
+        u32 next = low_field(p+8), prefix = low_field(p+176);
+        address_list(low_field(p+24),48);
+        address_list(low_field(p+48),24);
+        address_list(low_field(p+208),24);
+        for (u32 q = prefix; q; q = low_field(PTR(u8,q)+8))
+            memcpy(PTR(u8,q)+20,PTR(u8,q)+32,4);
+        address_list(prefix,24);
+        u32 *v = (u32 *)p;
+        v[0] = 376;
+        for (int i = 0; i < 9; ++i) v[2+i] = low_field(p+8+8*i);
+        memmove(p+44,p+80,96);
+        v[35] = prefix;
+        memmove(p+144,p+184,16);
+        v[40] = low_field(p+200); v[41] = low_field(p+208);
+        memmove(p+168,p+216,16);
+        memset(p+184,0,8);
+        memmove(p+192,p+248,28);
+        memset(p+220,0,156);
+        at = next;
+    }
+    RET(0);
+}
+// nt_net.c chỉ tạo DNS_RECORD loại A và AAAA. Sao chép tên và dữ liệu
+// vào cùng một khối thấp để DnsRecordListFree duyệt được bằng con trỏ x86.
+static bool dns32(Cpu *c, u32 *a, u64 *out, bool wide) {
+    if (!a[4]) RET(87);
+    u64 first = 0;
+    u32 *head = PTR(u32,a[4]), *tail = head;
+    *head = 0;
+    u32 r = (u32)engine(c,"dnsapi",wide ? "DnsQuery_W" : "DnsQuery_A",6,
+                        (u64[]){a[0],a[1],a[2],a[3],(u64)&first,a[5]});
+    if (r) RET(r);
+    for (u64 at = first; at; at = *PTR(u64,at)) {
+        u64 name = PTR(u64,at)[1];
+        size_t bytes = wide ? 2*(wlen(PTR(u16,name))+1) : strlen(PTR(char,name))+1;
+        u8 *rec = wow_calloc(1,80+bytes);
+        if (!rec) {
+            while (*head) { u32 *p = PTR(u32,*head); *head = p[0]; wow_free(p); }
+            r = 8;
+            break;
+        }
+        *tail = (u32)(u64)rec;
+        tail = (u32 *)rec;
+        tail[1] = (u32)(u64)(rec+80);
+        memcpy(rec+8,PTR(void,at+16),32);
+        memcpy(rec+80,PTR(void,name),bytes);
+    }
+    engine(c,"dnsapi","DnsFree",2,(u64[]){first,1});
+    RET(r);
+}
+S(DnsA) { return dns32(c,a,out,false); }
+S(DnsW) { return dns32(c,a,out,true); }
+S(DnsFree) {
+    if (a[1] > 1) return false;
+    for (u32 p = a[0], next; p; p = next) {
+        next = *PTR(u32,p);
+        wow_free(PTR(void,p));
+    }
+    RET(0);
+}
+S(NetworkParams) {
+    if (!a[1]) RET(87);
+    u32 *len = PTR(u32,a[1]), n = 768;
+    _Alignas(8) u8 buf[768];
+    u32 r = (u32)engine(c,"iphlpapi","GetNetworkParams",2,(u64[]){(u64)buf,(u64)&n});
+    if (r) RET(r);
+    if (n < 600 || n > sizeof buf || (n-600)%48) RET(13);
+    u32 count = 1+(n-600)/48, need = 584+40*(count-1), cap = *len;
+    *len = need;
+    if (!a[0] || cap < need) RET(111);
+    u8 *p = PTR(u8,a[0]);
+    memset(p,0,need); memcpy(p,buf,264); memcpy(p+308,buf+320,276);
+    for (u32 i = 0; i < count; ++i) {
+        u32 dst = i ? 584+40*(i-1) : 268, src = i ? 600+48*(i-1) : 272;
+        if (i+1 < count) *PTR(u32,a[0]+dst) = a[0]+584+40*i;
+        memcpy(p+dst+4,buf+src+8,36);
+    }
+    RET(0);
+}
+S(MemoryInfo) {
+    if (!a[1] || a[2] < 40) { set_err(c,122); RET(0); }
+    u64 v[10]; u32 *p = PTR(u32,a[1]), bytes = a[2] >= 44 ? 44 : 40;
+    if (!engine(c,"psapi","GetProcessMemoryInfo",3,(u64[]){wow_ptr64(a[0]),(u64)v,bytes == 44 ? 80 : 72})) RET(0);
+    p[0] = bytes; p[1] = (u32)(v[0] >> 32);
+    for (u32 i = 2; i < bytes/4; ++i) p[i] = v[i-1] > UINT32_MAX ? UINT32_MAX : (u32)v[i-1];
+    RET(1);
+}
+S(Modules) {
+    if (!a[3] || (!a[1] && a[2])) { set_err(c,87); RET(0); }
+    u32 n = 0;
+    for (Mod32 *m = wow_modules; m; m = m->next, ++n)
+        if (n < a[2]/4) PTR(u32,a[1])[n] = m->base;
+    for (Module *m = modules; m; m = m->next) {
+        if (m == main_module || wow_module_named(m->name)) continue;
+        if (n < a[2]/4) PTR(u32,a[1])[n] = wow_ptr32(m->base);
+        ++n;
+    }
+    *PTR(u32,a[3]) = 4*n;
+    RET(1);
+}
+S(DecodeEx) {
+    if (!a[6] || !(a[4] & 0x8000)) return false;
+    if (a[5]) { log_api("CryptDecodeObjectEx x86: allocator"); set_err(c,50); RET(0); }
+    u64 ptr = 0;
+    u32 ok = (u32)engine(c,"crypt32","CryptDecodeObjectEx",8,(u64[]){a[0],a[1],a[2],a[3],a[4],a[5],(u64)&ptr,a[7]});
+    if (!ok) RET(0);
+    if (a[1] == 8 && ptr && a[7] && *PTR(u32,a[7]) >= 48) {
+        u32 *p = PTR(u32,ptr);
+        for (int i = 1; i < 6; ++i) p[i] = p[i*2];
+    }
+    *PTR(u32,a[6]) = wow_ptr32(ptr);
+    RET(1);
+}
+S(StringPair) {
+    if (!a[0] || !a[1]) RET(0xc000000d);
+    u32 *p = PTR(u32,a[0]), *q = PTR(u32,a[1]);
+    u64 x[] = { low_field((u8 *)p) | (u64)p[1]<<32,p[2] };
+    u64 y[] = { low_field((u8 *)q) | (u64)q[1]<<32,q[2] };
+    RET(engine(c,"advapi32","SystemFunction032",2,(u64[]){(u64)x,(u64)y}));
+}
 S(ArgvW) { // mảng con trỏ 8 byte thành 4 byte, một khối để LocalFree trả được cả
     i32 n = 0; u64 r = engine(c, "shell32", "CommandLineToArgvW", 2, (u64[]){ a[0], (u64)&n }); const u64 *v = PTR(u64, r); size_t z = 4 * ((size_t)(n > 0 ? n : 0) + 1);
     if (!r || n < 0) RET(0);

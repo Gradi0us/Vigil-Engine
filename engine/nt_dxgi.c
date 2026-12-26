@@ -60,7 +60,7 @@ static u32 com_addref(void *o) { return o ? com_call(o, 1, 0, NULL) : 0; }
 static u32 com_release(void *o) { return o ? com_call(o, 2, 0, NULL) : 0; }
 
 // ==== phần chung của mọi đối tượng DXGI ====
-typedef struct Priv { struct Priv *next; Guid id; u32 size; void *iface; u8 data[]; } Priv; // iface khác NULL: giữ một đối tượng COM
+typedef struct Priv { struct Priv *next; Guid id; u32 size, proxy; void *iface; u8 data[]; } Priv; // iface khác NULL: giữ một đối tượng COM
 typedef struct Base { u64 vt; _Atomic u32 ref; const Guid *iid; int iid_n; bool sub; void *parent; Priv *priv; void (*destroy)(struct Base *); } Base;
 static pthread_mutex_t priv_mu = PTHREAD_MUTEX_INITIALIZER;
 
@@ -88,12 +88,12 @@ static u32 base_query(Base *b, const Guid *iid, void **out) {
     base_addref(b); *out = b;
     return 0;
 }
-static u32 priv_set(Base *b, const Guid *id, u32 size, const void *data, void *iface) {
+static u32 priv_set(Base *b, const Guid *id, u32 size, const void *data, void *iface, u32 proxy) {
     Priv *n = NULL, *old = NULL;
     if (!id) return E_INVALIDARG;
     if (data || iface) {
         if (!(n = calloc(1, sizeof(*n) + size))) return E_OUTOFMEMORY;
-        n->id = *id; n->size = iface ? 8 : size; n->iface = iface;
+        n->id = *id; n->size = iface ? 8 : size; n->iface = iface; n->proxy = proxy;
         if (data) memcpy(n->data, data, size);
         com_addref(iface);
     }
@@ -104,27 +104,40 @@ static u32 priv_set(Base *b, const Guid *id, u32 size, const void *data, void *i
     priv_drop(old); // gọi mã Windows: phải ở ngoài khóa
     return n || old ? D3D_OK : D3D_FALSE;
 }
-static u32 priv_get(Base *b, const Guid *id, u32 *size, void *data) {
+static u32 priv_get(Base *b, const Guid *id, u32 *size, void *data, bool low) {
+    u32 proxy = 0;
     if (!id || !size) return E_INVALIDARG;
     u32 r = DXGI_ERROR_NOT_FOUND, have = 0; void *iface = NULL;
     pthread_mutex_lock(&priv_mu);
     for (Priv *p = b->priv; p; p = p->next) if (guid_eq(&p->id, id)) {
-        have = p->size;
+        proxy = low ? p->proxy : 0;
+        have = proxy ? 4 : p->size;
         r = !data ? D3D_OK : *size < have ? DXGI_ERROR_MORE_DATA : D3D_OK;
         if (!r && data) { if (p->iface) iface = p->iface; else memcpy(data, p->data, have); }
         break;
     }
     pthread_mutex_unlock(&priv_mu);
-    if (iface) { com_addref(iface); memcpy(data, &iface, 8); }
+    if (iface) { com_addref(iface); if (proxy) memcpy(data, &proxy, 4); else memcpy(data, &iface, 8); }
     *size = have;
     return r;
 }
 M(o, qi) { return base_query(P(Base, 0), P(Guid, 1), P(void *, 2)); }
 M(o, addref) { return base_addref(P(Base, 0)); }
 M(o, release) { return base_release(P(Base, 0)); }
-M(o, set_priv) { return priv_set(P(Base, 0), P(Guid, 1), U32(2), P(void, 3), NULL); }
-M(o, set_priv_iface) { return priv_set(P(Base, 0), P(Guid, 1), 0, NULL, P(void, 2)); }
-M(o, get_priv) { return priv_get(P(Base, 0), P(Guid, 1), P(u32, 2), P(void, 3)); }
+M(o, set_priv) { return priv_set(P(Base, 0), P(Guid, 1), U32(2), P(void, 3), NULL, 0); }
+M(o, set_priv_iface) { return priv_set(P(Base, 0), P(Guid, 1), 0, NULL, P(void, 2), 0); }
+M(o, get_priv) { return priv_get(P(Base, 0), P(Guid, 1), P(u32, 2), P(void, 3), false); }
+// Giữ nguyên con trỏ của khách, kể cả khi dữ liệu thô cũng dài 8 byte.
+bool dxgi_private32(ApiFn fn, u32 *a, u64 *out);
+bool dxgi_private32(ApiFn fn, u32 *a, u64 *out) {
+    extern u64 wow_ptr64(u32), wow_obj64(u32, u32);
+    if (fn != o_set_priv_iface && fn != o_get_priv) return false;
+    Base *b = (Base *)wow_ptr64(a[0]);
+    Guid *id = (Guid *)(u64)a[1];
+    if (fn == o_set_priv_iface) *out = priv_set(b,id,0,NULL,(void *)wow_obj64(a[2],0),a[2]);
+    else *out = priv_get(b,id,(u32 *)(u64)a[2],(void *)(u64)a[3],true);
+    return true;
+}
 M(o, get_parent) { Base *b = P(Base, 0); if (!b->parent) { if (P(void *, 2)) *P(void *, 2) = NULL; return E_NOINTERFACE; } return base_query(b->parent, P(Guid, 1), P(void *, 2)); }
 #define OBJECT_ROWS o_qi, o_addref, o_release, o_set_priv, o_set_priv_iface, o_get_priv, o_get_parent
 M(all, ok) { return D3D_OK; }

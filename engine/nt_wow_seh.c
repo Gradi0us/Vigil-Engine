@@ -62,7 +62,7 @@ _Noreturn void wow_raise(Cpu *c, u32 code, u32 flags, u32 at, int n, const u32 *
     for (int k = 0; k < count; k++) if (call(c, list[k].fn, 1, (u64[]){ sp }) == ~0u) ctx_go(c, &p->x);
     u32 f = *PTR(u32, c->fs), disp[4] = { 0 };
     (void)disp;
-    for (; frame_ok(f); f = PTR(u32, f)[0]) {
+    for (u32 depth = 0; frame_ok(f) && depth++ < 4096; f = PTR(u32, f)[0]) {
         u32 d = (sp - 16) & ~15u; c->r[RSP] = d;
         u32 r = call(c, PTR(u32, f)[1], 4, (u64[]){ p->rec, f, p->ctx, d });
         c->r[RSP] = sp;
@@ -104,7 +104,7 @@ bool wow_r_RtlCaptureContext(Cpu *c, u32 *a, u64 *out) { Ctx32 *o = PTR(Ctx32, a
 
 #define S(n) bool wow_s_##n(__attribute__((unused)) Cpu *c, __attribute__((unused)) u32 *a, __attribute__((unused)) u64 *out)
 #define X(n) S(n);
-X(RaiseException) X(SetFilter) X(CallFilter) X(RtlUnwind) X(AddVeh) X(RemoveVeh) X(setjmp) X(longjmp) X(handler3) X(handler4)
+X(RaiseException) X(SetFilter) X(CallFilter) X(RtlUnwind) X(AddVeh) X(RemoveVeh) X(setjmp) X(longjmp) X(handler3) X(handler4) X(cxx3) X(cxxthrow) X(current) X(uncaught) X(excopy) X(exfree)
 #undef X
 #define RET(v) do { *out = (u64)(v); return true; } while (0)
 
@@ -167,9 +167,41 @@ S(longjmp) {
 }
 // __try/__except của VC++ 6: khung {trước, bộ xử lý, bảng phạm vi, mức, ebp}; mỗi dòng của bảng là {mức ngoài, bộ lọc, khối xử lý}
 static u32 with_ebp(Cpu *c, u32 fn, u32 ebp) { u64 old = c->r[RBP]; c->r[RBP] = ebp; u32 r = call(c, fn, 0, NULL); c->r[RBP] = old; return r; }
+static _Noreturn void bad_eh(void) {
+    fprintf(stderr, "vigil: bảng ngoại lệ x86 không hợp lệ\n");
+    process_exit(0xc0000026);
+}
+static void *metadata(u32 at, size_t size) {
+    Mod32 *m = wow_module_at(at);
+    if (!m || size > m->size - (at - m->base)) bad_eh();
+    return PTR(void, at);
+}
+static u32 *scope_row(u32 table, u32 k) {
+    if (k >= 65536 || table > UINT32_MAX - 12*k) bad_eh();
+    u32 *row = metadata(table + 12*k, 12);
+    if ((i32)row[0] >= (i32)k || (i32)row[0] < -2) bad_eh();
+    if (row[1]) metadata(row[1],1);
+    metadata(row[2],1);
+    return row;
+}
+static void unwind_to(Cpu *c, u32 *a) {
+    Rec32 *r = PTR(Rec32, a[0]);
+    u32 flags = r->flags;
+    r->flags |= UNWINDING;
+    while (*PTR(u32, c->fs) != a[1]) {
+        u32 f = *PTR(u32, c->fs);
+        if (!frame_ok(f) || f >= a[1]) bad_eh();
+        u32 next = PTR(u32, f)[0];
+        if (next <= f) bad_eh();
+        call(c, PTR(u32, f)[1], 4, (u64[]){ a[0], f, a[2], a[3] });
+        *PTR(u32, c->fs) = next;
+    }
+    r->flags = flags;
+}
 static bool scoped(Cpu *c, u32 *a, u64 *out, u32 table) {
     Rec32 *r = PTR(Rec32, a[0]); u32 f = a[1], *fr = PTR(u32, f), ebp = f + 16;
-    #define ROW(k) (PTR(u32, table) + 3 * (k))
+    if (!frame_ok(f) || f < self->stack_low + 8 || f + 20ull > self->stack_high) bad_eh();
+    #define ROW(k) scope_row(table, (u32)(k))
     if (r->flags & (UNWINDING | EXIT_UNWIND)) {
         while ((i32)fr[3] >= 0) { u32 *w = ROW(fr[3]); fr[3] = w[0]; if (!w[1]) with_ebp(c, w[2], ebp); }
         RET(1);
@@ -183,9 +215,10 @@ static bool scoped(Cpu *c, u32 *a, u64 *out, u32 table) {
             if (v < 0) { c->r[RSP] = sp + 64; RET(0); }
             if (v > 0) {
                 // Bỏ các khung bên trong, chạy __finally ở các mức sâu hơn, rồi nhảy vào khối __except
-                for (u32 g = *PTR(u32, c->fs); frame_ok(g) && g != f; ) { u32 next = PTR(u32, g)[0]; r->flags |= UNWINDING; call(c, PTR(u32, g)[1], 4, (u64[]){ a[0], g, a[2], sp }); *PTR(u32, c->fs) = g = next; }
+                unwind_to(c, a);
                 while ((i32)fr[3] > k) { u32 *z = ROW(fr[3]); fr[3] = z[0]; if (!z[1]) with_ebp(c, z[2], ebp); }
                 fr[3] = w[0];
+                if (fr[-2] < self->stack_low || fr[-2] > f) bad_eh();
                 c->r[RBP] = ebp; c->r[RSP] = fr[-2]; c->rip = w[2];
                 atomic_store(&c->in_api, 0);
                 guest_resume(c);
@@ -197,6 +230,184 @@ static bool scoped(Cpu *c, u32 *a, u64 *out, u32 table) {
     RET(1);
     #undef ROW
 }
-S(handler3) { return scoped(c, a, out, PTR(u32, a[1])[2]); }
+S(handler3) {
+    if (!frame_ok(a[1]) || a[1]+20ull > self->stack_high) bad_eh();
+    return scoped(c,a,out,PTR(u32,a[1])[2]);
+}
 // VC++ 8 trở đi: con trỏ bảng bị XOR với cookie, và bảng có 16 byte đầu nói chỗ để cookie. (cookie *, hàm kiểm, bản ghi, khung, ngữ cảnh, disp)
-S(handler4) { return scoped(c, a + 2, out, (PTR(u32, a[3])[2] ^ *PTR(u32, a[0])) + 16); }
+S(handler4) {
+    u32 f = a[3];
+    if (!frame_ok(f) || f+20ull > self->stack_high) bad_eh();
+    u32 cookie = *(u32 *)metadata(a[0],4), table = PTR(u32,f)[2] ^ cookie;
+    i32 *offset = metadata(table,16);
+    for (int i = 0; i <= 2; i += 2) {
+        if (!i && offset[i] == -2) continue;
+        i64 at = (i64)f + 16 + offset[i];
+        if (at < (i64)self->stack_low || at+4 > (i64)self->stack_high) bad_eh();
+        u32 value;
+        memcpy(&value,PTR(void,at),4);
+        value ^= f + 16 + (u32)offset[i+1];
+        if (value != cookie) {
+            if (a[1]) { c->r[RCX] = value; call(c,a[1],0,NULL); }
+            process_exit(0xc0000409);
+        }
+    }
+    return scoped(c,a+2,out,table+16);
+}
+
+// FuncInfo x86 dùng địa chỉ tuyệt đối. Hàm chuyển tiếp đặt con trỏ vào EAX.
+// https://www.openrce.org/articles/full_view/21
+typedef struct { u32 magic, count, unwind, tries, blocks; } Info32;
+typedef struct { i32 lo, hi, last; u32 count, handlers; } Try32;
+typedef struct { u32 flags, type; i32 offset; u32 fn; } Handler32;
+typedef struct { u32 flags, type; i32 member, vbptr, vbslot, size; u32 copy; } Type32;
+typedef struct { u32 rec, frame, saved_sp, previous; } Active32;
+enum { CURRENT32 = WOW_ERRNO + 8, PROCESSING32 = CURRENT32 + 4 };
+#define CURRENT (*PTR(u32, c->fs + CURRENT32))
+#define PROCESSING (*PTR(u32, c->fs + PROCESSING32))
+#define CPP32 0xe06d7363u
+static _Thread_local u32 active32;
+
+S(current) { RET(c->fs + CURRENT32); }
+S(uncaught) { RET(PROCESSING); }
+S(excopy) {
+    u32 *src = PTR(u32,a[0]), *dst = PTR(u32,a[1]);
+    dst[0] = src[0]; dst[1] = 0;
+    if (src[0] && (src[1] & 255)) {
+        dst[0] = (u32)(u64)wow_low_str(PTR(char,src[0]));
+        dst[1] = !!dst[0];
+    }
+    RET(0);
+}
+S(exfree) {
+    u32 *p = PTR(u32,a[0]);
+    if (p[1] & 255) wow_free(PTR(void,p[0]));
+    p[0] = p[1] = 0;
+    RET(0);
+}
+S(cxxthrow) {
+    u32 info[] = { 0x19930520, a[0], a[1] };
+    if (!a[1]) {
+        if (!CURRENT) bad_eh();
+        memcpy(info, PTR(Rec32,CURRENT)->info, sizeof info);
+    }
+    ++PROCESSING;
+    wow_raise(c, CPP32, NONCONTINUABLE, a[-1], 3, info);
+}
+static const char *type_name(u32 at) {
+    const char *name = (const char *)metadata(at, 9) + 8;
+    Mod32 *m = wow_module_at(at);
+    size_t left = m->size - (at - m->base) - 8;
+    if (!memchr(name, 0, left < 4096 ? left : 4096)) bad_eh();
+    return name;
+}
+static Type32 *match_type(u32 *ti, Handler32 *h) {
+    if (!(h->flags & 8) && (ti[0] & 3 & ~h->flags)) return NULL;
+    u32 *types = metadata(ti[3],4);
+    if (*types > 4096) bad_eh();
+    metadata(ti[3],4ull * (1 + *types));
+    for (u32 k = 1; k <= *types; ++k) {
+        Type32 *t = metadata(types[k],sizeof *t);
+        if ((t->flags & 2) && !(h->flags & 8)) continue;
+        if (t->type == h->type || !strcmp(type_name(t->type),type_name(h->type))) return t;
+    }
+    return NULL;
+}
+static u32 adjusted(u32 obj, Type32 *t) {
+    if (!obj) return 0;
+    if (t->vbptr >= 0) {
+        i64 off = (i64)*PTR(u32,obj + t->vbptr) + t->vbslot;
+        if (off < 0 || off > UINT32_MAX) bad_eh();
+        obj += t->vbptr + *(i32 *)metadata((u32)off,4);
+    }
+    return obj + t->member;
+}
+static void bind_catch(Cpu *c, u32 bp, Handler32 *h, Type32 *t, u32 obj) {
+    if (!h->offset || !t) return;
+    i64 dst = (i64)bp + h->offset;
+    int size = h->flags & 8 ? 4 : t->size;
+    if (size <= 0 || dst < (i64)self->stack_low || dst + size > (i64)self->stack_high) bad_eh();
+    u32 src = t->flags & 1 ? obj : adjusted(obj,t);
+    if (h->flags & 8) *PTR(u32,dst) = src;
+    else if (t->copy && !(t->flags & 1)) {
+        metadata(t->copy,1);
+        c->r[RCX] = (u32)dst;
+        call(c,t->copy,t->flags & 4 ? 2 : 1,(u64[]){src,1});
+    } else {
+        memmove(PTR(void,dst),PTR(void,src),(size_t)size);
+        if ((t->flags & 1) && size == 4) *PTR(u32,dst) = adjusted(*PTR(u32,dst),t);
+    }
+}
+static void local_unwind(Cpu *c, Info32 *fi, u32 f, i32 stop) {
+    i32 *state = PTR(i32,f+8);
+    i32 *map = metadata(fi->unwind,8ull * fi->count);
+    while (*state > stop) {
+        if ((u32)*state >= fi->count) bad_eh();
+        i32 *row = map + 2 * *state;
+        if (row[0] >= *state || row[0] < -1) bad_eh();
+        *state = row[0];
+        if (row[1]) { metadata((u32)row[1],1); with_ebp(c,(u32)row[1],f+12); }
+    }
+}
+static void finish_catch(Cpu *c, u32 keep) {
+    Active32 old = *PTR(Active32,active32);
+    Rec32 *r = PTR(Rec32,old.rec);
+    active32 = old.previous;
+    CURRENT = active32 ? PTR(Active32,active32)->rec : 0;
+    *PTR(u32,old.frame-4) = old.saved_sp;
+    if (r->code == CPP32 && r->info[1] != keep && r->info[2]) {
+        u32 fn = ((u32 *)metadata(r->info[2],16))[1];
+        if (fn) { metadata(fn,1); c->r[RCX] = r->info[1]; call(c,fn,0,NULL); }
+    }
+}
+S(cxx3) {
+    u32 f = a[1];
+    if (!frame_ok(f) || f < self->stack_low+4 || f+12ull > self->stack_high) bad_eh();
+    Info32 *fi = metadata((u32)c->r[RAX],sizeof *fi);
+    if ((fi->magic & 0x1fffffff) - 0x19930520u > 2 || fi->count > 65536 || fi->tries > 4096) bad_eh();
+    Rec32 *r = PTR(Rec32,a[0]);
+    i32 state = *PTR(i32,f+8);
+    if (state < 0 || (u32)state >= fi->count) RET(1);
+    bool cpp = r->code == CPP32 && r->n >= 3 && r->info[2];
+    if (r->flags & (UNWINDING | EXIT_UNWIND)) {
+        local_unwind(c,fi,f,-1);
+        while (active32 && PTR(Active32,active32)->frame == f) finish_catch(c,cpp ? r->info[1] : 0);
+        RET(1);
+    }
+    if (!fi->tries) RET(1);
+    u32 *ti = cpp ? metadata(r->info[2],16) : NULL;
+    Try32 *blocks = metadata(fi->blocks,sizeof *blocks * fi->tries);
+    for (u32 i = 0; i < fi->tries; ++i) {
+        Try32 b = blocks[i];
+        if (state < b.lo || state > b.hi) continue;
+        if (b.lo < 0 || b.hi >= (i32)fi->count || b.count > 4096) bad_eh();
+        Handler32 *handlers = metadata(b.handlers,sizeof *handlers * b.count);
+        for (u32 j = 0; j < b.count; ++j) {
+            Handler32 h = handlers[j];
+            Type32 *t = NULL;
+            if (h.type && *type_name(h.type)) {
+                if (!ti || !(t = match_type(ti,&h))) continue;
+            } else if (!cpp && (h.flags & 0x40)) continue;
+            metadata(h.fn,1);
+            bind_catch(c,f+12,&h,t,r->info[1]);
+            unwind_to(c,a);
+            local_unwind(c,fi,f,b.lo);
+            if (active32 && PTR(Active32,active32)->frame == f && state <= b.last)
+                finish_catch(c,cpp ? r->info[1] : 0);
+            u32 saved = *PTR(u32,f-4);
+            if (saved < self->stack_low || saved > f) bad_eh();
+            *PTR(i32,f+8) = b.hi+1;
+            if (cpp && PROCESSING) --PROCESSING;
+            c->r[RSP] -= 16;
+            *PTR(Active32,c->r[RSP]) = (Active32){a[0],f,saved,active32};
+            active32 = (u32)c->r[RSP]; CURRENT = a[0];
+            u32 pc = with_ebp(c,h.fn,f+12);
+            finish_catch(c,0);
+            metadata(pc,1);
+            c->r[RBP] = f+12; c->r[RSP] = saved; c->rip = pc;
+            atomic_store(&c->in_api,0);
+            guest_resume(c);
+        }
+    }
+    RET(1);
+}

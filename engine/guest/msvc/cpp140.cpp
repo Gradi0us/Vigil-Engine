@@ -4,8 +4,10 @@
 extern "C" { int _fltused = 1; int __stdcall DllMain140(void *, ulong, void *);
 #ifdef _WIN64
 __attribute__((naked)) void __chkstk(void) { __asm__("pushq %rcx\n pushq %rax\n cmpq $0x1000, %rax\n leaq 24(%rsp), %rcx\n jb 2f\n 1: subq $0x1000, %rcx\n orq $0, (%rcx)\n subq $0x1000, %rax\n cmpq $0x1000, %rax\n ja 1b\n 2: subq %rax, %rcx\n orq $0, (%rcx)\n popq %rax\n popq %rcx\n ret"); }
-const void *type_info_table[2] __asm__("??_7type_info@@6B@") = { 0, 0 };
+#else
+__attribute__((naked)) void _chkstk(void) { __asm__("push %ecx\n lea 8(%esp),%ecx\n sub %eax,%ecx\n mov %esp,%eax\n mov %ecx,%esp\n mov (%eax),%ecx\n pushl 4(%eax)\n ret"); }
 #endif
+const void *type_info_table[2] __asm__("??_7type_info@@6B@") = { 0, 0 };
 void _purecall(void) { abort(); }
 int atexit(void (*)(void)) { return 0; } // đối tượng toàn cục của DLL sống tới hết tiến trình
 }

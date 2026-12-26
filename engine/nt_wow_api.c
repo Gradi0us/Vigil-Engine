@@ -206,6 +206,8 @@ static bool query(Cpu *c, u32 at, u32 to, u32 len, u64 *out) { // MEMORY_BASIC_I
     const u8 *b = (u8 *)m; u64 size = m[3];
     if (size > 0x7fff0000ull - at) size = (0x7fff0000ull - at) & ~0xfffull;
     o[0] = (u32)m[0]; o[1] = (u32)m[1]; memcpy(o + 2, b + 16, 4); o[3] = (u32)size; memcpy(o + 4, b + 32, 12);
+    Mod32 *image = wow_module_at(at);
+    if (image) { o[1] = image->base; o[2] = 0x80; o[6] = 0x1000000; }
     RET(28);
 }
 S(VirtualQuery) { return query(c, a[0], a[1], a[2], out); }
@@ -301,7 +303,7 @@ S(beginthread) { u32 n = stack_reserve(); if (a[1] < n) a[1] = n; return false; 
 
 // nt_wow_seh.c
 #define X(n) bool wow_s_##n(Cpu *c, u32 *a, u64 *out);
-X(RaiseException) X(SetFilter) X(CallFilter) X(RtlUnwind) X(AddVeh) X(RemoveVeh) X(setjmp) X(longjmp) X(handler3) X(handler4)
+X(RaiseException) X(SetFilter) X(CallFilter) X(RtlUnwind) X(AddVeh) X(RemoveVeh) X(setjmp) X(longjmp) X(handler3) X(handler4) X(cxx3) X(cxxthrow) X(current) X(uncaught) X(excopy) X(exfree)
 #undef X
 bool wow_s_X3DAudioCalculate(Cpu *c, u32 *a, u64 *out); // nt_wow_com.c
 #define X(n) bool wow_r_##n(Cpu *c, u32 *a, u64 *out); // nt_wow_res.c
@@ -314,7 +316,7 @@ X(SaCreate) X(SaCreateVector) X(SaAllocDesc) X(SaAllocDescEx) X(SaAllocData) X(S
 X(SaPut) X(SaCopy) X(SaCopyData) X(SaRedim) X(SaVartype) X(SaSetIID) X(SaGetIID) X(VariantClear) X(VariantCopy) X(SrwInit) X(SrwLock) X(SrwLockShared) X(SrwUnlock) X(SrwUnlockShared) X(SrwTry) X(SrwTryShared) X(CvWake) X(CvWakeAll)
 X(CvSleepCs) X(CvSleepSrw) X(CvRtlCs) X(CvRtlSrw) X(OnceRun) X(OnceBegin) X(OnceEnd) X(RtlOnceRun) X(RtlOnceBegin) X(RtlOnceEnd) X(FibAdopt) X(FibNew) X(FibNewEx) X(FibIs) X(FibLeave) X(FibFree) X(FibGo) X(wglProc) X(glGetString)
 X(glGetStringi) X(gluString) X(gluError) X(wglExtA) X(wglExtE) X(glMap) X(glMapRange) X(glUnmap) X(glFlushRange) X(servname) X(servport) X(protoname) X(protonum) X(WSAIoctl) X(BCryptEncrypt) X(BCryptDecrypt) X(BCryptSignHash)
-X(BCryptVerify)
+X(BCryptVerify) X(MemoryInfo) X(Modules) X(DecodeEx) X(StringPair) X(NetworkParams) X(DnsA) X(DnsW) X(DnsFree)
 X(MfAmType) X(GdipEncoders) X(GdipDecoders) X(TokenInfo) X(ProcAttr) X(WorkingSetEx) X(BarInit) X(BarEnter) X(BarDelete) X(OtmA) X(OtmW) X(CrackH) X(MakeH) X(CrackA) X(CrackW) X(MakeA) X(MakeW) X(AdaptersInfo) X(AdaptersAddresses) X(ArgvW)
 #undef X
 
@@ -335,6 +337,9 @@ const WowSpecial wow_specials[] = {
     A(GetWindowLongA, 8) A(GetWindowLongW, 8) A(SetWindowLongA, 12) A(SetWindowLongW, 12) A(GetClassLongA, 8) A(GetClassLongW, 8) A(SetClassLongA, 12) A(SetClassLongW, 12)
     { "RaiseException", 16, wow_s_RaiseException }, { "SetUnhandledExceptionFilter", 4, wow_s_SetFilter }, { "UnhandledExceptionFilter", 4, wow_s_CallFilter }, { "RtlUnwind", 16, wow_s_RtlUnwind },
     { "AddVectoredExceptionHandler", 8, wow_s_AddVeh }, { "RemoveVectoredExceptionHandler", 4, wow_s_RemoveVeh }, { "_setjmp", -1, wow_s_setjmp }, { "_setjmp3", -1, wow_s_setjmp }, { "setjmp", -1, wow_s_setjmp }, { "longjmp", -1, wow_s_longjmp },
+    { "__CxxFrameHandler3", -1, wow_s_cxx3 }, { "_CxxThrowException", 8, wow_s_cxxthrow },
+    { "__current_exception", -1, wow_s_current }, { "__uncaught_exceptions", -1, wow_s_uncaught },
+    { "__std_exception_copy", -1, wow_s_excopy }, { "__std_exception_destroy", -1, wow_s_exfree },
     { "_except_handler3", -1, wow_s_handler3 }, { "_except_handler4_common", -1, wow_s_handler4 },
     { "X3DAudioCalculate", -1, wow_s_X3DAudioCalculate },
 #define R(n, b) { #n, b, wow_r_##n },
@@ -364,6 +369,13 @@ const WowSpecial wow_specials[] = {
     { "GdipGetImageEncoders", 12, wow_e_GdipEncoders }, { "GdipGetImageDecoders", 12, wow_e_GdipDecoders }, { "GetTokenInformation", 20, wow_e_TokenInfo }, { "UpdateProcThreadAttribute", 28, wow_e_ProcAttr }, { "K32QueryWorkingSetEx", 12, wow_e_WorkingSetEx }, { "QueryWorkingSetEx", 12, wow_e_WorkingSetEx }, { "InitializeSynchronizationBarrier", 12, wow_e_BarInit }, { "EnterSynchronizationBarrier", 8, wow_e_BarEnter }, { "DeleteSynchronizationBarrier", 4, wow_e_BarDelete },
     { "GetOutlineTextMetricsA", 12, wow_e_OtmA }, { "GetOutlineTextMetricsW", 12, wow_e_OtmW },
     { "WinHttpCrackUrl", 16, wow_e_CrackH }, { "WinHttpCreateUrl", 16, wow_e_MakeH }, { "InternetCrackUrlA", 16, wow_e_CrackA }, { "InternetCrackUrlW", 16, wow_e_CrackW }, { "InternetCreateUrlA", 16, wow_e_MakeA }, { "InternetCreateUrlW", 16, wow_e_MakeW },
+    { "GetProcessMemoryInfo", 12, wow_e_MemoryInfo }, { "K32GetProcessMemoryInfo", 12, wow_e_MemoryInfo },
+    { "EnumProcessModules", 16, wow_e_Modules }, { "K32EnumProcessModules", 16, wow_e_Modules },
+    { "EnumProcessModulesEx", 20, wow_e_Modules }, { "K32EnumProcessModulesEx", 20, wow_e_Modules },
+    { "CryptDecodeObjectEx", 32, wow_e_DecodeEx }, { "SystemFunction032", 8, wow_e_StringPair },
+    { "SystemFunction033", 8, wow_e_StringPair }, { "GetNetworkParams", 8, wow_e_NetworkParams },
+    { "DnsQuery_A", 24, wow_e_DnsA }, { "DnsQuery_UTF8", 24, wow_e_DnsA }, { "DnsQuery_W", 24, wow_e_DnsW },
+    { "DnsFree", 8, wow_e_DnsFree }, { "DnsRecordListFree", 8, wow_e_DnsFree },
     { "GetAdaptersInfo", 8, wow_e_AdaptersInfo }, { "GetAdaptersAddresses", 20, wow_e_AdaptersAddresses },
     { "CommandLineToArgvW", 8, wow_e_ArgvW }, { "MFCreateAMMediaTypeFromMFMediaType", 24, wow_e_MfAmType },
     { NULL, 0, NULL }

@@ -18,9 +18,12 @@ X64     = $(SRC:%=$(OUT)/x64/%.o) $(OUT)/x64/nhip.o
 ARM     = $(SRC:%=$(OUT)/arm64/%.o) $(OUT)/arm64/nhip.o
 GUEST   = hello crt files sys threads seh gui khoi cpu toan proc ban com sec dichvu net snd chu dialog hlsl dxgi do mf pad gdip gl ram nhan2 cuaso2 mang2 nls
 VKGUEST = vkinfo vkcube d3d11cube d3d11luong d3d12cube d3d9cube d9 d10 d11 d12 d8 d3dx d2d luoi dstorage
-W32     = w32_crt w32_gui w32_thr w32_use d9_32 d8_32 d3dx_32 hlsl_32 dialog_32 files_32 luoi_32 threads_32 gl_32 gdip_32 chu_32 d10_32 d11_32 mf_32 snd_32 com_32 # EXE 32 bit, cần gcc-mingw-w64-i686 và g++-mingw-w64-i686
+W32     = d2d_32 sys_32 sec_32 net_32 dxgi_32 w32_eh w32_cpp w32_crt w32_gui w32_thr w32_use d9_32 d8_32 d3dx_32 hlsl_32 dialog_32 files_32 luoi_32 threads_32 gl_32 gdip_32 chu_32 d10_32 d11_32 mf_32 snd_32 com_32 # EXE 32 bit, cần gcc-mingw-w64-i686 và g++-mingw-w64-i686
 
 all: $(OUT)/vigil-run
+$(OUT)/x64/nt_msvcp.o $(OUT)/arm64/nt_msvcp.o: nt_msvcp32_anh.inc
+nt_msvcp32_anh.inc: guest/msvc/dung32.py guest/msvc/arith32.cpp guest/msvc/dung.sh guest/msvc/thanh_c.py $(wildcard guest/msvc/*140.h guest/msvc/*140.cpp)
+	python3 $< $@
 arm64: $(OUT)/vigil-run-arm64
 guest: $(GUEST:%=$(OUT)/guest/%.exe)
 vkguest: $(VKGUEST:%=$(OUT)/guest/%.exe) # cần libvulkan-dev để có vulkan_core.h
@@ -81,6 +84,10 @@ $(OUT)/guest/%.exe: guest/%.c | $(OUT)/guest
 $(OUT)/guest/%.exe: guest/%.cpp | $(OUT)/guest
 	$(WCXX) -O2 -static -s -o $@ $< $(LIBS_$*)
 w32: $(W32:%=$(OUT)/guest/%.exe)
+$(OUT)/guest/w32_eh.exe: guest/w32_eh.cpp guest/msvc/eh32.sh | $(OUT)/guest
+	sh guest/msvc/eh32.sh $@
+$(OUT)/guest/w32_cpp.exe: guest/w32_cpp.c | $(OUT)/guest
+	$(W32CC) -O2 -static -s -o $@ $<
 $(OUT)/guest/w32_crt.exe: guest/w32_crt.c | $(OUT)/guest
 	$(W32CC) -O2 -static -s -o $@ $<
 $(OUT)/guest/w32_gui.exe: guest/w32_gui.c | $(OUT)/guest

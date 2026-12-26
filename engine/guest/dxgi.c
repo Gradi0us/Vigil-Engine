@@ -36,6 +36,8 @@ static void t_private(IDXGIObject *o) {
     n = 8; check("GetPrivateData", IDXGIObject_GetPrivateData(o, &id, &n, b) == S_OK && n == 5 && !memcmp(b, "abcde", 5));
     CreateDXGIFactory1(&IID_IDXGIFactory1, (void **)&f);
     check("SetPrivateDataInterface giữ một lượt", IDXGIObject_SetPrivateDataInterface(o, &id2, (IUnknown *)f) == S_OK && REF(f) == 2);
+    n = 0;
+    check("cỡ con trỏ giao diện", IDXGIObject_GetPrivateData(o,&id2,&n,NULL) == S_OK && n == sizeof(void *) && REF(f) == 2);
     n = sizeof(void *); check("lấy lại giao diện", IDXGIObject_GetPrivateData(o, &id2, &n, &g) == S_OK && g == f && n == sizeof(void *) && REF(f) == 3);
     if (g) drop(g);
     check("xóa giao diện", IDXGIObject_SetPrivateData(o, &id2, 0, NULL) == S_OK && drop(f) == 0);

@@ -325,6 +325,7 @@ static void t_http(void) {
 static void t_info(void) {
     ULONG n = 0; DWORD r = GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_INCLUDE_PREFIX, NULL, NULL, &n); check(r == ERROR_BUFFER_OVERFLOW && n >= sizeof(IP_ADAPTER_ADDRESSES), "GetAdaptersAddresses hỏi cỡ");
     IP_ADAPTER_ADDRESSES *a = malloc(n); int found = 0; r = GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_INCLUDE_PREFIX, NULL, a, &n);
+    if (!r) check(a->Length == sizeof *a && a->AdapterName && a->FriendlyName, "bố cục IP_ADAPTER_ADDRESSES");
     for (IP_ADAPTER_ADDRESSES *p = a; !r && p; p = p->Next) for (IP_ADAPTER_UNICAST_ADDRESS *u = p->FirstUnicastAddress; u; u = u->Next) if (p->IfType == IF_TYPE_SOFTWARE_LOOPBACK && u->Address.lpSockaddr->sa_family == AF_INET && ((struct sockaddr_in *)u->Address.lpSockaddr)->sin_addr.s_addr == htonl(INADDR_LOOPBACK) && u->OnLinkPrefixLength == 8) found = 1;
     check(!r && found, "có giao diện nội bộ 127.0.0.1/8"); free(a); DWORD idx = 0; check(!GetBestInterface(htonl(INADDR_LOOPBACK), &idx) && idx, "GetBestInterface");
     n = 0; r = GetNetworkParams(NULL, &n); FIXED_INFO *f = malloc(n); check(r == ERROR_BUFFER_OVERFLOW && !GetNetworkParams(f, &n) && f->HostName[0], "GetNetworkParams"); free(f);

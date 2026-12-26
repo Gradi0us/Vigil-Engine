@@ -26,9 +26,9 @@ static void memory(void) {
         T("GetSystemCpuSetInformation: đủ nhân", get(cs, sizeof cs, &need, GetCurrentProcess(), 0)); DWORD cores = 0; for (ULONG at = 0; at < need; at += *(DWORD *)(cs + at)) cores += *(DWORD *)(cs + at) == 32 && !*(DWORD *)(cs + at + 4) && cs[at + 14] == cores && cs[at + 15] == cores;
         T("GetSystemCpuSetInformation: mỗi nhân một dòng", cores == s.dwNumberOfProcessors);
     }
-    T("GetSystemInfo", s.dwPageSize == 4096 && s.dwAllocationGranularity == 65536 && s.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_AMD64 && s.dwNumberOfProcessors >= 1);
+    T("GetSystemInfo", s.dwPageSize == 4096 && s.dwAllocationGranularity == 65536 && s.wProcessorArchitecture == (sizeof(void *) == 4 ? PROCESSOR_ARCHITECTURE_INTEL : PROCESSOR_ARCHITECTURE_AMD64) && s.dwNumberOfProcessors >= 1);
     char *p = VirtualAlloc(NULL, 0x30000, MEM_RESERVE, PAGE_READWRITE); T("giữ chỗ, thẳng hàng 64 KB", p && !((ULONG_PTR)p & 0xffff));
-    T("VirtualQuery vùng giữ chỗ", VirtualQuery(p + 0x1234, &i, sizeof i) == 48 && i.State == MEM_RESERVE && i.BaseAddress == p + 0x1000 && i.AllocationBase == p && i.RegionSize == 0x2f000 && i.Type == MEM_PRIVATE);
+    T("VirtualQuery vùng giữ chỗ", VirtualQuery(p + 0x1234, &i, sizeof i) == sizeof i && i.State == MEM_RESERVE && i.BaseAddress == p + 0x1000 && i.AllocationBase == p && i.RegionSize == 0x2f000 && i.Type == MEM_PRIVATE);
     T("cấp một trang ở giữa", VirtualAlloc(p + 0x5001, 1, MEM_COMMIT, PAGE_READWRITE) == p + 0x5000 && p[0x5000] == 0); p[0x5000] = 7;
     T("VirtualQuery trang đã cấp", VirtualQuery(p + 0x5000, &i, sizeof i) && i.State == MEM_COMMIT && i.Protect == PAGE_READWRITE && i.RegionSize == 4096);
     T("VirtualProtect", VirtualProtect(p + 0x5000, 4096, PAGE_READONLY, &old) && old == PAGE_READWRITE && VirtualQuery(p + 0x5000, &i, sizeof i) && i.Protect == PAGE_READONLY && p[0x5000] == 7);
@@ -129,6 +129,54 @@ static void others(void) {
     FAILS("đóng handle sai", CloseHandle((HANDLE)(ULONG_PTR)0x7ffff0), ERROR_INVALID_HANDLE); HMODULE m[8]; T("EnumProcessModules: EXE đứng đầu", EnumProcessModules(GetCurrentProcess(), m, sizeof m, &n) && n >= sizeof *m && m[0] == GetModuleHandleA(NULL));
 }
 
+#ifndef _WIN64
+static void truncated_import(void) {
+    char dir[MAX_PATH], path[MAX_PATH];
+    DWORD len = GetTempPathA(MAX_PATH,dir);
+    if (!len || len >= MAX_PATH || !GetTempFileNameA(dir,"pe3",0,path)) {
+        T("tạo tệp thử PE32",0);
+        return;
+    }
+    BYTE data[512] = {0};
+    IMAGE_DOS_HEADER dos = {0};
+    IMAGE_NT_HEADERS32 nt = {0};
+    dos.e_magic = IMAGE_DOS_SIGNATURE;
+    dos.e_lfanew = 64;
+    nt.Signature = IMAGE_NT_SIGNATURE;
+    nt.FileHeader.Machine = IMAGE_FILE_MACHINE_I386;
+    nt.FileHeader.Characteristics = IMAGE_FILE_DLL | IMAGE_FILE_EXECUTABLE_IMAGE;
+    nt.FileHeader.SizeOfOptionalHeader = sizeof nt.OptionalHeader;
+    nt.OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR32_MAGIC;
+    nt.OptionalHeader.SizeOfHeaders = sizeof data;
+    nt.OptionalHeader.SizeOfImage = 65536;
+    nt.OptionalHeader.ImageBase = 0x61000000;
+    nt.OptionalHeader.NumberOfRvaAndSizes = 16;
+    nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress = 384;
+    nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].Size = sizeof(IMAGE_IMPORT_DESCRIPTOR)-1;
+    memcpy(data,&dos,sizeof dos);
+    memcpy(data+64,&nt,sizeof nt);
+    FILE *file = fopen(path,"wb");
+    int wrote = file && fwrite(data,1,sizeof data,file) == sizeof data;
+    if (file && fclose(file)) wrote = 0;
+    T("ghi PE32 thử",wrote);
+    if (wrote) {
+        HMODULE dll = LoadLibraryA(path);
+        T("từ chối bảng import thiếu byte",!dll && GetLastError() == ERROR_BAD_EXE_FORMAT);
+        if (dll) FreeLibrary(dll);
+    }
+    DeleteFileA(path);
+}
+static void loader(void) {
+    truncated_import();
+    HMODULE m = LoadLibraryA("w32_b.dll");
+    T("nạp PE32",m != NULL);
+    if (!m) return;
+    int (__stdcall *add)(int,int) = (void *)GetProcAddress(m,"add@8");
+    if (!add) add = (void *)GetProcAddress(m,"add");
+    T("hàm stdcall của DLL x86",add && add(6,7) == 16);
+    T("gỡ PE32",FreeLibrary(m));
+}
+#else
 // ---- bộ nạp: DLL dựng bằng tay, ghi ra đĩa rồi nạp ----
 static BYTE dll[0x3000]; static DWORD dll_at; // tệp: header 0x400, rồi một section duy nhất ở RVA 0x1000
 #define RVA(off) ((off) - 0x400 + 0x1000)
@@ -220,6 +268,7 @@ static void loader(void) {
     DeleteFileA("C:\\nap\\thu.dll"); DeleteFileA("C:\\nap\\ghet.dll"); DeleteFileA("C:\\nap\\hong.dll"); DeleteFileA("C:\\nap\\phu\\duoi.dll"); DeleteFileA("C:\\nap\\phu\\tren.dll"); RemoveDirectoryA("C:\\nap\\phu"); RemoveDirectoryA("C:\\nap");
 }
 
+#endif
 // shlwapi, shell32, version, userenv, wtsapi32, powrprof, và phần thêm của kernel32
 #undef GET
 #define GET(dll, ret, name, args) ret (WINAPI *name) args = (void *)GetProcAddress(LoadLibraryA(dll), #name)
@@ -235,7 +284,7 @@ static void shell(void) {
     URL("UrlCombine ..", UrlCombineA("http://a.vn/b/c/d?q=1", "../x.html", b, &n, 0), "http://a.vn/b/x.html"); URL("UrlCombine /", UrlCombineA("https://a.vn/b/c", "/y", b, &n, 0), "https://a.vn/y"); URL("UrlCombine ?", UrlCombineA("http://a.vn/b/c?q", "?z=2", b, &n, 0), "http://a.vn/b/c?z=2"); URL("UrlCanonicalize", UrlCanonicalizeA("HTTP://A.VN/x/./y/../z", b, &n, 0), "http://a.vn/x/z"); URL("UrlEscape", UrlEscapeA("http://a.vn/hai ba", b, &n, 0), "http://a.vn/hai%20ba"); URL("UrlUnescape", UrlUnescapeA("a%20b%2Fc", b, &n, 0), "a b/c");
     URL("UrlCreateFromPath", UrlCreateFromPathA("C:\\a b\\c.txt", b, &n, 0), "file:///C:/a%20b/c.txt"); URL("PathCreateFromUrl", PathCreateFromUrlA("file:///C:/a%20b/c.txt", b, &n, 0), "C:\\a b\\c.txt"); URL("UrlGetPart host", UrlGetPartA("http://u:p@may.vn:81/x?y#z", b, &n, URL_PART_HOSTNAME, 0), "may.vn"); URL("UrlGetPart port", UrlGetPartA("http://u:p@may.vn:81/x?y#z", b, &n, URL_PART_PORT, 0), "81"); URL("UrlGetPart query", UrlGetPartA("http://may.vn/x?y=1#z", b, &n, URL_PART_QUERY, 0), "y=1"); n = 3; T("thiếu chỗ báo cỡ cần", UrlEscapeA("abcd", b, &n, 0) == E_POINTER && n == 5); T("PathIsURL, UrlIs", PathIsURLA("http://x") && !PathIsURLA("C:\\x") && UrlIsFileUrlA("file:///c"));
     LPITEMIDLIST id = NULL; T("PIDL đi rồi về", (id = ILCreateFromPathA("C:\\Windows")) && SHGetPathFromIDListA(id, b) && !strcmp(b, "C:\\Windows")); ILFree(id); T("SHParseDisplayName", SHParseDisplayName(L"C:\\Windows\\System32", NULL, &id, 0, NULL) == S_OK && SHGetPathFromIDListW(id, w) && !wcscmp(w, L"C:\\Windows\\System32")); ILFree(id); T("SHGetSpecialFolderLocation", SHGetSpecialFolderLocation(NULL, CSIDL_WINDOWS, &id) == S_OK && SHGetPathFromIDListA(id, b) && !strcmp(b, "C:\\Windows")); ILFree(id);
-    SHFILEINFOA fi; GetModuleFileNameA(NULL, full, 300); T("SHGetFileInfo", SHGetFileInfoA(full, 0, &fi, sizeof fi, SHGFI_DISPLAYNAME | SHGFI_TYPENAME | SHGFI_ATTRIBUTES) && !_stricmp(fi.szDisplayName, "sys.exe") && !strcmp(fi.szTypeName, "Application")); T("SHGFI_EXETYPE", LOWORD(SHGetFileInfoA(full, 0, &fi, sizeof fi, SHGFI_EXETYPE)) == 0x4550);
+    SHFILEINFOA fi; GetModuleFileNameA(NULL, full, 300); T("SHGetFileInfo", SHGetFileInfoA(full, 0, &fi, sizeof fi, SHGFI_DISPLAYNAME | SHGFI_TYPENAME | SHGFI_ATTRIBUTES) && !_stricmp(fi.szDisplayName, PathFindFileNameA(full)) && !strcmp(fi.szTypeName, "Application")); T("SHGFI_EXETYPE", LOWORD(SHGetFileInfoA(full, 0, &fi, sizeof fi, SHGFI_EXETYPE)) == 0x4550);
     CreateDirectoryA("C:\\shop", NULL); CreateDirectoryA("C:\\shop\\a", NULL); HANDLE h = CreateFileA("C:\\shop\\a\\1.txt", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); CloseHandle(h); h = CreateFileA("C:\\shop\\a\\2.txt", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); CloseHandle(h); SHFILEOPSTRUCTA op = { NULL, FO_COPY, "C:\\shop\\a\0", "C:\\shop\\b\0", FOF_NO_UI, 0, NULL, NULL }; T("SHFileOperation chép cây", !SHFileOperationA(&op) && GetFileAttributesA("C:\\shop\\b\\1.txt") != ~0u); op.wFunc = FO_DELETE; op.pFrom = "C:\\shop\\a\\*.txt\0"; op.pTo = NULL; T("SHFileOperation xóa theo mẫu", !SHFileOperationA(&op) && GetFileAttributesA("C:\\shop\\a\\1.txt") == ~0u && GetFileAttributesA("C:\\shop\\a") != ~0u); op.pFrom = "C:\\shop\0"; T("SHFileOperation xóa cả cây", !SHFileOperationA(&op) && GetFileAttributesA("C:\\shop") == ~0u);
     T("ShellExecute tệp không có", (INT_PTR)ShellExecuteA(NULL, "open", "C:\\khong co.exe", NULL, NULL, 0) == ERROR_FILE_NOT_FOUND); T("ShellExecute không có chương trình nhận", (INT_PTR)ShellExecuteA(NULL, "open", "C:\\Windows\\win.ini", NULL, NULL, 0) <= 32);
 

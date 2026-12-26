@@ -29,7 +29,7 @@ IMP usize _beginthreadex(void *, unsigned, unsigned(__stdcall *)(void *), void *
 struct EhData { const char *what; bool free; };
 IMP void __std_exception_copy(const EhData *, EhData *); IMP void __std_exception_destroy(EhData *);
 IMP void **__current_exception(void); IMP int __uncaught_exceptions(void);
-IMP void _CxxThrowException(void *, void *);
+IMP void __stdcall _CxxThrowException(void *, void *);
 // kernel32
 IMP void __stdcall AcquireSRWLockExclusive(void *); IMP void __stdcall ReleaseSRWLockExclusive(void *); IMP u8 __stdcall TryAcquireSRWLockExclusive(void *);
 IMP void __stdcall AcquireSRWLockShared(void *); IMP void __stdcall ReleaseSRWLockShared(void *); IMP u8 __stdcall TryAcquireSRWLockShared(void *);
@@ -127,7 +127,7 @@ class _Locinfo;
 class EXP locale {
 public:
     typedef int category; static const int none = 0, collate = 1, ctype = 2, monetary = 4, numeric = 8, time = 16, messages = 32, all = 63;
-    class EXP id { public: id(usize v = 0) : _Id(v) {} operator usize(); private: usize _Id; static int _Id_cnt; id(const id &) = delete; };
+    class EXP id { public: id(usize v = 0) : _Id(v) {} operator usize(); private: usize _Id; static int _Id_cnt; id(const id &) = delete; id &operator=(const id &) = default; };
     class _Locimp;
     class EXP facet : public _Facet_base {
     public:
@@ -163,7 +163,7 @@ public:
 private:
     locale(_Locimp *p) : _Ptr(p) {}
     static _Locimp *__cdecl _Init(bool = false); static _Locimp *__cdecl _Getgloballocale(); static void __cdecl _Setgloballocale(void *);
-    void *_Pad0; _Locimp *_Ptr;
+    [[maybe_unused]] void *_Pad0; _Locimp *_Ptr;
 };
 class EXP _Locinfo {
 public:

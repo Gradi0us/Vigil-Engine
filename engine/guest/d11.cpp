@@ -299,6 +299,22 @@ int main(int argc, char **argv) {
         ID3D11ComputeShader *s = SHADER(Compute, cs_cb()); ID3D11UnorderedAccessView *uv; OK(dev->CreateUnorderedAccessView(o, NULL, &uv)); ctx->ClearState(); ctx->CSSetShader(s, NULL, 0); ctx->CSSetUnorderedAccessViews(0, 1, &uv, NULL); ctx->CSSetConstantBuffers(0, 1, &big); ctx->Dispatch(1, 1, 1); std::vector<UINT> v = read(o); check(v[3] == 12, "đọc hằng số", v[3], 12);
         ID3D11DeviceContext1 *c1; OK(ctx->QueryInterface(__uuidof(ID3D11DeviceContext1), (void **)&c1)); UINT f = 32, n = 16; c1->CSSetConstantBuffers1(0, 1, &big, &f, &n); ctx->Dispatch(1, 1, 1); v = read(o); check(v[3] == 32 * 4 + 12, "CSSetConstantBuffers1 có độ lệch", v[3], 140); UINT gf = 0, gn = 0; ID3D11Buffer *gb = NULL; c1->CSGetConstantBuffers1(0, 1, &gb, &gf, &gn); check(gb == big && gf == 32 && gn == 16, "CSGetConstantBuffers1", gf, 32); REL(gb); REL(c1);
         for (int k = 0; k < 3; k++) { OK(ctx->Map(big, 0, D3D11_MAP_WRITE_DISCARD, 0, &m)); for (int j = 0; j < 256; j++) ((float *)m.pData)[j] = (float)(j + 1000 * k); ctx->Unmap(big, 0); ctx->CSSetConstantBuffers(0, 1, &big); ctx->Dispatch(1, 1, 1); } v = read(o); check(v[3] == 2012, "DISCARD nhiều lần", v[3], 2012);
+        ID3D11Buffer *partial = buf(8208,0,NULL,0,0,D3D11_USAGE_STAGING,D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE);
+        for (int pass = 0; pass < 3; ++pass) {
+            m.pData = NULL;
+            OK(ctx->Map(partial,0,D3D11_MAP_READ_WRITE,0,&m));
+            if (!m.pData) break;
+            BYTE *p = (BYTE *)m.pData;
+            if (!pass) memset(p,0x31,8208);
+            else if (pass == 1) p[0] = p[4096] = p[8207] = 7;
+            else {
+                UINT errors = 0;
+                for (int j = 0; j < 8208; ++j) errors += p[j] != ((j == 0 || j == 4096 || j == 8207) ? 7 : 0x31);
+                check(!errors,"Map buffer x86",errors,0);
+            }
+            ctx->Unmap(partial,0);
+        }
+        REL(partial);
         ID3D11Buffer *st = buf(16, 0, NULL, 0, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE); OK(ctx->Map(st, 0, D3D11_MAP_READ_WRITE, 0, &m)); ((UINT *)m.pData)[2] = 55; ctx->Unmap(st, 0); ctx->CopyResource(o, st); v = read(o); check(v[2] == 55, "ghi qua staging", v[2], 55); check(ctx->Map(o, 0, D3D11_MAP_READ, 0, &m) == E_INVALIDARG, "Map buffer DEFAULT"); REL(st); ctx->ClearState(); REL(uv); REL(s); REL(o); REL(big);
         D3D11_TEXTURE2D_DESC td = { 4, 4, 1, 1, RGBA, { 1, 0 }, D3D11_USAGE_DYNAMIC, SRV, D3D11_CPU_ACCESS_WRITE, 0 }; ID3D11Texture2D *t; OK(dev->CreateTexture2D(&td, NULL, &t)); OK(ctx->Map(t, 0, D3D11_MAP_WRITE_DISCARD, 0, &m)); for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) ((UINT *)((BYTE *)m.pData + y * m.RowPitch))[x] = 0xff000000u | (UINT)(y * 16 + x); ctx->Unmap(t, 0); want8(t, 3, 2, 0xff000023, "ảnh DYNAMIC", 0, 0); REL(t);
     }

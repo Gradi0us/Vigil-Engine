@@ -3,14 +3,15 @@
 //   @F @G  IDirectInputDevice8::SetDataFormat, GetDeviceData
 // Vùng Map của driver thường nằm trên 4 GB: chương trình nhận một bản ở vùng thấp, chép lại lúc Unmap. Driver đặt được vùng Map dưới 2 GB thì không có bản nào.
 #include "nt_wow.h"
+#include "toi_uu.h"
 #define PTR(T, v) ((T *)(u64)(v))
 enum { MAP_READ = 1, MAP_WRITE, MAP_READWRITE, MAP_DISCARD, MAP_NOOVERWRITE, KEEP = 32 << 20 };
-typedef struct Shadow { struct Shadow *next; u64 res; u32 sub, type; size_t size; u8 *low, *high; u64 used; } Shadow;
+typedef struct Shadow { struct Shadow *next; u64 res; u32 sub, type; size_t size; u8 *low, *high; u64 used; bool partial; } Shadow;
 static Shadow *shadows; static size_t shadow_held; static u64 shadow_clock; // bản không còn dùng được giữ lại cho lần Map sau, tới KEEP byte
 static pthread_mutex_t shadow_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static u64 vcall(Cpu *c, u64 obj, int slot, int n, const u64 *v) { return wow_engine_at(c, (*PTR(u64 *, obj))[slot], n, v); }
-u32 wow_shadow_get(u64 res, u32 sub, u32 type, u64 high, size_t size) {
+static u32 shadow_map(u64 res, u32 sub, u32 type, u64 high, size_t size, bool buffer) {
     pthread_mutex_lock(&shadow_mu);
     Shadow *s = shadows;
     while (s && (s->res != res || s->sub != sub || s->high)) s = s->next;
@@ -22,14 +23,45 @@ u32 wow_shadow_get(u64 res, u32 sub, u32 type, u64 high, size_t size) {
         if (s) { s->res = res; s->sub = sub; s->size = size; s->low = wow_malloc(size); s->next = shadows; shadows = s; shadow_held += size; }
     }
     if (!s || !s->low) die("hết bộ nhớ thấp khi Map %zu byte", size);
+    s->partial = buffer && opt_on(OPT_WOW_BUFFER);
     s->used = ++shadow_clock; s->type = type; s->high = PTR(u8, high);
-    if (type == MAP_READ || type == MAP_WRITE || type == MAP_READWRITE || (type == MAP_NOOVERWRITE && fresh)) memcpy(s->low, s->high, size);
+    if (type == MAP_READ || type == MAP_WRITE || type == MAP_READWRITE || (type == MAP_NOOVERWRITE && (fresh || s->partial))) memcpy(s->low, s->high, size);
     pthread_mutex_unlock(&shadow_mu);
     return (u32)(u64)s->low;
 }
+u32 wow_shadow_get(u64 res, u32 sub, u32 type, u64 high, size_t size) {
+    return shadow_map(res,sub,type,high,size,false);
+}
+// So với đích thật vì DISCARD có thể đổi vùng nhớ giữa hai lần Map.
+static void buffer_put(Shadow *s) {
+    size_t saved = 0;
+    for (size_t at = 0; at < s->size; ) {
+        size_t n = s->size-at < 64 ? s->size-at : 64;
+        u8 *dst = s->high+at, *src = s->low+at;
+        if (!memcmp(dst,src,n)) saved += n;
+        else {
+            size_t i = 0;
+            while (i < n) {
+                size_t start = i;
+                while (i < n && dst[i] != src[i]) ++i;
+                if (i > start) memcpy(dst+start,src+start,i-start);
+                while (i < n && dst[i] == src[i]) { ++i; ++saved; }
+            }
+        }
+        at += n;
+    }
+    opt_count(OPT_WOW_BUFFER,saved);
+}
 void wow_shadow_put(u64 res, u32 sub) {
     pthread_mutex_lock(&shadow_mu);
-    for (Shadow *s = shadows; s; s = s->next) if (s->res == res && s->sub == sub && s->high) { if (s->type != MAP_READ) memcpy(s->high, s->low, s->size); s->high = NULL; break; }
+    for (Shadow *s = shadows; s; s = s->next) if (s->res == res && s->sub == sub && s->high) {
+        if (s->type != MAP_READ) {
+            if (s->partial) buffer_put(s);
+            else memcpy(s->high, s->low, s->size);
+        }
+        s->high = NULL;
+        break;
+    }
     pthread_mutex_unlock(&shadow_mu);
 }
 void wow_shadow_flush(u64 res, u32 at, u32 n) { // chép một đoạn trong lúc vẫn còn Map
@@ -39,9 +71,10 @@ void wow_shadow_flush(u64 res, u32 at, u32 n) { // chép một đoạn trong lú
 }
 static bool block_fmt(u32 f) { return (f >= 70 && f <= 84) || (f >= 94 && f <= 99); }
 // Cỡ vùng Map của một tài nguyên. slot: vị trí của GetDesc trong bảng hàm
-static size_t map_size(Cpu *c, u64 res, u32 sub, int slot, u32 row, u32 slice) {
+static size_t map_size(Cpu *c, u64 res, u32 sub, int slot, u32 row, u32 slice, bool *buffer) {
     _Alignas(16) u32 d[16] = { 0 }, kind = 0;
     vcall(c, res, 7, 2, (u64[]){ res, (u64)&kind }); vcall(c, res, slot, 2, (u64[]){ res, (u64)d });
+    if (buffer) *buffer = kind == 1;
     if (kind == 1) return d[0];
     if (kind == 2) return row;
     u32 mips = kind == 3 ? d[2] : d[3], l = mips ? sub % mips : 0, h = d[1] >> l, z = kind == 4 ? d[2] >> l : 1;
@@ -59,11 +92,15 @@ void wow_hook_before(Cpu *c, char h, u32 *a) {
 void wow_hook_after(Cpu *c, char h, u32 *a, u32 r) {
     u64 at;
     if ((i32)r < 0) return;
-    if (h == 'M' && a[5]) { u32 *o = PTR(u32, a[5]); u64 res = wow_ptr64(a[1]); if (high_of(o[0], &at)) o[0] = wow_shadow_get(res, a[2], a[3], at, map_size(c, res, a[2], 10, o[1], o[2])); }
-    if (h == 'B' && a[3]) { u32 *o = PTR(u32, a[3]); u64 res = wow_ptr64(a[0]); if (high_of(o[0], &at)) o[0] = wow_shadow_get(res, 0, a[1], at, map_size(c, res, 0, 12, 0, 0)); }
+    if (h == 'M' && a[5]) { u32 *o = PTR(u32, a[5]); u64 res = wow_ptr64(a[1]); if (high_of(o[0], &at)) {
+        bool buffer;
+        size_t size = map_size(c,res,a[2],10,o[1],o[2],&buffer);
+        o[0] = shadow_map(res,a[2],a[3],at,size,buffer);
+    } }
+    if (h == 'B' && a[3]) { u32 *o = PTR(u32, a[3]); u64 res = wow_ptr64(a[0]); if (high_of(o[0], &at)) o[0] = shadow_map(res, 0, a[1], at, map_size(c, res, 0, 12, 0, 0, NULL), true); }
     if (h == 'T' && a[4]) { u32 *o = PTR(u32, a[4]); u64 res = wow_ptr64(a[0]); u32 kind = 0; vcall(c, res, 7, 2, (u64[]){ res, (u64)&kind });
         if (kind == 2) { if (*o && wow_untoken(*o, &at)) { u32 d[8] = { 0 }; vcall(c, res, 12, 2, (u64[]){ res, (u64)d }); *o = wow_shadow_get(res, 0, a[2], at, (size_t)d[0] * 16); } } // 1D không trả độ rộng dòng: 16 byte là cỡ điểm lớn nhất
-        else if (high_of(o[0], &at)) o[0] = wow_shadow_get(res, 0, a[2], at, map_size(c, res, a[1], 12, o[1], kind == 4 ? o[2] : 0)); }
+        else if (high_of(o[0], &at)) o[0] = wow_shadow_get(res, 0, a[2], at, map_size(c, res, a[1], 12, o[1], kind == 4 ? o[2] : 0, NULL)); }
     if (h == 'S' && a[1]) { u32 *o = PTR(u32, a[1]); u64 s = wow_ptr64(a[0]); u32 d[8] = { 0 }; if (high_of(o[1], &at)) { vcall(c, s, 8, 2, (u64[]){ s, (u64)d }); o[1] = wow_shadow_get(s, 0, a[2] & 1 && !(a[2] & 2) ? MAP_READ : MAP_READWRITE, at, (size_t)o[0] * d[1]); } }
 }
 // Hàm mà lớp này gọi thay hẳn. false: đi đường chung

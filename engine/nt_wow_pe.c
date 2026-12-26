@@ -15,11 +15,12 @@ static u16 r16(const void *p) { u16 v; memcpy(&v, p, 2); return v; }
 static u8 *rva(const Mod32 *m, u32 at, u32 n) { return at < m->size && n <= m->size - at ? (u8 *)(u64)m->base + at : NULL; }
 static const char *text(const Mod32 *m, u32 at) { const char *s = (const char *)rva(m, at, 1); u32 left = s ? m->size - at : 0; return s && memchr(s, 0, left < 4096 ? left : 4096) ? s : NULL; }
 static const u8 *dir(const Mod32 *m, int k, u32 *size) { // thư mục dữ liệu thứ k của PE32
-    const u8 *pe = (u8 *)(u64)m->base + r32((u8 *)(u64)m->base + 0x3c);
-    if ((u32)k >= r32(pe + 0x74)) return NULL;
+    *size = 0;
+    const u8 *pe = rva(m,r32((u8 *)(u64)m->base + 0x3c),0xf8);
+    if (!pe || (u32)k >= r32(pe + 0x74)) return NULL;
     u32 at = r32(pe + 0x78 + 8 * k);
     *size = r32(pe + 0x7c + 8 * k);
-    return at && *size ? rva(m, at, 1) : NULL;
+    return at && *size ? rva(m, at, *size) : NULL;
 }
 Mod32 *wow_module_at(u32 at) { for (Mod32 *m = wow_modules; m; m = m->next) if (at - m->base < m->size) return m; return NULL; }
 static void bare_name(const char *s, char *out, size_t cap) {
@@ -37,21 +38,27 @@ Mod32 *wow_module_named(const char *name) {
 
 static u32 proc_in(Mod32 *m, const char *name, u32 ordinal, int depth) {
     u32 size; const u8 *e = dir(m, 0, &size);
-    if (!e || depth > 8) return 0;
+    if (!e || size < 40 || depth > 8) return 0;
     u32 first = r32(e + 16), count = r32(e + 20), names = r32(e + 24), k = ~0u;
+    if (count > m->size / 4 || names > m->size / 4) return 0;
     const u8 *fn = rva(m, r32(e + 28), 4 * count), *nm = rva(m, r32(e + 32), 4 * names), *od = rva(m, r32(e + 36), 2 * names);
     if (!fn) return 0;
     if (name) { for (u32 i = 0; nm && od && i < names; i++) { const char *s = text(m, r32(nm + 4 * i)); if (s && !strcmp(s, name)) { k = r16(od + 2 * i); break; } } }
     else k = ordinal - first;
     if (k >= count) return 0;
     u32 at = r32(fn + 4 * k), e_at = (u32)((u64)e - m->base);
-    if (!at) return 0;
+    if (!at || at >= m->size) return 0;
     if (at - e_at < size) { // chuyển tiếp "DLL.Ham"
         const char *f = text(m, at), *dot = f ? strrchr(f, '.') : NULL; char dll[64]; u32 err;
         if (!dot || dot - f > 58) return 0;
         snprintf(dll, sizeof dll, "%.*s", (int)(dot - f), f);
         u32 h = wow_library(dll, &err);
-        return h ? dot[1] == '#' ? wow_proc(h, NULL, (u32)atoi(dot + 2)) : wow_proc(h, dot + 1, 0) : 0;
+        if (!h) return 0;
+        const char *symbol = dot[1] == '#' ? NULL : dot + 1;
+        u32 number = symbol ? 0 : (u32)strtoul(dot + 2,NULL,10);
+        for (Mod32 *o = wow_modules; o; o = o->next)
+            if (o->base == h) return proc_in(o,symbol,number,depth+1);
+        return wow_proc(h,symbol,number);
     }
     return m->base + at;
 }
@@ -79,7 +86,14 @@ static u32 attach_dll(Mod32 *m, u32 reason) { // TLS callback rồi DllMain
     Cpu *c = &self->cpu; u64 a[3] = { m->base, reason, 0 };
     if (m->tls_dir) {
         u32 cb = r32((u8 *)(u64)m->tls_dir + 12);
-        for (u32 *p = (u32 *)(u64)cb; p && *p; p++) wow_call(c, *p, 3, a);
+        for (; cb; cb += 4) {
+            const u8 *p = rva(m,cb-m->base,4);
+            if (!p) return 0;
+            u32 fn = r32(p);
+            if (!fn) break;
+            if (!wow_module_at(fn)) return 0;
+            wow_call(c,fn,3,a);
+        }
     }
     return m->exe || !m->entry ? 1 : (u32)wow_call(c, m->entry, 3, a);
 }
@@ -91,7 +105,7 @@ static void tls_give(Cpu *c, Mod32 *m) {
     u32 from = r32(d), n = r32(d + 4) - from, zero = r32(d + 16);
     u8 *b = wow_calloc(1, (size_t)n + zero + 16);
     if (!b) die("hết bộ nhớ thấp");
-    memcpy(b, (void *)(u64)from, n);
+    if (n) memcpy(b, (void *)(u64)from, n);
     vec[m->tls_index] = (u32)(u64)b;
 }
 static void teb_free(void *p) {
@@ -128,6 +142,7 @@ void wow_attach(Thread *t, u32 reason) { // pe.c gọi thay cho modules_attach: 
     for (int k = 0; k < n; k++) { Mod32 *m = list[reason == 2 ? k : n - 1 - k]; if (m->started) attach_dll(m, reason); }
 }
 
+static Mod32 *image32(const char *host, u32 *err, u8 *f, size_t len);
 static Mod32 *map32(const char *host, u32 *err) {
     int fd = open(host, O_RDONLY | O_CLOEXEC); struct stat st;
     *err = 126;
@@ -137,46 +152,88 @@ static Mod32 *map32(const char *host, u32 *err) {
     size_t len = 0;
     if (f) for (ssize_t k; len < (size_t)st.st_size && (k = read(fd, f + len, (size_t)st.st_size - len)) > 0; ) len += (size_t)k;
     close(fd);
-    if (!f) return NULL;
+    if (!f || len != (size_t)st.st_size) { free(f); return NULL; }
+    return image32(host, err, f, len);
+}
+static Mod32 *image32(const char *host, u32 *err, u8 *f, size_t len) {
+    *err = 193;
+    if (len < 0x200) { free(f); return NULL; }
     u32 pe = r32(f + 0x3c);
     if (r16(f) != 0x5a4d || pe > len - 0x100 || r32(f + pe) != 0x4550 || r16(f + pe + 4) != 0x14c || r16(f + pe + 24) != 0x10b) { free(f); return NULL; }
     u32 want = r32(f + pe + 0x34), size = (r32(f + pe + 0x50) + 0xffff) & ~0xffffu, head = r32(f + pe + 0x54), ns = r16(f + pe + 6), so = pe + 24 + r16(f + pe + 20);
-    if (!size || size > 0x60000000 || head > len || head > size || so + 40ull * ns > len) { free(f); return NULL; }
+    if (!size || size > 0x60000000 || head > len || head > size || so + 40ull * ns > head || pe + 0x100 > head) { free(f); return NULL; }
+    if (r16(f + pe + 20) < 0xe0 || r32(f + pe + 0x28) >= size) { free(f); return NULL; }
+    // Kiểm thư mục trước khi cấp vùng và nạp các DLL phụ thuộc.
+    u32 dirs = r32(f + pe + 0x74);
+    if (dirs > (r16(f + pe + 20) - 96u) / 8) { free(f); return NULL; }
+    for (u32 k = 0; k < dirs && k < 16; ++k) {
+        u32 at = r32(f + pe + 0x78 + 8*k), bytes = r32(f + pe + 0x7c + 8*k);
+        if (k == 4 || (!at && !bytes)) continue;
+        if (!at || at >= size || bytes > size-at || (k == 1 && bytes < 20) ||
+            (k == 9 && bytes < 24)) { free(f); return NULL; }
+    }
+    for (u32 k = 0; k < ns; ++k) {
+        const u8 *s = f + so + 40*k;
+        u32 va = r32(s+12), raw = r32(s+16), at = r32(s+20);
+        if (va > size || r32(s+8) > size-va || raw > size-va ||
+            (raw && (va < head || at > len || raw > len-at))) { free(f); return NULL; }
+    }
     u8 *b = want >= 0x10000 && (u64)want + size < 0x7e000000 ? vg_alloc(want, size, PROT_READ | PROT_WRITE) : NULL;
     if (!b) b = vg_alloc(0, size, PROT_READ | PROT_WRITE);
     *err = 8;
-    if (!b || (u64)b + size > 1ull << 31) { free(f); return NULL; }
+    if (!b || (u64)b + size > 1ull << 31) { if (b) vg_unalloc(b,size); free(f); return NULL; }
     memcpy(b, f, head);
     for (u32 k = 0; k < ns; k++) {
         const u8 *s = f + so + 40 * k; u32 va = r32(s + 12), raw = r32(s + 16), at = r32(s + 20);
-        if (va >= size || at >= len) continue;
-        if (raw > len - at) raw = (u32)len - at;
-        if (raw > size - va) raw = size - va;
-        memcpy(b + va, f + at, raw);
+        if (raw) memcpy(b + va, f + at, raw);
     }
     free(f);
     Mod32 *m = calloc(1, sizeof *m);
-    if (!m) return NULL;
+    if (!m) { vg_unalloc(b,size); return NULL; }
     m->base = (u32)(u64)b; m->size = size; m->refs = 1;
     u32 e = r32(b + pe + 0x28); m->entry = e ? m->base + e : 0;
     memcpy(b + pe + 0x34, &m->base, 4);
     u32 delta = m->base - want, n; const u8 *r;
     if (delta) {
         *err = 487;
-        if (!(r = dir(m, 5, &n))) { free(m); return NULL; }
-        for (const u8 *end = r + n; r + 8 <= end && r32(r + 4) >= 8; r += r32(r + 4))
-            for (u32 k = 8; k + 2 <= r32(r + 4) && r + k + 2 <= end; k += 2) {
-                u16 v = r16(r + k); u8 *at = rva(m, r32(r) + (v & 0xfff), 4);
-                if (v >> 12 == 3 && at) { u32 x = r32(at) + delta; memcpy(at, &x, 4); }
+        if (!(r = dir(m, 5, &n))) goto invalid;
+        while (n) {
+            if (n < 8) goto invalid;
+            u32 block = r32(r+4), page = r32(r);
+            if (block < 8 || block > n || (block & 1) || page >= size) goto invalid;
+            for (u32 k = 8; k < block; k += 2) {
+                u16 v = r16(r+k);
+                if (!(v >> 12)) continue;
+                u32 off = page + (v & 0xfff);
+                u8 *at = rva(m,off,4);
+                if ((v >> 12) != 3 || !at || off < head) goto invalid;
+                u32 x = r32(at) + delta;
+                memcpy(at,&x,4);
             }
+            r += block;
+            n -= block;
+        }
     }
+    *err = 193;
     const char *h = strrchr(host, '/'); bare_name(h ? h + 1 : host, m->name, sizeof m->name);
     path_win(host, m->path, sizeof m->path);
     const u8 *t = dir(m, 9, &n);
     static u32 next_index;
-    if (t) { m->tls_dir = (u32)(u64)t; m->tls_index = next_index++; u32 at = r32(t + 8); if (at) memcpy((void *)(u64)at, &m->tls_index, 4); }
+    if (t) {
+        if (n < 24 || next_index >= 256) goto invalid;
+        u32 at = r32(t+8), start = r32(t), bytes = r32(t+4)-start;
+        if ((at && (at-m->base < head || !rva(m,at-m->base,4))) || (bytes && !rva(m,start-m->base,bytes)) ||
+            (u64)bytes + r32(t+16) > 0x60000000) goto invalid;
+        m->tls_dir = (u32)(u64)t;
+        m->tls_index = next_index++;
+        if (at) memcpy((void *)(u64)at,&m->tls_index,4);
+    }
     *err = 0;
     return m;
+invalid:
+    vg_unalloc(b,size);
+    free(m);
+    return NULL;
 }
 static void protect(Mod32 *m) { // quyền từng section; mã 32 bit được thông dịch hoặc dịch lại nên máy không cần quyền chạy
     const u8 *b = (u8 *)(u64)m->base, *pe = b + r32(b + 0x3c), *s = pe + 24 + r16(pe + 20); u32 n = r16(pe + 6), old;
@@ -191,8 +248,19 @@ static void protect(Mod32 *m) { // quyền từng section; mã 32 bit được t
     }
 }
 static bool bind(Mod32 *m) {
+    const u8 *base = (const u8 *)(u64)m->base;
+    const u8 *pe = rva(m,r32(base+0x3c),0xf8);
+    if (!pe) return false;
+    u32 head = r32(pe+0x54);
     u32 n, err; const u8 *d = dir(m, 1, &n);
-    for (; d && r32(d + 12); d += 20) {
+    if (!d) return !n;
+    // Phải có mục kết thúc trong phạm vi đã khai báo.
+    u32 left = n;
+    const u8 *p = d;
+    for (; left >= 20 && r32(p+12); p += 20, left -= 20)
+        if (r32(p+16) < head || !text(m,r32(p+12))) return false;
+    if (left < 20 || r32(p) || r32(p+4) || r32(p+8) || r32(p+16)) return false;
+    for (; d && n >= 20 && r32(d + 12); d += 20, n -= 20) {
         const char *dll = text(m, r32(d + 12));
         if (!dll) return false;
         u32 h = wow_library(dll, &err);
@@ -200,7 +268,7 @@ static bool bind(Mod32 *m) {
         u32 look = r32(d) ? r32(d) : r32(d + 16), put = r32(d + 16);
         for (;; look += 4, put += 4) {
             const u8 *l = rva(m, look, 4); u8 *o = rva(m, put, 4);
-            if (!l || !o) return false;
+            if (!l || !o || put < head) return false;
             u32 v = r32(l);
             if (!v) break;
             const char *name = v >> 31 ? NULL : text(m, v + 2);
@@ -238,12 +306,32 @@ u32 wow_library(const char *name, u32 *err) { // HMODULE 32 bit
         if (s) { snprintf(s + 1, sizeof win - (size_t)(s + 1 - win), "%s", b); found = path_host(win, host, sizeof host) && is_pe32(host); }
         if (!found) found = path_host(b, host, sizeof host) && is_pe32(host);
     }
-    if (found) {
-        m = map32(host, err);
+    extern const u8 *pe_nhung32(const char *, u32 *);
+    u32 size = 0;
+    const u8 *data = found ? NULL : pe_nhung32(b, &size);
+    if (!found && !data && (!strncmp(b,"msvcp140",8) || !strcmp(b,"concrt140.dll") || !strcmp(b,"vgcpp140.dll"))) {
+        log_api("Thiếu ảnh thư viện C++ x86");
+        *err = 126;
+        goto out;
+    }
+    if (found || data) {
+        if (data) {
+            u8 *copy = malloc(size);
+            if (!copy) { *err = 8; goto out; }
+            memcpy(copy, data, size);
+            m = image32(b, err, copy, size);
+            if (m) snprintf(m->path, sizeof m->path, "C:\\Windows\\System32\\%s", b);
+        } else m = map32(host, err);
         if (!m) goto out;
         Mod32 **q = &wow_modules; while (*q) q = &(*q)->next;
         *q = m;
-        if (!bind(m)) { *err = 193; *q = NULL; goto out; }
+        if (!bind(m)) {
+            *err = 193;
+            *q = m->next;
+            vg_unalloc((void *)(u64)m->base,m->size);
+            free(m);
+            goto out;
+        }
         protect(m);
         h = m->base;
         if (self && self->cpu.fs && wow_modules->started) { tls_give(&self->cpu, m); m->started = true; if (!attach_dll(m, 1)) { *err = 1114; h = 0; } }
@@ -266,7 +354,7 @@ bool wow_unload(Cpu *c, u32 base) {
     if (m->started) attach_dll(m, 0);
     for (Mod32 **q = &wow_modules; *q; q = &(*q)->next) if (*q == m) { *q = m->next; break; }
     u32 n; const u8 *d = dir(m, 1, &n);
-    for (; d && r32(d + 12); d += 20) { const char *s = text(m, r32(d + 12)); Mod32 *o = s ? wow_module_named(s) : NULL; if (o && o != m) wow_unload(c, o->base); }
+    for (; d && n >= 20 && r32(d + 12); d += 20, n -= 20) { const char *s = text(m, r32(d + 12)); Mod32 *o = s ? wow_module_named(s) : NULL; if (o && o != m) wow_unload(c, o->base); }
     if (m->tls_dir && c->fs) { u32 *vec = (u32 *)(u64)*(u32 *)(c->fs + 0x2c); if (m->tls_index < 256) { wow_free((void *)(u64)vec[m->tls_index]); vec[m->tls_index] = 0; } }
     code_changed(m->base, m->size);
     vg_unalloc((void *)(u64)m->base, m->size);
