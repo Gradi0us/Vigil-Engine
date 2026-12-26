@@ -48,6 +48,13 @@ int main(int argc, char **argv) {
     XINPUT_STATE xs; XINPUT_KEYSTROKE ks; const DWORD end = GetTickCount() + 3000;
     while (XInputGetState(0, &xs) && (int)(end - GetTickCount()) > 0) pump(4);
     T(!XInputGetState(0, &xs)); T(XInputGetState(1, &xs) == ERROR_DEVICE_NOT_CONNECTED); T(XInputGetState(9, &xs) == ERROR_BAD_ARGUMENTS);
+    HMODULE legacy = LoadLibraryA("xinput9_1_0.dll");
+    DWORD (WINAPI *get9)(DWORD, XINPUT_STATE *) = (void *)GetProcAddress(legacy, "XInputGetState");
+    DWORD (WINAPI *set9)(DWORD, XINPUT_VIBRATION *) = (void *)GetProcAddress(legacy, "XInputSetState");
+    XINPUT_VIBRATION stop = { 0, 0 };
+    T(get9 && !get9(0, &xs) && get9(1, &xs) == ERROR_DEVICE_NOT_CONNECTED);
+    T(set9 && !set9(0, &stop) && set9(1, &stop) == ERROR_DEVICE_NOT_CONNECTED);
+    if (legacy) FreeLibrary(legacy);
     XINPUT_CAPABILITIES cap; T(!XInputGetCapabilities(0, 0, &cap) && cap.Type == XINPUT_DEVTYPE_GAMEPAD);
 
     IDirectInput8W *di = NULL; IUnknown *u = NULL;
@@ -83,7 +90,7 @@ int main(int argc, char **argv) {
         if (!IDirectInputDevice8_GetDeviceState(k, 256, keys)) a |= keys[DIK_A] >> 7, left |= keys[DIK_LEFT] >> 7;
         if (!IDirectInputDevice8_GetDeviceState(m, sizeof(ms), &ms)) mx += ms.lX, my += ms.lY, wheel |= ms.lZ == 120;
         if (!IDirectInputDevice8_Poll(j) && !IDirectInputDevice8_GetDeviceState(j, sizeof(js), &js)) stick |= js.lX == 1000 && js.lY == 1000 && js.lZ > 900 && js.rgbButtons[0] == 0x80, hat |= js.rgdwPOV[0] == 0;
-        JOYINFOEX ji = { sizeof(ji), JOY_RETURNALL }; if (!joyGetPosEx(0, &ji)) joy |= ji.dwXpos == 65535 && ji.dwYpos == 65535 && ji.dwButtons == 1;
+        JOYINFOEX ji = { .dwSize = sizeof(ji), .dwFlags = JOY_RETURNALL }; if (!joyGetPosEx(0, &ji)) joy |= ji.dwXpos == 65535 && ji.dwYpos == 65535 && ji.dwButtons == 1;
         if (!XInputGetKeystroke(XUSER_INDEX_ANY, 0, &ks)) { if (ks.VirtualKey == VK_PAD_A) down |= ks.Flags == XINPUT_KEYSTROKE_KEYDOWN, up |= ks.Flags == XINPUT_KEYSTROKE_KEYUP; repeat |= !!(ks.Flags & XINPUT_KEYSTROKE_REPEAT); }
         if (up && hat && a) break;
         pump(2);

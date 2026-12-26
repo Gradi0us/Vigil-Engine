@@ -106,7 +106,7 @@ for k in x64 arm64; do
         ok "maywin off $k" || no "maywin off $k"
 done
 if command -v python3 > /dev/null; then # so từng dòng với bản ghi trên Windows thật; TRAN chỉ được hạ, không được nâng
-    TRAN=35
+    TRAN=0
     for k in x64 arm64; do
         [ $k = x64 ] && R=$X || R=$A
         for p in handles sync threads memory files modules registry text window gdi net native; do timeout 120 $R "$G/that.exe" $p 2>> "$T/that.$k.err" || echo "[$p thoát với mã $?]"; done | tr -d '\r' > "$T/that.$k.txt"

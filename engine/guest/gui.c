@@ -3,6 +3,7 @@
 // Chương trình tự bấm chuột, gõ phím bằng SendInput. Chạy "gui.exe kichban" thì nó chờ thêm thao tác từ tệp VIGIL_INPUT của engine; tệp cần có:
 //   60 key 0x51 press                (phím Q)
 //   60 mouse 420 340 left press      (nút "Kịch bản", chính giữa ở (420, 340) của màn hình 1280x720 trở lên)
+#define _WIN32_WINNT 0x0A00
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <mmsystem.h>
@@ -415,11 +416,14 @@ static void test_misc(HWND h) {
     HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, 8);
     lstrcpyA(GlobalLock(g), "chep");
     GlobalUnlock(g);
-    OpenClipboard(h); EmptyClipboard(); SetClipboardData(CF_TEXT, g);
+    check(OpenClipboard(h) && GetOpenClipboardWindow() == h, "OpenClipboard");
+    check(EmptyClipboard() && GetClipboardOwner() == h, "EmptyClipboard");
+    SetClipboardData(CF_TEXT, g);
     HANDLE u = GetClipboardData(CF_UNICODETEXT);
     check(u && !lstrcmpW(GlobalLock(u), L"chep"), "bộ nhớ tạm tự đổi CF_TEXT sang CF_UNICODETEXT");
     if (u) GlobalUnlock(u);
-    CloseClipboard();
+    check(CloseClipboard() && !GetOpenClipboardWindow(), "CloseClipboard");
+    check(!CloseClipboard() && GetLastError() == ERROR_CLIPBOARD_NOT_OPEN, "CloseClipboard lần hai");
     // Nhập thô
     RAWINPUTDEVICE rd = { 1, 2, 0, h };
     RegisterRawInputDevices(&rd, 1, sizeof(rd));
@@ -533,6 +537,70 @@ static void test_shapes(void) {
     pic_free(&big); pic_free(&dst); pic_free(&s); pic_free(&p); DeleteObject(red); DeleteObject(blue);
 }
 
+static DWORD WINAPI try_clipboard(void *unused) {
+    (void)unused;
+    if (OpenClipboard(NULL)) { CloseClipboard(); return 1; }
+    return CloseClipboard() != FALSE;
+}
+static void test_process_ui(HWND h) {
+    HANDLE other = NULL;
+    if (OpenClipboard(NULL)) {
+        other = CreateThread(NULL, 0, try_clipboard, NULL, 0, NULL);
+        DWORD code = 1;
+        check(other && WaitForSingleObject(other, 5000) == WAIT_OBJECT_0 &&
+              GetExitCodeThread(other, &code) && !code, "clipboard thuộc luồng mở");
+        if (other) CloseHandle(other);
+        CloseClipboard();
+    } else check(FALSE, "OpenClipboard(NULL)");
+    DisableProcessWindowsGhosting();
+    check(IsWindow(h), "DisableProcessWindowsGhosting giữ cửa sổ");
+    check(WaitForInputIdle(NULL, 0) == WAIT_FAILED && GetLastError() == ERROR_INVALID_HANDLE, "WaitForInputIdle sai handle");
+    check(!IsProcessDPIAware() && SetProcessDPIAware() && IsProcessDPIAware(), "DPI tiến trình");
+    HMODULE nt = GetModuleHandleA("ntdll");
+    LONG (WINAPI *query)(ULONG *, ULONG *, ULONG *) = (void *)GetProcAddress(nt, "NtQueryTimerResolution");
+    LONG (WINAPI *set)(ULONG, BOOLEAN, ULONG *) = (void *)GetProcAddress(nt, "NtSetTimerResolution");
+    ULONG slow, fast, now;
+    check(query && set && !timeBeginPeriod(3) && !query(&slow, &fast, &now) && now == 30000 &&
+          !set(10000, TRUE, &now) && now == 10000 && !set(10000, FALSE, &now) && now == 30000 &&
+          !timeEndPeriod(3) && !query(&slow, &fast, &now) && now == slow, "độ phân giải NT và winmm");
+    check(timeBeginPeriod(0) == TIMERR_NOCANDO, "timeBeginPeriod ngoài miền");
+    check(!timeBeginPeriod(5) && !timeBeginPeriod(5) && !timeEndPeriod(5) && !timeEndPeriod(5)
+          && timeEndPeriod(5) == TIMERR_NOCANDO, "timeEndPeriod đếm đúng số lượt");
+    HWINSTA prev = GetProcessWindowStation();
+    HWINSTA sta = CreateWindowStationW(L"VigilTest", 0, WINSTA_ALL_ACCESS, NULL);
+    check(prev && sta && sta != prev && SetProcessWindowStation(sta) && GetProcessWindowStation() == sta, "đổi window station");
+    check(SetProcessWindowStation(prev) && CloseWindowStation(sta) && !SetProcessWindowStation(sta), "đóng window station");
+    HMODULE imm = LoadLibraryA("imm32.dll");
+    HANDLE (WINAPI *context)(HWND) = (void *)GetProcAddress(imm, "ImmGetContext");
+    BOOL (WINAPI *notify)(HANDLE, DWORD, DWORD, DWORD) = (void *)GetProcAddress(imm, "ImmNotifyIME");
+    check(context && notify && !notify(context(h), 0x15, 4, 0) && GetLastError() == ERROR_NOT_SUPPORTED, "ImmNotifyIME không có bộ gõ");
+    if (imm) FreeLibrary(imm);
+    UINT32 paths = 0, modes = 0;
+    DISPLAYCONFIG_PATH_INFO path;
+    DISPLAYCONFIG_MODE_INFO mode[2];
+    check(!GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &paths, &modes) && paths == 1 && modes == 2, "GetDisplayConfigBufferSizes");
+    modes = 1;
+    check(QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &paths, &path, &modes, mode, NULL) == ERROR_INSUFFICIENT_BUFFER, "QueryDisplayConfig thiếu chỗ");
+    paths = 1; modes = 2;
+    LONG result = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &paths, &path, &modes, mode, NULL);
+    check(!result && path.sourceInfo.modeInfoIdx == 0 && path.targetInfo.modeInfoIdx == 1 &&
+          mode[0].sourceMode.width == (UINT32)GetSystemMetrics(SM_CXSCREEN), "QueryDisplayConfig màn hình hiện tại");
+    if (!result) {
+        DISPLAYCONFIG_TARGET_PREFERRED_MODE pref = { 0 };
+        pref.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE;
+        pref.header.size = sizeof pref;
+        pref.header.adapterId = path.targetInfo.adapterId;
+        pref.header.id = path.targetInfo.id;
+        check(!DisplayConfigGetDeviceInfo(&pref.header) && pref.width &&
+              pref.targetMode.targetVideoSignalInfo.activeSize.cx == pref.width, "DisplayConfig chế độ gốc");
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME name = { 0 };
+        name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        name.header.size = sizeof name;
+        name.header.adapterId = path.sourceInfo.adapterId;
+        name.header.id = path.sourceInfo.id;
+        check(!DisplayConfigGetDeviceInfo(&name.header) && !lstrcmpW(name.viewGdiDeviceName, L"\\\\.\\DISPLAY1"), "DisplayConfigGetDeviceInfo");
+    }
+}
 int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show) {
     (void)prev; (void)show;
     script = !lstrcmpiA(cmd, "kichban");
@@ -546,6 +614,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show) {
     HWND h = CreateWindowExA(0, "VigilMain", "Vigil GUI", style | WS_VISIBLE, 200, 100, r.right - r.left, r.bottom - r.top, NULL, NULL, inst, NULL);
     check(h != NULL, "CreateWindowExA");
     if (!h) return fails;
+    test_process_ui(h);
     test_create(h);
     test_paint(h);
     if (script) test_script(h);
