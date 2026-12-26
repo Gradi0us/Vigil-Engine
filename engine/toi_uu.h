@@ -14,14 +14,16 @@ typedef struct { _Atomic u64 key, calls, busy, nested; } CsSample;
 extern CsSample *cs_samples;
 enum JitReason { JR_HASH, JR_COLLISION, JR_RACE, JR_BUILD, JR_RESTORE, JR_NOSPACE,
     JR_DROP, JR_EVICT, JR_FLUSH, JR_PROBE, JR_NOFILE, JR_NOKEY, JR_CORRUPT,
-    JR_UNREADABLE, JR_CHANGED, JR_QUEUE, JR_COUNT };
+    JR_UNREADABLE, JR_CHANGED, JR_QUEUE, JR_VM, JR_DENY, JR_BEFORE, JR_AFTER, JR_REUSE, JR_EXTRA, JR_COUNT };
 extern _Atomic u64 jit_reasons[JR_COUNT];
 static inline void jit_note(enum JitReason reason) {
     if (cs_samples) atomic_fetch_add_explicit(&jit_reasons[reason], 1, memory_order_relaxed);
 }
+enum JitStage { JT_BUILD, JT_RESTORE, JT_CLEAR, JT_LINK, JT_COUNT };
+extern _Atomic u64 jit_ticks[JT_COUNT], jit_freq, jit_frames;
 void cs_sample(u64 addr, int field);
 void opt_counters(FILE *f);
-enum WaitReason { WR_SLEEP, WR_RACE, WR_WAKE, WR_EMPTY, WR_WOKEN, WR_CV, WR_ADDR, WR_YIELD, WR_PAUSE, WR_NAP, WR_COUNT };
+enum WaitReason { WR_SLEEP, WR_RACE, WR_WAKE, WR_EMPTY, WR_WOKEN, WR_CV, WR_ADDR, WR_YIELD, WR_PAUSE, WR_NAP, WR_SKIP, WR_COUNT };
 extern _Atomic u64 wait_reasons[WR_COUNT];
 static inline void wait_note(enum WaitReason reason, u64 n) {
     if (cs_samples) atomic_fetch_add_explicit(&wait_reasons[reason], n, memory_order_relaxed);
@@ -93,6 +95,11 @@ void optics_frame(OpticsAuto *a, double gpu_ms, bool generated, bool compiled);
     X(CPU_DEADREG, "cpu.boghi", 0, 0, "bỏ phép ghi thanh ghi chết khi cờ cũng không dùng") \
     X(CPU_SSELOGIC,"cpu.gopsse", 0, 0, "gộp sao chép và logic SSE trên thanh ghi") \
     X(CPU_LOOKHASH, "cpu.trabam", 1, 0, "trộn bit cao khi tra đích gián tiếp") \
+    X(CPU_PAGEVM, "cpu.tratrang", 0, 0, "tra quyền trang từ VM và PE") \
+    X(CPU_PAGEHASH, "cpu.bamtrang", 0, 0, "dùng chung băm trang mã chỉ đọc") \
+    X(CPU_CLUSTER, "cpu.phuchoi", 0, 0, "phục hồi cụm nhánh trực tiếp") \
+    X(CPU_JTIME, "cpu.dodich", 0, 0, "đo thời gian dịch luồng chính theo khung") \
+    X(SYNC_SKIPWAKE, "nhip.botgoi", 0, 0, "bỏ đánh thức khi chưa ai ngủ") \
     X(CPU_BUILDTHREAD,"cpu.dichphu", 0, 0, "chuyển dựng khối hụt sang luồng dịch") \
     X(CPU_LIGHTLOCK,"cpu.khoanhe", 0, 0, "dò khóa trước CAS và dịch TryEnter trực tiếp") \
     X(CPU_LOCK,    "cpu.khoa",     0, 0, "lấy và nhả critical section, SRW ngay trong mã dịch; tắc khóa mới gọi hàm C") \

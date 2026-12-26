@@ -626,6 +626,23 @@ static void ab_frame(double ms) { // giữ mu
     ab_set(ab.part == 1 || ab.part == 2);
 }
 void frame_present(void) {
+    if (cs_samples && opt_on(OPT_CPU_JTIME)) {
+        u64 hz = atomic_load_explicit(&jit_freq, memory_order_relaxed);
+        if (hz) {
+            u64 frame = atomic_fetch_add_explicit(&jit_frames, 1, memory_order_relaxed) + 1;
+            if (!(frame % 120)) {
+                static _Atomic u64 previous[JT_COUNT];
+                double ms[JT_COUNT];
+                for (int i = 0; i < JT_COUNT; i++) {
+                    u64 t = atomic_load_explicit(&jit_ticks[i], memory_order_relaxed);
+                    u64 old = atomic_exchange_explicit(&previous[i], t, memory_order_relaxed);
+                    ms[i] = (double)(t - old) * 1000.0 / (120.0 * (double)hz);
+                }
+                fprintf(stderr, "JIT_WINDOW end=%llu frames=120 ms/frame build=%.6f restore=%.6f clear=%.6f link=%.6f\n",
+                    (unsigned long long)frame, ms[JT_BUILD], ms[JT_RESTORE], ms[JT_CLEAR], ms[JT_LINK]);
+            }
+        }
+    }
     if (timing_present) timing_present();
     if (!led) return;
     core_follow();

@@ -159,6 +159,38 @@ if command -v python3 > /dev/null; then # so từng dòng với bản ghi trên 
         PYTHONUTF8=1 python3 ../tools/so_that.py so tests/that/windows.txt "$T/that.$k.txt" tests/that/biet.txt $TRAN > "$T/that.$k.lech" && ok "that $k: $(tail -1 "$T/that.$k.lech")" || no "that $k: $(tail -1 "$T/that.$k.lech")"
     done
 fi
+# Lượt lạnh và ấm dùng chung thư mục riêng. Dùng lại mã sau khi sửa EXE phải trượt băm.
+jit_round() {
+    root=$(mktemp -d "$T/pages.XXXXXX") || return 1
+    opts="cpu.cache=1;cpu.tratrang=1;cpu.bamtrang=1;cpu.phuchoi=1;cpu.dodich=1;cpu.tach=$1;cpu.danhdau=0"
+    for pass in cold warm; do
+        VIGIL_ROOT="$(cd "$root" && pwd)/c" VIGIL_DEM=1 VIGIL_STATS=1 VIGIL_OPT="$opts" \
+            timeout 180 $A "$G/threads.exe" jit_pages > "$root/$pass.out" 2> "$root/$pass.err" || return 1
+    done
+    grep -q 'jit_pages' "$root/warm.out" &&
+    grep -Eq 'JIT_MAIN .*build=0*([.][0-9]*)?[1-9]' "$root/cold.err" &&
+    grep -Eq 'vm_page=[1-9]' "$root/warm.err" &&
+    grep -Eq 'denied=[1-9]' "$root/warm.err" &&
+    grep -Eq 'source_changed=[1-9]' "$root/warm.err" &&
+    grep -Eq 'hash_before=[1-9]' "$root/warm.err" &&
+    grep -Eq 'hash_after=[1-9]' "$root/warm.err" &&
+    grep -Eq 'cluster=[1-9]' "$root/warm.err" || return 1
+    if [ "$(getconf PAGESIZE)" = 4096 ]; then grep -Eq 'page_reuse=[1-9]' "$root/warm.err" || return 1; fi
+    VIGIL_ROOT="$(cd "$root" && pwd)/c" VIGIL_OPT="cpu.cache=1;cpu.tratrang=1;cpu.tach=$1" VIGIL_DEM=1 VIGIL_STATS=1 \
+        timeout 180 $A "$G/threads.exe" jit_pages > "$root/plain.out" 2> "$root/plain.err" &&
+        grep -Eq 'page_reuse=0 cluster=0' "$root/plain.err" &&
+        ! grep -q 'JIT_MAIN' "$root/plain.err" || return 1
+    VIGIL_ROOT="$(cd "$root" && pwd)/c" VIGIL_OPT="$opts" VIGIL_DEM=0 VIGIL_STATS=1 \
+        timeout 180 $A "$G/threads.exe" jit_pages > "$root/off.out" 2> "$root/off.err" && ! grep -q 'JIT_MAIN' "$root/off.err"
+}
+for split_mode in 0 1; do
+    jit_round "$split_mode" && ok "quyền, băm, cụm và thời gian JIT tach=$split_mode" || no "JIT trang tach=$split_mode"
+done
+for part in locks pool2 cs_order; do
+    VIGIL_DEM=1 VIGIL_STATS=1 VIGIL_OPT="nhip.botgoi=1" timeout 180 $A "$G/threads.exe" "$part" > "$T/wake.$part.out" 2> "$T/wake.$part.err" &&
+        { [ "$part" != cs_order ] || grep -Eq 'wake_skip=[1-9]' "$T/wake.$part.err"; } &&
+        ok "bớt đánh thức $part" || no "bớt đánh thức $part"
+done
 VIGIL_STATS=1 VIGIL_DEM=1 VIGIL_OPT="cpu.trabam=1;cpu.dichphu=1" timeout 120 $A "$G/threads.exe" cs_order > "$T/dichphu.out" 2> "$T/dichphu.err" &&
     grep -Eq 'worker=[1-9]' "$T/dichphu.err" && ok "dịch phụ" || no "dịch phụ"
 for part in event_latency pool2; do

@@ -17,6 +17,7 @@
 #include <limits.h>
 #include <stddef.h>
 #include "toi_uu.h"
+#include "jit_cache.h"
 #include "bo_nho.h"
 #include <malloc.h>
 #include <sched.h>
@@ -421,9 +422,15 @@ enum { PAGE_NOACCESS = 1, PAGE_READONLY = 2, PAGE_READWRITE = 4, PAGE_WRITECOPY 
 #define GRAN 65536ull
 
 // pg[i]: quyền PAGE_* của từng trang 4 KB, 0 là mới giữ chỗ. PG_HOST: cấp qua vg_alloc, quyền thật tính từ PE nếu đó là module.
-typedef struct { u64 base, size; u32 alloc, type; u16 *pg; u8 *locked; Obj *map; bool filed; } Region; // filed: có trang nối thẳng từ tệp (mem.tep)
+typedef struct { u64 base, size; u32 alloc, type; u16 *pg; u8 *locked; Obj *map; bool filed, uncertain; } Region; // filed: có trang nối thẳng từ tệp (mem.tep)
 static Region **regions; static int region_n, region_cap; // xếp theo base
 MUTEX(vm_mu);
+static u64 vm_generation = 1;
+void vm_jit_forget(void) { vm_generation++; }
+void vm_jit_pin(bool enter) {
+    if (enter) LOCK(vm_mu);
+    else UNLOCK(vm_mu);
+}
 static u64 host_page(void) { static _Atomic u64 p; if (!p) p = (u64)sysconf(_SC_PAGESIZE); return p; }
 
 static int region_pos(u64 at) { // chỉ số vùng cuối cùng có base <= at, -1 nếu không có
@@ -433,6 +440,7 @@ static int region_pos(u64 at) { // chỉ số vùng cuối cùng có base <= at,
 }
 static Region *region_at(u64 at) { int i = region_pos(at); return i >= 0 && at - regions[i]->base < regions[i]->size ? regions[i] : NULL; }
 static Region *region_add(u64 base, u64 size, u32 alloc, u32 type, u16 fill) {
+    vm_generation++;
     Region *r = calloc(1, sizeof *r); u64 n = size / PG;
     if (!r || !(r->pg = calloc(n, 2))) { free(r); return NULL; }
     r->base = base; r->size = size; r->alloc = alloc; r->type = type;
@@ -444,6 +452,7 @@ static Region *region_add(u64 base, u64 size, u32 alloc, u32 type, u16 fill) {
     return r;
 }
 static void region_del(Region *r) {
+    vm_generation++;
     int i = region_pos(r->base);
     memmove(regions + i, regions + i + 1, (size_t)(--region_n - i) * sizeof *regions);
     free(r->locked); free(r->pg); free(r);
@@ -459,12 +468,14 @@ static int prot_host(u32 p) {
 static bool prot_valid(u32 p) { u32 b = p & 0xFF; return b && !(b & (b - 1)) && !(p & ~0x7FFu) && !((p & PAGE_GUARD) && b == PAGE_NOACCESS); }
 // Đặt quyền thật cho các trang [first, first + n). Trang của máy có thể lớn hơn 4 KB: lấy hợp quyền của các trang con.
 static bool region_apply(Region *r, u64 first, u64 n) {
+    vm_generation++;
     u64 hp = host_page(), k = hp / PG, a = first / k * k, end = (first + n + k - 1) / k * k, total = r->size / PG, run = a; int cur = -1; bool ok = true;
     for (u64 i = a; i <= end; i += k) {
         int p = -1;
         if (i < end) { p = 0; for (u64 j = i; j < i + k && j < total; j++) p |= prot_host(r->pg[j]); }
         if (p != cur) { if (cur >= 0 && mprotect((void *)(r->base + run * PG), (i - run) * PG, cur)) ok = false; run = i; cur = p; }
     }
+    if (!ok) r->uncertain = true;
     return ok;
 }
 
@@ -508,16 +519,28 @@ void *vg_alloc(u64 at, u64 size, int host_prot) {
     size = round_up(size ? size : 1, PG);
     LOCK(vm_mu);
     void *p = at && region_at(at) ? NULL : map_at(at, size, host_prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    if (p && !region_add((u64)p, size, PAGE_READWRITE, MEM_PRIVATE, PG_HOST | PAGE_READWRITE)) { munmap(p, size); p = NULL; }
+    if (p) {
+        Region *r = region_add((u64)p, size, PAGE_READWRITE, MEM_PRIVATE, PG_HOST | PAGE_READWRITE);
+        if (!r) { munmap(p, size); p = NULL; }
+        else if (!(host_prot & PROT_READ)) r->uncertain = true;
+    }
     UNLOCK(vm_mu);
     return p;
+}
+// Vẫn gỡ mã trước munmap. Nếu JIT vừa dò qua pipe trong lúc Region đã mất,
+// chờ nó đọc xong rồi mới thu địa chỉ.
+static void vm_unmap(void *p, u64 size) {
+    bool pin = opt_on(OPT_CPU_PAGEVM) || opt_on(OPT_CPU_PAGEHASH);
+    if (pin) LOCK(vm_mu);
+    munmap(p, round_up(size, host_page()));
+    if (pin) UNLOCK(vm_mu);
 }
 void vg_unalloc(void *p, u64 size) {
     LOCK(vm_mu);
     Region *r = region_at((u64)p);
     if (r && r->base == (u64)p) { size = r->size; region_del(r); }
     UNLOCK(vm_mu);
-    munmap(p, round_up(size, host_page()));
+    vm_unmap(p, size);
 }
 
 static u32 page_prot(Region *r, u64 at) {
@@ -525,6 +548,22 @@ static u32 page_prot(Region *r, u64 at) {
     if (!(p & PG_HOST)) return p;
     Module *m = module_at(at);
     return m ? module_prot(m, at, NULL) : PAGE_READWRITE;
+}
+
+// Giữ vm_mu từ lúc tra tới khi đọc xong. Không giữ con trỏ Region qua lần mở khóa.
+int vm_jit_page(u64 at) {
+    static struct { u64 page, gen; int access; } memo[256];
+    u64 page = at >> 12;
+    u32 i = (u32)page & 255;
+    if (memo[i].gen == vm_generation && memo[i].page == page) return memo[i].access;
+    Region *r = region_at(at);
+    u32 prot = r ? page_prot(r, at) : pe_jit_prot(at);
+    if (prot == UINT32_MAX) return -1;
+    int access = (!r || !r->uncertain) && (prot_host(prot) & PROT_READ);
+    memo[i].page = page;
+    memo[i].gen = vm_generation;
+    memo[i].access = access;
+    return access;
 }
 
 // SIGSEGV ở trang canh: gỡ PAGE_GUARD rồi báo true để SEH ném STATUS_GUARD_PAGE_VIOLATION
@@ -816,7 +855,7 @@ static u32 vm_free(u64 *addr, u64 *size, u32 type) {
     } else region_del(r);
     UNLOCK(vm_mu);
     if (exec) code_changed(a, e - a);
-    if (type == MEM_RELEASE) munmap((void *)a, round_up(e - a, host_page()));
+    if (type == MEM_RELEASE) vm_unmap((void *)a, e - a);
     *addr = a; *size = e - a;
     return err;
 }
@@ -825,6 +864,7 @@ u32 vm_protect(u64 at, u64 size, u32 prot, u32 *old) {
     if (!prot_valid(prot) || !size) return E_PARAM;
     u64 a = at & ~(PG - 1), e = round_up(at + size, PG);
     LOCK(vm_mu);
+    vm_generation++;
     Region *r = region_at(a);
     if (r) {
         u64 i0 = (a - r->base) / PG, i1 = (e - r->base) / PG;
@@ -2297,7 +2337,7 @@ static u64 unmap_view(Cpu *c, u64 at) {
     UNLOCK(vm_mu);
     if (exec) code_changed(base, size);
     ram_add(RAM_FILE, -(i64)size);
-    munmap((void *)base, round_up(size, host_page()));
+    vm_unmap((void *)base, size);
     return 1;
 }
 F(UnmapViewOfFile) { return unmap_view(c, arg(c, 0)); }

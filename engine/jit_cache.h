@@ -2,6 +2,13 @@
 #pragma once
 #include "vg.h"
 
+// Khóa theo lượt dịch, không lấy lại khi tra từng trang.
+void vm_jit_pin(bool enter);
+int vm_jit_page(u64 at);
+u64 *pe_jit_sealed(u64 at);
+u32 pe_jit_prot(u64 at);
+void vm_jit_forget(void);
+extern bool jit_pinned;
 typedef struct { u64 at; u32 len, pad; } CacheSpan;          // đoạn byte x86 mà bộ dịch đã đọc khi dựng khối (kể cả phần nhìn trước để xét cờ)
 enum { FIX_IN = 1 << 30 };                                     // `to` là chỗ trong chính khối: lệnh trỏ từ đường chính sang phần nguội hay ngược lại (cpu.tach)
 #define FIX_CELL (1u << 31)                                   // `to` là số thứ tự chỗ nối: 8 byte ở `at` là đích đọc từ ô nhớ của nó
