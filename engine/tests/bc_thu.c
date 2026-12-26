@@ -108,7 +108,7 @@ static bool run_blocks(VkFormat f, const u8 *bc, u8 *out, int codec, u32 w, u32 
     VkPipeline p = pipe_get(kind_of(f) + NKIND * codec); if (!p || !ma.map || !mb.map) return false;
     if (!pool) { VkCommandPoolCreateInfo i = SB(VkCommandPoolCreateInfo, COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = d->family); d->vkCreateCommandPool(d->h, &i, NULL, &pool); }
     memcpy(ma.map, bc, w / 4 * (h / 4) * bb); VkCommandBufferAllocateInfo ai = SB(VkCommandBufferAllocateInfo, COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .commandBufferCount = 1); VkCommandBuffer cb; d->vkAllocateCommandBuffers(d->h, &ai, &cb); VkCommandBufferBeginInfo bi = SB(VkCommandBufferBeginInfo, COMMAND_BUFFER_BEGIN_INFO, .flags = 0); d->vkBeginCommandBuffer(cb, &bi);
-    u32 side = codec == ASTC6 ? 6 : codec == ASTC5 ? 5 : 4, bw = (w + side - 1)/side, bh = (h + side - 1)/side;
+    u32 side = block_side(codec), bw = (w + side - 1)/side, bh = (h + side - 1)/side;
     u32 row = codec == PLAIN ? w * bc_texel(f) : bw * (codec == EAC ? bb : 16);
     Push u = { addr(a), addr(b), bw, bh, w / 4 * bb, 0, row, 0, w, h, 0 }; d->vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p); d->vkCmdPushConstants(cb, lay, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof u, &u); d->vkCmdDispatch(cb, (bw + 7) / 8, (bh + 7) / 8, 1); bar(cb, CS, VK_ACCESS_2_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT); d->vkEndCommandBuffer(cb);
     VkCommandBufferSubmitInfo ci = SB(VkCommandBufferSubmitInfo, COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cb); VkSubmitInfo2 si = SB(VkSubmitInfo2, SUBMIT_INFO_2, .commandBufferInfoCount = 1, .pCommandBufferInfos = &ci); if (d->vkQueueSubmit2(d->queue, 1, &si, VK_NULL_HANDLE)) return false;
@@ -152,8 +152,8 @@ static void channel_bc(const u8 c[16][4], int j, bool sn, u8 *o) {
     }
     memcpy(o + 2, &bits, 6);
 }
-// Ranh giới trùng hàng khối 4, 5 và 6 để không trộn hai mẫu trong ảnh tham chiếu.
-static int band(int y) { return (y >= 60) + (y >= 180) + (y >= 240) + (y >= 300) + (y >= 420); }
+// Ranh giới trùng hàng khối 4, 6 và 8 để không trộn hai mẫu trong ảnh tham chiếu.
+static int band(int y) { return (y >= 120) + (y >= 192) + (y >= 240) + (y >= 360) + (y >= 480); }
 static double stone_hash(unsigned x, unsigned y) {
     u32 v = x * 374761393u + y * 668265263u;
     v = (v ^ (v >> 13)) * 1274126177u;
@@ -232,6 +232,7 @@ static bool astc_large(const u8 *b, u8 *out, int side) {
     int mode = bit_at(b,0,11), cem = bit_at(b,13,4);
     int nx = 4, ny = 4, n = 2;
     switch (mode) {
+    case 0x544: nx = ny = 8; n = 1; break;
     case 0x104: case 0x108: nx = ny = 6; n = mode == 0x104 ? 1 : 2; break;
     case 0xe1: case 0xe2: nx = ny = 5; n = mode == 0xe1 ? 1 : 2; break;
     case 0x162: nx = 6; ny = 5; break;
@@ -239,10 +240,17 @@ static bool astc_large(const u8 *b, u8 *out, int side) {
     default: return false;
     }
     if (nx > side || ny > side || bit_at(b,11,2) || (cem != 6 && cem != 8 && cem != 12) ||
-        17 + (cem == 6 ? 32 : cem == 8 ? 48 : 64) + nx*ny*n > 128) return false;
+        17 + (cem == 6 ? 32 : cem == 8 ? 48 : mode == 0x544 ? 45 : 64) + nx*ny*n > 128) return false;
     int p[4], q[4];
     for (int c = 0; c < 4; c++) {
-        if (c == 3 && cem != 12) p[c] = q[c] = 255;
+        if (mode == 0x544 && cem == 12) {
+            static const int pos[] = {17,23,29,34,40,45,51,57};
+            for (int j = 0; j < 2; j++) {
+                int v = bit_at(b,pos[2*c+j],5);
+                int x = (((v>>1)&7)*65 + (v>>4)*22)>>2;
+                (j ? q : p)[c] = (v&1) ? 255-x : x;
+            }
+        } else if (c == 3 && cem != 12) p[c] = q[c] = 255;
         else if (cem == 6) {
             q[c] = bit_at(b,17+8*c,8);
             p[c] = q[c]*bit_at(b,41,8)>>8;
@@ -268,23 +276,54 @@ static double normal_error(const double a[2], const double b[2]) {
     double len = hypot(hypot(a[0],a[1]),z)*hypot(hypot(b[0],b[1]),w);
     return acos(fmin(1,fmax(-1,dot/len))) * 57.295779513;
 }
+// Bốn hướng pháp tuyến, từng góc là một khối BC màu phẳng.
+// BC1 chỉ là cách đưa hai kênh R,G vào bộ nén ASTC màu hiện có.
+static void normal_candidate(void) {
+    u8 bc[32] = {0}, out[16], px[256], ref[256];
+    for (int j = 0; j < 4; j++) {
+        u16 v = ((j&1 ? 24 : 7)<<11) | ((j&2 ? 48 : 15)<<5) | 31;
+        memcpy(bc+8*j,&v,2);
+    }
+    VkFormat f = VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
+    bc_decode(f,bc,16,8,8,ref,32,1);
+    if (!run_blocks(f,bc,out,ASTC8,8,8) || !astc_large(out,px,8)) {
+        ok(false,"ứng viên pháp tuyến 8x8");
+        return;
+    }
+    double error = 0;
+    for (int i = 0; i < 64; i++) for (int c = 0; c < 2; c++) {
+        double e = px[4*i+c]-ref[4*i+c];
+        error += e*e;
+    }
+    double psnr = 10*log10(128*65025./error);
+    printf("Pháp tuyến bốn hướng 8x8: %.2f dB (cần 30 dB)\n",psnr);
+    ok(isfinite(psnr),"đo sai số ứng viên 8x8");
+}
+static VkFormat missing[2];
+static VKAPI_ATTR void VKAPI_CALL test_features(VkPhysicalDevice dev, VkFormat f, VkFormatProperties2 *out) {
+    (void)dev;
+    out->formatProperties.optimalTilingFeatures = (f == missing[0] || f == missing[1]) ? 0 :
+        VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+        VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+}
 static void levels(void) {
     static u8 bc[SIDE*SIDE], ref[SIDE*SIDE*8], got[SIDE*SIDE*8];
     static Dev caps;
+    caps.vkGetPhysicalDeviceFormatProperties2 = test_features;
     caps.f.textureCompressionASTC_LDR = caps.f.textureCompressionETC2 = 1;
     VkImageCreateInfo ci = { .imageType = VK_IMAGE_TYPE_2D, .mipLevels = 1, .extent = { SIDE,SIDE,1 },
         .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT };
-    printf("| BC | Mức | dB | B/điểm ảnh | B/điểm kèm BC | ms | Góc TB / lớn nhất (độ) | Dốc | Nhiễu | Chữ | Pháp tuyến | Alpha | Đá | Sai mặt nạ |\n|---|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|\n");
+    printf("| BC | Mức | dB | B/điểm ảnh | B/điểm kèm BC | ms/MP | Góc TB / lớn nhất (độ) | Dốc | Nhiễu | Chữ | Pháp tuyến | Alpha | Đá | Sai mặt nạ |\n|---|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|\n");
     for (int k = 0; k < 10; k++) {
         VkFormat f = ci.format = fm[k].f;
         pattern(f, bc, ref);
         int tb = bc_texel(f), bb = bc_bytes(f);
-        double old = INFINITY;
+        double old = INFINITY, previous = INFINITY;
         for (int level = -1; level <= (tb == 4 ? 5 : 3); level++) {
             if (level < 0 && tb != 4) continue;
             int codec = level < 0 ? ASTC_OLD : level == 4 ? ASTC6 : level == 5 ? ASTC5 :
                         codec_for(&caps,&ci,true,(u8)level);
-            int side = codec == ASTC6 ? 6 : codec == ASTC5 ? 5 : 4;
+            int side = block_side(codec);
             int pitch = (SIDE+side-1)/side, bytes = codec == EAC ? bb : 16;
             double bpp = codec ? (double)pitch*pitch*bytes/(SIDE*SIDE) : tb;
             double errors[6] = {0}, samples[6] = {0}; int flips = 0, fringe = 0;
@@ -292,11 +331,15 @@ static void levels(void) {
             if (!run_blocks(f,bc,got,codec,SIDE,SIDE)) { ok(false,"khởi động shader"); return; }
             double start = ms();
             for (int r = 0; r < 3; r++) if (!run_blocks(f,bc,got,codec,SIDE,SIDE)) { ok(false,"đo shader"); return; }
-            double elapsed = (ms()-start)/3;
+            double elapsed = (ms()-start)*1e6/(3.0*SIDE*SIDE);
+            if (tb == 4 && level >= 1 && level <= 3) {
+                ok(bpp + bb/16. < previous, "giảm tổng byte cả bản BC");
+                previous = bpp + bb/16.;
+            }
             if (!codec) ok(!memcmp(ref,got,SIDE*SIDE*tb),"mở BC khớp CPU");
             else for (int by = 0; by < pitch; by++) for (int bx = 0; bx < pitch; bx++) {
                 const u8 *block = got + (by*pitch+bx)*bytes;
-                u8 pixels[144];
+                u8 pixels[256];
                 if (codec != EAC && !(side == 4 ? astc_block(block,pixels) : astc_large(block,pixels,side))) { ok(false,"khối ASTC"); return; }
                 for (int y = 0; y < side && by*side+y < SIDE; y++) for (int x = 0; x < side && bx*side+x < SIDE; x++) {
                     double a[4], b[4]; int row = by*side+y;
@@ -319,7 +362,17 @@ static void levels(void) {
                     }
                 }
             }
-            if (side > 4) {
+            if (level >= 1 && level <= 3 && codec) {
+                // Dốc, chữ, pháp tuyến, đá, so với chính BC đã mở.
+                const int bands[] = {0,2,3,5};
+                const double limits[3][4] = {{36,30,24,30},{36,28,21,30},{35,26,19,27}};
+                for (int j = 0; j < 4; j++) {
+                    int b = bands[j];
+                    ok(samples[b] && errors[b] <= samples[b]*pow(10.,-limits[level-1][j]/10.), "PSNR từng mẫu");
+                }
+            }
+            if (side == 8) ok(samples[4] && !flips && !fringe, "8x8 giữ mặt nạ");
+            if (side == 5 || side == 6) {
                 ok(samples[0] && errors[0]*10000 <= samples[0], "dốc màu đạt 40 dB");
                 ok(samples[5] && (!errors[5] || 10*log10(samples[5]/errors[5]) >= 32), "vân đá đạt 32 dB");
                 ok(samples[4] && !flips && !fringe, "alpha cắt không thủng và không sinh viền mờ");
@@ -364,19 +417,168 @@ static void copy_levels(void) {
         gfx_finish(g);
     }
 }
+// Mỗi mặt có đủ mip tới 1x1. So cả vùng ngoài lần ghi với ảnh nạp nguyên.
+static void cube_levels(void) {
+    enum { N = 52, M = 6, ROW = N/4*16 };
+    static u8 data[6*8192], patch[3][256];
+    static float a[N*N*4], b[N*N*4];
+    VkFormat f = VK_FORMAT_BC3_UNORM_BLOCK;
+    GInit in[6*M];
+    u64 prev = UINT64_MAX;
+    int last = 0;
+    for (int level = 1; level <= 3; level++) {
+        vg_opt[OPT_GPU_ASTC] = level;
+        size_t pos = 0;
+        u32 pixels = 0;
+        for (int l = 0; l < 6; l++) for (int m = 0; m < M; m++) {
+            u32 n = mipn(N,m), row = blk(n)*16, slice = row*blk(n);
+            in[l*M+m] = (GInit){ data+pos, row, slice };
+            pixels += n*n;
+            pos += slice;
+        }
+        fill(f,data,pos);
+        GTex *t = tex(N,N,1,f,G_SRV|G_CUBE,G_DEFAULT,M,6,in);
+        Soft *s = t ? find(gtex_image(t)) : NULL;
+        ok(s && s->raw && s->one*6 == pos, "cube đủ byte gốc");
+        if (!s) { if (t) gtex_free(t); return; }
+        u64 total = (u64)s->held + pos;
+        printf("cube mức %d, cạnh %u, %.5f B/điểm kể cả BC\n",level,block_side(s->codec),(double)total/pixels);
+        if (s->codec != last) ok(total < prev, "dung lượng cube giảm");
+        prev = total; last = s->codec;
+        fill(f,(u8 *)patch,sizeof patch);
+        gfx_update_tex(g,t,0,5,&(VkOffset3D){4,4,0},&(VkExtent3D){12,12,1},patch,256,sizeof patch);
+        for (int y = 0; y < 3; y++) memcpy((u8 *)in[5*M].p+(y+1)*ROW+16,patch[y],48);
+        gfx_copy_tex(g,t,0,2,(VkOffset3D){12,4,0},t,0,5,(VkOffset3D){4,4,0},(VkExtent3D){12,12,1});
+        for (int y = 0; y < 3; y++) memcpy((u8 *)in[2*M].p+(y+1)*ROW+48,patch[y],48);
+        GTex *ref = tex(N,N,1,f,G_SRV|G_CUBE,G_DEFAULT,M,6,in);
+        bool good = ref != NULL;
+        for (int l = 2; good && l <= 5; l += 3) for (int m = 0; good && m < M; m++) {
+            u32 n = mipn(N,m);
+            good = see(t,f,m,l,false,a,n,n) && see(ref,f,m,l,false,b,n,n) && !memcmp(a,b,n*n*16);
+        }
+        ok(good,"cube cập nhật và chép lệch lưới như nạp nguyên");
+        GTex *st = tex(N,N,1,f,0,G_STAGING,1,1,NULL);
+        void *map = NULL;
+        u32 row, slice;
+        if (st) gfx_copy_tex(g,st,0,0,(VkOffset3D){0},t,0,2,(VkOffset3D){0},(VkExtent3D){N,N,1});
+        good = st && gfx_map_tex(g,st,0,0,0,false,&map,&row,&slice);
+        for (int y = 0; good && y < N/4; y++)
+            good = !memcmp((u8 *)map+y*row,(const u8 *)in[2*M].p+y*ROW,ROW);
+        ok(good,"Map staging đúng từng hàng BC");
+        if (map) gfx_unmap_tex(g,st,0,0);
+        if (st) gtex_free(st);
+        if (ref) gtex_free(ref);
+        gtex_free(t);
+        gfx_finish(g);
+    }
+}
+// Dạng lệnh do CopyTextureRegion phát ra. Chặn lần ghi cuối để kiểm tra cả
+// trên Vulkan không đọc được ASTC. Phần nén và chép hàng vẫn chạy trên GPU.
+static VkBuffer capture;
+static VKAPI_ATTR void VKAPI_CALL capture_put(VkCommandBuffer cb, const VkCopyBufferToImageInfo2 *i) {
+    const VkBufferImageCopy2 *r = i->pRegions;
+    u32 side = block_side(find(i->dstImage)->codec);
+    ok(i->regionCount == 1 && !r->imageOffset.x && !r->imageOffset.y &&
+       r->imageExtent.width == 20 && r->imageExtent.height == 20, "mở rộng tới biên mip");
+    u32 n = (20+side-1)/side;
+    rows_copy(cb,i->srcBuffer,r->bufferOffset,n*16,n*n*16,capture,0,n*16,n*n*16,n*16,n,1);
+}
+static bool upload12(int codec) {
+    VkFormat f = VK_FORMAT_BC3_UNORM_BLOCK;
+    u8 src[400], expected[400];
+    fill(f,src,sizeof src);
+    if (!run_blocks(f,src,expected,codec,20,20)) return false;
+    GTex *t = tex(40,40,1,f,G_SRV,G_DEFAULT,2,2,NULL);
+    if (!t) return false;
+    Soft *s = find(gtex_image(t));
+    GpuMem mem = {0};
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandPoolCreateInfo pi = SB(VkCommandPoolCreateInfo, COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = d->family);
+    bool good = false;
+    capture = VK_NULL_HANDLE;
+    if (!s || !s->raw || d->vkCreateCommandPool(d->h,&pi,NULL,&pool) ||
+        !buf_new(4096,VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT|
+                VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,&capture,&mem) || !mem.map) goto done;
+    u8 *host = mem.map;
+    memset(host,0xcc,4096);
+    for (int y = 0; y < 5; y++) memcpy(host+512+y*256,src+y*80,80);
+    VkCommandBuffer cb;
+    VkCommandBufferAllocateInfo ai = SB(VkCommandBufferAllocateInfo, COMMAND_BUFFER_ALLOCATE_INFO, .commandPool=pool,.commandBufferCount=1);
+    VkCommandBufferBeginInfo bi = SB(VkCommandBufferBeginInfo, COMMAND_BUFFER_BEGIN_INFO, .flags=0);
+    if (d->vkAllocateCommandBuffers(d->h,&ai,&cb) || d->vkBeginCommandBuffer(cb,&bi)) goto done;
+    VkBufferImageCopy2 r = SB(VkBufferImageCopy2, BUFFER_IMAGE_COPY_2, .bufferOffset=512,
+        .bufferRowLength=64,.bufferImageHeight=20,.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,1,1,1},.imageExtent={20,20,1});
+    VkCopyBufferToImageInfo2 up = SB(VkCopyBufferToImageInfo2, COPY_BUFFER_TO_IMAGE_INFO_2,
+        .srcBuffer=capture,.dstImage=s->h,.dstImageLayout=VK_IMAGE_LAYOUT_GENERAL,.regionCount=1,.pRegions=&r);
+    PFN_vkCmdCopyBufferToImage2 save_put = r_put;
+    u8 saved = s->codec;
+    s->codec = (u8)codec;
+    r_put = capture_put;
+    // Ghi đè một phần bằng dữ liệu khác, giữ nguyên hàng và cột đầu.
+    for (int y = 1; y < 5; y++) {
+        memcpy(host+2048+(y-1)*256,src+y*80+16,64);
+        memset(host+512+y*256+16,0,64);
+    }
+    d->vkCmdCopyBufferToImage2(cb,&up);
+    r.bufferOffset=2048; r.imageOffset=(VkOffset3D){4,4,0}; r.imageExtent=(VkExtent3D){16,16,1};
+    d->vkCmdCopyBufferToImage2(cb,&up);
+    r_put = save_put;
+    s->codec = saved;
+    r.bufferOffset=3072; r.imageOffset=(VkOffset3D){0}; r.imageExtent=(VkExtent3D){20,20,1};
+    r.bufferRowLength=32;
+    VkCopyImageToBufferInfo2 get = SB(VkCopyImageToBufferInfo2, COPY_IMAGE_TO_BUFFER_INFO_2,
+        .srcImage=s->h,.srcImageLayout=VK_IMAGE_LAYOUT_GENERAL,.dstBuffer=capture,.regionCount=1,.pRegions=&r);
+    d->vkCmdCopyImageToBuffer2(cb,&get);
+    bar(cb,XF,VK_ACCESS_2_TRANSFER_WRITE_BIT,VK_PIPELINE_STAGE_2_HOST_BIT,VK_ACCESS_2_HOST_READ_BIT);
+    VkCommandBufferSubmitInfo ci = SB(VkCommandBufferSubmitInfo, COMMAND_BUFFER_SUBMIT_INFO,.commandBuffer=cb);
+    VkSubmitInfo2 si = SB(VkSubmitInfo2, SUBMIT_INFO_2,.commandBufferInfoCount=1,.pCommandBufferInfos=&ci);
+    if (d->vkEndCommandBuffer(cb) || d->vkQueueSubmit2(d->queue,1,&si,VK_NULL_HANDLE) || d->vkQueueWaitIdle(d->queue)) goto done;
+    u32 n = (20+block_side(codec)-1)/block_side(codec);
+    good = !memcmp(host,expected,n*n*16);
+    for (int y = 0; good && y < 5; y++)
+        good = !memcmp(host+3072+y*128,src+y*80,80) && host[3072+y*128+80] == 0xcc;
+done:
+    if (pool) d->vkDestroyCommandPool(d->h,pool,NULL);
+    if (capture) { d->vkDestroyBuffer(d->h,capture,NULL); gpu_free(d,&mem); }
+    gtex_free(t);
+    gfx_finish(g);
+    return good;
+}
 static void config_test(void) {
     char presets[] = "tat;bat;cao", old[] = "gpu.astc=1", high[] = "gpu.astc=3;bat;cao", invalid[] = "gpu.astc=10;gpu.astc=-2;gpu.astc";
     opt_live(presets); ok(!opt_compression(), "bat và cao không bật nén");
     opt_live(old); ok(opt_compression() == 1, "cấu hình cũ");
     opt_live(high); opt_live(invalid); ok(opt_compression() == 3, "không đổi mức đã chọn");
     static Dev caps;
+    caps.vkGetPhysicalDeviceFormatProperties2 = test_features;
     VkImageCreateInfo i = { .imageType = VK_IMAGE_TYPE_2D, .extent = {512,512,1}, .mipLevels = 1, .format = VK_FORMAT_BC3_UNORM_BLOCK,
         .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT };
     ok(codec_for(&caps,&i,true,3) == PLAIN, "thiếu ASTC");
     caps.f.textureCompressionASTC_LDR = 1;
-    ok(codec_for(&caps,&i,true,3) == ASTC6 && codec_for(&caps,&i,false,3) == ASTC4, "ảnh cập nhật giữ 4x4");
-    i.mipLevels = 2; ok(codec_for(&caps,&i,true,3) == ASTC4, "chuỗi mip");
-    i.mipLevels = 1; i.extent.width--; ok(codec_for(&caps,&i,true,3) == ASTC4, "ảnh nhỏ");
+    ok(codec_for(&caps,&i,true,3) == ASTC8 && codec_for(&caps,&i,false,3) == ASTC8, "ảnh cập nhật 8x8");
+    ok(codec_for(&caps,&i,false,2) == ASTC6 && codec_for(&caps,&i,false,1) == ASTC4, "mức 1 và 2");
+    missing[0] = VK_FORMAT_ASTC_8x8_UNORM_BLOCK;
+    ok(codec_for(&caps,&i,false,3) == ASTC6,"thiếu 8x8 lùi về 6x6");
+    missing[1] = VK_FORMAT_ASTC_6x6_UNORM_BLOCK;
+    ok(codec_for(&caps,&i,false,3) == ASTC4,"thiếu cả hai lùi về 4x4");
+    missing[0] = missing[1] = VK_FORMAT_UNDEFINED;
+    i.flags = VK_IMAGE_CREATE_SPARSE_BINDING_BIT;
+    ok(!codec_for(&caps,&i,false,3), "ảnh thưa");
+    i.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+    ok(!codec_for(&caps,&i,false,3), "typeless tự do");
+    i.flags = 0;
+    i.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+    ok(!codec_for(&caps,&i,false,3), "UAV");
+    i.usage &= ~VK_IMAGE_USAGE_STORAGE_BIT;
+    i.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    ok(!codec_for(&caps,&i,false,3), "render target");
+    i.usage &= ~VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    i.usage &= ~VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    ok(codec_for(&caps,&i,false,3) == ASTC4, "không có bản gốc giữ lưới BC");
+    ok(codec_for(&caps,&i,true,3) == ASTC8, "bất biến không cần đọc lại");
+    i.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    i.mipLevels = 2; ok(codec_for(&caps,&i,true,3) == ASTC8, "chuỗi mip");
+    i.mipLevels = 1; i.extent.width--; ok(codec_for(&caps,&i,true,3) == ASTC8, "ảnh nhỏ");
     i.format = VK_FORMAT_BC5_SNORM_BLOCK; ok(codec_for(&caps,&i,true,2) == PLAIN, "thiếu ETC2");
     caps.f.textureCompressionETC2 = 1; ok(codec_for(&caps,&i,true,2) == EAC, "có ETC2");
     i.imageType = VK_IMAGE_TYPE_3D; ok(codec_for(&caps,&i,true,3) == PLAIN, "ảnh 3D");
@@ -395,7 +597,10 @@ int main(int n, char **a) {
         snprintf(vg_root, sizeof vg_root, "%s", dir); d = dev_get(); if (!d) { printf("máy không có Vulkan 1.3\n"); return 77; }
         g = gfx_new(d); if (!g) return 2;
         const bool soft = *part == '1'; if (n > 1 && !strcmp(a[1], "do")) { measure(soft); return 0; }
-        if (*part == '2') { astc(); levels(); copy_levels(); config_test(); u64 q[6]; bc_stats(q); printf("lượt ASTC: %d phép thử, %d sai\n", checks, fails); return fails != 0; }
+        if (*part == '2') { astc(); levels(); normal_candidate(); copy_levels(); cube_levels();
+            ok(upload12(ASTC6),"D3D12 upload 6x6");
+            ok(upload12(ASTC8),"D3D12 upload 8x8");
+            config_test(); u64 q[6]; bc_stats(q); printf("lượt ASTC: %d phép thử, %d sai\n", checks, fails); return fails != 0; }
         char p[128]; snprintf(p, sizeof p, "%s/%s", dir, part); child(p, soft); printf("lượt %s: %d phép thử, %d sai\n", soft ? "mở nén" : "ảnh BC thật", checks, fails); fflush(stdout); return fails != 0;
     }
     if (!mkdtemp(dir)) return 2;

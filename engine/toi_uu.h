@@ -56,7 +56,7 @@ bool image_set(const char *name, int level);
     X(CPU_X87,     "cpu.x87",      0, 0, "dịch thẳng phép tính x87 của EXE 32 bit thay vì gọi hàm") \
     X(CPU_SPLIT,   "cpu.tach",     0, 0, "xếp đường chính của các khối mã sát nhau, lối phụ và bảng tra để riêng, cho bộ nạp lệnh đỡ hụt") \
     X(CPU_MAP,     "cpu.anhxa",    0, 0, "chạy mã đã lưu ngay từ tệp ánh xạ: trang sạch, máy bỏ được mà không tốn swap") \
-    X(GPU_ASTC,    "gpu.astc",     0, 0, "Nén ảnh khi GPU không đọc được BC (0 tắt, 1 nhẹ, 2 vừa, 3 mạnh)") \
+    X(GPU_ASTC,    "gpu.astc",     0, 0, "Nén ảnh khi GPU không đọc được BC (0 tắt, 1 Quality 4x4, 2 Medium 6x6, 3 Performance 8x8)") \
     X(IO_DIR,      "io.thumuc",    1, 0, "nhớ danh sách thư mục, khỏi dò hoa thường mỗi lần mở tệp") \
     X(IO_AHEAD,    "io.doctruoc",  0, 1, "đọc trước tệp khi thấy đọc tuần tự") \
     X(GPU_MERGE,   "gpu.gop",      1, 1, "gộp các lượt vẽ cùng đích") \
