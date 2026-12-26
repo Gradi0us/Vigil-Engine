@@ -600,7 +600,7 @@ static u32 sig_ptr(C *c, int w, Sig *s, u32 row, u32 col, u32 vertex, u32 *type)
             if (s->stream) { loc += 8 * s->stream; spv_cap(M, SpvCapabilityGeometryStreams); SPV_DECO(M, *var, SpvDecorationStream, s->stream); }
             SPV_DECO(M, *var, SpvDecorationLocation, loc); if (comp) SPV_DECO(M, *var, SpvDecorationComponent, comp);
             if (raster_in && s->row >= 0 && s->row + row < 32 && c->o->spec[4] >> ((u32)s->row + row) & 1) { spv_cap(M, SpvCapabilityMeshShadingEXT); if (!c->prim_ext) { c->prim_ext = true; spv_ext(M, "SPV_EXT_mesh_shader"); } spv_op(M, SPV_DECOS, SpvOpDecorate, 2, (u32[]){ *var, SpvDecorationPerPrimitiveEXT }); if (elem != c->f32t) SPV_DECO(M, *var, SpvDecorationFlat); } // mesh shader đưa mỗi hình một giá trị
-            else if (raster_in) { u32 ip = s->interp; if (elem != c->f32t || ip == 1) SPV_DECO(M, *var, SpvDecorationFlat); else { if (ip == 4 || ip == 5 || ip == 7) SPV_DECO(M, *var, SpvDecorationNoPerspective); if (ip == 3 || ip == 5) SPV_DECO(M, *var, SpvDecorationCentroid); if (ip == 6 || ip == 7) { SPV_DECO(M, *var, SpvDecorationSample); spv_cap(M, SpvCapabilitySampleRateShading); c->out->sample_rate = true; } } }
+            else if (raster_in) spv_interpolation(M, c->out, *var, elem == c->f32t ? s->interp : 1);
         }
         if (w == S_OUT && c->stage != SH_PS && c->stage != SH_HS && !arr && s->kind != 4 && s->kind != 5) stream_out(c, s, row, comps_, *var);
         char nm[64]; snprintf(nm, sizeof nm, "%s%u", s->name, s->idx[row]); spv_name(M, *var, nm);

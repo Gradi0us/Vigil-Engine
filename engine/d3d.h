@@ -150,6 +150,9 @@ typedef struct {
     bool early_z, writes_depth, writes_coverage, sample_rate;
     char err[256];
 } Shader;
+// spec[6] của SM5 là mặt nạ thanh ghi nội suy tuyến tính được xử lý ở cả VS và PS.
+u32 dxbc_linear_mask(const void *blob, size_t size);
+bool dxbc_linear_pair(const void *vs, size_t nv, const void *ps, size_t np, u32 mask);
 bool shader_dxbc(const void *blob, size_t size, const ShOpts *o, Shader *out);  // d3d_sm5.c. Thấy đoạn DXIL thì tự gọi shader_dxil
 bool shader_dxil(const void *blob, size_t size, const ShOpts *o, Shader *out);  // d3d_dxil.c; blob là cả hộp DXBC
 bool shader_sm3(const u32 *tokens, size_t max, const ShOpts *o, Shader *out);   // d3d_sm3.c

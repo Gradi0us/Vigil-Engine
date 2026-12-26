@@ -1091,10 +1091,10 @@ static u64 mods_tidy(int level) {
     return sum;
 }
 extern u32 dxil_prim_mask(const void *ps, size_t n, const Shader *mesh) __attribute__((weak));
-static Mod *shader_make(Device *dev, const Code *code, const Root *root, const SoDesc *so, bool dual, int want, u32 samples, u32 prim, Key *mix) { // prim: hàng đầu vào của PS mà mesh shader phát theo từng hình // NULL: hỏng. GPU_DEDUP bật thì trả bản dùng chung, đừng hủy
-    VKD; Where w = { root, want }; ShOpts o = { .who = &w, .locate = locate, .push_size = root->push_size, .demote = v->f13.shaderDemoteToHelperInvocation, .point_size = true, .float_controls = v->props12.shaderSignedZeroInfNanPreserveFloat32, .spec = { dual, !v->f.shaderStorageImageReadWithoutFormat, (dev->lean > 1) | (dev->texel > 1) << 1, samples, prim } };
+static Mod *shader_make(Device *dev, const Code *code, const Root *root, const SoDesc *so, bool dual, int want, u32 samples, u32 prim, u32 linear, Key *mix) { // prim: hàng đầu vào của PS mà mesh shader phát theo từng hình // NULL: hỏng. GPU_DEDUP bật thì trả bản dùng chung, đừng hủy
+    VKD; Where w = { root, want }; ShOpts o = { .who = &w, .locate = locate, .push_size = root->push_size, .demote = v->f13.shaderDemoteToHelperInvocation, .point_size = true, .float_controls = v->props12.shaderSignedZeroInfNanPreserveFloat32, .spec = { dual, !v->f.shaderStorageImageReadWithoutFormat, (dev->lean > 1) | (dev->texel > 1) << 1, samples, prim, 0, linear } };
     if (so && so->n && so->decl && v->xfb) { o.xfb = true; o.so_decl = so->decl; o.so_count = MIN(so->n, 512u); for (u32 k = 0; k < 4 && k < so->ns && so->stride; k++) o.so_stride[k] = so->stride[k]; o.so_raster = (int)so->raster; }
-    u32 flags[8] = { dual | samples << 8, (u32)want, dev->mut | (u32)dev->nsets << 4 | dev->lean << 8, opt_on(OPT_GPU_SPV), o.demote, o.push_size, prim }; Key k = hash_of(flags, sizeof flags, hash_of(code->p, code->n, root->key));
+    u32 flags[8] = { dual | samples << 8, (u32)want, dev->mut | (u32)dev->nsets << 4 | dev->lean << 8, opt_on(OPT_GPU_SPV), o.demote, o.push_size, prim, linear }; Key k = hash_of(flags, sizeof flags, hash_of(code->p, code->n, root->key));
     if (o.xfb) { const struct { u32 stream; u32 pad; const char *name; u32 index; u8 b[4]; } *e = so->decl; for (u32 i = 0; i < o.so_count; i++) { if (e[i].name) k = hash_of(e[i].name, strlen(e[i].name), k); u32 x[2] = { e[i].stream, e[i].index }; k = hash_of(e[i].b, 3, hash_of(x, 8, k)); } k = hash_of(o.so_stride, 16, hash_of(&o.so_raster, 4, k)); }
     *mix = hash_of(&k, sizeof k, *mix); bool share = opt_on(OPT_GPU_DEDUP);
     LOCK(mods.mu); Mod *m = share ? mods.tab[k.a & 1023] : NULL; while (m && !key_eq(m->key, k)) m = m->next;
@@ -1187,7 +1187,10 @@ static u32 pso_build12(Device *dev, const PsoDesc *in, Pso **out) {
         if (!w) w = dxbc_chunk(g->ps.p, g->ps.n, "SHDR", &bytes);
         if (w && !((uintptr_t)w & 3)) p->local_reg = tile_shader((const u32 *)w, bytes / 4);
     }
-    int mesh_at = -1; for (int k = 0; k < 5 && good; k++) { if (!code[k]->p || !code[k]->n) continue; key.a += (u64)k + 1; mod[k] = shader_make(dev, code[k], p->root, k == last ? &g->so : NULL, k == 4 && dual, st[k], k == 4 && g->samples > 1 ? g->samples : 0, k == 4 && p->mesh && mesh_at >= 0 && dxil_prim_mask ? dxil_prim_mask(code[k]->p, code[k]->n, &mod[mesh_at]->s) : 0, &key); if (mod[k] && st[k] == SH_MS) mesh_at = k; if (!mod[k]) { good = false; break; } if (opt_on(OPT_GPU_VET) && (!p->vet_shader || k == 4)) p->vet_shader = mod[k]->key.a; B->mod[B->nmod++] = mod[k]; sh[k] = &mod[k]->s; p->uav |= mod[k]->uav; B->si[n++] = VKS(VkPipelineShaderStageCreateInfo, PIPELINE_SHADER_STAGE_CREATE_INFO), .stage = vs[k], .module = mod[k]->m, .pName = "main" }; }
+    u32 linear = !mesh && !last && !g->so.n && g->samples == 1
+        ? dxbc_linear_mask(g->ps.p,g->ps.n) : 0;
+    if (linear && !dxbc_linear_pair(g->vs.p,g->vs.n,g->ps.p,g->ps.n,linear)) linear = 0;
+    int mesh_at = -1; for (int k = 0; k < 5 && good; k++) { if (!code[k]->p || !code[k]->n) continue; key.a += (u64)k + 1; mod[k] = shader_make(dev, code[k], p->root, k == last ? &g->so : NULL, k == 4 && dual, st[k], k == 4 && g->samples > 1 ? g->samples : 0, k == 4 && p->mesh && mesh_at >= 0 && dxil_prim_mask ? dxil_prim_mask(code[k]->p, code[k]->n, &mod[mesh_at]->s) : 0, linear, &key); if (mod[k] && st[k] == SH_MS) mesh_at = k; if (!mod[k]) { good = false; break; } if (opt_on(OPT_GPU_VET) && (!p->vet_shader || k == 4)) p->vet_shader = mod[k]->key.a; B->mod[B->nmod++] = mod[k]; sh[k] = &mod[k]->s; p->uav |= mod[k]->uav; B->si[n++] = VKS(VkPipelineShaderStageCreateInfo, PIPELINE_SHADER_STAGE_CREATE_INFO), .stage = vs[k], .module = mod[k]->m, .pName = "main" }; }
 
     // Đầu vào đỉnh: khớp tên và số ngữ nghĩa với chữ ký của VS
     VkVertexInputAttributeDescription *at = B->at; VkVertexInputBindingDescription *bd = B->bd; VkVertexInputBindingDivisorDescriptionEXT *dv = B->dv; u32 na = 0, nb = 0, ndv = 0, next[32] = { 0 };
@@ -1264,7 +1267,7 @@ static u32 pso_compute(Device *dev, void *root, const Code *cs, Pso **out) {
     if (!cs->p || !cs->n) return E_INVALIDARG;
     Pso *p = com_new(sizeof *p, K_PSO, dev); if (!p) return E_OUTOFMEMORY;
     p->compute = true; p->root = root_for(dev, root, cs); if (!p->root) { com_put(p); return E_INVALIDARG; }
-    Build *b = calloc(1, sizeof *b); if (!b) { com_put(p); return E_OUTOFMEMORY; } b->dev = dev; b->pso = p; b->own = !opt_on(OPT_GPU_DEDUP); Key key = p->root->key; key.b ^= 0xC5; Mod *m = shader_make(dev, cs, p->root, NULL, false, SH_CS, 0, 0, &key); if (!m) { free(b); com_put(p); return E_INVALIDARG; }
+    Build *b = calloc(1, sizeof *b); if (!b) { com_put(p); return E_OUTOFMEMORY; } b->dev = dev; b->pso = p; b->own = !opt_on(OPT_GPU_DEDUP); Key key = p->root->key; key.b ^= 0xC5; Mod *m = shader_make(dev, cs, p->root, NULL, false, SH_CS, 0, 0, 0, &key); if (!m) { free(b); com_put(p); return E_INVALIDARG; }
     if (scene_enabled()) {
         u32 bytes = 0;
         const u8 *chunk = dxbc_chunk(cs->p,cs->n,"SHEX",&bytes);

@@ -72,6 +72,17 @@ static inline void spv_cap(Spv *m, int cap) { SpvBuf *b = &m->s[SPV_CAPS]; for (
 static inline void spv_ext(Spv *m, const char *name) { spv_text(m, SPV_EXTS, SpvOpExtension, 0, NULL, name); }
 static inline void spv_name(Spv *m, u32 id, const char *s) { spv_text(m, SPV_NAMES, SpvOpName, 1, &id, s); }
 #define SPV_DECO(m, id, ...) SPV_OP(m, SPV_DECOS, SpvOpDecorate, id, __VA_ARGS__)
+// Chỉ áp dụng cho biến Input của fragment shader.
+static inline void spv_interpolation(Spv *m, Shader *s, u32 id, u32 mode) {
+    if (mode == 1) SPV_DECO(m, id, SpvDecorationFlat);
+    if (mode == 4 || mode == 5 || mode == 7) SPV_DECO(m, id, SpvDecorationNoPerspective);
+    if (mode == 3 || mode == 5) SPV_DECO(m, id, SpvDecorationCentroid);
+    if (mode == 6 || mode == 7) {
+        spv_cap(m, SpvCapabilitySampleRateShading);
+        SPV_DECO(m, id, SpvDecorationSample);
+        s->sample_rate = true;
+    }
+}
 #define SPV_DECO_M(m, id, member, ...) SPV_OP(m, SPV_DECOS, SpvOpMemberDecorate, id, member, __VA_ARGS__)
 
 static inline void spv_begin(Spv *m) { memset(m, 0, sizeof *m); m->next = 1; m->glsl = spv_id(m); spv_cap(m, SpvCapabilityShader); spv_text(m, SPV_IMPORTS, SpvOpExtInstImport, 1, &m->glsl, "GLSL.std.450"); }
