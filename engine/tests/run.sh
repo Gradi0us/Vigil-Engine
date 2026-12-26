@@ -234,6 +234,12 @@ for unlock in 0 1; do
         done
     done
 done
+for part in cs_heavy locks pool2 kill; do # bỏ lượt gọi dậy thừa: không được bỏ nhầm lượt nào có người chờ
+    for light in 0 1; do
+        VIGIL_OPT="nhip.botgoi=1;cpu.nhakhoa=$light;cpu.khoathang=$light" timeout 100 $A "$G/threads.exe" "$part" > "$T/botgoi.$light.$part.out" 2> "$T/botgoi.$light.$part.err" &&
+            ok "bỏ gọi thừa $part nhakhoa=$light" || no "bỏ gọi thừa $part nhakhoa=$light"
+    done
+done
 for part in cs_heavy cs_order; do
     VIGIL_OPT="cpu.nhakhoa=1;cpu.khoathang=0" timeout 59 $X --interp "$G/threads.exe" "$part" > "$T/c-lock.$part.out" 2> "$T/c-lock.$part.err" &&
         ok "khóa C $part" || no "khóa C $part"
