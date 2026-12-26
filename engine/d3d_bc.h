@@ -14,4 +14,4 @@ void bc_lane(int lane);                            // luồng này sắp ghi l�
 typedef struct { VkImageFormatListCreateInfo l; VkFormat f[16]; } BcList;
 bool bc_image_info(const Dev *d, VkImageCreateInfo *i, BcList *keep); // đổi mô tả ảnh BC sang dạng sẽ tạo thật. false: không phải ảnh BC, hoặc GPU đọc được
 void bc_stats(u64 out[6]);                         // ảnh, byte ảnh thật, byte bản gốc giữ kèm, lượt mở, khối đã mở, lần đọc ngược hụt
-VkResult bc_immutable(Dev *d, const VkImageCreateInfo *i, VkImage *out); // chỉ nạp nguyên ảnh khi tạo
+VkResult bc_initial(Dev *d, const VkImageCreateInfo *i, VkImage *out, bool fixed, const GInit *init);

@@ -1294,14 +1294,14 @@ static const u32 bc_code[] = {
 enum { PLAIN, ASTC4, EAC, ASTC6, ASTC_OLD, ASTC5, ASTC8, CODECS };
 static u32 block_side(int codec) { return codec == ASTC8 ? 8 : codec == ASTC6 ? 6 : codec == ASTC5 ? 5 : 4; }
 enum { NKIND = 10, LANES = 4, PLAIN_N = 16 << 20, RAW_N = 4 << 20 }; // vùng tạm: phần đã mở, rồi phần khối gốc (cho UINT -> BC)
-typedef struct Soft { struct Soft *next; VkImage h; VkFormat bc, vk; u32 w, he, de, mips, layers, bb, tb; bool d3; u8 codec; _Atomic bool used, raw_ok; VkBuffer raw; GpuMem rm; u64 at[16], one; i64 held; u8 kind; } Soft;
+typedef struct Soft { struct Soft *next; VkImage h; VkFormat bc, vk; u32 w, he, de, mips, layers, bb, tb; bool d3; u8 codec; _Atomic bool used, raw_ok; VkBuffer raw; GpuMem rm; u8 *cold; u64 at[16], one; i64 held; u8 kind; } Soft;
 static Soft *soft[1024]; static pthread_rwlock_t soft_mu = PTHREAD_RWLOCK_INITIALIZER;
 static struct { VkBuffer h; GpuMem m; u64 va; } scr[LANES]; static __thread int lane_now;
 static pthread_mutex_t make_mu = PTHREAD_MUTEX_INITIALIZER; static VkPipelineLayout lay; static VkPipeline pipe_of[NKIND * CODECS]; static VkShaderModule mod;
 static PFN_vkCreateImage r_image; static PFN_vkDestroyImage r_unimage; static PFN_vkCreateImageView r_view; static PFN_vkCmdCopyBufferToImage2 r_put; static PFN_vkCmdCopyImageToBuffer2 r_get; static PFN_vkCmdCopyImage2 r_copy;
 static PFN_vkGetPhysicalDeviceFormatProperties2 r_fmt; static PFN_vkGetPhysicalDeviceImageFormatProperties2 r_imgfmt; static PFN_vkDestroyDevice r_undev; static Dev *dv;
 static _Atomic i64 st_kind[10][3]; // theo loại: số ảnh, byte đang giữ, byte của bản nén gốc
-static _Atomic u64 st_img, st_bytes, st_raw, st_ops, st_blocks, st_miss; static _Atomic bool warned_miss;
+static _Atomic u64 st_cold, st_img, st_bytes, st_raw, st_ops, st_blocks, st_miss; static _Atomic bool warned_miss;
 static u32 slot(VkImage h) { u64 v = (u64)h; return (u32)((v ^ v >> 13 ^ v >> 27) >> 4) & 1023; }
 static Soft *find(VkImage h) { pthread_rwlock_rdlock(&soft_mu); Soft *s = soft[slot(h)]; while (s && s->h != h) s = s->next; pthread_rwlock_unlock(&soft_mu); return s; }
 static u32 mipn(u32 v, u32 m) { v >>= m; return v ? v : 1; }
@@ -1311,16 +1311,20 @@ void bc_ram_report(FILE *f); void bc_ram_report(FILE *f) {
     static const char *const name[10] = { "BC1", "BC2", "BC3", "BC4", "BC4 có dấu", "BC5", "BC5 có dấu", "BC6H", "BC6H có dấu", "BC7" };
     if (!st_img) return;
     fprintf(f, "  ảnh BC:"); for (int k = 0; k < 10; k++) if (st_kind[k][0]) fprintf(f, " %s %lld ảnh %.0f MB (gốc %.0f);", name[k], (long long)st_kind[k][0], (double)st_kind[k][1] / 1048576.0, (double)st_kind[k][2] / 1048576.0);
+    if (st_cold) fprintf(f, " trong đó BC ở RAM thường %.2f MB", (double)st_cold / 1048576.);
     fputc('\n', f);
 }
-static void kind_note(const Soft *s, i64 sign) { const int k = s->kind; atomic_fetch_add(&st_kind[k][0], sign); atomic_fetch_add(&st_kind[k][1], sign * s->held); atomic_fetch_add(&st_kind[k][2], sign * (i64)(s->raw ? s->one * s->layers : 0)); }
+static void kind_note(const Soft *s, i64 sign) { const int k = s->kind; atomic_fetch_add(&st_kind[k][0], sign); atomic_fetch_add(&st_kind[k][1], sign * s->held); atomic_fetch_add(&st_kind[k][2], sign * (i64)(s->raw || s->cold ? s->one * s->layers : 0)); }
 void bc_stats(u64 o[6]) { o[0] = st_img; o[1] = st_bytes; o[2] = st_raw; o[3] = st_ops; o[4] = st_blocks; o[5] = st_miss; }
 
-static bool buf_new(u64 n, VkBufferUsageFlags use, VkBuffer *h, GpuMem *m) {
+static bool buf_alloc(int kind, u64 n, VkBufferUsageFlags use, VkBuffer *h, GpuMem *m) {
     Dev *d = dv; VkBufferCreateInfo i = SB(VkBufferCreateInfo, BUFFER_CREATE_INFO, .size = n, .usage = use); *h = VK_NULL_HANDLE; if (d->vkCreateBuffer(d->h, &i, NULL, h)) return false;
     VkBufferMemoryRequirementsInfo2 q = SB(VkBufferMemoryRequirementsInfo2, BUFFER_MEMORY_REQUIREMENTS_INFO_2, .buffer = *h); VkMemoryRequirements2 r = SB(VkMemoryRequirements2, MEMORY_REQUIREMENTS_2); d->vkGetBufferMemoryRequirements2(d->h, &q, &r);
-    if (gpu_alloc(d, &r.memoryRequirements, MEM_GPU, true, false, VK_NULL_HANDLE, *h, m)) { VkBindBufferMemoryInfo b = SB(VkBindBufferMemoryInfo, BIND_BUFFER_MEMORY_INFO, .buffer = *h, .memory = m->mem, .memoryOffset = m->off); if (!d->vkBindBufferMemory2(d->h, 1, &b)) return true; gpu_free(d, m); }
+    if (gpu_alloc(d, &r.memoryRequirements, kind, true, false, VK_NULL_HANDLE, *h, m)) { VkBindBufferMemoryInfo b = SB(VkBindBufferMemoryInfo, BIND_BUFFER_MEMORY_INFO, .buffer = *h, .memory = m->mem, .memoryOffset = m->off); if (!d->vkBindBufferMemory2(d->h, 1, &b)) return true; gpu_free(d, m); }
     d->vkDestroyBuffer(d->h, *h, NULL); *h = VK_NULL_HANDLE; return false;
+}
+static bool buf_new(u64 n, VkBufferUsageFlags use, VkBuffer *h, GpuMem *m) {
+    return buf_alloc(MEM_GPU, n, use, h, m);
 }
 static u64 addr(VkBuffer h) { VkBufferDeviceAddressInfo a = SB(VkBufferDeviceAddressInfo, BUFFER_DEVICE_ADDRESS_INFO, .buffer = h); return dv->vkGetBufferDeviceAddress(dv->h, &a); }
 static bool scratch(int l) {
@@ -1378,30 +1382,91 @@ static void rows_copy(VkCommandBuffer cb, VkBuffer s, u64 so, u32 srow, u32 ssli
 static bool raw_miss(Soft *s) { // bản gốc không còn
     atomic_fetch_add(&st_miss, 1); s->raw_ok = false; if (!atomic_exchange(&warned_miss, true)) fprintf(stderr, "[vigil] chương trình đọc ngược ảnh BC mà bản gốc không giữ: lần chép này bỏ qua\n"); return false;
 }
-// Ghép byte BC trước rồi đọc lại trên GPU. Đầu vùng phải trùng cả hai lưới.
-static void patch_large(Put *q, VkBuffer src, u64 off, u32 row, u32 slice,
-                        VkImageSubresourceLayers sub, VkOffset3D o, VkExtent3D e) {
+// Đọc lại sau khi ghép byte BC. Đầu vùng phải trùng cả hai lưới.
+static void encode_raw(Put *q, VkImageSubresourceLayers sub, VkOffset3D o, VkExtent3D e) {
     Soft *d = q->s;
     u32 rr, rs, m = sub.mipLevel, l = sub.baseArrayLayer;
-    u64 at = raw_at(d, m, l, o, &rr, &rs);
-    put_flush(q);
-    bar_in(q->cb);
-    rows_copy(q->cb, src, off, row, slice, d->raw, at, rr, rs,
-              blk(e.width) * d->bb, blk(e.height), 1);
-    u32 grid = d->codec == ASTC6 ? 12 : 8;
+    u32 grid = d->codec == ASTC6 ? 12 : block_side(d->codec);
     u32 right = ((u32)o.x + e.width + grid - 1) / grid * grid;
     u32 bottom = ((u32)o.y + e.height + grid - 1) / grid * grid;
     o.x -= o.x % (i32)grid;
     o.y -= o.y % (i32)grid;
     e.width = MIN(right, mipn(d->w, m)) - (u32)o.x;
     e.height = MIN(bottom, mipn(d->he, m)) - (u32)o.y;
-    at = raw_at(d, m, l, o, &rr, &rs);
+    u64 at = raw_at(d, m, l, o, &rr, &rs);
     // put_blocks đặt rào transfer -> compute khi hàng đợi trống.
     put_blocks(q, addr(d->raw) + at, rr, rs, sub, o, e);
 }
+static void patch_large(Put *q, VkBuffer src, u64 off, u32 row, u32 slice,
+                        VkImageSubresourceLayers sub, VkOffset3D o, VkExtent3D e) {
+    Soft *d = q->s;
+    u32 rr, rs;
+    u64 at = raw_at(d, sub.mipLevel, sub.baseArrayLayer, o, &rr, &rs);
+    put_flush(q);
+    bar_in(q->cb);
+    rows_copy(q->cb, src, off, row, slice, d->raw, at, rr, rs,
+              blk(e.width) * d->bb, blk(e.height), 1);
+    encode_raw(q, sub, o, e);
+}
+static const VkBufferUsageFlags raw_use = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+
+// Chỉ nhận ảnh 2D có dữ liệu CPU đủ mọi lớp và mip. copy_init nạp cả ảnh một lần.
+static bool cold_save(Soft *s, const GInit *init) {
+    u64 n = s->one * s->layers;
+    if (!init || !n || s->d3) return false;
+    u8 *p = malloc(n);
+    if (!p) return false;
+    for (u32 l = 0; l < s->layers; l++) for (u32 m = 0; m < s->mips; m++) {
+        const GInit *in = &init[l*s->mips + m];
+        u32 row = blk(mipn(s->w,m))*s->bb, rows = blk(mipn(s->he,m));
+        if (!in->p || (rows > 1 && in->row < row)) { free(p); return false; }
+        u8 *dst = p + l*s->one + s->at[m];
+        for (u32 y = 0; y < rows; y++)
+            memcpy(dst + (u64)y*row, (const u8 *)in->p + (u64)y*in->row, row);
+    }
+    s->cold = p;
+    ram_add(RAM_BUFFER, (i64)n);
+    ram_cool((u64)p, n);
+    atomic_fetch_add(&st_cold, n);
+    opt_count(OPT_GPU_BC_COLD, n);
+    return true;
+}
+static void cold_drop(Soft *s) {
+    u64 n = s->one * s->layers;
+    free(s->cold);
+    s->cold = NULL;
+    ram_add(RAM_BUFFER, -(i64)n);
+    atomic_fetch_sub(&st_cold, n);
+}
+// Luồng ghi lệnh D3D11 sở hữu ảnh. Từ lần sửa/chép đầu tiên, GPU giữ bản duy nhất.
+static bool raw_prepare(Soft *s) {
+    if (!s || !s->cold) return true;
+    u64 n = s->one * s->layers;
+    GpuMem mem;
+    VkBuffer h;
+    if (!buf_alloc(MEM_UPLOAD, n, raw_use, &h, &mem)) return false;
+    if (!mem.map) goto fail;
+    memcpy(mem.map, s->cold, n);
+    if (!mem.coherent) {
+        VkMappedMemoryRange r = SB(VkMappedMemoryRange, MAPPED_MEMORY_RANGE,
+            .memory = mem.mem, .offset = mem.off, .size = mem.size);
+        if (dv->vkFlushMappedMemoryRanges(dv->h, 1, &r)) goto fail;
+    }
+    s->rm = mem;
+    s->raw = h;
+    cold_drop(s);
+    return true;
+fail:
+    dv->vkDestroyBuffer(dv->h, h, NULL);
+    gpu_free(dv, &mem);
+    return false;
+}
 // ---- hàm thay thế ----
 static VKAPI_ATTR void VKAPI_CALL w_put(VkCommandBuffer cb, const VkCopyBufferToImageInfo2 *i) {
-    Soft *s = find(i->dstImage); if (!s) { r_put(cb, i); return; } Put q; if (!put_open(&q, cb, s, i->dstImageLayout)) return; u64 va = addr(i->srcBuffer);
+    Soft *s = find(i->dstImage); if (!s) { r_put(cb, i); return; }
+    if (s->cold && s->used && !raw_prepare(s)) { raw_miss(s); return; }
+    Put q; if (!put_open(&q, cb, s, i->dstImageLayout)) return; u64 va = addr(i->srcBuffer);
     for (u32 k = 0; k < i->regionCount; k++) {
         const VkBufferImageCopy2 *r = &i->pRegions[k]; u32 row = blk(r->bufferRowLength ? r->bufferRowLength : r->imageExtent.width) * s->bb, slice = row * blk(r->bufferImageHeight ? r->bufferImageHeight : r->imageExtent.height); u32 nl = s->d3 ? 1 : r->imageSubresource.layerCount; if (nl == VK_REMAINING_ARRAY_LAYERS) nl = s->layers - r->imageSubresource.baseArrayLayer;
         for (u32 l = 0; l < nl; l++) {
@@ -1416,17 +1481,38 @@ static VKAPI_ATTR void VKAPI_CALL w_put(VkCommandBuffer cb, const VkCopyBufferTo
     }
     put_flush(&q);
 }
+// Map qua staging chỉ cần vùng đọc. Vulkan chép dữ liệu vào lệnh ngay khi ghi.
+static void cold_read(VkCommandBuffer cb, const u8 *p, u32 pitch, VkBuffer dst,
+                      u64 off, u32 row, u32 bytes, u32 rows) {
+    u64 span = bytes;
+    if (pitch == bytes && row == bytes) { span *= rows; rows = 1; }
+    for (u32 y = 0; y < rows; y++) {
+        for (u64 x = 0; x < span; x += 65536)
+            dv->vkCmdUpdateBuffer(cb, dst, off + (u64)y*row + x, MIN(65536u,span-x),
+                                  p + (u64)y*pitch + x);
+    }
+}
 static VKAPI_ATTR void VKAPI_CALL w_get(VkCommandBuffer cb, const VkCopyImageToBufferInfo2 *i) {
-    Soft *s = find(i->srcImage); if (!s) { r_get(cb, i); return; } if (!s->raw || !s->raw_ok) { raw_miss(s); return; } bar_in(cb);
+    Soft *s = find(i->srcImage); if (!s) { r_get(cb, i); return; } if ((!s->cold && !s->raw) || !s->raw_ok) { raw_miss(s); return; } bar_in(cb);
     for (u32 k = 0; k < i->regionCount; k++) {
         const VkBufferImageCopy2 *r = &i->pRegions[k]; u32 row = blk(r->bufferRowLength ? r->bufferRowLength : r->imageExtent.width) * s->bb, slice = row * blk(r->bufferImageHeight ? r->bufferImageHeight : r->imageExtent.height), rr, rs;
         u32 nl = s->d3 ? 1 : r->imageSubresource.layerCount;
         if (nl == VK_REMAINING_ARRAY_LAYERS) nl = s->layers - r->imageSubresource.baseArrayLayer;
-        for (u32 l = 0; l < nl; l++) { u64 at = raw_at(s, r->imageSubresource.mipLevel, r->imageSubresource.baseArrayLayer + l, r->imageOffset, &rr, &rs); rows_copy(cb, s->raw, at, rr, rs, i->dstBuffer, r->bufferOffset + (u64)l * slice, row, slice, blk(r->imageExtent.width) * s->bb, blk(r->imageExtent.height), r->imageExtent.depth); }
+        for (u32 l = 0; l < nl; l++) {
+            u64 at = raw_at(s, r->imageSubresource.mipLevel, r->imageSubresource.baseArrayLayer + l, r->imageOffset, &rr, &rs);
+            u64 off = r->bufferOffset + (u64)l * slice;
+            u32 bytes = blk(r->imageExtent.width)*s->bb, rows = blk(r->imageExtent.height);
+            if (s->cold) cold_read(cb, s->cold + at, rr, i->dstBuffer, off, row, bytes, rows);
+            else rows_copy(cb, s->raw, at, rr, rs, i->dstBuffer, off, row, slice, bytes, rows, r->imageExtent.depth);
+        }
     }
 }
 static VKAPI_ATTR void VKAPI_CALL w_copy(VkCommandBuffer cb, const VkCopyImageInfo2 *i) {
     Soft *s = find(i->srcImage), *d = find(i->dstImage); if (!s && !d) { r_copy(cb, i); return; }
+    if (!raw_prepare(d)) { raw_miss(d); return; }
+    // Đích đã có buffer BC thì chỉ gửi vùng cần chép, giữ nguồn ở RAM thường.
+    bool from_cpu = s && s->cold && d && d->raw && s->bb == d->bb;
+    if (!from_cpu && !raw_prepare(s)) { raw_miss(s); return; }
     for (u32 k = 0; k < i->regionCount; k++) {
         VkImageCopy2 r = i->pRegions[k]; VkOffset3D so = r.srcOffset, dof = r.dstOffset; VkExtent3D e = r.extent;
         const u32 L = s && s->d3 ? 1 : d && d->d3 ? 1 : r.srcSubresource.layerCount == VK_REMAINING_ARRAY_LAYERS ?
@@ -1440,7 +1526,7 @@ static VKAPI_ATTR void VKAPI_CALL w_copy(VkCommandBuffer cb, const VkCopyImageIn
             if (direct) {
                 VkCopyImageInfo2 c = *i; c.regionCount = 1; c.pRegions = &r; r_copy(cb, &c); d->used = true;
             } else if (!put_open(&q, cb, d, i->dstImageLayout)) return;
-            if (!s->raw || !s->raw_ok) { d->raw_ok = false; raw_miss(s); continue; }
+            if ((!from_cpu && !s->raw) || !s->raw_ok) { d->raw_ok = false; raw_miss(s); continue; }
             bar_in(cb);
             // Khi chép giữa mảng 2D và volume, mỗi lớp ứng với một lát.
             bool slices = s->d3 != d->d3;
@@ -1455,6 +1541,13 @@ static VKAPI_ATTR void VKAPI_CALL w_copy(VkCommandBuffer cb, const VkCopyImageIn
                 u32 a, b, x, y;
                 u64 f = raw_at(s, r.srcSubresource.mipLevel, r.srcSubresource.baseArrayLayer + (s->d3 ? 0 : l), from, &a, &b);
                 VkImageSubresourceLayers ds = r.dstSubresource; if (!d->d3) ds.baseArrayLayer += l; ds.layerCount = 1;
+                if (from_cpu) {
+                    u64 t = raw_at(d, ds.mipLevel, ds.baseArrayLayer, to, &x, &y);
+                    if (!direct) { put_flush(&q); bar_in(cb); }
+                    cold_read(cb, s->cold + f, a, d->raw, t, x, blk(size.width)*s->bb, blk(size.height));
+                    if (!direct) encode_raw(&q, ds, to, size);
+                    continue;
+                }
                 if (d->raw && block_side(d->codec) > 4) {
                     patch_large(&q, s->raw, f, a, b, ds, to, size);
                     continue;
@@ -1549,7 +1642,7 @@ bool bc_image_info(const Dev *d, VkImageCreateInfo *i, BcList *b) {
     translate_info(i, b, codec_for(d, i, false, opt_compression()));
     return true;
 }
-static VkResult create_bc(VkDevice h, const VkImageCreateInfo *in, const VkAllocationCallbacks *a, VkImage *out, bool fixed) {
+static VkResult create_bc(VkDevice h, const VkImageCreateInfo *in, const VkAllocationCallbacks *a, VkImage *out, bool fixed, const GInit *init) {
     if (!bc_is(in->format)) return r_image(h, in, a, out);
     VkImageCreateInfo i = *in; BcList b;
     u8 codec = codec_for(dv, in, fixed, opt_compression());
@@ -1567,11 +1660,13 @@ static VkResult create_bc(VkDevice h, const VkImageCreateInfo *in, const VkAlloc
     }
     // Chỉ nguồn chép mới cần giữ byte BC để đọc lại hoặc đổi định dạng.
     bool required = (in->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;
-    if (required && buf_new(n, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, &s->raw, &s->rm)) {
-        s->raw_ok = true; atomic_fetch_add(&st_raw, n);
-    } else if (required) {
-        free(s); r_unimage(h, *out, a); *out = VK_NULL_HANDLE; return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    if (required) {
+        bool cold = codec && opt_on(OPT_GPU_BC_COLD) && cold_save(s, init);
+        if (!cold && !buf_new(n, raw_use, &s->raw, &s->rm)) {
+            free(s); r_unimage(h, *out, a); *out = VK_NULL_HANDLE; return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
+        s->raw_ok = true;
+        atomic_fetch_add(&st_raw, n);
     }
     s->held = (i64)held;
     if (codec) opt_count(OPT_GPU_ASTC, plain > held ? plain - held : 0);
@@ -1579,15 +1674,23 @@ static VkResult create_bc(VkDevice h, const VkImageCreateInfo *in, const VkAlloc
     pthread_rwlock_wrlock(&soft_mu); Soft **p = &soft[slot(s->h)]; s->next = *p; *p = s; pthread_rwlock_unlock(&soft_mu); return VK_SUCCESS;
 }
 static VKAPI_ATTR VkResult VKAPI_CALL w_image(VkDevice h, const VkImageCreateInfo *in, const VkAllocationCallbacks *a, VkImage *out) {
-    return create_bc(h, in, a, out, false);
+    return create_bc(h, in, a, out, false, NULL);
 }
-VkResult bc_immutable(Dev *d, const VkImageCreateInfo *i, VkImage *out) {
+VkResult bc_initial(Dev *d, const VkImageCreateInfo *i, VkImage *out, bool fixed, const GInit *init) {
     if (d->vkCreateImage != w_image) return d->vkCreateImage(d->h, i, NULL, out);
-    return create_bc(d->h, i, NULL, out, true);
+    return create_bc(d->h, i, NULL, out, fixed, init);
 }
 static VKAPI_ATTR void VKAPI_CALL w_unimage(VkDevice h, VkImage img, const VkAllocationCallbacks *a) {
     Soft *s = NULL; pthread_rwlock_wrlock(&soft_mu); for (Soft **p = &soft[slot(img)]; *p; p = &(*p)->next) if ((*p)->h == img) { s = *p; *p = s->next; break; } pthread_rwlock_unlock(&soft_mu);
-    if (s) { atomic_fetch_sub(&st_bytes, (u64)s->held); kind_note(s, -1); if (s->raw) { dv->vkDestroyBuffer(h, s->raw, NULL); gpu_free(dv, &s->rm); atomic_fetch_sub(&st_raw, s->one * s->layers); } free(s); } r_unimage(h, img, a);
+    if (s) {
+        atomic_fetch_sub(&st_bytes, (u64)s->held);
+        kind_note(s, -1);
+        if (s->raw || s->cold) atomic_fetch_sub(&st_raw, s->one * s->layers);
+        if (s->cold) cold_drop(s);
+        if (s->raw) { dv->vkDestroyBuffer(h, s->raw, NULL); gpu_free(dv, &s->rm); }
+        free(s);
+    }
+    r_unimage(h, img, a);
 }
 static VKAPI_ATTR VkResult VKAPI_CALL w_view(VkDevice h, const VkImageViewCreateInfo *in, const VkAllocationCallbacks *a, VkImageView *out) {
     Soft *s = find(in->image); if (!s) return r_view(h, in, a, out); VkImageViewCreateInfo i = *in; i.format = bc_is(in->format) ? real_of(in->format, s->codec) : s->vk;
@@ -1616,6 +1719,6 @@ static VKAPI_ATTR void VKAPI_CALL w_undev(VkDevice h, const VkAllocationCallback
 void bc_install(Dev *d) {
     if (d->bc || d->vkCreateImage == w_image) return;
     if (!d->f12.bufferDeviceAddress) { fprintf(stderr, "[vigil] GPU không có địa chỉ buffer: không mở được ảnh BC\n"); return; }
-    opt_unit(OPT_GPU_ASTC, "byte"); dv = d; r_image = d->vkCreateImage; r_unimage = d->vkDestroyImage; r_view = d->vkCreateImageView; r_put = d->vkCmdCopyBufferToImage2; r_get = d->vkCmdCopyImageToBuffer2; r_copy = d->vkCmdCopyImage2; r_fmt = d->vkGetPhysicalDeviceFormatProperties2; r_imgfmt = d->vkGetPhysicalDeviceImageFormatProperties2; r_undev = d->vkDestroyDevice;
+    opt_unit(OPT_GPU_BC_COLD, "byte"); opt_unit(OPT_GPU_ASTC, "byte"); dv = d; r_image = d->vkCreateImage; r_unimage = d->vkDestroyImage; r_view = d->vkCreateImageView; r_put = d->vkCmdCopyBufferToImage2; r_get = d->vkCmdCopyImageToBuffer2; r_copy = d->vkCmdCopyImage2; r_fmt = d->vkGetPhysicalDeviceFormatProperties2; r_imgfmt = d->vkGetPhysicalDeviceImageFormatProperties2; r_undev = d->vkDestroyDevice;
     d->vkCreateImage = w_image; d->vkDestroyImage = w_unimage; d->vkCreateImageView = w_view; d->vkCmdCopyBufferToImage2 = w_put; d->vkCmdCopyImageToBuffer2 = w_get; d->vkCmdCopyImage2 = w_copy; d->vkGetPhysicalDeviceFormatProperties2 = w_fmt; d->vkGetPhysicalDeviceImageFormatProperties2 = w_imgfmt; d->vkDestroyDevice = w_undev;
 }

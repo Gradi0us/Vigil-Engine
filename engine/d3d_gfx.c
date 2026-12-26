@@ -254,7 +254,7 @@ static u64 host_layout(GTex *t, u64 *at) { // vị trí từng mức trong buffe
     return n;
 }
 static _Atomic i64 up_bytes; static void load_now(GTex *t);
-static bool image_make(GTex *t, bool full, VkImage *h, GpuMem *mem) { // full: đủ mọi quyền chương trình xin
+static bool image_make(GTex *t, bool full, VkImage *h, GpuMem *mem, const GInit *init) { // full: đủ mọi quyền chương trình xin
     Dev *d = t->d; const GTexDesc *e = &t->t; VkFormat list[2] = { e->fmt, t->twin }; const u32 use = full ? e->use : e->use & ~(u32)(G_UAV | G_MUTABLE);
     VkImageFormatListCreateInfo fl = { VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, NULL, 2, list }; *h = VK_NULL_HANDLE;
     VkImageCreateInfo i = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = e->type == 1 ? VK_IMAGE_TYPE_1D : e->type == 3 ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D, .format = e->fmt, .extent = { e->w, e->h, e->depth },
@@ -270,8 +270,10 @@ static bool image_make(GTex *t, bool full, VkImage *h, GpuMem *mem) { // full: �
         i.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | (use & (G_MUTABLE | G_UAV) ? VK_IMAGE_CREATE_EXTENDED_USAGE_BIT : 0); t->mutable_fmt = true;
         if (!(use & G_MUTABLE)) i.pNext = &fl; // chỉ thêm dạng sRGB: nói rõ để driver còn giữ được nén khung
     }
-    const bool fixed_bc = !d->bc && e->usage == G_IMMUTABLE && e->use == G_SRV && bc_is(e->fmt);
-    if ((fixed_bc ? bc_immutable(d, &i, h) : d->vkCreateImage(d->h, &i, NULL, h)) != VK_SUCCESS) return false;
+    const bool initial_bc = !d->bc && bc_is(e->fmt) && (e->use & ~(u32)G_CUBE) == G_SRV &&
+                            (e->usage == G_IMMUTABLE || e->usage == G_DEFAULT);
+    if ((initial_bc ? bc_initial(d, &i, h, e->usage == G_IMMUTABLE, init) :
+         d->vkCreateImage(d->h, &i, NULL, h)) != VK_SUCCESS) return false;
     VkMemoryDedicatedRequirements ded = { .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS }; VkMemoryRequirements2 r = { VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, &ded, { 0, 0, 0 } };
     VkImageMemoryRequirementsInfo2 mi = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2, NULL, *h }; d->vkGetImageMemoryRequirements2(d->h, &mi, &r);
     if (gpu_alloc(d, &r.memoryRequirements, MEM_GPU, false, ded.requiresDedicatedAllocation || (ded.prefersDedicatedAllocation && (e->use & (G_RT | G_DEPTH))), *h, VK_NULL_HANDLE, mem)) {
@@ -293,7 +295,7 @@ GTex *gtex_new(Dev *d, const GTexDesc *q, const GInit *init) {
         VkFormat twin = fmt_srgb_twin(e->fmt); t->twin = twin;
         // Ảnh vẽ được mà xin sẵn quyền UAV hay đổi định dạng thì GPU điện thoại phải tắt nén khung (AFBC, UBWC) ngay từ đầu. Nên lúc đầu không xin; gặp view thật sự cần mới chuyển sang ảnh đủ quyền.
         t->packed = opt_on(OPT_GPU_PACKED) && t->aspect == VK_IMAGE_ASPECT_COLOR_BIT && t->bw == 1 && (e->use & (G_UAV | G_MUTABLE)) && ((e->use & G_RT) || !(e->use & G_UAV));
-        if (!image_make(t, !t->packed, &t->h, &t->m)) { drop(t); return NULL; }
+        if (!image_make(t, !t->packed, &t->h, &t->m, init)) { drop(t); return NULL; }
         if (t->packed) opt_count(OPT_GPU_PACKED, 0);
         if (init) t->init = gbuf_new(d, total, 0, G_STAGING, NULL);
         t->blank = !init && t->aspect == VK_IMAGE_ASPECT_COLOR_BIT && t->bw == 1;
@@ -830,7 +832,7 @@ static void drain_uploads(GCtx *g) { // ảnh nạp sẵn nhưng chưa vẽ tớ
 
 static void tex_unpack(GCtx *g, GTex *t) { // lần đầu cần quyền UAV hay định dạng khác họ: chuyển nội dung sang ảnh đủ quyền, các view tự dựng lại
     bool empty = t->whole && t->st[0].lay == VK_IMAGE_LAYOUT_UNDEFINED && !t->init && !t->clears; VkImage h; GpuMem m; if (!empty) tex_settle(g, t);
-    GTex *old = obj_new(sizeof *old, K_TEX); if (!old || !image_make(t, true, &h, &m)) { free(old); return; }
+    GTex *old = obj_new(sizeof *old, K_TEX); if (!old || !image_make(t, true, &h, &m, NULL)) { free(old); return; }
     int side = side_of(g, &t->o); if (!empty) { side = tex_use(g, t, 0, t->t.mips, 0, t->t.layers, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, S_XFER, VK_ACCESS_2_TRANSFER_READ_BIT, false, side); cmd_at(g, side); }
     pthread_mutex_lock(&pack_mu); old->d = t->d; old->h = t->h; old->m = t->m; old->o.line = t->o.line; old->o.last = t->o.last; t->h = h; t->m = m; t->packed = false; t->gen++; pthread_mutex_unlock(&pack_mu);
     for (int k = 0; k < t->subs; k++) t->st[k] = (St){ 0 };

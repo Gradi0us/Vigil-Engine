@@ -211,6 +211,30 @@ echo "== hình"
 VIGIL_SHOT="$T/khoi_%d.png:2,30" timeout 100 $A "$G/khoi.exe" 40 > "$T/khoi.txt" 2>&1 && [ -s "$T/khoi_30.png" ] && ok "khoi arm64: $(grep -a khung "$T/khoi.txt" | head -1 | tr -d '\r')" || no "khoi arm64"
 fi
 ICD=${VK_DRIVER_FILES:-/usr/share/vulkan/icd.d/lvp_icd.json}
+if coi 3d; then
+    bc_icd=$ICD
+    if [ -z "${VK_DRIVER_FILES:-}" ] && [ ! -f "$bc_icd" ]; then
+        bc_icd="/usr/share/vulkan/icd.d/lvp_icd.$(uname -m).json"
+    fi
+    if ! gcc -std=gnu11 -O2 -Wall -Wextra -g -I. -I../core -o "$T/bc_thu" tests/bc_thu.c d3d_gfx.c d3d_vk.c toi_uu.c bo_nho.c -lm -lpthread -ldl -no-pie > "$T/bc_thu.dung" 2>&1; then
+        cat "$T/bc_thu.dung"
+        no "dựng bc_thu"
+    elif ! command -v glslangValidator >/dev/null 2>&1; then
+        echo "Bỏ qua bc_thu vì thiếu glslangValidator"
+    elif [ ! -f "$bc_icd" ] && [ -z "${VK_DRIVER_FILES:-}" ]; then
+        echo "Bỏ qua bc_thu vì thiếu ICD Vulkan $bc_icd"
+    else
+        VK_DRIVER_FILES="$bc_icd" VIGIL_OPT=gpu.astc=0 timeout -k 10 900 "$T/bc_thu" > "$T/bc_thu.txt" 2>&1
+        status=$?
+        cat "$T/bc_thu.txt"
+        case $status in
+            0) ok bc_thu ;;
+            77) echo "Bỏ qua bc_thu vì thiếu Vulkan 1.3" ;;
+            124) no "bc_thu quá 900 giây" ;;
+            *) no "bc_thu (mã $status)" ;;
+        esac
+    fi
+fi
 if { coi 3d || coi arm3d; } && [ -s "$G/d11.exe" ] && [ -f "$ICD" ]; then # lớp Direct3D của engine trên Vulkan của máy (lavapipe). Có "nhanh" thì bỏ bản ARM64, vì qemu rất chậm
     echo "== Direct3D và Vulkan"
     export VK_DRIVER_FILES=$ICD

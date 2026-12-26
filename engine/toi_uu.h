@@ -110,7 +110,8 @@ void optics_frame(OpticsAuto *a, double gpu_ms, bool generated, bool compiled);
     X(DRIVER,      "he.driver",    0, 0, "nạp driver .sys thuần phần mềm trong một tiến trình riêng. Tắt thì StartService trên driver trả lỗi 50 như trước") \
     X(GPU_AREA,    "gpu.vung",     0, 0, "thu vùng nạp và lưu theo lượt vẽ") \
     X(GPU_JOIN,    "gpu.noi",      0, 0, "nối lượt vẽ qua danh sách Direct3D 12") \
-    X(GPU_CLEAR,   "gpu.xoa",      0, 0, "xoá UAV bằng mẫu bit trực tiếp")
+    X(GPU_CLEAR,   "gpu.xoa",      0, 0, "xoá UAV bằng mẫu bit trực tiếp") \
+    X(GPU_BC_COLD, "gpu.bcnguoi",  0, 0, "giữ BC gốc trong RAM thường tới khi sửa hoặc chép giữa hai ảnh")
 enum {
 #define X(id, name, def, live, what) OPT_##id,
     OPTS(X)
