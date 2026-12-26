@@ -173,7 +173,7 @@ class MainActivity : Activity() {
     // ---- tối ưu ----
     private fun tune() {
         page.addView(row(button("Đo nhanh") { measure(false) }, button("Đo từng công tắc") { measure(true) }, button("Dừng") { stop = true }, button("Gửi bảng") { send("last-tune") }))
-        page.addView(label("Các công tắc dưới đây áp cho lần mở chương trình sau. Trừ gpu.astc, không công tắc nào đổi hình.", 12f))
+        page.addView(label("Các công tắc dưới đây áp cho lần mở chương trình sau. Chọn mức nén ảnh trong Cài đặt → Hình ảnh.", 12f))
         val rows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val p = Store.prefs(this)
         rows.addView(Switch(this).apply { text = "Gợi ý hiệu năng cho Android (ADPF)\ncần Android 13 trở lên"; isChecked = p.getBoolean("hint", true); setOnCheckedChangeListener { _, on -> p.edit().putBoolean("hint", on).apply() } })
@@ -182,7 +182,7 @@ class MainActivity : Activity() {
             text = "HIỆU NĂNG CAO\nBật cùng lúc: ${list.filter { it.fast }.joinToString(", ") { it.name }}. Không đổi hình. Nóng máy và tốn pin hơn"; textSize = 16f; setPadding(0, dp(10), 0, dp(10))
             isChecked = Store.fast(context); setOnCheckedChangeListener { _, on -> Store.setFast(context, on); for (o in list) if (o.fast) Store.setOpt(context, o.name, null); show() }
         })
-        for (o in list) rows.addView(Switch(this).apply {
+        for (o in list.filterNot { it.name == "gpu.astc" }) rows.addView(Switch(this).apply {
             text = "${o.name}${if (o.def) "" else " (mặc định tắt)"}\n${o.what}"; setPadding(0, dp(6), 0, dp(6))
             isChecked = Store.optChoice(context, o.name) ?: (o.def || o.fast && Store.fast(context))
             setOnCheckedChangeListener { _, on -> Store.setOpt(context, o.name, if (on == (o.def || o.fast && Store.fast(context))) null else on) }

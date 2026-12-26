@@ -30,14 +30,16 @@ static const u8 fast[] = { OPT_SYNC_CORE, OPT_SYNC_ROLE, OPT_SYNC_PARK, OPT_SYNC
 static const u8 slow[] = { OPT_SYNC_PACE }; // mức "cao" tắt: giữ khung cho đều là bắt luồng chính của game ngủ, game nghẽn CPU thì mất hẳn chừng đó thời gian (đo: 16,9 -> 19,5 khung/giây)
 bool opt_fast(int id) { for (size_t k = 0; k < sizeof fast; k++) if (fast[k] == id) return true; return false; }
 bool opt_ready(int id) { return id >= 0 && id < OPT_COUNT; }
-static void put(int k, bool on, u8 who) { if (pinned[k] <= who) { vg_opt[k] = on; pinned[k] = who; } }
+static void put(int k, u8 on, u8 who) { if (pinned[k] <= who) { vg_opt[k] = on; pinned[k] = who; } }
 static void apply(char *s, u8 who) {
     for (char *save, *p = strtok_r(s, ";, \t\r\n", &save); p; p = strtok_r(NULL, ";, \t\r\n", &save)) {
-        if (!strcasecmp(p, "tat") || !strcasecmp(p, "bat")) { for (int k = 0; k < OPT_COUNT; k++) put(k, p[0] == 'b' || p[0] == 'B', who); continue; }
+        if (!strcasecmp(p, "tat") || !strcasecmp(p, "bat")) { for (int k = 0; k < OPT_COUNT; k++) if (k != OPT_GPU_ASTC || p[0] == 't' || p[0] == 'T') put(k, p[0] == 'b' || p[0] == 'B', who); continue; }
         if (!strcasecmp(p, "cao")) { for (size_t k = 0; k < sizeof fast; k++) put(fast[k], true, who); for (size_t k = 0; k < sizeof slow; k++) put(slow[k], false, who); continue; }
         char *eq = strchr(p, '='); if (eq) *eq = 0;
         int k = opt_find(p);
-        if (k < 0) fprintf(stderr, "vigil: không có công tắc \"%s\"\n", p); else put(k, !eq || atoi(eq + 1) != 0, who);
+        if (k < 0) fprintf(stderr, "vigil: không có công tắc \"%s\"\n", p); else if (k == OPT_GPU_ASTC) {
+            if (eq && eq[1] >= '0' && eq[1] <= '3' && !eq[2]) put(k, (u8)(eq[1] - '0'), who);
+        } else put(k, !eq || atoi(eq + 1) != 0, who);
     }
 }
 __attribute__((constructor)) void opt_init(void) {
@@ -68,7 +70,7 @@ void opt_report(FILE *f) {
         char gain[48] = "-", hits[24];
         if (vg_opt_gain[k]) snprintf(gain, sizeof gain, "%llu %s", (unsigned long long)vg_opt_gain[k], unit[k] ? unit[k] : "");
         snprintf(hits, sizeof hits, "%llu", (unsigned long long)vg_opt_hits[k]);
-        cell(f, info[k].name, 15); cell(f, vg_opt[k] ? "bật" : "tắt", 5); cell(f, hits, 14); cell(f, gain, 24);
+        cell(f, info[k].name, 15); cell(f, k == OPT_GPU_ASTC ? (const char *[]){"tắt", "nhẹ", "vừa", "mạnh"}[opt_compression()] : vg_opt[k] ? "bật" : "tắt", 5); cell(f, hits, 14); cell(f, gain, 24);
         fprintf(f, "%s%s\n", info[k].what, pinned[k] == 2 ? " (đặt tay)" : pinned[k] ? " (đặt trong tệp)" : "");
     }
 }

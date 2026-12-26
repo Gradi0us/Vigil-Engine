@@ -103,14 +103,16 @@ static void enc_color(const u8 c[16][4], u8 *o, bool bc7) { // nén nhanh theo t
 #define PUT(x, n) do { for (int z_ = 0; z_ < (n); z_++, at++) v[at >> 6] |= (u64)((u32)(x) >> z_ & 1) << (at & 63); } while (0)
     PUT(64, 7); for (int j = 0; j < 4; j++) for (int k = 0; k < 2; k++) PUT(f[k][j] >> 1, 7); PUT(pb, 1); PUT(pb, 1); for (int k = 0; k < 16; k++) PUT(ix[k], k ? 4 : 3); memcpy(o, v, 16);
 }
-static bool to_astc(VkFormat f, const u8 *bc, u8 *out) { // chạy đúng chương trình compute của engine, lấy khối ASTC ra
-    static VkBuffer a, b; static GpuMem ma, mb; static VkCommandPool pool; const u32 bb = bc_bytes(f); const VkBufferUsageFlags use = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT; if (!a && (!buf_new(W * H, use, &a, &ma) || !buf_new(W * H, use, &b, &mb))) return false;
-    VkPipeline p = pipe_get(kind_of(f) + NKIND); if (!p || !ma.map || !mb.map) return false;
+static bool run_blocks(VkFormat f, const u8 *bc, u8 *out, int codec, u32 w, u32 h) { // chạy đúng chương trình compute của engine, lấy khối ASTC ra
+    static VkBuffer a, b; static GpuMem ma, mb; static VkCommandPool pool; const u32 bb = bc_bytes(f); const VkBufferUsageFlags use = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT; if (!a && (!buf_new(512 * 512 * 8, use, &a, &ma) || !buf_new(512 * 512 * 8, use, &b, &mb))) return false;
+    VkPipeline p = pipe_get(kind_of(f) + NKIND * codec); if (!p || !ma.map || !mb.map) return false;
     if (!pool) { VkCommandPoolCreateInfo i = SB(VkCommandPoolCreateInfo, COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = d->family); d->vkCreateCommandPool(d->h, &i, NULL, &pool); }
-    memcpy(ma.map, bc, W / 4 * (H / 4) * bb); VkCommandBufferAllocateInfo ai = SB(VkCommandBufferAllocateInfo, COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .commandBufferCount = 1); VkCommandBuffer cb; d->vkAllocateCommandBuffers(d->h, &ai, &cb); VkCommandBufferBeginInfo bi = SB(VkCommandBufferBeginInfo, COMMAND_BUFFER_BEGIN_INFO, .flags = 0); d->vkBeginCommandBuffer(cb, &bi);
-    Push u = { addr(a), addr(b), W / 4, H / 4, W / 4 * bb, 0, W / 4 * 16, 0 }; d->vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p); d->vkCmdPushConstants(cb, lay, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof u, &u); d->vkCmdDispatch(cb, (W / 4 + 7) / 8, (H / 4 + 7) / 8, 1); bar(cb, CS, VK_ACCESS_2_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT); d->vkEndCommandBuffer(cb);
+    memcpy(ma.map, bc, w / 4 * (h / 4) * bb); VkCommandBufferAllocateInfo ai = SB(VkCommandBufferAllocateInfo, COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .commandBufferCount = 1); VkCommandBuffer cb; d->vkAllocateCommandBuffers(d->h, &ai, &cb); VkCommandBufferBeginInfo bi = SB(VkCommandBufferBeginInfo, COMMAND_BUFFER_BEGIN_INFO, .flags = 0); d->vkBeginCommandBuffer(cb, &bi);
+    u32 side = codec == ASTC6 ? 6 : 4, bw = (w + side - 1)/side, bh = (h + side - 1)/side;
+    u32 row = codec == PLAIN ? w * bc_texel(f) : bw * (codec == EAC ? bb : 16);
+    Push u = { addr(a), addr(b), bw, bh, w / 4 * bb, 0, row, 0, w, h, 0 }; d->vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p); d->vkCmdPushConstants(cb, lay, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof u, &u); d->vkCmdDispatch(cb, (bw + 7) / 8, (bh + 7) / 8, 1); bar(cb, CS, VK_ACCESS_2_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT); d->vkEndCommandBuffer(cb);
     VkCommandBufferSubmitInfo ci = SB(VkCommandBufferSubmitInfo, COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cb); VkSubmitInfo2 si = SB(VkSubmitInfo2, SUBMIT_INFO_2, .commandBufferInfoCount = 1, .pCommandBufferInfos = &ci); if (d->vkQueueSubmit2(d->queue, 1, &si, VK_NULL_HANDLE)) return false;
-    d->vkQueueWaitIdle(d->queue); memcpy(out, mb.map, W * H); return true;
+    d->vkQueueWaitIdle(d->queue); d->vkFreeCommandBuffers(d->h, pool, 1, &cb); memcpy(out, mb.map, row * (codec ? bh : h)); return true;
 }
 static u32 bit_at(const u8 *b, u32 at, u32 n) { u32 v = 0; for (u32 k = 0; k < n; k++) v |= (u32)(b[(at + k) / 8] >> ((at + k) & 7) & 1) << k; return v; }
 static bool astc_block(const u8 *b, u8 o[64]) { // mở theo Khronos Data Format, đủ cho những kiểu khối mà bộ nén dùng. false: khối hỏng
@@ -128,12 +130,200 @@ static void astc(void) { // cảnh tự dựng: nền chuyển màu, vân, cạn
         double sum = 0, orig = 0; int most = 0; u64 n = 0; const u32 b = bc_bytes(k[q].f); for (int img = 0; img < 12; img++) {
             static u8 src[H][W][4], bc[W * H], ref[H][W][4]; float s1 = 0.02f + (float)(rnd() % 100) / 500, s2 = (float)(rnd() % 628) / 100, noise = (float)(img % 4) * 3; for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) { float g = (float)(x + y) / (W + H), t = sinf((float)x * s1 + s2) * cosf((float)y * s1 * 1.7f); bool edge = (x - 60) * (x - 60) + (y - 30) * (y - 30) < 400 + img * 40; float c[4] = { 60 + 150 * g + 30 * t, edge ? 200 - 90 * g : 90 + 40 * t, edge ? 40 + 60 * t : 180 - 120 * g, q == 1 || q == 3 ? 128 + 100 * sinf((float)x * 0.09f + (float)y * 0.05f) : 255 }; for (int j = 0; j < 4; j++) src[y][x][j] = (u8)fminf(fmaxf(c[j] + (j < 3 ? noise * ((float)(rnd() % 200) / 100 - 1) : 0), 0), 255); }
             for (u32 y = 0; y < H; y += 4) for (u32 x = 0; x < W; x += 4) { u8 c[16][4]; for (u32 i = 0; i < 16; i++) memcpy(c[i], src[y + i / 4][x + i % 4], 4); u8 *o = bc + (y / 4 * (W / 4) + x / 4) * b; if (q == 1) { u8 lo = 255, hi = 0; for (int i = 0; i < 16; i++) { lo = lo < c[i][3] ? lo : c[i][3]; hi = MAX(hi, c[i][3]); } o[0] = hi; o[1] = lo; u64 v = 0; for (int i = 0; i < 16; i++) { int z = hi > lo ? ((hi - c[i][3]) * 7 + (hi - lo) / 2) / (hi - lo) : 0; v |= (u64)(z == 0 ? 0 : z == 7 ? 1 : z + 1) << (3 * i); } memcpy(o + 2, &v, 6); enc_color((const u8(*)[4])c, o + 8, false); } else enc_color((const u8(*)[4])c, o, q >= 2); }
-            bc_decode(k[q].f, bc, W / 4 * b, W, H, ref[0][0], W * 4, 1); static u8 as[W * H], got[H][W][4]; if (!to_astc(k[q].f, bc, as)) { ok(false, "chạy bộ nén ASTC"); return; }
+            bc_decode(k[q].f, bc, W / 4 * b, W, H, ref[0][0], W * 4, 1); static u8 as[W * H], got[H][W][4]; if (!run_blocks(k[q].f, bc, as, ASTC4, W, H)) { ok(false, "chạy bộ nén ASTC"); return; }
             u32 broken = 0; for (u32 y = 0; y < H; y += 4) for (u32 x = 0; x < W; x += 4) { u8 o[64] = { 0 }; broken += !astc_block(as + (y / 4 * (W / 4) + x / 4) * 16, o); for (u32 i = 0; i < 16; i++) memcpy(got[y + i / 4][x + i % 4], o + i * 4, 4); } ok(!broken, "khối ASTC đúng khuôn");
             for (u32 i = 0; i < W * H * 4; i++) { int d = abs(((u8 *)got)[i] - ((u8 *)ref)[i]), e = ((u8 *)ref)[i] - ((u8 *)src)[i]; if (d > most) most = d; sum += d * d; orig += e * e; n++; }
         }
         printf("gpu.astc %-16s so với BC mở đúng: PSNR %.1f dB, lệch lớn nhất %d/255 (chính BC so với ảnh gốc: %.1f dB)\n", k[q].n, 10 * log10(65025. / (sum / (double)n + 1e-9)), most, 10 * log10(65025. / (orig / (double)n + 1e-9))); ok(sum / (double)n < 65025. / 1000, "PSNR trên 30 dB");
     }
+}
+enum { SIDE = 512 };
+static void channel_bc(const u8 c[16][4], int j, bool sn, u8 *o) {
+    int v[16], lo = 255, hi = -127;
+    for (int k = 0; k < 16; k++) {
+        v[k] = sn ? near_div((2 * c[k][j] - 255) * 127, 255) : c[k][j];
+        lo = MIN(lo, v[k]); hi = MAX(hi, v[k]);
+    }
+    o[0] = (u8)hi; o[1] = (u8)lo;
+    u64 bits = 0;
+    for (int k = 0; k < 16; k++) {
+        int z = near_div((hi - v[k]) * 7, MAX(1, hi - lo));
+        bits |= (u64)(z == 0 ? 0 : z == 7 ? 1 : z + 1) << (3 * k);
+    }
+    memcpy(o + 2, &bits, 6);
+}
+static void pattern(VkFormat f, u8 *bc, u8 *ref) {
+    const int kind = kind_of(f);
+    const u32 bb = bc_bytes(f), tb = bc_texel(f);
+    seed = 123456;
+    for (int y = 0; y < SIDE; y += 4) for (int x = 0; x < SIDE; x += 4) {
+        u8 c[16][4], raw[128];
+        for (int i = 0; i < 16; i++) {
+            int a = x + i % 4, b = y + i / 4;
+            int r = a / 2, g = b / 2, blue = (a + b) / 4, alpha = 255;
+            switch (b * 5 / SIDE) {
+            case 1: r = rnd() & 255; g = rnd() & 255; blue = rnd() & 255; break;
+            case 2: r = g = blue = (a % 19 < 3 || (a % 19 < 14 && (b % 24 < 3 || b % 24 == 11))) ? 255 : 0; break;
+            case 3: r = 128 + (int)(87 * sin(a * .1)); g = 128 + (int)(87 * cos(b * .13)); blue = 240; break;
+            case 4: alpha = ((a + b) % 17 < 9) * 255; break;
+            }
+            c[i][0] = (u8)r; c[i][1] = (u8)g; c[i][2] = (u8)blue; c[i][3] = (u8)alpha;
+        }
+        u8 *o = bc + (y / 4 * (SIDE / 4) + x / 4) * bb;
+        if (kind == 0 && y * 5 / SIDE == 4) {
+            memset(o, 0, 8); o[2] = o[3] = 255;
+            for (int j = 0; j < 16; j++) o[4 + j / 4] |= (c[j][3] ? 1 : 3) << (2 * (j % 4));
+        } else if (kind == 0 || kind == 9) enc_color(c, o, kind == 9);
+        else if (kind <= 2) {
+            if (kind == 1) for (int j = 0; j < 8; j++) o[j] = (c[2*j][3] >> 4) | (c[2*j+1][3] & 240);
+            else channel_bc(c, 3, false, o);
+            enc_color(c, o + 8, false);
+        } else if (kind <= 6) {
+            channel_bc(c, 0, kind == 4 || kind == 6, o);
+            if (kind >= 5) channel_bc(c, 1, kind == 6, o + 8);
+        } else {
+            // BC6H chế độ 11, hai đầu mút RGB.
+            u64 v[2] = { 0 }; u32 at = 0;
+            PUT(3, 5);
+            for (int j = 0; j < 6; j++) PUT(c[j < 3 ? 0 : 15][j % 3] * (kind == 7 ? 2 : 1), 10);
+            for (int j = 0; j < 16; j++) PUT(j, j ? 4 : 3);
+            memcpy(o, v, 16);
+        }
+        bc_block(f, o, raw);
+        for (int j = 0; j < 4; j++) memcpy(ref + ((y+j)*SIDE+x)*tb, raw + j*4*tb, 4*tb);
+    }
+}
+static double eac_sample(const u8 *b, int x, int y, bool sn) {
+    static const int mods[2][8] = { {-3,-6,-9,-15,2,5,8,14}, {-2,-5,-7,-10,1,4,6,9} };
+    u64 bits = 0;
+    for (int i = 2; i < 8; i++) bits = bits * 256 + b[i];
+    int index = (bits >> (45 - 3*(4*x+y))) & 7, table = b[1] & 15;
+    if (table != 0 && table != 11) return NAN;
+    int base = sn ? (int)(int8_t)b[0] * 8 : b[0] * 8 + 4;
+    int v = base + mods[table != 0][index] * MAX(1, (b[1] >> 4) * 8);
+    return sn ? MAX(-1023, MIN(v, 1023)) / 1023. : MAX(0, MIN(v, 2047)) / 2047.;
+}
+static int grid_weight(const u8 *b, int x, int y, int n) {
+    int k = MIN(x, 3) + MIN(y, 3) * 4, ix = 0;
+    for (int j = 0; j < n; j++) ix |= (int)bit_at(b, 127 - k*n - j, 1) << j;
+    return weight(n, ix);
+}
+static void astc_six(const u8 *b, u8 *out) {
+    int n = bit_at(b, 0, 11) == 0x53 ? 3 : 2;
+    for (int y = 0; y < 6; y++) for (int x = 0; x < 6; x++) {
+        int u = (205*x*3+32)>>6, v = (205*y*3+32)>>6, i = u>>4, j = v>>4;
+        int a = u&15, h = v&15, m = (a*h+8)>>4;
+        int w = ((16-a-h+m)*grid_weight(b,i,j,n) + (a-m)*grid_weight(b,i+1,j,n) +
+                 (h-m)*grid_weight(b,i,j+1,n) + m*grid_weight(b,i+1,j+1,n) + 8)>>4;
+        for (int c = 0; c < 4; c++) {
+            int p = bit_at(b,17+16*c,8), q = bit_at(b,25+16*c,8);
+            *out++ = bit_at(b,0,9) == 0x1fc ? b[9+2*c] : c == 3 && bit_at(b,13,4) == 8 ? 255 :
+                     (u8)lrint((((p*(64-w)+q*w)*257+32)>>6)/257.);
+        }
+    }
+}
+static double normal_error(const double a[2], const double b[2]) {
+    double z = sqrt(fmax(0,1-a[0]*a[0]-a[1]*a[1])), w = sqrt(fmax(0,1-b[0]*b[0]-b[1]*b[1]));
+    double dot = a[0]*b[0]+a[1]*b[1]+z*w;
+    double len = hypot(hypot(a[0],a[1]),z)*hypot(hypot(b[0],b[1]),w);
+    return acos(fmin(1,fmax(-1,dot/len))) * 57.295779513;
+}
+static void levels(void) {
+    static u8 bc[SIDE*SIDE], ref[SIDE*SIDE*8], got[SIDE*SIDE*8];
+    static Dev caps;
+    caps.f.textureCompressionASTC_LDR = caps.f.textureCompressionETC2 = 1;
+    VkImageCreateInfo ci = { .imageType = VK_IMAGE_TYPE_2D, .mipLevels = 1, .extent = { SIDE,SIDE,1 },
+        .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT };
+    printf("| BC | Mức | dB | B/điểm ảnh | B/điểm kèm BC | ms | Góc TB / lớn nhất (độ) |\n|---|---:|---:|---:|---:|---:|---:|\n");
+    for (int k = 0; k < 10; k++) {
+        VkFormat f = ci.format = fm[k].f;
+        pattern(f, bc, ref);
+        int tb = bc_texel(f), bb = bc_bytes(f);
+        double old = INFINITY;
+        for (int level = -1; level <= 3; level++) {
+            if (level < 0 && tb != 4) continue;
+            int codec = level < 0 ? ASTC_OLD : codec_for(&caps,&ci,true,(u8)level), side = codec == ASTC6 ? 6 : 4;
+            int pitch = (SIDE+side-1)/side, bytes = codec == EAC ? bb : 16;
+            double bpp = codec ? (double)pitch*pitch*bytes/(SIDE*SIDE) : tb;
+            double sum = 0, angles = 0, peak = 0, count = 0;
+            if (!run_blocks(f,bc,got,codec,SIDE,SIDE)) { ok(false,"khởi động shader"); return; }
+            double start = ms();
+            for (int r = 0; r < 3; r++) if (!run_blocks(f,bc,got,codec,SIDE,SIDE)) { ok(false,"đo shader"); return; }
+            double elapsed = (ms()-start)/3;
+            if (!codec) ok(!memcmp(ref,got,SIDE*SIDE*tb),"mở BC khớp CPU");
+            else for (int by = 0; by < pitch; by++) for (int bx = 0; bx < pitch; bx++) {
+                const u8 *block = got + (by*pitch+bx)*bytes;
+                u8 pixels[144];
+                if (codec != EAC && !astc_block(block,pixels)) { ok(false,"khối ASTC"); return; }
+                if (codec == ASTC6) astc_six(block,pixels);
+                for (int y = 0; y < side && by*side+y < SIDE; y++) for (int x = 0; x < side && bx*side+x < SIDE; x++) {
+                    double a[4], b[4]; int row = by*side+y;
+                    const u8 *src = ref + (row*SIDE+bx*side+x)*tb;
+                    bool sn = k == 4 || k == 6;
+                    for (int j = 0; j < tb; j++) {
+                        a[j] = sn ? (int8_t)src[j]/127. : src[j]/255.;
+                        b[j] = codec == EAC ? eac_sample(block+8*j,x,y,sn) : pixels[(y*side+x)*4+j]/255.;
+                        double e = (a[j]-b[j])/(sn ? 2 : 1); sum += e*e;
+                        if (!sn) { a[j] = 2*a[j]-1; b[j] = 2*b[j]-1; }
+                    }
+                    if (tb == 2 && row*5/SIDE == 3) {
+                        double angle = normal_error(a,b); angles += angle; count++; peak = fmax(peak,angle);
+                    }
+                }
+            }
+            if (level < 0) old = sum;
+            if (level == 1) ok(sum <= old, "Nhẹ không kém bản trước");
+            ok(isfinite(sum),"sai số hữu hạn");
+            printf("| %s | %d | %.2f | %.3f | %.3f | %.3f | ",fm[k].n,level,sum ? 10*log10(SIDE*SIDE*tb/sum) : INFINITY,bpp,bpp+bb/16.,elapsed);
+            if (tb == 2) printf("%.3f / %.3f",count ? angles/count : 0.,peak);
+            else printf("—");
+            printf(" |\n");
+        }
+    }
+}
+// Chép từ giữa ảnh lớn, lệch lưới 6x6. Đích phải giống nạp trực tiếp cùng byte BC.
+static void copy_levels(void) {
+    static u8 bc[SIDE*SIDE], ref[SIDE*SIDE*8];
+    static float expected[W*H*4], actual[W*H*4];
+    for (int k = 0; k <= 5; k += 5) {
+        VkFormat f = fm[k].f;
+        pattern(f, bc, ref);
+        u32 bb = bc_bytes(f), row = SIDE/4 * bb;
+        GInit all = { bc, row, row * (SIDE/4) }, region = { bc + row + bb, row, row * (H/4) };
+        vg_opt[OPT_GPU_ASTC] = 3;
+        GTex *src = tex(SIDE,SIDE,1,f,G_SRV,G_IMMUTABLE,1,1,&all);
+        vg_opt[OPT_GPU_ASTC] = k ? 0 : 1;
+        GTex *dst = tex(W,H,1,f,G_SRV,G_DEFAULT,1,1,NULL);
+        GTex *control = tex(W,H,1,f,G_SRV,G_DEFAULT,1,1,&region);
+        bool good = src && dst && control;
+        if (good) {
+            gfx_copy_tex(g,dst,0,0,(VkOffset3D){0},src,0,0,(VkOffset3D){4,4,0},(VkExtent3D){W,H,1});
+            good = see(dst,f,0,0,false,actual,W,H) && see(control,f,0,0,false,expected,W,H)
+                && !memcmp(expected,actual,sizeof actual);
+        }
+        ok(good,k ? "chép BC5 sang RG" : "chép một phần ảnh bất biến sang ảnh nhỏ");
+        if (src) gtex_free(src);
+        if (dst) gtex_free(dst);
+        if (control) gtex_free(control);
+        gfx_finish(g);
+    }
+}
+static void config_test(void) {
+    char presets[] = "tat;bat;cao", old[] = "gpu.astc=1", high[] = "gpu.astc=3;bat;cao", invalid[] = "gpu.astc=10;gpu.astc=-2;gpu.astc";
+    opt_live(presets); ok(!opt_compression(), "bat và cao không bật nén");
+    opt_live(old); ok(opt_compression() == 1, "cấu hình cũ");
+    opt_live(high); opt_live(invalid); ok(opt_compression() == 3, "không đổi mức đã chọn");
+    static Dev caps;
+    VkImageCreateInfo i = { .imageType = VK_IMAGE_TYPE_2D, .extent = {512,512,1}, .mipLevels = 1, .format = VK_FORMAT_BC3_UNORM_BLOCK,
+        .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT };
+    ok(codec_for(&caps,&i,true,3) == PLAIN, "thiếu ASTC");
+    caps.f.textureCompressionASTC_LDR = 1;
+    ok(codec_for(&caps,&i,true,3) == ASTC6 && codec_for(&caps,&i,false,3) == ASTC4, "ảnh cập nhật giữ 4x4");
+    i.mipLevels = 2; ok(codec_for(&caps,&i,true,3) == ASTC4, "chuỗi mip");
+    i.mipLevels = 1; i.extent.width--; ok(codec_for(&caps,&i,true,3) == ASTC4, "ảnh nhỏ");
+    i.format = VK_FORMAT_BC5_SNORM_BLOCK; ok(codec_for(&caps,&i,true,2) == PLAIN, "thiếu ETC2");
+    caps.f.textureCompressionETC2 = 1; ok(codec_for(&caps,&i,true,2) == EAC, "có ETC2");
+    i.imageType = VK_IMAGE_TYPE_3D; ok(codec_for(&caps,&i,true,3) == PLAIN, "ảnh 3D");
 }
 static void measure(bool soft) {
     static const VkFormat f[] = { VK_FORMAT_BC1_RGBA_UNORM_BLOCK, VK_FORMAT_BC3_UNORM_BLOCK, VK_FORMAT_BC5_UNORM_BLOCK, VK_FORMAT_BC6H_UFLOAT_BLOCK, VK_FORMAT_BC7_UNORM_BLOCK }; static const char *n[] = { "BC1", "BC3", "BC5", "BC6H", "BC7" };
@@ -149,7 +339,7 @@ int main(int n, char **a) {
         snprintf(vg_root, sizeof vg_root, "%s", dir); d = dev_get(); if (!d) { printf("máy không có Vulkan 1.3\n"); return 77; }
         g = gfx_new(d); if (!g) return 2;
         const bool soft = *part == '1'; if (n > 1 && !strcmp(a[1], "do")) { measure(soft); return 0; }
-        if (*part == '2') { astc(); u64 q[6]; bc_stats(q); printf("lượt ASTC: %d phép thử, %d sai\n", checks, fails); return fails != 0; }
+        if (*part == '2') { astc(); levels(); copy_levels(); config_test(); u64 q[6]; bc_stats(q); printf("lượt ASTC: %d phép thử, %d sai\n", checks, fails); return fails != 0; }
         char p[128]; snprintf(p, sizeof p, "%s/%s", dir, part); child(p, soft); printf("lượt %s: %d phép thử, %d sai\n", soft ? "mở nén" : "ảnh BC thật", checks, fails); fflush(stdout); return fails != 0;
     }
     if (!mkdtemp(dir)) return 2;

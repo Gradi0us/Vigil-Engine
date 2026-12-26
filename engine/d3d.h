@@ -145,7 +145,7 @@ u32 hlsl_compile(const char *src, size_t len, const char *file, const char *entr
 // GCtx nhận trạng thái và lệnh từ MỘT luồng tại một thời điểm (nơi gọi tự khóa). Tự lo: đổi layout, rào chắn, đổi tên buffer khi ghi đè, gộp pass, pipeline cache, descriptor, vòng khung.
 typedef struct GBuf GBuf; typedef struct GTex GTex; typedef struct GView GView; typedef struct GSamp GSamp; typedef struct GShader GShader; typedef struct GCtx GCtx; typedef struct GQuery GQuery;
 enum { G_VERTEX = 1, G_INDEX = 2, G_CONST = 4, G_SRV = 8, G_UAV = 16, G_RT = 32, G_DEPTH = 64, G_INDIRECT = 128, G_SO = 256, G_CUBE = 512, G_MUTABLE = 1024 };
-enum { G_DEFAULT, G_DYNAMIC, G_STAGING };          // DYNAMIC: CPU ghi thường xuyên, map-discard đổi vùng nhớ mới. STAGING: CPU đọc/ghi
+enum { G_DEFAULT, G_DYNAMIC, G_STAGING, G_IMMUTABLE };          // DYNAMIC: CPU ghi thường xuyên, map-discard đổi vùng nhớ mới. STAGING: CPU đọc/ghi
 GBuf *gbuf_new(Dev *d, u64 size, u32 use, int usage, const void *init); void gbuf_free(GBuf *b); u64 gbuf_size(const GBuf *b);
 typedef struct { u32 w, h, depth, layers, mips, samples; int type; /* 1, 2, 3 chiều */ VkFormat fmt; u32 use; int usage; } GTexDesc;
 typedef struct { const void *p; u32 row, slice; } GInit;

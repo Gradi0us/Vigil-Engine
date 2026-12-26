@@ -44,7 +44,7 @@
     X(CPU_X87,     "cpu.x87",      0, 0, "dịch thẳng phép tính x87 của EXE 32 bit thay vì gọi hàm") \
     X(CPU_SPLIT,   "cpu.tach",     0, 0, "xếp đường chính của các khối mã sát nhau, lối phụ và bảng tra để riêng, cho bộ nạp lệnh đỡ hụt") \
     X(CPU_MAP,     "cpu.anhxa",    0, 0, "chạy mã đã lưu ngay từ tệp ánh xạ: trang sạch, máy bỏ được mà không tốn swap") \
-    X(GPU_ASTC,    "gpu.astc",     0, 0, "GPU không đọc được ảnh BC: mã hoá lại sang ASTC cùng cỡ thay vì mở nén ra gấp 4 tới 8 lần. Giảm nhẹ chất lượng ảnh, chỉ bật khi người dùng chọn") \
+    X(GPU_ASTC,    "gpu.astc",     0, 0, "Nén ảnh khi GPU không đọc được BC (0 tắt, 1 nhẹ, 2 vừa, 3 mạnh)") \
     X(IO_DIR,      "io.thumuc",    1, 0, "nhớ danh sách thư mục, khỏi dò hoa thường mỗi lần mở tệp") \
     X(IO_AHEAD,    "io.doctruoc",  0, 1, "đọc trước tệp khi thấy đọc tuần tự") \
     X(GPU_MERGE,   "gpu.gop",      1, 1, "gộp các lượt vẽ cùng đích") \
@@ -79,8 +79,12 @@ enum {
 #undef X
     OPT_COUNT
 };
-extern _Atomic u8 vg_opt[OPT_COUNT];              // 1 là đang bật
+extern _Atomic u8 vg_opt[OPT_COUNT];              // gpu.astc có bốn mức, còn lại 0/1
 extern _Atomic u64 vg_opt_hits[OPT_COUNT], vg_opt_gain[OPT_COUNT]; // số lần dùng tới, và lượng tiết kiệm (đơn vị do nơi đếm tự chọn, ghi bằng opt_unit)
+static inline u8 opt_compression(void) {
+    u8 n = atomic_load_explicit(&vg_opt[OPT_GPU_ASTC], memory_order_relaxed);
+    return n <= 3 ? n : 0;
+}
 static inline bool opt_on(int id) { return atomic_load_explicit(&vg_opt[id], memory_order_relaxed); }
 static inline void opt_count(int id, u64 gain) { atomic_fetch_add_explicit(&vg_opt_hits[id], 1, memory_order_relaxed); if (gain) atomic_fetch_add_explicit(&vg_opt_gain[id], gain, memory_order_relaxed); } // chỗ rất nóng thì tự cộng dồn rồi gọi một lần
 void opt_unit(int id, const char *unit);          // "byte", "lệnh", "lần chép"...

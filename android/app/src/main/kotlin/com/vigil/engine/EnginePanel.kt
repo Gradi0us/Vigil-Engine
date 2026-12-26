@@ -15,11 +15,10 @@ import android.widget.TextView
  */
 class EnginePanel(private val a: Activity, private val list: LinearLayout, private val again: () -> Unit) {
     enum class Page(val vi: String, val en: String) { SPEED("Hiệu năng", "Performance"), IMAGE("Hình ảnh", "Graphics"), MEMORY("Bộ nhớ", "Memory"), COMPAT("Tương thích", "Compatibility") }
-    private class Item(val page: Page, val opts: List<String>, val vi: String, val en: String, val noteVi: String, val noteEn: String, val lossy: Boolean = false)
+    private class Item(val page: Page, val opts: List<String>, val vi: String, val en: String, val noteVi: String, val noteEn: String)
     private val items = listOf(
         Item(Page.SPEED, listOf("nhip.deu"), "Giãn đều khung hình", "Even frame pacing", "Chuyển động đều tay hơn. Tắt thì bấm nút nhạy hơn một chút.", "Smoother motion. Turning it off makes controls slightly quicker."),
         Item(Page.SPEED, listOf("nhip.dem"), "Thêm một khung đệm", "One extra buffered frame", "Thường được nhiều FPS hơn, đổi lại bấm nút trễ thêm một khung.", "Usually more FPS, at the cost of one frame of input delay."),
-        Item(Page.IMAGE, listOf("gpu.astc"), "Nén ảnh ASTC", "ASTC texture compression", "Bớt nhiều RAM trên máy không đọc được ảnh nén của PC. Ảnh kém nét đi một chút.", "Saves a lot of RAM on phones that can't read PC textures. Textures look slightly softer.", true),
         Item(Page.MEMORY, listOf("mem.odia"), "Đưa phần ít dùng xuống ổ đĩa", "Move idle memory to storage", "Game lớn khó bị Android đóng hơn. Ghi thêm vào bộ nhớ máy khi chơi.", "Android is less likely to close big games. Writes more to phone storage while playing."),
         Item(Page.MEMORY, listOf("mem.ngansach"), "Báo VRAM theo RAM thật", "Report VRAM from real RAM", "Game tự chọn mức vừa với máy. Có game sẽ tự hạ độ nét của ảnh.", "Games pick a level that fits the phone. Some may lower texture detail."),
         Item(Page.COMPAT, listOf("he.dichvu"), "Tự chạy dịch vụ nền", "Start background services", "Bật nếu phần mềm báo thiếu dịch vụ Windows. Tốn thêm RAM.", "Turn on if a program says a Windows service is missing. Uses more RAM."),
@@ -59,12 +58,9 @@ class EnginePanel(private val a: Activity, private val list: LinearLayout, priva
         for (it in items) if (it.page == p) {
             val set = opts.filter { o -> o.name in it.opts }; if (set.isEmpty()) continue
             val title = t(it.vi, it.en)
-            line(title, t(it.noteVi, it.noteEn), flip(set.all { o -> Store.optChoice(a, o.name) ?: normal(o) }, title) { v, x ->
-                val save = { for (o in set) { Store.setOpt(a, o.name, if (x == normal(o)) null else x); apply(o, x) } }
-                if (it.lossy && x) AlertDialog.Builder(a, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle(title).setMessage(t(it.noteVi, it.noteEn))
-                    .setPositiveButton(t("Bật", "Turn on")) { _, _ -> save() }.setNegativeButton(t("Huỷ", "Cancel")) { _, _ -> v.isChecked = false }.setOnCancelListener { v.isChecked = false }.show()
-                else save()
-            }, if (it.lossy) t("giảm chất lượng ảnh", "lowers image quality") else "", it.lossy)
+            line(title, t(it.noteVi, it.noteEn), flip(set.all { o -> Store.optChoice(a, o.name) ?: normal(o) }, title) { _, x ->
+                for (o in set) { Store.setOpt(a, o.name, if (x == normal(o)) null else x); apply(o, x) }
+            })
         }
         if (p == Page.SPEED && (Store.fast(a) || opts.any { Store.optChoice(a, it.name) != null })) line(t("Về mặc định", "Reset to default"), t("Cho mọi thiết lập của engine.", "For every engine setting."),
             words(t("Đặt lại", "Reset"), 13.5f, Look.TEXT, true).apply { gravity = Gravity.CENTER; minHeight = dp(40); setPadding(dp(16), 0, dp(16), 0); background = Look.press(dp(12).toFloat(), Look.round(0x24FFFFFF, dp(12).toFloat())); setOnClickListener { reset() } })
@@ -77,6 +73,29 @@ class EnginePanel(private val a: Activity, private val list: LinearLayout, priva
         line(t("Hiện FPS", "Show FPS"), t("Số khung hình ở cạnh trên khi chơi.", "Frame rate at the top while playing."), flip(prefs.getBoolean("fps", true), "FPS") { _, x -> prefs.edit().putBoolean("fps", x).apply() })
     }
     private fun image() {
+        val title = t("Mức nén ảnh", "Texture compression")
+        val current = Store.compression(a)
+        line(title, t("Áp dụng từ lần mở game sau trên máy không đọc được ảnh nén của PC.", "Applies next time you open a game on devices without PC texture support."), null)
+        val levels = listOf(
+            t("Tắt", "Off") to t("Giữ nguyên chất lượng, dùng nhiều RAM nhất.", "Original quality, highest RAM use."),
+            t("Nhẹ", "Light") to t("Bớt RAM cho ảnh màu, giữ được nhiều chi tiết.", "Saves RAM on color textures and keeps fine detail."),
+            t("Vừa", "Medium") to t("Tiết kiệm thêm RAM, bề mặt có thể bớt nổi.", "Saves more RAM. Surface detail may look flatter."),
+            t("Mạnh", "Strong") to t("Dùng ít RAM nhất, ảnh lớn có thể mờ hơn.", "Lowest RAM use. Large textures may look softer."))
+        levels.forEachIndexed { i, (name, note) ->
+            val mark = android.widget.RadioButton(a).apply { isChecked = i == current; isClickable = false; isFocusable = false }
+            line(name, note, mark).apply {
+                isSelected = i == current
+                setOnClickListener {
+                    if (i == current) return@setOnClickListener
+                    fun save() { Store.setCompression(a, i); this@EnginePanel.apply(); again() }
+                    if (current == 0 && i > 0) AlertDialog.Builder(a, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                        .setTitle("$title – $name").setMessage(t("Nén ảnh có thể làm giảm chất lượng hình ảnh. ", "Compression may lower image quality. ") + note)
+                        .setPositiveButton(t("Bật", "Turn on")) { _, _ -> save() }
+                        .setNegativeButton(t("Huỷ", "Cancel"), null).show()
+                    else save()
+                }
+            }
+        }
         val sizes = listOf("1280x720", "1600x900", "1920x1080")
         line(t("Độ phân giải game", "Game resolution"), t("Cho game mở toàn màn hình. Cao hơn thì nét hơn nhưng nặng hơn.", "For full-screen games. Higher is sharper but slower."), choice(listOf("720p", "900p", "1080p"), sizes.indexOf(Store.screen(a))) { i -> Store.prefs(a).edit().putString("screen", sizes[i]).apply(); again() })
     }

@@ -265,7 +265,8 @@ static bool image_make(GTex *t, bool full, VkImage *h, GpuMem *mem) { // full: �
         i.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | (use & (G_MUTABLE | G_UAV) ? VK_IMAGE_CREATE_EXTENDED_USAGE_BIT : 0); t->mutable_fmt = true;
         if (!(use & G_MUTABLE)) i.pNext = &fl; // chỉ thêm dạng sRGB: nói rõ để driver còn giữ được nén khung
     }
-    if (d->vkCreateImage(d->h, &i, NULL, h) != VK_SUCCESS) return false;
+    const bool fixed_bc = !d->bc && e->usage == G_IMMUTABLE && e->use == G_SRV && bc_is(e->fmt);
+    if ((fixed_bc ? bc_immutable(d, &i, h) : d->vkCreateImage(d->h, &i, NULL, h)) != VK_SUCCESS) return false;
     VkMemoryDedicatedRequirements ded = { .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS }; VkMemoryRequirements2 r = { VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, &ded, { 0, 0, 0 } };
     VkImageMemoryRequirementsInfo2 mi = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2, NULL, *h }; d->vkGetImageMemoryRequirements2(d->h, &mi, &r);
     if (gpu_alloc(d, &r.memoryRequirements, MEM_GPU, false, ded.requiresDedicatedAllocation || (ded.prefersDedicatedAllocation && (e->use & (G_RT | G_DEPTH))), *h, VK_NULL_HANDLE, mem)) {
