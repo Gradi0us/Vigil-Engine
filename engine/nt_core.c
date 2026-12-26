@@ -765,6 +765,8 @@ static u32 vm_reset(u64 at, u64 size, bool undo) {
     return err;
 }
 
+extern u64 seh_guard_bytes(void); extern u32 seh_guard_set(u64 to, bool lock);
+static bool own_stack(u64 a, u64 e) { return self && a >= self->stack_low && e > a && e <= self->stack_high; } // ngăn xếp luôn cam kết sẵn, không nằm trong bảng vùng
 static u32 vm_alloc(u64 *addr, u64 size, u32 type, u32 prot) { // trả về mã lỗi Windows
     u64 at = *addr;
     if (!size || size > 0x7FFFFFFF0000ull || !prot_valid(prot)) return E_PARAM;
@@ -782,7 +784,8 @@ static u32 vm_alloc(u64 *addr, u64 size, u32 type, u32 prot) { // trả về mã
         else { if (type & MEM_COMMIT) { region_apply(r, 0, len / PG); ram_add(RAM_GAME, (i64)len); } *addr = (u64)p; }
     } else {
         u64 a = at & ~(PG - 1), e = round_up(at + size, PG); Region *r = region_at(a);
-        if (!r || e > r->base + r->size) err = E_BADADDR;
+        if (!r && own_stack(a, e)) *addr = a;
+        else if (!r || e > r->base + r->size) err = E_BADADDR;
         else {
             u64 fresh = 0; for (u64 i = (a - r->base) / PG, n = (e - r->base) / PG; i < n; i++) { fresh += !r->pg[i]; r->pg[i] = (u16)prot; }
             if (!region_apply(r, (a - r->base) / PG, (e - a) / PG)) err = E_MEMORY;
@@ -835,6 +838,10 @@ static u32 vm_free(u64 *addr, u64 *size, u32 type) {
     if (type == MEM_RELEASE && *size) return E_PARAM;
     LOCK(vm_mu);
     Region *r = region_at(at);
+    if (!r && type == MEM_DECOMMIT && *size && own_stack(at & ~(PG - 1), round_up(at + *size, PG))) { // Java trả lại trang canh trước khi luồng thoát
+        if (at < self->stack_low + (64 << 10)) seh_guard_set(at + *size, false);
+        UNLOCK(vm_mu); return 0;
+    }
     if (r && r->type == MEM_MAPPED) { UNLOCK(vm_mu); return E_PARAM; }
     if (!r || r->type != MEM_PRIVATE || ((type == MEM_RELEASE || !*size) && at - r->base >= PG)) { UNLOCK(vm_mu); return E_BADADDR; }
     u64 a = *size ? at & ~(PG - 1) : r->base, e = *size ? round_up(at + *size, PG) : r->base + r->size, base = r->base; bool exec = false;
@@ -866,7 +873,11 @@ u32 vm_protect(u64 at, u64 size, u32 prot, u32 *old) {
     LOCK(vm_mu);
     vm_generation++;
     Region *r = region_at(a);
-    if (r) {
+    if (!r && own_stack(a, e)) {
+        const u64 end = self->stack_low + seh_guard_bytes(); const bool lock = (prot & PAGE_GUARD) || !(prot_host(prot) & PROT_WRITE);
+        *old = PAGE_READWRITE | (a < end ? PAGE_GUARD : 0);
+        if (a < self->stack_low + (64 << 10)) seh_guard_set(e, lock); // chỉ đáy ngăn xếp mới khoá thật
+    } else if (r) {
         u64 i0 = (a - r->base) / PG, i1 = (e - r->base) / PG;
         if (e > r->base + r->size) err = E_BADADDR;
         for (u64 i = i0; !err && i < i1; i++) if (!r->pg[i]) err = E_BADADDR;
@@ -894,7 +905,7 @@ u32 vm_protect(u64 at, u64 size, u32 prot, u32 *old) {
 
 typedef struct { u64 base, alloc_base; u32 alloc_prot; u16 partition, pad; u64 size; u32 state, prot, type, pad2; } Mbi;
 _Static_assert(sizeof(Mbi) == 48, "MEMORY_BASIC_INFORMATION");
-extern u64 seh_guard_bytes(void);
+
 static bool vm_query(u64 at, Mbi *m) {
     memset(m, 0, sizeof *m);
     if (at >> 48) return false;
@@ -3532,6 +3543,9 @@ static u64 locale_info(Cpu *c, const NlsLoc *l, u32 t, void *o, i32 cap, bool w)
     char b[32], own[256]; const char *s = NULL; u32 id = t & 0xffff;
     if (!l) return fail(c, E_PARAM);
     if (nls_text(l, id, own, sizeof own)) s = own;
+    // Bảng mã đời cũ của ngôn ngữ này, không phải bảng mã đang dùng (GetACP): Java 8 hỏi chỗ này và không hiểu 65001.
+    if (l == us_loc() && (id == 0xB || id == 0x1004)) s = id == 0xB ? "437" : "1252";
+    if (s) {}
     else if (id >= 0x2A && id <= 0x30) s = day_name[(id - 0x2A + 1) % 7];
     else if (id >= 0x31 && id <= 0x37) { snprintf(b, sizeof b, "%.3s", day_name[(id - 0x31 + 1) % 7]); s = b; }
     else if (id >= 0x38 && id <= 0x43) s = month_name[id - 0x38];

@@ -1775,6 +1775,7 @@ static bool system_op(const Insn *i) {
         parity(0); logi(4, 2, 0, 0, 1); bfi(4, 1, 0, 2, 1);
         ubfx(3, RNZ, 30, 2); bfi(4, 1, 3, 6, 2); ubfx(3, RNZ, 28, 1); bfi(4, 1, 3, 11, 1);
         cpu_ld(2, 3, offsetof(Cpu, df)); bfi(4, 1, 3, 10, 1);
+        cpu_ld(2, 3, offsetof(Cpu, ef_id)); bfi(4, 1, 3, 18, 1); ubfx(3, 3, 1, 1); bfi(4, 1, 3, 21, 1);
         push(1);
         return true;
     case O_POPF:
@@ -1786,6 +1787,7 @@ static bool system_op(const Insn *i) {
         }
         nat = N_NONE; canon = true;
         ubfx(1, 0, 10, 1); cpu_st(2, 1, offsetof(Cpu, df));
+        ubfx(1, 0, 18, 1); ubfx(3, 0, 21, 1); bfi(4, 1, 3, 1, 1); cpu_st(2, 1, offsetof(Cpu, ef_id));
         return true;
     }
     return false;

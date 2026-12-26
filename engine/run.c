@@ -120,7 +120,7 @@ void run_init(void) {
 }
 
 // Khi không dịch được: chạy từng lệnh, giữ lệnh đã giải mã trong một bảng nhỏ của từng luồng.
-typedef struct { u64 rip; Insn i; } Decoded;
+typedef struct { u64 rip; Insn i; u8 raw[16]; } Decoded; // raw: byte gốc, để thấy chương trình tự sửa mã mà không báo (Java)
 enum { DECODED = 1 << 13, DECODED_JIT = 1 << 8 }; // có bộ dịch thì chỉ vài lệnh lẻ qua đây: 8192 ô là hơn nửa MB cho mỗi luồng
 static __thread Decoded *decoded;
 static __thread u32 decoded_epoch;
@@ -136,10 +136,10 @@ static void step(Cpu *c) {
         decoded_epoch = now;
     }
     Decoded *e = &decoded[(c->rip * 0x9e3779b97f4a7c15ull) >> 51 & (size - 1)];
-    if (!c->rip || e->rip != c->rip) { // 0 cũng là dấu ô trống, không được chạy lệnh cũ
+    if (!c->rip || e->rip != c->rip || memcmp(e->raw, (const void *)c->rip, e->i.len)) { // 0 cũng là dấu ô trống, không được chạy lệnh cũ
         e->rip = 0; // decode có thể vấp trang cấm và nhảy ra ngoài: không để lại ô nửa vời
         bool ok = decode((const u8 *)c->rip, c->rip, &e->i);
-        if (ok) e->rip = c->rip;
+        if (ok && e->i.len <= sizeof e->raw) { memcpy(e->raw, (const void *)c->rip, e->i.len); e->rip = c->rip; }
     }
     execute(c, &e->i, c->rip + e->i.len);
 }

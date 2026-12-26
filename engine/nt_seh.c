@@ -161,6 +161,14 @@ static bool guard_hit(u64 at) { // chạm trang canh: mở khóa
     *guard_at() = 2;
     return !mprotect((void *)self->stack_low, guard_size(), PROT_READ | PROT_WRITE);
 }
+// Chương trình tự khoá hay mở đáy ngăn xếp của chính nó (Java, Go...): dùng chung trang canh ở trên, nên chạm vào vẫn ra lỗi tràn ngăn xếp.
+u32 seh_guard_set(u64 to, bool lock);
+u32 seh_guard_set(u64 to, bool lock) { // trả về quyền cũ
+    const u32 was = *guard_at() == 1 ? 0x104 : 4;
+    if (lock) seh_guarantee(to - self->stack_low);
+    else if (was != 4 && !mprotect((void *)self->stack_low, guard_size(), PROT_READ | PROT_WRITE)) *guard_at() = 2;
+    return was;
+}
 static void guard_rearm(u64 sp) { if (*guard_at() == 2 && on_stack(sp) && sp - self->stack_low > guard_size() + 0x2000) guard_arm(); }
 
 // ---- lùi một khung ----

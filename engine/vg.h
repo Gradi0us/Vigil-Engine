@@ -47,6 +47,7 @@ typedef struct Cpu {
     _Atomic u32 in_api;        // đang ở trong một hàm C: trạng thái khách nằm yên trong Cpu
     u32 trap;                  // execute() ghi mã ngoại lệ Windows vào đây ngay trước raise(SIGILL): C000001D, C0000096, C000001E, C0000005, C0000409, 80000003, 80000004
     u32 af;                    // chỉ ở chế độ 32 bit: cờ AF của phép tính byte gần nhất, cho DAA, AAA...
+    u32 ef_id;                 // bit 0: cờ AC, bit 1: cờ ID của EFLAGS. Không tác dụng gì, nhưng Java và nhiều chương trình lật thử hai cờ này để biết CPU có CPUID không
 } Cpu;
 
 // Quy ước của Insn cho lệnh AVX và lệnh mới (decode.c điền, interp.c và jit.c đọc)

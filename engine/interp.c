@@ -108,11 +108,12 @@ static inline bool parity(const Cpu *c) { return !__builtin_parity(c->pf & 0xff)
 
 u32 cpu_eflags(const Cpu *c) {
     u32 f = c->nzcv;
-    return 0x202 | (f >> 29 & 1) | (u32)parity(c) << 2 | (f >> 30 & 1) << 6 | (f >> 31) << 7 | (c->df & 1) << 10 | (f >> 28 & 1) << 11;
+    return 0x202 | (f >> 29 & 1) | (u32)parity(c) << 2 | (f >> 30 & 1) << 6 | (f >> 31) << 7 | (c->df & 1) << 10 | (f >> 28 & 1) << 11 | (c->ef_id & 1) << 18 | (c->ef_id >> 1 & 1) << 21;
 }
 void cpu_set_eflags(Cpu *c, u32 f) {
     put_flags(c, f >> 7 & 1, f >> 6 & 1, f & 1, f >> 11 & 1, !(f >> 2 & 1));
     c->df = f >> 10 & 1;
+    c->ef_id = (f >> 18 & 1) | (f >> 21 & 1) << 1;
 }
 bool cpu_cond(const Cpu *c, int cc) {
     u32 f = c->nzcv;

@@ -28,6 +28,24 @@ static DWORD WINAPI stack_test(void *unused) {
     n = 0;
     CHECK(SetThreadStackGuarantee(&n) && n == 65536);
     if (!native) CHECK(VirtualQuery((void *)low, &m, sizeof m) == sizeof m && m.RegionSize >= n);
+    DWORD old = 0; // chương trình tự lo trang canh của mình, như Java
+    if (!native) {
+        CHECK(VirtualAlloc((void *)low, 16384, MEM_COMMIT, PAGE_READWRITE) == (void *)low);
+        CHECK(VirtualProtect((void *)low, 16384, PAGE_READWRITE, &old));
+        CHECK(VirtualQuery((void *)low, &m, sizeof m) == sizeof m && m.Protect == PAGE_READWRITE);
+        CHECK(VirtualProtect((void *)low, 16384, PAGE_READWRITE | PAGE_GUARD, &old) && old == PAGE_READWRITE);
+        CHECK(VirtualQuery((void *)low, &m, sizeof m) == sizeof m && (m.Protect & PAGE_GUARD));
+        CHECK(VirtualFree((void *)low, 16384, MEM_DECOMMIT));
+        CHECK(VirtualProtect((void *)low, 16384, PAGE_READWRITE | PAGE_GUARD, &old));
+    }
+    unsigned long long was, flip; // lật cờ AC (18) và ID (21): cách cũ để biết CPU có CPUID
+    __asm__ volatile("pushfq\npop %0\nmov %0, %1\nxor $0x240000, %1\npush %1\npopfq\npushfq\npop %1\npush %0\npopfq" : "=&r"(was), "=&r"(flip) : : "cc", "memory");
+    CHECK(((was ^ flip) & 0x240000) == 0x240000);
+    unsigned char *code = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE); // sửa mã không báo FlushInstructionCache
+    CHECK(code != NULL); memcpy(code, "\xb8\1\0\0\0\xc3", 6); int same = 1;
+    for (int i = 1; i < 200; i++) { *(volatile unsigned char *)(code + 1) = (unsigned char)i; same &= ((int (*)(void))code)() == i; }
+    CHECK(same); VirtualFree(code, 0, MEM_RELEASE);
+    char cp[8]; if (!native) { CHECK(GetLocaleInfoA(0x409, 0x1004, cp, sizeof cp) && !strcmp(cp, "1252")); }
     return 0;
 }
 // Khung lớn, ngoại lệ không tiếp tục được và điểm nhận do handler chỉ định.
