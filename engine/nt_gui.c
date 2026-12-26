@@ -96,8 +96,8 @@ API(user32_GetSystemMetrics) {
     screen_init();
     const int i = I32(0);
     switch (i) { case 0: case 16: case 78: return (u32)screen_w; case 1: case 79: return (u32)screen_h; case 17: return (u32)(screen_h - screen_top) - (screen_top ? 30 : 23); case 4: return screen_top ? 30 : 23; case 59: case 61: return (u32)screen_w + 16; case 60: return (u32)screen_h + 16; case 62: return (u32)(screen_h - screen_top) + 16; default: break; }
-    static const u8 v[93] = { [2] = 17, 17, 23, 1, 1, 3, 3, 17, 17, 32, 32, 32, 32, 20, [19] = 1, 17, 17, [28] = 136, 39, 36, 22, 4, 4, 136, 39, 4, 4, 75, 75, [43] = 5, [45] = 2, 2, 160, 28, 16, 16, 23, 22, 22, 19, 19, [57] = 160, 28,
-                              [63] = 3, [68] = 4, 4, [71] = 15, 15, [75] = 1, [80] = 1, 1, [91] = 1, 4 };
+    static const u8 v[93] = { [2] = 17, 17, 23, 1, 1, 3, 3, 17, 17, 32, 32, 32, 32, 20, [19] = 1, 17, 17, [28] = 136, 39, 36, 22, 8, 8, 136, 39, 4, 4, 75, 75, [43] = 5, [45] = 2, 2, 160, 28, 16, 16, 23, 22, 22, 19, 19, [57] = 160, 28,
+                              [63] = 3, [68] = 4, 4, [71] = 15, 15, [75] = 1, [80] = 1, 1, [91] = 1 };
     return i >= 0 && i < 93 ? v[i] : 0;
 }
 API(user32_GetSysColor) { u32 i = U32(0); return i < 31 ? sys_color[i] : 0; }

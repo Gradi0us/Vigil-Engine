@@ -86,6 +86,173 @@ static void t_memory(void) {
     HANDLE hp = HeapCreate(0, 0, 0); void *a = HeapAlloc(hp, 0, 100); R("heap.HeapSize", HeapSize(hp, 0, a)); R("heap.HeapSize(0)", HeapSize(hp, 0, HeapAlloc(hp, 0, 0))); R("heap.HeapValidate", HeapValidate(hp, 0, a)); B("heap.HeapReAlloc(in place, large)", HeapReAlloc(hp, HEAP_REALLOC_IN_PLACE_ONLY, a, 1 << 22)); B("heap.HeapReAlloc(NULL)", HeapReAlloc(hp, 0, NULL, 10)); B("heap.HeapAlloc(too large)", HeapAlloc(hp, 0, (SIZE_T)1 << 50)); R("heap.HeapFree(NULL)", HeapFree(hp, 0, NULL)); R("heap.HeapDestroy", HeapDestroy(hp)); R("heap.HeapDestroy(process)", HeapDestroy(GetProcessHeap()));
     HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, 20); R("heap.GlobalSize", GlobalSize(g)); R("heap.GlobalFlags", GlobalFlags(g)); B("heap.GlobalLock", GlobalLock(g)); R("heap.GlobalFlags(locked)", GlobalFlags(g)); R("heap.GlobalUnlock", GlobalUnlock(g)); R("heap.GlobalUnlock(again)", GlobalUnlock(g)); B("heap.GlobalFree", GlobalFree(g)); R("heap.GlobalSize(NULL)", GlobalSize(NULL)); R("heap.LocalSize(NULL)", LocalSize(NULL));
 }
+static void more_files(void) {
+    static const WCHAR *const paths[] = {
+        L"C:\\", L"C:\\foo\\.", L"C:\\foo\\..", L"C:\\foo\\..\\", L"C:\\foo\\..\\..\\bar",
+        L"C:\\a.\\b", L"C:\\a..\\b", L"C:\\a \\b. ", L"C:/foo//bar/", L"C:\\a\\...\\x",
+        L"C:\\a\\NUL", L"C:\\a\\CON", L"C:\\a\\nul.log", L"C:\\a\\file:stream",
+        L"\\\\srv\\share\\a\\..\\x", L"\\\\?\\C:\\a\\.\\x", L"\\\\.\\C:\\a\\..\\x"
+    };
+    char label[96]; WCHAR out[128];
+    for (unsigned i = 0; i < sizeof paths / sizeof *paths; i++) {
+        WCHAR *part = NULL;
+        DWORD n = GetFullPathNameW(paths[i], 128, out, &part);
+        printf("path.fullW(%u) = %lu, part %ld\n", i, n, n && n < 128 && part ? (long)(part - out) : -1L);
+        snprintf(label, sizeof label, "path.requiredW(%u)", i);
+        R(label, GetFullPathNameW(paths[i], 0, NULL, NULL));
+    }
+    WIN32_FILE_ATTRIBUTE_DATA data;
+    R("file.attributesW(root)", GetFileAttributesExW(L"C:\\", GetFileExInfoStandard, &data));
+    R("file.attributesW(bad level)", GetFileAttributesExW(L"C:\\", (GET_FILEEX_INFO_LEVELS)9, &data));
+    R("file.attributesW(invalid)", GetFileAttributesExW(L"C:\\a|b", GetFileExInfoStandard, &data));
+    R("file.attributesW(device)", GetFileAttributesExW(L"NUL", GetFileExInfoStandard, &data));
+    HANDLE h = CreateFileW(L"C:\\Windows\\System32\\kernel32.dll", GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    if (h != INVALID_HANDLE_VALUE) {
+        BYTE info[128]; DWORD read = 0; LARGE_INTEGER pos = { 0 };
+        R("file.readW(zero)", ReadFile(h, info, 0, &read, NULL));
+        R("file.readW(header)", ReadFile(h, info, 2, &read, NULL));
+        printf("file.header = %lu %d\n", read, read == 2 && info[0] == 'M' && info[1] == 'Z');
+        R("file.positionW", SetFilePointerEx(h, pos, &pos, FILE_CURRENT));
+        printf("file.offset = %lld\n", (long long)pos.QuadPart);
+        static const FILE_INFO_BY_HANDLE_CLASS cls[] = { FileBasicInfo, FileStandardInfo, FileNameInfo, FileAttributeTagInfo };
+        for (unsigned i = 0; i < sizeof cls / sizeof *cls; i++) {
+            snprintf(label, sizeof label, "file.info(%d,1)", (int)cls[i]);
+            R(label, GetFileInformationByHandleEx(h, cls[i], info, 1));
+            snprintf(label, sizeof label, "file.info(%d,128)", (int)cls[i]);
+            R(label, GetFileInformationByHandleEx(h, cls[i], info, sizeof info));
+        }
+        CloseHandle(h);
+    }
+    HANDLE rd, wr;
+    if (CreatePipe(&rd, &wr, NULL, 0)) {
+        DWORD count = 0; LARGE_INTEGER zero = { 0 };
+        R("pipe.peek(empty)", PeekNamedPipe(rd, NULL, 0, NULL, &count, NULL));
+        R("pipe.peek(write end)", PeekNamedPipe(wr, NULL, 0, NULL, &count, NULL));
+        R("pipe.position(current)", SetFilePointerEx(rd, zero, NULL, FILE_CURRENT));
+        R("pipe.position(end)", SetFilePointerEx(rd, zero, NULL, FILE_END));
+        R("pipe.size", GetFileSizeEx(rd, &zero));
+        CloseHandle(wr); CloseHandle(rd);
+    }
+    static const DWORD caps[] = { 0, 1, 4, 5, 6, 12 };
+    for (unsigned i = 0; i < sizeof caps / sizeof *caps; i++) {
+        char buf[16];
+        snprintf(label, sizeof label, "env.literalA(%lu)", caps[i]);
+        R(label, ExpandEnvironmentStringsA("game", buf, caps[i]));
+        snprintf(label, sizeof label, "env.literalW(%lu)", caps[i]);
+        R(label, ExpandEnvironmentStringsW(L"game", out, caps[i]));
+    }
+}
+
+static void more_registry(void) {
+    static const REGSAM masks[] = { KEY_QUERY_VALUE, KEY_READ, KEY_READ | KEY_WOW64_32KEY, KEY_READ | KEY_WOW64_64KEY };
+    for (unsigned i = 0; i < sizeof masks / sizeof *masks; i++) {
+        HKEY h = NULL; char label[64];
+        snprintf(label, sizeof label, "reg.openW(%lx)", masks[i]);
+        R(label, RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE", 0, masks[i], &h));
+        if (!h) continue;
+        DWORD cb = 0;
+        snprintf(label, sizeof label, "reg.queryW(missing,%lx)", masks[i]);
+        R(label, RegQueryValueExW(h, L"VigilMissing_A112", NULL, NULL, NULL, &cb));
+        snprintf(label, sizeof label, "reg.enumW(end,%lx)", masks[i]);
+        WCHAR name[64]; cb = 64;
+        R(label, RegEnumKeyExW(h, 1000000, name, &cb, NULL, NULL, NULL, NULL));
+        RegCloseKey(h);
+    }
+}
+
+static void more_text(void) {
+    char label[96], bytes[32]; WCHAR widebuf[32];
+    static const char *const utf[] = { "", "game", "\xc3\xa9", "\xe2\x82\xac", "\xf0\x9f\x8e\xae",
+        "\x80", "\xc0\xaf", "\xed\xa0\x80", "\xf4\x90\x80\x80", "\xe2\x82", "\xf0\x9f", "a\xff\x62" };
+    for (unsigned i = 0; i < sizeof utf / sizeof *utf; i++) {
+        snprintf(label, sizeof label, "text.utf8.size(%u)", i);
+        R(label, MultiByteToWideChar(CP_UTF8, 0, utf[i], -1, NULL, 0));
+        snprintf(label, sizeof label, "text.utf8.strict(%u)", i);
+        R(label, MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf[i], -1, widebuf, 32));
+        snprintf(label, sizeof label, "text.utf8.units(%u)", i);
+        int n = MultiByteToWideChar(CP_UTF8, 0, utf[i], -1, widebuf, 32);
+        wide(label, widebuf, n);
+    }
+    static const UINT pages[] = { 65001, 1252, 20127, 932, 936, 949, 950, 1200, 65000, 99999 };
+    for (unsigned i = 0; i < sizeof pages / sizeof *pages; i++) {
+        CPINFO ci;
+        snprintf(label, sizeof label, "text.cp.valid(%u)", pages[i]);
+        R(label, IsValidCodePage(pages[i]));
+        snprintf(label, sizeof label, "text.cp.info(%u)", pages[i]);
+        R(label, GetCPInfo(pages[i], &ci));
+        snprintf(label, sizeof label, "text.cp.encode(%u)", pages[i]);
+        int n = WideCharToMultiByte(pages[i], 0, L"A\u00e9\u0111\u3042", -1, bytes, 32, NULL, NULL);
+        hex(label, bytes, n > 0 && n <= 32 ? (size_t)n : 0);
+    }
+    static const WCHAR *const pairs[][2] = { { L"map2", L"map11" }, { L"a-b", L"ab" }, { L"it's", L"its" },
+        { L"01", L"1" }, { L"\uff41", L"a" }, { L"Game", L"game" }, { L"a\u0301", L"\u00e1" }, { L"a.b", L"ab" } };
+    static const DWORD flags[] = { 0, SORT_DIGITSASNUMBERS, SORT_STRINGSORT, NORM_IGNOREWIDTH, NORM_IGNORECASE | NORM_IGNORESYMBOLS };
+    for (unsigned i = 0; i < sizeof pairs / sizeof *pairs; i++) for (unsigned j = 0; j < sizeof flags / sizeof *flags; j++) {
+        snprintf(label, sizeof label, "text.sort(%u,%lx)", i, flags[j]);
+        R(label, CompareStringEx(L"en-US", flags[j], pairs[i][0], -1, pairs[i][1], -1, NULL, NULL, 0));
+    }
+    static const SYSTEMTIME dates[] = {
+        { 1601, 1, 0, 1, 0, 0, 0, 0 }, { 1979, 12, 0, 31, 23, 59, 59, 999 },
+        { 1980, 1, 0, 1, 0, 0, 0, 1 }, { 2000, 2, 0, 29, 23, 59, 59, 0 },
+        { 2100, 2, 0, 29, 0, 0, 0, 0 }, { 2107, 12, 0, 31, 23, 59, 59, 0 },
+        { 2020, 1, 0, 1, 0, 0, 2, 0 }, { 2020, 1, 0, 1, 0, 0, 2, 1 }
+    };
+    for (unsigned i = 0; i < sizeof dates / sizeof *dates; i++) {
+        FILETIME ft = { 0 }; WORD day = 0, tick = 0;
+        snprintf(label, sizeof label, "time.convert(%u)", i);
+        R(label, SystemTimeToFileTime(&dates[i], &ft));
+        snprintf(label, sizeof label, "time.dos.convert(%u)", i);
+        R(label, FileTimeToDosDateTime(&ft, &day, &tick));
+        printf("time.dos.bits(%u) = %04x %04x\n", i, day, tick);
+    }
+}
+
+static void more_window(void) {
+    static const int keys[] = { VK_HOME, VK_END, VK_UP, VK_DOWN, VK_RIGHT, VK_INSERT, VK_DELETE,
+        VK_PRIOR, VK_NEXT, VK_NUMPAD5, VK_NUMPAD9, VK_RSHIFT, VK_RMENU, VK_DIVIDE, VK_ESCAPE, VK_F12 };
+    for (unsigned i = 0; i < sizeof keys / sizeof *keys; i++) {
+        UINT sc = MapVirtualKeyW(keys[i], MAPVK_VK_TO_VSC_EX);
+        printf("key.scan(%x) = %x, reverse %x\n", keys[i], sc, MapVirtualKeyW(sc, MAPVK_VSC_TO_VK_EX));
+    }
+    static const RECT boxes[] = { { 0, 0, 5, 5 }, { 5, 5, 10, 10 }, { 2, 1, 2, 8 }, { 8, 8, 1, 1 },
+        { -5, -2, 7, 13 }, { 0, 0, 10, 10 }, { 2, 2, 8, 8 }, { -5, -5, 15, 15 } };
+    RECT base = { 0, 0, 10, 10 };
+    for (unsigned i = 0; i < sizeof boxes / sizeof *boxes; i++) {
+        RECT out = { 0 };
+        printf("rect.empty(%u) = %d\n", i, IsRectEmpty(&boxes[i]));
+        BOOL ok = SubtractRect(&out, &base, &boxes[i]);
+        printf("rect.subtract(%u) = %d [%ld %ld %ld %ld]\n", i, ok, out.left, out.top, out.right, out.bottom);
+        ok = IntersectRect(&out, &base, &boxes[i]);
+        printf("rect.intersect(%u) = %d [%ld %ld %ld %ld]\n", i, ok, out.left, out.top, out.right, out.bottom);
+    }
+    R("win.IsWindowUnicode(NULL)", IsWindowUnicode(NULL));
+    R("win.IsChild(NULL)", IsChild(NULL, NULL));
+    R("msg.InSendMessage", InSendMessage());
+    R("msg.InSendMessageEx", InSendMessageEx(NULL));
+}
+
+static void more_gdi(void) {
+    HRGN a = CreateRectRgn(0, 0, 10, 10), b = CreateRectRgn(4, 4, 14, 14), dest = CreateRectRgn(0, 0, 0, 0);
+    for (int op = RGN_AND; op <= RGN_COPY; op++) {
+        int kind = CombineRgn(dest, a, b, op);
+        printf("gdi.region(%d) = %d, bytes %lu\n", op, kind, GetRegionData(dest, 0, NULL));
+        printf("gdi.contains(%d) = %d %d %d %d\n", op, PtInRegion(dest, 0, 0), PtInRegion(dest, 4, 4),
+            PtInRegion(dest, 10, 10), PtInRegion(dest, 14, 14));
+    }
+    DeleteObject(dest); DeleteObject(b); DeleteObject(a);
+}
+
+static void more_net(void) {
+    static const char *const input[] = { "0.0.0.0", "127.0.0.1", "255.255.255.255", "01.02.03.04",
+        "0x7f000001", "127.1", "127.0.1", "1.2.3.4 ", "1.2.3.4:80", "::1", "2001:db8::1", "::ffff:192.0.2.1", "1::2::3" };
+    for (unsigned i = 0; i < sizeof input / sizeof *input; i++) {
+        struct in_addr v4; struct in6_addr v6;
+        printf("net.pton4(%u) = %d\n", i, inet_pton(AF_INET, input[i], &v4));
+        printf("net.pton6(%u) = %d\n", i, inet_pton(AF_INET6, input[i], &v6));
+    }
+}
+
 static void t_files(void) {
     WIN32_FIND_DATAA fd; char b[300]; DWORD n = 0; WCHAR w[300]; LARGE_INTEGER li;
     static const char *const open[] = { "", " ", "khong-co", "khong-co\\tep", "C:\\", "C:\\Windows", "C:\\Windows\\", "C:\\khong\\co\\tep", "Z:\\khong", "a|b", "a*b", "a?b", "con", "nul", "NUL.txt", "C:\\Windows\\win.ini ", "C:\\Windows\\win.ini.", "C:\\Windows\\win.ini\\", "C:\\Windows\\win.ini\\x", "\\\\.\\khongco", "\\\\?\\C:\\Windows\\khongco" };
@@ -105,6 +272,7 @@ static void t_files(void) {
     HANDLE rd, wr; R("pipe.CreatePipe", CreatePipe(&rd, &wr, NULL, 0)); R("pipe.GetFileType", GetFileType(rd)); n = 9; R("pipe.WriteFile(0)", WriteFile(wr, "", 0, &n, NULL)); WriteFile(wr, "abc", 3, &n, NULL); DWORD avail = 0; R("pipe.PeekNamedPipe", PeekNamedPipe(rd, NULL, 0, NULL, &avail, NULL)); printf("pipe.available = %lu\n", avail); R("pipe.SetFilePointer", (int)SetFilePointer(rd, 0, NULL, FILE_BEGIN)); CloseHandle(wr); R("pipe.ReadFile(data left)", ReadFile(rd, b, 9, &n, NULL)); printf("pipe.read = %lu\n", n); R("pipe.ReadFile(broken)", ReadFile(rd, b, 9, &n, NULL)); printf("pipe.read = %lu\n", n); R("pipe.PeekNamedPipe(broken)", PeekNamedPipe(rd, NULL, 0, NULL, &avail, NULL)); CloseHandle(rd);
     B("pipe.CreateFile(missing pipe)", CreateFileA("\\\\.\\pipe\\vigilkhongco", GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL) != INVALID_HANDLE_VALUE); R("pipe.WaitNamedPipe(missing)", WaitNamedPipeA("\\\\.\\pipe\\vigilkhongco", 1));
     R("env.GetEnvironmentVariable(missing)", GetEnvironmentVariableA("VIGILKHONG", b, 9)); R("env.SetEnvironmentVariable(a=b)", SetEnvironmentVariableA("a=b", "x")); R("env.SetEnvironmentVariable(empty)", SetEnvironmentVariableA("", "x")); R("env.SetEnvironmentVariable(remove missing)", SetEnvironmentVariableA("VIGILKHONG", NULL)); SetEnvironmentVariableA("VIGILTRONG", ""); R("env.GetEnvironmentVariable(empty value)", GetEnvironmentVariableA("VIGILTRONG", b, 9)); SetEnvironmentVariableA("VT", "12345"); R("env.Expand", ExpandEnvironmentStringsA("[%VT%%khongco%]", b, 300)); printf("env.expanded [%s]\n", b); R("env.Expand(short)", ExpandEnvironmentStringsA("%VT%", b, 3)); R("env.ExpandW(short)", ExpandEnvironmentStringsW(L"%VT%", w, 3));
+    more_files();
 }
 static void t_modules(void) {
     char b[300]; HMODULE k = GetModuleHandleA("kernel32"); B("mod.GetModuleHandle(kernel32)", k); B("mod.GetModuleHandle(KERNEL32.DLL)", GetModuleHandleA("KERNEL32.DLL")); B("mod.GetModuleHandle(missing)", GetModuleHandleA("khongco.dll")); B("mod.GetModuleHandle(kernel32.)", GetModuleHandleA("kernel32."));
@@ -119,6 +287,7 @@ static void t_registry(void) {
     if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", 0, KEY_READ, &k) == 0) {
         n = sizeof b; R("reg.Query(missing)", RegQueryValueExA(k, "VigilKhong", NULL, &t, (BYTE *)b, &n)); n = 2; R("reg.Query(short)", RegQueryValueExA(k, "SystemRoot", NULL, &t, (BYTE *)b, &n)); printf("reg.need = %lu, type %lu\n", n, t); R("reg.Query(no size)", RegQueryValueExA(k, "SystemRoot", NULL, &t, (BYTE *)b, NULL)); n = sizeof b; R("reg.GetValue(type)", RegGetValueA(k, NULL, "SystemRoot", RRF_RT_REG_DWORD, &t, b, &n)); n = sizeof b; R("reg.GetValue", RegGetValueA(k, NULL, "SystemRoot", RRF_RT_REG_SZ, &t, b, &n)); printf("reg.size = %lu, type %lu\n", n, t); R("reg.SetValue(read only key)", RegSetValueExA(k, "Vigil", 0, REG_DWORD, (BYTE *)&n, 4)); R("reg.DeleteValue(read only key)", RegDeleteValueA(k, "Vigil")); n = 1; R("reg.EnumKey(short)", RegEnumKeyExA(k, 0, b, &n, NULL, NULL, NULL, NULL)); n = sizeof b; R("reg.EnumKey(past end)", RegEnumKeyExA(k, 1000000, b, &n, NULL, NULL, NULL, NULL)); RegCloseKey(k);
     }
+    more_registry();
 }
 static void t_text(void) {
     WCHAR w[64]; char b[64]; int n;
@@ -132,6 +301,7 @@ static void t_text(void) {
     R("text.LocaleNameToLCID(vi-VN)", LocaleNameToLCID(L"vi-VN", 0)); R("text.LocaleNameToLCID(xx)", LocaleNameToLCID(L"xx-khong", 0)); R("text.IsValidLocaleName(zh-Hans-CN)", IsValidLocaleName(L"zh-Hans-CN")); static const DWORD er[] = { 0, 2, 5, 87, 122, 126, 183, 997, 1400, 0x80004005, 0x80070002, 99999 }; for (unsigned i = 0; i < sizeof er / sizeof *er; i++) { char t[64], m[300] = ""; SetLastError(UNSET); n = FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, er[i], 0x409, m, 300, NULL); snprintf(t, sizeof t, "text.FormatMessage(%lx)", er[i]); while (n > 0 && (m[n - 1] == '\n' || m[n - 1] == '\r')) m[--n] = 0; printf("%s = [%s] | %d\n", t, m, n ? 0 : (int)GetLastError()); }
     DWORD_PTR ins[] = { (DWORD_PTR)"mot", 42 }; char m[100] = ""; n = FormatMessageA(FORMAT_MESSAGE_FROM_STRING | FORMAT_MESSAGE_ARGUMENT_ARRAY, "%1!-6s!|%2!05d!%% %n%0x", 0, 0, m, 100, (va_list *)ins); hex("text.FormatMessage(insert)", m, n);
     n = wsprintfA(b, "%05d|%-5s|%x|%#X|%c|%5.2s|%lu|%i", -42, "ab", 255, 255, 'z', "abc", 4000000000ul, 7); printf("text.wsprintf %d [%s]\n", n, b); R("text.lstrcmpi", lstrcmpiA("abc", "ABD")); R("text.lstrlen(NULL)", lstrlenA(NULL)); R("text.MulDiv(1,1,0)", MulDiv(1, 1, 0)); R("text.MulDiv(7,3,2)", MulDiv(7, 3, 2)); R("text.MulDiv(-7,3,2)", MulDiv(-7, 3, 2));
+    more_text();
 }
 static LRESULT CALLBACK wp(HWND h, UINT m, WPARAM w, LPARAM l) { static int depth; if (depth++ == 0 && m != WM_GETICON && m < WM_USER) printf("  msg %04x\n", m); LRESULT r = DefWindowProcA(h, m, w, l); depth--; return r; }
 static void t_window(void) {
@@ -147,15 +317,18 @@ static void t_window(void) {
     RECT a = { 0, 0, 10, 10 }, b = { 10, 0, 20, 10 }, o; R("rect.IntersectRect(touch)", IntersectRect(&o, &a, &b)); printf("rect %ld %ld %ld %ld\n", o.left, o.top, o.right, o.bottom); R("rect.UnionRect", UnionRect(&o, &a, &b)); printf("rect %ld %ld %ld %ld\n", o.left, o.top, o.right, o.bottom); R("rect.PtInRect(edge)", PtInRect(&a, (POINT){ 10, 5 }));
     static const int sm[] = { SM_CXBORDER, SM_CYCAPTION, SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYMENU, SM_CXVSCROLL, SM_CXICON, SM_CXSMICON, SM_CXCURSOR, SM_CXMINTRACK, SM_CYMINTRACK, SM_CXDOUBLECLK, SM_CXDRAG, SM_CXEDGE, SM_CMOUSEBUTTONS, SM_SLOWMACHINE, SM_CLEANBOOT, 9999 }; for (unsigned i = 0; i < sizeof sm / sizeof *sm; i++) printf("win.GetSystemMetrics(%d) = %d\n", sm[i], GetSystemMetrics(sm[i]));
     static const int vk[] = { 'A', VK_RETURN, VK_SPACE, VK_LEFT, VK_F5, VK_LSHIFT, VK_RCONTROL, VK_OEM_1, VK_NUMPAD0, VK_LWIN }; for (unsigned i = 0; i < sizeof vk / sizeof *vk; i++) { printf("key.%02x: scan %x, ex %x, char %x", vk[i], MapVirtualKeyA(vk[i], MAPVK_VK_TO_VSC), MapVirtualKeyA(vk[i], MAPVK_VK_TO_VSC_EX), MapVirtualKeyA(vk[i], MAPVK_VK_TO_CHAR)); char n[40] = ""; UINT sc = MapVirtualKeyA(vk[i], MAPVK_VK_TO_VSC); GetKeyNameTextA((LONG)sc << 16, n, 40); printf(", name [%s]\n", n); }
+    more_window();
 }
 static void t_gdi(void) {
     HDC dc = CreateCompatibleDC(NULL); BITMAPINFO bi = { 0 }; bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = 16; bi.bmiHeader.biHeight = -16; bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; DWORD *px = NULL; HBITMAP bm = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, (void **)&px, NULL, 0); HGDIOBJ old = SelectObject(dc, bm);
     R("gdi.DeleteObject(selected)", DeleteObject(bm)); R("gdi.DeleteObject(NULL)", DeleteObject(NULL)); R("gdi.SelectObject(NULL)", (INT_PTR)SelectObject(dc, NULL)); R("gdi.GetDeviceCaps(BITSPIXEL)", GetDeviceCaps(dc, BITSPIXEL)); R("gdi.SetPixel", SetPixel(dc, 3, 3, 0x112233)); R("gdi.SetPixel(outside)", (int)SetPixel(dc, 99, 3, 0x112233)); R("gdi.GetPixel(outside)", (int)GetPixel(dc, 99, 3)); R("gdi.SetBkMode(9)", SetBkMode(dc, 9)); R("gdi.SetTextColor", SetTextColor(dc, 0xffffff)); R("gdi.GetStockObject(99)", (INT_PTR)GetStockObject(99)); R("gdi.DeleteObject(stock)", DeleteObject(GetStockObject(BLACK_BRUSH)));
     RECT r = { 2, 2, 9, 7 }; HBRUSH br = CreateSolidBrush(0x0000ff); FillRect(dc, &r, br); SelectObject(dc, GetStockObject(NULL_BRUSH)); MoveToEx(dc, 0, 15, NULL); SelectObject(dc, GetStockObject(WHITE_PEN)); LineTo(dc, 9, 10); Rectangle(dc, 10, 1, 15, 6); Ellipse(dc, 8, 8, 16, 16); InvertRect(dc, &(RECT){ 0, 0, 2, 2 }); GdiFlush(); if (px) for (int y = 0; y < 16; y++) { printf("gdi.row %2d:", y); for (int x = 0; x < 16; x++) printf(" %06lx", px[y * 16 + x]); putchar('\n'); }
     HRGN a = CreateRectRgn(0, 0, 10, 10), b = CreateRectRgn(5, 5, 20, 20); R("gdi.CombineRgn(OR)", CombineRgn(a, a, b, RGN_OR)); R("gdi.CombineRgn(XOR self)", CombineRgn(b, b, b, RGN_XOR)); R("gdi.GetRegionData(size)", GetRegionData(a, 0, NULL)); GetRgnBox(a, &r); printf("gdi.box %ld %ld %ld %ld\n", r.left, r.top, r.right, r.bottom); SelectObject(dc, old); DeleteObject(bm); R("gdi.DeleteDC", DeleteDC(dc)); R("gdi.DeleteDC(again)", DeleteDC(dc)); B("gdi.CreateDIBSection(24 bit)", (bi.bmiHeader.biBitCount = 24, CreateDIBSection(NULL, &bi, 0, (void **)&px, NULL, 0))); B("gdi.CreateDIBSection(13 bit)", (bi.bmiHeader.biBitCount = 13, CreateDIBSection(NULL, &bi, 0, (void **)&px, NULL, 0)));
+    more_gdi();
 }
 static void t_net(void) {
     WSADATA d; R("net.socket(before startup)", (int)socket(AF_INET, SOCK_STREAM, 0)); R("net.WSAStartup(9.9)", WSAStartup(0x0909, &d)); printf("net.version %x high %x\n", d.wVersion, d.wHighVersion); R("net.closesocket(bad)", closesocket((SOCKET)0x7ffc)); R("net.socket(bad family)", (int)socket(99, SOCK_STREAM, 0)); R("net.socket(bad type)", (int)socket(AF_INET, 77, 0)); SOCKET s = socket(AF_INET, SOCK_STREAM, 0); char b[8]; int n = 4; R("net.recv(not connected)", recv(s, b, 8, 0)); R("net.send(not connected)", send(s, b, 8, 0)); struct sockaddr_in a = { 0 }; int al = sizeof a; R("net.getsockname(unbound)", getsockname(s, (void *)&a, &al)); R("net.getpeername", getpeername(s, (void *)&a, &al)); R("net.listen(unbound)", listen(s, 1)); R("net.accept(not listening)", (int)accept(s, NULL, NULL)); R("net.getsockopt(SO_TYPE)", getsockopt(s, SOL_SOCKET, SO_TYPE, b, &n)); printf("net.type %d len %d\n", *(int *)b, n); n = 1; R("net.getsockopt(short)", getsockopt(s, SOL_SOCKET, SO_RCVTIMEO, b, &n)); R("net.setsockopt(bad)", setsockopt(s, SOL_SOCKET, 0x7777, b, 4)); R("net.ioctlsocket(bad)", ioctlsocket(s, 0x1234, (u_long *)b)); fd_set f; FD_ZERO(&f); struct timeval tv = { 0, 1000 }; R("net.select(empty)", select(0, &f, NULL, NULL, &tv)); closesocket(s); R("net.recv(closed)", recv(s, b, 8, 0));
+    more_net();
     R("net.inet_addr(1.2)", inet_addr("1.2")); R("net.inet_addr(bad)", inet_addr("1.2.3.256")); R("net.inet_pton(1.2)", inet_pton(AF_INET, "1.2", b)); struct addrinfo *ai = NULL, hi = { 0 }; hi.ai_flags = AI_NUMERICHOST; R("net.getaddrinfo(numeric only)", getaddrinfo("khong.invalid", NULL, &hi, &ai)); R("net.WSACleanup", WSACleanup()); R("net.WSACleanup(again)", WSACleanup());
 }
 typedef LONG (NTAPI *Fn)(); typedef struct { USHORT len, max; WCHAR *buf; } Ustr;

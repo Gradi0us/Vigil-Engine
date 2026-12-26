@@ -8,3 +8,7 @@ win.GetSystemMetrics(43)
 win.PeekMessage(posted before quit)
 # DLL chỉ có khi máy cài thêm (vulkan-1 theo driver)
 dll.vulkan-1
+# Máy ghi không có ổ Z. Engine ánh xạ Z tới / để chạy game bên ngoài ổ C ảo, nên thiếu tệp tại gốc trả 2.
+file.CreateFile(Z:\khong)
+file.GetFileAttributes(Z:\khong)
+file.FindFirstFile(Z:\khong)
