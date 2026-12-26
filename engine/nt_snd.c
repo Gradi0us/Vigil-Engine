@@ -2143,6 +2143,31 @@ static const char *wo_error(u32 e) {
     }
     return "Undefined external error.";
 }
+static u32 midi_error(Cpu *c, bool wide) {
+    static const char *const midi[] = {
+        "The MIDI header was not prepared.", "MIDI data is still playing.",
+        "The MIDI device is not ready.", "The MIDI device is not a synthesizer.",
+        "The MIDI device is already connected.", "The MIDI device is not connected.",
+        "The MIDI device is already open.", "The MIDI operation had no effect."
+    };
+    u32 code = U32(0), cap = U32(2);
+    if (!arg(c, 1)) return 11;
+    if (!cap) return 0;
+    const char *msg = code < 22 ? wo_error(code) :
+        code >= 64 && code < 72 ? midi[code - 64] : NULL;
+    if (wide) {
+        u16 *out = P(u16, 1);
+        size_t n = msg ? strlen(msg) : 0;
+        if (n >= cap) n = cap - 1;
+        for (size_t i = 0; i < n; i++) out[i] = (u8)msg[i];
+        out[n] = 0;
+    } else snprintf(P(char, 1), cap, "%s", msg ? msg : "");
+    return msg ? 0 : 9; // MMSYSERR_BADERRNUM
+}
+F(midiInGetErrorTextA) { return midi_error(c, false); }
+F(midiInGetErrorTextW) { return midi_error(c, true); }
+F(midiOutGetErrorTextA) { return midi_error(c, false); }
+F(midiOutGetErrorTextW) { return midi_error(c, true); }
 F(waveOutGetErrorTextA) { if (!P(char, 1) || !U32(2)) return 11; snprintf(P(char, 1), U32(2), "%s", wo_error(U32(0))); return 0; }
 F(waveOutGetErrorTextW) { if (!P(u16, 1) || !U32(2)) return 11; a2w(wo_error(U32(0)), -1, P(u16, 1), U32(2)); return 0; }
 
@@ -2218,6 +2243,7 @@ const Api api_snd[] = {
     A("dsound", DirectSoundCaptureEnumerateA) A("dsound", DirectSoundCaptureEnumerateW) A("dsound", DirectSoundFullDuplexCreate) A("dsound", GetDeviceID)
     AV(AvSetMmThreadCharacteristicsA) AV(AvSetMmThreadCharacteristicsW) AV(AvSetMmMaxThreadCharacteristicsA) AV(AvSetMmMaxThreadCharacteristicsW) AV(AvRevertMmThreadCharacteristics) AV(AvSetMmThreadPriority) AV(AvQuerySystemResponsiveness)
     W(waveOutOpen) W(waveOutPrepareHeader) W(waveOutUnprepareHeader) W(waveOutWrite) W(waveOutPause) W(waveOutRestart) W(waveOutReset) W(waveOutBreakLoop) W(waveOutClose) W(waveOutGetPosition) W(waveOutGetVolume) W(waveOutSetVolume)
+    W(midiInGetErrorTextA) W(midiInGetErrorTextW) W(midiOutGetErrorTextA) W(midiOutGetErrorTextW)
     W(waveOutSetPlaybackRate) W(waveOutGetPlaybackRate) W(waveOutSetPitch) W(waveOutGetPitch) W(waveOutGetNumDevs) W(waveOutGetID) W(waveOutMessage) W(waveOutGetDevCapsA) W(waveOutGetDevCapsW) W(waveOutGetErrorTextA) W(waveOutGetErrorTextW)
     W(PlaySoundA) W(PlaySoundW) { "winmm", "PlaySound", f_PlaySoundA, NULL }, W(sndPlaySoundA) W(sndPlaySoundW)
     { NULL, NULL, NULL, NULL }

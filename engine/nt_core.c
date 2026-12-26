@@ -854,6 +854,7 @@ u32 vm_protect(u64 at, u64 size, u32 prot, u32 *old) {
 
 typedef struct { u64 base, alloc_base; u32 alloc_prot; u16 partition, pad; u64 size; u32 state, prot, type, pad2; } Mbi;
 _Static_assert(sizeof(Mbi) == 48, "MEMORY_BASIC_INFORMATION");
+extern u64 seh_guard_bytes(void);
 static bool vm_query(u64 at, Mbi *m) {
     memset(m, 0, sizeof *m);
     if (at >> 48) return false;
@@ -862,7 +863,14 @@ static bool vm_query(u64 at, Mbi *m) {
     int i = region_pos(a); Region *r = i >= 0 && a - regions[i]->base < regions[i]->size ? regions[i] : NULL;
     u64 next = i + 1 < region_n ? regions[i + 1]->base : 0x7FFFFFFF0000ull;
     Module *mod = module_at(a);
-    if (r) {
+    if (self && a >= self->stack_low && a < self->stack_high) {
+        u64 end = self->stack_low + seh_guard_bytes();
+        m->alloc_base = self->stack_low;
+        m->alloc_prot = PAGE_READWRITE;
+        m->prot = PAGE_READWRITE | (a < end ? PAGE_GUARD : 0);
+        m->size = (a < end ? end : self->stack_high) - a;
+        m->state = MEM_COMMIT; m->type = MEM_PRIVATE;
+    } else if (r) {
         u64 k = (a - r->base) / PG, n = r->size / PG, j = k + 1; u32 p = page_prot(r, a);
         while (j < n && (r->pg[j] == r->pg[k]) && (!mod || page_prot(r, r->base + j * PG) == p)) j++;
         m->alloc_base = mod ? mod->base : r->base; m->alloc_prot = mod ? 0x80 : r->alloc; m->size = (j - k) * PG;
@@ -870,8 +878,6 @@ static bool vm_query(u64 at, Mbi *m) {
     } else if (mod) {
         m->alloc_base = mod->base; m->alloc_prot = 0x80; m->state = MEM_COMMIT; m->type = MEM_IMAGE; m->size = PG;
         m->prot = module_prot(mod, a, &m->size);
-    } else if (self && a >= self->stack_low && a < self->stack_high) {
-        m->alloc_base = self->stack_low; m->alloc_prot = m->prot = PAGE_READWRITE; m->size = self->stack_high - a; m->state = MEM_COMMIT; m->type = MEM_PRIVATE;
     } else {
         u8 v; u64 hp = host_page();
         if (mincore((void *)(a & ~(hp - 1)), hp, (void *)&v) == 0 || errno == EAGAIN) { // bộ nhớ của máy, ví dụ từ malloc
@@ -3747,7 +3753,9 @@ F(SystemFunction036) { random_fill(P(void, 0), U32(1)); return 1; }
 F(ProcessPrng) { random_fill(P(void, 0), arg(c, 1)); return 1; }
 
 #include "nt_core_crypt.h"
+#include "nt_thieu.h"
 #include "nt_core_sec.h"
+#include "nt_core_authz.h"
 // Handle tăng dần để không dùng lại đăng ký vừa đóng.
 typedef struct EventReg {
     struct EventReg *next;
@@ -4617,7 +4625,7 @@ F(checked_GetCurrencyFormatEx) {
 #define E2(n) E(n##A) E(n##W)
 #define ZW(n) { "ntdll", "Zw" #n, f_Nt##n, NULL },
 const Api api_core[] = {
-    K(CloseHandle) K(DuplicateHandle) K(GetHandleInformation) K(SetHandleInformation) K(CompareObjectHandles) K(VirtualAlloc) K(VirtualAllocEx) K(VirtualAlloc2) K(VirtualFree) K(VirtualFreeEx) K(VirtualProtect)
+    K(CloseHandle) K(DuplicateHandle) K(GetHandleInformation) K(SetHandleInformation) K(CompareObjectHandles) K(VirtualAlloc) K(VirtualAllocEx) K(VirtualAlloc2) { "kernel32", "VirtualAlloc2FromApp", f_VirtualAlloc2, NULL }, K(VirtualFree) K(VirtualFreeEx) K(VirtualProtect)
     K(VirtualProtectEx) K(VirtualQuery) K(VirtualQueryEx) K(VirtualLock) K(VirtualUnlock) K(PrefetchVirtualMemory) K(FlushInstructionCache) K(GetLargePageMinimum) K(GetWriteWatch) K(ResetWriteWatch)
     K(ReadProcessMemory) K(WriteProcessMemory) K(IsBadReadPtr) K(IsBadWritePtr) K(IsBadCodePtr) K(IsBadStringPtrA) K(IsBadStringPtrW) K(GetProcessHeap) K(GetProcessHeaps) K(HeapCreate) K(HeapDestroy)
     K(HeapAlloc) K(HeapReAlloc) K(HeapFree) K(HeapSize) K(HeapValidate) K(HeapCompact) K(HeapLock) K(HeapUnlock) K(HeapWalk) K(HeapSetInformation) K(HeapQueryInformation) K(GlobalAlloc)
@@ -4686,6 +4694,7 @@ const Api api_core[] = {
     V2(RegisterEventSource) V(DeregisterEventSource) V2(ReportEvent) V(EventRegister) V(EventUnregister) V(EventWrite) V(EventWriteTransfer) V(EventSetInformation)
     V(EventEnabled) V(EventProviderEnabled) V(EventActivityIdControl)
     U2(GetUserNameEx)
+    K(GetProcessMemoryInfo) K2(GetMappedFileName) K2(GetProcessImageFileName)
     I(GetProcessMemoryInfo) I(EnumProcessModules) I(EnumProcessModulesEx) I(EnumProcesses) I2(GetModuleBaseName) I2(GetModuleFileNameEx) I2(GetMappedFileName) I(GetModuleInformation)
     I2(GetProcessImageFileName) I(EmptyWorkingSet) I(GetPerformanceInfo)
     KP(GetProcessMemoryInfo) KP(EnumProcessModules) KP(EnumProcessModulesEx) KP(EnumProcesses) KP2(GetModuleBaseName) KP2(GetModuleFileNameEx) KP2(GetMappedFileName) KP(GetModuleInformation)
@@ -4717,6 +4726,7 @@ const Api api_core[] = {
     REG_TABLE
     CRYPT_TABLE
     SEC_TABLE
+    AUTHZ_TABLE
     EXT_TABLE
     SHELL_TABLE
     MORE_TABLE

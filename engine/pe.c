@@ -188,7 +188,7 @@ static const char *api_set_host(const char *n) {
 // DLL tích hợp có tên khác, hoặc gộp hàm của nhiều bảng: tên tệp -> các tên trong bảng API
 static const char *const alias[][2] = {
     { "kernelbase", "kernelbase kernel32 advapi32 shlwapi version ole32 shcore" }, { "kernel32", "kernel32 version" }, { "sechost", "advapi32" }, { "cryptbase", "advapi32" }, { "cryptsp", "advapi32" }, { "ntmarta", "advapi32" },
-    { "msvcrt", "crt vcruntime140" }, { "ucrtbase", "crt vcruntime140" }, { "ucrtbased", "crt vcruntime140" }, { "msvcr120", "crt vcruntime140" }, { "msvcr110", "crt vcruntime140" }, { "msvcr100", "crt vcruntime140" }, { "msvcr90", "crt vcruntime140" }, { "msvcr80", "crt vcruntime140" },
+    { "msvcrt", "crt vcruntime140" }, { "ucrtbase", "crt vcruntime140" }, { "ucrtbased", "crt vcruntime140" }, { "msvcr120", "msvcr120 crt vcruntime140" }, { "msvcr110", "crt vcruntime140" }, { "msvcr100", "crt vcruntime140" }, { "msvcr90", "crt vcruntime140" }, { "msvcr80", "crt vcruntime140" },
     { "vcruntime140", "vcruntime140 vcruntime140_1 crt" }, { "vcruntime140_1", "vcruntime140_1 vcruntime140" }, { "combase", "combase ole32" }, { "ole32", "ole32 combase" }, { "wintypes", "wintypes combase" }, { "coml2", "ole32" }, { "rpcrt4", "rpcrt4" },
     { "gdi32full", "gdi32" }, { "win32u", "win32u" }, { "xinput1_3", "xinput1_4" }, { "xinput1_2", "xinput1_4" }, { "xinput1_1", "xinput1_4" }, { "sspicli", "secur32" }, { "shfolder", "shell32" }, { "normaliz", "kernel32" }, { "synchronization", "kernel32" },
     { "shcore", "shcore shlwapi shell32" }, { "windows.storage", "shell32" }, { "winmmbase", "winmm" }, { "dbgcore", "dbgcore dbghelp" }, { "userenv", "userenv" }, { "cfgmgr32", "cfgmgr32" }, { "powrprof", "powrprof" }, { "avrt", "avrt" }, { "wsock32", "wsock32 ws2_32" },
@@ -327,7 +327,24 @@ static u64 forwarded(const char *text, int depth) {
 // Tìm đúng trong DLL được hỏi. Biến xuất của thư viện C nằm ngoài ảnh nên không có trong bảng xuất: tìm riêng.
 u64 module_proc(Module *m, const char *name, u32 ordinal) {
     u64 v = find_export(m, name, ordinal, -1, 0);
-    if (v || !m->builtin || !name) return v;
+    if (v || !name) return v;
+    if (!m->builtin) {
+        if (!IMG(m)->key) return 0;
+        // Hai tên ABI cùng trỏ tới một biến trong ảnh C++ nhúng.
+        if (!strcmp(name, "?_Raise_handler@std@@3P6AXAEBVexception@stdext@@@ZEA"))
+            return find_export(m, "?_Raise_handler@std@@3P6AXAEBVexception@1@@ZEA", 0, -1, 0);
+        return api_address(IMG(m)->key, name);
+    }
+    if (!strcmp(m->name, "msvcr120.dll") && name[0] == '?') {
+        const char *lib = strstr(name, "@Concurrency@@") ? "concrt140" :
+            !strncmp(name, "?__ExceptionPtr", 15) ? "vgcpp140" : NULL;
+        if (lib && strlen(name) < 280) {
+            char target[300];
+            snprintf(target, sizeof target, "%s.%s", lib, name);
+            v = forwarded(target, 1);
+            if (v) return v;
+        }
+    }
     for (const char *k = IMG(m)->key; *k;) {
         size_t n = strcspn(k, " "); Slot *s = slot_find(k, n, name);
         if (s && !s->a->fn) return (u64)s->a->data;
@@ -394,7 +411,7 @@ static const struct { const char *dll, *names; } ordinals[] = { // "số Tên", 
         "17 SafeArrayGetDim 18 SafeArrayGetElemsize 19 SafeArrayGetUBound 20 SafeArrayGetLBound 21 SafeArrayLock 22 SafeArrayUnlock 23 SafeArrayAccessData 24 SafeArrayUnaccessData 25 SafeArrayGetElement 26 SafeArrayPutElement 27 SafeArrayCopy 28 DispGetParam 29 DispGetIDsOfNames 30 DispInvoke 31 CreateDispTypeInfo "
         "32 CreateStdDispatch 33 RegisterActiveObject 34 RevokeActiveObject 35 GetActiveObject 36 SafeArrayAllocDescriptor 37 SafeArrayAllocData 38 SafeArrayDestroyDescriptor 39 SafeArrayDestroyData 40 SafeArrayRedim 41 SafeArrayAllocDescriptorEx 42 SafeArrayCreateEx 43 SafeArrayCreateVectorEx 44 SafeArraySetRecordInfo "
         "45 SafeArrayGetRecordInfo 77 SafeArrayGetVartype 94 VarDateFromStr 114 VarBstrFromDate 146 DispCallFunc 147 VariantChangeTypeEx 148 SafeArrayPtrOfIndex 149 SysStringByteLen 150 SysAllocStringByteLen 161 LoadTypeLib 162 LoadRegTypeLib 163 RegisterTypeLib 164 QueryPathOfRegTypeLib 165 LHashValOfNameSys 166 LHashValOfNameSysA "
-        "170 OaBuildVersion 183 LoadTypeLibEx 184 SystemTimeToVariantTime 185 VariantTimeToSystemTime 186 UnRegisterTypeLib 200 GetErrorInfo 201 SetErrorInfo 202 CreateErrorInfo 313 VarBstrCat 314 VarBstrCmp 411 SafeArrayCreateVector 418 OleLoadPicture 419 OleCreatePictureIndirect 420 OleCreateFontIndirect" },
+        "170 OaBuildVersion 183 LoadTypeLibEx 184 SystemTimeToVariantTime 185 VariantTimeToSystemTime 186 UnRegisterTypeLib 200 GetErrorInfo 201 SetErrorInfo 202 CreateErrorInfo 228 VarCyFromDec 323 GetRecordInfoFromTypeInfo 313 VarBstrCat 314 VarBstrCmp 411 SafeArrayCreateVector 418 OleLoadPicture 419 OleCreatePictureIndirect 420 OleCreateFontIndirect" },
     { "ws2_32", "1 accept 2 bind 3 closesocket 4 connect 5 getpeername 6 getsockname 7 getsockopt 8 htonl 9 htons 10 ioctlsocket 11 inet_addr 12 inet_ntoa 13 listen 14 ntohl 15 ntohs 16 recv 17 recvfrom 18 select 19 send 20 sendto 21 setsockopt 22 shutdown 23 socket 51 gethostbyaddr 52 gethostbyname 53 getprotobyname 54 getprotobynumber "
         "55 getservbyname 56 getservbyport 57 gethostname 101 WSAAsyncSelect 102 WSAAsyncGetHostByAddr 103 WSAAsyncGetHostByName 104 WSAAsyncGetProtoByNumber 105 WSAAsyncGetProtoByName 106 WSAAsyncGetServByPort 107 WSAAsyncGetServByName 108 WSACancelAsyncRequest 109 WSASetBlockingHook 110 WSAUnhookBlockingHook 111 WSAGetLastError "
         "112 WSASetLastError 113 WSACancelBlockingCall 114 WSAIsBlocking 115 WSAStartup 116 WSACleanup 151 __WSAFDIsSet" },
@@ -869,6 +886,7 @@ static bool import_one(Module *from, Module *dll, const char *dll_name, u64 entr
     const u8 *h = entry >> 63 ? NULL : at_rva(from, entry, 3); const char *name = h ? str_rva(from, entry + 2) : NULL;
     if (!(entry >> 63) && !name) return false;
     u64 v = find_export(dll, name, (u16)entry, h ? rd16(h) : -1, 0);
+    if (!v && name && !dll->builtin && IMG(dll)->key) v = module_proc(dll, name, 0);
     if (!v && dll->builtin && name) {
         if (!(v = module_proc(dll, name, 0)) && (v = near_proc(name))) log_api("%s nhập %s.%s: lấy ở DLL khác", from->name, dll_name, name);
     }
@@ -990,6 +1008,7 @@ static Module *load(const char *name, const Search *s, u32 *err, int depth) {
     if (!mem && !stat(host, &st)) for (m = modules; m; m = m->next) if (!m->builtin && !IMG(m)->data && IMG(m)->ino == st.st_ino && IMG(m)->dev == st.st_dev) { m->refs++; return m; }
     Image *im = map_image(host, mem, mem_size, err);
     if (!im) return NULL;
+    if (mem && (!strcmp(bare, "msvcp140") || !strcmp(bare, "vgcpp140"))) im->key = "msvcp140";
     link_module(&im->m); // trước khi nối: hai DLL có thể cần lẫn nhau
     ldr_add(im);
     Search own = { NULL, s ? s->flags : 0 };

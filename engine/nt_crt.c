@@ -1718,6 +1718,7 @@ FN(__sys_errlist) { return (u64)var_sys_errlist; }
 #define DECL(n) u64 crt_##n(Cpu *c);
 STDIO(DECL)
 
+#include "nt_crt120.h"
 #define X(n) { "crt", #n, crt_##n, NULL },
 #define A(n, fn) { "crt", #n, crt_##fn, NULL },
 #define D(n, var) { "crt", #n, NULL, (void *)(var) },
@@ -1726,6 +1727,7 @@ STDIO(DECL)
 #define XU(n) X(n) A(n##_l, n)
 #define XF(n) X(n) X(n##f) A(n##l, n)         // long double của MSVC chính là double
 const Api api_crt[] = {
+    CRT120_TABLE
     STDIO(X)
     // tên khác của cùng một hàm
     A(getc, fgetc) A(putc, fputc) A(getwc, fgetwc) A(putwc, fputwc) A(_fgetchar, getchar) A(_fputchar, putchar) A(_fgetwchar, getwchar) A(_fputwchar, putwchar)

@@ -97,6 +97,7 @@ for k in x64 arm64; do # thư mục đi qua được mà không liệt kê đư�
     P=; [ "$(id -u)" = 0 ] && P="setpriv --reuid 65534 --regid 65534 --clear-groups"
     HOME="$K/r" VIGIL_ROOT="$K/r" $P $R "$K/FE4E-B880/Thu Muc/Kin.exe" > "$T/kin.$k.txt" 2>&1 && ok "kin $k: chữ thường dưới thư mục không liệt kê được" || no "kin $k"; rm -rf "$K"
 done
+self nen64
 self maywin
 TZ=UTC-7 self maywin81 81
 self maywin10 10
@@ -202,6 +203,7 @@ VIGIL_VK_WSI=driver timeout 100 "$T/vk_thu" > "$T/vk_wsi.txt" 2>&1 && ok "swapch
     for n in d2d_32 dxgi_32 d9_32 d8_32 d3dx_32 hlsl_32 luoi_32 gl_32 d10_32 d11_32; do [ -s "$G/$n.exe" ] && ve "$n.x64" $X "$G/$n.exe"; done
     for n in d10_32 d11_32; do [ -s "$G/$n.exe" ] && VIGIL_OPT=wow.buffer=1 ve "$n.partial.x64" $X "$G/$n.exe"; done
     for n in vkcube d3d9cube d3d11cube d3d12cube; do VIGIL_SHOT="$T/$n.%d.png:5" ve "$n.x64" $X "$G/$n.exe" 8; done
+    ve vkcube-resize.x64 $X "$G/vkcube.exe" 8 --resize
     ve d3d11luong.x64 $X "$G/d3d11luong.exe" 5
     for n in ep11 ep12; do ve "$n.x64" $X "$G/$n.exe"; done
     fi
