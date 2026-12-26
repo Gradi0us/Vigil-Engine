@@ -16,8 +16,19 @@ int main(void) {
         HMODULE dll = LoadLibraryA(old[i]);
         if (!dll) return 4;
         const char *(__cdecl *message)(int) = (void *)GetProcAddress(dll,"?_Winerror_map@std@@YAPBDH@Z");
-        const char *text = message ? message(2) : NULL;
-        if (!text || !*text || GetProcAddress(dll,"_Mtx_internal_imp_size_")) return 5;
+        if (!message) {
+            printf("%s: missing _Winerror_map, error %lu\n", old[i], GetLastError());
+            return 5;
+        }
+        const char *text = message(2);
+        if (!text || !*text) {
+            printf("%s: _Winerror_map(2) returned %s\n", old[i], text ? "empty" : "NULL");
+            return 6;
+        }
+        if (GetProcAddress(dll,"_Mtx_internal_imp_size_")) {
+            printf("%s: unexpected _Mtx_internal_imp_size_\n", old[i]);
+            return 7;
+        }
     }
     puts("msvcp140 x86 OK");
     return 0;

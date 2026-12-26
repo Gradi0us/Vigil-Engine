@@ -653,21 +653,6 @@ S(MfAmType) {
     RET(low ? r : 0x8007000eu);
 }
 
-// Hàm ntdll có dạng (HANDLE *, quyền, OBJECT_ATTRIBUTES *, ...): đổi OBJECT_ATTRIBUTES (24 byte ở đây, 48 trong engine) và ô handle 4 byte; io: tham số 3 là IO_STATUS_BLOCK
 static void us64(u64 *o, u32 at) { const u32 *u = PTR(u32, at); o[0] = u[0]; o[1] = wow_ptr64(u[1]); }
-static bool nt_obj32(Cpu *c, const char *name, int n, bool io, const u32 *a, u64 *out) {
-    const u32 *oa = PTR(u32, a[2]); u64 h = 0, st[2] = { 0 }, us[2], o[6] = { 48 }, v[11] = { (u64)&h, a[1] };
-    if (!a[0] || (io && (!oa || !a[3]))) RET(0xC0000005u);
-    if (oa) { o[1] = (u64)(i64)(i32)oa[1]; o[3] = oa[3]; if (oa[2]) { us64(us, oa[2]); o[2] = (u64)us; } v[2] = (u64)o; }
-    for (int k = 3; k < n; k++) v[k] = a[k];
-    if (io) v[3] = (u64)st;
-    u32 r = (u32)engine(c, "ntdll", name, n, v);
-    if (io) { PTR(u32, a[3])[0] = r; PTR(u32, a[3])[1] = (u32)st[1]; }
-    if (r >> 30 < 2) *PTR(u32, a[0]) = (u32)h;
-    RET(r);
-}
-#define N(name, n, io) S(name) { return nt_obj32(c, #name, n, io, a, out); }
-N(NtCreateFile, 11, true) N(NtOpenFile, 6, true) N(NtOpenKey, 3, false) N(NtOpenKeyEx, 4, false) N(NtOpenEvent, 3, false) N(NtCreateEvent, 5, false) N(NtOpenMutant, 3, false) N(NtCreateMutant, 4, false) N(NtOpenSemaphore, 3, false) N(NtCreateSemaphore, 5, false) N(NtOpenSection, 3, false)
-#undef N
 S(NtLoadDriver) { u64 us[2]; if (!a[0]) RET(0xC000000Du); us64(us, a[0]); RET(engine(c, "ntdll", "NtLoadDriver", 1, (u64[]){ (u64)us })); }
 S(NtUnloadDriver) { u64 us[2]; if (!a[0]) RET(0xC000000Du); us64(us, a[0]); RET(engine(c, "ntdll", "NtUnloadDriver", 1, (u64[]){ (u64)us })); }

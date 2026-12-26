@@ -410,7 +410,7 @@ static const struct { const char *dll, *names; } ordinals[] = { // "số Tên", 
 };
 static const struct { const char *dll, *to, *name; } same_as[] = { { "xinput1_4", "XInputGetState", "XInputGetStateEx" }, { "xinput1_3", "XInputGetState", "XInputGetStateEx" } };
 
-typedef struct { const char *name; u32 number, ordinal, rva; } Export;
+typedef struct { const char *name; u32 number, ordinal, priority; } Export;
 static int by_name(const void *a, const void *b) { return strcmp(((const Export *)a)->name, ((const Export *)b)->name); }
 static Image *made; // mọi ảnh tích hợp đã dựng
 static pthread_mutex_t made_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -428,15 +428,20 @@ static Image *image_build(const char *bare, const char *keys) { // đang giữ m
             if (s->a != a) continue;
             if (!s->number) s->number = rd32((u8 *)native_stub(a->dll, a->name, opt_on(OPT_MISSING) ? missing_bind(a) : a->fn) + 1) + 1;
             if (n == cap && !(ex = realloc(ex, (size_t)(cap *= 2) * sizeof(*ex)))) die("hết bộ nhớ");
-            ex[n++] = (Export){ a->name, s->number, 0, 0 };
+            ex[n++] = (Export){ a->name, s->number, 0, (u32)(k - keys) };
         }
         k += kn; if (*k) k++;
     }
     for (size_t k = 0; k < sizeof(same_as) / sizeof(*same_as); k++) if (!strcmp(same_as[k].dll, bare)) // hàm chỉ có số thứ tự, cùng thân với hàm khác
         for (int i = 0; i < n; i++) if (!strcmp(ex[i].name, same_as[k].to)) { ex = realloc(ex, (size_t)(n + 2) * sizeof(*ex)); if (!ex) die("hết bộ nhớ"); cap = n + 2; ex[n] = ex[i]; ex[n++].name = same_as[k].name; break; }
     qsort(ex, (size_t)n, sizeof(*ex), by_name);
-    int uniq = 0; // cùng tên ở hai bảng: qsort không giữ thứ tự nên lấy số nhỏ hơn, tức bảng đứng trước
-    for (int i = 0; i < n; i++) { if (uniq && !strcmp(ex[uniq - 1].name, ex[i].name)) { if (ex[i].number < ex[uniq - 1].number) ex[uniq - 1] = ex[i]; } else ex[uniq++] = ex[i]; }
+    // Ưu tiên khóa đứng trước. Số cửa phụ thuộc DLL nào được nạp trước.
+    int uniq = 0;
+    for (int i = 0; i < n; i++) {
+        if (uniq && !strcmp(ex[uniq - 1].name, ex[i].name)) {
+            if (ex[i].priority < ex[uniq - 1].priority) ex[uniq - 1] = ex[i];
+        } else ex[uniq++] = ex[i];
+    }
     n = uniq;
     u32 top = 0; size_t text = 0, chars = strlen(bare) + 8;
     for (size_t k = 0; k < sizeof(ordinals) / sizeof(*ordinals); k++) if (!strcmp(ordinals[k].dll, bare)) {

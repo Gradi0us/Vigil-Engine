@@ -54,7 +54,7 @@ u64 wow_cs_cell(u32 *p);                     // nt_wow.c: CRITICAL_SECTION của
 bool wow_unload(Cpu *c, u32 base);
 typedef struct Mod32 {
     struct Mod32 *next;
-    u32 base, size, entry, tls_dir, tls_index; int refs; bool exe, started;
+    u32 base, size, entry, tls_dir, tls_index; int refs; bool exe, started, embedded;
     char name[64], path[1024];
 } Mod32;
 extern Mod32 *wow_modules;                  // EXE đứng đầu

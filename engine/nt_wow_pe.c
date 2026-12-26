@@ -33,6 +33,11 @@ static void bare_name(const char *s, char *out, size_t cap) {
 Mod32 *wow_module_named(const char *name) {
     char b[64]; bare_name(name, b, sizeof b);
     for (Mod32 *m = wow_modules; m; m = m->next) if (!strcmp(m->name, b)) return m;
+    // vgcpp140 là tên riêng của ảnh nhúng, tránh khởi tạo STL lần hai.
+    if (!strcmp(b, "vgcpp140.dll")) {
+        for (Mod32 *m = wow_modules; m; m = m->next)
+            if (m->embedded && !strcmp(m->name, "msvcp140.dll")) return m;
+    }
     return NULL;
 }
 
@@ -312,7 +317,8 @@ u32 wow_library(const char *name, u32 *err) { // HMODULE 32 bit
     extern const u8 *pe_nhung32(const char *, u32 *);
     u32 size = 0;
     const u8 *data = found ? NULL : pe_nhung32(b, &size);
-    if (!found && !data && (!strncmp(b,"msvcp140",8) || !strcmp(b,"concrt140.dll") || !strcmp(b,"vgcpp140.dll"))) {
+    if (!found && !data && (!strncmp(b,"msvcp140",8) || !strcmp(b,"concrt140.dll") || !strcmp(b,"vgcpp140.dll") ||
+            !strcmp(b,"msvcp120.dll") || !strcmp(b,"msvcp110.dll") || !strcmp(b,"msvcp100.dll") || !strcmp(b,"msvcp90.dll"))) {
         log_api("Thiếu ảnh thư viện C++ x86");
         *err = 126;
         goto out;
@@ -326,6 +332,7 @@ u32 wow_library(const char *name, u32 *err) { // HMODULE 32 bit
             if (m) snprintf(m->path, sizeof m->path, "C:\\Windows\\System32\\%s", b);
         } else m = map32(host, err);
         if (!m) goto out;
+        m->embedded = data != NULL;
         Mod32 **q = &wow_modules; while (*q) q = &(*q)->next;
         *q = m;
         if (!bind(m)) {

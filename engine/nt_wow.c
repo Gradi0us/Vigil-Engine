@@ -317,14 +317,44 @@ static u32 nat_n, stubs32, stub_map[NATS * 2];
 static pthread_mutex_t nat_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static const char *sig_find(const char *name) {
+    char nt[128];
+    const char *key = name;
+    if (!strncmp(name, "Zw", 2) && strlen(name) < sizeof nt) {
+        strcpy(nt, name);
+        nt[0] = 'N'; nt[1] = 't';
+        key = nt;
+    }
     // HCRYPTPROV, HCRYPTKEY và HCRYPTHASH có kiểu ULONG_PTR nhưng giữ handle.
     static const struct { const char *name, *sig; } overrides[] = {
-        // R: OBJECT_ATTRIBUTES có UNICODE_STRING lồng bên trong. 0g: hai WORD và con trỏ.
-        {"NtCreateSection","siPiRpiip"}, {"NtMapViewOfSection","sippPiipPiii"},
-        {"NtDuplicateObject","sipppPiii"}, {"NtQueryDirectoryFile","sippppS3bpiiiT0gi"},
-        {"NtCreateIoCompletion","siPiRi"}, {"NtRemoveIoCompletion","sipPPS3bp"},
-        {"NtOpenFile","siPiRS3bii"}, {"NtCreateNamedPipeFile","siPiRS3biiiiiiiiip"},
-        {"NtCreateEvent","siPiRii"}, {"RtlCreateTimerQueue","siP"}, {"RtlCreateTimer","sipPppiii"},
+        // r/R: OBJECT_ATTRIBUTES bắt buộc/tùy chọn. 0g: hai WORD và con trỏ.
+        // h/o: PHANDLE bắt buộc/tùy chọn, l: PLONG tùy chọn, j: IO_STATUS_BLOCK khi mở/tạo tệp.
+        {"NtCreateSection","sihiRpiip"}, {"NtCreateSectionEx","sihiRpiippi"},
+        {"NtMapViewOfSection","sippPiipPiii"}, {"NtMapViewOfSectionEx","sippPpPiipi"},
+        {"NtDuplicateObject","sipppoiii"}, {"NtQueryDirectoryFile","sippppS3bpiiiT0gi"},
+        {"NtCreateIoCompletion","sihiRi"}, {"NtRemoveIoCompletion","sipPPS3bp"},
+        {"NtOpenFile","sihiRjii"}, {"NtCreateFile","sihiRjpiiiipi"},
+        {"NtCreateNamedPipeFile","sihiRjiiiiiiiiip"}, {"NtCreateMailslotFile","sihiRjiiip"},
+        {"NtQueryAttributesFile","sirp"}, {"NtQueryFullAttributesFile","sirp"}, {"NtDeleteFile","sir"},
+        {"NtQuerySymbolicLinkObject","sipS0gp"}, {"NtNotifyChangeMultipleKeys","sipiRpC09pS3biipii"},
+        {"NtCreateEvent","sihiRii"}, {"NtCreateSemaphore","sihiRii"}, {"NtCreateMutant","sihiRi"},
+        {"NtCreateTimer","sihiRi"}, {"NtCreateJobObject","sihiR"}, {"NtCreateKeyedEvent","sihiRi"},
+        {"NtCreateDebugObject","sihiRi"}, {"NtAllocateReserveObject","sihRi"},
+        {"NtCreateDirectoryObject","sihiR"}, {"NtCreateSymbolicLinkObject","sihiRT0g"},
+        {"NtOpenEvent","sihiR"}, {"NtOpenMutant","sihiR"}, {"NtOpenSemaphore","sihiR"},
+        {"NtOpenSection","sihiR"}, {"NtOpenTimer","sihiR"}, {"NtOpenJobObject","sihiR"},
+        {"NtCreateKey","sihiriT0gip"}, {"NtCreateKeyTransacted","sihiriT0gipp"},
+        {"NtOpenKey","sihir"}, {"NtOpenKeyEx","sihiri"}, {"NtOpenKeyTransacted","sihirp"},
+        {"NtOpenKeyTransactedEx","sihirip"}, {"RtlpNtOpenKey","sihiri"}, {"RtlpNtCreateKey","sihiriT0gp"},
+        {"NtOpenProcess","sihiRT00"}, {"NtOpenThread","sihiRT00"}, {"NtCreateThreadEx","sihiRpppiiiip"},
+        {"RtlCreateUserThread","sippiiiippoS00"},
+        {"NtOpenProcessToken","sipih"}, {"NtOpenProcessTokenEx","sipiih"},
+        {"NtOpenThreadToken","sipiih"}, {"NtOpenThreadTokenEx","sipiiih"},
+        {"NtDuplicateToken","sipiRiih"}, {"NtFilterToken","sipippph"},
+        {"NtWaitForMultipleObjects","siiA0iip"},
+        {"NtSetEvent","sipl"}, {"NtPulseEvent","sipl"}, {"NtResetEvent","sipl"},
+        {"NtReleaseMutant","sipl"}, {"NtReleaseSemaphore","sipil"},
+        {"NtSuspendThread","sipl"}, {"NtResumeThread","sipl"}, {"NtAlertResumeThread","sipl"},
+        {"RtlCreateTimerQueue","sih"}, {"RtlCreateTimer","siphppiii"},
         {"RtlIntegerToUnicodeString","siiiS0g"}, {"RtlUnicodeStringToInteger","siT0gip"},
         {"RtlAppendUnicodeToString","siS0gp"}, {"RtlUpcaseUnicodeString","siS0gT0gi"},
         {"RtlGUIDFromString","siT0gp"}, {"RtlDosPathNameToNtPathName_U_WithStatus","sipS0gPp"},
@@ -342,7 +372,7 @@ static const char *sig_find(const char *name) {
         {"CryptVerifySignatureA","sippippi"}, {"CryptVerifySignatureW","sippippi"}
     };
     for (size_t i = 0; i < sizeof overrides / sizeof *overrides; ++i)
-        if (!strcmp(name,overrides[i].name)) return overrides[i].sig;
+        if (!strcmp(key,overrides[i].name)) return overrides[i].sig;
     u32 lo = 0, hi = wow_sig_count; size_t n = strlen(name);
     while (lo < hi) {
         u32 mid = (lo + hi) / 2; const char *s = wow_sigs + wow_sig_at[mid];
@@ -431,6 +461,8 @@ static void lent_sync(Lent *l, bool up) {
 static u64 thunk(Cpu *c, Nat *x, ApiFn fn, u32 *a, u32 sp) {
     u64 v[96] = { 0 }; u32 *q = a, *top = (u32 *)self->stack_high;
     struct { u32 at; int iface; u64 val; } out[8]; int outs = 0;
+    u64 handle = 0, io[2] = { 0 };
+    u32 *handle32 = NULL, *io32 = NULL;
     struct { const WowLayout *l; u32 at; void *tmp; } st[8], same[8]; int sts = 0, sames = 0;
     struct { int slot; bool dbl; } fl[8]; int fls = 0;
     struct { u32 at, n; int iface; u64 *t; } arr[6]; int arrs = 0; void *drop[8]; int drops = 0; Over *over = NULL; u32 gone = 0; Lent *fwd = NULL; Wave *wave = NULL;
@@ -458,14 +490,32 @@ static u64 thunk(Cpu *c, Nat *x, ApiFn fn, u32 *a, u32 sp) {
             out[outs].at = at; out[outs].iface = f; out[outs].val = wow_ptr64(*(u32 *)(u64)at); v[n++] = (u64)&out[outs++].val;
             break;
         }
-        case 'R': {
+        case 'h': case 'o':
+            if (*s == 'o' && !*q) { v[n++] = 0; q++; break; }
+            if (*q < 0x10000) return 0xc0000005u;
+            handle32 = (u32 *)(u64)*q++;
+            v[n++] = (u64)&handle;
+            break;
+        case 'l':
+            if (*q && *q < 0x10000) return 0xc0000005u;
+            v[n++] = *q++; // LONG vẫn là 4 byte ở cả hai ABI.
+            break;
+        case 'j':
+            if (!v[2] || *q < 0x10000) return 0xc0000005u;
+            io32 = (u32 *)(u64)*q++;
+            v[n++] = (u64)io;
+            break;
+        case 'r': case 'R': {
             u32 *src = (u32 *)(u64)*q++;
-            if (!src) { v[n++] = 0; break; }
+            if (!src && *s == 'R') { v[n++] = 0; break; }
+            if ((u64)src < 0x10000) return 0xc0000005u;
+            if (src[0] != 24) return 0xc000000du;
             u64 *oa = alloca(8 * sizeof *oa);
-            oa[0] = src[0] == 24 ? 48 : src[0];
+            oa[0] = 48;
             oa[1] = wow_ptr64(src[1]);
             oa[2] = 0;
             if (src[2]) {
+                if (src[2] < 0x10000) return 0xc0000005u;
                 oa[2] = (u64)(oa + 6);
                 oa[6] = 0;
                 wow_conv(&wow_layouts[16], oa + 6, (void *)(u64)src[2], true);
@@ -597,6 +647,8 @@ static u64 thunk(Cpu *c, Nat *x, ApiFn fn, u32 *a, u32 sp) {
     if (wow_fmode) crt_fmode = (int)*wow_fmode;
     if (wow_errno) *wow_errno = *(i32 *)(c->fs + WOW_ERRNO);
     u64 r = fn(c);
+    if (handle32 && (i32)r >= 0) *handle32 = wow_ptr32(handle);
+    if (io32) { io32[0] = (u32)r; io32[1] = (u32)io[1]; }
     if (original && r) {
         original[0] = (u32)sd[0];
         for (int j = 1; j <= 4; ++j) original[j] = wow_ptr32(sd[j]);

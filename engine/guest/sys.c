@@ -332,7 +332,13 @@ static LONG timer_hits; static void CALLBACK timer_hit(void *a, BOOLEAN b) { (vo
 static void native2(void) {
     #define CCH(name, args) HRESULT (WINAPI *name) args = (void *)GetProcAddress(LoadLibraryA("api-ms-win-core-path-l1-1-0.dll"), #name)
     CCH(PathCchCombineEx, (PWSTR, size_t, PCWSTR, PCWSTR, ULONG)); CCH(PathCchCanonicalizeEx, (PWSTR, size_t, PCWSTR, ULONG)); CCH(PathCchSkipRoot, (PCWSTR, PCWSTR *)); CCH(PathCchRemoveFileSpec, (PWSTR, size_t)); CCH(PathCchAddExtension, (PWSTR, size_t, PCWSTR)); CCH(PathCchRenameExtension, (PWSTR, size_t, PCWSTR)); CCH(PathCchStripToRoot, (PWSTR, size_t));
-    WCHAR w[300]; PCWSTR e; T("PathCchCombineEx", PathCchCombineEx && !PathCchCombineEx(w, 300, L"C:\\a\\b", L"..\\c\\.\\d.txt", 0) && !wcscmp(w, L"C:\\a\\c\\d.txt") && !PathCchCombineEx(w, 300, L"C:\\a\\b", L"\\x", 0) && !wcscmp(w, L"C:\\x") && !PathCchCombineEx(w, 300, L"C:\\a", L"D:\\y", 0) && !wcscmp(w, L"D:\\y")); T("PathCchCombineEx thiếu chỗ", PathCchCombineEx(w, 4, L"C:\\a", L"b", 0) == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER)); T("PathCchCanonicalizeEx", !PathCchCanonicalizeEx(w, 300, L"C:\\..\\..\\a\\", 0) && !wcscmp(w, L"C:\\a\\") && !PathCchCanonicalizeEx(w, 300, L"\\\\?\\C:\\x\\y\\..", 0) && !wcscmp(w, L"C:\\x"));
+    WCHAR w[300]; PCWSTR e;
+    T("có PathCchCombineEx", PathCchCombineEx);
+    if (!PathCchCombineEx) return;
+    T("PathCchCombineEx tương đối", !PathCchCombineEx(w, 300, L"C:\\a\\b", L"..\\c\\.\\d.txt", 0) && !wcscmp(w, L"C:\\a\\c\\d.txt"));
+    T("PathCchCombineEx từ gốc ổ", !PathCchCombineEx(w, 300, L"C:\\a\\b", L"\\x", 0) && !wcscmp(w, L"C:\\x"));
+    T("PathCchCombineEx đổi ổ", !PathCchCombineEx(w, 300, L"C:\\a", L"D:\\y", 0) && !wcscmp(w, L"D:\\y"));
+    T("PathCchCombineEx thiếu chỗ", PathCchCombineEx(w, 4, L"C:\\a", L"b", 0) == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER)); T("PathCchCanonicalizeEx", !PathCchCanonicalizeEx(w, 300, L"C:\\..\\..\\a\\", 0) && !wcscmp(w, L"C:\\a\\") && !PathCchCanonicalizeEx(w, 300, L"\\\\?\\C:\\x\\y\\..", 0) && !wcscmp(w, L"C:\\x"));
     T("PathCchSkipRoot", !PathCchSkipRoot(L"\\\\may\\chung\\tep", &e) && !wcscmp(e, L"tep") && PathCchSkipRoot(L"a\\b", &e) == E_INVALIDARG); wcscpy(w, L"C:\\a\\b.txt"); T("PathCchRemoveFileSpec", !PathCchRemoveFileSpec(w, 300) && !wcscmp(w, L"C:\\a") && !PathCchRemoveFileSpec(w, 300) && !wcscmp(w, L"C:\\") && PathCchRemoveFileSpec(w, 300) == S_FALSE); wcscpy(w, L"C:\\a.b\\c"); T("đuôi tệp", !PathCchAddExtension(w, 300, L"txt") && !wcscmp(w, L"C:\\a.b\\c.txt") && PathCchAddExtension(w, 300, L".x") == S_FALSE && !PathCchRenameExtension(w, 300, L".md") && !wcscmp(w, L"C:\\a.b\\c.md") && !PathCchStripToRoot(w, 300) && !wcscmp(w, L"C:\\")); T("chỉ kernelbase có PathCch", !GetProcAddress(GetModuleHandleA("kernel32"), "PathCchCombineEx"));
 
     NTF(RtlDecompressBuffer, (USHORT, BYTE *, ULONG, const BYTE *, ULONG, ULONG *)); NTF(RtlCompressBuffer, (USHORT, const BYTE *, ULONG, BYTE *, ULONG, ULONG, ULONG *, void *)); static const BYTE lz[] = { 0x38, 0xb0, 0x88, 0x46, 0x23, 0x20, 0x00, 0x20, 0x47, 0x20, 0x41, 0x00, 0x10, 0xa2, 0x47, 0x01, 0xa0, 0x45, 0x20, 0x44, 0x00, 0x08, 0x45, 0x01, 0x50, 0x79, 0x00, 0xc0, 0x45, 0x20, 0x05, 0x24, 0x13, 0x88, 0x05, 0xb4, 0x02, 0x4a, 0x44, 0xef, 0x03, 0x58, 0x02, 0x8c, 0x09, 0x16, 0x01, 0x48, 0x45, 0x00, 0xbe, 0x00, 0x9e, 0x00, 0x04, 0x01, 0x18, 0x90, 0x00 };
@@ -349,9 +355,9 @@ static void native2(void) {
 
 // Hàm thêm ở nt_them_nhan.c, và hai lớp nhớ sẵn (heap theo luồng, danh sách thư mục): đúng cả khi tệp đổi tên, thêm, xóa
 static DWORD WINAPI heap_other(void *a) { void **v = a; int bad_ = 0; for (int i = 0; i < 4000; i++) { if (HeapSize(v[4000], 0, v[i]) != (SIZE_T)(i % 700 + 1) || *(unsigned char *)v[i] != (unsigned char)i) bad_++; HeapFree(v[4000], 0, v[i]); } return bad_; }
-static int gen_cmp(void *t, void *a, void *b) { (void)t; int x = *(int *)a, y = *(int *)b; return x < y ? 0 : x > y ? 1 : 2; }
-static void *gen_alloc(void *t, ULONG n) { (void)t; return malloc(n); }
-static void gen_free(void *t, void *p) { (void)t; free(p); }
+static int NTAPI gen_cmp(void *t, void *a, void *b) { (void)t; int x = *(int *)a, y = *(int *)b; return x < y ? 0 : x > y ? 1 : 2; }
+static void *NTAPI gen_alloc(void *t, ULONG n) { (void)t; return malloc(n); }
+static void NTAPI gen_free(void *t, void *p) { (void)t; free(p); }
 static BOOL CALLBACK mod_seen(PCSTR name, DWORD64 base, ULONG size, void *ctx) { (void)name; if (base && size) ++*(int *)ctx; return TRUE; }
 #undef GET
 #define GET(dll, ret, name, args) typedef ret (WINAPI *name##_t) args; name##_t name##_p = (name##_t)(ULONG_PTR)GetProcAddress(LoadLibraryA(dll), #name); T("có " #name, name##_p)
@@ -386,10 +392,35 @@ static void more(void) {
     SYSTEMTIME st = { 2026, 12, 4, 24, 9, 5, 7, 0 }, s2; char tm[64]; GET("wininet", BOOL, InternetTimeFromSystemTimeA, (const SYSTEMTIME *, DWORD, char *, DWORD)); GET("wininet", BOOL, InternetTimeToSystemTimeA, (const char *, SYSTEMTIME *, DWORD)); T("giờ của HTTP", InternetTimeFromSystemTimeA_p(&st, 0, tm, 64) && !strcmp(tm, "Thu, 24 Dec 2026 09:05:07 GMT") && InternetTimeToSystemTimeA_p(tm, &s2, 0) && !memcmp(&st, &s2, 14));
     BYTE len = 0; ULONG mask = 0; GET("iphlpapi", DWORD, ConvertIpv4MaskToLength, (ULONG, BYTE *)); GET("iphlpapi", DWORD, ConvertLengthToIpv4Mask, (ULONG, ULONG *)); T("mặt nạ mạng", !ConvertLengthToIpv4Mask_p(20, &mask) && mask == 0x00f0ffff && !ConvertIpv4MaskToLength_p(mask, &len) && len == 20 && ConvertIpv4MaskToLength_p(0x00ff00ff, &len) == 87);
     GET("kernel32", HANDLE, CreateFileTransactedA, (LPCSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE, HANDLE, USHORT *, void *)); f = CreateFileTransactedA_p("C:\\gd.txt", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL, NULL, NULL, NULL); T("CreateFileTransactedA", f != INVALID_HANDLE_VALUE); CloseHandle(f);
-    GET("ucrtbase", void *, _o_malloc, (size_t)); GET("ntdll", size_t, strlen, (const char *)); GET("setupapi", DWORD, CM_Locate_DevNodeA, (DWORD *, char *, ULONG)); T("tên khác của cùng một hàm", strlen_p("bốn") == strlen("bốn"));
+    GET("ucrtbase", void *, _o_malloc, (size_t));
+    size_t (__cdecl *strlen_p)(const char *) = (void *)GetProcAddress(GetModuleHandleA("ntdll"), "strlen");
+    T("có strlen", strlen_p);
+    GET("setupapi", DWORD, CM_Locate_DevNodeA, (DWORD *, char *, ULONG)); T("tên khác của cùng một hàm", strlen_p && strlen_p("bốn") == strlen("bốn"));
     // hai sự kiện cùng tên qua ntdll và kernel32 là một
-    struct { ULONG n; HANDLE root; US_ *name; ULONG attr; void *a, *b; } oa = { 48, 0, 0, 0x40, 0, 0 }; US_ en = { 26, 28, L"nhan-su-kien1" }; oa.name = &en; HANDLE e1 = 0, e2; GET("ntdll", NTSTATUS, NtCreateEvent, (HANDLE *, ACCESS_MASK, void *, int, BOOLEAN)); GET("ntdll", NTSTATUS, NtSetEvent, (HANDLE, LONG *));
-    T("NtCreateEvent có tên", NtCreateEvent_p(&e1, EVENT_ALL_ACCESS, &oa, 1, 0) >= 0 && (e2 = OpenEventW(EVENT_ALL_ACCESS, FALSE, L"nhan-su-kien1")) && !NtSetEvent_p(e1, NULL) && WaitForSingleObject(e2, 0) == WAIT_OBJECT_0 && WaitForSingleObject(e1, 0) == WAIT_TIMEOUT); T("tạo lần hai: đã có sẵn", NtCreateEvent_p(&e2, EVENT_ALL_ACCESS, &oa, 1, 0) == 0x40000000);
+    WCHAR event_name[] = L"nhan-su-kien1";
+    US en = { sizeof event_name - sizeof(WCHAR), sizeof event_name, event_name };
+    OA oa = { sizeof oa, NULL, &en, 0x40, NULL, NULL };
+    struct { HANDLE h; DWORD guard; } e1 = { NULL, 0x12345678 }, e3 = { NULL, 0xabcdef01 };
+    struct { LONG value; DWORD guard; } prev = { -1, 0x87654321 };
+    GET("ntdll", NTSTATUS, NtCreateEvent, (HANDLE *, ACCESS_MASK, OA *, int, BOOLEAN));
+    GET("ntdll", NTSTATUS, NtSetEvent, (HANDLE, LONG *));
+    if (NtCreateEvent_p && NtSetEvent_p) {
+        T("NtCreateEvent có tên", NtCreateEvent_p(&e1.h, EVENT_ALL_ACCESS, &oa, 1, 0) >= 0 && e1.h && e1.guard == 0x12345678);
+        HANDLE e2 = OpenEventW(EVENT_ALL_ACCESS, FALSE, event_name);
+        T("OpenEventW cùng tên", e2);
+        T("NtSetEvent không lấy trạng thái", !NtSetEvent_p(e1.h, NULL));
+        T("sự kiện tự đặt lại", WaitForSingleObject(e2, 0) == WAIT_OBJECT_0 && WaitForSingleObject(e1.h, 0) == WAIT_TIMEOUT);
+        T("NtSetEvent ghi một LONG", !NtSetEvent_p(e1.h, &prev.value) && !prev.value && prev.guard == 0x87654321);
+        T("tạo lần hai: đã có sẵn", NtCreateEvent_p(&e3.h, EVENT_ALL_ACCESS, &oa, 1, 0) == 0x40000000 && e3.h && e3.guard == 0xabcdef01);
+        if (e3.h) CloseHandle(e3.h);
+        if (e2) CloseHandle(e2);
+        if (e1.h) CloseHandle(e1.h);
+    }
+    GET("ntdll", NTSTATUS, ZwOpenProcessToken, (HANDLE, ACCESS_MASK, HANDLE *));
+    struct { HANDLE h; DWORD guard; } tok = { NULL, 0x78563412 };
+    T("ZwOpenProcessToken ghi đúng một HANDLE ở đối số thứ ba", ZwOpenProcessToken_p &&
+        !ZwOpenProcessToken_p(GetCurrentProcess(), TOKEN_QUERY, &tok.h) && tok.h && tok.guard == 0x78563412);
+    if (tok.h) CloseHandle(tok.h);
     // trình bắt lỗi: tệp dump
     GET("dbghelp", BOOL, MiniDumpWriteDump, (HANDLE, DWORD, HANDLE, int, void *, void *, void *)); f = CreateFileA("C:\\loi.dmp", GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL); T("MiniDumpWriteDump", MiniDumpWriteDump_p(GetCurrentProcess(), GetCurrentProcessId(), f, 0, NULL, NULL, NULL));
     DWORD hd[8] = { 0 }, got; SetFilePointer(f, 0, NULL, FILE_BEGIN); ReadFile(f, hd, 32, &got, NULL); T("tệp dump có chữ ký và luồng dữ liệu", hd[0] == 0x504d444d && hd[2] >= 4 && GetFileSize(f, NULL) > 2000); CloseHandle(f);
