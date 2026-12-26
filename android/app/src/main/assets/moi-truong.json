@@ -1,0 +1,429 @@
+[
+  {
+    "id": "java8-x64",
+    "name": "Eclipse Temurin JRE",
+    "publisher": "Eclipse Adoptium",
+    "version": "8u514-b01",
+    "arch": "x64",
+    "url": "https://github.com/adoptium/temurin8-binaries/releases/download/jdk8u514-b01/OpenJDK8U-jre_x64_windows_hotspot_8u514b01.zip",
+    "hosts": [
+      "github.com",
+      "release-assets.githubusercontent.com",
+      "objects.githubusercontent.com"
+    ],
+    "size": 40149424,
+    "sha256": "24c1162da5716dc261a57544a9a97ab302f5b3bd425ebea68769a39a29af3efe",
+    "kind": "zip",
+    "args": [],
+    "detect": [
+      "Program Files/Eclipse Adoptium/java8-x64/bin/java.exe"
+    ],
+    "use": "Game Java và tệp JAR",
+    "en": "Java games and JAR files",
+    "trang_thai": "chua_thu"
+  },
+  {
+    "id": "java8-x86",
+    "name": "Eclipse Temurin JRE",
+    "publisher": "Eclipse Adoptium",
+    "version": "8u472-b08",
+    "arch": "x86",
+    "url": "https://github.com/adoptium/temurin8-binaries/releases/download/jdk8u472-b08/OpenJDK8U-jre_x86-32_windows_hotspot_8u472b08.zip",
+    "hosts": [
+      "github.com",
+      "release-assets.githubusercontent.com",
+      "objects.githubusercontent.com"
+    ],
+    "size": 38690492,
+    "sha256": "21a2c5af684a658f1484daa85eabf4961ab9de28c0efbf31da2381d77fce3b5f",
+    "kind": "zip",
+    "args": [],
+    "detect": [
+      "Program Files/Eclipse Adoptium/java8-x86/bin/java.exe"
+    ],
+    "use": "Game Java và tệp JAR",
+    "en": "Java games and JAR files",
+    "trang_thai": "chua_thu"
+  },
+  {
+    "id": "java17-x64",
+    "name": "Eclipse Temurin JRE",
+    "publisher": "Eclipse Adoptium",
+    "version": "17.0.21.1+2",
+    "arch": "x64",
+    "url": "https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.21.1%2B2/OpenJDK17U-jre_x64_windows_hotspot_17.0.21.1_2.zip",
+    "hosts": [
+      "github.com",
+      "release-assets.githubusercontent.com",
+      "objects.githubusercontent.com"
+    ],
+    "size": 43874958,
+    "sha256": "739d8f2fd286dc2736d55cc8c9260980baefd275ad48cda242335bb0f08e0795",
+    "kind": "zip",
+    "args": [],
+    "detect": [
+      "Program Files/Eclipse Adoptium/java17-x64/bin/java.exe"
+    ],
+    "use": "Game Java và tệp JAR",
+    "en": "Java games and JAR files",
+    "trang_thai": "chua_thu"
+  },
+  {
+    "id": "java17-x86",
+    "name": "Eclipse Temurin JRE",
+    "publisher": "Eclipse Adoptium",
+    "version": "17.0.17+10",
+    "arch": "x86",
+    "url": "https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.17%2B10/OpenJDK17U-jre_x86-32_windows_hotspot_17.0.17_10.zip",
+    "hosts": [
+      "github.com",
+      "release-assets.githubusercontent.com",
+      "objects.githubusercontent.com"
+    ],
+    "size": 40726494,
+    "sha256": "89ece1b874eea3107aee11e0bd3370e3b40e45838786540dfd9f73e03ed3787b",
+    "kind": "zip",
+    "args": [],
+    "detect": [
+      "Program Files/Eclipse Adoptium/java17-x86/bin/java.exe"
+    ],
+    "use": "Game Java và tệp JAR",
+    "en": "Java games and JAR files",
+    "trang_thai": "chua_thu"
+  },
+  {
+    "id": "java21-x64",
+    "name": "Eclipse Temurin JRE",
+    "publisher": "Eclipse Adoptium",
+    "version": "21.0.13.1+2",
+    "arch": "x64",
+    "url": "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jre_x64_windows_hotspot_21.0.13.1_2.zip",
+    "hosts": [
+      "github.com",
+      "release-assets.githubusercontent.com",
+      "objects.githubusercontent.com"
+    ],
+    "size": 49108427,
+    "sha256": "e15ee1e54a5a3b38027a09cedfa87bc3348d7dd3ce50866dd3d9671d7fffc6c1",
+    "kind": "zip",
+    "args": [],
+    "detect": [
+      "Program Files/Eclipse Adoptium/java21-x64/bin/java.exe"
+    ],
+    "use": "Game Java và tệp JAR",
+    "en": "Java games and JAR files",
+    "trang_thai": "chua_thu"
+  },
+  {
+    "id": "vc140-x64",
+    "name": "Visual C++",
+    "publisher": "Microsoft",
+    "version": "2015–2022",
+    "arch": "x64",
+    "url": "https://aka.ms/vs/17/release/vc_redist.x64.exe",
+    "hosts": [
+      "aka.ms",
+      "download.visualstudio.microsoft.com",
+      "download.microsoft.com"
+    ],
+    "size": 25635768,
+    "sha256": null,
+    "kind": "exe",
+    "args": [
+      "/quiet",
+      "/norestart"
+    ],
+    "detect": [
+      "Windows/System32/msvcp140.dll",
+      "Windows/System32/vcruntime140.dll"
+    ],
+    "use": "Game viết bằng Visual C++",
+    "en": "Games built with Visual C++",
+    "trang_thai": "chua_thu"
+  },
+  {
+    "id": "vc120-x64",
+    "name": "Visual C++",
+    "publisher": "Microsoft",
+    "version": "2013",
+    "arch": "x64",
+    "url": "https://download.microsoft.com/download/2/e/6/2e61cfa4-993b-4dd4-91da-3737cd5cd6e3/vcredist_x64.exe",
+    "hosts": [
+      "download.microsoft.com"
+    ],
+    "size": 7194312,
+    "sha256": "e554425243e3e8ca1cd5fe550db41e6fa58a007c74fad400274b128452f38fb8",
+    "kind": "exe",
+    "args": [
+      "/quiet",
+      "/norestart"
+    ],
+    "detect": [
+      "Windows/System32/msvcp120.dll",
+      "Windows/System32/msvcr120.dll"
+    ],
+    "use": "Game viết bằng Visual C++",
+    "en": "Games built with Visual C++",
+    "trang_thai": "chua_thu"
+  },
+  {
+    "id": "vc110-x64",
+    "name": "Visual C++",
+    "publisher": "Microsoft",
+    "version": "2012",
+    "arch": "x64",
+    "url": "https://download.microsoft.com/download/1/6/b/16b06f60-3b20-4ff2-b699-5e9b7962f9ae/VSU_4/vcredist_x64.exe",
+    "hosts": [
+      "download.microsoft.com"
+    ],
+    "size": 7186992,
+    "sha256": "681be3e5ba9fd3da02c09d7e565adfa078640ed66a0d58583efad2c1e3cc4064",
+    "kind": "exe",
+    "args": [
+      "/quiet",
+      "/norestart"
+    ],
+    "detect": [
+      "Windows/System32/msvcp110.dll",
+      "Windows/System32/msvcr110.dll"
+    ],
+    "use": "Game viết bằng Visual C++",
+    "en": "Games built with Visual C++",
+    "trang_thai": "chua_thu"
+  },
+  {
+    "id": "vc100-x64",
+    "name": "Visual C++",
+    "publisher": "Microsoft",
+    "version": "2010",
+    "arch": "x64",
+    "url": "https://download.microsoft.com/download/1/6/5/165255e7-1014-4d0a-b094-b6a430a6bffc/vcredist_x64.exe",
+    "hosts": [
+      "download.microsoft.com"
+    ],
+    "size": 10277328,
+    "sha256": "f3b7a76d84d23f91957aa18456a14b4e90609e4ce8194c5653384ed38dada6f3",
+    "kind": "exe",
+    "args": [
+      "/q",
+      "/norestart"
+    ],
+    "detect": [
+      "Windows/System32/msvcp100.dll",
+      "Windows/System32/msvcr100.dll"
+    ],
+    "use": "Game viết bằng Visual C++",
+    "en": "Games built with Visual C++",
+    "trang_thai": "chua_thu"
+  },
+  {
+    "id": "net8-x64",
+    "name": ".NET Desktop Runtime",
+    "publisher": "Microsoft",
+    "version": "8",
+    "arch": "x64",
+    "url": "https://aka.ms/dotnet/8.0/windowsdesktop-runtime-win-x64.exe",
+    "hosts": [
+      "aka.ms",
+      "builds.dotnet.microsoft.com",
+      "download.visualstudio.microsoft.com",
+      "dotnetcli.azureedge.net"
+    ],
+    "size": 58431296,
+    "sha256": null,
+    "kind": "exe",
+    "args": [
+      "/quiet",
+      "/norestart"
+    ],
+    "detect": [
+      "Program Files/dotnet/shared/Microsoft.WindowsDesktop.App/8.*/PresentationFramework.dll"
+    ],
+    "use": "Ứng dụng .NET 8",
+    "en": ".NET 8 apps",
+    "trang_thai": "chua_chay"
+  },
+  {
+    "id": "vc140-x86",
+    "name": "Visual C++",
+    "publisher": "Microsoft",
+    "version": "2015–2022",
+    "arch": "x86",
+    "url": "https://aka.ms/vs/17/release/vc_redist.x86.exe",
+    "hosts": [
+      "aka.ms",
+      "download.visualstudio.microsoft.com",
+      "download.microsoft.com"
+    ],
+    "size": 13953392,
+    "sha256": null,
+    "kind": "exe",
+    "args": [
+      "/quiet",
+      "/norestart"
+    ],
+    "detect": [
+      "Windows/SysWOW64/msvcp140.dll",
+      "Windows/SysWOW64/vcruntime140.dll"
+    ],
+    "use": "Game viết bằng Visual C++",
+    "en": "Games built with Visual C++",
+    "trang_thai": "chua_thu"
+  },
+  {
+    "id": "vc120-x86",
+    "name": "Visual C++",
+    "publisher": "Microsoft",
+    "version": "2013",
+    "arch": "x86",
+    "url": "https://download.microsoft.com/download/2/e/6/2e61cfa4-993b-4dd4-91da-3737cd5cd6e3/vcredist_x86.exe",
+    "hosts": [
+      "download.microsoft.com"
+    ],
+    "size": 6503984,
+    "sha256": "a22895e55b26202eae166838edbe2ea6aad00d7ea600c11f8a31ede5cbce2048",
+    "kind": "exe",
+    "args": [
+      "/quiet",
+      "/norestart"
+    ],
+    "detect": [
+      "Windows/SysWOW64/msvcp120.dll",
+      "Windows/SysWOW64/msvcr120.dll"
+    ],
+    "use": "Game viết bằng Visual C++",
+    "en": "Games built with Visual C++",
+    "trang_thai": "chua_thu"
+  },
+  {
+    "id": "vc110-x86",
+    "name": "Visual C++",
+    "publisher": "Microsoft",
+    "version": "2012",
+    "arch": "x86",
+    "url": "https://download.microsoft.com/download/1/6/b/16b06f60-3b20-4ff2-b699-5e9b7962f9ae/VSU_4/vcredist_x86.exe",
+    "hosts": [
+      "download.microsoft.com"
+    ],
+    "size": 6554576,
+    "sha256": "b924ad8062eaf4e70437c8be50fa612162795ff0839479546ce907ffa8d6e386",
+    "kind": "exe",
+    "args": [
+      "/quiet",
+      "/norestart"
+    ],
+    "detect": [
+      "Windows/SysWOW64/msvcp110.dll",
+      "Windows/SysWOW64/msvcr110.dll"
+    ],
+    "use": "Game viết bằng Visual C++",
+    "en": "Games built with Visual C++",
+    "trang_thai": "chua_thu"
+  },
+  {
+    "id": "vc100-x86",
+    "name": "Visual C++",
+    "publisher": "Microsoft",
+    "version": "2010",
+    "arch": "x86",
+    "url": "https://download.microsoft.com/download/1/6/5/165255e7-1014-4d0a-b094-b6a430a6bffc/vcredist_x86.exe",
+    "hosts": [
+      "download.microsoft.com"
+    ],
+    "size": 8993744,
+    "sha256": "99dce3c841cc6028560830f7866c9ce2928c98cf3256892ef8e6cf755147b0d8",
+    "kind": "exe",
+    "args": [
+      "/q",
+      "/norestart"
+    ],
+    "detect": [
+      "Windows/SysWOW64/msvcp100.dll",
+      "Windows/SysWOW64/msvcr100.dll"
+    ],
+    "use": "Game viết bằng Visual C++",
+    "en": "Games built with Visual C++",
+    "trang_thai": "chua_thu"
+  },
+  {
+    "id": "net8-x86",
+    "name": ".NET Desktop Runtime",
+    "publisher": "Microsoft",
+    "version": "8",
+    "arch": "x86",
+    "url": "https://aka.ms/dotnet/8.0/windowsdesktop-runtime-win-x86.exe",
+    "hosts": [
+      "aka.ms",
+      "builds.dotnet.microsoft.com",
+      "download.visualstudio.microsoft.com",
+      "dotnetcli.azureedge.net"
+    ],
+    "size": 53693344,
+    "sha256": null,
+    "kind": "exe",
+    "args": [
+      "/quiet",
+      "/norestart"
+    ],
+    "detect": [
+      "Program Files (x86)/dotnet/shared/Microsoft.WindowsDesktop.App/8.*/PresentationFramework.dll"
+    ],
+    "use": "Ứng dụng .NET 8",
+    "en": ".NET 8 apps",
+    "trang_thai": "chua_chay"
+  },
+  {
+    "id": "dx",
+    "name": "DirectX",
+    "publisher": "Microsoft",
+    "version": "June 2010",
+    "arch": "x64+x86",
+    "url": "https://download.microsoft.com/download/8/4/a/84a35bf1-dafe-4ae8-82af-ad2ae20b6b14/directx_Jun2010_redist.exe",
+    "hosts": [
+      "download.microsoft.com"
+    ],
+    "size": 100275120,
+    "sha256": "053f76dcbb28802e23341b6a787e3b0791c0fa5c8d4d011b1044172dbf89c73b",
+    "kind": "exe",
+    "args": [
+      "/Q",
+      "/T:{dir}"
+    ],
+    "detect": [
+      "Windows/System32/d3dx9_43.dll",
+      "Windows/SysWOW64/d3dx9_43.dll"
+    ],
+    "use": "Đồ họa và âm thanh game cũ",
+    "en": "Legacy graphics and audio",
+    "trang_thai": "chua_thu",
+    "setup": "DXSETUP.exe",
+    "setupArgs": [
+      "/silent"
+    ]
+  },
+  {
+    "id": "openal",
+    "name": "OpenAL",
+    "publisher": "Creative Labs",
+    "version": "1.1",
+    "arch": "x64+x86",
+    "url": "https://www.openal.org/downloads/oalinst.zip",
+    "hosts": [
+      "www.openal.org"
+    ],
+    "size": 590434,
+    "sha256": "d165bcb7628fd950d14847585468cc11943b2a1da92a59a839d397c68f9d4b06",
+    "kind": "exe",
+    "args": [
+      "/S"
+    ],
+    "detect": [
+      "Windows/System32/OpenAL32.dll",
+      "Windows/SysWOW64/OpenAL32.dll"
+    ],
+    "use": "Âm thanh 3D",
+    "en": "3D audio",
+    "trang_thai": "chua_thu",
+    "archive": "oalinst.exe"
+  }
+]

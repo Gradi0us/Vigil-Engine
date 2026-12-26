@@ -142,6 +142,7 @@ object Store {
     /** Biến môi trường cho một lần chạy. Phần gõ tay đứng sau nên thắng. */
     fun env(c: Context): LinkedHashMap<String, String> {
         val e = LinkedHashMap<String, String>()
+        e.putAll(MoiTruong.env)
         val tmp = tmp(c).path
         e["HOME"] = tmp; e["TMPDIR"] = tmp
         e["VIGIL_CHILD"] = runner(c).path                                                 // CreateProcess mở tiến trình con bằng tệp này

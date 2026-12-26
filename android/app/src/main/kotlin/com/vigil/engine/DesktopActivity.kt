@@ -343,7 +343,9 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
     // ---- mở chương trình ----
     private fun run(p: Program, forced: Boolean? = null, at: View? = null) {
         if (!p.exe.canRead()) { closeSheet(); toast(t("Không đọc được ${p.exe.name}", "Cannot read ${p.exe.name}")); return }
-        val from = at ?: spots[p.exe.path]
+        EnvironmentUi(this).open(p) { ready -> launchReady(ready, forced, at ?: spots[p.exe.path]) }
+    }
+    private fun launchReady(p: Program, forced: Boolean?, from: View?) {
         worker.execute {
             val full = forced ?: Store.prefs(this).let { s -> if (s.contains("man." + p.exe.path)) s.getBoolean("man." + p.exe.path, false) else PeInfo.usesGpu(p.exe) }
             runOnUiThread { if (full) alone(p, from) else window(p, from); closeSheet(); pinned = false }
@@ -564,7 +566,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
             var files = listOf<File>()
             override fun getCount() = files.size; override fun getItem(i: Int) = files[i]; override fun getItemId(i: Int) = i.toLong()
             override fun getView(i: Int, old: View?, parent: ViewGroup?): View {
-                val f = files[i]; val dir = f.isDirectory; val exe = f.name.endsWith(".exe", true)
+                val f = files[i]; val dir = f.isDirectory; val exe = f.extension.lowercase() in setOf("exe", "jar")
                 val r = LinearLayout(this@DesktopActivity).apply { gravity = Gravity.CENTER_VERTICAL; background = Look.press(dp(12).toFloat()); setPadding(dp(8), 0, dp(12), 0); minimumHeight = dp(50) }
                 r.addView(if (exe) ImageView(r.context).also { icon(Program(f.name, f), it) } else Glyph(r.context, if (dir) Glyph.Kind.FOLDER else Glyph.Kind.FILE, "").apply { isClickable = false; background = null; tint = if (dir) 0xFF7CC8FF.toInt() else 0xCCFFFFFF.toInt() }, LinearLayout.LayoutParams(dp(30), dp(30)))
                 r.addView(text(f.name, 14.5f).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.MIDDLE; setPadding(dp(12), 0, dp(12), 0) }, LinearLayout.LayoutParams(0, -2, 1f))

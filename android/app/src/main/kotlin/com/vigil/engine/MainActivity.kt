@@ -118,7 +118,7 @@ class MainActivity : Activity() {
     private fun play(exe: File, args: List<String>) {
         if (busy) { toast("Đang chạy phép thử, chờ xong đã"); return }
         if (!exe.canRead()) { toast("Không đọc được ${exe.path}. Cấp lại quyền truy cập mọi tệp"); return }
-        startActivity(Launch.intent(this, exe, args))
+        EnvironmentUi(this).open(Program(exe.name, exe, args)) { startActivity(Launch.intent(this, it.exe, it.args)) }
     }
     private fun more(dir: File, exe: File) {
         val rows = mutableListOf("Mở kèm tham số", "Chạy như cửa sổ lệnh, xem chữ in ra", "Kiểm hàm Windows còn thiếu")

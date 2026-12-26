@@ -5,6 +5,8 @@ H = os.path.dirname(os.path.abspath(__file__))
 kt = open(H + "/app/src/main/kotlin/com/vigil/engine/Engine.kt", encoding="utf-8").read(); c = open(H + "/vigil_android.c", encoding="utf-8").read()
 TYPES = {"Int": "I", "Long": "J", "Boolean": "Z", "Float": "F", "Double": "D", "String": "Ljava/lang/String;", "Array<String>": "[Ljava/lang/String;", "ByteArray": "[B", "IntArray": "[I", "FloatArray": "[F", "Surface": "Landroid/view/Surface;", "": "V"}
 CT = {"I": "jint", "J": "jlong", "Z": "jboolean", "F": "jfloat", "D": "jdouble", "Ljava/lang/String;": "jstring", "[Ljava/lang/String;": "jobjectArray", "[B": "jbyteArray", "[I": "jintArray", "[F": "jfloatArray", "Landroid/view/Surface;": "jobject", "V": "void"}
+TYPES["DoubleArray"] = "[D"
+CT["[D"] = "jdoubleArray"
 def sig(args, ret): return "(" + "".join(TYPES[a.split(":")[1].strip().rstrip("?")] for a in args.split(",") if a.strip()) + ")" + TYPES[(ret or "").strip().rstrip("?")]
 def split(s): return re.findall(r"\[*(?:L[^;]+;|[A-Z])", s)
 bad = 0
