@@ -45,7 +45,7 @@ __attribute__((constructor)) void opt_init(void) {
     const char *e = getenv("VIGIL_OPT");
     if (done || !e) return;
     done = true;
-    char s[1024]; snprintf(s, sizeof s, "%s", e);
+    char s[4096]; snprintf(s, sizeof s, "%s", e);
     apply(s, 2);
 }
 extern void role_refresh(void) __attribute__((weak));

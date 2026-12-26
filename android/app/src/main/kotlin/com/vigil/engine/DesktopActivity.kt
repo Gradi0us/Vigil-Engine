@@ -484,11 +484,12 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
         v.addView(HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; clipToPadding = false; addView(row) }, LinearLayout.LayoutParams(-1, 0, 1f))
         v.addView(text(t("Chạm để chuyển, vuốt lên để đóng", "Tap to switch, swipe up to close"), 12f, Look.DIM).apply { setPadding(dp(20), 0, dp(20), dp(14)) })
     }
-    private fun openSettings(): Unit = openSheet("settings", dp(540), dp(400)) { v ->
+    private fun openSettings(): Unit = openSheet("settings", dp(700), dp(400)) { v ->
         head(v, t("Cài đặt", "Settings"), null)
-        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), 0, dp(20), dp(16)) }
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(14), 0, dp(20), dp(16)) }
+        val scroll = ScrollView(this).apply { addView(list) }; val side = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(10), dp(2), dp(6), dp(10)) }
         fun line(a: String, b: String, right: View) = list.addView(LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(0, dp(10), 0, dp(10)); addView(LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; addView(text(a, 15f)); if (b.isNotEmpty()) addView(text(b, 12.5f, Look.DIM).apply { setPadding(0, dp(2), dp(12), 0); setLineSpacing(0f, 1.15f) }) }, LinearLayout.LayoutParams(0, -2, 1f)); addView(right) })
-        @Suppress("DEPRECATION") line(t("Hiệu năng cao", "High performance"), t("Chương trình mở sau đó chạy nhanh hơn, máy ấm hơn.", "Programs opened from now on run faster and warmer."), Switch(this).apply { isChecked = Store.fast(context); setOnCheckedChangeListener { _, on -> Store.setFast(context, on) } })
+        fun general() {
         val sizes = LinearLayout(this).apply { background = Look.round(0x14FFFFFF, dp(12).toFloat()); setPadding(dp(3), dp(3), dp(3), dp(3)) }
         val was = Store.prefs(this).getInt("ban.co", 1)
         fun pick(now: Int) { sizes.removeAllViews(); listOf(t("Lớn", "Large"), t("Vừa", "Medium"), t("Nhỏ", "Small")).forEachIndexed { i, s -> sizes.addView(text(s, 13.5f, if (i == now) Look.INK else Look.TEXT).apply { gravity = Gravity.CENTER; background = Look.press(dp(9).toFloat(), if (i == now) Look.round(Look.TEAL, dp(9).toFloat()) else null); setOnClickListener { Store.prefs(context).edit().putInt("ban.co", i).apply(); pick(i); if (i != was) toast(t("Cỡ mới có tác dụng ở lần mở máy sau", "The new size applies next time you start")) } }, LinearLayout.LayoutParams(dp(58), dp(38))) } }
@@ -498,7 +499,15 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
         if (host != null) line(t("Game và engine", "Games and engine"), t("Kho game, engine cho từng game, đồ hoạ, bộ nhớ.", "Library, engine per game, graphics, memory."), text(t("Mở", "Open"), 13.5f, Look.TEXT, true).apply { gravity = Gravity.CENTER; setPadding(dp(18), dp(9), dp(18), dp(9)); background = Look.press(dp(12).toFloat(), Look.round(0x24FFFFFF, dp(12).toFloat())); setOnClickListener { openHost("settings") } })
         val d = android.os.StatFs(filesDir.path); line(t("Ổ C:", "Drive C:"), t("Còn trống %.0f GB", "%.0f GB free").format(d.availableBytes / 1073741824f), android.widget.Space(this))
         line(t("Máy này", "This PC"), "${Build.MODEL}, Android ${Build.VERSION.RELEASE}, Vigil Engine, $wide × $high", android.widget.Space(this))
-        v.addView(ScrollView(this).apply { addView(list) }, LinearLayout.LayoutParams(-1, 0, 1f))
+        }
+        var at = 0; lateinit var go: (Int) -> Unit
+        val panel = EnginePanel(this, list) { val y = scroll.scrollY; go(at); scroll.post { scroll.scrollTo(0, y) } }
+        val pages = listOf(t("Chung", "General")) + EnginePanel.Page.entries.map { t(it.vi, it.en) }
+        go = { i -> if (i != at) scroll.scrollTo(0, 0); at = i; list.removeAllViews(); if (i == 0) general() else panel.show(EnginePanel.Page.entries[i - 1])
+            for (n in 0 until side.childCount) side.getChildAt(n).let { it.isSelected = n == i; it.background = Look.press(dp(10).toFloat(), if (n == i) Look.round(0x2EFFFFFF, dp(10).toFloat()) else null) } }
+        pages.forEachIndexed { i, n -> side.addView(text(n, 14f).apply { gravity = Gravity.CENTER_VERTICAL; maxLines = 1; setPadding(dp(12), 0, dp(8), 0); setOnClickListener { go(i) } }, LinearLayout.LayoutParams(-1, dp(44))) }
+        v.addView(LinearLayout(this).apply { addView(ScrollView(context).apply { isVerticalScrollBarEnabled = false; addView(side) }, LinearLayout.LayoutParams(dp(150), -1)); addView(scroll, LinearLayout.LayoutParams(0, -1, 1f)) }, LinearLayout.LayoutParams(-1, 0, 1f))
+        go(1)
     }
     private fun head(v: LinearLayout, title: String, back: (() -> Unit)?): TextView { // nút đỏ đóng ở góc trái như macOS
         val label = text(title, 15f, Look.TEXT, true).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.START; gravity = Gravity.CENTER }

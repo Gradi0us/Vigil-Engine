@@ -121,7 +121,7 @@ int vigil_desk_open(const char *root, const char *tmp, const char *log) {
     if (!root || !tmp) return -2;
     if (atomic_flag_test_and_set(&once)) return -1;
     setenv("HOME", tmp, 1); setenv("TMPDIR", tmp, 1); mkdir(tmp, 0700);
-    const char *o = getenv("VIGIL_OPT"); char all[2048];
+    const char *o = getenv("VIGIL_OPT"); char all[4096];
     snprintf(all, sizeof all, "%s%sban.chung=1", o ? o : "", o && *o ? ";" : ""); setenv("VIGIL_OPT", all, 1); // cho các tiến trình con
     char on[] = "ban.chung=1"; opt_init(); opt_live(on); // thư viện đã đọc VIGIL_OPT lúc nạp
     desk_root = strdup(root);

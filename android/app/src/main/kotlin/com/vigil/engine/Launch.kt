@@ -42,7 +42,7 @@ object Launch {
             .putExtra(PlayActivity.SCREEN, env["VIGIL_SCREEN"])
             .putExtra(PlayActivity.PAD, p.getInt("pad", 0))
             .putExtra(PlayActivity.DRAG, p.getBoolean("drag", false))
-            .putExtra(PlayActivity.FPS, true)
+            .putExtra(PlayActivity.FPS, p.getBoolean("fps", true))
             .putExtra(PlayActivity.HINT, p.getBoolean("hint", true))
             .putExtra(PlayActivity.FLAGS, Store.flags(c).joinToString(" "))
     }
