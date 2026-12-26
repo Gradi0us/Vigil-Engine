@@ -43,6 +43,7 @@ static struct { const char *name; int limit; _Atomic u8 pinned; } images[] = {
 static bool set_level(const char *name, int level, u8 who) {
     for (int i = 0; i < IMAGE_COUNT; i++) if (!strcasecmp(name, images[i].name)) {
         if (level < 0 || level > images[i].limit || (i == IMAGE_TILE && !optics_ratio(level))) return false;
+        if (i == IMAGE_FLUID && level == 1) return false; // Chưa có tự động.
         if (who >= images[i].pinned) {
             images[i].pinned = who;
             image_level[i] = (u8)level;

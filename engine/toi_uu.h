@@ -11,7 +11,9 @@
 // X(mã, "tên", mặc định, đổi được giữa lúc chạy, "việc nó làm")
 #define IMAGE_SETTINGS(X) X(NET, "hinh.net", 3) \
     X(OPTICS, "hinh.optics", 5) \
-    X(TILE, "hinh.tile", 100)
+    X(TILE, "hinh.tile", 100) \
+    X(FLUID, "hinh.fluid", 2) \
+    X(FLOW, "hinh.flow", 1)
 enum {
 #define X(id, name, maxval) IMAGE_##id,
     IMAGE_SETTINGS(X)

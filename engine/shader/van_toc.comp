@@ -1,0 +1,26 @@
+#version 450
+layout(local_size_x=8,local_size_y=8) in;
+// Hai ma trận VP_đích * inverse(VP_nguồn), không jitter, Z gần = 0.
+layout(std430,binding=0) readonly buffer Scene {
+    mat4 reproj[2];
+    vec4 jitter;
+    vec4 pixels[];
+};
+layout(std430,binding=1) writeonly buffer Motion { vec4 field[]; };
+layout(push_constant) uniform Params { ivec2 size; int radius; float gain; };
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p,size))) return;
+    int side = int(gl_GlobalInvocationID.z);
+    int i = (side*size.y+p.y)*size.x+p.x;
+    vec2 j = side==0 ? jitter.xy : jitter.zw;
+    vec2 uv = (vec2(p)+0.5)/vec2(size)-j;
+    float z = pixels[i].w;
+    vec4 h = reproj[side]*vec4(uv*2.0-1.0,z,1.0);
+    vec4 v = vec4(0);
+    if (z>=0.0 && z<=1.0 && h.w>0.000001 && h.z>=0.0 && h.z<=h.w) {
+        vec2 dst = h.xy/h.w*0.5+0.5;
+        if (all(lessThan(abs(dst),vec2(2)))) v = vec4(dst-uv,h.z/h.w,1);
+    }
+    field[i] = v;
+}

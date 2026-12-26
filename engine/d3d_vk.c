@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include "d3d_bc.h"
 #include "toi_uu.h"
+#include "nhip.h"
 #include "bo_nho.h"
 #include <dlfcn.h>
 #include <errno.h>
@@ -845,6 +846,8 @@ struct Swap {
     u32 *px; size_t px_n; u64 due; void (*told)(void *); void *who;
     // đường swapchain của driver
     Man man;
+    FluidMeter fluid;
+    u64 fluid_reported;
     void *window; bool native; VkSurfaceKHR surface; VkSwapchainKHR chain; VkImage img[IMAGES]; VkSemaphore done[IMAGES]; u32 img_n, cw, ch; VkFormat cfmt; int cinterval; bool clinear, stale; VkSurfaceTransformFlagBitsKHR cturn; VkImage mid; GpuMem midmem; // clinear: ảnh nguồn đọc ra ánh sáng tuyến tính, nên đích phải là dạng sRGB. mid: ảnh sRGB trung gian khi surface không có dạng đó
 };
 
@@ -1036,6 +1039,8 @@ static bool man_read(Swap *s) {
     for (u32 j = 0; j < count; ++j) {
         u64 t = v[j].actualPresentTime;
         if (t <= m->last) continue;
+        FluidWindow *shown = fluid_window(&s->fluid, t);
+        if (shown) ++shown->displayed;
         if (m->last) man_sample(t - m->last, m->refresh);
         m->last = t;
     }
@@ -1099,6 +1104,17 @@ static VkResult chain_make(Swap *s, u32 w, u32 h, int interval, bool linear) {
 extern _Atomic u32 mark_end __attribute__((weak)); void mark_put(const char *what, u64 a, u64 b) __attribute__((weak)); // dòng thời gian của nt_d3d12.c
 #define MARK(what, a, b) do { if (&mark_end && __builtin_expect(atomic_load_explicit(&mark_end, memory_order_relaxed) != 0, 0)) mark_put(what, (u64)(a), (u64)(b)); } while (0)
 static VkResult present_driver(Swap *s, VkImage src, VkImageLayout layout, VkFormat fmt, u32 w, u32 h, int interval, u32 ww, u32 wh, bool sampled, u32 samples) {
+    // src chỉ là ảnh cuối. Chưa xác nhận được cảnh trước HUD thì giữ nguyên đường thật.
+    if (image_level[IMAGE_FLUID] == 2) {
+        u64 time = now_ns();
+        if (!s->fluid.active) {
+            s->fluid = (FluidMeter){ .active = true, .epoch = time };
+            s->fluid_reported = 0;
+            log_api("Vigil FluidMotion 2× -> 1×: thiếu cảnh trước HUD, depth và VP");
+        }
+        FluidWindow *input = fluid_window(&s->fluid, time);
+        if (input) ++input->real;
+    } else s->fluid.active = false;
     const int level = atomic_load_explicit(&image_level[IMAGE_NET], memory_order_relaxed);
     const int mode = image_level[IMAGE_OPTICS];
     const int ratio = mode >= 2 ? image_level[IMAGE_TILE] : 100;
@@ -1181,6 +1197,19 @@ static VkResult present_driver(Swap *s, VkImage src, VkImageLayout layout, VkFor
         opt_count(OPT_SYNC_MAN, 0);
     } else pace(interval);
     MARK("trinh: het gian nhip", interval, 0); pthread_mutex_lock(&d->queue_mu); r = d->vkQueuePresentKHR(d->queue, &p); pthread_mutex_unlock(&d->queue_mu);
+    if (s->fluid.active) {
+        u64 time = now_ns();
+        FluidWindow *out = fluid_window(&s->fluid, time);
+        if (out && (!r || r == VK_SUBOPTIMAL_KHR)) ++out->submitted;
+        if (time - s->fluid.epoch >= 2000000000ull) {
+            FluidWindow *w = fluid_window(&s->fluid, time - 2000000000ull);
+            if (w && w->start > s->fluid_reported) {
+                s->fluid_reported = w->start;
+                log_api("Vigil FluidMotion 1×: %u thật, 0 sinh, %u đã nộp, %u có phản hồi hiển thị / s",
+                        w->real, w->submitted, w->displayed);
+            }
+        }
+    }
     if ((!r || r == VK_SUBOPTIMAL_KHR) && gui_native_picture) gui_native_picture(s->window, area);
     if (r == VK_ERROR_OUT_OF_DATE_KHR || (r == VK_SUBOPTIMAL_KHR && chain_moved(s))) s->stale = true;
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) r = 0;
