@@ -1,7 +1,7 @@
 # PLAN-v1-windows-lite-arm-astra
 
 **Created**: 2026-12-26
-**Last Updated**: 2026-12-26: bản đầu, giao cho Astra (Codex, `gpt-6.3-astra`)
+**Last Updated**: 2026-12-26: thêm gói A11, đối chiếu từng dòng với Windows thật
 **Research Target**: "Windows Lite ARM": một máy Windows gọn, chỉ để chơi game, chạy trên Vigil Engine trong điện thoại ARM64
 **Mode**: Planning · **Level**: L3-Analyze · **Type**: PLAN · **Language**: vi
 **Context**: `CON-THIEU.md`, `../engine/CONTRACT.md`, `PLAN-v1-vigil-desktop-one-windows-pc.md`, `do-phu/*.md`
@@ -160,6 +160,28 @@ Một lời gọi đi: `game → bộ dịch → bảng Api → hàm ARM64 → A
 - **Làm:** đo RAM và thời gian mở của từng thư viện khi chưa dùng; thư viện nào khởi động sớm vô ích thì để tới lần gọi đầu. Mỗi thay đổi một công tắc.
 - **Đạt khi:** có bảng trước và sau; `hello.exe` mở nhanh hơn hoặc bằng, RAM thấp hơn; không có lỗi mới.
 
+### A11. Giống Windows thật, đo được từng dòng
+
+**Mục tiêu**: thay câu hỏi "đã giống Windows chưa" bằng một con số chỉ được giảm. Đáp án lấy từ Windows 11 thật trên máy tính của chủ dự án, không lấy từ trí nhớ hay từ mã của dự án khác. Wine cũng dựa vào Windows thật để biết bài thử của mình đúng hay sai.
+
+| Tầng | So cái gì | Đáp án | Tình trạng |
+|---|---|---|---|
+| T1 Hành vi | Giá trị trả về, mã lỗi, đầu ra của từng lệnh gọi, nhất là các ca lỗi | `engine/tests/that/windows.txt`, ghi bởi `tools/so_that.py ghi` | **Đang chạy**: 747 dòng, lượt đầu lệch 136 dòng ngoài danh sách đã biết |
+| T2 Có mặt | Tên hàm mỗi DLL cung cấp | Bảng xuất của 57 DLL thật trong System32 (`tools/xuat_that.py`), chỉ đọc tên | **Đang có 13.568 / 19.257 hàm (70%)**. Không nhắm 100%: nhiều hàm chỉ Windows tự gọi. Thứ tự làm theo sổ A5 và `goi_game.py` |
+| T3 Chữ ký | Số byte tham số (32 bit sai một chữ là lệch ngăn xếp), cỡ và vị trí từng trường của struct | `Windows.Win32.winmd` của Microsoft, đọc bằng công cụ, không chép tệp vào kho trước khi xét giấy phép | Chưa làm |
+| T4 Hình | Cùng cảnh D3D9/11/12, so từng điểm ảnh | WARP (bộ vẽ bằng CPU của Microsoft) trên Windows thật | Chưa làm |
+| T5 Chương trình thật | Cùng phần mềm miễn phí, cùng thao tác, so đầu ra | Bộ A6 chạy ở hai nơi | Sau A6 |
+
+**Cách làm mỗi vòng**: viết thêm dòng sự thật → ghi đáp án trên Windows → chạy engine → sửa → hạ trần `TRAN` trong `engine/tests/run.sh`. Trần không bao giờ được nâng để cho qua; dòng không nên theo thì ghi vào `biet.txt` kèm lý do.
+
+**An toàn cho máy tính ghi đáp án**: `that.c` chỉ đọc. Không ghi tệp hay registry, không hiện cửa sổ, không in tên người dùng, đường dẫn riêng, giờ hay địa chỉ. Bài thử có ghi (`sys`, `files`, `msi`, `driver`) không chạy trên máy này.
+
+**Điều học được ở lượt đầu**: bài thử tự chấm có thể sai mà không ai biết. `threads.c` đòi hẹn giờ độ phân giải cao gọi lại bằng APC, còn Windows thật trả lỗi 87. Vì vậy hành vi mới phải có dòng trong T1 trước khi viết mã.
+
+**Giới hạn phải nói rõ**: "giống hoàn toàn" không đạt được bằng cách này. Mã nhân Windows, driver chống gian lận và phần cứng thật vẫn nằm ngoài. T1 chỉ chứng minh cho những lệnh đã được hỏi.
+
+**Chia việc**: A11.1 (handle, đồng bộ, luồng, bộ nhớ, DLL, nt) ở `ve-that1`; A11.2 (tệp, registry, chữ, cửa sổ, vẽ, mạng) ở `ve-that2`; sau đó T3, rồi T4.
+
 ### Phần của Claude, không giao
 Ghép và đẩy git, thử trên điện thoại, FPS và nhiệt, giao diện, bộ dịch CPU.
 
@@ -276,6 +298,8 @@ Danh sách tệp game đọc trên điện thoại thử qua ADB. `eldenring.exe
 | 5 | Tsai và cộng sự (2016), A Study of Modern Linux API Usage and Compatibility, EuroSys | https://oscarlab.github.io/api-compat-study |
 | 6 | Microsoft Learn, Windows umbrella libraries | https://learn.microsoft.com/en-us/windows/win32/apiindex/windows-umbrella-libraries |
 | 7 | Notebookcheck, Proton 11 ARM Beta | https://www.notebookcheck.net/Valve-s-new-Proton-11-ARM-beta-gets-Hollow-Knight-Silksong-running-past-100-FPS-on-the-Ayn-Odin-2-Portal.1278003.0.html |
+| 8 | Wine wiki (bản sao), Conformance Tests: bài thử phải chạy trên Windows để biết đúng | https://forge.fsky.io/brunodev85/wine/wiki/Conformance-Tests |
+| 9 | Microsoft, win32metadata | https://github.com/microsoft/win32metadata |
 
 Lược bỏ so với khuôn L3: câu trích của người nổi tiếng và thang trưởng thành theo cỡ công ty, vì không giúp người làm việc.
 
