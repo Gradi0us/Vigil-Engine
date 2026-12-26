@@ -1108,7 +1108,11 @@ API(gdi32_CreateDIBSection) {
     gui_lock();
     bool ok = head && dib_view(&v, head, NULL, U32(2) == 1, dc_get(arg(c, 0))) && v.h > 0 && v.h <= MAXW;
     gui_unlock();
-    if (!ok) { set_err(c, 87); return 0; }
+    if (!ok) {
+        if (!head || head->size < sizeof *head || head->bpp == 1 || head->bpp == 4 || head->bpp == 8 ||
+            head->bpp == 16 || head->bpp == 24 || head->bpp == 32) set_err(c, 87);
+        return 0;
+    }
     u64 bytes = (u64)abs(v.pitch) * (u64)v.h, size = (bytes + 0xffff) & ~0xffffull;
     if (section) mem = (u8 *)kcall("MapViewOfFile", 5, section, (u64)0xf001f, (u64)0, (u64)0, (u64)0);
     else mem = vg_alloc(0, size, 3);
@@ -1974,6 +1978,12 @@ static void path_box_shape(DC *d, Path *p, double l, double t, double r, double 
     path_arc(p, d, r - rx, b - ry, rx, ry, M_PI * 1.5, M_PI * 2, false);
     path_close(p);
 }
+static int ellipse_inset(int row, int w, int h) {
+    double ratio = (w - 1.) / (h - 1.);
+    double span = sqrt(row * (h - 1. - row) * ratio * ratio + (w % 2 ? 0 : .25));
+    int inset = (int)ceil((w - 1) * .5 - span);
+    return MAX(0, inset);
+}
 // Đứng thẳng: vành ngoài bằng bút, ruột bằng cọ, từng hàng một.
 static u64 round_shape(DC *d, Rect r, int ew, int eh) {
     const Pen pen = pen_get(d); const int w = fix_round(pen.w); const bool line = pen.on;
@@ -1996,10 +2006,21 @@ static u64 round_shape(DC *d, Rect r, int ew, int eh) {
         dc_done(d, r, false);
         return 1;
     }
+    // Bút một điểm đi qua tâm các điểm biên. Khi viền thoải, nối tới hàng kế để không đứt nét.
+    bool thin = k == 1 && ew == W && eh == H && W > 2 && H > 2;
     for (int y = 0; y < H; y++) {
-        int a = round_inset(y, H, rx, ry), b = W - a;
+        int a, a2;
         const bool in = y >= k && y < H - k;
-        int a2 = in ? k + round_inset(y - k, H - 2 * k, MAX(rx - k, 0), MAX(ry - k, 0)) : b, b2 = in ? W - a2 : b;
+        if (thin) {
+            int row = MIN(y, H - 1 - y);
+            a = ellipse_inset(row, W, H);
+            int outer = row ? ellipse_inset(row - 1, W, H) : W;
+            a2 = MAX(a + 1, outer);
+        } else {
+            a = round_inset(y, H, rx, ry);
+            a2 = in ? k + round_inset(y - k, H - 2 * k, MAX(rx - k, 0), MAX(ry - k, 0)) : W - a;
+        }
+        int b = W - a, b2 = in ? W - a2 : b;
         if (a2 > b2) a2 = b2 = b;
         if (line) { fill_at(d, (Rect){ r.l + a, r.t + y, r.l + MAX(a2, a), r.t + y + 1 }, &pen.p, rop); if (b2 < b) fill_at(d, (Rect){ r.l + b2, r.t + y, r.l + b, r.t + y + 1 }, &pen.p, rop); }
         if (in && brush.kind) fill_at(d, (Rect){ r.l + a2, r.t + y, r.l + b2, r.t + y + 1 }, &brush, rop);
@@ -2098,7 +2119,11 @@ API(gdi32_GetPath) {
 GDI(gdi32_SetPixel) {
     DC *d = dc_get(arg(c, 0));
     if (!dc_begin(d)) return 0xffffffffu;
-    const Pt at = spt(d, I32(1), I32(2)); const Rect r = { at.x, at.y, at.x + 1, at.y + 1 };
+    const Pt at = spt(d, I32(1), I32(2));
+    int i = 0;
+    while (i < d->eff.n && !rect_has(d->eff.r[i], at.x, at.y)) i++;
+    if (i == d->eff.n) return 0xffffffffu;
+    const Rect r = { at.x, at.y, at.x + 1, at.y + 1 };
     Paint p = paint_solid(pix_of(d, U32(3)));
     fill_at(d, r, &p, 0xf0);
     dc_done(d, r, false);
@@ -2532,7 +2557,7 @@ static int draw_text(DC *d, const u16 *s, int n, Rect *rc, u32 fl, i32 *params, 
     if (n < 0) n = (int)wlen(s);
     fonts_trim();
     TextPen t = { d, dc_font(d), 0 }; const Font *f = t.f; const double ux = text_unit(d), uy = d->st.turned || plain_map(d) ? 1 : scale_y(d);
-    const int mark_cap = 16; int marks[16], mark_n = 0, len = 0, lines = 0, widest = 0, used = 0;
+    const int mark_cap = 16; int marks[16], mark_n = 0, len = 0, widest = 0, used = 0;
     u16 *b = malloc((size_t)(n + 1) * 2);
     if (!b) return 0;
     for (int i = 0; i < n; i++) {
@@ -2583,7 +2608,7 @@ static int draw_text(DC *d, const u16 *s, int n, Rect *rc, u32 fl, i32 *params, 
                 fill_at(d, (Rect){ at, Y0 + y + f->under_y, at + text_width(d, line + marks[m] - i, 1), Y0 + y + f->under_y + f->under_h }, &p, 0xf0);
             }
         }
-        y += step; lines++; used = MIN(next, len);
+        y += step; used = MIN(next, len);
         if (next > len || (next == len && !hard)) break;
         i = next;
         if (!calc && !(fl & DT_NOCLIP) && y >= room_h) break; // phần còn lại nằm ngoài khung
@@ -2913,6 +2938,42 @@ static void list_face_as(Listed **l, int *n, int *cap, const FontFace *f, const 
         if (!every) return;
     }
 }
+static void font_families(void (*visit)(void *, const FontFace *, const u16 *), void *ctx) {
+    for (int i = 0; i < face_n; i++) { // mỗi họ một lần, lấy mặt thường nhất
+        const FontFace *f = faces[i]; bool best = !f->dead;
+        for (int k = 0; k < face_n && best; k++) if (k != i && !faces[k]->dead && wsame(faces[k]->names[0], f->names[0])) { const LogFont lf = { .weight = 400 }; const int a = style_cost(f, &lf), b = style_cost(faces[k], &lf); best = a < b || (a == b && i < k); }
+        if (best) visit(ctx, f, f->names[0]);
+    }
+    for (int i = 0; i < SUBSTS && face_n; i++) if (substs[i].listed) { // tên Windows có phông thay thì kể như đã cài
+        u16 *w = a2wdup(substs[i].name); LogFont lf = { .weight = 400, .charset = 1 }; const struct Subst *sub; bool have = false;
+        for (int k = 0; k < face_n && !have; k++) have = !faces[k]->dead && face_named(faces[k], w);
+        put_name(lf.face, 32, w);
+        const FontFace *f = have ? NULL : font_pick(&lf, &sub);
+        if (f) visit(ctx, f, w);
+        free(w);
+    }
+}
+typedef struct { Listed **list; int *n, *cap; u8 charset; } FamilyList;
+static void list_family(void *ctx, const FontFace *f, const u16 *name) {
+    FamilyList *l = ctx;
+    list_face_as(l->list, l->n, l->cap, f, name, l->charset, true);
+}
+typedef void (*FontEntry)(const char *, const char *);
+static void font_entry(void *ctx, const FontFace *f, const u16 *name) {
+    const char *path = f->file->path;
+    if (!path) return;
+    u16 face[32] = {0};
+    char family[128];
+    put_name(face, 32, name);
+    w2a(face, -1, family, sizeof family);
+    (*(FontEntry *)ctx)(family, path);
+}
+void gdi_font_entries(FontEntry add) {
+    gui_lock();
+    fonts_scan();
+    font_families(font_entry, &add);
+    gui_unlock();
+}
 static u64 enum_fonts(u64 proc, u64 lp, const LogFont *want, bool wide) {
     Listed *l = NULL; int n = 0, cap = 0; const u8 cs = want ? want->charset : 1; u64 r = 1;
     gui_lock();
@@ -2923,19 +2984,8 @@ static u64 enum_fonts(u64 proc, u64 lp, const LogFont *want, bool wide) {
         const struct Subst *s = hit ? NULL : subst_of(name);
         if (s && face_n) for (int k = 0; k < 4; k++) { LogFont lf = { .weight = k & 1 ? 700 : 400, .italic = k >> 1, .charset = 1 }; put_name(lf.face, 32, name); const struct Subst *sub; const FontFace *f = font_pick(&lf, &sub); if (f) { FontFace t = *f; t.weight = lf.weight; t.italic = lf.italic; t.style = NULL; list_face_as(&l, &n, &cap, &t, name, cs, true); } }
     } else {
-        for (int i = 0; i < face_n; i++) { // mỗi họ một lần, lấy mặt thường nhất
-            const FontFace *f = faces[i]; bool best = !f->dead;
-            for (int k = 0; k < face_n && best; k++) if (k != i && !faces[k]->dead && wsame(faces[k]->names[0], f->names[0])) { const LogFont lf = { .weight = 400 }; const int a = style_cost(f, &lf), b = style_cost(faces[k], &lf); best = a < b || (a == b && i < k); }
-            if (best) list_face_as(&l, &n, &cap, f, f->names[0], cs, true);
-        }
-        for (int i = 0; i < SUBSTS && face_n; i++) if (substs[i].listed) { // tên Windows có phông thay thì kể như đã cài
-            u16 *w = a2wdup(substs[i].name); LogFont lf = { .weight = 400, .charset = 1 }; const struct Subst *sub; bool have = false;
-            for (int k = 0; k < face_n && !have; k++) have = !faces[k]->dead && face_named(faces[k], w);
-            put_name(lf.face, 32, w);
-            const FontFace *f = have ? NULL : font_pick(&lf, &sub);
-            if (f) list_face_as(&l, &n, &cap, f, w, cs, true);
-            free(w);
-        }
+        FamilyList families = { &l, &n, &cap, cs };
+        font_families(list_family, &families);
     }
     const char *dotted = "Fixedsys";
     if ((!want || !want->face[0] || dotted_name(want->face)) && (cs <= 1)) { Listed *e = list_add(&l, &n, &cap); if (e) { e->f = (LogFont){ .height = 16, .width = 8, .weight = 400, .pitch = 0x31 }; for (int j = 0; dotted[j]; j++) e->f.face[j] = e->full[j] = (u8)dotted[j]; const Font *k = font_open(&e->f, 1, 1, NULL); metrics_of(NULL, k, true, e->tm); e->kind = 1; } }

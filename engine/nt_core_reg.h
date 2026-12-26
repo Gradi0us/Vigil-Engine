@@ -171,12 +171,12 @@ static void reg_defaults(void) {
     #define INTL "1 Control Panel\\International"
     #define ENVK CCS "\\Control\\Session Manager\\Environment"
     static const char *const v[][3] = {
-        { NTV, "ProductName", "Windows 10 Pro" }, { NTV, "CurrentVersion", "6.3" }, { NTV, "CurrentBuild", "19045" }, { NTV, "CurrentBuildNumber", "19045" }, { NTV, "DisplayVersion", "22H2" }, { NTV, "ReleaseId", "2009" }, { NTV, "CurrentType", "Multiprocessor Free" },
-        { NTV, "EditionID", "Professional" }, { NTV, "InstallationType", "Client" }, { NTV, "SystemRoot", "C:\\Windows" }, { NTV, "PathName", "C:\\Windows" }, { NTV, "BuildLab", "19041.vb_release.191206-1406" }, { NTV, "BuildLabEx", "19041.1.amd64fre.vb_release.191206-1406" },
+        { NTV, "ProductName", "Windows 10 Pro" }, { NTV, "CurrentVersion", "6.3" }, { NTV, "CurrentBuild", WIN_STR(WIN_BUILD) }, { NTV, "CurrentBuildNumber", WIN_STR(WIN_BUILD) }, { NTV, "DisplayVersion", "22H2" }, { NTV, "ReleaseId", "2009" }, { NTV, "CurrentType", "Multiprocessor Free" },
+        { NTV, "EditionID", "Professional" }, { NTV, "InstallationType", "Client" }, { NTV, "SystemRoot", "C:\\Windows" }, { NTV, "PathName", "C:\\Windows" }, { NTV, "BuildLab", WIN_STR(WIN_BUILD) ".vb_release.191206-1406" }, { NTV, "BuildLabEx", WIN_STR(WIN_BUILD) ".1.amd64fre.vb_release.191206-1406" },
         { NTV, "RegisteredOwner", "vigil" }, { NTV, "RegisteredOrganization", "" }, { NTV, "ProductId", "00330-80000-00000-AA000" }, { NTV "\\ProfileList", "ProfilesDirectory", "C:\\Users" }, { NTV "\\ProfileList", "Default", "C:\\Users\\Default" }, { NTV "\\ProfileList", "Public", "C:\\Users\\Public" }, { NTV "\\ProfileList", "ProgramData", "C:\\ProgramData" },
         { NTV "\\ProfileList\\" USER_SID, "ProfileImagePath", "C:\\Users\\vigil" }, { NTV "\\FontSubstitutes", "MS Shell Dlg", "Microsoft Sans Serif" }, { NTV "\\FontSubstitutes", "MS Shell Dlg 2", "Tahoma" }, { NTV "\\FontSubstitutes", "Helv", "MS Sans Serif" }, { NTV "\\FontSubstitutes", "Helvetica", "Arial" }, { NTV "\\FontSubstitutes", "Times", "Times New Roman" },
         { WCV, "ProgramFilesDir", "C:\\Program Files" }, { WCV, "ProgramFilesDir (x86)", "C:\\Program Files (x86)" }, { WCV, "CommonFilesDir", "C:\\Program Files\\Common Files" }, { WCV, "CommonFilesDir (x86)", "C:\\Program Files (x86)\\Common Files" }, { WCV, "CommonW6432Dir", "C:\\Program Files\\Common Files" }, { WCV, "ProgramW6432Dir", "C:\\Program Files" }, { WCV, "ProgramFilesPath", "C:\\Program Files" },
-        { "2 SOFTWARE\\Microsoft\\DirectX", "Version", "4.09.00.0904" }, { "2 SOFTWARE\\Microsoft\\Direct3D", NULL, NULL }, { "2 SOFTWARE\\Microsoft\\Direct3D\\Drivers", NULL, NULL }, { "2 SOFTWARE\\Microsoft\\DirectDraw", NULL, NULL }, { "2 SOFTWARE\\Microsoft\\DirectInput", NULL, NULL }, { "2 SOFTWARE\\Microsoft\\DirectSound", NULL, NULL },
+        { "2 SOFTWARE\\Microsoft\\Direct3D", NULL, NULL }, { "2 SOFTWARE\\Microsoft\\Direct3D\\Drivers", NULL, NULL }, { "2 SOFTWARE\\Microsoft\\DirectDraw", NULL, NULL }, { "2 SOFTWARE\\Microsoft\\DirectInput", NULL, NULL }, { "2 SOFTWARE\\Microsoft\\DirectSound", NULL, NULL },
         { WCV "\\Uninstall", NULL, NULL }, { WCV "\\App Paths", NULL, NULL }, { WCV "\\Run", NULL, NULL }, { WCV "\\SharedDLLs", NULL, NULL }, { "2 SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall", NULL, NULL }, { "1 Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall", NULL, NULL }, { "1 Software\\Microsoft\\Windows\\CurrentVersion\\Run", NULL, NULL },
         { ENVK, "OS", "Windows_NT" }, { ENVK, "PROCESSOR_ARCHITECTURE", "AMD64" }, { ENVK, "ComSpec", "C:\\Windows\\system32\\cmd.exe" }, { ENVK, "Path", "C:\\Windows\\system32;C:\\Windows" }, { ENVK, "PATHEXT", ".COM;.EXE;.BAT;.CMD" }, { ENVK, "TEMP", "C:\\Windows\\TEMP" }, { ENVK, "TMP", "C:\\Windows\\TEMP" }, { ENVK, "windir", "C:\\Windows" },
         { CCS "\\Control\\Session Manager\\KnownDLLs", "kernel32", "kernel32.dll" }, { CCS "\\Control\\Nls\\CodePage", "ACP", "65001" }, { CCS "\\Control\\Nls\\CodePage", "OEMCP", "65001" }, { CCS "\\Control\\Nls\\CodePage", "MACCP", "10000" }, { CCS "\\Control\\Nls\\Language", "Default", "0409" }, { CCS "\\Control\\Nls\\Language", "InstallLanguage", "0409" }, { CCS "\\Control\\Nls\\Locale", "00000409", "1" },
@@ -201,20 +201,40 @@ static void reg_defaults(void) {
     }
     for (size_t i = 0; i < sizeof home / sizeof *home; i++) {
         char full[256], rel[256]; snprintf(full, sizeof full, home[i][1] ? "C:\\Users\\vigil\\%s" : "C:\\Windows\\Fonts", home[i][1]); snprintf(rel, sizeof rel, home[i][1] ? "%%USERPROFILE%%\\%s" : "%%windir%%\\Fonts", home[i][1]);
-        reg_str(SHF, home[i][0], full); reg_str(USF, home[i][0], rel); Val *u = val_find(key_walk(&hive[1], USF + 2, true, NULL), home[i][0]); if (u) u->type = REG_EXPAND_SZ;
+        reg_str(SHF, home[i][0], full); reg_str(USF, home[i][0], rel); Val *u = val_find(key_walk(&hive[1], &USF[2], true, NULL), home[i][0]); if (u) u->type = REG_EXPAND_SZ;
     }
-    reg_dw(NTV, "CurrentMajorVersionNumber", 10); reg_dw(NTV, "CurrentMinorVersionNumber", 0); reg_dw(NTV, "UBR", 5011); reg_dw(NTV, "InstallDate", 1700000000);
+    reg_dw(NTV, "CurrentMajorVersionNumber", 10); reg_dw(NTV, "CurrentMinorVersionNumber", 0); reg_dw(NTV, "UBR", WIN_UBR); reg_dw(NTV, "InstallDate", 1700000000);
     for (int i = 0; i < cpu_count(); i++) { char p[80]; snprintf(p, sizeof p, "2 HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\%d", i); reg_str(p, "ProcessorNameString", "Vigil x86-64 Processor"); reg_str(p, "VendorIdentifier", "GenuineIntel"); reg_str(p, "Identifier", "Intel64 Family 6 Model 23 Stepping 10"); reg_dw(p, "~MHz", 2800); reg_dw(p, "FeatureSet", 0x3d3e3fff); }
     reg_dw(WCV "\\Policies\\System", "EnableLUA", 1); reg_dw(WCV "\\Policies\\System", "ConsentPromptBehaviorAdmin", 5); reg_dw(CCS "\\Control\\Windows", "CSDVersion", 0); reg_dw(CCS "\\Control\\Session Manager\\Memory Management", "PagingFiles", 0); reg_dw(CCS "\\Control\\FileSystem", "LongPathsEnabled", 1);
     reg_dw("1 Software\\Microsoft\\GameBar", "AutoGameModeEnabled", 0); reg_dw("1 System\\GameConfigStore", "GameDVR_Enabled", 0); reg_dw("1 Software\\Microsoft\\Windows\\CurrentVersion\\GameDVR", "AppCaptureEnabled", 0); reg_dw("1 Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", "AppsUseLightTheme", 1); reg_dw("1 Control Panel\\Desktop", "LogPixels", 96);
     u64 total, a, b, st; mem_info(&total, &a, &b, &st); u64 vram = total / 2 > 8ull << 30 ? 8ull << 30 : total / 2 < 2ull << 30 ? 2ull << 30 : total / 2; u32 small = vram >> 32 ? 0xFFF00000u : (u32)vram; // máy dùng chung bộ nhớ: báo một nửa RAM
-    val_set(key_walk(&hive[2], DISPLAY + 2, true, NULL), "HardwareInformation.qwMemorySize", REG_QWORD, &vram, 8); val_set(key_walk(&hive[2], DISPLAY + 2, true, NULL), "HardwareInformation.MemorySize", REG_BINARY, &small, 4);
-    val_set(key_walk(&hive[2], "SOFTWARE\\Microsoft\\DirectX", true, NULL), "InstalledVersion", REG_BINARY, "\0\0\0\x09\0\0\0\0", 8);
+    val_set(key_walk(&hive[2], &DISPLAY[2], true, NULL), "HardwareInformation.qwMemorySize", REG_QWORD, &vram, 8); val_set(key_walk(&hive[2], &DISPLAY[2], true, NULL), "HardwareInformation.MemorySize", REG_BINARY, &small, 4);
+    if (system_builtin("vcruntime140") && system_builtin("msvcp140") && embedded_x64("msvcp140") && system_builtin("ucrtbase")) {
+        const char *vc = "2 SOFTWARE\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\x64";
+        reg_dw(vc, "Installed", 1);
+        reg_dw(vc, "Major", 14);
+    }
+    if (system_builtin("d3d9")) {
+        const char *dx[] = {"2 SOFTWARE\\Microsoft\\DirectX", "2 SOFTWARE\\WOW6432Node\\Microsoft\\DirectX"};
+        for (int i = 0; i <= (wow_load != NULL); i++) {
+            reg_str(dx[i], "Version", "4.09.00.0904");
+            val_set(key_walk(&hive[2], dx[i]+2, true, NULL), "InstalledVersion", REG_BINARY, "\0\0\0\x09\0\0\0\0", 8);
+        }
+    }
+    const char *zone = CCS "\\Control\\TimeZoneInformation";
+    u32 tz[43];
+    tz_info((u8 *)tz);
+    char name[128];
+    w2a((u16 *)(tz+1), -1, name, sizeof name);
+    reg_dw(zone, "Bias", tz[0]);
+    reg_dw(zone, "ActiveTimeBias", tz[0]);
+    reg_dw(zone, "StandardBias", tz[21]);
+    reg_dw(zone, "DaylightBias", tz[42]);
+    reg_str(zone, "TimeZoneKeyName", name);
+    reg_str(zone, "StandardName", name);
+    reg_str(zone, "DaylightName", name);
     key_walk(&hive[3], ".DEFAULT\\Software", true, NULL); key_walk(&hive[5], "Software", true, NULL); key_walk(&hive[5], "System", true, NULL);
-    char fonts[PMAX]; int n; Key *f = key_walk(&hive[2], NTV "\\Fonts" + 2, true, NULL); (void)f;
-    char **list = path_host("C:\\Windows\\Fonts", fonts, sizeof fonts) ? dir_list(fonts, "*.*", false, &n) : NULL;
-    for (int i = 0; list && i < n; i++) { char *dot = strrchr(list[i], '.'), t[NAME_MAX + 32]; if (dot && (!cmpi(dot, ".ttf") || !cmpi(dot, ".ttc") || !cmpi(dot, ".otf"))) { snprintf(t, sizeof t, "%.*s (TrueType)", (int)(dot - list[i]), list[i]); reg_str(NTV "\\Fonts", t, list[i]); } }
-    if (list) names_free(list, n);
+    key_walk(&hive[2], &(NTV "\\Fonts")[2], true, NULL);
 }
 static void reg_init(void) {
     char p[PMAX];
@@ -273,7 +293,34 @@ static const char *wow_path(Key *k, const char *p, u32 sam, char *buf, size_t ca
     if (k->up == &hive[2] && !cmpi(k->name, "SOFTWARE") && cmpin(p, "WOW6432Node", 11)) { snprintf(buf, cap, "WOW6432Node\\%s", p); return buf; }
     return p;
 }
+// Chỉ quét phông khi cần. Không giữ reg_mu trong lúc lấy khóa GUI.
+extern void gdi_font_entries(void (*)(const char *, const char *));
+static void reg_font(const char *family, const char *file) {
+    char name[160], win[PMAX];
+    path_win(file, win, sizeof win);
+    file = !cmpin(win, "C:\\Windows\\Fonts\\", 17) ? win + 17 : win;
+    snprintf(name, sizeof name, "%s (TrueType)", family);
+    LOCK(reg_mu);
+    Key *k = key_walk(&hive[2], &(NTV "\\Fonts")[2], false, NULL);
+    if (k && !val_find(k, name)) {
+        reg_default = reg_replay = true;
+        reg_str(NTV "\\Fonts", name, file);
+        reg_default = reg_replay = false;
+    }
+    UNLOCK(reg_mu);
+}
+static void reg_fonts_init(void) {
+    reg_lock();
+    UNLOCK(reg_mu);
+    gdi_font_entries(reg_font);
+}
+static void reg_fonts(const char *path) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    const char *base = path ? strrchr(path, '\\') : NULL;
+    if (path && !cmpi(base ? base + 1 : path, "Fonts")) pthread_once(&once, reg_fonts_init);
+}
 static u32 reg_open(u64 h, const char *path, bool make, bool vol, u32 sam, u64 *out, u32 *disp) {
+    reg_fonts(path);
     bool made = false; char wow[PMAX]; REG_BEGIN(k, h); if (!out) rc = E_PARAM;
     if (!rc) {
         path = wow_path(k, path, sam, wow, sizeof wow);
@@ -330,7 +377,7 @@ AW(RegQueryValueEx) {
 }
 AW(RegQueryValue) { STR(p, 1); REG_BEGIN(k, arg(c, 0)); if (!rc) { Key *t = walk2(k, &alt, p); Val *v = t ? find2(t, alt, NULL) : NULL; rc = v ? val_out(v, NULL, P(void, 2), P(u32, 3), w) : E_NOFILE; } REG_END(); }
 AW(RegGetValue) {
-    STR(p, 1); STR(n, 2); u32 fl = U32(3); char wow[PMAX]; REG_BEGIN(k, arg(c, 0));
+    STR(p, 1); STR(n, 2); u32 fl = U32(3); char wow[PMAX]; reg_fonts(p); REG_BEGIN(k, arg(c, 0));
     if (!rc) {
         Key *t = walk2(k, &alt, wow_path(k, p, fl & 0x20000 ? 0x200 : 0, wow, sizeof wow)); Val *v = t ? find2(t, alt, n) : NULL;
         if (!v) rc = E_NOFILE;

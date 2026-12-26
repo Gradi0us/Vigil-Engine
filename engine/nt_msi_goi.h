@@ -44,3 +44,4 @@ MTable *ms_table(MDatabase *, const char *);
 MBlob ms_stream(MDatabase *, const char *, bool);
 typedef MBlob (*MCabNext)(void *, const char *);
 bool ms_cab(MDatabase *, MBlob, const char *, MCabNext, void *, MBlob *);
+bool ms_transform(MDatabase *, MBlob, unsigned);

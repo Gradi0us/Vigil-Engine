@@ -1002,3 +1002,103 @@ u8 *ms_cab_folder(const u8 *b, size_t n, u32 f, u32 *out_n) {
     *out_n = k;
     return o;
 }
+
+// MST l?u t?ng b?n ghi theo h?ng. Ch? c?ng b? b?ng m?i khi ??c xong to?n b?.
+static bool transform_rows(MDatabase *db, MDatabase *mst, MTable *t, MBlob b, unsigned flags) {
+    size_t pos = 0, cap = t->rows;
+    char ***rows = ms_space(db, cap * sizeof *rows);
+    CHECK(rows && t->count > 0 && t->count <= 64);
+    memcpy(rows, t->row, cap * sizeof *rows);
+    t->row = rows;
+    while (pos < b.size) {
+        CHECK(b.size - pos >= 2);
+        unsigned mask = two(b.data + pos), count = mask >> 8;
+        pos += 2;
+        bool full = mask & 1, keys = false;
+        CHECK(full ? count && count <= (unsigned)t->count : (t->count >= 16 || !(mask >> t->count)));
+        char **row = ms_space(db, t->count * sizeof *row);
+        CHECK(row);
+        bool present[64] = {0};
+        for (int j = 0; j < t->count; j++) {
+            unsigned type = t->cols[j].type;
+            bool key = type & 0x2000;
+            keys |= key;
+            if (!(present[j] = full ? (unsigned)j < count : key || (j < 16 && (mask & (1u << j))))) {
+                CHECK(!key);
+                continue;
+            }
+            CHECK((type & 0xfff) != 0x900);
+            unsigned n = type & 0x800 ? mst->width : (type & 255) == 4 ? 4 : 2;
+            CHECK(n >= 2 && n <= b.size - pos);
+            Byte *p = b.data + pos;
+            Word raw = n == 4 ? four(p) : two(p) + (n == 3 ? p[2] * 65536u : 0);
+            pos += n;
+            if (!raw) {
+                CHECK(!key);
+                continue;
+            }
+            if (type & 0x800) {
+                CHECK(raw < mst->nstrings && mst->strings[raw]);
+                row[j] = ms_copy(db, mst->strings[raw]);
+            } else {
+                row[j] = ms_space(db, 16);
+                CHECK(row[j]);
+                snprintf(row[j], 16, "%d", n == 4 ? (int32_t)(raw ^ 0x80000000u) : (int)raw - 32768);
+            }
+            CHECK(row[j]);
+        }
+        CHECK(keys);
+        int i = 0;
+        for (; i < t->rows; i++) {
+            int j = 0;
+            for (; j < t->count; j++)
+                if ((t->cols[j].type & 0x2000) && (!rows[i][j] || strcmp(row[j], rows[i][j])))
+                    break;
+            if (j == t->count) break;
+        }
+        if (!mask) {
+            if (i == t->rows) { CHECK(flags & 2); continue; }
+            --t->rows;
+            memmove(rows+i, rows+i+1, (t->rows-i)*sizeof *rows);
+        } else if (i < t->rows) {
+            CHECK(!full || (flags & 1));
+            for (int j = 0; j < t->count; j++)
+                if (!present[j]) row[j] = rows[i][j];
+            rows[i] = row;
+        } else {
+            CHECK(full || (flags & 16));
+            if ((size_t)i == cap) {
+                CHECK(cap < 1000000);
+                cap = 2 * cap + 1;
+                t->row = ms_space(db, cap * sizeof *rows);
+                CHECK(t->row);
+                memcpy(t->row, rows, i * sizeof *rows);
+                rows = t->row;
+            }
+            rows[t->rows++] = row;
+        }
+    }
+    return true;
+}
+static bool transform_apply(MDatabase *db, MDatabase *mst, unsigned flags) {
+    MDatabase copy = *db;
+    copy.tables = ms_space(db, db->nt * sizeof(MTable));
+    CHECK(copy.tables);
+    memcpy(copy.tables, db->tables, db->nt * sizeof(MTable));
+    for (int i = 0; i < mst->ns; i++) {
+        MStream *s = mst->streams+i;
+        if (!s->blob.size || !strcmp(s->name, "_StringPool") || !strcmp(s->name, "_StringData") ||
+            !strcmp(s->name, "\005SummaryInformation")) continue;
+        MTable *t = ms_table(&copy, s->name);
+        CHECK(s->table && t && t >= copy.tables+2 && strcmp(s->name, "_Streams"));
+        CHECK(transform_rows(db, mst, t, s->blob, flags));
+    }
+    memcpy(db->tables, copy.tables, db->nt * sizeof(MTable));
+    return true;
+}
+bool ms_transform(MDatabase *db, MBlob b, unsigned flags) {
+    MDatabase mst = {0};
+    bool ok = compound(&mst, b.data, b.size) && strings(&mst) && transform_apply(db, &mst, flags);
+    ms_clear(&mst);
+    return ok;
+}

@@ -43,6 +43,7 @@ static void serve(void) {
 static void WINAPI main_a(DWORD argc,LPSTR *argv) {
     if (argc!=1) ExitProcess(13);
     status_handle=RegisterServiceCtrlHandlerA(argv[0],handler);
+    if (!strcmp(argv[0],"VigilAutoTestBase")) Sleep(10000);
     serve();
 }
 static void WINAPI main_w(DWORD argc,LPWSTR *argv) {
@@ -52,7 +53,7 @@ static void WINAPI main_w(DWORD argc,LPWSTR *argv) {
 }
 static int wait_state(SC_HANDLE h,DWORD state) {
     SERVICE_STATUS st;
-    for (int i=0;i<500;i++) {
+    for (int i=0;i<2000;i++) {
         if (!QueryServiceStatus(h,&st)) return 0;
         if (st.dwCurrentState==state) return 1;
         Sleep(10);
@@ -63,7 +64,41 @@ static BOOL dependencies(SC_HANDLE h,const char *deps) {
     return ChangeServiceConfigA(h,SERVICE_NO_CHANGE,SERVICE_NO_CHANGE,SERVICE_NO_CHANGE,
                                 NULL,NULL,NULL,deps,NULL,NULL,NULL);
 }
+static int auto_test(int mode) {
+    int install=mode==1;
+    SC_HANDLE m=OpenSCManagerA(NULL,NULL,SC_MANAGER_ALL_ACCESS);
+    if (!m) return 1;
+    char exe[1024],image[1100];
+    GetModuleFileNameA(NULL,exe,sizeof exe);
+    snprintf(image,sizeof image,"\"%s\" a",exe);
+    const char *names[]={"VigilAutoTestBase","VigilAutoTestChild"};
+    for (int i=0;i<2;i++) {
+        SC_HANDLE h=install?CreateServiceA(m,names[i],NULL,SERVICE_ALL_ACCESS,16,
+            i?SERVICE_AUTO_START:SERVICE_DEMAND_START,1,image,NULL,NULL,i?"VigilAutoTestBase\0":NULL,NULL,NULL):
+            OpenServiceA(m,names[1-i],SERVICE_ALL_ACCESS);
+        T("AUTO_START handle",h);
+        if (!h) continue;
+        if (mode==2) {
+            Sleep(100);
+            SERVICE_STATUS st;
+            T("AUTO_START off",QueryServiceStatus(h,&st) && st.dwCurrentState==SERVICE_STOPPED);
+        } else if (!install) {
+            T("AUTO_START running",wait_state(h,SERVICE_RUNNING));
+            T("AUTO_START cleanup",DeleteService(h));
+        }
+        CloseServiceHandle(h);
+    }
+    CloseServiceHandle(m);
+    return bad!=0;
+}
 int main(int argc,char **argv) {
+    if (argc>1 && !strcmp(argv[1],"auto-install")) return auto_test(1);
+    if (argc>1 && !strcmp(argv[1],"auto-off")) return auto_test(2);
+    if (argc>1 && !strcmp(argv[1],"auto-check")) {
+        puts("auto-ready");
+        fflush(stdout);
+        return auto_test(0);
+    }
     SERVICE_TABLE_ENTRYA ta[]={{"VigilA",main_a},{NULL,NULL}};
     SERVICE_TABLE_ENTRYW tw[]={{L"VigilW",main_w},{NULL,NULL}};
     dispatcher_tid=GetCurrentThreadId();

@@ -140,7 +140,7 @@ F(RtlWow64EnableFsRedirection) { return 0; }
 F(RtlWow64EnableFsRedirectionEx) { if (P(u64, 1)) *P(u64, 1) = 0; return 0; }
 F(RtlGetUnloadEventTrace) { static u8 t[64 * 96]; return (u64)t; }
 F(RtlGetUnloadEventTraceEx) { static u32 size = 96, count = 64; static u8 t[64 * 96]; static u8 *at = t; *P(u64, 0) = (u64)&size; *P(u64, 1) = (u64)&count; *P(u64, 2) = (u64)&at; return 0; }
-F(RtlGetDeviceFamilyInfoEnum) { if (P(u64, 0)) *P(u64, 0) = 10ull << 48 | 19045ull << 16 | 5011; if (P(u32, 1)) *P(u32, 1) = 3; if (P(u32, 2)) *P(u32, 2) = 0; return 0; }
+F(RtlGetDeviceFamilyInfoEnum) { if (P(u64, 0)) *P(u64, 0) = 10ull << 48 | (u64)WIN_BUILD << 16 | WIN_UBR; if (P(u32, 1)) *P(u32, 1) = 3; if (P(u32, 2)) *P(u32, 2) = 0; return 0; }
 F(RtlOpenCurrentUser) { u64 k = 0, r = ADV("RegOpenCurrentUser", U32(0), (u64)&k); if (r) return to_status((u32)r); *P(u64, 1) = k; return 0; }
 F(RtlCheckRegistryKey) { return 0xC0000034u; }
 F(RtlQueryRegistryValues) { return 0xC0000034u; }

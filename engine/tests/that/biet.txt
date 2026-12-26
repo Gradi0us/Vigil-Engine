@@ -8,3 +8,28 @@ win.GetSystemMetrics(43)
 win.PeekMessage(posted before quit)
 # DLL chỉ có khi máy cài thêm (vulkan-1 theo driver)
 dll.vulkan-1
+# ErrorMode ban đầu kế thừa từ tiến trình cha. Giá trị 3 của trình chạy bản ghi không phải mặc định chung.
+sys.GetErrorMode
+sys.SetErrorMode(1)
+# Chưa có bộ quản lý codec VFW (ICOpen, ICDecompress).
+dll.msvfw32
+# Chưa có đối tượng tệp và luồng AVI của AVIFileOpen, AVIStreamRead.
+dll.avifil32
+# Chưa triển khai IXmlReader và IXmlWriter của XmlLite.
+dll.xmllite
+# nt_snd.c có giao diện phiên qua MMDevice, chưa có đường tạo đối tượng COM của AudioSes.
+dll.audioses
+# WinHTTP không cung cấp API phiên và yêu cầu WebIO.
+dll.webio
+# Chưa có bộ lọc WFP và phiên FwpmEngineOpen.
+dll.fwpuclnt
+# Chưa có bộ giải mã siêu dữ liệu sự kiện ETW của TdhGetEventInformation.
+dll.tdh
+# XInput không cung cấp IGameInput cho GameInputCreate.
+dll.gameinput
+# D3D12 chưa có thiết bị và toán tử học máy cho DMLCreateDevice.
+dll.directml
+# Máy ghi không có ổ Z. Engine ánh xạ Z tới / để chạy game bên ngoài ổ C ảo, nên thiếu tệp tại gốc trả 2.
+file.CreateFile(Z:\khong)
+file.GetFileAttributes(Z:\khong)
+file.FindFirstFile(Z:\khong)

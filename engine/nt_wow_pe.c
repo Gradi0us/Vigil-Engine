@@ -286,12 +286,13 @@ static bool bind(Mod32 *m) {
     }
     return true;
 }
+extern bool pe_stub_file(const char *);
 static bool is_pe32(const char *host) {
     u8 h[0x40], p[6]; int fd = open(host, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
     bool ok = pread(fd, h, 0x40, 0) == 0x40 && r16(h) == 0x5a4d && pread(fd, p, 6, r32(h + 0x3c)) == 6 && r32(p) == 0x4550 && r16(p + 4) == 0x14c;
     close(fd);
-    return ok;
+    return ok && !pe_stub_file(host);
 }
 u32 wow_library(const char *name, u32 *err) { // HMODULE 32 bit
     char b[64], win[1200], host[4096];

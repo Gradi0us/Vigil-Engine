@@ -96,8 +96,8 @@ API(user32_GetSystemMetrics) {
     screen_init();
     const int i = I32(0);
     switch (i) { case 0: case 16: case 78: return (u32)screen_w; case 1: case 79: return (u32)screen_h; case 17: return (u32)(screen_h - screen_top) - (screen_top ? 30 : 23); case 4: return screen_top ? 30 : 23; case 59: case 61: return (u32)screen_w + 16; case 60: return (u32)screen_h + 16; case 62: return (u32)(screen_h - screen_top) + 16; default: break; }
-    static const u8 v[93] = { [2] = 17, 17, 23, 1, 1, 3, 3, 17, 17, 32, 32, 32, 32, 20, [19] = 1, 17, 17, [28] = 136, 39, 36, 22, 4, 4, 136, 39, 4, 4, 75, 75, [43] = 5, [45] = 2, 2, 160, 28, 16, 16, 23, 22, 22, 19, 19, [57] = 160, 28,
-                              [63] = 3, [68] = 4, 4, [71] = 15, 15, [75] = 1, [80] = 1, 1, [91] = 1, 4 };
+    static const u8 v[93] = { [2] = 17, 17, 23, 1, 1, 3, 3, 17, 17, 32, 32, 32, 32, 20, [19] = 1, 17, 17, [28] = 136, 39, 36, 22, 8, 8, 136, 39, 4, 4, 75, 75, [43] = 5, [45] = 2, 2, 160, 28, 16, 16, 23, 22, 22, 19, 19, [57] = 160, 28,
+                              [63] = 3, [68] = 4, 4, [71] = 15, 15, [75] = 1, [80] = 1, 1, [91] = 1 };
     return i >= 0 && i < 93 ? v[i] : 0;
 }
 API(user32_GetSysColor) { u32 i = U32(0); return i < 31 ? sys_color[i] : 0; }
@@ -657,6 +657,7 @@ static u64 rbaddev(__attribute__((unused)) Cpu *c) { return 2; }                
 // ==== bảng ====
 // X: hàm có thân riêng. Y: tên khác của một hàm đã có. Z: tên trả một hằng số, tức là chưa làm gì.
 #define REAL(X) \
+    X(comctl32, PropertySheetA) X(comctl32, PropertySheetW) X(comctl32, CreatePropertySheetPageA) X(comctl32, CreatePropertySheetPageW) \
     X(user32, AdjustWindowRect) X(user32, AdjustWindowRectEx) X(user32, AdjustWindowRectExForDpi) X(user32, AppendMenuA) X(user32, AppendMenuW) X(user32, BeginPaint) \
     X(user32, BringWindowToTop) X(user32, CallMsgFilterW) X(user32, CallNextHookEx) X(user32, CallWindowProcA) X(user32, CallWindowProcW) X(user32, ChangeDisplaySettingsA) \
     X(user32, ChangeDisplaySettingsExA) X(user32, ChangeDisplaySettingsExW) X(user32, ChangeDisplaySettingsW) X(user32, CharLowerA) X(user32, CharLowerBuffA) X(user32, CharLowerBuffW) \
@@ -889,9 +890,6 @@ static u64 rbaddev(__attribute__((unused)) Cpu *c) { return 2; }                
     Z(uxtheme, GetThemePartSize, rfail) Z(uxtheme, GetThemeSysFont, rfail) Z(uxtheme, GetThemeBackgroundContentRect, rfail) Z(uxtheme, GetThemeBackgroundExtent, rfail) \
     Z(uxtheme, GetThemeTextExtent, rfail) Z(uxtheme, GetCurrentThemeName, rfail) Z(uxtheme, GetThemeTransitionDuration, rfail) \
     Z(comctl32, InitCommonControls, r1) Z(comctl32, InitCommonControlsEx, r1) \
-    Z(comctl32, PropertySheetA, r0) Z(comctl32, PropertySheetW, r0) \
-    Z(comctl32, CreatePropertySheetPageA, r0) \
-    Z(comctl32, CreatePropertySheetPageW, r0) \
     Z(comdlg32, ChooseColorA, r0) \
     Z(comdlg32, ChooseColorW, r0) Z(comdlg32, ChooseFontA, r0) Z(comdlg32, ChooseFontW, r0) Z(comdlg32, PrintDlgA, r0) Z(comdlg32, PrintDlgW, r0) Z(comdlg32, PageSetupDlgA, r0) \
     Z(comdlg32, PageSetupDlgW, r0) Z(comdlg32, FindTextA, r0) Z(comdlg32, FindTextW, r0) Z(comdlg32, ReplaceTextA, r0) Z(comdlg32, ReplaceTextW, r0) \

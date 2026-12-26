@@ -28,10 +28,12 @@ enum {
     SERVICE_START,
     SERVICE_STOP,
     SERVICE_DELETE,
+    OLD_PRODUCT, ROLLBACK_ACTION,
     ENV_CHANGE
 };
 typedef struct Undo {
     struct Undo *prev;
+    MHandle *child;
     int kind;
     char *path, *name;
     MBlob old;
@@ -39,7 +41,15 @@ typedef struct Undo {
     u64 root;
     bool existed, key;
 } Undo;
+typedef struct Job {
+    struct Job *next;
+    char *name,*data;
+    int mode;
+} Job;
 typedef struct {
+    Job *head,*tail,*commit,*last;
+    int mode;
+    bool counted,upgrading,executed;
     Cpu *cpu;
     MDatabase *db;
     Package *pkg;
@@ -574,13 +584,28 @@ static u32 registry(Session *s, int root, const char *key, const char *name, con
     return reg(s, 0x80000000u + root, key, name, type, data, n);
 }
 
+static void finish(Session *,bool);
+#include "nt_msi_script.h"
 static void finish(Session *s, bool rollback) {
+    s->head=s->tail=s->commit=s->last=NULL;
+    s->counted=false;
     Cpu *c = s->cpu;
     while (s->undo) {
         Undo *u = s->undo;
         s->undo = u->prev;
         u64 h = 0;
         u32 status[7] = {0};
+        if (u->kind==OLD_PRODUCT) {
+            Session *child=u->child->pkg->session;
+            finish(child,rollback);
+            handle_close(child->handle);
+            obj_put(&u->child->obj);
+            continue;
+        }
+        if (u->kind==ROLLBACK_ACTION) {
+            if (rollback && script_call(s,u->path,u->name,18)) message(s,u->path,1603);
+            continue;
+        }
         bool svc = u->kind >= SERVICE_NEW && u->kind <= SERVICE_DELETE;
         if (!rollback && u->kind != SERVICE_DELETE) {
             if (svc)
@@ -770,10 +795,11 @@ static MBlob cabinet(void *ctx, const char *name) {
         data = ms_file(s->db, join(s, "%s%s", prop(s, "SourceDir"), name));
     return data;
 }
-static u32 install_file(Session *s, const char *id, int seq, int flags, const char *size) {
+static u32 install_file(Session *s, const char *id, int seq, int flags, const char *size,const char *version) {
     const char *path = file_path(s, id, false);
     if (s->remove)
         return change(s, path, (MBlob){0});
+    if (!overwrite(s,path,version)) return s->failed?1603:0;
     int last = INT_MAX;
     const char *cab = "";
     EACH(t, "Media") ROWS(t, i) {
@@ -894,6 +920,8 @@ static u32 publish(Session *s) {
         }
         s->cached = true;
     }
+    TRY(membership(s,"Upgrades",prop(s,"UpgradeCode"),NULL));
+    TRY(registry(s,2,key,"Language",s->remove?NULL:prop(s,"ProductLanguage")));
     const char *names[] = {"DisplayName",     "DisplayVersion",   "Publisher",    "LocalPackage",
                            "UninstallString", "WindowsInstaller", "InstallSource"};
     const char *values[] = {prop(s, "ProductName"),
@@ -1011,7 +1039,16 @@ static bool progress(Session *s, const char *action, int percent) {
     }
     return USER("IsWindow", s->window) != 0;
 }
+#include "nt_msi_dialog.h"
 static u32 action_run(Session *s, const char *action) {
+    if (IS("FindRelatedProducts") || IS("RemoveExistingProducts")) return related(s,IS("RemoveExistingProducts"));
+    if (IS("ExecuteAction")) {
+        if (s->executed) return 1603;
+        s->executed=true;
+        return sequence(s,false);
+    }
+    if (IS("InstallExecute")||IS("InstallExecuteAgain")) return s->active?flush_script(s,false):1603;
+    if (lookup(ms_table(s->db,"Dialog"),action)>=0) return show_dialog(s,action,0);
     s->remove = EQ(prop(s, "REMOVE"), "ALL");
     bool del = s->remove;
     if (IS("InstallInitialize")) {
@@ -1021,9 +1058,12 @@ static u32 action_run(Session *s, const char *action) {
     if (IS("InstallFinalize")) {
         if (!s->active)
             return 1603;
+        TRY(flush_script(s,true));
         s->active = false;
         return 0;
     }
+    if (IS("ProcessComponents") || IS("InstallFiles") || IS("RemoveFiles") || IS("RegisterProduct") || IS("PublishProduct"))
+        TRY(clients(s));
     if (IS("CostInitialize")) {
         set(s, "CostingComplete", "0");
         return 0;
@@ -1110,7 +1150,7 @@ static u32 action_run(Session *s, const char *action) {
             EACH(t, "File") ROWS(t, i) if (component(s, C(1))) {
                 if (s->window && !progress(s, action, 100 * i / t->rows))
                     return 1602;
-                TRY(install_file(s, C(0), atoi(C(7)), atoi(C(6)), C(3)));
+                TRY(install_file(s, C(0), atoi(C(7)), atoi(C(6)), C(3), C(4)));
             }
         }
         return 0;
@@ -1256,6 +1296,16 @@ static u32 action_run(Session *s, const char *action) {
 }
 static u32 run_action(Session *s, const char *action) {
     message(s, action, 0);
+    int mode=scheduled(s,action);
+    if (mode) {
+        if (!s->active || s->mode) return 1603;
+        Job *j=ms_space(s->db,sizeof *j);
+        if (!j || !(j->name=ms_copy(s->db,action)) || !(j->data=ms_copy(s->db,prop(s,action)))) return 8;
+        j->mode=mode;
+        if (s->tail) s->tail->next=j; else s->head=j;
+        s->tail=j;
+        return 0;
+    }
     u32 e = action_run(s, action);
     if (!e && s->failed)
         e = 1603;
@@ -1270,8 +1320,8 @@ static int step_cmp(const void *a, const void *b) {
     const Step *x = a, *y = b;
     return (x->seq > y->seq) - (x->seq < y->seq);
 }
-static u32 sequence(Session *s) {
-    MTable *t = ms_table(s->db, "InstallExecuteSequence");
+static u32 sequence(Session *s,bool ui) {
+    MTable *t = ms_table(s->db, ui?"InstallUISequence":"InstallExecuteSequence");
     if (!t || !t->rows || t->count < 3)
         return 1620;
     if (!guid(prop(s, "ProductCode")))
@@ -1295,12 +1345,14 @@ static u32 sequence(Session *s) {
         }
         if (!test)
             continue;
-        if (!progress(s, C(0), j * 100 / t->rows))
+        if (!ui && !progress(s, C(0), j * 100 / t->rows))
             return s->failed ? 1603 : 1602;
         u32 e = run_action(s, C(0));
         if (e)
             return e == 1602 ? 1602 : 1603;
     }
+    if (ui) return 0;
+    if (s->active) return 1603;
     if (s->remove) {
         TRY(run_action(s, "UnpublishFeatures"));
         TRY(publish(s));
@@ -1359,7 +1411,9 @@ static u32 run_sequence(Session *s) {
     }
     s->remove = EQ(prop(s, "REMOVE"), "ALL");
     s->cached = false;
-    u32 e = sequence(s);
+    s->executed=false;
+    u32 e=(s->ui&7)>=4 && ms_table(s->db,"InstallUISequence") ? sequence(s,true) : 0;
+    if (!e && !s->executed) e=sequence(s,false);
     finish(s, e != 0 && e != 3010);
     message(s, "msiexec", e);
     if (s->window)
@@ -1393,6 +1447,22 @@ static u32 install(Cpu *c, const char *path, const char *args, char mode, const 
     s->ui = ui;
     set(s, "UILevel", join(s, "%u", ui & 7));
     properties(s, args);
+    if (*prop(s,"TRANSFORMS")) {
+        char *list=ms_copy(s->db,prop(s,"TRANSFORMS"));
+        if (!list) { e=8; goto end; }
+        while (list && *list) {
+            char *file=strsep(&list,";");
+            MBlob b=ms_file(s->db,file);
+            if (!b.data && leaf(file)) b=ms_file(s->db,join(s,"%s%s",prop(s,"SourceDir"),file));
+            if (!ms_transform(s->db,b,0)) { e=1624; message(s,file,e); goto end; }
+        }
+        h->pkg->session=NULL;
+        s=session(c,h);
+        if (!s) { e=8; goto end; }
+        s->handle=id; s->ui=ui;
+        set(s,"UILevel",join(s,"%u",ui&7));
+        properties(s,args);
+    }
     if (mode == 'x')
         set(s, "REMOVE", "ALL");
     if (mode == 'f') {
@@ -1569,6 +1639,8 @@ AW(MsiConfigureProductEx) {
     return 87
 AW(MsiGetProperty) {
     NAME;
+    if (s->mode>=17 && !EQ(name,"CustomActionData") && !EQ(name,"ProductCode") && !EQ(name,"UserSID"))
+        return ms_output("",w,arg(c,2),P(u32,3));
     return ms_output(prop(s, name), w, arg(c, 2), P(u32, 3));
 }
 AW(MsiSetProperty) {
@@ -1662,7 +1734,25 @@ AW(MsiQueryFeatureState) {
     snprintf(value, sizeof value, "Feature.%s", name);
     return ADV("RegGetValueA", 0x80000002, (u64)key, (u64)value, 16, 0, (u64)&state, (u64)&size) ? (u64)-1 : state;
 }
+u64 ms_get_mode(u32 handle,u32 mode) {
+    HOLD(h,handle,SESSION);
+    Session *s=h?h->pkg->session:NULL;
+    if (mode<17 || mode>19) log_api("MSI: MsiGetMode %u",mode);
+    return s && mode>=17 && mode<=19 && (u32)s->mode==mode;
+}
+AW(MsiDatabaseApplyTransform) {
+    GET(DB);
+    SARG(path,1,2048);
+    if (!path) return 87;
+    MDatabase tmp={0};
+    MBlob b=ms_file(&tmp,path);
+    bool ok=ms_transform(&h->pkg->mem,b,U32(2));
+    ms_clear(&tmp);
+    if (!ok) log_api("MSI: transform %s (1624)",path);
+    return ok?0:1624;
+}
 static const Api installer_api[] = {
+    MS2(MsiDatabaseApplyTransform)
     MS2(MsiEnableLog) MS2(MsiGetProductProperty) MS2(MsiQueryFeatureState) MS(MsiSetInternalUI) MS2(MsiInstallProduct)
         MS2(MsiVerifyPackage) MS2(MsiOpenPackage) MS2(MsiOpenPackageEx) MS2(MsiOpenProduct) MS2(MsiQueryProductState)
             MS2(MsiGetProductInfo) MS2(MsiReinstallProduct) MS2(MsiConfigureProduct) MS2(MsiConfigureProductEx)

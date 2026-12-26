@@ -97,6 +97,8 @@ static _Noreturn void run(const char *exe, bool check, bool force_tso) {
     seh_install_signals();
     proc_begin();
     modules_attach(self, 1);
+    extern void svc_boot(void);
+    if (opt_on(OPT_SYS_SERVICES) && proc_parent()==4) svc_boot();
     u64 peb = *(u64 *)(self->teb + TEB_PEB);
     if (!exe) {
         extern u32 msiexec_main(Cpu *), driver_main(Cpu *);

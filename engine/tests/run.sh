@@ -30,6 +30,7 @@ same() { # so từng byte với bản dịch thẳng cho Linux
 }
 
 if coi loi; then
+if command -v i686-w64-mingw32-nm > /dev/null && command -v python3 > /dev/null; then PYTHONUTF8=1 python3 ../tools/so_byte32.py > "$T/byte32.txt" && ok "tham số 32 bit: $(tail -1 "$T/byte32.txt")" || no "tham số 32 bit: $(head -3 "$T/byte32.txt")"; fi
 gcc -std=gnu11 -O2 -Wall -Wextra tests/snd_clock.c -pthread -lm -o "$T/snd_clock" &&
     "$T/snd_clock" > "$T/snd_clock.txt" && ok snd_clock || no snd_clock
 gcc -std=gnu11 -O2 -o "$T/vai_thu" tests/vai_thu.c toi_uu.c ../core/nhip.c -lm -lpthread 2> "$T/vai_thu.dung" && "$T/vai_thu" > /dev/null 2>&1 && ok "vai_thu: chọn nhân theo sức" || no "vai_thu"
@@ -96,6 +97,14 @@ for k in x64 arm64; do # thư mục đi qua được mà không liệt kê đư�
     P=; [ "$(id -u)" = 0 ] && P="setpriv --reuid 65534 --regid 65534 --clear-groups"
     HOME="$K/r" VIGIL_ROOT="$K/r" $P $R "$K/FE4E-B880/Thu Muc/Kin.exe" > "$T/kin.$k.txt" 2>&1 && ok "kin $k: chữ thường dưới thư mục không liệt kê được" || no "kin $k"; rm -rf "$K"
 done
+self maywin
+TZ=UTC-7 self maywin81 81
+self maywin10 10
+for k in x64 arm64; do
+    [ "$k" = x64 ] && R=$X || R=$A
+    VIGIL_DLL='msvcp140=tat;d3d9=tat' timeout 120 $R "$G/maywin.exe" off &&
+        ok "maywin off $k" || no "maywin off $k"
+done
 if command -v python3 > /dev/null; then # so từng dòng với bản ghi trên Windows thật; TRAN chỉ được hạ, không được nâng
     TRAN=136
     for k in x64 arm64; do
@@ -104,12 +113,30 @@ if command -v python3 > /dev/null; then # so từng dòng với bản ghi trên 
         PYTHONUTF8=1 python3 ../tools/so_that.py so tests/that/windows.txt "$T/that.$k.txt" tests/that/biet.txt $TRAN > "$T/that.$k.lech" && ok "that $k: $(tail -1 "$T/that.$k.lech")" || no "that $k: $(tail -1 "$T/that.$k.lech")"
     done
 fi
-for n in files sys threads seh gui proc com sec dichvu msi net chu gdip ram nhan2 thietbi cuaso2 mang2 nls tls0; do self $n; done
+for n in files sys threads seh gui proc sec dichvu net chu gdip ram nhan2 thietbi cuaso2 mang2 nls tls0; do self $n; done
 VIGIL_OPT="he.driver=1" self driver; VIGIL_OPT="he.driver=1" self kmdf; self driver tat # driver .sys chạy trong tiến trình riêng; tắt công tắc thì trả lỗi như trước
 (case "$A" in qemu*) A=$X ;; esac; VIGIL_OPT="ban.chung=1" self ban; exit $fail) || fail=1 # hai tiến trình đọc nhớ của nhau: qemu không làm được, bản ARM64 thử trên điện thoại (android/chay-song-song.sh)
 # mã đã dịch được lưu lại: lượt sau hầu như không phải dịch gì. Lỗi từng gặp: một hàm trả kết quả bằng cờ làm cả bộ lưu bị bỏ mỗi lần chạy
 mkdir -p "$T/luu"; rm -rf "$T/luu"/*; for k in 1 2; do VIGIL_ROOT="$(cd "$T/luu" && pwd)/c" timeout 60 $A --stats "$G/cpu.exe" 1 2>&1 > /dev/null | grep -a 'lệnh x86 đã dịch' | sed 's/.*giây, \([0-9]*\) khối.*/\1/' > "$T/luu.$k"; done
 k1=$(cat "$T/luu.1") k2=$(cat "$T/luu.2"); [ "${k1:-0}" -gt 100 ] && [ "${k2:-$k1}" -lt $((k1 / 4)) ] && ok "mã lưu lại: lượt đầu dịch $k1 khối, lượt sau $k2" || no "mã lưu lại: lượt đầu dịch $k1 khối, lượt sau $k2"
+self msi
+self com
+self com typelib
+self dialog sheet
+for k in x64 arm64; do
+    [ "$k" = x64 ] && R=$X || R=$A
+    VIGIL_OPT=he.dichvu=0 timeout 60 $R "$G/dichvu.exe" auto-install &&
+        VIGIL_OPT=he.dichvu=0 timeout 60 $R "$G/dichvu.exe" auto-off &&
+        {
+            log="$T/auto.$k.txt"
+            begin=$(date +%s%3N)
+            VIGIL_OPT=he.dichvu=1 timeout 60 $R "$G/dichvu.exe" auto-check > "$log" &
+            worker=$!
+            while ! grep -q auto-ready "$log" && [ $(($(date +%s%3N)-begin)) -lt 1000 ]; do sleep 0.01; done
+            elapsed=$(($(date +%s%3N)-begin))
+            wait "$worker" && grep -q auto-ready "$log" && [ "$elapsed" -le 1000 ]
+        } && ok "AUTO_START $k ($elapsed ms)" || no "AUTO_START $k"
+done
 [ -s tests/mau/p.mp4 ] && self mf tests/mau/p.mp4 || self mf
 [ -s "$G/msvc.exe" ] && self msvc
 [ -s "$G/msvcp.exe" ] && self msvcp

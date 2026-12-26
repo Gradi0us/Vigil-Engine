@@ -115,7 +115,12 @@ static void t_timers(void) {
     d.QuadPart = -50000; SetWaitableTimer(w, &d, 5, NULL, NULL, FALSE);
     int n = 0; for (int i = 0; i < 5; i++) n += WaitForSingleObject(w, 1000) == 0; check(n == 5, "timer lặp");
     CancelWaitableTimer(w);
-    int fired = 0; d.QuadPart = -100000; SetWaitableTimer(w, &d, 0, on_timer_apc, &fired, FALSE);
+    int fired = 0; d.QuadPart = -100000;
+    check(!SetWaitableTimer(w, &d, 0, on_timer_apc, &fired, FALSE) && GetLastError() == ERROR_INVALID_PARAMETER, "timer độ phân giải cao từ chối APC");
+    check(SleepEx(30, TRUE) == 0 && !fired, "không có APC sau khi đặt timer thất bại");
+    CloseHandle(w);
+    w = CreateWaitableTimerW(NULL, FALSE, NULL);
+    check(w && SetWaitableTimer(w, &d, 0, on_timer_apc, &fired, FALSE), "đặt APC cho timer thường");
     check(SleepEx(2000, TRUE) == WAIT_IO_COMPLETION && fired, "timer gọi lại bằng APC"); CloseHandle(w);
     QueueUserAPC(on_apc, GetCurrentThread(), 5); QueueUserAPC(on_apc, GetCurrentThread(), 7);
     Sleep(1); check(apc_sum == 0, "Sleep thường không chạy APC");
@@ -347,7 +352,7 @@ static void t_kill(void) {
 }
 
 // ---- pool: pool riêng có trần, nhiều lượt chờ, nhiều hẹn giờ ----
-static volatile LONG in_now, in_max, seq_bad, seq_next, order_n, order_bad; static double order_last; static CRITICAL_SECTION order_cs;
+static volatile LONG in_now, in_max, seq_bad, seq_next, order_n, order_bad; static CRITICAL_SECTION order_cs;
 static void CALLBACK one_by_one(PTP_CALLBACK_INSTANCE i, void *ctx) { (void)i; LONG k = InterlockedIncrement(&in_now); if (k > in_max) in_max = k; if ((LONG)(INT_PTR)ctx != seq_next) seq_bad++; seq_next++; if ((INT_PTR)ctx % 16 == 0) Sleep(1); InterlockedDecrement(&in_now); }
 static void CALLBACK count_wait(void *ctx, BOOLEAN timed) { InterlockedExchangeAdd((LONG *)ctx, timed ? 1000000 : 1); }
 static void CALLBACK timed_in_order(void *ctx, BOOLEAN x) { (void)x; EnterCriticalSection(&order_cs); if (now() * 1e3 < *(double *)ctx - 0.5) order_bad++; order_n++; LeaveCriticalSection(&order_cs); }

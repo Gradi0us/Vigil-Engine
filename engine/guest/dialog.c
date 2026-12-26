@@ -332,9 +332,38 @@ static INT_PTR CALLBACK hand_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     return form_proc(h, m, wp, lp);
 }
 
+static int activated,finished;
+static INT_PTR CALLBACK sheet_test_proc(HWND h,UINT m,WPARAM w,LPARAM l) {
+    (void)w;
+    if (m==WM_NOTIFY) {
+        NMHDR *n=(NMHDR *)l;
+        if (n->code==PSN_SETACTIVE) {
+            activated++;
+            PostMessageW(GetParent(h),PSM_PRESSBUTTON,activated==1?PSBTN_NEXT:PSBTN_FINISH,0);
+        }
+        if (n->code==PSN_WIZFINISH) finished++;
+    }
+    return FALSE;
+}
+static void sheet_test(void) {
+    DWORD tmpl[6]={WS_CHILD|DS_CONTROL,0,0,160u<<16,100,0};
+    PROPSHEETPAGEW p[2]={0};
+    for (int i=0;i<2;i++) {
+        p[i].dwSize=sizeof p[i]; p[i].dwFlags=PSP_DLGINDIRECT|PSP_USETITLE;
+        p[i].pResource=(LPCDLGTEMPLATE)tmpl; p[i].pfnDlgProc=sheet_test_proc;
+        p[i].pszTitle=i?L"Two":L"One";
+    }
+    HPROPSHEETPAGE page=CreatePropertySheetPageW(p);
+    check("page handle",page && DestroyPropertySheetPage(page));
+    PROPSHEETHEADERW head={0};
+    head.dwSize=sizeof head; head.dwFlags=PSH_PROPSHEETPAGE|PSH_WIZARD97;
+    head.nPages=2; head.ppsp=p; head.pszCaption=L"Test";
+    check("Wizard97",PropertySheetW(&head)==1 && activated==2 && finished==1);
+}
 int main(int argc, char **argv) {
     SetConsoleOutputCP(CP_UTF8); InitCommonControls(); make_icons();
     const char *mode = argc > 1 ? argv[1] : "";
+    if (!strcmp(mode,"sheet")) { sheet_test(); return wrong!=0; }
     if (!strcmp(mode, "viet")) { form(); CreateDialogIndirectParam(NULL, (LPCDLGTEMPLATE)buf, NULL, form_proc, 0); pump(30); script(); return 0; }
     if (!strcmp(mode, "tay")) {
         form(); const INT_PTR r = DialogBoxIndirectParam(NULL, (LPCDLGTEMPLATE)buf, NULL, hand_proc, 0);
