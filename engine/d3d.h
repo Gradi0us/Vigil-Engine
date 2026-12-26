@@ -158,6 +158,8 @@ GView *gview_new(Dev *d, const GViewDesc *v, u32 use); void gview_free(GView *v)
 GSamp *gsamp_new(Dev *d, const VkSamplerCreateInfo *i, const float border[4]); void gsamp_free(GSamp *s);
 // Shader của máy vẽ: đã dịch bằng gfx_opts() dưới đây, nên chỗ đặt tài nguyên theo quy ước chung: set 0, binding = gfx_slot(...)
 void gfx_opts(Dev *d, ShOpts *o);                   // điền locate và các cờ hợp với d
+typedef bool (*GSpecialize)(Dev *, const void *, Shader *);
+GShader *gshader_variant(GShader *base, GSpecialize build, const void *data, size_t size);
 GShader *gshader_new(Dev *d, const Shader *s); void gshader_free(GShader *s);
 
 typedef struct { u32 loc, slot, off; VkFormat fmt; bool instance; u32 step; } GAttr;

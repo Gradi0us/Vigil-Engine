@@ -20,7 +20,8 @@ static void quad(float x0, float y0, float x1, float y1, float z, DWORD c) { TV 
 static void rs(D3DRENDERSTATETYPE s, DWORD v) { dev->SetRenderState(s, v); }
 static void fresh(DWORD c = 0) { dev->SetRenderTarget(rt, ds); dev->SetPixelShader(0); dev->SetTexture(0, NULL); rs(D3DRS_LIGHTING, FALSE); rs(D3DRS_CULLMODE, D3DCULL_NONE); rs(D3DRS_ZENABLE, TRUE); rs(D3DRS_ZBIAS, 0); OK(dev->Clear(0, NULL, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, c, 1, 0)); }
 static DWORD fd(float f) { DWORD d; memcpy(&d, &f, 4); return d; }
-static void t_d3d8(HWND win) {
+#include "ff_compare.h"
+static void t_d3d8(HWND win, bool ff = false) {
     IDirect3D8 *(WINAPI *mk)(UINT) = (IDirect3D8 *(WINAPI *)(UINT))(void *)GetProcAddress(LoadLibraryA("d3d8.dll"), "Direct3DCreate8"); d3d = mk ? mk(D3D_SDK_VERSION) : NULL; // mingw 64 bit không có thư viện nhập cho d3d8
     check(d3d != NULL, "Direct3DCreate8"); if (!d3d) return;
     D3DCAPS8 cp; OK(d3d->GetDeviceCaps(0, D3DDEVTYPE_HAL, &cp)); check(cp.VertexShaderVersion == D3DVS_VERSION(1, 1) && cp.PixelShaderVersion == D3DPS_VERSION(1, 4) && cp.MaxVertexShaderConst == 96, "khả năng: vs_1_1, ps_1_4, 96 hằng số");
@@ -28,6 +29,11 @@ static void t_d3d8(HWND win) {
     D3DPRESENT_PARAMETERS pp = {}; pp.BackBufferWidth = 64; pp.BackBufferHeight = 64; pp.BackBufferFormat = D3DFMT_X8R8G8B8; pp.SwapEffect = D3DSWAPEFFECT_DISCARD; pp.hDeviceWindow = win; pp.Windowed = TRUE; pp.EnableAutoDepthStencil = TRUE; pp.AutoDepthStencilFormat = D3DFMT_D24S8;
     OK(d3d->CreateDevice(0, D3DDEVTYPE_HAL, win, D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp, &dev)); if (!dev) return;
     OK(dev->GetRenderTarget(&rt)); OK(dev->GetDepthStencilSurface(&ds)); OK(dev->CreateImageSurface(64, 64, D3DFMT_X8R8G8B8, &sys)); D3DSURFACE_DESC sd; OK(rt->GetDesc(&sd)); check(sd.Width == 64 && sd.Height == 64 && sd.Size == 64 * 64 * 4 && sd.Format == D3DFMT_X8R8G8B8, "GetDesc có cỡ byte");
+    if (ff) {
+        OK(dev->BeginScene()); ff_compare(); OK(dev->EndScene());
+        sys->Release(); ds->Release(); rt->Release(); dev->Release(); d3d->Release();
+        return;
+    }
     OK(dev->BeginScene()); fresh(0xff102030); quad(8, 8, 40, 40, .5f, 0xff3366cc); read_rt(); at(8, 8, 0x3366cc, "ô màu"); at(40, 40, 0x102030, "ngoài ô");
     IDirect3DTexture8 *t = NULL; OK(dev->CreateTexture(4, 4, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &t)); D3DLOCKED_RECT l; OK(t->LockRect(0, &l, NULL, 0)); for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) ((DWORD *)((BYTE *)l.pBits + y * l.Pitch))[x] = x < 2 ? 0xffff0000 : 0xff0000ff; t->UnlockRect(0); OK(t->GetLevelDesc(0, &sd)); check(sd.Type == D3DRTYPE_SURFACE && sd.Size == 64, "GetLevelDesc");
     fresh(); OK(dev->SetTexture(0, t)); dev->SetTextureStageState(0, D3DTSS_MAGFILTER, D3DTEXF_POINT); quad(0, 0, 64, 64, .5f, 0xffffffff); read_rt(); at(16, 16, 0xff0000, "texture, nửa trái"); at(48, 16, 0x0000ff, "texture, nửa phải"); fresh(); dev->SetTexture(0, t); dev->SetTextureStageState(0, D3DTSS_MAGFILTER, D3DTEXF_LINEAR); quad(0, 0, 64, 64, .5f, 0xffffffff); read_rt(); at(32, 30, 0x7c0084, "lọc tuyến tính đặt qua SetTextureStageState", 6); DWORD q; dev->GetTextureStageState(0, D3DTSS_MAGFILTER, &q); check(q == D3DTEXF_LINEAR, "đọc lại trạng thái lọc"); dev->SetTextureStageState(0, D3DTSS_MAGFILTER, D3DTEXF_POINT);
@@ -56,6 +62,7 @@ static LRESULT CALLBACK proc(HWND w, UINT m, WPARAM a, LPARAM b) { return DefWin
 int main(int argc, char **argv) {
     const char *only = NULL; for (int k = 1; k < argc; k++) if (!strcmp(argv[k], "-v")) loud = true; else only = argv[k]; SetConsoleOutputCP(65001);
     WNDCLASSA wc = {}; wc.lpfnWndProc = proc; wc.hInstance = GetModuleHandleA(NULL); wc.lpszClassName = "d8"; RegisterClassA(&wc); HWND w = CreateWindowA("d8", "d8", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 320, 260, NULL, NULL, wc.hInstance, NULL);
+    if (only && !strcmp(only, "ff")) t_d3d8(w, true);
     if (!only || !strcmp(only, "d3d8")) { printf("-- d3d8\n"); t_d3d8(w); }
     if (!only || !strcmp(only, "ddraw")) { printf("-- ddraw\n"); t_ddraw(w); }
     if (!only || !strcmp(only, "d3d7")) { printf("-- d3d7\n"); t_d3d7(w); }

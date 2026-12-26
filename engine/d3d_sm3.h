@@ -6,6 +6,9 @@
 enum { CB_F, CB_IB, CB_SYS };
 enum { SYSV_HALF, SYSV_POINT, SYSV_CLIP, SYSV_SCALE = 8, SYSV_N = 9 };   // HALF: 1/w, -1/h. POINT: cỡ, nhỏ nhất, lớn nhất. CLIP: 6 mặt phẳng trong không gian clip. SCALE: a, b, c, chiều cao viewport
 enum { SYSP_FOG, SYSP_FOGP, SYSP_FACTOR, SYSP_BUMP, SYSP_LUM = 11, SYSP_CONST = 19, SYSP_N = 27 }; // FOG: màu, ngưỡng alpha (0..255). FOGP: đầu, cuối, đậm, 1/(cuối-đầu)
+// spec[6] chọn bản chung và phần nối sau CB_SYS.
+enum { FFV_TYPES = SYSV_N, FFV_COORD = FFV_TYPES + 2, FFV_SYS = FFV_COORD + 8,
+       FFP_OP = SYSP_N, FFP_FLAGS = FFP_OP + 24, FFP_SYS = FFP_FLAGS + 1 };
 // ShOpts.spec của VS
 //   [0] bit 0..2 số mặt phẳng cắt, bit 7 phép nhân chặt (0 nhân vô cùng bằng 0), bit 8 màu phẳng   [1] ngõ vào kiểu uint  [2] ngõ vào kiểu sint  [3] ngõ vào cần đổi chỗ R với B
 // ShOpts.spec của PS

@@ -93,7 +93,7 @@ static u32 cbuf(C *c, int slot, u32 count) { // khai uniform buffer ở lần d�
     add_res(c, (ShRes){ .cls = RES_CBV, .reg = (u32)slot, .count = 1, .size = count }, id); return id;
 }
 static u32 cbload(C *c, int slot, u32 idx) { u32 el = slot == CB_IB ? c->u4 : c->v4; return load(c, el, V(SpvOpAccessChain, spv_ptr(&c->m, SpvStorageClassUniform, el), c->cb[slot], KU(0), idx)); }
-static u32 sys(C *c, u32 k) { cbuf(c, CB_SYS, c->ps ? SYSP_N : SYSV_N); return cbload(c, CB_SYS, KU(k)); }
+static u32 sys(C *c, u32 k) { cbuf(c, CB_SYS, c->o->spec[6] ? (c->ps ? FFP_SYS : FFV_SYS) : (c->ps ? SYSP_N : SYSV_N)); return cbload(c, CB_SYS, KU(k)); }
 
 // ---- số học theo quy tắc D3D9 ----
 static u32 fmul(C *c, u32 t, u32 a, u32 b) {
@@ -475,26 +475,45 @@ static u32 link_in(C *c, int loc, bool color, bool centroid) { // ngõ vào PS t
     if (c->out->in_n < 32) { ShElem *e = &c->out->in[c->out->in_n++]; e->reg = (u8)loc; e->mask = e->used = 15; e->type = 3; }
     return load(c, c->v4, p);
 }
+static u32 ff_eq(C *c, u32 x, int n) { return V(SpvOpFOrdEqual, c->b, x, KF((float)n)); }
+static u32 ff_pick(C *c, u32 cond, u32 a, u32 b) {
+    return V(SpvOpSelect, c->v4, V(SpvOpCompositeConstruct, c->b4, cond, cond, cond, cond), a, b);
+}
+static u32 ff_fog(C *c, u32 mode, u32 q, u32 z) {
+    u32 linear = fmul(c, c->f, fsub(c, c->f, ex(c, q, 1), z), ex(c, q, 3));
+    u32 e = fmul(c, c->f, z, ex(c, q, 2));
+    e = V(SpvOpSelect, c->f, ff_eq(c, mode, FOG_EXP2), fmul(c, c->f, e, e), e);
+    return V(SpvOpSelect, c->f, ff_eq(c, mode, FOG_LINEAR), linear, G(Exp, c->f, V(SpvOpFNegate, c->f, e)));
+}
 static void ps_end(C *c, bool ff, bool fog_ok) { // alpha test, sương mù, ghi ra
     u32 s0 = c->o->spec[0]; int cmp = (int)(s0 & 15), fog = (int)(s0 >> 4 & 7);
     for (int k = 0; k < 4; k++) {
         if (!c->oc_used[k]) continue;
         u32 v = load(c, c->v4, var(c, 4, k));
-        if (!k && cmp > 0 && cmp < 8) { // so theo bậc 1/255 như phần cứng 8 bit
+        if (!k && ((cmp > 0 && cmp < 8) || (ff && c->o->spec[6]))) { // so theo bậc 1/255 như phần cứng 8 bit
             u32 a = G(RoundEven, c->f, fmul(c, c->f, sat(c, c->f, ex(c, v, 3)), KF(255))), r = ex(c, sys(c, SYSP_FOG), 3);
             static const u16 op[8] = { 0, 0, SpvOpFUnordGreaterThanEqual, SpvOpFUnordNotEqual, SpvOpFUnordGreaterThan, SpvOpFUnordLessThanEqual, SpvOpFOrdEqual, SpvOpFUnordLessThan }; // phép ngược: đúng thì bỏ điểm
-            kill_if(c, cmp == 1 ? V(SpvOpIEqual, c->b, KU(0), KU(0)) : V(op[cmp], c->b, a, r));
+            if (ff && c->o->spec[6]) {
+                u32 mode = ex(c, sys(c, FFP_FLAGS), 0), kill = ff_eq(c, mode, 1);
+                for (int j = 2; j < 8; j++)
+                    kill = V(SpvOpLogicalOr, c->b, kill, V(SpvOpLogicalAnd, c->b, ff_eq(c, mode, j), V(op[j], c->b, a, r)));
+                kill_if(c, kill);
+            } else kill_if(c, cmp == 1 ? V(SpvOpIEqual, c->b, KU(0), KU(0)) : V(op[cmp], c->b, a, r));
         }
-        if (!k && fog && fog_ok) {
+        bool table = ff && c->o->spec[6] && fog != FOG_VERTEX;
+        if (!k && (fog || table) && fog_ok) {
+            u32 original = v, mode = table ? ex(c, sys(c, FFP_FLAGS), 1) : 0;
             u32 q = sys(c, SYSP_FOGP), x;
             if (fog == FOG_VERTEX) x = ex(c, link_in(c, LINK_FOG, false, false), 0);
             else {
                 if (!c->vpos) { c->vpos = io(c, SpvStorageClassInput, c->v4); deco_builtin(c, c->vpos, SpvBuiltInFragCoord); c->uses_vpos = false; c->pad[1] = c->vpos; }
                 u32 fc = load(c, c->v4, c->pad[1]), z = s0 >> 10 & 1 ? rcp(c, ex(c, fc, 3)) : ex(c, fc, 2);
-                if (fog == FOG_LINEAR) x = fmul(c, c->f, fsub(c, c->f, ex(c, q, 1), z), ex(c, q, 3));
+                if (table) x = ff_fog(c, mode, q, z);
+                else if (fog == FOG_LINEAR) x = fmul(c, c->f, fsub(c, c->f, ex(c, q, 1), z), ex(c, q, 3));
                 else { u32 e = fmul(c, c->f, z, ex(c, q, 2)); if (fog == FOG_EXP2) e = fmul(c, c->f, e, e); x = G(Exp, c->f, V(SpvOpFNegate, c->f, e)); }
             }
             x = sat(c, c->f, x); u32 col = xyz(c, sys(c, SYSP_FOG)), rgb = G(FMix, c->v3, col, xyz(c, v), V(SpvOpCompositeConstruct, c->v3, x, x, x)); v = v3to4(c, rgb, ex(c, v, 3));
+            if (table) v = ff_pick(c, ff_eq(c, mode, FOG_OFF), original, v);
         }
         u32 p = io(c, SpvStorageClassOutput, c->v4); SPV_DECO(&c->m, p, SpvDecorationLocation, (u32)k); store(c, p, v);
         ShElem *e = &c->out->out[c->out->out_n++]; e->index = e->reg = (u8)k; e->mask = 15; e->sysval = 64; e->type = 3; snprintf(e->name, sizeof e->name, "SV_Target");
@@ -653,16 +672,31 @@ bool ff_vs(const FfVs *k, const ShOpts *o, Shader *out) {
         u32 md = MAT(k->src_diff, FFV_MDIFF), ma = MAT(k->src_amb, FFV_MAMB), ms = MAT(k->src_spec, FFV_MSPEC), me = MAT(k->src_emis, FFV_MEMIS), sd = z3, ss = z3, sa = xyz(c, row(c, FFV_AMB)), pw = ex(c, row(c, FFV_MPOW), 0);
         for (u32 l = 0; l < 8; l++) if (k->light[l]) {
             u32 q = FFV_LIGHT + 7 * l, dir, att = KF(1), ld = row(c, q + 4);
-            if (k->light[l] == 3) dir = scale3(c, nrm3(c, xyz(c, ld)), KF(-1));
+            u32 type = o->spec[6] ? ex(c, sys(c, FFV_TYPES + l / 4), l % 4) : 0;
+            if (!type && k->light[l] == 3) dir = scale3(c, nrm3(c, xyz(c, ld)), KF(-1));
             else {
                 u32 lp = row(c, q + 3), d = V(SpvOpFSub, c->v3, xyz(c, lp), eye), len = G(Length, c->f, d), a = row(c, q + 5); dir = nrm3(c, d);
                 u32 den = fadd(c, c->f, ex(c, a, 0), fmul(c, c->f, len, fadd(c, c->f, ex(c, a, 1), fmul(c, c->f, ex(c, a, 2), len))));
                 att = V(SpvOpSelect, c->f, V(SpvOpFOrdLessThanEqual, c->b, len, ex(c, lp, 3)), rcp(c, den), KF(0));
-                if (k->light[l] == 2) { u32 sp = row(c, q + 6), rho = V(SpvOpDot, c->f, scale3(c, dir, KF(-1)), nrm3(c, xyz(c, ld))), t = sat(c, c->f, fmul(c, c->f, fsub(c, c->f, rho, ex(c, sp, 1)), ex(c, sp, 2)));
-                    t = pow_(c, t, ex(c, ld, 3)); t = V(SpvOpSelect, c->f, V(SpvOpFOrdGreaterThan, c->b, rho, ex(c, sp, 0)), KF(1), t); t = V(SpvOpSelect, c->f, V(SpvOpFOrdGreaterThan, c->b, rho, ex(c, sp, 1)), t, KF(0)); att = fmul(c, c->f, att, t); }
+                if (type || k->light[l] == 2) { u32 sp = row(c, q + 6), rho = V(SpvOpDot, c->f, scale3(c, dir, KF(-1)), nrm3(c, xyz(c, ld))), t = sat(c, c->f, fmul(c, c->f, fsub(c, c->f, rho, ex(c, sp, 1)), ex(c, sp, 2)));
+                    t = pow_(c, t, ex(c, ld, 3)); t = V(SpvOpSelect, c->f, V(SpvOpFOrdGreaterThan, c->b, rho, ex(c, sp, 0)), KF(1), t); t = V(SpvOpSelect, c->f, V(SpvOpFOrdGreaterThan, c->b, rho, ex(c, sp, 1)), t, KF(0)); u32 spot = fmul(c, c->f, att, t);
+                    att = type ? V(SpvOpSelect, c->f, ff_eq(c, type, 2), spot, att) : spot;
+                }
+                if (type) {
+                    u32 sun = ff_eq(c, type, 3);
+                    dir = V(SpvOpSelect, c->v3, sun, scale3(c, nrm3(c, xyz(c, ld)), KF(-1)), dir);
+                    att = V(SpvOpSelect, c->f, sun, KF(1), att);
+                }
             }
+            u32 old_sa = sa, old_sd = sd, old_ss = ss;
             u32 nl = V(SpvOpDot, c->f, nrm, dir), nlc = sat(c, c->f, nl); sa = fadd(c, c->v3, sa, scale3(c, xyz(c, row(c, q + 2)), att)); sd = fadd(c, c->v3, sd, scale3(c, xyz(c, row(c, q)), fmul(c, c->f, nlc, att)));
             if (k->specular) { u32 hv = nrm3(c, fadd(c, c->v3, toeye, dir)), nh = sat(c, c->f, V(SpvOpDot, c->f, nrm, hv)), t = V(SpvOpSelect, c->f, V(SpvOpFOrdGreaterThan, c->b, nl, KF(0)), pow_(c, nh, pw), KF(0)); ss = fadd(c, c->v3, ss, scale3(c, xyz(c, row(c, q + 1)), fmul(c, c->f, t, att))); }
+            if (type) {
+                u32 off = ff_eq(c, type, 0);
+                sa = V(SpvOpSelect, c->v3, off, old_sa, sa);
+                sd = V(SpvOpSelect, c->v3, off, old_sd, sd);
+                if (k->specular) ss = V(SpvOpSelect, c->v3, off, old_ss, ss);
+            }
         }
         u32 rgb = fadd(c, c->v3, xyz(c, me), fadd(c, c->v3, V(SpvOpFMul, c->v3, sa, xyz(c, ma)), V(SpvOpFMul, c->v3, sd, xyz(c, md)))); diff = v3to4(c, rgb, ex(c, md, 3));
         spec = k->specular ? v3to4(c, V(SpvOpFMul, c->v3, ss, xyz(c, ms)), ex(c, ms, 3)) : zero;
@@ -670,10 +704,20 @@ bool ff_vs(const FfVs *k, const ShOpts *o, Shader *out) {
     link_out(c, LINK_COLOR, sat(c, c->v4, diff), U_COLOR, 0); link_out(c, LINK_COLOR + 1, sat(c, c->v4, spec), U_COLOR, 1);
     for (int j = 0; j < 8; j++) if (k->tex[j].used) {
         int gen = k->tex[j].gen, cnt = k->tex[j].count; u32 v = k->tex[j].index < 8 && in[FFL_TEX + k->tex[j].index] ? in[FFL_TEX + k->tex[j].index] : zero;
+        u32 coord = o->spec[6] ? sys(c, FFV_COORD + j) : 0;
+        if (coord && !gen) {
+            v = zero;
+            for (int i = 0; i < 8; i++) if (in[FFL_TEX + i])
+                v = ff_pick(c, ff_eq(c, ex(c, coord, 0), i), in[FFL_TEX + i], v);
+        }
         if (gen == 1) v = v3to4(c, nrm, KF(1)); else if (gen == 2) v = v3to4(c, eye, KF(1));
         else if (gen >= 3) { u32 e = nrm3(c, eye), r = V(SpvOpFSub, c->v3, e, scale3(c, nrm, fmul(c, c->f, KF(2), V(SpvOpDot, c->f, e, nrm)))); if (gen == 3) v = v3to4(c, r, KF(1));
             else { u32 x = ext(c, c->f, r, 0), y = ext(c, c->f, r, 1), z = fsub(c, c->f, ext(c, c->f, r, 2), KF(1)), mm = fmul(c, c->f, KF(2), G(Sqrt, c->f, fadd(c, c->f, fadd(c, c->f, fmul(c, c->f, x, x), fmul(c, c->f, y, y)), fmul(c, c->f, z, z)))), im = rcp(c, mm); v = mk(c, fadd(c, c->f, fmul(c, c->f, x, im), KF(.5f)), fadd(c, c->f, fmul(c, c->f, y, im), KF(.5f)), KF(0), KF(1)); } }
-        if (cnt && !k->rhw) v = vecmat(c, v, FFV_TEX + 4 * (u32)j);
+        if (coord) {
+            if (!k->rhw) v = ff_pick(c, ff_eq(c, ex(c, coord, 1), 0), v, vecmat(c, v, FFV_TEX + 4 * (u32)j));
+            for (int i = 2; i < 4; i++)
+                v = ff_pick(c, ff_eq(c, ex(c, coord, 2), i), v3to4(c, xyz(c, v), ex(c, v, i - 1)), v);
+        } else if (cnt && !k->rhw) v = vecmat(c, v, FFV_TEX + 4 * (u32)j);
         if (k->tex[j].proj && cnt >= 2 && cnt < 4) { u32 q = ex(c, v, (u32)cnt - 1); v = mk(c, ex(c, v, 0), ex(c, v, 1), ex(c, v, 2), q); }
         link_out(c, LINK_TEX + j, v, U_TEXCOORD, (u32)j);
     }
@@ -682,6 +726,10 @@ bool ff_vs(const FfVs *k, const ShOpts *o, Shader *out) {
         if (k->fog == FOG_VERTEX) x = in[FFL_SPECULAR] ? ex(c, c2, 3) : in[FFL_FOG] ? ex(c, in[FFL_FOG], 0) : KF(1); // không có công thức: alpha của màu phụ là hệ số sương
         else if (k->fog == FOG_LINEAR) x = fmul(c, c->f, fsub(c, c->f, ex(c, q, 1), z), ex(c, q, 3));
         else { u32 e = fmul(c, c->f, z, ex(c, q, 2)); if (k->fog == FOG_EXP2) e = fmul(c, c->f, e, e); x = G(Exp, c->f, V(SpvOpFNegate, c->f, e)); }
+        if (o->spec[6]) {
+            u32 mode = ex(c, sys(c, FFV_COORD), 3);
+            x = V(SpvOpSelect, c->f, ff_eq(c, mode, FOG_VERTEX), x, ff_fog(c, mode, q, z));
+        }
         link_out(c, LINK_FOG, splat(c, sat(c, c->f, x)), U_FOG, 0);
     }
     u32 pts = in[FFL_PSIZE] ? ex(c, in[FFL_PSIZE], 0) : 0;
@@ -690,58 +738,109 @@ bool ff_vs(const FfVs *k, const ShOpts *o, Shader *out) {
 }
 
 // ======== phần cố định: điểm ảnh ========
+static u32 ff_combine(C *c, int op, const u32 a[3], u32 cur, u32 diff, u32 tex, u32 one) {
+    u32 a0 = a[0], a1 = a[1], a2 = a[2], r; u32 half = kv4(c, .5f, .5f, .5f, .5f);
+#define BY(x, s) V(SpvOpVectorTimesScalar, c->v4, x, KF(s))
+#define MUL(x, y) V(SpvOpFMul, c->v4, x, y)
+#define BLEND(f) G(FMix, c->v4, a2, a1, splat(c, ex(c, f, 3)))
+    switch (op) {
+    case 1: r = cur; break;
+    case 2: r = a1; break; case 3: r = a2; break;
+    case 4: r = MUL(a1, a2); break; case 5: r = BY(MUL(a1, a2), 2); break; case 6: r = BY(MUL(a1, a2), 4); break;
+    case 7: r = fadd(c, c->v4, a1, a2); break;
+    case 8: r = fsub(c, c->v4, fadd(c, c->v4, a1, a2), half); break;
+    case 9: r = BY(fsub(c, c->v4, fadd(c, c->v4, a1, a2), half), 2); break;
+    case 10: r = fsub(c, c->v4, a1, a2); break;
+    case 11: r = fsub(c, c->v4, fadd(c, c->v4, a1, a2), MUL(a1, a2)); break;
+    case 12: r = BLEND(diff); break; case 13: r = BLEND(tex); break; case 14: r = BLEND(sys(c, SYSP_FACTOR)); break; case 16: r = BLEND(cur); break;
+    case 15: r = fadd(c, c->v4, a1, MUL(a2, fsub(c, c->v4, one, splat(c, ex(c, tex, 3))))); break;
+    case 17: r = v3to4(c, xyz(c, a1), KF(1)); break; // PREMODULATE: gần đúng
+    case 18: r = fadd(c, c->v4, a1, MUL(splat(c, ex(c, a1, 3)), a2)); break;
+    case 19: r = fadd(c, c->v4, MUL(a1, a2), splat(c, ex(c, a1, 3))); break;
+    case 20: r = fadd(c, c->v4, MUL(fsub(c, c->v4, one, splat(c, ex(c, a1, 3))), a2), a1); break;
+    case 21: r = fadd(c, c->v4, MUL(fsub(c, c->v4, one, a1), a2), splat(c, ex(c, a1, 3))); break;
+    case 24: { u32 x = fsub(c, c->v4, a1, half), y = fsub(c, c->v4, a2, half); r = splat(c, sat(c, c->f, fmul(c, c->f, KF(4), V(SpvOpDot, c->f, xyz(c, x), xyz(c, y))))); break; }
+    case 25: r = fadd(c, c->v4, a0, MUL(a1, a2)); break;
+    case 26: r = G(FMix, c->v4, a2, a1, a0); break;
+    default: r = a1;
+    }
+#undef BY
+#undef MUL
+#undef BLEND
+    return op == 1 ? r : sat(c, c->v4, r);
+}
+
+static u32 ff_arg(C *c, u32 arg, const u32 src[7], u32 one) {
+    u32 bits = V(SpvOpConvertFToU, c->u, arg), index = V(SpvOpBitwiseAnd, c->u, bits, KU(15)), v = one;
+    for (int i = 0; i < 7; i++) v = ff_pick(c, V(SpvOpIEqual, c->b, index, KU(i)), src[i], v);
+    u32 inv = V(SpvOpINotEqual, c->b, V(SpvOpBitwiseAnd, c->u, bits, KU(16)), KU(0));
+    u32 alpha = V(SpvOpINotEqual, c->b, V(SpvOpBitwiseAnd, c->u, bits, KU(32)), KU(0));
+    v = ff_pick(c, inv, fsub(c, c->v4, one, v), v);
+    return ff_pick(c, alpha, splat(c, ex(c, v, 3)), v);
+}
+
 bool ff_ps(const FfPs *k, const ShOpts *o, Shader *out) {
     memset(out, 0, sizeof *out); C *c = malloc(sizeof *c); if (!c) return false;
     out->stage = SH_PS; begin_types(c, o, out, true); fn_open(c, c->main); c->tex_cmp = o->spec[2];
     u32 zero = kv4(c, 0, 0, 0, 0), one = kv4(c, 1, 1, 1, 1), diff = link_in(c, 0, true, false), spec = link_in(c, 1, true, false), cur = diff, temp = zero, prev = 0; int prev_op = 0;
     for (int j = 0; j < 8; j++) {
+        bool common = o->spec[6] != 0;
+        u32 slot = FFP_OP + 3 * j;
         int cop = k->s[j].cop, aop = k->s[j].aop; if (cop <= 1) break; // D3DTOP_DISABLE dừng cả chuỗi
         u32 tex = one;
         if (k->s[j].tex) {
-            u32 co = link_in(c, LINK_TEX + j, false, false); if (k->s[j].proj) { co = V(SpvOpVectorTimesScalar, c->v4, co, rcp(c, ex(c, co, 3))); }
-            if (prev && (prev_op == 22 || prev_op == 23)) co = bump(c, j - 1, co, prev);
+            u32 co = link_in(c, LINK_TEX + j, false, false); if (common || k->s[j].proj) {
+                u32 projected = V(SpvOpVectorTimesScalar, c->v4, co, rcp(c, ex(c, co, 3)));
+                co = common ? ff_pick(c, ff_eq(c, ex(c, sys(c, slot + 2), 1), 1), projected, co) : projected;
+            }
+            u32 lum = 0;
+            if (prev && common) {
+                u32 op = ex(c, sys(c, slot - 3), 0);
+                lum = ff_eq(c, op, 23);
+                co = ff_pick(c, V(SpvOpLogicalOr, c->b, ff_eq(c, op, 22), lum), bump(c, j - 1, co, prev), co);
+            } else if (prev && (prev_op == 22 || prev_op == 23)) co = bump(c, j - 1, co, prev);
             tex = sample(c, j, k->s[j].tex, co, false, S_IMPLICIT, 0, 0);
-            if (prev && prev_op == 23) { u32 l = sys(c, SYSP_LUM + (u32)j - 1); u32 q = sat(c, c->f, fadd(c, c->f, fmul(c, c->f, ex(c, prev, 2), ex(c, l, 0)), ex(c, l, 1))); tex = v3to4(c, scale3(c, xyz(c, tex), q), ex(c, tex, 3)); }
+            if (prev && (lum || prev_op == 23)) { u32 l = sys(c, SYSP_LUM + (u32)j - 1); u32 q = sat(c, c->f, fadd(c, c->f, fmul(c, c->f, ex(c, prev, 2), ex(c, l, 0)), ex(c, l, 1))); u32 lit = v3to4(c, scale3(c, xyz(c, tex), q), ex(c, tex, 3));
+                tex = lum ? ff_pick(c, lum, lit, tex) : lit;
+            }
         }
         if (cop == 22 || cop == 23) { prev = tex; prev_op = cop; continue; } // BUMPENVMAP: chỉ dời tọa độ của tầng sau
-        prev = 0; u32 a[2][3], res[2];
+        prev = common ? tex : 0; u32 a[2][3], res[2];
         for (int al = 0; al < 2; al++) {
+            u32 args = common ? sys(c, slot + al) : 0;
             const u8 *arg_ = al ? &k->s[j].aop : &k->s[j].cop; int op = arg_[0];
             for (int q = 0; q < 3; q++) { // arg_[1..3]: arg0, arg1, arg2
+                if (common) {
+                    u32 src[] = { diff, cur, tex, sys(c, SYSP_FACTOR), spec, temp, sys(c, SYSP_CONST + j) };
+                    a[al][q] = ff_arg(c, ex(c, args, q + 1), src, one);
+                    continue;
+                }
                 int w = arg_[1 + q]; u32 v; switch (w & 15) { case 0: v = diff; break; case 1: v = cur; break; case 2: v = tex; break; case 3: v = sys(c, SYSP_FACTOR); break; case 4: v = spec; break; case 5: v = temp; break; case 6: v = sys(c, SYSP_CONST + (u32)j); break; default: v = one; }
                 if (w & 16) v = fsub(c, c->v4, one, v);
                 if (w & 32 || (al && 0)) v = splat(c, ex(c, v, 3));
                 a[al][q] = v;
             }
-            u32 a0 = a[al][0], a1 = a[al][1], a2 = a[al][2], r; u32 half = kv4(c, .5f, .5f, .5f, .5f);
-#define BY(x, s) V(SpvOpVectorTimesScalar, c->v4, x, KF(s))
-#define MUL(x, y) V(SpvOpFMul, c->v4, x, y)
-#define BLEND(f) G(FMix, c->v4, a2, a1, splat(c, ex(c, f, 3)))
-            switch (op) {
-            case 1: r = cur; break;
-            case 2: r = a1; break; case 3: r = a2; break;
-            case 4: r = MUL(a1, a2); break; case 5: r = BY(MUL(a1, a2), 2); break; case 6: r = BY(MUL(a1, a2), 4); break;
-            case 7: r = fadd(c, c->v4, a1, a2); break;
-            case 8: r = fsub(c, c->v4, fadd(c, c->v4, a1, a2), half); break;
-            case 9: r = BY(fsub(c, c->v4, fadd(c, c->v4, a1, a2), half), 2); break;
-            case 10: r = fsub(c, c->v4, a1, a2); break;
-            case 11: r = fsub(c, c->v4, fadd(c, c->v4, a1, a2), MUL(a1, a2)); break;
-            case 12: r = BLEND(diff); break; case 13: r = BLEND(tex); break; case 14: r = BLEND(sys(c, SYSP_FACTOR)); break; case 16: r = BLEND(cur); break;
-            case 15: r = fadd(c, c->v4, a1, MUL(a2, fsub(c, c->v4, one, splat(c, ex(c, tex, 3))))); break;
-            case 17: r = v3to4(c, xyz(c, a1), KF(1)); break; // PREMODULATE: gần đúng
-            case 18: r = fadd(c, c->v4, a1, MUL(splat(c, ex(c, a1, 3)), a2)); break;
-            case 19: r = fadd(c, c->v4, MUL(a1, a2), splat(c, ex(c, a1, 3))); break;
-            case 20: r = fadd(c, c->v4, MUL(fsub(c, c->v4, one, splat(c, ex(c, a1, 3))), a2), a1); break;
-            case 21: r = fadd(c, c->v4, MUL(fsub(c, c->v4, one, a1), a2), splat(c, ex(c, a1, 3))); break;
-            case 24: { u32 x = fsub(c, c->v4, a1, half), y = fsub(c, c->v4, a2, half); r = splat(c, sat(c, c->f, fmul(c, c->f, KF(4), V(SpvOpDot, c->f, xyz(c, x), xyz(c, y))))); break; }
-            case 25: r = fadd(c, c->v4, a0, MUL(a1, a2)); break;
-            case 26: r = G(FMix, c->v4, a2, a1, a0); break;
-            default: r = a1;
-            }
-            res[al] = op == 1 ? r : sat(c, c->v4, r);
+            if (common) {
+                u32 mode = ex(c, args, 0), value = a[al][1];
+                for (int i = 1; i <= 26; i++) {
+                    if (i == 22 || i == 23) continue;
+                    u32 x = ff_combine(c, i, a[al], cur, diff, tex, one);
+                    value = ff_pick(c, ff_eq(c, mode, i), x, value);
+                }
+                res[al] = value;
+            } else res[al] = ff_combine(c, op, a[al], cur, diff, tex, one);
         }
         u32 r = cop == 24 ? res[0] : v3to4(c, xyz(c, res[0]), ex(c, aop <= 1 ? cur : res[1], 3));
-        if (k->s[j].temp) temp = r; else cur = r;
+        if (common) {
+            u32 alpha = ex(c, sys(c, slot + 1), 0);
+            u32 av = V(SpvOpSelect, c->f, V(SpvOpFOrdLessThanEqual, c->b, alpha, KF(1)), ex(c, cur, 3), ex(c, res[1], 3));
+            r = ff_pick(c, ff_eq(c, ex(c, sys(c, slot), 0), 24), res[0], v3to4(c, xyz(c, res[0]), av));
+            u32 tmp = ff_eq(c, ex(c, sys(c, slot + 2), 0), 1);
+            u32 op = ex(c, sys(c, slot), 0);
+            u32 skip = V(SpvOpLogicalOr, c->b, ff_eq(c, op, 22), ff_eq(c, op, 23));
+            temp = ff_pick(c, skip, temp, ff_pick(c, tmp, r, temp));
+            cur = ff_pick(c, skip, cur, ff_pick(c, tmp, cur, r));
+        } else if (k->s[j].temp) temp = r; else cur = r;
     }
     if (k->specular) cur = v3to4(c, sat(c, c->v4, fadd(c, c->v4, cur, spec)) ? xyz(c, sat(c, c->v4, fadd(c, c->v4, cur, spec))) : 0, ex(c, cur, 3));
     store(c, var(c, 4, 0), cur); c->oc_used[0] = true; ps_end(c, true, true); fn_close(c); return finish(c);

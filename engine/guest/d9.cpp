@@ -212,11 +212,17 @@ static void t_palette() {
     OK(dev->GetLightEnable(0,&enabled));
     check(!enabled,"đèn 0 đã tắt sau ProcessVertices");
 }
+#include "ff_compare.h"
 int main(int argc, char **argv) {
     loud = argc > 1 && !strcmp(argv[1], "-v"); setvbuf(stdout, NULL, _IONBF, 0); WNDCLASSA wc = {}; wc.lpfnWndProc = DefWindowProcA; wc.hInstance = GetModuleHandleA(NULL); wc.lpszClassName = "d9"; RegisterClassA(&wc); win = CreateWindowA("d9", "Tự kiểm Direct3D 9", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 20, 20, 300, 300, NULL, NULL, wc.hInstance, NULL);
     d3d = Direct3DCreate9(D3D_SDK_VERSION); if (!d3d) { printf("SAI Direct3DCreate9\n"); return 1; }
     pp.BackBufferWidth = pp.BackBufferHeight = 128; pp.BackBufferFormat = D3DFMT_X8R8G8B8; pp.BackBufferCount = 1; pp.SwapEffect = D3DSWAPEFFECT_DISCARD; pp.hDeviceWindow = win; pp.Windowed = TRUE; pp.PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE; HRESULT r = d3d->CreateDevice(0, D3DDEVTYPE_HAL, win, D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp, &dev); if (FAILED(r)) { printf("SAI CreateDevice %08lx\n", (unsigned long)r); return 1; }
     OK(dev->CreateRenderTarget(64, 64, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE, &rt, NULL)); OK(dev->CreateDepthStencilSurface(64, 64, D3DFMT_D24S8, D3DMULTISAMPLE_NONE, 0, FALSE, &ds, NULL)); OK(dev->CreateOffscreenPlainSurface(64, 64, D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &sys, NULL)); OK(dev->CreateStateBlock(D3DSBT_ALL, &base)); rs(D3DRS_ZENABLE, TRUE); base->Release(); dev->SetRenderTarget(0, rt); dev->SetDepthStencilSurface(ds); OK(dev->CreateStateBlock(D3DSBT_ALL, &base));
-    OK(dev->BeginScene()); const char *only = argc > 2 ? argv[2] : ""; struct { const char *n; void (*f)(); } all[] = { { "palette", t_palette }, { "fixed", t_fixed }, { "output", t_output }, { "tex", t_tex }, { "shader", t_shader }, { "misc", t_misc }, { "managed", t_managed }, { "more", t_more }, { "api", t_api } }; for (auto &t : all) if (!*only || !strcmp(only, t.n)) { printf("-- %s\n", t.n); t.f(); } dev->EndScene();
+    OK(dev->BeginScene());
+    if (argc == 2 && !strcmp(argv[1], "ff")) ff_compare();
+    else {
+    const char *only = argc > 2 ? argv[2] : ""; struct { const char *n; void (*f)(); } all[] = { { "palette", t_palette }, { "fixed", t_fixed }, { "output", t_output }, { "tex", t_tex }, { "shader", t_shader }, { "misc", t_misc }, { "managed", t_managed }, { "more", t_more }, { "api", t_api } }; for (auto &t : all) if (!*only || !strcmp(only, t.n)) { printf("-- %s\n", t.n); t.f(); }
+    }
+    dev->EndScene();
     base->Release(); rt->Release(); ds->Release(); sys->Release(); r = dev->Reset(&pp); check(r == D3D_OK, "Reset"); printf("%s: %d đạt, %d sai\n", bad ? "SAI" : "đạt", good, bad); return bad != 0;
 }

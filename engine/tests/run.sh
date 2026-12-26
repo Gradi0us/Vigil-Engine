@@ -196,6 +196,12 @@ gcc -std=gnu11 -O2 -I. -I../core -o "$T/vk_thu" tests/vk_thu.c d3d_vk.c d3d_bc.c
 VIGIL_VK_WSI=driver timeout 100 "$T/vk_thu" > "$T/vk_wsi.txt" 2>&1 && ok "swapchain của driver: $(tail -1 "$T/vk_wsi.txt")" || { no "swapchain của driver"; grep -a HỎNG "$T/vk_wsi.txt" | head -5; }
     # Các guest này cũng thử GDeflate, effect, trộn đỉnh, LOD, indirect và HLSL.
     for n in hlsl dxgi d8 d9 d10 d11 d12 d3dx d2d gl luoi; do ve "$n.x64" $X "$G/$n.exe"; done
+    for api in d8 d9; do
+        for mode in 0 1; do
+            VIGIL_OPT="gpu.cache=0;gpu.chung=$mode" ve "$api.ff$mode" $X "$G/$api.exe" ff
+        done
+        python3 tests/ff_compare.py "$T/$api.ff0.txt" "$T/$api.ff1.txt" && ok "$api.ff" || no "$api.ff"
+    done
     for n in d9 d10 d11 d12; do VIGIL_VK_NOBC=1 ve "$n.x64" $X "$G/$n.exe"; done # như GPU không đọc được ảnh BC
     ve dstorage.x64 $X "$G/dstorage.exe" 8
     for n in d9 d10 d11 d12 hlsl gl; do VIGIL_VK_NOCLIP=1 ve "$n.x64" $X "$G/$n.exe"; done # như Mali không có clip distance (d3d_clip.c)

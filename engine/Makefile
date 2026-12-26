@@ -95,6 +95,7 @@ LIBS_dxgi    = -ldxgi -ldxguid -luuid -lgdi32 -luser32
 LIBS_hlsl    = -ld3d11 -ld3dcompiler_47 -ldxguid -luuid
 $(OUT)/guest/%.exe: guest/%.c | $(OUT)/guest
 	$(WCC) -O2 -static -s -o $@ $< $(LIBS_$*)
+$(OUT)/guest/d8.exe $(OUT)/guest/d9.exe $(OUT)/guest/d8_32.exe $(OUT)/guest/d9_32.exe: guest/ff_compare.h
 $(OUT)/guest/%.exe: guest/%.cpp | $(OUT)/guest
 	$(WCXX) -O2 -static -s -o $@ $< $(LIBS_$*)
 # driver mẫu .sys (ứng dụng tự viết, chạy trong máy chủ driver của engine); thieu.sys gọi một hàm nhân mà engine không có

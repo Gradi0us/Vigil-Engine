@@ -144,7 +144,7 @@ typedef struct D3D { u64 vt; _Atomic int ref; bool ex, d8; } D3D;
 struct Dev9 {
     u64 vt; _Atomic int ref; bool ex, dying; pthread_mutex_t mu; D3D *d3d; Dev *v; GCtx *g; u64 focus; u32 behavior, adapter; Chain *chain; Chain *extra[8];
     St st; Block *rec; Surf *rt[4], *ds; Surf *auto_ds; u32 dirty; bool in_scene, cursor_on; u64 cursor;
-    Var *vsv, *psv; Decl *vsv_decl; FfVar *ffvs[64], *ffps[64]; SampC *samps[64];
+    float ff_light[2][4], ff_coord[8][4], ff_ops[24][4], ff_cmp, ff_fog, ff_vfog; Var *vsv, *psv; Decl *vsv_decl; FfVar *ffvs[64], *ffps[64]; SampC *samps[64];
     GBuf *cbv[3], *cbp[3], *cbff, *zero; u32 vsc_n, psc_n; Ring rv, ri; GTex *dummy[3]; GView *dummyv[3]; GSamp *gs[NTEX]; u32 bound_kind[8];
     u32 pal_cur; u8 gamma[1536]; u32 latency; i32 prio; float npatch; Decl *fvfs[64]; int fvf_n; bool softvp; Mask dummy_mask; bool up_draw; u32 shown_err; bool vb0_up; u64 vboff_up; GBuf *vb_up, *ib_up; u32 stride_up; bool was_points, was_rhw;
     bool d8; void *dd7; struct DSrf *rt7, *ds7, *tex7[8]; u32 ck7, at7; struct Obj8 *h8; int h8_n; u32 zbias; struct Pal *pals; int pal_n; u32 pal_seq; bool gamma_on, gamma_dirty; GTex *lut; GView *lutv; GShader *gvs, *gps; GBuf *gcb; GSamp *gsm;
@@ -535,10 +535,81 @@ static Var *sh_var(Dev9 *d, Sh *s, const u32 key[8]) {
     Var *v = calloc(1, sizeof *v); if (!v) return NULL; memcpy(v->key, key, 32); v->uin = key[1]; v->sin = key[2]; ShOpts o = { 0 }; gfx_opts(d->v, &o); memcpy(o.spec, key, 32); if (s->vs) o.point_size = true;
     Shader x; bool ok = sm3_build(s->code, s->n, &o, &x); var_fill(v, d, &x, ok, s->vs ? SH_VS : SH_PS); v->next = s->list; s->list = v; return v;
 }
+typedef struct { union { FfVs v; FfPs p; } k; u32 spec[8]; bool vs; } FfBuild;
+
+static bool ff_build(Dev *dev, const void *data, Shader *out) {
+    const FfBuild *b = data;
+    ShOpts o = {0};
+    gfx_opts(dev, &o);
+    memcpy(o.spec, b->spec, sizeof o.spec);
+    if (b->vs) o.point_size = true;
+    return b->vs ? ff_vs(&b->k.v, &o, out) : ff_ps(&b->k.p, &o, out);
+}
+
+// Giữ giao diện đỉnh và kiểu ảnh trong khóa chung.
+static bool ff_uniforms(Dev9 *d, FfBuild *b) {
+    if (b->vs) {
+        FfVs *v = &b->k.v;
+        bool used = v->fog != 0;
+        d->ff_vfog = v->fog;
+        if (v->fog) v->fog = FOG_VERTEX;
+        for (int i = 0; i < 8; i++) {
+            d->ff_light[i / 4][i % 4] = v->light[i];
+            if (v->lighting && !v->rhw) { v->light[i] = 1; used = true; }
+            if (!v->tex[i].used) continue;
+            float *q = d->ff_coord[i];
+            q[0] = v->tex[i].index; q[1] = v->tex[i].count;
+            q[2] = v->tex[i].proj ? q[1] : 0;
+            v->tex[i].index = v->tex[i].count = v->tex[i].proj = 0;
+            used = true;
+        }
+        if (!used) return false;
+    } else {
+        FfPs *p = &b->k.p;
+        d->ff_cmp = (float)(b->spec[0] & 15);
+        u32 fog = (b->spec[0] >> 4) & 7;
+        d->ff_fog = (float)fog;
+        b->spec[0] &= ~127u;
+        if (fog == FOG_VERTEX) b->spec[0] |= FOG_VERTEX << 4;
+        for (int j = 0; j < 8 && p->s[j].cop > 1; j++) {
+            const u8 *t = (const u8 *)&p->s[j];
+            for (int i = 0; i < 8; i++) d->ff_ops[3*j + i/4][i%4] = t[i];
+            d->ff_ops[3*j + 2][0] = p->s[j].temp;
+            d->ff_ops[3*j + 2][1] = p->s[j].proj;
+            u8 tex = p->s[j].tex;
+            memset(&p->s[j], 0, sizeof p->s[j]);
+            p->s[j].cop = 2;
+            p->s[j].tex = tex;
+        }
+    }
+    b->spec[6] = 1;
+    return true;
+}
+
 static Var *ff_var(Dev9 *d, bool vs, const void *key, size_t n, const u32 spec[8]) {
-    u64 h = 14695981039346656037ull; for (size_t k = 0; k < n; k++) h = (h ^ ((const u8 *)key)[k]) * 1099511628211ull; for (int k = 0; k < 8; k++) h = (h ^ spec[k]) * 1099511628211ull;
+    FfBuild common = {0};
+    bool share = !spec[6] && opt_on(OPT_GPU_COMMON) && (!d->st.vs || (d->st.decl && d->st.decl->rhw)) && !d->st.ps;
+    if (share) {
+        common.vs = vs; memcpy(&common.k, key, n); memcpy(common.spec, spec, 32);
+        share = ff_uniforms(d, &common);
+        if (share) d->dirty |= DI_SYS;
+    }
+    u64 h = 14695981039346656037ull ^ (u64)share; for (size_t k = 0; k < n; k++) h = (h ^ ((const u8 *)key)[k]) * 1099511628211ull; for (int k = 0; k < 8; k++) h = (h ^ spec[k]) * 1099511628211ull;
     FfVar **t = &(vs ? d->ffvs : d->ffps)[h >> 32 & 63]; for (FfVar *v = *t; v; v = v->next) if (v->hash == h && !memcmp(&v->k, key, n) && !memcmp(v->spec, spec, 32)) return &v->var;
     FfVar *v = calloc(1, sizeof *v); if (!v) return NULL; v->hash = h; memcpy(&v->k, key, n); memcpy(v->spec, spec, 32); v->var.uin = spec[1]; v->var.sin = spec[2]; ShOpts o = { 0 }; gfx_opts(d->v, &o); memcpy(o.spec, spec, 32); if (vs) o.point_size = true;
+    if (share) {
+        Var *base = ff_var(d, vs, &common.k, n, common.spec);
+        if (base && !base->bad) {
+            FfBuild b = { .vs = vs };
+            memcpy(&b.k, key, n); memcpy(b.spec, spec, 32);
+            GShader *alias = gshader_variant(base->g, ff_build, &b, sizeof b);
+            if (alias) {
+                v->var = *base; v->var.g = alias;
+                v->next = *t; *t = v;
+                return &v->var;
+            }
+        }
+    }
     Shader x; bool ok = vs ? ff_vs(&v->k.v, &o, &x) : ff_ps(&v->k.p, &o, &x); if (ok && spv_optimize && opt_on(OPT_GPU_SPV)) spv_optimize(&x.code, &x.words); var_fill(&v->var, d, &x, ok, vs ? SH_VS : SH_PS); v->next = *t; *t = v; return &v->var;
 }
 
@@ -652,15 +723,24 @@ static void put_consts(Dev9 *d, bool points) {
     if (d->dirty & DI_PSC && p->cb[CB_F]) { u32 n = p->cb[CB_F] > 224 ? 224 : p->cb[CB_F]; cb_put(d, &d->cbp[CB_F], SH_PS, CB_F, s->psc, n * 16, 4096); }
     if (!(d->dirty & (DI_SYS | DI_FF | DI_VP))) return;
     if (v->cb[CB_SYS]) {
-        float q[SYSV_N][4]; memset(q, 0, sizeof q); q[SYSV_HALF][0] = 1.f / (float)(s->vp[2] ? s->vp[2] : 1); q[SYSV_HALF][1] = -1.f / (float)(s->vp[3] ? s->vp[3] : 1); (void)points;
+        float q[FFV_SYS][4]; memset(q, 0, sizeof q); q[SYSV_HALF][0] = 1.f / (float)(s->vp[2] ? s->vp[2] : 1); q[SYSV_HALF][1] = -1.f / (float)(s->vp[3] ? s->vp[3] : 1); (void)points;
         q[SYSV_POINT][0] = bitsf(rs[154]); q[SYSV_POINT][1] = fmaxf(bitsf(rs[155]), 1); q[SYSV_POINT][2] = fminf(fmaxf(bitsf(rs[166]), 1), d->v->props.limits.pointSizeRange[1]); for (int k = 0; k < 3; k++) q[SYSV_SCALE][k] = bitsf(rs[158 + k]); q[SYSV_SCALE][3] = (float)s->vp[3];
         int n = 0; float inv[16]; bool ff = !s->vs, have = false; if (ff && rs[152]) { float vp[16]; mmul(vp, s->mat[0], s->mat[1]); have = minv(inv, vp); }
         for (int k = 0; k < 6; k++) if (rs[152] >> k & 1) { if (have) { for (int r = 0; r < 4; r++) q[SYSV_CLIP + n][r] = inv[4 * r] * s->clip[k][0] + inv[4 * r + 1] * s->clip[k][1] + inv[4 * r + 2] * s->clip[k][2] + inv[4 * r + 3] * s->clip[k][3]; } else memcpy(q[SYSV_CLIP + n], s->clip[k], 16); n++; }
+        if (v->cb[CB_SYS] == FFV_SYS) {
+            memcpy(q + FFV_TYPES, d->ff_light, sizeof d->ff_light);
+            memcpy(q + FFV_COORD, d->ff_coord, sizeof d->ff_coord);
+            q[FFV_COORD][3] = d->ff_vfog;
+        }
         cb_put(d, &d->cbv[CB_SYS], SH_VS, CB_SYS, q, sizeof q, sizeof q);
     }
     if (p->cb[CB_SYS]) {
-        float q[SYSP_N][4]; memset(q, 0, sizeof q); color4(q[SYSP_FOG], rs[34]); q[SYSP_FOG][3] = (float)(rs[24] & 255); float a = bitsf(rs[36]), b = bitsf(rs[37]); q[SYSP_FOGP][0] = a; q[SYSP_FOGP][1] = b; q[SYSP_FOGP][2] = bitsf(rs[38]); q[SYSP_FOGP][3] = b != a ? 1 / (b - a) : 0; color4(q[SYSP_FACTOR], rs[60]);
+        float q[FFP_SYS][4]; memset(q, 0, sizeof q); color4(q[SYSP_FOG], rs[34]); q[SYSP_FOG][3] = (float)(rs[24] & 255); float a = bitsf(rs[36]), b = bitsf(rs[37]); q[SYSP_FOGP][0] = a; q[SYSP_FOGP][1] = b; q[SYSP_FOGP][2] = bitsf(rs[38]); q[SYSP_FOGP][3] = b != a ? 1 / (b - a) : 0; color4(q[SYSP_FACTOR], rs[60]);
         for (int k = 0; k < 8; k++) { for (int j = 0; j < 4; j++) q[SYSP_BUMP + k][j] = bitsf(s->tss[k][7 + j]); q[SYSP_LUM + k][0] = bitsf(s->tss[k][22]); q[SYSP_LUM + k][1] = bitsf(s->tss[k][23]); color4(q[SYSP_CONST + k], s->tss[k][32]); }
+        if (p->cb[CB_SYS] == FFP_SYS) {
+            memcpy(q + FFP_OP, d->ff_ops, sizeof d->ff_ops);
+            q[FFP_FLAGS][0] = d->ff_cmp; q[FFP_FLAGS][1] = d->ff_fog;
+        }
         cb_put(d, &d->cbp[CB_SYS], SH_PS, CB_SYS, q, sizeof q, sizeof q);
     }
 }
