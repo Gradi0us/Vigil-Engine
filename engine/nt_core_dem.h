@@ -206,7 +206,8 @@ static u32 disk_rank(int map, DiskCandidate *pick, bool swap, bool over) {
         UNLOCK(vm_mu);
         if (!fit) continue;
         DiskCandidate *d = &history[(at / DISK_CHUNK) % 65536];
-        if (d->at != at || d->count != anon + out || (early && d->swapped != out) || (d->probe && q[d->probe-1] >> 63))
+        // out tăng nghĩa là ô đang nguội dần (kể cả trang thử ở dưới), chỉ giảm mới là game vừa dùng lại
+        if (d->at != at || d->count != anon + out || (early && out < d->swapped) || (d->probe && q[d->probe-1] >> 63))
             *d = (DiskCandidate){ .at = at, .count = anon + out };
         d->swapped = out;
         d->age++;

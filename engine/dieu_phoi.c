@@ -168,7 +168,7 @@ static int heavy_room(const Masks *m) {
     return CPU_COUNT(&m->strong) - (CPU_COUNT(&m->main) > 1);
 }
 static bool local_masks(Masks *out, const double *power, int n, const cpu_set_t *allowed) {
-    double local[CPU_SETSIZE];
+    double local[CPU_SETSIZE] = {0};
     for (int i = 0; i < n; i++) local[i] = CPU_ISSET(i, allowed) ? power[i] : 0;
     Tiers t = tiers_of(local, n);
     return make_masks(out, &t, n, strongest_cpu(local, n));

@@ -128,7 +128,7 @@ int main(int argc, char **argv) {
         ram_add(RAM_TEXTURE, 32 << 20);
         if (ram_cache_size(&s, 0) != 128ull << 20) return 1;
         ram_guest(&s);
-        if (s.total != 1024ull << 20 || s.avail != 400ull << 20) return 2;
+        if (s.total != 1024ull << 20 || s.avail != 432ull << 20) return 2; // 512 riêng + 16 tệp (64 trừ 16 đệm, 32 GPU ánh xạ) + 32 GPU + 32 đệm
         ram_add(RAM_TEXTURE, 1024 << 20);
         ram_guest(&s);
         return s.avail || ram_cache_size(&s, 0) != (opt_on(OPT_MEM_HOT) ? s.total / 16 : 0);
