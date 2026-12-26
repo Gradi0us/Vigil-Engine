@@ -1256,9 +1256,21 @@ static void load_inputs(C *c) {
     if (st != SH_VS && st != SH_PS) return;
     for (u32 r = 0; r < 32 && !c->bad; r++) if (c->in_mask[r]) {
         u32 v = c->invar[r] ? cast(c, load(c, ty(c, c->intype[r], 4), c->invar[r]), c->intype[r], U_, 4) : nul(c, u4);
-        if (st == SH_PS && c->in_siv[r][0] == V_POS) { // w của D3D là w thật, không phải 1/w
-            u32 f = load(c, ty(c, F_, 4), builtin(c, SpvStorageClassInput, SpvBuiltInFragCoord, ty(c, F_, 4))), w = op2(c, SpvOpFDiv, F_, 1, spv_f(m, 1), elem(c, f, F_, 4, 3)); v = cast(c, SPV_VAL(m, SpvOpCompositeInsert, ty(c, F_, 4), w, f, 3), F_, U_, 4);
-        } else for (u32 k = 0; k < 4; k++) { int q = c->in_siv[r][k]; if (!q || (st == SH_PS && (q == V_CLIP || q == V_CULL))) continue; if (q == V_POS) { fail(c, "SV_Position không nằm ở đầu thanh ghi"); break; } v = SPV_VAL(m, SpvOpCompositeInsert, u4, sysval(c, q), v, k); }
+        // dcl_input_ps_siv chỉ khai các kênh được đọc, có thể chỉ có z.
+        u32 frag = 0;
+        for (u32 k = 0; k < 4; k++) {
+            int q = c->in_siv[r][k];
+            if (!q || (st == SH_PS && (q == V_CLIP || q == V_CULL))) continue;
+            u32 x;
+            if (q == V_POS && st == SH_PS) {
+                if (!frag) frag = load(c, ty(c, F_, 4), builtin(c, SpvStorageClassInput, SpvBuiltInFragCoord, ty(c, F_, 4)));
+                x = elem(c, frag, F_, 4, k);
+                if (k == 3) x = op2(c, SpvOpFDiv, F_, 1, spv_f(m, 1), x);
+                x = cast(c, x, F_, U_, 1);
+            } else if (q == V_POS) { fail(c, "SV_Position ở đầu vào VS"); break; }
+            else x = sysval(c, q);
+            v = SPV_VAL(m, SpvOpCompositeInsert, u4, x, v, k);
+        }
         store(c, rf_ptr(c, &c->v, r, 0), v);
     }
 }

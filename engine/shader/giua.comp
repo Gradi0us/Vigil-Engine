@@ -1,0 +1,61 @@
+#version 450
+layout(local_size_x=8,local_size_y=8) in;
+layout(std430,binding=0) readonly buffer Scene {
+    mat4 reproj[2];
+    vec4 jitter;
+    vec4 pixels[];
+};
+layout(std430,binding=1) readonly buffer Motion { vec4 field[]; };
+layout(std430,binding=2) buffer Output { uint holes; uint colors[]; };
+layout(push_constant) uniform Params { ivec2 size; int radius; float gain; };
+bool inside(ivec2 p) { return all(greaterThanEqual(p,ivec2(0))) && all(lessThan(p,size)); }
+int at(ivec2 p,int side) { return (side*size.y+p.y)*size.x+p.x; }
+vec4 motion(ivec2 p,int side) { return field[2*size.x*size.y+at(p,side)]; }
+
+// Tìm ngược từ đích, kiểm lại bằng phép chiếu thuận và khứ hồi.
+vec4 gatherSide(ivec2 p,int side) {
+    vec2 j = side==0 ? jitter.xy : jitter.zw;
+    vec2 dj = jitter.xy+jitter.zw-2.0*j;
+    vec2 n = vec2(size);
+    vec4 hit = vec4(0,0,0,2);
+    float closest = 2.0;
+    for (int k=0;k<9;k++) {
+        ivec2 offset = ivec2(k%3-1,k/3-1)*max(1,(radius+1)/2);
+        ivec2 seed = clamp(p+offset,ivec2(0),size-1);
+        vec2 guess = motion(seed,side).xy;
+        ivec2 a = p+ivec2(round((j-0.5*guess)*n));
+        if (!inside(a)) continue;
+        vec4 v = motion(a,side);
+        float dist = length(vec2(a-p)+(v.xy*0.5-j)*n);
+        if (v.w==0.0 || dist>0.72) continue;
+        ivec2 b = a+ivec2(round((v.xy+dj)*n));
+        if (inside(b) && v.w==1.0) {
+            vec4 back = motion(b,1-side);
+            float z = pixels[at(b,1-side)].w;
+            if (abs(z-v.z)>0.005 || back.w==0.0 || length((v.xy+back.xy)*n)>1.0) continue;
+        }
+        vec4 src = pixels[at(a,side)];
+        float depth = (src.w+v.z)*0.5;
+        if (depth<hit.w-0.005 || (abs(depth-hit.w)<=0.005 && dist<closest)) {
+            hit = vec4(src.rgb,depth);
+            closest = dist;
+        }
+    }
+    return hit;
+}
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (!inside(p)) return;
+    int i = at(p,0), count = size.x*size.y;
+    vec4 a = gatherSide(p,0), b = gatherSide(p,1);
+    vec3 c = a.w<b.w ? a.rgb : b.rgb;
+    if (min(a.w,b.w)>1.0) {
+        atomicAdd(holes,1);
+        vec4 x = pixels[i], y = pixels[count+i];
+        c = x.w>y.w ? x.rgb : y.rgb;
+    } else if (abs(a.w-b.w)<=0.005 && length(a.rgb*gain-b.rgb)<0.12)
+        c = (a.rgb+b.rgb)*0.5;
+    // Lớp phủ mới nhất đã tách, cùng miền màu, nhân sẵn alpha.
+    vec4 hud = unpackUnorm4x8(colors[i]);
+    colors[count+i] = packUnorm4x8(vec4(hud.rgb+c*(1.0-hud.a),1));
+}

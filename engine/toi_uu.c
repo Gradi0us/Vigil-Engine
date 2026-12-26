@@ -1,6 +1,7 @@
 #include "toi_uu.h"
 // Dùng chung danh sách tệp dịch hiện có của engine và Android.
 #include "opt_auto.c"
+#include "canh.c"
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -40,9 +41,49 @@ static struct { const char *name; int limit; _Atomic u8 pinned; } images[] = {
     IMAGE_SETTINGS(X)
 #undef X
 };
+bool scene_enabled(void) {
+    return image_level[IMAGE_TACHCANH] && image_level[IMAGE_OPTICS] >= 2 &&
+           image_level[IMAGE_TILE] < 100;
+}
+
+SceneReport scene_present(SceneHistory *h, SceneImage back, int vw, int vh, const char *api) {
+    int n = h->frame.n;
+    ScenePlan p = scene_select(h,back,vw,vh,image_level[IMAGE_OPTICS],image_level[IMAGE_TILE]);
+    p.reason = h->filtered && h->filtered == back.generation ? "đã phóng trước HUD" :
+               p.reason ? p.reason : h->fallback ? h->fallback : "chưa có bản ghi nhỏ";
+    h->filtered = 0;
+    h->fallback = NULL;
+    SceneSummary *s = &h->summary;
+    scene_size_add(&h->counts,back.w,back.h);
+    scene_tally(s,&h->counts,p.reason);
+    h->counts = (SceneCounts){0};
+    if (s->frames == 300) {
+        SceneCounts *c = &s->total;
+        char sizes[SCENE_SIZES*24+1] = {0};
+        size_t at = 0;
+        for (unsigned i = 0; i < c->sizes; i++)
+            at += snprintf(sizes+at,sizeof sizes-at,"%s%ux%u",i ? "," : "",c->size[i].w,c->size[i].h);
+        fprintf(stderr,"tachcanh %s frames=300 lists=%u draw=%u pass=%u targets=%s%s\n",
+                api,c->lists,c->draws,c->passes,sizes,c->overflow ? ",..." : "");
+        for (unsigned i = 0; i < s->used; i++)
+            fprintf(stderr,"tachcanh %s frames=%u lists=%u draw=%u pass=%u reason=%s\n",
+                    api,s->row[i].frames,s->row[i].lists,s->row[i].draws,s->row[i].passes,s->row[i].reason);
+        *s = (SceneSummary){0};
+    }
+    if (h->samples < 9) h->samples++;
+    else p.reason = NULL;
+    return (SceneReport){p,back.w,back.h,n};
+}
+
+void scene_report(SceneReport r, const char *api) {
+    fprintf(stderr,"tachcanh %s %ux%u draw=%d scene=%d post=%d hud=%d probe=%ux%u reason=%s\n",
+            api,r.w,r.h,r.draws,r.plan.first,r.plan.post,r.plan.hud,r.plan.w,r.plan.h,r.plan.reason);
+}
+
 static bool set_level(const char *name, int level, u8 who) {
     for (int i = 0; i < IMAGE_COUNT; i++) if (!strcasecmp(name, images[i].name)) {
         if (level < 0 || level > images[i].limit || (i == IMAGE_TILE && !optics_ratio(level))) return false;
+        if (i == IMAGE_FLUID && level == 1) return false; // Chưa có tự động.
         if (who >= images[i].pinned) {
             images[i].pinned = who;
             image_level[i] = (u8)level;

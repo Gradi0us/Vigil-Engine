@@ -1,0 +1,83 @@
+#version 450
+layout(local_size_x=8,local_size_y=8) in;
+layout(std430,binding=0) readonly buffer Scene {
+    mat4 reproj[2];
+    vec4 jitter;
+    vec4 pixels[];
+};
+// Nửa đầu chỉ đọc camera. Nửa sau ghi tổng chuyển động.
+layout(std430,binding=1) buffer Motion { vec4 field[]; };
+layout(push_constant) uniform Params { ivec2 size; int radius; float gain; };
+bool inside(ivec2 p) { return all(greaterThanEqual(p,ivec2(0))) && all(lessThan(p,size)); }
+int at(ivec2 p,int side) { return (side*size.y+p.y)*size.x+p.x; }
+float errorAt(ivec2 p,ivec2 q,int side,float scale) {
+    if (!inside(q)) return 100.0;
+    int a = at(p,side);
+    vec4 b = pixels[at(q,1-side)];
+    if (abs(field[a].z-b.w)>0.005) return 100.0;
+    return dot(abs(pixels[a].rgb*scale-b.rgb),vec3(0.25,0.6,0.15));
+}
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (!inside(p)) return;
+    int side = int(gl_GlobalInvocationID.z);
+    int i = at(p,side), outIndex = 2*size.x*size.y+i;
+    vec4 v = field[i];
+    vec2 dj = (side==0 ? jitter.zw-jitter.xy : jitter.xy-jitter.zw);
+    ivec2 base = p+ivec2(round((v.xy+dj)*vec2(size)));
+    float scale = side==0 ? gain : 1.0/gain;
+    if (v.w>0.0 && (!inside(base) || pixels[at(base,1-side)].w<v.z-0.005)) {
+        // Đầu kia ra ngoài ảnh hoặc bị mặt gần che, giữ dự đoán camera.
+        v.w = 0.5;
+        field[outIndex] = v;
+        return;
+    }
+    if (v.w==0.0 || errorAt(p,base,side,scale)<0.025) {
+        field[outIndex] = v;
+        return;
+    }
+    float best = 1e5;
+    ivec2 delta = ivec2(0);
+    int r = clamp(radius,0,16);
+    for (int pass=0;pass<2;pass++) {
+        int stepSize = pass==0 ? 2 : 1;
+        int span = pass==0 ? r : 2;
+        ivec2 center = delta;
+        for (int y=-span;y<=span;y+=stepSize)
+        for (int x=-span;x<=span;x+=stepSize) {
+            ivec2 d = center+ivec2(x,y);
+            if (any(greaterThan(abs(d),ivec2(r)))) continue;
+            ivec2 q = base+d;
+            float cost = errorAt(p,q,side,scale);
+            if (cost>0.2) continue;
+            float sum = 0.0, count = 0.0;
+            for (int k=-1;k<=1;k++) for (int l=-1;l<=1;l++) {
+                ivec2 a = p+ivec2(l,k);
+                if (!inside(a) || abs(pixels[at(a,side)].w-pixels[i].w)>0.005) continue;
+                vec4 cam = field[at(a,side)];
+                ivec2 b = a+ivec2(round((cam.xy+dj)*vec2(size)))+d;
+                sum += min(0.3,errorAt(a,b,side,scale));
+                count++;
+            }
+            cost += sum/max(count,1.0)+0.0005*length(vec2(d));
+            if (cost<best) { best=cost; delta=d; }
+        }
+    }
+    if (best<0.18) v.xy += vec2(delta)/vec2(size);
+    else {
+        // Dưới mép vật che, tìm dịch chuyển từ điểm cùng lớp còn thấy.
+        v.w = 0.0;
+        for (int y=-r;y<=r;y++) for (int x=-r;x<=r;x++) {
+            ivec2 d = ivec2(x,y), q = base+d;
+            if (!inside(q) || pixels[at(q,1-side)].w>=v.z-0.005) continue;
+            for (int k=1;k<=4;k++) for (int axis=0;axis<4;axis++) {
+                ivec2 off = axis<2 ? ivec2(axis==0 ? k : -k,0) : ivec2(0,axis==2 ? k : -k);
+                if (!inside(p+off) || abs(pixels[at(p+off,side)].w-pixels[i].w)>0.005) continue;
+                float cost = errorAt(p+off,q+off,side,scale)+0.002*float(k)+0.0005*length(vec2(d));
+                if (cost<min(best,0.04)) { best=cost; delta=d; v.w=0.5; }
+            }
+        }
+        if (v.w>0.0) v.xy += vec2(delta)/vec2(size);
+    }
+    field[outIndex] = v;
+}

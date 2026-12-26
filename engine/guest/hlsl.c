@@ -14,6 +14,8 @@
 static int good, bad;
 #define CHECK(c, ...) do { if (c) good++; else { bad++; printf("SAI "); printf(__VA_ARGS__); printf("\n"); fflush(stdout); } } while (0)
 static const struct { const char *name, *target, *src; } samples[] = {
+    { "position-z", "ps_5_0", "float4 main(float4 p:SV_Position,noperspective float u:TEXCOORD0):SV_Target{return float4(u,0,0,saturate(p.z*2));}" },
+    { "position-yw", "ps_5_0", "float4 main(float4 p:SV_Position):SV_Target{return p.ywyw;}" },
   { "billboard", "gs_5_0",
     "cbuffer C { float4x4 VP; float3 right; float size; float3 up; }; struct GI { float3 p : POSITION; float4 c : COLOR; }; struct GO { float4 p : SV_Position; float2 uv : TEXCOORD0; float4 c : COLOR; };\n"
     "[maxvertexcount(4)] void main(point GI i[1], inout TriangleStream<GO> s) { static const float2 c[4] = { { -1, -1 }, { -1, 1 }, { 1, -1 }, { 1, 1 } }; GO o; for (int k = 0; k < 4; k++) { float3 p = i[0].p + (right * c[k].x + up * c[k].y) * size; o.p = mul(VP, float4(p, 1)); o.uv = c[k] * 0.5 + 0.5; o.c = i[0].c; s.Append(o); } s.RestartStrip(); }\n" },

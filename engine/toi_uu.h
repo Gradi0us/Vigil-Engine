@@ -6,12 +6,16 @@
 //   Tệp cấu hình (nếu có): $VIGIL_ROOT/ProgramData/Vigil/toi-uu.txt hoặc VIGIL_OPT_FILE, mỗi dòng một công tắc "tên=0" hay "tên=1", # là chú thích. VIGIL_OPT thắng tệp.
 #pragma once
 #include "vg.h"
+#include "canh.h"
 #include <stdio.h>
 
 // X(mã, "tên", mặc định, đổi được giữa lúc chạy, "việc nó làm")
 #define IMAGE_SETTINGS(X) X(NET, "hinh.net", 3) \
     X(OPTICS, "hinh.optics", 5) \
-    X(TILE, "hinh.tile", 100)
+    X(TILE, "hinh.tile", 100) \
+    X(TACHCANH, "hinh.tachcanh", 1) \
+    X(FLUID, "hinh.fluid", 2) \
+    X(FLOW, "hinh.flow", 1)
 enum {
 #define X(id, name, maxval) IMAGE_##id,
     IMAGE_SETTINGS(X)
@@ -20,15 +24,6 @@ enum {
 };
 extern _Atomic u8 image_level[IMAGE_COUNT];
 bool image_set(const char *name, int level);
-
-static inline bool optics_ratio(int p) {
-    return p == 50 || p == 55 || p == 67 || p == 75 || p == 85 || p == 100;
-}
-static inline int optics_size(int n, int mode, int percent) {
-    if (mode < 2 || percent == 100) return n;
-    int pairs = (n * percent + 100) / 200;
-    return pairs ? pairs * 2 : 2;
-}
 
 // Mỗi chuỗi khung giữ một bộ đếm riêng. Chỉ đề nghị cỡ cho lần Reset tới.
 typedef struct {
