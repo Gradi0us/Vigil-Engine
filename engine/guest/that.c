@@ -20,7 +20,30 @@ static void tail(void) { if (extra[0]) printf(" | %s", extra); putchar('\n'); ex
 static void hex(const char *name, const void *p, size_t n) { printf("%s :", name); for (size_t i = 0; i < n; i++) printf(" %02x", ((const unsigned char *)p)[i]); putchar('\n'); }
 static void wide(const char *name, const WCHAR *s, int n) { printf("%s :", name); for (int i = 0; i < n; i++) printf(" %04x", s[i]); putchar('\n'); }
 
+// Mỗi nhãn có cả tham số và thao tác để đối chiếu từng bước độc lập.
+#define FACT(fmt, key, expr) do { char label_[128]; snprintf(label_, sizeof label_, fmt, key); R(label_, expr); } while (0)
+static void event_rights(void) {
+    static const DWORD rights[] = { 0, SYNCHRONIZE, EVENT_MODIFY_STATE, SYNCHRONIZE | EVENT_MODIFY_STATE };
+    HANDLE proc = GetCurrentProcess();
+    for (unsigned i = 0; i < sizeof rights / sizeof *rights; i++) {
+        DWORD mask = rights[i], flags = 0;
+        HANDLE src = CreateEventW(NULL, TRUE, FALSE, NULL), copy = NULL, again = NULL;
+        FACT("handle.duplicate(%lx)", mask, DuplicateHandle(proc, src, proc, &copy, mask, TRUE, 0));
+        FACT("handle.inherit(%lx)", mask, GetHandleInformation(copy, &flags) ? (int)flags : -1);
+        FACT("handle.set(%lx)", mask, SetEvent(copy));
+        FACT("handle.source after set(%lx)", mask, WaitForSingleObject(src, 0));
+        SetEvent(src);
+        FACT("handle.wait(%lx)", mask, (int)WaitForSingleObject(copy, 0));
+        FACT("handle.same access(%lx)", mask, DuplicateHandle(proc, copy, proc, &again, 0, FALSE, DUPLICATE_SAME_ACCESS));
+        FACT("handle.reset copy(%lx)", mask, ResetEvent(again));
+        FACT("handle.source after reset(%lx)", mask, WaitForSingleObject(src, 0));
+        if (again) CloseHandle(again);
+        if (copy) CloseHandle(copy);
+        if (src) CloseHandle(src);
+    }
+}
 static void t_handles(void) {
+    event_rights();
     HANDLE bad = (HANDLE)(INT_PTR)0x7ffc; DWORD n = 0; char b[16];
     R("handle.CloseHandle(NULL)", CloseHandle(NULL)); R("handle.CloseHandle(bad)", CloseHandle(bad));
     R("handle.WaitForSingleObject(bad)", WaitForSingleObject(bad, 0)); R("handle.WaitForSingleObject(NULL)", WaitForSingleObject(NULL, 0));
@@ -38,7 +61,48 @@ static void t_handles(void) {
 }
 static void CALLBACK apc_cb(void *p, DWORD lo, DWORD hi) { (void)lo; (void)hi; ++*(volatile int *)p; }
 static DWORD WINAPI nop(void *p) { return (DWORD)(INT_PTR)p; }
+static void sync_transitions(void) {
+    for (DWORD flags = 0; flags < 4; flags++) {
+        HANDLE e = CreateEventExW(NULL, NULL, flags, EVENT_ALL_ACCESS);
+        FACT("sync.event initial(%lu)", flags, WaitForSingleObjectEx(e, 0, FALSE));
+        FACT("sync.event second(%lu)", flags, WaitForSingleObject(e, 0));
+        FACT("sync.event set(%lu)", flags, SetEvent(e));
+        FACT("sync.event set twice(%lu)", flags, SetEvent(e));
+        FACT("sync.event consume(%lu)", flags, WaitForSingleObject(e, 0));
+        FACT("sync.event after consume(%lu)", flags, WaitForSingleObject(e, 0));
+        FACT("sync.event reset(%lu)", flags, ResetEvent(e));
+        FACT("sync.event after reset(%lu)", flags, WaitForSingleObject(e, 0));
+        if (e) CloseHandle(e);
+    }
+    for (int initial = 0; initial <= 3; initial++) {
+        LONG before = -1;
+        HANDLE sem = CreateSemaphoreW(NULL, initial, 3, NULL);
+        HANDLE event = CreateEventW(NULL, FALSE, FALSE, NULL);
+        HANDLE pair[] = { sem, event };
+        FACT("sync.sem wait all blocked(%d)", initial, WaitForMultipleObjects(2, pair, TRUE, 0));
+        FACT("sync.sem release(%d)", initial, ReleaseSemaphore(sem, 1, &before));
+        printf("sync.sem previous(%d) = %ld\n", initial, before);
+        SetEvent(event);
+        FACT("sync.sem wait all ready(%d)", initial, WaitForMultipleObjects(2, pair, TRUE, 0));
+        FACT("sync.sem wait any(%d)", initial, WaitForMultipleObjects(2, pair, FALSE, 0));
+        FACT("sync.sem remaining(%d)", initial, WaitForSingleObject(sem, 0));
+        if (sem) CloseHandle(sem);
+        if (event) CloseHandle(event);
+    }
+    for (unsigned width = 1; width <= 8; width *= 2) {
+        ULONGLONG value = 1, match = 1, other = 2;
+        FACT("sync.address differs(%u)", width, WaitOnAddress(&value, &other, width, 0));
+        FACT("sync.address equal(%u)", width, WaitOnAddress(&value, &match, width, 0));
+    }
+    HANDLE mutex = CreateMutexW(NULL, TRUE, NULL);
+    R("sync.mutex recurse", WaitForSingleObject(mutex, 0));
+    R("sync.mutex release nested", ReleaseMutex(mutex));
+    R("sync.mutex release owner", ReleaseMutex(mutex));
+    R("sync.mutex release extra", ReleaseMutex(mutex));
+    if (mutex) CloseHandle(mutex);
+}
 static void t_sync(void) {
+    sync_transitions();
     HANDLE h, g; LONG prev = 77; LARGE_INTEGER due; volatile int fired = 0; HANDLE many[65];
     R("sync.CreateSemaphore(5,3)", CreateSemaphoreA(NULL, 5, 3, NULL)); R("sync.CreateSemaphore(0,0)", CreateSemaphoreA(NULL, 0, 0, NULL)); R("sync.CreateSemaphore(-1,3)", CreateSemaphoreA(NULL, -1, 3, NULL));
     h = CreateSemaphoreA(NULL, 1, 2, NULL); R("sync.ReleaseSemaphore(over)", ReleaseSemaphore(h, 2, &prev)); printf("sync.prev = %ld\n", prev); R("sync.ReleaseSemaphore(0)", ReleaseSemaphore(h, 0, &prev)); R("sync.ReleaseSemaphore(-1)", ReleaseSemaphore(h, -1, &prev)); R("sync.ReleaseSemaphore(1)", ReleaseSemaphore(h, 1, &prev)); printf("sync.prev = %ld\n", prev); CloseHandle(h);
@@ -48,8 +112,9 @@ static void t_sync(void) {
     B("sync.CreateEvent(bad name)", CreateEventA(NULL, FALSE, FALSE, "Vigil\\khong\\co")); B("sync.CreateEvent(case)", g = CreateEventA(NULL, FALSE, FALSE, "Local\\VIGILTHAT")); CloseHandle(g); CloseHandle(h);
     for (int i = 0; i < 65; i++) many[i] = CreateEventA(NULL, TRUE, i == 3 || i == 5, NULL);
     R("sync.WaitMultiple(0)", (int)WaitForMultipleObjects(0, many, FALSE, 0)); R("sync.WaitMultiple(65)", (int)WaitForMultipleObjects(65, many, FALSE, 0)); R("sync.WaitMultiple(any)", (int)WaitForMultipleObjects(64, many, FALSE, 0)); R("sync.WaitMultiple(all)", (int)WaitForMultipleObjects(64, many, TRUE, 0));
-    many[1] = many[0]; R("sync.WaitMultiple(all, twice the same)", (int)WaitForMultipleObjects(2, many, TRUE, 0)); R("sync.WaitMultiple(any, twice the same)", (int)WaitForMultipleObjects(2, many, FALSE, 0));
+    CloseHandle(many[1]); many[1] = many[0]; R("sync.WaitMultiple(all, twice the same)", (int)WaitForMultipleObjects(2, many, TRUE, 0)); R("sync.WaitMultiple(any, twice the same)", (int)WaitForMultipleObjects(2, many, FALSE, 0));
     R("sync.SignalObjectAndWait(event)", (int)SignalObjectAndWait(many[0], many[0], 0, FALSE)); R("sync.PulseEvent", PulseEvent(many[0])); R("sync.Wait(after pulse)", (int)WaitForSingleObject(many[0], 0));
+    CloseHandle(many[0]);
     for (int i = 2; i < 65; i++) CloseHandle(many[i]);
     due.QuadPart = -10000;
     h = CreateWaitableTimerExW(NULL, NULL, 0, TIMER_ALL_ACCESS); R("sync.SetWaitableTimer(apc)", SetWaitableTimer(h, &due, 0, apc_cb, (void *)&fired, FALSE)); R("sync.SleepEx(timer apc)", SleepEx(500, TRUE)); printf("sync.fired = %d\n", fired); R("sync.SetWaitableTimer(period -1)", SetWaitableTimer(h, &due, -1, NULL, NULL, FALSE)); R("sync.CancelWaitableTimer(idle)", CancelWaitableTimer(h)); CloseHandle(h);
@@ -59,7 +124,30 @@ static void t_sync(void) {
     SRWLOCK s = SRWLOCK_INIT; CONDITION_VARIABLE cv = CONDITION_VARIABLE_INIT; R("sync.TryAcquireSRW", TryAcquireSRWLockExclusive(&s)); R("sync.TryAcquireSRW(again)", TryAcquireSRWLockExclusive(&s)); R("sync.TryAcquireSRWShared(owned)", TryAcquireSRWLockShared(&s)); R("sync.SleepConditionVariableSRW", SleepConditionVariableSRW(&cv, &s, 1, 0)); hex("sync.SRW owned", &s, 8); ReleaseSRWLockExclusive(&s); AcquireSRWLockShared(&s); AcquireSRWLockShared(&s); hex("sync.SRW two shared", &s, 8); ReleaseSRWLockShared(&s); ReleaseSRWLockShared(&s);
     INIT_ONCE o = INIT_ONCE_STATIC_INIT; BOOL pend = 9; void *ctx = (void *)1; R("sync.InitOnceBeginInitialize", InitOnceBeginInitialize(&o, 0, &pend, &ctx)); printf("sync.pending = %d\n", pend); R("sync.InitOnceComplete", InitOnceComplete(&o, 0, (void *)16)); R("sync.InitOnceBegin(again)", InitOnceBeginInitialize(&o, 0, &pend, &ctx)); printf("sync.pending = %d, ctx = %d\n", pend, (int)(INT_PTR)ctx); R("sync.InitOnceComplete(again)", InitOnceComplete(&o, 0, NULL)); R("sync.InitOnceBegin(check only)", InitOnceBeginInitialize(&(INIT_ONCE)INIT_ONCE_STATIC_INIT, INIT_ONCE_CHECK_ONLY, &pend, NULL));
 }
+static void thread_storage(void) {
+    DWORD tls = TlsAlloc(), fls = FlsAlloc(NULL);
+    int token = 0;
+    R("thread.TlsGetValue(fresh)", TlsGetValue(tls) == NULL);
+    R("thread.TlsSetValue(token)", TlsSetValue(tls, &token));
+    R("thread.TlsGetValue(token)", TlsGetValue(tls) == &token);
+    R("thread.FlsGetValue(fresh)", FlsGetValue(fls) == NULL);
+    R("thread.FlsSetValue(token)", FlsSetValue(fls, &token));
+    R("thread.FlsGetValue(token)", FlsGetValue(fls) == &token);
+    R("thread.TlsSetValue(clear)", TlsSetValue(tls, NULL));
+    R("thread.TlsGetValue(clear)", TlsGetValue(tls) == NULL);
+    R("thread.FlsGetValue(after TLS clear)", FlsGetValue(fls) == &token);
+    R("thread.FlsSetValue(clear)", FlsSetValue(fls, NULL));
+    R("thread.FlsGetValue(clear)", FlsGetValue(fls) == NULL);
+    R("thread.TlsFree(valid)", TlsFree(tls));
+    R("thread.FlsFree(valid)", FlsFree(fls));
+    HANDLE me = GetCurrentThread();
+    R("thread.GetThreadId(self)", GetThreadId(me) == GetCurrentThreadId());
+    R("thread.GetProcessIdOfThread(self)", GetProcessIdOfThread(me) == GetCurrentProcessId());
+    R("thread.wait self", WaitForSingleObject(me, 0));
+    R("thread.wait process", WaitForSingleObject(GetCurrentProcess(), 0));
+}
 static void t_threads(void) {
+    thread_storage();
     DWORD id = 0, c = 0; HANDLE h = CreateThread(NULL, 0, nop, (void *)7, CREATE_SUSPENDED, &id);
     R("thread.GetExitCodeThread(alive)", GetExitCodeThread(h, &c) ? (int)c : -1); R("thread.SuspendThread", (int)SuspendThread(h)); R("thread.ResumeThread", (int)ResumeThread(h)); R("thread.ResumeThread", (int)ResumeThread(h)); WaitForSingleObject(h, 5000); R("thread.ResumeThread(ended)", (int)ResumeThread(h)); R("thread.GetExitCodeThread(ended)", GetExitCodeThread(h, &c) ? (int)c : -1); R("thread.SuspendThread(ended)", (int)SuspendThread(h)); R("thread.TerminateThread(ended)", TerminateThread(h, 3)); R("thread.QueueUserAPC(ended)", QueueUserAPC((PAPCFUNC)(void *)nop, h, 0)); R("thread.GetThreadPriority(ended)", GetThreadPriority(h));
     CloseHandle(h); h = GetCurrentThread();
@@ -69,7 +157,49 @@ static void t_threads(void) {
     B("thread.OpenThread(0)", OpenThread(THREAD_ALL_ACCESS, FALSE, 0)); B("thread.OpenProcess(0)", OpenProcess(PROCESS_ALL_ACCESS, FALSE, 0)); B("thread.OpenProcess(3)", OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, 0x7ffffff0));
     R("thread.GetPriorityClass", GetPriorityClass(GetCurrentProcess())); R("thread.SleepEx(0)", SleepEx(0, FALSE)); R("thread.GetProcessVersion", GetProcessVersion(0) != 0);
 }
+static void page_transitions(void) {
+    static const DWORD protections[] = { PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_READWRITE | PAGE_GUARD };
+    for (unsigned i = 0; i < sizeof protections / sizeof *protections; i++) {
+        DWORD prot = protections[i], old = 0;
+        MEMORY_BASIC_INFORMATION info = { 0 };
+        char *base = VirtualAlloc(NULL, 3 * 4096, MEM_RESERVE, PAGE_READWRITE);
+        if (!base) continue;
+        char *middle = base + 4096;
+        FACT("mem.commit page(%lx)", prot, VirtualAlloc(middle, 1, MEM_COMMIT, prot) == middle);
+        FACT("mem.query page(%lx)", prot, VirtualQuery(middle + 3, &info, sizeof info));
+        printf("mem.protection(%lx) = %lx\n", prot, info.Protect);
+        printf("mem.page state(%lx) = %lx\n", prot, info.State);
+        printf("mem.page size(%lx) = %llu\n", prot, (unsigned long long)info.RegionSize);
+        FACT("mem.reprotect page(%lx)", prot, VirtualProtect(middle, 1, PAGE_READWRITE, &old));
+        printf("mem.previous protection(%lx) = %lx\n", prot, old);
+        FACT("mem.decommit page(%lx)", prot, VirtualFree(middle, 1, MEM_DECOMMIT));
+        FACT("mem.query released page(%lx)", prot, VirtualQuery(middle, &info, sizeof info) && info.State == MEM_RESERVE);
+        FACT("mem.release pages(%lx)", prot, VirtualFree(base, 0, MEM_RELEASE));
+    }
+}
+static void heap_blocks(void) {
+    static const unsigned sizes[] = { 1, 15, 16, 17, 255, 4096, 65537 };
+    HANDLE heap = GetProcessHeap();
+    for (unsigned i = 0; i < sizeof sizes / sizeof *sizes; i++) {
+        unsigned size = sizes[i];
+        unsigned char *block = HeapAlloc(heap, HEAP_ZERO_MEMORY, size);
+        if (!block) continue;
+        FACT("heap.request size(%u)", size, HeapSize(heap, 0, block));
+        printf("heap.zero ends(%u) = %d\n", size, !block[0] && !block[size - 1]);
+        block[0] = 42;
+        unsigned char *grown = HeapReAlloc(heap, HEAP_ZERO_MEMORY, block, size + 31);
+        if (grown) {
+            block = grown;
+            FACT("heap.grown size(%u)", size, HeapSize(heap, 0, block));
+            printf("heap.kept data(%u) = %d\n", size, block[0] == 42);
+            printf("heap.zero tail(%u) = %d\n", size, !block[size] && !block[size + 30]);
+        }
+        FACT("heap.free block(%u)", size, HeapFree(heap, 0, block));
+    }
+}
 static void t_memory(void) {
+    page_transitions();
+    heap_blocks();
     MEMORY_BASIC_INFORMATION m; DWORD old = 0; SYSTEM_INFO si; GetSystemInfo(&si);
     printf("mem.page %lu, granularity %lu, min %llx, max %llx, arch %u\n", si.dwPageSize, si.dwAllocationGranularity, (unsigned long long)(ULONG_PTR)si.lpMinimumApplicationAddress, (unsigned long long)(ULONG_PTR)si.lpMaximumApplicationAddress, si.wProcessorArchitecture);
     char *p = VirtualAlloc(NULL, 0x30000, MEM_RESERVE, PAGE_READWRITE); B("mem.reserve", p); printf("mem.aligned = %d\n", ((ULONG_PTR)p & 0xffff) == 0);
@@ -106,7 +236,30 @@ static void t_files(void) {
     B("pipe.CreateFile(missing pipe)", CreateFileA("\\\\.\\pipe\\vigilkhongco", GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL) != INVALID_HANDLE_VALUE); R("pipe.WaitNamedPipe(missing)", WaitNamedPipeA("\\\\.\\pipe\\vigilkhongco", 1));
     R("env.GetEnvironmentVariable(missing)", GetEnvironmentVariableA("VIGILKHONG", b, 9)); R("env.SetEnvironmentVariable(a=b)", SetEnvironmentVariableA("a=b", "x")); R("env.SetEnvironmentVariable(empty)", SetEnvironmentVariableA("", "x")); R("env.SetEnvironmentVariable(remove missing)", SetEnvironmentVariableA("VIGILKHONG", NULL)); SetEnvironmentVariableA("VIGILTRONG", ""); R("env.GetEnvironmentVariable(empty value)", GetEnvironmentVariableA("VIGILTRONG", b, 9)); SetEnvironmentVariableA("VT", "12345"); R("env.Expand", ExpandEnvironmentStringsA("[%VT%%khongco%]", b, 300)); printf("env.expanded [%s]\n", b); R("env.Expand(short)", ExpandEnvironmentStringsA("%VT%", b, 3)); R("env.ExpandW(short)", ExpandEnvironmentStringsW(L"%VT%", w, 3));
 }
+static void module_exports(void) {
+    static const struct { const char *dll, *symbol; } exports[] = {
+        { "kernel32", "GetSystemTimePreciseAsFileTime" }, { "kernel32", "GetTickCount64" },
+        { "kernel32", "GetSystemCpuSetInformation" }, { "kernel32", "GetLogicalProcessorInformationEx" },
+        { "kernel32", "SetThreadDescription" }, { "kernel32", "GetThreadInformation" },
+        { "kernel32", "CreateWaitableTimerExW" }, { "kernel32", "SetWaitableTimerEx" },
+        { "kernel32", "InitializeCriticalSectionEx" }, { "kernel32", "GetQueuedCompletionStatusEx" },
+        { "kernel32", "GetCurrentProcessorNumberEx" }, { "kernel32", "SetThreadGroupAffinity" },
+        { "kernel32", "GetProcessMitigationPolicy" }, { "kernel32", "HeapSetInformation" },
+        { "kernelbase", "WaitOnAddress" }, { "kernelbase", "WakeByAddressSingle" },
+        { "kernelbase", "WakeByAddressAll" }, { "kernelbase", "VirtualAlloc2" },
+        { "ntdll", "NtQueryTimerResolution" }, { "ntdll", "NtSetTimerResolution" },
+        { "ntdll", "RtlGetVersion" }, { "ntdll", "RtlCaptureStackBackTrace" },
+        { "ntdll", "RtlAddFunctionTable" }, { "ntdll", "RtlLookupFunctionEntry" }
+    };
+    for (unsigned i = 0; i < sizeof exports / sizeof *exports; i++) {
+        HMODULE m = GetModuleHandleA(exports[i].dll);
+        char label[128];
+        snprintf(label, sizeof label, "mod.export(%s,%s)", exports[i].dll, exports[i].symbol);
+        B(label, m && GetProcAddress(m, exports[i].symbol));
+    }
+}
 static void t_modules(void) {
+    module_exports();
     char b[300]; HMODULE k = GetModuleHandleA("kernel32"); B("mod.GetModuleHandle(kernel32)", k); B("mod.GetModuleHandle(KERNEL32.DLL)", GetModuleHandleA("KERNEL32.DLL")); B("mod.GetModuleHandle(missing)", GetModuleHandleA("khongco.dll")); B("mod.GetModuleHandle(kernel32.)", GetModuleHandleA("kernel32."));
     B("mod.LoadLibrary(missing)", LoadLibraryA("khongco.dll")); B("mod.LoadLibrary(empty)", LoadLibraryA("")); B("mod.LoadLibrary(NULL)", LoadLibraryA(NULL)); B("mod.LoadLibrary(not a dll)", LoadLibraryA("C:\\Windows\\win.ini")); B("mod.LoadLibraryEx(bad flags)", LoadLibraryExA("version.dll", NULL, 0x80000000)); B("mod.LoadLibraryEx(relative search)", LoadLibraryExA("khong\\version.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32));
     B("mod.GetProcAddress(missing)", (INT_PTR)GetProcAddress(k, "KhongCo")); B("mod.GetProcAddress(ordinal 60000)", (INT_PTR)GetProcAddress(k, (char *)60000)); B("mod.GetProcAddress(case)", (INT_PTR)GetProcAddress(k, "getlasterror")); R("mod.FreeLibrary(NULL)", FreeLibrary(NULL)); R("mod.GetModuleFileName(short)", GetModuleFileNameA(k, b, 5)); printf("mod.name [%.4s] %d\n", b, b[4]); B("mod.FindResource(missing)", FindResourceA(NULL, "KHONGCO", (char *)RT_RCDATA)); B("mod.FindResource(type missing)", FindResourceA(k, "KHONGCO", "LOAIKHONG"));
@@ -158,11 +311,58 @@ static void t_net(void) {
     WSADATA d; R("net.socket(before startup)", (int)socket(AF_INET, SOCK_STREAM, 0)); R("net.WSAStartup(9.9)", WSAStartup(0x0909, &d)); printf("net.version %x high %x\n", d.wVersion, d.wHighVersion); R("net.closesocket(bad)", closesocket((SOCKET)0x7ffc)); R("net.socket(bad family)", (int)socket(99, SOCK_STREAM, 0)); R("net.socket(bad type)", (int)socket(AF_INET, 77, 0)); SOCKET s = socket(AF_INET, SOCK_STREAM, 0); char b[8]; int n = 4; R("net.recv(not connected)", recv(s, b, 8, 0)); R("net.send(not connected)", send(s, b, 8, 0)); struct sockaddr_in a = { 0 }; int al = sizeof a; R("net.getsockname(unbound)", getsockname(s, (void *)&a, &al)); R("net.getpeername", getpeername(s, (void *)&a, &al)); R("net.listen(unbound)", listen(s, 1)); R("net.accept(not listening)", (int)accept(s, NULL, NULL)); R("net.getsockopt(SO_TYPE)", getsockopt(s, SOL_SOCKET, SO_TYPE, b, &n)); printf("net.type %d len %d\n", *(int *)b, n); n = 1; R("net.getsockopt(short)", getsockopt(s, SOL_SOCKET, SO_RCVTIMEO, b, &n)); R("net.setsockopt(bad)", setsockopt(s, SOL_SOCKET, 0x7777, b, 4)); R("net.ioctlsocket(bad)", ioctlsocket(s, 0x1234, (u_long *)b)); fd_set f; FD_ZERO(&f); struct timeval tv = { 0, 1000 }; R("net.select(empty)", select(0, &f, NULL, NULL, &tv)); closesocket(s); R("net.recv(closed)", recv(s, b, 8, 0));
     R("net.inet_addr(1.2)", inet_addr("1.2")); R("net.inet_addr(bad)", inet_addr("1.2.3.256")); R("net.inet_pton(1.2)", inet_pton(AF_INET, "1.2", b)); struct addrinfo *ai = NULL, hi = { 0 }; hi.ai_flags = AI_NUMERICHOST; R("net.getaddrinfo(numeric only)", getaddrinfo("khong.invalid", NULL, &hi, &ai)); R("net.WSACleanup", WSACleanup()); R("net.WSACleanup(again)", WSACleanup());
 }
-typedef LONG (NTAPI *Fn)(); typedef struct { USHORT len, max; WCHAR *buf; } Ustr;
+typedef LONG (NTAPI *QueryProcess)(HANDLE, ULONG, void *, ULONG, ULONG *);
+typedef LONG (NTAPI *QuerySystem)(ULONG, void *, ULONG, ULONG *);
+typedef LONG (NTAPI *CloseNative)(HANDLE);
+typedef LONG (NTAPI *DelayNative)(BOOLEAN, LARGE_INTEGER *);
+typedef struct { USHORT len, max; WCHAR *buf; } Ustr;
+static void native_lengths(HMODULE ntdll) {
+    QueryProcess query = (QueryProcess)(void *)GetProcAddress(ntdll, "NtQueryInformationProcess");
+    static const ULONG classes[] = { 0, 7, 12, 20, 24, 26, 27, 29, 30, 31, 36 };
+    static const ULONG sizes[] = { 0, 4, 16, 48 };
+    ULONGLONG data[6];
+    if (!query) return;
+    for (unsigned i = 0; i < sizeof classes / sizeof *classes; i++) {
+        for (unsigned j = 0; j < sizeof sizes / sizeof *sizes; j++) {
+            ULONG used = 0;
+            LONG status = query(GetCurrentProcess(), classes[i], data, sizes[j], &used);
+            // Chỉ in trạng thái vì bộ đệm có thể chứa địa chỉ hoặc đường dẫn.
+            printf("nt.process length(%lu,%lu) = %08lx\n", classes[i], sizes[j], (ULONG)status);
+        }
+    }
+}
+static void system_facts(void) {
+    SYSTEM_INFO info;
+    GetNativeSystemInfo(&info);
+    R("sys.page power of two", info.dwPageSize && !(info.dwPageSize & (info.dwPageSize - 1)));
+    R("sys.granularity multiple", info.dwPageSize && !(info.dwAllocationGranularity % info.dwPageSize));
+    R("sys.processor count positive", info.dwNumberOfProcessors > 0);
+    R("sys.active mask nonzero", info.dwActiveProcessorMask != 0);
+    R("sys.active groups", GetActiveProcessorGroupCount() > 0);
+    R("sys.active processors", GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) > 0);
+    R("sys.active processors(bad group)", GetActiveProcessorCount(0xfffe));
+    R("sys.maximum processors(bad group)", GetMaximumProcessorCount(0xfffe));
+    MEMORYSTATUSEX mem = { .dwLength = sizeof mem };
+    R("sys.memory status", GlobalMemoryStatusEx(&mem));
+    printf("sys.memory load valid = %d\n", mem.dwMemoryLoad <= 100);
+    printf("sys.available physical valid = %d\n", mem.ullAvailPhys <= mem.ullTotalPhys);
+    printf("sys.available virtual valid = %d\n", mem.ullAvailVirtual <= mem.ullTotalVirtual);
+    LARGE_INTEGER a = { 0 }, b = { 0 };
+    R("sys.counter first", QueryPerformanceCounter(&a));
+    R("sys.counter second", QueryPerformanceCounter(&b));
+    printf("sys.counter monotonic = %d\n", b.QuadPart >= a.QuadPart);
+}
 static void t_native(void) {
+    native_lengths(GetModuleHandleW(L"ntdll.dll"));
+    system_facts();
     HMODULE n = GetModuleHandleA("ntdll"); ULONG (NTAPI *map)(LONG) = (void *)GetProcAddress(n, "RtlNtStatusToDosError"); static const DWORD st[] = { 0, 0x103, 0x102, 0x80000005, 0xC0000001, 0xC0000005, 0xC0000008, 0xC000000D, 0xC0000017, 0xC0000022, 0xC0000023, 0xC0000034, 0xC0000035, 0xC000003A, 0xC0000043, 0xC00000BA, 0xC00000BB, 0xC0000103, 0xC0000120, 0xC0000135, 0xC0000139, 0xC0000225, 0xC0000409, 0xC0000719, 0xDEADBEEF };
     for (unsigned i = 0; map && i < sizeof st / sizeof *st; i++) printf("nt.status %08lx = %lu\n", st[i], map((LONG)st[i]));
-    Fn q = (Fn)(void *)GetProcAddress(n, "NtQuerySystemInformation"), qp = (Fn)(void *)GetProcAddress(n, "NtQueryInformationProcess"), cl = (Fn)(void *)GetProcAddress(n, "NtClose"), qo = (Fn)(void *)GetProcAddress(n, "NtQueryObject"), dl = (Fn)(void *)GetProcAddress(n, "NtDelayExecution"); unsigned char b[512]; ULONG len = 0;
+    QuerySystem q = (QuerySystem)(void *)GetProcAddress(n, "NtQuerySystemInformation");
+    QueryProcess qp = (QueryProcess)(void *)GetProcAddress(n, "NtQueryInformationProcess");
+    QueryProcess qo = (QueryProcess)(void *)GetProcAddress(n, "NtQueryObject");
+    CloseNative cl = (CloseNative)(void *)GetProcAddress(n, "NtClose");
+    DelayNative dl = (DelayNative)(void *)GetProcAddress(n, "NtDelayExecution");
+    unsigned char b[512]; ULONG len = 0;
     if (q) { static const int cls[] = { 0, 1, 3, 5, 8, 11, 16, 35, 103, 9999 }; for (unsigned i = 0; i < 10; i++) { len = 0; LONG r = q(cls[i], b, 4, &len); printf("nt.QuerySystemInformation(%d, 4) = %08lx%s\n", cls[i], r, len > 4 ? ", asks more" : ""); } }
     if (qp) { static const int cls[] = { 0, 7, 12, 20, 24, 26, 27, 29, 30, 31, 36, 9999 }; for (unsigned i = 0; i < 12; i++) { len = 0; LONG r = qp(GetCurrentProcess(), cls[i], b, 3, &len); printf("nt.QueryInformationProcess(%d, 3) = %08lx\n", cls[i], r); r = qp(GetCurrentProcess(), cls[i], b, 8, &len); printf("nt.QueryInformationProcess(%d, 8) = %08lx\n", cls[i], r); } }
     if (cl) printf("nt.NtClose(bad) = %08lx, NtClose(NULL) = %08lx\n", cl((HANDLE)(INT_PTR)0x7ffc), cl(NULL)); if (qo) { HANDLE e = CreateEventA(NULL, 0, 0, NULL); memset(b, 0, sizeof b); LONG r = qo(e, 2, b, 512, &len); Ustr *u = (Ustr *)b; printf("nt.NtQueryObject(type) = %08lx [%.*ls]\n", r, r ? 0 : u->len / 2, r ? L"" : u->buf); CloseHandle(e); } if (dl) { LARGE_INTEGER z; z.QuadPart = 0; printf("nt.NtDelayExecution(0) %s\n", (ULONG)dl(0, &z) & 0x80000000 ? "error" : "ok"); }

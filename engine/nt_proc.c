@@ -320,11 +320,16 @@ static bool sync_hold(Sync *s, u32 pid, int d) { // đang giữ khóa bảng
     return true;
 }
 static void shared_destroy(Obj *o) { Shared *x = (Shared *)o; table_lock(); sync_hold(x->s, (u32)getpid(), -1); table_unlock(); free(x); }
-static u64 shared_handle(Cpu *c, Sync *s) { // đã giữ một lượt trong ô
+extern Obj *sync_handle(Cpu *, u64, int, u32);
+extern u64 handle_new_access(Obj *, u32);
+void sync_duplicate(Obj *o, u64 h) {
+    if (o->type == OBJ_SHARED) atomic_fetch_or(&shared_bits[(h >> 8) & 63], 1ull << (h >> 2 & 63));
+}
+static u64 shared_handle(Cpu *c, Sync *s, u32 access) { // đã giữ một lượt trong ô
     Shared *x = calloc(1, sizeof(*x));
     if (!x) die("hết bộ nhớ");
     obj_init(&x->o, OBJ_SHARED, shared_destroy); x->s = s;
-    u64 h = handle_new(&x->o);
+    u64 h = handle_new_access(&x->o, access);
     if (!h) { obj_put(&x->o); return fail(c, E_MEMORY); }
     atomic_fetch_add(&shared_open, 1);
     atomic_fetch_or(&shared_bits[(h >> 8) & 63], 1ull << (h >> 2 & 63));
@@ -337,8 +342,9 @@ static Shared *shared_get(u64 h) { // NULL nếu không phải; không đụng L
 }
 static const char *bare(const char *n) { return !strncmp(n, "Local\\", 6) ? n + 6 : !strncmp(n, "Global\\", 7) ? n + 7 : !strncmp(n, "Session\\", 8) && strchr(n + 8, '\\') ? strchr(n + 8, '\\') + 1 : n; }
 // name NULL: đối tượng không tên nhưng được thừa kế. create = false: chỉ mở cái đang có
-static u64 sync_open(Cpu *c, const char *name, u32 type, u32 param, u32 state, bool own, bool create) {
+static u64 sync_open(Cpu *c, const char *name, u32 type, u32 param, u32 state, bool own, bool create, u32 access) {
     Sync *hit = NULL, *room = NULL; bool old = false; u32 err = 0;
+    if (name && strchr(bare(name), '\\')) return fail(c, E_NOPATH);
     if (name && strlen(bare(name)) >= sizeof(hit->name)) return fail(c, 206);
     table_lock();
     u32 *top = (u32 *)sync_mem; // ô 0 ghi số ô đã từng dùng
@@ -362,7 +368,7 @@ static u64 sync_open(Cpu *c, const char *name, u32 type, u32 param, u32 state, b
     if (!err && !sync_hold(hit, (u32)getpid(), 1)) err = E_MEMORY;
     table_unlock();
     if (err) return fail(c, err);
-    u64 h = shared_handle(c, hit);
+    u64 h = shared_handle(c, hit, access);
     if (h) set_err(c, old && create ? E_EXISTS : 0);
     return h;
 }
@@ -412,8 +418,13 @@ void signal_handle(u64 h) { // bật event đứng sau handle, từ luồng nào
 static u32 mixed_wait(Cpu *c, u32 n, const u64 *h, bool all, i64 deadline, bool alertable) {
     Obj *o[64], *local[64]; int at[64], ln = 0; u32 got = 0, r = ~0u;
     if (!n || n > 64) { set_err(c, E_PARAM); return ~0u; }
-    while (got < n && (o[got] = handle_get(h[got], OBJ_ANY))) got++;
+    while (got < n && (o[got] = sync_handle(c, h[got], OBJ_ANY, 0x100000))) got++;
     if (got < n) goto out;
+    if (all) for (u32 i = 1; i < n; i++) for (u32 j = 0; j < i; j++)
+        if (o[i] == o[j] || (o[i]->type == OBJ_SHARED && o[j]->type == OBJ_SHARED && ((Shared *)o[i])->s == ((Shared *)o[j])->s)) {
+            set_err(c, E_PARAM);
+            goto out;
+        }
     for (u32 i = 0; i < n; i++) if (o[i]->type != OBJ_SHARED) { at[ln] = (int)i; local[ln++] = o[i]; }
     for (;;) {
         if (!all) {
@@ -435,15 +446,24 @@ out:
     return r;
 }
 static bool any_shared(u32 n, const u64 *h) { if (atomic_load_explicit(&shared_open, memory_order_relaxed)) for (u32 i = 0; i < n && i < 64; i++) { Shared *x = shared_get(h[i]); if (x) { obj_put(&x->o); return true; } } return false; }
-static u32 one_wait(Shared *x, u32 ms, bool alertable) { u32 r = sync_wait(x->s, ms == ~0u ? -1 : ms ? now_ns() + ms * 1000000ll : 0, alertable); obj_put(&x->o); return r; }
-F(WaitForSingleObject) { Shared *x = shared_get(arg(c, 0)); return x ? one_wait(x, U32(1), false) : NEXT(WaitForSingleObject); }
-F(WaitForSingleObjectEx) { Shared *x = shared_get(arg(c, 0)); return x ? one_wait(x, U32(1), U32(2)) : NEXT(WaitForSingleObjectEx); }
+static bool shared_allowed(Cpu *c, Shared *x, u64 h, u32 need) {
+    Obj *o = sync_handle(c, h, OBJ_SHARED, need);
+    bool ok = o == &x->o;
+    obj_put(o);
+    return ok;
+}
+static u32 one_wait(Cpu *c, Shared *x, u32 ms, bool alertable) {
+    if (!shared_allowed(c, x, arg(c, 0), 0x100000)) { obj_put(&x->o); return ~0u; }
+    u32 r = sync_wait(x->s, ms == ~0u ? -1 : ms ? now_ns() + ms * 1000000ll : 0, alertable); obj_put(&x->o); return r; }
+F(WaitForSingleObject) { Shared *x = shared_get(arg(c, 0)); return x ? one_wait(c, x, U32(1), false) : NEXT(WaitForSingleObject); }
+F(WaitForSingleObjectEx) { Shared *x = shared_get(arg(c, 0)); return x ? one_wait(c, x, U32(1), U32(2)) : NEXT(WaitForSingleObjectEx); }
 F(WaitForMultipleObjects) { return any_shared(U32(0), P(u64, 1)) ? mixed_wait(c, U32(0), P(u64, 1), U32(2) && U32(0) > 1, deadline_ms(U32(3)), false) : NEXT(WaitForMultipleObjects); }
 F(WaitForMultipleObjectsEx) { return any_shared(U32(0), P(u64, 1)) ? mixed_wait(c, U32(0), P(u64, 1), U32(2) && U32(0) > 1, deadline_ms(U32(3)), U32(4)) : NEXT(WaitForMultipleObjectsEx); }
 
 static u64 shared_op(Cpu *c, Shared *x, u32 type, int op) {
     Sync *s = x->s; u64 r = 1;
     if (s->type != type) r = fail(c, E_HANDLE);
+    else if (type != S_MUTEX && !shared_allowed(c, x, arg(c, 0), 2)) r = 0;
     else if (type == S_EVENT) { if (op == 1) atomic_store(&s->state, 0); else { sync_set(s); if (op == 2) { sched_yield(); atomic_store(&s->state, 0); } } }
     else if (type == S_MUTEX) { if (atomic_load(&s->owner_pid) != (u32)getpid() || atomic_load(&s->owner_tid) != tid() || !atomic_load(&s->state)) r = fail(c, E_NOTOWNER); else sync_undo(s); }
     else {
@@ -466,14 +486,18 @@ static i64 nt_deadline(const i64 *t) { // đơn vị 100 ns; âm là tương đ�
     struct timespec r; clock_gettime(CLOCK_REALTIME, &r); i64 left = *t - 116444736000000000ll - ((i64)r.tv_sec * 10000000 + r.tv_nsec / 100);
     return now_ns() + (left > 0 ? left * 100 : 0);
 }
-static u64 nt_result(Cpu *c, u64 ok) { return ok ? 0 : *(u32 *)(c->gs + TEB_ERR) == E_NOTOWNER ? 0xC0000046u : *(u32 *)(c->gs + TEB_ERR) == E_POSTS ? 0xC0000047u : 0xC0000008u; }
+static u64 nt_result(Cpu *c, u64 ok) { return ok ? 0 : get_err(c) == E_ACCESS ? 0xC0000022u : *(u32 *)(c->gs + TEB_ERR) == E_NOTOWNER ? 0xC0000046u : *(u32 *)(c->gs + TEB_ERR) == E_POSTS ? 0xC0000047u : 0xC0000008u; }
 #define NT_OP(n, type, op) F(n) { Shared *x = shared_get(arg(c, 0)); if (!x) return NEXT(n); if (type != S_SEMAPHORE && arg(c, 1)) *P(u32, 1) = 0; return nt_result(c, shared_op(c, x, type, op)); }
 NT_OP(NtSetEvent, S_EVENT, 0) NT_OP(NtPulseEvent, S_EVENT, 2) NT_OP(NtReleaseMutant, S_MUTEX, 0) NT_OP(NtReleaseSemaphore, S_SEMAPHORE, 0)
 F(NtResetEvent) { Shared *x = shared_get(arg(c, 0)); if (!x) return NEXT(NtResetEvent); if (arg(c, 1)) *P(u32, 1) = 0; return nt_result(c, shared_op(c, x, S_EVENT, 1)); }
 F(NtClearEvent) { Shared *x = shared_get(arg(c, 0)); return x ? nt_result(c, shared_op(c, x, S_EVENT, 1)) : NEXT(NtClearEvent); }
-static u64 nt_wait_code(u32 r) { return r == WAIT_TIMEOUT ? 0x102 : r == ~0u ? 0xC0000008u : r; }
-F(NtWaitForSingleObject) { Shared *x = shared_get(arg(c, 0)); if (!x) return NEXT(NtWaitForSingleObject); u32 r = sync_wait(x->s, nt_deadline(P(i64, 2)), U32(1) & 0xff); obj_put(&x->o); return nt_wait_code(r); }
-F(NtWaitForMultipleObjects) { u32 n = U32(0); return any_shared(n, P(u64, 1)) ? nt_wait_code((u32)mixed_wait(c, n, P(u64, 1), !(U32(2) & 0xff) && n > 1, nt_deadline(P(i64, 4)), U32(3) & 0xff)) : NEXT(NtWaitForMultipleObjects); }
+static u64 nt_wait_code(Cpu *c, u32 r) {
+    if (r != ~0u) return r == WAIT_TIMEOUT ? 0x102 : r;
+    if (get_err(c) == E_PARAM) return 0xC000000D;
+    return get_err(c) == E_ACCESS ? 0xC0000022 : 0xC0000008;
+}
+F(NtWaitForSingleObject) { Shared *x = shared_get(arg(c, 0)); if (!x) return NEXT(NtWaitForSingleObject); if (!shared_allowed(c, x, arg(c, 0), 0x100000)) { obj_put(&x->o); return 0xC0000022; } u32 r = sync_wait(x->s, nt_deadline(P(i64, 2)), U32(1) & 0xff); obj_put(&x->o); return nt_wait_code(c, r); }
+F(NtWaitForMultipleObjects) { u32 n = U32(0); return any_shared(n, P(u64, 1)) ? nt_wait_code(c, (u32)mixed_wait(c, n, P(u64, 1), !(U32(2) & 0xff) && n > 1, nt_deadline(P(i64, 4)), U32(3) & 0xff)) : NEXT(NtWaitForMultipleObjects); }
 F(SignalObjectAndWait) {
     Shared *a = shared_get(arg(c, 0)), *b = shared_get(arg(c, 1));
     if (!a && !b) return NEXT(SignalObjectAndWait);
@@ -492,7 +516,7 @@ static u64 with_inherit(u64 h, u64 sa) { if (h && sa_inherit(sa)) handle_flag(h,
     F(fn) { u64 sa = arg(c, 0); char *n = text_arg(c, name_i, W); \
         if ((!n || !*n) && !sa_inherit(sa)) { free(n); return NEXT(fn); } \
         if (!sync_ready()) { free(n); return NEXT(fn); } \
-        u64 h = sync_open(c, n && *n ? n : NULL, type, param, state, own, true); free(n); return with_inherit(h, sa); }
+        u64 h = sync_open(c, n && *n ? n : NULL, type, param, state, own, true, name_i == 1 ? U32(3) : ~0u); free(n); return with_inherit(h, sa); }
 MAKE(CreateEventW, true, 3, S_EVENT, U32(1) != 0, U32(2) != 0, false)
 MAKE(CreateEventA, false, 3, S_EVENT, U32(1) != 0, U32(2) != 0, false)
 MAKE(CreateEventExW, true, 1, S_EVENT, U32(2) & 1, U32(2) >> 1 & 1, false)
@@ -504,12 +528,12 @@ MAKE(CreateMutexExA, false, 1, S_MUTEX, 0, U32(2) & 1, U32(2) & 1)
 static u64 make_semaphore(Cpu *c, int name_i, bool w, ApiFn next) {
     char *n = text_arg(c, name_i, w); u64 sa = arg(c, 0);
     if (((!n || !*n) && !sa_inherit(sa)) || I32(2) <= 0 || I32(1) < 0 || I32(1) > I32(2) || !sync_ready()) { free(n); return next(c); }
-    u64 h = sync_open(c, n && *n ? n : NULL, S_SEMAPHORE, U32(2), U32(1), false, true); free(n);
+    u64 h = sync_open(c, n && *n ? n : NULL, S_SEMAPHORE, U32(2), U32(1), false, true, ~0u); free(n);
     return with_inherit(h, sa);
 }
 #define SEM(fn, W) F(fn) { static ApiFn fn_; if (!fn_) fn_ = thread_api(#fn); return make_semaphore(c, 3, W, fn_); }
 SEM(CreateSemaphoreW, true) SEM(CreateSemaphoreA, false) SEM(CreateSemaphoreExW, true) SEM(CreateSemaphoreExA, false)
-#define OPEN(fn, W, type) F(fn) { char *n = text_arg(c, 2, W); if (!n || !sync_ready()) { free(n); return NEXT(fn); } u64 h = sync_open(c, n, type, 0, 0, false, false); free(n); if (h && U32(1)) handle_flag(h, 1); return h; }
+#define OPEN(fn, W, type) F(fn) { char *n = text_arg(c, 2, W); if (!n || !sync_ready()) { free(n); return NEXT(fn); } u64 h = sync_open(c, n, type, 0, 0, false, false, U32(0)); free(n); if (h && U32(1)) handle_flag(h, 1); return h; }
 OPEN(OpenEventW, true, S_EVENT) OPEN(OpenEventA, false, S_EVENT) OPEN(OpenMutexW, true, S_MUTEX) OPEN(OpenMutexA, false, S_MUTEX) OPEN(OpenSemaphoreW, true, S_SEMAPHORE) OPEN(OpenSemaphoreA, false, S_SEMAPHORE)
 
 // Vùng nhớ có tên: tệp trong thư mục chạy. Ai còn mở thì giữ khóa đọc; không còn ai thì người tới sau làm lại từ đầu.

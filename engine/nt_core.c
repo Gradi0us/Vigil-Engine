@@ -238,7 +238,7 @@ void set_errno_err(Cpu *c) { set_err(c, errno_to_win(errno)); }
 
 // ======== bảng handle ========
 
-typedef struct { Obj *o; u32 flags, next; } Slot; // next: ô trống kế tiếp, đếm từ 1
+typedef struct { Obj *o; u32 flags; union { u32 next, access; }; } Slot; // next: ô trống kế tiếp, đếm từ 1
 static Slot *slots; static u32 slot_cap, slot_free;
 MUTEX(slot_mu);
 Obj *(*pseudo_thread_obj)(void);
@@ -247,21 +247,25 @@ Obj process_obj = { 1 << 30, OBJ_PROCESS, process_obj_keep };
 
 void obj_put(Obj *o) { if (o && atomic_fetch_sub(&o->refcount, 1) == 1) o->destroy(o); }
 
-u64 handle_new(Obj *o) {
+u64 handle_new_access(Obj *o, u32 access) {
+    if (access & 0x12000000) access = ~0u; // GENERIC_ALL hoặc MAXIMUM_ALLOWED
+    if (access & 0x40000000) access |= 2;
+    if (access & 0x20000000) access |= 0x100000;
     LOCK(slot_mu);
     if (!slot_free) {
         u32 n = slot_cap ? slot_cap * 2 : 256;
         Slot *s = realloc(slots, n * sizeof *s);
         if (!s) { UNLOCK(slot_mu); return 0; }
-        for (u32 i = slot_cap; i < n; i++) s[i] = (Slot){ NULL, 0, i + 1 < n ? i + 2 : 0 };
+        for (u32 i = slot_cap; i < n; i++) s[i] = (Slot){ .next = i + 1 < n ? i + 2 : 0 };
         slot_free = slot_cap + 1; slots = s; slot_cap = n;
     }
     u32 i = slot_free - 1;
     slot_free = slots[i].next;
-    slots[i] = (Slot){ o, 0, 0 };
+    slots[i] = (Slot){ .o = o, .access = access };
     UNLOCK(slot_mu);
     return (u64)(i + 1) * 4;
 }
+u64 handle_new(Obj *o) { return handle_new_access(o, ~0u); }
 static Slot *slot_at(u64 h) { u64 i = h >> 2; return i && i <= slot_cap && slots[i - 1].o ? &slots[i - 1] : NULL; } // đang giữ slot_mu
 Obj *handle_get(u64 h, int type) {
     Obj *o = NULL;
@@ -282,8 +286,8 @@ bool handle_close(u64 h) {
     if (h == ~0ull || h == ~0ull - 1) return true;
     LOCK(slot_mu);
     Slot *s = slot_at(h); Obj *o = s ? s->o : NULL;
-    if (o && !(s->flags & 2)) { *s = (Slot){ NULL, 0, slot_free }; slot_free = (u32)(h >> 2); }
-    else if (o) { UNLOCK(slot_mu); return true; } // HANDLE_FLAG_PROTECT_FROM_CLOSE
+    if (o && !(s->flags & 2)) { *s = (Slot){ .next = slot_free }; slot_free = (u32)(h >> 2); }
+    else o = NULL; // HANDLE_FLAG_PROTECT_FROM_CLOSE
     UNLOCK(slot_mu);
     if (!o) { if (self) set_err(&self->cpu, E_HANDLE); return false; }
     obj_put(o);
@@ -337,24 +341,49 @@ bool handle_put(u64 h, Obj *o, u32 flags) { // đặt vào đúng số đã bi�
         u32 n = slot_cap ? slot_cap : 256; while (n < want) n *= 2;
         Slot *s = realloc(slots, n * sizeof *s);
         if (!s) { UNLOCK(slot_mu); return false; }
-        for (u32 i = slot_cap; i < n; i++) s[i] = (Slot){ NULL, 0, i + 1 < n ? i + 2 : slot_free };
+        for (u32 i = slot_cap; i < n; i++) s[i] = (Slot){ .next = i + 1 < n ? i + 2 : slot_free };
         slot_free = slot_cap + 1; slots = s; slot_cap = n;
     }
-    for (u32 *p = &slot_free; *p; p = &slots[*p - 1].next) if (*p == want) { *p = slots[want - 1].next; slots[want - 1] = (Slot){ o, flags, 0 }; ok = true; break; }
+    for (u32 *p = &slot_free; *p; p = &slots[*p - 1].next) if (*p == want) { *p = slots[want - 1].next; slots[want - 1] = (Slot){ .o = o, .flags = flags, .access = ~0u }; ok = true; break; }
     UNLOCK(slot_mu);
     return ok;
 }
 bool named_is(Obj *o, void (*destroy)(Obj *)) { bool r = false; LOCK(named_mu); for (Named *n = named; n; n = n->next) r |= n->o == o && n->destroy == destroy; UNLOCK(named_mu); return r; } // đối tượng có tên thì destroy đã bị thay
 
+// Kiểm quyền cùng lúc lấy tham chiếu, tránh đổi đối tượng khi số handle được dùng lại.
+Obj *sync_handle(Cpu *c, u64 h, int type, u32 need) {
+    if (h == ~0ull - 1 || (u32)h == ~0u) return handle_get(h, type);
+    LOCK(slot_mu);
+    Slot *s = slot_at(h);
+    bool valid = s && (type == OBJ_ANY || type == s->o->type);
+    Obj *o = valid && (s->access & need) == need ? obj_ref(s->o) : NULL;
+    UNLOCK(slot_mu);
+    if (!o) set_err(c, valid ? E_ACCESS : E_HANDLE);
+    return o;
+}
 F(CloseHandle) { return handle_close(arg(c, 0)); }
+extern void sync_duplicate(Obj *, u64);
 F(DuplicateHandle) {
     u64 *out = P(u64, 3); u32 opt = U32(6);
-    Obj *o = handle_get(arg(c, 1), OBJ_ANY);
-    if (!o) return 0;
+    u64 src = arg(c, 1);
+    u32 access = U32(4);
+    Obj *o;
+    if (src == ~0ull - 1 || (u32)src == ~0u) {
+        o = handle_get(src, OBJ_ANY);
+        if (opt & 2) access = ~0u;
+    } else {
+        LOCK(slot_mu);
+        Slot *s = slot_at(src);
+        o = s ? obj_ref(s->o) : NULL;
+        if (s && (opt & 2)) access = s->access;
+        UNLOCK(slot_mu);
+    }
+    if (!o) return fail(c, E_HANDLE);
     if (!arg(c, 2)) { obj_put(o); return opt & 1 ? handle_close(arg(c, 1)) : fail(c, E_HANDLE); } // không có đích, chỉ xin đóng nguồn: Go làm vậy trước khi đọc ống của tiến trình con
     if (arg(c, 2) != ~0ull && arg(c, 0) != arg(c, 2)) { Obj *t = handle_get(arg(c, 2), OBJ_PROCESS); obj_put(t); if (!t) { obj_put(o); return fail(c, E_ACCESS); } } // sang tiến trình khác: chưa có
-    u64 h = handle_new(o);
+    u64 h = handle_new_access(o, access);
     if (!h) { obj_put(o); return fail(c, E_MEMORY); }
+    sync_duplicate(o, h);
     if (U32(5)) handle_flag(h, 1);
     if (opt & 1) handle_close(arg(c, 1));
     if (out) *out = h; else handle_close(h);
@@ -689,8 +718,9 @@ static u32 vm_reset(u64 at, u64 size, bool undo) {
 
 static u32 vm_alloc(u64 *addr, u64 size, u32 type, u32 prot) { // trả về mã lỗi Windows
     u64 at = *addr;
-    if (!size || !prot_valid(prot)) return E_PARAM;
+    if (!size || size > 0x7FFFFFFF0000ull || !prot_valid(prot)) return E_PARAM;
     if (type & 0x1080000) return vm_reset(at, size, type & 0x1000000);
+    if (prot & (PAGE_WRITECOPY | 0x80)) return E_PARAM; // trang sao chép chỉ dành cho ánh xạ
     if (type & 0x20000000) return E_NOPRIV; // trang lớn cần đặc quyền
     if (!(type & (MEM_COMMIT | MEM_RESERVE))) return E_PARAM;
     u32 err = 0;
@@ -740,6 +770,7 @@ static u32 vm_free(u64 *addr, u64 *size, u32 type) {
     if (type == MEM_RELEASE && *size) return E_PARAM;
     LOCK(vm_mu);
     Region *r = region_at(at);
+    if (r && r->type == MEM_MAPPED) { UNLOCK(vm_mu); return E_PARAM; }
     if (!r || r->type != MEM_PRIVATE || ((type == MEM_RELEASE || !*size) && at - r->base >= PG)) { UNLOCK(vm_mu); return E_BADADDR; }
     u64 a = *size ? at & ~(PG - 1) : r->base, e = *size ? round_up(at + *size, PG) : r->base + r->size, base = r->base; bool exec = false;
     if (e > r->base + r->size) { UNLOCK(vm_mu); return E_BADADDR; }
@@ -843,7 +874,15 @@ static u64 do_query(Cpu *c, int i) {
 }
 F(VirtualQuery) { return do_query(c, 0); }
 F(VirtualQueryEx) { return do_query(c, 1); }
-F(VirtualLock) { return 1; }
+F(VirtualLock) {
+    u64 a = arg(c, 0), n = arg(c, 1);
+    if (!n || a + n < a) return fail(c, E_PARAM);
+    Mbi m;
+    for (u64 p = a; p < a + n; p = m.base + m.size)
+        if (!vm_query(p, &m) || m.state != MEM_COMMIT || (m.prot & (PAGE_NOACCESS | PAGE_GUARD)))
+            return fail(c, E_NOACCESS);
+    return 1;
+}
 F(VirtualUnlock) { return 1; }
 F(PrefetchVirtualMemory) { // WIN32_MEMORY_RANGE_ENTRY: địa chỉ, cỡ. Kéo về bằng luồng gọi, khỏi vấp từng trang về sau
     u64 n = arg(c, 1), *v = P(u64, 2), hp = host_page(); if (!n || !v || U32(3)) return fail(c, E_PARAM);
@@ -909,6 +948,7 @@ F(HeapCreate) { Heap *h = heap_new(U32(0)); return h ? (u64)h : fail(c, E_MEMORY
 F(HeapDestroy) { Heap *h = P(Heap, 0); if (!h || h->magic != HEAP_MAGIC || h == &proc_heap) return fail(c, E_HANDLE); heap_drop(h); return 1; }
 F(HeapAlloc) { Heap *h = heap_at(c, 0); void *p = heap_alloc(h, arg(c, 2), (U32(1) | h->flags) & 8); return p ? (u64)p : fail(c, E_MEMORY); }
 F(HeapReAlloc) {
+    if (!arg(c, 2)) return fail(c, 0);
     if (!blk_of(P(void, 2))) return fail(c, E_PARAM);
     void *p = heap_realloc(heap_at(c, 0), P(void, 2), arg(c, 3), U32(1) & 8, U32(1) & 0x10); return p ? (u64)p : fail(c, E_MEMORY);
 }
@@ -2487,7 +2527,12 @@ F(GetCommandLineA) { return (u64)(cmdline_utf8 ? cmdline_utf8 : ""); }
 F(GetCommandLineW) { static u16 *_Atomic w; if (!w) w = a2w_dup(cmdline_utf8 ? cmdline_utf8 : ""); return (u64)w; }
 F(IsDebuggerPresent) { return 0; }
 F(CheckRemoteDebuggerPresent) { *P(u32, 1) = 0; return 1; }
-F(GetProcessHandleCount) { *P(u32, 1) = slot_cap; return 1; }
+static u32 count_handles(void) {
+    u32 n = 0;
+    for (u32 i = 0; i < slot_cap; i++) n += slots[i].o != NULL;
+    return n;
+}
+F(GetProcessHandleCount) { LOCK(slot_mu); u32 n = count_handles(); UNLOCK(slot_mu); *P(u32, 1) = n; return 1; }
 F(GetProcessVersion) { return 0x60000; }
 static u32 err_mode;
 F(SetErrorMode) { u32 o = err_mode; err_mode = U32(0); return o; }
@@ -3423,13 +3468,14 @@ F(GetPerformanceInfo) { // tính bằng trang 4 KB
 
 enum { ST_OK = 0, ST_INFOLEN = 0xC0000004, ST_BADCLASS = 0xC0000003, ST_PARAM = 0xC000000D, ST_HANDLE = 0xC0000008 };
 static const struct { u32 st, err; } nt_err[] = {
-    { 0, 0 }, { 0x103, E_PENDING }, { 0x102, E_TIMEOUT }, { 0x80000005, E_MOREDATA }, { 0x80000006, E_NOMOREFILES }, { 0x8000001A, E_NOMOREITEMS }, { 0xC0000001, 31 }, { 0xC0000002, E_FUNCTION }, { 0xC0000003, E_PARAM }, { 0xC0000004, E_BADLENGTH }, { 0xC0000005, E_NOACCESS },
+    { 0, 0 }, { 0x103, E_PENDING }, { 0x102, 1460 }, { 0x80000005, E_MOREDATA }, { 0x80000006, E_NOMOREFILES }, { 0x8000001A, E_NOMOREITEMS }, { 0xC0000001, 31 }, { 0xC0000002, E_FUNCTION }, { 0xC0000003, E_PARAM }, { 0xC0000004, E_BADLENGTH }, { 0xC0000005, E_NOACCESS },
     { 0xC0000008, E_HANDLE }, { 0xC000000D, E_PARAM }, { 0xC000000E, E_NOFILE }, { 0xC000000F, E_NOFILE }, { 0xC0000010, E_FUNCTION }, { 0xC0000011, E_EOF }, { 0xC0000017, E_MEMORY }, { 0xC0000018, E_BADADDR }, { 0xC000001C, E_FUNCTION }, { 0xC0000022, E_ACCESS }, { 0xC0000023, E_SMALLBUF },
     { 0xC0000024, E_HANDLE }, { 0xC0000033, E_NAME }, { 0xC0000034, E_NOFILE }, { 0xC0000035, E_EXISTS }, { 0xC000003A, E_NOPATH }, { 0xC0000043, E_SHARING }, { 0xC0000045, E_PARAM }, { 0xC0000054, E_LOCKED }, { 0xC000007A, 127 }, { 0xC000007B, 193 }, { 0xC000007F, E_DISKFULL }, { 0xC000009A, E_NOSYSRES },
     { 0xC00000BA, E_ACCESS }, { 0xC00000BB, E_NOTSUPPORTED }, { 0xC0000101, E_NOTEMPTY }, { 0xC0000103, E_NOTADIR }, { 0xC0000120, 995 }, { 0xC0000135, 126 }, { 0xC0000139, 127 }, { 0xC000014B, E_BROKENPIPE }, { 0xC0000225, E_NOTFOUND }, { 0xC00000FD, 1001 }, { 0xC00000B5, 121 }, { 0xC000013B, 64 }, { 0xC000013C, 64 }, { 0xC000020C, 64 }, { 0xC000020D, 64 },
     { 0xC0000236, 1225 }, { 0xC000023C, 1231 }, { 0xC000023D, 1232 }, { 0xC0000240, 1235 }, { 0xC0000241, 1236 }, { 0xC00000B1, 231 }, { 0xC00000B0, 233 }, { 0xC00000AC, 231 }, { 0xC00000AD, 230 }, { 0xC00000AE, 231 }, { 0xC00000B2, 535 }, { 0xC00000B3, 536 }, { 0xC00000D9, 232 },
     { 0xC0000061, 1314 }, { 0xC0000275, 4390 }, { 0xC00002B8, 1179 }, { 0xC00002B6, 1617 }, { 0xC00000C0, 433 }, { 0xC000009D, 1167 }, { 0xC0000263, 127 }, { 0xC00000A2, 19 }, { 0xC00000A3, 21 }, { 0xC0000013, 21 }, { 0xC0000185, 1117 }, { 0xC0000184, 22 }, { 0xC000009C, 23 }, { 0xC0000056, E_ACCESS }, { 0xC0000121, E_ACCESS },
     { 0xC0000206, 1784 }, { 0xC00000E5, 1359 }, { 0xC000010A, E_ACCESS }, { 0xC0000037, E_HANDLE }, { 0xC000010E, 1056 }, { 0xC000036B, 1275 }, { 0xC0000142, 1114 }, { 0xC0000428, 577 }, { 0xC0000194, 1131 }, { 0xC000014F, 1005 }, { 0xC000003E, 23 }, { 0xC0000015, 27 }, { 0xC0000055, 170 }, { 0x80000011, 170 }, { 0xC0000365, 1275 },
+    { 0xC0000409, 1282 }, { 0xC0000719, 1359 },
 };
 static u32 to_status(u32 e) { if (!e) return 0; if (e == E_MOREDATA) return 0x80000005u; for (size_t i = 0; i < sizeof nt_err / sizeof *nt_err; i++) if (nt_err[i].err == e && nt_err[i].st >> 30 == 3) return nt_err[i].st; return 0xC0000001; }
 u32 nt_to_win(u32 s) { if (s >> 16 == 0xC007 || s >> 16 == 0x8007) return s & 0xffff; for (size_t i = 0; i < sizeof nt_err / sizeof *nt_err; i++) if (nt_err[i].st == s) return nt_err[i].err; return 317; }
@@ -3442,31 +3488,92 @@ F(RtlSetLastWin32ErrorAndNtStatusFromNtStatus) { return fail(c, (u32)f_RtlNtStat
 F(RtlGetCurrentPeb) { return *(u64 *)(c->gs + TEB_PEB); }
 F(NtClose) { return handle_close(arg(c, 0)) ? 0 : ST_HANDLE; }
 extern u32 nhan2_sysinfo(u32 cls, void *out, u32 cap, u32 *need) __attribute__((weak));
+// SYSTEM_HANDLE_INFORMATION x64. Không để lộ con trỏ của máy chủ.
+static u32 system_handles(void *out, u32 cap, u32 *need) {
+    typedef struct { u16 pid, trace; u8 type, flags; u16 handle; u64 object; u32 access, pad; } Entry;
+    LOCK(slot_mu);
+    u32 count = count_handles(), size = 8 + count * sizeof(Entry);
+    if (need) *need = size;
+    if (cap < size) { UNLOCK(slot_mu); return ST_INFOLEN; }
+    if (!out) { UNLOCK(slot_mu); return 0xC0000005; }
+    u64 header = count;
+    memcpy(out, &header, 8);
+    u8 *p = (u8 *)out + 8;
+    u16 pid = (u16)getpid();
+    for (u32 i = 0; i < slot_cap; i++) if (slots[i].o) {
+        Slot *s = &slots[i];
+        Entry e = { pid, 0, (u8)s->o->type, (u8)((s->flags & 1) * 2 + ((s->flags >> 1) & 1)), (u16)((i + 1) * 4), 0, s->access, 0 };
+        memcpy(p, &e, sizeof e);
+        p += sizeof e;
+    }
+    UNLOCK(slot_mu);
+    return 0;
+}
 F(NtQuerySystemInformation) {
     u32 cls = U32(0), cap = U32(2), n = 0; u8 b[64 * 48] = { 0 }; int cpus = cpu_count(); struct sysinfo si; sysinfo(&si);
     switch (cls) {
     case 0: n = 64; *(u32 *)(b + 4) = 156250; *(u32 *)(b + 8) = 4096; *(u32 *)(b + 12) = (u32)(si.totalram * si.mem_unit / PG); *(u32 *)(b + 16) = 1; *(u32 *)(b + 20) = (u32)(si.totalram * si.mem_unit / PG); *(u32 *)(b + 24) = 65536; *(u64 *)(b + 32) = 0x10000; *(u64 *)(b + 40) = 0x7FFFFFFEFFFF; *(u64 *)(b + 48) = cpu_mask(); b[56] = (u8)cpus; break;
     case 1: n = 12; *(u16 *)b = 9; *(u16 *)(b + 2) = 6; *(u16 *)(b + 4) = 0x170a; *(u16 *)(b + 6) = (u16)cpus; break;
-    case 3: n = 48; *(u64 *)b = now_ft() - (u64)si.uptime * 10000000; *(u64 *)(b + 8) = now_ft(); *(i64 *)(b + 16) = -tz_off() * 10000000; break;
+    case 3: n = cap < 48 ? cap : 48; *(u64 *)b = now_ft() - (u64)si.uptime * 10000000; *(u64 *)(b + 8) = now_ft(); *(i64 *)(b + 16) = -tz_off() * 10000000; break;
     case 8: n = (u32)cpus * 48; break; // thời gian từng lõi: để 0
+    case 16: return system_handles(P(void, 1), cap, P(u32, 3));
     case 35: n = 2; b[1] = 1; break; // không có trình gỡ lỗi kernel
     default: { u32 st = nhan2_sysinfo ? nhan2_sysinfo(cls, P(void, 1), cap, P(u32, 3)) : ST_BADCLASS; if (st == ST_BADCLASS) log_api("NtQuerySystemInformation %u: chưa có", cls); return st; } // nt_them_thietbi.c
     }
     if (P(u32, 3)) *P(u32, 3) = n;
-    if (cap < n) return ST_INFOLEN;
-    memcpy(P(void, 1), b, n); return 0;
+    if (cap < n || (cls == 3 && cap > n)) return ST_INFOLEN;
+    if (n && !arg(c, 1)) return 0xC0000005;
+    if (n) memcpy(P(void, 1), b, n);
+    return 0;
 }
 F(NtQueryInformationProcess) {
-    u32 cls = U32(1), cap = U32(3), n = 8; u64 v[6] = { 0 };
+    u32 cls = U32(1), cap = U32(3), n = 8; u64 v[8] = { 0 };
     switch (cls) {
-    case 0: n = 48; v[0] = 0x103; v[1] = *(u64 *)(c->gs + TEB_PEB); v[2] = cpu_mask(); v[3] = 8; v[4] = (u32)getpid(); v[5] = proc_parent(); break;
+    case 0: n = 48; v[0] = 0x103; v[1] = *(u64 *)(c->gs + TEB_PEB); v[2] = cpu_mask(); v[3] = 8; v[4] = (u32)getpid(); v[5] = proc_parent();
+        if (cap == 64) {
+            memmove(v + 1, v, n);
+            v[0] = n = 64;
+        }
+        break;
     case 7: case 26: break; // cổng gỡ lỗi, WOW64: không
-    case 30: return 0xC0000353; // không có đối tượng gỡ lỗi
+    case 12: n = 4; v[0] = err_mode ^ 1u; break; // bit đầu của HardErrorMode ngược với SEM_FAILCRITICALERRORS
+    case 20:
+        n = cap == 8 ? 8 : 4;
+        LOCK(slot_mu); v[0] = count_handles(); UNLOCK(slot_mu);
+        break;
+    case 24: n = 4; v[0] = 1; break; // cùng phiên với ProcessIdToSessionId
+    case 27: {
+        const char *path = main_module ? main_module->path : "";
+        u16 text[1100];
+        size_t len = a2w(path, -1, text, 1100);
+        n = 16 + (u32)(len + 1) * 2;
+        if (P(u32, 4)) *P(u32, 4) = n;
+        if (cap < n) return ST_INFOLEN;
+        if (!arg(c, 2)) return 0xC0000005;
+        u64 header[2] = { len * 2 | ((len + 1) * 2 << 16), arg(c, 2) + 16 };
+        memcpy(P(void, 2), header, 16);
+        memcpy(P(u8, 2) + 16, text, n - 16);
+        return 0;
+    }
+    case 29: n = 4; break; // tiến trình không trọng yếu
+    case 30: return cap == 8 ? 0xC0000353 : ST_INFOLEN;
+    case 36: {
+        static _Atomic u32 cookie;
+        u32 old = 0;
+        if (!atomic_load(&cookie)) {
+            u32 value;
+            random_fill(&value, sizeof value);
+            atomic_compare_exchange_strong(&cookie, &old, value | 1u);
+        }
+        n = 4; v[0] = atomic_load(&cookie);
+        break;
+    }
     case 31: n = 4; v[0] = 1; break;
     default: return ST_BADCLASS;
     }
-    if (P(u32, 4)) *P(u32, 4) = n;
-    if (cap < n) return ST_INFOLEN;
+    if (cap != n) return ST_INFOLEN;
+    if (P(u32, 4)) *P(u32, 4) = cls == 20 ? 4 : n;
+    if (!arg(c, 2)) return 0xC0000005;
     memcpy(P(void, 2), v, n); return 0;
 }
 F(NtSetInformationProcess) { return 0; }

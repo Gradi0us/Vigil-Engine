@@ -746,7 +746,45 @@ static u64 wgl_proc(Cpu *c) { const char *n = P(char, 0); if (!n || (u64)n < 655
 #define O(n) { "opengl32", #n, n, NULL }, { "vigl", #n, n, NULL },
 #define X(n) { "vigl", #n, n, NULL },
 #define W(n, f) { "opengl32", n, f, NULL }, { "vigl", n, f, NULL },
+// GLU nhân ma trận hiện hành, cùng thứ tự cột và cơ chế display list với OpenGL.
+L(gluPerspective) {
+    double angle = argd(c, 0) * (3.14159265358979323846 / 360.0);
+    double aspect = argd(c, 1), near_z = argd(c, 2), far_z = argd(c, 3);
+    if (!aspect || near_z == far_z || !sin(angle)) return 0;
+    double cot = cos(angle) / sin(angle);
+    float m[16] = { 0 };
+    m[0] = (float)(cot / aspect);
+    m[5] = (float)cot;
+    m[10] = (float)((far_z + near_z) / (near_z - far_z));
+    m[11] = -1;
+    m[14] = (float)(2 * near_z * far_z / (near_z - far_z));
+    mulm(g, m);
+    return 0;
+}
+L(gluOrtho2D) {
+    double l = argd(c, 0), r = argd(c, 1), b = argd(c, 2), t = argd(c, 3);
+    if (l == r || b == t) { err(g, 0x501); return 0; }
+    float m[16]; m_id(m);
+    m[0] = (float)(2 / (r - l)); m[5] = (float)(2 / (t - b)); m[10] = -1;
+    m[12] = (float)(-(r + l) / (r - l)); m[13] = (float)(-(t + b) / (t - b));
+    mulm(g, m);
+    return 0;
+}
+static u64 gluErrorString(Cpu *c) {
+    static const char *const errors[] = { "invalid enumerant", "invalid value", "invalid operation",
+        "stack overflow", "stack underflow", "out of memory" };
+    u32 code = U32(0);
+    if (!code) return (u64)"no error";
+    if (code >= 0x500 && code <= 0x505) return (u64)errors[code - 0x500];
+    if (code == 100900) return (u64)errors[0];
+    if (code == 100901) return (u64)errors[1];
+    if (code == 100902) return (u64)errors[5];
+    return 0;
+}
 const Api api_gl[] = {
+    { "glu32", "gluPerspective", gluPerspective, NULL },
+    { "glu32", "gluOrtho2D", gluOrtho2D, NULL },
+    { "glu32", "gluErrorString", gluErrorString, NULL },
     X(glGenBuffers) X(glDeleteBuffers) X(glIsBuffer) X(glBindBuffer) X(glBindBufferBase) X(glBindBufferRange) X(glBufferData) X(glBufferSubData) X(glGetBufferSubData) X(glCopyBufferSubData)
     X(glMapBuffer) X(glMapBufferRange) X(glFlushMappedBufferRange) X(glUnmapBuffer) X(glGetBufferParameteriv) X(glGetBufferPointerv) O(glTexImage1D) O(glTexImage2D) X(glTexImage3D) O(glTexSubImage1D)
     O(glTexSubImage2D) X(glTexSubImage3D) X(glTexStorage1D) X(glTexStorage2D) X(glTexStorage3D) X(glTexImage2DMultisample) X(glTexImage3DMultisample) X(glCompressedTexImage2D)
