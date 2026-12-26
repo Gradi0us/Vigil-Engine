@@ -111,6 +111,8 @@ void optics_frame(OpticsAuto *a, double gpu_ms, bool generated, bool compiled);
     X(GPU_AREA,    "gpu.vung",     0, 0, "thu vùng nạp và lưu theo lượt vẽ") \
     X(GPU_JOIN,    "gpu.noi",      0, 0, "nối lượt vẽ qua danh sách Direct3D 12") \
     X(GPU_CLEAR,   "gpu.xoa",      0, 0, "xoá UAV bằng mẫu bit trực tiếp") \
+    X(MEM_PAGES, "mem.capdan", 0, 0, "cấp dần heap buffer DEFAULT nếu GPU hỗ trợ sparse alias") \
+    X(GPU_BC_FILE, "gpu.bctep", 0, 0, "chuyển bản BC gốc D3D12 ra tệp sau khi thu hồi lệnh") \
     X(GPU_BC_COLD, "gpu.bcnguoi",  0, 0, "giữ BC gốc trong RAM thường tới khi sửa hoặc chép giữa hai ảnh")
 enum {
 #define X(id, name, def, live, what) OPT_##id,

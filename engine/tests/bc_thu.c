@@ -8,6 +8,7 @@
 #include <unistd.h>
 #include <sys/wait.h>
 #include <errno.h>
+#include <fcntl.h>
 void clip_install(Dev *dev) { (void)dev; }
 bool gui_client_size(u64 hwnd, int *w, int *h) {
     (void)hwnd; (void)w; (void)h;
@@ -571,6 +572,32 @@ static void cube_levels(bool cold) {
     }
 }
 // Kiểm tra cả trên máy thiếu ASTC. Tách riêng bước lưu và khôi phục.
+static void file_test(void) {
+    u8 data[64]={0};
+    int fd=open("/dev/full",O_WRONLY);
+    u64 bytes=file_written;
+    ok(fd>=0 && file_copy(fd,data,sizeof data)==MAP_FAILED && errno==ENOSPC &&
+        file_written==bytes,"hết chỗ đĩa không tính ghi thành công");
+    if (fd>=0) close(fd);
+    Soft s={.spill=true,.used=true,.one=64,.layers=1};
+    VkCommandBuffer a=(VkCommandBuffer)(uintptr_t)16, b=(VkCommandBuffer)(uintptr_t)32;
+    pin_bc(&s,a); pin_bc(&s,a); pin_bc(&s,b);
+    ok(s.pins==2,"mỗi lệnh giữ BC một lần");
+    atomic_store(&file_active,true);
+    bc_retire(a);
+    ok(s.pins==1 && s.spill,"chưa chuyển khi lệnh khác còn giữ");
+    forget_bc(&s);
+    bc_retire(b);
+    ok(!s.pins && !pins[pin_slot(b)] && file_written==bytes,"hủy giữa chừng bỏ liên kết lệnh");
+    s.raw=(VkBuffer)(uintptr_t)1;
+    s.rm.map=data;
+    s.rm.coherent=true;
+    s.raw_ok=true;
+    file_written=file_limit-sizeof data+1;
+    ok(!spill_once(&s) && s.raw && !s.filed && !s.cold,"quá trần ghi vẫn giữ buffer gốc");
+    file_written=bytes;
+    atomic_store(&file_active,false);
+}
 static void cold_test(void) {
     u8 src[2][3][80], expected[2][160];
     GInit in[4];
@@ -673,7 +700,7 @@ done:
 static void config_test(void) {
     char presets[] = "tat;bat;cao", old[] = "gpu.astc=1", high[] = "gpu.astc=3;bat;cao", invalid[] = "gpu.astc=10;gpu.astc=-2;gpu.astc";
     opt_live(presets); ok(!opt_compression(), "bat và cao không bật nén");
-    ok(!opt_on(OPT_GPU_BC_COLD), "bat và cao không tự bật BC nguội");
+    ok(!opt_on(OPT_GPU_BC_FILE) && !opt_on(OPT_MEM_PAGES) && !opt_on(OPT_GPU_BC_COLD), "bat và cao không tự bật BC nguội");
     char cold[] = "gpu.bcnguoi=1", reset[] = "tat";
     opt_live(cold); ok(opt_on(OPT_GPU_BC_COLD), "bật BC nguội riêng");
     opt_live(reset); ok(!opt_on(OPT_GPU_BC_COLD), "tat bỏ BC nguội");
@@ -734,7 +761,7 @@ int main(int n, char **a) {
         if (*part != '0' && (d->bc || dv != d)) { puts("HỎNG  chưa cài lớp mở BC"); return 2; }
         if (*part == '2') {
             ok(!opt_on(OPT_GPU_BC_COLD), "mặc định tắt BC nguội");
-            astc(); levels(); normal_candidate(); cold_test();
+            astc(); levels(); normal_candidate(); cold_test(); file_test();
             copy_levels(); cube_levels(false); cube_levels(true); copy_levels();
             vg_opt[OPT_GPU_BC_COLD] = 0;
             ok(upload12(ASTC6),"D3D12 upload 6x6");

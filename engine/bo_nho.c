@@ -488,6 +488,14 @@ void timing_read(double out[4]) {
     cpu_frames = gpu_frames = 0;
     pthread_mutex_unlock(&timing_mu);
 }
+extern void dvk_buffer_report(FILE *) __attribute__((weak));
+extern void d12_detail(FILE *) __attribute__((weak));
+extern void bc_file_report(FILE *) __attribute__((weak));
+void ram_detail(FILE *out) {
+    if (dvk_buffer_report) dvk_buffer_report(out);
+    if (d12_detail) d12_detail(out);
+    if (bc_file_report) bc_file_report(out);
+}
 void ram_line(FILE *out) {
     static const char *names[] = { "image","buffer","upload","target","free","pending","bc","cmd","pipeline","odia","heap","jit","mapped","shader","cmd_pools_n","pipelines_n" };
     _Static_assert(sizeof names / sizeof *names == LOG_COUNT, "ram");
@@ -496,14 +504,18 @@ void ram_line(FILE *out) {
     slurp("/proc/self/status", status, sizeof status);
     int n = snprintf(line, sizeof line, "RAM bytes MemAvailable=%llu RssAnon=%llu RssFile=%llu VmSwap=%llu",
         (unsigned long long)r.avail, (unsigned long long)r.anon, (unsigned long long)(field(status,"RssFile") << 10), (unsigned long long)r.swap);
+    i64 pending = 0, peak = 0;
     for (int k = 0; k < LOG_COUNT && n >= 0 && (size_t)n < sizeof line; k++) {
         if ((k == LOG_CMD || k == LOG_PIPE) && !atomic_load(&ram_driver)) {
             n += snprintf(line+n, sizeof line-n, " %s=NA", names[k]);
             continue;
         }
-        n += snprintf(line+n, sizeof line-n, " %s=%lld/%lld", names[k], (long long)atomic_load(&live[k]), (long long)atomic_load(&high[k]));
+        i64 bytes = atomic_load(&live[k]), top = atomic_load(&high[k]);
+        if (k == LOG_PENDING) { pending = bytes; peak = top; }
+        n += snprintf(line+n, sizeof line-n, " %s=%lld/%lld", names[k], (long long)bytes, (long long)top);
     }
-    fprintf(out, "%s\n", line);
+    fprintf(out, "%s pending_MiB=%.4f/%.4f\n", line,
+        (double)pending/1048576., (double)peak/1048576.);
 }
 extern void dxgi_budget_poll(void) __attribute__((weak));
 static void *ram_main(void *unused) {
@@ -517,7 +529,15 @@ static void *ram_main(void *unused) {
         pthread_mutex_lock(&look_mu); look(&s); pthread_mutex_unlock(&look_mu);
         int level = atomic_load(&level_now); i64 t = now_ms();
         if (dxgi_budget_poll && opt_on(OPT_MEM_ROOM)) dxgi_budget_poll();
-        if (atomic_load(&ram_stats) && t >= report) { ram_line(stderr); report = t + 2000; }
+        if (atomic_load(&ram_stats) && t >= report) {
+            static i64 detail_at;
+            ram_line(stderr);
+            if (t >= detail_at) {
+                ram_detail(stderr);
+                detail_at = t + 10000;
+            }
+            report = t + 2000;
+        }
         if (had && t - had_at >= 100) { double drop = had > s.avail ? (double)(had - s.avail) * 1000 / (double)(t - had_at) : 0; falling = drop > falling ? drop : falling * .7 + drop * .3; }
         bool sample = !had || t - had_at >= 100;
         if (opt_on(OPT_MEM_BACK) && t - tidied >= (level ? 1000 : 2000)) { tidied = t; tidy_run(level); }
