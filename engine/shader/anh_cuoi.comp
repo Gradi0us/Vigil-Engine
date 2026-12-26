@@ -1,0 +1,80 @@
+#version 450
+layout(local_size_x=8,local_size_y=8) in;
+// Hai ảnh nguyên byte, kết quả, rồi hai lưới vectơ đóng gói.
+layout(std430,binding=0) buffer Images { uint data[]; };
+layout(std430,binding=1) buffer Stats { uint changed; uint bad; };
+layout(push_constant) uniform Params { ivec2 size; int current; int phase; };
+int n = size.x*size.y;
+ivec2 grid = (size+3)/4;
+int cells = grid.x*grid.y;
+bool inside(ivec2 p) { return all(greaterThanEqual(p,ivec2(0))) && all(lessThan(p,size)); }
+uint pixel(ivec2 p,int side) { return data[(side^current)*n+p.y*size.x+p.x]; }
+float diff(uint a,uint b) {
+    return dot(abs(unpackUnorm4x8(a).rgb-unpackUnorm4x8(b).rgb),vec3(.25,.5,.25));
+}
+int indexOf(ivec2 g,int side) { return 3*n+side*cells+g.y*grid.x+g.x; }
+ivec2 flow(ivec2 p,int side) {
+    uint v=data[indexOf(p/4,side)];
+    return ivec2(int(v&255u),int(v>>8))-128;
+}
+float cost(ivec2 p,ivec2 d,int side) {
+    if (!inside(p+d)) return 10.;
+    float e=0.;
+    for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++) {
+        ivec2 a=clamp(p+ivec2(x,y)*3,ivec2(0),size-1);
+        ivec2 b=clamp(a+d,ivec2(0),size-1);
+        e+=diff(pixel(a,side),pixel(b,1-side));
+    }
+    return e/9.+.00035*length(vec2(d));
+}
+void search(ivec2 g,int side) {
+    ivec2 p=min(g*4+2,size-1);
+    float best=cost(p,ivec2(0),side);
+    if(side==0 && best>.01) atomicAdd(changed,1);
+    ivec2 v=ivec2(0);
+    if(best>.01) {
+        for(int stepSize=4;stepSize>0;stepSize/=2) {
+            if(best<.006) break;
+            ivec2 base=v;
+            int r=stepSize==4 ? 3 : 1;
+            for(int y=-r;y<=r;y++) for(int x=-r;x<=r;x++) {
+                if(x==0 && y==0) continue;
+                ivec2 d=base+ivec2(x,y)*stepSize;
+                float e=cost(p,d,side);
+                if(e<best) { best=e; v=d; }
+            }
+        }
+    }
+    if(best>.09) {
+        if(side==0) atomicAdd(bad,1);
+        v=ivec2(0);
+    }
+    data[indexOf(g,side)]=uint(v.x+128)|(uint(v.y+128)<<8);
+}
+void main() {
+    ivec2 p=ivec2(gl_GlobalInvocationID.xy);
+    if(phase==0) {
+        if(all(lessThan(p,grid))) search(p,int(gl_GlobalInvocationID.z));
+        return;
+    }
+    if(!inside(p)) return;
+    int i=2*n+p.y*size.x+p.x;
+    uint a=pixel(p,0), b=pixel(p,1);
+    if(a==b) { data[i]=a; return; }
+    uint result=packUnorm4x8(.5*(unpackUnorm4x8(a)+unpackUnorm4x8(b)));
+    float best=.065;
+    for(int side=0;side<2;side++) {
+        ivec2 v=flow(p,side);
+        if(all(equal(v,ivec2(0)))) continue;
+        ivec2 x=p-ivec2(round(vec2(v)*.5)), y=x+v;
+        if(!inside(x)||!inside(y)) continue;
+        if(length(vec2(flow(x,side)-v))>1.5 || length(vec2(flow(y,1-side)+v))>1.5) continue;
+        uint u=pixel(x,side), w=pixel(y,1-side);
+        float e=diff(u,w);
+        if(e<best) {
+            best=e;
+            result=u==w ? u : packUnorm4x8(.5*(unpackUnorm4x8(u)+unpackUnorm4x8(w)));
+        }
+    }
+    data[i]=result;
+}

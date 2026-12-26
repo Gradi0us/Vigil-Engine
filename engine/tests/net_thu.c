@@ -2,6 +2,7 @@
 #include "../d3d.h"
 #include "../toi_uu.h"
 #include <math.h>
+#include <time.h>
 
 bool trace_api;
 __thread Thread *self;
@@ -30,7 +31,24 @@ static void VKAPI_PTR count_blit(VkCommandBuffer cb, const VkBlitImageInfo2 *inf
     blits++;
     blit_cmd(cb, info);
 }
-static bool reject;
+static bool reject, record_motion;
+static u32 penultimate[N*N];
+static PFN_vkCreateBuffer original_buffer;
+static int rejected;
+static PFN_vkAcquireNextImageKHR acquire_image;
+static VkResult VKAPI_PTR busy_middle(VkDevice h, VkSwapchainKHR chain, uint64_t timeout,
+        VkSemaphore sem, VkFence fence, u32 *index) {
+    if (!timeout) return VK_NOT_READY;
+    return acquire_image(h,chain,timeout,sem,fence,index);
+}
+static VkResult VKAPI_PTR reject_storage(VkDevice h, const VkBufferCreateInfo *ci,
+        const VkAllocationCallbacks *a, VkBuffer *b) {
+    if (ci->usage & VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) {
+        ++rejected;
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    return original_buffer(h,ci,a,b);
+}
 static u32 input[N*N], pixels[2800*1260], original[MAX_W*MAX_H];
 #define REQUIRE(x) do { if (!(x)) { fprintf(stderr, "HỎNG dòng %d: %s\n", __LINE__, #x); exit(1); } } while (0)
 #define VK_OK(x) REQUIRE((x) == VK_SUCCESS)
@@ -40,7 +58,22 @@ bool gui_client_size(u64 h, int *w, int *g) { *w = width; *g = height; return h 
 bool gui_present_image(u64 h, const u32 *p, int w, int g, int pitch) {
     (void)h; (void)p; (void)w; (void)g; (void)pitch; return false;
 }
-bool thread_start_host(void (*fn)(void *), void *arg) { (void)fn; (void)arg; return false; }
+typedef struct { void (*fn)(void *); void *arg; } Worker;
+static void *worker_run(void *p) {
+    Worker w = *(Worker *)p;
+    free(p);
+    w.fn(w.arg);
+    return NULL;
+}
+bool thread_start_host(void (*fn)(void *), void *arg) {
+    Worker *w = malloc(sizeof *w);
+    REQUIRE(w);
+    *w = (Worker){fn,arg};
+    pthread_t t;
+    REQUIRE(!pthread_create(&t,NULL,worker_run,w));
+    pthread_detach(t);
+    return true;
+}
 
 static VkResult VKAPI_PTR count_build(VkDevice h, VkPipelineCache cache, u32 count,
         const VkGraphicsPipelineCreateInfo *ci, const VkAllocationCallbacks *a, VkPipeline *out) {
@@ -97,6 +130,7 @@ static VkResult VKAPI_PTR capture(VkQueue q, const VkPresentInfoKHR *p) {
         VkMappedMemoryRange range = { .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = mem.mem, .offset = mem.off, .size = mem.size };
         VK_OK(d->vkInvalidateMappedMemoryRanges(d->h, 1, &range));
     }
+    if (record_motion) memcpy(penultimate,pixels,sizeof penultimate);
     memcpy(pixels, mem.map, width*height*4);
     shown++;
     return present(q, p);
@@ -301,6 +335,74 @@ static void borders(bool srgb) {
     d->vkDestroyImage(d->h, im, NULL); gpu_free(d, &m);
 }
 
+static void motion_test(void) {
+    setenv("VIGIL_FRAME","1",1);
+    REQUIRE(image_set("hinh.optics",0) && image_set("hinh.tile",100) && image_set("hinh.net",0));
+    u64 start = dvk_memory_used();
+    VkImage images[3];
+    GpuMem storage[3];
+    width = height = N;
+    for (int k=0;k<3;k++) {
+        for (int y=0;y<N;y++) for (int x=0;x<N;x++) {
+            int left=8+4*k;
+            u32 c=x>=left && x<left+8 && y>=8 && y<16 ? 0xffffffff : 0xff000000;
+            if ((y==3 && x>=2 && x<=8) || (x==5 && y>=3 && y<=9)) c=0xff888888;
+            input[y*N+x]=k==2 ? 0xffffffff : c;
+        }
+        images[k]=upload(VK_FORMAT_R8G8B8A8_UNORM,storage+k,N,N);
+    }
+    Swap *s=swap_new(d,1);
+    REQUIRE(s);
+    REQUIRE(!image_set("hinh.fluid",1));
+    record_motion=true;
+    int generated=0;
+    for (int k=0;k<16;k++) {
+        if (k==0 || k==13 || k==15) REQUIRE(image_set("hinh.fluid",0));
+        if (k==2 || k==14) REQUIRE(image_set("hinh.fluid",2));
+        if (k==10) {
+            acquire_image=d->vkAcquireNextImageKHR;
+            d->vkAcquireNextImageKHR=busy_middle;
+        }
+        if (k==12) width=height=2*N;
+        if (k==14) {
+            original_buffer=d->vkCreateBuffer;
+            d->vkCreateBuffer=reject_storage;
+        }
+        int old=shown;
+        int side=k==11 ? 2 : k%2;
+        struct timespec t;
+        clock_gettime(CLOCK_MONOTONIC,&t);
+        REQUIRE(!swap_present(s,images[side],VK_IMAGE_LAYOUT_GENERAL,VK_FORMAT_R8G8B8A8_UNORM,N,N,0));
+        swap_wait_latency(s,0);
+        if (k==14) { d->vkCreateBuffer=original_buffer; REQUIRE(rejected); }
+        if (k==10) d->vkAcquireNextImageKHR=acquire_image;
+        if (k<4 || k>=10) REQUIRE(shown==old+1);
+        REQUIRE(shown==old+1 || shown==old+2);
+        if (shown==old+2) {
+            ++generated;
+            for (int y=0;y<N;y++) for (int x=0;x<N;x++) {
+                int i=y*N+x;
+                if (y>=8 && y<16 && x>=8 && x<20)
+                    REQUIRE(penultimate[i]==(x>=10 && x<18 ? 0xffffffffu : 0xff000000u));
+                else REQUIRE(penultimate[i]==pixels[i]);
+            }
+        }
+        if (k<11) REQUIRE(pixels[10*N+8]==(side ? 0xff000000u : 0xffffffffu));
+        if (k==11) REQUIRE(pixels[0]==0xffffffffu);
+        t.tv_nsec+=70000000;
+        if (t.tv_nsec>=1000000000) { t.tv_nsec-=1000000000; ++t.tv_sec; }
+        clock_nanosleep(CLOCK_MONOTONIC,TIMER_ABSTIME,&t,NULL);
+    }
+    REQUIRE(generated>0);
+    swap_free(s);
+    for (int k=0;k<3;k++) {
+        d->vkDestroyImage(d->h,images[k],NULL);
+        gpu_free(d,storage+k);
+    }
+    REQUIRE(dvk_memory_used()==start);
+    record_motion=false;
+    printf("FluidMotion: %d khung giữa\n",generated);
+}
 int main(void) {
     static Thread fake;
     self = &fake;
@@ -342,6 +444,7 @@ int main(void) {
         REQUIRE(fabs(a-b) <= 1);
     }
     borders(false); borders(true);
+    motion_test();
     d->vkQueuePresentKHR = present; d->vkCreateSwapchainKHR = create;
     d->vkCmdDraw = draw_cmd; d->vkCmdBlitImage2 = blit_cmd;
     d->vkCreateGraphicsPipelines = build;

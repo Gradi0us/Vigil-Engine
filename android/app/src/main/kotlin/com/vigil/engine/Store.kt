@@ -44,6 +44,12 @@ object Store {
     fun extra(c: Context): String = prefs(c).getString("extra", "") ?: ""
 
     // ---- công tắc tối ưu: chỉ lưu những cái người dùng đổi khác mặc định ----
+    fun fluid(c: Context) = if (prefs(c).getString("opt.hinh.fluid", null) == "2") 2 else 0
+    fun setFluid(c: Context, level: Int) {
+        require(level == 0 || level == 2)
+        prefs(c).edit().putString("opt.hinh.fluid", level.toString()).apply()
+        Engine.optSet("hinh.fluid", level)
+    }
     fun sharpness(c: Context) = prefs(c).getString("opt.hinh.net", null)?.toIntOrNull()?.takeIf { it in 0..3 } ?: 0
     fun setSharpness(c: Context, level: Int) {
         require(level in 0..3)

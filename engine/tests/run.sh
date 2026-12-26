@@ -370,6 +370,17 @@ if { coi 3d || coi arm3d; } && [ -s "$G/d11.exe" ] && [ -f "$ICD" ]; then # lớ
     ve() { n=$1; shift; timeout 900 "$@" > "$T/$n.txt" 2> "$T/$n.err" && ok "$n: $(tail -1 "$T/$n.txt" | tr -d '\r')" || { no "$n"; grep -aE 'SAI|^edge |^HUD x=' "$T/$n.txt" | head -8; tail -3 "$T/$n.err"; }; }
     if coi 3d; then
     gcc -std=gnu11 -O2 -Wall -Wextra tests/fluidmotion_case.c chen_khung.c chen_khung_canh.c -lm -o "$T/fluid_case" && "$T/fluid_case" && ok fluid_case || no fluid_case
+    if command -v glslangValidator >/dev/null 2>&1; then
+        (
+            set -e
+            mkdir -p "$T/fluid_vk"
+            for shader in van_toc flow giua anh_cuoi; do
+                glslangValidator -V "shader/$shader.comp" -o "$T/fluid_vk/$shader.comp.spv" || exit 1
+            done
+            gcc -std=gnu11 -O2 -Wall -Wextra -DFLUID_VK tests/fluidmotion_case.c chen_khung.c chen_khung_canh.c -lvulkan -lm -o "$T/fluid_vk/check" || exit 1
+            cd "$T/fluid_vk" && timeout 60 ./check
+        ) && ok fluid_vk || no fluid_vk
+    fi
     gcc -std=gnu11 -O2 -Wall -Wextra -DTEST_SCENE canh.c tests/optics_case.c -o "$T/scene_case" && "$T/scene_case" && ok scene_case || no scene_case
     gcc -std=gnu11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections tests/d12_tile.c canh.c -Wl,--gc-sections -lpthread -o "$T/d12_tile" && timeout 30 "$T/d12_tile" && ok "d12_tile, FIFO đầy và ảnh nguội" || no d12_tile
     gcc -std=gnu11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections tests/d11_scene.c canh.c -Wl,--gc-sections -o "$T/d11_scene" && "$T/d11_scene" && ok d11_scene || no d11_scene
@@ -442,8 +453,13 @@ gcc -std=gnu11 -O2 -DVET_TEST -I. -I../core -o "$T/vk_thu" tests/vk_thu.c d3d_vk
 VIGIL_OPT=gpu.vet=1 VIGIL_VET_TEST=1 timeout 100 "$T/vk_thu" > "$T/vet.txt" 2>&1 &&
     [ "$(grep -c 'gpu.vet VK_ERROR_DEVICE_LOST' "$T/vet.txt")" = 1 ] &&
     grep -q 'test pass=2 draw=21 shader=000000000000abcd api=12' "$T/vet.txt" && ok gpu.vet || no gpu.vet
+validation=${VK_INSTANCE_LAYERS:-}
+if [ -z "$validation" ] && [ -f /usr/share/vulkan/explicit_layer.d/VkLayer_khronos_validation.json ]; then
+    validation=VK_LAYER_KHRONOS_validation
+fi
 make OUT="$T" "$T/net_thu" > "$T/net_thu.dung" 2>&1 &&
-    timeout 100 "$T/net_thu" > "$T/net_thu.txt" 2>&1 && ok "net_thu: $(tail -1 "$T/net_thu.txt")" || { no net_thu; tail -5 "$T/net_thu.dung" "$T/net_thu.txt"; }
+    VK_INSTANCE_LAYERS="$validation" timeout 100 "$T/net_thu" > "$T/net_thu.txt" 2>&1 &&
+    ! grep -Eq 'Validation Error|VUID-' "$T/net_thu.txt" && ok "net_thu: $(tail -1 "$T/net_thu.txt")" || { no net_thu; tail -5 "$T/net_thu.dung" "$T/net_thu.txt"; }
 VIGIL_VK_WSI=driver timeout 100 "$T/vk_thu" > "$T/vk_wsi.txt" 2>&1 && ok "swapchain của driver: $(tail -1 "$T/vk_wsi.txt")" || { no "swapchain của driver"; grep -a HỎNG "$T/vk_wsi.txt" | head -5; }
 VIGIL_OPT=nhip.man=1 VIGIL_VK_WSI=driver timeout 100 "$T/vk_thu" > "$T/man_wsi.txt" 2>&1 && ok nhip.man || no nhip.man
     # Các guest này cũng thử GDeflate, effect, trộn đỉnh, LOD, indirect và HLSL.

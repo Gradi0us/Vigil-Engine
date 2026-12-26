@@ -48,7 +48,7 @@ class EnginePanel(private val a: Activity, private val list: LinearLayout, priva
         names.forEachIndexed { i, s -> addView(words(s, 13.5f, if (i == now) Look.INK else Look.TEXT, i == now).apply { gravity = Gravity.CENTER; setPadding(dp(14), 0, dp(14), 0); minHeight = dp(40); background = Look.press(dp(9).toFloat(), if (i == now) Look.round(Look.TEAL, dp(9).toFloat()) else null); isSelected = i == now; setOnClickListener { if (i != now) pick(i) } }) }
     }
     @Suppress("DEPRECATION") private fun flip(on: Boolean, name: String, act: (Switch, Boolean) -> Unit) = Switch(a).apply { isChecked = on; contentDescription = name; setOnCheckedChangeListener { v, x -> if (v.isPressed || v.isAccessibilityFocused) act(this, x) } }
-    private fun reset() { Store.setMemory(a, null); Store.setOptics(a, 0, 100); Store.setSharpness(a, 0); Store.setCompression(a, 0); Store.setOpt(a, "hinh.net", null); Store.setFast(a, false); for (o in opts) Store.setOpt(a, o.name, null); for (o in opts) if (o.name != "ban.chung") apply(o, o.def); again() }
+    private fun reset() { Store.setMemory(a, null); Store.setOptics(a, 0, 100); Store.setSharpness(a, 0); Store.setFluid(a, 0); Store.setCompression(a, 0); Store.setOpt(a, "hinh.net", null); Store.setFast(a, false); for (o in opts) Store.setOpt(a, o.name, null); for (o in opts) if (o.name != "ban.chung") apply(o, o.def); again() }
 
     private fun environment() {
         val top = line("Windows 10 · 64-bit · 19045",
@@ -256,7 +256,13 @@ class EnginePanel(private val a: Activity, private val list: LinearLayout, priva
             addView(words(t("Làm nét viền và chi tiết của hình, không tạo viền trắng. Đổi được ngay khi đang chơi.", "Sharpens edges and detail without white halos. Can be changed while playing."), 12.5f, Look.DIM))
             pills(nets, net) { i -> Store.setSharpness(a, i); apply(); again() }
         }
-        block("fluid", "Vigil FluidMotion", null) {}
+        val fluid = Store.fluid(a) / 2
+        val motion = listOf(t("Tắt", "Off"), "2×")
+        block("fluid", "Vigil FluidMotion", motion[fluid]) {
+            addView(words(t("Chèn khung hình để chuyển động trông mượt hơn. Điều khiển không nhanh hơn, có thể trễ thêm chút. Tốn thêm GPU.",
+                "Adds frames for smoother motion. Controls do not respond faster and may feel slightly delayed. Uses more GPU power."), 12.5f, Look.DIM))
+            pills(motion, fluid) { i -> Store.setFluid(a, i * 2); apply(); again() }
+        }
         block("lumina", "Vigil Lumina", null) {}
         val level = Store.compression(a); val levels = listOf(t("Tắt", "Off"), "Quality", "Medium", "Performance")
         block("nen", t("Nén ảnh", "Texture compression"), levels[level]) {
