@@ -14,7 +14,7 @@ import android.widget.TextView
  * danh sách đủ để dò lỗi nằm ở màn hình kho game (MainActivity.tune).
  */
 class EnginePanel(private val a: Activity, private val list: LinearLayout, private val again: () -> Unit) {
-    enum class Page(val vi: String, val en: String) { SPEED("Hiệu năng", "Performance"), VIGIL("Vigil Engine", "Vigil Engine"), IMAGE("Hình ảnh", "Graphics"), MEMORY("Bộ nhớ", "Memory"), COMPAT("Tương thích", "Compatibility") }
+    enum class Page(val vi: String, val en: String) { SPEED("Hiệu năng", "Performance"), VIGIL("Vigil Engine", "Vigil Engine"), IMAGE("Hình ảnh", "Graphics"), MEMORY("Bộ nhớ", "Memory"), COMPAT("Tương thích", "Compatibility"), ENV("Môi trường", "Environment") }
     private class Item(val page: Page, val opts: List<String>, val vi: String, val en: String, val noteVi: String, val noteEn: String)
     private val items = listOf(
         Item(Page.SPEED, listOf("nhip.deu"), "Giãn đều khung hình", "Even frame pacing", "Chuyển động đều tay hơn. Tắt thì bấm nút nhạy hơn một chút.", "Smoother motion. Turning it off makes controls slightly quicker."),
@@ -50,7 +50,42 @@ class EnginePanel(private val a: Activity, private val list: LinearLayout, priva
     @Suppress("DEPRECATION") private fun flip(on: Boolean, name: String, act: (Switch, Boolean) -> Unit) = Switch(a).apply { isChecked = on; contentDescription = name; setOnCheckedChangeListener { v, x -> if (v.isPressed || v.isAccessibilityFocused) act(this, x) } }
     private fun reset() { Store.setMemory(a, null); Store.setOptics(a, 0, 100); Store.setSharpness(a, 0); Store.setCompression(a, 0); Store.setOpt(a, "hinh.net", null); Store.setFast(a, false); for (o in opts) Store.setOpt(a, o.name, null); for (o in opts) if (o.name != "ban.chung") apply(o, o.def); again() }
 
+    private fun environment() {
+        val top = line("Windows 10 · 64-bit · 19045",
+            t("Engine khai báo bản này. Mở được chương trình 32-bit và 64-bit. Gói chưa thử có thể không hoạt động.",
+              "Version reported by the engine. Runs 32-bit and 64-bit programs. Untested packages may fail."), null)
+        val ui = EnvironmentUi(a)
+        ui.work({
+            val records = MoiTruong.records(a)
+            MoiTruong.catalog(a).map { p ->
+                Triple(p, p.detected(a), MoiTruong.owned(a, p, records.optJSONObject(p.id)))
+            }
+        }) { rows ->
+            if (top.parent !== list) return@work
+            for (installed in listOf(true, false)) {
+                val group = rows.filter { it.second == installed }
+                if (group.isEmpty()) continue
+                list.addView(words(if (installed) t("Đã cài", "Installed") else t("Có thể cài", "Available"), 15f, Look.TEAL, true))
+                for ((pkg, _, owned) in group) {
+                    val button = if (installed && !owned) null else words(
+                        if (owned) t("Gỡ", "Remove") else t("Cài", "Install"), 14f, Look.TEXT, true).apply {
+                        minHeight = dp(42); gravity = Gravity.CENTER
+                        setPadding(dp(16), 0, dp(16), 0)
+                        background = Look.press(dp(12).toFloat(), Look.round(0x24FFFFFF, dp(12).toFloat()))
+                        setOnClickListener {
+                            val refresh = { if (top.parent === list) again() }
+                            if (owned) ui.remove(pkg, refresh) else ui.install(listOf(pkg)) { refresh() }
+                        }
+                    }
+                    val use = t(pkg.data.getString("use"), pkg.data.getString("en"))
+                    line(pkg.title, pkg.state() + " · " + use + " · ≈%.1f MB".format(pkg.size / 1e6), button)
+                }
+            }
+        }
+    }
+
     fun show(p: Page) {
+        if (p == Page.ENV) return environment()
         if (opts.isEmpty()) { line(t("Không nạp được engine", "The engine could not be loaded"), t("Cài lại app rồi thử lại.", "Reinstall the app and try again."), null); return }
         if (p == Page.SPEED) speed()
         if (p == Page.VIGIL) vigil()

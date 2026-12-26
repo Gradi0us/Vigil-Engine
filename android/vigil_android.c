@@ -333,11 +333,21 @@ static jboolean j_desk_wall(JNIEnv *e, jclass c, jintArray px, jint w, jint k) {
     jint *p = (*e)->GetPrimitiveArrayCritical(e, px, NULL); if (!p) return JNI_FALSE;
     const bool ok = ban_wall((const u32 *)p, w, k); (*e)->ReleasePrimitiveArrayCritical(e, px, p, JNI_ABORT); return ok;
 }
+extern bool system_builtin(const char *name);
+static jboolean j_builtin(JNIEnv *e, jclass c, jstring name) {
+    (void)c;
+    const char *s = (*e)->GetStringUTFChars(e, name, NULL);
+    if (!s) return JNI_FALSE;
+    bool found = system_builtin(s);
+    (*e)->ReleaseStringUTFChars(e, name, s);
+    return found;
+}
 static jint j_desk_alive(JNIEnv *e, jclass c) { (void)e; (void)c; return ban_alive(); }
 static void j_desk_end(JNIEnv *e, jclass c) { (void)e; (void)c; ban_linger(true); fflush(NULL); relay_stop(); _exit(0); }
 VIGIL_API jint JNI_OnLoad(JavaVM *v, void *x) {
     (void)x;
     static const JNINativeMethod fn[] = {
+        { "builtin", "(Ljava/lang/String;)Z", (void *)j_builtin },
         { "start", "(Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I", (void *)j_start },
         { "surface", "(Landroid/view/Surface;)V", (void *)j_surface }, { "stop", "()V", (void *)j_stop }, { "background", "(Z)V", (void *)j_background },
         { "touch", "(IIFF)V", (void *)j_touch }, { "pointer", "(FF)V", (void *)j_pointer }, { "motion", "(II)V", (void *)j_motion }, { "button", "(IZ)V", (void *)j_button }, { "wheel", "(I)V", (void *)j_wheel },

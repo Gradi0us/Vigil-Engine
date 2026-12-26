@@ -16,7 +16,14 @@ android {
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = "17" }
     sourceSets.getByName("main").res.srcDirs("../app/src/main/res")
+    sourceSets.getByName("main").assets.srcDir(layout.buildDirectory.dir("runtimeAssets"))
 }
+
+val runtimeAssets by tasks.registering(Copy::class) {
+    from("../app/src/main/assets/moi-truong.json")
+    into(layout.buildDirectory.dir("runtimeAssets"))
+}
+tasks.named("preBuild") { dependsOn(runtimeAssets) }
 
 kotlin.sourceSets.getByName("main").kotlin.srcDirs("../app/src/main/kotlin")
 tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {

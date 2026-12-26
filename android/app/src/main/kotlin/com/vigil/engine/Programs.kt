@@ -25,7 +25,7 @@ object Programs {
         val root = Store.root(c)
         for (d in listOf("ProgramData/Microsoft/Windows/Start Menu", "users", "Users")) walk(File(root, d), 9) { if (it.name.endsWith(".lnk", true)) target(root, it)?.let { t -> if (!dull.matches(it.name)) add(Program(it.name.dropLast(4), t)) } }
         for (d in listOf(Store.games(c), Store.outside(c)) + Store.folders(c)) for (top in d.listFiles()?.sortedBy { it.name.lowercase() } ?: emptyList()) {
-            val all = if (top.isDirectory) Files.findExe(top, 3) else if (top.name.endsWith(".exe", true)) listOf(top) else emptyList()
+            val all = if (top.isDirectory) Files.findExe(top, 3) else if (top.extension.lowercase() in setOf("exe", "jar")) listOf(top) else emptyList()
             val good = all.filter { !dull.matches(it.name) }
             if (top.isDirectory && good.size > 3) good.maxByOrNull { it.length() }?.let { add(Program(tidy(top.name), it)) } // một game: EXE lớn nhất là game, phần còn lại tìm được trong Tệp
             else good.forEach { add(Program(tidy(it.nameWithoutExtension), it)) }
@@ -52,7 +52,7 @@ object Programs {
         } catch (_: RuntimeException) { return null } catch (_: IOException) { return null }
     }
     /** C:\a\B.exe -> tệp thật, không phân biệt hoa thường. */
-    private fun host(root: File, win: String): File? {
+    internal fun host(root: File, win: String): File? {
         if (win.length < 4 || !win.startsWith("C:\\", true)) return null
         var f = root
         for (p in win.substring(3).split('\\')) { if (p.isEmpty() || p == "." || p == "..") return null; f = File(f, p).takeIf { it.exists() } ?: f.listFiles()?.firstOrNull { it.name.equals(p, true) } ?: return null }

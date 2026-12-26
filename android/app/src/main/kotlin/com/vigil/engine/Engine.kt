@@ -15,6 +15,7 @@ object Engine {
     init { System.loadLibrary("vigilengine") }
     /** Chỉ để nạp thư viện sớm: nó giữ chỗ các địa chỉ cố định của Windows trước khi máy ảo Java lấy mất. */
     fun load() {}
+    @JvmStatic external fun builtin(name: String): Boolean
 
     // Tên và kiểu phải khớp bảng JNINativeMethod trong vigil_android.c; soat_jni.py so hai bên
     @JvmStatic external fun start(exe: String, args: Array<String>?, root: String, tmp: String, log: String?, options: String): Int

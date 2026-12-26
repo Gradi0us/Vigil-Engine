@@ -3,6 +3,7 @@
 #include "toi_uu.h"
 #include "bo_nho.h"
 #include <signal.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -181,6 +182,18 @@ int main(int argc, char **argv) {
     opt_begin(exe);
     begin();
     path_win(exe, win, sizeof(win));
+    // Cùng lối vào với msiexec do CreateProcess gọi.
+    if (strlen(exe) >= 4 && !strcasecmp(exe + strlen(exe) - 4, ".msi")) {
+        g_argc = argc - i + 2;
+        g_argv = calloc((size_t)g_argc + 1, sizeof *g_argv);
+        if (!g_argv) die("msiexec");
+        g_argv[0] = "msiexec.exe";
+        g_argv[1] = "/i";
+        g_argv[2] = win;
+        for (int k = i + 1; k < argc; k++) g_argv[k - i + 2] = argv[k];
+        cmdline_utf8 = command_line(g_argc, g_argv);
+        run(NULL, false, force_tso);
+    }
     g_argc = argc - i;
     g_argv = argv + i;
     g_argv[0] = win;
