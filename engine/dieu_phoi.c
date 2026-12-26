@@ -571,6 +571,40 @@ void frame_session(const char *exe) {
     role_refresh();
 }
 void frame_gpu_name(const char *name) { if (name && *name) { pthread_mutex_lock(&mu); snprintf(gpu_name, sizeof gpu_name, "%s", name); for (char *s = gpu_name; *s; s++) if (*s == '\n') *s = ' '; pthread_mutex_unlock(&mu); } }
+// VIGIL_AB="công_tắc[,công_tắc...]:giây" — tự tắt bật xen kẽ theo thứ tự tắt bật bật tắt ngay trong một lượt chơi, để cảnh, nhiệt và RAM
+// hai bên như nhau. Bỏ một phần tư đầu mỗi đoạn. Chỉ dùng cho công tắc đọc lúc chạy, không dùng cho thứ đã nằm trong mã dịch sẵn.
+static struct { int k[8], n, part, rounds; i64 span, from; double ms[2], cpu[2], all[2], all_cpu[2], g1, g2; u64 c[2], all_c[2]; i64 cpu_was; int tid; bool ready; } ab;
+static void ab_set(bool on) {
+    for (int i = 0; i < ab.n; i++) atomic_store_explicit(&vg_opt[ab.k[i]], on, memory_order_relaxed);
+    role_refresh();
+}
+static void ab_frame(double ms) { // giữ mu
+    if (!ab.ready) {
+        ab.ready = true; char b[256]; const char *e = getenv("VIGIL_AB"); if (!e || !*e) return;
+        snprintf(b, sizeof b, "%s", e); char *at = strrchr(b, ':'), *save = NULL; double sec = 6; if (at) { *at = 0; sec = atof(at + 1); }
+        for (char *w = strtok_r(b, ",", &save); w && ab.n < 8; w = strtok_r(NULL, ",", &save)) { int k = opt_find(w); if (k >= 0) ab.k[ab.n++] = k; else fprintf(stderr, "AB: không có công tắc %s\n", w); }
+        ab.span = (i64)((sec < .2 ? .2 : sec) * 1e9); ab.from = mono(); if (ab.n) ab_set(false);
+    }
+    if (!ab.n) return;
+    struct timespec t; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+    const i64 now = mono(), cpu = t.tv_sec * 1000000000ll + t.tv_nsec; const int tid = (int)syscall(SYS_gettid), on = ab.part == 1 || ab.part == 2;
+    if (tid == ab.tid && now - ab.from > ab.span / 4 && ms < 500) { ab.ms[on] += ms; ab.cpu[on] += (double)(cpu - ab.cpu_was) * 1e-6; ab.c[on]++; }
+    ab.cpu_was = cpu; ab.tid = tid;
+    if (now - ab.from < ab.span) return;
+    ab.from = now;
+    if (++ab.part == 4) {
+        ab.part = 0;
+        if (ab.c[0] && ab.c[1]) {
+            const double g = 1 - ab.ms[1] / (double)ab.c[1] / (ab.ms[0] / (double)ab.c[0]); ab.rounds++; ab.g1 += g; ab.g2 += g * g;
+            for (int i = 0; i < 2; i++) { ab.all[i] += ab.ms[i]; ab.all_cpu[i] += ab.cpu[i]; ab.all_c[i] += ab.c[i]; }
+            const double n = ab.rounds, m = ab.g1 / n, dev = n > 1 ? sqrt(fmax(0, ab.g2 - n * m * m) / (n - 1) / n) : 0;
+            fprintf(stderr, "AB vòng %d: tắt %.2f ms cpu %.2f | bật %.2f ms cpu %.2f | vòng này %+.1f%% | chung %+.1f%% ± %.1f\n", ab.rounds, ab.all[0] / (double)ab.all_c[0], ab.all_cpu[0] / (double)ab.all_c[0],
+                    ab.all[1] / (double)ab.all_c[1], ab.all_cpu[1] / (double)ab.all_c[1], g * 100, m * 100, dev * 200);
+        }
+        memset(ab.ms, 0, sizeof ab.ms); memset(ab.cpu, 0, sizeof ab.cpu); memset(ab.c, 0, sizeof ab.c);
+    }
+    ab_set(ab.part == 1 || ab.part == 2);
+}
 void frame_present(void) {
     if (timing_present) timing_present();
     if (!led) return;
@@ -584,6 +618,7 @@ void frame_present(void) {
         const double ms = to_ms(now - last_at);
         tally(ms, to_ms(v[NHIP_GPU_WAIT]), to_ms(v[NHIP_GPU_BUSY]), subs);
         if (opt_on(OPT_SYNC_LEAD)) lead_frame(ms);
+        ab_frame(ms);
     }
     last_at = now;
     nhip_open(led, f + 1, now);
@@ -643,7 +678,7 @@ i64 frame_next_time(i64 now, i64 period) {
 
 void frame_report(FILE *f) {
     pthread_mutex_lock(&role_mu);
-    fprintf(f, "nhip.vai: tầng %s, CHINH tid=%d, đổi luồng %u, đổi nhân %u\n",
+    fprintf(f, "nhip.vai: tầng %s, CHINH tid=%d, đổi luồng %u, nhân đỉnh %d\n",
             tier_text, primary.current, primary.changes, fastest);
     pthread_mutex_unlock(&role_mu);
     opt_unit(OPT_SYNC_PACE, "µs giữ khung");
