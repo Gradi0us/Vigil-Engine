@@ -96,6 +96,27 @@ object Store {
     fun setFast(c: Context, on: Boolean) { prefs(c).edit().putBoolean("cao", on).apply() }
     fun optString(c: Context): String = (if (fast(c)) listOf("cao") else emptyList()).plus(prefs(c).all.keys.filter { it.startsWith("opt.") }.sorted().joinToString(";") { if (it == "opt.gpu.astc") "gpu.astc=${compression(c)}" else "${it.substring(4)}=${prefs(c).getString(it, "0")}" }).filter { it.isNotEmpty() }.joinToString(";")
 
+    const val RAM = "VIGIL_RAM_MB"
+    const val PAGE = "VIGIL_PAGE_MB"
+    const val CACHE = "VIGIL_PAGE_CACHE_MB"
+    val memoryKeys = listOf(RAM, PAGE, CACHE)
+    fun memory(c: Context, key: String) = prefs(c).getInt(key, 0)
+    fun memoryMax(info: android.app.ActivityManager.MemoryInfo): Int {
+        val keep = maxOf(info.threshold, info.totalMem / 10, 1L shl 30)
+        return ((info.totalMem - keep).coerceAtLeast(0L) shr 20).toInt().coerceAtMost(65536)
+    }
+    fun setMemory(c: Context, key: String?, value: Int = 0) {
+        val edit = prefs(c).edit()
+        if (key == null) memoryKeys.forEach { edit.remove(it) } else edit.putInt(key, value)
+        if (key == PAGE || key == RAM && value > 0) edit.remove("opt.mem.odia")
+        edit.apply()
+        // deskRun dùng execv nên phải cập nhật cả môi trường màn hình nền đang mở.
+        val current = env(c)
+        for (name in memoryKeys) try {
+            android.system.Os.setenv(name, current[name] ?: "0", true)
+        } catch (e: android.system.ErrnoException) { android.util.Log.w("Vigil", name, e) }
+    }
+
     /** Biến môi trường cho một lần chạy. Phần gõ tay đứng sau nên thắng. */
     fun env(c: Context): LinkedHashMap<String, String> {
         val e = LinkedHashMap<String, String>()
@@ -107,6 +128,11 @@ object Store {
         e["VIGIL_STATS"] = "1"
         val info = android.app.ActivityManager.MemoryInfo()
         c.getSystemService(android.app.ActivityManager::class.java).getMemoryInfo(info)
+        val ram = memory(c, RAM).coerceIn(0, memoryMax(info))
+        val page = memory(c, PAGE)
+        if (ram > 0) e[RAM] = ram.toString()
+        if (page != 0) e[PAGE] = page.toString()
+        if (page != -1 && memory(c, CACHE) > 0) e[CACHE] = memory(c, CACHE).toString()
         e["VIGIL_LOW_BYTES"] = info.threshold.toString()
         optString(c).takeIf { it.isNotEmpty() }?.let { e["VIGIL_OPT"] = it }
         for (w in extra(c).split(' ', '\n')) { val at = w.indexOf('='); if (at > 0 && !w.startsWith("--")) w.substring(0, at).let { k -> e[k] = if (k == "VIGIL_OPT" && e[k] != null) e[k] + ";" + w.substring(at + 1) else w.substring(at + 1) } }

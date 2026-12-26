@@ -139,6 +139,9 @@ void optics_frame(OpticsAuto *a, double gpu_ms, bool generated, bool compiled);
     X(GPU_CLEAR,   "gpu.xoa",      0, 0, "xoá UAV bằng mẫu bit trực tiếp") \
     X(MEM_PAGES, "mem.capdan", 0, 0, "cấp dần heap buffer DEFAULT nếu GPU hỗ trợ sparse alias") \
     X(GPU_BC_FILE, "gpu.bctep", 0, 0, "chuyển bản BC gốc D3D12 ra tệp sau khi thu hồi lệnh") \
+    X(MEM_LIMIT, "mem.tran", 0, 0, "trần RAM thật của tiến trình") \
+    X(MEM_PAGE, "mem.ramao", 0, 0, "dung lượng RAM ảo riêng") \
+    X(MEM_CACHE, "mem.demao", 0, 0, "đệm trang RAM ảo") \
     X(GPU_BC_COLD, "gpu.bcnguoi",  0, 0, "giữ BC gốc trong RAM thường tới khi sửa hoặc chép giữa hai ảnh")
 enum {
 #define X(id, name, def, live, what) OPT_##id,
@@ -146,6 +149,7 @@ enum {
 #undef X
     OPT_COUNT
 };
+extern int opt_ram_mb, opt_page_mb, opt_cache_mb;
 extern _Atomic u8 vg_opt[OPT_COUNT];              // gpu.astc có bốn mức, còn lại 0/1
 extern _Atomic u64 vg_opt_hits[OPT_COUNT], vg_opt_gain[OPT_COUNT]; // số lần dùng tới, và lượng tiết kiệm (đơn vị do nơi đếm tự chọn, ghi bằng opt_unit)
 static inline u8 opt_compression(void) {

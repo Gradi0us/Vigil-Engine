@@ -309,6 +309,7 @@ static void adapter_desc(const Adapter *a, void *out, int ver) { // DXGI_ADAPTER
         if (tight(v)) { RamInfo r; ram_info(&r); if (r.total / 4 && d.vram > r.total / 4) d.vram = r.total / 4; }
         for (u32 i = 0; own && i < v->mem.memoryHeapCount; i++) if (!(v->mem.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)) d.shared += v->mem.memoryHeaps[i].size;
     } else { a2w("Vigil Basic Display", -1, d.name, 128); d.flags = 2; }
+    if (ram_limit()) { d.vram = MIN(d.vram, ram_limit() / 2); d.shared = MIN(d.shared, ram_limit() / 2); }
     if (a->warp) { memset(d.name, 0, sizeof d.name); a2w("Microsoft Basic Render Driver", -1, d.name, 128); d.vendor = 0x1414; d.device = 0x8c; d.low = LUID_WARP; d.flags = 2; } // DXGI_ADAPTER_FLAG_SOFTWARE: chương trình nhận ra bằng các số này
     memcpy(out, &d, ver == 0 ? 304 : ver == 1 ? 312 : 320);
 }
@@ -338,7 +339,7 @@ static u64 local_budget(Dev *d) { // máy có VK_EXT_memory_budget thì hỏi th
         u64 allowed = dvk_memory_used() + ram_room(&r) / 2;
         if (r.total && allowed < budget) budget = allowed;
     }
-    return budget;
+    return ram_gpu_budget(budget);
 }
 M(adp, QueryVideoMemoryInfo) {
     u64 *o = P(u64, 3); Dev *d = dev_get(); u64 budget = 0, used = 0;
@@ -349,6 +350,7 @@ M(adp, QueryVideoMemoryInfo) {
         RamInfo r; ram_info(&r); u64 cap = ram_room(&r) / 2;
         if (cap < budget) budget = cap;
     }
+    if (U32(2)) budget = ram_gpu_budget(budget);
     o[0] = budget; o[1] = used; o[2] = budget / 2; o[3] = U32(2) ? 0 : P(Adapter, 0)->reserve;
     return D3D_OK;
 }
