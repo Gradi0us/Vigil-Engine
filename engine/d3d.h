@@ -69,6 +69,7 @@ typedef struct Dev {
     DVK_INSTANCE(X) DVK_DEVICE(X) DVK_OPTIONAL(X)
 #undef X
 } Dev;
+void gpu_mark(Dev *d, VkCommandBuffer cb, u32 api, u64 draw, u64 shader);
 Dev *dev_get(void);                                 // tạo ở lần gọi đầu, dùng chung cả tiến trình; NULL nếu máy không có Vulkan 1.3 (hoặc 1.2 kèm đủ phần mở rộng)
 void clip_install(Dev *d);                          // d3d_clip.c: bù clip và cull distance khi GPU không có
 bool dev_ext(const Dev *d, const char *name);       // phần mở rộng đã bật

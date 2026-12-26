@@ -58,6 +58,9 @@ void *gui_native_window(u64 hwnd) __attribute__((weak)); void gui_native_release
 static PFN_vkGetInstanceProcAddr gipa;
 static Dev the_dev, *ready;
 static pthread_once_t dev_once = PTHREAD_ONCE_INIT;
+#include "nhip_man.h"
+static PFN_vkGetPastPresentationTimingGOOGLE man_past;
+static PFN_vkGetRefreshCycleDurationGOOGLE man_cycle;
 static const char *enabled[96]; static u32 enabled_n;
 static bool have_surface;
 
@@ -201,6 +204,8 @@ static PFN_vkVoidFunction dev_proc(Dev *d, const char *name) { // tên lõi, r�
 }
 static int gpu_rank(VkPhysicalDeviceType t) { return t == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 4 : t == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 3 : t == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU ? 2 : t == VK_PHYSICAL_DEVICE_TYPE_CPU ? 1 : 0; }
 
+#include "gpu_vet.inc"
+
 static bool lib_open(void) {
     const char *own = getenv("VIGIL_VULKAN"); void *l = own && *own ? dlopen(own, RTLD_NOW | RTLD_LOCAL) : NULL;
     if (!l) l = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
@@ -343,12 +348,34 @@ static void dev_open(void) {
     const char *st = getenv("VIGIL_STATS"); static VkPhysicalDeviceDeviceMemoryReportFeaturesEXT mf = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEVICE_MEMORY_REPORT_FEATURES_EXT, .deviceMemoryReport = VK_TRUE }; static VkDeviceDeviceMemoryReportCreateInfoEXT mr = { .sType = VK_STRUCTURE_TYPE_DEVICE_DEVICE_MEMORY_REPORT_CREATE_INFO_EXT, .pNext = &mf, .pfnUserCallback = drv_note };
     if (st && *st == '1' && ext_in(e, n, "VK_EXT_device_memory_report") && enabled_n < LEN(enabled)) { enabled[enabled_n++] = "VK_EXT_device_memory_report"; drv_on = true; }
     if (!have_surface) for (u32 i = 0; i < enabled_n; i++) if (!strcmp(enabled[i], "VK_KHR_swapchain")) enabled[i] = enabled[--enabled_n];
+    const u32 original_n = enabled_n;
+    void *original_features = fe.f2.pNext;
+#ifdef VK_EXT_device_fault
+    VkPhysicalDeviceFaultFeaturesEXT fault = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT };
+    if (opt_on(OPT_GPU_VET) && ext_in(e, n, "VK_EXT_device_fault") && enabled_n < LEN(enabled)) {
+        VkPhysicalDeviceFeatures2 query = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &fault };
+        d->vkGetPhysicalDeviceFeatures2(d->phys, &query);
+        if (fault.deviceFault) {
+            enable("VK_EXT_device_fault");
+            fault.deviceFaultVendorBinary = VK_FALSE;
+            fault.pNext = fe.f2.pNext;
+            fe.f2.pNext = &fault;
+        }
+    }
+#endif
+    if (opt_on(OPT_SYNC_MAN) && dev_ext(d, "VK_KHR_swapchain") && ext_in(e, n, "VK_GOOGLE_display_timing"))
+        enable("VK_GOOGLE_display_timing");
     free(e);
     if (!d->f13.dynamicRendering || !d->f13.synchronization2 || !d->f12.timelineSemaphore || !d->f12.hostQueryReset) { why = "driver Vulkan quá cũ (cần 1.3, hoặc 1.2 kèm dynamic rendering và synchronization2)"; goto out; }
     const float one[4] = { 1, .5f, .5f, .5f }; VkDeviceQueueCreateInfo q[16]; const u32 qn = queues_plan(d, q, one);
     VkDeviceCreateInfo i = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &fe.f2, .queueCreateInfoCount = qn, .pQueueCreateInfos = q, .enabledExtensionCount = enabled_n, .ppEnabledExtensionNames = enabled };
     if (drv_on) { mf.pNext = (void *)i.pNext; i.pNext = &mr; }
     VkResult r = d->vkCreateDevice(d->phys, &i, NULL, &d->h);
+    fe.f2.pNext = original_features;
+    if (r && enabled_n != original_n && (r == VK_ERROR_EXTENSION_NOT_PRESENT || r == VK_ERROR_FEATURE_NOT_PRESENT)) {
+        i.enabledExtensionCount = enabled_n = original_n;
+        r = d->vkCreateDevice(d->phys, &i, NULL, &d->h);
+    }
     if (r) { why = "driver Vulkan từ chối tạo thiết bị"; log_api("vkCreateDevice: %d", r); goto out; }
 #define X(n) if (!(d->n = (PFN_##n)dev_proc(d, #n))) { why = "driver Vulkan thiếu hàm " #n; goto out; }
     DVK_DEVICE(X)
@@ -356,6 +383,10 @@ static void dev_open(void) {
 #define X(n) d->n = (PFN_##n)d->vkGetDeviceProcAddr(d->h, #n);
     DVK_OPTIONAL(X)
 #undef X
+    if (dev_ext(d, "VK_GOOGLE_display_timing")) {
+        man_past = (PFN_vkGetPastPresentationTimingGOOGLE)d->vkGetDeviceProcAddr(d->h, "vkGetPastPresentationTimingGOOGLE");
+        man_cycle = (PFN_vkGetRefreshCycleDurationGOOGLE)d->vkGetDeviceProcAddr(d->h, "vkGetRefreshCycleDurationGOOGLE");
+    }
     d->f11.pNext = d->f12.pNext = d->f13.pNext = NULL;
     d->vkGetDeviceQueue(d->h, d->family, 0, &d->queue);
     for (int k = 1; k < 3; k++) if (side_q[k].on) { d->vkGetDeviceQueue(d->h, side_q[k].family, side_q[k].index, &side_q[k].q); pthread_mutex_init(&side_q[k].own, NULL); side_q[k].mu = side_q[k].q == d->queue ? &d->queue_mu : &side_q[k].own; side_q[k].on = side_q[k].q != VK_NULL_HANDLE; }
@@ -369,6 +400,7 @@ static void dev_open(void) {
         map_align = pp.align; if (map_align && map_align <= 65536) map_at = (PFN_vkMapMemory2KHR)d->vkGetDeviceProcAddr(d->h, "vkMapMemory2KHR");
     }
     ram_trimmer("khối GPU trống", 10, mem_trimmer, d);
+    if (opt_on(OPT_GPU_VET)) vet_install(d);
     bc_install(d); clip_install(d);
     formats_patch(d);
     cache_open(d);
@@ -806,6 +838,7 @@ struct Swap {
     u64 head, tail; bool threaded, quit, gone; VkResult lost; // head: khung sẽ nộp kế tiếp, tail: khung cũ nhất chưa hiện
     u32 *px; size_t px_n; u64 due; void (*told)(void *); void *who;
     // đường swapchain của driver
+    Man man;
     void *window; bool native; VkSurfaceKHR surface; VkSwapchainKHR chain; VkImage img[IMAGES]; VkSemaphore done[IMAGES]; u32 img_n, cw, ch; VkFormat cfmt; int cinterval; bool clinear, stale; VkSurfaceTransformFlagBitsKHR cturn; VkImage mid; GpuMem midmem; // clinear: ảnh nguồn đọc ra ánh sáng tuyến tính, nên đích phải là dạng sRGB. mid: ảnh sRGB trung gian khi surface không có dạng đó
 };
 
@@ -910,9 +943,12 @@ static VkResult frame_room(Dev *d, Frame *f, u64 need) {
     return 0;
 }
 static void sleep_until(u64 t) { struct timespec w = { (time_t)(t / 1000000000), (long)(t % 1000000000) }; while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &w, NULL) == EINTR) {} }
-static void pace(int interval) { // nhip.deu: giãn đều lúc đưa khung lên. Đang chụp theo số khung thì thôi
+static bool pacing(int interval) {
     static int shot = -1; if (shot < 0) shot = getenv("VIGIL_SHOT") != NULL;
-    if (interval <= 0 || shot) return;
+    return interval > 0 && !shot;
+}
+static void pace(int interval) {
+    if (!pacing(interval)) return;
     const i64 t = (i64)now_ns(), at = frame_next_time(t, 16666667ll * interval); if (at > t && at - t < 1000000000) sleep_until((u64)at);
 }
 static void frame_show(Swap *s, Frame *f) { // chạy trên luồng trình; khung này không ai khác đụng tới
@@ -976,7 +1012,32 @@ static bool window_open(Swap *s) {
     return s->native = true;
 }
 #include "d3d_net.inc"
+static bool man_read(Swap *s) {
+    Man *m = &s->man;
+    if (!man_past || !man_cycle) return false;
+    if (!m->refresh || !(m->id % 60)) {
+        VkRefreshCycleDurationGOOGLE v;
+        if (vet_check(man_cycle(s->d->h, s->chain, &v), "refresh") || !v.refreshDuration || v.refreshDuration > 100000000) {
+            m->last = m->refresh = 0;
+            return false;
+        }
+        if (v.refreshDuration != m->refresh) m->last = 0;
+        m->refresh = v.refreshDuration;
+    }
+    VkPastPresentationTimingGOOGLE v[32];
+    u32 count = LEN(v);
+    if (vet_check(man_past(s->d->h, s->chain, &count, v), "timing") < 0) { m->last = 0; return false; }
+    for (u32 j = 0; j < count; ++j) {
+        u64 t = v[j].actualPresentTime;
+        if (t <= m->last) continue;
+        if (m->last) man_sample(t - m->last, m->refresh);
+        m->last = t;
+    }
+    return true;
+}
 static void chain_drop(Swap *s, bool whole) {
+    if (s->chain && s->man.id) man_read(s);
+    s->man = (Man){0};
     Dev *d = s->d;
     if (s->chain) { pthread_mutex_lock(&d->queue_mu); d->vkQueueWaitIdle(d->queue); pthread_mutex_unlock(&d->queue_mu); net_drop(d, &s->net); d->vkDestroySwapchainKHR(d->h, s->chain, NULL); s->chain = VK_NULL_HANDLE; }
     for (u32 i = 0; i < s->img_n; i++) if (s->done[i]) { d->vkDestroySemaphore(d->h, s->done[i], NULL); s->done[i] = VK_NULL_HANDLE; }
@@ -1073,7 +1134,19 @@ static VkResult present_driver(Swap *s, VkImage src, VkImageLayout layout, VkFor
     if ((r = d->vkEndCommandBuffer(f->cmd)) || (r = submit(d, f->cmd, f->got, s->done[at], f->fence, draw))) return r;
     f->busy = true; s->head++; s->tail = s->head;
     VkPresentInfoKHR p = { .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1, .pWaitSemaphores = &s->done[at], .swapchainCount = 1, .pSwapchains = &s->chain, .pImageIndices = &at };
-    MARK("trinh: da nop lenh chep", 0, 0); pace(interval); MARK("trinh: het gian nhip", interval, 0); pthread_mutex_lock(&d->queue_mu); r = d->vkQueuePresentKHR(d->queue, &p); pthread_mutex_unlock(&d->queue_mu);
+    MARK("trinh: da nop lenh chep", 0, 0);
+    VkPresentTimeGOOGLE when = {0};
+    VkPresentTimesInfoGOOGLE times = { VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, NULL, 1, &when };
+    if (man_read(s)) {
+        when.presentID = ++s->man.id;
+        if (pacing(interval)) {
+            i64 now = (i64)now_ns();
+            when.desiredPresentTime = man_target(&s->man, now, frame_next_time(now, (i64)s->man.refresh * interval));
+        }
+        p.pNext = &times;
+        opt_count(OPT_SYNC_MAN, 0);
+    } else pace(interval);
+    MARK("trinh: het gian nhip", interval, 0); pthread_mutex_lock(&d->queue_mu); r = d->vkQueuePresentKHR(d->queue, &p); pthread_mutex_unlock(&d->queue_mu);
     if (r == VK_ERROR_OUT_OF_DATE_KHR || (r == VK_SUBOPTIMAL_KHR && chain_moved(s))) s->stale = true;
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) r = 0;
     if (!r && s->told) s->told(s->who); // vkAcquireNextImageKHR đã giữ nhịp
@@ -1155,7 +1228,7 @@ u32 swap_present_image(Swap *s, VkImage src, VkImageLayout layout, VkFormat fmt,
     cache_tick(s->d, false); frame_present();
     VkResult r = s->surface ? present_driver(s, src, layout, fmt, w, h, interval, (u32)ww, (u32)wh, sampled, samples) : present_copy(s, src, layout, fmt, w, h, interval);
     fp_leave(fp);
-    if (r) log_api("swap_present: %d", r);
+    if (r) { vet_check(r, "present"); log_api("swap_present: %d", r); }
     return r == 0 ? D3D_OK : r == VK_ERROR_DEVICE_LOST ? DXGI_ERROR_DEVICE_REMOVED : r == VK_ERROR_OUT_OF_HOST_MEMORY || r == VK_ERROR_OUT_OF_DEVICE_MEMORY ? E_OUTOFMEMORY : DXGI_ERROR_INVALID_CALL;
 }
 void swap_wait_latency(Swap *s, int frames) {

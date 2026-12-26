@@ -187,7 +187,7 @@ typedef struct { u32 ver, flags; u32 np, nr, ns; RsParam *p; RsRange *r; u32 (*s
 typedef struct Root { Com o; Key key; RootDesc d; u32 want, nspill, block; _Atomic int used; u32 push_size; VkPipelineLayout layout; VkDescriptorSetLayout statics; VkDescriptorPool pool; VkDescriptorSet set; } Root;
 typedef struct Pipe { struct Pipe *next; Key key; VkPipeline h; _Atomic int refs, state; struct Build *job; } Pipe; // pipeline Vulkan thật; nhiều PSO giống hệt nhau dùng chung một cái. state: xem P_*
 enum { P_WAIT, P_BUSY, P_READY, P_BAD };
-typedef struct Pso { Com o; Root *root; Pipe *pp; bool compute, uav, mesh, solid; u32 local_reg, stages; u32 nrt; bool depth; u32 topo_type, patch; bool cut, bounds, so; u32 so_stride[4]; VkFormat rt[8], ds; u32 threads; bool discard; } Pso;
+typedef struct Pso { Com o; u64 vet_shader; Root *root; Pipe *pp; bool compute, uav, mesh, solid; u32 local_reg, stages; u32 nrt; bool depth; u32 topo_type, patch; bool cut, bounds, so; u32 so_stride[4]; VkFormat rt[8], ds; u32 threads; bool discard; } Pso;
 typedef struct Sig { Com o; u32 stride, kind, off; Root *root; u32 npat, pat[16][4]; bool wide; u64 generated; u32 stages, nargs, args[32][4]; } Sig; // wide: có đổi vertex, index buffer hay địa chỉ root: CPU tự đọc tham số rồi gọi từng lệnh. // pat: {chỗ trong tham số gián tiếp, tham số root, ô đầu, số ô} tính bằng dword
 typedef struct Blob { Com o; u64 n; u8 *p; } Blob;
 typedef struct Deser { Com o; void *d10, *d11; u32 ver; } Deser;
@@ -1142,7 +1142,7 @@ static u32 pso_graphics(Device *dev, const PsoDesc *in, Pso **out) {
         if (!w) w = dxbc_chunk(g->ps.p, g->ps.n, "SHDR", &bytes);
         if (w && !((uintptr_t)w & 3)) p->local_reg = tile_shader((const u32 *)w, bytes / 4);
     }
-    int mesh_at = -1; for (int k = 0; k < 5 && good; k++) { if (!code[k]->p || !code[k]->n) continue; key.a += (u64)k + 1; mod[k] = shader_make(dev, code[k], p->root, k == last ? &g->so : NULL, k == 4 && dual, st[k], k == 4 && g->samples > 1 ? g->samples : 0, k == 4 && p->mesh && mesh_at >= 0 && dxil_prim_mask ? dxil_prim_mask(code[k]->p, code[k]->n, &mod[mesh_at]->s) : 0, &key); if (mod[k] && st[k] == SH_MS) mesh_at = k; if (!mod[k]) { good = false; break; } B->mod[B->nmod++] = mod[k]; sh[k] = &mod[k]->s; p->uav |= mod[k]->uav; B->si[n++] = VKS(VkPipelineShaderStageCreateInfo, PIPELINE_SHADER_STAGE_CREATE_INFO), .stage = vs[k], .module = mod[k]->m, .pName = "main" }; }
+    int mesh_at = -1; for (int k = 0; k < 5 && good; k++) { if (!code[k]->p || !code[k]->n) continue; key.a += (u64)k + 1; mod[k] = shader_make(dev, code[k], p->root, k == last ? &g->so : NULL, k == 4 && dual, st[k], k == 4 && g->samples > 1 ? g->samples : 0, k == 4 && p->mesh && mesh_at >= 0 && dxil_prim_mask ? dxil_prim_mask(code[k]->p, code[k]->n, &mod[mesh_at]->s) : 0, &key); if (mod[k] && st[k] == SH_MS) mesh_at = k; if (!mod[k]) { good = false; break; } if (opt_on(OPT_GPU_VET) && (!p->vet_shader || k == 4)) p->vet_shader = mod[k]->key.a; B->mod[B->nmod++] = mod[k]; sh[k] = &mod[k]->s; p->uav |= mod[k]->uav; B->si[n++] = VKS(VkPipelineShaderStageCreateInfo, PIPELINE_SHADER_STAGE_CREATE_INFO), .stage = vs[k], .module = mod[k]->m, .pName = "main" }; }
 
     // Đầu vào đỉnh: khớp tên và số ngữ nghĩa với chữ ký của VS
     VkVertexInputAttributeDescription *at = B->at; VkVertexInputBindingDescription *bd = B->bd; VkVertexInputBindingDivisorDescriptionEXT *dv = B->dv; u32 na = 0, nb = 0, ndv = 0, next[32] = { 0 };
@@ -1276,6 +1276,7 @@ typedef struct List {
     struct { VkRect2D sc[16]; u32 n; } clips[8];
     bool stats, tile; TileStats tally;
     u32 previous[8], source[8], prev_w, prev_h; u64 stored[10]; u32 saved_id[10]; bool counted;
+    u64 vet_draw;
     struct { int op; u64 a[8]; } draws[8]; u32 ndraw;
     Desc next_rt[8], next_ds; u32 next_n; bool change;
     Res *discard, *kill; u64 kill_view; u32 kill_aspect;
@@ -1390,7 +1391,9 @@ static void end_pass_at(List *l, int line, int cut) { // line: chỗ gọi, đ�
     MARK("het pass", line, 0);
     VKL;
     if (l->xfb_on) { VkBuffer b[4]; VkDeviceSize o[4]; u32 n = 0; for (; n < l->nso; n++) { b[n] = (VkBuffer)l->so[n].cbuf; o[n] = l->so[n].coff; } v->vkCmdEndTransformFeedbackEXT(l->cb, 0, n, b, o); l->xfb_on = false; }
-    v->vkCmdEndRendering(l->cb); l->narrow = false; l->in_pass = false; l->att_dirty = true; if (l->tile && l->bss) bar_flush(l); if (l->nlate) late_run(l);
+    v->vkCmdEndRendering(l->cb);
+    if (opt_on(OPT_GPU_VET)) gpu_mark(v, l->cb, 0, 0, 0);
+    l->narrow = false; l->in_pass = false; l->att_dirty = true; if (l->tile && l->bss) bar_flush(l); if (l->nlate) late_run(l);
 }
 static VkRenderingAttachmentInfo attach(const Desc *d, VkAttachmentLoadOp load, const VkClearValue *cv) {
     VkRenderingAttachmentInfo a = VKS(VkRenderingAttachmentInfo, RENDERING_ATTACHMENT_INFO), .imageView = (VkImageView)d->h, .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = load, .storeOp = VK_ATTACHMENT_STORE_OP_STORE }; if (cv) a.clearValue = *cv; return a;
@@ -1478,6 +1481,7 @@ static void begin_pass(List *l, u32 nrt, bool depth) {
     }
     if (l->stats) { tile_pass(l, &i, l->rt, &l->ds, -1); l->counted = false; }
     i.flags = l->join_flags;
+    if (opt_on(OPT_GPU_VET)) gpu_mark(v, l->cb, 12, l->vet_draw + 1, l->pso ? l->pso->vet_shader : 0);
     v->vkCmdBeginRendering(l->cb, &i); l->npend = 0; l->in_pass = true; l->pass_nrt = nrt; l->pass_ds = depth;
 }
 static void bind_static(List *l, int comp, u32 at) {
@@ -1536,6 +1540,7 @@ static bool prep_draw(List *l, bool indexed) {
         v->vkCmdBindTransformFeedbackBuffersEXT(l->cb, 0, n, b, o, z); v->vkCmdBeginTransformFeedbackEXT(l->cb, 0, n, cb, co); l->xfb_on = true;
     }
     if (l->stats && p->local_reg && !l->counted) tile_local(l, p);
+    if (opt_on(OPT_GPU_VET)) l->vet_draw++;
     return true;
 }
 static bool prep_dispatch(List *l) {
@@ -2275,7 +2280,7 @@ static void list_state(List *l, Pso *pso) {
 }
 static void rec_free(List *l) { for (Rec *r = l->rec, *n; r; r = n) { n = r->next; free(r); } l->rec = NULL; l->rec_tail = &l->rec; }
 static u32 list_open(List *l, Alloc *a, Pso *pso) {
-    l->joinable = !l->type && opt_on(OPT_GPU_JOIN);
+    l->joinable = !l->type && opt_on(OPT_GPU_JOIN) && !opt_on(OPT_GPU_VET);
     l->suspend_cb = l->resume_cb = l->middle_cb = VK_NULL_HANDLE;
     l->area = opt_on(OPT_GPU_AREA) && l->o.dev->d->area_grid;
     l->planned = (DrawArea){ 0 }; l->narrow = false;

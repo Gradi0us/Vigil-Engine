@@ -916,6 +916,49 @@ static int x87_one(u64 seed, bool loud) {
     }
     return ok;
 }
+// FNOP dịch thẳng, FNCLEX đi qua C nhưng chỉ xóa cờ.
+static int bench_x87(void) {
+    static const char *const names[] = {"fnop", "fnclex", "fsin", "fcos", "fpatan"};
+    static const int ops[] = {0xd9d0, 0xdbe2, 0xd9fe, 0xd9ff, 0xd9f3};
+    static Cpu a, b;
+    const double xy[] = {0.625, 0.375};
+    enum { UNROLL = 32, RUNS = 256 };
+    double ns[5];
+    for (int k = 0; k < 5; k++) {
+        start_at = p = code_at;
+        for (int i = 0; i < UNROLL; i++) {
+            x_mem(0xdd, 0, 8);
+            x_mem(0xdd, 0, 0);
+            b1(ops[k] >> 8); b1(ops[k] & 255);
+            x_mem(0xdd, 3, 32 + 8 * i);
+            if (k != 4) B("\xdd\xd8");
+        }
+        B("\xff\x25"); b4((i64)p + 4); memcpy(p, &END, 8); p += 8; code_at = p;
+        memset(&base, 0, sizeof base); x87_reset(&base);
+        base.fcw = 0x27f; base.mxcsr = 0x1f80; base.rip = (u64)start_at;
+        base.r[RBX] = (u64)data + MID; base.r[RSP] = (u64)data + 512;
+        memcpy(data + MID, xy, sizeof xy);
+        a = b = base;
+        run_interp(&a);
+        memcpy(after, data + MID + 32, 8 * UNROLL);
+        memset(data + MID + 32, 0, 8 * UNROLL);
+        run_jit(&b); x87_slow(&b);
+        if (a.rip != END || b.rip != END || a.ftop != b.ftop || a.ftag != b.ftag ||
+            memcmp(after, data + MID + 32, 8 * UNROLL)) return 1;
+        ns[k] = 1e30;
+        for (int j = 0; j < 5; j++) {
+            struct timespec t, u;
+            clock_gettime(CLOCK_MONOTONIC, &t);
+            for (int i = 0; i < RUNS; i++) { b = base; run_jit(&b); }
+            clock_gettime(CLOCK_MONOTONIC, &u);
+            double dt = ((u.tv_sec - t.tv_sec) * 1e9 + (u.tv_nsec - t.tv_nsec)) / (RUNS * UNROLL);
+            if (dt < ns[k]) ns[k] = dt;
+        }
+        printf("%s %.2f ns\n", names[k], ns[k]);
+    }
+    printf("x87 C (FNCLEX - FNOP) ~%.2f ns\n", ns[1] - ns[0]);
+    return 0;
+}
 int main(int argc, char **argv) {
     decode_init(); rng = 88172645463325252ull;
     snprintf(vg_root, sizeof vg_root, "%s", getenv("VIGIL_ROOT") ? getenv("VIGIL_ROOT") : "/tmp");
@@ -948,6 +991,7 @@ int main(int argc, char **argv) {
         if (getenv("TACH")) atomic_store(&vg_opt[OPT_CPU_SPLIT], 1);
         if (!jit_init()) die("jit_init hỏng");
         if (single) {
+            if (proc == 6 && argc == 4 && !strcmp(argv[3], "trig")) return bench_x87();
             if (!strcmp(argv[1], "bench")) { bench(); return 0; }
             if (argc > 4) code_at += strtoull(argv[4], NULL, 0); // độ lệch của mã trong vùng, khi lỗi phụ thuộc địa chỉ
             if (argc > 3) { u64 seed = strtoull(argv[3], NULL, 0); tso = seed >> 10 & 1; int r = proc == 6 ? x87_one(seed, true) : one(seed, true); if (proc == 6) show(); printf("%s\n", r < 0 ? "bỏ" : r ? "đúng" : "SAI"); return r == 0; }

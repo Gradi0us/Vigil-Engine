@@ -919,7 +919,9 @@ static void end_pass(GCtx *g) {
     if (!g->pass.open) return;
     if (g->pass.so) so_stop(g);
     for (int k = 0; k < 7; k++) seg_end(g, k);
-    g->narrow = false; g->pass.open = false; g->d->vkCmdEndRendering(cb_of(g, MAIN)); g->dres = 0x3f; g->vres = true;
+    g->narrow = false; g->pass.open = false; g->d->vkCmdEndRendering(cb_of(g, MAIN));
+    if (opt_on(OPT_GPU_VET)) gpu_mark(g->d, cb_of(g, MAIN), 0, 0, 0);
+    g->dres = 0x3f; g->vres = true;
     if (g->pass.split) { bars_flush(g, BEF); if (g->bef) g->d->vkEndCommandBuffer(g->bef); g->bef = VK_NULL_HANDLE; }
     if (g->pass.guess >= 0) { Guess *q = &g->guess[g->pass.guess]; q->last = g->l->cur; if (g->pass.grown) opt_count(OPT_GPU_MERGE, 1); else q->score -= 2; } // đoán trật thì thôi mở sẵn cho tới khi thấy lại vài lần
     for (int k = 0; k < 8; k++) { drop(g->pass.rt[k]); g->pass.rt[k] = NULL; }
@@ -984,6 +986,10 @@ static bool begin_pass(GCtx *g) {
     if (memcmp(&fm, &g->pass.fm, sizeof fm)) { g->pass.fm = fm; g->dirty |= D_PIPE; }
     if (g->planned.any && samples == 1 && (nrt || dv))
         g->narrow = area_apply(g->d, &i, g->planned, fm.rt, fm.depth, fm.stencil);
+    if (opt_on(OPT_GPU_VET)) {
+        GShader *sh = g->s.sh[SH_PS] ? g->s.sh[SH_PS] : g->s.sh[SH_VS];
+        gpu_mark(g->d, cb_of(g, MAIN), 11, g->st.draws + 1, sh ? sh->hash : 0);
+    }
     g->d->vkCmdBeginRendering(cb_of(g, MAIN), &i); g->st.passes++;
     g->pass.open = true; g->pass.nrt = nrt; g->pass.id++; g->pass.w = w; g->pass.h = h; g->pass.layers = layers; g->pass.samples = samples; g->dirty |= D_VP | D_SC | D_DEPTH | D_PIPE; g->dirty &= ~(u32)D_TARGETS;
     return true;

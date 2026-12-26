@@ -20,6 +20,8 @@ extern _Atomic u8 image_level[IMAGE_COUNT];
 bool image_set(const char *name, int level);
 
 #define OPTS(X) \
+    X(GPU_VET,     "gpu.vet",      0, 0, "ghi pass GPU khi mất thiết bị") \
+    X(SYNC_MAN,    "nhip.man",     0, 0, "hẹn khung theo giờ hiển thị Vulkan") \
     X(WOW_BUFFER, "wow.buffer", 0, 0, "chỉ chép phần buffer Direct3D 10/11 đã đổi khi Unmap x86") \
     X(SYS_SERVICES, "he.dichvu",   0, 0, "AUTO_START") \
     X(CPU_CACHE,   "cpu.cache",    1, 0, "lưu mã đã dịch ra đĩa, lần sau khỏi dịch lại") \
@@ -111,6 +113,7 @@ void gate_init(void);                             // trước khi có luồng th
 void stop_fence(void);
 int opt_find(const char *name);                   // -1 nếu không có
 void opt_report(FILE *f);
+void man_sample(u64 gap, u64 period);
 void opt_live(char *line);                       // đổi công tắc lúc đang chạy (lệnh "opt" của VIGIL_LIVE). Cùng cú pháp với VIGIL_OPT; chuỗi bị cắt vụn
 void opt_load(const char *path);                  // đọc tệp cấu hình; không có tệp thì thôi. Không đụng công tắc đã đặt bằng VIGIL_OPT
 bool opt_pinned(int id);                          // người dùng đã đặt tay: nhạc trưởng không được đổi
