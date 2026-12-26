@@ -27,7 +27,7 @@ API(user32_GetClipboardFormatNameW) { return format_name(c, true); }
 API(user32_GetClipboardFormatNameA) { return format_name(c, false); }
 
 // ==== màn hình ====
-static const u16 modes[][2] = { { 640, 480 }, { 800, 600 }, { 1024, 768 }, { 1280, 720 }, { 1280, 800 }, { 1280, 960 }, { 1366, 768 }, { 1600, 900 }, { 1920, 1080 } };
+static const u16 modes[][2] = { { 640, 480 }, { 800, 600 }, { 960, 540 }, { 1024, 576 }, { 1024, 768 }, { 1152, 648 }, { 1280, 720 }, { 1280, 800 }, { 1280, 960 }, { 1366, 768 }, { 1600, 900 }, { 1920, 1080 } };
 static int first_w, first_h; // cỡ gốc, trước mọi lần game đổi
 static void first_mode(void) { screen_init(); gui_lock(); if (!first_w) first_w = screen_w, first_h = screen_h; gui_unlock(); }
 // Màn hình rộng hay hẹp hơn các cỡ trên thì thêm cỡ cùng tỉ lệ với máy, để game chọn được hình lấp đầy mà không méo.

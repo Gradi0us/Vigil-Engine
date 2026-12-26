@@ -167,7 +167,8 @@ class EnginePanel(private val a: Activity, private val list: LinearLayout, priva
         })
         if (now != null) list.addView(body)
     }
-    private fun LinearLayout.pills(names: List<String>, now: Int, pick: (Int) -> Unit) = addView(LinearLayout(a).apply {
+    private fun LinearLayout.pills(names: List<String>, now: Int, slots: Int = names.size, pick: (Int) -> Unit) = addView(LinearLayout(a).apply {
+        weightSum = slots.toFloat() // hàng cuối thiếu ô vẫn giữ bề rộng như hàng trên
         names.forEachIndexed { i, s -> addView(words(s, 14f, if (i == now) Look.INK else Look.TEXT, true).apply { gravity = Gravity.CENTER; maxLines = 1; minHeight = dp(42); background = Look.press(dp(10).toFloat(), Look.round(if (i == now) Look.TEAL else 0x1FFFFFFF, dp(10).toFloat())); isSelected = i == now; setOnClickListener { if (i != now) pick(i) } }, LinearLayout.LayoutParams(0, -2, 1f).apply { if (i > 0) marginStart = dp(6) }) }
     }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
     private fun vigil() {
@@ -234,8 +235,9 @@ class EnginePanel(private val a: Activity, private val list: LinearLayout, priva
     }
     private fun image() {
         val prefs = Store.prefs(a)
-        val sizes = listOf("1280x720", "1600x900", "1920x1080")
-        line(t("Độ phân giải game", "Game resolution"), t("Cho game mở toàn màn hình. Cao hơn thì nét hơn nhưng nặng hơn.", "For full-screen games. Higher is sharper but slower."), choice(listOf("720p", "900p", "1080p"), sizes.indexOf(Store.base(a))) { i -> prefs.edit().putString("screen", sizes[i]).apply(); again() })
+        val sizes = Store.SIZES; val now = sizes.indexOf(Store.base(a))
+        line(t("Độ phân giải game", "Game resolution"), t("Cao hơn thì nét hơn nhưng nặng hơn. Đang dùng ${Store.screen(a).replace("x", " × ")}. Có tác dụng từ lần mở game sau.", "Higher is sharper but slower. Now ${Store.screen(a).replace("x", " × ")}. Applies next time a game starts."), words("", 12f, Look.DIM))
+        sizes.chunked(5).forEachIndexed { r, row -> list.pills(row.map { it.substringAfter('x') + "p" }, now - r * 5, 5) { i -> prefs.edit().putString("screen", row[i]).apply(); again() } }
         val frame = Store.frame(a)
         val shapes = listOf(t("Đầy màn hình", "Full screen"), t("Kéo giãn", "Stretch"), t("Giữ 16:9", "Keep 16:9"))
         val help = when (frame) {

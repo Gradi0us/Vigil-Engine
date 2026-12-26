@@ -27,6 +27,8 @@ object Store {
     fun addFolder(c: Context, f: File) { prefs(c).edit().putString("folders", (folders(c).map { it.path } + f.path).distinct().joinToString("\n")).apply() }
     fun dropFolder(c: Context, f: File) { prefs(c).edit().putString("folders", folders(c).map { it.path }.filter { it != f.path }.joinToString("\n")).apply() }
 
+    /** Các mốc độ phân giải cho chọn, từ nhẹ đến nét. */
+    val SIZES = listOf("848x480", "960x540", "1152x648", "1280x720", "1440x810", "1600x900", "1920x1080", "2240x1260", "2560x1440")
     /** Cỡ người dùng chọn. */
     fun base(c: Context): String = prefs(c).getString("screen", "1280x720") ?: "1280x720"
     fun frame(c: Context): Int = prefs(c).run {

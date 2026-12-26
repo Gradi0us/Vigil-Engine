@@ -31,7 +31,7 @@ import kotlin.concurrent.thread
 
 /** Trang chính: danh sách EXE, Tự kiểm, Tối ưu, Kết quả. Không dùng thư viện ngoài. */
 class MainActivity : Activity() {
-    private companion object { const val PICK = 1; const val COPY = 2; const val SIZES = "1280x720 960x540 1600x900 1920x1080 1024x768 800x600" }
+    private companion object { const val PICK = 1; const val COPY = 2; val SIZES = Store.SIZES + listOf("1024x768", "800x600") }
     private lateinit var page: LinearLayout
     private var tab = 0
     @Volatile private var busy = false
@@ -83,7 +83,7 @@ class MainActivity : Activity() {
         val p = Store.prefs(this)
         page.addView(row(button("Máy Windows") { startActivity(Launch.desktop(this, null)) }, button("Thêm thư mục game") { addFolder() }, button("Chép game vào app") { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), COPY) }))
         val size = Spinner(this).apply {
-            val all = SIZES.split(' ')
+            val all = SIZES
             adapter = ArrayAdapter(context, android.R.layout.simple_spinner_dropdown_item, all); setSelection(all.indexOf(Store.base(context)).coerceAtLeast(0))
             onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
                 override fun onItemSelected(a: AdapterView<*>?, v: View?, i: Int, id: Long) { p.edit().putString("screen", all[i]).apply() }
