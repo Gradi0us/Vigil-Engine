@@ -520,6 +520,74 @@ env.Expand = 17 | -
 env.expanded [[12345%khongco%]]
 env.Expand(short) = 7 | -
 env.ExpandW(short) = 6 | -
+path.fullW(0) = 3, part -1
+path.requiredW(0) = 4 | -
+path.fullW(1) = 6, part 3
+path.requiredW(1) = 9 | -
+path.fullW(2) = 3, part -1
+path.requiredW(2) = 10 | -
+path.fullW(3) = 3, part -1
+path.requiredW(3) = 11 | -
+path.fullW(4) = 6, part 3
+path.requiredW(4) = 17 | -
+path.fullW(5) = 6, part 5
+path.requiredW(5) = 8 | -
+path.fullW(6) = 8, part 7
+path.requiredW(6) = 9 | -
+path.fullW(7) = 7, part 6
+path.requiredW(7) = 10 | -
+path.fullW(8) = 11, part -1
+path.requiredW(8) = 13 | -
+path.fullW(9) = 10, part 9
+path.requiredW(9) = 11 | -
+path.fullW(10) = 7, part -1
+path.requiredW(10) = 8 | -
+path.fullW(11) = 8, part 5
+path.requiredW(11) = 9 | -
+path.fullW(12) = 12, part 5
+path.requiredW(12) = 13 | -
+path.fullW(13) = 16, part 5
+path.requiredW(13) = 17 | -
+path.fullW(14) = 13, part 12
+path.requiredW(14) = 19 | -
+path.fullW(15) = 10, part 9
+path.requiredW(15) = 13 | -
+path.fullW(16) = 8, part 7
+path.requiredW(16) = 14 | -
+file.attributesW(root) = 1 | -
+file.attributesW(bad level) = 0 | 87
+file.attributesW(invalid) = 0 | 123
+file.attributesW(device) = 0 | 87
+file.readW(zero) = 1 | -
+file.readW(header) = 1 | -
+file.header = 2 1
+file.positionW = 1 | -
+file.offset = 2
+file.info(0,1) = 0 | 24
+file.info(0,128) = 1 | -
+file.info(1,1) = 0 | 24
+file.info(1,128) = 1 | -
+file.info(2,1) = 0 | 24
+file.info(2,128) = 1 | -
+file.info(9,1) = 0 | 24
+file.info(9,128) = 1 | -
+pipe.peek(empty) = 1 | -
+pipe.peek(write end) = 0 | 5
+pipe.position(current) = 1 | -
+pipe.position(end) = 1 | -
+pipe.size = 1 | -
+env.literalA(0) = 6 | -
+env.literalW(0) = 5 | -
+env.literalA(1) = 6 | -
+env.literalW(1) = 5 | -
+env.literalA(4) = 6 | -
+env.literalW(4) = 5 | -
+env.literalA(5) = 6 | -
+env.literalW(5) = 5 | -
+env.literalA(6) = 5 | -
+env.literalW(6) = 5 | -
+env.literalA(12) = 5 | -
+env.literalW(12) = 5 | -
 [modules]
 mod.export(kernel32,GetSystemTimePreciseAsFileTime) = 1 | -
 mod.export(kernel32,GetTickCount64) = 1 | -
@@ -674,6 +742,18 @@ reg.SetValue(read only key) = 5 | -
 reg.DeleteValue(read only key) = 5 | -
 reg.EnumKey(short) = 234 | -
 reg.EnumKey(past end) = 259 | -
+reg.openW(1) = 0 | -
+reg.queryW(missing,1) = 2 | -
+reg.enumW(end,1) = 5 | -
+reg.openW(20019) = 0 | -
+reg.queryW(missing,20019) = 2 | -
+reg.enumW(end,20019) = 259 | -
+reg.openW(20219) = 0 | -
+reg.queryW(missing,20219) = 2 | -
+reg.enumW(end,20219) = 259 | -
+reg.openW(20119) = 0 | -
+reg.queryW(missing,20119) = 2 | -
+reg.enumW(end,20119) = 259 | -
 [text]
 text.MultiByteToWideChar(bad utf8) = 0 | 1113
 text.utf8 replaced : 0061 fffd 007a fffd 0000
@@ -744,6 +824,136 @@ text.lstrlen(NULL) = 0 | -
 text.MulDiv(1,1,0) = -1 | -
 text.MulDiv(7,3,2) = 11 | -
 text.MulDiv(-7,3,2) = -11 | -
+text.utf8.size(0) = 1 | -
+text.utf8.strict(0) = 1 | -
+text.utf8.units(0) : 0000
+text.utf8.size(1) = 5 | -
+text.utf8.strict(1) = 5 | -
+text.utf8.units(1) : 0067 0061 006d 0065 0000
+text.utf8.size(2) = 2 | -
+text.utf8.strict(2) = 2 | -
+text.utf8.units(2) : 00e9 0000
+text.utf8.size(3) = 2 | -
+text.utf8.strict(3) = 2 | -
+text.utf8.units(3) : 20ac 0000
+text.utf8.size(4) = 3 | -
+text.utf8.strict(4) = 3 | -
+text.utf8.units(4) : d83c dfae 0000
+text.utf8.size(5) = 2 | -
+text.utf8.strict(5) = 0 | 1113
+text.utf8.units(5) : fffd 0000
+text.utf8.size(6) = 3 | -
+text.utf8.strict(6) = 0 | 1113
+text.utf8.units(6) : fffd fffd 0000
+text.utf8.size(7) = 3 | -
+text.utf8.strict(7) = 0 | 1113
+text.utf8.units(7) : fffd fffd 0000
+text.utf8.size(8) = 4 | -
+text.utf8.strict(8) = 0 | 1113
+text.utf8.units(8) : fffd fffd fffd 0000
+text.utf8.size(9) = 2 | -
+text.utf8.strict(9) = 0 | 1113
+text.utf8.units(9) : fffd 0000
+text.utf8.size(10) = 2 | -
+text.utf8.strict(10) = 0 | 1113
+text.utf8.units(10) : fffd 0000
+text.utf8.size(11) = 4 | -
+text.utf8.strict(11) = 0 | 1113
+text.utf8.units(11) : 0061 fffd 0062 0000
+text.cp.valid(65001) = 1 | -
+text.cp.info(65001) = 1 | -
+text.cp.encode(65001) : 41 c3 a9 c4 91 e3 81 82 00
+text.cp.valid(1252) = 1 | -
+text.cp.info(1252) = 1 | -
+text.cp.encode(1252) : 41 e9 64 3f 00
+text.cp.valid(20127) = 1 | -
+text.cp.info(20127) = 1 | -
+text.cp.encode(20127) : 41 65 64 3f 00
+text.cp.valid(932) = 1 | -
+text.cp.info(932) = 1 | -
+text.cp.encode(932) : 41 65 3f 82 a0 00
+text.cp.valid(936) = 1 | -
+text.cp.info(936) = 1 | -
+text.cp.encode(936) : 41 a8 a6 3f a4 a2 00
+text.cp.valid(949) = 1 | -
+text.cp.info(949) = 1 | -
+text.cp.encode(949) : 41 65 a9 a2 aa a2 00
+text.cp.valid(950) = 1 | -
+text.cp.info(950) = 1 | -
+text.cp.encode(950) : 41 65 3f 3f 00
+text.cp.valid(1200) = 0 | -
+text.cp.info(1200) = 0 | 87
+text.cp.encode(1200) :
+text.cp.valid(65000) = 1 | -
+text.cp.info(65000) = 1 | -
+text.cp.encode(65000) : 41 2b 41 4f 6b 42 45 54 42 43 2d 00
+text.cp.valid(99999) = 0 | -
+text.cp.info(99999) = 0 | 87
+text.cp.encode(99999) :
+text.sort(0,0) = 3 | -
+text.sort(0,8) = 1 | -
+text.sort(0,1000) = 3 | -
+text.sort(0,20000) = 3 | -
+text.sort(0,5) = 3 | -
+text.sort(1,0) = 3 | -
+text.sort(1,8) = 3 | -
+text.sort(1,1000) = 1 | -
+text.sort(1,20000) = 3 | -
+text.sort(1,5) = 2 | -
+text.sort(2,0) = 3 | -
+text.sort(2,8) = 3 | -
+text.sort(2,1000) = 1 | -
+text.sort(2,20000) = 3 | -
+text.sort(2,5) = 2 | -
+text.sort(3,0) = 1 | -
+text.sort(3,8) = 1 | -
+text.sort(3,1000) = 1 | -
+text.sort(3,20000) = 1 | -
+text.sort(3,5) = 1 | -
+text.sort(4,0) = 3 | -
+text.sort(4,8) = 3 | -
+text.sort(4,1000) = 3 | -
+text.sort(4,20000) = 2 | -
+text.sort(4,5) = 3 | -
+text.sort(5,0) = 3 | -
+text.sort(5,8) = 3 | -
+text.sort(5,1000) = 3 | -
+text.sort(5,20000) = 3 | -
+text.sort(5,5) = 2 | -
+text.sort(6,0) = 2 | -
+text.sort(6,8) = 2 | -
+text.sort(6,1000) = 2 | -
+text.sort(6,20000) = 2 | -
+text.sort(6,5) = 2 | -
+text.sort(7,0) = 1 | -
+text.sort(7,8) = 1 | -
+text.sort(7,1000) = 1 | -
+text.sort(7,20000) = 1 | -
+text.sort(7,5) = 2 | -
+time.convert(0) = 1 | -
+time.dos.convert(0) = 0 | 87
+time.dos.bits(0) = 0000 0000
+time.convert(1) = 1 | -
+time.dos.convert(1) = 1 | -
+time.dos.bits(1) = 0021 0000
+time.convert(2) = 1 | -
+time.dos.convert(2) = 1 | -
+time.dos.bits(2) = 0021 0001
+time.convert(3) = 1 | -
+time.dos.convert(3) = 1 | -
+time.dos.bits(3) = 2861 0000
+time.convert(4) = 0 | 87
+time.dos.convert(4) = 0 | 87
+time.dos.bits(4) = 0000 0000
+time.convert(5) = 1 | -
+time.dos.convert(5) = 0 | 87
+time.dos.bits(5) = 0000 0000
+time.convert(6) = 1 | -
+time.dos.convert(6) = 1 | -
+time.dos.bits(6) = 5021 0001
+time.convert(7) = 1 | -
+time.dos.convert(7) = 1 | -
+time.dos.bits(7) = 5021 0002
 [window]
 win.CreateWindow(no class) = 0 | 1407
 win.RegisterClass = 1 | -
@@ -831,6 +1041,50 @@ key.a3: scan 1d, ex e01d, char 0, name [Ctrl]
 key.ba: scan 27, ex 27, char 3b, name [;]
 key.60: scan 52, ex 52, char 30, name [Num 0]
 key.5b: scan 5b, ex e05b, char 0, name []
+key.scan(24) = 47, reverse 24
+key.scan(23) = 4f, reverse 23
+key.scan(26) = 48, reverse 26
+key.scan(28) = 50, reverse 28
+key.scan(27) = 4d, reverse 27
+key.scan(2d) = 52, reverse 2d
+key.scan(2e) = 53, reverse 2e
+key.scan(21) = 49, reverse 21
+key.scan(22) = 51, reverse 22
+key.scan(65) = 4c, reverse c
+key.scan(69) = 49, reverse 21
+key.scan(a1) = 36, reverse a1
+key.scan(a5) = e038, reverse a5
+key.scan(6f) = e035, reverse 6f
+key.scan(1b) = 1, reverse 1b
+key.scan(7b) = 58, reverse 7b
+rect.empty(0) = 0
+rect.subtract(0) = 1 [0 0 10 10]
+rect.intersect(0) = 1 [0 0 5 5]
+rect.empty(1) = 0
+rect.subtract(1) = 1 [0 0 10 10]
+rect.intersect(1) = 1 [5 5 10 10]
+rect.empty(2) = 1
+rect.subtract(2) = 1 [0 0 10 10]
+rect.intersect(2) = 0 [0 0 0 0]
+rect.empty(3) = 1
+rect.subtract(3) = 1 [0 0 10 10]
+rect.intersect(3) = 0 [0 0 0 0]
+rect.empty(4) = 0
+rect.subtract(4) = 1 [7 0 10 10]
+rect.intersect(4) = 1 [0 0 7 10]
+rect.empty(5) = 0
+rect.subtract(5) = 0 [0 0 0 0]
+rect.intersect(5) = 1 [0 0 10 10]
+rect.empty(6) = 0
+rect.subtract(6) = 1 [0 0 10 10]
+rect.intersect(6) = 1 [2 2 8 8]
+rect.empty(7) = 0
+rect.subtract(7) = 0 [0 0 0 0]
+rect.intersect(7) = 1 [0 0 10 10]
+win.IsWindowUnicode(NULL) = 0 | 1400
+win.IsChild(NULL) = 0 | 1400
+msg.InSendMessage = 0 | -
+msg.InSendMessageEx = 0 | -
 [gdi]
 gdi.DeleteObject(selected) = 1 | -
 gdi.DeleteObject(NULL) = 0 | -
@@ -867,6 +1121,16 @@ gdi.DeleteDC = 1 | -
 gdi.DeleteDC(again) = 0 | -
 gdi.CreateDIBSection(24 bit) = 1 | -
 gdi.CreateDIBSection(13 bit) = 0 | -
+gdi.region(1) = 2, bytes 48
+gdi.contains(1) = 0 1 0 0
+gdi.region(2) = 3, bytes 80
+gdi.contains(2) = 1 1 1 0
+gdi.region(3) = 3, bytes 96
+gdi.contains(3) = 1 0 1 0
+gdi.region(4) = 3, bytes 64
+gdi.contains(4) = 1 0 0 0
+gdi.region(5) = 2, bytes 48
+gdi.contains(5) = 1 1 0 0
 [net]
 net.socket(before startup) = -1 | 10093
 net.WSAStartup(9.9) = 0 | 0
@@ -887,6 +1151,32 @@ net.setsockopt(bad) = -1 | 10042
 net.ioctlsocket(bad) = -1 | 10045
 net.select(empty) = -1 | 10022
 net.recv(closed) = -1 | 10038
+net.pton4(0) = 1
+net.pton6(0) = 0
+net.pton4(1) = 1
+net.pton6(1) = 0
+net.pton4(2) = 1
+net.pton6(2) = 0
+net.pton4(3) = 0
+net.pton6(3) = 0
+net.pton4(4) = 0
+net.pton6(4) = 0
+net.pton4(5) = 0
+net.pton6(5) = 0
+net.pton4(6) = 0
+net.pton6(6) = 0
+net.pton4(7) = 0
+net.pton6(7) = 0
+net.pton4(8) = 0
+net.pton6(8) = 0
+net.pton4(9) = 0
+net.pton6(9) = 1
+net.pton4(10) = 0
+net.pton6(10) = 1
+net.pton4(11) = 0
+net.pton6(11) = 1
+net.pton4(12) = 0
+net.pton6(12) = 0
 net.inet_addr(1.2) = 33554433 | -
 net.inet_addr(bad) = 4294967295 | -
 net.inet_pton(1.2) = 0 | -
