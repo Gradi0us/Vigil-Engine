@@ -73,7 +73,7 @@ typedef struct {
     u32 max, vertices, stride[4], slots[4], count;
     struct { u8 stream, slot, src, n; u32 off; } field[128];
 } SoLayout;
-struct GShader { GObj o; Dev *d; struct GShader *peer; u64 hash; bool listed; int stage; u32 id; VkShaderModule mod; VkDescriptorSetLayout dsl; Bind *b; int nb, ndyn; u32 in_mask, out_mask; u8 in_type[32]; bool xfb; u32 bytes; SoLayout *so; GShader *base; GSpecialize build; void *data; };
+struct GShader { GObj o; Dev *d; struct GShader *peer; u64 hash; bool listed; int stage; u32 id; VkShaderModule mod; VkDescriptorSetLayout dsl; Bind *b; int nb, ndyn; u32 in_mask, out_mask; u8 in_type[32]; bool xfb, sample_rate; u32 bytes; SoLayout *so; GShader *base; GSpecialize build; void *data; };
 typedef struct { // mọi thứ làm nên một pipeline, trừ phần trạng thái động
     u32 sh[5], vi, sample_mask; u8 topo, patch, samples, wire, clamp, a2c, logic, nrt; u32 zero_in; VkFormat rt[8], depth, stencil; struct { u8 on, src, dst, op, srca, dsta, opa, mask; } bl[8];
 } PKey;
@@ -496,6 +496,7 @@ GShader *gshader_new(Dev *d, const Shader *s) {
     if (lean && d->props.limits.minStorageBufferOffsetAlignment > 4) g->b[g->nb++] = (Bind){ .cls = RES_LEAN, .dim = DIM_RAW, .count = 1, .binding = (u16)(LEAN_AT + (s->stage == SH_DS)), .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER };
     qsort(g->b, (size_t)g->nb, sizeof *g->b, bind_cmp);
     for (int k = 0; k < g->nb; k++) if (g->b[k].type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER && g->b[k].count == 1 && g->ndyn < room) { g->b[k].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC; g->b[k].dyn = 1; g->ndyn++; }
+    g->sample_rate = s->sample_rate;
     scan_spirv(g, s->code, s->words);
     VkDescriptorSetLayoutBinding lb[SLOTS + 2]; g->dsl = dsl_get(d, lb, bind_list(g, lb, 0));
     VkShaderModuleCreateInfo i = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, s->words * 4, s->code };
@@ -551,7 +552,7 @@ GShader *gshader_variant(GShader *base, GSpecialize build, const void *data, siz
     v->d = base->d; v->stage = base->stage; v->hash = base->hash;
     v->dsl = base->dsl; v->mod = base->mod; v->b = base->b;
     v->nb = base->nb; v->ndyn = base->ndyn;
-    v->in_mask = base->in_mask; v->out_mask = base->out_mask;
+    v->in_mask = base->in_mask; v->out_mask = base->out_mask; v->sample_rate = base->sample_rate;
     memcpy(v->in_type, base->in_type, sizeof v->in_type);
     return v;
 }
@@ -1055,7 +1056,8 @@ static VkPipeline pipe_build(Dev *d, GShader *const *s, const Vi *vi, const PKey
     VkPipelineTessellationStateCreateInfo ts = { VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO, NULL, 0, k->patch ? k->patch : 1 };
     VkPipelineViewportStateCreateInfo vp = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
     VkPipelineRasterizationStateCreateInfo rs = { .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .depthClampEnable = k->clamp, .polygonMode = k->wire ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL, .lineWidth = 1 };
-    VkPipelineMultisampleStateCreateInfo ms = { .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = (VkSampleCountFlagBits)k->samples, .pSampleMask = &k->sample_mask, .alphaToCoverageEnable = k->a2c };
+    VkPipelineMultisampleStateCreateInfo ms = { .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = (VkSampleCountFlagBits)k->samples, .pSampleMask = &k->sample_mask, .alphaToCoverageEnable = k->a2c,
+        .sampleShadingEnable = k->sh[SH_PS] && s[SH_PS]->sample_rate && d->f.sampleRateShading, .minSampleShading = 1 };
     VkPipelineDepthStencilStateCreateInfo ds = { .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO }; VkPipelineColorBlendAttachmentState cb[8];
     for (int j = 0; j < k->nrt; j++) cb[j] = (VkPipelineColorBlendAttachmentState){ k->bl[j].on, (VkBlendFactor)k->bl[j].src, (VkBlendFactor)k->bl[j].dst, (VkBlendOp)k->bl[j].op, (VkBlendFactor)k->bl[j].srca, (VkBlendFactor)k->bl[j].dsta, (VkBlendOp)k->bl[j].opa, k->bl[j].mask };
     VkPipelineColorBlendStateCreateInfo bs = { .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .logicOpEnable = k->logic != 0, .logicOp = (VkLogicOp)(k->logic ? k->logic - 1 : 0), .attachmentCount = k->nrt, .pAttachments = cb };

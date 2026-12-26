@@ -48,7 +48,8 @@ struct Res {
     Res *uv; u8 *flat; u32 flat_row, flat_how;      // NV12, P010: ảnh thật là hai ảnh thường, Y ở đây và UV (nửa cỡ) ở uv. flat: vùng liền cả hai lớp đưa cho chương trình lúc Map
 }; // from: bản gốc khi mở bằng OpenSharedResource. share: handle đã phát
 typedef struct { Ob o; Res *res; GView *v; GViewDesc view; u32 desc[8]; u32 mip, mips, layer, layers; bool rd, rs; GBuf *counter; } View;
-typedef struct Sha { Ob o; u32 hints, serial; GShader *s, *_Atomic two, *_Atomic ms[6]; void *blob; size_t size; bool uav, dual, count; void *link; struct Sha *original; u32 nc; void *ci[]; } Sha; // ms: bản cho đích 2, 4, 8, 16, 32 mẫu khi shader hỏi số mẫu (count). two: bản trộn hai nguồn, dịch lúc cần; blob giữ lại cho việc đó
+typedef struct { u32 mask; GShader *shader; } Linear11;
+typedef struct Sha { Ob o; u32 linear; Linear11 *_Atomic variant; u32 hints, serial; GShader *s, *_Atomic two, *_Atomic ms[6]; void *blob; size_t size; bool uav, dual, count; void *link; struct Sha *original; u32 nc; void *ci[]; } Sha; // ms: bản cho đích 2, 4, 8, 16, 32 mẫu khi shader hỏi số mẫu (count). two: bản trộn hai nguồn, dịch lúc cần; blob giữ lại cho việc đó
 typedef struct {
     ScenePlan plan;
     unsigned draws;
@@ -72,7 +73,7 @@ typedef struct {
 } St;
 enum { D_IL = 1, D_IB = 2, D_TOPO = 4, D_RT = 8, D_BLEND = 0x10, D_BF = 0x20, D_DS = 0x40, D_SREF = 0x80, D_RS = 0x100, D_VP = 0x200, D_SC = 0x400, D_SO = 0x800, D_ALL = 0xfff };
 struct Cx {
-    Ob o; Sub mt, note; GCtx *g; bool deferred, two; u32 flags, samples; // two: đang dùng bản shader trộn hai nguồn
+    Ob o; Sub mt, note; GCtx *g; bool deferred, two, paired; u32 flags, samples; // two: đang dùng bản shader trộn hai nguồn
     u32 dirty, dvb, dsh, dcb[6], dsamp[6]; u64 dsrv[6][2], duav[2]; u8 hi_srv[6], hi_uav[2]; u64 so_off[4]; // hi: số ô đầu từng được dùng
     St s; Lst *build; Qry *cut; bool cutv, asked;    // ngữ cảnh ghi sau: danh sách đang ghép, truy vấn của đoạn đang ghi. asked: có truy vấn vừa đóng, Flush phải nộp thật
     struct DrawQueue *draws;
@@ -402,7 +403,11 @@ static u32 make_shader(Dv *d, int stage, const void *code, u64 size, const void 
         h->hints = scene_code(code,size);
         h->serial = atomic_fetch_add(&scene_serial11,1);
     }
-    if (h->dual || h->count || (stage == SH_VS && d->so_compute) ||
+    if (stage == SH_PS) h->linear = dxbc_linear_mask(code,size);
+    bool varying = false;
+    if (stage == SH_VS && !dxbc_chunk(code,size,"DXIL",NULL))
+        for (int i=0; i<s.out_n; i++) if (!s.out[i].sysval) varying = true;
+    if (h->dual || h->count || h->linear || varying || (stage == SH_VS && d->so_compute) ||
         (stage == SH_PS && h->hints == (SC_DIMENSIONS|SC_LOAD))) {
         if ((h->blob = malloc(size))) { memcpy(h->blob, code, size); h->size = size; }
         else h->dual = h->count = false;
@@ -992,6 +997,22 @@ static GShader *vs_compute(Sha *h) {
     if (g && !atomic_compare_exchange_strong(&h->two, &none, g)) { gshader_free(g); g = none; }
     return g;
 }
+// Giữ tối đa một biến thể cho mỗi shader. Nếu không ghép được thì dùng cả cặp gốc.
+static GShader *linear_shader11(Sha *h, u32 mask) {
+    Linear11 *v = atomic_load(&h->variant);
+    if (!v) {
+        ShOpts o; opts_for(h->o.dev, &o); o.spec[6] = mask;
+        Shader s = {0};
+        if (!translate(h->blob,h->size,&o,&s)) { shader_free(&s); return NULL; }
+        Linear11 *a = malloc(sizeof *a);
+        if (a) { a->mask = mask; a->shader = gshader_new(h->o.dev->d,&s); }
+        shader_free(&s);
+        if (!a || !a->shader) { free(a); return NULL; }
+        if (atomic_compare_exchange_strong(&h->variant,&v,a)) v = a;
+        else { gshader_free(a->shader); free(a); }
+    }
+    return v->mask == mask ? v->shader : NULL;
+}
 static void push(Cx *x) {
     St *t = &x->s; GCtx *g = x->g; u32 d = x->dirty;
     if (d & D_BLEND || x->dsh >> SH_PS & 1) { // trộn hai nguồn cần bản shader khác: SV_Target1 thành nguồn thứ hai của ô 0
@@ -1000,6 +1021,21 @@ static void push(Cx *x) {
     if (d & D_RT) { u32 n = t->dsv ? t->dsv->res->samples : 1; for (int k = 0; k < 8; k++) if (t->rtv[k]) { n = t->rtv[k]->res->samples; break; } if (n != x->samples) { x->samples = n; if (t->sh[SH_PS] && t->sh[SH_PS]->count) x->dsh |= 1u << SH_PS; } }
     if (x->dsh & (1u << SH_GS)) x->dsh |= 1u << SH_VS;
     bool compute = t->sh[SH_GS] && gshader_is_so(t->sh[SH_GS]->s);
+    Sha *vs = t->sh[SH_VS], *ps = t->sh[SH_PS];
+    if (((x->dsh & 31) || (d & D_RT)) && (x->paired || (ps && ps->linear))) {
+        GShader *a = NULL, *b = NULL;
+        if (vs && vs->blob && ps && ps->blob && ps->linear && !x->two && x->samples == 1 &&
+            !t->sh[SH_GS] && !t->sh[SH_HS] && !t->sh[SH_DS] && !vs->link && !ps->link &&
+            dxbc_linear_pair(vs->blob,vs->size,ps->blob,ps->size,ps->linear)) {
+            a = linear_shader11(vs,ps->linear);
+            if (a) b = linear_shader11(ps,ps->linear);
+        }
+        u32 pair = (1u << SH_VS) | (1u << SH_PS);
+        if (a && b) {
+            gfx_shader(g,SH_VS,a); gfx_shader(g,SH_PS,b);
+            x->dsh &= ~pair; x->paired = true;
+        } else if (x->paired) { x->dsh |= pair; x->paired = false; }
+    }
     for (u32 m = x->dsh & 0x1f; m; m &= m - 1) { int s = __builtin_ctz(m); Sha *h = t->sh[s]; gfx_shader(g, s, !h ? NULL : s == SH_VS && compute ? vs_compute(h) : s == SH_PS && (x->two || h->count) ? ps_variant(h, x->two, x->samples) : h->s); }
     x->dsh &= 0x20;
     for (int s = SH_VS; s <= SH_PS; s++) if (x->dcb[s] | x->dsamp[s] | x->dsrv[s][0] | x->dsrv[s][1] | x->duav[0]) push_stage(x, s, 0);
@@ -1911,6 +1947,8 @@ static void ob_destroy(Ob *o) {
     case K_INSTANCE: ob_drop(((Instance *)o)->link); break;
     case K_SHADER: { Sha *s = (Sha *)o;
         for (u32 i=0;i<s->nc;i++) ob_drop(s->ci[i]);
+        Linear11 *v = atomic_load(&s->variant);
+        if (v) { gshader_free(v->shader); free(v); }
         ob_drop(s->link); ob_drop(s->original); if (s->s) gshader_free(s->s); if (s->two) gshader_free(s->two); for (int k = 0; k < 6; k++) if (s->ms[k]) gshader_free(s->ms[k]); free(s->blob); break; }
     case K_SAMP: if (((State *)o)->s) gsamp_free(((State *)o)->s); break;
     case K_QUERY: case K_PRED: if (((Qry *)o)->q) gquery_free(((Qry *)o)->q); break;
