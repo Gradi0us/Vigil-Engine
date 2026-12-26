@@ -2,6 +2,7 @@
 #include "../bo_nho.c"
 #include <assert.h>
 
+bool wow_on; char vg_root[1024];
 static u8 *data;
 static size_t capacity;
 static RamZone *zone = &ram_zones[Z_HEAP];

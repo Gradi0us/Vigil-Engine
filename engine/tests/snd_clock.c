@@ -16,7 +16,7 @@ static int fake_sleep(clockid_t, int, const struct timespec *, struct timespec *
 #undef clock_gettime
 #undef clock_nanosleep
 
-bool wow_on = false;
+bool wow_on = false; char vg_root[1024];
 
 static int fill(void *who, float *out, int n, int rate, int ch) {
     u64 *serial = who;
