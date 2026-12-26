@@ -9,6 +9,8 @@
 #include <unistd.h>
 
 CsSample *cs_samples;
+bool lock_release, lock_trace;
+_Atomic u32 lock_serial;
 _Atomic u64 jit_reasons[JR_COUNT];
 _Atomic u64 wait_reasons[WR_COUNT];
 typedef struct { const char *name, *what; u8 def, live; } Info;
@@ -129,6 +131,7 @@ __attribute__((constructor)) void opt_init(void) {
     const char *stats = getenv("VIGIL_DEM");
     if (!cs_samples && stats && *stats && strcmp(stats, "0"))
         cs_samples = (calloc)(CS_BUCKETS + CS_PROBES, sizeof *cs_samples);
+    lock_trace = cs_samples && stats && !strcmp(stats, "1");
     opt_unit(OPT_SYNC_SHORT, "ns bớt yêu cầu ngủ");
     opt_unit(OPT_SYNC_AUDIO, "mẫu thiếu");
     opt_unit(OPT_GPU_THREAD, "lệnh xếp hàng");
@@ -205,6 +208,7 @@ static void cs_summary(FILE *f) {
     }
     fprintf(f, "CS Enter calls=%llu busy=%llu nested=%llu keys=%u top=%llx hits=%llu overflow=%llu\n",
             calls, busy, nested, keys, key, top, (unsigned long long)cs_samples[CS_BUCKETS + CS_PROBES - 1].calls);
+    if (lock_trace && lock_sites) lock_sites(f, key);
 }
 _Atomic u64 jit_ticks[JT_COUNT], jit_freq, jit_frames;
 void opt_counters(FILE *f) { // bộ đếm khoá, chờ và tra mã; chỉ có khi VIGIL_DEM=1
@@ -257,7 +261,16 @@ void opt_report(FILE *f) {
 
 // ---- cửa API không rào (toi_uu.h) ----
 bool gate_light;
-void gate_init(void) { gate_light = opt_on(OPT_CPU_GATE) && !syscall(SYS_membarrier, 16, 0, 0); } // MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED
+void gate_init(void) {
+    bool gate = opt_on(OPT_CPU_GATE), release = opt_on(OPT_CPU_UNLOCK);
+    bool registered = (gate || release) && !syscall(SYS_membarrier, 16, 0, 0);
+    gate_light = gate && registered;
+    lock_release = release && registered && !syscall(SYS_membarrier, 8, 0, 0);
+    if (release && !lock_release) {
+        atomic_store(&vg_opt[OPT_CPU_UNLOCK], 0);
+        fputs("vigil: tắt cpu.nhakhoa vì thiếu membarrier PRIVATE_EXPEDITED\n", stderr);
+    }
+}
 void stop_fence(void) { // mọi luồng của tiến trình đều qua một rào chắn đầy đủ trước khi hàm này về
     atomic_thread_fence(memory_order_seq_cst);
     if (gate_light && syscall(SYS_membarrier, 8, 0, 0)) { perror("vigil: membarrier"); abort(); } // MEMBARRIER_CMD_PRIVATE_EXPEDITED: đã đăng ký thì không hỏng được

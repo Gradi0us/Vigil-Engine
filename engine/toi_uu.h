@@ -12,6 +12,9 @@
 enum { CS_BUCKETS = 16384, CS_PROBES = 8 };
 typedef struct { _Atomic u64 key, calls, busy, nested; } CsSample;
 extern CsSample *cs_samples;
+extern bool lock_release, lock_trace;
+extern _Atomic u32 lock_serial;
+void lock_sites(FILE *f, u64 top) __attribute__((weak));
 enum JitReason { JR_HASH, JR_COLLISION, JR_RACE, JR_BUILD, JR_RESTORE, JR_NOSPACE,
     JR_DROP, JR_EVICT, JR_FLUSH, JR_PROBE, JR_NOFILE, JR_NOKEY, JR_CORRUPT,
     JR_UNREADABLE, JR_CHANGED, JR_QUEUE, JR_VM, JR_DENY, JR_BEFORE, JR_AFTER, JR_REUSE, JR_EXTRA, JR_COUNT };
@@ -156,6 +159,8 @@ void optics_frame(OpticsAuto *a, double gpu_ms, bool generated, bool compiled);
     X(MEM_EARLY, "mem.daysom", 0, 0, "dự trữ theo tốc độ GPU") \
     X(MEM_CHUNK, "mem.khuc", 0, 0, "cấp heap buffer theo khúc") \
     X(MEM_STALE, "mem.anhnguoi", 0, 0, "thống kê ảnh không gắn bảng 60 giây") \
+    X(CPU_UNLOCK,  "cpu.nhakhoa", 0, 0, "nhả khóa chưa tắc bằng STLR") \
+    X(CPU_INLINELOCK,"cpu.khoathang", 0, 0, "dịch tại chỗ gọi khóa qua IAT") \
     X(GPU_BC_COLD, "gpu.bcnguoi",  0, 0, "giữ BC gốc trong RAM thường tới khi sửa hoặc chép giữa hai ảnh") \
     X(CPU_IAT, "cpu.iat", 0, 0, "đoán đích gọi qua ô nhập lệch hàng")
 enum {

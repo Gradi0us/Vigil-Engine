@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <process.h>
 
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
@@ -209,6 +210,162 @@ static void t_cs_order(void) {
         if (ok) LeaveCriticalSection(&separate[k]);
         LeaveCriticalSection(&separate[k]);
         DeleteCriticalSection(&separate[k]);
+    }
+}
+#ifdef _WIN64
+static void *volatile iat_return;
+static void WINAPI iat_hook(CRITICAL_SECTION *s) {
+    (void)s;
+    iat_return = __builtin_return_address(0);
+}
+static void test_lock_iat(CRITICAL_SECTION *s) {
+    // sub rsp,28h / call [rip+4086] / add rsp,28h / ret. Ô đích ở trang riêng.
+    static const unsigned char body[] = { 0x48,0x83,0xec,0x28,0xff,0x15,0xf6,0x0f,0,0,0x48,0x83,0xc4,0x28,0xc3 };
+    unsigned char *p = VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!p) { check(0, "cấp mã thử IAT"); return; }
+    memcpy(p, body, sizeof body);
+    typedef void (WINAPI *Call)(CRITICAL_SECTION *);
+    Call volatile *cell = (Call volatile *)(p + 4096);
+    Call call = (Call)(ULONG_PTR)p;
+    *cell = EnterCriticalSection;
+    FlushInstructionCache(GetCurrentProcess(), p, sizeof body);
+    call(s);
+    check(s->RecursionCount == 1, "IAT Enter");
+    *cell = iat_hook;
+    call(s);
+    check(iat_return == p + 10 && s->RecursionCount == 1, "đổi IAT và giữ địa chỉ về");
+    *cell = LeaveCriticalSection;
+    call(s);
+    check(!s->RecursionCount, "đổi IAT sang Leave");
+    // Móc hàm kiểu vá 5 byte đầu: chỗ gọi đã dịch vẫn phải đi qua bản vá.
+    *cell = EnterCriticalSection;
+    for (int i = 0; i < 200; i++) { call(s); LeaveCriticalSection(s); }
+    unsigned char *door = (unsigned char *)(ULONG_PTR)EnterCriticalSection, saved[5]; DWORD old;
+    unsigned char *near_ = NULL;
+    for (ULONG_PTR a = ((ULONG_PTR)door & ~(ULONG_PTR)0xffff) - 0x10000, n = 0; n < 4096 && !near_; n++, a -= 0x10000) near_ = VirtualAlloc((void *)a, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (near_ && VirtualProtect(door, 5, PAGE_EXECUTE_READWRITE, &old)) {
+        void *to = (void *)iat_hook; int rel = (int)(near_ - (door + 5));
+        near_[0] = 0x48; near_[1] = 0xb8; memcpy(near_ + 2, &to, 8); near_[10] = 0xff; near_[11] = 0xe0; // mov rax, hook / jmp rax
+        memcpy(saved, door, 5); iat_return = NULL;
+        door[0] = 0xe9; memcpy(door + 1, &rel, 4); FlushInstructionCache(GetCurrentProcess(), door, 5);
+        call(s);
+        check(iat_return == p + 10 && !s->RecursionCount, "vá đầu hàm Enter: đi qua bản vá");
+        memcpy(door, saved, 5); FlushInstructionCache(GetCurrentProcess(), door, 5); VirtualProtect(door, 5, old, &old);
+        call(s); check(s->RecursionCount == 1, "gỡ bản vá: Enter chạy lại"); LeaveCriticalSection(s);
+    } else check(0, "chuẩn bị vá đầu hàm Enter");
+    if (near_) VirtualFree(near_, 0, MEM_RELEASE);
+    VirtualFree(p, 0, MEM_RELEASE);
+}
+#endif
+static CRITICAL_SECTION heavy_cs[2];
+static SRWLOCK heavy_rw[2];
+static volatile LONG heavy_sum[4];
+static HANDLE heavy_start;
+static HANDLE cycle_ready;
+static DWORD WINAPI cycle_waiter(void *arg) {
+    int mode = (int)(INT_PTR)arg;
+    SetEvent(cycle_ready);
+    if (!mode) {
+        EnterCriticalSection(heavy_cs);
+        LeaveCriticalSection(heavy_cs);
+    } else if (mode == 1) {
+        AcquireSRWLockShared(heavy_rw);
+        ReleaseSRWLockShared(heavy_rw);
+    } else {
+        AcquireSRWLockExclusive(heavy_rw);
+        ReleaseSRWLockExclusive(heavy_rw);
+    }
+    return 0;
+}
+static void heavy_cycles(void) {
+    cycle_ready = CreateEventA(NULL, FALSE, FALSE, NULL);
+    if (!cycle_ready) ExitProcess(2);
+    for (int round = 0; round < 4; round++) for (int mode = 0; mode < 3; mode++) {
+        if (!mode) EnterCriticalSection(heavy_cs);
+        else if (mode == 1) AcquireSRWLockExclusive(heavy_rw);
+        else AcquireSRWLockShared(heavy_rw);
+        HANDLE h = go(cycle_waiter, (void *)(INT_PTR)mode);
+        if (!h || WaitForSingleObject(cycle_ready, 2000) != WAIT_OBJECT_0) ExitProcess(2);
+        Sleep(5);
+        if (!mode) LeaveCriticalSection(heavy_cs);
+        else if (mode == 1) ReleaseSRWLockExclusive(heavy_rw);
+        else ReleaseSRWLockShared(heavy_rw);
+        if (WaitForSingleObject(h, 2000) != WAIT_OBJECT_0) ExitProcess(2);
+        CloseHandle(h);
+        // Không còn người tranh, đủ lượt nguội cả khi vừa chuyền đánh thức.
+        for (int i = 0; i < 300; i++) {
+            if (!mode) {
+                EnterCriticalSection(heavy_cs);
+                LeaveCriticalSection(heavy_cs);
+            } else if (mode == 1) {
+                AcquireSRWLockExclusive(heavy_rw);
+                ReleaseSRWLockExclusive(heavy_rw);
+            } else {
+                AcquireSRWLockShared(heavy_rw);
+                ReleaseSRWLockShared(heavy_rw);
+            }
+        }
+    }
+    CloseHandle(cycle_ready);
+}
+static DWORD WINAPI heavy_worker(void *arg) {
+    int id = (int)(INT_PTR)arg;
+    WaitForSingleObject(heavy_start, INFINITE);
+    for (int i = 0; i < 40000; i++) {
+        int k = ((i >> 6) + id / 4) & 3;
+        if (k < 2) EnterCriticalSection(&heavy_cs[k]);
+        else AcquireSRWLockExclusive(&heavy_rw[k-2]);
+        LONG v = heavy_sum[k];
+        if (!(i & 4095)) Sleep(1);
+        heavy_sum[k] = v + 1;
+        if (k < 2) LeaveCriticalSection(&heavy_cs[k]);
+        else {
+            ReleaseSRWLockExclusive(&heavy_rw[k-2]);
+            if (!(i & 7)) {
+                AcquireSRWLockShared(&heavy_rw[k-2]);
+                if (heavy_sum[k] <= v) InterlockedIncrement(&fails);
+                ReleaseSRWLockShared(&heavy_rw[k-2]);
+            }
+        }
+    }
+    return 0;
+}
+static void t_cs_heavy(void) {
+    HANDLE h[8];
+    for (int k = 0; k < 2; k++) {
+        InitializeCriticalSection(&heavy_cs[k]);
+        InitializeSRWLock(&heavy_rw[k]);
+    }
+#ifdef _WIN64
+    test_lock_iat(heavy_cs);
+#endif
+    heavy_cycles();
+    heavy_start = CreateEventA(NULL, TRUE, FALSE, NULL);
+    if (!heavy_start) ExitProcess(2);
+    for (int i = 0; i < 8; i++) {
+        h[i] = go(heavy_worker, (void *)(INT_PTR)i);
+        if (!h[i]) ExitProcess(2);
+    }
+    EnterCriticalSection(heavy_cs);
+    SetEvent(heavy_start);
+    Sleep(5);
+    DWORD stopped = SuspendThread(h[0]);
+    LeaveCriticalSection(heavy_cs);
+    Sleep(2);
+    check(stopped == 0 && ResumeThread(h[0]) == 1, "dừng và chạy tiếp khi tranh khóa");
+    if (WaitForMultipleObjects(8, h, TRUE, 45000) != WAIT_OBJECT_0) {
+        check(0, "quá hạn tranh khóa");
+        ExitProcess(2);
+    }
+    for (int i = 0; i < 8; i++) CloseHandle(h[i]);
+    CloseHandle(heavy_start);
+    // 625 nhóm mỗi luồng, bốn luồng khởi đầu ở mỗi khóa CS.
+    for (int k = 0; k < 4; k++)
+        check(heavy_sum[k] == (156 * 8 + (k < 2 ? 4 : 0)) * 64, "đủ lượt từng khóa");
+    for (int k = 0; k < 2; k++) {
+        check(!SetCriticalSectionSpinCount(&heavy_cs[k], 17) &&
+              SetCriticalSectionSpinCount(&heavy_cs[k], 0) == 17, "giữ SpinCount khi tắc");
+        DeleteCriticalSection(&heavy_cs[k]);
     }
 }
 static void t_locks(void) {
@@ -539,7 +696,7 @@ int main(int argc, char **argv) {
 #ifdef _WIN64
     if (argc == 2 && !strcmp(argv[1], "jit_pages")) { puts("jit_pages"); t_jit_pages(); return (int)fails; }
 #endif
-    static const struct { const char *name; void (*fn)(void); } all[] = { { "threads", t_threads }, { "objects", t_objects }, { "timers", t_timers }, { "locks", t_locks }, { "cs_order", t_cs_order }, { "misc", t_misc }, { "tls", t_tls }, { "order", t_order }, { "pool", t_pool }, { "fibers", t_fibers }, { "kill", t_kill }, { "pool2", t_pool2 }, { "latency", t_latency }, { "event_latency", t_event_latency } };
+    static const struct { const char *name; void (*fn)(void); } all[] = { { "threads", t_threads }, { "objects", t_objects }, { "timers", t_timers }, { "locks", t_locks }, { "cs_order", t_cs_order }, { "cs_heavy", t_cs_heavy }, { "misc", t_misc }, { "tls", t_tls }, { "order", t_order }, { "pool", t_pool }, { "fibers", t_fibers }, { "kill", t_kill }, { "pool2", t_pool2 }, { "latency", t_latency }, { "event_latency", t_event_latency } };
     for (int i = 0; i < (int)(sizeof all / sizeof *all); i++) if (argc < 2 || !strcmp(argv[1], all[i].name)) { printf("[%s]\n", all[i].name); all[i].fn(); }
     printf("%ld đúng, %ld sai\n", passed, fails);
     return (int)fails;
