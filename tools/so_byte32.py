@@ -1,4 +1,4 @@
-"""Đối chiếu số byte tham số của hàm 32 bit: bảng engine/nt_wow_tab.c với tên @N trong thư viện nhập i686 của mingw-w64.
+"""Đối chiếu số byte tham số của hàm 32 bit: bảng engine/nt_wow_tab.c và overrides trong nt_wow.c với tên @N trong thư viện nhập i686 của mingw-w64.
 
 Hàm stdcall tự dọn ngăn xếp, nên lệch một ô là chương trình 32 bit sập ở chỗ khác hẳn. Chạy trong container (cần i686-w64-mingw32-nm).
 """
@@ -23,6 +23,13 @@ def names(lib):
 def main():
     text = open(os.path.join(ROOT, "engine/nt_wow_tab.c"), encoding="utf8").read(); a = text.index("wow_sigs[]"); have = {}
     for n, s in re.findall(r'"(\w+) ([^"\\]+)\\0"', text[a:]): have[n] = s
+    wow = open(os.path.join(ROOT, "engine/nt_wow.c"), encoding="utf8").read()
+    block = wow.split("} overrides[] = {", 1)[1].split("};", 1)[0]
+    overrides = re.findall(r'\{\s*"(\w+)"\s*,\s*"(\w+)"\s*\}', block)
+    if not overrides or [n for n, _ in overrides] != sorted({n for n, _ in overrides}):
+        raise ValueError("Bảng overrides phải được sắp theo tên và không trùng")
+    have.update(overrides)
+    have.update(re.findall(r'\{\s*"(\w+)"\s*,\s*"(\w+)"\s*\}', wow.split("} nt_overrides[] = {", 1)[1].split("};", 1)[0])) # tra trước bảng trên
     with cf.ThreadPoolExecutor(6) as ex: real = set().union(*ex.map(names, sorted(f for f in os.listdir(LIB) if f.endswith(".a"))))
     want = {}
     for n, b in real: want.setdefault(n, set()).add(int(b))

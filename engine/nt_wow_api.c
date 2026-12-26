@@ -308,7 +308,7 @@ X(RaiseException) X(SetFilter) X(CallFilter) X(RtlUnwind) X(AddVeh) X(RemoveVeh)
 bool wow_s_X3DAudioCalculate(Cpu *c, u32 *a, u64 *out); // nt_wow_com.c
 #define X(n) bool wow_r_##n(Cpu *c, u32 *a, u64 *out); // nt_wow_res.c
 X(FindResourceA) X(FindResourceW) X(FindResourceExA) X(FindResourceExW) X(LoadResource) X(SizeofResource) X(LockResource) X(EnumResourceNamesA) X(EnumResourceNamesW)
-X(SListInit) X(SListPush) X(SListPop) X(SListFlush) X(SListDepth) X(WSAStartup) X(getaddrinfo) X(GetAddrInfoW) X(freeaddrinfo) X(gethostbyname) X(gethostbyaddr) X(WSAPoll) X(GetThreadContext) X(SetThreadContext) X(RtlCaptureContext) X(QueuedEx)
+X(SListInit) X(SListPush) X(SListPop) X(SListFlush) X(SListDepth) X(WSAStartup) X(GetAddrInfoExA) X(GetAddrInfoExW) X(FreeAddrInfoEx) X(getaddrinfo) X(GetAddrInfoW) X(freeaddrinfo) X(gethostbyname) X(gethostbyaddr) X(WSAPoll) X(GetThreadContext) X(SetThreadContext) X(RtlCaptureContext) X(QueuedEx)
 #undef X
 
 #define X(n) bool wow_e_##n(Cpu *c, u32 *a, u64 *out); // nt_wow_ex.c
@@ -335,7 +335,7 @@ const WowSpecial wow_specials[] = {
     A(isupper, -1) A(islower, -1) A(isdigit, -1) A(isalpha, -1) A(isalnum, -1) A(isxdigit, -1) A(isspace, -1) A(tolower, -1) A(toupper, -1) A(abs, -1) { "labs", -1, s_abs }, { "_abs64", -1, s_llabs }, { "llabs", -1, s_llabs }, { "_ftol", -1, s_ftol }, { "_ftol2", -1, s_ftol }, { "_ftol2_sse", -1, s_ftol },
     A(FormatMessageA, 28) A(FormatMessageW, 28)
     A(LoadLibraryA, 4) A(LoadLibraryW, 4) { "LoadLibraryExA", 12, s_LoadLibraryA }, { "LoadLibraryExW", 12, s_LoadLibraryW }, A(GetModuleHandleA, 4) A(GetModuleHandleW, 4) A(GetModuleHandleExA, 12) A(GetModuleHandleExW, 12)
-    A(GetModuleFileNameA, 12) A(GetModuleFileNameW, 12) A(GetProcAddress, 8) A(FreeLibrary, 4) A(DisableThreadLibraryCalls, 4)
+    A(GetModuleFileNameA, 12) A(GetModuleFileNameW, 12) A(GetProcAddress, 8) { "GetProcAddressForCaller", 12, s_GetProcAddress }, A(FreeLibrary, 4) A(DisableThreadLibraryCalls, 4)
     A(InterlockedIncrement, 4) A(InterlockedDecrement, 4) A(InterlockedExchange, 8) A(InterlockedExchangeAdd, 8) A(InterlockedCompareExchange, 12) A(InterlockedCompareExchange64, 20)
     A(_allmul, 16) A(_alldiv, 16) A(_allrem, 16) A(_aulldiv, 16) A(_aullrem, 16) A(_allshl, 0) A(_allshr, 0) A(_aullshr, 0)
     A(EncodePointer, 4) { "DecodePointer", 4, s_EncodePointer }, { "EncodeSystemPointer", 4, s_EncodePointer }, { "DecodeSystemPointer", 4, s_EncodePointer }, { "RtlEncodePointer", 4, s_EncodePointer }, { "RtlDecodePointer", 4, s_EncodePointer },
@@ -353,7 +353,8 @@ const WowSpecial wow_specials[] = {
     R(FindResourceA, 12) R(FindResourceW, 12) R(FindResourceExA, 16) R(FindResourceExW, 16) R(LoadResource, 8) R(SizeofResource, 8) R(LockResource, 4) R(EnumResourceNamesA, 16) R(EnumResourceNamesW, 16)
     { "InitializeSListHead", 4, wow_r_SListInit }, { "RtlInitializeSListHead", 4, wow_r_SListInit }, { "InterlockedPushEntrySList", 8, wow_r_SListPush }, { "RtlInterlockedPushEntrySList", 8, wow_r_SListPush }, { "InterlockedPopEntrySList", 4, wow_r_SListPop }, { "RtlInterlockedPopEntrySList", 4, wow_r_SListPop },
     { "InterlockedFlushSList", 4, wow_r_SListFlush }, { "RtlInterlockedFlushSList", 4, wow_r_SListFlush }, { "QueryDepthSList", 4, wow_r_SListDepth }, { "RtlQueryDepthSList", 4, wow_r_SListDepth },
-    R(getaddrinfo, 16) R(GetAddrInfoW, 16) R(freeaddrinfo, 4) { "FreeAddrInfoW", 4, wow_r_freeaddrinfo }, R(gethostbyname, 4) R(gethostbyaddr, 12) R(WSAPoll, 12)
+    R(GetAddrInfoExA, 40) R(GetAddrInfoExW, 40) R(FreeAddrInfoEx, 4) { "FreeAddrInfoExW", 4, wow_r_FreeAddrInfoEx },
+    R(getaddrinfo, 16) { "GetAddrInfoA", 16, wow_r_getaddrinfo }, R(GetAddrInfoW, 16) R(freeaddrinfo, 4) { "FreeAddrInfoA", 4, wow_r_freeaddrinfo }, { "FreeAddrInfoW", 4, wow_r_freeaddrinfo }, R(gethostbyname, 4) R(gethostbyaddr, 12) R(WSAPoll, 12)
     R(WSAStartup, 8) R(GetThreadContext, 8) R(SetThreadContext, 8) R(RtlCaptureContext, 4) { "GetQueuedCompletionStatusEx", 24, wow_r_QueuedEx },
     { "SafeArrayCreate", 12, wow_e_SaCreate }, { "SafeArrayCreateVector", 12, wow_e_SaCreateVector }, { "SafeArrayCreateEx", 16, wow_e_SaCreate }, { "SafeArrayCreateVectorEx", 16, wow_e_SaCreateVector }, { "SafeArrayAllocDescriptor", 8, wow_e_SaAllocDesc },
     { "SafeArrayAllocDescriptorEx", 12, wow_e_SaAllocDescEx }, { "SafeArrayAllocData", 4, wow_e_SaAllocData }, { "SafeArrayDestroy", 4, wow_e_SaDestroy }, { "SafeArrayDestroyData", 4, wow_e_SaDestroyData }, { "SafeArrayDestroyDescriptor", 4, wow_e_SaDestroyDesc },

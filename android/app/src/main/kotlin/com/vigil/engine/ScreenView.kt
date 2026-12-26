@@ -80,6 +80,12 @@ class ScreenView(c: Context, private val wide: Int, private val high: Int, var d
 
     // ---- bàn phím mềm: chữ đã ghép xong mới gửi, nên gõ tiếng Việt có dấu được ----
     override fun onCheckIsTextEditor() = true
+    /** Game toàn màn hình và bàn phím ảo đang ẩn: phím của bàn phím rời đi thẳng vào chương trình, không để bộ gõ của máy nuốt mất (Space, Enter, WASD). */
+    @Suppress("DEPRECATION") private fun typing() = rootWindowInsets?.let { if (android.os.Build.VERSION.SDK_INT >= 30) it.isVisible(android.view.WindowInsets.Type.ime()) else it.systemWindowInsetBottom > height / 5 } == true
+    override fun onKeyPreIme(code: Int, e: KeyEvent): Boolean {
+        if (context !is PlayActivity || e.isSystem || typing()) return super.onKeyPreIme(code, e)
+        return (e.action == KeyEvent.ACTION_DOWN || e.action == KeyEvent.ACTION_UP) && (context as PlayActivity).dispatchKeyEvent(e)
+    }
     override fun onCreateInputConnection(out: EditorInfo): InputConnection {
         out.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         out.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN or EditorInfo.IME_FLAG_NO_EXTRACT_UI

@@ -142,6 +142,50 @@ static bool lookup(Cpu *c, const char *fname, bool w, u32 *a, u64 *out) {
 S(getaddrinfo) { return lookup(c, "getaddrinfo", false, a, out); }
 S(GetAddrInfoW) { return lookup(c, "GetAddrInfoW", true, a, out); }
 S(freeaddrinfo) { for (u32 p = a[0], n; p; p = n) { n = PTR(Info32, p)->next; wow_free(PTR(void, p)); } RET(0); }
+// ADDRINFOEX có thêm blob, kích thước và GUID trước liên kết kế tiếp.
+// Bộ phân giải đồng bộ của engine chỉ trả địa chỉ và tên chuẩn.
+typedef struct { i32 flags,family,type,proto; u64 len,name,addr,blob,bloblen,provider,next; } Ex64;
+typedef struct { i32 flags,family,type,proto; u32 len,name,addr,blob,bloblen,provider,next; } Ex32;
+static void free_ex32(u32 at) {
+    while (at) {
+        Ex32 *p=PTR(Ex32,at);
+        at=p->next;
+        wow_free(p);
+    }
+}
+static bool lookup_ex(Cpu *c,bool wide,u32 *a,u64 *out) {
+    u64 fn=api_address("ws2_32",wide?"GetAddrInfoExW":"GetAddrInfoExA");
+    u64 done=api_address("ws2_32","FreeAddrInfoExW"),list=0;
+    if (!fn || !done || !a[5]) return false;
+    Ex64 hint={0};
+    if (a[4]) memcpy(&hint,PTR(void,a[4]),16);
+    u32 *head=PTR(u32,a[5]),*tail=head;
+    *head=0;
+    if (a[9]) *PTR(u32,a[9])=0;
+    u64 args[]={a[0],a[1],a[2],a[3],a[4]?(u64)&hint:0,(u64)&list,a[6],0,0,0};
+    u32 err=wow_engine_at(c,fn,10,args);
+    for (Ex64 *p=PTR(Ex64,list); !err && p; p=PTR(Ex64,p->next)) {
+        size_t name=!p->name?0:wide?2*(wlen(PTR(u16,p->name))+1):strlen(PTR(char,p->name))+1;
+        size_t room=(p->len+3)&~3ull;
+        Ex32 *o=wow_calloc(1,sizeof *o+room+name);
+        if (!o) {
+            free_ex32(*head); *head=0; err=8; set_err(c,err); break;
+        }
+        memcpy(o,p,16); o->len=(u32)p->len;
+        if (p->addr) { o->addr=(u32)(u64)(o+1); memcpy(o+1,PTR(void,p->addr),p->len); }
+        if (name) {
+            u8 *dest=(u8*)(o+1)+room;
+            memcpy(dest,PTR(void,p->name),name); o->name=(u32)(u64)dest;
+        }
+        *tail=(u32)(u64)o; tail=&o->next;
+    }
+    if (list) wow_engine_at(c,done,1,&list);
+    RET(err);
+}
+S(GetAddrInfoExA) { return lookup_ex(c,false,a,out); }
+S(GetAddrInfoExW) { return lookup_ex(c,true,a,out); }
+S(FreeAddrInfoEx) { free_ex32(a[0]); RET(0); }
+
 static bool host_of(Cpu *c, const char *fname, int n, const u64 *v, u64 *out) {
     u64 fn = api_address("ws2_32", fname), r = fn ? wow_engine_at(c, fn, n, v) : 0; static __thread u8 *keep;
     if (!fn) return false;

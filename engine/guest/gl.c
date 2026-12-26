@@ -25,6 +25,14 @@ int main(void) {
 #define X(r, n, a) gl##n = (r (APIENTRY *) a)(void *)wglGetProcAddress("gl" #n); if (!gl##n) { printf("thiếu gl" #n "\n"); fail++; }
     F(X)
     if (fail) return 1;
+    GLfloat ctrl[]={-1,-1,0, 0,1,0, 1,-1,0}, got[9]={0};
+    GLint order=0;
+    glMap1f(GL_MAP1_VERTEX_3,0,1,3,3,ctrl);
+    glGetMapiv(GL_MAP1_VERTEX_3,GL_ORDER,&order);
+    glGetMapfv(GL_MAP1_VERTEX_3,GL_COEFF,got);
+    ck(order==3 && got[4]==1 && got[6]==1,"glMap1f");
+    glClearAccum(0.5f,0,0,1); glClear(GL_ACCUM_BUFFER_BIT); glAccum(GL_RETURN,1);
+    rd(); ck(at(5,5,128,0,0),"glAccum");
     glClearColor(0.2f, 0.4f, 0.6f, 1); glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT); rd(); ck(at(5, 5, 51, 102, 153), "glClear");
     glEnable(GL_SCISSOR_TEST); glScissor(0, 0, 32, 16); glClearColor(1, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT); glDisable(GL_SCISSOR_TEST); rd(); ck(at(5, 5, 255, 0, 0) && at(5, 40, 51, 102, 153) && at(40, 5, 51, 102, 153), "scissor: gốc ở dưới trái");
     // phần cố định
