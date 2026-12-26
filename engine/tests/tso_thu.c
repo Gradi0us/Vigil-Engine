@@ -22,6 +22,7 @@
 #endif
 #include "../nt.h"
 #include "../toi_uu.h"
+#include "../danhdau.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -150,6 +151,39 @@ static void *worker(void *arg) {
     for (int k = 0; k < 100000 && c->stop != 9; k++) { if (!jit_run(c, false)) { Insn i; decode((void *)c->rip, c->rip, &i); execute(c, &i, c->rip + i.len); } if (c->stop & 1 || c->r[R8] == 0) break; }
     return NULL;
 }
+// Mô phỏng bảng cho đúng một trang, chạy hai tiến trình để giữ công tắc cố định.
+static u64 sample;
+u64 pe_mark(u64 pc, u32 len) {
+    if (!sample || pc - sample >= 4096) return 0;
+    if (!len) return 1;
+    return pc == sample || pc == sample + 16 ? MARK_ORDERED : MARK_PLAIN;
+}
+void pe_mark_drop(u64 first, u64 last) {
+    if (first <= sample >> 12 && last >= sample >> 12) sample = 0;
+}
+static int mark_words(void) {
+    static const u8 bytes[] = {
+        0x0f,0x28,0x43,0x10, 0x0f,0x28,0x4b,0x20, // đọc có dấu rồi đọc thường
+        0x8b,0x43,0x30, 0x89,0x43,0x34, 0x90,0x90,
+        0x0f,0x29,0x43,0x40, 0x0f,0x29,0x4b,0x50, 0xc3
+    };
+    memcpy(arena, bytes, sizeof bytes);
+    u64 rip = sample = (u64)arena;
+    const u32 *w = jit_block(rip);
+    if (!w) return 1;
+    u32 words = jit_hot_words, ld = 0, full = 0, st = 0;
+    for (u32 k = 0; k < words; k++) {
+        ld += w[k] == 0xd50339bf;
+        full += w[k] == 0xd5033bbf;
+        st += w[k] == 0xd5033abf;
+    }
+    bool on = opt_on(OPT_CPU_MARK);
+    printf("%u ARM, ISHLD %u ISH %u ISHST %u\n", words, ld, full, st);
+    if (on && (ld != 1 || full != 1 || st || vg_opt_hits[OPT_CPU_MARK] != 4)) return 1;
+    jit_drop(rip + 1024, 1);
+    if (!jit_block(rip)) return 1;
+    return on && (sample || jit_hot_words <= words || vg_opt_hits[OPT_CPU_MARK] != 4);
+}
 int main(int argc, char **argv) {
     double secs = argc > 1 ? atof(argv[1]) : 1; int wrong = 0; const char *mode = getenv("VG_TSO_MODE");
     decode_init();
@@ -158,6 +192,7 @@ int main(int argc, char **argv) {
     out_all = calloc(4 * ROUNDS * 2, 8);
     if (arena == MAP_FAILED || cells == MAP_FAILED || !out_all || !jit_init()) die("không dựng được");
     enable_tso(); tso = true;
+    if (argc > 1 && !strcmp(argv[1], "mark")) return mark_words();
     wrong += still_wrong() + odd_wrong();
     printf("cách giữ thứ tự: %s\n%-12s %10s %8s %8s  %s\n", mode ? mode : "mặc định", "bài", "lượt", "bị cấm", "lỏng", "số kiểu kết quả đã gặp");
     for (size_t q = 0; q < sizeof tests / sizeof *tests; q++) {

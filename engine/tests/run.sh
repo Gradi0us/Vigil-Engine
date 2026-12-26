@@ -52,9 +52,26 @@ TACH=1 VIGIL_OPT=cpu.goc=1 ${A%% "$OUT"*} "$T/jit_diff" > "$T/jit_tach.txt" 2>&1
 VIGIL_OPT=cpu.nha=0,cpu.vecto=1 ${A%% "$OUT"*} "$T/jit_diff" > "$T/jit_rao.txt" 2>&1 && ok "ghi bằng rào: $(tail -1 "$T/jit_rao.txt")" || no "jit_diff ghi bằng rào"
 VG_TSO_STRICT=1 ${A%% "$OUT"*} "$T/jit_diff" > "$T/jit_chat.txt" 2>&1 && ok "rào mọi chỗ: $(tail -1 "$T/jit_chat.txt")" || no "jit_diff rào mọi chỗ"
 ${ARMCC:-aarch64-linux-gnu-gcc} -std=gnu11 -O2 -o "$T/tso_thu" tests/tso_thu.c jit.c $(ls jit_*.c 2> /dev/null) interp.c x87.c decode.c toi_uu.c $(ls x86_32*.c 2> /dev/null) -lm -lpthread && ${A%% "$OUT"*} "$T/tso_thu" > "$T/tso_thu.txt" 2>&1 && ok "$(tail -1 "$T/tso_thu.txt")" || no tso_thu
+for mode in 0 1; do
+    VG_TSO_MODE=dmb VIGIL_OPT="cpu.danhdau=$mode,cpu.cache=0,cpu.vecto=1,cpu.rao=1" ${A%% "$OUT"*} "$T/tso_thu" mark > "$T/mark-$mode.txt" || no "đếm ARM cpu.danhdau=$mode"
+done
+before=$(awk '/ ARM,/{print $1}' "$T/mark-0.txt")
+after=$(awk '/ ARM,/{print $1}' "$T/mark-1.txt")
+[ "$after" -lt "$before" ] && ok "cpu.danhdau: $before -> $after lệnh ARM" || no "cpu.danhdau số lệnh ARM"
 
 fi
 if coi exe; then
+if ${WCC:-x86_64-w64-mingw32-gcc} -std=gnu11 -O2 -Wall -Wextra guest/danhdau.c -o "$T/danhdau.exe" &&
+    python3 tests/danhdau.py "$T/danhdau.exe" > "$T/marks.txt"; then
+    timeout 120 $X "$T/mark-ok.exe" > "$T/mark-x64.txt" 2>&1 && ok "danhdau x64" || no "danhdau x64"
+    while read -r name; do
+        log="$T/mark-$name.txt"
+        if VIGIL_OPT=cpu.danhdau=1,cpu.cache=0,cpu.rao=1,cpu.vecto=1 timeout 120 $A --toi-uu "$T/mark-$name.exe" > "$log" 2>&1 &&
+            awk -v valid="$name" '$1=="cpu.danhdau" {seen=1; good=(valid=="ok" ? $3>0 : $3==0)} END {exit !(seen && good)}' "$log"; then
+            ok "danhdau $name"
+        else no "danhdau $name"; fi
+    done < "$T/marks.txt"
+else no "danhdau tạo bảng PE"; fi
 gcc -std=gnu11 -O2 -Wall -Wextra tests/msi_read.c nt_msi_goi.c -o "$T/msi_read" &&
     timeout 2 "$T/msi_read" && ok msi_read || no msi_read
 echo "== EXE tự kiểm"
