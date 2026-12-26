@@ -99,7 +99,27 @@ object Store {
     const val RAM = "VIGIL_RAM_MB"
     const val PAGE = "VIGIL_PAGE_MB"
     const val CACHE = "VIGIL_PAGE_CACHE_MB"
-    val memoryKeys = listOf(RAM, PAGE, CACHE)
+    const val GUARD = "VIGIL_PAGE_GUARD_GB"
+    const val MBPS = "VIGIL_PAGE_MBPS"
+    val memoryKeys = listOf(RAM, PAGE, CACHE, GUARD, MBPS)
+    // Cùng 61 cặp (phút, byte) little-endian với nt_core_ghi.h.
+    fun writtenGB(c: Context): Double? {
+        val file = File(root(c), ".vigil/odia.gio")
+        if (!file.exists() || file.length() == 0L) return 0.0
+        return try {
+            val bytes = ByteArray(61 * 16)
+            file.inputStream().use { java.io.DataInputStream(it).readFully(bytes) }
+            val buf = java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            val minute = System.currentTimeMillis() / 60000
+            var total = 0.0
+            repeat(61) {
+                val time = buf.long
+                val n = buf.long
+                if (time in (minute - 59)..minute && n in 0..(Long.MAX_VALUE / 32)) total += n
+            }
+            total / (1L shl 30)
+        } catch (_: java.io.IOException) { null }
+    }
     fun memory(c: Context, key: String) = prefs(c).getInt(key, 0)
     fun memoryMax(info: android.app.ActivityManager.MemoryInfo): Int {
         val keep = maxOf(info.threshold, info.totalMem / 10, 1L shl 30)
@@ -132,7 +152,11 @@ object Store {
         val page = memory(c, PAGE)
         if (ram > 0) e[RAM] = ram.toString()
         if (page != 0) e[PAGE] = page.toString()
-        if (page != -1 && memory(c, CACHE) > 0) e[CACHE] = memory(c, CACHE).toString()
+        if (page != -1) {
+            if (memory(c, CACHE) > 0) e[CACHE] = memory(c, CACHE).toString()
+            e[GUARD] = (memory(c, GUARD).takeIf { it in listOf(16, 64, -1) } ?: 32).toString()
+            e[MBPS] = memory(c, MBPS).toString()
+        }
         e["VIGIL_LOW_BYTES"] = info.threshold.toString()
         optString(c).takeIf { it.isNotEmpty() }?.let { e["VIGIL_OPT"] = it }
         for (w in extra(c).split(' ', '\n')) { val at = w.indexOf('='); if (at > 0 && !w.startsWith("--")) w.substring(0, at).let { k -> e[k] = if (k == "VIGIL_OPT" && e[k] != null) e[k] + ";" + w.substring(at + 1) else w.substring(at + 1) } }

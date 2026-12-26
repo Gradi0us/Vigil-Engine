@@ -149,6 +149,12 @@ void optics_frame(OpticsAuto *a, double gpu_ms, bool generated, bool compiled);
     X(MEM_LIMIT, "mem.tran", 0, 0, "trần RAM thật của tiến trình") \
     X(MEM_PAGE, "mem.ramao", 0, 0, "dung lượng RAM ảo riêng") \
     X(MEM_CACHE, "mem.demao", 0, 0, "đệm trang RAM ảo") \
+    X(MEM_QUOTA, "mem.hanmuc", 0, 0, "báo hạn mức ghi ổ") \
+    X(MEM_REWRITE, "mem.ghilai", 0, 0, "giảm ghi lại ô ít thay đổi") \
+    X(MEM_HOT, "mem.onong", 0, 0, "co đệm theo bậc và giữ ô đọc lại") \
+    X(MEM_EARLY, "mem.daysom", 0, 0, "dự trữ theo tốc độ GPU") \
+    X(MEM_CHUNK, "mem.khuc", 0, 0, "cấp heap buffer theo khúc") \
+    X(MEM_STALE, "mem.anhnguoi", 0, 0, "thống kê ảnh không gắn bảng 60 giây") \
     X(GPU_BC_COLD, "gpu.bcnguoi",  0, 0, "giữ BC gốc trong RAM thường tới khi sửa hoặc chép giữa hai ảnh")
 enum {
 #define X(id, name, def, live, what) OPT_##id,

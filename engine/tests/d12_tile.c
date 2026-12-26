@@ -2,6 +2,7 @@
 #define VG_PLAIN_MALLOC
 #include "../nt_d3d12.c"
 #include <assert.h>
+_Atomic u8 vg_opt[OPT_COUNT];
 _Atomic u64 vg_opt_hits[OPT_COUNT], vg_opt_gain[OPT_COUNT];
 
 // Gắn lại SRV sau khi ghi phải làm mất quyền chọn bản nhỏ.
@@ -75,6 +76,37 @@ static void scene_slots(void) {
     free(trace.state);
 }
 
+// Mô phỏng cấp phát, không cần máy hỗ trợ sparse.
+static int blocks;
+bool gpu_alloc(Dev *v, const VkMemoryRequirements *q, int kind, bool linear, bool dedicated,
+               VkImage image, VkBuffer buffer, GpuMem *out) {
+    static uintptr_t next;
+    assert(!v && kind==MEM_GPU && linear && !dedicated && !image && !buffer);
+    *out=(GpuMem){.mem=(VkDeviceMemory)(++next),.size=q->size};
+    blocks++;
+    return true;
+}
+void gpu_free(Dev *v, GpuMem *m) { assert(!v && m->mem); blocks--; }
+static void ram_chunks(void) {
+    HeapChunk c[8]={0};
+    Device dev={0};
+    RamItem item={0};
+    MemHeap h={.o.dev=&dev,.chunks=c,.detail=&item,.need={128<<20,65536,1}};
+    VkMemoryRequirements q={65536,65536,1};
+    assert(chunk_place(&h,0,q) && chunk_place(&h,65536,q));
+    assert(blocks==1 && item.allocated==BUFFER_CHUNK);
+    assert(chunk_place(&h,BUFFER_CHUNK,q) && blocks==2);
+    q.size*=2;
+    assert(chunk_place(&h,BUFFER_CHUNK-65536,q));
+    VkDeviceMemory mem=c[0].mem.mem;
+    assert(blocks==1 && item.allocated==2*BUFFER_CHUNK && c[1].first==0);
+    assert(chunk_place(&h,BUFFER_CHUNK,q) && mem==c[0].mem.mem);
+    assert(chunk_place(&h,5*BUFFER_CHUNK-65536,q) && c[5].first==4);
+    assert(chunk_whole(&h) && blocks==1 && h.mem.size==h.need.size);
+    assert(chunk_place(&h,3*BUFFER_CHUNK,q) && blocks==1);
+    gpu_free(NULL,&h.mem);
+    assert(!blocks);
+}
 static void ram_alias(void) {
     RamItem *h=detail_add((RamRow){.heap=1,.type=1,.req=1024});
     RamRow row={.heap=1,.type=1,.dim=1,.mode=1,.off=128,.req=256,.payload=240};
@@ -102,7 +134,23 @@ static void ram_alias(void) {
     assert(!detail_count && !details);
 }
 int main(void) {
+    ram_chunks();
     ram_alias();
+    vg_opt[OPT_MEM_STALE] = 1;
+    RamItem *cold = detail_add((RamRow){.serial=7,.dim=3,.rt=1});
+    RamItem *warm = detail_add((RamRow){.serial=4103,.dim=3});
+    warm->row.last_table = cold->row.last_table = now_ns() - 60000000000ll;
+    _Atomic u32 ids[] = {7,0,4103};
+    DHeap dh = {.image_ids=ids,.d.n=3};
+    RsRange range = {.off=1,.n=~0u};
+    detail_table(&dh,1,&(RootDesc){.r=&range},&(RsParam){.nr=1});
+    char *log=NULL; size_t length=0;
+    FILE *out=open_memstream(&log,&length);
+    d12_detail(out); fclose(out);
+    assert(strstr(log,"cold60 id=7 rt=1") && !strstr(log,"cold60 id=4103"));
+    free(log); detail_drop(cold); detail_drop(warm);
+    detail_table(&dh,1,&(RootDesc){.r=&range},&(RsParam){.nr=1});
+    vg_opt[OPT_MEM_STALE] = 0;
     assert(back_flags12(0x20) == 1 && back_flags12(0x60) == 1);
     assert(back_flags12(0x420) == 5 && back_flags12(0x460) == 5);
     scene_slots();

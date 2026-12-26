@@ -1,11 +1,14 @@
 // Chụp sổ dưới khóa ngắn. Sắp xếp, hợp vùng alias và in sau khi thả khóa.
 typedef struct {
+    u32 serial;
+    i64 last_table;
     uintptr_t heap;
     u64 off, req, payload, allocated;
     u32 type, fmt, w, h, layers, mips, samples, dim, rt, mode, touch;
 } RamRow;
 typedef struct RamItem {
     struct RamItem *next, **link;
+    struct RamItem *bucket;
     RamRow row;
     _Atomic u32 touch;
     _Atomic u64 allocated;
@@ -13,11 +16,34 @@ typedef struct RamItem {
 static pthread_mutex_t detail_mu = PTHREAD_MUTEX_INITIALIZER;
 static RamItem *details;
 static size_t detail_count;
+static RamItem *images[4096];
+// Descriptor có thể sống lâu hơn ảnh. Tra số hiệu, không đọc qua con trỏ Res cũ.
+static void detail_table(DHeap *h, u32 ix, const RootDesc *root, const RsParam *param) {
+    i64 now = now_ns();
+    LOCK(detail_mu);
+    for (u32 k = 0; k < param->nr; k++) {
+        const RsRange *g = root->r + param->r0 + k;
+        u64 start = (u64)ix + g->off, end = MIN(start + g->n, h->d.n);
+        if (g->type > 1) continue;
+        for (u64 j = start; j < end; j++) {
+            u32 id = atomic_load_explicit(&h->image_ids[j], memory_order_relaxed);
+            if (!id) continue;
+            for (RamItem *a = images[id % 4096]; a; a = a->bucket)
+                if (a->row.serial == id) { a->row.last_table = now; break; }
+        }
+    }
+    UNLOCK(detail_mu);
+}
 static RamItem *detail_add(RamRow row) {
     RamItem *p = calloc(1, sizeof *p);
     if (!p) return NULL;
     p->row = row;
     LOCK(detail_mu);
+    if (row.serial) {
+        p->row.last_table = now_ns();
+        p->bucket = images[row.serial % 4096];
+        images[row.serial % 4096] = p;
+    }
     p->link = &details;
     p->next = details;
     if (details) details->link = &p->next;
@@ -29,6 +55,11 @@ static RamItem *detail_add(RamRow row) {
 static void detail_drop(RamItem *p) {
     if (!p) return;
     LOCK(detail_mu);
+    if (p->row.serial) {
+        RamItem **q = &images[p->row.serial % 4096];
+        while (*q != p) q = &(*q)->bucket;
+        *q = p->bucket;
+    }
     *p->link = p->next;
     if (p->next) p->next->link = p->link;
     detail_count--;
@@ -48,6 +79,7 @@ static void detail_res(Res *r, u64 req) {
         a.payload = d.w;
         a.w = d.w <= 65536 ? 0 : d.w <= 1048576 ? 1 : d.w <= 16777216 ? 2 : 3;
     } else {
+        if (opt_on(OPT_MEM_STALE)) a.serial = r->serial;
         a.fmt=d.fmt; a.w=(u32)d.w; a.h=d.h; a.layers=d.layers;
         a.mips=d.mips; a.samples=d.samples; a.rt=d.flags & 3;
         if (!r->o.dev->d->bc && bc_is(r->fmt)) a.payload=bc_payload(r->img);
@@ -94,6 +126,15 @@ void d12_detail(FILE *out) {
     }
     UNLOCK(detail_mu);
     if (!v) return;
+    if (opt_on(OPT_MEM_STALE)) {
+        i64 now = now_ns();
+        for (size_t i=0; i<n; i++) {
+            RamRow *a=v+i;
+            if (a->serial && now - a->last_table >= 60000000000ll)
+                fprintf(out,"RAM D12 cold60 id=%u rt=%u fmt=%u size=%ux%u req=%llu no_table_s=%llu\n",
+                    a->serial,a->rt,a->fmt,a->w,a->h,RAM_U(a->req),RAM_U((now-a->last_table)/1000000000));
+        }
+    }
     qsort(v,n,sizeof *v,heap_order);
     for (size_t i=0; i<n; i++) {
         RamRow *a=v+i;
