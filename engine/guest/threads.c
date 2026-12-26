@@ -526,21 +526,22 @@ static DWORD WINAPI wait_lock(void *p) {
 }
 static DWORD WINAPI take_locks(void *p) { EnterCriticalSection(&kill_cs); LeaveCriticalSection(&kill_cs); AcquireSRWLockExclusive(&kill_srw); ReleaseSRWLockExclusive(&kill_srw); AcquireSRWLockShared(&kill_srw); ReleaseSRWLockShared(&kill_srw); return (DWORD)(INT_PTR)p; }
 static int kill_it(HANDLE h) { DWORD c = 0; Sleep(20); BOOL ok = TerminateThread(h, 66); ok &= WaitForSingleObject(h, 3000) == 0 && GetExitCodeThread(h, &c) && c == 66; CloseHandle(h); return ok; }
+static int reach(volatile LONG *v, LONG want, const char *what) { for (int i = 0; i < 10000; i++) { if (*v >= want) return 1; Sleep(1); } printf("SAI chờ quá lâu: %s, mới %ld/%ld\n", what, *v, want); fflush(stdout); return 0; }
 static void t_kill(void) {
-    LONG n = 0; HANDLE e = CreateEventA(NULL, TRUE, FALSE, NULL);
+    LONG n = 0; HANDLE word, e = CreateEventA(NULL, TRUE, FALSE, NULL);
     check(kill_it(go(spin_forever, NULL)), "TerminateThread khi đang quay vòng"); LONG a = spinning; Sleep(20); check(a == spinning, "luồng bị giết thì dừng hẳn");
-    check(kill_it(go(sleep_forever, e)) && kill_it(go(sleep_forever, NULL)) && kill_it(go(wait_word, &n)), "TerminateThread khi đang chờ, đang ngủ, đang WaitOnAddress");
-    dead_mutex = CreateMutexA(NULL, FALSE, NULL); HANDLE h = go(hold_and_wait, &n); while (n < 2) Sleep(1);
+    check(kill_it(go(sleep_forever, e)) && kill_it(go(sleep_forever, NULL)) && (word = go(wait_word, &n)) && reach(&n, 1, "WaitOnAddress") && kill_it(word), "TerminateThread khi đang chờ, đang ngủ, đang WaitOnAddress");
+    dead_mutex = CreateMutexA(NULL, FALSE, NULL); HANDLE h = go(hold_and_wait, &n); if (!reach(&n, 2, "mutex")) { fails++; return; }
     check(kill_it(h) && WaitForSingleObject(dead_mutex, 3000) == WAIT_ABANDONED, "mutex của luồng bị giết thành bỏ rơi"); ReleaseMutex(dead_mutex); CloseHandle(dead_mutex);
     h = CreateThread(NULL, 0, ret_plus, NULL, CREATE_SUSPENDED, NULL); check(kill_it(h), "TerminateThread khi còn treo"); CloseHandle(e);
     InitializeCriticalSection(&kill_cs); EnterCriticalSection(&kill_cs); AcquireSRWLockExclusive(&kill_srw);
     HANDLE w[4], later = go(take_locks, (void *)9); for (int i = 0; i < 3; i++) w[i] = go(wait_lock, (void *)(INT_PTR)(i + 1));
-    while (kill_in < 3) Sleep(1);
+    if (!reach(&kill_in, 3, "ba luồng vào khóa")) { fails++; return; }
     DWORD t0 = GetTickCount(); int dead = kill_it(w[0]) & kill_it(w[1]) & kill_it(w[2]); check(dead && kill_in == 3, "TerminateThread khi đang ngủ ở critical section và SRW");
     printf("    ba lần giết: %lu ms\n", GetTickCount() - t0);
     LeaveCriticalSection(&kill_cs); ReleaseSRWLockExclusive(&kill_srw);
     DWORD got = 0; check(WaitForSingleObject(later, 3000) == 0 && GetExitCodeThread(later, &got) && got == 9, "người còn lại vẫn lấy được khóa"); CloseHandle(later);
-    w[3] = go(wait_lock, (void *)4); while (kill_in < 4) Sleep(1);
+    w[3] = go(wait_lock, (void *)4); if (!reach(&kill_in, 4, "biến điều kiện")) { fails++; return; }
     dead = kill_it(w[3]); check(dead && TryEnterCriticalSection(&kill_cs), "giết luồng đang SleepConditionVariableCS không để khóa bị kẹt"); LeaveCriticalSection(&kill_cs);
 }
 

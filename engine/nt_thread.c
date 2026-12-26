@@ -347,7 +347,9 @@ static void run_apcs(ThreadObj *me) {
 static bool checkpoint(ThreadObj *me) {
     if (!me) return false;
     for (u32 s; (s = atomic_load(&me->suspend)) && !me->killed;) futex_wait(&me->suspend, s, -1);
-    return me->killed;
+    if (!me->killed) return false;
+    if (me->t) atomic_store(&me->t->cpu.poll, 1); // như dying()
+    return true;
 }
 
 // ---- ngăn xếp của luồng ngủ lâu (mem.tra) ----
@@ -852,6 +854,7 @@ static void thread_done(ThreadObj *o) {
     if (!o->host && (atomic_fetch_sub(&awake, 1), atomic_fetch_sub(&live, 1)) == 1) process_exit(o->code); // luồng cuối cùng kết thúc thì tiến trình kết thúc
 }
 void modules_forget(Thread *t) __attribute__((weak)); // pe.c: bỏ t khỏi danh sách và trả TLS tĩnh của nó, không gọi DllMain
+void modules_unlock(void) __attribute__((weak)); // pe.c: trả khóa bộ nạp nếu luồng này dừng khi còn cầm
 static void pool_worker(void *);
 static void *thread_main(void *p) {
     Thread *t = p; ThreadObj *o = t->obj;
@@ -866,6 +869,7 @@ static void *thread_main(void *p) {
     for (u32 s; (s = atomic_load(&o->suspend));) futex_wait(&o->suspend, s, -1);
     if (o->killed) o->stage = 3;
     run_stages(o);
+    if (modules_unlock) modules_unlock();
     if (o->killed && modules_forget) modules_forget(t); // bị TerminateThread: không có DLL_THREAD_DETACH, nhưng pe.c phải quên t trước khi t bị giải phóng
     thread_done(o);
     seh_thread_done();
@@ -882,6 +886,7 @@ _Noreturn void thread_exit(u32 code) {
     if (o->can_jump) siglongjmp(o->exit_jb, 1);
     if (!o->stage) o->stage = 1; // luồng chính: không có khung nào để nhảy về, dọn dẹp ngay tại đây
     run_stages(o);
+    if (modules_unlock) modules_unlock();
     thread_done(o); // luồng chính thoát trước: tiến trình sống tiếp tới khi các luồng kia xong
     for (;;) pause();
 }
@@ -1304,7 +1309,8 @@ static inline bool cs_try(CritSec *s, u32 me) {
 }
 // Lấy khóa bằng đường ngủ. Luôn để lại dấu -6 vì có thể còn người ngủ phía sau
 // Luồng bị TerminateThread khi đang ngủ ở khóa thì đi ra tay không, và chuyền lượt đánh thức nó có thể đã nhận cho người khác.
-static bool dying(void) { ThreadObj *me = self->obj; return me && me->killed; }
+// Tự thấy cờ killed có thể sớm hơn lúc bên giết bật poll: phải tự bật, nếu không luồng tay không còn chạy tiếp mã của game.
+static bool dying(void) { ThreadObj *me = self->obj; if (!me || !me->killed) return false; atomic_store(&self->cpu.poll, 1); return true; }
 static bool cs_sleep(CritSec *s, u32 me) {
     for (;;) {
         if (dying()) { futex_wake(&s->lock, 1); return false; }

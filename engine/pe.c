@@ -850,6 +850,10 @@ static void tls_detach(Thread *t) {
 }
 void modules_forget(Thread *t);
 void modules_forget(Thread *t) { tls_detach(t); } // luồng bị TerminateThread: gỡ mà không gọi DllMain
+// Luồng dừng giữa DllMain (TerminateThread, hay ExitThread gọi trong đó) còn cầm khóa bộ nạp: không trả thì mọi luồng mở sau đó kẹt mãi.
+// Khóa đệ quy: không phải chủ thì unlock báo EPERM và không đụng gì.
+void modules_unlock(void);
+void modules_unlock(void) { while (!pthread_mutex_unlock(&load_lock)) {} }
 static void nothing(Cpu *c, void *out) { (void)c; (void)out; }
 static Thread *_Atomic closing; // luồng đang đóng tiến trình: từ lúc đó không luồng nào khác được mở hay đóng thêm
 int thread_ids(u32 *out, int max) { int n = 0; pthread_mutex_lock(&attached_lock); for (Attached *a = attached; a && n < max; a = a->next) out[n++] = a->t->id; pthread_mutex_unlock(&attached_lock); return n; }
