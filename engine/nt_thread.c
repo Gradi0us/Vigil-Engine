@@ -400,12 +400,12 @@ static u64 threads_tidy(int level) { // từng luồng một: luồng nào đang
 extern bool measure_wait12;
 static __thread int wait_source;
 typedef struct { u64 pc, ns; int type, source; } WaitSite;
-static WaitSite sites[1024];
+static WaitSite wait_sites[1024];
 static pthread_mutex_t sites_mu = PTHREAD_MUTEX_INITIALIZER;
 static void wait_sample(u64 pc, int type, int source, u64 ns) {
     pthread_mutex_lock(&sites_mu);
     for (unsigned i = 0; i < 1024; i++) {
-        WaitSite *s = &sites[((pc >> 3) + i) & 1023];
+        WaitSite *s = &wait_sites[((pc >> 3) + i) & 1023];
         if (!s->ns || (s->pc == pc && s->type == type && s->source == source)) {
             *s = (WaitSite){pc, s->ns + ns, type, source};
             break;
@@ -429,11 +429,11 @@ static const char *wait_type(int type) {
 void wait_report12(char *out, size_t size) {
     pthread_mutex_lock(&sites_mu);
     // Cộng theo điểm chờ, giữ TID đóng góp nhiều thời gian nhất.
-    for (int i = 0; i < 1024; i++) if (sites[i].ns) {
-        WaitSite *s = &sites[i];
+    for (int i = 0; i < 1024; i++) if (wait_sites[i].ns) {
+        WaitSite *s = &wait_sites[i];
         u64 most = s->ns;
         for (int j = i + 1; j < 1024; j++) {
-            WaitSite *w = &sites[j];
+            WaitSite *w = &wait_sites[j];
             if (!w->ns || w->pc != s->pc || w->type != s->type) continue;
             if (w->ns > most) { s->source = w->source; most = w->ns; }
             s->ns += w->ns;
@@ -441,14 +441,14 @@ void wait_report12(char *out, size_t size) {
         }
     }
     for (int k = 0; k < 8 && size; k++) {
-        WaitSite *top = sites;
-        for (int i = 1; i < 1024; i++) if (sites[i].ns > top->ns) top = sites + i;
+        WaitSite *top = wait_sites;
+        for (int i = 1; i < 1024; i++) if (wait_sites[i].ns > top->ns) top = wait_sites + i;
         if (!top->ns) break;
         int n = snprintf(out, size, " 0x%llx/%s/%d/%.3f", (unsigned long long)top->pc, wait_type(top->type), top->source, top->ns / 1e6);
         if (n < 0 || (size_t)n >= size) break;
         out += n; size -= n; top->ns = 0;
     }
-    memset(sites, 0, sizeof sites);
+    memset(wait_sites, 0, sizeof wait_sites);
     pthread_mutex_unlock(&sites_mu);
 }
 static u32 wait_signal(Obj *first, int n, Obj **objs, bool all, i64 deadline, bool alertable) {
