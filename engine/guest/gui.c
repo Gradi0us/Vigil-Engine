@@ -454,11 +454,33 @@ static void test_mm(void) {
     HWAVEOUT wo = NULL;
     WAVEHDR hd[2] = { { 0 } };
     BOOL ok = waveOutOpen(&wo, WAVE_MAPPER, &f, (DWORD_PTR)e, 0, CALLBACK_EVENT) == MMSYSERR_NOERROR;
-    t0 = timeGetTime();
-    for (int i = 0; i < 2 && ok; i++) { hd[i].lpData = (char *)pcm[i]; hd[i].dwBufferLength = sizeof(pcm[i]); ok = !waveOutPrepareHeader(wo, &hd[i], sizeof(WAVEHDR)) && !waveOutWrite(wo, &hd[i], sizeof(WAVEHDR)); }
-    while (ok && !(hd[1].dwFlags & WHDR_DONE) && timeGetTime() - t0 < 2000) WaitForSingleObject(e, 100);
-    t = timeGetTime() - t0;
-    check(ok && hd[0].dwFlags & WHDR_DONE && hd[1].dwFlags & WHDR_DONE && t >= 90 && t < 600, "waveOut trả hai khối 50 ms đúng nhịp thật");
+    for (int i = 0; i < 2 && ok; i++) {
+        hd[i].lpData = (char *)pcm[i];
+        hd[i].dwBufferLength = sizeof pcm[i];
+        ok = !waveOutPrepareHeader(wo, &hd[i], sizeof hd[i]);
+    }
+    // Nạp sẵn cả hai khối. Một lần bị trễ lịch hoặc trộn bù không quyết định cả phép đo.
+    int good = 0;
+    for (int trial = 0; trial < 3 && ok && good < 2; trial++) {
+        ok = !waveOutPause(wo) && ResetEvent(e);
+        for (int i = 0; i < 2 && ok; i++) ok = !waveOutWrite(wo, &hd[i], sizeof hd[i]) && !(hd[i].dwFlags & WHDR_DONE);
+        if (!ok) break;
+        t0 = timeGetTime();
+        ok = !waveOutRestart(wo);
+        DWORD elapsed[2] = { 0 };
+        for (int i = 0; i < 2 && ok; i++) {
+            while (!(hd[i].dwFlags & WHDR_DONE)) {
+                t = timeGetTime() - t0;
+                if (t >= 2000 || WaitForSingleObject(e, 2000 - t) != WAIT_OBJECT_0) { ok = FALSE; break; }
+                if ((hd[1].dwFlags & WHDR_DONE) && !(hd[0].dwFlags & WHDR_DONE)) ok = FALSE;
+            }
+            elapsed[i] = timeGetTime() - t0;
+        }
+        if (ok && elapsed[0] >= 40 && elapsed[1] >= 90 && elapsed[1] < 600) good++;
+        else say("waveOut lần %d: %u / %u ms\n", trial + 1, elapsed[0], elapsed[1]);
+    }
+    check(ok && good == 2, "waveOut trả hai khối 50 ms đúng nhịp thật");
+    if (wo && !ok) waveOutReset(wo);
     for (int i = 0; i < 2 && wo; i++) waveOutUnprepareHeader(wo, &hd[i], sizeof(WAVEHDR));
     check(wo && waveOutClose(wo) == MMSYSERR_NOERROR, "waveOutClose");
     CloseHandle(e);

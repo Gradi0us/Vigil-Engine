@@ -108,7 +108,15 @@ static NTSTATUS NTAPI on_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
     case M_MSR: { ULONG lo, hi; __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(0xC0000082)); x->last = lo + hi; return done(irp, STATUS_SUCCESS, 0); }
     case M_BSOD: KeBugCheckEx(0xDEADDEAD, 1, 2, 3, 4);
     case M_SELF: self_test(dev); if (out < 8) return done(irp, STATUS_BUFFER_TOO_SMALL, 0); w[0] = tests; w[1] = first_bad; return done(irp, STATUS_SUCCESS, 8);
-    case M_STAT: if (out < sizeof(Stat)) return done(irp, STATUS_BUFFER_TOO_SMALL, 0); *(Stat *)b = x->stat; return done(irp, STATUS_SUCCESS, sizeof(Stat));
+    case M_STAT: {
+        KIRQL old;
+        if (out < sizeof(Stat)) return done(irp, STATUS_BUFFER_TOO_SMALL, 0);
+        *(Stat *)b = x->stat;
+        KeAcquireSpinLock(&x->lock, &old);
+        for (PLIST_ENTRY e = x->list.Flink; e != &x->list; e = e->Flink) ((Stat *)b)->queued++;
+        KeReleaseSpinLock(&x->lock, old);
+        return done(irp, STATUS_SUCCESS, sizeof(Stat));
+    }
     case M_NAME: { PUNICODE_STRING u = &s->FileObject->FileName; if (out < u->Length) return done(irp, STATUS_BUFFER_TOO_SMALL, 0); RtlCopyMemory(b, u->Buffer, u->Length); return done(irp, STATUS_SUCCESS, u->Length); }
     case M_FAIL: return done(irp, *(NTSTATUS *)b, 0);
     case M_RIGHTS: return done(irp, STATUS_SUCCESS, 0);

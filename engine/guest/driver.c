@@ -25,10 +25,67 @@ static DWORD WINAPI blocker(void *h) { DWORD v = 0, n = 0; BOOL ok = DeviceIoCon
 static DWORD WINAPI hammer(void *h) { // nhiều luồng, mỗi lần một cỡ khác nhau, xen lẫn yêu cầu treo
     BYTE a[3000], b[3000]; DWORD n, wrong = 0, v; for (int i = 0; i < 300; i++) { DWORD k = (i * 37) % 3000 + 1; memset(a, i, k); if (!DeviceIoControl(h, M_XOR, a, k, b, k, &n, NULL) || n != k || b[0] != (BYTE)~i || b[k - 1] != (BYTE)~i) wrong++; if (i % 100 == 9 && (!DeviceIoControl(h, M_WORK, NULL, 0, &v, 4, &n, NULL) || v != 0x600D)) wrong++; } return wrong;
 }
+static BOOL get_stat(HANDLE h, Stat *q) {
+    DWORD n;
+    return DeviceIoControl(h, M_STAT, NULL, 0, q, sizeof *q, &n, NULL) && n == sizeof *q;
+}
+static BOOL wait_queue(HANDLE h, unsigned count) {
+    DWORD start = GetTickCount();
+    do {
+        Stat q;
+        if (!get_stat(h, &q)) return FALSE;
+        if (q.queued == count) return TRUE;
+        Sleep(1);
+    } while (GetTickCount() - start < 8000);
+    return FALSE;
+}
+static BOOL parallel_io(void) {
+    enum { rounds = 128 };
+    static OVERLAPPED ov[rounds][3];
+    static DWORD value, result, delay, irql;
+    HANDLE h = dev(FILE_FLAG_OVERLAPPED);
+    if (h == INVALID_HANDLE_VALUE) return FALSE;
+    HANDLE port = CreateIoCompletionPort(h, NULL, 55, 1);
+    DWORD start = GetTickCount(), n;
+    ULONG_PTR key;
+    OVERLAPPED *who = NULL;
+    int i = 0;
+    if (!port) goto fail;
+    for (; i < rounds; i++) {
+        OVERLAPPED *a = ov[i];
+        value = 55 + i;
+        result = irql = 0;
+        delay = 1;
+        // Cùng handle, hai IRP riêng. Chỉ đánh thức sau khi driver đã nhận M_PEND.
+        if (DeviceIoControl(h, M_PEND, NULL, 0, &result, 4, NULL, a) || GetLastError() != ERROR_IO_PENDING) goto fail;
+        if (!DeviceIoControl(h, M_KICK, &value, 4, NULL, 0, NULL, a + 1) && GetLastError() != ERROR_IO_PENDING) goto fail;
+        // DPC có thể hoàn tất sát lúc luồng gọi nhận PENDING.
+        if (!DeviceIoControl(h, M_TIMER, &delay, 4, &irql, 4, NULL, a + 2) && GetLastError() != ERROR_IO_PENDING) goto fail;
+        unsigned seen = 0;
+        for (int j = 0; j < 3; j++) {
+            DWORD elapsed = GetTickCount() - start;
+            if (elapsed >= 12000 || !GetQueuedCompletionStatus(port, &n, &key, &who, 12000 - elapsed) || key != 55) goto fail;
+            unsigned bit = who == a ? 1 : who == a + 1 ? 2 : who == a + 2 ? 4 : 0;
+            if (!bit || (seen & bit) || n != (bit == 2 ? 0u : 4u) || who->Internal || who->InternalHigh != n) goto fail;
+            seen |= bit;
+        }
+        if (result != value || irql != 2) goto fail;
+    }
+    if (GetQueuedCompletionStatus(port, &n, &key, &who, 0) || who || GetLastError() != WAIT_TIMEOUT) goto fail;
+    CloseHandle(h);
+    CloseHandle(port);
+    return TRUE;
+fail:
+    printf("IOCP vòng %d, lỗi %lu, %lu ms\n", i, GetLastError(), GetTickCount() - start);
+    CancelIoEx(h, NULL);
+    CloseHandle(h);
+    if (port) CloseHandle(port);
+    return FALSE;
+}
 static void gone(const char *what, DWORD code, SC_HANDLE s) { // driver chết: yêu cầu báo lỗi đúng, không treo, dịch vụ về STOPPED, rồi chạy lại được
     HANDLE h = dev(0), o = dev(FILE_FLAG_OVERLAPPED), t; DWORD n, v = 0, ex = 0; OVERLAPPED ov = { .hEvent = CreateEventA(NULL, TRUE, FALSE, NULL) }; DWORD t0 = GetTickCount();
-    T(what, h != INVALID_HANDLE_VALUE && o != INVALID_HANDLE_VALUE); DWORD w; T("treo sẵn", !DeviceIoControl(o, M_PEND, NULL, 0, &w, 4, NULL, &ov) && GetLastError() == ERROR_IO_PENDING); t = CreateThread(NULL, 0, blocker, h, 0, NULL); Sleep(50);
-    HANDLE k = dev(0); FAILS(what, DeviceIoControl(k, code, NULL, 0, NULL, 0, &n, NULL), ERROR_DEVICE_REMOVED);
+    T(what, h != INVALID_HANDLE_VALUE && o != INVALID_HANDLE_VALUE); DWORD w; T("treo sẵn", !DeviceIoControl(o, M_PEND, NULL, 0, &w, 4, NULL, &ov) && GetLastError() == ERROR_IO_PENDING); t = CreateThread(NULL, 0, blocker, h, 0, NULL);
+    HANDLE k = dev(0); T("cả hai IRP đã treo", t && wait_queue(k, 2)); FAILS(what, DeviceIoControl(k, code, NULL, 0, NULL, 0, &n, NULL), ERROR_DEVICE_REMOVED);
     T("yêu cầu chồng xong với lỗi", !GetOverlappedResult(o, &ov, &n, TRUE) && GetLastError() == ERROR_DEVICE_REMOVED); T("luồng chờ được thả", WaitForSingleObject(t, 10000) == 0 && GetExitCodeThread(t, &v) && v == (0x80000000u | ERROR_DEVICE_REMOVED));
     FAILS("gọi tiếp sau khi chết", DeviceIoControl(k, M_LAST, NULL, 0, &v, 4, &n, NULL), ERROR_DEVICE_REMOVED); CloseHandle(k); CloseHandle(h); CloseHandle(o); CloseHandle(t); CloseHandle(ov.hEvent);
     FAILS("mở sau khi chết", dev(0) != INVALID_HANDLE_VALUE, ERROR_FILE_NOT_FOUND); T("SCM thấy dừng", state(s, &ex) == SERVICE_STOPPED && ex == 1067); T("không chờ lâu", GetTickCount() - t0 < 20000); T("chạy lại", StartServiceA(s, 0, NULL));
@@ -68,14 +125,34 @@ int main(int argc, char **argv) {
     T("CancelIoEx một", CancelIoEx(o, &ov[1])); FAILS("bị hủy", GetOverlappedResult(o, &ov[1], &n, TRUE), ERROR_OPERATION_ABORTED); v = 7; DeviceIoControl(h, M_KICK, &v, 4, NULL, 0, &n, NULL); T("thứ tự giữ nguyên", GetOverlappedResult(o, &ov[0], &n, TRUE) && out[0] == 7); T("CancelIo hết", CancelIo(o)); FAILS("bị hủy nốt", GetOverlappedResult(o, &ov[2], &n, TRUE), ERROR_OPERATION_ABORTED); FAILS("không còn gì để hủy", CancelIoEx(o, NULL), ERROR_NOT_FOUND); FAILS("không còn gì để đánh thức", DeviceIoControl(h, M_KICK, &v, 4, NULL, 0, &n, NULL), ERROR_NO_MORE_ITEMS);
     { v = 60; DWORD t0 = GetTickCount(); T("hẹn giờ + DPC", DeviceIoControl(h, M_TIMER, &v, 4, &v, 4, &n, NULL) && v == 2 && GetTickCount() - t0 >= 50); T("work item", DeviceIoControl(h, M_WORK, NULL, 0, &v, 4, &n, NULL) && v == 0x600D); }
     { HANDLE p = CreateIoCompletionPort(o, NULL, 77, 1); ULONG_PTR key = 0; OVERLAPPED *who = NULL; ov[3].hEvent = NULL; out[3] = 0; DeviceIoControl(o, M_WORK, NULL, 0, &out[3], 4, NULL, &ov[3]); T("cổng hoàn thành", GetQueuedCompletionStatus(p, &n, &key, &who, 10000) && key == 77 && who == &ov[3] && n == 4 && out[3] == 0x600D); CloseHandle(p); }
-    { HANDLE t = CreateThread(NULL, 0, blocker, h, 0, NULL); Sleep(30); v = 55; T("gọi song song trên cùng handle", DeviceIoControl(h, M_KICK, &v, 4, NULL, 0, &n, NULL)); T("luồng chờ nhận số", WaitForSingleObject(t, 10000) == 0 && GetExitCodeThread(t, &v) && v == 55); CloseHandle(t); }
+    T("gọi song song trên cùng handle, mỗi IRP đúng một gói", parallel_io());
     // event của chương trình do driver bật
     { ULONG64 at; HANDLE e = CreateEventA(NULL, FALSE, FALSE, NULL), m = CreateMutexA(NULL, 0, NULL); T("đưa event", (at = (ULONG_PTR)e, DeviceIoControl(h, M_EVENT, &at, 8, NULL, 0, &n, NULL))); T("chưa bật", WaitForSingleObject(e, 0) == WAIT_TIMEOUT); T("driver bật event", DeviceIoControl(h, M_SET, NULL, 0, NULL, 0, &n, NULL) && WaitForSingleObject(e, 10000) == 0); FAILS("handle không phải event", (at = (ULONG_PTR)m, DeviceIoControl(h, M_EVENT, &at, 8, NULL, 0, &n, NULL)), ERROR_INVALID_HANDLE); CloseHandle(e); CloseHandle(m); }
     T("tự kiểm trong nhân", DeviceIoControl(h, M_SELF, NULL, 0, r, 16, &n, NULL) && n == 8 && r[0] > 50 && !r[1]); if (r[1]) printf("mau.c dòng %lu sai\n", r[1]); { FILE *f = fopen("C:\\vigil-driver-mau.txt", "rb"); char t[8] = ""; if (f) { fread(t, 1, 7, f); fclose(f); } T("tệp driver ghi", !strcmp(t, "nhan")); DeleteFileA("C:\\vigil-driver-mau.txt"); }
     { char cmd[1200]; STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi; snprintf(cmd, sizeof cmd, "\"%s\\driver.exe\" con", dir); T("tiến trình thứ hai", CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)); WaitForSingleObject(pi.hProcess, 60000); GetExitCodeProcess(pi.hProcess, &v); T("dùng chung driver", v == 42); CloseHandle(pi.hProcess); CloseHandle(pi.hThread); }
     { HANDLE th[4]; DWORD w = 0, t0 = GetTickCount(); for (int i = 0; i < 4; i++) th[i] = CreateThread(NULL, 0, hammer, h, 0, NULL); for (int i = 0; i < 4; i++) { WaitForSingleObject(th[i], 60000); GetExitCodeThread(th[i], &v); w += v; CloseHandle(th[i]); } T("bốn luồng dồn dập", !w); printf("1212 lời gọi: %lu ms\n", GetTickCount() - t0); }
-    { char cmd[1200]; STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi; Stat q0, q; DeviceIoControl(h, M_STAT, NULL, 0, &q0, sizeof q0, &n, NULL); snprintf(cmd, sizeof cmd, "\"%s\\driver.exe\" treo", dir); CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi); q = q0; for (int i = 0; i < 400 && q.create == q0.create; i++) { Sleep(20); DeviceIoControl(h, M_STAT, NULL, 0, &q, sizeof q, &n, NULL); } Sleep(200); TerminateProcess(pi.hProcess, 9); WaitForSingleObject(pi.hProcess, 10000); for (int i = 0; i < 400 && q.close != q0.close + 1; i++) { Sleep(20); DeviceIoControl(h, M_STAT, NULL, 0, &q, sizeof q, &n, NULL); } T("chương trình bị giết: driver nhận CLEANUP và CLOSE", q.create == q0.create + 1 && q.close == q0.close + 1 && q.cleanup == q0.cleanup + 1); FAILS("yêu cầu của nó đã hủy", DeviceIoControl(h, M_KICK, &v, 4, NULL, 0, &n, NULL), ERROR_NO_MORE_ITEMS); CloseHandle(pi.hProcess); CloseHandle(pi.hThread); }
-    { Stat q; Sleep(100); T("đếm mở đóng", DeviceIoControl(h, M_STAT, NULL, 0, &q, sizeof q, &n, NULL) && q.create >= 7 && q.create - q.close == 2 && q.cleanup == q.close && q.cancelled == 3); if (bad) printf("mở %u dọn %u đóng %u hủy %u\n", q.create, q.cleanup, q.close, q.cancelled); }
+    {
+        char cmd[1200]; STARTUPINFOA si = { .cb = sizeof si }; PROCESS_INFORMATION pi;
+        Stat before, q = { 0 };
+        snprintf(cmd, sizeof cmd, "\"%s\\driver.exe\" treo", dir);
+        BOOL started = get_stat(h, &before) && CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+        T("tạo tiến trình treo", started);
+        if (started) {
+            T("IRP của con đã vào hàng đợi", wait_queue(h, 1));
+            T("dừng tiến trình con", TerminateProcess(pi.hProcess, 9) && WaitForSingleObject(pi.hProcess, 10000) == WAIT_OBJECT_0);
+            CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+            DWORD start = GetTickCount();
+            do {
+                if (!get_stat(h, &q) || q.close == before.close + 1) break;
+                Sleep(10);
+            } while (GetTickCount() - start < 8000);
+            T("chương trình bị giết: driver nhận CLEANUP và CLOSE", q.create == before.create + 1 && q.close == before.close + 1 && q.cleanup == before.cleanup + 1);
+            T("hủy đúng IRP của con", !q.queued && q.cancelled == before.cancelled + 1);
+            FAILS("yêu cầu của nó đã hủy", DeviceIoControl(h, M_KICK, &v, 4, NULL, 0, &n, NULL), ERROR_NO_MORE_ITEMS);
+        }
+        T("đếm mở đóng", get_stat(h, &q) && q.create >= 7 && q.create - q.close == 2 && q.cleanup == q.close && q.cancelled == 3);
+        if (bad) printf("mở %u dọn %u đóng %u hủy %u\n", q.create, q.cleanup, q.close, q.cancelled);
+    }
     { LPVOID m[1024]; char nm[260]; int hit = 0; if (EnumDeviceDrivers(m, sizeof m, &n)) for (DWORD i = 0; i < n / sizeof *m; i++) if (GetDeviceDriverBaseNameA(m[i], nm, sizeof nm) && !_stricmp(nm, "mau.sys")) hit++; T("EnumDeviceDrivers thấy driver", hit == (sizeof m[0] == 8)); }
     // dừng khi còn handle: STOP_PENDING tới khi đóng hết
     DeviceIoControl(o, M_PEND, NULL, 0, &out[0], 4, NULL, &ov[0]); CloseHandle(o); T("đóng handle hủy phần treo", WaitForSingleObject(ov[0].hEvent, 10000) == 0 && (DWORD)ov[0].Internal == 0xC0000120);

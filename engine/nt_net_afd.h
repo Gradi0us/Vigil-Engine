@@ -5,7 +5,7 @@ enum { AFD_RECV = 1, AFD_OOB = 2, AFD_SEND = 4, AFD_DISCONNECT = 8, AFD_ABORT = 
 typedef struct { u64 h; u32 events, status; } AfdEntry;
 typedef struct { i64 timeout; u32 n, exclusive; AfdEntry e[]; } AfdInfo;
 typedef struct AfdReq { // một yêu cầu. refs: số Sock đang treo cộng người giữ khác
-    _Atomic int refs; _Atomic bool done;
+    _Atomic int refs; _Atomic bool done; bool ready; // done chọn người ghi, ready dưới afd_mu báo đã ghi xong
     DevIo q; bool quiet; Obj *owner, *port; u64 key; // owner: handle mà yêu cầu gửi tới, để hủy
     AfdInfo *out; u32 status, bytes;
     struct AfdReq *next;
@@ -26,7 +26,7 @@ static bool afd_finish(AfdReq *r, u32 status, u64 h, u32 events) { // đúng m�
         if (r->q.apc && r->q.thread) thread_queue_apc(r->q.thread, r->q.apc, 3, (u64[]){ r->q.ctx, r->q.iosb, 0 });
         else if (r->port && r->q.ctx && !r->quiet) port_complete(r->port, r->key, r->q.ctx, r->bytes, status);
     }
-    pthread_mutex_lock(&afd_mu); pthread_cond_broadcast(&afd_cv); pthread_mutex_unlock(&afd_mu);
+    pthread_mutex_lock(&afd_mu); r->ready = true; pthread_cond_broadcast(&afd_cv); pthread_mutex_unlock(&afd_mu);
     return true;
 }
 static u32 afd_state(Sock *s) { // đang giữ s->mu: các sự kiện AFD đang đúng lúc này
@@ -95,9 +95,8 @@ static u32 afd_poll(Obj *owner, Obj *port, u64 key, const void *in, u32 nin, voi
     }
     if (sync) {
         struct timespec d; pthread_mutex_lock(&afd_mu);
-        while (!atomic_load(&r->done) || !r->status) { // chờ từng nhịp để luồng còn dừng được khi tiến trình đóng
-            if (atomic_load(&r->done)) break;
-            if (until >= 0 && now_ns() >= until) { pthread_mutex_unlock(&afd_mu); afd_finish(r, 0x102, 0, 0); pthread_mutex_lock(&afd_mu); continue; }
+        while (!r->ready) { // chờ từng nhịp để luồng còn dừng được khi tiến trình đóng
+            if (until >= 0 && now_ns() >= until && !atomic_load(&r->done)) { pthread_mutex_unlock(&afd_mu); afd_finish(r, 0x102, 0, 0); pthread_mutex_lock(&afd_mu); continue; }
             clock_gettime(CLOCK_REALTIME, &d); d.tv_nsec += 20000000; if (d.tv_nsec >= 1000000000) d.tv_nsec -= 1000000000, d.tv_sec++;
             pthread_cond_timedwait(&afd_cv, &afd_mu, &d);
         }

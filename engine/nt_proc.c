@@ -782,8 +782,8 @@ static u32 pipe_io(File *f, void *buf, u32 n, u32 *done, bool wr) {
 static bool readable(File *f) { Pipe *p = f->pipe; if (p->message && p->have) return true; struct pollfd q = { f->fd, POLLIN, 0 }; return f->fd < 0 || poll(&q, 1, 0) > 0; }
 
 // Việc chưa xong của handle mở với OVERLAPPED: một luồng canh mọi fd rồi báo xong như nhân Windows
-typedef struct IoOp { struct IoOp *next; File *f; void *buf; u32 n; u64 ov; int kind; } IoOp; // kind: 0 đọc, 1 ghi, 2 chờ khách
-static IoOp *ops; static int op_bell = -1;
+typedef struct IoOp { struct IoOp *next; File *f; void *buf; u32 n; u64 ov; int kind; u64 id; } IoOp; // kind: 0 đọc, 1 ghi, 2 chờ khách
+static IoOp *ops; static u64 op_id; static int op_bell = -1;
 MUTEX(op_mu);
 static u32 pipe_accept(File *f) { // 0 là đã có khách
     f->pipe->parted = false; int fd = accept4(f->pipe->listen, NULL, NULL, SOCK_CLOEXEC);
@@ -797,15 +797,18 @@ static void *op_main(void *u) {
     extern void role_worker(void) __attribute__((weak)); if (role_worker) role_worker();
     (void)u;
     for (;;) {
-        struct pollfd q[256]; IoOp *at[256]; int n = 1;
+        struct pollfd q[256]; u64 ids[256]; int n = 1;
         q[0] = (struct pollfd){ op_bell, POLLIN, 0 };
-        LOCK(op_mu); for (IoOp *o = ops; o && n < 256; o = o->next, n++) { at[n] = o; q[n] = (struct pollfd){ o->kind == 2 ? o->f->pipe->listen : o->f->fd, o->kind == 1 ? POLLOUT : POLLIN, 0 }; } UNLOCK(op_mu);
+        LOCK(op_mu); for (IoOp *o = ops; o && n < 256; o = o->next, n++) { ids[n] = o->id; q[n] = (struct pollfd){ o->kind == 2 ? o->f->pipe->listen : o->f->fd, o->kind == 1 ? POLLOUT : POLLIN, 0 }; } UNLOCK(op_mu);
         if (poll(q, (nfds_t)n, -1) < 0) continue;
         if (q[0].revents) { u64 v; if (read(op_bell, &v, 8) < 0) {} }
         for (int i = 1; i < n; i++) if (q[i].revents) {
             IoOp *hit = NULL, *first = NULL;
             LOCK(op_mu); // việc đọc của cùng một ống xong theo đúng thứ tự gọi
-            for (IoOp *o = ops; o; o = o->next) { if (!first && o->kind == at[i]->kind && (o == at[i] || o->f == at[i]->f)) first = o; if (o == at[i]) hit = o; }
+            // Trong lúc poll, pipe_cancel có thể đã giải phóng và tái dùng địa chỉ cũ.
+            for (hit = ops; hit && hit->id != ids[i]; hit = hit->next) {}
+            if (hit) for (first = ops; first != hit; first = first->next)
+                if (first->kind == hit->kind && first->f == hit->f) break;
             if (hit == first && hit) for (IoOp **p = &ops; *p; p = &(*p)->next) if (*p == hit) { *p = hit->next; break; }
             UNLOCK(op_mu);
             if (!hit || hit != first) continue;
@@ -824,8 +827,9 @@ static u64 op_queue(Cpu *c, File *f, int kind, void *buf, u32 n, Ov *ov) { // tr
     if (!o) return fail(c, E_MEMORY);
     ov->bytes = 0; atomic_store((_Atomic u64 *)&ov->internal, 0x103);
     if (ov->event & ~1ull) { Cpu t = *c; t.r[RCX] = ov->event & ~1ull; f_ResetEvent(&t); }
-    *o = (IoOp){ NULL, f, buf, n, (u64)ov, kind }; obj_ref(&f->o);
+    obj_ref(&f->o);
     LOCK(op_mu);
+    *o = (IoOp){ NULL, f, buf, n, (u64)ov, kind, ++op_id };
     if (op_bell < 0) {
         pthread_t t; pthread_attr_t a; op_bell = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
         pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 256 << 10);
@@ -894,7 +898,7 @@ u64 pipe_rw(Cpu *c, File *f, void *buf, u32 n, u32 *got, Ov *ov, bool wr) {
     }
     err = pipe_io(f, buf, n, &done, wr);
     if (got) *got = done;
-    if (ov && (!err || err == E_MOREDATA)) io_done(f, (u64)ov, err, done); else if (ov) { ov->bytes = done; ov->internal = 0xC000014B; }
+    if (ov && (!err || err == E_MOREDATA)) io_done(f, (u64)ov, err, done); else if (ov) { ov->bytes = done; atomic_store_explicit((_Atomic u64 *)&ov->internal, 0xC000014B, memory_order_release); }
     return err ? fail(c, err) : 1;
 }
 static File *pipe_get(Cpu *c, u64 h) { File *f = (File *)handle_get(h, OBJ_FILE); if (f && !f->pipe) { obj_put(&f->o); set_err(c, E_HANDLE); return NULL; } return f; }

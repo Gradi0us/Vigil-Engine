@@ -38,7 +38,7 @@ static i64 mono_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t)
 
 typedef struct Wait {
     struct Wait *next; u32 id, status, nout; int step, refs; bool sync; // step: 0 đang gửi, 1 driver đã treo, 2 xong
-    u64 info; u8 *out; DevIo q;
+    u64 info; u8 *out; DevIo q; bool pending;
 } Wait;
 typedef struct Hold { struct Hold *next; u64 h; Obj *o; } Hold;
 typedef struct { pthread_mutex_t mu, tx; pthread_cond_t cv; pthread_t reader; int fd; u32 id; bool dead, closing; Wait *w; Hold *held; File *f; } Conn;
@@ -53,10 +53,10 @@ static bool conn_send(Conn *k, DrvReq r, const void *in, const void *out) {
     if (!ok) shutdown(k->fd, SHUT_RDWR); // luồng đọc sẽ thấy và báo cho mọi yêu cầu
     return ok;
 }
-static void wait_put(Wait *w) { if (!--w->refs) { obj_put(w->q.thread); free(w); } } // đang giữ mu
+static void wait_put(Wait *w) { if (!--w->refs) { if (w->pending) obj_put(w->q.thread); free(w); } } // đang giữ mu
 static void conn_done(Conn *k, Wait *w, u32 st, u64 info) { // đang giữ mu; w đã rời danh sách
-    int was = w->step; w->status = st; w->info = info; w->step = 2;
-    if (was == 1 && !w->sync) { DevIo q = w->q; pthread_mutex_unlock(&k->mu); dev_finish(k->f, &q, st, info); pthread_mutex_lock(&k->mu); }
+    w->status = st; w->info = info; w->step = 2;
+    if (w->pending) { DevIo q = w->q; pthread_mutex_unlock(&k->mu); dev_finish(k->f, &q, st, info); pthread_mutex_lock(&k->mu); }
     pthread_cond_broadcast(&k->cv);
     wait_put(w);
 }
@@ -95,7 +95,7 @@ static void *conn_reader(void *arg) {
         if (!take(k->fd, w ? w->out : NULL, r.n, &bad)) break;
         if (!w) continue;
         pthread_mutex_lock(&k->mu);
-        if (r.status == 0x103) { w->step = 1; pthread_cond_broadcast(&k->cv); }
+        if (r.status == 0x103) { w->step = 1; w->pending = !w->sync; pthread_cond_broadcast(&k->cv); }
         else { for (p = &k->w; *p != w; p = &(*p)->next) {} *p = w->next; conn_done(k, w, r.n && bad ? 0xC0000005u : r.status, r.info); }
         pthread_mutex_unlock(&k->mu);
     }
@@ -114,7 +114,7 @@ extern struct Mod32 *wow_modules;
 static u32 conn_call(Conn *k, DrvReq r, const void *in, void *out, u64 *info, const DevIo *q, i64 end) {
     Wait *w = calloc(1, sizeof *w); if (!w) return 0xC000009Au;
     w->refs = 2; w->out = out; w->nout = r.nout; w->sync = !q;
-    if (q) { w->q = *q; w->q.thread = q->thread ? obj_ref(q->thread) : NULL; }
+    if (q) w->q = *q; // Chỉ nhận tham chiếu thread của bên gọi khi trả PENDING.
     r.pid = (u32)getpid(); r.tid = self ? self->id : 0; r.flags |= wow_modules ? DRV_WOW : 0;
     pthread_mutex_lock(&k->mu);
     if (k->dead) { w->refs = 1; wait_put(w); pthread_mutex_unlock(&k->mu); return GONE; }
@@ -124,7 +124,9 @@ static u32 conn_call(Conn *k, DrvReq r, const void *in, void *out, u64 *info, co
     pthread_mutex_lock(&k->mu);
     bool late = false;
     while (q ? !w->step : w->step != 2) if (!wait_until(k, end)) { late = true; end = -1; shutdown(k->fd, SHUT_RDWR); } // luồng đọc sẽ dọn
-    u32 st = late ? 0xC00000B5u : w->step == 1 ? 0x103 : w->status; *info = w->info;
+    // Sau PENDING chỉ luồng đọc báo xong, kể cả khi đã nhận kết quả trước lúc lấy lại mu.
+    u32 st = late ? 0xC00000B5u : w->pending ? 0x103 : w->status;
+    *info = w->pending ? 0 : w->info;
     wait_put(w); pthread_mutex_unlock(&k->mu);
     return st;
 }
