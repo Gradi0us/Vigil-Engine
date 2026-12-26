@@ -330,6 +330,26 @@ static DWORD WINAPI heavy_worker(void *arg) {
     }
     return 0;
 }
+// WakeAll khi khóa đang bị giữ: cả nhóm bị dời sang hàng chờ của khóa, mỗi lượt nhả phải gọi được người kế.
+static CONDITION_VARIABLE herd_cv; static volatile LONG herd_in, herd_go, herd_out;
+static DWORD WINAPI herd_cs(void *p) { (void)p; EnterCriticalSection(heavy_cs); herd_in++; while (!herd_go) SleepConditionVariableCS(&herd_cv, heavy_cs, INFINITE); herd_out++; LeaveCriticalSection(heavy_cs); return 0; }
+static DWORD WINAPI herd_srw(void *p) { (void)p; AcquireSRWLockExclusive(heavy_rw); herd_in++; while (!herd_go) SleepConditionVariableSRW(&herd_cv, heavy_rw, INFINITE, 0); herd_out++; ReleaseSRWLockExclusive(heavy_rw); return 0; }
+static void herd(int srw) {
+    int bad = 0;
+    for (int r = 0; r < 40 && !bad; r++) {
+        HANDLE h[6]; herd_in = herd_go = herd_out = 0; InitializeConditionVariable(&herd_cv);
+        for (int i = 0; i < 6; i++) h[i] = go(srw ? herd_srw : herd_cs, NULL);
+        for (int i = 0; i < 5000 && herd_in < 6; i++) Sleep(1);
+        Sleep(2);
+        if (srw) AcquireSRWLockExclusive(heavy_rw); else EnterCriticalSection(heavy_cs);
+        herd_go = 1; WakeAllConditionVariable(&herd_cv); Sleep(2);
+        if (srw) ReleaseSRWLockExclusive(heavy_rw); else LeaveCriticalSection(heavy_cs);
+        bad = WaitForMultipleObjects(6, h, TRUE, 5000) != WAIT_OBJECT_0 || herd_out != 6;
+        for (int i = 0; i < 6; i++) CloseHandle(h[i]);
+    }
+    check(!bad, srw ? "WakeAll dời hàng chờ sang SRW: không ai kẹt" : "WakeAll dời hàng chờ sang critical section: không ai kẹt");
+    if (bad) ExitProcess(2);
+}
 static void t_cs_heavy(void) {
     HANDLE h[8];
     for (int k = 0; k < 2; k++) {
@@ -339,6 +359,7 @@ static void t_cs_heavy(void) {
 #ifdef _WIN64
     test_lock_iat(heavy_cs);
 #endif
+    herd(0); herd(1);
     heavy_cycles();
     heavy_start = CreateEventA(NULL, TRUE, FALSE, NULL);
     if (!heavy_start) ExitProcess(2);

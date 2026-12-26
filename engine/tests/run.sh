@@ -360,7 +360,7 @@ if { coi 3d || coi arm3d; } && [ -s "$G/d11.exe" ] && [ -f "$ICD" ]; then # lớ
     if coi 3d; then
     gcc -std=gnu11 -O2 -Wall -Wextra tests/fluidmotion_case.c chen_khung.c chen_khung_canh.c -lm -o "$T/fluid_case" && "$T/fluid_case" && ok fluid_case || no fluid_case
     gcc -std=gnu11 -O2 -Wall -Wextra -DTEST_SCENE canh.c tests/optics_case.c -o "$T/scene_case" && "$T/scene_case" && ok scene_case || no scene_case
-    gcc -std=gnu11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections tests/d12_tile.c canh.c -Wl,--gc-sections -lpthread -o "$T/d12_tile" && "$T/d12_tile" && ok "d12_tile và ảnh nguội" || no d12_tile
+    gcc -std=gnu11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections tests/d12_tile.c canh.c -Wl,--gc-sections -lpthread -o "$T/d12_tile" && timeout 30 "$T/d12_tile" && ok "d12_tile, FIFO đầy và ảnh nguội" || no d12_tile
     gcc -std=gnu11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections tests/d11_scene.c canh.c -Wl,--gc-sections -o "$T/d11_scene" && "$T/d11_scene" && ok d11_scene || no d11_scene
     gcc -std=gnu11 -O2 -Wall -Wextra tests/d3d_area.c -o "$T/d3d_area" && "$T/d3d_area" && ok d3d_area || no d3d_area
     VIGIL_TEST_MB=1 VIGIL_OPT="mem.conlai=1" ve dxgi.budget "$X" "$G/dxgi.exe" budget
@@ -415,6 +415,12 @@ if { coi 3d || coi arm3d; } && [ -s "$G/d11.exe" ] && [ -f "$ICD" ]; then # lớ
     VIGIL_VK_NOBC=1 VIGIL_STATS=1 VIGIL_OPT='mem.capdan=1' ve d12.pages "$X" "$G/d12.exe"
     VIGIL_VK_NOBC=1 VIGIL_STATS=1 VIGIL_OPT='mem.khuc=1;mem.anhnguoi=1' ve d12.chunks "$X" "$G/d12.exe"
     VIGIL_D12_CPU_STATS=1 ve d12.stats $X "$G/d12.exe"
+    VIGIL_OPT='gpu.luong=1' ve d12.dispatch "$X" "$G/d12.exe" dispatch
+    VIGIL_OPT='gpu.som=1' ve d12.early "$X" "$G/d12.exe" dispatch
+    VIGIL_GPU_BATCH=4 VIGIL_OPT='gpu.luong=1;gpu.som=1;nhip.botgoi=1' ve d12.worker "$X" "$G/d12.exe"
+    VIGIL_DEM=1 VIGIL_GPU_BATCH=4 VIGIL_OPT='gpu.luong=1;gpu.som=1;nhip.botgoi=1' ve d12.dem "$X" "$G/d3d12cube.exe" 120
+    [ "$(grep -ac 'D12 frames=120 .*gpu_busy_ms=.*gpu_idle_ms=.*first_ms=.*limit=4 .*waits\[' "$T/d12.dem.err")" = 1 ] &&
+        ok "D12 một báo cáo sau 120 khung" || no d12.dem.report
     VIGIL_REQUIRE_STATS=1 VIGIL_D11_SO_COMPUTE=1 ve d11.compute $X "$G/d11.exe"
     VIGIL_OPT="gpu.indirect=1;gpu.hoi=1" ve d12.indirect $X "$G/d12.exe"
     VIGIL_STATS=1 VIGIL_OPT='gpu.tile=1;gpu.nap=0;gpu.gop=0' ve d12.tile $X "$G/d12.exe"

@@ -322,6 +322,27 @@ void role_last(void) {
 void core_child(void) { join_role(GAME); }
 void role_background(void) { join_role(BACKGROUND); }
 void role_worker(void) { join_role(WORKER); }
+void role_submit(void) {
+    join_role(HEAVY);
+    if (!mine || mine->role == FREE) return;
+    Hardware h;
+    identify(&h);
+    pthread_mutex_lock(&role_mu);
+    if (!active) {
+        const double *power = power_ready && measured_key == h.key ? measured : h.declared;
+        Masks m;
+        if (local_masks(&m, power, h.n, &mine->old)) {
+            cpu_set_t set = CPU_COUNT(&m.strong) ? m.strong : m.worker;
+            // Dành một nhân đỉnh cho luồng chính khi nhiều nhân đồng hạng.
+            for (int i = 0; i < h.n; i++) if (CPU_ISSET(i, &m.main)) {
+                CPU_CLR(i, &set);
+                break;
+            }
+            move_member(mine, &set);
+        }
+    }
+    pthread_mutex_unlock(&role_mu);
+}
 
 static void release_core(Member *r) {
     if (r->clamped) clamp_min(r->tid, 0);

@@ -833,8 +833,51 @@ static int scene_test12(bool compute,bool varying = false) {
     return bad != 0;
 }
 
+static int dispatch_test() {
+    const UINT count = 97;
+    UINT values[count];
+    for (UINT i = 0; i < count; i++) values[i] = 0xac000000u + i;
+    ID3D12Resource *src = upload(values, sizeof values), *dst = readback(sizeof values);
+    ID3D12Fence *gate = NULL, *step = NULL;
+    if (!src || !dst || !OK(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, ID(ID3D12Fence, &gate))) ||
+        !OK(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, ID(ID3D12Fence, &step)))) return 1;
+    OK(queue->Wait(gate, 1));
+    for (UINT i = 0; i < count; i++) {
+        if (i && !OK(list->Reset(al, NULL))) return 1;
+        list->CopyBufferRegion(dst, i * 4, src, i * 4, 4);
+        if (!OK(list->Close())) return 1;
+        ID3D12CommandList *cmd = list;
+        queue->ExecuteCommandLists(1, &cmd);
+        OK(queue->Signal(step, i + 1));
+    }
+    list->Release();
+    check(step->GetCompletedValue() == 0, "Wait giữ cả dãy lệnh");
+    OK(queue2->Signal(gate, 1));
+    OK(queue2->Wait(step, count));
+    OK(queue2->Signal(fence, ++mark));
+    wait(mark);
+    bool same = step->GetCompletedValue() == count;
+    for (UINT i = 0; i < count; i++) same &= word(dst, i) == values[i];
+    check(same, "đủ 97 bản chép sau khi huỷ list, fence chéo hai chiều");
+    OK(al->Reset());
+    D3D12_COMMAND_QUEUE_DESC desc = {};
+    ID3D12CommandQueue *temp = NULL;
+    if (!OK(dev->CreateCommandQueue(&desc, ID(ID3D12CommandQueue, &temp)))) return 1;
+    OK(temp->Wait(gate, 2));
+    OK(temp->Signal(step, count + 1));
+    temp->Release();
+    OK(gate->Signal(2));
+    OK(queue->Signal(fence, ++mark));
+    wait(mark);
+    check(step->GetCompletedValue() == count && SUCCEEDED(dev->GetDeviceRemovedReason()),
+          "huỷ hàng đang chờ bỏ tín hiệu treo, hàng khác còn chạy");
+    gate->Release(); step->Release(); src->Release(); dst->Release();
+    al->Release(); queue2->Release(); queue->Release(); fence->Release(); CloseHandle(event);
+    return bad != 0;
+}
 int main(int argc, char **argv) {
     SetConsoleOutputCP(CP_UTF8); if (!OK(D3D12CreateDevice(NULL, D3D_FEATURE_LEVEL_11_0, ID(ID3D12Device, &dev)))) return 1; D3D12_COMMAND_QUEUE_DESC qd = {}; OK(dev->CreateCommandQueue(&qd, ID(ID3D12CommandQueue, &queue))); qd.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE; OK(dev->CreateCommandQueue(&qd, ID(ID3D12CommandQueue, &queue2))); OK(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, ID(ID3D12CommandAllocator, &al))); OK(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, al, NULL, ID(ID3D12GraphicsCommandList, &list))); OK(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, ID(ID3D12Fence, &fence))); event = CreateEventA(NULL, FALSE, FALSE, NULL);
+    if (argc > 1 && !strcmp(argv[1], "dispatch")) return dispatch_test();
     views = heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 64, true); samps = heap(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 8, true); rtvs = heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 8, false); dsvs = heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 2, false); cpu = heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4, false); vstep = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV); rstep = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV); vc = views->GetCPUDescriptorHandleForHeapStart(); vg = views->GetGPUDescriptorHandleForHeapStart(); rc = rtvs->GetCPUDescriptorHandleForHeapStart(); dc = dsvs->GetCPUDescriptorHandleForHeapStart(); cc = cpu->GetCPUDescriptorHandleForHeapStart();
     rt = make(texdesc(W_, W_, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_RENDER_TARGET); back = readback(2 * PITCH * W_); dev->CreateRenderTargetView(rt, NULL, rat(0));
     static const Vert v[] = { // 0: nửa trên trái, xanh lá, z 0.5, thuận kim. 3: nửa dưới phải, đỏ 0.2. 6: nửa dưới phải ngược kim. 9: nửa dưới phải z 0.7. 12: nửa dưới phải tím. 15: phủ kín, màu là uv
