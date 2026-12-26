@@ -2,12 +2,33 @@
 #include <windows.h>
 #include <d3d10_1.h>
 #include <d3d10effect.h>
+#include <d3d10shader.h>
 #include <stdio.h>
 #include "d3d_dxbc.h"
 static int bad, good; static void ck(bool ok, const char *w) { if (ok) good++; else { bad++; printf("SAI %s\n", w); } fflush(stdout); }
 #define OK(x) ck(SUCCEEDED(x), #x)
 int main() {
     ID3D10Device *d = NULL; OK(D3D10CreateDevice(NULL, D3D10_DRIVER_TYPE_HARDWARE, NULL, 0, D3D10_SDK_VERSION, &d)); if (!d) return 1;
+    {
+        const char src[]="float4 main(float4 pos:POSITION):SV_Position{return pos;}";
+        ID3D10Blob *blob=NULL,*messages=NULL;
+        const char *profile=D3D10GetVertexShaderProfile(d);
+        ck(profile && !strcmp(profile,"vs_4_0"),"D3D10GetVertexShaderProfile");
+        OK(D3D10CompileShader(src,sizeof(src)-1,NULL,NULL,NULL,"main","vs_4_0",0,&blob,&messages));
+        if (messages) messages->Release();
+        if (blob) {
+            ID3D10ShaderReflection *r=NULL;
+            OK(D3D10ReflectShader(blob->GetBufferPointer(),blob->GetBufferSize(),&r));
+            if (r) {
+                struct { D3D10_SHADER_DESC desc; UINT guard; } out={};
+                out.guard=123456;
+                OK(r->GetDesc(&out.desc));
+                ck(out.guard==123456 && out.desc.InputParameters==1 && out.desc.OutputParameters==1,"D3D10 reflection");
+                r->Release();
+            }
+            blob->Release();
+        }
+    }
     Code c; op(c, 106 | 1 << 11, {}); op(c, 89, { cbuf(0, 2, ALL) }); op(c, 96, { dst(VREG, 0, X) }, { 6 }); op(c, 103, { dst(OUTPUT, 0, XYZW) }, { 1 }); op(c, 104, {}, { 1 });
     op(c, AND, { dst(TEMP, 0, X), srcr(VREG, 0, 0), immu(1, 1, 1, 1) }); op(c, 85, { dst(TEMP, 0, Y), srcr(VREG, 0, 0), immu(1, 1, 1, 1) }); op(c, UTOF, { dst(TEMP, 0, XY), srcr(TEMP, 0, ALL) });
     op(c, MAD, { dst(OUTPUT, 0, XY), srcr(TEMP, 0, ALL), cbuf(0, 0, swz(2, 3, 2, 3)), cbuf(0, 0, ALL) }); op(c, MOV, { dst(OUTPUT, 0, Z | W), imm(0, 0, 0, 1) }); op(c, RET, {});

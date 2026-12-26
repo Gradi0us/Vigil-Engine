@@ -250,8 +250,8 @@ static i64 rsa_unpad(const Rsa *k, u8 *em, int oaep, const u8 *label, u32 ln) { 
 // ======== bcrypt ========
 
 enum { A_RNG = 0x52, A_AES, A_RC4, A_RSA, A_PBKDF2 }; // ngoài H_*
-typedef struct { u32 magic; int alg, mode; bool mac, reuse; } BAlg;
-typedef struct { u32 magic; bool reuse, done; Mac now, first; } BHash;
+typedef struct { u32 magic; int alg, mode; bool mac; u32 flags; } BAlg;
+typedef struct { u32 magic; bool reuse, done; u32 count; Mac now, first; } BHash;
 typedef struct { u32 magic; int alg, mode; u32 seg, secret_n; u8 secret[64], iv[16]; Aes aes; Rc4 rc4; Rsa *rsa; u32 padding; u32 calg; } BKey; // CryptoAPI dùng chung khóa này
 enum { MG_ALG = 0x474C4142, MG_HASH = 0x48534142, MG_KEY = 0x59454B42, MG_CHASH = 0x48534143 };
 static const struct { const char *name; int alg; } alg_names[] = { { "RNG", A_RNG }, { "FIPS186DSARNG", A_RNG }, { "MD5", H_MD5 }, { "SHA1", H_SHA1 }, { "SHA256", H_SHA256 }, { "SHA384", H_SHA384 }, { "SHA512", H_SHA512 }, { "AES", A_AES }, { "RC4", A_RC4 }, { "RSA", A_RSA }, { "RSA_SIGN", A_RSA }, { "PBKDF2", A_PBKDF2 } };
@@ -267,9 +267,9 @@ F(BCryptGenRandom) { if (!P(void, 1) && U32(2)) return NTS_PARAM; if (!arg(c, 0)
 F(BCryptOpenAlgorithmProvider) {
     int a = alg_by_name(P(u16, 1)); u32 fl = U32(3); if (!arg(c, 0) || !arg(c, 1)) return NTS_PARAM;
     *P(u64, 0) = 0; if (!a) return NTS_NOTFOUND;
-    if (fl & ~0x38u || (fl & 8 && !hash_size(a))) return NTS_PARAM;
+    if (fl & ~0x78u || (fl & 0x48 && !hash_size(a))) return NTS_PARAM;
     BAlg *b = calloc(1, sizeof *b); if (!b) return NTS_NOMEM;
-    *b = (BAlg){ MG_ALG, a, M_CBC, fl >> 3 & 1, fl >> 5 & 1 }; *P(u64, 0) = (u64)b; return 0;
+    *b = (BAlg){ MG_ALG, a, M_CBC, fl >> 3 & 1, fl }; *P(u64, 0) = (u64)b; return 0;
 }
 F(BCryptCloseAlgorithmProvider) { BAlg *a = balg_get(arg(c, 0)); if (!a) return NTS_HANDLE; if (arg(c, 0) >= 0x10000) { a->magic = 0; free(a); } return 0; }
 static u32 prop_out(Cpu *c, const void *v, u32 n) { if (!P(u32, 4)) return NTS_PARAM; *P(u32, 4) = n; if (!P(void, 2)) return 0; if (U32(3) < n) return NTS_SMALL; memcpy(P(void, 2), v, n); return 0; }
@@ -281,6 +281,10 @@ F(BCryptGetProperty) {
     if (a) { alg = a->alg; mode = a->mode; mac = a->mac; } else if (magic == MG_KEY) { k = (BKey *)h; alg = k->alg; mode = k->mode; key_bits = k->rsa ? k->rsa->bytes * 8 : k->secret_n * 8; } else if (magic == MG_HASH) { alg = ((BHash *)h)->now.in.alg; mac = ((BHash *)h)->now.mac; } else return NTS_HANDLE;
     u32 v, hs = hash_size(alg);
     if (!strcmp(p, "AlgorithmName")) return prop_text(c, alg_name(alg));
+    if (!strcmp(p, "MultiObjectLength") && a && hs) {
+        u32 lengths[2]={0,sizeof(BHash)};
+        return prop_out(c,lengths,sizeof lengths);
+    }
     if (!strcmp(p, "ObjectLength")) { if (!hs && alg != A_AES && alg != A_RC4) return NTS_NOTSUP; v = hs ? sizeof(BHash) : 654; return prop_out(c, &v, 4); }
     if (!strcmp(p, "HashDigestLength") && hs) return prop_out(c, &hs, 4);
     if (!strcmp(p, "HashBlockLength") && hs) { v = hash_block(alg); return prop_out(c, &v, 4); }
@@ -306,15 +310,16 @@ F(BCryptSetProperty) {
     return NTS_NOTSUP;
 }
 static BHash *bhash_get(u64 h) { return h >= 0x10000 && *(u32 *)h == MG_HASH ? (BHash *)h : NULL; }
+#include "nt_multi_hash.h"
 F(BCryptCreateHash) {
     BAlg *a = balg_get(arg(c, 0)); if (!a) return NTS_HANDLE; if (!hash_size(a->alg)) return NTS_NOTSUP; if (!arg(c, 1) || (arg(c, 2) && U32(3) < 1)) return NTS_PARAM;
     BHash *h = calloc(1, sizeof *h); if (!h) return NTS_NOMEM; // không dùng vùng nhớ chương trình cấp: nó được phép giải phóng ngay sau BCryptDestroyHash
-    h->magic = MG_HASH; h->reuse = a->reuse || U32(6) & 0x20; mac_begin(&h->now, a->alg, a->mac, P(u8, 4), arg(c, 4) ? U32(5) : 0); h->first = h->now; *P(u64, 1) = (u64)h; return 0;
+    h->magic = MG_HASH; h->reuse = ((a->flags | U32(6)) & 0x20) != 0; mac_begin(&h->now, a->alg, a->mac, P(u8, 4), arg(c, 4) ? U32(5) : 0); h->first = h->now; *P(u64, 1) = (u64)h; return 0;
 }
 F(BCryptHashData) { BHash *h = bhash_get(arg(c, 0)); if (!h) return NTS_HANDLE; if (h->done) return NTS_HANDLE; if (U32(2)) hash_add(&h->now.in, P(void, 1), U32(2)); return 0; }
 F(BCryptFinishHash) { BHash *h = bhash_get(arg(c, 0)); if (!h || h->done) return NTS_HANDLE; if (U32(2) != hash_size(h->now.in.alg) || !arg(c, 1)) return NTS_PARAM; mac_end(&h->now, P(u8, 1)); if (h->reuse) h->now = h->first; else h->done = true; return 0; }
-F(BCryptDuplicateHash) { BHash *h = bhash_get(arg(c, 0)), *n; if (!h) return NTS_HANDLE; if (!(n = malloc(sizeof *n))) return NTS_NOMEM; *n = *h; *P(u64, 1) = (u64)n; return 0; }
-F(BCryptDestroyHash) { BHash *h = bhash_get(arg(c, 0)); if (!h) return NTS_HANDLE; memset(h, 0, sizeof *h); free(h); return 0; }
+F(BCryptDuplicateHash) { BHash *h = bhash_get(arg(c, 0)), *n; if (!h) return NTS_HANDLE; size_t bytes=(h->count?h->count:1)*sizeof *h; if (!(n = malloc(bytes))) return NTS_NOMEM; memcpy(n,h,bytes); *P(u64, 1) = (u64)n; return 0; }
+F(BCryptDestroyHash) { BHash *h = bhash_get(arg(c, 0)); if (!h) return NTS_HANDLE; memset(h, 0, (h->count?h->count:1)*sizeof *h); free(h); return 0; }
 F(BCryptHash) { BAlg *a = balg_get(arg(c, 0)); Mac m; if (!a || !hash_size(a->alg)) return NTS_HANDLE; if (U32(6) != hash_size(a->alg)) return NTS_PARAM; mac_begin(&m, a->alg, a->mac, P(u8, 1), arg(c, 1) ? U32(2) : 0); hash_add(&m.in, P(void, 3), U32(4)); mac_end(&m, P(u8, 5)); return 0; }
 static void pbkdf2(int alg, const u8 *pw, u64 pn, const u8 *salt, u64 sn, u64 iter, u8 *out, u32 n) {
     Mac base, m; u8 u[64], t[64], ct[4]; u32 hs = hash_size(alg); mac_begin(&base, alg, true, pw, pn);
@@ -587,7 +592,7 @@ F(CryptUnprotectMemory) { u32 n = U32(1); if (n % 16) return fail(c, E_PARAM); A
 
 #define C3(n) R("crypt32", n)
 #define CRYPT_TABLE \
-    B(BCryptGenRandom) B(BCryptOpenAlgorithmProvider) B(BCryptCloseAlgorithmProvider) B(BCryptGetProperty) B(BCryptSetProperty) B(BCryptCreateHash) B(BCryptHashData) B(BCryptFinishHash) B(BCryptDuplicateHash) B(BCryptDestroyHash) B(BCryptHash) \
+    B(BCryptGenRandom) B(BCryptOpenAlgorithmProvider) B(BCryptCloseAlgorithmProvider) B(BCryptGetProperty) B(BCryptSetProperty) B(BCryptCreateHash) B(BCryptCreateMultiHash) B(BCryptProcessMultiOperations) B(BCryptHashData) B(BCryptFinishHash) B(BCryptDuplicateHash) B(BCryptDestroyHash) B(BCryptHash) \
     B(BCryptDeriveKeyPBKDF2) B(BCryptGenerateSymmetricKey) B(BCryptKeyDerivation) B(BCryptDuplicateKey) B(BCryptDestroyKey) B(BCryptImportKeyPair) B(BCryptImportKey) B(BCryptExportKey) B(BCryptGenerateKeyPair) B(BCryptFinalizeKeyPair) B(BCryptSecretAgreement) \
     B(BCryptDestroySecret) B(BCryptDeriveKey) B(BCryptDeriveKeyCapi) B(BCryptEncrypt) B(BCryptDecrypt) B(BCryptVerifySignature) B(BCryptSignHash) B(BCryptGetFipsAlgorithmMode) B(BCryptFreeBuffer) B(BCryptEnumAlgorithms) \
     V2(CryptAcquireContext) V(CryptReleaseContext) V(CryptContextAddRef) V(CryptGenRandom) V2(CryptEnumProviders) V(CryptGetProvParam) V(CryptSetProvParam) V(CryptCreateHash) V(CryptHashData) V(CryptHashSessionKey) V(CryptGetHashParam) V(CryptSetHashParam) \

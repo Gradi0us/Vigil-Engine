@@ -2782,7 +2782,10 @@ struct Rf { u64 vt; _Atomic int ref; bool v12; u8 *blob; size_t size; const u8 *
 static u32 rd32(const Rf *r, u64 at) { u32 v = 0; if (at + 4 <= r->rl) memcpy(&v, r->rd + at, 4); return v; }
 static const char *rdstr(const Rf *r, u32 at) { return at < r->rl && memchr(r->rd + at, 0, r->rl - at) ? (const char *)r->rd + at : ""; }
 static u64 vt_cb, vt_var, vt_ty;
-static RNode *node(Rf *r, u64 vt, u32 at, u32 cb) { // mọi nút sống tới khi reflection bị hủy
+static RNode *node(Rf *r, u64 vt, u32 at, u32 cb) {
+    if (vt==vt_cb) vt=r->none_cb.vt;
+    else if (vt==vt_var) vt=r->none_var.vt;
+    else if (vt==vt_ty) vt=r->none_ty.vt; // mọi nút sống tới khi reflection bị hủy
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; pthread_mutex_lock(&mu); RNode *n = NULL; for (int i = 0; i < r->nn; i++) if (r->node[i].vt == vt && r->node[i].at == at && r->node[i].cb == cb) n = &r->node[i];
     if (!n && r->nn < 65536 / 4) { n = &r->node[r->nn++]; *n = (RNode){ vt, r, at, cb, true }; } pthread_mutex_unlock(&mu); return n ? n : &r->none_ty;
 }
@@ -2847,4 +2850,5 @@ F(a_reflect) {
 }
 #define ROWS(d) { d, "D3DCompile", a_compile, NULL }, { d, "D3DCompile2", a_compile2, NULL }, { d, "D3DCompileFromFile", a_compile_file, NULL }, { d, "D3DPreprocess", a_preprocess, NULL }, { d, "D3DCreateBlob", a_create_blob, NULL }, { d, "D3DReadFileToBlob", a_read, NULL }, { d, "D3DWriteBlobToFile", a_write, NULL }, \
     { d, "D3DGetBlobPart", a_part, NULL }, { d, "D3DSetBlobPart", a_set_part, NULL }, { d, "D3DStripShader", a_strip, NULL }, { d, "D3DReflect", a_reflect, NULL }, { d, "D3DDisassemble", a_disasm, NULL }, { d, "D3DGetInputSignatureBlob", a_in_sig, NULL }, { d, "D3DGetOutputSignatureBlob", a_out_sig, NULL }, { d, "D3DGetInputAndOutputSignatureBlob", a_io_sig, NULL }, { d, "D3DGetDebugInfo", a_debug, NULL }
-const Api api_d3dc[] = { ROWS("d3dcompiler_47"), ROWS("d3dcompiler_46"), ROWS("d3dcompiler_43"), { 0 } };
+#include "nt_shader10.h"
+const Api api_d3dc[] = { SHADER10("d3d10"), SHADER10("d3d10_1"), ROWS("d3dcompiler_47"), ROWS("d3dcompiler_46"), ROWS("d3dcompiler_43"), { 0 } };

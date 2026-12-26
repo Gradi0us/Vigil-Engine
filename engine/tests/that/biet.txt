@@ -15,8 +15,6 @@ sys.SetErrorMode(1)
 dll.msvfw32
 # Chưa có đối tượng tệp và luồng AVI của AVIFileOpen, AVIStreamRead.
 dll.avifil32
-# Chưa triển khai IXmlReader và IXmlWriter của XmlLite.
-dll.xmllite
 # nt_snd.c có giao diện phiên qua MMDevice, chưa có đường tạo đối tượng COM của AudioSes.
 dll.audioses
 # WinHTTP không cung cấp API phiên và yêu cầu WebIO.

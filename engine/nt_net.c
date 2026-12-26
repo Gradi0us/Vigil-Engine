@@ -1708,7 +1708,7 @@ static bool query_service(const char *s, int type, u16 *port, int *only) { // on
     }
     return false;
 }
-enum { AI_A, AI_W, AI_EX };
+enum { AI_A, AI_W, AI_EX, AI_EX_A };
 static void ai_free(u64 p, int kind) { while (p) { Ai *a = (Ai *)p; p = kind == AI_EX ? a->ex.next : a->next; free(a); } }
 static u32 lookup(const char *node, const char *serv, const Ai *hint, int kind, u64 *out) {
     int family = hint ? hint->family : 0, type = hint ? hint->type : 0, proto = hint ? hint->proto : 0, only = 0; u32 flags = hint ? (u32)hint->flags : 0; u16 port = 0;
@@ -1736,12 +1736,12 @@ static u32 lookup(const char *node, const char *serv, const Ai *hint, int kind, 
     }
     u64 *tail = out;
     for (u32 i = 0; i < n; i++) {
-        bool six = a[i].sa.sa_family == AF_INET6; size_t cl = i == 0 && node && flags & 0x20002 ? strlen(canon) + 1 : 0, alen = six ? 28 : 16, room = kind == AI_EX ? 72 : 48;
+        bool six = a[i].sa.sa_family == AF_INET6; size_t cl = i == 0 && node && flags & 0x20002 ? strlen(canon) + 1 : 0, alen = six ? 28 : 16, room = kind >= AI_EX ? 72 : 48;
         Ai *r = calloc(1, room + 32 + cl * 2); u8 *at = (u8 *)r + room;
         a[i].in.sin_port = htons(port); addr_out(&a[i], (socklen_t)alen, at, (int)alen);
         r->family = six ? WIN_INET6 : AF_INET; r->type = type; r->proto = proto; r->addrlen = alen; r->addr = (u64)at;
-        if (cl) { r->canon = (u64)(at + 32); if (kind == AI_A) memcpy(at + 32, canon, cl); else a2w(canon, -1, (u16 *)(at + 32), cl); }
-        *tail = (u64)r; tail = kind == AI_EX ? &r->ex.next : &r->next;
+        if (cl) { r->canon = (u64)(at + 32); if (kind == AI_A || kind == AI_EX_A) memcpy(at + 32, canon, cl); else a2w(canon, -1, (u16 *)(at + 32), cl); }
+        *tail = (u64)r; tail = kind >= AI_EX ? &r->ex.next : &r->next;
     }
     return 0;
 }
@@ -1756,6 +1756,13 @@ static u64 get_addr_info(Cpu *c, bool wide) { // trả mã lỗi thẳng, và c�
 F(getaddrinfo) { return get_addr_info(c, false); }
 F(GetAddrInfoW) { return get_addr_info(c, true); }
 F(freeaddrinfo) { ai_free(arg(c, 0), AI_A); return 0; }
+F(GetAddrInfoExA) {
+    if (!atomic_load(&started)) { set_err(c, WSANOTINITIALISED); return WSANOTINITIALISED; }
+    if (!arg(c,5)) { set_err(c, WSAEFAULT); return WSAEFAULT; }
+    u32 e=lookup(P(char,0),P(char,1),P(Ai,4),AI_EX_A,P(u64,5));
+    if (arg(c,9)) *P(u64,9)=0;
+    set_err(c,e); return e;
+}
 F(GetAddrInfoExW) { // (tên, dịch vụ, không gian tên, nhà cung cấp, gợi ý, *ra, hạn, ov, fn, handle): xong ngay nên không cần gọi lại
     char a[1100], b[256];
     if (!atomic_load(&started)) { set_err(c, WSANOTINITIALISED); return WSANOTINITIALISED; }
@@ -2840,7 +2847,7 @@ const Api api_net[] = {
     W(WSASocketW), WA(WSASocketA, WSASocketW), W(WSAAccept), WA(WSAConnect, connect), W(WSASend), W(WSASendTo), W(WSARecv), W(WSARecvFrom), W(WSASendMsg), W(WSASendDisconnect), W(WSARecvDisconnect), W(WSAGetOverlappedResult), W(WSAIoctl), W(WSAPoll),
     W(WSACreateEvent), W(WSACloseEvent), W(WSASetEvent), W(WSAResetEvent), W(WSAWaitForMultipleEvents), W(WSAEventSelect), W(WSAEnumNetworkEvents), W(WSAEnumProtocolsA), W(WSAEnumProtocolsW), W(WSADuplicateSocketA), W(WSADuplicateSocketW),
     W(WSAHtonl), W(WSAHtons), WA(WSANtohl, WSAHtonl), WA(WSANtohs, WSAHtons), W(inet_pton), W(InetPtonW), W(inet_ntop), W(InetNtopW), W(WSAAddressToStringA), W(WSAAddressToStringW), W(WSAStringToAddressA), W(WSAStringToAddressW),
-    W(getaddrinfo), WA(GetAddrInfoA, getaddrinfo), W(GetAddrInfoW), W(freeaddrinfo), WA(FreeAddrInfoA, freeaddrinfo), WA(FreeAddrInfoW, freeaddrinfo), W(GetAddrInfoExW), W(FreeAddrInfoExW), WA(FreeAddrInfoEx, FreeAddrInfoExW), W(GetAddrInfoExCancel), W(GetAddrInfoExOverlappedResult), W(getnameinfo), WA(GetNameInfoA, getnameinfo), W(GetNameInfoW), W(GetHostNameW),
+    W(getaddrinfo), WA(GetAddrInfoA, getaddrinfo), W(GetAddrInfoW), W(freeaddrinfo), WA(FreeAddrInfoA, freeaddrinfo), WA(FreeAddrInfoW, freeaddrinfo), W(GetAddrInfoExA), W(GetAddrInfoExW), W(FreeAddrInfoExW), WA(FreeAddrInfoEx, FreeAddrInfoExW), W(GetAddrInfoExCancel), W(GetAddrInfoExOverlappedResult), W(getnameinfo), WA(GetNameInfoA, getnameinfo), W(GetNameInfoW), W(GetHostNameW),
     WA(WSALookupServiceBeginA, WSALookupServiceBegin), WA(WSALookupServiceBeginW, WSALookupServiceBegin), WA(WSALookupServiceNextA, WSALookupServiceNext), WA(WSALookupServiceNextW, WSALookupServiceNext), WA(WSALookupServiceEnd, WSALookupServiceNext),
     WA(WSAEnumNameSpaceProvidersA, WSAEnumNameSpaceProviders), WA(WSAEnumNameSpaceProvidersW, WSAEnumNameSpaceProviders), W(WSAProviderConfigChange), WA(WSAConnectByNameW, unsupported0), WA(WSAConnectByNameA, unsupported0), WA(WSAConnectByList, unsupported0), WA(WSAJoinLeaf, unsupported),
     WA(WSANSPIoctl, unsupported), WA(WSASetServiceA, unsupported), WA(WSASetServiceW, unsupported), WA(WSAInstallServiceClassA, unsupported), WA(WSAInstallServiceClassW, unsupported), WA(WSARemoveServiceClass, unsupported), WA(WSAGetServiceClassInfoA, unsupported), WA(WSAGetServiceClassInfoW, unsupported),

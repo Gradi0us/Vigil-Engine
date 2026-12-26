@@ -1724,6 +1724,7 @@ static u32 open10(void *adapter, u32 type, u32 flags, u32 level, u32 sdk, void *
     if (dev) *dev = d; else ob_rel(d);
     return dev ? D3D_OK : D3D_FALSE;
 }
+u32 d10_shader_level(void *device) { return ((Dv *)device)->level; }
 F(D3D10CreateDevice) { return open10(P(void, 0), U32(1), U32(3), 0xa000, U32(4), NULL, NULL, P(void *, 5)); }
 F(D3D10CreateDeviceAndSwapChain) { return open10(P(void, 0), U32(1), U32(3), 0xa000, U32(4), P(void, 5), P(void *, 6), P(void *, 7)); }
 F(D3D10CreateDevice1) { return open10(P(void, 0), U32(1), U32(3), U32(4), U32(5), NULL, NULL, P(void *, 6)); }
