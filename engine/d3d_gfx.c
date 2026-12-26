@@ -18,6 +18,7 @@
 #define ALIGN(x, a) (((x) + (a) - 1) / (a) * (a))
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
+#include "d3d_area.h"
 enum { NCB = 16, NSAMP = 16, NSRV = 128, NUAV = 64, SLOTS = NCB + NSAMP + NSRV + NUAV * 2, NVB = 32, NATTR = 32, NSTAGE = 6, NBATCH = 6, NVP = 16, TRIM_EVERY = 32 };
 enum { PRE, BEF, MAIN }; // theo thứ tự chạy
 #define S_COLOR VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT
@@ -607,6 +608,7 @@ typedef struct { u64 passes, barriers, images, draws, sets, pipes, submits, fram
 typedef struct { u64 key, last; GView *rt[8], *ds; int nrt, score; } Guess; // lượt vẽ có bộ đích `key` lần trước được nối tiếp bằng bộ đích rộng hơn này
 struct GList { u8 *p; size_t n, cap; GObj **held; int nh, ch; u8 **mem; int nm, cm; bool bad; };
 struct GCtx {
+    DrawArea planned; bool narrow;
     Dev *d; Line *l; State s; GList *rec; bool dead;
     Batch b[NBATCH]; int bi; bool open, pre_used, main_used; Up *spare; int nspare, cspare;
     Bars bar[3]; u64 bar_next, draw_id;
@@ -917,7 +919,7 @@ static void end_pass(GCtx *g) {
     if (!g->pass.open) return;
     if (g->pass.so) so_stop(g);
     for (int k = 0; k < 7; k++) seg_end(g, k);
-    g->pass.open = false; g->d->vkCmdEndRendering(cb_of(g, MAIN)); g->dres = 0x3f; g->vres = true;
+    g->narrow = false; g->pass.open = false; g->d->vkCmdEndRendering(cb_of(g, MAIN)); g->dres = 0x3f; g->vres = true;
     if (g->pass.split) { bars_flush(g, BEF); if (g->bef) g->d->vkEndCommandBuffer(g->bef); g->bef = VK_NULL_HANDLE; }
     if (g->pass.guess >= 0) { Guess *q = &g->guess[g->pass.guess]; q->last = g->l->cur; if (g->pass.grown) opt_count(OPT_GPU_MERGE, 1); else q->score -= 2; } // đoán trật thì thôi mở sẵn cho tới khi thấy lại vài lần
     for (int k = 0; k < 8; k++) { drop(g->pass.rt[k]); g->pass.rt[k] = NULL; }
@@ -980,6 +982,8 @@ static bool begin_pass(GCtx *g) {
     }
     fm.nrt = (u8)nrt; fm.samples = (u8)samples;
     if (memcmp(&fm, &g->pass.fm, sizeof fm)) { g->pass.fm = fm; g->dirty |= D_PIPE; }
+    if (g->planned.any && samples == 1 && (nrt || dv))
+        g->narrow = area_apply(g->d, &i, g->planned, fm.rt, fm.depth, fm.stencil);
     g->d->vkCmdBeginRendering(cb_of(g, MAIN), &i); g->st.passes++;
     g->pass.open = true; g->pass.nrt = nrt; g->pass.id++; g->pass.w = w; g->pass.h = h; g->pass.layers = layers; g->pass.samples = samples; g->dirty |= D_VP | D_SC | D_DEPTH | D_PIPE; g->dirty &= ~(u32)D_TARGETS;
     return true;
@@ -2364,12 +2368,27 @@ static u32 pack_clear(VkFormat f, const VkClearColorValue *c, bool fl, u8 out[16
     }
     return n;
 }
+// Mỗi kênh 32 bit giữ nguyên mẫu, kể cả dấu của số 0.
+static bool clear_word(VkFormat f, const VkClearColorValue *c, bool fl) {
+    if (!f) return true;
+    if (f < VK_FORMAT_R32_UINT || f > VK_FORMAT_R32G32B32A32_SFLOAT || (fl && fmt_kind(f))) return false;
+    u32 n, bw, bh; fmt_size(f, &n, &bw, &bh);
+    for (u32 k = 1; k < n / 4; k++) if (c->uint32[k] != c->uint32[0]) return false;
+    return true;
+}
 void gfx_clear_uav(GCtx *g, GView *v, const VkClearColorValue *c, bool is_float) {
     if (!v) return;
     if (g->rec) { Op *o = rec(g, OP_CLEARU, sizeof *c); o->p[0] = keep(g, v); o->u[0] = is_float; memcpy(o + 1, c, sizeof *c); return; }
     if (g->dead) return;
     if (v->v.buf) {
-        GBuf *b = v->v.buf; u8 e[16]; u32 n = 4; if (v->v.fmt) n = pack_clear(v->v.fmt, c, is_float, e); else memcpy(e, c, 4);
+        GBuf *b = v->v.buf;
+        if (opt_on(OPT_GPU_CLEAR) && v->v.size && !((b->off | v->v.off | v->v.size) & 3) && clear_word(v->v.fmt, c, is_float)) {
+            int side = pick_side(g, NULL, NULL, b, NULL);
+            buf_use(g, b, VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, true, side);
+            g->d->vkCmdFillBuffer(cmd_at(g, side), b->h, b->off + v->v.off, v->v.size, c->uint32[0]);
+            opt_count(OPT_GPU_CLEAR, 0); return;
+        }
+        u8 e[16]; u32 n = 4; if (v->v.fmt) n = pack_clear(v->v.fmt, c, is_float, e); else memcpy(e, c, 4);
         int side = pick_side(g, NULL, NULL, b, NULL); u32 w; if (n < 4) { for (u32 k = n; k < 4; k++) e[k] = e[k - n]; n = 4; } memcpy(&w, e, 4); bool flat = true; for (u32 k = 4; k < n; k++) flat &= e[k] == e[k - 4];
         if (flat) { buf_use(g, b, VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, true, side); u64 at = ALIGN(b->off + v->v.off, 4), z = v->v.size / 4 * 4; if (z) g->d->vkCmdFillBuffer(cmd_at(g, side), b->h, at, z, w); return; }
         u8 *p = malloc(v->v.size); if (!p) return;
@@ -2377,6 +2396,17 @@ void gfx_clear_uav(GCtx *g, GView *v, const VkClearColorValue *c, bool is_float)
         gfx_update_buf(g, b, v->v.off, v->v.size / n * n, p); free(p); return;
     }
     GTex *t = v->v.tex; int side = pick_side(g, t, NULL, NULL, NULL); VkClearColorValue x = *c; int kind = fmt_kind(t->t.fmt); u32 l0 = t->t.type == 3 ? 0 : v->v.layer, nl = t->t.type == 3 ? 1 : v->v.layers;
+    // UINT trên nền UNORM: hai đầu 0 và 255 biểu diễn chính xác, khỏi qua buffer tạm.
+    if (opt_on(OPT_GPU_CLEAR) && t->t.type != 3 && !is_float && v->v.fmt == VK_FORMAT_R8G8B8A8_UINT && t->t.fmt == VK_FORMAT_R8G8B8A8_UNORM) {
+        bool exact = true;
+        for (int k = 0; k < 4; k++) { u8 b = (u8)c->uint32[k]; exact &= !b || b == 255; x.float32[k] = b ? 1.f : 0.f; }
+        if (exact) {
+            tex_use(g, t, v->v.mip, 1, l0, nl, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, true, side);
+            VkImageSubresourceRange range = { VK_IMAGE_ASPECT_COLOR_BIT, v->v.mip, 1, l0, nl };
+            g->d->vkCmdClearColorImage(cmd_at(g, side), t->h, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &x, 1, &range);
+            opt_count(OPT_GPU_CLEAR, 0); return;
+        }
+    }
     if (v->v.fmt != t->t.fmt && t->bytes == 4 && t->t.type != 3) { // nhìn ảnh bằng định dạng khác: chép mẫu byte thô vào
         u8 e[16]; pack_clear(v->v.fmt, c, is_float, e); u32 w; memcpy(&w, e, 4); VkExtent3D s = { v->w, v->h, 1 }; GBuf *b = gbuf_new(g->d, (u64)v->w * v->h * 4, 0, G_DEFAULT, NULL); if (!b) return;
         buf_use(g, b, VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, true, side); g->d->vkCmdFillBuffer(cmd_at(g, side), b->h, 0, VK_WHOLE_SIZE, w); buf_use(g, b, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT, false, side);
@@ -2498,13 +2528,42 @@ void gfx_free(GCtx *g) {
 }
 GCtx *gfx_deferred(Dev *d) { GCtx *g = calloc(1, sizeof *g); if (!g) return NULL; g->d = d; g->rec = calloc(1, sizeof *g->rec); if (!g->rec) { free(g); return NULL; } return g; }
 GList *gfx_record_end(GCtx *g) { if (!g->rec) return NULL; GList *l = g->rec, *n = calloc(1, sizeof *n); if (!n) return NULL; g->rec = n; g->ndmap = 0; return l; }
+// Đọc trước nhóm lệnh vẽ và đổi trạng thái. Dừng trước xoá, chép, query hay danh sách con.
+static size_t plan_draws(GCtx *g, GList *l, size_t at) {
+    const VkViewport *vp = g->s.vp; const VkRect2D *sc = g->s.sc;
+    int nv = g->s.nvp, ns = g->s.nsc; GRaster rs = g->s.rs;
+    VkPrimitiveTopology topo = g->s.topo; bool gs = g->s.sh[SH_GS] != NULL;
+    while (at < l->n) {
+        const Op *o = (const Op *)(l->p + at); const void *data = o + 1;
+        if (o->op > OP_DRAWI || o->op == OP_TARGETS || o->op == OP_SO) break;
+        if (o->op == OP_VP) { vp = data; nv = o->n; }
+        if (o->op == OP_SC) { sc = data; ns = o->n; }
+        if (o->op == OP_RASTER) rs = *(const GRaster *)data;
+        if (o->op == OP_TOPO) topo = (VkPrimitiveTopology)o->u[0];
+        if (o->op == OP_SHADER && o->stage == SH_GS) gs = o->p[0] != NULL;
+        if (o->op == OP_DRAW || o->op == OP_DRAWI) {
+            bool tri = !gs && !rs.wire && (topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST || topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP);
+            area_add(&g->planned, vp, nv, sc, ns, rs.scissor, tri);
+        }
+        at += o->size;
+    }
+    return at;
+}
 void gfx_play(GCtx *g, GList *l) { // danh sách bắt đầu từ trạng thái mặc định; xong thì trả lại trạng thái cũ của ngữ cảnh
     if (!l) return;
     if (g->rec) { GList *r = g->rec; Op *o = rec(g, OP_PLAY, 0); o->p[0] = l; for (int k = 0; k < l->nh; k++) keep(g, l->held[k]); (void)r; return; }
     State *old = malloc(sizeof *old); if (!old) return;
     if (g->pass.so) end_pass(g);
     *old = g->s; state_default(&g->s); all_dirty(g);
+    bool plan = opt_on(OPT_GPU_AREA) && g->d->area_grid;
+    size_t until = 0;
     for (size_t at = 0; at + sizeof(Op) <= l->n;) {
+        if (plan && at >= until) {
+            if (g->narrow) end_pass(g);
+            g->planned = (DrawArea){ 0 };
+            const Op *next = (const Op *)(l->p + at);
+            if ((next->op == OP_DRAW || next->op == OP_DRAWI) && !g->s.nso) until = plan_draws(g, l, at);
+        }
         const Op *o = (const Op *)(l->p + at); const void *x = o + 1; const u32 *u = o->u; void *a = o->p[0], *b = o->p[1]; at += o->size;
         switch (o->op) {
         case OP_SHADER: gfx_shader(g, o->stage, a); break;
@@ -2551,6 +2610,7 @@ void gfx_play(GCtx *g, GList *l) { // danh sách bắt đầu từ trạng thái
         case OP_PLAY: gfx_play(g, a); break;
         }
     }
-    if (g->pass.so) end_pass(g);
+    if (g->pass.so || g->narrow) end_pass(g);
+    g->planned = (DrawArea){ 0 };
     state_drop(&g->s); g->s = *old; free(old); all_dirty(g); g->dirty |= D_TARGETS;
 }
