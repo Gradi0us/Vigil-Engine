@@ -215,6 +215,42 @@ if { coi 3d || coi arm3d; } && [ -s "$G/d11.exe" ] && [ -f "$ICD" ]; then # lớ
     ve() { n=$1; shift; timeout 900 "$@" > "$T/$n.txt" 2> "$T/$n.err" && ok "$n: $(tail -1 "$T/$n.txt" | tr -d '\r')" || { no "$n"; grep -a SAI "$T/$n.txt" | head -5; tail -3 "$T/$n.err"; }; }
     if coi 3d; then
     gcc -std=gnu11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections tests/d12_tile.c -Wl,--gc-sections -o "$T/d12_tile" && "$T/d12_tile" && ok d12_tile || no d12_tile
+    gcc -std=gnu11 -O2 -Wall -Wextra tests/d3d_area.c -o "$T/d3d_area" && "$T/d3d_area" && ok d3d_area || no d3d_area
+    # In hex không mất bit, bỏ phần đệm hàng. Giữ nguyên mọi công tắc khác giữa các lần chạy.
+    for api in d11 d12; do
+        modes="tat vung xoa chung"
+        rows=100
+        if [ "$api" = d12 ]; then modes="$modes noi"; rows=332; fi
+        for mode in $modes; do
+            switches="gpu.vung=0;gpu.noi=0;gpu.xoa=0"
+            case $mode in
+                tat) ;;
+                chung) switches="gpu.vung=1;gpu.noi=1;gpu.xoa=1" ;;
+                *) switches="$switches;gpu.$mode=1" ;;
+            esac
+            tag=$api.gpu.$mode
+            VIGIL_VK_DEBUG=1 VIGIL_STATS=1 VIGIL_OPT="$switches" ve "$tag" "$X" "$G/$api.exe" gpu.bytes
+            grep -a '^GPU ' "$T/$tag.txt" > "$T/$tag.hex"
+            [ "$(wc -l < "$T/$tag.hex")" -eq "$rows" ] || no "$tag thiếu dữ liệu"
+            if [ "$mode" != tat ]; then
+                cmp "$T/$api.gpu.tat.hex" "$T/$tag.hex" && ok "$tag giống từng byte" || no "$tag khác byte"
+            fi
+            if grep -aE 'Validation Error|VUID-' "$T/$tag.err" "$T/$tag.txt"; then no "$tag validation"; fi
+            if [ "$api" = d12 ] && { [ "$mode" = noi ] || [ "$mode" = chung ]; }; then
+                awk '$1=="gpu.noi" && $3==2 {ok=1} END {exit !ok}' "$T/$tag.err" || no "$tag cần đúng hai lần nối"
+            fi
+            if [ "$mode" = vung ]; then
+                if grep -aq 'gpu.vung: .*vkGetRenderingAreaGranularityKHR' "$T/$tag.err"; then
+                    echo "Bỏ kiểm bộ đếm $tag vì driver thiếu maintenance5"
+                else
+                    awk '$1=="gpu.vung" && $3+0>0 {ok=1} END {exit !ok}' "$T/$tag.err" || no "$tag chưa thu vùng"
+                fi
+            fi
+            if [ "$mode" = xoa ]; then
+                awk '$1=="gpu.xoa" && $3+0>0 {ok=1} END {exit !ok}' "$T/$tag.err" || no "$tag chưa xoá nhanh"
+            fi
+        done
+    done
     VIGIL_D12_CPU_STATS=1 ve d12.stats $X "$G/d12.exe"
     VIGIL_REQUIRE_STATS=1 VIGIL_D11_SO_COMPUTE=1 ve d11.compute $X "$G/d11.exe"
     VIGIL_OPT="gpu.indirect=1;gpu.hoi=1" ve d12.indirect $X "$G/d12.exe"

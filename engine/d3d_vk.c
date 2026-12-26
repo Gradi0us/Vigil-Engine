@@ -171,7 +171,7 @@ static void features_ask(Dev *d, const VkExtensionProperties *e, u32 n) {
         if (!f->head.sType || (bits_of(f, rows_ext[i].n) & rows_ext[i].need) != rows_ext[i].need || !bits_of(f, rows_ext[i].n)) continue;
         if (i == X_PLACED && (!wow_on || !getenv("VIGIL_VK_PLACED") || !ext_in(e, n, "VK_KHR_map_memory2"))) continue;
         if (i == X_PLACED) enable("VK_KHR_map_memory2");
-        if ((i==X_MAINT5 || i==X_GENERATED) && (!opt_on(OPT_GPU_INDIRECT) || d->api<VK_API_VERSION_1_3)) continue;
+        if ((i==X_MAINT5 || i==X_GENERATED) && ((!opt_on(OPT_GPU_INDIRECT) && !(i == X_MAINT5 && opt_on(OPT_GPU_AREA))) || d->api<VK_API_VERSION_1_3)) continue;
         if (i==X_GENERATED && !ext_on[X_MAINT5]) continue;
         if (i == X_PAGE && !ext_on[X_PRIO]) continue; // phần này đòi có memory_priority
         if (!strcmp(rows_ext[i].ext, "VK_EXT_mesh_shader")) f->b[2] = f->b[3] = f->b[4] = 0; // các ô này đòi thêm multiview và shading rate
@@ -359,6 +359,10 @@ static void dev_open(void) {
     d->f11.pNext = d->f12.pNext = d->f13.pNext = NULL;
     d->vkGetDeviceQueue(d->h, d->family, 0, &d->queue);
     for (int k = 1; k < 3; k++) if (side_q[k].on) { d->vkGetDeviceQueue(d->h, side_q[k].family, side_q[k].index, &side_q[k].q); pthread_mutex_init(&side_q[k].own, NULL); side_q[k].mu = side_q[k].q == d->queue ? &d->queue_mu : &side_q[k].own; side_q[k].on = side_q[k].q != VK_NULL_HANDLE; }
+    if (ext_on[X_MAINT5] && opt_on(OPT_GPU_AREA))
+        d->area_grid = (__typeof__(d->area_grid))d->vkGetDeviceProcAddr(d->h, "vkGetRenderingAreaGranularityKHR");
+    if (opt_on(OPT_GPU_AREA) && !d->area_grid && getenv("VIGIL_STATS"))
+        fprintf(stderr, "gpu.vung: thiếu vkGetRenderingAreaGranularityKHR\n");
     have_priority = ext_on[X_PRIO]; if (ext_on[X_PAGE]) set_priority = (PFN_vkSetDeviceMemoryPriorityEXT)d->vkGetDeviceProcAddr(d->h, "vkSetDeviceMemoryPriorityEXT");
     if (ext_on[X_PLACED]) {
         PlacedProps pp = { .sType = (VkStructureType)ST_PLACED_PROPS }; VkPhysicalDeviceProperties2 p2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &pp }; d->vkGetPhysicalDeviceProperties2(d->phys, &p2);

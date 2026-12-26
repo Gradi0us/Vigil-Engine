@@ -187,6 +187,73 @@ static ID3D11InputLayout *layout_for(const std::vector<BYTE> &v) {
 }
 template <class T> static ULONG refs(T *p) { p->AddRef(); return p->Release(); }
 
+// In từng từ theo thứ tự hàng, bỏ padding của staging.
+static void gpu_pixels(ID3D11Texture2D *t, UINT sub, UINT w, UINT h) {
+    D3D11_TEXTURE2D_DESC d; t->GetDesc(&d);
+    d.Usage = D3D11_USAGE_STAGING; d.BindFlags = d.MiscFlags = 0; d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ID3D11Texture2D *s = NULL;
+    OK(dev->CreateTexture2D(&d, NULL, &s)); if (!s) return;
+    ctx->CopySubresourceRegion(s, sub, 0, 0, 0, t, sub, NULL);
+    D3D11_MAPPED_SUBRESOURCE m = {};
+    HRESULT result = ctx->Map(s, sub, D3D11_MAP_READ, 0, &m); OK(result);
+    if (SUCCEEDED(result)) {
+        for (UINT y = 0; y < h; y++) {
+            const UINT *row = (const UINT *)((const BYTE *)m.pData + y * m.RowPitch);
+            printf("GPU "); for (UINT x = 0; x < w; x++) printf("%08x", row[x]); printf("\n");
+        }
+        ctx->Unmap(s, sub);
+    }
+    REL(s);
+}
+static void gpu_bytes() {
+    ID3D11Texture2D *t = tex2d(128, 128, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET, 2, 2);
+    D3D11_RENDER_TARGET_VIEW_DESC view = {}; view.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    view.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DARRAY; view.Texture2DArray = { 1, 1, 1 };
+    ID3D11RenderTargetView *rtv = NULL; OK(dev->CreateRenderTargetView(t, &view, &rtv));
+    float blue[4] = { 0, 0, 1, 1 }; ctx->ClearRenderTargetView(rtv, blue);
+    want8(t, 1, 1, 0xffff0000, "nền mip mảng", 3);
+    ID3D11DeviceContext *dc = NULL; OK(dev->CreateDeferredContext(0, &dc));
+    base(rtv, NULL, 64, 64, dc); set_cb(full(1, 0, 0, 1), dc);
+    D3D11_RASTERIZER_DESC rd = {}; rd.FillMode = D3D11_FILL_SOLID; rd.CullMode = D3D11_CULL_NONE;
+    rd.DepthClipEnable = rd.ScissorEnable = TRUE;
+    ID3D11RasterizerState *rs = NULL; OK(dev->CreateRasterizerState(&rd, &rs)); dc->RSSetState(rs);
+    D3D11_VIEWPORT vp = { -8, -4, 64, 64, 0, 1 }; dc->RSSetViewports(1, &vp);
+    D3D11_RECT rects[] = { { 2, 3, 12, 15 }, { 19, 16, 30, 28 } };
+    for (auto &rect : rects) { dc->RSSetScissorRects(1, &rect); dc->Draw(4, 0); }
+    ID3D11CommandList *cmd = NULL; OK(dc->FinishCommandList(FALSE, &cmd)); ctx->ExecuteCommandList(cmd, FALSE);
+    want8(t, 20, 20, 0xff0000ff, "đổi scissor", 3); want8(t, 40, 40, 0xffff0000, "giữ nền", 3);
+    ID3D11DeviceContext1 *c1 = NULL; OK(ctx->QueryInterface(__uuidof(ID3D11DeviceContext1), (void **)&c1));
+    D3D11_RECT part = { 48, 50, 61, 63 }; float green[4] = { 0, 1, 0, 1 };
+    if (c1) c1->ClearView(rtv, green, &part, 1);
+    gpu_pixels(t, 3, 64, 64);
+    REL(c1); REL(cmd); REL(rs); REL(dc); REL(rtv); REL(t);
+    Target ms(16, 16, DXGI_FORMAT_R8G8B8A8_UNORM, 0, 4), out(16, 16);
+    ms.clear(0, 0, 1, 1); base(ms.v, NULL, 16, 16); set_cb(quad(-1, 1, 1, 2, 1, 0, 0, 1)); ctx->Draw(4, 0);
+    ctx->ResolveSubresource(out.t, 0, ms.t, 0, DXGI_FORMAT_R8G8B8A8_UNORM); gpu_pixels(out.t, 0, 16, 16);
+    ctx->ClearState();
+    // Cùng ảnh typeless, thử cả đường bỏ buffer tạm và mẫu phải chép nguyên byte.
+    ID3D11Texture2D *image = tex2d(8, 8, DXGI_FORMAT_R8G8B8A8_TYPELESS, D3D11_BIND_UNORDERED_ACCESS);
+    D3D11_UNORDERED_ACCESS_VIEW_DESC desc = {}; desc.Format = DXGI_FORMAT_R8G8B8A8_UINT;
+    desc.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+    ID3D11UnorderedAccessView *image_view = NULL; OK(dev->CreateUnorderedAccessView(image, &desc, &image_view));
+    UINT samples[][4] = { { 255, 0, 255, 0 }, { 1, 17, 127, 250 } };
+    for (auto &sample : samples) {
+        ctx->ClearUnorderedAccessViewUint(image_view, sample);
+        gpu_pixels(image, 0, 8, 8);
+    }
+    REL(image_view); REL(image);
+    for (int k = 0; k < 4; k++) {
+        UINT misc = k == 1 ? D3D11_RESOURCE_MISC_BUFFER_STRUCTURED : k == 2 ? D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS : 0;
+        ID3D11Buffer *b = buf(64, D3D11_BIND_UNORDERED_ACCESS, NULL, misc, k == 1 ? 8 : 0);
+        D3D11_UNORDERED_ACCESS_VIEW_DESC u = {}; u.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+        u.Format = k == 1 ? DXGI_FORMAT_UNKNOWN : k == 2 ? DXGI_FORMAT_R32_TYPELESS : k == 3 ? DXGI_FORMAT_R32G32_UINT : DXGI_FORMAT_R32_UINT;
+        u.Buffer.NumElements = k == 1 || k == 3 ? 8 : 16; if (k == 2) u.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
+        ID3D11UnorderedAccessView *uv = NULL; OK(dev->CreateUnorderedAccessView(b, &u, &uv));
+        UINT bits[] = { 0x80000000u, 0x7fc01234u, 7, 9 }; ctx->ClearUnorderedAccessViewUint(uv, bits);
+        auto words = read(b); printf("GPU "); for (UINT v : words) printf("%08x", v); printf("\n");
+        REL(uv); REL(b);
+    }
+}
 int main(int argc, char **argv) {
     only = argv + 1; only_n = argc - 1;
     static const D3D_FEATURE_LEVEL want[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
@@ -370,6 +437,7 @@ int main(int argc, char **argv) {
         qd.Query = D3D11_QUERY_EVENT; OK(dev->CreateQuery(&qd, &q)); ctx->End(q); BOOL e = FALSE; while (ctx->GetData(q, &e, 4, 0) == S_FALSE) Sleep(0); check(e, "event"); REL(q);
         D3D11_QUERY_DESC pd = { D3D11_QUERY_OCCLUSION_PREDICATE, 0 }; ID3D11Predicate *p; OK(dev->CreatePredicate(&pd, &p)); ctx->Begin(p); set_cb(quad(5, 5, 1, 1, 1, 1, 1, 1)); ctx->Draw(4, 0); ctx->End(p); t.clear(0, 0, 0, 1); set_cb(full(1, 0, 0, 1)); ctx->SetPredication(p, FALSE); ctx->Draw(4, 0); ctx->SetPredication(NULL, FALSE); want8(t.t, 3, 3, 0xff000000, "SetPredication bỏ lệnh vẽ"); ctx->SetPredication(p, TRUE); ctx->Draw(4, 0); ctx->SetPredication(NULL, FALSE); want8(t.t, 3, 3, 0xff0000ff, "SetPredication cho vẽ"); REL(p);
     }
+    if (only_n && begin("gpu.bytes")) gpu_bytes();
     if (begin("ghi trước rồi chạy")) {
         Target t(16, 16); ID3D11DeviceContext *dc; OK(dev->CreateDeferredContext(0, &dc)); check(dc->GetType() == D3D11_DEVICE_CONTEXT_DEFERRED, "GetType"); base(t.v, NULL, 16, 16, dc); float k[4] = { 0, 0, 1, 1 }; dc->ClearRenderTargetView(t.v, k); set_cb(quad(-1, 1, 1, 2, 1, 0, 0, 1), dc); dc->Draw(4, 0); ID3D11CommandList *l; OK(dc->FinishCommandList(FALSE, &l));
         ID3D11VertexShader *g = pf ? vq : NULL; g->AddRef(); g->Release(); ID3D11VertexShader *gv = NULL; dc->VSGetShader(&gv, NULL, NULL); check(!gv, "FinishCommandList(FALSE) dọn trạng thái"); REL(gv);

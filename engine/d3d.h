@@ -51,7 +51,14 @@ enum { D3D_OK = 0, D3D_FALSE = 1 };
 // Có thể vắng (NULL) nếu driver không khai phần mở rộng
 #define DVK_OPTIONAL(X) X(vkCreateSwapchainKHR) X(vkDestroySwapchainKHR) X(vkGetSwapchainImagesKHR) X(vkAcquireNextImageKHR) X(vkQueuePresentKHR) X(vkCmdBeginTransformFeedbackEXT) X(vkCmdEndTransformFeedbackEXT) \
     X(vkCmdBindTransformFeedbackBuffersEXT) X(vkCmdDrawIndirectByteCountEXT) X(vkCmdBeginQueryIndexedEXT) X(vkCmdEndQueryIndexedEXT) X(vkCmdBeginConditionalRenderingEXT) X(vkCmdEndConditionalRenderingEXT) X(vkCmdSetPatchControlPointsEXT) X(vkSetDebugUtilsObjectNameEXT)
+// Tương thích cả bộ header trước maintenance5.
+#ifdef VK_KHR_maintenance5
+typedef VkRenderingAreaInfoKHR AreaInfo;
+#else
+typedef struct { VkStructureType sType; const void *pNext; u32 viewMask, count; const VkFormat *formats; VkFormat depth, stencil; } AreaInfo;
+#endif
 typedef struct Dev {
+    void (VKAPI_PTR *area_grid)(VkDevice, const AreaInfo *, VkExtent2D *);
     VkInstance inst; VkPhysicalDevice phys; VkDevice h; VkQueue queue; u32 family; // một hàng đợi đồ hoạ dùng chung
     pthread_mutex_t queue_mu;                       // giữ khi gọi vkQueue*
     VkPhysicalDeviceProperties props; VkPhysicalDeviceVulkan12Properties props12; VkPhysicalDeviceMemoryProperties mem;

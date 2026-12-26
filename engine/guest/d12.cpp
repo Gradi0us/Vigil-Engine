@@ -100,6 +100,86 @@ static void t_root(void) {
         const D3D12_VERSIONED_ROOT_SIGNATURE_DESC *x = v->GetUnconvertedRootSignatureDesc(), *y = NULL; check(x->Version == D3D_ROOT_SIGNATURE_VERSION_1_1 && x->Desc_1_1.NumParameters == 2 && !memcmp(x->Desc_1_1.pParameters[0].DescriptorTable.pDescriptorRanges, &r1, sizeof(r1)) && x->Desc_1_1.pParameters[1].Descriptor.Flags == D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE, "bản 1.1 đọc lại"); check(SUCCEEDED(v->GetRootSignatureDescAtVersion(D3D_ROOT_SIGNATURE_VERSION_1_0, &y)) && y->Desc_1_0.pParameters[0].DescriptorTable.pDescriptorRanges[0].NumDescriptors == 4 && y->Desc_1_0.pParameters[1].Descriptor.ShaderRegister == 3, "đổi 1.1 về 1.0"); v->Release(); } b1->Release(); }
     ID3D12RootSignature *z = NULL; check(dev->CreateRootSignature(0, "rác rác rác rác", 16, ID(ID3D12RootSignature, &z)) == E_INVALIDARG, "blob hỏng thì E_INVALIDARG"); b->Release();
 }
+struct GpuJob {
+    ID3D12GraphicsCommandList *cmd; ID3D12RootSignature *root;
+    D3D12_CPU_DESCRIPTOR_HANDLE target; LONG x; HRESULT result;
+};
+static DWORD WINAPI gpu_record(void *arg) {
+    GpuJob *j = (GpuJob *)arg; auto c = j->cmd;
+    c->OMSetRenderTargets(1, &j->target, FALSE, NULL);
+    c->SetGraphicsRootSignature(j->root);
+    c->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST); c->IASetVertexBuffers(0, 1, &vbv);
+    D3D12_VIEWPORT vp = { -4, -2, W_, W_, 0, 1 }; c->RSSetViewports(1, &vp);
+    D3D12_RECT clip = { j->x, 2, j->x + 6, 16 }; c->RSSetScissorRects(1, &clip);
+    c->DrawInstanced(3, 1, 0, 0); j->result = c->Close(); return 0;
+}
+static void gpu_dump(UINT w = W_, UINT h = W_) {
+    UINT *m = NULL; if (!OK(back->Map(0, NULL, (void **)&m))) return;
+    for (UINT y = 0; y < h; y++) {
+        printf("GPU "); for (UINT x = 0; x < w; x++) printf("%08x", m[y * PITCH / 4 + x]); printf("\n");
+    }
+    back->Unmap(0, NULL);
+}
+static void gpu_bytes() {
+    D3D12_ROOT_PARAMETER none[1] = {}; auto root = root_make(0, none); auto tri = pso_make(root, ps_color());
+    clear(0, 0, 1, 1); run();
+    target(); list->SetGraphicsRootSignature(root); list->SetPipelineState(tri);
+    D3D12_VIEWPORT vp = { -8, -4, W_, W_, 0, 1 }; list->RSSetViewports(1, &vp);
+    D3D12_RECT clips[] = { { 2, 2, 9, 9 }, { 16, 10, 26, 19 } };
+    for (auto &clip : clips) { list->RSSetScissorRects(1, &clip); list->DrawInstanced(3, 1, 0, 0); }
+    D3D12_RECT part = { 48, 50, 61, 63 }; const float red[] = { 1, 0, 0, 1 };
+    list->ClearRenderTargetView(rat(0), red, 1, &part);
+    grab(); gpu_dump(); color("đổi scissor", px(17, 11), 0xff00ff00); color("xoá một phần", px(50, 51), 0xff0000ff);
+    const auto fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+    const auto render = D3D12_RESOURCE_STATE_RENDER_TARGET, src = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    auto array = make(texdesc(128, 128, fmt, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, 2, 2), D3D12_HEAP_TYPE_DEFAULT, render);
+    D3D12_RENDER_TARGET_VIEW_DESC rv = {}; rv.Format = fmt; rv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
+    rv.Texture2DArray = { 1, 1, 1, 0 }; dev->CreateRenderTargetView(array, &rv, rat(2));
+    clear(0, 0, 1, 1); clear(1, 0, 0, 1, 2); run();
+    // Ba bản nối tiếp và một bản lệch view. Phát riêng lại bản giữa.
+    GpuJob jobs[4] = {}; ID3D12CommandAllocator *alloc[4] = {}; ID3D12CommandList *batch[4] = {}; HANDLE threads[4] = {};
+    for (int k = 0; k < 4; k++) {
+        OK(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, ID(ID3D12CommandAllocator, &alloc[k])));
+        auto &j = jobs[k]; j.root = root; j.target = rat(k == 3 ? 2 : 0); j.x = k * 8;
+        OK(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc[k], tri, ID(ID3D12GraphicsCommandList, &j.cmd)));
+        batch[k] = j.cmd; threads[k] = CreateThread(NULL, 0, gpu_record, &j, 0, NULL);
+        if (!threads[k]) gpu_record(&j);
+    }
+    for (int k = 0; k < 4; k++) {
+        if (threads[k]) { WaitForSingleObject(threads[k], INFINITE); CloseHandle(threads[k]); }
+        OK(jobs[k].result);
+    }
+    queue->ExecuteCommandLists(4, batch); grab(); gpu_dump();
+    for (UINT k = 0; k < 3; k++) color("nối ba danh sách", px(8*k+1, 4), 0xff00ff00);
+    barrier(array, render, src); tex_out(array, 3, back, 0, W_, W_, PITCH, fmt); run(); gpu_dump();
+    color("mip mảng khác", px(25, 5), 0xff00ff00);
+    clear(0, 0, 1, 1); run(); queue->ExecuteCommandLists(1, batch + 1); grab(); gpu_dump();
+    for (int k = 0; k < 4; k++) { jobs[k].cmd->Release(); alloc[k]->Release(); }
+    array->Release();
+    auto ms = make(texdesc(W_, W_, fmt, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, 1, 1, 4), D3D12_HEAP_TYPE_DEFAULT, render);
+    dev->CreateRenderTargetView(ms, NULL, rat(1)); auto mp = pso_make(root, ps_color(), false, 4);
+    clear(0, 0, 1, 1, 1); target(NULL, 1); list->SetGraphicsRootSignature(root); list->SetPipelineState(mp); list->DrawInstanced(3, 1, 0, 0);
+    barrier(ms, render, D3D12_RESOURCE_STATE_RESOLVE_SOURCE); barrier(rt, render, D3D12_RESOURCE_STATE_RESOLVE_DEST);
+    list->ResolveSubresource(rt, 0, ms, 0, fmt); barrier(rt, D3D12_RESOURCE_STATE_RESOLVE_DEST, render);
+    grab(); gpu_dump(); ms->Release(); mp->Release(); tri->Release(); root->Release();
+    const auto ua = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    for (int k = 0; k < 4; k++) {
+        auto b = make(bufdesc(64, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), D3D12_HEAP_TYPE_DEFAULT, ua);
+        D3D12_UNORDERED_ACCESS_VIEW_DESC u = {}; u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        u.Format = k == 1 ? DXGI_FORMAT_UNKNOWN : k == 2 ? DXGI_FORMAT_R32_TYPELESS : k == 3 ? DXGI_FORMAT_R32G32_UINT : DXGI_FORMAT_R32_UINT;
+        u.Buffer.NumElements = k == 1 || k == 3 ? 8 : 16; if (k == 1) u.Buffer.StructureByteStride = 8;
+        if (k == 2) u.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+        dev->CreateUnorderedAccessView(b, NULL, &u, vat(0)); dev->CreateUnorderedAccessView(b, NULL, &u, cc);
+        UINT bits[] = { 0x80000000u, 0x7fc01234u, 7, 9 }; list->SetDescriptorHeaps(1, &views);
+        list->ClearUnorderedAccessViewUint(gat(0), cc, b, bits, 0, NULL);
+        barrier(b, ua, src); list->CopyBufferRegion(back, 0, b, 0, 64); run(); gpu_dump(16, 1); b->Release();
+    }
+    auto image = make(texdesc(8, 8, fmt, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), D3D12_HEAP_TYPE_DEFAULT, ua);
+    dev->CreateUnorderedAccessView(image, NULL, NULL, vat(0)); dev->CreateUnorderedAccessView(image, NULL, NULL, cc);
+    const float values[] = { 1, 0.5f, 0, 1 }; list->SetDescriptorHeaps(1, &views);
+    list->ClearUnorderedAccessViewFloat(gat(0), cc, image, values, 0, NULL);
+    barrier(image, ua, src); tex_out(image, 0, back, 0, 8, 8, PITCH, fmt); run(); gpu_dump(8, 8); image->Release();
+}
 static void t_draw(void) {
     printf("Vẽ\n"); D3D12_ROOT_PARAMETER none[1]; ID3D12RootSignature *r0 = root_make(0, none); ID3D12PipelineState *tri = pso_make(r0, ps_color()), *add = pso_make(r0, ps_color(), false, 1, D3D12_CULL_MODE_NONE, true), *cull = pso_make(r0, ps_color(), false, 1, D3D12_CULL_MODE_BACK);
     clear(0.25f, 0.5f, 0.75f, 1); D3D12_RECT rr = { 8, 8, 16, 16 }; const float red[4] = { 1, 0, 0, 1 }; list->ClearRenderTargetView(rat(0), red, 1, &rr); grab(); color("xóa cả ảnh", px(40, 40), 0xffbf8040); color("xóa một ô", px(10, 10), 0xff0000ff); color("ngoài ô", px(17, 10), 0xffbf8040);
@@ -550,6 +630,7 @@ int main(int argc, char **argv) {
         { { 1, 1, 0.7f, 1 }, { 1, 0, 0, 1 } }, { { 1, -1, 0.7f, 1 }, { 1, 0, 0, 1 } }, { { -1, -1, 0.7f, 1 }, { 1, 0, 0, 1 } }, { { 1, 1, 0.5f, 1 }, { 1, 0, 1, 1 } }, { { 1, -1, 0.5f, 1 }, { 1, 0, 1, 1 } }, { { -1, -1, 0.5f, 1 }, { 1, 0, 1, 1 } },
         { { -1, 1, 0.5f, 1 }, { 0, 0, 0, 1 } }, { { 1, 1, 0.5f, 1 }, { 1, 0, 0, 1 } }, { { -1, -1, 0.5f, 1 }, { 0, 1, 0, 1 } }, { { 1, 1, 0.5f, 1 }, { 1, 0, 0, 1 } }, { { 1, -1, 0.5f, 1 }, { 1, 1, 0, 1 } }, { { -1, -1, 0.5f, 1 }, { 0, 1, 0, 1 } } };
     vb = upload(v, sizeof(v)); vbv = { vb->GetGPUVirtualAddress(), sizeof(v), sizeof(Vert) };
+    if (argc > 1 && !strcmp(argv[1], "gpu.bytes")) { gpu_bytes(); return bad != 0; }
     if (argc > 1 && !strcmp(argv[1], "do")) { t_bench(); return bad; }
     t_device(); t_root(); t_draw(); t_bind(); t_compute(); t_copy(); t_sync(); t_reuse(); t_burst(); Sleep(4500); t_draw(); /* mem.shaderxong: module đã trả thì pipeline dựng lại vẫn phải vẽ đúng */ t_near(); t_more(); t_new(); t_hlsl(); if (compile) { t_stage(); t_lean(); } t_bc();
     printf("%s: %d đạt, %d sai\n", bad ? "SAI" : "đạt", good, bad); fflush(stdout); return bad ? 1 : 0;

@@ -87,7 +87,8 @@ void opt_report(FILE *f) {
     cell(f, "công tắc", 15); cell(f, "", 5); cell(f, "số lần", 14); cell(f, "tiết kiệm", 24); fprintf(f, "việc làm\n");
     for (int k = 0; k < OPT_COUNT; k++) {
         char gain[48] = "-", hits[24];
-        if (vg_opt_gain[k]) snprintf(gain, sizeof gain, "%llu %s", (unsigned long long)vg_opt_gain[k], unit[k] ? unit[k] : "");
+        if (k == OPT_GPU_AREA && vg_opt_hits[k]) snprintf(gain, sizeof gain, "%.2f%% trung bình", (double)vg_opt_gain[k] / (100.0 * vg_opt_hits[k]));
+        else if (vg_opt_gain[k]) snprintf(gain, sizeof gain, "%llu %s", (unsigned long long)vg_opt_gain[k], unit[k] ? unit[k] : "");
         snprintf(hits, sizeof hits, "%llu", (unsigned long long)vg_opt_hits[k]);
         cell(f, info[k].name, 15); cell(f, vg_opt[k] ? "bật" : "tắt", 5); cell(f, hits, 14); cell(f, gain, 24);
         fprintf(f, "%s%s\n", info[k].what, pinned[k] == 2 ? " (đặt tay)" : pinned[k] ? " (đặt trong tệp)" : "");

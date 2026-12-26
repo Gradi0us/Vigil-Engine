@@ -84,7 +84,10 @@ bool image_set(const char *name, int level);
     X(MISSING, "so.thieu", 0, 0, "ghi các hàm và giao diện còn thiếu vào VIGIL_THIEU") \
     X(SYNC_LEAD,   "nhip.tuchon",  0, 0, "nhạc trưởng tự bật thử từng công tắc và giữ cái làm khung ngắn đi") \
     X(CPU_MARK,    "cpu.danhdau",  0, 0, "nới thứ tự đọc ghi theo Volatile Metadata của PE x64") \
-    X(DRIVER,      "he.driver",    0, 0, "nạp driver .sys thuần phần mềm trong một tiến trình riêng. Tắt thì StartService trên driver trả lỗi 50 như trước")
+    X(DRIVER,      "he.driver",    0, 0, "nạp driver .sys thuần phần mềm trong một tiến trình riêng. Tắt thì StartService trên driver trả lỗi 50 như trước") \
+    X(GPU_AREA,    "gpu.vung",     0, 0, "thu vùng nạp và lưu theo lượt vẽ") \
+    X(GPU_JOIN,    "gpu.noi",      0, 0, "nối lượt vẽ qua danh sách Direct3D 12") \
+    X(GPU_CLEAR,   "gpu.xoa",      0, 0, "xoá UAV bằng mẫu bit trực tiếp")
 enum {
 #define X(id, name, def, live, what) OPT_##id,
     OPTS(X)
