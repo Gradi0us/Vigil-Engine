@@ -35,6 +35,17 @@ void ram_trimmer(const char *name, int cost, RamTrim fn, void *who);
 void ram_report(FILE *f);                         // in cùng opt_report: từng loại giữ bao nhiêu, RAM thật, swap, lỗi trang lớn mỗi giây
 
 typedef struct { u64 total, avail, swap_total, swap_free, rss, swap, anon, file, minflt, majflt; } RamInfo; // byte, trừ hai số lỗi trang
+typedef struct {
+    _Atomic u64 used, cached, mapped, hits, misses, reads, writes, backs;
+} RamPageStats;
+extern RamPageStats ram_pages;
+u64 ram_limit(void);
+u64 ram_cpu(const RamInfo *s);
+u64 ram_gpu(void);
+u64 ram_gpu_budget(u64 budget);
+u64 ram_page_size(void);
+u64 ram_cache_size(const RamInfo *s, int pressure);
+bool ram_gap(void);
 void ram_info(RamInfo *o);                        // đọc /proc ngay lúc gọi. Trong cgroup có giới hạn thì total và avail theo giới hạn đó
 int ram_guard(u64 need);
 u64 ram_room(const RamInfo *s);

@@ -40,6 +40,13 @@ VIGIL_STATS=1 "$T/ram_thu" ledger > "$T/ledger.txt" &&
     grep -q 'pending=49680/30474240 .*pending_MiB=0.0474/29.0625' "$T/ledger.txt" &&
     grep -q 'MemAvailable=.*RssAnon=.*RssFile=.*VmSwap=.*bc=0/800 .*heap=333/456' "$T/ledger.txt" && ok "R1 đỉnh RAM" || no "R1 sổ RAM"
 VIGIL_LOW_BYTES=209715200 VIGIL_OPT=mem.ramthat=1 "$T/ram_thu" room && ok "R3 ngưỡng RAM" || no "R3 ngưỡng RAM"
+gcc -std=gnu11 -O2 -Wall -Wextra -I. -I../core tests/ram_disk.c -o "$T/ram_disk" &&
+    "$T/ram_disk" && ok "RAM hết chỗ và trang 0" || no "RAM hết chỗ và trang 0"
+for page in 2048 4096 8192 12288; do
+    VIGIL_PAGE_MB=$page "$T/ram_thu" cache && ok "đệm $page" || no "đệm $page"
+done
+VIGIL_RAM_MB=1024 VIGIL_PAGE_CACHE_MB=128 "$T/ram_thu" limit && ok "trần CPU GPU" || no "trần CPU GPU"
+VIGIL_RAM_MB=0 VIGIL_PAGE_MB=0 VIGIL_PAGE_CACHE_MB=0 "$T/ram_thu" auto && ok "RAM tự động" || no "RAM tự động"
 VIGIL_STATS=1 "$T/ram_thu" timing && ok "R4 hợp khoảng và thời gian luồng" || no "R4 thời gian"
 if command -v clang > /dev/null && [ -d /usr/aarch64-linux-gnu ]; then # NDK của Android là clang: soát trước để khỏi vấp lúc dựng APK
     for f in *.c; do clang --target=aarch64-linux-gnu --sysroot=/usr/aarch64-linux-gnu -isystem /usr/aarch64-linux-gnu/include -idirafter /usr/include -I. -I../core -fsyntax-only -std=gnu11 -w "$f" 2>> "$T/clang.txt" || echo "$f"; done > "$T/clang.sai" 2>&1
@@ -177,6 +184,14 @@ done
 [ -s tests/mau/p.mp4 ] && self mf tests/mau/p.mp4 || self mf
 [ -s "$G/msvc.exe" ] && self msvc
 [ -s "$G/msvcp.exe" ] && self msvcp
+if x86_64-w64-mingw32-gcc -std=gnu11 -O2 -Wall -Wextra tests/ram_page.c -o "$T/ram_page.exe"; then
+    # process_vm_readv của chính tiến trình cần chạy bản địa, qemu-user không mô phỏng đủ.
+    for page in 128 2 -1; do
+        size=$page; [ "$page" = -1 ] && size=0
+        VIGIL_RAM_MB=64 VIGIL_PAGE_MB=$page VIGIL_PAGE_CACHE_MB=8 VIGIL_OPT=mem.odia=1,mem.tra=1 \
+            timeout 180 "$X" "$T/ram_page.exe" "$size" && ok "RAM ảo $page" || no "RAM ảo $page"
+    done
+else no "dịch ram_page"; fi
 VIGIL_EP=stat,link self ram # ép vào nhánh của Android
 VIGIL_ODIA_THU=1 VIGIL_OPT="$VIGIL_OPT;mem.odia=1" self ram g 8 # vùng nhớ bị chuyển xuống ổ liên tục trong lúc chương trình vẫn dùng
 for k in x64 arm64; do # hộp thoại: tự kiểm, hộp MessageBox thật, và bấm chuột theo kịch bản

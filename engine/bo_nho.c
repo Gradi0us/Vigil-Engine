@@ -15,6 +15,7 @@
 #include <string.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
+#include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
@@ -105,7 +106,7 @@ void ram_info(RamInfo *o) {
     if (!getrusage(RUSAGE_SELF, &r)) { o->minflt = (u64)r.ru_minflt; o->majflt = (u64)r.ru_majflt; }
 }
 // Game chọn cỡ cache theo RAM của máy. Báo đủ 12 GB trên điện thoại thì game giữ luôn cả phần Android và GPU đang cần, rồi cả máy phải đảo swap.
-void ram_guest(RamInfo *o) {
+static void guest_auto(RamInfo *o) {
     if (opt_on(OPT_MEM_REAL)) {
         u64 a = ram_room(o);
         if (a < o->avail) o->avail = a;
@@ -136,6 +137,80 @@ static u64 pages_in(u64 at, u64 size, u64 mask) {
         i += (u64)r / 8;
     }
     return n * pg;
+}
+RamPageStats ram_pages;
+extern u64 dvk_memory_used(void) __attribute__((weak));
+u64 ram_limit(void) { return opt_on(OPT_MEM_LIMIT) ? (u64)opt_ram_mb << 20 : 0; }
+u64 ram_gpu(void) {
+    u64 n = dvk_memory_used ? dvk_memory_used() : ram_held(RAM_TEXTURE) + ram_held(RAM_BUFFER) + ram_held(RAM_UPLOAD);
+    static _Atomic bool warned;
+    if (ram_limit() && n > ram_limit() && !atomic_exchange(&warned, true))
+        fprintf(stderr, "mem.tran: riêng GPU %.1f MB vượt trần %d MB, giữ sàn CPU\n", n / 1048576., opt_ram_mb);
+    return n;
+}
+// RSS đã gồm JIT và phần cố định. Trang tệp đang ánh xạ cũng thuộc đệm, chỉ tính một lần.
+u64 ram_cpu(const RamInfo *s) {
+    u64 mapped = atomic_load(&ram_pages.mapped), file = s->file > mapped ? s->file - mapped : 0;
+    u64 cpu = s->anon + file, jit = ram_held(RAM_CODE);
+    return cpu > jit ? cpu : jit;
+}
+u64 ram_gpu_budget(u64 budget) {
+    u64 cap = ram_limit();
+    if (!cap) return budget;
+    RamInfo s; ram_info(&s);
+    u64 cpu = ram_cpu(&s) + atomic_load(&ram_pages.cached);
+    u64 left = cap > cpu ? cap - cpu : 0;
+    if (left > cap / 2) left = cap / 2;
+    return left < budget ? left : budget;
+}
+u64 ram_page_size(void) {
+    if (opt_on(OPT_MEM_PAGE) && opt_page_mb) return opt_page_mb < 0 ? 0 : (u64)(opt_page_mb / 2) << 21;
+    const char *v = getenv("VIGIL_ODIA_MB");
+    u64 mb = v && *v ? strtoull(v, NULL, 10) : 8192;
+    return mb >= 8192 ? 8192ull << 20 : (mb / 2) << 21;
+}
+u64 ram_cache_size(const RamInfo *s, int pressure) {
+    if (!opt_on(OPT_MEM_CACHE) || pressure || !ram_page_size()) return 0;
+    u64 mb = ram_page_size() >> 20;
+    u64 n = (u64)(opt_cache_mb ? opt_cache_mb : mb < 4096 ? 256 : mb < 8192 ? 512 : 768) << 20;
+    if (n > s->total / 16) n = s->total / 16;
+    if (ram_limit()) {
+        u64 used = ram_cpu(s) + ram_gpu(), target = ram_limit() * 95 / 100;
+        if (used >= target) return 0;
+        if (n > target - used) n = target - used;
+    }
+    return n;
+}
+void ram_guest(RamInfo *o) {
+    u64 cap = ram_limit();
+    if (!cap) guest_auto(o);
+    else {
+        u64 used = ram_cpu(o) + ram_gpu() + atomic_load(&ram_pages.cached);
+        u64 room = ram_room(o), left = used < cap ? cap - used : 0;
+        o->total = cap;
+        o->avail = left < room ? left : room;
+    }
+    if (opt_on(OPT_MEM_PAGE) && opt_page_mb) {
+        u64 used = atomic_load(&ram_pages.used);
+        o->swap_total = ram_page_size();
+        o->swap_free = used < o->swap_total ? o->swap_total - used : 0;
+        extern char vg_root[] __attribute__((weak));
+        if (o->swap_free && vg_root && *vg_root) {
+            struct statvfs v;
+            u64 free_bytes = statvfs(vg_root, &v) ? 0 : (u64)v.f_bavail * v.f_frsize;
+            u64 left = free_bytes > 2ull << 30 ? free_bytes - (2ull << 30) : 0;
+            left &= ~((2ull << 20) - 1);
+            if (o->swap_free > left) o->swap_free = left;
+        }
+    }
+}
+static void page_report(void) {
+    if (!ram_limit() && !opt_on(OPT_MEM_PAGE) && !opt_on(OPT_MEM_CACHE)) return;
+    RamInfo s; ram_info(&s);
+    const double m = 1048576.;
+    fprintf(stderr, "mem.tran MB cap=%.0f cpu=%.1f gpu=%.1f page=%.1f/%.0f cache=%.1f hit=%llu miss=%llu read=%.1f write=%.1f back=%llu\n",
+            ram_limit()/m, ram_cpu(&s)/m, ram_gpu()/m, ram_pages.used/m, ram_page_size()/m, ram_pages.cached/m,
+            (unsigned long long)ram_pages.hits, (unsigned long long)ram_pages.misses, ram_pages.reads/m, ram_pages.writes/m, (unsigned long long)ram_pages.backs);
 }
 u64 ram_present(u64 at, u64 size) { return pages_in(at, size, 1ull << 63); }
 u64 ram_used(u64 at, u64 size) { return pages_in(at, size, 3ull << 62); }
@@ -218,6 +293,10 @@ static u64 slot_pieces, slot_over, slot_over_ns, slot_worst, slot_free, slot_dol
 static i64 now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000000ll + t.tv_nsec; }
 static void slot_ring(void) { atomic_fetch_add(&slot_bell, 1); if (atomic_load(&sleeping)) syscall(SYS_futex, &slot_bell, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0); }
 static bool framed(i64 t) { return atomic_load_explicit(&frame_n, memory_order_relaxed) >= 8 && t - atomic_load_explicit(&frame_at, memory_order_relaxed) < 400000000; } // nửa giây không có khung là đang nạp cảnh hoặc không còn vẽ
+bool ram_gap(void) {
+    i64 t = now_ns();
+    return !opt_on(OPT_MEM_FRAME) || !framed(t) || (t >= atomic_load(&slot_from) && t + 100000 < atomic_load(&slot_to)) || t + 100000 < atomic_load(&all_until);
+}
 void ram_slot(i64 from, i64 to) { atomic_store(&slot_to, 0); atomic_store(&slot_from, from); atomic_store(&slot_to, to); if (to > from && atomic_load(&sleeping)) slot_ring(); }
 void ram_idle(bool on) { i64 t = now_ns(); if (on) ram_slot(t, t + 2000000); else atomic_store(&slot_to, 0); } // chưa biết ngủ bao lâu: cho 2 ms, dậy thì đóng ngay
 void ram_all_idle(bool on) { if (!atomic_load_explicit(&frame_n, memory_order_relaxed)) return; atomic_store(&all_until, on ? now_ns() + 2000000 : 0); if (on && atomic_load(&sleeping)) slot_ring(); }
@@ -528,12 +607,13 @@ static void *ram_main(void *unused) {
         RamInfo s; u32 b = atomic_load(&bell);
         pthread_mutex_lock(&look_mu); look(&s); pthread_mutex_unlock(&look_mu);
         int level = atomic_load(&level_now); i64 t = now_ms();
-        if (dxgi_budget_poll && opt_on(OPT_MEM_ROOM)) dxgi_budget_poll();
+        if (ram_limit()) (void)ram_gpu();
+        if (dxgi_budget_poll && (opt_on(OPT_MEM_ROOM) || ram_limit())) dxgi_budget_poll();
         if (atomic_load(&ram_stats) && t >= report) {
             static i64 detail_at;
             ram_line(stderr);
             if (t >= detail_at) {
-                ram_detail(stderr);
+                ram_detail(stderr); page_report();
                 detail_at = t + 10000;
             }
             report = t + 2000;

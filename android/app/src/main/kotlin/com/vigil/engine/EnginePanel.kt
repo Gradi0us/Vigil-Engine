@@ -19,7 +19,6 @@ class EnginePanel(private val a: Activity, private val list: LinearLayout, priva
     private val items = listOf(
         Item(Page.SPEED, listOf("nhip.deu"), "Giãn đều khung hình", "Even frame pacing", "Chuyển động đều tay hơn. Tắt thì bấm nút nhạy hơn một chút.", "Smoother motion. Turning it off makes controls slightly quicker."),
         Item(Page.SPEED, listOf("nhip.dem"), "Thêm một khung đệm", "One extra buffered frame", "Thường được nhiều FPS hơn, đổi lại bấm nút trễ thêm một khung.", "Usually more FPS, at the cost of one frame of input delay."),
-        Item(Page.MEMORY, listOf("mem.odia"), "Đưa phần ít dùng xuống ổ đĩa", "Move idle memory to storage", "Game lớn khó bị Android đóng hơn. Ghi thêm vào bộ nhớ máy khi chơi.", "Android is less likely to close big games. Writes more to phone storage while playing."),
         Item(Page.MEMORY, listOf("mem.ngansach"), "Báo VRAM theo RAM thật", "Report VRAM from real RAM", "Game tự chọn mức vừa với máy. Có game sẽ tự hạ độ nét của ảnh.", "Games pick a level that fits the phone. Some may lower texture detail."),
         Item(Page.COMPAT, listOf("he.dichvu"), "Tự chạy dịch vụ nền", "Start background services", "Bật nếu phần mềm báo thiếu dịch vụ Windows. Tốn thêm RAM.", "Turn on if a program says a Windows service is missing. Uses more RAM."),
         Item(Page.COMPAT, listOf("he.driver"), "Nạp driver phần mềm", "Load software drivers", "Thử khi phần mềm báo không mở được driver. Driver chống gian lận vẫn không chạy.", "Try this if a program can't open its driver. Anti-cheat drivers still won't run."))
@@ -49,13 +48,14 @@ class EnginePanel(private val a: Activity, private val list: LinearLayout, priva
         names.forEachIndexed { i, s -> addView(words(s, 13.5f, if (i == now) Look.INK else Look.TEXT, i == now).apply { gravity = Gravity.CENTER; setPadding(dp(14), 0, dp(14), 0); minHeight = dp(40); background = Look.press(dp(9).toFloat(), if (i == now) Look.round(Look.TEAL, dp(9).toFloat()) else null); isSelected = i == now; setOnClickListener { if (i != now) pick(i) } }) }
     }
     @Suppress("DEPRECATION") private fun flip(on: Boolean, name: String, act: (Switch, Boolean) -> Unit) = Switch(a).apply { isChecked = on; contentDescription = name; setOnCheckedChangeListener { v, x -> if (v.isPressed || v.isAccessibilityFocused) act(this, x) } }
-    private fun reset() { Store.setOptics(a, 0, 100); Store.setSharpness(a, 0); Store.setCompression(a, 0); Store.setOpt(a, "hinh.net", null); Store.setFast(a, false); for (o in opts) Store.setOpt(a, o.name, null); for (o in opts) if (o.name != "ban.chung") apply(o, o.def); again() }
+    private fun reset() { Store.setMemory(a, null); Store.setOptics(a, 0, 100); Store.setSharpness(a, 0); Store.setCompression(a, 0); Store.setOpt(a, "hinh.net", null); Store.setFast(a, false); for (o in opts) Store.setOpt(a, o.name, null); for (o in opts) if (o.name != "ban.chung") apply(o, o.def); again() }
 
     fun show(p: Page) {
         if (opts.isEmpty()) { line(t("Không nạp được engine", "The engine could not be loaded"), t("Cài lại app rồi thử lại.", "Reinstall the app and try again."), null); return }
         if (p == Page.SPEED) speed()
         if (p == Page.VIGIL) vigil()
         if (p == Page.IMAGE) image()
+        if (p == Page.MEMORY) memory()
         for (it in items) if (it.page == p) {
             val set = opts.filter { o -> o.name in it.opts }; if (set.isEmpty()) continue
             val title = t(it.vi, it.en)
@@ -63,9 +63,75 @@ class EnginePanel(private val a: Activity, private val list: LinearLayout, priva
                 for (o in set) { Store.setOpt(a, o.name, if (x == normal(o)) null else x); apply(o, x) }
             })
         }
-        if (p == Page.SPEED && (Store.fast(a) || Store.optics(a) != 0 || Store.ratio(a) != 100 || Store.sharpness(a) != 0 || Store.compression(a) != 0 || opts.any { Store.optChoice(a, it.name) != null })) line(t("Về mặc định", "Reset to default"), t("Cho mọi thiết lập của engine.", "For every engine setting."),
+        if (p == Page.SPEED && (Store.memoryKeys.any { Store.memory(a, it) != 0 } || Store.fast(a) || Store.optics(a) != 0 || Store.ratio(a) != 100 || Store.sharpness(a) != 0 || Store.compression(a) != 0 || opts.any { Store.optChoice(a, it.name) != null })) line(t("Về mặc định", "Reset to default"), t("Cho mọi thiết lập của engine.", "For every engine setting."),
             words(t("Đặt lại", "Reset"), 13.5f, Look.TEXT, true).apply { gravity = Gravity.CENTER; minHeight = dp(40); setPadding(dp(16), 0, dp(16), 0); background = Look.press(dp(12).toFloat(), Look.round(0x24FFFFFF, dp(12).toFloat())); setOnClickListener { reset() } })
         list.addView(words(t("Thay đổi có tác dụng với chương trình mở sau đó.", "Changes apply to programs opened afterwards."), 12.5f, Look.DIM).apply { setPadding(0, dp(10), 0, 0) })
+    }
+    private fun memory() {
+        val info = android.app.ActivityManager.MemoryInfo()
+        a.getSystemService(android.app.ActivityManager::class.java).getMemoryInfo(info)
+        val total = (info.totalMem shr 20).toInt()
+        val max = Store.memoryMax(info)
+        val ram = Store.memory(a, Store.RAM).coerceIn(0, max)
+        val page = Store.memory(a, Store.PAGE)
+        val available = ((Store.root(a).usableSpace shr 20) - 2048).coerceAtLeast(0L)
+        val game = if (ram == 0) max else ram
+        fun gb(mb: Int) = "%.1f GB".format(mb / 1024.0)
+        val estimate = if (ram == 0) t("Ước tính · ", "Estimate · ") else ""
+        list.addView(words(estimate + t("Máy ${gb(total)} · Game ${gb(game)} · Android ${gb(total - game)}",
+            "Device ${gb(total)} · Game ${gb(game)} · Android ${gb(total - game)}"), 13f, Look.TEXT, true))
+        list.addView(LinearLayout(a).apply {
+            background = Look.round(0x28FFFFFF, dp(5).toFloat())
+            addView(View(a).apply { background = Look.round(Look.TEAL, dp(5).toFloat()) },
+                LinearLayout.LayoutParams(0, -1, game.toFloat()))
+            addView(View(a), LinearLayout.LayoutParams(0, -1, (total - game).toFloat()))
+        }, LinearLayout.LayoutParams(-1, dp(9)).apply { topMargin = dp(8) })
+        fun save(key: String, value: Int) { Store.setMemory(a, key, value); apply(); again() }
+        fun custom() {
+            val input = android.widget.EditText(a).apply {
+                inputType = android.text.InputType.TYPE_CLASS_NUMBER
+                hint = "1–$max MB"
+                if (ram > 0) { setText(ram.toString()); selectAll() }
+            }
+            val dialog = AlertDialog.Builder(a).setTitle(t("RAM thật tối đa (MB)", "Maximum RAM (MB)"))
+                .setView(input).setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(android.R.string.ok, null).show()
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val n = input.text.toString().toIntOrNull()
+                if (n == null || n !in 1..max) input.error = "1–$max MB"
+                else { dialog.dismiss(); save(Store.RAM, n) }
+            }
+        }
+        fun row(key: String, title: String, note: String, values: List<Int>, now: Int) {
+            val labels = values.map {
+                when {
+                    it == 0 -> t("Tự động", "Auto")
+                    it == -1 -> t("Tắt", "Off")
+                    it == -2 -> t("Tự nhập", "Custom")
+                    key == Store.CACHE || it % 1024 != 0 -> "$it MB"
+                    else -> "${it / 1024} GB"
+                }
+            }
+            line(title, note, null)
+            val strip = android.widget.HorizontalScrollView(a)
+            val buttons = choice(labels, values.indexOf(now)) { i ->
+                if (values[i] == -2) custom() else save(key, values[i])
+            }
+            strip.addView(buttons)
+            list.addView(strip, LinearLayout.LayoutParams(-1, -2))
+            buttons.getChildAt(values.indexOf(now))?.let { v -> strip.post { strip.scrollTo(maxOf(0, v.right - strip.width), 0) } }
+        }
+        val presets = listOf(0, 4096, 5120, 6144, 8192, ram).distinct().filter { it <= max }.sorted()
+        row(Store.RAM, t("RAM thật tối đa", "Maximum RAM"),
+            t("Đặt thấp để Android còn RAM, nhưng game có thể phải nạp lại dữ liệu.", "A lower limit leaves more for Android but can make games reload data."),
+            if (max > 0) presets + (-2) else presets, ram)
+        val sizes = listOf(0, -1, 2048, 4096, 8192, 12288).filter { it <= available }
+        row(Store.PAGE, t("RAM ảo", "Virtual RAM"),
+            if (page !in sizes) t("Không đủ chỗ cho ${page / 1024} GB đã chọn, hãy chọn mức nhỏ hơn.", "Not enough space for the saved ${page / 1024} GB. Choose a smaller size.")
+            else t("Game lớn ít bị đóng hơn nhưng sẽ ghi thêm vào bộ nhớ máy.", "Helps large games stay open but writes more to storage."), sizes, page)
+        if (page != -1) row(Store.CACHE, t("Đệm RAM ảo", "Virtual RAM cache"),
+            t("Nạp lại nhanh hơn nhưng dùng một phần RAM thật.", "Reloads data faster but uses some physical RAM."),
+            listOf(0, 256, 512, 1024), Store.memory(a, Store.CACHE))
     }
     private fun speed() {
         val prefs = Store.prefs(a)

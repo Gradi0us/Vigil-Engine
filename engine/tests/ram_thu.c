@@ -115,6 +115,35 @@ static int do_cao(void) { // mức "cao" chỉ bật nhóm của nó, và công 
 }
 int main(int argc, char **argv) {
     opt_init();
+    if (argc > 1 && !strcmp(argv[1], "auto")) {
+        RamInfo s = { .total = 8ull << 30, .avail = 3ull << 30, .swap_total = 4ull << 30, .swap_free = 1234 };
+        RamInfo before = s;
+        ram_guest(&s);
+        return ram_limit() || opt_on(OPT_MEM_PAGE) || opt_on(OPT_MEM_CACHE) || memcmp(&s, &before, sizeof s);
+    }
+    if (argc > 1 && !strcmp(argv[1], "limit")) {
+        RamInfo s = { .total = 8ull << 30, .avail = 4ull << 30, .anon = 512ull << 20, .file = 64ull << 20 };
+        atomic_store(&ram_pages.cached, 32ull << 20);
+        atomic_store(&ram_pages.mapped, 16ull << 20);
+        ram_add(RAM_TEXTURE, 32 << 20);
+        if (ram_cache_size(&s, 0) != 128ull << 20) return 1;
+        ram_guest(&s);
+        if (s.total != 1024ull << 20 || s.avail != 400ull << 20) return 2;
+        ram_add(RAM_TEXTURE, 1024 << 20);
+        ram_guest(&s);
+        return s.avail || ram_cache_size(&s, 0);
+    }
+    if (argc > 1 && !strcmp(argv[1], "cache")) {
+        RamInfo s = { .total = 16ull << 30 };
+        int mb = atoi(getenv("VIGIL_PAGE_MB"));
+        u64 cache = mb < 4096 ? 256 : mb < 8192 ? 512 : 768;
+        if (ram_cache_size(&s, 0) != cache << 20 || ram_cache_size(&s, 1)) return 1;
+        s.total = 2ull << 30;
+        if (ram_cache_size(&s, 0) != 128ull << 20) return 2;
+        atomic_store(&ram_pages.used, 6ull << 20);
+        ram_guest(&s);
+        return s.swap_total != (u64)mb << 20 || s.swap_free != (u64)(mb - 6) << 20;
+    }
     if (argc > 1 && !strcmp(argv[1], "ledger")) {
         ram_stats_start();
         ram_add(RAM_HEAP, 456); ram_add(RAM_HEAP, -123);

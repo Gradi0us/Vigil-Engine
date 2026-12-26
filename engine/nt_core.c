@@ -754,7 +754,7 @@ static u32 vm_alloc(u64 *addr, u64 size, u32 type, u32 prot) { // trả về mã
     UNLOCK(vm_mu);
     static _Atomic int disk; if (atomic_load_explicit(&disk, memory_order_relaxed) < 2) { // chương trình nhỏ thì khỏi có luồng này
         static bool forced; if (!atomic_load(&disk)) { const char *t = getenv("VIGIL_ODIA_THU"); forced = t && *t == '1'; atomic_store(&disk, 1); }
-        int one = 1; if ((forced || ram_held(RAM_GAME) > 256ull << 20) && atomic_compare_exchange_strong(&disk, &one, 2)) disk_start();
+        int one = 1; if ((forced || ram_limit() || opt_on(OPT_MEM_PAGE) || opt_on(OPT_MEM_CACHE) || ram_held(RAM_GAME) > 256ull << 20) && atomic_compare_exchange_strong(&disk, &one, 2)) disk_start();
     }
     return err;
 }
@@ -4115,7 +4115,7 @@ static u32 system_handles(void *out, u32 cap, u32 *need) {
 F(NtQuerySystemInformation) {
     u32 cls = U32(0), cap = U32(2), n = 0; u8 b[64 * 48] = { 0 }; int cpus = cpu_count(); struct sysinfo si; sysinfo(&si);
     switch (cls) {
-    case 0: n = 64; *(u32 *)(b + 4) = 156250; *(u32 *)(b + 8) = 4096; *(u32 *)(b + 12) = (u32)(si.totalram * si.mem_unit / PG); *(u32 *)(b + 16) = 1; *(u32 *)(b + 20) = (u32)(si.totalram * si.mem_unit / PG); *(u32 *)(b + 24) = 65536; *(u64 *)(b + 32) = 0x10000; *(u64 *)(b + 40) = 0x7FFFFFFEFFFF; *(u64 *)(b + 48) = cpu_mask(); b[56] = (u8)cpus; break;
+    case 0: if (ram_limit()) { si.totalram = ram_limit(); si.mem_unit = 1; } n = 64; *(u32 *)(b + 4) = 156250; *(u32 *)(b + 8) = 4096; *(u32 *)(b + 12) = (u32)(si.totalram * si.mem_unit / PG); *(u32 *)(b + 16) = 1; *(u32 *)(b + 20) = (u32)(si.totalram * si.mem_unit / PG); *(u32 *)(b + 24) = 65536; *(u64 *)(b + 32) = 0x10000; *(u64 *)(b + 40) = 0x7FFFFFFEFFFF; *(u64 *)(b + 48) = cpu_mask(); b[56] = (u8)cpus; break;
     case 1: n = 12; *(u16 *)b = 9; *(u16 *)(b + 2) = 6; *(u16 *)(b + 4) = 0x170a; *(u16 *)(b + 6) = (u16)cpus; break;
     case 3: n = cap < 48 ? cap : 48; *(u64 *)b = now_ft() - (u64)si.uptime * 10000000; *(u64 *)(b + 8) = now_ft(); *(i64 *)(b + 16) = -tz_off() * 10000000; break;
     case 8: n = (u32)cpus * 48; break; // thời gian từng lõi: để 0
