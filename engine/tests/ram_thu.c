@@ -131,18 +131,30 @@ int main(int argc, char **argv) {
         if (s.total != 1024ull << 20 || s.avail != 400ull << 20) return 2;
         ram_add(RAM_TEXTURE, 1024 << 20);
         ram_guest(&s);
-        return s.avail || ram_cache_size(&s, 0);
+        return s.avail || ram_cache_size(&s, 0) != (opt_on(OPT_MEM_HOT) ? s.total / 16 : 0);
     }
     if (argc > 1 && !strcmp(argv[1], "cache")) {
         RamInfo s = { .total = 16ull << 30 };
         int mb = atoi(getenv("VIGIL_PAGE_MB"));
         u64 cache = mb < 4096 ? 256 : mb < 8192 ? 512 : 768;
-        if (ram_cache_size(&s, 0) != cache << 20 || ram_cache_size(&s, 1)) return 1;
+        if (ram_cache_size(&s, 0) != cache << 20) return 1;
+        if (opt_on(OPT_MEM_HOT)) {
+            if (ram_cache_size(&s, 1) != cache << 20 || ram_cache_size(&s, 2) != cache << 19 ||
+                ram_cache_size(&s, 3)) return 3;
+        } else if (ram_cache_size(&s, 1)) return 4;
         s.total = 2ull << 30;
         if (ram_cache_size(&s, 0) != 128ull << 20) return 2;
         atomic_store(&ram_pages.used, 6ull << 20);
         ram_guest(&s);
         return s.swap_total != (u64)mb << 20 || s.swap_free != (u64)(mb - 6) << 20;
+    }
+    if (argc > 1 && !strcmp(argv[1], "quota")) {
+        ram_pages.quota = 32ull << 30;
+        ram_pages.exhausted = true;
+        ram_pages.fresh = 12;
+        ram_pages.rewrite = 3;
+        ram_report(stdout);
+        return !opt_on(OPT_MEM_EARLY) || opt_on(OPT_MEM_CHUNK) || opt_on(OPT_MEM_STALE);
     }
     if (argc > 1 && !strcmp(argv[1], "ledger")) {
         ram_stats_start();

@@ -2,9 +2,9 @@
 // zram nằm trong RAM: trang bị đẩy ra đó vẫn tốn chừng nửa chỗ. Ô 2 MB nào máy đã tự đẩy gần hết ra swap thì là ô nguội thật: ghi nó vào một tệp rồi đặt ánh xạ riêng
 // của tệp ngay tại chỗ. Chương trình thấy y nguyên: đọc thì lấy từ tệp, ghi thì tự tách bản. Không dừng luồng nào: chỉ khóa ghi đúng ô ấy trong lúc so lại và đổi ánh xạ
 // (dưới 1 ms), ai ghi vào thì vm_split_wait() giữ tới khi xong. Chỉ đụng vùng VirtualAlloc đọc ghi thường; mọi chỗ bỏ hay trả trang đã biết đường xử lý nhờ Region.filed.
-// Ổ của điện thoại có hạn ghi: tối đa 16 GB mỗi giờ (cộng qua các lần chạy; một lần mở game nặng ghi chừng 2,5 GB), chừa 3 GB ở chế độ cũ, ít nhất 2 GB khi đặt trần.
+// Ổ của điện thoại có hạn ghi: mặc định 32 GB mỗi giờ (cộng qua các lần chạy; một lần mở game nặng ghi chừng 2,5 GB), chừa 3 GB ở chế độ cũ, ít nhất 2 GB khi đặt trần.
 enum { DISK_CHUNK = 2 << 20, DISK_SLOTS = 32768 };
-#define DISK_HOUR (16ull << 30)
+#include "nt_core_rate.h"
 typedef struct { u64 at; u32 since, wait; } DiskSlot;           // at 0: trống. since, wait: giây; ô bị ghi lại thì lần sau phải nguội lâu hơn
 static DiskSlot disk_slot[DISK_SLOTS]; static u32 disk_top;      // giữ vm_mu
 static int disk_fd = -1, disk_log = -1; static u32 disk_max;
@@ -43,6 +43,8 @@ static int disk_move(u64 at, u8 *copy) {
     if (syscall(SYS_process_vm_readv, getpid(), &to, 1, &from, 1, 0) != DISK_CHUNK) return 0; // không đọc thẳng: vùng có thể vừa bị trả
     const bool blank = !copy[0] && !memcmp(copy, copy + 1, DISK_CHUNK - 1);
     if (!blank && !disk_store(slot, copy)) return -1;
+    if (!blank && opt_on(OPT_MEM_REWRITE))
+        atomic_fetch_add(old < 0 ? &ram_pages.fresh : &ram_pages.rewrite, 1);
     // Ghi có thể qua hết khe. Chờ khe mới trước khi khóa ghi, chưa giữ vm_mu.
     if (disk_buffered) {
         for (int wait = 0; wait < 100 && !ram_gap(); wait++) usleep(300);
@@ -88,7 +90,7 @@ static void *disk_main(void *unused UNUSED) {
     extern void role_background(void) __attribute__((weak)); if (role_background) role_background();
     prctl(PR_SET_NAME, "vg-odia"); if (nice(5) == -1) { }
     char p[600]; int map = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC); u8 *copy = MAP_FAILED; RamInfo m;
-    disk_buffered = opt_on(OPT_MEM_CACHE) || ram_limit() || opt_on(OPT_MEM_PAGE);
+    disk_buffered = disk_speed || opt_on(OPT_MEM_CACHE) || ram_limit() || opt_on(OPT_MEM_PAGE);
     if (map < 0 && !disk_buffered) return NULL;
     while (!disk_try && !disk_buffered) { ram_info(&m); if (opt_on(OPT_MEM_DISK) && m.swap > 256ull << 20) break; sleep(2); }
     snprintf(p, sizeof p, "%s/.vigil", vg_root); mkdir(p, 0700);
@@ -105,6 +107,7 @@ static void *disk_main(void *unused UNUSED) {
     }
     if (disk_fd >= 0 && disk_log >= 0) copy = mmap(NULL, DISK_CHUNK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (copy == MAP_FAILED) { log_api("mem.odia: không mở được tệp trong %s/.vigil", vg_root); return NULL; }
+    if (opt_on(OPT_MEM_QUOTA)) disk_quota(0);
     if (disk_buffered) return disk_manage(map, copy);
     for (u32 rest = 250;;) {
         ram_info(&m); u32 got = 0; bool full = false;
@@ -116,6 +119,11 @@ static void *disk_main(void *unused UNUSED) {
 }
 static void disk_start(void) {
     if (!ram_page_size()) return;
+    const char *guard = getenv("VIGIL_PAGE_GUARD_GB"), *speed = getenv("VIGIL_PAGE_MBPS");
+    disk_limit = disk_guard(guard ? atoi(guard) : 0);
+    atomic_store(&ram_pages.limit,disk_limit);
+    disk_speed = speed ? atoi(speed) : 0;
+    if (disk_speed < -1 || disk_speed > 65536) disk_speed = 0;
     const char *t = getenv("VIGIL_ODIA_THU"); disk_try = t && *t == '1'; pthread_t h; pthread_attr_t a; opt_unit(OPT_MEM_DISK, "byte");
     pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 256 << 10); pthread_create(&h, &a, disk_main, NULL); pthread_attr_destroy(&a);
 }

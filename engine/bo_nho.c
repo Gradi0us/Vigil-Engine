@@ -170,10 +170,12 @@ u64 ram_page_size(void) {
     return mb >= 8192 ? 8192ull << 20 : (mb / 2) << 21;
 }
 u64 ram_cache_size(const RamInfo *s, int pressure) {
-    if (!opt_on(OPT_MEM_CACHE) || pressure || !ram_page_size()) return 0;
+    if (!opt_on(OPT_MEM_CACHE) || pressure >= 3 || !ram_page_size()) return 0;
     u64 mb = ram_page_size() >> 20;
     u64 n = (u64)(opt_cache_mb ? opt_cache_mb : mb < 4096 ? 256 : mb < 8192 ? 512 : 768) << 20;
     if (n > s->total / 16) n = s->total / 16;
+    if (opt_on(OPT_MEM_HOT)) return pressure == 2 ? n / 2 : n;
+    if (pressure) return 0;
     if (ram_limit()) {
         u64 used = ram_cpu(s) + ram_gpu(), target = ram_limit() * 95 / 100;
         if (used >= target) return 0;
@@ -204,13 +206,24 @@ void ram_guest(RamInfo *o) {
         }
     }
 }
-static void page_report(void) {
-    if (!ram_limit() && !opt_on(OPT_MEM_PAGE) && !opt_on(OPT_MEM_CACHE)) return;
+static void page_report(FILE *out) {
+    if (!ram_limit() && !opt_on(OPT_MEM_PAGE) && !opt_on(OPT_MEM_CACHE) && !opt_on(OPT_MEM_QUOTA)) return;
     RamInfo s; ram_info(&s);
     const double m = 1048576.;
-    fprintf(stderr, "mem.tran MB cap=%.0f cpu=%.1f gpu=%.1f page=%.1f/%.0f cache=%.1f hit=%llu miss=%llu read=%.1f write=%.1f back=%llu\n",
-            ram_limit()/m, ram_cpu(&s)/m, ram_gpu()/m, ram_pages.used/m, ram_page_size()/m, ram_pages.cached/m,
+    u64 gpu = ram_gpu();
+    flockfile(out);
+    fprintf(out, "mem.tran MB cap=%.0f cpu=%.1f gpu=%.1f page=%.1f/%.0f cache=%.1f hit=%llu miss=%llu read=%.1f write=%.1f back=%llu",
+            ram_limit()/m, ram_cpu(&s)/m, gpu/m, ram_pages.used/m, ram_page_size()/m, ram_pages.cached/m,
             (unsigned long long)ram_pages.hits, (unsigned long long)ram_pages.misses, ram_pages.reads/m, ram_pages.writes/m, (unsigned long long)ram_pages.backs);
+    if (opt_on(OPT_MEM_QUOTA)) {
+        u64 limit = atomic_load(&ram_pages.limit);
+        if (limit == UINT64_MAX) fprintf(out, " quota=%.3f/unlimited MB", ram_pages.quota/m);
+        else fprintf(out, " quota=%.3f/%.0f MB%s", ram_pages.quota/m, limit ? limit/m : 32768., ram_pages.exhausted ? " EXHAUSTED" : "");
+    }
+    if (opt_on(OPT_MEM_REWRITE)) fprintf(out, " new=%llu rewrite=%llu", (unsigned long long)ram_pages.fresh, (unsigned long long)ram_pages.rewrite);
+    if (opt_on(OPT_MEM_HOT)) fprintf(out, " hot=%llu", (unsigned long long)ram_pages.hot);
+    fputc('\n', out);
+    funlockfile(out);
 }
 u64 ram_present(u64 at, u64 size) { return pages_in(at, size, 1ull << 63); }
 u64 ram_used(u64 at, u64 size) { return pages_in(at, size, 3ull << 62); }
@@ -293,6 +306,7 @@ static u64 slot_pieces, slot_over, slot_over_ns, slot_worst, slot_free, slot_dol
 static i64 now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000000ll + t.tv_nsec; }
 static void slot_ring(void) { atomic_fetch_add(&slot_bell, 1); if (atomic_load(&sleeping)) syscall(SYS_futex, &slot_bell, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0); }
 static bool framed(i64 t) { return atomic_load_explicit(&frame_n, memory_order_relaxed) >= 8 && t - atomic_load_explicit(&frame_at, memory_order_relaxed) < 400000000; } // nửa giây không có khung là đang nạp cảnh hoặc không còn vẽ
+bool ram_rendering(void) { return framed(now_ns()); }
 bool ram_gap(void) {
     i64 t = now_ns();
     return !opt_on(OPT_MEM_FRAME) || !framed(t) || (t >= atomic_load(&slot_from) && t + 100000 < atomic_load(&slot_to)) || t + 100000 < atomic_load(&all_until);
@@ -613,7 +627,7 @@ static void *ram_main(void *unused) {
             static i64 detail_at;
             ram_line(stderr);
             if (t >= detail_at) {
-                ram_detail(stderr); page_report();
+                ram_detail(stderr); page_report(stderr);
                 detail_at = t + 10000;
             }
             report = t + 2000;
@@ -649,6 +663,7 @@ void ram_report(FILE *f) {
             (double)i.rss / M, (double)i.anon / M, (double)i.file / M, (double)i.swap / M, (double)i.avail / M, (double)i.total / M, atomic_load(&level_now), (unsigned long long)i.majflt, fault_rate);
     fprintf(f, "  đã khai:"); for (int k = 0; k < RAM_KINDS; k++) if (ram_held(k)) fprintf(f, " %s %.1f;", name[k], (double)ram_held(k) / M);
     fprintf(f, " (MB)\n"); if (dvk_driver_report) dvk_driver_report(f);
+    page_report(f);
     if (bc_ram_report) bc_ram_report(f);
     if (d12_ram_report) d12_ram_report(f);
     if (cold_probes || cold_dead || ahead_runs) fprintf(f, "  mem.nguoi: %llu trang thăm dò, đẩy %.1f MB, bị kéo về %.1f MB, kéo trước %.1f MB trong %u đợt%s\n", (unsigned long long)cold_probes, (double)cold_out / M, (double)cold_back / M, (double)cold_ahead / M, ahead_runs, cold_dead ? ", nhân máy không hỗ trợ" : "");

@@ -41,10 +41,18 @@ VIGIL_STATS=1 "$T/ram_thu" ledger > "$T/ledger.txt" &&
     grep -q 'MemAvailable=.*RssAnon=.*RssFile=.*VmSwap=.*bc=0/800 .*heap=333/456' "$T/ledger.txt" && ok "R1 đỉnh RAM" || no "R1 sổ RAM"
 VIGIL_LOW_BYTES=209715200 VIGIL_OPT=mem.ramthat=1 "$T/ram_thu" room && ok "R3 ngưỡng RAM" || no "R3 ngưỡng RAM"
 gcc -std=gnu11 -O2 -Wall -Wextra -I. -I../core tests/ram_disk.c -o "$T/ram_disk" &&
-    "$T/ram_disk" && ok "RAM hết chỗ và trang 0" || no "RAM hết chỗ và trang 0"
+    "$T/ram_disk" && ok "RAM hạn mức, tốc độ, ghi lại, ô nóng, đẩy sớm, hết chỗ và trang 0" || no "RAM hạn mức, tốc độ, ghi lại, ô nóng, đẩy sớm, hết chỗ và trang 0"
+gio="$T/odia.gio"
+: > "$gio"
+"$T/ram_disk" "$gio" 32 && "$T/ram_disk" "$gio" 16 && "$T/ram_disk" "$gio" -1 &&
+    ok "đổi mức bảo vệ giữa các lần chạy" || no "đổi mức bảo vệ"
+VIGIL_PAGE_MB=8192 "$T/ram_thu" quota > "$T/quota.txt" &&
+    grep -q 'mem.tran .*quota=32768.000/32768 MB EXHAUSTED new=12 rewrite=3' "$T/quota.txt" &&
+    ok "sổ hạn mức và ghi lại" || no "sổ hạn mức và ghi lại"
 for page in 2048 4096 8192 12288; do
     VIGIL_PAGE_MB=$page "$T/ram_thu" cache && ok "đệm $page" || no "đệm $page"
 done
+VIGIL_OPT=mem.onong=0 VIGIL_PAGE_MB=4096 "$T/ram_thu" cache && ok "tắt ô nóng" || no "tắt ô nóng"
 VIGIL_RAM_MB=1024 VIGIL_PAGE_CACHE_MB=128 "$T/ram_thu" limit && ok "trần CPU GPU" || no "trần CPU GPU"
 VIGIL_RAM_MB=0 VIGIL_PAGE_MB=0 VIGIL_PAGE_CACHE_MB=0 "$T/ram_thu" auto && ok "RAM tự động" || no "RAM tự động"
 VIGIL_STATS=1 "$T/ram_thu" timing && ok "R4 hợp khoảng và thời gian luồng" || no "R4 thời gian"
@@ -286,7 +294,7 @@ if { coi 3d || coi arm3d; } && [ -s "$G/d11.exe" ] && [ -f "$ICD" ]; then # lớ
     if coi 3d; then
     gcc -std=gnu11 -O2 -Wall -Wextra tests/fluidmotion_case.c chen_khung.c chen_khung_canh.c -lm -o "$T/fluid_case" && "$T/fluid_case" && ok fluid_case || no fluid_case
     gcc -std=gnu11 -O2 -Wall -Wextra -DTEST_SCENE canh.c tests/optics_case.c -o "$T/scene_case" && "$T/scene_case" && ok scene_case || no scene_case
-    gcc -std=gnu11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections tests/d12_tile.c canh.c -Wl,--gc-sections -lpthread -o "$T/d12_tile" && "$T/d12_tile" && ok d12_tile || no d12_tile
+    gcc -std=gnu11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections tests/d12_tile.c canh.c -Wl,--gc-sections -lpthread -o "$T/d12_tile" && "$T/d12_tile" && ok "d12_tile và ảnh nguội" || no d12_tile
     gcc -std=gnu11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections tests/d11_scene.c canh.c -Wl,--gc-sections -o "$T/d11_scene" && "$T/d11_scene" && ok d11_scene || no d11_scene
     gcc -std=gnu11 -O2 -Wall -Wextra tests/d3d_area.c -o "$T/d3d_area" && "$T/d3d_area" && ok d3d_area || no d3d_area
     VIGIL_TEST_MB=1 VIGIL_OPT="mem.conlai=1" ve dxgi.budget "$X" "$G/dxgi.exe" budget
@@ -339,6 +347,7 @@ if { coi 3d || coi arm3d; } && [ -s "$G/d11.exe" ] && [ -f "$ICD" ]; then # lớ
         ok "D12 BC ra tệp đúng một lần và sổ chi tiết" || no "D12 BC ra tệp"
     VIGIL_VK_NOBC=1 VIGIL_OPT='gpu.bctep=0;gpu.astc=0' ve d12.bcbase "$X" "$G/d12.exe" bc.file
     VIGIL_VK_NOBC=1 VIGIL_STATS=1 VIGIL_OPT='mem.capdan=1' ve d12.pages "$X" "$G/d12.exe"
+    VIGIL_VK_NOBC=1 VIGIL_STATS=1 VIGIL_OPT='mem.khuc=1;mem.anhnguoi=1' ve d12.chunks "$X" "$G/d12.exe"
     VIGIL_D12_CPU_STATS=1 ve d12.stats $X "$G/d12.exe"
     VIGIL_REQUIRE_STATS=1 VIGIL_D11_SO_COMPUTE=1 ve d11.compute $X "$G/d11.exe"
     VIGIL_OPT="gpu.indirect=1;gpu.hoi=1" ve d12.indirect $X "$G/d12.exe"

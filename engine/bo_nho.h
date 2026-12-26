@@ -36,7 +36,8 @@ void ram_report(FILE *f);                         // in cùng opt_report: từng
 
 typedef struct { u64 total, avail, swap_total, swap_free, rss, swap, anon, file, minflt, majflt; } RamInfo; // byte, trừ hai số lỗi trang
 typedef struct {
-    _Atomic u64 used, cached, mapped, hits, misses, reads, writes, backs;
+    _Atomic u64 used, cached, mapped, hits, misses, reads, writes, backs, limit, quota, fresh, rewrite, hot;
+    _Atomic bool exhausted;
 } RamPageStats;
 extern RamPageStats ram_pages;
 u64 ram_limit(void);
@@ -45,6 +46,7 @@ u64 ram_gpu(void);
 u64 ram_gpu_budget(u64 budget);
 u64 ram_page_size(void);
 u64 ram_cache_size(const RamInfo *s, int pressure);
+bool ram_rendering(void);
 bool ram_gap(void);
 void ram_info(RamInfo *o);                        // đọc /proc ngay lúc gọi. Trong cgroup có giới hạn thì total và avail theo giới hạn đó
 int ram_guard(u64 need);

@@ -102,8 +102,8 @@ class EnginePanel(private val a: Activity, private val list: LinearLayout, priva
                 else { dialog.dismiss(); save(Store.RAM, n) }
             }
         }
-        fun row(key: String, title: String, note: String, values: List<Int>, now: Int) {
-            val labels = values.map {
+        fun row(key: String, title: String, note: String, values: List<Int>, now: Int, names: List<String>? = null) {
+            val labels = names ?: values.map {
                 when {
                     it == 0 -> t("Tự động", "Auto")
                     it == -1 -> t("Tắt", "Off")
@@ -129,7 +129,23 @@ class EnginePanel(private val a: Activity, private val list: LinearLayout, priva
         row(Store.PAGE, t("RAM ảo", "Virtual RAM"),
             if (page !in sizes) t("Không đủ chỗ cho ${page / 1024} GB đã chọn, hãy chọn mức nhỏ hơn.", "Not enough space for the saved ${page / 1024} GB. Choose a smaller size.")
             else t("Game lớn ít bị đóng hơn nhưng sẽ ghi thêm vào bộ nhớ máy.", "Helps large games stay open but writes more to storage."), sizes, page)
-        if (page != -1) row(Store.CACHE, t("Đệm RAM ảo", "Virtual RAM cache"),
+        if (page == -1) return
+        val guard = Store.memory(a, Store.GUARD).let { if (it == 0) 32 else it }
+        row(Store.GUARD, t("Bảo vệ bộ nhớ máy", "Storage protection"),
+            if (guard == -1) t("Không giới hạn ghi có thể làm bộ nhớ máy nhanh mòn.", "Unlimited writes can wear out storage faster.")
+            else t("Giới hạn ghi mỗi giờ giúp giảm hao mòn, nhưng RAM ảo có thể ngừng nhận dữ liệu.", "An hourly write limit reduces wear but can pause new writes to virtual RAM."),
+            listOf(16, 32, 64, -1), guard, listOf(t("Cao · 16 GB", "High · 16 GB"), t("Cân bằng · 32 GB", "Balanced · 32 GB"),
+                t("Thấp · 64 GB", "Low · 64 GB"), t("Không giới hạn", "Unlimited")))
+        val used = Store.writtenGB(a)?.let { String.format(java.util.Locale.getDefault(), "%.2f", it) } ?: "—"
+        val amount = if (guard == -1) "$used GB / ∞" else "$used / $guard GB"
+        list.addView(words(t("Đã ghi $amount trong giờ qua", "Written in the last hour · $amount"), 13f, Look.TEXT, true))
+        row(Store.MBPS, t("Tốc độ RAM ảo", "Virtual RAM speed"),
+            t("Ghi và đọc trước nhanh hơn có thể làm chậm tác vụ khác. Game luôn đọc ngay khi cần.",
+                "Faster writes and prefetch can slow other tasks. On-demand reads are never throttled."),
+            listOf(0, 100, 250, 500, -1), Store.memory(a, Store.MBPS),
+            listOf(t("Tự động", "Auto"), t("Nhẹ · 100 MB/s", "Light · 100 MB/s"), t("Vừa · 250 MB/s", "Medium · 250 MB/s"),
+                t("Nhanh · 500 MB/s", "Fast · 500 MB/s"), t("Tối đa", "Max")))
+        row(Store.CACHE, t("Đệm RAM ảo", "Virtual RAM cache"),
             t("Nạp lại nhanh hơn nhưng dùng một phần RAM thật.", "Reloads data faster but uses some physical RAM."),
             listOf(0, 256, 512, 1024), Store.memory(a, Store.CACHE))
     }

@@ -514,6 +514,37 @@ static void t_lean(void) {
     { // heap: chưa đặt gì thì chưa tốn; hai buffer chồng một chỗ thì thấy cùng dữ liệu; Evict rồi MakeResident không mất dữ liệu
         D3D12_HEAP_DESC hd = {}; hd.SizeInBytes = 64 << 20; hd.Properties.Type = D3D12_HEAP_TYPE_DEFAULT; hd.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS; ID3D12Heap *h = NULL; OK(dev->CreateHeap(&hd, ID(ID3D12Heap, &h))); if (!h) return; ID3D12Resource *a = NULL, *b = NULL; D3D12_RESOURCE_DESC bd = bufdesc(4096, D3D12_RESOURCE_FLAG_NONE);
         OK(dev->CreatePlacedResource(h, 1 << 20, &bd, D3D12_RESOURCE_STATE_COPY_DEST, NULL, ID(ID3D12Resource, &a))); OK(dev->CreatePlacedResource(h, 1 << 20, &bd, D3D12_RESOURCE_STATE_COPY_SOURCE, NULL, ID(ID3D12Resource, &b))); if (!a || !b) return; list->CopyBufferRegion(a, 0, src, 0, 4096); D3D12_RESOURCE_BARRIER ba = {}; ba.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING; ba.Aliasing.pResourceBefore = a; ba.Aliasing.pResourceAfter = b; list->ResourceBarrier(1, &ba); list->CopyBufferRegion(rb, 0, b, 0, 4096); run(); check(word(rb, 1) == 1 && word(rb, 1023) == 1023, "hai buffer chồng nhau trong heap thấy cùng dữ liệu: %u %u", word(rb, 1), word(rb, 1023));
+        // Heap còn mở sau khi đã dùng: đặt tiếp một buffer phủ cả vùng cũ.
+        ID3D12Resource *wide = NULL;
+        D3D12_RESOURCE_DESC big = bufdesc(17 << 20);
+        OK(dev->CreatePlacedResource(h,0,&big,D3D12_RESOURCE_STATE_COPY_SOURCE,NULL,ID(ID3D12Resource,&wide)));
+        if (wide) {
+            ba.Aliasing.pResourceBefore=b; ba.Aliasing.pResourceAfter=wide;
+            list->ResourceBarrier(1,&ba);
+            list->CopyBufferRegion(rb,0,wide,1<<20,4096);
+            ba.Aliasing.pResourceBefore=wide; ba.Aliasing.pResourceAfter=b;
+            list->ResourceBarrier(1,&ba); run();
+            check(word(rb,1023)==1023,"đặt vắt khúc sau khi đã ghi");
+            wide->Release();
+        }
+        ID3D12Heap *closed = NULL;
+        OK(dev->CreateHeap(&hd, ID(ID3D12Heap,&closed)));
+        if (closed) {
+            ID3D12Resource *left=NULL, *right=NULL;
+            D3D12_RESOURCE_DESC span=bufdesc(131072);
+            OK(dev->CreatePlacedResource(closed,16<<20,&bd,D3D12_RESOURCE_STATE_COPY_SOURCE,NULL,ID(ID3D12Resource,&right)));
+            OK(dev->CreatePlacedResource(closed,(16<<20)-65536,&span,D3D12_RESOURCE_STATE_COPY_DEST,NULL,ID(ID3D12Resource,&left)));
+            closed->Release();
+            if (left && right) {
+                list->CopyBufferRegion(left,65536,src,0,4096);
+                ba.Aliasing.pResourceBefore=left; ba.Aliasing.pResourceAfter=right;
+                list->ResourceBarrier(1,&ba);
+                list->CopyBufferRegion(rb,0,right,0,4096); run();
+                check(word(rb,1)==1 && word(rb,1023)==1023,"chồng một phần qua biên 16 MB sau khi thả heap");
+            }
+            if (left) left->Release();
+            if (right) right->Release();
+        }
         ID3D12Pageable *pg[2] = { h, src }; ID3D12Device1 *d1 = NULL; dev->QueryInterface(ID(ID3D12Device1, &d1)); D3D12_RESIDENCY_PRIORITY pr[2] = { D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESIDENCY_PRIORITY_LOW }; HRESULT e0 = d1 ? d1->SetResidencyPriority(2, pg, pr) : E_FAIL, e1 = dev->Evict(2, pg), e2 = dev->MakeResident(2, pg); list->CopyBufferRegion(rb, 0, b, 2048, 2048); run(); check(!e0 && !e1 && !e2 && word(rb, 0) == 512, "SetResidencyPriority, Evict, MakeResident giữ nguyên dữ liệu: %08lx %08lx %08lx %u", (unsigned long)e0, (unsigned long)e1, (unsigned long)e2, word(rb, 0));
     }
 }
