@@ -239,9 +239,11 @@ if { coi 3d || coi arm3d; } && [ -s "$G/d11.exe" ] && [ -f "$ICD" ]; then # lớ
     echo "== Direct3D và Vulkan"
     export VK_DRIVER_FILES=$ICD
     if [ "$(uname -m)" = aarch64 ]; then V=$X; else V="qemu-aarch64 -cpu max $OUT/vigil-run-arm64"; fi # không -L: driver ARM64 nằm ở thư mục của máy
-    ve() { n=$1; shift; timeout 900 "$@" > "$T/$n.txt" 2> "$T/$n.err" && ok "$n: $(tail -1 "$T/$n.txt" | tr -d '\r')" || { no "$n"; grep -a SAI "$T/$n.txt" | head -5; tail -3 "$T/$n.err"; }; }
+    ve() { n=$1; shift; timeout 900 "$@" > "$T/$n.txt" 2> "$T/$n.err" && ok "$n: $(tail -1 "$T/$n.txt" | tr -d '\r')" || { no "$n"; grep -aE 'SAI|^edge |^HUD x=' "$T/$n.txt" | head -8; tail -3 "$T/$n.err"; }; }
     if coi 3d; then
-    gcc -std=gnu11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections tests/d12_tile.c -Wl,--gc-sections -o "$T/d12_tile" && "$T/d12_tile" && ok d12_tile || no d12_tile
+    gcc -std=gnu11 -O2 -Wall -Wextra -DTEST_SCENE canh.c tests/optics_case.c -o "$T/scene_case" && "$T/scene_case" && ok scene_case || no scene_case
+    gcc -std=gnu11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections tests/d12_tile.c canh.c -Wl,--gc-sections -o "$T/d12_tile" && "$T/d12_tile" && ok d12_tile || no d12_tile
+    gcc -std=gnu11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections tests/d11_scene.c canh.c -Wl,--gc-sections -o "$T/d11_scene" && "$T/d11_scene" && ok d11_scene || no d11_scene
     gcc -std=gnu11 -O2 -Wall -Wextra tests/d3d_area.c -o "$T/d3d_area" && "$T/d3d_area" && ok d3d_area || no d3d_area
     # In hex không mất bit, bỏ phần đệm hàng. Giữ nguyên mọi công tắc khác giữa các lần chạy.
     for api in d11 d12; do
@@ -295,6 +297,23 @@ VIGIL_VK_WSI=driver timeout 100 "$T/vk_thu" > "$T/vk_wsi.txt" 2>&1 && ok "swapch
 VIGIL_OPT=nhip.man=1 VIGIL_VK_WSI=driver timeout 100 "$T/vk_thu" > "$T/man_wsi.txt" 2>&1 && ok nhip.man || no nhip.man
     # Các guest này cũng thử GDeflate, effect, trộn đỉnh, LOD, indirect và HLSL.
     for n in hlsl dxgi d8 d9 d10 d11 d12 d3dx d2d gl luoi; do ve "$n.x64" $X "$G/$n.exe"; done
+    for api in d12 d11; do
+        for flag in 0 1; do
+            VIGIL_SCREEN=1600x720 VIGIL_OPT="hinh.optics=4;hinh.tile=67;hinh.tachcanh=$flag" ve "$api.tachcanh.$flag" "$X" "$G/$api.exe" tachcanh
+            VIGIL_SCREEN=1600x720 VIGIL_OPT="hinh.optics=4;hinh.tile=67;hinh.tachcanh=$flag" ve "$api.tachcanh.uv.$flag" "$X" "$G/$api.exe" tachcanh.uv
+        done
+    done
+    VIGIL_SCREEN=1600x720 VIGIL_OPT="hinh.optics=4;hinh.tile=67;hinh.tachcanh=0" ve d12.tachcanh.cs.0 "$X" "$G/d12.exe" tachcanh.cs
+    VIGIL_SCREEN=1600x720 VIGIL_OPT="hinh.optics=4;hinh.tile=67;hinh.tachcanh=1" ve d12.tachcanh.cs "$X" "$G/d12.exe" tachcanh.cs
+    if grep -aq 'tachcanh D11 physical=858x482 depth=858x482 ' "$T/d11.tachcanh.1.err" &&
+       grep -aq 'tachcanh D12 physical=858x482 depth=858x482 .*compute=1 readback=1' "$T/d12.tachcanh.cs.err" &&
+       grep -aq 'tachcanh D12 physical=858x482 depth=858x482 .*compute=0 readback=1' "$T/d12.tachcanh.1.err" &&
+       ! grep -aq 'tachcanh D1[12] ' "$T"/d1[12].tachcanh*.0.err; then
+        ok "tachcanh D11/D12 858x482"
+    else
+        no "tachcanh D11/D12 chưa hạ cỡ hoặc vẫn ghi khi tắt"
+        tail -n 12 "$T/d11.tachcanh.1.err" "$T/d12.tachcanh.1.err" "$T/d12.tachcanh.cs.err"
+    fi
     for api in d8 d9; do
         for mode in 0 1; do
             VIGIL_OPT="gpu.cache=0;gpu.chung=$mode" ve "$api.ff$mode" $X "$G/$api.exe" ff

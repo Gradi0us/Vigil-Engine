@@ -835,7 +835,7 @@ struct Swap {
     Net net;
     _Atomic bool scrgb;
     int frame_mode;
-    bool drawable, variable_extent;
+    bool drawable, variable_extent, filtered;
     VkFormat fallback_gamma;
     u32 logged_w, logged_h, output_w, output_h, virtual_w, virtual_h;
     Dev *d; u64 hwnd;
@@ -1018,6 +1018,26 @@ static bool window_open(Swap *s) {
     return s->native = true;
 }
 #include "d3d_net.inc"
+
+// Đích trung gian không có surface. View sống cùng bản ghi lệnh.
+void swap_filtered(Swap *s, bool filtered) { if (s) s->filtered = filtered; }
+void scene_filter_free(Swap *s) {
+    if (s) { net_drop(s->d,&s->net); free(s); }
+}
+Swap *scene_filter_new(Dev *d, VkImage src, VkImage dst, VkFormat fmt, u32 w, u32 h, int mode) {
+    Swap *s = calloc(1,sizeof *s);
+    if (!s) return NULL;
+    s->d = d; s->drawable = true; s->cw = w; s->ch = h;
+    s->cfmt = fmt; s->img[0] = dst; s->img_n = 1;
+    if (net_prepare(s,src,fmt,true,1,mode)) return s;
+    scene_filter_free(s);
+    return NULL;
+}
+void scene_filter_draw(Swap *s, VkCommandBuffer cmd, VkImage src, int mode) {
+    Frame f = { .cmd = cmd };
+    Picture area = {0,0,s->cw,s->ch,s->cw,s->ch};
+    net_draw(s,&f,0,src,VK_IMAGE_LAYOUT_GENERAL,false,image_level[IMAGE_NET],mode,area,true);
+}
 static bool man_read(Swap *s) {
     Man *m = &s->man;
     if (!man_past || !man_cycle) return false;
@@ -1099,10 +1119,10 @@ static VkResult chain_make(Swap *s, u32 w, u32 h, int interval, bool linear) {
 extern _Atomic u32 mark_end __attribute__((weak)); void mark_put(const char *what, u64 a, u64 b) __attribute__((weak)); // dòng thời gian của nt_d3d12.c
 #define MARK(what, a, b) do { if (&mark_end && __builtin_expect(atomic_load_explicit(&mark_end, memory_order_relaxed) != 0, 0)) mark_put(what, (u64)(a), (u64)(b)); } while (0)
 static VkResult present_driver(Swap *s, VkImage src, VkImageLayout layout, VkFormat fmt, u32 w, u32 h, int interval, u32 ww, u32 wh, bool sampled, u32 samples) {
-    const int level = atomic_load_explicit(&image_level[IMAGE_NET], memory_order_relaxed);
+    const int level = s->filtered ? 0 : atomic_load_explicit(&image_level[IMAGE_NET], memory_order_relaxed);
     const int mode = image_level[IMAGE_OPTICS];
     const int ratio = mode >= 2 ? image_level[IMAGE_TILE] : 100;
-    const bool upscale = mode >= 3 && ratio < 100;
+    const bool upscale = !s->filtered && mode >= 3 && ratio < 100;
     if (ratio < 100 && ww == s->virtual_w && wh == s->virtual_h && s->output_w && s->output_h) {
         ww = s->output_w;
         wh = s->output_h;
@@ -1134,7 +1154,7 @@ static VkResult present_driver(Swap *s, VkImage src, VkImageLayout layout, VkFor
     }
     if (r == VK_ERROR_SURFACE_LOST_KHR) { chain_drop(s, true); return 0; } // lần trình sau mở lại
     if (r || (r = frame_init(d, f))) return r;
-    if (draw) net_draw(s, f, at, src, layout, linear, level, filter, area);
+    if (draw) net_draw(s, f, at, src, layout, linear, level, filter, area, false);
     if (ratio < 100 && (s->logged_w != w || s->logged_h != h)) {
         log_api("Vigil Optics %d: %ux%u -> %ux%u, RCAS %d", draw ? filter : 2, w, h, s->cw, s->ch, draw ? level : 0);
         s->logged_w = w; s->logged_h = h;

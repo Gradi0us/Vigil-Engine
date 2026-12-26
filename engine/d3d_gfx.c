@@ -2498,6 +2498,108 @@ static void state_drop(State *s) {
     drop(s->ds); drop(s->ib); memset(s, 0, sizeof *s);
 }
 static void all_dirty(GCtx *g) { g->dirty |= D_ALL; g->dset = 0x3f; g->dres = 0x3f; g->vres = true; g->vi_dirty = true; }
+
+static void scene_restore11(GCtx *g, GTex *src, GTex *dst) {
+    use_src(g,src,0,0,MAIN);
+    use_dst(g,dst,0,0,MAIN);
+    VkImageSubresourceLayers sub = {src->aspect,0,0,1};
+    VkImageBlit2 region = {.sType=VK_STRUCTURE_TYPE_IMAGE_BLIT_2,
+        .srcSubresource=sub,.dstSubresource=sub,
+        .srcOffsets={{0,0,0},{src->t.w,src->t.h,1}},
+        .dstOffsets={{0,0,0},{dst->t.w,dst->t.h,1}}};
+    VkBlitImageInfo2 b = {.sType=VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2,
+        .srcImage=src->h,.srcImageLayout=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        .dstImage=dst->h,.dstImageLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        .regionCount=1,.pRegions=&region,.filter=VK_FILTER_NEAREST};
+    g->d->vkCmdBlitImage2(cmd_at(g,MAIN),&b);
+}
+
+// Chỉ phát dãy tam giác đã biết, sau khi đủ cả hai clear và mọi ảnh phụ.
+bool gfx_scene11(GCtx *g, unsigned draws, GView *out, GView *source,
+                 GShader *vs, GShader *ps, u32 w, u32 h, int mode) {
+    GView *rt = g->s.rt[0], *ds = g->s.ds;
+    if (!rt || !ds || !out || !source || !ps || g->dead || g->rec ||
+        g->s.nrt != 1 || g->s.nvp != 1 || g->s.nsc != 1 || g->s.srv[SH_PS][0] ||
+        source->v.tex != rt->v.tex || rt->v.fmt != VK_FORMAT_R8G8B8A8_UNORM ||
+        source->v.fmt != rt->v.fmt || out->v.fmt != rt->v.fmt ||
+        ds->v.fmt != VK_FORMAT_D32_SFLOAT || ds->v.read_depth) return false;
+    for (int i = 0; i < 7; i++) if (g->nact[i]) return false;
+    VkClearValue cc = {0}, cz = {0};
+    bool color = false, depth = false;
+    for (int i = 0; i < g->nclr; i++) {
+        Clear *a = &g->clr[i];
+        if (a->v == rt) { cc = a->c; color = true; }
+        if (a->v == ds) { cz = a->c; depth = true; }
+    }
+    if (!color || !depth) return false;
+    GTex *full[] = {rt->v.tex,ds->v.tex,out->v.tex};
+    GTex *small[3] = {0};
+    GView *view[3] = {0}, *srv = NULL;
+    Swap *filter = NULL;
+    bool ok = false;
+    for (int i = 0; i < 3; i++) {
+        GTexDesc d = full[i]->t;
+        if (!full[i]->h || d.fmt != (i == 1 ? ds->v.fmt : rt->v.fmt) ||
+            d.w != out->w || d.h != out->h || d.layers != 1 || d.samples != 1 || d.mips != 1) goto done;
+        VkFormatFeatureFlags need = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
+        if ((fmt_feat(g->d,d.fmt) & need) != need) goto done;
+        d.w = w; d.h = h; d.use = i == 1 ? G_DEPTH : G_RT | G_SRV;
+        small[i] = gtex_new(g->d,&d,NULL);
+        if (!small[i]) goto done;
+        view[i] = sub_view(g->d,small[i],d.fmt,0,0,i == 1 ? G_DEPTH : G_RT);
+        if (!view[i]) goto done;
+    }
+    GViewDesc read = source->v;
+    read.tex = small[0];
+    srv = gview_new(g->d,&read,G_SRV);
+    if (!srv) goto done;
+    filter = scene_filter_new(g->d,small[2]->h,full[2]->h,out->v.fmt,out->w,out->h,mode);
+    if (!filter) goto done;
+    hold(rt); hold(ds);
+    GShader *world_vs = hold(g->s.sh[SH_VS]), *world_ps = hold(g->s.sh[SH_PS]);
+    VkViewport vp = g->s.vp[0];
+    VkRect2D sc = g->s.sc[0];
+    gfx_clear_color(g,view[0],&cc.color,NULL,0);
+    gfx_clear_depth(g,view[1],VK_IMAGE_ASPECT_DEPTH_BIT,cz.depthStencil.depth,0,NULL,0);
+    gfx_targets(g,view,1,view[1]);
+    gfx_viewports(g,&(VkViewport){0,0,w,h,0,1},1);
+    gfx_scissors(g,&(VkRect2D){{0,0},{w,h}},1);
+    for (unsigned i = 0; i < draws; i++) {
+        if (!draw_ready(g,false,NULL)) goto restore;
+        g->d->vkCmdDraw(cb_of(g,MAIN),3,1,0,0);
+    }
+    gfx_targets(g,view+2,1,NULL);
+    gfx_shader(g,SH_VS,vs); gfx_shader(g,SH_PS,ps);
+    gfx_srv(g,SH_PS,0,srv);
+    if (!draw_ready(g,false,NULL)) goto restore;
+    g->d->vkCmdDraw(cb_of(g,MAIN),3,1,0,0);
+    end_pass(g);
+    scene_restore11(g,small[0],full[0]);
+    scene_restore11(g,small[1],full[1]);
+    tex_use(g,small[2],0,1,0,1,VK_IMAGE_LAYOUT_GENERAL,VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+            VK_ACCESS_2_SHADER_READ_BIT,false,MAIN);
+    tex_use(g,full[2],0,1,0,1,VK_IMAGE_LAYOUT_GENERAL,VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,true,MAIN);
+    scene_filter_draw(filter,cmd_at(g,MAIN),small[2]->h,mode);
+    all_dirty(g);
+    g->pipe_now = VK_NULL_HANDLE; g->lay_now = VK_NULL_HANDLE;
+    memset(g->set_on,0,sizeof g->set_on);
+    // Bộ lọc giữ view riêng ngoài danh sách tài nguyên của lô.
+    gfx_finish(g);
+    ok = true;
+restore:
+    end_pass(g);
+    gfx_srv(g,SH_PS,0,NULL);
+    gfx_targets(g,&rt,1,ds);
+    gfx_shader(g,SH_VS,world_vs); gfx_shader(g,SH_PS,world_ps);
+    gfx_viewports(g,&vp,1); gfx_scissors(g,&sc,1);
+    drop(world_vs); drop(world_ps); drop(rt); drop(ds);
+done:
+    if (filter) scene_filter_free(filter);
+    drop(srv);
+    for (int i = 0; i < 3; i++) { drop(view[i]); drop(small[i]); }
+    return ok;
+}
 extern void gfx_soat(Dev *d) __attribute__((weak)); // tests/gfx_soat.c: chỉ có mặt trong bản thử
 GCtx *gfx_new(Dev *d) { static _Atomic bool told; if (!atomic_exchange(&told, true)) { ram_trimmer("pipeline, descriptor pool và khối upload của máy vẽ", 30, gfx_trimmer, NULL); opt_unit(OPT_MEM_SINGLE, "byte trả lại"); }
    

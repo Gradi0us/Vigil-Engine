@@ -61,9 +61,13 @@ struct Vert { float p[4], c[4]; };
 static ID3D12RootSignature *root_make(UINT np, const D3D12_ROOT_PARAMETER *p, UINT ns = 0, const D3D12_STATIC_SAMPLER_DESC *s = NULL) { D3D12_ROOT_SIGNATURE_DESC d = { np, p, ns, s, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT }; ID3DBlob *b = NULL, *e = NULL; ID3D12RootSignature *r = NULL; if (OK(D3D12SerializeRootSignature(&d, D3D_ROOT_SIGNATURE_VERSION_1, &b, &e))) { OK(dev->CreateRootSignature(0, b->GetBufferPointer(), b->GetBufferSize(), ID(ID3D12RootSignature, &r))); b->Release(); } return r; }
 static D3D12_ROOT_PARAMETER par(D3D12_ROOT_PARAMETER_TYPE t, UINT reg, UINT n = 0) { D3D12_ROOT_PARAMETER p = {}; p.ParameterType = t; if (t == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) p.Constants = { reg, 0, n }; else p.Descriptor = { reg, 0 }; return p; }
 static D3D12_ROOT_PARAMETER table(const D3D12_DESCRIPTOR_RANGE *r, UINT n = 1) { D3D12_ROOT_PARAMETER p = {}; p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; p.DescriptorTable = { n, r }; return p; }
-static ID3D12PipelineState *pso_make(ID3D12RootSignature *r, const std::vector<BYTE> &ps, bool depth = false, UINT samples = 1, D3D12_CULL_MODE cull = D3D12_CULL_MODE_NONE, bool blend = false) {
+static ID3D12PipelineState *pso_make(ID3D12RootSignature *r, const std::vector<BYTE> &ps, bool depth = false, UINT samples = 1, D3D12_CULL_MODE cull = D3D12_CULL_MODE_NONE, bool blend = false, const std::vector<BYTE> *vertex = NULL) {
     static std::vector<BYTE> vs = vs_pass(); static const D3D12_INPUT_ELEMENT_DESC el[2] = { { "POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 }, { "COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, D3D12_APPEND_ALIGNED_ELEMENT, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 } };
     D3D12_GRAPHICS_PIPELINE_STATE_DESC d = {}; d.pRootSignature = r; d.VS = { vs.data(), vs.size() }; d.PS = { ps.data(), ps.size() }; d.BlendState.RenderTarget[0].RenderTargetWriteMask = 15; d.SampleMask = ~0u; d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID; d.RasterizerState.CullMode = cull; d.RasterizerState.DepthClipEnable = TRUE; d.InputLayout = { el, 2 }; d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE; d.NumRenderTargets = 1; d.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM; d.SampleDesc.Count = samples;
+    if (vertex) {
+        d.VS = { vertex->data(),vertex->size() }; d.InputLayout = {};
+        if (depth && ps.empty()) { d.PS = {}; d.NumRenderTargets = 0; d.RTVFormats[0] = DXGI_FORMAT_UNKNOWN; }
+    }
     if (blend) d.BlendState.RenderTarget[0] = { TRUE, FALSE, D3D12_BLEND_ONE, D3D12_BLEND_ONE, D3D12_BLEND_OP_ADD, D3D12_BLEND_ONE, D3D12_BLEND_ZERO, D3D12_BLEND_OP_ADD, D3D12_LOGIC_OP_NOOP, 15 };
     if (depth) { d.DSVFormat = DXGI_FORMAT_D32_FLOAT; d.DepthStencilState.DepthEnable = TRUE; d.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL; d.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS; } ID3D12PipelineState *p = NULL; OK(dev->CreateGraphicsPipelineState(&d, ID(ID3D12PipelineState, &p))); return p;
 }
@@ -620,6 +624,132 @@ static void t_burst(void) { // cả trăm danh sách cùng lúc rồi vắng h�
     UINT *m = NULL, bad_at = L * 2; if (OK(rb->Map(0, NULL, (void **)&m))) { for (UINT i = 0; i < L * 2; i++) if (m[i] != src[i]) { bad_at = i; break; } rb->Unmap(0, NULL); } check(ok && bad_at == L * 2, "hai đợt %d danh sách, giữa là quãng vắng, sai đầu tiên ở %u", (int)L, bad_at);
     for (UINT k = 0; ok && k < L; k++) { l[k]->Release(); a[k]->Release(); }
 }
+
+#include "canh_thu.h"
+static int scene_test12(bool compute,bool varying = false) {
+    using namespace SceneTest;
+    HMODULE lib = LoadLibraryA("d3dcompiler_47.dll");
+    compile = lib ? (CompileFn)(void *)GetProcAddress(lib,"D3DCompile") : NULL;
+    auto swap = chain(queue,compute);
+    if (!compile || !swap) return 1;
+    auto vs = hlsl(varying ? varyingVS : perspective,"vs_5_0"), plane = hlsl(flat,"vs_5_0");
+    auto simple = root_make(0,NULL);
+    D3D12_DESCRIPTOR_RANGE range = { D3D12_DESCRIPTOR_RANGE_TYPE_SRV,1,0,0,0 };
+    auto param = table(&range);
+    auto sampled = root_make(1,&param);
+    auto pipeline = [&](const char *shader,bool z,bool blend,bool read) {
+        return pso_make(read ? sampled : simple,hlsl(shader,"ps_5_0"),z,1,
+                        D3D12_CULL_MODE_NONE,blend,z ? &vs : &plane);
+    };
+    auto scene = pipeline(varying ? varyingPS : paint,true,false,false), letters = pipeline(glyph,false,false,false);
+    auto effect = pipeline(post,false,false,true), overlay = pipeline(hud,false,true,true);
+    ID3D12RootSignature *computeRoot = NULL;
+    ID3D12PipelineState *dispatch = NULL;
+    if (compute) {
+        D3D12_DESCRIPTOR_RANGE resources[] = {range,{D3D12_DESCRIPTOR_RANGE_TYPE_UAV,1,0,0,1}};
+        auto pair = table(resources,2);
+        computeRoot = root_make(1,&pair);
+        dispatch = cs_pso(computeRoot,hlsl(
+            "Texture2D<float4> src:register(t0);RWTexture2D<float4> dst:register(u0);"
+            "[numthreads(8,8,1)] void main(uint3 id:SV_DispatchThreadID){uint w,h;"
+            "src.GetDimensions(w,h);if(id.x<w && id.y<h) dst[id.xy]=src.Load(int3(id.xy,0));}","cs_5_0"));
+        if (!computeRoot || !dispatch) return 1;
+    }
+    auto shadowPass = pso_make(simple,{},true,1,D3D12_CULL_MODE_NONE,false,&vs);
+    if (!scene || !letters || !effect || !overlay || !shadowPass) return 1;
+    const auto rtState = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    const auto sampleState = compute ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    auto color = [](UINT w,UINT h,UINT slot) {
+        auto t = make(texdesc(w,h,format,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET),
+                      D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_RENDER_TARGET);
+        if (t) dev->CreateRenderTargetView(t,NULL,rat(slot));
+        return t;
+    };
+    auto depth = [](UINT w,UINT h,D3D12_CPU_DESCRIPTOR_HANDLE slot) {
+        auto t = make(texdesc(w,h,DXGI_FORMAT_D32_FLOAT,D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL),
+                      D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        if (t) dev->CreateDepthStencilView(t,NULL,slot);
+        return t;
+    };
+    auto shadowSlot = dc;
+    shadowSlot.ptr += dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
+    auto mainZ = depth(SceneWidth,H,dc), shadow = depth(64,64,shadowSlot);
+    auto mainRT = color(SceneWidth,H,1), map = color(64,64,2), atlas = color(16,16,3);
+    auto pixels = readback(SceneWidth*H*4);
+    if (!mainZ || !shadow || !mainRT || !map || !atlas || !pixels) return 1;
+    dev->CreateShaderResourceView(mainRT,NULL,vat(0));
+    dev->CreateShaderResourceView(atlas,NULL,vat(1));
+    auto bind = [](UINT slot,UINT w,UINT h,const D3D12_CPU_DESCRIPTOR_HANDLE *z) {
+        auto view = rat(slot);
+        D3D12_VIEWPORT vp = {0,0,(float)w,(float)h,0,1};
+        D3D12_RECT rect = {0,0,(LONG)w,(LONG)h};
+        list->RSSetViewports(1,&vp); list->RSSetScissorRects(1,&rect);
+        list->OMSetRenderTargets(slot ? 1 : 0,slot ? &view : NULL,FALSE,z);
+        if (z) list->ClearDepthStencilView(*z,D3D12_CLEAR_FLAG_DEPTH,1,0,0,NULL);
+        list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    };
+    for (int i = 0; i < N; i++) {
+        ID3D12Resource *out = NULL;
+        if (!OK(swap->GetBuffer(swap->GetCurrentBackBufferIndex(),ID(ID3D12Resource,&out)))) return 1;
+        const auto desc = out->GetDesc();
+        if (desc.Width != SceneWidth || desc.Height != H ||
+            (compute && !(desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))) {
+            check(false,"backbuffer %ux%u flags=%x",(UINT)desc.Width,desc.Height,(UINT)desc.Flags);
+            out->Release();
+            return 1;
+        }
+        dev->CreateRenderTargetView(out,NULL,rat(4));
+        list->SetGraphicsRootSignature(simple);
+        if (!i) {
+            bind(3,16,16,NULL); list->SetPipelineState(letters); list->DrawInstanced(3,1,0,0);
+            barrier(atlas,rtState,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        }
+        list->SetPipelineState(shadowPass);
+        bind(0,64,64,&shadowSlot); list->DrawInstanced(3,1,0,0);
+        list->SetPipelineState(letters);
+        bind(2,64,64,NULL); list->DrawInstanced(3,1,0,0);
+        list->SetPipelineState(scene);
+        bind(1,SceneWidth,H,&dc);
+        const float black[4] = {0,0,0,1};
+        list->ClearRenderTargetView(rat(1),black,0,NULL);
+        for (int j = 0; j < 4; j++) list->DrawInstanced(3,1,0,0);
+        barrier(mainRT,rtState,sampleState);
+        list->SetDescriptorHeaps(1,&views);
+        if (compute) {
+            dev->CreateShaderResourceView(mainRT,NULL,vat(2));
+            dev->CreateUnorderedAccessView(out,NULL,NULL,vat(3));
+            barrier(out,D3D12_RESOURCE_STATE_PRESENT,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            list->SetComputeRootSignature(computeRoot);
+            list->SetComputeRootDescriptorTable(0,gat(2));
+            list->SetPipelineState(dispatch);
+            list->Dispatch((SceneWidth+7)/8,(H+7)/8,1);
+            barrier(out,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,rtState);
+        } else barrier(out,D3D12_RESOURCE_STATE_PRESENT,rtState);
+        bind(4,SceneWidth,H,NULL);
+        list->SetGraphicsRootSignature(sampled);
+        if (!compute) {
+            list->SetGraphicsRootDescriptorTable(0,gat(0));
+            list->SetPipelineState(effect); list->DrawInstanced(3,1,0,0);
+        }
+        D3D12_RECT box = {32,32,48,48};
+        list->RSSetScissorRects(1,&box);
+        list->SetGraphicsRootDescriptorTable(0,gat(1));
+        list->SetPipelineState(overlay); list->DrawInstanced(3,1,0,0);
+        barrier(mainRT,sampleState,rtState);
+        if (i == N-1) {
+            barrier(out,rtState,D3D12_RESOURCE_STATE_COPY_SOURCE);
+            tex_out(out,0,pixels,0,SceneWidth,H,SceneWidth*4,format);
+            barrier(out,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_PRESENT);
+        } else barrier(out,rtState,D3D12_RESOURCE_STATE_PRESENT);
+        run();
+        out->Release();
+        if (swap->Present(0,0) != S_OK) return 1;
+    }
+    void *data = NULL;
+    if (OK(pixels->Map(0,NULL,&data))) { verify(data,SceneWidth*4); pixels->Unmap(0,NULL); }
+    return bad != 0;
+}
+
 int main(int argc, char **argv) {
     SetConsoleOutputCP(CP_UTF8); if (!OK(D3D12CreateDevice(NULL, D3D_FEATURE_LEVEL_11_0, ID(ID3D12Device, &dev)))) return 1; D3D12_COMMAND_QUEUE_DESC qd = {}; OK(dev->CreateCommandQueue(&qd, ID(ID3D12CommandQueue, &queue))); qd.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE; OK(dev->CreateCommandQueue(&qd, ID(ID3D12CommandQueue, &queue2))); OK(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, ID(ID3D12CommandAllocator, &al))); OK(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, al, NULL, ID(ID3D12GraphicsCommandList, &list))); OK(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, ID(ID3D12Fence, &fence))); event = CreateEventA(NULL, FALSE, FALSE, NULL);
     views = heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 64, true); samps = heap(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 8, true); rtvs = heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 8, false); dsvs = heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 2, false); cpu = heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4, false); vstep = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV); rstep = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV); vc = views->GetCPUDescriptorHandleForHeapStart(); vg = views->GetGPUDescriptorHandleForHeapStart(); rc = rtvs->GetCPUDescriptorHandleForHeapStart(); dc = dsvs->GetCPUDescriptorHandleForHeapStart(); cc = cpu->GetCPUDescriptorHandleForHeapStart();
@@ -630,6 +760,9 @@ int main(int argc, char **argv) {
         { { 1, 1, 0.7f, 1 }, { 1, 0, 0, 1 } }, { { 1, -1, 0.7f, 1 }, { 1, 0, 0, 1 } }, { { -1, -1, 0.7f, 1 }, { 1, 0, 0, 1 } }, { { 1, 1, 0.5f, 1 }, { 1, 0, 1, 1 } }, { { 1, -1, 0.5f, 1 }, { 1, 0, 1, 1 } }, { { -1, -1, 0.5f, 1 }, { 1, 0, 1, 1 } },
         { { -1, 1, 0.5f, 1 }, { 0, 0, 0, 1 } }, { { 1, 1, 0.5f, 1 }, { 1, 0, 0, 1 } }, { { -1, -1, 0.5f, 1 }, { 0, 1, 0, 1 } }, { { 1, 1, 0.5f, 1 }, { 1, 0, 0, 1 } }, { { 1, -1, 0.5f, 1 }, { 1, 1, 0, 1 } }, { { -1, -1, 0.5f, 1 }, { 0, 1, 0, 1 } } };
     vb = upload(v, sizeof(v)); vbv = { vb->GetGPUVirtualAddress(), sizeof(v), sizeof(Vert) };
+    if (argc > 1 && !strcmp(argv[1], "tachcanh")) return scene_test12(false);
+    if (argc > 1 && !strcmp(argv[1], "tachcanh.cs")) return scene_test12(true);
+    if (argc > 1 && !strcmp(argv[1], "tachcanh.uv")) return scene_test12(false,true);
     if (argc > 1 && !strcmp(argv[1], "gpu.bytes")) { gpu_bytes(); return bad != 0; }
     if (argc > 1 && !strcmp(argv[1], "do")) { t_bench(); return bad; }
     t_device(); t_root(); t_draw(); t_bind(); t_compute(); t_copy(); t_sync(); t_reuse(); t_burst(); Sleep(4500); t_draw(); /* mem.shaderxong: module đã trả thì pipeline dựng lại vẫn phải vẽ đúng */ t_near(); t_more(); t_new(); t_hlsl(); if (compile) { t_stage(); t_lean(); } t_bc();

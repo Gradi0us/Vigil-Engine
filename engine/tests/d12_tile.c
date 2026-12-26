@@ -1,24 +1,99 @@
-// gcc -std=gnu11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections tests/d12_tile.c -Wl,--gc-sections -o d12_tile
+// gcc -std=gnu11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections tests/d12_tile.c canh.c -Wl,--gc-sections -o d12_tile
+#define VG_PLAIN_MALLOC
 #include "../nt_d3d12.c"
 #include <assert.h>
 _Atomic u64 vg_opt_hits[OPT_COUNT], vg_opt_gain[OPT_COUNT];
 
+// Gắn lại SRV sau khi ghi phải làm mất quyền chọn bản nhỏ.
+static void scene_slots(void) {
+    static SceneList trace;
+    static SceneHistory h;
+    List l = { .scene = &trace, .tracing = 1, .nrt = 1, .topo = 4, .nvp = 1, .nsc = 1 };
+    Res color = { .serial = 1, .d = {.dim=3,.samples=1,.layers=1,.mips=1} };
+    Res z = color, back = color;
+    z.serial = 2; back.serial = 3;
+    Desc views[] = {
+        {.kind=D_IMAGE,.type=VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,.h=4,.off=1,.size=1280ull+(720ull<<32)},
+        {.kind=D_IMAGE,.type=VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,.h=5,.off=4,.size=16ull+(16ull<<32)}
+    };
+    DHeap heap = {.at=views,.d.n=2};
+    Pipe pipe = {0};
+    Pso p = {.pp=&pipe,.nrt=1,.projection=SC_PERSPECTIVE};
+    Root root = {0};
+    l.root[0] = &root; l.pso = &p;
+    l.rt[0] = (Desc){.h=1,.res=&color,.off=1280,.size=720};
+    l.ds = (Desc){.h=2,.res=&z,.off=1280,.size=720};
+    l.vp[0] = (VkViewport){0,0,1280,720,0,1};
+    l.sc[0].extent = (VkExtent2D){1280,720};
+    u64 args[4] = {3,1,0,0};
+    for (int i = 0; i < 4; i++) count_draw(&l,args,false);
+    l.ds = (Desc){0}; l.rt[0].res = &back;
+    p.projection = SC_FLAT; p.reads = SC_LOAD | SC_DIMENSIONS;
+    RsParam param = {.nr=1};
+    RsRange range = {.n=1};
+    root.d = (RootDesc){.np=1,.nr=1,.p=&param,.r=&range};
+    l.heap[0] = &heap;
+    count_draw(&l,args,false);
+    p.alpha = true; p.reads = SC_LOAD; l.push[0][0] = 1;
+    l.sc[0].extent = (VkExtent2D){16,16};
+    count_draw(&l,args,false);
+    assert(!trace.fallback && trace.log.n == 6 && trace.state[4].push[0] == 0);
+    SceneImage out = {3,0,0,1280,720};
+    for (int i = 0; i < 3; i++) {
+        scene_submit12(&h.frame,&l);
+        ScenePlan plan = scene_select(&h,out,1072,482,4,67);
+        assert((plan.w == 858) == (i == 2));
+    }
+    scene_submit12(&h.frame,&l);
+    assert(scene_matches(&h,out,1072,482,4,67));
+    h.frame.n = 0;
+    views[0].off = 6;
+    scene_submit12(&h.frame,&l);
+    assert(!scene_matches(&h,out,1072,482,4,67));
+    // Cùng ranh giới, thay hậu kỳ bằng Dispatch có một SRV và một UAV.
+    views[0].off = 1; h.frame.n = 0; trace.log.n = 4;
+    Desc storage[2] = {views[0],{.kind=D_IMAGE,.type=VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                                 .h=6,.off=3,.size=1280ull+(720ull<<32)}};
+    DHeap cs_heap = {.at=storage,.d.n=2};
+    RsRange ranges[2] = {{.n=1},{.type=1,.n=1,.off=1}};
+    RsParam pair = {.nr=2};
+    Root cs_root = {.d={.np=1,.nr=2,.p=&pair,.r=ranges}};
+    Pso cs = {.pp=&pipe,.compute=true,.tx=8,.ty=8};
+    l.root[1] = &cs_root; l.heap[0] = &cs_heap; l.pso = &cs;
+    scene_dispatch12(&l,(u64[]){160,90,1});
+    l.heap[0] = &heap; l.pso = &p;
+    count_draw(&l,args,false);
+    for (int i = 0; i < 3; i++) {
+        scene_submit12(&h.frame,&l);
+        assert(h.frame.draws[4].flags == SC_COMPUTE && h.frame.draws[4].writer[0] == 3);
+        ScenePlan plan = scene_select(&h,out,1072,482,4,67);
+        assert((plan.w == 858) == (i == 2));
+    }
+    storage[1].off = 8;
+    scene_submit12(&h.frame,&l);
+    assert(!scene_matches(&h,out,1072,482,4,67));
+    free(trace.state);
+}
+
 int main(void) {
+    assert(back_flags12(0x20) == 1 && back_flags12(0x60) == 1);
+    assert(back_flags12(0x420) == 5 && back_flags12(0x460) == 5);
+    scene_slots();
     assert(ia_primitives(5, 6) == 4 && ia_primitives(4, 6) == 2);
     assert(!ia_primitives(5, 1) && ia_primitives(13, 8) == 2 && ia_primitives(36, 12) == 3);
     Pso p = { .stages = VK_SHADER_STAGE_VERTEX_BIT };
     List stats = { .nstats = 2, .topo = 4, .pso = &p };
-    count_draw(&stats, 6, 1);
+    count_draw(&stats, (u64[]){6,1,0,0}, false);
     assert(stats.soft_stat[1].value[0] == 6 && stats.soft_stat[1].value[1] == 2);
     stats.nstats = 1;
     stats.topo = 5;
-    count_draw(&stats, 6, 3);
+    count_draw(&stats, (u64[]){6,3,0,0}, false);
     assert(stats.soft_stat[0].value[0] == 24 && stats.soft_stat[0].value[1] == 14);
     assert(stats.soft_stat[0].value[2] == 24 && stats.soft_stat[0].value[7] == 0);
     assert(stats.soft_stat[1].value[2] == 6);
     assert(stats.soft_stat[0].value[5] == 14);
     p.discard = true;
-    count_draw(&stats, 6, 1);
+    count_draw(&stats, (u64[]){6,1,0,0}, false);
     assert(stats.soft_stat[0].value[5] == 14);
     p.threads = 64;
     count_dispatch(&stats, 2, 3, 4);

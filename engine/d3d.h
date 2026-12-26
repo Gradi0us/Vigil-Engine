@@ -96,6 +96,10 @@ u64 dx_row_pitch(const DxFmt *f, u32 w); u64 dx_slice_size(const DxFmt *f, u32 w
 
 // Đưa ảnh ra cửa sổ. Back buffer là ảnh Vulkan thường; mỗi lần Present gọi swap_present một lần.
 typedef struct Swap Swap;
+Swap *scene_filter_new(Dev *d, VkImage src, VkImage dst, VkFormat fmt, u32 w, u32 h, int mode);
+void scene_filter_free(Swap *s);
+void scene_filter_draw(Swap *s, VkCommandBuffer cmd, VkImage src, int mode);
+void swap_filtered(Swap *s, bool filtered);
 Swap *swap_new(Dev *d, u64 hwnd);                   // chọn đường: cửa sổ thật của máy (vkCreateSwapchainKHR) hay chép về rồi gui_present_image
 void swap_free(Swap *s);
 void swap_scrgb(Swap *s, bool enabled);
@@ -213,6 +217,8 @@ GQuery *gquery_new(Dev *d, int kind); void gquery_free(GQuery *q); void gfx_quer
 bool gfx_query_get(GCtx *g, GQuery *q, bool flush, u64 out[16]); // Q_PIPELINE: 11 số theo thứ tự D3D11. Q_SO: ghi được, cần. false: chưa xong
 void gfx_flush(GCtx *g); void gfx_finish(GCtx *g);  // nộp lệnh; nộp và chờ xong
 u32 gfx_present(GCtx *g, Swap *s, GTex *back, int interval);
+bool gfx_scene11(GCtx *g, unsigned draws, GView *out, GView *source,
+                 GShader *vs, GShader *ps, u32 w, u32 h, int mode);
 // Vòng đời: *_free chỉ thả lượt giữ của nơi gọi; đối tượng thật còn sống tới khi GPU dùng xong và ngữ cảnh không còn gắn nó.
 
 // Ngữ cảnh ghi sau (deferred context): cùng bộ hàm, ghi vào danh sách rồi phát lại

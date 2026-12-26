@@ -105,7 +105,7 @@ static bool net_prepare(Swap *s, VkImage src, VkFormat fmt, bool sampled, u32 sa
     return true;
 }
 
-static void net_draw(Swap *s, Frame *f, u32 at, VkImage src, VkImageLayout layout, bool linear, int level, int optics, Picture area) {
+static void net_draw(Swap *s, Frame *f, u32 at, VkImage src, VkImageLayout layout, bool linear, int level, int optics, Picture area, bool intermediate) {
     Dev *d = s->d;
     Net *n = &s->net;
     u32 k = s->head % FRAMES;
@@ -121,6 +121,11 @@ static void net_draw(Swap *s, Frame *f, u32 at, VkImage src, VkImageLayout layou
           .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .image = s->img[at], .subresourceRange = range,
           .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED }
     };
+    if (intermediate) {
+        a[1].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        a[1].srcStageMask = all;
+        a[1].srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+    }
     barriers(d, cmd, a, 2, NULL);
     VkRenderingAttachmentInfo target = { .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = n->dst[at],
         .imageLayout = a[1].newLayout, .clearValue.color.float32 = { 0, 0, 0, 1 },
@@ -141,9 +146,9 @@ static void net_draw(Swap *s, Frame *f, u32 at, VkImage src, VkImageLayout layou
     d->vkCmdEndRendering(cmd);
     for (int i = 0; i < 2; i++) {
         a[i].oldLayout = a[i].newLayout;
-        a[i].newLayout = i ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR : layout;
+        a[i].newLayout = i && !intermediate ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR : layout;
         a[i].srcStageMask = a[i].dstStageMask; a[i].srcAccessMask = a[i].dstAccessMask;
-        a[i].dstStageMask = all; a[i].dstAccessMask = i ? 0 : VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+        a[i].dstStageMask = all; a[i].dstAccessMask = i && !intermediate ? 0 : VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
     }
     barriers(d, cmd, a, 2, NULL);
 }

@@ -254,10 +254,121 @@ static void gpu_bytes() {
         REL(uv); REL(b);
     }
 }
+
+#include "canh_thu.h"
+static int scene_test11(bool varying) {
+    using namespace SceneTest;
+    section = "tachcanh";
+    typedef HRESULT (WINAPI *Compiler)(LPCVOID,SIZE_T,LPCSTR,const void *,void *,LPCSTR,LPCSTR,
+                                      UINT,UINT,ID3DBlob **,ID3DBlob **);
+    HMODULE lib = LoadLibraryA("d3dcompiler_47.dll");
+    auto compiler = lib ? (Compiler)(void *)GetProcAddress(lib,"D3DCompile") : NULL;
+    auto swap = chain(dev);
+    if (!swap || !compiler) return 1;
+    auto code = [&](const char *src,const char *profile) {
+        ID3DBlob *b = NULL;
+        OK(compiler(src,strlen(src),NULL,NULL,NULL,"main",profile,0,0,&b,NULL));
+        std::vector<BYTE> bytes;
+        if (b) {
+            BYTE *p = (BYTE *)b->GetBufferPointer();
+            bytes.assign(p,p+b->GetBufferSize());
+            REL(b);
+        }
+        return bytes;
+    };
+    auto vertex = [&](const char *src) { auto b = code(src,"vs_5_0"); return SHADER(Vertex,b); };
+    auto pixel = [&](const char *src) { auto b = code(src,"ps_5_0"); return SHADER(Pixel,b); };
+    auto vs = vertex(varying ? varyingVS : perspective), plane = vertex(flat);
+    auto scene = pixel(varying ? varyingPS : paint), letters = pixel(glyph), effect = pixel(post), overlay = pixel(hud);
+    if (bad) return 1;
+    Target mainRT(SceneWidth,H,format,D3D11_BIND_SHADER_RESOURCE), map(64,64), atlas(16,16,format,D3D11_BIND_SHADER_RESOURCE);
+    auto depth = [](UINT w,UINT h) {
+        auto t = tex2d(w,h,DXGI_FORMAT_D32_FLOAT,D3D11_BIND_DEPTH_STENCIL);
+        ID3D11DepthStencilView *z = NULL;
+        OK(dev->CreateDepthStencilView(t,NULL,&z)); REL(t);
+        return z;
+    };
+    auto mainZ = depth(SceneWidth,H), shadow = depth(64,64);
+    ID3D11ShaderResourceView *source = NULL, *font = NULL, *none = NULL;
+    OK(dev->CreateShaderResourceView(mainRT.t,NULL,&source));
+    OK(dev->CreateShaderResourceView(atlas.t,NULL,&font));
+    D3D11_BLEND_DESC blend = {};
+    blend.RenderTarget[0] = { TRUE,D3D11_BLEND_ONE,D3D11_BLEND_ONE,D3D11_BLEND_OP_ADD,
+                               D3D11_BLEND_ONE,D3D11_BLEND_ZERO,D3D11_BLEND_OP_ADD,15 };
+    ID3D11BlendState *add = NULL;
+    OK(dev->CreateBlendState(&blend,&add));
+    D3D11_RASTERIZER_DESC rs = {};
+    rs.FillMode = D3D11_FILL_SOLID; rs.CullMode = D3D11_CULL_NONE;
+    rs.DepthClipEnable = TRUE; rs.ScissorEnable = TRUE;
+    ID3D11RasterizerState *clip = NULL;
+    OK(dev->CreateRasterizerState(&rs,&clip));
+    if (bad) return 1;
+    ctx->RSSetState(clip);
+    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    auto bind = [&](ID3D11RenderTargetView *rt,UINT w,UINT h,ID3D11DepthStencilView *z) {
+        D3D11_VIEWPORT vp = {0,0,(float)w,(float)h,0,1};
+        D3D11_RECT box = {0,0,(LONG)w,(LONG)h};
+        ctx->RSSetViewports(1,&vp); ctx->RSSetScissorRects(1,&box);
+        ctx->OMSetRenderTargets(1,&rt,z);
+        if (z) ctx->ClearDepthStencilView(z,D3D11_CLEAR_DEPTH,1,0);
+        ctx->VSSetShader(z ? vs : plane,NULL,0);
+    };
+    bind(atlas.v,16,16,NULL);
+    ctx->PSSetShader(letters,NULL,0); ctx->Draw(3,0);
+    for (int i = 0; i < N; i++) {
+        ID3D11Texture2D *out = NULL;
+        ID3D11RenderTargetView *view = NULL;
+        OK(swap->GetBuffer(0,__uuidof(ID3D11Texture2D),(void **)&out));
+        if (!out) return 1;
+        OK(dev->CreateRenderTargetView(out,NULL,&view));
+        ctx->PSSetShaderResources(0,1,&none);
+        ctx->OMSetBlendState(NULL,NULL,~0u);
+        ctx->PSSetShader(scene,NULL,0);
+        bind(NULL,64,64,shadow); ctx->Draw(3,0);
+        bind(map.v,64,64,NULL);
+        ctx->PSSetShader(letters,NULL,0); ctx->Draw(3,0);
+        ctx->PSSetShader(scene,NULL,0);
+        bind(mainRT.v,SceneWidth,H,mainZ);
+        const float black[4] = {0,0,0,1};
+        ctx->ClearRenderTargetView(mainRT.v,black);
+        for (int j = 0; j < 4; j++) ctx->Draw(3,0);
+        bind(view,SceneWidth,H,NULL);
+        ctx->PSSetShaderResources(0,1,&source);
+        ctx->PSSetShader(effect,NULL,0); ctx->Draw(3,0);
+        D3D11_RECT box = {32,32,48,48};
+        ctx->RSSetScissorRects(1,&box);
+        ctx->OMSetBlendState(add,NULL,~0u);
+        ctx->PSSetShaderResources(0,1,&font);
+        ctx->PSSetShader(overlay,NULL,0); ctx->Draw(3,0);
+        ctx->OMSetRenderTargets(0,NULL,NULL);
+        if (i == N-1) {
+            D3D11_TEXTURE2D_DESC d = {};
+            out->GetDesc(&d);
+            d.Usage = D3D11_USAGE_STAGING; d.BindFlags = d.MiscFlags = 0;
+            d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            ID3D11Texture2D *staging = NULL;
+            OK(dev->CreateTexture2D(&d,NULL,&staging));
+            if (!staging) return 1;
+            ctx->CopyResource(staging,out);
+            D3D11_MAPPED_SUBRESOURCE m = {};
+            OK(ctx->Map(staging,0,D3D11_MAP_READ,0,&m));
+            if (!m.pData) return 1;
+            verify(m.pData,m.RowPitch);
+            ctx->Unmap(staging,0); REL(staging);
+        }
+        REL(view); REL(out);
+        check(swap->Present(0,0) == S_OK,"Present");
+    }
+    printf("D11 tachcanh %d frames, %d errors\n",N,bad);
+    return bad != 0;
+}
+
 int main(int argc, char **argv) {
     only = argv + 1; only_n = argc - 1;
     static const D3D_FEATURE_LEVEL want[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
     HRESULT r = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0, want, 2, D3D11_SDK_VERSION, &dev, &level, &ctx); if (FAILED(r)) { printf("SAI D3D11CreateDevice: %08lx\n", (unsigned long)r); return 1; }
+    if (argc == 2 && !strcmp(argv[1],"tachcanh")) return scene_test11(false);
+    if (argc == 2 && !strcmp(argv[1],"tachcanh.uv")) return scene_test11(true);
 #ifndef _WIN64
     if (begin("Map buffer x86")) {
         UINT words[33] = {};

@@ -3,6 +3,18 @@
 // D3D10 dùng chung lõi: đối tượng của thiết bị D3D10 chỉ khác bảng hàm; hàm nào cùng tham số thì dùng chung.
 #include "d3d.h"
 #include "toi_uu.h"
+#include "canh.h"
+extern int screen_w, screen_h;
+static u32 scene_code(const void *blob, size_t size) {
+    if (!blob || !size) return 0;
+    u32 bytes = 0;
+    const u8 *p = dxbc_chunk(blob,size,"SHEX",&bytes);
+    if (!p) p = dxbc_chunk(blob,size,"SHDR",&bytes);
+    if (!p || ((uintptr_t)p & 3) || bytes%4) return 0;
+    return scene_shader((const u32 *)p,bytes/4);
+}
+
+static _Atomic u32 scene_serial11 = 1;
 #include "d3d_bc.h"
 #include "nt_obj.h"
 #include <sched.h>
@@ -29,14 +41,21 @@ typedef struct { u64 vt; Ob *own; } Sub;            // giao diện phụ, cùng 
 typedef struct { _Atomic int ref; pthread_mutex_t mu; pthread_cond_t cv; u64 key; Dv *who; } Keyed; // IDXGIKeyedMutex, chung cho mọi thiết bị đã mở tài nguyên. who: thiết bị đang giữ
 typedef struct Res Res;
 struct Res {
-    Ob o; Sub surf, dxres, km; Keyed *key; Res *from; u64 share; GBuf *b; GTex *t; const DxFmt *f;
+    Ob o; u32 generation; Sub surf, dxres, km; Keyed *key; Res *from; u64 share; GBuf *b; GTex *t; const DxFmt *f;
     u32 w, h, d, layers, mips, fmt, samples, quality, usage, bind, cpu, misc, stride, layout, evict; float min_lod;
     _Atomic u32 nsrv, nout;                         // đang gắn làm đầu vào, đầu ra ở mọi ngữ cảnh: 0 thì khỏi dò xung đột
     _Atomic u32 nview;                              // số view chương trình còn cầm: ResizeBuffers phải từ chối
     Res *uv; u8 *flat; u32 flat_row, flat_how;      // NV12, P010: ảnh thật là hai ảnh thường, Y ở đây và UV (nửa cỡ) ở uv. flat: vùng liền cả hai lớp đưa cho chương trình lúc Map
 }; // from: bản gốc khi mở bằng OpenSharedResource. share: handle đã phát
 typedef struct { Ob o; Res *res; GView *v; GViewDesc view; u32 desc[8]; u32 mip, mips, layer, layers; bool rd, rs; GBuf *counter; } View;
-typedef struct Sha { Ob o; GShader *s, *_Atomic two, *_Atomic ms[6]; void *blob; size_t size; bool uav, dual, count; void *link; struct Sha *original; u32 nc; void *ci[]; } Sha; // ms: bản cho đích 2, 4, 8, 16, 32 mẫu khi shader hỏi số mẫu (count). two: bản trộn hai nguồn, dịch lúc cần; blob giữ lại cho việc đó
+typedef struct Sha { Ob o; u32 hints, serial; GShader *s, *_Atomic two, *_Atomic ms[6]; void *blob; size_t size; bool uav, dual, count; void *link; struct Sha *original; u32 nc; void *ci[]; } Sha; // ms: bản cho đích 2, 4, 8, 16, 32 mẫu khi shader hỏi số mẫu (count). two: bản trộn hai nguồn, dịch lúc cần; blob giữ lại cho việc đó
+typedef struct {
+    ScenePlan plan;
+    unsigned draws;
+    Sha *vs, *ps;
+    View *out, *source;
+    u32 back;
+} ScenePending11;
 typedef struct { Ob o; GAttr at[32]; int n; } Lay;
 typedef struct { Ob o; u32 desc[82]; int words; GBlend b; GDepth d; GRaster r; GSamp *s; } State;
 typedef struct { Ob o; GQuery *q; u32 type, misc, ctx; bool ended; } Qry;
@@ -57,6 +76,8 @@ struct Cx {
     u32 dirty, dvb, dsh, dcb[6], dsamp[6]; u64 dsrv[6][2], duav[2]; u8 hi_srv[6], hi_uav[2]; u64 so_off[4]; // hi: số ô đầu từng được dùng
     St s; Lst *build; Qry *cut; bool cutv, asked;    // ngữ cảnh ghi sau: danh sách đang ghép, truy vấn của đoạn đang ghi. asked: có truy vấn vừa đóng, Flush phải nộp thật
     struct DrawQueue *draws;
+    SceneHistory *scene;
+    ScenePending11 pending;
 };
 _Static_assert(offsetof(Cx, o) == 0, "Cx must start with the COM object");
 struct Dv { Ob o; Gam *gam; Sub mt, note, video; Dev *d; Cx *imm; u32 level, flags, except; bool d10, prot; pthread_mutex_t mu, ctx_mu; Ob *states[256]; bool so_compute; };
@@ -233,7 +254,9 @@ static u32 make_tex(Dv *d, int kind, Res t, const Init11 *init, void **out) { //
     if (!out) return D3D_FALSE;
     if (init) { if (!(gi = malloc(n * sizeof *gi))) return E_OUTOFMEMORY; for (u32 k = 0; k < n; k++) gi[k] = (GInit){ (const void *)init[k].p, init[k].row, init[k].slice }; }
     Res *r = ob_new(d, sizeof *r, kind, 0); if (!r) { free(gi); return E_OUTOFMEMORY; }
-    Ob o = r->o; *r = t; r->o = o; r->surf = (Sub){ vt_surf, &r->o }; r->dxres = (Sub){ vt_dxres, &r->o };
+    Ob o = r->o; *r = t; r->o = o;
+    if (scene_enabled()) r->generation = atomic_fetch_add(&scene_serial11,1);
+    r->surf = (Sub){ vt_surf, &r->o }; r->dxres = (Sub){ vt_dxres, &r->o };
     // Định dạng typeless, hay ảnh vừa vẽ vừa đọc theo sRGB, thì view được đổi định dạng
     bool cast = t.f->typeless || t.f->srgb || t.bind & B_UAV;
     // Họ BC có mã typeless cả khi tài nguyên đã chốt kiểu.
@@ -375,7 +398,15 @@ static u32 make_shader(Dv *d, int stage, const void *code, u64 size, const void 
     Sha *h = ob_new(d, sizeof *h, K_SHADER, stage); if (!h) { shader_free(&s); return E_OUTOFMEMORY; }
     for (int k = 0; k < s.res_n; k++) if (s.res[k].cls == RES_UAV) h->uav = true;
     if (stage == SH_PS) { for (int k = 0; k < s.out_n; k++) h->dual |= s.out[k].reg == 1 && !strncasecmp(s.out[k].name, "SV_Target", 9); h->count = dxbc_asks_samples(code, size); }
-    if (h->dual || h->count || (stage == SH_VS && d->so_compute)) { if ((h->blob = malloc(size))) { memcpy(h->blob, code, size); h->size = size; } else h->dual = h->count = false; }
+    if (scene_enabled() && (stage == SH_VS || stage == SH_PS)) {
+        h->hints = scene_code(code,size);
+        h->serial = atomic_fetch_add(&scene_serial11,1);
+    }
+    if (h->dual || h->count || (stage == SH_VS && d->so_compute) ||
+        (stage == SH_PS && h->hints == (SC_DIMENSIONS|SC_LOAD))) {
+        if ((h->blob = malloc(size))) { memcpy(h->blob, code, size); h->size = size; }
+        else h->dual = h->count = false;
+    }
     h->s = o.so_compute ? gshader_so(d->d, &s, &o) : gshader_new(d->d, &s); shader_free(&s);
     if (!h->s) { ob_rel(h); return E_FAIL; }
     return (u32)give(out, h);
@@ -1096,6 +1127,68 @@ mutex:
 fail:
     free(q);
 }
+static SceneImage scene_view11(const View *v, SceneDraw *d) {
+    if (!v) return (SceneImage){0};
+    const Res *r = v->res;
+    if (!r || !r->generation || r->o.kind != K_TEX2 || r->samples != 1 ||
+        r->layers != 1 || r->mips != 1 || r->share || r->from || r->uv || r->cpu) {
+        d->flags |= SC_UNSAFE;
+        return (SceneImage){0};
+    }
+    return (SceneImage){r->generation,v->mip,v->layer,r->w,r->h};
+}
+
+static void scene_draw11(Cx *x, u32 count, u32 first, bool ordinary) {
+    SceneLog *g = &x->scene->frame;
+    SceneCounts *c = &x->scene->counts;
+    c->draws++;
+    St *s = &x->s;
+    if (!c->passes || x->scene->rt != (uintptr_t)s->rtv[0] || x->scene->ds != (uintptr_t)s->dsv) {
+        c->passes++;
+        x->scene->rt = (uintptr_t)s->rtv[0];
+        x->scene->ds = (uintptr_t)s->dsv;
+        for (int j = -1; j < (int)s->nrtv; j++) {
+            View *v = j < 0 ? s->dsv : s->rtv[j];
+            if (v && v->res) scene_size_add(c,v->res->w,v->res->h);
+        }
+    }
+    if (g->error) return;
+    SceneDraw d = {0};
+    d.vertices = count; d.first_vertex = first; d.topology = s->topo;
+    if (!ordinary) d.flags |= SC_UNSAFE;
+    if (s->sh[SH_VS]) d.pipeline = s->sh[SH_VS]->serial;
+    if (s->sh[SH_PS]) d.pixel_shader = s->sh[SH_PS]->serial;
+    d.instances = 1;
+    if (s->sh[SH_VS] && !s->sh[SH_GS] && !s->sh[SH_DS]) d.flags |= s->sh[SH_VS]->hints;
+    if (s->sh[SH_PS]) d.shader = s->sh[SH_PS]->hints;
+    if (s->nsc == 1 && s->rs && s->rs->r.scissor) {
+        d.clip_w = (u32)s->sc[0][2] - (u32)s->sc[0][0];
+        d.clip_h = (u32)s->sc[0][3] - (u32)s->sc[0][1];
+    }
+    d.color = scene_view11(s->rtv[0],&d);
+    d.depth = scene_view11(s->dsv,&d);
+    if (s->nrtv > SCENE_EXTRA+1) { g->error = "quá giới hạn MRT"; return; }
+    for (unsigned k = 1; k < (unsigned)s->nrtv; k++)
+        d.extra[d.n_extra++] = scene_view11(s->rtv[k],&d);
+    if (s->pred || s->so[0]) d.flags |= SC_UNSAFE;
+    if (s->bs && s->bs->b.rt[0].on) d.flags |= SC_BLEND;
+    if (s->nvp == 1 && !s->vp[0].x && !s->vp[0].y &&
+        s->vp[0].width == d.color.w && s->vp[0].height == d.color.h) d.flags |= SC_FULL;
+    for (int k = 0; k < x->hi_uav[0]; k++) if (s->uav[0][k]) d.flags |= SC_UNSAFE;
+    for (int stage = 0; stage < SH_CS; stage++) {
+        if (!s->sh[stage]) continue;
+        for (int k = 0; k < x->hi_srv[stage]; k++) {
+            View *v = s->srv[stage][k];
+            if (!v) continue;
+            if (d.count == SCENE_INPUTS) { g->error = "quá nhiều SRV"; return; }
+            d.input[d.count++] = scene_view11(v,&d);
+        }
+    }
+    scene_classify(&d);
+    scene_add(g,d);
+}
+
+#include "canh_d11.inc"
 static u64 submit_draw(Cpu *c, bool indexed, bool instanced) {
     Cx *x = raw_ctx(c);
     u32 count = U32(1), instances = instanced ? U32(2) : 1;
@@ -1128,15 +1221,16 @@ F(c_Draw) { return submit_draw(c, false, false); }
 F(c_DrawIndexed) { return submit_draw(c, true, false); }
 F(c_DrawInst) { return submit_draw(c, false, true); }
 F(c_DrawIndexedInst) { return submit_draw(c, true, true); }
-F(c_DrawAuto) { Cx *x = cx_of(c); if (x->s.vb[0].b && ready(x)) gfx_draw_auto(x->g); return 0; }
-static u64 draw_ind(Cpu *c, bool idx) { Cx *x = cx_of(c); Res *r = P(Res, 1); u32 off = U32(2); if (r && r->b && !(off & 3) && (u64)off + (idx ? 20 : 16) <= r->w && (!idx || x->s.ib) && ready(x)) gfx_draw_indirect(x->g, r->b, off, idx); return 0; }
+F(c_DrawAuto) { Cx *x = cx_of(c); if (x->scene) x->scene->frame.error = "DrawAuto"; if (x->s.vb[0].b && ready(x)) gfx_draw_auto(x->g); return 0; }
+static u64 draw_ind(Cpu *c, bool idx) { Cx *x = cx_of(c); if (x->scene) x->scene->frame.error = "draw indirect"; Res *r = P(Res, 1); u32 off = U32(2); if (r && r->b && !(off & 3) && (u64)off + (idx ? 20 : 16) <= r->w && (!idx || x->s.ib) && ready(x)) gfx_draw_indirect(x->g, r->b, off, idx); return 0; }
 F(c_DrawInd) { return draw_ind(c, false); }
 F(c_DrawIndexedInd) { return draw_ind(c, true); }
-F(c_Dispatch) { Cx *x = cx_of(c); if (U32(1) && U32(2) && U32(3) && U32(1) <= 65535 && U32(2) <= 65535 && U32(3) <= 65535 && ready_cs(x)) gfx_dispatch(x->g, U32(1), U32(2), U32(3)); return 0; }
-F(c_DispatchInd) { Cx *x = cx_of(c); Res *r = P(Res, 1); u32 off = U32(2); if (r && r->b && !(off & 3) && (u64)off + 12 <= r->w && ready_cs(x)) gfx_dispatch_indirect(x->g, r->b, off); return 0; }
+F(c_Dispatch) { Cx *x = cx_of(c); if (x->scene) x->scene->frame.error = "dispatch"; if (U32(1) && U32(2) && U32(3) && U32(1) <= 65535 && U32(2) <= 65535 && U32(3) <= 65535 && ready_cs(x)) gfx_dispatch(x->g, U32(1), U32(2), U32(3)); return 0; }
+F(c_DispatchInd) { Cx *x = cx_of(c); if (x->scene) x->scene->frame.error = "dispatch indirect"; Res *r = P(Res, 1); u32 off = U32(2); if (r && r->b && !(off & 3) && (u64)off + 12 <= r->w && ready_cs(x)) gfx_dispatch_indirect(x->g, r->b, off); return 0; }
 
 // ======== Map, chép, xóa ========
 static u32 map_res(Cx *x, Res *r, u32 sub, u32 type, u32 flags, Mapped *m) {
+    if (x->scene && r && r->t) x->scene->frame.error = "Map ảnh";
     if (x->draws) draw_wait(x);
     if (m) *m = (Mapped){ 0 };
     if (!r || !m || type < 1 || type > 5 || flags & ~0x100000u || (type > 3 && flags) || sub >= r->mips * r->layers) return E_INVALIDARG;
@@ -1175,6 +1269,7 @@ F(t310_Map) { return map_res(P(Ob, 0)->dev->imm, P(Res, 0), U32(1), U32(2), U32(
 
 static Box half(const Box *b) { return (Box){ b->left / 2, b->top / 2, b->front, (b->right + 1) / 2, (b->bottom + 1) / 2, b->back }; }
 static void copy_region(Cx *x, Res *d, u32 ds, u32 dx, u32 dy, u32 dz, Res *s, u32 ss, const Box *b) {
+    if (x->scene && s && s->t) x->scene->frame.error = "copy hoặc readback";
     if (d && s && (d->uv || s->uv)) { if (!d->uv || !s->uv || d->fmt != s->fmt) return; if (d->usage != U_IMMUTABLE) { Box h; if (b) h = half(b); copy_region(x, d->uv, ds, dx / 2, dy / 2, dz, s->uv, ss, b ? &h : NULL); } }
     if (!d || !s || d->usage == U_IMMUTABLE || ds >= d->mips * d->layers || ss >= s->mips * s->layers || (d->b != NULL) != (s->b != NULL)) return;
     if (b && (b->left >= b->right || b->top >= b->bottom || b->front >= b->back)) return;
@@ -1289,7 +1384,9 @@ F(c_SetMinLOD) { Res *r = P(Res, 1); if (!r || !r->t || !(r->misc & M_CLAMP)) re
     return 0; } // chỉ có nghĩa với tài nguyên tạo kèm RESOURCE_CLAMP
 F(c_GetMinLOD) { Res *r = P(Res, 1); return retf(c, r ? r->min_lod : 0); }
 F(c_Resolve) {
-    Cx *x = cx_of(c); Res *d = P(Res, 1), *s = P(Res, 3); u32 ds = U32(2), ss = U32(4); const DxFmt *f = dx_format(U32(5));
+    Cx *x = cx_of(c);
+    if (x->scene) x->scene->frame.error = "resolve";
+    Res *d = P(Res, 1), *s = P(Res, 3); u32 ds = U32(2), ss = U32(4); const DxFmt *f = dx_format(U32(5));
     if (!d || !s || !d->t || !s->t || ds >= d->mips * d->layers || ss >= s->mips * s->layers || d->samples > 1 || (x->s.pred && skipped(x))) return 0;
     if (s->samples < 2) { copy_region(x, d, ds, 0, 0, 0, s, ss, NULL); return 0; }
     gfx_resolve(x->g, d->t, sub_mip(d, ds), sub_layer(d, ds), s->t, sub_mip(s, ss), sub_layer(s, ss), f && f->vk ? f->vk : d->f->vk); return 0;
@@ -1327,13 +1424,14 @@ static void list_play(Cx *x, Lst *l) {
         gfx_play(x->g, p->l);
     }
 }
-F(c_Execute) { Cx *x = cx_of(c); Lst *l = P(Lst, 1); if (!l || l->o.kind != K_LIST) return 0; if (!(x->s.pred && !x->deferred && skipped(x))) list_play(x, l); if (U32(2)) cx_dirty_all(x); else clear_state(x); return 0; }
+F(c_Execute) { Cx *x = cx_of(c); if (x->scene) x->scene->frame.error = "danh sách ghi sau"; Lst *l = P(Lst, 1); if (!l || l->o.kind != K_LIST) return 0; if (!(x->s.pred && !x->deferred && skipped(x))) list_play(x, l); if (U32(2)) cx_dirty_all(x); else clear_state(x); return 0; }
 F(l_GetFlags) { return P(Lst, 0)->flags; }
 static Cx *make_ctx(Dv *d, bool deferred, u32 flags) {
     Cx *x = ob_new(d, sizeof *x, K_CTX, deferred); if (!x) return NULL;
     x->mt = (Sub){ vt_mt, &x->o }; x->note = (Sub){ vt_note, &x->o }; x->deferred = deferred; x->flags = flags; st_default(&x->s);
     if (!(x->g = deferred ? gfx_deferred(d->d) : gfx_new(d->d))) { ob_rel(x); return NULL; }
-    if (!deferred && !d->d10 && opt_on(OPT_GPU_THREAD)) draw_open(x);
+    if (!deferred && !d->d10 && scene_enabled()) x->scene = calloc(1,sizeof *x->scene);
+    if (!deferred && !d->d10 && !x->scene && opt_on(OPT_GPU_THREAD)) draw_open(x);
     x->o.vt = vt_ctx[d->prot && !deferred]; cx_dirty_all(x); return x;
 }
 F(d_CreateDeferred) { void **out = P(void *, 2); if (out) *out = NULL; if (U32(1)) return E_INVALIDARG; if (dv_of(c)->flags & 1) return DXGI_ERROR_INVALID_CALL; if (!out) return D3D_FALSE; return (*out = make_ctx(dv_of(c), true, 0)) ? D3D_OK : E_OUTOFMEMORY; }
@@ -1571,13 +1669,52 @@ X(d_CheckFormat) X(d_CheckMS) X(d_CheckCounterInfo) X(d_CheckCounter) X(d_GetFla
 #define L_o_addref o_addref
 #define L_o_release o_release // thả lượt cuối thì khóa cũng mất, nên ba hàm này không khóa
 #define X(f) f,
-static const ApiFn vf_ctx[] = { CTX_FNS }, vf10_dev[] = { D10_FNS };
+static ApiFn vf_ctx[] = { CTX_FNS };
+static const ApiFn vf10_dev[] = { D10_FNS };
 #undef X
 #define X(f) L_##f,
-static const ApiFn vf_ctx_l[] = { CTX_FNS }, vf10_dev_l[] = { D10_FNS };
+static ApiFn vf_ctx_l[] = { CTX_FNS };
+static const ApiFn vf10_dev_l[] = { D10_FNS };
 #undef X
 #define TAB(name, t) com_vtable(name, t, (int)(sizeof t / sizeof *t))
+// Chọn hàm một lần khi dựng bảng COM, giữ nguyên Draw khi tắt.
+#define SCENE_DRAWS(X) X(c_Draw) X(c_DrawIndexed) X(c_DrawInst) X(c_DrawIndexedInst) \
+    X(c_Map) X(c_Unmap) X(c_Begin) X(c_End) X(c_GetData) X(c_SetPred) X(c_OMSetRTUAV) \
+    X(c_SOSet) X(c_DrawAuto) X(c_DrawIndexedInd) X(c_DrawInd) X(c_Dispatch) X(c_DispatchInd) \
+    X(c_CopyRegion) X(c_CopyResource) X(c_Update) X(c_CopyCount) X(c_ClearRTV) X(c_ClearDSV) \
+    X(c_ClearUAVu) X(c_ClearUAVf) X(c_GenMips) X(c_SetMinLOD) X(c_Resolve) X(c_Execute) \
+    X(c_CSSetUAV) X(c_ClearState) X(c_Flush) X(c_Flush1) X(c_Finish) X(c_SwapState) \
+    X(c_ClearView) X(c_DiscardRes) X(c_DiscardView) X(c_DiscardView1) X(c_Signal) X(c_Wait)
+static bool scene_call11(Cpu *c, ApiFn fn) {
+    Cx *x = raw_ctx(c);
+    if (!x->scene) return false;
+    if (fn == c_Execute) x->scene->counts.lists++;
+    if (fn == c_Draw || fn == c_DrawIndexed || fn == c_DrawInst || fn == c_DrawIndexedInst) {
+        scene_draw11(x,U32(1),U32(2),fn == c_Draw);
+        if (fn == c_Draw && scene_delay11(x)) return true;
+    }
+    scene_flush11(x,false);
+    return false;
+}
+#define X(f) static u64 trace_##f(Cpu *c) { \
+    if (scene_call11(c,f)) return 0; \
+    return f(c); \
+} \
+static u64 locked_trace_##f(Cpu *c) { \
+    Dv *d = lock_dev(c); \
+    u64 r = trace_##f(c); \
+    pthread_mutex_unlock(&d->ctx_mu); \
+    return r; \
+}
+SCENE_DRAWS(X)
+#undef X
 static void tables_make(void) {
+    if (scene_enabled()) for (size_t i = 0; i < sizeof vf_ctx/sizeof *vf_ctx; i++) {
+#define X(f) if (vf_ctx[i] == f) { vf_ctx[i] = trace_##f; vf_ctx_l[i] = locked_trace_##f; }
+        SCENE_DRAWS(X)
+#undef X
+    }
+#undef SCENE_DRAWS
     static const struct { u8 kind; const char *name; const ApiFn *f; int n; } k11[] = {
 #define R(k, nm, t) { k, nm, t, sizeof t / sizeof *t }
         R(K_BUF, "ID3D11Buffer", vf_buf), R(K_TEX1, "ID3D11Texture1D", vf_t1), R(K_TEX2, "ID3D11Texture2D1", vf_t2), R(K_TEX3, "ID3D11Texture3D1", vf_t3), R(K_SRV, "ID3D11ShaderResourceView1", vf_view), R(K_UAV, "ID3D11UnorderedAccessView1", vf_view),
@@ -1767,7 +1904,7 @@ static void ob_destroy(Ob *o) {
     while (o->priv) { Priv *p = o->priv; o->priv = p->next; priv_free(p); }
     switch (o->kind) {
     case K_DEV: dv_free((Dv *)o); return;
-    case K_CTX: { Cx *x = (Cx *)o; draw_close(x); st_release(&x->s); ob_drop(x->cut); if (x->build) ob_rel(x->build); if (o->next) ob_drop(o->next); if (x->g) { if (!x->deferred) gfx_finish(x->g); gfx_free(x->g); } break; }
+    case K_CTX: { Cx *x = (Cx *)o; draw_close(x); scene_flush11(x,false); free(x->scene); st_release(&x->s); ob_drop(x->cut); if (x->build) ob_rel(x->build); if (o->next) ob_drop(o->next); if (x->g) { if (!x->deferred) gfx_finish(x->g); gfx_free(x->g); } break; }
     case K_BUF: case K_TEX1: case K_TEX2: case K_TEX3: { Res *r = (Res *)o; if (r->share) share_gone(o); if (r->from) ob_drop(r->from); else { if (r->b) gbuf_free(r->b); if (r->t) gtex_free(r->t); free(r->flat); if (r->uv) ob_drop(r->uv); } if (r->key && atomic_fetch_sub(&r->key->ref, 1) == 1) { pthread_mutex_destroy(&r->key->mu); pthread_cond_destroy(&r->key->cv); free(r->key); } break; }
     case K_SRV: case K_UAV: case K_RTV: case K_DSV: { View *v = (View *)o; if (v->v) gview_free(v->v); if (v->counter) gbuf_free(v->counter); ob_drop(v->res); break; }
     case K_LINK: class_free(((Link *)o)->info); break;
@@ -1903,9 +2040,22 @@ static u32 px_present(void *device, void *back, Swap *s, int interval, u32 flags
     Dv *d = device; Res *r = back; if (!r || !r->t || flags & 1) return 0; // cờ TEST: chỉ hỏi thử
     if (d->prot) LOCK_MU(d);
     draw_wait(d->imm);
+    SceneReport report = {0};
+    bool filtered = false;
+    if (d->imm->scene) {
+        scene_flush11(d->imm,false);
+        filtered = d->imm->scene->filtered == r->generation && r->generation;
+        if (scene_enabled()) report = scene_present(d->imm->scene,(SceneImage){r->generation,0,0,r->w,r->h},screen_w,screen_h,"D11");
+        else { free(d->imm->scene); d->imm->scene = NULL; }
+        d->imm->pending.plan = report.plan;
+        d->imm->pending.back = r->generation;
+    }
     u32 serial = 0; const float *lut = dxgi_gamma ? dxgi_gamma(&serial) : NULL; GTex *t = lut ? gamma_pass(d, r, lut, serial) : NULL;
+    if (filtered && s) swap_filtered(s,true);
     u32 e = gfx_present(d->imm->g, s, t ? t : r->t, interval);
+    if (filtered && s) swap_filtered(s,false);
     if (d->prot) pthread_mutex_unlock(&d->ctx_mu);
+    if (report.plan.reason) scene_report(report,"D11");
     return e;
 }
 // Chương trình chỉ chạm được buffer 0, và Present chép nó ra màn hình, nên không cần đổi vòng.
