@@ -92,7 +92,7 @@ void optics_frame(OpticsAuto *a, double gpu_ms, bool generated, bool compiled);
     X(CPU_RELEASE, "cpu.nha",      1, 0, "ghi bằng STLR thay cho rào DMB rồi STR: vẫn đủ thứ tự x86, đoạn mã ghi nhiều đỡ khoảng nửa số chu kỳ") \
     X(CPU_DEADREG, "cpu.boghi", 0, 0, "bỏ phép ghi thanh ghi chết khi cờ cũng không dùng") \
     X(CPU_SSELOGIC,"cpu.gopsse", 0, 0, "gộp sao chép và logic SSE trên thanh ghi") \
-    X(CPU_LOOKHASH, "cpu.trabam", 0, 0, "trộn bit cao khi tra đích gián tiếp") \
+    X(CPU_LOOKHASH, "cpu.trabam", 1, 0, "trộn bit cao khi tra đích gián tiếp") \
     X(CPU_BUILDTHREAD,"cpu.dichphu", 0, 0, "chuyển dựng khối hụt sang luồng dịch") \
     X(CPU_LIGHTLOCK,"cpu.khoanhe", 0, 0, "dò khóa trước CAS và dịch TryEnter trực tiếp") \
     X(CPU_LOCK,    "cpu.khoa",     0, 0, "lấy và nhả critical section, SRW ngay trong mã dịch; tắc khóa mới gọi hàm C") \

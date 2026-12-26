@@ -30,8 +30,8 @@
 #pragma weak wow_module_at
 #pragma weak jit_odd
 
-enum { ODD = 4, MAGIC = 0x324d4756, FILE_MAX = 64 << 20, STEP = 128 << 10, FILES = 128 };
-static const u64 DIR_MAX = 384ull << 20;                      // cả thư mục: quá mức thì bỏ tệp lâu không dùng nhất
+enum { ODD = 4, MAGIC = 0x324d4756, FILE_MAX = 256 << 20, STEP = 128 << 10, FILES = 128 };
+static const u64 DIR_MAX = 1024ull << 20;                      // cả thư mục: quá mức thì bỏ tệp lâu không dùng nhất
 typedef struct {
     u32 magic, size;                                          // size: cả bản ghi, bội của 16
     u64 rip, source, body;                                    // source: băm các đoạn x86. body: băm phần sau đầu này
