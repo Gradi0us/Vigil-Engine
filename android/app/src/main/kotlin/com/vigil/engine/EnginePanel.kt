@@ -67,7 +67,7 @@ class EnginePanel(private val a: Activity, private val list: LinearLayout, priva
                 if (group.isEmpty()) continue
                 list.addView(words(if (installed) t("Đã cài", "Installed") else t("Có thể cài", "Available"), 15f, Look.TEAL, true))
                 for ((pkg, _, owned) in group) {
-                    val button = if (installed && !owned) null else words(
+                    val button = if (installed && !owned || !installed && pkg.data.getString("trang_thai") == "chua_chay") null else words(
                         if (owned) t("Gỡ", "Remove") else t("Cài", "Install"), 14f, Look.TEXT, true).apply {
                         minHeight = dp(42); gravity = Gravity.CENTER
                         setPadding(dp(16), 0, dp(16), 0)
@@ -78,7 +78,8 @@ class EnginePanel(private val a: Activity, private val list: LinearLayout, priva
                         }
                     }
                     val use = t(pkg.data.getString("use"), pkg.data.getString("en"))
-                    line(pkg.title, pkg.state() + " · " + use + " · ≈%.1f MB".format(pkg.size / 1e6), button)
+                    val state = if (owned) t("Vigil đã cài", "Installed by Vigil") else if (installed) t("Có sẵn trong ổ C:", "Already on drive C:") else pkg.state()
+                    line(pkg.title, state + " · " + use + " · ≈%.1f MB".format(pkg.size / 1e6), button)
                 }
             }
         }
