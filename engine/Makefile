@@ -21,9 +21,6 @@ VKGUEST = vkinfo vkcube d3d11cube d3d11luong d3d12cube d3d9cube d9 d10 d11 d12 d
 W32     = d2d_32 sys_32 sec_32 net_32 dxgi_32 w32_eh w32_cpp w32_crt w32_gui w32_thr w32_use d9_32 d8_32 d3dx_32 hlsl_32 dialog_32 msi_32 files_32 luoi_32 threads_32 gl_32 gdip_32 chu_32 d10_32 d11_32 mf_32 snd_32 com_32 # EXE 32 bit, cần gcc-mingw-w64-i686 và g++-mingw-w64-i686
 
 all: $(OUT)/vigil-run
-$(OUT)/x64/nt_msvcp.o $(OUT)/arm64/nt_msvcp.o: nt_msvcp32_anh.inc
-nt_msvcp32_anh.inc: guest/msvc/dung32.py guest/msvc/arith32.cpp guest/msvc/dung.sh guest/msvc/thanh_c.py $(wildcard guest/msvc/*140.h guest/msvc/*140.cpp)
-	python3 $< $@
 arm64: $(OUT)/vigil-run-arm64
 guest: $(GUEST:%=$(OUT)/guest/%.exe)
 vkguest: $(VKGUEST:%=$(OUT)/guest/%.exe) # cần libvulkan-dev để có vulkan_core.h

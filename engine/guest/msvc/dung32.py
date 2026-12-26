@@ -1,6 +1,7 @@
-# Dựng PE32 bằng ABI i686 MSVC, dùng chung danh sách nhập với x64.
+# Dựng PE32 bằng ABI i686 MSVC, dùng chung danh sách nhập với x64. Kết quả nt_msvcp32_anh.inc nằm sẵn trong kho; chỉ chạy lại khi sửa guest/msvc:
+#   DLLTOOL="llvm-dlltool -m i386" python3 guest/msvc/dung32.py nt_msvcp32_anh.inc    (cần clang, lld-link, llvm-readobj)
 from pathlib import Path
-import re, subprocess, sys, tempfile
+import os, re, shlex, subprocess, sys, tempfile
 
 here = Path(__file__).resolve().parent
 out = Path(sys.argv[1]).resolve()
@@ -9,7 +10,7 @@ def run(*args):
     subprocess.run(args, check=True, cwd=tmp)
 def imports(dll, names):
     (tmp/(dll+'.def')).write_text('LIBRARY '+dll+'.dll\nEXPORTS\n'+'\n'.join(names)+'\n')
-    run('i686-w64-mingw32-dlltool', '-k', '-d', dll+'.def', '-l', dll+'.lib')
+    run(*shlex.split(os.environ.get('DLLTOOL','i686-w64-mingw32-dlltool')), '-k', '-d', dll+'.def', '-l', dll+'.lib')
 
 with tempfile.TemporaryDirectory(dir=out.parent) as d:
     tmp = Path(d).resolve()
