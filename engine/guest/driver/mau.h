@@ -21,4 +21,4 @@
 #define M_RIGHTS   CTL_CODE(0x8000, 0x900, METHOD_BUFFERED, FILE_WRITE_ACCESS)
 #define M_WARN     MA(18, METHOD_BUFFERED)      // STATUS_BUFFER_OVERFLOW, ghi đầy vùng ra
 #define M_FORGET   MA(19, METHOD_BUFFERED)      // treo mà không ai hoàn thành hay hủy được
-typedef struct { unsigned int create, cleanup, close, cancelled, pid, unused[3]; } Stat;
+typedef struct { unsigned int create, cleanup, close, cancelled, pid, unused[2], queued; } Stat;

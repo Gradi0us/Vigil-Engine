@@ -188,7 +188,7 @@ static void finish(Rec *r) { // IRP đã qua mọi tầng
     u8 *i = r->irp; u32 st = M(u32, i, IRP_STATUS); u64 info = M(u64, i, IRP_INFO);
     if (r->kind == BUILT) {
         if (r->sys && r->out && st >> 30 != 3 && info) memcpy(r->out, r->sys, info < r->nout ? info : r->nout);
-        u64 *sb = M(u64 *, i, IRP_IOSB); if (sb) { sb[0] = st; sb[1] = info; }
+        u64 *sb = M(u64 *, i, IRP_IOSB); if (sb) { sb[1] = info; __atomic_store_n(&sb[0], st, __ATOMIC_RELEASE); }
         if (M(u64, i, IRP_EVENT)) event_signal(M(void *, i, IRP_EVENT), 1);
         rec_free(r); return;
     }

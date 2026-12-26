@@ -1547,10 +1547,11 @@ static void port_post(Port *p, u64 key, u64 ov, u32 bytes, u64 status) {
 static u32 to_status(u32 e); static u64 dev_rw(Cpu *c, File *f, void *buf, u32 n, u32 *got, Ov *ov, bool wr); static bool dev_nt_rw(Cpu *c, bool wr, u32 *st); // nt_core_dev.h
 static void ov_done(Cpu *c UNUSED, File *f, Ov *ov, u32 err, u64 n) {
     if (!ov) return;
+    u64 ev = ov->event;
     ov->bytes = n;
     atomic_store_explicit((_Atomic u64 *)&ov->internal, to_status(err), memory_order_release);
-    if (ov->event & ~1ull) signal_handle(ov->event & ~1ull);
-    if (f->port && !(ov->event & 1) && !(f->notify & 1) && !err) port_post(f->port, f->key, (u64)ov, (u32)n, 0);
+    if (ev & ~1ull) signal_handle(ev & ~1ull);
+    if (f->port && !(ev & 1) && !(f->notify & 1) && !err) port_post(f->port, f->key, (u64)ov, (u32)n, 0);
 }
 void io_done(File *f, u64 at, u32 err, u32 n) { // như ov_done nhưng gọi được từ luồng của engine, và báo cả việc hỏng vào cổng
     Ov *ov = (Ov *)at; u32 st = to_status(err); u64 ev = ov->event;
