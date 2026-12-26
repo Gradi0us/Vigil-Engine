@@ -317,6 +317,8 @@ static int device_kind(const char *n, bool raw, u32 *err) {
 u64 nhan2_device_open(const char *name, u32 access, u32 *err) {
     extern u64 afd_open(void) __attribute__((weak));
     if (!strncasecmp(name + 4, "GLOBALROOT\\Device\\Afd", 21) && (name[25] == '\\' || !name[25]) && afd_open) { u64 h = afd_open(); *err = h ? 0 : 8; return h; } // mio, wepoll
+    extern u64 driver_open(const char *, u32, u32 *) __attribute__((weak)); // nt_driver.c
+    if (driver_open) { u64 h = driver_open(name, access, err); if (h || *err) return h; }
     int kind = device_kind(name + 4, name[2] == '?', err); if (!kind) return 0;
     if (access & 0x40000000u && kind != D_MOUNT) { *err = 5; return 0; } // ghi thẳng vào đĩa: từ chối như với người dùng thường
     Obj *o = dev_obj(&disk_ops, (void *)(intptr_t)kind, access, kind == D_MOUNT ? 2 : 1); u64 h = handle_new(o); if (!h) { obj_put(o); *err = 8; } return h;

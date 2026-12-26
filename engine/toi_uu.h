@@ -66,7 +66,8 @@
     X(SYNC_ROLE,   "nhip.vai",     0, 1, "chia luồng theo sức nhân") \
     X(SYNC_CORE,   "nhip.nhan",    0, 1, "xếp luồng nặng của khung lên nhân lớn") \
     X(SYNC_BATCH,  "nhip.nop",     1, 1, "gộp các lần nộp lệnh nhỏ cho GPU") \
-    X(SYNC_LEAD,   "nhip.tuchon",  0, 0, "nhạc trưởng tự bật thử từng công tắc và giữ cái làm khung ngắn đi")
+    X(SYNC_LEAD,   "nhip.tuchon",  0, 0, "nhạc trưởng tự bật thử từng công tắc và giữ cái làm khung ngắn đi") \
+    X(DRIVER,      "he.driver",    0, 0, "nạp driver .sys thuần phần mềm trong một tiến trình riêng. Tắt thì StartService trên driver trả lỗi 50 như trước")
 enum {
 #define X(id, name, def, live, what) OPT_##id,
     OPTS(X)

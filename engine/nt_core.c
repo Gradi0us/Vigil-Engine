@@ -1153,7 +1153,7 @@ static bool host_of(Cpu *c, const char *win, char *out) { // PMAX byte
     if (!path_host(win, out, PMAX)) { set_err(c, errno == ENAMETOOLONG ? E_TOOLONG : E_NOPATH); return false; }
     return true;
 }
-static bool bad_name(const char *p) { if (!strncmp(p, "\\\\?\\", 4)) p += 4; return strpbrk(p, "*?\"<>|") != NULL; }
+static bool bad_name(const char *p) { if (!strncmp(p, "\\\\?\\", 4) || !strncmp(p, "\\??\\", 4)) p += 4; return strpbrk(p, "*?\"<>|") != NULL; }
 
 AW(GetFullPathName) {
     STR(p, 0); char f[PMAX]; u32 cap = U32(1);

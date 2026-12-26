@@ -459,6 +459,7 @@ static u32 divide_error(Cpu *c) { // chia cho 0 hay thương quá to: nhìn lạ
     return v ? ST_INT_OVERFLOW : ST_DIV_ZERO;
 }
 
+extern bool driver_fault(Cpu *c) __attribute__((weak)); // nt_driver_may.c: lệnh của nhân mà máy chủ driver làm thay được (CR8, trang KUSER_SHARED_DATA)
 static _Noreturn void fault_entry(void) { // đã rời signal handler, đang ở ngăn xếp thường của máy
     in_handler = 0;
     Cpu *c = &self->cpu; Rec r = { 0 }; XCtx xc; Ctx *x = &xc.c; bool bad_jump = false, memory = fault.sig == SIGSEGV || fault.sig == SIGBUS, overflow = false;
@@ -479,6 +480,7 @@ static _Noreturn void fault_entry(void) { // đã rời signal handler, đang �
     ctx_extend(c, &xc);
     r.addr = x->rip;
     if (fault.jit < 0) { fprintf(stderr, "engine: lỗi bộ nhớ trong mã đã dịch, rip chỉ gần đúng\n"); report(&r, x, false); _exit(3); }
+    if (driver_fault && driver_fault(c)) guest_resume(c);
     if (r.code == ST_FAST_FAIL) { r.flags = F_NONCONTINUABLE; r.n = 1; r.info[0] = x->r[RCX]; report(&r, x, true); process_exit(r.code); } // __fastfail: không handler nào được gọi
     if (r.code == ST_ACCESS && memory && fault.addr < self->stack_low + guard_size() && self->stack_low - fault.addr + guard_size() < 0x20000 && x->r[RSP] < self->stack_low + guard_size() + 0x4000) {
         r.code = ST_STACK_OVERFLOW; report(&r, x, true); process_exit(r.code); // tràn lần nữa khi trang canh đã dùng: không còn chỗ để gọi handler

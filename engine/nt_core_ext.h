@@ -608,8 +608,15 @@ F(NtSetDebugFilterState) { return 0xC0000022u; }
 F(NtQueryDebugFilterState) { return 0; }
 F(NtSystemDebugControl) { return 0xC0000354u; } // STATUS_DEBUGGER_INACTIVE
 F(NtSetSystemInformation) { return 0xC0000061u; }
-F(NtLoadDriver) { return 0xC0000061u; }
-F(NtUnloadDriver) { return 0xC0000061u; }
+extern u32 svc_driver_start(Cpu *c, const char *name), svc_driver_stop(Cpu *c, const char *name); // nt_dichvu.c
+static u64 nt_driver(Cpu *c, bool load) { // tên là khóa \Registry\Machine\System\CurrentControlSet\Services\X
+    if (!opt_on(OPT_DRIVER)) return 0xC0000061u;
+    UStr *u = P(UStr, 0); if (!u || !u->buf || !u->len) return 0xC000000Du;
+    char *p = w2a_dup((u16 *)u->buf, u->len / 2), *s = strrchr(p, '\\'); u32 old = get_err(c), e = strncasecmp(p, "\\Registry\\Machine\\System\\", 25) || !s ? 2 : load ? svc_driver_start(c, s + 1) : svc_driver_stop(c, s + 1);
+    free(p); set_err(c, old); return e == 1060 ? 0xC0000034u : e == 1056 ? 0xC000010Eu : e == 1052 ? 0xC0000010u : e == 1062 ? 0xC0000034u : to_status(e);
+}
+F(NtLoadDriver) { return nt_driver(c, true); }
+F(NtUnloadDriver) { return nt_driver(c, false); }
 F(NtShutdownSystem) { return 0xC0000061u; }
 F(NtRaiseHardError) { if (P(u32, 5)) *P(u32, 5) = 1; return 0xC0000061u; }
 F(NtIsProcessInJob) { u32 in = 0; return WIN("IsProcessInJob", arg(c, 0), arg(c, 1), (u64)&in) ? in ? 0x124 : 0x123 : to_status(get_err(c)); }

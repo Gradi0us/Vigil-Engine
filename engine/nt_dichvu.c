@@ -1,6 +1,7 @@
 // Trình quản lý dịch vụ cục bộ. Registry giữ cấu hình, tệp chung chỉ giữ phiên chạy.
 #define _GNU_SOURCE
-#include "nt_obj.h"
+#include "nt_driver.h"
+#include "toi_uu.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -13,10 +14,8 @@
 #define F_OFD_SETLK 37
 #endif
 
-extern void *svc_read(const char *, const char *, u32, u32 *);
 extern void svc_write(const char *, const char *, u32, const void *, u32);
 extern char *svc_names(void);
-extern int svc_compare(const char *, const char *);
 extern bool thread_start_host(void (*)(void *), void *);
 
 #define F(n) u64 f_##n(Cpu *c)
@@ -188,6 +187,7 @@ static Slot *lookup(const char *name, int fd, bool create) {
     stopped(empty,0);
     return empty;
 }
+static Status shown(Status s) { if (s.type & 3) s.pid = 0; return s; } // driver nhân không có tiến trình: pid của máy chủ chỉ để engine dùng
 typedef struct { Obj obj; Slot *slot; u32 rights; int fd; } Handle;
 static void destroy(Obj *o) {
     Handle *h = (Handle *)o;
@@ -467,7 +467,8 @@ F(QueryServiceStatus) {
     if (!arg(c,1)) return fail(c,87);
     GUARD;
     refresh(h->slot);
-    memcpy(P(void,1),&h->slot->status,28);
+    Status st=shown(h->slot->status);
+    memcpy(P(void,1),&st,28);
     return 1;
 }
 F(QueryServiceStatusEx) {
@@ -477,7 +478,8 @@ F(QueryServiceStatusEx) {
     if (!finish(c,&b,P(u32,4))) return 0;
     GUARD;
     refresh(h->slot);
-    memcpy(b.base,&h->slot->status,sizeof(Status));
+    Status st=shown(h->slot->status);
+    memcpy(b.base,&st,sizeof(Status));
     return 1;
 }
 
@@ -514,6 +516,7 @@ static u64 enumerate(Cpu *c, bool w, bool ex, bool dependent) {
         if (index++ < first) continue;
         Slot *s = lookup(n,guard,false);
         Status st = s ? s->status : (Status){ .type=number(n,"Type"), .state=STOPPED };
+        st = shown(st);
         if (!(st.type&type) || !(state & (st.state==STOPPED ? 2 : 1))) continue;
         if (dependent && !depends(n,h->slot->name)) continue;
         if (group) {
@@ -552,7 +555,7 @@ static u32 start(Cpu *c, const char *name, Parent *path, bool w, i64 until) {
     if (s && s->deleted) return 1072;
     u32 type = number(name,"Type");
     if (!type) return 1060;
-    if (type & 3) return unsupported("driver nhân",50);
+    if (type & 3 && !opt_on(OPT_DRIVER)) return unsupported("driver nhân",50);
     if (s && s->status.pid) return path && s->status.state==RUNNING ? 0 : 1056;
     if (number(name,"Start")==4) return 1058;
     STRING(deps,readstr(name,"DependOnService",""));
@@ -573,6 +576,7 @@ static u32 start(Cpu *c, const char *name, Parent *path, bool w, i64 until) {
     if (s->deleted || !number(name,"Type")) return 1072;
     if (s->status.pid) return 1056;
     STRING(image,readstr(name,"ImagePath",""));
+    if (type & 3) { free(image); if (asprintf(&image,"@vigil-driver %s",name) < 0) { image=NULL; return 8; } } // máy chủ tự đọc ImagePath
     if (!*image) return 2;
     u32 argc = path ? 0 : U32(1);
     if (argc>1024 || (argc && !arg(c,2))) return 87;
@@ -613,6 +617,7 @@ AW(StartService) {
     u32 e=start(c,h->slot->name,NULL,w,now()+30000);
     return e ? fail(c,e) : 1;
 }
+static u64 control_slot(Cpu *c, Slot *s, int *held, u32 cmd, u8 *out, bool ex);
 static u64 control(Cpu *c, bool ex) {
     u32 cmd=U32(1);
     if (cmd<1 || (cmd>4 && cmd<128) || cmd>255) return fail(c,1052);
@@ -622,8 +627,12 @@ static u64 control(Cpu *c, bool ex) {
     u8 *out = ex ? P(u8,3)+16 : P(u8,2);
     GUARD;
     Slot *s=h->slot;
+    return control_slot(c,s,&guard,cmd,out,ex);
+}
+static u64 control_slot(Cpu *c, Slot *s, int *held, u32 cmd, u8 *out, bool ex) {
+#define SHOW do { Status st_=shown(s->status); memcpy(out,&st_,ex ? 36 : 28); } while (0)
     refresh(s);
-    memcpy(out,&s->status,ex ? 36 : 28);
+    SHOW;
     if (!s->status.pid) return fail(c,1062);
     if (s->command || s->status.state==STOPPING || s->status.state==STARTING) return fail(c,1061);
     if (cmd==1 && needed(s->name)) return fail(c,1051);
@@ -632,12 +641,12 @@ static u64 control(Cpu *c, bool ex) {
     s->command=cmd;
     i64 until=now()+30000;
     for (;;) {
-        leave(&guard);
+        leave(held);
         delay();
-        guard=enter(until);
-        if (guard<0) return fail(c,1053);
+        *held=enter(until);
+        if (*held<0) return fail(c,1053);
         refresh(s);
-        memcpy(out,&s->status,ex ? 36 : 28);
+        SHOW;
         if (s->ack==serial) return s->result ? fail(c,s->result) : 1;
         // Handler có thể báo STOPPED trước khi dispatcher ghi kết quả.
         if (!s->status.pid && cmd==1 && s->status.state==STOPPED && !s->status.error) return 1;
@@ -647,6 +656,73 @@ static u64 control(Cpu *c, bool ex) {
 }
 F(ControlService) { return control(c,false); }
 AW(ControlServiceEx) { (void)w; return control(c,true); }
+
+// ---- driver .sys: NtLoadDriver, máy chủ báo trạng thái, và danh sách cho WMI cùng EnumDeviceDrivers ----
+u32 svc_driver_start(Cpu *c, const char *name) {
+    static Parent none; none.name="";
+    u32 type=number(name,"Type");
+    if (!type || !(type&3)) return type ? 87 : 1060;
+    int guard=enter(now()+3000);
+    if (guard<0) return 1055;
+    Slot *s=lookup(name,guard,false);
+    bool on=s && s->status.pid;
+    leave(&guard);
+    return on ? 1056 : start(c,name,&none,false,now()+30000);
+}
+u32 svc_driver_stop(Cpu *c, const char *name) {
+    u8 out[36];
+    int guard AUTO(leave)=enter(now()+3000);
+    if (guard<0) return 1055;
+    Slot *s=lookup(name,guard,false);
+    if (!s || !(s->status.type&3)) return 1062;
+    return control_slot(c,s,&guard,1,out,false) ? 0 : get_err(c);
+}
+int svc_driver_step(u32 state, u32 accepted, u32 error, const char *path, u32 size) {
+    int guard AUTO(leave)=enter(now()+3000);
+    if (guard<0) return 0;
+    for (Slot *s=slots;s<slots+SLOTS;s++) if (*s->name && s->status.pid==(u32)getpid() && s->status.type&3) {
+        if (path) { memcpy(s->args,&size,4); snprintf(s->args+4,sizeof s->args-4,"%s",path); }
+        int cmd=(int)s->command;
+        if (state==STOPPED) { s->ack=s->serial; s->result=0; stopped(s,error); }
+        else if (state) { s->status.state=state; s->status.accepted=accepted; s->status.hint=0; if (cmd) { s->ack=s->serial; s->result=0; s->command=0; } }
+        return cmd;
+    }
+    return -1;
+}
+int drv_running(KernelModule *out, int max);
+int drv_running(KernelModule *out, int max) {
+    int n=0, guard AUTO(leave)=opt_on(OPT_DRIVER) ? enter(now()+3000) : -1;
+    if (guard<0) return 0;
+    u64 at=0xFFFFF80200000000ull;
+    for (Slot *s=slots;s<slots+SLOTS && n<max;s++) {
+        if (!*s->name || !(s->status.type&3) || !s->status.pid) continue;
+        refresh(s);
+        if (s->status.state!=RUNNING) continue;
+        KernelModule *m=out+n++;
+        *m=(KernelModule){ .base=at, .loads=1 };
+        memcpy(&m->size,s->args,4);
+        snprintf(m->path,sizeof m->path,"\\??\\%.290s",s->args+4);
+        at+=(m->size+0x1fffff)&~0xfffffull;
+    }
+    return n;
+}
+bool drv_service(int row, char *name, char *path, u32 *state, u32 *start_, u32 *type);
+bool drv_service(int row, char *name, char *path, u32 *state, u32 *start_, u32 *type) {
+    int guard AUTO(leave)=enter(now()+3000);
+    if (guard<0) return false;
+    STRING(names,svc_names());
+    EACH(n,names) {
+        u32 t=number(n,"Type");
+        if (!(t&3) || row--) continue;
+        Slot *s=lookup(n,guard,false);
+        STRING(image,readstr(n,"ImagePath",""));
+        snprintf(name,300,"%s",n);
+        snprintf(path,300,"%s",image);
+        *state=s && s->status.state ? s->status.state : STOPPED; *start_=number(n,"Start"); *type=t;
+        return true;
+    }
+    return false;
+}
 
 // Chỉ tiến trình có hồ sơ khớp với phiên khởi động mới nhận được lệnh.
 typedef struct { Slot *slot; u64 handler,context; bool ex; } Dispatcher;

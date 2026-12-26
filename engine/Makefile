@@ -13,12 +13,12 @@ W32CXX ?= i686-w64-mingw32-g++-posix
 WCXX   ?= $(shell command -v x86_64-w64-mingw32-g++-posix || echo x86_64-w64-mingw32-g++)
 FLAGS   = -std=gnu11 -O2 -g -Wall -Wextra -ffp-contract=off -I../core -MMD -MP
 SRC     = main run pe decode interp x87 jit toi_uu dieu_phoi bo_nho nt_core nt_nls nt_nls_tab nt_crt nt_crt_stdio nt_thread nt_seh nt_shared nt_user nt_ban nt_gdi nt_gui screen \
-          nt_proc nt_dichvu nt_msi_goi nt_msi_sql nt_msi nt_com nt_net nt_snd snd nt_vk $(basename $(wildcard d3d_*.c nt_dxgi.c nt_d3d*.c gl_*.c nt_gl*.c nt_mf*.c mf_*.c nt_dinput.c nt_xaudio.c nt_d2d.c nt_dwrite.c nt_wic.c nt_gdiplus.c nt_wow*.c x86_32*.c jit_*.c nt_them*.c nt_ddraw.c nt_msvcp*.c nt_omp.c nt_dstorage.c))
+          nt_proc nt_dichvu nt_msi_goi nt_msi_sql nt_msi nt_com nt_net nt_snd snd nt_vk $(basename $(wildcard d3d_*.c nt_dxgi.c nt_d3d*.c gl_*.c nt_gl*.c nt_mf*.c mf_*.c nt_dinput.c nt_xaudio.c nt_d2d.c nt_dwrite.c nt_wic.c nt_gdiplus.c nt_wow*.c x86_32*.c jit_*.c nt_them*.c nt_driver*.c nt_ddraw.c nt_msvcp*.c nt_omp.c nt_dstorage.c))
 X64     = $(SRC:%=$(OUT)/x64/%.o) $(OUT)/x64/nhip.o
 ARM     = $(SRC:%=$(OUT)/arm64/%.o) $(OUT)/arm64/nhip.o
-GUEST   = hello crt files sys threads seh gui khoi cpu toan proc ban com sec dichvu msi net snd chu dialog hlsl dxgi do mf pad gdip gl ram nhan2 thietbi cuaso2 mang2 nls tls0 kin
+GUEST   = hello crt files sys threads seh gui khoi cpu toan proc ban com sec dichvu msi net snd chu dialog hlsl dxgi do mf pad gdip gl ram nhan2 thietbi driver kmdf cuaso2 mang2 nls tls0 kin
 VKGUEST = vkinfo vkcube d3d11cube d3d11luong d3d12cube d3d9cube d9 d10 d11 d12 d8 d3dx d2d luoi dstorage
-W32     = w32_crt w32_gui w32_thr w32_use d9_32 d8_32 d3dx_32 hlsl_32 dialog_32 msi_32 files_32 luoi_32 threads_32 gl_32 gdip_32 chu_32 d10_32 d11_32 mf_32 snd_32 com_32 # EXE 32 bit, cần gcc-mingw-w64-i686 và g++-mingw-w64-i686
+W32     = w32_crt w32_gui w32_thr w32_use d9_32 d8_32 d3dx_32 hlsl_32 dialog_32 msi_32 files_32 luoi_32 threads_32 gl_32 gdip_32 chu_32 d10_32 d11_32 mf_32 snd_32 com_32 driver_32 # EXE 32 bit, cần gcc-mingw-w64-i686 và g++-mingw-w64-i686
 
 all: $(OUT)/vigil-run
 arm64: $(OUT)/vigil-run-arm64
@@ -67,6 +67,8 @@ LIBS_d3dx    = -ld3d9 -lgdi32 -luser32
 LIBS_d2d     = -lwindowscodecs -ld2d1 -ldwrite -ld3d11 -ldxgi -ldxguid -lole32 -loleaut32 -luuid -lgdi32
 LIBS_do      = -lwinmm
 LIBS_ram     = -lpsapi
+LIBS_kmdf    = -ladvapi32
+LIBS_driver  = -ladvapi32 -lpsapi -lntdll
 LIBS_thietbi = -lsetupapi -lcfgmgr32 -lws2_32 -lntdll -lpsapi -lole32 -loleaut32 -lwbemuuid
 LIBS_nhan2   = -ladvapi32
 LIBS_cuaso2  = -w -loleaut32 -lole32 -lshlwapi -lshell32 -lpropsys -lcomctl32 -lgdi32 -luser32 -luuid
@@ -82,6 +84,22 @@ $(OUT)/guest/%.exe: guest/%.c | $(OUT)/guest
 	$(WCC) -O2 -static -s -o $@ $< $(LIBS_$*)
 $(OUT)/guest/%.exe: guest/%.cpp | $(OUT)/guest
 	$(WCXX) -O2 -static -s -o $@ $< $(LIBS_$*)
+# driver mẫu .sys (ứng dụng tự viết, chạy trong máy chủ driver của engine); thieu.sys gọi một hàm nhân mà engine không có
+$(OUT)/guest/driver.exe: guest/driver.c guest/driver/mau.h $(OUT)/guest/mau.sys $(OUT)/guest/thieu.sys | $(OUT)/guest
+	$(WCC) -O2 -static -s -o $@ $< $(LIBS_driver)
+$(OUT)/guest/mau.sys: guest/driver/mau.c guest/driver/mau.h | $(OUT)/guest
+	$(SYSCC) -o $@ $< $(SYSLIB)
+$(OUT)/guest/thieu.sys: guest/driver/mau.c guest/driver/mau.h | $(OUT)/guest
+	$(SYSCC) -DTHIEU -o $@ $< $(SYSLIB)
+$(OUT)/guest/kmdf.exe: guest/kmdf.c guest/driver/mau.h guest/driver/kmdf.c | $(OUT)/guest
+	printf 'LIBRARY WDFLDR.SYS\nEXPORTS\nWdfVersionBind\nWdfVersionUnbind\n' > $(OUT)/guest/wdfldr.def
+	x86_64-w64-mingw32-dlltool -d $(OUT)/guest/wdfldr.def -l $(OUT)/guest/libwdfldr.a
+	$(SYSCC) -o $(OUT)/guest/kmdf.sys guest/driver/kmdf.c $(OUT)/guest/libwdfldr.a $(SYSLIB)
+	$(SYSCC) -DFN_COUNT=396 -o $(OUT)/guest/kmdf9.sys guest/driver/kmdf.c $(OUT)/guest/libwdfldr.a $(SYSLIB)
+	$(WCC) -O2 -static -s -o $@ $< $(LIBS_kmdf)
+SYSCC = $(WCC) -O2 -Wall -Wno-multichar -Wno-unknown-pragmas -Wno-array-bounds -isystem /usr/x86_64-w64-mingw32/include/ddk -shared -nostdlib -s -Wl,--subsystem,native,--entry,DriverEntry,--image-base,0x140000000,--dynamicbase,--exclude-all-symbols
+SYSLIB = -lntoskrnl -lhal -lgcc
+$(OUT)/guest/driver_32.exe: $(OUT)/guest/driver.exe
 w32: $(W32:%=$(OUT)/guest/%.exe)
 $(OUT)/guest/w32_crt.exe: guest/w32_crt.c | $(OUT)/guest
 	$(W32CC) -O2 -static -s -o $@ $<
