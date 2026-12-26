@@ -2,6 +2,8 @@
 // Tất cả đổ về bộ trộn chung của snd.c. Mã Windows (callback) chỉ chạy trên luồng tạo bằng thread_start_host.
 #define _GNU_SOURCE
 #include "snd.h"
+#include "toi_uu.h"
+#include "snd_depth.h"
 #include <ctype.h>
 #include <errno.h>
 #include <math.h>
@@ -639,7 +641,12 @@ struct XEngine {
     bool running, quit, alive, orphan, in_pass; pthread_t thread;
     _Atomic int want;                                  // số luồng đang chờ khoá: luồng trộn nhường giữa hai giọng
     SndVoice *out; float *ring; u32 ring_n; int ring_ch; _Atomic u64 wr, rd; _Atomic u32 wake;
+    bool adaptive;
+    SoundDepth depth;
+    _Atomic unsigned target, restart;
+    unsigned session; // để cuối: Com phải ở byte 0
 };
+_Static_assert(offsetof(struct XEngine, com) == 0, "Com phải đứng đầu");
 static inline bool on_engine(XEngine *e) { return e->alive && pthread_equal(pthread_self(), e->thread); }
 static void enter(XEngine *e) { atomic_fetch_add(&e->want, 1); LOCK(e->mu); atomic_fetch_sub(&e->want, 1); }
 static void x_call(XEngine *e, void *obj, int slot, int n, const u64 *a) { UNLOCK(e->mu); com_call(obj, slot, n, a); LOCK(e->mu); }
@@ -966,6 +973,16 @@ static int engine_fill(void *who, float *out, int n, int rate, int ch) { // lu�
     const u64 rd = atomic_load_explicit(&e->rd, RELAXED), have = atomic_load_explicit(&e->wr, memory_order_acquire) - rd;
     const int k = have < (u64)n ? (int)have : n;
     for (int i = 0; i < k; i++) memcpy(out + i * ch, e->ring + (rd + (u64)i) % e->ring_n * (u64)ch, sizeof(float) * (size_t)ch);
+    if (e->adaptive) {
+        unsigned session = atomic_load_explicit(&e->restart, memory_order_acquire);
+        if (session != e->session) {
+            e->session = session;
+            e->depth = (SoundDepth){ .depth = 2 };
+        }
+        if (sound_step(&e->depth, (unsigned)k, (unsigned)n, (unsigned)rate))
+            opt_count(OPT_SYNC_AUDIO, (u32)(n - k));
+        atomic_store_explicit(&e->target, e->depth.depth, RELAXED);
+    }
     atomic_store_explicit(&e->rd, rd + (u64)k, memory_order_release);
     futex_kick(&e->wake);
     return k;
@@ -1000,7 +1017,7 @@ static void engine_main(void *arg) {
         if (!e->running || !e->master) { // máy đứng: vẫn trả các khối vừa bị xả
             for (XVoice *v = pin(e->voices); v; v = pin_next(v)) if (v->kind == X_SOURCE) drop_flushed(v);
             if (!e->quit && (!e->running || !e->master)) cond_wait_ms(&e->cv, &e->mu, 50);
-        } else if (atomic_load(&e->wr) - atomic_load(&e->rd) >= 2u * (u32)e->master->frames) { UNLOCK(e->mu); futex_sleep(&e->wake, w, 50000000); LOCK(e->mu); }
+        } else if (atomic_load(&e->wr) - atomic_load(&e->rd) >= (e->adaptive ? atomic_load_explicit(&e->target, RELAXED) : 2u) * (u32)e->master->frames) { UNLOCK(e->mu); futex_sleep(&e->wake, w, 50000000); LOCK(e->mu); }
         else engine_pass(e);
     }
     e->alive = false;
@@ -1327,6 +1344,10 @@ F(xa_master) { // (*giọng, số kênh, tần số, cờ, thiết bị, hiệu 
     enter(e);
     e->ring_n = (u32)v->frames * 8; e->ring_ch = v->out_ch; e->ring = calloc((size_t)e->ring_n * (size_t)e->ring_ch, sizeof(float));
     atomic_store(&e->wr, 0); atomic_store(&e->rd, 0);
+    if (e->adaptive) {
+        atomic_store(&e->target, 2);
+        atomic_fetch_add(&e->restart, 1);
+    }
     e->out = e->ring ? snd_open(engine_fill, e, v->frames * 100, e->ring_ch) : NULL;
     e->master = v;
     const bool ok = e->out != NULL;
@@ -1338,6 +1359,10 @@ F(xa_master) { // (*giọng, số kênh, tần số, cờ, thiết bị, hiệu 
 }
 static u32 engine_run(XEngine *e, bool on) {
     enter(e);
+    if (e->adaptive && on && !e->running) {
+        atomic_store(&e->target, 2);
+        atomic_fetch_add(&e->restart, 1);
+    }
     e->running = on;
     if (e->out) { if (on) snd_start(e->out); else snd_stop(e->out); }
     pthread_cond_broadcast(&e->cv);
@@ -1414,6 +1439,7 @@ static u32 engine_new(int ver, u64 *out) {
     if (!e) return E_OUTOFMEMORY;
     com_init(&e->com, ver == 27 ? xa27_faces : ver == 28 ? xa28_faces : xa29_faces, engine_release);
     pthread_mutex_init(&e->mu, NULL); cond_mono(&e->cv);
+    e->adaptive = opt_on(OPT_SYNC_AUDIO);
     e->ver = ver; e->running = true;
     e->alive = true;                                    // trước khi luồng chạy, để Release sớm vẫn chờ nó
     if (!thread_start_host(engine_main, e)) { free(e); return E_OUTOFMEMORY; }

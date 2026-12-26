@@ -323,16 +323,24 @@ static void wav_write(const float *x, int n) {
 }
 
 static void sleep_until(u64 t) { const struct timespec s = { (time_t)(t / 1000000000u), (long)(t % 1000000000u) }; while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &s, NULL) == EINTR) {} }
-// Đồng hồ câm: trộn đúng 480 khung mỗi 10 ms. Về khi đã im 2 giây, hoặc khi stop thành true
-static void run_clock(const _Atomic bool *stop, u64 longest) {
+typedef struct { _Atomic bool done, ready; } Opening;
+// Khi mở loa, giữ nhịp tới lúc cả luồng mở và lượt lấy đầu tiên đều xong.
+static u64 run_clock(const Opening *opening, u64 longest) {
     float out[SND_BLOCK * 2];
     const u64 period = 1000000000ull * SND_BLOCK / SND_RATE, start = snd_now();
-    u64 next = start, quiet = start;
-    while (!(stop && atomic_load(stop))) {
+    u64 next = start, quiet = start, deadline = 0;
+    for (;;) {
         const u64 now = snd_now();
-        if (atomic_load(&voices_on)) quiet = now;
-        else if (now - quiet > 2000000000u) return;
-        if (longest && now - start > longest) return;
+        if (opening) {
+            if (atomic_load(&opening->done)) {
+                if (!deadline) deadline = now + 1000000000u;
+                if (atomic_load(&opening->ready) || now >= deadline) return next;
+            }
+        } else {
+            if (atomic_load(&voices_on)) quiet = now;
+            else if (now - quiet > 2000000000u) return next;
+            if (longest && now - start >= longest) return next;
+        }
         if (now > next + 200000000u) { atomic_fetch_add(&st_late, 1); next = now; } // tiến trình vừa bị dừng: bỏ quãng đó, không phát bù
         if (now < next) { sleep_until(next); continue; }
         mix_block(out, SND_BLOCK);
@@ -428,13 +436,13 @@ static bool aa_load(void) {
     return true;
 }
 // Máy mất tới hơn 200 ms mới mở xong loa. Trong lúc đó đồng hồ câm chạy thay, nếu không vị trí phát mà game đọc sẽ đứng im.
-static _Atomic bool aa_ready;
+static Opening aa_opening;
 static AAudioStream *aa_new;
 static aaudio_data_callback_result_t aa_data(AAudioStream *s, void *who, void *out, i32 n) {
     (void)s; (void)who;
     ring_read(out, n);
     atomic_fetch_add(&aa_calls, 1);
-    atomic_store(&aa_ready, true);
+    atomic_store(&aa_opening.ready, true);
     return AAUDIO_CALLBACK_RESULT_CONTINUE;
 }
 static void aa_error(AAudioStream *s, void *who, aaudio_result_t e) { (void)s; (void)who; (void)e; atomic_store(&aa_broken, true); } // không được đóng luồng ở đây: luồng tiếng của engine sẽ mở lại
@@ -465,23 +473,29 @@ static void *aa_opener(void *arg) {
     extern void role_worker(void) __attribute__((weak)); if (role_worker) role_worker();
     static const int tries[][2] = { { AAUDIO_SHARING_MODE_EXCLUSIVE, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY }, { AAUDIO_SHARING_MODE_SHARED, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY }, { AAUDIO_SHARING_MODE_SHARED, AAUDIO_PERFORMANCE_MODE_NONE } };
     AAudioStream *s = NULL; (void)arg;
-    for (int i = 0; i < 3 && !s; i++) s = aa_open(tries[i][0], tries[i][1]);
+    if (aa_load()) for (int i = 0; i < 3 && !s; i++) s = aa_open(tries[i][0], tries[i][1]);
     if (s) aa.setBuffer(s, aa.burst(s) * aa_bursts);
     if (s && aa.start(s) != AAUDIO_OK) { aa.close(s); s = NULL; }
-    aa_new = s; if (!s) atomic_store(&aa_ready, true);
+    aa_new = s;
+    if (!s) atomic_store(&aa_opening.ready, true);
+    atomic_store(&aa_opening.done, true);
     return NULL;
 }
 static bool run_aaudio(void) { // false: máy không mở được
     ring_reset();
-    atomic_store(&aa_broken, false); atomic_store(&aa_ready, false); aa_new = NULL;
+    atomic_store(&aa_broken, false);
+    atomic_store(&aa_opening.ready, false);
+    atomic_store(&aa_opening.done, false);
+    atomic_store(&backend, "null");
     pthread_t t;
-    if (pthread_create(&t, NULL, aa_opener, NULL)) aa_opener(NULL);
-    else { run_clock(&aa_ready, 3000000000u); pthread_join(t, NULL); }
+    if (pthread_create(&t, NULL, aa_opener, NULL)) return false;
+    u64 next = run_clock(&aa_opening, 0);
+    pthread_join(t, NULL);
     AAudioStream *s = aa_new;
-    if (!s) return false;
+    if (!s) { sleep_until(next); return false; }
+    if (!atomic_load(&aa_opening.ready)) { aa.stop(s); aa.close(s); return false; }
     atomic_store(&backend, "aaudio");
     u64 calls = atomic_load(&aa_calls), quiet = snd_now(), moved = quiet, calm = quiet;
-    u64 next = quiet;
     int xruns = 0;
     while (!atomic_load(&aa_broken) && !atomic_load(&background)) {
         sleep_until(next);
@@ -516,7 +530,7 @@ static void *device_main(void *arg) {
         pthread_mutex_unlock(&dev_mu);
 #ifdef __ANDROID__
         const char *want = getenv("VIGIL_SOUND");
-        if (wav < 0 && !(want && !strcmp(want, "null")) && !atomic_load(&background) && aa_load()) {
+        if (wav < 0 && !(want && !strcmp(want, "null")) && !atomic_load(&background)) {
             if (run_aaudio()) { atomic_fetch_add(&st_restart, 1); continue; }
         }
         atomic_store(&backend, wav >= 0 ? "wav" : "null");

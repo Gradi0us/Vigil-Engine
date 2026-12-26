@@ -37,7 +37,6 @@ PH_GPU = 'có: ở đây GPU giả bằng CPU, không có bộ nhớ ngăn (tile
 CASES = [
     ('cpu.cache', 'mở chương trình lần thứ hai', 'crt.exe', [], 'lenh', 'arm64', 'nên: thời gian mở thật'),
     ('cpu.cache', 'mở chương trình lần thứ hai', 'crt.exe', [], 'cpu', 'arm64', 'nên: thời gian mở thật'),
-    ('cpu.nong', 'tính toán nặng (cpu.exe)', 'cpu.exe', ['1'], 'cpu', 'arm64', PH_CHIP),
     ('cpu.rao', 'heap ở 4 luồng', 'do.exe', ['heap', '3000'], 'lenh', 'arm64', PH_CHIP),
     ('cpu.ve', 'chương trình C thường (crt.exe)', 'crt.exe', [], 'lenh', 'arm64', PH_CHIP),
     ('cpu.ve', 'tính toán nặng (cpu.exe)', 'cpu.exe', ['1'], 'cpu', 'arm64', PH_CHIP),

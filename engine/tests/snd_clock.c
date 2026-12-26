@@ -8,10 +8,13 @@ static int fake_time(clockid_t id, struct timespec *t) {
     t->tv_nsec = ticks % 1000000000;
     return 0;
 }
+static int fake_sleep(clockid_t, int, const struct timespec *, struct timespec *);
+#define clock_nanosleep fake_sleep
 #define clock_gettime fake_time
 #define SND_CLOCK_TEST
 #include "../snd.c"
 #undef clock_gettime
+#undef clock_nanosleep
 
 bool wow_on = false;
 
@@ -24,6 +27,54 @@ static int fill(void *who, float *out, int n, int rate, int ch) {
         out[2*i+1] = -x;
     }
     return n;
+}
+
+static Opening opening;
+static u64 done_at, ready_at;
+static SndVoice *probe_voice;
+static int fake_sleep(clockid_t id, int flags, const struct timespec *t, struct timespec *rem) {
+    assert(id == CLOCK_MONOTONIC && flags == TIMER_ABSTIME && !rem);
+    ticks = (u64)t->tv_sec * 1000000000 + t->tv_nsec;
+    assert(ticks <= 5000000001ull);
+    assert(fabs(snd_pos(probe_voice) - (ticks - 1) * 1e-9 * SND_RATE) < 1);
+    if (ticks >= done_at) atomic_store(&opening.done, true);
+    if (ticks >= ready_at) atomic_store(&opening.ready, true);
+    return 0;
+}
+
+static void slow_open(int done_ms, int ready_ms, int expected_ms) {
+    u64 sent = 0;
+    ticks = 1;
+    done_at = ticks + done_ms * 1000000ull;
+    ready_at = ticks + ready_ms * 1000000ull;
+    atomic_store(&opening.done, false);
+    atomic_store(&opening.ready, false);
+    ring_reset();
+    atomic_store(&dev_latency, 0);
+    probe_voice = snd_open(fill, &sent, SND_RATE, 2);
+    assert(probe_voice);
+    atomic_store(&probe_voice->on, true);
+    u64 next = run_clock(&opening, 0);
+    assert(next == ticks && ticks == 1 + expected_ms * 1000000ull);
+    assert(sent == (u64)expected_ms * 48 && !ring_pending());
+    if (atomic_load(&opening.ready)) {
+        float out[2 * SND_BLOCK];
+        const u64 silent = sent;
+        for (int i = 0; i < 40; i++) {
+            ticks = next;
+            double before = snd_pos(probe_voice);
+            next += ring_tick();
+            double after = snd_pos(probe_voice);
+            assert(after >= before && after - before <= SND_BLOCK * .02 + 1);
+            ring_read(out, SND_BLOCK);
+            assert(out[0] == (float)(silent + i * SND_BLOCK + 1) / 16777216);
+            assert(sent == silent + (i + 1) * SND_BLOCK);
+        }
+    }
+    printf("open=%d callback=%d silent=%d ms total=%llu frames\n",
+           done_ms, ready_ms, expected_ms, (unsigned long long)sent);
+    atomic_store(&probe_voice->on, false);
+    snd_close(probe_voice);
 }
 
 static void simulate(int n, double speed, bool pause) {
@@ -103,6 +154,11 @@ static void stalled(void) {
 }
 
 int main(void) {
+    slow_open(210, 210, 210);
+    slow_open(215, 80, 220);
+    slow_open(80, 215, 220);
+    slow_open(3200, 3200, 3200);
+    slow_open(210, 9999, 1210);
     stalled();
     for (int i = -1; i <= 1; i++) {
         simulate(1536, 1 + .005*i, true);

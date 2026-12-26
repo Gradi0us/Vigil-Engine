@@ -347,6 +347,23 @@ int main(int argc, char **argv) {
         ID3D11Buffer *st = buf(16, 0, NULL, 0, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE); OK(ctx->Map(st, 0, D3D11_MAP_READ_WRITE, 0, &m)); ((UINT *)m.pData)[2] = 55; ctx->Unmap(st, 0); ctx->CopyResource(o, st); v = read(o); check(v[2] == 55, "ghi qua staging", v[2], 55); check(ctx->Map(o, 0, D3D11_MAP_READ, 0, &m) == E_INVALIDARG, "Map buffer DEFAULT"); REL(st); ctx->ClearState(); REL(uv); REL(s); REL(o); REL(big);
         D3D11_TEXTURE2D_DESC td = { 4, 4, 1, 1, RGBA, { 1, 0 }, D3D11_USAGE_DYNAMIC, SRV, D3D11_CPU_ACCESS_WRITE, 0 }; ID3D11Texture2D *t; OK(dev->CreateTexture2D(&td, NULL, &t)); OK(ctx->Map(t, 0, D3D11_MAP_WRITE_DISCARD, 0, &m)); for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) ((UINT *)((BYTE *)m.pData + y * m.RowPitch))[x] = 0xff000000u | (UINT)(y * 16 + x); ctx->Unmap(t, 0); want8(t, 3, 2, 0xff000023, "ảnh DYNAMIC", 0, 0); REL(t);
     }
+    if (begin("drawqueue")) {
+        Target t(16, 16); base(t.v, NULL, 16, 16);
+        set_cb(quad(-1, 1, 1, 1, 1, 1, 1, 1));
+        D3D11_QUERY_DESC desc = { D3D11_QUERY_OCCLUSION, 0 };
+        ID3D11Query *q = NULL;
+        OK(dev->CreateQuery(&desc, &q));
+        if (q) {
+            ctx->Begin(q);
+            for (int i = 0; i < 1024; i++) ctx->Draw(4, 0);
+            ctx->End(q);
+            UINT64 samples = 0;
+            if (query_result(q, &samples, sizeof samples))
+                check(samples == 65536, "đủ 1024 lượt", (double)samples, 65536);
+            want8(t.t, 3, 3, 0xffffffff, "đọc sau hàng vẽ");
+            REL(q);
+        }
+    }
     if (begin("truy vấn")) {
         Target t(16, 16); base(t.v, NULL, 16, 16); set_cb(quad(-1, 1, 1, 1, 1, 1, 1, 1)); D3D11_QUERY_DESC qd = { D3D11_QUERY_OCCLUSION, 0 }; ID3D11Query *q; OK(dev->CreateQuery(&qd, &q)); ctx->Begin(q); ctx->Draw(4, 0); ctx->End(q); UINT64 n = 0; while (ctx->GetData(q, &n, 8, 0) == S_FALSE) Sleep(0); check(n == 64, "đếm điểm ảnh", (double)n, 64); REL(q);
         qd.Query = D3D11_QUERY_TIMESTAMP_DISJOINT; ID3D11Query *dj, *t0, *t1; OK(dev->CreateQuery(&qd, &dj)); qd.Query = D3D11_QUERY_TIMESTAMP; OK(dev->CreateQuery(&qd, &t0)); OK(dev->CreateQuery(&qd, &t1)); ctx->Begin(dj); ctx->End(t0); ctx->Draw(4, 0); ctx->End(t1); ctx->End(dj); UINT64 a = 0, b = 0; D3D11_QUERY_DATA_TIMESTAMP_DISJOINT d = {}; while (ctx->GetData(dj, &d, sizeof d, 0) == S_FALSE) Sleep(0); while (ctx->GetData(t0, &a, 8, 0) == S_FALSE) Sleep(0); while (ctx->GetData(t1, &b, 8, 0) == S_FALSE) Sleep(0); check(d.Frequency > 0 && !d.Disjoint && b >= a && a, "timestamp", (double)(b - a)); REL(dj); REL(t0); REL(t1);
