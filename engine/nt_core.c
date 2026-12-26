@@ -654,7 +654,9 @@ static u32 page_prot(Region *r, u64 at) {
 // Giữ vm_mu từ lúc tra tới khi đọc xong. Không giữ con trỏ Region qua lần mở khóa.
 bool vm_smc_code(u64 at) {
     Region *r = region_at(at);
-    u32 prot = r ? page_prot(r, at) : pe_jit_prot(at);
+    // Mã trong tệp EXE/DLL không tính: nhiều game để cả .text ghi được, coi là động thì mất hết tối ưu.
+    if (!r) return false;
+    u32 prot = page_prot(r, at);
     return prot != UINT32_MAX && !(prot & PAGE_GUARD) && (prot & 0xc0);
 }
 int vm_jit_page(u64 at) {

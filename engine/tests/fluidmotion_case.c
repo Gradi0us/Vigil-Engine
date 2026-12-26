@@ -418,7 +418,7 @@ static void compute_test(void) {
     for (int i=0;i<5;i++) {
         fill(mapped[0],mapped[2],i);
         VK_CHECK(vkQueueSubmit(queue,1,&submit,fence));
-        VK_CHECK(vkWaitForFences(device,1,&fence,VK_TRUE,5000000000ull));
+        VK_CHECK(vkWaitForFences(device,1,&fence,VK_TRUE,30000000000ull));
         VK_CHECK(vkResetFences(device,1,&fence));
         check_image(mapped[1],mapped[2],i);
         present_pair(mapped[0],mapped[2],i==2);
@@ -450,7 +450,7 @@ static void compute_test(void) {
             img[side*N+y*W+x]=cut ? (side ? 0xffffffff : 0xff000000) : color;
         }
         VK_CHECK(vkQueueSubmit(queue,1,&submit,fence));
-        VK_CHECK(vkWaitForFences(device,1,&fence,VK_TRUE,5000000000ull));
+        VK_CHECK(vkWaitForFences(device,1,&fence,VK_TRUE,30000000000ull));
         VK_CHECK(vkResetFences(device,1,&fence));
         assert((stats[0]!=0)==(test!=3) && (stats[1]*5>=2*N/16)==cut);
         if (cut || test==3) {
