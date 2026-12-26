@@ -13,7 +13,6 @@
     X(WOW_BUFFER, "wow.buffer", 0, 0, "chỉ chép phần buffer Direct3D 10/11 đã đổi khi Unmap x86") \
     X(SYS_SERVICES, "he.dichvu",   0, 0, "AUTO_START") \
     X(CPU_CACHE,   "cpu.cache",    1, 0, "lưu mã đã dịch ra đĩa, lần sau khỏi dịch lại") \
-    X(CPU_HOT,     "cpu.nong",     0, 0, "dịch lại phần chạy nhiều ở luồng nền, kỹ hơn") \
     X(CPU_FENCE,   "cpu.rao",      1, 0, "bỏ rào chắn bộ nhớ ở chỗ chắc chắn không ai khác thấy") \
     X(CPU_RET,     "cpu.ve",       1, 0, "đoán sẵn chỗ về của lời gọi hàm") \
     X(CPU_FUSE,    "cpu.gop",      1, 0, "gộp nhiều lệnh x86 thành một lệnh ARM") \
@@ -63,6 +62,7 @@
     X(GPU_INDIRECT, "gpu.indirect", 0, 1, "đọc bộ đếm ExecuteIndirect ngay trên GPU") \
     X(GPU_DEDUP,   "gpu.trung",    1, 1, "bỏ trạng thái và descriptor đặt lại y như cũ") \
     X(DESK_SHARE,  "ban.chung",    0, 0, "cửa sổ của mọi tiến trình nằm chung một màn hình, thấy nhau và gửi thư cho nhau được") \
+    X(SYNC_AUDIO,  "nhip.tieng",   0, 0, "XAudio2 tăng đệm khi hụt và giảm dần khi đã êm") \
     X(SYNC_PACE,   "nhip.deu",     1, 1, "giãn đều lúc đưa khung lên màn hình") \
     X(SYNC_BUFFER, "nhip.dem",     0, 1, "thêm một khung đệm để CPU và GPU chạy gối nhau") \
     X(SYNC_PARK,   "nhip.ngu",     0, 1, "luồng quay vòng chờ thì cho ngủ, nhường nhân cho luồng có việc") \

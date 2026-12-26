@@ -2,8 +2,10 @@
 // Mỗi đối tượng có hai bộ đếm: lượt giữ của chương trình và lượt gắn trong ngữ cảnh. Hết lượt của chương trình mà còn gắn thì vẫn sống, GetX trả lại đúng con trỏ cũ.
 // D3D10 dùng chung lõi: đối tượng của thiết bị D3D10 chỉ khác bảng hàm; hàm nào cùng tham số thì dùng chung.
 #include "d3d.h"
+#include "toi_uu.h"
 #include "nt_obj.h"
 #include <sched.h>
+#include <stddef.h>
 #include <time.h>
 
 #define F(n) static u64 n(__attribute__((unused)) Cpu *c)
@@ -53,7 +55,9 @@ struct Cx {
     Ob o; Sub mt, note; GCtx *g; bool deferred, two; u32 flags, samples; // two: đang dùng bản shader trộn hai nguồn
     u32 dirty, dvb, dsh, dcb[6], dsamp[6]; u64 dsrv[6][2], duav[2]; u8 hi_srv[6], hi_uav[2]; u64 so_off[4]; // hi: số ô đầu từng được dùng
     St s; Lst *build; Qry *cut; bool cutv, asked;    // ngữ cảnh ghi sau: danh sách đang ghép, truy vấn của đoạn đang ghi. asked: có truy vấn vừa đóng, Flush phải nộp thật
+    struct DrawQueue *draws;
 };
+_Static_assert(offsetof(Cx, o) == 0, "Cx must start with the COM object");
 struct Dv { Ob o; Gam *gam; Sub mt, note, video; Dev *d; Cx *imm; u32 level, flags, except; bool d10, prot; pthread_mutex_t mu, ctx_mu; Ob *states[256]; };
 typedef struct { u32 left, top, front, right, bottom, back; } Box;
 typedef struct { u64 p; u32 row, slice; } Mapped;
@@ -96,7 +100,8 @@ static inline u64 give(void **out, void *o) { *out = o; return D3D_OK; }
 #define SLOT(dst, val) do { __typeof__(dst) *d_ = &(dst); __typeof__(dst) v_ = (val); ob_hold(v_); ob_drop(*d_); *d_ = v_; } while (0)
 
 static inline Dv *dv_of(Cpu *c) { return P(Dv, 0); }
-static inline Cx *cx_of(Cpu *c) { Ob *o = P(Ob, 0); return o->kind == K_DEV ? ((Dv *)o)->imm : (Cx *)o; } // hàm vẽ của D3D10 nằm trên thiết bị
+static void draw_wait(Cx *x);
+static inline Cx *raw_ctx(Cpu *c) { Ob *o = P(Ob, 0); return o->kind == K_DEV ? ((Dv *)o)->imm : (Cx *)o; } // hàm vẽ của D3D10 nằm trên thiết bị
 
 // ======== IUnknown, private data ========
 static u32 ob_qi(Ob *o, const Guid *id, void **out);
@@ -108,6 +113,11 @@ F(s_addref) { return ob_add(P(Sub, 0)->own); }
 F(s_release) { return ob_rel(P(Sub, 0)->own); }
 F(o_GetDevice) { Dv *d = P(Ob, 0)->dev; if (P(void *, 1)) { ob_add(d); *P(void *, 1) = d; } return 0; }
 
+static inline Cx *cx_of(Cpu *c) {
+    Cx *x = raw_ctx(c);
+    if (x->draws) draw_wait(x);
+    return x;
+}
 static void priv_free(Priv *p) { if (p->unk && *(u64 *)p->data && self) com_call(*(void **)p->data, 2, 0, NULL); free(p); }
 static u32 priv_set(Ob *o, const Guid *id, u32 size, const void *data, bool unk) {
     Priv *n = NULL;
@@ -681,7 +691,7 @@ F(km_Acquire) {
     pthread_mutex_unlock(&k->mu); return r;
 }
 F(km_Release) {
-    Ob *o = P(Sub, 0)->own; Keyed *k = ((Res *)o)->key; if (o->dev->imm) gfx_flush(o->dev->imm->g); // lệnh của thiết bị này phải vào hàng đợi trước lệnh của thiết bị kế tiếp
+    Ob *o = P(Sub, 0)->own; Keyed *k = ((Res *)o)->key; if (o->dev->imm) { draw_wait(o->dev->imm); gfx_flush(o->dev->imm->g); } // lệnh của thiết bị này phải vào hàng đợi trước lệnh của thiết bị kế tiếp
     pthread_mutex_lock(&k->mu); u32 r = k->who == o->dev ? D3D_OK : DXGI_ERROR_INVALID_CALL; if (!r) { k->who = NULL; k->key = arg(c, 1); pthread_cond_broadcast(&k->cv); } pthread_mutex_unlock(&k->mu); return r;
 }
 F(f_CreateShared) { u64 *o = P(u64, 4); if (!o) return E_INVALIDARG; *o = 0; return P(Fen, 0)->flags & 2 ? share_new(P(Ob, 0), P(u16, 3), o) : E_INVALIDARG; } // D3D11_FENCE_FLAG_SHARED
@@ -1000,10 +1010,109 @@ static bool ready_cs(Cx *x) {
     if (x->dsh >> SH_CS & 1) { gfx_shader(x->g, SH_CS, x->s.sh[SH_CS]->s); x->dsh &= ~(1u << SH_CS); }
     push_stage(x, SH_CS, 1); x->duav[1] = 0; return true;
 }
-F(c_Draw) { Cx *x = cx_of(c); if (U32(1) && ready(x)) gfx_draw(x->g, U32(1), 1, U32(2), 0); return 0; }
-F(c_DrawIndexed) { Cx *x = cx_of(c); if (U32(1) && x->s.ib && ready(x)) gfx_draw_indexed(x->g, U32(1), 1, U32(2), I32(3), 0); return 0; }
-F(c_DrawInst) { Cx *x = cx_of(c); if (U32(1) && U32(2) && ready(x)) gfx_draw(x->g, U32(1), U32(2), U32(3), U32(4)); return 0; }
-F(c_DrawIndexedInst) { Cx *x = cx_of(c); if (U32(1) && U32(2) && x->s.ib && ready(x)) gfx_draw_indexed(x->g, U32(1), U32(2), U32(3), I32(4), U32(5)); return 0; }
+// Giữ nguyên trạng thái và tài nguyên cho đến khi hoàn tất cả dãy Draw.
+typedef struct { u32 count, instances, first, start; i32 base; bool indexed; } DrawJob;
+enum { DRAW_CAP = 128 };
+typedef struct DrawQueue {
+    pthread_mutex_t mu;
+    pthread_cond_t wake, done;
+    pthread_t worker;
+    DrawJob jobs[DRAW_CAP];
+    unsigned head, count;
+    bool stop, warm;
+} DrawQueue;
+static void draw_run(Cx *x, DrawJob j) {
+    if (j.indexed) gfx_draw_indexed(x->g, j.count, j.instances, j.first, j.base, j.start);
+    else gfx_draw(x->g, j.count, j.instances, j.first, j.start);
+}
+static void *draw_main(void *arg) {
+    Cx *x = arg;
+    DrawQueue *q = x->draws;
+    pthread_mutex_lock(&q->mu);
+    for (;;) {
+        while (!q->count && !q->stop) pthread_cond_wait(&q->wake, &q->mu);
+        if (!q->count) break;
+        DrawJob j = q->jobs[q->head];
+        pthread_mutex_unlock(&q->mu);
+        draw_run(x, j);
+        pthread_mutex_lock(&q->mu);
+        q->head = (q->head + 1) % DRAW_CAP;
+        if (!--q->count) q->warm = false;
+        pthread_cond_broadcast(&q->done);
+    }
+    pthread_mutex_unlock(&q->mu);
+    return NULL;
+}
+static void draw_wait(Cx *x) {
+    DrawQueue *q = x->draws;
+    if (!q) return;
+    pthread_mutex_lock(&q->mu);
+    while (q->count) pthread_cond_wait(&q->done, &q->mu);
+    q->warm = false;
+    pthread_mutex_unlock(&q->mu);
+}
+static void draw_close(Cx *x) {
+    DrawQueue *q = x->draws;
+    if (!q) return;
+    pthread_mutex_lock(&q->mu);
+    q->stop = true;
+    pthread_cond_signal(&q->wake);
+    pthread_mutex_unlock(&q->mu);
+    pthread_join(q->worker, NULL);
+    pthread_cond_destroy(&q->done);
+    pthread_cond_destroy(&q->wake);
+    pthread_mutex_destroy(&q->mu);
+    free(q); x->draws = NULL;
+}
+static void draw_open(Cx *x) {
+    DrawQueue *q = calloc(1, sizeof *q);
+    if (!q) return;
+    if (pthread_mutex_init(&q->mu, NULL)) goto fail;
+    if (pthread_cond_init(&q->wake, NULL)) goto mutex;
+    if (pthread_cond_init(&q->done, NULL)) goto wake;
+    x->draws = q;
+    if (!pthread_create(&q->worker, NULL, draw_main, x)) return;
+    x->draws = NULL;
+    pthread_cond_destroy(&q->done);
+wake:
+    pthread_cond_destroy(&q->wake);
+mutex:
+    pthread_mutex_destroy(&q->mu);
+fail:
+    free(q);
+}
+static u64 submit_draw(Cpu *c, bool indexed, bool instanced) {
+    Cx *x = raw_ctx(c);
+    u32 count = U32(1), instances = instanced ? U32(2) : 1;
+    if (!count || !instances || (indexed && !x->s.ib)) return 0;
+    DrawJob j = { count, instances, U32(2 + instanced), instanced ? U32(4 + indexed) : 0,
+                  indexed ? I32(3 + instanced) : 0, indexed };
+    DrawQueue *q = x->draws;
+    if (!q || x->s.pred) {
+        if (ready(x)) draw_run(x, j);
+        return 0;
+    }
+    pthread_mutex_lock(&q->mu);
+    while (q->count == DRAW_CAP) pthread_cond_wait(&q->done, &q->mu);
+    if (!q->warm) {
+        pthread_mutex_unlock(&q->mu);
+        if (!ready(x)) return 0;
+        draw_run(x, j);
+        pthread_mutex_lock(&q->mu);
+        q->warm = true;
+        opt_count(OPT_GPU_THREAD, 0);
+    } else {
+        q->jobs[(q->head + q->count) % DRAW_CAP] = j;
+        if (!q->count++) pthread_cond_signal(&q->wake);
+        opt_count(OPT_GPU_THREAD, 1);
+    }
+    pthread_mutex_unlock(&q->mu);
+    return 0;
+}
+F(c_Draw) { return submit_draw(c, false, false); }
+F(c_DrawIndexed) { return submit_draw(c, true, false); }
+F(c_DrawInst) { return submit_draw(c, false, true); }
+F(c_DrawIndexedInst) { return submit_draw(c, true, true); }
 F(c_DrawAuto) { Cx *x = cx_of(c); if (x->s.vb[0].b && ready(x)) gfx_draw_auto(x->g); return 0; }
 static u64 draw_ind(Cpu *c, bool idx) { Cx *x = cx_of(c); Res *r = P(Res, 1); u32 off = U32(2); if (r && r->b && !(off & 3) && (u64)off + (idx ? 20 : 16) <= r->w && (!idx || x->s.ib) && ready(x)) gfx_draw_indirect(x->g, r->b, off, idx); return 0; }
 F(c_DrawInd) { return draw_ind(c, false); }
@@ -1013,6 +1122,7 @@ F(c_DispatchInd) { Cx *x = cx_of(c); Res *r = P(Res, 1); u32 off = U32(2); if (r
 
 // ======== Map, chép, xóa ========
 static u32 map_res(Cx *x, Res *r, u32 sub, u32 type, u32 flags, Mapped *m) {
+    if (x->draws) draw_wait(x);
     if (m) *m = (Mapped){ 0 };
     if (!r || !m || type < 1 || type > 5 || flags & ~0x100000u || (type > 3 && flags) || sub >= r->mips * r->layers) return E_INVALIDARG;
     if (r->usage == U_DYNAMIC) { if (type < 4 || (type == 5 && r->t)) return E_INVALIDARG; }
@@ -1031,6 +1141,7 @@ static u32 map_res(Cx *x, Res *r, u32 sub, u32 type, u32 flags, Mapped *m) {
     m->p = (u64)p; return D3D_OK;
 }
 static void unmap_res(Cx *x, Res *r, u32 sub) {
+    if (x->draws) draw_wait(x);
     if (!r || (r->usage != U_DYNAMIC && r->usage != U_STAGING) || sub >= r->mips * r->layers) return;
     if (r->uv) {
         if (!r->flat || r->flat_how == 1) return;
@@ -1038,8 +1149,8 @@ static void unmap_res(Cx *x, Res *r, u32 sub) {
         return;
     }
     if (r->b) gfx_unmap_buf(x->g, r->b); else gfx_unmap_tex(x->g, r->t, sub_mip(r, sub), sub_layer(r, sub)); }
-F(c_Map) { return map_res(cx_of(c), P(Res, 1), U32(2), U32(3), U32(4), P(Mapped, 5)); }
-F(c_Unmap) { unmap_res(cx_of(c), P(Res, 1), U32(2)); return 0; }
+F(c_Map) { return map_res(raw_ctx(c), P(Res, 1), U32(2), U32(3), U32(4), P(Mapped, 5)); }
+F(c_Unmap) { unmap_res(raw_ctx(c), P(Res, 1), U32(2)); return 0; }
 F(b10_Map) { Mapped m; u32 r = map_res(P(Ob, 0)->dev->imm, P(Res, 0), 0, U32(1), U32(2), &m); if (P(u64, 3)) *P(u64, 3) = m.p; return r; }
 F(b10_Unmap) { unmap_res(P(Ob, 0)->dev->imm, P(Res, 0), 0); return 0; }
 F(t10_Unmap) { unmap_res(P(Ob, 0)->dev->imm, P(Res, 0), U32(1)); return 0; }
@@ -1086,7 +1197,7 @@ static u64 update(Cx *x, Res *d, u32 sub, const Box *b, const void *p, u32 row, 
     return 0;
 }
 F(c_Update) { Cx *x = cx_of(c); return x->s.pred && skipped(x) ? 0 : update(x, P(Res, 1), U32(2), P(Box, 3), P(void, 4), U32(5), U32(6)); } // dst, sub, box, data, row, slice
-F(d_WriteSub) { Dv *d = dv_of(c); if (d->prot) pthread_mutex_lock(&d->ctx_mu); update(d->imm, P(Res, 1), U32(2), P(Box, 3), P(void, 4), U32(5), U32(6)); if (d->prot) pthread_mutex_unlock(&d->ctx_mu); return 0; }
+F(d_WriteSub) { Dv *d = dv_of(c); if (d->prot) pthread_mutex_lock(&d->ctx_mu); draw_wait(d->imm); update(d->imm, P(Res, 1), U32(2), P(Box, 3), P(void, 4), U32(5), U32(6)); if (d->prot) pthread_mutex_unlock(&d->ctx_mu); return 0; }
 static void read_sub(Cx *x, u8 *to, u32 row, u32 slice, Res *s, u32 sub, const Box *b) {
     if (!to || !s || !s->t || s->samples > 1 || s->bind & B_DS || sub >= s->mips * s->layers) return;
     u32 m = sub_mip(s, sub), w = mip_of(s->w, m), h = mip_of(s->h, m), z = mip_of(s->d, m), bw = s->f->bw, bh = s->f->bh; VkOffset3D at = { 0, 0, 0 }; VkExtent3D e = { w, h, z };
@@ -1096,7 +1207,7 @@ static void read_sub(Cx *x, u8 *to, u32 row, u32 slice, Res *s, u32 sub, const B
     if (gfx_map_tex(x->g, t, 0, 0, 0, false, &p, &r, &sl) && p) { u32 n = (e.width + bw - 1) / bw * s->f->bytes; for (u32 k = 0; k < e.depth; k++) for (u32 y = 0; y < (e.height + bh - 1) / bh; y++) memcpy(to + (u64)k * slice + (u64)y * row, (u8 *)p + (u64)k * sl + (u64)y * r, n); gfx_unmap_tex(x->g, t, 0, 0); }
     gtex_free(t);
 }
-F(d_ReadSub) { Dv *d = dv_of(c); if (d->prot) pthread_mutex_lock(&d->ctx_mu); read_sub(d->imm, P(u8, 1), U32(2), U32(3), P(Res, 4), U32(5), P(Box, 6)); if (d->prot) pthread_mutex_unlock(&d->ctx_mu); return 0; } // dst, row, slice, src, sub, box
+F(d_ReadSub) { Dv *d = dv_of(c); if (d->prot) pthread_mutex_lock(&d->ctx_mu); draw_wait(d->imm); read_sub(d->imm, P(u8, 1), U32(2), U32(3), P(Res, 4), U32(5), P(Box, 6)); if (d->prot) pthread_mutex_unlock(&d->ctx_mu); return 0; } // dst, row, slice, src, sub, box
 F(c_DiscardRes) { Res *r = P(Res, 1); if (r && r->t) gfx_discard(cx_of(c)->g, r->t, NULL); return 0; }
 F(c_DiscardView) { View *v = P(View, 1); if (v && v->res->t) gfx_discard(cx_of(c)->g, NULL, v->v); return 0; }
 F(c_DiscardView1) { View *v = P(View, 1); if (v && v->res->t && !U32(3)) gfx_discard(cx_of(c)->g, NULL, v->v); return 0; } // có khung: chỉ bỏ một phần, giữ cả ảnh là đúng
@@ -1207,6 +1318,7 @@ static Cx *make_ctx(Dv *d, bool deferred, u32 flags) {
     Cx *x = ob_new(d, sizeof *x, K_CTX, deferred); if (!x) return NULL;
     x->mt = (Sub){ vt_mt, &x->o }; x->note = (Sub){ vt_note, &x->o }; x->deferred = deferred; x->flags = flags; st_default(&x->s);
     if (!(x->g = deferred ? gfx_deferred(d->d) : gfx_new(d->d))) { ob_rel(x); return NULL; }
+    if (!deferred && !d->d10 && opt_on(OPT_GPU_THREAD)) draw_open(x);
     x->o.vt = vt_ctx[d->prot && !deferred]; cx_dirty_all(x); return x;
 }
 F(d_CreateDeferred) { void **out = P(void *, 2); if (out) *out = NULL; if (U32(1)) return E_INVALIDARG; if (dv_of(c)->flags & 1) return DXGI_ERROR_INVALID_CALL; if (!out) return D3D_FALSE; return (*out = make_ctx(dv_of(c), true, 0)) ? D3D_OK : E_OUTOFMEMORY; }
@@ -1640,7 +1752,7 @@ static void ob_destroy(Ob *o) {
     while (o->priv) { Priv *p = o->priv; o->priv = p->next; priv_free(p); }
     switch (o->kind) {
     case K_DEV: dv_free((Dv *)o); return;
-    case K_CTX: { Cx *x = (Cx *)o; st_release(&x->s); ob_drop(x->cut); if (x->build) ob_rel(x->build); if (o->next) ob_drop(o->next); if (x->g) { if (!x->deferred) gfx_finish(x->g); gfx_free(x->g); } break; }
+    case K_CTX: { Cx *x = (Cx *)o; draw_close(x); st_release(&x->s); ob_drop(x->cut); if (x->build) ob_rel(x->build); if (o->next) ob_drop(o->next); if (x->g) { if (!x->deferred) gfx_finish(x->g); gfx_free(x->g); } break; }
     case K_BUF: case K_TEX1: case K_TEX2: case K_TEX3: { Res *r = (Res *)o; if (r->share) share_gone(o); if (r->from) ob_drop(r->from); else { if (r->b) gbuf_free(r->b); if (r->t) gtex_free(r->t); free(r->flat); if (r->uv) ob_drop(r->uv); } if (r->key && atomic_fetch_sub(&r->key->ref, 1) == 1) { pthread_mutex_destroy(&r->key->mu); pthread_cond_destroy(&r->key->cv); free(r->key); } break; }
     case K_SRV: case K_UAV: case K_RTV: case K_DSV: { View *v = (View *)o; if (v->v) gview_free(v->v); if (v->counter) gbuf_free(v->counter); ob_drop(v->res); break; }
     case K_LINK: class_free(((Link *)o)->info); break;
@@ -1662,6 +1774,7 @@ static Dv *devs[64]; static pthread_mutex_t devs_mu = PTHREAD_MUTEX_INITIALIZER;
 extern void dxgi_unwrap_device(void *d3d_device) __attribute__((weak)); // nt_dxgi.c: bỏ IDXGIDevice đi kèm
 static void dv_free(Dv *d) {
     if (dxgi_unwrap_device) dxgi_unwrap_device(d);
+    if (d->imm) draw_close(d->imm);
     gam_free(d->gam); if (d->imm) { Cx *x = d->imm; d->imm = NULL; ob_drop(x); }
     pthread_mutex_lock(&devs_mu); for (int k = 0; k < 64; k++) if (devs[k] == d) devs[k] = NULL; pthread_mutex_unlock(&devs_mu);
     pthread_mutex_destroy(&d->mu); pthread_mutex_destroy(&d->ctx_mu); free(d);
@@ -1774,6 +1887,7 @@ static GTex *gamma_pass(Dv *d, Res *r, const float *lut, u32 serial) { // NULL: 
 static u32 px_present(void *device, void *back, Swap *s, int interval, u32 flags) {
     Dv *d = device; Res *r = back; if (!r || !r->t || flags & 1) return 0; // cờ TEST: chỉ hỏi thử
     if (d->prot) LOCK_MU(d);
+    draw_wait(d->imm);
     u32 serial = 0; const float *lut = dxgi_gamma ? dxgi_gamma(&serial) : NULL; GTex *t = lut ? gamma_pass(d, r, lut, serial) : NULL;
     u32 e = gfx_present(d->imm->g, s, t ? t : r->t, interval);
     if (d->prot) pthread_mutex_unlock(&d->ctx_mu);

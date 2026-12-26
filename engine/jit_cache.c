@@ -128,7 +128,7 @@ static void put(Store *f, u32 at) { // bản ghi sau thay bản ghi trước c�
 static bool sane(const Head *h, u64 left) {
     if (h->magic != MAGIC || h->check != head_check(h) || h->size > left || h->size & 15) return false;
     u64 need = sizeof *h + (u64)h->bytes + h->nspan * sizeof(CacheSpan) + h->nfix * sizeof(CacheFix) + h->nlink * sizeof(CacheLink);
-    return need <= h->size && !(h->bytes & 7) && h->tso <= ODD && h->slots <= h->bytes;
+    return !(h->pad & 7) && need + h->pad <= h->size && !(h->bytes & 7) && h->tso <= ODD && h->slots <= h->bytes;
 }
 static bool file_open(Store *f) {
     u64 k = cache_hash(setup, &f->base, 16);                    // địa chỉ nạp và cỡ
@@ -186,8 +186,8 @@ bool cache_find(u64 rip, u32 tso_, bool (*readable)(u64), Cached *o) {
     if (!at) return false;
     const Head *h = (const Head *)(f->map + at - 1); const u8 *p = (const u8 *)(h + 1); u64 s;
     if (!sane(h, f->room - (at - 1))) return false;             // tệp có thể bị người khác sửa sau khi đọc mục lục
-    *o = (Cached){ .rip = rip, .code = p, .bytes = h->bytes, .hot = h->hot, .slots = h->slots, .nslot = h->nslot, .nspan = h->nspan, .nfix = h->nfix, .nlink = h->nlink, .tso = h->tso, .odd = h->odd };
-    o->span = (const CacheSpan *)(p + h->bytes); o->fix = (const CacheFix *)(o->span + h->nspan); o->link = (const CacheLink *)(o->fix + h->nfix);
+    *o = (Cached){ .rip = rip, .fd = f->fd, .offset = (u32)(p - f->map) + h->pad, .code = p + h->pad, .bytes = h->bytes, .hot = h->hot, .slots = h->slots, .nslot = h->nslot, .nspan = h->nspan, .nfix = h->nfix, .nlink = h->nlink, .tso = h->tso, .odd = h->odd };
+    o->span = (const CacheSpan *)(o->code + h->bytes); o->fix = (const CacheFix *)(o->span + h->nspan); o->link = (const CacheLink *)(o->fix + h->nfix);
     if (cache_hash(3, p, h->size - sizeof *h) != h->body) return false;
     if (!source_hash(o->span, h->nspan, readable, &s) || s != h->source) return false;
     atomic_fetch_add_explicit(&cache_hits, 1, memory_order_relaxed);
@@ -196,16 +196,22 @@ bool cache_find(u64 rip, u32 tso_, bool (*readable)(u64), Cached *o) {
 void cache_add(const Cached *c) {
     Store *f = file_of(c->rip);
     if (!f || !f->writer) return;
-    u32 size = (u32)(sizeof(Head) + c->bytes + c->nspan * sizeof(CacheSpan) + c->nfix * sizeof(CacheFix) + c->nlink * sizeof(CacheLink) + 15) & ~15u;
+    u32 pad = 0;
+    if (!c->hot && c->slots >= 4096 && opt_on(OPT_CPU_MAP)) {
+        long page = sysconf(_SC_PAGESIZE);
+        if (page > 0 && page <= (long)c->slots)
+            pad = (0u - f->tail - (u32)sizeof(Head)) & ((u32)page - 1);
+    }
+    u32 size = (u32)(sizeof(Head) + pad + c->bytes + c->nspan * sizeof(CacheSpan) + c->nfix * sizeof(CacheFix) + c->nlink * sizeof(CacheLink) + 15) & ~15u;
     if (f->tail + size > f->room) {
         u32 room = (f->tail + size + STEP - 1) & ~(STEP - 1u);
         if (room > FILE_MAX || posix_fallocate(f->fd, f->room, room - f->room)) { f->writer = false; return; } // hết đĩa: từ đây chỉ đọc. Xin chỗ trước nên ghi vào vùng ánh xạ không vấp lỗi
         f->room = room;
     }
     u8 *q = f->map + f->tail, *p = q + sizeof(Head);
-    Head h = { .size = size, .magic = MAGIC, .rip = c->rip, .bytes = c->bytes, .hot = c->hot, .slots = c->slots, .nslot = c->nslot, .nspan = c->nspan, .nfix = c->nfix, .nlink = c->nlink, .tso = c->tso, .odd = c->odd };
+    Head h = { .pad = pad, .size = size, .magic = MAGIC, .rip = c->rip, .bytes = c->bytes, .hot = c->hot, .slots = c->slots, .nslot = c->nslot, .nspan = c->nspan, .nfix = c->nfix, .nlink = c->nlink, .tso = c->tso, .odd = c->odd };
     if (!source_hash(c->span, c->nspan, NULL, &h.source)) return;
-    memset(q, 0, sizeof h);
+    memset(q, 0, sizeof h + pad); p += pad;
     const u32 one = c->hot ? c->hot : c->bytes;
     memcpy(p, c->code, one); if (one < c->bytes) memcpy(p + one, c->cold, c->bytes - one);
     p += c->bytes;
