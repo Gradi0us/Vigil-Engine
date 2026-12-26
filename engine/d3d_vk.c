@@ -392,7 +392,10 @@ static void who_report(FILE *f) {
     }
     pthread_mutex_unlock(&mem_mu); fprintf(f, " (MB)\n");
 }
+static bool gpu_dem;
 static void dev_open(void) {
+    const char *dem = getenv("VIGIL_DEM");
+    gpu_dem = dem && !strcmp(dem, "1");
     Dev *d = &the_dev; u64 fp = fp_enter(); u32 n = 0; const char *why = NULL;
     pthread_mutex_init(&d->queue_mu, NULL);
     if (!lib_open()) why = "máy này không có Vulkan"; else if (!instance_open(d)) why = "driver Vulkan không mở được"; else if (!gpu_pick(d)) why = "không thấy GPU nào dùng được";
@@ -1429,7 +1432,7 @@ u32 swap_present_image(Swap *s, VkImage src, VkImageLayout layout, VkFormat fmt,
         if (!s->surface && !window_open(s)) { fp_leave(fp); return DXGI_STATUS_OCCLUDED; }
     }
     cache_tick(s->d, false);
-    if (atomic_load_explicit(&ram_stats, memory_order_relaxed)) time_close(s->d);
+    if (gpu_dem || atomic_load_explicit(&ram_stats, memory_order_relaxed)) time_close(s->d);
     frame_present();
     VkResult r = s->surface ? present_driver(s, src, layout, fmt, w, h, interval, (u32)ww, (u32)wh, sampled, samples) : present_copy(s, src, layout, fmt, w, h, interval);
     fp_leave(fp);

@@ -1,5 +1,6 @@
 // Chỉ dùng khi đo. Mỗi cặp lệnh thuộc một họ hàng đợi, chỉ dùng lại sau fence.
 // Giữ thứ tự khung, bỏ mẫu thiếu thay vì bắt luồng vẽ chờ số đo.
+static u64 dem_busy, dem_samples;
 enum { TIME_SLOTS = 128, TIME_FRAMES = 16 };
 typedef struct {
     VkFence fence;
@@ -22,6 +23,13 @@ static struct {
     VkQueueFamilyProperties props[16];
     u32 count, bits;
 } meter = { .mu = PTHREAD_MUTEX_INITIALIZER };
+
+void gpu_dem_read(u64 *busy, u64 *samples) {
+    pthread_mutex_lock(&meter.mu);
+    *busy = dem_busy; *samples = dem_samples;
+    dem_busy = dem_samples = 0;
+    pthread_mutex_unlock(&meter.mu);
+}
 
 static bool time_init(Dev *d, TimeSlot *s, u32 f) {
     if (s->failed) return false;
@@ -78,7 +86,11 @@ static void time_close(Dev *d) {
                 r->end = (r->end - base) & mask;
                 if (r->end < r->start) f->missing = true;
             }
-            if (!f->missing) timing_gpu((u64)((double)timing_union(f->spans, f->n) * d->props.limits.timestampPeriod));
+            if (!f->missing) {
+                u64 ns = (u64)((double)timing_union(f->spans, f->n) * d->props.limits.timestampPeriod);
+                if (gpu_dem) { dem_busy += ns; dem_samples++; }
+                if (atomic_load(&ram_stats)) timing_gpu(ns);
+            }
         }
         memset(f, 0, sizeof *f);
         meter.first++;
@@ -86,7 +98,7 @@ static void time_close(Dev *d) {
     pthread_mutex_unlock(&meter.mu);
 }
 VkResult gpu_submit(Dev *d, VkQueue q, const VkSubmitInfo2 *i, VkFence fence) {
-    if (!atomic_load_explicit(&ram_stats, memory_order_relaxed) || fence || !i->commandBufferInfoCount)
+    if ((!gpu_dem && !atomic_load_explicit(&ram_stats, memory_order_relaxed)) || fence || !i->commandBufferInfoCount)
         return submit_parts(d, q, i, fence, NULL);
     u32 family = d->family;
     for (int k = 1; k < 3; k++) if (side_q[k].q == q) family = side_q[k].family;

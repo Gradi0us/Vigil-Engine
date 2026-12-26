@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 CsSample *cs_samples;
+bool measure_wait12;
 _Atomic u64 jit_reasons[JR_COUNT];
 _Atomic u64 wait_reasons[WR_COUNT];
 typedef struct { const char *name, *what; u8 def, live; } Info;
@@ -127,11 +128,13 @@ static int memory_mb(const char *key, int id) {
 }
 __attribute__((constructor)) void opt_init(void) {
     const char *stats = getenv("VIGIL_DEM");
+    measure_wait12 = stats && !strcmp(stats, "1");
     if (!cs_samples && stats && *stats && strcmp(stats, "0"))
         cs_samples = (calloc)(CS_BUCKETS + CS_PROBES, sizeof *cs_samples);
     opt_unit(OPT_SYNC_SHORT, "ns bớt yêu cầu ngủ");
     opt_unit(OPT_SYNC_AUDIO, "mẫu thiếu");
     opt_unit(OPT_GPU_THREAD, "lệnh xếp hàng");
+    opt_unit(OPT_GPU_EARLY, "buffer xếp hàng");
     static bool done;
     const char *e = getenv("VIGIL_OPT");
     if (done) return;

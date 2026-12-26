@@ -133,7 +133,51 @@ static void ram_alias(void) {
     detail_drop(b); detail_drop(h); detail_drop(img); detail_drop(a); detail_drop(c);
     assert(!detail_count && !details);
 }
+// Giữ khóa đến khi hết chỗ để buộc bên ghi đi qua nhánh hàng đầy.
+static void *take_full(void *arg) {
+    Device *d = arg;
+    pthread_mutex_lock(&d->mu);
+    Queue *q = d->queues;
+    assert(d->pending == DISPATCH_MAX && d->urgent);
+    for (unsigned i = 0; i < DISPATCH_MAX; i++) {
+        QOp *o = q->head;
+        assert(o && o->v == i);
+        q->head = o->next;
+        free(o);
+    }
+    assert(!q->head);
+    q->tail = &q->head;
+    d->pending = d->queued_buffers = 0;
+    d->urgent = false;
+    pthread_cond_broadcast(&d->cv);
+    pthread_mutex_unlock(&d->mu);
+    return NULL;
+}
+static void full_fifo(void) {
+    static Device d = { .threaded = true, .threshold = 8, .mu = PTHREAD_MUTEX_INITIALIZER,
+        .cv = PTHREAD_COND_INITIALIZER, .dispatch = PTHREAD_COND_INITIALIZER };
+    Queue q = {0};
+    q.tail = &q.head;
+    d.queues = &q;
+    pthread_t t;
+    pthread_mutex_lock(&d.mu);
+    assert(!pthread_create(&t, NULL, take_full, &d));
+    for (unsigned i = 0; i <= DISPATCH_MAX; i++) {
+        dispatch_reserve(&d);
+        QOp *o = calloc(1, sizeof *o);
+        assert(o);
+        o->v = i;
+        dispatch_append(&d, &q, o);
+        assert(d.pending <= DISPATCH_MAX);
+    }
+    assert(d.full_count == 1 && d.pending == 1 && q.head && q.head->v == DISPATCH_MAX);
+    free(q.head);
+    d.queues = NULL;
+    pthread_mutex_unlock(&d.mu);
+    pthread_join(t, NULL);
+}
 int main(void) {
+    full_fifo();
     ram_chunks();
     ram_alias();
     vg_opt[OPT_MEM_STALE] = 1;

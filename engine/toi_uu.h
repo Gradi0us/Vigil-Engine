@@ -119,6 +119,7 @@ void optics_frame(OpticsAuto *a, double gpu_ms, bool generated, bool compiled);
     X(GPU_COMMON,  "gpu.chung",    0, 0, "dùng shader chung khi chờ pipeline D3D8/9") \
     X(GPU_ASYNC,   "gpu.dungnen",  1, 1, "dựng pipeline trước ở luồng nền ngay khi có shader") \
     X(GPU_PCACHE,  "gpu.cache",    1, 0, "lưu shader và pipeline đã dựng ra đĩa") \
+    X(GPU_EARLY,   "gpu.som",      0, 0, "nộp ngay khi rảnh, giới hạn thời gian gom khi bận") \
     X(GPU_THREAD,  "gpu.luong",    0, 0, "ghi lệnh vẽ ở luồng riêng, luồng game khỏi chờ driver") \
     X(GPU_LOOK,    "gpu.tra",      1, 1, "tra địa chỉ GPU và ngăn descriptor không lấy khoá") \
     X(GPU_NEAR,    "gpu.nho",      0, 1, "mỗi luồng nhớ ngăn descriptor và buffer vừa tra: tra lại chỉ là so sánh, không có rào chắn") \
