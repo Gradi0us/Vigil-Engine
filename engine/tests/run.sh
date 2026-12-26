@@ -19,6 +19,20 @@ self() { # EXE tự kiểm: mã thoát 0 là đạt
         if timeout 120 $R "$G/$n.exe" "$@" > "$T/$n.$k.txt" 2> "$T/$n.$k.err"; then ok "$n $k: $(tail -1 "$T/$n.$k.txt" | tr -d '\r')"; else no "$n $k"; grep -a SAI "$T/$n.$k.txt"; tail -3 "$T/$n.$k.err"; fi
     done
 }
+smc_test() {
+    for k in x64 arm64; do
+        [ "$k" = x64 ] && R=$X || R=$A
+        if timeout 240 $R --stats "$G/$1.exe" > "$T/$1.$k.txt" 2> "$T/$1.$k.err"; then
+            ok "$1 $k $(tail -1 "$T/$1.$k.txt" | tr -d '\r')"
+        else
+            no "$1 $k"
+            tail -3 "$T/$1.$k.txt" "$T/$1.$k.err"
+        fi
+    done
+    line=$(grep -a '^cpu.tusua ' "$T/$1.arm64.err" | tail -1)
+    echo "$1 arm64 $line"
+    echo "$line" | grep -Eq 'faults=[1-9][0-9]{0,2} hot_pages=[1-9][0-9]* byte_drops=[1-9][0-9]*' || no "$1 cpu.tusua"
+}
 same() { # so từng byte với bản dịch thẳng cho Linux
     n=$1; shift
     "$T/$n.native" "$@" > "$T/$n.want" 2> /dev/null
@@ -168,6 +182,7 @@ for k in x64 arm64; do
         ok "điểm vào CLR $k" || no "điểm vào CLR $k"
 done
 self nen64
+smc_test tusua
 self maywin
 TZ=UTC-7 self maywin81 81
 self maywin10 10
@@ -311,6 +326,7 @@ for k in x64 arm64; do # hộp thoại: tự kiểm, hộp MessageBox thật, v�
 done
 fi
 if coi w32 && [ -s "$G/w32_crt.exe" ]; then
+    smc_test tusua_32
     echo "== EXE 32 bit"
     gcc -O2 -o "$T/w32_crt.native" guest/w32_crt.c -lm 2> /dev/null; "$T/w32_crt.native" > "$T/w32_crt.want" 2> /dev/null
     for k in x64 arm64; do

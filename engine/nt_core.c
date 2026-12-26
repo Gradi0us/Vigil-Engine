@@ -18,6 +18,7 @@
 #include <stddef.h>
 #include "toi_uu.h"
 #include "jit_cache.h"
+#include "smc.h"
 #include "bo_nho.h"
 #include <malloc.h>
 #include <sched.h>
@@ -451,7 +452,106 @@ static Region *region_add(u64 base, u64 size, u32 alloc, u32 type, u16 fill) {
     regions[i] = r;
     return r;
 }
+
+enum { WATCH_BUCKETS = 4096, WATCH_LIMIT = 4 };
+typedef struct SmcWatch {
+    struct SmcWatch *next;
+    u64 base;
+    _Atomic u64 version;
+    _Atomic int busy;
+    unsigned hits;
+    bool armed, opened;
+} SmcWatch;
+static _Atomic(SmcWatch *) smc_watches[WATCH_BUCKETS];
+static _Atomic u64 watch_size, watch_faults, watch_hot;
+
+static unsigned watch_bucket(u64 a) { return (unsigned)((a >> 12 ^ a >> 24) & (WATCH_BUCKETS - 1)); }
+static SmcWatch *watch_find(u64 base) {
+    for (SmcWatch *p = atomic_load(&smc_watches[watch_bucket(base)]); p; p = p->next)
+        if (p->base == base) return p;
+    return NULL;
+}
+// Chỉ bao quanh mprotect và sổ riêng. Không đọc/ghi bộ nhớ khách khi giữ busy.
+static void watch_enter(SmcWatch *p) { while (atomic_exchange(&p->busy, 1)) { } }
+bool vm_smc_fault(u64 at) {
+    u64 size = atomic_load(&watch_size);
+    if (!size) return false;
+    SmcWatch *p = watch_find(at & ~(size - 1));
+    if (!p) return false;
+    watch_enter(p);
+    if (p->armed) {
+        atomic_fetch_add(&p->version, 1);
+        if (!mprotect((void *)p->base, size, PROT_READ | PROT_WRITE)) {
+            p->armed = false;
+            p->opened = true;
+            atomic_fetch_add(&watch_faults, 1);
+            if (++p->hits == WATCH_LIMIT) atomic_fetch_add(&watch_hot, 1);
+        }
+    }
+    // Tín hiệu có thể tới muộn. Chỉ cho thử lại một lần với cùng phiên bản.
+    static __thread SmcWatch *last;
+    static __thread u64 seen;
+    u64 version = atomic_load(&p->version);
+    bool retry = p->opened && (last != p || seen != version);
+    last = p;
+    seen = version;
+    atomic_store(&p->busy, 0);
+    return retry;
+}
+static bool watch_invalidate(u64 at, u64 end, bool reset) {
+    u64 size = atomic_load(&watch_size);
+    if (!size) return false;
+    bool touched = false;
+    at &= ~(size - 1);
+    bool large = end > at && (end - at) / size >= WATCH_BUCKETS;
+    for (u64 i = 0; large ? i < WATCH_BUCKETS : at + i * size < end; i++) {
+        u64 a = at + i * size;
+        for (SmcWatch *p = large ? atomic_load(&smc_watches[i]) : watch_find(a); p; p = large ? p->next : NULL) {
+            if (p->base < at || p->base >= end) continue;
+            watch_enter(p);
+            atomic_fetch_add(&p->version, 1);
+            touched = true;
+            if (reset) {
+                p->armed = p->opened = false;
+                p->hits = 0;
+            }
+            atomic_store(&p->busy, 0);
+        }
+    }
+    return touched;
+}
+void vm_smc_reset(u64 at, u64 end) { watch_invalidate(at, end, true); }
+_Atomic u64 *vm_smc_watch(u64 at, u64 *version, bool *compare) {
+    u64 size = host_page(), base = at & ~(size - 1);
+    SmcWatch *p = watch_find(base);
+    if (!p) {
+        unsigned h = watch_bucket(base);
+        p = calloc(1, sizeof *p);
+        if (!p) return NULL;
+        p->base = base;
+        p->next = atomic_load(&smc_watches[h]);
+        atomic_store(&watch_size, size);
+        atomic_store(&smc_watches[h], p);
+    }
+    Region *r = region_at(at);
+    watch_enter(p);
+    if (!p->armed && p->hits < WATCH_LIMIT) {
+        p->armed = !mprotect((void *)base, size, PROT_READ);
+        p->opened = false;
+    }
+    *version = atomic_load(&p->version);
+    // Ánh xạ khác của cùng tệp cũng có thể ghi mà không vấp ở địa chỉ này.
+    *compare = !p->armed || (r && r->type == MEM_MAPPED);
+    atomic_store(&p->busy, 0);
+    return &p->version;
+}
+void vm_smc_report(u64 mismatches) {
+    fprintf(stderr, "cpu.tusua faults=%llu hot_pages=%llu byte_drops=%llu\n",
+            (unsigned long long)watch_faults, (unsigned long long)watch_hot, (unsigned long long)mismatches);
+}
+
 static void region_del(Region *r) {
+    vm_smc_reset(r->base, r->base + r->size);
     vm_generation++;
     int i = region_pos(r->base);
     memmove(regions + i, regions + i + 1, (size_t)(--region_n - i) * sizeof *regions);
@@ -470,6 +570,7 @@ static bool prot_valid(u32 p) { u32 b = p & 0xFF; return b && !(b & (b - 1)) && 
 static bool region_apply(Region *r, u64 first, u64 n) {
     vm_generation++;
     u64 hp = host_page(), k = hp / PG, a = first / k * k, end = (first + n + k - 1) / k * k, total = r->size / PG, run = a; int cur = -1; bool ok = true;
+    vm_smc_reset(r->base + a * PG, r->base + end * PG);
     for (u64 i = a; i <= end; i += k) {
         int p = -1;
         if (i < end) { p = 0; for (u64 j = i; j < i + k && j < total; j++) p |= prot_host(r->pg[j]); }
@@ -530,7 +631,7 @@ void *vg_alloc(u64 at, u64 size, int host_prot) {
 // Vẫn gỡ mã trước munmap. Nếu JIT vừa dò qua pipe trong lúc Region đã mất,
 // chờ nó đọc xong rồi mới thu địa chỉ.
 static void vm_unmap(void *p, u64 size) {
-    bool pin = opt_on(OPT_CPU_PAGEVM) || opt_on(OPT_CPU_PAGEHASH);
+    bool pin = opt_on(OPT_CPU_SMC) || opt_on(OPT_CPU_PAGEVM) || opt_on(OPT_CPU_PAGEHASH);
     if (pin) LOCK(vm_mu);
     munmap(p, round_up(size, host_page()));
     if (pin) UNLOCK(vm_mu);
@@ -551,6 +652,11 @@ static u32 page_prot(Region *r, u64 at) {
 }
 
 // Giữ vm_mu từ lúc tra tới khi đọc xong. Không giữ con trỏ Region qua lần mở khóa.
+bool vm_smc_code(u64 at) {
+    Region *r = region_at(at);
+    u32 prot = r ? page_prot(r, at) : pe_jit_prot(at);
+    return prot != UINT32_MAX && !(prot & PAGE_GUARD) && (prot & 0xc0);
+}
 int vm_jit_page(u64 at) {
     static struct { u64 page, gen; int access; } memo[256];
     u64 page = at >> 12;
@@ -688,7 +794,7 @@ static u64 span_read(int file, u64 p, u64 n, u64 off, u64 *skip) {
 static void drop_pages(Region *r, u64 a, u64 e) { // bỏ nội dung, trang vẫn cam kết, đọc lại ra 0
     u64 hp = host_page(); a = round_up(a, hp); e &= ~(hp - 1); if (a >= e) return;
     if (r->filed && mmap((void *)a, e - a, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) != MAP_FAILED) { region_apply(r, (a - r->base) / PG, (e - a) / PG); span_forget(a, e); }
-    else madvise((void *)a, e - a, MADV_DONTNEED);
+    else { watch_invalidate(a, e, false); madvise((void *)a, e - a, MADV_DONTNEED); }
 }
 #include "nt_core_odia.h"
 static u64 offer_trim(int level UNUSED, void *who UNUSED) { // hàm dọn rẻ nhất: chương trình đã nói không cần. Từng MB một, thả vm_mu ở giữa cho VirtualAlloc của game chen vào
@@ -754,7 +860,7 @@ static u32 vm_reset(u64 at, u64 size, bool undo) {
     if (!err && opt_on(OPT_MEM_BACK)) {
         u64 hp = host_page(), x = round_up(a, hp), y = e & ~(hp - 1); static bool used;
         if (!undo) {
-            if (x < y) { used = true; opt_count(OPT_MEM_BACK, y - x); if (r->filed || ram_pressure() || madvise((void *)x, y - x, MADV_FREE)) drop_pages(r, x, y); }
+            if (x < y) { used = true; opt_count(OPT_MEM_BACK, y - x); if (r->filed || ram_pressure() || watch_invalidate(x, y, false) || madvise((void *)x, y - x, MADV_FREE)) drop_pages(r, x, y); }
         } else if (used) for (u64 p = x; p < y && !err; p += hp) {
             if (!(prot_host(r->pg[(p - r->base) / PG]) & PROT_WRITE)) { err = E_PARAM; break; }
             page_own(p); u64 any = 0; for (u64 *q = (u64 *)p; q < (u64 *)(p + hp); q += 8) any |= q[0] | q[1] | q[2] | q[3] | q[4] | q[5] | q[6] | q[7];
@@ -850,6 +956,7 @@ static u32 vm_free(u64 *addr, u64 *size, u32 type) {
         UNLOCK(vm_mu); return E_NOACCESS;
     }
     offer_forget(a, e);
+    vm_smc_reset(a, e);
     u64 gone = 0; for (u64 i = (a - base) / PG; i < (e - base) / PG; i++) gone += r->pg[i] && !(r->pg[i] & PG_HOST);
     if (gone) ram_add(RAM_GAME, -(i64)(gone * PG));
     for (u64 i = (a - base) / PG; i < (e - base) / PG; i++) { exec |= (r->pg[i] & PAGE_EXEC) != 0; if (type == MEM_DECOMMIT) r->pg[i] = 0; }
@@ -894,6 +1001,7 @@ u32 vm_protect(u64 at, u64 size, u32 prot, u32 *old) {
         else {
             *old = module_prot(m, a, NULL); exec = (*old & PAGE_EXEC) != 0;
             u64 hp = host_page(), ha = a & ~(hp - 1), he = round_up(e, hp);
+            vm_smc_reset(ha, he);
             if (mprotect((void *)ha, he - ha, prot_host(prot) | (hp > PG ? PROT_READ | PROT_WRITE : 0))) err = errno_to_win(errno);
             else module_set_prot(m, a, e - a, prot);
         }
@@ -2343,7 +2451,8 @@ static u64 unmap_view(Cpu *c, u64 at) {
     LOCK(vm_mu);
     Region *r = region_at(at);
     if (!r || r->type != MEM_MAPPED) { UNLOCK(vm_mu); return fail(c, E_BADADDR); }
-    u64 base = r->base, size = r->size; bool exec = r->pg[0] & PAGE_EXEC;
+    u64 base = r->base, size = r->size; bool exec = false;
+    for (u64 i = 0; i < size / PG; i++) exec |= (r->pg[i] & PAGE_EXEC) != 0;
     region_del(r);
     UNLOCK(vm_mu);
     if (exec) code_changed(base, size);
