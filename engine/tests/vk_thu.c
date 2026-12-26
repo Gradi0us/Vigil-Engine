@@ -121,7 +121,15 @@ static void show(VkFormat fmt, VkClearColorValue c, u32 want, int tol) {
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO }; d->vkBeginCommandBuffer(cmd, &bi);
     VkImageMemoryBarrier2 mb = { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, .dstAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT, .newLayout = VK_IMAGE_LAYOUT_GENERAL, .image = im, .subresourceRange = { 1, 0, 1, 0, 1 } };
     VkDependencyInfo di = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &mb }; d->vkCmdPipelineBarrier2(cmd, &di);
-    d->vkCmdClearColorImage(cmd, im, VK_IMAGE_LAYOUT_GENERAL, &c, 1, &mb.subresourceRange); d->vkEndCommandBuffer(cmd);
+    d->vkCmdClearColorImage(cmd, im, VK_IMAGE_LAYOUT_GENERAL, &c, 1, &mb.subresourceRange);
+#ifdef VET_TEST
+    if (getenv("VIGIL_VET_TEST")) {
+        gpu_mark(d, cmd, 11, 20, 1);
+        gpu_mark(d, cmd, 0, 0, 0);
+        gpu_mark(d, cmd, 12, 21, 0xabcd);
+    }
+#endif
+    d->vkEndCommandBuffer(cmd);
     VkCommandBufferSubmitInfo cs = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cmd }; VkSubmitInfo2 si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .commandBufferInfoCount = 1, .pCommandBufferInfos = &cs };
     pthread_mutex_lock(&d->queue_mu); d->vkQueueSubmit2(d->queue, 1, &si, 0); pthread_mutex_unlock(&d->queue_mu);
     Swap *s = swap_new(d, 1); const int from = shown, had = chains; double t0 = ms(); u32 r = 0;
@@ -144,7 +152,11 @@ static void show(VkFormat fmt, VkClearColorValue c, u32 want, int tol) {
     }
     win_w = 0; CHECK(swap_present(s, im, VK_IMAGE_LAYOUT_GENERAL, fmt, 64, 64, 0) == 0x087A0001u, "cửa sổ thu nhỏ"); win_w = 64;
     swap_free(s);
-    d->vkQueueWaitIdle(d->queue); d->vkDestroyCommandPool(d->h, pool, NULL); d->vkDestroyImage(d->h, im, NULL); gpu_free(d, &m);
+    d->vkQueueWaitIdle(d->queue);
+#ifdef VET_TEST
+    if (getenv("VIGIL_VET_TEST")) { extern void vet_force(void); vet_force(); }
+#endif
+    d->vkDestroyCommandPool(d->h, pool, NULL); d->vkDestroyImage(d->h, im, NULL); gpu_free(d, &m);
 }
 // Bộ nhớ đệm pipeline phải nằm lại trên đĩa. lavapipe không cất gì trong đó, nên giả một driver có dữ liệu; tệp của lần chạy trước được dev_get nạp thật.
 static VkResult VKAPI_PTR fake_cache(VkDevice h, VkPipelineCache c, size_t *n, void *p) { (void)h; (void)c; if (p) for (size_t i = 0; i < 5000; i++) ((u8 *)p)[i] = (u8)(i * 7); *n = 5000; return VK_SUCCESS; }

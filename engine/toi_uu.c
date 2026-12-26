@@ -83,7 +83,24 @@ void opt_load(const char *path) {
 
 static int width(const char *s) { int n = 0; for (; *s; s++) n += (*s & 0xc0) != 0x80; return n; } // số chữ thật, vì printf canh cột theo byte
 static void cell(FILE *f, const char *s, int w) { int pad = w - width(s); fprintf(f, "%s%*s", s, pad > 0 ? pad : 0, ""); }
+#include "nhip_man.h"
+#include <pthread.h>
+static ManStats display_stats;
+static pthread_mutex_t display_mu = PTHREAD_MUTEX_INITIALIZER;
+void man_sample(u64 gap, u64 period) {
+    pthread_mutex_lock(&display_mu);
+    man_add(&display_stats, gap, period);
+    pthread_mutex_unlock(&display_mu);
+}
 void opt_report(FILE *f) {
+    if (opt_on(OPT_SYNC_MAN)) {
+        pthread_mutex_lock(&display_mu);
+        ManStats s = display_stats;
+        pthread_mutex_unlock(&display_mu);
+        if (s.n) fprintf(f, "nhip.man: p50 %.3f p95 %.3f p99 %.3f ms, lặp ước tính %llu (%llu khoảng)\n",
+            man_pct(&s, 50) / 1e6, man_pct(&s, 95) / 1e6, man_pct(&s, 99) / 1e6,
+            (unsigned long long)s.repeats, (unsigned long long)s.n);
+    }
     cell(f, "công tắc", 15); cell(f, "", 5); cell(f, "số lần", 14); cell(f, "tiết kiệm", 24); fprintf(f, "việc làm\n");
     for (int k = 0; k < OPT_COUNT; k++) {
         char gain[48] = "-", hits[24];

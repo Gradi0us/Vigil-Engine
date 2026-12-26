@@ -30,6 +30,7 @@ same() { # so từng byte với bản dịch thẳng cho Linux
 }
 
 if coi loi; then
+gcc -std=gnu11 -O2 -Wall -Wextra tests/man_thu.c -o "$T/man_thu" && "$T/man_thu" && ok man_thu || no man_thu
 if command -v i686-w64-mingw32-nm > /dev/null && command -v python3 > /dev/null; then PYTHONUTF8=1 python3 ../tools/so_byte32.py > "$T/byte32.txt" && ok "tham số 32 bit: $(tail -1 "$T/byte32.txt")" || no "tham số 32 bit: $(head -3 "$T/byte32.txt")"; fi
 gcc -std=gnu11 -O2 -Wall -Wextra tests/snd_clock.c -pthread -lm -o "$T/snd_clock" &&
     "$T/snd_clock" > "$T/snd_clock.txt" && ok snd_clock || no snd_clock
@@ -45,6 +46,8 @@ P1=$!
 ${ARMCC:-aarch64-linux-gnu-gcc} -std=gnu11 -O2 -o "$T/jit_diff" tests/jit_diff.c jit.c $(ls jit_*.c 2> /dev/null) interp.c x87.c decode.c toi_uu.c $(ls x86_32*.c 2> /dev/null) -lm -lpthread && { ${A%% "$OUT"*} "$T/jit_diff" > "$T/jit_diff.txt" 2>&1 && ok "$(tail -1 "$T/jit_diff.txt")" || no jit_diff; } &
 P2=$!
 wait $P1; wait $P2
+echo "x87 host $(uname -m), thời gian QEMU chỉ để thử" > "$T/x87_trig.txt"
+${A%% "$OUT"*} "$T/jit_diff" one 6 trig >> "$T/x87_trig.txt" 2>&1 && ok "x87 trig: $(tail -1 "$T/x87_trig.txt")" || no x87_trig
 grep -q " 0 sai" "$T/cpu_diff.txt" || fail=1
 grep -q " 0 sai" "$T/jit_diff.txt" || fail=1
 ${ARMCC:-aarch64-linux-gnu-gcc} -std=gnu11 -O2 -Wall -Wextra -o "$T/jit_split" tests/jit_split.c jit_*.c interp.c x87.c decode.c toi_uu.c x86_32*.c -lm -lpthread && timeout 120 ${A%% "$OUT"*} "$T/jit_split" > "$T/jit_split.txt" 2>&1 && ok "$(tail -1 "$T/jit_split.txt")" || no jit_split
@@ -219,11 +222,15 @@ if { coi 3d || coi arm3d; } && [ -s "$G/d11.exe" ] && [ -f "$ICD" ]; then # lớ
     VIGIL_REQUIRE_STATS=1 VIGIL_D11_SO_COMPUTE=1 ve d11.compute $X "$G/d11.exe"
     VIGIL_OPT="gpu.indirect=1;gpu.hoi=1" ve d12.indirect $X "$G/d12.exe"
     VIGIL_STATS=1 VIGIL_OPT='gpu.tile=1;gpu.nap=0;gpu.gop=0' ve d12.tile $X "$G/d12.exe"
-gcc -std=gnu11 -O2 -I. -I../core -o "$T/vk_thu" tests/vk_thu.c d3d_vk.c d3d_bc.c d3d_clip.c bo_nho.c dieu_phoi.c toi_uu.c decode.c ../core/nhip.c -lpthread -ldl -lm > "$T/vk_thu.dung" 2>&1 &&
+gcc -std=gnu11 -O2 -DVET_TEST -I. -I../core -o "$T/vk_thu" tests/vk_thu.c d3d_vk.c d3d_bc.c d3d_clip.c bo_nho.c dieu_phoi.c toi_uu.c decode.c ../core/nhip.c -lpthread -ldl -lm > "$T/vk_thu.dung" 2>&1 &&
     "$T/vk_thu" > "$T/vk_thu.txt" 2>&1 && ok "vk_thu: $(tail -1 "$T/vk_thu.txt")" || { no vk_thu; grep -aE "HỎNG|error" "$T/vk_thu.txt" "$T/vk_thu.dung" | head -5; }
+VIGIL_OPT=gpu.vet=1 VIGIL_VET_TEST=1 timeout 100 "$T/vk_thu" > "$T/vet.txt" 2>&1 &&
+    [ "$(grep -c 'gpu.vet VK_ERROR_DEVICE_LOST' "$T/vet.txt")" = 1 ] &&
+    grep -q 'test pass=2 draw=21 shader=000000000000abcd api=12' "$T/vet.txt" && ok gpu.vet || no gpu.vet
 make OUT="$T" "$T/net_thu" > "$T/net_thu.dung" 2>&1 &&
     timeout 100 "$T/net_thu" > "$T/net_thu.txt" 2>&1 && ok "net_thu: $(tail -1 "$T/net_thu.txt")" || { no net_thu; tail -5 "$T/net_thu.dung" "$T/net_thu.txt"; }
 VIGIL_VK_WSI=driver timeout 100 "$T/vk_thu" > "$T/vk_wsi.txt" 2>&1 && ok "swapchain của driver: $(tail -1 "$T/vk_wsi.txt")" || { no "swapchain của driver"; grep -a HỎNG "$T/vk_wsi.txt" | head -5; }
+VIGIL_OPT=nhip.man=1 VIGIL_VK_WSI=driver timeout 100 "$T/vk_thu" > "$T/man_wsi.txt" 2>&1 && ok nhip.man || no nhip.man
     # Các guest này cũng thử GDeflate, effect, trộn đỉnh, LOD, indirect và HLSL.
     for n in hlsl dxgi d8 d9 d10 d11 d12 d3dx d2d gl luoi; do ve "$n.x64" $X "$G/$n.exe"; done
     for api in d8 d9; do
