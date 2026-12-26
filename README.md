@@ -2,6 +2,11 @@
 
 Vigil Engine lets you play Windows PC games on an ARM64 phone. Most setups stack several tools for this: Wine, Box64, DXVK, VKD3D. Vigil puts everything a game needs in one engine: memory, CPU translation, the Windows API, Direct3D, sound and gamepads. It already runs inside the Vigil PC app, and you can add it to your own Android app.
 
+<p align="center">
+<img src="docs/anh/game.gif" alt="Elden Ring running on a phone" width="480"><br>
+<sub>Elden Ring in the Vigil PC app on a vivo X300 Pro, recorded on the phone while warm. The game runs at 18 to 26 FPS here, and the GIF plays at about 12.</sub>
+</p>
+
 **[Add it to your app](docs/INTEGRATION.md)** · [Run it on a phone](docs/CHAY-TREN-DIEN-THOAI.md) · [Benchmarks](docs/THONG-KE-TOI-UU.md) · [What's missing](docs/CON-THIEU.md) · [Tiếng Việt](README.vi.md)
 
 The guide to adding it to your app is in English. The other linked docs are still in Vietnamese.
@@ -15,6 +20,16 @@ The guide to adding it to your app is in English. The other linked docs are stil
 - Opening a big game writes about 2.5 GB to your phone's storage. The engine stops at 16 GB per hour and always leaves 3 GB free. You can turn this off with `mem.odia=0`.
 - **We've only tested on one phone.** The engine checks what your phone can do when it starts, and nothing is hard-coded for one phone or one game. But nobody has tried it on Snapdragon, Exynos or phones with less RAM yet.
 - It doesn't bypass, fake or turn off anti-cheat. Games that need anti-cheat may not run.
+
+<p align="center">
+<img src="docs/anh/desktop.gif" alt="The Vigil PC desktop" width="640"><br>
+<sub>The Vigil PC desktop on the same phone.</sub>
+</p>
+
+### New since 1.0-rc
+
+- **Runtimes you can install from the app.** The Environment page lists Java, Visual C++, DirectX and others, says what each game asks for, downloads from the publisher's own site, checks the file, and remembers what it installed so you can remove it. Some of them can't run on the engine yet, and the page says so instead of pretending.
+- **Nine resolutions**, from 848x480 to 2560x1440.
 
 ## Compared with Wine + Box64
 

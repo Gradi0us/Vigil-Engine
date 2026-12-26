@@ -2,6 +2,11 @@
 
 Vigil Engine là bộ tổ hợp hoàn chỉnh để điện thoại ARM64 chơi game PC x86-64: bộ nhớ, dịch CPU, Windows API, Direct3D, âm thanh và tay cầm nằm chung trong một engine, thay cho cả chuỗi Wine, Box64, DXVK và VKD3D ghép lại. Có sẵn trong app Vigil PC và gắn được vào app Android khác.
 
+<p align="center">
+<img src="docs/anh/game.gif" alt="Elden Ring chạy trên điện thoại" width="480"><br>
+<sub>Elden Ring trong app Vigil PC trên vivo X300 Pro, quay ngay trên máy lúc máy đang ấm. Game chạy 18 đến 26 FPS trong đoạn này, còn ảnh GIF phát khoảng 12.</sub>
+</p>
+
 **[Tích hợp vào app của bạn](docs/TICH-HOP.md)** · [Chạy trên điện thoại](docs/CHAY-TREN-DIEN-THOAI.md) · [Số đo](docs/THONG-KE-TOI-UU.md) · [Việc còn thiếu](docs/CON-THIEU.md) · [English](README.md)
 
 ## Đang ở đâu
@@ -13,6 +18,16 @@ Vigil Engine là bộ tổ hợp hoàn chỉnh để điện thoại ARM64 chơi
 - Mỗi lần mở game nặng, engine ghi chừng 2,5 GB xuống bộ nhớ máy, tối đa 16 GB mỗi giờ và luôn chừa 3 GB trống. Tắt bằng `mem.odia=0`.
 - **Mới thử trên đúng một điện thoại.** Engine dò khả năng của máy lúc chạy, không viết riêng cho máy hay game nào, nhưng Snapdragon, Exynos và máy ít RAM hơn chưa được kiểm.
 - Không vượt, không giả và không tắt hệ thống chống gian lận. Game cần chúng có thể không chạy.
+
+<p align="center">
+<img src="docs/anh/desktop.gif" alt="Màn hình chính Vigil PC" width="640"><br>
+<sub>Màn hình chính Vigil PC trên cùng điện thoại.</sub>
+</p>
+
+### Mới sau 1.0-rc
+
+- **Cài môi trường ngay trong app.** Trang Môi trường liệt kê Java, Visual C++, DirectX và các gói khác, cho biết từng game cần gì, tải từ trang của chính nhà phát hành, kiểm tệp rồi mới cài, và ghi lại thứ đã cài để gỡ được. Gói nào engine chưa chạy được thì trang ghi rõ là chưa.
+- **Chín mức độ phân giải**, từ 848x480 đến 2560x1440.
 
 ## So với Wine + Box64
 
