@@ -150,7 +150,8 @@ u64 ram_gpu(void) {
 }
 // RSS đã gồm JIT và phần cố định. Trang tệp đang ánh xạ cũng thuộc đệm, chỉ tính một lần.
 u64 ram_cpu(const RamInfo *s) {
-    u64 mapped = atomic_load(&ram_pages.mapped), file = s->file > mapped ? s->file - mapped : 0;
+    // Bộ nhớ GPU được ánh xạ vào tiến trình nên nằm sẵn trong RssFile trên nhiều driver: trừ ra, nếu không sẽ bị tính hai lần
+    u64 other = atomic_load(&ram_pages.mapped) + ram_gpu(), file = s->file > other ? s->file - other : 0;
     u64 cpu = s->anon + file, jit = ram_held(RAM_CODE);
     return cpu > jit ? cpu : jit;
 }

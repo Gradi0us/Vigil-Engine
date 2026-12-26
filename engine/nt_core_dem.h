@@ -158,12 +158,11 @@ static void *disk_manage(int map, u8 *copy) {
     DiskCandidate *pick = calloc(DISK_SLOTS, sizeof *pick);
     if (!pick) return NULL;
     bool pushing = false;
-    u64 faults = 0, misses = 0;
+    u64 misses = 0, moved = 0;
     u32 pause = 0;
     for (;;) {
         RamInfo s; ram_info(&s);
         int pressure = ram_pressure();
-        bool refault = disk_epoch && s.majflt > faults + 32;
         disk_cache(map, ram_cache_size(&s, pressure));
         u64 cap = ram_limit(), gpu = ram_gpu(), cpu = ram_cpu(&s);
         u64 retained = atomic_load(&ram_pages.cached);
@@ -171,13 +170,15 @@ static void *disk_manage(int map, u8 *copy) {
         u64 allowed = cap > gpu + floor ? cap - gpu : floor;
         if (cap && cpu + retained > allowed) pushing = true;
         if (cpu + retained <= allowed * 95 / 100 || cpu <= floor) pushing = false;
-        u64 miss = atomic_load(&ram_pages.misses);
-        if ((refault || miss > misses + 32) && disk_sec() + 3 > pause) {
-            pause = disk_sec() + 3;
+        // Chỉ lùi khi chính RAM ảo bị nạp lại nhiều so với số vừa đẩy ra. Lỗi trang lấy từ zram không tính: máy thiếu RAM thì lúc nào cũng có,
+        // tính cả chúng là luồng này nghỉ mãi. Máy sắp hết RAM thì không lùi, vì bị đóng còn tệ hơn chậm.
+        u64 miss = atomic_load(&ram_pages.misses), again = (miss - misses) * host_page();
+        misses = miss;
+        if ((pressure < 2 || s.avail > s.total / 8) && moved && again > (8ull << 20) && again > moved / 2 && disk_sec() + 1 > pause) {
+            pause = disk_sec() + 1;
             atomic_fetch_add(&ram_pages.backs, 1);
         }
-        faults = s.majflt;
-        misses = miss;
+        moved = 0;
         bool low = s.avail < s.total / 2 && s.swap > 256ull << 20;
         if (opt_on(OPT_MEM_DISK) && (disk_try || pushing || low) && disk_sec() >= pause) {
             u32 n = disk_rank(map, pick, s.swap_free > 64ull << 20, pushing);
@@ -190,6 +191,7 @@ static void *disk_manage(int map, u8 *copy) {
                 if (k) sent += DISK_CHUNK;
                 if (pushing && (sent + allowed * 95 / 100 >= cpu + retained || sent + floor >= cpu)) break;
             }
+            moved = sent;
             if (sent && pushing) opt_count(OPT_MEM_LIMIT, sent);
             if (disk_batch >= 16 || (disk_batch && !sent)) disk_flush();
             if (sent) {
