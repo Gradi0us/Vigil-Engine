@@ -4,6 +4,7 @@
 #pragma GCC optimize("O3", "wrapv") // số nguyên tràn vì tệp hỏng thì cuộn vòng, không phải lỗi
 #include "mf_dec.h"
 #include "bo_nho.h"
+#include "toi_uu.h"
 #include "mf_simd.h"
 
 #define INL static inline __attribute__((always_inline))
@@ -742,11 +743,40 @@ static void slice(H264 *h, Bits *b, int nal_type, int nal_ref) {
     slice_data(h);
     if (h->done >= h->mbn) finish_picture(h);
 }
+// Chỉ đưa vùng tách byte vào kho sau khi đọc xong toàn bộ NAL.
+typedef struct { size_t size; u8 data[]; } NalBuffer;
+static _Atomic(NalBuffer *) nal_spare;
+static void nal_drop(NalBuffer *p) {
+    if (p) { ram_give(Z_VIDEO, p->size); free(p); }
+}
+static void nal_shrink(int level) {
+    (void)level;
+    nal_drop(atomic_exchange(&nal_spare, NULL));
+}
+static NalBuffer *nal_take(size_t need) {
+    NalBuffer *p = atomic_exchange(&nal_spare, NULL);
+    if (p && p->size < need) { nal_drop(p); p = NULL; }
+    if (!p) {
+        size_t size = ram_grow(Z_VIDEO, need, 4096);
+        if (!size || !ram_take(Z_VIDEO, size)) return NULL;
+        p = malloc(sizeof *p + size);
+        if (!p) { ram_give(Z_VIDEO, size); return NULL; }
+        p->size = size;
+        atomic_store(&ram_zones[Z_VIDEO].shrink, nal_shrink);
+    }
+    atomic_fetch_add(&ram_zones[Z_VIDEO].used, need);
+    return p;
+}
 static void nal(H264 *h, const u8 *d, size_t n) {
     if (n < 2 || n > 64u << 20) return;
-    if (h->rbsp_cap < n + 64) { u8 *q = realloc(h->rbsp, n + n / 2 + 64); if (!q) return; h->rbsp = q; h->rbsp_cap = n + n / 2 + 64; }
+    bool dynamic = opt_on(OPT_MEM_DYNAMIC);
+    NalBuffer *tmp = dynamic ? nal_take(n + 64) : NULL;
+    if (!dynamic && h->rbsp_cap < n + 64) { u8 *q = realloc(h->rbsp, n + n / 2 + 64); if (!q) return; h->rbsp = q; h->rbsp_cap = n + n / 2 + 64; }
     const int type = d[0] & 31, ref = d[0] >> 5 & 3;
-    u8 *o = h->rbsp; size_t k = 0, i = 1;
+    // Gói vượt trần kho dùng bản làm việc đúng cỡ, không giữ lại.
+    u8 *o = !dynamic ? h->rbsp : tmp ? tmp->data : malloc(n + 64);
+    if (!o) return;
+    size_t k = 0, i = 1;
     while (i < n) {
         const u8 *z = memchr(d + i, 0, n - i);
         if (!z || z + 2 >= d + n) { memcpy(o + k, d + i, n - i); k += n - i; break; }
@@ -761,6 +791,11 @@ static void nal(H264 *h, const u8 *d, size_t n) {
     else if (type == 1 || type == 5) slice(h, &b, type, ref);
     else if (type >= 2 && type <= 4) h->why = "H.264 chia phần dữ liệu: không hỗ trợ";
     else if (type == 9 || type == 10 || type == 11) finish_picture(h);
+    if (tmp) {
+        atomic_fetch_sub(&ram_zones[Z_VIDEO].used, n + 64);
+        ram_touch(Z_VIDEO);
+        nal_drop(atomic_exchange(&nal_spare, tmp));
+    } else if (dynamic) free(o);
 }
 
 // ======== hàng xóm ========

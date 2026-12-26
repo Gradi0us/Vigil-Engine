@@ -1299,7 +1299,9 @@ static u32 block_side(int codec) { return codec == ASTC8 ? 8 : codec == ASTC6 ? 
 enum { NKIND = 10, LANES = 4, PLAIN_N = 16 << 20, RAW_N = 4 << 20 }; // vùng tạm: phần đã mở, rồi phần khối gốc (cho UINT -> BC)
 typedef struct Soft { struct Soft *next; VkImage h; VkFormat bc, vk; u32 w, he, de, mips, layers, bb, tb; bool d3; u8 codec; _Atomic bool used, raw_ok; VkBuffer raw; GpuMem rm; u8 *cold; bool spill, filed; u32 pins; u64 at[16], one; i64 held; u8 kind; } Soft;
 static Soft *soft[1024]; static pthread_rwlock_t soft_mu = PTHREAD_RWLOCK_INITIALIZER;
-static struct { VkBuffer h; GpuMem m; u64 va; } scr[LANES]; static __thread int lane_now;
+typedef struct ScratchPin { struct ScratchPin *next; VkCommandBuffer cb; } ScratchPin;
+typedef struct { VkBuffer h; GpuMem m; u64 va; u32 plain, raw; ScratchPin *pins; bool pinned; } Scratch;
+static Scratch scr[LANES]; static __thread int lane_now;
 static pthread_mutex_t make_mu = PTHREAD_MUTEX_INITIALIZER; static VkPipelineLayout lay; static VkPipeline pipe_of[NKIND * CODECS]; static VkShaderModule mod;
 static PFN_vkCreateImage r_image; static PFN_vkDestroyImage r_unimage; static PFN_vkCreateImageView r_view; static PFN_vkCmdCopyBufferToImage2 r_put; static PFN_vkCmdCopyImageToBuffer2 r_get; static PFN_vkCmdCopyImage2 r_copy;
 static PFN_vkGetPhysicalDeviceFormatProperties2 r_fmt; static PFN_vkGetPhysicalDeviceImageFormatProperties2 r_imgfmt; static PFN_vkDestroyDevice r_undev; static Dev *dv;
@@ -1330,9 +1332,77 @@ static bool buf_new(u64 n, VkBufferUsageFlags use, VkBuffer *h, GpuMem *m) {
     return buf_alloc(MEM_GPU, n, use, h, m);
 }
 static u64 addr(VkBuffer h) { VkBufferDeviceAddressInfo a = SB(VkBufferDeviceAddressInfo, BUFFER_DEVICE_ADDRESS_INFO, .buffer = h); return dv->vkGetBufferDeviceAddress(dv->h, &a); }
-static bool scratch(int l) {
-    pthread_mutex_lock(&make_mu); bool ok = scr[l].h != VK_NULL_HANDLE; if (!ok && (ok = buf_new(PLAIN_N + RAW_N, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, &scr[l].h, &scr[l].m))) scr[l].va = addr(scr[l].h);
-    pthread_mutex_unlock(&make_mu); return ok;
+static void scratch_trim(int level) {
+    (void)level;
+    for (int l = 0; l < LANES && ram_gap(); l++) {
+        if (pthread_mutex_trylock(&make_mu)) return;
+        Scratch *s = &scr[l], old = {0};
+        if (s->h && !s->pins && !s->pinned) { old = *s; *s = (Scratch){0}; }
+        if (old.h) {
+            dv->vkDestroyBuffer(dv->h, old.h, NULL);
+            gpu_free(dv, &old.m);
+            ram_give(Z_BC, old.plain + old.raw);
+        }
+        pthread_mutex_unlock(&make_mu);
+    }
+}
+static void scratch_retire(VkCommandBuffer cb) {
+    pthread_mutex_lock(&make_mu);
+    for (int l = 0; l < LANES; l++) {
+        Scratch *s = &scr[l];
+        ScratchPin **at = &s->pins;
+        while (*at && (*at)->cb != cb) at = &(*at)->next;
+        if (!*at) continue;
+        ScratchPin *p = *at; *at = p->next; free(p);
+        if (!s->pins && !s->pinned) {
+            atomic_fetch_sub(&ram_zones[Z_BC].used, s->plain + s->raw);
+            ram_touch(Z_BC);
+        }
+    }
+    pthread_mutex_unlock(&make_mu);
+}
+static bool scratch(int l, VkCommandBuffer cb, const Soft *image) {
+    pthread_mutex_lock(&make_mu);
+    Scratch *s = &scr[l];
+    bool dynamic = opt_on(OPT_MEM_DYNAMIC);
+    if (!s->h) {
+        u32 plain = PLAIN_N, raw = RAW_N;
+        if (dynamic) {
+            // Luôn đủ cho một hàng khối, kể cả ảnh rộng hơn ở lần sau.
+            u64 width = dv->props.limits.maxImageDimension2D;
+            u64 floor_plain = MIN(PLAIN_N, ((width + 3) / 4) * 128);
+            u64 floor_raw = MIN(RAW_N, width * 16);
+            u64 need = (u64)image->w * image->he * image->tb;
+            u64 budget = ram_max(Z_BC) / LANES;
+            plain = (u32)MAX(floor_plain, MIN(MIN(need, budget / 2), 2ull << 20));
+            plain = (plain + 255u) & ~255u;
+            raw = (u32)MAX(floor_raw, plain / 4);
+            if (!ram_take(Z_BC, plain + raw)) goto fail;
+            atomic_store(&ram_zones[Z_BC].shrink, scratch_trim);
+        }
+        if (!buf_new(plain + raw, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, &s->h, &s->m)) {
+            if (dynamic) ram_give(Z_BC, plain + raw);
+            s->h = VK_NULL_HANDLE;
+            goto fail;
+        }
+        s->plain = plain; s->raw = raw; s->va = addr(s->h);
+    }
+    if (dynamic && !s->pinned) {
+        ScratchPin *p = s->pins;
+        while (p && p->cb != cb) p = p->next;
+        if (!p) {
+            if (!s->pins) atomic_fetch_add(&ram_zones[Z_BC].used, s->plain + s->raw);
+            p = malloc(sizeof *p);
+            if (p) { *p = (ScratchPin){ s->pins, cb }; s->pins = p; }
+            else s->pinned = true;
+        }
+    }
+    pthread_mutex_unlock(&make_mu);
+    return true;
+fail:
+    pthread_mutex_unlock(&make_mu);
+    return false;
 }
 typedef struct { u64 src, dst; u32 bw, bh, row, slice, drow, dslice, width, height, first; } Push;
 static VkPipeline pipe_get(int kind) {
@@ -1351,7 +1421,7 @@ static void bar_in(VkCommandBuffer cb) { bar(cb, XF | CS, VK_ACCESS_2_TRANSFER_W
 
 // Đang mở dở cho một ảnh: gom nhiều vùng vào cùng một rào cho tới khi vùng tạm đầy
 typedef struct { VkCommandBuffer cb; Soft *s; VkImageLayout lay; VkPipeline p; int l; u64 used; VkBufferImageCopy2 r[32]; u32 n; } Put;
-static bool put_open(Put *q, VkCommandBuffer cb, Soft *s, VkImageLayout lay_now) { memset(q, 0, sizeof *q); q->cb = cb; q->s = s; q->lay = lay_now; q->l = lane_now; q->p = pipe_get(kind_of(s->bc) + s->codec * NKIND); s->used = true; atomic_fetch_add(&st_ops, 1); return q->p && scratch(q->l); }
+static bool put_open(Put *q, VkCommandBuffer cb, Soft *s, VkImageLayout lay_now) { memset(q, 0, sizeof *q); q->cb = cb; q->s = s; q->lay = lay_now; q->l = lane_now; q->p = pipe_get(kind_of(s->bc) + s->codec * NKIND); s->used = true; atomic_fetch_add(&st_ops, 1); return q->p && scratch(q->l, cb, s); }
 static void put_flush(Put *q) {
     if (!q->n) return;
     bar(q->cb, CS, VK_ACCESS_2_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
@@ -1363,9 +1433,9 @@ static void put_blocks(Put *q, u64 va, u32 row, u32 slice, VkImageSubresourceLay
     const u32 bw = (e.width + side - 1) / side, bh = (e.height + side - 1) / side;
     const u32 drow = bw * (s->codec == EAC ? s->bb : s->codec ? 16 : 4 * s->tb);
     const u32 line = s->codec ? drow : drow * 4;
-    if (!bw || !bh || !e.depth || line > PLAIN_N) return;
+    if (!bw || !bh || !e.depth || line > scr[q->l].plain) return;
     for (u32 z = 0; z < e.depth; z++) for (u32 y = 0; y < bh;) {
-        u32 room = (u32)((PLAIN_N - q->used) / line), n = MIN(room, bh - y); if (!n || q->n == 32) { put_flush(q); continue; }
+        u32 room = (u32)((scr[q->l].plain - q->used) / line), n = MIN(room, bh - y); if (!n || q->n == 32) { put_flush(q); continue; }
         if (!q->n) bar_in(q->cb);
         Push p = { va + (u64)z * slice + (side > 4 ? 0 : (u64)y * row), scr[q->l].va + q->used, bw, n, row, slice, drow, 0, e.width, e.height, y };
         d->vkCmdBindPipeline(q->cb, VK_PIPELINE_BIND_POINT_COMPUTE, q->p); d->vkCmdPushConstants(q->cb, lay, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof p, &p); d->vkCmdDispatch(q->cb, (bw + 7) / 8, (n + 7) / 8, 1);
@@ -1520,6 +1590,7 @@ static bool spill_once(Soft *s) {
     return true;
 }
 void bc_retire(VkCommandBuffer cb) {
+    if (opt_on(OPT_MEM_DYNAMIC)) scratch_retire(cb);
     if (!atomic_load(&file_active)) return;
     pthread_mutex_lock(&file_mu);
     Pin **q = &pins[pin_slot(cb)];
@@ -1709,17 +1780,17 @@ static void do_copy(VkCommandBuffer cb, const VkCopyImageInfo2 *i) {
             }
             if (!direct) put_flush(&q);
         } else if (d) { // UINT -> BC: mỗi điểm nguồn là một khối
-            Put q; if (!put_open(&q, cb, d, i->dstImageLayout)) return; const u32 row = e.width * d->bb, most = MAX(1u, RAW_N / row);
+            Put q; if (!put_open(&q, cb, d, i->dstImageLayout)) return; const u32 row = e.width * d->bb, most = MAX(1u, scr[q.l].raw / row);
             for (u32 l = 0; l < L; l++) for (u32 z = 0; z < e.depth; z++) for (u32 y = 0; y < e.height; y += most) {
                 u32 n = MIN(most, e.height - y); put_flush(&q); bar_in(cb); VkImageSubresourceLayers ss = r.srcSubresource, ds = r.dstSubresource; ss.baseArrayLayer += l; ds.baseArrayLayer += l; ss.layerCount = ds.layerCount = 1;
-                VkBufferImageCopy2 c = SB(VkBufferImageCopy2, BUFFER_IMAGE_COPY_2, .bufferOffset = PLAIN_N, .imageSubresource = ss, .imageOffset = { so.x, so.y + (i32)y, so.z + (i32)z }, .imageExtent = { e.width, n, 1 }); VkCopyImageToBufferInfo2 g = SB(VkCopyImageToBufferInfo2, COPY_IMAGE_TO_BUFFER_INFO_2, .srcImage = i->srcImage, .srcImageLayout = i->srcImageLayout, .dstBuffer = scr[q.l].h, .regionCount = 1, .pRegions = &c); r_get(cb, &g);
+                VkBufferImageCopy2 c = SB(VkBufferImageCopy2, BUFFER_IMAGE_COPY_2, .bufferOffset = scr[q.l].plain, .imageSubresource = ss, .imageOffset = { so.x, so.y + (i32)y, so.z + (i32)z }, .imageExtent = { e.width, n, 1 }); VkCopyImageToBufferInfo2 g = SB(VkCopyImageToBufferInfo2, COPY_IMAGE_TO_BUFFER_INFO_2, .srcImage = i->srcImage, .srcImageLayout = i->srcImageLayout, .dstBuffer = scr[q.l].h, .regionCount = 1, .pRegions = &c); r_get(cb, &g);
                 VkOffset3D o = { dof.x, dof.y + (i32)(y * 4), dof.z + (i32)z }; VkExtent3D x = { MIN(e.width * 4, mipn(d->w, ds.mipLevel) - (u32)o.x), MIN(n * 4, mipn(d->he, ds.mipLevel) - (u32)o.y), 1 };
                 if (d->raw && block_side(d->codec) > 4) {
-                    patch_large(&q, scr[q.l].h, PLAIN_N, row, row * n, ds, o, x);
+                    patch_large(&q, scr[q.l].h, scr[q.l].plain, row, row * n, ds, o, x);
                     continue;
                 }
-                put_blocks(&q, scr[q.l].va + PLAIN_N, row, row * n, ds, o, x);
-                if (d->raw) { u32 a, b; u64 t = raw_at(d, ds.mipLevel, ds.baseArrayLayer, o, &a, &b); put_flush(&q); bar_in(cb); rows_copy(cb, scr[q.l].h, PLAIN_N, row, row * n, d->raw, t, a, b, row, n, 1); }
+                put_blocks(&q, scr[q.l].va + scr[q.l].plain, row, row * n, ds, o, x);
+                if (d->raw) { u32 a, b; u64 t = raw_at(d, ds.mipLevel, ds.baseArrayLayer, o, &a, &b); put_flush(&q); bar_in(cb); rows_copy(cb, scr[q.l].h, scr[q.l].plain, row, row * n, d->raw, t, a, b, row, n, 1); }
             }
             put_flush(&q);
         } else { // BC -> UINT: từ bản gốc
@@ -1877,10 +1948,20 @@ static VKAPI_ATTR VkResult VKAPI_CALL w_imgfmt(VkPhysicalDevice p, const VkPhysi
     VkPhysicalDeviceImageFormatInfo2 q = *i; q.format = bc_plain(i->format); VkResult e = r_imgfmt(p, &q, o); if (!e) o->imageFormatProperties.sampleCounts = VK_SAMPLE_COUNT_1_BIT; return e;
 }
 static VKAPI_ATTR void VKAPI_CALL w_undev(VkDevice h, const VkAllocationCallbacks *a) {
+    pthread_mutex_lock(&make_mu);
+    if (opt_on(OPT_MEM_DYNAMIC)) {
+        atomic_store(&ram_zones[Z_BC].shrink, NULL);
+        for (int k = 0; k < LANES; k++) while (scr[k].pins) {
+            ScratchPin *p = scr[k].pins;
+            scr[k].pins = p->next;
+            free(p);
+        }
+        ram_sample(Z_BC, 0, 0);
+    }
     Dev *d = dv; for (int k = 0; k < LANES; k++) if (scr[k].h) { d->vkDestroyBuffer(h, scr[k].h, NULL); gpu_free(d, &scr[k].m); } memset(scr, 0, sizeof scr); for (int k = 0; k < NKIND * CODECS; k++) if (pipe_of[k]) d->vkDestroyPipeline(h, pipe_of[k], NULL); memset(pipe_of, 0, sizeof pipe_of);
     if (mod) d->vkDestroyShaderModule(h, mod, NULL);
     if (lay) d->vkDestroyPipelineLayout(h, lay, NULL);
-    mod = VK_NULL_HANDLE; lay = VK_NULL_HANDLE; r_undev(h, a);
+    mod = VK_NULL_HANDLE; lay = VK_NULL_HANDLE; pthread_mutex_unlock(&make_mu); r_undev(h, a);
 }
 void bc_install(Dev *d) {
     if (d->bc || d->vkCreateImage == w_image) return;

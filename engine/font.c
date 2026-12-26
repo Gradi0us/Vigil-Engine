@@ -1,6 +1,8 @@
 // Bộ dựng chữ: đọc TrueType và OpenType (glyf, CFF, CFF2), tìm phông trong máy, thay phông Windows, mượn chữ còn thiếu, dựng hình có khử răng cưa.
 // nt_gdi.c gộp tệp này vào (định nghĩa GUI_UNITY rồi #include), nên dịch riêng thì ra tệp rỗng. Mọi hàm ở đây chạy khi đang giữ khoá chung.
 #ifdef GUI_UNITY
+#include "bo_nho.h"
+#include "toi_uu.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -577,9 +579,21 @@ struct Font {
     u32 *key; Glyph **val; u32 cap, used;
 };
 static Font *fonts; static size_t glyph_bytes;
+static void glyph_shrink(int level);
+static void glyph_note(const Glyph *g) {
+    glyph_bytes += sizeof *g + (size_t)g->w * g->h;
+    if (opt_on(OPT_MEM_DYNAMIC)) {
+        atomic_store(&ram_zones[Z_GLYPH].shrink, glyph_shrink);
+        ram_sample(Z_GLYPH, glyph_bytes, glyph_bytes);
+    }
+}
 
 static void font_drop_glyphs(Font *f) { for (u32 i = 0; i < f->cap; i++) free(f->val[i]); free(f->key); free(f->val); f->key = NULL; f->val = NULL; f->cap = f->used = 0; }
 static Glyph **glyph_slot(Font *f, u32 key) { // key khác 0
+    if (opt_on(OPT_MEM_DYNAMIC)) {
+        ram_touch(Z_GLYPH);
+        atomic_store(&ram_zones[Z_GLYPH].used, glyph_bytes);
+    }
     if (f->used * 4 >= f->cap * 3) {
         const u32 cap = f->cap ? f->cap * 2 : 128;
         u32 *k = calloc(cap, 4); Glyph **v = calloc(cap, sizeof(*v));
@@ -855,14 +869,14 @@ static const Glyph *font_char(Font *f, u32 ch) {
     if (!gid) { FontFace *b = borrow_face(ch, f->lf.charset); if (b) face = b, gid = face_gid(b, ch); }
     *slot = face ? face_glyph(f, face, gid, ch) : dot_glyph(f, ch);
 done:
-    if (*slot) glyph_bytes += sizeof(Glyph) + (size_t)(*slot)->w * (*slot)->h;
+    if (*slot) glyph_note(*slot);
     return *slot ? *slot : &no_glyph;
 }
 static const Glyph *font_gid(Font *f, u32 gid) { // ETO_GLYPH_INDEX
     if (!f->face) return font_char(f, gid);
     Glyph **slot = glyph_slot(f, 0x80000000u | gid);
     if (!slot) return &no_glyph;
-    if (!*slot && (*slot = face_glyph(f, f->face, gid < (u32)f->face->glyphs ? gid : 0, 0))) glyph_bytes += sizeof(Glyph) + (size_t)(*slot)->w * (*slot)->h;
+    if (!*slot && (*slot = face_glyph(f, f->face, gid < (u32)f->face->glyphs ? gid : 0, 0))) glyph_note(*slot);
     return *slot ? *slot : &no_glyph;
 }
 
@@ -918,8 +932,23 @@ static void size_at(const Font *f, int ppem, int *asc, int *desc) {
 }
 static bool dotted_name(const u16 *w) { return name_is(w, "Fixedsys", 8) || name_is(w, "Terminal", 8) || name_is(w, "Vigil", 5); }
 
-static void fonts_flush(void) { while (fonts) { Font *f = fonts; fonts = f->next; font_drop_glyphs(f); free(f); } glyph_bytes = 0; font_gen++; }
-static void fonts_trim(void) { if (glyph_bytes > 48u << 20) fonts_flush(); } // chỉ gọi lúc chưa giữ con trỏ Glyph nào
+static void fonts_flush(void) { while (fonts) { Font *f = fonts; fonts = f->next; font_drop_glyphs(f); free(f); } glyph_bytes = 0; font_gen++;
+    if (opt_on(OPT_MEM_DYNAMIC)) ram_sample(Z_GLYPH, 0, 0);
+}
+// Tách bảng trong khoá, trả các ảnh chữ ngoài khoá.
+static void glyph_shrink(int level) {
+    (void)level;
+    if (pthread_mutex_trylock(gui_mutex())) return;
+    Font *old = fonts;
+    fonts = NULL; glyph_bytes = 0; font_gen++;
+    ram_sample(Z_GLYPH, 0, 0);
+    pthread_mutex_unlock(gui_mutex());
+    while (old) {
+        Font *f = old; old = f->next;
+        font_drop_glyphs(f); free(f);
+    }
+}
+static void fonts_trim(void) { if (glyph_bytes > (opt_on(OPT_MEM_DYNAMIC) ? ram_max(Z_GLYPH) : 48u << 20)) fonts_flush(); } // chỉ gọi lúc chưa giữ con trỏ Glyph nào
 
 // sx, sy: số điểm ảnh trên một đơn vị logic. turn: phép xoay thêm của DC (ma trận 2x2), NULL nếu không có.
 static Font *font_open(const LogFont *want, double sx, double sy, const double *turn) {

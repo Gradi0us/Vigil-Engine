@@ -21,12 +21,20 @@ static void lock_init(void) {
     pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
     pthread_mutex_init(&big_lock, &a);
 }
+static __thread unsigned gui_depth;
 void gui_lock(void) {
     static pthread_once_t once = PTHREAD_ONCE_INIT;
     pthread_once(&once, lock_init);
     pthread_mutex_lock(&big_lock);
+    if (opt_on(OPT_MEM_DYNAMIC)) gui_depth++;
 }
-void gui_unlock(void) { pthread_mutex_unlock(&big_lock); }
+void gui_unlock(void) {
+    if (opt_on(OPT_MEM_DYNAMIC) && !--gui_depth && glyph_bytes) {
+        fonts_trim();
+        atomic_store(&ram_zones[Z_GLYPH].used, 0);
+    }
+    pthread_mutex_unlock(&big_lock);
+}
 pthread_mutex_t *gui_mutex(void) { return &big_lock; }
 
 // Khoá cả thân hàm, nên return ở đâu cũng được.

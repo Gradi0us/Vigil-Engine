@@ -155,6 +155,7 @@ void optics_frame(OpticsAuto *a, double gpu_ms, bool generated, bool compiled);
     X(MEM_HOT, "mem.onong", 0, 0, "co đệm theo bậc và giữ ô đọc lại") \
     X(MEM_EARLY, "mem.daysom", 0, 0, "dự trữ theo tốc độ GPU") \
     X(MEM_CHUNK, "mem.khuc", 0, 0, "cấp heap buffer theo khúc") \
+    X(MEM_DYNAMIC, "mem.dong", 0, 0, "cấp và thu hồi vùng đệm theo nhu cầu") \
     X(MEM_STALE, "mem.anhnguoi", 0, 0, "thống kê ảnh không gắn bảng 60 giây") \
     X(GPU_BC_COLD, "gpu.bcnguoi",  0, 0, "giữ BC gốc trong RAM thường tới khi sửa hoặc chép giữa hai ảnh")
 enum {

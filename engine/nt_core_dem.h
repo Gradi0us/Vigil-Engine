@@ -115,7 +115,7 @@ static void disk_cache(int map, u64 limit) {
         }
         if (loaded) atomic_fetch_add(&ram_pages.reads, loaded * hp);
         if (d->ahead && disk_epoch - d->ahead > 8) { disk_bad++; d->ahead = 0; }
-        if (opt_on(OPT_MEM_HOT) && (hit || miss)) d->hot = disk_repeat(&d->reads, now);
+        if ((opt_on(OPT_MEM_HOT) || opt_on(OPT_MEM_DYNAMIC)) && (hit || miss)) d->hot = disk_repeat(&d->reads, now);
         if (d->hot && now - d->reads.when[(d->reads.count - 1) % 3] <= 30 &&
             restored < 4 && disk_restore(i, at, now)) {
             restored++;
@@ -155,6 +155,7 @@ static void disk_cache(int map, u64 limit) {
                 break;
             }
         }
+    if (opt_on(OPT_MEM_DYNAMIC)) ram_sample(Z_PAGE, cached, mapped < cached ? mapped : cached);
     atomic_store(&ram_pages.cached, cached);
     atomic_store(&ram_pages.mapped, mapped < cached ? mapped : cached);
 }
@@ -175,7 +176,7 @@ static u32 disk_rank(int map, DiskCandidate *pick, bool swap, bool over) {
     unsigned char pages[DISK_CHUNK / 4096];
     u64 q[DISK_CHUNK / 4096];
     for (u64 at = 0x10000; (at = disk_next(at)) && n < DISK_SLOTS; at += DISK_CHUNK) {
-        if (opt_on(OPT_MEM_HOT) && disk_held(at, now)) continue;
+        if ((opt_on(OPT_MEM_HOT) || opt_on(OPT_MEM_DYNAMIC)) && disk_held(at, now)) continue;
         if (map < 0) {
             // Máy chặn pagemap: chỉ xét ô chưa ánh xạ tệp, không thăm dò swap.
             LOCK(vm_mu);

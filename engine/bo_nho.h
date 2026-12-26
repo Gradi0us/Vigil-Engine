@@ -71,3 +71,22 @@ void ram_all_idle(bool on);                       // nt_thread.c: không còn lu
 u64 ram_cap(u64 usual);                           // trần của một cache dựng lại được, theo mức áp lực: 0 nguyên, 1 còn 3/4, 2 còn 1/2, 3 còn 1/4
 void ram_huge(void *p, u64 n);                    // mem.tranglon: xin trang 64 KB (mTHP) hay 2 MB cho vùng sẽ dùng gần hết
 void ram_burst(void);                             // vừa đổi cảnh hay sắp đọc dồn dập: xem ngay nhóm trang nào đang bị kéo về và kéo nốt cả nhóm
+
+// Chỉ thu hồi vùng có thể dựng lại. Hàm dọn tồn tại suốt phiên.
+enum { Z_VK, Z_UPLOAD, Z_DESC, Z_SLICE, Z_HEAP, Z_GLYPH, Z_PAGE, Z_BC, Z_CODE, Z_SOUND, Z_VIDEO, Z_UNIT, Z_COUNT };
+typedef void (*RamShrink)(int pressure);
+typedef struct {
+    const char *name;
+    u64 floor, ceiling, divisor;
+    _Atomic u64 held, used, peak, activity;
+    _Atomic(RamShrink) shrink;
+} RamZone;
+extern RamZone ram_zones[Z_COUNT];
+u64 ram_max(int id);
+u64 ram_grow(int id, u64 need, u64 step);
+bool ram_take(int id, u64 bytes);
+void ram_give(int id, u64 bytes);
+void ram_sample(int id, u64 held, u64 used);
+static inline void ram_touch(int id) {
+    atomic_fetch_add_explicit(&ram_zones[id].activity, 1, memory_order_relaxed);
+}

@@ -1844,7 +1844,36 @@ static void wide_run(List *l, const Sig *s, u32 most, const Res *b, u64 off, con
 // Direct3D 12 cho ghi lại danh sách ngay sau khi nộp, và chương trình có thể giữ hàng nghìn bộ cấp lệnh mà lâu không Reset. Nếu mỗi bản ghi giữ command buffer riêng tới lúc bộ cấp Reset
 // thì driver giữ vài chục KB RAM và bộ nhớ GPU không tráo được cho từng cái. Bản ghi đã bị thay thì không ai nộp lại được nữa: GPU chạy xong là dùng lại.
 static void unit_husk(Device *dev, Unit *u) { if (u->pool) dev->d->vkDestroyCommandPool(dev->d->h, u->pool, NULL); u->pool = VK_NULL_HANDLE; u->cb = VK_NULL_HANDLE; LOCK(dev->unit_mu); u->next = dev->husk; dev->husk = u; UNLOCK(dev->unit_mu); } // chỉ bỏ phần của driver: Hold cũ còn có thể nhìn vào life, nên vỏ không bao giờ free
-static void unit_spare(Device *dev, Unit *u) { bc_retire(u->cb); LOCK(dev->unit_mu); bool keep = dev->nspare < 256 && !(opt_on(OPT_MEM_POOL) && ram_guard(0)); if (keep) { u->next = dev->spare[u->lane]; dev->spare[u->lane] = u; dev->nspare++; dev->spare_n[u->lane]++; } UNLOCK(dev->unit_mu); if (!keep) unit_husk(dev, u); }
+static void unit_shrink(int level) {
+    Device *dev = the_dev;
+    for (int i = 0; i < (level >= 2 ? 256 : 8) && ram_gap(); i++) {
+        if (!dev || pthread_mutex_trylock(&dev->unit_mu)) return;
+        Unit *u = NULL;
+        for (int k = 0; k < 4; k++) if ((u = dev->spare[k])) {
+            dev->spare[k] = u->next;
+            dev->spare_n[k]--; dev->nspare--;
+            dev->spare_low[k] = MIN(dev->spare_low[k], dev->spare_n[k]);
+            ram_give(Z_UNIT, 1);
+            break;
+        }
+        UNLOCK(dev->unit_mu);
+        if (!u) return;
+        unit_husk(dev, u);
+    }
+}
+static void unit_spare(Device *dev, Unit *u) {
+    bc_retire(u->cb);
+    LOCK(dev->unit_mu);
+    bool dynamic = opt_on(OPT_MEM_DYNAMIC);
+    bool keep = dynamic ? ram_take(Z_UNIT, 1) : dev->nspare < 256 && !(opt_on(OPT_MEM_POOL) && ram_guard(0));
+    if (keep) {
+        u->next = dev->spare[u->lane]; dev->spare[u->lane] = u;
+        dev->nspare++; dev->spare_n[u->lane]++;
+        if (dynamic) atomic_store(&ram_zones[Z_UNIT].shrink, unit_shrink);
+    }
+    UNLOCK(dev->unit_mu);
+    if (!keep) unit_husk(dev, u);
+}
 static bool hold_end(Hold *h) { u32 was = h->life; return atomic_compare_exchange_strong(&h->u->life, &was, was + 1); } // đúng một bên được trả
 static void unit_orphan(Device *dev, Hold *h, int n) { for (int k = 0; k < n; k++) if (hold_end(&h[k])) { Unit *u = h[k].u; LOCK(dev->unit_mu); u->next = dev->orphan; dev->orphan = u; UNLOCK(dev->unit_mu); } } // có thể còn nằm trong hàng đợi hay trên GPU
 static void unit_tidy(Device *dev) { // dev->mu đang giữ
@@ -1869,14 +1898,14 @@ static void unit_lean(Device *dev) {
 }
 static Unit *unit_take(Device *dev, u32 lane) {
     VKD; if (!pthread_mutex_trylock(&dev->mu)) { unit_tidy(dev); UNLOCK(dev->mu); } // luồng khác đang nộp thì thôi, không đứng chờ
-    if (opt_on(OPT_MEM_POOL) && ram_guard(0)) {
+    if (!opt_on(OPT_MEM_DYNAMIC) && opt_on(OPT_MEM_POOL) && ram_guard(0)) {
         LOCK(dev->unit_mu);
         Unit *old = dev->spare[lane]; dev->spare[lane] = NULL;
         dev->nspare -= dev->spare_n[lane]; dev->spare_low[lane] = dev->spare_n[lane] = 0;
         UNLOCK(dev->unit_mu);
         while (old) { Unit *next = old->next; unit_husk(dev, old); old = next; }
-    } else if (opt_on(OPT_MEM_LEAN)) unit_lean(dev);
-    LOCK(dev->unit_mu); Unit *u = dev->spare[lane]; if (u) { dev->spare[lane] = u->next; dev->nspare--; dev->spare_n[lane]--; } dev->spare_low[lane] = MIN(dev->spare_low[lane], dev->spare_n[lane]); UNLOCK(dev->unit_mu);
+    } else if (!opt_on(OPT_MEM_DYNAMIC) && opt_on(OPT_MEM_LEAN)) unit_lean(dev);
+    LOCK(dev->unit_mu); Unit *u = dev->spare[lane]; if (u) { if (opt_on(OPT_MEM_DYNAMIC)) ram_give(Z_UNIT, 1); dev->spare[lane] = u->next; dev->nspare--; dev->spare_n[lane]--; } dev->spare_low[lane] = MIN(dev->spare_low[lane], dev->spare_n[lane]); UNLOCK(dev->unit_mu);
     if (u) { if (!v->vkResetCommandPool(v->h, u->pool, opt_on(OPT_MEM_LEAN) ? VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT : 0)) { atomic_fetch_add(&u->life, 1); opt_count(OPT_MEM_CMD, 1); return u; } unit_husk(dev, u); }
     LOCK(dev->unit_mu); u = dev->husk; if (u) dev->husk = u->next; UNLOCK(dev->unit_mu); if (!u) { if (!(u = calloc(1, sizeof *u))) return NULL; atomic_init(&u->life, 1); }
     u->lane = lane; VkCommandPoolCreateInfo i = VKS(VkCommandPoolCreateInfo, COMMAND_POOL_CREATE_INFO), .queueFamilyIndex = dev->lane[lane].family }; if (v->vkCreateCommandPool(v->h, &i, NULL, &u->pool)) { u->pool = VK_NULL_HANDLE; unit_husk(dev, u); return NULL; }
@@ -2974,16 +3003,16 @@ static MemHeap *heap_new(Device *dev, const HeapDesc *d, u32 *e) {
     if (!(d->flags & 4) && res_req(dev, &b, &r)) q.memoryTypeBits &= r.memoryTypeBits;
     if (!only_buf) for (int k = 0; k < 3; k++) { if (k < 2 ? d->flags & 0x40 : d->flags & 0x80) continue; ResDesc t = { .dim = 3, .w = 256, .h = 256, .layers = 1, .mips = 1, .samples = 1, .fmt = k == 1 ? 40 : 28, .flags = k == 0 ? 1 : k == 1 ? 2 : 0 }; if (res_req(dev, &t, &r) && (q.memoryTypeBits & r.memoryTypeBits)) q.memoryTypeBits &= r.memoryTypeBits; }
     h->need = q; h->only_buf = only_buf; detail_heap(h);
-    if (opt_on(OPT_MEM_PAGES) && only_buf && d->p.type == 1 && d->flags == 0xc0 &&
+    if ((opt_on(OPT_MEM_PAGES) || opt_on(OPT_MEM_DYNAMIC)) && only_buf && d->p.type == 1 && d->flags == 0xc0 &&
         dev->sparse_buf && !tier_of(dev) && v->f.sparseResidencyAliased &&
         q.size >= 16ull << 20 && q.size <= v->props.limits.sparseAddressSpaceSize &&
         q.size <= (u64)v->gpu_memory_mb << 20)
         h->pages = calloc(page_count(h), sizeof *h->pages);
-    if (!h->pages && opt_on(OPT_MEM_CHUNK) && d->p.type == 1 && d->flags == 0xc0 &&
+    if (!h->pages && (opt_on(OPT_MEM_CHUNK) || opt_on(OPT_MEM_DYNAMIC)) && d->p.type == 1 && d->flags == 0xc0 &&
         !tier_of(dev) && q.size > BUFFER_CHUNK && q.size <= (u64)v->gpu_memory_mb << 20 &&
         q.alignment && !(BUFFER_CHUNK % q.alignment))
         h->chunks = calloc(chunk_count(h),sizeof *h->chunks);
-    if (!h->pages && !h->chunks && !opt_on(OPT_MEM_SINGLE) && !heap_ready(h)) { com_put(h); *e = E_OUTOFMEMORY; return NULL; } if (q.size > (u64)v->gpu_memory_mb << 20) { com_put(h); *e = E_OUTOFMEMORY; return NULL; } return h;
+    if (!h->pages && !h->chunks && !opt_on(OPT_MEM_DYNAMIC) && !opt_on(OPT_MEM_SINGLE) && !heap_ready(h)) { com_put(h); *e = E_OUTOFMEMORY; return NULL; } if (q.size > (u64)v->gpu_memory_mb << 20) { com_put(h); *e = E_OUTOFMEMORY; return NULL; } return h;
 }
 F(dev_CreateHeap) { u32 e = 0; MemHeap *h = heap_new(P(Device, 0), P(HeapDesc, 1), &e); if (!h) { if (P(void *, 3)) *P(void *, 3) = NULL; return e; } return com_give(h, P(Guid, 2), P(void *, 3)); }
 F(dev_CreateHeap1) { u32 e = 0; MemHeap *h = heap_new(P(Device, 0), P(HeapDesc, 1), &e); if (!h) { if (P(void *, 4)) *P(void *, 4) = NULL; return e; } return com_give(h, P(Guid, 3), P(void *, 4)); }
