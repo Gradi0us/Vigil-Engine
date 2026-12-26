@@ -1,6 +1,7 @@
 // COM viết bằng C: bảng hàm mà mã Windows gọi được, lớp tích hợp, xưởng lớp, và ole32, oleaut32.
 #define _GNU_SOURCE
 #include "nt_ext.h"
+#include "nt_thieu.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -35,6 +36,12 @@ static const Guid IID_IUnknown = { 0x00000000, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0
 static const Guid IID_IClassFactory = { 0x00000001, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
 
 static void guid_text(const Guid *g, char *o);
+static u32 missing_iid(const Guid *iid) {
+    if (opt_on(OPT_MISSING) && iid) {
+        char t[40]; guid_text(iid, t); missing_event(&self->cpu, "IID", t);
+    }
+    return E_NOINTERFACE;
+}
 
 // ======== bảng hàm ========
 
@@ -89,7 +96,7 @@ typedef struct { u64 vt; _Atomic u32 ref; ComCreate create; } Factory;
 F(fac_qi) {
     const Guid *g = P(Guid, 1); u64 *o = P(u64, 2);
     if (!o) return E_POINTER;
-    if (!guid_eq(g, &IID_IUnknown) && !guid_eq(g, &IID_IClassFactory)) { *o = 0; return E_NOINTERFACE; }
+    if (!guid_eq(g, &IID_IUnknown) && !guid_eq(g, &IID_IClassFactory)) { *o = 0; return missing_iid(g); }
     atomic_fetch_add(&P(Factory, 0)->ref, 1); *o = arg(c, 0); return S_OK;
 }
 F(fac_addref) { return atomic_fetch_add(&P(Factory, 0)->ref, 1) + 1; }
@@ -99,12 +106,13 @@ F(fac_create) {
     if (!o) return E_POINTER;
     *o = 0;
     if (arg(c, 1)) return CLASS_E_NOAGGREGATION;
-    return P(Factory, 0)->create(P(Guid, 2), (void **)o);
+    u32 hr = P(Factory, 0)->create(P(Guid, 2), (void **)o);
+    return hr == E_NOINTERFACE ? missing_iid(P(Guid, 2)) : hr;
 }
 F(fac_lock) { return S_OK; }
 static u32 factory_new(ComCreate create, const Guid *iid, u64 *out) {
     static const ApiFn fn[] = { f_fac_qi, f_fac_addref, f_fac_release, f_fac_create, f_fac_lock };
-    if (!guid_eq(iid, &IID_IUnknown) && !guid_eq(iid, &IID_IClassFactory)) return E_NOINTERFACE;
+    if (!guid_eq(iid, &IID_IUnknown) && !guid_eq(iid, &IID_IClassFactory)) return missing_iid(iid);
     Factory *f = calloc(1, sizeof *f);
     if (!f) return E_OUTOFMEMORY;
     f->vt = com_vtable("IClassFactory", fn, 5); atomic_init(&f->ref, 1); f->create = create;
@@ -146,6 +154,7 @@ static u32 class_object(const Guid *id, const Guid *iid, u64 *out) {
         if (!get) return 0x800401F8u; // CO_E_DLLNOTFOUND
         u64 k[3] = { (u64)id, (u64)iid, (u64)out }; return (u32)guest_call(&self->cpu, get, 3, k);
     }
+    if (opt_on(OPT_MISSING)) missing_event(&self->cpu, "CLSID", t);
     log_api("lớp COM %s chưa có", t);
     return REGDB_E_CLASSNOTREG;
 }
@@ -153,7 +162,10 @@ static u32 create_instance(const Guid *id, u64 outer, const Guid *iid, u64 *out)
     if (!out) return E_POINTER;
     *out = 0;
     ComCreate make = class_find(id);
-    if (make) return outer ? CLASS_E_NOAGGREGATION : make(iid, (void **)out);
+    if (make) {
+        u32 hr = outer ? CLASS_E_NOAGGREGATION : make(iid, (void **)out);
+        return hr == E_NOINTERFACE ? missing_iid(iid) : hr;
+    }
     u64 f; u32 r = class_object(id, &IID_IClassFactory, &f);
     if (r) return r;
     u64 a[3] = { outer, (u64)iid, (u64)out };
@@ -252,7 +264,7 @@ F(I_RpcMapWin32Status) { return U32(0); }
 // ======== IMalloc ========
 
 static u64 malloc_vt;
-F(mal_qi) { const Guid *g = P(Guid, 1); static const Guid imalloc = { 2, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } }; bool ok = guid_eq(g, &IID_IUnknown) || guid_eq(g, &imalloc); *P(u64, 2) = ok ? arg(c, 0) : 0; return ok ? S_OK : E_NOINTERFACE; }
+F(mal_qi) { const Guid *g = P(Guid, 1); static const Guid imalloc = { 2, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } }; bool ok = guid_eq(g, &IID_IUnknown) || guid_eq(g, &imalloc); *P(u64, 2) = ok ? arg(c, 0) : 0; return ok ? S_OK : missing_iid(g); }
 F(mal_one) { return 1; }
 F(mal_alloc) { return (u64)proc_alloc(arg(c, 1), false); }
 F(mal_realloc) { return !arg(c, 1) ? (u64)proc_alloc(arg(c, 2), false) : !arg(c, 2) ? (proc_free(P(void, 1)), 0) : (u64)proc_realloc(P(void, 1), arg(c, 2)); }
@@ -272,7 +284,7 @@ static Stream *stream_new(Glob *g, int fd);
 F(st_qi) {
     const Guid *g = P(Guid, 1); u64 *o = P(u64, 2);
     if (!o) return E_POINTER;
-    if (!guid_eq(g, &IID_IUnknown) && !guid_eq(g, &IID_IStream) && !guid_eq(g, &IID_ISequentialStream)) { *o = 0; return E_NOINTERFACE; }
+    if (!guid_eq(g, &IID_IUnknown) && !guid_eq(g, &IID_IStream) && !guid_eq(g, &IID_ISequentialStream)) { *o = 0; return missing_iid(g); }
     atomic_fetch_add(&P(Stream, 0)->ref, 1); *o = arg(c, 0); return S_OK;
 }
 F(st_addref) { return atomic_fetch_add(&P(Stream, 0)->ref, 1) + 1; }
@@ -389,7 +401,7 @@ F(CoGetInterfaceAndReleaseStream) { u32 e = marshal_from(P(void, 0), P(Guid, 1),
 
 typedef struct { u64 vt, vt2; _Atomic u32 ref; void *outer; } Ftm; // vt: IUnknown trong, vt2: IMarshal. Đối tượng gộp vào outer
 #define FTM2(p) ((Ftm *)((u64)(p) - 8))
-F(ftm_qi) { Ftm *f = P(Ftm, 0); const Guid *g = P(Guid, 1); u64 *o = P(u64, 2); if (guid_eq(g, &IID_IUnknown)) { atomic_fetch_add(&f->ref, 1); *o = (u64)f; return S_OK; } if (guid_eq(g, &IID_IMarshal)) { com_addref(f->outer); *o = (u64)&f->vt2; return S_OK; } *o = 0; return E_NOINTERFACE; }
+F(ftm_qi) { Ftm *f = P(Ftm, 0); const Guid *g = P(Guid, 1); u64 *o = P(u64, 2); if (guid_eq(g, &IID_IUnknown)) { atomic_fetch_add(&f->ref, 1); *o = (u64)f; return S_OK; } if (guid_eq(g, &IID_IMarshal)) { com_addref(f->outer); *o = (u64)&f->vt2; return S_OK; } *o = 0; return missing_iid(g); }
 F(ftm_addref) { return atomic_fetch_add(&P(Ftm, 0)->ref, 1) + 1; }
 F(ftm_release) { Ftm *f = P(Ftm, 0); u32 n = atomic_fetch_sub(&f->ref, 1) - 1; if (!n) free(f); return n; }
 F(ftm2_qi) { return com_qi(FTM2(arg(c, 0))->outer, P(Guid, 1), P(void *, 2)); }
@@ -411,7 +423,7 @@ F(CoCreateFreeThreadedMarshaler) {
 static struct { void *itf; u32 cookie; } git[1024]; static u32 git_next = 0x100;
 MUTEX(git_mu);
 static u64 git_vt;
-F(git_qi) { static const Guid igit = { 0x146, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } }; bool ok = guid_eq(P(Guid, 1), &IID_IUnknown) || guid_eq(P(Guid, 1), &igit); *P(u64, 2) = ok ? arg(c, 0) : 0; return ok ? S_OK : E_NOINTERFACE; }
+F(git_qi) { static const Guid igit = { 0x146, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } }; bool ok = guid_eq(P(Guid, 1), &IID_IUnknown) || guid_eq(P(Guid, 1), &igit); *P(u64, 2) = ok ? arg(c, 0) : 0; return ok ? S_OK : missing_iid(P(Guid, 1)); }
 F(git_register) { void *itf; u32 e = com_qi(P(void, 1), P(Guid, 2), &itf); if (e) return e; LOCK(git_mu); int i = 0; while (i < 1024 && git[i].itf) i++; if (i < 1024) { git[i].itf = itf; *P(u32, 3) = git[i].cookie = git_next++; } UNLOCK(git_mu); if (i == 1024) { com_release(itf); return E_OUTOFMEMORY; } return S_OK; }
 F(git_revoke) { void *itf = NULL; LOCK(git_mu); for (int i = 0; i < 1024; i++) if (git[i].itf && git[i].cookie == U32(1)) { itf = git[i].itf; git[i].itf = NULL; } UNLOCK(git_mu); com_release(itf); return itf ? S_OK : E_INVALIDARG; }
 F(git_get) { void *itf = NULL; LOCK(git_mu); for (int i = 0; i < 1024; i++) if (git[i].itf && git[i].cookie == U32(1)) itf = git[i].itf; UNLOCK(git_mu); return itf ? com_qi(itf, P(Guid, 2), P(void *, 3)) : E_INVALIDARG; }
@@ -789,7 +801,7 @@ F(DispCallFunc) { // (đối tượng, lệch vtbl, quy ước, kiểu trả, s�
 static const Guid IID_IErrorInfo = { 0x1CF2B120, 0x547D, 0x101B, { 0x8E, 0x65, 0x08, 0, 0x2B, 0x2B, 0xD1, 0x19 } }, IID_ICreateErrorInfo = { 0x22F03340, 0x547D, 0x101B, { 0x8E, 0x65, 0x08, 0, 0x2B, 0x2B, 0xD1, 0x19 } };
 typedef struct { u64 vt, vt2; _Atomic u32 ref; Guid guid; u64 text[3]; u32 context; } ErrInfo; // text: nguồn, mô tả, tệp giúp
 #define EI2(p) ((ErrInfo *)((u64)(p) - 8))
-static u32 ei_query(ErrInfo *e, const Guid *g, u64 *o) { if (guid_eq(g, &IID_IUnknown) || guid_eq(g, &IID_IErrorInfo)) *o = (u64)e; else if (guid_eq(g, &IID_ICreateErrorInfo)) *o = (u64)&e->vt2; else { *o = 0; return E_NOINTERFACE; } atomic_fetch_add(&e->ref, 1); return S_OK; }
+static u32 ei_query(ErrInfo *e, const Guid *g, u64 *o) { if (guid_eq(g, &IID_IUnknown) || guid_eq(g, &IID_IErrorInfo)) *o = (u64)e; else if (guid_eq(g, &IID_ICreateErrorInfo)) *o = (u64)&e->vt2; else { *o = 0; return missing_iid(g); } atomic_fetch_add(&e->ref, 1); return S_OK; }
 static u32 ei_drop(ErrInfo *e) { u32 n = atomic_fetch_sub(&e->ref, 1) - 1; if (!n) { for (int i = 0; i < 3; i++) bstr_free(e->text[i]); free(e); } return n; }
 F(ei_qi) { return ei_query(P(ErrInfo, 0), P(Guid, 1), P(u64, 2)); }
 F(ei_addref) { return atomic_fetch_add(&P(ErrInfo, 0)->ref, 1) + 1; }
@@ -909,7 +921,7 @@ static u32 link_query(Link *l, const Guid *g, u64 *o) {
 static u32 link_drop(Link *l) { u32 n = atomic_fetch_sub(&l->ref, 1) - 1; if (!n) { for (int i = 0; i < L_N; i++) free(l->s[i]); free(l->file); free(l); } return n; }
 static void link_put(Link *l, int i, const void *s, bool w) { free(l->s[i]); l->s[i] = NULL; if (s) { size_t n = w ? w2a(s, -1, NULL, 0) : strlen(s); l->s[i] = malloc(n + 1); if (l->s[i]) { if (w) w2a(s, -1, l->s[i], n + 1); else strcpy(l->s[i], s); } } l->dirty = true; }
 static u64 link_out(Link *l, int i, void *o, i32 cap, bool w) { const char *s = l->s[i] ? l->s[i] : ""; if (!o || cap < 1) return E_INVALIDARG; if (w) { a2w(s, -1, o, (size_t)cap); ((u16 *)o)[cap - 1] = 0; } else snprintf(o, (size_t)cap, "%s", s); return S_OK; }
-LINK(qi) { return link_query(l, P(Guid, 1), P(u64, 2)); }
+LINK(qi) { u32 hr = link_query(l, P(Guid, 1), P(u64, 2)); return hr == E_NOINTERFACE ? missing_iid(P(Guid, 1)) : hr; }
 LINK(addref) { return atomic_fetch_add(&l->ref, 1) + 1; }
 LINK(release) { return link_drop(l); }
 LINK(getpath) { if (P(void, 3)) memset(P(void, 3), 0, w ? 592 : 320); if (P(u32, 3)) *P(u32, 3) = l->attr; u64 r = link_out(l, L_PATH, P(void, 1), I32(2), w); return r ? r : l->s[L_PATH] ? S_OK : S_FALSE; }
@@ -938,7 +950,7 @@ LINK(setpath) {
     return S_OK;
 }
 #define LP ((Link *)(arg(c, 0) - 16))
-F(lp_qi) { return link_query(LP, P(Guid, 1), P(u64, 2)); }
+F(lp_qi) { u32 hr = link_query(LP, P(Guid, 1), P(u64, 2)); return hr == E_NOINTERFACE ? missing_iid(P(Guid, 1)) : hr; }
 F(lp_addref) { return atomic_fetch_add(&LP->ref, 1) + 1; }
 F(lp_release) { return link_drop(LP); }
 F(lp_class) { *P(Guid, 1) = CLSID_ShellLink; return S_OK; }
