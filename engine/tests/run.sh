@@ -79,6 +79,7 @@ for k in x64 arm64; do # hộp thoại: tự kiểm, hộp MessageBox thật, v�
         ok "dialog $k: $(tail -1 "$T/dialog.$k.txt" | tr -d '\r')" || { no "dialog $k"; grep -a SAI "$T/dialog.$k.txt"; }
     VIGIL_WAV="$T/snd.$k.wav" timeout 100 $R "$G/snd.exe" > "$T/snd.$k.txt" 2> "$T/snd.$k.err" && python3 -I tests/wavcheck.py "$T/snd.$k.wav" "$T/snd.$k.txt" > "$T/snd.$k.wavcheck" 2>&1 &&
         ok "snd $k: $(tail -1 "$T/snd.$k.txt" | tr -d '\r')" || { no "snd $k"; grep -a SAI "$T/snd.$k.txt" "$T/snd.$k.wavcheck"; }
+    timeout 60 $R "$G/phu.exe" --kich-ban > "$T/phu.kich" 2> /dev/null && VIGIL_PHU=1 VIGIL_INPUT="$T/phu.kich" timeout 60 $R "$G/phu.exe" > "$T/phu.$k.txt" 2>&1 && ok "phu $k: chạm đúng chỗ trong cửa sổ được kéo kín màn hình" || { no "phu $k"; grep -a SAI "$T/phu.$k.txt" | head -5; }
     timeout 60 $R "$G/pad.exe" --kich-ban > "$T/pad.kich" 2> /dev/null && VIGIL_INPUT="$T/pad.kich" timeout 100 $R "$G/pad.exe" > "$T/pad.$k.txt" 2>&1 && ok "pad $k: $(tail -1 "$T/pad.$k.txt" | tr -d '\r')" || { no "pad $k"; grep -a SAI "$T/pad.$k.txt" | head -5; }
 done
 fi
