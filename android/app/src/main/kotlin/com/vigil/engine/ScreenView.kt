@@ -19,6 +19,7 @@ class ScreenView(c: Context, private val wide: Int, private val high: Int, var d
     init { isFocusable = true; isFocusableInTouchMode = true }
     override fun onMeasure(w: Int, h: Int) {
         var mw = MeasureSpec.getSize(w); var mh = MeasureSpec.getSize(h)
+        val near = mw.toLong() * high * 100 / max(1L, mh.toLong() * wide); if (near in 98..102) { setMeasuredDimension(mw, mh); return } // lệch do làm tròn cỡ: lấp kín, không để viền
         if (mw.toLong() * high > mh.toLong() * wide) mw = (mh.toLong() * wide / high).toInt() else mh = (mw.toLong() * high / wide).toInt()
         setMeasuredDimension(mw, mh)
     }
