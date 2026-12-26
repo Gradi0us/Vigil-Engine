@@ -27,6 +27,7 @@ typedef struct {
 typedef struct {
     uint64_t start;
     uint32_t real, submitted, displayed, generated, measured;
+    uint32_t missed, rejected, late, throttled;
     uint64_t gpu_ns;
 } FluidWindow;
 

@@ -953,23 +953,25 @@ typedef struct {
     Picture area;
     int interval;
     u64 time, period;
-    bool compute;
+    u32 middle;
+    bool compute, missed, throttled;
 } FluidJob;
 typedef struct {
     FluidJob jobs[FRAMES];
-    Frame extra, stats;
+    Frame stats[FRAMES];
     VkBuffer buf;
     GpuMem mem;
     VkDescriptorSetLayout bindings;
     VkDescriptorPool pool;
-    VkDescriptorSet set;
+    VkDescriptorSet set[FRAMES];
     VkPipelineLayout layout;
     VkPipeline pipe;
     VkQueryPool query;
     u32 bits, depth, width, height;
-    u64 previous, gap, target;
-    _Atomic bool occupied;
-    _Atomic u64 cooldown, refresh;
+    u64 previous, gap;
+    u32 expensive;
+    _Atomic u32 skip;
+    _Atomic u64 refresh;
 } FluidGpu;
 struct Swap {
     Net net;
@@ -1056,7 +1058,7 @@ static VkResult submit_parts(Dev *d, VkQueue q, const VkSubmitInfo2 *i, VkFence 
     }
 }
 #include "gpu_time.inc"
-static VkResult submit(Dev *d, VkCommandBuffer cmd, VkSemaphore wait, VkSemaphore signal, VkFence fence, bool draw) {
+static VkResult submit(Dev *d, VkCommandBuffer cmd, VkSemaphore wait, VkSemaphore signal, VkFence fence, bool draw, VkSemaphore extra_wait, VkSemaphore extra_signal) {
     VkCommandBufferSubmitInfo c = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cmd };
     VkSemaphoreSubmitInfo w = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = wait, .stageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT }, g = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = signal, .stageMask = opt_on(OPT_GPU_BARRIER) ? VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT };
     if (draw) {
@@ -1064,6 +1066,18 @@ static VkResult submit(Dev *d, VkCommandBuffer cmd, VkSemaphore wait, VkSemaphor
         g.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
     }
     VkSubmitInfo2 i = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .waitSemaphoreInfoCount = wait != VK_NULL_HANDLE, .pWaitSemaphoreInfos = &w, .commandBufferInfoCount = 1, .pCommandBufferInfos = &c, .signalSemaphoreInfoCount = signal != VK_NULL_HANDLE, .pSignalSemaphoreInfos = &g };
+    VkSemaphoreSubmitInfo waits[2], signals[2];
+    if (extra_wait) {
+        waits[0] = waits[1] = w;
+        waits[1].semaphore = extra_wait;
+        waits[1].stageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+        g.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        signals[0] = signals[1] = g;
+        signals[1].semaphore = extra_signal;
+        i.waitSemaphoreInfoCount = i.signalSemaphoreInfoCount = 2;
+        i.pWaitSemaphoreInfos = waits;
+        i.pSignalSemaphoreInfos = signals;
+    }
     pthread_mutex_lock(&d->queue_mu); VkResult r = d->vkQueueSubmit2(d->queue, 1, &i, fence); pthread_mutex_unlock(&d->queue_mu);
     return r;
 }
@@ -1281,12 +1295,24 @@ static VkResult chain_make(Swap *s, u32 w, u32 h, int interval, bool linear) {
     u32 n = c.minImageCount + 1 > 3 ? c.minImageCount + 1 : 3; if (c.maxImageCount && n > c.maxImageCount) n = c.maxImageCount;
     const u32 base_count = n;
     bool motion = s->requested && net_rgba(pick.format) && (c.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
-    if (motion && n < IMAGES && (!c.maxImageCount || n < c.maxImageCount)) ++n;
+    if (motion) {
+        n = c.minImageCount + 2*depth_of(DEPTH) - 1;
+        if (n > IMAGES) n = IMAGES;
+        if (c.maxImageCount && n > c.maxImageCount) n = c.maxImageCount;
+        if (n < base_count) n = base_count;
+    }
     VkSwapchainCreateInfoKHR i = { .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .surface = s->surface, .minImageCount = n, .imageFormat = pick.format, .imageColorSpace = pick.colorSpace, .imageExtent = { w, h }, .imageArrayLayers = 1,
         .imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | (c.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT), .preTransform = c.supportedTransforms & 1 ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR : c.currentTransform,
         .compositeAlpha = c.supportedCompositeAlpha & 1 ? VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR : VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR, .presentMode = mode, .clipped = 1 };
     if (motion) i.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     r = d->vkCreateSwapchainKHR(d->h, &i, NULL, &s->chain);
+    // Có surface báo không giới hạn nhưng không cấp nổi cả bộ ảnh.
+    while (r && motion && i.minImageCount > base_count &&
+           (r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY ||
+            r == VK_ERROR_INITIALIZATION_FAILED)) {
+        --i.minImageCount;
+        r = d->vkCreateSwapchainKHR(d->h, &i, NULL, &s->chain);
+    }
     if (r && motion) {
         i.minImageCount = base_count;
         i.imageUsage &= ~VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
@@ -1349,9 +1375,12 @@ static VkResult present_driver(Swap *s, VkImage src, VkImageLayout layout, VkFor
         if (!draw && s->fallback_gamma && !s->mid) {
             if ((r = mid_make(s, s->cw, s->ch, s->fallback_gamma))) { chain_drop(s, false); return r; }
         }
-        if (s->fm) pthread_mutex_lock(&s->m);
-        r = d->vkAcquireNextImageKHR(d->h, s->chain, ~0ull, f->got, VK_NULL_HANDLE, &at);
-        if (s->fm) pthread_mutex_unlock(&s->m);
+        // Luồng trình cần tiến được để trả ảnh cho acquire.
+        do {
+            r = d->vkAcquireNextImageKHR(d->h, s->chain, s->fm ? 5000000ull : ~0ull, f->got, VK_NULL_HANDLE, &at);
+            if (s->fm && (r == VK_TIMEOUT || r == VK_NOT_READY) && s->fm_stale)
+                r = VK_ERROR_OUT_OF_DATE_KHR;
+        } while (s->fm && (r == VK_TIMEOUT || r == VK_NOT_READY));
         MARK("trinh: co anh man hinh", at, s->img_n);
         if (r == VK_SUBOPTIMAL_KHR) r = 0; // vkQueuePresentKHR cũng sẽ báo; xét một lần ở đó
         if (r != VK_ERROR_OUT_OF_DATE_KHR || turn_) break;
@@ -1390,9 +1419,23 @@ static VkResult present_driver(Swap *s, VkImage src, VkImageLayout layout, VkFor
         a[0] = turn(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, layout, false, false); a[1] = turn(s->img[at], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, false, true);
         { const u32 skip = still(layout); barriers(d, f->cmd, a + skip, 2 - skip, NULL); }
     }
-    if (s->fm) fluid_record(s,f,at,area,interval,t0,w,h);
-    if ((r = d->vkEndCommandBuffer(f->cmd)) || (r = submit(d, f->cmd, f->got, s->done[at], f->fence, draw))) {
-        if (s->fm) s->stale = true;
+    VkSemaphore extra_wait = VK_NULL_HANDLE, extra_signal = VK_NULL_HANDLE;
+    if (s->fm) {
+        u32 slot = s->head % FRAMES;
+        fluid_record(s,f,at,area,interval,t0,w,h);
+        FluidJob *job = &s->fm->jobs[slot];
+        if (job->compute) {
+            extra_wait = s->fm->stats[slot].got;
+            extra_signal = s->done[job->middle];
+        }
+    }
+    if ((r = d->vkEndCommandBuffer(f->cmd)) || (r = submit(d, f->cmd, f->got, s->done[at], f->fence, draw, extra_wait, extra_signal))) {
+        if (s->fm) {
+            // Submit hỏng chưa tiêu thụ semaphore acquire B.
+            chain_drop(s,false);
+            d->vkDestroySemaphore(d->h,f->got,NULL);
+            f->got = VK_NULL_HANDLE;
+        }
         return r;
     }
     if (s->fm) {
@@ -1445,7 +1488,7 @@ static VkResult present_copy(Swap *s, VkImage src, VkImageLayout layout, VkForma
     a = turn(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, layout, false, false);
     VkMemoryBarrier2 g = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT, .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT, .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT };
     barriers(d, f->cmd, &a, !still(layout), &g);
-    if ((r = d->vkEndCommandBuffer(f->cmd)) || (r = submit(d, f->cmd, VK_NULL_HANDLE, VK_NULL_HANDLE, f->fence, false))) return r;
+    if ((r = d->vkEndCommandBuffer(f->cmd)) || (r = submit(d, f->cmd, VK_NULL_HANDLE, VK_NULL_HANDLE, f->fence, false, VK_NULL_HANDLE, VK_NULL_HANDLE))) return r;
     f->fmt = fmt; f->w = w; f->h = h; f->interval = interval;
     pthread_mutex_lock(&s->m);
     f->busy = true; s->head++;
