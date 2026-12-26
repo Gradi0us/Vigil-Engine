@@ -3,6 +3,13 @@
 #include <pthread.h>
 
 const NlsLoc *nls_name(const char *name) {
+    // Các vùng dùng chữ Hán có cả tên kèm hệ chữ và tên rút gọn.
+    static const struct { const char *full, *short_name; } aliases[] = {
+        { "zh-Hans-CN", "zh-CN" }, { "zh-Hans-SG", "zh-SG" },
+        { "zh-Hant-TW", "zh-TW" }, { "zh-Hant-HK", "zh-HK" }, { "zh-Hant-MO", "zh-MO" }
+    };
+    for (size_t i = 0; i < sizeof aliases / sizeof *aliases; i++)
+        if (!strcasecmp(name, aliases[i].full)) { name = aliases[i].short_name; break; }
     int lo = 0, hi = nls_nlocs - 1;                                         // bảng xếp theo tên chữ thường
     while (lo <= hi) { int m = (lo + hi) / 2, d = strcasecmp(name, nls_locs[m].name); if (!d) return &nls_locs[m]; if (d < 0) hi = m - 1; else lo = m + 1; }
     return NULL;

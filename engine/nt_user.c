@@ -639,11 +639,16 @@ static u64 ban_send(u64 h, u32 msg, u64 wp, u64 lp, bool uni, double limit, bool
     if (ok) *ok = done > 0;
     return r;
 }
-u64 gui_send(u64 h, u32 msg, u64 wp, u64 lp, bool uni) {
+static u64 send_impl(u64 h, u32 msg, u64 wp, u64 lp, bool uni, Cpu *caller) {
     Queue *me = queue();
     gui_lock();
     Win *w = win_get(h);
-    if (!w) { gui_unlock(); return ban_foreign(h) ? ban_send(h, msg, wp, lp, uni, 1e15, true, NULL) : 0; }
+    if (!w) {
+        gui_unlock();
+        if (ban_foreign(h)) return ban_send(h, msg, wp, lp, uni, 1e15, true, NULL);
+        if (caller) set_err(caller, 1400);
+        return 0;
+    }
     if (w->q != me) return send_cross(w->q, (u32)h, msg, wp, lp, uni, 1e15, NULL);
     u64 proc = w->proc; bool pu = w->uni;
     gui_unlock();
@@ -652,6 +657,7 @@ u64 gui_send(u64 h, u32 msg, u64 wp, u64 lp, bool uni) {
     if (hooked(H_CALLWNDPROCRET)) { struct { u64 r, lp, wp; u32 msg, pad; u64 h; } k = { r, lp, wp, msg, 0, h }; hook_call(H_CALLWNDPROCRET, 0, 0, (u64)&k); }
     return r;
 }
+u64 gui_send(u64 h, u32 msg, u64 wp, u64 lp, bool uni) { return send_impl(h, msg, wp, lp, uni, NULL); }
 #define send(h, msg, wp, lp) gui_send((h), (msg), (u64)(wp), (u64)(lp), true)
 // Báo đổi kích hoạt, tiêu điểm cho cửa sổ của luồng khác thì không chờ: luồng ấy có thể đang ngủ đợi chính luồng này.
 static void tell(u64 h, u32 msg, u64 wp, u64 lp) {
@@ -1149,6 +1155,7 @@ static bool destroy_window(u32 h) {
     if (!w || w->dying) { gui_unlock(); return false; }
     w->dying = true;
     bool vis = w->style & WS_VISIBLE;
+    bool framed = !w->parent && (w->ex & 0x100);
     u32 ph = w->parent && !(w->ex & EX_NOPARENTNOTIFY) ? w->parent->h : 0;
     u64 id = w->id;
     gui_unlock();
@@ -1164,6 +1171,7 @@ static bool destroy_window(u32 h) {
     }
     if (vis) set_pos(h, 0, 0, 0, 0, 0, NOSIZE | NOMOVE | NOZORDER | NOACTIVATE | HIDEWINDOW);
     if (active == w) activate_next(w);
+    if (framed) send(h, 0x0090, 0, 0); // WM_UAHDESTROYWINDOW trước khi hủy khung
     destroy_tree(h);
     return true;
 }
@@ -1630,7 +1638,11 @@ API(user32_DispatchMessageW) { return dispatch(c, true); }
 API(user32_DispatchMessageA) { return dispatch(c, false); }
 
 // ---- gửi, đặt ----
-static u64 send_message(Cpu *c, bool uni) { return (u32)arg(c, 0) == 0xffff ? 1 : gui_send(arg(c, 0), U32(1), arg(c, 2), arg(c, 3), uni); }
+static u64 send_message(Cpu *c, bool uni) {
+    u64 h = arg(c, 0);
+    if ((u32)h == 0xffff) return 1;
+    return send_impl(h, U32(1), arg(c, 2), arg(c, 3), uni, c);
+}
 API(user32_SendMessageW) { return send_message(c, true); }
 API(user32_SendMessageA) { return send_message(c, false); }
 API(user32_PostMessageW) {
@@ -1907,8 +1919,10 @@ static u32 make_window(const Make *k_, u32 *error) {
     ban_sync();
     gui_unlock();
     if (!ok) { *error = 1400; return 0; }
-    send(h, WM_SIZE, 0, size);
-    send(h, WM_MOVE, 0, at);
+    if (child || (style & (WS_VISIBLE | WS_POPUP))) {
+        send(h, WM_SIZE, 0, size);
+        send(h, WM_MOVE, 0, at);
+    }
     if (ph) send(ph, WM_PARENTNOTIFY, WM_CREATE | (menu & 0xffff) << 16, h);
     if (style & WS_VISIBLE) show_window(h, style & WS_MAXIMIZE ? 3 : style & WS_MINIMIZE ? 2 : child ? 8 : show);
     gui_lock();
@@ -2084,7 +2098,9 @@ static u64 win_long(Cpu *c, bool set, bool q, bool uni) {
     case -16: old = w->style; if (set) { bool flip = (w->style ^ (u32)v) & WS_VISIBLE; w->style = (u32)v; win_gen++; if (flip) { changed(); if (v & WS_VISIBLE) invalidate_all(w); } } break;
     case -20: old = w->ex; if (set) w->ex = (u32)v, win_gen++; break;
     case -21: old = w->user; if (set) w->user = v; break;
-    default: old = bytes_at(w->extra, w->cls ? w->cls->wnd_extra : 0, i, v, set, q);
+    default:
+        if (!w->cls || i < 0 || i > (int)w->cls->wnd_extra - (q ? 8 : 4)) set_err(c, 1413);
+        else old = bytes_at(w->extra, w->cls->wnd_extra, i, v, set, q);
     }
     if (set) ban_sync();
     gui_unlock();
@@ -2709,7 +2725,10 @@ static bool translate_msg(const Msg *m) {
 API(user32_TranslateMessage) { const Msg m = *P(Msg, 0); return translate_msg(&m); }
 static u64 map_key(u32 v, u32 type) { // MAPVK_*
     if (type == 0) return v < 256 ? vk_scan[v] : 0;
-    if (type == 4) return v < 256 && vk_scan[v] ? vk_scan[v] | (vk_ext((int)v) ? 0xe000u : 0) : 0;
+    if (type == 4) {
+        bool keypad = (v >= 0x21 && v <= 0x28) || v == 0x2d || v == 0x2e;
+        return v < 256 && vk_scan[v] ? vk_scan[v] | (!keypad && vk_ext((int)v) ? 0xe000u : 0) : 0;
+    }
     if (type == 2) return v < 256 ? (v >= 'A' && v <= 'Z' ? v : vk_char((int)v, false, false, false)) : 0;
     if (type != 1 && type != 3) return 0;
     const bool ext = v & 0xe000;
@@ -2717,6 +2736,7 @@ static u64 map_key(u32 v, u32 type) { // MAPVK_*
     if (type == 3 && (v == 0x2a || v == 0x36)) return v == 0x2a ? 0xa0 : 0xa1;
     if (type == 3 && (v == 0x1d || v == 0x38)) return (v == 0x1d ? 0xa2u : 0xa4u) + ext;
     if (v == 0x36) return 0x10;
+    if (v == 0x4c && !ext) return 0x0c; // VK_CLEAR
     for (int pass = 0; pass < 2; pass++) for (int i = 8; i < 256; i++) if (vk_scan[i] == v && (pass || i < 0x60 || i > 0x69) && (type == 1 || pass || vk_ext(i) == ext)) return (u64)i;
     return 0;
 }
@@ -2733,6 +2753,8 @@ static u64 key_name(Cpu *c, bool wide) {
     u32 lp = U32(0); int vk = (int)map_key((lp >> 16 & 0xff) | (lp >> 24 & 1 ? 0xe000 : 0), 3);
     char s[16] = "";
     for (size_t i = 0; i < sizeof(k) / sizeof(*k); i++) if (k[i].vk == vk) snprintf(s, sizeof(s), "%s", k[i].name);
+    if (!(lp & 0x1000000)) for (int i = 0; i < 10; i++)
+        if (vk_scan[0x60 + i] == (lp >> 16 & 0xff)) snprintf(s, sizeof s, "Num %d", i);
     if (vk >= 0x70 && vk <= 0x7b) snprintf(s, sizeof(s), "F%d", vk - 0x6f);
     if (!*s) { u32 ch = (u32)map_key((u32)vk, 2); if (ch > 32) s[0] = (char)ch, s[1] = 0; }
     u16 *w = a2wdup(s);

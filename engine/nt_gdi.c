@@ -1108,7 +1108,11 @@ API(gdi32_CreateDIBSection) {
     gui_lock();
     bool ok = head && dib_view(&v, head, NULL, U32(2) == 1, dc_get(arg(c, 0))) && v.h > 0 && v.h <= MAXW;
     gui_unlock();
-    if (!ok) { set_err(c, 87); return 0; }
+    if (!ok) {
+        if (!head || head->size < sizeof *head || head->bpp == 1 || head->bpp == 4 || head->bpp == 8 ||
+            head->bpp == 16 || head->bpp == 24 || head->bpp == 32) set_err(c, 87);
+        return 0;
+    }
     u64 bytes = (u64)abs(v.pitch) * (u64)v.h, size = (bytes + 0xffff) & ~0xffffull;
     if (section) mem = (u8 *)kcall("MapViewOfFile", 5, section, (u64)0xf001f, (u64)0, (u64)0, (u64)0);
     else mem = vg_alloc(0, size, 3);
@@ -1974,6 +1978,12 @@ static void path_box_shape(DC *d, Path *p, double l, double t, double r, double 
     path_arc(p, d, r - rx, b - ry, rx, ry, M_PI * 1.5, M_PI * 2, false);
     path_close(p);
 }
+static int ellipse_inset(int row, int w, int h) {
+    double ratio = (w - 1.) / (h - 1.);
+    double span = sqrt(row * (h - 1. - row) * ratio * ratio + (w % 2 ? 0 : .25));
+    int inset = (int)ceil((w - 1) * .5 - span);
+    return MAX(0, inset);
+}
 // Đứng thẳng: vành ngoài bằng bút, ruột bằng cọ, từng hàng một.
 static u64 round_shape(DC *d, Rect r, int ew, int eh) {
     const Pen pen = pen_get(d); const int w = fix_round(pen.w); const bool line = pen.on;
@@ -1996,10 +2006,21 @@ static u64 round_shape(DC *d, Rect r, int ew, int eh) {
         dc_done(d, r, false);
         return 1;
     }
+    // Bút một điểm đi qua tâm các điểm biên. Khi viền thoải, nối tới hàng kế để không đứt nét.
+    bool thin = k == 1 && ew == W && eh == H && W > 2 && H > 2;
     for (int y = 0; y < H; y++) {
-        int a = round_inset(y, H, rx, ry), b = W - a;
+        int a, a2;
         const bool in = y >= k && y < H - k;
-        int a2 = in ? k + round_inset(y - k, H - 2 * k, MAX(rx - k, 0), MAX(ry - k, 0)) : b, b2 = in ? W - a2 : b;
+        if (thin) {
+            int row = MIN(y, H - 1 - y);
+            a = ellipse_inset(row, W, H);
+            int outer = row ? ellipse_inset(row - 1, W, H) : W;
+            a2 = MAX(a + 1, outer);
+        } else {
+            a = round_inset(y, H, rx, ry);
+            a2 = in ? k + round_inset(y - k, H - 2 * k, MAX(rx - k, 0), MAX(ry - k, 0)) : W - a;
+        }
+        int b = W - a, b2 = in ? W - a2 : b;
         if (a2 > b2) a2 = b2 = b;
         if (line) { fill_at(d, (Rect){ r.l + a, r.t + y, r.l + MAX(a2, a), r.t + y + 1 }, &pen.p, rop); if (b2 < b) fill_at(d, (Rect){ r.l + b2, r.t + y, r.l + b, r.t + y + 1 }, &pen.p, rop); }
         if (in && brush.kind) fill_at(d, (Rect){ r.l + a2, r.t + y, r.l + b2, r.t + y + 1 }, &brush, rop);
@@ -2098,7 +2119,11 @@ API(gdi32_GetPath) {
 GDI(gdi32_SetPixel) {
     DC *d = dc_get(arg(c, 0));
     if (!dc_begin(d)) return 0xffffffffu;
-    const Pt at = spt(d, I32(1), I32(2)); const Rect r = { at.x, at.y, at.x + 1, at.y + 1 };
+    const Pt at = spt(d, I32(1), I32(2));
+    int i = 0;
+    while (i < d->eff.n && !rect_has(d->eff.r[i], at.x, at.y)) i++;
+    if (i == d->eff.n) return 0xffffffffu;
+    const Rect r = { at.x, at.y, at.x + 1, at.y + 1 };
     Paint p = paint_solid(pix_of(d, U32(3)));
     fill_at(d, r, &p, 0xf0);
     dc_done(d, r, false);

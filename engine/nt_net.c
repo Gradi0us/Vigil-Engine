@@ -1293,7 +1293,7 @@ F(ioctlsocket) {
     else if (cmd == 0x4004667F) e = pending_bytes(s, p);
     else if (cmd == 0x40047307) { e = ioctl(s->fd, SIOCATMARK, &v) ? wsa_error(errno) : 0; if (!e) *p = v != 0; }
     else if (cmd == 0x8004667D) e = 0;
-    else e = WSAEINVAL;
+    else e = WSAEOPNOTSUPP;
     obj_put(&s->o);
     return e ? wfail(c, e) : 0;
 }

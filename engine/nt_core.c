@@ -102,6 +102,10 @@ __attribute__((constructor)) static void case_init(void) {
         { 0x1F38, 0x1F3F, 1, -8 }, { 0x1F48, 0x1F4D, 1, -8 }, { 0x1F68, 0x1F6F, 1, -8 }, { 0x2160, 0x216F, 1, 16 }, { 0x24B6, 0x24CF, 1, 26 }, { 0x2C00, 0x2C2E, 1, 48 }, { 0xFF21, 0xFF3A, 1, 32 },
     };
     for (size_t i = 0; i < sizeof r / sizeof *r; i++) case_range(r[i].a, r[i].b, r[i].step, r[i].d);
+    case_range(0x1C4, 0x1CA, 3, 2);
+    case_range(0x1F1, 0x1F1, 1, 2);
+    for (int i = 0x1C5; i <= 0x1CB; i += 3) up_delta[i] = -1, lo_delta[i] = 1;
+    up_delta[0x1F2] = -1; lo_delta[0x1F2] = 1;
 #if defined(__BIONIC__) && defined(M_BIONIC_SET_HEAP_TAGGING_LEVEL)
     mallopt(M_BIONIC_SET_HEAP_TAGGING_LEVEL, M_HEAP_TAGGING_LEVEL_NONE); // con trỏ có thẻ ở byte cao làm mã x86 tưởng là địa chỉ sai
 #endif
@@ -1028,6 +1032,11 @@ static void root_setup(void) {
     if (vg_root[0] != '/') { char b[1024], cwd[512]; if (getcwd(cwd, sizeof cwd) && snprintf(b, sizeof b, "%s/%.500s", cwd, vg_root) > 0) strcpy(vg_root, b); }
     for (size_t n = strlen(vg_root); n > 1 && vg_root[n - 1] == '/';) vg_root[--n] = 0;
     for (size_t i = 0; i < sizeof dirs / sizeof *dirs; i++) { char b[PMAX]; snprintf(b, sizeof b, "%s/%s", vg_root, dirs[i]); mkdirs(b); }
+    // Tệp mặc định của các hàm profile, không ghi đè cấu hình có sẵn.
+    char ini[PMAX];
+    snprintf(ini, sizeof ini, "%s/Windows/win.ini", vg_root);
+    int fd = open(ini, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0644);
+    if (fd >= 0) close(fd);
     stubs_make();
 }
 static const char *root_dir(void) { static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, root_setup); return vg_root; }
@@ -1063,9 +1072,31 @@ static int path_device(const char *p) {
     return DEV_NONE;
 }
 
+static bool path_parts(const char *p, char *out, size_t cap, size_t root, bool raw) {
+    size_t n = strlen(out);
+    if (n > root && out[n - 1] == '\\') out[--n] = 0;
+    while (*p) {
+        while (is_sep(*p)) p++;
+        size_t k = 0; while (p[k] && !is_sep(p[k])) k++;
+        const char *s = p; p += k;
+        if (!k || (k == 1 && s[0] == '.')) continue;
+        if (k == 2 && s[0] == '.' && s[1] == '.') { while (n > root && out[n - 1] != '\\') n--; if (n > root) n--; out[n] = 0; continue; }
+        if (!raw && !*p) while (k && (s[k - 1] == '.' || s[k - 1] == ' ')) k--;
+        else if (!raw && k > 1 && s[k - 1] == '.' && s[k - 2] != '.') k--;
+        if (!k) {
+            if (s[0] == ' ' && !*p) return false;
+            continue;
+        }
+        if (n + k + 2 > cap) return false;
+        if (out[n - 1] != '\\') out[n++] = '\\';
+        memcpy(out + n, s, k); out[n += k] = 0;
+    }
+    return true;
+}
+
 // Đường dẫn bất kỳ -> dạng đầy đủ "X:\a\b", đã gộp "." và "..", bỏ dấu chấm và dấu cách ở cuối tên
 bool path_full(const char *p, char *out, size_t cap) {
-    char cwd[PMAX]; bool raw = false; size_t n;
+    char cwd[PMAX]; bool raw = false;
     if (!strncmp(p, "\\\\?\\", 4) || !strncmp(p, "\\??\\", 4)) { p += 4; raw = true; }
     else if (!strncmp(p, "\\\\.\\", 4) || !strncmp(p, "//?/", 4)) p += 4;
     if (cap < 4 || !*p || (is_sep(p[0]) && is_sep(p[1]))) return false; // UNC: không có mạng
@@ -1075,21 +1106,7 @@ bool path_full(const char *p, char *out, size_t cap) {
         if (!is_sep(*p) && cwd[0] == d) snprintf(out, cap, "%s", cwd); else { out[0] = d; strcpy(out + 1, ":\\"); }
     } else if (is_sep(p[0])) { out[0] = cwd[0]; strcpy(out + 1, ":\\"); }
     else snprintf(out, cap, "%s", cwd);
-    n = strlen(out);
-    if (n > 3 && out[n - 1] == '\\') out[--n] = 0;
-    while (*p) {
-        while (is_sep(*p)) p++;
-        size_t k = 0; while (p[k] && !is_sep(p[k])) k++;
-        const char *s = p; p += k;
-        if (!k || (k == 1 && s[0] == '.')) continue;
-        if (k == 2 && s[0] == '.' && s[1] == '.') { while (n > 3 && out[n - 1] != '\\') n--; if (n > 3) n--; out[n] = 0; continue; }
-        if (!raw) while (k && (s[k - 1] == '.' || s[k - 1] == ' ')) k--;
-        if (!k) continue;
-        if (n + k + 2 > cap) return false;
-        if (out[n - 1] != '\\') out[n++] = '\\';
-        memcpy(out + n, s, k); out[n += k] = 0;
-    }
-    return true;
+    return path_parts(p, out, cap, 3, raw);
 }
 
 static u64 ts_ns(struct timespec t) { return (u64)t.tv_sec * 1000000000 + (u64)t.tv_nsec; }
@@ -1198,17 +1215,31 @@ static bool bad_name(const char *p) { if (!strncmp(p, "\\\\?\\", 4) || !strncmp(
 AW(GetFullPathName) {
     STR(p, 0); char f[PMAX]; u32 cap = U32(1);
     if (!p || !*p) return fail(c, E_NAME);
-    if (path_device(p) == DEV_NUL) strcpy(f, "\\\\.\\NUL");
-    else if (is_sep(p[0]) && is_sep(p[1])) { snprintf(f, sizeof f, "%s", p); for (char *q = f; *q; q++) if (*q == '/') *q = '\\'; } // UNC, \\?\: giữ nguyên
-    else {
-        if (!path_full(p, f, sizeof f - 1)) return fail(c, E_NAME);
-        size_t n = strlen(p), k = strlen(f);
-        if (is_sep(p[n - 1]) && f[k - 1] != '\\') strcpy(f + k, "\\");
-    }
+    const char *leaf = p;
+    for (const char *q = p; *q; q++) if (is_sep(*q)) leaf = q + 1;
+    size_t len = strlen(leaf);
+    while (len && (leaf[len - 1] == ' ' || leaf[len - 1] == '.')) len--;
+    if (len && leaf[len - 1] == ':') len--;
+    bool device = (len == 3 && !cmpin(leaf, "nul", 3)) || (leaf == p && path_device(p));
+    if (device) {
+        snprintf(f, sizeof f, "\\\\.\\%.*s", (int)len, leaf);
+    } else if (is_sep(p[0]) && is_sep(p[1])) {
+        // Không lùi qua tên máy và thư mục chia sẻ, hoặc qua ổ sau tiền tố thiết bị.
+        size_t n = 2;
+        for (int i = 0; i < 2 && p[n]; i++) {
+            while (is_sep(p[n])) n++;
+            while (p[n] && !is_sep(p[n])) n++;
+        }
+        if (n >= sizeof f - 1) return fail(c, E_NAME);
+        for (size_t i = 0; i < n; i++) f[i] = is_sep(p[i]) ? '\\' : p[i];
+        f[n] = 0;
+        if (!path_parts(p + n, f, sizeof f - 1, n, false)) return fail(c, E_NAME);
+    } else if (!path_full(p, f, sizeof f - 1)) return fail(c, E_NAME);
+    if (is_sep(p[strlen(p) - 1]) && f[strlen(f) - 1] != '\\') strcat(f, "\\");
     u32 r = str_out(P(void, 2), cap, f, w);
     if (P(u64, 3) && r < cap) {
         char *s = strrchr(f, '\\'); u64 at = 0;
-        if (s && s[1]) { *s = 0; size_t k = w ? a2w(f, -1, NULL, 0) : strlen(f); at = arg(c, 2) + (k + 1) * (w ? 2 : 1); }
+        if (!device && s && s[1]) { *s = 0; size_t k = w ? a2w(f, -1, NULL, 0) : strlen(f); at = arg(c, 2) + (k + 1) * (w ? 2 : 1); }
         *P(u64, 3) = at;
     }
     return r;
@@ -1274,7 +1305,13 @@ static void file_destroy(Obj *o) {
     if (f->port) obj_put(&f->port->o);
     free(f->host); free(f);
 }
-typedef struct { File f; u64 next, done, win; u8 run, jumps; bool random; } FileX; // phần riêng của tệp này: theo dõi kiểu đọc cho io.doctruoc
+typedef struct {
+    File f;
+    union { u64 next; i64 pipe_pos; }; // Ống không dùng đọc trước.
+    u64 done, win;
+    u8 run, jumps;
+    bool random;
+} FileX;
 static File *file_new_st(int fd, u32 access, bool own, const char *host, struct stat st) { // đang giữ file_mu
     File *f = calloc(1, sizeof(FileX));
     obj_init(&f->o, OBJ_FILE, file_destroy);
@@ -1379,7 +1416,7 @@ static u64 file_open(Cpu *c, const char *name, u32 access, u32 share, u32 disp, 
     ex = !stat(h, &st);
     if (!ex) { u32 e = path_err(h); if (disp == 3 || disp == 5 || e != E_NOFILE) err = e; else if (is_sep(name[strlen(name) - 1])) err = E_NAME; }
     else if (disp == 1) err = E_FILEEXISTS;
-    else if (S_ISDIR(st.st_mode)) { if (!(flags & 0x02000000) || disp == 2 || disp == 5) err = E_ACCESS; }
+    else if (S_ISDIR(st.st_mode)) { if (!(flags & 0x02000000) || disp == 2 || disp == 5) err = is_sep(name[strlen(name) - 1]) ? E_NOPATH : E_ACCESS; }
     else if (is_sep(name[strlen(name) - 1])) err = E_NAME;
     else if ((wr || ap || disp == 2) && !(st.st_mode & 0222)) err = E_ACCESS;
     if (!err && disp == 5 && !wr) err = E_PARAM;
@@ -1572,6 +1609,16 @@ static i64 file_seek(Cpu *c, u64 h, i64 d, u32 how) { // -1 khi hỏng
     File *f = file_get(c, h, 0); i64 r = -1;
     if (!f) return -1;
     if (how > 2) set_err(c, E_PARAM);
+    else if (f->type == FT_PIPE) {
+        FileX *x = (FileX *)f;
+        LOCK(file_mu);
+        i64 base = how == 1 ? x->pipe_pos : 0;
+        if (d < -base || d > INT64_MAX - base) set_err(c, E_NEGSEEK);
+        else r = x->pipe_pos = base + d;
+        UNLOCK(file_mu);
+        obj_put(&f->o);
+        return r;
+    }
     else if ((r = lseek(f->fd, d, how == 0 ? SEEK_SET : how == 1 ? SEEK_CUR : SEEK_END)) < 0) set_err(c, errno == EINVAL ? E_NEGSEEK : errno_to_win(errno));
     if (r >= 0 && !(how == 1 && !d) && opt_on(OPT_IO_AHEAD) && (u64)r != ((FileX *)f)->next) ahead_seek(f);
     obj_put(&f->o);
@@ -1613,6 +1660,11 @@ static u32 ofd_lock(File *f, int type, u64 off, u64 len, bool wait) {
     if (!len || off > INT64_MAX) return 0;
     l.l_start = (off_t)off; l.l_len = len > (u64)INT64_MAX - off ? 0 : (off_t)len;
     int r; do r = fcntl(f->fd, wait ? F_OFD_SETLKW : F_OFD_SETLK, &l); while (r && errno == EINTR);
+    // Linux đòi fd ghi cho F_WRLCK. Giữ khóa đọc trên đĩa và xét độc quyền giữa các handle ở dưới.
+    if (r && errno == EBADF && type == F_WRLCK && f->type == FT_DISK && !f->dir && (f->access & A_READ)) {
+        l.l_type = F_RDLCK;
+        do r = fcntl(f->fd, wait ? F_OFD_SETLKW : F_OFD_SETLK, &l); while (r && errno == EINTR);
+    }
     if (r && (errno == EINVAL || errno == ENOLCK || errno == ENOSYS || errno == EOPNOTSUPP)) { // hệ tệp không có khóa (thẻ nhớ Android): tự xét giữa các handle trong tiến trình
         u32 err = 0; if (type == F_UNLCK) return 0;
         LOCK(file_mu);
@@ -1627,7 +1679,11 @@ static u64 file_lock(Cpu *c, u64 h, u64 off, u64 len, u32 flags) { // flags: 1 k
     File *f = file_get(c, h, 0); u32 err = 0;
     if (!f) return 0;
     LOCK(file_mu);
-    for (Range *r = f->locks; r && !err; r = r->next) if ((flags & 2) && len && r->len && off < r->off + r->len && r->off < off + len) err = E_LOCKED;
+    for (File *g = files.next; g != &files && !err; g = g->next) {
+        if (g->dev != f->dev || g->ino != f->ino || (g != f && !(flags & 1))) continue;
+        for (Range *r = g->locks; r; r = r->next)
+            if (((g != f && r->excl) || (flags & 2)) && len && r->len && (off < r->off ? r->off - off < len : off - r->off < r->len)) err = E_LOCKED;
+    }
     UNLOCK(file_mu);
     if (!err) err = ofd_lock(f, flags & 2 ? F_WRLCK : F_RDLCK, off, len, !(flags & 1));
     if (!err) { Range *r = malloc(sizeof *r); LOCK(file_mu); *r = (Range){ f->locks, off, len, flags & 2 }; f->locks = r; UNLOCK(file_mu); }
@@ -1732,16 +1788,36 @@ static bool find_step(Find *f, void *out, bool w) { // WIN32_FIND_DATA: 592 byte
 }
 static u64 find_first(Cpu *c, const char *p, void *out, u32 op, bool w) {
     char h[PMAX], d[PMAX], *pat; struct stat st;
-    if (!p || !*p) return failv(c, E_NOPATH, BAD_HANDLE);
+    if (!p || !p[strspn(p, " ")]) return failv(c, E_NOPATH, BAD_HANDLE);
+    if (strpbrk(p, "\"<>|")) return failv(c, E_NAME, BAD_HANDLE);
+    if (path_device(p)) {
+        const char *leaf = p;
+        for (const char *q = p; *q; q++) if (is_sep(*q)) leaf = q + 1;
+        memset(out, 0, w ? 592 : 320);
+        *(u32 *)out = 0x20;
+        str_out((u8 *)out + 44, 260, leaf, w);
+        Find *f = calloc(1, sizeof *f); obj_init(&f->o, OBJ_FIND, find_destroy);
+        return handle_new(&f->o);
+    }
+    if (!strncmp(p, "\\\\.\\", 4) && !strchr(p + 4, ':')) return failv(c, E_NAME, BAD_HANDLE);
     snprintf(d, sizeof d, "%s", p);
     char *s = NULL; for (char *q = d; *q; q++) if (is_sep(*q)) s = q;
     if (s) { pat = s + 1; } else if (d[0] && d[1] == ':') pat = d + 2; else pat = d;
-    if (!*pat) return failv(c, E_NOFILE, BAD_HANDLE);
+    if (!*pat) {
+        if (path_host(d, h, sizeof h) && !stat(h, &st) && !S_ISDIR(st.st_mode)) return failv(c, 267, BAD_HANDLE);
+        return failv(c, E_NOFILE, BAD_HANDLE);
+    }
     char pattern[1024]; snprintf(pattern, sizeof pattern, "%s", pat);
     *pat = 0; if (!*d) strcpy(d, ".");
     if (!strcmp(pattern, ".") || !strcmp(pattern, "..")) { strcpy(pattern, "*"); }
+    else if (strncmp(p, "\\\\?\\", 4) && !strpbrk(pattern, "*?")) {
+        size_t n = strlen(pattern);
+        while (n && (pattern[n - 1] == ' ' || pattern[n - 1] == '.')) pattern[--n] = 0;
+        if (!n) return failv(c, E_NOFILE, BAD_HANDLE);
+    }
     if (!host_of(c, d, h)) return BAD_HANDLE;
-    if (stat(h, &st) || !S_ISDIR(st.st_mode)) return failv(c, E_NOPATH, BAD_HANDLE);
+    if (stat(h, &st)) return failv(c, errno == ENOTDIR ? 267 : E_NOPATH, BAD_HANDLE);
+    if (!S_ISDIR(st.st_mode)) return failv(c, 267, BAD_HANDLE);
     char full[PMAX]; bool root = path_full(d, full, sizeof full) && !full[3];
     int n; char **v = NULL, hit[NAME_MAX + 1];
     if (opt_on(OPT_IO_DIR) && !strpbrk(pattern, "*?<>\"") && pattern[strlen(pattern) - 1] != '.') { // hỏi đúng một tên: khỏi đọc cả thư mục
@@ -1850,7 +1926,8 @@ u32 fs_move(const char *a, const char *b, bool rename_) { char x[PMAX], y[PMAX];
 AW(DeleteFile) { HOST(h, 0); RET(do_delete(h, false)); }
 AW(RemoveDirectory) { HOST(h, 0); RET(do_delete(h, true)); }
 static u64 make_dir(Cpu *c, int i, bool w) {
-    { STR(p, i); if (p && bad_name(p)) return fail(c, E_NAME); }
+    { STR(p, i); if (p && bad_name(p)) return fail(c, E_NAME);
+      if (p && *p && p[1] == ':' && is_sep(p[2]) && !p[3] && ((p[0] | 32) == 'c' || (p[0] | 32) == 'z')) return fail(c, E_ACCESS); }
     HOST(h, i);
     if (!mkdir(h, 0777)) return 1;
     return fail(c, errno == EEXIST ? E_EXISTS : errno == ENOENT || errno == ENOTDIR ? E_NOPATH : errno_to_win(errno));
@@ -1877,15 +1954,22 @@ static bool stat_plain(const char *p, struct stat *st) { char f[PMAX], h[PMAX]; 
 AW(GetFileAttributes) {
     { STR(p, 0); if (p && bad_name(p)) return failv(c, E_NAME, BAD32); }
     STR(p, 0); char h[PMAX]; struct stat st;
-    if (stat_plain(p, &st)) return attr_of(&st);
-    if (!host_of(c, p, h)) return BAD32;
-    if (stat(h, &st) && lstat(h, &st)) return failv(c, path_err(h), BAD32);
+    if (!stat_plain(p, &st)) {
+        if (!host_of(c, p, h)) return BAD32;
+        if (stat(h, &st) && lstat(h, &st)) return failv(c, path_err(h), BAD32);
+    }
+    if (!S_ISDIR(st.st_mode) && is_sep(p[strlen(p) - 1])) return failv(c, E_NAME, BAD32);
     return attr_of(&st);
 }
 AW(GetFileAttributesEx) {
-    struct stat st; { STR(p, 0); if (stat_plain(p, &st)) { *P(AttrData, 2) = attr_data(&st); return 1; } }
-    HOST(h, 0);
-    if (stat(h, &st) && lstat(h, &st)) return fail(c, path_err(h));
+    STR(p, 0); struct stat st; char h[PMAX];
+    if (U32(1) || (p && path_device(p))) return fail(c, E_PARAM);
+    if (p && bad_name(p)) return fail(c, E_NAME);
+    if (!stat_plain(p, &st)) {
+        if (!host_of(c, p, h)) return 0;
+        if (stat(h, &st) && lstat(h, &st)) return fail(c, path_err(h));
+    }
+    if (!S_ISDIR(st.st_mode) && is_sep(p[strlen(p) - 1])) return fail(c, E_NAME);
     *P(AttrData, 2) = attr_data(&st); return 1;
 }
 AW(SetFileAttributes) { // chỉ giữ được READONLY
@@ -2285,7 +2369,7 @@ static u64 st_shift(Cpu *c, int dir) { // theo múi giờ có hiệu lực ở �
 F(SystemTimeToTzSpecificLocalTime) { return st_shift(c, 1); }
 F(TzSpecificLocalTimeToSystemTime) { return st_shift(c, -1); }
 F(CompareFileTime) { u64 a = ft_get(P(FT, 0)), b = ft_get(P(FT, 1)); return a < b ? BAD32 : a > b; }
-F(FileTimeToDosDateTime) { St s = ft_st(ft_get(P(FT, 0))); if (s.year < 1980 || s.year > 2107) return fail(c, E_PARAM); *P(u16, 1) = (u16)((s.year - 1980) << 9 | s.month << 5 | s.day); *P(u16, 2) = (u16)(s.hour << 11 | s.min << 5 | s.sec / 2); return 1; }
+F(FileTimeToDosDateTime) { St s = ft_st(ft_get(P(FT, 0)) + 19999999ull); if (s.year < 1980 || s.year > 2107) return fail(c, E_PARAM); *P(u16, 1) = (u16)((s.year - 1980) << 9 | s.month << 5 | s.day); *P(u16, 2) = (u16)(s.hour << 11 | s.min << 5 | s.sec / 2); return 1; }
 F(DosDateTimeToFileTime) { u32 d = U32(0), t = U32(1); St s = { (u16)((d >> 9 & 127) + 1980), (u16)(d >> 5 & 15), 0, (u16)(d & 31), (u16)(t >> 11 & 31), (u16)(t >> 5 & 63), (u16)((t & 31) * 2), 0 }; if (!st_valid(&s)) return fail(c, E_PARAM); *P(FT, 2) = ft_make(st_ft(&s)); return 1; }
 #include "nt_winver.h"
 static u32 tz_info(u8 *o) {
@@ -2412,8 +2496,8 @@ AW(GetEnvironmentVariable) {
 AW(SetEnvironmentVariable) {
     STR(n, 0); if (!n || !*n || strchr(n + 1, '=')) return fail(c, E_PARAM);
     char *v = w ? arg(c, 1) ? w2a_dup(P(u16, 1), -1) : NULL : P(char, 1);
-    bool ok = env_set(n, v); if (w) free(v);
-    return ok ? 1 : fail(c, E_NOENV);
+    env_set(n, v); if (w) free(v);
+    return 1;
 }
 static u64 env_block(bool w) {
     env_lock();
@@ -2439,7 +2523,14 @@ static char *env_expand(const char *s) {
     }
     o[n] = 0; return o;
 }
-AW(ExpandEnvironmentStrings) { char *s = w ? w2a_dup(P(u16, 0), -1) : strdup(P(char, 0)), *o = env_expand(s); u32 cap = U32(2), r = str_out(P(void, 1), cap, o, w); free(s); free(o); return r < cap ? r + 1 : r; } // luôn kể số 0
+AW(ExpandEnvironmentStrings) {
+    char *s = w ? w2a_dup(P(u16, 0), -1) : strdup(P(char, 0)), *o = env_expand(s);
+    u32 cap = U32(2);
+    if (!w && cap) cap--; // Bản A cần thêm một ô kể cả khi vừa đủ chỗ cho NUL.
+    u32 r = str_out(P(void, 1), cap, o, w);
+    free(s); free(o);
+    return r + (!w || r < cap);
+}
 static void temp_dir(char *o, size_t cap) { char *t = env_dup("TMP"); if (!t) t = env_dup("TEMP"); snprintf(o, cap, "%s", t ? t : "C:\\Windows\\Temp"); free(t); size_t n = strlen(o); if (n && !is_sep(o[n - 1]) && n + 1 < cap) strcpy(o + n, "\\"); }
 AW(GetTempPath) { char t[PMAX]; temp_dir(t, sizeof t); return str_out(P(void, 1), U32(0), t, w); }
 AW(GetTempPath2) { char t[PMAX]; temp_dir(t, sizeof t); return str_out(P(void, 1), U32(0), t, w); }
@@ -2836,10 +2927,11 @@ static int cp_kind(u32 cp) {
     default: return nls_page(cp) ? CP_TAB : CP_BAD;
     }
 }
+static u16 base_letter(u16 u);
 F(MultiByteToWideChar) {
     int k = cp_kind(U32(0)); const char *s = P(char, 2); i32 n = I32(3), cap = I32(5); u16 *o = P(u16, 4); bool bad = false; size_t put = 0, need;
     if (k == CP_BAD || !s || !n || cap < 0 || (cap && !o) || (void *)s == (void *)o) return fail(c, E_PARAM);
-    if (U32(1) & ~0xFu || (k == CP_U8 && U32(0) == 65001 && (U32(1) & ~8u))) return fail(c, E_BADFLAGS);
+    if (U32(1) & ~0xFu || (k == CP_U8 && U32(0) == 65001 && (U32(1) & ~9u))) return fail(c, E_BADFLAGS);
     size_t len = n < 0 ? strlen(s) + 1 : (size_t)n;
     if (k == CP_U8) need = dec8(s, len, cap ? o : NULL, (size_t)cap, &put, &bad);
     else if (k == CP_TAB) need = nls_dec(U32(0), (const u8 *)s, len, o, (size_t)cap, &bad);
@@ -2852,7 +2944,7 @@ F(WideCharToMultiByte) {
     int k = cp_kind(U32(0)); u32 fl = U32(1); const u16 *s = P(u16, 2); i32 n = I32(3), cap = I32(5); char *o = P(char, 4); bool bad = false; size_t put = 0, need;
     if (k == CP_BAD || !s || !n || cap < 0 || (cap && !o) || (void *)s == (void *)o) return fail(c, E_PARAM);
     if (k == CP_U8 && U32(0) == 65001 && (fl & ~0x80u)) return fail(c, E_BADFLAGS);
-    if (k == CP_U8 && U32(0) == 65001 && (arg(c, 6) || arg(c, 7))) return fail(c, E_PARAM);
+    if (k == CP_U8 && U32(0) == 65001 && arg(c, 7)) return fail(c, E_PARAM);
     size_t len = n < 0 ? wlen(s) + 1 : (size_t)n;
     if (k == CP_U8) need = enc8(s, len, cap ? o : NULL, (size_t)cap, &put, &bad);
     else if (k == CP_TAB) need = nls_enc(U32(0), s, len, (u8 *)o, (size_t)cap, P(u8, 6) ? *P(u8, 6) : '?', &bad);
@@ -2862,6 +2954,12 @@ F(WideCharToMultiByte) {
             u16 u = s[i]; int b = -1;
             if (u < 0x80 || (k != CP_ASCII && u >= 0xA0 && u < 0x100) || (k == CP_LATIN1 && u < 0x100)) b = u;
             else if (k == CP_1252) for (int j = 0; j < 32; j++) if (cp1252_hi[j] == u) b = 0x80 + j;
+            if (b < 0 && k == CP_1252 && !(fl & 0x400)) {
+                if (u >= 0x100 && u < 0x180) {
+                    u16 base = base_letter(lo16(u));
+                    b = u == lo16(u) ? base : up16(base);
+                } else if (u >= 0xff01 && u <= 0xff5e) b = u - 0xfee0;
+            }
             if (b < 0) bad = true;
             if (i < (size_t)cap) o[i] = b < 0 ? def : (char)b;
         }
@@ -2949,23 +3047,50 @@ static u16 base_letter(u16 u) {
     return u;
 }
 static u32 weight(u16 u) { u16 b = base_letter(lo16(u)), t = ctype1(b); return (t & 0x100 ? 0x30000u : t & 4 ? 0x20000u : t & 0x48 ? 0x100u : t & 0x10 ? 0x10000u : 0) + b; }
+static u16 narrow_char(u16 u) { return u == 0x3000 ? ' ' : u >= 0xff01 && u <= 0xff5e ? u - 0xfee0 : u; }
+static bool decimal_char(u16 u) { return u >= '0' && u <= '9'; }
 static int collate(const u16 *a, size_t n, const u16 *b, size_t m, u32 fl) { // 1 nhỏ hơn, 2 bằng, 3 lớn hơn
-    size_t i = 0, k = 0; int accent = 0, kase = 0;
+    size_t i = 0, k = 0; int accent = 0, kase = 0, width = 0, punct = 0;
     bool nocase = fl & 0x11, nomark = fl & 0x22, nosym = fl & 4;
     for (;;) {
         while (i < n && ((a[i] >= 0x300 && a[i] < 0x370) || !a[i] || (nosym && (ctype1(a[i]) & 0x18)))) { if (!accent && a[i] >= 0x300) accent = 1; i++; }
         while (k < m && ((b[k] >= 0x300 && b[k] < 0x370) || !b[k] || (nosym && (ctype1(b[k]) & 0x18)))) { if (b[k] >= 0x300) accent = accent == 1 ? 0 : accent ? accent : -1; k++; }
+        // Trong thứ tự từ điển, dấu nối và nháy đơn chỉ phân hạng khi phần chữ bằng nhau.
+        if (!(fl & 0x1000)) {
+            bool pa = i < n && (a[i] == '-' || a[i] == 39), pb = k < m && (b[k] == '-' || b[k] == 39);
+            if (pa || pb) {
+                if (!punct) punct = pa != pb ? (pa ? 1 : -1) : (int)a[i] - b[k];
+                i += pa; k += pb; continue;
+            }
+        }
         if (i >= n || k >= m) break;
-        u32 x = weight(a[i]), y = weight(b[k]);
+        u16 ca = narrow_char(a[i]), cb = narrow_char(b[k]);
+        if ((fl & 8) && decimal_char(ca) && decimal_char(cb)) {
+            while (i < n && narrow_char(a[i]) == '0') i++;
+            while (k < m && narrow_char(b[k]) == '0') k++;
+            size_t ai = i, bk = k;
+            while (i < n && decimal_char(narrow_char(a[i]))) i++;
+            while (k < m && decimal_char(narrow_char(b[k]))) k++;
+            if (i - ai != k - bk) return i - ai < k - bk ? 1 : 3;
+            while (ai < i) {
+                int diff = (int)narrow_char(a[ai++]) - narrow_char(b[bk++]);
+                if (diff) return diff < 0 ? 1 : 3;
+            }
+            continue;
+        }
+        u32 x = weight(ca), y = weight(cb);
         if (x != y) return x < y ? 1 : 3;
-        u16 la = lo16(a[i]), lb = lo16(b[k]);
+        u16 la = lo16(ca), lb = lo16(cb);
         if (!accent && la != lb) accent = la < lb ? -1 : 1;
-        if (!kase && a[i] != b[k] && la == lb) kase = a[i] == la ? -1 : 1;
+        if (!kase && ca != cb && la == lb) kase = ca == la ? -1 : 1;
+        if (!width) width = (a[i] != ca) - (b[k] != cb);
         i++; k++;
     }
     if (i < n || k < m) return k < m ? 1 : 3;
     if (accent && !nomark) return accent < 0 ? 1 : 3;
     if (kase && !nocase) return kase < 0 ? 1 : 3;
+    if (width && !(fl & 0x20010)) return width < 0 ? 1 : 3;
+    if (punct) return punct < 0 ? 1 : 3;
     return 2;
 }
 static u64 compare_w(Cpu *c, u32 fl, const u16 *a, i32 n, const u16 *b, i32 m) { if (!a || !b) return fail(c, E_PARAM); return (u64)collate(a, n < 0 ? wlen(a) : (size_t)n, b, m < 0 ? wlen(b) : (size_t)m, fl); }
@@ -2990,7 +3115,7 @@ F(FindStringOrdinal) {
     return BAD32;
 }
 
-static u64 lcmap(Cpu *c, u32 fl, const u16 *s, i32 n, u16 *o, i32 cap) {
+static u64 lcmap(Cpu *c, u32 fl, const u16 *s, i32 n, u16 *o, i32 cap, bool turkic) {
     if (!s || !n || cap < 0) return fail(c, E_PARAM);
     size_t len = n < 0 ? wlen(s) + 1 : (size_t)n;
     if (fl & 0x400) { // khóa sắp xếp: chính, 01, dấu, 01, hoa thường, 01 01 01 00. cap tính bằng byte
@@ -3012,25 +3137,32 @@ static u64 lcmap(Cpu *c, u32 fl, const u16 *s, i32 n, u16 *o, i32 cap) {
     for (size_t i = 0; i < len; i++) {
         u16 u = s[i];
         if ((fl & 0x300) == 0x300) { u16 v = word ? up16(u) : lo16(u); word = !(ctype1(u) & 0x100); u = v; }
-        else if (fl & 0x200) u = up16(u);
-        else if (fl & 0x100) u = lo16(u);
+        else if (fl & 0x200) u = turkic && u == 'i' ? 0x130 : turkic && u == 0x131 ? 'I' : up16(u);
+        else if (fl & 0x100) u = turkic && u == 'I' ? 0x131 : turkic && u == 0x130 ? 'i' : lo16(u);
         if (fl & 0x800) u = (u16)(u >> 8 | u << 8);
         if ((fl & 0x100000) && u >= 0x3041 && u <= 0x3096) u += 0x60; // sang katakana
         if ((fl & 0x200000) && u >= 0x30A1 && u <= 0x30F6) u -= 0x60;
-        if ((fl & 0x400000) && u >= 0xFF01 && u <= 0xFF5E) u -= 0xFEE0; // nửa bề rộng
+        if (fl & 0x400000) u = narrow_char(u);
+        else if ((fl & 0x800000) && u == ' ') u = 0x3000;
         else if ((fl & 0x800000) && u >= 0x21 && u <= 0x7E) u += 0xFEE0;
         o[i] = u;
     }
     return len;
 }
-F(LCMapStringW) { return lcmap(c, U32(1), P(u16, 2), I32(3), P(u16, 4), I32(5)); }
-F(LCMapStringEx) { return lcmap(c, U32(1), P(u16, 2), I32(3), P(u16, 4), I32(5)); }
+static bool turkic_case(u32 id, u32 flags) { return (flags & 0x1000000) && ((id & 1023) == 31 || (id & 1023) == 44); }
+F(LCMapStringW) { return lcmap(c, U32(1), P(u16, 2), I32(3), P(u16, 4), I32(5), turkic_case(U32(0), U32(1))); }
+F(LCMapStringEx) {
+    char name[90] = "";
+    if ((U32(1) & 0x1000000) && P(u16, 0)) w2a(P(u16, 0), -1, name, sizeof name);
+    bool tr = (!cmpin(name, "tr", 2) || !cmpin(name, "az", 2)) && (!name[2] || name[2] == '-');
+    return lcmap(c, U32(1), P(u16, 2), I32(3), P(u16, 4), I32(5), tr);
+}
 F(LCMapStringA) {
     const char *s = P(char, 2); i32 n = I32(3), cap = I32(5); if (!s || !n) return fail(c, E_PARAM);
     size_t len = n < 0 ? strlen(s) + 1 : (size_t)n, k = dec8(s, len, NULL, 0, NULL, NULL); u16 *t = malloc((k + 1) * 4), *q = t + k + 1; u64 r;
     dec8(s, len, t, k, NULL, NULL);
-    if (U32(1) & 0x400) r = lcmap(c, U32(1), t, (i32)k, P(u16, 4), cap);
-    else { lcmap(c, U32(1), t, (i32)k, q, (i32)k); r = enc8(q, k, cap ? P(char, 4) : NULL, (size_t)cap, NULL, NULL); if (cap && r > (u64)cap) r = fail(c, E_SMALLBUF); }
+    if (U32(1) & 0x400) r = lcmap(c, U32(1), t, (i32)k, P(u16, 4), cap, false);
+    else { lcmap(c, U32(1), t, (i32)k, q, (i32)k, turkic_case(U32(0), U32(1))); r = enc8(q, k, cap ? P(char, 4) : NULL, (size_t)cap, NULL, NULL); if (cap && r > (u64)cap) r = fail(c, E_SMALLBUF); }
     free(t); return r;
 }
 F(FoldStringW) { // chỉ gộp chữ số và bỏ dấu
@@ -3116,7 +3248,16 @@ static u64 ui_langs(Cpu *c, int i) { // cờ, số ngôn ngữ, vùng ra, cỡ
 }
 F(GetUserPreferredUILanguages) { return ui_langs(c, 0); }
 F(SetThreadPreferredUILanguages) { if (P(u32, 2)) *P(u32, 2) = 1; return 1; }
+static bool number_valid(const char *s) {
+    if (!s) return false;
+    if (*s == '-') s++;
+    size_t n = strspn(s, "0123456789");
+    s += n;
+    if (*s == '.') { s++; size_t f = strspn(s, "0123456789"); n += f; s += f; }
+    return n && !*s;
+}
 static u64 number_format(Cpu *c, const NlsLoc *l, const char *in, const u8 *f, void *o, i32 cap, bool w, const char *prefix) { // nhóm ba chữ số
+    if (!number_valid(in)) return fail(c, E_PARAM);
     char d[64], r[256]; int digits = f ? *(const i32 *)f : 2; double v = strtod(in, NULL); size_t n = 0;
     snprintf(d, sizeof d, "%.*f", digits, v < 0 ? -v : v);
     size_t ip = strcspn(d, ".");
@@ -3240,6 +3381,75 @@ AW(GetProfileInt) { return U32(2); }
 static void random_fill(void *p, size_t n);
 static void guid_text(const u8 *g, char *o) { sprintf(o, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", *(const u32 *)g, *(const u16 *)(g + 4), *(const u16 *)(g + 6), g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15]); }
 #include "nt_core_reg.h"
+
+// Quyền gắn với đối tượng của lần mở, không gắn với nút Key dùng chung.
+typedef struct { KeyObj key; u32 access; } KeyAccess;
+static void key_access_free(Obj *o) { free(o); }
+enum { KEY_QUERY = 1, KEY_SET = 2, KEY_ENUM = 8 };
+typedef u64 (*RegCall)(Cpu *);
+static u64 key_open_checked(Cpu *c, RegCall call, int sam, int output, int unit) {
+    if (unit && arg(c, 1) && (unit == 2 ? *P(u16, 1) : *P(u8, 1)) == '\\') {
+        if (P(u64, output)) *P(u64, output) = 0;
+        return 161;
+    }
+    u32 old = get_err(c);
+    u64 status = call(c);
+    if (status == E_HANDLE) set_err(c, old);
+    if (status || sam < 0) return status;
+    u32 access = U32(sam);
+    if (access & 0x12000000u) return 0; // GENERIC_ALL, MAXIMUM_ALLOWED
+    if (access & 0xa0000000u) access |= KEY_QUERY | KEY_ENUM;
+    if (access & 0x40000000u) access |= KEY_SET;
+    const u32 all = KEY_QUERY | KEY_SET | KEY_ENUM;
+    if ((access & all) == all) return 0;
+    u64 *out = P(u64, output);
+    KeyAccess *view = malloc(sizeof *view);
+    if (!view) { handle_close(*out); *out = 0; return E_MEMORY; }
+    obj_init(&view->key.o, OBJ_KEY, key_access_free);
+    view->access = access;
+    LOCK(slot_mu);
+    Slot *s = slot_at(*out);
+    KeyObj *base = s && s->o->destroy == keyobj_free ? (KeyObj *)s->o : NULL;
+    if (base) {
+        view->key.k = base->k;
+        view->key.alt = base->alt;
+        s->o = &view->key.o;
+    }
+    UNLOCK(slot_mu);
+    if (base) obj_put(&base->o); else free(view);
+    return status;
+}
+static u64 key_call_checked(Cpu *c, RegCall call, u32 right) {
+    LOCK(slot_mu);
+    Slot *s = slot_at(arg(c, 0));
+    bool denied = s && s->o->destroy == key_access_free && !(((KeyAccess *)s->o)->access & right);
+    UNLOCK(slot_mu);
+    return denied ? E_ACCESS : call(c);
+}
+#define KEY_OPEN(n, sam, out, unit) F(checked_##n) { return key_open_checked(c, f_##n, sam, out, unit); }
+#define KEY_OPEN2(n, sam, out) KEY_OPEN(n##A, sam, out, 1) KEY_OPEN(n##W, sam, out, 2)
+KEY_OPEN2(RegOpenKeyEx, 3, 4)
+KEY_OPEN2(RegCreateKeyEx, 5, 7)
+KEY_OPEN2(RegOpenKeyTransacted, 3, 4)
+KEY_OPEN2(RegCreateKeyTransacted, 5, 7)
+KEY_OPEN2(RegOpenKey, -1, 2)
+KEY_OPEN2(RegCreateKey, -1, 2)
+KEY_OPEN(RegOpenCurrentUser, 0, 1, 0)
+KEY_OPEN(RegOpenUserClassesRoot, 2, 3, 0)
+F(checked_RegCloseKey) {
+    u32 old = get_err(c);
+    u64 status = f_RegCloseKey(c);
+    if (status == E_HANDLE) set_err(c, old);
+    return status;
+}
+#define KEY_CALL(n, right) F(checked_##n) { return key_call_checked(c, f_##n, right); }
+#define KEY_CALL2(n, right) KEY_CALL(n##A, right) KEY_CALL(n##W, right)
+KEY_CALL2(RegSetValueEx, KEY_SET)
+KEY_CALL2(RegDeleteValue, KEY_SET)
+KEY_CALL2(RegQueryValueEx, KEY_QUERY)
+KEY_CALL2(RegEnumValue, KEY_QUERY)
+KEY_CALL2(RegEnumKey, KEY_ENUM)
+KEY_CALL2(RegEnumKeyEx, KEY_ENUM)
 
 // ======== advapi32: ngẫu nhiên, quyền, dịch vụ, ghi vết ========
 
@@ -3959,11 +4169,44 @@ F(NtSetInformationFile) {
 
 #define R(d, n) { d, #n, f_##n, NULL },
 #include "nt_core_ext.h"
+F(checked_GetCurrencyFormatEx) {
+    bool w = true; STR(value, 2);
+    return number_valid(value) ? f_GetCurrencyFormatEx(c) : fail(c, E_PARAM);
+}
 #include "nt_core_dev.h"
 #include "nt_core_shell.h"
 #include "nt_core_more.h"
 #define K(n) R("kernel32", n)
 #define K2(n) K(n##A) K(n##W)
+// Chọn hàm kiểm tra tại bảng xuất, giữ nguyên phần triển khai trong các tệp include.
+#define f_GetCurrencyFormatEx f_checked_GetCurrencyFormatEx
+#define f_RegOpenKeyExA f_checked_RegOpenKeyExA
+#define f_RegOpenKeyExW f_checked_RegOpenKeyExW
+#define f_RegCreateKeyExA f_checked_RegCreateKeyExA
+#define f_RegCreateKeyExW f_checked_RegCreateKeyExW
+#define f_RegOpenKeyTransactedA f_checked_RegOpenKeyTransactedA
+#define f_RegOpenKeyTransactedW f_checked_RegOpenKeyTransactedW
+#define f_RegCreateKeyTransactedA f_checked_RegCreateKeyTransactedA
+#define f_RegCreateKeyTransactedW f_checked_RegCreateKeyTransactedW
+#define f_RegOpenKeyA f_checked_RegOpenKeyA
+#define f_RegOpenKeyW f_checked_RegOpenKeyW
+#define f_RegCreateKeyA f_checked_RegCreateKeyA
+#define f_RegCreateKeyW f_checked_RegCreateKeyW
+#define f_RegSetValueExA f_checked_RegSetValueExA
+#define f_RegSetValueExW f_checked_RegSetValueExW
+#define f_RegDeleteValueA f_checked_RegDeleteValueA
+#define f_RegDeleteValueW f_checked_RegDeleteValueW
+#define f_RegOpenCurrentUser f_checked_RegOpenCurrentUser
+#define f_RegOpenUserClassesRoot f_checked_RegOpenUserClassesRoot
+#define f_RegCloseKey f_checked_RegCloseKey
+#define f_RegQueryValueExA f_checked_RegQueryValueExA
+#define f_RegQueryValueExW f_checked_RegQueryValueExW
+#define f_RegEnumValueA f_checked_RegEnumValueA
+#define f_RegEnumValueW f_checked_RegEnumValueW
+#define f_RegEnumKeyA f_checked_RegEnumKeyA
+#define f_RegEnumKeyW f_checked_RegEnumKeyW
+#define f_RegEnumKeyExA f_checked_RegEnumKeyExA
+#define f_RegEnumKeyExW f_checked_RegEnumKeyExW
 #define V(n) R("advapi32", n)
 #define V2(n) V(n##A) V(n##W)
 #define U(n) R("secur32", n)

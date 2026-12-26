@@ -29,3 +29,7 @@ dll.tdh
 dll.gameinput
 # D3D12 chưa có thiết bị và toán tử học máy cho DMLCreateDevice.
 dll.directml
+# Máy ghi không có ổ Z. Engine ánh xạ Z tới / để chạy game bên ngoài ổ C ảo, nên thiếu tệp tại gốc trả 2.
+file.CreateFile(Z:\khong)
+file.GetFileAttributes(Z:\khong)
+file.FindFirstFile(Z:\khong)
