@@ -161,6 +161,20 @@ u64 pe_mark(u64 pc, u32 len) {
 void pe_mark_drop(u64 first, u64 last) {
     if (first <= sample >> 12 && last >= sample >> 12) sample = 0;
 }
+static int hot_sample(void) {
+    static const u8 bytes[] = {
+        0xb8,0x34,0x12,0,0, 0xb8,1,0,0,0, // mov eax,1234h; mov eax,1
+        0x0f,0x28,0xc1, 0x0f,0x57,0xc2,   // movaps xmm0,xmm1; xorps xmm0,xmm2
+        0x0f,0x56,0xc0, 0x85,0xc0, 0xc3   // orps xmm0,xmm0; test eax,eax; ret
+    };
+    memcpy(arena, bytes, sizeof bytes);
+    const u32 *code = jit_block((u64)arena);
+    if (!code) return 1;
+    printf("%u", jit_hot_words);
+    for (u32 j = 0; j < jit_hot_words; j++) printf(" %08x", code[j]);
+    puts("");
+    return 0;
+}
 static int mark_words(void) {
     static const u8 bytes[] = {
         0x0f,0x28,0x43,0x10, 0x0f,0x28,0x4b,0x20, // đọc có dấu rồi đọc thường
@@ -192,6 +206,7 @@ int main(int argc, char **argv) {
     out_all = calloc(4 * ROUNDS * 2, 8);
     if (arena == MAP_FAILED || cells == MAP_FAILED || !out_all || !jit_init()) die("không dựng được");
     enable_tso(); tso = true;
+    if (argc > 1 && !strcmp(argv[1], "hot")) return hot_sample();
     if (argc > 1 && !strcmp(argv[1], "mark")) return mark_words();
     wrong += still_wrong() + odd_wrong();
     printf("cách giữ thứ tự: %s\n%-12s %10s %8s %8s  %s\n", mode ? mode : "mặc định", "bài", "lượt", "bị cấm", "lỏng", "số kiểu kết quả đã gặp");

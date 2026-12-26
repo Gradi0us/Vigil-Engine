@@ -55,10 +55,15 @@ ${A%% "$OUT"*} "$T/jit_diff" one 6 trig >> "$T/x87_trig.txt" 2>&1 && ok "x87 tri
 grep -q " 0 sai" "$T/cpu_diff.txt" || fail=1
 grep -q " 0 sai" "$T/jit_diff.txt" || fail=1
 ${ARMCC:-aarch64-linux-gnu-gcc} -std=gnu11 -O2 -Wall -Wextra -o "$T/jit_split" tests/jit_split.c jit_*.c interp.c x87.c decode.c toi_uu.c x86_32*.c -lm -lpthread && timeout 120 ${A%% "$OUT"*} "$T/jit_split" > "$T/jit_split.txt" 2>&1 && ok "$(tail -1 "$T/jit_split.txt")" || no jit_split
+VIGIL_OPT="cpu.boghi=1;cpu.gopsse=1;cpu.trabam=1" ${A%% "$OUT"*} "$T/jit_diff" > "$T/jit_hot.txt" 2>&1 && ok "jit_diff tối ưu thanh ghi" || no "jit_diff tối ưu thanh ghi"
 TACH=1 VIGIL_OPT=cpu.goc=1 ${A%% "$OUT"*} "$T/jit_diff" > "$T/jit_tach.txt" 2>&1 && ok "tách vùng mã, dịch thẳng lệnh hệ thống: $(tail -1 "$T/jit_tach.txt")" || no "jit_diff tách vùng mã"
 VIGIL_OPT=cpu.nha=0,cpu.vecto=1 ${A%% "$OUT"*} "$T/jit_diff" > "$T/jit_rao.txt" 2>&1 && ok "ghi bằng rào: $(tail -1 "$T/jit_rao.txt")" || no "jit_diff ghi bằng rào"
 VG_TSO_STRICT=1 ${A%% "$OUT"*} "$T/jit_diff" > "$T/jit_chat.txt" 2>&1 && ok "rào mọi chỗ: $(tail -1 "$T/jit_chat.txt")" || no "jit_diff rào mọi chỗ"
 ${ARMCC:-aarch64-linux-gnu-gcc} -std=gnu11 -O2 -o "$T/tso_thu" tests/tso_thu.c jit.c $(ls jit_*.c 2> /dev/null) interp.c x87.c decode.c toi_uu.c $(ls x86_32*.c 2> /dev/null) -lm -lpthread && ${A%% "$OUT"*} "$T/tso_thu" > "$T/tso_thu.txt" 2>&1 && ok "$(tail -1 "$T/tso_thu.txt")" || no tso_thu
+for mode in 0 1; do
+    VIGIL_OPT="cpu.cache=0;cpu.gop=1;cpu.boghi=$mode;cpu.gopsse=$mode" ${A%% "$OUT"*} "$T/tso_thu" hot > "$T/hot-$mode.txt" || no "mẫu x86 $mode"
+done
+awk 'FNR==1 && NR==1 {n=$1} END {exit !(NR==2 && $1>0 && $1<n)}' "$T/hot-0.txt" "$T/hot-1.txt" && ok "mẫu ARM ngắn hơn" || no "mẫu ARM"
 for mode in 0 1; do
     VG_TSO_MODE=dmb VIGIL_OPT="cpu.danhdau=$mode,cpu.cache=0,cpu.vecto=1,cpu.rao=1" ${A%% "$OUT"*} "$T/tso_thu" mark > "$T/mark-$mode.txt" || no "đếm ARM cpu.danhdau=$mode"
 done
@@ -146,6 +151,21 @@ if command -v python3 > /dev/null; then # so từng dòng với bản ghi trên 
         PYTHONUTF8=1 python3 ../tools/so_that.py so tests/that/windows.txt "$T/that.$k.txt" tests/that/biet.txt $TRAN > "$T/that.$k.lech" && ok "that $k: $(tail -1 "$T/that.$k.lech")" || no "that $k: $(tail -1 "$T/that.$k.lech")"
     done
 fi
+VIGIL_STATS=1 VIGIL_OPT="cpu.trabam=1;cpu.dichphu=1" timeout 120 $A "$G/threads.exe" cs_order > "$T/dichphu.out" 2> "$T/dichphu.err" &&
+    grep -Eq 'worker=[1-9]' "$T/dichphu.err" && ok "dịch phụ" || no "dịch phụ"
+for part in event_latency pool2; do
+    VIGIL_OPT="nhip.vai=1;nhip.cuoi=1;nhip.ngu=1;nhip.ngungan=1" timeout 180 $A "$G/threads.exe" "$part" > "$T/nhom.$part.out" 2> "$T/nhom.$part.err" &&
+        ok "nhóm việc $part" || no "nhóm việc $part"
+done
+for light in 0 1; do
+    for part in cs_order locks; do
+        VIGIL_OPT="cpu.khoa=1;cpu.khoanhe=$light" timeout 180 $A "$G/threads.exe" "$part" > "$T/cs.$light.$part.plain" 2>&1 &&
+            ok "CS không đếm $part khoanhe=$light" || no "CS không đếm $part khoanhe=$light"
+        VIGIL_STATS=1 VIGIL_OPT="cpu.khoa=1;cpu.khoanhe=$light" timeout 180 $A "$G/threads.exe" "$part" > "$T/cs.$light.$part.out" 2> "$T/cs.$light.$part.err" &&
+            awk -F'[ =]' -v part="$part" '/CS Enter calls=/ && $4>=10002 && (part!="locks" || $8>0) {found=1} END {exit !found}' "$T/cs.$light.$part.err" &&
+            ok "CS $part khoanhe=$light" || no "CS $part khoanhe=$light"
+    done
+done
 for n in files sys threads seh gui proc sec dichvu net chu gdip ram nhan2 thietbi cuaso2 mang2 xml avi ring misc6 misc7 nls tls0; do self $n; done
 VIGIL_OPT="he.driver=1" self driver; VIGIL_OPT="he.driver=1" self kmdf; self driver tat # driver .sys chạy trong tiến trình riêng; tắt công tắc thì trả lỗi như trước
 (case "$A" in qemu*) A=$X ;; esac; VIGIL_OPT="ban.chung=1" self ban; exit $fail) || fail=1 # hai tiến trình đọc nhớ của nhau: qemu không làm được, bản ARM64 thử trên điện thoại (android/chay-song-song.sh)
