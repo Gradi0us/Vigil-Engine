@@ -11,6 +11,8 @@
 #include <limits.h>
 #include <linux/futex.h>
 #include <poll.h>
+#include <pthread.h>
+#include <stddef.h>
 #include <sched.h>
 #include <signal.h>
 #include <sys/prctl.h>
@@ -1274,27 +1276,58 @@ API(FlsSetValue) {
 
 // ---- critical section ----
 // LockCount giữ đúng các giá trị Windows dùng: -1 trống, -2 đang giữ, -6 đang giữ và có người ngủ chờ
-typedef struct { u64 debug; _Atomic i32 lock; i32 depth; _Atomic u64 owner; u64 sem, spin; } CritSec;
+typedef struct { u64 debug; _Atomic i32 lock; i32 depth; _Atomic u64 owner; u64 sem; _Atomic u32 spin, hot; } CritSec;
+_Static_assert(sizeof(CritSec) == 40 && offsetof(CritSec, hot) == 36, "jit.c: CritSec");
 enum { CS_FREE = -1, CS_HELD = -2, CS_WAITED = -6 };
 
 // Windows nâng ưu tiên cho luồng giữ khóa để luồng ưu tiên thấp không giam luồng ưu tiên cao. Ở đây chưa làm: mỗi lần tắc khóa sẽ tốn
 // thêm hai lời gọi setpriority, và futex PI không ghép được với ba giá trị LockCount ở trên. apply_priority giữ khoảng cách nice hẹp
 // nên luồng giữ khóa vẫn có phần CPU. Nếu đo thấy một game bị nghẽn kiểu này thì chỗ cần sửa là cs_sleep và cs_leave.
+// 0 lạnh, 1 đã yêu cầu, 3 chủ khóa đã xác nhận. Rào một mình không đủ:
+// chủ có thể bị ngắt giữa lượt đọc dấu và STLR. Chỉ ngủ sau xác nhận.
+// Bit 2..9 đếm lượt nhả yên, từ 0 đến 255. Chỉ đếm chuyển đã xác nhận.
+enum { HOT = 3, QUIET = 4, LOW = 1023, TURN = 1024, PIN = 65536 };
+static _Atomic u64 heated, cooled;
+static void confirm_hot(_Atomic u32 *p) {
+    if (!(atomic_fetch_or(p, HOT) & 2) && lock_trace) atomic_fetch_add(&heated, 1);
+}
+static void request_hot(_Atomic u32 *p) {
+    // Rào giúp chủ sắp nhả thấy yêu cầu. Nếu syscall lỗi vẫn phải đợi chủ xác nhận.
+    if (!(atomic_load(p) & 1) && !(atomic_fetch_or(p, 1) & 1))
+        (void)syscall(SYS_membarrier, 8, 0, 0);
+}
 static inline bool cs_try(CritSec *s, u32 me) {
     i32 e = CS_FREE;
-    if (atomic_load_explicit(&s->lock, memory_order_relaxed) != CS_FREE || !atomic_compare_exchange_strong_explicit(&s->lock, &e, CS_HELD, memory_order_acquire, memory_order_relaxed)) return false;
+    if (atomic_load_explicit(&s->lock, memory_order_relaxed) != CS_FREE || !atomic_compare_exchange_strong_explicit(&s->lock, &e, CS_HELD, lock_release ? memory_order_seq_cst : memory_order_acquire, memory_order_relaxed)) return false;
     atomic_store_explicit(&s->owner, me, memory_order_relaxed); s->depth = 1;
     return true;
 }
 // Lấy khóa bằng đường ngủ. Luôn để lại dấu -6 vì có thể còn người ngủ phía sau
 // Luồng bị TerminateThread khi đang ngủ ở khóa thì đi ra tay không, và chuyền lượt đánh thức nó có thể đã nhận cho người khác.
 static bool dying(void) { ThreadObj *me = self->obj; return me && me->killed; }
-static void cs_sleep(CritSec *s, u32 me) {
-    while (atomic_exchange_explicit(&s->lock, CS_WAITED, memory_order_acquire) != CS_FREE) {
+static bool cs_sleep(CritSec *s, u32 me) {
+    for (;;) {
+        if (dying()) { futex_wake(&s->lock, 1); return false; }
+        u32 h = lock_release ? atomic_load(&s->hot) : 0;
+        if (lock_release && !(h & 2)) {
+            request_hot(&s->hot);
+            i32 free_ = CS_FREE;
+            if (atomic_compare_exchange_strong(&s->lock, &free_, CS_WAITED)) break;
+            usleep(50);
+            continue;
+        }
+        // Giữ nóng đến khi đặt -6. Nếu không, một -6 muộn có thể cho người
+        // đã qua bước kiểm tra ở lượt cũ ngủ ngay trước STLR của chủ lạnh.
+        if (lock_release && (h > UINT32_MAX - PIN || !atomic_compare_exchange_strong(&s->hot, &h, h + PIN))) continue;
+        i32 prev = atomic_exchange_explicit(&s->lock, CS_WAITED, lock_release ? memory_order_seq_cst : memory_order_acquire);
+        if (lock_release) atomic_fetch_sub(&s->hot, PIN);
+        if (prev == CS_FREE) break;
+        if (lock_release && !(atomic_load(&s->hot) & 2)) continue;
         futex_wait(&s->lock, (u32)CS_WAITED, -1);
-        if (dying()) { futex_wake(&s->lock, 1); return; }
     }
+    if (lock_release) confirm_hot(&s->hot);
     atomic_store_explicit(&s->owner, me, memory_order_relaxed); s->depth = 1;
+    return true;
 }
 // Lệnh "khoa N" của VIGIL_LIVE: trong N giây đếm từng critical section mà luồng chính lấy, bao nhiêu lần luồng khác vừa cầm nó xong, bao nhiêu lần phải chờ
 typedef struct { _Atomic u64 at; _Atomic u32 n, moved, busy, last, others; } LockStat; enum { LOCKS = 4096 };
@@ -1374,7 +1407,7 @@ static void cs_take(CritSec *s, bool missed) {
         return;
     }
     if (cs_samples) cs_sample((u64)s, 1);
-    u32 extra = s->spin & 0xffffff;
+    u32 extra = atomic_load_explicit(&s->spin, memory_order_relaxed) & 0xffffff;
     if (spin_limit) for (int i = spin_limit + (extra > 200 ? 200 : (int)extra); i > 0; i--) {
         // có người ngủ sẵn thì đừng quay lâu: khóa này đang tắc thật
         i32 v = atomic_load_explicit(&s->lock, memory_order_relaxed);
@@ -1384,18 +1417,119 @@ static void cs_take(CritSec *s, bool missed) {
     }
     cs_sleep(s, me);
 }
-static void cs_enter(CritSec *s) { cs_take(s, false); }
+// Mẫu dùng chung số thứ tự với LDADD trong jit.c. Không đếm lại khi CAS trượt.
+typedef struct Site {
+    struct Site *next;
+    u64 key, first, second, count;
+    u32 tid;
+} Site;
+static Site *sites[4096];
+static pthread_mutex_t site_mu = PTHREAD_MUTEX_INITIALIZER;
+static void trace_enter(Cpu *c) {
+    u64 key = (u64)P(CritSec, 0), sp = c->r[RSP], first = 0, second = 0;
+    u32 tid = self->id;
+    if (sp >= self->stack_low && sp < self->stack_high && self->stack_high - sp >= 8) {
+        memcpy(&first, (const void *)sp, wow_on ? 4 : 8);
+        // Khung x64 sub rsp,28h: chỉ lấy ứng viên trong cùng trang và thuộc mã thực thi.
+        if (!wow_on && self->stack_high - sp >= 56 && (sp & 4095) <= 4096 - 56) {
+            u64 pc, left = 0;
+            memcpy(&pc, (const void *)(sp + 48), 8);
+            Module *m = module_at(pc);
+            if (m && (module_prot(m, pc, &left) & 0xf0)) second = pc;
+        }
+    }
+    Site **head = &sites[((key >> 3) ^ first ^ second ^ tid) & 4095];
+    pthread_mutex_lock(&site_mu);
+    Site *p = *head;
+    while (p && (p->key != key || p->tid != tid || p->first != first || p->second != second)) p = p->next;
+    if (!p && (p = (malloc)(sizeof *p))) {
+        *p = (Site){ *head, key, first, second, 0, tid };
+        *head = p;
+    }
+    if (p) p->count++;
+    pthread_mutex_unlock(&site_mu);
+}
+void lock_sites(FILE *f, u64 top) {
+    fprintf(f, "locks heated=%llu cooled=%llu\n", (unsigned long long)atomic_load(&heated),
+            (unsigned long long)atomic_load(&cooled));
+    Site best[8] = {0}, *threads_ = NULL;
+    pthread_mutex_lock(&site_mu);
+    for (int i = 0; i < 4096; i++) for (Site *p = sites[i]; p; p = p->next) {
+        for (int j = 0; j < 8; j++) if (p->count > best[j].count) {
+            for (int k = 7; k > j; k--) best[k] = best[k-1];
+            best[j] = *p;
+            break;
+        }
+        if (p->key != top) continue;
+        Site *q = threads_;
+        while (q && q->tid != p->tid) q = q->next;
+        if (!q && (q = (malloc)(sizeof *q))) {
+            *q = (Site){ .next = threads_, .tid = p->tid };
+            threads_ = q;
+        }
+        if (q) q->count += p->count;
+    }
+    pthread_mutex_unlock(&site_mu);
+    for (int i = 0; i < 8 && best[i].count; i++) {
+        Site *p = &best[i];
+        fprintf(f, "CS site lock=%llx tid=%u ret=%llx ret2=%llx samples=%llu\n",
+                (unsigned long long)p->key, p->tid, (unsigned long long)p->first,
+                (unsigned long long)p->second, (unsigned long long)p->count);
+    }
+    while (threads_) {
+        Site *p = threads_; threads_ = p->next;
+        fprintf(f, "CS thread lock=%llx tid=%u samples=%llu\n", (unsigned long long)top,
+                p->tid, (unsigned long long)p->count);
+        (free)(p);
+    }
+}
+u64 api_cs_trace(Cpu *c);
+u64 api_cs_trace(Cpu *c) {
+    trace_enter(c);
+    cs_take(P(CritSec, 0), false);
+    return 0;
+}
 u64 api_cs_missed(Cpu *c);
 u64 api_cs_missed(Cpu *c) { cs_take(P(CritSec, 0), true); return 0; }
 static void cs_leave(CritSec *s) {
     if (--s->depth > 0) return;
     atomic_store_explicit(&s->owner, 0, memory_order_relaxed);
-    if (atomic_exchange_explicit(&s->lock, CS_FREE, memory_order_release) == CS_WAITED) futex_wake(&s->lock, 1);
+    // STLR không chặn ghi → đọc sau Leave. Lượt vào kế tiếp vẫn dùng CASAL.
+    if (lock_release) {
+        u32 h = atomic_load_explicit(&s->hot, memory_order_relaxed);
+        if (!(h & 1)) {
+            atomic_store_explicit(&s->lock, CS_FREE, memory_order_release);
+            return;
+        }
+        if (!(h & 2)) confirm_hot(&s->hot);
+        else {
+            // CAS trượt thì vẫn là chủ. Khôi phục dấu trước SWPAL, không ghi sau nhả.
+            u32 next;
+            do {
+                next = h == LOW ? 0 : h >= PIN ? (h & ~(u32)LOW) | HOT : h + QUIET;
+            } while (!atomic_compare_exchange_weak(&s->hot, &h, next));
+            i32 held = CS_HELD;
+            if (atomic_compare_exchange_strong(&s->lock, &held, CS_FREE)) {
+                if (h == LOW && lock_trace) atomic_fetch_add(&cooled, 1);
+                return;
+            }
+            atomic_fetch_or(&s->hot, HOT);
+            atomic_fetch_and(&s->hot, ~(u32)(LOW ^ HOT));
+        }
+    }
+    if (atomic_exchange_explicit(&s->lock, CS_FREE, lock_release ? memory_order_seq_cst : memory_order_release) == CS_WAITED) futex_wake(&s->lock, 1);
 }
 static u64 cs_init(Cpu *c, u64 spin) { *P(CritSec, 0) = (CritSec){ .debug = ~0ull, .lock = CS_FREE, .spin = spin }; return 1; }
 API(InitializeCriticalSection) { return cs_init(c, 0); }
 API(InitializeCriticalSectionAndSpinCount) { return cs_init(c, U32(1) & 0xffffff); }
-API(EnterCriticalSection) { cs_enter(P(CritSec, 0)); return 0; }
+API(EnterCriticalSection) {
+    if (lock_trace) {
+        u32 n = atomic_fetch_add_explicit(&lock_serial, 1, memory_order_relaxed);
+        if (!((n ^ (n >> 10)) & 1023)) trace_enter(c);
+    }
+    cs_take(P(CritSec, 0), false);
+    return 0;
+}
 API(LeaveCriticalSection) { cs_leave(P(CritSec, 0)); return 0; }
 API(TryEnterCriticalSection) {
     CritSec *s = P(CritSec, 0); u32 me = self->id;
@@ -1405,7 +1539,7 @@ API(TryEnterCriticalSection) {
     return 1;
 }
 API(DeleteCriticalSection) { CritSec *s = P(CritSec, 0); *s = (CritSec){ .lock = CS_FREE }; return 0; }
-API(SetCriticalSectionSpinCount) { CritSec *s = P(CritSec, 0); u32 old = (u32)s->spin; s->spin = U32(1); return old; }
+API(SetCriticalSectionSpinCount) { CritSec *s = P(CritSec, 0); return atomic_exchange(&s->spin, U32(1)); }
 API(RtlInitializeCriticalSection) { cs_init(c, 0); return 0; }
 API(RtlInitializeCriticalSectionAndSpinCount) { cs_init(c, U32(1) & 0xffffff); return 0; }
 API(RtlIsCriticalSectionLockedByThread) { return atomic_load(&P(CritSec, 0)->owner) == self->id; }
@@ -1413,12 +1547,13 @@ API(RtlIsCriticalSectionLockedByThread) { return atomic_load(&P(CritSec, 0)->own
 // ---- SRW lock ----
 // 32 bit thấp: 0 trống, 1.. số người đọc, RW_MASK là đang ghi; hai bit cao báo có người đọc hay ghi đang ngủ.
 // 32 bit cao: số thứ tự để đánh thức riêng một người ghi
-typedef struct { _Atomic u32 s, turn; } Srw;
+typedef union { struct { _Atomic u32 s, turn; }; _Atomic u64 pair; } Srw;
+_Static_assert(sizeof(Srw) == 8 && offsetof(Srw, turn) == 4, "jit.c: Srw");
 #define RW_MASK 0x3fffffffu
 #define RW_READERS 0x40000000u
 #define RW_WRITERS 0x80000000u
 
-static bool srw_wake_writer(Srw *l) { atomic_fetch_add_explicit(&l->turn, 1, memory_order_release); return futex_wake(&l->turn, 1) > 0; }
+static bool srw_wake_writer(Srw *l) { atomic_fetch_add_explicit(&l->turn, lock_release ? TURN : 1, memory_order_release); return futex_wake(&l->turn, 1) > 0; }
 static void srw_wake(Srw *l, u32 s) { // vừa trống mà có người ngủ: ưu tiên một người ghi, không có thì mọi người đọc
     if (s == RW_WRITERS) { if (atomic_compare_exchange_strong(&l->s, &s, 0)) { srw_wake_writer(l); return; } }
     if (s == (RW_READERS | RW_WRITERS)) {
@@ -1432,22 +1567,39 @@ static void srw_quit(Srw *l) { // người ghi bị giết khi đang ngủ
     u32 s = atomic_load(&l->s);
     if (!srw_wake_writer(l) && s && !(s & RW_MASK)) srw_wake(l, s);
 }
-static bool srw_try_write(Srw *l) { u32 s = atomic_load_explicit(&l->s, memory_order_relaxed); return !(s & RW_MASK) && atomic_compare_exchange_strong_explicit(&l->s, &s, s | RW_MASK, memory_order_acquire, memory_order_relaxed); }
+static bool srw_try_write(Srw *l) { u32 s = atomic_load_explicit(&l->s, memory_order_relaxed); return !(s & RW_MASK) && atomic_compare_exchange_strong_explicit(&l->s, &s, s | RW_MASK, lock_release ? memory_order_seq_cst : memory_order_acquire, memory_order_relaxed); }
 static bool srw_can_read(u32 s) { return (s & RW_MASK) < RW_MASK - 1 && !(s & ~RW_MASK); }
 static bool srw_try_read(Srw *l) {
     u32 s = atomic_load_explicit(&l->s, memory_order_relaxed);
-    while (srw_can_read(s)) if (atomic_compare_exchange_weak_explicit(&l->s, &s, s + 1, memory_order_acquire, memory_order_relaxed)) return true;
+    while (srw_can_read(s)) if (atomic_compare_exchange_weak_explicit(&l->s, &s, s + 1, lock_release ? memory_order_seq_cst : memory_order_acquire, memory_order_relaxed)) return true;
     return false;
+}
+// Mười bit thấp dành cho trạng thái và bộ đếm, số lượt tăng theo bước 1024.
+static bool srw_mark(Srw *l, u32 s, u32 flag) {
+    if (!lock_release) return (s & flag) || atomic_compare_exchange_weak_explicit(&l->s, &s, s | flag, memory_order_relaxed, memory_order_relaxed);
+    u32 turn = atomic_load(&l->turn);
+    if (!(turn & 2)) {
+        request_hot(&l->turn);
+        usleep(50);
+        return false;
+    }
+    // Kiểm tra dấu nóng và đặt bit chờ cùng lúc, kể cả khi s vừa lặp lại.
+    u64 old = (u64)turn << 32 | s;
+    return atomic_compare_exchange_strong(&l->pair, &old, old | flag);
 }
 static void srw_write_slow(Srw *l, u32 mark) { // mark = RW_WRITERS khi có thể còn người ghi khác đang ngủ
     for (;;) {
+        if (lock_release && dying()) { if (mark) srw_quit(l); return; }
         u32 s = atomic_load_explicit(&l->s, memory_order_relaxed);
         for (int i = 0; i < spin_limit && (s & RW_MASK) && !(s & RW_WRITERS); i++) { relax(); s = atomic_load_explicit(&l->s, memory_order_relaxed); }
         if (!(s & RW_MASK)) {
-            if (atomic_compare_exchange_weak_explicit(&l->s, &s, s | RW_MASK | mark, memory_order_acquire, memory_order_relaxed)) return;
+            if (atomic_compare_exchange_weak_explicit(&l->s, &s, s | RW_MASK | mark, lock_release ? memory_order_seq_cst : memory_order_acquire, memory_order_relaxed)) {
+                if (lock_release && mark) confirm_hot(&l->turn);
+                return;
+            }
             continue;
         }
-        if (!(s & RW_WRITERS) && !atomic_compare_exchange_weak_explicit(&l->s, &s, s | RW_WRITERS, memory_order_relaxed, memory_order_relaxed)) continue;
+        if (!srw_mark(l, s, RW_WRITERS)) continue;
         mark = RW_WRITERS;
         u32 turn = atomic_load_explicit(&l->turn, memory_order_acquire);
         s = atomic_load_explicit(&l->s, memory_order_relaxed);
@@ -1458,17 +1610,44 @@ static void srw_write_slow(Srw *l, u32 mark) { // mark = RW_WRITERS khi có th�
 }
 static void srw_read_slow(Srw *l) {
     for (;;) {
+        if (lock_release && dying()) return;
         u32 s = atomic_load_explicit(&l->s, memory_order_relaxed);
         for (int i = 0; i < spin_limit && s == RW_MASK; i++) { relax(); s = atomic_load_explicit(&l->s, memory_order_relaxed); }
-        if (srw_can_read(s)) { if (atomic_compare_exchange_weak_explicit(&l->s, &s, s + 1, memory_order_acquire, memory_order_relaxed)) return; continue; }
-        if (!(s & RW_READERS) && !atomic_compare_exchange_weak_explicit(&l->s, &s, s | RW_READERS, memory_order_relaxed, memory_order_relaxed)) continue;
+        if (srw_can_read(s)) { if (atomic_compare_exchange_weak_explicit(&l->s, &s, s + 1, lock_release ? memory_order_seq_cst : memory_order_acquire, memory_order_relaxed)) return; continue; }
+        if (!srw_mark(l, s, RW_READERS)) continue;
         futex_wait(&l->s, s | RW_READERS, -1);
         if (dying()) return;
     }
 }
 static void srw_lock(Srw *l, bool shared) { if (shared) { if (!srw_try_read(l)) srw_read_slow(l); } else if (!srw_try_write(l)) srw_write_slow(l, 0); }
 static void srw_unlock(Srw *l, bool shared) {
-    u32 sub = shared ? 1 : RW_MASK, s = atomic_fetch_sub_explicit(&l->s, sub, memory_order_release) - sub;
+    // Người đọc cũng xác nhận trước khi trừ số độc giả. Chỉ người ghi dùng STLR.
+    u32 sub = shared ? 1 : RW_MASK, s;
+    if (lock_release) {
+        u32 h = atomic_load_explicit(&l->turn, memory_order_relaxed);
+        if (!(h & 1)) {
+            if (!shared) { atomic_store_explicit(&l->s, 0, memory_order_release); return; }
+            s = atomic_fetch_sub(&l->s, 1) - 1;
+        } else {
+            if (!(h & 2)) confirm_hot(&l->turn);
+            u64 old = atomic_load(&l->pair);
+            for (;;) {
+                u32 t = old >> 32;
+                s = (u32)old - sub;
+                // Một người đọc khác có thể vừa làm nguội hoặc đánh dấu lại.
+                bool cool = !(s & ~RW_MASK) && (t & LOW) == LOW;
+                u32 next = t;
+                if (t & 2) {
+                    if (s & ~RW_MASK) next = (t & ~LOW) | HOT;
+                    else next = cool ? t & ~LOW : t + QUIET;
+                }
+                if (atomic_compare_exchange_weak(&l->pair, &old, (u64)next << 32 | s)) {
+                    if (cool && lock_trace) atomic_fetch_add(&cooled, 1);
+                    break;
+                }
+            }
+        }
+    } else s = atomic_fetch_sub_explicit(&l->s, sub, memory_order_release) - sub;
     if (shared ? s == RW_WRITERS || s == (RW_WRITERS | RW_READERS) : s != 0) srw_wake(l, s);
 }
 // jit.c nhả khóa ngay trong mã dịch, chỉ gọi vào đây khi có người đang ngủ chờ
@@ -1530,19 +1709,19 @@ static void cv_wake(_Atomic u64 *cv, bool all) {
     if (!off || syscall(SYS_futex, cv, FUTEX_CMP_REQUEUE_PRIVATE, 1, (void *)(long)INT_MAX, (u64)cv + off * 4, (u32)nv) < 0) futex_wake(cv, INT_MAX);
 }
 static bool sleep_cs(_Atomic u64 *cv, CritSec *s, i64 deadline) {
+    // WakeAll có thể chuyển người ngủ thẳng sang futex khóa.
     i32 depth = s->depth; u32 seq = cv_join(cv, (u64)&s->lock);
     s->depth = 1; cs_leave(s);
     bool ok = cv_sleep(cv, seq, deadline);
-    if (dying()) return ok;
-    cs_sleep(s, self->id); // giữ dấu -6 để người bị dời sang đây được gọi tiếp
-    s->depth = depth;
+    if (dying()) { futex_wake(&s->lock, 1); return ok; }
+    if (cs_sleep(s, self->id)) s->depth = depth; // giữ -6 để người bị dời được gọi tiếp
     return ok;
 }
 static bool sleep_srw(_Atomic u64 *cv, Srw *l, i64 deadline, bool shared) {
     u32 seq = cv_join(cv, shared ? 0 : (u64)&l->turn);
     srw_unlock(l, shared);
     bool ok = cv_sleep(cv, seq, deadline);
-    if (dying()) return ok;
+    if (dying()) { if (!shared) srw_quit(l); return ok; }
     if (shared) srw_lock(l, true); else srw_write_slow(l, RW_WRITERS);
     return ok;
 }

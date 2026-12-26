@@ -209,6 +209,28 @@ for part in event_latency pool2; do
     VIGIL_OPT="nhip.vai=1;nhip.cuoi=1;nhip.ngu=1;nhip.ngungan=1" timeout 180 $A "$G/threads.exe" "$part" > "$T/nhom.$part.out" 2> "$T/nhom.$part.err" &&
         ok "nhóm việc $part" || no "nhóm việc $part"
 done
+python3 tests/khoa_mo_hinh.py && ok "mô hình nguội khóa" || no "mô hình nguội khóa"
+for unlock in 0 1; do
+    for inline in 0 1; do
+        opts="cpu.ve=1;cpu.khoa=1;cpu.nhakhoa=$unlock;cpu.khoathang=$inline"
+        for part in locks cs_order cs_heavy kill; do
+            log="$T/lock.$unlock.$inline.$part"
+            VIGIL_DEM=0 VIGIL_OPT="$opts" timeout 59 $A "$G/threads.exe" "$part" > "$log.out" 2> "$log.err" &&
+                grep -Fq "[$part]" "$log.out" && ! grep -q "^CS site " "$log.err" &&
+                ok "$part $opts" || no "$part $opts"
+        done
+    done
+done
+for part in cs_heavy cs_order; do
+    VIGIL_OPT="cpu.nhakhoa=1;cpu.khoathang=0" timeout 59 $X --interp "$G/threads.exe" "$part" > "$T/c-lock.$part.out" 2> "$T/c-lock.$part.err" &&
+        ok "khóa C $part" || no "khóa C $part"
+done
+VIGIL_STATS=1 VIGIL_DEM=1 VIGIL_OPT="cpu.cache=0;cpu.ve=1;cpu.nhakhoa=1;cpu.khoathang=1" timeout 59 $A "$G/threads.exe" cs_heavy > "$T/sites.out" 2> "$T/sites.err" &&
+    { grep -q 'membarrier PRIVATE_EXPEDITED' "$T/sites.err" ||
+      awk -F'[= ]' '/^locks heated=/ && $3 >= 4 && $5 >= 4 {good=1} END {exit !good}' "$T/sites.err"; } &&
+    grep -Eq '^cpu[.]khoathang[[:space:]]+[^[:space:]]+[[:space:]]+[1-9]' "$T/sites.err" &&
+    grep -q '^CS site .*samples=' "$T/sites.err" && grep -q '^CS thread .*samples=' "$T/sites.err" &&
+    ok "mẫu Enter qua IAT" || no "mẫu Enter qua IAT"
 for light in 0 1; do
     for part in cs_order locks; do
         VIGIL_OPT="cpu.khoa=1;cpu.khoanhe=$light" timeout 180 $A "$G/threads.exe" "$part" > "$T/cs.$light.$part.plain" 2>&1 &&

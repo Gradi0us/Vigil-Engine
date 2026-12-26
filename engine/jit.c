@@ -1329,10 +1329,19 @@ static u64 cell_read(u64 a) { u64 v = 0; memcpy(&v, (void *)a, WORD); return v; 
 // Lấy và nhả khóa ngay trong mã dịch, đúng bố cục và giá trị của nt_thread.c. Tắc khóa hay có người chờ thì mới gọi hàm C.
 // CASAL và SWPAL giữ thứ tự hai phía như lệnh LOCK của x86, nên không cần rào ở cửa.
 u64 api_cs_wake(Cpu *) __attribute__((weak)); u64 api_srw_wake(Cpu *) __attribute__((weak));
-static void gate_to(void *fn) { lit_load(TB, (u64)fn, 0, false); lit_load(TA, at[cur], 0, false); w(branch_to(A_B, st_native)); }
-static void gate_back(void) { w(A_MOVZ | (u32)G(RAX)); pop(TA); ret_host(); }
+static bool lock_inline;
+static u64 inline_gate;
+static u32 *inline_done[2];
+static int inline_count;
+static void gate_to(void *fn) { lit_load(TB, (u64)fn, 0, false); lit_load(TA, inline_gate ? inline_gate : at[cur], 0, false); w(branch_to(A_B, st_native)); }
+static void gate_back(void) {
+    w(A_MOVZ | (u32)G(RAX));
+    if (inline_gate) inline_done[inline_count++] = fwd(A_B);
+    else { pop(TA); ret_host(); }
+}
 #define AT(n, d) (Ea){ n, -1, 0, d, true }
 u64 api_cs_missed(Cpu *) __attribute__((weak));
+u64 api_cs_trace(Cpu *) __attribute__((weak));
 static bool lock_light;
 static void sample_enter(bool nested) {
     if (!cs_samples) return;
@@ -1369,6 +1378,16 @@ static bool lock_api(const char *name, void *fn) {
     const int p = G(RCX);
     bool attempt = lock_light && !strcmp(name, "TryEnterCriticalSection");
     if (attempt || !strcmp(name, "EnterCriticalSection")) {
+        if (!attempt && lock_trace && api_cs_trace) {
+            lit_load(0, (u64)&lock_serial, 0, false);
+            w(A_MOVZ | 1u << 5 | 1);
+            r3(0xb8200000u, 2, 0, 1); // LDADD w1,w2,[x0]
+            r3s(A_EOR, 2, 2, 2, LSR, 10); // đổi vị trí mẫu giữa các nhóm 1024 lượt
+            ubfx(2, 2, 0, 10);
+            u32 *skip_trace = fwd(cbz(4, true, 2));
+            gate_to((void *)api_cs_trace);
+            bind(skip_trace);
+        }
         cpu_ld(3, 1, offsetof(Cpu, gs)); mem(0, 1, 2, 1, AT(1, 0x48));
         addi(8, false, false, 3, p, 8); w(A_MOVN | 0u << 5 | 0);    // -1 trống, -2 đang giữ
         u32 *busy = NULL;
@@ -1388,9 +1407,34 @@ static bool lock_api(const char *name, void *fn) {
         return true;
     }
     if (!strcmp(name, "LeaveCriticalSection")) {
+        if (lock_release) {
+            mem(0, 1, 2, 2, AT(p, 36));
+            u32 *cold_lock = fwd(tbz(false, 2, 0)), *pending = fwd(tbz(false, 2, 1));
+            addi(4, true, true, ZR, 2, 1023); u32 *ready = fwd(bcond(CC));
+            bind(pending);
+            gate_to(fn); // xác nhận hoặc làm nguội ở lần thứ 256, trước khi đổi depth
+            bind(cold_lock); bind(ready);
+        }
         mem(0, 1, 2, 0, AT(p, 12)); addi(4, true, true, 0, 0, 1); mem(0, 0, 2, 0, AT(p, 12)); u32 *still = fwd(bcond(GT));
         mem(0, 0, 3, ZR, AT(p, 16)); addi(8, false, false, 3, p, 8); w(A_MOVN | 0u << 5 | 1);
+        u32 *released = NULL;
+        if (lock_release) {
+            u32 *hot = fwd(tbz(true, 2, 0));
+            w(0x889ffc00u | 3u << 5 | 1); // STLR: không có rào ghi → đọc sau Leave
+            released = fwd(A_B);
+            bind(hot);
+            // Như cs_leave: chỉ chủ ghi bộ đếm, CAS trượt vì -6 thì đặt lại.
+            // STRH giữ nguyên số người đang đặt -6 ở nửa cao.
+            addi(4, false, false, 2, 2, 4); mem(0, 0, 1, 2, AT(p, 36));
+            w(A_MOVN | 1u << 5 | 0);
+            r3(A_CASAL | 2u << 30, 1, 3, 0);
+            addi(4, false, true, ZR, 0, 2); u32 *busy = fwd(bcond(NE));
+            gate_back();
+            bind(busy);
+            w(A_MOVZ | 3u << 5 | 2); mem(0, 0, 1, 2, AT(p, 36));
+        }
         r3(A_SWPAL | 2u << 30, 0, 3, 1); addi(4, false, true, ZR, 0, 6); u32 *wake = fwd(bcond(EQ));    // -6: có người ngủ chờ
+        if (released) bind(released);
         bind(still); gate_back();
         bind(wake); gate_to((void *)api_cs_wake);
         return true;
@@ -1407,6 +1451,26 @@ static bool lock_api(const char *name, void *fn) {
         return true;
     }
     if (!strcmp(name, "ReleaseSRWLockExclusive")) {
+        if (lock_release) {
+            mem(0, 1, 2, 0, AT(p, 4));
+            u32 *pending = fwd(tbz(true, 0, 0));
+            w(0x889ffc00u | (u32)p << 5 | ZR);
+            gate_back();
+            bind(pending);
+            // CASAL cả tám byte như srw_unlock. C xử lý mọi trường hợp có chờ.
+            u32 *request = fwd(tbz(false, 0, 1));
+            ubfx(1, 0, 0, 10); addi(4, true, true, ZR, 1, 1023); u32 *cool = fwd(bcond(EQ));
+            w(A_MOVN | 1u << 21 | 0xc000u << 5 | 2);
+            r3s(A_ORR | SF(8), 2, 2, 0, LSL, 32);
+            addi(4, false, false, 1, 0, 4);
+            r3s(A_ORR | SF(8), 1, ZR, 1, LSL, 32);
+            mov(8, 0, 2); r3(A_CASAL | 3u << 30, 1, p, 0);
+            r3(A_SUBS | SF(8), ZR, 0, 2); u32 *retry = fwd(bcond(NE));
+            gate_back();
+            bind(request); bind(cool); bind(retry);
+            gate_to(fn);
+            return true;
+        }
         w(A_MOVN | 1u << 21 | 0xc000u << 5 | 2); r3(A_SUB, 1, ZR, 2); r3(A_LDADDAL | 2u << 30, 0, p, 1);
         r3(A_SUBS, ZR, 0, 2); u32 *wake = fwd(bcond(NE)); gate_back();
         bind(wake); gate_to((void *)api_srw_wake);
@@ -1444,6 +1508,57 @@ static bool native(const Insn *i) { // cửa API: gọi thẳng hàm C, không q
 static u32 venc[O_COUNT];
 static bool in_lane(int op);
 static bool readable(u64 a);
+// CALL đã đẩy cả hai địa chỉ về. Giữ TA là RIP cửa cho tới POP,
+// kể cả khi cửa cách khối quá 2 GiB (guest trong Slot chỉ có 32 bit).
+enum { INLINE_SLOT = 255 };
+static bool inline_cs(u64 target) {
+    if (!lock_inline || !lse || !api_cs_wake || wow_on || target < stub_low || target >= stub_high ||
+        (target & 4095) > 4086) return false;
+    // Cửa trong DLL của engine có NOP 5 byte đứng trước (chỗ cho phần mềm móc hàm), cửa trần thì không.
+    static const u8 nop5[5] = { 0x0f, 0x1f, 0x44, 0, 0 };
+    u64 body; memcpy(&body, (const void *)target, sizeof body);
+    int lead = memcmp(&body, nop5, sizeof nop5) ? 0 : 5;
+    if (((const u8 *)target)[lead] != 0xf4) return false;
+    u32 id;
+    memcpy(&id, (const void *)(target + (u64)lead + 1), sizeof id);
+    void *fn = NULL;
+    const char *name = native_info(id, &fn);
+    if (!fn || !name) return false;
+    if (!strncmp(name, "Rtl", 3)) name += 3;
+    if (strcmp(name, "EnterCriticalSection") && strcmp(name, "LeaveCriticalSection")) return false;
+    nosave = true;
+    opt_count(OPT_CPU_INLINELOCK, 0);
+    cpu_ld(2, TB, offsetof(Cpu, poll));
+    jump_cold(cbz(4, true, TB), st_look);
+    nat = N_NONE; canon = true; own = true;
+    slot[nslot++] = (Slot){ (u16)(ep - start), INLINE_SLOT, 0, (i32)(at[cur] - block_rip) };
+    // Cửa có thể bị vá ngay cả khi IAT chưa đổi.
+    if (lead) { // cửa thẳng hàng 16: một lượt đọc 8 byte, một lượt 2 byte cho nửa cao của số hiệu
+        mem(0, 1, 3, 0, ((Ea){ TA, -1, 0, 0, true }));
+        mov_imm(8, 1, body);
+        r3(A_SUBS | SF(8), ZR, 0, 1); jump_cold(bcond(NE), st_look);
+        mem(0, 1, 1, 0, ((Ea){ TA, -1, 0, 8, true }));
+        mov_imm(4, 1, id >> 16);
+        r3(A_SUBS, ZR, 0, 1); jump_cold(bcond(NE), st_look);
+    } else {
+        mem(0, 1, 2, 0, ((Ea){ TA, -1, 0, 0, true }));
+        mov_imm(4, 1, (id << 8) | 0xf4u);
+        r3(A_SUBS, ZR, 0, 1); jump_cold(bcond(NE), st_look);
+        mem(0, 1, 0, 0, ((Ea){ TA, -1, 0, 4, true }));
+        addi(4, true, true, ZR, 0, id >> 24); jump_cold(bcond(NE), st_look);
+    }
+    inline_gate = target + (u64)lead; inline_count = 0;
+    lock_api(name, fn);
+    inline_gate = 0;
+    for (int k = 0; k < inline_count; k++) bind(inline_done[k]);
+    pop(TA);
+    addi(8, false, false, RAS, RAS, 16);
+    lit_load(1, NEXT, 0, false);
+    r3(A_SUBS | SF(8), ZR, TA, 1); jump_cold(bcond(NE), st_look);
+    cpu_ld(2, TB, offsetof(Cpu, poll));
+    jump_cold(cbz(4, true, TB), st_look);
+    return true;
+}
 // MOV d, s rồi một phép tính trên d: ARM làm được bằng một lệnh ba toán hạng. Lệnh kế không được chạm bộ nhớ, vì nếu nó vấp lỗi thì d phải có giá trị mới
 static bool fuse_mov(const Insn *i) {
     const Insn *n = i + 1;
@@ -1855,6 +1970,11 @@ static bool integer(const Insn *i) {
             if (call) { a = call_push(); if (a) cold[ncold++] = (Cold){ .site = fwd(tbz(false, RAS, 14)), .what = C_FULL }; }
             if (guess) {
                 lit_load(1, guess, 0, false); lit[nlit - 1].cell = i->a32 ? (u32)i->disp : (u64)i->disp; r3(A_SUBS | SF(8), ZR, TA, 1); jump_cold(bcond(NE), st_look);
+                if (a && inline_cs(guess)) {
+                    after_call(a);
+                    if (cur + 1 == n_in) branch(A_B, NEXT, false);
+                    return true;
+                }
                 branch(a ? A_BL : A_B, guess, false);
                 if (cold[ncold - 1].what == C_EXIT && cold[ncold - 1].rip == guess) cold[ncold - 1].cell = i->a32 ? (u32)i->disp : (u64)i->disp; else nosave = true;
             } else if (call) { lookup(); jump_cold(bcond(NE), st_look); r2(a ? A_BLR : A_BR, 0, TB); }
@@ -3940,7 +4060,8 @@ bool jit_init(void) {
     dead_reg = opt_on(OPT_CPU_DEADREG); sse_logic = opt_on(OPT_CPU_SSELOGIC);
     hash_look = opt_on(OPT_CPU_LOOKHASH);
     lock_light = opt_on(OPT_CPU_LIGHTLOCK);
-    lock_fast = lock_light || opt_on(OPT_CPU_LOCK);
+    lock_inline = opt_on(OPT_CPU_INLINELOCK);
+    lock_fast = lock_inline || lock_release || lock_light || opt_on(OPT_CPU_LOCK);
     direct = opt_on(OPT_CPU_DIRECT); tsc_self = caps.ecv; // HWCAP2_ECV
     rcpc3 = can_rcpc3 && opt_on(OPT_CPU_L3); // HWCAP2_LRCPC3
     tso_mode = !rcpc || (mode && !strcmp(mode, "dmb")) ? TSO_DMB : mode && !strcmp(mode, "stlr") ? TSO_STLR : !mode && opt_on(OPT_CPU_RELEASE) ? TSO_STLR : TSO_RCPC;
@@ -3960,6 +4081,7 @@ bool jit_init(void) {
         }
         u64 o[] = { split, gate_light, vloose, lse, crc, aes, pmull, sha2, rcpc, (u64)tso_mode, (u64)low_off, rcpc2, rcpc3, strict, tidy, cpu_avx, wow_on, opt_on(OPT_CPU_FENCE), opt_on(OPT_CPU_RET), opt_on(OPT_CPU_FUSE), opt_on(OPT_CPU_IDIOM), opt_on(OPT_CPU_X87), direct, tsc_self,
                     st_exit - (u64)space - (u64)rx, st_look - st_exit, st_help - st_exit, st_helpx - st_exit, st_miss - st_exit, st_full - st_exit, st_native - st_exit, st_native_d3d - st_exit, st_return - st_exit, st_strings_end - st_exit, marks_on, hash_look, dead_reg, sse_logic };
+        if (lock_inline) o[0] |= 2; // không khôi phục khối CALL cũ khi bật dịch tại chỗ
         cache_start(cache_hash(sizeof(Block) + sizeof(Slot) + split, o, sizeof o)); // bản tách cũ thiếu mốc lối phụ
         caching = true; opt_unit(OPT_CPU_CACHE, "lệnh x86");
     }
@@ -4284,7 +4406,7 @@ int jit_sync(Cpu *c, void *ucontext) {
     case N_SUB: c->nzcv = f ^ FC; break;
     case N_FCMP: c->nzcv = f & FV ? FZ | FC : f & FZ ? FZ : f & FN ? FC : 0; c->pf = !(f & FV); break;
     }
-    c->rip = b->rip + (u64)(i64)s->guest;
+    c->rip = s->nat == INLINE_SLOT ? m->regs[TA] : b->rip + (u64)(i64)s->guest;
     for (const u32 *q = (const u32 *)m->__reserved; q[0] && q[1]; q += q[1] / 4) // các bản ghi {số hiệu, cỡ}; FPSIMD là fpsr, fpcr, v0..v31
         if (q[0] == 0x46508001) { memcpy(c->x, q + 4 + 16 * 4, sizeof c->x); x87_slow(c); return 1; }
     return -1;

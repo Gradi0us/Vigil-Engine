@@ -48,7 +48,8 @@ static void *run(void *arg) {
             old = -1;
             __asm__ volatile(".arch_extension lse\ncasal %w0,%w1,[%2]" : "+&r"(old) : "r"(-2), "r"(p) : "memory");
         } while (old != -1);
-        __asm__ volatile(".arch_extension lse\nswpal %w1,%w0,[%2]" : "=&r"(old) : "r"(-1), "r"(p) : "memory");
+        if (mode == 4) atomic_store_explicit(p, -1, memory_order_release);
+        else __asm__ volatile(".arch_extension lse\nswpal %w1,%w0,[%2]" : "=&r"(old) : "r"(-1), "r"(p) : "memory");
     }
     return (void *)(uintptr_t)(ns() - begin);
 }
@@ -56,14 +57,15 @@ int main(void) {
     ArmCaps caps = host_caps();
     lse = caps.lse;
     rcpc = lse && caps.rcpc;
-    const char *names[] = {"stores", "acq-rel", lse ? "casal-swpal" : "seq-cst", "probe"};
+    const char *names[] = {"stores", "acq-rel", lse ? "casal-swpal" : "seq-cst", "probe", "casal-stlr"};
     puts("threads,shared,stlr,mode,ns_per_pair");
     for (int config = 0; config < 3; config++) {
         int n = config ? 2 : 1;
         shared = config == 2;
         if (pthread_barrier_init(&bar, NULL, n)) return 1;
         for (stores = 0; stores <= 32; stores++)
-            for (mode = 0; mode <= 2 + rcpc; mode++) {
+            for (mode = 0; mode <= (lse ? 4 : 2); mode++) {
+                if (mode == 3 && !rcpc) continue;
                 pthread_t t[2];
                 locks[0].word = locks[1].word = -1;
                 for (int k = 0; k < n; k++)

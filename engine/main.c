@@ -81,6 +81,7 @@ void main_report(void); void jit_help_print(void);
 void main_report(void) {
     if (atomic_load(&ram_stats)) { ram_line(stderr); ram_detail(stderr); }
     if (opt_table) { frame_report(stderr); opt_report(stderr); ram_report(stderr); }
+    else if (lock_trace) opt_counters(stderr);
     if (!opt_stats) return;
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
