@@ -263,7 +263,8 @@ def evaluate(item, dest, code):
             fields = row.split("\t")
             if len(fields) == 5 and fields[0] in ("import", "GetProcAddress"):
                 dll, sep, name = fields[1].partition("!")
-                if sep:
+                if sep and name and not (name.startswith(("Unity", "mono_"))
+                                         or name.endswith(("AW", "WW"))):
                     missing[dll.lower() + sep + name] = None
     log = (dest / "log").read_text("utf8", errors="replace")
     crash = re.search(r"(?:unhandled exception|ngoại lệ|segmentation fault|access violation)"
@@ -281,6 +282,9 @@ def evaluate(item, dest, code):
     elif "frames" in goal and not picture(dest, goal):
         reason = "thiếu khung hoặc ảnh đơn sắc"
     ok = not reason
+    if reason:
+        reason = next((line.strip() for line in log.splitlines()
+                       if line.lstrip().startswith("vigil:")), reason)
     if reason and missing:
         reason += ", thiếu " + next(iter(missing))
     if ok:
