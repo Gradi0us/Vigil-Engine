@@ -5,6 +5,7 @@
 //   DLL tích hợp có một ảnh PE thật trong bộ nhớ: cửa vào từng hàm nằm trong .text, bảng xuất nằm trong .rdata.
 #define _GNU_SOURCE
 #include "nt_ext.h"
+#include "nt_thieu.h"
 #include "bo_nho.h"
 #include <ctype.h>
 #include <fcntl.h>
@@ -416,7 +417,7 @@ static Image *image_build(const char *bare, const char *keys) { // đang giữ m
             if (!a->fn || strncmp(a->dll, k, kn) || a->dll[kn]) continue;
             Slot *s = slot_find(k, kn, a->name);
             if (s->a != a) continue;
-            if (!s->number) s->number = rd32((u8 *)native_stub(a->dll, a->name, a->fn) + 1) + 1;
+            if (!s->number) s->number = rd32((u8 *)native_stub(a->dll, a->name, opt_on(OPT_MISSING) ? missing_bind(a) : a->fn) + 1) + 1;
             if (n == cap && !(ex = realloc(ex, (size_t)(cap *= 2) * sizeof(*ex)))) die("hết bộ nhớ");
             ex[n++] = (Export){ a->name, s->number, 0, 0 };
         }
@@ -862,6 +863,7 @@ static bool import_one(Module *from, Module *dll, const char *dll_name, u64 entr
     char shown[32];
     if (!name) snprintf(shown, sizeof(shown), "#%u", (u16)entry);
     const char *keep = strdup(name ? name : shown);
+    if (opt_on(OPT_MISSING)) missing_symbol("import", dll_name, keep, 0, from);
     if (check_mode) printf("  thiếu %s.%s\n", dll_name, keep);
     log_api("%s cần %s.%s, engine chưa có", from->name, dll_name, keep);
     *out = native_stub(strdup(dll_name), keep, NULL); // chỉ dừng nếu chương trình thật sự gọi tới
@@ -1152,6 +1154,7 @@ static u64 proc_locked(Module *m, const char *name, u32 ordinal) { // chuyển t
 F(GetProcAddress) {
     Module *m = module_handle(arg(c, 0)); u64 n = arg(c, 1);
     u64 v = !m ? 0 : n >> 16 ? proc_locked(m, (char *)n, 0) : proc_locked(m, NULL, (u32)n);
+    if (!v && m && opt_on(OPT_MISSING)) missing_symbol("GetProcAddress", m->name, n >> 16 ? (char *)n : NULL, (u16)n, module_at(*((u64 *)c->r[RSP])));
     if (!v && n >> 16) log_api("GetProcAddress %s.%s: không có", m ? m->name : "?", (char *)n);
     return v ? v : fail(c, m ? 127 : 126);
 }
@@ -1218,6 +1221,7 @@ F(ResolveDelayLoadedAPI) {
     wr64(home, t->base);
     pthread_mutex_lock(&load_lock); v = module_proc(t, name, (u16)entry); pthread_mutex_unlock(&load_lock);
     if (!v && t->builtin && name) v = near_proc(name);
+    if (!v && opt_on(OPT_MISSING)) missing_symbol("import", dll, name, (u16)entry, m);
     return v ? (*slot = v) : delay_fail(c, dll, name, (u16)entry, (u64)slot, 127);
 }
 #define f_LdrResolveDelayLoadedAPI f_ResolveDelayLoadedAPI
