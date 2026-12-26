@@ -1,0 +1,480 @@
+[
+  {
+    "name": "lastgrounds",
+    "type": "Unity Mono, Direct3D 11",
+    "version": "v1.1.8",
+    "homepage": "https://github.com/miguelrg14/Last-Grounds",
+    "url": "https://github.com/miguelrg14/Last-Grounds/releases/download/v1.1.8/LastGrounds-v1.1.8-Windows.zip",
+    "sha256": "a900dc7ecfd1a4bd70cc35228db004921083bff80633fa7673d3fbf932d7413d",
+    "size": 41541660,
+    "license": "MIT (mã)",
+    "arch": "x64",
+    "format": "zip",
+    "exe": "LastGrounds.exe",
+    "args": [
+      "-force-d3d11"
+    ],
+    "timeout": 90,
+    "success": {
+      "frames": 10,
+      "image": true
+    }
+  },
+  {
+    "name": "spaint",
+    "type": "Unity IL2CPP, Direct3D 11",
+    "version": "v1.0.0",
+    "homepage": "https://github.com/Edvinas01/very-serious-jam-game",
+    "url": "https://github.com/Edvinas01/very-serious-jam-game/releases/download/v1.0.0/spaint-v1.0.0-standalonewindows64.zip",
+    "sha256": "fe3b168d2e4a65a4f3a246c591852facce13b737a6a4df37db5e81ab6fb8ca7f",
+    "size": 50557009,
+    "license": "Miễn phí, tác giả giữ quyền",
+    "arch": "x64",
+    "format": "zip",
+    "exe": "SPAINT.exe",
+    "args": [
+      "-force-d3d11"
+    ],
+    "timeout": 90,
+    "success": {
+      "frames": 10,
+      "image": true
+    }
+  },
+  {
+    "name": "despair",
+    "type": "Unreal Engine 5, Direct3D 12",
+    "version": "0.2.1-alpha",
+    "homepage": "https://github.com/Rob-Storm/DayOfDespair-Public",
+    "url": "https://github.com/Rob-Storm/DayOfDespair-Public/releases/download/0.2.1-alpha/DayOfDespair.zip",
+    "sha256": "842182bc6f972a613796f01c41a24bb51d80e3ec0ce2d63f567f2ad867f5c609",
+    "size": 407736266,
+    "license": "GPL-3.0 (kho dự án)",
+    "arch": "x64",
+    "format": "zip",
+    "exe": "DayOfDespair/DayOfDespair_5_5/Binaries/Win64/DayOfDespair-Win64-Shipping.exe",
+    "args": [
+      "-dx12",
+      "-windowed",
+      "-ResX=800",
+      "-ResY=600"
+    ],
+    "timeout": 180,
+    "success": {
+      "frames": 10,
+      "image": true
+    }
+  },
+  {
+    "name": "godot",
+    "type": "Godot, Vulkan",
+    "version": "4.8-stable",
+    "homepage": "https://github.com/godotengine/godot",
+    "url": "https://github.com/godotengine/godot/releases/download/4.8-stable/Godot_v4.8-stable_win64.exe.zip",
+    "sha256": "a7e86c1dcbf8a1846f5f26c3d35a2bdd222459b5fc74c52f13f4422941e38001",
+    "size": 70001334,
+    "license": "MIT",
+    "arch": "x64",
+    "format": "zip",
+    "exe": "Godot_v4.8-stable_win64.exe",
+    "args": [
+      "--project-manager",
+      "--rendering-driver",
+      "vulkan"
+    ],
+    "timeout": 90,
+    "success": {
+      "frames": 5,
+      "image": true
+    }
+  },
+  {
+    "name": "love",
+    "type": "SDL2, OpenGL",
+    "version": "11.5",
+    "homepage": "https://github.com/love2d/love",
+    "url": "https://github.com/love2d/love/releases/download/11.5/love-11.5-win64.zip",
+    "sha256": "ba6e56be2685e53c817749c4a5007f51137136fe5a3ab64920508babc2e74369",
+    "size": 4512260,
+    "license": "Zlib",
+    "arch": "x64",
+    "format": "zip",
+    "exe": "love-11.5-win64/love.exe",
+    "args": [],
+    "timeout": 90,
+    "success": {
+      "frames": 5,
+      "image": true
+    }
+  },
+  {
+    "name": "java",
+    "type": "Java, CLI",
+    "version": "jdk-17.0.21.1+2",
+    "homepage": "https://github.com/adoptium/temurin17-binaries",
+    "url": "https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.21.1+2/OpenJDK17U-jre_x64_windows_hotspot_17.0.21.1_2.zip",
+    "sha256": "739d8f2fd286dc2736d55cc8c9260980baefd275ad48cda242335bb0f08e0795",
+    "size": 43874958,
+    "license": "GPL-2.0 + Classpath",
+    "arch": "x64",
+    "format": "zip",
+    "exe": "jdk-17.0.21.1+2-jre/bin/java.exe",
+    "args": [
+      "-version"
+    ],
+    "timeout": 30,
+    "success": {
+      "exit": 0,
+      "text": "openjdk version"
+    }
+  },
+  {
+    "name": "assetstudio",
+    "type": ".NET Framework 4.7.2",
+    "version": "v0.16.47",
+    "homepage": "https://github.com/Perfare/AssetStudio",
+    "url": "https://github.com/Perfare/AssetStudio/releases/download/v0.16.47/AssetStudio.net472.v0.16.47.zip",
+    "sha256": "a469f26742a5443a3216e01484a3a808608796ff22135f4d2f24f7b63ad356d8",
+    "size": 10607184,
+    "license": "MIT",
+    "arch": "x64",
+    "format": "zip",
+    "exe": "AssetStudioGUI.exe",
+    "args": [],
+    "timeout": 90,
+    "success": {
+      "frames": 1,
+      "image": true
+    }
+  },
+  {
+    "name": "ilspy",
+    "type": ".NET mới, WPF",
+    "version": "v11.3",
+    "homepage": "https://github.com/ICSharpCode/ILSpy",
+    "url": "https://github.com/ICSharpCode/ILSpy/releases/download/v11.3/ILSpy_windows_selfcontained_11.3.0.10298-x64.zip",
+    "sha256": "9024b681d474f27fec90397d96d60ad466752f6f89be37be85ddb38f50431d90",
+    "size": 55309510,
+    "license": "MIT",
+    "arch": "x64",
+    "format": "zip",
+    "exe": "ILSpy.exe",
+    "args": [],
+    "timeout": 90,
+    "success": {
+      "frames": 2,
+      "image": true
+    }
+  },
+  {
+    "name": "nomacs",
+    "type": "Xem ảnh, Qt",
+    "version": "3.22.6",
+    "homepage": "https://github.com/nomacs/nomacs",
+    "url": "https://github.com/nomacs/nomacs/releases/download/3.22.6/nomacs-portable-win.zip",
+    "sha256": "d40b355da246c1bbf99e62fc4f9a91bfee5bb562cede9a7b31fcd869fd5f9ae0",
+    "size": 48813553,
+    "license": "GPL-3.0",
+    "arch": "x64",
+    "format": "zip",
+    "exe": "nomacs-3.22.6/nomacs.exe",
+    "args": [],
+    "timeout": 90,
+    "success": {
+      "frames": 1,
+      "image": true
+    }
+  },
+  {
+    "name": "winmerge",
+    "type": "Win32 32 bit, soạn thảo",
+    "version": "v2.16.60.2",
+    "homepage": "https://github.com/WinMerge/winmerge",
+    "url": "https://github.com/WinMerge/winmerge/releases/download/v2.16.60.2/winmerge-2.16.60.2-exe.zip",
+    "sha256": "926086492b708991a5404dd3348771839073611ec6e1c63466483e28a60feb2e",
+    "size": 24870154,
+    "license": "GPL-2.0",
+    "arch": "x86",
+    "format": "zip",
+    "exe": "WinMerge/WinMergeU.exe",
+    "args": [],
+    "timeout": 90,
+    "success": {
+      "frames": 1,
+      "image": true
+    }
+  },
+  {
+    "name": "notepadpp",
+    "type": "NSIS, soạn thảo",
+    "version": "v8.9.9.1",
+    "homepage": "https://github.com/notepad-plus-plus/notepad-plus-plus",
+    "url": "https://github.com/notepad-plus-plus/notepad-plus-plus/releases/download/v8.9.9.1/npp.8.9.9.1.Installer.x64.exe",
+    "sha256": "ce3267f5c4e7e42f847e00f4b20234da6150647203033cdde34a69593efc3152",
+    "size": 7048536,
+    "license": "GPL-3.0",
+    "arch": "x64",
+    "format": "installer",
+    "exe": "npp.8.9.9.1.Installer.x64.exe",
+    "args": [
+      "/S"
+    ],
+    "timeout": 90,
+    "success": {
+      "exit": 0
+    }
+  },
+  {
+    "name": "greenshot",
+    "type": "Inno Setup, chụp ảnh",
+    "version": "v1.3.328",
+    "homepage": "https://github.com/greenshot/greenshot",
+    "url": "https://github.com/greenshot/greenshot/releases/download/v1.3.328/Greenshot-INSTALLER-1.3.328-RELEASE.exe",
+    "sha256": "5d6ec298fb30c010351c100d85dec0fa6f2188833f2bc8edf594d785d9aa478a",
+    "size": 4021336,
+    "license": "GPL-3.0",
+    "arch": "x86",
+    "format": "installer",
+    "exe": "Greenshot-INSTALLER-1.3.328-RELEASE.exe",
+    "args": [
+      "/VERYSILENT",
+      "/SUPPRESSMSGBOXES",
+      "/NORESTART",
+      "/SP-"
+    ],
+    "timeout": 90,
+    "success": {
+      "exit": 0
+    }
+  },
+  {
+    "name": "7zip",
+    "type": "MSI, nén",
+    "version": "26.06",
+    "homepage": "https://github.com/ip7z/7zip",
+    "url": "https://github.com/ip7z/7zip/releases/download/26.06/7z2606-x64.msi",
+    "sha256": "6dc822569e777d9a3ecd5ffcbc22b55600af87e6c5d9810a64e8566cf5a4af9f",
+    "size": 2003456,
+    "license": "LGPL-2.1 + BSD + unRAR",
+    "arch": "x64",
+    "format": "msi",
+    "exe": "kho-msi.exe",
+    "args": [
+      "7z2606-x64.msi"
+    ],
+    "timeout": 90,
+    "success": {
+      "exit": 0,
+      "text": "MSI=0"
+    }
+  },
+  {
+    "name": "jq",
+    "type": "CLI, JSON",
+    "version": "jq-1.8.2",
+    "homepage": "https://github.com/jqlang/jq",
+    "url": "https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-windows-amd64.exe",
+    "sha256": "a6fc67fedaf9128a3309a1e2ebb8b986aeccf70122ee46d2cb4849e423f0c627",
+    "size": 1035264,
+    "license": "MIT",
+    "arch": "x64",
+    "format": "exe",
+    "exe": "jq-windows-amd64.exe",
+    "args": [
+      "--version"
+    ],
+    "timeout": 30,
+    "success": {
+      "exit": 0,
+      "text": "jq-1.8.2"
+    }
+  },
+  {
+    "name": "bat",
+    "type": "CLI, xem văn bản",
+    "version": "v0.27.0",
+    "homepage": "https://github.com/sharkdp/bat",
+    "url": "https://github.com/sharkdp/bat/releases/download/v0.27.0/bat-v0.27.0-x86_64-pc-windows-msvc.zip",
+    "sha256": "3c0b0a9765bd4679de82a1f2772c522025eea5a1de5f7b97c6fa119c25721b1b",
+    "size": 4014447,
+    "license": "MIT OR Apache-2.0",
+    "arch": "x64",
+    "format": "zip",
+    "exe": "bat-v0.27.0-x86_64-pc-windows-msvc/bat.exe",
+    "args": [
+      "--version"
+    ],
+    "timeout": 30,
+    "success": {
+      "exit": 0,
+      "text": "bat 0.27"
+    }
+  },
+  {
+    "name": "ripgrep",
+    "type": "CLI, tìm chữ",
+    "version": "16.0.0",
+    "homepage": "https://github.com/BurntSushi/ripgrep",
+    "url": "https://github.com/BurntSushi/ripgrep/releases/download/16.0.0/ripgrep-16.0.0-x86_64-pc-windows-msvc.zip",
+    "sha256": "f418ae83e63046a94a7b5f3a44bf3a169f66e689164856ecee02547131c73931",
+    "size": 1782487,
+    "license": "MIT OR Unlicense",
+    "arch": "x64",
+    "format": "zip",
+    "exe": "ripgrep-16.0.0-x86_64-pc-windows-msvc/rg.exe",
+    "args": [
+      "--version"
+    ],
+    "timeout": 30,
+    "success": {
+      "exit": 0,
+      "text": "ripgrep 16"
+    }
+  },
+  {
+    "name": "fd",
+    "type": "CLI, tìm tệp",
+    "version": "v10.5.2",
+    "homepage": "https://github.com/sharkdp/fd",
+    "url": "https://github.com/sharkdp/fd/releases/download/v10.5.2/fd-v10.5.2-x86_64-pc-windows-msvc.zip",
+    "sha256": "7edac75ef96b7e9a01ebb251a21ee86ea365a09adcfb865f1ec3346a906153b6",
+    "size": 1564536,
+    "license": "MIT OR Apache-2.0",
+    "arch": "x64",
+    "format": "zip",
+    "exe": "fd-v10.5.2-x86_64-pc-windows-msvc/fd.exe",
+    "args": [
+      "--version"
+    ],
+    "timeout": 30,
+    "success": {
+      "exit": 0,
+      "text": "fd 10"
+    }
+  },
+  {
+    "name": "fzf",
+    "type": "CLI, lọc",
+    "version": "v0.76.0",
+    "homepage": "https://github.com/junegunn/fzf",
+    "url": "https://github.com/junegunn/fzf/releases/download/v0.76.0/fzf-0.76.0-windows_amd64.zip",
+    "sha256": "5d6a8aa923a912ca29e06e954387f7fae12db33e65d8b3600e370c2657763c42",
+    "size": 2620738,
+    "license": "MIT",
+    "arch": "x64",
+    "format": "zip",
+    "exe": "fzf.exe",
+    "args": [
+      "--version"
+    ],
+    "timeout": 30,
+    "success": {
+      "exit": 0,
+      "text": "0.76.0"
+    }
+  },
+  {
+    "name": "sqlitebrowser",
+    "type": "SQLite, cửa sổ",
+    "version": "v3.13.1",
+    "homepage": "https://github.com/sqlitebrowser/sqlitebrowser",
+    "url": "https://github.com/sqlitebrowser/sqlitebrowser/releases/download/v3.13.1/DB.Browser.for.SQLite-v3.13.1-win64.zip",
+    "sha256": "22375e275ec42d96de1d3b8e9ea4ed86d2a3505c4d0ffcbd1af67aa4003e5e4d",
+    "size": 21720951,
+    "license": "GPL-3.0 OR MPL-2.0",
+    "arch": "x64",
+    "format": "zip",
+    "exe": "DB Browser for SQLite.exe",
+    "args": [],
+    "timeout": 90,
+    "success": {
+      "frames": 1,
+      "image": true
+    }
+  },
+  {
+    "name": "handbrake",
+    "type": "CLI, video",
+    "version": "1.12.0",
+    "homepage": "https://github.com/HandBrake/HandBrake",
+    "url": "https://github.com/HandBrake/HandBrake/releases/download/1.12.0/HandBrakeCLI-1.12.0-win-x86_64.zip",
+    "sha256": "1b2e6b7dbd78e434d681a5171f779358ea0b4b73392fc182804c146bd37af4b7",
+    "size": 27263814,
+    "license": "GPL-2.0",
+    "arch": "x64",
+    "format": "zip",
+    "exe": "HandBrakeCLI.exe",
+    "args": [
+      "--version"
+    ],
+    "timeout": 30,
+    "success": {
+      "exit": 0,
+      "text": "HandBrake 1.12"
+    }
+  },
+  {
+    "name": "peazip",
+    "type": "Nén, cửa sổ",
+    "version": "11.5.0",
+    "homepage": "https://github.com/peazip/PeaZip",
+    "url": "https://github.com/peazip/PeaZip/releases/download/11.5.0/peazip_portable-11.5.0.WIN64.zip",
+    "sha256": "b9e438e3c1b252a57407fce4abc08d3b398b25c4ad8825fd09867ba9967d5c20",
+    "size": 16808637,
+    "license": "LGPL-3.0",
+    "arch": "x64",
+    "format": "zip",
+    "exe": "peazip_portable-11.5.0.WIN64/peazip.exe",
+    "args": [],
+    "timeout": 90,
+    "success": {
+      "frames": 1,
+      "image": true
+    }
+  },
+  {
+    "name": "demo",
+    "type": "Direct3D 9",
+    "version": "v1.1.0",
+    "homepage": "https://github.com/Bulud-AS/demo-benchmark",
+    "url": "https://github.com/Bulud-AS/demo-benchmark/releases/download/v1.1.0/DemoBenchmark-v1.1.0-Windows-x64.zip",
+    "sha256": "e3c6e40bd27686507d1e5c4f3656e0e1194794f0b84a9aa1e44bc21bd4e4d5a0",
+    "size": 36897234,
+    "license": "MIT (mã)",
+    "arch": "x64",
+    "format": "zip",
+    "exe": "Demo Benchmark/Demo Benchmark.exe",
+    "args": [
+      "--api",
+      "Direct3D9",
+      "--benchmark",
+      "--mute",
+      "--quality",
+      "0"
+    ],
+    "timeout": 90,
+    "success": {
+      "frames": 10,
+      "image": true
+    }
+  },
+  {
+    "name": "putty",
+    "type": "Win32 cũ 32 bit, cửa sổ",
+    "version": "0.70",
+    "homepage": "https://www.chiark.greenend.org.uk/~sgtatham/putty/releases/0.70.html",
+    "url": "https://the.earth.li/~sgtatham/putty/0.70/w32old/putty.exe",
+    "sha256": "9b2cb63dd61a31830544839131c589bc846d0842800668cf29a7b0c644dd00ab",
+    "size": 665144,
+    "license": "MIT",
+    "arch": "x86",
+    "format": "exe",
+    "exe": "putty.exe",
+    "args": [],
+    "timeout": 40,
+    "success": {
+      "frames": 1,
+      "image": true
+    }
+  }
+]
