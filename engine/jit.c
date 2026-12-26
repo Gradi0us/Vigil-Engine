@@ -3796,9 +3796,14 @@ static void count_used(u32 k) { // ep và ct đang ở miếng k
     __atomic_store_n(&chunk[k].used, (u32)((u8 *)ep - chunk_at(k)), __ATOMIC_RELEASE);
     if (split) __atomic_store_n(&chunk[k].cold, (u32)(chunk_at(k) + chunk_size - (u8 *)ct), __ATOMIC_RELEASE);
 }
+#pragma weak ram_max
 static bool map_space(void) {
     const char *mb = getenv("VG_JIT_MB");
     size_t n = mb && atoi(mb) > 0 && (u32)atoi(mb) << 20 < JIT_SPACE ? (size_t)atoi(mb) << 20 : JIT_SPACE;
+    if (opt_on(OPT_MEM_DYNAMIC) && ram_max) {
+        size_t cap = ram_max(Z_CODE) & ~(size_t)((1 << 20) - 1);
+        if (n > cap) n = cap;
+    }
     if (n < 2 << 20) n = 2 << 20;                                           // ít hơn thì không còn miếng nào ngoài vùng vá
     u8 *p = mmap(NULL, n, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0), *x = p;
     if (p != MAP_FAILED && getenv("VG_JIT_DUAL")) { munmap(p, n); p = MAP_FAILED; } // để thử đường lùi bên dưới

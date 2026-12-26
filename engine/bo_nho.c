@@ -39,7 +39,14 @@ void ram_log_add(int k, i64 delta) {
     i64 old = atomic_load_explicit(&high[k], memory_order_relaxed);
     while (n > old && !atomic_compare_exchange_weak_explicit(&high[k], &old, n, memory_order_relaxed, memory_order_relaxed)) {}
 }
+static _Atomic u64 machine_ram;
 void ram_stats_start(void) {
+    if (opt_on(OPT_MEM_DYNAMIC)) {
+        RamInfo s;
+        ram_info(&s);
+        atomic_store(&machine_ram, s.total);
+        ram_start();
+    }
     const char *s = getenv("VIGIL_STATS");
     if (s && *s == '1') { atomic_store(&ram_stats, true); ram_start(); }
 }
@@ -52,7 +59,9 @@ void ram_add(int kind, i64 bytes) {
         case RAM_SHADER: ram_log_add(LOG_SHADER, bytes); break;
         }
     }
-    atomic_fetch_add_explicit(&held[kind], bytes, memory_order_relaxed);
+    i64 total = atomic_fetch_add_explicit(&held[kind], bytes, memory_order_relaxed) + bytes;
+    if (kind == RAM_CODE && opt_on(OPT_MEM_DYNAMIC))
+        ram_sample(Z_CODE, total > 0 ? (u64)total : 0, total > 0 ? (u64)total : 0);
     if (kind == RAM_STACK) return; // giữ chỗ chứ chưa đụng: không phải lý do để bật luồng nền
     i64 all = atomic_fetch_add_explicit(&held_all, bytes, memory_order_relaxed) + bytes;
     if (__builtin_expect(all > 64 << 20 && !atomic_load_explicit(&started, memory_order_relaxed), 0)) ram_start();
@@ -141,6 +150,77 @@ static u64 pages_in(u64 at, u64 size, u64 mask) {
 RamPageStats ram_pages;
 extern u64 dvk_memory_used(void) __attribute__((weak));
 u64 ram_limit(void) { return opt_on(OPT_MEM_LIMIT) ? (u64)opt_ram_mb << 20 : 0; }
+#define ZONE(label, minimum, maximum, share) \
+    { .name = label, .floor = minimum, .ceiling = maximum, .divisor = share }
+RamZone ram_zones[Z_COUNT] = {
+    [Z_VK]     = ZONE("vk", 0, UINT64_MAX, 1),
+    [Z_UPLOAD] = ZONE("upload_blocks", 0, UINT64_MAX, 1),
+    [Z_DESC]   = ZONE("descriptor_sets", 0, 512 * 258 * 6, 2048),
+    [Z_SLICE]  = ZONE("extra_slices", 0, UINT64_MAX, 32),
+    [Z_HEAP]   = ZONE("heap_spare", 0, 32ull << 20, 128),
+    [Z_GLYPH]  = ZONE("glyph", 0, 48ull << 20, 128),
+    [Z_PAGE]   = ZONE("page_cache", 0, UINT64_MAX, 16),
+    [Z_BC]     = ZONE("bc_scratch", 0, 80ull << 20, 32),
+    [Z_CODE]   = ZONE("jit_code", 2ull << 20, 128ull << 20, 16),
+    [Z_SOUND]  = ZONE("sound_filters", 0, 13ull * (4 + 257 * 256 * 4), 256),
+    [Z_VIDEO]  = ZONE("video_rbsp", 0, (64ull << 20) + 64, 32),
+    [Z_UNIT]   = ZONE("command_spare_n", 0, 256, 32ull << 20)
+};
+#undef ZONE
+u64 ram_max(int id) {
+    RamZone *z = &ram_zones[id];
+    u64 base = ram_limit();
+    if (!base) base = atomic_load_explicit(&machine_ram, memory_order_relaxed);
+    if (!base) return z->ceiling;
+    u64 n = base / z->divisor;
+    // Đủ cho cả 13 bộ lọc nếu mọi tần số cùng phát.
+    if (id == Z_SOUND && n < (2u << 20)) n = 2u << 20;
+    return n < z->floor ? z->floor : n > z->ceiling ? z->ceiling : n;
+}
+u64 ram_grow(int id, u64 need, u64 step) {
+    u64 cap = ram_max(id);
+    if (need > cap) return 0;
+    if (!step) return need;
+    while (step < need && step <= cap / 2) step *= 2;
+    return step < need || step > cap ? cap : step;
+}
+static void zone_peak(RamZone *z, u64 n) {
+    u64 old = atomic_load(&z->peak);
+    while (n > old && !atomic_compare_exchange_weak(&z->peak, &old, n)) {}
+}
+bool ram_take(int id, u64 bytes) {
+    RamZone *z = &ram_zones[id];
+    u64 cap = ram_max(id), n = atomic_load(&z->held);
+    do {
+        if (n > cap || bytes > cap - n) return false;
+    } while (!atomic_compare_exchange_weak(&z->held, &n, n + bytes));
+    zone_peak(z, n + bytes);
+    ram_touch(id);
+    return true;
+}
+void ram_give(int id, u64 bytes) {
+    atomic_fetch_sub(&ram_zones[id].held, bytes);
+}
+void ram_sample(int id, u64 held_now, u64 used) {
+    RamZone *z = &ram_zones[id];
+    atomic_store(&z->held, held_now);
+    atomic_store(&z->used, used);
+    zone_peak(z, held_now);
+}
+static void zone_tick(int level, i64 now) {
+    static u64 seen[Z_COUNT];
+    static i64 since[Z_COUNT];
+    static const int delay[] = { 4000, 2000, 500, 0 };
+    for (int i = 0; i < Z_COUNT; i++) {
+        RamZone *z = &ram_zones[i];
+        RamShrink trim = atomic_load(&z->shrink);
+        if (!trim || atomic_load(&z->held) <= z->floor) continue;
+        u64 seq = atomic_load(&z->activity);
+        if (seq != seen[i]) { seen[i] = seq; since[i] = now; }
+        if (now - since[i] < delay[level] || !ram_gap()) continue;
+        trim(level);
+    }
+}
 u64 ram_gpu(void) {
     u64 n = dvk_memory_used ? dvk_memory_used() : ram_held(RAM_TEXTURE) + ram_held(RAM_BUFFER) + ram_held(RAM_UPLOAD);
     static _Atomic bool warned;
@@ -175,7 +255,8 @@ u64 ram_cache_size(const RamInfo *s, int pressure) {
     u64 mb = ram_page_size() >> 20;
     u64 n = (u64)(opt_cache_mb ? opt_cache_mb : mb < 4096 ? 256 : mb < 8192 ? 512 : 768) << 20;
     if (n > s->total / 16) n = s->total / 16;
-    if (opt_on(OPT_MEM_HOT)) return pressure == 2 ? n / 2 : n;
+    if (opt_on(OPT_MEM_DYNAMIC) && n > ram_max(Z_PAGE)) n = ram_max(Z_PAGE);
+    if (opt_on(OPT_MEM_HOT) || opt_on(OPT_MEM_DYNAMIC)) return pressure == 2 ? n / 2 : n;
     if (pressure) return 0;
     if (ram_limit()) {
         u64 used = ram_cpu(s) + ram_gpu(), target = ram_limit() * 95 / 100;
@@ -594,7 +675,7 @@ void ram_line(FILE *out) {
     static const char *names[] = { "image","buffer","upload","target","free","pending","bc","cmd","pipeline","odia","heap","jit","mapped","shader","cmd_pools_n","pipelines_n" };
     _Static_assert(sizeof names / sizeof *names == LOG_COUNT, "ram");
     RamInfo r; ram_info(&r);
-    char status[4096] = {0}, line[1024];
+    char status[4096] = {0}, line[2048];
     slurp("/proc/self/status", status, sizeof status);
     int n = snprintf(line, sizeof line, "RAM bytes MemAvailable=%llu RssAnon=%llu RssFile=%llu VmSwap=%llu",
         (unsigned long long)r.avail, (unsigned long long)r.anon, (unsigned long long)(field(status,"RssFile") << 10), (unsigned long long)r.swap);
@@ -607,6 +688,14 @@ void ram_line(FILE *out) {
         i64 bytes = atomic_load(&live[k]), top = atomic_load(&high[k]);
         if (k == LOG_PENDING) { pending = bytes; peak = top; }
         n += snprintf(line+n, sizeof line-n, " %s=%lld/%lld", names[k], (long long)bytes, (long long)top);
+    }
+    if (opt_on(OPT_MEM_DYNAMIC)) {
+        for (int i = 0; i < Z_COUNT && n >= 0 && (size_t)n < sizeof line; i++) {
+            RamZone *z = &ram_zones[i];
+            n += snprintf(line+n, sizeof line-n, " %s=%llu/%llu/%llu/%llu", z->name,
+                (unsigned long long)atomic_load(&z->held), (unsigned long long)atomic_load(&z->used),
+                (unsigned long long)atomic_load(&z->peak), (unsigned long long)ram_max(i));
+        }
     }
     fprintf(out, "%s pending_MiB=%.4f/%.4f\n", line,
         (double)pending/1048576., (double)peak/1048576.);
@@ -622,6 +711,10 @@ static void *ram_main(void *unused) {
         RamInfo s; u32 b = atomic_load(&bell);
         pthread_mutex_lock(&look_mu); look(&s); pthread_mutex_unlock(&look_mu);
         int level = atomic_load(&level_now); i64 t = now_ms();
+        if (opt_on(OPT_MEM_DYNAMIC)) {
+            atomic_store(&machine_ram, s.total);
+            zone_tick(level, t);
+        }
         if (ram_limit()) (void)ram_gpu();
         if (dxgi_budget_poll && (opt_on(OPT_MEM_ROOM) || ram_limit())) dxgi_budget_poll();
         if (atomic_load(&ram_stats) && t >= report) {

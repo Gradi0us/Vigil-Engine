@@ -32,11 +32,16 @@ same() { # so từng byte với bản dịch thẳng cho Linux
 if coi loi; then
 gcc -std=gnu11 -O2 -Wall -Wextra tests/man_thu.c -o "$T/man_thu" && "$T/man_thu" && ok man_thu || no man_thu
 if command -v i686-w64-mingw32-nm > /dev/null && command -v python3 > /dev/null; then PYTHONUTF8=1 python3 ../tools/so_byte32.py > "$T/byte32.txt" && ok "tham số 32 bit: $(tail -1 "$T/byte32.txt")" || no "tham số 32 bit: $(head -3 "$T/byte32.txt")"; fi
-gcc -std=gnu11 -O2 -Wall -Wextra tests/snd_clock.c -pthread -lm -o "$T/snd_clock" &&
-    "$T/snd_clock" > "$T/snd_clock.txt" && ok snd_clock || no snd_clock
+gcc -std=gnu11 -O2 -Wall -Wextra -I. -I../core tests/snd_clock.c bo_nho.c toi_uu.c dieu_phoi.c ../core/nhip.c -pthread -lm -o "$T/snd_clock" &&
+    "$T/snd_clock" > "$T/snd_clock.txt" &&
+    VIGIL_OPT=mem.dong=1 "$T/snd_clock" > "$T/snd_dynamic.txt" && ok snd_clock || no snd_clock
 gcc -std=gnu11 -O2 -Wall -Wextra -o "$T/arm_caps" tests/arm_caps.c && "$T/arm_caps" && ok "tắt từng tính năng ARM" || no arm_caps
 gcc -std=gnu11 -O2 -Wall -Wextra -o "$T/vai_thu" tests/vai_thu.c toi_uu.c ../core/nhip.c -lm -lpthread 2> "$T/vai_thu.dung" && "$T/vai_thu" > /dev/null 2>&1 && ok "vai_thu: chọn nhân theo sức" || no "vai_thu"
 gcc -std=gnu11 -O2 -I. -I../core -o "$T/ram_thu" tests/ram_thu.c bo_nho.c dieu_phoi.c toi_uu.c ../core/nhip.c -lm -lpthread && "$T/ram_thu" cao > "$T/cao.txt" 2>&1 && ok "$(tail -1 "$T/cao.txt")" || no "mức cao"
+gcc -std=gnu11 -O2 -Wall -Wextra -I. -I../core tests/ram_dong.c dieu_phoi.c toi_uu.c ../core/nhip.c -lm -lpthread -o "$T/ram_dong" &&
+    VIGIL_STATS=1 VIGIL_OPT=mem.dong=1 VIGIL_RAM_MB=1024 "$T/ram_dong" > "$T/ram_dong.txt" &&
+    grep -q 'heap_spare=4096/4096/8388608/8388608' "$T/ram_dong.txt" &&
+    ok "mem.dong tăng, trần, co, khe rảnh, áp lực, giữ dữ liệu" || no "mem.dong"
 VIGIL_STATS=1 "$T/ram_thu" ledger > "$T/ledger.txt" &&
     grep -q 'pending=49680/30474240 .*pending_MiB=0.0474/29.0625' "$T/ledger.txt" &&
     grep -q 'MemAvailable=.*RssAnon=.*RssFile=.*VmSwap=.*bc=0/800 .*heap=333/456' "$T/ledger.txt" && ok "R1 đỉnh RAM" || no "R1 sổ RAM"
@@ -414,6 +419,8 @@ if { coi 3d || coi arm3d; } && [ -s "$G/d11.exe" ] && [ -f "$ICD" ]; then # lớ
     VIGIL_VK_NOBC=1 VIGIL_OPT='gpu.bctep=0;gpu.astc=0' ve d12.bcbase "$X" "$G/d12.exe" bc.file
     VIGIL_VK_NOBC=1 VIGIL_STATS=1 VIGIL_OPT='mem.capdan=1' ve d12.pages "$X" "$G/d12.exe"
     VIGIL_VK_NOBC=1 VIGIL_STATS=1 VIGIL_OPT='mem.khuc=1;mem.anhnguoi=1' ve d12.chunks "$X" "$G/d12.exe"
+    VIGIL_VK_NOBC=1 VIGIL_STATS=1 VIGIL_OPT=mem.dong=1 ve d12.dynamic "$X" "$G/d12.exe"
+    VIGIL_STATS=1 VIGIL_OPT=mem.dong=1 ve d11.dynamic $X "$G/d11.exe"
     VIGIL_D12_CPU_STATS=1 ve d12.stats $X "$G/d12.exe"
     VIGIL_OPT='gpu.luong=1' ve d12.dispatch "$X" "$G/d12.exe" dispatch
     VIGIL_OPT='gpu.som=1' ve d12.early "$X" "$G/d12.exe" dispatch

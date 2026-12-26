@@ -1,6 +1,8 @@
 // Bộ trộn tiếng chung: lấy tiếng từ các nguồn, đổi tần số, trộn về 48 kHz hai kênh số thực, đưa ra máy.
 // Đầu ra: AAudio trên Android, tệp WAV khi có VIGIL_WAV=tep.wav, còn lại là đồng hồ câm chạy đúng nhịp thật.
 #include "snd.h"
+#include "bo_nho.h"
+#include "toi_uu.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -25,6 +27,26 @@ struct SndKernel { int half; float c[]; };          // c[pha][2 * half]
 static SndKernel *_Atomic kernels[KERNELS];
 static pthread_mutex_t kernel_mu = PTHREAD_MUTEX_INITIALIZER;
 
+// Một bộ đổi tần còn sống có thể đang đọc bất kỳ bộ lọc nào.
+static unsigned rs_live;
+static size_t filter_bytes;
+static void filter_shrink(int level) {
+    (void)level;
+    if (pthread_mutex_trylock(&kernel_mu)) return;
+    if (!rs_live) {
+        for (int i = 0; i < KERNELS; i++) free(atomic_exchange(&kernels[i], NULL));
+        filter_bytes = 0;
+        ram_sample(Z_SOUND, 0, 0);
+    }
+    pthread_mutex_unlock(&kernel_mu);
+}
+static void filter_pin(bool add) {
+    pthread_mutex_lock(&kernel_mu);
+    if (add) rs_live++; else rs_live--;
+    ram_touch(Z_SOUND);
+    atomic_store(&ram_zones[Z_SOUND].used, rs_live ? filter_bytes : 0);
+    pthread_mutex_unlock(&kernel_mu);
+}
 static double bessel0(double x) { double s = 1, t = 1; for (int k = 1; k < 40; k++) { t *= x / (2 * k); s += t * t; } return s; }
 static SndKernel *kernel_get(double step) {         // hạ tần số thì phải cắt thấp hơn, tức là bộ lọc dài hơn
     int k = step <= 1.0001 ? 0 : (int)ceil(log2(step) * 4);
@@ -46,6 +68,11 @@ static SndKernel *kernel_get(double step) {         // hạ tần số thì ph�
                 }
                 for (int i = 0; i < taps; i++) r->c[p * taps + i] = (float)(v[i] / sum); // mọi pha cùng độ lợi ở tần số 0
             }
+            if (opt_on(OPT_MEM_DYNAMIC)) {
+                filter_bytes += sizeof *r + sizeof(float) * (size_t)((PHASES + 1) * taps);
+                atomic_store(&ram_zones[Z_SOUND].shrink, filter_shrink);
+                ram_sample(Z_SOUND, filter_bytes, filter_bytes);
+            }
             atomic_store(&kernels[k], r);
         }
     }
@@ -59,13 +86,14 @@ bool snd_rs_init(SndRs *r, int ch) {
     r->buf = calloc((size_t)ch * CAP, sizeof(float));
     r->tmp = malloc((size_t)ch * CAP * sizeof(float));
     atomic_init(&r->step, 1.0);
-    SndKernel *k = kernel_get(1);
+    if (opt_on(OPT_MEM_DYNAMIC) && r->buf) filter_pin(true);
+    SndKernel *k = r->buf || !opt_on(OPT_MEM_DYNAMIC) ? kernel_get(1) : NULL;
     atomic_init(&r->kernel, k);
     if (r->buf && r->tmp && k) return true;
     snd_rs_free(r);
     return false;
 }
-void snd_rs_free(SndRs *r) { free(r->buf); free(r->tmp); r->buf = r->tmp = NULL; }
+void snd_rs_free(SndRs *r) { if (r->buf && opt_on(OPT_MEM_DYNAMIC)) filter_pin(false); free(r->buf); free(r->tmp); r->buf = r->tmp = NULL; }
 void snd_rs_step(SndRs *r, double step) {
     if (!(step > 1e-6)) step = 1e-6;
     if (step > 1024) step = 1024;

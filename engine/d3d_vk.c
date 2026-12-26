@@ -278,7 +278,7 @@ static bool gpu_pick(Dev *d) {
 }
 static void formats_patch(Dev *d);
 static void cache_open(Dev *d);
-static PFN_vkSetDeviceMemoryPriorityEXT set_priority; static bool have_priority; static u64 mem_trimmer(int level, void *who); static PFN_vkMapMemory2KHR map_at; static u64 map_align;
+static PFN_vkSetDeviceMemoryPriorityEXT set_priority; static bool have_priority; static u64 mem_trimmer(int level, void *who); static void vk_shrink(int level); static PFN_vkMapMemory2KHR map_at; static u64 map_align;
 // Hàm thêm của tệp này, chưa có trong d3d.h
 bool dev_queue(Dev *d, int kind, VkQueue *q, u32 *family, pthread_mutex_t **mu); void dvk_memory_stats(u64 out[8]); bool dvk_memory_budget(Dev *d, u64 *budget, u64 *usage); void dvk_memory_tick(Dev *d); void gpu_priority(GpuMem *m, float p);
 // Hàng đợi thêm cho Direct3D 12: 1 là compute chạy song song, 2 là chép. Ưu tiên họ riêng, rồi tới hàng đợi thứ hai của họ chính. Không có thì lớp trên dồn hết vào hàng đợi đồ hoạ.
@@ -464,6 +464,7 @@ static void dev_open(void) {
         PlacedProps pp = { .sType = (VkStructureType)ST_PLACED_PROPS }; VkPhysicalDeviceProperties2 p2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &pp }; d->vkGetPhysicalDeviceProperties2(d->phys, &p2);
         map_align = pp.align; if (map_align && map_align <= 65536) map_at = (PFN_vkMapMemory2KHR)d->vkGetDeviceProcAddr(d->h, "vkMapMemory2KHR");
     }
+    if (opt_on(OPT_MEM_DYNAMIC)) atomic_store(&ram_zones[Z_VK].shrink, vk_shrink);
     ram_trimmer("khối GPU trống", 10, mem_trimmer, d);
     if (atomic_load(&ram_stats)) {
         atomic_store(&ram_driver, drv_on);
@@ -663,6 +664,10 @@ static VkResult mem_raw(Dev *d, u32 type, u64 size, VkImage image, VkBuffer buff
     return r;
 }
 static Block *block_new(Dev *d, Pool *p, u32 type, u64 size, VkImage image, VkBuffer buffer, bool address, bool low, Chunk **whole) {
+    if (opt_on(OPT_MEM_DYNAMIC)) {
+        u64 cap = ram_max(Z_VK);
+        if (size > cap || ms.held > cap - size) return NULL;
+    }
     Block *b = calloc(1, sizeof(*b)); Chunk *k = calloc(1, sizeof(*k));
     if (!b || !k || mem_raw(d, type, size, image, buffer, address, low, &b->mem, &b->map)) { free(b); free(k); return NULL; }
     b->pool = p; b->size = k->size = size; b->type = type; k->block = b; b->prio = image ? 1.f : .5f;
@@ -685,11 +690,17 @@ static u64 mem_trim(Dev *d, u64 older) { // trả các khối trống từ trư�
         Pool *p = &pools[t][l]; if (!p->empties) continue;
         for (int b = 0; b < 40; b++) for (Chunk *k = p->bin[b]; k;) { Chunk *n = k->bnext; if (!k->prev && !k->next && k->block->idle <= older) { bin_out(p, k); p->empties--; got += k->size; block_drop(d, k->block, k); } k = n; }
     }
+    if (opt_on(OPT_MEM_DYNAMIC)) ram_sample(Z_VK, ms.held, ms.used);
     pthread_mutex_unlock(&mem_mu); if (got) { opt_unit(OPT_MEM_SINGLE, "byte trả lại"); opt_count(OPT_MEM_SINGLE, got); }
     return got;
 }
-void dvk_memory_tick(Dev *d) { static _Atomic u64 next; u64 t = now_ns(), n = atomic_load(&next); if (t < n || !opt_on(OPT_MEM_SINGLE) || !atomic_compare_exchange_strong(&next, &n, t + 250000000ull)) return; mem_trim(d, t - 500000000ull); } // gọi mỗi khung: khối trống quá nửa giây thì trả máy
-static u64 mem_trimmer(int level, void *who) { (void)level; return opt_on(OPT_MEM_TRIM) ? mem_trim(who, now_ns()) : 0; }
+static void vk_shrink(int level) {
+    static const u64 delay[] = { 4000000000ull, 2000000000ull, 500000000ull, 0 };
+    u64 t = now_ns();
+    if (t >= delay[level]) mem_trim(&the_dev, t - delay[level]);
+}
+void dvk_memory_tick(Dev *d) { if (opt_on(OPT_MEM_DYNAMIC)) return; static _Atomic u64 next; u64 t = now_ns(), n = atomic_load(&next); if (t < n || !opt_on(OPT_MEM_SINGLE) || !atomic_compare_exchange_strong(&next, &n, t + 250000000ull)) return; mem_trim(d, t - 500000000ull); } // gọi mỗi khung: khối trống quá nửa giây thì trả máy
+static u64 mem_trimmer(int level, void *who) { (void)level; return opt_on(OPT_MEM_TRIM) && !opt_on(OPT_MEM_DYNAMIC) ? mem_trim(who, now_ns()) : 0; }
 static bool shared_mem(const Dev *d) { return d->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU || d->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU; } // CPU và GPU chung một bộ nhớ
 static int type_score(const Dev *d, u32 t, int kind, u64 size, bool direct) { // âm: không dùng
     const VkMemoryPropertyFlags f = d->mem.memoryTypes[t].propertyFlags;
@@ -714,7 +725,7 @@ bool gpu_alloc(Dev *d, const VkMemoryRequirements *q, int kind, bool linear, boo
         opt_count(OPT_MEM_EMPTY, freed);
     }
     u8 order[VK_MAX_MEMORY_TYPES]; int score[VK_MAX_MEMORY_TYPES], n = 0; u64 fp = fp_enter();
-    memset(out, 0, sizeof(*out)); const bool direct = kind == MEM_GPU && linear && buffer && opt_on(OPT_MEM_DIRECT) && shared_mem(d), one = opt_on(OPT_MEM_SINGLE); if (direct) opt_count(OPT_MEM_DIRECT, 0);
+    memset(out, 0, sizeof(*out)); const bool direct = kind == MEM_GPU && linear && buffer && opt_on(OPT_MEM_DIRECT) && shared_mem(d), one = opt_on(OPT_MEM_SINGLE) || opt_on(OPT_MEM_DYNAMIC); if (direct) opt_count(OPT_MEM_DIRECT, 0);
     for (u32 t = 0; t < d->mem.memoryTypeCount; t++) {
         const int s = q->memoryTypeBits >> t & 1 ? type_score(d, t, kind, q->size, direct) : -1;
         if (s < 0) continue;
@@ -738,6 +749,12 @@ bool gpu_alloc(Dev *d, const VkMemoryRequirements *q, int kind, bool linear, boo
         if (k && !k->block->used) p->empties--;
         if (!k && alone) block_new(d, NULL, t, size, dedicated ? image : VK_NULL_HANDLE, dedicated ? buffer : VK_NULL_HANDLE, address, kind != MEM_GPU || direct, &k);
         if (one && !alone) full = block_size(p, size, kind != MEM_GPU && full > 8ull << 20 ? 8ull << 20 : full); // vùng tạm: khối nhỏ thì dễ trống hẳn để trả
+        if (opt_on(OPT_MEM_DYNAMIC) && !alone) {
+            u64 limit = ram_max(Z_VK) / (kind == MEM_GPU ? 64 : 256);
+            if (full > limit) full = size > limit ? size : limit;
+            u64 room = ram_max(Z_VK);
+            if (ms.held >= room || full > room - ms.held) full = size;
+        }
         for (; !k && !alone && full >= size; full /= 2) {
             Chunk *w;
             if (!block_new(d, p, t, full, VK_NULL_HANDLE, VK_NULL_HANDLE, address, kind != MEM_GPU, &w)) continue;
@@ -754,6 +771,7 @@ bool gpu_alloc(Dev *d, const VkMemoryRequirements *q, int kind, bool linear, boo
             k->ram = ram; k->kind = (u8)kind; who_note(ram, (u8)kind, k->size, 1); k->want = (u32)(k->size - (q->size < k->size ? q->size : k->size)); k->block->used += k->size;
             ms.used += k->size; ms.pad += k->want; ms.allocs++; ram_add(ram, (i64)k->size); ram_add(RAM_OTHER, -(i64)k->size);
         }
+        if (opt_on(OPT_MEM_DYNAMIC)) ram_sample(Z_VK, ms.held, ms.used);
         pthread_mutex_unlock(&mem_mu);
         if (!k) continue;
         out->mem = k->block->mem; out->off = k->off; out->size = k->size; out->block = k; out->type = t; out->coherent = coherent || !seen;
@@ -798,6 +816,7 @@ void gpu_free(Dev *d, GpuMem *m) {
         else { bin_in(p, k); if (empty) { p->empties++; b->idle = now_ns(); } }
     }
     if (drop) block_drop(d, b, k);
+    if (opt_on(OPT_MEM_DYNAMIC)) ram_sample(Z_VK, ms.held, ms.used);
     pthread_mutex_unlock(&mem_mu);
     memset(m, 0, sizeof(*m));
 }

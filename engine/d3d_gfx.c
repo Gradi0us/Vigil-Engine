@@ -46,7 +46,7 @@ static struct GTex *up_head;                        // ảnh có dữ liệu ban
 static _Atomic u32 next_id = 1, shaders_dead;
 static u32 *dead_ids; static int dead_n, dead_cap;
 
-typedef struct { VkBuffer h; GpuMem m; u32 n, first; u64 stride; } Blk;
+typedef struct { VkBuffer h; GpuMem m; u32 n, first, touched; u64 stride; } Blk;
 typedef struct { u32 id; u64 last; Line *line; } Slice;
 struct GBuf {
     GObj o; Dev *d; u64 size; u32 use; int usage;
@@ -189,22 +189,43 @@ static VkBufferUsageFlags buf_usage(const Dev *d, u32 use) {
     return u;
 }
 static void many_add(GBuf *b) {
-    if (b->listed || (b->use & (G_SRV | G_UAV)) || !opt_on(OPT_MEM_SINGLE)) return; // buffer có view thì view nhớ theo số lát: để yên
+    if (b->listed || (b->use & (G_SRV | G_UAV)) || (!opt_on(OPT_MEM_SINGLE) && !opt_on(OPT_MEM_DYNAMIC))) return; // buffer có view thì view nhớ theo số lát: để yên
     pthread_mutex_lock(&life_mu); if (many_n == many_cap) { int cap = many_cap ? many_cap * 2 : 64; GBuf **t = realloc(many, (size_t)cap * sizeof *t); if (t) { many = t; many_cap = cap; } }
     if (many_n < many_cap) { many[many_n++] = b; b->listed = true; } pthread_mutex_unlock(&life_mu);
 }
 static void many_del(GBuf *b) { if (!b->listed) return; pthread_mutex_lock(&life_mu); for (int k = 0; k < many_n; k++) if (many[k] == b) { many[k] = many[--many_n]; break; } b->listed = false; pthread_mutex_unlock(&life_mu); }
 static void buf_pick(GBuf *b, u32 id) { // chọn lát theo số chung
     for (u32 k = b->nblk; k-- > 0;) if (id >= b->blk[k].first) {
-        Blk *q = &b->blk[k]; b->h = q->h; b->off = (id - q->first) * q->stride; b->mem = &q->m; b->map = q->m.map ? (u8 *)q->m.map + b->off : NULL; b->slice = id; return;
+        Blk *q = &b->blk[k];
+        if (q->first && opt_on(OPT_MEM_DYNAMIC) && id - q->first >= q->touched) {
+            u32 used = id - q->first + 1;
+            atomic_fetch_add(&ram_zones[Z_SLICE].used, q->stride * (used - q->touched));
+            q->touched = used;
+        }
+        b->h = q->h; b->off = (id - q->first) * q->stride; b->mem = &q->m; b->map = q->m.map ? (u8 *)q->m.map + b->off : NULL; b->slice = id; return;
     }
 }
 static bool buf_grow(GBuf *b, u32 n) {
     Blk *t = realloc(b->blk, (b->nblk + 1) * sizeof *t); if (!t) return false;
-    b->blk = t; Blk q = { .n = n, .first = b->nslice, .stride = ALIGN(MAX(b->size, 4), 256) };
+    b->blk = t;
+    if (b->nblk && opt_on(OPT_MEM_DYNAMIC)) buf_pick(b, b->slice);
+    Blk q = { .n = n, .first = b->nslice, .stride = ALIGN(MAX(b->size, 4), 256) };
     int kind = b->usage == G_STAGING ? MEM_READBACK : b->usage == G_DYNAMIC || b->shadow ? MEM_UPLOAD : MEM_GPU;
-    if (!raw_buffer(b->d, q.stride * n, buf_usage(b->d, b->use), kind, &q.h, &q.m)) return false;
+    bool extra = q.first && opt_on(OPT_MEM_DYNAMIC);
+    if (extra && !ram_take(Z_SLICE, q.stride * n)) {
+        if (n == 1 || !ram_take(Z_SLICE, q.stride)) return false;
+        n = q.n = 1;
+    }
+    if (!raw_buffer(b->d, q.stride * n, buf_usage(b->d, b->use), kind, &q.h, &q.m)) {
+        if (extra) ram_give(Z_SLICE, q.stride * n);
+        return false;
+    }
     t[b->nblk++] = q; b->nslice += n; return true;
+}
+static void slice_drop(Blk *q) {
+    if (!q->first || !opt_on(OPT_MEM_DYNAMIC)) return;
+    atomic_fetch_sub(&ram_zones[Z_SLICE].used, q->stride * q->touched);
+    ram_give(Z_SLICE, q->stride * q->n);
 }
 static bool buf_rename(GBuf *b) { // đổi sang lát GPU không đụng tới. false: hết bộ nhớ, giữ lát cũ
     if (idle(&b->o)) return true;
@@ -220,7 +241,9 @@ static bool buf_rename(GBuf *b) { // đổi sang lát GPU không đụng tới. 
     if (f && f->last <= f->line->done) { pick = f->id; b->old_at = (b->old_at + 1) % b->old_cap; b->old_n--; }
     else {
         u32 n = b->size > 4u << 20 ? 1 : b->size > 64 << 10 ? 2 : MIN(MAX(b->nslice * 2, 4u), 512u); pick = b->nslice;
+        if (opt_on(OPT_MEM_DYNAMIC)) n = MIN(n, MAX(1u, MIN(b->nslice, (u32)((256u << 10) / MAX(b->size, 1u)))));
         if (!buf_grow(b, n)) return false;
+        n = b->nslice - pick;
         many_add(b);
         for (u32 k = 1; k < n; k++) { // các lát mới chưa ai dùng: xếp lên đầu hàng
             if (b->old_n == b->old_cap) { u32 cap = b->old_cap * 2; Slice *s = malloc(cap * sizeof *s); if (!s) break; for (u32 j = 0; j < b->old_n; j++) s[j] = b->old[(b->old_at + j) % b->old_cap]; free(b->old); b->old = s; b->old_at = 0; b->old_cap = cap; }
@@ -563,7 +586,7 @@ static void seg_drop(Seg *s) { if (s && atomic_fetch_sub(&s->refs, 1) == 1) { s-
 static void destroy(GObj *o) {
     switch (o->kind) {
     case K_BUF: {
-        GBuf *b = (GBuf *)o; many_del(b); for (u32 k = 0; k < b->nblk; k++) { b->d->vkDestroyBuffer(b->d->h, b->blk[k].h, NULL); gpu_free(b->d, &b->blk[k].m); }
+        GBuf *b = (GBuf *)o; many_del(b); for (u32 k = 0; k < b->nblk; k++) { slice_drop(&b->blk[k]); b->d->vkDestroyBuffer(b->d->h, b->blk[k].h, NULL); gpu_free(b->d, &b->blk[k].m); }
         if (b->shadow) ram_add(RAM_BUFFER, -(i64)b->size);
         drop(b->init); drop(b->so_count); free(b->blk); free(b->old); free(b->shadow); free(b->tmp); break; }
     case K_TEX: {
@@ -591,7 +614,7 @@ static void destroy(GObj *o) {
 
 // ======== ngữ cảnh ========
 typedef struct { VkBuffer h; GpuMem m; u64 size, at, last; } Up; // last: lô cuối có dùng
-typedef struct { VkCommandPool pool; VkCommandBuffer pre, main, *all, *seq; int nall, call, used, nseq, cseq; bool ts; u64 val; VkDescriptorPool *dp; int ndp, cdp, dpi; Up *up; int nup, cup; u64 *skey; VkDescriptorSet *sval; u32 scap, sn; } Batch;
+typedef struct { VkCommandPool pool; VkCommandBuffer pre, main, *all, *seq; int nall, call, used, nseq, cseq; bool ts; u64 val; VkDescriptorPool *dp; int ndp, cdp, dpi; u32 sets; Up *up; int nup, cup; u64 *skey; VkDescriptorSet *sval; u32 scap, sn; } Batch;
 typedef struct { GBuf *b; u64 off, size; } CbBind;
 typedef struct { GBuf *b; u64 off; u32 stride; } VbBind;
 typedef struct {
@@ -652,7 +675,98 @@ static void wait_for(GCtx *g, Line *l, u64 v) {
     if (v <= l->done) return;
     u64 t = now_ns(); VkSemaphoreWaitInfo i = { VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, NULL, 0, 1, &l->sem, &v }; g->d->vkWaitSemaphores(g->d->h, &i, ~0ull); line_poll(l); { u64 elapsed = now_ns() - t; timing_wait(elapsed); frame_wait_gpu(elapsed); }
 }
+// Chỉ nhập kho sau khi GPU xong lô. 0 trống, 1 đang chuyển, 2 sẵn.
+typedef struct {
+    _Atomic int state;
+    Dev *dev;
+    Up up;
+    VkDescriptorPool pool;
+    u64 size;
+    unsigned age;
+} SpareSlot;
+static SpareSlot up_stock[32], dp_stock[64];
+static bool stock_move(Dev *dev, Up *up, VkDescriptorPool *pool, u64 size, bool put) {
+    SpareSlot *slots = up ? up_stock : dp_stock;
+    int count = up ? COUNT(up_stock) : COUNT(dp_stock);
+    for (int i = 0; i < count; i++) {
+        SpareSlot *s = &slots[i];
+        int expect = put ? 0 : 2;
+        if (atomic_load_explicit(&s->state, memory_order_relaxed) != expect ||
+            !atomic_compare_exchange_strong(&s->state, &expect, 1)) continue;
+        if (put) {
+            s->dev = dev; s->size = size; s->age = 0;
+            if (up) s->up = *up; else s->pool = *pool;
+        } else {
+            if (s->dev != dev || s->size != size) { atomic_store(&s->state, 2); continue; }
+            if (up) { *up = s->up; up->at = 0; } else *pool = s->pool;
+        }
+        atomic_store(&s->state, put ? 2 : 0);
+        return true;
+    }
+    return false;
+}
+static void stock_trim(SpareSlot *slots, int count, int level) {
+    for (int i = 0; i < count; i++) {
+        SpareSlot *s = &slots[i];
+        int ready = 2;
+        if (!ram_gap()) break;
+        if (!atomic_compare_exchange_strong(&s->state, &ready, 1)) continue;
+        if (++s->age < (level >= 2 ? 1u : level ? 2u : 4u)) { atomic_store(&s->state, 2); continue; }
+        Dev *d = s->dev;
+        if (slots == up_stock) {
+            d->vkDestroyBuffer(d->h, s->up.h, NULL);
+            gpu_free(d, &s->up.m);
+            ram_give(Z_UPLOAD, s->size);
+        } else {
+            d->vkDestroyDescriptorPool(d->h, s->pool, NULL);
+            ram_give(Z_DESC, s->size);
+        }
+        atomic_store(&s->state, 0);
+    }
+}
+static void up_shrink(int level) { stock_trim(up_stock, COUNT(up_stock), level); }
+static void dp_shrink(int level) { stock_trim(dp_stock, COUNT(dp_stock), level); }
+static u32 dp_size(int index) { return opt_on(OPT_MEM_DYNAMIC) && index < 3 ? 64u << index : 512; }
+static void batch_retire(Dev *d, Batch *b, bool reuse) {
+    if (!d->bc) for (int j = 0; j < b->used; j++) bc_retire(b->all[j]);
+    atomic_fetch_sub(&ram_zones[Z_DESC].used, b->sets);
+    b->sets = 0;
+    for (int j = 0; j < b->ndp; j++) {
+        u32 size = dp_size(j);
+        if (reuse && !d->vkResetDescriptorPool(d->h, b->dp[j], 0) &&
+            stock_move(d, NULL, &b->dp[j], size, true)) continue;
+        d->vkDestroyDescriptorPool(d->h, b->dp[j], NULL);
+        ram_give(Z_DESC, size);
+    }
+    b->ndp = 0;
+    for (int j = 0; j < b->nup; j++) {
+        Up *u = &b->up[j];
+        atomic_fetch_sub(&ram_zones[Z_UPLOAD].used, u->at);
+        if (reuse && u->size <= MIN(4ull << 20, ram_max(Z_UPLOAD) / 1024) &&
+            stock_move(d, u, NULL, u->size, true)) continue;
+        d->vkDestroyBuffer(d->h, u->h, NULL);
+        gpu_free(d, &u->m);
+        ram_give(Z_UPLOAD, u->size);
+    }
+    b->nup = 0;
+}
 static bool up_new(GCtx *g, u64 need, Up *u) {
+    if (opt_on(OPT_MEM_DYNAMIC)) {
+        u64 step = 65536ull << MIN(g->b[g->bi].nup, 6);
+        u64 size = need > (4u << 20) ? need : ram_grow(Z_UPLOAD, need, step);
+        if (!size) return false;
+        if (stock_move(g->d, u, NULL, size, false)) return true;
+        if (!ram_take(Z_UPLOAD, size)) return false;
+        *u = (Up){ .size = size };
+        if (raw_buffer(g->d, size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                       VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MEM_UPLOAD, &u->h, &u->m)) {
+            if (u->m.map) return true;
+            g->d->vkDestroyBuffer(g->d->h, u->h, NULL);
+            gpu_free(g->d, &u->m);
+        }
+        ram_give(Z_UPLOAD, size);
+        return false;
+    }
     for (int k = 0; k < g->nspare; k++) if (g->spare[k].size >= need) { *u = g->spare[k]; g->spare[k] = g->spare[--g->nspare]; u->at = 0; return true; }
     memset(u, 0, sizeof *u); u->size = MAX(need, opt_on(OPT_MEM_SINGLE) && !g->b[g->bi].nup ? 1ull << 20 : 4ull << 20); // khối đầu của lô nhỏ thôi: phần lớn lô chỉ ghi vài trăm KB
     return raw_buffer(g->d, u->size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MEM_UPLOAD, &u->h, &u->m) && u->m.map;
@@ -664,6 +778,7 @@ static void *upload(GCtx *g, u64 n, u32 align, VkBuffer *h, u64 *off, GpuMem **m
         u = &b->up[b->nup]; if (!up_new(g, n, u)) return NULL;
         b->nup++; at = 0;
     }
+    if (opt_on(OPT_MEM_DYNAMIC)) atomic_fetch_add(&ram_zones[Z_UPLOAD].used, at + n - u->at);
     u->at = at + n; *h = u->h; *off = at; *m = &u->m; g->batch_up += n; return (u8 *)u->m.map + at;
 }
 static void up_done(GCtx *g, GpuMem *m, u64 off, u64 n) { host_sync(g->d, m, off, n, true); }
@@ -691,6 +806,7 @@ static void cb_open(GCtx *g) {
     Batch *b = &g->b[g->bi]; Dev *d = g->d; if (g->open) return;
     if (b->val > g->l->done) wait_for(g, g->l, b->val);
     ts_read(g, b, g->bi);
+    if (opt_on(OPT_MEM_DYNAMIC)) batch_retire(d, b, true);
     if (!b->pool) { VkCommandPoolCreateInfo i = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, NULL, VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, d->family }; d->vkCreateCommandPool(d->h, &i, NULL, &b->pool); } else d->vkResetCommandPool(d->h, b->pool, opt_on(OPT_MEM_POOL) && ram_guard(0) ? VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT : 0);
     for (int k = 0; k < b->ndp && k <= b->dpi; k++) d->vkResetDescriptorPool(d->h, b->dp[k], 0);
     b->dpi = 0; if (b->skey) memset(b->skey, 0, b->scap * 8); b->sn = 0;
@@ -1277,13 +1393,24 @@ static VkDescriptorSet set_alloc(GCtx *g, VkDescriptorSetLayout dsl) {
     for (;; b->dpi++) {
         if (b->dpi == b->ndp) {
             if (b->ndp == b->cdp) { int cap = b->cdp ? b->cdp * 2 : 8; VkDescriptorPool *t = realloc(b->dp, (size_t)cap * sizeof *t); if (!t) return h; b->dp = t; b->cdp = cap; }
-            enum { N = 512 }; static const VkDescriptorPoolSize z[] = { { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, N * 3 }, { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, N }, { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, N * 2 }, { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, N * 8 },
+            const u32 N = dp_size(b->ndp); const VkDescriptorPoolSize z[] = { { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, N * 3 }, { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, N }, { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, N * 2 }, { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, N * 8 },
                 { VK_DESCRIPTOR_TYPE_SAMPLER, N * 6 }, { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, N }, { VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, N }, { VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, N / 2 }, { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 64 } };
-            VkDescriptorPoolCreateInfo i = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, NULL, 0, N, COUNT(z), z }; if (d->vkCreateDescriptorPool(d->h, &i, NULL, &b->dp[b->ndp]) != VK_SUCCESS) return VK_NULL_HANDLE;
+            VkDescriptorPoolCreateInfo i = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, NULL, 0, N, COUNT(z), z };
+            bool dynamic = opt_on(OPT_MEM_DYNAMIC);
+            if (!dynamic || !stock_move(d, NULL, &b->dp[b->ndp], N, false)) {
+                if (dynamic && !ram_take(Z_DESC, N)) return VK_NULL_HANDLE;
+                if (d->vkCreateDescriptorPool(d->h, &i, NULL, &b->dp[b->ndp]) != VK_SUCCESS) {
+                    if (dynamic) ram_give(Z_DESC, N);
+                    return VK_NULL_HANDLE;
+                }
+            }
             b->ndp++;
         }
         VkDescriptorSetAllocateInfo a = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, b->dp[b->dpi], 1, &dsl };
-        if (d->vkAllocateDescriptorSets(d->h, &a, &h) == VK_SUCCESS) return h;
+        if (d->vkAllocateDescriptorSets(d->h, &a, &h) == VK_SUCCESS) {
+            if (opt_on(OPT_MEM_DYNAMIC)) { b->sets++; atomic_fetch_add(&ram_zones[Z_DESC].used, 1); }
+            return h;
+        }
         if (b->dpi > 256) return VK_NULL_HANDLE;
     }
 }
@@ -2161,7 +2288,7 @@ static void buf_trim(GCtx *g) { // buffer đổi tên nhiều lúc nạp cảnh,
                 buf_pick(b, s->id); s->id = was; memcpy(b->map, from, b->size); host_sync(g->d, b->mem, b->off, b->size, true); memset(&b->st, 0, sizeof b->st); renamed(g, b);
             }
             u32 n = 0; for (u32 j = 0; j < b->old_n; j++) { Slice s = b->old[(b->old_at + j) % b->old_cap]; if (s.id < keep) b->old[(b->old_at + n++) % b->old_cap] = s; }
-            b->old_n = n; b->nslice = keep; got += z->m.size; g->d->vkDestroyBuffer(g->d->h, z->h, NULL); gpu_free(g->d, &z->m); b->nblk--;
+            b->old_n = n; b->nslice = keep; got += z->m.size; slice_drop(z); g->d->vkDestroyBuffer(g->d->h, z->h, NULL); gpu_free(g->d, &z->m); b->nblk--;
         }
     }
     pthread_mutex_unlock(&life_mu); if (got) opt_count(OPT_MEM_SINGLE, got);
@@ -2172,7 +2299,7 @@ static u64 gfx_trimmer(int level, void *who) { (void)who; if (opt_on(OPT_MEM_TRI
 static void pools_trim(GCtx *g, u64 old) { // pipeline lâu không dùng (dựng lại được từ cache), descriptor pool thừa
     Dev *d = g->d; int gone = 0;
     for (int b = 0; b < COUNT(g->pt); b++) for (Pipe **p = &g->pt[b]; *p;) { Pipe *q = *p; if (q->last + old < g->l->cur && q->last <= g->l->done) { *p = q->next; if (q->h) d->vkDestroyPipeline(d->h, q->h, NULL); pending_drop(g->d, q->pending); free(q); g->npipe--; gone++; } else p = &q->next; }
-    for (int k = 0; k < NBATCH; k++) { Batch *b = &g->b[k]; if ((k == g->bi && g->open) || b->val > g->l->done) continue; while (b->ndp > b->dpi + 1) d->vkDestroyDescriptorPool(d->h, b->dp[--b->ndp], NULL), gone++; }
+    for (int k = 0; k < NBATCH; k++) { Batch *b = &g->b[k]; if ((k == g->bi && g->open) || b->val > g->l->done) continue; while (!opt_on(OPT_MEM_DYNAMIC) && b->ndp > b->dpi + 1) d->vkDestroyDescriptorPool(d->h, b->dp[--b->ndp], NULL), gone++; }
     opt_unit(OPT_MEM_TRIM, "món đã bỏ"); if (gone) opt_count(OPT_MEM_TRIM, (u64)gone);
 }
 static void shadow_trim(GCtx *g, u64 age) { // ảnh động không ai ghi nữa (bảng chữ, ảnh giao diện): bỏ bản CPU. Lần sau cần nội dung cũ thì chép từ GPU về
@@ -2222,7 +2349,7 @@ void gfx_flush(GCtx *g) {
     if (e != VK_SUCCESS) { fprintf(stderr, "vigil-run: GPU không nhận lệnh vẽ (%d)\n", e); g->dead = true; g->l->done = b->val; }
     const u32 ask = atomic_load(&trim_ask); if (ask != g->trimmed) { g->trimmed = ask; line_poll(g->l); spare_trim(g, 0); buf_trim(g); shadow_trim(g, 1); pools_trim(g, atomic_load(&trim_level) >= 3 ? 64 : 1024); }
     if (opt_on(OPT_MEM_DRAIN) && ram_guard(0)) spare_trim(g, 0);
-    if (opt_on(OPT_MEM_SINGLE)) { spare_trim(g, NBATCH * 2); if (g->l->cur % TRIM_EVERY == 0) { line_poll(g->l); buf_trim(g); shadow_trim(g, TRIM_EVERY * 4); } }
+    if (opt_on(OPT_MEM_SINGLE) || opt_on(OPT_MEM_DYNAMIC)) { spare_trim(g, NBATCH * 2); if (g->l->cur % TRIM_EVERY == 0) { line_poll(g->l); buf_trim(g); shadow_trim(g, TRIM_EVERY * 4); } }
     line_poll(g->l); sweep(); if (g->dead_seen != (u32)dead_n) sweep_pipes(g);
 }
 void gfx_flush_soft(GCtx *g) { // chương trình gọi Flush: lô còn quá nhỏ thì để dành, Present, Map và query vẫn nộp như thường
@@ -2612,7 +2739,12 @@ done:
     return ok;
 }
 extern void gfx_soat(Dev *d) __attribute__((weak)); // tests/gfx_soat.c: chỉ có mặt trong bản thử
-GCtx *gfx_new(Dev *d) { static _Atomic bool told; if (!atomic_exchange(&told, true)) { ram_trimmer("pipeline, descriptor pool và khối upload của máy vẽ", 30, gfx_trimmer, NULL); opt_unit(OPT_MEM_SINGLE, "byte trả lại"); }
+GCtx *gfx_new(Dev *d) {
+    if (opt_on(OPT_MEM_DYNAMIC)) {
+        atomic_store(&ram_zones[Z_UPLOAD].shrink, up_shrink);
+        atomic_store(&ram_zones[Z_DESC].shrink, dp_shrink);
+    }
+    static _Atomic bool told; if (!atomic_exchange(&told, true)) { ram_trimmer("pipeline, descriptor pool và khối upload của máy vẽ", 30, gfx_trimmer, NULL); opt_unit(OPT_MEM_SINGLE, "byte trả lại"); }
    
     if (d && gfx_soat) gfx_soat(d);
     GCtx *g = d ? calloc(1, sizeof *g) : NULL; if (!g) return NULL;
@@ -2636,7 +2768,7 @@ void gfx_free(GCtx *g) {
     for (int k = 0; k < COUNT(g->guess); k++) guess_drop(&g->guess[k]);
     state_drop(&g->s); drop(g->flat); drop(g->zero); drop(g->nil_samp); for (int a = 0; a < 16; a++) for (int b = 0; b < 3; b++) for (int c = 0; c < 2; c++) drop(g->nil[a][b][c]);
     gfx_finish(g);
-    for (int k = 0; k < NBATCH; k++) { Batch *b = &g->b[k]; if (b->pool) d->vkDestroyCommandPool(d->h, b->pool, NULL); for (int j = 0; j < b->ndp; j++) d->vkDestroyDescriptorPool(d->h, b->dp[j], NULL); for (int j = 0; j < b->nup; j++) { d->vkDestroyBuffer(d->h, b->up[j].h, NULL); gpu_free(d, &b->up[j].m); } free(b->dp); free(b->up); free(b->skey); free(b->sval); free(b->all); free(b->seq); }
+    for (int k = 0; k < NBATCH; k++) { Batch *b = &g->b[k]; if (opt_on(OPT_MEM_DYNAMIC)) batch_retire(d, b, false); if (b->pool) d->vkDestroyCommandPool(d->h, b->pool, NULL); for (int j = 0; j < b->ndp; j++) d->vkDestroyDescriptorPool(d->h, b->dp[j], NULL); for (int j = 0; j < b->nup; j++) { d->vkDestroyBuffer(d->h, b->up[j].h, NULL); gpu_free(d, &b->up[j].m); } free(b->dp); free(b->up); free(b->skey); free(b->sval); free(b->all); free(b->seq); }
     if (g->ts) d->vkDestroyQueryPool(d->h, g->ts, NULL);
     for (int k = 0; k < g->nspare; k++) { d->vkDestroyBuffer(d->h, g->spare[k].h, NULL); gpu_free(d, &g->spare[k].m); }
     for (int k = 0; k < COUNT(g->pt); k++) for (Pipe *p = g->pt[k], *n; p; p = n) { n = p->next; if (p->h) d->vkDestroyPipeline(d->h, p->h, NULL); pending_drop(d, p->pending); free(p); }

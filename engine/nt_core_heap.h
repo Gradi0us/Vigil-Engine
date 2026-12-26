@@ -139,7 +139,7 @@ static void slab_free(Slab *s) {
 }
 // Khối lớn mmap riêng. Ngăn giữ tạm: tối đa 8 khối, 32 MB, mỗi khối nằm lại không quá hai lượt dọn
 enum { BIG_MAP = 1 << 20, KEEP_N = 8, KEEP_MAX = 32 << 20 };
-static struct { Huge *g; u64 n; u32 age; } keep[KEEP_N]; static u64 keep_all; static pthread_mutex_t keep_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct { Huge *g; u64 n; u32 age; } keep[KEEP_N]; static _Atomic u64 keep_all; static pthread_mutex_t keep_mu = PTHREAD_MUTEX_INITIALIZER;
 static Huge *big_new(u64 n, bool zero) {
     u64 len = (n + 4095) & ~4095ull; Huge *g = NULL; int at = -1;
     if (WOW_ON || n < BIG_MAP || !opt_on(OPT_MEM_BACK)) { if ((g = raw_new(n, zero))) { g->maps = 0; ram_add(RAM_HEAP, (i64)n); } return g; }
@@ -147,7 +147,7 @@ static Huge *big_new(u64 n, bool zero) {
     if (keep_all) {
         pthread_mutex_lock(&keep_mu);
         for (int i = 0; i < KEEP_N; i++) if (keep[i].g && keep[i].n >= len && keep[i].n - len <= len / 4 && (at < 0 || keep[i].n < keep[at].n)) at = i;
-        if (at >= 0) { g = keep[at].g; len = keep[at].n; keep[at].g = NULL; keep_all -= len; }
+        if (at >= 0) { g = keep[at].g; len = keep[at].n; keep[at].g = NULL; keep_all -= len; if (opt_on(OPT_MEM_DYNAMIC)) ram_sample(Z_HEAP, keep_all, 0); }
         pthread_mutex_unlock(&keep_mu);
         if (g && zero) memset(g, 0, n);
     }
@@ -159,12 +159,14 @@ static void big_free(Huge *g) {
     u64 n = g->maps ? g->maps : g->room + sizeof *g; Huge *out = NULL; u64 out_n = 0;
     ram_add(RAM_HEAP, -(i64)n);
     if (!g->maps) { raw_free(g, n); return; }
-    if (n > KEEP_MAX / 2 || !opt_on(OPT_MEM_BACK)) { munmap(g, n); opt_count(OPT_MEM_BACK, n); return; }
+    u64 max_keep = opt_on(OPT_MEM_DYNAMIC) ? ram_max(Z_HEAP) : KEEP_MAX;
+    if (n > max_keep / 2 || !opt_on(OPT_MEM_BACK)) { munmap(g, n); opt_count(OPT_MEM_BACK, n); return; }
     pthread_mutex_lock(&keep_mu);
     int at = 0; for (int i = 0; i < KEEP_N; i++) { if (!keep[i].g) { at = i; break; } if (keep[i].age > keep[at].age) at = i; }
-    if (keep_all + n > KEEP_MAX && !keep[at].g) for (int i = 0; i < KEEP_N; i++) if (keep[i].g && (!keep[at].g || keep[i].n > keep[at].n)) at = i;
+    if (keep_all + n > max_keep && !keep[at].g) for (int i = 0; i < KEEP_N; i++) if (keep[i].g && (!keep[at].g || keep[i].n > keep[at].n)) at = i;
     if (keep[at].g) { out = keep[at].g; out_n = keep[at].n; keep_all -= out_n; }
-    if (keep_all + n <= KEEP_MAX) { keep[at].g = g; keep[at].n = n; keep[at].age = 0; keep_all += n; } else { keep[at].g = NULL; munmap(g, n); opt_count(OPT_MEM_BACK, n); }
+    if (keep_all + n <= max_keep) { keep[at].g = g; keep[at].n = n; keep[at].age = 0; keep_all += n; } else { keep[at].g = NULL; munmap(g, n); opt_count(OPT_MEM_BACK, n); }
+    if (opt_on(OPT_MEM_DYNAMIC)) { ram_sample(Z_HEAP, keep_all, 0); ram_touch(Z_HEAP); }
     pthread_mutex_unlock(&keep_mu);
     if (out) { munmap(out, out_n); opt_count(OPT_MEM_BACK, out_n); }
     if (keep_all > 8 << 20) ram_start(); // cần luồng nền để thứ giữ tạm không nằm lại mãi
@@ -173,6 +175,7 @@ static u64 keep_drop(u32 older) { // trả các khối đã nằm lại quá old
     u64 got = 0, n[KEEP_N]; Huge *g[KEEP_N]; int k = 0;
     pthread_mutex_lock(&keep_mu);
     for (int i = 0; i < KEEP_N; i++) if (keep[i].g && keep[i].age++ >= older) { g[k] = keep[i].g; got += n[k++] = keep[i].n; keep_all -= keep[i].n; keep[i].g = NULL; }
+    if (opt_on(OPT_MEM_DYNAMIC)) ram_sample(Z_HEAP, keep_all, 0);
     pthread_mutex_unlock(&keep_mu);
     while (k--) ram_free(g[k], n[k]); // ngoài khóa: trả 32 MB mất vài ms, HeapFree của game không được chờ chừng ấy
     return got;
@@ -292,7 +295,7 @@ static Slab *heap_release(Heap *h) { // đang giữ clean_mu; trả danh sách p
 }
 static u64 pool_bytes(Heap *h) { u64 n = 0; for (u32 k = 0; k < CLS_N; k++) n += (u64)atomic_load_explicit(&h->pooled[k], memory_order_relaxed) * cls_cap(k); return n; }
 static u64 heap_tidy(int level) { // luồng nền gọi. level 9: chương trình tự xin (HeapCompact)
-    static u64 last[2]; u64 got = keep_drop(level ? 0 : 1);
+    static u64 last[2]; u64 got = opt_on(OPT_MEM_DYNAMIC) && level != 9 ? 0 : keep_drop(level ? 0 : 1);
     pthread_mutex_lock(&clean_mu);
     pthread_mutex_lock(&lane_mu); Lane *l = lane_all; pthread_mutex_unlock(&lane_mu);
     for (; l; l = l->all) { // ngăn không bao giờ bị giải phóng nên đi danh sách không cần khóa
@@ -328,7 +331,8 @@ static u64 heap_tidy(int level) { // luồng nền gọi. level 9: chương trì
     pthread_mutex_unlock(&clean_mu);
     return got;
 }
-__attribute__((constructor)) static void heap_tidy_on(void) { ram_tidy(heap_tidy); }
+static void heap_shrink(int level) { (void)level; keep_drop(0); }
+__attribute__((constructor)) static void heap_tidy_on(void) { ram_tidy(heap_tidy); atomic_store(&ram_zones[Z_HEAP].shrink, heap_shrink); }
 static u64 heap_compact(void) { if (my_lane) lane_flush(&proc_heap, my_lane, ~0u); ram_hurry(1); u64 n = heap_tidy(9); ram_hurry(-1); if (n) opt_count(OPT_MEM_BACK, n); return n; }
 
 static Heap *heap_new(u32 flags) {

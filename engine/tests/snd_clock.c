@@ -1,4 +1,4 @@
-// Từ engine: gcc -std=gnu11 -O2 -Wall -Wextra tests/snd_clock.c -pthread -lm -o snd_clock
+// Từ engine: gcc -std=gnu11 -O2 -Wall -Wextra -I. -I../core tests/snd_clock.c bo_nho.c toi_uu.c dieu_phoi.c ../core/nhip.c -pthread -lm -o snd_clock
 #include <assert.h>
 #include <time.h>
 static unsigned long long ticks;
@@ -213,6 +213,23 @@ static void stalled(void) {
 }
 
 int main(void) {
+    if (opt_on(OPT_MEM_DYNAMIC)) {
+        SndRs rs;
+        assert(snd_rs_init(&rs, 2));
+        snd_rs_step(&rs, 8);
+        SndKernel *kernel = atomic_load(&rs.kernel);
+        int half = kernel->half;
+        float c = kernel->c[half];
+        filter_shrink(3);
+        assert(atomic_load(&rs.kernel) == kernel && kernel->c[half] == c);
+        snd_rs_free(&rs);
+        filter_shrink(3);
+        assert(!ram_zones[Z_SOUND].held && !atomic_load(&kernels[0]));
+        assert(snd_rs_init(&rs, 2));
+        snd_rs_step(&rs, 8);
+        assert(atomic_load(&rs.kernel)->c[half] == c);
+        snd_rs_free(&rs);
+    }
     slow_open(210, 210, 210);
     slow_open(215, 80, 220);
     slow_open(80, 215, 220);
