@@ -728,7 +728,7 @@ u32 svc_driver_start(Cpu *c, const char *name) {
     Slot *s=lookup(name,guard,false);
     bool on=s && s->status.pid;
     leave(&guard);
-    return on ? 1056 : start(c,name,&none,false,now()+30000);
+    return on ? 1056 : start(c,name,&none,false,now()+30000,false);
 }
 u32 svc_driver_stop(Cpu *c, const char *name) {
     u8 out[36];
