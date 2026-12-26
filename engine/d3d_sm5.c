@@ -36,10 +36,11 @@ typedef struct { int n, st; bool arr; u32 var, *one; } RF; // bộ thanh ghi: m�
 typedef struct { int kind, from, to; u32 temps, inst, fn; } Phase;
 typedef struct { u8 reg, mask, siv, stream; } OutDecl;
 typedef struct { u32 id, stride, count, var; bool st; } Tgsm;
-typedef struct { u32 stream; const char *name; u32 index; u8 start, count, slot; } SoDecl; // D3D11_SO_DECLARATION_ENTRY
+
 typedef struct C {
     Spv m; const ShOpts *o; Shader *out; const u32 *tok; u32 ntok; bool bad, sm51, nc, dead;
     Ins *ins; int nins, cins; Opnd *op; int nop, cop;
+    u32 so_base, so_n, so_cut;
     int stage; Res *res; int nres; Phase ph[64]; int nph; bool has_label;
     RF r, v, vo, pc, x[64]; u8 xdef[64]; bool ldef[256]; Tgsm g[64]; u32 g_n;
     u32 *icb, nicb, icbvar; u32 *iface; int niface, ciface; u32 bi[64][2]; int nbi;
@@ -242,8 +243,19 @@ static u32 pad4(C *c, u32 v, int n) { // uvecN -> uvec4
     if (n == 1) return splat(c, v, U_, 4);
     u32 z = ku(c, U_, 1, 0), a[4] = { v, z, z, z }; return spv_val(&c->m, SpvOpCompositeConstruct, ty(c, U_, 4), 5 - n, a);
 }
+static u32 so_ptr(C *c, u32 index) {
+    Spv *m = &c->m;
+    return SPV_VAL(m, SpvOpAccessChain, spv_ptr(m, SpvStorageClassStorageBuffer, ty(c, U_, 1)),
+                   c->res[c->nres - 1].var, spv_u(m, 0), index);
+}
+static u32 so_at(C *c, u32 offset) {
+    u32 u = ty(c, U_, 1);
+    return so_ptr(c, op2(c, SpvOpIAdd, U_, 1, load(c, u, c->so_base), spv_u(&c->m, offset)));
+}
 static u32 sysval(C *c, int siv) { // giá trị hệ thống một thành phần, uint
     Spv *m = &c->m;
+    if (c->o->so_compute && (siv == V_PRIM || siv == V_VERTEX || siv == V_INST))
+        return load(c, ty(c, U_, 1), so_at(c, siv == V_INST ? 1 : siv == V_PRIM ? 3 : 0));
     switch (siv) {
         case V_VERTEX: spv_cap(m, SpvCapabilityDrawParameters); return op2(c, SpvOpISub, U_, 1, bi_in(c, SpvBuiltInVertexIndex, I_, 1), bi_in(c, SpvBuiltInBaseVertex, I_, 1));
         case V_INST: spv_cap(m, SpvCapabilityDrawParameters); return op2(c, SpvOpISub, U_, 1, bi_in(c, SpvBuiltInInstanceIndex, I_, 1), bi_in(c, SpvBuiltInBaseInstance, I_, 1));
@@ -341,6 +353,7 @@ static u32 load_cb(C *c, const Opnd *o) {
 }
 static u32 arr_in(C *c, const Opnd *o) { // v[đỉnh][thanh ghi] của GS, HS, DS
     Spv *m = &c->m; if (o->dim != 2) { fail(c, "đầu vào theo đỉnh phải có hai chỉ số"); return 1; }
+    if (c->o->so_compute) return load(c, ty(c, U_, 4), rf_ptr(c, &c->v, o->ix[1].imm, rel_id(c, o, 1)));
     u32 vtx = o->ix[0].rel < 0 ? spv_u(m, o->ix[0].imm) : clamp_ix(c, idx_id(c, o, 0), c->nvert);
     if (o->ix[0].rel < 0 && o->ix[0].imm >= c->nvert) return nul(c, ty(c, U_, 4));
     if (o->ix[1].rel >= 0) return load(c, ty(c, U_, 4), SPV_VAL(m, SpvOpAccessChain, spv_ptr(m, SpvStorageClassPrivate, ty(c, U_, 4)), c->va, vtx, clamp_ix(c, idx_id(c, o, 1), 32)));
@@ -375,7 +388,7 @@ static u32 load_reg(C *c, const Opnd *o) { // cả thanh ghi, uvec4
         }
         case R_PRIMID: return pad4(c, sysval(c, V_PRIM), 1);
         case R_CPID: return pad4(c, bi_in(c, SpvBuiltInInvocationId, I_, 1), 1);
-        case R_GSINST: return pad4(c, bi_in(c, SpvBuiltInInvocationId, I_, 1), 1);
+        case R_GSINST: if (c->o->so_compute) return nul(c, u4); return pad4(c, bi_in(c, SpvBuiltInInvocationId, I_, 1), 1);
         case R_FORKID: case R_JOINID: if (!c->phinst) { fail(c, "số pha ngoài HS"); return 1; } return pad4(c, load(c, ty(c, U_, 1), c->phinst), 1);
         case R_DOMAIN: return pad4(c, bi_in(c, SpvBuiltInTessCoord, F_, 3), 3);
         case R_TID: return pad4(c, bi_in(c, SpvBuiltInGlobalInvocationId, U_, 3), 3);
@@ -613,11 +626,31 @@ static u32 samples_of(C *c, const Opnd *o) { // số mẫu của ảnh. rasteriz
 }
 
 static void store_outputs(C *c, u32 stream);
+static void so_emit(C *c, u32 stream) {
+    Spv *m = &c->m;
+    u32 u = ty(c, U_, 1), base = load(c, u, c->so_base);
+    if (c->stage == SH_GS) {
+        u32 n = load(c, u, c->so_n);
+        u32 at = op2(c, SpvOpIMul, U_, 1, clamp_ix(c, n, c->out->gs_max), spv_u(m, SO_WORDS));
+        base = op2(c, SpvOpIAdd, U_, 1, base, uadd(c, at, SO_WORDS));
+        store(c, so_ptr(c, base), uadd(c, load(c, u, c->so_cut), stream));
+        store(c, c->so_cut, spv_u(m, 0));
+        store(c, c->so_n, uadd(c, n, 1));
+    }
+    for (u32 r = 0; r < 32; r++) if (c->out_mask[stream][r]) {
+        u32 v = load(c, ty(c, U_, 4), rf_ptr(c, &c->vo, r, 0));
+        for (u32 j = 0; j < 4; j++) if (c->out_mask[stream][r] & (1u << j))
+            store(c, so_ptr(c, uadd(c, base, 4 + 4*r + j)), elem(c, v, U_, 4, j));
+    }
+}
 static void emit_vertex(C *c, u32 s) {
+    if (c->o->so_compute) { so_emit(c, s); return; }
     store_outputs(c, s);
     if (c->streams > 1 || s) SPV_OP(&c->m, SPV_CODE, SpvOpEmitStreamVertex, spv_u(&c->m, s)); else spv_op(&c->m, SPV_CODE, SpvOpEmitVertex, 0, NULL);
 }
-static void cut_strip(C *c, u32 s) { if (c->streams > 1 || s) SPV_OP(&c->m, SPV_CODE, SpvOpEndStreamPrimitive, spv_u(&c->m, s)); else spv_op(&c->m, SPV_CODE, SpvOpEndPrimitive, 0, NULL); }
+static void cut_strip(C *c, u32 s) {
+    if (c->o->so_compute) { store(c, c->so_cut, spv_u(&c->m, 4)); return; }
+    if (c->streams > 1 || s) SPV_OP(&c->m, SPV_CODE, SpvOpEndStreamPrimitive, spv_u(&c->m, s)); else spv_op(&c->m, SPV_CODE, SpvOpEndPrimitive, 0, NULL); }
 
 // ---- lệnh thường (không rẽ nhánh) ----
 static void alu(C *c, const Ins *i) {
@@ -1105,6 +1138,13 @@ static const ShElem *elem_of(const ShElem *e, int n, u32 reg, u32 mask, int stre
 static int sm5_sig_t(const ShElem *e) { return !e || e->type == 3 ? F_ : e->type == 2 ? I_ : U_; }
 static bool setup_io(C *c) {
     Spv *m = &c->m; Shader *s = c->out; int st = c->stage; u32 f4 = ty(c, F_, 4);
+    if (c->o->so_compute) {
+        c->so_base = pvar(c, ty(c, U_, 1));
+        c->so_n = pvar(c, ty(c, U_, 1));
+        c->so_cut = pvar(c, ty(c, U_, 1));
+        return rf_make(c, &c->v, 32, c->v_dyn, SpvStorageClassPrivate) &&
+               rf_make(c, &c->vo, 32, c->o_dyn, SpvStorageClassPrivate);
+    }
     bool arrayed = st == SH_GS || st == SH_HS || st == SH_DS, pass = st == SH_HS && (!c->nph || c->ph[0].kind != OP_HS_CP);
     if (st == SH_GS) { static const u8 nv[8] = { 0, 1, 2, 3, 0, 0, 4, 6 }; if (s->gs_in >= 8 || !nv[s->gs_in]) return fail(c, "GS nhận patch %u điểm: chưa hỗ trợ", s->gs_in); c->nvert = nv[s->gs_in]; }
     if (st == SH_HS || st == SH_DS) { c->nvert = s->cp_in; if (c->nvert > 32) return fail(c, "quá 32 điểm điều khiển"); if (!c->nvert) c->nvert = 1; }
@@ -1157,7 +1197,7 @@ static bool setup_io(C *c) {
     }
     if (c->o->point_size && raster >= 0) { if (st == SH_GS) spv_cap(m, SpvCapabilityGeometryPointSize); if (st == SH_DS) spv_cap(m, SpvCapabilityTessellationPointSize); OUTBI(ptv, SpvBuiltInPointSize, ty(c, F_, 1)); }
     if (xfb) { // stream output: mỗi khai báo một biến riêng, đặt ở Location còn trống
-        const SoDecl *d = c->o->so_decl; u32 off[4] = { 0 }, stride[4] = { 0 }, room[32]; for (int r = 0; r < 32; r++) room[r] = used >> r & 1 ? 0 : 4;
+        const SoField *d = c->o->so_decl; u32 off[4] = { 0 }, stride[4] = { 0 }, room[32]; for (int r = 0; r < 32; r++) room[r] = used >> r & 1 ? 0 : 4;
         spv_cap(m, SpvCapabilityTransformFeedback);
         for (u32 k = 0; k < c->o->so_count; k++) { if (d[k].slot > 3 || d[k].count > 4 || d[k].start > 3) return fail(c, "khai báo stream output %u hỏng", k); stride[d[k].slot] += d[k].count * 4u; }
         for (int k = 0; k < 4; k++) if (c->o->so_stride[k]) stride[k] = c->o->so_stride[k];
@@ -1196,6 +1236,20 @@ static void store_outputs(C *c, u32 stream) { // chép thanh ghi ra sang biến 
 }
 static void load_inputs(C *c) {
     Spv *m = &c->m; int st = c->stage; u32 u4 = ty(c, U_, 4);
+    if (c->o->so_compute) {
+        u32 id = elem(c, bi_in(c, SpvBuiltInGlobalInvocationId, U_, 3), U_, 3, 0);
+        u32 stride = load(c, ty(c, U_, 1), so_ptr(c, spv_u(m, 0)));
+        store(c, c->so_base, uadd(c, op2(c, SpvOpIMul, U_, 1, id, stride), 1));
+        for (u32 r = 0; r < 32; r++) if (c->in_mask[r]) {
+            u32 a[4];
+            for (u32 j = 0; j < 4; j++) {
+                int sv = st == SH_VS ? c->in_siv[r][j] : 0;
+                a[j] = sv ? sysval(c, sv) : load(c, ty(c, U_, 1), so_at(c, 4 + 4*r + j));
+            }
+            store(c, rf_ptr(c, &c->v, r, 0), spv_val(m, SpvOpCompositeConstruct, u4, 4, a));
+        }
+        return;
+    }
     if (st == SH_DS) for (u32 r = 0; r < 32; r++) if (c->patch_var[r]) store(c, rf_ptr(c, &c->pc, r, 0), cast(c, load(c, ty(c, F_, 4), c->patch_var[r]), F_, U_, 4));
     if (c->va) for (u32 r = 0; r < 32; r++) if (c->invar[r]) for (u32 k = 0; k < c->nvert; k++)
         store(c, SPV_VAL(m, SpvOpAccessChain, spv_ptr(m, SpvStorageClassPrivate, u4), c->va, spv_u(m, k), spv_u(m, r)), cast(c, load(c, ty(c, F_, 4), SPV_VAL(m, SpvOpAccessChain, spv_ptr(m, SpvStorageClassInput, ty(c, F_, 4)), c->invar[r], spv_u(m, k))), F_, U_, 4));
@@ -1244,13 +1298,30 @@ static void main_ps(C *c) {
 static bool build(C *c) {
     Spv *m = &c->m; Shader *s = c->out; int st = c->stage; static const u8 model[SH_CS + 1] = { SpvExecutionModelVertex, SpvExecutionModelTessellationControl, SpvExecutionModelTessellationEvaluation, SpvExecutionModelGeometry, SpvExecutionModelFragment, SpvExecutionModelGLCompute };
     spv_begin(m); c->main_fn = spv_id(m); spv_name(m, c->main_fn, "main");
-    if (!setup_res(c) || !setup_io(c)) return false;
+    if (c->o->so_compute) {
+        if (st != SH_VS && (st != SH_GS || s->gs_in != 1 || !s->gs_max || s->gs_max > 1024 || c->gs_inst > 1))
+            return fail(c, "compute SO cần GS nhận điểm hoặc VS");
+        Res *p = realloc(c->res, (c->nres + 1) * sizeof *p);
+        if (!p) return fail(c, "hết bộ nhớ");
+        c->res = p;
+        for (int i = 0; i < c->nres; i++) if (p[i].r.cls == RES_UAV) return fail(c, "SO chưa hỗ trợ UAV riêng");
+        p[c->nres++] = (Res){ .r = { .cls = RES_UAV, .dim = DIM_RAW, .count = 1, .written = 1, .read = 1 } };
+        c->stage = SH_CS;
+        if (!setup_res(c)) return false;
+        c->stage = st;
+    } else if (!setup_res(c)) return false;
+    if (!setup_io(c)) return false;
     if (st == SH_HS) c->phinst = pvar(c, ty(c, U_, 1));
     for (int k = 0; k < c->nph && !c->bad; k++) run_phase(c, &c->ph[k]);
     for (int k = 0; k < 256 && !c->bad; k++) if (c->label[k] && !c->ldef[k]) fail(c, "gọi hàm l%d không có", k);
     if (c->bad) return false;
     fn_begin(c, c->main_fn); load_inputs(c);
     if (st == SH_HS) main_hs(c); else call(c, c->ph[0].fn);
+    if (c->o->so_compute) {
+        if (st == SH_VS) so_emit(c, 0);
+        else store(c, so_at(c, 2), load(c, ty(c, U_, 1), c->so_n));
+        st = SH_CS;
+    }
     if (st == SH_VS || st == SH_DS) store_outputs(c, c->o->xfb && c->o->so_decl && c->o->so_raster > 0 ? (u32)c->o->so_raster : 0);
     if (st == SH_PS) main_ps(c);
     fn_ret(c); fn_end(c);
@@ -1269,7 +1340,10 @@ static bool build(C *c) {
 
 bool shader_dxbc(const void *blob, size_t size, const ShOpts *o, Shader *out) {
     u32 len = 0; memset(out, 0, sizeof *out);
-    if (dxbc_chunk(blob, size, "DXIL", &len)) return shader_dxil(blob, size, o, out);
+    if (dxbc_chunk(blob, size, "DXIL", &len)) {
+        if (o->so_compute) { snprintf(out->err, sizeof out->err, "compute SO cần DXBC"); return false; }
+        return shader_dxil(blob, size, o, out);
+    }
     const u8 *p = dxbc_chunk(blob, size, "SHEX", &len); if (!p) p = dxbc_chunk(blob, size, "SHDR", &len);
     if (!p || len < 8) { snprintf(out->err, sizeof out->err, "không thấy mã shader trong hộp DXBC"); return false; }
     C *c = calloc(1, sizeof *c); u32 *tok = malloc(len); if (!c || !tok) { free(c); free(tok); snprintf(out->err, sizeof out->err, "hết bộ nhớ"); return false; }

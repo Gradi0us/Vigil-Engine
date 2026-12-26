@@ -121,7 +121,10 @@ typedef struct {
     bool xfb; const void *so_decl; u32 so_count; u32 so_stride[4]; int so_raster; // stream output: D3D11_SO_DECLARATION_ENTRY[]
     u32 spec[8];                                    // riêng cho từng bộ dịch. DXBC: [0] = 1 là dual source (SV_Target1 thành Index 1), [1] = 1 là driver thiếu StorageImageReadWithoutFormat, [2] = 1 là buffer thô/cấu trúc có độ lệch byte (hỏi locate với counter 2, 3), [3] = số mẫu của đích vẽ, [4] = hàng vào PS theo từng primitive. D3D9: xem d3d_sm3.h
     const u32 *class_tables; u32 class_count;
+    bool so_compute;
 } ShOpts;
+enum { SO_WORDS = 132 }; // bốn từ điều khiển và 32 thanh ghi vec4
+typedef struct { u32 stream; const char *name; u32 index; u8 start, count, slot; } SoField;
 typedef struct { char name[32]; u8 index, reg, mask, used, sysval, type, stream; } ShElem; // type: 1 uint, 2 int, 3 float. sysval: số D3D_NAME (1 POSITION, 2 CLIP, 3 CULL, 4 RT_INDEX, 5 VP_INDEX, 6 VERTEXID, 8 INSTANCEID, 64 TARGET, 65 DEPTH, 66 COVERAGE...)
 typedef struct {
     u32 *code; size_t words;                        // SPIR-V 1.6 (Vulkan 1.3). malloc, dùng shader_free
@@ -158,6 +161,9 @@ GView *gview_new(Dev *d, const GViewDesc *v, u32 use); void gview_free(GView *v)
 GSamp *gsamp_new(Dev *d, const VkSamplerCreateInfo *i, const float border[4]); void gsamp_free(GSamp *s);
 // Shader của máy vẽ: đã dịch bằng gfx_opts() dưới đây, nên chỗ đặt tài nguyên theo quy ước chung: set 0, binding = gfx_slot(...)
 void gfx_opts(Dev *d, ShOpts *o);                   // điền locate và các cờ hợp với d
+bool gfx_so_compute(Dev *d);
+bool gshader_is_so(const GShader *s);
+GShader *gshader_so(Dev *d, Shader *s, const ShOpts *o);
 GShader *gshader_new(Dev *d, const Shader *s); void gshader_free(GShader *s);
 
 typedef struct { u32 loc, slot, off; VkFormat fmt; bool instance; u32 step; } GAttr;

@@ -144,7 +144,7 @@ struct SndVoice {
     float m[2][SND_MAX_CH], cl, cr, last[SND_MAX_CH];
     bool full, ramped;
     int pad;                                        // số khung im lặng nằm cuối đệm của bộ đổi tần số
-    _Atomic u32 seq; _Atomic u64 t0; _Atomic double c0, c1;
+    _Atomic u32 seq; _Atomic u64 t0; _Atomic double c0, c1, slope;
     _Atomic double shown;
 };
 static SndVoice *_Atomic voices[VOICE_MAX];
@@ -206,14 +206,13 @@ void snd_count_underruns(SndVoice *v, bool on) { atomic_store(&v->count, on); }
 u64 snd_taken(SndVoice *v) { return atomic_load(&v->taken); }
 u64 snd_underruns(SndVoice *v) { return atomic_load(v ? &v->under : &st_under); }
 double snd_pos(SndVoice *v) {
-    u32 s; u64 t0; double c0, c1;
+    u32 s; u64 t0; double c0, c1, slope;
     do {
         while ((s = atomic_load(&v->seq)) & 1) sched_yield();
-        t0 = atomic_load(&v->t0); c0 = atomic_load(&v->c0); c1 = atomic_load(&v->c1);
+        t0 = atomic_load(&v->t0); c0 = atomic_load(&v->c0); c1 = atomic_load(&v->c1); slope = atomic_load(&v->slope);
     } while (atomic_load(&v->seq) != s);
     if (!t0) return 0;
-    const double rate = atomic_load(&v->rate), late = atomic_load(&dev_latency) * rate / SND_RATE;
-    double at = c0 + (double)(snd_now() - t0) * 1e-9 * rate - late;
+    double at = c0 + (double)(snd_now() - t0) * 1e-9 * slope;
     if (at > c1) at = c1;
     double old = atomic_load(&v->shown);
     while (at > old) if (atomic_compare_exchange_weak(&v->shown, &old, at)) return at;
@@ -239,12 +238,20 @@ static double voice_centre(SndVoice *v) { // khung nguồn ứng với mẫu ra 
     double ahead = snd_rs_ahead(&v->rs) - v->pad, c = (double)atomic_load_explicit(&v->taken, memory_order_relaxed) - (ahead > 0 ? ahead : 0);
     return c > 0 ? c : 0;
 }
-static void voice_mix(SndVoice *v, float *mix, int n, u64 now) {
+static void voice_mix(SndVoice *v, float *mix, int n, u64 now, u64 period) {
     float t[SND_BLOCK * SND_MAX_CH];
     const double before = voice_centre(v);
     snd_rs_read(&v->rs, t, n, voice_pull, v);
+    // Bù tối đa 2,5% trong cả khối, kể cả khi loa vừa mở hoặc đổi tuyến.
+    const double end = voice_centre(v), rate = atomic_load(&v->rate);
+    const double start = atomic_load(&v->t0) ? atomic_load(&v->c1) : before;
+    const double step = end - before, target = end - atomic_load(&dev_latency) * rate / SND_RATE;
+    const double delta = step > 0 ? fmin(step * 1.025, fmax(step * .975, target - start))
+                                  : fmin(end - start, rate * n / SND_RATE); // phát nốt đuôi khi nguồn đã hết
     atomic_fetch_add(&v->seq, 1);
-    atomic_store(&v->t0, now); atomic_store(&v->c0, before); atomic_store(&v->c1, voice_centre(v));
+    atomic_store(&v->t0, now); atomic_store(&v->c0, start);
+    atomic_store(&v->c1, fmin(end, start + delta));
+    atomic_store(&v->slope, delta * 1e9 / period);
     atomic_fetch_add(&v->seq, 1);
     const float l = atomic_load_explicit(&v->l, memory_order_relaxed), r = atomic_load_explicit(&v->r, memory_order_relaxed);
     if (!v->ramped) { v->ramped = true; v->cl = l; v->cr = r; }
@@ -273,14 +280,14 @@ void snd_loop_read(u64 *at, float *out, int n) { // luồng trộn gọi. Thiế
     const float *b = atomic_load(&loop_buf); const u64 have = snd_loop_now(); if (have - *at > LOOP_FRAMES - 2 * SND_BLOCK) *at = have > SND_BLOCK ? have - SND_BLOCK : 0;
     for (int i = 0; i < n; i++) { const bool ok = b && *at < have; const u32 k = (u32)(*at % LOOP_FRAMES); out[2 * i] = ok ? b[2 * k] : 0; out[2 * i + 1] = ok ? b[2 * k + 1] : 0; *at += ok; }
 }
-static void mix_block(float *out, int n) { // n <= SND_BLOCK
+static void mix_block(float *out, int n, u64 period) { // n <= SND_BLOCK
     const u64 now = snd_now();
     memset(out, 0, (size_t)n * 2 * sizeof(float));
     atomic_fetch_add(&epoch, 1);
     const int top = atomic_load(&voice_top);
     for (int i = 0; i < top; i++) {
         SndVoice *v = atomic_load(&voices[i]);
-        if (v && atomic_load(&v->on)) voice_mix(v, out, n, now);
+        if (v && atomic_load(&v->on)) voice_mix(v, out, n, now, period);
     }
     atomic_fetch_add(&epoch, 1);
     const float g = atomic_load_explicit(&master, memory_order_relaxed);
@@ -343,7 +350,7 @@ static u64 run_clock(const Opening *opening, u64 longest) {
         }
         if (now > next + 200000000u) { atomic_fetch_add(&st_late, 1); next = now; } // tiến trình vừa bị dừng: bỏ quãng đó, không phát bù
         if (now < next) { sleep_until(next); continue; }
-        mix_block(out, SND_BLOCK);
+        mix_block(out, SND_BLOCK, period);
         if (wav >= 0) wav_write(out, SND_BLOCK);
         next += period;
     }
@@ -399,9 +406,10 @@ static u64 ring_tick(void) {
     if (adjust < -.02) adjust = -.02;
     if (adjust > .02) adjust = .02;
     const u64 w = atomic_load_explicit(&ring.written, memory_order_relaxed);
-    mix_block(ring.data + 2 * (w % RING_FRAMES), SND_BLOCK);
+    const u64 interval = (u64)(period * (1 + adjust));
+    mix_block(ring.data + 2 * (w % RING_FRAMES), SND_BLOCK, interval);
     atomic_store_explicit(&ring.written, w + SND_BLOCK, memory_order_release);
-    return (u64)(period * (1 + adjust));
+    return interval;
 }
 #endif
 

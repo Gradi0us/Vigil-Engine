@@ -68,7 +68,11 @@ struct GView { // lazy: cần quyền mà ảnh đang nén chưa có
 };
 struct GSamp { GObj o; Dev *d; VkSampler h; };
 typedef struct { u8 cls, dim, comp, dyn; bool written, counter; u16 reg, binding, count; u32 size; VkDescriptorType type; } Bind;
-struct GShader { GObj o; Dev *d; struct GShader *peer; u64 hash; bool listed; int stage; u32 id; VkShaderModule mod; VkDescriptorSetLayout dsl; Bind *b; int nb, ndyn; u32 in_mask, out_mask; u8 in_type[32]; bool xfb; u32 bytes; };
+typedef struct {
+    u32 max, vertices, stride[4], slots[4], count;
+    struct { u8 stream, slot, src, n; u32 off; } field[128];
+} SoLayout;
+struct GShader { GObj o; Dev *d; struct GShader *peer; u64 hash; bool listed; int stage; u32 id; VkShaderModule mod; VkDescriptorSetLayout dsl; Bind *b; int nb, ndyn; u32 in_mask, out_mask; u8 in_type[32]; bool xfb; u32 bytes; SoLayout *so; };
 typedef struct { // mọi thứ làm nên một pipeline, trừ phần trạng thái động
     u32 sh[5], vi, sample_mask; u8 topo, patch, samples, wire, clamp, a2c, logic, nrt; u32 zero_in; VkFormat rt[8], depth, stencil; struct { u8 on, src, dst, op, srca, dsta, opa, mask; } bl[8];
 } PKey;
@@ -76,7 +80,7 @@ typedef struct { GAttr a[NATTR]; int n; } Vi;
 static void ahead_add(GShader *g); static void ahead_del(GShader *g);
 typedef struct Pool { struct Pool *next; VkQueryPool h; int kind, used; _Atomic int live; u64 last; } Pool;
 typedef struct Seg { Pool *p; int i; _Atomic int refs; u64 batch; bool read; u64 r[11]; } Seg; // một đoạn query nằm gọn trong một pass
-struct GQuery { GObj o; Dev *d; int kind, stream; Seg **seg; int n, cap; bool active, ended; u64 batch; };
+struct GQuery { GObj o; Dev *d; int kind, stream; Seg **seg; int n, cap; bool active, ended; u64 batch, written, needed; };
 
 static u64 now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (u64)t.tv_sec * 1000000000ull + (u64)t.tv_nsec; }
 static u64 hash64(const void *p, size_t n) {
@@ -487,6 +491,43 @@ GShader *gshader_new(Dev *d, const Shader *s) {
     g->bytes = (u32)s->words * 4; ram_add(RAM_SHADER, g->bytes); // driver giữ một bản trong module
     g->hash = hash64(s->code, s->words * 4) ^ hash64(g->b, (size_t)g->nb * sizeof *g->b) * 3; ahead_add(g); return g;
 }
+bool gshader_is_so(const GShader *s) { return s && s->so; }
+GShader *gshader_so(Dev *d, Shader *s, const ShOpts *o) {
+    int stage = s->stage;
+    s->stage = SH_CS;
+    GShader *g = gshader_new(d, s);
+    s->stage = stage;
+    if (!g || !o->so_count) return g;
+    SoLayout *l = g->so = calloc(1, sizeof *l);
+    if (!l || o->so_count > 128 || stage != SH_GS) goto bad;
+    l->max = s->gs_max;
+    l->vertices = s->gs_out == 1 ? 1 : s->gs_out == 3 ? 2 : 3;
+    const SoField *a = o->so_decl;
+    for (u32 i = 0; i < o->so_count; i++) {
+        u32 slot = a[i].slot, stream = a[i].stream, n = a[i].count;
+        if (slot >= 4 || stream >= 4 || n > 4) goto bad;
+        u32 off = l->stride[slot];
+        l->stride[slot] += n * 4;
+        l->slots[stream] |= 1u << slot;
+        if (!a[i].name || !n) continue;
+        const ShElem *e = NULL;
+        for (int j = 0; j < s->out_n; j++)
+            if (s->out[j].stream == stream && s->out[j].index == a[i].index &&
+                !strcasecmp(s->out[j].name, a[i].name)) e = &s->out[j];
+        if (!e || !e->mask || e->reg >= 32) goto bad;
+        u32 first = __builtin_ctz(e->mask) + a[i].start;
+        if (first + n > 4) goto bad;
+        l->field[l->count++] = (typeof(l->field[0])){ stream, slot, e->reg * 4 + first, n, off };
+    }
+    for (int k = 0; k < 4; k++) if (o->so_stride[k]) {
+        if (o->so_stride[k] < l->stride[k]) goto bad;
+        l->stride[k] = o->so_stride[k];
+    }
+    return g;
+bad:
+    drop(g);
+    return NULL;
+}
 void gshader_free(GShader *s) { drop(s); }
 
 static void shadow_ram(GTex *t, int k, int sign) { const u32 m = (u32)k % t->t.mips; ram_add(RAM_TEXTURE, sign * (i64)((u64)host_slice(t, m) * mip(t->t.depth, m))); }
@@ -512,7 +553,7 @@ static void destroy(GObj *o) {
         free(v->bv); free(v->alt); drop(v->fix); drop(v->v.tex); drop(v->v.buf); drop(v->v.counter); drop(v->hidden); break; }
     case K_SAMP: ((GSamp *)o)->d->vkDestroySampler(((GSamp *)o)->d->h, ((GSamp *)o)->h, NULL); break;
     case K_SHADER: {
-        GShader *s = (GShader *)o; ahead_del(s); ram_add(RAM_SHADER, -(i64)s->bytes); if (s->mod) s->d->vkDestroyShaderModule(s->d->h, s->mod, NULL); free(s->b);
+        GShader *s = (GShader *)o; ahead_del(s); free(s->so); ram_add(RAM_SHADER, -(i64)s->bytes); if (s->mod) s->d->vkDestroyShaderModule(s->d->h, s->mod, NULL); free(s->b);
         pthread_mutex_lock(&life_mu); if (dead_n == dead_cap) { int cap = dead_cap ? dead_cap * 2 : 64; u32 *t = realloc(dead_ids, (size_t)cap * 4); if (t) { dead_ids = t; dead_cap = cap; } }
         if (dead_n < dead_cap) { dead_ids[dead_n++] = s->id; } pthread_mutex_unlock(&life_mu); shaders_dead++; break; }
     default: { GQuery *q = (GQuery *)o; for (int k = 0; k < q->n; k++) seg_drop(q->seg[k]); free(q->seg); }
@@ -1334,12 +1375,16 @@ static void seg_end(GCtx *g, int k) {
     g->seg[k] = NULL; if (k == SEG_SO || k > 3) g->d->vkCmdEndQueryIndexedEXT(cb_of(g, MAIN), s->p->h, (u32)s->i, k > 3 ? (u32)k - 3 : 0); else g->d->vkCmdEndQuery(cb_of(g, MAIN), s->p->h, (u32)s->i);
     seg_drop(s);
 }
-bool gfx_geometry_streams(Dev *d) {
-    if (!d->xfb) return false;
+bool gfx_so_compute(Dev *d) {
+    if (getenv("VIGIL_D11_SO_COMPUTE") || !d->xfb || !d->f.geometryShader) return true;
     VkPhysicalDeviceTransformFeedbackFeaturesEXT xfb = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT };
     VkPhysicalDeviceFeatures2 features = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &xfb };
     d->vkGetPhysicalDeviceFeatures2(d->phys, &features);
-    return xfb.transformFeedback && xfb.geometryStreams;
+    VkPhysicalDeviceTransformFeedbackPropertiesEXT p = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_PROPERTIES_EXT };
+    VkPhysicalDeviceProperties2 props = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &p };
+    d->vkGetPhysicalDeviceProperties2(d->phys, &props);
+    return !xfb.transformFeedback || !xfb.geometryStreams || !p.transformFeedbackQueries ||
+           p.maxTransformFeedbackStreams < 4 || p.maxTransformFeedbackBuffers < 4;
 }
 GQuery *gquery_new(Dev *d, int kind) { GQuery *q = obj_new(sizeof *q, K_QUERY); if (q) { q->d = d; q->kind = kind & 255; q->stream = kind >> 8 & 3; } return q; }
 void gquery_free(GQuery *q) { drop(q); }
@@ -1445,7 +1490,10 @@ void gfx_so(GCtx *g, GBuf *const *b, const u64 *off, int n) {
     n = n < 0 ? 0 : MIN(n, 4); if (g->rec) { for (int k = 0; k < n; k++) keep(g, b[k]); Op *o = rec(g, OP_SO, 64); o->n = n; for (int k = 0; k < n; k++) { ((void **)(o + 1))[k] = b[k]; ((u64 *)(o + 1))[4 + k] = off ? off[k] : 0; } return; }
     if (g->pass.so) end_pass(g);
     for (int k = 0; k < 4; k++) {
-        GBuf *x = k < n ? b[k] : NULL; swap_ref(&g->s.so[k], x); if (!x || !g->d->xfb) continue;
+        GBuf *x = k < n ? b[k] : NULL; swap_ref(&g->s.so[k], x);
+        if (!x) continue;
+        if (!off || off[k] != ~0ull) x->so_bytes = off ? off[k] : 0;
+        if (!g->d->xfb) continue;
         if (!x->so_count) { u32 zero[4] = { 0 }; x->so_count = gbuf_new(g->d, 16, G_SO | G_INDIRECT, G_DEFAULT, zero); }
         u32 at = off ? (u32)off[k] : 0; if (off && off[k] == ~0ull) continue;
         if (x->so_count) gfx_update_buf(g, x->so_count, 0, 4, &at);
@@ -1526,7 +1574,7 @@ static bool hungry(GCtx *g) { // GPU đã làm xong mọi lô trước mà lô n
     opt_count(OPT_SYNC_BATCH, 0); return true;
 }
 static bool draw_ready(GCtx *g, bool indexed, GBuf *ind) {
-    State *s = &g->s; if (!s->sh[SH_VS] || g->dead || (indexed && !s->ib)) return false;
+    State *s = &g->s; if (gshader_is_so(s->sh[SH_GS]) || !s->sh[SH_VS] || g->dead || (indexed && !s->ib)) return false;
     if (g->pass.open && (g->dirty & D_TARGETS)) {
         if (pass_fits(g)) { g->dirty = (g->dirty & ~(u32)D_TARGETS) | D_PIPE | D_DEPTH; if (g->pass.guess >= 0 && !g->pass.grown) { bool same = g->s.ds == g->pass.ds && g->s.nrt == g->pass.nrt; for (int k = 0; k < 8 && same; k++) same = g->s.rt[k] == g->pass.rt[k]; g->pass.grown = same; } }
         else { if (g->pass.split) guess_learn(g); end_pass(g); }
@@ -1568,13 +1616,136 @@ static bool draw_ready(GCtx *g, bool indexed, GBuf *ind) {
     }
     seg_begin(g, SEG_OCC); seg_begin(g, SEG_STAT); g->st.draws++; g->batch_draws++; return true;
 }
+// Mỗi điểm có một vùng riêng. Thu theo thứ tự IA vì thứ tự chạy nhóm không cố định.
+static void so_collect(GCtx *g, const SoLayout *l, const u32 *row) {
+    const u32 *prev[4][2] = { 0 };
+    u32 length[4] = { 0 };
+    for (u32 i = 0; i < MIN(row[2], l->max); i++) {
+        const u32 *v = row + (i + 1) * SO_WORDS;
+        u32 stream = v[0] & 3, slots = l->slots[stream];
+        if (!slots) continue;
+        if (v[0] & 4) length[stream] = 0;
+        const u32 *tri[3] = { prev[stream][0], prev[stream][1], v };
+        prev[stream][0] = tri[1]; prev[stream][1] = v;
+        if (++length[stream] < l->vertices) continue;
+        if (l->vertices == 3 && !(length[stream] & 1)) { const u32 *tmp = tri[0]; tri[0] = tri[1]; tri[1] = tmp; }
+        bool fits = true;
+        for (int k = 0; k < 4; k++) if (slots & (1u << k)) {
+            GBuf *b = g->s.so[k];
+            if (!b || b->so_bytes + (u64)l->stride[k] * l->vertices > b->size) fits = false;
+        }
+        int q = stream ? 3 + stream : SEG_SO;
+        for (int k = 0; k < g->nact[q]; k++) {
+            g->act[q][k]->needed++;
+            if (fits) g->act[q][k]->written++;
+        }
+        if (!fits) continue;
+        for (u32 j = 3 - l->vertices; j < 3; j++) {
+            for (u32 k = 0; k < l->count; k++) {
+                const typeof(l->field[0]) *f = l->field + k;
+                if (f->stream != stream) continue;
+                GBuf *b = g->s.so[f->slot];
+                gfx_update_buf(g, b, b->so_bytes + f->off, f->n * 4, tri[j] + 4 + f->src);
+            }
+            for (int k = 0; k < 4; k++) if (slots & (1u << k)) g->s.so[k]->so_bytes += l->stride[k];
+        }
+    }
+}
+static bool so_inputs(GCtx *g, u32 *data, u32 stride, u32 count, u32 start, u32 instance, u32 first_inst, bool indexed, i32 base) {
+    State *s = &g->s;
+    void *indices = NULL;
+    if (indexed && (!s->ib || !gfx_map_buf(g, s->ib, 0, false, &indices))) return false;
+    for (u32 i = 0; i < count; i++) {
+        u32 *r = data + 1 + i * stride;
+        u32 v = start + i;
+        if (indices) {
+            u32 size = s->ib_type == VK_INDEX_TYPE_UINT32 ? 4 : 2, index = 0;
+            if (s->ib_off <= s->ib->size && v < (s->ib->size - s->ib_off) / size)
+                memcpy(&index, (u8 *)indices + s->ib_off + (u64)size * v, size);
+            v = index + base;
+        }
+        r[3] = v;
+        if (indices) r[0] = v - base;
+    }
+    if (indices) gfx_unmap_buf(g, s->ib);
+    for (int k = 0; k < s->nattr; k++) {
+        GAttr a = s->attr[k];
+        if (a.loc >= 32 || a.slot >= NVB) return false;
+        VbBind vb = s->vb[a.slot];
+        if (!vb.b || vb.off >= vb.b->size) continue;
+        void *p;
+        if (!gfx_map_buf(g, vb.b, 0, false, &p)) return false;
+        for (u32 i = 0; i < count; i++) {
+            u32 *r = data + 1 + i * stride;
+            u64 off = vb.off + a.off + (u64)vb.stride * (a.instance ? first_inst + (a.step ? instance / a.step : 0) : r[3]);
+            u32 *out = r + 4 + 4*a.loc;
+            if (a.fmt >= VK_FORMAT_R32_UINT && a.fmt <= VK_FORMAT_R32G32B32A32_SFLOAT) {
+                u32 bytes = 4 * (1 + (a.fmt - VK_FORMAT_R32_UINT) / 3);
+                out[3] = (a.fmt - VK_FORMAT_R32_UINT) % 3 == 2 ? 0x3f800000 : 1;
+                if (off <= vb.b->size && bytes <= vb.b->size - off) memcpy(out, (u8 *)p + off, bytes);
+            } else if (a.fmt == VK_FORMAT_R8G8B8A8_UNORM && off <= vb.b->size && vb.b->size - off >= 4) {
+                for (int j = 0; j < 4; j++) { float x = ((u8 *)p)[off+j] / 255.f; memcpy(out+j, &x, 4); }
+            }
+        }
+        gfx_unmap_buf(g, vb.b);
+    }
+    return true;
+}
+static void so_draw(GCtx *g, u32 n, u32 inst, u32 first, u32 first_inst, bool indexed, i32 base) {
+    State *s = &g->s;
+    const SoLayout *l = s->sh[SH_GS]->so;
+    if (!n || !s->nso || !s->sh[SH_VS] || s->sh[SH_VS]->stage != SH_CS || s->topo != VK_PRIMITIVE_TOPOLOGY_POINT_LIST) return;
+    u32 stride = (l->max + 1) * SO_WORDS;
+    u32 limit = MIN(8192u, (MIN(8388608u, g->d->props.limits.maxStorageBufferRange) - 4) / (4 * stride));
+    if (!limit) return;
+    for (u32 j = 0; j < inst; j++) for (u32 at = 0; at < n;) {
+        u32 count = MIN(n - at, limit), bytes = 4 * (1 + count * stride);
+        u32 *data = calloc(1, bytes);
+        if (!data) return;
+        data[0] = stride;
+        for (u32 i = 0; i < count; i++) {
+            u32 *row = data + 1 + i * stride;
+            row[0] = at + i; row[1] = j;
+        }
+        if (!so_inputs(g, data, stride, count, first + at, j, first_inst, indexed, base)) { free(data); return; }
+        for (u32 i = 0; i < count; i++) data[1 + i * stride + 3] = at + i;
+        GBuf *buf = gbuf_new(g->d, bytes, G_UAV, G_DEFAULT, data);
+        free(data);
+        if (!buf) return;
+        GView *view = gview_new(g->d, &(GViewDesc){ .buf = buf, .size = bytes }, G_UAV);
+        if (!view) { drop(buf); return; }
+        State saved = *s;
+        s->uav[1][0] = view;
+        for (int k = 0; k < 2; k++) {
+            int stage = k ? SH_GS : SH_VS;
+            s->sh[SH_CS] = s->sh[stage];
+            memcpy(s->cb[SH_CS], s->cb[stage], sizeof s->cb[stage]);
+            memcpy(s->srv[SH_CS], s->srv[stage], sizeof s->srv[stage]);
+            memcpy(s->samp[SH_CS], s->samp[stage], sizeof s->samp[stage]);
+            g->dset |= 1u << SH_CS;
+            gfx_dispatch(g, count, 1, 1);
+        }
+        *s = saved;
+        g->dset |= 1u << SH_CS;
+        drop(view);
+        void *p;
+        if (gfx_map_buf(g, buf, 0, false, &p)) {
+            for (u32 i = 0; i < count; i++) so_collect(g, l, (u32 *)p + 1 + i * stride);
+            gfx_unmap_buf(g, buf);
+        }
+        drop(buf);
+        at += count;
+    }
+}
 void gfx_draw(GCtx *g, u32 n, u32 inst, u32 first, u32 first_inst) {
     if (g->rec) { Op *o = rec(g, OP_DRAW, 0); o->u[0] = n; o->u[1] = inst; o->u[2] = first; o->u[3] = first_inst; return; }
+    if (gshader_is_so(g->s.sh[SH_GS])) { so_draw(g, n, inst, first, first_inst, false, 0); return; }
     if (n && inst && draw_ready(g, false, NULL)) g->d->vkCmdDraw(cb_of(g, MAIN), n, inst, first, first_inst);
 }
 void gfx_draw_indexed(GCtx *g, u32 n, u32 inst, u32 first, i32 base, u32 first_inst) {
     if (g->rec) { Op *o = rec(g, OP_DRAWI, 0); o->u[0] = n; o->u[1] = inst; o->u[2] = first; o->u[3] = (u32)base; o->u[4] = first_inst; return; }
     if (g->s.ib) { u64 room = g->s.ib->size > g->s.ib_off ? (g->s.ib->size - g->s.ib_off) / (g->s.ib_type == VK_INDEX_TYPE_UINT32 ? 4 : 2) : 0; if (first >= room) return; n = (u32)MIN((u64)n, room - first); }
+    if (gshader_is_so(g->s.sh[SH_GS])) { so_draw(g, n, inst, first, first_inst, true, base); return; }
     if (n && inst && draw_ready(g, true, NULL)) g->d->vkCmdDrawIndexed(cb_of(g, MAIN), n, inst, first, base, first_inst);
 }
 void gfx_draw_indirect(GCtx *g, GBuf *b, u64 off, bool indexed) {
@@ -2130,6 +2301,7 @@ void gfx_query_begin(GCtx *g, GQuery *q) {
     if (q->active) { seg_end(g, k); act_remove(g, q, k); }
     if ((k == SEG_SO || k > 3) && g->pass.so) so_stop(g); // đang ghi stream output: lần vẽ sau mở lại, lúc đó truy vấn mới được bật
     seg_end(g, k); for (int j = 0; j < q->n; j++) seg_drop(q->seg[j]);
+    q->written = q->needed = 0;
     q->n = 0; q->ended = false; q->batch = g->l->cur;
     if (g->nact[k] == g->cact[k]) { int cap = g->cact[k] ? g->cact[k] * 2 : 8; GQuery **t = realloc(g->act[k], (size_t)cap * sizeof *t); if (!t) return; g->act[k] = t; g->cact[k] = cap; }
     g->act[k][g->nact[k]++] = hold(q); q->active = true;
@@ -2151,6 +2323,7 @@ bool gfx_query_get(GCtx *g, GQuery *q, bool flush, u64 out[16]) {
     if (g->dead) return true;
     if (q->batch >= g->l->cur) { if (flush) gfx_flush(g); if (q->batch >= g->l->cur) return q->kind == Q_EVENT && !g->open && !g->nclr; }
     if (q->batch > g->l->done) { line_poll(g->l); if (q->batch > g->l->done) return false; }
+    if (q->kind == Q_SO) { out[0] = q->written; out[1] = q->needed; }
     if (q->kind == Q_EVENT) { out[0] = 1; return true; }
     Dev *d = g->d; static const u8 words[] = { 1, 11, 2, 1 };
     for (int j = 0; j < q->n; j++) {

@@ -186,7 +186,7 @@ typedef struct { u32 ver, flags; u32 np, nr, ns; RsParam *p; RsRange *r; u32 (*s
 typedef struct Root { Com o; Key key; RootDesc d; u32 want, nspill, block; _Atomic int used; u32 push_size; VkPipelineLayout layout; VkDescriptorSetLayout statics; VkDescriptorPool pool; VkDescriptorSet set; } Root;
 typedef struct Pipe { struct Pipe *next; Key key; VkPipeline h; _Atomic int refs, state; struct Build *job; } Pipe; // pipeline Vulkan thật; nhiều PSO giống hệt nhau dùng chung một cái. state: xem P_*
 enum { P_WAIT, P_BUSY, P_READY, P_BAD };
-typedef struct Pso { Com o; Root *root; Pipe *pp; bool compute, uav, mesh; u32 local_reg, stages; u32 nrt; bool depth; u32 topo_type, patch; bool cut, bounds, so; u32 so_stride[4]; VkFormat rt[8], ds; } Pso;
+typedef struct Pso { Com o; Root *root; Pipe *pp; bool compute, uav, mesh; u32 local_reg, stages; u32 nrt; bool depth; u32 topo_type, patch; bool cut, bounds, so; u32 so_stride[4]; VkFormat rt[8], ds; u32 threads; bool discard; } Pso;
 typedef struct Sig { Com o; u32 stride, kind, off; Root *root; u32 npat, pat[16][4]; bool wide; u64 generated; u32 stages, nargs, args[32][4]; } Sig; // wide: có đổi vertex, index buffer hay địa chỉ root: CPU tự đọc tham số rồi gọi từng lệnh. // pat: {chỗ trong tham số gián tiếp, tham số root, ô đầu, số ô} tính bằng dword
 typedef struct Blob { Com o; u64 n; u8 *p; } Blob;
 typedef struct Deser { Com o; void *d10, *d11; u32 ver; } Deser;
@@ -1157,14 +1157,14 @@ static u32 pso_graphics(Device *dev, const PsoDesc *in, Pso **out) {
     B->di = VKS(VkPipelineVertexInputDivisorStateCreateInfoEXT, PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_EXT), .vertexBindingDivisorCount = ndv, .pVertexBindingDivisors = dv };
     B->vi = VKS(VkPipelineVertexInputStateCreateInfo, PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO), .pNext = ndv ? &B->di : NULL, .vertexBindingDescriptionCount = nb, .pVertexBindingDescriptions = bd, .vertexAttributeDescriptionCount = na, .pVertexAttributeDescriptions = at };
     static const VkPrimitiveTopology topo[5] = { VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_PRIMITIVE_TOPOLOGY_POINT_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_LIST, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_PRIMITIVE_TOPOLOGY_PATCH_LIST };
-    bool tess = mod[1] && mod[2]; p->topo_type = tess ? 4 : g->topo <= 4 ? g->topo : 3; p->patch = tess ? MAX(sh[1]->cp_in, 1u) : 0; p->cut = g->cut != 0; p->so = g->so.n && v->xfb; for (u32 k = 0; k < 4 && k < g->so.ns && g->so.stride; k++) p->so_stride[k] = g->so.stride[k];
+    bool tess = mod[1] && mod[2]; p->topo_type = tess ? 4 : g->topo <= 4 ? g->topo : 3; p->patch = tess ? MAX(sh[1]->cp_in, 1u) : 0; p->cut = g->cut != 0; p->so = g->so.n && v->xfb; p->discard = p->so && g->so.raster == ~0u; for (u32 k = 0; k < 4 && k < g->so.ns && g->so.stride; k++) p->so_stride[k] = g->so.stride[k];
     B->ia = VKS(VkPipelineInputAssemblyStateCreateInfo, PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO), .topology = topo[p->topo_type] };
     B->ts = VKS(VkPipelineTessellationStateCreateInfo, PIPELINE_TESSELLATION_STATE_CREATE_INFO), .patchControlPoints = MAX(p->patch, 1u) };
     B->origin = VKS(VkPipelineTessellationDomainOriginStateCreateInfo, PIPELINE_TESSELLATION_DOMAIN_ORIGIN_STATE_CREATE_INFO), .domainOrigin = VK_TESSELLATION_DOMAIN_ORIGIN_UPPER_LEFT }; B->ts.pNext = &B->origin;
     B->vp = VKS(VkPipelineViewportStateCreateInfo, PIPELINE_VIEWPORT_STATE_CREATE_INFO) };
     const RasterDesc *r = &g->rs;
     B->dc = VKS(VkPipelineRasterizationDepthClipStateCreateInfoEXT, PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT), .depthClipEnable = r->clip != 0 };
-    B->rs = VKS(VkPipelineRasterizationStateCreateInfo, PIPELINE_RASTERIZATION_STATE_CREATE_INFO), .pNext = v->depth_clip ? &B->dc : NULL, .depthClampEnable = v->f.depthClamp && (v->depth_clip || !r->clip), .rasterizerDiscardEnable = p->so && g->so.raster == ~0u, .polygonMode = r->fill == 2 && v->f.fillModeNonSolid ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL,
+    B->rs = VKS(VkPipelineRasterizationStateCreateInfo, PIPELINE_RASTERIZATION_STATE_CREATE_INFO), .pNext = v->depth_clip ? &B->dc : NULL, .depthClampEnable = v->f.depthClamp && (v->depth_clip || !r->clip), .rasterizerDiscardEnable = p->discard, .polygonMode = r->fill == 2 && v->f.fillModeNonSolid ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL,
         .cullMode = r->cull == 2 ? VK_CULL_MODE_FRONT_BIT : r->cull == 3 ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE, .frontFace = r->ccw ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE, .depthBiasEnable = r->bias || r->slope != 0, .depthBiasConstantFactor = (float)r->bias, .depthBiasClamp = v->f.depthBiasClamp ? r->clamp : 0, .depthBiasSlopeFactor = r->slope, .lineWidth = 1 };
     B->mask[0] = g->mask; B->ms = VKS(VkPipelineMultisampleStateCreateInfo, PIPELINE_MULTISAMPLE_STATE_CREATE_INFO), .rasterizationSamples = (VkSampleCountFlagBits)g->samples, .pSampleMask = B->mask, .alphaToCoverageEnable = g->blend.a2c != 0, .sampleShadingEnable = sh[4]->sample_rate && v->f.sampleRateShading, .minSampleShading = 1 };
     const DxFmt *zf = g->dsv ? dx_format(g->dsv) : NULL; VkFormat zv = zf ? (zf->depth ? zf->depth : zf->vk) : VK_FORMAT_UNDEFINED; VkImageAspectFlags za = zv ? fmt_aspect(zv) : 0; if (za & VK_IMAGE_ASPECT_COLOR_BIT) { zv = VK_FORMAT_UNDEFINED; za = 0; }
@@ -1194,6 +1194,7 @@ static u32 pso_compute(Device *dev, void *root, const Code *cs, Pso **out) {
     Pso *p = com_new(sizeof *p, K_PSO, dev); if (!p) return E_OUTOFMEMORY;
     p->compute = true; p->root = root_for(dev, root, cs); if (!p->root) { com_put(p); return E_INVALIDARG; }
     Build *b = calloc(1, sizeof *b); if (!b) { com_put(p); return E_OUTOFMEMORY; } b->dev = dev; b->pso = p; b->own = !opt_on(OPT_GPU_DEDUP); Key key = p->root->key; key.b ^= 0xC5; Mod *m = shader_make(dev, cs, p->root, NULL, false, SH_CS, 0, 0, &key); if (!m) { free(b); com_put(p); return E_INVALIDARG; }
+    p->threads = m->s.local[0] * m->s.local[1] * m->s.local[2];
     b->mod[b->nmod++] = m; b->ci = VKS(VkComputePipelineCreateInfo, COMPUTE_PIPELINE_CREATE_INFO), .stage = VKS(VkPipelineShaderStageCreateInfo, PIPELINE_SHADER_STAGE_CREATE_INFO), .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m->m, .pName = "main" }, .layout = p->root->layout }; return pso_finish(b, key, out);
 }
 static u32 pso_give(u32 e, Pso *p, const Guid *iid, void **out) { if (e) { if (out) *out = NULL; return e; } if (!out) { com_put(p); return 1; } return com_give(p, iid, out); } // out NULL: chỉ kiểm, S_FALSE
@@ -1282,6 +1283,8 @@ typedef struct List {
    
     u8 *rp_rt; u32 rp_n; struct { u32 type; Res *src, *dst; u32 fmt, n; u32 sub[16][2]; } rp_end[8]; // BeginRenderPass
     u32 over[2][1024]; // giá trị của hằng root tràn
+    struct { QHeap *q; u32 at; u64 value[11]; } soft_stat[16];
+    u32 nstats;
 } List;
 // ExecuteIndirect đổi vertex, index buffer hay địa chỉ root: Vulkan không có lệnh nào như vậy. Cắt command buffer tại đó; tới lượt chạy thì nộp phần trước, chờ GPU nếu tham số do GPU ghi, đọc tham số, ghi các lệnh vào một command buffer riêng rồi mới nộp phần sau.
 typedef struct Hole { struct Hole *next; _Atomic int refs; VkCommandBuffer before; Sig *sig; u32 most; Res *b, *cr; u64 off, coff; bool wait; List s; } Hole; // s: trạng thái của danh sách lúc gọi
@@ -1727,6 +1730,37 @@ static void push_set(List *l, int k, u32 at, const void *p, u32 n) { // at: byte
     memcpy(to, p, n); l->push_lo[k] = MIN(l->push_lo[k], at); l->push_hi[k] = MAX(l->push_hi[k], at + n); l->push_dirty[k] = true;
 }
 static void set_vb(List *l, Vb *x, u64 va, u32 size, u32 stride) { u64 off = 0; Res *r = va_find(l->o.dev, va, &off); *x = (Vb){ r ? (u64)r->buf : 0, off, r ? (u32)MIN((u64)size, r->size - off) : 0, stride, r != NULL }; }
+static u32 ia_primitives(u32 topo, u32 n) {
+    switch (topo) {
+    case 1: return n;
+    case 2: return n / 2;
+    case 3: return n ? n - 1 : 0;
+    case 4: return n / 3;
+    case 5: return n > 2 ? n - 2 : 0;
+    case 10: return n / 4;
+    case 11: return n > 3 ? n - 3 : 0;
+    case 12: return n / 6;
+    case 13: return n >= 6 ? n / 2 - 2 : 0;
+    default: return topo >= 33 && topo <= 64 ? n / (topo - 32) : 0;
+    }
+}
+static void count_dispatch(List *l, u64 x, u64 y, u64 z) {
+    if (!l->cond) for (u32 k = 0; k < l->nstats; k++) l->soft_stat[k].value[10] += x * y * z * l->pso->threads;
+}
+static void count_draw(List *l, u32 n, u64 instances) {
+    if (!l->nstats || l->cond) return;
+    const u64 prim = ia_primitives(l->topo, n) * instances;
+    for (u32 k = 0; k < l->nstats; k++) {
+        u64 *v = l->soft_stat[k].value;
+        v[0] += n * instances;
+        v[1] += prim;
+        v[2] += n * instances;
+        if (!(l->pso->stages & VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT)) {
+            if (l->pso->stages & VK_SHADER_STAGE_GEOMETRY_BIT) v[3] += prim;
+            else if (!l->pso->discard) v[5] += prim;
+        }
+    }
+}
 static void exec(List *l, int op, const u64 *a, const void *data, u32 n) {
     VKL;
     switch (op) {
@@ -1744,9 +1778,11 @@ static void exec(List *l, int op, const u64 *a, const void *data, u32 n) {
         else warn("đặt tham số root %u sai loại hoặc quá cỡ", i);
         break;
     }
-    case C_DRAW: if (a[0] && a[1] && prep_draw(l, false)) v->vkCmdDraw(l->cb, (u32)a[0], (u32)a[1], (u32)a[2], (u32)a[3]); break;
-    case C_DRAWI: if (a[0] && a[1] && prep_draw(l, true)) v->vkCmdDrawIndexed(l->cb, (u32)a[0], (u32)a[1], (u32)a[2], (i32)a[3], (u32)a[4]); break;
-    case C_DISPATCH: { MARK("tinh", 0, 0); const u32 *m = v->props.limits.maxComputeWorkGroupCount; if (a[0] && a[1] && a[2] && a[0] <= m[0] && a[1] <= m[1] && a[2] <= m[2] && prep_dispatch(l)) v->vkCmdDispatch(l->cb, (u32)a[0], (u32)a[1], (u32)a[2]); break; }
+    case C_DRAW: if (a[0] && a[1] && prep_draw(l, false)) { count_draw(l, a[0], a[1]); v->vkCmdDraw(l->cb, (u32)a[0], (u32)a[1], (u32)a[2], (u32)a[3]); } break;
+    case C_DRAWI: if (a[0] && a[1] && prep_draw(l, true)) { count_draw(l, a[0], a[1]); v->vkCmdDrawIndexed(l->cb, (u32)a[0], (u32)a[1], (u32)a[2], (i32)a[3], (u32)a[4]); } break;
+    case C_DISPATCH: { MARK("tinh", 0, 0); const u32 *m = v->props.limits.maxComputeWorkGroupCount; if (a[0] && a[1] && a[2] && a[0] <= m[0] && a[1] <= m[1] && a[2] <= m[2] && prep_dispatch(l)) {
+        count_dispatch(l, a[0], a[1], a[2]);
+        v->vkCmdDispatch(l->cb, (u32)a[0], (u32)a[1], (u32)a[2]); } break; }
     case C_INDIRECT: indirect(l, a); break;
     case C_MESH: if (a[0] && a[1] && a[2] && l->pso && l->pso->mesh && prep_draw(l, false)) l->o.dev->mesh_draw(l->cb, (u32)a[0], (u32)a[1], (u32)a[2]); break;
     case C_HEAPS: if (l->heap[0] == (DHeap *)a[0] && l->heap[1] == (DHeap *)a[1] && opt_on(OPT_GPU_DEDUP)) { l->dup++; break; } l->heap[0] = (DHeap *)a[0]; l->heap[1] = (DHeap *)a[1]; l->set_dirty[0] = l->set_dirty[1] = true; break;
@@ -2075,9 +2111,14 @@ F(cl_ResourceBarrier) {
 }
 
 // ---- truy vấn, vị ngữ, stream output, render pass ----
-static bool query_ok(QHeap *q, u32 i) { return q && q->pool && i < q->n; }
+static bool query_ok(QHeap *q, u32 i) { return q && (q->pool || q->sum) && i < q->n; }
 F(cl_BeginQuery) {
     DIRECT; List *l = L; VKL; QHeap *q = as(P(void, 1), K_QHEAP); u32 t = U32(2), i = U32(3); if (!query_ok(q, i) || t == 2) return 0;
+    if (!q->pool) {
+        if (l->nstats == COUNT(l->soft_stat)) { l->bad = true; return 0; }
+        l->soft_stat[l->nstats++] = (typeof(l->soft_stat[0])){ .q = q, .at = i };
+        return 0;
+    }
     if (t < 2 && q->vk == VK_QUERY_TYPE_OCCLUSION) { bool old = ask_seen(l, q, i, 1); MARK("hoi mo", i, (u32)old << 1 | l->ask_off); if (!old && !l->ask_off && opt_on(OPT_GPU_ASK)) { l->ask = q; l->ask_at = i; l->ask_exact = t == 0 && v->f.occlusionQueryPrecise; return 0; } if (!old) ask_note(l, q, i, 1, false); }
     outside_at(l, __LINE__, CUT_QUERY); if (l->asking>=COUNT(l->active)) { l->bad=true; return 0; }
     l->active[l->asking++]=(ActiveQuery){q,i,t,NULL}; v->vkCmdResetQueryPool(l->cb, q->pool, i, 1);
@@ -2086,6 +2127,19 @@ F(cl_BeginQuery) {
 F(cl_EndQuery) {
     if (L->ask && L->ask == as(P(void, 1), K_QHEAP) && L->ask_at == U32(3)) { QHeap *w = L->ask; w->used[L->ask_at] = 1; if (ask_end(L)) return 0; }
     DIRECT; List *l = L; QHeap *q = as(P(void, 1), K_QHEAP); u32 i = U32(3); if (!query_ok(q, i)) return 0; MARK("hoi", q->vk, l->in_pass);
+    if (!q->pool) {
+        VKL;
+        for (u32 k = 0; k < l->nstats; k++) if (l->soft_stat[k].q == q && l->soft_stat[k].at == i) {
+            outside_at(l, __LINE__, CUT_QUERY);
+            full_barrier(v, l->cb);
+            v->vkCmdUpdateBuffer(l->cb, q->sum->buf, (u64)i * 88, 88, l->soft_stat[k].value);
+            full_barrier(v, l->cb);
+            l->soft_stat[k] = l->soft_stat[--l->nstats];
+            return 0;
+        }
+        l->bad = true;
+        return 0;
+    }
     if (q->vk == VK_QUERY_TYPE_TIMESTAMP && opt_on(OPT_GPU_ASK)) { // GPU theo ô làm cả pass một lượt nên mốc giữa pass cũng chỉ có nghĩa là "lúc pass xong"; cắt pass để lấy nó thì phải ghi ra và nạp lại cả đích
         q->used[i] = 1; if (l->in_pass && l->nlate == (int)COUNT(l->late)) end_pass_at(l, __LINE__, CUT_QUERY); if (!l->in_pass) { stamp(l, q, i); return 0; } l->late[l->nlate].q = q; l->late[l->nlate].n = 0; l->late[l->nlate++].at = i; opt_count(OPT_GPU_ASK, 1); return 0; }
     outside_at(l, __LINE__, CUT_QUERY); q->used[i] = 1;
@@ -2159,7 +2213,7 @@ static void rec_free(List *l) { for (Rec *r = l->rec, *n; r; r = n) { n = r->nex
 static u32 list_open(List *l, Alloc *a, Pso *pso) {
     l->stats = l->o.dev->stats; l->tile = opt_on(OPT_GPU_TILE);
     if (l->stats) { l->prev_w = l->prev_h = 0; l->tally = (TileStats){ 0 }; memset(l->previous, 0, sizeof l->previous); memset(l->stored, 0, sizeof l->stored); }
-    list_state(l, pso); l->al = a; rec_free(l); holes_drop(l); unit_orphan(l->o.dev, l->mine, l->nmine); l->nmine = 0; l->asking = 0; l->ask = NULL; l->nseen = l->nlate = 0; l->ask_off = false; l->front = VK_NULL_HANDLE; l->bundle = l->type == 1; if (l->bundle) { l->open = true; if (pso) CMD(l, C_PSO, NULL, 0, (u64)pso); return D3D_OK; }
+    list_state(l, pso); l->al = a; rec_free(l); holes_drop(l); unit_orphan(l->o.dev, l->mine, l->nmine); l->nmine = 0; l->nstats = 0; l->asking = 0; l->ask = NULL; l->nseen = l->nlate = 0; l->ask_off = false; l->front = VK_NULL_HANDLE; l->bundle = l->type == 1; if (l->bundle) { l->open = true; if (pso) CMD(l, C_PSO, NULL, 0, (u64)pso); return D3D_OK; }
     if (!cb_next(l)) return E_OUTOFMEMORY;
     l->open = true; return D3D_OK;
 }
@@ -2361,8 +2415,13 @@ F(dev_GetCopyableFootprints) {
     return 0;
 }
 F(dev_CreateQueryHeap) {
-    Device *dev = P(Device, 0); VKD; const u32 *d = P(u32, 1); if (!d || !d[1] || d[1] > 1 << 20) return E_INVALIDARG; static const u8 kind[6] = { 0, 1, 2, 3, 0, 1 }; if (d[0] > 5 || d[0] == 4) return E_INVALIDARG; int k = kind[d[0]]; bool blind = (k == 2 && !v->f.pipelineStatisticsQuery) || (k == 3 && !v->xfb); // GPU không đếm được: vẫn tạo như Windows, mọi số đếm là 0
+    Device *dev = P(Device, 0); VKD; const u32 *d = P(u32, 1); if (!d || !d[1] || d[1] > 1 << 20) return E_INVALIDARG; static const u8 kind[6] = { 0, 1, 2, 3, 0, 1 }; if (d[0] > 5 || d[0] == 4) return E_INVALIDARG; int k = kind[d[0]]; bool blind = (k == 2 && (!v->f.pipelineStatisticsQuery || getenv("VIGIL_D12_CPU_STATS"))) || (k == 3 && !v->xfb);
     QHeap *q = com_new(sizeof *q, K_QHEAP, dev); if (!q) return E_OUTOFMEMORY; q->type = d[0]; q->n = d[1]; q->used = calloc(1, q->n); q->vk = k == 0 ? VK_QUERY_TYPE_OCCLUSION : k == 1 ? VK_QUERY_TYPE_TIMESTAMP : k == 2 ? VK_QUERY_TYPE_PIPELINE_STATISTICS : VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT;
+    if (blind && k == 2) {
+        q->sum = buf_make(dev, (u64)q->n * 88, 1);
+        if (!q->sum || !q->used) { com_put(q); return E_OUTOFMEMORY; }
+        memset(q->used, 2, q->n);
+    }
     VkQueryPoolCreateInfo i = VKS(VkQueryPoolCreateInfo, QUERY_POOL_CREATE_INFO), .queryType = q->vk, .queryCount = q->n, .pipelineStatistics = k == 2 ? 0x7FF : 0 }; if (!q->used || (!blind && v->vkCreateQueryPool(v->h, &i, NULL, &q->pool))) { com_put(q); return E_OUTOFMEMORY; } return com_give(q, P(Guid, 2), P(void *, 3));
 }
 F(dev_CreateCommandSignature) {
