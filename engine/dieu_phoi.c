@@ -620,6 +620,7 @@ static void ab_frame(double ms) { // giữ mu
             fprintf(stderr, "AB vòng %d: tắt %.2f ms cpu %.2f | bật %.2f ms cpu %.2f | vòng này %+.1f%% | chung %+.1f%% ± %.1f\n", ab.rounds, ab.all[0] / (double)ab.all_c[0], ab.all_cpu[0] / (double)ab.all_c[0],
                     ab.all[1] / (double)ab.all_c[1], ab.all_cpu[1] / (double)ab.all_c[1], g * 100, m * 100, dev * 200);
         }
+        if (cs_samples) { fprintf(stderr, "AB khung %llu\n", (unsigned long long)sum.n); opt_counters(stderr); }
         memset(ab.ms, 0, sizeof ab.ms); memset(ab.cpu, 0, sizeof ab.cpu); memset(ab.c, 0, sizeof ab.c);
     }
     ab_set(ab.part == 1 || ab.part == 2);

@@ -152,7 +152,7 @@ if command -v python3 > /dev/null; then # so từng dòng với bản ghi trên 
         PYTHONUTF8=1 python3 ../tools/so_that.py so tests/that/windows.txt "$T/that.$k.txt" tests/that/biet.txt $TRAN > "$T/that.$k.lech" && ok "that $k: $(tail -1 "$T/that.$k.lech")" || no "that $k: $(tail -1 "$T/that.$k.lech")"
     done
 fi
-VIGIL_STATS=1 VIGIL_OPT="cpu.trabam=1;cpu.dichphu=1" timeout 120 $A "$G/threads.exe" cs_order > "$T/dichphu.out" 2> "$T/dichphu.err" &&
+VIGIL_STATS=1 VIGIL_DEM=1 VIGIL_OPT="cpu.trabam=1;cpu.dichphu=1" timeout 120 $A "$G/threads.exe" cs_order > "$T/dichphu.out" 2> "$T/dichphu.err" &&
     grep -Eq 'worker=[1-9]' "$T/dichphu.err" && ok "dịch phụ" || no "dịch phụ"
 for part in event_latency pool2; do
     VIGIL_OPT="nhip.vai=1;nhip.cuoi=1;nhip.ngu=1;nhip.ngungan=1" timeout 180 $A "$G/threads.exe" "$part" > "$T/nhom.$part.out" 2> "$T/nhom.$part.err" &&
@@ -162,7 +162,7 @@ for light in 0 1; do
     for part in cs_order locks; do
         VIGIL_OPT="cpu.khoa=1;cpu.khoanhe=$light" timeout 180 $A "$G/threads.exe" "$part" > "$T/cs.$light.$part.plain" 2>&1 &&
             ok "CS không đếm $part khoanhe=$light" || no "CS không đếm $part khoanhe=$light"
-        VIGIL_STATS=1 VIGIL_OPT="cpu.khoa=1;cpu.khoanhe=$light" timeout 180 $A "$G/threads.exe" "$part" > "$T/cs.$light.$part.out" 2> "$T/cs.$light.$part.err" &&
+        VIGIL_STATS=1 VIGIL_DEM=1 VIGIL_OPT="cpu.khoa=1;cpu.khoanhe=$light" timeout 180 $A "$G/threads.exe" "$part" > "$T/cs.$light.$part.out" 2> "$T/cs.$light.$part.err" &&
             awk -F'[ =]' -v part="$part" '/CS Enter calls=/ && $4>=10002 && (part!="locks" || $8>0) {found=1} END {exit !found}' "$T/cs.$light.$part.err" &&
             ok "CS $part khoanhe=$light" || no "CS $part khoanhe=$light"
     done

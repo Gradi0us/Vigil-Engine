@@ -116,7 +116,7 @@ static void apply(char *s, u8 who) {
     }
 }
 __attribute__((constructor)) void opt_init(void) {
-    const char *stats = getenv("VIGIL_STATS");
+    const char *stats = getenv("VIGIL_DEM");
     if (!cs_samples && stats && *stats && strcmp(stats, "0"))
         cs_samples = (calloc)(CS_BUCKETS + CS_PROBES, sizeof *cs_samples);
     opt_unit(OPT_SYNC_SHORT, "ns bớt yêu cầu ngủ");
@@ -188,7 +188,7 @@ static void cs_summary(FILE *f) {
     fprintf(f, "CS Enter calls=%llu busy=%llu nested=%llu keys=%u top=%llx hits=%llu overflow=%llu\n",
             calls, busy, nested, keys, key, top, (unsigned long long)cs_samples[CS_BUCKETS + CS_PROBES - 1].calls);
 }
-void opt_report(FILE *f) {
+void opt_counters(FILE *f) { // bộ đếm khoá, chờ và tra mã; chỉ có khi VIGIL_DEM=1
     if (cs_samples) {
         cs_summary(f);
         static const char *const label[JR_COUNT] = {
@@ -206,6 +206,9 @@ void opt_report(FILE *f) {
         for (int i = 0; i < JR_COUNT; i++) fprintf(f, " %s=%llu", label[i], (unsigned long long)jit_reasons[i]);
         fputc('\n', f);
     }
+}
+void opt_report(FILE *f) {
+    opt_counters(f);
     if (opt_on(OPT_SYNC_MAN)) {
         pthread_mutex_lock(&display_mu);
         ManStats s = display_stats;

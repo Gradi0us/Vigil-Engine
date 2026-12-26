@@ -20,6 +20,7 @@ static inline void jit_note(enum JitReason reason) {
     if (cs_samples) atomic_fetch_add_explicit(&jit_reasons[reason], 1, memory_order_relaxed);
 }
 void cs_sample(u64 addr, int field);
+void opt_counters(FILE *f);
 enum WaitReason { WR_SLEEP, WR_RACE, WR_WAKE, WR_EMPTY, WR_WOKEN, WR_CV, WR_ADDR, WR_YIELD, WR_PAUSE, WR_NAP, WR_COUNT };
 extern _Atomic u64 wait_reasons[WR_COUNT];
 static inline void wait_note(enum WaitReason reason, u64 n) {
