@@ -241,6 +241,7 @@ if { coi 3d || coi arm3d; } && [ -s "$G/d11.exe" ] && [ -f "$ICD" ]; then # lớ
     if [ "$(uname -m)" = aarch64 ]; then V=$X; else V="qemu-aarch64 -cpu max $OUT/vigil-run-arm64"; fi # không -L: driver ARM64 nằm ở thư mục của máy
     ve() { n=$1; shift; timeout 900 "$@" > "$T/$n.txt" 2> "$T/$n.err" && ok "$n: $(tail -1 "$T/$n.txt" | tr -d '\r')" || { no "$n"; grep -aE 'SAI|^edge |^HUD x=' "$T/$n.txt" | head -8; tail -3 "$T/$n.err"; }; }
     if coi 3d; then
+    gcc -std=gnu11 -O2 -Wall -Wextra tests/fluidmotion_case.c chen_khung.c chen_khung_canh.c -lm -o "$T/fluid_case" && "$T/fluid_case" && ok fluid_case || no fluid_case
     gcc -std=gnu11 -O2 -Wall -Wextra -DTEST_SCENE canh.c tests/optics_case.c -o "$T/scene_case" && "$T/scene_case" && ok scene_case || no scene_case
     gcc -std=gnu11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections tests/d12_tile.c canh.c -Wl,--gc-sections -o "$T/d12_tile" && "$T/d12_tile" && ok d12_tile || no d12_tile
     gcc -std=gnu11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections tests/d11_scene.c canh.c -Wl,--gc-sections -o "$T/d11_scene" && "$T/d11_scene" && ok d11_scene || no d11_scene

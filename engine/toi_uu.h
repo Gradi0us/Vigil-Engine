@@ -13,7 +13,9 @@
 #define IMAGE_SETTINGS(X) X(NET, "hinh.net", 3) \
     X(OPTICS, "hinh.optics", 5) \
     X(TILE, "hinh.tile", 100) \
-    X(TACHCANH, "hinh.tachcanh", 1)
+    X(TACHCANH, "hinh.tachcanh", 1) \
+    X(FLUID, "hinh.fluid", 2) \
+    X(FLOW, "hinh.flow", 1)
 enum {
 #define X(id, name, maxval) IMAGE_##id,
     IMAGE_SETTINGS(X)
