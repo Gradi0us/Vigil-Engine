@@ -36,6 +36,7 @@ static bool area_apply(Dev *d, VkRenderingInfo *i, DrawArea a, const VkFormat *f
     AreaInfo info = { (VkStructureType)1000470003, NULL, 0, i->colorAttachmentCount, fmt, z, s };
     VkExtent2D grid = { 0 };
     d->area_grid(d->h, &info, &grid);
+    if (d->area_test) grid = (VkExtent2D){ d->area_test, d->area_test };
     i64 dx = grid.width, dy = grid.height;
     if (!dx || !dy) return false;
     i64 x = MAX(a.x, 0) / dx * dx, y = MAX(a.y, 0) / dy * dy;

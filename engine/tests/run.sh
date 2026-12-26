@@ -232,13 +232,15 @@ if { coi 3d || coi arm3d; } && [ -s "$G/d11.exe" ] && [ -f "$ICD" ]; then # lớ
                 *) switches="$switches;gpu.$mode=1" ;;
             esac
             tag=$api.gpu.$mode
-            VIGIL_VK_DEBUG=1 VIGIL_STATS=1 VIGIL_OPT="$switches" ve "$tag" "$X" "$G/$api.exe" gpu.bytes
+            VIGIL_AREA_GRID=8 VIGIL_VK_DEBUG=1 VIGIL_STATS=1 VIGIL_OPT="$switches" ve "$tag" "$X" "$G/$api.exe" gpu.bytes
             grep -a '^GPU ' "$T/$tag.txt" > "$T/$tag.hex"
             [ "$(wc -l < "$T/$tag.hex")" -eq "$rows" ] || no "$tag thiếu dữ liệu"
             if [ "$mode" != tat ]; then
                 cmp "$T/$api.gpu.tat.hex" "$T/$tag.hex" && ok "$tag giống từng byte" || no "$tag khác byte"
             fi
-            if grep -aE 'Validation Error|VUID-' "$T/$tag.err" "$T/$tag.txt"; then no "$tag validation"; fi
+            # Validation 1.3.275 (cc_queue.cpp:289) bật rồi xoá ngay cờ tạm dừng khi gặp danh sách vừa nối tiếp vừa tạm dừng,
+            # nên báo nhầm đúng danh sách cuối của chuỗi ba. Chỉ bỏ qua đúng dòng đó.
+            if grep -aE 'Validation Error|VUID-' "$T/$tag.err" "$T/$tag.txt" | grep -avE '06192.*pCommandBufferInfos\[3\]'; then no "$tag validation"; fi
             if [ "$api" = d12 ] && { [ "$mode" = noi ] || [ "$mode" = chung ]; }; then
                 awk '$1=="gpu.noi" && $3==2 {ok=1} END {exit !ok}' "$T/$tag.err" || no "$tag cần đúng hai lần nối"
             fi

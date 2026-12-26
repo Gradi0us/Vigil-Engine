@@ -81,8 +81,7 @@ class EnginePanel(private val a: Activity, private val list: LinearLayout, priva
         list.addView(LinearLayout(a).apply { gravity = Gravity.CENTER_VERTICAL; minimumHeight = dp(52); setPadding(dp(4), dp(4), dp(4), dp(4)); alpha = if (now == null) .45f else 1f
             addView(words(title, 16.5f, Look.TEXT, true), LinearLayout.LayoutParams(0, -2, 1f))
             addView(words(now ?: t("Đang phát triển", "In development"), 12.5f, Look.DIM, true).apply { setPadding(dp(8), 0, dp(8), 0) })
-            addView(arrow, LinearLayout.LayoutParams(dp(22), dp(22)))
-            if (now != null) { background = Look.press(dp(10).toFloat()); setOnClickListener { open = !open; prefs.edit().putBoolean("mo.$key", open).apply(); body.visibility = if (open) android.view.View.VISIBLE else android.view.View.GONE; arrow.animate().rotation(if (open) 90f else 0f).setDuration(160).start() } }
+            if (now != null) { addView(arrow, LinearLayout.LayoutParams(dp(22), dp(22))); background = Look.press(dp(10).toFloat()); setOnClickListener { open = !open; prefs.edit().putBoolean("mo.$key", open).apply(); body.visibility = if (open) android.view.View.VISIBLE else android.view.View.GONE; arrow.animate().rotation(if (open) 90f else 0f).setDuration(160).start() } }
         })
         if (now != null) list.addView(body)
     }

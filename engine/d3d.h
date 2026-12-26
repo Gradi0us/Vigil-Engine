@@ -58,7 +58,7 @@ typedef VkRenderingAreaInfoKHR AreaInfo;
 typedef struct { VkStructureType sType; const void *pNext; u32 viewMask, count; const VkFormat *formats; VkFormat depth, stencil; } AreaInfo;
 #endif
 typedef struct Dev {
-    void (VKAPI_PTR *area_grid)(VkDevice, const AreaInfo *, VkExtent2D *);
+    void (VKAPI_PTR *area_grid)(VkDevice, const AreaInfo *, VkExtent2D *); u32 area_test;
     VkInstance inst; VkPhysicalDevice phys; VkDevice h; VkQueue queue; u32 family; // một hàng đợi đồ hoạ dùng chung
     pthread_mutex_t queue_mu;                       // giữ khi gọi vkQueue*
     VkPhysicalDeviceProperties props; VkPhysicalDeviceVulkan12Properties props12; VkPhysicalDeviceMemoryProperties mem;

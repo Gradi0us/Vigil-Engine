@@ -10,7 +10,7 @@ typedef uint64_t u64;
 #define MIN(a,b) ((a) < (b) ? (a) : (b))
 #define MAX(a,b) ((a) > (b) ? (a) : (b))
 typedef struct { VkStructureType type; const void *next; u32 mask, n; const VkFormat *fmt; VkFormat z, s; } AreaInfo;
-typedef struct { VkDevice h; void (*area_grid)(VkDevice, const AreaInfo *, VkExtent2D *); } Dev;
+typedef struct { VkDevice h; void (*area_grid)(VkDevice, const AreaInfo *, VkExtent2D *); unsigned area_test; } Dev;
 enum { OPT_GPU_AREA };
 static int hits;
 static u64 total;

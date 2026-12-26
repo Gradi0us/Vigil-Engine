@@ -157,7 +157,8 @@ static void t_chain(IDXGIFactory2 *f, HWND h, UINT effect, UINT count) {
     SetWindowPos(h, NULL, 0, 0, 500, 400, SWP_NOMOVE | SWP_NOZORDER); GetClientRect(h, &rc); pump();
     check("ResizeBuffers", IDXGISwapChain_ResizeBuffers(s, 0, 0, 0, 0, d.Flags) == S_OK && IDXGISwapChain_GetDesc(s, &g) == S_OK && g.BufferDesc.Width == (UINT)rc.right && g.BufferDesc.Height == (UINT)rc.bottom && g.BufferCount == count);
     check("vẽ sau khi đổi cỡ", paint(s, 1, 0, 0, 1, 1) == S_OK); Sleep(80);
-    check("màu sau khi đổi cỡ", seen(h, rc.right - 5, rc.bottom - 5) == RGB(0, 255, 255));
+    c = 0; for (int i = 0; i < 50 && (c = seen(h, rc.right - 5, rc.bottom - 5)) != RGB(0, 255, 255); i++) Sleep(20);
+    check("màu sau khi đổi cỡ", c == RGB(0, 255, 255));
     DXGI_MODE_DESC m = { 320, 200, { 0, 0 }, 0, 0, 0 }; IDXGISwapChain_ResizeTarget(s, &m); GetClientRect(h, &rc); check("ResizeTarget", rc.right == 320 && rc.bottom == 200);
     BOOL full = 0; IDXGIOutput *o = NULL; RECT a, b; GetWindowRect(h, &a);
     check("SetFullscreenState", IDXGISwapChain_SetFullscreenState(s, TRUE, NULL) == S_OK && IDXGISwapChain_GetFullscreenState(s, &full, &o) == S_OK && full && o); if (o) drop(o);

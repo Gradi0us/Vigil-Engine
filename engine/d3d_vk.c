@@ -392,6 +392,7 @@ static void dev_open(void) {
     for (int k = 1; k < 3; k++) if (side_q[k].on) { d->vkGetDeviceQueue(d->h, side_q[k].family, side_q[k].index, &side_q[k].q); pthread_mutex_init(&side_q[k].own, NULL); side_q[k].mu = side_q[k].q == d->queue ? &d->queue_mu : &side_q[k].own; side_q[k].on = side_q[k].q != VK_NULL_HANDLE; }
     if (ext_on[X_MAINT5] && opt_on(OPT_GPU_AREA))
         d->area_grid = (__typeof__(d->area_grid))d->vkGetDeviceProcAddr(d->h, "vkGetRenderingAreaGranularityKHR");
+    { const char *e = getenv("VIGIL_AREA_GRID"); d->area_test = e ? (u32)atoi(e) : 0; } // chỉ cho bài thử: driver phần mềm có lưới to bằng cả ảnh thử
     if (opt_on(OPT_GPU_AREA) && !d->area_grid && getenv("VIGIL_STATS"))
         fprintf(stderr, "gpu.vung: thiếu vkGetRenderingAreaGranularityKHR\n");
     have_priority = ext_on[X_PRIO]; if (ext_on[X_PAGE]) set_priority = (PFN_vkSetDeviceMemoryPriorityEXT)d->vkGetDeviceProcAddr(d->h, "vkSetDeviceMemoryPriorityEXT");
