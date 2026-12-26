@@ -146,17 +146,23 @@ COMMON(Bar, tb, bar_iid(g), (void)0)
 static u32 bar_make(const Guid *iid, void **out) { static const ApiFn fn[] = { f_tb_qi, f_tb_add, f_tb_rel, f_fd_ok, f_fd_ok, f_fd_ok, f_fd_ok, f_fd_ok, f_fd_ok, f_fd_ok, f_fd_ok, f_fd_ok, f_fd_ok, f_fd_ok, f_fd_ok, f_fd_ok, f_fd_ok, f_fd_ok, f_fd_ok, f_fd_ok, f_fd_ok, f_fd_ok }; Bar *t = calloc(1, sizeof *t); if (!t) return HR(HR_MEM); t->vt = com_vtable("ITaskbarList4", fn, 22); atomic_init(&t->ref, 1); const u64 a[2] = { (u64)iid, (u64)out }; const u32 r = invoke(t, 0, 2, a); invoke(t, 2, 0, NULL); return r; }
 
 // ======== WMI tối thiểu: vài lớp mà chương trình hay hỏi cấu hình máy ========
-typedef struct { u64 vt; _Atomic u32 ref; int cls, at; } Wmi; // cls: 0 card hình, 1 CPU, 2 hệ điều hành, 3 máy, 4 bo mạch, 5 BIOS, -1 không có dòng nào
+typedef struct { u64 vt; _Atomic u32 ref; int cls, at; char *where; } Wmi; // cls từ 100: lớp về thiết bị trong nt_them_thietbi.c, at là số dòng. cls: 0 card hình, 1 CPU, 2 hệ điều hành, 3 máy, 4 bo mạch, 5 BIOS, -1 không có dòng nào
 static const char *const wmi_name[] = { "Win32_VideoController", "Win32_Processor", "Win32_OperatingSystem", "Win32_ComputerSystem", "Win32_BaseBoard", "Win32_BIOS" };
-COMMON(Wmi, wm, g->a == 0xdc12a687 || g->a == 0x9556dc99 || g->a == 0x027947e1 || g->a == 0xdc12a681, (void)0)
+COMMON(Wmi, wm, g->a == 0xdc12a687 || g->a == 0x9556dc99 || g->a == 0x027947e1 || g->a == 0xdc12a681, free(t->where))
+int nhan2_wmi_class(const char *q); bool nhan2_wmi_row(int k, int row); int nhan2_wmi_get(int k, int row, const char *n, char *t, size_t cap, u32 *num); // nt_them_thietbi.c
 static u64 bstr_a(const char *s) { u16 t[256]; a2w(s, -1, t, 256); return WINCALL("oleaut32", "SysAllocString", (u64)t); }
 F(wo_get) { // Get(tên, cờ, VARIANT*, kiểu*, nguồn*)
     const Wmi *t = P(Wmi, 0); char n[64]; if (!arg(c, 1)) return 0x80041008u; w2a(P(u16, 1), -1, n, sizeof n); u16 *v = P(u16, 3); u64 *q = (u64 *)(void *)(v ? v + 4 : NULL); const char *s = NULL; i64 num = -1; u32 cim = 8;
+    if (t->cls >= 100) {
+        char text[512]; u32 nv; const int kind = nhan2_wmi_get(t->cls - 100, t->at, n, text, sizeof text, &nv); if (!kind) return 0x80041002u;
+        if (v) { memset(v, 0, 24); if (kind == 8 || kind == 21) v[0] = 8, *q = bstr_a(text); else if (kind == 11) v[0] = 11, *(i16 *)(void *)q = nv ? -1 : 0; else v[0] = 3, *(u32 *)(void *)q = nv; }
+        if (P(u32, 4)) *P(u32, 4) = (u32)kind; if (P(u32, 5)) *P(u32, 5) = 0; return 0;
+    }
     struct { u32 len, load; u64 phys, availp, page, availpage, virt, availv, ext; } ms = { .len = 64 }; WINCALL("kernel32", "GlobalMemoryStatusEx", (u64)&ms); u8 si[48] = { 0 }; WINCALL("kernel32", "GetSystemInfo", (u64)si); const u32 cpus = *(u32 *)(void *)(si + 32); char tmp[64];
 #define IS(x) (!strcasecmp(n, x))
     if (IS("__CLASS")) s = t->cls >= 0 ? wmi_name[t->cls] : ""; else if (IS("Status")) s = "OK";
     else switch (t->cls) {
-    case 0: if (IS("Name") || IS("Caption") || IS("Description") || IS("VideoProcessor")) s = "Vigil Graphics Adapter"; else if (IS("DriverVersion")) s = "31.0.15.5000"; else if (IS("DriverDate")) s = "20240101000000.000000-000"; else if (IS("AdapterCompatibility")) s = "Vigil"; else if (IS("DeviceID")) s = "VideoController1"; else if (IS("PNPDeviceID")) s = "PCI\\VEN_1AF4&DEV_1050"; else if (IS("AdapterRAM")) num = ms.phys / 2 > 0xfff00000u ? 0xfff00000ll : (i64)(ms.phys / 2); else if (IS("CurrentHorizontalResolution")) num = (i64)WINCALL("user32", "GetSystemMetrics", 0); else if (IS("CurrentVerticalResolution")) num = (i64)WINCALL("user32", "GetSystemMetrics", 1); else if (IS("CurrentRefreshRate")) num = 60; else if (IS("CurrentBitsPerPixel")) num = 32; else if (IS("Availability")) num = 3; break;
+    case 0: if (IS("Name") || IS("Caption") || IS("Description") || IS("VideoProcessor")) s = "Vigil Graphics Adapter"; else if (IS("DriverVersion")) s = "31.0.15.5222"; else if (IS("DriverDate")) s = "20240611000000.******+***"; else if (IS("AdapterCompatibility")) s = "Vigil"; else if (IS("DeviceID")) s = "VideoController1"; else if (IS("PNPDeviceID")) s = "PCI\\VEN_1AF4&DEV_1050"; else if (IS("AdapterRAM")) num = ms.phys / 2 > 0xfff00000u ? 0xfff00000ll : (i64)(ms.phys / 2); else if (IS("CurrentHorizontalResolution")) num = (i64)WINCALL("user32", "GetSystemMetrics", 0); else if (IS("CurrentVerticalResolution")) num = (i64)WINCALL("user32", "GetSystemMetrics", 1); else if (IS("CurrentRefreshRate")) num = 60; else if (IS("CurrentBitsPerPixel")) num = 32; else if (IS("Availability")) num = 3; break;
     case 1: if (IS("Name") || IS("Caption") || IS("Description")) { u16 w[64] = { 0 }; u32 k = 126; WINCALL("advapi32", "RegGetValueW", 0x80000002u, (u64)u"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", (u64)u"ProcessorNameString", 2, 0, (u64)w, (u64)&k); w2a(w, -1, tmp, sizeof tmp); s = *tmp ? tmp : "Vigil Virtual CPU"; } else if (IS("Manufacturer")) s = "GenuineIntel"; else if (IS("ProcessorId")) s = "0000000000000000"; else if (IS("DeviceID")) s = "CPU0"; else if (IS("NumberOfCores") || IS("NumberOfLogicalProcessors") || IS("NumberOfEnabledCore")) num = cpus; else if (IS("MaxClockSpeed") || IS("CurrentClockSpeed")) num = 2400; else if (IS("Architecture")) num = 9; else if (IS("AddressWidth") || IS("DataWidth")) num = 64; break;
     case 2: if (IS("Name") || IS("Caption")) s = "Microsoft Windows 10 Pro"; else if (IS("Version")) s = "10.0.19045"; else if (IS("BuildNumber")) s = "19045"; else if (IS("OSArchitecture")) s = "64-bit"; else if (IS("TotalVisibleMemorySize")) snprintf(tmp, sizeof tmp, "%llu", (unsigned long long)(ms.phys >> 10)), s = tmp; else if (IS("FreePhysicalMemory")) snprintf(tmp, sizeof tmp, "%llu", (unsigned long long)(ms.availp >> 10)), s = tmp; else if (IS("OSLanguage")) num = 1033; else if (IS("ProductType")) num = 1; else if (IS("ServicePackMajorVersion")) num = 0; break;
     case 3: if (IS("Manufacturer")) s = "Vigil"; else if (IS("Model")) s = "Virtual"; else if (IS("TotalPhysicalMemory")) snprintf(tmp, sizeof tmp, "%llu", (unsigned long long)ms.phys), s = tmp; else if (IS("NumberOfLogicalProcessors")) num = cpus; else if (IS("NumberOfProcessors")) num = 1; else if (IS("SystemType")) s = "x64-based PC"; break;
@@ -169,11 +175,27 @@ F(wo_get) { // Get(tên, cờ, VARIANT*, kiểu*, nguồn*)
 F(wm_fail) { return 0x80041024u; } // WBEM_E_PROVIDER_NOT_CAPABLE
 static Wmi *wmi_new(const char *iface, const ApiFn *fn, int n, int cls) { Wmi *t = calloc(1, sizeof *t); if (t) t->vt = com_vtable(iface, fn, n), atomic_init(&t->ref, 1), t->cls = cls; return t; }
 F(we_reset) { P(Wmi, 0)->at = 0; return 0; }
+// WHERE: các điều kiện nối bằng AND, mỗi cái là thuộc tính = hoặc LIKE giá trị. Không hiểu thì ghi nhật ký và coi như khớp
+static bool like(const char *s, const char *p) { for (; *p; p++, s++) { if (*p == '%') { while (*p == '%') p++; if (!*p) return true; for (; *s; s++) if (like(s, p)) return true; return false; } if (!*s || (*p != '_' && ((*s | 32) != (*p | 32)))) return false; } return !*s; }
+static bool wmi_match(const Wmi *t, int row) {
+    const char *p = t->where ? strcasestr(t->where, " where ") : NULL; if (!p) return true; p += 7;
+    for (;;) {
+        char n[64], op[8], v[256], have[512]; int used = 0; u32 num; if (sscanf(p, " %63[A-Za-z0-9_] %7[=<>!A-Za-z]%n", n, op, &used) != 2) break; p += used; while (*p == ' ') p++;
+        const bool lk = !strcasecmp(op, "like"); if (!lk && strcmp(op, "=") && strcmp(op, "<>") && strcmp(op, "!=")) break;
+        size_t k = 0; if (*p == '\'' || *p == '"') { const char q = *p++; while (*p && *p != q && k < 255) { if (*p == '\\' && p[1]) p++; v[k++] = *p++; } if (*p) p++; } else while (*p && *p != ' ' && k < 255) v[k++] = *p++; v[k] = 0;
+        const int kind = nhan2_wmi_get(t->cls - 100, row, n, have, sizeof have, &num); if (kind == 19) snprintf(have, sizeof have, "%u", num); if (kind == 11) snprintf(have, sizeof have, "%s", num ? "TRUE" : "FALSE");
+        const bool same = kind && (lk ? like(have, v) : !strcasecmp(have, v)); if (same == (*op == '<' || *op == '!')) return false;
+        while (*p == ' ') p++; if (!*p) return true; if (strncasecmp(p, "and ", 4)) break; p += 4;
+    }
+    log_api("WMI: điều kiện chưa hiểu: %s", t->where); return true;
+}
 F(we_next) { // Next(ms, số, đối tượng*, *đã đưa)
     static const ApiFn fn[27] = { f_wm_qi, f_wm_add, f_wm_rel, f_wm_fail, f_wo_get, f_wm_fail, f_wm_fail, f_wm_fail, f_wm_fail, f_wm_fail, f_wm_fail, f_wm_fail, f_wm_fail, f_wm_fail, f_wm_fail, f_wm_fail, f_wm_fail, f_wm_fail, f_wm_fail, f_wm_fail, f_wm_fail, f_wm_fail, f_wm_fail, f_wm_fail, f_wm_fail, f_wm_fail, f_wm_fail };
-    Wmi *t = P(Wmi, 0); u32 n = 0; if (!arg(c, 3)) return 0x80041008u; if (U32(2) && t->cls >= 0 && !t->at) { Wmi *o = wmi_new("IWbemClassObject", fn, 27, t->cls); if (o) *P(Wmi *, 3) = o, n = 1, t->at = 1; } if (P(u32, 4)) *P(u32, 4) = n; return n == U32(2) ? 0 : 1; // WBEM_S_FALSE
+    Wmi *t = P(Wmi, 0); u32 n = 0; if (!arg(c, 3)) return 0x80041008u;
+    if (t->cls >= 100) for (; n < U32(2) && nhan2_wmi_row(t->cls - 100, t->at); t->at++) { if (!wmi_match(t, t->at)) continue; Wmi *o = wmi_new("IWbemClassObject", fn, 27, t->cls); if (!o) return 0x80041006u; o->at = t->at; P(Wmi *, 3)[n++] = o; }
+    else if (U32(2) && t->cls >= 0 && !t->at) { Wmi *o = wmi_new("IWbemClassObject", fn, 27, t->cls); if (o) *P(Wmi *, 3) = o, n = 1, t->at = 1; } if (P(u32, 4)) *P(u32, 4) = n; return n == U32(2) ? 0 : 1; // WBEM_S_FALSE
 }
-static u32 wmi_enum(const u16 *q, u64 *o) { static const ApiFn fn[] = { f_wm_qi, f_wm_add, f_wm_rel, f_we_reset, f_we_next, f_wm_fail, f_wm_fail, f_wm_fail }; char t[1024]; int cls = -1; if (!q || !o) return 0x80041008u; w2a(q, -1, t, sizeof t); for (int i = 0; i < 6; i++) if (strcasestr(t, wmi_name[i])) { cls = i; break; } if (cls < 0) log_api("WMI: %s chưa có", t); return (*o = (u64)wmi_new("IEnumWbemClassObject", fn, 8, cls)) ? 0 : 0x80041006u; }
+static u32 wmi_enum(const u16 *q, u64 *o) { static const ApiFn fn[] = { f_wm_qi, f_wm_add, f_wm_rel, f_we_reset, f_we_next, f_wm_fail, f_wm_fail, f_wm_fail }; char t[1024]; int cls = -1; if (!q || !o) return 0x80041008u; w2a(q, -1, t, sizeof t); for (int i = 0; i < 6; i++) if (strcasestr(t, wmi_name[i])) { cls = i; break; } { const int k = nhan2_wmi_class(t); if (k >= 0) cls = 100 + k; } if (cls < 0) log_api("WMI: %s chưa có", t); Wmi *e = wmi_new("IEnumWbemClassObject", fn, 8, cls); if (!e) return 0x80041006u; e->where = strdup(t); return *o = (u64)e, 0; }
 F(ws_query) { return wmi_enum(P(u16, 2), P(u64, 5)); }        // ExecQuery(ngôn ngữ, câu hỏi, cờ, ngữ cảnh, *ra)
 F(ws_enum) { return wmi_enum(P(u16, 1), P(u64, 4)); }         // CreateInstanceEnum(lớp, cờ, ngữ cảnh, *ra)
 F(wl_connect) { // ConnectServer(chỗ, người, mật khẩu, ngôn ngữ, cờ, quyền, ngữ cảnh, *ra)

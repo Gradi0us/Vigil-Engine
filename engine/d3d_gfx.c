@@ -4,6 +4,7 @@
 //   - Mỗi lô lệnh có hai command buffer: PRE chạy trước, MAIN chạy sau. Upload, copy, đổi layout của thứ chưa dùng trong MAIN thì ghi vào PRE, khỏi phải cắt pass.
 //   - Mỗi pass nằm riêng một command buffer. Việc đụng tới thứ mà pass đang mở chưa dùng thì chèn vào BEF, ngay trước pass đó, thay vì cắt nó.
 //   - Bớt đích (bỏ depth, bỏ một RT) không đóng pass: vẽ tiếp với mặt nạ ghi bằng 0.
+#include <math.h>
 #include "d3d_bc.h"
 #include "toi_uu.h"
 #include "bo_nho.h"
@@ -313,6 +314,15 @@ VkImage gtex_image(GTex *t) { return t->h; } // còn đổi được khi ảnh �
 static VkImageView image_view(Dev *d, const GViewDesc *v, VkImageViewType type, u32 layers, bool swz, VkImageUsageFlags use, VkImageAspectFlags aspect) {
     VkImageViewUsageCreateInfo u = { VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, NULL, use }; VkImageView h = VK_NULL_HANDLE;
     VkImageViewCreateInfo i = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .pNext = &u, .image = v->tex->h, .viewType = type, .format = v->fmt, .subresourceRange = { aspect, v->mip, v->mips, v->layer, layers } };
+    VkImageViewMinLodCreateInfoEXT lod={.sType=VK_STRUCTURE_TYPE_IMAGE_VIEW_MIN_LOD_CREATE_INFO_EXT};
+    if (use==VK_IMAGE_USAGE_SAMPLED_BIT && v->min_lod>v->mip) {
+        lod.minLod=fminf(v->min_lod,v->mip+v->mips-1);
+        if (dev_ext(d,"VK_EXT_image_view_min_lod")) u.pNext=&lod;
+        else {
+            u32 skip=(u32)lod.minLod-v->mip;
+            i.subresourceRange.baseMipLevel+=skip; i.subresourceRange.levelCount-=skip;
+        }
+    }
     if (swz) i.components = v->map;
     if (type == VK_IMAGE_VIEW_TYPE_3D) i.subresourceRange.baseArrayLayer = 0, i.subresourceRange.layerCount = 1;
     return d->vkCreateImageView(d->h, &i, NULL, &h) == VK_SUCCESS ? h : VK_NULL_HANDLE;

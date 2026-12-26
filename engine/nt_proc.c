@@ -8,6 +8,7 @@
 //     sync      bảng đối tượng đồng bộ có tên, mỗi ô 512 byte, chờ bằng futex chung
 #define _GNU_SOURCE
 #include "nt_ext.h"
+#include "toi_uu.h"
 #include <dirent.h>
 #include <stdarg.h>
 #include <strings.h>
@@ -590,6 +591,16 @@ static int sock_connect(int fd, const char *path) { // errno là của lượt �
     if (errno == ECONNREFUSED) errno = e; // tên trừu tượng không có chủ cũng báo như vậy
     return -1;
 }
+// Cho máy chủ driver (nt_driver*.c): cùng thư mục, cùng cách nối
+bool run_name(char *out, size_t cap, const char *name, const char *tail);
+bool run_name(char *out, size_t cap, const char *name, const char *tail) { if (!run_ready()) return false; run_path(out, cap, 'n', name, tail); return true; }
+int run_sock(const char *path, bool serve);
+int run_sock(const char *path, bool serve) {
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0); if (fd < 0) return -1;
+    if (serve) unlink(path);
+    if (serve ? !sock_bind(fd, path) && !listen(fd, 64) : !sock_connect(fd, path)) return fd;
+    close(fd); return -1;
+}
 const char *pipe_name(const char *p) { // phần sau "\\.\pipe\", NULL nếu không phải ống
     if ((p[0] != '\\' && p[0] != '/') || (p[1] != '\\' && p[1] != '/')) return NULL;
     const char *s = p + 2; size_t n = strcspn(s, "\\/");
@@ -1123,7 +1134,7 @@ static u32 spawn(const char *exe, const char *script, const char *line, const ch
     for (int i = 0; i < 3; i++) if (std[i] >= 0) close(std[i]);
     if (err) { unlink(rec_new); munmap(r, REC_SIZE); return err; }
     r->pid = (u32)pid; r->parent = (u32)getpid(); r->tid = 0x100; r->born = now_ft(); // con sẽ tự ghi lại; điền trước để OpenProcess thấy ngay
-    if (exe) path_win(exe, r->path, sizeof(r->path)); else strcpy(r->path,script && !strcmp(script,"@msiexec")?"C:\\Windows\\System32\\msiexec.exe":"C:\\Windows\\System32\\cmd.exe");
+    if (exe) path_win(exe, r->path, sizeof(r->path)); else strcpy(r->path,script && !strcmp(script,"@driver")?"C:\\Windows\\System32\\vigil-driver.exe":script && !strcmp(script,"@msiexec")?"C:\\Windows\\System32\\msiexec.exe":"C:\\Windows\\System32\\cmd.exe");
     r->magic = REC_MAGIC;
     snprintf(rec_final, sizeof(rec_final), "%s/p/%u", run_dir, (u32)pid);
     if (rename(rec_new, rec_final)) unlink(rec_new);
@@ -1163,7 +1174,7 @@ static u32 choose(const char *app, const char *line, char *exe, size_t cap, char
             size_t n = 0; bool ok = false;
             for (;;) {
                 n += strcspn(line + n, " \t"); snprintf(name, sizeof(name), "%.*s", (int)n, line);
-                if (is_cmd(name) || is_msi(name) || (ok = search_exe(name, exe, cap)) || !line[n] || n >= sizeof(name) - 1) break;
+                if (is_cmd(name) || is_msi(name) || !strcmp(name, "@vigil-driver") || (ok = search_exe(name, exe, cap)) || !line[n] || n >= sizeof(name) - 1) break;
                 n++;
             }
             if (!ok && !is_cmd(name) && !is_msi(name)) { snprintf(name, sizeof(name), "%.*s", (int)strcspn(line, " \t"), line); }
@@ -1171,6 +1182,7 @@ static u32 choose(const char *app, const char *line, char *exe, size_t cap, char
         }
     }
     if (!*name) return E_NOFILE;
+    if (!strcmp(name, "@vigil-driver") && opt_on(OPT_DRIVER)) { *script = strdup("@driver"); return *script ? 0 : E_MEMORY; } // nt_dichvu.c mở driver .sys
     if (is_msi(name)) { *script = strdup("@msiexec"); return *script ? 0 : E_MEMORY; }
     if (is_cmd(name)) { // cmd.exe tích hợp: phần sau tên chương trình
         const char *p = rest; if (app && !is_cmd("")) {}

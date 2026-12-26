@@ -57,12 +57,55 @@ if coi exe; then
 gcc -std=gnu11 -O2 -Wall -Wextra tests/msi_read.c nt_msi_goi.c -o "$T/msi_read" &&
     timeout 2 "$T/msi_read" && ok msi_read || no msi_read
 echo "== EXE tự kiểm"
+# Đổi tên một hàm nhập để chương trình dừng khi gọi cửa thiếu.
+python3 - "$G/thieu.exe" "$T/absent.exe" <<'PY' || no "tạo EXE thiếu hàm"
+from pathlib import Path
+import sys
+image = Path(sys.argv[1]).read_bytes()
+name = b"CoFreeUnusedLibraries\0"
+assert name in image
+Path(sys.argv[2]).write_bytes(image.replace(name, b"X" + name[1:]))
+PY
+for k in x64 arm64; do
+    [ "$k" = x64 ] && R=$X || R=$A
+    book="$(cd "$T" && pwd)/thieu.$k.tsv"
+    rm -f "$book"
+    VIGIL_THIEU="$book" VIGIL_OPT=so.thieu=0 timeout 30 $R "$G/thieu.exe" &&
+        [ ! -e "$book" ] && ok "tắt sổ $k" || no "tắt sổ $k"
+    VIGIL_THIEU="$book" VIGIL_OPT=so.thieu=1 timeout 30 $R "$G/thieu.exe" &&
+        awk -F '\t' '
+            NF != 5 || $3 != "thieu.exe" || $4 != "thieu.exe" {bad=1}
+            $1 == "GetProcAddress" && $2 == "kernel32.dll!VigilAbsentA5" && $5+0 == 2 {a++}
+            $1 == "CLSID" && $2 == "{A5000001-0002-0003-0405-060708090A0B}" && $5+0 == 1 {b++}
+            $1 == "IID" && $2 == "{A5000002-0002-0003-0405-060708090A0B}" && $5+0 == 1 {c++}
+            $1 == "constant" && $2 == "ole32.dll!CoFreeUnusedLibraries" && $5+0 == 1 {d++}
+            $1 == "IOCTL" && $2 == "0x12345678" && $5+0 == 1 {e++}
+            END {exit (bad || NR != 5 || !(a && b && c && d && e))}' "$book" &&
+        ok "sổ đúng 5 dòng $k" || no "sổ đúng 5 dòng $k"
+    crash="$book.crash"
+    rm -f "$crash"
+    VIGIL_THIEU="$crash" VIGIL_OPT=so.thieu=1 timeout 30 $R "$T/absent.exe" 2>"$T/absent.$k.err"
+    status=$?
+    [ "$status" -ne 0 ] && [ "$status" -ne 124 ] &&
+        awk -F '\t' '$1 == "import" && tolower($2) == "ole32.dll!xofreeunusedlibraries" && $3 == "absent.exe" {a++}
+                     $1 == "IID" {b++} END {exit !(a == 1 && b == 1)}' "$crash" &&
+        ok "giữ sổ khi gọi hàm nhập thiếu $k" || no "giữ sổ khi gọi hàm nhập thiếu $k"
+done
 for k in x64 arm64; do # thư mục đi qua được mà không liệt kê được, như /storage với app Android; root thì đọc được hết nên phải hạ quyền
     [ $k = x64 ] && R=$X || R=$A; K=/tmp/kin.$$; rm -rf "$K"; mkdir -p "$K/FE4E-B880/Thu Muc" "$K/r"; cp "$G/kin.exe" "$K/FE4E-B880/Thu Muc/Kin.exe"; chmod -R a+rX "$K"; chmod 711 "$K"; chmod 777 "$K/r"
     P=; [ "$(id -u)" = 0 ] && P="setpriv --reuid 65534 --regid 65534 --clear-groups"
     HOME="$K/r" VIGIL_ROOT="$K/r" $P $R "$K/FE4E-B880/Thu Muc/Kin.exe" > "$T/kin.$k.txt" 2>&1 && ok "kin $k: chữ thường dưới thư mục không liệt kê được" || no "kin $k"; rm -rf "$K"
 done
-for n in files sys threads seh gui proc com sec dichvu msi net chu gdip ram nhan2 cuaso2 mang2 nls tls0; do self $n; done
+if command -v python3 > /dev/null; then # so từng dòng với bản ghi trên Windows thật; TRAN chỉ được hạ, không được nâng
+    TRAN=136
+    for k in x64 arm64; do
+        [ $k = x64 ] && R=$X || R=$A
+        for p in handles sync threads memory files modules registry text window gdi net native; do timeout 120 $R "$G/that.exe" $p 2>> "$T/that.$k.err" || echo "[$p thoát với mã $?]"; done | tr -d '\r' > "$T/that.$k.txt"
+        PYTHONUTF8=1 python3 ../tools/so_that.py so tests/that/windows.txt "$T/that.$k.txt" tests/that/biet.txt $TRAN > "$T/that.$k.lech" && ok "that $k: $(tail -1 "$T/that.$k.lech")" || no "that $k: $(tail -1 "$T/that.$k.lech")"
+    done
+fi
+for n in files sys threads seh gui proc com sec dichvu msi net chu gdip ram nhan2 thietbi cuaso2 mang2 nls tls0; do self $n; done
+VIGIL_OPT="he.driver=1" self driver; VIGIL_OPT="he.driver=1" self kmdf; self driver tat # driver .sys chạy trong tiến trình riêng; tắt công tắc thì trả lỗi như trước
 (case "$A" in qemu*) A=$X ;; esac; VIGIL_OPT="ban.chung=1" self ban; exit $fail) || fail=1 # hai tiến trình đọc nhớ của nhau: qemu không làm được, bản ARM64 thử trên điện thoại (android/chay-song-song.sh)
 # mã đã dịch được lưu lại: lượt sau hầu như không phải dịch gì. Lỗi từng gặp: một hàm trả kết quả bằng cờ làm cả bộ lưu bị bỏ mỗi lần chạy
 mkdir -p "$T/luu"; rm -rf "$T/luu"/*; for k in 1 2; do VIGIL_ROOT="$(cd "$T/luu" && pwd)/c" timeout 60 $A --stats "$G/cpu.exe" 1 2>&1 > /dev/null | grep -a 'lệnh x86 đã dịch' | sed 's/.*giây, \([0-9]*\) khối.*/\1/' > "$T/luu.$k"; done
@@ -90,6 +133,7 @@ if coi w32 && [ -s "$G/w32_crt.exe" ]; then
         [ $k = x64 ] && R=$X || R=$A
         timeout 60 $R "$G/w32_crt.exe" 2> "$T/w32_crt.$k.err" | tr -d '\r' > "$T/w32_crt.$k.txt"; cmp -s "$T/w32_crt.want" "$T/w32_crt.$k.txt" && ok "w32_crt $k: giống hệt bản Linux" || no "w32_crt $k"
         for n in sys_32 sec_32 net_32 w32_eh w32_cpp w32_thr w32_gui w32_use dialog_32 msi_32 files_32 threads_32 gdip_32 chu_32 mf_32; do timeout 120 $R "$G/$n.exe" > "$T/$n.$k.txt" 2> "$T/$n.$k.err" && ok "$n $k: $(tail -1 "$T/$n.$k.txt" | tr -d '\r')" || no "$n $k"; done
+        VIGIL_OPT="he.driver=1" timeout 120 $R "$G/driver_32.exe" > "$T/driver_32.$k.txt" 2> "$T/driver_32.$k.err" && ok "driver_32 $k: $(tail -1 "$T/driver_32.$k.txt" | tr -d '\r')" || no "driver_32 $k"
     done
 fi
 if coi linux; then
@@ -118,12 +162,15 @@ if { coi 3d || coi arm3d; } && [ -s "$G/d11.exe" ] && [ -f "$ICD" ]; then # lớ
     ve() { n=$1; shift; timeout 900 "$@" > "$T/$n.txt" 2> "$T/$n.err" && ok "$n: $(tail -1 "$T/$n.txt" | tr -d '\r')" || { no "$n"; grep -a SAI "$T/$n.txt" | head -5; tail -3 "$T/$n.err"; }; }
     if coi 3d; then
     gcc -std=gnu11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections tests/d12_tile.c -Wl,--gc-sections -o "$T/d12_tile" && "$T/d12_tile" && ok d12_tile || no d12_tile
+    VIGIL_OPT="gpu.indirect=1;gpu.hoi=1" ve d12.indirect $X "$G/d12.exe"
     VIGIL_STATS=1 VIGIL_OPT='gpu.tile=1;gpu.nap=0;gpu.gop=0' ve d12.tile $X "$G/d12.exe"
 gcc -std=gnu11 -O2 -I. -I../core -o "$T/vk_thu" tests/vk_thu.c d3d_vk.c d3d_bc.c d3d_clip.c bo_nho.c dieu_phoi.c toi_uu.c decode.c ../core/nhip.c -lpthread -ldl -lm > "$T/vk_thu.dung" 2>&1 &&
     "$T/vk_thu" > "$T/vk_thu.txt" 2>&1 && ok "vk_thu: $(tail -1 "$T/vk_thu.txt")" || { no vk_thu; grep -aE "HỎNG|error" "$T/vk_thu.txt" "$T/vk_thu.dung" | head -5; }
 VIGIL_VK_WSI=driver timeout 100 "$T/vk_thu" > "$T/vk_wsi.txt" 2>&1 && ok "swapchain của driver: $(tail -1 "$T/vk_wsi.txt")" || { no "swapchain của driver"; grep -a HỎNG "$T/vk_wsi.txt" | head -5; }
-    for n in hlsl dxgi d8 d9 d10 d11 d12 d3dx d2d gl luoi dstorage; do ve "$n.x64" $X "$G/$n.exe"; done
+    # Các guest này cũng thử GDeflate, effect, trộn đỉnh, LOD, indirect và HLSL.
+    for n in hlsl dxgi d8 d9 d10 d11 d12 d3dx d2d gl luoi; do ve "$n.x64" $X "$G/$n.exe"; done
     for n in d9 d10 d11 d12; do VIGIL_VK_NOBC=1 ve "$n.x64" $X "$G/$n.exe"; done # như GPU không đọc được ảnh BC
+    ve dstorage.x64 $X "$G/dstorage.exe" 8
     for n in d9 d10 d11 d12 hlsl gl; do VIGIL_VK_NOCLIP=1 ve "$n.x64" $X "$G/$n.exe"; done # như Mali không có clip distance (d3d_clip.c)
     for n in d2d_32 dxgi_32 d9_32 d8_32 d3dx_32 hlsl_32 luoi_32 gl_32 d10_32 d11_32; do [ -s "$G/$n.exe" ] && ve "$n.x64" $X "$G/$n.exe"; done
     for n in d10_32 d11_32; do [ -s "$G/$n.exe" ] && VIGIL_OPT=wow.buffer=1 ve "$n.partial.x64" $X "$G/$n.exe"; done

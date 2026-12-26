@@ -318,6 +318,7 @@ X(CvSleepCs) X(CvSleepSrw) X(CvRtlCs) X(CvRtlSrw) X(OnceRun) X(OnceBegin) X(Once
 X(glGetStringi) X(gluString) X(gluError) X(wglExtA) X(wglExtE) X(glMap) X(glMapRange) X(glUnmap) X(glFlushRange) X(servname) X(servport) X(protoname) X(protonum) X(WSAIoctl) X(BCryptEncrypt) X(BCryptDecrypt) X(BCryptSignHash)
 X(BCryptVerify) X(MemoryInfo) X(Modules) X(DecodeEx) X(StringPair) X(NetworkParams) X(DnsA) X(DnsW) X(DnsFree)
 X(MfAmType) X(GdipEncoders) X(GdipDecoders) X(TokenInfo) X(ProcAttr) X(WorkingSetEx) X(BarInit) X(BarEnter) X(BarDelete) X(OtmA) X(OtmW) X(CrackH) X(MakeH) X(CrackA) X(CrackW) X(MakeA) X(MakeW) X(AdaptersInfo) X(AdaptersAddresses) X(ArgvW)
+X(NtCreateFile) X(NtOpenFile) X(NtOpenKey) X(NtOpenKeyEx) X(NtOpenEvent) X(NtCreateEvent) X(NtOpenMutant) X(NtCreateMutant) X(NtOpenSemaphore) X(NtCreateSemaphore) X(NtOpenSection) X(NtLoadDriver) X(NtUnloadDriver)
 #undef X
 
 // FormatMessage chèn theo chỉ số, không dùng cách đọc tuần tự của printf.
@@ -383,6 +384,7 @@ const WowSpecial wow_specials[] = {
     { "DnsQuery_A", 24, wow_e_DnsA }, { "DnsQuery_UTF8", 24, wow_e_DnsA }, { "DnsQuery_W", 24, wow_e_DnsW },
     { "DnsFree", 8, wow_e_DnsFree }, { "DnsRecordListFree", 8, wow_e_DnsFree },
     { "GetAdaptersInfo", 8, wow_e_AdaptersInfo }, { "GetAdaptersAddresses", 20, wow_e_AdaptersAddresses },
+    { "NtCreateFile", 44, wow_e_NtCreateFile }, { "ZwCreateFile", 44, wow_e_NtCreateFile }, { "NtOpenFile", 24, wow_e_NtOpenFile }, { "ZwOpenFile", 24, wow_e_NtOpenFile }, { "NtOpenKey", 12, wow_e_NtOpenKey }, { "ZwOpenKey", 12, wow_e_NtOpenKey }, { "NtOpenKeyEx", 16, wow_e_NtOpenKeyEx }, { "ZwOpenKeyEx", 16, wow_e_NtOpenKeyEx }, { "NtOpenEvent", 12, wow_e_NtOpenEvent }, { "ZwOpenEvent", 12, wow_e_NtOpenEvent }, { "NtCreateEvent", 20, wow_e_NtCreateEvent }, { "ZwCreateEvent", 20, wow_e_NtCreateEvent }, { "NtOpenMutant", 12, wow_e_NtOpenMutant }, { "ZwOpenMutant", 12, wow_e_NtOpenMutant }, { "NtCreateMutant", 16, wow_e_NtCreateMutant }, { "ZwCreateMutant", 16, wow_e_NtCreateMutant }, { "NtOpenSemaphore", 12, wow_e_NtOpenSemaphore }, { "ZwOpenSemaphore", 12, wow_e_NtOpenSemaphore }, { "NtCreateSemaphore", 20, wow_e_NtCreateSemaphore }, { "ZwCreateSemaphore", 20, wow_e_NtCreateSemaphore }, { "NtOpenSection", 12, wow_e_NtOpenSection }, { "ZwOpenSection", 12, wow_e_NtOpenSection }, { "NtLoadDriver", 4, wow_e_NtLoadDriver }, { "ZwLoadDriver", 4, wow_e_NtLoadDriver }, { "NtUnloadDriver", 4, wow_e_NtUnloadDriver }, { "ZwUnloadDriver", 4, wow_e_NtUnloadDriver },
     { "CommandLineToArgvW", 8, wow_e_ArgvW }, { "MFCreateAMMediaTypeFromMFMediaType", 24, wow_e_MfAmType },
     { NULL, 0, NULL }
 };
