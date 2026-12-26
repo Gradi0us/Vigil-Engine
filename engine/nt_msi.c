@@ -1,4 +1,5 @@
 #include "nt_msi.h"
+#include "nt_thieu.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -940,6 +941,7 @@ static u32 custom(Session *s, const char *action) {
     MTable *t = ms_table(s->db, "CustomAction");
     int i = lookup(t, action);
     if (i < 0) {
+        if (opt_on(OPT_MISSING)) missing_symbol("MSI","msi.dll",action,0,main_module);
         message(s, action, 1626);
         return 1626;
     }
@@ -1040,7 +1042,50 @@ static bool progress(Session *s, const char *action, int percent) {
     return USER("IsWindow", s->window) != 0;
 }
 #include "nt_msi_dialog.h"
+// Chỉ lấy trạng thái đã công bố nếu người cài chưa chọn tính năng.
+static u32 migrate_features(Session *s) {
+    if (*prop(s,"Installed") || *prop(s,"Preselected") || *prop(s,"ADDLOCAL") ||
+        *prop(s,"REMOVE") || *prop(s,"ADDSOURCE") || *prop(s,"REINSTALL")) return 0;
+    Cpu *c = s->cpu;
+    EACH(t,"Upgrade") ROWS(t,i) {
+        if (!(atoi(C(4)) & 1)) continue;
+        char *list = ms_copy(s->db, prop(s,C(6)));
+        if (!list) return 8;
+        while (list && *list) {
+            const char *id = strsep(&list,";");
+            if (!guid(id)) continue;
+            u64 h = 0;
+            const char *key = join(s, ARP "%s", id);
+            if (ADV("RegOpenKeyExA", 0x80000002u, (u64)key, 0, 0x20019, (u64)&h)) continue;
+            EACH(f,"Feature") ROWS(f,j) {
+                const char *name = cell(f,j,0), *state = join(s,"&%s",name);
+                if (*prop(s,state)) continue;
+                u32 value = 0, type = 0, n = sizeof value;
+                const char *entry = join(s,"Feature.%s",name);
+                if (!ADV("RegQueryValueExA",h,(u64)entry,0,(u64)&type,(u64)&value,(u64)&n) &&
+                    type == 4 && n == sizeof value && (value == 2 || value == 3))
+                    set(s,state,value == 3 ? "3" : "2");
+            }
+            ADV("RegCloseKey",h);
+        }
+    }
+    return s->failed ? 1603 : 0;
+}
+
 static u32 action_run(Session *s, const char *action) {
+    if (IS("ValidateProductID")) {
+        const char *pid = prop(s,"PIDKEY");
+        if (!*prop(s,"ProductID") && *pid) {
+            if (*prop(s,"PIDTemplate")) {
+                if (opt_on(OPT_MISSING)) missing_event(s->cpu,"MSI","PIDTemplate");
+                message(s,action,1626);
+                return 1626;
+            }
+            set(s,"ProductID",pid);
+        }
+        return s->failed ? 1603 : 0;
+    }
+    if (IS("MigrateFeatureStates")) return migrate_features(s);
     if (IS("FindRelatedProducts") || IS("RemoveExistingProducts")) return related(s,IS("RemoveExistingProducts"));
     if (IS("ExecuteAction")) {
         if (s->executed) return 1603;
@@ -1271,6 +1316,18 @@ static u32 action_run(Session *s, const char *action) {
     }
     if (IS("InstallServices") || IS("DeleteServices") || IS("StartServices") || IS("StopServices"))
         return service(s, action);
+    if (IS("RegisterUser")) {
+        const char *code = prop(s,"ProductCode");
+        if (!guid(code)) return 1620;
+        const char *key = join(s, ARP "%s", code);
+        const char *fields[] = {"USERNAME","COMPANYNAME","ProductID"};
+        const char *names[] = {"RegOwner","RegCompany","ProductID"};
+        for (int k = 0; k < 3; k++) {
+            const char *v = prop(s, fields[k]);
+            if (del || *v) TRY(reg(s,0x80000002u,key,names[k],1,del ? NULL : v,del ? 0 : strlen(v)+1));
+        }
+        return 0;
+    }
     if (IS("RegisterProduct") || IS("PublishProduct") || IS("UnpublishProduct") || IS("UnregisterProduct"))
         return publish(s);
     if (IS("PublishFeatures") || IS("UnpublishFeatures")) {

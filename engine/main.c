@@ -105,6 +105,17 @@ static _Noreturn void run(const char *exe, bool check, bool force_tso) {
         atomic_store(&self->cpu.in_api, 1);
         process_exit(run_driver ? driver_main(&self->cpu) : msiexec_main(&self->cpu));
     }
+    if (!main_module->entry && main_module->size) {
+        // PE32+ thuần IL có thể chỉ ghi token Main trong IMAGE_COR20_HEADER.
+        u32 size;
+        u32 clr[6] = {0};
+        const void *header = pe_dir(main_module, 14, &size);
+        if (header && size >= 72) memcpy(clr, header, sizeof clr);
+        if (clr[0] >= 72 && clr[0] <= size &&
+            (clr[4] & 0x11) == 1 && clr[5] && clr[2] && clr[3] &&
+            (u64)clr[2] + clr[3] <= main_module->size)
+            main_module->entry = api_address("mscoree", "_CorExeMain");
+    }
     if (!main_module->entry) die("EXE không có điểm vào");
     atomic_store(&self->cpu.in_api, 1);                                 // như run_stages() trong nt_thread.c
     process_exit((u32)guest_call(&self->cpu, main_module->entry, 1, &peb));

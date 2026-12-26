@@ -1,6 +1,7 @@
 // shell32: thư mục, mục và mảng mục của vỏ, kho thuộc tính, IFileOperation, biểu tượng trong EXE, và các hàm nhỏ quanh chúng.
 #define _GNU_SOURCE
 #include "nt_them_cuaso2.h"
+#include "nt_thieu.h"
 u64 native_stub(const char *dll, const char *name, ApiFn fn); // run.c
 u32 shell_item_new(const char *path, void **o); u32 shell_items_new(char **path, int n, void **o); const char *shell_item_path(void *item); // nt_themshell.c
 u32 c2_shell32_SHCreateStreamFor(Cpu *c, const char *path, void **o); u32 shell_item_bind(const char *path, const Guid *bhid, const Guid *iid, void **o);
@@ -277,7 +278,11 @@ W(shell32, SHCreateAssociationRegistration) { if (P(void *, 1)) *P(void *, 1) = 
 W(shell32, SHCreateDefaultContextMenu) { if (P(void *, 2)) *P(void *, 2) = NULL; return E_NOTIMPL; }
 W(shell32, SHCreateShellFolderView) { if (P(void *, 1)) *P(void *, 1) = NULL; return E_NOTIMPL; }
 W(shell32, SHCreateShellFolderViewEx) { if (P(void *, 1)) *P(void *, 1) = NULL; return E_NOTIMPL; }
-W(shell32, CDefFolderMenu_Create2) { if (P(void *, 8)) *P(void *, 8) = NULL; return E_NOTIMPL; }
+W(shell32, CDefFolderMenu_Create2) {
+    if (P(void *, 8)) *P(void *, 8) = NULL;
+    if (opt_on(OPT_MISSING)) missing_event(c,"import","shell32.dll!CDefFolderMenu_Create2");
+    return E_NOTIMPL;
+}
 W(shell32, SHCreateFileExtractIconW) { if (P(void *, 3)) *P(void *, 3) = NULL; return E_NOTIMPL; }
 W(shell32, SHShellFolderView_Message) { return 0; }
 W(shell32, SHGetInstanceExplorer) { if (P(void *, 0)) *P(void *, 0) = NULL; return E_FAIL; }

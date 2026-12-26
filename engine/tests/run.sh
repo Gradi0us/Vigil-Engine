@@ -97,6 +97,14 @@ for k in x64 arm64; do # thư mục đi qua được mà không liệt kê đư�
     P=; [ "$(id -u)" = 0 ] && P="setpriv --reuid 65534 --regid 65534 --clear-groups"
     HOME="$K/r" VIGIL_ROOT="$K/r" $P $R "$K/FE4E-B880/Thu Muc/Kin.exe" > "$T/kin.$k.txt" 2>&1 && ok "kin $k: chữ thường dưới thư mục không liệt kê được" || no "kin $k"; rm -rf "$K"
 done
+python3 tests/kho_thu.py && ok kho_thu || no kho_thu
+python3 guest/il.py "$T/il.exe" || no "tạo ảnh IL"
+for k in x64 arm64; do
+    [ "$k" = x64 ] && R=$X || R=$A
+    timeout 30 $R "$T/il.exe" > "$T/il.$k.log" 2>&1
+    [ "$?" = 1 ] && grep -q '^vigil: .*\.NET Framework' "$T/il.$k.log" &&
+        ok "điểm vào CLR $k" || no "điểm vào CLR $k"
+done
 self maywin
 TZ=UTC-7 self maywin81 81
 self maywin10 10
@@ -159,7 +167,7 @@ if coi w32 && [ -s "$G/w32_crt.exe" ]; then
     for k in x64 arm64; do
         [ $k = x64 ] && R=$X || R=$A
         timeout 60 $R "$G/w32_crt.exe" 2> "$T/w32_crt.$k.err" | tr -d '\r' > "$T/w32_crt.$k.txt"; cmp -s "$T/w32_crt.want" "$T/w32_crt.$k.txt" && ok "w32_crt $k: giống hệt bản Linux" || no "w32_crt $k"
-        for n in sys_32 sec_32 net_32 w32_eh w32_cpp w32_thr w32_gui w32_use dialog_32 msi_32 files_32 threads_32 gdip_32 chu_32 mf_32; do timeout 120 $R "$G/$n.exe" > "$T/$n.$k.txt" 2> "$T/$n.$k.err" && ok "$n $k: $(tail -1 "$T/$n.$k.txt" | tr -d '\r')" || no "$n $k"; done
+        for n in loader_32 ordinal_32 sys_32 sec_32 net_32 w32_eh w32_cpp w32_thr w32_gui w32_use dialog_32 msi_32 files_32 threads_32 gdip_32 chu_32 mf_32; do timeout 120 $R "$G/$n.exe" > "$T/$n.$k.txt" 2> "$T/$n.$k.err" && ok "$n $k: $(tail -1 "$T/$n.$k.txt" | tr -d '\r')" || no "$n $k"; done
         VIGIL_OPT="he.driver=1" timeout 120 $R "$G/driver_32.exe" > "$T/driver_32.$k.txt" 2> "$T/driver_32.$k.err" && ok "driver_32 $k: $(tail -1 "$T/driver_32.$k.txt" | tr -d '\r')" || no "driver_32 $k"
     done
 fi

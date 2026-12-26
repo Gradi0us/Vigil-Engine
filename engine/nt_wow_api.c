@@ -1,5 +1,6 @@
 // Những hàm phải viết riêng cho mã 32 bit: hoặc bố cục khác hẳn bản 64 bit, hoặc liên quan tới module và ngoại lệ 32 bit.
 #include "nt_wow.h"
+#include "nt_thieu.h"
 #include <strings.h>
 #include <unistd.h>
 
@@ -171,7 +172,17 @@ S(GetModuleFileNameA) { return file_name(c, a, false, out); }
 S(GetModuleFileNameW) { return file_name(c, a, true, out); }
 S(GetProcAddress) {
     u32 at = wow_proc(a[0] ? a[0] : wow_modules->base, a[1] >> 16 ? PTR(char, a[1]) : NULL, a[1]);
-    if (!at) set_err(c, 127);
+    if (!at) {
+        if (opt_on(OPT_MISSING)) {
+            u32 h = a[0] ? a[0] : wow_modules->base;
+            Mod32 *m = wow_module_at(h), *caller = wow_module_at(a[-1]);
+            Module *b = m ? NULL : module_at(h), from = {0};
+            if (caller) memcpy(from.name, caller->name, sizeof from.name);
+            if (m || b) missing_symbol("GetProcAddress", m ? m->name : b->name,
+                a[1] >> 16 ? PTR(char,a[1]) : NULL, (u16)a[1], caller ? &from : NULL);
+        }
+        set_err(c, 127);
+    }
     RET(at);
 }
 S(FreeLibrary) { if (wow_module_at(a[0])) { if (wow_unload(c, a[0])) RET(1); set_err(c, 126); RET(0); } return false; }
@@ -204,7 +215,9 @@ static bool query(Cpu *c, u32 at, u32 to, u32 len, u64 *out) { // MEMORY_BASIC_I
     if (len < 28) { set_err(c, 24); RET(0); }
     if (at >= 0x7fff0000u || !wow_engine(c, "kernel32", "VirtualQuery", 3, (u64[]){ at, (u64)m, 48 })) { set_err(c, 87); RET(0); }
     const u8 *b = (u8 *)m; u64 size = m[3];
-    if (size > 0x7fff0000ull - at) size = (0x7fff0000ull - at) & ~0xfffull;
+    // VirtualQuery làm tròn địa chỉ xuống đầu trang trước khi tính RegionSize.
+    if (m[0] > at || size <= at - m[0]) { set_err(c, 87); RET(0); }
+    if (size > 0x7fff0000ull - m[0]) size = 0x7fff0000ull - m[0];
     o[0] = (u32)m[0]; o[1] = (u32)m[1]; memcpy(o + 2, b + 16, 4); o[3] = (u32)size; memcpy(o + 4, b + 32, 12);
     Mod32 *image = wow_module_at(at);
     if (image) { o[1] = image->base; o[2] = 0x80; o[6] = 0x1000000; }

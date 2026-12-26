@@ -154,7 +154,7 @@ static int scheduled(Session *s,const char *name) {
     static const char *const operations[]={"InstallFiles","RemoveFiles","CreateFolders","RemoveFolders",
         "WriteRegistryValues","RemoveRegistryValues","CreateShortcuts","RemoveShortcuts","DuplicateFiles",
         "RemoveDuplicateFiles","WriteIniValues","RemoveIniValues","WriteEnvironmentStrings","RemoveEnvironmentStrings",
-        "InstallServices","StartServices","StopServices","DeleteServices","PublishProduct","RegisterProduct",
+        "InstallServices","StartServices","StopServices","DeleteServices","PublishProduct","RegisterProduct","RegisterUser",
         "UnpublishProduct","UnregisterProduct","PublishFeatures","UnpublishFeatures","ProcessComponents",NULL};
     for (int i=0;s->active && operations[i];i++) if (EQ(name,operations[i])) return 1;
     return 0;

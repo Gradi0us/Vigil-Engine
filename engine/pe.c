@@ -284,6 +284,21 @@ int pe_subsystem(void) { return IMG(main_module)->subsystem; }
 
 static Module *load(const char *name, const Search *s, u32 *err, int depth);
 static u64 forwarded(const char *text, int depth);
+// Tra ngược trên chính bảng xuất đã dựng, kể cả số tự cấp.
+const char *builtin_export_name(Module *m, u32 ordinal);
+const char *builtin_export_name(Module *m, u32 ordinal) {
+    u32 size;
+    u8 *e = pe_dir(m, 0, &size);
+    if (!e || size < 40) return NULL;
+    u32 k = ordinal - rd32(e + 16), n = rd32(e + 24);
+    if (k >= rd32(e + 20)) return NULL;
+    u8 *names = at_rva(m, rd32(e + 32), (u64)n * 4);
+    u8 *ords = at_rva(m, rd32(e + 36), (u64)n * 2);
+    if (names && ords) for (u32 i = 0; i < n; i++)
+        if (rd16(ords + 2ull * i) == k) return str_rva(m, rd32(names + 4ull * i));
+    return NULL;
+}
+
 static u64 find_export(Module *m, const char *name, u32 ordinal, int hint, int depth) {
     u32 size; u8 *e = pe_dir(m, 0, &size);
     if (!e || size < 40) return 0;
@@ -340,7 +355,13 @@ u64 module_proc(Module *m, const char *name, u32 ordinal) {
 // ======== DLL tích hợp ========
 
 // Số thứ tự cố định của vài DLL cũ: có chương trình nhập theo số
-static const struct { const char *dll, *names; } ordinals[] = { // "số Tên", cách nhau bằng dấu cách
+extern bool wow_on __attribute__((weak)); // decode.c: tiến trình đang chạy EXE 32 bit
+#define WOW_ON __builtin_expect(&wow_on && wow_on, 0)
+typedef struct { const char *dll, *names; } OrdinalMap;
+static const OrdinalMap wow_ordinals[] = {
+#include "nt_wow_ord.h"
+};
+static const OrdinalMap ordinals[] = { // "số Tên", cách nhau bằng dấu cách
     { "wldap32", "10 ldap_abandon 11 ldap_add 12 ldap_get_optionW 13 ldap_unbind 14 ldap_set_optionW "
         "16 LdapGetLastError 17 cldap_open 18 LdapMapErrorToWin32 19 ldap_compare 20 ldap_delete "
         "21 ldap_result2error 22 ldap_err2string 23 ldap_modify 24 ldap_modrdn 25 ldap_open "
@@ -405,13 +426,26 @@ static const struct { const char *dll, *names; } ordinals[] = { // "số Tên", 
     { "xinput1_4", "2 XInputGetState 3 XInputSetState 4 XInputGetCapabilities 5 XInputEnable 7 XInputGetBatteryInformation 8 XInputGetKeystroke 10 XInputGetAudioDeviceIds 100 XInputGetStateEx" },
     { "xinput1_3", "2 XInputGetState 3 XInputSetState 4 XInputGetCapabilities 5 XInputEnable 6 XInputGetDSoundAudioDeviceGuids 7 XInputGetBatteryInformation 8 XInputGetKeystroke 100 XInputGetStateEx" },
     { "d3d12", "101 D3D12CreateDevice 102 D3D12GetDebugInterface" },
-    { "shlwapi", "12 SHCreateMemStream 176 IUnknown_QueryService 219 QISearch 437 IsOS 487 SHCreateMemStream" },
-    { "shell32", "28 SHILCreateFromPath 155 ILFree 157 ILCreateFromPathW 165 SHCreateDirectory 680 IsUserAnAdmin" },
+    { "shlwapi", "1 ParseURLA 2 ParseURLW 12 SHCreateMemStream 176 IUnknown_QueryService 219 QISearch 437 IsOS 487 SHLoadIndirectString" },
+    { "shell32", "28 SHILCreateFromPath 155 ILFree 157 ILCreateFromPath 165 SHCreateDirectory 680 IsUserAnAdmin 701 CDefFolderMenu_Create2" },
 };
-static const struct { const char *dll, *to, *name; } same_as[] = { { "xinput1_4", "XInputGetState", "XInputGetStateEx" }, { "xinput1_3", "XInputGetState", "XInputGetStateEx" } };
+static const struct { const char *dll, *to, *name; } same_as[] = { { "shell32", "ILCreateFromPathW", "ILCreateFromPath" }, { "xinput1_4", "XInputGetState", "XInputGetStateEx" }, { "xinput1_3", "XInputGetState", "XInputGetStateEx" } };
 
 typedef struct { const char *name; u32 number, ordinal, priority; } Export;
 static int by_name(const void *a, const void *b) { return strcmp(((const Export *)a)->name, ((const Export *)b)->name); }
+static u32 assign_ordinals(Export *ex, int n, const char *bare, const OrdinalMap *map, size_t count, u32 top) {
+    for (size_t k = 0; k < count; k++) if (!strcmp(map[k].dll, bare)) {
+        char w[96];
+        for (const char *p = map[k].names; *p;) {
+            u32 o = (u32)strtoul(p, (char **)&p, 10); size_t w_n = strcspn(++p, " ");
+            snprintf(w, sizeof(w), "%.*s", (int)w_n, p); p += w_n; if (*p) p++;
+            Export *e = bsearch(&(Export){ .name = w }, ex, (size_t)n, sizeof(*ex), by_name);
+            if (e && !e->ordinal) e->ordinal = o;
+            if (o > top) top = o;
+        }
+    }
+    return top;
+}
 static Image *made; // mọi ảnh tích hợp đã dựng
 static pthread_mutex_t made_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -444,16 +478,8 @@ static Image *image_build(const char *bare, const char *keys) { // đang giữ m
     }
     n = uniq;
     u32 top = 0; size_t text = 0, chars = strlen(bare) + 8;
-    for (size_t k = 0; k < sizeof(ordinals) / sizeof(*ordinals); k++) if (!strcmp(ordinals[k].dll, bare)) {
-        char w[64];
-        for (const char *p = ordinals[k].names; *p;) {
-            u32 o = (u32)strtoul(p, (char **)&p, 10); size_t w_n = strcspn(++p, " ");
-            snprintf(w, sizeof(w), "%.*s", (int)w_n, p); p += w_n; if (*p) p++;
-            Export *e = bsearch(&(Export){ .name = w }, ex, (size_t)n, sizeof(*ex), by_name);
-            if (e && !e->ordinal) e->ordinal = o;
-            if (o > top) top = o;
-        }
-    }
+    top = assign_ordinals(ex,n,bare,ordinals,sizeof ordinals / sizeof *ordinals,top);
+    if (WOW_ON) top = assign_ordinals(ex,n,bare,wow_ordinals,sizeof wow_ordinals / sizeof *wow_ordinals,top);
     u32 next = top; // hàm không có số riêng thì đánh số tiếp theo thứ tự tên
     for (int i = 0; i < n; i++) { if (!ex[i].ordinal) ex[i].ordinal = ++next; chars += strlen(ex[i].name) + 1; }
     u32 last = next ? next : 1;
@@ -693,8 +719,6 @@ bad:
     return NULL;
 }
 // Cho CreateProcess và GetBinaryType: 0 là EXE x64 chạy được. subsystem: 2 cửa sổ, 3 console
-extern bool wow_on __attribute__((weak)); // decode.c: tiến trình đang chạy EXE 32 bit
-#define WOW_ON __builtin_expect(&wow_on && wow_on, 0)
 extern int wow_load(const char *host, Module *m, u32 *subsystem) __attribute__((weak)); // nt_wow.c: nạp EXE 32 bit; 0 nếu không phải
 u32 pe_probe(const char *host, u32 *subsystem) {
     u8 h[4096]; int fd = open(host, O_RDONLY | O_CLOEXEC); u32 pe = 0, e = 0;

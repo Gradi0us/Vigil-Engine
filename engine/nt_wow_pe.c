@@ -1,5 +1,6 @@
 // Bộ nạp PE32 (i386): EXE và DLL 32 bit, PEB32, TEB32, TLS.
 #include "nt_wow.h"
+#include "nt_thieu.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -68,7 +69,12 @@ static u32 proc_in(Mod32 *m, const char *name, u32 ordinal, int depth) {
     return m->base + at;
 }
 // DLL tích hợp: bản 64 bit của engine, mỗi hàm được bọc thêm một cửa 32 bit
+extern const char *builtin_export_name(Module *, u32);
 static u32 builtin_proc(Module *m, const char *name, u32 ordinal) {
+    if (!name && m->builtin) {
+        name = builtin_export_name(m, ordinal);
+        if (!name) return 0;
+    }
     if (name && (!strcmp(m->name, "msvcrt.dll") || !strncmp(m->name, "ucrt", 4) || !strncmp(m->name, "msvcr", 5) || !strncmp(m->name, "api-ms-win-crt", 14))) {
         u32 d = wow_data(name);
         if (d) return d;
@@ -284,6 +290,11 @@ static bool bind(Mod32 *m) {
             if (!at) { // chỉ báo khi bị gọi, như bản 64 bit
                 char num[80]; if (!name) snprintf(num, sizeof num, "%.60s.#%u", dll, v & 0xffff);
                 if (wow_trace) fprintf(stderr, "vigil: thiếu %s.%s\n", dll, name ? name : num);
+                if (opt_on(OPT_MISSING)) {
+                    Module from = {0};
+                    memcpy(from.name, m->name, sizeof from.name);
+                    missing_symbol("import", dll, name, (u16)v, &from);
+                }
                 missing++; at = wow_stub_named(dll, name ? name : num, 0);
             }
             memcpy(o, &at, 4);

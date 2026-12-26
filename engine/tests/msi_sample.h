@@ -88,7 +88,7 @@ static size_t sample(Octet *b, unsigned unit) {
           "FileCost", "", "200", "CostFinalize", "", "300", "InstallValidate", "", "400", "InstallInitialize", "",
           "500", "RemoveShortcuts", "", "600", "RemoveRegistryValues", "", "700", "RemoveFiles", "", "800",
           "RemoveFolders", "", "900", "CreateFolders", "", "1000", "InstallFiles", "", "1100", "WriteRegistryValues",
-          "", "1200", "CreateShortcuts", "", "1300", "RegisterProduct", "", "1400", "Abort", "FAIL = 1", "1500",
+          "", "1200", "CreateShortcuts", "", "1300", "RegisterUser", "", "1350", "RegisterProduct", "", "1400", "Abort", "FAIL = 1", "1500",
           "InstallFinalize", "", "1600");
     for (unsigned j = 0; j < 4; j++)
         for (unsigned i = 0; i < ncol; i++) {

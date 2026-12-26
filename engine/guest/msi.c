@@ -111,6 +111,12 @@ int main(void) {
     MSIHANDLE session=0;
     T(!MsiOpenPackageA(path,&session));
     T(!MsiDoActionA(session,"FindRelatedProducts"));
+    T(!MsiSetPropertyA(session,"PIDKEY","ABC-123"));
+    T(!MsiDoActionA(session,"ValidateProductID"));
+    char pid[32];
+    DWORD cap = sizeof pid;
+    T(!MsiGetPropertyA(session,"ProductID",pid,&cap) && !strcmp(pid,"ABC-123"));
+    T(!MsiDoActionA(session,"MigrateFeatureStates"));
     T(!MsiDoActionA(session,"InstallInitialize"));
     T(!MsiDoActionA(session,"InstallExecute"));
     T(!MsiDoActionA(session,"InstallFinalize"));
@@ -118,7 +124,11 @@ int main(void) {
     MsiSetInternalUI(INSTALLUILEVEL_NONE, NULL);
     T(MsiInstallProductA(path, "FAIL=1") == 1603);
     T(missing(file) && missing(link) && missing(dir) && value(NULL));
-    T(!MsiInstallProductA(path, ""));
+    T(!MsiInstallProductA(path, "USERNAME=TestUser"));
+    DWORD bytesOwner = sizeof pid;
+    T(!RegGetValueA(HKEY_LOCAL_MACHINE,
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\" SAMPLE_CODE,
+        "RegOwner", RRF_RT_REG_SZ, NULL, pid, &bytesOwner) && !strcmp(pid,"TestUser"));
     T(content(file, "hello"));
     T(value("Vigil G4"));
     T(MsiQueryProductStateA(SAMPLE_CODE) == INSTALLSTATE_DEFAULT);
