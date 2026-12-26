@@ -1,8 +1,9 @@
 // Đồ hoạ, tiếng và tay cầm của chương trình 32 bit: những hàm COM mà đổi từng tham số chưa đủ.
-//   @M @m  ID3D11DeviceContext::Map, Unmap      @B @T @S @n  Map và Unmap của ID3D10Buffer, ID3D10Texture, IDXGISurface
+//   @M @m  ID3D11DeviceContext::Map, Unmap      @B @T @S @n @t  Map và Unmap của ID3D10Buffer, ID3D10Texture, IDXGISurface
 //   @F @G  IDirectInputDevice8::SetDataFormat, GetDeviceData
 // Vùng Map của driver thường nằm trên 4 GB: chương trình nhận một bản ở vùng thấp, chép lại lúc Unmap. Driver đặt được vùng Map dưới 2 GB thì không có bản nào.
 #include "nt_wow.h"
+#include "d3d.h"
 #include "toi_uu.h"
 #define PTR(T, v) ((T *)(u64)(v))
 enum { MAP_READ = 1, MAP_WRITE, MAP_READWRITE, MAP_DISCARD, MAP_NOOVERWRITE, KEEP = 32 << 20 };
@@ -15,7 +16,6 @@ static u32 shadow_map(u64 res, u32 sub, u32 type, u64 high, size_t size, bool bu
     pthread_mutex_lock(&shadow_mu);
     Shadow *s = shadows;
     while (s && (s->res != res || s->sub != sub || s->high)) s = s->next;
-    bool fresh = !s || s->size != size;
     if (s && s->size != size) { shadow_held += size - s->size; wow_free(s->low); s->size = size; s->low = wow_malloc(size); }
     if (!s) {
         for (Shadow **p = &shadows, *o; shadow_held + size > KEEP && (o = *p); ) { if (o->high || o->used + 64 > shadow_clock) { p = &o->next; continue; } *p = o->next; shadow_held -= o->size; wow_free(o->low); free(o); }
@@ -25,7 +25,7 @@ static u32 shadow_map(u64 res, u32 sub, u32 type, u64 high, size_t size, bool bu
     if (!s || !s->low) die("hết bộ nhớ thấp khi Map %zu byte", size);
     s->partial = buffer && opt_on(OPT_WOW_BUFFER);
     s->used = ++shadow_clock; s->type = type; s->high = PTR(u8, high);
-    if (type == MAP_READ || type == MAP_WRITE || type == MAP_READWRITE || (type == MAP_NOOVERWRITE && (fresh || s->partial))) memcpy(s->low, s->high, size);
+    if (type == MAP_READ || type == MAP_WRITE || type == MAP_READWRITE || type == MAP_NOOVERWRITE) memcpy(s->low, s->high, size);
     pthread_mutex_unlock(&shadow_mu);
     return (u32)(u64)s->low;
 }
@@ -87,11 +87,12 @@ static bool high_of(u32 v, u64 *at) { *at = v; return v && wow_untoken(v, at) &&
 void wow_hook_before(Cpu *c, char h, u32 *a) {
     (void)c;
     if (h == 'm') wow_shadow_put(wow_ptr64(a[1]), a[2]);
+    if (h == 't') wow_shadow_put(wow_ptr64(a[0]), a[1]);
     if (h == 'n') { u64 o = wow_ptr64(a[0]); wow_shadow_put(o, 0); }
 }
-void wow_hook_after(Cpu *c, char h, u32 *a, u32 r) {
+u64 wow_hook_after(Cpu *c, char h, u32 *a, u64 r) {
     u64 at;
-    if ((i32)r < 0) return;
+    if ((i32)r < 0) return r;
     if (h == 'M' && a[5]) { u32 *o = PTR(u32, a[5]); u64 res = wow_ptr64(a[1]); if (high_of(o[0], &at)) {
         bool buffer;
         size_t size = map_size(c,res,a[2],10,o[1],o[2],&buffer);
@@ -99,9 +100,26 @@ void wow_hook_after(Cpu *c, char h, u32 *a, u32 r) {
     } }
     if (h == 'B' && a[3]) { u32 *o = PTR(u32, a[3]); u64 res = wow_ptr64(a[0]); if (high_of(o[0], &at)) o[0] = shadow_map(res, 0, a[1], at, map_size(c, res, 0, 12, 0, 0, NULL), true); }
     if (h == 'T' && a[4]) { u32 *o = PTR(u32, a[4]); u64 res = wow_ptr64(a[0]); u32 kind = 0; vcall(c, res, 7, 2, (u64[]){ res, (u64)&kind });
-        if (kind == 2) { if (*o && wow_untoken(*o, &at)) { u32 d[8] = { 0 }; vcall(c, res, 12, 2, (u64[]){ res, (u64)d }); *o = wow_shadow_get(res, 0, a[2], at, (size_t)d[0] * 16); } } // 1D không trả độ rộng dòng: 16 byte là cỡ điểm lớn nhất
-        else if (high_of(o[0], &at)) o[0] = wow_shadow_get(res, 0, a[2], at, map_size(c, res, a[1], 12, o[1], kind == 4 ? o[2] : 0, NULL)); }
+        if (kind == 2) {
+            if (high_of(*o, &at)) {
+                u32 d[8] = { 0 };
+                vcall(c, res, 12, 2, (u64[]){ res, (u64)d });
+                const DxFmt *fmt = dx_format(d[3]);
+                u32 level = d[1] ? a[1] % d[1] : 0;
+                u32 width = level < 32 ? d[0] >> level : 0;
+                // Texture1D không trả RowPitch. Chỉ chép đúng một hàng của mức mip.
+                if (!fmt) {
+                    vcall(c, res, 11, 2, (u64[]){ res, a[1] });
+                    log_api("Map Texture1D: định dạng lạ");
+                    *o = 0;
+                    return DXGI_ERROR_UNSUPPORTED;
+                }
+                *o = wow_shadow_get(res, a[1], a[2], at, dx_row_pitch(fmt, width ? width : 1));
+            }
+        }
+        else if (high_of(o[0], &at)) o[0] = wow_shadow_get(res, a[1], a[2], at, map_size(c, res, a[1], 12, o[1], kind == 4 ? o[2] : 0, NULL)); }
     if (h == 'S' && a[1]) { u32 *o = PTR(u32, a[1]); u64 s = wow_ptr64(a[0]); u32 d[8] = { 0 }; if (high_of(o[1], &at)) { vcall(c, s, 8, 2, (u64[]){ s, (u64)d }); o[1] = wow_shadow_get(s, 0, a[2] & 1 && !(a[2] & 2) ? MAP_READ : MAP_READWRITE, at, (size_t)o[0] * d[1]); } }
+    return r;
 }
 // Hàm mà lớp này gọi thay hẳn. false: đi đường chung
 bool wow_hook_instead(Cpu *c, char h, const char *name, int slot, u32 *a, u64 *out) {

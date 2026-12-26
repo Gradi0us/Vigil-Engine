@@ -6,7 +6,7 @@
 // "lỏng" là kết quả x86 cho phép và chỉ có khi máy thật sự đảo thứ tự: nếu luôn bằng 0 thì máy này không lộ ra được gì, và 0 lần cấm không chứng minh được nhiều.
 //
 // Vì sao đủ theo mô hình bộ nhớ Arm (Arm ARM B2.3, "barrier-ordered-before"). x86 giữ ba thứ tự, chỉ thả ghi rồi đọc:
-//   cặp x86       dmb                                 rcpc (mặc định)                          stlr
+//   cặp x86       dmb                                 rcpc (cpu.nha=0)                         stlr (mặc định)
 //   đọc -> đọc    LDR; DMB ISHLD: rào đứng sau mỗi    LDAPR: mọi lượt sau nó phải đợi nó        như rcpc
 //   đọc -> ghi    lượt đọc, chặn cả đọc lẫn ghi sau   (acquire-PC, chặn cả đọc lẫn ghi sau)     như rcpc
 //   ghi -> ghi    DMB ISHST; STR                      DMB ISHST; STR                            STLR: đợi mọi lượt trước nó

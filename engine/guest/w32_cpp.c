@@ -11,6 +11,14 @@ int main(void) {
     int object[2] = {-1,0x12345678};
     if (!init || !drop || init(object,3) != object || object[0] != 3 || object[1] != 0x12345678) return 3;
     drop(object);
+    const char *old[] = {"msvcp120.dll","msvcp110.dll","msvcp100.dll","msvcp90.dll"};
+    for (unsigned i = 0; i < sizeof old / sizeof *old; ++i) {
+        HMODULE dll = LoadLibraryA(old[i]);
+        if (!dll) return 4;
+        const char *(__cdecl *message)(int) = (void *)GetProcAddress(dll,"?_Winerror_map@std@@YAPBDH@Z");
+        const char *text = message ? message(2) : NULL;
+        if (!text || !*text || GetProcAddress(dll,"_Mtx_internal_imp_size_")) return 5;
+    }
     puts("msvcp140 x86 OK");
     return 0;
 }

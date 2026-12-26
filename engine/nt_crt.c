@@ -365,10 +365,11 @@ static void list_run(Cpu *c, FnList *l) { // lấy ra trước rồi mới gọi
 FN(_onexit) { u64 f = arg(c, 0); list_add(&at_exit, f); return f; }
 FN(atexit) { list_add(&at_exit, arg(c, 0)); return 0; }
 FN(_crt_at_quick_exit) { list_add(&at_quick, arg(c, 0)); return 0; }
+static void *any_realloc(void *p, u64 n);
 FN(__dllonexit) { // (hàm, đầu bảng, cuối bảng) của riêng DLL
     u64 fn = arg(c, 0), **b = P(u64 *, 1), **e = P(u64 *, 2);
     size_t n = (size_t)(*e - *b);
-    u64 *v = realloc(*b, (n + 1) * 8);
+    u64 *v = any_realloc(*b, (n + 1) * 8); // bảng do DLL tự cấp bằng malloc của nó, tức trên heap của tiến trình
     if (!v) return 0;
     v[n] = fn; *b = v; *e = v + n + 1;
     return fn;
@@ -1842,6 +1843,7 @@ const Api api_crt[] = {
 
     // C++ của msvcrt
     X(__std_exception_copy) X(__std_exception_destroy) X(__std_type_info_name) X(__std_type_info_compare) X(__std_type_info_hash) A(__std_type_info_destroy_list, zero) A(__unDName, zero) A(__unDNameEx, zero)
+    A(_calloc_crt, calloc) A(_malloc_crt, malloc) A(__clean_type_info_names_internal, zero) A(?_type_info_dtor_internal_method@type_info@@QEAAXXZ, zero) // msvcr100-120: phần khởi động của DLL liên kết tĩnh gọi tới
     A(??1type_info@@UEAA@XZ, zero) A(??8type_info@@QEBAHAEBV0@@Z, ti_eq) A(??9type_info@@QEBAHAEBV0@@Z, ti_ne) A(?name@type_info@@QEBAPEBDXZ, ti_name) A(?raw_name@type_info@@QEBAPEBDXZ, ti_raw) A(?before@type_info@@QEBAHAEBV1@@Z, ti_before)
 
     V(__RTDynamicCast) V(__RTtypeid) V(__RTCastToVoid) V(_set_se_translator)

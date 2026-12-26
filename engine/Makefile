@@ -13,12 +13,12 @@ W32CXX ?= i686-w64-mingw32-g++-posix
 WCXX   ?= $(shell command -v x86_64-w64-mingw32-g++-posix || echo x86_64-w64-mingw32-g++)
 FLAGS   = -std=gnu11 -O2 -g -Wall -Wextra -ffp-contract=off -I../core -MMD -MP
 SRC     = main run pe decode interp x87 jit toi_uu dieu_phoi bo_nho nt_core nt_nls nt_nls_tab nt_crt nt_crt_stdio nt_thread nt_seh nt_shared nt_user nt_ban nt_gdi nt_gui screen \
-          nt_proc nt_dichvu nt_com nt_net nt_snd snd nt_vk $(basename $(wildcard d3d_*.c nt_dxgi.c nt_d3d*.c gl_*.c nt_gl*.c nt_mf*.c mf_*.c nt_dinput.c nt_xaudio.c nt_d2d.c nt_dwrite.c nt_wic.c nt_gdiplus.c nt_wow*.c x86_32*.c jit_*.c nt_them*.c nt_ddraw.c nt_msvcp*.c nt_omp.c nt_dstorage.c))
+          nt_proc nt_dichvu nt_msi_goi nt_msi_sql nt_msi nt_com nt_net nt_snd snd nt_vk $(basename $(wildcard d3d_*.c nt_dxgi.c nt_d3d*.c gl_*.c nt_gl*.c nt_mf*.c mf_*.c nt_dinput.c nt_xaudio.c nt_d2d.c nt_dwrite.c nt_wic.c nt_gdiplus.c nt_wow*.c x86_32*.c jit_*.c nt_them*.c nt_ddraw.c nt_msvcp*.c nt_omp.c nt_dstorage.c))
 X64     = $(SRC:%=$(OUT)/x64/%.o) $(OUT)/x64/nhip.o
 ARM     = $(SRC:%=$(OUT)/arm64/%.o) $(OUT)/arm64/nhip.o
-GUEST   = hello crt files sys threads seh gui khoi cpu toan proc ban com sec dichvu net snd chu dialog hlsl dxgi do mf pad gdip gl ram nhan2 cuaso2 mang2 nls
-VKGUEST = vkinfo vkcube d3d11cube d3d11luong d3d12cube d3d9cube d9 d10 d11 d12 d8 d3dx d2d luoi dstorage
-W32     = d2d_32 sys_32 sec_32 net_32 dxgi_32 w32_eh w32_cpp w32_crt w32_gui w32_thr w32_use d9_32 d8_32 d3dx_32 hlsl_32 dialog_32 files_32 luoi_32 threads_32 gl_32 gdip_32 chu_32 d10_32 d11_32 mf_32 snd_32 com_32 # EXE 32 bit, cần gcc-mingw-w64-i686 và g++-mingw-w64-i686
+GUEST   = hello crt files sys threads seh gui khoi cpu toan proc ban com sec dichvu msi net snd chu dialog hlsl dxgi do mf pad gdip gl ram nhan2 cuaso2 mang2 nls tls0 kin phu
+VKGUEST = vkinfo vkcube d3d11cube d3d11luong d3d12cube d3d9cube d9 d10 d11 d12 d8 d3dx d2d luoi dstorage ep11 ep12
+W32     = d2d_32 sys_32 sec_32 net_32 dxgi_32 w32_eh w32_cpp w32_crt w32_gui w32_thr w32_use d9_32 d8_32 d3dx_32 hlsl_32 dialog_32 msi_32 files_32 luoi_32 threads_32 gl_32 gdip_32 chu_32 d10_32 d11_32 mf_32 snd_32 com_32 # EXE 32 bit, cần gcc-mingw-w64-i686 và g++-mingw-w64-i686
 
 all: $(OUT)/vigil-run
 $(OUT)/x64/nt_msvcp.o $(OUT)/arm64/nt_msvcp.o: nt_msvcp32_anh.inc
@@ -45,10 +45,12 @@ LIBS_sys     = -lole32 -lshell32 -lshlwapi -lpsapi -luuid
 LIBS_threads = -lsynchronization
 LIBS_gui     = -mwindows -lgdi32 -luser32 -lwinmm
 LIBS_ban     = -mwindows -lgdi32 -luser32
+LIBS_phu     = -lgdi32 -luser32
 LIBS_khoi    = -mwindows -lgdi32 -luser32 -lwinmm
 LIBS_com     = -loleaut32 -lole32 -luuid -lshlwapi -lrpcrt4
 LIBS_sec     = -lbcrypt -lcrypt32 -ladvapi32
 LIBS_dichvu  = -ladvapi32
+LIBS_msi = -lmsi -ladvapi32
 LIBS_net     = -lws2_32 -lmswsock -liphlpapi -ldnsapi -lwinhttp -lwininet
 LIBS_snd     = -lole32 -ldsound -lwinmm -luuid
 LIBS_chu     = -mwindows -lgdi32 -luser32
@@ -103,6 +105,9 @@ $(OUT)/guest/w32_use.exe: guest/w32_use.c guest/w32_dll.c | $(OUT)/guest
 	$(W32CC) -O2 -shared -static-libgcc -s -o $(OUT)/guest/w32_a.dll guest/w32_dll.c -Wl,--out-implib,$(OUT)/guest/libw32_a.a
 	cp $(OUT)/guest/w32_a.dll $(OUT)/guest/w32_b.dll
 	$(W32CC) -O2 -static -s -o $@ $< $(OUT)/guest/libw32_a.a
+$(OUT)/guest/tls0.exe: guest/tls0.c guest/w32_dll.c | $(OUT)/guest
+	$(WCC) -O2 -shared -static-libgcc -s -o $(OUT)/guest/tls0_a.dll guest/w32_dll.c -Wl,--out-implib,$(OUT)/guest/libtls0_a.a
+	$(WCC) -O2 -Wall -Wextra -static -s -o $@ $< $(OUT)/guest/libtls0_a.a
 # EXE dựng theo kiểu MSVC (bảng SEH, C++ EH, TLS của Visual C++), bằng clang và lld-link
 $(OUT)/guest/msvc.exe: guest/msvc.cpp guest/msvc/msvc_crt.def guest/msvc/msvc_vc.def guest/msvc/msvc_k32.def | $(OUT)/guest
 	for k in crt vc k32; do x86_64-w64-mingw32-dlltool -d guest/msvc/msvc_$$k.def -l $(OUT)/guest/msvc_$$k.lib || exit 1; done

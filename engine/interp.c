@@ -315,6 +315,22 @@ static void string_op(Cpu *c, const Insn *i) {
             }
             break;
         }
+        if (flat && left > 1 && di - s >= (u64)n) { // đích gối sau nguồn: kết quả là mẫu di - s byte đầu lặp lại. Phần đã ghi dùng làm nguồn cho lượt sau, nên mỗi lượt dài gấp đôi
+            const u64 dist = di - s;
+            while (left) {
+                u64 back = (di - s) / dist * dist, from = di - back, a = 4096 - (di & 4095), b = back == dist ? 4096 - (from & 4095) : back, k = back; // from sau dist byte đầu là chỗ vừa ghi, chắc chắn đọc được
+                if (k > a) k = a;
+                if (k > b) k = b;
+                k /= n;
+                if (!k) k = 1;
+                if (k > left) k = left;
+                sto(di, 1, ld(from, 1));
+                memmove((void *)di, (void *)from, k * n);
+                si += k * n; di += k * n; left -= k;
+                SAVE();
+            }
+            break;
+        }
         for (; left; ) { sto(di, n, ld(si + seg, n)); si = (si + step) & am; di = (di + step) & am; left--; SAVE(); }
         break;
     }
@@ -348,6 +364,7 @@ static void string_op(Cpu *c, const Insn *i) {
     }
     default: { // CMPS
         u64 x = 0, y = 0;
+        if (flat && i->rep == 2) while (left * n > 8 && (si & 4095) <= 4088 && (di & 4095) <= 4088 && ld(si + seg, 8) == ld(di, 8)) si += 8, di += 8, left -= 8 / n; // đoạn đầu giống nhau: tám byte một lượt
         while (left) { x = ld(si + seg, n); y = ld(di, n); si = (si + step) & am; di = (di + step) & am; left--; if (i->rep && (x == y) != (i->rep == 2)) break; }
         f_sub(c, x, y, 0, n);
     }

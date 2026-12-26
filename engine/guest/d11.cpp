@@ -191,6 +191,30 @@ int main(int argc, char **argv) {
     only = argv + 1; only_n = argc - 1;
     static const D3D_FEATURE_LEVEL want[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
     HRESULT r = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0, want, 2, D3D11_SDK_VERSION, &dev, &level, &ctx); if (FAILED(r)) { printf("SAI D3D11CreateDevice: %08lx\n", (unsigned long)r); return 1; }
+#ifndef _WIN64
+    if (begin("Map buffer x86")) {
+        UINT words[33] = {};
+        ID3D11Buffer *dynamic = buf(sizeof words, D3D11_BIND_VERTEX_BUFFER, words, 0, 0,
+                                   D3D11_USAGE_DYNAMIC, D3D11_CPU_ACCESS_WRITE);
+        words[0] = 19;
+        ID3D11Buffer *source = buf(sizeof words, D3D11_BIND_VERTEX_BUFFER, words);
+        if (dynamic && source) {
+            for (int pass = 0; pass < 2; ++pass) {
+                if (pass) ctx->CopyResource(dynamic, source);
+                D3D11_MAPPED_SUBRESOURCE m = {};
+                HRESULT result = ctx->Map(dynamic, 0, D3D11_MAP_WRITE_NO_OVERWRITE, 0, &m);
+                OK(result);
+                if (FAILED(result)) break;
+                ((UINT *)m.pData)[32] = 42;
+                ctx->Unmap(dynamic, 0);
+            }
+            words[32] = 42;
+            auto actual = read(dynamic);
+            check(actual.size() == 33 && !memcmp(actual.data(), words, sizeof words), "NO_OVERWRITE sau CopyResource");
+        }
+        REL(source); REL(dynamic);
+    }
+#endif
     for (int stream = 1; stream <= 3; stream++) {
         D3D11_QUERY_DESC desc = { (D3D11_QUERY)(D3D11_QUERY_SO_STATISTICS_STREAM0 + 2 * stream), 0 };
         ID3D11Query *q = NULL;

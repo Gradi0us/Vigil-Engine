@@ -160,7 +160,7 @@ static Mod32 *image32(const char *host, u32 *err, u8 *f, size_t len) {
     if (len < 0x200) { free(f); return NULL; }
     u32 pe = r32(f + 0x3c);
     if (r16(f) != 0x5a4d || pe > len - 0x100 || r32(f + pe) != 0x4550 || r16(f + pe + 4) != 0x14c || r16(f + pe + 24) != 0x10b) { free(f); return NULL; }
-    u32 want = r32(f + pe + 0x34), size = (r32(f + pe + 0x50) + 0xffff) & ~0xffffu, head = r32(f + pe + 0x54), ns = r16(f + pe + 6), so = pe + 24 + r16(f + pe + 20);
+    u32 want = r32(f + pe + 0x34), size = r32(f + pe + 0x50), head = r32(f + pe + 0x54), ns = r16(f + pe + 6), so = pe + 24 + r16(f + pe + 20);
     if (!size || size > 0x60000000 || head > len || head > size || so + 40ull * ns > head || pe + 0x100 > head) { free(f); return NULL; }
     if (r16(f + pe + 20) < 0xe0 || r32(f + pe + 0x28) >= size) { free(f); return NULL; }
     // Kiểm thư mục trước khi cấp vùng và nạp các DLL phụ thuộc.
@@ -178,10 +178,12 @@ static Mod32 *image32(const char *host, u32 *err, u8 *f, size_t len) {
         if (va > size || r32(s+8) > size-va || raw > size-va ||
             (raw && (va < head || at > len || raw > len-at))) { free(f); return NULL; }
     }
-    u8 *b = want >= 0x10000 && (u64)want + size < 0x7e000000 ? vg_alloc(want, size, PROT_READ | PROT_WRITE) : NULL;
-    if (!b) b = vg_alloc(0, size, PROT_READ | PROT_WRITE);
+    // Chỉ làm tròn khi cấp vùng. RVA phải nằm trong SizeOfImage của tệp.
+    u32 reserve = (size + 0xffffu) & ~0xffffu;
+    u8 *b = want >= 0x10000 && (u64)want + reserve < 0x7e000000 ? vg_alloc(want, reserve, PROT_READ | PROT_WRITE) : NULL;
+    if (!b) b = vg_alloc(0, reserve, PROT_READ | PROT_WRITE);
     *err = 8;
-    if (!b || (u64)b + size > 1ull << 31) { if (b) vg_unalloc(b,size); free(f); return NULL; }
+    if (!b || (u64)b + reserve > 1ull << 31) { if (b) vg_unalloc(b,size); free(f); return NULL; }
     memcpy(b, f, head);
     for (u32 k = 0; k < ns; k++) {
         const u8 *s = f + so + 40 * k; u32 va = r32(s + 12), raw = r32(s + 16), at = r32(s + 20);

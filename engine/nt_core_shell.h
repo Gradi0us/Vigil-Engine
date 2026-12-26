@@ -235,6 +235,10 @@ static u32 shell_run(Cpu *c, const char *file, const char *args, const char *dir
         if (pf) guest_call(c, (*(u64 **)pf)[2], 1, &pf);
         free(wf); return e;
     }
+    if (found && x && !cmpi(x, ".msi")) {
+        if (snprintf(line, sizeof line, "msiexec /i \"%s\" %s", f, args ? args : "") >= (int)sizeof line) return 206;
+        return proc_run(NULL, line, dir && *dir ? dir : NULL, show, false, NULL, process);
+    }
     if (found && x && cmpi(x, ".exe") && cmpi(x, ".bat") && cmpi(x, ".cmd") && cmpi(x, ".com") && cmpi(x, ".scr")) return 1155;
     snprintf(line, sizeof line, "\"%s\"%s%s", f, args && *args ? " " : "", args ? args : ""); return proc_run(NULL, line, dir && *dir ? dir : NULL, show, false, NULL, process);
 }

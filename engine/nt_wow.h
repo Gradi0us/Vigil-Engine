@@ -40,7 +40,7 @@ extern const WowSpecial wow_specials[];     // nt_wow_api.c
 
 // nt_wow_com.c
 void wow_hook_before(Cpu *c, char h, u32 *a);
-void wow_hook_after(Cpu *c, char h, u32 *a, u32 r);
+u64 wow_hook_after(Cpu *c, char h, u32 *a, u64 r);
 bool wow_hook_instead(Cpu *c, char h, const char *name, int slot, u32 *a, u64 *out);
 void *wow_sends(u32 at, u32 iface);         // malloc
 void *wow_chain(u32 at, u32 iface);

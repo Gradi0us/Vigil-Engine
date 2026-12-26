@@ -28,9 +28,24 @@ with tempfile.TemporaryDirectory(dir=out.parent) as d:
         run('clang','--target=i686-pc-windows-msvc','-std=c++17','-O2','-Wall','-Wextra','-fexceptions','-fcxx-exceptions','-fno-threadsafe-statics','-c',here/(src+'.cpp'),'-o',src+'.obj')
         run('lld-link','/dll','/entry:DllMain140@12','/nodefaultlib','/timestamp:0','/opt:ref','/opt:icf','/out:'+name+'.dll',src+'.obj','arith.obj','kernel32.lib','ucrtbase.lib','vcruntime140.lib',*(['msvcp140.lib'] if files else []))
         files.append(name+'.dll')
+    # Chỉ chuyển tiếp chữ ký không phụ thuộc bố cục STL của từng đời.
+    (tmp/'pad.c').write_text('int pad; int *keep = &pad;\n')
+    run('clang','--target=i686-pc-windows-msvc','-c','pad.c','-o','pad.obj')
+    exports = subprocess.check_output(['llvm-readobj','--coff-exports','msvcp140.dll'],cwd=tmp,text=True)
+    names = re.findall(r'^\s*Name: (\S+)',exports,re.M)
+    old = re.compile(r'^\?(_Syserror_map|_Xlength_error|_Xout_of_range|_Xinvalid_argument|_Xoverflow_error|_Xruntime_error|_Xbad_alloc|_Xbad_function_call|_Xregex_error|_Random_device|uncaught_exception|_Debug_message)@std@@|^\?__ExceptionPtr|^\?\?[01]_Lockit@std@@|^\?_Lockit_[cd]tor@_Lockit@std@@')
+    forward = [n+'=vgcpp140.'+n for n in names if old.match(n)]
+    if not forward or 'vg_winerror_text' not in names:
+        raise ValueError('Thiếu hàm chuyển tiếp MSVCP x86')
+    forward.append('?_Winerror_map@std@@YAPBDH@Z=vgcpp140.vg_winerror_text')
+    (tmp/'old.def').write_text('EXPORTS\n'+'\n'.join(forward)+'\n')
+    for name in ['msvcp120','msvcp110','msvcp100','msvcp90']:
+        run('lld-link','/dll','/noentry','/nodefaultlib','/noimplib','/timestamp:0',
+            '/include:_keep','/def:old.def','/out:'+name+'.dll','pad.obj')
+        files.append(name+'.dll')
     run(sys.executable,'-X','utf8',here/'thanh_c.py','image.c',*files)
     text = (tmp/'image.c').read_text(encoding='utf8').replace('pe_nhung','pe_nhung32').replace('x64','x86').replace('dung.sh','dung32.py')
-    for name in ['vgcpp140','msvcp140','concrt140']:
+    for name in ['vgcpp140',*(Path(f).stem for f in files)]:
         text = text.replace('"'+name+'"','"'+name+'.dll"')
     for suffix in ['_1','_2','_atomic_wait','_codecvt_ids']:
         text = text.replace('if (!strcmp(bare, "msvcp140.dll")', 'if (!strcmp(bare, "msvcp140.dll") || !strcmp(bare, "msvcp140'+suffix+'.dll")')

@@ -723,13 +723,13 @@ static u32 tls_register(Image *im) { // mã lỗi Windows
     if (to < from || (to > from && !in_image(&im->m, from, to - from)) || rd32(d + 32) > 1u << 28 || (index && !in_image(&im->m, index, 4))) return 193;
     im->tls_init = (u8 *)from; im->tls_bytes = to - from; im->tls_zero = rd32(d + 32); im->tls_callbacks = rd64(d + 24);
     pthread_mutex_lock(&attached_lock);
-    int k = 0; while (k < tls_count && tls_mods[k]) k++; // chỗ của DLL đã gỡ thì dùng lại
+    int k = !im->exe; while (k < tls_count && tls_mods[k]) k++; // chỗ của DLL đã gỡ thì dùng lại. Số 0 luôn để cho EXE: Visual C++ (/GL) viết cứng số đó vào mã của EXE, mà DLL lại đăng ký trước
     if (k == TLS_MAX) err = 8;
     else {
         im->tls_index = k;
         if (index) wr32((void *)index, (u32)k);
         for (Attached *a = attached; a && !err; a = a->next) if (!tls_block(a->vec, im)) err = 8; // luồng đang sống cũng phải có ngay
-        tls_mods[k] = im; if (k == tls_count) tls_count++;
+        tls_mods[k] = im; if (k >= tls_count) tls_count = k + 1;
     }
     pthread_mutex_unlock(&attached_lock);
     return err;
@@ -1374,13 +1374,18 @@ void pe_start(const char *host_exe, bool check_only) {
     check_mode = check_only;
     index_tables();
     peb_init();
-    if (wow_load) {
+    if (host_exe && wow_load) {
         Image *w = calloc(1, sizeof *w); u32 ss = 0;
         if (w && wow_load(host_exe, &w->m, &ss)) { w->exe = true; w->subsystem = ss; main_module = &w->m; if (check_only) exit(0); self = thread_new(1 << 20); if (!self) die("không cấp được luồng chính"); return; }
         free(w);
     }
     u32 e;
-    Image *im = map_image(host_exe, NULL, 0, &e);
+    Image *im = host_exe ? map_image(host_exe, NULL, 0, &e) : builtin_image("msi");
+    if (!host_exe) {
+        if (!im) die("msi.dll");
+        strcpy(im->m.path, "C:\\Windows\\System32\\msiexec.exe");
+        im->subsystem = 2;
+    }
     if (!im) die("%s: %s", host_exe, load_error(e));
     im->exe = true;
     main_module = &im->m;
@@ -1395,7 +1400,7 @@ void pe_start(const char *host_exe, bool check_only) {
         printf("%s: %u hàm hoặc thư viện còn thiếu\n", main_module->name, missing_functions);
         exit(missing_functions != 0);
     }
-    protect_sections(im);
+    if (host_exe) protect_sections(im);
     u64 stack = im->stack < 1 << 20 ? 1 << 20 : im->stack > 256 << 20 ? 256 << 20 : im->stack;
     self = thread_new(stack);
     if (!self) die("không cấp được luồng chính");

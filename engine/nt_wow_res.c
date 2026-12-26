@@ -109,7 +109,7 @@ S(SListPop) {
     do { if (!(u32)v) RET(0); x = *PTR(u32, (u32)v) | (u64)(u16)((v >> 32) - 1) << 32 | (v >> 48) << 48; } while (!__atomic_compare_exchange_n(h, &v, x, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
     RET((u32)v);
 }
-S(SListFlush) { u64 *h = PTR(u64, a[0]), v = __atomic_load_n(h, __ATOMIC_ACQUIRE); while (!__atomic_compare_exchange_n(h, &v, v >> 48 << 48, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) ; RET((u32)v); }
+S(SListFlush) { u64 *h = PTR(u64, a[0]), v = __atomic_load_n(h, __ATOMIC_ACQUIRE); while (!__atomic_compare_exchange_n(h, &v, v >> 48 << 48, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {} RET((u32)v); }
 S(SListDepth) { RET((u16)(__atomic_load_n(PTR(u64, a[0]), __ATOMIC_ACQUIRE) >> 32)); }
 
 S(WSAStartup) { // WSADATA: 32 bit để hai chuỗi trước, 64 bit để số và con trỏ trước

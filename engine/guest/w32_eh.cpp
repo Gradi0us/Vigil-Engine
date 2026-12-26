@@ -3,7 +3,16 @@ extern "C" {
 __declspec(dllimport) void __stdcall ExitProcess(unsigned);
 const void *types[2] __asm__("??_7type_info@@6B@") = {};
 }
-static volatile int destroyed, caught;
+static volatile int destroyed, caught, alive;
+struct Counted {
+    Counted() { ++alive; }
+    Counted(const Counted &) { ++alive; }
+    ~Counted() { --alive; }
+};
+__declspec(noinline) static void replace_exception() {
+    try { throw Counted(); }
+    catch (const Counted &) { throw 17; }
+}
 struct Guard { ~Guard() { ++destroyed; } };
 struct Left { int pad; };
 struct Base { int value; };
@@ -21,5 +30,7 @@ extern "C" void start() {
         try { again(); }
         catch (const Child &d) { if (d.pad == 19) ++caught; throw 7; }
     } catch (...) { ++caught; }
-    ExitProcess(caught == 3 && destroyed == 1 ? 0 : 1);
+    try { replace_exception(); }
+    catch (int n) { if (n == 17 && !alive) ++caught; }
+    ExitProcess(caught == 4 && destroyed == 1 ? 0 : 1);
 }

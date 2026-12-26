@@ -68,9 +68,9 @@ static bool thread_run(void *(*fn)(void *), void *arg, size_t stack) {
 static void log_open(const char *path, const char *tmp, void (*line)(void *, const char *, int), void *who) {
     char def[1100];
     if (!path) { snprintf(def, sizeof def, "%s/vigil.log", tmp); path = def; }
-    const int fd = open(path, O_RDWR | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0600);
+    const int fd = open(path, O_RDWR | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0660);
     if (fd < 0) { __android_log_print(ANDROID_LOG_ERROR, TAG, "không mở được nhật ký %s: %s", path, strerror(errno)); return; }
-    fflush(NULL); dup2(fd, 1); dup2(fd, 2);
+    fchmod(fd, 0660); fflush(NULL); dup2(fd, 1); dup2(fd, 2);
     const int null = open("/dev/null", O_RDONLY);
     if (null >= 0) { dup2(null, 0); if (null > 2) close(null); } // chương trình đọc bàn phím ở cửa sổ lệnh thì thấy hết tệp
     Tail *t = malloc(sizeof *t);
@@ -99,7 +99,7 @@ int vigil_start(const VigilStart *s) {
         if (!strncmp(w, "--", 2)) add(w);
         else if (eq) { *eq = 0; setenv(w, eq + 1, 1); }
     }
-    free(opt);
+    free(opt); if (getenv("VIGIL_TRACE")) add("--trace"); // đặt ở ô "thêm" của app để lần theo riêng một chương trình
     opt_init();                                         // thư viện nạp trước khi có VIGIL_OPT, nên đọc lại
     char *exe = strdup(s->exe);
     if (!exe) return -3;

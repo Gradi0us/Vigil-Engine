@@ -549,6 +549,7 @@ struct GCtx {
 };
 static VkCommandBuffer cb_of(GCtx *g, int side); static void renamed(GCtx *g, GBuf *b);
 void gfx_discard(GCtx *g, GTex *t, GView *v); void gfx_flush_soft(GCtx *g); void gfx_stats(const GCtx *g, u64 out[20]);
+static void sub_dispatch(u32 x, u32 y, u32 z);
 static void end_pass(GCtx *g);
 static void clear_settle(GCtx *g, GTex *t);
 
@@ -1595,11 +1596,11 @@ static bool dispatch_ready(GCtx *g, GBuf *ind) {
 }
 void gfx_dispatch(GCtx *g, u32 x, u32 y, u32 z) {
     if (g->rec) { Op *o = rec(g, OP_DISPATCH, 0); o->u[0] = x; o->u[1] = y; o->u[2] = z; return; }
-    if (x && y && z && dispatch_ready(g, NULL)) { g->d->vkCmdDispatch(cb_of(g, MAIN), x, y, z); seg_end(g, SEG_STAT); }
+    if (x && y && z && dispatch_ready(g, NULL)) { g->d->vkCmdDispatch(cb_of(g, MAIN), x, y, z); sub_dispatch(x, y, z); seg_end(g, SEG_STAT); }
 }
 void gfx_dispatch_indirect(GCtx *g, GBuf *b, u64 off) {
     if (g->rec) { Op *o = rec(g, OP_DISPATCHI, 0); o->p[0] = keep(g, b); o->q[0] = off; return; }
-    if (b && off + 12 <= b->size && dispatch_ready(g, b)) { g->d->vkCmdDispatchIndirect(cb_of(g, MAIN), b->h, b->off + off); seg_end(g, SEG_STAT); }
+    if (b && off + 12 <= b->size && dispatch_ready(g, b)) { g->d->vkCmdDispatchIndirect(cb_of(g, MAIN), b->h, b->off + off); sub_dispatch(0, 0, 0); seg_end(g, SEG_STAT); }
 }
 
 // ---- xóa ----
@@ -1876,6 +1877,17 @@ static void shadow_trim(GCtx *g, u64 age) { // ảnh động không ai ghi nữa
     pthread_mutex_unlock(&life_mu); if (got) opt_count(OPT_MEM_SINGLE, got);
 }
 static void spare_trim(GCtx *g, u64 age) { for (int k = 0; k < g->nspare;) if (g->spare[k].last + age <= g->l->cur) { g->d->vkDestroyBuffer(g->d->h, g->spare[k].h, NULL); gpu_free(g->d, &g->spare[k].m); g->spare[k] = g->spare[--g->nspare]; } else k++; } // khối upload không ai lấy lại trong vài khung
+// Mười sáu lô nộp gần nhất, để lệnh "xep" cho biết GPU đang dừng ở lô nào và lô đó làm gì
+static struct { Line *l; u64 val, draws, passes, bars, imgs, up, at, back; u32 cs, ind, size[3], ncb; } sub_log[16]; static _Atomic u32 sub_at; static _Atomic u32 sub_cs, sub_ind, sub_size[3];
+void gfx_report(FILE *f); void gfx_report(FILE *f) {
+    for (Line *l = lines; l; l = l->next) { u64 v = 0; l->d->vkGetSemaphoreCounterValue(l->d->h, l->sem, &v); fprintf(f, "gpu: làn %p%s nộp tới %llu, xong tới %llu\n", (void *)l, l->busy ? "" : " (nghỉ)", (unsigned long long)l->cur - 1, (unsigned long long)v); }
+    const u64 t = now_ns();
+    for (u32 n = atomic_load(&sub_at), k = n > 16 ? n - 16 : 0; k < n; k++) { __typeof__(*sub_log) *q = &sub_log[k & 15]; fprintf(f, "gpu: lô %llu trước đây %.1f ms%s: %u cb, %llu pass, %llu vẽ, %u dispatch (%u gián tiếp, lớn nhất %ux%ux%u), %llu rào, %llu ảnh, %llu KB\n", (unsigned long long)q->val, (double)(t - q->at) / 1e6, q->back ? "" : " CHƯA RA KHỎI vkQueueSubmit2", q->ncb, (unsigned long long)q->passes, (unsigned long long)q->draws, q->cs, q->ind, q->size[0], q->size[1], q->size[2], (unsigned long long)q->bars, (unsigned long long)q->imgs, (unsigned long long)q->up >> 10); }
+}
+static void sub_dispatch(u32 x, u32 y, u32 z) {
+    atomic_fetch_add_explicit(&sub_cs, 1, memory_order_relaxed); if (!x) { atomic_fetch_add_explicit(&sub_ind, 1, memory_order_relaxed); return; }
+    if ((u64)x * y * z > (u64)sub_size[0] * sub_size[1] * sub_size[2]) { sub_size[0] = x; sub_size[1] = y; sub_size[2] = z; }
+}
 void gfx_flush(GCtx *g) {
     if (g->rec) return;
     Dev *d = g->d; end_pass(g); clear_all(g); if (g->dead) return;
@@ -1891,7 +1903,12 @@ void gfx_flush(GCtx *g) {
     if (g->pre_used) c[n++] = (VkCommandBufferSubmitInfo){ VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, NULL, b->pre, 0 };
     if (g->main_used) for (int k = 0; k < b->nseq; k++) c[n++] = (VkCommandBufferSubmitInfo){ VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, NULL, b->seq[k], 0 };
     VkSemaphoreSubmitInfo s = { VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, NULL, g->l->sem, g->l->cur, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0 }; VkSubmitInfo2 i = { VK_STRUCTURE_TYPE_SUBMIT_INFO_2, NULL, 0, 0, NULL, n, c, 1, &s };
-    pthread_mutex_lock(&d->queue_mu); VkResult e = d->vkQueueSubmit2(d->queue, 1, &i, VK_NULL_HANDLE); pthread_mutex_unlock(&d->queue_mu); if (c != few) free(c);
+    static Stats was; const u32 at_ = atomic_fetch_add(&sub_at, 1) & 15; // một ngữ cảnh chính nên was đủ dùng; nhiều ngữ cảnh thì số chỉ gần đúng
+    sub_log[at_].l = g->l; sub_log[at_].val = g->l->cur; sub_log[at_].draws = g->st.draws - was.draws; sub_log[at_].passes = g->st.passes - was.passes; sub_log[at_].bars = g->st.barriers - was.barriers; sub_log[at_].imgs = g->st.images - was.images; sub_log[at_].up = g->batch_up; sub_log[at_].ncb = n;
+    sub_log[at_].cs = atomic_exchange(&sub_cs, 0); sub_log[at_].ind = atomic_exchange(&sub_ind, 0); for (int k = 0; k < 3; k++) sub_log[at_].size[k] = atomic_exchange(&sub_size[k], 0);
+    was = g->st; sub_log[at_].at = now_ns(); sub_log[at_].back = 0;
+    pthread_mutex_lock(&d->queue_mu); VkResult e = gpu_submit(d, d->queue, &i, VK_NULL_HANDLE); pthread_mutex_unlock(&d->queue_mu); if (c != few) free(c);
+    sub_log[at_].back = 1;
     frame_submit();
     b->val = g->l->cur++; g->bi = (g->bi + 1) % NBATCH; g->open = false; g->asked = 0; g->st.submits++;
     if (e != VK_SUCCESS) { fprintf(stderr, "vigil-run: GPU không nhận lệnh vẽ (%d)\n", e); g->dead = true; g->l->done = b->val; }

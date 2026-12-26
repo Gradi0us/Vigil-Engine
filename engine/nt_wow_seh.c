@@ -367,14 +367,14 @@ S(cxx3) {
     if ((fi->magic & 0x1fffffff) - 0x19930520u > 2 || fi->count > 65536 || fi->tries > 4096) bad_eh();
     Rec32 *r = PTR(Rec32,a[0]);
     i32 state = *PTR(i32,f+8);
-    if (state < 0 || (u32)state >= fi->count) RET(1);
+    if (state < -1 || (state >= 0 && (u32)state >= fi->count)) bad_eh();
     bool cpp = r->code == CPP32 && r->n >= 3 && r->info[2];
     if (r->flags & (UNWINDING | EXIT_UNWIND)) {
-        local_unwind(c,fi,f,-1);
+        if (state >= 0) local_unwind(c,fi,f,-1);
         while (active32 && PTR(Active32,active32)->frame == f) finish_catch(c,cpp ? r->info[1] : 0);
         RET(1);
     }
-    if (!fi->tries) RET(1);
+    if (state < 0 || !fi->tries) RET(1);
     u32 *ti = cpp ? metadata(r->info[2],16) : NULL;
     Try32 *blocks = metadata(fi->blocks,sizeof *blocks * fi->tries);
     for (u32 i = 0; i < fi->tries; ++i) {

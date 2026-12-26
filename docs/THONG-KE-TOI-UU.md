@@ -212,3 +212,29 @@ Lượt nào cũng chờ vỏ xuống dưới 28 độ rồi mới mở game, đ
 | 5 | Vigil Engine, hạn mức 16 GB | 22,5 | 4,27 | 13,55 GB | 39,0 độ |
 
 Hai lượt khác bắt đầu lúc máy còn nóng nên không tính.
+
+## Tối ưu chung cho mọi chương trình (25/12)
+
+Đo bằng chương trình thật, việc cố định, ghim một nhân lớn, đếm chu kỳ CPU nên không phụ thuộc xung và nhiệt.
+
+### `cpu.nha`: ghi bằng STLR, bật mặc định
+
+x86 bắt các lượt ghi hiện ra đúng thứ tự. Trước đây mỗi lượt ghi có một lệnh rào `DMB ISHST` đứng trước. Trên nhân lớn, rào và ghi tốn 6 chu kỳ, còn `STLR` chỉ 1. Kiểu ghi `STLR` từng thử và thấy chậm là do `LDAPUR` đứng sau nó phải đợi 16 chu kỳ; `LDAPR` không kèm độ lệch thì không bị.
+
+| Chương trình | Rào | `cpu.nha` | Chênh |
+|---|---|---|---|
+| SQLite | 7.120 M | 3.603 M | -49% |
+| OpenTTD, 6.000 nhịp | 1.156 M | 973 M | -16% |
+| zstd | 712 M | 618 M | -13% |
+| Lua, `cpu`, `khoi` (một luồng, vốn không cần rào) | | | trong khoảng 0,5% |
+| Luồng chính của Elden Ring, mỗi khung | 93 M | 62 đến 77 M | -18 đến -33% |
+
+Nhân nhỏ: SQLite -34%, zstd -21%, OpenTTD -5%. Phép thử thứ tự bộ nhớ trên điện thoại: hàng chục triệu lượt, 0 kết quả bị cấm. Mới đo trên một chip (Dimensity 9500); chip khác có thể khác, tắt bằng `cpu.nha=0`.
+
+**FPS trong game chưa có số tin được.** Các lượt đo ngầm hôm nay rơi vào nhóm nền của Android: máy ép RAM của tiến trình ra swap và hạ xung, bật hay tắt `cpu.nha` đều tụt xuống dưới 6 FPS sau vài chục giây. Phải đo lại trong app, máy mở khóa.
+
+### Bộ lưu mã dịch và REP MOVS
+
+- Một hàm trả kết quả bằng cờ từng làm cả bộ lưu bị bỏ: OpenTTD dịch lại 27.215 khối mỗi lần mở, nay khoảng 155.
+- Chỗ đọc ghi lệch mốc 16 byte được nhớ lại: 867 lần vấp mỗi lần mở, nay 6.
+- `REP MOVS` chồng lấn chép theo khối tăng gấp đôi thay vì từng byte. Ba việc cộng lại: OpenTTD bớt 24 đến 26% chu kỳ, chưa kể `cpu.nha`.

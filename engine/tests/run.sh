@@ -5,9 +5,10 @@ cd "$(dirname "$0")/.." || exit 1
 # PHAN="loi exe w32 linux 3d arm3d" chọn phần chạy; đặt từng phần thì chạy song song được, mỗi phần một thư mục riêng
 OUT=${OUT:-build}; G=$OUT/guest; T=$OUT/test${PHAN:+/$(echo $PHAN | tr " " -)}; mkdir -p "$T"
 coi() { case " ${PHAN:-loi exe w32 linux 3d arm3d} " in *" $1 "*) return 0 ;; esac; return 1; }
-export VIGIL_ROOT="$(cd "$T" && pwd)/c"
+export VIGIL_ROOT="$(cd "$T" && pwd)/c"; rm -rf "$VIGIL_ROOT" # lượt trước bị ngắt giữa chừng thì để lại đồ cài dở
 X="$OUT/vigil-run"
 if [ "$(uname -m)" = aarch64 ]; then A="$X"; else A="qemu-aarch64 -cpu max -L /usr/aarch64-linux-gnu $OUT/vigil-run-arm64"; fi
+export QEMU_LD_PREFIX=${QEMU_LD_PREFIX:-/usr/aarch64-linux-gnu} # tiến trình con do EXE mở không có -L
 fail=0
 ok() { echo "đạt  $1"; }
 no() { echo "SAI  $1"; fail=1; }
@@ -47,14 +48,25 @@ grep -q " 0 sai" "$T/cpu_diff.txt" || fail=1
 grep -q " 0 sai" "$T/jit_diff.txt" || fail=1
 ${ARMCC:-aarch64-linux-gnu-gcc} -std=gnu11 -O2 -Wall -Wextra -o "$T/jit_split" tests/jit_split.c jit_*.c interp.c x87.c decode.c toi_uu.c x86_32*.c -lm -lpthread && timeout 120 ${A%% "$OUT"*} "$T/jit_split" > "$T/jit_split.txt" 2>&1 && ok "$(tail -1 "$T/jit_split.txt")" || no jit_split
 TACH=1 VIGIL_OPT=cpu.goc=1 ${A%% "$OUT"*} "$T/jit_diff" > "$T/jit_tach.txt" 2>&1 && ok "tách vùng mã, dịch thẳng lệnh hệ thống: $(tail -1 "$T/jit_tach.txt")" || no "jit_diff tách vùng mã"
+VIGIL_OPT=cpu.nha=0,cpu.vecto=1 ${A%% "$OUT"*} "$T/jit_diff" > "$T/jit_rao.txt" 2>&1 && ok "ghi bằng rào: $(tail -1 "$T/jit_rao.txt")" || no "jit_diff ghi bằng rào"
 VG_TSO_STRICT=1 ${A%% "$OUT"*} "$T/jit_diff" > "$T/jit_chat.txt" 2>&1 && ok "rào mọi chỗ: $(tail -1 "$T/jit_chat.txt")" || no "jit_diff rào mọi chỗ"
 ${ARMCC:-aarch64-linux-gnu-gcc} -std=gnu11 -O2 -o "$T/tso_thu" tests/tso_thu.c jit.c $(ls jit_*.c 2> /dev/null) interp.c x87.c decode.c toi_uu.c $(ls x86_32*.c 2> /dev/null) -lm -lpthread && ${A%% "$OUT"*} "$T/tso_thu" > "$T/tso_thu.txt" 2>&1 && ok "$(tail -1 "$T/tso_thu.txt")" || no tso_thu
 
 fi
 if coi exe; then
+gcc -std=gnu11 -O2 -Wall -Wextra tests/msi_read.c nt_msi_goi.c -o "$T/msi_read" &&
+    timeout 2 "$T/msi_read" && ok msi_read || no msi_read
 echo "== EXE tự kiểm"
-for n in files sys threads seh gui proc com sec dichvu net chu gdip ram nhan2 cuaso2 mang2 nls; do self $n; done
-VIGIL_OPT="ban.chung=1" self ban
+for k in x64 arm64; do # thư mục đi qua được mà không liệt kê được, như /storage với app Android; root thì đọc được hết nên phải hạ quyền
+    [ $k = x64 ] && R=$X || R=$A; K=/tmp/kin.$$; rm -rf "$K"; mkdir -p "$K/FE4E-B880/Thu Muc" "$K/r"; cp "$G/kin.exe" "$K/FE4E-B880/Thu Muc/Kin.exe"; chmod -R a+rX "$K"; chmod 711 "$K"; chmod 777 "$K/r"
+    P=; [ "$(id -u)" = 0 ] && P="setpriv --reuid 65534 --regid 65534 --clear-groups"
+    HOME="$K/r" VIGIL_ROOT="$K/r" $P $R "$K/FE4E-B880/Thu Muc/Kin.exe" > "$T/kin.$k.txt" 2>&1 && ok "kin $k: chữ thường dưới thư mục không liệt kê được" || no "kin $k"; rm -rf "$K"
+done
+for n in files sys threads seh gui proc com sec dichvu msi net chu gdip ram nhan2 cuaso2 mang2 nls tls0; do self $n; done
+(case "$A" in qemu*) A=$X ;; esac; VIGIL_OPT="ban.chung=1" self ban; exit $fail) || fail=1 # hai tiến trình đọc nhớ của nhau: qemu không làm được, bản ARM64 thử trên điện thoại (android/chay-song-song.sh)
+# mã đã dịch được lưu lại: lượt sau hầu như không phải dịch gì. Lỗi từng gặp: một hàm trả kết quả bằng cờ làm cả bộ lưu bị bỏ mỗi lần chạy
+mkdir -p "$T/luu"; rm -rf "$T/luu"/*; for k in 1 2; do VIGIL_ROOT="$(cd "$T/luu" && pwd)/c" timeout 60 $A --stats "$G/cpu.exe" 1 2>&1 > /dev/null | grep -a 'lệnh x86 đã dịch' | sed 's/.*giây, \([0-9]*\) khối.*/\1/' > "$T/luu.$k"; done
+k1=$(cat "$T/luu.1") k2=$(cat "$T/luu.2"); [ "${k1:-0}" -gt 100 ] && [ "${k2:-$k1}" -lt $((k1 / 4)) ] && ok "mã lưu lại: lượt đầu dịch $k1 khối, lượt sau $k2" || no "mã lưu lại: lượt đầu dịch $k1 khối, lượt sau $k2"
 [ -s tests/mau/p.mp4 ] && self mf tests/mau/p.mp4 || self mf
 [ -s "$G/msvc.exe" ] && self msvc
 [ -s "$G/msvcp.exe" ] && self msvcp
@@ -67,6 +79,7 @@ for k in x64 arm64; do # hộp thoại: tự kiểm, hộp MessageBox thật, v�
         ok "dialog $k: $(tail -1 "$T/dialog.$k.txt" | tr -d '\r')" || { no "dialog $k"; grep -a SAI "$T/dialog.$k.txt"; }
     VIGIL_WAV="$T/snd.$k.wav" timeout 100 $R "$G/snd.exe" > "$T/snd.$k.txt" 2> "$T/snd.$k.err" && python3 -I tests/wavcheck.py "$T/snd.$k.wav" "$T/snd.$k.txt" > "$T/snd.$k.wavcheck" 2>&1 &&
         ok "snd $k: $(tail -1 "$T/snd.$k.txt" | tr -d '\r')" || { no "snd $k"; grep -a SAI "$T/snd.$k.txt" "$T/snd.$k.wavcheck"; }
+    timeout 60 $R "$G/phu.exe" --kich-ban > "$T/phu.kich" 2> /dev/null && VIGIL_PHU=1 VIGIL_INPUT="$T/phu.kich" timeout 60 $R "$G/phu.exe" > "$T/phu.$k.txt" 2>&1 && ok "phu $k: chạm đúng chỗ trong cửa sổ được kéo kín màn hình" || { no "phu $k"; grep -a SAI "$T/phu.$k.txt" | head -5; }
     timeout 60 $R "$G/pad.exe" --kich-ban > "$T/pad.kich" 2> /dev/null && VIGIL_INPUT="$T/pad.kich" timeout 100 $R "$G/pad.exe" > "$T/pad.$k.txt" 2>&1 && ok "pad $k: $(tail -1 "$T/pad.$k.txt" | tr -d '\r')" || { no "pad $k"; grep -a SAI "$T/pad.$k.txt" | head -5; }
 done
 fi
@@ -76,7 +89,7 @@ if coi w32 && [ -s "$G/w32_crt.exe" ]; then
     for k in x64 arm64; do
         [ $k = x64 ] && R=$X || R=$A
         timeout 60 $R "$G/w32_crt.exe" 2> "$T/w32_crt.$k.err" | tr -d '\r' > "$T/w32_crt.$k.txt"; cmp -s "$T/w32_crt.want" "$T/w32_crt.$k.txt" && ok "w32_crt $k: giống hệt bản Linux" || no "w32_crt $k"
-        for n in d2d_32 sys_32 sec_32 net_32 dxgi_32 w32_eh w32_cpp w32_thr w32_gui w32_use dialog_32 files_32 threads_32 gdip_32 chu_32 mf_32; do timeout 120 $R "$G/$n.exe" > "$T/$n.$k.txt" 2> "$T/$n.$k.err" && ok "$n $k: $(tail -1 "$T/$n.$k.txt" | tr -d '\r')" || no "$n $k"; done
+        for n in sys_32 sec_32 net_32 w32_eh w32_cpp w32_thr w32_gui w32_use dialog_32 msi_32 files_32 threads_32 gdip_32 chu_32 mf_32; do timeout 120 $R "$G/$n.exe" > "$T/$n.$k.txt" 2> "$T/$n.$k.err" && ok "$n $k: $(tail -1 "$T/$n.$k.txt" | tr -d '\r')" || no "$n $k"; done
     done
 fi
 if coi linux; then
@@ -112,15 +125,18 @@ VIGIL_VK_WSI=driver timeout 100 "$T/vk_thu" > "$T/vk_wsi.txt" 2>&1 && ok "swapch
     for n in hlsl dxgi d8 d9 d10 d11 d12 d3dx d2d gl luoi dstorage; do ve "$n.x64" $X "$G/$n.exe"; done
     for n in d9 d10 d11 d12; do VIGIL_VK_NOBC=1 ve "$n.x64" $X "$G/$n.exe"; done # như GPU không đọc được ảnh BC
     for n in d9 d10 d11 d12 hlsl gl; do VIGIL_VK_NOCLIP=1 ve "$n.x64" $X "$G/$n.exe"; done # như Mali không có clip distance (d3d_clip.c)
-    for n in d9_32 d8_32 d3dx_32 hlsl_32 luoi_32 gl_32 d10_32 d11_32; do [ -s "$G/$n.exe" ] && ve "$n.x64" $X "$G/$n.exe"; done
+    for n in d2d_32 dxgi_32 d9_32 d8_32 d3dx_32 hlsl_32 luoi_32 gl_32 d10_32 d11_32; do [ -s "$G/$n.exe" ] && ve "$n.x64" $X "$G/$n.exe"; done
     for n in d10_32 d11_32; do [ -s "$G/$n.exe" ] && VIGIL_OPT=wow.buffer=1 ve "$n.partial.x64" $X "$G/$n.exe"; done
     for n in vkcube d3d9cube d3d11cube d3d12cube; do VIGIL_SHOT="$T/$n.%d.png:5" ve "$n.x64" $X "$G/$n.exe" 8; done
     ve d3d11luong.x64 $X "$G/d3d11luong.exe" 5
+    for n in ep11 ep12; do ve "$n.x64" $X "$G/$n.exe"; done
     fi
     if [ "$1" != nhanh ] && coi arm3d; then
         ve dstorage.arm64 $V "$G/dstorage.exe" 8
+        for n in ep11 ep12; do ve "$n.arm64" $V "$G/$n.exe"; done
         for n in hlsl dxgi d8 d9 d10 d11 d12 d3dx d2d gl luoi; do ve "$n.arm64" $V "$G/$n.exe"; done
-        for n in d9_32 d8_32 d3dx_32 luoi_32 d11_32; do [ -s "$G/$n.exe" ] && ve "$n.arm64" $V "$G/$n.exe"; done
+        for n in d2d_32 dxgi_32 d9_32 d8_32 d3dx_32 luoi_32 d10_32 d11_32; do [ -s "$G/$n.exe" ] && ve "$n.arm64" $V "$G/$n.exe"; done
+        for n in d10_32 d11_32; do [ -s "$G/$n.exe" ] && VIGIL_OPT=wow.buffer=1 ve "$n.partial.arm64" $V "$G/$n.exe"; done
         for n in d3d9cube d3d11cube d3d12cube; do VIGIL_SHOT="$T/$n.arm64.%d.png:5" ve "$n.arm64" $V "$G/$n.exe" 8; done
     fi
 fi

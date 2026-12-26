@@ -121,6 +121,7 @@ class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputM
         started = true
         val exe = intent.getStringExtra(EXE) ?: return finish()
         fps = FpsLog(this, exe)
+        try { Store.lastRun(this).writeText(exe) } catch (_: java.io.IOException) { } // màn hình nền đọc để báo vì sao chương trình đóng
         val r = Engine.start(exe, intent.getStringArrayExtra(ARGS), Store.root(this).path, Store.tmp(this).path, Store.log(this).path, intent.getStringExtra(FLAGS) ?: "") // biến môi trường đã đặt trong App
         if (r != 0) { Toast.makeText(this, "Không khởi động được engine ($r)", Toast.LENGTH_LONG).show(); started = false; finish() }
     }

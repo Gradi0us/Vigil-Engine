@@ -65,7 +65,6 @@ void vigil_surface(ANativeWindow *w) {
 void *gui_native_window(u64 hwnd);
 void *gui_native_window(u64 hwnd) { // nt_vk.c: mặt vẽ cho VkSurfaceKHR, chỉ cho mượn. Một cửa sổ Vulkan phủ cả màn hình, chưa ghép với cửa sổ khác
     static ANativeWindow *lent;                     // giữ hộ tới lần hỏi sau, để app thả mặt vẽ giữa chừng thì driver chưa cầm con trỏ chết
-    (void)hwnd;
     if (ban_on) return NULL;                        // mặt bàn chung ghép bằng CPU: ảnh của game đi đường chép
     pthread_mutex_lock(&win_mu);
     if (win && touched && !taken && !asking && renew) { // CPU đã vẽ lên đây (nền cửa sổ, màn chờ): xin app mặt vẽ mới tinh rồi mới cho mượn
@@ -75,14 +74,14 @@ void *gui_native_window(u64 hwnd) { // nt_vk.c: mặt vẽ cho VkSurfaceKHR, ch�
         asking = false;
     }
     if (win != lent) { if (lent) ANativeWindow_release(lent); if ((lent = win)) ANativeWindow_acquire(lent); }
-    taken = win != NULL;
+    taken = win != NULL; gui_filled(taken ? hwnd : 0);
     ANativeWindow *w = win;
     pthread_mutex_unlock(&win_mu);
     return w;
 }
 
 void gui_native_release(void);
-void gui_native_release(void) { pthread_mutex_lock(&win_mu); taken = false; show(); pthread_mutex_unlock(&win_mu); } // Vulkan không nối được hoặc đã thôi dùng: CPU vẽ tiếp
+void gui_native_release(void) { pthread_mutex_lock(&win_mu); taken = false; gui_filled(0); show(); pthread_mutex_unlock(&win_mu); } // Vulkan không nối được hoặc đã thôi dùng: CPU vẽ tiếp
 void vigil_on_renew(void (*fn)(void *), void *who) { renew_who = who; renew = fn; }
 
 // ---- hàng đợi thao tác: app ghi, luồng chờ thông điệp của engine đọc trong lúc giữ khoá giao diện ----

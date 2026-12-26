@@ -130,7 +130,7 @@ static void others(void) {
 }
 
 #ifndef _WIN64
-static void truncated_import(void) {
+static void invalid_import(DWORD image_size, DWORD at, DWORD bytes, const char *label) {
     char dir[MAX_PATH], path[MAX_PATH];
     DWORD len = GetTempPathA(MAX_PATH,dir);
     if (!len || len >= MAX_PATH || !GetTempFileNameA(dir,"pe3",0,path)) {
@@ -148,11 +148,11 @@ static void truncated_import(void) {
     nt.FileHeader.SizeOfOptionalHeader = sizeof nt.OptionalHeader;
     nt.OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR32_MAGIC;
     nt.OptionalHeader.SizeOfHeaders = sizeof data;
-    nt.OptionalHeader.SizeOfImage = 65536;
+    nt.OptionalHeader.SizeOfImage = image_size;
     nt.OptionalHeader.ImageBase = 0x61000000;
     nt.OptionalHeader.NumberOfRvaAndSizes = 16;
-    nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress = 384;
-    nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].Size = sizeof(IMAGE_IMPORT_DESCRIPTOR)-1;
+    nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress = at;
+    nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].Size = bytes;
     memcpy(data,&dos,sizeof dos);
     memcpy(data+64,&nt,sizeof nt);
     FILE *file = fopen(path,"wb");
@@ -161,13 +161,14 @@ static void truncated_import(void) {
     T("ghi PE32 thử",wrote);
     if (wrote) {
         HMODULE dll = LoadLibraryA(path);
-        T("từ chối bảng import thiếu byte",!dll && GetLastError() == ERROR_BAD_EXE_FORMAT);
+        T(label,!dll && GetLastError() == ERROR_BAD_EXE_FORMAT);
         if (dll) FreeLibrary(dll);
     }
     DeleteFileA(path);
 }
 static void loader(void) {
-    truncated_import();
+    invalid_import(65536, 384, sizeof(IMAGE_IMPORT_DESCRIPTOR)-1, "từ chối bảng import thiếu byte");
+    invalid_import(4096, 4096, sizeof(IMAGE_IMPORT_DESCRIPTOR), "từ chối bảng import ngoài SizeOfImage");
     HMODULE m = LoadLibraryA("w32_b.dll");
     T("nạp PE32",m != NULL);
     if (!m) return;

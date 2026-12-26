@@ -111,6 +111,7 @@ template <class F> class function; template <class R> class function<R()> { publ
 template <class T> class shared_ptr { public: T *p; void *r; shared_ptr() : p(0), r(0) {} shared_ptr(const shared_ptr &o) : p(o.p), r(o.r) {} ~shared_ptr() {} }; }
 
 // ======== phần PPL mà std::async, concurrency::task gọi ========
+namespace Concurrency { namespace details { class _ExceptionHolder { EXP void ReportUnhandledError(); }; void _ExceptionHolder::ReportUnhandledError() {} } } // chỉ báo lỗi WinRT cho trình gỡ lỗi; chương trình thường không có gì để báo
 namespace Concurrency {
 struct scheduler_interface { virtual void schedule(void(__cdecl *)(void *), void *) = 0; };
 namespace details {

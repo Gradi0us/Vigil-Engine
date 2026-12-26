@@ -106,6 +106,7 @@ static const char *method_sig(u32 iface, int slot) {
     const WowIface *f = &wow_ifaces[iface];
     const char *s = wow_methods + f->first + 2*(f->count-method_count(iface));
     for (int i = 0; i < slot; ++i) s += strlen(s)+1;
+    if (!strncmp(f->name,"ID3D10Texture",13) && slot == 11) return "sipi@t";
     if (!strncmp(f->name,"ID2D1",5)) {
         // Hàm thành viên trả cấu trúc nhận con trỏ kết quả ngay sau this.
         if ((!strcmp(s,"sqp") && strcmp(f->name,"ID2D1Device")) ||
@@ -612,7 +613,7 @@ void wow_native(Cpu *c, u32 k) {
         else {
             wow_hook_before(c, x->hook, a);
             if (!wow_hook_instead(c, x->hook, x->name, x->slot - 1, a, &v)) v = thunk(c, x, fn, a, sp);
-            wow_hook_after(c, x->hook, a, (u32)v);
+            v = wow_hook_after(c, x->hook, a, v);
         }
     }
     if (wow_trace) fprintf(stderr, "[%u] %s = %lx\n", self->id, x->name, (long)v);

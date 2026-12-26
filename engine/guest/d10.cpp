@@ -30,6 +30,28 @@ int main() {
         }
         stage->Release();
     }
+#ifndef _WIN64
+    {
+        D3D10_TEXTURE1D_DESC desc = { 1024, 2, 1, DXGI_FORMAT_R8_UNORM, D3D10_USAGE_STAGING,
+                                     0, D3D10_CPU_ACCESS_READ | D3D10_CPU_ACCESS_WRITE, 0 };
+        ID3D10Texture1D *tex = NULL;
+        OK(d->CreateTexture1D(&desc, NULL, &tex));
+        if (!tex) return 1;
+        for (int pass = 0; pass < 2; ++pass) {
+            for (UINT level = 0; level < 2; ++level) {
+                void *p = NULL;
+                OK(tex->Map(level, pass ? D3D10_MAP_READ : D3D10_MAP_WRITE, 0, &p));
+                if (!p) return 1;
+                UINT n = 1024 >> level;
+                if (!pass) memset(p, 19 + level, n);
+                else ck(((BYTE *)p)[n-1] == 19 + level, "Texture1D x86 đúng mức mip");
+            }
+            tex->Unmap(0);
+            tex->Unmap(1);
+        }
+        tex->Release();
+    }
+#endif
     Code c; op(c, 106 | 1 << 11, {}); op(c, 89, { cbuf(0, 2, ALL) }); op(c, 96, { dst(VREG, 0, X) }, { 6 }); op(c, 103, { dst(OUTPUT, 0, XYZW) }, { 1 }); op(c, 104, {}, { 1 });
     op(c, AND, { dst(TEMP, 0, X), srcr(VREG, 0, 0), immu(1, 1, 1, 1) }); op(c, 85, { dst(TEMP, 0, Y), srcr(VREG, 0, 0), immu(1, 1, 1, 1) }); op(c, UTOF, { dst(TEMP, 0, XY), srcr(TEMP, 0, ALL) });
     op(c, MAD, { dst(OUTPUT, 0, XY), srcr(TEMP, 0, ALL), cbuf(0, 0, swz(2, 3, 2, 3)), cbuf(0, 0, ALL) }); op(c, MOV, { dst(OUTPUT, 0, Z | W), imm(0, 0, 0, 1) }); op(c, RET, {});
