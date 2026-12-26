@@ -555,14 +555,20 @@ static void color4(float o[4], u32 c) { o[0] = (float)(c >> 16 & 255) / 255; o[1
 static void cb_put(Dev9 *d, GBuf **b, int stage, u32 slot, const void *p, u32 n, u32 cap) {
     if (!*b) *b = gbuf_new(d->v, cap, G_CONST, G_DYNAMIC, NULL); void *q = NULL; if (*b && gfx_map_buf(d->g, *b, 3, false, &q) && q) { memcpy(q, p, n < cap ? n : cap); gfx_unmap_buf(d->g, *b); } if (*b) gfx_cbuf(d->g, stage, slot, *b, 0, cap);
 }
-static void ff_consts(Dev9 *d) { // mọi hằng số của tầng đỉnh cố định
-    St *s = &d->st; float (*o)[4] = calloc(FFV_N, 16); if (!o) return; const float *view = s->mat[0]; u32 *rs = s->rs;
+static void ff_fill(St *s, float o[][4]) { // mọi hằng số của tầng đỉnh cố định
+    const float *view = s->mat[0]; u32 *rs = s->rs;
     int nmat = opt_on(OPT_GPU_DEDUP) && !(rs[151] >= 1 && rs[151] <= 3) && !rs[167] ? 1 : 4; // không trộn đỉnh thì chỉ một ma trận thế giới được đọc
+    if (rs[167]) nmat=FFV_COUNT;
     for (int k = 0; k < nmat; k++) {
-        float wv[16], m[9]; mmul(wv, s->mat[10 + k], view); memcpy(o[FFV_WV + 4 * k], wv, 64);
+        float wv[16], m[9]; mmul(wv, s->mat[10 + k], view); if (k<4) memcpy(o[FFV_WV + 4 * k], wv, 64);
 #define W(r, q) wv[4 * (r) + (q)]
         m[0] = W(1, 1) * W(2, 2) - W(1, 2) * W(2, 1); m[1] = W(1, 2) * W(2, 0) - W(1, 0) * W(2, 2); m[2] = W(1, 0) * W(2, 1) - W(1, 1) * W(2, 0); m[3] = W(2, 1) * W(0, 2) - W(2, 2) * W(0, 1); m[4] = W(2, 2) * W(0, 0) - W(2, 0) * W(0, 2); m[5] = W(2, 0) * W(0, 1) - W(2, 1) * W(0, 0); m[6] = W(0, 1) * W(1, 2) - W(0, 2) * W(1, 1); m[7] = W(0, 2) * W(1, 0) - W(0, 0) * W(1, 2); m[8] = W(0, 0) * W(1, 1) - W(0, 1) * W(1, 0);
-        float det = W(0, 0) * m[0] + W(0, 1) * m[1] + W(0, 2) * m[2], q = det != 0 ? 1 / det : 1; for (int r = 0; r < 3; r++) for (int j = 0; j < 3; j++) o[FFV_NRM + 3 * k + r][j] = m[3 * r + j] * q; // nghịch đảo chuyển vị
+        float det = W(0, 0) * m[0] + W(0, 1) * m[1] + W(0, 2) * m[2], q = det != 0 ? 1 / det : 1; for (int r = 0; r < 3; r++) for (int j = 0; j < 3; j++) {
+            float v=m[3*r+j]*q;
+            if (k<4) o[FFV_NRM+3*k+r][j]=v;
+            if (rs[167]) o[FFV_PALETTE+7*k+4+r][j]=v;
+        }
+        if (rs[167]) memcpy(o[FFV_PALETTE+7*k],wv,64); // nghịch đảo chuyển vị
     }
     memcpy(o[FFV_PROJ], s->mat[1], 64);
     for (int k = 0; k < 8; k++) { // tọa độ 2D trong ma trận 3x3: phần dời nằm ở hàng 3
@@ -577,6 +583,10 @@ static void ff_consts(Dev9 *d) { // mọi hằng số của tầng đỉnh cố 
         for (int j = 0; j < 3; j++) { q[3][j] = l[13] * view[j] + l[14] * view[4 + j] + l[15] * view[8 + j] + view[12 + j]; q[4][j] = l[16] * view[j] + l[17] * view[4 + j] + l[18] * view[8 + j]; }
         q[3][3] = l[19]; q[4][3] = l[20]; q[5][0] = l[21]; q[5][1] = l[22]; q[5][2] = l[23]; q[6][0] = cosf(l[24] / 2); q[6][1] = cosf(l[25] / 2); q[6][2] = q[6][0] > q[6][1] ? 1 / (q[6][0] - q[6][1]) : 1e9f;
     }
+}
+static void ff_consts(Dev9 *d) {
+    float (*o)[4]=calloc(FFV_N,16); if (!o) return;
+    ff_fill(&d->st,o);
     cb_put(d, &d->cbff, SH_VS, CB_F, o, FFV_N * 16, FFV_N * 16); free(o);
 }
 static bool shadow_tex(const Tex *t) { return t && t->f->depth && !t->raw_depth; }
@@ -600,6 +610,9 @@ static bool pick_shaders(Dev9 *d, bool points) {
         FfVs k; memset(&k, 0, sizeof k); k.rhw = rhw; k.fog = (u8)vfog; k.range_fog = rs[48] != 0;
         for (int j = 0; j <= FFL_FOG; j++) { const Elem *e = decl_get(s->decl, ff_usage[j][0], ff_usage[j][1]); if (!e) continue; k.has |= 1u << j; u32 q = elem_kind(d, e->type); if (q) vk[q] |= 1u << j; }
         if (!rhw) {
+            const Elem *indices=decl_get(s->decl,2,0);
+            if (indices && rs[167] && ((rs[151]>=1 && rs[151]<=3) || rs[151]==256))
+                k.indexed=(indices->type==4 || indices->type==8)?2:1;
             k.weights = rs[151] == 1 ? 1 : rs[151] == 2 ? 2 : rs[151] == 3 ? 3 : 0; k.lighting = rs[137] != 0; k.normalize = rs[143] != 0; k.local_viewer = rs[142] != 0; k.specular = rs[29] != 0;
             if (rs[141]) { k.src_diff = (u8)(rs[145] & 3); k.src_spec = (u8)(rs[146] & 3); k.src_amb = (u8)(rs[147] & 3); k.src_emis = (u8)(rs[148] & 3); }
             if (k.lighting) { int n = 0; for (int j = 0; j < s->light_n && n < 8; j++) if (s->light[j].on) { u32 t; memcpy(&t, s->light[j].raw, 4); k.light[n++] = t >= 1 && t <= 3 ? (u8)t : 3; } } else k.specular = 0;
@@ -1069,15 +1082,27 @@ R(q_data) {
 static const ApiFn v_query[] = { r_qi, r_add, r_rel, r_dev, q_type, q_size, q_issue, q_data };
 D(d_newquery) { u32 t = U32(1); void **o = P(void *, 2); if (t < 8 || t > 12) { if (o) *o = NULL; return NOTAVAILABLE; } if (!o) return 0; Query *q = calloc(1, sizeof *q); if (!q) return E_OUTOFMEMORY; q->type = t; if (t <= 10) { q->g = gquery_new(d->v, t == 8 ? Q_EVENT : t == 9 ? Q_OCCLUSION : Q_TIMESTAMP); if (!q->g) { free(q); return NOTAVAILABLE; } } res_init(&q->r, d, K_QUERY, com_vtable("IDirect3DQuery9", v_query, COUNT(v_query)), q_destroy, true); *o = q; return 0; }
 
-// ProcessVertices: chỉ phần cố định, tính trên CPU; vị trí ra XYZRHW, phần khác chép nguyên theo semantic
+#include "d3d9_vertex.h"
 static u32 procverts(Dev9 *d, u32 ss, u32 ds, u32 n, Buf *o, Decl *od, u32 flags) {
     St *s = &d->st; Decl *in = s->decl; if (!o || !in || s->vs || !o->sys) return INVALIDCALL; Elem tmp[20]; const Elem *oe; u32 ost = 0; int on; if (od) { oe = od->e; on = od->n - 1; for (int k = 0; k < on; k++) { u32 q = oe[k].off + decl_size(oe[k].type); if (q > ost) ost = q; } } else { if (!o->fvf) return INVALIDCALL; on = fvf_decl(o->fvf, tmp, &ost) - 1; oe = tmp; }
-    float m[16]; mmul(m, s->mat[10], s->mat[0]); mmul(m, m, s->mat[1]); if (((u64)ds + n) * ost > o->size) return INVALIDCALL;
-    for (int k = 0; k < on; k++) {
-        const Elem *e = decl_get(in, oe[k].usage == 9 ? 0 : oe[k].usage, oe[k].index); Buf *b = e ? s->vb[e->stream] : NULL; if (!b || (!b->sys)) continue; u32 st = s->stride[e->stream], sz = decl_size(e->type), oz = decl_size(oe[k].type);
-        for (u32 j = 0; j < n; j++) { u64 a = s->vboff[e->stream] + ((u64)ss + j) * st + e->off; if (a + sz > b->size) break; u8 *w = o->sys + ((u64)ds + j) * ost + oe[k].off;
-            if (oe[k].usage == 9 || !oe[k].usage) { float p[4] = { 0, 0, 0, 1 }, q[4]; memcpy(p, b->sys + a, sz > 12 ? 12 : sz); for (int r = 0; r < 4; r++) q[r] = p[0] * m[r] + p[1] * m[4 + r] + p[2] * m[8 + r] + m[12 + r]; float iw = q[3] != 0 ? 1 / q[3] : 1, z0 = bitsf(s->vp[4]), z1 = bitsf(s->vp[5]); q[0] = (q[0] * iw + 1) / 2 * (float)s->vp[2] + (float)s->vp[0]; q[1] = (1 - q[1] * iw) / 2 * (float)s->vp[3] + (float)s->vp[1]; q[2] = q[2] * iw * (z1 - z0) + z0; q[3] = iw; memcpy(w, q, oz > 16 ? 16 : oz); }
-            else memcpy(w, b->sys + a, sz < oz ? sz : oz); }
+    if (!ost || ((u64)ds+n)*ost>o->size || (u64)ss+n>UINT32_MAX) return INVALIDCALL;
+    float constants[FFV_N][4]={{0}}; ff_fill(s,constants);
+    for (u32 j=0;j<n;j++) {
+        float screen[4]={0}; u32 colors[2]={0};
+        if (!pv_transform(s,constants,ss+j,screen,colors)) return INVALIDCALL;
+        for (int k=0;k<on;k++) {
+            u32 size=decl_size(oe[k].type), usage=oe[k].usage;
+            u8 *dst=o->sys+((u64)ds+j)*ost+oe[k].off;
+            if (usage==9 || !usage) memcpy(dst,screen,size<16?size:16);
+            else if (usage==10 && s->rs[137] && oe[k].index<2 && oe[k].type==4)
+                memcpy(dst,&colors[oe[k].index],4);
+            else if (!(flags&1)) {
+                const Elem *e=decl_get(in,usage,oe[k].index);
+                const u8 *src=pv_src(s,e,ss+j);
+                if (e && !src) return INVALIDCALL;
+                if (src) { u32 len=decl_size(e->type); memmove(dst,src,len<size?len:size); }
+            }
+        }
     }
     u32 lo = ds * ost, hi = lo + n * ost; if (o->hi <= o->lo) { o->lo = lo; o->hi = hi; } else { if (lo < o->lo) o->lo = lo; if (hi > o->hi) o->hi = hi; } (void)flags; return 0;
 }
@@ -1093,7 +1118,7 @@ static void caps_fill(Dev *v, u32 ad, u32 *o) {
     o[10] = 0xff; o[11] = 0x3fff; o[12] = 0x3fff; o[13] = 0xff; o[14] = 0x8 | 0x200 | 0x4000 | 0x80000;
     o[15] = 0x1 | 0x4 | 0x80 | 0x400 | 0x800 | 0x2000 | 0x4000 | 0x8000 | 0x10000; // Texture: PERSPECTIVE, ALPHA, PALETTE.., PROJECTED, CUBEMAP, VOLUMEMAP, MIPMAP, MIPVOLUME, MIPCUBE
     o[16] = 0x3030700; o[17] = 0x3030700; o[18] = 0x3030700; o[19] = o[20] = 0x3f; o[21] = 0x1f; o[22] = o[23] = mx; o[24] = v->props.limits.maxImageDimension3D > 2048 ? 2048 : v->props.limits.maxImageDimension3D; o[25] = 8192; o[26] = mx; o[27] = 16; f[28] = 1e10f; f[29] = f[30] = -32768; f[31] = f[32] = 32768; f[33] = 0;
-    o[34] = 0x1ff; o[35] = 8 | 0x80000 | 0x100000; o[36] = 0x3feffff; o[37] = 8; o[38] = 8; o[39] = 0x1 | 0x2 | 0x8 | 0x10 | 0x20 | 0x100 | 0x200; o[40] = 8; o[41] = 6; o[42] = 4; o[43] = 0; f[44] = fminf(v->props.limits.pointSizeRange[1], 256); o[45] = 0x555555; o[46] = 0xffffff; o[47] = 16; o[48] = 508;
+    o[34] = 0x1ff; o[35] = 8 | 0x80000 | 0x100000; o[36] = 0x3feffff; o[37] = 8; o[38] = 8; o[39] = 0x1 | 0x2 | 0x8 | 0x10 | 0x20 | 0x100 | 0x200; o[40] = 8; o[41] = 6; o[42] = 4; o[43] = FFV_COUNT-1; f[44] = fminf(v->props.limits.pointSizeRange[1], 256); o[45] = 0x555555; o[46] = 0xffffff; o[47] = 16; o[48] = 508;
     o[49] = 0xfffe0300; o[50] = 256; o[51] = 0xffff0300; f[52] = 3.402823466e38f; o[53] = 0x1 | 0x10 | 0x40; f[54] = 0; o[56] = 0; o[57] = 0; o[58] = 1; o[59] = 0x3ff; o[60] = 4; o[61] = 0x3000300;
     o[62] = 1; o[63] = 24; o[64] = 32; o[65] = 4; o[66] = 31; o[67] = 24; o[68] = 32; o[69] = 4; o[70] = 512; o[71] = 0x3030700 & 0x1010100; o[72] = 65535; o[73] = 65535; o[74] = 32768; o[75] = 32768;
 }

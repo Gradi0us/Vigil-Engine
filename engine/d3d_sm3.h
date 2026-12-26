@@ -18,7 +18,7 @@ int sm3_link(u32 usage, u32 index);                 // location dùng chung gi�
 enum { LINK_COLOR = 0, LINK_TEX = 2, LINK_FOG = 10 };
 
 // Phần cố định, tầng đỉnh. Hằng số nằm ở CB_F theo bảng FFV_*
-enum { FFV_WV, FFV_PROJ = 16, FFV_TEX = 20, FFV_NRM = 52, FFV_AMB = 64, FFV_MDIFF, FFV_MAMB, FFV_MSPEC, FFV_MEMIS, FFV_MPOW, FFV_FOG, FFV_RHW, FFV_LIGHT, FFV_N = FFV_LIGHT + 56 };
+enum { FFV_WV, FFV_PROJ = 16, FFV_TEX = 20, FFV_NRM = 52, FFV_AMB = 64, FFV_MDIFF, FFV_MAMB, FFV_MSPEC, FFV_MEMIS, FFV_MPOW, FFV_FOG, FFV_RHW, FFV_LIGHT, FFV_PALETTE = FFV_LIGHT + 56, FFV_COUNT = 32, FFV_N = FFV_PALETTE + 7 * FFV_COUNT };
 // mỗi đèn 7 ô: khuếch tán, phản quang, môi trường, vị trí + tầm, hướng + falloff, suy giảm, cos(theta/2) cos(phi/2) 1/hiệu
 enum { FFL_POS, FFL_WEIGHT, FFL_INDEX, FFL_NORMAL, FFL_PSIZE, FFL_DIFFUSE, FFL_SPECULAR, FFL_TEX, FFL_FOG = FFL_TEX + 8 }; // location ngõ vào
 typedef struct {

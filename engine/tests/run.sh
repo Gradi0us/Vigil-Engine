@@ -154,12 +154,15 @@ if { coi 3d || coi arm3d; } && [ -s "$G/d11.exe" ] && [ -f "$ICD" ]; then # lớ
     ve() { n=$1; shift; timeout 900 "$@" > "$T/$n.txt" 2> "$T/$n.err" && ok "$n: $(tail -1 "$T/$n.txt" | tr -d '\r')" || { no "$n"; grep -a SAI "$T/$n.txt" | head -5; tail -3 "$T/$n.err"; }; }
     if coi 3d; then
     gcc -std=gnu11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections tests/d12_tile.c -Wl,--gc-sections -o "$T/d12_tile" && "$T/d12_tile" && ok d12_tile || no d12_tile
+    VIGIL_OPT="gpu.indirect=1;gpu.hoi=1" ve d12.indirect $X "$G/d12.exe"
     VIGIL_STATS=1 VIGIL_OPT='gpu.tile=1;gpu.nap=0;gpu.gop=0' ve d12.tile $X "$G/d12.exe"
 gcc -std=gnu11 -O2 -I. -I../core -o "$T/vk_thu" tests/vk_thu.c d3d_vk.c d3d_bc.c d3d_clip.c bo_nho.c dieu_phoi.c toi_uu.c decode.c ../core/nhip.c -lpthread -ldl -lm > "$T/vk_thu.dung" 2>&1 &&
     "$T/vk_thu" > "$T/vk_thu.txt" 2>&1 && ok "vk_thu: $(tail -1 "$T/vk_thu.txt")" || { no vk_thu; grep -aE "HỎNG|error" "$T/vk_thu.txt" "$T/vk_thu.dung" | head -5; }
 VIGIL_VK_WSI=driver timeout 100 "$T/vk_thu" > "$T/vk_wsi.txt" 2>&1 && ok "swapchain của driver: $(tail -1 "$T/vk_wsi.txt")" || { no "swapchain của driver"; grep -a HỎNG "$T/vk_wsi.txt" | head -5; }
-    for n in hlsl dxgi d8 d9 d10 d11 d12 d3dx d2d gl luoi dstorage; do ve "$n.x64" $X "$G/$n.exe"; done
+    # Các guest này cũng thử GDeflate, effect, trộn đỉnh, LOD, indirect và HLSL.
+    for n in hlsl dxgi d8 d9 d10 d11 d12 d3dx d2d gl luoi; do ve "$n.x64" $X "$G/$n.exe"; done
     for n in d9 d10 d11 d12; do VIGIL_VK_NOBC=1 ve "$n.x64" $X "$G/$n.exe"; done # như GPU không đọc được ảnh BC
+    ve dstorage.x64 $X "$G/dstorage.exe" 8
     for n in d9 d10 d11 d12 hlsl gl; do VIGIL_VK_NOCLIP=1 ve "$n.x64" $X "$G/$n.exe"; done # như Mali không có clip distance (d3d_clip.c)
     for n in d9_32 d8_32 d3dx_32 hlsl_32 luoi_32 gl_32 d10_32 d11_32; do [ -s "$G/$n.exe" ] && ve "$n.x64" $X "$G/$n.exe"; done
     for n in vkcube d3d9cube d3d11cube d3d12cube; do VIGIL_SHOT="$T/$n.%d.png:5" ve "$n.x64" $X "$G/$n.exe" 8; done

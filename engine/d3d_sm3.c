@@ -599,6 +599,16 @@ bool shader_sm3(const u32 *t, size_t max, const ShOpts *o, Shader *out) {
 
 // ======== phần cố định: đỉnh ========
 static u32 row(C *c, u32 k) { cbuf(c, CB_F, FFV_N); return cbload(c, CB_F, KU(k)); }
+static u32 palette_mul(C *c, u32 v, u32 base, bool normal) {
+    cbuf(c,CB_F,FFV_N);
+    u32 sum=0;
+    for (int i=0;i<(normal?3:4);i++) {
+        u32 row_id=V(SpvOpIAdd,c->u,base,KU(FFV_PALETTE+(normal?4:0)+i));
+        u32 term=V(SpvOpVectorTimesScalar,c->v4,cbload(c,CB_F,row_id),ext(c,c->f,v,i));
+        sum=i?fadd(c,c->v4,sum,term):term;
+    }
+    return normal?xyz(c,sum):sum;
+}
 static u32 vecmat(C *c, u32 v, u32 base) { // vector hàng nhân ma trận 4 hàng
     u32 s = V(SpvOpVectorTimesScalar, c->v4, row(c, base), ex(c, v, 0)); for (u32 k = 1; k < 4; k++) s = fadd(c, c->v4, s, V(SpvOpVectorTimesScalar, c->v4, row(c, base + k), ex(c, v, k))); return s;
 }
@@ -617,9 +627,21 @@ bool ff_vs(const FfVs *k, const ShOpts *o, Shader *out) {
         pos = mk(c, fmul(c, c->f, x, w), fmul(c, c->f, y, w), fmul(c, c->f, ex(c, p, 2), w), w); eye = z3; nrm = z3;
     } else {
         p = mk(c, ex(c, p, 0), ex(c, p, 1), ex(c, p, 2), KF(1)); u32 nn = in[FFL_NORMAL] ? xyz(c, in[FFL_NORMAL]) : z3, vp;
-        if (k->weights && in[FFL_WEIGHT]) { // trộn tối đa 4 ma trận; trọng số cuối là phần còn lại
+        if ((k->weights && in[FFL_WEIGHT]) || (k->indexed && !k->weights)) { // trộn tối đa 4 ma trận; trọng số cuối là phần còn lại
             u32 left = KF(1); vp = zero; u32 vn = z3;
-            for (u32 j = 0; j <= k->weights && j < 4; j++) { u32 w = j < k->weights ? ex(c, in[FFL_WEIGHT], j) : left; left = fsub(c, c->f, left, w); vp = fadd(c, c->v4, vp, V(SpvOpVectorTimesScalar, c->v4, vecmat(c, p, FFV_WV + 4 * j), w)); vn = fadd(c, c->v3, vn, scale3(c, vecmat3(c, nn, FFV_NRM + 3 * j), w)); }
+            for (u32 j=0;j<=k->weights && j<4;j++) {
+                u32 w=j<k->weights?ex(c,in[FFL_WEIGHT],j):left, pos, norm;
+                left=fsub(c,c->f,left,w);
+                if (k->indexed) {
+                    u32 ix=ex(c,in[FFL_INDEX],j);
+                    if (k->indexed==2) ix=fadd(c,c->f,V(SpvOpFMul,c->f,ix,KF(255)),KF(0.5f));
+                    u32 index=clamp_index(c,V(SpvOpConvertFToS,c->i,ix),FFV_COUNT);
+                    u32 base=V(SpvOpIMul,c->u,index,KU(7));
+                    pos=palette_mul(c,p,base,false); norm=palette_mul(c,nn,base,true);
+                } else { pos=vecmat(c,p,FFV_WV+4*j); norm=vecmat3(c,nn,FFV_NRM+3*j); }
+                vp=fadd(c,c->v4,vp,V(SpvOpVectorTimesScalar,c->v4,pos,w));
+                vn=fadd(c,c->v3,vn,scale3(c,norm,w));
+            }
             nrm = vn;
         } else { vp = vecmat(c, p, FFV_WV); nrm = vecmat3(c, nn, FFV_NRM); }
         eye = xyz(c, vp); pos = vecmat(c, mk(c, ex(c, vp, 0), ex(c, vp, 1), ex(c, vp, 2), KF(1)), FFV_PROJ); if (k->normalize) nrm = nrm3(c, nrm);
