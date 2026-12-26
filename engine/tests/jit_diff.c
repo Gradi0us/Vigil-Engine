@@ -771,29 +771,34 @@ static const Loop copies[] = {
     L("strlen", 0, "\x48\xff\xc0\x80\x3c\x06\x00\x75\xf7"),                                                    // inc rax; cmp byte [rsi+rax],0; jne
     L("tìm word", 0, "\x48\x83\xc6\x02\x66\x39\x1e\x75\xf7"),                                                  // add rsi,2; cmp [rsi],bx; jne
 };
-static __attribute__((noinline)) int attempt(Cpu *x, bool jit, u8 *hole, int prot) { // 1: vấp trang cấm. x là trạng thái lúc xong hoặc lúc vấp
+static __attribute__((noinline)) int attempt(Cpu *x, bool jit, u8 *hole, int prot, int page) { // 1: vấp trang cấm. x là trạng thái lúc xong hoặc lúc vấp
     struct sigaction old, sa = { .sa_sigaction = on_fault, .sa_flags = SA_SIGINFO | SA_NODEFER };
     volatile int got = 0;
-    if (hole) mprotect(hole, 4096, prot);
+    if (hole && mprotect(hole, page, prot)) die("không cấm được trang");
     sync_cpu = jit ? &live : x;
     sigaction(SIGSEGV, &sa, &old);
     if (sigsetjmp(jb, 1)) { got = 1; if (jit) *x = live; }
     else if (jit) run_jit(x);
     else { Insn i; while (x->rip != END) { decode((void *)x->rip, x->rip, &i); execute(x, &i, x->rip + i.len); } }
     sigaction(SIGSEGV, &old, NULL);
-    if (hole) mprotect(hole, 4096, PROT_READ | PROT_WRITE);
+    if (hole && mprotect(hole, page, PROT_READ | PROT_WRITE)) die("không mở lại được trang");
     return got;
 }
 static int fill_loops(void) {
-    enum { AREA = 7 * 4096 };
-    u8 *m = mmap(NULL, 3 * AREA, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0), *was = m + AREA, *want = m + 2 * AREA; int bad = 0; u64 used_ = vg_opt_hits[OPT_CPU_IDIOM];
+    int page = getpagesize();
+    if (page < 16384 && getenv("VG_TEST_16K")) page = 16384;
+    const int AREA = 7 * page;
+    u8 *m = mmap(NULL, 3 * AREA, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m == MAP_FAILED) die("không xin được vùng thử trang");
+    u8 *was = m + AREA, *want = m + 2 * AREA;
+    int bad = 0; u64 used_ = vg_opt_hits[OPT_CPU_IDIOM];
     static Cpu a, b;
     for (int on = 0; on < 2; on++) {
         tso = on; jit_flush();
         for (size_t kind = 0; kind < sizeof copies / sizeof *copies; kind++) {
             code_at = start_at = p = code + 64 * kind; bytes(copies[kind].b, copies[kind].len); put_end();
             for (int k = 0; k < 60; k++) {
-                u64 s = 4096 * (1 + rnd(3)) - rnd(700), d = rnd(3) ? s + rnd(200) - 100 : 4096 * (1 + rnd(3)) - rnd(700), n = rnd(k & 1 ? 150 : 1500); int hole = (int)rnd(9), prot = k & 1 ? PROT_NONE : PROT_READ;
+                u64 s = page * (1 + rnd(3)) - rnd(700), d = rnd(3) ? s + rnd(200) - 100 : page * (1 + rnd(3)) - rnd(700), n = rnd(k & 1 ? 150 : 1500); int hole = (int)rnd(9), prot = k & 1 ? PROT_NONE : PROT_READ;
                 if (kind == 4 || kind == 7) { n = (n | 15) + 1; if (hole >= 1 && hole <= 5) d &= ~15ull; } // một lượt ghi 16 byte vắt qua trang cấm: bản C ghi được một phần
                 if (kind == 3) n = (n | 7) + 1;
                 if (kind == 2) n = n / 4 + 1;
@@ -806,13 +811,13 @@ static int fill_loops(void) {
                     memcpy(m, was, AREA);
                     Cpu *x = c[j]; *x = base; x->rip = (u64)start_at; x->r[RSI] = (u64)m + s; x->r[RDI] = (u64)m + d; x->r[RAX] = 0; x->r[RDX] = n; x->r[RBX] = 0; x->r[RCX] = 5; x->r[RSP] = (u64)data + 4096;
                     if (kind == 9) x->r[RSI] &= ~1ull;
-                    got[j] = attempt(x, j, hole >= 1 && hole <= 5 ? m + 4096 * hole : NULL, prot); rip[j] = x->rip;
+                    got[j] = attempt(x, j, hole >= 1 && hole <= 5 ? m + page * hole : NULL, prot, page); rip[j] = x->rip;
                     if (!j) memcpy(want, m, AREA);
                 }
                 bool ok = got[0] == got[1] && !memcmp(want, m, AREA), early = rip[1] == (u64)start_at && rip[0] != rip[1]; // báo ở đầu vòng: các biến đếm là của đầu lượt đó
                 if (ok && !(got[0] && early)) ok = !memcmp(a.r, b.r, sizeof a.r) && !memcmp(a.x, b.x, sizeof a.x) && rip[0] == rip[1];
                 else if (ok) { // chạy tiếp bằng bộ chạy từng lệnh từ trạng thái đó thì phải vấp đúng chỗ kia
-                    attempt(&b, false, m + 4096 * hole, prot);
+                    attempt(&b, false, m + page * hole, prot, page);
                     ok = !memcmp(a.r, b.r, sizeof a.r) && a.rip == b.rip;
                 }
                 if (!ok && bad++ < 6) printf("  vòng \"%s\" tso %d: nguồn %llu đích %llu dài %llu trang cấm %d: vấp %d/%d rip %llx/%llx rax %llx/%llx rcx %llx/%llx nhớ %s\n", copies[kind].name, on, (long long)s, (long long)d, (long long)n, hole, got[0], got[1],
@@ -969,6 +974,7 @@ int main(int argc, char **argv) {
     for (int k = 0; k < 5; k++) sigaction(sig[k], &sa, NULL);
     bool single = argc > 1;
     int kids = single ? 1 : 7;                                              // tiến trình 4 và 5: mã 32 bit; 6: x87 bằng double
+    bool force_no_lse = getenv("VG_NO_LSE") != NULL;
     double limit = getenv("SECS") ? atof(getenv("SECS")) : 28;
     fflush(stdout);
     for (int k = 0; k < kids; k++) {
@@ -982,7 +988,7 @@ int main(int argc, char **argv) {
         code = arena; data = arena + CODE + 4096; END = (u64)arena + CODE + 64; code_at = code;
         if (proc >= 2) setenv("VG_NO_LSE", "1", 1);          // máy không có lệnh nguyên tử LSE
         if (proc == 6) atomic_store(&vg_opt[OPT_CPU_X87], 1);
-        if (proc == 4 || proc == 6) unsetenv("VG_NO_LSE");
+        if ((proc == 4 || proc == 6) && !force_no_lse) unsetenv("VG_NO_LSE");
         if (proc == 3) setenv("VG_JIT_DUAL", "1", 1);        // máy cấm trang vừa ghi vừa chạy
         if (proc == 1) setenv("VG_TSO_MODE", "dmb", 1);
         if (proc == 3) setenv("VG_TSO_MODE", opt_on(OPT_CPU_RELEASE) ? "rcpc" : "stlr", 1); // luôn thử cả hai cách ghi

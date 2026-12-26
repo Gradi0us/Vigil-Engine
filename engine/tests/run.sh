@@ -34,7 +34,8 @@ gcc -std=gnu11 -O2 -Wall -Wextra tests/man_thu.c -o "$T/man_thu" && "$T/man_thu"
 if command -v i686-w64-mingw32-nm > /dev/null && command -v python3 > /dev/null; then PYTHONUTF8=1 python3 ../tools/so_byte32.py > "$T/byte32.txt" && ok "tham số 32 bit: $(tail -1 "$T/byte32.txt")" || no "tham số 32 bit: $(head -3 "$T/byte32.txt")"; fi
 gcc -std=gnu11 -O2 -Wall -Wextra tests/snd_clock.c -pthread -lm -o "$T/snd_clock" &&
     "$T/snd_clock" > "$T/snd_clock.txt" && ok snd_clock || no snd_clock
-gcc -std=gnu11 -O2 -o "$T/vai_thu" tests/vai_thu.c toi_uu.c ../core/nhip.c -lm -lpthread 2> "$T/vai_thu.dung" && "$T/vai_thu" > /dev/null 2>&1 && ok "vai_thu: chọn nhân theo sức" || no "vai_thu"
+gcc -std=gnu11 -O2 -Wall -Wextra -o "$T/arm_caps" tests/arm_caps.c && "$T/arm_caps" && ok "tắt từng tính năng ARM" || no arm_caps
+gcc -std=gnu11 -O2 -Wall -Wextra -o "$T/vai_thu" tests/vai_thu.c toi_uu.c ../core/nhip.c -lm -lpthread 2> "$T/vai_thu.dung" && "$T/vai_thu" > /dev/null 2>&1 && ok "vai_thu: chọn nhân theo sức" || no "vai_thu"
 gcc -std=gnu11 -O2 -I. -I../core -o "$T/ram_thu" tests/ram_thu.c bo_nho.c dieu_phoi.c toi_uu.c ../core/nhip.c -lm -lpthread && "$T/ram_thu" cao > "$T/cao.txt" 2>&1 && ok "$(tail -1 "$T/cao.txt")" || no "mức cao"
 VIGIL_STATS=1 "$T/ram_thu" ledger > "$T/ledger.txt" &&
     grep -q 'pending=49680/30474240 .*pending_MiB=0.0474/29.0625' "$T/ledger.txt" &&
@@ -62,6 +63,9 @@ echo "x87 host $(uname -m), thời gian QEMU chỉ để thử" > "$T/x87_trig.t
 ${A%% "$OUT"*} "$T/jit_diff" one 6 trig >> "$T/x87_trig.txt" 2>&1 && ok "x87 trig: $(tail -1 "$T/x87_trig.txt")" || no x87_trig
 grep -q " 0 sai" "$T/cpu_diff.txt" || fail=1
 grep -q " 0 sai" "$T/jit_diff.txt" || fail=1
+VG_NO_LSE=1 VG_NO_RCPC=1 VG_NO_AES=1 VG_NO_PMULL=1 VG_NO_SHA2=1 VG_NO_CRC32=1 VG_NO_ECV=1 \
+    VG_NO_CTR_EL0=1 VG_JIT_DUAL=1 VG_TEST_16K=1 SECS=2 VIGIL_OPT="cpu.cache=0,cpu.l3=1" ${A%% "$OUT"*} "$T/jit_diff" > "$T/jit_base.txt" 2>&1 &&
+    grep -q " 0 sai" "$T/jit_base.txt" && ok "JIT ARM cơ bản, ánh xạ kép" || no jit_base
 ${ARMCC:-aarch64-linux-gnu-gcc} -std=gnu11 -O2 -Wall -Wextra -o "$T/jit_split" tests/jit_split.c jit_*.c interp.c x87.c decode.c toi_uu.c x86_32*.c -lm -lpthread && timeout 120 ${A%% "$OUT"*} "$T/jit_split" > "$T/jit_split.txt" 2>&1 && ok "$(tail -1 "$T/jit_split.txt")" || no jit_split
 VIGIL_OPT="cpu.boghi=1;cpu.gopsse=1;cpu.trabam=1" ${A%% "$OUT"*} "$T/jit_diff" > "$T/jit_hot.txt" 2>&1 && ok "jit_diff tối ưu thanh ghi" || no "jit_diff tối ưu thanh ghi"
 TACH=1 VIGIL_OPT=cpu.goc=1 ${A%% "$OUT"*} "$T/jit_diff" > "$T/jit_tach.txt" 2>&1 && ok "tách vùng mã, dịch thẳng lệnh hệ thống: $(tail -1 "$T/jit_tach.txt")" || no "jit_diff tách vùng mã"

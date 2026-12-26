@@ -47,7 +47,7 @@ void jit_help_print(void) {}
 #include <fcntl.h>
 #include <signal.h>
 #include <stdlib.h>
-#include <sys/auxv.h>
+#include "arm_caps.h"
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <ucontext.h>
@@ -136,7 +136,7 @@ static Jt *threads;
 static void *nowhere;                                          // khối giả cho ô trống
 static Link *links; static u32 nlinks, caplinks, freelink, *waiting; // ô 0 không dùng. waiting: chỗ nối đang chờ, theo băm của rip
 static Node *nodes; static u32 nnodes, capnodes, freenode, *page_head;
-static bool lse, crc, aes, pmull, sha2;
+static bool lse, crc, aes, pmull, sha2, can_rcpc3;
 // Giữ thứ tự đọc ghi kiểu x86 (TSO) khi có hơn một luồng. Biến môi trường VG_TSO_MODE ép kiểu:
 //   dmb   đọc rồi DMB ISHLD, DMB ISHST rồi ghi. Đúng trên mọi chip.
 //   rcpc  đọc bằng LDAPR, LDAPUR; ghi vẫn DMB ISHST rồi STR. Dùng khi cpu.nha=0.
@@ -161,7 +161,19 @@ const char *native_info(u32 k, void **fn);                      // run.c: tên v
 
 static u64 here(void) { return (u64)ep + rx; }
 static void w(u32 x) { *ep++ = x; }
-static void clear_cache(u64 at, u64 n) { __builtin___clear_cache((char *)at, (char *)at + n); }
+// Linux trả về IminLine và DminLine nhỏ nhất trên các nhân. Dùng bước chung cho cả hai.
+// Khi ánh xạ kép, dọn dữ liệu qua địa chỉ ghi và bỏ lệnh cũ qua địa chỉ chạy.
+static unsigned line_step;
+static void clear_cache(u64 at, u64 n) {
+    if (!n) return;
+    u64 first_line = at & ~(u64)(line_step - 1);
+    for (u64 p = first_line; p < at + n; p += line_step)
+        __asm__ volatile("dc cvau, %0" :: "r"(p - rx) : "memory");
+    __asm__ volatile("dsb ish" ::: "memory");
+    for (u64 p = first_line; p < at + n; p += line_step)
+        __asm__ volatile("ic ivau, %0" :: "r"(p) : "memory");
+    __asm__ volatile("dsb ish\nisb" ::: "memory");
+}
 
 // ---- bộ phát lệnh ----
 static void r3(u32 op, int d, int n, int m) { w(op | (u32)m << 16 | (u32)n << 5 | (u32)d); }
@@ -3863,12 +3875,15 @@ static void *translate_request(Cpu *c, u64 rip) {
 }
 bool jit_init(void) {
     if (enter) return true;
-    unsigned long h = getauxval(AT_HWCAP);
-    lse = h >> 8 & 1; crc = h >> 7 & 1; aes = h >> 3 & 1; pmull = h >> 4 & 1; sha2 = h >> 6 & 1;
-    if (getenv("VG_NO_LSE")) lse = false;
+    ArmCaps caps = host_caps();
+    unsigned long ctr = 0;
+    if (!getenv("VG_NO_CTR_EL0")) __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    line_step = cache_step(ctr);
+    lse = caps.lse; crc = caps.crc; aes = caps.aes; pmull = caps.pmull; sha2 = caps.sha2;
     const char *mode = getenv("VG_TSO_MODE");
-    rcpc = h >> 15 & 1;
-    rcpc2 = rcpc && h >> 26 & 1 && !getenv("VG_NO_LRCPC2");
+    rcpc = caps.rcpc;
+    rcpc2 = caps.rcpc2;
+    can_rcpc3 = caps.rcpc3;
     if (rcpc2) { // qemu 8.2 hiểu số âm trong LDAPUR thành số dương: thử thật rồi mới dùng
         u64 v[66]; memset(v, 0, sizeof v); v[0] = 1;
         register u64 *p __asm__("x1") = v + 1; register u64 got __asm__("x0");
@@ -3879,8 +3894,8 @@ bool jit_init(void) {
     hash_look = opt_on(OPT_CPU_LOOKHASH);
     lock_light = opt_on(OPT_CPU_LIGHTLOCK);
     lock_fast = lock_light || opt_on(OPT_CPU_LOCK);
-    direct = opt_on(OPT_CPU_DIRECT); tsc_self = getauxval(AT_HWCAP2) >> 19 & 1; // HWCAP2_ECV
-    rcpc3 = rcpc2 && getauxval(AT_HWCAP2) >> 46 & 1 && opt_on(OPT_CPU_L3); // HWCAP2_LRCPC3
+    direct = opt_on(OPT_CPU_DIRECT); tsc_self = caps.ecv; // HWCAP2_ECV
+    rcpc3 = can_rcpc3 && opt_on(OPT_CPU_L3); // HWCAP2_LRCPC3
     tso_mode = !rcpc || (mode && !strcmp(mode, "dmb")) ? TSO_DMB : mode && !strcmp(mode, "stlr") ? TSO_STLR : !mode && opt_on(OPT_CPU_RELEASE) ? TSO_STLR : TSO_RCPC;
     marks_on = opt_on(OPT_CPU_MARK);
     strict = getenv("VG_TSO_STRICT") != NULL || !opt_on(OPT_CPU_FENCE); vloose = opt_on(OPT_CPU_VEC) && !strict;
@@ -3896,7 +3911,7 @@ bool jit_init(void) {
             if (page >= 4096 && page <= 65536) map_page = (u32)page;
             opt_unit(OPT_CPU_MAP, "byte ánh xạ");
         }
-        u64 o[] = { split, gate_light, vloose, lse, crc, aes, pmull, sha2, (u64)tso_mode, (u64)low_off, rcpc2, rcpc3, strict, tidy, cpu_avx, wow_on, opt_on(OPT_CPU_FENCE), opt_on(OPT_CPU_RET), opt_on(OPT_CPU_FUSE), opt_on(OPT_CPU_IDIOM), opt_on(OPT_CPU_X87), direct, tsc_self,
+        u64 o[] = { split, gate_light, vloose, lse, crc, aes, pmull, sha2, rcpc, (u64)tso_mode, (u64)low_off, rcpc2, rcpc3, strict, tidy, cpu_avx, wow_on, opt_on(OPT_CPU_FENCE), opt_on(OPT_CPU_RET), opt_on(OPT_CPU_FUSE), opt_on(OPT_CPU_IDIOM), opt_on(OPT_CPU_X87), direct, tsc_self,
                     st_exit - (u64)space - (u64)rx, st_look - st_exit, st_help - st_exit, st_helpx - st_exit, st_miss - st_exit, st_full - st_exit, st_native - st_exit, st_native_d3d - st_exit, st_return - st_exit, st_strings_end - st_exit, marks_on, hash_look, dead_reg, sse_logic };
         cache_start(cache_hash(sizeof(Block) + sizeof(Slot) + split, o, sizeof o)); // bản tách cũ thiếu mốc lối phụ
         caching = true; opt_unit(OPT_CPU_CACHE, "lệnh x86");
@@ -4200,7 +4215,14 @@ void jit_try(const char *how) { // để đo: đổi cách giữ thứ tự ngay
         pthread_mutex_unlock(&mu); return;
     }
     pthread_mutex_lock(&mu); caching = false;
-    if (!strncmp(how, "vecto=", 6)) vloose = how[6] == '1'; else if (!strncmp(how, "l3=", 3)) rcpc3 = how[3] == '1' && getauxval(AT_HWCAP2) >> 46 & 1; else if (!strncmp(how, "goc=", 4)) direct = how[4] == '1'; else if (!strncmp(how, "khoa=", 5)) lock_fast = how[5] == '1'; else { tso = strcmp(how, "none"); tso_mode = !strcmp(how, "dmb") ? TSO_DMB : !strcmp(how, "stlr") ? TSO_STLR : TSO_RCPC; }
+    if (!strncmp(how, "vecto=", 6)) vloose = how[6] == '1';
+    else if (!strncmp(how, "l3=", 3)) rcpc3 = how[3] == '1' && can_rcpc3;
+    else if (!strncmp(how, "goc=", 4)) direct = how[4] == '1';
+    else if (!strncmp(how, "khoa=", 5)) lock_fast = how[5] == '1';
+    else {
+        tso = strcmp(how, "none");
+        tso_mode = !rcpc || !strcmp(how, "dmb") ? TSO_DMB : !strcmp(how, "stlr") ? TSO_STLR : TSO_RCPC;
+    }
     pthread_mutex_unlock(&mu); jit_flush();
 }
 void jit_map(FILE *f);

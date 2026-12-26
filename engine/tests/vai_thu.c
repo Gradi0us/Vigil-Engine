@@ -13,7 +13,18 @@ static void check_layout(double *power, int n, int top, int main_count, int bg_c
     if (!enabled) return;
     assert(best == top && CPU_ISSET(top, &m.main));
     assert(CPU_COUNT(&m.main) == main_count);
-    assert(CPU_COUNT(&m.worker) == n - 1 && !CPU_ISSET(top, &m.worker));
+    assert(CPU_COUNT(&m.worker) == n - main_count && !CPU_ISSET(top, &m.worker));
+    int strong = main_count > 1 ? main_count : 0;
+    if (main_count == 1 && t.count > 2)
+        for (int i = 0; i < n; i++) strong += t.tier[i] == 2;
+    assert(CPU_COUNT(&m.strong) == strong);
+    assert(heavy_room(&m) == strong - (main_count > 1));
+    for (int i = 0; i < n; i++) {
+        assert(!!CPU_ISSET(i, &m.main) == (t.tier[i] == 1));
+        assert(!!CPU_ISSET(i, &m.background) == (t.tier[i] == t.count));
+        assert(!!CPU_ISSET(i, &m.extra) == (t.tier[i] > (main_count > 1 ? 1 : 2) && t.tier[i] < t.count));
+        assert(!!CPU_ISSET(i, &m.strong) == (main_count > 1 ? t.tier[i] == 1 : t.count > 2 && t.tier[i] == 2));
+    }
     assert(CPU_COUNT(&m.background) == bg_count && !CPU_ISSET(top, &m.background));
     assert(role_mask(&m, MAIN, false, true) == &m.main);
     assert(role_mask(&m, WORKER, true, true) == &m.worker);
@@ -21,6 +32,65 @@ static void check_layout(double *power, int n, int top, int main_count, int bg_c
     assert(role_mask(&m, BACKGROUND, false, true) == &m.background);
     assert(!role_mask(&m, BACKGROUND, true, true));
     assert(!role_mask(&m, FREE, false, true));
+}
+static void check_probe(const double *power) {
+    Hardware h = {.n = 8, .key = 9};
+    memcpy(h.declared, power, 8 * sizeof(double));
+    cpu_set_t up;
+    CPU_ZERO(&up);
+    for (int i = 0; i < 8; i++) CPU_SET(i, &up);
+    assert(probe_roles(&h, &up) && fastest == 7);
+    CPU_CLR(7, &up);
+    assert(probe_roles(&h, &up) && fastest == 4 && CPU_COUNT(&masks.main) == 3);
+    CPU_SET(7, &up);
+    assert(probe_roles(&h, &up) && fastest == 7);
+    Member member = {.old = up, .applied = masks.main, .moved = true};
+    observe(&member, &masks.main);
+    assert(member.moved && CPU_EQUAL(&member.old, &up));
+    cpu_set_t narrow;
+    CPU_ZERO(&narrow);
+    CPU_SET(1, &narrow); CPU_SET(5, &narrow); CPU_SET(6, &narrow);
+    observe(&member, &narrow);
+    assert(!member.moved && CPU_EQUAL(&member.old, &narrow));
+    Masks local;
+    assert(local_masks(&local, role_power, role_n, &member.old));
+    assert(CPU_COUNT(&local.main) == 2 && CPU_ISSET(5, &local.main) && CPU_ISSET(6, &local.main));
+    assert(CPU_COUNT(&local.background) == 1 && CPU_ISSET(1, &local.background));
+    CPU_CLR(1, &narrow);
+    assert(!local_masks(&local, role_power, role_n, &narrow));
+    measured_key = h.key;
+    power_ready = true;
+    for (int i = 0; i < 8; i++) measured[i] = i == 6 ? 204 : 111;
+    assert(probe_roles(&h, &up) && fastest == 6);
+    h.key++;
+    assert(probe_roles(&h, &up) && fastest == 7);
+    power_ready = false;
+}
+static void check_scores(void) {
+    Hardware h = {.n = 3, .key = 42, .declared = {533,871,1024}};
+    double s[] = {57,111,204}, copy[3];
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed); CPU_SET(1, &allowed); CPU_SET(2, &allowed);
+    assert(representative(&h, 0, &allowed) < 0 && representative(&h, 1, &allowed) == 1);
+    assert(!same_cluster(h.cpu[0], h.cpu[1]));
+    h.cpu[0].midr = h.cpu[1].midr = 123;
+    assert(representative(&h, 0, &allowed) == 1);
+    assert(same_cluster(h.cpu[0], h.cpu[1]) && !plausible(&h, s));
+    h.cpu[1].freq = 4000;
+    assert(!same_cluster(h.cpu[0], h.cpu[1]) && plausible(&h, s));
+    assert(!plausible(&h, (double[]){57,111,NAN}));
+    assert(!plausible(&h, (double[]){57,111,900}));
+    char path[] = "/tmp/vai_thu.XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0);
+    close(fd);
+    save_scores(path, &h, s);
+    assert(load_scores(path, &h, copy) && !memcmp(s, copy, sizeof s));
+    h.key++;
+    assert(!load_scores(path, &h, copy));
+    h.key--;
+    assert(!truncate(path, 9) && !load_scores(path, &h, copy));
+    unlink(path);
 }
 int main(void) {
     double triple[] = {400,400,400,400,800,800,800,1000};
@@ -32,7 +102,16 @@ int main(void) {
     check_layout(dual, 8, 4, 4, 4);
     check_layout(pair, 8, 6, 2, 6);
     check_layout(equal, 8, -1, 0, 0);
-    check_layout(tiny, 2, -1, 0, 0);
+    check_layout(tiny, 2, 1, 1, 1);
+    check_layout((double[]){1000,750,750,750,750,750,400,400}, 8, 0, 1, 2);
+    check_layout((double[]){1000,750,750,750,550,550,350,350}, 8, 0, 1, 2);
+    check_layout((double[]){1000,1000,700,700,700,300,300,300}, 8, 0, 2, 3);
+    check_layout((double[]){1000,700,700,700,700,300,300,300}, 8, 0, 1, 3);
+    check_layout((double[]){500,500,900,900,500,500}, 6, 2, 2, 4);
+    check_layout((double[]){500,900,500,900}, 4, 1, 2, 2);
+    check_layout((double[]){0}, 1, -1, 0, 0);
+    check_probe(triple);
+    check_scores();
     double edge[] = {900,901,999,1000};
     Tiers t = tiers_of(edge, 4);
     assert(t.count == 2 && t.tier[0] == 2 && t.tier[1] == 1);
@@ -52,11 +131,13 @@ int main(void) {
     u64 load[] = {90,80,40,60,50,30,99};
     for (int i = 0; i < 7; i++) m[i] = (Member){ .next = i < 6 ? &m[i + 1] : NULL, .tid = 100 + i, .role = i == 6 ? BACKGROUND : GAME, .spent = load[i] * 10000000 };
     members = m; primary.current = 100;
-    pick_heavy(1000000000, 3);
+    pick_heavy(1000000000, 1, 2);
+    assert(m[1].heavy && !m[1].extra && m[3].extra && m[4].extra && !m[2].heavy);
+    pick_heavy(1000000000, 3, 0);
     assert(!m[0].heavy && m[1].heavy && !m[2].heavy && m[3].heavy && m[4].heavy && !m[5].heavy && !m[6].heavy);
-    m[4].spent = 250000000; pick_heavy(1000000000, 4); assert(m[4].heavy && m[2].heavy); // chưa dưới 20% thì giữ chỗ
-    m[4].spent = 150000000; pick_heavy(1000000000, 4); assert(!m[4].heavy);
-    pick_heavy(1000000000, 0); assert(!m[1].heavy && !m[3].heavy);
+    m[4].spent = 250000000; pick_heavy(1000000000, 4, 0); assert(m[4].heavy && m[2].heavy); // chưa dưới 20% thì giữ chỗ
+    m[4].spent = 150000000; pick_heavy(1000000000, 4, 0); assert(!m[4].heavy);
+    pick_heavy(1000000000, 0, 0); assert(!m[1].heavy && !m[3].heavy);
     members = NULL; primary = (Choice){-1,-1,0};
 
     Choice lead = {-1,-1,0};

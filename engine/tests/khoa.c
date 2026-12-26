@@ -6,7 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
-#include <sys/auxv.h>
+#include "../arm_caps.h"
 
 enum { N = 100000 };
 typedef struct { _Alignas(128) _Atomic int word; } Lock;
@@ -53,9 +53,9 @@ static void *run(void *arg) {
     return (void *)(uintptr_t)(ns() - begin);
 }
 int main(void) {
-    unsigned long caps = getauxval(AT_HWCAP);
-    lse = !!(caps & (1ul << 8));
-    rcpc = lse && (caps & (1ul << 15));
+    ArmCaps caps = host_caps();
+    lse = caps.lse;
+    rcpc = lse && caps.rcpc;
     const char *names[] = {"stores", "acq-rel", lse ? "casal-swpal" : "seq-cst", "probe"};
     puts("threads,shared,stlr,mode,ns_per_pair");
     for (int config = 0; config < 3; config++) {

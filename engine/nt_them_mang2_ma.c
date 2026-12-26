@@ -11,7 +11,7 @@
 #include <immintrin.h>
 #elif defined __aarch64__
 #include <arm_neon.h>
-#include <sys/auxv.h>
+#include "arm_caps.h"
 #endif
 
 typedef MHash Hash;
@@ -321,7 +321,16 @@ HW static inline void hw_mul(B16 a, B16 b, u64 *r) { // nhân đa thức 128 x 1
 }
 #elif defined __aarch64__
 #define HW __attribute__((target("+crypto")))
-bool aes_fast(void) { static int v = -1; if (v < 0) { unsigned long h = getauxval(AT_HWCAP); v = (h & (1ul << 3)) && (h & (1ul << 4)); } return v; } // HWCAP_AES, HWCAP_PMULL
+bool aes_fast(void) {
+    static _Atomic int cached = -1;
+    int v = cached;
+    if (v < 0) {
+        ArmCaps caps = host_caps();
+        v = caps.aes && caps.pmull;
+        cached = v;
+    }
+    return v;
+}
 typedef uint8x16_t B16;
 HW static inline B16 hw_rev(B16 v) { v = vrev64q_u8(v); return vextq_u8(v, v, 8); }
 HW static inline B16 hw_xor(B16 a, B16 b) { return veorq_u8(a, b); }
