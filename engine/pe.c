@@ -1115,9 +1115,10 @@ F(GetModuleFileNameA) { return module_file(c, false); }
 F(GetModuleFileNameW) { return module_file(c, true); }
 
 static u64 load_library(Cpu *c, bool w, u32 flags) {
-    if (!arg(c, 0) || (flags & 8 && flags & 0x1f00)) return fail(c, 87);
+    if (!arg(c, 0) || (flags & ~0x3ffffu) || (flags & 8 && flags & 0x1f00)) return fail(c, 87);
     char *s = str_arg(c, 0, w), full[4096]; u32 e = 0; u64 r = 0;
     for (size_t n = strlen(s); n && s[n - 1] == ' ';) s[--n] = 0;
+    if (!*s) { free(s); return fail(c, 87); }
     if (flags & 0x62) { // chỉ xem như dữ liệu: không chạy, không nối. Windows đánh dấu bằng bit thấp của handle
         char host[4096], rel[1100]; Search q = { NULL, flags & 0x1f00 };
         snprintf(rel, sizeof(rel), "%s", s);
@@ -1154,7 +1155,7 @@ static u32 free_library(u64 h) {
     pthread_mutex_unlock(&load_lock);
     return m ? 0 : 6;
 }
-F(FreeLibrary) { u32 e = free_library(arg(c, 0)); return e ? fail(c, e) : 1; }
+F(FreeLibrary) { if (!arg(c, 0)) return fail(c, 126); u32 e = free_library(arg(c, 0)); return e ? fail(c, e) : 1; }
 F(DisableThreadLibraryCalls) { Module *m = module_handle(arg(c, 0)); if (!m) return fail(c, 126); if (!IMG(m)->tls_callbacks) IMG(m)->quiet = true; return 1; }
 static u64 proc_locked(Module *m, const char *name, u32 ordinal) { // chuyển tiếp có thể phải nạp thêm DLL
     pthread_mutex_lock(&load_lock); u64 v = module_proc(m, name, ordinal); pthread_mutex_unlock(&load_lock);
@@ -1165,7 +1166,7 @@ F(GetProcAddress) {
     u64 v = !m ? 0 : n >> 16 ? proc_locked(m, (char *)n, 0) : proc_locked(m, NULL, (u32)n);
     if (!v && m && opt_on(OPT_MISSING)) missing_symbol("GetProcAddress", m->name, n >> 16 ? (char *)n : NULL, (u16)n, module_at(*((u64 *)c->r[RSP])));
     if (!v && n >> 16) log_api("GetProcAddress %s.%s: không có", m ? m->name : "?", (char *)n);
-    return v ? v : fail(c, m ? 127 : 126);
+    return v ? v : fail(c, !m ? 126 : n >> 16 ? 127 : 182);
 }
 F(GetProcAddressForCaller) { return f_GetProcAddress(c); }
 
@@ -1314,7 +1315,7 @@ bool system_builtin(const char *name) {
 static u64 find_resource(Cpu *c, u64 type, u64 name, u32 lang, bool w) {
     Module *m = module_handle(arg(c, 0)); u64 d;
     if (!m) return fail(c, 126);
-    if (res_count(m, 0) < 0) return fail(c, 1812);
+    if (res_count(m, 0) < 0) return fail(c, m->builtin ? 1813 : 1812);
     if (!res_step(m, 0, type, w, &d)) return fail(c, 1813);
     if (!res_step(m, d, name, w, &d)) return fail(c, 1814);
     u32 neutral = lang == 0 || lang == 0x400 || lang == 0x800; u64 l;

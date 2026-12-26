@@ -157,7 +157,7 @@ typedef struct { Waitable w; bool manual, set; } Event;
 typedef struct { Waitable w; i32 count, max; } Semaphore;
 typedef struct Mutex { Waitable w; struct ThreadObj *owner; u32 depth; bool abandoned; struct Mutex *next, **link; } Mutex;
 typedef struct Alarm { i64 due, period; u64 seq; void (*fire)(struct Alarm *); _Atomic int at; } Alarm; // at: chỗ trong đống hẹn giờ, 0 là đang tắt
-typedef struct { Waitable w; bool manual, set; i64 due, period; Alarm apc; struct ThreadObj *apc_to; u64 apc_fn, apc_arg; } Timer; // due < 0: không chạy
+typedef struct { Waitable w; bool manual, set, high; i64 due, period; Alarm apc; struct ThreadObj *apc_to; u64 apc_fn, apc_arg; } Timer; // due < 0: không chạy
 
 enum { MAX_WAIT = 65 }; // 64 của Windows, thêm một cho hàng đợi thông điệp
 typedef struct Waiter { _Atomic u32 wake; u32 result; int n; bool all, alertable; struct ThreadObj *thr; Obj **objs; void (*notify)(struct Waiter *, Wakes *); Node node[MAX_WAIT]; } Waiter; // notify: không có luồng nào ngủ, xong thì gọi hàm này (đang giữ khóa big)
@@ -413,7 +413,7 @@ static Obj *mutex_new(bool own) {
     if (own) { ThreadObj *me = cur(); lock(&big); take(&m->w.o, me); unlock(&big); }
     return &m->w.o;
 }
-static Obj *timer_new(bool manual) { Timer *t = calloc(1, sizeof *t); obj_init(&t->w.o, OBJ_TIMER, timer_destroy); t->manual = manual; t->due = -1; return &t->w.o; }
+static Obj *timer_new(u32 flags) { Timer *t = calloc(1, sizeof *t); obj_init(&t->w.o, OBJ_TIMER, timer_destroy); t->manual = flags & 1; t->high = flags & 2; t->due = -1; return &t->w.o; }
 
 void event_set(Obj *o) {
     Wakes k = { 0 };
@@ -433,7 +433,13 @@ static const char *obj_name(Cpu *c, int i, bool wide, char *buf) {
     return buf;
 }
 // Gắn tên và lấy handle. Trùng tên cùng loại: trả đối tượng đang có và báo ERROR_ALREADY_EXISTS
-static u64 publish(Cpu *c, Obj *o, const char *name) {
+extern Obj *sync_handle(Cpu *, u64, int, u32);
+extern u64 handle_new_access(Obj *, u32);
+static u64 publish_access(Cpu *c, Obj *o, const char *name, u32 access) {
+    if (name && strchr(name + (!strncmp(name, "Local\\", 6) ? 6 : !strncmp(name, "Global\\", 7) ? 7 : 0), '\\')) {
+        obj_put(o);
+        return fail(c, 3);
+    }
     u32 e = 0;
     while (name && *name && !named_set(name, o)) {
         Obj *old = named_get(name);
@@ -443,31 +449,37 @@ static u64 publish(Cpu *c, Obj *o, const char *name) {
         if (old->type != type) { obj_put(old); return fail(c, ERR_BAD_HANDLE); }
         e = ERR_EXISTS; break;
     }
-    u64 h = handle_new(o);
+    u64 h = handle_new_access(o, access);
     if (!h) { obj_put(o); return fail(c, ERR_NO_MEMORY); }
     set_err(c, e);
     return h;
 }
+static u64 publish(Cpu *c, Obj *o, const char *name) { return publish_access(c, o, name, ~0u); }
 static u64 open_named(Cpu *c, int type, bool wide) {
     char buf[520]; const char *name = obj_name(c, 2, wide, buf);
     Obj *o = name ? named_get(name) : NULL;
     if (!o) return fail(c, ERR_NOT_FOUND);
     if (o->type != type) { obj_put(o); return fail(c, ERR_BAD_HANDLE); }
-    u64 h = handle_new(o);
+    u64 h = handle_new_access(o, U32(0));
     if (!h) obj_put(o);
     return h;
 }
-#define NAMED(fn, W, nameidx, make) API(fn) { char buf[520]; const char *name = obj_name(c, nameidx, W, buf); return publish(c, make, name); }
+#define NAMED(fn, W, nameidx, make) API(fn) { char buf[520]; const char *name = obj_name(c, nameidx, W, buf); return publish_access(c, make, name, nameidx == 1 ? U32(3) : ~0u); }
 NAMED(CreateEventW, true, 3, event_new(U32(1), U32(2)))
 NAMED(CreateEventA, false, 3, event_new(U32(1), U32(2)))
 NAMED(CreateEventExW, true, 1, event_new(U32(2) & 1, U32(2) & 2))
 NAMED(CreateEventExA, false, 1, event_new(U32(2) & 1, U32(2) & 2))
 NAMED(CreateMutexExW, true, 1, mutex_new(U32(2) & 1))
 NAMED(CreateMutexExA, false, 1, mutex_new(U32(2) & 1))
-NAMED(CreateWaitableTimerW, true, 2, timer_new(U32(1)))
-NAMED(CreateWaitableTimerA, false, 2, timer_new(U32(1)))
-NAMED(CreateWaitableTimerExW, true, 1, timer_new(U32(2) & 1))
-NAMED(CreateWaitableTimerExA, false, 1, timer_new(U32(2) & 1))
+NAMED(CreateWaitableTimerW, true, 2, timer_new(!!U32(1)))
+NAMED(CreateWaitableTimerA, false, 2, timer_new(!!U32(1)))
+static u64 create_timer_ex(Cpu *c, bool wide) {
+    char buf[520];
+    if (U32(2) & ~3u) return fail(c, ERR_PARAM);
+    return publish_access(c, timer_new(U32(2)), obj_name(c, 1, wide, buf), U32(3));
+}
+API(CreateWaitableTimerExW) { return create_timer_ex(c, true); }
+API(CreateWaitableTimerExA) { return create_timer_ex(c, false); }
 
 // CreateMutex trên tên đã có thì không được chiếm sẵn, nên tạo trống rồi mới lấy
 static u64 create_mutex(Cpu *c, bool wide) {
@@ -495,7 +507,7 @@ API(OpenSemaphoreA) { return open_named(c, OBJ_SEMAPHORE, false); }
 API(OpenWaitableTimerW) { return open_named(c, OBJ_TIMER, true); }
 
 static u64 event_op(Cpu *c, int op) {
-    Obj *o = handle_get(arg(c, 0), OBJ_EVENT);
+    Obj *o = sync_handle(c, arg(c, 0), OBJ_EVENT, 2);
     if (!o) return 0;
     if (op == 0) event_set(o);
     else if (op == 1) event_reset(o);
@@ -532,7 +544,7 @@ static u32 semaphore_release(Semaphore *s, i32 n, i32 *old) {
     return 0;
 }
 API(ReleaseSemaphore) {
-    Obj *o = handle_get(arg(c, 0), OBJ_SEMAPHORE);
+    Obj *o = sync_handle(c, arg(c, 0), OBJ_SEMAPHORE, 2);
     if (!o) return 0;
     u32 e = semaphore_release((Semaphore *)o, I32(1), P(i32, 2));
     obj_put(o);
@@ -543,8 +555,11 @@ API(ReleaseSemaphore) {
 static u32 wait_handles(Cpu *c, int n, const u64 *h, bool all, i64 deadline, bool alertable) {
     Obj *o[MAX_WAIT]; u32 r = WAIT_FAILED; int got = 0;
     if (n < 1 || n > 64) { set_err(c, ERR_PARAM); return r; }
-    while (got < n && (o[got] = handle_get(h[got], OBJ_ANY))) got++;
+    while (got < n && (o[got] = sync_handle(c, h[got], OBJ_ANY, 0x100000))) got++;
     if (got == n) {
+        // Hai handle khác số vẫn có thể trỏ tới cùng đối tượng.
+        if (all && n > 1) for (int i = 1; i < n; i++) for (int j = 0; j < i; j++)
+            if (o[i] == o[j]) { set_err(c, ERR_PARAM); goto release; }
         if (n == 1 && o[0]->type == OBJ_FILE) {
             struct pollfd p = { handle_fd(h[0]), POLLIN, 0 };
             i64 left = deadline <= 0 ? deadline : (deadline - now_ns() + 999999) / 1000000;
@@ -558,6 +573,7 @@ static u32 wait_handles(Cpu *c, int n, const u64 *h, bool all, i64 deadline, boo
             }
         }
     }
+release:
     while (got) obj_put(o[--got]);
     return r;
 }
@@ -566,7 +582,7 @@ API(WaitForSingleObjectEx) { u64 h = arg(c, 0); return wait_handles(c, 1, &h, fa
 API(WaitForMultipleObjects) { return wait_handles(c, I32(0), P(u64, 1), U32(2), deadline_ms(U32(3)), false); }
 API(WaitForMultipleObjectsEx) { return wait_handles(c, I32(0), P(u64, 1), U32(2), deadline_ms(U32(3)), U32(4)); }
 API(SignalObjectAndWait) {
-    Obj *a = handle_get(arg(c, 0), OBJ_ANY), *b = a ? handle_get(arg(c, 1), OBJ_ANY) : NULL; u32 r = WAIT_FAILED;
+    Obj *a = sync_handle(c, arg(c, 0), OBJ_ANY, 2), *b = a ? sync_handle(c, arg(c, 1), OBJ_ANY, 0x100000) : NULL; u32 r = WAIT_FAILED;
     if (b) {
         if (a->type == OBJ_MUTEX) { u32 e = mutex_release((Mutex *)a, cur()); if (e) set_err(c, e); else r = wait_objs(1, &b, false, deadline_ms(U32(2)), U32(3)); }
         else if (a->type == OBJ_SEMAPHORE && ((Semaphore *)a)->count >= ((Semaphore *)a)->max) set_err(c, ERR_TOO_MANY_POSTS);
@@ -672,9 +688,10 @@ static void timer_apc(Alarm *a) {
     queue_apc(t->apc_to, t->apc_fn, t->apc_arg, (u32)ft, ft >> 32);
 }
 static u64 timer_start(Cpu *c, i64 due, i64 period, u64 fn, u64 param) {
-    Obj *o = handle_get(arg(c, 0), OBJ_TIMER);
+    Obj *o = sync_handle(c, arg(c, 0), OBJ_TIMER, 2);
     if (!o) return 0;
     Timer *t = (Timer *)o; Wakes k = { 0 };
+    if (period < 0 || (t->high && fn)) { obj_put(o); return fail(c, ERR_PARAM); }
     alarm_set(&t->apc, -1, 0);
     lock(&big);
     t->due = due; t->period = period * 1000000;
@@ -1003,6 +1020,7 @@ API(ResumeThread) {
 API(SuspendThread) {
     ThreadObj *o = thread_arg(c, 0);
     if (!o) return ~0u;
+    if (o->done || o->killed) { obj_put(&o->w.o); set_err(c, 5); return ~0u; }
     u32 v = thread_suspend(o); // tự dừng mình thì có hiệu lực ngay khi ra khỏi hàm này
     obj_put(&o->w.o);
     return v;
@@ -1010,7 +1028,17 @@ API(SuspendThread) {
 API(SetThreadPriority) {
     ThreadObj *o = thread_arg(c, 0);
     if (!o) return 0;
-    if (I32(1) < 0x10000) { o->prio = I32(1); apply_priority(o); } // 0x10000 và 0x20000: chế độ nền, bỏ qua
+    int p = I32(1);
+    if (p != 0x10000 && p != 0x20000) {
+        if (p == 16 || p == -16) p = p > 0 ? 15 : -15;
+        bool realtime = atomic_load(&class_nice) == -10;
+        if (p != -15 && p != 15 && (p < (realtime ? -7 : -2) || p > (realtime ? 6 : 2))) {
+            obj_put(&o->w.o);
+            return fail(c, ERR_PARAM);
+        }
+        o->prio = p;
+        apply_priority(o);
+    }
     obj_put(&o->w.o);
     return 1;
 }
@@ -1070,7 +1098,7 @@ API(SetThreadDescription) {
         FILE *f = fopen(path, "w"); if (f) { fputs(name, f); fclose(f); }
     }
     obj_put(&o->w.o);
-    return 0;
+    return 0x10000000; // HRESULT_FROM_NT(STATUS_SUCCESS)
 }
 API(GetThreadDescription) {
     ThreadObj *o = thread_arg(c, 0); u64 fn = api_address("kernel32", "LocalAlloc"), *out = P(u64, 1);
@@ -1079,7 +1107,7 @@ API(GetThreadDescription) {
     u64 a[2] = { 0, (wlen(s) + 1) * 2 }, p = fn ? guest_call(c, fn, 2, a) : 0; // chương trình trả bằng LocalFree
     if (p) memcpy((void *)p, s, a[1]);
     *out = p; obj_put(&o->w.o);
-    return p ? 0 : 0x8007000E;
+    return p ? 0x10000000 : 0x8007000E;
 }
 static u64 thread_cpu_ns(ThreadObj *o) {
     lock(&big); int tid = o->tid; u64 v = o->cpu_ns; unlock(&big);
@@ -1098,7 +1126,7 @@ API(GetThreadTimes) {
     return 1;
 }
 API(QueryThreadCycleTime) { ThreadObj *o = thread_arg(c, 0); if (!o) return 0; *P(u64, 1) = thread_cpu_ns(o) * 3; obj_put(&o->w.o); return 1; }
-API(QueueUserAPC) { ThreadObj *o = thread_arg(c, 1); if (!o) return 0; bool ok = !o->done; if (ok) queue_apc(o, arg(c, 0), arg(c, 2), 0, 0); obj_put(&o->w.o); return ok; }
+API(QueueUserAPC) { ThreadObj *o = thread_arg(c, 1); if (!o) return 0; bool ok = !o->done && !o->killed; if (ok) queue_apc(o, arg(c, 0), arg(c, 2), 0, 0); obj_put(&o->w.o); return ok ? 1 : fail(c, 31); }
 API(QueueUserAPC2) { return f_QueueUserAPC(c); }
 API(NtTestAlert) { run_apcs(cur()); return 0; }
 
@@ -2003,9 +2031,17 @@ API(SwitchToFiber) {
 }
 
 // ---- hàm Nt ----
-static u32 nt_wait_status(u32 r) { return r == WAIT_TIMEOUT ? 0x102 : r == WAIT_FAILED ? 0xC0000008 : r; }
-API(NtWaitForSingleObject) { u64 h = arg(c, 0); return nt_wait_status(wait_handles(c, 1, &h, false, due_opt(P(i64, 2)), U32(1) & 0xff)); }
-API(NtWaitForMultipleObjects) { return nt_wait_status(wait_handles(c, I32(0), P(u64, 1), !(U32(2) & 0xff), due_opt(P(i64, 4)), U32(3) & 0xff)); }
+static u32 sync_status(Cpu *c) {
+    switch (get_err(c)) {
+    case 5: return 0xC0000022;
+    case ERR_PARAM: return 0xC000000D;
+    case ERR_TOO_MANY_POSTS: return 0xC0000047;
+    default: return 0xC0000008;
+    }
+}
+static u32 nt_wait_status(Cpu *c, u32 r) { return r == WAIT_TIMEOUT ? 0x102 : r == WAIT_FAILED ? sync_status(c) : r; }
+API(NtWaitForSingleObject) { u64 h = arg(c, 0); return nt_wait_status(c, wait_handles(c, 1, &h, false, due_opt(P(i64, 2)), U32(1) & 0xff)); }
+API(NtWaitForMultipleObjects) { return nt_wait_status(c, wait_handles(c, I32(0), P(u64, 1), !(U32(2) & 0xff), due_opt(P(i64, 4)), U32(3) & 0xff)); }
 API(NtDelayExecution) {
     const i64 *t = P(i64, 1);
     if (t && !*t) return sleep_ms(0, U32(0) & 0xff);
@@ -2013,13 +2049,13 @@ API(NtDelayExecution) {
 }
 API(NtYieldExecution) { spin_yield(); return 0; }
 API(NtCreateEvent) { *P(u64, 0) = handle_new(event_new(U32(3) == 0, U32(4) & 0xff)); return 0; }
-API(NtSetEvent) { if (arg(c, 1)) *P(u32, 1) = 0; return event_op(c, 0) ? 0 : 0xC0000008; }
-API(NtResetEvent) { return event_op(c, 1) ? 0 : 0xC0000008; }
-API(NtReleaseSemaphore) { return f_ReleaseSemaphore(c) ? 0 : 0xC0000008; }
+API(NtSetEvent) { if (arg(c, 1)) *P(u32, 1) = 0; return event_op(c, 0) ? 0 : sync_status(c); }
+API(NtResetEvent) { return event_op(c, 1) ? 0 : sync_status(c); }
+API(NtReleaseSemaphore) { return f_ReleaseSemaphore(c) ? 0 : sync_status(c); }
 
 enum { ST_HANDLE = 0xC0000008, ST_PARAM = 0xC000000D, ST_CLASS = 0xC0000003 };
-API(NtClearEvent) { return event_op(c, 1) ? 0 : ST_HANDLE; }
-API(NtPulseEvent) { if (arg(c, 1)) *P(u32, 1) = 0; return event_op(c, 2) ? 0 : ST_HANDLE; }
+API(NtClearEvent) { return event_op(c, 1) ? 0 : sync_status(c); }
+API(NtPulseEvent) { if (arg(c, 1)) *P(u32, 1) = 0; return event_op(c, 2) ? 0 : sync_status(c); }
 API(NtCreateSemaphore) { if (I32(4) <= 0 || I32(3) < 0 || I32(3) > I32(4)) return ST_PARAM; *P(u64, 0) = handle_new(semaphore_new(I32(3), I32(4))); return 0; }
 API(NtCreateMutant) { *P(u64, 0) = handle_new(mutex_new(U32(3) & 0xff)); return 0; }
 API(NtReleaseMutant) { if (arg(c, 1)) *P(u32, 1) = 0; return f_ReleaseMutex(c) ? 0 : get_err(c) == ERR_NOT_OWNER ? 0xC0000046 : ST_HANDLE; }
@@ -2039,7 +2075,7 @@ API(RtlCreateUserThread) { // (tiến trình, bảo mật, treo, 0, giữ chỗ,
 }
 API(NtOpenThread) { ThreadObj *o = arg(c, 3) ? thread_by_id((u32)P(u64, 3)[1]) : NULL; if (!o) return 0xC000000B; u64 h = handle_new(&o->w.o); if (!h) obj_put(&o->w.o); *P(u64, 0) = h; return h ? 0 : 0xC0000017; }
 API(NtTerminateThread) { if (!arg(c, 0)) thread_exit(U32(1)); return f_TerminateThread(c) ? 0 : ST_HANDLE; }
-static u64 nt_count(Cpu *c, u32 v) { if (v == ~0u) return ST_HANDLE; if (arg(c, 1)) *P(u32, 1) = v; return 0; }
+static u64 nt_count(Cpu *c, u32 v) { if (v == ~0u) return sync_status(c); if (arg(c, 1)) *P(u32, 1) = v; return 0; }
 API(NtSuspendThread) { return nt_count(c, (u32)f_SuspendThread(c)); }
 API(NtResumeThread) { return nt_count(c, (u32)f_ResumeThread(c)); }
 API(NtQueueApcThread) { ThreadObj *o = thread_arg(c, 0); if (!o) return ST_HANDLE; bool ok = !o->done; if (ok) queue_apc(o, arg(c, 1), arg(c, 2), arg(c, 3), arg(c, 4)); obj_put(&o->w.o); return ok ? 0 : 0xC000004B; }
