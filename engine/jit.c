@@ -21,6 +21,10 @@
 #include "jit_cache.h"
 #include "danhdau.h"
 #pragma weak pe_mark
+#include "smc.h"
+#pragma weak vm_smc_code
+#pragma weak vm_smc_watch
+#pragma weak vm_smc_report
 #pragma weak vm_jit_pin
 #pragma weak vm_jit_page
 #pragma weak pe_mark_drop
@@ -129,6 +133,10 @@ static bool split; static u32 *ct, *hot_end; static bool too_many;     // ct: đ
 static u8 *space; static u32 chunk_size, nchunk;               // địa chỉ ghi của cả dải
 static i64 rx;                                                 // địa chỉ chạy trừ địa chỉ ghi
 static Chunk chunk[CHUNKS]; static u32 open_chunk; static u64 chunk_seq;
+static bool smc_on;
+static u64 st_stale;
+static _Atomic u64 byte_drops;
+static void stale_block(u64 rip, void *entry, unsigned mismatch);
 static u64 st_exit, st_look, st_help, st_helpx, st_miss, st_full, st_native, st_native_d3d, st_return; // các đoạn dùng chung
 static bool (*enter)(Cpu *, void *), (*enter_call)(Cpu *, void *); // luôn trả về true
 static _Atomic(void *) look[LOOK];                             // bảng tra trực tiếp: các bit thấp của rip -> mã
@@ -1507,6 +1515,17 @@ static bool native(const Insn *i) { // cửa API: gọi thẳng hàm C, không q
 }
 static u32 venc[O_COUNT];
 static bool in_lane(int op);
+// Chỉ nhớ trong lượt giữ vm_mu, sau khi cache_find đã có thể nhả khóa.
+static u64 smc_page = ~0ull;
+static bool smc_writable;
+static bool mutable_code(u64 a) {
+    if (!smc_on || !jit_pinned) return false;
+    if (smc_page != a >> 12) {
+        smc_page = a >> 12;
+        smc_writable = vm_smc_code(a);
+    }
+    return smc_writable;
+}
 static bool readable(u64 a);
 static u64 probe_cell(u64 a);
 // CALL đã đẩy cả hai địa chỉ về. Giữ TA là RIP cửa cho tới POP,
@@ -1514,7 +1533,7 @@ static u64 probe_cell(u64 a);
 enum { INLINE_SLOT = 255 };
 static bool inline_cs(u64 target) {
     if (!lock_inline || !lse || !api_cs_wake || wow_on || target < stub_low || target >= stub_high ||
-        (target & 4095) > 4086) return false;
+        (target & 4095) > 4086 || mutable_code(target)) return false;
     // Cửa trong DLL của engine có NOP 5 byte đứng trước (chỗ cho phần mềm móc hàm), cửa trần thì không.
     static const u8 nop5[5] = { 0x0f, 0x1f, 0x44, 0, 0 };
     u64 body; memcpy(&body, (const void *)target, sizeof body);
@@ -2774,7 +2793,7 @@ static bool vex(const Insn *i) {
 // ---- đọc mã khách ----
 static u64 page_ok[16]; static int probe_fd[2];                         // chỉ nhớ trong một lần dịch: trang có thể bị gỡ bất cứ lúc nào
 static void source_pin(void) {
-    jit_pinned = vm_jit_pin && (opt_on(OPT_CPU_PAGEVM) || opt_on(OPT_CPU_PAGEHASH));
+    jit_pinned = vm_jit_pin && (smc_on || opt_on(OPT_CPU_PAGEVM) || opt_on(OPT_CPU_PAGEHASH));
     if (jit_pinned) vm_jit_pin(true);
 }
 static void source_unpin(void) {
@@ -2900,7 +2919,7 @@ static bool only_restores(u64 p, u64 hi) { // sau LEA r11, [rsp + n]: r11 chỉ 
 }
 static bool scan_calm(const Fn *f) {
     if (f->odd || f->hi - f->lo > 16384) return false;
-    for (u64 p = f->lo & ~4095ull; p < f->hi + 16; p += 4096) if (!readable(p)) return false;
+    for (u64 p = f->lo & ~4095ull; p < f->hi + 16; p += 4096) if (mutable_code(p) || !readable(p)) return false;
     bool freed = false; Insn i;
     for (u64 p = f->lo; p < f->hi; p += i.len) {
         if (*(const u8 *)p == 0xcc) { i.len = 1; continue; }
@@ -2975,7 +2994,12 @@ static bool private_at(const Insn *i) {
     if (i->base == NOREG && i->index == NOREG && i->dk != K_M && !i->lock && fixed_data((u64)i->disp)) { calm_hits++; return true; }
     return false;
 }
+// Không suy cờ hay làn chết từ mã có thể thay đổi sau khi dịch.
+static bool mutable_window(u64 a) {
+    return mutable_code(a) || ((a & 4095) > 4080 && mutable_code(a + 15));
+}
 static bool fetch(u64 a, Insn *i) {
+    if (mutable_window(a)) return false;
     if (!readable(a)) { nosave = true; return false; }
     if ((a & 4095) <= 4096 - 16 || readable(a + 16)) { if (decode((void *)a, a, i)) return seen_bytes(a, i->len); nosave = true; return false; }
     nosave = true;
@@ -2984,12 +3008,95 @@ static bool fetch(u64 a, Insn *i) {
     return decode(t, a, i) && i->len <= left;
 }
 
+// Khối động chỉ có một dải liên tiếp. Chụp trước khi giải mã để không
+// bao giờ gắn bản dịch của bộ byte này với phép kiểm của bộ byte khác.
+static struct {
+    _Atomic u64 *stamp[2];
+    u64 version[2], base;
+    u8 bytes[144];
+    unsigned count, len;
+    bool compare;
+} smc;
+static bool fetch_body(u64 a, Insn *i) {
+    if (!smc.count && !mutable_window(a)) return fetch(a, i);
+    if (!smc.count && !mutable_code(a) && readable(a)) {
+        // Đuôi trang RX sát RWX nhưng lệnh vẫn nằm trọn trong RX.
+        u8 tail[32] = {0};
+        unsigned avail = 4096 - (unsigned)(a & 4095);
+        memcpy(tail, (void *)a, avail);
+        if (decode(tail, a, i) && i->len <= avail) return seen_bytes(a, i->len);
+    }
+    if (!smc.count && n_in) return false;
+    if (smc.len >= 128 || (smc.count && (a >> 12) != (smc.base >> 12))) return false;
+    if (!readable(a)) return false;
+    unsigned left = 4096 - (unsigned)(a & 4095);
+    unsigned n = left >= 16 || readable(a + left) ? 16 : left;
+    if (!smc.count) smc.base = a;
+    // Chỉ chạm trang kế khi bản chụp thực sự cần byte ở đó.
+    u8 buf[32] = {0};
+    for (u64 p = a >> 12; p <= (a + n - 1) >> 12; p++) {
+        if (p != a >> 12) {
+            memcpy(buf, (void *)a, left);
+            if (decode(buf, a, i) && i->len <= left) {
+                n = left;
+                break;
+            }
+        }
+        if (!mutable_code(p << 12)) continue;
+        if (smc.count && p == smc.base >> 12) continue;
+        bool compare;
+        unsigned k = smc.count;
+        if (k >= 2) break;
+        smc.stamp[k] = vm_smc_watch(p << 12, &smc.version[k], &compare);
+        if (!smc.stamp[k]) return false;
+        smc.compare |= compare;
+        smc.count++;
+    }
+    if (!smc.count) return fetch(a, i);
+    nosave = true;
+    memcpy(buf, (void *)a, n);
+    if (!decode(buf, a, i) || i->len > n || !i->len) return false;
+    memcpy(smc.bytes + smc.len, buf, i->len);
+    smc.len += i->len;
+    return true;
+}
+
+// x0..x3 là thanh ghi tạm. ADR trỏ vào chính đầu khối kể cả khi cpu.tach di chuyển nó.
+static void smc_guard(void) {
+    if (!smc.count) return;
+    w(A_ADR | 1);
+    lit_load(0, smc.base, 0, false);
+    w(A_MOVZ | 2);
+    for (unsigned k = 0; k < smc.count; k++) {
+        lit_load(TA, (u64)smc.stamp[k], 0, false);
+        r2(0xc8dffc00u, TB, TA); // LDAR X17,[X16]
+        lit_load(TA, smc.version[k], 0, false);
+        r3(A_SUBS | SF(8), ZR, TA, TB);
+        jump_cold(bcond(NE), st_stale);
+    }
+    if (!smc.compare) return;
+    w(A_MOVZ | 1u << 5 | 2);
+    for (unsigned off = 0; off < smc.len; ) {
+        unsigned left = smc.len - off;
+        unsigned lg = left >= 8 ? 3 : left >= 4 ? 2 : left >= 2 ? 1 : 0;
+        u64 expected = 0;
+        memcpy(&expected, smc.bytes + off, 1u << lg);
+        w(A_LDST_U | lg << 30 | 1u << 22 | (off >> lg) << 10 | TB);
+        lit_load(TA, expected, 0, false);
+        r3(A_SUBS | SF(8), ZR, TA, TB);
+        jump_cold(bcond(NE), st_stale);
+        off += 1u << lg;
+    }
+}
+
 static bool ends(const Insn *i);
 // Cờ mà mã ở rip chắc chắn đọc trước khi ghi. Ngược với live_at(): không chắc thì coi là không
 static u8 asks_at(u64 rip) {
     u8 ask = 0, open = LALL;
     Insn i;
-    for (int k = 0; k < 8 && open && fetch(rip, &i); k++) {
+    for (int k = 0; k < 8 && open; k++) {
+        if (mutable_window(rip)) return ask | open;
+        if (!fetch(rip, &i)) break;
         ask |= flag_use(&i) & open; open &= ~flag_def(&i);
         rip += i.len;
         if (i.op == O_JMP && i.sk == K_I) rip = i.imm; else if (ends(&i) || i.op == O_JCC) break;
@@ -3298,6 +3405,7 @@ static void emit(u64 rip, u64 pc, bool cut, bool again) { // again: bản chậm
     cold[ncold++] = (Cold){ .site = fwd(cbz(4, true, TB)), .rip = rip, .what = C_POLL };
     block_code = here();
     made_block->code = (void *)block_code;
+    smc_guard();
     k24ok = false;
     if (xfast) x_guard(rip);
     if (npin || bulk.kind || xfast) {
@@ -3439,14 +3547,21 @@ u32 jit_loop_turns;                                                     // khố
 void x87_slow(Cpu *c);
 static Block *build(u64 rip) {
     n_in = 0; ncspan = 0; nosave = false;
+    memset(&smc, 0, sizeof smc);
     u64 pc = rip;
     int side = 0, turns = 1, ringed = 0, ring_cc = 0;                                // ringed: số lệnh của thân, khi cả khối là một vòng lặp gọn
     bool cut = false;
     for (;;) {
         Insn *i = &in[n_in];
         if (n_in == MAXI) { cut = true; break; }
-        if (!fetch(pc, i)) { if (!n_in) return NULL; cut = true; break; }
+        if (!fetch_body(pc, i)) { if (!n_in) return NULL; cut = true; break; }
         at[n_in++] = pc; pc += i->len;
+        if (smc.count) {
+            // RET dự đoán chỉ trở về nhánh tới đầu khối kế, không vào giữa mã động.
+            if (i->op == O_CALL && i->sk == K_I && i->imm == pc) { cut = true; break; }
+            if (ends(i) || i->op == O_JCC) break;
+            continue;
+        }
         bool more = n_in < MAXI / 2 && side < 8 && !find(pc);
         // Đi tiếp trong cùng khối qua nhánh có điều kiện (nhảy ra bằng lối phụ), qua lời gọi (cửa trả về nằm ngay sau BL), và theo lệnh nhảy tới ở gần
         if (i->op == O_JCC && i->imm == rip && !side && turns == 1) ringed = n_in, ring_cc = i->cond;
@@ -3553,8 +3668,8 @@ static Block *build(u64 rip) {
     for (int k = 0; k < loop_last; k++) calls |= in[k].op == O_CALL;
     npin = 0; k24pin = false; loop_code = 0; bulk.kind = 0;
     if (!marked_block && ringed && bulk_match(ringed, ring_cc)) opt_count(OPT_CPU_IDIOM, 0);
-    xfast = x_wanted(); bool twice = xfast;
-    if (loops && !calls) {
+    xfast = !smc.count && x_wanted(); bool twice = xfast;
+    if (loops && !calls && !smc.count) {
         scout = true; nwant = 0; used_bl = false;
         emit(rip, pc, cut, false);
         for (int k = 0; k < ncold; k++) used_bl |= cold[k].what == C_SLOW;
@@ -3619,6 +3734,7 @@ static void execute_count(Cpu *c, const Insn *i, u64 next) {
 static _Atomic u64 bus_n;                                                // số lần chip báo đọc ghi lệch hàng
 void jit_help_print(void) {
     static bool shown[O_COUNT];
+    if (smc_on && vm_smc_report) vm_smc_report(atomic_load(&byte_drops));
     fprintf(stderr, "  mã lưu: dùng lại %llu khối, ghi thêm %llu; %llu lần vá chỗ đọc ghi lệch hàng\n", (unsigned long long)cache_hits, (unsigned long long)cache_saved, (unsigned long long)bus_n);
     for (int k = 0; k < 12; k++) {
         int best = 0;
@@ -3752,6 +3868,15 @@ static void stubs(void) { // các đoạn dùng chung, không bao giờ bị b�
     w(A_LDST_U | 3u << 30 | 1u << 22 | (u32)(SLOT / 8) << 10 | ZR << 5 | 30);
     w(A_RET);
     set_at(odd, out);
+
+    if (smc_on) {
+        st_stale = here();
+        save_state();
+        cpu_st(3, 0, offsetof(Cpu, rip));
+        lit_load(TA, (u64)stale_block, 0, false);
+        r2(A_BLR, 0, TA);
+        w(branch_to(A_B, st_leave));
+    }
     finish_data();
 
     for (int stos = 0; stos < 2; stos++) for (int lg = 0; lg < 4; lg++) {
@@ -3963,6 +4088,19 @@ static void discard_block(Block *b) {
     chunk[b->chunk].live -= b->size;
 }
 static void drop_block(Block *b) { unhash(b); discard_block(b); }
+// Chạy sau khi đã cất trạng thái, ngoài tín hiệu. Luồng khác có thể vừa dịch lại.
+static void stale_block(u64 rip, void *entry, unsigned mismatch) {
+    pthread_mutex_lock(&mu);
+    Block *b = find(rip);
+    if (b && b->code == entry) {
+        atomic_fetch_add(&gen, 1);
+        drop_block(b);
+        atomic_fetch_add(&gen, 1);
+        if (mismatch) atomic_fetch_add(&byte_drops, 1);
+        retire();
+    }
+    pthread_mutex_unlock(&mu);
+}
 #pragma weak ram_add
 static u32 held[CHUNKS];                                                // số byte đầu miếng đã từng ghi, tức là đang chiếm RAM
 static void hold(u32 k) { // khai với sổ RAM
@@ -4053,6 +4191,7 @@ static void *translate_request(Cpu *c, u64 rip) {
 }
 bool jit_init(void) {
     if (enter) return true;
+    smc_on = opt_on(OPT_CPU_SMC) && vm_jit_pin && vm_smc_code && vm_smc_watch;
     const char *dem = cs_samples ? getenv("VIGIL_DEM") : NULL;
     if (dem && !strcmp(dem, "1") && opt_on(OPT_CPU_JTIME)) {
         u64 freq;
@@ -4216,7 +4355,15 @@ static void queue_edges(RestoreBatch *batch, const Cached *c) {
 }
 static Block *revive(u64 rip, RestoreBatch *batch) { // dựng lại khối từ bản lưu trên đĩa: chép, sửa những chỗ trỏ ra ngoài khối
     Cached c; u64 to[MAXI * 6];
-    if (!cache_find(rip, kind(), readable, &c)) return NULL;
+    if (mutable_code(rip)) return NULL;
+    bool found = cache_find(rip, kind(), readable, &c);
+    smc_page = ~0ull;
+    if (!found) return NULL;
+    if (smc_on) for (u32 k = 0; k < c.nspan; k++) {
+        u64 a = c.span[k].at;
+        for (u64 p = a & ~4095ull; p < a + c.span[k].len; p += 4096)
+            if (mutable_code(p)) return NULL;
+    }
     if ((c.bytes - c.hot) & 15 || (split ? c.hot < 16 || c.hot >= c.bytes || (c.hot & 15) != 8 || c.slots < c.hot : c.hot != 0) || c.bytes > ROOM - 256 || (u64)c.slots + (u64)c.nslot * sizeof(Slot) > c.bytes || c.nlink > MAXI * 6 || !c.nslot) return NULL;
     for (u32 k = 0; k < c.nlink; k++) {
         const CacheLink *l = &c.link[k];
@@ -4300,6 +4447,7 @@ static Block *load_block(u64 rip, bool extra, RestoreBatch *batch) {
         if (!ep || (!split && chunk_size - (u32)((u8 *)ep - chunk_at(open_chunk)) < ROOM)) open_next();
         u32 *from = ep;
         memset(page_ok, 0, sizeof page_ok);
+        smc_page = ~0ull;
         if (caching && ep) jtime_switch(JT_RESTORE);
         bool old = caching && ep && (b = revive(rip, batch));
         if (!old && extra) { jtime_switch(JT_COUNT); return NULL; }

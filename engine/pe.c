@@ -8,6 +8,7 @@
 #include "nt_thieu.h"
 #include "bo_nho.h"
 #include "jit_cache.h"
+#include "smc.h"
 #include "danhdau.h"
 #include <ctype.h>
 #include <fcntl.h>
@@ -1108,6 +1109,7 @@ static void discard(Image *im) {
     init_del(im);
     vm_jit_pin(true);
     unlink_image(im);
+    vm_smc_reset(im->m.base, im->m.base + im->m.size);
     vm_jit_forget();
     free(im->sealed); im->sealed = NULL;
     vm_jit_pin(false);

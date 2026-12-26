@@ -64,6 +64,7 @@ void optics_frame(OpticsAuto *a, double gpu_ms, bool generated, bool compiled);
     X(SYNC_MAN,    "nhip.man",     0, 0, "hẹn khung theo giờ hiển thị Vulkan") \
     X(WOW_BUFFER, "wow.buffer", 0, 0, "chỉ chép phần buffer Direct3D 10/11 đã đổi khi Unmap x86") \
     X(SYS_SERVICES, "he.dichvu",   0, 0, "AUTO_START") \
+    X(CPU_SMC,     "cpu.tusua",    1, 0, "theo dõi mã khách tự sửa không báo") \
     X(CPU_CACHE,   "cpu.cache",    1, 0, "lưu mã đã dịch ra đĩa, lần sau khỏi dịch lại") \
     X(CPU_FENCE,   "cpu.rao",      1, 0, "bỏ rào chắn bộ nhớ ở chỗ chắc chắn không ai khác thấy") \
     X(CPU_RET,     "cpu.ve",       1, 0, "đoán sẵn chỗ về của lời gọi hàm") \

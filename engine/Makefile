@@ -16,9 +16,9 @@ SRC     = main run pe decode interp x87 jit toi_uu dieu_phoi bo_nho nt_core nt_n
           nt_proc nt_dichvu nt_msi_goi nt_msi_sql nt_msi nt_thieu nt_com nt_net nt_snd snd nt_vk $(basename $(wildcard d3d_*.c nt_dxgi.c nt_d3d*.c gl_*.c nt_gl*.c nt_mf*.c mf_*.c nt_dinput.c nt_xaudio.c nt_d2d.c nt_dwrite.c nt_wic.c nt_gdiplus.c nt_wow*.c x86_32*.c jit_*.c nt_them*.c nt_driver*.c nt_ddraw.c nt_msvcp*.c nt_omp.c nt_dstorage.c))
 X64     = $(SRC:%=$(OUT)/x64/%.o) $(OUT)/x64/nhip.o
 ARM     = $(SRC:%=$(OUT)/arm64/%.o) $(OUT)/arm64/nhip.o
-GUEST   = maywin maywin81 maywin10 hello thieu crt files sys threads seh gui khoi cpu toan proc ban com sec dichvu msi net snd chu dialog hlsl dxgi do mf pad gdip gl ram nhan2 thietbi driver kmdf cuaso2 mang2 xml avi ring misc6 misc7 nls tls0 kin phu that nen64
+GUEST   = maywin maywin81 maywin10 hello thieu crt files sys threads seh gui khoi cpu toan proc ban com sec dichvu msi net snd chu dialog hlsl dxgi do mf pad gdip gl ram nhan2 thietbi driver kmdf cuaso2 mang2 xml avi ring misc6 misc7 nls tls0 kin phu that nen64 tusua
 VKGUEST = vkinfo vkcube d3d11cube d3d11luong d3d12cube d3d9cube d9 d10 d11 d12 d8 d3dx d2d luoi dstorage ep11 ep12
-W32     = loader_32 ordinal_32 d2d_32 sys_32 sec_32 net_32 dxgi_32 w32_eh w32_cpp w32_crt w32_gui w32_thr w32_use d9_32 d8_32 d3dx_32 hlsl_32 dialog_32 msi_32 files_32 luoi_32 threads_32 gl_32 gdip_32 chu_32 d10_32 d11_32 mf_32 snd_32 com_32 driver_32 # EXE 32 bit, cần gcc-mingw-w64-i686 và g++-mingw-w64-i686
+W32     = tusua_32 loader_32 ordinal_32 d2d_32 sys_32 sec_32 net_32 dxgi_32 w32_eh w32_cpp w32_crt w32_gui w32_thr w32_use d9_32 d8_32 d3dx_32 hlsl_32 dialog_32 msi_32 files_32 luoi_32 threads_32 gl_32 gdip_32 chu_32 d10_32 d11_32 mf_32 snd_32 com_32 driver_32 # EXE 32 bit, cần gcc-mingw-w64-i686 và g++-mingw-w64-i686
 
 all: $(OUT)/vigil-run
 
@@ -153,6 +153,8 @@ $(OUT)/guest/w32_gui.exe: guest/w32_gui.c | $(OUT)/guest
 $(OUT)/guest/w32_thr.exe: guest/w32_thr.cpp | $(OUT)/guest
 	$(W32CXX) -O2 -static -s -o $@ $<
 # cùng bài thử với bản 64 bit, dựng thành 32 bit
+$(OUT)/guest/tusua_32.exe: guest/tusua.c | $(OUT)/guest
+	$(W32CC) -O2 -static -s -o $@ $<
 $(OUT)/guest/%_32.exe: guest/%.cpp | $(OUT)/guest
 	$(W32CXX) -std=c++17 -O2 -static -s -o $@ $< $(LIBS_$*)
 $(OUT)/guest/%_32.exe: guest/%.c | $(OUT)/guest
