@@ -164,6 +164,13 @@ class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputM
         val live = Engine.optList().filter { it.live }
         AlertDialog.Builder(this).setTitle("Đổi và nhìn FPS")
             .setMultiChoiceItems(live.map { "${it.name}: ${it.what}" }.toTypedArray(), BooleanArray(live.size) { live[it].on }) { _, i, on -> Engine.optSet(live[i].name, on) }
+            .setNeutralButton("Độ nét") { _, _ ->
+                AlertDialog.Builder(this).setTitle("Độ nét")
+                    .setSingleChoiceItems(arrayOf("Tắt", "Nhẹ", "Vừa"), Store.sharpness(this)) { dialog, level ->
+                        Store.setSharpness(this, level)
+                        dialog.dismiss()
+                    }.show()
+            }
             .setPositiveButton("Xong", null).show()
     }
     private fun report() {

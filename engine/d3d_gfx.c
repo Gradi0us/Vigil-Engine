@@ -2114,7 +2114,7 @@ u32 gfx_present(GCtx *g, Swap *s, GTex *back, int interval) {
         gfx_resolve(g, g->flat, 0, 0, back, 0, 0, 0); back = g->flat;
     }
     tex_use(g, back, 0, 1, 0, 1, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, S_XFER, VK_ACCESS_2_TRANSFER_READ_BIT, false, MAIN); gfx_flush(g); if (g->dead) return DXGI_ERROR_DEVICE_REMOVED;
-    u32 r = s ? swap_present(s, back->h, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, back->t.fmt, back->t.w, back->t.h, interval) : D3D_OK; g->st.frames++;
+    u32 r = s ? swap_present_image(s, back->h, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, back->t.fmt, back->t.w, back->t.h, interval, true, back->t.samples) : D3D_OK; g->st.frames++;
     if (g->ts_sum) { frame_gpu_busy(g->ts_sum); g->ts_sum = 0; }
     if (g->st.frames % 64 == 0) for (int k = 0; k < COUNT(g->guess); k++) if (g->guess[k].key && g->guess[k].last + 256 < g->l->cur) guess_drop(&g->guess[k]); // thôi giữ ảnh của cảnh cũ
     static int show = -1; if (show < 0) { const char *e = getenv("VIGIL_STATS"); show = e && *e && *e != '0'; }

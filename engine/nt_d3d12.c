@@ -2670,7 +2670,7 @@ static u32 pr_present(void *device, void *backbuffer, Swap *s, int interval, u32
             f.load / 1e6, f.store / 1e6, (unsigned long long)f.skip_load, (unsigned long long)f.skip_store,
             (unsigned long long)f.can_load, (unsigned long long)f.can_store, (unsigned long long)f.local);
     }
-    MARK("trinh: hang doi rong", busy / 1000, 0); const u32 e = swap_present(s, r->img, VK_IMAGE_LAYOUT_GENERAL, r->fmt, (u32)r->d.w, r->d.h, interval); MARK("trinh: ra", e, 0); return e;
+    MARK("trinh: hang doi rong", busy / 1000, 0); const u32 e = swap_present_image(s, r->img, VK_IMAGE_LAYOUT_GENERAL, r->fmt, (u32)r->d.w, r->d.h, interval, !(r->d.flags & 8), r->d.samples); MARK("trinh: ra", e, 0); return e;
 }
 const DxPresent *d3d12_presenter(void *unknown) { static const DxPresent p = { pr_backbuffer, pr_present, NULL }; return as(unknown, K_QUEUE) ? &p : NULL; }
 

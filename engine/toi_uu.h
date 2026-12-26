@@ -9,6 +9,16 @@
 #include <stdio.h>
 
 // X(mã, "tên", mặc định, đổi được giữa lúc chạy, "việc nó làm")
+#define IMAGE_SETTINGS(X) X(NET, "hinh.net", 2)
+enum {
+#define X(id, name, maxval) IMAGE_##id,
+    IMAGE_SETTINGS(X)
+#undef X
+    IMAGE_COUNT
+};
+extern _Atomic u8 image_level[IMAGE_COUNT];
+bool image_set(const char *name, int level);
+
 #define OPTS(X) \
     X(WOW_BUFFER, "wow.buffer", 0, 0, "chỉ chép phần buffer Direct3D 10/11 đã đổi khi Unmap x86") \
     X(SYS_SERVICES, "he.dichvu",   0, 0, "AUTO_START") \

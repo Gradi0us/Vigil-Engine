@@ -50,7 +50,7 @@ class EnginePanel(private val a: Activity, private val list: LinearLayout, priva
         names.forEachIndexed { i, s -> addView(words(s, 13.5f, if (i == now) Look.INK else Look.TEXT, i == now).apply { gravity = Gravity.CENTER; setPadding(dp(14), 0, dp(14), 0); minHeight = dp(40); background = Look.press(dp(9).toFloat(), if (i == now) Look.round(Look.TEAL, dp(9).toFloat()) else null); isSelected = i == now; setOnClickListener { if (i != now) pick(i) } }) }
     }
     @Suppress("DEPRECATION") private fun flip(on: Boolean, name: String, act: (Switch, Boolean) -> Unit) = Switch(a).apply { isChecked = on; contentDescription = name; setOnCheckedChangeListener { v, x -> if (v.isPressed || v.isAccessibilityFocused) act(this, x) } }
-    private fun reset() { Store.setFast(a, false); for (o in opts) Store.setOpt(a, o.name, null); for (o in opts) if (o.name != "ban.chung") apply(o, o.def); again() }
+    private fun reset() { Store.setSharpness(a, 0); Store.setOpt(a, "hinh.net", null); Store.setFast(a, false); for (o in opts) Store.setOpt(a, o.name, null); for (o in opts) if (o.name != "ban.chung") apply(o, o.def); again() }
 
     fun show(p: Page) {
         if (opts.isEmpty()) { line(t("Không nạp được engine", "The engine could not be loaded"), t("Cài lại app rồi thử lại.", "Reinstall the app and try again."), null); return }
@@ -66,7 +66,7 @@ class EnginePanel(private val a: Activity, private val list: LinearLayout, priva
                 else save()
             }, if (it.lossy) t("giảm chất lượng ảnh", "lowers image quality") else "", it.lossy)
         }
-        if (p == Page.SPEED && (Store.fast(a) || opts.any { Store.optChoice(a, it.name) != null })) line(t("Về mặc định", "Reset to default"), t("Cho mọi thiết lập của engine.", "For every engine setting."),
+        if (p == Page.SPEED && (Store.fast(a) || Store.sharpness(a) != 0 || opts.any { Store.optChoice(a, it.name) != null })) line(t("Về mặc định", "Reset to default"), t("Cho mọi thiết lập của engine.", "For every engine setting."),
             words(t("Đặt lại", "Reset"), 13.5f, Look.TEXT, true).apply { gravity = Gravity.CENTER; minHeight = dp(40); setPadding(dp(16), 0, dp(16), 0); background = Look.press(dp(12).toFloat(), Look.round(0x24FFFFFF, dp(12).toFloat())); setOnClickListener { reset() } })
         list.addView(words(t("Thay đổi có tác dụng với chương trình mở sau đó.", "Changes apply to programs opened afterwards."), 12.5f, Look.DIM).apply { setPadding(0, dp(10), 0, 0) })
     }
@@ -78,6 +78,12 @@ class EnginePanel(private val a: Activity, private val list: LinearLayout, priva
     }
     private fun image() {
         val prefs = Store.prefs(a)
+        line(t("Độ nét", "Sharpness"), t("Làm rõ chi tiết. Tốn thêm chút GPU.", "Enhances detail. Uses a little more GPU power."),
+            choice(listOf(t("Tắt", "Off"), t("Nhẹ", "Light"), t("Vừa", "Medium")), Store.sharpness(a)) { i ->
+                Store.setSharpness(a, i)
+                apply()
+                again()
+            })
         val sizes = listOf("1280x720", "1600x900", "1920x1080")
         line(t("Độ phân giải game", "Game resolution"), t("Cho game mở toàn màn hình. Cao hơn thì nét hơn nhưng nặng hơn.", "For full-screen games. Higher is sharper but slower."), choice(listOf("720p", "900p", "1080p"), sizes.indexOf(Store.base(a))) { i -> prefs.edit().putString("screen", sizes[i]).apply(); again() })
         line(t("Khung hình", "Picture shape"), if (Store.full(a)) t("Lấp đầy màn hình, game chạy ở ${Store.screen(a)}. Game chỉ có hình 16:9 sẽ bị kéo rộng ra.", "Fills the screen, games run at ${Store.screen(a)}. Games limited to 16:9 are stretched.") else t("Giữ hình 16:9, có dải đen hai bên. Nhẹ hơn một chút.", "Keeps 16:9 with black bars at the sides. Slightly lighter."),

@@ -265,14 +265,16 @@ static jbyteArray j_opts(JNIEnv *e, jclass c) { // mỗi dòng: tên, mặc đ�
     jbyteArray a = bytes_of(e, b, n); free(b);
     return a;
 }
-static jboolean j_opt_set(JNIEnv *e, jclass c, jstring name, jboolean on) { // chỉ những công tắc đổi được giữa lúc chạy
+static jboolean j_opt_set(JNIEnv *e, jclass c, jstring name, jint on) { // chỉ những công tắc đổi được giữa lúc chạy
     (void)c;
     static const u8 live[OPT_COUNT] = {
 #define X(id, name, def, live, what) live,
         OPTS(X)
 #undef X
     };
-    char *n = copy_text(e, name); const int k = n ? opt_find(n) : -1; free(n);
+    char *n = copy_text(e, name);
+    if (n && image_set(n, on)) { free(n); return JNI_TRUE; }
+    const int k = n ? opt_find(n) : -1; free(n);
     if (k < 0 || !live[k]) return JNI_FALSE;
     atomic_store(&vg_opt[k], on != 0);
     return JNI_TRUE;
@@ -332,7 +334,7 @@ VIGIL_API jint JNI_OnLoad(JavaVM *v, void *x) {
         { "touch", "(IIFF)V", (void *)j_touch }, { "pointer", "(FF)V", (void *)j_pointer }, { "motion", "(II)V", (void *)j_motion }, { "button", "(IZ)V", (void *)j_button }, { "wheel", "(I)V", (void *)j_wheel },
         { "key", "(IZ)Z", (void *)j_key }, { "text", "(I)V", (void *)j_text }, { "pad", "(IZIIIIIII)V", (void *)j_pad },
         { "vk", "(IZ)V", (void *)j_vk }, { "frames", "()J", (void *)j_frames }, { "gaps", "([F)I", (void *)j_gaps }, { "hint", "(ZJ)I", (void *)j_hint },
-        { "opts", "()[B", (void *)j_opts }, { "optSet", "(Ljava/lang/String;Z)Z", (void *)j_opt_set }, { "optReport", "()[B", (void *)j_opt_report }, { "sound", "()[I", (void *)j_sound },
+        { "opts", "()[B", (void *)j_opts }, { "optSet", "(Ljava/lang/String;I)Z", (void *)j_opt_set }, { "optReport", "()[B", (void *)j_opt_report }, { "sound", "()[I", (void *)j_sound },
         { "deskOpen", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I", (void *)j_desk_open }, { "deskRun", "(Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;)I", (void *)j_desk_run },
         { "deskRows", "()[B", (void *)j_desk_rows }, { "deskWait", "(II)I", (void *)j_desk_wait }, { "deskDo", "(IIIIII)V", (void *)j_desk_do }, { "deskThumb", "(I[III)Z", (void *)j_desk_thumb },
         { "deskWall", "([III)Z", (void *)j_desk_wall }, { "deskAlive", "()I", (void *)j_desk_alive }, { "deskEnd", "()V", (void *)j_desk_end } };
