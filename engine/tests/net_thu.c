@@ -32,7 +32,10 @@ static void VKAPI_PTR count_blit(VkCommandBuffer cb, const VkBlitImageInfo2 *inf
     blit_cmd(cb, info);
 }
 static bool reject, record_motion;
-static u32 penultimate[N*N];
+static u32 penultimate[N*N], batch[4][N*N];
+static int batch_count = -1, paired;
+static PFN_vkQueueSubmit2 queue_submit;
+static VkFence first_pair;
 static PFN_vkCreateBuffer original_buffer;
 static int rejected;
 static PFN_vkAcquireNextImageKHR acquire_image;
@@ -132,6 +135,10 @@ static VkResult VKAPI_PTR capture(VkQueue q, const VkPresentInfoKHR *p) {
     }
     if (record_motion) memcpy(penultimate,pixels,sizeof penultimate);
     memcpy(pixels, mem.map, width*height*4);
+    if (batch_count >= 0) {
+        REQUIRE(batch_count < 4);
+        memcpy(batch[batch_count++],pixels,sizeof batch[0]);
+    }
     shown++;
     return present(q, p);
 }
@@ -335,6 +342,67 @@ static void borders(bool srgb) {
     d->vkDestroyImage(d->h, im, NULL); gpu_free(d, &m);
 }
 
+static VkResult VKAPI_PTR count_pairs(VkQueue q, u32 n, const VkSubmitInfo2 *info, VkFence fence) {
+    // Lệnh đọc lại của capture không có fence.
+    if (fence) {
+        REQUIRE(n==1 && info->commandBufferInfoCount==1);
+        REQUIRE(info->waitSemaphoreInfoCount==2 && info->signalSemaphoreInfoCount==2);
+        REQUIRE(info->pWaitSemaphoreInfos[0].semaphore!=info->pWaitSemaphoreInfos[1].semaphore);
+        REQUIRE(info->pSignalSemaphoreInfos[0].semaphore!=info->pSignalSemaphoreInfos[1].semaphore);
+        if (!paired++) first_pair=fence;
+    }
+    return queue_submit(q,n,info,fence);
+}
+static void slow_motion(VkImage *images) {
+    width=height=N;
+    REQUIRE(image_set("hinh.fluid",2));
+    Swap *s=swap_new(d,1);
+    REQUIRE(s);
+    acquire_image=d->vkAcquireNextImageKHR;
+    d->vkAcquireNextImageKHR=busy_middle;
+    for (int i=0;i<2;i++) {
+        if (i) nanosleep(&(struct timespec){0,40000000},NULL);
+        REQUIRE(!swap_present(s,images[0],VK_IMAGE_LAYOUT_GENERAL,VK_FORMAT_R8G8B8A8_UNORM,N,N,0));
+        swap_wait_latency(s,0);
+    }
+    d->vkAcquireNextImageKHR=acquire_image;
+    VkSemaphoreTypeCreateInfo type={ .sType=VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+        .semaphoreType=VK_SEMAPHORE_TYPE_TIMELINE };
+    VkSemaphoreCreateInfo ci={ .sType=VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext=&type };
+    VkSemaphore gate;
+    VK_OK(d->vkCreateSemaphore(d->h,&ci,NULL,&gate));
+    VkSemaphoreSubmitInfo wait={ .sType=VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+        .semaphore=gate, .value=1, .stageMask=VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT };
+    VkSubmitInfo2 block={ .sType=VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+        .waitSemaphoreInfoCount=1, .pWaitSemaphoreInfos=&wait };
+    VK_OK(d->vkQueueSubmit2(d->queue,1,&block,0));
+    queue_submit=d->vkQueueSubmit2;
+    d->vkQueueSubmit2=count_pairs;
+    batch_count=paired=0;
+    // Khung B bị giữ qua cả chu kỳ. C là cắt cảnh, không được ghi đè thống kê B.
+    for (int i=1;i<=2;i++) {
+        nanosleep(&(struct timespec){0,i==1 ? 40000000 : 65000000},NULL);
+        REQUIRE(!swap_present(s,images[i],VK_IMAGE_LAYOUT_GENERAL,VK_FORMAT_R8G8B8A8_UNORM,N,N,0));
+    }
+    REQUIRE(paired==2 && d->vkGetFenceStatus(d->h,first_pair)==VK_NOT_READY);
+    VkSemaphoreSignalInfo signal={ .sType=VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, .semaphore=gate, .value=1 };
+    VK_OK(d->vkSignalSemaphore(d->h,&signal));
+    swap_wait_latency(s,0);
+    d->vkQueueSubmit2=queue_submit;
+    REQUIRE(paired==2 && batch_count==4);
+    for (int y=0;y<N;y++) for (int x=0;x<N;x++) {
+        int i=y*N+x;
+        if (y>=8 && y<16 && x>=8 && x<20) {
+            REQUIRE(batch[0][i]==(x>=10 && x<18 ? 0xffffffffu : 0xff000000u));
+            REQUIRE(batch[1][i]==(x>=12 ? 0xffffffffu : 0xff000000u));
+        } else REQUIRE(batch[0][i]==batch[1][i]);
+        REQUIRE(batch[2][i]==0xffffffffu && batch[3][i]==0xffffffffu);
+    }
+    batch_count=-1;
+    d->vkDestroySemaphore(d->h,gate,NULL);
+    swap_free(s);
+    REQUIRE(image_set("hinh.fluid",0));
+}
 static void motion_test(void) {
     setenv("VIGIL_FRAME","1",1);
     REQUIRE(image_set("hinh.optics",0) && image_set("hinh.tile",100) && image_set("hinh.net",0));
@@ -376,9 +444,13 @@ static void motion_test(void) {
         swap_wait_latency(s,0);
         if (k==14) { d->vkCreateBuffer=original_buffer; REQUIRE(rejected); }
         if (k==10) d->vkAcquireNextImageKHR=acquire_image;
-        if (k<4 || k>=10) REQUIRE(shown==old+1);
+        if (k<3 || k==10 || k>=12) REQUIRE(shown==old+1);
+        if (k==11) {
+            REQUIRE(shown==old+2);
+            REQUIRE(!memcmp(penultimate,pixels,sizeof penultimate));
+        }
         REQUIRE(shown==old+1 || shown==old+2);
-        if (shown==old+2) {
+        if (shown==old+2 && k!=11) {
             ++generated;
             for (int y=0;y<N;y++) for (int x=0;x<N;x++) {
                 int i=y*N+x;
@@ -395,6 +467,7 @@ static void motion_test(void) {
     }
     REQUIRE(generated>0);
     swap_free(s);
+    slow_motion(images);
     for (int k=0;k<3;k++) {
         d->vkDestroyImage(d->h,images[k],NULL);
         gpu_free(d,storage+k);

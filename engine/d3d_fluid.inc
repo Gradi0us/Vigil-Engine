@@ -17,19 +17,19 @@ static void fluid_destroy(Swap *s) {
     FluidGpu *g = s->fm;
     if (!g) return;
     Dev *d = s->d;
-    Frame *f = &g->extra;
-    if (f->pool) d->vkDestroyCommandPool(d->h, f->pool, NULL);
-    if (f->fence) d->vkDestroyFence(d->h, f->fence, NULL);
-    if (f->got) d->vkDestroySemaphore(d->h, f->got, NULL);
+    for (u32 slot=0;slot<FRAMES;slot++) {
+        Frame *f = &g->stats[slot];
+        if (f->got) d->vkDestroySemaphore(d->h, f->got, NULL);
+        if (f->buf) d->vkDestroyBuffer(d->h, f->buf, NULL);
+        gpu_free(d, &f->mem);
+    }
     if (g->pipe) d->vkDestroyPipeline(d->h, g->pipe, NULL);
     if (g->layout) d->vkDestroyPipelineLayout(d->h, g->layout, NULL);
     if (g->pool) d->vkDestroyDescriptorPool(d->h, g->pool, NULL);
     if (g->bindings) d->vkDestroyDescriptorSetLayout(d->h, g->bindings, NULL);
     if (g->query) d->vkDestroyQueryPool(d->h, g->query, NULL);
     if (g->buf) d->vkDestroyBuffer(d->h, g->buf, NULL);
-    if (g->stats.buf) d->vkDestroyBuffer(d->h, g->stats.buf, NULL);
     gpu_free(d, &g->mem);
-    gpu_free(d, &g->stats.mem);
     free(g);
     s->fm = NULL;
     s->fluid.active = false;
@@ -46,7 +46,7 @@ static bool fluid_make(Swap *s, u32 spare) {
     if (bytes > d->props.limits.maxStorageBufferRange) return false;
     FluidGpu *g = s->fm = calloc(1, sizeof *g);
     if (!g) return false;
-    g->depth = spare;
+    g->depth = (spare+1)/2;
     g->bits = props[d->family].timestampValidBits;
     VkBufferCreateInfo bi = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = bytes,
         .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT };
@@ -57,7 +57,7 @@ static bool fluid_make(Swap *s, u32 spare) {
     if (!gpu_alloc(d, &req.memoryRequirements, MEM_GPU, true, true, 0, g->buf, &g->mem)) return false;
     VkBindBufferMemoryInfo bind = { .sType = VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO,
         .buffer = g->buf, .memory = g->mem.mem, .memoryOffset = g->mem.off };
-    if (d->vkBindBufferMemory2(d->h, 1, &bind) || frame_room_usage(d, &g->stats, 8, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) return false;
+    if (d->vkBindBufferMemory2(d->h, 1, &bind)) return false;
     VkDescriptorSetLayoutBinding bindings[2] = {
         {0,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,NULL},
         {1,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,NULL}
@@ -65,19 +65,25 @@ static bool fluid_make(Swap *s, u32 spare) {
     VkDescriptorSetLayoutCreateInfo dl = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
         .bindingCount = 2, .pBindings = bindings };
     if (d->vkCreateDescriptorSetLayout(d->h, &dl, NULL, &g->bindings)) { g->bindings = 0; return false; }
-    VkDescriptorPoolSize capacity = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,2};
+    VkDescriptorPoolSize capacity = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,2*FRAMES};
     VkDescriptorPoolCreateInfo dp = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-        .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &capacity };
+        .maxSets = FRAMES, .poolSizeCount = 1, .pPoolSizes = &capacity };
     if (d->vkCreateDescriptorPool(d->h, &dp, NULL, &g->pool)) { g->pool = 0; return false; }
     VkDescriptorSetAllocateInfo alloc = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
         .descriptorPool = g->pool, .descriptorSetCount = 1, .pSetLayouts = &g->bindings };
-    if (d->vkAllocateDescriptorSets(d->h, &alloc, &g->set)) return false;
-    VkDescriptorBufferInfo buffers[] = {{g->buf,0,bytes},{g->stats.buf,0,8}};
-    VkWriteDescriptorSet write[2];
-    for (u32 i=0;i<2;i++) write[i] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-        .dstSet = g->set, .dstBinding = i, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-        .pBufferInfo = buffers+i };
-    d->vkUpdateDescriptorSets(d->h, 2, write, 0, NULL);
+    VkSemaphoreCreateInfo sem = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+    for (u32 slot=0;slot<FRAMES;slot++) {
+        Frame *stats = &g->stats[slot];
+        if (d->vkCreateSemaphore(d->h,&sem,NULL,&stats->got)) { stats->got = 0; return false; }
+        if (frame_room_usage(d,stats,8,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) return false;
+        if (d->vkAllocateDescriptorSets(d->h, &alloc, &g->set[slot])) return false;
+        VkDescriptorBufferInfo buffers[] = {{g->buf,0,bytes},{stats->buf,0,8}};
+        VkWriteDescriptorSet write[2];
+        for (u32 i=0;i<2;i++) write[i] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = g->set[slot], .dstBinding = i, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .pBufferInfo = buffers+i };
+        d->vkUpdateDescriptorSets(d->h, 2, write, 0, NULL);
+    }
     VkPushConstantRange range = { VK_SHADER_STAGE_COMPUTE_BIT,0,16 };
     VkPipelineLayoutCreateInfo pl = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
         .setLayoutCount = 1, .pSetLayouts = &g->bindings, .pushConstantRangeCount = 1, .pPushConstantRanges = &range };
@@ -93,18 +99,15 @@ static bool fluid_make(Swap *s, u32 spare) {
     d->vkDestroyShaderModule(d->h, module, NULL);
     if (r) return false;
     VkQueryPoolCreateInfo qp = { .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
-        .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2 };
+        .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2*FRAMES };
     if (g->bits && d->vkCreateQueryPool(d->h, &qp, NULL, &g->query)) g->query = 0;
-    VkSemaphoreCreateInfo sem = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
-    if (d->vkCreateSemaphore(d->h, &sem, NULL, &g->extra.got)) { g->extra.got = 0; return false; }
-    if (frame_init(d, &g->extra) || d->vkEndCommandBuffer(g->extra.cmd)) return false;
     s->fluid = (FluidMeter){ .active = true, .epoch = now_ns() };
     s->fluid_reported = 0;
     s->fm_stale = false;
     s->threaded = true;
     if (!thread_start_host(show_loop, s)) { s->threaded = false; return false; }
-    fprintf(stderr,"Vigil FluidMotion 2×: %ux%u, %u ảnh, timing=%d, timestamp=%d\n",
-            s->cw, s->ch, s->img_n, man_cycle != NULL, g->query != 0);
+    fprintf(stderr,"Vigil FluidMotion 2×: %ux%u, %u ảnh, tối đa %u khung bay, timing=%d, timestamp=%d\n",
+            s->cw, s->ch, s->img_n, g->depth, man_cycle != NULL, g->query != 0);
     return true;
 }
 
@@ -119,19 +122,34 @@ static void fluid_record(Swap *s, Frame *f, u32 at, Picture area, int interval, 
     FluidGpu *g = s->fm;
     Dev *d = s->d;
     VkCommandBuffer cmd = f->cmd;
+    if (time < s->fluid.epoch) time = s->fluid.epoch;
     u64 gap = time - g->previous;
-    bool stable = g->width == w && g->height == h && gap >= 8000000 && gap <= 100000000 &&
-                  gap*4 >= g->gap*3 && gap*4 <= g->gap*5;
+    u32 slot = s->head%FRAMES;
+    bool pair = g->previous && g->width == w && g->height == h && gap <= 100000000;
     g->width = w;
     g->height = h;
-    g->gap = g->previous ? gap : 0;
     g->previous = time;
-    bool compute = stable && gap+500000 >= 2*atomic_load(&g->refresh) &&
-                   time >= atomic_load(&g->cooldown) && !atomic_exchange(&g->occupied,true);
-    g->jobs[s->head%FRAMES] = (FluidJob){at,area,interval,time,g->gap,compute};
+    if (!pair) g->gap = 0;
+    else g->gap = g->gap ? (7*g->gap+gap)/8 : gap;
+    FluidJob *j = &g->jobs[slot];
+    *j = (FluidJob){ .at=at, .area=area, .interval=interval, .time=time, .period=g->gap };
+    if (atomic_load(&g->skip)) {
+        atomic_fetch_sub(&g->skip,1);
+        j->throttled = true;
+    } else if (pair && g->gap >= 8000000 && g->gap+500000 >= 2*atomic_load(&g->refresh)) {
+        VkResult r = d->vkAcquireNextImageKHR(d->h,s->chain,0,g->stats[slot].got,0,&j->middle);
+        j->compute = !r || r == VK_SUBOPTIMAL_KHR;
+        j->missed = !j->compute;
+        if (r < 0) s->fm_stale = true;
+    }
     u32 pc[] = { s->cw,s->ch,(u32)(s->head&1),0 };
     VkImage im = s->img[at];
+    // Kết thúc cả đọc lẫn ghi SSBO của lần nộp trước khi xoay A/B.
     fluid_barrier(d,cmd);
+    if (j->compute && g->query) {
+        d->vkCmdResetQueryPool(cmd,g->query,2*slot,2);
+        d->vkCmdWriteTimestamp2(cmd,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,g->query,2*slot);
+    }
     VkImageMemoryBarrier2 a = turn(im,VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,true,false);
     barriers(d,cmd,&a,1,NULL);
     VkBufferImageCopy2 z = { .sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
@@ -142,22 +160,29 @@ static void fluid_record(Swap *s, Frame *f, u32 at, Picture area, int interval, 
     d->vkCmdCopyImageToBuffer2(cmd,&copy);
     a = turn(im,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,false,false);
     barriers(d,cmd,&a,1,NULL);
-    if (!compute) return;
-    d->vkCmdFillBuffer(cmd,g->stats.buf,0,8,0);
+    if (!j->compute) return;
+    d->vkCmdFillBuffer(cmd,g->stats[slot].buf,0,8,0);
     fluid_barrier(d,cmd);
-    if (g->query) {
-        d->vkCmdResetQueryPool(cmd,g->query,0,2);
-        d->vkCmdWriteTimestamp2(cmd,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,g->query,0);
-    }
     d->vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,g->pipe);
-    d->vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,g->layout,0,1,&g->set,0,NULL);
+    d->vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,g->layout,0,1,&g->set[slot],0,NULL);
     for (pc[3]=0;pc[3]<2;pc[3]++) {
         u32 step = pc[3] ? 8 : 32;
         d->vkCmdPushConstants(cmd,g->layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof pc,pc);
         d->vkCmdDispatch(cmd,(s->cw+step-1)/step,(s->ch+step-1)/step,pc[3] ? 1 : 2);
         fluid_barrier(d,cmd);
     }
-    if (g->query) d->vkCmdWriteTimestamp2(cmd,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,g->query,1);
+    im = s->img[j->middle];
+    a = turn(im,VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,true,true);
+    barriers(d,cmd,&a,1,NULL);
+    z = (VkBufferImageCopy2){ .sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2, .bufferOffset = 8ull*s->cw*s->ch,
+        .imageSubresource = {1,0,0,1}, .imageExtent = {s->cw,s->ch,1} };
+    VkCopyBufferToImageInfo2 output = { .sType = VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2,
+        .srcBuffer = g->buf, .dstImage = im, .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        .regionCount = 1, .pRegions = &z };
+    d->vkCmdCopyBufferToImage2(cmd,&output);
+    a = turn(im,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,false,true);
+    barriers(d,cmd,&a,1,NULL);
+    if (g->query) d->vkCmdWriteTimestamp2(cmd,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,g->query,2*slot+1);
 }
 
 static bool fluid_present(Swap *s, u32 at, u64 target, bool timed, bool generated) {
@@ -184,25 +209,24 @@ static bool fluid_present(Swap *s, u32 at, u64 target, bool timed, bool generate
     if (out) { ++out->submitted; out->generated += generated; }
     return true;
 }
-static bool fluid_ready(Swap *s, Frame *f, u64 deadline, u64 half) {
+static bool fluid_valid(Swap *s, u32 slot, u64 period) {
     FluidGpu *g = s->fm;
     Dev *d = s->d;
-    u64 now = now_ns();
-    if (d->vkWaitForFences(d->h,1,&f->fence,1,deadline > now ? deadline-now : 0)) {
-        g->cooldown = now_ns()+half*4;
-        return false;
-    }
     if (g->query) {
         u64 stamps[2];
-        if (!d->vkGetQueryPoolResults(d->h,g->query,0,2,sizeof stamps,stamps,8,VK_QUERY_RESULT_64_BIT)) {
+        if (!d->vkGetQueryPoolResults(d->h,g->query,2*slot,2,sizeof stamps,stamps,8,VK_QUERY_RESULT_64_BIT)) {
             u64 ticks = (stamps[1]-stamps[0]) & (UINT64_MAX >> (64-g->bits));
             u64 ns = (u64)((double)ticks*d->props.limits.timestampPeriod);
             FluidWindow *out = fluid_window(&s->fluid,now_ns());
             if (out) { ++out->measured; out->gpu_ns += ns; }
-            if (ns >= half) { g->cooldown = now_ns()+500000000; return false; }
+            g->expensive = ns > period/4 ? g->expensive+1 : 0;
+            if (g->expensive >= 4) {
+                atomic_store(&g->skip,3);
+                g->expensive = 0;
+            }
         }
     }
-    GpuMem *mem = &g->stats.mem;
+    GpuMem *mem = &g->stats[slot].mem;
     if (!mem->coherent) {
         VkMappedMemoryRange range = { .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
             .memory = mem->mem, .offset = mem->off, .size = mem->size };
@@ -210,81 +234,76 @@ static bool fluid_ready(Swap *s, Frame *f, u64 deadline, u64 half) {
     }
     const u32 *stats = mem->map;
     u32 cells = ((s->cw+3)/4)*((s->ch+3)/4);
-    return stats[0] && stats[1]*5 < cells && now_ns() < deadline;
+    return stats[0] && stats[1]*5 < 2*cells;
 }
-static void fluid_middle(Swap *s, u64 deadline, bool timed) {
-    Dev *d = s->d;
-    FluidGpu *g = s->fm;
-    Frame *f = &g->extra;
-    if (f->busy) {
-        if (d->vkGetFenceStatus(d->h,f->fence) || d->vkResetFences(d->h,1,&f->fence)) return;
-        f->busy = false;
-    }
-    if (frame_init(d,f) || now_ns()+250000 >= deadline || pthread_mutex_trylock(&s->m)) return;
-    if (s->quit || s->head-s->tail > 1 || image_level[IMAGE_FLUID] != 2) {
-        pthread_mutex_unlock(&s->m);
-        return;
-    }
-    u32 at;
-    VkResult r = d->vkAcquireNextImageKHR(d->h,s->chain,0,f->got,0,&at);
+// Chỉ xem fence đã công bố. Slot sau không thể tái sử dụng trước khi tail tăng.
+static bool fluid_next_ready(Swap *s, u64 until) {
+    pthread_mutex_lock(&s->m);
+    bool queued = s->head-s->tail > 1;
     pthread_mutex_unlock(&s->m);
-    if (r && r != VK_SUBOPTIMAL_KHR) {
-        if (r < 0) s->fm_stale = true;
-        return;
-    }
-    VkImage im = s->img[at];
-    VkImageMemoryBarrier2 a = turn(im,VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,true,true);
-    barriers(d,f->cmd,&a,1,NULL);
-    VkBufferImageCopy2 z = { .sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2, .bufferOffset = 8ull*s->cw*s->ch,
-        .imageSubresource = {1,0,0,1}, .imageExtent = {s->cw,s->ch,1} };
-    VkCopyBufferToImageInfo2 copy = { .sType = VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2,
-        .srcBuffer = g->buf, .dstImage = im, .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-        .regionCount = 1, .pRegions = &z };
-    d->vkCmdCopyBufferToImage2(f->cmd,&copy);
-    a = turn(im,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,false,true);
-    barriers(d,f->cmd,&a,1,NULL);
-    if (d->vkEndCommandBuffer(f->cmd) || submit(d,f->cmd,f->got,s->done[at],f->fence,false)) {
-        s->fm_stale = true;
-        return;
-    }
-    f->busy = true;
-    fluid_present(s,at,deadline,timed,true);
+    if (!queued) return false;
+    VkFence next = s->f[(s->tail+1)%FRAMES].fence;
+    u64 now = now_ns();
+    if (until > now)
+        return s->d->vkWaitForFences(s->d->h,1,&next,1,until-now) == VK_SUCCESS;
+    return s->d->vkGetFenceStatus(s->d->h,next) == VK_SUCCESS;
 }
 static void fluid_show(Swap *s) {
     FluidGpu *g = s->fm;
-    FluidJob j = g->jobs[s->tail%FRAMES];
+    Dev *d = s->d;
+    u32 slot = s->tail%FRAMES;
+    FluidJob j = g->jobs[slot];
     FluidWindow *in = fluid_window(&s->fluid,j.time);
-    if (in) ++in->real;
+    if (in) {
+        ++in->real;
+        in->missed += j.missed;
+        in->throttled += j.throttled;
+    }
     bool timed = man_read(s);
-    g->refresh = timed ? s->man.refresh : 0;
-    u64 now = now_ns(), real = j.time;
+    u64 refresh = timed ? s->man.refresh : 0;
+    g->refresh = refresh;
+    VkResult r = d->vkWaitForFences(d->h,1,&s->f[slot].fence,1,UINT64_MAX);
+    if (r) {
+        s->fm_stale = true;
+        fprintf(stderr,"Vigil FluidMotion fence: %d\n",r);
+        return;
+    }
+    u64 now = now_ns(), real = now;
     if (pacing(j.interval)) {
-        i64 t = frame_next_time(now,(timed ? (i64)s->man.refresh : 16666667ll)*j.interval);
+        i64 t = frame_next_time(now,(refresh ? (i64)refresh : 16666667ll)*j.interval);
         if (t > 0 && (u64)t > real) real = (u64)t;
     }
-    // Dành 3/8 chu kỳ cho GPU. Neo vào đầu vào để không tích lũy trễ.
-    bool cadence = j.period >= 8000000 && j.period <= 100000000 &&
-                   (!timed || j.period+500000 >= 2*s->man.refresh);
-    if (cadence && real < j.time+j.period*7/8) real = j.time+j.period*7/8;
     if (j.compute) {
-        u64 mid = g->target < real ? g->target+(real-g->target)/2 : 0;
-        if (cadence && !s->fm_stale && g->target && mid > j.time &&
-            fluid_ready(s,&s->f[s->tail%FRAMES],mid,j.period/2))
-            fluid_middle(s,mid,timed);
-        atomic_store(&g->occupied,false);
+        bool valid = fluid_valid(s,slot,j.period);
+        // M đã nhận phải trả về cả khi shader chép nguyên B.
+        u64 mid = now_ns();
+        bool sent = fluid_present(s,j.middle,mid,timed,valid);
+        real = mid;
+        FluidWindow *out = fluid_window(&s->fluid,mid);
+        if (!valid) {
+            if (out) ++out->rejected;
+        } else if (sent) {
+            u64 half = j.period/2;
+            if (half < refresh) half = refresh;
+            real = mid+half;
+            // Không cộng dồn trễ khi GPU trả nhiều khung cùng lúc.
+            if (now_ns() >= real || fluid_next_ready(s,timed ? 0 : real)) {
+                if (out) ++out->late;
+                real = mid+refresh;
+            }
+        }
     }
-    if (real < now_ns()) real = now_ns();
     bool ok = fluid_present(s,j.at,real,timed,false);
-    g->target = ok ? real : 0;
     if (ok && gui_native_picture) gui_native_picture(s->window,j.area);
     now = now_ns();
     if (now-s->fluid.epoch >= 2000000000ull) {
         FluidWindow *w = fluid_window(&s->fluid,now-2000000000ull);
         if (w && w->start > s->fluid_reported) {
             s->fluid_reported = w->start;
-            fprintf(stderr,"Vigil FluidMotion /s: %u thật, %u sinh, %u đã nộp, %u có phản hồi hiển thị, GPU %.3f ms (%u mẫu)\n",
+            fprintf(stderr,"Vigil FluidMotion /s: %u thật, %u sinh, %u đã nộp, %u có phản hồi hiển thị, GPU %.3f ms (%u mẫu), thiếu ảnh %u, shader loại %u, trễ %u, quá tải %u\n",
                 w->real,w->generated,w->submitted,w->displayed,
-                w->measured ? w->gpu_ns/1e6/w->measured : -1.,w->measured);
+                w->measured ? w->gpu_ns/1e6/w->measured : -1.,w->measured,
+                w->missed,w->rejected,w->late,w->throttled);
         }
     }
 }

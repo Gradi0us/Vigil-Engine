@@ -440,11 +440,11 @@ static void compute_test(void) {
     }
     VK_CHECK(vkEndCommandBuffer(cmd));
     uint32_t *img=mapped[0], *stats=mapped[1];
-    for (int test=0;test<3;test++) {
+    for (int test=0;test<4;test++) {
         int cut=test==2;
         stats[0]=stats[1]=0;
         for (int side=0;side<2;side++) for (int y=0;y<H;y++) for (int x=0;x<W;x++) {
-            int left=8+4*(side^(test==1));
+            int left=test==3 ? 8 : 8+4*(side^(test==1));
             uint32_t color=x>=left && x<left+8 && y>=8 && y<16 ? 0xffffffff : 0xff000000;
             if ((y==3 && x>=2 && x<=8) || (x==5 && y>=3 && y<=9)) color=0xff1259dc;
             img[side*N+y*W+x]=cut ? (side ? 0xffffffff : 0xff000000) : color;
@@ -452,8 +452,12 @@ static void compute_test(void) {
         VK_CHECK(vkQueueSubmit(queue,1,&submit,fence));
         VK_CHECK(vkWaitForFences(device,1,&fence,VK_TRUE,5000000000ull));
         VK_CHECK(vkResetFences(device,1,&fence));
-        assert(stats[0] && (stats[1]*5>=N/16)==cut);
-        if (!cut) for (int y=0;y<H;y++) for (int x=0;x<W;x++) {
+        assert((stats[0]!=0)==(test!=3) && (stats[1]*5>=2*N/16)==cut);
+        if (cut || test==3) {
+            assert(!memcmp(img+2*N,img+N,N*sizeof *img));
+            continue;
+        }
+        for (int y=0;y<H;y++) for (int x=0;x<W;x++) {
             int i=y*W+x;
             if (img[i]==img[N+i]) assert(img[2*N+i]==img[i]);
             if (y>=8 && y<16 && x>=8 && x<20) {

@@ -46,7 +46,8 @@ void search(ivec2 g,int side) {
         }
     }
     if(best>.09) {
-        if(side==0) atomicAdd(bad,1);
+        // So cả hai chiều để phát hiện ảnh mới trùng một mảng nhỏ của ảnh cũ.
+        atomicAdd(bad,1);
         v=ivec2(0);
     }
     data[indexOf(g,side)]=uint(v.x+128)|(uint(v.y+128)<<8);
@@ -60,7 +61,7 @@ void main() {
     if(!inside(p)) return;
     int i=2*n+p.y*size.x+p.x;
     uint a=pixel(p,0), b=pixel(p,1);
-    if(a==b) { data[i]=a; return; }
+    if(changed==0u || bad*5u>=2u*uint(cells) || a==b) { data[i]=a; return; }
     uint result=packUnorm4x8(.5*(unpackUnorm4x8(a)+unpackUnorm4x8(b)));
     float best=.065;
     for(int side=0;side<2;side++) {
