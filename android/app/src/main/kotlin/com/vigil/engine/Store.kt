@@ -29,7 +29,10 @@ object Store {
 
     /** Cỡ người dùng chọn. */
     fun base(c: Context): String = prefs(c).getString("screen", "1280x720") ?: "1280x720"
-    fun full(c: Context): Boolean = prefs(c).getBoolean("day", true)
+    fun frame(c: Context): Int = prefs(c).run {
+        getInt("frame", if (getBoolean("day", true)) 0 else 2).coerceIn(0, 2)
+    }
+    fun full(c: Context): Boolean = frame(c) != 2
     /** Cỡ màn hình đưa cho game: khi chọn đầy màn hình thì giữ chiều cao, chiều rộng theo tỉ lệ của máy để không còn dải đen. */
     fun screen(c: Context): String { val high = base(c).substringAfter('x').toIntOrNull() ?: 720; return if (full(c)) wide(c, high) else base(c) }
     fun wide(c: Context, high: Int): String {
@@ -100,6 +103,7 @@ object Store {
         e["HOME"] = tmp; e["TMPDIR"] = tmp
         e["VIGIL_CHILD"] = runner(c).path                                                 // CreateProcess mở tiến trình con bằng tệp này
         e["VIGIL_SCREEN"] = screen(c)
+        e["VIGIL_FRAME"] = frame(c).toString()
         e["VIGIL_STATS"] = "1"
         optString(c).takeIf { it.isNotEmpty() }?.let { e["VIGIL_OPT"] = it }
         for (w in extra(c).split(' ', '\n')) { val at = w.indexOf('='); if (at > 0 && !w.startsWith("--")) w.substring(0, at).let { k -> e[k] = if (k == "VIGIL_OPT" && e[k] != null) e[k] + ";" + w.substring(at + 1) else w.substring(at + 1) } }

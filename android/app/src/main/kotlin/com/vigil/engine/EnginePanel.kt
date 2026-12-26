@@ -154,7 +154,14 @@ class EnginePanel(private val a: Activity, private val list: LinearLayout, priva
         val prefs = Store.prefs(a)
         val sizes = listOf("1280x720", "1600x900", "1920x1080")
         line(t("Độ phân giải game", "Game resolution"), t("Cho game mở toàn màn hình. Cao hơn thì nét hơn nhưng nặng hơn.", "For full-screen games. Higher is sharper but slower."), choice(listOf("720p", "900p", "1080p"), sizes.indexOf(Store.base(a))) { i -> prefs.edit().putString("screen", sizes[i]).apply(); again() })
-        line(t("Khung hình", "Picture shape"), if (Store.full(a)) t("Lấp đầy màn hình, game chạy ở ${Store.screen(a)}. Game chỉ có hình 16:9 sẽ bị kéo rộng ra.", "Fills the screen, games run at ${Store.screen(a)}. Games limited to 16:9 are stretched.") else t("Giữ hình 16:9, có dải đen hai bên. Nhẹ hơn một chút.", "Keeps 16:9 with black bars at the sides. Slightly lighter."),
-            choice(listOf(t("Đầy màn hình", "Fill screen"), t("Giữ 16:9", "Keep 16:9")), if (Store.full(a)) 0 else 1) { i -> prefs.edit().putBoolean("day", i == 0).apply(); again() })
+        val frame = Store.frame(a)
+        val shapes = listOf(t("Đầy màn hình", "Full screen"), t("Kéo giãn", "Stretch"), t("Giữ 16:9", "Keep 16:9"))
+        val help = when (frame) {
+            1 -> t("Kéo hình kín màn hình, có thể làm hình bị bè.", "Fills the screen, which can make objects look wider.")
+            2 -> t("Giữ khung 16:9, chừa viền đen khi cần.", "Keeps a 16:9 frame with black bars when needed.")
+            else -> t("Game dùng tỉ lệ màn hình. Nếu khác tỉ lệ, hình có viền đen để không bị méo.", "Uses the screen shape. Games with a different shape get black bars to avoid distortion.")
+        }
+        line(t("Khung hình", "Picture shape"), help,
+            choice(shapes, frame) { i -> prefs.edit().putInt("frame", i).apply(); again() })
     }
 }

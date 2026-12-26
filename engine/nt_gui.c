@@ -40,6 +40,33 @@ static bool own_mode(u32 i, int *w, int *h) {
     }
     return false;
 }
+// Giới hạn theo màn hình lúc mở phiên, để đổi xuống rồi vẫn quay lại được.
+static bool limited_mode(u32 index, int *w, int *h) {
+    enum { count = sizeof(modes) / sizeof(*modes) };
+    int list[count + 8][2], n = 0;
+    for (int i = 0; i < count + 8; i++) {
+        int x, y;
+        if (i < count) {
+            x = modes[i][0]; y = modes[i][1];
+        } else {
+            int p = 100 - (i - count) / 2 * 10;
+            if ((i - count) % 2) {
+                int unit = MIN(first_w / 16, first_h / 9) * p / 100;
+                x = unit * 16; y = unit * 9;
+            } else {
+                x = first_w * p / 100; y = first_h * p / 100;
+            }
+        }
+        if (x > first_w || y > first_h) continue;
+        if ((x < 320 || y < 200) && (x != first_w || y != first_h)) continue;
+        int j = 0;
+        while (j < n && (list[j][0] != x || list[j][1] != y)) j++;
+        if (j < n) continue;
+        if (index == (u32)n) { *w = x; *h = y; return true; }
+        list[n][0] = x; list[n++][1] = y;
+    }
+    return false;
+}
 static void devmode(u8 *p, bool wide, int w, int h) { // DEVMODEA 156 byte, DEVMODEW 220 byte
     const size_t name = wide ? 64 : 32, tail = wide ? 168 : 104;
     u16 head[4] = { 0x401, 0x401, wide ? 220 : 156, 0 };
@@ -53,7 +80,10 @@ static u64 enum_settings(Cpu *c, bool wide) {
     first_mode();
     if (!o) return 0;
     if (i == ~0u) devmode(o, wide, screen_w, screen_h);
-    else if (i == ~1u || i == n) devmode(o, wide, first_w, first_h);
+    else if (i != ~1u && image_level[IMAGE_OPTICS]) {
+        if (!limited_mode(i, &w, &h)) return 0;
+        devmode(o, wide, w, h);
+    } else if (i == ~1u || i == n) devmode(o, wide, first_w, first_h);
     else if (i < n) devmode(o, wide, modes[i][0], modes[i][1]);
     else if (own_mode(i - n - 1, &w, &h)) devmode(o, wide, w, h);
     else return 0;
@@ -70,7 +100,8 @@ static u64 change_settings(const u8 *p, bool wide, u32 flags) {
         memcpy(&f, p + name + 8, 4);
         if (f & 0x80000) memcpy(&w, p + tail + 4, 4);
         if (f & 0x100000) memcpy(&h, p + tail + 8, 4);
-        bool initial = image_level[IMAGE_OPTICS] >= 2 && w == first_w && h == first_h;
+        if (image_level[IMAGE_OPTICS] && (w > first_w || h > first_h)) return (u32)-2;
+        bool initial = image_level[IMAGE_OPTICS] && w == first_w && h == first_h;
         if ((!initial && (w < 320 || h < 200)) || w > 8192 || h > 8192) return (u32)-2; // DISP_CHANGE_BADMODE
     }
     if (!(flags & 2)) gui_set_mode(w, h); // CDS_TEST thì chỉ hỏi

@@ -1,6 +1,7 @@
 // Màn hình thật trên Android: chép màn hình ảo vào ANativeWindow, và hàng đợi thao tác từ app.
 // Phần cứng phóng ảnh từ độ phân giải của chương trình lên cỡ mặt vẽ; xoay máy và giữ tỉ lệ là việc của app.
 #include "screen.h"
+#include "../engine/picture.h"
 #include "vigil_android.h"
 #include <android/native_window.h>
 #include <time.h>
@@ -10,7 +11,14 @@ extern int screen_w, screen_h;                      // cỡ màn hình ảo hi�
 // ---- mặt vẽ ----
 static pthread_mutex_t win_mu = PTHREAD_MUTEX_INITIALIZER;
 static ANativeWindow *win;
-static bool taken;                                  // Vulkan đã nối vào mặt vẽ: CPU không được khoá nó nữa
+static Picture picture;
+static bool taken; // Vulkan đang giữ mặt vẽ, CPU không được khoá.
+void gui_native_picture(void *window, Picture area);
+void gui_native_picture(void *window, Picture area) {
+    pthread_mutex_lock(&win_mu);
+    if (taken && win == window) picture = area;
+    pthread_mutex_unlock(&win_mu);
+}
 static bool touched;                                // CPU đã khoá mặt vẽ này: Android gắn nó với CPU tới khi bị huỷ, driver Vulkan sẽ từ chối
 static bool asking;                                 // đang chờ app thay mặt vẽ mới cho Vulkan: CPU không được đụng vào mặt mới
 static pthread_cond_t win_cv = PTHREAD_COND_INITIALIZER;
@@ -56,7 +64,7 @@ void vigil_surface(ANativeWindow *w) {
     if (w) ANativeWindow_acquire(w);
     pthread_mutex_lock(&win_mu);
     ANativeWindow *old = win;
-    win = w; taken = touched = false;
+    win = w; taken = touched = false; picture = (Picture){0};
     show();
     pthread_cond_broadcast(&win_cv);
     pthread_mutex_unlock(&win_mu);
@@ -81,7 +89,7 @@ void *gui_native_window(u64 hwnd) { // nt_vk.c: mặt vẽ cho VkSurfaceKHR, ch�
 }
 
 void gui_native_release(void);
-void gui_native_release(void) { pthread_mutex_lock(&win_mu); taken = false; gui_filled(0); show(); pthread_mutex_unlock(&win_mu); } // Vulkan không nối được hoặc đã thôi dùng: CPU vẽ tiếp
+void gui_native_release(void) { pthread_mutex_lock(&win_mu); taken = false; picture = (Picture){0}; gui_filled(0); show(); pthread_mutex_unlock(&win_mu); } // Vulkan không nối được hoặc đã thôi dùng: CPU vẽ tiếp
 void vigil_on_renew(void (*fn)(void *), void *who) { renew_who = who; renew = fn; }
 
 // ---- hàng đợi thao tác: app ghi, luồng chờ thông điệp của engine đọc trong lúc giữ khoá giao diện ----
@@ -107,15 +115,22 @@ static bool poll_event(ScreenEvent *e) {
 }
 const ScreenBackend screen_android = { open_screen, present, poll_event };
 
-static int clip(float v, int n) { const int p = (int)(v * (float)n); return p < 0 ? 0 : p >= n ? n - 1 : p; }
-void vigil_pointer(float x, float y) { put((ScreenEvent){ .type = SE_MOVE, .x = clip(x, screen_w), .y = clip(y, screen_h) }); }
+static void pointer_at(ScreenEvent event, float x, float y) {
+    pthread_mutex_lock(&win_mu);
+    Picture p = picture;
+    pthread_mutex_unlock(&win_mu);
+    event.x = picture_axis(x, p.width, p.x, p.w, screen_w);
+    event.y = picture_axis(y, p.height, p.y, p.h, screen_h);
+    put(event);
+}
+void vigil_pointer(float x, float y) { pointer_at((ScreenEvent){ .type = SE_MOVE }, x, y); }
 void vigil_motion(int dx, int dy) { if (dx || dy) put((ScreenEvent){ .type = SE_RELATIVE, .x = dx, .y = dy }); }
 void vigil_button(int button, bool down) { if (button >= 0 && button <= 4) put((ScreenEvent){ .type = SE_BUTTON, .button = (u8)button, .down = down }); }
 void vigil_wheel(int delta) { if (delta) put((ScreenEvent){ .type = SE_WHEEL, .wheel = delta }); }
 void vigil_key(int vk, bool down) { if (vk > 0 && vk < 255) put((ScreenEvent){ .type = SE_KEY, .key = (u16)vk, .down = down }); }
 void vigil_text(u32 ch) { if (ch && ch < 0x110000) put((ScreenEvent){ .type = SE_TEXT, .ch = ch }); }
 void vigil_close_request(void) { put((ScreenEvent){ .type = SE_CLOSE }); }
-static void button_at(int button, bool down, float x, float y) { put((ScreenEvent){ .type = SE_BUTTON, .button = (u8)button, .down = down, .x = clip(x, screen_w), .y = clip(y, screen_h) }); }
+static void button_at(int button, bool down, float x, float y) { pointer_at((ScreenEvent){ .type = SE_BUTTON, .button = (u8)button, .down = down }, x, y); }
 void vigil_touch(int action, int finger, float x, float y) {
     static bool left, right; static float at_x, at_y;
     if (action == VIGIL_CANCEL) { if (left) button_at(0, false, at_x, at_y); if (right) button_at(1, false, at_x, at_y); left = right = false; return; }

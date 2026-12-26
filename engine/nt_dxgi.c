@@ -176,13 +176,26 @@ static u32 mode_list(u32 fmt, u32 *count, void *out, size_t each) {
     *count = k;
     return k < (u32)n ? DXGI_ERROR_MORE_DATA : D3D_OK;
 }
+static bool oversized(u32 w, u32 h) {
+    if (!image_level[IMAGE_OPTICS]) return false;
+    u8 dm[220] = { 0 };
+    u32 x, y;
+    if (!user("EnumDisplaySettingsW", 3, (u64)0, (u64)~1u, (u64)dm)) return false;
+    memcpy(&x, dm + 172, 4); memcpy(&y, dm + 176, 4);
+    return w > x || h > y;
+}
 static u32 mode_closest(const Mode1 *want, Mode1 *out, void *device) {
     if (!want->fmt && !device) return DXGI_ERROR_INVALID_CALL;
     if (!want->w != !want->h) return DXGI_ERROR_INVALID_CALL;
     Mode1 all[33]; const u32 fmt = want->fmt ? want->fmt : 28; const int n = mode_format(fmt) ? modes(all, 32, fmt) : 0;
     if (!n) return DXGI_ERROR_NOT_FOUND;
     const i64 w = want->w ? want->w : (u32)screen_w, h = want->h ? want->h : (u32)screen_h; i64 best = -1; int at = 0;
-    for (int i = 0; i < n; i++) { const i64 a = llabs(all[i].w - w) + llabs(all[i].h - h); if (best < 0 || a < best) best = a, at = i; }
+    const bool fit = oversized(want->w, want->h);
+    for (int i = 0; i < n; i++) {
+        i64 a = llabs(all[i].w - w) + llabs(all[i].h - h);
+        if (fit && (i64)all[i].w * h != (i64)all[i].h * w) a += 32768;
+        if (best < 0 || a < best) best = a, at = i;
+    }
     *out = all[at];
     out->scaling = want->scaling;
     return D3D_OK;
@@ -455,6 +468,7 @@ static void alt_enter(Chain *s) { // Windows tự đổi qua lại toàn màn h�
     const bool down = user("GetAsyncKeyState", 1, (u64)0x0d) >> 15 & 1 && user("GetAsyncKeyState", 1, (u64)0x12) >> 15 & 1;
     if (down == s->keyed) return;
     s->keyed = down; if (!down || (main_hwnd == s->hwnd && main_flags & 3) || user("GetForegroundWindow", 0, (u64)0) != s->hwnd) return; // DXGI_MWA_NO_WINDOW_CHANGES, NO_ALT_ENTER
+    if (s->full.windowed && oversized(s->d.w, s->d.h)) return;
     s->full.windowed = !s->full.windowed; if (s->full.windowed) full_leave(s); else full_enter(s);
 }
 static u32 present(Chain *s, u32 interval, u32 flags) {
@@ -487,6 +501,7 @@ static u32 resize(Chain *s, u32 count, u32 w, u32 h, u32 fmt, u32 flags) {
     s->src_w = w; s->src_h = h;
     const u32 r = buffers_make(s);
     if (r) { s->d = old; buffers_make(s); }
+    else if (oversized(w, h)) fprintf(stderr, "Vigil Optics: ResizeBuffers %ux%u vượt màn hình ảo\n", w, h);
     log_api("dxgi: đổi cỡ ảnh nền %ux%u, dạng %u, %u ảnh: %08x", w, h, s->d.fmt, s->d.count, r);
     return r;
 }
@@ -504,7 +519,15 @@ M(sc, GetDevice) { S; return com_qi(s->device, P(Guid, 1), P(void *, 2)); }
 M(sc, Present) { S; return present(s, U32(1), U32(2)); }
 M(sc, Present1) { S; return present(s, U32(1), U32(2)); } // vùng bẩn và vùng cuộn chỉ là gợi ý: luôn đưa cả ảnh
 M(sc, GetBuffer) { S; if (!P(void *, 3)) return DXGI_ERROR_INVALID_CALL; *P(void *, 3) = NULL; const u32 i = U32(1); return i >= (flip(s) ? s->d.count : 1) ? DXGI_ERROR_INVALID_CALL : com_qi(s->buf[i < s->made ? i : 0], P(Guid, 2), P(void *, 3)); }
-M(sc, SetFullscreenState) { S; if (!U32(1) && arg(c, 2)) return DXGI_ERROR_INVALID_CALL; if (U32(1) && user("IsIconic", 1, s->hwnd)) return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE; s->full.windowed = !U32(1); if (U32(1)) full_enter(s); else full_leave(s); return D3D_OK; }
+M(sc, SetFullscreenState) {
+    S;
+    if (!U32(1) && arg(c, 2)) return DXGI_ERROR_INVALID_CALL;
+    if (U32(1) && (oversized(s->d.w, s->d.h) || user("IsIconic", 1, s->hwnd)))
+        return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
+    s->full.windowed = !U32(1);
+    if (U32(1)) full_enter(s); else full_leave(s);
+    return D3D_OK;
+}
 M(sc, GetFullscreenState) { S; if (P(u32, 1)) *P(u32, 1) = !s->full.windowed; if (P(void *, 2)) *P(void *, 2) = s->full.windowed ? NULL : chain_output(); return D3D_OK; }
 M(sc, GetDesc) { S; if (!arg(c, 1)) return E_INVALIDARG; *P(Desc0, 1) = (Desc0){ { s->d.w, s->d.h, s->full.num, s->full.den, s->d.fmt, s->full.scan, s->full.scaling }, s->d.samples, s->d.quality, s->d.usage, s->d.count, s->hwnd, s->full.windowed, s->d.effect, s->d.flags }; return D3D_OK; }
 M(sc, GetDesc1) { S; if (!arg(c, 1)) return E_INVALIDARG; *P(Desc1, 1) = s->d; return D3D_OK; }
@@ -513,7 +536,7 @@ M(sc, ResizeBuffers) { S; return resize(s, U32(1), U32(2), U32(3), U32(4), U32(5
 M(sc, ResizeBuffers1) { S; return resize(s, U32(1), U32(2), U32(3), U32(4), U32(5)); } // một GPU, một hàng đợi: mặt nạ và danh sách hàng đợi không đổi gì
 M(sc, ResizeTarget) {
     S; const Mode *m = P(Mode, 1);
-    if (!m) return DXGI_ERROR_INVALID_CALL;
+    if (!m || oversized(m->w, m->h)) return DXGI_ERROR_INVALID_CALL;
     if (!s->full.windowed) { if (s->d.flags & SC_MODE_SWITCH && m->w && m->h) display_mode(s, m->w, m->h); cover(s); return D3D_OK; }
     if (!m->w || !m->h) return D3D_OK;
     Rect r = { 0, 0, (i32)m->w, (i32)m->h };
@@ -585,6 +608,10 @@ static u32 chain_new(Factory *f, void *device, u64 hwnd, const Desc1 *d, const D
     base_addref(f);
     base_init(&s->b, com_vtable("IDXGISwapChain4", fn, LEN(fn)), iid_chain, LEN(iid_chain), f, chain_destroy); s->b.sub = true;
     log_api("dxgi: swapchain %ux%u, dạng %u, %u ảnh, kiểu %u, cờ %x", s->d.w, s->d.h, s->d.fmt, s->d.count, s->d.effect, s->d.flags);
+    if (oversized(s->d.w, s->d.h)) {
+        fprintf(stderr, "Vigil Optics: swapchain %ux%u vượt màn hình ảo, giữ cửa sổ\n", s->d.w, s->d.h);
+        s->full.windowed = 1;
+    }
     if (!s->full.windowed) full_enter(s);
     *out = s;
     return D3D_OK;

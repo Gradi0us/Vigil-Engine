@@ -53,6 +53,8 @@ static inline void fp_leave(u64 v) {
 #else
 #define SURFACE_EXT "VK_EXT_headless_surface"
 #endif
+#include "picture.h"
+void gui_native_picture(void *window, Picture area) __attribute__((weak));
 void *gui_native_window(u64 hwnd) __attribute__((weak)); void gui_native_release(void) __attribute__((weak));
 
 static PFN_vkGetInstanceProcAddr gipa;
@@ -832,6 +834,7 @@ typedef struct {
 struct Swap {
     Net net;
     _Atomic bool scrgb;
+    int frame_mode;
     bool drawable, variable_extent;
     VkFormat fallback_gamma;
     u32 logged_w, logged_h, output_w, output_h, virtual_w, virtual_h;
@@ -1105,6 +1108,7 @@ static VkResult present_driver(Swap *s, VkImage src, VkImageLayout layout, VkFor
         wh = s->output_h;
     }
     int filter;
+    Picture area;
     bool draw;
     Dev *d = s->d; Frame *f = &s->f[s->head % FRAMES]; VkResult r = 0; u32 at = 0;
     const bool linear = fmt == VK_FORMAT_R8G8B8A8_SRGB || fmt == VK_FORMAT_B8G8R8A8_SRGB || fmt == VK_FORMAT_R16G16B16A16_SFLOAT; // GPU tự đổi gamma khi chép giữa hai dạng, miễn đích cũng là sRGB
@@ -1116,7 +1120,8 @@ static VkResult present_driver(Swap *s, VkImage src, VkImageLayout layout, VkFor
     for (int turn_ = 0;; turn_++) {
         if ((!s->chain || s->stale || ((level || ratio < 100) && s->variable_extent && (ww != s->cw || wh != s->ch)) || s->cinterval != (interval > 0) || s->clinear != linear) && (r = chain_make(s, ww, wh, interval, linear))) { chain_drop(s, false); return r == VK_NOT_READY ? 0 : r; } // làm dở thì bỏ hết, lần sau làm lại
         // Chuẩn bị trước khi nhận ảnh để lỗi cấp phát không bỏ lại semaphore đã báo.
-        filter = upscale && (w < s->cw || h < s->ch) ? mode : 0;
+        area = picture_fit(w, h, s->cw, s->ch, s->frame_mode);
+        filter = upscale && (w < (u32)area.w || h < (u32)area.h) ? mode : 0;
         draw = (level || filter) && net_prepare(s, src, fmt, sampled, samples, filter);
         if (!draw && s->fallback_gamma && !s->mid) {
             if ((r = mid_make(s, s->cw, s->ch, s->fallback_gamma))) { chain_drop(s, false); return r; }
@@ -1129,7 +1134,7 @@ static VkResult present_driver(Swap *s, VkImage src, VkImageLayout layout, VkFor
     }
     if (r == VK_ERROR_SURFACE_LOST_KHR) { chain_drop(s, true); return 0; } // lần trình sau mở lại
     if (r || (r = frame_init(d, f))) return r;
-    if (draw) net_draw(s, f, at, src, layout, linear, level, filter);
+    if (draw) net_draw(s, f, at, src, layout, linear, level, filter, area);
     if (ratio < 100 && (s->logged_w != w || s->logged_h != h)) {
         log_api("Vigil Optics %d: %ux%u -> %ux%u, RCAS %d", draw ? filter : 2, w, h, s->cw, s->ch, draw ? level : 0);
         s->logged_w = w; s->logged_h = h;
@@ -1141,8 +1146,14 @@ static VkResult present_driver(Swap *s, VkImage src, VkImageLayout layout, VkFor
     if (!draw) {
         VkImageMemoryBarrier2 a[3] = { turn(src, layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, true, false), turn(s->img[at], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, true, true), turn(s->mid, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, true, true) };
         { const u32 skip = still(layout); if (skip) opt_count(OPT_GPU_BARRIER, 0); barriers(d, f->cmd, a + skip, (s->mid ? 3 : 2) - skip, NULL); }
-        VkImageBlit2 z = { .sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2, .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .srcOffsets = { { 0 }, { (i32)w, (i32)h, 1 } }, .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .dstOffsets = { { 0 }, { (i32)s->cw, (i32)s->ch, 1 } } };
-        VkBlitImageInfo2 b = { .sType = VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2, .srcImage = src, .srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, .dstImage = s->mid ? s->mid : s->img[at], .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, .regionCount = 1, .pRegions = &z, .filter = w == s->cw && h == s->ch ? VK_FILTER_NEAREST : VK_FILTER_LINEAR };
+        VkImageBlit2 z = { .sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2, .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .srcOffsets = { { 0 }, { (i32)w, (i32)h, 1 } }, .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .dstOffsets = { { area.x, area.y, 0 }, { area.x + area.w, area.y + area.h, 1 } } };
+        VkBlitImageInfo2 b = { .sType = VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2, .srcImage = src, .srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, .dstImage = s->mid ? s->mid : s->img[at], .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, .regionCount = 1, .pRegions = &z, .filter = w == (u32)area.w && h == (u32)area.h ? VK_FILTER_NEAREST : VK_FILTER_LINEAR };
+        if (area.w != area.width || area.h != area.height) {
+            VkClearColorValue black = { .float32 = { 0, 0, 0, 1 } };
+            VkImageMemoryBarrier2 ready = turn(b.dstImage, b.dstImageLayout, b.dstImageLayout, true, true);
+            d->vkCmdClearColorImage(f->cmd, b.dstImage, b.dstImageLayout, &black, 1, &ready.subresourceRange);
+            barriers(d, f->cmd, &ready, 1, NULL);
+        }
         d->vkCmdBlitImage2(f->cmd, &b);
         if (s->mid) { // chép nguyên bit sang ảnh của surface
             a[0] = turn(s->mid, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, true, false);
@@ -1170,6 +1181,7 @@ static VkResult present_driver(Swap *s, VkImage src, VkImageLayout layout, VkFor
         opt_count(OPT_SYNC_MAN, 0);
     } else pace(interval);
     MARK("trinh: het gian nhip", interval, 0); pthread_mutex_lock(&d->queue_mu); r = d->vkQueuePresentKHR(d->queue, &p); pthread_mutex_unlock(&d->queue_mu);
+    if ((!r || r == VK_SUBOPTIMAL_KHR) && gui_native_picture) gui_native_picture(s->window, area);
     if (r == VK_ERROR_OUT_OF_DATE_KHR || (r == VK_SUBOPTIMAL_KHR && chain_moved(s))) s->stale = true;
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) r = 0;
     if (!r && s->told) s->told(s->who); // vkAcquireNextImageKHR đã giữ nhịp
@@ -1206,6 +1218,9 @@ Swap *swap_new(Dev *d, u64 hwnd) {
     Swap *s = d ? calloc(1, sizeof(*s)) : NULL;
     if (!s) return NULL;
     s->d = d; s->hwnd = hwnd;
+    const char *frame = getenv("VIGIL_FRAME");
+    s->frame_mode = frame && !strcmp(frame, "1") ? FRAME_STRETCH :
+                    frame && !strcmp(frame, "2") ? FRAME_16_9 : FRAME_FIT;
     const char *base = getenv("VIGIL_OPTICS_BASE"), *size = getenv("VIGIL_SCREEN");
     if (base && size && sscanf(base, "%ux%u", &s->output_w, &s->output_h) == 2 &&
         s->output_w <= 8192 && s->output_h <= 8192)

@@ -31,7 +31,7 @@ static void VKAPI_PTR count_blit(VkCommandBuffer cb, const VkBlitImageInfo2 *inf
     blit_cmd(cb, info);
 }
 static bool reject;
-static u32 input[N*N], pixels[MAX_W*MAX_H], original[MAX_W*MAX_H];
+static u32 input[N*N], pixels[2800*1260], original[MAX_W*MAX_H];
 #define REQUIRE(x) do { if (!(x)) { fprintf(stderr, "HỎNG dòng %d: %s\n", __LINE__, #x); exit(1); } } while (0)
 #define VK_OK(x) REQUIRE((x) == VK_SUCCESS)
 
@@ -102,9 +102,9 @@ static VkResult VKAPI_PTR capture(VkQueue q, const VkPresentInfoKHR *p) {
     return present(q, p);
 }
 
-static VkImage upload(VkFormat fmt, GpuMem *m) {
+static VkImage upload(VkFormat fmt, GpuMem *m, int w, int h) {
     VkImageCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = fmt,
-        .extent = { N, N, 1 }, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
+        .extent = { w, h, 1 }, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
         .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT };
     VkImage im;
     VK_OK(d->vkCreateImage(d->h, &ci, NULL, &im));
@@ -115,6 +115,14 @@ static VkImage upload(VkFormat fmt, GpuMem *m) {
     VkBindImageMemoryInfo bind = { .sType = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO, .image = im, .memory = m->mem, .memoryOffset = m->off };
     VK_OK(d->vkBindImageMemory2(d->h, 1, &bind));
     begin();
+    if (w != N || h != N) {
+        VkClearColorValue white = { .float32 = { 1, 1, 1, 1 } };
+        VkImageSubresourceRange range = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+        transition(im, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+        d->vkCmdClearColorImage(cmd, im, VK_IMAGE_LAYOUT_GENERAL, &white, 1, &range);
+        finish();
+        return im;
+    }
     d->vkCmdUpdateBuffer(cmd, buf, 0, sizeof(input), input);
     VkMemoryBarrier2 mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
         .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT, .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT };
@@ -175,7 +183,8 @@ static double exercise(int pattern, bool srgb) {
     }
     VkFormat fmt = srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
     GpuMem m;
-    VkImage im = upload(fmt, &m);
+    VkImage im = upload(fmt, &m, N, N);
+    REQUIRE(image_set("hinh.net", 0));
     Swap *s = swap_new(d, 1);
     REQUIRE(s);
     width = height = pattern == 2 ? N : 48;
@@ -186,7 +195,7 @@ static double exercise(int pattern, bool srgb) {
     printf("Gốc %dx%d -> %dx%d, draw %d, blit %d, trình %d\n", N, N, width, height, draws-d0, blits-b0, shown-before);
     REQUIRE(output == VK_FORMAT_B8G8R8A8_UNORM || output == VK_FORMAT_R8G8B8A8_UNORM ||
         output == VK_FORMAT_B8G8R8A8_SRGB || output == VK_FORMAT_R8G8B8A8_SRGB);
-    memcpy(original, pixels, sizeof(original));
+    memcpy(original, pixels, width*height*4);
     int levels[] = {0,1,2,3,1,0,2};
     double contrast[4] = {0}, mean = 0;
     for (int i = 0; i < 7; i++) {
@@ -265,11 +274,39 @@ static double exercise(int pattern, bool srgb) {
     return mean;
 }
 
+static void borders(bool srgb) {
+    GpuMem m;
+    VkFormat fmt = srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+    VkImage im = upload(fmt, &m, 1280, 720);
+    width = 2800; height = 1260;
+    for (int shape = 0; shape < 3; shape++) {
+        if (!shape) unsetenv("VIGIL_FRAME");
+        else setenv("VIGIL_FRAME", shape == 1 ? "1" : "2", 1);
+        Swap *s = swap_new(d, 1);
+        REQUIRE(s && image_set("hinh.tile", 67));
+        for (int i = 0; i < 4; i++) {
+            int nd = draws, nb = blits, np = shown;
+            REQUIRE(image_set("hinh.optics", i ? 4 : 0));
+            REQUIRE(image_set("hinh.net", i >= 2 ? 2 : 0));
+            bool draw = i == 1 || i == 2;
+            REQUIRE(!swap_present_image(s, im, VK_IMAGE_LAYOUT_GENERAL, fmt, 1280, 720, 1, i != 3, 1));
+            REQUIRE(shown == np+1 && draws == nd+draw && blits == nb+!draw);
+            for (int y = 0; y < height; y++) for (int x = 0; x < width; x++) {
+                bool black = shape != 1 && (x < 280 || x >= 2520);
+                REQUIRE(pixels[y*width+x] == (black ? 0xff000000u : 0xffffffffu));
+            }
+        }
+        swap_free(s);
+    }
+    d->vkDestroyImage(d->h, im, NULL); gpu_free(d, &m);
+}
+
 int main(void) {
     static Thread fake;
     self = &fake;
     setenv("VIGIL_VK_WSI", "driver", 1);
     unsetenv("VIGIL_OPTICS_BASE");
+    setenv("VIGIL_FRAME", "1", 1); // bài RCAS cũ kéo nguồn vuông ra 72×48
     char presets[] = "tat;bat;cao", off[] = "hinh.net=2;tat";
     opt_live(presets); REQUIRE(!image_level[IMAGE_NET]);
     opt_live(off); REQUIRE(!image_level[IMAGE_NET]);
@@ -304,6 +341,7 @@ int main(void) {
         double b = exercise(i, true);
         REQUIRE(fabs(a-b) <= 1);
     }
+    borders(false); borders(true);
     d->vkQueuePresentKHR = present; d->vkCreateSwapchainKHR = create;
     d->vkCmdDraw = draw_cmd; d->vkCmdBlitImage2 = blit_cmd;
     d->vkCreateGraphicsPipelines = build;

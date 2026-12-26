@@ -44,10 +44,10 @@ static bool net_make(Swap *s) {
     };
     VkPipelineVertexInputStateCreateInfo vi = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
     VkPipelineInputAssemblyStateCreateInfo ia = { .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST };
-    VkViewport vp = { 0, 0, s->cw, s->ch, 0, 1 };
-    VkRect2D rect = { {0,0}, {s->cw,s->ch} };
-    VkPipelineViewportStateCreateInfo view = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
-        .viewportCount = 1, .pViewports = &vp, .scissorCount = 1, .pScissors = &rect };
+    const VkDynamicState states[] = { VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT, VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT };
+    VkPipelineDynamicStateCreateInfo dynamic = { .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+        .dynamicStateCount = 2, .pDynamicStates = states };
+    VkPipelineViewportStateCreateInfo view = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
     VkPipelineRasterizationStateCreateInfo raster = { .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .lineWidth = 1 };
     VkPipelineMultisampleStateCreateInfo ms = { .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT };
     VkPipelineColorBlendAttachmentState color = { .colorWriteMask = 15 };
@@ -55,7 +55,7 @@ static bool net_make(Swap *s) {
     VkPipelineRenderingCreateInfo render = { .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = 1, .pColorAttachmentFormats = &s->cfmt };
     VkGraphicsPipelineCreateInfo pipe = { .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &render,
         .stageCount = 2, .pStages = stages, .pVertexInputState = &vi, .pInputAssemblyState = &ia,
-        .pViewportState = &view, .pRasterizationState = &raster, .pMultisampleState = &ms, .pColorBlendState = &blend, .layout = n->layout };
+        .pDynamicState = &dynamic, .pViewportState = &view, .pRasterizationState = &raster, .pMultisampleState = &ms, .pColorBlendState = &blend, .layout = n->layout };
     VkShaderModuleCreateInfo code = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sizeof(net_vert), .pCode = net_vert };
     if (d->vkCreateShaderModule(d->h, &code, NULL, &stages[0].module)) return false;
     code.codeSize = sizeof(net_frag); code.pCode = net_frag;
@@ -105,7 +105,7 @@ static bool net_prepare(Swap *s, VkImage src, VkFormat fmt, bool sampled, u32 sa
     return true;
 }
 
-static void net_draw(Swap *s, Frame *f, u32 at, VkImage src, VkImageLayout layout, bool linear, int level, int optics) {
+static void net_draw(Swap *s, Frame *f, u32 at, VkImage src, VkImageLayout layout, bool linear, int level, int optics, Picture area) {
     Dev *d = s->d;
     Net *n = &s->net;
     u32 k = s->head % FRAMES;
@@ -123,7 +123,8 @@ static void net_draw(Swap *s, Frame *f, u32 at, VkImage src, VkImageLayout layou
     };
     barriers(d, cmd, a, 2, NULL);
     VkRenderingAttachmentInfo target = { .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = n->dst[at],
-        .imageLayout = a[1].newLayout, .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .storeOp = VK_ATTACHMENT_STORE_OP_STORE };
+        .imageLayout = a[1].newLayout, .clearValue.color.float32 = { 0, 0, 0, 1 },
+        .loadOp = area.w == area.width && area.h == area.height ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE };
     VkRenderingInfo render = { .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea.extent = { s->cw, s->ch },
         .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &target };
     // Ghi thẳng sang UNORM kể cả khi đường blit cần mid.
@@ -132,6 +133,10 @@ static void net_draw(Swap *s, Frame *f, u32 at, VkImage src, VkImageLayout layou
     d->vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, n->pipe);
     d->vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, n->layout, 0, 1, &n->set[k], 0, NULL);
     d->vkCmdPushConstants(cmd, n->layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
+    VkViewport vp = { area.x, area.y, area.w, area.h, 0, 1 };
+    VkRect2D rect = { { area.x, area.y }, { area.w, area.h } };
+    d->vkCmdSetViewportWithCount(cmd, 1, &vp);
+    d->vkCmdSetScissorWithCount(cmd, 1, &rect);
     d->vkCmdDraw(cmd, 3, 1, 0, 0);
     d->vkCmdEndRendering(cmd);
     for (int i = 0; i < 2; i++) {
