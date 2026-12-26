@@ -99,7 +99,7 @@ static u64 watch_control(Cpu *c) {
     return result;
 }
 
-#define CONSTANTS(X) X(CoInitializeSecurity) X(CoFreeUnusedLibraries) X(CoFreeUnusedLibrariesEx) \
+#define CONSTANTS(X) X(CoFreeUnusedLibraries) X(CoFreeUnusedLibrariesEx) \
                      X(CoResumeClassObjects) X(CoSuspendClassObjects) X(CoFreeAllLibraries)
 #define WATCH(n) static ApiFn original_##n; \
     static u64 watch_##n(Cpu *c) { missing_event(c, "constant", "ole32.dll!" #n); return original_##n(c); }

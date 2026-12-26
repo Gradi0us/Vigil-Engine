@@ -43,6 +43,8 @@ static IClassFactoryVtbl fac_v = { f_qi, f_add, f_rel, f_new, f_lock }; static I
 
 static void t_factory(void) {
     check("CoInitializeEx STA", CoInitializeEx(NULL, COINIT_APARTMENTTHREADED) == S_OK);
+    check("CoInitializeSecurity", CoInitializeSecurity(NULL, -1, NULL, NULL, 0, 3, NULL, 0, NULL) == S_OK);
+    check("CoInitializeSecurity lần hai", CoInitializeSecurity(NULL, -1, NULL, NULL, 0, 3, NULL, 0, NULL) == RPC_E_TOO_LATE);
     check("lần hai là S_FALSE", CoInitializeEx(NULL, COINIT_APARTMENTTHREADED) == S_FALSE);
     check("đổi kiểu bị từ chối", CoInitializeEx(NULL, COINIT_MULTITHREADED) == RPC_E_CHANGED_MODE);
     CoUninitialize();
@@ -50,6 +52,7 @@ static void t_factory(void) {
     check("lớp chưa đăng ký", CoCreateInstance(&CLSID_Counter, NULL, CLSCTX_INPROC_SERVER, &IID_IUnknown, (void **)&u) == REGDB_E_CLASSNOTREG && !u);
     check("CoRegisterClassObject", CoRegisterClassObject(&CLSID_Counter, (IUnknown *)&fac, CLSCTX_INPROC_SERVER, REGCLS_MULTIPLEUSE, &ck) == S_OK && ck);
     check("CoCreateInstance", CoCreateInstance(&CLSID_Counter, NULL, CLSCTX_INPROC_SERVER, &IID_IUnknown, (void **)&u) == S_OK && u && live == 1);
+    check("CoSetProxyBlanket thiếu IClientSecurity", CoSetProxyBlanket(u, 0, 0, NULL, 0, 3, NULL, 0) == E_NOINTERFACE);
     IStream *none; check("QueryInterface sai", IUnknown_QueryInterface(u, &IID_IStream, (void **)&none) == E_NOINTERFACE && !none);
     IStream *m = NULL; IUnknown *back = NULL;
     check("CoMarshalInterThreadInterfaceInStream", CoMarshalInterThreadInterfaceInStream(&IID_IUnknown, u, &m) == S_OK && m && ((Counter *)u)->ref == 2);

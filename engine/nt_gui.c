@@ -3,6 +3,7 @@
 #include "nt_ext.h"
 #include "screen.h"
 #include <ctype.h>
+#include <strings.h>
 #include <errno.h>
 #include <math.h>
 #include <time.h>
@@ -27,7 +28,7 @@ API(user32_GetClipboardFormatNameA) { return format_name(c, false); }
 // ==== màn hình ====
 static const u16 modes[][2] = { { 640, 480 }, { 800, 600 }, { 1024, 768 }, { 1280, 720 }, { 1280, 800 }, { 1280, 960 }, { 1366, 768 }, { 1600, 900 }, { 1920, 1080 } };
 static int first_w, first_h; // cỡ gốc, trước mọi lần game đổi
-static void first_mode(void) { screen_init(); if (!first_w) first_w = screen_w, first_h = screen_h; }
+static void first_mode(void) { screen_init(); gui_lock(); if (!first_w) first_w = screen_w, first_h = screen_h; gui_unlock(); }
 static void devmode(u8 *p, bool wide, int w, int h) { // DEVMODEA 156 byte, DEVMODEW 220 byte
     const size_t name = wide ? 64 : 32, tail = wide ? 168 : 104;
     u16 head[4] = { 0x401, 0x401, wide ? 220 : 156, 0 };
@@ -80,6 +81,60 @@ static u64 enum_devices(Cpu *c, bool wide) { // DISPLAY_DEVICE
 API(user32_EnumDisplayDevicesA) { return enum_devices(c, false); }
 API(user32_EnumDisplayDevicesW) { return enum_devices(c, true); }
 enum { MONITOR = 0x10002 };
+// Cùng LUID với bộ điều hợp mặc định của DXGI.
+enum { DISPLAY_LUID = 0x5647 };
+static bool display_flags(u32 f) {
+    u32 kind = f & 7;
+    return (kind == 1 || kind == 2 || kind == 4) && !(f & ~0x77u) && (!(f & 0x20) || kind == 2);
+}
+API(user32_GetDisplayConfigBufferSizes) {
+    if (!display_flags(U32(0)) || !arg(c, 1) || !arg(c, 2)) return 87;
+    *P(u32, 1) = 1; *P(u32, 2) = 2;
+    return 0;
+}
+static void display_signal(u32 *s, u32 w, u32 h) {
+    u64 rate = (u64)w * h * 60;
+    memcpy(s, &rate, 8);
+    s[2] = h * 60; s[3] = 1; s[4] = 60; s[5] = 1;
+    s[6] = s[8] = w; s[7] = s[9] = h; s[10] = 255; s[11] = 1;
+}
+API(user32_QueryDisplayConfig) {
+    u32 f = U32(0), *np = P(u32, 1), *path = P(u32, 2), *nm = P(u32, 3), *mode = P(u32, 4);
+    if (!display_flags(f) || !np || !nm || !path || !mode || !!(f & 4) != !!arg(c, 5)) return 87;
+    if (*np < 1 || *nm < 2) return 122;
+    screen_init(); gui_lock(); u32 w = screen_w, h = screen_h; gui_unlock();
+    // DISPLAYCONFIG_PATH_INFO 72 byte, hai DISPLAYCONFIG_MODE_INFO 64 byte.
+    memset(path, 0, 72); memset(mode, 0, 128);
+    path[0] = path[5] = DISPLAY_LUID;
+    path[4] = path[8] = path[10] = path[11] = path[13] = path[14] = path[15] = path[16] = path[17] = 1;
+    path[9] = 5; path[12] = 60;
+    mode[0] = 1; mode[2] = DISPLAY_LUID; mode[4] = w; mode[5] = h; mode[6] = 4;
+    mode[16] = 2; mode[18] = DISPLAY_LUID;
+    display_signal(mode + 20, w, h);
+    if (f & 4) *P(u32, 5) = 1;
+    *np = 1; *nm = 2;
+    return 0;
+}
+API(user32_DisplayConfigGetDeviceInfo) {
+    u32 *p = P(u32, 0);
+    if (!p || p[1] < 20 || p[2] != DISPLAY_LUID || p[3] || p[4]) return 87;
+    u32 size = p[0] == 1 ? 84 : p[0] == 2 ? 420 : p[0] == 3 ? 80 : p[0] == 4 ? 276 : 0;
+    if (!size) return 50;
+    if (p[1] < size) return 87;
+    memset(p + 5, 0, size - 20);
+    switch (p[0]) {
+    case 1: put_ascii((u8 *)(p+5), "\\\\.\\DISPLAY1", true); break;
+    case 2:
+        p[6] = 5;
+        put_ascii((u8 *)(p+9), "Vigil Monitor", true);
+        put_ascii((u8 *)(p+41), "\\\\.\\DISPLAY1\\Monitor0", true); break;
+    case 3:
+        first_mode(); p[5] = first_w; p[6] = first_h;
+        display_signal(p+8, p[5], p[6]); break;
+    case 4: put_ascii((u8 *)(p+5), "PCI\\VEN_5647&DEV_0500", true); break;
+    }
+    return 0;
+}
 API(user32_MonitorFromWindow) { screen_init(); return MONITOR; }
 API(user32_MonitorFromPoint) { screen_init(); return U32(1) || rect_has((Rect){ 0, 0, screen_w, screen_h }, (i32)U32(0), (i32)(arg(c, 0) >> 32)) ? MONITOR : 0; }
 static u64 monitor_info(Cpu *c, bool wide) {
@@ -178,13 +233,41 @@ API(user32_TranslateAcceleratorW) {
 // ==== bộ nhớ tạm, trong phạm vi tiến trình ====
 static struct { u32 fmt; u64 h; } clip[32]; static int clip_n; static u32 clip_seq = 1;
 static u16 *clip_str; // chữ do ô nhập liệu dựng sẵn chép ra
+static Thread *clip_thread;
+static u64 clip_window, clip_owner;
+extern u64 user32_IsWindow(Cpu *c);
+static u64 gui_error(Cpu *c, u32 error) { set_err(c, error); return 0; }
+API(user32_OpenClipboard) {
+    u64 h = arg(c, 0);
+    gui_lock();
+    u32 e = h && !user32_IsWindow(c) ? 1400 :
+        clip_thread && (clip_thread != self || clip_window != h) ? 5 : 0;
+    if (!e) { clip_thread = self; clip_window = h; }
+    gui_unlock();
+    return e ? gui_error(c, e) : 1;
+}
+void clip_thread_exit(Thread *t) {
+    gui_lock();
+    if (clip_thread == t) { clip_thread = NULL; clip_window = 0; }
+    gui_unlock();
+}
+API(user32_CloseClipboard) {
+    gui_lock();
+    bool ok = clip_thread == self;
+    if (ok) { clip_thread = NULL; clip_window = 0; }
+    gui_unlock();
+    return ok ? 1 : gui_error(c, 1418);
+}
+API(user32_GetClipboardOwner) { gui_lock(); u64 h = clip_owner; gui_unlock(); return h; }
+API(user32_GetOpenClipboardWindow) { gui_lock(); u64 h = clip_window; gui_unlock(); return h; }
 static bool text_format(u32 f) { return f == 1 || f == 7 || f == 13; }
 static void clip_clear(void) { clip_n = 0; clip_seq++; free(clip_str); clip_str = NULL; }
-void clip_put(const u16 *s, int n) { clip_clear(); clip_str = malloc((size_t)(n + 1) * 2); if (clip_str) memcpy(clip_str, s, (size_t)n * 2), clip_str[n] = 0; }
+void clip_put(const u16 *s, int n) { if (clip_thread && clip_thread != self) return; clip_owner = 0; clip_clear(); clip_str = malloc((size_t)(n + 1) * 2); if (clip_str) memcpy(clip_str, s, (size_t)n * 2), clip_str[n] = 0; }
 static u64 clip_get(u32 fmt) {
     u64 h = 0, from = 0; bool wide = false;
     gui_lock();
     for (int i = 0; i < clip_n; i++) { if (clip[i].fmt == fmt) h = clip[i].h; else if (text_format(fmt) && text_format(clip[i].fmt)) from = clip[i].h, wide = clip[i].fmt == 13; }
+    u32 sequence = clip_seq;
     u16 *s = !h && !from && text_format(fmt) && clip_str ? wdup(clip_str) : NULL;
     gui_unlock();
     if (h) return h;
@@ -196,18 +279,33 @@ static u64 clip_get(u32 fmt) {
     if (p) { memcpy((void *)p, src, n); kcall("GlobalUnlock", 1, h); }
     free(a); free(s);
     gui_lock();
-    if (h && clip_n < 32) clip[clip_n].fmt = fmt, clip[clip_n++].h = h;
+    if (h && sequence == clip_seq && clip_n < 32) clip[clip_n].fmt = fmt, clip[clip_n++].h = h;
     gui_unlock();
     return h;
 }
 bool clip_text(u16 **out) { u64 h = clip_get(13), p = h ? kcall("GlobalLock", 1, h) : 0; *out = p ? wdup((u16 *)p) : NULL; if (p) kcall("GlobalUnlock", 1, h); return *out != NULL; }
-API(user32_EmptyClipboard) { gui_lock(); clip_clear(); gui_unlock(); return 1; }
-API(user32_SetClipboardData) { const u32 f = U32(0); int i = 0; gui_lock(); while (i < clip_n && clip[i].fmt != f) i++; if (i < 32) { clip[i].fmt = f; clip[i].h = arg(c, 1); clip_n = MAX(clip_n, i + 1); } clip_seq++; gui_unlock(); return arg(c, 1); }
-API(user32_GetClipboardData) { return clip_get(U32(0)); }
-API(user32_IsClipboardFormatAvailable) { const u32 f = U32(0); for (int i = 0; i < clip_n; i++) if (clip[i].fmt == f || (text_format(f) && text_format(clip[i].fmt))) return 1; return text_format(f) && clip_str; }
-API(user32_CountClipboardFormats) { return clip_n ? (u64)clip_n : clip_str != NULL; }
-API(user32_EnumClipboardFormats) { const u32 f = U32(0); int i = 0; if (f) while (i < clip_n && clip[i++].fmt != f) {} return i < clip_n ? clip[i].fmt : !f && clip_str ? 13 : 0; }
-API(user32_GetClipboardSequenceNumber) { return clip_seq; }
+API(user32_EmptyClipboard) { gui_lock(); if (clip_thread != self) { gui_unlock(); return gui_error(c, 1418); } clip_owner = clip_window; clip_clear(); gui_unlock(); return 1; }
+API(user32_SetClipboardData) {
+    const u32 f = U32(0);
+    gui_lock();
+    if (clip_thread != self) { gui_unlock(); return gui_error(c, 1418); }
+    int i = 0;
+    while (i < clip_n && clip[i].fmt != f) i++;
+    if (i == 32) { gui_unlock(); return gui_error(c, 8); }
+    clip[i].fmt = f; clip[i].h = arg(c, 1);
+    clip_n = MAX(clip_n, i + 1); clip_seq++;
+    gui_unlock();
+    return arg(c, 1);
+}
+API(user32_GetClipboardData) { gui_lock(); bool ok = clip_thread == self; gui_unlock(); return ok ? clip_get(U32(0)) : gui_error(c, 1418); }
+static u64 clip_IsClipboardFormatAvailable(Cpu *c __attribute__((unused))) { const u32 f = U32(0); for (int i = 0; i < clip_n; i++) if (clip[i].fmt == f || (text_format(f) && text_format(clip[i].fmt))) return 1; return text_format(f) && clip_str; }
+API(user32_IsClipboardFormatAvailable) { gui_lock(); u64 r = clip_IsClipboardFormatAvailable(c); gui_unlock(); return r; }
+static u64 clip_CountClipboardFormats(Cpu *c __attribute__((unused))) { return clip_n ? (u64)clip_n : clip_str != NULL; }
+API(user32_CountClipboardFormats) { gui_lock(); u64 r = clip_CountClipboardFormats(c); gui_unlock(); return r; }
+static u64 clip_EnumClipboardFormats(Cpu *c __attribute__((unused))) { const u32 f = U32(0); int i = 0; if (f) while (i < clip_n && clip[i++].fmt != f) {} return i < clip_n ? clip[i].fmt : !f && clip_str ? 13 : 0; }
+API(user32_EnumClipboardFormats) { gui_lock(); u64 r = clip_EnumClipboardFormats(c); gui_unlock(); return r; }
+static u64 clip_GetClipboardSequenceNumber(Cpu *c __attribute__((unused))) { return clip_seq; }
+API(user32_GetClipboardSequenceNumber) { gui_lock(); u64 r = clip_GetClipboardSequenceNumber(c); gui_unlock(); return r; }
 
 // ==== chữ ====
 static u64 change_case(u64 v, bool wide, bool up, i64 n) { // tham số nhỏ hơn 64K là một ký tự
@@ -346,19 +444,111 @@ static u64 raw_info(Cpu *c, bool wide) { // (thiết bị, lệnh, *ra, *cỡ)
 }
 API(user32_GetRawInputDeviceInfoA) { return raw_info(c, false); }
 API(user32_GetRawInputDeviceInfoW) { return raw_info(c, true); }
+typedef struct Station { struct Station *next; u64 h; char *name; } Station;
+static Station interactive = { NULL, 0x80, "WinSta0" };
+static Station *stations = &interactive, *current_station = &interactive;
+static u64 station_next = 0x71000;
+static Station *station_find(u64 h) {
+    for (Station *p = stations; p; p = p->next) if (p->h == h) return p;
+    return NULL;
+}
+static u64 station_open(Cpu *c, bool wide, bool create) {
+    char *name = !arg(c, 0) ? NULL : wide ? w2adup(P(u16, 0)) : strdup(P(char, 0));
+    if (!name || !*name || strchr(name, '\\')) { free(name); return gui_error(c, 87); }
+    gui_lock();
+    Station *p = stations;
+    while (p && strcasecmp(name, p->name)) p = p->next;
+    u32 error = !p && !create ? 2 : 0;
+    Station *item = error ? NULL : malloc(sizeof *item);
+    u64 h = 0;
+    if (item) {
+        h = ++station_next;
+        *item = (Station){ stations, h, name };
+        stations = item;
+    }
+    gui_unlock();
+    if (!h) { free(name); return gui_error(c, error ? error : 8); }
+    return h;
+}
+API(user32_CreateWindowStationW) { return station_open(c, true, true); }
+API(user32_OpenWindowStationW) { return station_open(c, true, false); }
+API(user32_OpenWindowStationA) { return station_open(c, false, false); }
+API(user32_GetProcessWindowStation) { gui_lock(); u64 h = current_station->h; gui_unlock(); return h; }
+API(user32_SetProcessWindowStation) {
+    gui_lock();
+    Station *p = station_find(arg(c, 0));
+    bool ok = p != NULL;
+    if (ok) current_station = p;
+    gui_unlock();
+    return ok ? 1 : gui_error(c, 6);
+}
+API(user32_CloseWindowStation) {
+    gui_lock();
+    Station **q = &stations;
+    while (*q && (*q)->h != arg(c, 0)) q = &(*q)->next;
+    Station *p = *q;
+    u32 e = !p ? 6 : p == &interactive || p == current_station ? 170 : 0;
+    if (!e) { *q = p->next; free(p->name); free(p); }
+    gui_unlock();
+    return e ? gui_error(c, e) : 1;
+}
 static u64 object_info(Cpu *c, bool wide) { // tên của desktop hay window station; UOI_FLAGS: phiên có người dùng
-    const u32 k = U32(1), cap = U32(3); u32 *need = P(u32, 4), n = 0; u8 b[24] = { 0 };
-    if (k == 1) b[8] = 1, n = 12; else if (k == 2) put_ascii(b, U32(0) == 0x80 ? "WinSta0" : "Default", wide), n = wide ? 16 : 8;
+    u32 k = U32(1), cap = U32(3), *need = P(u32, 4);
+    gui_lock();
+    Station *p = station_find(arg(c, 0));
+    const char *name = p ? p->name : "Default";
+    u16 *text = wide && k == 2 ? a2wdup(name) : NULL;
+    u32 flags[3] = { 0, 0, !strcasecmp(name, "WinSta0") };
+    u32 n = k == 1 ? 12 : k != 2 ? 0 : wide ? (text ? (u32)(wlen(text)+1)*2 : 0) : (u32)strlen(name)+1;
     if (need) *need = n;
-    if (!n || cap < n || !P(u8, 2)) { set_err(c, 122); return 0; }
-    memcpy(P(u8, 2), b, n);
-    return 1;
+    bool ok = n && cap >= n && arg(c, 2);
+    if (ok) memcpy(P(void, 2), k == 1 ? (const void *)flags : wide ? (const void *)text : (const void *)name, n);
+    free(text);
+    gui_unlock();
+    return ok ? 1 : gui_error(c, n ? 122 : 87);
 }
 API(user32_GetUserObjectInformationA) { return object_info(c, false); }
 API(user32_GetUserObjectInformationW) { return object_info(c, true); }
 
 // ==== các DLL nhỏ ====
-API(shcore_GetProcessDpiAwareness) { if (P(u32, 1)) *P(u32, 1) = 2; return 0; }
+static _Atomic i32 process_dpi;
+static _Thread_local i32 thread_dpi;
+static bool dpi_valid(i32 v) { return v >= -5 && v <= -1; }
+static i32 dpi_level(i32 v) { return v == -3 || v == -4 ? 2 : v == -2 ? 1 : 0; }
+static i32 dpi_process(void) { i32 v = process_dpi; return v ? v : -1; }
+static i32 dpi_thread(void) { return thread_dpi ? thread_dpi : dpi_process(); }
+static bool dpi_set(i32 v) { i32 zero = 0; return atomic_compare_exchange_strong(&process_dpi, &zero, v); }
+API(user32_IsProcessDPIAware) { return dpi_level(dpi_process()) != 0; }
+API(user32_SetProcessDPIAware) {
+    return dpi_set(-2) || dpi_level(dpi_process()) ? 1 : gui_error(c, 5);
+}
+API(user32_SetProcessDpiAwarenessContext) {
+    if (!dpi_valid(I32(0))) return gui_error(c, 87);
+    return dpi_set(I32(0)) ? 1 : gui_error(c, 5);
+}
+API(user32_GetDpiAwarenessContextForProcess) { return (u64)dpi_process(); }
+API(user32_GetThreadDpiAwarenessContext) { return (u64)dpi_thread(); }
+API(user32_GetWindowDpiAwarenessContext) { return user32_IsWindow(c) ? (u64)dpi_process() : gui_error(c, 1400); }
+API(user32_SetThreadDpiAwarenessContext) {
+    if (!dpi_valid(I32(0))) return gui_error(c, 87);
+    i32 prev = dpi_thread(); thread_dpi = I32(0); return (u64)prev;
+}
+API(user32_GetAwarenessFromDpiAwarenessContext) { return dpi_valid(I32(0)) ? (u32)dpi_level(I32(0)) : ~0u; }
+API(user32_IsValidDpiAwarenessContext) { return dpi_valid(I32(0)); }
+API(user32_AreDpiAwarenessContextsEqual) { return dpi_valid(I32(0)) && I32(0) == I32(1); }
+API(shcore_GetProcessDpiAwareness) {
+    if (!arg(c, 1)) return 0x80070057u;
+    *P(u32, 1) = (u32)dpi_level(dpi_process()); return 0;
+}
+API(shcore_SetProcessDpiAwareness) {
+    if (U32(0) > 2) return 0x80070057u;
+    return dpi_set(-1 - I32(0)) ? 0 : 0x80070005u;
+}
+API(user32_DisableProcessWindowsGhosting) {
+    static _Atomic bool disabled;
+    atomic_store(&disabled, true); // Engine không dựng cửa sổ thay thế khi ứng dụng bận.
+    return 0;
+}
 API(shcore_GetDpiForMonitor) { *P(u32, 2) = 96; *P(u32, 3) = 96; return 0; }
 API(shcore_GetScaleFactorForMonitor) { *P(u32, 1) = 100; return 0; }
 API(dwmapi_DwmIsCompositionEnabled) { *P(u32, 0) = 1; return 0; }
@@ -380,6 +570,33 @@ API(dwmapi_DwmGetWindowAttribute) { // DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_CLOAKE
 API(dwmapi_DwmGetColorizationColor) { *P(u32, 0) = 0xff225a3d; if (P(u32, 1)) *P(u32, 1) = 1; return 0; }
 
 // ==== winmm: giờ ====
+typedef struct Period { struct Period *next; u32 ms, count; } Period;
+static Period *periods;
+static _Atomic u32 period_ticks = 156250;
+u32 winmm_period_ticks(void) { return atomic_load(&period_ticks); }
+static u64 timer_period(u32 ms, bool begin) {
+    if (!ms || ms > 1000000) return 97;
+    gui_lock();
+    Period **p = &periods;
+    while (*p && (*p)->ms != ms) p = &(*p)->next;
+    if (begin && !*p) {
+        *p = calloc(1, sizeof **p);
+        if (*p) (*p)->ms = ms;
+    }
+    bool ok = *p != NULL;
+    if (ok && begin) (*p)->count++;
+    else if (ok && !--(*p)->count) { Period *old = *p; *p = old->next; free(old); }
+    if (ok) {
+        u32 ticks = 156250;
+        for (Period *it = periods; it; it = it->next)
+            if (it->ms <= 15 && it->ms * 10000 < ticks) ticks = it->ms * 10000;
+        atomic_store(&period_ticks, ticks);
+    }
+    gui_unlock();
+    return ok ? 0 : 97;
+}
+API(winmm_timeBeginPeriod) { return timer_period(U32(0), true); }
+API(winmm_timeEndPeriod) { return timer_period(U32(0), false); }
 API(winmm_timeGetTime) { return (u32)(u64)screen_ms(); }
 API(winmm_timeGetSystemTime) { u32 *o = P(u32, 0); o[0] = 1; o[1] = (u32)(u64)screen_ms(); return 0; }
 API(winmm_timeGetDevCaps) { u32 *o = P(u32, 0); if (!o) return 97; o[0] = 1; o[1] = 1000000; return 0; }
@@ -450,11 +667,9 @@ static u64 r1(__attribute__((unused)) Cpu *c) { return 1; }
 static u64 r16(__attribute__((unused)) Cpu *c) { return 16; }
 static u64 r96(__attribute__((unused)) Cpu *c) { return 96; }
 static u64 r500(__attribute__((unused)) Cpu *c) { return 500; }
-static u64 raware(__attribute__((unused)) Cpu *c) { return (u64)-4; }                         // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
 static u64 rlayout(__attribute__((unused)) Cpu *c) { return 0x04090409; }
 static u64 rmenu(__attribute__((unused)) Cpu *c) { static u32 n; return 0x50010 + 16 * (++n & 0xfff); }
 static u64 rhook(__attribute__((unused)) Cpu *c) { return 0x90001; }
-static u64 rstation(__attribute__((unused)) Cpu *c) { return 0x80; }
 static u64 rdesk(__attribute__((unused)) Cpu *c) { return 0x84; }
 static u64 rfail(__attribute__((unused)) Cpu *c) { return 0x80004005u; }                      // E_FAIL
 // ==== tay cầm: XInput và joy* của winmm, cùng đọc screen_pad_read ====
@@ -550,7 +765,8 @@ API(user32_EnumDisplaySettingsExW) { return enum_settings(c, true); }
 extern _Atomic u32 gui_last_input;                    // nt_user.c
 API(user32_GetLastInputInfo) { u32 *o = P(u32, 0); if (!o || o[0] != 8) return 0; o[1] = gui_last_input ? gui_last_input : (u32)(u64)screen_ms(); return 1; }
 API(user32_GetCurrentInputMessageSource) { u32 *o = P(u32, 0); if (!o) return 0; o[0] = 0; o[1] = 0; return 1; } // loại thiết bị, nguồn: không rõ
-API(user32_GetPriorityClipboardFormat) { const u32 *f = P(u32, 0); if (!clip_n && !clip_str) return 0; for (int i = 0; i < I32(1); i++) for (int k = 0; k < clip_n; k++) if (clip[k].fmt == f[i] || (text_format(f[i]) && text_format(clip[k].fmt))) return f[i]; return ~0u; }
+static u64 clip_GetPriorityClipboardFormat(Cpu *c __attribute__((unused))) { const u32 *f = P(u32, 0); if (!clip_n && !clip_str) return 0; for (int i = 0; i < I32(1); i++) for (int k = 0; k < clip_n; k++) if (clip[k].fmt == f[i] || (text_format(f[i]) && text_format(clip[k].fmt))) return f[i]; return ~0u; }
+API(user32_GetPriorityClipboardFormat) { gui_lock(); u64 r = clip_GetPriorityClipboardFormat(c); gui_unlock(); return r; }
 API(user32_GetGuiResources) { return U32(1) == 0 ? 64 : U32(1) == 1 ? 32 : 0; }
 API(user32_IsCharLowerA) { return islower((int)arg(c, 0) & 127) != 0; }
 API(user32_IsCharUpperA) { return isupper((int)arg(c, 0) & 127) != 0; }
@@ -593,10 +809,19 @@ API(imm32_ImmCreateContext) { static _Atomic u32 n; return 0x61001 + (u64)n++; }
 API(imm32_ImmAssociateContext) { gui_lock(); const int i = ime_slot(arg(c, 0)); u64 old = 0; if (i >= 0) old = imes[i].ctx, imes[i].ctx = arg(c, 1); gui_unlock(); return old; }
 API(imm32_ImmAssociateContextEx) { gui_lock(); const int i = ime_slot(arg(c, 0)); if (i >= 0) { if (U32(2) & 0x10) imes[i].ctx = 0x60001 + (u64)i; else imes[i].ctx = arg(c, 1); } gui_unlock(); return 1; } // IACE_DEFAULT
 static int ime_of(u64 ctx) { for (int i = 0; i < ime_n; i++) if (imes[i].ctx == ctx) return i; return -1; }
-API(imm32_ImmGetOpenStatus) { const int i = ime_of(arg(c, 0)); return i >= 0 && imes[i].open; }
-API(imm32_ImmSetOpenStatus) { const int i = ime_of(arg(c, 0)); if (i < 0) return 0; imes[i].open = U32(1) != 0; return 1; }
-API(imm32_ImmGetConversionStatus) { const int i = ime_of(arg(c, 0)); if (i < 0) return 0; if (P(u32, 1)) *P(u32, 1) = imes[i].conv; if (P(u32, 2)) *P(u32, 2) = imes[i].sentence; return 1; }
-API(imm32_ImmSetConversionStatus) { const int i = ime_of(arg(c, 0)); if (i < 0) return 0; imes[i].conv = U32(1); imes[i].sentence = U32(2); return 1; }
+static u64 do_ImmGetOpenStatus(Cpu *c) { const int i = ime_of(arg(c, 0)); return i >= 0 && imes[i].open; }
+API(imm32_ImmGetOpenStatus) { gui_lock(); u64 v = do_ImmGetOpenStatus(c); gui_unlock(); return v; }
+static u64 do_ImmSetOpenStatus(Cpu *c) { const int i = ime_of(arg(c, 0)); if (i < 0) return 0; imes[i].open = U32(1) != 0; return 1; }
+API(imm32_ImmSetOpenStatus) { gui_lock(); u64 v = do_ImmSetOpenStatus(c); gui_unlock(); return v; }
+static u64 do_ImmGetConversionStatus(Cpu *c) { const int i = ime_of(arg(c, 0)); if (i < 0) return 0; if (P(u32, 1)) *P(u32, 1) = imes[i].conv; if (P(u32, 2)) *P(u32, 2) = imes[i].sentence; return 1; }
+API(imm32_ImmGetConversionStatus) { gui_lock(); u64 v = do_ImmGetConversionStatus(c); gui_unlock(); return v; }
+static u64 do_ImmSetConversionStatus(Cpu *c) { const int i = ime_of(arg(c, 0)); if (i < 0) return 0; imes[i].conv = U32(1); imes[i].sentence = U32(2); return 1; }
+API(imm32_ImmSetConversionStatus) { gui_lock(); u64 v = do_ImmSetConversionStatus(c); gui_unlock(); return v; }
+API(imm32_ImmNotifyIME) {
+    gui_lock(); bool valid = arg(c, 0) && ime_of(arg(c, 0)) >= 0; gui_unlock();
+    // Chữ tới thẳng WM_CHAR, không có bộ gõ để nhận yêu cầu ghép chữ.
+    return gui_error(c, valid ? 50 : 6);
+}
 API(imm32_ImmGetVirtualKey) { return 0xe5; }          // VK_PROCESSKEY: không giữ phím nào
 
 // ---- lưới con trỏ và cảm ứng: chuột là con trỏ số 1 ----
@@ -656,7 +881,21 @@ static u64 rbaddev(__attribute__((unused)) Cpu *c) { return 2; }                
 
 // ==== bảng ====
 // X: hàm có thân riêng. Y: tên khác của một hàm đã có. Z: tên trả một hằng số, tức là chưa làm gì.
+API(xinput9_1_0_XInputGetState) { return pad_state(c); }
+API(xinput9_1_0_XInputSetState) { return pad_rumble(c); }
+
 #define REAL(X) \
+    X(user32, DisableProcessWindowsGhosting) X(user32, OpenClipboard) X(user32, CloseClipboard) \
+    X(user32, SetProcessDPIAware) X(user32, SetProcessDpiAwarenessContext) X(user32, IsProcessDPIAware) \
+    X(user32, AreDpiAwarenessContextsEqual) X(user32, IsValidDpiAwarenessContext) X(user32, CloseWindowStation) \
+    X(user32, SetProcessWindowStation) X(user32, GetAwarenessFromDpiAwarenessContext) X(user32, WaitForInputIdle) \
+    X(user32, GetClipboardOwner) X(user32, GetOpenClipboardWindow) X(user32, QueryDisplayConfig) \
+    X(user32, GetDisplayConfigBufferSizes) X(user32, DisplayConfigGetDeviceInfo) X(user32, GetThreadDpiAwarenessContext) \
+    X(user32, GetWindowDpiAwarenessContext) X(user32, SetThreadDpiAwarenessContext) X(user32, GetDpiAwarenessContextForProcess) \
+    X(user32, GetProcessWindowStation) X(user32, OpenWindowStationA) X(user32, OpenWindowStationW) \
+    X(user32, CreateWindowStationW) X(winmm, timeBeginPeriod) X(winmm, timeEndPeriod) \
+    X(xinput9_1_0, XInputGetState) X(xinput9_1_0, XInputSetState) X(imm32, ImmNotifyIME) \
+    X(shcore, SetProcessDpiAwareness) \
     X(comctl32, PropertySheetA) X(comctl32, PropertySheetW) X(comctl32, CreatePropertySheetPageA) X(comctl32, CreatePropertySheetPageW) \
     X(user32, AdjustWindowRect) X(user32, AdjustWindowRectEx) X(user32, AdjustWindowRectExForDpi) X(user32, AppendMenuA) X(user32, AppendMenuW) X(user32, BeginPaint) \
     X(user32, BringWindowToTop) X(user32, CallMsgFilterW) X(user32, CallNextHookEx) X(user32, CallWindowProcA) X(user32, CallWindowProcW) X(user32, ChangeDisplaySettingsA) \
@@ -766,6 +1005,7 @@ static u64 rbaddev(__attribute__((unused)) Cpu *c) { return 2; }                
     X(winmm, timeGetSystemTime) X(winmm, timeGetTime) X(winmm, timeKillEvent) X(winmm, timeSetEvent) \
     X(user32, EnumDisplaySettingsExA) X(user32, EnumDisplaySettingsExW) X(user32, GetLastInputInfo) X(user32, GetCurrentInputMessageSource) X(user32, GetPriorityClipboardFormat) X(user32, GetGuiResources) X(user32, IsCharLowerA) X(user32, IsCharUpperA) X(user32, CharToOemW) X(user32, OemToCharW) X(user32, CharToOemBuffA) X(user32, GetIconInfoExA) X(user32, GetIconInfoExW) X(user32, ExitWindowsEx) X(user32, GetMouseMovePointsEx) X(user32, EnumDesktopWindows) X(user32, CalculatePopupWindowPosition) X(user32, GetWindowRgnEx) X(user32, GetAutoRotationState) X(user32, GetDisplayAutoRotationPreferences) X(user32, GetPointerDevices) X(user32, LoadCursorFromFileA) X(user32, DrawStateW) X(imm32, ImmGetContext) X(imm32, ImmCreateContext) X(imm32, ImmAssociateContext) X(imm32, ImmAssociateContextEx) X(imm32, ImmGetOpenStatus) X(imm32, ImmSetOpenStatus) X(imm32, ImmGetConversionStatus) X(imm32, ImmSetConversionStatus) X(imm32, ImmGetVirtualKey) X(user32, EnableMouseInPointer) X(user32, IsMouseInPointerEnabled) X(user32, GetPointerType) X(user32, GetPointerInfo) X(user32, RegisterDeviceNotificationA) X(user32, RegisterDeviceNotificationW) X(user32, UnregisterDeviceNotification)
 #define ALIAS(Y) \
+    Y(xinput1_4, XInputGetState, pad_state) Y(xinput1_4, XInputSetState, pad_rumble) \
     Y(user32, GetMessageA, user32_GetMessageW) Y(user32, PeekMessageA, user32_PeekMessageW) Y(user32, PostMessageA, user32_PostMessageW) \
     Y(user32, PostThreadMessageA, user32_PostThreadMessageW) Y(user32, SetClassLongPtrA, user32_SetClassLongPtrW) Y(user32, GetClassLongPtrA, user32_GetClassLongPtrW) \
     Y(user32, SetClassLongA, user32_SetClassLongW) Y(user32, GetClassLongA, user32_GetClassLongW) Y(user32, GetWindowLongPtrA, user32_GetWindowLongPtrW) \
@@ -785,17 +1025,17 @@ static u64 rbaddev(__attribute__((unused)) Cpu *c) { return 2; }                
     Y(comctl32, _TrackMouseEvent, user32_TrackMouseEvent) Y(comctl32, CreateStatusWindow, comctl32_CreateStatusWindowA) \
     Y(user32, IsDialogMessageA, user32_IsDialogMessageW) Y(user32, IsDialogMessage, user32_IsDialogMessageW) Y(user32, LoadMenuIndirectA, user32_LoadMenuIndirectW) Y(user32, SetWindowsHookExA, user32_SetWindowsHookExW) Y(user32, SetWindowsHookA, user32_SetWindowsHookW) Y(user32, CallMsgFilterA, user32_CallMsgFilterW) Y(user32, CallMsgFilter, user32_CallMsgFilterW) Y(gdi32, AddFontResourceExA, gdi32_AddFontResourceA) Y(gdi32, AddFontResourceExW, gdi32_AddFontResourceW) Y(gdi32, RemoveFontResourceExA, gdi32_RemoveFontResourceA) Y(gdi32, RemoveFontResourceExW, gdi32_RemoveFontResourceW) Y(gdi32, GetKerningPairsA, gdi32_GetKerningPairsW) Y(gdi32, GetCharABCWidthsFloatA, gdi32_GetCharABCWidthsFloatW) Y(gdi32, EnumFontsA, gdi32_EnumFontFamiliesA) Y(gdi32, EnumFontsW, gdi32_EnumFontFamiliesW) Y(gdi32, FloodFill, gdi32_ExtFloodFill)
 #define FIXED(Z) \
-    Z(user32, DisableProcessWindowsGhosting, r1) Z(user32, SkipPointerFrameMessages, r1) Z(user32, SetProcessRestrictionExemption, r1) Z(user32, SetDisplayAutoRotationPreferences, r1) Z(user32, InitializeTouchInjection, r1) \
+    Z(user32, SkipPointerFrameMessages, r1) Z(user32, SetProcessRestrictionExemption, r1) Z(user32, SetDisplayAutoRotationPreferences, r1) Z(user32, InitializeTouchInjection, r1) \
     Z(user32, IsTouchWindow, r0) Z(user32, IsProcess16Bit, r0) Z(user32, IsWow64Message, r0) Z(user32, IsImmersiveProcess, r0) Z(user32, GetProcessDefaultLayout, r0) Z(user32, SetProcessDefaultLayout, r1) Z(user32, SetShellWindow, r0) \
     Z(user32, GetWindowFeedbackSetting, r0) Z(user32, SetWindowFeedbackSetting, r1) Z(user32, RegisterPointerInputTarget, r0) Z(user32, UnregisterPointerInputTarget, r0) Z(user32, GetUnpredictedMessagePos, r0) Z(user32, IsWindowArranged, r0) \
     Z(user32, SetWindowCompositionAttribute, r1) Z(user32, GetWindowCompositionAttribute, r0) Z(user32, RegisterSuspendResumeNotification, rhook) Z(user32, UnregisterSuspendResumeNotification, r1) Z(user32, RegisterPointerDeviceNotificationsEx, r1) \
-    Z(user32, ShowOwnedPopups, r1) Z(user32, EndDeferWindowPos, r1) Z(user32, LockWindowUpdate, r1) Z(user32, OpenClipboard, r1) Z(user32, CloseClipboard, r1) \
-    Z(user32, SetProcessDPIAware, r1) Z(user32, SetProcessDpiAwarenessContext, r1) Z(user32, IsProcessDPIAware, r1) Z(user32, EnableNonClientDpiScaling, r1) \
-    Z(user32, AreDpiAwarenessContextsEqual, r1) Z(user32, IsValidDpiAwarenessContext, r1) Z(user32, LogicalToPhysicalPoint, r1) Z(user32, PhysicalToLogicalPoint, r1) \
+    Z(user32, ShowOwnedPopups, r1) Z(user32, EndDeferWindowPos, r1) Z(user32, LockWindowUpdate, r1) \
+    Z(user32, EnableNonClientDpiScaling, r1) \
+    Z(user32, LogicalToPhysicalPoint, r1) Z(user32, PhysicalToLogicalPoint, r1) \
     Z(user32, AttachThreadInput, r1) \
     Z(user32, SetCaretBlinkTime, r1) Z(user32, SetDoubleClickTime, r1) \
-    Z(user32, DestroyAcceleratorTable, r1) Z(user32, CloseDesktop, r1) Z(user32, CloseWindowStation, r1) \
-    Z(user32, SetThreadDesktop, r1) Z(user32, SwitchDesktop, r1) Z(user32, SetProcessWindowStation, r1) Z(user32, AllowSetForegroundWindow, r1) Z(user32, LockSetForegroundWindow, r1) \
+    Z(user32, DestroyAcceleratorTable, r1) Z(user32, CloseDesktop, r1) \
+    Z(user32, SetThreadDesktop, r1) Z(user32, SwitchDesktop, r1) Z(user32, AllowSetForegroundWindow, r1) Z(user32, LockSetForegroundWindow, r1) \
     Z(user32, UnregisterPowerSettingNotification, r1) Z(user32, RegisterHotKey, r1) \
     Z(user32, UnregisterHotKey, r1) Z(user32, FlashWindowEx, r1) Z(user32, MessageBeep, r1) Z(user32, SetSysColors, r1) \
     Z(user32, SetWindowDisplayAffinity, r1) Z(user32, ChangeWindowMessageFilter, r1) Z(user32, ChangeWindowMessageFilterEx, r1) Z(user32, RegisterTouchWindow, r1) \
@@ -803,9 +1043,9 @@ static u64 rbaddev(__attribute__((unused)) Cpu *c) { return 2; }                
     Z(user32, ShutdownBlockReasonDestroy, r1) Z(user32, AddClipboardFormatListener, r1) Z(user32, RemoveClipboardFormatListener, r1) \
     Z(user32, DrawCaption, r1) Z(user32, SetWindowContextHelpId, r1) Z(user32, SetMessageQueue, r1) Z(user32, RegisterShellHookWindow, r1) Z(user32, DeregisterShellHookWindow, r1) \
     Z(user32, AnimateWindow, r1) Z(user32, RegisterPointerDeviceNotifications, r1) Z(user32, EnumDesktopsW, r1) Z(user32, EnumWindowStationsW, r1) Z(user32, IsGUIThread, r1) \
-    Z(user32, UpdatePerUserSystemParameters, r1) Z(user32, GetAwarenessFromDpiAwarenessContext, r1) \
-    Z(user32, GetShellWindow, r0) Z(user32, WaitForInputIdle, r0) Z(user32, SwapMouseButton, r0) Z(user32, DragDetect, r0) Z(user32, DefRawInputProc, r0) Z(user32, GetClipboardOwner, r0) \
-    Z(user32, GetOpenClipboardWindow, r0) Z(user32, GetClipboardViewer, r0) Z(user32, SetClipboardViewer, r0) Z(user32, ChangeClipboardChain, r0) \
+    Z(user32, UpdatePerUserSystemParameters, r1) \
+    Z(user32, GetShellWindow, r0) Z(user32, SwapMouseButton, r0) Z(user32, DragDetect, r0) Z(user32, DefRawInputProc, r0) \
+    Z(user32, GetClipboardViewer, r0) Z(user32, SetClipboardViewer, r0) Z(user32, ChangeClipboardChain, r0) \
     Z(user32, FlashWindow, r0) \
     Z(user32, DlgDirListA, r0) \
     Z(user32, DlgDirListW, r0) Z(user32, BlockInput, r0) Z(user32, GetWindowContextHelpId, r0) \
@@ -816,17 +1056,13 @@ static u64 rbaddev(__attribute__((unused)) Cpu *c) { return 2; }                
     Z(user32, GetKBCodePage, r0) Z(user32, UnloadKeyboardLayout, r0) \
     Z(user32, WindowFromPhysicalPoint, r0) Z(user32, GetThreadDpiHostingBehavior, r0) Z(user32, SetThreadDpiHostingBehavior, r0) Z(user32, GetWindowDpiHostingBehavior, r0) \
     Z(user32, GetDialogDpiChangeBehavior, r0) Z(user32, SetDialogDpiChangeBehavior, r0) Z(user32, BroadcastSystemMessageA, r0) Z(user32, BroadcastSystemMessageW, r0) \
-    Z(user32, GetWindowDisplayAffinity, r0) Z(user32, QueryDisplayConfig, r0) Z(user32, GetDisplayConfigBufferSizes, r0) Z(user32, DisplayConfigGetDeviceInfo, r0) \
+    Z(user32, GetWindowDisplayAffinity, r0) \
     Z(user32, SetDisplayConfig, r0) Z(user32, GetAltTabInfoW, r0) Z(user32, GetTitleBarInfo, r0) Z(user32, GetListBoxInfo, r0) Z(user32, GetMenuBarInfo, r0) Z(user32, SetSystemCursor, r0) \
     Z(user32, GetDpiForWindow, r96) Z(user32, GetDpiForSystem, r96) Z(user32, GetSystemDpiForProcess, r96) Z(user32, GetDpiFromDpiAwarenessContext, r96) \
     Z(user32, GetDoubleClickTime, r500) Z(user32, GetCaretBlinkTime, r500) \
-    Z(user32, GetThreadDpiAwarenessContext, raware) Z(user32, GetWindowDpiAwarenessContext, raware) Z(user32, SetThreadDpiAwarenessContext, raware) \
-    Z(user32, GetDpiAwarenessContextForProcess, raware) \
     Z(user32, GetKeyboardLayout, rlayout) Z(user32, ActivateKeyboardLayout, rlayout) Z(user32, LoadKeyboardLayoutA, rlayout) Z(user32, LoadKeyboardLayoutW, rlayout) \
     Z(user32, BeginDeferWindowPos, rmenu) \
-    \
     Z(user32, RegisterPowerSettingNotification, rhook) \
-    Z(user32, GetProcessWindowStation, rstation) Z(user32, OpenWindowStationA, rstation) Z(user32, OpenWindowStationW, rstation) Z(user32, CreateWindowStationW, rstation) \
     Z(user32, GetThreadDesktop, rdesk) Z(user32, OpenInputDesktop, rdesk) Z(user32, OpenDesktopA, rdesk) Z(user32, OpenDesktopW, rdesk) Z(user32, CreateDesktopA, rdesk) \
     Z(user32, CreateDesktopW, rdesk) \
     Z(gdi32, SetBitmapDimensionEx, r1) Z(gdi32, SetDeviceGammaRamp, r1) Z(gdi32, UnrealizeObject, r1) Z(gdi32, SetICMMode, r1) Z(gdi32, ResizePalette, r1) Z(gdi32, GdiSetBatchLimit, r1) \
@@ -840,8 +1076,7 @@ static u64 rbaddev(__attribute__((unused)) Cpu *c) { return 2; }                
     Z(gdi32, ExtEscape, r0) Z(gdi32, ResetDCA, r0) Z(gdi32, ResetDCW, r0) \
     Z(gdi32, EnumObjects, r0) Z(gdi32, CreateScalableFontResourceA, r0) Z(gdi32, CreateScalableFontResourceW, r0) \
     Z(gdi32, GetAspectRatioFilterEx, r0) Z(gdi32, GetCharacterPlacementA, r0) Z(gdi32, GetCharacterPlacementW, r0) \
-    \
-    Z(winmm, timeBeginPeriod, r0) Z(winmm, timeEndPeriod, r0) Z(winmm, waveInGetNumDevs, r0) Z(winmm, midiOutGetNumDevs, r0) Z(winmm, midiInGetNumDevs, r0) Z(winmm, mixerGetNumDevs, r0) \
+    Z(winmm, waveInGetNumDevs, r0) Z(winmm, midiOutGetNumDevs, r0) Z(winmm, midiInGetNumDevs, r0) Z(winmm, mixerGetNumDevs, r0) \
     Z(winmm, auxGetNumDevs, r0) Z(winmm, mciGetErrorStringA, r0) Z(winmm, mciGetErrorStringW, r0) \
     Z(winmm, waveInOpen, rbaddev) Z(winmm, waveInClose, rbaddev) Z(winmm, waveInStart, rbaddev) Z(winmm, waveInStop, rbaddev) Z(winmm, waveInReset, rbaddev) \
     Z(winmm, waveInAddBuffer, rbaddev) Z(winmm, waveInPrepareHeader, rbaddev) Z(winmm, waveInUnprepareHeader, rbaddev) Z(winmm, waveInGetDevCapsA, rbaddev) \
@@ -858,23 +1093,23 @@ static u64 rbaddev(__attribute__((unused)) Cpu *c) { return 2; }                
     Z(winmm, joyGetNumDevs, r16) \
     Z(winmm, joyGetPosEx, joy_pos_ex) Z(winmm, joyGetPos, joy_pos) Z(winmm, joyGetDevCapsA, joy_caps_a) Z(winmm, joyGetDevCapsW, joy_caps_w) Z(winmm, joySetCapture, runplug) \
     Z(winmm, joyReleaseCapture, runplug) Z(winmm, joyConfigChanged, runplug) Z(winmm, joyGetThreshold, runplug) Z(winmm, joySetThreshold, runplug) \
-    Z(xinput1_4, XInputGetState, pad_state) Z(xinput1_4, XInputSetState, pad_rumble) Z(xinput1_4, XInputGetCapabilities, pad_caps) Z(xinput1_4, XInputGetBatteryInformation, pad_battery) \
+    Z(xinput1_4, XInputGetCapabilities, pad_caps) Z(xinput1_4, XInputGetBatteryInformation, pad_battery) \
     Z(xinput1_4, XInputGetKeystroke, pad_key) Z(xinput1_4, XInputGetDSoundAudioDeviceGuids, pad_guids) Z(xinput1_4, XInputGetAudioDeviceIds, pad_audio) Z(xinput1_4, XInputGetStateEx, pad_state_ex) \
     Z(xinput1_4, XInputEnable, pad_enable) \
-    Z(xinput9_1_0, XInputGetState, pad_state) Z(xinput9_1_0, XInputSetState, pad_rumble) Z(xinput9_1_0, XInputGetCapabilities, pad_caps) Z(xinput9_1_0, XInputGetBatteryInformation, pad_battery) \
+    Z(xinput9_1_0, XInputGetCapabilities, pad_caps) Z(xinput9_1_0, XInputGetBatteryInformation, pad_battery) \
     Z(xinput9_1_0, XInputGetKeystroke, pad_key) Z(xinput9_1_0, XInputGetDSoundAudioDeviceGuids, pad_guids) Z(xinput9_1_0, XInputGetAudioDeviceIds, pad_audio) \
     Z(xinput9_1_0, XInputGetStateEx, pad_state_ex) \
     Z(xinput9_1_0, XInputEnable, pad_enable) \
     Z(imm32, ImmGetDefaultIMEWnd, r0) \
     Z(imm32, ImmGetCompositionStringA, r0) Z(imm32, ImmGetCompositionStringW, r0) Z(imm32, ImmSetCompositionStringA, r0) Z(imm32, ImmSetCompositionStringW, r0) \
     Z(imm32, ImmGetCandidateListA, r0) Z(imm32, ImmGetCandidateListW, r0) Z(imm32, ImmGetCandidateListCountW, r0) Z(imm32, ImmSetCandidateWindow, r0) Z(imm32, ImmGetCandidateWindow, r0) \
-    Z(imm32, ImmSetCompositionWindow, r0) Z(imm32, ImmGetCompositionWindow, r0) Z(imm32, ImmSetCompositionFontA, r0) Z(imm32, ImmSetCompositionFontW, r0) Z(imm32, ImmNotifyIME, r0) \
+    Z(imm32, ImmSetCompositionWindow, r0) Z(imm32, ImmGetCompositionWindow, r0) Z(imm32, ImmSetCompositionFontA, r0) Z(imm32, ImmSetCompositionFontW, r0) \
     Z(imm32, ImmIsIME, r0) Z(imm32, ImmGetIMEFileNameA, r0) Z(imm32, ImmGetIMEFileNameW, r0) \
     Z(imm32, ImmGetDescriptionA, r0) Z(imm32, ImmGetDescriptionW, r0) Z(imm32, ImmGetProperty, r0) Z(imm32, ImmEscapeA, r0) Z(imm32, ImmEscapeW, r0) Z(imm32, ImmIsUIMessageA, r0) \
     Z(imm32, ImmIsUIMessageW, r0) Z(imm32, ImmLockIMC, r0) Z(imm32, ImmUnlockIMC, r0) Z(imm32, ImmLockIMCC, r0) Z(imm32, ImmUnlockIMCC, r0) Z(imm32, ImmSimulateHotKey, r0) \
     Z(imm32, ImmGetGuideLineW, r0) \
     Z(imm32, ImmReleaseContext, r1) Z(imm32, ImmDestroyContext, r1) Z(imm32, ImmDisableIME, r1) Z(imm32, ImmDisableTextFrameService, r1) \
-    Z(shcore, SetProcessDpiAwareness, r0) Z(shcore, RegisterScaleChangeNotifications, r0) Z(shcore, UnregisterScaleChangeEvent, r0) \
+    Z(shcore, RegisterScaleChangeNotifications, r0) Z(shcore, UnregisterScaleChangeEvent, r0) \
     Z(dwmapi, DwmEnableComposition, r0) Z(dwmapi, DwmExtendFrameIntoClientArea, r0) Z(dwmapi, DwmSetWindowAttribute, r0) Z(dwmapi, DwmEnableBlurBehindWindow, r0) \
     Z(dwmapi, DwmDefWindowProc, r0) Z(dwmapi, DwmEnableMMCSS, r0) Z(dwmapi, DwmSetIconicThumbnail, r0) Z(dwmapi, DwmSetIconicLivePreviewBitmap, r0) Z(dwmapi, DwmInvalidateIconicBitmaps, r0) \
     Z(dwmapi, DwmGetCompositionTimingInfo, rfail) Z(dwmapi, DwmRegisterThumbnail, rfail) Z(dwmapi, DwmUpdateThumbnailProperties, rfail) Z(dwmapi, DwmUnregisterThumbnail, rfail) \

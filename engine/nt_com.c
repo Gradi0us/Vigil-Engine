@@ -221,7 +221,15 @@ F(CoInitialize) { if (com_init && com_mta) return 0x80010106u; com_mta = false; 
 F(CoUninitialize) { if (com_init) com_init--; return 0; }
 #define f_OleInitialize f_CoInitialize
 #define f_OleUninitialize f_CoUninitialize
-F(CoInitializeSecurity) { return 0; }
+F(CoInitializeSecurity) {
+    static _Atomic u32 security;
+    if (security) return 0x80010119u; // RPC_E_TOO_LATE
+    if (I32(1) < -1 || (I32(1) > 0 && !arg(c, 2)) || arg(c, 3) || arg(c, 8) ||
+        U32(4) > 6 || U32(5) > 4) return E_INVALIDARG;
+    if (arg(c, 0) || I32(1) > 0 || arg(c, 6) || U32(7)) return E_NOTIMPL;
+    u32 empty = 0, flags = 1 | (U32(4) << 8) | (U32(5) << 16);
+    return atomic_compare_exchange_strong(&security, &empty, flags) ? S_OK : 0x80010119u;
+}
 F(CoGetApartmentType) { if (!com_init) return CO_E_NOTINITIALIZED; *P(u32, 0) = com_mta ? 1 : 0; *P(u32, 1) = 0; return 0; }
 F(CoTaskMemAlloc) { return (u64)proc_alloc(arg(c, 0), false); }
 F(CoTaskMemFree) { proc_free(P(void, 0)); return 0; }
@@ -470,7 +478,18 @@ F(CoIsHandlerConnected) { return 1; }
 F(CoLockObjectExternal) { return 0; }
 F(CoDisconnectObject) { return 0; }
 F(CoDisconnectContext) { return 0; }
-F(CoSetProxyBlanket) { return 0; }
+F(CoSetProxyBlanket) {
+    static const Guid client = { 0x13D, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
+    if (!arg(c, 0)) return E_INVALIDARG;
+    void *security = NULL;
+    u32 hr = com_qi(P(void, 0), &client, &security);
+    if (hr) return hr;
+    u64 args[8];
+    for (int i = 0; i < 8; i++) args[i] = arg(c, i);
+    hr = com_call(security, 4, 8, args);
+    com_release(security);
+    return hr;
+}
 F(CoQueryProxyBlanket) { return E_NOINTERFACE; }
 F(CoCopyProxy) { *P(u64, 1) = arg(c, 0); com_addref(P(void, 0)); return S_OK; }
 F(CoGetCallContext) { if (P(u64, 1)) *P(u64, 1) = 0; return 0x80010117u; } // RPC_E_CALL_COMPLETE

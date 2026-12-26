@@ -1567,7 +1567,9 @@ found:
     screen_touch();
     return true;
 }
-static void sleep_q(Queue *q, double limit) { // chờ tới khi có việc hoặc hết hạn (ms từ bây giờ)
+extern void proc_input_idle(void);
+static void sleep_q(Queue *q, double limit) {
+    proc_input_idle(); // chờ tới khi có việc hoặc hết hạn (ms từ bây giờ)
     gui_lock();
     if (!q->sent && !q->woken) {
         double t = next_due(q) - screen_ms();
@@ -1595,7 +1597,7 @@ static void spin_nap(Queue *q) {
     q->spin_last = screen_ms();
     opt_count(OPT_SYNC_PARK, (u64)((q->spin_last - now) * 1000));
 }
-API(user32_PeekMessageW) { Queue *q = queue(); const u64 r = peek(q, P(Msg, 0), arg(c, 1), U32(2), U32(3), U32(4) & 1); if (!r) spin_nap(q); else q->spin_from = screen_ms(); return r; }
+API(user32_PeekMessageW) { Queue *q = queue(); const u64 r = peek(q, P(Msg, 0), arg(c, 1), U32(2), U32(3), U32(4) & 1); if (!r) { proc_input_idle(); spin_nap(q); } else q->spin_from = screen_ms(); return r; }
 API(user32_WaitMessage) { Queue *q = queue(); Msg m; while (!peek(q, &m, 0, 0, 0, false)) sleep_q(q, 1e9); return 1; }
 
 static u64 msg_wait(u32 n, u64 handles, bool all, u32 ms, bool alertable) {
@@ -1949,7 +1951,9 @@ API(user32_DestroyWindow) {
     if (!mine) { set_err(c, w || far_win(h, &b) ? 5 : 1400); return 0; }
     return destroy_window(h);
 }
+extern void clip_thread_exit(Thread *t);
 void gui_thread_exit(Thread *t) {
+    if (t) clip_thread_exit(t);
     Queue *q = t ? t->gui : NULL;
     if (!q) return;
     for (;;) {
@@ -2018,7 +2022,7 @@ WINGET(GetDlgCtrlID, (u32)w->id)
 WINGET(GetMenu, w->menu)
 WINGET(GetLastActivePopup, top_popup(w) ? top_popup(w)->h : w->h)
 WINGET(GetTopWindow, w->child ? w->child->h : 0)
-API(user32_IsChild) { gui_lock(); Win *p = win_get(arg(c, 0)), *w = win_get(arg(c, 1)); bool r = false; if (w && p) for (w = w->parent; w; w = w->parent) r |= w == p; gui_unlock(); return r; }
+API(user32_IsChild) { gui_lock(); Win *p = win_get(arg(c, 0)), *w = win_get(arg(c, 1)); bool r = false; if (!w || !p) set_err(c, 1400); else for (w = w->parent; w; w = w->parent) r |= w == p; gui_unlock(); return r; }
 API(user32_GetAncestor) {
     gui_lock();
     Win *w = win_get(arg(c, 0)); u64 r = 0; u32 k = U32(1);
@@ -2737,7 +2741,7 @@ static u64 map_key(u32 v, u32 type) { // MAPVK_*
     if (type == 3 && (v == 0x1d || v == 0x38)) return (v == 0x1d ? 0xa2u : 0xa4u) + ext;
     if (v == 0x36) return 0x10;
     if (v == 0x4c && !ext) return 0x0c; // VK_CLEAR
-    for (int pass = 0; pass < 2; pass++) for (int i = 8; i < 256; i++) if (vk_scan[i] == v && (pass || i < 0x60 || i > 0x69) && (type == 1 || pass || vk_ext(i) == ext)) return (u64)i;
+    for (int pass = 0; pass < 2; pass++) for (int i = 8; i < 256; i++) if (vk_scan[i] == v && (pass || i < 0x60 || (i > 0x69 && i != 0x6e)) && (type == 1 || pass || vk_ext(i) == ext)) return (u64)i;
     return 0;
 }
 API(user32_MapVirtualKeyW) { return map_key(U32(0), U32(1)); }

@@ -361,11 +361,27 @@ static DWORD WINAPI bar_user(void *p) { int me = (int)(INT_PTR)p; for (int i = 0
 typedef LONG (WINAPI *AlertFn)(ULONG_PTR); typedef LONG (WINAPI *AlertWaitFn)(void *, LARGE_INTEGER *); static AlertWaitFn alert_wait_fn;
 static DWORD WINAPI alerted(void *p) { return (DWORD)alert_wait_fn(p, NULL); }
 static volatile LONG ctrl_seen; static BOOL WINAPI on_ctrl(DWORD ev) { ctrl_seen = 10 + (LONG)ev; return TRUE; }
+static void CALLBACK detach_work(PTP_CALLBACK_INSTANCE in, void *ctx, PTP_WORK work) {
+    (void)work;
+    HANDLE *events = ctx;
+    SetEventWhenCallbackReturns(in, events[1]);
+    DisassociateCurrentThreadFromCallback(in);
+    WaitForSingleObject(events[0], 5000);
+}
 static void t_pool2(void) {
     PTP_POOL pool = CreateThreadpool(NULL); TP_CALLBACK_ENVIRON env; InitializeThreadpoolEnvironment(&env); SetThreadpoolCallbackPool(&env, pool); SetThreadpoolThreadMaximum(pool, 1); SetThreadpoolThreadMinimum(pool, 1);
     for (int i = 0; i < 400; i++) TrySubmitThreadpoolCallback(one_by_one, (void *)(INT_PTR)i, &env);
     for (int i = 0; i < 3000 && seq_next < 400; i++) Sleep(1);
-    check(seq_next == 400 && in_max == 1 && !seq_bad, "pool riêng trần 1: chạy lần lượt, đúng thứ tự"); CloseThreadpool(pool);
+    check(seq_next == 400 && in_max == 1 && !seq_bad, "pool riêng trần 1: chạy lần lượt, đúng thứ tự"); HANDLE gates[2] = { CreateEventW(NULL, TRUE, FALSE, NULL), CreateEventW(NULL, TRUE, FALSE, NULL) };
+    PTP_WORK detached = CreateThreadpoolWork(detach_work, gates, &env);
+    SubmitThreadpoolWork(detached);
+    WaitForThreadpoolWorkCallbacks(detached, FALSE);
+    check(WaitForSingleObject(gates[1], 0) == WAIT_TIMEOUT, "DisassociateCurrentThreadFromCallback nhả chờ trước khi trả về");
+    CloseThreadpoolWork(detached);
+    CloseThreadpool(pool);
+    SetEvent(gates[0]);
+    check(WaitForSingleObject(gates[1], 5000) == WAIT_OBJECT_0, "CloseThreadpool giữ callback đang chạy");
+    CloseHandle(gates[0]); CloseHandle(gates[1]);
     static HANDLE ev[300], wt[300]; static LONG hits[300]; int ok = 1; LONG many = 0;
     for (int i = 0; i < 300; i++) { ev[i] = CreateEventA(NULL, FALSE, FALSE, NULL); ok &= RegisterWaitForSingleObject(&wt[i], ev[i], count_wait, &hits[i], i % 3 == 2 ? 60 : INFINITE, i % 3 ? WT_EXECUTEONLYONCE : 0); }
     for (int r = 0; r < 3; r++) { for (int i = 0; i < 300; i++) if (i % 3 != 2) SetEvent(ev[i]); Sleep(30); } Sleep(60);

@@ -215,7 +215,10 @@ static void *heap_alloc(Heap *h, u64 n, bool zero) {
 static bool heap_free(Heap *h, void *p) {
     if (!p) return true;
     Blk *b = blk_of(p);
-    if (!b) return false;
+    if (!b) {
+        if (terminate_on_corruption) abort();
+        return false;
+    }
     b->tag = 0;
     if (b->cls == CLS_BIG) { Huge *g = huge_of(b); big_unlink(g); big_free(g); return true; }
     h = ((Slab *)((u64)b & ~(u64)(SLAB - 1)))->heap; // khối về đúng heap đã sinh ra nó

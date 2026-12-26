@@ -108,6 +108,7 @@ typedef struct {
     u32 pid, parent, tid; _Atomic u32 go;      // go: 0 là còn bị treo (CREATE_SUSPENDED)
     u64 born; _Atomic u64 died;
     char path[2048], cmd[8192];
+    _Atomic u32 input_idle; // 1 đã chờ thông điệp, 2 tiến trình console
 } Rec;
 static Rec *my_rec; static int my_rec_fd = -1; // fd giữ khóa cho tới khi tiến trình chết
 static Rec *rec_map(int fd) { Rec *r = mmap(NULL, REC_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0); return r == MAP_FAILED ? NULL : r; }
@@ -124,6 +125,10 @@ void proc_begin(void) {
         else if (fd >= 0) { unlink(p); close(fd); }
     }
     if (!my_rec) return;
+    if (main_module && pe_subsystem() == 3) {
+        atomic_store(&my_rec->input_idle, 2);
+        futex_ring(&my_rec->input_idle, INT_MAX);
+    }
     my_rec->magic = REC_MAGIC; my_rec->pid = (u32)getpid(); my_rec->tid = self ? self->id : 0x100; my_rec->born = now_ft();
     snprintf(my_rec->path, sizeof(my_rec->path), "%s", main_module ? main_module->path : "C:\\Windows\\System32\\cmd.exe");
     snprintf(my_rec->cmd, sizeof(my_rec->cmd), "%s", cmdline_utf8 ? cmdline_utf8 : "");
@@ -163,6 +168,7 @@ static u32 status_code(int st) { // không để lại mã thoát: bị nhân c�
 static void proc_finished(Proc *p, int st) {
     p->code = p->rec && atomic_load(&p->rec->state) == ENDED ? atomic_load(&p->rec->code) : status_code(st);
     atomic_store(&p->done, true);
+    if (p->rec) futex_ring(&p->rec->input_idle, INT_MAX);
     event_set(p->ev);
 }
 static void *proc_watch(void *a) {
@@ -195,6 +201,31 @@ static Proc *proc_get(u64 h) {
     return p;
 }
 static bool is_me(u64 h) { if (h == BAD) return true; Obj *o = handle_get(h, OBJ_PROCESS); obj_put(o); return o == &process_obj; }
+
+void proc_input_idle(void) {
+    u32 zero = 0;
+    if (my_rec && !atomic_load(&my_rec->input_idle) &&
+        atomic_compare_exchange_strong(&my_rec->input_idle, &zero, 1))
+        futex_ring(&my_rec->input_idle, INT_MAX);
+}
+u64 user32_WaitForInputIdle(Cpu *c) {
+    if (is_me(arg(c, 0))) { set_err(c, 1471); return ~0u; }
+    Proc *p = proc_get(arg(c, 0));
+    if (!p) { set_err(c, E_HANDLE); return ~0u; }
+    u32 result = ~0u, ms = U32(1);
+    i64 end = now_ns() + (i64)ms * 1000000;
+    if (!p->rec || p->thread) set_err(c, E_HANDLE);
+    else for (;;) {
+        u32 idle = atomic_load(&p->rec->input_idle);
+        if (idle == 1) { result = 0; break; }
+        if (idle || atomic_load(&p->done)) { set_err(c, 1471); break; }
+        i64 now = now_ns(), until = now + 100000000;
+        if (ms != ~0u && now >= end) { result = 258; break; }
+        futex_sleep(&p->rec->input_idle, 0, ms != ~0u && end < until ? end : until);
+    }
+    obj_put(p->ev);
+    return result;
+}
 
 int proc_list(WinProc *out, int max) { // mọi tiến trình đang sống của ổ C: này, kể cả mình
     char d[PATH_MAX]; int n = 0; bool ok = run_ready(); snprintf(d, sizeof(d), "%s/p", run_dir);
@@ -899,6 +930,7 @@ F(WaitNamedPipeW) { return wait_pipe(c, true); }
 F(PeekNamedPipe) { // dùng được cho cả ống không tên
     File *f = (File *)handle_get(arg(c, 0), OBJ_FILE); void *buf = P(void, 1); u32 cap = U32(2), n = 0, left = 0, err = 0; int avail = 0;
     if (!f) return 0;
+    if (!(f->access & 1)) { obj_put(&f->o); set_err(c, 5); return 0; }
     if (f->pipe) pipe_late(f);
     if (f->fd < 0) err = E_BADPIPE;
     else if (ioctl(f->fd, FIONREAD, &avail)) err = 1;

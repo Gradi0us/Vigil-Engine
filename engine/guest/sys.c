@@ -427,7 +427,60 @@ static void more(void) {
     int seen = 0; GET("dbghelp", BOOL, EnumerateLoadedModulesEx, (HANDLE, void *, void *)); T("EnumerateLoadedModules", EnumerateLoadedModulesEx_p(GetCurrentProcess(), mod_seen, &seen) && seen > 3);
 }
 
+static void state_apis(void) {
+    SetFileApisToOEM();
+    T("AreFileApisANSI sau OEM", !AreFileApisANSI());
+    SetFileApisToANSI();
+    T("AreFileApisANSI sau ANSI", AreFileApisANSI());
+    T("ACP và OEM của engine", GetACP() == CP_UTF8 && GetOEMCP() == CP_UTF8);
+    T("không có debugger", !IsDebuggerPresent());
+    ULONG mode = 2;
+    T("HeapSetInformation LFH", HeapSetInformation(GetProcessHeap(), HeapCompatibilityInformation, &mode, sizeof mode));
+    FAILS("HeapSetInformation thiếu dữ liệu", HeapSetInformation(GetProcessHeap(), HeapCompatibilityInformation, NULL, 0), ERROR_INVALID_PARAMETER);
+    GET("kernelbase", void *, VirtualAlloc2, (HANDLE, void *, SIZE_T, DWORD, DWORD, void *, ULONG));
+    void *page = VirtualAlloc2_p ? VirtualAlloc2_p(NULL, NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE, NULL, 0) : NULL;
+    T("VirtualAlloc2 cấp trang", page != NULL);
+    if (page) {
+        FAILS("VirtualUnlock chưa khóa", VirtualUnlock(page, 1), ERROR_NOT_LOCKED);
+        if (VirtualLock(page, 1)) {
+            T("VirtualUnlock cùng trang", VirtualUnlock((char *)page + 10, 1));
+            FAILS("VirtualUnlock lần hai", VirtualUnlock(page, 1), ERROR_NOT_LOCKED);
+        } else T("hạn mức khóa của máy", GetLastError() == ERROR_WORKING_SET_QUOTA);
+        VirtualFree(page, 0, MEM_RELEASE);
+    }
+    char bytes[40]; WCHAR text7[16];
+    int n = WideCharToMultiByte(CP_UTF7, 0, L"+\u00e9\u0111\u3042", -1, bytes, sizeof bytes, NULL, NULL);
+    T("UTF-7 hai chiều", n > 0 && MultiByteToWideChar(CP_UTF7, 0, bytes, n, text7, 16) == 5 && !lstrcmpW(text7, L"+\u00e9\u0111\u3042"));
+    BOOL used = FALSE;
+    T("WC_NO_BEST_FIT_CHARS", WideCharToMultiByte(932, WC_NO_BEST_FIT_CHARS, L"\u00e9", 1, bytes, sizeof bytes, NULL, &used) == 1 && used && bytes[0] == '?');
+    DWORD pid;
+    FAILS("AllocConsole khi đã gắn", AllocConsole(), ERROR_ACCESS_DENIED);
+    T("FreeConsole", FreeConsole() && !GetConsoleWindow() && !GetConsoleProcessList(&pid, 1));
+    T("AllocConsole gắn lại", AllocConsole() && GetConsoleProcessList(&pid, 1) == 1 && pid == GetCurrentProcessId());
+}
+static void event_apis(void) {
+    HANDLE a = RegisterEventSourceW(NULL, L"VigilTest"), b = RegisterEventSourceW(NULL, L"VigilTest");
+    LPCWSTR text[] = { L"thử" };
+    T("RegisterEventSourceW độc lập", a && b && a != b);
+    T("ReportEventW", ReportEventW(a, EVENTLOG_INFORMATION_TYPE, 0, 7, NULL, 1, 0, text, NULL));
+    T("DeregisterEventSource", DeregisterEventSource(a) && !DeregisterEventSource(a));
+    FAILS("ReportEventW nguồn đã đóng", ReportEventW(a, 1, 0, 0, NULL, 0, 0, NULL, NULL), ERROR_INVALID_HANDLE);
+    T("nguồn còn lại", DeregisterEventSource(b));
+    GET("advapi32", ULONG, EventRegister, (const GUID *, void *, void *, ULONGLONG *));
+    GET("advapi32", ULONG, EventSetInformation, (ULONGLONG, ULONG, void *, ULONG));
+    GET("advapi32", ULONG, EventWriteTransfer, (ULONGLONG, void *, const GUID *, const GUID *, ULONG, void *));
+    GET("advapi32", ULONG, EventUnregister, (ULONGLONG));
+    T("xuất ETW", EventRegister_p && EventSetInformation_p && EventWriteTransfer_p && EventUnregister_p);
+    if (!EventRegister_p || !EventSetInformation_p || !EventWriteTransfer_p || !EventUnregister_p) return;
+    GUID id = { 0x5647, 0, 0, { 0 } }; ULONGLONG reg = 0, desc[2] = { 1, 0 };
+    BYTE traits[] = { 4, 0, 'V', 0 };
+    T("ETW đăng ký", !EventRegister_p(&id, NULL, NULL, &reg) && reg);
+    T("EventSetInformation", !EventSetInformation_p(reg, 2, traits, 4) && EventSetInformation_p(reg, 2, traits, 3) == ERROR_INVALID_PARAMETER);
+    T("EventWriteTransfer", !EventWriteTransfer_p(reg, desc, NULL, NULL, 0, NULL));
+    T("EventUnregister", !EventUnregister_p(reg) && EventWriteTransfer_p(reg, desc, NULL, NULL, 0, NULL) == ERROR_INVALID_HANDLE);
+}
 int main(void) {
+    state_apis(); event_apis();
     memory(); clocks(); environment(); text(); registry(); registry2(); others(); shell(); native(); native2(); loader(); more();
     printf("sys: %d phép thử, %d sai\n", total, bad); return bad;
 }
