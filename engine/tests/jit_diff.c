@@ -3,6 +3,7 @@
 //   jit_diff              chạy hết
 //   jit_diff one TT HẠT [LỆCH]   chạy lại một ca, in từng lệnh (TT là số tiến trình, HẠT là số in ở dòng lỗi, LỆCH là chỗ đặt mã)
 //   jit_diff bench        số lệnh ARM trên mỗi lệnh x86 ở vài vòng lặp nóng
+//   jit_diff iat          gọi qua ô lệch hàng, đổi đích, gỡ mã và lỗi trang
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -784,6 +785,47 @@ static __attribute__((noinline)) int attempt(Cpu *x, bool jit, u8 *hole, int pro
     if (hole && mprotect(hole, page, PROT_READ | PROT_WRITE)) die("không mở lại được trang");
     return got;
 }
+static int iat_calls(void) {
+    int bad = 0, page = getpagesize();
+    u8 *table = code + 65536, *first = code + 3 * 65536, *second = first + 64;
+    static Cpu ref, got;
+    const int offsets[] = { 4, 12, page - 4 };
+    for (size_t i = 0; i < sizeof offsets / sizeof *offsets; i++) {
+        int off = offsets[i];
+        jit_flush(); tso = true;
+        u8 *cell = table + off;
+        p = first; B("\xb8\x11\x00\x00\x00\xc3");
+        p = second; B("\xb8\x22\x00\x00\x00\xc3");
+        start_at = p = code;
+        B("\xff\x15"); b4((i32)(cell - p - 4)); // call [rip+disp]
+        B("\x83\xc0\x01\x90"); put_end();
+        gen_state(); taint = 0; fp = false;
+        base.r[RSP] = (u64)data + MID; set_mxcsr(&base, 0x1f80);
+        for (int k = 0; k < 6; k++) {
+            u64 target = (u64)(k == 2 || k == 3 || k == 5 ? second : first);
+            memcpy(cell, &target, sizeof target);
+            if (k == 3) jit_flush(); // nếu có bản lưu, dựng lại khi ô đã đổi
+            if (k == 5) { second[1]++; jit_drop((u64)second, 6); }
+            ref = got = base;
+            memcpy(data, init, DATA); run_interp(&ref);
+            memcpy(after, data, DATA); memcpy(data, init, DATA);
+            run_jit(&got);
+            if (got.rip != END || got.mxcsr != ref.mxcsr || memcmp(got.x, ref.x, sizeof got.x) ||
+                !compare(&ref, &got, true)) {
+                printf("  IAT lệch %d, lượt %d sai\n", off, k); bad++;
+            }
+        }
+        // Đã nối đích nhưng ô bị cấm đọc: phải vấp ngay tại CALL, trước khi đẩy RIP.
+        got = base; sync_got = -1;
+        u8 *hole = off == page - 4 ? table + page : table;
+        if (!attempt(&got, true, hole, PROT_NONE, page) || sync_got != 1 ||
+            got.rip != base.rip || got.r[RSP] != base.r[RSP] || flags_of(&got) != flags_of(&base)) {
+            printf("  IAT lệch %d sai khi cấm đọc\n", off); bad++;
+        }
+    }
+    tso = false; jit_flush(); code_at = code;
+    return bad;
+}
 static int fill_loops(void) {
     int page = getpagesize();
     if (page < 16384 && getenv("VG_TEST_16K")) page = 16384;
@@ -997,6 +1039,7 @@ int main(int argc, char **argv) {
         if (getenv("TACH")) atomic_store(&vg_opt[OPT_CPU_SPLIT], 1);
         if (!jit_init()) die("jit_init hỏng");
         if (single) {
+            if (!strcmp(argv[1], "iat")) return iat_calls() != 0;
             if (proc == 6 && argc == 4 && !strcmp(argv[3], "trig")) return bench_x87();
             if (!strcmp(argv[1], "bench")) { bench(); return 0; }
             if (argc > 4) code_at += strtoull(argv[4], NULL, 0); // độ lệch của mã trong vùng, khi lỗi phụ thuộc địa chỉ
@@ -1004,6 +1047,7 @@ int main(int argc, char **argv) {
             return 2;
         }
         int bad = 0; u64 n = 0;
+        if (proc == 0) bad += iat_calls();
         if (proc == 0) bad += approx_ops() + barriers() + faults() + fill_loops() + drops() + self_move();
         if (proc < 4) bad += crossing();
         if (proc == 0 || proc == 2) bad += threads();

@@ -71,7 +71,7 @@ int main(int n, char **v) {
     HWND me = make("chinh", 0, 0, 640, 480, RGB(0, 0, 255)); pump(50);
     T("cửa sổ của mình lên mặt bàn", WAIT(at(10, 10) == RGB(0, 0, 255)));
     HANDLE p = start("con"); T("mở tiến trình con", p);
-    HWND h = NULL; T("FindWindow thấy cửa sổ của con", WAIT((h = FindWindowA("vg_ban", "con")) != NULL)); if (!h) goto end;
+    HWND h = NULL; T("FindWindow thấy cửa sổ của con", WAIT((h = FindWindowA("vg_ban", "con")) != NULL && IsWindowVisible(h))); if (!h) goto end; // thấy được trước khi hiện xong
     DWORD pid = 0, tid = GetWindowThreadProcessId(h, &pid); T("GetWindowThreadProcessId", tid && pid == GetProcessId(p));
     RECT r = { 0 }; char s[64]; WCHAR ws[64];
     T("GetWindowRect", GetWindowRect(h, &r) && r.left == 100 && r.top == 100 && r.right == 300 && r.bottom == 250);

@@ -609,7 +609,7 @@ static void branch(u32 x, u64 rip, bool spill) {
 }
 static void jump_cold(u32 x, u64 to) { cold[ncold++] = (Cold){ .site = fwd(x), .what = C_JUMP, .to = to }; }
 enum { LOOK_SHIFT = 19 }; // tests/tra_map.py
-static bool hash_look, dead_reg, sse_logic;
+static bool hash_look, dead_reg, sse_logic, iat_guess;
 static u32 look_slot(u64 rip) { return (hash_look ? rip ^ (rip >> LOOK_SHIFT) : rip) & (LOOK - 1); }
 static void lookup(void) { // mã của rip trong x16 -> x17; trượt thì đi st_look
     if (hash_look) r3s(A_EOR | SF(8), TB, TA, TA, LSR, LOOK_SHIFT);
@@ -1444,6 +1444,7 @@ static bool native(const Insn *i) { // cửa API: gọi thẳng hàm C, không q
 static u32 venc[O_COUNT];
 static bool in_lane(int op);
 static bool readable(u64 a);
+static u64 probe_cell(u64 a);
 // MOV d, s rồi một phép tính trên d: ARM làm được bằng một lệnh ba toán hạng. Lệnh kế không được chạm bộ nhớ, vì nếu nó vấp lỗi thì d phải có giá trị mới
 static bool fuse_mov(const Insn *i) {
     const Insn *n = i + 1;
@@ -1845,11 +1846,12 @@ static bool integer(const Insn *i) {
             if (i->sk == K_M) {
                 int cell = wow_on ? 2 : 3;
                 E = ea(i, cell);
-                // Gọi qua ô ở địa chỉ biết trước, như bảng nhập: đoán đích là thứ đang nằm trong ô. Ô vẫn được đọc lại mỗi lần, và đoán trúng thì
-                // không cần rào sau lượt đọc: những gì đích cần đã thấy được từ lúc dịch
-                if (i->base == NOREG && i->index == NOREG && !i->seg && !(i->disp & (WORD - 1)) && readable(i->a32 ? (u32)i->disp : (u64)i->disp)) guess = cell_read(i->a32 ? (u32)i->disp : (u64)i->disp);
-                if (guess && !readable(guess)) guess = 0;
-                if (guess) mem(0, 1, cell, TA, E); else ld(cell, TA);
+                u64 addr = i->a32 ? (u32)i->disp : (u64)i->disp;
+                bool aligned = !(addr & (WORD - 1));
+                if (i->base == NOREG && i->index == NOREG && !i->seg && (aligned || (call && iat_guess)))
+                    guess = probe_cell(addr);
+                // Ô lệch vẫn đi qua đường đọc có thứ tự và vá SIGBUS như khi không đoán.
+                if (aligned && guess) mem(0, 1, cell, TA, E); else ld(cell, TA);
             } else mov(8, TA, G(i->s));
             if (LO) to_canon();
             if (call) { a = call_push(); if (a) cold[ncold++] = (Cold){ .site = fwd(tbz(false, RAS, 14)), .what = C_FULL }; }
@@ -2670,6 +2672,15 @@ static bool readable(u64 a) {
     if (read(probe_fd[0], &b, 1) != 1) return false;
     page_ok[p & 15] = p + 1;
     return true;
+}
+static u64 probe_cell(u64 a) {
+    u64 v = 0;
+    if (a & (WORD - 1)) {
+        // Chỉ lấy gợi ý trong một trang. Nhờ nhân đọc để lỗi trang không văng ra lúc dịch.
+        if (!iat_guess || (a & 4095) > 4096 - WORD || !readable(a)) return 0;
+        if (write(probe_fd[1], (void *)a, WORD) != WORD || read(probe_fd[0], &v, WORD) != WORD) return 0;
+    } else if (readable(a)) v = cell_read(a);
+    return v && readable(v) ? v : 0;
 }
 static bool seen_bytes(u64 a, u32 n) { // bộ dịch vừa đọc n byte mã ở a
     for (u32 k = 0; k < ncspan; k++) {
@@ -3939,6 +3950,7 @@ bool jit_init(void) {
     }
     dead_reg = opt_on(OPT_CPU_DEADREG); sse_logic = opt_on(OPT_CPU_SSELOGIC);
     hash_look = opt_on(OPT_CPU_LOOKHASH);
+    iat_guess = opt_on(OPT_CPU_IAT);
     lock_light = opt_on(OPT_CPU_LIGHTLOCK);
     lock_fast = lock_light || opt_on(OPT_CPU_LOCK);
     direct = opt_on(OPT_CPU_DIRECT); tsc_self = caps.ecv; // HWCAP2_ECV
@@ -3959,7 +3971,7 @@ bool jit_init(void) {
             opt_unit(OPT_CPU_MAP, "byte ánh xạ");
         }
         u64 o[] = { split, gate_light, vloose, lse, crc, aes, pmull, sha2, rcpc, (u64)tso_mode, (u64)low_off, rcpc2, rcpc3, strict, tidy, cpu_avx, wow_on, opt_on(OPT_CPU_FENCE), opt_on(OPT_CPU_RET), opt_on(OPT_CPU_FUSE), opt_on(OPT_CPU_IDIOM), opt_on(OPT_CPU_X87), direct, tsc_self,
-                    st_exit - (u64)space - (u64)rx, st_look - st_exit, st_help - st_exit, st_helpx - st_exit, st_miss - st_exit, st_full - st_exit, st_native - st_exit, st_native_d3d - st_exit, st_return - st_exit, st_strings_end - st_exit, marks_on, hash_look, dead_reg, sse_logic };
+                    st_exit - (u64)space - (u64)rx, st_look - st_exit, st_help - st_exit, st_helpx - st_exit, st_miss - st_exit, st_full - st_exit, st_native - st_exit, st_native_d3d - st_exit, st_return - st_exit, st_strings_end - st_exit, marks_on, hash_look, dead_reg, sse_logic, iat_guess };
         cache_start(cache_hash(sizeof(Block) + sizeof(Slot) + split, o, sizeof o)); // bản tách cũ thiếu mốc lối phụ
         caching = true; opt_unit(OPT_CPU_CACHE, "lệnh x86");
     }
@@ -4082,7 +4094,13 @@ static Block *revive(u64 rip, RestoreBatch *batch) { // dựng lại khối từ
         const CacheLink *l = &c.link[k];
         if ((u64)l->at + 4 >= c.bytes || (u64)l->site + 4 >= c.bytes || (l->at | l->site) & 3) return NULL;
         to[k] = l->rip;
-        if (l->cell) { if (!readable(l->cell) || !(to[k] = cell_read(l->cell)) || !readable(to[k])) return NULL; }
+        if (l->cell) {
+            // FIX_CELL dùng lần xuất hiện đầu. Mọi nhánh cùng ô phải dùng đúng giá trị đó.
+            u32 j = 0;
+            while (j < k && c.link[j].cell != l->cell) j++;
+            to[k] = j < k ? to[j] : probe_cell(l->cell);
+            if (!to[k]) return NULL;
+        }
     }
     for (u32 k = 0; k < c.nfix; k++) if ((u64)c.fix[k].at + 8 > c.bytes || c.fix[k].at & 3 || (c.fix[k].to & FIX_CELL ? (c.fix[k].to & ~FIX_CELL) >= c.nlink : c.fix[k].to & FIX_IN ? !split || (c.fix[k].to & ~FIX_IN) >= c.bytes : c.fix[k].to >= STUBS)) return NULL;
     if (odd_count(rip, (const Slot *)(c.code + c.slots), c.nslot) > c.odd) return NULL; // lưu rồi mới biết có chỗ lệch hàng: dịch lại, lần này dùng rào ngay

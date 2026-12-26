@@ -64,18 +64,26 @@ fi
 echo "== lõi CPU"
 gcc -std=gnu11 -O2 -o "$T/cpu_diff" tests/cpu_diff.c interp.c x87.c decode.c toi_uu.c $(ls x86_32*.c 2> /dev/null) -lm && { "$T/cpu_diff" > "$T/cpu_diff.txt" 2>&1 && ok "$(tail -1 "$T/cpu_diff.txt")" || no cpu_diff; } &
 P1=$!
-${ARMCC:-aarch64-linux-gnu-gcc} -std=gnu11 -O2 -o "$T/jit_diff" tests/jit_diff.c jit.c $(ls jit_*.c 2> /dev/null) interp.c x87.c decode.c toi_uu.c $(ls x86_32*.c 2> /dev/null) -lm -lpthread && { ${A%% "$OUT"*} "$T/jit_diff" > "$T/jit_diff.txt" 2>&1 && ok "$(tail -1 "$T/jit_diff.txt")" || no jit_diff; } &
+${ARMCC:-aarch64-linux-gnu-gcc} -std=gnu11 -O2 -Wall -Wextra -o "$T/jit_diff" tests/jit_diff.c jit.c $(ls jit_*.c 2> /dev/null) interp.c x87.c decode.c toi_uu.c $(ls x86_32*.c 2> /dev/null) -lm -lpthread && { ${A%% "$OUT"*} "$T/jit_diff" > "$T/jit_diff.txt" 2>&1 && ok "$(tail -1 "$T/jit_diff.txt")" || no jit_diff; } &
 P2=$!
 wait $P1; wait $P2
 echo "x87 host $(uname -m), thời gian QEMU chỉ để thử" > "$T/x87_trig.txt"
 ${A%% "$OUT"*} "$T/jit_diff" one 6 trig >> "$T/x87_trig.txt" 2>&1 && ok "x87 trig: $(tail -1 "$T/x87_trig.txt")" || no x87_trig
 grep -q " 0 sai" "$T/cpu_diff.txt" || fail=1
 grep -q " 0 sai" "$T/jit_diff.txt" || fail=1
+${ARMCC:-aarch64-linux-gnu-gcc} -std=gnu11 -O2 -Wall -Wextra -o "$T/jit_xem" tests/jit_xem.c jit.c jit_*.c interp.c x87.c decode.c toi_uu.c x86_32*.c -lm -lpthread || no jit_xem
+for iat in 0 1; do
+    opts="cpu.iat=$iat,cpu.trabam=1,cpu.cache=0"
+    VIGIL_OPT="$opts" ${A%% "$OUT"*} "$T/jit_diff" iat && ok "CALL IAT $iat" || no "CALL IAT $iat"
+    VIGIL_OPT="$opts" ${A%% "$OUT"*} "$T/jit_xem" --iat > "$T/iat-$iat.txt" && cat "$T/iat-$iat.txt" || no "đếm từ IAT $iat"
+done
+paste "$T/iat-0.txt" "$T/iat-1.txt" | awk 'NF != 6 || $1 != $4 || $3 - $6 != 3 {bad=1} END {exit (bad || NR != 2)}' &&
+    ok "CALL IAT bớt 3 từ ARM" || no "số từ CALL IAT"
 VG_NO_LSE=1 VG_NO_RCPC=1 VG_NO_AES=1 VG_NO_PMULL=1 VG_NO_SHA2=1 VG_NO_CRC32=1 VG_NO_ECV=1 \
     VG_NO_CTR_EL0=1 VG_JIT_DUAL=1 VG_TEST_16K=1 SECS=2 VIGIL_OPT="cpu.cache=0,cpu.l3=1" ${A%% "$OUT"*} "$T/jit_diff" > "$T/jit_base.txt" 2>&1 &&
     grep -q " 0 sai" "$T/jit_base.txt" && ok "JIT ARM cơ bản, ánh xạ kép" || no jit_base
 ${ARMCC:-aarch64-linux-gnu-gcc} -std=gnu11 -O2 -Wall -Wextra -o "$T/jit_split" tests/jit_split.c jit_*.c interp.c x87.c decode.c toi_uu.c x86_32*.c -lm -lpthread && timeout 120 ${A%% "$OUT"*} "$T/jit_split" > "$T/jit_split.txt" 2>&1 && ok "$(tail -1 "$T/jit_split.txt")" || no jit_split
-VIGIL_OPT="cpu.boghi=1;cpu.gopsse=1;cpu.trabam=1" ${A%% "$OUT"*} "$T/jit_diff" > "$T/jit_hot.txt" 2>&1 && ok "jit_diff tối ưu thanh ghi" || no "jit_diff tối ưu thanh ghi"
+VIGIL_OPT="cpu.boghi=1;cpu.gopsse=1;cpu.trabam=1;cpu.iat=1" ${A%% "$OUT"*} "$T/jit_diff" > "$T/jit_hot.txt" 2>&1 && ok "jit_diff tối ưu thanh ghi và IAT" || no "jit_diff tối ưu thanh ghi và IAT"
 TACH=1 VIGIL_OPT=cpu.goc=1 ${A%% "$OUT"*} "$T/jit_diff" > "$T/jit_tach.txt" 2>&1 && ok "tách vùng mã, dịch thẳng lệnh hệ thống: $(tail -1 "$T/jit_tach.txt")" || no "jit_diff tách vùng mã"
 VIGIL_OPT=cpu.nha=0,cpu.vecto=1 ${A%% "$OUT"*} "$T/jit_diff" > "$T/jit_rao.txt" 2>&1 && ok "ghi bằng rào: $(tail -1 "$T/jit_rao.txt")" || no "jit_diff ghi bằng rào"
 VG_TSO_STRICT=1 ${A%% "$OUT"*} "$T/jit_diff" > "$T/jit_chat.txt" 2>&1 && ok "rào mọi chỗ: $(tail -1 "$T/jit_chat.txt")" || no "jit_diff rào mọi chỗ"

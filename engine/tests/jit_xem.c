@@ -29,7 +29,35 @@ void *pe_dir(Module *m, int k, u32 *n) {
     *n = at32(d + 4);
     return *n ? base + at32(d) : NULL;
 }
+static int iat_words(void) {
+    // Ô nhập đã được điền như lúc chạy, thay vì RVA tên hàm trong PE trên đĩa.
+    static _Alignas(16) u8 sample[256] = {
+        0x48,0x83,0xec,0x28, 0x48,0x83,0xc1,8, 0xff,0x15,0,0,0,0,
+        0x31,0xc0, 0x48,0x83,0xc4,0x28, 0xc3
+    };
+    u64 target = (u64)(sample + 224);
+    sample[224] = 0xc3;
+    decode_init();
+    if (!jit_init()) die("không có bộ dịch");
+    tso = true;
+    for (int off = 4; off <= 12; off += 8) {
+        jit_flush();
+        i32 disp = 128 + off - 14;
+        memcpy(sample + 10, &disp, 4);
+        memcpy(sample + 128 + off, &target, 8);
+        const u32 *w = jit_block((u64)sample);
+        if (!w || jit_hot_words <= 2) return 1;
+        bool ordered = false;
+        for (u32 k = 0; k + 2 < jit_hot_words; k++)
+            ordered |= w[k] == 0xd50339bf || (w[k] & 0xfffffc1f) == 0xf8bfc010 ||
+                       (w[k] & 0xffe00c1f) == 0xd9400010; // DMB ISHLD hoặc LDAPR/LDAPUR x16
+        if (!ordered) return 1;
+        printf("IAT+%d cpu.iat=%d %u\n", off, (int)opt_on(OPT_CPU_IAT), jit_hot_words - 2);
+    }
+    return 0;
+}
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--iat")) return iat_words();
     FILE *f = argc > 2 ? fopen(argv[1], "rb") : NULL, *list = argc > 2 ? fopen(argv[2], "r") : NULL;
     if (!f || !list) die("jit_xem <exe> <danh sách RIP>");
     static u8 head[4096];
