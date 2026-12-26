@@ -235,7 +235,8 @@ F(MsiCloseAllHandles) { log_api("MSI: MsiCloseAllHandles (chua ho tro)"); return
 F(MsiGetLastErrorRecord) { log_api("MSI: MsiGetLastErrorRecord (chua ho tro)"); return 0; }
 F(MsiDatabaseCommit) { log_api("MSI: MsiDatabaseCommit (chua ho tro)"); return 1627; }
 F(MsiGetLanguage) { log_api("MSI: MsiGetLanguage (chua ho tro)"); return 0; }
-F(MsiGetMode) { log_api("MSI: MsiGetMode (chua ho tro)"); return 0; }
+extern u64 ms_get_mode(u32,u32);
+F(MsiGetMode) { return ms_get_mode(U32(0),U32(1)); }
 F(MsiProcessMessage) { log_api("MSI: MsiProcessMessage (chua ho tro)"); return ~0ull; }
 F(MsiSetMode) { log_api("MSI: MsiSetMode (chua ho tro)"); return 6; }
 static _Atomic u64 msi_cb; F(MsiSetExternalUIA) { return atomic_exchange(&msi_cb, arg(c, 0)); } F(MsiSetExternalUIW) { return atomic_exchange(&msi_cb, arg(c, 0)); } F(MsiSetExternalUIRecord) { if (P(u64, 3)) *P(u64, 3) = 0; return 0; }

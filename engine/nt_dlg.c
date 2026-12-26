@@ -103,7 +103,7 @@ static u64 dialog_proc(u32 h, u32 msg, u64 wp, u64 lp, bool uni) {
     if (!w) return 0;
     if (!d) { gui_lock(); if (!w->dlg) w->dlg = calloc(1, sizeof(Dlg)); d = w->dlg; if (d) d->uni = w->uni; gui_unlock(); if (!d) return 0; } // lớp riêng của chương trình gọi DefDlgProc
     u64 *res = dlg_slot(h, 0), r = 0;
-    if (d->native) { if ((r = d->native(h, msg, wp, lp))) return r == 1 || dlg_owns_msg(msg) ? r : 0; }
+    if (d->native) { if ((r = d->native(h, msg, wp, lp))) return r == 1 || msg == 0x476 || dlg_owns_msg(msg) ? r : 0; }
     else {
         const u64 proc = dlg_slot(h, 8) ? *dlg_slot(h, 8) : 0;
         if (res) *res = 0;
@@ -338,6 +338,8 @@ static i64 own_run(u32 h, u32 owner) {
     if (was && win_get(owner) && active != win_get(owner)) activate(owner, false);
     return r;
 }
+
+#include "nt_propertysheet.h"
 
 // ==== hộp thông báo ====
 typedef struct { u32 id; const u16 *text; } BoxButton;

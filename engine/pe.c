@@ -93,6 +93,7 @@ static Slot *slot_named(const char *dll, size_t dn, const char *name) {
 #undef IS
     return NULL;
 }
+static int add_aliases(const char **out, int n, int max);
 int api_dlls(const char **out, int max) { // tên các DLL có trong bảng, không lặp
     int n = 0; const char *last = "";
     for (int k = 0; k < TABLES; k++) for (const Api *a = tables[k]; a && a->name; a++) {
@@ -100,7 +101,7 @@ int api_dlls(const char **out, int max) { // tên các DLL có trong bảng, kh�
         last = a->dll; int i = 0; while (i < n && strcmp(out[i], last)) i++;
         if (i == n && n < max) out[n++] = last;
     }
-    return n;
+    return add_aliases(out, n, max);
 }
 static void index_tables(void) {
     u32 n = 0, cap = 1024;
@@ -193,6 +194,14 @@ static const char *const alias[][2] = {
     { "shcore", "shcore shlwapi shell32" }, { "windows.storage", "shell32" }, { "winmmbase", "winmm" }, { "dbgcore", "dbgcore dbghelp" }, { "userenv", "userenv" }, { "cfgmgr32", "cfgmgr32" }, { "powrprof", "powrprof" }, { "avrt", "avrt" }, { "wsock32", "wsock32 ws2_32" },
     { "d3d10_1", "d3d10_1" }, { "dstoragecore", "dstorage" }, { "netutils", "netapi32" }, { "srvcli", "netapi32" }, { "wkscli", "netapi32" }, { "samcli", "netapi32" }, { "logoncli", "netapi32" }, { "devobj", "cfgmgr32 setupapi" },
 };
+static int add_aliases(const char **out, int n, int max) {
+    for (size_t k = 0; k < sizeof alias / sizeof *alias && n < max; k++) {
+        int i = 0;
+        while (i < n && strcmp(out[i], alias[k][0])) i++;
+        if (i == n) out[n++] = alias[k][0];
+    }
+    return n;
+}
 static const char *builtin_keys(const char *bare) { // NULL nếu engine không có DLL đó. bare: viết thường, không đuôi
     for (size_t k = 0; k < sizeof(alias) / sizeof(*alias); k++) if (!strcmp(alias[k][0], bare)) return alias[k][1];
     for (int k = 0; k < TABLES; k++) for (const Api *a = tables[k]; a && a->name; a++) if (!strcmp(a->dll, bare)) return a->dll;
@@ -514,7 +523,7 @@ static pthread_mutex_t dir_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static bool file_exists(const char *p) { struct stat s; return !stat(p, &s) && S_ISREG(s.st_mode); }
 bool pe_stub_file(const char *host); // nt_core.c: tệp đại diện của DLL tích hợp, chỉ để chương trình nhìn thấy
-static bool real_file(const char *p) { const char *d = strrchr(p, '/'); return file_exists(p) && !(d && d - p > 8 && !strncasecmp(d - 8, "system32", 8) && pe_stub_file(p)); }
+static bool real_file(const char *p) { const char *d = strrchr(p, '/'); return file_exists(p) && !(d && d - p > 8 && (!strncasecmp(d - 8, "system32", 8) || !strncasecmp(d - 8, "syswow64", 8)) && pe_stub_file(p)); }
 static bool file_in(const char *dir, const char *file, char *host, size_t cap) { // dir kiểu Windows, có hay không có \ ở cuối
     char t[4096]; size_t n = strlen(dir);
     if (n + strlen(file) + 2 > sizeof(t)) return false;
@@ -1281,6 +1290,26 @@ static bool res_step(Module *m, u64 dir, u64 want, bool w, u64 *out) {
     for (int k = 0; k < n && !ok; k++) { u8 *e = res_at(m, dir + 16 + 8 * (u64)k, 8); if (res_same(m, rd32(e), want, text, len)) { *out = rd32(e + 4) & 0x7fffffff; ok = true; } }
     free(own);
     return ok;
+}
+const u8 *exe_manifest(u32 *size);
+const u8 *exe_manifest(u32 *size) {
+    Module *m = main_module;
+    u64 dir;
+    if (!m || !res_step(m, 0, 24, true, &dir) || !res_step(m, dir, 1, true, &dir) ||
+        res_count(m, dir) < 1) return NULL;
+    u8 *leaf = res_at(m, rd32(res_at(m, dir + 16, 8) + 4) & 0x7fffffff, 16);
+    if (!leaf) return NULL;
+    *size = rd32(leaf + 4);
+    return at_rva(m, rd32(leaf), *size);
+}
+bool embedded_x64(const char *name);
+bool embedded_x64(const char *name) {
+    u32 size = 0;
+    return pe_nhung && pe_nhung(name, &size) && size;
+}
+bool system_builtin(const char *name);
+bool system_builtin(const char *name) {
+    return dll_policy(name) != USE_NOTHING && builtin_keys(name) != NULL;
 }
 static u64 find_resource(Cpu *c, u64 type, u64 name, u32 lang, bool w) {
     Module *m = module_handle(arg(c, 0)); u64 d;

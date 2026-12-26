@@ -382,7 +382,6 @@ FWD(comctl32, DrawStatusText, "comctl32", DrawStatusTextA, 4)
 FWD(comctl32, PropertySheet, "comctl32", PropertySheetA, 1)
 FWD(comctl32, CreatePropertySheetPage, "comctl32", CreatePropertySheetPageA, 1)
 FWD(comctl32, ImageList_LoadImage, "comctl32", ImageList_LoadImageA, 7)
-W(comctl32, DestroyPropertySheetPage) { return arg(c, 0) != 0; }
 W(comctl32, DllGetVersion) { u32 *v = P(u32, 0); if (!v || v[0] < 20) return E_INVALIDARG; v[1] = 6; v[2] = 16; v[3] = 19041; v[4] = 2; if (v[0] >= 32) { v[5] = 0; *(u64 *)(void *)(v + 6) = 6ull << 48 | 16ull << 32 | 19041ull << 16; } return 0; }
 W(comctl32, GetMUILanguage) { return WIN("kernel32", "GetUserDefaultUILanguage", 0); }
 W(comctl32, InitMUILanguage) { return 0; }

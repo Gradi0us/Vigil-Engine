@@ -104,6 +104,17 @@ int main(void) {
     size_t n = sample(bytes, 512);
     T(save(path, bytes, n));
     sql(path);
+    MSIHANDLE db=0;
+    T(!MsiOpenDatabaseA(path,MSIDBOPEN_TRANSACT,&db));
+    T(MsiDatabaseApplyTransformA(db,path,0)==ERROR_INSTALL_TRANSFORM_FAILURE);
+    MsiCloseHandle(db);
+    MSIHANDLE session=0;
+    T(!MsiOpenPackageA(path,&session));
+    T(!MsiDoActionA(session,"FindRelatedProducts"));
+    T(!MsiDoActionA(session,"InstallInitialize"));
+    T(!MsiDoActionA(session,"InstallExecute"));
+    T(!MsiDoActionA(session,"InstallFinalize"));
+    MsiCloseHandle(session);
     MsiSetInternalUI(INSTALLUILEVEL_NONE, NULL);
     T(MsiInstallProductA(path, "FAIL=1") == 1603);
     T(missing(file) && missing(link) && missing(dir) && value(NULL));

@@ -12,6 +12,15 @@
 #include <rpc.h>
 #include <stdio.h>
 #include <math.h>
+#include <wchar.h>
+
+// Một số bản shlwapi.h bỏ hai macro của objidl.h.
+#ifndef IStream_Read
+#define IStream_Read(s,p,n,r) ((s)->lpVtbl->Read((s),(p),(n),(r)))
+#endif
+#ifndef IStream_Write
+#define IStream_Write(s,p,n,r) ((s)->lpVtbl->Write((s),(p),(n),(r)))
+#endif
 
 static int ran, bad;
 static void check(const char *name, int ok) { ran++; if (!ok) { bad++; printf("SAI  %s (lỗi %lu)\n", name, GetLastError()); } }
@@ -197,7 +206,95 @@ static void t_shell(void) { // thanh tác vụ, hộp chọn tệp, WMI, usp10, 
     char a[32]; POINT p; check("DragQueryFile", DragQueryFileW((HDROP)h, 0xffffffff, NULL, 0) == 2 && DragQueryFileW((HDROP)h, 1, NULL, 0) == 10 && DragQueryFileA((HDROP)h, 1, a, 32) == 10 && !strcmp(a, "C:\\b c.txt") && DragQueryPoint((HDROP)h, &p) && p.x == 7); DragFinish((HDROP)h);
 }
 
-int main(void) {
-    SetConsoleOutputCP(CP_UTF8); t_factory(); t_guid(); t_stream(); t_variant(); t_number(); t_array(); t_link(); t_winrt(); t_misc(); t_shell(); CoUninitialize();
+static HRESULT WINAPI twice(void *obj,LONG x,LONG *out) {
+    (void)obj; *out=x*2; return S_OK;
+}
+static void t_typelib(void) {
+    DWORD data[160]={0},*dir=data+22,*info=data+82,*f=data+136;
+    memcpy(data,"MSFT",4); data[1]=0x10002; data[5]=0x43; data[6]=1; data[8]=1;
+    dir[0]=328; dir[1]=100; dir[20]=428; dir[21]=48;
+    dir[28]=476; dir[29]=56; dir[36]=532; dir[37]=8;
+    info[0]=TKIND_INTERFACE; info[1]=540; info[6]=1; info[11]=24; info[13]=16;
+    memcpy(data+107,&CLSID_Counter,16); memcpy(data+113,&CLSID_Git,16);
+    data[121]=3; memcpy(data+122,"Lib",3);
+    data[125]=4; memcpy(data+126,"Test",4);
+    data[129]=5; memcpy(data+130,"Twice",5);
+    data[133]=VT_PTR; data[134]=0x80030003; data[135]=48;
+    f[0]=48; f[1]=0x80190019; f[3]=24; f[4]=0x409; f[5]=2;
+    f[6]=0x80030003; f[8]=1; f[11]=10; f[12]=42; f[13]=32;
+    WCHAR path[300];
+    swprintf(path,300,L"vigil-%lu.tlb",GetCurrentProcessId());
+    HANDLE h=CreateFileW(path,GENERIC_WRITE,0,NULL,CREATE_NEW,0,NULL);
+    if (h==INVALID_HANDLE_VALUE) { check("create tlb",0); return; }
+    DWORD n=0;
+    check("write tlb",WriteFile(h,data,sizeof data,&n,NULL) && n==sizeof data);
+    CloseHandle(h);
+    ITypeLib *lib=NULL;
+    check("MSFT",LoadTypeLibEx(path,REGKIND_NONE,&lib)==S_OK && lib && ITypeLib_GetTypeInfoCount(lib)==1);
+    if (lib) {
+        ITypeInfo *t=NULL;
+        check("type GUID",ITypeLib_GetTypeInfoOfGuid(lib,&CLSID_Git,&t)==S_OK && t);
+        if (t) {
+            LPOLESTR name=L"twice"; DISPID id=0;
+            check("DispGetIDs",DispGetIDsOfNames(t,&name,1,&id)==S_OK && id==42);
+            void *vt[]={NULL,NULL,NULL,(void *)twice},**obj=vt;
+            VARIANT v,r; VariantInit(&v); VariantInit(&r); V_VT(&v)=VT_I4; V_I4(&v)=21;
+            DISPPARAMS d={&v,NULL,1,0};
+            check("DispInvoke",DispInvoke(&obj,t,id,DISPATCH_METHOD,&d,&r,NULL,NULL)==S_OK && V_VT(&r)==VT_I4 && V_I4(&r)==42);
+            VariantClear(&r); ITypeInfo_Release(t);
+        }
+        ITypeLib_Release(lib);
+    }
+    h=CreateFileW(path,GENERIC_WRITE,0,NULL,TRUNCATE_EXISTING,0,NULL);
+    if (h!=INVALID_HANDLE_VALUE) {
+        WriteFile(h,data,550,&n,NULL); CloseHandle(h); lib=NULL;
+        check("truncated MSFT",LoadTypeLibEx(path,REGKIND_NONE,&lib)==TYPE_E_CANTLOADLIBRARY && !lib);
+        if (lib) ITypeLib_Release(lib);
+    }
+    DeleteFileW(path);
+}
+static void t_local(void) {
+    DWORD cookie=0;
+    IMoniker *m=NULL;
+    LPOLESTR display=NULL;
+    check("file moniker",SUCCEEDED(CreateFileMoniker(L"C:\\test.txt",&m)) && m &&
+        SUCCEEDED(IMoniker_GetDisplayName(m,NULL,NULL,&display)) && display && !wcscmp(display,L"C:\\test.txt"));
+    CoTaskMemFree(display);
+    if (m) IMoniker_Release(m);
+    if (FAILED(CoRegisterClassObject(&CLSID_Counter,(IUnknown *)&fac,CLSCTX_LOCAL_SERVER,REGCLS_MULTIPLEUSE,&cookie))) {
+        check("local register",0); return;
+    }
+    IClassFactory *f=NULL;
+    m=NULL;
+    check("class moniker",SUCCEEDED(CreateClassMoniker(&CLSID_Counter,&m)) && m &&
+        SUCCEEDED(BindMoniker(m,0,&IID_IClassFactory,(void **)&f)) && f);
+    if (f) IClassFactory_Release(f);
+    if (m) IMoniker_Release(m);
+    char exe[1024],line[1100];
+    STARTUPINFOA si={0}; si.cb=sizeof si;
+    PROCESS_INFORMATION pi={0};
+    GetModuleFileNameA(NULL,exe,sizeof exe);
+    snprintf(line,sizeof line,"\"%s\" rpc-client",exe);
+    DWORD code=1;
+    if (CreateProcessA(exe,line,NULL,NULL,FALSE,0,NULL,NULL,&si,&pi)) {
+        if (WaitForSingleObject(pi.hProcess,20000)==WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess,&code);
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    }
+    check("COM local process",!code && !live);
+    CoRevokeClassObject(cookie);
+}
+int main(int argc,char **argv) {
+    if (argc>1 && !strcmp(argv[1],"typelib")) {
+        CoInitialize(NULL); t_typelib(); CoUninitialize(); return bad!=0;
+    }
+    if (argc>1 && !strcmp(argv[1],"rpc-client")) {
+        CoInitialize(NULL);
+        IUnknown *u=NULL;
+        HRESULT hr=CoCreateInstance(&CLSID_Counter,NULL,CLSCTX_LOCAL_SERVER,&IID_IUnknown,(void **)&u);
+        if (u) IUnknown_Release(u);
+        CoUninitialize();
+        return FAILED(hr)||!u;
+    }
+    SetConsoleOutputCP(CP_UTF8); t_factory(); t_local(); t_guid(); t_stream(); t_variant(); t_number(); t_array(); t_link(); t_winrt(); t_misc(); t_shell(); CoUninitialize();
     printf("com: %d phép thử, %d sai\n", ran, bad); return bad != 0;
 }

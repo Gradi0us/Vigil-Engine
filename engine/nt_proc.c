@@ -131,6 +131,8 @@ void proc_begin(void) {
     while (!atomic_load(&my_rec->go)) futex_sleep(&my_rec->go, 0, -1);
 }
 void proc_end(u32 code) { // ngay trước _exit
+    extern void svc_shutdown(void);
+    svc_shutdown();
     if (!my_rec) return;
     u32 s = RUNNING;
     if (atomic_compare_exchange_strong(&my_rec->state, &s, ENDED) || !s) { atomic_store(&my_rec->code, code); atomic_store(&my_rec->died, now_ft()); atomic_store(&my_rec->state, ENDED); }

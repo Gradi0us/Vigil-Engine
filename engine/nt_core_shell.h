@@ -181,7 +181,7 @@ F(IUnknown_QueryService) { if (P(u64, 3)) *P(u64, 3) = 0; return 0x80004002u; }
 F(ConnectToConnectionPoint) { if (P(u64, 4)) *P(u64, 4) = 0; return 0x80004002u; }
 F(ColorHLSToRGB) { double h = (U32(0) & 0xffff) / 240.0, l = (U32(1) & 0xffff) / 240.0, s = (U32(2) & 0xffff) / 240.0, q = l <= 0.5 ? l * (1 + s) : l + s - l * s, p = 2 * l - q; u32 v = 0; for (int i = 0; i < 3; i++) { double t = h + (1 - i) / 3.0; t -= floor(t); double x = s == 0 ? l : t < 1 / 6.0 ? p + (q - p) * 6 * t : t < 0.5 ? q : t < 2 / 3.0 ? p + (q - p) * (2 / 3.0 - t) * 6 : p; v |= (u32)(x * 255 + 0.5) << (8 * i); } return v; }
 F(ColorRGBToHLS) { u32 v = U32(0); double r = (v & 255) / 255.0, g = (v >> 8 & 255) / 255.0, b = (v >> 16 & 255) / 255.0, mx = fmax(r, fmax(g, b)), mn = fmin(r, fmin(g, b)), l = (mx + mn) / 2, s = 0, h = 2 / 3.0, d = mx - mn; if (d > 0) { s = l <= 0.5 ? d / (mx + mn) : d / (2 - mx - mn); h = mx == r ? (g - b) / d : mx == g ? 2 + (b - r) / d : 4 + (r - g) / d; h /= 6; if (h < 0) h += 1; } *P(u16, 1) = (u16)(h * 240 + 0.5); *P(u16, 2) = (u16)(l * 240 + 0.5); *P(u16, 3) = (u16)(s * 240 + 0.5); return 0; }
-F(DllGetVersion) { u32 *v = P(u32, 0); if (v[0] < 20) return 0x80070057u; v[1] = 10; v[2] = 0; v[3] = 19041; v[4] = 2; return 0; }
+F(DllGetVersion) { u32 *v = P(u32, 0); if (v[0] < 20) return 0x80070057u; v[1] = 10; v[2] = 0; v[3] = WIN_BUILD; v[4] = 2; return 0; }
 static u64 assoc_text(Cpu *c, u32 what, const char *a, void *out, u32 *n, bool w) { // 1 lệnh, 2 tệp chạy, 3 tên loại, 4 tên thân thiện
     char k[600], id[300]; snprintf(k, sizeof k, "0 %.250s", a); char *cls = a[0] == '.' ? reg_text(k, NULL) : NULL, *v = NULL; snprintf(id, sizeof id, "%s", cls ? cls : a); free(cls);
     if (what == 1 || what == 2) { snprintf(k, sizeof k, "0 %s\\shell\\open\\command", id); v = reg_text(k, NULL); if (v && what == 2) { char *t = v; if (*t == '"') { t++; t[strcspn(t, "\"")] = 0; } else t[strcspn(t, " ")] = 0; memmove(v, t, strlen(t) + 1); } } else if (what == 3) { snprintf(k, sizeof k, "0 %s", id); v = reg_text(k, NULL); }
@@ -409,7 +409,7 @@ F(MiniDumpWriteDump) {
     int fd = handle_fd(arg(c, 2)); void *info = P(void, 4); if (fd < 0) return fail(c, 0x80070006u);
     enum { STREAMS = 5 }; Dump d = { 0 }; u32 dir = dump_put(&d, NULL, 32 + 12 * STREAMS) + 32, k = 0;
 #define STREAM(type, at, len) do { u32 v_[3] = { type, len, at }; memcpy(d.b + dir + 12 * k++, v_, 12); } while (0)
-    u8 sys[56] = { 9, 0, 6 }; sys[6] = (u8)sysconf(_SC_NPROCESSORS_ONLN); sys[7] = 1; { u32 v[5] = { 10, 0, 19045, 2, 0 }; memcpy(sys + 8, v, 20); } u32 csd = dump_name(&d, ""); memcpy(sys + 24, &csd, 4); u32 at = dump_put(&d, sys, 56); STREAM(7, at, 56);
+    u8 sys[56] = { 9, 0, 6 }; sys[6] = (u8)sysconf(_SC_NPROCESSORS_ONLN); sys[7] = 1; { u32 v[5] = { 10, 0, WIN_BUILD, 2, 0 }; memcpy(sys + 8, v, 20); } u32 csd = dump_name(&d, ""); memcpy(sys + 24, &csd, 4); u32 at = dump_put(&d, sys, 56); STREAM(7, at, 56);
     u32 n = 0; for (Module *m = modules; m; m = m->next) n++;
     u32 list = dump_put(&d, NULL, 8 + 108 * (size_t)n), i = 0; memcpy(d.b + list + 4, &n, 4); // danh sách bắt đầu ở +4 để phần tử thẳng hàng 8
     for (Module *m = modules; m && i < n; m = m->next, i++) { u8 e[108] = { 0 }; const u8 *b = (const u8 *)m->base; u32 stamp, size = (u32)m->size, name = dump_name(&d, m->path); memcpy(&stamp, b + *(const u32 *)(const void *)(b + 60) + 8, 4); memcpy(e, &m->base, 8); memcpy(e + 8, &size, 4); memcpy(e + 16, &stamp, 4); memcpy(e + 20, &name, 4); memcpy(d.b + list + 8 + 108 * (size_t)i, e, 108); }
@@ -440,24 +440,62 @@ F(EnumerateLoadedModules64) { for (Module *m = modules, *n; m; m = n) { n = m->n
 bool pe_stub_file(const char *host) { char b[sizeof STUB_MARK]; int fd = open(host, O_RDONLY | O_CLOEXEC); if (fd < 0) return false; bool r = pread(fd, b, sizeof b, 0x40) == (ssize_t)sizeof b && !memcmp(b, STUB_MARK, sizeof b); close(fd); return r; }
 static u32 ver_node(u8 *b, u32 at, const char *key, const void *val, u32 bytes, u16 vlen, u16 type, u32 *head) { u16 k[64]; u32 n = (u32)a2w(key, -1, k, 64) + 1; *head = at; memcpy(b + at + 2, &vlen, 2); memcpy(b + at + 4, &type, 2); memcpy(b + at + 6, k, 2 * n); at = (at + 6 + 2 * n + 3) & ~3u; if (bytes) memcpy(b + at, val, bytes); return at + bytes; }
 static void ver_end(u8 *b, u32 head, u32 at) { u16 n = (u16)(at - head); memcpy(b + head, &n, 2); }
-static u32 ver_blob(u8 *b, const char *file, const char *desc) { // VS_VERSIONINFO 10.0.19041.3636, đúng kiểu DLL hệ thống
-    static const u32 fixed[13] = { 0xFEEF04BD, 0x10000, 0x000A0000, 0x4A610E34, 0x000A0000, 0x4A610E34, 0x3F, 0, 0x40004, 2, 0, 0, 0 }; u32 root, sfi, tab, one, var, at = ver_node(b, 0, "VS_VERSION_INFO", fixed, 52, 52, 0, &root); at = ver_node(b, (at + 3) & ~3u, "StringFileInfo", NULL, 0, 0, 1, &sfi); at = ver_node(b, (at + 3) & ~3u, "040904B0", NULL, 0, 0, 1, &tab);
-    const char *kv[][2] = { { "CompanyName", "Microsoft Corporation" }, { "FileDescription", desc }, { "FileVersion", "10.0.19041.3636 (WinBuild.160101.0800)" }, { "InternalName", file }, { "OriginalFilename", file }, { "ProductName", "Microsoft\xC2\xAE Windows\xC2\xAE Operating System" }, { "ProductVersion", "10.0.19041.3636" } };
+static u32 ver_blob(u8 *b, const char *file, const char *desc) { // VS_VERSIONINFO 10.0.19045.5011, đúng kiểu DLL hệ thống
+    static const u32 fixed[13] = { 0xFEEF04BD, 0x10000, 0x000A0000, (WIN_BUILD << 16) | WIN_UBR, 0x000A0000, (WIN_BUILD << 16) | WIN_UBR, 0x3F, 0, 0x40004, 2, 0, 0, 0 }; u32 root, sfi, tab, one, var, at = ver_node(b, 0, "VS_VERSION_INFO", fixed, 52, 52, 0, &root); at = ver_node(b, (at + 3) & ~3u, "StringFileInfo", NULL, 0, 0, 1, &sfi); at = ver_node(b, (at + 3) & ~3u, "040904B0", NULL, 0, 0, 1, &tab);
+    const char *kv[][2] = { { "CompanyName", "Microsoft Corporation" }, { "FileDescription", desc }, { "FileVersion", WIN_VERSION " (WinBuild.160101.0800)" }, { "InternalName", file }, { "OriginalFilename", file }, { "ProductName", "Microsoft\xC2\xAE Windows\xC2\xAE Operating System" }, { "ProductVersion", WIN_VERSION } };
     for (int i = 0; i < 7; i++) { u16 t[128]; u32 n = (u32)a2w(kv[i][1], -1, t, 128) + 1; at = ver_node(b, (at + 3) & ~3u, kv[i][0], t, 2 * n, (u16)n, 1, &one); ver_end(b, one, at); } ver_end(b, tab, at); ver_end(b, sfi, at); u32 tr = 0x04B00409; at = ver_node(b, (at + 3) & ~3u, "VarFileInfo", NULL, 0, 0, 1, &var); at = ver_node(b, (at + 3) & ~3u, "Translation", &tr, 4, 4, 0, &one); ver_end(b, one, at); ver_end(b, var, at); ver_end(b, root, at); return at;
 }
-static void stub_write(const char *dir, const char *file) {
-    char h[PMAX], tmp[PMAX + 16]; snprintf(h, sizeof h, "%s/%s", dir, file); if (!access(h, F_OK)) return;
-    u8 *b = calloc(1, 0x1000); u32 *d = (u32 *)(void *)b; memcpy(b, "MZ", 2); d[15] = 0x80; memcpy(b + 0x40, STUB_MARK, sizeof STUB_MARK); u32 n = ver_blob(b + 0x258, file, "Windows system module");
+static bool stub_write(const char *dir, const char *file, bool x86) {
+    char h[PMAX], tmp[PMAX + 16]; snprintf(h, sizeof h, "%s/%s", dir, file); if (!access(h, F_OK) && !pe_stub_file(h)) return true;
+    u8 *b = calloc(1, 0x1000); if (!b) return false; u32 *d = (u32 *)(void *)b; memcpy(b, "MZ", 2); d[15] = 0x80; memcpy(b + 0x40, STUB_MARK, sizeof STUB_MARK); u32 n = ver_blob(b + 0x258, file, "Windows system module");
     d[32] = 0x4550; u16 coff[2] = { 0x8664, 1 }; memcpy(b + 0x84, coff, 4); u16 opt[2] = { 240, 0x2022 }; memcpy(b + 0x94, opt, 4); u8 *o = b + 0x98; u16 magic = 0x20B; memcpy(o, &magic, 2); u64 base = 0x180000000ull; memcpy(o + 24, &base, 8); u32 v[] = { 0x1000, 0x200 }; memcpy(o + 32, v, 8); u16 os[] = { 10, 0, 10, 0, 10, 0 }; memcpy(o + 40, os, 12); u32 z[] = { 0, 0x2000, 0x200, 0 }; memcpy(o + 52, z, 16); u16 sub[] = { 3, 0x160 }; memcpy(o + 68, sub, 4); u32 dirs = 16; memcpy(o + 108, &dirs, 4); u32 rs[] = { 0x1000, 0x58 + n }; memcpy(o + 112 + 16, rs, 8);
-    u8 *s = b + 0x188; memcpy(s, ".rsrc", 5); u32 sec[] = { 0x58 + n, 0x1000, (0x58 + n + 0x1ff) & ~0x1ffu, 0x200 }; memcpy(s + 8, sec, 16); u32 ch = 0x40000040; memcpy(s + 36, &ch, 4);
+    if (x86) {
+        // PE32 có ImageBase 32 bit và bảng thư mục sớm hơn 16 byte.
+        coff[0] = 0x14c; opt[0] = 224; opt[1] = 0x2102; magic = 0x10b;
+        memcpy(b + 0x84, coff, 4); memcpy(b + 0x94, opt, 4); memcpy(o, &magic, 2);
+        u32 image[2] = {0x1000, 0x10000000};
+        memcpy(o + 24, image, 8);
+        memset(o + 92, 0, 48);
+        memcpy(o + 92, &dirs, 4); memcpy(o + 112, rs, 8);
+    }
+    u8 *s = o + opt[0]; memcpy(s, ".rsrc", 5); u32 sec[] = { 0x58 + n, 0x1000, (0x58 + n + 0x1ff) & ~0x1ffu, 0x200 }; memcpy(s + 8, sec, 16); u32 ch = 0x40000040; memcpy(s + 36, &ch, 4);
     u32 *r = (u32 *)(void *)(b + 0x200); r[3] = 1u << 16; r[4] = 16; r[5] = 0x80000018; r[9] = 1u << 16; r[10] = 1; r[11] = 0x80000030; r[15] = 1u << 16; r[16] = 0x409; r[17] = 0x48; r[18] = 0x1058; r[19] = n;
-    u32 all = 0x200 + sec[2]; snprintf(tmp, sizeof tmp, "%s.%d", h, (int)getpid()); int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644); if (fd >= 0) { bool ok = write(fd, b, all) == (ssize_t)all; close(fd); if (!ok || rename(tmp, h)) unlink(tmp); } free(b);
+    u32 all = 0x200 + sec[2]; snprintf(tmp, sizeof tmp, "%s.%d", h, (int)getpid()); int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+    bool ok = false;
+    if (fd >= 0) {
+        ok = write(fd, b, all) == (ssize_t)all;
+        close(fd);
+        if (ok) ok = !rename(tmp, h);
+        if (!ok) unlink(tmp);
+    }
+    free(b);
+    return ok;
 }
 int api_dlls(const char **out, int max); // pe.c
 static void stubs_make(void) {
-    char d[PMAX], mark[PMAX + 32]; const char *v[256]; snprintf(d, sizeof d, "%s/Windows/System32", vg_root); int n = api_dlls(v, 256); u32 sum = 2166136261u; for (int i = 0; i < n; i++) for (const char *p = v[i]; *p; p++) sum = (sum ^ (u8)*p) * 16777619u; snprintf(mark, sizeof mark, "%s/vigil-%08x.dau", d, sum); if (!access(mark, F_OK)) return; // đã làm cho đúng danh sách này
-    for (int i = 0; i < n; i++) { char f[80]; if (!strcmp(v[i], "crt") || strstr(v[i], "api-ms")) continue; snprintf(f, sizeof f, "%.60s%s", v[i], strchr(v[i], '.') ? "" : ".dll"); stub_write(d, f); }
-    static const char *const more[] = { "ucrtbase.dll", "msvcrt.dll", "kernelbase.dll" }; for (int i = 0; i < 3; i++) stub_write(d, more[i]); int fd = open(mark, O_WRONLY | O_CREAT | O_CLOEXEC, 0644); if (fd >= 0) close(fd);
+    const char *names[512];
+    int count = api_dlls(names, 512);
+    for (int x86 = 0; x86 <= (wow_load != NULL); x86++) {
+        char dir[PMAX], mark[PMAX + 48];
+        snprintf(dir, sizeof dir, "%s/Windows/%s", vg_root, x86 ? "SysWOW64" : "System32");
+        u32 hash = 2166136261u;
+        for (int i = 0; i < count; i++)
+            for (const char *p = names[i]; *p; p++) hash = (hash ^ (u8)*p) * 16777619u;
+        snprintf(mark, sizeof mark, "%s/vigil-" WIN_VERSION "-%08x.dau", dir, hash);
+        if (!access(mark, F_OK)) continue;
+        bool complete = true;
+        for (int i = 0; i < count; i++) {
+            const char *name = names[i];
+            if (!strcmp(name, "crt") || strstr(name, "api-ms") || !strcmp(name, "vgcpp140")) continue;
+            if (x86 && embedded_x64(name)) continue;
+            char file[96];
+            snprintf(file, sizeof file, "%.88s%s", name, strchr(name, '.') && strcmp(name, "windows.storage") ? "" : ".dll");
+            if (!stub_write(dir, file, x86)) complete = false;
+        }
+        if (!complete) continue;
+        int fd = open(mark, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+        if (fd >= 0) close(fd);
+    }
 }
 
 #define UE(n) R("userenv", n)
