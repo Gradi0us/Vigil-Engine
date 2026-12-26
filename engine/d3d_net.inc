@@ -1,6 +1,7 @@
 // Tài nguyên theo swapchain. Chỉ thay view nguồn khi fence của khung đã báo.
 #include "d3d_net_spv.h"
-typedef struct { float gain; int linear, srgb; } NetSettings;
+typedef struct { float gain; int linear, srgb, optics; } NetSettings;
+_Static_assert(sizeof(NetSettings) == 16, "NetSettings");
 
 static void net_drop(Dev *d, Net *n) {
     if (n->pipe) d->vkDestroyPipeline(d->h, n->pipe, NULL);
@@ -71,11 +72,11 @@ static bool net_rgba(VkFormat f) {
     return f == VF(R8G8B8A8_UNORM) || f == VF(B8G8R8A8_UNORM) || f == VF(R8G8B8A8_SRGB) || f == VF(B8G8R8A8_SRGB);
 }
 
-static bool net_draw(Swap *s, Frame *f, u32 at, VkImage src, VkImageLayout layout, VkFormat fmt, bool sampled, u32 samples, bool linear, int level) {
+static bool net_prepare(Swap *s, VkImage src, VkFormat fmt, bool sampled, u32 samples, int optics) {
     Dev *d = s->d;
     Net *n = &s->net;
     if (!sampled || samples > 1 || !s->drawable || n->failed || !net_rgba(s->cfmt) || (!net_rgba(fmt) && fmt != VF(R16G16B16A16_SFLOAT))) return false;
-    if (fmt == VF(R16G16B16A16_SFLOAT) && atomic_load_explicit(&s->scrgb, memory_order_relaxed)) return false;
+    if (fmt == VF(R16G16B16A16_SFLOAT) && (optics || atomic_load_explicit(&s->scrgb, memory_order_relaxed))) return false;
     if (n->checked != fmt) {
         if (!fmt_can(d, fmt, VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) ||
             !fmt_can(d, s->cfmt, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) return false;
@@ -83,10 +84,11 @@ static bool net_draw(Swap *s, Frame *f, u32 at, VkImage src, VkImageLayout layou
     }
     if (!n->pipe && !net_make(s)) { net_drop(d, n); n->failed = true; return false; }
     u32 k = s->head % FRAMES;
-    VkImageViewCreateInfo view = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = s->img[at], .viewType = VK_IMAGE_VIEW_TYPE_2D,
+    VkImageViewCreateInfo view = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .viewType = VK_IMAGE_VIEW_TYPE_2D,
         .format = s->cfmt, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
     VkImageView v;
-    if (!n->dst[at]) {
+    for (u32 at = 0; at < s->img_n; at++) if (!n->dst[at]) {
+        view.image = s->img[at];
         if (d->vkCreateImageView(d->h, &view, NULL, &v)) return false;
         n->dst[at] = v;
     }
@@ -100,15 +102,23 @@ static bool net_draw(Swap *s, Frame *f, u32 at, VkImage src, VkImageLayout layou
         .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &info };
     d->vkUpdateDescriptorSets(d->h, 1, &write, 0, NULL);
 
+    return true;
+}
+
+static void net_draw(Swap *s, Frame *f, u32 at, VkImage src, VkImageLayout layout, bool linear, int level, int optics) {
+    Dev *d = s->d;
+    Net *n = &s->net;
+    u32 k = s->head % FRAMES;
+    VkImageSubresourceRange range = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
     VkCommandBuffer cmd = f->cmd;
     const VkPipelineStageFlags2 all = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, out = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
     VkImageMemoryBarrier2 a[2] = {
         { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, .srcStageMask = all, .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
           .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-          .oldLayout = layout, .newLayout = info.imageLayout, .image = src, .subresourceRange = view.subresourceRange,
+          .oldLayout = layout, .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, .image = src, .subresourceRange = range,
           .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED },
         { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, .srcStageMask = out, .dstStageMask = out, .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-          .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .image = s->img[at], .subresourceRange = view.subresourceRange,
+          .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .image = s->img[at], .subresourceRange = range,
           .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED }
     };
     barriers(d, cmd, a, 2, NULL);
@@ -117,7 +127,7 @@ static bool net_draw(Swap *s, Frame *f, u32 at, VkImage src, VkImageLayout layou
     VkRenderingInfo render = { .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea.extent = { s->cw, s->ch },
         .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &target };
     // Ghi thẳng sang UNORM kể cả khi đường blit cần mid.
-    NetSettings pc = { level == 1 ? 0.45f : level == 2 ? 0.85f : 1.4f, linear, s->cfmt == VF(R8G8B8A8_SRGB) || s->cfmt == VF(B8G8R8A8_SRGB) };
+    NetSettings pc = { !level ? 0.f : level == 1 ? 0.45f : level == 2 ? 0.85f : 1.4f, linear, s->cfmt == VF(R8G8B8A8_SRGB) || s->cfmt == VF(B8G8R8A8_SRGB), optics };
     d->vkCmdBeginRendering(cmd, &render);
     d->vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, n->pipe);
     d->vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, n->layout, 0, 1, &n->set[k], 0, NULL);
@@ -131,5 +141,4 @@ static bool net_draw(Swap *s, Frame *f, u32 at, VkImage src, VkImageLayout layou
         a[i].dstStageMask = all; a[i].dstAccessMask = i ? 0 : VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
     }
     barriers(d, cmd, a, 2, NULL);
-    return true;
 }

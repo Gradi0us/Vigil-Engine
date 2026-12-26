@@ -18,7 +18,18 @@ static VkFormat output;
 static PFN_vkQueuePresentKHR present;
 static PFN_vkCreateSwapchainKHR create;
 static PFN_vkCreateGraphicsPipelines build;
-static int builds;
+static int builds, draws, blits;
+static PFN_vkCmdDraw draw_cmd;
+static PFN_vkCmdBlitImage2 blit_cmd;
+
+static void VKAPI_PTR count_draw(VkCommandBuffer cb, u32 vertices, u32 instances, u32 first, u32 instance) {
+    draws++;
+    draw_cmd(cb, vertices, instances, first, instance);
+}
+static void VKAPI_PTR count_blit(VkCommandBuffer cb, const VkBlitImageInfo2 *info) {
+    blits++;
+    blit_cmd(cb, info);
+}
 static bool reject;
 static u32 input[N*N], pixels[MAX_W*MAX_H], original[MAX_W*MAX_H];
 #define REQUIRE(x) do { if (!(x)) { fprintf(stderr, "HỎNG dòng %d: %s\n", __LINE__, #x); exit(1); } } while (0)
@@ -169,8 +180,10 @@ static double exercise(int pattern, bool srgb) {
     REQUIRE(s);
     width = height = pattern == 2 ? N : 48;
     int before = shown, old_builds = builds;
+    int d0 = draws, b0 = blits;
     REQUIRE(!swap_present(s, im, VK_IMAGE_LAYOUT_GENERAL, fmt, N, N, 1));
-    REQUIRE(shown == before+1);
+    REQUIRE(shown == before+1 && draws == d0 && blits == b0+1);
+    printf("Gốc %dx%d -> %dx%d, draw %d, blit %d, trình %d\n", N, N, width, height, draws-d0, blits-b0, shown-before);
     REQUIRE(output == VK_FORMAT_B8G8R8A8_UNORM || output == VK_FORMAT_R8G8B8A8_UNORM ||
         output == VK_FORMAT_B8G8R8A8_SRGB || output == VK_FORMAT_R8G8B8A8_SRGB);
     memcpy(original, pixels, sizeof(original));
@@ -182,8 +195,10 @@ static double exercise(int pattern, bool srgb) {
         opt_live(line);
         REQUIRE(image_level[IMAGE_NET] == level);
         if (i == 6 && pattern == 1) width = MAX_W;
+        int nd = draws, nb = blits;
         REQUIRE(!swap_present_image(s, im, VK_IMAGE_LAYOUT_GENERAL, fmt, N, N, 1, true, 1));
         REQUIRE(shown == before+i+2);
+        REQUIRE(draws == nd + !!level && blits == nb + !level);
         if (i == 0) REQUIRE(builds == old_builds);
         if (i == 1) REQUIRE(builds == old_builds+1);
         if (!level) REQUIRE(!memcmp(original, pixels, width*height*4));
@@ -208,6 +223,44 @@ static double exercise(int pattern, bool srgb) {
         reject = false;
         swap_free(s);
     }
+    if (pattern == 1) {
+        int ratios[] = {100,85,75,67,55,50};
+        for (int j = 0; j < 6; j++) {
+            // Nguồn cố định N, chọn đích sao cho làm tròn tỉ lệ trả lại đúng N.
+            width = height = (N*100 + ratios[j]) / (2*ratios[j]) * 2;
+            REQUIRE(optics_size(width, 3, ratios[j]) == N);
+            s = swap_new(d, 1);
+            REQUIRE(s && image_set("hinh.optics", 0) && image_set("hinh.net", 0));
+            REQUIRE(!swap_present(s, im, VK_IMAGE_LAYOUT_GENERAL, fmt, N, N, 1));
+            memcpy(original, pixels, width*height*4);
+            for (int mode = 0; mode <= 5; mode++) for (int net = 0; net <= 3; net++) {
+                REQUIRE(image_set("hinh.tile", ratios[j]));
+                REQUIRE(image_set("hinh.optics", mode));
+                REQUIRE(image_set("hinh.net", net));
+                int nd = draws, nb = blits, np = shown;
+                bool filter = mode >= 3 && ratios[j] < 100;
+                bool draw = filter || net;
+                REQUIRE(!swap_present_image(s, im, VK_IMAGE_LAYOUT_GENERAL, fmt, N, N, 1, true, 1));
+                REQUIRE(shown == np+1 && draws == nd+draw && blits == nb+!draw);
+                if (!draw) REQUIRE(!memcmp(original, pixels, width*height*4));
+                if (!filter) verify(net, srgb, pattern, &contrast[net]);
+                for (int k = 0; k < width*height; k++) {
+                    int value = pixels[k] & 255;
+                    REQUIRE((pixels[k] >> 24) == 189 && value >= 111 && value <= 145);
+                }
+            }
+            if (j != 5) swap_free(s);
+        }
+        REQUIRE(image_set("hinh.tile", 67));
+        int nd = draws, nb = blits, np = shown;
+        REQUIRE(!swap_present_image(s, im, VK_IMAGE_LAYOUT_GENERAL, fmt, N, N, 1, false, 1));
+        REQUIRE(draws == nd && blits == nb+1 && shown == np+1);
+        REQUIRE(!memcmp(original, pixels, width*height*4));
+        REQUIRE(swap_present_image(s, im, VK_IMAGE_LAYOUT_GENERAL, fmt, N, N, 1, true, 4) == DXGI_ERROR_INVALID_CALL);
+        REQUIRE(draws == nd && blits == nb+1 && shown == np+1);
+        char reset[] = "tat"; opt_live(reset);
+        swap_free(s);
+    }
     d->vkDestroyImage(d->h, im, NULL); gpu_free(d, &m);
     return mean;
 }
@@ -216,11 +269,20 @@ int main(void) {
     static Thread fake;
     self = &fake;
     setenv("VIGIL_VK_WSI", "driver", 1);
+    unsetenv("VIGIL_OPTICS_BASE");
     char presets[] = "tat;bat;cao", off[] = "hinh.net=2;tat";
     opt_live(presets); REQUIRE(!image_level[IMAGE_NET]);
     opt_live(off); REQUIRE(!image_level[IMAGE_NET]);
+    char config[] = "hinh.tile=67;hinh.optics=4;hinh.net=3;bat;cao;hinh.tile=60;hinh.optics=6;hinh.net=4";
+    opt_live(config);
+    REQUIRE(image_level[IMAGE_TILE] == 67 && image_level[IMAGE_OPTICS] == 4 && image_level[IMAGE_NET] == 3);
+    REQUIRE(!image_set("hinh.tile", 0) && !image_set("hinh.net", -1));
+    char reset[] = "tat;hinh.tile=100;hinh.tile=50x"; opt_live(reset);
+    REQUIRE(image_level[IMAGE_TILE] == 100 && !image_level[IMAGE_OPTICS] && !image_level[IMAGE_NET]);
     d = dev_get(); REQUIRE(d && d->vkQueuePresentKHR && d->vkCreateSwapchainKHR);
     u64 start = dvk_memory_used();
+    draw_cmd = d->vkCmdDraw; d->vkCmdDraw = count_draw;
+    blit_cmd = d->vkCmdBlitImage2; d->vkCmdBlitImage2 = count_blit;
     present = d->vkQueuePresentKHR; create = d->vkCreateSwapchainKHR;
     build = d->vkCreateGraphicsPipelines; d->vkCreateGraphicsPipelines = count_build;
     d->vkQueuePresentKHR = capture; d->vkCreateSwapchainKHR = capture_chain;
@@ -243,6 +305,7 @@ int main(void) {
         REQUIRE(fabs(a-b) <= 1);
     }
     d->vkQueuePresentKHR = present; d->vkCreateSwapchainKHR = create;
+    d->vkCmdDraw = draw_cmd; d->vkCmdBlitImage2 = blit_cmd;
     d->vkCreateGraphicsPipelines = build;
     d->vkDestroyCommandPool(d->h, pool, NULL); d->vkDestroyBuffer(d->h, buf, NULL); gpu_free(d, &mem);
     REQUIRE(dvk_memory_used() == start);

@@ -118,6 +118,7 @@ class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputM
         if (Build.VERSION.SDK_INT >= 30) h.surface.setFrameRate((1e9 / period).toFloat(), Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
         Engine.surface(h.surface)
         if (started) return
+        Launch.surfaceSize(screen, w, hh)
         started = true
         val exe = intent.getStringExtra(EXE) ?: return finish()
         fps = FpsLog(this, exe)

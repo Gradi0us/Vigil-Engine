@@ -15,6 +15,9 @@ import kotlin.math.roundToInt
 
 /** Mặt vẽ giữ đúng tỉ lệ của màn hình ảo, nhận chạm, chuột và bàn phím mềm. */
 class ScreenView(c: Context, private val wide: Int, private val high: Int, var drag: Boolean = false) : SurfaceView(c), PadView.Mouse {
+    private var dragWidth = wide
+    private var dragHeight = high
+    fun dragSize(w: Int, h: Int) { dragWidth = w; dragHeight = h }
     private var mouse = 0
     init { isFocusable = true; isFocusableInTouchMode = true }
     override fun onMeasure(w: Int, h: Int) {
@@ -34,7 +37,7 @@ class ScreenView(c: Context, private val wide: Int, private val high: Int, var d
     override fun move(id: Int, x: Float, y: Float) {
         if (!drag) { if (id == first || id == second) Engine.touch(Engine.MOVE, if (id == first) 0 else 1, nx(x), ny(y)); return }
         if (id != first) return
-        val dx = ((x - px) * wide / max(1, width)).roundToInt(); val dy = ((y - py) * high / max(1, height)).roundToInt()
+        val dx = ((x - px) * dragWidth / max(1, width)).roundToInt(); val dy = ((y - py) * dragHeight / max(1, height)).roundToInt()
         moved += abs(x - px) + abs(y - py)
         if (dx != 0) px = x
         if (dy != 0) py = y                  // phần lẻ để dành cho lần sau
