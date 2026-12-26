@@ -96,6 +96,14 @@ for k in x64 arm64; do # thư mục đi qua được mà không liệt kê đư�
     P=; [ "$(id -u)" = 0 ] && P="setpriv --reuid 65534 --regid 65534 --clear-groups"
     HOME="$K/r" VIGIL_ROOT="$K/r" $P $R "$K/FE4E-B880/Thu Muc/Kin.exe" > "$T/kin.$k.txt" 2>&1 && ok "kin $k: chữ thường dưới thư mục không liệt kê được" || no "kin $k"; rm -rf "$K"
 done
+self maywin
+TZ=UTC-7 self maywin81 81
+self maywin10 10
+for k in x64 arm64; do
+    [ "$k" = x64 ] && R=$X || R=$A
+    VIGIL_DLL='msvcp140=tat;d3d9=tat' timeout 120 $R "$G/maywin.exe" off &&
+        ok "maywin off $k" || no "maywin off $k"
+done
 for n in files sys threads seh gui proc sec dichvu net chu gdip ram nhan2 cuaso2 mang2 nls tls0; do self $n; done
 (case "$A" in qemu*) A=$X ;; esac; VIGIL_OPT="ban.chung=1" self ban; exit $fail) || fail=1 # hai tiến trình đọc nhớ của nhau: qemu không làm được, bản ARM64 thử trên điện thoại (android/chay-song-song.sh)
 # mã đã dịch được lưu lại: lượt sau hầu như không phải dịch gì. Lỗi từng gặp: một hàm trả kết quả bằng cờ làm cả bộ lưu bị bỏ mỗi lần chạy
@@ -107,8 +115,17 @@ self com typelib
 self dialog sheet
 for k in x64 arm64; do
     [ "$k" = x64 ] && R=$X || R=$A
-    timeout 60 $R "$G/dichvu.exe" auto-install &&
-        timeout 60 $R "$G/dichvu.exe" auto-check && ok "AUTO_START $k" || no "AUTO_START $k"
+    VIGIL_OPT=he.dichvu=0 timeout 60 $R "$G/dichvu.exe" auto-install &&
+        VIGIL_OPT=he.dichvu=0 timeout 60 $R "$G/dichvu.exe" auto-off &&
+        {
+            log="$T/auto.$k.txt"
+            begin=$(date +%s%3N)
+            VIGIL_OPT=he.dichvu=1 timeout 60 $R "$G/dichvu.exe" auto-check > "$log" &
+            worker=$!
+            while ! grep -q auto-ready "$log" && [ $(($(date +%s%3N)-begin)) -lt 1000 ]; do sleep 0.01; done
+            elapsed=$(($(date +%s%3N)-begin))
+            wait "$worker" && grep -q auto-ready "$log" && [ "$elapsed" -le 1000 ]
+        } && ok "AUTO_START $k ($elapsed ms)" || no "AUTO_START $k"
 done
 [ -s tests/mau/p.mp4 ] && self mf tests/mau/p.mp4 || self mf
 [ -s "$G/msvc.exe" ] && self msvc

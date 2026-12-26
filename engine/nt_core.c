@@ -2246,10 +2246,11 @@ F(TzSpecificLocalTimeToSystemTime) { return st_shift(c, -1); }
 F(CompareFileTime) { u64 a = ft_get(P(FT, 0)), b = ft_get(P(FT, 1)); return a < b ? BAD32 : a > b; }
 F(FileTimeToDosDateTime) { St s = ft_st(ft_get(P(FT, 0))); if (s.year < 1980 || s.year > 2107) return fail(c, E_PARAM); *P(u16, 1) = (u16)((s.year - 1980) << 9 | s.month << 5 | s.day); *P(u16, 2) = (u16)(s.hour << 11 | s.min << 5 | s.sec / 2); return 1; }
 F(DosDateTimeToFileTime) { u32 d = U32(0), t = U32(1); St s = { (u16)((d >> 9 & 127) + 1980), (u16)(d >> 5 & 15), 0, (u16)(d & 31), (u16)(t >> 11 & 31), (u16)(t >> 5 & 63), (u16)((t & 31) * 2), 0 }; if (!st_valid(&s)) return fail(c, E_PARAM); *P(FT, 2) = ft_make(st_ft(&s)); return 1; }
+#include "nt_winver.h"
 static u32 tz_info(u8 *o) {
-    time_t t = time(NULL); struct tm m; localtime_r(&t, &m);
+    struct tm m;
     memset(o, 0, 172);
-    i32 bias = -(i32)(m.tm_gmtoff / 60);
+    i32 bias = windows_bias(&m);
     *(i32 *)o = bias; // giờ mùa hè đã gộp sẵn vào bias
     char n[32]; snprintf(n, sizeof n, "%s", m.tm_zone ? m.tm_zone : "UTC");
     a2w(n, -1, (u16 *)(o + 4), 32); a2w(n, -1, (u16 *)(o + 88), 32);
@@ -2612,33 +2613,38 @@ F(IsWow64Process) { *P(u32, 1) = 0; return 1; }
 F(IsWow64Process2) { *P(u16, 1) = 0; if (P(u16, 2)) *P(u16, 2) = 0x8664; return 1; }
 F(Wow64DisableWow64FsRedirection) { return fail(c, E_FUNCTION); }
 F(Wow64RevertWow64FsRedirection) { return fail(c, E_FUNCTION); }
-enum { WIN_BUILD = 19045 };
-F(GetVersion) { return (u32)WIN_BUILD << 16 | 10; }
-static void ver_fill(u32 *o, bool w) { // OSVERSIONINFO(EX)
+#include "nt_maywin.h"
+F(GetVersion) { WindowsVersion v = win32_version(); return v.build << 16 | v.minor << 8 | v.major; }
+static void ver_fill(u32 *o, bool w, WindowsVersion v) { // OSVERSIONINFO(EX)
     bool ex = o[0] >= (w ? 284u : 156u);
-    o[1] = 10; o[2] = 0; o[3] = WIN_BUILD; o[4] = 2;
+    o[1] = v.major; o[2] = v.minor; o[3] = v.build; o[4] = 2;
     u8 *e = (u8 *)(o + 5) + (w ? 256 : 128); memset(o + 5, 0, w ? 256 : 128);
     if (ex) { memset(e, 0, 8); *(u16 *)(e + 4) = 0x100; e[6] = 1; }
 }
-AW(GetVersionEx) { u32 *o = P(u32, 0); if (o[0] < (w ? 276u : 148u)) return fail(c, E_SMALLBUF); ver_fill(o, w); return 1; }
-F(RtlGetVersion) { ver_fill(P(u32, 0), true); return 0; }
+AW(GetVersionEx) { u32 *o = P(u32, 0); if (o[0] < (w ? 276u : 148u)) return fail(c, E_SMALLBUF); ver_fill(o, w, win32_version()); return 1; }
+F(RtlGetVersion) {
+    u32 *o = P(u32, 0);
+    if (!o || (o[0] != 276 && o[0] != 284)) return 0xC000000Du;
+    ver_fill(o, true, native_version);
+    return 0;
+}
 F(RtlGetNtVersionNumbers) { if (P(u32, 0)) *P(u32, 0) = 10; if (P(u32, 1)) *P(u32, 1) = 0; if (P(u32, 2)) *P(u32, 2) = 0xF0000000u | WIN_BUILD; return 0; }
 F(VerSetConditionMask) { u64 m = arg(c, 0); for (int i = 0; i < 8; i++) if (U32(1) >> i & 1) { m |= (u64)(U32(2) & 7) << (i * 3); break; } return m | 1ull << 63; }
-static bool ver_check(const u32 *v, u32 type, u64 mask, bool w) {
+static bool ver_check(const u32 *v, u32 type, u64 mask, bool w, WindowsVersion os) {
     const u8 *e = (const u8 *)(v + 5) + (w ? 256 : 128);
     #define COND(i) ((u32)(mask >> ((i) * 3)) & 7)
     #define TEST_(i, have, want) do { u32 k_ = COND(i); i64 a_ = (have), b_ = (want); if (!(k_ == 1 ? a_ == b_ : k_ == 2 ? a_ > b_ : k_ == 3 ? a_ >= b_ : k_ == 4 ? a_ < b_ : k_ == 5 ? a_ <= b_ : k_ == 6 ? (a_ & b_) == b_ : (a_ & b_) != 0)) return false; } while (0)
     if (type & 0x80) TEST_(7, 1, e[6]);
-    if (type & 4) TEST_(2, WIN_BUILD, v[3]);
+    if (type & 4) TEST_(2, os.build, v[3]);
     if (type & 8) TEST_(3, 2, v[4]);
     if (type & 0x40) { if (COND(6) == 6 ? (0x100 & *(const u16 *)(e + 4)) != *(const u16 *)(e + 4) : !(0x100 & *(const u16 *)(e + 4))) return false; }
     // số chính, phụ, bản vá so theo thứ tự: phần trước đã khác thì khỏi so phần sau
-    static const u32 have[4] = { 10, 0, 0, 0 }; const u32 want[4] = { v[1], v[2], *(const u16 *)e, *(const u16 *)(e + 2) }; static const u8 bit[4] = { 1, 0, 5, 4 };
+    const u32 have[4] = { os.major, os.minor, 0, 0 }; const u32 want[4] = { v[1], v[2], *(const u16 *)e, *(const u16 *)(e + 2) }; static const u8 bit[4] = { 1, 0, 5, 4 };
     for (int i = 0; i < 4; i++) if (type >> bit[i] & 1) { if (have[i] != want[i] || i == 3 || !(type & (i == 0 ? 0x31u : i == 1 ? 0x30u : 0x10u))) { TEST_(bit[i], have[i], want[i]); if (have[i] != want[i]) break; } }
     return true;
 }
-AW(VerifyVersionInfo) { return ver_check(P(u32, 0), U32(1), arg(c, 2), w) ? 1 : fail(c, E_OLDWIN); }
-F(RtlVerifyVersionInfo) { return ver_check(P(u32, 0), U32(1), arg(c, 2), true) ? 0 : 0xC0000059; }
+AW(VerifyVersionInfo) { return ver_check(P(u32, 0), U32(1), arg(c, 2), w, win32_version()) ? 1 : fail(c, E_OLDWIN); }
+F(RtlVerifyVersionInfo) { return ver_check(P(u32, 0), U32(1), arg(c, 2), true, native_version) ? 0 : 0xC0000059; }
 F(GetProductInfo) { *P(u32, 4) = 0x30; return 1; }
 F(GetCurrentPackageId) { return 15700; }
 F(GetCurrentPackageFullName) { return 15700; }
@@ -3306,16 +3312,20 @@ static const struct { u8 csidl; u32 id; const char *path; } folders[] = { // id:
     { 0xFF, 0x374DE290, "Users\\vigil\\Downloads" }, { 0xFF, 0x4C5C32FF, "Users\\vigil\\Saved Games" }, { 0xFF, 0xDFDF76A2, "Users\\Public" }, { 0xFF, 0x0762D272, "Users" },
     { 0x08, 0xAE50C081, "Users\\vigil\\AppData\\Roaming\\Microsoft\\Windows\\Recent" }, { 0x09, 0x8983036C, "Users\\vigil\\AppData\\Roaming\\Microsoft\\Windows\\SendTo" }, { 0x16, 0xA4115719, "ProgramData\\Microsoft\\Windows\\Start Menu" }, { 0x17, 0x0139D44E, "ProgramData\\Microsoft\\Windows\\Start Menu\\Programs" },
     { 0x18, 0x82A5EA35, "ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Startup" }, { 0x2D, 0xB94237E7, "ProgramData\\Microsoft\\Windows\\Templates" }, { 0x35, 0x3214FAB5, "Users\\Public\\Music" }, { 0x36, 0xB6EBFB86, "Users\\Public\\Pictures" }, { 0x37, 0x2400183A, "Users\\Public\\Videos" },
-    { 0x22, 0xD9DC8A3B, "Users\\vigil\\AppData\\Local\\Microsoft\\Windows\\History" }, { 0x30, 0x724EF170, "Users\\vigil\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Administrative Tools" }, { 0x3B, 0x9E52AB10, "Users\\vigil\\AppData\\Local\\Microsoft\\Windows\\Burn\\Burn" },
+    { 0x22, 0xD9DC8A3B, "Users\\vigil\\AppData\\Local\\Microsoft\\Windows\\History" }, { 0x2F, 0xD0384E7D, "ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Administrative Tools" }, { 0x30, 0x724EF170, "Users\\vigil\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Administrative Tools" }, { 0x3B, 0x9E52AB10, "Users\\vigil\\AppData\\Local\\Microsoft\\Windows\\Burn\\Burn" },
     { 0xFF, 0x5CD7AEE2, "Users\\vigil\\AppData\\Local\\Programs" }, { 0xFF, 0xBCBD3057, "Users\\vigil\\AppData\\Local\\Programs\\Common" }, { 0xFF, 0x3D644C9B, "Users\\Public\\Downloads" }, { 0xFF, 0xB7BEDE81, "Users\\vigil\\Pictures\\Screenshots" }, { 0xFF, 0xBFB9D5E0, "Users\\vigil\\Links" }, { 0xFF, 0x56784854, "Users\\vigil\\Contacts" },
 };
-static bool folder_path(int i, char *o, size_t cap) { char h[PMAX]; snprintf(o, cap, "C:\\%s", folders[i].path); if (path_host(o, h, sizeof h)) mkdirs(h); return true; }
-static int folder_csidl(u32 id) { for (size_t i = 0; i < sizeof folders / sizeof *folders; i++) if (folders[i].csidl == (id & 0xff)) return (int)i; return -1; }
-AW(SHGetFolderPath) { int i = folder_csidl(U32(1)); char t[PMAX]; if (i < 0) return 0x80070057; folder_path(i, t, sizeof t); put_back(c, 4, t, w); return 0; }
-AW(SHGetSpecialFolderPath) { int i = folder_csidl(U32(2)); char t[PMAX]; if (i < 0) return 0; folder_path(i, t, sizeof t); put_back(c, 1, t, w); return 1; }
+static bool folder_path(int i, char *o, size_t cap) { char h[PMAX]; snprintf(o, cap, "C:\\%s", folders[i].path); if (!path_host(o, h, sizeof h)) return false;
+    struct stat st;
+    if (stat(h, &st)) { mkdirs(h); if (stat(h, &st)) return false; }
+    return S_ISDIR(st.st_mode);
+}
+static int folder_csidl(u32 id) { for (size_t i = 0; i < sizeof folders / sizeof *folders; i++) if (folders[i].csidl != 0xff && folders[i].csidl == (id & 0xff)) return (int)i; return -1; }
+AW(SHGetFolderPath) { int i = folder_csidl(U32(1)); char t[PMAX]; if (i < 0) return 0x80070057; if (!folder_path(i, t, sizeof t)) return 0x80070003u; put_back(c, 4, t, w); return 0; }
+AW(SHGetSpecialFolderPath) { int i = folder_csidl(U32(2)); char t[PMAX]; if (i < 0) return 0; if (!folder_path(i, t, sizeof t)) return 0; put_back(c, 1, t, w); return 1; }
 F(SHGetKnownFolderPath) {
     u32 id = *P(u32, 0); char t[PMAX]; *P(u64, 3) = 0;
-    for (size_t i = 0; i < sizeof folders / sizeof *folders; i++) if (folders[i].id == id) { folder_path((int)i, t, sizeof t); size_t n = strlen(t) + 1; u16 *o = heap_alloc(&proc_heap, n * 2, false); a2w(t, -1, o, n); *P(u64, 3) = (u64)o; return 0; }
+    for (size_t i = 0; i < sizeof folders / sizeof *folders; i++) if (folders[i].id == id) { if (!folder_path((int)i, t, sizeof t)) return 0x80070003u; size_t n = strlen(t) + 1; u16 *o = heap_alloc(&proc_heap, n * 2, false); a2w(t, -1, o, n); *P(u64, 3) = (u64)o; return 0; }
     return 0x80070002;
 }
 static u64 dir_deep(Cpu *c, int i, bool w) { HOST(h, i); struct stat st; if (!stat(h, &st)) return S_ISDIR(st.st_mode) ? E_EXISTS : E_FILEEXISTS; mkdirs(h); return stat(h, &st) ? E_NOPATH : 0; }

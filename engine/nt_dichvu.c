@@ -97,7 +97,8 @@ typedef struct { u32 type, state, accepted, error, specific, checkpoint, hint, p
 typedef struct {
     char name[1025], args[8192];
     Status status;
-    u32 deleted, argc, command, serial, ack, result, attached;
+    u32 deleted, argc, command, serial, ack, result;
+    u16 attached, automatic;
     u64 inode;
 } Slot;
 static Slot *slots;
@@ -542,8 +543,9 @@ AW(EnumServicesStatus) { return enumerate(c,w,false,false); }
 AW(EnumServicesStatusEx) { return enumerate(c,w,true,false); }
 AW(EnumDependentServices) { return enumerate(c,w,false,true); }
 
+static _Atomic bool exiting;
 typedef struct Parent { const char *name; struct Parent *prev; } Parent;
-static u32 start(Cpu *c, const char *name, Parent *path, bool w, i64 until) {
+static u32 start(Cpu *c, const char *name, Parent *path, bool w, i64 until, bool automatic) {
     int depth=0;
     for (Parent *p=path;p;p=p->prev)
         if (++depth>SLOTS || !svc_compare(p->name,name)) return 1059;
@@ -561,7 +563,7 @@ static u32 start(Cpu *c, const char *name, Parent *path, bool w, i64 until) {
     Parent node = {name,path};
     EACH(dep,deps) {
         leave(&fd);
-        u32 err = start(c,dep,&node,w,until);
+        u32 err = start(c,dep,&node,w,until,automatic);
         if (err) return err==1059 || err==1053 ? err : err==1060 || err==1072 ? 1075 : 1068;
     }
     if (fd<0 && (fd=enter(until))<0) return 1053;
@@ -588,8 +590,10 @@ static u32 start(Cpu *c, const char *name, Parent *path, bool w, i64 until) {
     u64 si[14] = {104};
     struct { u64 process,thread; u32 pid,tid; } pi = {0};
     u64 args[] = {0,(u64)image,0,0,0,0,0,0,(u64)si,(u64)&pi};
+    if (automatic && atomic_load(&exiting)) return 1115;
     if (!guest_call(c,api_address("kernel32","CreateProcessA"),10,args)) return get_err(c) ? get_err(c) : 1067;
     handle_close(pi.thread);
+    s->automatic=automatic;
     s->argc=argc;
     s->inode=process_inode(pi.pid);
     s->attached=s->command=s->ack=s->serial=0;
@@ -612,41 +616,40 @@ static u32 start(Cpu *c, const char *name, Parent *path, bool w, i64 until) {
 }
 AW(StartService) {
     REQUIRE(1,START);
-    u32 e=start(c,h->slot->name,NULL,w,now()+30000);
+    u32 e=start(c,h->slot->name,NULL,w,now()+30000,false);
     return e ? fail(c,e) : 1;
 }
 // Một khóa đọc cho mỗi tiến trình gốc. Khóa riêng tuần tự hóa mở/tắt.
 static _Atomic int boot_fd=-1;
-static bool boot_lock(int fd) {
-    i64 until=now()+30000;
-    do {
-        if (lock_byte(fd,F_WRLCK,SLOTS+1)) return true;
-        if (errno!=EAGAIN && errno!=EACCES) break;
-        delay();
-    } while (now()<until);
-    return false;
-}
-void svc_boot(Cpu *c) {
+static void boot_worker(void *unused) {
+    (void)unused;
     int fd=enter(now()+3000);
     if (fd<0) return;
-    lock_byte(fd,F_UNLCK,0);
-    if (!boot_lock(fd)) { close(fd); return; }
+    // Khóa 0 bảo vệ lúc chọn tiến trình đầu và chuyển sang khóa đọc.
     bool first=lock_byte(fd,F_WRLCK,SLOTS+2);
     if (!lock_byte(fd,F_RDLCK,SLOTS+2)) { close(fd); return; }
-    if (first) {
-        STRING(names,svc_names());
-        Parent root={"",NULL};
-        EACH(n,names) if (number(n,"Start")==2 && (number(n,"Type")&0x30)) {
-            u32 err=start(c,n,&root,true,now()+30000);
+    lock_byte(fd,F_UNLCK,0);
+    atomic_store(&boot_fd,fd);
+    if (!first || atomic_load(&exiting)) return;
+    STRING(names,svc_names());
+    Parent root={"",NULL};
+    EACH(n,names) {
+        if (atomic_load(&exiting)) break;
+        if (number(n,"Start")==2 && (number(n,"Type")&0x30)) {
+            u32 err=start(&self->cpu,n,&root,true,now()+30000,true);
             if (err) log_api("AUTO_START %s: %u",n,err);
         }
     }
-    lock_byte(fd,F_UNLCK,SLOTS+1);
-    atomic_store(&boot_fd,fd);
+}
+void svc_boot(void) {
+    if (!thread_start_host(boot_worker,NULL)) log_api("AUTO_START: thread creation failed");
 }
 void svc_shutdown(void) {
+    atomic_store(&exiting,true);
     int fd AUTO(leave)=atomic_exchange(&boot_fd,-1);
-    if (fd<0 || !boot_lock(fd) || !lock_byte(fd,F_WRLCK,SLOTS+2)) return;
+    if (fd<0 || !lock_byte(fd,F_WRLCK,SLOTS+2)) return;
+    // Giữ khóa đọc đến khi gửi lệnh dừng xong.
+    if (!lock_byte(fd,F_RDLCK,SLOTS+2)) return;
     bool sent[SLOTS]={0};
     i64 until=now()+3000;
     while (now()<until) {
@@ -655,8 +658,10 @@ void svc_shutdown(void) {
         bool pending=false;
         for (int i=0;i<SLOTS;i++) {
             Slot *s=slots+i;
+            if (!s->automatic || !s->status.pid) continue;
             refresh(s);
             if (!s->status.pid) continue;
+            if (s->status.state==STARTING) continue;
             pending=true;
             if (sent[i] || s->command || s->status.state==STOPPING || needed(s->name)) continue;
             u32 cmd=s->status.accepted&4?5:s->status.accepted&1?1:0;
@@ -775,6 +780,11 @@ AW(StartServiceCtrlDispatcher) {
     if (!thread_start_host(run_main,m)) goto bad;
     s->attached=1;
     while (current()) {
+        // Tiến trình gốc cuối có thể đã thoát khi dịch vụ còn đang khởi động.
+        if (s->automatic && lock_byte(guard,F_WRLCK,SLOTS+2)) {
+            stopped(s,1067);
+            break;
+        }
         u32 cmd=s->command, serial=s->serial;
         Dispatcher d=dispatcher;
         leave(&guard);

@@ -10,6 +10,7 @@
 
 // X(mã, "tên", mặc định, đổi được giữa lúc chạy, "việc nó làm")
 #define OPTS(X) \
+    X(SYS_SERVICES, "he.dichvu",   0, 0, "AUTO_START") \
     X(CPU_CACHE,   "cpu.cache",    1, 0, "lưu mã đã dịch ra đĩa, lần sau khỏi dịch lại") \
     X(CPU_HOT,     "cpu.nong",     0, 0, "dịch lại phần chạy nhiều ở luồng nền, kỹ hơn") \
     X(CPU_FENCE,   "cpu.rao",      1, 0, "bỏ rào chắn bộ nhớ ở chỗ chắc chắn không ai khác thấy") \

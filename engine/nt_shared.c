@@ -5,6 +5,7 @@
 #include "nt.h"
 #include <sys/mman.h>
 #include <time.h>
+#include "nt_winver.h"
 #include <unistd.h>
 
 void shared_page_init(void);
@@ -49,11 +50,14 @@ void shared_page_init(void) {
     page = mmap((void *)PAGE_AT, page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
     if (page != (u8 *)PAGE_AT) { if (page != MAP_FAILED) munmap(page, page_size); page = NULL; return; }
     static const u16 root[] = u"C:\\Windows";
-    u32 mult = 0x0fa00000, build = 19045, one = 1, major = 10, suite = 0x100, session = 1, cpus = (u32)sysconf(_SC_NPROCESSORS_ONLN), pages = (u32)sysconf(_SC_PHYS_PAGES);
+    u32 mult = 0x0fa00000, build = native_version.build, one = 1, major = native_version.major, suite = 0x100, session = 1, cpus = (u32)sysconf(_SC_NPROCESSORS_ONLN), pages = (u32)sysconf(_SC_PHYS_PAGES);
     u64 qpc = 10000000;
     memcpy(page + 0x04, &mult, 4); memcpy(page + 0x30, root, sizeof(root));
     memcpy(page + 0x260, &build, 4); memcpy(page + 0x264, &one, 4); page[0x268] = 1; page[0x26a] = 9;
     memcpy(page + 0x26c, &major, 4);
+    memcpy(page + 0x270, &native_version.minor, 4);
+    struct tm local;
+    put_time(0x20, (u64)((i64)windows_bias(&local) * 600000000));
     static const u8 have[] = { 2, 3, 6, 8, 10, 12, 13, 14 }; // PF_*: CX8, SSE, SSE2, SSE3, CX16, NX... giống IsProcessorFeaturePresent
     for (size_t k = 0; k < sizeof(have); k++) page[0x274 + have[k]] = 1;
     if (cpu_avx) { page[0x274 + 17] = page[0x274 + 39] = page[0x274 + 40] = 1; page[0x3d8] = 7; } // XSAVE, AVX, AVX2; XState: x87, SSE, AVX
