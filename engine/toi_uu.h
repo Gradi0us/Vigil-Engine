@@ -133,6 +133,7 @@ void optics_frame(OpticsAuto *a, double gpu_ms, bool generated, bool compiled);
     X(SYNC_TAIL,   "nhip.cuoi",    0, 0, "với nhip.vai, ưu tiên nhân mạnh cho luồng vừa hoàn tất nhóm") \
     X(SYNC_SHORT,  "nhip.ngungan", 0, 0, "với nhip.ngu, giới hạn ngủ khi quay chờ còn 25 us") \
     X(SYNC_PARK,   "nhip.ngu",     0, 1, "luồng quay vòng chờ thì cho ngủ, nhường nhân cho luồng có việc") \
+    X(SYNC_POWER,  "nhip.dosuc",   0, 0, "đo sức từng cụm nhân ở nền cho nhip.vai và nhip.nhan") \
     X(SYNC_ROLE,   "nhip.vai",     0, 1, "chia luồng theo sức nhân") \
     X(SYNC_CORE,   "nhip.nhan",    0, 1, "xếp luồng nặng của khung lên nhân lớn") \
     X(SYNC_BATCH,  "nhip.nop",     1, 1, "gộp các lần nộp lệnh nhỏ cho GPU") \

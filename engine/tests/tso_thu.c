@@ -26,7 +26,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <sys/auxv.h>
+#include "../arm_caps.h"
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
@@ -99,11 +99,11 @@ static int still_wrong(void) { // đếm rào trong mã ARM, không cần máy l
         const u32 *w = jit_block((u64)at_);
         for (u32 k = 0; w && k + 2 < jit_hot_words; k++) { n[0] += (w[k] & 0x3f200c00) == 0x19000000 && w[k] >> 22 & 3; n[0] += (w[k] & 0x3ffffc00) == 0x38bfc000; n[1] += w[k] == 0xd50339bf; n[2] += w[k] == 0xd5033abf; n[3] += (w[k] & 0x3f200c00) == 0x19000000 && !(w[k] >> 22 & 3); }
         for (u32 k = 0; w && k + 2 < jit_hot_words; k++) if ((w[k] & 0x3f200c00) == 0x1d000800) n[w[k] >> 22 & 1 ? 1 : 2]++; // LRCPC3: lượt đọc ghi véc tơ tự giữ thứ tự, thay cho một rào
-        const bool l3 = opt_on(OPT_CPU_L3) && getauxval(AT_HWCAP2) >> 46 & 1 && !(getenv("VG_TSO_MODE") && !strcmp(getenv("VG_TSO_MODE"), "dmb"));
+        const bool l3 = opt_on(OPT_CPU_L3) && host_caps().rcpc3 && !(getenv("VG_TSO_MODE") && !strcmp(getenv("VG_TSO_MODE"), "dmb"));
         v[0] = (u32)t->load; v[1] = (u32)t->vec; v[2] = (u32)t->store;
         if (opt_on(OPT_CPU_VEC) && t->run && !l3) v[t->run]--;
         const char *mode = getenv("VG_TSO_MODE"); bool ok;
-        if (mode && !strcmp(mode, "dmb")) ok = n[0] == 0 && n[1] >= v[0] && n[2] == v[2]; else ok = n[0] >= v[0] && (v[0] || !n[0]) && n[1] == v[1] && n[2] + n[3] == v[2]; // vòng lặp chép thân nhiều lần nên có thể thừa, không được thiếu
+        if (!host_caps().rcpc || (mode && !strcmp(mode, "dmb"))) ok = n[0] == 0 && n[1] >= v[0] && n[2] == v[2]; else ok = n[0] >= v[0] && (v[0] || !n[0]) && n[1] == v[1] && n[2] + n[3] == v[2]; // vòng lặp chép thân nhiều lần nên có thể thừa, không được thiếu
         if (!w || !ok) { printf("  tĩnh sai: %s: LDAPR %u/%u, ISHLD %u/%u, ISHST %u/%u\n", t->name, n[0], v[0], n[1], v[1], n[2] + n[3], v[2]); bad++; }
     }
     fake_dir = 0; jit_flush();
