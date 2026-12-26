@@ -30,6 +30,7 @@ same() { # so từng byte với bản dịch thẳng cho Linux
 }
 
 if coi loi; then
+if command -v i686-w64-mingw32-nm > /dev/null && command -v python3 > /dev/null; then PYTHONUTF8=1 python3 ../tools/so_byte32.py > "$T/byte32.txt" && ok "tham số 32 bit: $(tail -1 "$T/byte32.txt")" || no "tham số 32 bit: $(head -3 "$T/byte32.txt")"; fi
 gcc -std=gnu11 -O2 -Wall -Wextra tests/snd_clock.c -pthread -lm -o "$T/snd_clock" &&
     "$T/snd_clock" > "$T/snd_clock.txt" && ok snd_clock || no snd_clock
 gcc -std=gnu11 -O2 -o "$T/vai_thu" tests/vai_thu.c toi_uu.c ../core/nhip.c -lm -lpthread 2> "$T/vai_thu.dung" && "$T/vai_thu" > /dev/null 2>&1 && ok "vai_thu: chọn nhân theo sức" || no "vai_thu"

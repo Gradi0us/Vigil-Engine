@@ -166,9 +166,9 @@ Một lời gọi đi: `game → bộ dịch → bảng Api → hàm ARM64 → A
 
 | Tầng | So cái gì | Đáp án | Tình trạng |
 |---|---|---|---|
-| T1 Hành vi | Giá trị trả về, mã lỗi, đầu ra của từng lệnh gọi, nhất là các ca lỗi | `engine/tests/that/windows.txt`, ghi bởi `tools/so_that.py ghi` | **Đang chạy**: 747 dòng, lượt đầu lệch 136 dòng ngoài danh sách đã biết |
+| T1 Hành vi | Giá trị trả về, mã lỗi, đầu ra của từng lệnh gọi, nhất là các ca lỗi | `engine/tests/that/windows.txt`, ghi bởi `tools/so_that.py ghi` | **Đang chạy**: lượt đầu 747 dòng lệch 136, nay 1.029 dòng |
 | T2 Có mặt | Tên hàm mỗi DLL cung cấp | Bảng xuất của 57 DLL thật trong System32 (`tools/xuat_that.py`), chỉ đọc tên | **Đang có 13.568 / 19.257 hàm (70%)**. Không nhắm 100%: nhiều hàm chỉ Windows tự gọi. Thứ tự làm theo sổ A5 và `goi_game.py` |
-| T3 Chữ ký | Số byte tham số (32 bit sai một chữ là lệch ngăn xếp), cỡ và vị trí từng trường của struct | `Windows.Win32.winmd` của Microsoft, đọc bằng công cụ, không chép tệp vào kho trước khi xét giấy phép | Chưa làm |
+| T3 Chữ ký | Số byte tham số của hàm 32 bit (sai một chữ là lệch ngăn xếp) | Tên `@N` trong thư viện nhập i686 của mingw-w64 (`tools/so_byte32.py`) | **25.696 khớp, 0 lệch**, đã nằm trong bộ kiểm. Cỡ và vị trí trường của struct: chưa làm |
 | T4 Hình | Cùng cảnh D3D9/11/12, so từng điểm ảnh | WARP (bộ vẽ bằng CPU của Microsoft) trên Windows thật | Chưa làm |
 | T5 Chương trình thật | Cùng phần mềm miễn phí, cùng thao tác, so đầu ra | Bộ A6 chạy ở hai nơi | Sau A6 |
 
