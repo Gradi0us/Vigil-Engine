@@ -362,7 +362,7 @@ static const char *sig_find(const char *name) {
         {"RtlEnumerateGenericTableWithoutSplaying","sppP"},
         {"RtlInitializeBitMapEx","sippq"}, {"RtlFindClearBitsAndSetEx","sqpqq"},
         {"RtlNumberOfSetBitsEx","sqp"},
-        {"DWriteCreateFactory","siipJ1"},
+        {"DWriteCreateFactory","siipJ1"}, {"VirtualAlloc2","spppiiipi"},
         {"CryptCreateHash","sipipiP"}, {"CryptDeriveKey","sipipiP"},
         {"CryptDestroyHash","sip"}, {"CryptDestroyKey","sip"}, {"CryptReleaseContext","sipi"},
         {"CryptEncrypt","sippiippi"}, {"CryptDecrypt","sippiipp"},
