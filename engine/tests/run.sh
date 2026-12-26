@@ -57,6 +57,40 @@ if coi exe; then
 gcc -std=gnu11 -O2 -Wall -Wextra tests/msi_read.c nt_msi_goi.c -o "$T/msi_read" &&
     timeout 2 "$T/msi_read" && ok msi_read || no msi_read
 echo "== EXE tự kiểm"
+# Đổi tên một hàm nhập để chương trình dừng khi gọi cửa thiếu.
+python3 - "$G/thieu.exe" "$T/absent.exe" <<'PY' || no "tạo EXE thiếu hàm"
+from pathlib import Path
+import sys
+image = Path(sys.argv[1]).read_bytes()
+name = b"CoFreeUnusedLibraries\0"
+assert name in image
+Path(sys.argv[2]).write_bytes(image.replace(name, b"X" + name[1:]))
+PY
+for k in x64 arm64; do
+    [ "$k" = x64 ] && R=$X || R=$A
+    book="$(cd "$T" && pwd)/thieu.$k.tsv"
+    rm -f "$book"
+    VIGIL_THIEU="$book" VIGIL_OPT=so.thieu=0 timeout 30 $R "$G/thieu.exe" &&
+        [ ! -e "$book" ] && ok "tắt sổ $k" || no "tắt sổ $k"
+    VIGIL_THIEU="$book" VIGIL_OPT=so.thieu=1 timeout 30 $R "$G/thieu.exe" &&
+        awk -F '\t' '
+            NF != 5 || $3 != "thieu.exe" || $4 != "thieu.exe" {bad=1}
+            $1 == "GetProcAddress" && $2 == "kernel32.dll!VigilAbsentA5" && $5+0 == 2 {a++}
+            $1 == "CLSID" && $2 == "{A5000001-0002-0003-0405-060708090A0B}" && $5+0 == 1 {b++}
+            $1 == "IID" && $2 == "{A5000002-0002-0003-0405-060708090A0B}" && $5+0 == 1 {c++}
+            $1 == "constant" && $2 == "ole32.dll!CoFreeUnusedLibraries" && $5+0 == 1 {d++}
+            $1 == "IOCTL" && $2 == "0x12345678" && $5+0 == 1 {e++}
+            END {exit (bad || NR != 5 || !(a && b && c && d && e))}' "$book" &&
+        ok "sổ đúng 5 dòng $k" || no "sổ đúng 5 dòng $k"
+    crash="$book.crash"
+    rm -f "$crash"
+    VIGIL_THIEU="$crash" VIGIL_OPT=so.thieu=1 timeout 30 $R "$T/absent.exe" 2>"$T/absent.$k.err"
+    status=$?
+    [ "$status" -ne 0 ] && [ "$status" -ne 124 ] &&
+        awk -F '\t' '$1 == "import" && tolower($2) == "ole32.dll!xofreeunusedlibraries" && $3 == "absent.exe" {a++}
+                     $1 == "IID" {b++} END {exit !(a == 1 && b == 1)}' "$crash" &&
+        ok "giữ sổ khi gọi hàm nhập thiếu $k" || no "giữ sổ khi gọi hàm nhập thiếu $k"
+done
 for k in x64 arm64; do # thư mục đi qua được mà không liệt kê được, như /storage với app Android; root thì đọc được hết nên phải hạ quyền
     [ $k = x64 ] && R=$X || R=$A; K=/tmp/kin.$$; rm -rf "$K"; mkdir -p "$K/FE4E-B880/Thu Muc" "$K/r"; cp "$G/kin.exe" "$K/FE4E-B880/Thu Muc/Kin.exe"; chmod -R a+rX "$K"; chmod 711 "$K"; chmod 777 "$K/r"
     P=; [ "$(id -u)" = 0 ] && P="setpriv --reuid 65534 --regid 65534 --clear-groups"
