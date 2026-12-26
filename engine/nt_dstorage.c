@@ -13,6 +13,7 @@
 #include <sys/stat.h>
 #include <sys/uio.h>
 
+#include "gdeflate.h"
 #define UNUSED __attribute__((unused))
 #define F(n) static u64 f_##n(Cpu *c UNUSED)
 #define COUNT(a) ((int)(sizeof(a) / sizeof *(a)))
@@ -105,13 +106,44 @@ static void cmd_free(Cmd *k) { file_unhold(k->file); stat_unhold(k->st); free(k-
 // ======== luồng đọc đĩa ========
 static void batch_step(Batch *b) { if (atomic_fetch_sub_explicit(&b->left, 1, memory_order_acq_rel) == 1) poke(); }
 static void cmd_err(Cmd *k, u32 hr) { u32 none = 0; atomic_compare_exchange_strong(&k->hr, &none, hr); }
+static void job_put(Job *j);
+static u32 gd_submit(Cmd *k) {
+    bool mem=k->r.opt&1;
+    const u8 *p=mem?(const u8 *)k->r.s.m.p:k->packed;
+    u64 n=mem?k->r.s.m.size:k->r.s.f.size;
+    if (n<12 || p[0]!=4 || p[1]!=251) return DS_E(X_DECOMP);
+    u32 count=gd_word(p)>>16, tail=gd_word(p+4);
+    u32 head=8+4*count;
+    if (!count || head>n || (tail&3)!=1 || tail>=262144 ||
+        (count-1)*65536ull+(tail>>2?tail>>2:65536)!=k->bytes) return DS_E(X_DECOMP);
+    u64 at=0;
+    for (u32 i=0;i<count;i++) {
+        u64 end=i+1<count?gd_word(p+12+4*i):at+gd_word(p+8);
+        if (end>n-head || end<at+128 || (end&3)) return DS_E(X_DECOMP);
+        if (!k->b) {
+            if (!gd_tile(p+head+at,end-at,k->to+65536ull*i,MIN(65536ull,k->bytes-65536ull*i))) return DS_E(X_DECOMP);
+            at=end; continue;
+        }
+        Job *j=calloc(1,sizeof *j); if (!j) return E_MEM;
+        j->fd=-2; j->who[0]=k; j->b=k->b; j->src=p+head+at; j->off=end-at;
+        j->v[0]=(struct iovec){k->to+65536ull*i,MIN(65536ull,k->bytes-65536ull*i)};
+        job_put(j); at=end;
+    }
+    return OK;
+}
 static void custom_add(Cmd *k) { // dữ liệu nén đã tới: giao cho chương trình
+    if (k->r.fmt==FMT_GDEFLATE && fac.conf[1]>=0) {
+        u32 hr=gd_submit(k); if (hr) cmd_err(k,hr);
+        batch_step(k->b); return;
+    }
     LOCK(); bool ok = ncustom < COUNT(custom); if (ok) { k->id = ++next_id; custom[ncustom++] = k; } UNLOCK();
     if (!ok) { cmd_err(k, E_MEM); batch_step(k->b); } else if (custom_event) signal_handle(custom_event);
 }
 static void job_run(Job *j) {
     int i = 0; u64 off = j->off; struct iovec *v = j->v; bool poked = false;
-    if (j->src) memcpy(v->iov_base, j->src, v->iov_len);
+    if (j->fd==-2) {
+        if (!gd_tile(j->src,j->off,v->iov_base,v->iov_len)) cmd_err(j->who[0],DS_E(X_DECOMP));
+    } else if (j->src) memcpy(v->iov_base, j->src, v->iov_len);
     else while (i < j->n) {
         ssize_t r = preadv(j->fd, v + i, j->n - i, (off_t)off);
         if (r < 0 && errno == EINTR) continue;
@@ -135,7 +167,8 @@ static void *job_main(void *p UNUSED) {
     return NULL;
 }
 static void job_put(Job *j) { // luồng đọc mở dần theo số việc đang chờ
-    static int most; if (!most) { long n = sysconf(_SC_NPROCESSORS_ONLN); most = fac.conf[0] > 0 ? MIN(fac.conf[0], 16) : (int)MAX(2, MIN(n, 6)); }
+    int limit=fac.conf[j->fd==-2?1:0];
+    int most=limit>0?MIN(limit,16):6;
     atomic_fetch_add(&j->b->left, 1); j->next = NULL;
     pthread_mutex_lock(&job_mu); bool more = (jobs || !workers) && workers < most;
     if (more) { pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 256 << 10); if (!pthread_create(&t, &a, job_main, NULL)) workers++; pthread_attr_destroy(&a); }
@@ -150,7 +183,7 @@ static void read_all(Batch *b, Cmd **v, int n) {
         Cmd *k = v[i]; u64 off = k->r.s.f.off, left = k->r.s.f.size; u8 *to = k->packed ? k->packed : k->to;
         if (j && (j->fd != k->file->fd || end != off || j->n == COUNT(j->v) || sum >= CHUNK || k->packed)) { job_put(j); j = NULL; }
         while (left) {
-            if (!j) { if (!(j = malloc(sizeof *j))) { cmd_err(k, E_MEM); break; } j->b = b; j->fd = k->file->fd; j->off = off; j->src = NULL; j->n = 0; sum = 0; }
+            if (!j) { if (!(j = malloc(sizeof *j))) { cmd_err(k, E_MEM); if (k->packed) batch_step(b); break; } j->b = b; j->fd = k->file->fd; j->off = off; j->src = NULL; j->n = 0; sum = 0; }
             u64 m = MIN(left, CHUNK - (sum < CHUNK ? sum : 0)); if (left - m < CHUNK / 4) m = left; if (k->packed) m = left; // bản nén đi một mạch để biết lúc nào đủ
             j->v[j->n] = (struct iovec){ to, m }; j->who[j->n++] = k; sum += m; to += m; off += m; left -= m; end = off;
             if (left || k->packed) { job_put(j); j = NULL; }
@@ -206,7 +239,7 @@ static u32 cmd_check(Queue *q, Cmd *k) {
     if (r->opt >> 8 || memcmp(r->zero, (u8[7]){ 0 }, 7)) return DS_E(X_RESERVED);
     if (src != q->d.type) return DS_E(X_SOURCE);
     if (dst > D_TILES) return E_ARG;
-    bool own = r->fmt >= FMT_CUSTOM || (r->fmt == FMT_GDEFLATE && fac.conf[1] < 0); if (r->fmt && !own) return DS_E(X_DECOMP); // GDEFLATE: chưa có bộ giải nén ở đây
+    if (r->fmt>FMT_GDEFLATE && r->fmt<FMT_CUSTOM) return DS_E(X_DECOMP);
     u64 size = src ? r->s.m.size : r->s.f.size;
     if (!src) { DFile *f = k->file; if (!f) return DS_E(X_HANDLE); if (f->closed || f->fd < 0) return DS_E(X_NOTOPEN); if (r->s.f.off > f->size || size > f->size - r->s.f.off) return DS_E(X_EOF); } else if (!r->s.m.p && size) return E_PTR;
     if (dst == D_MEMORY) { k->bytes = r->d.m.size; if (!r->d.m.p && k->bytes) return DS_E(X_ACCESS); }
@@ -397,7 +430,7 @@ F(q_Close) { LOCK(); submit(QU); QU->closed = true; UNLOCK(); poke(); return 0; 
 F(q_GetErrorEvent) { return QU->event; }
 F(q_RetrieveErrorRecord) { Queue *q = QU; ErrRec *o = P(ErrRec, 1); if (!o) return 0; LOCK(); if (q->err.count) *o = q->err; else memset(o, 0, sizeof *o), o->kind = ~0u; memset(&q->err, 0, sizeof q->err); if (q->event) kcall("ResetEvent", 1, q->event); UNLOCK(); return 0; }
 F(q_Query) { Queue *q = QU; struct { QDesc d; u16 empty, left; } *o = P(void, 1); if (!o) return 0; LOCK(); o->d = q->d; o->empty = (u16)(q->d.cap - q->used); u32 half = q->d.cap / 2u; o->left = (u16)(half - MIN(q->nwait, half)); UNLOCK(); return 0; }
-F(q_Support) { return 0; } // DSTORAGE_COMPRESSION_SUPPORT_NONE: định dạng tích hợp nào cũng chưa giải được ở đây
+F(q_Support) { return U32(1)==FMT_GDEFLATE && fac.conf[1]>=0?4:0; }
 static const ApiFn v_queue[] = { f_q_qi, f_q_add, f_q_rel, f_q_EnqueueRequest, f_q_EnqueueStatus, f_q_EnqueueSignal, f_q_Submit, f_q_Cancel, f_q_Close, f_q_GetErrorEvent, f_q_RetrieveErrorRecord, f_q_Query, f_q_EnqueueSetEvent, f_q_Support };
 static const ApiFn v_file[] = { f_file_qi, f_file_add, f_file_rel, f_file_Close, f_file_Info }, v_stat[] = { f_st_qi, f_st_add, f_st_rel, f_st_IsComplete, f_st_GetHResult };
 
@@ -455,7 +488,7 @@ F(fac_CreateStatusArray) {
 }
 F(fac_SetDebugFlags) { return 0; }
 F(fac_SetStagingBufferSize) { u32 n = U32(1); if (n > 1u << 30) return DS_E(0x20); fac.staging = n; return OK; }
-static const ApiFn v_fac[] = { f_fac_qi, f_fac_add, f_fac_rel, f_fac_OpenFile, f_fac_CreateQueue, f_fac_CreateStatusArray, f_fac_SetDebugFlags, f_fac_SetStagingBufferSize };
+static const ApiFn v_fac[] = { f_fac_qi, f_fac_add, f_fac_rel, f_fac_CreateQueue, f_fac_OpenFile, f_fac_CreateStatusArray, f_fac_SetDebugFlags, f_fac_SetStagingBufferSize };
 static u64 fac_vt[2]; // hai giao diện của cùng một đối tượng
 F(fac_qi) {
     fac_vt[0] = com_vtable("IDStorageFactory", v_fac, COUNT(v_fac)); fac_vt[1] = com_vtable("IDStorageCustomDecompressionQueue", v_cus, COUNT(v_cus));
@@ -467,7 +500,34 @@ F(DStorageGetFactory) { fac_vt[0] = com_vtable("IDStorageFactory", v_fac, COUNT(
 static u32 configure(const i32 *v, int n) { if (!v) return E_ARG; if (n > 7 && v[7] && !v[3]) return DS_E(0x36); if (fac.ref || queues) return DS_E(X_RUNNING); memset(fac.conf, 0, sizeof fac.conf); memcpy(fac.conf, v, (size_t)n * 4); return OK; }
 F(DStorageSetConfiguration) { return configure(P(i32, 0), 7); }
 F(DStorageSetConfiguration1) { return configure(P(i32, 0), 8); }
-F(DStorageCreateCompressionCodec) { void **out = P(void *, 3); if (!out) return E_PTR; *out = NULL; return U32(0) == FMT_GDEFLATE ? E_NOTIMPL_ : E_ARG; } // chưa có bộ nén và giải nén GDEFLATE
+static const Guid IID_Codec={0x84ef5121,0x9b43,0x4d03,{0xb5,0xc1,0xcc,0x34,0x60,0x6b,0x26,0x2d}};
+static const Guid *const codec_ids[]={&IID_Unk,&IID_Codec};
+typedef struct { u64 vt; _Atomic u32 ref; } Codec;
+F(codec_qi) { Codec *d=P(Codec,0); return give(&d->vt,&d->ref,P(Guid,1),codec_ids,2,P(void *,2)); }
+F(codec_add) { return ++P(Codec,0)->ref; }
+F(codec_rel) { Codec *d=P(Codec,0); u32 n=--d->ref; if (!n) free(d); return n; }
+F(codec_pack) { log_api("DirectStorage: chưa nén GDeflate"); return E_NOTIMPL_; }
+F(codec_bound) { log_api("DirectStorage: chưa hỗ trợ CompressBufferBound"); return 0; }
+F(codec_unpack) {
+    const u8 *p=P(u8,1); size_t *written=P(size_t,5);
+    if (written) *written=0;
+    if (!p || !P(void,3)) return E_PTR;
+    if (arg(c,2)<12 || arg(c,2)>UINT32_MAX) return E_ARG;
+    u32 count=gd_word(p)>>16, tail=gd_word(p+4)>>2;
+    if (!count || tail>=65536) return DS_E(X_DECOMP);
+    Cmd k={.to=P(u8,3),.bytes=(count-1)*65536ull+(tail?tail:65536)};
+    if (k.bytes>arg(c,4)) return DS_E(X_DSTSIZE);
+    k.r.opt=1; k.r.s.m.p=arg(c,1); k.r.s.m.size=U32(2);
+    u32 hr=gd_submit(&k); if (!hr && written) *written=k.bytes; return hr;
+}
+F(DStorageCreateCompressionCodec) {
+    static const ApiFn vt[]={f_codec_qi,f_codec_add,f_codec_rel,f_codec_pack,f_codec_unpack,f_codec_bound};
+    void **out=P(void *,3); if (!out) return E_PTR; *out=NULL;
+    if (U32(0)!=FMT_GDEFLATE) return E_ARG;
+    Codec *d=calloc(1,sizeof *d); if (!d) return E_MEM;
+    d->vt=com_vtable("IDStorageCompressionCodec",vt,COUNT(vt));
+    u32 hr=give(&d->vt,&d->ref,P(Guid,2),codec_ids,2,out); if (hr) free(d); return hr;
+}
 
 #define E(n) { "dstorage", #n, f_##n, NULL }
 const Api api_dstorage[] = { E(DStorageGetFactory), E(DStorageSetConfiguration), E(DStorageSetConfiguration1), E(DStorageCreateCompressionCodec), { 0 } };

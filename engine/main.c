@@ -88,6 +88,7 @@ void main_report(void) {
     jit_help_print();
 }
 
+static bool run_driver; // tiến trình này là máy chủ của một driver .sys (nt_driver_may.c)
 static _Noreturn void run(const char *exe, bool check, bool force_tso) {
     pe_start(exe, check);
     gate_init();
@@ -100,9 +101,9 @@ static _Noreturn void run(const char *exe, bool check, bool force_tso) {
     if (opt_on(OPT_SYS_SERVICES) && proc_parent()==4) svc_boot();
     u64 peb = *(u64 *)(self->teb + TEB_PEB);
     if (!exe) {
-        extern u32 msiexec_main(Cpu *);
+        extern u32 msiexec_main(Cpu *), driver_main(Cpu *);
         atomic_store(&self->cpu.in_api, 1);
-        process_exit(msiexec_main(&self->cpu));
+        process_exit(run_driver ? driver_main(&self->cpu) : msiexec_main(&self->cpu));
     }
     if (!main_module->entry) die("EXE không có điểm vào");
     atomic_store(&self->cpu.in_api, 1);                                 // như run_stages() trong nt_thread.c
@@ -129,6 +130,7 @@ static _Noreturn void run_child(int fd) {
     opt_begin(b.exe);
     begin();
     proc_start_handles();
+    if (b.script && (run_driver = !strcmp(b.script,"@driver"))) run(NULL, false, b.tso);
     if (b.script && !strcmp(b.script,"@msiexec")) run(NULL, false, b.tso);
     if (b.script) { u32 r; proc_begin(); r = cmd_main(b.script); proc_end(r); _exit(r & 255 ? (int)(r & 255) : r != 0); }
     run(b.exe, false, b.tso);

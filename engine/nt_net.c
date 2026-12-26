@@ -222,6 +222,7 @@ struct Sock {
     Obj *event; u64 hwnd, handle; u32 msg; // WSAEventSelect, WSAAsyncSelect
     _Atomic int mask; int posted, pending; u32 errs[10];
     u32 slot, gen;
+    struct AfdNode *polls;            // yêu cầu của \Device\Afd đang chờ socket này (nt_net_afd.h)
     Sock *next, **link;               // mọi socket của tiến trình
 };
 
@@ -233,7 +234,7 @@ static int epfd = -1;
 static _Atomic int started; // số lần WSAStartup chưa WSACleanup
 
 static void op_finish(Sock *s, Op *o, u32 err, bool at_once);
-static void net_events(Sock *s);
+static void net_events(Sock *s); static void afd_check(Sock *s); static u32 afd_cancel(Obj *owner, u64 iosb);
 
 static void sock_destroy(Obj *o) {
     Sock *s = (Sock *)o;
@@ -242,6 +243,7 @@ static void sock_destroy(Obj *o) {
     *s->link = s->next; if (s->next) s->next->link = s->link;
     pthread_mutex_unlock(&net_mu);
     for (int d = 0; d < 2; d++) for (Op *k; (k = s->q[d]);) { s->q[d] = k->next; op_finish(s, k, ERR_ABORTED, false); }
+    atomic_store(&s->closed, true); afd_check(s);
     close(s->fd);
     obj_put(s->event); obj_put(s->port);
     pthread_mutex_destroy(&s->mu); free(s);
@@ -549,6 +551,7 @@ static void pump(Sock *s) {
     if (atomic_load(&s->closed)) return;
     run_queue(s, 1); run_queue(s, 0);
     if (s->mask) net_events(s);
+    afd_check(s);
 }
 // Làm ngay nếu được, không thì xếp hàng. Trả về 0 khi xong ngay, ERR32 kèm WSA_IO_PENDING hay mã lỗi
 static u64 op_submit(Cpu *c, Sock *s, Op *o, int d, u64 ov, u64 fn, u32 *bytes) {
@@ -583,6 +586,7 @@ static bool cancel_ops(Sock *s, u64 ov, u32 tid) { // đang giữ s->mu
 bool socket_cancel(Obj *socket, u64 ov, u32 tid) {
     Sock *s = (Sock *)socket;
     pthread_mutex_lock(&s->mu); bool any = cancel_ops(s, ov, tid); pthread_mutex_unlock(&s->mu);
+    if (!tid && afd_cancel(socket, ov)) any = true;
     return any;
 }
 void socket_notify_modes(Obj *socket, u8 modes) { ((Sock *)socket)->notify |= modes; }
@@ -769,7 +773,7 @@ F(closesocket) {
     if (!s) return ERR32;
     pthread_mutex_lock(&s->mu);
     atomic_store(&s->closed, true); s->mask = 0;
-    cancel_ops(s, 0, 0);
+    cancel_ops(s, 0, 0); afd_check(s);
     pthread_mutex_unlock(&s->mu);
     if (atomic_load(&s->blockers)) shutdown(s->fd, SHUT_RDWR); // có luồng đang chờ trên fd này: đánh thức
     bool ok = handle_close(h);
@@ -1426,6 +1430,8 @@ F(WSAPoll) {
     free(p); free(s);
     return (u64)hits;
 }
+
+#include "nt_net_afd.h"
 
 // ---- event và thông điệp ----
 F(WSACreateEvent) { return handle_new(event_new(true, false)); }

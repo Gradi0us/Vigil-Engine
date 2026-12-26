@@ -315,7 +315,8 @@ X(SaPut) X(SaCopy) X(SaCopyData) X(SaRedim) X(SaVartype) X(SaSetIID) X(SaGetIID)
 X(CvSleepCs) X(CvSleepSrw) X(CvRtlCs) X(CvRtlSrw) X(OnceRun) X(OnceBegin) X(OnceEnd) X(RtlOnceRun) X(RtlOnceBegin) X(RtlOnceEnd) X(FibAdopt) X(FibNew) X(FibNewEx) X(FibIs) X(FibLeave) X(FibFree) X(FibGo) X(wglProc) X(glGetString)
 X(glGetStringi) X(gluString) X(gluError) X(wglExtA) X(wglExtE) X(glMap) X(glMapRange) X(glUnmap) X(glFlushRange) X(servname) X(servport) X(protoname) X(protonum) X(WSAIoctl) X(BCryptEncrypt) X(BCryptDecrypt) X(BCryptSignHash)
 X(BCryptVerify)
-X(MfAmType) X(GdipEncoders) X(GdipDecoders) X(TokenInfo) X(ProcAttr) X(WorkingSetEx) X(BarInit) X(BarEnter) X(BarDelete) X(OtmA) X(OtmW) X(CrackH) X(MakeH) X(CrackA) X(CrackW) X(MakeA) X(MakeW) X(AdaptersInfo) X(AdaptersAddresses) X(ArgvW)
+X(MfAmType) X(GdipEncoders) X(GdipDecoders) X(TokenInfo) X(ProcAttr) X(WorkingSetEx) X(BarInit) X(BarEnter) X(BarDelete) X(OtmA) X(OtmW) X(CrackH) X(MakeH) X(CrackA) X(CrackW) X(MakeA) X(MakeW) X(NtCreateFile) X(NtOpenFile) X(NtOpenKey) X(NtOpenKeyEx) X(NtOpenEvent) X(NtCreateEvent) X(NtOpenMutant) X(NtCreateMutant) X(NtOpenSemaphore) X(NtCreateSemaphore) X(NtOpenSection) X(NtLoadDriver) X(NtUnloadDriver)
+X(AdaptersInfo) X(AdaptersAddresses) X(ArgvW)
 #undef X
 
 const WowSpecial wow_specials[] = {
@@ -365,6 +366,7 @@ const WowSpecial wow_specials[] = {
     { "GetOutlineTextMetricsA", 12, wow_e_OtmA }, { "GetOutlineTextMetricsW", 12, wow_e_OtmW },
     { "WinHttpCrackUrl", 16, wow_e_CrackH }, { "WinHttpCreateUrl", 16, wow_e_MakeH }, { "InternetCrackUrlA", 16, wow_e_CrackA }, { "InternetCrackUrlW", 16, wow_e_CrackW }, { "InternetCreateUrlA", 16, wow_e_MakeA }, { "InternetCreateUrlW", 16, wow_e_MakeW },
     { "GetAdaptersInfo", 8, wow_e_AdaptersInfo }, { "GetAdaptersAddresses", 20, wow_e_AdaptersAddresses },
+    { "NtCreateFile", 44, wow_e_NtCreateFile }, { "ZwCreateFile", 44, wow_e_NtCreateFile }, { "NtOpenFile", 24, wow_e_NtOpenFile }, { "ZwOpenFile", 24, wow_e_NtOpenFile }, { "NtOpenKey", 12, wow_e_NtOpenKey }, { "ZwOpenKey", 12, wow_e_NtOpenKey }, { "NtOpenKeyEx", 16, wow_e_NtOpenKeyEx }, { "ZwOpenKeyEx", 16, wow_e_NtOpenKeyEx }, { "NtOpenEvent", 12, wow_e_NtOpenEvent }, { "ZwOpenEvent", 12, wow_e_NtOpenEvent }, { "NtCreateEvent", 20, wow_e_NtCreateEvent }, { "ZwCreateEvent", 20, wow_e_NtCreateEvent }, { "NtOpenMutant", 12, wow_e_NtOpenMutant }, { "ZwOpenMutant", 12, wow_e_NtOpenMutant }, { "NtCreateMutant", 16, wow_e_NtCreateMutant }, { "ZwCreateMutant", 16, wow_e_NtCreateMutant }, { "NtOpenSemaphore", 12, wow_e_NtOpenSemaphore }, { "ZwOpenSemaphore", 12, wow_e_NtOpenSemaphore }, { "NtCreateSemaphore", 20, wow_e_NtCreateSemaphore }, { "ZwCreateSemaphore", 20, wow_e_NtCreateSemaphore }, { "NtOpenSection", 12, wow_e_NtOpenSection }, { "ZwOpenSection", 12, wow_e_NtOpenSection }, { "NtLoadDriver", 4, wow_e_NtLoadDriver }, { "ZwLoadDriver", 4, wow_e_NtLoadDriver }, { "NtUnloadDriver", 4, wow_e_NtUnloadDriver }, { "ZwUnloadDriver", 4, wow_e_NtUnloadDriver },
     { "CommandLineToArgvW", 8, wow_e_ArgvW }, { "MFCreateAMMediaTypeFromMFMediaType", 24, wow_e_MfAmType },
     { NULL, 0, NULL }
 };

@@ -334,10 +334,13 @@ API(user32_GetRawInputDeviceList) { // RAWINPUTDEVICELIST: handle, loại
 }
 static u64 raw_info(Cpu *c, bool wide) { // (thiết bị, lệnh, *ra, *cỡ)
     const bool kb = U32(0) == 0x10003; const u32 cmd = U32(1); u32 *size = P(u32, 3); u8 *o = P(u8, 2);
-    const char *s = kb ? "\\\\?\\HID#VIGIL&KEYBOARD" : "\\\\?\\HID#VIGIL&MOUSE";
-    const u32 v[8] = { 32, kb, kb ? 4 : 2, kb ? 0 : 5, kb, kb ? 12 : 0, 3, 104 }, need = cmd == 0x20000007 ? (u32)strlen(s) + 1 : 32;
-    if (cmd != 0x20000007 && cmd != 0x2000000b) return ~0u;
-    if (!o || *size < need) { *size = need; return o ? ~0u : 0; }
+    const char *s = kb ? "\\\\?\\ROOT#VIGIL_KEYBOARD#0000#{884b96c3-56ef-11d1-bc8c-00a0c91405dd}" : "\\\\?\\ROOT#VIGIL_MOUSE#0000#{378de44c-56ef-11d1-bc8c-00a0c91405dd}"; // đúng tên trong setupapi
+    const u32 v[8] = { 32, kb, kb ? 4 : 2, kb ? 0 : 5, kb, kb ? 12 : 0, 3, 104 };
+    if (!size || (cmd != 0x20000007 && cmd != 0x2000000b && cmd != 0x20000005)) { set_err(c, 87); return ~0u; }
+    if (!kb && U32(0) != 0x10001) { set_err(c, 6); return ~0u; }
+    if (cmd == 0x20000005) { *size = 0; return 0; } // dữ liệu HID đã phân tích: chuột và phím không có
+    const u32 need = cmd == 0x20000007 ? (u32)strlen(s) + 1 : 32;
+    if (!o || *size < need) { *size = need; if (o) set_err(c, 122); return o ? ~0u : 0; }
     if (cmd == 0x20000007) put_ascii(o, s, wide); else memcpy(o, v, 32);
     return need;
 }

@@ -104,7 +104,16 @@ for k in x64 arm64; do
     VIGIL_DLL='msvcp140=tat;d3d9=tat' timeout 120 $R "$G/maywin.exe" off &&
         ok "maywin off $k" || no "maywin off $k"
 done
-for n in files sys threads seh gui proc sec dichvu net chu gdip ram nhan2 cuaso2 mang2 nls tls0; do self $n; done
+if command -v python3 > /dev/null; then # so từng dòng với bản ghi trên Windows thật; TRAN chỉ được hạ, không được nâng
+    TRAN=136
+    for k in x64 arm64; do
+        [ $k = x64 ] && R=$X || R=$A
+        for p in handles sync threads memory files modules registry text window gdi net native; do timeout 120 $R "$G/that.exe" $p 2>> "$T/that.$k.err" || echo "[$p thoát với mã $?]"; done | tr -d '\r' > "$T/that.$k.txt"
+        PYTHONUTF8=1 python3 ../tools/so_that.py so tests/that/windows.txt "$T/that.$k.txt" tests/that/biet.txt $TRAN > "$T/that.$k.lech" && ok "that $k: $(tail -1 "$T/that.$k.lech")" || no "that $k: $(tail -1 "$T/that.$k.lech")"
+    done
+fi
+for n in files sys threads seh gui proc sec dichvu net chu gdip ram nhan2 thietbi cuaso2 mang2 nls tls0; do self $n; done
+VIGIL_OPT="he.driver=1" self driver; VIGIL_OPT="he.driver=1" self kmdf; self driver tat # driver .sys chạy trong tiến trình riêng; tắt công tắc thì trả lỗi như trước
 (case "$A" in qemu*) A=$X ;; esac; VIGIL_OPT="ban.chung=1" self ban; exit $fail) || fail=1 # hai tiến trình đọc nhớ của nhau: qemu không làm được, bản ARM64 thử trên điện thoại (android/chay-song-song.sh)
 # mã đã dịch được lưu lại: lượt sau hầu như không phải dịch gì. Lỗi từng gặp: một hàm trả kết quả bằng cờ làm cả bộ lưu bị bỏ mỗi lần chạy
 mkdir -p "$T/luu"; rm -rf "$T/luu"/*; for k in 1 2; do VIGIL_ROOT="$(cd "$T/luu" && pwd)/c" timeout 60 $A --stats "$G/cpu.exe" 1 2>&1 > /dev/null | grep -a 'lệnh x86 đã dịch' | sed 's/.*giây, \([0-9]*\) khối.*/\1/' > "$T/luu.$k"; done
@@ -150,6 +159,7 @@ if coi w32 && [ -s "$G/w32_crt.exe" ]; then
         [ $k = x64 ] && R=$X || R=$A
         timeout 60 $R "$G/w32_crt.exe" 2> "$T/w32_crt.$k.err" | tr -d '\r' > "$T/w32_crt.$k.txt"; cmp -s "$T/w32_crt.want" "$T/w32_crt.$k.txt" && ok "w32_crt $k: giống hệt bản Linux" || no "w32_crt $k"
         for n in w32_thr w32_gui w32_use dialog_32 msi_32 files_32 threads_32 gdip_32 chu_32 mf_32; do timeout 120 $R "$G/$n.exe" > "$T/$n.$k.txt" 2> "$T/$n.$k.err" && ok "$n $k: $(tail -1 "$T/$n.$k.txt" | tr -d '\r')" || no "$n $k"; done
+        VIGIL_OPT="he.driver=1" timeout 120 $R "$G/driver_32.exe" > "$T/driver_32.$k.txt" 2> "$T/driver_32.$k.err" && ok "driver_32 $k: $(tail -1 "$T/driver_32.$k.txt" | tr -d '\r')" || no "driver_32 $k"
     done
 fi
 if coi linux; then
@@ -178,12 +188,15 @@ if { coi 3d || coi arm3d; } && [ -s "$G/d11.exe" ] && [ -f "$ICD" ]; then # lớ
     ve() { n=$1; shift; timeout 900 "$@" > "$T/$n.txt" 2> "$T/$n.err" && ok "$n: $(tail -1 "$T/$n.txt" | tr -d '\r')" || { no "$n"; grep -a SAI "$T/$n.txt" | head -5; tail -3 "$T/$n.err"; }; }
     if coi 3d; then
     gcc -std=gnu11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections tests/d12_tile.c -Wl,--gc-sections -o "$T/d12_tile" && "$T/d12_tile" && ok d12_tile || no d12_tile
+    VIGIL_OPT="gpu.indirect=1;gpu.hoi=1" ve d12.indirect $X "$G/d12.exe"
     VIGIL_STATS=1 VIGIL_OPT='gpu.tile=1;gpu.nap=0;gpu.gop=0' ve d12.tile $X "$G/d12.exe"
 gcc -std=gnu11 -O2 -I. -I../core -o "$T/vk_thu" tests/vk_thu.c d3d_vk.c d3d_bc.c d3d_clip.c bo_nho.c dieu_phoi.c toi_uu.c decode.c ../core/nhip.c -lpthread -ldl -lm > "$T/vk_thu.dung" 2>&1 &&
     "$T/vk_thu" > "$T/vk_thu.txt" 2>&1 && ok "vk_thu: $(tail -1 "$T/vk_thu.txt")" || { no vk_thu; grep -aE "HỎNG|error" "$T/vk_thu.txt" "$T/vk_thu.dung" | head -5; }
 VIGIL_VK_WSI=driver timeout 100 "$T/vk_thu" > "$T/vk_wsi.txt" 2>&1 && ok "swapchain của driver: $(tail -1 "$T/vk_wsi.txt")" || { no "swapchain của driver"; grep -a HỎNG "$T/vk_wsi.txt" | head -5; }
-    for n in hlsl dxgi d8 d9 d10 d11 d12 d3dx d2d gl luoi dstorage; do ve "$n.x64" $X "$G/$n.exe"; done
+    # Các guest này cũng thử GDeflate, effect, trộn đỉnh, LOD, indirect và HLSL.
+    for n in hlsl dxgi d8 d9 d10 d11 d12 d3dx d2d gl luoi; do ve "$n.x64" $X "$G/$n.exe"; done
     for n in d9 d10 d11 d12; do VIGIL_VK_NOBC=1 ve "$n.x64" $X "$G/$n.exe"; done # như GPU không đọc được ảnh BC
+    ve dstorage.x64 $X "$G/dstorage.exe" 8
     for n in d9 d10 d11 d12 hlsl gl; do VIGIL_VK_NOCLIP=1 ve "$n.x64" $X "$G/$n.exe"; done # như Mali không có clip distance (d3d_clip.c)
     for n in d9_32 d8_32 d3dx_32 hlsl_32 luoi_32 gl_32 d10_32 d11_32; do [ -s "$G/$n.exe" ] && ve "$n.x64" $X "$G/$n.exe"; done
     for n in vkcube d3d9cube d3d11cube d3d12cube; do VIGIL_SHOT="$T/$n.%d.png:5" ve "$n.x64" $X "$G/$n.exe" 8; done

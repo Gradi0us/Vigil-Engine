@@ -1153,7 +1153,7 @@ static bool host_of(Cpu *c, const char *win, char *out) { // PMAX byte
     if (!path_host(win, out, PMAX)) { set_err(c, errno == ENAMETOOLONG ? E_TOOLONG : E_NOPATH); return false; }
     return true;
 }
-static bool bad_name(const char *p) { if (!strncmp(p, "\\\\?\\", 4)) p += 4; return strpbrk(p, "*?\"<>|") != NULL; }
+static bool bad_name(const char *p) { if (!strncmp(p, "\\\\?\\", 4) || !strncmp(p, "\\??\\", 4)) p += 4; return strpbrk(p, "*?\"<>|") != NULL; }
 
 AW(GetFullPathName) {
     STR(p, 0); char f[PMAX]; u32 cap = U32(1);
@@ -1226,6 +1226,7 @@ static void file_destroy(Obj *o) {
     LOCK(file_mu); f->next->prev = f->prev; f->prev->next = f->next; UNLOCK(file_mu);
     if (f->del && f->host) { if (f->dir) rmdir(f->host); else unlink(f->host); }
     if (f->pipe) pipe_destroy(f->pipe);
+    if (f->ops && f->ops->close) f->ops->close(f);
     if (f->dir) watch_file_gone(f);
     if (f->own && f->fd >= 0) close(f->fd);
     for (Range *r = f->locks, *n; r; r = n) { n = r->next; free(r); }
@@ -1312,7 +1313,10 @@ static u64 file_open(Cpu *c, const char *name, u32 access, u32 share, u32 disp, 
         if (fd < 0) return failv(c, E_NOFILE, BAD_HANDLE);
         u64 r = handle_from_fd(fd, access, true); set_err(c, 0); return r;
     }
-    if (nhan2_device_open && !strncmp(name, "\\\\.\\", 4)) { u32 e = 0; u64 h2 = nhan2_device_open(name, access, &e); if (h2) { set_err(c, 0); return h2; } if (e) return failv(c, e, BAD_HANDLE); }
+    if (nhan2_device_open && (!strncmp(name, "\\\\.\\", 4) || !strncmp(name, "\\\\?\\", 4))) {
+        u32 e = 0; u64 h2 = nhan2_device_open(name, access, &e); if (e) return failv(c, e, BAD_HANDLE);
+        if (h2) { File *d = (File *)handle_get(h2, OBJ_FILE); if (d) { d->flags = flags; d->share = share; obj_put(&d->o); } set_err(c, 0); return h2; }
+    }
     if (disp < 1 || disp > 5) return failv(c, E_PARAM, BAD_HANDLE);
     if (bad_name(name)) return failv(c, E_NAME, BAD_HANDLE);
     bool rd = access & (A_READ | A_EXEC), wr = access & A_WRITE, ap = access & A_APPEND;
@@ -1379,7 +1383,7 @@ static void port_post(Port *p, u64 key, u64 ov, u32 bytes, u64 status) {
     Packet *k = malloc(sizeof *k); *k = (Packet){ NULL, key, ov, status, bytes };
     LOCK(p->mu); *p->tail = k; p->tail = &k->next; pthread_cond_signal(&p->cv); UNLOCK(p->mu);
 }
-static u32 to_status(u32 e);
+static u32 to_status(u32 e); static u64 dev_rw(Cpu *c, File *f, void *buf, u32 n, u32 *got, Ov *ov, bool wr); static bool dev_nt_rw(Cpu *c, bool wr, u32 *st); // nt_core_dev.h
 static void ov_done(Cpu *c UNUSED, File *f, Ov *ov, u32 err, u64 n) {
     if (!ov) return;
     ov->bytes = n;
@@ -1416,6 +1420,7 @@ static u64 file_rw(Cpu *c, u64 h, void *buf, u32 n, u32 *got, Ov *ov, bool wr) {
     File *f = (File *)any;
     if (any->type != OBJ_FILE || !(f->access & (wr ? A_WRITE | A_APPEND : A_READ | A_EXEC))) { u32 e = any->type != OBJ_FILE ? E_HANDLE : E_ACCESS; obj_put(any); return fail(c, e); }
     if (f->pipe) { u64 r = pipe_rw(c, f, buf, n, got, ov, wr); obj_put(&f->o); return r; }
+    if (f->ops) { u64 r = dev_rw(c, f, buf, n, got, ov, wr); obj_put(&f->o); return r; }
     i64 off = -1; u64 done = 0; u32 err = 0;
     if (ov && f->type == FT_DISK) { off = (i64)((u64)ov->off_hi << 32 | ov->off); if (off < 0) off = wr && off == -1 ? lseek(f->fd, 0, SEEK_END) : 0; }
     if (wr && f->fd == 1) fflush(stdout);
@@ -1459,16 +1464,16 @@ static u64 ov_result(Cpu *c, u32 *bytes, u32 ms, bool alertable) {
         if (r == 0xC0) return fail(c, 0xC0);
     }
     if (bytes) *bytes = (u32)ov->bytes;
-    return s == 0x103 ? fail(c, E_IOINCOMPLETE) : s >> 30 == 3 ? fail(c, nt_to_win(s)) : 1;
+    return s == 0x103 ? fail(c, E_IOINCOMPLETE) : s >> 31 ? fail(c, nt_to_win(s)) : 1;
 }
 F(GetOverlappedResult) { return ov_result(c, P(u32, 2), U32(3) ? ~0u : 0, false); }
 F(GetOverlappedResultEx) { return ov_result(c, P(u32, 2), U32(3), U32(4)); }
 bool socket_cancel(Obj *socket, u64 overlapped, u32 tid); void socket_notify_modes(Obj *socket, u8 modes); // nt_net.c
 void thread_priority_class(u32 cls);                            // nt_thread.c
 F(CancelIo) { Obj *so = handle_get(arg(c, 0), OBJ_SOCKET); if (so) { socket_cancel(so, 0, self->id); obj_put(so); return 1; }
-    File *f = file_get(c, arg(c, 0), 0); if (!f) return 0; if (f->pipe) pipe_cancel(f, 0); else if (f->dir) watch_cancel(f, 0); obj_put(&f->o); return 1; }
+    File *f = file_get(c, arg(c, 0), 0); if (!f) return 0; if (f->pipe) pipe_cancel(f, 0); else if (f->ops) { if (f->ops->cancel) f->ops->cancel(f, 0); } else if (f->dir) watch_cancel(f, 0); obj_put(&f->o); return 1; }
 F(CancelIoEx) { Obj *so = handle_get(arg(c, 0), OBJ_SOCKET); if (so) { bool hit = socket_cancel(so, arg(c, 1), 0); obj_put(so); return hit ? 1 : fail(c, E_NOTFOUND); }
-    File *f = file_get(c, arg(c, 0), 0); if (!f) return 0; int n = f->pipe ? pipe_cancel(f, arg(c, 1)) : f->dir ? watch_cancel(f, arg(c, 1)) : 0; obj_put(&f->o); return n ? 1 : fail(c, E_NOTFOUND); }
+    File *f = file_get(c, arg(c, 0), 0); if (!f) return 0; int n = f->pipe ? pipe_cancel(f, arg(c, 1)) : f->ops ? f->ops->cancel ? f->ops->cancel(f, arg(c, 1)) : 0 : f->dir ? watch_cancel(f, arg(c, 1)) : 0; obj_put(&f->o); return n ? 1 : fail(c, E_NOTFOUND); }
 F(CancelSynchronousIo) { return fail(c, E_NOTFOUND); }
 
 static void port_destroy(Obj *o);
@@ -1510,7 +1515,7 @@ F(GetQueuedCompletionStatus) {
     int n = port_take(p, &k, 1, U32(4)); obj_put(&p->o);
     if (!n) { *P(u64, 3) = 0; return fail(c, E_TIMEOUT); }
     *P(u32, 1) = k.bytes; *P(u64, 2) = k.key; *P(u64, 3) = k.ov;
-    return k.status >> 30 != 3 ? 1 : fail(c, nt_to_win((u32)k.status));
+    return !(k.status >> 31 & 1) ? 1 : fail(c, nt_to_win((u32)k.status));
 }
 F(GetQueuedCompletionStatusEx) {
     Port *p = port_get(c, arg(c, 0)); Packet k[64]; u64 *e = P(u64, 1); u32 max = U32(2);
@@ -1551,6 +1556,7 @@ F(GetFileSizeEx) { struct stat st; if (!file_stat(c, arg(c, 0), &st, NULL)) retu
 F(GetFileType) { File *f = file_get(c, arg(c, 0), 0); if (!f) return 0; u32 t = f->type; obj_put(&f->o); set_err(c, 0); return t; }
 F(FlushFileBuffers) {
     File *f = file_get(c, arg(c, 0), A_WRITE | A_APPEND); if (!f) return 0;
+    if (f->ops) { u64 info = 0; u32 st = f->ops->io ? f->ops->io(f, DEV_FLUSH, 0, 0, NULL, 0, NULL, 0, &info, NULL) : 0xC0000010u; obj_put(&f->o); return st ? fail(c, nt_to_win(st)) : 1; }
     int r = f->pipe ? !pipe_flush(f) : f->type == FT_DISK ? fdatasync(f->fd) : 0; if (r) set_errno_err(c);
     obj_put(&f->o); return !r;
 }
@@ -1995,11 +2001,6 @@ AW(SetVolumeLabel) { return fail(c, E_ACCESS); }
 AW(QueryDosDevice) { STR(p, 0); if (!p) return fail(c, E_SMALLBUF); int d = drive_of(p); if (d != 'C' && d != 'Z') return fail(c, E_NOFILE); u32 r = str_out(P(void, 1), U32(2), d == 'C' ? "\\Device\\HarddiskVolume1" : "\\Device\\HarddiskVolume2", w); if (r >= U32(2)) return fail(c, E_SMALLBUF); return r + 2; }
 
 extern u64 nhan2_ioctl(u64 h, u32 code, const void *in, u32 nin, void *out, u32 nout, u32 *got) __attribute__((weak)); // nt_them_nhan2.c: 0 xong, 1 không biết mã, còn lại là mã lỗi
-F(DeviceIoControl) {
-    u32 got = 0, e = nhan2_ioctl ? (u32)nhan2_ioctl(arg(c, 0), U32(1), P(void, 2), U32(3), P(void, 4), U32(5), &got) : E_FUNCTION;
-    if (P(u32, 6)) *P(u32, 6) = got;
-    return e ? fail(c, e) : 1;
-}
 
 // ======== ánh xạ tệp ========
 
@@ -3437,8 +3438,10 @@ static const struct { u32 st, err; } nt_err[] = {
     { 0xC0000024, E_HANDLE }, { 0xC0000033, E_NAME }, { 0xC0000034, E_NOFILE }, { 0xC0000035, E_EXISTS }, { 0xC000003A, E_NOPATH }, { 0xC0000043, E_SHARING }, { 0xC0000045, E_PARAM }, { 0xC0000054, E_LOCKED }, { 0xC000007A, 127 }, { 0xC000007B, 193 }, { 0xC000007F, E_DISKFULL }, { 0xC000009A, E_NOSYSRES },
     { 0xC00000BA, E_ACCESS }, { 0xC00000BB, E_NOTSUPPORTED }, { 0xC0000101, E_NOTEMPTY }, { 0xC0000103, E_NOTADIR }, { 0xC0000120, 995 }, { 0xC0000135, 126 }, { 0xC0000139, 127 }, { 0xC000014B, E_BROKENPIPE }, { 0xC0000225, E_NOTFOUND }, { 0xC00000FD, 1001 }, { 0xC00000B5, 121 }, { 0xC000013B, 64 }, { 0xC000013C, 64 }, { 0xC000020C, 64 }, { 0xC000020D, 64 },
     { 0xC0000236, 1225 }, { 0xC000023C, 1231 }, { 0xC000023D, 1232 }, { 0xC0000240, 1235 }, { 0xC0000241, 1236 }, { 0xC00000B1, 231 }, { 0xC00000B0, 233 }, { 0xC00000AC, 231 }, { 0xC00000AD, 230 }, { 0xC00000AE, 231 }, { 0xC00000B2, 535 }, { 0xC00000B3, 536 }, { 0xC00000D9, 232 },
+    { 0xC0000061, 1314 }, { 0xC0000275, 4390 }, { 0xC00002B8, 1179 }, { 0xC00002B6, 1617 }, { 0xC00000C0, 433 }, { 0xC000009D, 1167 }, { 0xC0000263, 127 }, { 0xC00000A2, 19 }, { 0xC00000A3, 21 }, { 0xC0000013, 21 }, { 0xC0000185, 1117 }, { 0xC0000184, 22 }, { 0xC000009C, 23 }, { 0xC0000056, E_ACCESS }, { 0xC0000121, E_ACCESS },
+    { 0xC0000206, 1784 }, { 0xC00000E5, 1359 }, { 0xC000010A, E_ACCESS }, { 0xC0000037, E_HANDLE }, { 0xC000010E, 1056 }, { 0xC000036B, 1275 }, { 0xC0000142, 1114 }, { 0xC0000428, 577 }, { 0xC0000194, 1131 }, { 0xC000014F, 1005 }, { 0xC000003E, 23 }, { 0xC0000015, 27 }, { 0xC0000055, 170 }, { 0x80000011, 170 }, { 0xC0000365, 1275 },
 };
-static u32 to_status(u32 e) { if (!e) return 0; for (size_t i = 0; i < sizeof nt_err / sizeof *nt_err; i++) if (nt_err[i].err == e && nt_err[i].st >> 30 == 3) return nt_err[i].st; return 0xC0000001; }
+static u32 to_status(u32 e) { if (!e) return 0; if (e == E_MOREDATA) return 0x80000005u; for (size_t i = 0; i < sizeof nt_err / sizeof *nt_err; i++) if (nt_err[i].err == e && nt_err[i].st >> 30 == 3) return nt_err[i].st; return 0xC0000001; }
 u32 nt_to_win(u32 s) { if (s >> 16 == 0xC007 || s >> 16 == 0x8007) return s & 0xffff; for (size_t i = 0; i < sizeof nt_err / sizeof *nt_err; i++) if (nt_err[i].st == s) return nt_err[i].err; return 317; }
 F(RtlNtStatusToDosError) { return nt_to_win(U32(0)); }
 #define f_RtlNtStatusToDosErrorNoTeb f_RtlNtStatusToDosError
@@ -3448,6 +3451,7 @@ F(RtlGetLastWin32Error) { return get_err(c); }
 F(RtlSetLastWin32ErrorAndNtStatusFromNtStatus) { return fail(c, (u32)f_RtlNtStatusToDosError(c)); }
 F(RtlGetCurrentPeb) { return *(u64 *)(c->gs + TEB_PEB); }
 F(NtClose) { return handle_close(arg(c, 0)) ? 0 : ST_HANDLE; }
+extern u32 nhan2_sysinfo(u32 cls, void *out, u32 cap, u32 *need) __attribute__((weak));
 F(NtQuerySystemInformation) {
     u32 cls = U32(0), cap = U32(2), n = 0; u8 b[64 * 48] = { 0 }; int cpus = cpu_count(); struct sysinfo si; sysinfo(&si);
     switch (cls) {
@@ -3456,7 +3460,7 @@ F(NtQuerySystemInformation) {
     case 3: n = 48; *(u64 *)b = now_ft() - (u64)si.uptime * 10000000; *(u64 *)(b + 8) = now_ft(); *(i64 *)(b + 16) = -tz_off() * 10000000; break;
     case 8: n = (u32)cpus * 48; break; // thời gian từng lõi: để 0
     case 35: n = 2; b[1] = 1; break; // không có trình gỡ lỗi kernel
-    default: log_api("NtQuerySystemInformation %u: chưa có", cls); return ST_BADCLASS;
+    default: { u32 st = nhan2_sysinfo ? nhan2_sysinfo(cls, P(void, 1), cap, P(u32, 3)) : ST_BADCLASS; if (st == ST_BADCLASS) log_api("NtQuerySystemInformation %u: chưa có", cls); return st; } // nt_them_thietbi.c
     }
     if (P(u32, 3)) *P(u32, 3) = n;
     if (cap < n) return ST_INFOLEN;
@@ -3768,6 +3772,7 @@ F(SHGetStockIconInfo) { return 0x80004005; }
 
 static u64 nt_rw(Cpu *c, bool wr) {
     u64 *io = P(u64, 4), *at = P(u64, 7); u32 n = U32(6), got = 0, old = get_err(c), st = 0; Ov ov = { 0 };
+    { u32 r; if (dev_nt_rw(c, wr, &r)) return r; }
     if (at && *at < ~0ull - 1) { ov.off = (u32)*at; ov.off_hi = (u32)(*at >> 32); } else at = NULL;
     if (!file_rw(c, arg(c, 0), P(void, 5), n, &got, at ? &ov : NULL, wr)) st = to_status(get_err(c));
     else if (!wr && n && !got) st = 0xC0000011;
@@ -3777,17 +3782,29 @@ static u64 nt_rw(Cpu *c, bool wr) {
 }
 F(NtReadFile) { return nt_rw(c, false); }
 F(NtWriteFile) { return nt_rw(c, true); }
+// tên kiểu NT -> tên Win32: "\\??\\X", "\\DosDevices\\X" và "\\Device\\X" thành "\\\\.\\..." khi X không phải đường dẫn trên ổ đĩa
+static void nt_name(char *p, size_t cap) {
+    static const char *const dos[] = { "\\??\\", "\\DosDevices\\", "\\GLOBAL??\\", "\\??\\GLOBALROOT\\" }; char t[PMAX * 2];
+    snprintf(t, sizeof t, "%s", p);
+    if (!strncasecmp(t, dos[3], strlen(dos[3]))) memmove(t, t + strlen(dos[3]) - 1, strlen(t) - strlen(dos[3]) + 2);
+    if (!strncasecmp(t, "\\Device\\", 8)) {
+        if (!strncasecmp(t, "\\Device\\HarddiskVolume", 22) && (t[22] == '1' || t[22] == '2') && t[23] == '\\') snprintf(p, cap, "\\??\\%c:%s", t[22] == '1' ? 'C' : 'Z', t + 23); else snprintf(p, cap, "\\\\.\\GLOBALROOT%s", t);
+        return;
+    }
+    for (int i = 0; i < 3; i++) if (!strncasecmp(t, dos[i], strlen(dos[i]))) { const char *n = t + strlen(dos[i]); snprintf(p, cap, "%s%s", n[0] && n[1] == ':' && n[2] ? "\\??\\" : strchr(n, '#') || !strncasecmp(n, "Volume{", 7) ? "\\\\?\\" : "\\\\.\\", n); return; }
+}
 static u64 nt_open(Cpu *c, u32 share, u32 disp, u32 opt, u32 attr) {
     static const u8 map[6] = { 2, 3, 1, 4, 5, 2 }; const u64 *oa = P(u64, 2); u64 *io = P(u64, 3); UStr *name = (UStr *)oa[2]; char p[PMAX * 2] = ""; u32 old = get_err(c), access = U32(1);
     if (disp > 5) return ST_PARAM;
     if (oa[1]) { File *f = file_get(c, oa[1], 0); if (!f) { set_err(c, old); return ST_HANDLE; } path_win(f->host ? f->host : "/", p, sizeof p - 1); obj_put(&f->o); if (name->len) strcat(p, "\\"); }
     size_t k = strlen(p); w2a((u16 *)name->buf, name->len / 2, p + k, sizeof p - k);
+    if (!k) nt_name(p, sizeof p);
     if (opt & 1 && (disp == 2 || disp == 3)) { char h[PMAX]; if (path_host(p, h, sizeof h) && mkdir(h, 0777) && (disp == 2 || errno != EEXIST)) { u32 e = path_err(h); return to_status(e); } disp = 1; } // FILE_DIRECTORY_FILE
-    u64 h = file_open(c, p, access, share, map[disp], (attr & 0xffff) | 0x02000000 | (opt & 0x1000 ? 0x04000000 : 0)); u32 e = get_err(c);
+    u64 h = file_open(c, p, access, share, map[disp], (attr & 0xffff) | 0x02000000 | (opt & 0x1000 ? 0x04000000 : 0) | (opt & 0x30 ? 0 : 0x40000000)); u32 e = get_err(c);
     set_err(c, old);
     if (h == BAD_HANDLE) return to_status(e);
-    if (opt & 0x41) { struct stat st; File *f = (File *)handle_get(h, OBJ_FILE); fstat(f->fd, &st); obj_put(&f->o); bool dir = S_ISDIR(st.st_mode); if (dir != !!(opt & 1)) { handle_close(h); return dir ? 0xC00000BA : 0xC0000103; } }
-    *P(u64, 0) = h; io[0] = 0; io[1] = e == E_EXISTS || disp == 1 ? 1 : 2; return 0;
+    if (opt & 0x41) { struct stat st; File *f = (File *)handle_get(h, OBJ_FILE); if (!f || f->ops) { obj_put((Obj *)f); goto ok; } fstat(f->fd, &st); obj_put(&f->o); bool dir = S_ISDIR(st.st_mode); if (dir != !!(opt & 1)) { handle_close(h); return dir ? 0xC00000BA : 0xC0000103; } }
+ok: *P(u64, 0) = h; io[0] = 0; io[1] = e == E_EXISTS || disp == 1 ? 1 : 2; return 0;
 }
 static bool nt_pipe_open(Cpu *c, u64 *out, u32 access, u32 opt, u64 *r); // nt_core_more.h
 F(NtCreateFile) { u64 r; return nt_pipe_open(c, P(u64, 0), U32(1), U32(8), &r) ? r : nt_open(c, U32(6), U32(7), U32(8), U32(5)); }
@@ -3835,6 +3852,7 @@ F(NtSetInformationFile) {
 
 #define R(d, n) { d, #n, f_##n, NULL },
 #include "nt_core_ext.h"
+#include "nt_core_dev.h"
 #include "nt_core_shell.h"
 #include "nt_core_more.h"
 #define K(n) R("kernel32", n)

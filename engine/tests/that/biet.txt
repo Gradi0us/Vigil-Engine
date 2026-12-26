@@ -1,0 +1,10 @@
+# Các dòng lệch chấp nhận được, mỗi dòng là phần trước dấu = trong windows.txt. Thêm dòng nào phải kèm lý do.
+# Cấu tạo bên trong của SRWLOCK: chương trình không được đọc
+sync.SRW owned
+sync.SRW two shared
+# Chuột của máy ghi đáp án có 8 nút
+win.GetSystemMetrics(43)
+# WM_DWMNCRENDERINGCHANGED của máy ghi đáp án chen vào trước tin nhắn đã gửi
+win.PeekMessage(posted before quit)
+# DLL chỉ có khi máy cài thêm (vulkan-1 theo driver)
+dll.vulkan-1
