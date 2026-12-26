@@ -108,7 +108,7 @@ static bool run_blocks(VkFormat f, const u8 *bc, u8 *out, int codec, u32 w, u32 
     VkPipeline p = pipe_get(kind_of(f) + NKIND * codec); if (!p || !ma.map || !mb.map) return false;
     if (!pool) { VkCommandPoolCreateInfo i = SB(VkCommandPoolCreateInfo, COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = d->family); d->vkCreateCommandPool(d->h, &i, NULL, &pool); }
     memcpy(ma.map, bc, w / 4 * (h / 4) * bb); VkCommandBufferAllocateInfo ai = SB(VkCommandBufferAllocateInfo, COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .commandBufferCount = 1); VkCommandBuffer cb; d->vkAllocateCommandBuffers(d->h, &ai, &cb); VkCommandBufferBeginInfo bi = SB(VkCommandBufferBeginInfo, COMMAND_BUFFER_BEGIN_INFO, .flags = 0); d->vkBeginCommandBuffer(cb, &bi);
-    u32 side = codec == ASTC6 ? 6 : 4, bw = (w + side - 1)/side, bh = (h + side - 1)/side;
+    u32 side = codec == ASTC6 ? 6 : codec == ASTC5 ? 5 : 4, bw = (w + side - 1)/side, bh = (h + side - 1)/side;
     u32 row = codec == PLAIN ? w * bc_texel(f) : bw * (codec == EAC ? bb : 16);
     Push u = { addr(a), addr(b), bw, bh, w / 4 * bb, 0, row, 0, w, h, 0 }; d->vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p); d->vkCmdPushConstants(cb, lay, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof u, &u); d->vkCmdDispatch(cb, (bw + 7) / 8, (bh + 7) / 8, 1); bar(cb, CS, VK_ACCESS_2_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT); d->vkEndCommandBuffer(cb);
     VkCommandBufferSubmitInfo ci = SB(VkCommandBufferSubmitInfo, COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cb); VkSubmitInfo2 si = SB(VkSubmitInfo2, SUBMIT_INFO_2, .commandBufferInfoCount = 1, .pCommandBufferInfos = &ci); if (d->vkQueueSubmit2(d->queue, 1, &si, VK_NULL_HANDLE)) return false;
@@ -152,6 +152,20 @@ static void channel_bc(const u8 c[16][4], int j, bool sn, u8 *o) {
     }
     memcpy(o + 2, &bits, 6);
 }
+// Ranh giới trùng hàng khối 4, 5 và 6 để không trộn hai mẫu trong ảnh tham chiếu.
+static int band(int y) { return (y >= 60) + (y >= 180) + (y >= 240) + (y >= 300) + (y >= 420); }
+static double stone_hash(unsigned x, unsigned y) {
+    u32 v = x * 374761393u + y * 668265263u;
+    v = (v ^ (v >> 13)) * 1274126177u;
+    return (v ^ (v >> 16)) / 4294967295. - .5;
+}
+static double stone(int x, int y, int size) {
+    unsigned i = x / size, j = y / size;
+    double u = x % size / (double)size, v = y % size / (double)size;
+    u *= u * (3 - 2*u); v *= v * (3 - 2*v);
+    return (1-v)*((1-u)*stone_hash(i,j)+u*stone_hash(i+1,j)) +
+           v*((1-u)*stone_hash(i,j+1)+u*stone_hash(i+1,j+1));
+}
 static void pattern(VkFormat f, u8 *bc, u8 *ref) {
     const int kind = kind_of(f);
     const u32 bb = bc_bytes(f), tb = bc_texel(f);
@@ -161,16 +175,22 @@ static void pattern(VkFormat f, u8 *bc, u8 *ref) {
         for (int i = 0; i < 16; i++) {
             int a = x + i % 4, b = y + i / 4;
             int r = a / 2, g = b / 2, blue = (a + b) / 4, alpha = 255;
-            switch (b * 5 / SIDE) {
+            switch (band(b)) {
             case 1: r = rnd() & 255; g = rnd() & 255; blue = rnd() & 255; break;
             case 2: r = g = blue = (a % 19 < 3 || (a % 19 < 14 && (b % 24 < 3 || b % 24 == 11))) ? 255 : 0; break;
             case 3: r = 128 + (int)(87 * sin(a * .1)); g = 128 + (int)(87 * cos(b * .13)); blue = 240; break;
             case 4: alpha = ((a + b) % 17 < 9) * 255; break;
+            case 5: {
+                double v = stone(a,b,32) + .55*stone(a,b,16) + .3*stone(a,b,8) + .15*stone(a,b,4);
+                int tone = 124 + (int)(78*v + 20*stone(a,b,2)) - (fabs(v) < .06 ? 28 : 0);
+                r = tone + 12; g = tone; blue = tone - 8 + (int)(16*stone(a,b,8));
+                break;
+            }
             }
             c[i][0] = (u8)r; c[i][1] = (u8)g; c[i][2] = (u8)blue; c[i][3] = (u8)alpha;
         }
         u8 *o = bc + (y / 4 * (SIDE / 4) + x / 4) * bb;
-        if (kind == 0 && y * 5 / SIDE == 4) {
+        if (kind == 0 && band(y) == 4) {
             memset(o, 0, 8); o[2] = o[3] = 255;
             for (int j = 0; j < 16; j++) o[4 + j / 4] |= (c[j][3] ? 1 : 3) << (2 * (j % 4));
         } else if (kind == 0 || kind == 9) enc_color(c, o, kind == 9);
@@ -203,24 +223,44 @@ static double eac_sample(const u8 *b, int x, int y, bool sn) {
     int v = base + mods[table != 0][index] * MAX(1, (b[1] >> 4) * 8);
     return sn ? MAX(-1023, MIN(v, 1023)) / 1023. : MAX(0, MIN(v, 2047)) / 2047.;
 }
-static int grid_weight(const u8 *b, int x, int y, int n) {
-    int k = MIN(x, 3) + MIN(y, 3) * 4, ix = 0;
+static int grid_weight(const u8 *b, int x, int y, int nx, int ny, int n) {
+    int k = MIN(x,nx-1) + MIN(y,ny-1)*nx, ix = 0;
     for (int j = 0; j < n; j++) ix |= (int)bit_at(b, 127 - k*n - j, 1) << j;
-    return weight(n, ix);
+    return n == 1 ? ix*64 : weight(n,ix);
 }
-static void astc_six(const u8 *b, u8 *out) {
-    int n = bit_at(b, 0, 11) == 0x53 ? 3 : 2;
-    for (int y = 0; y < 6; y++) for (int x = 0; x < 6; x++) {
-        int u = (205*x*3+32)>>6, v = (205*y*3+32)>>6, i = u>>4, j = v>>4;
-        int a = u&15, h = v&15, m = (a*h+8)>>4;
-        int w = ((16-a-h+m)*grid_weight(b,i,j,n) + (a-m)*grid_weight(b,i+1,j,n) +
-                 (h-m)*grid_weight(b,i,j+1,n) + m*grid_weight(b,i+1,j+1,n) + 8)>>4;
-        for (int c = 0; c < 4; c++) {
-            int p = bit_at(b,17+16*c,8), q = bit_at(b,25+16*c,8);
-            *out++ = bit_at(b,0,9) == 0x1fc ? b[9+2*c] : c == 3 && bit_at(b,13,4) == 8 ? 255 :
-                     (u8)lrint((((p*(64-w)+q*w)*257+32)>>6)/257.);
+static bool astc_large(const u8 *b, u8 *out, int side) {
+    int mode = bit_at(b,0,11), cem = bit_at(b,13,4);
+    int nx = 4, ny = 4, n = 2;
+    switch (mode) {
+    case 0x104: case 0x108: nx = ny = 6; n = mode == 0x104 ? 1 : 2; break;
+    case 0xe1: case 0xe2: nx = ny = 5; n = mode == 0xe1 ? 1 : 2; break;
+    case 0x162: nx = 6; ny = 5; break;
+    case 0x42: break;
+    default: return false;
+    }
+    if (nx > side || ny > side || bit_at(b,11,2) || (cem != 6 && cem != 8 && cem != 12) ||
+        17 + (cem == 6 ? 32 : cem == 8 ? 48 : 64) + nx*ny*n > 128) return false;
+    int p[4], q[4];
+    for (int c = 0; c < 4; c++) {
+        if (c == 3 && cem != 12) p[c] = q[c] = 255;
+        else if (cem == 6) {
+            q[c] = bit_at(b,17+8*c,8);
+            p[c] = q[c]*bit_at(b,41,8)>>8;
+        } else {
+            p[c] = bit_at(b,17+16*c,8); q[c] = bit_at(b,25+16*c,8);
         }
     }
+    if (p[0]+p[1]+p[2] > q[0]+q[1]+q[2]) return false;
+    int step = (1024+side/2)/(side-1);
+    for (int y = 0; y < side; y++) for (int x = 0; x < side; x++) {
+        int u = (step*x*(nx-1)+32)>>6, v = (step*y*(ny-1)+32)>>6, i = u>>4, j = v>>4;
+        int a = u&15, h = v&15, m = (a*h+8)>>4;
+        int w = ((16-a-h+m)*grid_weight(b,i,j,nx,ny,n) + (a-m)*grid_weight(b,i+1,j,nx,ny,n) +
+                 (h-m)*grid_weight(b,i,j+1,nx,ny,n) + m*grid_weight(b,i+1,j+1,nx,ny,n) + 8)>>4;
+        for (int c = 0; c < 4; c++)
+            *out++ = (u8)lrint((((p[c]*(64-w)+q[c]*w)*257+32)>>6)/257.);
+    }
+    return true;
 }
 static double normal_error(const double a[2], const double b[2]) {
     double z = sqrt(fmax(0,1-a[0]*a[0]-a[1]*a[1])), w = sqrt(fmax(0,1-b[0]*b[0]-b[1]*b[1]));
@@ -234,17 +274,20 @@ static void levels(void) {
     caps.f.textureCompressionASTC_LDR = caps.f.textureCompressionETC2 = 1;
     VkImageCreateInfo ci = { .imageType = VK_IMAGE_TYPE_2D, .mipLevels = 1, .extent = { SIDE,SIDE,1 },
         .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT };
-    printf("| BC | Mức | dB | B/điểm ảnh | B/điểm kèm BC | ms | Góc TB / lớn nhất (độ) |\n|---|---:|---:|---:|---:|---:|---:|\n");
+    printf("| BC | Mức | dB | B/điểm ảnh | B/điểm kèm BC | ms | Góc TB / lớn nhất (độ) | Dốc | Nhiễu | Chữ | Pháp tuyến | Alpha | Đá | Sai mặt nạ |\n|---|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|\n");
     for (int k = 0; k < 10; k++) {
         VkFormat f = ci.format = fm[k].f;
         pattern(f, bc, ref);
         int tb = bc_texel(f), bb = bc_bytes(f);
         double old = INFINITY;
-        for (int level = -1; level <= 3; level++) {
+        for (int level = -1; level <= (tb == 4 ? 5 : 3); level++) {
             if (level < 0 && tb != 4) continue;
-            int codec = level < 0 ? ASTC_OLD : codec_for(&caps,&ci,true,(u8)level), side = codec == ASTC6 ? 6 : 4;
+            int codec = level < 0 ? ASTC_OLD : level == 4 ? ASTC6 : level == 5 ? ASTC5 :
+                        codec_for(&caps,&ci,true,(u8)level);
+            int side = codec == ASTC6 ? 6 : codec == ASTC5 ? 5 : 4;
             int pitch = (SIDE+side-1)/side, bytes = codec == EAC ? bb : 16;
             double bpp = codec ? (double)pitch*pitch*bytes/(SIDE*SIDE) : tb;
+            double errors[6] = {0}, samples[6] = {0}; int flips = 0, fringe = 0;
             double sum = 0, angles = 0, peak = 0, count = 0;
             if (!run_blocks(f,bc,got,codec,SIDE,SIDE)) { ok(false,"khởi động shader"); return; }
             double start = ms();
@@ -254,8 +297,7 @@ static void levels(void) {
             else for (int by = 0; by < pitch; by++) for (int bx = 0; bx < pitch; bx++) {
                 const u8 *block = got + (by*pitch+bx)*bytes;
                 u8 pixels[144];
-                if (codec != EAC && !astc_block(block,pixels)) { ok(false,"khối ASTC"); return; }
-                if (codec == ASTC6) astc_six(block,pixels);
+                if (codec != EAC && !(side == 4 ? astc_block(block,pixels) : astc_large(block,pixels,side))) { ok(false,"khối ASTC"); return; }
                 for (int y = 0; y < side && by*side+y < SIDE; y++) for (int x = 0; x < side && bx*side+x < SIDE; x++) {
                     double a[4], b[4]; int row = by*side+y;
                     const u8 *src = ref + (row*SIDE+bx*side+x)*tb;
@@ -264,20 +306,34 @@ static void levels(void) {
                         a[j] = sn ? (int8_t)src[j]/127. : src[j]/255.;
                         b[j] = codec == EAC ? eac_sample(block+8*j,x,y,sn) : pixels[(y*side+x)*4+j]/255.;
                         double e = (a[j]-b[j])/(sn ? 2 : 1); sum += e*e;
+                        errors[band(row)] += e*e; samples[band(row)]++;
+                        if (j == 3 && band(row) == 4) {
+                            flips += (a[j] >= .5) != (b[j] >= .5);
+                            if (src[j] <= 2 || src[j] >= 253)
+                                fringe += b[j] > 2./255 && b[j] < 253./255;
+                        }
                         if (!sn) { a[j] = 2*a[j]-1; b[j] = 2*b[j]-1; }
                     }
-                    if (tb == 2 && row*5/SIDE == 3) {
+                    if (tb == 2 && band(row) == 3) {
                         double angle = normal_error(a,b); angles += angle; count++; peak = fmax(peak,angle);
                     }
                 }
             }
+            if (side > 4) {
+                ok(samples[0] && errors[0]*10000 <= samples[0], "dốc màu đạt 40 dB");
+                ok(samples[5] && (!errors[5] || 10*log10(samples[5]/errors[5]) >= 32), "vân đá đạt 32 dB");
+                ok(samples[4] && !flips && !fringe, "alpha cắt không thủng và không sinh viền mờ");
+            }
             if (level < 0) old = sum;
             if (level == 1) ok(sum <= old, "Nhẹ không kém bản trước");
             ok(isfinite(sum),"sai số hữu hạn");
-            printf("| %s | %d | %.2f | %.3f | %.3f | %.3f | ",fm[k].n,level,sum ? 10*log10(SIDE*SIDE*tb/sum) : INFINITY,bpp,bpp+bb/16.,elapsed);
+            printf("| %s | %s | %.2f | %.3f | %.3f | %.3f | ",fm[k].n,
+                   (const char *[]){"Cũ","0","1","2","3","6x6","5x5"}[level+1],sum ? 10*log10(SIDE*SIDE*tb/sum) : INFINITY,bpp,bpp+bb/16.,elapsed);
             if (tb == 2) printf("%.3f / %.3f",count ? angles/count : 0.,peak);
             else printf("—");
-            printf(" |\n");
+            for (int j = 0; j < 6; j++)
+                printf(" | %.2f", errors[j] ? 10*log10(samples[j]/errors[j]) : INFINITY);
+            printf(" | %d |\n", flips);
         }
     }
 }
