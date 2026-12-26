@@ -427,7 +427,7 @@ static void dev_open(void) {
         }
     }
 #endif
-    if (opt_on(OPT_SYNC_MAN) && dev_ext(d, "VK_KHR_swapchain") && ext_in(e, n, "VK_GOOGLE_display_timing"))
+    if ((opt_on(OPT_SYNC_MAN) || image_level[IMAGE_FLUID] == 2) && dev_ext(d, "VK_KHR_swapchain") && ext_in(e, n, "VK_GOOGLE_display_timing"))
         enable("VK_GOOGLE_display_timing");
     free(e);
     if (!d->f13.dynamicRendering || !d->f13.synchronization2 || !d->f12.timelineSemaphore || !d->f12.hostQueryReset) { why = "driver Vulkan quá cũ (cần 1.3, hoặc 1.2 kèm dynamic rendering và synchronization2)"; goto out; }
@@ -948,6 +948,29 @@ typedef struct {
     bool failed;
     VkFormat checked;
 } Net;
+typedef struct {
+    u32 at;
+    Picture area;
+    int interval;
+    u64 time, period;
+    bool compute;
+} FluidJob;
+typedef struct {
+    FluidJob jobs[FRAMES];
+    Frame extra, stats;
+    VkBuffer buf;
+    GpuMem mem;
+    VkDescriptorSetLayout bindings;
+    VkDescriptorPool pool;
+    VkDescriptorSet set;
+    VkPipelineLayout layout;
+    VkPipeline pipe;
+    VkQueryPool query;
+    u32 bits, depth, width, height;
+    u64 previous, gap, target;
+    _Atomic bool occupied;
+    _Atomic u64 cooldown, refresh;
+} FluidGpu;
 struct Swap {
     Net net;
     _Atomic bool scrgb;
@@ -964,6 +987,9 @@ struct Swap {
     Man man;
     FluidMeter fluid;
     u64 fluid_reported;
+    FluidGpu *fm;
+    bool requested, copy_warned;
+    _Atomic bool fm_stale;
     void *window; bool native; VkSurfaceKHR surface; VkSwapchainKHR chain; VkImage img[IMAGES]; VkSemaphore done[IMAGES]; u32 img_n, cw, ch; VkFormat cfmt; int cinterval; bool clinear, stale; VkSurfaceTransformFlagBitsKHR cturn; VkImage mid; GpuMem midmem; // clinear: ảnh nguồn đọc ra ánh sáng tuyến tính, nên đích phải là dạng sRGB. mid: ảnh sRGB trung gian khi surface không có dạng đó
 };
 
@@ -1059,22 +1085,22 @@ static VkResult frame_init(Dev *d, Frame *f) {
     VkResult r = 0;
     if (!f->pool) {
         VkCommandPoolCreateInfo p = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, .queueFamilyIndex = d->family };
-        if ((r = d->vkCreateCommandPool(d->h, &p, NULL, &f->pool))) return r;
+        if ((r = d->vkCreateCommandPool(d->h, &p, NULL, &f->pool))) { f->pool = 0; return r; }
         VkCommandBufferAllocateInfo a = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = f->pool, .commandBufferCount = 1 };
         if ((r = d->vkAllocateCommandBuffers(d->h, &a, &f->cmd))) return r;
         VkFenceCreateInfo n = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
-        if ((r = d->vkCreateFence(d->h, &n, NULL, &f->fence))) return r;
+        if ((r = d->vkCreateFence(d->h, &n, NULL, &f->fence))) { f->fence = 0; return r; }
     }
     if ((r = d->vkResetCommandPool(d->h, f->pool, 0))) return r;
     VkCommandBufferBeginInfo b = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
     return d->vkBeginCommandBuffer(f->cmd, &b);
 }
-static VkResult frame_room(Dev *d, Frame *f, u64 need) {
+static VkResult frame_room_usage(Dev *d, Frame *f, u64 need, VkBufferUsageFlags extra) {
     if (f->room >= need && need > f->room / 4) return 0;
     if (f->buf) { d->vkDestroyBuffer(d->h, f->buf, NULL); gpu_free(d, &f->mem); f->buf = VK_NULL_HANDLE; f->room = 0; }
-    VkBufferCreateInfo b = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = need, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT };
+    VkBufferCreateInfo b = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = need, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | extra };
     VkResult r = d->vkCreateBuffer(d->h, &b, NULL, &f->buf);
-    if (r) return r;
+    if (r) { f->buf = 0; return r; }
     VkBufferMemoryRequirementsInfo2 i = { .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2, .buffer = f->buf }; VkMemoryRequirements2 q = { .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2 };
     d->vkGetBufferMemoryRequirements2(d->h, &i, &q);
     if (!gpu_alloc(d, &q.memoryRequirements, MEM_READBACK, true, false, VK_NULL_HANDLE, VK_NULL_HANDLE, &f->mem)) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -1092,6 +1118,8 @@ static void pace(int interval) {
     if (!pacing(interval)) return;
     const i64 t = (i64)now_ns(), at = frame_next_time(t, 16666667ll * interval); if (at > t && at - t < 1000000000) sleep_until((u64)at);
 }
+static _Atomic u64 fluid_sent;
+u64 fluid_submitted(void);
 static void frame_show(Swap *s, Frame *f) { // chạy trên luồng trình; khung này không ai khác đụng tới
     Dev *d = s->d; VkResult r = d->vkWaitForFences(d->h, 1, &f->fence, 1, ~0ull);
     if (r) { pthread_mutex_lock(&s->m); s->lost = r; pthread_mutex_unlock(&s->m); return; }
@@ -1101,17 +1129,27 @@ static void frame_show(Swap *s, Frame *f) { // chạy trên luồng trình; khun
     if (s->px_n < n) { free(s->px); s->px = malloc(n * 4); s->px_n = s->px ? n : 0; }
     const u32 *px = s->px ? to_bgrx(f->fmt, f->mem.map, s->px, n) : NULL;
     pace(f->interval);
-    if (px && !gui_present_image(s->hwnd, px, (int)f->w, (int)f->h, (int)f->w * 4)) __atomic_store_n(&s->gone, true, __ATOMIC_RELAXED);
+    if (px) {
+        if (!gui_present_image(s->hwnd, px, (int)f->w, (int)f->h, (int)f->w * 4))
+            __atomic_store_n(&s->gone, true, __ATOMIC_RELAXED);
+        else if (image_level[IMAGE_FLUID] == 2) atomic_fetch_add(&fluid_sent,1);
+    }
     if (f->interval > 0) { // 60 khung mỗi giây, mốc cộng dồn để sai số không tích lại
         const u64 t = now_ns();
         if (s->due > t) sleep_until(s->due); else s->due = t;
         s->due += 16666667ull * (u64)f->interval;
     }
 }
+static void fluid_show(Swap *s);
 static void show_next(Swap *s) { // có ít nhất một khung đang chờ
-    frame_show(s, &s->f[s->tail % FRAMES]);
+    if (s->fm) fluid_show(s);
+    else frame_show(s, &s->f[s->tail % FRAMES]);
     if (s->told) s->told(s->who);
-    pthread_mutex_lock(&s->m); s->f[s->tail % FRAMES].busy = false; s->tail++; pthread_cond_broadcast(&s->cv); pthread_mutex_unlock(&s->m);
+    pthread_mutex_lock(&s->m);
+    if (!s->fm) s->f[s->tail % FRAMES].busy = false;
+    s->tail++;
+    pthread_cond_broadcast(&s->cv);
+    pthread_mutex_unlock(&s->m);
 }
 static void show_loop(void *arg) {
     Swap *s = arg;
@@ -1128,7 +1166,7 @@ static void wait_room(Swap *s, u64 most) { // chờ tới khi còn không quá m
     pthread_mutex_lock(&s->m);
     while (s->head - s->tail > most && s->threaded) pthread_cond_wait(&s->cv, &s->m);
     pthread_mutex_unlock(&s->m);
-    while (!s->threaded && s->head - s->tail > most) show_next(s);
+    if (!s->threaded) while (s->head - s->tail > most) show_next(s);
 }
 
 // ---- đường swapchain của driver ----
@@ -1198,11 +1236,15 @@ static bool man_read(Swap *s) {
     }
     return true;
 }
+static bool chain_moved(Swap *s);
+#include "d3d_fluid.inc"
 static void chain_drop(Swap *s, bool whole) {
+    if (s->fm) fluid_stop(s);
     if (s->chain && s->man.id) man_read(s);
     s->man = (Man){0};
     Dev *d = s->d;
     if (s->chain) { pthread_mutex_lock(&d->queue_mu); d->vkQueueWaitIdle(d->queue); pthread_mutex_unlock(&d->queue_mu); net_drop(d, &s->net); d->vkDestroySwapchainKHR(d->h, s->chain, NULL); s->chain = VK_NULL_HANDLE; }
+    fluid_destroy(s);
     for (u32 i = 0; i < s->img_n; i++) if (s->done[i]) { d->vkDestroySemaphore(d->h, s->done[i], NULL); s->done[i] = VK_NULL_HANDLE; }
     s->img_n = 0;
     if (s->mid) { d->vkDestroyImage(d->h, s->mid, NULL); gpu_free(d, &s->midmem); s->mid = VK_NULL_HANDLE; }
@@ -1237,12 +1279,23 @@ static VkResult chain_make(Swap *s, u32 w, u32 h, int interval, bool linear) {
     if (c.currentExtent.width != ~0u) { w = c.currentExtent.width; h = c.currentExtent.height; }
     if (!w || !h) return VK_NOT_READY;
     u32 n = c.minImageCount + 1 > 3 ? c.minImageCount + 1 : 3; if (c.maxImageCount && n > c.maxImageCount) n = c.maxImageCount;
+    const u32 base_count = n;
+    bool motion = s->requested && net_rgba(pick.format) && (c.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    if (motion && n < IMAGES && (!c.maxImageCount || n < c.maxImageCount)) ++n;
     VkSwapchainCreateInfoKHR i = { .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .surface = s->surface, .minImageCount = n, .imageFormat = pick.format, .imageColorSpace = pick.colorSpace, .imageExtent = { w, h }, .imageArrayLayers = 1,
         .imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | (c.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT), .preTransform = c.supportedTransforms & 1 ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR : c.currentTransform,
         .compositeAlpha = c.supportedCompositeAlpha & 1 ? VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR : VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR, .presentMode = mode, .clipped = 1 };
-    if ((r = d->vkCreateSwapchainKHR(d->h, &i, NULL, &s->chain))) { s->chain = VK_NULL_HANDLE; return r; }
+    if (motion) i.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    r = d->vkCreateSwapchainKHR(d->h, &i, NULL, &s->chain);
+    if (r && motion) {
+        i.minImageCount = base_count;
+        i.imageUsage &= ~VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        motion = false;
+        r = d->vkCreateSwapchainKHR(d->h, &i, NULL, &s->chain);
+    }
+    if (r) { s->chain = VK_NULL_HANDLE; return r; }
     s->img_n = IMAGES;
-    if ((r = d->vkGetSwapchainImagesKHR(d->h, s->chain, &s->img_n, s->img)) < 0) return r;
+    if ((r = d->vkGetSwapchainImagesKHR(d->h, s->chain, &s->img_n, s->img))) return r == VK_INCOMPLETE ? VK_ERROR_INITIALIZATION_FAILED : r;
     VkSemaphoreCreateInfo g = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
     for (u32 k = 0; k < s->img_n; k++) if ((r = d->vkCreateSemaphore(d->h, &g, NULL, &s->done[k]))) return r;
     const VkFormat gamma = pick.format == VK_FORMAT_R8G8B8A8_UNORM ? VK_FORMAT_R8G8B8A8_SRGB : pick.format == VK_FORMAT_B8G8R8A8_UNORM ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_UNDEFINED;
@@ -1251,22 +1304,24 @@ static VkResult chain_make(Swap *s, u32 w, u32 h, int interval, bool linear) {
     s->drawable = (i.imageUsage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && pick.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
     s->variable_extent = c.currentExtent.width == ~0u;
     s->cw = w; s->ch = h; s->cturn = c.currentTransform; s->cfmt = pick.format; s->cinterval = interval > 0; s->clinear = linear; s->stale = false;
+    if (s->requested && (!motion || !fluid_make(s,s->img_n-c.minImageCount))) {
+        fluid_destroy(s);
+        fprintf(stderr,"Vigil FluidMotion 2× -> 1×: thiếu bộ nhớ, định dạng, ảnh hoặc luồng trình (format=%d)\n",s->cfmt);
+    }
     return 0;
 }
 extern _Atomic u32 mark_end __attribute__((weak)); void mark_put(const char *what, u64 a, u64 b) __attribute__((weak)); // dòng thời gian của nt_d3d12.c
 #define MARK(what, a, b) do { if (&mark_end && __builtin_expect(atomic_load_explicit(&mark_end, memory_order_relaxed) != 0, 0)) mark_put(what, (u64)(a), (u64)(b)); } while (0)
 static VkResult present_driver(Swap *s, VkImage src, VkImageLayout layout, VkFormat fmt, u32 w, u32 h, int interval, u32 ww, u32 wh, bool sampled, u32 samples) {
-    // src chỉ là ảnh cuối. Chưa xác nhận được cảnh trước HUD thì giữ nguyên đường thật.
-    if (image_level[IMAGE_FLUID] == 2) {
-        u64 time = now_ns();
-        if (!s->fluid.active) {
-            s->fluid = (FluidMeter){ .active = true, .epoch = time };
-            s->fluid_reported = 0;
-            log_api("Vigil FluidMotion 2× -> 1×: thiếu cảnh trước HUD, depth và VP");
-        }
-        FluidWindow *input = fluid_window(&s->fluid, time);
-        if (input) ++input->real;
-    } else s->fluid.active = false;
+    bool requested = image_level[IMAGE_FLUID] == 2;
+    if (requested != s->requested) { s->requested = requested; s->stale = true; }
+    const u64 deep = (u64)depth_of(DEPTH);
+    if (s->fm) {
+        u32 depth = (u32)deep;
+        if (depth > s->fm->depth) depth = s->fm->depth;
+        wait_room(s,depth-1);
+        if (s->fm_stale) s->stale = true;
+    }
     const int level = s->filtered ? 0 : atomic_load_explicit(&image_level[IMAGE_NET], memory_order_relaxed);
     const int mode = image_level[IMAGE_OPTICS];
     const int ratio = mode >= 2 ? image_level[IMAGE_TILE] : 100;
@@ -1280,13 +1335,13 @@ static VkResult present_driver(Swap *s, VkImage src, VkImageLayout layout, VkFor
     bool draw;
     Dev *d = s->d; Frame *f = &s->f[s->head % FRAMES]; VkResult r = 0; u32 at = 0;
     const bool linear = fmt == VK_FORMAT_R8G8B8A8_SRGB || fmt == VK_FORMAT_B8G8R8A8_SRGB || fmt == VK_FORMAT_R16G16B16A16_SFLOAT; // GPU tự đổi gamma khi chép giữa hai dạng, miễn đích cũng là sRGB
-    const u64 deep = (u64)depth_of(DEPTH); Frame *o = s->head >= deep ? &s->f[(s->head - deep) % FRAMES] : NULL; const u64 t0 = now_ns();
+    Frame *o = s->head >= deep ? &s->f[(s->head - deep) % FRAMES] : NULL; const u64 t0 = now_ns();
     if (o && o != f && o->busy && (r = d->vkWaitForFences(d->h, 1, &o->fence, 1, ~0ull))) return r;
     if (f->busy) { if ((r = d->vkWaitForFences(d->h, 1, &f->fence, 1, ~0ull))) return r; d->vkResetFences(d->h, 1, &f->fence); f->busy = false; }
     { u64 elapsed = now_ns() - t0; timing_wait(elapsed); frame_wait_gpu(elapsed); } MARK("trinh: het cho khung cu", deep, 0);
     if (!f->got) { VkSemaphoreCreateInfo g = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO }; if ((r = d->vkCreateSemaphore(d->h, &g, NULL, &f->got))) return r; }
     for (int turn_ = 0;; turn_++) {
-        if ((!s->chain || s->stale || ((level || ratio < 100) && s->variable_extent && (ww != s->cw || wh != s->ch)) || s->cinterval != (interval > 0) || s->clinear != linear) && (r = chain_make(s, ww, wh, interval, linear))) { chain_drop(s, false); return r == VK_NOT_READY ? 0 : r; } // làm dở thì bỏ hết, lần sau làm lại
+        if ((!s->chain || s->stale || ((level || ratio < 100 || requested) && s->variable_extent && (ww != s->cw || wh != s->ch)) || s->cinterval != (interval > 0) || s->clinear != linear) && (r = chain_make(s, ww, wh, interval, linear))) { chain_drop(s, false); return r == VK_NOT_READY ? 0 : r; } // làm dở thì bỏ hết, lần sau làm lại
         // Chuẩn bị trước khi nhận ảnh để lỗi cấp phát không bỏ lại semaphore đã báo.
         area = picture_fit(w, h, s->cw, s->ch, s->frame_mode);
         filter = upscale && (w < (u32)area.w || h < (u32)area.h) ? mode : 0;
@@ -1294,7 +1349,9 @@ static VkResult present_driver(Swap *s, VkImage src, VkImageLayout layout, VkFor
         if (!draw && s->fallback_gamma && !s->mid) {
             if ((r = mid_make(s, s->cw, s->ch, s->fallback_gamma))) { chain_drop(s, false); return r; }
         }
+        if (s->fm) pthread_mutex_lock(&s->m);
         r = d->vkAcquireNextImageKHR(d->h, s->chain, ~0ull, f->got, VK_NULL_HANDLE, &at);
+        if (s->fm) pthread_mutex_unlock(&s->m);
         MARK("trinh: co anh man hinh", at, s->img_n);
         if (r == VK_SUBOPTIMAL_KHR) r = 0; // vkQueuePresentKHR cũng sẽ báo; xét một lần ở đó
         if (r != VK_ERROR_OUT_OF_DATE_KHR || turn_) break;
@@ -1333,13 +1390,25 @@ static VkResult present_driver(Swap *s, VkImage src, VkImageLayout layout, VkFor
         a[0] = turn(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, layout, false, false); a[1] = turn(s->img[at], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, false, true);
         { const u32 skip = still(layout); barriers(d, f->cmd, a + skip, 2 - skip, NULL); }
     }
-    if ((r = d->vkEndCommandBuffer(f->cmd)) || (r = submit(d, f->cmd, f->got, s->done[at], f->fence, draw))) return r;
+    if (s->fm) fluid_record(s,f,at,area,interval,t0,w,h);
+    if ((r = d->vkEndCommandBuffer(f->cmd)) || (r = submit(d, f->cmd, f->got, s->done[at], f->fence, draw))) {
+        if (s->fm) s->stale = true;
+        return r;
+    }
+    if (s->fm) {
+        pthread_mutex_lock(&s->m);
+        f->busy = true;
+        ++s->head;
+        pthread_cond_broadcast(&s->cv);
+        pthread_mutex_unlock(&s->m);
+        return 0;
+    }
     f->busy = true; s->head++; s->tail = s->head;
     VkPresentInfoKHR p = { .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1, .pWaitSemaphores = &s->done[at], .swapchainCount = 1, .pSwapchains = &s->chain, .pImageIndices = &at };
     MARK("trinh: da nop lenh chep", 0, 0);
     VkPresentTimeGOOGLE when = {0};
     VkPresentTimesInfoGOOGLE times = { VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, NULL, 1, &when };
-    if (man_read(s)) {
+    if (opt_on(OPT_SYNC_MAN) && man_read(s)) {
         when.presentID = ++s->man.id;
         if (pacing(interval)) {
             i64 now = (i64)now_ns();
@@ -1349,19 +1418,7 @@ static VkResult present_driver(Swap *s, VkImage src, VkImageLayout layout, VkFor
         opt_count(OPT_SYNC_MAN, 0);
     } else pace(interval);
     MARK("trinh: het gian nhip", interval, 0); pthread_mutex_lock(&d->queue_mu); r = d->vkQueuePresentKHR(d->queue, &p); pthread_mutex_unlock(&d->queue_mu);
-    if (s->fluid.active) {
-        u64 time = now_ns();
-        FluidWindow *out = fluid_window(&s->fluid, time);
-        if (out && (!r || r == VK_SUBOPTIMAL_KHR)) ++out->submitted;
-        if (time - s->fluid.epoch >= 2000000000ull) {
-            FluidWindow *w = fluid_window(&s->fluid, time - 2000000000ull);
-            if (w && w->start > s->fluid_reported) {
-                s->fluid_reported = w->start;
-                log_api("Vigil FluidMotion 1×: %u thật, 0 sinh, %u đã nộp, %u có phản hồi hiển thị / s",
-                        w->real, w->submitted, w->displayed);
-            }
-        }
-    }
+    if (requested && (!r || r == VK_SUBOPTIMAL_KHR)) atomic_fetch_add(&fluid_sent,1);
     if ((!r || r == VK_SUBOPTIMAL_KHR) && gui_native_picture) gui_native_picture(s->window, area);
     if (r == VK_ERROR_OUT_OF_DATE_KHR || (r == VK_SUBOPTIMAL_KHR && chain_moved(s))) s->stale = true;
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) r = 0;
@@ -1369,12 +1426,17 @@ static VkResult present_driver(Swap *s, VkImage src, VkImageLayout layout, VkFor
     return r;
 }
 static VkResult present_copy(Swap *s, VkImage src, VkImageLayout layout, VkFormat fmt, u32 w, u32 h, int interval) {
+    if (image_level[IMAGE_FLUID] != 2) s->copy_warned = false;
+    else if (!s->copy_warned) {
+        fprintf(stderr,"Vigil FluidMotion 2× -> 1×: present_copy chưa hỗ trợ\n");
+        s->copy_warned = true;
+    }
     Dev *d = s->d; VkResult r; const u32 each = show_bytes(fmt);
     if (!each) { log_api("swap_present: chưa đổi được định dạng %d ra màn hình", fmt); return VK_ERROR_FORMAT_NOT_SUPPORTED; }
     { const u64 t0 = now_ns(); wait_room(s, (u64)depth_of(DEPTH) - 1); { u64 elapsed = now_ns() - t0; timing_wait(elapsed); frame_wait_gpu(elapsed); } }
     if (s->lost) return s->lost;
     Frame *f = &s->f[s->head % FRAMES];
-    if ((r = frame_room(d, f, (u64)w * h * each)) || (r = frame_init(d, f))) return r;
+    if ((r = frame_room_usage(d, f, (u64)w * h * each, 0)) || (r = frame_init(d, f))) return r;
     VkImageMemoryBarrier2 a = turn(src, layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, true, false);
     if (still(layout)) opt_count(OPT_GPU_BARRIER, 0); else barriers(d, f->cmd, &a, 1, NULL);
     VkBufferImageCopy2 z = { .sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2, .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { w, h, 1 } };
@@ -1462,6 +1524,7 @@ void swap_wait_latency(Swap *s, int frames) {
     if (!s) return;
     if (frames > 0) frames = depth_of(frames);
     u64 fp = fp_enter();
+    if (s->fm) wait_room(s,frames > 0 ? (u64)frames : 0);
     if (!s->surface) wait_room(s, frames > 0 ? (u64)frames : 0);
     else for (int i = frames > 0 ? frames : 0; i < FRAMES && (u64)i < s->head; i++) { // khung cũ hơn `frames` lượt phải xong
         Frame *f = &s->f[(s->head - 1 - (u64)i) % FRAMES];

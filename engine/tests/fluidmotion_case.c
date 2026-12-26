@@ -423,6 +423,48 @@ static void compute_test(void) {
         check_image(mapped[1],mapped[2],i);
         present_pair(mapped[0],mapped[2],i==2);
     }
+    VK_CHECK(vkResetCommandPool(device,commands,0));
+    VkPipeline final=load_pipeline(device,layout,"anh_cuoi.comp.spv");
+    VK_CHECK(vkBeginCommandBuffer(cmd,&begin));
+    vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,layout,0,1,&set,0,NULL);
+    vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,final);
+    for (int phase=0;phase<2;phase++) {
+        int params[]={W,H,1,phase};
+        vkCmdPushConstants(cmd,layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof params,params);
+        vkCmdDispatch(cmd,phase ? W/8 : W/32,phase ? H/8 : H/32,phase ? 1 : 2);
+        VkMemoryBarrier barrier={.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT,
+            .dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_HOST_READ_BIT};
+        vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_HOST_BIT,0,1,&barrier,0,NULL,0,NULL);
+    }
+    VK_CHECK(vkEndCommandBuffer(cmd));
+    uint32_t *img=mapped[0], *stats=mapped[1];
+    for (int test=0;test<3;test++) {
+        int cut=test==2;
+        stats[0]=stats[1]=0;
+        for (int side=0;side<2;side++) for (int y=0;y<H;y++) for (int x=0;x<W;x++) {
+            int left=8+4*(side^(test==1));
+            uint32_t color=x>=left && x<left+8 && y>=8 && y<16 ? 0xffffffff : 0xff000000;
+            if ((y==3 && x>=2 && x<=8) || (x==5 && y>=3 && y<=9)) color=0xff1259dc;
+            img[side*N+y*W+x]=cut ? (side ? 0xffffffff : 0xff000000) : color;
+        }
+        VK_CHECK(vkQueueSubmit(queue,1,&submit,fence));
+        VK_CHECK(vkWaitForFences(device,1,&fence,VK_TRUE,5000000000ull));
+        VK_CHECK(vkResetFences(device,1,&fence));
+        assert(stats[0] && (stats[1]*5>=N/16)==cut);
+        if (!cut) for (int y=0;y<H;y++) for (int x=0;x<W;x++) {
+            int i=y*W+x;
+            if (img[i]==img[N+i]) assert(img[2*N+i]==img[i]);
+            if (y>=8 && y<16 && x>=8 && x<20) {
+                uint32_t expected=x>=10 && x<18 ? 0xffffffff : 0xff000000;
+                if (img[2*N+i]!=expected) fprintf(stderr,"(%d,%d) %08x\n",x,y,img[2*N+i]);
+                assert(img[2*N+i]==expected);
+            }
+        }
+    }
+    puts("Final image OK");
+    vkDestroyPipeline(device,final,NULL);
     vkDestroyFence(device,fence,NULL);
     vkDestroyCommandPool(device,commands,NULL);
     for (int i=0;i<3;i++) {

@@ -42,7 +42,7 @@ NET_SRC = tests/net_thu.c d3d_vk.c d3d_bc.c d3d_clip.c bo_nho.c dieu_phoi.c toi_
 net_thu: $(OUT)/net_thu
 	VIGIL_VK_WSI=driver $(OUT)/net_thu
 
-$(OUT)/net_thu: $(NET_SRC) d3d_net.inc d3d_net_spv.h $(wildcard *.h ../core/*.h)
+$(OUT)/net_thu: $(NET_SRC) d3d_fluid.inc d3d_net.inc d3d_net_spv.h $(wildcard *.h ../core/*.h)
 	mkdir -p $(OUT)
 	$(CC) -std=gnu11 -O2 -Wall -Wextra -I. -I../core $(VKINC) -o $@ $(NET_SRC) -lpthread -ldl -lm
 arm64: $(OUT)/vigil-run-arm64

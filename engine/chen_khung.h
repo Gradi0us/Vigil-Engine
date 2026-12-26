@@ -26,7 +26,8 @@ typedef struct {
 // Phản hồi trình về muộn, chừa một giây trước khi chốt cửa sổ.
 typedef struct {
     uint64_t start;
-    uint32_t real, submitted, displayed;
+    uint32_t real, submitted, displayed, generated, measured;
+    uint64_t gpu_ns;
 } FluidWindow;
 
 typedef struct {

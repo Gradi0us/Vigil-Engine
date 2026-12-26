@@ -19,6 +19,7 @@ class FpsLog(private val c: Context, exe: String) {
     private val second = ArrayList<Float>()
     private val began = SystemClock.elapsedRealtime()
     private var last = began; private var frames = 0L; private var room = Float.NaN; private var ticks = 0
+    private var sent = Engine.submitted()
     var line = "-- FPS"; private set
 
     private val stats = Store.env(c)["VIGIL_STATS"] == "1"
@@ -32,12 +33,17 @@ class FpsLog(private val c: Context, exe: String) {
         val now = SystemClock.elapsedRealtime()
         if (now - last < 1000) return
         val total = Engine.frames(); val fps = (total - frames) * 1000.0 / (now - last)
+        val submitted = Engine.submitted()
+        val rate = if (submitted >= 0 && sent >= 0)
+            String.format(Locale.US, "%.0f → %.0f FPS (thật → đã nộp)", fps, (submitted - sent) * 1000.0 / (now - last))
+        else String.format(Locale.US, "%.0f FPS thật", fps)
+        sent = submitted
         frames = total; last = now
         if (Build.VERSION.SDK_INT >= 30 && ticks++ % 10 == 0) room = power.getThermalHeadroom(10) // 1.0 là lúc máy bắt đầu tự giảm xung; hỏi dày hơn thì máy trả NaN
         second.sort()
         val mean = if (second.isEmpty()) 0.0 else second.average(); val p95 = if (second.isEmpty()) 0f else second[(second.size - 1) * 95 / 100]; val worst = second.lastOrNull() ?: 0f
         val s = Engine.sound()
-        line = String.format(Locale.US, "%.0f FPS  %.1f ms (p95 %.1f)%s", fps, mean, p95, if (room.isNaN()) "" else String.format(Locale.US, "  nóng %.0f%%", room * 100))
+        line = String.format(Locale.US, "%s  %.1f ms (p95 %.1f)%s", rate, mean, p95, if (room.isNaN()) "" else String.format(Locale.US, "  nóng %.0f%%", room * 100))
         val extra = if (stats) Engine.timings()?.joinToString(",", prefix = ",") {
             if (it < 0) "" else String.format(Locale.US, "%.3f", it)
         } ?: ",,,," else ""
