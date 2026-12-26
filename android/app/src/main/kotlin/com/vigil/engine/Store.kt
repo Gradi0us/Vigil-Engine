@@ -39,7 +39,7 @@ object Store {
     fun extra(c: Context): String = prefs(c).getString("extra", "") ?: ""
 
     // ---- công tắc tối ưu: chỉ lưu những cái người dùng đổi khác mặc định ----
-    fun sharpness(c: Context) = prefs(c).getString("opt.hinh.net", null)?.toIntOrNull()?.coerceIn(0, 2) ?: 0
+    fun sharpness(c: Context) = prefs(c).getString("opt.hinh.net", null)?.toIntOrNull()?.coerceIn(0, 3) ?: 0
     fun setSharpness(c: Context, level: Int) {
         prefs(c).edit().putString("opt.hinh.net", level.toString()).apply()
         Engine.optSet("hinh.net", level)

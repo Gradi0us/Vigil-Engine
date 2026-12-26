@@ -9,7 +9,7 @@
 #include <stdio.h>
 
 // X(mã, "tên", mặc định, đổi được giữa lúc chạy, "việc nó làm")
-#define IMAGE_SETTINGS(X) X(NET, "hinh.net", 2)
+#define IMAGE_SETTINGS(X) X(NET, "hinh.net", 3)
 enum {
 #define X(id, name, maxval) IMAGE_##id,
     IMAGE_SETTINGS(X)

@@ -14,7 +14,7 @@ import android.widget.TextView
  * danh sách đủ để dò lỗi nằm ở màn hình kho game (MainActivity.tune).
  */
 class EnginePanel(private val a: Activity, private val list: LinearLayout, private val again: () -> Unit) {
-    enum class Page(val vi: String, val en: String) { SPEED("Hiệu năng", "Performance"), IMAGE("Hình ảnh", "Graphics"), MEMORY("Bộ nhớ", "Memory"), COMPAT("Tương thích", "Compatibility") }
+    enum class Page(val vi: String, val en: String) { SPEED("Hiệu năng", "Performance"), VIGIL("Vigil Engine", "Vigil Engine"), IMAGE("Hình ảnh", "Graphics"), MEMORY("Bộ nhớ", "Memory"), COMPAT("Tương thích", "Compatibility") }
     private class Item(val page: Page, val opts: List<String>, val vi: String, val en: String, val noteVi: String, val noteEn: String)
     private val items = listOf(
         Item(Page.SPEED, listOf("nhip.deu"), "Giãn đều khung hình", "Even frame pacing", "Chuyển động đều tay hơn. Tắt thì bấm nút nhạy hơn một chút.", "Smoother motion. Turning it off makes controls slightly quicker."),
@@ -54,6 +54,7 @@ class EnginePanel(private val a: Activity, private val list: LinearLayout, priva
     fun show(p: Page) {
         if (opts.isEmpty()) { line(t("Không nạp được engine", "The engine could not be loaded"), t("Cài lại app rồi thử lại.", "Reinstall the app and try again."), null); return }
         if (p == Page.SPEED) speed()
+        if (p == Page.VIGIL) vigil()
         if (p == Page.IMAGE) image()
         for (it in items) if (it.page == p) {
             val set = opts.filter { o -> o.name in it.opts }; if (set.isEmpty()) continue
@@ -72,24 +73,46 @@ class EnginePanel(private val a: Activity, private val list: LinearLayout, priva
             choice(listOf(t("Cân bằng", "Balanced"), t("Hiệu năng cao", "High")), if (Store.fast(a)) 1 else 0) { i -> Store.setFast(a, i == 1); for (o in opts) if (o.fast) { Store.setOpt(a, o.name, null); apply(o, normal(o)) }; apply(); again() })
         line(t("Hiện FPS", "Show FPS"), t("Số khung hình ở cạnh trên khi chơi.", "Frame rate at the top while playing."), flip(prefs.getBoolean("fps", true), "FPS") { _, x -> prefs.edit().putBoolean("fps", x).apply() })
     }
+    // ---- Vigil Engine: cùng tên, cùng cách bày với bảng trong Vigil: mỗi công nghệ một khối gập, dòng đầu ghi mức đang chọn ----
+    private fun block(key: String, title: String, now: String?, build: LinearLayout.() -> Unit) {
+        val prefs = Store.prefs(a); var open = now != null && prefs.getBoolean("mo.$key", true)
+        val body = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL; background = Look.round(0x14FFFFFF, dp(16).toFloat(), 0x1FFFFFFF, 1); setPadding(dp(14), dp(10), dp(14), dp(14)); build(); visibility = if (open) android.view.View.VISIBLE else android.view.View.GONE }
+        val arrow = words("›", 20f, Look.DIM).apply { gravity = Gravity.CENTER; rotation = if (open) 90f else 0f }
+        list.addView(LinearLayout(a).apply { gravity = Gravity.CENTER_VERTICAL; minimumHeight = dp(52); setPadding(dp(4), dp(4), dp(4), dp(4)); alpha = if (now == null) .45f else 1f
+            addView(words(title, 16.5f, Look.TEXT, true), LinearLayout.LayoutParams(0, -2, 1f))
+            addView(words(now ?: t("Đang phát triển", "In development"), 12.5f, Look.DIM, true).apply { setPadding(dp(8), 0, dp(8), 0) })
+            addView(arrow, LinearLayout.LayoutParams(dp(22), dp(22)))
+            if (now != null) { background = Look.press(dp(10).toFloat()); setOnClickListener { open = !open; prefs.edit().putBoolean("mo.$key", open).apply(); body.visibility = if (open) android.view.View.VISIBLE else android.view.View.GONE; arrow.animate().rotation(if (open) 90f else 0f).setDuration(160).start() } }
+        })
+        if (now != null) list.addView(body)
+    }
+    private fun LinearLayout.pills(names: List<String>, now: Int, pick: (Int) -> Unit) = addView(LinearLayout(a).apply {
+        names.forEachIndexed { i, s -> addView(words(s, 14f, if (i == now) Look.INK else Look.TEXT, true).apply { gravity = Gravity.CENTER; maxLines = 1; minHeight = dp(42); background = Look.press(dp(10).toFloat(), Look.round(if (i == now) Look.TEAL else 0x1FFFFFFF, dp(10).toFloat())); isSelected = i == now; setOnClickListener { if (i != now) pick(i) } }, LinearLayout.LayoutParams(0, -2, 1f).apply { if (i > 0) marginStart = dp(6) }) }
+    }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+    private fun vigil() {
+        block("optics", "Vigil Optics", null) {}
+        val net = Store.sharpness(a); val nets = listOf(t("Tắt", "Off"), "Lite", "Medium", "Ultra")
+        block("rcas", "Vigil RCAS", nets[net]) {
+            addView(words(t("Làm nét viền và chi tiết của hình, không tạo viền trắng. Đổi được ngay khi đang chơi.", "Sharpens edges and detail without white halos. Can be changed while playing."), 12.5f, Look.DIM))
+            pills(nets, net) { i -> Store.setSharpness(a, i); apply(); again() }
+        }
+        block("fluid", "Vigil FluidMotion", null) {}
+        block("lumina", "Vigil Lumina", null) {}
+        val level = Store.compression(a); val levels = listOf(t("Tắt", "Off"), "Quality", "Medium", "Performance")
+        block("nen", t("Nén ảnh", "Texture compression"), levels[level]) {
+            addView(words(listOf(
+                t("Giữ nguyên ảnh của game, tốn RAM nhất.", "Original textures, uses the most RAM."),
+                t("Bớt nhiều RAM, gần như không thấy khác.", "Saves a lot of RAM, almost no visible change."),
+                t("Nén mạnh hơn. Bề mặt gồ ghề có thể bớt nổi.", "Stronger compression. Bumpy surfaces may look flatter."),
+                t("Nén mạnh nhất, ít RAM nhất. Ảnh lớn mờ đi thấy được.", "Strongest compression, lowest RAM use. Large textures look visibly softer."))[level] + t(" Có tác dụng từ lần mở game sau.", " Applies next time a game starts."), 12.5f, Look.DIM))
+            pills(levels, level) { i -> Store.setCompression(a, i); apply(); again() }
+        }
+    }
     private fun image() {
         val prefs = Store.prefs(a)
-        line(t("Độ nét", "Sharpness"), t("Làm rõ chi tiết. Tốn thêm chút GPU.", "Enhances detail. Uses a little more GPU power."),
-            choice(listOf(t("Tắt", "Off"), t("Nhẹ", "Light"), t("Vừa", "Medium")), Store.sharpness(a)) { i ->
-                Store.setSharpness(a, i)
-                apply()
-                again()
-            })
         val sizes = listOf("1280x720", "1600x900", "1920x1080")
         line(t("Độ phân giải game", "Game resolution"), t("Cho game mở toàn màn hình. Cao hơn thì nét hơn nhưng nặng hơn.", "For full-screen games. Higher is sharper but slower."), choice(listOf("720p", "900p", "1080p"), sizes.indexOf(Store.base(a))) { i -> prefs.edit().putString("screen", sizes[i]).apply(); again() })
         line(t("Khung hình", "Picture shape"), if (Store.full(a)) t("Lấp đầy màn hình, game chạy ở ${Store.screen(a)}. Game chỉ có hình 16:9 sẽ bị kéo rộng ra.", "Fills the screen, games run at ${Store.screen(a)}. Games limited to 16:9 are stretched.") else t("Giữ hình 16:9, có dải đen hai bên. Nhẹ hơn một chút.", "Keeps 16:9 with black bars at the sides. Slightly lighter."),
             choice(listOf(t("Đầy màn hình", "Fill screen"), t("Giữ 16:9", "Keep 16:9")), if (Store.full(a)) 0 else 1) { i -> prefs.edit().putBoolean("day", i == 0).apply(); again() })
-        val level = Store.compression(a)
-        line(t("Mức nén ảnh", "Texture compression"), listOf(
-            t("Giữ nguyên ảnh của game, tốn RAM nhất.", "Original textures, uses the most RAM."),
-            t("Bớt nhiều RAM, gần như không thấy khác.", "Saves a lot of RAM, almost no visible change."),
-            t("Bớt thêm RAM, bề mặt gồ ghề có thể bớt nổi.", "Saves more RAM, bumpy surfaces may look flatter."),
-            t("Ít RAM nhất, ảnh lớn mờ hơn một chút.", "Lowest RAM use, large textures look a little softer."))[level] + t(" Có tác dụng từ lần mở game sau.", " Applies next time a game starts."),
-            choice(listOf(t("Tắt", "Off"), t("Nhẹ", "Light"), t("Vừa", "Medium"), t("Mạnh", "Strong")), level) { i -> Store.setCompression(a, i); apply(); again() })
     }
 }

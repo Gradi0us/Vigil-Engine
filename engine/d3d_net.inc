@@ -117,7 +117,7 @@ static bool net_draw(Swap *s, Frame *f, u32 at, VkImage src, VkImageLayout layou
     VkRenderingInfo render = { .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea.extent = { s->cw, s->ch },
         .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &target };
     // Ghi thẳng sang UNORM kể cả khi đường blit cần mid.
-    NetSettings pc = { level == 1 ? 0.45f : 0.85f, linear, s->cfmt == VF(R8G8B8A8_SRGB) || s->cfmt == VF(B8G8R8A8_SRGB) };
+    NetSettings pc = { level == 1 ? 0.45f : level == 2 ? 0.85f : 1.4f, linear, s->cfmt == VF(R8G8B8A8_SRGB) || s->cfmt == VF(B8G8R8A8_SRGB) };
     d->vkCmdBeginRendering(cmd, &render);
     d->vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, n->pipe);
     d->vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, n->layout, 0, 1, &n->set[k], 0, NULL);

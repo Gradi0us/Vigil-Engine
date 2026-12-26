@@ -143,7 +143,7 @@ static double verify(int level, bool srgb, int pattern, double *contrast) {
         double c = sample_at(x,y,srgb), lo = c, hi = c, sum = 0;
         double p[] = { sample_at(x-1,y,srgb), sample_at(x+1,y,srgb), sample_at(x,y-1,srgb), sample_at(x,y+1,srgb) };
         for (int k = 0; k < 4; k++) { lo = fmin(lo,p[k]); hi = fmax(hi,p[k]); sum += p[k]; }
-        double gain = level == 2 ? .85 : level == 1 ? .45 : 0;
+        double gain = level == 3 ? 1.4 : level == 2 ? .85 : level == 1 ? .45 : 0;
         double w = ramp(.008,.04,hi-lo)*(1-ramp(.2,.55,hi-lo));
         double want = fmin(hi, fmax(lo, c + gain*w*(c-sum/4)));
         u32 rgba = pixels[j*width+i];
@@ -174,8 +174,8 @@ static double exercise(int pattern, bool srgb) {
     REQUIRE(output == VK_FORMAT_B8G8R8A8_UNORM || output == VK_FORMAT_R8G8B8A8_UNORM ||
         output == VK_FORMAT_B8G8R8A8_SRGB || output == VK_FORMAT_R8G8B8A8_SRGB);
     memcpy(original, pixels, sizeof(original));
-    int levels[] = {0,1,2,1,2,0,2};
-    double contrast[3] = {0}, mean = 0;
+    int levels[] = {0,1,2,3,1,0,2};
+    double contrast[4] = {0}, mean = 0;
     for (int i = 0; i < 7; i++) {
         int level = levels[i];
         char line[] = "hinh.net=0"; line[9] += level;
@@ -188,9 +188,9 @@ static double exercise(int pattern, bool srgb) {
         if (i == 1) REQUIRE(builds == old_builds+1);
         if (!level) REQUIRE(!memcmp(original, pixels, width*height*4));
         double avg = verify(level, srgb, pattern, &contrast[level]);
-        if (i == 2) {
-            mean = avg;
-            if (pattern == 1) REQUIRE(contrast[2] > contrast[1] && contrast[1] > contrast[0]);
+        if (i == 2) mean = avg;
+        if (i == 3) {
+            if (pattern == 1) REQUIRE(contrast[3] > contrast[2] && contrast[2] > contrast[1] && contrast[1] > contrast[0]);
         }
     }
     swap_free(s);
