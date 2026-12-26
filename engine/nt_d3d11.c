@@ -3,6 +3,7 @@
 // D3D10 dùng chung lõi: đối tượng của thiết bị D3D10 chỉ khác bảng hàm; hàm nào cùng tham số thì dùng chung.
 #include "d3d.h"
 #include "toi_uu.h"
+#include "d3d_bc.h"
 #include "nt_obj.h"
 #include <sched.h>
 #include <stddef.h>
@@ -235,6 +236,8 @@ static u32 make_tex(Dv *d, int kind, Res t, const Init11 *init, void **out) { //
     Ob o = r->o; *r = t; r->o = o; r->surf = (Sub){ vt_surf, &r->o }; r->dxres = (Sub){ vt_dxres, &r->o };
     // Định dạng typeless, hay ảnh vừa vẽ vừa đọc theo sRGB, thì view được đổi định dạng
     bool cast = t.f->typeless || t.f->srgb || t.bind & B_UAV;
+    // Họ BC có mã typeless cả khi tài nguyên đã chốt kiểu.
+    if (!d->d->bc && opt_compression() && bc_is(fmt) && t.fmt != t.f->typeless) cast = false;
     GTexDesc td = { t.w, t.h, t.d, t.layers, t.mips, t.samples, kind - K_TEX1 + 1, fmt, g_use(t.bind, t.misc) | (cast && !(t.bind & B_DS) ? G_MUTABLE : 0u), t.usage == U_STAGING ? G_STAGING : t.usage == U_DYNAMIC ? G_DYNAMIC : t.usage == U_IMMUTABLE ? G_IMMUTABLE : G_DEFAULT };
     if (t.misc & M_MIPS) td.use |= G_RT | G_SRV;
     r->t = gtex_new(d->d, &td, gi); free(gi);
