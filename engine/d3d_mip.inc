@@ -10,6 +10,7 @@ static VkBuffer mip_buffer(Soft *s, u32 m) {
         // Nếu hết vùng device-local, vẫn có thể ghi buffer host-visible bằng GPU.
         if (buf_new(n, raw_use, &p->h, &p->mem) ||
             buf_alloc(MEM_UPLOAD, n, raw_use, &p->h, &p->mem)) {
+            if (opt_on(OPT_VRAM_SPLIT)) gpu_group(&p->mem, VR_RAW);
             atomic_fetch_add(&st_raw, n);
             atomic_fetch_add(&st_kind[s->kind][2], (i64)n);
             ram_note(LOG_BC, (i64)n);

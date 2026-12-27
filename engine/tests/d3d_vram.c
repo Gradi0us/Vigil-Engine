@@ -3,6 +3,7 @@
 #include <pthread.h>
 #include <sys/mman.h>
 #include "../bo_nho_gpu.h"
+#include "../d3d_breakdown.h"
 
 typedef uint64_t u64;
 typedef struct Soft {
@@ -33,6 +34,8 @@ static void back_install(Soft *s, void *map, u64 n) {
     saved = s;
     s->spill = false;
 }
+#define OPT_VRAM_STREAM 0
+#define opt_on(id) (id)
 #include "../d3d_back.inc"
 
 static void finish_io(void) {
@@ -64,6 +67,12 @@ static void test_back(void) {
     soft[0] = NULL;
 }
 int main(void) {
+    VramGroup groups[VR_GROUPS] = {0};
+    unsigned sizes[] = {8, 2, 3, 9, 1, 8, 7};
+    for (unsigned i = 0; i < 7; ++i) vram_record(groups + VR_RAW, sizes[i]);
+    VramGroup g = groups[VR_RAW];
+    assert(g.count == 7 && g.bytes == 38 && !groups[VR_DEFAULT].count);
+    assert(g.top[0] == 9 && g.top[1] == 8 && g.top[2] == 8 && g.top[3] == 7 && g.top[4] == 3);
     assert(!vram_pressure(false, 100, 89, false));
     assert(vram_pressure(false, 100, 90, false));
     assert(vram_pressure(true, 100, 80, false));

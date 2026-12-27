@@ -199,6 +199,9 @@ void optics_frame(OpticsAuto *a, double gpu_ms, bool generated, bool compiled);
     X(VRAM_HEAP, "mem.datgon", 0, 0, "cấp heap buffer theo vùng đặt") \
     X(VRAM_RUSH, "mem.dontang", 0, 0, "trả khối Vulkan nguội khi tăng nhanh") \
     X(VRAM_FENCE, "mem.trarao", 0, 0, "kiểm tra sớm hàng huỷ D12") \
+    X(VRAM_SPLIT, "mem.tachdem", 0, 0, "tách buffer và staging của mem.dovram") \
+    X(VRAM_STREAM, "mem.bclo", 0, 0, "lưu nền BC D3D12 theo lô ngay khi hết lệnh") \
+    X(VRAM_FINE, "mem.demmin", 0, 0, "cắt đuôi heap DEFAULT theo 64 KiB") \
     X(VRAM_BATCH, "mem.tranap", 0, 0, "trả upload nội bộ khi lô hoàn tất") \
     X(MEM_UP_PATCH, "mem.napdem", 0, 0, "gộp cập nhật buffer vào bản nạp chưa gửi")
 enum {

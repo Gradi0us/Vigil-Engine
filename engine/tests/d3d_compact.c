@@ -10,6 +10,7 @@ typedef uint32_t u32;
 #define MEM_GPU 0
 #define VK_NULL_HANDLE 0
 #define OPT_VRAM_HEAP 1
+#define OPT_VRAM_FINE 2
 typedef struct { u64 size; u32 memoryTypeBits; } VkMemoryRequirements;
 typedef struct { u64 mem, size; u32 type; } GpuMem;
 typedef struct { GpuMem mem; u32 first, last; } HeapChunk;
@@ -22,10 +23,10 @@ typedef struct {
     VkMemoryRequirements need;
     HeapChunk *chunks;
     GpuMem mem, *pages;
-    bool compact;
+    bool compact, fine;
 } MemHeap;
 static u64 reported;
-static void opt_count(int id, u64 bytes) { assert(id == OPT_VRAM_HEAP); reported = bytes; }
+static void opt_count(int id, u64 bytes) { assert(id == OPT_VRAM_HEAP || id == OPT_VRAM_FINE); reported = bytes; }
 static size_t page_count(MemHeap *h) { return h->need.size / MB; }
 static u32 chunk_count(MemHeap *h) { return h->need.size / BUFFER_CHUNK; }
 static bool gpu_alloc(Dev *d, VkMemoryRequirements *q, int kind, bool linear,
@@ -71,6 +72,17 @@ int main(void) {
     assert(detail.allocated == 64*MB);
     compact_report(&h);
     assert(!reported);
+    HeapChunk tight[4] = {0};
+    h.chunks = tight;
+    h.fine = true;
+    detail.allocated = 0;
+    assert(compact_place(&h, 0, small) && detail.allocated == 65536);
+    assert(compact_place(&h, 16*MB, small) && detail.allocated == 131072);
+    assert(compact_place(&h, 15*MB, bridge) && detail.allocated == 17*MB);
+    compact_report(&h);
+    assert(reported == 47*MB);
+    assert(compact_place(&h, 16*MB, (VkMemoryRequirements){33*MB, 1}));
+    assert(detail.allocated == 64*MB);
     VramRate rate = {0};
     assert(!vram_rising(&rate, 1, MB));
     assert(!vram_rising(&rate, 250000001, 32*MB));

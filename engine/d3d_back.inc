@@ -32,6 +32,7 @@ static void back_stop(void) {
     if (join) pthread_join(back_thread, NULL);
 }
 void bc_pressure(bool high) {
+    if (opt_on(OPT_VRAM_STREAM)) return;
     if (!atomic_load(&file_active) || pthread_mutex_trylock(&file_mu)) return;
     if (!high) backing = NULL;
     if (!high || back_busy) { pthread_mutex_unlock(&file_mu); return; }

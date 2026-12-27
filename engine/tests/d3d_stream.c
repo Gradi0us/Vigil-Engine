@@ -9,8 +9,8 @@
 typedef uint64_t u64;
 typedef int64_t i64;
 typedef uint32_t u32;
-enum { OPT_MEM_VK_DROP, OPT_MEM_BC_MIP, LOG_BC };
-static bool enabled[2];
+enum { OPT_MEM_VK_DROP, OPT_MEM_BC_MIP, OPT_VRAM_SPLIT, LOG_BC };
+static bool enabled[3];
 static u64 gain[2];
 static bool opt_on(int id) { return enabled[id]; }
 static void opt_count(int id, u64 n) { gain[id] += n; }
@@ -89,7 +89,10 @@ static void destroy(int device, VkBuffer h, void *p) {
 typedef struct { int h; void (*vkDestroyBuffer)(int, VkBuffer, void *); } Device;
 static Device mock = { 0, destroy }, *dv = &mock;
 static void gpu_free(Device *d, GpuMem *m) { assert(d == dv && *m); }
+#include "../d3d_breakdown.h"
+static void gpu_group(GpuMem *m, unsigned group) { assert(*m && group == VR_RAW); }
 #include "../d3d_mip.inc"
+
 static void *worker(void *p) { assert(mip_buffer(p, 1) == 1); return NULL; }
 static void test_mip(void) {
     Soft s = { .raw = 42, .at = {0, 65536, 81920}, .one = 86016, .layers = 2, .mips = 3 };
@@ -108,6 +111,7 @@ static void test_mip(void) {
     for (int j = 0; j < 4; j++) assert(!pthread_create(t+j, NULL, worker, &s));
     for (int j = 0; j < 4; j++) assert(!pthread_join(t[j], NULL));
     assert(created == 1 && st_raw == 32768 && !s.parts[0].h);
+    enabled[OPT_VRAM_SPLIT] = true;
     fail = fallback = true;
     assert(mip_buffer(&s, 2) == 2 && st_raw == 40960 && balance == 40960);
     mip_drop(&s);

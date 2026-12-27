@@ -174,7 +174,7 @@ typedef struct Res {
     ScenePlan approved; int approved_draws; float prio; struct Res *init_next, *vram_next; struct Tiles *tiles;     // tiles: tài nguyên dành chỗ (reserved)
 } Res;
 typedef struct Tiles { u32 w, h, d, std, packed, per_layer, total; u64 tail_off, tail_step; bool one_tail; struct { u32 first, w, h, d; } mip[16]; struct { struct MemHeap *heap; u32 at; } *map; } Tiles; // w, h, d: một ô 64 KB tính bằng điểm ảnh. std: số mip đứng riêng; packed: số ô của phần mip gộp. map: ô nào đang trỏ vào đâu
-typedef struct MemHeap { Com o; struct RamItem *detail; HeapDesc d; GpuMem mem, *pages; struct HeapChunk *chunks; int kind; VkMemoryRequirements need; bool only_buf, compact; float prio; } MemHeap; // need: bộ nhớ sẽ xin ở lần đặt tài nguyên đầu tiên; heap chưa ai dùng thì chưa tốn gì
+typedef struct MemHeap { Com o; struct RamItem *detail; HeapDesc d; GpuMem mem, *pages; struct HeapChunk *chunks; int kind; VkMemoryRequirements need; bool only_buf, compact, fine; float prio; } MemHeap; // need: bộ nhớ sẽ xin ở lần đặt tài nguyên đầu tiên; heap chưa ai dùng thì chưa tốn gì
 enum { D_NONE, D_BUF, D_TEXEL, D_IMAGE, D_SAMPLER, D_RTV, D_DSV };
 typedef struct Desc { u8 kind, ro; u16 layers; u32 type; Res *res; u64 h, off, size, counter; u32 counter_at, serial; u32 fmt; u16 mip, layer; } Desc; // một ô descriptor, CPU handle trỏ thẳng vào đây. counter_at: đơn vị 4 byte. serial: số hiệu của view hay buffer Vulkan, không bao giờ dùng lại
 _Static_assert(sizeof(Desc) == 64, "cỡ một ô descriptor");
@@ -826,6 +826,8 @@ static void drain_before(Device *dev, u64 bytes) {
 static bool heap_ready(MemHeap *h) { // xin bộ nhớ thật cho heap, một lần
     drain_before(h->o.dev, h->need.size);
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; LOCK(mu); bool ok = h->mem.mem || gpu_alloc(h->o.dev->d, &h->need, h->kind, h->only_buf, false, VK_NULL_HANDLE, VK_NULL_HANDLE, &h->mem);
+    if (ok && h->only_buf && opt_on(OPT_VRAM_SPLIT))
+        gpu_group(&h->mem, h->kind == MEM_GPU ? VR_DEFAULT : h->kind == MEM_UPLOAD ? VR_UPLOAD : VR_READ);
     if (ok && h->kind == MEM_GPU && opt_on(OPT_MEM_VRAM_LOG)) gpu_heap_kind(&h->mem, h->d.flags);
     if (ok && h->detail) atomic_store(&h->detail->allocated, h->mem.size);
     if (ok && h->prio > 0) gpu_priority(&h->mem, h->prio);
@@ -917,6 +919,8 @@ static u32 res_create(Device *dev, const ResDesc *desc, const HeapProps *hp, u32
             ? gpu_target(v, &q.memoryRequirements, separate || ded.prefersDedicatedAllocation, r->img, &r->mem)
             : gpu_alloc(v, &q.memoryRequirements, kind, d.dim == 1, separate || ded.requiresDedicatedAllocation, r->img, r->buf, &r->mem);
         if (!ok) { r->own = false; com_put(r); return E_OUTOFMEMORY; }
+        if (r->buf && opt_on(OPT_VRAM_SPLIT))
+            gpu_group(&r->mem, kind == MEM_GPU ? VR_DEFAULT : kind == MEM_UPLOAD ? VR_UPLOAD : VR_READ);
         if (r->img && (d.flags & 3)) gpu_label(&r->mem, LOG_RT);
         if (heap_kind(&r->hp) != MEM_GPU) { atomic_fetch_add(&up_n, 1); atomic_fetch_add(&up_bytes, (i64)r->mem.size); }
     }
@@ -1324,7 +1328,11 @@ F(vdeser_raw) { Deser *d = P(Deser, 0); return (u64)(d->ver == 1 ? d->d10 : d->d
 // ======== root signature: chỗ đặt tài nguyên ========
 enum { RING_CHUNK = 65536, RING_CHUNKS = 512 };
 static u32 res_new(Device *dev, const ResDesc *desc, const HeapProps *hp, u32 hflags, struct MemHeap *heap, u64 heap_off, Res **out);
-static Res *buf_make(Device *dev, u64 n, u32 type) { ResDesc d = { .dim = 1, .w = MAX(n, 16ull), .h = 1, .layers = 1, .mips = 1, .samples = 1, .layout = 1, .flags = 4 }; HeapProps hp = { .type = type==5?1:type, .create = 1, .visible = 1 }; Res *r = NULL; return res_create(dev, &d, &hp, 0x1000, NULL, 0, &r,type==5) ? NULL : r; }
+static Res *buf_make(Device *dev, u64 n, u32 type) { ResDesc d = { .dim = 1, .w = MAX(n, 16ull), .h = 1, .layers = 1, .mips = 1, .samples = 1, .layout = 1, .flags = 4 }; HeapProps hp = { .type = type==5?1:type, .create = 1, .visible = 1 }; Res *r = NULL;
+    if (res_create(dev, &d, &hp, 0x1000, NULL, 0, &r, type == 5)) return NULL;
+    if (opt_on(OPT_VRAM_SPLIT)) gpu_group(&r->mem, VR_INTERNAL);
+    return r;
+}
 static bool ring_open(Device *dev) { static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; LOCK(mu); if (!dev->ring) { dev->ring = buf_make(dev, RING_CHUNK * RING_CHUNKS, 2); if (dev->ring && !dev->ring->map) { com_put(dev->ring); dev->ring = NULL; } } UNLOCK(mu); return dev->ring != NULL; }
 static u32 root_layout(Root *r) { // chia chỗ cho tham số root rồi tạo pipeline layout. Gọi lại được khi chưa có pipeline nào dùng
     Device *dev = r->o.dev; VKD; RootDesc d = r->d; const char *few = getenv("VIGIL_D3D12_PUSH"); u32 most = MIN(v->props.limits.maxPushConstantsSize, few ? (u32)atoi(few) : 256u); // biến này chỉ để thử đường tràn
@@ -3369,7 +3377,8 @@ static MemHeap *heap_new(Device *dev, const HeapDesc *d, u32 *e) {
     if (!(d->flags & 4) && res_req(dev, &b, &r)) q.memoryTypeBits &= r.memoryTypeBits;
     if (!only_buf) for (int k = 0; k < 3; k++) { if (k < 2 ? d->flags & 0x40 : d->flags & 0x80) continue; ResDesc t = { .dim = 3, .w = 256, .h = 256, .layers = 1, .mips = 1, .samples = 1, .fmt = k == 1 ? 40 : 28, .flags = k == 0 ? 1 : k == 1 ? 2 : 0 }; if (res_req(dev, &t, &r) && (q.memoryTypeBits & r.memoryTypeBits)) q.memoryTypeBits &= r.memoryTypeBits; }
     h->need = q; h->only_buf = only_buf; detail_heap(h);
-    bool compact = opt_on(OPT_VRAM_HEAP) && vram_buffer_heap(d->p.type, d->flags, tier_of(dev));
+    h->fine = opt_on(OPT_VRAM_FINE) && vram_buffer_heap(d->p.type, d->flags, tier_of(dev));
+    bool compact = h->fine || (opt_on(OPT_VRAM_HEAP) && vram_buffer_heap(d->p.type, d->flags, tier_of(dev)));
     if ((compact || ((opt_on(OPT_MEM_PAGES) || opt_on(OPT_MEM_DYNAMIC)) && only_buf && d->p.type == 1 && d->flags == 0xc0)) &&
         dev->sparse_buf && !tier_of(dev) && v->f.sparseResidencyAliased &&
         q.size >= ((compact ? 4ull : 16ull) << 20) && q.size <= v->props.limits.sparseAddressSpaceSize &&
@@ -3380,7 +3389,7 @@ static MemHeap *heap_new(Device *dev, const HeapDesc *d, u32 *e) {
         q.alignment && !(BUFFER_CHUNK % q.alignment))
         h->chunks = calloc(chunk_count(h),sizeof *h->chunks);
     h->compact = compact && (h->pages || h->chunks);
-    if (!h->pages && !h->chunks && !opt_on(OPT_MEM_DYNAMIC) && !opt_on(OPT_MEM_SINGLE) && !heap_ready(h)) { com_put(h); *e = E_OUTOFMEMORY; return NULL; } if (q.size > (u64)v->gpu_memory_mb << 20) { com_put(h); *e = E_OUTOFMEMORY; return NULL; } return h;
+    if (!h->fine && !h->pages && !h->chunks && !opt_on(OPT_MEM_DYNAMIC) && !opt_on(OPT_MEM_SINGLE) && !heap_ready(h)) { com_put(h); *e = E_OUTOFMEMORY; return NULL; } if (q.size > (u64)v->gpu_memory_mb << 20) { com_put(h); *e = E_OUTOFMEMORY; return NULL; } return h;
 }
 F(dev_CreateHeap) { u32 e = 0; MemHeap *h = heap_new(P(Device, 0), P(HeapDesc, 1), &e); if (!h) { if (P(void *, 3)) *P(void *, 3) = NULL; return e; } return com_give(h, P(Guid, 2), P(void *, 3)); }
 F(dev_CreateHeap1) { u32 e = 0; MemHeap *h = heap_new(P(Device, 0), P(HeapDesc, 1), &e); if (!h) { if (P(void *, 4)) *P(void *, 4) = NULL; return e; } return com_give(h, P(Guid, 3), P(void *, 4)); }

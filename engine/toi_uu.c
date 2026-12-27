@@ -146,6 +146,9 @@ __attribute__((constructor)) void opt_init(void) {
     opt_unit(OPT_VRAM_HEAP, "byte chưa cấp lúc huỷ");
     opt_unit(OPT_VRAM_RUSH, "byte khối trả");
     opt_unit(OPT_VRAM_FENCE, "byte thu qua lượt kiểm tra sớm");
+    opt_unit(OPT_VRAM_SPLIT, "lần đo");
+    opt_unit(OPT_VRAM_STREAM, "byte BC đã chuyển sang tệp");
+    opt_unit(OPT_VRAM_FINE, "byte chưa cấp lúc huỷ");
     opt_unit(OPT_VRAM_BATCH, "byte mảnh trả");
     opt_unit(OPT_MEM_UP_PATCH, "byte chép bớt");
     opt_unit(OPT_MEM_BC_MIP, "byte chưa cấp khi huỷ ảnh");

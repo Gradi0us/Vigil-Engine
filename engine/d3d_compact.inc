@@ -11,7 +11,10 @@ static bool compact_place(MemHeap *h, u64 off, VkMemoryRequirements req) {
     u64 end = off + req.size;
     for (u32 i = lo; i < hi; i++) if (c[i].mem.mem)
         end = MAX(end, (u64)i * BUFFER_CHUNK + c[i].mem.size);
-    q.size = vram_span_size(base, end, limit, h->need.size);
+    // chunk_whole nhận lại cả khoảng khi chỉ còn một nhóm phủ toàn heap.
+    if (h->fine && (base || limit != h->need.size))
+        q.size = MIN(limit - base, (end - base + 65535) & ~65535ull);
+    else q.size = vram_span_size(base, end, limit, h->need.size);
     if (c[lo].last != hi || c[lo].mem.size < q.size || !(q.memoryTypeBits >> c[lo].mem.type & 1)) {
         GpuMem fresh;
         Dev *v = h->o.dev->d;
@@ -28,9 +31,9 @@ static bool compact_place(MemHeap *h, u64 off, VkMemoryRequirements req) {
     return true;
 }
 static void compact_report(MemHeap *h) {
-    if (!h->compact) return;
+    if (!h->compact && !h->fine) return;
     u64 bytes = h->mem.size;
     if (h->pages) for (size_t i = 0; i < page_count(h); i++) bytes += h->pages[i].size;
     if (h->chunks) for (u32 i = 0; i < chunk_count(h); i++) bytes += h->chunks[i].mem.size;
-    opt_count(OPT_VRAM_HEAP, bytes < h->need.size ? h->need.size - bytes : 0);
+    opt_count(h->fine ? OPT_VRAM_FINE : OPT_VRAM_HEAP, bytes < h->need.size ? h->need.size - bytes : 0);
 }

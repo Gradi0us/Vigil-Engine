@@ -624,7 +624,7 @@ static void cache_tick(Dev *d, bool now) { // ghi đĩa ở luồng riêng, 10 g
 // Khối lớn cắt thành mảnh. Mỗi mảnh biết hai mảnh kề nó theo địa chỉ, mảnh trống nằm thêm trong giỏ theo cỡ (log2) của pool.
 // Bật mem.motban: cỡ khối lớn dần theo nhu cầu (khối mới không quá một phần tư số đang dùng), khối trống lâu trả về máy, chọn mảnh vừa khít nhất thay vì mảnh đầu tiên gặp.
 typedef struct Block Block;
-typedef struct Chunk { VramEntry entry; struct Chunk *prev, *next, *bprev, *bnext; Block *block; u64 off, size; u32 want; u8 free, ram, kind, label; } Chunk; // want: phần thật sự xin, tính theo byte còn thiếu so với size
+typedef struct Chunk { VramEntry entry; struct Chunk *prev, *next, *bprev, *bnext; Block *block; u64 off, size; u32 want; u8 free, ram, kind, label, group; } Chunk; // want: phần thật sự xin, tính theo byte còn thiếu so với size
 typedef struct { Chunk *bin[40]; int empties; u64 total; Block *blocks; } Pool;
 struct Block { Pool *pool; Block *next; VkDeviceMemory mem; void *map; u64 size, used, idle; u32 type; float prio; }; // idle: ns lúc khối trống hẳn
 static VramEntry *vram_live;
@@ -701,9 +701,42 @@ static void vk_shrink(int level) {
     if (t >= delay[level]) mem_trim(&the_dev, t - delay[level]);
 }
 #include "bo_nho_gpu.inc"
+void gpu_group(const GpuMem *m, unsigned group) {
+    if (!m->block || !opt_on(OPT_MEM_VRAM_LOG)) return;
+    pthread_mutex_lock(&mem_mu);
+    ((Chunk *)m->block)->group = group;
+    pthread_mutex_unlock(&mem_mu);
+}
+static void buffer_report(void) {
+    static _Atomic u64 next;
+    u64 now = now_ns(), prev = atomic_load(&next);
+    if (now < prev || !atomic_compare_exchange_strong(&next, &prev, now + 500000000ull)) return;
+    static const char *const names[] = {"khac","raw_bc","dem_ao","heap_upload","heap_readback","noi_bo"};
+    VramGroup groups[2][VR_GROUPS] = {0};
+    pthread_mutex_lock(&mem_mu);
+    for (VramEntry *e = vram_live; e; e = e->next)
+        if (e->kind == VR_BUFFER || e->kind == VR_STAGE)
+            vram_record(&groups[e->kind == VR_STAGE][((Chunk *)e)->group], e->bytes);
+    pthread_mutex_unlock(&mem_mu);
+    for (unsigned i = 0; i < 2; i++) {
+        char line[1024];
+        int pos = snprintf(line, sizeof line, "[vram %s MiB n top5]", i ? "staging" : "buffer");
+        for (unsigned j = 0; j < VR_GROUPS; j++) {
+            VramGroup *g = &groups[i][j];
+            const double mb = 1048576.;
+            pos += snprintf(line + pos, sizeof line - pos, " %s=%.3f/%u/%.3f,%.3f,%.3f,%.3f,%.3f",
+                names[j], g->bytes/mb, g->count, g->top[0]/mb, g->top[1]/mb,
+                g->top[2]/mb, g->top[3]/mb, g->top[4]/mb);
+        }
+        fprintf(stderr, "%s\n", line);
+    }
+    bc_file_report(stderr);
+    opt_count(OPT_VRAM_SPLIT, 1);
+}
 void dvk_memory_tick(Dev *d) {
     if (opt_on(OPT_VRAM_RUSH)) vram_pretrim(d);
     if (opt_on(OPT_MEM_VK_BUDGET) || opt_on(OPT_MEM_BC_BACK) || opt_on(OPT_MEM_VRAM_LOG)) vram_tick(d);
+    if (opt_on(OPT_MEM_VRAM_LOG) && opt_on(OPT_VRAM_SPLIT)) buffer_report();
     if (opt_on(OPT_MEM_DYNAMIC)) return;
     static _Atomic u64 next; u64 t = now_ns(), n = atomic_load(&next); if (t < n || !opt_on(OPT_MEM_SINGLE) || !atomic_compare_exchange_strong(&next, &n, t + 250000000ull)) return; mem_trim(d, t - 500000000ull); } // gọi mỗi khung: khối trống quá nửa giây thì trả máy
 static u64 mem_trimmer(int level, void *who) { (void)level; return opt_on(OPT_MEM_TRIM) && !opt_on(OPT_MEM_DYNAMIC) ? mem_trim(who, now_ns()) : 0; }
@@ -785,6 +818,8 @@ static bool alloc_piece(bool target, Dev *d, const VkMemoryRequirements *q, int 
         if (k) {
             if (opt_on(OPT_MEM_VRAM_LOG))
                 vram_add(&vram_live, &k->entry, k->size, kind != MEM_GPU ? VR_STAGE : linear ? VR_BUFFER : VR_TEXTURE);
+            if (opt_on(OPT_VRAM_SPLIT))
+                k->group = !linear ? VR_OTHER : !buffer && kind == MEM_GPU ? VR_DEFAULT : VR_INTERNAL;
             k->label = ram == RAM_UPLOAD ? LOG_UP : linear ? LOG_BUF : LOG_IMG;
             ram_note(k->label, (i64)k->size);
             if (atomic_load(&ram_stats)) bin_note(k->label, kind, k->size, 1);

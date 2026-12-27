@@ -221,6 +221,7 @@ static bool buf_grow(GBuf *b, u32 n) {
         if (extra) ram_give(Z_SLICE, q.stride * n);
         return false;
     }
+    if (opt_on(OPT_VRAM_SPLIT) && kind == MEM_GPU && !(b->use & G_CONST)) gpu_group(&q.m, VR_DEFAULT);
     t[b->nblk++] = q; b->nslice += n; return true;
 }
 static void slice_drop(Blk *q) {

@@ -640,6 +640,71 @@ static void cube_levels(bool cold) {
     }
 }
 // Kiểm tra cả trên máy thiếu ASTC. Tách riêng bước lưu và khôi phục.
+static VKAPI_ATTR void VKAPI_CALL batch_destroy(VkDevice device, VkBuffer buf, const VkAllocationCallbacks *a) {
+    (void)device; (void)buf; (void)a;
+}
+static u8 batch_rows[96];
+static VKAPI_ATTR void VKAPI_CALL batch_update(VkCommandBuffer cb, VkBuffer dst,
+        VkDeviceSize off, VkDeviceSize size, const void *p) {
+    (void)cb; (void)dst;
+    if (off <= sizeof batch_rows && size <= sizeof batch_rows - off)
+        memcpy(batch_rows + off, p, size);
+}
+static void batch_test(void) {
+    static Dev mock;
+    mock.vkDestroyBuffer = batch_destroy;
+    mock.vkCmdUpdateBuffer = batch_update;
+    Dev *old = dv;
+    dv = &mock;
+    u8 enabled_before = vg_opt[OPT_VRAM_STREAM];
+    vg_opt[OPT_VRAM_STREAM] = 1;
+    u64 bytes = file_written, live = file_live;
+    u8 data[3][4104];
+    Soft images[3] = {0};
+    pthread_mutex_lock(&file_mu);
+    for (unsigned i = 0; i < 3; i++) {
+        Soft *s = images + i;
+        for (unsigned j = 0; j < sizeof data[i]; j++) data[i][j] = (u8)(j * 7 + i);
+        s->spill = s->used = s->raw_ok = true;
+        s->raw = (VkBuffer)(uintptr_t)(i + 1);
+        s->rm.map = data[i];
+        s->rm.coherent = true;
+        s->one = sizeof data[i];
+        s->layers = 1;
+        queue_bc(s);
+        queue_bc(s);
+    }
+    unqueue_bc(images + 1);
+    pthread_mutex_unlock(&file_mu);
+    for (int i = 0; i < 5000; i++) {
+        pthread_mutex_lock(&file_mu);
+        bool done = images[0].filed && images[2].filed;
+        pthread_mutex_unlock(&file_mu);
+        if (done) break;
+        usleep(1000);
+    }
+    batch_stop();
+    ok(images[1].raw && !images[1].filed && file_written == bytes + 2*sizeof data[0],
+       "huỷ ảnh giữa lô, chỉ ghi một lần mỗi ảnh còn lại");
+    for (unsigned i = 0; i < 3; i += 2) {
+        Soft *s = images + i;
+        ok(s->filed && !s->raw && !memcmp(s->cold, data[i], sizeof data[i]),
+           "từng byte BC đúng cả khi lệch trang giữa hai ảnh");
+        if (s->filed) {
+            if (!atomic_load(&ram_stats)) {
+                memset(batch_rows, 0, sizeof batch_rows);
+                cold_read(VK_NULL_HANDLE, s->cold + 8, 64, VK_NULL_HANDLE, 4, 32, 16, 3);
+                for (unsigned j = 0; j < 3; j++)
+                    ok(!memcmp(batch_rows + 4 + j*32, data[i] + 8 + j*64, 16),
+                       "chép phần BC từ tệp đúng từng hàng và bước hàng");
+            }
+            cold_drop(s);
+        }
+    }
+    ok(file_live == live && !queue_first && queue_tail == &queue_first, "thu hồi trọn lô");
+    vg_opt[OPT_VRAM_STREAM] = enabled_before;
+    dv = old;
+}
 static void file_test(void) {
     u8 data[64]={0};
     int fd=open("/dev/full",O_WRONLY);
@@ -921,7 +986,7 @@ int main(int n, char **a) {
         if (*part != '0' && (d->bc || dv != d)) { puts("HỎNG  chưa cài lớp mở BC"); return 2; }
         if (*part == '2') {
             ok(!opt_on(OPT_GPU_BC_COLD), "mặc định tắt BC nguội");
-            astc(); cheap_quality(); levels(); normal_candidate(); cold_test(); file_test(); target_test();
+            astc(); cheap_quality(); levels(); normal_candidate(); cold_test(); file_test(); batch_test(); target_test();
             copy_levels(); cube_levels(false); cube_levels(true); copy_levels();
             vg_opt[OPT_GPU_BC_COLD] = 0;
             ok(upload12(ASTC6),"D3D12 upload 6x6");
