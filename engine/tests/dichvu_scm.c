@@ -7,6 +7,10 @@
 #include <stdio.h>
 #include <string.h>
 
+// mingw chỉ có hằng số, thiếu hai cấu trúc này.
+typedef struct { DWORD dwTriggerType, dwAction; GUID *pTriggerSubtype; DWORD cDataItems; void *pDataItems; } VG_TRIGGER;
+typedef struct { DWORD cTriggers; VG_TRIGGER *pTriggers; BYTE *pReserved; } VG_TRIGGER_INFO;
+
 static int errors;
 #define CHECK(test) do { if (!(test)) { printf("SAI %d %s (%lu)\n",__LINE__,#test,GetLastError()); errors++; } } while (0)
 #define FAIL(call,code) do { SetLastError(0); CHECK(!(call) && GetLastError()==(code)); } while (0)
@@ -143,10 +147,10 @@ int main(int argc,char **argv) {
     CHECK(QueryServiceConfig2A(h,2,buf,sizeof buf,&need) && result->cActions==1 &&
           result->lpsaActions[0].Type==SC_ACTION_RESTART && result->lpsaActions[0].Delay==500);
     GUID guid={123,0,0,{0}};
-    SERVICE_TRIGGER trigger={20,1,&guid,0,NULL};
-    SERVICE_TRIGGER_INFO info={1,&trigger,NULL};
+    VG_TRIGGER trigger={20,1,&guid,0,NULL};
+    VG_TRIGGER_INFO info={1,&trigger,NULL};
     CHECK(ChangeServiceConfig2W(h,8,&info));
-    SERVICE_TRIGGER_INFO *got=(void *)buf;
+    VG_TRIGGER_INFO *got=(void *)buf;
     CHECK(QueryServiceConfig2W(h,8,buf,sizeof buf,&need) && got->cTriggers==1 &&
           !memcmp(got->pTriggers->pTriggerSubtype,&guid,sizeof guid));
     SERVICE_NOTIFYW n={0};
@@ -178,7 +182,7 @@ int main(int argc,char **argv) {
         CHECK(!reg(&guid,NULL,NULL,&provider));
         CHECK(!emit(provider,desc,0,NULL));
         CHECK(!unreg(provider));
-        SERVICE_TRIGGER_INFO clear={0};
+        VG_TRIGGER_INFO clear={0};
         CHECK(ChangeServiceConfig2W(h,8,&clear));
         CHECK(SleepEx(5000,TRUE)==WAIT_IO_COMPLETION && called==2);
         SERVICE_STATUS_PROCESS sp={0};
