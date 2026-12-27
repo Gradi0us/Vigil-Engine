@@ -4,6 +4,7 @@
 #include "bo_nho.h"
 #include "snd.h"
 #include "toi_uu.h"
+#include <sys/prctl.h>
 #include <android/log.h>
 #include <android/native_window_jni.h>
 #include <errno.h>
@@ -350,6 +351,7 @@ static jboolean j_builtin(JNIEnv *e, jclass c, jstring name) {
 static jint j_desk_alive(JNIEnv *e, jclass c) { (void)e; (void)c; return ban_alive(); }
 static void j_desk_end(JNIEnv *e, jclass c) { (void)e; (void)c; ban_linger(true); fflush(NULL); relay_stop(); _exit(0); }
 VIGIL_API jint JNI_OnLoad(JavaVM *v, void *x) {
+    prctl(PR_SET_DUMPABLE, 1); // bản phát hành bị hệ thống đặt 0: /proc/self/pagemap thuộc root, RAM ảo không đọc được trang và game hết RAM
     (void)x;
     static const JNINativeMethod fn[] = {
         { "builtin", "(Ljava/lang/String;)Z", (void *)j_builtin },

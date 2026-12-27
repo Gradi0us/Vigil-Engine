@@ -30,6 +30,7 @@ android/app/src/main/kotlin/com/vigil/engine/MoiTruong.kt
 android/app/src/main/kotlin/com/vigil/engine/Morph.kt
 android/app/src/main/kotlin/com/vigil/engine/Otg.kt
 android/app/src/main/kotlin/com/vigil/engine/PadView.kt
+android/app/src/main/kotlin/com/vigil/engine/PhysicalInput.kt
 android/app/src/main/kotlin/com/vigil/engine/PlayActivity.kt
 android/app/src/main/kotlin/com/vigil/engine/PlaySession.kt
 android/app/src/main/kotlin/com/vigil/engine/PrivatePath.kt
@@ -51,6 +52,7 @@ android/app/src/pc/res/values/name.xml
 android/app/src/pcRelease/AndroidManifest.xml
 android/app/src/pcRelease/kotlin/com/vigil/engine/MainActivity.kt
 android/app/src/test/CoreCheck.java
+android/app/src/test/kotlin/com/vigil/engine/PhysicalInputTest.kt
 android/app/src/tools/kotlin/com/vigil/engine/MainActivity.kt
 android/app/src/tools/kotlin/com/vigil/engine/SelfTest.kt
 android/app/src/tools/kotlin/com/vigil/engine/Tune.kt
@@ -83,6 +85,7 @@ android/probe.c
 android/run_main.c
 android/screen_android.c
 android/settings.gradle.kts
+android/tap_pad.h
 android/vigil.map
 android/vigil_android.c
 android/vigil_android.h
@@ -112,8 +115,11 @@ engine/d3d_area.h
 engine/d3d_back.inc
 engine/d3d_bc.c
 engine/d3d_bc.h
+engine/d3d_bc_batch.inc
 engine/d3d_bound.inc
+engine/d3d_breakdown.h
 engine/d3d_clip.c
+engine/d3d_compact.inc
 engine/d3d_dxil.c
 engine/d3d_fixed.inc
 engine/d3d_fluid.inc
@@ -122,6 +128,7 @@ engine/d3d_gfx.c
 engine/d3d_mip.inc
 engine/d3d_net.inc
 engine/d3d_net_spv.h
+engine/d3d_npu.inc
 engine/d3d_pool.inc
 engine/d3d_rt.inc
 engine/d3d_scope.inc
@@ -141,6 +148,10 @@ engine/do_suc.inc
 engine/exec.h
 engine/font.c
 engine/font_api.h
+engine/frame_locks.h
+engine/frame_log.h
+engine/frame_log_impl.h
+engine/frame_trace.h
 engine/gdeflate.h
 engine/gl_fmt.c
 engine/gl_fmt.h
@@ -152,6 +163,7 @@ engine/heap_chunks.inc
 engine/heap_pages.inc
 engine/interp.c
 engine/jit.c
+engine/jit_ahead.h
 engine/jit_cache.c
 engine/jit_cache.h
 engine/main.c
@@ -172,6 +184,8 @@ engine/npu_filter_test.inc
 engine/npu_filters.inc
 engine/npu_gpu.inc
 engine/npu_int8.inc
+engine/npu_present.h
+engine/npu_service.inc
 engine/npu_spv.inc
 engine/nt.h
 engine/nt_anh.h
@@ -326,6 +340,10 @@ engine/ram_cpu.h
 engine/ram_d12.inc
 engine/ram_dot.h
 engine/ram_mau.h
+engine/ram_monitor.h
+engine/ram_v2.h
+engine/ram_v3.h
+engine/roi_policy.h
 engine/run.c
 engine/screen.c
 engine/screen.h
@@ -341,14 +359,18 @@ engine/smc.h
 engine/snd.c
 engine/snd.h
 engine/snd_depth.h
+engine/tap.h
+engine/tap_pad.h
 engine/toi_uu.c
 engine/toi_uu.h
 engine/vg.h
 engine/x86_32.c
 engine/x87.c
 engine/x87_math.h
+pc/loi/.gitignore
 pc/loi/Cargo.lock
 pc/loi/Cargo.toml
+pc/loi/README.md
 pc/loi/src/bin/loi_thu.rs
 pc/loi/src/hash.rs
 pc/loi/src/icon.rs
@@ -358,5 +380,10 @@ pc/loi/src/lib.rs
 pc/loi/src/pe.rs
 pc/loi/src/store.rs
 pc/loi/src/tests.rs
+pc/svc/.gitignore
+pc/svc/Cargo.lock
+pc/svc/Cargo.toml
+pc/svc/src/lib.rs
+pc/svc/svc.h
 tools/chart/chart.py
 tools/chart/results.json
