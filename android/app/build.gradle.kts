@@ -1,3 +1,4 @@
+import java.util.Properties
 import java.util.zip.ZipFile
 import org.jetbrains.kotlin.gradle.tasks.KotlinCompile
 
@@ -15,11 +16,26 @@ val host = when {
     System.getProperty("os.name").startsWith("Mac") -> "darwin-x86_64"
     else -> "linux-x86_64"
 }
-val rustEnv = mapOf("RUSTUP_HOME" to "D:/Vivo/cong-cu/rust", "CARGO_HOME" to "D:/Vivo/cong-cu/cargo")
-    .mapValues { (key, fallback) -> System.getenv(key) ?: if (windows) fallback else "" }
-    .filterValues { it.isNotEmpty() }
-val cargo = System.getenv("CARGO") ?: "cargo"
+val localSettings = Properties().apply {
+    val config = rootProject.file("local.properties")
+    if (config.isFile) config.inputStream().use { load(it) }
+}
+fun rustSetting(key: String): String? {
+    val name = "VIGIL_$key"
+    return listOf(System.getenv(name), localSettings.getProperty(name), System.getenv(key))
+        .firstOrNull { !it.isNullOrBlank() }
+}
+val rustEnv = listOf("RUSTUP_HOME", "CARGO_HOME").associateWith { key ->
+    val path = rustSetting(key)
+    if (path == null || !File(path).isAbsolute || !File(path).isDirectory)
+        throw GradleException("Set VIGIL_$key to an existing absolute directory in the environment or android/local.properties")
+    path
+}
+val cargo = rustSetting("CARGO") ?: File(rustEnv.getValue("CARGO_HOME"),
+    if (windows) "bin/cargo.exe" else "bin/cargo").absolutePath
 fun Exec.cargoBuild(vararg options: String) {
+    if (!File(cargo).isFile)
+        throw GradleException("Cargo missing. Set VIGIL_CARGO to its executable path in the environment or android/local.properties")
     workingDir(loi)
     inputs.files(fileTree(loi) { include("src/**/*.rs", "Cargo.toml", "Cargo.lock", ".cargo/**", "build.rs") })
     inputs.properties(rustEnv + mapOf("cargo" to cargo, "options" to options.joinToString(" ")))

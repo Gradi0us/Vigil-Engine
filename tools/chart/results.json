@@ -1,0 +1,25 @@
+[
+  {
+    "release": null,
+    "device": null,
+    "game": null,
+    "duration": null,
+    "scene": null,
+    "average_fps": {
+      "value": null,
+      "source": null
+    },
+    "minimum_fps": {
+      "value": null,
+      "source": null
+    },
+    "peak_ram_gb": {
+      "value": null,
+      "source": null
+    },
+    "writes_gb_per_hour": {
+      "value": null,
+      "source": null
+    }
+  }
+]
