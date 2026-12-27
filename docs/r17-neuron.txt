@@ -1,0 +1,12 @@
+﻿libneuronusdk_adapter.10.mtk.so INT8 RCAS 256x144 rc=0 samples=12 max_abs=0.00654459 npu_ms=3.230 total_ms=4.067 p95_ms=6.191 psnr_db=56.28 tensor_io_bytes=223596 fences=14 quality=PASS
+libneuronusdk_adapter.10.mtk.so FP16 RCAS 256x144 rc=0 samples=12 max_abs=0.000668585 npu_ms=5.730 total_ms=7.065 p95_ms=9.315 psnr_db=81.94 tensor_io_bytes=447192 fences=14 quality=PASS
+libneuronusdk_adapter.10.mtk.so INT8 OpticsLight2x 256x144 rc=0 samples=12 max_abs=0.00379872 npu_ms=3.992 total_ms=5.114 p95_ms=10.017 psnr_db=55.29 tensor_io_bytes=555372 fences=14 quality=PASS
+libneuronusdk_adapter.10.mtk.so FP16 OpticsLight2x 256x144 rc=0 samples=12 max_abs=0.000302613 npu_ms=3.665 total_ms=5.031 p95_ms=7.366 psnr_db=80.45 tensor_io_bytes=1110744 fences=14 quality=PASS
+libneuronusdk_adapter.10.mtk.so INT8 RCAS 256x256 rc=0 samples=12 max_abs=0.00654459 npu_ms=4.377 total_ms=5.536 p95_ms=9.071 psnr_db=56.29 tensor_io_bytes=396300 fences=14 quality=PASS
+libneuronusdk_adapter.10.mtk.so FP16 RCAS 256x256 rc=0 samples=12 max_abs=0.00085336 npu_ms=5.838 total_ms=6.983 p95_ms=10.977 psnr_db=81.89 tensor_io_bytes=792600 fences=14 quality=PASS
+libneuronusdk_adapter.10.mtk.so INT8 OpticsLight2x 256x256 rc=0 samples=12 max_abs=0.00379872 npu_ms=3.579 total_ms=4.922 p95_ms=7.054 psnr_db=55.32 tensor_io_bytes=986124 fences=14 quality=PASS
+libneuronusdk_adapter.10.mtk.so FP16 OpticsLight2x 256x256 rc=0 samples=12 max_abs=0.000302613 npu_ms=4.790 total_ms=6.442 p95_ms=11.924 psnr_db=80.44 tensor_io_bytes=1972248 fences=14 quality=PASS
+libneuronusdk_adapter.10.mtk.so INT8 RCAS 640x360 rc=0 samples=12 max_abs=0.00654459 npu_ms=8.115 total_ms=9.379 p95_ms=11.961 psnr_db=56.27 tensor_io_bytes=1388412 fences=14 quality=PASS
+libneuronusdk_adapter.10.mtk.so INT8 OpticsLight2x 640x360 rc=0 samples=12 max_abs=0.00379872 npu_ms=5.090 total_ms=7.088 p95_ms=10.394 psnr_db=55.32 tensor_io_bytes=3462012 fences=14 quality=PASS
+libneuronusdk_adapter.10.mtk.so INT8 RCAS 1280x720 rc=0 samples=12 max_abs=0.00688255 npu_ms=24.962 total_ms=29.843 p95_ms=33.070 psnr_db=56.18 tensor_io_bytes=5541612 fences=14 quality=PASS
+libneuronusdk_adapter.10.mtk.so INT8 OpticsLight2x 1280x720 rc=0 samples=12 max_abs=0.00379872 npu_ms=5.331 total_ms=9.286 p95_ms=13.574 psnr_db=55.32 tensor_io_bytes=13836012 fences=14 quality=PASS

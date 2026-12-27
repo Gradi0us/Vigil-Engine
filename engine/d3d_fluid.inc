@@ -169,10 +169,13 @@ static void fluid_record(Swap *s, Frame *f, u32 at, Picture area, int interval, 
     fluid_barrier(d,cmd);
     d->vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,g->pipe);
     d->vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,g->layout,0,1,&g->set[slot],0,NULL);
-    for (pc[3]=0;pc[3]<2;pc[3]++) {
-        u32 step = pc[3] ? 8 : 32;
+    // Snapshot once. A live settings change must not mix two flow algorithms.
+    const u32 base = image_level[IMAGE_FLOW] && !atomic_load(&g->still_scene) ? 2 : 0;
+    for (u32 pass=0;pass<2;pass++) {
+        pc[3]=base+pass;
+        u32 step = pass ? 8 : 32;
         d->vkCmdPushConstants(cmd,g->layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof pc,pc);
-        d->vkCmdDispatch(cmd,(s->cw+step-1)/step,(s->ch+step-1)/step,pc[3] ? 1 : 2);
+        d->vkCmdDispatch(cmd,(s->cw+step-1)/step,(s->ch+step-1)/step,pass ? 1 : 2);
         fluid_barrier(d,cmd);
     }
     im = s->img[j->middle];
@@ -238,6 +241,9 @@ static bool fluid_valid(Swap *s, u32 slot, u64 period) {
     }
     const u32 *stats = mem->map;
     u32 cells = ((s->cw+3)/4)*((s->ch+3)/4);
+    // A zero-motion pair is cheaper with the reference shader. Re-enter
+    // fast search on the next non-static sample without allocating new images.
+    atomic_store(&g->still_scene,stats[0]==0);
     return stats[0] && stats[1]*5 < 2*cells;
 }
 // Chỉ xem fence đã công bố. Slot sau không thể tái sử dụng trước khi tail tăng.

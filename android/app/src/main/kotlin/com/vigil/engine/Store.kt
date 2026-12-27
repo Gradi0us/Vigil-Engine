@@ -57,6 +57,16 @@ object Store {
 
     // ---- công tắc tối ưu: chỉ lưu những cái người dùng đổi khác mặc định ----
     fun fluid(c: Context) = if (prefs(c).getString("opt.hinh.fluid", null) == "2") 2 else 0
+    fun fluidMode(c: Context) = if (fluid(c) == 0) 0 else if (optChoice(c, "hinh.flow") == true) 2 else 1
+    fun setFluidMode(c: Context, mode: Int) {
+        require(mode in 0..2)
+        val level = if (mode == 0) 0 else 2
+        val flow = if (mode == 2) 1 else 0
+        prefs(c).edit().putString("opt.hinh.fluid", level.toString())
+            .putString("opt.hinh.flow", flow.toString()).apply()
+        Engine.optSet("hinh.flow", flow)
+        Engine.optSet("hinh.fluid", level)
+    }
     fun setFluid(c: Context, level: Int) {
         require(level == 0 || level == 2)
         prefs(c).edit().putString("opt.hinh.fluid", level.toString()).apply()

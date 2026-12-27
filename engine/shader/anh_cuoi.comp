@@ -51,14 +51,82 @@ float cost(Patch a,ivec2 p,ivec2 d,int side) {
     e+=diff(a.c[8],data[yy[2]+xx[2]]);
     return e/9.+.00035*length(vec2(d));
 }
+// Fast search (phases 2/3). A workgroup covers 32x32 pixels. Keep just
+// the quarter-scale source and the target with its 12px halo in local SRAM.
+// Each 2x2 group of lanes tests the 49 possible +/-12px coarse shifts once.
+shared uint lowSrc[64], lowDst[196], candidates[64], activeCells;
+
+uint down4(ivec2 cell,int side) {
+    ivec2 a=clamp(cell*4+1,ivec2(0),size-1);
+    ivec2 b=clamp(cell*4+3,ivec2(0),size-1);
+    return packUnorm4x8(.25*(unpackUnorm4x8(pixel(a,side))+
+                              unpackUnorm4x8(pixel(ivec2(b.x,a.y),side))+
+                              unpackUnorm4x8(pixel(ivec2(a.x,b.y),side))+
+                              unpackUnorm4x8(pixel(b,side))));
+}
+float lowCost(uvec4 ref,int j) {
+    return diff(ref.x,lowDst[j])+diff(ref.y,lowDst[j+1])+
+           diff(ref.z,lowDst[j+14])+diff(ref.w,lowDst[j+15]);
+}
+ivec2 seed(ivec2 g,int side) {
+    int lane=int(gl_LocalInvocationIndex);
+    ivec2 local=ivec2(gl_LocalInvocationID.xy);
+    ivec2 origin=g-local;
+    lowSrc[lane]=down4(g,side);
+    for(int i=lane;i<196;i+=64)
+        lowDst[i]=down4(origin+ivec2(i%14,i/14)-3,1-side);
+    barrier();
+
+    ivec2 block=local&ivec2(~1);
+    int k=block.y*8+block.x;
+    int j=block.y*14+block.x;
+    uvec4 ref=uvec4(lowSrc[k],lowSrc[k+1],lowSrc[k+8],lowSrc[k+9]);
+    // Every lane in a static 8x8 tile skips the coarse sweep. The finer
+    // search still checks the full-res patch to catch subpixel details.
+    uint score=0xffffffffu;
+    if(lowCost(ref,j+45)>.008) {
+        int part=(local.x&1)+2*(local.y&1);
+        for(int i=part;i<49;i+=4) {
+            ivec2 d=ivec2(i%7,i/7);
+            float e=lowCost(ref,j+d.y*14+d.x)+.0056*length(vec2(d-3));
+            score=min(score,(uint(e*1048576.)<<6)|uint(i));
+        }
+    }
+    candidates[lane]=score;
+    barrier();
+    uint win=min(min(candidates[k],candidates[k+1]),min(candidates[k+8],candidates[k+9]));
+    int i=int(win&63u);
+    return i==63?ivec2(0):(ivec2(i%7,i/7)-3)*4;
+}
+
 void search(ivec2 g,int side) {
+    bool valid=all(lessThan(g,grid));
     ivec2 p=min(g*4+2,size-1);
     Patch a=reference(p,side);
     float best=cost(a,p,ivec2(0),side);
-    if(side==0 && best>.01) atomicAdd(changed,1);
+    ivec2 initial=ivec2(0);
+    if(phase==2) {
+        // Count once per 32x32 workgroup. Workgroups with no changing cells
+        // can skip the entire pyramid, including the halo and coarse sweep.
+        if(gl_LocalInvocationIndex==0u) activeCells=0u;
+        barrier();
+        if(valid && best>.01) atomicAdd(activeCells,1u);
+        barrier();
+        if(activeCells==0u) {
+            if(valid) data[indexOf(g,side)]=0x8080u;
+            return;
+        }
+        if(side==0 && gl_LocalInvocationIndex==0u) atomicAdd(changed,activeCells);
+        initial=seed(g,side);
+        if(!valid) return;
+    } else if(side==0 && best>.01) atomicAdd(changed,1);
     ivec2 v=ivec2(0);
     if(best>.01) {
-        for(int stepSize=4;stepSize>0;stepSize/=2) {
+        if(phase==2 && any(notEqual(initial,ivec2(0)))) {
+            float e=cost(a,p,initial,side);
+            if(e<best) { best=e; v=initial; }
+        }
+        for(int stepSize=phase==2?2:4;stepSize>0;stepSize/=2) {
             if(best<.006) break;
             ivec2 base=v;
             int r=stepSize==4 ? 3 : 1;
@@ -82,8 +150,10 @@ void search(ivec2 g,int side) {
 }
 void main() {
     ivec2 p=ivec2(gl_GlobalInvocationID.xy);
-    if(phase==0) {
-        if(all(lessThan(p,grid))) search(p,int(gl_GlobalInvocationID.z));
+    if(phase==0 || phase==2) {
+        int side=int(gl_GlobalInvocationID.z);
+        // Padded lanes in fast mode must reach the workgroup barriers.
+        if(phase==2 || all(lessThan(p,grid))) search(p,side);
         return;
     }
     if(!inside(p)) return;
@@ -91,7 +161,8 @@ void main() {
     uint a=pixel(p,0);
     if(changed==0u || bad*5u>=2u*uint(cells)) { data[i]=a; return; }
     uint b=pixel(p,1);
-    if(a==b) { data[i]=a; return; }
+    // Hold fixed HUD pixels and tolerate tiny quantization flicker in fast mode.
+    if(a==b || (phase==3 && diff(a,b)<.005)) { data[i]=a; return; }
     uint result=packUnorm4x8(.5*(unpackUnorm4x8(a)+unpackUnorm4x8(b)));
     float best=.065;
     for(int side=0;side<2;side++) {

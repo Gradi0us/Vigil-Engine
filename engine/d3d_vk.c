@@ -1059,6 +1059,7 @@ typedef struct {
     u64 previous, gap;
     u32 expensive;
     _Atomic u32 skip;
+    _Atomic bool still_scene;
     _Atomic u64 refresh;
 } FluidGpu;
 struct Swap {

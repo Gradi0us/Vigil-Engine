@@ -3,7 +3,7 @@ static float curve(float x,float start,float end) {
     float t=fminf(1,fmaxf(0,(x-start)/(end-start)));
     return t*t*(3-2*t);
 }
-static double filter_error(const NpuGraph *p,Gpu *g) {
+static double filter_error(const NpuGraph *p,Gpu *g,double *sum_sq) {
     int w=p->width,h=p->height,stride=3*(w+2);
     int scale=p->filter==NPU_RCAS?1:2;
     const float *src=g->pixels[0].map,*dst=g->pixels[1].map;
@@ -42,19 +42,20 @@ static double filter_error(const NpuGraph *p,Gpu *g) {
             float e=fabsf(*dst++-expected[i]);
             if(!isfinite(e)) return INFINITY;
             maxerr=fmax(maxerr,e);
+            *sum_sq+=(double)e*e;
         }
     }
     return maxerr;
 }
 
-static int filter_test(FILE *out,NpuBackend b,int mode,int w,int h) {
+static int filter_test(FILE *out,NpuBackend b,int mode,int w,int h,int half) {
     Gpu gpu={.log=out};
-    NpuGraph p={.width=w,.height=h,.fp16=1,.filter=mode,.gain=.85f};
+    NpuGraph p={.width=w,.height=h,.fp16=half,.filter=mode,.gain=.85f};
     Npu *n=NULL;
     int rc=gpu_init(&gpu,&p,b.sync_fd);
     b.sync_fd=gpu.sync;
     if(!rc) rc=npu_build(&n,&b,&p);
-    double run[12],total[12],err=0;
+    double run[12],total[12],err=0,sum_sq=0;
     int count=0,fences=0;
     for(int k=0;k<14 && !rc;k++) {
         if(k==0 || k==7) {
@@ -70,16 +71,21 @@ static int filter_test(FILE *out,NpuBackend b,int mode,int w,int h) {
         double times[5];
         rc=cycle(&gpu,n,times,&fences);
         if(rc) break;
-        if(k==0 || k==7) err=fmax(err,filter_error(&p,&gpu));
+        if(k==0 || k==7) err=fmax(err,filter_error(&p,&gpu,&sum_sq));
         else { run[count]=times[2]; total[count++]=times[4]; }
     }
     qsort(run,count,sizeof(double),compare_ms);
     qsort(total,count,sizeof(double),compare_ms);
-    fprintf(out,"%s %s %dx%d rc=%d samples=%d max_abs=%.6g",b.name,
+    fprintf(out,"%s %s %s %dx%d rc=%d samples=%d max_abs=%.6g",b.name,half?"FP16":"INT8",
         mode==NPU_RCAS?"RCAS":"OpticsLight2x",w,h,rc,count,err);
     if(count==12) fprintf(out," npu_ms=%.3f total_ms=%.3f p95_ms=%.3f",
         .5*(run[5]+run[6]),.5*(total[5]+total[6]),total[11]);
-    fprintf(out," fences=%d",fences);
+    if(count==12 && isfinite(err)) {
+        double mse=sum_sq/(2.*elements(&p,1));
+        fprintf(out," psnr_db=%.2f",mse>0?-10*log10(mse):INFINITY);
+    }
+    uint64_t io=(uint64_t)(elements(&p,0)+elements(&p,1))*(1+half);
+    fprintf(out," tensor_io_bytes=%llu fences=%d",(unsigned long long)io,fences);
     fprintf(out," quality=%s\n",!rc && count==12 && err<=2./255?"PASS":"FAIL");
     fflush(out);
     npu_free(n);

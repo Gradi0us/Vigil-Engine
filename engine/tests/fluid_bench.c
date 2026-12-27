@@ -28,7 +28,91 @@ static VkPipeline load_pipeline(VkDevice device,VkPipelineLayout layout,const ch
     return pipeline;
 }
 
-int main(void) {
+// Default mode checks exact equivalence. --fast compares R16b phases 0/1
+// in old.spv with R17 phases 2/3 in new.spv and checks image quality.
+// Timing always excludes the CPU oracle, validation and host-side test setup.
+static int hud(int x,int y) {
+    return (x>=24 && x<384 && y>=24 && y<44) ||
+           (abs(x-W/2)<=1 && abs(y-H/2)<=18) || (abs(y-H/2)<=1 && abs(x-W/2)<=18);
+}
+
+static uint32_t texture(int x,int y) {
+    // Mathematical floor for negative offsets too. Keep data identical to
+    // scenes 0..4 of the original benchmark at non-negative coordinates.
+    uint32_t u=(x<0?(x-2)/3:x/3), v=(y<0?(y-2)/3:y/3);
+    uint32_t val=(u+v*8191u)*2654435761u;
+    return 0xff000000u | ((val^(val>>16))&0xffffffu);
+}
+static uint32_t average(uint32_t a,uint32_t b) {
+    return (a&b)+(((a^b)&0xfefefefeu)>>1);
+}
+
+// t=0/2 for input, t=1 is the true halfway pose. Resample odd
+// translations halfway between adjacent texels, not between frames.
+static uint32_t render(int scene,int x,int y,int t) {
+    if(scene==9) return t?0xffe0e0e0u:0xff121212u;
+    if(scene>=7 && hud(x,y)) return y<44?0xff41c019u:0xffffffffu;
+    int dx=scene==1?4:scene==2?7:scene==4?3:scene==7?-4:8;
+    int dy=scene==8?-4:0;
+    int u=x+dx*t/2, v=y+dy*t/2;
+    uint32_t a=texture(u,v);
+    return dx*t%2?average(a,texture(u+1,v)):a;
+}
+static unsigned rgb_error(uint32_t a,uint32_t b) {
+    unsigned error=0;
+    for(int c=0;c<24;c+=8) error+=abs((int)((a>>c)&255)-(int)((b>>c)&255));
+    return error;
+}
+typedef struct {
+    double mae,copy,blend;
+    unsigned hud_errors,invalid,copy_delta;
+    int accepted;
+} Score;
+
+static Score score(int scene,int variant,const uint32_t *im,const uint32_t *stat,int w,int h,int cells) {
+    int n=w*h,truth=scene==1 || scene==2 || scene==4 || scene==7 || scene==8;
+    uint64_t err=0,copy=0,blend=0;
+    unsigned samples=0;
+    Score s={.accepted=stat[0] && (uint64_t)stat[1]*5 < 2u*cells};
+    if(stat[0]>(unsigned)cells || stat[1]>2u*cells) ++s.invalid;
+    for(int y=0;y<h;y++) for(int x=0;x<w;x++){
+        int i=y*w+x;
+        uint32_t a=im[i],b=im[n+i],out=im[2*n+i];
+        s.invalid+=(out>>24)!=255;
+        s.copy_delta+=out!=b;
+        if(((scene==5 || scene==6) && (x<80 || y<80)) ||
+           ((scene==7 || scene==8) && hud(x,y))) {
+            s.hud_errors+=out!=b;
+            continue;
+        }
+        if(!truth) continue;
+        uint32_t mid=render(scene,x,y,1);
+        err+=rgb_error(out,mid);
+        copy+=rgb_error(b,mid);
+        blend+=rgb_error(average(a,b),mid);
+        ++samples;
+    }
+    s.mae=samples?err/(3.*samples):-1.;
+    s.copy=samples?copy/(3.*samples):-1.;
+    s.blend=samples?blend/(3.*samples):-1.;
+    printf("quality scene=%d version=%d accepted=%d mae=%.4f copy_mae=%.4f blend_mae=%.4f hud_errors=%u invalid=%u copy_delta=%u\n",
+           scene,variant,s.accepted,s.mae,s.copy,s.blend,s.hud_errors,s.invalid,s.copy_delta);
+    return s;
+}
+static int passes(int scene,Score old,Score fast) {
+    if(fast.invalid || fast.hud_errors) return 0;
+    if(scene==0 || scene==3 || scene==9) return !fast.accepted && !fast.copy_delta;
+    if(!fast.accepted || !fast.copy_delta) return 0;
+    // A valid middle image must actually improve on copying or blending.
+    // Allow up to two extra 8-bit channel levels vs an accepted reference.
+    if(fast.mae>=0 && (fast.mae>=fast.copy || fast.mae>=fast.blend ||
+                       (old.accepted && fast.mae>old.mae+2.))) return 0;
+    return 1;
+}
+
+int main(int argc,char **argv) {
+    int fast=argc==2 && !strcmp(argv[1],"--fast"),failed=0;
+    if(argc!=1 && !fast) { fprintf(stderr,"Usage: %s [--fast]\n",argv[0]); return 1; }
     VkInstance instance;
     VkInstanceCreateInfo ii={.sType=VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     VK_CHECK(vkCreateInstance(&ii,NULL,&instance));
@@ -121,10 +205,17 @@ int main(void) {
     VK_CHECK(vkCreateQueryPool(device,&q,NULL,&qp));
     VkPipeline pipes[]={load_pipeline(device,layout,"old.spv"),load_pipeline(device,layout,"new.spv")};
     uint32_t *im=mapped[0], *stat=mapped[1], *ref=malloc(5*N), saved[2]={0};
-    for(int scene=0;scene<7;scene++){
+    uint32_t *candidate=fast?malloc(5*N):NULL,fast_stats[2]={0};
+    assert(ref && (!fast || candidate));
+    for(int scene=0;scene<(fast?10:7);scene++){
+        Score scores[2]={{0}};
         int w=scene==4 ? W-1 : W,h=scene==4 ? H-3 : H;
         int n=w*h,cells=((w+3)/4)*((h+3)/4);
         for(int side=0;side<2;side++) for(int y=0;y<h;y++) for(int x=0;x<w;x++){
+            if(scene>=7){
+                im[side*n+y*w+x]=render(scene,x,y,side*2);
+                continue;
+            }
             int u=x+side*(scene==0?0:scene==1?4:scene==2?7:scene==3?80:3);
             uint32_t val=(u/3+y/3*8191u)*2654435761u;
             val^=val>>16;
@@ -139,6 +230,8 @@ int main(void) {
         int errors=0;
         for(int i=0;i<26;i++){
             int v=(i^(i>>1))&1;
+            // A no-op output shader must not inherit a valid result from its peer.
+            if(fast) memset(im+2*n,0,4*n+8*cells);
             VK_CHECK(vkResetCommandPool(device,commands,0));
             VK_CHECK(vkBeginCommandBuffer(cmd,&begin));
             vkCmdResetQueryPool(cmd,qp,0,3);
@@ -146,7 +239,7 @@ int main(void) {
             vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipes[v]);
             vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,qp,0);
             for(int phase=0;phase<2;phase++){
-                int params[]={w,h,1,phase},step=phase?8:32;
+                int params[]={w,h,1,phase+(fast && v ? 2 : 0)},step=phase?8:32;
                 vkCmdPushConstants(cmd,layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof params,params);
                 vkCmdDispatch(cmd,(w+step-1)/step,(h+step-1)/step,phase?1:2);
                 VkMemoryBarrier barrier={.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER,
@@ -163,14 +256,23 @@ int main(void) {
             VK_CHECK(vkQueueWaitIdle(queue));
             uint64_t ts[3],mask=UINT64_MAX>>(64-families[family].timestampValidBits);
             VK_CHECK(vkGetQueryPoolResults(device,qp,0,3,sizeof ts,ts,8,VK_QUERY_RESULT_64_BIT));
-            if(i==0){memcpy(ref,im+2*n,4*n+8*cells);memcpy(saved,stat,8);}
-            else if(memcmp(ref,im+2*n,4*n+8*cells)||memcmp(stat,saved,8)) errors++;
+            uint32_t *baseline=fast && v?candidate:ref,*counts=fast && v?fast_stats:saved;
+            if(i==0 || (fast && i==1)) {
+                memcpy(baseline,im+2*n,4*n+8*cells);
+                memcpy(counts,stat,8);
+                if(fast) scores[v]=score(scene,v,im,stat,w,h,cells);
+            } else if(memcmp(baseline,im+2*n,4*n+8*cells)||memcmp(stat,counts,8)) errors++;
             if(i>=2)printf("%d %d %.4f %.4f %u %u\n",scene,v,((ts[1]-ts[0])&mask)*props.limits.timestampPeriod/1e6,
                 ((ts[2]-ts[0])&mask)*props.limits.timestampPeriod/1e6,stat[0],stat[1]);
         }
         printf("scene %d mismatch %d\n",scene,errors);
-        if(errors) return 2;
+        if(fast) {
+            int ok=!errors && passes(scene,scores[0],scores[1]);
+            printf("verdict scene=%d %s\n",scene,ok?"PASS":"FAIL");
+            failed+=!ok;
+        } else if(errors) { failed=1; break; }
     }
+    free(candidate);
     free(ref);
     vkDestroyQueryPool(device,qp,NULL);
     for(int i=0;i<2;i++) vkDestroyPipeline(device,pipes[i],NULL);
@@ -185,5 +287,5 @@ int main(void) {
     vkDestroyDescriptorSetLayout(device,set_layout,NULL);
     vkDestroyDevice(device,NULL);
     vkDestroyInstance(instance,NULL);
-    return 0;
+    return failed?2:0;
 }

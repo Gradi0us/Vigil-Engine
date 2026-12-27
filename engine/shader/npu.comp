@@ -7,12 +7,13 @@ void main() {
     uint i = gl_GlobalInvocationID.x;
     uint j = i * (fp16 != 0 ? 2u : 4u);
     if (j >= count) return;
-    if (unpacking == 0) {
+    bool rgb = (unpacking & 2u) != 0u;
+    if ((unpacking & 1u) == 0u) {
         if (fp16 != 0) word[i] = packHalf2x16(vec2(pixel[j],pixel[j+1]));
         else {
             uint v = 0;
             for (uint k=0; k<4; ++k)
-                v |= (uint(int(clamp(roundEven(pixel[j+k]*128.),-128.,127.))) & 255u) << (8u*k);
+                v |= (uint(int(clamp(roundEven(rgb ? pixel[j+k]*255.-128. : pixel[j+k]*128.),-128.,127.))) & 255u) << (8u*k);
             word[i] = v;
         }
     } else if (fp16 != 0) {
@@ -20,6 +21,9 @@ void main() {
         pixel[j] = v.x;
         pixel[j+1] = v.y;
     } else {
-        for (int k=0; k<4; ++k) pixel[j+k] = float(bitfieldExtract(int(word[i]),8*k,8))/128.;
+        for (int k=0; k<4; ++k) {
+            float v = float(bitfieldExtract(int(word[i]),8*k,8));
+            pixel[j+k] = rgb ? (v+128.)/255. : v/128.;
+        }
     }
 }

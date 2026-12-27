@@ -95,12 +95,19 @@ static uint32_t optics_graph(Filter *f) {
     uint32_t block=integer(f,2);
     return op(f,ANEURALNETWORKS_DEPTH_TO_SPACE,2,(uint32_t[]){v,block},3,2);
 }
+#include "npu_int8.inc"
+
 static int compile_filter(Driver *d,const NpuGraph *g) {
     Filter f={.d=d,.w=g->width,.h=g->height};
     if(d->Model_create(&d->model)) return NPU_DRIVER;
-    f.input=arg(&f,ANEURALNETWORKS_TENSOR_FLOAT16,4,(uint32_t[]){1,f.h+2,f.w+2,3},NULL,0);
+    QuantParams q={0};
+    uint32_t shape[]={1,f.h+2,f.w+2,3};
+    f.input=g->fp16 ? arg(&f,ANEURALNETWORKS_TENSOR_FLOAT16,4,shape,NULL,0)
+                    : qarg(&f,4,shape,1.f/255,-128,NULL,0);
     f.none=integer(&f,0); f.one=integer(&f,1); f.valid=integer(&f,2);
-    uint32_t x=g->filter==NPU_RCAS?rcas_graph(&f,g->gain):optics_graph(&f);
+    uint32_t x;
+    if(g->fp16) x=g->filter==NPU_RCAS?rcas_graph(&f,g->gain):optics_graph(&f);
+    else x=g->filter==NPU_RCAS?qrcas(&f,&q,g->gain):qoptics(&f,&q);
     if(f.failed || d->Model_identifyInputsAndOutputs(d->model,1,&f.input,1,&x) || d->Model_finish(d->model)) return NPU_DRIVER;
     double start=now_ms();
     if(d->neuron) {
