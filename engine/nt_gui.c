@@ -1,7 +1,7 @@
 // Phần còn lại của user32 (màn hình, tài nguyên, bộ nhớ tạm, chữ), các DLL nhỏ quanh nó, giờ của winmm (tiếng ở nt_snd.c), xinput, và bảng api_gui.
 #define GUI_INTERNAL
 #include "nt_ext.h"
-#include "screen.h"
+#include "tap.h"
 #include "toi_uu.h"
 #include <ctype.h>
 #include <strings.h>
@@ -726,7 +726,7 @@ static u32 pad_get(u32 i, u32 *packet, XPad *pad) { // mã lỗi Windows
     return 0;
 }
 static u64 pad_here(Cpu *c) { u32 n; XPad pad; return pad_get(U32(0), &n, &pad); }
-static u64 pad_state_of(Cpu *c, bool guide) { u32 n = 0; XPad pad; if (!arg(c, 1)) return 160; const u32 e = pad_get(U32(0), &n, &pad); if (e) return e; if (!guide) pad.buttons &= (u16)~0x400; memcpy(P(u8, 1), &n, 4); memcpy(P(u8, 1) + 4, &pad, 12); return 0; }
+static u64 pad_state_of(Cpu *c, bool guide) { u32 n = 0; XPad pad; if (!arg(c, 1)) return 160; const u32 e = pad_get(U32(0), &n, &pad); if (e) return e; if (!guide) pad.buttons &= (u16)~0x400; memcpy(P(u8, 1), &n, 4); memcpy(P(u8, 1) + 4, &pad, 12); if (!pad_muted) tap_pad_seen(I32(0), n); return 0; }
 static u64 pad_state(Cpu *c) { return pad_state_of(c, false); }
 static u64 pad_state_ex(Cpu *c) { return pad_state_of(c, true); } // có cả nút giữa
 static u64 pad_rumble(Cpu *c) { const u64 e = pad_here(c); if (!arg(c, 1)) return 160; if (!e && !pad_muted) screen_pad_rumble(I32(0), P(u16, 1)[0], P(u16, 1)[1]); return e; }
@@ -744,6 +744,7 @@ static u64 pad_key(Cpu *c) { // (số hoặc 255, dành riêng, XINPUT_KEYSTROKE
     for (u32 i = want == 255 ? 0 : want; i < (want == 255 ? 4 : want + 1); i++) {
         u32 n; XPad p;
         if (pad_get(i, &n, &p)) continue;
+        if (!pad_muted) tap_pad_seen((int)i, n);
         err = 4306; // ERROR_EMPTY
         u64 now = p.buttons & 0xf3ffu; u16 vk[34] = { 0 };
         memcpy(vk, bit_vk, sizeof(bit_vk));
@@ -779,6 +780,7 @@ static u64 joy_pos(Cpu *c) { // JOYINFO: X, Y, Z, bốn nút đầu
     if (U32(0) > 15 || !o) return 165; // JOYERR_PARMS
     if (pad_get(U32(0), &n, &p)) return 167;
     o[0] = (u32)(p.axis[0] + 32768); o[1] = (u32)(32767 - p.axis[1]); o[2] = (u32)(32767 + (p.trig[0] - p.trig[1]) * 32767 / 255); o[3] = p.buttons >> 12;
+    if (!pad_muted) tap_pad_seen(I32(0), n);
     return 0;
 }
 static u64 joy_pos_ex(Cpu *c) { // JOYINFOEX 52 byte
@@ -790,6 +792,7 @@ static u64 joy_pos_ex(Cpu *c) { // JOYINFOEX 52 byte
     for (int i = 0; i < 10; i++) if (p.buttons & bit[i]) b |= 1u << i;
     const u32 v[10] = { (u32)(p.axis[0] + 32768), (u32)(32767 - p.axis[1]), (u32)(32767 + (p.trig[0] - p.trig[1]) * 32767 / 255), (u32)(p.axis[3] * -1 + 32767), (u32)(p.axis[2] + 32768), 0, b, (u32)__builtin_popcount(b), hat[p.buttons & 15], 0 };
     memcpy(o + 2, v, 40); o[12] = 0;
+    if (!pad_muted) tap_pad_seen(I32(0), n);
     return 0;
 }
 static u64 joy_caps(Cpu *c, bool wide) { // JOYCAPS

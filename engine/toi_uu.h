@@ -107,6 +107,7 @@ void optics_frame(OpticsAuto *a, double gpu_ms, bool generated, bool compiled);
     X(CPU_JTIME, "cpu.dodich", 0, 0, "đo thời gian dịch luồng chính theo khung") \
     X(SYNC_SKIPWAKE, "nhip.botgoi", 0, 0, "bỏ đánh thức khi chưa ai ngủ") \
     X(CPU_FRAMELOG,"cpu.ghikhung", 0, 0, "Ghi khung chậm") \
+    X(CPU_AHEAD_ENABLE,"cpu.dichtruoc", 0, 0, "Dịch trước nhánh trực tiếp") \
     X(CPU_BUILDTHREAD,"cpu.dichphu", 0, 0, "chuyển dựng khối hụt sang luồng dịch") \
     X(CPU_LIGHTLOCK,"cpu.khoanhe", 0, 0, "dò khóa trước CAS và dịch TryEnter trực tiếp") \
     X(CPU_LOCK,    "cpu.khoa",     0, 0, "lấy và nhả critical section, SRW ngay trong mã dịch; tắc khóa mới gọi hàm C") \
@@ -210,6 +211,7 @@ void optics_frame(OpticsAuto *a, double gpu_ms, bool generated, bool compiled);
     X(RAM_CLUSTER, "mem.doccum", 0, 0, "đọc trước trong vùng cấp phát khi luồng chính lỗi trang") \
     X(CPU_X15_EDGE, "cpu.noico", 0, 0, "giữ cờ qua nhảy tới khối rẽ đã dịch") \
     X(CPU_X15_ZERO, "cpu.rezero", 0, 0, "rẽ theo kết quả OR/XOR khi hai đường ghi đè cờ") \
+    X(CPU_X15_SPIN, "cpu.quaynhe", 0, 0, "Chờ đọc trước khi thử lại khóa") \
     X(CPU_X15_PAIR, "cpu.haidich", 0, 0, "tra ô thứ hai khi trùng đích gián tiếp")
 enum {
 #define X(id, name, def, live, what) OPT_##id,
@@ -218,7 +220,7 @@ enum {
     OPT_COUNT
 };
 extern int opt_ram_mb, opt_page_mb, opt_cache_mb;
-extern _Atomic u8 vg_opt[OPT_COUNT];              // gpu.astc có bốn mức, còn lại 0/1
+extern _Atomic u8 vg_opt[OPT_COUNT];              // gpu.astc có bốn mức, cpu.ghikhung có ba mức, còn lại 0/1
 extern _Atomic u64 vg_opt_hits[OPT_COUNT], vg_opt_gain[OPT_COUNT]; // số lần dùng tới, và lượng tiết kiệm (đơn vị do nơi đếm tự chọn, ghi bằng opt_unit)
 static inline u8 opt_compression(void) {
     u8 n = atomic_load_explicit(&vg_opt[OPT_GPU_ASTC], memory_order_relaxed);
@@ -234,6 +236,8 @@ extern bool gate_light;
 void gate_init(void);                             // trước khi có luồng thứ hai và trước jit_init
 void stop_fence(void);
 int opt_find(const char *name);                   // -1 nếu không có
+extern _Atomic u64 cpu_ahead_wasted;
+void cpu_ahead_report(FILE *f);
 void opt_report(FILE *f);
 void man_sample(u64 gap, u64 period);
 void opt_live(char *line);                       // đổi công tắc lúc đang chạy (lệnh "opt" của VIGIL_LIVE). Cùng cú pháp với VIGIL_OPT; chuỗi bị cắt vụn

@@ -1362,6 +1362,9 @@ static void input_event(const ScreenEvent *e) { // giữ khoá
         wake(w->q);
         break; }
     case SE_CLOSE:
+#ifndef __ANDROID__
+        if (fl_on()) fl_summary();
+#endif
         w = active;
         for (Win *t = tops; t && !w; t = t->next) if (shown(t)) w = t;
         if (w) post(w->q, w->h, WM_SYSCOMMAND, 0xf060, 0);
@@ -2720,6 +2723,7 @@ API(user32_GetKeyState) {
     gui_lock();
     u8 k = q->keys[vk];
     if (active) k |= async_keys[vk] & 0x80;
+    tap_read();
     gui_unlock();
     return (u16)((k & 0x80 ? 0xff80 : 0) | (k & 1));
 }
@@ -2730,10 +2734,11 @@ API(user32_GetAsyncKeyState) {
     u8 *k = &async_keys[arg(c, 0) & 255];
     u16 r = (u16)((*k & 0x80 ? 0x8000 : 0) | (*k >> 1 & 1));
     *k &= ~2;
+    tap_read();
     gui_unlock();
     return r;
 }
-API(user32_GetKeyboardState) { const u8 *k = gui_keys(); for (int i = 0; i < 256; i++) P(u8, 0)[i] = k[i] & 0x81; return 1; }
+API(user32_GetKeyboardState) { const u8 *k = gui_keys(); for (int i = 0; i < 256; i++) P(u8, 0)[i] = k[i] & 0x81; tap_read(); return 1; }
 API(user32_SetKeyboardState) { memcpy(queue()->keys, P(u8, 0), 256); return 1; }
 static u32 vk_char(int vk, bool shift, bool caps, bool ctrl) { // bàn phím Mỹ; 0 nếu phím không ra chữ
     static const struct { u8 vk, lo, hi, ctl; } k[] = { { 0x6a, '*', '*', 0 }, { 0x6b, '+', '+', 0 }, { 0x6d, '-', '-', 0 }, { 0x6e, '.', '.', 0 }, { 0x6f, '/', '/', 0 }, { 8, 8, 8, 127 }, { 9, 9, 9, 0 }, { 13, 13, 13, 10 }, { 27, 27, 27, 27 }, { 32, 32, 32, 32 },
@@ -2854,6 +2859,7 @@ API(user32_GetRawInputData) { // (handle, lệnh, *ra, *cỡ, cỡ đầu)
     if (!P(u8, 2)) { *size = need; return 0; }
     if (*size < need) { *size = need; set_err(c, 122); return ~0u; }
     memcpy(P(u8, 2), r, need);
+    if (U32(1) == 0x10000003) tap_read();
     return need;
 }
 API(user32_GetRawInputBuffer) { // rút hết WM_INPUT đang chờ, mỗi bản ghi canh 8 byte
@@ -2871,6 +2877,7 @@ API(user32_GetRawInputBuffer) { // rút hết WM_INPUT đang chờ, mỗi bản 
         drop(l, i);
     }
     if (!o && !l->n) *size = 0;
+    if (o) tap_read();
     gui_unlock();
     return n;
 }

@@ -89,7 +89,7 @@ mkdir -p "$T/frame-log"
 gcc -std=gnu11 -O2 -Wall -Wextra -I. -I../core tests/frame_log.c -o "$T/frame-log/check" -lpthread -lm &&
     (cd "$T/frame-log" && rm -f khung-cham.csv && VIGIL_RESULTS=. ./check) &&
     ok "giữ nút qua Present và ghi khung chậm" || no "ghi khung chậm"
-gcc -std=gnu11 -O2 -o "$T/cpu_diff" tests/cpu_diff.c interp.c x87.c decode.c toi_uu.c $(ls x86_32*.c 2> /dev/null) -lm && { "$T/cpu_diff" > "$T/cpu_diff.txt" 2>&1 && ok "$(tail -1 "$T/cpu_diff.txt")" || no cpu_diff; } &
+gcc -std=gnu11 -O2 -pthread -o "$T/cpu_diff" tests/cpu_diff.c interp.c x87.c decode.c toi_uu.c $(ls x86_32*.c 2> /dev/null) -lm && { "$T/cpu_diff" > "$T/cpu_diff.txt" 2>&1 && ok "$(tail -1 "$T/cpu_diff.txt")" || no cpu_diff; } &
 P1=$!
 ${ARMCC:-aarch64-linux-gnu-gcc} -std=gnu11 -O2 -Wall -Wextra -o "$T/jit_diff" tests/jit_diff.c jit.c $(ls jit_*.c 2> /dev/null) interp.c x87.c decode.c toi_uu.c $(ls x86_32*.c 2> /dev/null) -lm -lpthread && { ${A%% "$OUT"*} "$T/jit_diff" > "$T/jit_diff.txt" 2>&1 && ok "$(tail -1 "$T/jit_diff.txt")" || no jit_diff; } &
 P2=$!
@@ -98,6 +98,16 @@ echo "x87 host $(uname -m), thời gian QEMU chỉ để thử" > "$T/x87_trig.t
 ${A%% "$OUT"*} "$T/jit_diff" one 6 trig >> "$T/x87_trig.txt" 2>&1 && ok "x87 trig: $(tail -1 "$T/x87_trig.txt")" || no x87_trig
 grep -q " 0 sai" "$T/cpu_diff.txt" || fail=1
 grep -q " 0 sai" "$T/jit_diff.txt" || fail=1
+for split in 0 1; do
+    for spin in 0 1; do
+        VIGIL_OPT="cpu.cache=0,cpu.quaynhe=$spin,cpu.khoanhe=1,cpu.ghikhung=2,cpu.tach=$split" timeout 60 ${A%% "$OUT"*} "$T/jit_diff" spin &&
+            ok "quay nhẹ=$spin, poll và tranh khóa tach=$split" || no "quay nhẹ=$spin tach=$split"
+    done
+    VIGIL_OPT="cpu.cache=0,cpu.dichtruoc=1,cpu.ghikhung=2,cpu.tach=$split,cpu.dichphu=$split" timeout 60 ${A%% "$OUT"*} "$T/jit_diff" ahead &&
+        ok "dịch trước, gỡ mã đồng thời tach=$split" || no "dịch trước tach=$split"
+done
+VG_NO_LSE=1 VIGIL_OPT="cpu.cache=0,cpu.quaynhe=1,cpu.ghikhung=2" timeout 60 ${A%% "$OUT"*} "$T/jit_diff" spin &&
+    ok "quay nhẹ không LSE" || no "quay nhẹ không LSE"
 for x15 in base noico rezero haidich all; do
     opts="cpu.cache=0,cpu.trabam=1,cpu.noico=0,cpu.rezero=0,cpu.haidich=0"
     case "$x15" in
@@ -338,7 +348,7 @@ VIGIL_OPT="he.driver=1" self driver; VIGIL_OPT="he.driver=1" self kmdf; self dri
 # mã đã dịch được lưu lại: lượt sau hầu như không phải dịch gì. Lỗi từng gặp: một hàm trả kết quả bằng cờ làm cả bộ lưu bị bỏ mỗi lần chạy
 mapdir=$(mktemp -d "$T/perf.XXXXXX")
 [ -n "$mapdir" ] && TMPDIR="$(cd "$mapdir" && pwd)" VIGIL_PERFMAP=1 timeout 90 $A "$G/cpu.exe" 1 > "$T/perf.txt" 2>&1 &&
-    grep -Eq '^[0-9a-f]+ [0-9a-f]+ exe_[0-9a-f]+' "$mapdir"/perf-*.map && ok "R4 perf map" || no "R4 perf map"
+    grep -Eq '^[0-9a-f]+ [0-9a-f]+ ([^[:space:]]+\+0x|guest_)[0-9a-f]+(_hot)?$' "$mapdir"/perf-*.map && ok "R4 perf map" || no "R4 perf map"
 mkdir -p "$T/luu"; rm -rf "$T/luu"/*; for k in 1 2; do VIGIL_ROOT="$(cd "$T/luu" && pwd)/c" timeout 60 $A --stats "$G/cpu.exe" 1 2>&1 > /dev/null | grep -a 'lệnh x86 đã dịch' | sed 's/.*giây, \([0-9]*\) khối.*/\1/' > "$T/luu.$k"; done
 k1=$(cat "$T/luu.1") k2=$(cat "$T/luu.2"); [ "${k1:-0}" -gt 100 ] && [ "${k2:-$k1}" -lt $((k1 / 4)) ] && ok "mã lưu lại: lượt đầu dịch $k1 khối, lượt sau $k2" || no "mã lưu lại: lượt đầu dịch $k1 khối, lượt sau $k2"
 self msi

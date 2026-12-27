@@ -10,6 +10,8 @@
 #endif
 #include "../nt.h"
 #include "../toi_uu.h"
+#include "../frame_log.h"
+#include "../arm_caps.h"
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -33,7 +35,7 @@ static u64 plus_seven(Cpu *c) { // như native_call ở trên nhưng theo kiểu
 }
 void wow_native(Cpu *c, u32 k) { (void)k; c->rip = *(u32 *)c->r[RSP]; c->r[RSP] += 4; c->r[RAX] = (u32)(c->r[RAX] + 7); c->native++; }
 const char *native_info(u32 k, void **fn);
-const char *native_info(u32 k, void **fn) { u64 (*f)(Cpu *) = plus_seven; memcpy(fn, &f, sizeof f); return k == 2 ? "plus_seven" : NULL; }
+const char *native_info(u32 k, void **fn) { u64 (*f)(Cpu *) = plus_seven; memcpy(fn, &f, sizeof f); return k == 2 ? "plus_seven" : k == 3 ? "EnterCriticalSection" : k == 4 ? "TryEnterCriticalSection" : NULL; }
 bool jit_run(Cpu *c, bool call);
 void jit_drop(u64 at, u64 bytes);
 void jit_thread_free(Cpu *c);
@@ -45,7 +47,8 @@ static u8 init[DATA], after[DATA];
 // Để thử việc lưu mã ra đĩa (VIGIL_OPT=cpu.cache=1): cả vùng mã đóng vai một module. Chạy hai lần liền thì lần sau dùng lại khối của lần trước
 extern _Atomic u64 cache_hits, cache_saved;
 char vg_root[1024];
-Module *module_at(u64 a) { static Module m = { .name = "fixture.exe" }; m.base = (u64)arena; m.size = CODE; return a - m.base < m.size ? &m : NULL; }
+static Module fixture = { .name = "fixture.exe", .size = CODE };
+Module *module_at(u64 a) { return a - fixture.base < fixture.size ? &fixture : NULL; }
 static u64 END;
 static u64 rng;
 static u32 rnd(u32 n) { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return (u32)((rng * 0x2545f4914f6cdd1dull) >> 33) % n; }
@@ -1101,6 +1104,157 @@ static int bench_x87(void) {
     printf("x87 C (FNCLEX - FNOP) ~%.2f ns\n", ns[1] - ns[0]);
     return 0;
 }
+u64 api_cs_wake(Cpu *c);
+u64 api_cs_wake(Cpu *c) { (void)c; return 0; }
+static int spin_fast_cs(void) {
+    if (!host_caps().lse) return 0;
+    u64 teb[16] = { [9] = 42 }, cs[5] = { [1] = 0xffffffffu };
+    FlLocks *counts = fl_locks();
+    for (int k = 0; k < 3; k++) {
+        p = code + 512 + k*64;
+        Cpu c = { .rip = (u64)p, .gs = (u64)teb };
+        c.r[RSP] = (u64)data + 1024;
+        c.r[RCX] = (u64)cs;
+        memcpy(data+1024, &END, 8);
+        b1(0xf4); b4(k ? 4 : 3);
+        if (k == 2) cs[2] = 43;
+        run_jit(&c);
+        if (c.rip != END || c.r[RAX] != (u64)(k == 1) || cs[1] >> 32 != (k ? 2u : 1u)) return 9;
+    }
+    return atomic_load(&counts->n[FL_ENTER]) != 3 || atomic_load(&counts->n[FL_BUSY]) != 1;
+}
+static _Atomic u32 spin_word;
+static _Atomic int spin_stage;
+static void *spin_release(void *unused) {
+    (void)unused;
+    while (!atomic_load(&spin_stage)) sched_yield();
+    usleep(2000);
+    atomic_store(&live.poll, 1);
+    while (atomic_load(&spin_stage) == 1) sched_yield();
+    atomic_store_explicit(&spin_word, 0x80, memory_order_release);
+    return NULL;
+}
+// Bốn Cpu cùng giành bit 0. Luồng thắng nhả bằng store-release.
+static _Atomic int spin_inside, spin_total, spin_bad;
+static void *spin_racer(void *arg) {
+    Cpu c = {0};
+    c.r[RCX] = (u64)&spin_word;
+    c.r[RDX] = END;
+    c.r[RSP] = (u64)data + 2048 + 512*(u64)arg;
+    set_mxcsr(&c, 0x1f80);
+    for (int j = 0; j < 256; j++) {
+        c.rip = (u64)code;
+        while (c.rip != END) {
+            atomic_store(&c.poll, 0);
+            if (!jit_run(&c, false)) die("không dịch được lock bts");
+        }
+        if (atomic_exchange(&spin_inside, 1) || (c.nzcv & FC) || atomic_load(&spin_word) != 0x81)
+            atomic_store(&spin_bad, 1);
+        if (!(j % 16)) sched_yield();
+        atomic_fetch_add(&spin_total, 1);
+        atomic_store(&spin_inside, 0);
+        atomic_store_explicit(&spin_word, 0x80, memory_order_release);
+    }
+    jit_thread_free(&c);
+    return NULL;
+}
+static int spin_test(void) {
+    tso = true;
+    for (int k = 0; k < 3; k++) {
+        p = code + 128*k;
+        u64 rip = (u64)p;
+        if (!k) B("\xf0\x0f\xba\x29\x00\x72\xf9"); // lock bts [rcx],0 / jb
+        if (k == 1) B("\xf3\x90\xf7\x01\x01\x00\x00\x00\x75\xf6"); // pause / test / jne
+        if (k == 2) B("\xf0\x0f\xb1\x19\x75\xfa"); // cmpxchg [rcx],ebx / jne
+        B("\xff\xe2");
+        if (!jit_block(rip)) return 1;
+        live.rip = rip; live.r[RCX] = (u64)&spin_word; live.r[RDX] = END;
+        live.r[RSP] = (u64)data + 1024; live.r[RAX] = 0x80; live.r[RBX] = 0x84;
+        live.stop = 0; live.pauses = 63; live.poll = 0;
+        set_mxcsr(&live, 0x1f80);
+        atomic_store(&spin_word, 0x81);
+        u64 failures = atomic_load(&fl_locks()->n[FL_RMW]);
+        pthread_t t;
+        if (k != 2) {
+            atomic_store(&spin_stage, 0);
+            if (pthread_create(&t, NULL, spin_release, NULL)) return 2;
+            atomic_store(&spin_stage, 1);
+            do {
+                if (!jit_run(&live, false) || live.rip == END) return 3;
+            } while (!atomic_load(&live.poll));
+            atomic_store(&spin_stage, 2);
+            pthread_join(t, NULL);
+        }
+        for (int j = 0; j < 100 && live.rip != END; j++) {
+            atomic_store(&live.poll, 0);
+            if (!jit_run(&live, false)) return 4;
+        }
+        if (live.rip != END || atomic_load(&spin_word) != (k == 2 ? 0x84u : k ? 0x80u : 0x81u)) return 5;
+        if ((!k && (live.nzcv & FC)) || (k && !(live.nzcv & FZ))) return 6;
+        if (k == 2 && (live.r[RAX] != 0x81 || atomic_load(&fl_locks()->n[FL_RMW]) != failures + 1)) return 7;
+    }
+    if (opt_on(OPT_CPU_X15_SPIN) != (vg_opt_hits[OPT_CPU_X15_SPIN] >= 3)) return 8;
+    // Kiểm tra bit cao, độ dời và vòng có tác dụng phụ không được nhận nhầm.
+    for (int k = 0; k < 2; k++) {
+        u64 pair[2] = { 17, 3 }, hits = atomic_load(&vg_opt_hits[OPT_CPU_X15_SPIN]);
+        p = code + 768 + k*64;
+        Cpu c = { .rip = (u64)p };
+        c.r[RCX] = (u64)pair;
+        c.r[RDX] = END;
+        c.r[RSP] = (u64)data + 1024;
+        set_mxcsr(&c, 0x1f80);
+        if (k) B("\xff\xc3"); // inc ebx
+        B("\xf0\x48\x0f\xba\x69\x08\x3f\x72"); b1(k ? -11 : -9);
+        B("\xff\xe2");
+        run_jit(&c);
+        if (c.rip != END || pair[0] != 17 || pair[1] != ((1ull << 63) | 3) ||
+            (c.nzcv & FC) || c.r[RBX] != (u64)k) return 11;
+        if ((atomic_load(&vg_opt_hits[OPT_CPU_X15_SPIN]) != hits) !=
+            (!k && opt_on(OPT_CPU_X15_SPIN))) return 12;
+    }
+    if (spin_fast_cs()) return 9;
+    pthread_t racers[4];
+    atomic_store(&spin_word, 0x80);
+    for (u64 k = 0; k < 4; k++) if (pthread_create(&racers[k], NULL, spin_racer, (void *)k)) return 10;
+    for (int k = 0; k < 4; k++) pthread_join(racers[k], NULL);
+    return atomic_load(&spin_bad) || atomic_load(&spin_total) != 1024 || atomic_load(&spin_word) != 0x80;
+}
+static void *ahead_race(void *unused) {
+    (void)unused;
+    for (int i = 0; i < 160; i++) {
+        jit_drop((u64)code, 512);
+        if (!(i % 16)) jit_flush();
+        jit_block((u64)code);
+    }
+    return NULL;
+}
+static int ahead_test(void) {
+    tso = true; fp = false; taint = 0; start_at = code;
+    set_mxcsr(&base, 0x1f80);
+    // Bốn JZ liên tiếp, cách 64 byte. Mỗi nhánh không nhảy thoát qua RDX.
+    for (int i = 0; i < 4; i++) {
+        p = code + i*64;
+        B("\x85\xc0\x74\x3c\xff\xe2");
+    }
+    p = code + 256; B("\x83\xc0\x07\xff\xe2");
+    if (!jit_block((u64)code)) return 1;
+    for (int i = 0; i < 2000 && vg_opt_hits[OPT_CPU_AHEAD_ENABLE] < 3; i++) usleep(1000);
+    if (vg_opt_hits[OPT_CPU_AHEAD_ENABLE] != 3 || jit_find((u64)code+256)) return 2;
+    if (x15_check(0, 0, NULL) || x15_check(1, 0, NULL) || vg_opt_gain[OPT_CPU_AHEAD_ENABLE] != 3) return 3;
+    jit_drop((u64)code, 512);
+    if (!jit_block((u64)code)) return 6;
+    for (int i = 0; i < 2000 && vg_opt_hits[OPT_CPU_AHEAD_ENABLE] < 6; i++) usleep(1000);
+    jit_drop((u64)code, 512);
+    if (cpu_ahead_wasted != 3) return 7;
+    pthread_t t;
+    if (pthread_create(&t, NULL, ahead_race, NULL)) return 4;
+    int bad = 0;
+    for (int i = 0; i < 160; i++) bad += x15_check(i & 1, 0, NULL);
+    pthread_join(t, NULL);
+    jit_drop((u64)code, 512);
+    if (jit_find((u64)code+64)) return 5;
+    return bad != 0;
+}
 int main(int argc, char **argv) {
     decode_init(); rng = 88172645463325252ull;
     snprintf(vg_root, sizeof vg_root, "%s", getenv("VIGIL_ROOT") ? getenv("VIGIL_ROOT") : "/tmp");
@@ -1122,6 +1276,7 @@ int main(int argc, char **argv) {
         u64 want = proc & 1 && !wow_on ? 0x140000000 : 0x10000000;
         arena = mmap((void *)want, CODE + DATA + 8192, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
         if (arena == MAP_FAILED) die("không xin được vùng nhớ ở %#llx", (long long)want);
+        fixture.base = (u64)arena;
         code = arena; data = arena + CODE + 4096; END = (u64)arena + CODE + 64; code_at = code;
         if (proc >= 2) setenv("VG_NO_LSE", "1", 1);          // máy không có lệnh nguyên tử LSE
         if (proc == 6) atomic_store(&vg_opt[OPT_CPU_X87], 1);
@@ -1134,6 +1289,8 @@ int main(int argc, char **argv) {
         if (getenv("TACH")) atomic_store(&vg_opt[OPT_CPU_SPLIT], 1);
         if (!jit_init()) die("jit_init hỏng");
         if (single) {
+            if (!strcmp(argv[1], "spin")) return spin_test();
+            if (!strcmp(argv[1], "ahead")) return ahead_test();
             if (!strcmp(argv[1], "x15")) return x15_test();
             if (!strcmp(argv[1], "iat")) return iat_calls() != 0;
             if (proc == 6 && argc == 4 && !strcmp(argv[3], "trig")) return bench_x87();

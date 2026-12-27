@@ -754,6 +754,7 @@ static void ab_frame(double ms) { // giữ mu
 void frame_present(void) {
     // Dấu cho phím ảo độc lập với chế độ ghi. Dùng lại giờ của slot_learn.
     i64 presented = mono();
+    atomic_fetch_add(&tap_frames, 1);
     atomic_store_explicit(&fl_present_at, (u64)presented, memory_order_release);
     if (fl_on()) fl_present();
     if (cs_samples && opt_on(OPT_CPU_JTIME)) {

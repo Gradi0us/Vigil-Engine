@@ -24,6 +24,9 @@ static void sync_trap(int sig, siginfo_t *info, void *ctx) {
     (void)sig; (void)info;
     mcontext_t *m = &((ucontext_t *)ctx)->uc_mcontext;
     Cpu *c = (Cpu *)m->regs[RCPU];
+    u64 pc, sp, before = c->rip, old_sp = c->r[RSP];
+    if (!jit_sample(c, ctx, &pc, &sp) || pc != (u64)test_code || sp != m->regs[G(RSP)] ||
+        c->rip != before || c->r[RSP] != old_sp) _exit(5);
     if (jit_sync(c, ctx) != 1 || c->rip != (u64)test_code || m->regs[TA] != c->rip) _exit(4);
     traps++;
     m->pc = st_exit;

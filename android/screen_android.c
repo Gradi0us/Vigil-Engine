@@ -131,7 +131,7 @@ void vigil_button(int button, bool down) { if (button >= 0 && button <= 4) put((
 void vigil_wheel(int delta) { if (delta) put((ScreenEvent){ .type = SE_WHEEL, .wheel = delta }); }
 void vigil_key(int vk, bool down) { if (vk > 0 && vk < 255) put((ScreenEvent){ .type = SE_KEY, .key = (u16)vk, .down = down }); }
 void vigil_text(u32 ch) { if (ch && ch < 0x110000) put((ScreenEvent){ .type = SE_TEXT, .ch = ch }); }
-void vigil_close_request(void) { put((ScreenEvent){ .type = SE_CLOSE }); }
+void vigil_close_request(void) { if (fl_on()) fl_summary(); put((ScreenEvent){ .type = SE_CLOSE }); }
 static void button_at(int button, bool down, float x, float y) { pointer_at((ScreenEvent){ .type = SE_BUTTON, .button = (u8)button, .down = down }, x, y); }
 void vigil_touch(int action, int finger, float x, float y) {
     static bool left, right; static float at_x, at_y;
@@ -185,6 +185,13 @@ bool vigil_pad_read(int i, u32 *packet, void *out) {
     if (on && out) memcpy(out, &pads[i].p, sizeof(VigilPad));
     pthread_mutex_unlock(&pad_mu);
     return on;
+}
+// Dò thiết bị và luồng nền DirectInput không xác nhận thay trò chơi.
+void vigil_pad_seen(int i, u32 packet) {
+    if ((unsigned)i >= 4) return;
+    pthread_mutex_lock(&pad_mu);
+    if (pads[i].on && pads[i].packet == packet) pads[i].reads++;
+    pthread_mutex_unlock(&pad_mu);
 }
 void vigil_pad_rumble(int i, u16 low, u16 high) { if (rumble) rumble(rumble_who, i, low, high); }
 void vigil_on_rumble(void (*fn)(void *, int, int, int), void *who) { rumble_who = who; rumble = fn; }

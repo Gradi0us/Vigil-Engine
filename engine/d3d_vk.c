@@ -503,7 +503,7 @@ static void dev_open(void) {
         make_compute = d->vkCreateComputePipelines; d->vkCreateComputePipelines = count_compute;
         drop_pipeline = d->vkDestroyPipeline; d->vkDestroyPipeline = uncount_pipeline;
     }
-    if (opt_on(OPT_GPU_VET)) vet_install(d);
+    if (opt_on(OPT_GPU_VET) || fl_on()) vet_install(d);
     bc_install(d); clip_install(d);
     formats_patch(d);
     cache_open(d);

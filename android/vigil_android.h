@@ -38,7 +38,10 @@ VIGIL_API bool vigil_android_key(int keycode, bool down); // mã KeyEvent.KEYCOD
 VIGIL_API void vigil_key(int vk, bool down);            // mã phím ảo của Windows
 VIGIL_API void vigil_text(uint32_t ch);                 // một ký tự Unicode từ bàn phím mềm
 
+#ifndef VIGIL_PAD_DEFINED
+#define VIGIL_PAD_DEFINED
 typedef struct { uint16_t buttons; uint8_t left, right; int16_t lx, ly, rx, ry; } VigilPad; // đúng bố cục XINPUT_GAMEPAD
+#endif
 VIGIL_API void vigil_pad(int index, const VigilPad *p); // index 0..3; p NULL: rút tay cầm ra
 void vigil_close_request(void);                          // như bấm nút X của cửa sổ đang dùng
 // Phần XInput của engine gọi hai hàm này (khai weak, không có thì coi như không cắm tay cầm)
