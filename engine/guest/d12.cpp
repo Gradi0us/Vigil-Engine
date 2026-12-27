@@ -574,6 +574,7 @@ static void t_bench(void) {
         printf("  200 lệnh vẽ xen 200 rào, ảnh 1024: %.2f ms mỗi khung\n", sum); }
 }
 // 6 mặt x 3 mip BC3, có đệm hàng ở mip cuối. Reset allocator giữa nạp và đọc.
+#include "../tests/nap_d12.inc"
 static void t_bc_file(void) {
     static BYTE bytes[6*22528];
     for (UINT i=0; i<sizeof bytes; i++) bytes[i]=(BYTE)(i*37+(i>>8));
@@ -889,6 +890,7 @@ int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "tachcanh")) return scene_test12(false);
     if (argc > 1 && !strcmp(argv[1], "tachcanh.cs")) return scene_test12(true);
     if (argc > 1 && !strcmp(argv[1], "tachcanh.uv")) return scene_test12(false,true);
+    if (argc > 1 && !strcmp(argv[1], "nap")) { t_load_burst(); return bad != 0; }
     if (argc > 1 && !strcmp(argv[1], "bc.file")) { t_bc_file(); return bad != 0; }
     if (argc > 1 && !strcmp(argv[1], "gpu.bytes")) { gpu_bytes(); return bad != 0; }
     if (argc > 1 && !strcmp(argv[1], "do")) { t_bench(); return bad; }

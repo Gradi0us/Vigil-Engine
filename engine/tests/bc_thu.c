@@ -532,6 +532,17 @@ static void cube_levels(bool cold) {
             good = see(t,f,m,l,false,a,n,n) && see(ref,f,m,l,false,b,n,n) && !memcmp(a,b,n*n*16);
         }
         ok(good,"cube cập nhật và chép lệch lưới như nạp nguyên");
+        if (good && block_side(s->codec) > 4) {
+            // So cả khối biên của mip không chia hết cho 6 hoặc 8.
+            vg_opt[OPT_GPU_SMOOTH] = 0;
+            gfx_copy_tex(g,t,0,0,(VkOffset3D){0},ref,0,5,(VkOffset3D){0},(VkExtent3D){N,N,1});
+            bool same = see(t,f,0,0,false,a,N,N);
+            vg_opt[OPT_GPU_SMOOTH] = 1;
+            gfx_copy_tex(g,t,0,1,(VkOffset3D){0},ref,0,5,(VkOffset3D){0},(VkExtent3D){N,N,1});
+            same = same && see(t,f,0,1,false,b,N,N) && !memcmp(a,b,sizeof a);
+            vg_opt[OPT_GPU_SMOOTH] = 0;
+            ok(same,"nạp đều chép nguyên mip ASTC giống từng byte sau lấy mẫu");
+        }
         if (ref && cpu) {
             GTex *small = tex(12,12,1,f,0,G_STAGING,1,1,NULL);
             if (small) gfx_copy_tex(g,small,0,0,(VkOffset3D){0},ref,1,5,(VkOffset3D){4,4,0},(VkExtent3D){12,12,1});
@@ -699,7 +710,7 @@ done:
 }
 static void config_test(void) {
     char presets[] = "tat;bat;cao", old[] = "gpu.astc=1", high[] = "gpu.astc=3;bat;cao", invalid[] = "gpu.astc=10;gpu.astc=-2;gpu.astc";
-    opt_live(presets); ok(!opt_compression(), "bat và cao không bật nén");
+    opt_live(presets); ok(!opt_on(OPT_GPU_SMOOTH),"nạp đều chỉ bật riêng"); ok(!opt_compression(), "bat và cao không bật nén");
     ok(!opt_on(OPT_GPU_BC_FILE) && !opt_on(OPT_MEM_PAGES) && !opt_on(OPT_GPU_BC_COLD), "bat và cao không tự bật BC nguội");
     char cold[] = "gpu.bcnguoi=1", reset[] = "tat";
     opt_live(cold); ok(opt_on(OPT_GPU_BC_COLD), "bật BC nguội riêng");

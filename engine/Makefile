@@ -42,7 +42,7 @@ NET_SRC = tests/net_thu.c d3d_vk.c d3d_bc.c d3d_clip.c bo_nho.c dieu_phoi.c toi_
 net_thu: $(OUT)/net_thu
 	VIGIL_VK_WSI=driver $(OUT)/net_thu
 
-$(OUT)/net_thu: $(NET_SRC) d3d_fluid.inc d3d_net.inc d3d_net_spv.h $(wildcard *.h ../core/*.h)
+$(OUT)/net_thu: $(NET_SRC) nap.inc d3d_fluid.inc d3d_net.inc d3d_net_spv.h $(wildcard *.h ../core/*.h)
 	mkdir -p $(OUT)
 	$(CC) -std=gnu11 -O2 -Wall -Wextra -I. -I../core $(VKINC) -o $@ $(NET_SRC) -lpthread -ldl -lm
 arm64: $(OUT)/vigil-run-arm64
@@ -122,6 +122,7 @@ LIBS_hlsl    = -ld3d11 -ld3dcompiler_47 -ldxguid -luuid
 $(OUT)/guest/%.exe: guest/%.c | $(OUT)/guest
 	$(WCC) -O2 -static -s -o $@ $< $(LIBS_$*)
 $(OUT)/guest/d8.exe $(OUT)/guest/d9.exe $(OUT)/guest/d8_32.exe $(OUT)/guest/d9_32.exe: guest/ff_compare.h
+$(OUT)/guest/d12.exe: tests/nap_d12.inc
 $(OUT)/guest/d11.exe $(OUT)/guest/d12.exe: guest/canh_thu.h
 $(OUT)/guest/%.exe: guest/%.cpp | $(OUT)/guest
 	$(WCXX) -O2 -static -s -o $@ $< $(LIBS_$*)

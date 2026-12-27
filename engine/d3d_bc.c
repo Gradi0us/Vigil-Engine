@@ -1425,7 +1425,10 @@ static bool put_open(Put *q, VkCommandBuffer cb, Soft *s, VkImageLayout lay_now)
 static void put_flush(Put *q) {
     if (!q->n) return;
     bar(q->cb, CS, VK_ACCESS_2_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
-    VkCopyBufferToImageInfo2 i = SB(VkCopyBufferToImageInfo2, COPY_BUFFER_TO_IMAGE_INFO_2, .srcBuffer = scr[q->l].h, .dstImage = q->s->h, .dstImageLayout = q->lay, .regionCount = q->n, .pRegions = q->r); r_put(q->cb, &i); q->n = 0; q->used = 0;
+    VkCopyBufferToImageInfo2 i = SB(VkCopyBufferToImageInfo2, COPY_BUFFER_TO_IMAGE_INFO_2, .srcBuffer = scr[q->l].h, .dstImage = q->s->h, .dstImageLayout = q->lay, .regionCount = q->n, .pRegions = q->r); LoadStamp stamp = load_begin(q->cb,false);
+    r_put(q->cb, &i);
+    load_end(q->cb,stamp);
+    q->n = 0; q->used = 0;
 }
 static void put_blocks(Put *q, u64 va, u32 row, u32 slice, VkImageSubresourceLayers sub, VkOffset3D o, VkExtent3D e) { // va: khối đầu; row, slice: byte
     Dev *d = dv; const Soft *s = q->s;
@@ -1434,11 +1437,17 @@ static void put_blocks(Put *q, u64 va, u32 row, u32 slice, VkImageSubresourceLay
     const u32 drow = bw * (s->codec == EAC ? s->bb : s->codec ? 16 : 4 * s->tb);
     const u32 line = s->codec ? drow : drow * 4;
     if (!bw || !bh || !e.depth || line > scr[q->l].plain) return;
+    if (atomic_load(&ram_stats)) {
+        u64 dst = s->codec ? (u64)bh*line : (u64)e.width*e.height*s->tb;
+        load_bytes((u64)blk(e.width)*blk(e.height)*s->bb*e.depth,dst*e.depth,false);
+    }
     for (u32 z = 0; z < e.depth; z++) for (u32 y = 0; y < bh;) {
         u32 room = (u32)((scr[q->l].plain - q->used) / line), n = MIN(room, bh - y); if (!n || q->n == 32) { put_flush(q); continue; }
         if (!q->n) bar_in(q->cb);
         Push p = { va + (u64)z * slice + (side > 4 ? 0 : (u64)y * row), scr[q->l].va + q->used, bw, n, row, slice, drow, 0, e.width, e.height, y };
-        d->vkCmdBindPipeline(q->cb, VK_PIPELINE_BIND_POINT_COMPUTE, q->p); d->vkCmdPushConstants(q->cb, lay, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof p, &p); d->vkCmdDispatch(q->cb, (bw + 7) / 8, (n + 7) / 8, 1);
+        d->vkCmdBindPipeline(q->cb, VK_PIPELINE_BIND_POINT_COMPUTE, q->p); d->vkCmdPushConstants(q->cb, lay, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof p, &p); LoadStamp stamp = load_begin(q->cb,true);
+        d->vkCmdDispatch(q->cb, (bw + 7) / 8, (n + 7) / 8, 1);
+        load_end(q->cb,stamp);
         VkBufferImageCopy2 *r = &q->r[q->n++]; *r = SB(VkBufferImageCopy2, BUFFER_IMAGE_COPY_2, .bufferOffset = q->used, .bufferRowLength = bw * side, .bufferImageHeight = n * side, .imageSubresource = sub, .imageOffset = { o.x, o.y + (i32)(y * side), o.z + (i32)z }, .imageExtent = { e.width, MIN(n * side, e.height - y * side), 1 });
         q->used += (u64)n * line; y += n; atomic_fetch_add(&st_blocks, (u64)n * bw);
     }
@@ -1446,11 +1455,13 @@ static void put_blocks(Put *q, u64 va, u32 row, u32 slice, VkImageSubresourceLay
 // ---- byte gốc ----
 static u64 raw_at(const Soft *s, u32 m, u32 l, VkOffset3D o, u32 *row, u32 *slice) { *row = blk(mipn(s->w, m)) * s->bb; *slice = *row * blk(mipn(s->he, m)); return s->at[m] + (u64)l * s->one + (u64)(u32)o.z * *slice + (u64)((u32)o.y / 4) * *row + (u64)((u32)o.x / 4) * s->bb; }
 static void rows_copy(VkCommandBuffer cb, VkBuffer s, u64 so, u32 srow, u32 sslice, VkBuffer d, u64 dof, u32 drow, u32 dslice, u32 n, u32 rows, u32 depth) {
+    LoadStamp stamp = load_begin(cb,false);
     if (srow == drow && n == srow) { n *= rows; rows = 1; srow = sslice; drow = dslice; if (sslice == dslice && n == sslice) { n *= depth; depth = 1; } }
     VkBufferCopy2 r[64]; u32 k = 0; for (u32 z = 0; z < depth; z++) for (u32 y = 0; y < rows; y++) {
         r[k++] = SB(VkBufferCopy2, BUFFER_COPY_2, .srcOffset = so + (u64)z * sslice + (u64)y * srow, .dstOffset = dof + (u64)z * dslice + (u64)y * drow, .size = n);
         if (k == 64 || (z + 1 == depth && y + 1 == rows)) { VkCopyBufferInfo2 i = SB(VkCopyBufferInfo2, COPY_BUFFER_INFO_2, .srcBuffer = s, .dstBuffer = d, .regionCount = k, .pRegions = r); dv->vkCmdCopyBuffer2(cb, &i); k = 0; }
     }
+    load_end(cb,stamp);
 }
 static bool raw_miss(Soft *s) { // bản gốc không còn
     atomic_fetch_add(&st_miss, 1); s->raw_ok = false; if (!atomic_exchange(&warned_miss, true)) fprintf(stderr, "[vigil] chương trình đọc ngược ảnh BC mà bản gốc không giữ: lần chép này bỏ qua\n"); return false;
@@ -1549,6 +1560,7 @@ static void *file_copy(int fd, const u8 *src, size_t n) {
         if (w <= 0) { int err=errno; free(tmp); errno=err; return MAP_FAILED; }
         pos += (size_t)w;
         atomic_fetch_add(&file_written, (u64)w);
+        if (atomic_load(&ram_stats)) load_io(0,(u64)w);
     }
     free(tmp);
     // Hết chỗ khi hệ tệp cấp khối muộn vẫn phải giữ nguyên bản GPU.
@@ -1590,6 +1602,7 @@ static bool spill_once(Soft *s) {
     return true;
 }
 void bc_retire(VkCommandBuffer cb) {
+    if (atomic_load(&ram_stats)) load_retire(cb);
     if (opt_on(OPT_MEM_DYNAMIC)) scratch_retire(cb);
     if (!atomic_load(&file_active)) return;
     pthread_mutex_lock(&file_mu);
@@ -1637,6 +1650,7 @@ static bool raw_prepare(Soft *s) {
     if (!buf_alloc(MEM_UPLOAD, n, raw_use, &h, &mem)) return false;
     if (!mem.map) goto fail;
     memcpy(mem.map, s->cold, n);
+    if (s->filed && atomic_load(&ram_stats)) load_io(n,0);
     if (!mem.coherent) {
         VkMappedMemoryRange r = SB(VkMappedMemoryRange, MAPPED_MEMORY_RANGE,
             .memory = mem.mem, .offset = mem.off, .size = mem.size);
@@ -1666,13 +1680,25 @@ static VKAPI_ATTR void VKAPI_CALL w_put(VkCommandBuffer cb, const VkCopyBufferTo
 static void do_put(VkCommandBuffer cb, const VkCopyBufferToImageInfo2 *i) {
     Soft *s = find(i->dstImage); if (!s) { r_put(cb, i); return; }
     if (s->cold && s->used && !raw_prepare(s)) { raw_miss(s); return; }
+    if (atomic_load(&ram_stats)) load_bytes(0,0,true);
     Put q; if (!put_open(&q, cb, s, i->dstImageLayout)) return; u64 va = addr(i->srcBuffer);
     for (u32 k = 0; k < i->regionCount; k++) {
         const VkBufferImageCopy2 *r = &i->pRegions[k]; u32 row = blk(r->bufferRowLength ? r->bufferRowLength : r->imageExtent.width) * s->bb, slice = row * blk(r->bufferImageHeight ? r->bufferImageHeight : r->imageExtent.height); u32 nl = s->d3 ? 1 : r->imageSubresource.layerCount; if (nl == VK_REMAINING_ARRAY_LAYERS) nl = s->layers - r->imageSubresource.baseArrayLayer;
         for (u32 l = 0; l < nl; l++) {
             VkImageSubresourceLayers sub = r->imageSubresource; sub.baseArrayLayer += l; sub.layerCount = 1; u64 off = r->bufferOffset + (u64)l * slice;
             if (s->raw && block_side(s->codec) > 4) {
-                patch_large(&q, i->srcBuffer, off, row, slice, sub, r->imageOffset, r->imageExtent);
+                VkExtent3D e = r->imageExtent;
+                VkOffset3D o = r->imageOffset;
+                if (opt_on(OPT_GPU_SMOOTH) && !o.x && !o.y &&
+                    e.width == mipn(s->w,sub.mipLevel) && e.height == mipn(s->he,sub.mipLevel)) {
+                    // Đủ cả mip. Shader và bản lưu BC cùng đọc nguồn, bỏ rào chờ bản lưu.
+                    u32 rr, rs;
+                    u64 at = raw_at(s,sub.mipLevel,sub.baseArrayLayer,o,&rr,&rs);
+                    put_flush(&q);
+                    put_blocks(&q,va+off,row,slice,sub,o,e);
+                    rows_copy(cb,i->srcBuffer,off,row,slice,s->raw,at,rr,rs,
+                              blk(e.width)*s->bb,blk(e.height),e.depth);
+                } else patch_large(&q, i->srcBuffer, off, row, slice, sub, o, e);
                 continue;
             }
             put_blocks(&q, va + off, row, slice, sub, r->imageOffset, r->imageExtent);
@@ -1684,6 +1710,7 @@ static void do_put(VkCommandBuffer cb, const VkCopyBufferToImageInfo2 *i) {
 // Map qua staging chỉ cần vùng đọc. Vulkan chép dữ liệu vào lệnh ngay khi ghi.
 static void cold_read(VkCommandBuffer cb, const u8 *p, u32 pitch, VkBuffer dst,
                       u64 off, u32 row, u32 bytes, u32 rows) {
+    LoadStamp stamp = load_begin(cb,false);
     u64 span = bytes;
     if (pitch == bytes && row == bytes) { span *= rows; rows = 1; }
     for (u32 y = 0; y < rows; y++) {
@@ -1691,6 +1718,7 @@ static void cold_read(VkCommandBuffer cb, const u8 *p, u32 pitch, VkBuffer dst,
             dv->vkCmdUpdateBuffer(cb, dst, off + (u64)y*row + x, MIN(65536u,span-x),
                                   p + (u64)y*pitch + x);
     }
+    load_end(cb,stamp);
 }
 static void do_get(VkCommandBuffer cb, const VkCopyImageToBufferInfo2 *i);
 static VKAPI_ATTR void VKAPI_CALL w_get(VkCommandBuffer cb, const VkCopyImageToBufferInfo2 *i) {
@@ -1710,6 +1738,7 @@ static void do_get(VkCommandBuffer cb, const VkCopyImageToBufferInfo2 *i) {
             u64 at = raw_at(s, r->imageSubresource.mipLevel, r->imageSubresource.baseArrayLayer + l, r->imageOffset, &rr, &rs);
             u64 off = r->bufferOffset + (u64)l * slice;
             u32 bytes = blk(r->imageExtent.width)*s->bb, rows = blk(r->imageExtent.height);
+            if (s->filed && atomic_load(&ram_stats)) load_io((u64)bytes*rows,0);
             if (s->cold) cold_read(cb, s->cold + at, rr, i->dstBuffer, off, row, bytes, rows);
             else rows_copy(cb, s->raw, at, rr, rs, i->dstBuffer, off, row, slice, bytes, rows, r->imageExtent.depth);
         }
@@ -1729,6 +1758,7 @@ static VKAPI_ATTR void VKAPI_CALL w_copy(VkCommandBuffer cb, const VkCopyImageIn
 }
 static void do_copy(VkCommandBuffer cb, const VkCopyImageInfo2 *i) {
     Soft *s = find(i->srcImage), *d = find(i->dstImage); if (!s && !d) { r_copy(cb, i); return; }
+    if (d && atomic_load(&ram_stats)) load_bytes(0,0,true);
     if (!raw_prepare(d)) { raw_miss(d); return; }
     // Đích đã có buffer BC thì chỉ gửi vùng cần chép, giữ nguồn ở RAM thường.
     bool from_cpu = s && s->cold && d && d->raw && s->bb == d->bb;
@@ -1740,11 +1770,28 @@ static void do_copy(VkCommandBuffer cb, const VkCopyImageInfo2 *i) {
         if (s && d) {
             u32 dw = mipn(d->w, r.dstSubresource.mipLevel) - (u32)dof.x, dh = mipn(d->he, r.dstSubresource.mipLevel) - (u32)dof.y;
             r.extent.width = MIN(e.width, dw); r.extent.height = MIN(e.height, dh);
-            bool direct = block_side(d->codec) == 4 && s->codec == d->codec && kind_of(s->bc) == kind_of(d->bc) &&
+            // Cùng cả mức mip thì khối biên cũng lặp đúng cùng điểm ảnh.
+            bool whole = opt_on(OPT_GPU_SMOOTH) && s->used && s->raw_ok && s != d &&
+                !so.x && !so.y && !dof.x && !dof.y && e.width == dw && e.height == dh &&
+                e.width == mipn(s->w,r.srcSubresource.mipLevel) &&
+                e.height == mipn(s->he,r.srcSubresource.mipLevel);
+            bool direct = (block_side(d->codec) == 4 || whole) && s->codec == d->codec && kind_of(s->bc) == kind_of(d->bc) &&
                           r.extent.width == e.width && r.extent.height == e.height;
             Put q;
             if (direct) {
-                VkCopyImageInfo2 c = *i; c.regionCount = 1; c.pRegions = &r; r_copy(cb, &c); d->used = true;
+                if (atomic_load(&ram_stats)) {
+                    u32 side = block_side(d->codec);
+                    u64 bytes = d->codec ? (u64)((e.width+side-1)/side)*((e.height+side-1)/side)*
+                        (d->codec == EAC ? d->bb : 16) : (u64)e.width*e.height*d->tb;
+                    bytes *= (u64)e.depth*L;
+                    load_bytes(bytes,bytes,false);
+                }
+                VkCopyImageInfo2 c = *i; c.regionCount = 1; c.pRegions = &r;
+                if (whole && block_side(d->codec) > 4) bar_in(cb);
+                LoadStamp stamp = load_begin(cb,false);
+                r_copy(cb, &c);
+                load_end(cb,stamp);
+                d->used = true;
             } else if (!put_open(&q, cb, d, i->dstImageLayout)) return;
             if ((!from_cpu && !s->raw) || !s->raw_ok) { d->raw_ok = false; raw_miss(s); continue; }
             bar_in(cb);
@@ -1764,11 +1811,12 @@ static void do_copy(VkCommandBuffer cb, const VkCopyImageInfo2 *i) {
                 if (from_cpu) {
                     u64 t = raw_at(d, ds.mipLevel, ds.baseArrayLayer, to, &x, &y);
                     if (!direct) { put_flush(&q); bar_in(cb); }
+                    if (s->filed && atomic_load(&ram_stats)) load_io((u64)blk(size.width)*s->bb*blk(size.height),0);
                     cold_read(cb, s->cold + f, a, d->raw, t, x, blk(size.width)*s->bb, blk(size.height));
                     if (!direct) encode_raw(&q, ds, to, size);
                     continue;
                 }
-                if (d->raw && block_side(d->codec) > 4) {
+                if (!direct && d->raw && block_side(d->codec) > 4) {
                     patch_large(&q, s->raw, f, a, b, ds, to, size);
                     continue;
                 }
@@ -1783,7 +1831,10 @@ static void do_copy(VkCommandBuffer cb, const VkCopyImageInfo2 *i) {
             Put q; if (!put_open(&q, cb, d, i->dstImageLayout)) return; const u32 row = e.width * d->bb, most = MAX(1u, scr[q.l].raw / row);
             for (u32 l = 0; l < L; l++) for (u32 z = 0; z < e.depth; z++) for (u32 y = 0; y < e.height; y += most) {
                 u32 n = MIN(most, e.height - y); put_flush(&q); bar_in(cb); VkImageSubresourceLayers ss = r.srcSubresource, ds = r.dstSubresource; ss.baseArrayLayer += l; ds.baseArrayLayer += l; ss.layerCount = ds.layerCount = 1;
-                VkBufferImageCopy2 c = SB(VkBufferImageCopy2, BUFFER_IMAGE_COPY_2, .bufferOffset = scr[q.l].plain, .imageSubresource = ss, .imageOffset = { so.x, so.y + (i32)y, so.z + (i32)z }, .imageExtent = { e.width, n, 1 }); VkCopyImageToBufferInfo2 g = SB(VkCopyImageToBufferInfo2, COPY_IMAGE_TO_BUFFER_INFO_2, .srcImage = i->srcImage, .srcImageLayout = i->srcImageLayout, .dstBuffer = scr[q.l].h, .regionCount = 1, .pRegions = &c); r_get(cb, &g);
+                VkBufferImageCopy2 c = SB(VkBufferImageCopy2, BUFFER_IMAGE_COPY_2, .bufferOffset = scr[q.l].plain, .imageSubresource = ss, .imageOffset = { so.x, so.y + (i32)y, so.z + (i32)z }, .imageExtent = { e.width, n, 1 }); VkCopyImageToBufferInfo2 g = SB(VkCopyImageToBufferInfo2, COPY_IMAGE_TO_BUFFER_INFO_2, .srcImage = i->srcImage, .srcImageLayout = i->srcImageLayout, .dstBuffer = scr[q.l].h, .regionCount = 1, .pRegions = &c);
+                LoadStamp stamp = load_begin(cb,false);
+                r_get(cb, &g);
+                load_end(cb,stamp);
                 VkOffset3D o = { dof.x, dof.y + (i32)(y * 4), dof.z + (i32)z }; VkExtent3D x = { MIN(e.width * 4, mipn(d->w, ds.mipLevel) - (u32)o.x), MIN(n * 4, mipn(d->he, ds.mipLevel) - (u32)o.y), 1 };
                 if (d->raw && block_side(d->codec) > 4) {
                     patch_large(&q, scr[q.l].h, scr[q.l].plain, row, row * n, ds, o, x);

@@ -728,7 +728,7 @@ static void up_shrink(int level) { stock_trim(up_stock, COUNT(up_stock), level);
 static void dp_shrink(int level) { stock_trim(dp_stock, COUNT(dp_stock), level); }
 static u32 dp_size(int index) { return opt_on(OPT_MEM_DYNAMIC) && index < 3 ? 64u << index : 512; }
 static void batch_retire(Dev *d, Batch *b, bool reuse) {
-    if (!d->bc) for (int j = 0; j < b->used; j++) bc_retire(b->all[j]);
+    if (!d->bc || atomic_load(&ram_stats)) for (int j = 0; j < b->used; j++) bc_retire(b->all[j]);
     atomic_fetch_sub(&ram_zones[Z_DESC].used, b->sets);
     b->sets = 0;
     for (int j = 0; j < b->ndp; j++) {
@@ -931,7 +931,7 @@ static void copy_init(GCtx *g, GTex *t) {
     int n = 0; VkBufferImageCopy2 *r = malloc((size_t)t->subs * 2 * sizeof *r); if (!r) { drop(s); return; }
     for (int k = 0; k < t->subs; k++) host_regions(t, k, r, &n, s->off);
     int side = tex_use(g, t, 0, t->t.mips, 0, t->t.layers, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, true, PRE); mark(g, &s->o, false);
-    VkCopyBufferToImageInfo2 i = { VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2, NULL, s->h, t->h, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (u32)n, r }; g->d->vkCmdCopyBufferToImage2(cmd_at(g, side), &i);
+    VkCopyBufferToImageInfo2 i = { VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2, NULL, s->h, t->h, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (u32)n, r }; load_upload(g->d, cmd_at(g, side), &i, t->t.fmt, t->bw, t->bh, t->bytes, g->d->family);
     free(r); drop(s);
 }
 static void load_now(GTex *t) { // ảnh vừa tạo, chưa giao cho ai: chép bằng một ngữ cảnh riêng
@@ -965,7 +965,7 @@ static void tex_unpack(GCtx *g, GTex *t) { // lần đầu cần quyền UAV hay
     if (!empty) {
         side = tex_use(g, t, 0, t->t.mips, 0, t->t.layers, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, S_XFER, VK_ACCESS_2_TRANSFER_WRITE_BIT, true, side); VkImageCopy2 r[16]; u32 n = 0, nl = t->t.type == 3 ? 1 : t->t.layers;
         for (u32 k = 0; k < t->t.mips && k < 16; k++) r[n++] = (VkImageCopy2){ VK_STRUCTURE_TYPE_IMAGE_COPY_2, NULL, { VK_IMAGE_ASPECT_COLOR_BIT, k, 0, nl }, off3(0), { VK_IMAGE_ASPECT_COLOR_BIT, k, 0, nl }, off3(0), { mip(t->t.w, k), mip(t->t.h, k), mip(t->t.depth, k) } };
-        VkCopyImageInfo2 i = { VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2, NULL, old->h, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t->h, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, n, r }; g->d->vkCmdCopyImage2(cmd_at(g, side), &i);
+        VkCopyImageInfo2 i = { VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2, NULL, old->h, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t->h, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, n, r }; load_copy(g->d, cmd_at(g, side), &i, t->t.fmt, t->bw, t->bh, t->bytes, g->d->family);
     }
     drop(old);
 }
@@ -2122,7 +2122,7 @@ static VkImageAspectFlags main_aspect(const GTex *t) { return t->aspect & VK_IMA
 static u64 box_at(const GTex *t, u32 m, VkOffset3D o) { if (t->t.fmt == VK_FORMAT_D32_SFLOAT_S8_UINT) return ((u64)o.y * (host_row(t, m) / 8) + (u64)o.x) * 4; return (u64)o.z * host_slice(t, m) + (u64)((u32)o.y / t->bh) * host_row(t, m) + (u64)((u32)o.x / t->bw) * t->bytes; }
 static void buf_image(GCtx *g, int side, bool to_image, GTex *t, u32 m, u32 l, VkOffset3D o, VkExtent3D e, VkImageAspectFlags a, VkBuffer h, u64 off, u32 row_texels, u32 rows) {
     VkBufferImageCopy2 r = { VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2, NULL, off, row_texels, rows, { a, m, t->t.type == 3 ? 0 : l, 1 }, o, e }; VkCommandBuffer cb = cmd_at(g, side);
-    if (to_image) { VkCopyBufferToImageInfo2 i = { VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2, NULL, h, t->h, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r }; g->d->vkCmdCopyBufferToImage2(cb, &i); }
+    if (to_image) { VkCopyBufferToImageInfo2 i = { VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2, NULL, h, t->h, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r }; load_upload(g->d, cb, &i, t->t.fmt, t->bw, t->bh, t->bytes, g->d->family); }
     else { VkCopyImageToBufferInfo2 i = { VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2, NULL, t->h, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, h, 1, &r }; g->d->vkCmdCopyImageToBuffer2(cb, &i); }
 }
 static void use_src(GCtx *g, GTex *t, u32 m, u32 l, int side) { tex_use(g, t, m, 1, l, 1, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, S_XFER, VK_ACCESS_2_TRANSFER_READ_BIT, false, side); }
@@ -2157,7 +2157,7 @@ void gfx_copy_tex(GCtx *g, GTex *d, u32 dmip, u32 dlayer, VkOffset3D dat, GTex *
     VkImageLayout ls = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ld = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     if (same) { ls = ld = VK_IMAGE_LAYOUT_GENERAL; tex_use(g, d, dmip, 1, dlayer, 1, ls, S_XFER, VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT, true, side); } else { use_src(g, s, smip, slayer, side); use_dst(g, d, dmip, dlayer, side); }
     VkImageCopy2 r = { VK_STRUCTURE_TYPE_IMAGE_COPY_2, NULL, { d->aspect & s->aspect, smip, s->t.type == 3 ? 0 : slayer, 1 }, sat, { d->aspect & s->aspect, dmip, d->t.type == 3 ? 0 : dlayer, 1 }, dat, size };
-    VkCopyImageInfo2 i = { VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2, NULL, s->h, ls, d->h, ld, 1, &r }; g->d->vkCmdCopyImage2(cmd_at(g, side), &i);
+    VkCopyImageInfo2 i = { VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2, NULL, s->h, ls, d->h, ld, 1, &r }; load_copy(g->d, cmd_at(g, side), &i, d->t.fmt, d->bw, d->bh, d->bytes, g->d->family);
 }
 void gfx_update_tex(GCtx *g, GTex *d, u32 m, u32 layer, const VkOffset3D *at, const VkExtent3D *size, const void *p, u32 row, u32 slice) {
     if (!d || !p) return;

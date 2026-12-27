@@ -8,6 +8,7 @@
 //   fence của D3D12 (được phép đi lùi) suy từ số thứ tự lần nộp của làn đã báo nó. Wait trên fence chưa ai báo thì giữ việc lại trong danh sách của hàng đợi đó.
 #define _GNU_SOURCE
 #include "d3d_bc.h"
+#include "nap.h"
 #include "toi_uu.h"
 #include "canh.h"
 extern int screen_w, screen_h;
@@ -183,7 +184,7 @@ typedef struct { QHeap *q; u32 at,type; Res *part; } ActiveQuery;
 typedef struct Waiter { struct Waiter *next; u64 v, ev; _Atomic int *done; i64 from; } Waiter;
 typedef struct Fence { Com o; struct Fence *next; u64 value, sent; u32 flags; Waiter *wait; int lane; u64 at; } Fence; // lane, at: lần nộp đứng trước tín hiệu mới nhất
 typedef struct Bind { VkBuffer buf; VkImage img; u32 nb, no, ni; VkSparseMemoryBind *mem; VkSparseImageMemoryBind *tex; } Bind; // nb: ô của buffer, no: ô của phần mip gộp, ni: ô của ảnh
-typedef struct QOp { struct QOp *next; int kind; Fence *f; u64 v; Bind *bind; struct Hole *hole; u32 n; VkCommandBuffer cb[]; } QOp;
+typedef struct QOp { struct QOp *next; int kind; Fence *f; u64 v; Bind *bind; struct Hole *hole; u64 order; uint64_t *cost; u32 cursor, n; VkCommandBuffer cb[]; } QOp;
 enum { OP_RUN, OP_SIGNAL, OP_WAIT, OP_BIND, OP_HOLE }; // OP_HOLE: ExecuteIndirect phải đọc tham số bằng CPU ngay trước lúc chạy
 typedef struct Queue { Com o; SceneHistory *scene; u32 type; i32 prio; u32 flags, node; QOp *head, **tail; struct Queue *next; int lane; } Queue;
 typedef struct { struct Res *r; bool busy; u32 type; } Tmp;
@@ -213,7 +214,7 @@ typedef struct LibItem { struct LibItem *next; Pso *pso; Key key; u32 len; u16 n
 typedef struct Lib { Com o; LibItem *items; u8 *save; size_t save_n; } Lib;
 enum { LANES = 3 };
 typedef struct Done { struct Done *next; int lane; u64 at; Fence *f; u64 v; } Done;
-typedef struct Junk { struct Junk *next; u64 at[LANES]; int kind; u64 h; GpuMem mem; } Junk;
+typedef struct Junk { struct Junk *next; u64 order, at[LANES]; int kind; u64 h; GpuMem mem; } Junk;
 typedef struct Lane { // một dòng việc của GPU
     VkQueue q; u32 family; pthread_mutex_t *mu; VkSemaphore tl; u64 sent, seen, wait[LANES]; i64 idle_from; // wait: phải chờ làn kia tới đâu ở lần nộp kế tiếp. seen: chỗ GPU đã xong lần xem gần nhất
     VkCommandPool pool; struct { VkCommandBuffer cb; u64 at; } pro[64]; int pro_n; VkCommandBuffer full; pthread_t reaper; struct Device *dev; i64 sent_at[64];
@@ -241,6 +242,11 @@ struct Device {
     bool threaded, early, urgent, measuring;
     _Atomic bool lost;
     unsigned pending, threshold, queued_buffers;
+    LoadBudget load;
+    u64 order;
+    Junk *unstamped;
+    i64 load_deadline;
+    bool paced, deferred, drain_load;
     i64 queued_at, first_submit;
     u64 batches, buffers, full_count;
     _Atomic u64 execute_ns, close_ns, present_ns;
@@ -293,6 +299,10 @@ static void junk_add(Device *dev, int kind, u64 h, const GpuMem *m) { // hủy s
     Junk *j = calloc(1, sizeof *j); if (!j || (!h && !m)) { free(j); return; } j->kind = kind; j->h = h; if (m) { j->mem = *m; gpu_label(m, LOG_PENDING); atomic_fetch_add(&junk_n, 1); atomic_fetch_add(&junk_bytes, (i64)m->size); }
     LOCK(dev->mu); drain_submit(dev); for (int k = 0; k < dev->nlane; k++) j->at[k] = dev->lane[k].sent + (dev->held && !opt_on(OPT_MEM_JUNK));
     if (dev->threaded || opt_on(OPT_MEM_JUNK)) for (Queue *q = dev->queues; q; q = q->next) if (q->head) j->at[q->lane] = dev->lane[q->lane].sent + 1; // chỉ làn còn việc chưa nộp mới phải đợi thêm một lần: làn rảnh có khi rất lâu mới nộp tiếp, bắt đợi nó là giữ bộ nhớ vô cớ
+    if (dev->paced) {
+        j->order = dev->order;
+        if (!dev->unstamped) dev->unstamped = j;
+    }
     bool wake = !dev->junk && opt_on(OPT_MEM_DRAIN);
     *dev->junk_tail = j; dev->junk_tail = &j->next;
     if (wake) pthread_cond_broadcast(&dev->work);
@@ -341,6 +351,14 @@ static void drain_submit(Device *dev) {
         while (dev->pending) pthread_cond_wait(&dev->cv, &dev->mu);
     }
 }
+static void drain_copy(Device *dev) {
+    if (dev->paced) {
+        dev->drain_load = true;
+        if (dev->deferred && !dev->pending) dev->pending = 1;
+    }
+    drain_submit(dev);
+    dev->drain_load = false;
+}
 #include "ram_d12.inc"
 static void unit_tidy(Device *dev);
 _Atomic u64 d12_busy; // tổng ns GPU bận ở làn đồ hoạ, lệnh "frames" in ra
@@ -359,7 +377,18 @@ static void settle(Device *dev) { // xử lý mọi việc GPU đã xong. dev->m
         if (!ok) { if (dev->nlane == 1) break; p = &d->next; continue; }
         *p = d->next; if (!*p) dev->done_tail = p; if (!dev->lost) fence_set(d->f, d->v); any = true; com_unhold(d->f); free(d);
     }
-    for (Junk *j; (j = dev->junk);) { bool ok = true; for (int k = 0; k < dev->nlane; k++) ok &= j->at[k] <= dev->lane[k].seen; if (!ok && !dev->lost) break; dev->junk = j->next; if (!dev->junk) dev->junk_tail = &dev->junk; junk_free(dev, j); }
+    // Một Execute có thể trải nhiều lần nộp. Chỉ chốt timeline sau phần cuối.
+    if (dev->unstamped) {
+        u64 limit = dev->order;
+        if (!dev->lost) for (Queue *q = dev->queues; q; q = q->next)
+            if (q->head && q->head->order <= limit) limit = q->head->order - 1;
+        while (dev->unstamped && dev->unstamped->order <= limit) {
+            Junk *j = dev->unstamped;
+            for (int k = 0; k < dev->nlane; k++) j->at[k] = dev->lane[k].sent;
+            dev->unstamped = j->next;
+        }
+    }
+    for (Junk *j; (j = dev->junk) && j != dev->unstamped;) { bool ok = true; for (int k = 0; k < dev->nlane; k++) ok &= j->at[k] <= dev->lane[k].seen; if (!ok && !dev->lost) break; dev->junk = j->next; if (!dev->junk) dev->junk_tail = &dev->junk; junk_free(dev, j); }
     if (any) pthread_cond_broadcast(&dev->cv);
 }
 static void *reaper_main(void *p) {
@@ -448,6 +477,12 @@ static void record_ends(Device *dev) {
 static void pump(Device *dev) { // chạy việc của mọi hàng đợi tới khi ai cũng xong hoặc đang chờ. dev->mu đang giữ
     if (dev->nends) record_ends(dev);
     dev->held = 0;
+    dev->deferred = false;
+    // Không có Present (nạp màn, CPU đang đợi fence) vẫn phải tiến được.
+    if (dev->paced && now_ns() >= dev->load_deadline) {
+        dev->load = (LoadBudget){0};
+        dev->load_deadline = now_ns() + LOAD_TICK_NS;
+    }
     dev->pending = dev->queued_buffers = 0; dev->urgent = false;
     for (bool more = true; more;) {
         more = false;
@@ -464,7 +499,20 @@ static void pump(Device *dev) { // chạy việc của mọi hàng đợi tới 
             }
             if (o->kind == OP_WAIT && o->f->sent < o->v && o->f->value < o->v) break;
             if (o->kind == OP_RUN) { // các lần nộp liền nhau, không có tín hiệu ở giữa thì chương trình không phân biệt được: nộp một lần
-                u32 n = 0, k = 0; QOp *e = o; for (; e && e->kind == OP_RUN; e = e->next) { n += e->n; k++; if (!(dev->early || opt_on(OPT_SYNC_BATCH)) || (dev->early && n >= dev->threshold)) break; }
+                if (o->cost) {
+                    // Để nguyên đầu FIFO, kể cả Signal và Wait phía sau phần chưa nộp.
+                    u32 left = o->n - o->cursor;
+                    unsigned before = dev->load.lists;
+                    u32 take = dev->drain_load ? left : load_take(&dev->load, o->cost + o->cursor, left);
+                    if (take) submit(dev, ln, o->cb + o->cursor, take);
+                    if (!dev->lost && atomic_load_explicit(&ram_stats,memory_order_relaxed))
+                        load_peak(dev->load.lists,dev->load.lists-before);
+                    o->cursor += take;
+                    if (dev->lost) continue;
+                    if (take < left) { dev->deferred = true; break; }
+                    goto consumed;
+                }
+                u32 n = 0, k = 0; QOp *e = o; for (; e && !e->cost && e->kind == OP_RUN; e = e->next) { n += e->n; k++; if (!(dev->early || opt_on(OPT_SYNC_BATCH)) || (dev->early && n >= dev->threshold)) break; }
                 if (k > 1) { VkCommandBuffer *all = malloc((n + 1) * sizeof *all); if (all) { n = 0; for (u32 i = 0; i < k; i++) { QOp *x = q->head; memcpy(all + n, x->cb, x->n * sizeof *all); n += x->n; q->head = x->next; free(x); } if (!q->head) q->tail = &q->head; submit(dev, ln, all, n); free(all); opt_count(OPT_SYNC_BATCH, k - 1); more = true; continue; } }
                 submit(dev, ln, o->cb, o->n);
             }
@@ -477,13 +525,14 @@ static void pump(Device *dev) { // chạy việc của mọi hàng đợi tới 
                 for (int k = 0; k < dev->nlane && d; k++) if (ln->wait[k] > dev->lane[k].seen && (k != q->lane || ln->wait[k] < ln->sent)) { submit(dev, ln, NULL, 0); d->at = o->f->at = ln->sent; } // Wait rồi Signal mà không có việc ở giữa: tín hiệu vẫn phải sau làn kia
             }
             if (o->kind == OP_WAIT) { if (o->f->lane != q->lane && o->f->sent >= o->v) ln->wait[o->f->lane] = MAX(ln->wait[o->f->lane], o->f->at); com_unhold(o->f); }
+consumed:
             q->head = o->next; if (!q->head) q->tail = &q->head; free(o); more = true;
         }
     }
     unit_tidy(dev); settle(dev); pthread_cond_broadcast(&dev->work); pthread_cond_broadcast(&dev->cv);
 }
 static void flush_submit(Device *dev) {
-    if (dev->threaded) drain_submit(dev);
+    if (dev->threaded) drain_copy(dev);
     else pump(dev);
 }
 // Tín hiệu CPU có thể mở một hàng đang kẹt dù không còn lệnh mới.
@@ -500,7 +549,15 @@ static void *submit_main(void *arg) {
     sigset_t all; sigfillset(&all); pthread_sigmask(SIG_BLOCK, &all, NULL);
     LOCK(dev->mu);
     for (;;) {
-        while (!dev->pending) pthread_cond_wait(&dev->dispatch, &dev->mu);
+        while (!dev->pending) {
+            if (!dev->deferred) pthread_cond_wait(&dev->dispatch, &dev->mu);
+            else {
+                i64 end = dev->load_deadline;
+                if (now_ns() >= end) break;
+                struct timespec t = {end / 1000000000, end % 1000000000};
+                pthread_cond_timedwait(&dev->dispatch, &dev->mu, &t);
+            }
+        }
         // Chỉ gom khi mọi làn có việc mới đều còn bận.
         if (dev->early && !dev->urgent && dev->queued_buffers < dev->threshold) {
             bool busy = true;
@@ -527,7 +584,7 @@ static void dispatch_init(Device *dev) {
     long n = limit ? strtol(limit, NULL, 10) : 0;
     dev->threshold = n > 0 && n <= DISPATCH_MAX ? (unsigned)n : 8;
     if (dev->measuring) dev->window = dev->frame_start = now_ns();
-    if (!dev->early && !opt_on(OPT_GPU_THREAD)) return;
+    if (!dev->early && !opt_on(OPT_GPU_THREAD) && !opt_on(OPT_GPU_SMOOTH)) return;
     pthread_condattr_t attr;
     if (pthread_condattr_init(&attr)) return;
     int err = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
@@ -538,6 +595,8 @@ static void dispatch_init(Device *dev) {
     if (!pthread_create(&thread, NULL, submit_main, dev)) {
         pthread_detach(thread);
         dev->threaded = true;
+        dev->paced = opt_on(OPT_GPU_SMOOTH);
+        if (dev->paced) dev->load_deadline = now_ns() + LOAD_IDLE_NS;
         dev->record = opt_on(OPT_GPU_THREAD);
     } else pthread_cond_destroy(&dev->dispatch);
 }
@@ -550,6 +609,7 @@ static void dispatch_reserve(Device *dev) {
     drain_submit(dev);
 }
 static void dispatch_append(Device *dev, Queue *q, QOp *o) {
+    if (dev->paced) o->order = ++dev->order;
     *q->tail = o;
     q->tail = &o->next;
     if (!dev->threaded) return;
@@ -1622,6 +1682,7 @@ typedef struct List {
     bool area, narrow; DrawArea planned;
     struct { VkRect2D sc[16]; u32 n; } clips[8];
     bool stats, tile; TileStats tally;
+    u64 load_pixels;
     u32 previous[8], source[8], prev_w, prev_h; u64 stored[10]; u32 saved_id[10]; bool counted;
     u64 vet_draw;
     struct { int op; u64 a[8]; } draws[8]; u32 ndraw;
@@ -2546,7 +2607,11 @@ static void copy_buf(List *l, Res *d, u64 doff, Res *s, u64 soff, u64 n) {
 }
 F(cl_CopyBufferRegion) { DIRECT; copy_buf(L, ready_res(P(void, 1)), arg(c, 2), ready_res(P(void, 3)), arg(c, 4), arg(c, 5)); return 0; }
 static bool plane_foot(const Res *r, u32 sub, const DxFmt *f, u32 *bytes) { VkImageAspectFlags a = sub_layers(r, sub).aspectMask; if (a == VK_IMAGE_ASPECT_STENCIL_BIT) { *bytes = 1; return true; } if (a == VK_IMAGE_ASPECT_DEPTH_BIT) { *bytes = r->fmt == VK_FORMAT_D16_UNORM ? 2 : 4; return true; } *bytes = f->bytes; return f->bytes != 0; }
+static u32 list_family(List *l) {
+    return l->o.dev->lane[l->o.dev->lane_of[l->type & 3]].family;
+}
 static void copy_img(List *l, Res *d, u32 ds, VkOffset3D at, Res *s, u32 ss, VkOffset3D from, VkExtent3D x) {
+    if (l->type == 3) l->load_pixels += (u64)x.width * x.height * x.depth;
     detail_touch(s, 2); detail_touch(d, 1);
     VKL; VkImageCopy2 r = VKS(VkImageCopy2, IMAGE_COPY_2), .srcSubresource = sub_layers(s, ss), .dstSubresource = sub_layers(d, ds), .srcOffset = from, .dstOffset = at, .extent = x };
     if (r.srcSubresource.aspectMask != r.dstSubresource.aspectMask) { // Vulkan không cho chép thẳng giữa màu và chiều sâu: đi qua một buffer tạm
@@ -2554,9 +2619,9 @@ static void copy_img(List *l, Res *d, u32 ds, VkOffset3D at, Res *s, u32 ss, VkO
         Res *t = tmp_get(l, (u64)x.width * x.height * x.depth * bs, 1); if (!t) return;
         VkBufferImageCopy2 q = VKS(VkBufferImageCopy2, BUFFER_IMAGE_COPY_2), .imageSubresource = r.srcSubresource, .imageOffset = from, .imageExtent = x }; VkCopyImageToBufferInfo2 o = VKS(VkCopyImageToBufferInfo2, COPY_IMAGE_TO_BUFFER_INFO_2), .srcImage = s->img, .srcImageLayout = VK_IMAGE_LAYOUT_GENERAL, .dstBuffer = t->buf, .regionCount = 1, .pRegions = &q }; v->vkCmdCopyImageToBuffer2(l->cb, &o);
         mem_barrier(l, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT); q.imageSubresource = r.dstSubresource; q.imageOffset = at;
-        VkCopyBufferToImageInfo2 e = VKS(VkCopyBufferToImageInfo2, COPY_BUFFER_TO_IMAGE_INFO_2), .srcBuffer = t->buf, .dstImage = d->img, .dstImageLayout = VK_IMAGE_LAYOUT_GENERAL, .regionCount = 1, .pRegions = &q }; v->vkCmdCopyBufferToImage2(l->cb, &e); return;
+        VkCopyBufferToImageInfo2 e = VKS(VkCopyBufferToImageInfo2, COPY_BUFFER_TO_IMAGE_INFO_2), .srcBuffer = t->buf, .dstImage = d->img, .dstImageLayout = VK_IMAGE_LAYOUT_GENERAL, .regionCount = 1, .pRegions = &q }; load_upload(v,l->cb,&e,d->fmt,1,1,bd,list_family(l)); return;
     }
-    VkCopyImageInfo2 i = VKS(VkCopyImageInfo2, COPY_IMAGE_INFO_2), .srcImage = s->img, .srcImageLayout = VK_IMAGE_LAYOUT_GENERAL, .dstImage = d->img, .dstImageLayout = VK_IMAGE_LAYOUT_GENERAL, .regionCount = 1, .pRegions = &r }; v->vkCmdCopyImage2(l->cb, &i);
+    VkCopyImageInfo2 i = VKS(VkCopyImageInfo2, COPY_IMAGE_INFO_2), .srcImage = s->img, .srcImageLayout = VK_IMAGE_LAYOUT_GENERAL, .dstImage = d->img, .dstImageLayout = VK_IMAGE_LAYOUT_GENERAL, .regionCount = 1, .pRegions = &r }; load_copy(v,l->cb,&i,d->fmt,MAX(d->f->bw,1u),MAX(d->f->bh,1u),d->f->bytes,list_family(l));
 }
 static bool scene_copy12(SceneList *s, Res *dst, Res *src, VkOffset3D to, VkOffset3D from, VkExtent3D size) {
     if (s->copy_src || s->readback || dst == src || !src->img || !dst->img ||
@@ -2601,6 +2666,7 @@ F(cl_CopyTextureRegion) {
     if ((u32)io.x >= mx.width || (u32)io.y >= mx.height || (u32)io.z >= mx.depth) return 0;
     size.width = MIN(size.width, mx.width - (u32)io.x); size.height = MIN(size.height, mx.height - (u32)io.y); size.depth = MIN(size.depth, mx.depth - (u32)io.z); if (!size.width || !size.height || !size.depth) return 0;
     u32 rows = (size.height + bh - 1) / bh, slice = f->pitch * ((f->h + bh - 1) / bh); u64 end = bo + (u64)(size.depth - 1) * slice + (u64)(rows - 1) * f->pitch + (u64)((size.width + bw - 1) / bw) * bytes; if (end > buf->d.w || f->pitch / bytes * bw < size.width) { warn("CopyTextureRegion ra ngoài buffer"); return 0; }
+    if (up && l->type == 3) l->load_pixels += (u64)size.width * size.height * size.depth;
     detail_touch(img, up ? 1 : 2);
     xfer(l, dr); VkBufferImageCopy2 r = VKS(VkBufferImageCopy2, BUFFER_IMAGE_COPY_2), .bufferOffset = bo, .bufferRowLength = f->pitch / bytes * bw, .bufferImageHeight = (u32)MAX(align_up(f->h, bh), align_up(size.height, bh)), .imageSubresource = sub_layers(img, it->u.sub), .imageOffset = io, .imageExtent = size };
     if (eligible && !up && !l->scene->readback && !it->u.sub &&
@@ -2610,7 +2676,7 @@ F(cl_CopyTextureRegion) {
         trace->region = r; trace->destination = buf->buf; trace->readback = img;
         trace->after = trace->log.n;
     }
-    if (up) { VkCopyBufferToImageInfo2 i = VKS(VkCopyBufferToImageInfo2, COPY_BUFFER_TO_IMAGE_INFO_2), .srcBuffer = buf->buf, .dstImage = img->img, .dstImageLayout = VK_IMAGE_LAYOUT_GENERAL, .regionCount = 1, .pRegions = &r }; v->vkCmdCopyBufferToImage2(l->cb, &i); }
+    if (up) { VkCopyBufferToImageInfo2 i = VKS(VkCopyBufferToImageInfo2, COPY_BUFFER_TO_IMAGE_INFO_2), .srcBuffer = buf->buf, .dstImage = img->img, .dstImageLayout = VK_IMAGE_LAYOUT_GENERAL, .regionCount = 1, .pRegions = &r }; load_upload(v, l->cb, &i, img->fmt, bw, bh, bytes, list_family(l)); }
     else { VkCopyImageToBufferInfo2 i = VKS(VkCopyImageToBufferInfo2, COPY_IMAGE_TO_BUFFER_INFO_2), .srcImage = img->img, .srcImageLayout = VK_IMAGE_LAYOUT_GENERAL, .dstBuffer = buf->buf, .regionCount = 1, .pRegions = &r }; v->vkCmdCopyImageToBuffer2(l->cb, &i); }
     return 0;
 }
@@ -2888,6 +2954,7 @@ static u32 list_open(List *l, Alloc *a, Pso *pso) {
     l->area = opt_on(OPT_GPU_AREA) && l->o.dev->d->area_grid;
     l->planned = (DrawArea){ 0 }; l->narrow = false;
     l->stats = l->o.dev->stats; l->tile = opt_on(OPT_GPU_TILE);
+    l->load_pixels = 0;
     if (l->stats) { l->prev_w = l->prev_h = 0; l->tally = (TileStats){ 0 }; memset(l->previous, 0, sizeof l->previous); memset(l->stored, 0, sizeof l->stored); }
     // Ghi theo thứ tự API, tránh dời clear qua draw đang hoãn.
     if (l->scene) l->area = l->tile = l->joinable = false;
@@ -2998,7 +3065,7 @@ static u32 sub_move(Res *r, u32 sub, const Box *b, u8 *p, u32 row, u32 slice, bo
     Lane *ln = &dev->lane[0]; bc_lane(0); LOCK(dev->mu); flush_submit(dev); VkCommandBufferAllocateInfo a = VKS(VkCommandBufferAllocateInfo, COMMAND_BUFFER_ALLOCATE_INFO), .commandPool = ln->pool, .commandBufferCount = 1 }; VkCommandBuffer cb; bool ok = !v->vkAllocateCommandBuffers(v->h, &a, &cb); u64 at = 0;
     if (ok) {
         VkCommandBufferBeginInfo bi = VKS(VkCommandBufferBeginInfo, COMMAND_BUFFER_BEGIN_INFO) }; v->vkBeginCommandBuffer(cb, &bi); VkBufferImageCopy2 q = VKS(VkBufferImageCopy2, BUFFER_IMAGE_COPY_2), .bufferRowLength = nx * bw, .bufferImageHeight = ny * bh, .imageSubresource = sub_layers(r, sub), .imageOffset = { (i32)b->l, (i32)b->t, (i32)b->f }, .imageExtent = { MIN(w, x.width - b->l), MIN(h, x.height - b->t), d } };
-        if (write) { VkCopyBufferToImageInfo2 i = VKS(VkCopyBufferToImageInfo2, COPY_BUFFER_TO_IMAGE_INFO_2), .srcBuffer = t->buf, .dstImage = r->img, .dstImageLayout = VK_IMAGE_LAYOUT_GENERAL, .regionCount = 1, .pRegions = &q }; v->vkCmdCopyBufferToImage2(cb, &i); }
+        if (write) { VkCopyBufferToImageInfo2 i = VKS(VkCopyBufferToImageInfo2, COPY_BUFFER_TO_IMAGE_INFO_2), .srcBuffer = t->buf, .dstImage = r->img, .dstImageLayout = VK_IMAGE_LAYOUT_GENERAL, .regionCount = 1, .pRegions = &q }; load_upload(v,cb,&i,r->fmt,bw,bh,bytes,v->family); }
         else { VkCopyImageToBufferInfo2 i = VKS(VkCopyImageToBufferInfo2, COPY_IMAGE_TO_BUFFER_INFO_2), .srcImage = r->img, .srcImageLayout = VK_IMAGE_LAYOUT_GENERAL, .dstBuffer = t->buf, .regionCount = 1, .pRegions = &q }; v->vkCmdCopyImageToBuffer2(cb, &i); }
         full_barrier(v, cb); v->vkEndCommandBuffer(cb); submit(dev, ln, &cb, 1); at = ln->sent;
     }
@@ -3077,7 +3144,10 @@ F(cl_CopyTiles) {
         VkSparseImageMemoryBind w; if (!tile_where(r, i, &w, &x)) { warn("CopyTiles với phần mip gộp: Windows cũng không cho"); continue; } xfer(l, in ? r : b);
         VkBufferImageCopy2 q = VKS(VkBufferImageCopy2, BUFFER_IMAGE_COPY_2), .bufferOffset = bo, .bufferRowLength = r->tiles->w, .bufferImageHeight = r->tiles->h, .imageSubresource = { w.subresource.aspectMask, w.subresource.mipLevel, w.subresource.arrayLayer, 1 }, .imageOffset = w.offset, .imageExtent = w.extent };
         detail_touch(r, in ? 1 : 2);
-        if (in) { VkCopyBufferToImageInfo2 e = VKS(VkCopyBufferToImageInfo2, COPY_BUFFER_TO_IMAGE_INFO_2), .srcBuffer = b->buf, .dstImage = r->img, .dstImageLayout = VK_IMAGE_LAYOUT_GENERAL, .regionCount = 1, .pRegions = &q }; v->vkCmdCopyBufferToImage2(l->cb, &e); }
+        if (in) { VkCopyBufferToImageInfo2 e = VKS(VkCopyBufferToImageInfo2, COPY_BUFFER_TO_IMAGE_INFO_2), .srcBuffer = b->buf, .dstImage = r->img, .dstImageLayout = VK_IMAGE_LAYOUT_GENERAL, .regionCount = 1, .pRegions = &q }; 
+            if (l->type == 3) l->load_pixels += (u64)w.extent.width * w.extent.height * w.extent.depth;
+            load_upload(v,l->cb,&e,r->fmt,MAX(r->f->bw,1u),MAX(r->f->bh,1u),r->f->bytes,list_family(l));
+        }
         else { VkCopyImageToBufferInfo2 e = VKS(VkCopyImageToBufferInfo2, COPY_IMAGE_TO_BUFFER_INFO_2), .srcImage = r->img, .srcImageLayout = VK_IMAGE_LAYOUT_GENERAL, .dstBuffer = b->buf, .regionCount = 1, .pRegions = &q }; v->vkCmdCopyImageToBuffer2(l->cb, &e); }
     }
     return 0;
@@ -3129,7 +3199,12 @@ static void scene_batch12(Queue *q, QOp *op, void **lists, u32 count) {
 }
 F(execute_body) {
     List *prev = NULL; bool resumed = false;
-    Queue *q = P(Queue, 0); void **p = P(void *, 2); u32 n = U32(1); if (!p || !n || n > 65536) return 0; QOp *o = calloc(1, sizeof *o + 2ul * n * sizeof(VkCommandBuffer)); if (!o) return 0; o->kind = OP_RUN;
+    Queue *q = P(Queue, 0); void **p = P(void *, 2); u32 n = U32(1); if (!p || !n || n > 65536) return 0;
+    bool pace = q->type == 3 && q->o.dev->paced;
+    QOp *o = calloc(1, sizeof *o + 2ul * n * (sizeof(VkCommandBuffer) + (pace ? sizeof(uint64_t) : 0)));
+    if (!o) return 0;
+    o->kind = OP_RUN;
+    if (pace) o->cost = (uint64_t *)(o->cb + 2ul * n);
     for (u32 i = 0; i < n; i++) { List *l = as(p[i], K_LIST); if (!l || l->open || l->bundle || !l->cb || l->bad) { warn("ExecuteCommandLists: danh sách chưa đóng hoặc hỏng"); prev = NULL; continue; } 
         if (l->stats) {
             Device *dev = q->o.dev; LOCK(dev->mu); TileStats *f = &dev->frame;
@@ -3138,6 +3213,8 @@ F(execute_body) {
             f->can_load += l->tally.can_load; f->can_store += l->tally.can_store;
             f->skip_load += l->tally.skip_load; f->skip_store += l->tally.skip_store; UNLOCK(dev->mu);
         }
+        if (l->front || l->hole || l->suspend_cb) o->cost = NULL;
+        if (o->cost) o->cost[o->n] = l->load_pixels;
         if (l->front) o->cb[o->n++] = l->front;
         for (Hole *h = l->hole; h; h = h->next) {
             QOp *e = calloc(1, sizeof *e), *m = calloc(1, sizeof *m + 2ul * n * sizeof(VkCommandBuffer)); if (!e || !m) { free(e); free(m); break; }
@@ -3543,7 +3620,14 @@ static void report_frame(Device *dev, i64 start, i64 first) {
 }
 static u32 pr_present(void *device, void *backbuffer, Swap *s, int interval, u32 flags UNUSED) {
     Queue *q = as(device, K_QUEUE); Res *r = as(backbuffer, K_RES); if (!q || !r || !r->img) return DXGI_ERROR_INVALID_CALL; Device *dev = q->o.dev; i64 start = main_start(dev); MARK("trinh: vao", interval, 0);
-    LOCK(dev->mu); flush_submit(dev); while (q->head && !dev->lost) pthread_cond_wait(&dev->cv, &dev->mu); if (dev->lost) { UNLOCK(dev->mu); return DXGI_ERROR_DEVICE_REMOVED; } Lane *ln = &dev->lane[q->lane]; bool need = r->fresh; for (int k = 0; k < LANES; k++) need |= ln->wait[k] != 0; if (need) submit(dev, ln, NULL, 0); if (dev->lost) { UNLOCK(dev->mu); return DXGI_ERROR_DEVICE_REMOVED; } i64 first = dev->first_submit; dev->first_submit = 0; u64 busy = dev->busy_ns; dev->busy_ns = 0;
+    LOCK(dev->mu);
+    if (dev->paced) {
+        drain_submit(dev);
+        // Nếu chính Present đang chờ, không thể trông vào khung kế để mở hàng.
+        if (q->head && dev->deferred) drain_copy(dev);
+    } else flush_submit(dev);
+    while (q->head && !dev->lost) pthread_cond_wait(&dev->cv, &dev->mu);
+    if (dev->lost) { UNLOCK(dev->mu); return DXGI_ERROR_DEVICE_REMOVED; } Lane *ln = &dev->lane[q->lane]; bool need = r->fresh; for (int k = 0; k < LANES; k++) need |= ln->wait[k] != 0; if (need) submit(dev, ln, NULL, 0); if (dev->lost) { UNLOCK(dev->mu); return DXGI_ERROR_DEVICE_REMOVED; } i64 first = dev->first_submit; dev->first_submit = 0; u64 busy = dev->busy_ns; dev->busy_ns = 0;
     TileStats f = { 0 }; u64 frame = 0;
     SceneReport report = {0};
     bool filtered = q->scene && q->scene->filtered == r->serial;
@@ -3555,7 +3639,7 @@ static u32 pr_present(void *device, void *backbuffer, Swap *s, int interval, u32
     if (dev->stats) { f = dev->frame; dev->frame = (TileStats){ 0 }; frame = ++dev->frames; }
     UNLOCK(dev->mu); if (busy) frame_gpu_busy(busy); // việc của hàng đợi phải vào GPU trước khi đưa ảnh ra
     if (report.plan.reason) scene_report(report,"D12");
-    if (dev->stats) {
+    if (dev->stats && frame % 60 == 0) {
         u64 passes = 0; for (int k = 0; k < CUT_N; k++) passes += f.cuts[k];
         fprintf(stderr, "tile frame=%llu pass=%llu barrier=%llu target=%llu copy=%llu dispatch=%llu query=%llu other=%llu LOAD_MB=%.3f STORE_MB=%.3f skip_LOAD=%llu skip_STORE=%llu can_LOAD=%llu can_STORE=%llu local_read=%llu\n",
             (unsigned long long)frame, (unsigned long long)passes, (unsigned long long)f.cuts[0], (unsigned long long)f.cuts[1],
@@ -3566,6 +3650,14 @@ static u32 pr_present(void *device, void *backbuffer, Swap *s, int interval, u32
     if (filtered) swap_filtered(s,true);
     detail_touch(r, 2);
     MARK("trinh: hang doi rong", busy / 1000, 0); const u32 e = swap_present_image(s, r->img, VK_IMAGE_LAYOUT_GENERAL, r->fmt, (u32)r->d.w, r->d.h, interval, !(r->d.flags & 8), r->d.samples); if (filtered) swap_filtered(s,false); MARK("trinh: ra", e, 0); if (e == DXGI_ERROR_DEVICE_REMOVED) { LOCK(dev->mu); device_lost(dev); resume_queues(dev); UNLOCK(dev->mu); }
+    if (dev->paced && e != DXGI_ERROR_DEVICE_REMOVED) {
+        // Đưa khung cũ vào hàng trước khi cấp hạn mức mới.
+        LOCK(dev->mu);
+        dev->load = (LoadBudget){0};
+        dev->load_deadline = now_ns() + LOAD_IDLE_NS;
+        if (dev->deferred) resume_queues(dev);
+        UNLOCK(dev->mu);
+    }
     if (dev->measuring) report_frame(dev, start, first);
     return e;
 }

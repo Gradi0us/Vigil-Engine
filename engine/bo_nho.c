@@ -665,6 +665,7 @@ void timing_read(double out[4]) {
 }
 extern void dvk_buffer_report(FILE *) __attribute__((weak));
 extern void d12_detail(FILE *) __attribute__((weak));
+extern void load_report(FILE *) __attribute__((weak));
 extern void bc_file_report(FILE *) __attribute__((weak));
 void ram_detail(FILE *out) {
     if (dvk_buffer_report) dvk_buffer_report(out);
@@ -706,6 +707,7 @@ static void *ram_main(void *unused) {
     (void)unused;
     prctl(PR_SET_NAME, "vg-ram"); tidier = true;
     prctl(PR_SET_TIMERSLACK, 1000ul); // các lần nghỉ giữa hai miếng chỉ vài chục µs
+    i64 load_at = now_ms() + 1000;
     i64 report = 0, trimmed = 0, tidied = now_ms(), had_at = 0; u64 had = 0;
     for (;;) {
         RamInfo s; u32 b = atomic_load(&bell);
@@ -717,6 +719,10 @@ static void *ram_main(void *unused) {
         }
         if (ram_limit()) (void)ram_gpu();
         if (dxgi_budget_poll && (opt_on(OPT_MEM_ROOM) || ram_limit())) dxgi_budget_poll();
+        if (atomic_load(&ram_stats) && t >= load_at && load_report) {
+            load_report(stderr);
+            do { load_at += 1000; } while (load_at <= t);
+        }
         if (atomic_load(&ram_stats) && t >= report) {
             static i64 detail_at;
             ram_line(stderr);
@@ -735,6 +741,11 @@ static void *ram_main(void *unused) {
         if (atomic_exchange(&burst, false) && opt_on(OPT_MEM_COLD) && ahead_on()) ahead_step(&s);
         if (opt_on(OPT_MEM_COLD) && ahead_on() && s.swap_total > s.swap_free) atomic_store(&watch_faults, true); // có thứ ở swap rồi thì mỗi khung mới cần đếm lỗi trang
         bool quick = s.avail + s.total / 20 < had; i64 ms = level || quick ? 250 : 1000; /* RAM đang tụt nhanh thì đừng ngủ cả giây */ struct timespec d = { ms / 1000, ms % 1000 * 1000000 };
+        if (atomic_load(&ram_stats) && load_report) {
+            i64 left = load_at - now_ms();
+            if (left < 1) left = 1;
+            if (left < ms) d = (struct timespec){0, left * 1000000};
+        }
         if (sample) { had = s.avail; had_at = t; }
         piece_done(now_ns());
         syscall(SYS_futex, &bell, FUTEX_WAIT_PRIVATE, b, &d, NULL, 0);
