@@ -10,6 +10,7 @@ _Atomic u8 vg_opt[OPT_COUNT];
 #include <string.h>
 #include <sys/file.h>
 #include <sys/statvfs.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 enum { DISK_CHUNK = 2 << 20, DISK_SLOTS = 2 };
@@ -18,11 +19,11 @@ static int disk_fd, disk_log;
 static bool disk_buffered = true;
 static _Atomic u64 disk_wrote;
 RamPageStats ram_pages;
-static u64 space;
+static u64 space, unit = 4096;
 static int space_left(int fd, struct statvfs *v) {
     if (fd != disk_fd) return -1;
-    v->f_frsize = 4096;
-    v->f_bavail = space / 4096;
+    v->f_frsize = unit;
+    v->f_bavail = space / unit;
     return 0;
 }
 #define fstatvfs space_left
@@ -105,6 +106,35 @@ int main(int argc, char **argv) {
     full[now%61].minute -= 61;
     if (pwrite(disk_log,full,sizeof full,0) != (ssize_t)sizeof full || !disk_quota(4096) ||
         ram_pages.exhausted || ram_pages.quota != 4096) return 15;
+    if (ftruncate(disk_log,3) || disk_quota(1)) return 24;
+    full[now%61] = (DiskMinute){now+61,4096};
+    if (pwrite(disk_log,full,sizeof full,0) != (ssize_t)sizeof full || disk_quota(1)) return 25;
+    if (ftruncate(disk_log,0)) return 26;
+    for (unit=4096;unit<=16384;unit*=4) {
+        for (unsigned buffered=0;buffered<2;buffered++) {
+            disk_buffered=buffered;
+            space=((buffered?2ull:3ull)<<30)+DISK_CHUNK;
+            if (!disk_quota(DISK_CHUNK) || disk_quota(DISK_CHUNK+1)) return 27;
+        }
+    }
+    unit=4096;
+    char path[]="/tmp/vigil-odia-XXXXXX";
+    int shared=mkstemp(path),other=open(path,O_RDWR);
+    if (shared<0 || other<0 || unlink(path)) return 28;
+    disk_log=other;
+    if (flock(shared,LOCK_EX) || disk_quota(4096) || !disk_busy || flock(shared,LOCK_UN)) return 29;
+    full[now%61]=(DiskMinute){now,disk_limit-4096};
+    if (pwrite(shared,full,sizeof full,0)!=(ssize_t)sizeof full) return 30;
+    pid_t child=fork();
+    if (child<0) return 31;
+    buf[4097]=41;
+    if (!child) _exit(disk_store(0,buf)?0:1);
+    int status;
+    if (waitpid(child,&status,0)!=child || !WIFEXITED(status) || WEXITSTATUS(status)) return 32;
+    disk_log=shared;
+    buf[4097]=42;
+    if (disk_store(0,buf) || disk_busy || pread(disk_fd,check,sizeof check,0)!=DISK_CHUNK || check[4097]!=41) return 33;
+    close(shared); close(other);
     fclose(file);
     fclose(logfile);
     return 0;

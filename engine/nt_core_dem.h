@@ -276,7 +276,7 @@ static void *disk_manage(int map, u8 *copy) {
                 for (int wait = 0; wait < 100 && !ram_gap(); wait++) usleep(300);
                 if (!ram_gap()) break;
                 int k = disk_move(pick[i].at, copy);
-                if (k < 0) { pause = disk_sec() + 5; break; }
+                if (k < 0) { if (k != -2) pause = disk_sec() + 5; break; }
                 budget -= DISK_CHUNK;
                 if (k) sent += DISK_CHUNK;
                 if (early && disk_batch >= 16) disk_flush();

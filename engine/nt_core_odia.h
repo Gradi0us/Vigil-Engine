@@ -42,7 +42,7 @@ static int disk_move(u64 at, u8 *copy) {
     if (slot < 0) return -1;
     if (syscall(SYS_process_vm_readv, getpid(), &to, 1, &from, 1, 0) != DISK_CHUNK) return 0; // không đọc thẳng: vùng có thể vừa bị trả
     const bool blank = !copy[0] && !memcmp(copy, copy + 1, DISK_CHUNK - 1);
-    if (!blank && !disk_store(slot, copy)) return -1;
+    if (!blank && !disk_store(slot, copy)) return disk_busy ? -2 : -1;
     if (!blank && opt_on(OPT_MEM_REWRITE))
         atomic_fetch_add(old < 0 ? &ram_pages.fresh : &ram_pages.rewrite, 1);
     // Ghi có thể qua hết khe. Chờ khe mới trước khi khóa ghi, chưa giữ vm_mu.
@@ -101,20 +101,37 @@ static void *disk_main(void *unused UNUSED) {
     snprintf(p, sizeof p, "%s/.vigil/odia.gio", vg_root); disk_log = open(p, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     disk_max = (u32)(ram_page_size() / DISK_CHUNK);
     if (disk_buffered && disk_fd >= 0) {
-        if (ftruncate(disk_fd, (off_t)ram_page_size())) return NULL;
+        if (ftruncate(disk_fd, (off_t)ram_page_size())) goto startup_failed;
         disk_view = mmap(NULL, ram_page_size(), PROT_NONE, MAP_SHARED, disk_fd, 0);
-        if (disk_view == MAP_FAILED) return NULL;
+        if (disk_view == MAP_FAILED) goto startup_failed;
     }
     if (disk_fd >= 0 && disk_log >= 0) copy = mmap(NULL, DISK_CHUNK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (copy == MAP_FAILED) { log_api("mem.odia: không mở được tệp trong %s/.vigil", vg_root); return NULL; }
+    if (copy == MAP_FAILED) goto startup_failed;
     if (opt_on(OPT_MEM_QUOTA)) disk_quota(0);
     if (disk_buffered) return disk_manage(map, copy);
     for (u32 rest = 250;;) {
-        ram_info(&m); u32 got = 0; bool full = false;
+        ram_info(&m); u32 got = 0; bool full = false, busy = false;
         if (opt_on(OPT_MEM_DISK) && (disk_try || m.avail < m.total / 2)) for (u64 at = 0x10000; (at = disk_next(at)) && !full && opt_on(OPT_MEM_DISK); at += DISK_CHUNK)
-            if (disk_cold(map, at)) { int k = disk_move(at, copy); full = k < 0; if (k > 0) { got++; usleep(disk_try ? 200 : m.avail < m.total / 4 ? 3000 : 20000); if (!(got & 63)) ram_info(&m); } }
-        rest = full ? 10000 : got ? 250 : rest < 8000 ? rest * 2 : rest; usleep((disk_try ? 5 : rest) * 1000);
+            if (disk_cold(map, at)) {
+                int k = disk_move(at, copy); full = k < 0; busy = k == -2;
+                if (k > 0) {
+                    got++; usleep(disk_try ? 200 : m.avail < m.total / 4 ? 3000 : 20000);
+                    if (!(got & 63)) {
+                        ram_info(&m);
+                        if (!disk_try && m.avail >= m.total / 2) break;
+                    }
+                }
+            }
+        rest = busy ? 250 : full ? 10000 : got ? 250 : rest < 8000 ? rest * 2 : rest; usleep((disk_try ? 5 : rest) * 1000);
     }
+startup_failed:
+    log_api("mem.odia: không mở được tệp trong %s/.vigil", vg_root);
+    if (disk_view && disk_view != MAP_FAILED) munmap(disk_view, ram_page_size());
+    disk_view = NULL;
+    if (map >= 0) close(map);
+    if (disk_fd >= 0) close(disk_fd);
+    if (disk_log >= 0) close(disk_log);
+    disk_fd = disk_log = -1;
     return NULL;
 }
 static void disk_start(void) {
