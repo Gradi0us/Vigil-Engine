@@ -168,10 +168,10 @@ void optics_frame(OpticsAuto *a, double gpu_ms, bool generated, bool compiled);
     X(CPU_INLINELOCK,"cpu.khoathang", 0, 0, "dịch tại chỗ gọi khóa qua IAT") \
     X(GPU_BC_COLD, "gpu.bcnguoi",  0, 0, "giữ BC gốc trong RAM thường tới khi sửa hoặc chép giữa hai ảnh") \
     X(CPU_IAT, "cpu.iat", 0, 0, "đoán đích gọi qua ô nhập lệch hàng") \
-    X(GPU_CHEAP, "gpu.nenre", 0, 0, "bỏ phép tính thừa khi nén ASTC") \
-    X(MEM_PREPARE, "mem.dontruoc", 0, 0, "dọn lúc rảnh theo mức tăng RAM của chương trình") \
-    X(MEM_YIELD, "mem.nhuongdot", 0, 0, "nhường băng thông swap lúc nghẽn") \
-    X(MEM_PROTECT, "mem.giunong", 0, 0, "ưu tiên thu hồi trang đã thăm dò nguội")
+    X(GPU_CHEAP, "gpu.nenre", 1, 0, "bỏ phép tính thừa khi nén ASTC") \
+    X(MEM_PREPARE, "mem.dontruoc", 1, 0, "dọn lúc rảnh theo mức tăng RAM của chương trình") \
+    X(MEM_YIELD, "mem.nhuongdot", 1, 0, "nhường băng thông swap lúc nghẽn") \
+    X(MEM_PROTECT, "mem.giunong", 1, 0, "ưu tiên thu hồi trang đã thăm dò nguội")
 enum {
 #define X(id, name, def, live, what) OPT_##id,
     OPTS(X)
