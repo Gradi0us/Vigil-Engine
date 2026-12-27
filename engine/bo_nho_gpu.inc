@@ -27,3 +27,61 @@ static void vram_tick(Dev *d) {
     }
     if (opt_on(OPT_MEM_BC_BACK) && !d->bc) bc_pressure(high);
 }
+
+// Chỉ tách khối trống dưới khoá. Luồng nền trả driver ngoài khoá.
+static _Atomic bool trim_running;
+static void *vram_release(void *arg) {
+    Dev *d = arg;
+    u64 now = now_ns();
+    Chunk *list = NULL;
+    pthread_mutex_lock(&mem_mu);
+    for (u32 i = 0; i < d->mem.memoryTypeCount; i++) for (int j = 0; j < 3; j++) {
+        Pool *p = &pools[i][j];
+        for (int bin = 39; bin >= 0 && p->empties; bin--) {
+            for (Chunk *k = p->bin[bin]; k; k = k->bnext) {
+                Block *b = k->block;
+                if (k->prev || k->next || b->used || b->idle > now || now - b->idle < 100000000ull) continue;
+                bin_out(p, k);
+                p->empties--;
+                block_unlink(b);
+                k->bnext = list;
+                list = k;
+                break;
+            }
+        }
+    }
+    if (list && opt_on(OPT_MEM_DYNAMIC)) ram_sample(Z_VK, ms.held, ms.used);
+    pthread_mutex_unlock(&mem_mu);
+    Chunk *k = list;
+    while (k) {
+        Chunk *next = k->bnext;
+        Block *b = k->block;
+        d->vkFreeMemory(d->h, b->mem, NULL);
+        opt_count(OPT_VRAM_RUSH, b->size);
+        free(b);
+        free(k);
+        k = next;
+    }
+    atomic_store(&trim_running, false);
+    return NULL;
+}
+static void vram_pretrim(Dev *d) {
+    static VramRate rate;
+    static _Atomic u64 next;
+    u64 now = now_ns();
+    if (now < atomic_load(&next) || atomic_load(&trim_running) || pthread_mutex_trylock(&mem_mu)) return;
+    if (now < atomic_load(&next)) { pthread_mutex_unlock(&mem_mu); return; }
+    atomic_store(&next, now + 250000000ull);
+    bool launch = false;
+    if (vram_rising(&rate, now, ms.used) && !atomic_load(&trim_running)) {
+        for (u32 i = 0; i < d->mem.memoryTypeCount; i++)
+            for (int j = 0; j < 3; j++) if (pools[i][j].empties) launch = true;
+    }
+    if (launch) atomic_store(&trim_running, true);
+    pthread_mutex_unlock(&mem_mu);
+    if (launch) {
+        pthread_t thread;
+        if (!pthread_create(&thread, NULL, vram_release, d)) pthread_detach(thread);
+        else atomic_store(&trim_running, false);
+    }
+}

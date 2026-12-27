@@ -805,9 +805,11 @@ static void ts_read(GCtx *g, Batch *b, int at) { // GPU bận bao lâu cho lô n
     if (!b->ts) return;
     u64 r[2]; b->ts = false; if (g->d->vkGetQueryPoolResults(g->d->h, g->ts, (u32)at * 2, 2, sizeof r, r, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && r[1] > r[0]) g->ts_sum += (u64)((double)(r[1] - r[0]) * (double)g->d->props.limits.timestampPeriod);
 }
+static void upload_collect(GCtx *g);
 static void cb_open(GCtx *g) {
     Batch *b = &g->b[g->bi]; Dev *d = g->d; if (g->open) return;
     if (b->val > g->l->done) wait_for(g, g->l, b->val);
+    if (opt_on(OPT_VRAM_BATCH)) upload_collect(g);
     ts_read(g, b, g->bi);
     if (opt_on(OPT_MEM_DYNAMIC)) batch_retire(d, b, true);
     if (!b->pool) { VkCommandPoolCreateInfo i = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, NULL, VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, d->family }; d->vkCreateCommandPool(d->h, &i, NULL, &b->pool); } else d->vkResetCommandPool(d->h, b->pool, opt_on(OPT_MEM_POOL) && ram_guard(0) ? VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT : 0);
@@ -2336,11 +2338,31 @@ static void sub_dispatch(u32 x, u32 y, u32 z) {
     atomic_fetch_add_explicit(&sub_cs, 1, memory_order_relaxed); if (!x) { atomic_fetch_add_explicit(&sub_ind, 1, memory_order_relaxed); return; }
     if ((u64)x * y * z > (u64)sub_size[0] * sub_size[1] * sub_size[2]) { sub_size[0] = x; sub_size[1] = y; sub_size[2] = z; }
 }
+// Chỉ thu vùng tạm nội bộ đã qua timeline, không đụng buffer game.
+static void upload_collect(GCtx *g) {
+    Dev *d = g->d;
+    for (int i = 0; i < NBATCH; i++) {
+        Batch *b = &g->b[i];
+        if (!b->nup || !vram_batch_done(g->dead, g->open && i == g->bi, b->val, g->l->done)) continue;
+        for (int j = 0; j < b->nup; j++) {
+            Up *u = &b->up[j];
+            if (opt_on(OPT_MEM_DYNAMIC)) {
+                atomic_fetch_sub(&ram_zones[Z_UPLOAD].used, u->at);
+            }
+            u64 bytes = u->m.size;
+            d->vkDestroyBuffer(d->h, u->h, NULL);
+            gpu_free(d, &u->m);
+            if (opt_on(OPT_MEM_DYNAMIC)) ram_give(Z_UPLOAD, u->size);
+            opt_count(OPT_VRAM_BATCH, bytes);
+        }
+        b->nup = 0;
+    }
+}
 void gfx_flush(GCtx *g) {
     if (g->rec) return;
     Dev *d = g->d; end_pass(g); clear_all(g); if (g->dead) return;
     if (up_head && !g->no_drain) drain_uploads(g);
-    if (!g->open) { line_poll(g->l); sweep(); return; }
+    if (!g->open) { line_poll(g->l); if (opt_on(OPT_VRAM_BATCH)) upload_collect(g); sweep(); return; }
     if (g->host_wr) bar_mem(g, MAIN, S_XFER, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
     g->host_wr = false; bars_flush(g, PRE); bars_flush(g, MAIN);
     Batch *b = &g->b[g->bi]; VkCommandBufferSubmitInfo few[64], *c = b->nseq < COUNT(few) ? few : malloc(((size_t)b->nseq + 1) * sizeof *c); u32 n = 0; if (!c) return;
@@ -2363,14 +2385,14 @@ void gfx_flush(GCtx *g) {
     const u32 ask = atomic_load(&trim_ask); if (ask != g->trimmed) { g->trimmed = ask; line_poll(g->l); spare_trim(g, 0); buf_trim(g); shadow_trim(g, 1); pools_trim(g, atomic_load(&trim_level) >= 3 ? 64 : 1024); }
     if (opt_on(OPT_MEM_DRAIN) && ram_guard(0)) spare_trim(g, 0);
     if (opt_on(OPT_MEM_SINGLE) || opt_on(OPT_MEM_DYNAMIC)) { spare_trim(g, NBATCH * 2); if (g->l->cur % TRIM_EVERY == 0) { line_poll(g->l); buf_trim(g); shadow_trim(g, TRIM_EVERY * 4); } }
-    line_poll(g->l); sweep(); if (g->dead_seen != (u32)dead_n) sweep_pipes(g);
+    line_poll(g->l); if (opt_on(OPT_VRAM_BATCH)) upload_collect(g); sweep(); if (g->dead_seen != (u32)dead_n) sweep_pipes(g);
 }
 void gfx_flush_soft(GCtx *g) { // chương trình gọi Flush: lô còn quá nhỏ thì để dành, Present, Map và query vẫn nộp như thường
     if (g->rec) return;
     if (opt_on(OPT_SYNC_BATCH) && g->open && g->batch_draws < 50 && g->batch_up < 4u << 20) { opt_count(OPT_SYNC_BATCH, 1); return; }
     gfx_flush(g);
 }
-void gfx_finish(GCtx *g) { if (g->rec) return; gfx_flush(g); if (!g->dead) wait_for(g, g->l, g->l->cur - 1); sweep(); }
+void gfx_finish(GCtx *g) { if (g->rec) return; gfx_flush(g); if (!g->dead) wait_for(g, g->l, g->l->cur - 1); if (opt_on(OPT_VRAM_BATCH)) upload_collect(g); sweep(); }
 void gfx_stats(const GCtx *g, u64 out[20]) { memset(out, 0, 160); memcpy(out, &g->st, MIN(sizeof g->st, 160)); }
 u32 gfx_present(GCtx *g, Swap *s, GTex *back, int interval) {
     if (g->rec || !back || !back->h) return DXGI_ERROR_INVALID_CALL;

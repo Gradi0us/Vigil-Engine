@@ -188,6 +188,10 @@ void optics_frame(OpticsAuto *a, double gpu_ms, bool generated, bool compiled);
     X(MEM_RT_POOL, "mem.chungdich", 0, 0, "dùng lại mảnh cho đích vẽ không cần khối riêng") \
     X(GPU_RT_LIST, "gpu.nendich", 0, 0, "giới hạn view đích màu để giữ nén mặc định") \
     X(MEM_VRAM_LOG, "mem.dovram", 0, 0, "đo phân bổ Vulkan và lệnh chạm trong 5 giây") \
+    X(VRAM_HEAP, "mem.datgon", 0, 0, "cấp heap buffer theo vùng đặt") \
+    X(VRAM_RUSH, "mem.dontang", 0, 0, "trả khối Vulkan nguội khi tăng nhanh") \
+    X(VRAM_FENCE, "mem.trarao", 0, 0, "kiểm tra sớm hàng huỷ D12") \
+    X(VRAM_BATCH, "mem.tranap", 0, 0, "trả upload nội bộ khi lô hoàn tất") \
     X(MEM_UP_PATCH, "mem.napdem", 0, 0, "gộp cập nhật buffer vào bản nạp chưa gửi")
 enum {
 #define X(id, name, def, live, what) OPT_##id,

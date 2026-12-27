@@ -174,7 +174,7 @@ typedef struct Res {
     ScenePlan approved; int approved_draws; float prio; struct Res *init_next, *vram_next; struct Tiles *tiles;     // tiles: tài nguyên dành chỗ (reserved)
 } Res;
 typedef struct Tiles { u32 w, h, d, std, packed, per_layer, total; u64 tail_off, tail_step; bool one_tail; struct { u32 first, w, h, d; } mip[16]; struct { struct MemHeap *heap; u32 at; } *map; } Tiles; // w, h, d: một ô 64 KB tính bằng điểm ảnh. std: số mip đứng riêng; packed: số ô của phần mip gộp. map: ô nào đang trỏ vào đâu
-typedef struct MemHeap { Com o; struct RamItem *detail; HeapDesc d; GpuMem mem, *pages; struct HeapChunk *chunks; int kind; VkMemoryRequirements need; bool only_buf; float prio; } MemHeap; // need: bộ nhớ sẽ xin ở lần đặt tài nguyên đầu tiên; heap chưa ai dùng thì chưa tốn gì
+typedef struct MemHeap { Com o; struct RamItem *detail; HeapDesc d; GpuMem mem, *pages; struct HeapChunk *chunks; int kind; VkMemoryRequirements need; bool only_buf, compact; float prio; } MemHeap; // need: bộ nhớ sẽ xin ở lần đặt tài nguyên đầu tiên; heap chưa ai dùng thì chưa tốn gì
 enum { D_NONE, D_BUF, D_TEXEL, D_IMAGE, D_SAMPLER, D_RTV, D_DSV };
 typedef struct Desc { u8 kind, ro; u16 layers; u32 type; Res *res; u64 h, off, size, counter; u32 counter_at, serial; u32 fmt; u16 mip, layer; } Desc; // một ô descriptor, CPU handle trỏ thẳng vào đây. counter_at: đơn vị 4 byte. serial: số hiệu của view hay buffer Vulkan, không bao giờ dùng lại
 _Static_assert(sizeof(Desc) == 64, "cỡ một ô descriptor");
@@ -247,7 +247,7 @@ struct Device {
     u64 order;
     Junk *unstamped;
     i64 load_deadline;
-    bool paced, deferred, drain_load;
+    bool paced, deferred, drain_load, early_poll;
     i64 queued_at, first_submit;
     u64 batches, buffers, full_count;
     _Atomic u64 execute_ns, close_ns, present_ns;
@@ -304,7 +304,7 @@ static void junk_add(Device *dev, int kind, u64 h, const GpuMem *m) { // hủy s
         j->order = dev->order;
         if (!dev->unstamped) dev->unstamped = j;
     }
-    bool wake = !dev->junk && opt_on(OPT_MEM_DRAIN);
+    bool wake = !dev->junk && (opt_on(OPT_MEM_DRAIN) || opt_on(OPT_VRAM_FENCE));
     *dev->junk_tail = j; dev->junk_tail = &j->next;
     if (wake) pthread_cond_broadcast(&dev->work);
     UNLOCK(dev->mu);
@@ -316,7 +316,7 @@ static void junk_free(Device *dev, Junk *j) {
     case J_IMAGE: v->vkDestroyImage(v->h, (VkImage)j->h, NULL); break;
     case J_VIEW: v->vkDestroyImageView(v->h, (VkImageView)j->h, NULL); break;
     case J_BVIEW: v->vkDestroyBufferView(v->h, (VkBufferView)j->h, NULL); break;
-    case J_MEM: atomic_fetch_sub(&junk_n, 1); atomic_fetch_sub(&junk_bytes, (i64)j->mem.size); gpu_free(v, &j->mem); break;
+    case J_MEM: if (dev->early_poll) opt_count(OPT_VRAM_FENCE, j->mem.size); atomic_fetch_sub(&junk_n, 1); atomic_fetch_sub(&junk_bytes, (i64)j->mem.size); gpu_free(v, &j->mem); break;
     case J_FILTER: scene_filter_free((Swap *)j->h); break;
     case J_POOL_DESC: v->vkDestroyDescriptorPool(v->h, (VkDescriptorPool)j->h, NULL); break;
     case J_GENERATED: {
@@ -400,7 +400,23 @@ static void *reaper_main(void *p) {
     for (;;) {
         Done *d = dev->done; while (d && d->lane != me) d = d->next;
         if (!d) {
-            if ((dev->junk || dev->held) && !me) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); if (dev->held) t.tv_nsec += 1000000; else if (opt_on(OPT_MEM_DRAIN) && ram_guard(0)) t.tv_nsec += 10000000; else t.tv_sec++; if (t.tv_nsec >= 1000000000) { t.tv_nsec -= 1000000000; t.tv_sec++; } pthread_cond_timedwait(&dev->work, &dev->mu, &t); if (dev->held) pump(dev); else settle(dev); }
+            if ((dev->junk || dev->held) && !me) {
+                struct timespec t;
+                clock_gettime(CLOCK_REALTIME, &t);
+                bool early = !dev->held && opt_on(OPT_VRAM_FENCE);
+                if (dev->held) t.tv_nsec += 1000000;
+                else if (early) t.tv_nsec += vram_poll_ns(atomic_load(&junk_bytes));
+                else if (opt_on(OPT_MEM_DRAIN) && ram_guard(0)) t.tv_nsec += 10000000;
+                else t.tv_sec++;
+                if (t.tv_nsec >= 1000000000) { t.tv_nsec -= 1000000000; t.tv_sec++; }
+                int result = pthread_cond_timedwait(&dev->work, &dev->mu, &t);
+                if (dev->held) pump(dev);
+                else {
+                    dev->early_poll = early && result == ETIMEDOUT;
+                    settle(dev);
+                    dev->early_poll = false;
+                }
+            }
             else pthread_cond_wait(&dev->work, &dev->mu);
             continue;
         }
@@ -825,6 +841,7 @@ static void res_sync(Res *r, bool to_gpu) {
 }
 #include "heap_pages.inc"
 #include "heap_chunks.inc"
+#include "d3d_compact.inc"
 static u32 res_create(Device *dev, const ResDesc *desc, const HeapProps *hp, u32 hflags, MemHeap *heap, u64 heap_off, Res **out, bool scratch) {
     VKD; ResDesc d = *desc; u32 e = res_check(&d); if (e) return e;
     if (d.layout == 2 || d.layout == 3) return E_NOTIMPL; // ô 64 KB (tiled resource)
@@ -870,7 +887,7 @@ static u32 res_create(Device *dev, const ResDesc *desc, const HeapProps *hp, u32
         }
         drain_before(dev,req.size);
         LOCK(chunk_mu);
-        bool ok=chunk_place(heap,heap_off,req);
+        bool ok=heap->compact ? compact_place(heap,heap_off,req) : chunk_place(heap,heap_off,req);
         UNLOCK(chunk_mu);
         if (!ok) { com_put(r); return E_OUTOFMEMORY; }
         r->heap=heap;
@@ -3352,15 +3369,17 @@ static MemHeap *heap_new(Device *dev, const HeapDesc *d, u32 *e) {
     if (!(d->flags & 4) && res_req(dev, &b, &r)) q.memoryTypeBits &= r.memoryTypeBits;
     if (!only_buf) for (int k = 0; k < 3; k++) { if (k < 2 ? d->flags & 0x40 : d->flags & 0x80) continue; ResDesc t = { .dim = 3, .w = 256, .h = 256, .layers = 1, .mips = 1, .samples = 1, .fmt = k == 1 ? 40 : 28, .flags = k == 0 ? 1 : k == 1 ? 2 : 0 }; if (res_req(dev, &t, &r) && (q.memoryTypeBits & r.memoryTypeBits)) q.memoryTypeBits &= r.memoryTypeBits; }
     h->need = q; h->only_buf = only_buf; detail_heap(h);
-    if ((opt_on(OPT_MEM_PAGES) || opt_on(OPT_MEM_DYNAMIC)) && only_buf && d->p.type == 1 && d->flags == 0xc0 &&
+    bool compact = opt_on(OPT_VRAM_HEAP) && vram_buffer_heap(d->p.type, d->flags, tier_of(dev));
+    if ((compact || ((opt_on(OPT_MEM_PAGES) || opt_on(OPT_MEM_DYNAMIC)) && only_buf && d->p.type == 1 && d->flags == 0xc0)) &&
         dev->sparse_buf && !tier_of(dev) && v->f.sparseResidencyAliased &&
-        q.size >= 16ull << 20 && q.size <= v->props.limits.sparseAddressSpaceSize &&
+        q.size >= ((compact ? 4ull : 16ull) << 20) && q.size <= v->props.limits.sparseAddressSpaceSize &&
         q.size <= (u64)v->gpu_memory_mb << 20)
         h->pages = calloc(page_count(h), sizeof *h->pages);
-    if (!h->pages && (opt_on(OPT_MEM_CHUNK) || opt_on(OPT_MEM_DYNAMIC)) && d->p.type == 1 && d->flags == 0xc0 &&
+    if (!h->pages && (compact || ((opt_on(OPT_MEM_CHUNK) || opt_on(OPT_MEM_DYNAMIC)) && d->p.type == 1 && d->flags == 0xc0)) &&
         !tier_of(dev) && q.size > BUFFER_CHUNK && q.size <= (u64)v->gpu_memory_mb << 20 &&
         q.alignment && !(BUFFER_CHUNK % q.alignment))
         h->chunks = calloc(chunk_count(h),sizeof *h->chunks);
+    h->compact = compact && (h->pages || h->chunks);
     if (!h->pages && !h->chunks && !opt_on(OPT_MEM_DYNAMIC) && !opt_on(OPT_MEM_SINGLE) && !heap_ready(h)) { com_put(h); *e = E_OUTOFMEMORY; return NULL; } if (q.size > (u64)v->gpu_memory_mb << 20) { com_put(h); *e = E_OUTOFMEMORY; return NULL; } return h;
 }
 F(dev_CreateHeap) { u32 e = 0; MemHeap *h = heap_new(P(Device, 0), P(HeapDesc, 1), &e); if (!h) { if (P(void *, 3)) *P(void *, 3) = NULL; return e; } return com_give(h, P(Guid, 2), P(void *, 3)); }
@@ -3589,7 +3608,7 @@ static void com_kill(Com *o) {
         for (Fence **p = &fences; *p; p = &(*p)->next) if (*p == (Fence *)o) { *p = (*p)->next; break; }
         UNLOCK(fence_mu);
         for (Waiter *w = ((Fence *)o)->wait, *n; w; w = n) { n = w->next; free(w); } break;
-    case K_HEAP: chunk_drop((MemHeap *)o); page_drop((MemHeap *)o); detail_drop(((MemHeap *)o)->detail); if (((MemHeap *)o)->mem.mem) junk_add(dev, J_MEM, 0, &((MemHeap *)o)->mem); break;
+    case K_HEAP: compact_report((MemHeap *)o); chunk_drop((MemHeap *)o); page_drop((MemHeap *)o); detail_drop(((MemHeap *)o)->detail); if (((MemHeap *)o)->mem.mem) junk_add(dev, J_MEM, 0, &((MemHeap *)o)->mem); break;
     case K_RES: res_kill((Res *)o); break;
     case K_DHEAP: dheap_kill((DHeap *)o); break;
     case K_QHEAP: if (((QHeap *)o)->sum) com_put(((QHeap *)o)->sum); junk_add(dev, J_POOL_QUERY, (u64)((QHeap *)o)->pool, NULL); free(((QHeap *)o)->used); break;
