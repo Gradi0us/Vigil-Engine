@@ -3,6 +3,8 @@
 #include "screen.h"
 #include "../engine/picture.h"
 #include "vigil_android.h"
+#include "tap_pad.h"
+#include "../engine/frame_log.h"
 #include <android/native_window.h>
 #include <time.h>
 
@@ -161,19 +163,23 @@ bool vigil_android_key(int k, bool down) {
 
 // ---- tay cầm ----
 static pthread_mutex_t pad_mu = PTHREAD_MUTEX_INITIALIZER;
-static struct { bool on; u32 packet; VigilPad p; } pads[4];
+static TapPad pads[4];
 static void (*rumble)(void *, int, int, int); static void *rumble_who;
 _Static_assert(sizeof(VigilPad) == 12, "XINPUT_GAMEPAD");
 void vigil_pad(int i, const VigilPad *p) {
     if (i < 0 || i > 3) return;
     pthread_mutex_lock(&pad_mu);
-    if (!p) pads[i].on = false;
-    else if (!pads[i].on || memcmp(&pads[i].p, p, sizeof *p)) { pads[i].on = true; pads[i].p = *p; pads[i].packet++; }
+    u64 frame = atomic_load(&fl_present_at);
+    tap_pad_send(&pads[i], p, frame, fl_now());
     pthread_mutex_unlock(&pad_mu);
 }
 bool vigil_pad_read(int i, u32 *packet, void *out) {
     if (i < 0 || i > 3) return false;
     pthread_mutex_lock(&pad_mu);
+    if (pads[i].count) {
+        u64 frame = atomic_load(&fl_present_at);
+        tap_pad_poll(&pads[i], frame, fl_now());
+    }
     const bool on = pads[i].on;
     if (on && packet) *packet = pads[i].packet;
     if (on && out) memcpy(out, &pads[i].p, sizeof(VigilPad));

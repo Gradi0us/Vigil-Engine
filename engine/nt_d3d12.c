@@ -11,6 +11,7 @@
 #include "d3d_vram.h"
 #include "nap.h"
 #include "toi_uu.h"
+#include "frame_log.h"
 #include "canh.h"
 extern int screen_w, screen_h;
 static u32 scene_code(const void *blob, size_t size) {
@@ -2051,6 +2052,7 @@ static bool prep_draw(List *l, bool indexed) {
         v->vkCmdBindTransformFeedbackBuffersEXT(l->cb, 0, n, b, o, z); v->vkCmdBeginTransformFeedbackEXT(l->cb, 0, n, cb, co); l->xfb_on = true;
     }
     if (l->stats && p->local_reg && !l->counted) tile_local(l, p);
+    if (fl_on()) fl_add(CPU_FRAMELOG_DRAW, 1);
     if (opt_on(OPT_GPU_VET)) l->vet_draw++;
     return true;
 }
@@ -2688,6 +2690,7 @@ static void xfer(List *l, Res *to) { xfer_at(l, to, CUT_COPY); }
 static void copy_buf(List *l, Res *d, u64 doff, Res *s, u64 soff, u64 n) {
     VKL; if (!d || !s || !d->buf || !s->buf || doff > d->d.w || soff > s->d.w || n > d->d.w - doff || n > s->d.w - soff) { warn("chép buffer ra ngoài biên"); return; } if (!n) return;
     if (opt_on(OPT_MEM_VRAM_LOG)) { gpu_touch(&s->mem); gpu_touch(&d->mem); }
+    if (fl_on() && (s->hp.type == 2 || s->hp.type == 5)) fl_add(CPU_FRAMELOG_BUFFER, n);
     xfer(l, d); VkBufferCopy2 r = VKS(VkBufferCopy2, BUFFER_COPY_2), .srcOffset = soff, .dstOffset = doff, .size = n }; VkCopyBufferInfo2 i = VKS(VkCopyBufferInfo2, COPY_BUFFER_INFO_2), .srcBuffer = s->buf, .dstBuffer = d->buf, .regionCount = 1, .pRegions = &r }; v->vkCmdCopyBuffer2(l->cb, &i);
 }
 F(cl_CopyBufferRegion) { DIRECT; copy_buf(L, ready_res(P(void, 1)), arg(c, 2), ready_res(P(void, 3)), arg(c, 4), arg(c, 5)); return 0; }

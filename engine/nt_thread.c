@@ -6,6 +6,7 @@
 #define _GNU_SOURCE
 #include "nt_obj.h"
 #include "toi_uu.h"
+#include "frame_log.h"
 #include "bo_nho.h"
 #include <errno.h>
 #include <limits.h>
@@ -489,7 +490,9 @@ static u32 wait_signal(Obj *first, int n, Obj **objs, bool all, i64 deadline, bo
         if (me) me->active = w;
         unlock(&big); wakes_run(&k);
         bell_ring(); // luồng này hết việc: ai đang ngủ gà chờ kết quả của nó thì dậy xem ngay
+        u64 wait_at = fl_on() && n ? fl_now() : 0;
         bool nap = nap_in(me); park(&w->wake, until); if (nap) nap_out(me);
+        if (wait_at) fl_sync += fl_now() - wait_at;
         if (atomic_load_explicit(&w->wake, memory_order_acquire) != 1) {
             lock(&big);
             if (atomic_load_explicit(&w->wake, memory_order_relaxed) != 1) { unlink_waiter(w); w->result = until == deadline ? WAIT_TIMEOUT : WAIT_AGAIN; }
@@ -678,7 +681,9 @@ static u32 wait_handles(Cpu *c, int n, const u64 *h, bool all, i64 deadline, boo
         if (n == 1 && o[0]->type == OBJ_FILE) {
             struct pollfd p = { handle_fd(h[0]), POLLIN, 0 };
             i64 left = deadline <= 0 ? deadline : (deadline - now_ns() + 999999) / 1000000;
+            u64 wait_at = fl_on() && left ? fl_now() : 0;
             r = p.fd < 0 || poll(&p, 1, left > INT_MAX ? INT_MAX : (int)left) != 0 ? 0 : WAIT_TIMEOUT;
+            if (wait_at) fl_sync += fl_now() - wait_at;
         } else {
             r = wait_objs(n, o, all && n > 1, deadline, alertable);
             if (r == WAIT_TIMEOUT && !deadline && self && opt_on(OPT_SYNC_PARK)) { // hỏi mà không chờ, lặp mãi: chờ thật một giấc ngắn trên chính đối tượng đó, có tín hiệu là dậy ngay
@@ -1484,15 +1489,18 @@ static void cs_take(CritSec *s, bool missed) {
         return;
     }
     if (cs_samples) cs_sample((u64)s, 1);
+    u64 wait_at = fl_on() ? fl_now() : 0;
     u32 extra = atomic_load_explicit(&s->spin, memory_order_relaxed) & 0xffffff;
     if (spin_limit) for (int i = spin_limit + (extra > 200 ? 200 : (int)extra); i > 0; i--) {
         // có người ngủ sẵn thì đừng quay lâu: khóa này đang tắc thật
         i32 v = atomic_load_explicit(&s->lock, memory_order_relaxed);
-        if (v == CS_FREE && cs_try(s, me)) return;
+        if (v == CS_FREE && cs_try(s, me)) goto taken;
         if (v == CS_WAITED) i -= 3;
         relax();
     }
     cs_sleep(s, me);
+taken:
+    if (wait_at) fl_sync += fl_now() - wait_at;
 }
 // Mẫu dùng chung số thứ tự với LDADD trong jit.c. Không đếm lại khi CAS trượt.
 typedef struct Site {

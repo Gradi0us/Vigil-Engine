@@ -47,6 +47,7 @@ internal object EngineText {
         "cpu.phuchoi" to "Restore groups of direct branches",
         "cpu.dodich" to "Measure translation time on the main thread",
         "nhip.botgoi" to "Skip unnecessary wake-ups",
+        "cpu.ghikhung" to "Log slow frames",
         "cpu.dichphu" to "Build missing code blocks on a worker thread",
         "cpu.khoanhe" to "Check locks before atomic updates",
         "cpu.khoa" to "Speed up critical section entry and exit",

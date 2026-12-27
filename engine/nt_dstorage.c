@@ -5,6 +5,7 @@
 #define _GNU_SOURCE
 #include "nt_ext.h"
 #include "toi_uu.h"
+#include "frame_log.h"
 #include "bo_nho.h"
 #include <pthread.h>
 #include <fcntl.h>
@@ -152,6 +153,7 @@ static void job_run(Job *j) {
             continue;
         }
         if (r <= 0) { u32 hr = !r ? DS_E(X_EOF) : errno == EFAULT ? DS_E(X_ACCESS) : 0x80070000u | errno_to_win(errno); for (; i < j->n; i++) cmd_err(j->who[i], hr); break; }
+        if (fl_on()) fl_add(CPU_FRAMELOG_READ, (u64)r);
         off += (u64)r; while (i < j->n && (size_t)r >= v[i].iov_len) r -= (ssize_t)v[i++].iov_len;
         if (r) { v[i].iov_base = (u8 *)v[i].iov_base + r; v[i].iov_len -= (size_t)r; }
     }

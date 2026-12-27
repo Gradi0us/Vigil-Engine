@@ -16,6 +16,7 @@ class EnginePanel(private val a: Activity, private val list: LinearLayout, priva
     enum class Page(val vi: String, val en: String) { SPEED("Hiệu năng", "Performance"), VIGIL("Vigil Engine", "Vigil Engine"), IMAGE("Hình ảnh", "Graphics"), MEMORY("Bộ nhớ", "Memory"), COMPAT("Tương thích", "Compatibility"), ENV("Môi trường", "Environment") }
     private class Item(val page: Page, val opts: List<String>, val vi: String, val en: String, val noteVi: String, val noteEn: String)
     private val items = listOf(
+        Item(Page.VIGIL, listOf("cpu.ghikhung"), "Ghi khung chậm", "Log slow frames", "Lưu 1 giây trước và sau mỗi đợt giật vào ketqua/khung-cham.csv.", "Save one second before and after each hitch to ketqua/khung-cham.csv."),
         Item(Page.SPEED, listOf("nhip.deu"), "Giãn đều khung hình", "Even frame pacing", "Chuyển động đều tay hơn. Tắt thì bấm nút nhạy hơn một chút.", "Smoother motion. Turning it off makes controls slightly quicker."),
         Item(Page.SPEED, listOf("nhip.dem"), "Thêm một khung đệm", "One extra buffered frame", "Thường được nhiều FPS hơn, đổi lại bấm nút trễ thêm một khung.", "Usually more FPS, at the cost of one frame of input delay."),
         Item(Page.MEMORY, listOf("mem.ngansach"), "Báo VRAM theo RAM thật", "Report VRAM from real RAM", "Game tự chọn mức vừa với máy. Có game sẽ tự hạ độ nét của ảnh.", "Games pick a level that fits the phone. Some may lower texture detail."),

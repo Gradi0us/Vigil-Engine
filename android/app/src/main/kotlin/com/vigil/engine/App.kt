@@ -20,6 +20,7 @@ open class App : Application() {
         val file = when { getProcessName().endsWith(":engine") -> Store.envFile(this); getProcessName().endsWith(":desk") -> Store.deskEnv(this); else -> return }
         // Vài phần của engine đọc biến môi trường ngay lúc nạp thư viện, nên đặt biến trước rồi mới nạp
         try {
+            Os.setenv("VIGIL_RESULTS", Store.results(this).absolutePath, true)
             if (packageName == "com.vigil.pc" && getProcessName().endsWith(":desk")) {
                 Launch.desktopEnv(this).forEach { (key, value) -> Os.setenv(key, value, true) }
             } else file.takeIf { it.isFile }?.readLines()?.forEach { row ->

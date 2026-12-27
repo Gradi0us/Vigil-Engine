@@ -85,6 +85,10 @@ if command -v clang > /dev/null && [ -d /usr/aarch64-linux-gnu ]; then # NDK c�
     [ -s "$T/clang.sai" ] && no "clang: $(tr '\n' ' ' < "$T/clang.sai")" || ok "clang dịch được mọi tệp"
 fi
 echo "== lõi CPU"
+mkdir -p "$T/frame-log"
+gcc -std=gnu11 -O2 -Wall -Wextra -I. -I../core tests/frame_log.c -o "$T/frame-log/check" -lpthread -lm &&
+    (cd "$T/frame-log" && rm -f khung-cham.csv && VIGIL_RESULTS=. ./check) &&
+    ok "giữ nút qua Present và ghi khung chậm" || no "ghi khung chậm"
 gcc -std=gnu11 -O2 -o "$T/cpu_diff" tests/cpu_diff.c interp.c x87.c decode.c toi_uu.c $(ls x86_32*.c 2> /dev/null) -lm && { "$T/cpu_diff" > "$T/cpu_diff.txt" 2>&1 && ok "$(tail -1 "$T/cpu_diff.txt")" || no cpu_diff; } &
 P1=$!
 ${ARMCC:-aarch64-linux-gnu-gcc} -std=gnu11 -O2 -Wall -Wextra -o "$T/jit_diff" tests/jit_diff.c jit.c $(ls jit_*.c 2> /dev/null) interp.c x87.c decode.c toi_uu.c $(ls x86_32*.c 2> /dev/null) -lm -lpthread && { ${A%% "$OUT"*} "$T/jit_diff" > "$T/jit_diff.txt" 2>&1 && ok "$(tail -1 "$T/jit_diff.txt")" || no jit_diff; } &

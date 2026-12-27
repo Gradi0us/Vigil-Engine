@@ -7,6 +7,7 @@
 #include <math.h>
 #include "d3d_bc.h"
 #include "toi_uu.h"
+#include "frame_log.h"
 #include "d3d_vram.h"
 #include "bo_nho.h"
 #include <stdatomic.h>
@@ -1875,6 +1876,7 @@ static bool draw_ready(GCtx *g, bool indexed, GBuf *ind) {
         VkBuffer cb[4], bb[4]; VkDeviceSize z[4], sz[4]; u32 n = so_args(g, cb, z); for (u32 k = 0; k < n; k++) { bb[k] = s->so[k] ? s->so[k]->h : g->zero->h; sz[k] = s->so[k] ? s->so[k]->size : 4; }
         g->d->vkCmdBindTransformFeedbackBuffersEXT(cb_of(g, MAIN), 0, n, bb, z, sz); seg_begin(g, SEG_SO); for (int k = 4; k < 7; k++) seg_begin(g, k); g->d->vkCmdBeginTransformFeedbackEXT(cb_of(g, MAIN), 0, n, cb, z); g->pass.so = true;
     }
+    if (fl_on()) fl_add(CPU_FRAMELOG_DRAW, 1);
     seg_begin(g, SEG_OCC); seg_begin(g, SEG_STAT); g->st.draws++; g->batch_draws++; return true;
 }
 // Mỗi điểm có một vùng riêng. Thu theo thứ tự IA vì thứ tự chạy nhóm không cố định.
@@ -2114,6 +2116,7 @@ void gfx_update_buf(GCtx *g, GBuf *d, u64 off, u64 n, const void *p) {
     if (!d || off >= d->size) return;
     n = MIN(n, d->size - off); if (g->rec) { Op *o = rec(g, OP_UPB, n); o->p[0] = keep(g, d); o->q[0] = off; o->q[1] = n; if (!g->rec->bad) memcpy(o + 1, p, n); return; }
     if (!n || g->dead) return;
+    if (fl_on()) fl_add(CPU_FRAMELOG_BUFFER, n);
     d->ver++; if (g->batch_up > 64u << 20 && !g->pass.open) gfx_flush(g); // nạp dồn dập: nộp bớt để vùng upload quay vòng
     if (d->shadow && off == 0 && n == d->size) d->shadow_ok = true;
     if (d->shadow && d->shadow_ok) { memcpy(d->shadow + off, p, n); if (!idle_lazy(&d->o)) { off = 0; n = d->size; p = d->shadow; } }

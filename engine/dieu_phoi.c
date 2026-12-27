@@ -5,6 +5,7 @@
 //   nên nó vừa tìm ra lớp nên bật, vừa tìm ra lớp đang bật mà máy này lại lỗ.
 #define _GNU_SOURCE
 #include "toi_uu.h"
+#include "frame_log.h"
 #include "bo_nho.h"
 #include "../core/nhip.h"
 #include <dirent.h>
@@ -749,7 +750,12 @@ static void ab_frame(double ms) { // giữ mu
     }
     ab_set(ab.part == 1 || ab.part == 2);
 }
+#include "frame_log_impl.h"
 void frame_present(void) {
+    // Dấu cho phím ảo độc lập với chế độ ghi. Dùng lại giờ của slot_learn.
+    i64 presented = mono();
+    atomic_store_explicit(&fl_present_at, (u64)presented, memory_order_release);
+    if (fl_on()) fl_present();
     if (cs_samples && opt_on(OPT_CPU_JTIME)) {
         u64 hz = atomic_load_explicit(&jit_freq, memory_order_relaxed);
         if (hz) {
@@ -783,7 +789,7 @@ void frame_present(void) {
     }
     last_at = now;
     nhip_open(led, f + 1, now);
-    slot_learn(mono());
+    slot_learn(presented);
     atomic_store_explicit(&frame_no, f + 1, memory_order_release);
     pthread_mutex_unlock(&mu);
 }

@@ -17,6 +17,7 @@
 #define VG_PLAIN_MALLOC                                                 // bảng của bộ dịch và vùng mã ở đâu cũng được: không lấy 2 GB dưới của tiến trình 32 bit
 #include "nt.h"
 #include "toi_uu.h"
+#include "frame_log.h"
 #include "bo_nho.h"
 #include "jit_cache.h"
 #include "danhdau.h"
@@ -4170,6 +4171,7 @@ typedef struct Translation {
     u64 rip;
     void *code;
     bool done;
+    u64 built;
 } Translation;
 static pthread_mutex_t jobs_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t jobs_wait = PTHREAD_COND_INITIALIZER;
@@ -4188,6 +4190,7 @@ static void *translate_loop(void *unused) {
         void *code = jit_block(job->rip);
         hint = NULL;
         pthread_mutex_lock(&jobs_mu);
+        if (fl_on()) { job->built = fl_blocks; fl_blocks = 0; }
         job->code = code;
         job->done = true;
         pthread_cond_signal(&job->ready);
@@ -4206,6 +4209,7 @@ static void *translate_request(Cpu *c, u64 rip) {
     pthread_mutex_unlock(&jobs_mu);
     pthread_cond_destroy(&job.ready);
     __asm__ volatile("isb" ::: "memory");
+    if (fl_on()) fl_blocks += job.built;
     return job.code;
 }
 bool jit_init(void) {
@@ -4480,6 +4484,7 @@ static Block *load_block(u64 rip, bool extra, RestoreBatch *batch) {
             atomic_store_explicit(&hash[h], b, memory_order_release);
             if (!page_note(b)) { drop_block(b); chunk[b->chunk].epoch = retire(); b = NULL; }
             else {
+                if (fl_on() && !old) fl_blocks++;
                 perf_block(b);
                 if (caching && !old && !nosave) cache_add(&(Cached){ .rip = rip, .code = split ? space + b->hot : (u8 *)(b + 1), .cold = (u8 *)(b + 1), .hot = b->nhot, .bytes = b->size - (u32)sizeof(Block) + b->nhot, .slots = b->slots - (u32)sizeof(Block) + b->nhot, .nslot = b->n,
                     .span = cspan, .fix = cfix, .link = clink, .nspan = (u16)ncspan, .nfix = (u16)ncfix, .nlink = (u16)nclink, .tso = (u16)kind(), .odd = odd_count(rip, (const Slot *)((const u8 *)b + b->slots), b->n) });
@@ -4554,14 +4559,17 @@ static __attribute__((noinline)) void *find_code(Cpu *c) { // đường chậm c
         u64 e = atomic_load(&epoch);
         if (atomic_load_explicit(&j->seen, memory_order_relaxed) != e) { forget_returns(j); __asm__ volatile("isb"); atomic_store(&j->seen, e); }
         void *slot = cs_samples ? atomic_load_explicit(&look[look_slot(rip)], memory_order_acquire) : NULL;
+        u64 miss_at = fl_on() ? fl_now() : 0;
         void *p = jit_find(rip);
         if (p) {
+            if (miss_at) fl_jit += fl_now() - miss_at;
             jit_note(JR_HASH);
             if (slot && slot != nowhere && slot != p) jit_note(JR_COLLISION);
             return p;
         }
         atomic_store(&j->out, 1);
         p = translate_request(c, rip);
+        if (miss_at) fl_jit += fl_now() - miss_at;
         atomic_store(&j->out, 0);
         if (!p || atomic_load(&epoch) == e) return p;                       // khác: có thể chính khối vừa dịch đã bị bỏ
     }

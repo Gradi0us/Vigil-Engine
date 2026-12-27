@@ -106,6 +106,7 @@ void optics_frame(OpticsAuto *a, double gpu_ms, bool generated, bool compiled);
     X(CPU_CLUSTER, "cpu.phuchoi", 0, 0, "phục hồi cụm nhánh trực tiếp") \
     X(CPU_JTIME, "cpu.dodich", 0, 0, "đo thời gian dịch luồng chính theo khung") \
     X(SYNC_SKIPWAKE, "nhip.botgoi", 0, 0, "bỏ đánh thức khi chưa ai ngủ") \
+    X(CPU_FRAMELOG,"cpu.ghikhung", 0, 0, "Ghi khung chậm") \
     X(CPU_BUILDTHREAD,"cpu.dichphu", 0, 0, "chuyển dựng khối hụt sang luồng dịch") \
     X(CPU_LIGHTLOCK,"cpu.khoanhe", 0, 0, "dò khóa trước CAS và dịch TryEnter trực tiếp") \
     X(CPU_LOCK,    "cpu.khoa",     0, 0, "lấy và nhả critical section, SRW ngay trong mã dịch; tắc khóa mới gọi hàm C") \
