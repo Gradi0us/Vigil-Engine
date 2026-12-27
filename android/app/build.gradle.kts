@@ -24,7 +24,7 @@ android {
         versionCode = 501
         versionName = "1.0-rc"
         ndk { abiFilters += "arm64-v8a" }
-        externalNativeBuild { cmake { targets += listOf("vigilengine", "vigilrun", "vigil-probe"); arguments += "-DANDROID_STL=none" } }
+        externalNativeBuild { cmake { targets += listOf("vigilengine", "vigilrun", "vigil-probe", "vigilnpu"); arguments += "-DANDROID_STL=none" } }
     }
     externalNativeBuild { cmake { path = file("../CMakeLists.txt"); version = "3.22.1" } }
     packaging { jniLibs { useLegacyPackaging = true } } // giải nén ra nativeLibraryDir: Android chỉ cho chạy chương trình nằm ở đó
@@ -43,7 +43,7 @@ tasks.matching { it.name.matches(Regex("assemble(Engine|Pc)(Debug|Release)")) }.
     doLast {
         apks.get().asFile.walk().filter { it.extension == "apk" }.forEach { apk ->
             ZipFile(apk).use { z ->
-                for (n in listOf("libvigilengine.so", "libvigilrun.so", "libvigilprobe.so")) if (z.getEntry("lib/arm64-v8a/$n") == null) logger.warn("CẢNH BÁO: ${apk.name} thiếu $n, xem mục Lỗi hay gặp trong docs/CHAY-TREN-DIEN-THOAI.md")
+                for (n in listOf("libvigilengine.so", "libvigilrun.so", "libvigilprobe.so", "libvigilnpu.so")) if (z.getEntry("lib/arm64-v8a/$n") == null) logger.warn("CẢNH BÁO: ${apk.name} thiếu $n, xem mục Lỗi hay gặp trong docs/CHAY-TREN-DIEN-THOAI.md")
             }
         }
     }

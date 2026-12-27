@@ -41,7 +41,7 @@ bool opt_fast(int id) { for (size_t k = 0; k < sizeof fast; k++) if (fast[k] == 
 bool opt_ready(int id) { return id >= 0 && id < OPT_COUNT; }
 static void put(int k, u8 on, u8 who) { if (pinned[k] <= who) { vg_opt[k] = on; pinned[k] = who; } }
 // Thiết lập đổi hình đứng ngoài các mức tối ưu.
-_Atomic u8 image_level[IMAGE_COUNT] = { [IMAGE_TILE] = 100 };
+_Atomic u8 image_level[IMAGE_COUNT] = { [IMAGE_TILE] = 100, [IMAGE_NPU] = IMAGE_NPU_DEFAULT };
 static struct { const char *name; int limit; _Atomic u8 pinned; } images[] = {
 #define X(id, name, maxval) [IMAGE_##id] = { name, maxval, 0 },
     IMAGE_SETTINGS(X)

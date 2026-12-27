@@ -61,6 +61,12 @@ class MainActivity : Activity() {
         box.addView(page, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(box)
         tab = state?.getInt("tab") ?: 0
+        if (state == null && intent.getBooleanExtra("npu_test", false) &&
+            (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+            intent.removeExtra("npu_test")
+            startActivity(Intent(this, NpuActivity::class.java))
+            return
+        }
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 9)
     }
     override fun onSaveInstanceState(o: Bundle) { super.onSaveInstanceState(o); o.putInt("tab", tab) }
@@ -227,4 +233,43 @@ class MainActivity : Activity() {
         }
         runOnUiThread { output?.text = display }
     }.let { }
+}
+
+class NpuActivity : Activity() {
+    private external fun measure(path: String): Boolean
+
+    override fun onCreate(state: Bundle?) {
+        super.onCreate(state)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        val report = File(Store.results(this), "npu.txt")
+        setContentView(TextView(this).apply { text = "NPU…\n${report.path}" })
+        if (state != null) { finish(); return }
+        // Chỉ tiến trình :npu bị dừng khi driver kẹt trong lời gọi đồng bộ.
+        thread(isDaemon = true, name = "npu-watch") {
+            var size = -1L
+            var idle = 0
+            while (idle < 60) {
+                Thread.sleep(1000)
+                val current = report.length()
+                idle = if (current == size) idle + 1 else 0
+                size = current
+            }
+            try { report.appendText("\nwatchdog timeout 60s\n") }
+            finally { android.os.Process.killProcess(android.os.Process.myPid()) }
+        }
+        thread(name = "npu-test") {
+            try {
+                report.writeText("loading vigilnpu\n")
+                System.loadLibrary("vigilnpu")
+                check(measure(report.absolutePath))
+            } catch (e: Throwable) {
+                report.appendText("error $e\n")
+            } finally {
+                runOnUiThread {
+                    finish()
+                    android.os.Process.killProcess(android.os.Process.myPid())
+                }
+            }
+        }
+    }
 }
