@@ -102,7 +102,7 @@ bool image_set(const char *name, int level) { return set_level(name, level, 2); 
 static void apply(char *s, u8 who) {
     for (char *save, *p = strtok_r(s, ";, \t\r\n", &save); p; p = strtok_r(NULL, ";, \t\r\n", &save)) {
         if (!strcasecmp(p, "tat")) for (int i = 0; i < IMAGE_COUNT; i++) set_level(images[i].name, i == IMAGE_TILE ? 100 : 0, who);
-        if (!strcasecmp(p, "tat") || !strcasecmp(p, "bat")) { for (int k = 0; k < OPT_COUNT; k++) if ((k != OPT_GPU_SMOOTH && k != OPT_GPU_CHEAP && k != OPT_GPU_ASTC && k != OPT_GPU_BC_COLD && k != OPT_GPU_BC_FILE && k != OPT_MEM_PAGES && k != OPT_MEM_LIMIT && k != OPT_MEM_PAGE && k != OPT_MEM_CACHE && !(k >= OPT_MEM_QUOTA && k <= OPT_MEM_STALE) && !(k >= OPT_MEM_PREPARE && k <= OPT_RAM_IDLE)) || p[0] == 't' || p[0] == 'T') put(k, p[0] == 'b' || p[0] == 'B', who); continue; }
+        if (!strcasecmp(p, "tat") || !strcasecmp(p, "bat")) { for (int k = 0; k < OPT_COUNT; k++) if ((k != OPT_GPU_SMOOTH && k != OPT_GPU_CHEAP && k != OPT_GPU_ASTC && k != OPT_GPU_BC_COLD && k != OPT_GPU_BC_FILE && k != OPT_MEM_PAGES && k != OPT_MEM_LIMIT && k != OPT_MEM_PAGE && k != OPT_MEM_CACHE && !(k >= OPT_MEM_QUOTA && k <= OPT_MEM_STALE) && !(k >= OPT_MEM_PREPARE && k <= OPT_MEM_UP_PATCH)) || p[0] == 't' || p[0] == 'T') put(k, p[0] == 'b' || p[0] == 'B', who); continue; }
         if (!strcasecmp(p, "cao")) { for (size_t k = 0; k < sizeof fast; k++) put(fast[k], true, who); for (size_t k = 0; k < sizeof slow; k++) put(slow[k], false, who); continue; }
         char *eq = strchr(p, '='); if (eq) *eq = 0;
         if (!strncasecmp(p, "hinh.", 5)) {
