@@ -104,14 +104,48 @@ static bool accelerator(Driver *d, int i) {
         && type == ANEURALNETWORKS_DEVICE_ACCELERATOR;
 }
 
+static uint32_t elements(const NpuGraph *g,int output);
+static int np_graph(Npu **n,NpuBackend *b,int mode,int half,float gain,NpuGraph *p) {
+    *p=(NpuGraph){.width=ROI_TILE,.height=ROI_TILE,.filter=mode,.fp16=half,.gain=gain};
+    for(int i=0;i<2;i++) {
+        AHardwareBuffer_Desc desc={.width=elements(p,i)*(1+half),.height=1,.layers=1,
+            .format=AHARDWAREBUFFER_FORMAT_BLOB,.usage=AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER |
+            AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN};
+        if(AHardwareBuffer_allocate(&desc,i?&p->output:&p->input)) {
+            if(i) AHardwareBuffer_release(p->input);
+            return NPU_UNAVAILABLE;
+        }
+    }
+    int rc=npu_build(n,b,p);
+    // npu_build giữ cả hai AHB đến khi giải phóng driver.
+    AHardwareBuffer_release(p->input);
+    AHardwareBuffer_release(p->output);
+    return rc;
+}
+
+static bool np_supported(NpuBackend *b) {
+    if(b->reason[0]) return false;
+    for(int half=0;half<=1;half++) for(int m=NPU_RCAS;m<=NPU_OPTICS_LIGHT;m++) {
+        Npu *n=NULL;
+        NpuGraph g;
+        if(!np_graph(&n,b,m,half,.85f,&g)) { npu_free(n); return true; }
+    }
+    strcpy(b->reason,"không dựng được đồ thị lọc");
+    return false;
+}
+
 int npu_probe(NpuBackend *list, int cap) {
     if (!list || cap <= 0) return 0;
-    int used = 0;
+    int used = 0,failed=0;
+    NpuBackend rejected[32];
     for (int k = 1; k <= 4 && used < cap; k++) {
         Driver d = {0};
         NpuBackend b = {.kind=k%4};
         snprintf(b.name,sizeof b.name,"%s",libs[b.kind]);
-        if (load_api(&d,&b) || b.kind) list[used++] = b;
+        if (load_api(&d,&b) || b.kind) {
+            if(np_supported(&b)) list[used++]=b;
+            else if(failed<32) rejected[failed++]=b;
+        }
         else {
             uint32_t count = 0;
             int start = used;
@@ -122,15 +156,18 @@ int npu_probe(NpuBackend *list, int cap) {
                 d.Device_getName(d.device,&name);
                 snprintf(b.name,sizeof b.name,"NNAPI[%u] %.100s",i,name ? name : "?");
                 b.device = i;
-                list[used++] = b;
+                NpuBackend test=b;
+                if(np_supported(&test)) list[used++]=test;
+                else if(failed<32) rejected[failed++]=test;
             }
             if (used == start) {
                 if (!b.reason[0]) strcpy(b.reason,"không có ACCELERATOR");
-                list[used++] = b;
+                if(failed<32) rejected[failed++]=b;
             }
         }
         if (d.lib) dlclose(d.lib);
     }
+    for(int i=0;i<failed && used<cap;i++) list[used++]=rejected[i];
     return used;
 }
 

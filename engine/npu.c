@@ -170,6 +170,7 @@ int npu_tile(Npu *n, uint64_t frame, uint64_t expiry_us, int input_fd) {
 #ifdef __ANDROID__
 #include "npu_android.inc"
 #include "npu_gpu.inc"
+#include "npu_service.inc"
 #else
 int npu_calibrate(FILE *log,const NpuBackend *b,int mode,int half,float gain,RoiCost *cost) {
     (void)log; (void)b; (void)mode; (void)half; (void)gain;

@@ -213,7 +213,9 @@ void optics_frame(OpticsAuto *a, double gpu_ms, bool generated, bool compiled);
     X(CPU_X15_ZERO, "cpu.rezero", 0, 0, "rẽ theo kết quả OR/XOR khi hai đường ghi đè cờ") \
     X(CPU_X15_SPIN, "cpu.quaynhe", 0, 0, "Chờ đọc trước khi thử lại khóa") \
     X(CPU_X15_PAIR, "cpu.haidich", 0, 0, "tra ô thứ hai khi trùng đích gián tiếp") \
-    X(SYNC_BALANCE, "nhip.canbang", 0, 0, "1 nhận Present và gỡ ghim con, 2 giữ nhân, 3 ưu tiên luồng được chờ")
+    X(SYNC_BALANCE, "nhip.canbang", 0, 0, "1 nhận Present và gỡ ghim con, 2 giữ nhân, 3 ưu tiên luồng được chờ") \
+    X(SYNC_LIBRARY, "nhip.thuvien", 0, 0, "gỡ ghim khi mở Vulkan và AAudio") \
+    X(SYNC_GROUP, "nhip.nhom", 0, 0, "mở rộng nhóm luồng nặng trong phiên ADPF")
 enum {
 #define X(id, name, def, live, what) OPT_##id,
     OPTS(X)
@@ -262,6 +264,14 @@ bool role_presenting(void);
 void role_guest(u32 id);
 void role_dependency(int tid, u32 guest);
 // Bài thử riêng có thể không liên kết dieu_phoi.c.
+static inline bool library_begin(void) {
+    extern bool role_library(bool) __attribute__((weak));
+    return opt_on(OPT_SYNC_LIBRARY) && role_library && role_library(true);
+}
+static inline void library_end(bool entered) {
+    extern bool role_library(bool) __attribute__((weak));
+    if (entered && role_library) role_library(false);
+}
 static inline void role_auxiliary(void) {
     extern void role_worker(void) __attribute__((weak));
     if (role_worker && atomic_load_explicit(&vg_opt[OPT_SYNC_BALANCE], memory_order_relaxed) >= 2) role_worker();

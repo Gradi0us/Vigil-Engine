@@ -112,6 +112,12 @@ static void check_scores(void) {
     assert(!truncate(path, 9) && !load_scores(path, &h, copy));
     unlink(path);
 }
+static void *reposition(void *arg) {
+    pthread_mutex_lock(&role_mu);
+    position(arg);
+    pthread_mutex_unlock(&role_mu);
+    return NULL;
+}
 static void check_balance(const double *power, int peak, int second) {
     Member m[2] = {{0}};
     for (int i = 0; i < 2; i++) {
@@ -191,6 +197,20 @@ static void check_balance(const double *power, int peak, int second) {
     position(&m[1]);
     assert(writes == before);
     mine = m;
+    assert(!library_begin() && writes == before);
+    vg_opt[OPT_SYNC_LIBRARY] = 1;
+    assert(library_begin() && CPU_EQUAL(&affinity[1], &m->old));
+    pthread_t other;
+    assert(!pthread_create(&other, NULL, reposition, m));
+    assert(!pthread_join(other, NULL));
+    bool nested = library_begin();
+    assert(!nested);
+    library_end(nested);
+    assert(CPU_EQUAL(&affinity[1], &m->old));
+    vg_opt[OPT_SYNC_LIBRARY] = 0;
+    library_end(true);
+    assert(CPU_EQUAL(&affinity[1], &child.inherited) && writes == before + 2);
+    before = writes; // phần thư viện ở trên đã đổi mặt nạ hai lần
     presenter = 1;
     role_dependency(2, 0);
     assert(!atomic_load(&dependency));
@@ -224,7 +244,29 @@ static void check_balance(const double *power, int peak, int second) {
     members = NULL;
     presenter = 0;
 }
+static pthread_key_t test_key;
+static void *leave_scope(void *unused) {
+    (void)unused;
+    mine = members = calloc(1, sizeof *mine);
+    assert(mine && !pthread_setspecific(test_key, mine));
+    mine->tid = 1;
+    mine->old = online;
+    affinity[1] = online;
+    cpu_set_t one;
+    CPU_ZERO(&one); CPU_SET(0, &one);
+    move_member(mine, &one);
+    assert(library_begin());
+    affinity[1] = one;
+    library_end(true);
+    assert(CPU_EQUAL(&mine->old, &one) && !mine->moved);
+    assert(library_begin());
+    return NULL; // thoát ngay trong lời gọi thư viện
+}
 int main(void) {
+    assert(image_level[IMAGE_NPU]==0);
+    assert(!image_set("hinh.npu",2) && image_level[IMAGE_NPU]==0);
+    assert(image_set("hinh.npu",1) && image_level[IMAGE_NPU]==1);
+    assert(image_set("hinh.npu",0) && image_level[IMAGE_NPU]==0);
     double triple[] = {400,400,400,400,800,800,800,1000};
     double dual[] = {500,500,500,500,900,900,900,900};
     double pair[] = {500,500,500,500,500,500,900,900};
@@ -295,6 +337,12 @@ int main(void) {
         assert(lead.current == (i == 0 ? -1 : i == 7 ? 2 : 1));
     }
     assert(lead.changes == 1);
+    pthread_t thread;
+    vg_opt[OPT_SYNC_LIBRARY] = 1;
+    assert(!pthread_key_create(&test_key, forget_member));
+    assert(!pthread_create(&thread, NULL, leave_scope, NULL));
+    assert(!pthread_join(thread, NULL) && !members);
+    assert(!pthread_key_delete(test_key));
     puts("vai_thu OK");
     return 0;
 }

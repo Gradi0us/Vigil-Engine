@@ -193,7 +193,7 @@ typedef struct Member {
     u32 guest;
     _Atomic i64 tail_at;
     cpu_set_t base; // mặt nạ do nhip.nhan hoặc luồng nộp lệnh chọn khi không dùng vai
-    bool have_base;
+    bool have_base, in_library;
     bool sampled, heavy, extra, moved, lowered, clamped;
 } Member;
 static pthread_mutex_t role_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -269,6 +269,7 @@ static bool observe_member(Member *r) {
     return true;
 }
 static void move_member(Member *r, const cpu_set_t *mask) {
+    if (r->in_library) return;
     cpu_set_t set;
     cpu_set_t allowed, current;
     CPU_AND(&allowed, &r->old, &online);
@@ -491,6 +492,30 @@ void role_submit(void) {
         }
     }
     pthread_mutex_unlock(&role_mu);
+}
+
+// Thư viện có thể tạo luồng hoặc gọi ngược vào engine. Không giữ role_mu qua lời gọi.
+bool role_library(bool enter) {
+    Member *r = mine;
+    if (!r) return false;
+    bool started = false;
+    pthread_mutex_lock(&role_mu);
+    if (enter && !r->in_library && observe_member(r)) {
+        if (r->moved) move_member(r, NULL);
+        if (!r->moved) {
+            r->in_library = started = true;
+            opt_count(OPT_SYNC_LIBRARY, 0);
+        }
+    } else if (!enter && r->in_library) {
+        r->in_library = false;
+        cpu_set_t before = r->old;
+        if (observe_member(r) && CPU_EQUAL(&before, &r->old)) {
+            if (active) position(r);
+            else if (r->have_base) set_base(r, &r->base);
+        }
+    }
+    pthread_mutex_unlock(&role_mu);
+    return started;
 }
 
 static void release_core(Member *r) {

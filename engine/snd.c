@@ -509,9 +509,11 @@ static void *aa_opener(void *arg) {
     extern void role_worker(void) __attribute__((weak)); if (role_worker) role_worker();
     static const int tries[][2] = { { AAUDIO_SHARING_MODE_EXCLUSIVE, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY }, { AAUDIO_SHARING_MODE_SHARED, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY }, { AAUDIO_SHARING_MODE_SHARED, AAUDIO_PERFORMANCE_MODE_NONE } };
     AAudioStream *s = NULL; (void)arg;
+    bool unpinned = library_begin();
     if (aa_load()) for (int i = 0; i < 3 && !s; i++) s = aa_open(tries[i][0], tries[i][1]);
     if (s) aa.setBuffer(s, aa.burst(s) * aa_bursts);
     if (s && aa.start(s) != AAUDIO_OK) { aa.close(s); s = NULL; }
+    library_end(unpinned);
     aa_new = s;
     if (!s) atomic_store(&aa_opening.ready, true);
     atomic_store(&aa_opening.done, true);

@@ -60,12 +60,14 @@ int main(int argc,char **argv) {
     signal(SIGALRM,expired);
     alarm(60);
     int count=npu_probe(list,32);
+    int tried=0;
     for(int i=0;i<count;i++) {
         NpuBackend b=list[i];
         if(b.reason[0] || (argc>1 && strcmp(argv[1],b.name))) continue;
         if(argc>3 && !b.sync_fd) continue;
         printf("%s INT4 %s\n",b.name,probe_w4(b));
         int failed=0;
+        tried++;
         for(int m=NPU_RCAS;m<=NPU_OPTICS_LIGHT;m++) {
             for(int half=0;half<=1;half++) {
                 if(!strcmp(mode,half?"int8":"fp16")) continue;
@@ -75,10 +77,10 @@ int main(int argc,char **argv) {
                 failed+=rc!=0;
             }
         }
-        puts(failed?"FAIL (GPU fallback)":"PASS");
-        return failed!=0;
+        if(!failed) { puts("PASS"); return 0; }
+        printf("%s rejected, trying next backend\n",b.name);
     }
-    if(argc>1) { puts("FAIL backend unavailable"); return 3; }
+    if(argc>1 || tried) { puts("FAIL backend unavailable"); return 3; }
     puts("PASS GPU fallback (no accelerator)");
     return 0;
 }
