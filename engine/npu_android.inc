@@ -186,6 +186,14 @@ static int operand(Driver *d, uint32_t *id, int type, uint32_t rank, const uint3
            (data && d->Model_setOperandValue(d->model,*id,data,bytes));
 }
 
+#include "npu_filters.inc"
+
+static uint32_t elements(const NpuGraph *g,int output) {
+    if(!g->filter) return g->width*g->height*(output && g->upscale ? 4 : 1);
+    if(!output) return 3*(g->width+2)*(g->height+2);
+    return g->width*g->height*(g->filter==NPU_OPTICS_LIGHT ? 12 : 3);
+}
+
 static int compile_graph(Driver *d, const NpuGraph *g) {
     uint32_t shape[] = {1,g->height,g->width,1}, input, x, scalar[3];
     int type = g->fp16 ? ANEURALNETWORKS_TENSOR_FLOAT16 : ANEURALNETWORKS_TENSOR_QUANT8_ASYMM_SIGNED;
@@ -244,6 +252,9 @@ int npu_build(Npu **out, const NpuBackend *backend, const NpuGraph *g) {
     *out = NULL;
     if (!backend || (unsigned)backend->kind > 3 || !g || !g->width || !g->height ||
         g->width>16384 || g->height>16384 || (unsigned)g->fp16>1 || (unsigned)g->upscale>1 ||
+        (unsigned)g->filter>NPU_OPTICS_LIGHT ||
+        (g->filter && (!g->fp16 || g->upscale || g->width>4096 || g->height>4096 ||
+            (g->width|g->height)&1 || !(g->gain>=0 && g->gain<=1.4f))) ||
         !g->input || !g->output || g->input==g->output) return NPU_INVALID;
     NpuBackend b = *backend;
     Npu *n = allocate_job();
@@ -257,7 +268,7 @@ int npu_build(Npu **out, const NpuBackend *backend, const NpuGraph *g) {
         AHardwareBuffer *a = i ? g->output : g->input;
         AHardwareBuffer_Desc desc;
         AHardwareBuffer_describe(a,&desc);
-        d->size[i] = g->width*g->height*(1+g->fp16)*(i && g->upscale ? 4 : 1);
+        d->size[i] = elements(g,i)*(1+g->fp16);
         if (desc.format != AHARDWAREBUFFER_FORMAT_BLOB || desc.width < d->size[i]) rc = NPU_INVALID;
         else {
             AHardwareBuffer_acquire(a);
@@ -265,7 +276,7 @@ int npu_build(Npu **out, const NpuBackend *backend, const NpuGraph *g) {
             if (d->Memory_createFromAHardwareBuffer(a,&d->mem[i])) rc = NPU_DRIVER;
         }
     }
-    if (!rc) rc = compile_graph(d,g);
+    if (!rc) rc = g->filter ? compile_filter(d,g) : compile_graph(d,g);
     if (rc) npu_free(n);
     else *out = n;
     return rc;

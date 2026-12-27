@@ -238,9 +238,17 @@ static int gpu_init(Gpu *g, NpuGraph *graph, int sync) {
     VkComputePipelineCreateInfo cp = {ST(COMPUTE_PIPELINE_CREATE_INFO),.layout=g->pl,
         .stage={ST(PIPELINE_SHADER_STAGE_CREATE_INFO),.stage=VK_SHADER_STAGE_COMPUTE_BIT,.module=g->module,.pName="main"}};
     VK_TRY(vkCreateComputePipelines(d,NULL,1,&cp,NULL,&g->pipeline));
-    uint32_t size = graph->width*graph->height;
+    // The test packer launches one invocation per 32-bit word.
+    VkPhysicalDeviceProperties limits;
+    vkGetPhysicalDeviceProperties(g->physical,&limits);
+    for (int side=0; side<2; side++) {
+        uint64_t bytes=(uint64_t)elements(graph,side)*(1+graph->fp16);
+        if (!bytes || bytes%4 || (bytes+255)/256 > limits.limits.maxComputeWorkGroupCount[0] ||
+            4ull*elements(graph,side)>limits.limits.maxStorageBufferRange) return NPU_INVALID;
+    }
+    uint32_t size = elements(graph,0);
     int rc = record(g,0,size,graph->fp16);
-    if (!rc) rc = record(g,1,size*(graph->upscale?4:1),graph->fp16);
+    if (!rc) rc = record(g,1,elements(graph,1),graph->fp16);
     graph->input = g->tensors[0].ahb;
     graph->output = g->tensors[1].ahb;
     return rc;
@@ -389,6 +397,8 @@ static int measure(FILE *f, NpuBackend backend, NpuGraph p) {
     return rc;
 }
 
+#include "npu_filter_test.inc"
+
 void npu_test(FILE *f) {
     NpuBackend backends[32];
     fprintf(f,"ms mean/p95; wait=host fences + blocking run; npu=submit through completion (includes dependency); overlapping. copies=explicit CPU transfers only.\n");
@@ -398,6 +408,13 @@ void npu_test(FILE *f) {
     for (int i=0; i<count; i++)
         fprintf(f,"probe %s fd_api=%d %s\n",backends[i].name,backends[i].sync_fd,backends[i].reason);
     for (int i=0; i<count; i++) if (!backends[i].reason[0]) {
+        // Test the actual display-space filters before the generic transfer cases.
+        for (int w=640; w<=1280; w*=2) for (int mode=NPU_RCAS; mode<=NPU_OPTICS_LIGHT; mode++) {
+            if (filter_test(f,backends[i],mode,w,w*9/16)<0) {
+                fprintf(f,"aborted: pending filter work or timeout\n");
+                return;
+            }
+        }
         for (unsigned w=640; w<=1280; w+=320) for (int s=0; s<2; s++) for (int h=0; h<2; h++) {
             NpuGraph p = {.width=w,.height=w*9/16,.upscale=s,.fp16=h};
             int rc = measure(f,backends[i],p);
