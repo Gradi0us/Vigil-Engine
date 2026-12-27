@@ -57,6 +57,7 @@ static int disk_stream(int map, u64 at, u8 *copy, int slot, u32 age, int source,
                     mremap(view, PART, PART, MREMAP_FIXED | MREMAP_MAYMOVE, (void *)addr) != MAP_FAILED) {
                     span_forget(addr, addr + PART);
                     if (!pos) {
+                        disk_attach(slot, r->base);
                         *s = (DiskSlot){at, disk_sec(), 30, 0, bucket, 0};
                         if (disk_top <= (u32)slot) disk_top = (u32)slot + 1;
                         atomic_fetch_add(&ram_pages.used, DISK_CHUNK);
