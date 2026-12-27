@@ -203,7 +203,10 @@ void optics_frame(OpticsAuto *a, double gpu_ms, bool generated, bool compiled);
     X(VRAM_STREAM, "mem.bclo", 1, 0, "lưu nền BC D3D12 theo lô ngay khi hết lệnh") \
     X(VRAM_FINE, "mem.demmin", 0, 0, "cắt đuôi heap DEFAULT theo 64 KiB") \
     X(VRAM_BATCH, "mem.tranap", 0, 0, "trả upload nội bộ khi lô hoàn tất") \
-    X(MEM_UP_PATCH, "mem.napdem", 0, 0, "gộp cập nhật buffer vào bản nạp chưa gửi")
+    X(MEM_UP_PATCH, "mem.napdem", 0, 0, "gộp cập nhật buffer vào bản nạp chưa gửi") \
+    X(RAM_PROBE, "mem.dotre", 0, 0, "đo đọc thử một trang tệp ổ đĩa") \
+    X(RAM_LEARN, "mem.nhotuoi", 0, 0, "nhớ ô và vùng cấp phát quay lại sớm") \
+    X(RAM_CLUSTER, "mem.doccum", 0, 0, "đọc trước trong vùng cấp phát khi luồng chính lỗi trang")
 enum {
 #define X(id, name, def, live, what) OPT_##id,
     OPTS(X)

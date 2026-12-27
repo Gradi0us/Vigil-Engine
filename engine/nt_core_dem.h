@@ -80,6 +80,7 @@ static void disk_cache(int map, u64 limit) {
         LOCK(vm_mu);
         u64 at = disk_slot[i].at;
         bool unread = disk_slot[i].unread != 0;
+        bool watch = disk_tracking() && disk_origin[i] != 0;
         UNLOCK(vm_mu);
         if (!at) {
             if (d->at) { disk_discard(i); *d = (DiskTrack){0}; }
@@ -100,10 +101,13 @@ static void disk_cache(int map, u64 limit) {
                 } else if (entries[j] >> 62) modified = true;
             }
             // Cùng mẫu có cả đọc lẫn sửa: ưu tiên lần đọc để khỏi tính thừa.
-            if (unread && (present || modified)) {
+            if ((unread && (present || modified)) || (watch && present)) {
                 LOCK(vm_mu);
                 if (disk_slot[i].at == at) {
-                    if (present) disk_slot[i].unread = 0;
+                    if (present) {
+                        if (watch) disk_touch(&disk_slot[i], disk_sec());
+                        disk_slot[i].unread = 0;
+                    }
                     else disk_waste(&disk_slot[i]);
                 }
                 UNLOCK(vm_mu);
@@ -160,7 +164,7 @@ static void disk_cache(int map, u64 limit) {
                 cached += d->cached;
             }
     }
-    if (next && !disk_wave() && cached + DISK_CHUNK <= limit && (disk_bad < 6 || disk_good * 3 >= disk_bad))
+    if (next && !opt_on(OPT_RAM_CLUSTER) && !disk_wave() && cached + DISK_CHUNK <= limit && (disk_bad < 6 || disk_good * 3 >= disk_bad))
         for (u32 i = 0; i < disk_seen; i++) {
             DiskTrack *d = disk_track + i;
             if (d->at == next && !d->cached && !d->ahead) {
@@ -174,6 +178,7 @@ static void disk_cache(int map, u64 limit) {
     atomic_store(&ram_pages.mapped, mapped < cached ? mapped : cached);
 }
 
+#include "ram_monitor.h"
 #include "ram_mau.h"
 static bool disk_has_zram(void) {
     FILE *f = fopen("/proc/swaps", "r");
@@ -208,7 +213,7 @@ static bool disk_defer(int map, const DiskCandidate *d, u64 free_swap) {
     return disk_rle_bytes(words) <= sizeof words / 2;
 }
 // Thử một trang như mem.nguoi. Khi không có swap, dùng tuổi của tập trang cư trú ổn định.
-static u32 disk_rank(int map, DiskCandidate *pick, bool swap, bool over, int pressure, bool slight, bool special) {
+static u32 disk_rank(int map, DiskCandidate *pick, bool swap, bool over, int pressure, bool slight, bool special, bool rescue) {
     static DiskCandidate history[65536];
     u32 now = disk_sec();
     bool early = opt_on(OPT_MEM_EARLY) && !disk_try;
@@ -248,6 +253,7 @@ static u32 disk_rank(int map, DiskCandidate *pick, bool swap, bool over, int pre
         }
         Region *region = disk_fit(at);
         bool fit = region != NULL;
+        bool defer_age = fit && disk_age_defer(at, region->base, now, age, pressure, slight, rescue);
         if (fit && region->filed && !disk_try && opt_on(OPT_MEM_REWRITE)) {
             for (u32 j = 0; j < disk_top; j++) if (disk_slot[j].at == at) {
                 u32 wait = disk_slot[j].wait;
@@ -264,6 +270,8 @@ static u32 disk_rank(int map, DiskCandidate *pick, bool swap, bool over, int pre
             *d = (DiskCandidate){ .at = at, .count = anon + out };
         d->swapped = out;
         d->age++;
+        // Giữ lịch sử quét để lượt cứu kế tiếp vẫn chọn được ô này.
+        if (defer_age) { young = true; continue; }
         if (special) {
             if ((!stable && out) || d->age >= 3) {
                 pick[n] = *d;
@@ -296,7 +304,7 @@ static bool disk_special(int map, u8 *copy, DiskCandidate *pick, const RamInfo *
     if (!plan.rescue && !busy && !pushing && map >= 0 && s->avail < s->total / 2 &&
         plan.budget < DISK_CHUNK && disk_sec() - observed >= 2) {
         observed = disk_sec();
-        disk_rank(map, pick, false, false, pressure, false, true);
+        disk_rank(map, pick, false, false, pressure, false, true, false);
     }
     if (!urgent && !busy && !quiet) {
         if (prepare && !pushing) ram_wave.reason = ram_wave.blocked;
@@ -319,7 +327,7 @@ static bool disk_special(int map, u8 *copy, DiskCandidate *pick, const RamInfo *
     }
     // Khi gấp vẫn xét cả ô có một phần ở swap nếu vượt trần.
     // disk_ready vẫn kiểm tra tuổi theo mem.ghithua.
-    u32 n = disk_rank(map, pick, false, pushing && plan.rescue, pressure, slight, true);
+    u32 n = disk_rank(map, pick, false, pushing && plan.rescue, pressure, slight, true, plan.rescue);
     u64 sent = 0;
     int k = 0;
     disk_fast = plan.rescue || quiet;
@@ -390,7 +398,9 @@ static void *disk_manage(int map, u8 *copy) {
         disk_copy_idle(copy);
         RamInfo s; ram_info(&s);
         int pressure = ram_pressure();
-        disk_cache(map, ram_cache_size(&s, pressure));
+        u64 cache_limit = ram_cache_size(&s, pressure);
+        disk_cache(map, cache_limit);
+        if (disk_tracking() && opt_on(OPT_MEM_DISK)) disk_monitor(map, copy, &s, ram_pages.cached, cache_limit);
         u64 cap = ram_limit(), gpu = ram_gpu(), cpu = ram_cpu(&s);
         if (opt_on(OPT_MEM_QUOTA) && disk_sec() >= refresh) {
             disk_quota(0);
@@ -429,7 +439,7 @@ static void *disk_manage(int map, u8 *copy) {
             disk_special(map, copy, pick, &s, pushing, pushing && cpu + retained <= allowed + cap / 20)) continue;
         if (!exhausted && opt_on(OPT_MEM_DISK) && (disk_try || pushing || low || reserve) && disk_sec() >= pause) {
             bool slight = pushing && cpu + retained <= allowed + cap / 20;
-            u32 n = disk_rank(map, pick, s.swap_free > 64ull << 20, pushing, pressure, slight, false);
+            u32 n = disk_rank(map, pick, s.swap_free > 64ull << 20, pushing, pressure, slight, false, false);
             u64 sent = 0;
             u64 budget = early ? credit : 32ull << 20;
             if (disk_speed && !disk_try) budget = (disk_speed < 0 ? 128ull : (u64)disk_speed / 10 + 2) << 20;
@@ -463,7 +473,7 @@ static void *disk_manage(int map, u8 *copy) {
 // Kết quả là ảnh chụp nhiều lát, có thể thay đổi giữa hai lát.
 void ram_vm_inventory(u64 *tables, u64 *buffers, u64 *scanned, u64 *absent, int *complete) {
     *tables = sizeof disk_track + sizeof disk_slot + sizeof disk_life + sizeof disk_area +
-              sizeof disk_hot + sizeof disk_dirty + 65536ull * sizeof(DiskCandidate);
+              sizeof disk_origin + sizeof disk_attached + sizeof disk_history + sizeof disk_hot + sizeof disk_dirty + 65536ull * sizeof(DiskCandidate);
     *buffers = ram_copy_alloc + ram_pick_alloc;
     u64 hp = host_page(), cursor = 0;
     if (hp < PG || hp > 65536 || hp % PG) return;
