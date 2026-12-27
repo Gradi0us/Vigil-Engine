@@ -834,10 +834,11 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
         if (!open) return false
         val c = MotionEvent.obtain(e); c.offsetLocation(-screen.left.toFloat(), -screen.top.toFloat()); val r = screen.dispatchTouchEvent(c); c.recycle(); return r
     }
+    override fun onPause() { screen.releaseHardware(); super.onPause() }
     override fun dispatchKeyEvent(e: KeyEvent): Boolean {
         if (e.keyCode == KeyEvent.KEYCODE_BACK || e.keyCode == KeyEvent.KEYCODE_VOLUME_UP || e.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || sheet != null) return super.dispatchKeyEvent(e)
         if (e.keyCode == KeyEvent.KEYCODE_META_LEFT) { if (e.action == KeyEvent.ACTION_UP) openStart(); return true }
-        return (open && (e.action == KeyEvent.ACTION_DOWN || e.action == KeyEvent.ACTION_UP) && Engine.key(e.keyCode, e.action == KeyEvent.ACTION_DOWN)) || super.dispatchKeyEvent(e)
+        return (open && screen.hardwareKey(e)) || super.dispatchKeyEvent(e)
     }
     @Deprecated("Legacy back handling enabled in manifest")
     override fun onBackPressed() {

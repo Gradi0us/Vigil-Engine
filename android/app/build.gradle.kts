@@ -142,3 +142,5 @@ tasks.matching { it.name.matches(Regex("assemble(Engine|Pc)(Debug|Release)")) }.
         }
     }
 }
+
+dependencies { testImplementation("junit:junit:4.13.2") }
