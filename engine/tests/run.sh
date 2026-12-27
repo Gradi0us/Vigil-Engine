@@ -122,6 +122,36 @@ after=$(awk '/ ARM,/{print $1}' "$T/mark-1.txt")
 [ "$after" -lt "$before" ] && ok "cpu.danhdau: $before -> $after lệnh ARM" || no "cpu.danhdau số lệnh ARM"
 
 fi
+# Hai khách dùng chung ổ C riêng của từng máy chạy, không làm bẩn bài khác.
+if coi exe || coi w32; then
+    if command -v i686-w64-mingw32-gcc >/dev/null; then
+        if i686-w64-mingw32-gcc -std=gnu11 -O2 -Wall -Wextra guest/wow_fs.c -ladvapi32 -o "$T/wow_fs32.exe" &&
+           ${WCC:-x86_64-w64-mingw32-gcc} -std=gnu11 -O2 -Wall -Wextra guest/wow_fs.c -ladvapi32 -o "$T/wow_fs64.exe" &&
+           printf '%s\n' '__declspec(dllexport) int probe(void) { return 32; }' |
+           i686-w64-mingw32-gcc -shared -nostdlib -Wl,--entry,0 -x c - -o "$T/old32.dll"; then
+            for k in x64 arm64; do
+                [ "$k" = x64 ] && R=$X || R=$A
+                root=$(mktemp -d "$VIGIL_ROOT-wow-$k.XXXXXX") || { no "WOW64 $k mktemp"; continue; }
+                if VIGIL_ROOT="$root" timeout 60 $R "$T/wow_fs64.exe" seed &&
+                   cp "$T/old32.dll" "$root/Windows/System32/vg-old.dll" &&
+                   cp "$T/wow_fs32.exe" "$root/Windows/SysWOW64/vg-child.exe" &&
+                   cp "$T/wow_fs64.exe" "$root/Windows/System32/vg-x64.exe" &&
+                   VIGIL_ROOT="$root" timeout 60 $R "$T/wow_fs32.exe" &&
+                   VIGIL_ROOT="$root" timeout 60 $R "$T/wow_fs64.exe"; then
+                    ok "WOW64 tệp và registry $k"
+                else
+                    no "WOW64 tệp và registry $k ($root)"
+                fi
+            done
+        else
+            no "biên dịch khách WOW64"
+        fi
+    elif coi w32; then
+        no "WOW64 thiếu i686-w64-mingw32-gcc"
+    else
+        echo "Bỏ qua WOW64 vì thiếu i686-w64-mingw32-gcc"
+    fi
+fi
 if coi exe; then
 if ${WCC:-x86_64-w64-mingw32-gcc} -std=gnu11 -O2 -Wall -Wextra guest/danhdau.c -o "$T/danhdau.exe" &&
     python3 tests/danhdau.py "$T/danhdau.exe" > "$T/marks.txt"; then

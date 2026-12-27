@@ -33,7 +33,6 @@ static bool overwrite(Session *s, const char *path, const char *version) {
     u64 next=version_number(version,4);
     return strchr(mode,'d') ? next!=old : next>old || (next==old && strchr(mode,'e'));
 }
-#define MSI_INDEX "Software\\Vigil\\Installer\\"
 static u32 membership(Session *s, const char *kind, const char *id, bool *shared) {
     if (!guid(id)) return 0;
     const char *key=join(s,MSI_INDEX "%s",kind), *code=prop(s,"ProductCode");
@@ -45,7 +44,7 @@ static u32 membership(Session *s, const char *kind, const char *id, bool *shared
     free(old);
     if (shared) *shared=v!=NULL;
     if (!s->remove) v=v?join(s,"%s;%s",v,code):join(s,"%s",code);
-    return registry(s,2,key,id,v);
+    return registry(s,VIEW64,2,key,id,v);
 }
 static u32 clients(Session *s) {
     if (s->counted) return 0;
@@ -96,8 +95,7 @@ static u32 related(Session *s,bool remove) {
         while (list && *list) {
             char *id=strsep(&list,";");
             if (!guid(id) || EQ(id,prop(s,"ProductCode"))) continue;
-            const char *key=join(s,"2 " ARP "%s",id);
-            char *version=reg_text(key,"DisplayVersion"), *lang=reg_text(key,"Language");
+            char *version=product_text(id,"DisplayVersion"), *lang=product_text(id,"Language");
             u64 v=version_number(NZ(version),3), lo=version_number(C(1),3), hi=version_number(C(2),3);
             bool ok=version && (!*C(1)||v>lo||(v==lo&&(a&256))) && (!*C(2)||v<hi||(v==hi&&(a&512))) &&
                 (!*C(3) || contains(C(3),NZ(lang)) != !!(a&1024));

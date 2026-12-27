@@ -5,6 +5,7 @@
 //   DLL tích hợp có một ảnh PE thật trong bộ nhớ: cửa vào từng hàm nằm trong .text, bảng xuất nằm trong .rdata.
 #define _GNU_SOURCE
 #include "nt_ext.h"
+extern bool path_host_read(const char *, char *, size_t);
 #include "nt_thieu.h"
 #include "bo_nho.h"
 #include "jit_cache.h"
@@ -607,7 +608,7 @@ static bool file_in(const char *dir, const char *file, char *host, size_t cap) {
     memcpy(t, dir, n);
     if (n && t[n - 1] != '\\' && t[n - 1] != '/') t[n++] = '\\';
     strcpy(t + n, file);
-    return path_host(t, host, cap) && real_file(host);
+    return path_host_read(t, host, cap) && real_file(host);
 }
 static void app_dir(char *out, size_t cap) { snprintf(out, cap, "%s", main_module ? main_module->path : ""); char *s = strrchr(out, '\\'); if (s) *s = 0; }
 enum { FOUND_NONE, FOUND_FILE, FOUND_BUILTIN };
@@ -1158,7 +1159,7 @@ static Module *load(const char *name, const Search *s, u32 *err, int depth) {
         for (m = modules; m; m = m->next) if (!IMG(m)->data && same_text(m->path, full)) { m->refs++; return m; }
         bool system = starts(full, "C:\\") && (!strncasecmp(full + 3, "Windows\\System32\\", 17) || !strncasecmp(full + 3, "Windows\\Sysnative\\", 18)) && !strchr(full + 21, '\\');
         if (system && have) found = FOUND_BUILTIN;
-        else if (path_host(full, host, sizeof(host)) && real_file(host)) found = FOUND_FILE;
+        else if (path_host_read(full, host, sizeof(host)) && real_file(host)) found = FOUND_FILE;
     } else if (have && policy == USE_BUILTIN && !path) found = FOUND_BUILTIN;
     else found = find_dll(rel, have && !path, true, s, host, sizeof(host));
     u32 mem_size = 0; const u8 *mem = found == FOUND_BUILTIN && pe_nhung ? pe_nhung(bare, &mem_size) : NULL;
@@ -1315,7 +1316,7 @@ static u64 load_library(Cpu *c, bool w, u32 flags) {
         snprintf(rel, sizeof(rel), "%s", s);
         char *tail = strrchr(rel, '\\'); if (!strchr(tail ? tail : rel, '.')) strcat(rel, ".dll");
         bool full_path = rel[0] && (rel[1] == ':' || rel[0] == '\\' || rel[0] == '/');
-        if (full_path ? path_host(rel, host, sizeof(host)) && file_exists(host) : find_dll(rel, false, true, &q, host, sizeof(host)) == FOUND_FILE) {
+        if (full_path ? path_host_read(rel, host, sizeof(host)) && file_exists(host) : find_dll(rel, false, true, &q, host, sizeof(host)) == FOUND_FILE) {
             Image *im = map_image(host, NULL, 0, &e);
             if (im) { im->started = im->quiet = im->data = true; im->m.entry = 0; im->m.name[0] = 0; pthread_mutex_lock(&load_lock); link_module(&im->m); pthread_mutex_unlock(&load_lock); r = im->m.base | (flags & 0x20 ? 2 : 1); }
         } else { // DLL tích hợp: không có tệp, nhưng ảnh trong bộ nhớ đọc được

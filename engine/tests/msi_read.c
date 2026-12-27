@@ -57,7 +57,8 @@ int main(void) {
     for (unsigned unit = 512; unit <= 4096; unit *= 8) {
         size_t n = sample(b, unit);
         MDatabase db = {0};
-        if (!ms_parse(&db, b, n) || db.summary[15].value != 2 || !ms_table(&db, "File"))
+        if (!ms_parse(&db, b, n) || db.summary[15].value != 2 || !ms_table(&db, "File") ||
+            !db.summary[7].text || strcmp(db.summary[7].text, "Intel;1033"))
             return 1;
         MBlob cab = ms_stream(&db, "data.cab", false), out;
         if (!ms_cab(&db, cab, "payload", NULL, NULL, &out) || out.size != 5 || memcmp(out.data, "hello", 5))

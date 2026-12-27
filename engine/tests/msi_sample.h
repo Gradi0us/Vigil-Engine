@@ -79,7 +79,8 @@ static size_t sample(Octet *b, unsigned unit) {
           "payload", "main", "test.txt", "5", "", "", "0", "1");
     TABLE("Media", 4, KEYS("#DiskId", "#LastSequence", "DiskPrompt", "Cabinet"), "1", "1", "", "#data.cab");
     TABLE("Registry", 6, KEYS("Registry", "#Root", "Key", "Name", "Value", "Component_"), "reg", "1",
-          "Software\\VigilG4Test", "Test", "[ProductName]", "main");
+          "Software\\VigilG4Test", "Test", "[ProductName]", "main",
+          "machine", "2", "Software\\VigilG4Test", "Test", "[ProductName]", "main");
     TABLE("Shortcut", 6, KEYS("Shortcut", "Directory_", "Name", "Component_", "Target", "Arguments"), "link", "APP",
           "Test", "main", "[#payload]", "");
     TABLE("CreateFolder", 2, KEYS("Directory_", "Component_"), "APP", "main");
@@ -123,17 +124,22 @@ static size_t sample(Octet *b, unsigned unit) {
     p[74] = 5;
     memcpy(p + 76, "hello", 5);
     SampleStream *summary = stream("\005SummaryInformation");
-    summary->n = 72;
+    summary->n = 100;
     p = summary->data;
     put16(p, 65534);
     p[24] = 1;
     put32(p + 44, 48);
-    p[48] = 24;
-    p[52] = 1;
+    p[48] = 52;
+    p[52] = 2;
     p[56] = 15;
-    p[60] = 16;
-    p[64] = 3;
-    p[68] = 2;
+    p[60] = 24;
+    p[64] = 7;
+    p[68] = 32;
+    p[72] = 3;
+    p[76] = 2;
+    p[80] = 30;
+    p[84] = sizeof "Intel;1033";
+    memcpy(p + 88, "Intel;1033", sizeof "Intel;1033");
     memcpy(b, "\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", 8);
     b[24] = 62;
     b[26] = unit == 512 ? 3 : 4;
