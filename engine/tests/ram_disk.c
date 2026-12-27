@@ -34,6 +34,52 @@ static time_t test_time;
 #include "nt_core_ghi.h"
 #undef fstatvfs
 #undef time
+static bool wave_simulation(void) {
+    const u64 mb = 1ull << 20, total = 12ull << 30, low = total / 12;
+    const u64 goal = wave_goal(total, 3781 * mb);
+    for (int speed = -1; speed <= 256; speed += speed < 0 ? 1 : 256)
+        if (wave_buffered(false, 0, false, speed) || !wave_buffered(true, 0, false, speed) ||
+            !wave_buffered(false, mb, false, speed) || !wave_buffered(false, 0, true, speed)) return false;
+    if (!wave_pick(false, false, true, 0) || wave_pick(true, false, true, 1) ||
+        wave_pick(true, true, true, 0) || !wave_pick(true, true, false, 0) ||
+        !wave_pick(true, true, true, 1)) return false;
+    if (wave_allowed(true, false, false) || !wave_allowed(true, false, true) ||
+        !wave_allowed(true, true, false) || !wave_allowed(false, false, false)) return false;
+    if (wave_plan(false, false, false, 0, goal, 0, DISK_CHUNK).budget ||
+        wave_plan(false, true, false, 0, goal, goal, DISK_CHUNK).budget ||
+        wave_plan(true, false, false, 0, goal, goal, DISK_CHUNK).rescue) return false;
+    // 20 giây menu, chờ 5 giây xác nhận nguội. Ổ chuyển 224 MiB/s.
+    u64 avail = 1758 * mb, prev = avail, gpu = 0;
+    for (int i = 0; i < 120; i++) {
+        bool busy = i >= 80;
+        if (busy) { gpu += 64 * mb; avail -= 64 * mb; }
+        if (avail <= low) return false;
+        u64 loss = wave_loss(prev, avail, 250);
+        prev = avail;
+        bool urgent = wave_urgent(total, avail, avail - low, 1);
+        WavePlan p = wave_plan(busy, !busy, urgent, loss, goal, avail, DISK_CHUNK);
+        if (busy && (!p.rescue || loss != (i == 80 ? 256 : 144) * mb)) return false;
+        u64 moved = p.budget < 56 * mb ? p.budget : 56 * mb;
+        // Vào map chỉ còn zram, thu về nửa số byte đã chuyển.
+        if (i >= 20 && wave_pick(busy, p.rescue, busy, busy ? 1 : 0) &&
+            wave_allowed(busy, !busy, p.rescue))
+            avail += moved / DISK_CHUNK * DISK_CHUNK / (busy ? 2 : 1);
+        if (!busy && (avail > goal || (i >= 60 && goal - avail >= DISK_CHUNK))) return false;
+    }
+    if (gpu != 2560 * mb || avail <= low) return false;
+    // Phát lại mẫu lỗi, kể cả khi lần đo sau đứng yên dưới 1/8 RAM.
+    const u64 trace[] = {1503, 1403, 1321, 1179, 989, 834, 834};
+    prev = 1885 * mb;
+    for (unsigned i = 0; i < sizeof trace / sizeof trace[0]; i++) {
+        avail = trace[i] * mb;
+        u64 loss = wave_loss(prev, avail, 250);
+        bool urgent = wave_urgent(total, avail, avail > low ? avail - low : 0, 1);
+        WavePlan p = wave_plan(true, false, urgent, loss, goal, avail, DISK_CHUNK);
+        if (!urgent || !p.rescue || p.budget < 64 * mb || p.budget < loss / 4) return false;
+        prev = avail;
+    }
+    return wave_urgent(total, total / 4, total / 32, 1) && !wave_loss(1, 2, 250);
+}
 int main(int argc, char **argv) {
     const u64 total = 8ull << 30, pg = 4096;
     WaveWindow window = {0};
@@ -48,11 +94,7 @@ int main(int argc, char **argv) {
         !wave_busy(total, pg, 250, 0, 2049, 0) ||
         !wave_busy(total, pg, 250, 0, 0, 2049) ||
         wave_busy(total * 2, pg, 250, 129, 0, 0)) return 52;
-    if (wave_allowed(true, false, 2, true) || wave_allowed(true, false, 3, false) ||
-        !wave_allowed(true, false, 3, true) || !wave_allowed(true, true, 0, false) ||
-        !wave_allowed(false, false, 0, false)) return 53;
-    if (wave_budget(false, total, 0, total) || wave_budget(true, 100, 101, total) ||
-        wave_budget(true, 100, 97, total) != 3 || wave_budget(true, total, 0, total) != total / 1024) return 54;
+    if (!wave_simulation()) return 54;
     u64 record[] = {11, 42, wave_check(11, 42)};
     if (!wave_valid(11, total, record) || wave_valid(12, total, record) || wave_valid(11, 41, record)) return 55;
     record[1]++;

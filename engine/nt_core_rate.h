@@ -2,6 +2,7 @@
 typedef struct { u64 at; double tokens; } DiskBucket;
 static DiskBucket disk_bucket;
 static int disk_speed;
+static bool disk_fast;
 static u64 disk_limit = 32ull << 30;
 static double disk_ns_mb;
 static u64 disk_loss;
@@ -34,6 +35,9 @@ static u64 disk_delay(DiskBucket *bucket, int rate, u64 bytes, u64 now) {
     return 0;
 }
 static void disk_take(u64 bytes) {
+    // Khi dọn liên tục, pwrite trực tiếp hoặc từng đợt fdatasync
+    // tự giới hạn theo ổ. Vẫn giữ trần do người dùng đặt.
+    if (disk_fast && !disk_speed) return;
     int rate = disk_rate(disk_speed,disk_ns_mb,disk_loss);
     u64 wait;
     while ((wait = disk_delay(&disk_bucket,rate,bytes,disk_clock()))) {
