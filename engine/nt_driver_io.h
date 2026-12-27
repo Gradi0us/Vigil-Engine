@@ -68,7 +68,7 @@ static u32 lab_dispatch(File *f,u32 code,const void *in,u32 n,void *out,u32 cap,
         if (e) event_reset(e);
         ov->bytes=0;
         atomic_store_explicit((_Atomic u64 *)&ov->internal,0x103,memory_order_release);
-        q->pending[q->count++]=(LabWait){(u64)ov,tid,(ov->event&1)!=0,e};
+        lab_push(q,(LabWait){(u64)ov,tid,(ov->event&1)!=0,e});
         e=NULL; /* owned by the queue until completion */
     }
     pthread_mutex_unlock(&q->mu);

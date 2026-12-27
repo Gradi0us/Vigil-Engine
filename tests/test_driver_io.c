@@ -39,13 +39,22 @@ int main(void) {
     assert(lab_can_hold(&queue,0)==87);
     for (unsigned i=1;i<=32;i++) {
         assert(!lab_can_hold(&queue,i));
-        queue.pending[queue.count++]=(LabWait){.ov=i,.tid=i%2+1};
+        lab_push(&queue,(LabWait){.ov=i,.tid=i%2+1});
         assert(lab_can_hold(&queue,i)==87);
     }
     assert(lab_can_hold(&queue,33)==1816);
     assert(lab_take(&queue,0,1,false,done)==16 && queue.count==16);
     assert(lab_take(&queue,0,0,true,done)==1 && done[0].ov==1);
     assert(lab_take(&queue,0,0,false,done)==15 && !queue.count);
+    for (unsigned i=1;i<=32;i++) lab_push(&queue,(LabWait){.ov=i});
+    for (unsigned i=1;i<=23;i++) {
+        assert(lab_take(&queue,0,0,true,done)==1 && done[0].ov==i);
+        lab_push(&queue,(LabWait){.ov=i+32});
+    }
+    assert(lab_can_hold(&queue,55)==87);
+    assert(lab_take(&queue,31,0,false,done)==1 && done[0].ov==31);
+    assert(lab_take(&queue,0,0,false,done)==31);
+    for (unsigned i=0;i<31;i++) assert(done[i].ov==24+i+(i>=7));
     pthread_t a,b;
     assert(!pthread_barrier_init(&barrier,NULL,3));
     assert(!pthread_create(&a,NULL,race,NULL));
@@ -53,7 +62,7 @@ int main(void) {
     for (int pass=0;pass<ROUNDS;pass++) {
         for (unsigned i=1;i<=32;i++) {
             wins[i]=0;
-            queue.pending[queue.count++]=(LabWait){.ov=i,.tid=1};
+            lab_push(&queue,(LabWait){.ov=i,.tid=1});
         }
         pthread_barrier_wait(&barrier);
         pthread_barrier_wait(&barrier);
