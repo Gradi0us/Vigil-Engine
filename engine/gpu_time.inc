@@ -89,6 +89,7 @@ static void time_close(Dev *d) {
             if (!f->missing) {
                 u64 ns = (u64)((double)timing_union(f->spans, f->n) * d->props.limits.timestampPeriod);
                 if (gpu_dem) { dem_busy += ns; dem_samples++; }
+                if (opt_on(OPT_MEM_PREPARE)) atomic_fetch_add(&ram_wave.gpu_ns, ns);
                 if (atomic_load(&ram_stats)) timing_gpu(ns);
             }
         }
@@ -98,7 +99,7 @@ static void time_close(Dev *d) {
     pthread_mutex_unlock(&meter.mu);
 }
 VkResult gpu_submit(Dev *d, VkQueue q, const VkSubmitInfo2 *i, VkFence fence) {
-    if ((!gpu_dem && !atomic_load_explicit(&ram_stats, memory_order_relaxed)) || fence || !i->commandBufferInfoCount)
+    if ((!gpu_dem && !atomic_load_explicit(&ram_stats, memory_order_relaxed) && !opt_on(OPT_MEM_PREPARE)) || fence || !i->commandBufferInfoCount)
         return submit_parts(d, q, i, fence, NULL);
     u32 family = d->family;
     for (int k = 1; k < 3; k++) if (side_q[k].q == q) family = side_q[k].family;

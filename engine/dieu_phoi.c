@@ -694,6 +694,16 @@ static void pressure_changed(int level) { if (level >= 2) atomic_store(&tight, t
 // ---- nơi trình khung gọi ----
 void frame_session(const char *exe) {
     if (exe) snprintf(exe_path, sizeof exe_path, "%s", exe);
+    if (exe && opt_on(OPT_MEM_PREPARE)) {
+        extern void ram_program(const char *, u64) __attribute__((weak));
+        const char *root = *vg_root ? vg_root : getenv("VIGIL_ROOT"), *home = getenv("HOME");
+        char path[1200];
+        if (!root || !*root) {
+            snprintf(path, sizeof path, "%s/.vigil/c", home && *home ? home : "/tmp");
+            root = path;
+        }
+        if (ram_program) ram_program(root, exe_hash());
+    }
     core_child();
     pthread_mutex_lock(&role_mu);
     if (mine && mine->role != FREE) {

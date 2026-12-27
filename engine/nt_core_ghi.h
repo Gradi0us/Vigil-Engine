@@ -76,6 +76,7 @@ static bool disk_quota(u64 n) {
 }
 // Ô trống mới dùng lại có thể còn dữ liệu lần trước. Đục lỗ trước khi bỏ qua trang 0.
 static u32 disk_batch;
+static bool disk_dirty[DISK_SLOTS];
 static bool disk_store(int slot, const u8 *copy) {
     disk_busy = false;
     off_t offset = (off_t)slot * DISK_CHUNK;
@@ -101,10 +102,9 @@ static bool disk_store(int slot, const u8 *copy) {
     disk_take(bytes);
     u64 began = disk_clock();
     if (bytes && !disk_reserve(bytes)) return false;
-    static bool dirty[DISK_SLOTS];
-    if (bytes < DISK_CHUNK && dirty[slot] &&
+    if (bytes < DISK_CHUNK && disk_dirty[slot] &&
         fallocate(disk_fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, offset, DISK_CHUNK)) goto failed;
-    dirty[slot] = true;
+    disk_dirty[slot] = true;
     for (u64 i = 0; i < DISK_CHUNK;) {
         if (!data[i/hp]) { i += hp; continue; }
         u64 start = i;

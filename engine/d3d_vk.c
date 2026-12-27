@@ -1595,7 +1595,7 @@ u32 swap_present_image(Swap *s, VkImage src, VkImageLayout layout, VkFormat fmt,
         if (!s->surface && !window_open(s)) { fp_leave(fp); return DXGI_STATUS_OCCLUDED; }
     }
     cache_tick(s->d, false);
-    if (gpu_dem || atomic_load_explicit(&ram_stats, memory_order_relaxed)) time_close(s->d);
+    if (gpu_dem || atomic_load_explicit(&ram_stats, memory_order_relaxed) || opt_on(OPT_MEM_PREPARE)) time_close(s->d);
     frame_present();
     VkResult r = s->surface ? present_driver(s, src, layout, fmt, w, h, interval, (u32)ww, (u32)wh, sampled, samples) : present_copy(s, src, layout, fmt, w, h, interval);
     fp_leave(fp);

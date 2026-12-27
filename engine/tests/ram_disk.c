@@ -3,6 +3,7 @@
 #include "bo_nho.h"
 #include "toi_uu.h"
 #include "nt_core_nhip.h"
+#include "ram_dot.h"
 _Atomic u8 vg_opt[OPT_COUNT];
 #include <errno.h>
 #include <stdlib.h>
@@ -34,6 +35,32 @@ static time_t test_time;
 #undef fstatvfs
 #undef time
 int main(int argc, char **argv) {
+    const u64 total = 8ull << 30, pg = 4096;
+    WaveWindow window = {0};
+    wave_sample(&window, 1, 100);
+    wave_sample(&window, 2001, 80);
+    wave_sample(&window, 17001, 140);
+    wave_sample(&window, 17002, 185);
+    if (window.peak != 60 || wave_goal(total, 0) != total / 8 ||
+        wave_goal(total, window.peak) != 60 || wave_goal(total, total) != total / 3) return 51;
+    if (wave_busy(total, pg, 250, 128, 2048, 2048) ||
+        !wave_busy(total, pg, 250, 129, 0, 0) ||
+        !wave_busy(total, pg, 250, 0, 2049, 0) ||
+        !wave_busy(total, pg, 250, 0, 0, 2049) ||
+        wave_busy(total * 2, pg, 250, 129, 0, 0)) return 52;
+    if (wave_allowed(true, false, 2, true) || wave_allowed(true, false, 3, false) ||
+        !wave_allowed(true, false, 3, true) || !wave_allowed(true, true, 0, false) ||
+        !wave_allowed(false, false, 0, false)) return 53;
+    if (wave_budget(false, total, 0, total) || wave_budget(true, 100, 101, total) ||
+        wave_budget(true, 100, 97, total) != 3 || wave_budget(true, total, 0, total) != total / 1024) return 54;
+    u64 record[] = {11, 42, wave_check(11, 42)};
+    if (!wave_valid(11, total, record) || wave_valid(12, total, record) || wave_valid(11, 41, record)) return 55;
+    record[1]++;
+    if (wave_valid(11, total, record)) return 56;
+    if (wave_majflt("42 (tên ) có cách) R 4 5 6 7 8 9 10 11 1234 13", 7) != 1234 ||
+        wave_majflt("42 (thiếu) R 4", 7) != 7) return 57;
+    u64 entries[] = {1ull << 63, 5ull << 61, 0, 1ull << 62};
+    if (wave_source(entries, 2) || wave_source(entries, 3) != -1 || wave_source(entries, 4) != 1) return 58;
     test_time = time(NULL);
     vg_opt[OPT_MEM_QUOTA] = 1;
     if (argc == 3) {
