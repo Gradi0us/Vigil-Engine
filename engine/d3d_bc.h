@@ -17,6 +17,7 @@ void bc_stats(u64 out[6]);                         // ảnh, byte ảnh thật, 
 VkResult bc_initial(Dev *d, const VkImageCreateInfo *i, VkImage *out, bool fixed, const GInit *init);
 
 VkResult bc_image12(Dev *d, const VkImageCreateInfo *i, VkImage *out);
+void bc_pressure(bool high);
 void bc_retire(VkCommandBuffer cb);
 typedef struct { VkQueryPool pool; u32 at; } LoadStamp;
 LoadStamp load_begin(VkCommandBuffer cb, unsigned key, u64 pixels);

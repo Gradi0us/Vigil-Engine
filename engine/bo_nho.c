@@ -7,6 +7,7 @@
 #define _GNU_SOURCE
 #include "bo_nho.h"
 #include "toi_uu.h"
+#include "ram_cpu.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/futex.h>
@@ -722,6 +723,7 @@ void ram_line(FILE *out) {
 }
 extern void dxgi_budget_poll(void) __attribute__((weak));
 static void *ram_main(void *unused) {
+    if (opt_on(OPT_MEM_ECO)) ram_background_cpu();
     extern void role_background(void) __attribute__((weak)); if (role_background) role_background();
     (void)unused;
     prctl(PR_SET_NAME, "vg-ram"); tidier = true;

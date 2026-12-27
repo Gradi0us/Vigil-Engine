@@ -7,6 +7,7 @@
 #include <math.h>
 #include "d3d_bc.h"
 #include "toi_uu.h"
+#include "d3d_vram.h"
 #include "bo_nho.h"
 #include <stdatomic.h>
 #include <sys/stat.h>
@@ -306,7 +307,9 @@ static bool image_make(GTex *t, bool full, VkImage *h, GpuMem *mem, const GInit 
          d->vkCreateImage(d->h, &i, NULL, h)) != VK_SUCCESS) return false;
     VkMemoryDedicatedRequirements ded = { .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS }; VkMemoryRequirements2 r = { VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, &ded, { 0, 0, 0 } };
     VkImageMemoryRequirementsInfo2 mi = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2, NULL, *h }; d->vkGetImageMemoryRequirements2(d->h, &mi, &r);
-    if (gpu_alloc(d, &r.memoryRequirements, MEM_GPU, false, ded.requiresDedicatedAllocation || (ded.prefersDedicatedAllocation && (e->use & (G_RT | G_DEPTH))), *h, VK_NULL_HANDLE, mem)) {
+    bool reuse = opt_on(OPT_MEM_RT_POOL) && vram_pool(e->use & (G_RT | G_DEPTH), ded.requiresDedicatedAllocation);
+    if (reuse ? gpu_target(d, &r.memoryRequirements, ded.prefersDedicatedAllocation, *h, mem) :
+        gpu_alloc(d, &r.memoryRequirements, MEM_GPU, false, ded.requiresDedicatedAllocation || (ded.prefersDedicatedAllocation && (e->use & (G_RT | G_DEPTH))), *h, VK_NULL_HANDLE, mem)) {
         if (e->use & (G_RT | G_DEPTH)) gpu_label(mem, LOG_RT);
         VkBindImageMemoryInfo b = { VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO, NULL, *h, mem->mem, mem->off }; if (d->vkBindImageMemory2(d->h, 1, &b) == VK_SUCCESS) return true;
         gpu_free(d, mem);
@@ -869,6 +872,7 @@ static void tex_zero(GCtx *g, GTex *t);
 static void tex_settle(GCtx *g, GTex *t) { if (t->clears) clear_settle(g, t); if (t->init) copy_init(g, t); if (t->blank) tex_zero(g, t); }
 // Khai sắp dùng một dải mức và lớp của ảnh. Trả bên (PRE hay MAIN) mà lệnh phải ghi vào. main: lệnh dùng nó chắc chắn nằm trong MAIN.
 static int tex_use(GCtx *g, GTex *t, u32 m0, u32 mips, u32 l0, u32 layers, VkImageLayout lay, u64 stage, u64 acc, bool write, int want) {
+    if (opt_on(OPT_MEM_VRAM_LOG)) gpu_touch(&t->m);
     tex_settle(g, t); int side = side_of(g, &t->o); u64 ss, sa; if (want == MAIN && side == PRE && g->bar[MAIN].n + g->bar[MAIN].any && t->bar_id[MAIN] == g->bar[MAIN].id) side = side_max(side, MAIN);
     if (t->t.type == 3) l0 = 0, layers = 1;
     if (write) { t->last_write = g->l->cur; g->dres = 0x3f; g->vres = true; if (t->t.usage == G_DYNAMIC) for (u32 l = l0; l < l0 + layers && l < t->t.layers; l++) for (u32 m = m0; m < m0 + mips && m < t->t.mips; m++) t->sh[l * t->t.mips + m].ok = false; }
@@ -891,6 +895,7 @@ static int tex_use(GCtx *g, GTex *t, u32 m0, u32 mips, u32 l0, u32 layers, VkIma
     side = side_max(side, want); mark_at(g, &t->o, side); return side;
 }
 static int buf_use(GCtx *g, GBuf *b, u64 stage, u64 acc, bool write, int want) {
+    if (opt_on(OPT_MEM_VRAM_LOG)) gpu_touch(b->mem);
     if (b->init) { // nội dung lúc tạo
         GBuf *s = b->init; b->init = NULL; mark(g, &s->o, false); VkCommandBuffer cb = cb_of(g, PRE);
         VkBufferCopy2 r = { VK_STRUCTURE_TYPE_BUFFER_COPY_2, NULL, s->off, b->off, b->size }; VkCopyBufferInfo2 i = { VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2, NULL, s->h, b->h, 1, &r }; g->d->vkCmdCopyBuffer2(cb, &i);
@@ -2109,6 +2114,14 @@ void gfx_update_buf(GCtx *g, GBuf *d, u64 off, u64 n, const void *p) {
     d->ver++; if (g->batch_up > 64u << 20 && !g->pass.open) gfx_flush(g); // nạp dồn dập: nộp bớt để vùng upload quay vòng
     if (d->shadow && off == 0 && n == d->size) d->shadow_ok = true;
     if (d->shadow && d->shadow_ok) { memcpy(d->shadow + off, p, n); if (!idle_lazy(&d->o)) { off = 0; n = d->size; p = d->shadow; } }
+    // buf_use gỡ init ngay khi ghi lệnh chép đầu tiên. Trước đó chỉ CPU thấy bản này.
+    if (d->init && d->init->map && opt_on(OPT_MEM_UP_PATCH)) {
+        GBuf *s = d->init;
+        memcpy(s->map + off, p, n);
+        host_sync(g->d, s->mem, s->off + off, n, true);
+        opt_count(OPT_MEM_UP_PATCH, n);
+        return;
+    }
     if (d->map && !d->init && idle_lazy(&d->o)) { memcpy(d->map + off, p, n); host_sync(g->d, d->mem, d->off + off, n, true); return; }
     if (d->rename && off == 0 && n == d->size && buf_rename(d)) { memcpy(d->map, p, n); host_sync(g->d, d->mem, d->off, n, true); renamed(g, d); return; }
     VkBuffer h; u64 at; GpuMem *m; void *t = upload(g, n, 16, &h, &at, &m); if (!t) return;
