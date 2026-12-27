@@ -698,7 +698,7 @@ static void vk_shrink(int level) {
 }
 #include "bo_nho_gpu.inc"
 void dvk_memory_tick(Dev *d) {
-    if (opt_on(OPT_MEM_RESIDENT) || opt_on(OPT_MEM_BC_BACK) || opt_on(OPT_MEM_VRAM_LOG)) vram_tick(d);
+    if (opt_on(OPT_MEM_VK_BUDGET) || opt_on(OPT_MEM_BC_BACK) || opt_on(OPT_MEM_VRAM_LOG)) vram_tick(d);
     if (opt_on(OPT_MEM_DYNAMIC)) return;
     static _Atomic u64 next; u64 t = now_ns(), n = atomic_load(&next); if (t < n || !opt_on(OPT_MEM_SINGLE) || !atomic_compare_exchange_strong(&next, &n, t + 250000000ull)) return; mem_trim(d, t - 500000000ull); } // gọi mỗi khung: khối trống quá nửa giây thì trả máy
 static u64 mem_trimmer(int level, void *who) { (void)level; return opt_on(OPT_MEM_TRIM) && !opt_on(OPT_MEM_DYNAMIC) ? mem_trim(who, now_ns()) : 0; }
@@ -755,7 +755,7 @@ static bool alloc_piece(bool target, Dev *d, const VkMemoryRequirements *q, int 
             if (k) opt_count(OPT_MEM_VK_REUSE, size);
         }
         if (k && !k->block->used) p->empties--;
-        if (!k && alone && target && size <= full / 2 && !(opt_on(OPT_MEM_RESIDENT) && atomic_load(&vram_high))) {
+        if (!k && alone && target && size <= full / 2 && !(opt_on(OPT_MEM_VK_BUDGET) && atomic_load(&vram_high))) {
             // Vừa đủ cho đích đầu, vẫn cho phép cắt lại khi hết đời.
             block_new(d, p, t, size, VK_NULL_HANDLE, VK_NULL_HANDLE, address, false, &k);
         }
@@ -767,7 +767,7 @@ static bool alloc_piece(bool target, Dev *d, const VkMemoryRequirements *q, int 
             u64 room = ram_max(Z_VK);
             if (ms.held >= room || full > room - ms.held) full = size;
         }
-        if (opt_on(OPT_MEM_RESIDENT) && atomic_load(&vram_high) && !alone && full > (2ull << 20))
+        if (opt_on(OPT_MEM_VK_BUDGET) && atomic_load(&vram_high) && !alone && full > (2ull << 20))
             full = size > (2ull << 20) ? size : 2ull << 20;
         for (; !k && !alone && full >= size; full /= 2) {
             Chunk *w;

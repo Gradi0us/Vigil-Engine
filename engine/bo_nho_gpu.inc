@@ -21,9 +21,9 @@ static void vram_tick(Dev *d) {
             empty/mb, t.recent/mb, t.bound/mb, empty/mb, budget/mb, usage/mb, measured, high);
         opt_count(OPT_MEM_VRAM_LOG, 1);
     }
-    if (high && opt_on(OPT_MEM_RESIDENT)) {
+    if (high && opt_on(OPT_MEM_VK_BUDGET)) {
         u64 freed = mem_trim(d, now);
-        if (freed) opt_count(OPT_MEM_RESIDENT, freed);
+        if (freed) opt_count(OPT_MEM_VK_BUDGET, freed);
     }
     if (opt_on(OPT_MEM_BC_BACK) && !d->bc) bc_pressure(high);
 }
