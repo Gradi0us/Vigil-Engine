@@ -1095,15 +1095,29 @@ static void barriers(Dev *d, VkCommandBuffer c, const VkImageMemoryBarrier2 *m, 
     VkDependencyInfo i = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = g != NULL, .pMemoryBarriers = g, .imageMemoryBarrierCount = n, .pImageMemoryBarriers = m };
     d->vkCmdPipelineBarrier2(c, &i);
 }
+// Native presentation owns these slots. A latency wait and the next present
+// may both visit a slot. Retire each submission once, even if depth changes.
+static VkResult frame_retire(Dev *d, Frame *f) {
+    if (!f || !f->busy) return VK_SUCCESS;
+    VkResult r = d->vkWaitForFences(d->h, 1, &f->fence, VK_TRUE, UINT64_MAX);
+    if (!r) r = d->vkResetFences(d->h, 1, &f->fence);
+    if (!r) f->busy = false;
+    return r;
+}
 static VkResult frame_init(Dev *d, Frame *f) {
     VkResult r = 0;
     if (!f->pool) {
         VkCommandPoolCreateInfo p = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, .queueFamilyIndex = d->family };
-        if ((r = d->vkCreateCommandPool(d->h, &p, NULL, &f->pool))) { f->pool = 0; return r; }
-        VkCommandBufferAllocateInfo a = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = f->pool, .commandBufferCount = 1 };
-        if ((r = d->vkAllocateCommandBuffers(d->h, &a, &f->cmd))) return r;
+        VkCommandPool pool; VkCommandBuffer cmd; VkFence fence;
+        if ((r = d->vkCreateCommandPool(d->h, &p, NULL, &pool))) return r;
+        VkCommandBufferAllocateInfo a = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .commandBufferCount = 1 };
         VkFenceCreateInfo n = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
-        if ((r = d->vkCreateFence(d->h, &n, NULL, &f->fence))) { f->fence = 0; return r; }
+        if ((r = d->vkAllocateCommandBuffers(d->h, &a, &cmd)) ||
+            (r = d->vkCreateFence(d->h, &n, NULL, &fence))) {
+            d->vkDestroyCommandPool(d->h, pool, NULL);
+            return r;
+        }
+        f->pool = pool; f->cmd = cmd; f->fence = fence;
     }
     if ((r = d->vkResetCommandPool(d->h, f->pool, 0))) return r;
     VkCommandBufferBeginInfo b = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
@@ -1362,10 +1376,17 @@ static VkResult present_driver(Swap *s, VkImage src, VkImageLayout layout, VkFor
     Dev *d = s->d; Frame *f = &s->f[s->head % FRAMES]; VkResult r = 0; u32 at = 0;
     const bool linear = fmt == VK_FORMAT_R8G8B8A8_SRGB || fmt == VK_FORMAT_B8G8R8A8_SRGB || fmt == VK_FORMAT_R16G16B16A16_SFLOAT; // GPU tự đổi gamma khi chép giữa hai dạng, miễn đích cũng là sRGB
     Frame *o = s->head >= deep ? &s->f[(s->head - deep) % FRAMES] : NULL; const u64 t0 = now_ns();
-    if (o && o != f && o->busy && (r = d->vkWaitForFences(d->h, 1, &o->fence, 1, ~0ull))) return r;
-    if (f->busy) { if ((r = d->vkWaitForFences(d->h, 1, &f->fence, 1, ~0ull))) return r; d->vkResetFences(d->h, 1, &f->fence); f->busy = false; }
+    if ((r = frame_retire(d, o)) || (r = frame_retire(d, f))) return r;
     { u64 elapsed = now_ns() - t0; timing_wait(elapsed); frame_wait_gpu(elapsed); } MARK("trinh: het cho khung cu", deep, 0);
-    if (!f->got) { VkSemaphoreCreateInfo g = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO }; if ((r = d->vkCreateSemaphore(d->h, &g, NULL, &f->got))) return r; }
+    // Allocate before acquiring. An allocation failure must not strand an
+    // acquired image or leave its binary semaphore signalled on retry.
+    if ((r = frame_init(d, f))) return r;
+    if (!f->got) {
+        VkSemaphore got;
+        VkSemaphoreCreateInfo g = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+        if ((r = d->vkCreateSemaphore(d->h, &g, NULL, &got))) return r;
+        f->got = got;
+    }
     for (int turn_ = 0;; turn_++) {
         if ((!s->chain || s->stale || ((level || ratio < 100 || requested) && s->variable_extent && (ww != s->cw || wh != s->ch)) || s->cinterval != (interval > 0) || s->clinear != linear) && (r = chain_make(s, ww, wh, interval, linear))) { chain_drop(s, false); return r == VK_NOT_READY ? 0 : r; } // làm dở thì bỏ hết, lần sau làm lại
         // Chuẩn bị trước khi nhận ảnh để lỗi cấp phát không bỏ lại semaphore đã báo.
@@ -1387,7 +1408,7 @@ static VkResult present_driver(Swap *s, VkImage src, VkImageLayout layout, VkFor
         s->stale = true;
     }
     if (r == VK_ERROR_SURFACE_LOST_KHR) { chain_drop(s, true); return 0; } // lần trình sau mở lại
-    if (r || (r = frame_init(d, f))) return r;
+    if (r) return r;
     if (draw) net_draw(s, f, at, src, layout, linear, level, filter, area, false);
     if (ratio < 100 && (s->logged_w != w || s->logged_h != h)) {
         log_api("Vigil Optics %d: %ux%u -> %ux%u, RCAS %d", draw ? filter : 2, w, h, s->cw, s->ch, draw ? level : 0);
@@ -1571,7 +1592,7 @@ void swap_wait_latency(Swap *s, int frames) {
     if (!s->surface) wait_room(s, frames > 0 ? (u64)frames : 0);
     else for (int i = frames > 0 ? frames : 0; i < FRAMES && (u64)i < s->head; i++) { // khung cũ hơn `frames` lượt phải xong
         Frame *f = &s->f[(s->head - 1 - (u64)i) % FRAMES];
-        if (f->busy) s->d->vkWaitForFences(s->d->h, 1, &f->fence, 1, ~0ull);
+        if (frame_retire(s->d, f)) break;
     }
     fp_leave(fp);
 }
