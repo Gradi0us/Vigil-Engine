@@ -48,14 +48,14 @@ static double filter_error(const NpuGraph *p,Gpu *g,double *sum_sq) {
     return maxerr;
 }
 
-static int filter_test(FILE *out,NpuBackend b,int mode,int w,int h,int half) {
+static int filter_test(FILE *out,NpuBackend b,int mode,int w,int h,int half,float gain,RoiCost *cost) {
     Gpu gpu={.log=out};
-    NpuGraph p={.width=w,.height=h,.fp16=half,.filter=mode,.gain=.85f};
+    NpuGraph p={.width=w,.height=h,.fp16=half,.filter=mode,.gain=gain};
     Npu *n=NULL;
     int rc=gpu_init(&gpu,&p,b.sync_fd);
     b.sync_fd=gpu.sync;
     if(!rc) rc=npu_build(&n,&b,&p);
-    double run[12],total[12],err=0,sum_sq=0;
+    double base[12],gpu_err=0,run[12],total[12],err=0,sum_sq=0;
     int count=0,fences=0;
     for(int k=0;k<14 && !rc;k++) {
         if(k==0 || k==7) {
@@ -68,12 +68,24 @@ static int filter_test(FILE *out,NpuBackend b,int mode,int w,int h,int half) {
                 }
             }
         }
-        double times[5];
+        double times[5],wait=0,t=now_ms(),ms=0;
+        int fd=-1;
+        rc=submit(&gpu,2,&fd);
+        if(!rc) rc=gpu_wait(&gpu,2,t,&ms,&wait);
+        if(rc) break;
+        if(k==0 || k==7) {
+            double dummy=0;
+            gpu_err=fmax(gpu_err,filter_error(&p,&gpu,&dummy));
+        } else base[count]=ms;
+        // Không cho kết quả GPU còn sót che lỗi ghi của NPU.
+        if(k==0 || k==7) memset(gpu.pixels[1].map,255,4*elements(&p,1));
+
         rc=cycle(&gpu,n,times,&fences);
         if(rc) break;
         if(k==0 || k==7) err=fmax(err,filter_error(&p,&gpu,&sum_sq));
         else { run[count]=times[2]; total[count++]=times[4]; }
     }
+    qsort(base,count,sizeof(double),compare_ms);
     qsort(run,count,sizeof(double),compare_ms);
     qsort(total,count,sizeof(double),compare_ms);
     fprintf(out,"%s %s %s %dx%d rc=%d samples=%d max_abs=%.6g",b.name,half?"FP16":"INT8",
@@ -86,10 +98,31 @@ static int filter_test(FILE *out,NpuBackend b,int mode,int w,int h,int half) {
     }
     uint64_t io=(uint64_t)(elements(&p,0)+elements(&p,1))*(1+half);
     fprintf(out," tensor_io_bytes=%llu fences=%d",(unsigned long long)io,fences);
-    fprintf(out," quality=%s\n",!rc && count==12 && err<=2./255?"PASS":"FAIL");
+    int ok=!rc && count==12 && err<=2./255 && gpu_err<.0001;
+    RoiCost timing={0};
+    if(count==12) {
+        double gpu_us=500*(base[5]+base[6]),total_us=500*(total[5]+total[6]);
+        if(gpu_us>0 && gpu_us<UINT32_MAX && total_us>0 && total[11]*1000<UINT32_MAX)
+            timing=(RoiCost){12,(uint32_t)gpu_us,(uint32_t)ceil(total_us),
+                             (uint32_t)ceil(total[11]*1000),ok && gpu.bits!=0};
+        fprintf(out," gpu_us=%.2f gpu_err=%.6g total_us=%.2f",gpu_us,gpu_err,total_us);
+    }
+    if(cost) *cost=timing;
+    int eligible=w==ROI_TILE && h==ROI_TILE && npu_capacity(&timing,ROI_PERIOD_US,1);
+    fprintf(out," route=%s quality=%s\n",eligible?"candidate":"GPU",ok?"PASS":"FAIL");
     fflush(out);
     npu_free(n);
     if(gpu.dirty || rc==NPU_TIMEOUT) return -1;
     gpu_free(&gpu);
-    return rc || count!=12 || err>2./255;
+    return !ok;
+}
+
+int npu_calibrate(FILE *log,const NpuBackend *b,int mode,int half,float gain,RoiCost *cost) {
+    if(!cost) return NPU_INVALID;
+    *cost=(RoiCost){0};
+    if(!log || !b || b->reason[0] || (unsigned)b->kind>3 || (unsigned)half>1 ||
+       (mode!=NPU_RCAS && mode!=NPU_OPTICS_LIGHT) || !(gain>=0 && gain<=1.4f))
+        return NPU_INVALID;
+    int rc=filter_test(log,*b,mode,ROI_TILE,ROI_TILE,half,gain,cost);
+    return rc<0 ? NPU_TIMEOUT : rc ? NPU_DRIVER : NPU_OK;
 }

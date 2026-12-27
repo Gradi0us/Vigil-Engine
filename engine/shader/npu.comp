@@ -2,11 +2,105 @@
 layout(local_size_x=64) in;
 layout(binding=0,std430) buffer Pixels { float pixel[]; };
 layout(binding=1,std430) buffer Tensor { uint word[]; };
-layout(push_constant) uniform Params { uint count, fp16, unpacking; };
+layout(push_constant) uniform Params { uint count, fp16, unpacking, width, height, ox, oy, scale; float gain; };
+
+const uint core=240u;
+shared uint sums[64];
+vec3 readRGB(uint i) {
+    return vec3(pixel[i],pixel[i+1],pixel[i+2]);
+}
+float luma(vec3 c) { return dot(c,vec3(.2126,.7152,.0722)); }
+float light(uint x,uint y) { return luma(readRGB(3u*(y*width+x))); }
+
+// Mỗi nhóm lấy mẫu cách 4 pixel, so với hai điểm sát bên.
+void scoreTile() {
+    uint lane=gl_LocalInvocationID.x;
+    uvec2 base=gl_WorkGroupID.xy*core;
+    uint w=min(core,width-base.x),h=min(core,height-base.y);
+    uint nx=(w+3)/4, n=nx*((h+3)/4);
+    uint sum=0;
+    for(uint i=lane;i<n;i+=64) {
+        uint x=base.x+4*(i%nx),y=base.y+4*(i/nx);
+        float c=light(x,y);
+        sum+=uint(round(255.*max(abs(c-light(min(x+1,width-1),y)),
+                                 abs(c-light(x,min(y+1,height-1))))));
+    }
+    sums[lane]=sum;
+    barrier();
+    for(uint k=32;k>0;k>>=1) {
+        if(lane<k) sums[lane]+=sums[lane+k];
+        barrier();
+    }
+    if(lane==0) word[gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x]=sums[0]/n;
+}
+
+// Đối chứng GPU dùng cùng ảnh RGB có đệm 1 pixel.
+void baseline(uint i) {
+    uint s=unpacking==5?1u:2u;
+    if(i>=width*height*s*s) return;
+    int stride=int(width+2)*3;
+    int j=(int(i/(width*s*s))+1)*stride+3*(int(i%(width*s)/s)+1);
+    vec3 c=readRGB(uint(j)),v=c;
+    if(s==2) {
+        int dx=(i&1)==0?-3:3,dy=((i/(width*s))&1)==0?-stride:stride;
+        float t=.2171875;
+        v=mix(mix(c,readRGB(uint(j+dx)),t),mix(readRGB(uint(j+dy)),readRGB(uint(j+dy+dx)),t),t);
+    } else {
+        float l=luma(c),a=l,b=l,sum=0.;
+        vec3 lo=c,hi=c;
+        int offsets[4]=int[4](-3,3,-stride,stride);
+        for(int k=0;k<4;k++) {
+            vec3 u=readRGB(uint(j+offsets[k]));
+            float y=luma(u);
+            sum+=y; a=min(a,y); b=max(b,y);
+            lo=min(lo,u); hi=max(hi,u);
+        }
+        float d=gain*smoothstep(.008,.04,b-a)*(1.-smoothstep(.2,.55,b-a))*(l-.25*sum);
+        lo-=c; hi-=c;
+        v+=clamp(d,max(lo.x,max(lo.y,lo.z)),min(hi.x,min(hi.y,hi.z)));
+    }
+    for(uint k=0;k<3;k++) word[3*i+k]=floatBitsToUint(v[k]);
+}
+
+float padded(uint j) {
+    uint i=j/3;
+    ivec2 p=ivec2(ox,oy)+ivec2(i%258,i/258)-9;
+    p=clamp(p,ivec2(0),ivec2(width,height)-1);
+    return pixel[3*(uint(p.y)*width+uint(p.x))+j%3];
+}
+void composite(uint i) {
+    uint side=core*scale;
+    if(i>=side*side) return;
+    uvec2 q=uvec2(i%side,i/side),p=q+uvec2(ox,oy)*scale;
+    uvec2 extent=uvec2(width,height)*scale;
+    if(any(greaterThanEqual(p,extent))) return;
+    uvec2 d=min(q,uvec2(side-1)-q);
+    float a=smoothstep(0.,float(8*scale),float(min(d.x,d.y)));
+    uint j=3*((q.y+8*scale)*256*scale+q.x+8*scale);
+    uint dst=3*(p.y*extent.x+p.x);
+    for(uint k=0;k<3;k++,j++) {
+        float v;
+        if(fp16!=0) v=unpackHalf2x16(word[j/2])[j%2];
+        else v=(float(bitfieldExtract(int(word[j/4]),int(j%4)*8,8))+128.)/255.;
+        pixel[dst+k]=mix(pixel[dst+k],v,a);
+    }
+}
 void main() {
     uint i = gl_GlobalInvocationID.x;
+    if(unpacking==4) { scoreTile(); return; }
+    if(unpacking==5 || unpacking==6) { baseline(i); return; }
+    if(unpacking==8) { composite(i); return; }
     uint j = i * (fp16 != 0 ? 2u : 4u);
     if (j >= count) return;
+    if(unpacking==7) {
+        if(fp16!=0) word[i]=packHalf2x16(vec2(padded(j),padded(j+1)));
+        else {
+            uint v=0;
+            for(uint k=0;k<4;k++) v|=(uint(int(roundEven(clamp(padded(j+k),0.,1.)*255.-128.)))&255u)<<(8*k);
+            word[i]=v;
+        }
+        return;
+    }
     bool rgb = (unpacking & 2u) != 0u;
     if ((unpacking & 1u) == 0u) {
         if (fp16 != 0) word[i] = packHalf2x16(vec2(pixel[j],pixel[j+1]));

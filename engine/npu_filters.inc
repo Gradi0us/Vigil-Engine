@@ -109,17 +109,5 @@ static int compile_filter(Driver *d,const NpuGraph *g) {
     if(g->fp16) x=g->filter==NPU_RCAS?rcas_graph(&f,g->gain):optics_graph(&f);
     else x=g->filter==NPU_RCAS?qrcas(&f,&q,g->gain):qoptics(&f,&q);
     if(f.failed || d->Model_identifyInputsAndOutputs(d->model,1,&f.input,1,&x) || d->Model_finish(d->model)) return NPU_DRIVER;
-    double start=now_ms();
-    if(d->neuron) {
-        if(d->Compilation_create(d->model,&d->comp)) return NPU_DRIVER;
-    } else {
-        const void *devices[]={d->device};
-        bool supported[96]={0};
-        if(f.ops>96 || d->Model_getSupportedOperationsForDevices(d->model,devices,1,supported)) return NPU_UNAVAILABLE;
-        for(unsigned i=0;i<f.ops;i++) if(!supported[i]) return NPU_UNAVAILABLE;
-        if(d->Compilation_createForDevices(d->model,devices,1,&d->comp)) return NPU_DRIVER;
-    }
-    int rc=d->Compilation_finish(d->comp);
-    d->compile_ms=now_ms()-start;
-    return rc?NPU_DRIVER:0;
+    return compile_checked(d,f.ops);
 }
