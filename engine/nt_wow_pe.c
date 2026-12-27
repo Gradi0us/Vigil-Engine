@@ -1,5 +1,6 @@
 // Bộ nạp PE32 (i386): EXE và DLL 32 bit, PEB32, TEB32, TLS.
 #include "nt_wow.h"
+extern bool path_host_read(const char *, char *, size_t);
 #include "nt_thieu.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -318,12 +319,16 @@ u32 wow_library(const char *name, u32 *err) { // HMODULE 32 bit
     if (m && !m->exe) { m->refs++; h = m->base; goto out; }
     bool has_dir = strpbrk(name, "\\/") != NULL, found = false;
     bare_name(name, b, sizeof b);
-    if (has_dir) found = path_host(name, host, sizeof host) && is_pe32(host);
+    if (has_dir) found = path_host_read(name, host, sizeof host) && is_pe32(host);
     else if (wow_modules) {
         snprintf(win, sizeof win, "%s", wow_modules->path);
         char *s = strrchr(win, '\\');
-        if (s) { snprintf(s + 1, sizeof win - (size_t)(s + 1 - win), "%s", b); found = path_host(win, host, sizeof host) && is_pe32(host); }
-        if (!found) found = path_host(b, host, sizeof host) && is_pe32(host);
+        if (s) { snprintf(s + 1, sizeof win - (size_t)(s + 1 - win), "%s", b); found = path_host_read(win, host, sizeof host) && is_pe32(host); }
+        if (!found) {
+            snprintf(win, sizeof win, "C:\\Windows\\System32\\%s", b);
+            found = path_host_read(win, host, sizeof host) && is_pe32(host);
+        }
+        if (!found) found = path_host_read(b, host, sizeof host) && is_pe32(host);
     }
     extern const u8 *pe_nhung32(const char *, u32 *);
     u32 size = 0;

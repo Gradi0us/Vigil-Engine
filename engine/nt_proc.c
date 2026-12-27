@@ -8,6 +8,7 @@
 //     sync      bảng đối tượng đồng bộ có tên, mỗi ô 512 byte, chờ bằng futex chung
 #define _GNU_SOURCE
 #include "nt_ext.h"
+extern bool path_host_read(const char *, char *, size_t);
 #include "toi_uu.h"
 #include <dirent.h>
 #include <stdarg.h>
@@ -1205,7 +1206,7 @@ static u32 spawn(const char *exe, const char *script, const char *line, const ch
 }
 
 static bool is_script(const char *p) { const char *e = strrchr(p, '.'); return e && (!strcasecmp(e, ".bat") || !strcasecmp(e, ".cmd")); }
-static bool is_file(const char *win, char *host, size_t cap) { struct stat s; return path_host(win, host, cap) && !stat(host, &s) && S_ISREG(s.st_mode); }
+static bool is_file(const char *win, char *host, size_t cap) { struct stat s; return path_host_read(win, host, cap) && !stat(host, &s) && S_ISREG(s.st_mode); }
 static const char *tail_of(const char *p) { const char *t = p; for (; *p; p++) if (*p == '\\' || *p == '/' || *p == ':') t = p + 1; return t; }
 static bool is_msi(const char *p) {
     const char *t = tail_of(p);

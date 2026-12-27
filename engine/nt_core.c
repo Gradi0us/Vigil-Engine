@@ -1334,10 +1334,14 @@ static bool path_parts(const char *p, char *out, size_t cap, size_t root, bool r
     return true;
 }
 
+static bool path_extended(const char *p) {
+    return is_sep(p[0]) && (is_sep(p[1]) || p[1] == '?') && p[2] == '?' && is_sep(p[3]);
+}
+
 // Đường dẫn bất kỳ -> dạng đầy đủ "X:\a\b", đã gộp "." và "..", bỏ dấu chấm và dấu cách ở cuối tên
 bool path_full(const char *p, char *out, size_t cap) {
     char cwd[PMAX]; bool raw = false;
-    if (!strncmp(p, "\\\\?\\", 4) || !strncmp(p, "\\??\\", 4)) { p += 4; raw = true; }
+    if (path_extended(p)) { p += 4; raw = true; }
     else if (!strncmp(p, "\\\\.\\", 4) || !strncmp(p, "//?/", 4)) p += 4;
     if (cap < 4 || !*p || (is_sep(p[0]) && is_sep(p[1]))) return false; // UNC: không có mạng
     cwd_get(cwd, sizeof cwd);
@@ -1385,9 +1389,44 @@ static bool dir_known(const char *dir, const char *name, char *hit, size_t cap) 
     return ok;
 }
 
+static _Thread_local u64 wow_fs_disabled;
+
+static bool path_component(const char *p, const char *name) {
+    size_t n = strlen(name);
+    return !cmpin(p, name, n) && (!p[n] || p[n] == '\\');
+}
+
+// Chỉ đổi đường dẫn đã chuẩn hóa. Trả true khi có thể tìm bản PE32 cũ.
+static bool wow_redirect(char *f) {
+    if (cmpin(f, "C:\\Windows\\", 11)) return false;
+    char *p = f + 11;
+    if (path_component(p, "Sysnative")) {
+        memcpy(p, "System32", 8);
+        memmove(p + 8, p + 9, strlen(p + 9) + 1);
+        return false;
+    }
+    if (wow_fs_disabled) return false;
+    if (!cmpi(p, "regedit.exe")) {
+        strcpy(p, "SysWOW64\\regedit.exe");
+        return true;
+    }
+    if (!path_component(p, "System32")) return false;
+    if (p[8]) {
+        static const char *const skip[] = { "catroot", "catroot2", "driverstore", "drivers\\etc", "logfiles", "spool" };
+        for (size_t i = 0; i < sizeof skip / sizeof *skip; i++)
+            if (path_component(p + 9, skip[i])) return false;
+    }
+    memcpy(p, "SysWOW64", 8);
+    return p[8] != 0;
+}
+
 // Chỉ ghép chữ, chưa hỏi đĩa. f: dạng Windows đầy đủ (PMAX byte); trả về độ dài phần gốc trong out, -1 nếu hỏng
-static int path_plain(const char *win, char *f, char *out, size_t cap) {
+static int path_plain(const char *win, char *f, char *out, size_t cap, bool redirect, bool *legacy) {
     if (!path_full(win, f, PMAX)) { errno = ENOENT; return -1; }
+    if (WOW_ON && redirect) {
+        bool mapped = wow_redirect(f);
+        if (legacy) *legacy = mapped;
+    }
     const char *root = f[0] == 'C' ? root_dir() : f[0] == 'Z' ? "" : NULL;
     if (!root) { errno = ENOTDIR; return -1; }
     size_t base = strlen(root);
@@ -1398,11 +1437,11 @@ static int path_plain(const char *win, char *f, char *out, size_t cap) {
     return (int)base;
 }
 static void drop_last(char *p) { char *s = strrchr(p, '/'); if (s) *s = 0; }
-bool path_host(const char *win, char *out, size_t cap) {
+static bool path_resolve(const char *win, char *out, size_t cap, bool redirect, bool *legacy) {
     char f[PMAX], typed[PMAX]; struct stat st;
     int dev = path_device(win), base;
     if (dev) { snprintf(out, cap, "%s", dev == DEV_NUL ? "/dev/null" : dev == DEV_IN ? "/proc/self/fd/0" : "/proc/self/fd/1"); return true; }
-    if ((base = path_plain(win, f, out, cap)) < 0) return false;
+    if ((base = path_plain(win, f, out, cap, redirect, legacy)) < 0) return false;
     if (!f[3] || !lstat(out, &st)) return true;
     size_t n = (size_t)base; bool quick = opt_on(OPT_IO_DIR) && strlen(out) < sizeof typed;
     if (quick) { // thư mục chứa nó đã từng được dò: khỏi đi lại từng nấc
@@ -1435,6 +1474,36 @@ bool path_host(const char *win, char *out, size_t cap) {
     return true;
 }
 
+bool path_host(const char *win, char *out, size_t cap) {
+    return path_resolve(win, out, cap, true, NULL);
+}
+
+// Không dùng đường dự phòng cho thao tác có thể sửa hoặc xóa tệp.
+bool path_host_read(const char *win, char *out, size_t cap) {
+    bool legacy = false;
+    if (!path_resolve(win, out, cap, true, &legacy)) return false;
+    struct stat st;
+    if (legacy && lstat(out, &st) && errno == ENOENT) {
+        char old[PMAX];
+        if (path_resolve(win, old, sizeof old, false, NULL) && strlen(old) < cap &&
+            !stat(old, &st) && S_ISREG(st.st_mode)) {
+            u8 dos[64], pe[26];
+            int fd = open(old, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+            if (fd >= 0) {
+                if (pread(fd, dos, 64, 0) == 64 && !memcmp(dos, "MZ", 2)) {
+                    u32 off;
+                    memcpy(&off, dos + 60, sizeof off);
+                    if (off >= 64 && pread(fd, pe, 26, off) == 26 &&
+                        !memcmp(pe, "PE\0\0\x4c\x01", 6) && pe[24] == 11 && pe[25] == 1)
+                        strcpy(out, old);
+                }
+                close(fd);
+            }
+        }
+    }
+    return true;
+}
+
 // Lỗi sau một thao tác tệp: Windows tách "không có tệp" và "không có thư mục cha"
 static u32 path_err(const char *host) {
     int e = errno;
@@ -1445,12 +1514,13 @@ static u32 path_err(const char *host) {
     }
     return errno_to_win(e);
 }
-static bool host_of(Cpu *c, const char *win, char *out) { // PMAX byte
+static bool host_mode(Cpu *c, const char *win, char *out, bool read_only) { // PMAX byte
     if (!win || !*win) { set_err(c, E_NOPATH); return false; }
-    if (!path_host(win, out, PMAX)) { set_err(c, errno == ENAMETOOLONG ? E_TOOLONG : E_NOPATH); return false; }
+    if (!(read_only && WOW_ON ? path_host_read : path_host)(win, out, PMAX)) { set_err(c, errno == ENAMETOOLONG ? E_TOOLONG : E_NOPATH); return false; }
     return true;
 }
-static bool bad_name(const char *p) { if (!strncmp(p, "\\\\?\\", 4) || !strncmp(p, "\\??\\", 4)) p += 4; return strpbrk(p, "*?\"<>|") != NULL; }
+static bool host_of(Cpu *c, const char *win, char *out) { return host_mode(c, win, out, false); }
+static bool bad_name(const char *p) { if (path_extended(p)) p += 4; return strpbrk(p, "*?\"<>|") != NULL; }
 
 AW(GetFullPathName) {
     STR(p, 0); char f[PMAX]; u32 cap = U32(1);
@@ -1645,7 +1715,7 @@ static u64 file_open(Cpu *c, const char *name, u32 access, u32 share, u32 disp, 
     u32 err = 0; File *f = NULL; int fd = -1;
     if (disp == 3 && opt_on(OPT_IO_DIR)) { // mở tệp đã có, gõ đúng tên: mở luôn rồi mới xem nó là gì, bớt hai lời gọi hệ thống
         char full[PMAX];
-        if (path_plain(name, full, h, sizeof h) >= 0 && (fd = open(h, O_CLOEXEC | O_NOCTTY | O_NONBLOCK | (ap && !wr ? O_APPEND : 0) | (wr || ap ? O_RDWR : O_RDONLY))) >= 0) {
+        if (path_plain(name, full, h, sizeof h, true, NULL) >= 0 && (fd = open(h, O_CLOEXEC | O_NOCTTY | O_NONBLOCK | (ap && !wr ? O_APPEND : 0) | (wr || ap ? O_RDWR : O_RDONLY))) >= 0) {
             if (!fstat(fd, &st) && S_ISREG(st.st_mode) && !is_sep(name[strlen(name) - 1]) && (!(wr || ap) || st.st_mode & 0222)) {
                 LOCK(file_mu);
                 if (!share_ok(&st, access, share)) err = E_SHARING; else { f = file_new_st(fd, access, true, h, st); f->share = share; f->flags = flags; f->del = flags & 0x04000000; }
@@ -1656,7 +1726,7 @@ static u64 file_open(Cpu *c, const char *name, u32 access, u32 share, u32 disp, 
             close(fd); fd = -1;
         }
     }
-    if (!host_of(c, name, h)) return BAD_HANDLE;
+    if (!host_mode(c, name, h, disp == 3 && !wr && !ap && !(access & (A_DELETE | 0x110)) && !(flags & 0x04000000))) return BAD_HANDLE;
     LOCK(file_mu);
     ex = !stat(h, &st);
     if (!ex) { u32 e = path_err(h); if (disp == 3 || disp == 5 || e != E_NOFILE) err = e; else if (is_sep(name[strlen(name) - 1])) err = E_NAME; }
@@ -2061,7 +2131,11 @@ static u64 find_first(Cpu *c, const char *p, void *out, u32 op, bool w) {
         while (n && (pattern[n - 1] == ' ' || pattern[n - 1] == '.')) pattern[--n] = 0;
         if (!n) return failv(c, E_NOFILE, BAD_HANDLE);
     }
-    if (!host_of(c, d, h)) return BAD_HANDLE;
+    if (WOW_ON && !strpbrk(pattern, "*?<>\"")) {
+        if (!host_mode(c, p, h, true)) return BAD_HANDLE;
+        drop_last(h);
+        if (!*h) strcpy(h, "/");
+    } else if (!host_of(c, d, h)) return BAD_HANDLE;
     if (stat(h, &st)) return failv(c, errno == ENOTDIR ? 267 : E_NOPATH, BAD_HANDLE);
     if (!S_ISDIR(st.st_mode)) return failv(c, 267, BAD_HANDLE);
     char full[PMAX]; bool root = path_full(d, full, sizeof full) && !full[3];
@@ -2183,8 +2257,10 @@ AW(CreateDirectoryEx) { return make_dir(c, 1, w); }
 AW(MoveFile) { HOST(a, 0); HOST(b, 1); RET(do_move(a, b, 2)); }
 AW(MoveFileEx) { if (!arg(c, 1)) return U32(2) & 4 ? 1 : fail(c, E_PARAM); HOST(a, 0); HOST(b, 1); RET(do_move(a, b, U32(2))); } // bit 4: xóa khi khởi động lại, bỏ qua
 AW(MoveFileWithProgress) { HOST(a, 0); HOST(b, 1); RET(do_move(a, b, U32(4))); }
-AW(CopyFile) { HOST(a, 0); HOST(b, 1); RET(do_copy(a, b, U32(2))); }
-AW(CopyFileEx) { HOST(a, 0); HOST(b, 1); RET(do_copy(a, b, U32(5) & 1)); }
+#define READ_HOST(v, i) char v[PMAX]; { STR(p_##v, i); if (!host_mode(c, p_##v, v, true)) return 0; }
+AW(CopyFile) { READ_HOST(a, 0); HOST(b, 1); RET(do_copy(a, b, U32(2))); }
+AW(CopyFileEx) { READ_HOST(a, 0); HOST(b, 1); RET(do_copy(a, b, U32(5) & 1)); }
+#undef READ_HOST
 AW(ReplaceFile) {
     HOST(a, 0); HOST(b, 1); struct stat st;
     if (stat(a, &st) || stat(b, &st)) return fail(c, E_NOFILE);
@@ -2196,12 +2272,12 @@ static bool link_barred(const char *to, const char *from) { char d[PMAX]; struct
 static bool forced(const char *what);
 AW(CreateHardLink) { HOST(a, 0); HOST(b, 1); if (!forced("link") && !link(b, a)) return 1; int e = forced("link") ? EACCES : errno; if ((e == EPERM || e == EACCES || e == EOPNOTSUPP) && link_barred(a, b)) return fail(c, E_FUNCTION); return fail(c, e == ENOENT ? path_err(b) : errno_to_win(e)); }
 AW(CreateSymbolicLink) { return fail(c, E_NOPRIV); }
-static bool stat_plain(const char *p, struct stat *st) { char f[PMAX], h[PMAX]; return p && *p && opt_on(OPT_IO_DIR) && !path_device(p) && path_plain(p, f, h, sizeof h) >= 0 && !stat(h, st); } // gõ đúng tên thì một lời gọi là đủ
+static bool stat_plain(const char *p, struct stat *st) { char f[PMAX], h[PMAX]; return p && *p && opt_on(OPT_IO_DIR) && !path_device(p) && path_plain(p, f, h, sizeof h, true, NULL) >= 0 && !stat(h, st); } // gõ đúng tên thì một lời gọi là đủ
 AW(GetFileAttributes) {
     { STR(p, 0); if (p && bad_name(p)) return failv(c, E_NAME, BAD32); }
     STR(p, 0); char h[PMAX]; struct stat st;
     if (!stat_plain(p, &st)) {
-        if (!host_of(c, p, h)) return BAD32;
+        if (!host_mode(c, p, h, true)) return BAD32;
         if (stat(h, &st) && lstat(h, &st)) return failv(c, path_err(h), BAD32);
     }
     if (!S_ISDIR(st.st_mode) && is_sep(p[strlen(p) - 1])) return failv(c, E_NAME, BAD32);
@@ -2212,7 +2288,7 @@ AW(GetFileAttributesEx) {
     if (U32(1) || (p && path_device(p))) return fail(c, E_PARAM);
     if (p && bad_name(p)) return fail(c, E_NAME);
     if (!stat_plain(p, &st)) {
-        if (!host_of(c, p, h)) return 0;
+        if (!host_mode(c, p, h, true)) return 0;
         if (stat(h, &st) && lstat(h, &st)) return fail(c, path_err(h));
     }
     if (!S_ISDIR(st.st_mode) && is_sep(p[strlen(p) - 1])) return fail(c, E_NAME);
@@ -3020,8 +3096,22 @@ F(IsProcessorFeaturePresent) { // FASTFAIL (23) báo không có để CRT kết 
 }
 F(IsWow64Process) { *P(u32, 1) = 0; return 1; }
 F(IsWow64Process2) { *P(u16, 1) = 0; if (P(u16, 2)) *P(u16, 2) = 0x8664; return 1; }
-F(Wow64DisableWow64FsRedirection) { return fail(c, E_FUNCTION); }
-F(Wow64RevertWow64FsRedirection) { return fail(c, E_FUNCTION); }
+F(Wow64DisableWow64FsRedirection) {
+    if (!WOW_ON) return fail(c, E_FUNCTION);
+    if (!P(u64, 0)) return fail(c, E_PARAM);
+    *P(u64, 0) = wow_fs_disabled;
+    wow_fs_disabled = 1;
+    return 1;
+}
+F(Wow64RevertWow64FsRedirection) {
+    if (!WOW_ON) return fail(c, E_FUNCTION);
+    wow_fs_disabled = arg(c, 0);
+    return 1;
+}
+F(Wow64EnableWow64FsRedirection) {
+    if (WOW_ON) wow_fs_disabled = !(u8)arg(c, 0);
+    return 1;
+}
 #include "nt_maywin.h"
 F(GetVersion) { WindowsVersion v = win32_version(); return v.build << 16 | v.minor << 8 | v.major; }
 static void ver_fill(u32 *o, bool w, WindowsVersion v) { // OSVERSIONINFO(EX)
@@ -3091,7 +3181,7 @@ AW(SearchPath) {
     for (char *s = list, *e;; s = e + 1) {
         e = s + strcspn(s, ";"); bool last = !*e; *e = 0;
         snprintf(t, sizeof t, "%s%s%s", s, *s && !is_sep(e[-1]) ? "\\" : "", n);
-        if (path_host(t, h, sizeof h) && !stat(h, &st) && !S_ISDIR(st.st_mode) && path_full(t, f, sizeof f)) {
+        if (path_host_read(t, h, sizeof h) && !stat(h, &st) && !S_ISDIR(st.st_mode) && path_full(t, f, sizeof f)) {
             u32 r = str_out(P(void, 4), U32(3), f, w);
             if (P(u64, 5) && r < U32(3)) { char *b = strrchr(f, '\\'); *b = 0; *P(u64, 5) = arg(c, 4) + (w ? (a2w(f, -1, NULL, 0) + 1) * 2 : strlen(f) + 1); }
             return r;
@@ -4046,7 +4136,7 @@ static void path_join(char *o, size_t cap, const char *dir, const char *file) {
     r[n] = 0;
     snprintf(o, cap, "%s", r);
 }
-AW(PathFileExists) { STR(p, 0); char h[PMAX]; struct stat st; if (!p || !host_of(c, p, h)) return 0; if (stat(h, &st)) return fail(c, path_err(h)); return 1; }
+AW(PathFileExists) { STR(p, 0); char h[PMAX]; struct stat st; if (!p || !host_mode(c, p, h, true)) return 0; if (stat(h, &st)) return fail(c, path_err(h)); return 1; }
 AW(PathIsDirectory) { STR(p, 0); char h[PMAX]; struct stat st; return p && *p && path_host(p, h, sizeof h) && !stat(h, &st) && S_ISDIR(st.st_mode) ? 0x10 : 0; }
 AW(PathFindFileName) { STR(p, 0); return p ? str_at(c, 0, name_at(p), p, w) : 0; }
 AW(PathFindExtension) { STR(p, 0); return p ? str_at(c, 0, ext_at(p), p, w) : 0; }
@@ -4824,7 +4914,7 @@ const Api api_core[] = {
     K(RegisterApplicationRestart) K(SetThreadExecutionState) K(GetSystemPowerStatus) K(GetSystemInfo) K(GetNativeSystemInfo) K(GlobalMemoryStatusEx) K(GlobalMemoryStatus)
     K(GetPhysicallyInstalledSystemMemory) K(GetCurrentProcessorNumber) K(GetCurrentProcessorNumberEx) K(GetActiveProcessorCount) K(GetMaximumProcessorCount) K(GetActiveProcessorGroupCount)
     K(GetMaximumProcessorGroupCount) K(GetNumaHighestNodeNumber) K(GetNumaNodeProcessorMask) K(GetNumaProcessorNode) K(GetLogicalProcessorInformation) K(GetLogicalProcessorInformationEx)
-    K(IsProcessorFeaturePresent) K(IsWow64Process) K(IsWow64Process2) K(Wow64DisableWow64FsRedirection) K(Wow64RevertWow64FsRedirection) K(GetVersion) K2(GetVersionEx) K(VerSetConditionMask)
+    K(IsProcessorFeaturePresent) K(IsWow64Process) K(IsWow64Process2) K(Wow64DisableWow64FsRedirection) K(Wow64RevertWow64FsRedirection) K(Wow64EnableWow64FsRedirection) K(GetVersion) K2(GetVersionEx) K(VerSetConditionMask)
     K2(VerifyVersionInfo) K(GetProductInfo) K(GetCurrentPackageId) K(GetCurrentPackageFullName) K(GetCurrentPackageFamilyName) K2(GetFirmwareEnvironmentVariable) K(GetFirmwareType)
     K(GetSystemFirmwareTable) K(EncodePointer) K(DecodePointer) K(EncodeSystemPointer) K(DecodeSystemPointer) K(EncodeRemotePointer) K(DecodeRemotePointer)
     K(SetSearchPathMode) K(MulDiv) K(Beep) K2(SearchPath) K2(FormatMessage) K(MultiByteToWideChar) K(WideCharToMultiByte) K(GetACP)

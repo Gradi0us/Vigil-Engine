@@ -54,7 +54,6 @@ F(RequestDeviceWakeup) { return fail(c, 1); } F(RequestWakeupLatency) { return U
 F(SetCPGlobal) { return fail(c, 5); } F(SetCachedSigningLevel) { return fail(c, 1314); }
 F(SetUserGeoName) { bool w = true; SARG(s, 0, 16); if (!s || strlen(s) < 2 || strlen(s) > 3) return fail(c, 87); u64 k = 0; u16 a[64], b[16]; if (ADV("RegCreateKeyW", 0x80000001u, (u64)wide("Control Panel\\International\\Geo", a, 64), (u64)&k)) return fail(c, 5);
     u16 v[16]; wide(s, v, 16); ADV("RegSetValueExW", k, (u64)wide("Name", b, 16), 0, 1, (u64)v, (wlen(v) + 1) * 2); ADV("RegCloseKey", k); return 1; }
-F(Wow64EnableWow64FsRedirection) { return 1; }               // tiến trình 64 bit: không có gì để đổi, thành công
 FAILS(AllocateUserPhysicalPagesNuma, 1314)                   // cần SeLockMemoryPrivilege
 // tên gói ứng dụng: Tên_Phiênbản_KiếnTrúc_TàiNguyên_MãNhàPhátHành
 static const char *const archs[] = { "x86", "", "", "", "", "arm", "", "", "", "x64", "", "neutral", "arm64" };
@@ -410,7 +409,7 @@ static const Api api_n2_ntdll[] = {
     { "kernel32", "Wow64GetThreadSelectorEntry", f_Wow64GetThreadSelectorEntry, NULL }, { "kernel32", "LoadAppInitDlls", f_LoadAppInitDlls, NULL }, { "kernel32", "RegisterWaitForInputIdle", f_RegisterWaitForInputIdle, NULL },
     { "kernel32", "RequestDeviceWakeup", f_RequestDeviceWakeup, NULL }, { "kernel32", "RequestWakeupLatency", f_RequestWakeupLatency, NULL }, { "kernel32", "SetSystemPowerState", f_SetSystemPowerState, NULL },
     { "kernel32", "SetCPGlobal", f_SetCPGlobal, NULL }, { "kernel32", "SetCachedSigningLevel", f_SetCachedSigningLevel, NULL }, { "kernel32", "SetUserGeoName", f_SetUserGeoName, NULL },
-    { "kernel32", "Wow64EnableWow64FsRedirection", f_Wow64EnableWow64FsRedirection, NULL }, { "kernel32", "AllocateUserPhysicalPagesNuma", f_AllocateUserPhysicalPagesNuma, NULL },
+    { "kernel32", "AllocateUserPhysicalPagesNuma", f_AllocateUserPhysicalPagesNuma, NULL },
     { "kernel32", "PackageIdFromFullName", f_PackageIdFromFullName, NULL }, { "kernel32", "PackageFullNameFromId", f_PackageFullNameFromId, NULL }, { "ntdll", "TpAllocWork", f_TpAllocWork, NULL },
     { "ntdll", "TpAllocTimer", f_TpAllocTimer, NULL }, { "ntdll", "TpAllocWait", f_TpAllocWait, NULL }, { "ntdll", "TpAllocIoCompletion", f_TpAllocIoCompletion, NULL }, { "ntdll", "TpAllocPool", f_TpAllocPool, NULL },
     { "ntdll", "TpAllocCleanupGroup", f_TpAllocCleanupGroup, NULL }, { "ntdll", "TpPostWork", f_TpPostWork, NULL }, { "ntdll", "TpReleaseWork", f_TpReleaseWork, NULL }, { "ntdll", "TpReleaseTimer", f_TpReleaseTimer, NULL },

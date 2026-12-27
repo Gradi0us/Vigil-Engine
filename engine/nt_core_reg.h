@@ -197,6 +197,11 @@ static void reg_defaults(void) {
     key_walk(&hive[2], "HARDWARE", true, NULL)->vol = true; key_walk(&hive[1], "Volatile Environment", true, NULL)->vol = true;
     for (size_t i = 0; i < sizeof v / sizeof *v; i++) {
         char p[512]; snprintf(p, sizeof p, "%s%s", v[i][0][0] == '0' ? "2 SOFTWARE\\Classes\\" : "", v[i][0] + (v[i][0][0] == '0' ? 2 : 0));
+        if (path_component(p, "2 SOFTWARE\\Microsoft")) {
+            char x86[544];
+            snprintf(x86, sizeof x86, "2 SOFTWARE\\WOW6432Node%s", p + 10);
+            if (v[i][2]) reg_str(x86, v[i][1], v[i][2]); else key_walk(&hive[2], x86 + 2, true, NULL);
+        }
         if (v[i][2]) reg_str(p, v[i][1], v[i][2]); else key_walk(&hive[p[0] - '0'], p + 2, true, NULL);
     }
     for (size_t i = 0; i < sizeof home / sizeof *home; i++) {
@@ -287,11 +292,16 @@ static Val *find2(Key *k, Key *alt, const char *n) { Val *v = alt ? val_find(alt
 
 // Khung nhìn 32 bit: HKLM\SOFTWARE\X -> HKLM\SOFTWARE\WOW6432Node\X
 static const char *wow_path(Key *k, const char *p, u32 sam, char *buf, size_t cap) {
-    if (!(sam & 0x200)) return p;
+    if ((sam & 0x100) || (!WOW_ON && !(sam & 0x200))) return p;
     if (!p) p = "";
-    if (k == &hive[2] && !cmpin(p, "SOFTWARE", 8) && (!p[8] || p[8] == '\\') && cmpin(p + 8, "\\WOW6432Node", 12) && cmpin(p + 8, "\\Classes", 8)) { snprintf(buf, cap, "SOFTWARE\\WOW6432Node%s", p + 8); return buf; }
-    if (k->up == &hive[2] && !cmpi(k->name, "SOFTWARE") && cmpin(p, "WOW6432Node", 11)) { snprintf(buf, cap, "WOW6432Node\\%s", p); return buf; }
-    return p;
+    bool root = k == &hive[2] && path_component(p, "SOFTWARE");
+    if (!root && (!(sam & 0x200) || k->up != &hive[2] || cmpi(k->name, "SOFTWARE"))) return p;
+    const char *sub = root ? p + 8 : p;
+    while (*sub == '\\') sub++;
+    if (path_component(sub, "WOW6432Node") || path_component(sub, "Classes") ||
+        path_component(sub, "Microsoft\\Cryptography")) return p;
+    snprintf(buf, cap, "%sWOW6432Node%s%s", root ? "SOFTWARE\\" : "", *sub ? "\\" : "", sub);
+    return buf;
 }
 // Chỉ quét phông khi cần. Không giữ reg_mu trong lúc lấy khóa GUI.
 extern void gdi_font_entries(void (*)(const char *, const char *));
@@ -322,7 +332,10 @@ static void reg_fonts(const char *path) {
 static u32 reg_open(u64 h, const char *path, bool make, bool vol, u32 sam, u64 *out, u32 *disp) {
     reg_fonts(path);
     bool made = false; char wow[PMAX]; REG_BEGIN(k, h); if (!out) rc = E_PARAM;
+    if ((sam & 0x300) == 0x300) rc = E_PARAM;
     if (!rc) {
+        if ((sam & 0x100) && k->up && k->up->up == &hive[2] &&
+            !cmpi(k->up->name, "SOFTWARE") && !cmpi(k->name, "WOW6432Node")) k = k->up;
         path = wow_path(k, path, sam, wow, sizeof wow);
         Key *a2 = alt, *t = walk2(k, &a2, path);
         if (!t && make) { t = key_walk(k, path, true, &made); if (made && vol && !t->vol) { t->vol = true; log_put(1, t, NULL, 1, NULL, 0); } }
@@ -375,11 +388,12 @@ AW(RegQueryValueEx) {
     if (!rc) { Val *v = find2(k, alt, n); rc = v ? val_out(v, P(u32, 3), P(void, 4), P(u32, 5), w) : E_NOFILE; }
     REG_END();
 }
-AW(RegQueryValue) { STR(p, 1); REG_BEGIN(k, arg(c, 0)); if (!rc) { Key *t = walk2(k, &alt, p); Val *v = t ? find2(t, alt, NULL) : NULL; rc = v ? val_out(v, NULL, P(void, 2), P(u32, 3), w) : E_NOFILE; } REG_END(); }
+AW(RegQueryValue) { STR(p, 1); REG_BEGIN(k, arg(c, 0)); char wow[PMAX]; if (!rc) { Key *t = walk2(k, &alt, wow_path(k, p, 0, wow, sizeof wow)); Val *v = t ? find2(t, alt, NULL) : NULL; rc = v ? val_out(v, NULL, P(void, 2), P(u32, 3), w) : E_NOFILE; } REG_END(); }
 AW(RegGetValue) {
     STR(p, 1); STR(n, 2); u32 fl = U32(3); char wow[PMAX]; reg_fonts(p); REG_BEGIN(k, arg(c, 0));
+    if ((fl & 0x30000) == 0x30000) rc = E_PARAM;
     if (!rc) {
-        Key *t = walk2(k, &alt, wow_path(k, p, fl & 0x20000 ? 0x200 : 0, wow, sizeof wow)); Val *v = t ? find2(t, alt, n) : NULL;
+        Key *t = walk2(k, &alt, wow_path(k, p, (fl >> 8) & 0x300, wow, sizeof wow)); Val *v = t ? find2(t, alt, n) : NULL;
         if (!v) rc = E_NOFILE;
         else {
             u32 bit = v->type == 0 ? 1 : v->type == REG_SZ ? 2 : v->type == REG_EXPAND_SZ ? fl & 0x10000000 ? 4 : 6 : v->type == REG_BINARY ? 8 : v->type == REG_DWORD ? 0x10 : v->type == REG_MULTI_SZ ? 0x20 : v->type == REG_QWORD ? 0x40 : 0;
@@ -401,12 +415,13 @@ static u32 reg_store(Key *k, const char *name, u32 type, const void *data, u32 s
     return 0;
 }
 AW(RegSetValueEx) { STR(n, 1); REG_BEGIN(k, arg(c, 0)); if (!rc) rc = reg_store(k, n, U32(3), P(void, 4), U32(5), w); REG_END(); }
-AW(RegSetKeyValue) { STR(p, 1); STR(n, 2); REG_BEGIN(k, arg(c, 0)); if (!rc) rc = reg_store(key_walk(k, p, true, NULL), n, U32(3), P(void, 4), U32(5), w); REG_END(); }
-AW(RegSetValue) { STR(p, 1); REG_BEGIN(k, arg(c, 0)); if (!rc) rc = reg_store(key_walk(k, p, true, NULL), NULL, REG_SZ, P(void, 3), P(void, 3) ? w ? (u32)(wlen(P(u16, 3)) + 1) * 2 : (u32)strlen(P(char, 3)) + 1 : 0, w); REG_END(); }
+AW(RegSetKeyValue) { STR(p, 1); STR(n, 2); REG_BEGIN(k, arg(c, 0)); char wow[PMAX]; if (!rc) rc = reg_store(key_walk(k, wow_path(k, p, 0, wow, sizeof wow), true, NULL), n, U32(3), P(void, 4), U32(5), w); REG_END(); }
+AW(RegSetValue) { STR(p, 1); REG_BEGIN(k, arg(c, 0)); char wow[PMAX]; if (!rc) rc = reg_store(key_walk(k, wow_path(k, p, 0, wow, sizeof wow), true, NULL), NULL, REG_SZ, P(void, 3), P(void, 3) ? w ? (u32)(wlen(P(u16, 3)) + 1) * 2 : (u32)strlen(P(char, 3)) + 1 : 0, w); REG_END(); }
 AW(RegDeleteValue) { STR(n, 1); REG_BEGIN(k, arg(c, 0)); if (!rc) { rc = val_del(k, n); if (rc && alt) rc = val_del(alt, n); } REG_END(); }
-AW(RegDeleteKeyValue) { STR(p, 1); STR(n, 2); REG_BEGIN(k, arg(c, 0)); if (!rc) { Key *t = key_walk(k, p, false, NULL); rc = t ? val_del(t, n) : E_NOFILE; } REG_END(); }
+AW(RegDeleteKeyValue) { STR(p, 1); STR(n, 2); REG_BEGIN(k, arg(c, 0)); char wow[PMAX]; if (!rc) { Key *t = key_walk(k, wow_path(k, p, 0, wow, sizeof wow), false, NULL); rc = t ? val_del(t, n) : E_NOFILE; } REG_END(); }
 static u64 reg_delete(Cpu *c, bool w, bool tree, u32 sam) {
     STR(p, 1); char wow[PMAX]; REG_BEGIN(k, arg(c, 0));
+    if ((sam & 0x300) == 0x300) rc = E_PARAM;
     if (!rc) {
         Key *t = walk2(k, &alt, wow_path(k, p, sam, wow, sizeof wow)); bool self_ = !p || !*p;
         if (!t) rc = E_NOFILE;
@@ -467,9 +482,9 @@ AW(RegQueryMultipleValues) {
     REG_END();
 }
 static void tree_copy(Key *from, Key *to) { for (Val *v = from->vals; v; v = v->next) val_set(to, v->name, v->type, v->data, v->size); for (Key *k = from->child; k; k = k->next) if (k != to) tree_copy(k, key_walk(to, k->name, true, NULL)); }
-static u64 copy_tree(Cpu *c, bool w) { STR(p, 1); REG_BEGIN(k, arg(c, 0)); Obj *h2 = NULL; Key *to = key_of(arg(c, 2), &h2, NULL), *from = rc ? NULL : walk2(k, &alt, p); if (!rc) rc = !to ? E_HANDLE : !from ? E_NOFILE : 0; if (!rc) tree_copy(from, to); obj_put(h2); REG_END(); }
+static u64 copy_tree(Cpu *c, bool w) { STR(p, 1); REG_BEGIN(k, arg(c, 0)); char wow[PMAX]; Obj *h2 = NULL; Key *to = key_of(arg(c, 2), &h2, NULL), *from = rc ? NULL : walk2(k, &alt, wow_path(k, p, 0, wow, sizeof wow)); if (!rc) rc = !to ? E_HANDLE : !from ? E_NOFILE : 0; if (!rc) tree_copy(from, to); obj_put(h2); REG_END(); }
 AW(RegCopyTree) { return copy_tree(c, w); }
-F(RegRenameKey) { bool w = true; STR(p, 1); STR(n, 2); REG_BEGIN(k, arg(c, 0)); if (!rc) { Key *t = key_walk(k, p, false, NULL); if (!t) rc = E_NOFILE; else if (!t->up || !n || strchr(n, '\\')) rc = E_PARAM; else if (key_child(t->up, n, strlen(n))) rc = E_ACCESS; else { tree_copy(t, key_walk(t->up, n, true, NULL)); key_kill(t); } } REG_END(); }
+F(RegRenameKey) { bool w = true; STR(p, 1); STR(n, 2); REG_BEGIN(k, arg(c, 0)); char wow[PMAX]; if (!rc) { Key *t = key_walk(k, wow_path(k, p, 0, wow, sizeof wow), false, NULL); if (!t) rc = E_NOFILE; else if (!t->up || !n || strchr(n, '\\')) rc = E_PARAM; else if (key_child(t->up, n, strlen(n))) rc = E_ACCESS; else { tree_copy(t, key_walk(t->up, n, true, NULL)); key_kill(t); } } REG_END(); }
 AW(RegLoadKey) { return E_NOPRIV; }
 AW(RegUnLoadKey) { return E_NOPRIV; }
 AW(RegSaveKey) { return E_NOPRIV; }
@@ -483,10 +498,10 @@ F(RegSetKeySecurity) { return 0; }
 F(RegQueryReflectionKey) { *P(u32, 1) = 1; return 0; }
 F(RegDisableReflectionKey) { return 0; }
 F(RegEnableReflectionKey) { return 0; }
-AW(SHGetValue) { STR(p, 1); STR(n, 2); REG_BEGIN(k, arg(c, 0)); if (!rc) { Key *t = walk2(k, &alt, p); Val *v = t ? find2(t, alt, n) : NULL; rc = v ? val_out(v, P(u32, 3), P(void, 4), P(u32, 5), w) : E_NOFILE; } REG_END(); }
+AW(SHGetValue) { STR(p, 1); STR(n, 2); REG_BEGIN(k, arg(c, 0)); char wow[PMAX]; if (!rc) { Key *t = walk2(k, &alt, wow_path(k, p, 0, wow, sizeof wow)); Val *v = t ? find2(t, alt, n) : NULL; rc = v ? val_out(v, P(u32, 3), P(void, 4), P(u32, 5), w) : E_NOFILE; } REG_END(); }
 AW(SHQueryValueEx) { STR(n, 1); REG_BEGIN(k, arg(c, 0)); if (!rc) { Val *v = find2(k, alt, n); rc = v ? val_out(v, P(u32, 3), P(void, 4), P(u32, 5), w) : E_NOFILE; } REG_END(); }
-AW(SHSetValue) { STR(p, 1); STR(n, 2); REG_BEGIN(k, arg(c, 0)); if (!rc) rc = reg_store(key_walk(k, p, true, NULL), n, U32(3), P(void, 4), U32(5), w); REG_END(); }
-AW(SHDeleteValue) { STR(p, 1); STR(n, 2); REG_BEGIN(k, arg(c, 0)); if (!rc) { Key *t = key_walk(k, p, false, NULL); rc = t ? val_del(t, n) : E_NOFILE; } REG_END(); }
+AW(SHSetValue) { STR(p, 1); STR(n, 2); REG_BEGIN(k, arg(c, 0)); char wow[PMAX]; if (!rc) rc = reg_store(key_walk(k, wow_path(k, p, 0, wow, sizeof wow), true, NULL), n, U32(3), P(void, 4), U32(5), w); REG_END(); }
+AW(SHDeleteValue) { STR(p, 1); STR(n, 2); REG_BEGIN(k, arg(c, 0)); char wow[PMAX]; if (!rc) { Key *t = key_walk(k, wow_path(k, p, 0, wow, sizeof wow), false, NULL); rc = t ? val_del(t, n) : E_NOFILE; } REG_END(); }
 AW(SHDeleteKey) { return reg_delete(c, w, true, 0); }
 AW(SHDeleteEmptyKey) { return reg_delete(c, w, false, 0); }
 
@@ -499,19 +514,19 @@ char *reg_text(const char *path, const char *name) {
 }
 
 // ---- ntdll ----
-static u32 nt_key_open(u64 oa, bool make, bool vol, u64 *out, u32 *disp) { // \Registry\Machine\..., \Registry\User\<SID>\..., hoặc tương đối theo handle
+static u32 nt_key_open(u32 sam, u64 oa, bool make, bool vol, u64 *out, u32 *disp) { // \Registry\Machine\..., \Registry\User\<SID>\..., hoặc tương đối theo handle
     const u8 *a = (const u8 *)oa; u64 root = *(const u64 *)(a + 8); const u8 *us = *(const u8 *const *)(a + 16); char p[PMAX] = ""; const char *s = p;
     if (us) w2a(*(const u16 *const *)(us + 8), *(const u16 *)us / 2, p, sizeof p);
     if (!root) {
         if (!cmpin(p, "\\Registry\\Machine", 17) && (!p[17] || p[17] == '\\')) { root = 0x80000002u; s = p + 17; } else if (!cmpin(p, "\\Registry\\User", 14) && (!p[14] || p[14] == '\\')) { root = 0x80000003u; s = p + 14; } else return 0xC0000034;
         if (*s) s++;
     }
-    u32 e = reg_open(root, s, make, vol, 0, out, disp);
+    u32 e = reg_open(root, s, make, vol, sam, out, disp);
     return e ? to_status(e) : 0;
 }
-F(NtOpenKey) { return nt_key_open(arg(c, 2), false, false, P(u64, 0), NULL); }
-F(NtOpenKeyEx) { return nt_key_open(arg(c, 2), false, false, P(u64, 0), NULL); }
-F(NtCreateKey) { return nt_key_open(arg(c, 2), true, U32(5) & 1, P(u64, 0), P(u32, 6)); }
+F(NtOpenKey) { return nt_key_open(U32(1), arg(c, 2), false, false, P(u64, 0), NULL); }
+F(NtOpenKeyEx) { return nt_key_open(U32(1), arg(c, 2), false, false, P(u64, 0), NULL); }
+F(NtCreateKey) { return nt_key_open(U32(1), arg(c, 2), true, U32(5) & 1, P(u64, 0), P(u32, 6)); }
 static char *us_dup(const u8 *s) { return s ? w2a_dup(*(const u16 *const *)(s + 8), *(const u16 *)s / 2) : strdup(""); }
 static u32 val_info(const Val *v, u32 cls, u8 *o, u32 cap, u32 *need) { // KEY_VALUE_BASIC, FULL, PARTIAL_INFORMATION
     u16 *n = a2w_dup(v->name); u32 nb = (u32)wlen(n) * 2, head = cls == 0 ? 12 : cls == 1 ? 20 : 12, at = cls == 1 ? (head + nb + 7) & ~7u : head, total = cls == 0 ? head + nb : at + v->size, st = 0;

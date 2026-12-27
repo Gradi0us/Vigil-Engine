@@ -136,8 +136,15 @@ F(RtlFlsAlloc) { u32 i = (u32)WIN("FlsAlloc", arg(c, 0)); if (i == ~0u) return 0
 F(RtlFlsFree) { return WIN("FlsFree", U32(0)) ? 0 : NTS_PARAM; }
 F(RtlFlsSetValue) { return WIN("FlsSetValue", U32(0), arg(c, 1)) ? 0 : NTS_PARAM; }
 F(RtlFlsGetValue) { if (!P(u64, 1)) return NTS_PARAM; *P(u64, 1) = WIN("FlsGetValue", U32(0)); return 0; }
-F(RtlWow64EnableFsRedirection) { return 0; }
-F(RtlWow64EnableFsRedirectionEx) { if (P(u64, 1)) *P(u64, 1) = 0; return 0; }
+F(RtlWow64EnableFsRedirection) { if (WOW_ON) wow_fs_disabled = !(u8)arg(c, 0); return 0; }
+F(RtlWow64EnableFsRedirectionEx) {
+    if (!WOW_ON) { if (P(u64, 1)) *P(u64, 1) = 0; return 0; }
+    // Chữ ký sppp truyền thẳng địa chỉ ô 32 bit của khách.
+    if (!P(u32, 1)) return 0xc000000d;
+    *P(u32, 1) = (u32)wow_fs_disabled;
+    wow_fs_disabled = U32(0);
+    return 0;
+}
 F(RtlGetUnloadEventTrace) { static u8 t[64 * 96]; return (u64)t; }
 F(RtlGetUnloadEventTraceEx) { static u32 size = 96, count = 64; static u8 t[64 * 96]; static u8 *at = t; *P(u64, 0) = (u64)&size; *P(u64, 1) = (u64)&count; *P(u64, 2) = (u64)&at; return 0; }
 F(RtlGetDeviceFamilyInfoEnum) { if (P(u64, 0)) *P(u64, 0) = 10ull << 48 | (u64)WIN_BUILD << 16 | WIN_UBR; if (P(u32, 1)) *P(u32, 1) = 3; if (P(u32, 2)) *P(u32, 2) = 0; return 0; }
