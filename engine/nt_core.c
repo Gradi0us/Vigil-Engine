@@ -3987,7 +3987,8 @@ static void guid_text(const u8 *g, char *o) { sprintf(o, "{%08X-%04X-%04X-%02X%0
 
 // Quyền gắn với đối tượng của lần mở, không gắn với nút Key dùng chung.
 typedef struct { KeyObj key; u32 access; } KeyAccess;
-static void key_access_free(Obj *o) { free(o); }
+// Giữ hàm riêng để key_call_checked nhận ra handle giới hạn quyền.
+static void key_access_free(Obj *o) { keyobj_free(o); }
 enum { KEY_QUERY = 1, KEY_SET = 2, KEY_ENUM = 8 };
 typedef u64 (*RegCall)(Cpu *);
 static u64 key_open_checked(Cpu *c, RegCall call, int sam, int output, int unit) {
@@ -4006,7 +4007,7 @@ static u64 key_open_checked(Cpu *c, RegCall call, int sam, int output, int unit)
     const u32 all = KEY_QUERY | KEY_SET | KEY_ENUM;
     if ((access & all) == all) return 0;
     u64 *out = P(u64, output);
-    KeyAccess *view = malloc(sizeof *view);
+    KeyAccess *view = calloc(1, sizeof *view);
     if (!view) { handle_close(*out); *out = 0; return E_MEMORY; }
     obj_init(&view->key.o, OBJ_KEY, key_access_free);
     view->access = access;

@@ -11,7 +11,7 @@ Không tính cửa API, lỗi trang, nội bộ malloc, đo thống kê, checkpo
 |---|---|---|---|
 |WaitOnAddress, address_wait trong nt_thread.c|Khác ngay vẫn 1 K, 2 RMW đếm, 0 S, 1 C mẫu 1–8 byte. Bằng và hết giờ 0 thêm 1 K|**he.diachi** đọc nguyên tử trước khi đăng ký|Mất wake nếu bỏ đọc lại dưới khóa|
 |WaitForMultipleObjects, wait_handles|N K slot_mu + 1 K big nếu sẵn sàng, N tham chiếu, 0 S, 0 C khối|**he.cho** gom tra N số thường trong 1 K|Quyền SYNCHRONIZE, pseudo handle, lỗi giữa dãy, trùng đối tượng|
-|RegQueryValueEx, nt_core_reg.h|1 K reg_mu + 1 K handle thường, 1 fstat khi mở log, dò tuyến tính, 1 C khi trả nhị phân|**he.sodangky** nhớ giá trị vừa tra theo handle|Xóa, ghi từ tiến trình khác, HKCR chồng nhánh, thứ tự liệt kê|
+|RegQueryValueEx, nt_core_reg.h|1 K reg_mu + 2 K slot_mu (quyền và tra handle thường), 1 fstat khi mở log, dò tuyến tính, 1 C khi trả nhị phân|**he.sodangky** nhớ giá trị vừa tra theo handle|Xóa, ghi từ tiến trình khác, HKCR chồng nhánh, thứ tự liệt kê|
 |SetEvent, WaitForSingleObject|1 K slot + 1 K big, 0 S nếu không ngủ/đánh thức, 0 C. Chờ thật có thể futex|Giữ nhánh sẵn sàng, gom đánh thức như hiện có|Auto-reset, APC và timeout|
 |Critical section trong nt_thread.c|0 K phụ, 0 S, 0 C, CAS lấy khi trống, có đếm đệ quy|Giữ đường JIT hiện tại|Owner, đệ quy và TSO|
 |SRW, srw_try_read/write|0 K phụ, 1 CAS khi lấy được ngay, 0 S, 0 C|Giữ bit chờ trên cùng ô|Đói người ghi, mất wake|
@@ -35,9 +35,11 @@ không suy ra tốc độ ba thay đổi này từ số cũ. Đo lại khi máy 
 - he.cho chép tối đa 64 số trước khi khóa. Gặp pseudo handle thì dùng đường cũ.
   Giữ tham chiếu dưới slot_mu, nhả khóa trước khi vào big, trả cả tiền tố nếu lỗi.
 - he.diachi chỉ đọc sớm ô đúng hàng sau checkpoint. Dùng seq_cst và vẫn đọc lại sau
-  đăng ký nếu bằng. Không sửa wait/wake thực, không thay spin hay timeout.
+  đăng ký nếu bằng. Khác ngay tránh CAS lấy khóa, exchange nhả khóa và hai RMW
+  trên bộ đếm. Nếu bằng thì tốn thêm một lần đọc. Chưa kết luận nhanh hơn.
 - he.sodangky chỉ dùng cho RegQueryValueEx trên handle không chồng nhánh.
   Tối đa 4096 gợi ý, mỗi handle giữ tối đa một con trỏ Val và thế hệ.
+  KeyObj và KeyAccess đều khởi tạo hint bằng NULL và dùng chung keyobj_free.
   So tên chính xác dưới reg_mu, sai tên hoặc khác thế hệ thì tra lại như cũ.
   Ghi đè cập nhật cùng Val, xóa tăng thế hệ trước khi free, đóng tham chiếu cuối trả gợi ý.
   Không lưu bản sao dữ liệu. Cây registry đang dùng là trạng thái, không phải cache.

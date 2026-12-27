@@ -8,7 +8,7 @@
 enum { N = 16, ROUNDS = 3000 };
 static HANDLE events[N], start, changed;
 static volatile LONG word;
-static HKEY key;
+static HKEY key, reader;
 static LARGE_INTEGER freq;
 static const char path[] = "Software\\VigilCoreBench";
 static const char name[] = "target";
@@ -18,7 +18,7 @@ static void put_value(DWORD x) {
 }
 static DWORD get_value(void) {
     DWORD x = 0, type = 0, len = sizeof x;
-    CHECK(RegQueryValueExA(key, name, NULL, &type, (BYTE *)&x, &len) == 0);
+    CHECK(RegQueryValueExA(reader, name, NULL, &type, (BYTE *)&x, &len) == 0);
     CHECK(type == REG_DWORD && len == sizeof x);
     return x;
 }
@@ -48,6 +48,14 @@ static void correctness(void) {
     bad[1] = denied;
     CHECK(WaitForMultipleObjects(3, bad, FALSE, 0) == WAIT_FAILED && GetLastError() == ERROR_ACCESS_DENIED);
     CHECK(CloseHandle(denied));
+    // Mỗi lần mở giới hạn quyền tạo một KeyAccess với cache riêng.
+    for (int i = 0; i < 32; i++) {
+        CHECK(RegOpenKeyExA(HKEY_CURRENT_USER, path, 0, KEY_QUERY_VALUE, &reader) == 0);
+        CHECK(get_value() == 41 && get_value() == 41);
+        CHECK(RegDeleteValueA(reader, name) == ERROR_ACCESS_DENIED);
+        CHECK(RegCloseKey(reader) == 0);
+    }
+    CHECK(RegOpenKeyExA(HKEY_CURRENT_USER, path, 0, KEY_READ, &reader) == 0);
     CHECK(get_value() == 41 && get_value() == 41);
     CHECK(RegNotifyChangeKeyValue(key, FALSE, REG_NOTIFY_CHANGE_LAST_SET, changed, TRUE) == 0);
     HANDLE thread = CreateThread(NULL, 0, writer, NULL, 0, NULL);
@@ -113,6 +121,7 @@ int main(void) {
     t = ticks();
     for (int i = 0; i < ROUNDS; i++) CHECK(get_value() == 42);
     report("he.sodangky", t);
+    CHECK(RegCloseKey(reader) == 0);
     CHECK(ResetEvent(changed));
     CHECK(RegNotifyChangeKeyValue(key, FALSE, REG_NOTIFY_CHANGE_LAST_SET, changed, TRUE) == 0);
     CHECK(RegCloseKey(key) == 0);

@@ -1873,7 +1873,6 @@ static inline u64 address_load(const void *a, size_t n) {
 }
 static bool address_wait(Cpu *c, const void *a, const void *cmp, size_t n, i64 deadline) {
     wait_note(WR_ADDR, 1);
-    struct Lot *l = lot_of((u64)a); Parked p = { .addr = (u64)a, .measure = measure_wait12 && self && self->id == 0x100 };
     u64 want = 0;
     memcpy(&want, cmp, n);
     if (checkpoint(cur())) return false;
@@ -1882,7 +1881,9 @@ static bool address_wait(Cpu *c, const void *a, const void *cmp, size_t n, i64 d
         if (cs_samples) opt_count(OPT_NT_ADDR, 0);
         return true;
     }
-    atomic_fetch_add(&l->n, 1); // trước khi đọc *a, để người ghi xong rồi gọi sẽ thấy mình
+    struct Lot *l = lot_of((u64)a);
+    Parked p = { .addr = (u64)a, .measure = measure_wait12 && self && self->id == 0x100 };
+    atomic_fetch_add(&l->n, 1); // trước khi đọc lại *a, để người ghi xong rồi gọi sẽ thấy mình
     lock(&l->l);
     if (address_load(a, n) != want) { atomic_fetch_sub(&l->n, 1); unlock(&l->l); return true; }
     i64 start = p.measure ? now_ns() : 0;
