@@ -8,6 +8,8 @@ for san in "" "-fsanitize=address,undefined"; do
     "$out/test_driver_scm"
     ${CC:-cc} -std=c11 -O2 -Wall -Wextra $san -pthread -Iengine tests/test_driver_io.c -o "$out/test_driver_io"
     "$out/test_driver_io"
+    ${CC:-cc} -std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra $san -Iengine tests/test_odia.c -o "$out/test_odia"
+    "$out/test_odia"
     ${CC:-cc} -std=c11 -D_GNU_SOURCE -O2 -g -Wall -Wextra -Wshadow $san -pthread -Icore tests/test_nhip.c core/nhip.c -lm -o "$out/test_nhip"
     "$out/test_nhip"
 done
