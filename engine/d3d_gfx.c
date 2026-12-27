@@ -2109,6 +2109,14 @@ void gfx_update_buf(GCtx *g, GBuf *d, u64 off, u64 n, const void *p) {
     d->ver++; if (g->batch_up > 64u << 20 && !g->pass.open) gfx_flush(g); // nạp dồn dập: nộp bớt để vùng upload quay vòng
     if (d->shadow && off == 0 && n == d->size) d->shadow_ok = true;
     if (d->shadow && d->shadow_ok) { memcpy(d->shadow + off, p, n); if (!idle_lazy(&d->o)) { off = 0; n = d->size; p = d->shadow; } }
+    // buf_use gỡ init ngay khi ghi lệnh chép đầu tiên. Trước đó chỉ CPU thấy bản này.
+    if (d->init && d->init->map && opt_on(OPT_MEM_UP_PATCH)) {
+        GBuf *s = d->init;
+        memcpy(s->map + off, p, n);
+        host_sync(g->d, s->mem, s->off + off, n, true);
+        opt_count(OPT_MEM_UP_PATCH, n);
+        return;
+    }
     if (d->map && !d->init && idle_lazy(&d->o)) { memcpy(d->map + off, p, n); host_sync(g->d, d->mem, d->off + off, n, true); return; }
     if (d->rename && off == 0 && n == d->size && buf_rename(d)) { memcpy(d->map, p, n); host_sync(g->d, d->mem, d->off, n, true); renamed(g, d); return; }
     VkBuffer h; u64 at; GpuMem *m; void *t = upload(g, n, 16, &h, &at, &m); if (!t) return;

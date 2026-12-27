@@ -764,10 +764,59 @@ done:
     gfx_finish(g);
     return good;
 }
+static void stream_test(void) {
+    u8 before = vg_opt[OPT_MEM_BC_MIP], patch = vg_opt[OPT_MEM_UP_PATCH];
+    vg_opt[OPT_MEM_BC_MIP] = vg_opt[OPT_MEM_UP_PATCH] = 1;
+    const VkFormat f = VK_FORMAT_BC3_UNORM_BLOCK;
+    GTex *t = tex(256,256,1,f,G_SRV,G_DEFAULT,4,2,NULL);
+    GTex *st = tex(64,64,1,f,0,G_STAGING,1,1,NULL);
+    Soft *s = t ? find(gtex_image(t)) : NULL;
+    u8 src[4096];
+    fill(f,src,sizeof src);
+    bool good = s && s->parts && !s->parts[0].h && !s->parts[2].h && st;
+    ok(good, "chưa cấp các mip BC");
+    if (good) {
+        gfx_update_tex(g,t,2,1,NULL,NULL,src,256,sizeof src);
+        gfx_copy_tex(g,st,0,0,(VkOffset3D){0},t,2,1,(VkOffset3D){0},(VkExtent3D){64,64,1});
+        void *map = NULL;
+        u32 row, slice;
+        good = gfx_map_tex(g,st,0,0,0,false,&map,&row,&slice);
+        for (u32 y = 0; good && y < 16; y++)
+            good = !memcmp((u8 *)map+y*row,src+y*256,256);
+        ok(good && s->parts[2].h && !s->parts[0].h && !s->parts[1].h && !s->parts[3].h,
+           "đọc đúng lớp 1, chỉ cấp mip 2");
+        if (map) gfx_unmap_tex(g,st,0,0);
+    }
+    if (st) gtex_free(st);
+    if (t) gtex_free(t);
+    GBuf *b = gbuf_new(d,sizeof src,G_VERTEX,G_DEFAULT,src);
+    GBuf *readback = gbuf_new(d,sizeof src,0,G_STAGING,NULL);
+    void *data = NULL;
+    if (b && readback) {
+        memset(src+128,0x6b,512);
+        gfx_update_buf(g,b,128,512,src+128);
+        gfx_copy_buf(g,readback,0,b,0,sizeof src);
+    }
+    ok(b && readback && gfx_map_buf(g,readback,0,false,&data) && !memcmp(data,src,sizeof src),
+       "sửa giữa buffer trước lần dùng đầu giữ nguyên hai đầu");
+    if (data) gfx_unmap_buf(g,readback);
+    if (readback) gbuf_free(readback);
+    if (b) gbuf_free(b);
+    gfx_finish(g);
+    vg_opt[OPT_MEM_BC_MIP] = before;
+    vg_opt[OPT_MEM_UP_PATCH] = patch;
+}
+
 static void config_test(void) {
     char presets[] = "tat;bat;cao", old[] = "gpu.astc=1", high[] = "gpu.astc=3;bat;cao", invalid[] = "gpu.astc=10;gpu.astc=-2;gpu.astc";
     opt_live(presets); ok(!opt_on(OPT_GPU_CHEAP),"nén rẻ chỉ bật riêng"); ok(!opt_on(OPT_GPU_SMOOTH),"nạp đều chỉ bật riêng"); ok(!opt_compression(), "bat và cao không bật nén");
     ok(!opt_on(OPT_GPU_BC_FILE) && !opt_on(OPT_MEM_PAGES) && !opt_on(OPT_GPU_BC_COLD), "bat và cao không tự bật BC nguội");
+    for (int k = OPT_MEM_BC_MIP; k <= OPT_MEM_UP_PATCH; k++) {
+        bool def, live;
+        const char *name;
+        opt_info(k, &name, &def, &live);
+        ok(!def && !live && !opt_on(k) && opt_find(name) == k, "GPU v2 chỉ bật riêng lúc khởi động");
+    }
     char cold[] = "gpu.bcnguoi=1", reset[] = "tat";
     opt_live(cold); ok(opt_on(OPT_GPU_BC_COLD), "bật BC nguội riêng");
     opt_live(reset); ok(!opt_on(OPT_GPU_BC_COLD), "tat bỏ BC nguội");
@@ -833,6 +882,7 @@ int main(int n, char **a) {
             vg_opt[OPT_GPU_BC_COLD] = 0;
             ok(upload12(ASTC6),"D3D12 upload 6x6");
             ok(upload12(ASTC8),"D3D12 upload 8x8");
+            stream_test();
             config_test();
             u64 q[6]; bc_stats(q);
             ok(!q[5],"không hụt bản BC");
