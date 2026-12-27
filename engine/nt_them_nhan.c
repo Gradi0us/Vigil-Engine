@@ -463,7 +463,11 @@ F(EncryptFileW) { return fail(c, 6010); } F(DecryptFileW) { return ~(u32)K32("Ge
 #define f_EncryptFileA f_EncryptFileW
 F(EnumDependentServicesW) { *P(u32, 4) = 0; *P(u32, 5) = 0; return 1; }
 #define f_EnumDependentServicesA f_EnumDependentServicesW
-F(LockServiceDatabase) { return 1; } F(UnlockServiceDatabase) { return 1; } F(QueryServiceLockStatusW) { *P(u32, 3) = 24; if (U32(2) < 24) return fail(c, 122); memset(P(void, 1), 0, 24); return 1; } F(NotifyServiceStatusChange) { return 1072; } F(SetServiceBits) { return 1; } F(NotifyBootConfigStatus) { return fail(c, 1074); }
+extern u64 svc_db_lock(Cpu *), svc_db_unlock(Cpu *), svc_db_status(Cpu *);
+F(LockServiceDatabase) { return svc_db_lock(c); }
+F(UnlockServiceDatabase) { return svc_db_unlock(c); }
+F(QueryServiceLockStatusW) { return svc_db_status(c); }
+F(NotifyServiceStatusChange) { return 1072; } F(SetServiceBits) { return 1; } F(NotifyBootConfigStatus) { return fail(c, 1074); }
 #define f_QueryServiceLockStatusA f_QueryServiceLockStatusW
 F(CredIsMarshaledCredentialW) { u16 *s = P(u16, 0); return s && s[0] == '@' && s[1] == '@'; } F(CredIsMarshaledCredentialA) { char *s = P(char, 0); return s && s[0] == '@' && s[1] == '@'; } F(CredFindBestCredentialW) { return fail(c, 1168); } F(CredGetSessionTypes) { for (u32 i = 0; i < U32(0); i++) P(u32, 1)[i] = 3; return 1; } F(CredReadDomainCredentialsW) { return fail(c, 1168); } F(CredGetTargetInfoW) { return fail(c, 1168); } F(CredUnmarshalCredentialW) { return fail(c, 87); }
 #define f_CredFindBestCredentialA f_CredFindBestCredentialW

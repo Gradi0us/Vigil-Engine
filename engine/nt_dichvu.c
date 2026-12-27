@@ -16,9 +16,6 @@
 #define F_OFD_GETLK 36
 #define F_OFD_SETLK 37
 #endif
-#ifndef F_OFD_SETLKW
-#define F_OFD_SETLKW 38
-#endif
 
 extern void svc_write(const char *, const char *, u32, const void *, u32);
 extern char *svc_names(void);
@@ -90,7 +87,67 @@ static u32 encode(void *dst, const char *s, bool w, bool multi) {
     }
     return (len + 1) * (w ? 2 : 1);
 }
+enum { AUDIO, INSTALLER, CERTS, EVENTS, BACKENDS, IDLE_MS=30000 };
+static const char *const backend_names[BACKENDS]={"AudioSrv","msiserver","CryptSvc","EventLog"};
+static _Atomic i64 *active_until;
+#ifdef VIGIL_SVC_BACKENDS
+extern const Api api_snd[],api_net[];
+extern Api api_nhan2[] __attribute__((weak));
+static pthread_once_t backend_once=PTHREAD_ONCE_INIT;
+static bool available[BACKENDS];
+static void detect_backends(void) {
+    const Api *tables[]={api_snd,api_nhan2,api_net,api_core};
+    const char *functions[]={"waveOutOpen","MsiInstallProductW","CertOpenStore","ReportEventW"};
+    for (int i=0;i<BACKENDS;i++) {
+        for (const Api *a=tables[i];a && a->name;a++) if (a->fn && !strcmp(a->name,functions[i])) {
+            available[i]=true;
+            break;
+        }
+    }
+}
+#endif
+static int backend(const char *name) {
+#ifdef VIGIL_SVC_BACKENDS
+    for (int i=0;i<BACKENDS;i++) if (!svc_compare(name,backend_names[i])) {
+        pthread_once(&backend_once,detect_backends);
+        if (!available[i]) return -1;
+        // Tôn trọng dịch vụ EXE đã cài trước khi có backend nội bộ.
+        u32 *type AUTO(release)=svc_read(name,"Type",4,NULL);
+        return type ? -1 : i;
+    }
+#else
+    (void)name;
+#endif
+    return -1;
+}
+static char *all_names(void) {
+    char *names=svc_names();
+    if (!names) return NULL;
+    size_t size=1;
+    EACH(n,names) size+=strlen(n)+1;
+    for (int i=0;i<BACKENDS;i++) {
+        const char *key=backend_names[i];
+        if (backend(key)<0) continue;
+        bool found=false;
+        EACH(n,names) if (!svc_compare(n,key)) { found=true; break; }
+        if (found) continue;
+        size_t len=strlen(key)+1;
+        char *more=realloc(names,size+len);
+        if (!more) { free(names); return NULL; }
+        names=more;
+        memcpy(names+size-1,key,len);
+        size+=len;
+        names[size-1]=0;
+    }
+    return names;
+}
 static u32 number(const char *name, const char *field) {
+    if (backend(name)>=0) {
+        if (!strcmp(field,"Type")) return 32;
+        if (!strcmp(field,"Start")) return 3;
+        if (!strcmp(field,"ErrorControl")) return 1;
+        return 0;
+    }
     u32 size = 0, *p = svc_read(name, field, 4, &size);
     u32 n = p && size == 4 ? *p : 0;
     free(p);
@@ -99,6 +156,7 @@ static u32 number(const char *name, const char *field) {
 static void putnum(const char *name, const char *field, u32 n) { svc_write(name, field, 4, &n, 4); }
 static char *readstr(const char *name, const char *field, const char *fallback) {
     bool multi = !strcmp(field, "DependOnService");
+    if (backend(name)>=0) return multi ? calloc(2,1) : strdup(fallback);
     void *v = svc_read(name, field, multi ? 7 : 1, NULL);
     char *s = text(v, true, multi);
     free(v);
@@ -133,6 +191,8 @@ typedef struct {
 static Slot *slots;
 static char directory[PATH_MAX-300], filename[PATH_MAX];
 static pthread_once_t once = PTHREAD_ONCE_INIT;
+static pthread_once_t trigger_once=PTHREAD_ONCE_INIT;
+static void init_triggers(void);
 static bool lock_byte(int fd, int type, int index) {
     struct flock l = { .l_type = type, .l_start = index, .l_len = 1 };
     return fcntl(fd, F_OFD_SETLK, &l) == 0;
@@ -147,30 +207,121 @@ static void init(void) {
                  (unsigned long long)st.st_dev, (unsigned long long)st.st_ino);
     } else snprintf(directory, sizeof directory, "%s.run", vg_root);
     if (lstat(directory, &st) || !S_ISDIR(st.st_mode) || st.st_uid != getuid()) return;
-    snprintf(filename, sizeof filename, "%s/services-v2", directory);
+    snprintf(filename, sizeof filename, "%s/services-v3", directory);
     int fd = open(filename, O_RDWR|O_CREAT|O_NOFOLLOW|O_CLOEXEC, 0600);
     if (fd < 0) return;
-    size_t size = SLOTS * sizeof(Slot) + sizeof *epoch;
+    size_t size = SLOTS * sizeof(Slot) + 8 + BACKENDS*sizeof *active_until;
     if (!ftruncate(fd, size)) {
         void *p = mmap(NULL, size, PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0);
-        if (p != MAP_FAILED) { slots = p; epoch=(_Atomic u32 *)(slots+SLOTS); }
+        if (p != MAP_FAILED) {
+            slots = p;
+            epoch=(_Atomic u32 *)(slots+SLOTS);
+            active_until=(_Atomic i64 *)((u8 *)epoch+8);
+        }
     }
     close(fd);
+}
+static bool lock_until(int fd,i64 until) {
+    i64 limit=now()+5000;
+    if (until>limit) until=limit;
+    for (i64 delay=1;;) {
+        if (lock_byte(fd,F_WRLCK,0)) return true;
+        if (errno!=EAGAIN && errno!=EACCES && errno!=EINTR) break;
+        i64 left=until-now();
+        if (left<=0) break;
+        nanosleep(&(struct timespec){0,(left<delay ? left : delay)*1000000},NULL);
+        if (delay<64) delay*=2;
+        if (now()>=until) break;
+    }
+    return false;
 }
 static int enter(i64 until) {
     pthread_once(&once, init);
     if (!slots) return -1;
     int fd = open(filename, O_RDWR|O_NOFOLLOW|O_CLOEXEC);
     if (fd < 0) return -1;
-    struct flock l={ .l_type=F_WRLCK, .l_len=1 };
-    do {
-        if (!fcntl(fd,F_OFD_SETLKW,&l)) return fd;
-    } while (errno==EINTR && now()<until);
+    if (lock_until(fd,until)) return fd;
     close(fd);
     return -1;
 }
 static void leave(int *fd) { if (*fd >= 0) close(*fd); *fd = -1; }
-#define GUARD int guard AUTO(leave) = enter(now()+3000); if (guard < 0) return fail(c,1055)
+#define GUARD int guard AUTO(leave) = enter(now()+5000); if (guard < 0) return fail(c,1055)
+#ifdef VIGIL_SVC_BACKENDS
+// Ghi sau khi ReportEvent đã kiểm nguồn. Mỗi bản ghi có một dòng, tối đa 1 KiB.
+static bool journal(Cpu *c,bool wide) {
+    char path[PATH_MAX],line[1024];
+    snprintf(path,sizeof path,"%s/eventlog.txt",directory);
+    int fd AUTO(leave)=open(path,O_WRONLY|O_CREAT|O_APPEND|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK,0600);
+    struct stat st;
+    if (fd<0 || !lock_until(fd,now()+5000)) return false;
+    if (fstat(fd,&st) || !S_ISREG(st.st_mode) ||
+        st.st_uid!=getuid() || st.st_nlink!=1) return false;
+    int len=snprintf(line,sizeof line,"%lld %u %u %u %u %u ",(long long)time(NULL),
+                     (unsigned)getpid(),U32(1),U32(2),U32(3),U32(6));
+    if ((u16)U32(5) && arg(c,7) && *P(u64,7)) {
+        STRING(msg,text((void *)*P(u64,7),wide,false));
+        if (msg) for (size_t i=0;msg[i] && len<(int)sizeof line-1;i++)
+            line[len++]=(unsigned char)msg[i]<32 ? ' ' : msg[i];
+    }
+    line[len++]='\n';
+    if (st.st_size+len>1024*1024 && ftruncate(fd,0)) return false;
+    return write(fd,line,len)==len;
+}
+// Chỉ gắn khi pe.c đã tìm thấy hàm thật. Giữ nguyên kết quả và LastError của backend.
+static void touch_backend(int id) {
+    pthread_once(&once,init);
+    if (!slots) return;
+    i64 at=now();
+    if (atomic_exchange(active_until+id,at+IDLE_MS)<=at) changed();
+}
+#define SERVICE_APIS(X) \
+    X("winmm",waveOutOpen,AUDIO) X("winmm",waveOutWrite,AUDIO) \
+    X("winmm",waveInOpen,AUDIO) X("dsound",DirectSoundCreate,AUDIO) \
+    X("dsound",DirectSoundCreate8,AUDIO) \
+    X("msi",MsiOpenDatabaseA,INSTALLER) X("msi",MsiOpenDatabaseW,INSTALLER) \
+    X("msi",MsiOpenPackageA,INSTALLER) X("msi",MsiOpenPackageW,INSTALLER) \
+    X("msi",MsiInstallProductA,INSTALLER) X("msi",MsiInstallProductW,INSTALLER) \
+    X("msi",MsiQueryProductStateA,INSTALLER) X("msi",MsiQueryProductStateW,INSTALLER) \
+    X("crypt32",CertOpenStore,CERTS) X("crypt32",CertCreateCertificateContext,CERTS) \
+    X("crypt32",CryptStringToBinaryA,CERTS) X("crypt32",CryptStringToBinaryW,CERTS) \
+    X("advapi32",ReportEventA,EVENTS) X("advapi32",ReportEventW,EVENTS)
+#define BIND(lib,n,id) \
+    static _Atomic(ApiFn) real_##n; \
+    static u64 call_##n(Cpu *c) { \
+        if (id!=EVENTS) touch_backend(id); \
+        u64 result=atomic_load(&real_##n)(c); \
+        if (id==EVENTS && result) { \
+            pthread_once(&once,init); \
+            if (!slots || !journal(c,#n[sizeof(#n)-2]=='W')) return fail(c,29); \
+        } \
+        if (id!=EVENTS || result) touch_backend(id); \
+        return result; \
+    }
+SERVICE_APIS(BIND)
+#undef BIND
+static _Atomic(ApiFn) real_register;
+static u64 register_provider(Cpu *c) {
+    u64 rc=atomic_load(&real_register)(c);
+    if (!rc) pthread_once(&trigger_once,init_triggers);
+    return rc;
+}
+extern u64 native_stub(const char *,const char *,ApiFn);
+u64 svc_native_stub(const char *dll,const char *name,ApiFn fn) {
+    if (fn && dll && name && (!strcmp(dll,"winmm") || !strcmp(dll,"dsound") ||
+        !strcmp(dll,"msi") || !strcmp(dll,"crypt32") || !strcmp(dll,"advapi32"))) {
+        if (!strcmp(name,"EventRegister") && !strcmp(dll,"advapi32")) {
+            atomic_store(&real_register,fn);
+            return native_stub(dll,name,register_provider);
+        }
+#define BIND(lib,n,id) if (!strcmp(name,#n) && !strcmp(dll,lib)) { \
+        atomic_store(&real_##n,fn); return native_stub(dll,name,call_##n); }
+        SERVICE_APIS(BIND)
+#undef BIND
+    }
+    return native_stub(dll,name,fn);
+}
+#undef SERVICE_APIS
+#endif
 static u64 process_inode(u32 pid) {
     char path[PATH_MAX];
     snprintf(path, sizeof path, "%s/p/%u", directory, pid);
@@ -187,7 +338,13 @@ static void stopped(Slot *s, u32 error) {
     s->command = s->attached = 0;
     changed();
 }
+static Status internal_status(int i) {
+    bool running=atomic_load(active_until+i)>now();
+    return (Status){.type=32,.state=running ? RUNNING : STOPPED,.accepted=running ? 1 : 0};
+}
 static void refresh(Slot *s) {
+    int i=backend(s->name);
+    if (i>=0) { s->status=internal_status(i); return; }
     if (s->status.pid && (!s->inode || process_inode(s->status.pid) != s->inode)) stopped(s,1067);
 }
 // Mỗi handle giữ khóa đọc riêng. Hệ điều hành tự nhả cả khi tiến trình chết ngang.
@@ -216,6 +373,7 @@ static Slot *lookup(const char *name, int fd, bool create) {
     strcpy(empty->name, name);
     empty->status.type = number(name,"Type");
     stopped(empty,0);
+    if (backend(name)>=0) refresh(empty);
     return empty;
 }
 static Status shown(Status s) { if (s.type & 3) s.pid = 0; return s; } // driver nhân không có tiến trình: pid của máy chủ chỉ để engine dùng
@@ -225,7 +383,7 @@ static void destroy(Obj *o) {
     Handle *h = (Handle *)o;
     cancel_notify(h);
     if (h->fd >= 0) {
-        int fd = enter(now()+3000);
+        int fd = enter(now()+5000);
         close(h->fd);
         if (fd >= 0) { if (h->slot->deleted) reap(h->slot, fd); close(fd); }
     }
@@ -304,6 +462,12 @@ static Handle *get(Cpu *c, int service, u32 rights) {
     return h;
 }
 #define REQUIRE(kind,rights) Handle *h AUTO(drop) = get(c,kind,rights); if (!h) return 0
+static void load_triggers(char *names);
+static bool cache_triggers(const char *,const void *,u32);
+static void init_triggers(void) {
+    STRING(names,svc_names());
+    load_triggers(names);
+}
 AW(OpenSCManager) {
     STRING(machine,text(P(void,0),w,false));
     STRING(db,text(P(void,1),w,false));
@@ -312,6 +476,7 @@ AW(OpenSCManager) {
     if (m && *m && strcmp(m,".") && svc_compare(m,"VIGIL") && svc_compare(m,"localhost")) return fail(c,1722);
     if ((arg(c,0) && !machine) || (arg(c,1) && !db)) return fail(c,87);
     if (db && *db && svc_compare(db,"ServicesActive")) return fail(c,1065);
+    pthread_once(&trigger_once,init_triggers);
     return make_handle(c,NULL,U32(2));
 }
 F(CloseServiceHandle) {
@@ -364,13 +529,15 @@ F(DeleteService) {
     REQUIRE(1,DELETE_SERVICE);
     GUARD;
     if (h->slot->deleted) return fail(c,1072);
+    if (backend(h->slot->name)>=0) return fail(c,5);
     h->slot->deleted = 1;
+    cache_triggers(h->slot->name,NULL,0);
     changed();
     return 1;
 }
 
 static char *resolve(const char *value, bool by_display, const char *skip) {
-    STRING(names,svc_names());
+    STRING(names,all_names());
     EACH(n,names) {
         if (skip && !svc_compare(n,skip)) continue;
         STRING(d,readstr(n,"DisplayName",n));
@@ -413,6 +580,7 @@ static u64 configure(Cpu *c, bool w, bool create) {
     if (s && s->deleted) return fail(c,1072);
     if ((arg(c,create ? 2 : 10) && !display) || (arg(c,i+3) && !image) ||
         (arg(c,i+4) && !group) || (arg(c,i+6) && !deps) || (arg(c,i+7) && !account)) return fail(c,87);
+    if (!create && backend(name)>=0) return fail(c,5);
     if (create && number(name,"Type")) return fail(c,1073);
     u32 type = U32(i), start = U32(i+1), error = U32(i+2);
     if (!create) {
@@ -522,6 +690,44 @@ static char *disk_text(FailureDisk *f, u32 offset) {
 // Trigger tùy chỉnh không có dữ liệu lọc. Lưu GUID theo giá trị.
 typedef struct { u32 kind,action; u8 guid[16]; } Trigger;
 enum { TRIGGERS=64 };
+typedef struct { char *name; Trigger *items; u32 count; } Subscription;
+static Subscription subscriptions[SLOTS];
+static pthread_mutex_t trigger_mu=PTHREAD_MUTEX_INITIALIZER;
+_Atomic bool svc_has_triggers;
+static u32 subscription_count;
+// Thay cả bộ GUID trong một lần giữ khóa. Không giữ khóa khi gọi dịch vụ.
+static bool cache_triggers(const char *name,const void *data,u32 count) {
+    char *key=count ? strdup(name) : NULL;
+    Trigger *items=count ? malloc(count*sizeof *items) : NULL;
+    if (count && (!key || !items)) { free(key); free(items); return false; }
+    if (count) memcpy(items,data,count*sizeof *items);
+    pthread_mutex_lock(&trigger_mu);
+    u32 i=0;
+    while (i<subscription_count && svc_compare(name,subscriptions[i].name)) i++;
+    if (i<subscription_count) {
+        free(subscriptions[i].name);
+        free(subscriptions[i].items);
+        subscriptions[i]=subscriptions[--subscription_count];
+    }
+    if (count && subscription_count==SLOTS) {
+        pthread_mutex_unlock(&trigger_mu);
+        free(key);
+        free(items);
+        return false;
+    }
+    if (count) subscriptions[subscription_count++]=(Subscription){key,items,count};
+    atomic_store(&svc_has_triggers,subscription_count!=0);
+    pthread_mutex_unlock(&trigger_mu);
+    return true;
+}
+static void load_triggers(char *names) {
+    EACH(n,names) {
+        u32 size=0;
+        Trigger *items AUTO(release)=svc_read(n,"VigilTriggers",3,&size);
+        if (items && size && size<=TRIGGERS*sizeof *items && !(size%sizeof *items))
+            if (!cache_triggers(n,items,size/sizeof *items)) log_api("SERVICE_TRIGGER: 8");
+    }
+}
 static u64 set_triggers(Cpu *c,const char *name) {
     u8 *info=P(u8,2);
     u32 count;
@@ -539,6 +745,7 @@ static u64 set_triggers(Cpu *c,const char *name) {
         if (!guid || !saved[i].action || saved[i].action>2) return fail(c,87);
         memcpy(saved[i].guid,guid,16);
     }
+    if (!cache_triggers(name,saved,count)) return fail(c,8);
     svc_write(name,"VigilTriggers",3,saved,count*sizeof *saved);
     return 1;
 }
@@ -574,6 +781,7 @@ AW(ChangeServiceConfig2) {
     GUARD;
     const char *name = h->slot->name;
     if (h->slot->deleted) return fail(c,1072);
+    if (backend(name)>=0) return fail(c,5);
     if (!arg(c,2)) return fail(c,87);
     if (U32(1)==8) return w ? set_triggers(c,name) : fail(c,124);
     const char *key=option_key(U32(1));
@@ -714,7 +922,7 @@ static u64 enumerate(Cpu *c, bool w, bool ex, bool dependent) {
     if (!bytes || !count || !state || state>3 || !type) return fail(c,87);
     STRING(group,ex ? text(P(void,i+5),w,false) : NULL);
     GUARD;
-    STRING(names,svc_names());
+    STRING(names,all_names());
     if (!names) return fail(c,8);
     if (temporary(base)) return fail(c,unsupported("WOW EnumServicesStatus",50));
     u32 index=0, first=resume ? *resume : 0, stride=wow_on ? (ex ? 44 : 36) : (ex ? 56 : 48);
@@ -724,6 +932,8 @@ static u64 enumerate(Cpu *c, bool w, bool ex, bool dependent) {
         if (index++ < first) continue;
         Slot *s = lookup(n,guard,false);
         Status st = s ? s->status : (Status){ .type=number(n,"Type"), .state=STOPPED };
+        int id=backend(n);
+        if (id>=0) st=internal_status(id);
         st = shown(st);
         if (!(st.type&type) || !(state & (st.state==STOPPED ? 2 : 1))) continue;
         if (dependent && !depends(n,h->slot->name)) continue;
@@ -797,11 +1007,21 @@ static u32 start(Cpu *c, const char *name, Parent *path, bool w, i64 until, bool
         if (++depth>SLOTS || !svc_compare(p->name,name)) return 1059;
     if (now() >= until) return 1053;
     int fd AUTO(leave) = enter(until);
-    if (fd<0) return 1053;
+    if (fd<0) return 1055;
     Slot *s = lookup(name,fd,false);
     if (s && s->deleted) return 1072;
     u32 type = number(name,"Type");
     if (!type) return 1060;
+    int id=backend(name);
+    if (id>=0) {
+        if (!path && (U32(1)>1024 || (U32(1) && !arg(c,2)))) return 87;
+        if (!s && !(s=lookup(name,fd,true))) return 8;
+        if (s->status.state==RUNNING) return path ? 0 : 1056;
+        atomic_store(active_until+id,now()+IDLE_MS);
+        refresh(s);
+        changed();
+        return 0;
+    }
     if (type & 3 && !opt_on(OPT_DRIVER)) return unsupported("driver nhân",50);
     if (s && s->status.pid) return path && s->status.state==RUNNING ? 0 : 1056;
     u32 policy=vsvc_start(number(name,"Start"),0,0);
@@ -815,9 +1035,9 @@ static u32 start(Cpu *c, const char *name, Parent *path, bool w, i64 until, bool
     EACH(dep,deps) {
         leave(&fd);
         u32 err = start(c,dep,&node,w,until,automatic);
-        if (err) return err==1059 || err==1053 ? err : err==1060 || err==1072 ? 1075 : 1068;
+        if (err) return err==1059 || err==1053 || err==1055 ? err : err==1060 || err==1072 ? 1075 : 1068;
     }
-    if (fd<0 && (fd=enter(until))<0) return 1053;
+    if (fd<0 && (fd=enter(until))<0) return 1055;
     if (now()>=until) return 1053;
     EACH(dep,deps) {
         Slot *d = lookup(dep,fd,false);
@@ -867,7 +1087,7 @@ static u32 start(Cpu *c, const char *name, Parent *path, bool w, i64 until, bool
         leave(&fd);
         wait_change(before,until);
         fd=enter(until);
-        if (fd<0) break;
+        if (fd<0) { err=1055; break; }
     }
     if (err==1053) guest_call(c,api_address("kernel32","TerminateProcess"),2,(u64[]){pi.process,1053});
     handle_close(pi.process);
@@ -880,7 +1100,7 @@ static void recover(void *argp) {
     u32 rc=wait_objs(1,&job->process,false,-1,false);
     obj_put(job->process);
     if (rc || atomic_load(&exiting)) return;
-    int fd AUTO(leave)=enter(now()+3000);
+    int fd AUTO(leave)=enter(now()+5000);
     Slot *s=job->slot;
     if (fd<0 || s->inode!=job->inode || s->deleted) return;
     if (s->status.pid) stopped(s,1067);
@@ -912,7 +1132,7 @@ static void recover(void *argp) {
         u32 before=atomic_load(epoch);
         leave(&fd);
         wait_change(before,until);
-        fd=enter(now()+3000);
+        fd=enter(now()+5000);
         if (fd<0) return;
     }
 }
@@ -938,17 +1158,8 @@ AW(StartService) {
 }
 // Một khóa đọc cho mỗi tiến trình gốc. Khóa riêng tuần tự hóa mở/tắt.
 static _Atomic int boot_fd=-1;
-static void boot_worker(void *unused) {
-    (void)unused;
-    int fd=enter(now()+3000);
-    if (fd<0) return;
-    // Khóa 0 bảo vệ lúc chọn tiến trình đầu và chuyển sang khóa đọc.
-    bool first=lock_byte(fd,F_WRLCK,SLOTS+2);
-    if (!lock_byte(fd,F_RDLCK,SLOTS+2)) { close(fd); return; }
-    lock_byte(fd,F_UNLCK,0);
-    atomic_store(&boot_fd,fd);
-    if (!first || atomic_load(&exiting)) return;
-    STRING(names,svc_names());
+static void boot_worker(void *list) {
+    STRING(names,list);
     Parent root={"",NULL};
     for (u32 phase=1;phase<=2;phase++) EACH(n,names) {
         if (atomic_load(&exiting)) return;
@@ -959,14 +1170,31 @@ static void boot_worker(void *unused) {
     }
 }
 void svc_boot(void) {
-    if (!thread_start_host(boot_worker,NULL)) log_api("AUTO_START: thread creation failed");
+    pthread_once(&trigger_once,init_triggers);
+    STRING(names,svc_names());
+    bool automatic=false;
+    EACH(n,names) if ((number(n,"Type")&0x30) && number(n,"Start")==2) {
+        automatic=true;
+        break;
+    }
+    if (!automatic) return;
+    int fd=enter(now()+5000);
+    if (fd<0) return;
+    // Khóa 0 bảo vệ lúc chọn tiến trình đầu và chuyển sang khóa đọc.
+    bool first=lock_byte(fd,F_WRLCK,SLOTS+2);
+    if (!lock_byte(fd,F_RDLCK,SLOTS+2)) { close(fd); return; }
+    lock_byte(fd,F_UNLCK,0);
+    atomic_store(&boot_fd,fd);
+    if (!first || atomic_load(&exiting)) return;
+    if (thread_start_host(boot_worker,names)) names=NULL;
+    else log_api("AUTO_START: thread creation failed");
 }
 void svc_shutdown(void) {
     atomic_store(&exiting,true);
     pthread_once(&once,init);
     if (!slots) return;
     {
-        int guard AUTO(leave)=enter(now()+3000);
+        int guard AUTO(leave)=enter(now()+5000);
         if (guard>=0) for (Slot *s=slots;s<slots+SLOTS;s++)
             if (s->status.pid==(u32)getpid()) stopped(s,1067);
     }
@@ -1018,6 +1246,18 @@ static u64 control_slot(Cpu *c, Slot *s, int *held, u32 cmd, u8 *out, bool ex) {
 #define SHOW do { Status st_=shown(s->status); memcpy(out,&st_,ex ? 36 : 28); } while (0)
     refresh(s);
     SHOW;
+    int id=backend(s->name);
+    if (id>=0) {
+        if (s->status.state!=RUNNING) return fail(c,1062);
+        if (cmd==4) return 1;
+        if (cmd!=1) return fail(c,1052);
+        if (needed(s->name)) return fail(c,1051);
+        atomic_store(active_until+id,0);
+        refresh(s);
+        changed();
+        SHOW;
+        return 1;
+    }
     if (!s->status.pid) return fail(c,1062);
     if (s->command || s->status.state==STOPPING || s->status.state==STARTING) return fail(c,1061);
     if (cmd==1 && needed(s->name)) return fail(c,1051);
@@ -1031,7 +1271,7 @@ static u64 control_slot(Cpu *c, Slot *s, int *held, u32 cmd, u8 *out, bool ex) {
         leave(held);
         wait_change(before,until);
         *held=enter(until);
-        if (*held<0) return fail(c,1053);
+        if (*held<0) return fail(c,1055);
         refresh(s);
         SHOW;
         if (s->ack==serial) return s->result ? fail(c,s->result) : 1;
@@ -1045,31 +1285,38 @@ static u64 control_slot(Cpu *c, Slot *s, int *held, u32 cmd, u8 *out, bool ex) {
 void svc_provider_event(Cpu *c,const u8 guid[16]) {
     if (!c || !guid || atomic_load(&exiting)) return;
     u32 saved=get_err(c);
-    STRING(names,svc_names());
-    EACH(n,names) {
-        u32 size=0;
-        Trigger *t AUTO(release)=svc_read(n,"VigilTriggers",3,&size);
-        if (!t || size>TRIGGERS*sizeof *t || size%sizeof *t) continue;
-        for (u32 i=0;i<size/sizeof *t;i++) {
-            if (memcmp(guid,t[i].guid,16)) continue;
-            int fd AUTO(leave)=enter(now()+3000);
-            if (fd<0) break;
-            Slot *s=lookup(n,fd,false);
-            if (s && s->deleted) break;
-            u32 action=vsvc_trigger(t[i].kind,t[i].action,20,0,0,
-                                    s ? s->status.state : STOPPED,number(n,"Start"));
-            u32 err=0;
-            if (action==1) {
-                Parent root={"",NULL};
-                leave(&fd);
-                err=start(c,n,&root,true,now()+30000,false);
-            } else if (action==2 && s) {
-                u8 status[28];
-                if (!control_slot(c,s,&fd,1,status,false)) err=get_err(c);
-            }
-            if (err) log_api("SERVICE_TRIGGER %s: %u",n,err);
+    struct { char *name; Trigger t; } matches[SLOTS];
+    u32 count=0;
+    pthread_mutex_lock(&trigger_mu);
+    for (u32 i=0;i<subscription_count;i++) {
+        Subscription *sub=&subscriptions[i];
+        for (u32 j=0;j<sub->count;j++) {
+            if (memcmp(guid,sub->items[j].guid,16)) continue;
+            matches[count].name=strdup(sub->name);
+            if (matches[count].name) matches[count++].t=sub->items[j];
             break;
         }
+    }
+    pthread_mutex_unlock(&trigger_mu);
+    for (u32 i=0;i<count;i++) {
+        STRING(n,matches[i].name);
+        Trigger t=matches[i].t;
+        int fd AUTO(leave)=enter(now()+5000);
+        if (fd<0) continue;
+        Slot *s=lookup(n,fd,false);
+        if (s && s->deleted) continue;
+        u32 action=vsvc_trigger(t.kind,t.action,20,0,0,
+                                s ? s->status.state : STOPPED,number(n,"Start"));
+        u32 err=0;
+        if (action==1) {
+            Parent root={"",NULL};
+            leave(&fd);
+            err=start(c,n,&root,true,now()+30000,false);
+        } else if (action==2 && s) {
+            u8 status[28];
+            if (!control_slot(c,s,&fd,1,status,false)) err=get_err(c);
+        }
+        if (err) log_api("SERVICE_TRIGGER %s: %u",n,err);
     }
     set_err(c,saved);
 }
@@ -1081,7 +1328,7 @@ u32 svc_driver_start(Cpu *c, const char *name) {
     Parent none={"",NULL};
     u32 type=number(name,"Type");
     if (!type || !(type&3)) return type ? 87 : 1060;
-    int guard=enter(now()+3000);
+    int guard=enter(now()+5000);
     if (guard<0) return 1055;
     Slot *s=lookup(name,guard,false);
     bool on=s && s->status.pid;
@@ -1090,14 +1337,14 @@ u32 svc_driver_start(Cpu *c, const char *name) {
 }
 u32 svc_driver_stop(Cpu *c, const char *name) {
     u8 out[36];
-    int guard AUTO(leave)=enter(now()+3000);
+    int guard AUTO(leave)=enter(now()+5000);
     if (guard<0) return 1055;
     Slot *s=lookup(name,guard,false);
     if (!s || !(s->status.type&3)) return 1062;
     return control_slot(c,s,&guard,1,out,false) ? 0 : get_err(c);
 }
 int svc_driver_step(u32 state, u32 accepted, u32 error, const char *path, u32 size) {
-    int guard AUTO(leave)=enter(now()+3000);
+    int guard AUTO(leave)=enter(now()+5000);
     if (guard<0) return 0;
     for (Slot *s=slots;s<slots+SLOTS;s++) if (*s->name && s->status.pid==(u32)getpid() && s->status.type&3) {
         if (path) { memcpy(s->args,&size,4); snprintf(s->args+4,sizeof s->args-4,"%s",path); }
@@ -1111,7 +1358,7 @@ int svc_driver_step(u32 state, u32 accepted, u32 error, const char *path, u32 si
 }
 int drv_running(KernelModule *out, int max);
 int drv_running(KernelModule *out, int max) {
-    int n=0, guard AUTO(leave)=opt_on(OPT_DRIVER) ? enter(now()+3000) : -1;
+    int n=0, guard AUTO(leave)=opt_on(OPT_DRIVER) ? enter(now()+5000) : -1;
     if (guard<0) return 0;
     u64 at=0xFFFFF80200000000ull;
     for (Slot *s=slots;s<slots+SLOTS && n<max;s++) {
@@ -1128,7 +1375,7 @@ int drv_running(KernelModule *out, int max) {
 }
 bool drv_service(int row, char *name, char *path, u32 *state, u32 *start_, u32 *type);
 bool drv_service(int row, char *name, char *path, u32 *state, u32 *start_, u32 *type) {
-    int guard AUTO(leave)=enter(now()+3000);
+    int guard AUTO(leave)=enter(now()+5000);
     if (guard<0) return false;
     STRING(names,svc_names());
     EACH(n,names) {
@@ -1188,12 +1435,12 @@ static void run_main(void *argp) {
     if (wow_on) free(args);
     for (u32 i=0;i<m->count;i++) free(m->argv[i]);
     free(m);
-    int fd AUTO(leave)=enter(now()+3000);
+    int fd AUTO(leave)=enter(now()+5000);
     if (fd>=0 && current()) stopped(current(),1067);
 }
 AW(StartServiceCtrlDispatcher) {
-    int guard AUTO(leave)=enter(now()+3000);
-    if (guard<0) return fail(c,1063);
+    int guard AUTO(leave)=enter(now()+5000);
+    if (guard<0) return fail(c,1055);
     if (dispatcher.slot) return fail(c,1056);
     Slot *s=NULL;
     for (Slot *p=slots;p<slots+SLOTS;p++)
@@ -1244,8 +1491,8 @@ AW(StartServiceCtrlDispatcher) {
             u64 r=guest_call(c,d.handler,d.ex ? 4 : 1,(u64[]){cmd,0,0,d.context});
             if (d.ex) result=(u32)r;
         }
-        guard=enter(now()+3000);
-        if (guard<0) return fail(c,1053);
+        guard=enter(now()+5000);
+        if (guard<0) return fail(c,1055);
         if (cmd && s->serial==serial && s->command==cmd) {
             s->result=result;
             s->ack=serial;
@@ -1302,6 +1549,7 @@ F(SetServiceObjectSecurity) {
     if (!acl_valid(acl,bytes)) return fail(c,1336);
     GUARD;
     if (h->slot->deleted) return fail(c,1072);
+    if (backend(h->slot->name)>=0) return fail(c,5);
     svc_write(h->slot->name,"VigilServiceDacl",3,acl,bytes);
     return 1;
 }
@@ -1350,7 +1598,7 @@ static bool deliver(Watch *w) {
 static void watch_worker(void *unused) {
     (void)unused;
     for (;;) {
-        int guard AUTO(leave)=enter(now()+3000);
+        int guard AUTO(leave)=enter(now()+5000);
         pthread_mutex_lock(&watch_mu);
         u32 before=atomic_load(epoch);
         Watch **link=&watches;
@@ -1358,11 +1606,19 @@ static void watch_worker(void *unused) {
             if (guard<0 || deliver(*link)) forget(link);
             else link=&(*link)->next;
         }
+        i64 deadline=0;
+        for (Watch *w=watches;w;w=w->next) {
+            int id=backend(w->owner->slot->name);
+            if (id<0 || w->owner->slot->status.state!=RUNNING) continue;
+            i64 end=atomic_load(active_until+id);
+            if (!deadline || end<deadline) deadline=end;
+        }
         bool done=!watches;
         if (done) watching=false;
         pthread_mutex_unlock(&watch_mu);
         leave(&guard);
         if (done) return;
+        if (deadline) { wait_change(before,deadline); continue; }
         syscall(SYS_futex,epoch,FUTEX_WAIT,before,NULL,NULL,0);
     }
 }
@@ -1381,7 +1637,7 @@ AW(NotifyServiceStatusChange) {
     if (!fn) return 87;
     if (!h->slot) return U32(1)&~384u ? 87 : unsupported("SCM create/delete",50);
     if (U32(1)&~639u) return 87;
-    int guard AUTO(leave)=enter(now()+3000);
+    int guard AUTO(leave)=enter(now()+5000);
     if (guard<0) return 1055;
     if (h->slot->status.type&3) return 87;
     if (h->slot->deleted) return 1072;
@@ -1402,7 +1658,8 @@ AW(NotifyServiceStatusChange) {
             thread=NULL;
             watches=item;
             if (deliver(item)) forget(&watches);
-            else if (!watching && !(watching=thread_start_host(watch_worker,NULL))) {
+            else if (watching) changed();
+            else if (!(watching=thread_start_host(watch_worker,NULL))) {
                 forget(&watches);
                 err=8;
             }

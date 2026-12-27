@@ -1,6 +1,9 @@
 // Chạy trên ổ C thử nghiệm riêng, không cài dịch vụ lên Windows thật.
 #define _WIN32_WINNT 0x0a00
 #include <windows.h>
+#include <mmsystem.h>
+#include <msi.h>
+#include <wincrypt.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -30,13 +33,89 @@ static void WINAPI serve(DWORD argc,LPSTR *argv) {
     if (done && status && SetServiceStatus(status,&st)) WaitForSingleObject(done,30000);
     if (done) CloseHandle(done);
 }
+static void internal(SC_HANDLE m) {
+    const char *names[]={"AudioSrv","msiserver","CryptSvc","EventLog"};
+    FAIL(OpenServiceA(m,"RpcSs",SERVICE_QUERY_STATUS),1060);
+    for (int i=0;i<4;i++) {
+        SC_HANDLE h=OpenServiceA(m,names[i],SERVICE_START|SERVICE_STOP|SERVICE_QUERY_STATUS);
+        CHECK(h!=NULL);
+        if (!h) continue;
+        SERVICE_STATUS st={0};
+        CHECK(QueryServiceStatus(h,&st));
+        if (st.dwCurrentState==SERVICE_RUNNING) CHECK(ControlService(h,SERVICE_CONTROL_STOP,&st));
+        if (i==0) {
+            WAVEFORMATEX format={WAVE_FORMAT_PCM,2,44100,176400,4,16,0};
+            CHECK(waveOutOpen(NULL,WAVE_MAPPER,&format,0,0,WAVE_FORMAT_QUERY)==MMSYSERR_NOERROR);
+        }
+        else if (i==1) (void)MsiQueryProductStateW(L"{00000000-0000-0000-0000-000000000001}");
+        else if (i==2) {
+            HCERTSTORE store=CertOpenStore(CERT_STORE_PROV_MEMORY,0,0,0,NULL);
+            CHECK(store!=NULL);
+            if (store) CertCloseStore(store,0);
+        } else if (i==3) {
+            HANDLE source=RegisterEventSourceA(NULL,"SvcTest");
+            LPCSTR msg="dichvu_scm";
+            CHECK(source && ReportEventA(source,EVENTLOG_INFORMATION_TYPE,0,42,NULL,1,0,&msg,NULL));
+            if (source) DeregisterEventSource(source);
+        }
+        DWORD size=0;
+        SERVICE_STATUS_PROCESS sp={0};
+        CHECK(QueryServiceStatusEx(h,0,(BYTE *)&sp,sizeof sp,&size) &&
+              sp.dwCurrentState==SERVICE_RUNNING && !sp.dwProcessId);
+        FAIL(StartServiceA(h,0,NULL),1056);
+        CHECK(ControlService(h,SERVICE_CONTROL_STOP,&st) && st.dwCurrentState==SERVICE_STOPPED);
+        CHECK(StartServiceW(h,0,NULL));
+        CHECK(ControlService(h,SERVICE_CONTROL_STOP,&st));
+        CloseServiceHandle(h);
+    }
+}
+static void locks(SC_HANDLE m) {
+    SC_HANDLE limited=OpenSCManagerW(NULL,NULL,SC_MANAGER_CONNECT);
+    QUERY_SERVICE_LOCK_STATUSA a;
+    QUERY_SERVICE_LOCK_STATUSW w;
+    DWORD size=0;
+    FAIL(LockServiceDatabase(limited),5);
+    FAIL(QueryServiceLockStatusA(limited,&a,sizeof a,&size),5);
+    FAIL(QueryServiceLockStatusW(m,NULL,0,&size),122);
+    CHECK(size==sizeof w);
+    SC_LOCK key=LockServiceDatabase(m);
+    CHECK(key!=NULL);
+    CHECK(QueryServiceLockStatusA(m,&a,sizeof a,&size) && !a.fIsLocked);
+    CHECK(QueryServiceLockStatusW(m,&w,sizeof w,&size) && !w.fIsLocked);
+    CHECK(UnlockServiceDatabase(key));
+    FAIL(UnlockServiceDatabase(key),6);
+    CloseServiceHandle(limited);
+}
 int main(int argc,char **argv) {
+    if (argc>1 && !strcmp(argv[1],"idle")) {
+        puts("ready");
+        fflush(stdout);
+        Sleep(1000);
+        return 0;
+    }
     if (argc>1 && !strcmp(argv[1],"serve")) {
         SERVICE_TABLE_ENTRYA table[]={{"VigilSvcExt",serve},{NULL,NULL}};
         return StartServiceCtrlDispatcherA(table) ? 0 : 2;
     }
     SC_HANDLE m=OpenSCManagerA(NULL,NULL,SC_MANAGER_ALL_ACCESS);
     if (!m) return 1;
+    if (argc>1 && !strcmp(argv[1],"locked")) {
+        DWORD before=GetTickCount();
+        FAIL(OpenServiceA(m,"AudioSrv",SERVICE_QUERY_STATUS),ERROR_SERVICE_DATABASE_LOCKED);
+        DWORD elapsed=GetTickCount()-before;
+        CHECK(elapsed>=4800 && elapsed<5600);
+        puts("unlock");
+        fflush(stdout);
+        CloseServiceHandle(m);
+        return errors!=0;
+    }
+    if (argc>1 && !strcmp(argv[1],"internal")) {
+        internal(m);
+        CloseServiceHandle(m);
+        return errors!=0;
+    }
+    locks(m);
+    internal(m);
     char name[64];
     snprintf(name,sizeof name,"VigilSvcExt%lu",GetCurrentProcessId());
     SC_HANDLE h=CreateServiceA(m,name,NULL,SERVICE_ALL_ACCESS,16,4,1,"unused.exe",NULL,NULL,NULL,NULL,NULL);
@@ -83,7 +162,24 @@ int main(int argc,char **argv) {
         CHECK(ChangeServiceConfigA(h,16,3,1,image,NULL,NULL,NULL,NULL,NULL,NULL));
         expected=SERVICE_RUNNING;
         CHECK(!NotifyServiceStatusChangeW(ro,SERVICE_NOTIFY_RUNNING,&n));
-        CHECK(StartServiceA(h,0,NULL));
+        HMODULE adv=GetModuleHandleA("advapi32.dll");
+        ULONG (WINAPI *reg)(const GUID *,void *,void *,ULONGLONG *)=(void *)GetProcAddress(adv,"EventRegister");
+        ULONG (WINAPI *emit)(ULONGLONG,void *,ULONG,void *)=(void *)GetProcAddress(adv,"EventWrite");
+        ULONG (WINAPI *unreg)(ULONGLONG)=(void *)GetProcAddress(adv,"EventUnregister");
+        if (!reg || !emit || !unreg) return 2;
+        ULONGLONG provider=0,desc[2]={0};
+        guid.Data1++;
+        CHECK(!reg(&guid,NULL,NULL,&provider));
+        CHECK(!emit(provider,desc,0,NULL));
+        SERVICE_STATUS inactive={0};
+        CHECK(QueryServiceStatus(h,&inactive) && inactive.dwCurrentState==SERVICE_STOPPED);
+        CHECK(!unreg(provider));
+        guid.Data1--;
+        CHECK(!reg(&guid,NULL,NULL,&provider));
+        CHECK(!emit(provider,desc,0,NULL));
+        CHECK(!unreg(provider));
+        SERVICE_TRIGGER_INFO clear={0};
+        CHECK(ChangeServiceConfig2W(h,8,&clear));
         CHECK(SleepEx(5000,TRUE)==WAIT_IO_COMPLETION && called==2);
         SERVICE_STATUS_PROCESS sp={0};
         CHECK(QueryServiceStatusEx(h,0,(BYTE *)&sp,sizeof sp,&need) && sp.dwProcessId);

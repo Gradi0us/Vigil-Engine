@@ -4089,10 +4089,17 @@ F(EventRegister) {
 F(EventUnregister) { return !arg(c, 0) || event_remove(arg(c, 0), false) ? 0 : E_HANDLE; }
 static u64 event_write(Cpu *c, int index) {
     LOCK(event_mu);
-    bool found = event_find(arg(c, 0), false) != NULL;
+    extern _Atomic bool svc_has_triggers;
+    extern void svc_provider_event(Cpu *,const u8 [16]);
+    EventReg *provider = event_find(arg(c, 0), false);
+    bool found = provider != NULL;
+    bool notify = found && atomic_load_explicit(&svc_has_triggers, memory_order_relaxed);
+    u8 guid[16];
+    if (notify) memcpy(guid, provider->guid, sizeof guid);
     UNLOCK(event_mu);
     if (!found) return E_HANDLE;
     if (!arg(c, 1) || U32(index) > 128 || (U32(index) && !arg(c, index+1))) return E_PARAM;
+    if (notify) svc_provider_event(c, guid);
     return 0; // Không có phiên ETW nào bật nhà cung cấp này.
 }
 F(EventWrite) { return event_write(c, 2); }
