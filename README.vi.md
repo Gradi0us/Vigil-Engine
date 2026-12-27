@@ -15,7 +15,7 @@ Vigil Engine là bộ tổ hợp hoàn chỉnh để điện thoại ARM64 chơi
 
 - Vào map và chơi được Elden Ring trong app Vigil PC, trên vivo X300 Pro (Dimensity 9500, 12 GB RAM, Android 17).
 - **RAM vẫn là chỗ căng nhất.** Từ 1.0-rc, phần nguội của game được chuyển từ RAM nén xuống bộ nhớ máy, năm lần mở Elden Ring trong app sau đó không lần nào bị Android đóng. Cả năm lần đều bật `gpu.astc`, công tắc nén lại ảnh nên giảm nhẹ chất lượng; lần gần nhất thử tắt nó, trước bản này, thì chưa vào map được.
-- Mỗi lần mở game nặng, engine ghi chừng 2,5 GB xuống bộ nhớ máy, tối đa 16 GB mỗi giờ và luôn chừa 3 GB trống. Tắt bằng `mem.odia=0`.
+- Mỗi lần mở game nặng, engine có thể ghi chừng 2,5 GB xuống bộ nhớ máy. Hạn mức chỉ tính dữ liệu do RAM ảo ghi, mặc định 32 GB mỗi giờ, có thể chọn 16, 32, 64 hoặc 120 GB. RAM ảo chừa ít nhất 2 GB trống. Tắt RAM ảo bằng `mem.odia=0`.
 - **Mới thử trên đúng một điện thoại.** Engine dò khả năng của máy lúc chạy, không viết riêng cho máy hay game nào, nhưng Snapdragon, Exynos và máy ít RAM hơn chưa được kiểm.
 - Không vượt, không giả và không tắt hệ thống chống gian lận. Game cần chúng có thể không chạy.
 

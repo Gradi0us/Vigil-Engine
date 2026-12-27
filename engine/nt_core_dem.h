@@ -1,5 +1,4 @@
 // Chỉ luồng vg-odia đụng sổ này. Không cầm vm_mu khi chờ đĩa.
-#include "nt_core_nhip.h"
 typedef struct {
     DiskReads reads;
     u64 at, last;
@@ -78,7 +77,10 @@ static void disk_cache(int map, u64 limit) {
     UNLOCK(vm_mu);
     for (u32 i = 0; i < disk_seen; i++) {
         DiskTrack *d = disk_track + i;
-        LOCK(vm_mu); u64 at = disk_slot[i].at; UNLOCK(vm_mu);
+        LOCK(vm_mu);
+        u64 at = disk_slot[i].at;
+        bool unread = disk_slot[i].unread != 0;
+        UNLOCK(vm_mu);
         if (!at) {
             if (d->at) { disk_discard(i); *d = (DiskTrack){0}; }
             continue;
@@ -90,9 +92,21 @@ static void disk_cache(int map, u64 limit) {
             memcpy(d->resident, resident, sizeof resident);
         }
         if (map >= 0 && pread(map, entries, DISK_CHUNK / hp * 8, (off_t)(at / hp * 8)) == (ssize_t)(DISK_CHUNK / hp * 8)) {
-            for (u32 j = 0; j < DISK_CHUNK / hp; j++) if ((entries[j] >> 61 & 5) == 5) {
-                present += hp;
-                touched[j / 64] |= 1ull << (j % 64);
+            bool modified = false;
+            for (u32 j = 0; j < DISK_CHUNK / hp; j++) {
+                if ((entries[j] >> 61 & 5) == 5) {
+                    present += hp;
+                    touched[j / 64] |= 1ull << (j % 64);
+                } else if (entries[j] >> 62) modified = true;
+            }
+            // Cùng mẫu có cả đọc lẫn sửa: ưu tiên lần đọc để khỏi tính thừa.
+            if (unread && (present || modified)) {
+                LOCK(vm_mu);
+                if (disk_slot[i].at == at) {
+                    if (present) disk_slot[i].unread = 0;
+                    else disk_waste(&disk_slot[i]);
+                }
+                UNLOCK(vm_mu);
             }
         }
         u32 hit = 0, miss = 0, loaded = 0;
@@ -168,7 +182,7 @@ static int disk_order(const void *x, const void *y) {
     return (a->at > b->at) - (a->at < b->at);
 }
 // Thử một trang như mem.nguoi. Khi không có swap, dùng tuổi của tập trang cư trú ổn định.
-static u32 disk_rank(int map, DiskCandidate *pick, bool swap, bool over) {
+static u32 disk_rank(int map, DiskCandidate *pick, bool swap, bool over, int pressure, bool slight) {
     static DiskCandidate history[65536];
     u32 now = disk_sec();
     bool early = opt_on(OPT_MEM_EARLY) && !disk_try;
@@ -186,14 +200,22 @@ static u32 disk_rank(int map, DiskCandidate *pick, bool swap, bool over) {
             if (backed || mincore((void *)at, DISK_CHUNK, pages)) continue;
             for (u32 j = 0; j < per; j++) q[j] = (u64)(pages[j] & 1) << 63;
         } else if (pread(map, q, per * 8, (off_t)(at / hp * 8)) != (ssize_t)(per * 8)) continue;
-        u32 anon = 0, out = 0, probe = 0;
+        u32 anon = 0, out = 0, probe = 0, shape = 0;
         for (u32 j = 0; j < per; j++) {
             if ((q[j] >> 61 & 5) == 4) { anon++; probe = j; }
             out += q[j] >> 62 & 1;
+            if ((q[j] >> 61 & 5) == 4 || (q[j] >> 62 & 1)) shape = shape * 33 + j + 1;
         }
         if (!anon && !out) continue;
-        if (!over && !disk_try && out < per * 3 / 4) continue;
+        bool eligible = over || disk_try || out >= per * 3 / 4;
+        if (!eligible && !opt_on(OPT_MEM_WASTE)) continue;
         LOCK(vm_mu);
+        disk_observe(at, now, shape, out);
+        u32 age;
+        if (!eligible || !disk_ready(at, now, pressure, slight, &age)) {
+            UNLOCK(vm_mu);
+            continue;
+        }
         Region *region = disk_fit(at);
         bool fit = region != NULL;
         if (fit && region->filed && !disk_try && opt_on(OPT_MEM_REWRITE)) {
@@ -268,14 +290,15 @@ static void *disk_manage(int map, u8 *copy) {
         bool exhausted = opt_on(OPT_MEM_QUOTA) && atomic_load(&ram_pages.quota) >= disk_limit;
         bool more = false;
         if (!exhausted && opt_on(OPT_MEM_DISK) && (disk_try || pushing || low || reserve) && disk_sec() >= pause) {
-            u32 n = disk_rank(map, pick, s.swap_free > 64ull << 20, pushing);
+            bool slight = pushing && cpu + retained <= allowed + cap / 20;
+            u32 n = disk_rank(map, pick, s.swap_free > 64ull << 20, pushing, pressure, slight);
             u64 sent = 0;
             u64 budget = early ? credit : 32ull << 20;
             if (disk_speed && !disk_try) budget = (disk_speed < 0 ? 128ull : (u64)disk_speed / 10 + 2) << 20;
             for (u32 i = 0; i < n && budget >= DISK_CHUNK; i++) {
                 for (int wait = 0; wait < 100 && !ram_gap(); wait++) usleep(300);
                 if (!ram_gap()) break;
-                int k = disk_move(pick[i].at, copy);
+                int k = disk_move(pick[i].at, copy, pressure, slight);
                 if (k < 0) { if (k != -2) pause = disk_sec() + 5; break; }
                 budget -= DISK_CHUNK;
                 if (k) sent += DISK_CHUNK;

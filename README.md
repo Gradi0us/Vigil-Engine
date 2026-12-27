@@ -17,7 +17,7 @@ The guide to adding it to your app is in English. The other linked docs are stil
 
 - You can load into Elden Ring and play it in the Vigil PC app, on a vivo X300 Pro (Dimensity 9500, 12 GB RAM, Android 17).
 - **Memory is still the tightest part.** 1.0-rc moves the parts of a game that aren't being used out of RAM and into phone storage. Since then we've opened Elden Ring in the app five times, and Android didn't close it once. All five runs had `gpu.astc` on, a setting that recompresses textures and makes them look slightly worse. The last time we tried without it, before this version, the game didn't make it into the map.
-- Opening a big game writes about 2.5 GB to your phone's storage. The engine stops at 16 GB per hour and always leaves 3 GB free. You can turn this off with `mem.odia=0`.
+- Opening a big game can write about 2.5 GB to your phone's storage. The hourly limit applies only to virtual RAM writes. It defaults to 32 GB, with options of 16, 32, 64 or 120 GB. Virtual RAM leaves at least 2 GB free. You can turn it off with `mem.odia=0`.
 - **We've only tested on one phone.** The engine checks what your phone can do when it starts, and nothing is hard-coded for one phone or one game. But nobody has tried it on Snapdragon, Exynos or phones with less RAM yet.
 - It doesn't bypass, fake or turn off anti-cheat. Games that need anti-cheat may not run.
 

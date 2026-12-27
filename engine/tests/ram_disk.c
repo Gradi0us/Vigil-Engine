@@ -10,6 +10,7 @@ _Atomic u8 vg_opt[OPT_COUNT];
 #include <string.h>
 #include <sys/file.h>
 #include <sys/statvfs.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -26,10 +27,14 @@ static int space_left(int fd, struct statvfs *v) {
     v->f_bavail = space / unit;
     return 0;
 }
+static time_t test_time;
+#define time(ptr) test_time
 #define fstatvfs space_left
 #include "nt_core_ghi.h"
 #undef fstatvfs
+#undef time
 int main(int argc, char **argv) {
+    test_time = time(NULL);
     vg_opt[OPT_MEM_QUOTA] = 1;
     if (argc == 3) {
         disk_log = open(argv[1], O_CREAT | O_RDWR, 0600);
@@ -43,6 +48,19 @@ int main(int argc, char **argv) {
         if (disk_limit == (16ull<<30)) return allowed || ram_pages.quota != (20ull<<30);
         return !allowed || ram_pages.quota != (20ull<<30) + (disk_limit == UINT64_MAX ? 4096 : 0);
     }
+    if (disk_age_bucket(4) != 0 || disk_age_bucket(5) != 1 ||
+        disk_age_bucket(29) != 1 || disk_age_bucket(30) != 2) return 42;
+    u64 limit = 32ull << 30;
+    if (disk_guard(120) != 120ull << 30 || disk_guard(121) != limit) return 34;
+    if (disk_min_age(false, 0, true, true, limit, limit) ||
+        disk_min_age(true, 2, true, true, limit, limit) ||
+        disk_min_age(true, 3, false, false, 0, limit)) return 35;
+    if (disk_min_age(true, 0, false, false, limit/2, limit) != 5 ||
+        disk_min_age(true, 1, true, false, 0, limit) != 10 ||
+        disk_min_age(true, 0, true, true, 0, limit) != 30 ||
+        disk_min_age(true, 0, false, false, limit*3/4, limit) != 35 ||
+        disk_min_age(true, 0, false, false, limit, limit) != 65 ||
+        disk_min_age(true, 0, false, false, UINT64_MAX, UINT64_MAX) != 5) return 36;
     DiskReads reads = {0};
     if (disk_repeat(&reads, 1) || disk_repeat(&reads, 5) || disk_repeat(&reads, 10) ||
         disk_repeat(&reads, 34) || !disk_repeat(&reads, 35)) return 10;
@@ -86,7 +104,7 @@ int main(int argc, char **argv) {
         if (actual < speed*.8 || actual > speed*1.2 || disk_delay(&bucket,-1,DISK_CHUNK,ns)) return 17;
     }
     DiskMinute full[61] = {0};
-    u64 now = time(NULL)/60;
+    u64 now = test_time/60;
     for (int gb=16; gb<=64; gb*=2) {
         disk_limit=disk_guard(gb);
         if (disk_limit != (u64)gb << 30) return 18;
@@ -106,9 +124,41 @@ int main(int argc, char **argv) {
     full[now%61].minute -= 61;
     if (pwrite(disk_log,full,sizeof full,0) != (ssize_t)sizeof full || !disk_quota(4096) ||
         ram_pages.exhausted || ram_pages.quota != 4096) return 15;
-    if (ftruncate(disk_log,3) || disk_quota(1)) return 24;
+    disk_limit = disk_guard(120);
+    full[now%61] = (DiskMinute){now, disk_limit - 4096};
+    if (pwrite(disk_log,full,sizeof full,0) != (ssize_t)sizeof full ||
+        !disk_quota(4096) || disk_quota(1) || ram_pages.quota != disk_limit) return 37;
+    disk_limit = disk_guard(32);
+    for (int kind = 0; kind < 4; kind++) {
+        memset(full, 0, sizeof full);
+        if (kind == 2) full[now%61] = (DiskMinute){now+1,4096};
+        if (kind == 3) full[now%61] = (DiskMinute){now,UINT64_MAX};
+        if (pwrite(disk_log,full,sizeof full,0) != (ssize_t)sizeof full ||
+            (kind == 0 && ftruncate(disk_log,3)) ||
+            (kind == 1 && ftruncate(disk_log,sizeof full + 1)) ||
+            disk_quota(1) || !ram_pages.exhausted || ram_pages.quota != disk_limit ||
+            lseek(disk_log,0,SEEK_END) != (off_t)sizeof full) return 24;
+        test_time += 59*60;
+        if (disk_quota(1)) return 38;
+        test_time += 60;
+        if (!disk_quota(4096) || ram_pages.quota != 4096) return 39;
+        now = test_time/60;
+    }
+    memset(full, 0, sizeof full);
     full[now%61] = (DiskMinute){now+61,4096};
-    if (pwrite(disk_log,full,sizeof full,0) != (ssize_t)sizeof full || disk_quota(1)) return 25;
+    full[(now+2)%61] = (DiskMinute){now+2,8192};
+    full[(now-1)%61] = (DiskMinute){now-1,4096};
+    if (pwrite(disk_log,full,sizeof full,0) != (ssize_t)sizeof full || !disk_quota(0) ||
+        ram_pages.quota != 16384 || !disk_quota(4096) || ram_pages.quota != 20480 ||
+        pread(disk_log,full,sizeof full,0) != (ssize_t)sizeof full ||
+        full[now%61].minute != now || full[now%61].bytes != 16384 || full[(now+2)%61].bytes) return 25;
+    full[(now+1)%61] = (DiskMinute){now+1,disk_limit-20480};
+    if (pwrite(disk_log,full,sizeof full,0) != (ssize_t)sizeof full ||
+        disk_quota(1) || ram_pages.quota != disk_limit) return 40;
+    test_time += 60*60;
+    if (!disk_quota(1) || ram_pages.quota != 1) return 41;
+    now = test_time/60;
+    memset(full, 0, sizeof full);
     if (ftruncate(disk_log,0)) return 26;
     for (unit=4096;unit<=16384;unit*=4) {
         for (unsigned buffered=0;buffered<2;buffered++) {

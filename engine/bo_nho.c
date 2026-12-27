@@ -289,7 +289,7 @@ void ram_guest(RamInfo *o) {
     }
 }
 static void page_report(FILE *out) {
-    if (!ram_limit() && !opt_on(OPT_MEM_PAGE) && !opt_on(OPT_MEM_CACHE) && !opt_on(OPT_MEM_QUOTA)) return;
+    if (!ram_limit() && !opt_on(OPT_MEM_PAGE) && !opt_on(OPT_MEM_CACHE) && !opt_on(OPT_MEM_QUOTA) && !opt_on(OPT_MEM_WASTE)) return;
     RamInfo s; ram_info(&s);
     const double m = 1048576.;
     u64 gpu = ram_gpu();
@@ -303,6 +303,8 @@ static void page_report(FILE *out) {
         else fprintf(out, " quota=%.3f/%.0f MB%s", ram_pages.quota/m, limit ? limit/m : 32768., ram_pages.exhausted ? " EXHAUSTED" : "");
     }
     if (opt_on(OPT_MEM_REWRITE)) fprintf(out, " new=%llu rewrite=%llu", (unsigned long long)ram_pages.fresh, (unsigned long long)ram_pages.rewrite);
+    fprintf(out, " waste_lt5=%.3f waste_5to30=%.3f waste_ge30=%.3f",
+            ram_pages.waste[0]/m, ram_pages.waste[1]/m, ram_pages.waste[2]/m);
     if (opt_on(OPT_MEM_HOT)) fprintf(out, " hot=%llu", (unsigned long long)ram_pages.hot);
     fputc('\n', out);
     funlockfile(out);

@@ -793,8 +793,10 @@ static u64 span_read(int file, u64 p, u64 n, u64 off, u64 *skip) {
     return e - a;
 }
 
+static void disk_reset(u64 a, u64 e);
 static void drop_pages(Region *r, u64 a, u64 e) { // bỏ nội dung, trang vẫn cam kết, đọc lại ra 0
     u64 hp = host_page(); a = round_up(a, hp); e &= ~(hp - 1); if (a >= e) return;
+    disk_reset(a, e);
     if (r->filed && mmap((void *)a, e - a, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) != MAP_FAILED) { region_apply(r, (a - r->base) / PG, (e - a) / PG); span_forget(a, e); }
     else { watch_invalidate(a, e, false); madvise((void *)a, e - a, MADV_DONTNEED); }
 }
@@ -957,6 +959,7 @@ static u32 vm_free(u64 *addr, u64 *size, u32 type) {
     if (r->locked && type == MEM_DECOMMIT && unpin_pages(r, a, e)) {
         UNLOCK(vm_mu); return E_NOACCESS;
     }
+    disk_reset(a, e);
     offer_forget(a, e);
     vm_smc_reset(a, e);
     u64 gone = 0; for (u64 i = (a - base) / PG; i < (e - base) / PG; i++) gone += r->pg[i] && !(r->pg[i] & PG_HOST);
