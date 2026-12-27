@@ -1,0 +1,55 @@
+#include <stdint.h>
+#include <pthread.h>
+#include <string.h>
+#include <stdio.h>
+#include <assert.h>
+#include <stdbool.h>
+#include <stdatomic.h>
+typedef uint32_t u32;
+typedef uint64_t u64;
+#include "nt_driver_queue.h"
+
+static LabQueue queue={.mu=PTHREAD_MUTEX_INITIALIZER};
+static atomic_int wins[33];
+
+static void *race(void *arg) {
+    LabWait done[32];
+    for (unsigned i=1;i<=32;i++) {
+        pthread_mutex_lock(&queue.mu);
+        unsigned n=lab_take(&queue,arg?i:0,0,!arg,done);
+        pthread_mutex_unlock(&queue.mu);
+        for (unsigned j=0;j<n;j++) assert(!atomic_fetch_add(&wins[done[j].ov],1));
+    }
+    return NULL;
+}
+int main(void) {
+    char data[8]="abc";
+    unsigned got=0;
+    assert(lab_buffer(data,3,data,2,&got)==122 && !got);
+    assert(lab_buffer(data,4097,data,4,&got)==87);
+    assert(!lab_buffer(data,3,data+1,4,&got) && got==3 && !memcmp(data,"aabc",4));
+    LabWait done[32];
+    assert(lab_can_hold(&queue,0)==87);
+    for (unsigned i=1;i<=32;i++) {
+        assert(!lab_can_hold(&queue,i));
+        queue.pending[queue.count++]=(LabWait){i,i%2+1};
+        assert(lab_can_hold(&queue,i)==87);
+    }
+    assert(lab_can_hold(&queue,33)==1816);
+    assert(lab_take(&queue,0,1,false,done)==16 && queue.count==16);
+    assert(lab_take(&queue,0,0,true,done)==1 && done[0].ov==1);
+    assert(lab_take(&queue,0,0,false,done)==15 && !queue.count);
+    for (int pass=0;pass<64;pass++) {
+        for (unsigned i=1;i<=32;i++) {
+            wins[i]=0;
+            queue.pending[queue.count++]=(LabWait){i,1};
+        }
+        pthread_t a,b;
+        assert(!pthread_create(&a,NULL,race,NULL));
+        assert(!pthread_create(&b,NULL,race,&queue));
+        pthread_join(a,NULL); pthread_join(b,NULL);
+        for(int i=1;i<=32;i++) assert(wins[i]==1);
+        assert(!queue.count);
+    }
+    puts("2048 requests completed exactly once");
+}

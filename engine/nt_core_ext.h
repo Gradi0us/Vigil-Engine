@@ -599,7 +599,26 @@ static u64 nt_ioctl(Cpu *c) { // tay cầm, sự kiện, APC, ngữ cảnh, kh�
     u32 st = e == 1 ? 0xC0000010u : to_status(e); if (io) { io[0] = st; io[1] = got; }
     return st;
 }
-F(NtDeviceIoControlFile) { return nt_ioctl(c); }
+F(NtDeviceIoControlFile) {
+    u32 code=U32(5);
+    if (code>=LAB_ECHO && code<=LAB_COUNT) {
+        Obj *o=handle_get(arg(c,0),OBJ_FILE);
+        if (o && o->destroy==lab_destroy) {
+            u64 *io=P(u64,4);
+            u32 got=0,err;
+            if (!io) err=87;
+            else if (arg(c,2) || code==LAB_HOLD) err=50;
+            else err=lab_dispatch((File *)o,code,P(void,6),U32(7),P(void,8),U32(9),&got,NULL,self->id);
+            obj_put(o);
+            u32 status=to_status(err);
+            if (io) { io[1]=got; io[0]=status; }
+            if (!err && arg(c,1)) signal_handle(arg(c,1));
+            return status;
+        }
+        if (o) obj_put(o);
+    }
+    return nt_ioctl(c);
+}
 F(NtFsControlFile) { return nt_ioctl(c); }
 F(NtAllocateLocallyUniqueId) { static _Atomic u64 n = 0x10000; *P(u64, 0) = atomic_fetch_add(&n, 1); return 0; }
 F(NtAllocateUuids) { random_fill(P(void, 0), 8); return 0; }

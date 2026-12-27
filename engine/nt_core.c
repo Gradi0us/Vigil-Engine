@@ -1273,6 +1273,7 @@ static bool share_ok(const struct stat *st, u32 access, u32 share) { // đang gi
 }
 
 extern u64 nhan2_device_open(const char *name, u32 access, u32 *err) __attribute__((weak)); // nt_them_nhan2.c: \\.\PhysicalDriveN, \\.\C:, \\.\CdRom0
+static u64 lab_create(Cpu *,u32,u32,u32);
 static u64 file_open(Cpu *c, const char *name, u32 access, u32 share, u32 disp, u32 flags) {
     char h[PMAX]; struct stat st; const char *pipe; bool ex = true;
     if (!name || !*name) return failv(c, E_NOPATH, BAD_HANDLE);
@@ -1281,6 +1282,7 @@ static u64 file_open(Cpu *c, const char *name, u32 access, u32 share, u32 disp, 
     if (access & 0x80000000) access |= 0x120089;
     if (access & 0x40000000) access |= 0x120116;
     if (access & 0x20000000) access |= 0x1200A0;
+    if (name[0]=='\\' && !strcasecmp(name,"\\\\.\\VigilLabEcho")) return lab_create(c,access,flags,disp);
     int dev = path_device(name);
     if (dev) {
         int fd = dev == DEV_NUL ? open("/dev/null", O_RDWR | O_CLOEXEC) : fcntl(dev == DEV_IN ? 0 : 1, F_DUPFD_CLOEXEC, 3);
@@ -1371,6 +1373,8 @@ void io_done(File *f, u64 at, u32 err, u32 n) { // như ov_done nhưng gọi đ�
 }
 
 // Đọc ghi thẳng vào bộ nhớ của chương trình. Trang đang bị khóa ghi (bộ dịch canh mã tự sửa) làm kernel trả EFAULT: đi qua vùng đệm.
+#include "nt_driver_queue.h"
+#include "nt_driver_io.h"
 static ssize_t fd_io(int fd, void *p, size_t n, i64 off, bool write_) {
     for (;;) {
         ssize_t r = write_ ? (off < 0 ? write(fd, p, n) : pwrite(fd, p, n, off)) : off < 0 ? read(fd, p, n) : pread(fd, p, n, off);
@@ -1441,9 +1445,9 @@ F(GetOverlappedResultEx) { return ov_result(c, P(u32, 2), U32(3), U32(4)); }
 bool socket_cancel(Obj *socket, u64 overlapped, u32 tid); void socket_notify_modes(Obj *socket, u8 modes); // nt_net.c
 void thread_priority_class(u32 cls);                            // nt_thread.c
 F(CancelIo) { Obj *so = handle_get(arg(c, 0), OBJ_SOCKET); if (so) { socket_cancel(so, 0, self->id); obj_put(so); return 1; }
-    File *f = file_get(c, arg(c, 0), 0); if (!f) return 0; if (f->pipe) pipe_cancel(f, 0); else if (f->dir) watch_cancel(f, 0); obj_put(&f->o); return 1; }
+    File *f = file_get(c, arg(c, 0), 0); if (!f) return 0; if (f->o.destroy==lab_destroy) lab_finish(f,0,self->id,false); else if (f->pipe) pipe_cancel(f, 0); else if (f->dir) watch_cancel(f, 0); obj_put(&f->o); return 1; }
 F(CancelIoEx) { Obj *so = handle_get(arg(c, 0), OBJ_SOCKET); if (so) { bool hit = socket_cancel(so, arg(c, 1), 0); obj_put(so); return hit ? 1 : fail(c, E_NOTFOUND); }
-    File *f = file_get(c, arg(c, 0), 0); if (!f) return 0; int n = f->pipe ? pipe_cancel(f, arg(c, 1)) : f->dir ? watch_cancel(f, arg(c, 1)) : 0; obj_put(&f->o); return n ? 1 : fail(c, E_NOTFOUND); }
+    File *f = file_get(c, arg(c, 0), 0); if (!f) return 0; int n = f->o.destroy==lab_destroy ? (int)lab_finish(f,arg(c,1),0,false) : f->pipe ? pipe_cancel(f, arg(c, 1)) : f->dir ? watch_cancel(f, arg(c, 1)) : 0; obj_put(&f->o); return n ? 1 : fail(c, E_NOTFOUND); }
 F(CancelSynchronousIo) { return fail(c, E_NOTFOUND); }
 
 static void port_destroy(Obj *o);
@@ -1971,6 +1975,20 @@ AW(QueryDosDevice) { STR(p, 0); if (!p) return fail(c, E_SMALLBUF); int d = driv
 
 extern u64 nhan2_ioctl(u64 h, u32 code, const void *in, u32 nin, void *out, u32 nout, u32 *got) __attribute__((weak)); // nt_them_nhan2.c: 0 xong, 1 không biết mã, còn lại là mã lỗi
 F(DeviceIoControl) {
+    u32 code=U32(1);
+    if (code>=LAB_ECHO && code<=LAB_COUNT) {
+        Obj *o=handle_get(arg(c,0),OBJ_FILE);
+        if (o && o->destroy==lab_destroy) {
+            u32 n=0;
+            Ov *ov=P(Ov,7);
+            u32 err=lab_dispatch((File *)o,code,P(void,2),U32(3),P(void,4),U32(5),&n,ov,self->id);
+            if (P(u32,6)) *P(u32,6)=n;
+            if (!err && ov) ov_done(c,(File *)o,ov,0,n);
+            obj_put(o);
+            return err ? fail(c,err) : 1;
+        }
+        if (o) obj_put(o);
+    }
     u32 got = 0, e = nhan2_ioctl ? (u32)nhan2_ioctl(arg(c, 0), U32(1), P(void, 2), U32(3), P(void, 4), U32(5), &got) : E_FUNCTION;
     if (P(u32, 6)) *P(u32, 6) = got;
     return e ? fail(c, e) : 1;

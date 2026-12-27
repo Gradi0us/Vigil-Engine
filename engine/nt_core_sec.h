@@ -353,12 +353,56 @@ F(IsValidRelativeSecurityDescriptor) { return P(u8, 0) && P(u8, 0)[0] == 1 && sd
 
 enum { SCM = 0x53434D31 };
 AW(OpenSCManager) { STR(m, 0); if (m && *m && strcmp(m, ".") && cmpi(m, "VIGIL") && cmpi(m, "localhost")) return fail(c, 1722); return SCM; }
-AW(OpenService) { (void)w; return fail(c, arg(c, 0) == SCM ? 1060 : E_HANDLE); }
-AW(CreateService) { (void)w; return fail(c, arg(c, 0) == SCM ? E_ACCESS : E_HANDLE); }
-F(CloseServiceHandle) { return arg(c, 0) == SCM ? 1 : fail(c, E_HANDLE); }
+#include "nt_driver_scm.h"
+static bool drv_lab(void) {
+    const char *v=getenv("VIGIL_DRIVER_LAB");
+    return v && !strcmp(v,"1");
+}
+static u64 drv_register(Cpu *c, bool w, u32 type, u32 rights) {
+    STR(name,1);
+    u32 id=0;
+    pthread_mutex_lock(&drv_lock);
+    u32 error=drv_open(name,type,rights,&id);
+    pthread_mutex_unlock(&drv_lock);
+    return error ? fail(c,error) : id;
+}
+AW(OpenService) {
+    if (arg(c,0)!=SCM) return fail(c,E_HANDLE);
+    return drv_lab() ? drv_register(c,w,0,U32(2)) : fail(c,1060);
+}
+AW(CreateService) {
+    if (arg(c,0)!=SCM) return fail(c,E_HANDLE);
+    u32 type=U32(4);
+    if (type!=1 && type!=2) return fail(c,E_ACCESS);
+    log_api("SCM driver registration type=%u lab=%d",type,drv_lab());
+    if (!drv_lab()) return fail(c,E_ACCESS);
+    STR(path,7);
+    if (!path || !*path) return fail(c,87);
+    return drv_register(c,w,type,U32(3));
+}
+static u64 drv_api(Cpu *c, enum DrvOp op) {
+    u64 id=arg(c,0);
+    void *buf=NULL;
+    u32 len=28, *needed=NULL;
+    if (op==DRV_QUERY) buf=P(void,1);
+    if (op==DRV_QUERY_EX) {
+        if (U32(1)!=0) return fail(c,124);
+        buf=P(void,2); len=U32(3); needed=P(u32,4);
+    }
+    pthread_mutex_lock(&drv_lock);
+    u32 error=drv_call(id,op,buf,len,needed);
+    pthread_mutex_unlock(&drv_lock);
+    if (op==DRV_START) log_api("SCM driver start error=%u",error);
+    return error ? fail(c,error) : 1;
+}
+F(CloseServiceHandle) { return arg(c,0)==SCM ? 1 : drv_api(c,DRV_CLOSE); }
+F(DeleteService) { return drv_api(c,DRV_DELETE); }
+F(QueryServiceStatus) { return drv_api(c,DRV_QUERY); }
+F(QueryServiceStatusEx) { return drv_api(c,DRV_QUERY_EX); }
+AW(StartService) { (void)w; return drv_api(c,DRV_START); }
 static u64 no_service(Cpu *c) { return fail(c, E_HANDLE); }
 #define NOSVC(n) F(n) { return no_service(c); }
-NOSVC(DeleteService) NOSVC(ControlService) NOSVC(QueryServiceStatus) NOSVC(QueryServiceStatusEx) NOSVC(QueryServiceConfigA) NOSVC(QueryServiceConfigW) NOSVC(QueryServiceConfig2A) NOSVC(QueryServiceConfig2W) NOSVC(ChangeServiceConfigA) NOSVC(ChangeServiceConfigW) NOSVC(ChangeServiceConfig2A) NOSVC(ChangeServiceConfig2W) NOSVC(StartServiceA) NOSVC(StartServiceW)
+ NOSVC(ControlService) NOSVC(QueryServiceConfigA) NOSVC(QueryServiceConfigW) NOSVC(QueryServiceConfig2A) NOSVC(QueryServiceConfig2W) NOSVC(ChangeServiceConfigA) NOSVC(ChangeServiceConfigW) NOSVC(ChangeServiceConfig2A) NOSVC(ChangeServiceConfig2W)
 NOSVC(QueryServiceObjectSecurity) NOSVC(SetServiceObjectSecurity) NOSVC(NotifyServiceStatusChangeA) NOSVC(NotifyServiceStatusChangeW) NOSVC(SetServiceStatus)
 F(EnumServicesStatusW) { if (arg(c, 0) != SCM) return fail(c, E_HANDLE); *P(u32, 5) = 0; *P(u32, 6) = 0; if (P(u32, 7)) *P(u32, 7) = 0; return 1; }
 #define f_EnumServicesStatusA f_EnumServicesStatusW
