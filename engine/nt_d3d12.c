@@ -738,7 +738,9 @@ static void fmt_family(const DxFmt *f, FmtList *o) { // mọi định dạng mà
     for (u32 k = 1; k < 116; k++) { const DxFmt *x = dx_format(k); if (!x || !(x == f || (f->typeless && x->typeless == f->typeless) || dx_format(f->typeless) == x)) continue; const VkFormat v[3] = { x->vk, x->srgb, x->uint }; for (int j = 0; j < 3; j++) { bool have = !v[j]; for (u32 q = 0; q < n; q++) have |= o->f[q] == v[j]; if (!have) { if (n == COUNT(o->f)) { o->i.viewFormatCount = 0; return; } o->f[n++] = v[j]; } } }
     o->i.viewFormatCount = n;
 }
-static VkImageCreateInfo img_info(const ResDesc *d, const DxFmt *f, FmtList *fl, bool soft_bc) {
+#include "d3d_fixed.inc"
+static VkImageCreateInfo img_info(const ResDesc *d, const DxFmt *f, FmtList *fl, bool soft_bc,
+                                  Dev *device, const char **reason) {
     VkFormat vf = img_format(d, f); bool ds = fmt_aspect(vf) != VK_IMAGE_ASPECT_COLOR_BIT;
     VkImageCreateInfo i = VKS(VkImageCreateInfo, IMAGE_CREATE_INFO), .imageType = d->dim == 2 ? VK_IMAGE_TYPE_1D : d->dim == 3 ? VK_IMAGE_TYPE_2D : VK_IMAGE_TYPE_3D, .format = vf, .extent = { (u32)d->w, d->h, d->dim == 4 ? d->layers : 1 }, .mipLevels = d->mips, .arrayLayers = d->dim == 4 ? 1 : d->layers,
         .samples = (VkSampleCountFlagBits)d->samples, .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, .sharingMode = nfam > 1 ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE, .queueFamilyIndexCount = nfam > 1 ? nfam : 0, .pQueueFamilyIndices = fam };
@@ -756,6 +758,10 @@ static VkImageCreateInfo img_info(const ResDesc *d, const DxFmt *f, FmtList *fl,
         return i;
     }
     if (fl && !ds && opt_on(OPT_GPU_PACKED)) { fmt_family(f, fl); if (fl->i.viewFormatCount) { i.pNext = &fl->i; } }
+    if (device && !ds && opt_on(OPT_GPU_FIXED_FMT)) {
+        const char *why = fixed_format(device, &i, f, d->fmt);
+        if (reason) *reason = why;
+    }
     return i;
 }
 static bool res_req(Device *dev, const ResDesc *d, VkMemoryRequirements *q) {
@@ -763,7 +769,7 @@ static bool res_req(Device *dev, const ResDesc *d, VkMemoryRequirements *q) {
     if (d->dim == 1) { VkBufferCreateInfo b = buf_info(v, d->w); VkDeviceBufferMemoryRequirements i = VKS(VkDeviceBufferMemoryRequirements, DEVICE_BUFFER_MEMORY_REQUIREMENTS), .pCreateInfo = &b }; dev->buf_req(v->h, &i, &r); }
     else {
         const DxFmt *f = dx_format(d->fmt); if (!f || !img_format(d, f)) return false;
-        FmtList fl; VkImageCreateInfo m = img_info(d, f, &fl, !v->bc); VkDeviceImageMemoryRequirements i = VKS(VkDeviceImageMemoryRequirements, DEVICE_IMAGE_MEMORY_REQUIREMENTS), .pCreateInfo = &m, .planeAspect = VK_IMAGE_ASPECT_COLOR_BIT }; BcList bl; bc_image_info(v, &m, &bl); dev->img_req(v->h, &i, &r);
+        FmtList fl; VkImageCreateInfo m = img_info(d, f, &fl, !v->bc, v, NULL); VkDeviceImageMemoryRequirements i = VKS(VkDeviceImageMemoryRequirements, DEVICE_IMAGE_MEMORY_REQUIREMENTS), .pCreateInfo = &m, .planeAspect = VK_IMAGE_ASPECT_COLOR_BIT }; BcList bl; bc_image_info(v, &m, &bl); dev->img_req(v->h, &i, &r);
     }
     *q = r.memoryRequirements; return true;
 }
@@ -830,8 +836,18 @@ static u32 res_create(Device *dev, const ResDesc *desc, const HeapProps *hp, u32
     } else {
         r->f = dx_format(d.fmt); if (!r->f || !(r->fmt = img_format(&d, r->f))) { com_put(r); return E_INVALIDARG; }
         if (kind != MEM_GPU && r->hp.type != 4) { com_put(r); return E_INVALIDARG; } // heap UPLOAD, READBACK chỉ chứa buffer
-        r->aspect = fmt_aspect(r->fmt); FmtList fl; VkImageCreateInfo i = img_info(&d, r->f, &fl, !v->bc); VkResult vr = bc_image12(v, &i, &r->img);
+        r->aspect = fmt_aspect(r->fmt); FmtList fl;
+        const char *reason = "đã cố định";
+        VkImageCreateInfo i = img_info(&d, r->f, &fl, !v->bc, v, &reason); VkResult vr = bc_image12(v, &i, &r->img);
         if (vr) { warn("vkCreateImage định dạng %s trả %d", r->f->name, vr); com_put(r); return vr == VK_ERROR_FORMAT_NOT_SUPPORTED ? E_INVALIDARG : E_OUTOFMEMORY; }
+        if (opt_on(OPT_GPU_FIXED_FMT)) {
+            if (!reason) opt_count(OPT_GPU_FIXED_FMT, 1);
+            if (atomic_load_explicit(&ram_stats, memory_order_relaxed))
+                fprintf(stderr, "gpu.donfmt id=%llu fmt=%s %ux%u usage=%x mutable=%u lý_do=%s nén=chưa_đo\n",
+                        (unsigned long long)r->serial, r->f->name, i.extent.width, i.extent.height,
+                        i.usage, (unsigned)!!(i.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT),
+                        reason ? reason : "view cùng format");
+        }
         VkImageMemoryRequirementsInfo2 m = VKS(VkImageMemoryRequirementsInfo2, IMAGE_MEMORY_REQUIREMENTS_INFO_2), .image = r->img }; v->vkGetImageMemoryRequirements2(v->h, &m, &q); kind = MEM_GPU;
     }
     if (heap && heap->chunks) {
@@ -2794,21 +2810,7 @@ F(cl_DiscardResource) { DIRECT_START; if (L->scene) L->scene->fallback = "discar
 }
 
 // ---- rào ----
-static void state_masks(u32 s, bool src, VkPipelineStageFlags2 *st, VkAccessFlags2 *ac) {
-    const VkPipelineStageFlags2 shaders = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-    if (!s) { *st |= VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT; *ac |= VK_ACCESS_2_MEMORY_WRITE_BIT | (src ? 0 : VK_ACCESS_2_MEMORY_READ_BIT); return; }
-    if (s & 0x1) { *st |= shaders; *ac |= VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_2_UNIFORM_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT; }
-    if (s & 0x2) { *st |= VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT; *ac |= VK_ACCESS_2_INDEX_READ_BIT; }
-    if (s & 0x4) { *st |= VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT; *ac |= VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT; }
-    if (s & 0x8) { *st |= shaders | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT; *ac |= VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT; } // ClearUnorderedAccessView làm bằng lệnh chép
-    if (s & 0x30) { *st |= VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT; *ac |= VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | (s & 0x10 ? VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT : 0); }
-    if (s & 0x40) { *st |= VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT; *ac |= VK_ACCESS_2_SHADER_READ_BIT; }
-    if (s & 0x80) { *st |= VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT; *ac |= VK_ACCESS_2_SHADER_READ_BIT; }
-    if (s & 0x100) { *st |= VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT; *ac |= VK_ACCESS_2_TRANSFORM_FEEDBACK_WRITE_BIT_EXT | VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT | VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_READ_BIT_EXT; }
-    if (s & 0x200) { *st |= VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT; *ac |= VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_CONDITIONAL_RENDERING_READ_BIT_EXT; }
-    if (s & 0x3C00) { *st |= VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT; *ac |= (s & 0x1400 ? VK_ACCESS_2_TRANSFER_WRITE_BIT : 0) | (s & 0x2800 ? VK_ACCESS_2_TRANSFER_READ_BIT : 0); }
-    if (!*st) *st = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-}
+#include "d3d_scope.inc"
 static bool pend_has(const List *l, const Res *r) { for (int k = 0; k < l->npend; k++) if (l->pend[k].d.res == r) return true; return false; }
 // Đích rào chỉ chạy ở tầng chép. Không có lệnh chép trong pass, nên dời rào ra cuối.
 static bool tile_barrier(const List *l, const Res *r, u32 from, u32 to) {
@@ -3108,7 +3110,7 @@ static u32 res_reserve(Device *dev, const ResDesc *desc, Res **out) {
         r->d = d; VkBufferCreateInfo b = buf_info(v, align_up(d.w, TILE)); b.flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT; if (v->vkCreateBuffer(v->h, &b, NULL, &r->buf)) { com_put(r); return E_OUTOFMEMORY; } r->size = d.w; *t = (Tiles){ .w = TILE, .h = 1, .d = 1, .std = 1, .per_layer = (u32)align_up(d.w, TILE) / TILE }; t->per_layer = (u32)(align_up(d.w, TILE) / TILE); t->total = t->per_layer; t->mip[0].w = t->total; t->mip[0].h = t->mip[0].d = 1;
         VkBufferDeviceAddressInfo a = VKS(VkBufferDeviceAddressInfo, BUFFER_DEVICE_ADDRESS_INFO), .buffer = r->buf }; r->va = v->vkGetBufferDeviceAddress(v->h, &a); va_add(r);
     } else {
-        r->f = dx_format(d.fmt); if (!r->f || !(r->fmt = img_format(&d, r->f))) { com_put(r); return E_INVALIDARG; } r->aspect = fmt_aspect(r->fmt); r->d = d; FmtList fl; VkImageCreateInfo i = img_info(&d, r->f, &fl, false); i.flags |= VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT; if (v->vkCreateImage(v->h, &i, NULL, &r->img)) { com_put(r); return E_INVALIDARG; }
+        r->f = dx_format(d.fmt); if (!r->f || !(r->fmt = img_format(&d, r->f))) { com_put(r); return E_INVALIDARG; } r->aspect = fmt_aspect(r->fmt); r->d = d; FmtList fl; VkImageCreateInfo i = img_info(&d, r->f, &fl, false, NULL, NULL); i.flags |= VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT; if (v->vkCreateImage(v->h, &i, NULL, &r->img)) { com_put(r); return E_INVALIDARG; }
         VkImageSparseMemoryRequirementsInfo2 q = VKS(VkImageSparseMemoryRequirementsInfo2, IMAGE_SPARSE_MEMORY_REQUIREMENTS_INFO_2), .image = r->img }; VkSparseImageMemoryRequirements2 m[4]; for (int k = 0; k < 4; k++) m[k] = VKS(VkSparseImageMemoryRequirements2, SPARSE_IMAGE_MEMORY_REQUIREMENTS_2) }; u32 n = 4; dev->sparse_req(v->h, &q, &n, m); if (!n || !m[0].memoryRequirements.formatProperties.imageGranularity.width) { com_put(r); return E_INVALIDARG; }
         const VkSparseImageMemoryRequirements *k = &m[0].memoryRequirements; VkExtent3D g = k->formatProperties.imageGranularity; t->w = g.width; t->h = g.height; t->d = g.depth; t->std = MIN(k->imageMipTailFirstLod, (u32)d.mips); t->packed = t->std < d.mips ? (u32)(align_up(k->imageMipTailSize, TILE) / TILE) : 0; t->tail_off = k->imageMipTailOffset; t->tail_step = k->imageMipTailStride; t->one_tail = k->formatProperties.flags & VK_SPARSE_IMAGE_FORMAT_SINGLE_MIPTAIL_BIT;
         u32 at = 0; for (u32 j = 0; j < t->std && j < 16; j++) { VkExtent3D x = mip_size(r, j); t->mip[j].first = at; t->mip[j].w = (x.width + t->w - 1) / t->w; t->mip[j].h = (x.height + t->h - 1) / t->h; t->mip[j].d = 1; at += t->mip[j].w * t->mip[j].h; } t->per_layer = at + t->packed; t->total = t->per_layer * d.layers;

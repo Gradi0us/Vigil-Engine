@@ -639,36 +639,7 @@ bool dvk_memory_budget(Dev *d, u64 *budget, u64 *usage) { // số thật của m
     return true;
 }
 
-static int bin_of(u64 size) { int b = 63 - __builtin_clzll(size | 1); return b > 39 ? 39 : b; }
-static void bin_in(Pool *p, Chunk *k) { Chunk **h = &p->bin[bin_of(k->size)]; k->free = true; k->bprev = NULL; k->bnext = *h; if (*h) (*h)->bprev = k; *h = k; }
-static void bin_out(Pool *p, Chunk *k) { if (k->bprev) k->bprev->bnext = k->bnext; else p->bin[bin_of(k->size)] = k->bnext; if (k->bnext) k->bnext->bprev = k->bprev; k->free = false; }
-static bool cut(Pool *p, Chunk *k, u64 size, u64 align, Chunk **out) { // lấy size byte trong mảnh trống k
-    const u64 at = (k->off + align - 1) & ~(align - 1), lead = at - k->off;
-    if (lead + size > k->size) return false;
-    Chunk *a = NULL, *b = NULL;
-    if (lead && !(a = calloc(1, sizeof(*a)))) return false;
-    if (k->size - lead - size && !(b = calloc(1, sizeof(*b)))) { free(a); return false; }
-    bin_out(p, k);
-    if (a) { a->block = k->block; a->off = k->off; a->size = lead; a->prev = k->prev; a->next = k; if (a->prev) a->prev->next = a; k->prev = a; bin_in(p, a); }
-    if (b) { b->block = k->block; b->off = at + size; b->size = k->size - lead - size; b->next = k->next; b->prev = k; if (b->next) b->next->prev = b; k->next = b; bin_in(p, b); }
-    k->off = at; k->size = size;
-    *out = k;
-    return true;
-}
-static Chunk *pool_find(Pool *p, u64 size, u64 align, bool tight) {
-    Chunk *o = NULL;
-    for (int b = bin_of(size); b < 40; b++) {
-        int left = tight ? 256 : 64; Chunk *best = NULL;
-        for (Chunk *k = p->bin[b]; k && left--; k = k->bnext) {
-            if (k->size < size) continue;
-            if (!tight) { if (cut(p, k, size, align, &o)) return o; continue; }
-            if (((k->off + align - 1) & ~(align - 1)) - k->off + size > k->size) continue;
-            if (!best || (best->block->used == 0 && k->block->used) || (k->size < best->size && (k->block->used || !best->block->used))) best = k; // khối đang trống để dành, may ra trả được
-        }
-        if (best && cut(p, best, size, align, &o)) return o;
-    }
-    return NULL;
-}
+#include "d3d_pool.inc"
 static void *map_low(Dev *d, VkDeviceMemory m, u64 size) { // chương trình 32 bit: đặt vùng ánh xạ dưới 2 GB để nó ghi thẳng, khỏi giữ thêm bản chép ở vùng thấp
     if (!map_at || !wow_on || !wow_mmap || size & (map_align - 1)) return NULL;
     void *at = wow_mmap(size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0), *got = NULL; if (at == MAP_FAILED || !at) return NULL;
@@ -769,6 +740,10 @@ bool gpu_alloc(Dev *d, const VkMemoryRequirements *q, int kind, bool linear, boo
         const bool alone = dedicated || size > full / 2;
         pthread_mutex_lock(&mem_mu);
         if (!alone) k = pool_find(p, size, align, one);
+        if (!k && opt_on(OPT_MEM_VK_REUSE)) {
+            k = pool_rescue(p, size, align, dedicated, alone, one);
+            if (k) opt_count(OPT_MEM_VK_REUSE, size);
+        }
         if (k && !k->block->used) p->empties--;
         if (!k && alone) block_new(d, NULL, t, size, dedicated ? image : VK_NULL_HANDLE, dedicated ? buffer : VK_NULL_HANDLE, address, kind != MEM_GPU || direct, &k);
         if (one && !alone) full = block_size(p, size, kind != MEM_GPU && full > 8ull << 20 ? 8ull << 20 : full); // vùng tạm: khối nhỏ thì dễ trống hẳn để trả
@@ -835,7 +810,7 @@ void gpu_free(Dev *d, GpuMem *m) {
         o = k->next;
         if (o && o->free) { bin_out(p, o); k->size += o->size; k->next = o->next; if (o->next) o->next->prev = k; free(o); }
         const bool empty = !k->prev && !k->next;
-        if (empty && (release || p->empties >= 1)) drop = true; // giữ lại một khối trống để khỏi xin đi xin lại
+        if (pool_release(empty, release, p->empties, b->size)) drop = true; // giữ lại một khối trống để khỏi xin đi xin lại
         else { bin_in(p, k); if (empty) { p->empties++; b->idle = now_ns(); } }
     }
     if (drop) block_drop(d, b, k);
