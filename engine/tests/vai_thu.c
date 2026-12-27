@@ -210,6 +210,7 @@ static void check_balance(const double *power, int peak, int second) {
     vg_opt[OPT_SYNC_LIBRARY] = 0;
     library_end(true);
     assert(CPU_EQUAL(&affinity[1], &child.inherited) && writes == before + 2);
+    before = writes; // phần thư viện ở trên đã đổi mặt nạ hai lần
     presenter = 1;
     role_dependency(2, 0);
     assert(!atomic_load(&dependency));
