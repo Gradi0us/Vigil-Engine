@@ -98,6 +98,24 @@ echo "x87 host $(uname -m), thời gian QEMU chỉ để thử" > "$T/x87_trig.t
 ${A%% "$OUT"*} "$T/jit_diff" one 6 trig >> "$T/x87_trig.txt" 2>&1 && ok "x87 trig: $(tail -1 "$T/x87_trig.txt")" || no x87_trig
 grep -q " 0 sai" "$T/cpu_diff.txt" || fail=1
 grep -q " 0 sai" "$T/jit_diff.txt" || fail=1
+for x15 in base noico rezero haidich all; do
+    opts="cpu.cache=0,cpu.trabam=1,cpu.noico=0,cpu.rezero=0,cpu.haidich=0"
+    case "$x15" in
+        base) ;;
+        all) opts="cpu.cache=0,cpu.trabam=0,cpu.tach=1,cpu.noico=1,cpu.rezero=1,cpu.haidich=1" ;;
+        *) opts="$opts,cpu.$x15=1" ;;
+    esac
+    log="$T/x15-$x15.txt"
+    if TMPDIR="$T" VIGIL_PERFMAP=1 VIGIL_OPT="$opts" ${A%% "$OUT"*} "$T/jit_diff" x15 > "$log" 2>&1; then
+        perf=$(sed -n 's/^VIGIL_PERFMAP //p' "$log")
+        grep -Fq ' fixture.exe+0x0' "$perf" && grep -Fq ' stub.plus_seven' "$perf" &&
+            ok "R15 $x15" || no "perf R15 $x15"
+    else
+        cat "$log"; no "R15 $x15"
+    fi
+done
+SECS=2 VIGIL_OPT="cpu.cache=0,cpu.noico=1,cpu.rezero=1,cpu.haidich=1" ${A%% "$OUT"*} "$T/jit_diff" > "$T/x15-diff.txt" 2>&1 &&
+    ok "jit_diff R15" || no "jit_diff R15"
 ${ARMCC:-aarch64-linux-gnu-gcc} -std=gnu11 -O2 -Wall -Wextra -o "$T/jit_xem" tests/jit_xem.c jit.c jit_*.c interp.c x87.c decode.c toi_uu.c x86_32*.c -lm -lpthread || no jit_xem
 for iat in 0 1; do
     opts="cpu.iat=$iat,cpu.trabam=1,cpu.cache=0"
