@@ -1153,12 +1153,12 @@ static const OptMap opt_map[] = { // tùy chọn kiểu số nguyên, chỉ khá
     { 41, 4, IPPROTO_IPV6, IPV6_UNICAST_HOPS }, { 41, 9, IPPROTO_IPV6, IPV6_MULTICAST_IF }, { 41, 10, IPPROTO_IPV6, IPV6_MULTICAST_HOPS }, { 41, 11, IPPROTO_IPV6, IPV6_MULTICAST_LOOP }, { 41, 19, IPPROTO_IPV6, IPV6_RECVPKTINFO }, { 41, 21, IPPROTO_IPV6, IPV6_RECVHOPLIMIT }, { 41, 27, IPPROTO_IPV6, IPV6_V6ONLY },
     { 41, 40, IPPROTO_IPV6, IPV6_RECVTCLASS }, { 41, 50, IPPROTO_IPV6, IPV6_RECVTCLASS }, { 41, 71, IPPROTO_IPV6, IPV6_MTU_DISCOVER }, { 41, 72, IPPROTO_IPV6, IPV6_MTU },
 };
-static const OptMap *opt_find(int level, int name) { for (size_t k = 0; k < sizeof opt_map / sizeof *opt_map; k++) if (opt_map[k].level == level && opt_map[k].name == name) return &opt_map[k]; return NULL; }
+static const OptMap *sock_opt_find(int level, int name) { for (size_t k = 0; k < sizeof opt_map / sizeof *opt_map; k++) if (opt_map[k].level == level && opt_map[k].name == name) return &opt_map[k]; return NULL; }
 
 static u32 set_option(Sock *s, int level, int name, const u8 *p, int len) {
     if (!p && len) return WSAEFAULT;
     int v = 0; if (len > 0) memcpy(&v, p, len >= 4 ? 4 : (size_t)len); // BOOL đưa 1 byte cũng được nhận
-    const OptMap *o = opt_find(level, name); int r = 0;
+    const OptMap *o = sock_opt_find(level, name); int r = 0;
     if (level == SOL_WIN) switch (name) {
         case 0x0004: s->reuse = v != 0; return setsockopt(s->fd, SOL_SOCKET, SO_REUSEADDR, &v, sizeof v) ? wsa_error(errno) : 0;
         case ~0x0004: if (v && s->reuse) return WSAEINVAL; s->exclusive = v != 0; return 0;
@@ -1230,7 +1230,7 @@ static void protocol_info(u8 *d, int k, bool wide) { // WSAPROTOCOL_INFO, k: 0 T
 static u32 get_option(Sock *s, int level, int name, u8 *p, i32 *plen) {
     if (!p || !plen) return WSAEFAULT;
     int len = *plen, v = 0; socklen_t n = sizeof v; bool flag = false; // flag: kiểu BOOL, cho phép vùng nhận 1 byte
-    const OptMap *o = opt_find(level, name);
+    const OptMap *o = sock_opt_find(level, name);
     if (level == SOL_WIN) switch (name) {
         case 0x0002: v = s->listening; flag = true; goto out;
         case 0x0004: v = s->reuse; flag = true; goto out;
