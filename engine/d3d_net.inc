@@ -150,5 +150,10 @@ static void net_draw(Swap *s, Frame *f, u32 at, VkImage src, VkImageLayout layou
         a[i].srcStageMask = a[i].dstStageMask; a[i].srcAccessMask = a[i].dstAccessMask;
         a[i].dstStageMask = all; a[i].dstAccessMask = i && !intermediate ? 0 : VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
     }
+    if (!intermediate && s->fm) {
+        a[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        a[1].dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+        a[1].dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+    }
     barriers(d, cmd, a, 2, NULL);
 }

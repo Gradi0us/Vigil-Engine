@@ -1,6 +1,26 @@
 // Từ engine: gcc -std=gnu11 -O2 -Wall -Wextra tests/vai_thu.c toi_uu.c ../core/nhip.c -pthread -lm -o /tmp/vai_thu
-#include "../dieu_phoi.c"
+#define _GNU_SOURCE
+#include <sched.h>
 #include <assert.h>
+
+// Giả lập mặt nạ để kiểm tra cả số lần ghi và việc hoàn tác trên máy ít nhân.
+static cpu_set_t affinity[3];
+static unsigned writes;
+static int fake_get(pid_t tid, size_t size, cpu_set_t *out) {
+    assert(tid >= 0 && tid < 3 && size == sizeof *out);
+    *out = affinity[tid];
+    return 0;
+}
+static int fake_set(pid_t tid, size_t size, const cpu_set_t *set) {
+    assert(tid >= 0 && tid < 3 && size == sizeof *set);
+    assert(!CPU_EQUAL(set, &affinity[tid]));
+    writes++;
+    affinity[tid] = *set;
+    return 0;
+}
+#define sched_getaffinity fake_get
+#define sched_setaffinity fake_set
+#include "../dieu_phoi.c"
 
 char vg_root[1024]; bool wow_on;
 
@@ -92,12 +112,134 @@ static void check_scores(void) {
     assert(!truncate(path, 9) && !load_scores(path, &h, copy));
     unlink(path);
 }
+static void check_balance(const double *power, int peak, int second) {
+    Member m[2] = {{0}};
+    for (int i = 0; i < 2; i++) {
+        m[i].tid = i + 1;
+        for (int j = 0; j < 8; j++) CPU_SET(j, &m[i].old);
+        affinity[i + 1] = m[i].old;
+    }
+    m->next = &m[1];
+    online = m->old;
+    role_n = 8;
+    memcpy(role_power, power, 8 * sizeof *power);
+    ChildStart child = {.old = m->old};
+    CPU_SET(peak, &child.inherited);
+    assert(inherited_pin(&child, &child.inherited));
+    cpu_set_t changed = child.inherited;
+    CPU_SET(second, &changed);
+    assert(!inherited_pin(&child, &changed));
+    m[0].spent = 79;
+    assert(reserve_for(m, power, 8, 100, false) == -1);
+    assert(reserve_for(m, power, 8, 100, true) == peak);
+    m[0].spent = 64;
+    assert(reserve_for(m, power, 8, 100, true) == -1);
+    m[0].spent = 90;
+    int reserved = reserve_for(m, power, 8, 100, false);
+    assert(reserved == peak);
+    assert(reserve_for(m, power, 2, 100, false) == -1);
+    for (unsigned bits = 1; bits < 256; bits++) {
+        Member r = {.tid = 2};
+        for (int j = 0; j < 8; j++) if (bits & (1u << j)) CPU_SET(j, &r.old);
+        for (int boost = 0; boost <= 1; boost++) {
+            cpu_set_t set = balance_mask(&r, 1, peak, power, 8, boost, NULL);
+            cpu_set_t remaining = r.old;
+            CPU_CLR(peak, &remaining);
+            if (CPU_COUNT(&remaining) < 2) assert(CPU_EQUAL(&set, &r.old));
+            else {
+                assert(!CPU_ISSET(peak, &set) && CPU_COUNT(&set) >= 2);
+                if (!boost) assert(CPU_EQUAL(&set, &remaining));
+                for (int j = 0; j < 8; j++) assert(!CPU_ISSET(j, &set) || CPU_ISSET(j, &r.old));
+            }
+        }
+    }
+
+    members = m;
+    active = true;
+    primary.current = 1;
+    vg_opt[OPT_SYNC_ROLE] = 1;
+    for (int role = GAME; role <= HEAVY; role++) {
+        if (role == BACKGROUND || role == MAIN) continue;
+        m[1].role = role;
+        vg_opt[OPT_SYNC_BALANCE] = 0;
+        position(&m[1]);
+        cpu_set_t normal = affinity[2];
+        unsigned before = writes;
+        vg_opt[OPT_SYNC_BALANCE] = 1;
+        position(&m[1]);
+        assert(CPU_EQUAL(&normal, &affinity[2]) && writes == before);
+    }
+    vg_opt[OPT_SYNC_ROLE] = 0;
+    vg_opt[OPT_SYNC_CORE] = 1;
+    m[1].role = GAME;
+    vg_opt[OPT_SYNC_BALANCE] = 0;
+    set_base(&m[1], &changed);
+    vg_opt[OPT_SYNC_BALANCE] = 1;
+    position(&m[1]);
+    assert(CPU_EQUAL(&affinity[2], &changed));
+    set_base(&m[1], NULL);
+    vg_opt[OPT_SYNC_CORE] = 0;
+
+    vg_opt[OPT_SYNC_BALANCE] = 2;
+    reserved_cpu = peak;
+    position(m);
+    position(&m[1]);
+    assert(CPU_EQUAL(&affinity[1], &child.inherited));
+    assert(CPU_COUNT(&affinity[2]) == 7 && !CPU_ISSET(peak, &affinity[2]));
+    unsigned before = writes;
+    position(m);
+    position(&m[1]);
+    assert(writes == before);
+    mine = m;
+    presenter = 1;
+    role_dependency(2, 0);
+    assert(!atomic_load(&dependency));
+    char high[] = "nhip.canbang=3";
+    opt_live(high);
+    m[1].guest = 42;
+    pthread_mutex_lock(&role_mu);
+    role_dependency(0, 42);
+    assert(writes == before);
+    i64 now = mono();
+    process_hints(now);
+    assert(CPU_COUNT(&affinity[2]) == (peak == 7 ? 3 : 7));
+    assert(CPU_ISSET(second, &affinity[2]) && !CPU_ISSET(peak, &affinity[2]));
+    process_hints(now + 50000001);
+    assert(!m[1].strong_until && CPU_COUNT(&affinity[2]) == 7);
+    vg_opt[OPT_SYNC_TAIL] = 1;
+    mine = &m[1];
+    mine->role = WORKER;
+    role_last();
+    now = atomic_load(&mine->tail_at);
+    process_hints(now);
+    assert(mine->strong_until == now + 50000000);
+    assert(CPU_COUNT(&affinity[2]) == (peak == 7 ? 3 : 7));
+    vg_opt[OPT_SYNC_TAIL] = 0;
+    pthread_mutex_unlock(&role_mu);
+    mine = NULL;
+    char off[] = "nhip.canbang=0";
+    opt_live(off);
+    assert(!active && reserved_cpu == -1);
+    for (int i = 0; i < 2; i++) assert(!m[i].moved && CPU_EQUAL(&affinity[i + 1], &m[i].old));
+    members = NULL;
+    presenter = 0;
+}
 int main(void) {
     double triple[] = {400,400,400,400,800,800,800,1000};
     double dual[] = {500,500,500,500,900,900,900,900};
     double pair[] = {500,500,500,500,500,500,900,900};
     double equal[] = {800,800,800,800,800,800,800,800};
     double tiny[] = {400,900};
+    vg_opt[OPT_SYNC_ROLE] = vg_opt[OPT_SYNC_TAIL] = 0;
+    for (int level = 3; level >= 0; level--) {
+        char line[32];
+        snprintf(line, sizeof line, "nhip.canbang=%d", level);
+        opt_live(line);
+        assert(balance_level() == level);
+    }
+    check_balance(triple, 7, 4);
+    check_balance(pair, 6, 7);
+    check_balance(equal, 0, 1);
     check_layout(triple, 8, 7, 1, 4);
     check_layout(dual, 8, 4, 4, 4);
     check_layout(pair, 8, 6, 2, 6);

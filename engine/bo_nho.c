@@ -796,7 +796,7 @@ static void *ram_main(void *unused) {
 void ram_start(void) {
     if (atomic_exchange(&started, 1)) return;
     int e = errno; pthread_t p; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 256 << 10);
-    if (pthread_create(&p, &a, ram_main, NULL)) atomic_store(&started, 0); // không có luồng nền: ram_pressure tự xem khi được hỏi
+    if (role_create(&p, &a, ram_main, NULL)) atomic_store(&started, 0); // không có luồng nền: ram_pressure tự xem khi được hỏi
     pthread_attr_destroy(&a); errno = e;
 }
 __attribute__((constructor)) static void ram_units(void) { opt_unit(OPT_MEM_COLD, "byte"); opt_unit(OPT_MEM_BACK, "byte"); opt_unit(OPT_MEM_TRIM, "byte"); opt_unit(OPT_MEM_HUGE, "byte"); }

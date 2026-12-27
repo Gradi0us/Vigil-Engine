@@ -642,7 +642,7 @@ static void *fence_thread(void *p) {
 static void fence_watch(Fen *f) { // giữ f->mu
     if (f->watched || !f->nsig || !f->wait) return;
     pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 256 << 10); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); f->watched = true; ob_hold(f);
-    if (pthread_create(&t, &a, fence_thread, f)) { f->watched = false; atomic_fetch_sub(&f->o.ref, HOLD); while (f->nsig) { fence_sleep(f, f->sig[f->nsig - 1].serial, ~0ull); fence_poll(f); } } // không mở được luồng: chờ tại chỗ
+    if (role_create(&t, &a, fence_thread, f)) { f->watched = false; atomic_fetch_sub(&f->o.ref, HOLD); while (f->nsig) { fence_sleep(f, f->sig[f->nsig - 1].serial, ~0ull); fence_poll(f); } } // không mở được luồng: chờ tại chỗ
     pthread_attr_destroy(&a);
 }
 static Fen *fence_new(Dv *d, u64 v, u32 flags) {
@@ -1108,6 +1108,7 @@ static void draw_run(Cx *x, DrawJob j) {
     else gfx_draw(x->g, j.count, j.instances, j.first, j.start);
 }
 static void *draw_main(void *arg) {
+    role_auxiliary();
     Cx *x = arg;
     DrawQueue *q = x->draws;
     pthread_mutex_lock(&q->mu);
@@ -1153,7 +1154,7 @@ static void draw_open(Cx *x) {
     if (pthread_cond_init(&q->wake, NULL)) goto mutex;
     if (pthread_cond_init(&q->done, NULL)) goto wake;
     x->draws = q;
-    if (!pthread_create(&q->worker, NULL, draw_main, x)) return;
+    if (!role_create(&q->worker, NULL, draw_main, x)) return;
     x->draws = NULL;
     pthread_cond_destroy(&q->done);
 wake:

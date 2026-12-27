@@ -464,7 +464,8 @@ static u32 wait_signal(Obj *first, int n, Obj **objs, bool all, i64 deadline, bo
     ThreadObj *me = cur();
     Waiter local, *w = me ? &me->waiter : &local;
     w->notify = NULL;
-    w->measure = measure_wait12 && self && self->id == 0x100;
+    bool balance = opt_on(OPT_SYNC_BALANCE) && role_presenting();
+    w->measure = balance || (measure_wait12 && self && self->id == 0x100);
     alertable = alertable && me;
     if (checkpoint(me)) return WAIT_FAILED;
     for (;;) {
@@ -495,8 +496,15 @@ static u32 wait_signal(Obj *first, int n, Obj **objs, bool all, i64 deadline, bo
             // Đồng hồ không cần ai canh: người chờ tự dậy đúng giờ
             if (o->o.type == OBJ_TIMER) { i64 d = ((Timer *)o)->due; if (d >= 0 && (until < 0 || d < until)) until = d; }
         }
+        int dependency = 0;
+        if (balance && n == 1) {
+            if (objs[0]->type == OBJ_THREAD) dependency = ((ThreadObj *)objs[0])->tid;
+            if (objs[0]->type == OBJ_MUTEX && ((Mutex *)objs[0])->owner)
+                dependency = ((Mutex *)objs[0])->owner->tid;
+        }
         if (me) me->active = w;
         unlock(&big); wakes_run(&k);
+        if (dependency) role_dependency(dependency, 0);
         bell_ring(); // luồng này hết việc: ai đang ngủ gà chờ kết quả của nó thì dậy xem ngay
         u64 wait_at = fl_on() && n ? fl_now() : 0;
         bool nap = nap_in(me); park(&w->wake, until); if (nap) nap_out(me);
@@ -508,6 +516,7 @@ static u32 wait_signal(Obj *first, int n, Obj **objs, bool all, i64 deadline, bo
         }
         if (checkpoint(me)) return WAIT_FAILED;
         if (w->result == WAIT_AGAIN) continue;
+        if (balance && w->source) role_dependency(w->source, 0);
         if (w->measure) wait_source = w->source;
         r = w->result;
         if (r == WAIT_APC) run_apcs(me);
@@ -779,7 +788,7 @@ static void *alarm_main(void *unused) {
 static void host_thread(void *(*fn)(void *), void *arg) {
     pthread_t p; pthread_attr_t a;
     pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 256 << 10);
-    pthread_create(&p, &a, fn, arg); pthread_attr_destroy(&a);
+    role_create(&p, &a, fn, arg); pthread_attr_destroy(&a);
 }
 // due < 0: tắt. Khi hàm trả về thì fire của lượt cũ chắc chắn không còn chạy
 static void alarm_set(Alarm *a, i64 due, i64 period) {
@@ -944,6 +953,7 @@ static void *thread_main(void *p) {
     pthread_attr_t at; void *low; size_t room; if (!pthread_getattr_np(pthread_self(), &at)) { if (!pthread_attr_getstack(&at, &low, &room)) o->host_low = (u64)low; pthread_attr_destroy(&at); }
     if (o->native && o->native != pool_worker) role_worker();
     else core_child();
+    if (opt_on(OPT_SYNC_BALANCE)) role_guest(t->id);
     o->tid = (int)syscall(SYS_gettid);
     prctl(PR_SET_TIMERSLACK, 1);
     seh_thread_signals();
@@ -998,7 +1008,7 @@ static ThreadObj *spawn(u64 stack, u64 start, u64 param, void (*native)(void *),
     if (!o->host && (atomic_fetch_add(&awake, 1), atomic_fetch_add(&live, 1)) == 15) { ram_tidy(threads_tidy); ram_start(); } // từ 16 luồng trở lên thì phần ngăn xếp bỏ không mới đáng dọn
     pthread_t p; pthread_attr_t a;
     pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 4 << 20);
-    int r = pthread_create(&p, &a, thread_main, t);
+    int r = role_create(&p, &a, thread_main, t);
     pthread_attr_destroy(&a);
     if (!r) return o; // chỉ để biết là được: luồng có thể đã xong
     ram_add(RAM_STACK, -(i64)o->stack_bytes);
@@ -1498,6 +1508,8 @@ static void cs_take(CritSec *s, bool missed) {
         return;
     }
     if (!missed && fl_detail()) fl_inc(FL_BUSY);
+    if (opt_on(OPT_SYNC_BALANCE) && role_presenting())
+        role_dependency(0, (u32)atomic_load_explicit(&s->owner, memory_order_relaxed));
     if (cs_samples) cs_sample((u64)s, 1);
     u64 wait_at = fl_on() ? fl_now() : 0;
     u32 extra = atomic_load_explicit(&s->spin, memory_order_relaxed) & 0xffffff;

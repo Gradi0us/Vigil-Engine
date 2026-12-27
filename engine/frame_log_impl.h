@@ -81,6 +81,7 @@ static int fl_line(char *buf, size_t cap, const FlRow *r, u64 event) {
 }
 #include "frame_trace.h"
 static void *fl_writer(void *arg) {
+    role_auxiliary();
     (void)arg;
     char path[4096], line[1280];
     const char *dir = getenv("VIGIL_RESULTS");
@@ -296,7 +297,7 @@ static void fl_present(void) {
     } else fl.gpu_id = 0;
     if (!fl.started) {
         fl.report = now + 60000000000ull;
-        fl.started = !pthread_create(&fl.writer, NULL, fl_writer, NULL);
+        fl.started = !role_create(&fl.writer, NULL, fl_writer, NULL);
     }
     fl.last = now;
     if (detailed && fl_current) {

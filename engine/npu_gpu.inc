@@ -22,8 +22,8 @@ typedef struct {
     uint32_t family, bits;
     float period;
     VkCommandPool pool;
-    VkCommandBuffer cmd[2];
-    VkFence fence[2];
+    VkCommandBuffer cmd[3];
+    VkFence fence[3];
     VkSemaphore sem[2];
     VkQueryPool queries;
     VkDescriptorSetLayout layout;
@@ -49,6 +49,7 @@ typedef struct {
 static void gpu_free(Gpu *g) {
     VkDevice d = g->device;
     if (d) {
+        vkDestroyFence(d,g->fence[2],NULL);
         vkDestroyCommandPool(d,g->pool,NULL);
         vkDestroyQueryPool(d,g->queries,NULL);
         vkDestroyPipeline(d,g->pipeline,NULL);
@@ -109,7 +110,49 @@ static int buffer_create(Gpu *g, Buffer *b, uint32_t bytes, int shared) {
     return 0;
 }
 
-static int record(Gpu *g, int side, uint32_t count, int half) {
+static int descriptor_pair(Gpu *g,VkDescriptorBufferInfo info[2],VkDescriptorSet *set) {
+
+    VkDescriptorSetAllocateInfo ai = {ST(DESCRIPTOR_SET_ALLOCATE_INFO),.descriptorPool=g->descriptors,
+        .descriptorSetCount=1,.pSetLayouts=&g->layout};
+    VK_TRY(vkAllocateDescriptorSets(g->device,&ai,set));
+
+    VkWriteDescriptorSet wr = {ST(WRITE_DESCRIPTOR_SET),.dstSet=*set,.descriptorCount=2,
+        .descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,.pBufferInfo=info};
+    vkUpdateDescriptorSets(g->device,1,&wr,0,NULL);
+    return 0;
+}
+
+static int record_baseline(Gpu *g,const NpuGraph *p) {
+    VkFenceCreateInfo fi={ST(FENCE_CREATE_INFO)};
+    VK_TRY(vkCreateFence(g->device,&fi,NULL,&g->fence[2]));
+    VkDescriptorSet set;
+    VkDescriptorBufferInfo info[]={{g->pixels[0].handle,0,VK_WHOLE_SIZE},
+                                   {g->pixels[1].handle,0,VK_WHOLE_SIZE}};
+    int rc=descriptor_pair(g,info,&set);
+    if(rc) return rc;
+    VkCommandBuffer c=g->cmd[2];
+    VkCommandBufferBeginInfo begin={ST(COMMAND_BUFFER_BEGIN_INFO)};
+    VK_TRY(vkBeginCommandBuffer(c,&begin));
+    if(g->bits) {
+        vkCmdResetQueryPool(c,g->queries,4,2);
+        vkCmdWriteTimestamp(c,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,g->queries,4);
+    }
+    vkCmdBindPipeline(c,VK_PIPELINE_BIND_POINT_COMPUTE,g->pipeline);
+    vkCmdBindDescriptorSets(c,VK_PIPELINE_BIND_POINT_COMPUTE,g->pl,0,1,&set,0,NULL);
+    uint32_t pc[]={0,0,4+p->filter,p->width,p->height,0,0,0,0};
+    memcpy(pc+8,&p->gain,sizeof(float));
+    vkCmdPushConstants(c,g->pl,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof pc,pc);
+    vkCmdDispatch(c,(elements(p,1)/3+63)/64,1,1);
+    VkMemoryBarrier host={ST(MEMORY_BARRIER),.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT,
+                          .dstAccessMask=VK_ACCESS_HOST_READ_BIT};
+    vkCmdPipelineBarrier(c,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,
+                         0,1,&host,0,NULL,0,NULL);
+    if(g->bits) vkCmdWriteTimestamp(c,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,g->queries,5);
+    VK_TRY(vkEndCommandBuffer(c));
+    return 0;
+}
+
+static int record(Gpu *g, int side, uint32_t count, int half, int rgb) {
     int rc = buffer_create(g,&g->pixels[side],count*4,0);
     if (!rc) rc = buffer_create(g,&g->tensors[side],count*(1+half),1);
     if (rc) return rc;
@@ -121,14 +164,10 @@ static int record(Gpu *g, int side, uint32_t count, int half) {
         VK_TRY(vkCreateSemaphore(g->device,&si,NULL,&g->sem[side]));
     }
     VkDescriptorSet set;
-    VkDescriptorSetAllocateInfo ai = {ST(DESCRIPTOR_SET_ALLOCATE_INFO),.descriptorPool=g->descriptors,
-        .descriptorSetCount=1,.pSetLayouts=&g->layout};
-    VK_TRY(vkAllocateDescriptorSets(g->device,&ai,&set));
     VkDescriptorBufferInfo info[] = {{g->pixels[side].handle,0,VK_WHOLE_SIZE},
                                      {g->tensors[side].handle,0,VK_WHOLE_SIZE}};
-    VkWriteDescriptorSet wr = {ST(WRITE_DESCRIPTOR_SET),.dstSet=set,.descriptorCount=2,
-        .descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,.pBufferInfo=info};
-    vkUpdateDescriptorSets(g->device,1,&wr,0,NULL);
+    rc=descriptor_pair(g,info,&set);
+    if(rc) return rc;
     VkCommandBuffer c = g->cmd[side];
     VkCommandBufferBeginInfo begin = {ST(COMMAND_BUFFER_BEGIN_INFO)};
     VK_TRY(vkBeginCommandBuffer(c,&begin));
@@ -144,7 +183,7 @@ static int record(Gpu *g, int side, uint32_t count, int half) {
         0,0,NULL,1,&barrier,0,NULL);
     vkCmdBindPipeline(c,VK_PIPELINE_BIND_POINT_COMPUTE,g->pipeline);
     vkCmdBindDescriptorSets(c,VK_PIPELINE_BIND_POINT_COMPUTE,g->pl,0,1,&set,0,NULL);
-    uint32_t args[] = {count,half,side};
+    uint32_t args[9] = {count,half,side | (rgb ? 2 : 0)};
     vkCmdPushConstants(c,g->pl,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof args,args);
     vkCmdDispatch(c,(count*(1+half)/4+63)/64,1,1);
     barrier.srcAccessMask = barrier.dstAccessMask;
@@ -215,10 +254,10 @@ static int gpu_init(Gpu *g, NpuGraph *graph, int sync) {
     if (!g->export_fd || !g->import_fd) g->sync = 0;
     VkCommandPoolCreateInfo pi = {ST(COMMAND_POOL_CREATE_INFO),.queueFamilyIndex=g->family};
     VK_TRY(vkCreateCommandPool(d,&pi,NULL,&g->pool));
-    VkCommandBufferAllocateInfo ca = {ST(COMMAND_BUFFER_ALLOCATE_INFO),.commandPool=g->pool,.commandBufferCount=2};
+    VkCommandBufferAllocateInfo ca = {ST(COMMAND_BUFFER_ALLOCATE_INFO),.commandPool=g->pool,.commandBufferCount=3};
     VK_TRY(vkAllocateCommandBuffers(d,&ca,g->cmd));
     if (g->bits) {
-        VkQueryPoolCreateInfo qp = {ST(QUERY_POOL_CREATE_INFO),.queryType=VK_QUERY_TYPE_TIMESTAMP,.queryCount=4};
+        VkQueryPoolCreateInfo qp = {ST(QUERY_POOL_CREATE_INFO),.queryType=VK_QUERY_TYPE_TIMESTAMP,.queryCount=6};
         VK_TRY(vkCreateQueryPool(d,&qp,NULL,&g->queries));
     }
     VkDescriptorSetLayoutBinding bindings[2];
@@ -226,10 +265,10 @@ static int gpu_init(Gpu *g, NpuGraph *graph, int sync) {
         i,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,NULL};
     VkDescriptorSetLayoutCreateInfo li = {ST(DESCRIPTOR_SET_LAYOUT_CREATE_INFO),.bindingCount=2,.pBindings=bindings};
     VK_TRY(vkCreateDescriptorSetLayout(d,&li,NULL,&g->layout));
-    VkDescriptorPoolSize pool = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,4};
-    VkDescriptorPoolCreateInfo dp = {ST(DESCRIPTOR_POOL_CREATE_INFO),.maxSets=2,.poolSizeCount=1,.pPoolSizes=&pool};
+    VkDescriptorPoolSize pool = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,6};
+    VkDescriptorPoolCreateInfo dp = {ST(DESCRIPTOR_POOL_CREATE_INFO),.maxSets=3,.poolSizeCount=1,.pPoolSizes=&pool};
     VK_TRY(vkCreateDescriptorPool(d,&dp,NULL,&g->descriptors));
-    VkPushConstantRange range = {VK_SHADER_STAGE_COMPUTE_BIT,0,12};
+    VkPushConstantRange range = {VK_SHADER_STAGE_COMPUTE_BIT,0,36};
     VkPipelineLayoutCreateInfo pl = {ST(PIPELINE_LAYOUT_CREATE_INFO),.setLayoutCount=1,
         .pSetLayouts=&g->layout,.pushConstantRangeCount=1,.pPushConstantRanges=&range};
     VK_TRY(vkCreatePipelineLayout(d,&pl,NULL,&g->pl));
@@ -238,9 +277,21 @@ static int gpu_init(Gpu *g, NpuGraph *graph, int sync) {
     VkComputePipelineCreateInfo cp = {ST(COMPUTE_PIPELINE_CREATE_INFO),.layout=g->pl,
         .stage={ST(PIPELINE_SHADER_STAGE_CREATE_INFO),.stage=VK_SHADER_STAGE_COMPUTE_BIT,.module=g->module,.pName="main"}};
     VK_TRY(vkCreateComputePipelines(d,NULL,1,&cp,NULL,&g->pipeline));
-    uint32_t size = graph->width*graph->height;
-    int rc = record(g,0,size,graph->fp16);
-    if (!rc) rc = record(g,1,size*(graph->upscale?4:1),graph->fp16);
+    // The test packer launches one invocation per 32-bit word.
+    VkPhysicalDeviceProperties limits;
+    vkGetPhysicalDeviceProperties(g->physical,&limits);
+    for (int side=0; side<2; side++) {
+        uint64_t bytes=(uint64_t)elements(graph,side)*(1+graph->fp16);
+        if (!bytes || bytes%4 || (bytes+255)/256 > limits.limits.maxComputeWorkGroupCount[0] ||
+            4ull*elements(graph,side)>limits.limits.maxStorageBufferRange) return NPU_INVALID;
+    }
+    uint32_t size = elements(graph,0);
+    int rc = record(g,0,size,graph->fp16,graph->filter);
+    if (!rc) rc = record(g,1,elements(graph,1),graph->fp16,graph->filter);
+    if (!rc && graph->filter) {
+        if ((elements(graph,1)/3+63)/64>limits.limits.maxComputeWorkGroupCount[0]) return NPU_INVALID;
+        rc=record_baseline(g,graph);
+    }
     graph->input = g->tensors[0].ahb;
     graph->output = g->tensors[1].ahb;
     return rc;
@@ -389,6 +440,8 @@ static int measure(FILE *f, NpuBackend backend, NpuGraph p) {
     return rc;
 }
 
+#include "npu_filter_test.inc"
+
 void npu_test(FILE *f) {
     NpuBackend backends[32];
     fprintf(f,"ms mean/p95; wait=host fences + blocking run; npu=submit through completion (includes dependency); overlapping. copies=explicit CPU transfers only.\n");
@@ -398,6 +451,15 @@ void npu_test(FILE *f) {
     for (int i=0; i<count; i++)
         fprintf(f,"probe %s fd_api=%d %s\n",backends[i].name,backends[i].sync_fd,backends[i].reason);
     for (int i=0; i<count; i++) if (!backends[i].reason[0]) {
+        // Test the actual display-space filters before the generic transfer cases.
+        for (int w=640; w<=1280; w*=2) for (int mode=NPU_RCAS; mode<=NPU_OPTICS_LIGHT; mode++) {
+            for (int half=0; half<=1; half++) {
+                if (filter_test(f,backends[i],mode,w,w*9/16,half,.85f,NULL)<0) {
+                    fprintf(f,"aborted: pending filter work or timeout\n");
+                    return;
+                }
+            }
+        }
         for (unsigned w=640; w<=1280; w+=320) for (int s=0; s<2; s++) for (int h=0; h<2; h++) {
             NpuGraph p = {.width=w,.height=w*9/16,.upscale=s,.fp16=h};
             int rc = measure(f,backends[i],p);

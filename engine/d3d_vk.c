@@ -622,7 +622,7 @@ static void cache_tick(Dev *d, bool now) { // ghi đĩa ở luồng riêng, 10 g
     const u64 t = now_ns();
     if ((!now && t < atomic_load(&cache_next)) || atomic_exchange(&cache_busy, true)) return;
     const bool first = !atomic_exchange(&cache_next, t + 10000000000ull); pthread_t h;
-    if (now) cache_save(d); else if (first || pthread_create(&h, NULL, cache_save, d)) atomic_store(&cache_busy, false); else pthread_detach(h);
+    if (now) cache_save(d); else if (first || role_create(&h, NULL, cache_save, d)) atomic_store(&cache_busy, false); else pthread_detach(h);
 }
 
 // ==== bộ nhớ GPU ====
@@ -1531,7 +1531,8 @@ static VkResult present_driver(Swap *s, VkImage src, VkImageLayout layout, VkFor
     VkSemaphore extra_wait = VK_NULL_HANDLE, extra_signal = VK_NULL_HANDLE;
     if (s->fm) {
         u32 slot = s->head % FRAMES;
-        fluid_record(s,f,at,area,interval,t0,w,h);
+        // Chỉ dùng mid khi blit vừa chép nguyên bit sang ảnh trình.
+        fluid_record(s,f,at,area,interval,t0,w,h,draw ? s->img[at] : s->mid);
         FluidJob *job = &s->fm->jobs[slot];
         if (job->compute) {
             extra_wait = s->fm->stats[slot].got;

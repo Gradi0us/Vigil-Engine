@@ -2,6 +2,7 @@
 // Bàn phím và chuột nhận đúng sự kiện mà nt_user.c nhận (dinput_tap); tay cầm hỏi screen_pad_read rồi tự so với lần trước.
 #define GUI_INTERNAL
 #include "nt_ext.h"
+#include "toi_uu.h"
 #include "tap.h"
 #include <stddef.h>
 #include <time.h>
@@ -224,7 +225,7 @@ static void worker_start(void) {                      // giữ khoá
     pthread_attr_t a; pthread_t id;
     if (worker_on) return;
     pthread_attr_init(&a); pthread_attr_setstacksize(&a, 256 << 10); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
-    worker_on = pthread_create(&id, &a, worker, NULL) == 0;
+    worker_on = role_create(&id, &a, worker, NULL) == 0;
     pthread_attr_destroy(&a);
 }
 

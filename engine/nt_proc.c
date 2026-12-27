@@ -189,7 +189,7 @@ static Proc *proc_new(u32 pid, Rec *rec, bool child) { // trả về đã có m�
     LOCK(proc_mu); p->next = procs; procs = p; UNLOCK(proc_mu);
     obj_ref(p->ev);
     pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 256 << 10);
-    if (pthread_create(&t, &a, proc_watch, p)) obj_put(p->ev);
+    if (role_create(&t, &a, proc_watch, p)) obj_put(p->ev);
     pthread_attr_destroy(&a);
     return p;
 }
@@ -834,7 +834,7 @@ static u64 op_queue(Cpu *c, File *f, int kind, void *buf, u32 n, Ov *ov) { // tr
     if (op_bell < 0) {
         pthread_t t; pthread_attr_t a; op_bell = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
         pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 256 << 10);
-        pthread_create(&t, &a, op_main, NULL); pthread_attr_destroy(&a);
+        role_create(&t, &a, op_main, NULL); pthread_attr_destroy(&a);
     }
     IoOp **e = &ops; while (*e) e = &(*e)->next;
     *e = o;
@@ -881,7 +881,7 @@ static u64 pipe_write_async(Cpu *c, File *f, const void *buf, u32 n, u32 *got, O
     if (ov->event & ~1ull) { Cpu t = *c; t.r[RCX] = ov->event & ~1ull; f_ResetEvent(&t); }
     obj_ref(&f->o);
     pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 256 << 10);
-    if (pthread_create(&t, &a, write_rest, r)) write_rest(r);
+    if (role_create(&t, &a, write_rest, r)) write_rest(r);
     pthread_attr_destroy(&a);
     return fail(c, E_PENDING);
 }

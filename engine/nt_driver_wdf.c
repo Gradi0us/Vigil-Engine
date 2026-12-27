@@ -156,11 +156,26 @@ F(WdfMemoryCopyToBuffer) { Memory *m = O(Memory, 1, O_MEMORY); u64 at = arg(c, 2
 F(WdfMemoryCopyFromBuffer) { Memory *m = O(Memory, 1, O_MEMORY); u64 at = arg(c, 2), n = arg(c, 4); if (at > m->size || n > m->size - at) return TOO_SMALL; memcpy((u8 *)m->p + at, P(void, 3), n); return 0; }
 F(WdfLookasideListCreate) { u32 st; Look *l = obj_make(O_LOOKASIDE, sizeof *l, drv(), arg(c, 1), &st); if (l) { l->size = arg(c, 2); if (P(u8, 4)) { memcpy(l->attr, P(u8, 4), 0x38); l->has = true; } } return out(c, 6, l, st); }
 F(WdfMemoryCreateFromLookaside) { u32 st; Look *l = O(Look, 1, O_LOOKASIDE); return OUT(2, mem_make(&l->o, l->has ? (u64)l->attr : 0, NULL, l->size, &st)); }
-F(WdfStringCreate) { u32 st; Str *s = obj_make(O_STRING, sizeof *s, drv(), arg(c, 2), &st); Ustr *u = P(Ustr, 1); if (s && !str_set(s, u ? (void *)u->buf : u"", u ? u->len : 0)) st = ST_NOMEM; return out(c, 3, s, st); }
+static Str *string_make(u64 attr, const void *src, u32 bytes, u32 *st) {
+    if (bytes > 65532 || (bytes & 1) || (!src && bytes)) { *st = 0xC000000Du; return NULL; }
+    Str *s = obj_make(O_STRING, sizeof *s, drv(), attr, st);
+    if (s && !str_set(s, src ? src : u"", bytes)) { obj_delete(&s->o); *st = ST_NOMEM; return NULL; }
+    return s;
+}
+F(WdfStringCreate) { u32 st; Ustr *u = P(Ustr, 1); return OUT(3, string_make(arg(c, 2), u ? (void *)u->buf : NULL, u ? u->len : 0, &st)); }
 F(WdfStringGetUnicodeString) { *P(Ustr, 2) = O(Str, 1, O_STRING)->u; return 0; }
 F(WdfCollectionCreate) { u32 st; return OUT(2, obj_make(O_COLLECTION, sizeof(Coll), drv(), arg(c, 1), &st)); }
 F(WdfCollectionGetCount) { return O(Coll, 1, O_COLLECTION)->n; }
-F(WdfCollectionAdd) { Coll *k = O(Coll, 1, O_COLLECTION); WObj *o = O(WObj, 2, 0); if (k->n == k->cap) { WObj **v = realloc(k->v, 8ull * (k->cap * 2 + 8)); if (!v) return ST_NOMEM; k->v = v; k->cap = k->cap * 2 + 8; } atomic_fetch_add(&o->refs, 1); k->v[k->n++] = o; return 0; }
+static u32 coll_add(Coll *k, WObj *o) {
+    if (k->n == k->cap) {
+        if (k->cap > (UINT32_MAX - 8) / 2) return ST_NOMEM;
+        u32 cap = k->cap * 2 + 8;
+        WObj **v = realloc(k->v, sizeof *v * cap); if (!v) return ST_NOMEM;
+        k->v = v; k->cap = cap;
+    }
+    atomic_fetch_add(&o->refs, 1); k->v[k->n++] = o; return 0;
+}
+F(WdfCollectionAdd) { return coll_add(O(Coll, 1, O_COLLECTION), O(WObj, 2, 0)); }
 static void coll_out(Coll *k, u32 i) { if (i >= k->n) bad("chỉ số ngoài tập hợp", i); WObj *o = k->v[i]; memmove(k->v + i, k->v + i + 1, 8ull * (--k->n - i)); obj_drop(o); }
 F(WdfCollectionRemove) { Coll *k = O(Coll, 1, O_COLLECTION); for (u32 i = 0; i < k->n; i++) if ((u64)k->v[i] == arg(c, 2)) { coll_out(k, i); break; } return 0; }
 F(WdfCollectionRemoveItem) { coll_out(O(Coll, 1, O_COLLECTION), U32(2)); return 0; }
@@ -201,6 +216,64 @@ F(WdfRegistryAssignULong) { u32 v = U32(3); return SET(4, &v, 4); }
 static u32 text_set(Cpu *c, const Ustr *u) { u16 *w = pool(u->len + 2u); memcpy(w, (void *)u->buf, u->len); w[u->len / 2] = 0; u32 st = (u32)SET(1, w, u->len + 2u); pool_free(w); return st; }
 F(WdfRegistryAssignUnicodeString) { return text_set(c, P(Ustr, 3)); }
 F(WdfRegistryAssignString) { return text_set(c, &O(Str, 3, O_STRING)->u); }
+
+// REG_MULTI_SZ: mỗi chuỗi kết thúc bằng WCHAR 0 và thêm một WCHAR 0 hết danh sách.
+F(WdfRegistryAssignMultiString) {
+    if (kt.irql) return ST_INVALID;
+    Coll *k = O(Coll, 3, O_COLLECTION);
+    if (!arg(c, 2) || !k->n) return 0xC000000Du;
+    u64 bytes = 2;
+    for (u32 i = 0; i < k->n; i++) {
+        if (k->v[i]->kind != O_STRING) return 0xC000000Du;
+        Ustr *u = &((Str *)k->v[i])->u;
+        if (!u->len || (u->len & 1)) return 0xC000000Du;
+        bytes += u->len + 2u;
+    }
+    if (bytes > UINT32_MAX) return 0xC000000Du;
+    u16 *w = pool(bytes); if (!w) return ST_NOMEM;
+    u32 pos = 0;
+    for (u32 i = 0; i < k->n; i++) {
+        Ustr *u = &((Str *)k->v[i])->u;
+        const u16 *p = (const u16 *)u->buf;
+        for (u32 j = 0; j < u->len / 2u; j++) {
+            if (!p[j]) { pool_free(w); return 0xC000000Du; }
+            w[pos++] = p[j];
+        }
+        w[pos++] = 0;
+    }
+    w[pos] = 0;
+    u32 st = (u32)SET(7, w, bytes);
+    pool_free(w); return st;
+}
+F(WdfRegistryQueryMultiString) {
+    if (kt.irql) return ST_INVALID;
+    if (!arg(c, 2)) return 0xC000000Du;
+    Coll *k = O(Coll, 4, O_COLLECTION);
+    u32 *v, st = value_get(O(Key, 1, O_KEY)->h, arg(c, 2), &v);
+    if (st >> 31) return st;
+    const u16 *w = (const u16 *)(v + 3);
+    u32 n = v[2] / 2, initial = k->n;
+    if (v[1] != 7) st = 0xC0000024u;
+    else if (v[2] & 1) st = 0xC000000Du;
+    else if (!n || !w[0]) st = 0xC0000089u; // STATUS_RESOURCE_DATA_NOT_FOUND
+    else if (n < 3 || w[n-1] || w[n-2]) st = 0xC000000Du;
+    else for (u32 i = 0; i < n-1;) {
+        u32 begin = i;
+        while (i < n && w[i]) i++;
+        if (begin == i) { st = 0xC000000Du; break; }
+        Str *s = string_make(arg(c, 3), w + begin, (i - begin) * 2, &st);
+        if (!s) break;
+        st = coll_add(k, &s->o);
+        if (st) { obj_delete(&s->o); break; }
+        i++;
+    }
+    // Không xóa các đối tượng có sẵn của caller khi lỗi giữa chừng.
+    if (st) while (k->n > initial) {
+        WObj *o = k->v[k->n - 1];
+        coll_out(k, k->n - 1); obj_delete(o);
+    }
+    pool_free(v); return st;
+}
 
 // ---- thiết bị ----
 F(WdfControlDeviceInitAllocate) { obj(arg(c, 1), O_DRIVER); Init *i = pool(sizeof *i); if (i) { memset(i, 0, sizeof *i); i->type = 0x22; i->chars = 0x100; } return (u64)i; } // FILE_DEVICE_UNKNOWN, FILE_DEVICE_SECURE_OPEN. Chuỗi quyền SDDL không xét: mọi chương trình trong engine cùng một người dùng
@@ -479,7 +552,8 @@ static const struct { u16 k; const char *name; ApiFn fn; } have[] = {
     E(192, WdfMemoryCreate) E(193, WdfMemoryCreatePreallocated) E(194, WdfMemoryGetBuffer) E(195, WdfMemoryAssignBuffer) E(196, WdfMemoryCopyToBuffer) E(197, WdfMemoryCopyFromBuffer) E(198, WdfLookasideListCreate) E(199, WdfMemoryCreateFromLookaside)
     E(202, WdfObjectGetTypedContextWorker) E(203, WdfObjectAllocateContext) E(204, WdfObjectContextGetObject) E(205, WdfObjectReferenceActual) E(206, WdfObjectDereferenceActual) E(207, WdfObjectCreate) E(208, WdfObjectDelete)
     E(229, WdfRegistryOpenKey) E(230, WdfRegistryCreateKey) E(231, WdfRegistryClose) E(232, WdfRegistryWdmGetHandle) E(233, WdfRegistryRemoveKey) E(234, WdfRegistryRemoveValue) E(235, WdfRegistryQueryValue) E(236, WdfRegistryQueryMemory) E(238, WdfRegistryQueryUnicodeString) E(239, WdfRegistryQueryString) E(240, WdfRegistryQueryULong)
-    E(241, WdfRegistryAssignValue) E(242, WdfRegistryAssignMemory) E(244, WdfRegistryAssignUnicodeString) E(245, WdfRegistryAssignString) E(246, WdfRegistryAssignULong)
+    E(237, WdfRegistryQueryMultiString)
+    E(241, WdfRegistryAssignValue) E(242, WdfRegistryAssignMemory) E(243, WdfRegistryAssignMultiString) E(244, WdfRegistryAssignUnicodeString) E(245, WdfRegistryAssignString) E(246, WdfRegistryAssignULong)
     E(254, WdfRequestGetStatus) E(255, WdfRequestMarkCancelable) E(256, WdfRequestUnmarkCancelable) E(257, WdfRequestIsCanceled) E(259, WdfRequestIsFrom32BitProcess) E(263, WdfRequestComplete) E(264, WdfRequestComplete) E(265, WdfRequestCompleteWithInformation) E(266, WdfRequestGetParameters)
     E(267, WdfRequestRetrieveInputMemory) E(268, WdfRequestRetrieveOutputMemory) E(269, WdfRequestRetrieveInputBuffer) E(270, WdfRequestRetrieveOutputBuffer) E(271, WdfRequestRetrieveInputWdmMdl) E(272, WdfRequestRetrieveOutputWdmMdl) E(273, WdfRequestRetrieveUnsafeUserInputBuffer) E(274, WdfRequestRetrieveUnsafeUserOutputBuffer)
     E(275, WdfRequestSetInformation) E(276, WdfRequestGetInformation) E(277, WdfRequestGetFileObject) E(278, WdfRequestProbeAndLockUserBuffer) E(279, WdfRequestProbeAndLockUserBuffer) E(280, WdfRequestGetRequestorMode) E(281, WdfRequestForwardToIoQueue) E(282, WdfRequestGetIoQueue) E(283, WdfRequestRequeue) E(284, WdfRequestStopAcknowledge) E(285, WdfRequestWdmGetIrp)
@@ -507,5 +581,8 @@ F(WdfVersionBind) { // (DRIVER_OBJECT, đường registry, WDF_BIND_INFO, **glob
 F(WdfVersionUnbind) { if (driver) { obj_delete(&driver->o); driver = NULL; } return 0; }
 F(WdfVersionBindClass) { klog("WDF: phần mở rộng lớp (class extension) chưa có"); return 0xC0000034u; }
 F(WdfVersionUnbindClass) { return 0; }
+// New WDK entry stubs query optional loader interfaces before binding.
+// No interface is published by this host. Leave the caller's table untouched.
+F(WdfLdrQueryInterface) { return arg(c, 0) ? 0xc00002b9u : 0xc000000du; } // STATUS_NOINTERFACE
 #define L(n) { "wdfldr", #n, f_##n, NULL },
-const Api kernel_wdf[] = { L(WdfVersionBind) L(WdfVersionUnbind) L(WdfVersionBindClass) L(WdfVersionUnbindClass) { NULL, NULL, NULL, NULL } };
+const Api kernel_wdf[] = { L(WdfLdrQueryInterface) L(WdfVersionBind) L(WdfVersionUnbind) L(WdfVersionBindClass) L(WdfVersionUnbindClass) { NULL, NULL, NULL, NULL } };

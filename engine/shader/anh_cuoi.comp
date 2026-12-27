@@ -15,32 +15,145 @@ float diff(uint a,uint b) {
 int indexOf(ivec2 g,int side) { return 3*n+side*cells+g.y*grid.x+g.x; }
 ivec2 flow(ivec2 p,int side) {
     uint v=data[indexOf(p/4,side)];
-    return ivec2(int(v&255u),int(v>>8))-128;
+    return ivec2(int(v&255u),int((v>>8)&255u))-128;
 }
-float cost(ivec2 p,ivec2 d,int side) {
+// The nine source addresses and packed colours are constant for the entire search.
+// Clamp the reference first, then the offset, including partial edge cells.
+struct Patch { ivec3 x,y; uint c[9]; };
+Patch reference(ivec2 p,int side) {
+    Patch a;
+    a.x=clamp(p.x+ivec3(-3,0,3),0,size.x-1);
+    a.y=clamp(p.y+ivec3(-3,0,3),0,size.y-1);
+    a.c[0]=pixel(ivec2(a.x[0],a.y[0]),side);
+    a.c[1]=pixel(ivec2(a.x[1],a.y[0]),side);
+    a.c[2]=pixel(ivec2(a.x[2],a.y[0]),side);
+    a.c[3]=pixel(ivec2(a.x[0],a.y[1]),side);
+    a.c[4]=pixel(ivec2(a.x[1],a.y[1]),side);
+    a.c[5]=pixel(ivec2(a.x[2],a.y[1]),side);
+    a.c[6]=pixel(ivec2(a.x[0],a.y[2]),side);
+    a.c[7]=pixel(ivec2(a.x[1],a.y[2]),side);
+    a.c[8]=pixel(ivec2(a.x[2],a.y[2]),side);
+    return a;
+}
+float cost(Patch a,ivec2 p,ivec2 d,int side) {
     if (!inside(p+d)) return 10.;
+    ivec3 xx=clamp(a.x+d.x,0,size.x-1);
+    ivec3 yy=clamp(a.y+d.y,0,size.y-1)*size.x+((1-side)^current)*n;
     float e=0.;
-    for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++) {
-        ivec2 a=clamp(p+ivec2(x,y)*3,ivec2(0),size-1);
-        ivec2 b=clamp(a+d,ivec2(0),size-1);
-        e+=diff(pixel(a,side),pixel(b,1-side));
-    }
+    e+=diff(a.c[0],data[yy[0]+xx[0]]);
+    e+=diff(a.c[1],data[yy[0]+xx[1]]);
+    e+=diff(a.c[2],data[yy[0]+xx[2]]);
+    e+=diff(a.c[3],data[yy[1]+xx[0]]);
+    e+=diff(a.c[4],data[yy[1]+xx[1]]);
+    e+=diff(a.c[5],data[yy[1]+xx[2]]);
+    e+=diff(a.c[6],data[yy[2]+xx[0]]);
+    e+=diff(a.c[7],data[yy[2]+xx[1]]);
+    e+=diff(a.c[8],data[yy[2]+xx[2]]);
     return e/9.+.00035*length(vec2(d));
 }
-void search(ivec2 g,int side) {
-    ivec2 p=min(g*4+2,size-1);
-    float best=cost(p,ivec2(0),side);
-    if(side==0 && best>.01) atomicAdd(changed,1);
+// Mỗi nhóm giữ tháp trong bộ nhớ chung, có viền 16 px.
+// Giữ cả màu ở 1/4 để phân biệt các màu đồng sáng.
+shared uint quarter[512], candidates[64], activeCells;
+shared float eighth[128];
+float luma(uint c) { return unpackUnorm4x8(c).a; }
+uint down4(ivec2 cell,int side) {
+    ivec2 a=clamp(cell*4+1,ivec2(0),size-1);
+    ivec2 b=clamp(cell*4+3,ivec2(0),size-1);
+    vec4 avg=.25*(unpackUnorm4x8(pixel(a,side))+
+                              unpackUnorm4x8(pixel(ivec2(b.x,a.y),side))+
+                              unpackUnorm4x8(pixel(ivec2(a.x,b.y),side))+
+                              unpackUnorm4x8(pixel(b,side)));
+    avg.a=dot(avg.rgb,vec3(.25,.5,.25));
+    return packUnorm4x8(avg);
+}
+float lowDiff(uint a,uint b) {
+    return dot(abs(unpackUnorm4x8(a)-unpackUnorm4x8(b)),vec4(.2,.4,.2,.2));
+}
+float lowCost(uvec4 ref,int j) {
+    return lowDiff(ref.x,quarter[j])+lowDiff(ref.y,quarter[j+1])+
+           lowDiff(ref.z,quarter[j+16])+lowDiff(ref.w,quarter[j+17]);
+}
+// Cả hai chiều dùng cùng tháp, kể cả phần viền.
+void pyramid(ivec2 origin) {
+    int lane=int(gl_LocalInvocationIndex);
+    for(int i=lane;i<512;i+=64)
+        quarter[i]=down4(origin+ivec2(i%16,(i/16)%16)-4,i/256);
+    barrier();
+    int q=(lane/8)*32+(lane%8)*2;
+    for(int side=0;side<2;side++,q+=256)
+        eighth[side*64+lane]=.25*(luma(quarter[q])+luma(quarter[q+1])+
+                                  luma(quarter[q+16])+luma(quarter[q+17]));
+    barrier();
+}
+ivec2 seed(int side) {
+    int lane=int(gl_LocalInvocationIndex);
+    ivec2 local=ivec2(gl_LocalInvocationID.xy);
+    // Mỗi vùng 16×16 có 16 luồng, 9 luồng thử 9 hướng.
+    ivec2 tile=local/4;
+    int base=side*64+(tile.y*2+2)*8+tile.x*2+2;
+    int part=(local.y%4)*4+local.x%4;
+    uint score=0xffffffffu;
+    if(part<9) {
+        ivec2 d=ivec2(part%3,part/3)-1;
+        ivec2 dst=tile*2+2+d;
+        int t=(1-side)*64+dst.y*8+dst.x;
+        float e=abs(eighth[base]-eighth[t])+abs(eighth[base+1]-eighth[t+1])+
+                abs(eighth[base+8]-eighth[t+8])+abs(eighth[base+9]-eighth[t+9]);
+        score=(uint((e+.004*length(vec2(d)))*1048576.)<<4)|uint(part);
+    }
+    int groupIndex=(tile.y*2+tile.x)*16;
+    candidates[groupIndex+part]=score;
+    barrier();
+    uint coarse=candidates[groupIndex];
+    for(int i=1;i<9;i++) coarse=min(coarse,candidates[groupIndex+i]);
+    int dir=int(coarse&15u);
+    ivec2 center=ivec2(3)+(ivec2(dir%3,dir/3)-1)*2;
+    barrier();
+
+    ivec2 block=local&ivec2(~1);
+    int k=block.y*8+block.x;
+    int j=(1-side)*256+(block.y+1)*16+block.x+1;
+    int src=side*256+(block.y+4)*16+block.x+4;
+    uvec4 ref=uvec4(quarter[src],quarter[src+1],quarter[src+16],quarter[src+17]);
+    float motion=lowCost(ref,j+51);
+    score=0xffffffffu;
+    if(motion>.008) {
+        int sub=(local.x&1)+2*(local.y&1);
+        // Mở rộng khi hướng thô không khớp.
+        if(motion<.08) center=ivec2(3);
+        bool wide=motion>=.08 && lowCost(ref,j+center.y*16+center.x)>.06;
+        int width=wide?7:3;
+        for(int i=sub;i<width*width;i+=4) {
+            ivec2 d=ivec2(i%width,i/width)+(wide?ivec2(0):center-1);
+            float e=lowCost(ref,j+d.y*16+d.x)+.0056*length(vec2(d-3));
+            score=min(score,(uint(e*1048576.)<<6)|uint(d.y*7+d.x));
+        }
+    }
+    candidates[lane]=score;
+    barrier();
+    uint win=min(min(candidates[k],candidates[k+1]),min(candidates[k+8],candidates[k+9]));
+    int i=int(win&63u);
+    return i==63?ivec2(0):(ivec2(i%7,i/7)-3)*4;
+}
+
+void refine(ivec2 g,int side,ivec2 p,Patch a,float best,ivec2 initial) {
     ivec2 v=ivec2(0);
     if(best>.01) {
-        for(int stepSize=4;stepSize>0;stepSize/=2) {
+        if(phase==2 && any(notEqual(initial,ivec2(0)))) {
+            float e=cost(a,p,initial,side);
+            if(e<best) { best=e; v=initial; }
+        }
+        for(int stepSize=phase==2?2:4;stepSize>0;stepSize/=2) {
             if(best<.006) break;
             ivec2 base=v;
             int r=stepSize==4 ? 3 : 1;
-            for(int y=-r;y<=r;y++) for(int x=-r;x<=r;x++) {
+            // Base is a multiple of 2*stepSize. Nonzero offsets therefore cost
+            // at least .00035*stepSize, even when every colour matches.
+            float floorCost=.00035*float(stepSize);
+            for(int y=-r;y<=r && best>floorCost;y++) for(int x=-r;x<=r;x++) {
                 if(x==0 && y==0) continue;
                 ivec2 d=base+ivec2(x,y)*stepSize;
-                float e=cost(p,d,side);
+                float e=cost(a,p,d,side);
                 if(e<best) { best=e; v=d; }
             }
         }
@@ -50,31 +163,92 @@ void search(ivec2 g,int side) {
         atomicAdd(bad,1);
         v=ivec2(0);
     }
-    data[indexOf(g,side)]=uint(v.x+128)|(uint(v.y+128)<<8);
+    uint packedFlow=uint(v.x+128)|(uint(v.y+128)<<8);
+    // Byte thứ ba chứa sai số khối, 0 là khớp hoàn toàn.
+    if(phase==2) packedFlow|=uint(min(255.,best*2048.))<<16;
+    data[indexOf(g,side)]=packedFlow;
 }
 void main() {
     ivec2 p=ivec2(gl_GlobalInvocationID.xy);
     if(phase==0) {
-        if(all(lessThan(p,grid))) search(p,int(gl_GlobalInvocationID.z));
+        if(any(greaterThanEqual(p,grid))) return;
+        int side=int(gl_GlobalInvocationID.z);
+        ivec2 pos=min(p*4+2,size-1);
+        Patch a=reference(pos,side);
+        float best=cost(a,pos,ivec2(0),side);
+        if(side==0 && best>.01) atomicAdd(changed,1);
+        refine(p,side,pos,a,best,ivec2(0));
+        return;
+    }
+    if(phase==2) {
+        if(gl_GlobalInvocationID.z!=0u) return;
+        bool valid=all(lessThan(p,grid));
+        ivec2 pos=min(p*4+2,size-1);
+        if(gl_LocalInvocationIndex==0u) activeCells=0u;
+        // Sai số tại chỗ đối xứng. Đo một lần cho cả hai chiều.
+        Patch a=reference(pos,0);
+        float zero=cost(a,pos,ivec2(0),0);
+        barrier();
+        if(valid && zero>.01) atomicAdd(activeCells,1u);
+        barrier();
+        if(activeCells==0u) {
+            if(valid) {
+                data[indexOf(p,0)]=0x8080u;
+                data[indexOf(p,1)]=0x8080u;
+            }
+            return;
+        }
+        if(gl_LocalInvocationIndex==0u) atomicAdd(changed,activeCells);
+        // Kể cả luồng ngoài mép phải qua mọi hàng rào.
+        pyramid(p-ivec2(gl_LocalInvocationID.xy));
+        for(int side=0;side<2;side++) {
+            ivec2 initial=seed(side);
+            barrier();
+            if(valid) {
+                if(side==1) a=reference(pos,1);
+                refine(p,side,pos,a,zero,initial);
+            }
+        }
         return;
     }
     if(!inside(p)) return;
     int i=2*n+p.y*size.x+p.x;
-    uint a=pixel(p,0), b=pixel(p,1);
-    if(changed==0u || bad*5u>=2u*uint(cells) || a==b) { data[i]=a; return; }
+    uint a=pixel(p,0);
+    if(changed==0u || bad*5u>=2u*uint(cells)) { data[i]=a; return; }
+    uint b=pixel(p,1);
+    // Hold fixed HUD pixels and tolerate tiny quantization flicker in fast mode.
+    if(a==b || (phase==3 && diff(a,b)<.005)) { data[i]=a; return; }
     uint result=packUnorm4x8(.5*(unpackUnorm4x8(a)+unpackUnorm4x8(b)));
+    // Giữ ảnh hiện tại nếu hai phía không khớp ở biên che khuất.
+    if(phase==3 && diff(a,b)>.10 &&
+       min(data[indexOf(p/4,0)]>>16,data[indexOf(p/4,1)]>>16)>=184u) result=a;
     float best=.065;
     for(int side=0;side<2;side++) {
         ivec2 v=flow(p,side);
         if(all(equal(v,ivec2(0)))) continue;
         ivec2 x=p-ivec2(round(vec2(v)*.5)), y=x+v;
         if(!inside(x)||!inside(y)) continue;
-        if(length(vec2(flow(x,side)-v))>1.5 || length(vec2(flow(y,1-side)+v))>1.5) continue;
+        // Integer vectors: length <= 1.5 iff both absolute components are <= 1.
+        ivec2 error=max(abs(flow(x,side)-v),abs(flow(y,1-side)+v));
+        if(any(greaterThan(error,ivec2(1)))) continue;
         uint u=pixel(x,side), w=pixel(y,1-side);
         float e=diff(u,w);
+        if(phase==3) {
+            uint residual=max(data[indexOf(x/4,side)]>>16,data[indexOf(y/4,1-side)]>>16);
+            e+=float(residual)*.00025;
+        }
         if(e<best) {
             best=e;
             result=u==w ? u : packUnorm4x8(.5*(unpackUnorm4x8(u)+unpackUnorm4x8(w)));
+            // Dịch lẻ một trục đặt điểm giữa ở nửa pixel.
+            if(phase==3 && ((v.x^v.y)&1)!=0) {
+                ivec2 delta=2*(p-x)-v;
+                if(inside(x+delta) && inside(y+delta)) {
+                    uint r=pixel(x+delta,side), t=pixel(y+delta,1-side);
+                    if(diff(r,t)<.065)
+                        result=packUnorm4x8(.5*unpackUnorm4x8(result)+.25*(unpackUnorm4x8(r)+unpackUnorm4x8(t)));
+                }
+            }
         }
     }
     data[i]=result;

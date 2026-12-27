@@ -190,6 +190,10 @@ typedef struct Member {
     cpu_set_t old, applied;
     u64 previous, spent; // spent: ns CPU trong kỳ đo vừa rồi
     i64 strong_until;
+    u32 guest;
+    _Atomic i64 tail_at;
+    cpu_set_t base; // mặt nạ do nhip.nhan hoặc luồng nộp lệnh chọn khi không dùng vai
+    bool have_base;
     bool sampled, heavy, extra, moved, lowered, clamped;
 } Member;
 static pthread_mutex_t role_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -205,6 +209,13 @@ static _Atomic i64 shown_at;
 static Choice primary = {-1,-1,0};
 static int fastest = -1;
 static Masks masks;
+static _Atomic int presenter;
+static int reserved_cpu = -1;
+static _Atomic u64 dependency;
+static _Atomic bool tail_pending;
+static i64 hint_expiry;
+static int balance_level(void) { return atomic_load_explicit(&vg_opt[OPT_SYNC_BALANCE], memory_order_relaxed); }
+static bool roles_enabled(void) { return opt_on(OPT_SYNC_ROLE) || balance_level() >= 2; }
 static char tier_text[256] = "-";
 
 static void position(Member *r);
@@ -215,7 +226,12 @@ static void forget_member(void *p) {
     while (*link != r) link = &(*link)->next;
     *link = r->next;
 
+    if (atomic_load(&presenter) == r->tid) {
+        int id = r->tid;
+        atomic_compare_exchange_strong(&presenter, &id, 0);
+    }
     if (primary.current == r->tid) {
+        reserved_cpu = -1;
         primary.current = -1;
         if (active) for (Member *other = members; other; other = other->next) position(other);
     }
@@ -242,6 +258,7 @@ static void observe(Member *r, const cpu_set_t *now) {
             return;
         }
     }
+    r->have_base = false;
     r->old = *now;
     r->moved = false;
 }
@@ -253,28 +270,116 @@ static bool observe_member(Member *r) {
 }
 static void move_member(Member *r, const cpu_set_t *mask) {
     cpu_set_t set;
-    if (mask) {
-        CPU_AND(&set, &r->old, mask);
-        if (!CPU_COUNT(&set) || CPU_EQUAL(&set, &r->old)) mask = NULL;
-    }
-    if (!mask && !r->moved) return; // giữ nguyên giới hạn bên ngoài
-    if (!mask) CPU_AND(&set, &r->old, &online);
-    if (r->moved && mask && CPU_EQUAL(&set, &r->applied)) return;
-    if (sched_setaffinity(r->tid, sizeof set, &set)) return;
-
-    r->moved = mask != NULL;
+    cpu_set_t allowed, current;
+    CPU_AND(&allowed, &r->old, &online);
+    if (mask) CPU_AND(&set, &allowed, mask);
+    if (!mask || !CPU_COUNT(&set)) set = allowed;
+    if (!CPU_COUNT(&set)) return;
+    CPU_AND(&current, r->moved ? &r->applied : &r->old, &online);
+    if (CPU_EQUAL(&current, &set) || sched_setaffinity(r->tid, sizeof set, &set)) return;
+    r->moved = !CPU_EQUAL(&set, &r->old);
     r->applied = set;
+}
+// Chỉ bỏ phần ghim của engine. Không suy đoán nguồn gốc của mặt nạ một nhân.
+typedef struct { cpu_set_t old, inherited; void *(*fn)(void *); void *arg; } ChildStart;
+static bool inherited_pin(const ChildStart *start, const cpu_set_t *now) {
+    return CPU_EQUAL(now, &start->inherited) && !CPU_EQUAL(now, &start->old);
+}
+static void *start_child(void *arg) {
+    ChildStart start = *(ChildStart *)arg;
+    free(arg);
+    cpu_set_t now;
+    if (!sched_getaffinity(0, sizeof now, &now) && inherited_pin(&start, &now))
+        sched_setaffinity(0, sizeof start.old, &start.old);
+    return start.fn(start.arg);
+}
+int role_spawn(pthread_t *thread, const pthread_attr_t *attr, void *(*fn)(void *), void *arg) {
+    if (!mine || !opt_on(OPT_SYNC_BALANCE)) return pthread_create(thread, attr, fn, arg);
+    pthread_mutex_lock(&role_mu);
+    ChildStart *s = NULL;
+    if (observe_member(mine) && mine->moved && (s = malloc(sizeof *s))) {
+        *s = (ChildStart){mine->old, mine->applied, fn, arg};
+        CPU_AND(&s->inherited, &mine->applied, &online);
+    }
+    // Không cho đổi ghim giữa lúc chụp và lúc nhân sao chép affinity.
+    int rc = s ? pthread_create(thread, attr, start_child, s) : pthread_create(thread, attr, fn, arg);
+    pthread_mutex_unlock(&role_mu);
+    if (rc) free(s);
+    return rc;
+}
+
+static int best_allowed(const double *power, int n, const cpu_set_t *allowed, int skip) {
+    int best = -1;
+    for (int i = 0; i < n; i++)
+        if (i != skip && CPU_ISSET(i, allowed) && power[i] > 0 && (best < 0 || power[i] > power[best])) best = i;
+    return best;
+}
+// Chừa một nhân khi Present gần kín. Dùng hai ngưỡng để tránh đổi chỗ liên tục.
+static int reserve_for(const Member *r, const double *power, int n, u64 span, bool held) {
+    if (!r || !span || r->spent * 100 < span * (held ? 65 : 80)) return -1;
+    int count = 0;
+    for (int i = 0; i < n; i++) count += power[i] > 0 && CPU_ISSET(i, &r->old);
+    return count >= 3 ? best_allowed(power, n, &r->old, -1) : -1;
+}
+// Chỉ Present được ghim đơn. Nếu tầng kế chỉ có một nhân, giữ cả tập còn lại.
+static cpu_set_t balance_mask(const Member *r, int main_tid, int reserved, const double *power,
+                              int n, bool boost, const cpu_set_t *base) {
+    cpu_set_t allowed, set;
+    CPU_ZERO(&allowed);
+    for (int i = 0; i < n; i++)
+        if (power[i] > 0 && CPU_ISSET(i, &r->old)) CPU_SET(i, &allowed);
+    set = allowed;
+    if (r->tid == main_tid) {
+        if (reserved < 0 || !CPU_ISSET(reserved, &allowed)) return base ? *base : allowed;
+        CPU_ZERO(&set);
+        CPU_SET(reserved, &set);
+        return set;
+    }
+    if (reserved >= 0) {
+        CPU_CLR(reserved, &set);
+        if (CPU_COUNT(&set) < 2) return allowed;
+    }
+    if (boost) {
+        int best = best_allowed(power, n, &set, -1);
+        // Nếu chưa giữ nhân riêng và tầng đỉnh chỉ có một nhân, thử tầng sau.
+        if (reserved < 0 && best >= 0) {
+            int next = best_allowed(power, n, &set, best);
+            if (next >= 0 && power[next] * 10 <= power[best] * 9) best = next;
+        }
+        if (best >= 0) {
+            cpu_set_t strong;
+            CPU_ZERO(&strong);
+            for (int i = 0; i < n; i++)
+                if (CPU_ISSET(i, &set) && power[i] <= power[best] && power[i] * 10 > power[best] * 9) CPU_SET(i, &strong);
+            if (CPU_COUNT(&strong) >= 2) return strong;
+        }
+    }
+    if (reserved < 0 && base) {
+        cpu_set_t normal;
+        CPU_AND(&normal, base, &allowed);
+        if (CPU_COUNT(&normal) >= 2) return normal;
+    }
+    return set;
 }
 static void position(Member *r) {
     if (!observe_member(r)) return;
+    int level = balance_level();
     enum Role role = r->tid == primary.current ? MAIN : r->role == GAME && r->heavy ? HEAVY : r->role;
-    if (role == GAME && r->strong_until && mono() < r->strong_until) role = HEAVY; // nhân đỉnh vẫn dành cho luồng chính
+    bool boost = r->strong_until && mono() < r->strong_until;
+    if (role == GAME && boost && opt_on(OPT_SYNC_TAIL)) role = HEAVY;
     Masks local;
-    bool enable = active && local_masks(&local, role_power, role_n, &r->old);
+    bool by_role = opt_on(OPT_SYNC_ROLE);
+    bool enable = active && by_role && local_masks(&local, role_power, role_n, &r->old);
     const cpu_set_t *mask = enable ? role_mask(&local, role, loading, primary.current >= 0) : NULL;
     if (enable && role == HEAVY && r->extra && CPU_COUNT(&local.extra)) mask = &local.extra;
     if (enable && role == MAIN && crowded_until) mask = &local.wide;
-    move_member(r, enable ? mask : NULL);
+    if (!by_role && r->have_base && (r->role == HEAVY || opt_on(OPT_SYNC_CORE))) mask = &r->base;
+    cpu_set_t set;
+    if (active && level >= 2) {
+        set = balance_mask(r, primary.current, reserved_cpu, role_power, role_n, level == 3 && boost, mask);
+        mask = &set;
+    }
+    move_member(r, mask);
     if (enable && role == BACKGROUND && !r->lowered) {
         errno = 0;
         r->old_nice = getpriority(PRIO_PROCESS, r->tid);
@@ -293,6 +398,7 @@ static void join_role(enum Role role) {
     if (!r) return;
     r->tid = (int)syscall(SYS_gettid);
     r->role = role;
+    atomic_init(&r->tail_at, 0);
     if (pthread_setspecific(member_key, r)) { free(r); return; }
     pthread_mutex_lock(&role_mu);
     if (sched_getaffinity(0, sizeof r->old, &r->old)) r->role = FREE;
@@ -310,26 +416,68 @@ static void join_role(enum Role role) {
 }
 // Chỉ biết ai tới cuối khi nhóm vừa xong. Giữ nhân cho lượt tiếp, không ghim vĩnh viễn.
 void role_last(void) {
-    if (!mine || !opt_on(OPT_SYNC_ROLE)) return;
+    if (!mine || !roles_enabled()) return;
+    atomic_store_explicit(&mine->tail_at, mono(), memory_order_relaxed);
+    atomic_store_explicit(&tail_pending, true, memory_order_release);
+}
+bool role_presenting(void) {
+    return balance_level() == 3 && mine && mine->tid == atomic_load_explicit(&presenter, memory_order_relaxed);
+}
+void role_guest(u32 id) {
+    if (!mine) return;
     pthread_mutex_lock(&role_mu);
-    if (active && mine->role == GAME && mine->tid != primary.current) {
-        i64 now = mono();
-        bool first = mine->strong_until <= now;
-        mine->strong_until = now + 50000000;
-        if (first) { position(mine); opt_count(OPT_SYNC_TAIL, 0); }
-    }
+    mine->guest = id;
     pthread_mutex_unlock(&role_mu);
+}
+// Chủ khóa hoặc luồng vừa đánh thức Present. Giữ ngắn cho cả lượt kế tiếp.
+void role_dependency(int tid, u32 guest) {
+    if ((!tid && !guest) || !role_presenting()) return;
+    // Present chỉ báo đích mới nhất, không đi danh sách hay gọi hệ thống.
+    atomic_store_explicit(&dependency, guest ? (1ull << 32) | guest : (u32)tid, memory_order_relaxed);
+}
+static void process_hints(i64 now) {
+    if (!atomic_load_explicit(&dependency, memory_order_relaxed) &&
+        !atomic_load_explicit(&tail_pending, memory_order_acquire) && (!hint_expiry || now < hint_expiry)) return;
+    atomic_exchange_explicit(&tail_pending, false, memory_order_acquire);
+    hint_expiry = 0;
+    u64 hint = atomic_exchange_explicit(&dependency, 0, memory_order_relaxed);
+    if (balance_level() != 3) hint = 0;
+    for (Member *r = members; r; r = r->next) {
+        i64 tail = atomic_load_explicit(&r->tail_at, memory_order_relaxed);
+        bool last = tail && now - tail < 50000000 && opt_on(OPT_SYNC_TAIL) &&
+                    (r->role == GAME || (balance_level() == 3 && r->role == WORKER));
+        bool waited = hint && (hint >> 32 ? r->guest == (u32)hint : r->tid == (int)hint);
+        bool was = r->strong_until != 0;
+        if (r->tid != primary.current && (last || waited)) {
+            i64 end = (waited ? now : tail) + 50000000;
+            if (end > r->strong_until) r->strong_until = end;
+            if (!was && last) opt_count(OPT_SYNC_TAIL, 0);
+        }
+        if (now >= r->strong_until) r->strong_until = 0;
+        if (r->strong_until && (!hint_expiry || r->strong_until < hint_expiry)) hint_expiry = r->strong_until;
+        if (was != (r->strong_until != 0)) position(r);
+    }
 }
 void core_child(void) { join_role(GAME); }
 void role_background(void) { join_role(BACKGROUND); }
 void role_worker(void) { join_role(WORKER); }
+static void set_base(Member *r, const cpu_set_t *mask) {
+    r->have_base = mask != NULL;
+    if (mask) r->base = *mask;
+    if (active) position(r);
+    else if (mask && balance_level() >= 2) {
+        cpu_set_t set;
+        CPU_AND(&set, &r->old, mask);
+        move_member(r, CPU_COUNT(&set) >= 2 ? mask : NULL);
+    } else move_member(r, mask);
+}
 void role_submit(void) {
     join_role(HEAVY);
     if (!mine || mine->role == FREE) return;
     Hardware h;
     identify(&h);
     pthread_mutex_lock(&role_mu);
-    if (!active) {
+    if (!active || !opt_on(OPT_SYNC_ROLE)) {
         const double *power = power_ready && measured_key == h.key ? measured : h.declared;
         Masks m;
         if (local_masks(&m, power, h.n, &mine->old)) {
@@ -339,7 +487,7 @@ void role_submit(void) {
                 CPU_CLR(i, &set);
                 break;
             }
-            move_member(mine, &set);
+            set_base(mine, &set);
         }
     }
     pthread_mutex_unlock(&role_mu);
@@ -348,7 +496,7 @@ void role_submit(void) {
 static void release_core(Member *r) {
     if (r->clamped) clamp_min(r->tid, 0);
     r->clamped = false;
-    if (observe_member(r)) move_member(r, NULL);
+    if (observe_member(r)) set_base(r, NULL);
 }
 static void core_follow(void) {
     static __thread bool tried;
@@ -362,8 +510,8 @@ static void core_follow(void) {
     if (opt_on(OPT_SYNC_ROLE)) return;
     if (want && !mine) role_worker();
     if (!mine) return;
-    pthread_mutex_lock(&role_mu);
-    if (!active && !opt_on(OPT_SYNC_ROLE) && mine->role != FREE) {
+    if (pthread_mutex_trylock(&role_mu)) { tried = !want; return; }
+    if (!opt_on(OPT_SYNC_ROLE) && mine->role != FREE) {
         static pthread_once_t once = PTHREAD_ONCE_INIT;
         if (!want) release_core(mine);
         else {
@@ -371,7 +519,7 @@ static void core_follow(void) {
             if (!have_big) release_core(mine);
             else if (observe_member(mine)) {
                 mine->clamped = clamp_min(0, 700);
-                if (!mine->clamped) move_member(mine, &big_cpus);
+                set_base(mine, mine->clamped ? NULL : &big_cpus);
                 if (mine->clamped || mine->moved) opt_count(OPT_SYNC_CORE, 0);
             }
         }
@@ -415,7 +563,8 @@ static bool probe_roles(const Hardware *h, const cpu_set_t *up) {
         for (int i = 0; i < role_n; i++) size += tiers.tier[i] == k;
         used += snprintf(tier_text + used, sizeof tier_text - used, "%s%d", k == 1 ? "" : "+", size);
     }
-    return make_masks(&masks, &tiers, role_n, fastest);
+    bool varied = make_masks(&masks, &tiers, role_n, fastest);
+    return varied || (balance_level() >= 2 && fastest >= 0 && CPU_COUNT(up) > 1);
 }
 // ns luồng đã sẵn sàng chạy mà phải xếp hàng đợi nhân
 static u64 queue_ns(int tid) {
@@ -449,7 +598,15 @@ static void pick_heavy(i64 span, int room, int extra) {
 }
 static void sample_threads(bool first, i64 span) {
     Winner winner = {-1,0};
-    for (Member *r = members; r; r = r->next) if (r->role == GAME) {
+    int balance = balance_level();
+    int shown = balance ? atomic_load(&presenter) : 0;
+    Member *main_thread = NULL;
+    for (Member *r = members; r; r = r->next) {
+        if (r->role == FREE || (r->tid != shown && (!opt_on(OPT_SYNC_ROLE) || r->role != GAME))) {
+            r->sampled = false;
+            continue;
+        }
+        if (balance && r->tid == shown && observe_member(r)) main_thread = r;
         r->spent = 0;
         struct timespec t;
         clockid_t clock = (clockid_t)(~(u32)r->tid << 3 | 6);
@@ -459,7 +616,19 @@ static void sample_threads(bool first, i64 span) {
         r->previous = ns;
         r->sampled = true;
     }
-    nominate(&primary, winner.tid);
+    if (balance && main_thread) {
+        int tid = shown;
+        primary.pending = -1;
+        bool held = primary.current == tid && reserved_cpu >= 0;
+        if (tid != primary.current && primary.current >= 0) primary.changes++;
+        primary.current = tid;
+        reserved_cpu = balance >= 2 ? reserve_for(main_thread, role_power, role_n, span, held) : -1;
+        if (!first) opt_count(OPT_SYNC_BALANCE, 0);
+    } else {
+        reserved_cpu = -1;
+        nominate(&primary, winner.tid);
+    }
+    if (!opt_on(OPT_SYNC_ROLE)) return;
     int room = heavy_room(&masks), extra = CPU_COUNT(&masks.extra);
     for (Member *r = members; r; r = r->next) if (r->tid == primary.current && observe_member(r)) {
         Masks local;
@@ -477,10 +646,16 @@ static void sample_threads(bool first, i64 span) {
 }
 static void stop_roles(void) {
     active = false;
-    primary.current = primary.pending = -1; crowded_until = 0;
-    for (Member *r = members; r; r = r->next) position(r);
+    primary.current = primary.pending = reserved_cpu = -1; crowded_until = 0;
+    for (Member *r = members; r; r = r->next) {
+        r->strong_until = 0;
+        position(r);
+    }
     atomic_fetch_add(&core_epoch, 1);
 }
+static int previous_level;
+static bool previous_role;
+static unsigned config_epoch;
 static void *role_loop(void *unused) {
     (void)unused;
     Hardware h;
@@ -488,8 +663,13 @@ static void *role_loop(void *unused) {
     cpu_set_t previous_up;
     CPU_ZERO(&previous_up);
     pthread_mutex_lock(&role_mu);
-    i64 sample_at = 0;
-    while (opt_on(OPT_SYNC_ROLE) && h.n > 1) {
+    i64 sample_at = 0, previous_sample = 0;
+    unsigned seen = config_epoch;
+    while (roles_enabled() && h.n > 1) {
+        if (seen != config_epoch) {
+            seen = config_epoch;
+            sample_at = 0;
+        }
         i64 now = mono();
         bool update = false;
         if (now >= sample_at) {
@@ -502,22 +682,20 @@ static void *role_loop(void *unused) {
                 previous_up = up;
             }
             pthread_mutex_lock(&role_mu);
-            if (!opt_on(OPT_SYNC_ROLE)) break;
+            if (!roles_enabled()) break;
             if (!probe_roles(&h, &up)) {
                 if (active) stop_roles();
                 sample_at = now + 1000000000ll;
                 continue;
             }
-            sample_threads(!active, sample_at ? now - sample_at + 1000000000ll : 1000000000ll);
-            sample_at = now + 1000000000ll;
+            i64 period = balance_level() ? 350000000 : 1000000000ll;
+            sample_threads(!active, previous_sample ? now - previous_sample : period);
+            previous_sample = now;
+            sample_at = now + period;
             update = true;
         }
         if (!active && !update) goto sleep_role;
-        if (opt_on(OPT_SYNC_TAIL)) for (Member *r = members; r; r = r->next)
-            if (r->strong_until && now >= r->strong_until) {
-                r->strong_until = 0;
-                position(r);
-            }
+        if (opt_on(OPT_SYNC_TAIL) || balance_level() == 3 || hint_expiry) process_hints(mono());
         bool idle = now - atomic_load(&shown_at) >= 400000000;
         if (update || loading != idle) {
             loading = idle;
@@ -526,7 +704,7 @@ static void *role_loop(void *unused) {
         }
 sleep_role:
         pthread_mutex_unlock(&role_mu);
-        struct timespec delay = {0, 50000000};
+        struct timespec delay = {0, balance_level() == 3 || opt_on(OPT_SYNC_TAIL) ? 10000000 : 50000000};
         nanosleep(&delay, NULL);
         pthread_mutex_lock(&role_mu);
     }
@@ -546,13 +724,29 @@ void role_refresh(void) {
         power_started = !pthread_create(&thread, NULL, power_loop, NULL);
         if (power_started) pthread_detach(thread);
     }
-    if (!opt_on(OPT_SYNC_ROLE)) {
+    int level = balance_level();
+    bool by_role = opt_on(OPT_SYNC_ROLE);
+    if (previous_level != level || previous_role != by_role) {
+        config_epoch++;
+        atomic_store(&dependency, 0);
+        hint_expiry = 0;
+        if (!level) atomic_store(&presenter, 0);
+        if (level < 2) reserved_cpu = -1;
+        if (active && roles_enabled()) for (Member *r = members; r; r = r->next) {
+            r->strong_until = 0;
+            if (by_role && !previous_role) release_core(r);
+            else position(r);
+        }
+        previous_level = level;
+        previous_role = by_role;
+    }
+    if (!roles_enabled()) {
         if (active) stop_roles();
         else if (requested) atomic_fetch_add(&core_epoch, 1);
         requested = false;
     } else if (have_initial && !requested) {
         requested = true;
-        if (!active) for (Member *r = members; r; r = r->next) release_core(r);
+        if (!active && opt_on(OPT_SYNC_ROLE)) for (Member *r = members; r; r = r->next) release_core(r);
         if (!running) {
             pthread_t thread;
             running = !pthread_create(&thread, NULL, role_loop, NULL);
@@ -754,6 +948,10 @@ static void ab_frame(double ms) { // giữ mu
 void frame_present(void) {
     // Dấu cho phím ảo độc lập với chế độ ghi. Dùng lại giờ của slot_learn.
     i64 presented = mono();
+    if (opt_on(OPT_SYNC_BALANCE)) {
+        if (!mine) core_child();
+        if (mine) atomic_store_explicit(&presenter, mine->tid, memory_order_relaxed);
+    }
     atomic_fetch_add(&tap_frames, 1);
     atomic_store_explicit(&fl_present_at, (u64)presented, memory_order_release);
     if (fl_on()) fl_present();
@@ -848,6 +1046,8 @@ void frame_report(FILE *f) {
     pthread_mutex_lock(&role_mu);
     fprintf(f, "nhip.vai: tầng %s, CHINH tid=%d, đổi luồng %u, nhân đỉnh %d\n",
             tier_text, primary.current, primary.changes, fastest);
+    if (opt_on(OPT_SYNC_BALANCE))
+        fprintf(f, "nhip.canbang=%d Present tid=%d, nhân riêng %d\n", balance_level(), atomic_load(&presenter), reserved_cpu);
     pthread_mutex_unlock(&role_mu);
     opt_unit(OPT_SYNC_PACE, "µs giữ khung");
     pthread_mutex_lock(&mu);

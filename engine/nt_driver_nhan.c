@@ -235,10 +235,28 @@ F(KeQueryTimeIncrement) { return 156250; }
 F(KeQueryPerformanceCounter) { if (P(u64, 0)) *P(u64, 0) = 10000000; return (u64)now_ns() / 100; }
 static u32 cpus(void) { long n = sysconf(_SC_NPROCESSORS_ONLN); return n < 1 ? 1 : n > 64 ? 64 : (u32)n; }
 F(KeQueryActiveProcessorCount) { u32 n = cpus(); if (P(u64, 0)) *P(u64, 0) = n == 64 ? ~0ull : (1ull << n) - 1; return n; }
-F(KeQueryActiveProcessorCountEx) { return cpus(); }
+// The driver host exposes one group, with a dense numbering of at most 64 CPUs.
+F(KeQueryActiveProcessorCountEx) { u16 g = (u16)U32(0); return g == 0 || g == 0xffff ? cpus() : 0; }
+F(KeQueryMaximumProcessorCount) { return cpus(); }
+F(KeGetProcessorNumberFromIndex) {
+    u32 index = U32(0);
+    if (!P(u32, 1) || index >= cpus()) return 0xc000000du;
+    *P(u32, 1) = index << 16;
+    return 0;
+}
+F(KeGetProcessorIndexFromNumber) {
+    const u8 *p = P(u8, 0);
+    if (!p || p[0] || p[1] || p[2] >= cpus()) return 0xffffffffu;
+    return p[2];
+}
 F(KeQueryActiveProcessors) { u32 n = cpus(); return n == 64 ? ~0ull : (1ull << n) - 1; }
 F(KeQueryActiveGroupCount) { return 1; }
-F(KeGetCurrentProcessorNumberEx) { if (P(u32, 0)) *P(u32, 0) = 0; return 0; }
+F(KeGetCurrentProcessorNumberEx) {
+    int n = sched_getcpu();
+    u32 index = n < 0 ? 0 : (u32)n % cpus();
+    if (P(u32, 0)) *P(u32, 0) = index << 16;
+    return index;
+}
 F(KeBugCheckEx) { bugcheck(U32(0), arg(c, 1), arg(c, 2), arg(c, 3), arg(c, 4)); }
 F(KeBugCheck) { bugcheck(U32(0), 0, 0, 0, 0); }
 F(ExSystemTimeToLocalTime) { return api("ntdll", "RtlSystemTimeToLocalTime", 2, arg(c, 0), arg(c, 1)); }
@@ -352,7 +370,8 @@ const Api kernel_ke[] = {
     D(ExInitializeResourceLite) D(ExDeleteResourceLite) D(ExAcquireResourceExclusiveLite) D(ExAcquireResourceSharedLite) AS(ExAcquireSharedStarveExclusive, ExAcquireResourceSharedLite) D(ExReleaseResourceLite) D(ExIsResourceAcquiredExclusiveLite) D(ExIsResourceAcquiredSharedLite) D(ExEnterCriticalRegionAndAcquireResourceExclusive) D(ExEnterCriticalRegionAndAcquireResourceShared) AS(ExReleaseResourceAndLeaveCriticalRegion, ExReleaseResourceLite)
     D(ExInitializeRundownProtection) AS(ExReInitializeRundownProtection, ExInitializeRundownProtection) D(ExAcquireRundownProtection) D(ExReleaseRundownProtection) D(ExWaitForRundownProtectionRelease) AS(ExRundownCompleted, KernelNothing)
     D(KeQuerySystemTime) D(KeQuerySystemTimePrecise) D(KeQueryInterruptTime) AS(KeQueryUnbiasedInterruptTime, KeQueryInterruptTime) D(KeQueryInterruptTimePrecise) D(KeQueryTickCount) D(KeQueryTimeIncrement) D(KeQueryPerformanceCounter)
-    D(KeQueryActiveProcessorCount) D(KeQueryActiveProcessorCountEx) AS(KeQueryMaximumProcessorCount, KeQueryActiveProcessorCountEx) AS(KeQueryMaximumProcessorCountEx, KeQueryActiveProcessorCountEx) D(KeQueryActiveProcessors) D(KeQueryActiveGroupCount) AS(KeQueryMaximumGroupCount, KeQueryActiveGroupCount) D(KeGetCurrentProcessorNumberEx)
+    D(KeQueryActiveProcessorCount) D(KeQueryActiveProcessorCountEx) D(KeQueryMaximumProcessorCount) AS(KeQueryMaximumProcessorCountEx, KeQueryActiveProcessorCountEx) D(KeQueryActiveProcessors) D(KeQueryActiveGroupCount) AS(KeQueryMaximumGroupCount, KeQueryActiveGroupCount) D(KeGetCurrentProcessorNumberEx)
+    D(KeGetProcessorNumberFromIndex) D(KeGetProcessorIndexFromNumber)
     D(KeBugCheckEx) D(KeBugCheck) D(ExSystemTimeToLocalTime) D(ExLocalTimeToSystemTime) D(ExUuidCreate) D(ExRaiseStatus) D(ExRaiseAccessViolation) D(ExRaiseDatatypeMisalignment) D(DbgPrintEx) AS(DbgPrint, DbgPrintEx)
     D(ExAllocatePoolWithTag) AS(ExAllocatePool, ExAllocatePoolWithTag) AS(ExAllocatePoolWithTagPriority, ExAllocatePoolWithTag) AS(ExAllocatePool2, ExAllocatePoolWithTag) AS(ExAllocatePool3, ExAllocatePoolWithTag) D(ExAllocatePoolWithQuotaTag) D(ExFreePool) AS(ExFreePoolWithTag, ExFreePool) AS(ExFreePool2, ExFreePool)
     D(ExInitializeNPagedLookasideList) AS(ExInitializePagedLookasideList, ExInitializeNPagedLookasideList) D(ExDeleteNPagedLookasideList) AS(ExDeletePagedLookasideList, ExDeleteNPagedLookasideList)

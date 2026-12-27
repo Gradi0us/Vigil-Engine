@@ -45,7 +45,7 @@ bool opt_pinned(int id) { return pinned[id] != 0; }
 void opt_info(int id, const char **name, bool *def, bool *live) { if (name) *name = info[id].name; if (def) *def = info[id].def; if (live) *live = info[id].live; }
 
 // Mức "cao": mọi công tắc tăng tốc đang tắt sẵn vì tốn pin hay chưa đo đủ máy. Không cái nào đụng tới hình.
-static const u8 fast[] = { OPT_SYNC_CORE, OPT_SYNC_ROLE, OPT_SYNC_PARK, OPT_SYNC_BUFFER, OPT_IO_AHEAD, OPT_MEM_FILE, OPT_MEM_COLD, OPT_CPU_VEC, OPT_CPU_L3, OPT_CPU_LOCK, OPT_GPU_ASK, OPT_CPU_D3DGATE, OPT_GPU_NEAR, OPT_CPU_DIRECT };
+static const u8 fast[] = { OPT_SYNC_CORE, OPT_SYNC_ROLE, OPT_SYNC_BALANCE, OPT_SYNC_PARK, OPT_SYNC_BUFFER, OPT_IO_AHEAD, OPT_MEM_FILE, OPT_MEM_COLD, OPT_CPU_VEC, OPT_CPU_L3, OPT_CPU_LOCK, OPT_GPU_ASK, OPT_CPU_D3DGATE, OPT_GPU_NEAR, OPT_CPU_DIRECT };
 static const u8 slow[] = { OPT_SYNC_PACE }; // mức "cao" tắt: giữ khung cho đều là bắt luồng chính của game ngủ, game nghẽn CPU thì mất hẳn chừng đó thời gian (đo: 16,9 -> 19,5 khung/giây)
 bool opt_fast(int id) { for (size_t k = 0; k < sizeof fast; k++) if (fast[k] == id) return true; return false; }
 bool opt_ready(int id) { return id >= 0 && id < OPT_COUNT; }
@@ -112,7 +112,7 @@ bool image_set(const char *name, int level) { return set_level(name, level, 2); 
 static void apply(char *s, u8 who) {
     for (char *save, *p = strtok_r(s, ";, \t\r\n", &save); p; p = strtok_r(NULL, ";, \t\r\n", &save)) {
         if (!strcasecmp(p, "tat")) for (int i = 0; i < IMAGE_COUNT; i++) set_level(images[i].name, i == IMAGE_TILE ? 100 : 0, who);
-        if (!strcasecmp(p, "tat") || !strcasecmp(p, "bat")) { for (int k = 0; k < OPT_COUNT; k++) if ((k != OPT_CPU_X15_SPIN && k != OPT_CPU_AHEAD_ENABLE && k != OPT_CPU_FRAMELOG && k != OPT_GPU_SMOOTH && k != OPT_GPU_CHEAP && k != OPT_GPU_ASTC && k != OPT_GPU_BC_COLD && k != OPT_GPU_BC_FILE && k != OPT_MEM_PAGES && k != OPT_MEM_LIMIT && k != OPT_MEM_PAGE && k != OPT_MEM_CACHE && !(k >= OPT_MEM_QUOTA && k <= OPT_MEM_STALE) && !(k >= OPT_MEM_PREPARE && k <= OPT_RAM_CLUSTER)) || p[0] == 't' || p[0] == 'T') put(k, p[0] == 'b' || p[0] == 'B', who); continue; }
+        if (!strcasecmp(p, "tat") || !strcasecmp(p, "bat")) { for (int k = 0; k < OPT_COUNT; k++) if ((k != OPT_SYNC_BALANCE && k != OPT_CPU_X15_SPIN && k != OPT_CPU_AHEAD_ENABLE && k != OPT_CPU_FRAMELOG && k != OPT_GPU_SMOOTH && k != OPT_GPU_CHEAP && k != OPT_GPU_ASTC && k != OPT_GPU_BC_COLD && k != OPT_GPU_BC_FILE && k != OPT_MEM_PAGES && k != OPT_MEM_LIMIT && k != OPT_MEM_PAGE && k != OPT_MEM_CACHE && !(k >= OPT_MEM_QUOTA && k <= OPT_MEM_STALE) && !(k >= OPT_MEM_PREPARE && k <= OPT_RAM_CLUSTER)) || p[0] == 't' || p[0] == 'T') put(k, p[0] == 'b' || p[0] == 'B', who); continue; }
         if (!strcasecmp(p, "cao")) { for (size_t k = 0; k < sizeof fast; k++) put(fast[k], true, who); for (size_t k = 0; k < sizeof slow; k++) put(slow[k], false, who); continue; }
         char *eq = strchr(p, '='); if (eq) *eq = 0;
         if (!strncasecmp(p, "hinh.", 5)) {
@@ -124,7 +124,8 @@ static void apply(char *s, u8 who) {
         }
         int k = opt_find(p);
         if (k < 0) fprintf(stderr, "vigil: không có công tắc \"%s\"\n", p); else if (k == OPT_CPU_FRAMELOG && eq && !strcmp(eq + 1, "2")) put(k, 2, who);
-        else if (k == OPT_GPU_ASTC) {
+        else if (k == OPT_SYNC_BALANCE && !eq) put(k, 1, who);
+        else if (k == OPT_GPU_ASTC || k == OPT_SYNC_BALANCE) {
             if (eq && eq[1] >= '0' && eq[1] <= '3' && !eq[2]) put(k, (u8)(eq[1] - '0'), who);
         } else put(k, !eq || atoi(eq + 1) != 0, who);
     }

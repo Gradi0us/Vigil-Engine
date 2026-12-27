@@ -636,7 +636,7 @@ static void dispatch_init(Device *dev) {
     pthread_condattr_destroy(&attr);
     if (err) return;
     pthread_t thread;
-    if (!pthread_create(&thread, NULL, submit_main, dev)) {
+    if (!role_create(&thread, NULL, submit_main, dev)) {
         pthread_detach(thread);
         dev->threaded = true;
         dev->paced = opt_on(OPT_GPU_SMOOTH);
@@ -1541,7 +1541,7 @@ static u32 pso_finish(Build *b, Key key, Pso **out) { // b đã điền xong; tr
     if (later && !pipes.threads) {
         if (!pipes.tail) pipes.tail = &pipes.head;
         long cpu = sysconf(_SC_NPROCESSORS_ONLN); int want = cpu > 6 ? 4 : cpu > 2 ? 2 : 1; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 4 << 20); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); // trình dịch của driver ăn nhiều ngăn xếp
-        for (int k = 0; k < want; k++) { pthread_t h; if (!pthread_create(&h, &a, pipe_main, NULL)) pipes.threads++; } pthread_attr_destroy(&a); opt_unit(OPT_GPU_ASYNC, "pipeline");
+        for (int k = 0; k < want; k++) { pthread_t h; if (!role_create(&h, &a, pipe_main, NULL)) pipes.threads++; } pthread_attr_destroy(&a); opt_unit(OPT_GPU_ASYNC, "pipeline");
     }
     if (later && pipes.threads) { t->job = b; *pipes.tail = b; pipes.tail = &b->next; pthread_cond_signal(&pipes.work); UNLOCK(pipes.mu); opt_count(OPT_GPU_ASYNC, 1); *out = p; return D3D_OK; }
     atomic_store(&t->state, P_BUSY); UNLOCK(pipes.mu); pipe_build(b); if (atomic_load(&t->state) == P_BAD) { com_put(p); return E_INVALIDARG; } *out = p; return D3D_OK;
@@ -3597,7 +3597,7 @@ static Device *device_get(void) { // một ID3D12Device cho mỗi GPU, như Wind
             Lane *l = &dev->lane[k]; p.queueFamilyIndex = l->family; ok = !v->vkCreateSemaphore(v->h, &s, NULL, &l->tl) && !v->vkCreateCommandPool(v->h, &p, NULL, &l->pool) && (a.commandPool = l->pool, !v->vkAllocateCommandBuffers(v->h, &a, &l->full));
             if (ok) { v->vkBeginCommandBuffer(l->full, &b); full_barrier(v, l->full); v->vkEndCommandBuffer(l->full); }
         }
-        ok = ok && dev_layouts(dev); for (int k = 0; k < dev->nlane && ok; k++) ok = !pthread_create(&dev->lane[k].reaper, NULL, reaper_main, &dev->lane[k]);
+        ok = ok && dev_layouts(dev); for (int k = 0; k < dev->nlane && ok; k++) ok = !role_create(&dev->lane[k].reaper, NULL, reaper_main, &dev->lane[k]);
         if (ok) { dispatch_init(dev); the_dev = dev; } else dev = NULL; // hỏng thì bỏ luôn: chỉ xảy ra khi driver quá thiếu
     } else { if (v) warn("driver thiếu tính năng cần cho Direct3D 12"); dev = NULL; }
     UNLOCK(dev_mu); return dev;
