@@ -188,7 +188,6 @@ void optics_frame(OpticsAuto *a, double gpu_ms, bool generated, bool compiled);
     X(MEM_RT_POOL, "mem.chungdich", 0, 0, "dùng lại mảnh cho đích vẽ không cần khối riêng") \
     X(GPU_RT_LIST, "gpu.nendich", 0, 0, "giới hạn view đích màu để giữ nén mặc định") \
     X(MEM_VRAM_LOG, "mem.dovram", 0, 0, "đo phân bổ Vulkan và lệnh chạm trong 5 giây") \
-    X(MEM_UP_PATCH, "mem.napdem", 0, 0, "gộp cập nhật buffer vào bản nạp chưa gửi") \
     X(NT_ADDR, "he.diachi", 0, 0, "trả ngay khi địa chỉ chờ đã đổi") \
     X(NT_WAIT, "he.cho", 0, 0, "tra nhóm handle chờ trong một lần khóa") \
     X(NT_REG, "he.sodangky", 0, 0, "nhớ giá trị registry vừa đọc theo handle") \
