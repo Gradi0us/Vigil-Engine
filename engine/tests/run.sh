@@ -403,6 +403,19 @@ if { coi 3d || coi arm3d; } && [ -s "$G/d11.exe" ] && [ -f "$ICD" ]; then # lớ
     gcc -std=gnu11 -O2 -Wall -Wextra -DTEST_SCENE canh.c tests/optics_case.c -o "$T/scene_case" && "$T/scene_case" && ok scene_case || no scene_case
     gcc -std=gnu11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections tests/d12_tile.c canh.c -Wl,--gc-sections -lpthread -o "$T/d12_tile" && timeout 30 "$T/d12_tile" && ok "d12_tile, FIFO đầy và ảnh nguội" || no d12_tile
     gcc -std=gnu11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections tests/d11_scene.c canh.c -Wl,--gc-sections -o "$T/d11_scene" && "$T/d11_scene" && ok d11_scene || no d11_scene
+    gcc -std=gnu11 -O2 -Wall -Wextra tests/nap.c -o "$T/nap" && "$T/nap" && ok nap || no nap
+    for flag in 0 1; do
+        VIGIL_VK_NOBC=1 VIGIL_D3D12_LAN=1 VIGIL_STATS=1 VIGIL_OPT="gpu.astc=3;gpu.napdeu=$flag" ve "d12.nap.$flag" "$X" "$G/d12.exe" nap
+        grep -a '^GPU ' "$T/d12.nap.$flag.txt" > "$T/nap.$flag.rgba"
+    done
+    awk '/^nap\/s / {
+        for (i=2; i<=NF; i++) {
+            split($i,a,"=")
+            if (a[1]=="copy_ds") total+=a[2]
+            if (a[1]=="copy_dinh" && a[2]+0>peak) peak=a[2]+0
+        }
+    } END {exit !(total==17 && peak==4)}' "$T/d12.nap.1.err" && ok "nap COPY 17/4" || no "nap COPY 17/4"
+    [ "$(wc -l < "$T/nap.0.rgba")" -eq 64 ] && cmp "$T/nap.0.rgba" "$T/nap.1.rgba" && ok "nap RGBA" || no "nap RGBA"
     gcc -std=gnu11 -O2 -Wall -Wextra tests/d3d_area.c -o "$T/d3d_area" && "$T/d3d_area" && ok d3d_area || no d3d_area
     VIGIL_TEST_MB=1 VIGIL_OPT="mem.conlai=1" ve dxgi.budget "$X" "$G/dxgi.exe" budget
     # In hex không mất bit, bỏ phần đệm hàng. Giữ nguyên mọi công tắc khác giữa các lần chạy.

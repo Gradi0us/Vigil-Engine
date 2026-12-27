@@ -151,6 +151,7 @@ void optics_frame(OpticsAuto *a, double gpu_ms, bool generated, bool compiled);
     X(GPU_JOIN,    "gpu.noi",      0, 0, "nối lượt vẽ qua danh sách Direct3D 12") \
     X(GPU_CLEAR,   "gpu.xoa",      0, 0, "xoá UAV bằng mẫu bit trực tiếp") \
     X(MEM_PAGES, "mem.capdan", 0, 0, "cấp dần heap buffer DEFAULT nếu GPU hỗ trợ sparse alias") \
+    X(GPU_SMOOTH, "gpu.napdeu", 0, 0, "chia lô COPY theo khung, nén từ nguồn và dùng lại ASTC khi đủ mip") \
     X(GPU_BC_FILE, "gpu.bctep", 0, 0, "chuyển bản BC gốc D3D12 ra tệp sau khi thu hồi lệnh") \
     X(MEM_LIMIT, "mem.tran", 0, 0, "trần RAM thật của tiến trình") \
     X(MEM_PAGE, "mem.ramao", 0, 0, "dung lượng RAM ảo riêng") \

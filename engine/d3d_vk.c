@@ -283,6 +283,7 @@ static PFN_vkSetDeviceMemoryPriorityEXT set_priority; static bool have_priority;
 bool dev_queue(Dev *d, int kind, VkQueue *q, u32 *family, pthread_mutex_t **mu); void dvk_memory_stats(u64 out[8]); bool dvk_memory_budget(Dev *d, u64 *budget, u64 *usage); void dvk_memory_tick(Dev *d); void gpu_priority(GpuMem *m, float p);
 // Hàng đợi thêm cho Direct3D 12: 1 là compute chạy song song, 2 là chép. Ưu tiên họ riêng, rồi tới hàng đợi thứ hai của họ chính. Không có thì lớp trên dồn hết vào hàng đợi đồ hoạ.
 static struct { VkQueue q; u32 family, index; bool on; pthread_mutex_t *mu; pthread_mutex_t own; } side_q[3];
+#include "nap.inc"
 static u32 queues_plan(Dev *d, VkDeviceQueueCreateInfo *q, const float *prio) {
     VkQueueFamilyProperties f[16]; u32 n = 16, take[16] = { 0 }, c = 0; d->vkGetPhysicalDeviceQueueFamilyProperties(d->phys, &n, f); take[d->family] = 1; const char *e = getenv("VIGIL_VK_ONE_QUEUE");
     for (int k = 1; k < 3 && !(e && *e == '1'); k++) {
@@ -290,6 +291,12 @@ static u32 queues_plan(Dev *d, VkDeviceQueueCreateInfo *q, const float *prio) {
         for (u32 i = 0; i < n && pick < 0; i++) { const VkExtent3D g = f[i].minImageTransferGranularity; if (f[i].queueFlags & want && !(f[i].queueFlags & avoid) && take[i] < f[i].queueCount && g.width == 1 && g.height == 1 && g.depth == 1) pick = (int)i; }
         if (pick < 0 && take[d->family] < f[d->family].queueCount) pick = (int)d->family;
         if (pick >= 0 && take[pick] < 4) { side_q[k].on = true; side_q[k].family = (u32)pick; side_q[k].index = take[pick]++; }
+    }
+    if (atomic_load(&ram_stats)) {
+        u32 bits = f[d->family].timestampValidBits;
+        pthread_mutex_lock(&loads.mu);
+        loads.mask = bits ? UINT64_MAX >> (64-bits) : 0;
+        pthread_mutex_unlock(&loads.mu);
     }
     for (u32 i = 0; i < n; i++) if (take[i]) q[c++] = (VkDeviceQueueCreateInfo){ .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = i, .queueCount = take[i], .pQueuePriorities = prio };
     return c;
@@ -318,12 +325,18 @@ static VKAPI_ATTR void VKAPI_CALL uncount_pool(VkDevice d, VkCommandPool p, cons
     if (p) ram_note(LOG_POOLS, -1);
 }
 static VKAPI_ATTR VkResult VKAPI_CALL count_graphics(VkDevice d, VkPipelineCache c, u32 n, const VkGraphicsPipelineCreateInfo *i, const VkAllocationCallbacks *a, VkPipeline *p) {
+    u64 start = now_ns();
     VkResult r = make_graphics(d, c, n, i, a, p);
+    atomic_fetch_add(&loads.build,now_ns()-start);
+    if (!r) atomic_fetch_add(&loads.pipes,n);
     for (u32 k = 0; k < n; k++) if (p[k]) ram_note(LOG_PIPES, 1);
     return r;
 }
 static VKAPI_ATTR VkResult VKAPI_CALL count_compute(VkDevice d, VkPipelineCache c, u32 n, const VkComputePipelineCreateInfo *i, const VkAllocationCallbacks *a, VkPipeline *p) {
+    u64 start = now_ns();
     VkResult r = make_compute(d, c, n, i, a, p);
+    atomic_fetch_add(&loads.build,now_ns()-start);
+    if (!r) atomic_fetch_add(&loads.pipes,n);
     for (u32 k = 0; k < n; k++) if (p[k]) ram_note(LOG_PIPES, 1);
     return r;
 }
@@ -467,6 +480,11 @@ static void dev_open(void) {
     if (opt_on(OPT_MEM_DYNAMIC)) atomic_store(&ram_zones[Z_VK].shrink, vk_shrink);
     ram_trimmer("khối GPU trống", 10, mem_trimmer, d);
     if (atomic_load(&ram_stats)) {
+        double rd, wr;
+        pthread_mutex_lock(&loads.mu);
+        load_disk(&rd,&wr);
+        loads.dev = d;
+        pthread_mutex_unlock(&loads.mu);
         atomic_store(&ram_driver, drv_on);
         make_pool = d->vkCreateCommandPool; d->vkCreateCommandPool = count_pool;
         drop_pool = d->vkDestroyCommandPool; d->vkDestroyCommandPool = uncount_pool;
