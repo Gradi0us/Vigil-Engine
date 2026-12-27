@@ -62,6 +62,7 @@ class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputM
         Regex("(\\d+)x(\\d+)").matchEntire(intent.getStringExtra(SCREEN) ?: "")?.let { wide = max(160, it.groupValues[1].toInt()); high = max(120, it.groupValues[2].toInt()) }
         drag = intent.getBooleanExtra(DRAG, false); hint = intent.getBooleanExtra(HINT, true)
         screen = ScreenView(this, wide, high, drag); screen.holder.addCallback(this)
+        screen.capture = Store.prefs(this).getBoolean("mouseCapture", drag)
         keys = PadView(this, screen); keys.mode = PadView.Mode.entries.getOrElse(intent.getIntExtra(PAD, 0)) { PadView.Mode.NONE }
         corner = TextView(this).apply { setTextColor(Color.WHITE); setShadowLayer(4f, 0f, 0f, Color.BLACK); textSize = 12f; visibility = if (intent.getBooleanExtra(FPS, true)) View.VISIBLE else View.GONE }
         val box = FrameLayout(this)
@@ -97,7 +98,7 @@ class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputM
     }
     override fun onWindowFocusChanged(has: Boolean) {
         super.onWindowFocusChanged(has)
-        if (has) { hideBars(); if (drag) screen.requestPointerCapture() } else { keys.drop(); padsOff() }
+        if (has) { hideBars(); screen.captureMouse() } else { keys.drop(); padsOff() }
     }
     private val beat = object : Runnable {
         override fun run() {
@@ -106,7 +107,7 @@ class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputM
         }
     }
     override fun onResume() { super.onResume(); Engine.background(false); clock.post(beat) }
-    override fun onPause() { clock.removeCallbacks(beat); Engine.background(true); super.onPause() }
+    override fun onPause() { clock.removeCallbacks(beat); screen.releaseHardware(); Engine.background(true); super.onPause() }
     override fun onDestroy() {
         getSystemService(InputManager::class.java).unregisterInputDeviceListener(this)
         if (isFinishing) { stopService(Intent(this, KeepService::class.java)); if (started) Engine.stop() else android.os.Process.killProcess(android.os.Process.myPid()) } // tiến trình còn sạch cũng bỏ: lần sau cần biến môi trường mới
@@ -132,7 +133,7 @@ class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputM
     /** CPU đã vẽ lên mặt này nên Vulkan không nối được: ẩn rồi hiện lại để Android cấp mặt mới. */
     override fun renew() = runOnUiThread {
         screen.visibility = View.INVISIBLE
-        screen.post { screen.visibility = View.VISIBLE; screen.requestFocus(); if (drag) screen.requestPointerCapture() }
+        screen.post { screen.visibility = View.VISIBLE; screen.requestFocus(); screen.captureMouse() }
     }
 
     // ---- rung: ưu tiên rung của chính tay cầm ----
@@ -144,21 +145,58 @@ class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputM
         if (power == 0) use.cancel() else use.vibrate(VibrationEffect.createOneShot(1000, max(1, power))) // game giữ rung thì gọi lại; quên tắt thì tự hết sau một giây
     }
 
+    private fun hardwareMenu() {
+        val devices = InputDevice.getDeviceIds().asSequence().mapNotNull { InputDevice.getDevice(it) }
+            .filter { !it.isVirtual && it.isExternal }
+        val keyboard = devices.any { it.supportsSource(InputDevice.SOURCE_KEYBOARD) &&
+            it.keyboardType == InputDevice.KEYBOARD_TYPE_ALPHABETIC }
+        val mouse = devices.any { it.supportsSource(InputDevice.SOURCE_MOUSE) ||
+            it.supportsSource(InputDevice.SOURCE_MOUSE_RELATIVE) }
+        fun status(on: Boolean) = if (on) Look.t("Đã kết nối", "Connected") else Look.t("Chưa thấy", "Not detected")
+        val label = Look.t("Bàn phím", "Keyboard") + "  ·  " + status(keyboard) + "\n" +
+            Look.t("Chuột", "Mouse") + "  ·  " + status(mouse)
+        val mode = if (screen.capture) Look.t("Dùng con trỏ tự do", "Use free cursor")
+                   else Look.t("Khóa chuột để xoay camera", "Capture mouse for camera control")
+        AlertDialog.Builder(this).setTitle(Look.t("Bàn phím và chuột", "Keyboard and mouse"))
+            .setMessage(label + "\n\n" + Look.t(
+                "Cắm đầu thu USB qua OTG hoặc ghép đôi trong Bluetooth. Dùng nút Quay lại để đổi chế độ chuột.",
+                "Connect a USB receiver via OTG or pair in Bluetooth settings. Press Back to switch mouse modes."))
+            .setPositiveButton(mode) { _, _ ->
+                screen.capture = !screen.capture
+                Store.prefs(this).edit().putBoolean("mouseCapture", screen.capture).apply()
+            }
+            .setNeutralButton("Bluetooth") { _, _ ->
+                try { startActivity(Intent(android.provider.Settings.ACTION_BLUETOOTH_SETTINGS)) }
+                catch (_: android.content.ActivityNotFoundException) {
+                    Toast.makeText(this, Look.t("Mở Bluetooth trong Cài đặt của máy", "Open Bluetooth in device settings"), Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton(Look.t("Đóng", "Close"), null).show()
+    }
     // ---- menu ----
     @Deprecated("Legacy back handling enabled in manifest")
     override fun onBackPressed() {
-        val rows = arrayOf(Look.t("Bàn phím", "Keyboard"), Look.t("Nút ảo: ${keys.mode.label}", "Touch controls: ${keys.mode.label}"), if (drag) Look.t("Chuột: kéo để xoay góc nhìn", "Mouse: drag to look around") else Look.t("Chuột: chạm đâu tới đó", "Mouse: tap to move"), if (corner.visibility == View.VISIBLE) Look.t("Ẩn số FPS", "Hide FPS") else Look.t("Hiện số FPS", "Show FPS"),
-            if (hint) Look.t("Gợi ý hiệu năng: bật ($hinted luồng)", "Performance hints on ($hinted threads)") else Look.t("Gợi ý hiệu năng: tắt", "Performance hints off"), Look.t("Công tắc tối ưu đổi được ngay", "Change settings while playing"), Look.t("Ghi bảng tối ưu ra tệp", "Save optimization report"), Look.t("Đóng chương trình", "Close program"))
+        val rows = arrayOf(
+            Look.t("Bàn phím ảo", "On-screen keyboard"),
+            Look.t("Nút ảo · ${keys.mode.label}", "Touch controls · ${keys.mode.label}"),
+            if (drag) Look.t("Cảm ứng · Kéo để xoay góc nhìn", "Touch · Drag to look around") else Look.t("Cảm ứng · Chạm để di chuyển", "Touch · Tap to move"),
+            if (corner.visibility == View.VISIBLE) Look.t("Ẩn số FPS", "Hide FPS") else Look.t("Hiện số FPS", "Show FPS"),
+            if (hint) Look.t("Gợi ý hiệu năng · Bật ($hinted luồng)", "Performance hints on ($hinted threads)") else Look.t("Gợi ý hiệu năng · Tắt", "Performance hints off"),
+            Look.t("Công tắc tối ưu đổi được ngay", "Change settings while playing"),
+            Look.t("Ghi bảng tối ưu ra tệp", "Save optimization report"),
+            Look.t("Bàn phím và chuột · Bluetooth / OTG", "Keyboard and mouse · Bluetooth / OTG"),
+            Look.t("Đóng chương trình", "Close program"))
         AlertDialog.Builder(this).setItems(rows) { _, i ->
             when (i) {
                 0 -> { screen.requestFocus(); getSystemService(InputMethodManager::class.java).showSoftInput(screen, 0) }
                 1 -> keys.mode = PadView.Mode.entries[(keys.mode.ordinal + 1) % PadView.Mode.entries.size]
-                2 -> { drag = !drag; screen.drag = drag; screen.cancel(); if (drag) screen.requestPointerCapture() else screen.releasePointerCapture() }
+                2 -> { drag = !drag; screen.drag = drag; screen.cancel() }
                 3 -> corner.visibility = if (corner.visibility == View.VISIBLE) View.GONE else View.VISIBLE
                 4 -> hint = !hint
                 5 -> liveOpts()
                 6 -> report()
-                7 -> Engine.stop()
+                7 -> hardwareMenu()
+                8 -> Engine.stop()
             }
         }.show()
     }
@@ -226,7 +264,7 @@ class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputM
             return true
         }
         if (e.keyCode == KeyEvent.KEYCODE_BACK || e.keyCode == KeyEvent.KEYCODE_VOLUME_UP || e.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) return super.dispatchKeyEvent(e)
-        return ((e.action == KeyEvent.ACTION_DOWN || e.action == KeyEvent.ACTION_UP) && Engine.key(e.keyCode, down)) || super.dispatchKeyEvent(e)
+        return screen.hardwareKey(e) || super.dispatchKeyEvent(e)
     }
     override fun onGenericMotionEvent(e: MotionEvent): Boolean {
         if (!e.isFromSource(InputDevice.SOURCE_JOYSTICK)) return super.onGenericMotionEvent(e)

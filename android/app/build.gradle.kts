@@ -5,6 +5,8 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+dependencies { testImplementation("junit:junit:4.13.2") }
+
 android {
     namespace = "com.vigil.engine"
     compileSdk = 35

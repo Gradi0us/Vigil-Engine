@@ -631,7 +631,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
     override fun dispatchKeyEvent(e: KeyEvent): Boolean {
         if (e.keyCode == KeyEvent.KEYCODE_BACK || e.keyCode == KeyEvent.KEYCODE_VOLUME_UP || e.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || sheet != null) return super.dispatchKeyEvent(e)
         if (e.keyCode == KeyEvent.KEYCODE_META_LEFT) { if (e.action == KeyEvent.ACTION_UP) openStart(); return true }
-        return ((e.action == KeyEvent.ACTION_DOWN || e.action == KeyEvent.ACTION_UP) && Engine.key(e.keyCode, e.action == KeyEvent.ACTION_DOWN)) || super.dispatchKeyEvent(e)
+        return screen.hardwareKey(e) || super.dispatchKeyEvent(e)
     }
     @Deprecated("Legacy back handling enabled in manifest")
     override fun onBackPressed() {
@@ -650,6 +650,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
         registerReceiver(plug, IntentFilter(android.hardware.usb.UsbManager.ACTION_USB_DEVICE_ATTACHED).apply { addAction(android.hardware.usb.UsbManager.ACTION_USB_DEVICE_DETACHED) })
         registerReceiver(plug, IntentFilter(Intent.ACTION_MEDIA_MOUNTED).apply { addAction(Intent.ACTION_MEDIA_REMOVED); addAction(Intent.ACTION_MEDIA_UNMOUNTED); addAction(Intent.ACTION_MEDIA_BAD_REMOVAL); addDataScheme("file") })
         tick(); box.post(peek) }
+    override fun onPause() { screen.releaseHardware(); super.onPause() }
     override fun onResume() { super.onResume(); hosted = false; if (ready) worker.execute { reload(); explain() } else worker.execute { explain() } }
     override fun onStop() {
         shown = false; unregisterReceiver(minute); unregisterReceiver(plug); super.onStop()
