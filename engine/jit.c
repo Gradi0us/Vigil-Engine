@@ -54,6 +54,7 @@ void jit_help_print(void) {}
 #include <signal.h>
 #include <stdlib.h>
 #include "arm_caps.h"
+#include "ram_v2.h"
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <ucontext.h>
@@ -146,6 +147,11 @@ static Jt *threads;
 static void *nowhere;                                          // khối giả cho ô trống
 static Link *links; static u32 nlinks, caplinks, freelink, *waiting; // ô 0 không dùng. waiting: chỗ nối đang chờ, theo băm của rip
 static Node *nodes; static u32 nnodes, capnodes, freenode, *page_head;
+static _Atomic u64 ram_pool_bytes, ram_ras_bytes;
+static void ram_pool_update(void) {
+    if (opt_on(OPT_RAM_AUDIT))
+        ram_pool_bytes = caplinks * sizeof *links + capnodes * sizeof *nodes;
+}
 static bool lse, crc, aes, pmull, sha2, can_rcpc3;
 // Giữ thứ tự đọc ghi kiểu x86 (TSO) khi có hơn một luồng. Biến môi trường VG_TSO_MODE ép kiểu:
 //   dmb   đọc rồi DMB ISHLD, DMB ISHST rồi ghi. Đúng trên mọi chip.
@@ -572,9 +578,10 @@ static u32 pool(void *array, u32 *n, u32 *cap, u32 *spare, size_t size) { // l�
     u8 *p; memcpy(&p, array, sizeof p);
     if (*spare) { u32 k = *spare; memcpy(spare, p + k * size + 12, 4); return k; }
     if (*n == *cap) {
-        u32 c = *cap ? *cap * 2 : 4096;
+        u32 c = opt_on(OPT_RAM_POOL) ? ram_pool_next(*cap, size) : (*cap ? *cap * 2 : 4096);
+        if (!c) return 0;
         if (!(p = realloc(p, c * size))) return 0;
-        memcpy(array, &p, sizeof p); *cap = c; if (!*n) *n = 1;
+        memcpy(array, &p, sizeof p); *cap = c; ram_pool_update(); if (!*n) *n = 1;
     }
     return (*n)++;
 }
@@ -3965,6 +3972,11 @@ void jit_odd(u64 rip) { u32 h = odd_hash(rip); odd_n += odd_rip[h >> 16] != h; o
 static u32 odd_count(u64 rip, const Slot *s, u32 n) { u32 c = 0; for (u32 k = 0; odd_n && k < n; k++) c += odd_known(rip + (u64)(i64)s[k].guest); return c; }
 // Khối đầu tiên (cpu.tach: cuối cùng) bắt đầu trong mỗi phần 1/128 của miếng, để tìm khối của một địa chỉ mà không dò cả miếng. Cất chỗ của đầu khối, 0 là chưa có
 static u32 head_in[CHUNKS][128];
+void ram_jit_inventory(u64 *lookup, u64 *ras) {
+    *lookup = sizeof look + sizeof hash + sizeof head_in + sizeof odd_rip +
+              (HASH + PAGES) * sizeof(u32) + ram_pool_bytes;
+    *ras = ram_ras_bytes;
+}
 static void mark_block(const Block *b) {
     u32 k = b->chunk, *m = &head_in[k][((split ? b->hot : where(b)) - where(chunk_at(k))) / (chunk_size / 128)];
     if (split || !*m) __atomic_store_n(m, where(b), __ATOMIC_RELEASE);
@@ -4110,10 +4122,17 @@ static void hold(u32 k) { // khai với sổ RAM
     held[k] = n;
 }
 static void give_back(u32 keep) { // miếng trống không luồng nào còn đứng trong: trả RAM cho máy, thay vì để mã chết bị đẩy ra swap
-    if (rx || !opt_on(OPT_MEM_BACK)) return;                                // vùng mã ánh xạ hai lần thì để yên
+    // Hai ánh xạ dùng cùng memfd. Chỉ đục lỗ từ phía ghi khi mọi luồng đã rời mã.
+    if (rx ? !opt_on(OPT_RAM_DUAL) : !opt_on(OPT_MEM_BACK)) return;
     for (u32 k = 0; k < nchunk; k++) {
-        if (k == keep || chunk[k].state != K_FREE || !held[k] || madvise(chunk_at(k), chunk_size, MADV_DONTNEED)) continue;
-        opt_count(OPT_MEM_BACK, held[k]);
+        if (k == keep || chunk[k].state != K_FREE || !held[k]) continue;
+        if (rx) {
+            if (ram_dual_drop(chunk_at(k), chunk_size)) return;
+            opt_count(OPT_RAM_DUAL, held[k]);
+        } else {
+            if (madvise(chunk_at(k), chunk_size, MADV_DONTNEED)) continue;
+            opt_count(OPT_MEM_BACK, held[k]);
+        }
         if (ram_add) ram_add(RAM_CODE, -(i64)held[k]);
         held[k] = chunk[k].used = chunk[k].cold = 0;
     }
@@ -4505,6 +4524,7 @@ static Jt *attach(Cpu *c) {
     Jt *j = (Jt *)(a + RAS_JT);
     memset((void *)(a + RAS_BASE), 0xff, RAS_JT - RAS_BASE);            // đáy: những cặp không bao giờ khớp
     j->c = c; j->map = m;
+    if (opt_on(OPT_RAM_AUDIT)) atomic_fetch_add(&ram_ras_bytes, 2 * RAS_AREA);
     pthread_mutex_lock(&mu);
     if (!threads && !old_bus.sa_flags) { // tới lúc này nt_seh.c đã đặt bộ xử lý của nó; mình đứng trước, việc không phải của mình thì chuyển cho nó
         struct sigaction a = { .sa_sigaction = on_bus, .sa_flags = SA_SIGINFO | SA_ONSTACK };
@@ -4524,6 +4544,7 @@ void jit_thread_free(Cpu *c) {
     pthread_mutex_unlock(&mu);
     c->host_sp = 0;
     munmap(j->map, 2 * RAS_AREA);
+    if (opt_on(OPT_RAM_AUDIT)) atomic_fetch_sub(&ram_ras_bytes, 2 * RAS_AREA);
 }
 void jit_out(Cpu *c, bool out) { if (c->host_sp) atomic_store(&jt(c)->out, out); } // quanh những chỗ luồng có thể đứng lâu ngoài mã dịch
 static __attribute__((noinline)) void *find_code(Cpu *c) { // đường chậm của jit_run
@@ -4622,6 +4643,13 @@ void jit_flush(void) { // bỏ tất cả
     jit_note(JR_FLUSH); look_clear();
     memset(waiting, 0, HASH * sizeof *waiting); memset(page_head, 0, PAGES * sizeof *page_head);
     freelink = freenode = nlinks = nnodes = 0;
+    if (opt_on(OPT_RAM_POOL)) {
+        u64 bytes = caplinks * sizeof *links + capnodes * sizeof *nodes;
+        free(links); links = NULL; caplinks = 0;
+        free(nodes); nodes = NULL; capnodes = 0;
+        ram_pool_update();
+        if (bytes) opt_count(OPT_RAM_POOL, bytes);
+    }
     if (links) nlinks = 1;
     if (nodes) nnodes = 1;
     if (ep) { chunk[open_chunk].state = K_FULL; count_used(open_chunk); }

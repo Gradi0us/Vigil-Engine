@@ -492,6 +492,7 @@ static void tidy_run(int level) {
 
 enum { CHUNK = 2 << 20, PROBES = 4 };
 typedef struct { u64 at; u32 next, group; u16 pres, swp; u16 probe[PROBES]; u8 probes, quiet, back; bool out, ahead; u16 had; } Chunk; // group: đợt bị đẩy ra. next: nhịp được hỏi lại. back: số lần đoán sai, mỗi lần chờ gấp đôi
+static _Atomic u64 ram_chunk_alloc;
 static Chunk *chunks; static u32 chunk_n; // chỉ luồng nền đụng
 static u32 beat; static u64 cold_out, cold_back, cold_ahead, cold_probes; static i64 cold_mapped, fell_at; static bool cold_dead; static double falling; // falling: RAM còn dùng được đang tụt bao nhiêu byte mỗi giây
 static u64 rnd(void) { static u64 s = 0x9E3779B97F4A7C15ull; s ^= s << 13; s ^= s >> 7; return s ^= s << 17; }
@@ -519,6 +520,7 @@ static void cold_map(void) { // liệt kê các ô 2 MB nằm trọn trong vùng
         }
     }
     fclose(f); free(chunks); chunks = n; chunk_n = k;
+    if (opt_on(OPT_RAM_AUDIT)) ram_chunk_alloc = cap * sizeof *n;
 }
 static int colder(const void *a, const void *b) { const Chunk *x = &chunks[*(const u32 *)a], *y = &chunks[*(const u32 *)b]; return x->quiet != y->quiet ? y->quiet - x->quiet : x->back != y->back ? x->back - y->back : y->pres - x->pres; }
 // Kéo trước theo nhóm: các ô bị đẩy ra cùng đợt thường là đồ của cùng một cảnh, nên một vài ô bị kéo về dồn dập thì kéo nốt cả đợt ở luồng này, game chỉ còn lỗi trang nhỏ.
@@ -787,7 +789,25 @@ void ram_start(void) {
 __attribute__((constructor)) static void ram_units(void) { opt_unit(OPT_MEM_COLD, "byte"); opt_unit(OPT_MEM_BACK, "byte"); opt_unit(OPT_MEM_TRIM, "byte"); opt_unit(OPT_MEM_HUGE, "byte"); }
 
 void d12_ram_report(FILE *f) __attribute__((weak)); void dvk_driver_report(FILE *f) __attribute__((weak)); void bc_ram_report(FILE *f) __attribute__((weak)); // d3d_vk.c; bản thử không ghép phần đồ hoạ thì bỏ qua
+extern void ram_jit_inventory(u64 *, u64 *) __attribute__((weak));
+extern void ram_vm_inventory(u64 *, u64 *, u64 *, u64 *, int *) __attribute__((weak));
+static void ram_inventory(FILE *f) {
+    u64 lookup = 0, ras = 0, tables = 0, buffers = 0, scanned = 0, absent = 0;
+    int complete = -1;
+    if (ram_jit_inventory) ram_jit_inventory(&lookup, &ras);
+    if (ram_vm_inventory) ram_vm_inventory(&tables, &buffers, &scanned, &absent, &complete);
+    fprintf(f, "mem.keram bytes commit=%llu heap=%llu mapped=%llu jit=%llu lookup=%llu "
+            "stack_guest=%llu ras_map=%llu disk_tables=%llu buffers=%llu "
+            "commit_scanned=%llu absent=%llu complete=%d\\n",
+            (unsigned long long)ram_held(RAM_GAME), (unsigned long long)ram_held(RAM_HEAP),
+            (unsigned long long)ram_held(RAM_FILE), (unsigned long long)ram_held(RAM_CODE),
+            (unsigned long long)lookup, (unsigned long long)ram_held(RAM_STACK),
+            (unsigned long long)ras, (unsigned long long)tables,
+            (unsigned long long)(buffers + ram_chunk_alloc), (unsigned long long)scanned,
+            (unsigned long long)absent, complete);
+}
 void ram_report(FILE *f) {
+    if (opt_on(OPT_RAM_AUDIT)) ram_inventory(f);
     static const char *const name[RAM_KINDS] = { "vùng game tự xin", "heap", "ngăn xếp", "ảnh EXE, DLL", "tệp ánh xạ", "mã đã dịch", "ảnh đồ hoạ", "buffer đồ hoạ", "đệm tải lên", "shader", "phim, tiếng", "khác" };
     RamInfo i; ram_info(&i); const double M = 1048576.0;
     fprintf(f, "RAM: đang ở trong máy %.1f MB (riêng %.1f, tệp %.1f), ở swap %.1f MB, máy còn %.0f trên %.0f MB, mức áp lực %d, lỗi trang lớn %llu (%.0f mỗi giây lúc cuối)\n",

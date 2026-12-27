@@ -188,7 +188,12 @@ void optics_frame(OpticsAuto *a, double gpu_ms, bool generated, bool compiled);
     X(MEM_RT_POOL, "mem.chungdich", 0, 0, "dùng lại mảnh cho đích vẽ không cần khối riêng") \
     X(GPU_RT_LIST, "gpu.nendich", 0, 0, "giới hạn view đích màu để giữ nén mặc định") \
     X(MEM_VRAM_LOG, "mem.dovram", 0, 0, "đo phân bổ Vulkan và lệnh chạm trong 5 giây") \
-    X(MEM_UP_PATCH, "mem.napdem", 0, 0, "gộp cập nhật buffer vào bản nạp chưa gửi")
+    X(MEM_UP_PATCH, "mem.napdem", 0, 0, "gộp cập nhật buffer vào bản nạp chưa gửi") \
+    X(RAM_AUDIT, "mem.keram", 0, 0, "kê byte RAM phía CPU") \
+    X(RAM_DUAL, "mem.trajit", 0, 0, "trả mã hết dùng trên ánh xạ JIT kép") \
+    X(RAM_POOL, "mem.bangjit", 0, 0, "giới hạn phần dư bảng JIT và trả khi xóa mã") \
+    X(RAM_ZERO, "mem.day0", 0, 0, "trả dãy trang 0 trong ô nguội trước khi ghi") \
+    X(RAM_IDLE, "mem.demnguoi", 0, 0, "trả trang đệm sao chép khi nghỉ")
 enum {
 #define X(id, name, def, live, what) OPT_##id,
     OPTS(X)
