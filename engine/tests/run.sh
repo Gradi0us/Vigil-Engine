@@ -494,7 +494,7 @@ if { coi 3d || coi arm3d; } && [ -s "$G/d11.exe" ] && [ -f "$ICD" ]; then # lớ
             fi
         done
     done
-    VIGIL_VK_NOBC=1 VIGIL_STATS=1 VIGIL_OPT='gpu.bctep=1;gpu.astc=0' ve d12.bcfile "$X" "$G/d12.exe" bc.file
+    VIGIL_VK_NOBC=1 VIGIL_STATS=1 VIGIL_OPT='gpu.bctep=1;gpu.astc=0;mem.bclo=0' ve d12.bcfile "$X" "$G/d12.exe" bc.file
     grep -q 'RAM BC bytes file=0 written=129024 .*failures_n=0 peak=129024 ' "$T/d12.bcfile.err" &&
         grep -q 'RAM D12 image=' "$T/d12.bcfile.err" && grep -q 'RAM D12 buffer=' "$T/d12.bcfile.err" &&
         ok "D12 BC ra tệp đúng một lần và sổ chi tiết" || no "D12 BC ra tệp"

@@ -1,6 +1,7 @@
 // Ảnh nén BC1 tới BC7 cho GPU không đọc được chúng. Xem đầu tệp d3d_bc.c.
 #pragma once
 #include "d3d.h"
+#include <stdio.h>
 bool bc_is(VkFormat f);
 u32 bc_bytes(VkFormat f);                          // byte một khối 4x4
 VkFormat bc_plain(VkFormat f);                     // định dạng không nén tương ứng: R8G8B8A8, R8, R8G8, R16G16B16A16F
@@ -17,6 +18,8 @@ void bc_stats(u64 out[6]);                         // ảnh, byte ảnh thật, 
 VkResult bc_initial(Dev *d, const VkImageCreateInfo *i, VkImage *out, bool fixed, const GInit *init);
 
 VkResult bc_image12(Dev *d, const VkImageCreateInfo *i, VkImage *out);
+void bc_pressure(bool high);
+void bc_file_report(FILE *f);
 void bc_retire(VkCommandBuffer cb);
 typedef struct { VkQueryPool pool; u32 at; } LoadStamp;
 LoadStamp load_begin(VkCommandBuffer cb, unsigned key, u64 pixels);

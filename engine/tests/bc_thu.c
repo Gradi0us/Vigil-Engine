@@ -3,6 +3,7 @@
 // Chạy: VK_DRIVER_FILES=.../lvp_icd.json /tmp/bc_thu [do]      "do": đo thời gian và bộ nhớ
 #include "../d3d_bc.c" // cần vài hàm trong của nó để thử bộ nén ASTC mà không cần GPU đọc được ASTC
 #include "../toi_uu.h"
+#include "../d3d_vram.h"
 #include <math.h>
 #include <time.h>
 #include <unistd.h>
@@ -639,7 +640,74 @@ static void cube_levels(bool cold) {
     }
 }
 // Kiểm tra cả trên máy thiếu ASTC. Tách riêng bước lưu và khôi phục.
+static VKAPI_ATTR void VKAPI_CALL batch_destroy(VkDevice device, VkBuffer buf, const VkAllocationCallbacks *a) {
+    (void)device; (void)buf; (void)a;
+}
+static u8 batch_rows[96];
+static VKAPI_ATTR void VKAPI_CALL batch_update(VkCommandBuffer cb, VkBuffer dst,
+        VkDeviceSize off, VkDeviceSize size, const void *p) {
+    (void)cb; (void)dst;
+    if (off <= sizeof batch_rows && size <= sizeof batch_rows - off)
+        memcpy(batch_rows + off, p, size);
+}
+static void batch_test(void) {
+    static Dev mock;
+    mock.vkDestroyBuffer = batch_destroy;
+    mock.vkCmdUpdateBuffer = batch_update;
+    Dev *old = dv;
+    dv = &mock;
+    u8 enabled_before = vg_opt[OPT_VRAM_STREAM];
+    vg_opt[OPT_VRAM_STREAM] = 1;
+    u64 bytes = file_written, live = file_live;
+    u8 data[3][4104];
+    Soft images[3] = {0};
+    pthread_mutex_lock(&file_mu);
+    for (unsigned i = 0; i < 3; i++) {
+        Soft *s = images + i;
+        for (unsigned j = 0; j < sizeof data[i]; j++) data[i][j] = (u8)(j * 7 + i);
+        s->spill = s->used = s->raw_ok = true;
+        s->raw = (VkBuffer)(uintptr_t)(i + 1);
+        s->rm.map = data[i];
+        s->rm.coherent = true;
+        s->one = sizeof data[i];
+        s->layers = 1;
+        queue_bc(s);
+        queue_bc(s);
+    }
+    unqueue_bc(images + 1);
+    pthread_mutex_unlock(&file_mu);
+    for (int i = 0; i < 5000; i++) {
+        pthread_mutex_lock(&file_mu);
+        bool done = images[0].filed && images[2].filed;
+        pthread_mutex_unlock(&file_mu);
+        if (done) break;
+        usleep(1000);
+    }
+    batch_stop();
+    ok(images[1].raw && !images[1].filed && file_written == bytes + 2*sizeof data[0],
+       "huỷ ảnh giữa lô, chỉ ghi một lần mỗi ảnh còn lại");
+    for (unsigned i = 0; i < 3; i += 2) {
+        Soft *s = images + i;
+        ok(s->filed && !s->raw && !memcmp(s->cold, data[i], sizeof data[i]),
+           "từng byte BC đúng cả khi lệch trang giữa hai ảnh");
+        if (s->filed) {
+            if (!atomic_load(&ram_stats)) {
+                memset(batch_rows, 0, sizeof batch_rows);
+                cold_read(VK_NULL_HANDLE, s->cold + 8, 64, VK_NULL_HANDLE, 4, 32, 16, 3);
+                for (unsigned j = 0; j < 3; j++)
+                    ok(!memcmp(batch_rows + 4 + j*32, data[i] + 8 + j*64, 16),
+                       "chép phần BC từ tệp đúng từng hàng và bước hàng");
+            }
+            cold_drop(s);
+        }
+    }
+    ok(file_live == live && !queue_first && queue_tail == &queue_first, "thu hồi trọn lô");
+    vg_opt[OPT_VRAM_STREAM] = enabled_before;
+    dv = old;
+}
 static void file_test(void) {
+    u8 stream = vg_opt[OPT_VRAM_STREAM];
+    vg_opt[OPT_VRAM_STREAM] = 0; // bài này thử đường ghi ngay của gpu.bctep
     u8 data[64]={0};
     int fd=open("/dev/full",O_WRONLY);
     u64 bytes=file_written;
@@ -663,7 +731,23 @@ static void file_test(void) {
     file_written=file_limit-sizeof data+1;
     ok(!spill_once(&s) && s.raw && !s.filed && !s.cold,"quá trần ghi vẫn giữ buffer gốc");
     file_written=bytes;
+    u8 before = vg_opt[OPT_MEM_BC_BACK];
+    vg_opt[OPT_MEM_BC_BACK] = 1;
+    backing = &s;
+    pin_bc(&s, a);
+    ok(!backing && !s.retired, "ghi lệnh mới hủy ghi nền");
+    bc_retire(a);
+    ok(s.retired && !s.pins && s.raw && !s.filed, "chỉ ấn định tuổi khi hết lệnh");
+    backing = &s;
+    for (size_t j = 0; j < sizeof data; j++) data[j] = (u8)(j * 13);
+    void *map = back_file(NULL, sizeof data);
+    ok(map != MAP_FAILED && !memcmp(map, data, sizeof data), "bản BC nền giữ nguyên từng byte");
+    if (map != MAP_FAILED) munmap(map, sizeof data);
+    backing = NULL;
+    ok(back_file(NULL, sizeof data) == MAP_FAILED, "không dùng lại con trỏ đã hủy");
+    vg_opt[OPT_MEM_BC_BACK] = before;
     atomic_store(&file_active,false);
+    vg_opt[OPT_VRAM_STREAM] = stream;
 }
 static void cold_test(void) {
     u8 src[2][3][80], expected[2][160];
@@ -764,10 +848,88 @@ done:
     gfx_finish(g);
     return good;
 }
+static void target_test(void) {
+    VkImageCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
+        .format = VK_FORMAT_R8G8B8A8_UNORM, .extent = {1024,1024,1}, .mipLevels = 1,
+        .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT };
+    u8 before = vg_opt[OPT_MEM_RT_POOL];
+    vg_opt[OPT_MEM_RT_POOL] = 1;
+    for (int j = 0; j < 2; j++) {
+        VkImage image = VK_NULL_HANDLE;
+        if (d->vkCreateImage(d->h, &ci, NULL, &image)) { ok(false, "tạo đích màu"); break; }
+        VkMemoryDedicatedRequirements ded = { .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS };
+        VkMemoryRequirements2 req = { .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, .pNext = &ded };
+        VkImageMemoryRequirementsInfo2 info = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2, NULL, image };
+        d->vkGetImageMemoryRequirements2(d->h, &info, &req);
+        GpuMem m = {0};
+        if (vram_pool(true, ded.requiresDedicatedAllocation)) {
+            bool got = gpu_target(d, &req.memoryRequirements, true, image, &m);
+            ok(got, "cấp lại đích màu");
+            if (got) {
+                VkBindImageMemoryInfo bind = { VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO, NULL, image, m.mem, m.off };
+                ok(!(m.off % req.memoryRequirements.alignment) &&
+                   !d->vkBindImageMemory2(d->h, 1, &bind), "gắn đúng căn lề");
+            }
+        }
+        d->vkDestroyImage(d->h, image, NULL);
+        if (m.block) gpu_free(d, &m);
+    }
+    vg_opt[OPT_MEM_RT_POOL] = before;
+}
+static void stream_test(void) {
+    u8 before = vg_opt[OPT_MEM_BC_MIP], patch = vg_opt[OPT_MEM_UP_PATCH];
+    vg_opt[OPT_MEM_BC_MIP] = vg_opt[OPT_MEM_UP_PATCH] = 1;
+    const VkFormat f = VK_FORMAT_BC3_UNORM_BLOCK;
+    GTex *t = tex(256,256,1,f,G_SRV,G_DEFAULT,4,2,NULL);
+    GTex *st = tex(64,64,1,f,0,G_STAGING,1,1,NULL);
+    Soft *s = t ? find(gtex_image(t)) : NULL;
+    u8 src[4096];
+    fill(f,src,sizeof src);
+    bool good = s && s->parts && !s->parts[0].h && !s->parts[2].h && st;
+    ok(good, "chưa cấp các mip BC");
+    if (good) {
+        gfx_update_tex(g,t,2,1,NULL,NULL,src,256,sizeof src);
+        gfx_copy_tex(g,st,0,0,(VkOffset3D){0},t,2,1,(VkOffset3D){0},(VkExtent3D){64,64,1});
+        void *map = NULL;
+        u32 row, slice;
+        good = gfx_map_tex(g,st,0,0,0,false,&map,&row,&slice);
+        for (u32 y = 0; good && y < 16; y++)
+            good = !memcmp((u8 *)map+y*row,src+y*256,256);
+        ok(good && s->parts[2].h && !s->parts[0].h && !s->parts[1].h && !s->parts[3].h,
+           "đọc đúng lớp 1, chỉ cấp mip 2");
+        if (map) gfx_unmap_tex(g,st,0,0);
+    }
+    if (st) gtex_free(st);
+    if (t) gtex_free(t);
+    GBuf *b = gbuf_new(d,sizeof src,G_VERTEX,G_DEFAULT,src);
+    GBuf *readback = gbuf_new(d,sizeof src,0,G_STAGING,NULL);
+    void *data = NULL;
+    if (b && readback) {
+        memset(src+128,0x6b,512);
+        gfx_update_buf(g,b,128,512,src+128);
+        gfx_copy_buf(g,readback,0,b,0,sizeof src);
+    }
+    ok(b && readback && gfx_map_buf(g,readback,0,false,&data) && !memcmp(data,src,sizeof src),
+       "sửa giữa buffer trước lần dùng đầu giữ nguyên hai đầu");
+    if (data) gfx_unmap_buf(g,readback);
+    if (readback) gbuf_free(readback);
+    if (b) gbuf_free(b);
+    gfx_finish(g);
+    vg_opt[OPT_MEM_BC_MIP] = before;
+    vg_opt[OPT_MEM_UP_PATCH] = patch;
+}
+
 static void config_test(void) {
     char presets[] = "tat;bat;cao", old[] = "gpu.astc=1", high[] = "gpu.astc=3;bat;cao", invalid[] = "gpu.astc=10;gpu.astc=-2;gpu.astc";
     opt_live(presets); ok(!opt_on(OPT_GPU_CHEAP),"nén rẻ chỉ bật riêng"); ok(!opt_on(OPT_GPU_SMOOTH),"nạp đều chỉ bật riêng"); ok(!opt_compression(), "bat và cao không bật nén");
     ok(!opt_on(OPT_GPU_BC_FILE) && !opt_on(OPT_MEM_PAGES) && !opt_on(OPT_GPU_BC_COLD), "bat và cao không tự bật BC nguội");
+    for (int k = OPT_MEM_BC_MIP; k <= OPT_MEM_UP_PATCH; k++) {
+        bool def, live;
+        const char *name;
+        opt_info(k, &name, &def, &live);
+        bool want = k == OPT_VRAM_STREAM; // lưu nền bản BC gốc là mặc định
+        ok(def == want && !live && opt_find(name) == k && (want || !opt_on(k)), "GPU v2/v3 chỉ bật riêng lúc khởi động");
+    }
     char cold[] = "gpu.bcnguoi=1", reset[] = "tat";
     opt_live(cold); ok(opt_on(OPT_GPU_BC_COLD), "bật BC nguội riêng");
     opt_live(reset); ok(!opt_on(OPT_GPU_BC_COLD), "tat bỏ BC nguội");
@@ -828,11 +990,12 @@ int main(int n, char **a) {
         if (*part != '0' && (d->bc || dv != d)) { puts("HỎNG  chưa cài lớp mở BC"); return 2; }
         if (*part == '2') {
             ok(!opt_on(OPT_GPU_BC_COLD), "mặc định tắt BC nguội");
-            astc(); cheap_quality(); levels(); normal_candidate(); cold_test(); file_test();
+            astc(); cheap_quality(); levels(); normal_candidate(); cold_test(); file_test(); batch_test(); target_test();
             copy_levels(); cube_levels(false); cube_levels(true); copy_levels();
             vg_opt[OPT_GPU_BC_COLD] = 0;
             ok(upload12(ASTC6),"D3D12 upload 6x6");
             ok(upload12(ASTC8),"D3D12 upload 8x8");
+            stream_test();
             config_test();
             u64 q[6]; bc_stats(q);
             ok(!q[5],"không hụt bản BC");

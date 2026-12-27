@@ -174,12 +174,38 @@ static void disk_cache(int map, u64 limit) {
     atomic_store(&ram_pages.mapped, mapped < cached ? mapped : cached);
 }
 
-typedef struct { u64 at; u32 age, swapped, probe, count; } DiskCandidate;
-static int disk_order(const void *x, const void *y) {
-    const DiskCandidate *a = x, *b = y;
-    if (a->swapped != b->swapped) return a->swapped > b->swapped ? -1 : 1;
-    if (a->age != b->age) return a->age > b->age ? -1 : 1;
-    return (a->at > b->at) - (a->at < b->at);
+#include "ram_mau.h"
+static bool disk_has_zram(void) {
+    FILE *f = fopen("/proc/swaps", "r");
+    if (f) {
+        char line[512];
+        bool found = false;
+        while (fgets(line, sizeof line, f))
+            if (disk_zram_line(line)) { found = true; break; }
+        fclose(f);
+        return found;
+    }
+    // Một số máy giấu danh sách swap nhưng cho đọc kích thước zram.
+    f = fopen("/sys/block/zram0/disksize", "r");
+    if (!f) return false;
+    unsigned long long bytes = 0;
+    bool configured = fscanf(f, "%llu", &bytes) == 1 && bytes;
+    fclose(f);
+    return configured;
+}
+static bool disk_defer(int map, const DiskCandidate *d, u64 free_swap) {
+    static DiskSamples samples;
+    static int zram = -1;
+    if (map < 0 || !disk_sample_due(&samples, disk_sec(), d, free_swap)) return false;
+    if (zram < 0) zram = disk_has_zram();
+    if (!zram || disk_source(map, d->at, DISK_CHUNK) != 0) return false;
+    u32 words[256];
+    struct iovec to = {words, sizeof words}, from[4];
+    for (unsigned j = 0; j < 4; j++)
+        from[j] = (struct iovec){(void *)(d->at + (2*j + 1) * (DISK_CHUNK / 8)), sizeof words / 4};
+    if (syscall(SYS_process_vm_readv, getpid(), &to, 1, from, 4, 0) != (long)sizeof words)
+        return false;
+    return disk_rle_bytes(words) <= sizeof words / 2;
 }
 // Thử một trang như mem.nguoi. Khi không có swap, dùng tuổi của tập trang cư trú ổn định.
 static u32 disk_rank(int map, DiskCandidate *pick, bool swap, bool over, int pressure, bool slight, bool special) {
@@ -252,7 +278,8 @@ static u32 disk_rank(int map, DiskCandidate *pick, bool swap, bool over, int pre
         }
     }
     if (!n && atomic_load(&ram_stats)) ram_wave.reason = young ? WAVE_AGE : WAVE_EMPTY;
-    qsort(pick, n, sizeof *pick, disk_order);
+    qsort(pick, n, sizeof *pick, special && map >= 0 && opt_on(OPT_MEM_RESIDENT) ?
+          disk_ram_order : disk_order);
     return n;
 }
 // Cả đường trực tiếp và có đệm đều dùng cùng thứ tự khi nghẽn.
@@ -317,7 +344,16 @@ static bool disk_special(int map, u8 *copy, DiskCandidate *pick, const RamInfo *
                 ram_info(&live);
                 if (live.avail + DISK_CHUNK > ram_wave.target) { ram_wave.reason = WAVE_GOAL; break; }
             }
-            k = disk_move(map, pick[i].at, copy, pressure, slight, plan.rescue && (pass || map < 0));
+            if (!plan.rescue && !busy && opt_on(OPT_MEM_SAMPLE) &&
+                disk_defer(map, &pick[i], s->swap_free)) {
+                opt_count(OPT_MEM_SAMPLE, 0);
+                continue;
+            }
+            // Sau khi xếp hạng, ô RAM có thể đã bị đẩy ra swap.
+            bool prefer = opt_on(OPT_MEM_RESIDENT) && map >= 0 && !pick[i].swapped;
+            if (prefer && !plan.rescue && disk_source(map, pick[i].at, DISK_CHUNK) != 0) continue;
+            k = disk_move(map, pick[i].at, copy, pressure, slight, plan.rescue && (pass || map < 0), quiet && !busy && !plan.rescue);
+            if (prefer && k == 1) opt_count(OPT_MEM_RESIDENT, 0);
             if (k < 0) {
                 if (disk_quota_blocked) ram_wave.reason = WAVE_QUOTA;
                 else if (ram_wave.reason != WAVE_EMPTY) ram_wave.reason = WAVE_IO;
@@ -325,7 +361,7 @@ static bool disk_special(int map, u8 *copy, DiskCandidate *pick, const RamInfo *
                 break;
             }
             if (k) {
-                sent += DISK_CHUNK;
+                sent += k == 1 ? DISK_CHUNK : k;
                 ram_wave.reason = WAVE_OK;
                 if (disk_buffered && disk_batch >= 16) disk_flush();
             }
@@ -344,12 +380,14 @@ static bool disk_special(int map, u8 *copy, DiskCandidate *pick, const RamInfo *
 static void *disk_manage(int map, u8 *copy) {
     DiskCandidate *pick = calloc(DISK_SLOTS, sizeof *pick);
     if (!pick) return NULL;
+    if (opt_on(OPT_RAM_AUDIT)) ram_pick_alloc = DISK_SLOTS * sizeof *pick;
     bool pushing = false;
     u64 misses = 0, moved = 0;
     u32 pause = 0, refresh = 0;
     u64 prev_gpu = 0, prev_avail = 0, prev_ms = 0, credit = 0;
     bool early = opt_on(OPT_MEM_EARLY) && !disk_try;
     for (;;) {
+        disk_copy_idle(copy);
         RamInfo s; ram_info(&s);
         int pressure = ram_pressure();
         disk_cache(map, ram_cache_size(&s, pressure));
@@ -399,7 +437,7 @@ static void *disk_manage(int map, u8 *copy) {
                 for (int wait = 0; wait < 100 && !ram_gap(); wait++) usleep(300);
                 if (!ram_gap()) break;
                 if (disk_wave()) break;
-                int k = disk_move(map, pick[i].at, copy, pressure, slight, false);
+                int k = disk_move(map, pick[i].at, copy, pressure, slight, false, false);
                 if (k < 0) { if (k != -2) pause = disk_sec() + 5; break; }
                 budget -= DISK_CHUNK;
                 if (k) sent += DISK_CHUNK;
@@ -419,4 +457,53 @@ static void *disk_manage(int map, u8 *copy) {
         usleep(more ? 1000 : disk_try ? 20000 : pushing ? 150000 :
             (opt_on(OPT_MEM_PREPARE) || opt_on(OPT_MEM_YIELD)) ? 250000 : 500000);
     }
+}
+
+// Chỉ quét khi yêu cầu báo cáo. Không đọc dữ liệu game hay giữ vm_mu qua pread.
+// Kết quả là ảnh chụp nhiều lát, có thể thay đổi giữa hai lát.
+void ram_vm_inventory(u64 *tables, u64 *buffers, u64 *scanned, u64 *absent, int *complete) {
+    *tables = sizeof disk_track + sizeof disk_slot + sizeof disk_life + sizeof disk_area +
+              sizeof disk_hot + sizeof disk_dirty + 65536ull * sizeof(DiskCandidate);
+    *buffers = ram_copy_alloc + ram_pick_alloc;
+    u64 hp = host_page(), cursor = 0;
+    if (hp < PG || hp > 65536 || hp % PG) return;
+    int fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    *complete = 0;
+    for (u32 pass = 0; pass < 65536; pass++) {
+        u8 counts[512] = {0};
+        u64 entries[512], bytes = 0;
+        if (pthread_mutex_trylock(&vm_mu)) break;
+        int i = region_pos(cursor);
+        if (i < 0 || cursor >= regions[i]->base + regions[i]->size) i++;
+        if (i >= region_n) {
+            UNLOCK(vm_mu);
+            *complete = 1;
+            break;
+        }
+        Region *r = regions[i];
+        u64 at = cursor > r->base ? cursor : r->base, end = r->base + r->size;
+        if (r->type != MEM_PRIVATE) {
+            cursor = end;
+            UNLOCK(vm_mu);
+            continue;
+        }
+        u64 first = at / hp;
+        cursor = (first + 512) * hp;
+        if (cursor > end) cursor = end;
+        for (u64 a = at; a < cursor; a += PG) {
+            u16 flags = r->pg[(a - r->base) / PG];
+            if (flags && !(flags & PG_HOST)) {
+                counts[a / hp - first]++;
+                bytes += PG;
+            }
+        }
+        UNLOCK(vm_mu);
+        if (!bytes) continue;
+        size_t n = (cursor + hp - 1) / hp - first;
+        if (pread(fd, entries, n * 8, (off_t)(first * 8)) != (ssize_t)(n * 8)) break;
+        *scanned += bytes;
+        *absent += ram_absent(entries, counts, n);
+    }
+    close(fd);
 }

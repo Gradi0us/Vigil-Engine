@@ -2,6 +2,8 @@
 #define VG_PLAIN_MALLOC
 #include "../nt_d3d12.c"
 #include <assert.h>
+void gpu_group(const GpuMem *m, unsigned group) { (void)m; (void)group; }
+void gpu_touch(const GpuMem *m) { (void)m; } // sổ VRAM không dùng trong bài này
 _Atomic u8 vg_opt[OPT_COUNT];
 _Atomic u64 vg_opt_hits[OPT_COUNT], vg_opt_gain[OPT_COUNT];
 

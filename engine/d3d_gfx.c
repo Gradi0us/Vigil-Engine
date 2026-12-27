@@ -7,6 +7,7 @@
 #include <math.h>
 #include "d3d_bc.h"
 #include "toi_uu.h"
+#include "d3d_vram.h"
 #include "bo_nho.h"
 #include <stdatomic.h>
 #include <sys/stat.h>
@@ -220,6 +221,7 @@ static bool buf_grow(GBuf *b, u32 n) {
         if (extra) ram_give(Z_SLICE, q.stride * n);
         return false;
     }
+    if (opt_on(OPT_VRAM_SPLIT) && kind == MEM_GPU && !(b->use & G_CONST)) gpu_group(&q.m, VR_DEFAULT);
     t[b->nblk++] = q; b->nslice += n; return true;
 }
 static void slice_drop(Blk *q) {
@@ -306,7 +308,9 @@ static bool image_make(GTex *t, bool full, VkImage *h, GpuMem *mem, const GInit 
          d->vkCreateImage(d->h, &i, NULL, h)) != VK_SUCCESS) return false;
     VkMemoryDedicatedRequirements ded = { .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS }; VkMemoryRequirements2 r = { VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, &ded, { 0, 0, 0 } };
     VkImageMemoryRequirementsInfo2 mi = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2, NULL, *h }; d->vkGetImageMemoryRequirements2(d->h, &mi, &r);
-    if (gpu_alloc(d, &r.memoryRequirements, MEM_GPU, false, ded.requiresDedicatedAllocation || (ded.prefersDedicatedAllocation && (e->use & (G_RT | G_DEPTH))), *h, VK_NULL_HANDLE, mem)) {
+    bool reuse = opt_on(OPT_MEM_RT_POOL) && vram_pool(e->use & (G_RT | G_DEPTH), ded.requiresDedicatedAllocation);
+    if (reuse ? gpu_target(d, &r.memoryRequirements, ded.prefersDedicatedAllocation, *h, mem) :
+        gpu_alloc(d, &r.memoryRequirements, MEM_GPU, false, ded.requiresDedicatedAllocation || (ded.prefersDedicatedAllocation && (e->use & (G_RT | G_DEPTH))), *h, VK_NULL_HANDLE, mem)) {
         if (e->use & (G_RT | G_DEPTH)) gpu_label(mem, LOG_RT);
         VkBindImageMemoryInfo b = { VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO, NULL, *h, mem->mem, mem->off }; if (d->vkBindImageMemory2(d->h, 1, &b) == VK_SUCCESS) return true;
         gpu_free(d, mem);
@@ -802,9 +806,11 @@ static void ts_read(GCtx *g, Batch *b, int at) { // GPU bận bao lâu cho lô n
     if (!b->ts) return;
     u64 r[2]; b->ts = false; if (g->d->vkGetQueryPoolResults(g->d->h, g->ts, (u32)at * 2, 2, sizeof r, r, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && r[1] > r[0]) g->ts_sum += (u64)((double)(r[1] - r[0]) * (double)g->d->props.limits.timestampPeriod);
 }
+static void upload_collect(GCtx *g);
 static void cb_open(GCtx *g) {
     Batch *b = &g->b[g->bi]; Dev *d = g->d; if (g->open) return;
     if (b->val > g->l->done) wait_for(g, g->l, b->val);
+    if (opt_on(OPT_VRAM_BATCH)) upload_collect(g);
     ts_read(g, b, g->bi);
     if (opt_on(OPT_MEM_DYNAMIC)) batch_retire(d, b, true);
     if (!b->pool) { VkCommandPoolCreateInfo i = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, NULL, VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, d->family }; d->vkCreateCommandPool(d->h, &i, NULL, &b->pool); } else d->vkResetCommandPool(d->h, b->pool, opt_on(OPT_MEM_POOL) && ram_guard(0) ? VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT : 0);
@@ -869,6 +875,7 @@ static void tex_zero(GCtx *g, GTex *t);
 static void tex_settle(GCtx *g, GTex *t) { if (t->clears) clear_settle(g, t); if (t->init) copy_init(g, t); if (t->blank) tex_zero(g, t); }
 // Khai sắp dùng một dải mức và lớp của ảnh. Trả bên (PRE hay MAIN) mà lệnh phải ghi vào. main: lệnh dùng nó chắc chắn nằm trong MAIN.
 static int tex_use(GCtx *g, GTex *t, u32 m0, u32 mips, u32 l0, u32 layers, VkImageLayout lay, u64 stage, u64 acc, bool write, int want) {
+    if (opt_on(OPT_MEM_VRAM_LOG)) gpu_touch(&t->m);
     tex_settle(g, t); int side = side_of(g, &t->o); u64 ss, sa; if (want == MAIN && side == PRE && g->bar[MAIN].n + g->bar[MAIN].any && t->bar_id[MAIN] == g->bar[MAIN].id) side = side_max(side, MAIN);
     if (t->t.type == 3) l0 = 0, layers = 1;
     if (write) { t->last_write = g->l->cur; g->dres = 0x3f; g->vres = true; if (t->t.usage == G_DYNAMIC) for (u32 l = l0; l < l0 + layers && l < t->t.layers; l++) for (u32 m = m0; m < m0 + mips && m < t->t.mips; m++) t->sh[l * t->t.mips + m].ok = false; }
@@ -891,6 +898,7 @@ static int tex_use(GCtx *g, GTex *t, u32 m0, u32 mips, u32 l0, u32 layers, VkIma
     side = side_max(side, want); mark_at(g, &t->o, side); return side;
 }
 static int buf_use(GCtx *g, GBuf *b, u64 stage, u64 acc, bool write, int want) {
+    if (opt_on(OPT_MEM_VRAM_LOG)) gpu_touch(b->mem);
     if (b->init) { // nội dung lúc tạo
         GBuf *s = b->init; b->init = NULL; mark(g, &s->o, false); VkCommandBuffer cb = cb_of(g, PRE);
         VkBufferCopy2 r = { VK_STRUCTURE_TYPE_BUFFER_COPY_2, NULL, s->off, b->off, b->size }; VkCopyBufferInfo2 i = { VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2, NULL, s->h, b->h, 1, &r }; g->d->vkCmdCopyBuffer2(cb, &i);
@@ -2109,6 +2117,14 @@ void gfx_update_buf(GCtx *g, GBuf *d, u64 off, u64 n, const void *p) {
     d->ver++; if (g->batch_up > 64u << 20 && !g->pass.open) gfx_flush(g); // nạp dồn dập: nộp bớt để vùng upload quay vòng
     if (d->shadow && off == 0 && n == d->size) d->shadow_ok = true;
     if (d->shadow && d->shadow_ok) { memcpy(d->shadow + off, p, n); if (!idle_lazy(&d->o)) { off = 0; n = d->size; p = d->shadow; } }
+    // buf_use gỡ init ngay khi ghi lệnh chép đầu tiên. Trước đó chỉ CPU thấy bản này.
+    if (d->init && d->init->map && opt_on(OPT_MEM_UP_PATCH)) {
+        GBuf *s = d->init;
+        memcpy(s->map + off, p, n);
+        host_sync(g->d, s->mem, s->off + off, n, true);
+        opt_count(OPT_MEM_UP_PATCH, n);
+        return;
+    }
     if (d->map && !d->init && idle_lazy(&d->o)) { memcpy(d->map + off, p, n); host_sync(g->d, d->mem, d->off + off, n, true); return; }
     if (d->rename && off == 0 && n == d->size && buf_rename(d)) { memcpy(d->map, p, n); host_sync(g->d, d->mem, d->off, n, true); renamed(g, d); return; }
     VkBuffer h; u64 at; GpuMem *m; void *t = upload(g, n, 16, &h, &at, &m); if (!t) return;
@@ -2323,11 +2339,31 @@ static void sub_dispatch(u32 x, u32 y, u32 z) {
     atomic_fetch_add_explicit(&sub_cs, 1, memory_order_relaxed); if (!x) { atomic_fetch_add_explicit(&sub_ind, 1, memory_order_relaxed); return; }
     if ((u64)x * y * z > (u64)sub_size[0] * sub_size[1] * sub_size[2]) { sub_size[0] = x; sub_size[1] = y; sub_size[2] = z; }
 }
+// Chỉ thu vùng tạm nội bộ đã qua timeline, không đụng buffer game.
+static void upload_collect(GCtx *g) {
+    Dev *d = g->d;
+    for (int i = 0; i < NBATCH; i++) {
+        Batch *b = &g->b[i];
+        if (!b->nup || !vram_batch_done(g->dead, g->open && i == g->bi, b->val, g->l->done)) continue;
+        for (int j = 0; j < b->nup; j++) {
+            Up *u = &b->up[j];
+            if (opt_on(OPT_MEM_DYNAMIC)) {
+                atomic_fetch_sub(&ram_zones[Z_UPLOAD].used, u->at);
+            }
+            u64 bytes = u->m.size;
+            d->vkDestroyBuffer(d->h, u->h, NULL);
+            gpu_free(d, &u->m);
+            if (opt_on(OPT_MEM_DYNAMIC)) ram_give(Z_UPLOAD, u->size);
+            opt_count(OPT_VRAM_BATCH, bytes);
+        }
+        b->nup = 0;
+    }
+}
 void gfx_flush(GCtx *g) {
     if (g->rec) return;
     Dev *d = g->d; end_pass(g); clear_all(g); if (g->dead) return;
     if (up_head && !g->no_drain) drain_uploads(g);
-    if (!g->open) { line_poll(g->l); sweep(); return; }
+    if (!g->open) { line_poll(g->l); if (opt_on(OPT_VRAM_BATCH)) upload_collect(g); sweep(); return; }
     if (g->host_wr) bar_mem(g, MAIN, S_XFER, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
     g->host_wr = false; bars_flush(g, PRE); bars_flush(g, MAIN);
     Batch *b = &g->b[g->bi]; VkCommandBufferSubmitInfo few[64], *c = b->nseq < COUNT(few) ? few : malloc(((size_t)b->nseq + 1) * sizeof *c); u32 n = 0; if (!c) return;
@@ -2350,14 +2386,14 @@ void gfx_flush(GCtx *g) {
     const u32 ask = atomic_load(&trim_ask); if (ask != g->trimmed) { g->trimmed = ask; line_poll(g->l); spare_trim(g, 0); buf_trim(g); shadow_trim(g, 1); pools_trim(g, atomic_load(&trim_level) >= 3 ? 64 : 1024); }
     if (opt_on(OPT_MEM_DRAIN) && ram_guard(0)) spare_trim(g, 0);
     if (opt_on(OPT_MEM_SINGLE) || opt_on(OPT_MEM_DYNAMIC)) { spare_trim(g, NBATCH * 2); if (g->l->cur % TRIM_EVERY == 0) { line_poll(g->l); buf_trim(g); shadow_trim(g, TRIM_EVERY * 4); } }
-    line_poll(g->l); sweep(); if (g->dead_seen != (u32)dead_n) sweep_pipes(g);
+    line_poll(g->l); if (opt_on(OPT_VRAM_BATCH)) upload_collect(g); sweep(); if (g->dead_seen != (u32)dead_n) sweep_pipes(g);
 }
 void gfx_flush_soft(GCtx *g) { // chương trình gọi Flush: lô còn quá nhỏ thì để dành, Present, Map và query vẫn nộp như thường
     if (g->rec) return;
     if (opt_on(OPT_SYNC_BATCH) && g->open && g->batch_draws < 50 && g->batch_up < 4u << 20) { opt_count(OPT_SYNC_BATCH, 1); return; }
     gfx_flush(g);
 }
-void gfx_finish(GCtx *g) { if (g->rec) return; gfx_flush(g); if (!g->dead) wait_for(g, g->l, g->l->cur - 1); sweep(); }
+void gfx_finish(GCtx *g) { if (g->rec) return; gfx_flush(g); if (!g->dead) wait_for(g, g->l, g->l->cur - 1); if (opt_on(OPT_VRAM_BATCH)) upload_collect(g); sweep(); }
 void gfx_stats(const GCtx *g, u64 out[20]) { memset(out, 0, 160); memcpy(out, &g->st, MIN(sizeof g->st, 160)); }
 u32 gfx_present(GCtx *g, Swap *s, GTex *back, int interval) {
     if (g->rec || !back || !back->h) return DXGI_ERROR_INVALID_CALL;

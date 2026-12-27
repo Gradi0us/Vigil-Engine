@@ -174,9 +174,36 @@ void optics_frame(OpticsAuto *a, double gpu_ms, bool generated, bool compiled);
     X(MEM_PREPARE, "mem.dontruoc", 1, 0, "dọn lúc rảnh theo mức tăng RAM của chương trình") \
     X(MEM_YIELD, "mem.nhuongdot", 1, 0, "nhường băng thông swap lúc nghẽn") \
     X(MEM_PROTECT, "mem.giunong", 1, 0, "ưu tiên thu hồi trang đã thăm dò nguội") \
+    X(MEM_RESIDENT, "mem.itdoc", 0, 0, "dọn ô ít swap trước để giảm đọc lại") \
+    X(MEM_SAMPLE, "mem.maunen", 0, 0, "hoãn ghi ô dễ nén lúc dọn trước") \
+    X(MEM_ECO, "mem.nhannho", 0, 0, "chọn nhân tiết kiệm khi khởi động luồng dọn") \
+    X(MEM_BC_MIP, "mem.mipbc", 0, 0, "cấp bản gốc BC theo mip truy cập") \
+    X(MEM_BC_STAGE, "mem.tambc", 0, 0, "giới hạn vùng tạm chuyển BC theo chiều rộng GPU") \
+    X(MEM_VK_DROP, "mem.trangay", 0, 0, "trả ngay khối Vulkan hết người dùng") \
+    X(MEM_VK_REUSE, "mem.tandung", 0, 0, "tìm lại mảnh Vulkan còn vừa trước khi cấp khối mới") \
+    X(GPU_SCOPE, "gpu.tangrao", 0, 0, "giới hạn tầng shader và đầu vào vertex của rào D3D12") \
+    X(GPU_FIXED_FMT, "gpu.donfmt", 0, 0, "bỏ quyền đổi format cho ảnh đã định kiểu đủ điều kiện") \
+    X(MEM_VK_BUDGET, "mem.cutru", 0, 0, "thu hồi khối trống theo ngân sách Vulkan") \
+    X(MEM_BC_BACK, "mem.bclanh", 0, 0, "ghi nền bản BC nguội D3D12 khi thiếu bộ nhớ") \
+    X(MEM_RT_POOL, "mem.chungdich", 0, 0, "dùng lại mảnh cho đích vẽ không cần khối riêng") \
+    X(GPU_RT_LIST, "gpu.nendich", 0, 0, "giới hạn view đích màu để giữ nén mặc định") \
+    X(MEM_VRAM_LOG, "mem.dovram", 0, 0, "đo phân bổ Vulkan và lệnh chạm trong 5 giây") \
     X(NT_ADDR, "he.diachi", 0, 0, "trả ngay khi địa chỉ chờ đã đổi") \
     X(NT_WAIT, "he.cho", 0, 0, "tra nhóm handle chờ trong một lần khóa") \
-    X(NT_REG, "he.sodangky", 0, 0, "nhớ giá trị registry vừa đọc theo handle")
+    X(NT_REG, "he.sodangky", 0, 0, "nhớ giá trị registry vừa đọc theo handle") \
+    X(RAM_AUDIT, "mem.keram", 0, 0, "kê byte RAM phía CPU") \
+    X(RAM_DUAL, "mem.trajit", 0, 0, "trả mã hết dùng trên ánh xạ JIT kép") \
+    X(RAM_POOL, "mem.bangjit", 0, 0, "giới hạn phần dư bảng JIT và trả khi xóa mã") \
+    X(RAM_ZERO, "mem.day0", 0, 0, "trả dãy trang 0 trong ô nguội trước khi ghi") \
+    X(RAM_IDLE, "mem.demnguoi", 0, 0, "trả trang đệm sao chép khi nghỉ") \
+    X(VRAM_HEAP, "mem.datgon", 0, 0, "cấp heap buffer theo vùng đặt") \
+    X(VRAM_RUSH, "mem.dontang", 0, 0, "trả khối Vulkan nguội khi tăng nhanh") \
+    X(VRAM_FENCE, "mem.trarao", 0, 0, "kiểm tra sớm hàng huỷ D12") \
+    X(VRAM_SPLIT, "mem.tachdem", 0, 0, "tách buffer và staging của mem.dovram") \
+    X(VRAM_STREAM, "mem.bclo", 1, 0, "lưu nền BC D3D12 theo lô ngay khi hết lệnh") \
+    X(VRAM_FINE, "mem.demmin", 0, 0, "cắt đuôi heap DEFAULT theo 64 KiB") \
+    X(VRAM_BATCH, "mem.tranap", 0, 0, "trả upload nội bộ khi lô hoàn tất") \
+    X(MEM_UP_PATCH, "mem.napdem", 0, 0, "gộp cập nhật buffer vào bản nạp chưa gửi")
 enum {
 #define X(id, name, def, live, what) OPT_##id,
     OPTS(X)
