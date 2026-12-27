@@ -15,10 +15,11 @@ open class KeepService : Service() {
     protected open val screen: Class<*> get() = PlayActivity::class.java
     override fun onBind(i: Intent?): IBinder? = null
     override fun onStartCommand(i: Intent?, flags: Int, id: Int): Int {
-        val name = i?.getStringExtra(PlayActivity.EXE)?.substringAfterLast('/') ?: "chương trình Windows"
-        getSystemService(NotificationManager::class.java).createNotificationChannel(NotificationChannel("chay", "Chương trình đang chạy", NotificationManager.IMPORTANCE_LOW))
+        Look.initLanguage(this)
+        val name = i?.getStringExtra(PlayActivity.EXE)?.substringAfterLast('/') ?: Look.t("chương trình Windows", "Windows program")
+        getSystemService(NotificationManager::class.java).createNotificationChannel(NotificationChannel("chay", Look.t("Chương trình đang chạy", "Running programs"), NotificationManager.IMPORTANCE_LOW))
         val open = PendingIntent.getActivity(this, 0, Intent(this, screen).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP), PendingIntent.FLAG_IMMUTABLE)
-        val n = Notification.Builder(this, "chay").setSmallIcon(R.drawable.ic_vigil_mark).setContentTitle(name).setContentText("Đang chạy. Chạm để quay lại").setContentIntent(open).setOngoing(true).build()
+        val n = Notification.Builder(this, "chay").setSmallIcon(R.drawable.ic_vigil_mark).setContentTitle(name).setContentText(Look.t("Đang chạy. Chạm để quay lại", "Running. Tap to return.")).setContentIntent(open).setOngoing(true).build()
         if (Build.VERSION.SDK_INT >= 34) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE) else startForeground(1, n)
         return START_NOT_STICKY // tiến trình đã tắt thì không có gì để mở lại
     }

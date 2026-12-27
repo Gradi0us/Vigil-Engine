@@ -56,6 +56,7 @@ class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputM
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
+        Look.initLanguage(this)
         Engine.listener = this
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         Regex("(\\d+)x(\\d+)").matchEntire(intent.getStringExtra(SCREEN) ?: "")?.let { wide = max(160, it.groupValues[1].toInt()); high = max(120, it.groupValues[2].toInt()) }
@@ -74,7 +75,7 @@ class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputM
         getSystemService(InputManager::class.java).registerInputDeviceListener(this, clock)
         try { startForegroundService(Intent(this, KeepService::class.java).putExtra(EXE, intent.getStringExtra(EXE))) } catch (_: IllegalStateException) { } // máy không cho: vẫn chơi được, chỉ dễ bị tắt khi ra nền
     }
-    override fun onNewIntent(i: Intent?) { super.onNewIntent(i); if (i?.hasExtra(EXE) == true && i.getStringExtra(EXE) != intent.getStringExtra(EXE)) Toast.makeText(this, "Đang chạy chương trình khác. Đóng nó trước", Toast.LENGTH_LONG).show() }
+    override fun onNewIntent(i: Intent?) { super.onNewIntent(i); if (i?.hasExtra(EXE) == true && i.getStringExtra(EXE) != intent.getStringExtra(EXE)) Toast.makeText(this, Look.t("Đang chạy chương trình khác. Đóng nó trước", "Close the other program first."), Toast.LENGTH_LONG).show() }
 
     /** Chọn tần số quét cao nhất ở độ phân giải đang dùng, và báo cho engine một khung nên dài bao lâu. */
     private fun fastScreen() {
@@ -124,7 +125,7 @@ class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputM
         fps = FpsLog(this, exe)
         try { Store.lastRun(this).writeText(exe) } catch (_: java.io.IOException) { } // màn hình nền đọc để báo vì sao chương trình đóng
         val r = Engine.start(exe, intent.getStringArrayExtra(ARGS), Store.root(this).path, Store.tmp(this).path, Store.log(this).path, intent.getStringExtra(FLAGS) ?: "") // biến môi trường đã đặt trong App
-        if (r != 0) { Toast.makeText(this, "Không khởi động được engine ($r)", Toast.LENGTH_LONG).show(); started = false; finish() }
+        if (r != 0) { Toast.makeText(this, EngineText.failure(r), Toast.LENGTH_LONG).show(); started = false; finish() }
     }
     override fun surfaceDestroyed(h: SurfaceHolder) { Engine.surface(null) } // về khi khung đang chép đã xong
 
@@ -144,10 +145,10 @@ class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputM
     }
 
     // ---- menu ----
-    @Deprecated("Android 13 trở lên có cách khác, nhưng app đã xin giữ cách này trong manifest")
+    @Deprecated("Legacy back handling enabled in manifest")
     override fun onBackPressed() {
-        val rows = arrayOf("Bàn phím", "Nút ảo: ${keys.mode.label}", if (drag) "Chuột: kéo để xoay góc nhìn" else "Chuột: chạm đâu tới đó", if (corner.visibility == View.VISIBLE) "Ẩn số FPS" else "Hiện số FPS",
-            if (hint) "Gợi ý hiệu năng: bật ($hinted luồng)" else "Gợi ý hiệu năng: tắt", "Công tắc tối ưu đổi được ngay", "Ghi bảng tối ưu ra tệp", "Đóng chương trình")
+        val rows = arrayOf(Look.t("Bàn phím", "Keyboard"), Look.t("Nút ảo: ${keys.mode.label}", "Touch controls: ${keys.mode.label}"), if (drag) Look.t("Chuột: kéo để xoay góc nhìn", "Mouse: drag to look around") else Look.t("Chuột: chạm đâu tới đó", "Mouse: tap to move"), if (corner.visibility == View.VISIBLE) Look.t("Ẩn số FPS", "Hide FPS") else Look.t("Hiện số FPS", "Show FPS"),
+            if (hint) Look.t("Gợi ý hiệu năng: bật ($hinted luồng)", "Performance hints on ($hinted threads)") else Look.t("Gợi ý hiệu năng: tắt", "Performance hints off"), Look.t("Công tắc tối ưu đổi được ngay", "Change settings while playing"), Look.t("Ghi bảng tối ưu ra tệp", "Save optimization report"), Look.t("Đóng chương trình", "Close program"))
         AlertDialog.Builder(this).setItems(rows) { _, i ->
             when (i) {
                 0 -> { screen.requestFocus(); getSystemService(InputMethodManager::class.java).showSoftInput(screen, 0) }
@@ -163,28 +164,28 @@ class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputM
     }
     private fun liveOpts() {
         val live = Engine.optList().filter { it.live }
-        AlertDialog.Builder(this).setTitle("Đổi và nhìn FPS")
+        AlertDialog.Builder(this).setTitle(Look.t("Đổi và nhìn FPS", "Adjust settings and check FPS"))
             .setMultiChoiceItems(live.map { "${it.name}: ${it.what}" }.toTypedArray(), BooleanArray(live.size) { live[it].on }) { _, i, on -> Engine.optSet(live[i].name, on) }
             .setNegativeButton("FluidMotion") { _, _ ->
                 AlertDialog.Builder(this).setTitle("Vigil FluidMotion")
-                    .setSingleChoiceItems(arrayOf("Tắt", "2×"), Store.fluid(this) / 2) { dialog, level ->
+                    .setSingleChoiceItems(arrayOf(Look.t("Tắt", "Off"), "2×"), Store.fluid(this) / 2) { dialog, level ->
                         Store.setFluid(this, level * 2)
                         dialog.dismiss()
                     }.show()
             }
             .setNeutralButton("Vigil RCAS") { _, _ ->
                 AlertDialog.Builder(this).setTitle("Vigil RCAS")
-                    .setSingleChoiceItems(arrayOf("Tắt", "Lite", "Medium", "Ultra"), Store.sharpness(this)) { dialog, level ->
+                    .setSingleChoiceItems(arrayOf(Look.t("Tắt", "Off"), Look.t("Nhẹ", "Lite"), Look.t("Vừa", "Medium"), Look.t("Mạnh", "Ultra")), Store.sharpness(this)) { dialog, level ->
                         Store.setSharpness(this, level)
                         dialog.dismiss()
                     }.show()
             }
-            .setPositiveButton("Xong", null).show()
+            .setPositiveButton(Look.t("Xong", "Done"), null).show()
     }
     private fun report() {
         val f = File(Store.results(this), "bang-${Store.stamp()}.txt")
-        f.writeBytes(DeviceReport.device(this).toByteArray() + (Engine.optReport() ?: ByteArray(0)))
-        Toast.makeText(this, "Đã ghi ${f.name}", Toast.LENGTH_LONG).show()
+        f.writeBytes(DeviceReport.device(this).toByteArray() + EngineText.report(Engine.optReport()?.toString(Charsets.UTF_8).orEmpty()).toByteArray())
+        Toast.makeText(this, Look.t("Đã ghi ${f.name}", "Saved ${f.name}"), Toast.LENGTH_LONG).show()
     }
 
     // ---- tay cầm thật ----

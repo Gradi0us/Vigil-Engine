@@ -20,7 +20,10 @@ class PadView(c: Context, private val free: Mouse) : View(c) {
         fun up(id: Int, x: Float, y: Float)
         fun cancel()
     }
-    enum class Mode(val label: String) { NONE("Không hiện nút"), PAD("Tay cầm ảo"), KEYS("Phím và chuột ảo") }
+    enum class Mode(private val vi: String, private val en: String) {
+        NONE("Không hiện nút", "Off"), PAD("Tay cầm ảo", "Gamepad"), KEYS("Phím và chuột ảo", "Keys & mouse");
+        val label get() = Look.t(vi, en)
+    }
 
     // x, y theo phần của chiều rộng, chiều cao; r theo phần của chiều cao
     private class Knob(val label: String, val x: Float, val y: Float, val r: Float, val kind: Int, val code: Int)
@@ -41,8 +44,8 @@ class PadView(c: Context, private val free: Mouse) : View(c) {
         Knob("Back", .43f, .08f, .045f, BUTTON, 0x20), Knob("Start", .57f, .08f, .045f, BUTTON, 0x10), Knob("L3", .25f, .50f, .042f, BUTTON, 0x40), Knob("R3", .60f, .60f, .042f, BUTTON, 0x80))
     private val keys = listOf(
         Knob("", .13f, .68f, .17f, WASD, 0),
-        Knob("Trái", .92f, .55f, .075f, MOUSE, 0), Knob("Phải", .92f, .78f, .065f, MOUSE, 1), Knob("Giữa", .82f, .88f, .045f, MOUSE, 2),
-        Knob("Cách", .81f, .70f, .06f, KEY, 0x20), Knob("Shift", .04f, .40f, .045f, KEY, 0xA0), Knob("Ctrl", .28f, .90f, .045f, KEY, 0xA2),
+        Knob(Look.t("Trái", "Left"), .92f, .55f, .075f, MOUSE, 0), Knob(Look.t("Phải", "Right"), .92f, .78f, .065f, MOUSE, 1), Knob(Look.t("Giữa", "Middle"), .82f, .88f, .045f, MOUSE, 2),
+        Knob(Look.t("Cách", "Space"), .81f, .70f, .06f, KEY, 0x20), Knob("Shift", .04f, .40f, .045f, KEY, 0xA0), Knob("Ctrl", .28f, .90f, .045f, KEY, 0xA2),
         Knob("E", .74f, .56f, .045f, KEY, 'E'.code), Knob("R", .81f, .48f, .045f, KEY, 'R'.code), Knob("F", .74f, .84f, .045f, KEY, 'F'.code), Knob("Q", .22f, .40f, .045f, KEY, 'Q'.code),
         Knob("Esc", .05f, .08f, .045f, KEY, 0x1B), Knob("Tab", .13f, .08f, .045f, KEY, 0x09), Knob("Enter", .95f, .08f, .045f, KEY, 0x0D),
         Knob("1", .38f, .07f, .04f, KEY, '1'.code), Knob("2", .44f, .07f, .04f, KEY, '2'.code), Knob("3", .50f, .07f, .04f, KEY, '3'.code), Knob("4", .56f, .07f, .04f, KEY, '4'.code))

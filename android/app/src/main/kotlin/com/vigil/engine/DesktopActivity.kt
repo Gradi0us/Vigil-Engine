@@ -91,6 +91,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
     private fun text(s: String, size: Float = 14f, color: Int = Look.TEXT, bold: Boolean = false) = TextView(this).apply { text = s; textSize = size; setTextColor(color); if (bold) typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL) }
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
+        Look.initLanguage(this)
         Engine.listener = this
         Regex("(\\d+)x(\\d+)").matchEntire(android.system.Os.getenv("VIGIL_SCREEN") ?: size(this))?.let { wide = it.groupValues[1].toInt(); high = it.groupValues[2].toInt() }
         window.attributes = window.attributes.apply { layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES }
@@ -123,7 +124,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
         open = true
         android.system.Os.setenv("VIGIL_KHUNG", "${dp(36) * high / maxOf(1, k)}", true) // chừa thanh menu, cửa sổ dùng khung sáng
         val r = Engine.deskOpen(Store.root(this).path, Store.tmp(this).path, File(Store.results(this), "nhat-ky-ban.txt").path)
-        if (r != 0 && r != -1) { toast(t("Không mở được máy Windows ($r)", "Could not start Windows ($r)")); return }
+        if (r != 0 && r != -1) { toast("Windows: " + EngineText.failure(r)); return }
         papered()
         thread(name = "vigil-cua-so", isDaemon = true) {
             var seen = -1
@@ -160,8 +161,8 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
     private val minute = object : BroadcastReceiver() { override fun onReceive(c: Context?, i: Intent?) = tick() }
     private var clock: TextView? = null; private var bigTime: TextView? = null; private var bigDay: TextView? = null
     private fun tick() {
-        val day = java.text.SimpleDateFormat(android.text.format.DateFormat.getBestDateTimePattern(java.util.Locale.getDefault(), "EEEdMMM"), java.util.Locale.getDefault()).format(Calendar.getInstance().time)
-        clock?.text = "$day   ${now()}"; bigTime?.text = now(); bigDay?.text = java.text.SimpleDateFormat(android.text.format.DateFormat.getBestDateTimePattern(java.util.Locale.getDefault(), "EEEEdMMMM"), java.util.Locale.getDefault()).format(Calendar.getInstance().time).replaceFirstChar { it.titlecase() }
+        val day = java.text.SimpleDateFormat(android.text.format.DateFormat.getBestDateTimePattern(Look.locale(), "EEEdMMM"), Look.locale()).format(Calendar.getInstance().time)
+        clock?.text = "$day   ${now()}"; bigTime?.text = now(); bigDay?.text = java.text.SimpleDateFormat(android.text.format.DateFormat.getBestDateTimePattern(Look.locale(), "EEEEdMMMM"), Look.locale()).format(Calendar.getInstance().time).replaceFirstChar { it.titlecase() }
         stats.read(this)
     }
     private fun now(): String = android.text.format.DateFormat.getTimeFormat(this).format(System.currentTimeMillis())
@@ -355,7 +356,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
         val m = splash(p, at)
         box.postDelayed({ // tạo tiến trình mất vài mili giây: để khung hình đầu của hiệu ứng ra trước
             val pid = Engine.deskRun(p.exe.path, p.args.toTypedArray(), Store.flags(this).joinToString(" "))
-            if (pid <= 0) { m.close(); toast(t("Không mở được ${p.name} ($pid)", "Could not open ${p.name} ($pid)")) }
+            if (pid <= 0) { m.close(); toast("${p.name}: " + EngineText.failure(pid)) }
             else { Engine.deskDo(pid, HOLD, 0, 0, 0, 0); owner[pid] = p; waits[pid] = m; box.postDelayed({ if (waits.remove(pid, m)) m.close(); Engine.deskDo(pid, FREE, 0, 0, 0, 0) }, 8000) }
         }, 32)
     }
@@ -488,15 +489,31 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
         v.addView(HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; clipToPadding = false; addView(row) }, LinearLayout.LayoutParams(-1, 0, 1f))
         v.addView(text(t("Chạm để chuyển, vuốt lên để đóng", "Tap to switch, swipe up to close"), 12f, Look.DIM).apply { setPadding(dp(20), 0, dp(20), dp(14)) })
     }
-    private fun openSettings(): Unit = openSheet("settings", dp(700), dp(400)) { v ->
+    private fun openSettings(): Unit = openSheet("settings", dp(700), dp(400)) { fillSettings(it) }
+    private fun fillSettings(v: LinearLayout, initial: Int = 1) {
+        v.removeAllViews()
         head(v, t("Cài đặt", "Settings"), null)
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(14), 0, dp(20), dp(16)) }
         val scroll = ScrollView(this).apply { addView(list) }; val side = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(10), dp(2), dp(6), dp(10)) }
         fun line(a: String, b: String, right: View) = list.addView(LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(0, dp(10), 0, dp(10)); addView(LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; addView(text(a, 15f)); if (b.isNotEmpty()) addView(text(b, 12.5f, Look.DIM).apply { setPadding(0, dp(2), dp(12), 0); setLineSpacing(0f, 1.15f) }) }, LinearLayout.LayoutParams(0, -2, 1f)); addView(right) })
+        lateinit var panel: EnginePanel
         fun general() {
+        panel.language {
+            val index = box.indexOfChild(bar)
+            box.removeView(bar)
+            makeBar()
+            box.removeView(bar)
+            box.addView(bar, index)
+            front.text = wins.firstOrNull { it.active && !it.small }?.title ?: "Vigil"
+            tick()
+            dockKey = ""
+            fillDock()
+            fillSettings(v, 0)
+            try { startForegroundService(Intent(this, DeskKeep::class.java)) } catch (_: IllegalStateException) { }
+        }
         val sizes = LinearLayout(this).apply { background = Look.round(0x14FFFFFF, dp(12).toFloat()); setPadding(dp(3), dp(3), dp(3), dp(3)) }
         val was = Store.prefs(this).getInt("ban.co", 1)
-        fun pick(now: Int) { sizes.removeAllViews(); listOf(t("Lớn", "Large"), t("Vừa", "Medium"), t("Nhỏ", "Small")).forEachIndexed { i, s -> sizes.addView(text(s, 13.5f, if (i == now) Look.INK else Look.TEXT).apply { gravity = Gravity.CENTER; background = Look.press(dp(9).toFloat(), if (i == now) Look.round(Look.TEAL, dp(9).toFloat()) else null); setOnClickListener { Store.prefs(context).edit().putInt("ban.co", i).apply(); pick(i); if (i != was) toast(t("Cỡ mới có tác dụng ở lần mở máy sau", "The new size applies next time you start")) } }, LinearLayout.LayoutParams(dp(58), dp(38))) } }
+        fun pick(now: Int) { sizes.removeAllViews(); listOf(t("Lớn", "Large"), t("Vừa", "Medium"), t("Nhỏ", "Small")).forEachIndexed { i, s -> sizes.addView(text(s, 13.5f, if (i == now) Look.INK else Look.TEXT).apply { gravity = Gravity.CENTER; minHeight = dp(38); background = Look.press(dp(9).toFloat(), if (i == now) Look.round(Look.TEAL, dp(9).toFloat()) else null); setOnClickListener { Store.prefs(context).edit().putInt("ban.co", i).apply(); pick(i); if (i != was) toast(t("Cỡ mới có tác dụng ở lần mở máy sau", "The new size applies next time you start")) } }, LinearLayout.LayoutParams(dp(64), -2)) } }
         pick(was); line(t("Cỡ chữ và cửa sổ", "Text and window size"), "", sizes)
         val m = ActivityManager.MemoryInfo().also { getSystemService(ActivityManager::class.java).getMemoryInfo(it) }
         line(t("Bộ nhớ", "Memory"), t("Còn trống %.1f GB trên %.1f GB", "%.1f GB free of %.1f GB").format(m.availMem / 1073741824f, m.totalMem / 1073741824f), android.widget.Space(this))
@@ -506,13 +523,13 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
         line(t("Máy này", "This PC"), "${Build.MODEL}, Android ${Build.VERSION.RELEASE}, Vigil Engine, $wide × $high", android.widget.Space(this))
         }
         var at = 0; lateinit var go: (Int) -> Unit
-        val panel = EnginePanel(this, list) { val y = scroll.scrollY; go(at); scroll.post { scroll.scrollTo(0, y) } }
+        panel = EnginePanel(this, list) { val y = scroll.scrollY; go(at); scroll.post { scroll.scrollTo(0, y) } }
         val pages = listOf(t("Chung", "General")) + EnginePanel.Page.entries.map { t(it.vi, it.en) }
         go = { i -> if (i != at) scroll.scrollTo(0, 0); at = i; list.removeAllViews(); if (i == 0) general() else panel.show(EnginePanel.Page.entries[i - 1])
             for (n in 0 until side.childCount) side.getChildAt(n).let { it.isSelected = n == i; it.background = Look.press(dp(10).toFloat(), if (n == i) Look.round(0x2EFFFFFF, dp(10).toFloat()) else null) } }
-        pages.forEachIndexed { i, n -> side.addView(text(n, 14f).apply { gravity = Gravity.CENTER_VERTICAL; maxLines = 1; setPadding(dp(12), 0, dp(8), 0); setOnClickListener { go(i) } }, LinearLayout.LayoutParams(-1, dp(44))) }
+        pages.forEachIndexed { i, n -> side.addView(text(n, 14f).apply { gravity = Gravity.CENTER_VERTICAL; minHeight = dp(44); setPadding(dp(8), dp(4), dp(4), dp(4)); setOnClickListener { go(i) } }, LinearLayout.LayoutParams(-1, -2)) }
         v.addView(LinearLayout(this).apply { addView(ScrollView(context).apply { isVerticalScrollBarEnabled = false; addView(side) }, LinearLayout.LayoutParams(dp(150), -1)); addView(scroll, LinearLayout.LayoutParams(0, -1, 1f)) }, LinearLayout.LayoutParams(-1, 0, 1f))
-        go(1)
+        go(initial)
     }
     /** Ổ và thiết bị cắm qua OTG, kèm chương trình đang dùng ổ. */
     private fun otg(line: (String, String, View) -> Unit) {
@@ -616,7 +633,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
         if (e.keyCode == KeyEvent.KEYCODE_META_LEFT) { if (e.action == KeyEvent.ACTION_UP) openStart(); return true }
         return ((e.action == KeyEvent.ACTION_DOWN || e.action == KeyEvent.ACTION_UP) && Engine.key(e.keyCode, e.action == KeyEvent.ACTION_DOWN)) || super.dispatchKeyEvent(e)
     }
-    @Deprecated("app đã xin giữ cách này trong manifest")
+    @Deprecated("Legacy back handling enabled in manifest")
     override fun onBackPressed() {
         val s = sheet
         when { floating != null -> shut?.invoke(); s != null -> sheetBack?.invoke() ?: closeSheet(); !dockShown -> { pinned = true; settle() }; pinned -> { pinned = false; settle() }; wins.isEmpty() -> moveTaskToBack(true); else -> openWindows() }

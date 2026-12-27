@@ -36,8 +36,15 @@ object Look {
     val BOTH = PathInterpolator(.77f, 0f, .175f, 1f)
     fun round(color: Int, r: Float, line: Int = 0, wide: Int = 1) = GradientDrawable().apply { setColor(color); cornerRadius = r; if (line != 0) setStroke(wide, line) }
     fun press(r: Float, under: Drawable? = null) = RippleDrawable(ColorStateList.valueOf(PRESS), under, round(-1, r))
-    fun vi() = Locale.getDefault().language == "vi"
-    fun t(vi: String, en: String) = if (vi()) vi else en
+    @Volatile private var language = "system"
+    @JvmStatic fun initLanguage(c: android.content.Context) { language = Store.language(c) }
+    @JvmStatic fun vi() = when (language) {
+        "vi" -> true
+        "en" -> false
+        else -> android.content.res.Resources.getSystem().configuration.locales[0].language == "vi"
+    }
+    fun locale() = if (vi()) Locale("vi", "VN") else Locale.ENGLISH
+    @JvmStatic fun t(vi: String, en: String) = if (vi()) vi else en
 
     /** Dấu Vigil trong khung 80 x 80, vẽ dở được: ring 0..1 là phần vòng đã quét, dot là độ lớn của chấm, stack là ba lớp rơi vào chỗ. */
     fun mark(c: Canvas, p: Paint, cx: Float, cy: Float, size: Float, ring: Float = 1f, dot: Float = 1f, stack: Float = 1f, teal: Int = TEAL, white: Int = TEXT) {
@@ -69,11 +76,14 @@ class WallView(c: Context) : View(c) {
 /** Ba vòng: pin, bộ nhớ, ổ C:. */
 class Rings(c: Context) : View(c) {
     private val p = Paint(Paint.ANTI_ALIAS_FLAG); private val d = resources.displayMetrics.density; private val part = FloatArray(3)
-    private val names = arrayOf(Look.t("Pin", "Battery"), "RAM", Look.t("Ổ C:", "Drive C:")); private val hue = intArrayOf(0xFF6BE58A.toInt(), 0xFF5AD8F0.toInt(), 0xFFFFC163.toInt())
+    private val names = arrayOf("", "RAM", "")
+    private val hue = intArrayOf(0xFF6BE58A.toInt(), 0xFF5AD8F0.toInt(), 0xFFFFC163.toInt())
     fun read(c: Context) {
         part[0] = c.getSystemService(android.os.BatteryManager::class.java).getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY).coerceIn(0, 100) / 100f
         val m = android.app.ActivityManager.MemoryInfo().also { c.getSystemService(android.app.ActivityManager::class.java).getMemoryInfo(it) }; part[1] = 1 - m.availMem.toFloat() / m.totalMem
         val s = android.os.StatFs(c.filesDir.path); part[2] = 1 - s.availableBytes.toFloat() / s.totalBytes
+        names[0] = Look.t("Pin", "Battery")
+        names[2] = Look.t("Ổ C:", "Drive C:")
         contentDescription = names.indices.joinToString { "${names[it]} ${(part[it] * 100).toInt()}%" }; invalidate()
     }
     override fun onDraw(c: Canvas) {

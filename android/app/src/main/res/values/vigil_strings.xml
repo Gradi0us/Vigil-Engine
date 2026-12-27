@@ -1,0 +1,5 @@
+<resources>
+    <string name="vigil_engine_name">Vigil Engine</string>
+    <string name="vigil_keep_desk">Keep Windows programs running while you use other apps</string>
+    <string name="vigil_keep_play">Keep your Windows program running while you use other apps</string>
+</resources>

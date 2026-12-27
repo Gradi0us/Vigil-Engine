@@ -9,6 +9,7 @@ import android.util.Log
 open class App : Application() {
     override fun attachBaseContext(base: Context) {
         super.attachBaseContext(base)
+        Look.initLanguage(base)
         if (android.os.Build.VERSION.SDK_INT < 29) return
         val file = when { getProcessName().endsWith(":engine") -> Store.envFile(this); getProcessName().endsWith(":desk") -> Store.deskEnv(this); else -> return }
         // Vài phần của engine đọc biến môi trường ngay lúc nạp thư viện, nên đặt biến trước rồi mới nạp

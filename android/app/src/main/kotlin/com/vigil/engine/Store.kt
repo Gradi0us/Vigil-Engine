@@ -7,8 +7,17 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-/** Thư mục và lựa chọn của app. Chỉ tiến trình chính ghi; tiến trình :engine nhận mọi thứ qua run.env và Intent. */
+/** Thư mục và lựa chọn của app. Tiến trình :engine nhận cấu hình chạy qua run.env và Intent. */
 object Store {
+    // Tách riêng để không ghi đè các cài đặt khác khi đổi từ tiến trình :desk.
+    @Suppress("DEPRECATION")
+    private fun languages(c: Context) = c.getSharedPreferences("vigil-language", Context.MODE_MULTI_PROCESS)
+    fun language(c: Context) = languages(c).getString("language", "system") ?: "system"
+    fun setLanguage(c: Context, code: String) {
+        languages(c).edit().putString("language", code).commit()
+        Look.initLanguage(c)
+    }
+
     fun prefs(c: Context): SharedPreferences = c.getSharedPreferences("vigil", Context.MODE_PRIVATE)
     fun root(c: Context) = File(c.filesDir, "c").apply { mkdirs() }                       // ổ C:
     fun games(c: Context) = File(c.filesDir, "games").apply { mkdirs() }                  // game đã chép vào app: đọc nhanh nhất, không qua lớp FUSE
