@@ -251,7 +251,30 @@ void set_errno_err(Cpu *c) { set_err(c, errno_to_win(errno)); }
 // ======== bảng handle ========
 
 typedef struct { Obj *o; u32 flags; union { u32 next, access; }; } Slot; // next: ô trống kế tiếp, đếm từ 1
-static Slot *slots; static u32 slot_cap, slot_free;
+enum { SLOT_LIMIT = 1u << 22 };
+static Slot *slots; static u32 slot_cap, slot_free, slot_live;
+// Chỉ xét co khi số đang dùng qua một mốc lũy thừa hai. Giữ nguyên chỉ số còn sống.
+static void slot_trim(void) {
+    if (!slot_live) {
+        free(slots); slots = NULL; slot_cap = slot_free = 0;
+        return;
+    }
+    if (slot_cap <= 256 || slot_live > slot_cap / 4 || (slot_live & (slot_live - 1))) return;
+    u32 n = slot_cap;
+    while (n > 256 && slot_live <= n / 4) {
+        u32 i = n;
+        while (i > n / 2 && !slots[i - 1].o) i--;
+        if (i > n / 2) break;
+        n /= 2;
+    }
+    if (n == slot_cap) return;
+    Slot *s = realloc(slots, n * sizeof *s);
+    if (!s) return;
+    slots = s; slot_cap = n; slot_free = 0;
+    for (u32 i = slot_cap; i; i--) if (!slots[i - 1].o) {
+        slots[i - 1].next = slot_free; slot_free = i;
+    }
+}
 MUTEX(slot_mu);
 Obj *(*pseudo_thread_obj)(void);
 static void process_obj_keep(Obj *o) { atomic_store(&o->refcount, 1 << 30); }
@@ -265,6 +288,7 @@ u64 handle_new_access(Obj *o, u32 access) {
     if (access & 0x20000000) access |= 0x100000;
     LOCK(slot_mu);
     if (!slot_free) {
+        if (slot_cap >= SLOT_LIMIT) { UNLOCK(slot_mu); return 0; }
         u32 n = slot_cap ? slot_cap * 2 : 256;
         Slot *s = realloc(slots, n * sizeof *s);
         if (!s) { UNLOCK(slot_mu); return 0; }
@@ -274,6 +298,7 @@ u64 handle_new_access(Obj *o, u32 access) {
     u32 i = slot_free - 1;
     slot_free = slots[i].next;
     slots[i] = (Slot){ .o = o, .access = access };
+    slot_live++;
     UNLOCK(slot_mu);
     return (u64)(i + 1) * 4;
 }
@@ -298,7 +323,10 @@ bool handle_close(u64 h) {
     if (h == ~0ull || h == ~0ull - 1) return true;
     LOCK(slot_mu);
     Slot *s = slot_at(h); Obj *o = s ? s->o : NULL;
-    if (o && !(s->flags & 2)) { *s = (Slot){ .next = slot_free }; slot_free = (u32)(h >> 2); }
+    if (o && !(s->flags & 2)) {
+        *s = (Slot){ .next = slot_free }; slot_free = (u32)(h >> 2);
+        slot_live--; slot_trim();
+    }
     else o = NULL; // HANDLE_FLAG_PROTECT_FROM_CLOSE
     UNLOCK(slot_mu);
     if (!o) { if (self) set_err(&self->cpu, E_HANDLE); return false; }
@@ -347,7 +375,7 @@ void handle_flag(u64 h, u32 set) { LOCK(slot_mu); Slot *s = slot_at(h); if (s) s
 int handle_inheritable(u64 *out, int max) { int n = 0; LOCK(slot_mu); for (u32 i = 0; i < slot_cap && n < max; i++) if (slots[i].o && slots[i].flags & 1) out[n++] = (u64)(i + 1) * 4; UNLOCK(slot_mu); return n; }
 bool handle_put(u64 h, Obj *o, u32 flags) { // đặt vào đúng số đã biết: handle thừa kế từ tiến trình mẹ
     u32 want = (u32)(h >> 2); bool ok = false;
-    if (!want || h >> 32 || want > 1u << 22) return false;
+    if (!want || h >> 32 || want > SLOT_LIMIT) return false;
     LOCK(slot_mu);
     if (want > slot_cap) {
         u32 n = slot_cap ? slot_cap : 256; while (n < want) n *= 2;
@@ -357,6 +385,7 @@ bool handle_put(u64 h, Obj *o, u32 flags) { // đặt vào đúng số đã bi�
         slot_free = slot_cap + 1; slots = s; slot_cap = n;
     }
     for (u32 *p = &slot_free; *p; p = &slots[*p - 1].next) if (*p == want) { *p = slots[want - 1].next; slots[want - 1] = (Slot){ .o = o, .flags = flags, .access = ~0u }; ok = true; break; }
+    if (ok) slot_live++;
     UNLOCK(slot_mu);
     return ok;
 }
@@ -372,6 +401,29 @@ Obj *sync_handle(Cpu *c, u64 h, int type, u32 need) {
     UNLOCK(slot_mu);
     if (!o) set_err(c, valid ? E_ACCESS : E_HANDLE);
     return o;
+}
+int sync_group(Cpu *c, const u64 *h, Obj **out, int n) {
+    // Không đọc bộ nhớ khách dưới slot_mu. Giữ từng tham chiếu đến nhánh release của wait_handles.
+    u64 ids[64];
+    if (n < 1 || n > 64) { set_err(c, E_PARAM); return 0; }
+    memcpy(ids, h, (size_t)n * sizeof *ids);
+    for (int i = 0; i < n; i++) if (ids[i] == ~0ull - 1 || (u32)ids[i] == ~0u) {
+        int j = 0;
+        while (j < n && (out[j] = sync_handle(c, ids[j], OBJ_ANY, 0x100000))) j++;
+        return j;
+    }
+    int got = 0;
+    u32 error = 0;
+    LOCK(slot_mu);
+    for (; got < n; got++) {
+        Slot *s = slot_at(ids[got]);
+        if (!s || !(s->access & 0x100000)) { error = s ? E_ACCESS : E_HANDLE; break; }
+        out[got] = obj_ref(s->o);
+    }
+    UNLOCK(slot_mu);
+    if (error) set_err(c, error);
+    if (cs_samples) opt_count(OPT_NT_WAIT, 0);
+    return got;
 }
 F(CloseHandle) { return handle_close(arg(c, 0)); }
 extern void sync_duplicate(Obj *, u64);
@@ -3935,7 +3987,8 @@ static void guid_text(const u8 *g, char *o) { sprintf(o, "{%08X-%04X-%04X-%02X%0
 
 // Quyền gắn với đối tượng của lần mở, không gắn với nút Key dùng chung.
 typedef struct { KeyObj key; u32 access; } KeyAccess;
-static void key_access_free(Obj *o) { free(o); }
+// Giữ hàm riêng để key_call_checked nhận ra handle giới hạn quyền.
+static void key_access_free(Obj *o) { keyobj_free(o); }
 enum { KEY_QUERY = 1, KEY_SET = 2, KEY_ENUM = 8 };
 typedef u64 (*RegCall)(Cpu *);
 static u64 key_open_checked(Cpu *c, RegCall call, int sam, int output, int unit) {
@@ -3954,7 +4007,7 @@ static u64 key_open_checked(Cpu *c, RegCall call, int sam, int output, int unit)
     const u32 all = KEY_QUERY | KEY_SET | KEY_ENUM;
     if ((access & all) == all) return 0;
     u64 *out = P(u64, output);
-    KeyAccess *view = malloc(sizeof *view);
+    KeyAccess *view = calloc(1, sizeof *view);
     if (!view) { handle_close(*out); *out = 0; return E_MEMORY; }
     obj_init(&view->key.o, OBJ_KEY, key_access_free);
     view->access = access;
@@ -4089,10 +4142,17 @@ F(EventRegister) {
 F(EventUnregister) { return !arg(c, 0) || event_remove(arg(c, 0), false) ? 0 : E_HANDLE; }
 static u64 event_write(Cpu *c, int index) {
     LOCK(event_mu);
-    bool found = event_find(arg(c, 0), false) != NULL;
+    extern _Atomic bool svc_has_triggers;
+    extern void svc_provider_event(Cpu *,const u8 [16]);
+    EventReg *provider = event_find(arg(c, 0), false);
+    bool found = provider != NULL;
+    bool notify = found && atomic_load_explicit(&svc_has_triggers, memory_order_relaxed);
+    u8 guid[16];
+    if (notify) memcpy(guid, provider->guid, sizeof guid);
     UNLOCK(event_mu);
     if (!found) return E_HANDLE;
     if (!arg(c, 1) || U32(index) > 128 || (U32(index) && !arg(c, index+1))) return E_PARAM;
+    if (notify) svc_provider_event(c, guid);
     return 0; // Không có phiên ETW nào bật nhà cung cấp này.
 }
 F(EventWrite) { return event_write(c, 2); }

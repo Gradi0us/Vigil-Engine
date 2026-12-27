@@ -308,7 +308,9 @@ for light in 0 1; do
             ok "CS $part khoanhe=$light" || no "CS $part khoanhe=$light"
     done
 done
-for n in files sys threads seh gui proc sec dichvu net chu gdip ram nhan2 thietbi cuaso2 mang2 xml avi ring misc6 misc7 nls tls0; do self $n; done
+timeout 40 python3 tests/dichvu_host.py "$X" "$G/dichvu_scm.exe" &&
+    ok "SCM luồng, khóa OFD, nhật ký" || no "SCM luồng, khóa OFD, nhật ký"
+for n in files sys threads seh gui proc sec dichvu dichvu_scm net chu gdip ram nhan2 thietbi cuaso2 mang2 xml avi ring misc6 misc7 nls tls0; do self $n; done
 VIGIL_OPT="he.driver=1" self driver; VIGIL_OPT="he.driver=1" self kmdf; self driver tat # driver .sys chạy trong tiến trình riêng; tắt công tắc thì trả lỗi như trước
 (case "$A" in qemu*) A=$X ;; esac; VIGIL_OPT="ban.chung=1" self ban; exit $fail) || fail=1 # hai tiến trình đọc nhớ của nhau: qemu không làm được, bản ARM64 thử trên điện thoại (android/chay-song-song.sh)
 # mã đã dịch được lưu lại: lượt sau hầu như không phải dịch gì. Lỗi từng gặp: một hàm trả kết quả bằng cờ làm cả bộ lưu bị bỏ mỗi lần chạy
@@ -366,7 +368,7 @@ if coi w32 && [ -s "$G/w32_crt.exe" ]; then
     for k in x64 arm64; do
         [ $k = x64 ] && R=$X || R=$A
         timeout 60 $R "$G/w32_crt.exe" 2> "$T/w32_crt.$k.err" | tr -d '\r' > "$T/w32_crt.$k.txt"; cmp -s "$T/w32_crt.want" "$T/w32_crt.$k.txt" && ok "w32_crt $k: giống hệt bản Linux" || no "w32_crt $k"
-        for n in loader_32 ordinal_32 sys_32 sec_32 net_32 w32_eh w32_cpp w32_thr w32_gui w32_use dialog_32 msi_32 files_32 threads_32 gdip_32 chu_32 mf_32; do timeout 120 $R "$G/$n.exe" > "$T/$n.$k.txt" 2> "$T/$n.$k.err" && ok "$n $k: $(tail -1 "$T/$n.$k.txt" | tr -d '\r')" || no "$n $k"; done
+        for n in loader_32 ordinal_32 sys_32 sec_32 dichvu_32 dichvu_scm_32 net_32 w32_eh w32_cpp w32_thr w32_gui w32_use dialog_32 msi_32 files_32 threads_32 gdip_32 chu_32 mf_32; do timeout 120 $R "$G/$n.exe" > "$T/$n.$k.txt" 2> "$T/$n.$k.err" && ok "$n $k: $(tail -1 "$T/$n.$k.txt" | tr -d '\r')" || no "$n $k"; done
         VIGIL_OPT="he.driver=1" timeout 120 $R "$G/driver_32.exe" > "$T/driver_32.$k.txt" 2> "$T/driver_32.$k.err" && ok "driver_32 $k: $(tail -1 "$T/driver_32.$k.txt" | tr -d '\r')" || no "driver_32 $k"
     done
 fi

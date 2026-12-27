@@ -17,11 +17,18 @@ SRC     = main run pe decode interp x87 jit toi_uu dieu_phoi bo_nho nt_core nt_n
 SRC += npu
 X64     = $(SRC:%=$(OUT)/x64/%.o) $(OUT)/x64/nhip.o
 ARM     = $(SRC:%=$(OUT)/arm64/%.o) $(OUT)/arm64/nhip.o
-GUEST   = maywin maywin81 maywin10 hello thieu crt files sys threads seh gui khoi cpu toan proc ban com sec dichvu msi net snd chu dialog hlsl dxgi do mf pad gdip gl ram nhan2 thietbi driver kmdf cuaso2 mang2 xml avi ring misc6 misc7 nls tls0 kin phu that nen64 tusua
+GUEST   = maywin maywin81 maywin10 hello thieu crt files sys threads seh gui khoi cpu toan proc ban com sec dichvu dichvu_scm msi net snd chu dialog hlsl dxgi do mf pad gdip gl ram nhan2 thietbi driver kmdf cuaso2 mang2 xml avi ring misc6 misc7 nls tls0 kin phu that nen64 tusua
 VKGUEST = vkinfo vkcube d3d11cube d3d11luong d3d12cube d3d9cube d9 d10 d11 d12 d8 d3dx d2d luoi dstorage ep11 ep12
-W32     = tusua_32 loader_32 ordinal_32 d2d_32 sys_32 sec_32 net_32 dxgi_32 w32_eh w32_cpp w32_crt w32_gui w32_thr w32_use d9_32 d8_32 d3dx_32 hlsl_32 dialog_32 msi_32 files_32 luoi_32 threads_32 gl_32 gdip_32 chu_32 d10_32 d11_32 mf_32 snd_32 com_32 driver_32 # EXE 32 bit, cần gcc-mingw-w64-i686 và g++-mingw-w64-i686
+W32     = tusua_32 loader_32 ordinal_32 d2d_32 sys_32 sec_32 dichvu_32 dichvu_scm_32 net_32 dxgi_32 w32_eh w32_cpp w32_crt w32_gui w32_thr w32_use d9_32 d8_32 d3dx_32 hlsl_32 dialog_32 msi_32 files_32 luoi_32 threads_32 gl_32 gdip_32 chu_32 d10_32 d11_32 mf_32 snd_32 com_32 driver_32 # EXE 32 bit, cần gcc-mingw-w64-i686 và g++-mingw-w64-i686
 
 all: $(OUT)/vigil-run
+
+.PHONY: nhan
+nhan: $(OUT)/vigil-run $(OUT)/guest/nhan.exe
+	python3 -B tests/nhan.py $^
+
+$(OUT)/guest/nhan.exe: tests/nhan.c | $(OUT)/guest
+	$(WCC) -std=gnu11 -O2 -Wall -Wextra -static -o $@ $< -ladvapi32 -lsynchronization
 
 INTERP_SRC = tests/interpolation.c nt_d3dc.c d3d_sm5.c d3d_dxil.c d3d_spvopt.c
 .PHONY: interpolation interpolation-val
@@ -50,9 +57,19 @@ arm64: $(OUT)/vigil-run-arm64
 guest: $(GUEST:%=$(OUT)/guest/%.exe)
 vkguest: $(VKGUEST:%=$(OUT)/guest/%.exe) # cần libvulkan-dev để có vulkan_core.h
 
-$(OUT)/vigil-run: $(X64)
+$(OUT)/x64/pe.o $(OUT)/arm64/pe.o $(OUT)/x64/nt_dichvu.o $(OUT)/arm64/nt_dichvu.o: Makefile
+# Chỉ bọc bước tạo cửa API của DLL, không đổi đường gọi chung.
+$(OUT)/x64/pe.o $(OUT)/arm64/pe.o: FLAGS += -Dnative_stub=svc_native_stub
+$(OUT)/x64/nt_dichvu.o $(OUT)/arm64/nt_dichvu.o: FLAGS += -DVIGIL_SVC_BACKENDS
+ifneq ($(SVC_X64),)
+$(OUT)/x64/nt_dichvu.o $(OUT)/x64/nt_core.o: FLAGS += -DVIGIL_SVC_RUST
+endif
+ifneq ($(SVC_ARM),)
+$(OUT)/arm64/nt_dichvu.o $(OUT)/arm64/nt_core.o: FLAGS += -DVIGIL_SVC_RUST
+endif
+$(OUT)/vigil-run: $(X64) $(SVC_X64)
 	$(CC) -o $@ $^ -lm -lpthread -ldl $(LDX)
-$(OUT)/vigil-run-arm64: $(ARM)
+$(OUT)/vigil-run-arm64: $(ARM) $(SVC_ARM)
 	$(ARMCC) -o $@ $^ -lm -lpthread -ldl $(LDX)
 $(OUT)/x64/%.o: %.c | $(OUT)/x64
 	$(CC) $(FLAGS) -c $< -o $@
@@ -120,6 +137,10 @@ LIBS_d11     = -mwindows -ld3d11 -ldxgi -ldxguid -luuid
 LIBS_d12     = -ld3d12 -ldxgi -ldxguid -luuid
 LIBS_dxgi    = -ldxgi -ldxguid -luuid -lgdi32 -luser32
 LIBS_hlsl    = -ld3d11 -ld3dcompiler_47 -ldxguid -luuid
+$(OUT)/guest/dichvu_scm.exe: tests/dichvu_scm.c | $(OUT)/guest
+	$(WCC) -O2 -static -s -o $@ $< -ladvapi32 -lcrypt32 -lwinmm -lmsi
+$(OUT)/guest/dichvu_scm_32.exe: tests/dichvu_scm.c | $(OUT)/guest
+	$(W32CC) -O2 -static -s -o $@ $< -ladvapi32 -lcrypt32 -lwinmm -lmsi
 $(OUT)/guest/%.exe: guest/%.c | $(OUT)/guest
 	$(WCC) -O2 -static -s -o $@ $< $(LIBS_$*)
 $(OUT)/guest/d8.exe $(OUT)/guest/d9.exe $(OUT)/guest/d8_32.exe $(OUT)/guest/d9_32.exe: guest/ff_compare.h
