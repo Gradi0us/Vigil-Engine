@@ -259,7 +259,8 @@ static bool addi(int sz, bool sub, bool fl, int d, int n, i64 v) {
 enum { LC = 1, LZ = 2, LN = 4, LV = 8, LP = 16, LALL = 31 };          // CF ZF SF OF PF
 enum { N_NONE, N_ADD, N_SUB, N_LOGIC, N_FCMP, N_REG, N_BIT };         // NZCV của ARM đang giữ cờ kiểu gì
 enum { C_EXIT, C_JUMP, C_SLOW, C_POLL, C_FULL, C_DMB, C_XOUT, C_XZERO, C_XIN };                 // C_JUMP: nhảy tới đoạn chung `to`
-typedef struct { u32 *site, *back; u64 rip, to; u8 what, nat; bool loop; const Insn *i; u64 next, cell; } Cold;
+enum { CPU_X15_OR32 = 64, CPU_X15_OR64 = 80 };
+typedef struct { u32 *site, *back; u64 rip, to; u8 what, nat, recover; bool loop; const Insn *i; u64 next, cell; } Cold;
 typedef struct { u32 *site; u64 v[2]; bool q; u64 cell; } Lit;            // cell: giá trị lấy từ ô nhớ này của chương trình lúc dịch; bản lưu trên đĩa phải đọc lại ô đó
 typedef struct { u32 *site; Insn i; u64 rip, next; } Rec;             // theo sau khối: bản sao lệnh cho execute()
 static Insn in[MAXI]; static u64 at[MAXI + 1]; static u8 lo[MAXI], taken[MAXI]; static int n_in, cur;
@@ -625,14 +626,18 @@ static void branch(u32 x, u64 rip, bool spill) {
 static void jump_cold(u32 x, u64 to) { cold[ncold++] = (Cold){ .site = fwd(x), .what = C_JUMP, .to = to }; }
 enum { LOOK_SHIFT = 19 }; // tests/tra_map.py
 static bool hash_look, dead_reg, sse_logic, iat_guess;
+static bool edge_flags, zero_branch, pair_look;
+static int joined_at;
 static u32 look_slot(u64 rip) { return (hash_look ? rip ^ (rip >> LOOK_SHIFT) : rip) & (LOOK - 1); }
-static void lookup(void) { // mã của rip trong x16 -> x17; trượt thì đi st_look
+static void lookup_way(bool second) { // mã của rip trong x16 -> x17
     if (hash_look) r3s(A_EOR | SF(8), TB, TA, TA, LSR, LOOK_SHIFT);
     bf(A_UBFM, 4, TB, hash_look ? TB : TA, 0, LOOK_BITS - 1);
+    if (second) logi(4, 2, TB, TB, LOOK / 2);
     w(A_LDST_R | 3u << 30 | 1u << 22 | 1u << 12 | TB << 16 | RLOOK << 5 | TB);
     w(A_LDST_S | 3u << 30 | 1u << 22 | (0x1f0u) << 12 | TB << 5);
     r3(A_SUBS | SF(8), ZR, 0, TA);
 }
+static void lookup(void) { lookup_way(false); }
 static void indirect(void) { // tới rip trong x16. Cờ đã ở w26 hoặc không cần nữa
     if (in[cur].op == O_JMP) {                                          // vòng lặp khép bằng nhảy gián tiếp, như bảng rẽ của trình thông dịch
         cpu_ld(2, TB, offsetof(Cpu, poll));
@@ -753,6 +758,13 @@ static void finish_cold(void) {
         }
         if (c->nat) canon_from(c->nat);
         u32 *b = fwd(A_B | 1);                                          // chỗ vá: khi chưa có đích thì nhảy sang lệnh kế
+        // Chỉ dựng cờ khi cạnh chưa nối hoặc đã bị gỡ, trước khi st_look có thể trả về C.
+        if (c->recover >= CPU_X15_OR32) {
+            int r = G(c->recover & 15);
+            r3(A_ANDS | SF(c->recover >= CPU_X15_OR64 ? 8 : 4), ZR, r, r);
+            canon_from(N_LOGIC);
+            mov(4, RPF, r);
+        } else if (c->recover) canon_from(c->recover);
         lit_load(TA, c->rip, 0, false); lit[nlit - 1].cell = c->cell;    // đích đoán theo bảng nhập đổi theo từng lần chạy
         w(branch_to(A_B, st_look));
         if (!split) link_new(c->rip, b, c->nat ? NULL : c->site, c->loop);
@@ -863,6 +875,7 @@ static void put_sh(const Insn *i, int v, int sh) { // cất kết quả đang n�
 }
 
 static bool pure(const Insn *i, u32 *rd, u32 *wr);
+static bool zero_edge(const Insn *i);
 static void alu(const Insn *i) {
     int op = i->op == O_TEST ? O_AND : i->op, sz = i->size;
     bool keep = i->op != O_CMP && i->op != O_TEST, same = i->dk == i->sk && i->d == i->s && i->dk != K_M;
@@ -903,6 +916,11 @@ static void alu(const Insn *i) {
         return;
     }
     int d = sz >= 4 ? !keep ? ZR : i->dk == K_R ? G(i->d) : 2 : 2;
+    if (zero_branch && (op == O_OR || op == O_XOR) && zero_edge(i)) {
+        r3((op == O_OR ? A_ORR : A_EOR) | SF(sz), d, a, b);
+        freg = d; fsz = sz; nat = N_REG; canon = false;
+        return;
+    }
     int sh = arith(op, sz, d, a, b, (i64)i->imm);
     if (keep && d == 2 && sh >= 0) put_sh(i, d, sh);                           // sh < 0: AND với chính nó, đích không đổi
     if (keep && op == O_AND && i->sk == K_I && sz >= 4 && i->imm < 256) gnew = 8;
@@ -1286,9 +1304,15 @@ static void set_cc(int d, int cc) { // d = điều kiện ? 1 : 0
 static void jcc(const Insn *i, bool last) {
     u8 t = taken[cur];
     int cc = i->cond;
+    int first_exit = ncold;
+    u8 recover = cur == joined_at && !LO && !canon ? (u8)nat : N_NONE;
     if (last && LO) to_canon();
-    if (nat == N_REG) branch(cbz(fsz, cc & 1, freg), i->imm, false);
-    else if (nat == N_BIT) branch(tbz(!(cc & 1) ^ fflip, freg, fbit), i->imm, false);
+    if (nat == N_REG) {
+        // Ngắt ngay tại CBZ sau OR/XOR phải dựng lại cả SF, ZF và PF từ kết quả.
+        if (zero_branch && cur && (i[-1].op == O_OR || i[-1].op == O_XOR))
+            slot[nslot - 1].nat = recover = (u8)((fsz == 8 ? CPU_X15_OR64 : CPU_X15_OR32) + i[-1].d);
+        branch(cbz(fsz, cc & 1, freg), i->imm, false);
+    } else if (nat == N_BIT) branch(tbz(!(cc & 1) ^ fflip, freg, fbit), i->imm, false);
     else if (nat == N_NONE && canon && cc >> 1 != 3 && cc >> 1 != 5 && cc < 12) {
         static const u8 bit[5] = { 28, 29, 30, 0, 31 };
         branch(tbz(!(cc & 1), RNZ, bit[cc >> 1]), i->imm, false);
@@ -1300,6 +1324,7 @@ static void jcc(const Insn *i, bool last) {
         else branch(bcond(c), i->imm, sp);
     }
     if (last) branch(A_B, NEXT, false);
+    if (recover) for (int k = first_exit; k < ncold; k++) cold[k].recover = recover;
 }
 
 static bool bmi(const Insn *i) {
@@ -3015,6 +3040,31 @@ static bool fetch(u64 a, Insn *i) {
     return decode(t, a, i) && i->len <= left;
 }
 
+// Chỉ thay ANDS + B.cond bằng CBZ/CBNZ khi cả hai đường ghi cờ ngay.
+static bool kills_flags(u64 pc, Slot *dep) {
+    Insn i;
+    if (block_rip + (u64)(i64)(i32)(pc - block_rip) != pc ||
+        !fetch(pc, &i) || i.lock || i.rep || i.vex || i.dk != K_R ||
+        (i.sk != K_R && i.sk != K_I) || i.size < 4) return false;
+    *dep = (Slot){ (u16)(ep - start + 1), N_NONE, i.len, (i32)(pc - block_rip) };
+    switch (i.op) {
+    case O_ADD: case O_SUB: case O_CMP: case O_TEST: case O_OR: case O_AND: case O_XOR: return true;
+    default: return false;
+    }
+}
+static bool zero_edge(const Insn *i) {
+    if (wow_on || i->lock || i->dk != K_R || i->sk != K_R || i->size < 4 ||
+        LO != LZ || !next_jcc() || in[cur + 1].cond >> 1 != 2) return false;
+    const Insn *j = &in[cur + 1];
+    Slot a, b;
+    if (j->imm <= at[cur + 1] || nslot + 2 >= MAXI * 4 ||
+        !kills_flags(j->imm, &a) || !kills_flags(at[cur + 1] + j->len, &b)) return false;
+    // jit_drop xét cả hai lệnh đã dùng để chứng minh. Mốc Jcc cùng host sẽ đứng cuối cho find_slot.
+    slot[nslot++] = a;
+    slot[nslot++] = b;
+    return true;
+}
+
 // Khối động chỉ có một dải liên tiếp. Chụp trước khi giải mã để không
 // bao giờ gắn bản dịch của bộ byte này với phép kiểm của bộ byte khác.
 static struct {
@@ -3553,7 +3603,7 @@ static int turns_max(int body) { return body <= 6 ? 4 : body <= 12 ? 3 : body <=
 u32 jit_loop_turns;                                                     // khối vừa dịch chép thân vòng lặp mấy lần
 void x87_slow(Cpu *c);
 static Block *build(u64 rip) {
-    n_in = 0; ncspan = 0; nosave = false;
+    n_in = 0; ncspan = 0; nosave = false; joined_at = -1;
     memset(&smc, 0, sizeof smc);
     u64 pc = rip;
     int side = 0, turns = 1, ringed = 0, ring_cc = 0;                                // ringed: số lệnh của thân, khi cả khối là một vòng lặp gọn
@@ -3579,7 +3629,17 @@ static Block *build(u64 rip) {
         }
         if (i->op == O_JCC) { if (!more) break; side++; continue; }
         if (i->op == O_CALL && more && (ret_guess || i->imm == pc) && (ret_guess || i->sk == K_I)) { side++; continue; }
-        if (i->op == O_JMP && i->sk == K_I && n_in < MAXI / 4 && side < 8 && i->imm >= pc && i->imm - pc < 4096 && !find(i->imm)) { side++; pc = i->imm; continue; }
+        if (i->op == O_JMP && i->sk == K_I && n_in < MAXI / 4 && side < 8 && i->imm >= pc && i->imm - pc < 4096) {
+            if (!find(i->imm)) { side++; pc = i->imm; continue; }
+            // Chép đúng một Jcc ở đích đã dịch. Lối vào riêng của đích vẫn dùng cờ chuẩn.
+            if (edge_flags && !wow_on && n_in >= 2 && (in[n_in - 2].op == O_CMP || in[n_in - 2].op == O_TEST) &&
+                fetch(i->imm, &in[n_in]) && in[n_in].op == O_JCC && !in[n_in].lock && in[n_in].imm > i->imm) {
+                joined_at = n_in;
+                at[n_in] = i->imm;
+                pc = i->imm + in[n_in].len;
+                n_in++;
+            }
+        }
         if (ends(i)) break;
     }
     at[n_in] = pc;
@@ -3802,6 +3862,12 @@ static void stubs(void) { // các đoạn dùng chung, không bao giờ bị b�
     cpu_ld(2, TB, offsetof(Cpu, poll));
     u32 *poll = fwd(cbz(4, true, TB));
     lookup();
+    if (pair_look) {
+        u32 *other = fwd(bcond(NE));
+        r2(A_BR, 0, TB);
+        bind(other);
+        lookup_way(true);
+    }
     u32 *miss = fwd(bcond(NE));
     r2(A_BR, 0, TB);
 
@@ -4085,6 +4151,10 @@ static void unhash(Block *b) {
     else { while (p->next != b) p = p->next; __atomic_store_n(&p->next, b->next, __ATOMIC_RELEASE); }
     void *was = b->code;
     atomic_compare_exchange_strong(&look[look_slot(b->rip)], &was, nowhere);
+    if (pair_look) {
+        was = b->code;
+        atomic_compare_exchange_strong(&look[look_slot(b->rip) ^ (LOOK / 2)], &was, nowhere);
+    }
 }
 static void discard_block(Block *b) {
     b->dead = 1;
@@ -4235,6 +4305,9 @@ bool jit_init(void) {
     }
     dead_reg = opt_on(OPT_CPU_DEADREG); sse_logic = opt_on(OPT_CPU_SSELOGIC);
     hash_look = opt_on(OPT_CPU_LOOKHASH);
+    edge_flags = opt_on(OPT_CPU_X15_EDGE);
+    zero_branch = opt_on(OPT_CPU_X15_ZERO);
+    pair_look = opt_on(OPT_CPU_X15_PAIR);
     iat_guess = opt_on(OPT_CPU_IAT);
     lock_light = opt_on(OPT_CPU_LIGHTLOCK);
     lock_inline = opt_on(OPT_CPU_INLINELOCK);
@@ -4257,7 +4330,8 @@ bool jit_init(void) {
             opt_unit(OPT_CPU_MAP, "byte ánh xạ");
         }
         u64 o[] = { split, gate_light, vloose, lse, crc, aes, pmull, sha2, rcpc, (u64)tso_mode, (u64)low_off, rcpc2, rcpc3, strict, tidy, cpu_avx, wow_on, opt_on(OPT_CPU_FENCE), opt_on(OPT_CPU_RET), opt_on(OPT_CPU_FUSE), opt_on(OPT_CPU_IDIOM), opt_on(OPT_CPU_X87), direct, tsc_self,
-                    st_exit - (u64)space - (u64)rx, st_look - st_exit, st_help - st_exit, st_helpx - st_exit, st_miss - st_exit, st_full - st_exit, st_native - st_exit, st_native_d3d - st_exit, st_return - st_exit, st_strings_end - st_exit, marks_on, hash_look, dead_reg, sse_logic, iat_guess, lock_release, lock_inline };
+                    st_exit - (u64)space - (u64)rx, st_look - st_exit, st_help - st_exit, st_helpx - st_exit, st_miss - st_exit, st_full - st_exit, st_native - st_exit, st_native_d3d - st_exit, st_return - st_exit, st_strings_end - st_exit, marks_on, hash_look, dead_reg, sse_logic, iat_guess, lock_release, lock_inline,
+                    edge_flags, zero_branch, pair_look };
         cache_start(cache_hash(sizeof(Block) + sizeof(Slot) + split, o, sizeof o)); // bản tách cũ thiếu mốc lối phụ
         caching = true; opt_unit(OPT_CPU_CACHE, "lệnh x86");
     }
@@ -4273,8 +4347,13 @@ bool jit_init(void) {
 static void remember(const Block *b, u64 g) { // đưa vào bảng tra; nếu vừa có người gỡ khối thì rút lại
     void *was = b->code;
     if (g & 1) return;
-    atomic_store(&look[look_slot(b->rip)], b->code);
-    if (atomic_load(&gen) != g) atomic_compare_exchange_strong(&look[look_slot(b->rip)], &was, nowhere);
+    u32 pos = look_slot(b->rip);
+    if (pair_look) {
+        void *first = atomic_load(&look[pos]);
+        if (first != nowhere && first != was) pos ^= LOOK / 2;
+    }
+    atomic_store(&look[pos], b->code);
+    if (atomic_load(&gen) != g) atomic_compare_exchange_strong(&look[pos], &was, nowhere);
 }
 void *jit_find(u64 rip) {
     // Với mã tách, không cho gỡ khối giữa lúc tìm và lúc ghi look.
@@ -4433,7 +4512,27 @@ static Block *build_split(u64 rip) { // dựng ở chỗ nháp rồi đưa về 
     return place(&(Cached){ .rip = rip, .code = (u8 *)start, .bytes = bytes, .hot = b->nhot, .slots = b->slots - (u32)sizeof(Block) - 8, .nslot = b->n, .fix = cfix, .link = clink, .nfix = (u16)ncfix, .nlink = (u16)nclink }, to, true);
 }
 // Đang giữ mu, cả mã vừa dịch lẫn khối lấy từ bộ lưu đều qua đây.
-static void perf_block(const Block *b) {
+extern bool native_label(u32, char *, size_t) __attribute__((weak));
+static void perf_label(const Block *b, bool restored, char *out, size_t cap) {
+    // Dùng số hiệu đã giải mã, không đọc lại trang khách. Không dùng in[] khi phục hồi.
+    if (!restored) {
+        int k = 0;
+        while (k < n_in && in[k].op == O_NOP && !in[k].rep) k++;
+        if (k < n_in && in[k].op == O_NATIVE) {
+            u32 id = (u32)in[k].imm;
+            if (native_label && native_label(id, out, cap)) return;
+            void *fn = NULL;
+            const char *name = native_info(id, &fn);
+            if (name && *name) { snprintf(out, cap, "stub.%s", name); return; }
+            snprintf(out, cap, "stub_%x", id);
+            return;
+        }
+    }
+    Module *m = module_at ? module_at(b->rip) : NULL;
+    if (m && m->name[0]) snprintf(out, cap, "%.64s+0x%llx", m->name, (unsigned long long)(b->rip - m->base));
+    else snprintf(out, cap, "guest_%llx", (unsigned long long)b->rip);
+}
+static void perf_block(const Block *b, bool restored) {
     static FILE *out;
     static bool tried;
     if (!tried) {
@@ -4451,9 +4550,12 @@ static void perf_block(const Block *b) {
         fprintf(stderr, "VIGIL_PERFMAP %s\n", path);
     }
     if (!out) return;
-    if (split) fprintf(out, "%llx %x exe_%llx_hot\n", (unsigned long long)b->code - 8, (unsigned)b->nhot, (unsigned long long)b->rip);
-    fprintf(out, "%llx %llx exe_%llx\n", (unsigned long long)(b + 1) + rx,
-        (unsigned long long)(b->size - sizeof *b), (unsigned long long)b->rip);
+    char name[256];
+    perf_label(b, restored, name, sizeof name);
+    for (char *p = name; *p; p++) if ((unsigned char)*p <= 32) *p = '_';
+    if (split) fprintf(out, "%llx %x %s_hot\n", (unsigned long long)b->code - 8, (unsigned)b->nhot, name);
+    fprintf(out, "%llx %llx %s\n", (unsigned long long)(b + 1) + rx,
+        (unsigned long long)(b->size - sizeof *b), name);
     fflush(out);
 }
 static Block *load_block(u64 rip, bool extra, RestoreBatch *batch) {
@@ -4480,7 +4582,7 @@ static Block *load_block(u64 rip, bool extra, RestoreBatch *batch) {
             atomic_store_explicit(&hash[h], b, memory_order_release);
             if (!page_note(b)) { drop_block(b); chunk[b->chunk].epoch = retire(); b = NULL; }
             else {
-                perf_block(b);
+                perf_block(b, old);
                 if (caching && !old && !nosave) cache_add(&(Cached){ .rip = rip, .code = split ? space + b->hot : (u8 *)(b + 1), .cold = (u8 *)(b + 1), .hot = b->nhot, .bytes = b->size - (u32)sizeof(Block) + b->nhot, .slots = b->slots - (u32)sizeof(Block) + b->nhot, .nslot = b->n,
                     .span = cspan, .fix = cfix, .link = clink, .nspan = (u16)ncspan, .nfix = (u16)ncfix, .nlink = (u16)nclink, .tso = (u16)kind(), .odd = odd_count(rip, (const Slot *)((const u8 *)b + b->slots), b->n) });
                 remember(b, atomic_load(&gen));
@@ -4598,6 +4700,13 @@ int jit_sync(Cpu *c, void *ucontext) {
     case N_ADD: case N_LOGIC: c->nzcv = f; break;
     case N_SUB: c->nzcv = f ^ FC; break;
     case N_FCMP: c->nzcv = f & FV ? FZ | FC : f & FZ ? FZ : f & FN ? FC : 0; c->pf = !(f & FV); break;
+    }
+    if (s->nat >= CPU_X15_OR32 && s->nat < CPU_X15_OR64 + 16) {
+        u64 v = c->r[s->nat & 15];
+        bool wide = s->nat >= CPU_X15_OR64;
+        if (!wide) v = (u32)v;
+        c->nzcv = !v ? FZ : (u32)(v >> (wide ? 32 : 0)) & FN;
+        c->pf = (u8)v;
     }
     c->rip = s->nat == INLINE_SLOT ? m->regs[TA] : b->rip + (u64)(i64)s->guest;
     for (const u32 *q = (const u32 *)m->__reserved; q[0] && q[1]; q += q[1] / 4) // các bản ghi {số hiệu, cỡ}; FPSIMD là fpsr, fpcr, v0..v31

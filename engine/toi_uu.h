@@ -206,7 +206,10 @@ void optics_frame(OpticsAuto *a, double gpu_ms, bool generated, bool compiled);
     X(MEM_UP_PATCH, "mem.napdem", 0, 0, "gộp cập nhật buffer vào bản nạp chưa gửi") \
     X(RAM_PROBE, "mem.dotre", 0, 0, "đo đọc thử một trang tệp ổ đĩa") \
     X(RAM_LEARN, "mem.nhotuoi", 0, 0, "nhớ ô và vùng cấp phát quay lại sớm") \
-    X(RAM_CLUSTER, "mem.doccum", 0, 0, "đọc trước trong vùng cấp phát khi luồng chính lỗi trang")
+    X(RAM_CLUSTER, "mem.doccum", 0, 0, "đọc trước trong vùng cấp phát khi luồng chính lỗi trang") \
+    X(CPU_X15_EDGE, "cpu.noico", 0, 0, "giữ cờ qua nhảy tới khối rẽ đã dịch") \
+    X(CPU_X15_ZERO, "cpu.rezero", 0, 0, "rẽ theo kết quả OR/XOR khi hai đường ghi đè cờ") \
+    X(CPU_X15_PAIR, "cpu.haidich", 0, 0, "tra ô thứ hai khi trùng đích gián tiếp")
 enum {
 #define X(id, name, def, live, what) OPT_##id,
     OPTS(X)

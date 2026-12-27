@@ -4,6 +4,7 @@
 //   jit_diff one TT HẠT [LỆCH]   chạy lại một ca, in từng lệnh (TT là số tiến trình, HẠT là số in ở dòng lỗi, LỆCH là chỗ đặt mã)
 //   jit_diff bench        số lệnh ARM trên mỗi lệnh x86 ở vài vòng lặp nóng
 //   jit_diff iat          gọi qua ô lệch hàng, đổi đích, gỡ mã và lỗi trang
+//   jit_diff x15          vi sai và số từ ARM64 trên các cạnh R15
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -44,7 +45,7 @@ static u8 init[DATA], after[DATA];
 // Để thử việc lưu mã ra đĩa (VIGIL_OPT=cpu.cache=1): cả vùng mã đóng vai một module. Chạy hai lần liền thì lần sau dùng lại khối của lần trước
 extern _Atomic u64 cache_hits, cache_saved;
 char vg_root[1024];
-Module *module_at(u64 a) { static Module m; m.base = (u64)arena; m.size = CODE; return a - m.base < m.size ? &m : NULL; }
+Module *module_at(u64 a) { static Module m = { .name = "fixture.exe" }; m.base = (u64)arena; m.size = CODE; return a - m.base < m.size ? &m : NULL; }
 static u64 END;
 static u64 rng;
 static u32 rnd(u32 n) { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return (u32)((rng * 0x2545f4914f6cdd1dull) >> 33) % n; }
@@ -583,6 +584,100 @@ static int one(u64 seed, bool loud) {
 
 // ---- các bài riêng ----
 static void put_end(void) { B("\xff\x25"); b4(0); memcpy(p, &END, 8); p += 8; code_at = p; }
+static u32 x15_words(u8 *pc) {
+    const u32 *w = jit_block((u64)pc);
+    if (!w || jit_hot_words < 2) die("R15 không dịch được");
+    u32 n = jit_hot_words - 2;
+    printf("R15 +%lx %u", (unsigned long)(pc - code), n);
+    for (u32 k = 0; k < n; k++) printf(" %08x", w[k]);
+    puts("");
+    return n;
+}
+static int x15_check(u64 a, u64 c, int *exits) {
+    static Cpu ref, got;
+    gen_state();
+    base.r[RAX] = a; base.r[RCX] = c; base.r[RDX] = END;
+    ref = got = base;
+    memcpy(data, init, DATA); run_interp(&ref);
+    memcpy(after, data, DATA); memcpy(data, init, DATA);
+    if (exits) {
+        u64 sp = live.host_sp;
+        live = got; live.host_sp = sp;
+        for (int k = 0; k < 4 && live.rip != END; k++) {
+            atomic_store(&live.poll, 0);
+            if (!jit_run(&live, false)) return 1;
+            if (live.rip != END) (*exits)++;
+        }
+        got = live;
+    } else run_jit(&got);
+    return got.rip != END || !compare(&ref, &got, true);
+}
+static int x15_test(void) {
+    int bad = 0;
+    tso = true; taint = 0; fp = false; start_at = code;
+    set_mxcsr(&base, 0x1f80);
+    for (int test = 0; test < 4; test++) {
+        jit_flush();
+        p = code;
+        if (!test) { B("\x39\xc8\xeb\x3c"); p = code + 64; } // cmp eax,ecx / jmp +64
+        else if (test == 1) B("\x09\xc8"); // or eax,ecx
+        else B("\x48\x31\xc8"); // xor rax,rcx
+        u8 *j = p;
+        b1(test == 2 ? 0x75 : 0x74); b1((int)(code + 96 - j - 2));
+        u8 *fall = p;
+        B("\x83\xc0\x01\xff\xe2"); // add eax,1 / jmp rdx
+        p = code + 96;
+        if (test == 3) B("\x83\xd0\x02"); // adc đọc CF, phải giữ cờ
+        else B("\x83\xe8\x02");
+        B("\xff\xe2");
+        x15_words(fall); x15_words(code + 96);
+        u32 extra = test ? 0 : x15_words(j);
+        u32 n = x15_words(code);
+        if (!test && !opt_on(OPT_CPU_X15_EDGE)) n += extra;
+        u32 expect = !test ? (opt_on(OPT_CPU_X15_EDGE) ? 3u : 6u) :
+                     test == 3 ? 5u : opt_on(OPT_CPU_X15_ZERO) ? 3u : 4u;
+        printf("R15 ca %d đường chính %u, dự kiến %u\n", test, n, expect);
+        if (n != expect) bad++;
+        for (int k = 0; k < 16; k++)
+            bad += x15_check(k & 1 ? ~0ull : 0, k & 2 ? ~0ull : k & 4 ? 1ull << 32 : 0, NULL);
+        if (!test) {
+            *j ^= 1; jit_drop((u64)j, 1);
+            bad += x15_check(1, 1, NULL);
+        } else if (test == 1 && opt_on(OPT_CPU_X15_ZERO)) {
+            code[97] = 0xd0; // sub thành adc
+            jit_drop((u64)code + 97, 1);
+            if (jit_find((u64)code)) bad++;
+            bad += x15_check(0, 0, NULL);
+        }
+    }
+    jit_flush();
+    u8 *a = code + 4096, *b = a + (1 << 17);
+    p = code; B("\xff\xe0"); // jmp rax
+    p = a; B("\x83\xc1\x03\xff\xe2");
+    p = b; B("\x83\xc1\x04\xff\xe2");
+    x15_words(code); x15_words(a); x15_words(b);
+    int exits = 0;
+    for (int k = 0; k < 16; k++)
+        bad += x15_check((u64)(k & 1 ? a : b), k, &exits);
+    printf("R15 16 lần nhảy, %d lần ra C trước END\n", exits);
+    if (exits != (opt_on(OPT_CPU_X15_PAIR) ? 0 : 15)) bad++;
+    b[2]++; jit_drop((u64)b, 5);
+    bad += x15_check((u64)b, 9, NULL);
+    jit_flush();
+    bad += x15_check((u64)a, 7, NULL);
+    jit_flush();
+    p = code;
+    B("\x48\x8b\x05"); b4((i32)(code + 768 - p - 4)); // mov rax,[rip+disp]
+    B("\x48\x8b\x48\x08\xff\xe2"); // mov rcx,[rax+8] / jmp rdx
+    u64 ptr = (u64)data;
+    memcpy(code + 768, &ptr, 8);
+    x15_words(code);
+    bad += x15_check(0, 0, NULL);
+    p = code + 512; B("\x0f\x1f\x44\x00\x00\xf4\x02\x00\x00\x00");
+    x15_words(code + 512);
+    printf("R15 %d sai\n", bad);
+    return bad != 0;
+}
 static int approx_ops(void) { // RCP, RSQRT: chỉ với số bình thường, vì với số quá nhỏ hai bên được phép khác nhau
     static const int op[] = { O_V_RCPPS, O_V_RCPSS, O_V_RSQRTPS, O_V_RSQRTSS };
     int bad = 0;
@@ -1039,6 +1134,7 @@ int main(int argc, char **argv) {
         if (getenv("TACH")) atomic_store(&vg_opt[OPT_CPU_SPLIT], 1);
         if (!jit_init()) die("jit_init hỏng");
         if (single) {
+            if (!strcmp(argv[1], "x15")) return x15_test();
             if (!strcmp(argv[1], "iat")) return iat_calls() != 0;
             if (proc == 6 && argc == 4 && !strcmp(argv[3], "trig")) return bench_x87();
             if (!strcmp(argv[1], "bench")) { bench(); return 0; }

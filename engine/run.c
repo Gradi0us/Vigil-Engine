@@ -94,13 +94,19 @@ const char *native_info(u32 k, void **fn) {
     return natives[k].name ? natives[k].name : "";
 }
 
+bool native_label(u32 k, char *out, size_t cap);
+bool native_label(u32 k, char *out, size_t cap) {
+    if (k >= STUB_MAX || !natives[k].name || !*natives[k].name) return false;
+    snprintf(out, cap, "%s.%s", natives[k].dll ? natives[k].dll : "?", natives[k].name);
+    return true;
+}
 // Tên hàm của cửa API đang đứng ở rip, cho báo cáo ngăn xếp. false: rip không phải cửa API
 bool native_at(u64 rip, char *out, size_t cap);
 bool native_at(u64 rip, char *out, size_t cap) {
     u32 k; if (!rip || (rip - (u64)stubs >= STUB * STUB_MAX && !module_at(rip))) return false;
     if (*(u8 *)rip != 0xf4) return false;
-    memcpy(&k, (u8 *)rip + 1, 4); if (k >= STUB_MAX || !natives[k].name) return false;
-    snprintf(out, cap, "%s.%s", natives[k].dll ? natives[k].dll : "?", natives[k].name); return true;
+    memcpy(&k, (u8 *)rip + 1, 4);
+    return native_label(k, out, cap);
 }
 
 // Hàm ghi lệnh vẽ và hàm của thiết bị D3D12: chỉ đọc tham số game đưa vào, mà luật API cấm luồng khác sửa chúng giữa chừng. Fence, Map, QueryInterface
