@@ -7,7 +7,10 @@
 enum { REG_SZ = 1, REG_EXPAND_SZ = 2, REG_BINARY = 3, REG_DWORD = 4, REG_MULTI_SZ = 7, REG_QWORD = 11 };
 typedef struct Val { struct Val *next; char *name; u32 hash, type, size; u8 *data; bool def; } Val; // chữ cất bằng UTF-16, như Windows. def: giá trị mặc định chưa ai đổi
 typedef struct Key { struct Key *next, *child, *up; char *name; u32 hash; Val *vals; u64 time; bool dead, vol, def; } Key; // vol: mất khi tắt máy
-typedef struct { Obj o; Key *k, *alt; } KeyObj;   // alt: HKEY_CLASSES_ROOT là HKCU\Software\Classes chồng lên HKLM\Software\Classes
+typedef struct { Val *last; u64 epoch; } RegHint;
+typedef struct { Obj o; Key *k, *alt; RegHint *hint; } KeyObj;
+static u64 reg_epoch; // dưới reg_mu, đổi trước khi bỏ bất kỳ Val nào, kể cả replay
+static _Atomic u32 reg_hints;
 static Key hive[8] = { { .name = "HKCR" }, { .name = "HKCU" }, { .name = "HKLM" }, { .name = "HKU" }, { .name = "HKPD" }, { .name = "HKCC" }, { .name = "HKDD" }, { .name = "HKCULS" } };
 static Key *hkcr, *hkcr_user;
 #define USER_SID "S-1-5-21-0-1447642960-1-1001"
@@ -49,12 +52,23 @@ static Key *key_walk(Key *k, const char *path, bool make, bool *made) {
     return k;
 }
 static Val *val_find(Key *k, const char *name) { if (!name) name = ""; u32 h = fold_hash(name, strlen(name)); for (Val *v = k->vals; v; v = v->next) if (v->hash == h && !cmpi(v->name, name)) return v; return NULL; }
-static void val_set(Key *k, const char *name, u32 type, const void *data, u32 size) {
+static bool val_set(Key *k, const char *name, u32 type, const void *data, u32 size) {
+    if (!k || size > (64u << 20)) return false;
     Val *v = val_find(k, name);
-    if (!v) { v = calloc(1, sizeof *v); v->name = strdup(name ? name : ""); v->hash = fold_hash(v->name, strlen(v->name)); Val **t = &k->vals; while (*t) t = &(*t)->next; *t = v; }
-    u8 *d = malloc(size + 2ull); if (size) memcpy(d, data, size);
+    u8 *d = malloc(size + 2ull);
+    if (!d) return false;
+    if (size) memcpy(d, data, size);
+    if (!v) {
+        v = calloc(1, sizeof *v);
+        if (!v || !(v->name = strdup(name ? name : ""))) { free(v); free(d); return false; }
+        v->hash = fold_hash(v->name, strlen(v->name));
+        Val **t = &k->vals;
+        while (*t) t = &(*t)->next;
+        *t = v;
+    }
     free(v->data); v->data = d; v->size = size; v->type = type; v->def = reg_default; k->time = now_ft();
     if (!reg_replay) { log_put(3, k, v->name, type, d, size); reg_changed(k); }
+    return true;
 }
 typedef struct Gone { struct Gone *next; char *path, *name; } Gone; // khóa hay giá trị mặc định đã bị xóa: phải nhớ lại khi chép gọn
 static Gone *gone;
@@ -63,6 +77,7 @@ static void gone_add(Key *k, const char *name) { char p[PMAX]; key_path(k, p, si
 static u32 val_del(Key *k, const char *n) {
     Val *v = val_find(k, n);
     if (!v) return E_NOFILE;
+    reg_epoch++;
     for (Val **t = &k->vals; *t; t = &(*t)->next) if (*t == v) { *t = v->next; break; }
     if (v->def) gone_add(k, v->name);
     if (!reg_replay) { log_put(4, k, v->name, 0, NULL, 0); reg_changed(k); }
@@ -70,6 +85,7 @@ static u32 val_del(Key *k, const char *n) {
     return 0;
 }
 static void key_drop(Key *k) { // Key còn có thể nằm trong handle đang mở: chỉ đánh dấu, không free
+    reg_epoch++;
     while (k->child) key_drop(k->child);
     for (Val *v = k->vals, *n; v; v = n) { n = v->next; free(v->name); free(v->data); free(v); }
     k->vals = NULL; k->dead = true;
@@ -84,35 +100,78 @@ static void key_kill(Key *k) {
 // ---- nhật ký ----
 typedef struct { u32 size, crc; u8 op, pad[3]; u32 type, path, name, data; } LogHead; // size: cả bản ghi. path, name, data: số byte theo sau
 enum { LOG_BIG = 1 << 20 };
+_Static_assert(sizeof(LogHead) == 28, "vigil.reglog");
+#ifdef VIGIL_SVC_RUST
+extern u32 vsvc_reg_size(u32, u32, u32);
+#else
+static u32 vsvc_reg_size(u32 path, u32 name, u32 data) {
+    u64 total = sizeof(LogHead) + (u64)path + name + data;
+    return total <= (64u << 20) ? (u32)total : 0;
+}
+#endif
 static int log_fd = -1; static u64 log_pos;
 static bool log_lock(int type, off_t at, bool wait) { struct flock l = { .l_type = (short)type, .l_whence = SEEK_SET, .l_start = (off_t)1 << 40 | at, .l_len = 1 }; int r; do r = fcntl(log_fd, wait ? F_OFD_SETLKW : F_OFD_SETLK, &l); while (r && errno == EINTR); return !r; }
 static Key *key_by_path(const char *p, bool make) { for (int i = 0; i < 8; i++) { size_t n = strlen(hive[i].name); if (!strncmp(p, hive[i].name, n) && (!p[n] || p[n] == '\\')) return p[n] ? key_walk(&hive[i], p + n + 1, make, NULL) : &hive[i]; } return NULL; }
-static void log_apply(const LogHead *h, const char *b) {
+static bool log_apply(const LogHead *h, const char *b) {
     char *path = strndup(b, h->path), *name = strndup(b + h->path, h->name); const u8 *data = (const u8 *)b + h->path + h->name; Key *k;
+    if (!path || !name) { free(path); free(name); return false; }
+    bool ok = true;
     if (h->op == 1) { if ((k = key_by_path(path, true)) && h->type) k->vol = true; }
     else if (h->op == 2) { if ((k = key_by_path(path, false)) && k->up) { key_kill(k); reg_changed(k->up); } }
-    else if (h->op == 3) { if ((k = key_by_path(path, true))) { val_set(k, name, h->type, data, h->data); reg_changed(k); } }
+    else if (h->op == 3) { if ((k = key_by_path(path, true))) { ok = val_set(k, name, h->type, data, h->data); if (ok) reg_changed(k); } }
     else if (h->op == 4) { if ((k = key_by_path(path, false))) { val_del(k, name); reg_changed(k); } }
     free(path); free(name);
+    return ok;
 }
-static void log_read(void) { // đọc phần mới từ log_pos; dừng ở bản ghi hỏng đầu tiên
+// false: không được cắt đuôi hay nén tệp khi thiếu RAM, lỗi đọc hoặc vượt trần.
+static bool log_read(void) {
     struct stat st;
-    if (log_fd < 0 || fstat(log_fd, &st) || (u64)st.st_size <= log_pos) return;
-    size_t n = (size_t)((u64)st.st_size - log_pos), at = 0; char *b = malloc(n + 1);
-    if (!b) return;
-    ssize_t got = pread(log_fd, b, n, (off_t)log_pos); if (got < 0) got = 0;
-    bool was = reg_replay; reg_replay = true;
-    for (LogHead h; at + sizeof h <= (size_t)got; at += h.size) {
+    if (log_fd < 0 || fstat(log_fd, &st)) return false;
+    u64 end = (u64)st.st_size;
+    if (end <= log_pos) return end == log_pos;
+    size_t cap = end - log_pos < 65536 ? (size_t)(end - log_pos) : 65536;
+    char *b = malloc(cap);
+    if (!b) return false;
+    bool was = reg_replay, ok = true;
+    reg_replay = true;
+    size_t at = 0, used = 0, need = sizeof(LogHead);
+    while (end - log_pos >= need) {
+        if (used - at < need) {
+            used -= at;
+            if (at && used) memmove(b, b + at, used);
+            at = 0;
+            if (cap < need) {
+                char *p = realloc(b, need);
+                if (!p) { ok = false; break; }
+                b = p; cap = need;
+            }
+            size_t n = cap - used;
+            if (n > 65536) n = 65536;
+            if (n > end - log_pos - used) n = (size_t)(end - log_pos - used);
+            ssize_t got = pread(log_fd, b + used, n, (off_t)(log_pos + used));
+            if (got < 0 && errno == EINTR) continue;
+            if (got <= 0) { ok = false; break; }
+            used += (size_t)got;
+            continue;
+        }
+        LogHead h;
         memcpy(&h, b + at, sizeof h);
-        if (h.size < sizeof h || h.size > (size_t)got - at || (u64)h.path + h.name + h.data + sizeof h != h.size || crc32_of(0, b + at + 8, h.size - 8) != h.crc) break;
-        log_apply(&h, b + at + sizeof h);
+        u32 size = vsvc_reg_size(h.path, h.name, h.data);
+        if (!size) { ok = false; break; }
+        if (h.size != size) break;
+        if (used - at < size) { need = size; continue; }
+        if (crc32_of(0, b + at + 8, size - 8) != h.crc) break;
+        if (!log_apply(&h, b + at + sizeof h)) { ok = false; break; }
+        at += size; log_pos += size; need = sizeof h;
     }
-    reg_replay = was; log_pos += at;
+    reg_replay = was;
     free(b);
+    return ok;
 }
 static u8 *log_record(u8 op, const char *path, const char *name, u32 type, const void *data, u32 size) {
     LogHead h = { 0, 0, op, { 0 }, type, (u32)strlen(path), name ? (u32)strlen(name) : 0, size };
-    h.size = (u32)sizeof h + h.path + h.name + size;
+    h.size = vsvc_reg_size(h.path, h.name, size);
+    if (!h.size) return NULL;
     u8 *b = malloc(h.size); if (!b) return NULL;
     memcpy(b + sizeof h, path, h.path); if (h.name) memcpy(b + sizeof h + h.path, name, h.name); if (size) memcpy(b + sizeof h + h.path + h.name, data, size);
     memcpy(b, &h, sizeof h); h.crc = crc32_of(0, b + 8, h.size - 8); memcpy(b, &h, sizeof h);
@@ -123,14 +182,16 @@ static void log_put(u8 op, Key *k, const char *name, u32 type, const void *data,
     if (log_fd < 0) return;
     if (key_path(k, path, sizeof path) >= sizeof path) return;
     u8 *b = log_record(op, path, name, type, data, size); if (!b) return;
-    log_lock(F_WRLCK, 0, true);
-    bool redo = !fstat(log_fd, &st) && (u64)st.st_size > log_pos;
+    if (!log_lock(F_WRLCK, 0, true)) { free(b); return; }
+    if (fstat(log_fd, &st) || (u64)st.st_size < log_pos) goto done;
+    bool redo = (u64)st.st_size > log_pos;
     if (redo) { // người khác vừa ghi: áp phần của họ trước, rồi áp lại phần của ta để bộ nhớ khớp với thứ tự trong tệp
-        log_read();
-        if (!fstat(log_fd, &st) && (u64)st.st_size > log_pos && ftruncate(log_fd, (off_t)log_pos)) {} // đuôi hỏng của một lần ghi dở
+        if (!log_read()) goto done;
+        if ((u64)st.st_size > log_pos && ftruncate(log_fd, (off_t)log_pos)) goto done;
     }
     u32 n = *(u32 *)b;
     if (pwrite(log_fd, b, n, (off_t)log_pos) == (ssize_t)n) { if (redo) log_read(); else log_pos += n; }
+done:
     log_lock(F_UNLCK, 0, false);
     free(b);
 }
@@ -253,26 +314,82 @@ static void reg_init(void) {
         if (!stat(p, &a) && !fstat(log_fd, &b) && a.st_ino == b.st_ino) break;
         close(log_fd); log_fd = -1;
     }
-    log_read(); reg_replay = false;
-    if (log_fd >= 0) { log_compact(p); log_lock(F_RDLCK, 1, false); }
+    bool complete = log_read(); reg_replay = false;
+    if (log_fd >= 0 && complete) { log_compact(p); log_lock(F_RDLCK, 1, false); }
     Key *k = key_walk(&hive[2], "SOFTWARE\\Microsoft\\Cryptography", true, NULL);
     if (!val_find(k, "MachineGuid")) { u8 g[16]; char t[40]; u16 w[40]; random_fill(g, 16); g[7] = (u8)((g[7] & 15) | 0x40); g[8] = (u8)((g[8] & 63) | 0x80); guid_text(g, t); t[37] = 0; a2w(t + 1, 36, w, 40); val_set(k, "MachineGuid", REG_SZ, w, 74); }
 }
 static void reg_lock(void) { static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, reg_init); LOCK(reg_mu); log_read(); }
 
 // ---- báo thay đổi: RegNotifyChangeKeyValue báo một lần rồi thôi ----
-typedef struct Watch { struct Watch *next; Key *k; bool tree; u64 event; } Watch;
-static Watch *watches; static bool watch_poll;
-static void reg_changed(Key *k) { // đang giữ reg_mu
+typedef struct Watch { struct Watch *next; Key *k; bool tree; u64 event, handle; } Watch;
+static Watch *watches;
+static u32 reg_watch_count;
+static int reg_notify_fd = -1, reg_stop_fd = -1;
+static void reg_notify(Key *k, u64 closed) { // đang giữ reg_mu
+    if (!watches) return;
     for (Watch **p = &watches; *p;) {
         Watch *w = *p; Key *q = k; if (w->tree) while (q && q != w->k) q = q->up;
-        if (q != w->k) { p = &w->next; continue; }
+        if (closed ? w->handle != closed : q != w->k) { p = &w->next; continue; }
+        reg_watch_count--;
         *p = w->next; signal_handle(w->event); handle_close(w->event); free(w);
     }
+    if (!watches && reg_stop_fd >= 0) {
+        uint64_t one = 1;
+        while (write(reg_stop_fd, &one, sizeof one) < 0 && errno == EINTR) {}
+    }
 }
+static void reg_changed(Key *k) { reg_notify(k, 0); }
 static void *watch_main(void *u) {
     extern void role_worker(void) __attribute__((weak)); if (role_worker) role_worker();
-    (void)u; for (;;) { nanosleep(&(struct timespec){ 0, 200000000 }, NULL); LOCK(reg_mu); if (watches) log_read(); UNLOCK(reg_mu); } return NULL; } // thay đổi do tiến trình khác: hỏi nhật ký 5 lần mỗi giây
+    (void)u;
+    struct pollfd fds[] = { { reg_notify_fd, POLLIN, 0 }, { reg_stop_fd, POLLIN, 0 } };
+    for (;;) {
+        int r = poll(fds, 2, -1);
+        if (r < 0 && errno == EINTR) continue;
+        char buf[4096];
+        uint64_t stop;
+        if (r > 0 && (fds[0].revents & POLLIN)) {
+            while (read(fds[0].fd, buf, sizeof buf) < 0 && errno == EINTR) {}
+        }
+        if (r > 0 && (fds[1].revents & POLLIN)) {
+            while (read(fds[1].fd, &stop, sizeof stop) < 0 && errno == EINTR) {}
+        }
+        LOCK(reg_mu);
+        if (watches) log_read();
+        if (!watches || r < 0 || ((fds[0].revents | fds[1].revents) & (POLLERR | POLLHUP | POLLNVAL))) {
+            close(reg_notify_fd); close(reg_stop_fd);
+            reg_notify_fd = reg_stop_fd = -1;
+            UNLOCK(reg_mu);
+            return NULL;
+        }
+        UNLOCK(reg_mu);
+    }
+}
+// reg_mu giữ cả lúc đăng ký và khi luồng cuối cùng trả hai fd.
+static bool reg_watch_start(void) {
+    if (log_fd < 0 || reg_notify_fd >= 0) return true;
+    char path[64];
+    snprintf(path, sizeof path, "/proc/self/fd/%d", log_fd);
+    reg_notify_fd = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
+    if (reg_notify_fd < 0) return false;
+    if (inotify_add_watch(reg_notify_fd, path, IN_MODIFY) >= 0) {
+        reg_stop_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        if (reg_stop_fd >= 0) {
+            pthread_t t;
+            pthread_attr_t a;
+            pthread_attr_init(&a);
+            pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+            pthread_attr_setstacksize(&a, 256 << 10);
+            int e = pthread_create(&t, &a, watch_main, NULL);
+            pthread_attr_destroy(&a);
+            if (!e) return true;
+            close(reg_stop_fd); reg_stop_fd = -1;
+        }
+    }
+    close(reg_notify_fd); reg_notify_fd = -1;
+    return false;
+}
 
 // ---- handle và các hàm Reg* ----
 static Key *key_of(u64 h, Obj **hold, Key **alt) { // đang giữ reg_mu
@@ -283,8 +400,19 @@ static Key *key_of(u64 h, Obj **hold, Key **alt) { // đang giữ reg_mu
     *hold = &o->o; if (alt) *alt = o->alt && !o->alt->dead ? o->alt : NULL;
     return o->k;
 }
-static void keyobj_free(Obj *o) { free(o); }
-static u64 keyobj_new(Key *k, Key *alt) { KeyObj *o = calloc(1, sizeof *o); obj_init(&o->o, OBJ_KEY, keyobj_free); o->k = k; o->alt = alt; return handle_new(&o->o); }
+static void keyobj_free(Obj *o) {
+    RegHint *hint = ((KeyObj *)o)->hint;
+    if (hint) { free(hint); atomic_fetch_sub(&reg_hints, 1); }
+    free(o);
+}
+static u64 keyobj_new(Key *k, Key *alt) {
+    KeyObj *o = calloc(1, sizeof *o);
+    if (!o) return 0;
+    obj_init(&o->o, OBJ_KEY, keyobj_free); o->k = k; o->alt = alt;
+    u64 h = handle_new(&o->o);
+    if (!h) obj_put(&o->o);
+    return h;
+}
 #define REG_BEGIN(k, h) Obj *hold; Key *alt UNUSED; reg_lock(); Key *k = key_of(h, &hold, &alt); u32 rc = k ? k->dead ? 1018 : 0 : E_HANDLE
 #define REG_END() do { UNLOCK(reg_mu); obj_put(hold); return rc; } while (0)
 static Key *walk2(Key *k, Key **alt, const char *p) { Key *a = k ? key_walk(k, p, false, NULL) : NULL, *b = *alt ? key_walk(*alt, p, false, NULL) : NULL; if (!a) { a = b; b = NULL; } *alt = b; return a; } // tìm ở cả hai nhánh của HKCR
@@ -339,7 +467,7 @@ static u32 reg_open(u64 h, const char *path, bool make, bool vol, u32 sam, u64 *
         path = wow_path(k, path, sam, wow, sizeof wow);
         Key *a2 = alt, *t = walk2(k, &a2, path);
         if (!t && make) { t = key_walk(k, path, true, &made); if (made && vol && !t->vol) { t->vol = true; log_put(1, t, NULL, 1, NULL, 0); } }
-        if (!t) rc = E_NOFILE; else { *out = keyobj_new(t, a2); if (disp) *disp = made ? 1 : 2; }
+        if (!t) rc = E_NOFILE; else { *out = keyobj_new(t, a2); if (!*out) rc = E_MEMORY; else if (disp) *disp = made ? 1 : 2; }
     }
     if (rc && out) *out = 0;
     REG_END();
@@ -352,18 +480,39 @@ AW(RegOpenKeyTransacted) { STR(p, 1); return reg_open(arg(c, 0), p, false, false
 AW(RegCreateKeyTransacted) { STR(p, 1); return p ? reg_open(arg(c, 0), p, true, U32(4) & 1, U32(5), P(u64, 7), P(u32, 8)) : E_PARAM; }
 F(RegOpenCurrentUser) { return reg_open(0x80000001u, "", false, false, 0, P(u64, 1), NULL); }
 F(RegOpenUserClassesRoot) { return reg_open(0x80000000u, "", false, false, 0, P(u64, 3), NULL); }
-F(RegCloseKey) { u64 h = arg(c, 0); if ((u32)h - 0x80000000u < 8) return 0; Obj *o = handle_get(h, OBJ_KEY); if (!o) return E_HANDLE; obj_put(o); handle_close(h); return 0; }
+F(RegCloseKey) {
+    u64 h = arg(c, 0);
+    if ((u32)h - 0x80000000u < 8) return 0;
+    Obj *o = handle_get(h, OBJ_KEY);
+    if (!o) return E_HANDLE;
+    LOCK(reg_mu);
+    if (handle_close(h)) reg_notify(NULL, h);
+    UNLOCK(reg_mu);
+    obj_put(o);
+    return 0;
+}
 F(RegFlushKey) { reg_lock(); if (log_fd >= 0) fdatasync(log_fd); UNLOCK(reg_mu); return 0; }
 F(RegNotifyChangeKeyValue) { // (khóa, cả cây, lọc, event, không chờ)
     u64 ev = arg(c, 3), dup = 0; Obj *own = NULL; bool async = U32(4);
     extern Obj *event_new(bool manual, bool set);
     if (async) { Obj *o = handle_get(ev, OBJ_ANY); if (!o) return E_HANDLE; if (!(dup = handle_new(o))) { obj_put(o); return E_MEMORY; } }
-    else { own = event_new(true, false); dup = handle_new(obj_ref(own)); }
+    else {
+        own = event_new(true, false);
+        if (!own) return E_MEMORY;
+        dup = handle_new(obj_ref(own));
+        if (!dup) { obj_put(own); obj_put(own); return E_MEMORY; }
+    }
     REG_BEGIN(k, arg(c, 0));
     if (!rc) {
-        Watch *w = calloc(1, sizeof *w); *w = (Watch){ watches, k, U32(1), dup }; watches = w;
-        if (!watch_poll && log_fd >= 0) { pthread_t t; pthread_attr_t a; watch_poll = true; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 256 << 10); pthread_create(&t, &a, watch_main, NULL); pthread_attr_destroy(&a); }
-    } else handle_close(dup);
+        Watch *w = reg_watch_count < 65536 ? malloc(sizeof *w) : NULL;
+        if (!w || !reg_watch_start()) { free(w); rc = E_MEMORY; }
+        else {
+            *w = (Watch){ watches, k, U32(1), dup, arg(c, 0) }; watches = w;
+            reg_watch_count++;
+            log_read(); // không bỏ sót thay đổi giữa lần đọc đầu và lúc gắn inotify
+        }
+    }
+    if (rc) handle_close(dup);
     UNLOCK(reg_mu); obj_put(hold);
     if (own) { if (!rc) wait_objs(1, &own, false, -1, false); obj_put(own); }
     return rc;
@@ -383,9 +532,27 @@ static u32 val_out(const Val *v, u32 *type, void *out, u32 *cb, bool w) {
     if (is_text(v->type) && !w) enc8((u16 *)v->data, v->size / 2, out, cap, NULL, NULL); else memcpy(out, v->data, need);
     return 0;
 }
+static Val *reg_query(Obj *hold, Key *k, Key *alt, const char *name) {
+    if (!hold || alt || !opt_on(OPT_NT_REG)) return find2(k, alt, name);
+    KeyObj *o = (KeyObj *)hold;
+    RegHint *hint = o->hint;
+    if (hint && hint->epoch == reg_epoch && !strcmp(hint->last->name, name ? name : "")) {
+        if (cs_samples) opt_count(OPT_NT_REG, 0);
+        return hint->last;
+    }
+    Val *v = val_find(k, name);
+    if (!v) return NULL;
+    // Chỉ reg_mu cấp thêm, luồng đóng handle chỉ giảm số đang dùng.
+    if (!hint && atomic_load(&reg_hints) < 4096) {
+        o->hint = hint = malloc(sizeof *hint);
+        if (hint) atomic_fetch_add(&reg_hints, 1);
+    }
+    if (hint) *hint = (RegHint){ v, reg_epoch };
+    return v;
+}
 AW(RegQueryValueEx) {
     STR(n, 1); REG_BEGIN(k, arg(c, 0));
-    if (!rc) { Val *v = find2(k, alt, n); rc = v ? val_out(v, P(u32, 3), P(void, 4), P(u32, 5), w) : E_NOFILE; }
+    if (!rc) { Val *v = reg_query(hold, k, alt, n); rc = v ? val_out(v, P(u32, 3), P(void, 4), P(u32, 5), w) : E_NOFILE; }
     REG_END();
 }
 AW(RegQueryValue) { STR(p, 1); REG_BEGIN(k, arg(c, 0)); char wow[PMAX]; if (!rc) { Key *t = walk2(k, &alt, wow_path(k, p, 0, wow, sizeof wow)); Val *v = t ? find2(t, alt, NULL) : NULL; rc = v ? val_out(v, NULL, P(void, 2), P(u32, 3), w) : E_NOFILE; } REG_END(); }
@@ -410,9 +577,17 @@ AW(RegGetValue) {
 }
 static u32 reg_store(Key *k, const char *name, u32 type, const void *data, u32 size, bool w) {
     if (!data && size) return E_NOACCESS;
-    if (is_text(type) && !w) { size_t n = dec8(data, size, NULL, 0, NULL, NULL); u16 *t = malloc(n * 2 + 2); dec8(data, size, t, n, NULL, NULL); val_set(k, name, type, t, (u32)n * 2); free(t); }
-    else val_set(k, name, type, data, size);
-    return 0;
+    size_t len = name ? strlen(name) : 0;
+    if (len > UINT32_MAX || !vsvc_reg_size(PMAX, (u32)len, size)) return E_MEMORY;
+    if (!is_text(type) || w) return val_set(k, name, type, data, size) ? 0 : E_MEMORY;
+    size_t n = dec8(data, size, NULL, 0, NULL, NULL);
+    if (n > UINT32_MAX / 2 || !vsvc_reg_size(PMAX, (u32)len, (u32)n * 2)) return E_MEMORY;
+    u16 *t = malloc(n * 2 + 2);
+    if (!t) return E_MEMORY;
+    dec8(data, size, t, n, NULL, NULL);
+    bool ok = val_set(k, name, type, t, (u32)n * 2);
+    free(t);
+    return ok ? 0 : E_MEMORY;
 }
 AW(RegSetValueEx) { STR(n, 1); REG_BEGIN(k, arg(c, 0)); if (!rc) rc = reg_store(k, n, U32(3), P(void, 4), U32(5), w); REG_END(); }
 AW(RegSetKeyValue) { STR(p, 1); STR(n, 2); REG_BEGIN(k, arg(c, 0)); char wow[PMAX]; if (!rc) rc = reg_store(key_walk(k, wow_path(k, p, 0, wow, sizeof wow), true, NULL), n, U32(3), P(void, 4), U32(5), w); REG_END(); }

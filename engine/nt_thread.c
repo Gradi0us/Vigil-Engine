@@ -545,6 +545,7 @@ static const char *obj_name(Cpu *c, int i, bool wide, char *buf) {
 }
 // Gắn tên và lấy handle. Trùng tên cùng loại: trả đối tượng đang có và báo ERROR_ALREADY_EXISTS
 extern Obj *sync_handle(Cpu *, u64, int, u32);
+extern int sync_group(Cpu *, const u64 *, Obj **, int);
 extern u64 handle_new_access(Obj *, u32);
 static u64 publish_access(Cpu *c, Obj *o, const char *name, u32 access) {
     if (name && strchr(name + (!strncmp(name, "Local\\", 6) ? 6 : !strncmp(name, "Global\\", 7) ? 7 : 0), '\\')) {
@@ -666,7 +667,8 @@ API(ReleaseSemaphore) {
 static u32 wait_handles(Cpu *c, int n, const u64 *h, bool all, i64 deadline, bool alertable) {
     Obj *o[MAX_WAIT]; u32 r = WAIT_FAILED; int got = 0;
     if (n < 1 || n > 64) { set_err(c, ERR_PARAM); return r; }
-    while (got < n && (o[got] = sync_handle(c, h[got], OBJ_ANY, 0x100000))) got++;
+    if (n > 1 && opt_on(OPT_NT_WAIT)) got = sync_group(c, h, o, n);
+    else while (got < n && (o[got] = sync_handle(c, h[got], OBJ_ANY, 0x100000))) got++;
     if (got == n) {
         // Hai handle khác số vẫn có thể trỏ tới cùng đối tượng.
         if (all && n > 1) for (int i = 1; i < n; i++) for (int j = 0; j < i; j++)
@@ -1861,21 +1863,28 @@ static void lot_remove(struct Lot *l, Parked *p) {
     *(p->prev ? &p->prev->next : &l->head) = p->next; *(p->next ? &p->next->prev : &l->tail) = p->prev;
     atomic_fetch_sub(&l->n, 1);
 }
+static inline u64 address_load(const void *a, size_t n) {
+    switch (n) {
+    case 1: return atomic_load((const _Atomic u8 *)a);
+    case 2: return atomic_load((const _Atomic u16 *)a);
+    case 4: return atomic_load((const _Atomic u32 *)a);
+    default: return atomic_load((const _Atomic u64 *)a);
+    }
+}
 static bool address_wait(Cpu *c, const void *a, const void *cmp, size_t n, i64 deadline) {
     wait_note(WR_ADDR, 1);
     struct Lot *l = lot_of((u64)a); Parked p = { .addr = (u64)a, .measure = measure_wait12 && self && self->id == 0x100 };
-    u64 want = 0, have = 0;
+    u64 want = 0;
     memcpy(&want, cmp, n);
     if (checkpoint(cur())) return false;
+    // Chỉ kết thúc sớm khi đã khác. Nếu bằng vẫn đăng ký rồi đọc lại để không mất wake.
+    if (opt_on(OPT_NT_ADDR) && !((u64)a & (n - 1)) && address_load(a, n) != want) {
+        if (cs_samples) opt_count(OPT_NT_ADDR, 0);
+        return true;
+    }
     atomic_fetch_add(&l->n, 1); // trước khi đọc *a, để người ghi xong rồi gọi sẽ thấy mình
     lock(&l->l);
-    switch (n) {
-    case 1: have = atomic_load((const _Atomic u8 *)a); break;
-    case 2: have = atomic_load((const _Atomic u16 *)a); break;
-    case 4: have = atomic_load((const _Atomic u32 *)a); break;
-    default: have = atomic_load((const _Atomic u64 *)a);
-    }
-    if (have != want) { atomic_fetch_sub(&l->n, 1); unlock(&l->l); return true; }
+    if (address_load(a, n) != want) { atomic_fetch_sub(&l->n, 1); unlock(&l->l); return true; }
     i64 start = p.measure ? now_ns() : 0;
     p.prev = l->tail; *(l->tail ? &l->tail->next : &l->head) = &p; l->tail = &p;
     unlock(&l->l);

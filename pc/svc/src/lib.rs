@@ -3,6 +3,27 @@
 
 const MAX: usize = 256;
 
+// Kích thước bản ghi registry trên đĩa. Chỉ truyền số qua FFI.
+#[no_mangle]
+pub extern "C" fn vsvc_reg_size(path: u32, name: u32, data: u32) -> u32 {
+    28u32.checked_add(path)
+        .and_then(|n| n.checked_add(name))
+        .and_then(|n| n.checked_add(data))
+        .filter(|&n| n <= 64 << 20)
+        .unwrap_or(0)
+}
+
+#[test]
+fn registry_lengths() {
+    assert_eq!(vsvc_reg_size(0, 0, 0), 28);
+    assert_eq!(vsvc_reg_size(4, 3, 1), 36);
+    assert_eq!(vsvc_reg_size(0, 0, (64 << 20) - 28), 64 << 20);
+    assert_eq!(vsvc_reg_size(1, 0, (64 << 20) - 28), 0);
+    assert_eq!(vsvc_reg_size(u32::MAX, 1, 1), 0);
+    assert_eq!(vsvc_reg_size(1, u32::MAX, 1), 0);
+    assert_eq!(vsvc_reg_size(1, 1, u32::MAX), 0);
+}
+
 // Duyệt sâu không đệ quy. Mỗi hàng là tập chỉ số dịch vụ cần chạy trước.
 fn plan(rows: &[[u64; 4]], out: &mut [u16]) -> u32 {
     let mut color = [0u8; MAX];

@@ -23,6 +23,13 @@ W32     = tusua_32 loader_32 ordinal_32 d2d_32 sys_32 sec_32 dichvu_32 dichvu_sc
 
 all: $(OUT)/vigil-run
 
+.PHONY: nhan
+nhan: $(OUT)/vigil-run $(OUT)/guest/nhan.exe
+	python3 -B tests/nhan.py $^
+
+$(OUT)/guest/nhan.exe: tests/nhan.c | $(OUT)/guest
+	$(WCC) -std=gnu11 -O2 -Wall -Wextra -static -o $@ $< -ladvapi32 -lsynchronization
+
 INTERP_SRC = tests/interpolation.c nt_d3dc.c d3d_sm5.c d3d_dxil.c d3d_spvopt.c
 .PHONY: interpolation interpolation-val
 interpolation: $(OUT)/interpolation
@@ -55,10 +62,10 @@ $(OUT)/x64/pe.o $(OUT)/arm64/pe.o $(OUT)/x64/nt_dichvu.o $(OUT)/arm64/nt_dichvu.
 $(OUT)/x64/pe.o $(OUT)/arm64/pe.o: FLAGS += -Dnative_stub=svc_native_stub
 $(OUT)/x64/nt_dichvu.o $(OUT)/arm64/nt_dichvu.o: FLAGS += -DVIGIL_SVC_BACKENDS
 ifneq ($(SVC_X64),)
-$(OUT)/x64/nt_dichvu.o: FLAGS += -DVIGIL_SVC_RUST
+$(OUT)/x64/nt_dichvu.o $(OUT)/x64/nt_core.o: FLAGS += -DVIGIL_SVC_RUST
 endif
 ifneq ($(SVC_ARM),)
-$(OUT)/arm64/nt_dichvu.o: FLAGS += -DVIGIL_SVC_RUST
+$(OUT)/arm64/nt_dichvu.o $(OUT)/arm64/nt_core.o: FLAGS += -DVIGIL_SVC_RUST
 endif
 $(OUT)/vigil-run: $(X64) $(SVC_X64)
 	$(CC) -o $@ $^ -lm -lpthread -ldl $(LDX)
