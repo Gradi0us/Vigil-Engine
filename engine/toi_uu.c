@@ -134,6 +134,11 @@ __attribute__((constructor)) void opt_init(void) {
     if (!cs_samples && stats && *stats && strcmp(stats, "0"))
         cs_samples = (calloc)(CS_BUCKETS + CS_PROBES, sizeof *cs_samples);
     lock_trace = cs_samples && stats && !strcmp(stats, "1");
+    opt_unit(OPT_MEM_RESIDENT, "byte trả");
+    opt_unit(OPT_MEM_BC_BACK, "byte lưu");
+    opt_unit(OPT_MEM_RT_POOL, "byte dùng lỗ cũ");
+    opt_unit(OPT_GPU_RT_LIST, "ảnh giới hạn view");
+    opt_unit(OPT_MEM_VRAM_LOG, "lần đo");
     opt_unit(OPT_MEM_UP_PATCH, "byte chép bớt");
     opt_unit(OPT_MEM_BC_MIP, "byte chưa cấp khi huỷ ảnh");
     opt_unit(OPT_MEM_BC_STAGE, "byte vùng tạm bớt cấp");

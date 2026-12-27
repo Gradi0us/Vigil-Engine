@@ -3,6 +3,7 @@
 // Chạy: VK_DRIVER_FILES=.../lvp_icd.json /tmp/bc_thu [do]      "do": đo thời gian và bộ nhớ
 #include "../d3d_bc.c" // cần vài hàm trong của nó để thử bộ nén ASTC mà không cần GPU đọc được ASTC
 #include "../toi_uu.h"
+#include "../d3d_vram.h"
 #include <math.h>
 #include <time.h>
 #include <unistd.h>
@@ -663,6 +664,21 @@ static void file_test(void) {
     file_written=file_limit-sizeof data+1;
     ok(!spill_once(&s) && s.raw && !s.filed && !s.cold,"quá trần ghi vẫn giữ buffer gốc");
     file_written=bytes;
+    u8 before = vg_opt[OPT_MEM_BC_BACK];
+    vg_opt[OPT_MEM_BC_BACK] = 1;
+    backing = &s;
+    pin_bc(&s, a);
+    ok(!backing && !s.retired, "ghi lệnh mới hủy ghi nền");
+    bc_retire(a);
+    ok(s.retired && !s.pins && s.raw && !s.filed, "chỉ ấn định tuổi khi hết lệnh");
+    backing = &s;
+    for (size_t j = 0; j < sizeof data; j++) data[j] = (u8)(j * 13);
+    void *map = back_file(NULL, sizeof data);
+    ok(map != MAP_FAILED && !memcmp(map, data, sizeof data), "bản BC nền giữ nguyên từng byte");
+    if (map != MAP_FAILED) munmap(map, sizeof data);
+    backing = NULL;
+    ok(back_file(NULL, sizeof data) == MAP_FAILED, "không dùng lại con trỏ đã hủy");
+    vg_opt[OPT_MEM_BC_BACK] = before;
     atomic_store(&file_active,false);
 }
 static void cold_test(void) {
@@ -764,6 +780,34 @@ done:
     gfx_finish(g);
     return good;
 }
+static void target_test(void) {
+    VkImageCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
+        .format = VK_FORMAT_R8G8B8A8_UNORM, .extent = {1024,1024,1}, .mipLevels = 1,
+        .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT };
+    u8 before = vg_opt[OPT_MEM_RT_POOL];
+    vg_opt[OPT_MEM_RT_POOL] = 1;
+    for (int j = 0; j < 2; j++) {
+        VkImage image = VK_NULL_HANDLE;
+        if (d->vkCreateImage(d->h, &ci, NULL, &image)) { ok(false, "tạo đích màu"); break; }
+        VkMemoryDedicatedRequirements ded = { .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS };
+        VkMemoryRequirements2 req = { .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, .pNext = &ded };
+        VkImageMemoryRequirementsInfo2 info = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2, NULL, image };
+        d->vkGetImageMemoryRequirements2(d->h, &info, &req);
+        GpuMem m = {0};
+        if (vram_pool(true, ded.requiresDedicatedAllocation)) {
+            bool got = gpu_target(d, &req.memoryRequirements, true, image, &m);
+            ok(got, "cấp lại đích màu");
+            if (got) {
+                VkBindImageMemoryInfo bind = { VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO, NULL, image, m.mem, m.off };
+                ok(!(m.off % req.memoryRequirements.alignment) &&
+                   !d->vkBindImageMemory2(d->h, 1, &bind), "gắn đúng căn lề");
+            }
+        }
+        d->vkDestroyImage(d->h, image, NULL);
+        if (m.block) gpu_free(d, &m);
+    }
+    vg_opt[OPT_MEM_RT_POOL] = before;
+}
 static void stream_test(void) {
     u8 before = vg_opt[OPT_MEM_BC_MIP], patch = vg_opt[OPT_MEM_UP_PATCH];
     vg_opt[OPT_MEM_BC_MIP] = vg_opt[OPT_MEM_UP_PATCH] = 1;
@@ -815,7 +859,7 @@ static void config_test(void) {
         bool def, live;
         const char *name;
         opt_info(k, &name, &def, &live);
-        ok(!def && !live && !opt_on(k) && opt_find(name) == k, "GPU v2 chỉ bật riêng lúc khởi động");
+        ok(!def && !live && !opt_on(k) && opt_find(name) == k, "GPU v2/v3 chỉ bật riêng lúc khởi động");
     }
     char cold[] = "gpu.bcnguoi=1", reset[] = "tat";
     opt_live(cold); ok(opt_on(OPT_GPU_BC_COLD), "bật BC nguội riêng");
@@ -877,7 +921,7 @@ int main(int n, char **a) {
         if (*part != '0' && (d->bc || dv != d)) { puts("HỎNG  chưa cài lớp mở BC"); return 2; }
         if (*part == '2') {
             ok(!opt_on(OPT_GPU_BC_COLD), "mặc định tắt BC nguội");
-            astc(); cheap_quality(); levels(); normal_candidate(); cold_test(); file_test();
+            astc(); cheap_quality(); levels(); normal_candidate(); cold_test(); file_test(); target_test();
             copy_levels(); cube_levels(false); cube_levels(true); copy_levels();
             vg_opt[OPT_GPU_BC_COLD] = 0;
             ok(upload12(ASTC6),"D3D12 upload 6x6");

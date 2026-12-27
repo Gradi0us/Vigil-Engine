@@ -6,6 +6,8 @@
 #include "d3d_bc.h"
 #include "toi_uu.h"
 #include "d3d_stream.h"
+#include "bo_nho_gpu.h"
+#include <time.h>
 #include "bo_nho.h"
 #include <pthread.h>
 #include <stdatomic.h>
@@ -1357,7 +1359,7 @@ enum { PLAIN, ASTC4, EAC, ASTC6, ASTC_OLD, ASTC5, ASTC8, CODECS };
 static u32 block_side(int codec) { return codec == ASTC8 ? 8 : codec == ASTC6 ? 6 : codec == ASTC5 ? 5 : 4; }
 enum { NKIND = 10, LANES = 4, PLAIN_N = 16 << 20, RAW_N = 4 << 20 }; // vùng tạm: phần đã mở, rồi phần khối gốc (cho UINT -> BC)
 typedef struct { VkBuffer h; GpuMem mem; } MipRaw;
-typedef struct Soft { MipRaw *parts; struct Soft *next; VkImage h; VkFormat bc, vk; u32 w, he, de, mips, layers, bb, tb; bool d3; u8 codec; _Atomic bool used, raw_ok; VkBuffer raw; GpuMem rm; u8 *cold; bool spill, filed; u32 pins; u64 at[16], one; i64 held; u8 kind; } Soft;
+typedef struct Soft { MipRaw *parts; struct Soft *next; VkImage h; VkFormat bc, vk; u32 w, he, de, mips, layers, bb, tb; bool d3; u8 codec; _Atomic bool used, raw_ok; VkBuffer raw; GpuMem rm; u8 *cold; bool spill, filed; u64 retired; u32 pins; u64 at[16], one; i64 held; u8 kind; } Soft;
 static Soft *soft[1024]; static pthread_rwlock_t soft_mu = PTHREAD_RWLOCK_INITIALIZER;
 typedef struct ScratchPin { struct ScratchPin *next; VkCommandBuffer cb; } ScratchPin;
 typedef struct { VkBuffer h; GpuMem m; u64 va; u32 plain, raw; ScratchPin *pins; bool pinned; } Scratch;
@@ -1600,8 +1602,16 @@ static unsigned pin_slot(VkCommandBuffer cb) { return ((uintptr_t)cb >> 4) & 255
 static _Atomic bool file_active;
 static _Atomic u64 file_live, file_peak, file_written, file_fail;
 static const u64 file_limit = 2ull << 30;
+static Soft *backing; // file_mu bảo vệ con trỏ này đến khi hủy ảnh hoặc ghi lệnh mới.
+static u64 back_time(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (u64)ts.tv_sec * 1000000000ull + ts.tv_nsec;
+}
 static void pin_bc(Soft *s, VkCommandBuffer cb) {
     if (!s || !s->spill) return;
+    if (backing == s) backing = NULL;
+    s->retired = 0;
     Pin **head = &pins[pin_slot(cb)];
     for (Pin *p = *head; p; p = p->next) if (p->cb == cb && p->s == s) return;
     Pin *p = malloc(sizeof *p);
@@ -1625,10 +1635,17 @@ static void forget_bc(Soft *s) {
 static void *file_copy(int fd, const u8 *src, size_t n) {
     // Một số vùng GPU ánh xạ không dùng trực tiếp làm nguồn write được.
     size_t pos = 0;
-    u8 *tmp = NULL;
+    u8 *tmp = src ? NULL : malloc(65536);
+    if (!src && !tmp) return MAP_FAILED;
     while (pos < n) {
         size_t len = tmp ? MIN(n-pos, (size_t)65536) : n-pos;
-        if (tmp) memcpy(tmp, src + pos, len);
+        if (!src) {
+            // Không giữ khóa trong khi ghi ra ổ.
+            pthread_mutex_lock(&file_mu);
+            if (!backing) { pthread_mutex_unlock(&file_mu); free(tmp); return MAP_FAILED; }
+            memcpy(tmp, (const u8 *)backing->rm.map + pos, len);
+            pthread_mutex_unlock(&file_mu);
+        } else if (tmp) memcpy(tmp, src + pos, len);
         ssize_t w = write(fd, tmp ? tmp : src + pos, len);
         if (w < 0 && errno == EFAULT && !tmp && (tmp = malloc(65536))) continue;
         if (w < 0 && errno == EINTR) continue;
@@ -1642,29 +1659,24 @@ static void *file_copy(int fd, const u8 *src, size_t n) {
     if (fdatasync(fd)) return MAP_FAILED;
     return (mmap)(NULL, n, PROT_READ, MAP_SHARED, fd, 0);
 }
-static bool spill_once(Soft *s) {
-    u64 n = s->one * s->layers;
-    if (!s->raw || !s->raw_ok || !s->rm.map || !n || n > file_limit - file_written) return false;
-    if (!s->rm.coherent) {
-        VkMappedMemoryRange r = SB(VkMappedMemoryRange, MAPPED_MEMORY_RANGE,
-            .memory=s->rm.mem, .offset=s->rm.off, .size=s->rm.size);
-        if (dv->vkInvalidateMappedMemoryRanges(dv->h, 1, &r)) return false;
-    }
+static void *back_file(const u8 *src, u64 n) {
     const char *dir = getenv("TMPDIR");
     if (!dir || !*dir) dir = "/tmp";
     char path[4096];
     int len = snprintf(path, sizeof path, "%s/vigil-bc-XXXXXX", dir);
     struct statvfs st;
     if (len < 0 || (size_t)len >= sizeof path || statvfs(dir, &st) ||
-        (u64)st.f_bavail * st.f_frsize < n + (128ull << 20)) return false;
+        (u64)st.f_bavail * st.f_frsize < n + (128ull << 20)) return MAP_FAILED;
     int fd = mkstemp(path);
-    if (fd < 0) return false;
+    if (fd < 0) return MAP_FAILED;
     void *map = MAP_FAILED;
     int rc;
     do { rc = unlink(path); } while (rc && errno == EINTR);
-    if (!rc) map = file_copy(fd, s->rm.map, n);
+    if (!rc) map = file_copy(fd, src, n);
     close(fd);
-    if (map == MAP_FAILED) return false;
+    return map;
+}
+static void back_install(Soft *s, void *map, u64 n) {
     madvise(map, n, MADV_DONTNEED);
     s->cold = map;
     s->filed = true;
@@ -1673,9 +1685,28 @@ static bool spill_once(Soft *s) {
     dv->vkDestroyBuffer(dv->h, s->raw, NULL);
     s->raw = VK_NULL_HANDLE;
     gpu_free(dv, &s->rm);
+    s->spill = false;
+}
+static bool back_ready(Soft *s) {
+    u64 n = s->one * s->layers;
+    if (!s->raw || !s->raw_ok || !s->rm.map || !n || n > file_limit - file_written) return false;
+    if (!s->rm.coherent) {
+        VkMappedMemoryRange r = SB(VkMappedMemoryRange, MAPPED_MEMORY_RANGE,
+            .memory=s->rm.mem, .offset=s->rm.off, .size=s->rm.size);
+        if (dv->vkInvalidateMappedMemoryRanges(dv->h, 1, &r)) return false;
+    }
+    return true;
+}
+static bool spill_once(Soft *s) {
+    if (!back_ready(s)) return false;
+    u64 n = s->one * s->layers;
+    void *map = back_file(s->rm.map, n);
+    if (map == MAP_FAILED) return false;
+    back_install(s, map, n);
     opt_count(OPT_GPU_BC_FILE, n);
     return true;
 }
+#include "d3d_back.inc"
 void bc_retire(VkCommandBuffer cb) {
     if (atomic_load(&ram_stats) || opt_on(OPT_GPU_SMOOTH)) load_retire(cb);
     if (opt_on(OPT_MEM_DYNAMIC)) scratch_retire(cb);
@@ -1688,7 +1719,9 @@ void bc_retire(VkCommandBuffer cb) {
         *q = p->next;
         Soft *s = p->s;
         free(p);
-        if (!--s->pins && s->spill && s->used && opt_on(OPT_GPU_BC_FILE)) {
+        if (--s->pins || !s->spill || !s->used) continue;
+        if (opt_on(OPT_MEM_BC_BACK)) s->retired = back_time();
+        else if (opt_on(OPT_GPU_BC_FILE)) {
             s->spill = false;
             if (!spill_once(s)) atomic_fetch_add(&file_fail, 1);
         }
@@ -2042,7 +2075,7 @@ VkResult bc_initial(Dev *d, const VkImageCreateInfo *i, VkImage *out, bool fixed
     return create_bc(d->h, i, NULL, out, fixed, init, false);
 }
 VkResult bc_image12(Dev *d, const VkImageCreateInfo *i, VkImage *out) {
-    if (d->vkCreateImage != w_image || !opt_on(OPT_GPU_BC_FILE))
+    if (d->vkCreateImage != w_image || (!opt_on(OPT_GPU_BC_FILE) && !opt_on(OPT_MEM_BC_BACK)))
         return d->vkCreateImage(d->h, i, NULL, out);
     return create_bc(d->h, i, NULL, out, false, NULL, true);
 }
@@ -2055,6 +2088,7 @@ static VKAPI_ATTR void VKAPI_CALL w_unimage(VkDevice h, VkImage img, const VkAll
     if (s) {
         if (atomic_load(&file_active)) {
             pthread_mutex_lock(&file_mu);
+            if (backing == s) backing = NULL;
             forget_bc(s);
             pthread_mutex_unlock(&file_mu);
         }
@@ -2087,6 +2121,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL w_imgfmt(VkPhysicalDevice p, const VkPhysi
     VkPhysicalDeviceImageFormatInfo2 q = *i; q.format = bc_plain(i->format); VkResult e = r_imgfmt(p, &q, o); if (!e) o->imageFormatProperties.sampleCounts = VK_SAMPLE_COUNT_1_BIT; return e;
 }
 static VKAPI_ATTR void VKAPI_CALL w_undev(VkDevice h, const VkAllocationCallbacks *a) {
+    if (opt_on(OPT_MEM_BC_BACK)) back_stop();
     pthread_mutex_lock(&make_mu);
     if (opt_on(OPT_MEM_DYNAMIC)) {
         atomic_store(&ram_zones[Z_BC].shrink, NULL);
