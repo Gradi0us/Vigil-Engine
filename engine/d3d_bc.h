@@ -19,7 +19,9 @@ VkResult bc_initial(Dev *d, const VkImageCreateInfo *i, VkImage *out, bool fixed
 VkResult bc_image12(Dev *d, const VkImageCreateInfo *i, VkImage *out);
 void bc_retire(VkCommandBuffer cb);
 typedef struct { VkQueryPool pool; u32 at; } LoadStamp;
-LoadStamp load_begin(VkCommandBuffer cb, bool compute);
+LoadStamp load_begin(VkCommandBuffer cb, unsigned key, u64 pixels);
+u64 load_cost(VkCommandBuffer cb);
+void load_sample(void);
 void load_end(VkCommandBuffer cb, LoadStamp stamp);
 void load_peak(unsigned lists, unsigned added);
 void load_bytes(u64 src, u64 dst, bool image);

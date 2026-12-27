@@ -444,7 +444,7 @@ if { coi 3d || coi arm3d; } && [ -s "$G/d11.exe" ] && [ -f "$ICD" ]; then # lớ
             if (a[1]=="copy_ds") total+=a[2]
             if (a[1]=="copy_dinh" && a[2]+0>peak) peak=a[2]+0
         }
-    } END {exit !(total==17 && peak==4)}' "$T/d12.nap.1.err" && ok "nap COPY 17/4" || no "nap COPY 17/4"
+    } END {exit !(total==17 && peak==17)}' "$T/d12.nap.1.err" && ok "nap COPY 17 không Present" || no "nap COPY 17 không Present"
     [ "$(wc -l < "$T/nap.0.rgba")" -eq 64 ] && cmp "$T/nap.0.rgba" "$T/nap.1.rgba" && ok "nap RGBA" || no "nap RGBA"
     gcc -std=gnu11 -O2 -Wall -Wextra tests/d3d_area.c -o "$T/d3d_area" && "$T/d3d_area" && ok d3d_area || no d3d_area
     VIGIL_TEST_MB=1 VIGIL_OPT="mem.conlai=1" ve dxgi.budget "$X" "$G/dxgi.exe" budget

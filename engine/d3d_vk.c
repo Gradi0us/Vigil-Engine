@@ -292,7 +292,7 @@ static u32 queues_plan(Dev *d, VkDeviceQueueCreateInfo *q, const float *prio) {
         if (pick < 0 && take[d->family] < f[d->family].queueCount) pick = (int)d->family;
         if (pick >= 0 && take[pick] < 4) { side_q[k].on = true; side_q[k].family = (u32)pick; side_q[k].index = take[pick]++; }
     }
-    if (atomic_load(&ram_stats)) {
+    if (atomic_load(&ram_stats) || opt_on(OPT_GPU_SMOOTH)) {
         u32 bits = f[d->family].timestampValidBits;
         pthread_mutex_lock(&loads.mu);
         loads.mask = bits ? UINT64_MAX >> (64-bits) : 0;
@@ -479,12 +479,17 @@ static void dev_open(void) {
     }
     if (opt_on(OPT_MEM_DYNAMIC)) atomic_store(&ram_zones[Z_VK].shrink, vk_shrink);
     ram_trimmer("khối GPU trống", 10, mem_trimmer, d);
-    if (atomic_load(&ram_stats)) {
-        double rd, wr;
+    if (atomic_load(&ram_stats) || opt_on(OPT_GPU_SMOOTH)) {
         pthread_mutex_lock(&loads.mu);
-        load_disk(&rd,&wr);
         loads.dev = d;
+        memset(loads.rate,0,sizeof loads.rate);
+        if (atomic_load(&ram_stats)) {
+            double rd, wr;
+            load_disk(&rd,&wr);
+        }
         pthread_mutex_unlock(&loads.mu);
+    }
+    if (atomic_load(&ram_stats)) {
         atomic_store(&ram_driver, drv_on);
         make_pool = d->vkCreateCommandPool; d->vkCreateCommandPool = count_pool;
         drop_pool = d->vkDestroyCommandPool; d->vkDestroyCommandPool = uncount_pool;

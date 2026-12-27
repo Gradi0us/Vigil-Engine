@@ -176,7 +176,45 @@ static void full_fifo(void) {
     pthread_mutex_unlock(&d.mu);
     pthread_join(t, NULL);
 }
+// Chưa có mẫu timestamp, mỗi danh sách nén sẽ chiếm trọn hạn mức.
+u64 load_cost(VkCommandBuffer cb) { (void)cb; return UINT64_MAX; }
+static void copy_fence(void) {
+    static Device d;
+    Fence done = {0}, other = {0};
+    QOp signal = {.kind=OP_SIGNAL, .f=&done, .v=7};
+    QOp wait = {.kind=OP_WAIT, .f=&other, .v=7};
+    QOp *batch = calloc(1,sizeof *batch + 17*sizeof *batch->cb);
+    assert(batch);
+    batch->kind = OP_RUN;
+    batch->n = 17;
+    batch->next = &signal;
+    Queue direct = {.head=&wait}, copy = {.type=3, .head=batch, .next=&direct};
+    d.queues = &copy;
+    const u64 now = 1000000000;
+    assert(copy_slice(&d,batch,now) == 17);
+    load_frame(&d.load,now);
+    batch->cursor = copy_slice(&d,batch,now);
+    assert(batch->cursor == 1 && !copy_slice(&d,batch,now));
+    wait.f = &done;
+    wait.v = 8;
+    assert(!copy_slice(&d,batch,now));
+    wait.v = 7;
+    assert(copy_slice(&d,batch,now) == 16);
+    direct.head = NULL;
+    assert(!copy_slice(&d,batch,now));
+    Waiter event = {.v=7};
+    done.wait = &event;
+    assert(copy_slice(&d,batch,now) == 16);
+    done.wait = NULL;
+    signal.polled = true;
+    assert(copy_slice(&d,batch,now) == 16);
+    signal.polled = false;
+    assert(copy_slice(&d,batch,now+LOAD_IDLE_NS) == 16);
+    free(batch);
+    d.queues = NULL;
+}
 int main(void) {
+    copy_fence();
     full_fifo();
     ram_chunks();
     ram_alias();

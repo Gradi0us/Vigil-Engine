@@ -1,14 +1,23 @@
-// Chỉ bật khi đo. Mỗi kho truy vấn đi theo vòng đời bản lệnh, không chờ GPU.
+#include "nap.h"
+// Mỗi kho truy vấn đi theo vòng đời bản lệnh, không chờ GPU.
+enum { LOAD_BUCKETS = 256, LOAD_KEYS = 256 };
+static unsigned load_slot(VkCommandBuffer cb) {
+    return ((uintptr_t)cb >> 5) % LOAD_BUCKETS;
+}
 enum { LOAD_PAIRS = 32, LOAD_POOLS = 1024 };
 typedef struct LoadPool {
     struct LoadPool *next;
     VkCommandBuffer cb;
     VkQueryPool pool;
-    u32 n, compute, done;
+    u32 n, done;
+    bool submitted;
+    u8 key[LOAD_PAIRS];
+    u64 pixels[LOAD_PAIRS];
 } LoadPool;
 static struct {
     pthread_mutex_t mu;
-    LoadPool *head;
+    LoadPool *head[LOAD_BUCKETS];
+    LoadRate rate[LOAD_KEYS];
     Dev *dev;
     u64 mask, ns[2];
     unsigned pools;
@@ -31,29 +40,37 @@ void load_io(u64 rd, u64 wr) {
     atomic_fetch_add(&loads.rd, rd);
     atomic_fetch_add(&loads.wr, wr);
 }
-LoadStamp load_begin(VkCommandBuffer cb, bool compute) {
+LoadStamp load_begin(VkCommandBuffer cb, unsigned key, u64 pixels) {
     LoadStamp s = {0};
-    if (!atomic_load_explicit(&ram_stats, memory_order_relaxed)) return s;
+    bool pace = pixels && opt_on(OPT_GPU_SMOOTH);
+    if (!pace && !atomic_load_explicit(&ram_stats, memory_order_relaxed)) return s;
+    LoadPool **head = &loads.head[load_slot(cb)];
     pthread_mutex_lock(&loads.mu);
     Dev *d = loads.dev;
-    if (d && loads.mask) {
-        LoadPool *p = loads.head;
+    if (d && (loads.mask || pace)) {
+        LoadPool *p = *head;
         while (p && p->cb != cb) p = p->next;
         if (!p || p->n == LOAD_PAIRS) {
-            p = loads.pools < LOAD_POOLS ? calloc(1, sizeof *p) : NULL;
+            p = pace || loads.pools < LOAD_POOLS ? calloc(1, sizeof *p) : NULL;
             VkQueryPoolCreateInfo i = {.sType=VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
                 .queryType=VK_QUERY_TYPE_TIMESTAMP, .queryCount=2*LOAD_PAIRS};
-            if (p && d->vkCreateQueryPool(d->h,&i,NULL,&p->pool)) { free(p); p = NULL; }
-            if (p) {
+            if (p && loads.mask && loads.pools < LOAD_POOLS &&
+                !d->vkCreateQueryPool(d->h,&i,NULL,&p->pool)) {
                 d->vkResetQueryPool(d->h,p->pool,0,2*LOAD_PAIRS);
-                p->cb = cb;
-                p->next = loads.head;
-                loads.head = p;
                 loads.pools++;
+            } else if (p) {
+                p->pool = VK_NULL_HANDLE;
+                if (!pace) { free(p); p = NULL; }
+            }
+            if (p) {
+                p->cb = cb;
+                p->next = *head;
+                *head = p;
             }
         }
         if (p) {
-            if (compute) p->compute |= 1u << p->n;
+            p->key[p->n] = (u8)key;
+            p->pixels[p->n] = pixels;
             s = (LoadStamp){p->pool,2*p->n++};
         }
     }
@@ -70,7 +87,7 @@ void load_end(VkCommandBuffer cb, LoadStamp s) {
 static void load_collect(LoadPool *p, bool last) {
     Dev *d = loads.dev;
     u32 all = UINT32_MAX >> (32-p->n);
-    if (p->done == all) return;
+    if (!p->pool || p->done == all) return;
     u64 v[LOAD_PAIRS*2][2] = {{0}};
     VkResult r = d->vkGetQueryPoolResults(d->h,p->pool,0,2*p->n,sizeof v,v,sizeof v[0],
         VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
@@ -81,21 +98,47 @@ static void load_collect(LoadPool *p, bool last) {
             continue;
         }
         u64 ticks = (v[2*i+1][0]-v[2*i][0]) & loads.mask;
-        loads.ns[(p->compute >> i)&1] += (u64)((double)ticks*d->props.limits.timestampPeriod);
+        u64 ns = (u64)((double)ticks*d->props.limits.timestampPeriod);
+        loads.ns[p->pixels[i] != 0] += ns;
+        if (p->pixels[i]) load_learn(&loads.rate[p->key[i]],p->pixels[i],ns);
         p->done |= 1u << i;
     }
 }
+// Định giá ngay trước khi nộp để phần còn lại dùng được mẫu của khung trước.
+u64 load_cost(VkCommandBuffer cb) {
+    u64 total = 0;
+    pthread_mutex_lock(&loads.mu);
+    for (LoadPool *p = loads.head[load_slot(cb)]; p; p = p->next) {
+        if (p->cb != cb) continue;
+        p->submitted = true;
+        for (u32 i = 0; i < p->n; i++) {
+            u64 ns = load_estimate(loads.rate[p->key[i]],p->pixels[i]);
+            total = ns > UINT64_MAX-total ? UINT64_MAX : total+ns;
+        }
+    }
+    pthread_mutex_unlock(&loads.mu);
+    return total;
+}
+void load_sample(void) {
+    pthread_mutex_lock(&loads.mu);
+    for (unsigned k = 0; k < LOAD_BUCKETS; k++)
+        for (LoadPool *p = loads.head[k]; p; p = p->next)
+            if (p->submitted) load_collect(p,false);
+    pthread_mutex_unlock(&loads.mu);
+}
 void load_retire(VkCommandBuffer cb) {
     pthread_mutex_lock(&loads.mu);
-    LoadPool **link = &loads.head;
+    LoadPool **link = &loads.head[load_slot(cb)];
     while (*link) {
         LoadPool *p = *link;
         if (p->cb != cb) { link = &p->next; continue; }
         load_collect(p,true);
         *link = p->next;
-        loads.dev->vkDestroyQueryPool(loads.dev->h,p->pool,NULL);
+        if (p->pool) {
+            loads.dev->vkDestroyQueryPool(loads.dev->h,p->pool,NULL);
+            loads.pools--;
+        }
         free(p);
-        loads.pools--;
     }
     pthread_mutex_unlock(&loads.mu);
 }
@@ -126,7 +169,8 @@ static void load_disk(double *rd, double *wr) {
 void load_report(FILE *out) {
     pthread_mutex_lock(&loads.mu);
     if (!loads.dev) { pthread_mutex_unlock(&loads.mu); return; }
-    for (LoadPool *p = loads.head; p; p = p->next) load_collect(p,false);
+    for (unsigned k = 0; k < LOAD_BUCKETS; k++)
+        for (LoadPool *p = loads.head[k]; p; p = p->next) load_collect(p,false);
     u64 copy = loads.ns[0], compute = loads.ns[1];
     loads.ns[0] = loads.ns[1] = 0;
     pthread_mutex_unlock(&loads.mu);
@@ -151,7 +195,7 @@ void load_upload(Dev *d, VkCommandBuffer cb, const VkCopyBufferToImageInfo2 *i,
             total += (u64)((e.width+bw-1)/bw)*((e.height+bh-1)/bh)*e.depth*r->imageSubresource.layerCount*b;
         }
         load_bytes(total,total,true);
-        if (family == d->family) s = load_begin(cb,false);
+        if (family == d->family) s = load_begin(cb,0,0);
         else atomic_fetch_add(&loads.missed,1);
     }
     d->vkCmdCopyBufferToImage2(cb,i);
@@ -170,7 +214,7 @@ void load_copy(Dev *d, VkCommandBuffer cb, const VkCopyImageInfo2 *i,
         }
         load_bytes(total,total,true);
         // Họ chỉ transfer có thể không cho reset truy vấn trong lệnh.
-        if (family == d->family) s = load_begin(cb,false);
+        if (family == d->family) s = load_begin(cb,0,0);
         else atomic_fetch_add(&loads.missed,1);
     }
     d->vkCmdCopyImage2(cb,i);

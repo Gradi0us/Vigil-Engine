@@ -141,7 +141,7 @@ static bool run_blocks(VkFormat f, const u8 *bc, u8 *out, int codec, u32 w, u32 
     static VkBuffer a, b; static GpuMem ma, mb; static VkCommandPool pool; const u32 bb = bc_bytes(f); const VkBufferUsageFlags use = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     if (!a && !buf_alloc(MEM_UPLOAD, 512 * 512 * 8, use, &a, &ma)) return false;
     if (!b && !buf_alloc(MEM_READBACK, 512 * 512 * 8, use, &b, &mb)) return false;
-    VkPipeline p = pipe_get(kind_of(f) + NKIND * codec); if (!p || !ma.map || !mb.map) return false;
+    VkPipeline p = pipe_get(pipe_key(kind_of(f),codec)); if (!p || !ma.map || !mb.map) return false;
     if (!pool) { VkCommandPoolCreateInfo i = SB(VkCommandPoolCreateInfo, COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = d->family); d->vkCreateCommandPool(d->h, &i, NULL, &pool); }
     memcpy(ma.map, bc, blk(w) * blk(h) * bb);
     if (!sync_mem(&ma,true)) return false;
@@ -310,6 +310,62 @@ static bool astc_large(const u8 *b, u8 *out, int side) {
             *out++ = (u8)lrint((((p[c]*(64-w)+q[c]*w)*257+32)>>6)/257.);
     }
     return true;
+}
+// Đối chiếu hai pipeline với cùng bản BC3 mở trên CPU, kể cả mép lẻ.
+static void cheap_quality(void) {
+    enum { N = 100 };
+    static const char *names[] = {"phẳng","dốc","cạnh","nhiễu","alpha"};
+    static const int codecs[] = {ASTC4,ASTC5,ASTC6,ASTC8};
+    static u8 src[N*N], ref[N*N*4], out[N*N];
+    VkFormat f = VK_FORMAT_BC3_UNORM_BLOCK;
+    u64 saved = seed;
+    seed = 123456;
+    for (int t = 0; t < 5; t++) {
+        for (int y = 0; y < N; y += 4) for (int x = 0; x < N; x += 4) {
+            u8 c[16][4], raw[64];
+            for (int i = 0; i < 16; i++) {
+                int a = x+i%4, b = y+i/4;
+                c[i][0] = 2*a; c[i][1] = 2*b; c[i][2] = a+b; c[i][3] = 255;
+                if (t == 0) { c[i][0] = 42; c[i][1] = 113; c[i][2] = 219; }
+                if (t == 2) memset(c[i],(a+2*b)%23 < 9 ? 255 : 0,3);
+                if (t == 3) for (int j = 0; j < 3; j++) c[i][j] = (u8)rnd();
+                if (t == 4) c[i][3] = b < N/2 ? 255*((a+b)%13 < 6) : (a*7+b)%256;
+            }
+            u8 *block = src + y*N + 4*x;
+            channel_bc(c,3,false,block);
+            enc_color(c,block+8,false);
+            bc_block(f,block,raw);
+            for (int i = 0; i < 4; i++) memcpy(ref+4*((y+i)*N+x),raw+16*i,16);
+        }
+        for (int k = 0; k < 4; k++) {
+            int side = block_side(codecs[k]), pitch = (N+side-1)/side;
+            double db[2];
+            for (int fast = 0; fast < 2; fast++) {
+                vg_opt[OPT_GPU_CHEAP] = fast;
+                bool ran = run_blocks(f,src,out,codecs[k],N,N);
+                vg_opt[OPT_GPU_CHEAP] = 0;
+                if (!ran) { ok(false,"chạy shader nén ASTC"); return; }
+                double sum = 0;
+                for (int y = 0; y < N; y += side) for (int x = 0; x < N; x += side) {
+                    u8 px[256];
+                    const u8 *b = out+16*((y/side)*pitch+x/side);
+                    if (!(side == 4 ? astc_block(b,px) : astc_large(b,px,side))) {
+                        ok(false,"khối ASTC khi so nén rẻ"); return;
+                    }
+                    for (int j = 0; j < side && y+j < N; j++)
+                        for (int i = 0; i < side && x+i < N; i++)
+                            for (int ch = 0; ch < 4; ch++) {
+                                int d = px[(j*side+i)*4+ch]-ref[((y+j)*N+x+i)*4+ch];
+                                sum += d*d;
+                            }
+                }
+                db[fast] = sum ? 10*log10(65025.*4*N*N/sum) : INFINITY;
+            }
+            printf("gpu.nenre %dx%d %s PSNR %.4f -> %.4f dB\n",side,side,names[t],db[0],db[1]);
+            ok(db[1]+.1 >= db[0],"PSNR giảm tối đa 0,1 dB mỗi loại khối");
+        }
+    }
+    seed = saved;
 }
 static double normal_error(const double a[2], const double b[2]) {
     double z = sqrt(fmax(0,1-a[0]*a[0]-a[1]*a[1])), w = sqrt(fmax(0,1-b[0]*b[0]-b[1]*b[1]));
@@ -710,7 +766,7 @@ done:
 }
 static void config_test(void) {
     char presets[] = "tat;bat;cao", old[] = "gpu.astc=1", high[] = "gpu.astc=3;bat;cao", invalid[] = "gpu.astc=10;gpu.astc=-2;gpu.astc";
-    opt_live(presets); ok(!opt_on(OPT_GPU_SMOOTH),"nạp đều chỉ bật riêng"); ok(!opt_compression(), "bat và cao không bật nén");
+    opt_live(presets); ok(!opt_on(OPT_GPU_CHEAP),"nén rẻ chỉ bật riêng"); ok(!opt_on(OPT_GPU_SMOOTH),"nạp đều chỉ bật riêng"); ok(!opt_compression(), "bat và cao không bật nén");
     ok(!opt_on(OPT_GPU_BC_FILE) && !opt_on(OPT_MEM_PAGES) && !opt_on(OPT_GPU_BC_COLD), "bat và cao không tự bật BC nguội");
     char cold[] = "gpu.bcnguoi=1", reset[] = "tat";
     opt_live(cold); ok(opt_on(OPT_GPU_BC_COLD), "bật BC nguội riêng");
@@ -772,7 +828,7 @@ int main(int n, char **a) {
         if (*part != '0' && (d->bc || dv != d)) { puts("HỎNG  chưa cài lớp mở BC"); return 2; }
         if (*part == '2') {
             ok(!opt_on(OPT_GPU_BC_COLD), "mặc định tắt BC nguội");
-            astc(); levels(); normal_candidate(); cold_test(); file_test();
+            astc(); cheap_quality(); levels(); normal_candidate(); cold_test(); file_test();
             copy_levels(); cube_levels(false); cube_levels(true); copy_levels();
             vg_opt[OPT_GPU_BC_COLD] = 0;
             ok(upload12(ASTC6),"D3D12 upload 6x6");
