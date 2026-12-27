@@ -4640,7 +4640,18 @@ F(AppPolicyGetThreadInitializationType) { *P(u32, 1) = 0; return 0; }
 F(AppPolicyGetShowDeveloperDiagnostic) { *P(u32, 1) = 0; return 0; }
 F(AppPolicyGetWindowingModel) { *P(u32, 1) = 3; return 0; }
 F(IsSystemResumeAutomatic) { return 0; }
-F(GetDevicePowerState) { *P(u32, 1) = 1; return 1; }
+F(GetDevicePowerState) {
+    extern const DevOps nhan2_disk_ops __attribute__((weak));
+    File *f = file_get(c, arg(c, 0), 0);
+    if (!f) return fail(c, 6);
+    // Only virtual disk and volume handles represent always-powered devices.
+    bool disk = f->ops && f->ops == &nhan2_disk_ops && f->type == 1;
+    obj_put(&f->o);
+    if (!disk) return fail(c, 1);
+    if (!P(u32, 1)) return fail(c, 87);
+    *P(u32, 1) = 1;
+    return 1;
+}
 AW(GetConsoleOriginalTitle) { u32 n = str_out(P(void, 0), U32(1), con_title, w); return n < U32(1) ? n : 0; }
 F(GetConsoleDisplayMode) { *P(u32, 0) = 0; return 1; }
 F(GetNumberOfConsoleMouseButtons) { *P(u32, 0) = 3; return 1; }

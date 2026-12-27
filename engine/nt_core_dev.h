@@ -14,14 +14,23 @@ void dev_finish(File *f, const DevIo *q, u32 st, u64 info) { // yêu cầu đã 
     if (q->apc && q->thread) thread_queue_apc(q->thread, q->apc, 3, (u64[]){ q->ctx, q->iosb, 0 });
     else if (f->port && q->ctx && (q->nt || !(q->event & 1))) port_post(f->port, f->key, q->ctx, (u32)info, st);
 }
+extern const DevOps nhan2_disk_ops __attribute__((weak));
 // Gửi yêu cầu. q NULL: chờ tới khi xong. Trả NTSTATUS; 0x103 là chưa xong, dev_finish sẽ báo. q->thread chỉ được giữ khi trả 0x103.
 static u32 dev_send(Cpu *c, File *f, int op, u32 code, u64 off, const void *in, u32 nin, void *out, u32 nout, u64 *info, DevIo *q) {
     bool async = q && f->flags & 0x40000000 && !(q->nt && wow_modules); // cầu 32 bit chỉ cho IO_STATUS_BLOCK sống trong lúc gọi
     *info = 0;
-    if (q) { if (q->event & ~1ull) { u32 old = get_err(c); WIN("ResetEvent", q->event & ~1ull); set_err(c, old); } iosb_put(q->iosb, 0x103, 0); }
+    // Đĩa tích hợp trả ngay. Khi lỗi, NT giữ nguyên IOSB, Win32 chỉ đặt Internal=PENDING.
+    bool disk = q && op == DEV_IOCTL && f->ops && f->ops == &nhan2_disk_ops;
+    if (q) {
+        if (q->event & ~1ull) { u32 old = get_err(c); WIN("ResetEvent", q->event & ~1ull); set_err(c, old); }
+        if (!disk) iosb_put(q->iosb, 0x103, 0);
+        else if (!q->nt) ((Ov *)q->iosb)->internal = 0x103;
+    }
     u32 st = f->ops ? f->ops->io ? f->ops->io(f, op, code, off, in, nin, out, nout, info, async ? q : NULL) : 0xC0000010u : 0xC0000010u;
     if (st == 0x103) return st;
-    if (q && st >> 30 == 3) iosb_put(q->iosb, st, 0); // hỏng ngay từ đầu: Windows không bật event, không gửi gói
+    if (q && st >> 30 == 3) {
+        if (!disk) iosb_put(q->iosb, st, 0); // hỏng ngay từ đầu: Windows không bật event, không gửi gói
+    }
     else if (q) {
         if (async && f->notify & 1 && !st) { iosb_put(q->iosb, st, *info); if (q->event & ~1ull && !(f->notify & 2)) signal_handle(q->event & ~1ull); }
         else dev_finish(f, q, st, *info);

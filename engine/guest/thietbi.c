@@ -39,15 +39,25 @@ static void overlapped(void) {
     ov.hEvent = (HANDLE)((ULONG_PTR)ev | 1); T("bit thấp của hEvent", DeviceIoControl(h, 0x2D1080, NULL, 0, b, 64, &n, &ov)); FAILS("không có gói", GetQueuedCompletionStatus(port, &n, &key, &got, 0), WAIT_TIMEOUT); T("OVERLAPPED ra NULL", !got);
     // hỏng: event bị tắt lúc bắt đầu, không gói nào
     ov.hEvent = ev; SetEvent(ev); FAILS("mã lạ", DeviceIoControl(h, 0x2DFFF0, NULL, 0, b, 64, &n, &ov), ERROR_INVALID_FUNCTION); T("event đã tắt", WaitForSingleObject(ev, 0) == WAIT_TIMEOUT); FAILS("hỏng thì không có gói", GetQueuedCompletionStatus(port, &n, &key, &got, 0), WAIT_TIMEOUT);
-    // thiếu chỗ một phần: ERROR_MORE_DATA, vẫn có gói mang trạng thái đó
-    FAILS("trả một phần", DeviceIoControl(h, 0x2D1080, NULL, 0, b, 8, &n, &ov), ERROR_MORE_DATA); T("số byte một phần", n == 8);
-    FAILS("gói báo một phần", GetQueuedCompletionStatus(port, &n, &key, &got, 1000), ERROR_MORE_DATA); T("gói có OVERLAPPED", got == &ov && n == 8);
+    // GET_DEVICE_NUMBER thiếu bộ đệm là lỗi tức thời, không chuyển một phần.
+    SetEvent(ev); n = 0; ov.InternalHigh = 91; memset(b, 0xaa, sizeof b);
+    FAILS("số thiết bị thiếu chỗ", DeviceIoControl(h, 0x2D1080, NULL, 0, b, 8, &n, &ov), ERROR_INSUFFICIENT_BUFFER);
+    T("không ghi một phần", n == 0 && b[0] == 0xaa && ov.Internal == 0x103 && ov.InternalHigh == 91);
+    T("thiếu chỗ tắt event", WaitForSingleObject(ev, 0) == WAIT_TIMEOUT);
+    FAILS("thiếu chỗ không có gói", GetQueuedCompletionStatus(port, &n, &key, &got, 0), WAIT_TIMEOUT);
+    // MOUNTDEV_QUERY_DEVICE_NAME trả một phần: chỉ NameLength, vẫn có gói báo lỗi.
+    BOOL success = DeviceIoControl(h, 0x4D0008, NULL, 0, b, 8, &n, &ov); DWORD err = GetLastError();
+    T("trả một phần", !success && (err == ERROR_MORE_DATA || err == ERROR_IO_PENDING));
+    FAILS("gói báo một phần", GetQueuedCompletionStatus(port, &n, &key, &got, 1000), ERROR_MORE_DATA); T("gói có OVERLAPPED", got == &ov && n == 2);
     FAILS("GetOverlappedResult một phần", GetOverlappedResult(h, &ov, &n, FALSE), ERROR_MORE_DATA);
+    T("số byte một phần", n == 2 && *(USHORT *)b > 8 && b[2] == 0xaa);
     T("bỏ gói khi xong ngay", SetFileCompletionNotificationModes(h, 1) && DeviceIoControl(h, 0x2D1080, NULL, 0, b, 64, &n, &ov) && n == 12 && !WaitForSingleObject(ev, 0)); FAILS("không gói", GetQueuedCompletionStatus(port, &n, &key, &got, 0), WAIT_TIMEOUT);
     CloseHandle(h);
     // ntdll: ngữ cảnh APC là khoá của gói; APC chạy khi chờ kiểu báo được
     IoctlFn ioctl = NT("NtDeviceIoControlFile"); IO_STATUS_BLOCK io = { 0 }; h = dev("\\\\.\\C:", FILE_FLAG_OVERLAPPED);
     T("Nt: xong ngay", ioctl && !ioctl(h, ev, NULL, NULL, &io, 0x2D1080, NULL, 0, b, 64) && io.Information == 12 && !io.Status);
+    io.Status = 0x12345678; io.Information = 1234; SetEvent(ev);
+    T("Nt: thiếu chỗ giữ IOSB", (u32)ioctl(h, ev, NULL, NULL, &io, 0x2D1080, NULL, 0, b, 8) == 0xC0000023u && io.Status == 0x12345678 && io.Information == 1234 && WaitForSingleObject(ev, 0) == WAIT_TIMEOUT);
     T("Nt: APC", !ioctl(h, NULL, apc, (void *)77, &io, 0x2D1080, NULL, 0, b, 64) && SleepEx(100, TRUE) == WAIT_IO_COMPLETION && apc_n == 1);
     port = CreateIoCompletionPort(h, NULL, 7, 0); T("Nt: gói theo ngữ cảnh", !ioctl(h, NULL, NULL, (void *)0x1230, &io, 0x2D1080, NULL, 0, b, 64) && GetQueuedCompletionStatus(port, &n, &key, &got, 1000) && key == 7 && got == (void *)0x1230 && n == 12);
     T("Nt: không ngữ cảnh thì không gói", !ioctl(h, NULL, NULL, NULL, &io, 0x2D1080, NULL, 0, b, 64) && !GetQueuedCompletionStatus(port, &n, &key, &got, 0));
@@ -60,6 +70,17 @@ static void overlapped(void) {
 }
 
 static void disks(void) {
+    for (int i = 0; i < 2; i++) {
+        HANDLE d = dev(i ? "\\\\.\\PhysicalDrive0" : "\\\\.\\C:", 0);
+        for (DWORD size = 0; size <= 13; size++) {
+            u8 data[16], sentinel[16]; memset(data, 0xaa, sizeof data); memcpy(sentinel, data, sizeof data);
+            DWORD bytes = 0;
+            BOOL ok = DeviceIoControl(d, 0x2D1080, NULL, 0, data, size, &bytes, NULL);
+            if (size < 12) T("số thiết bị: thiếu chỗ", !ok && GetLastError() == ERROR_INSUFFICIENT_BUFFER && !bytes && !memcmp(data, sentinel, sizeof data));
+            else T("số thiết bị: đủ chỗ", ok && bytes == 12 && data[12] == 0xaa);
+        }
+        CloseHandle(d);
+    }
     u8 b[1024]; DWORD n; HANDLE h = dev("\\\\.\\PhysicalDrive0", 0); u32 q[3] = { 0 };
     T("kiểu tệp", GetFileType(h) == FILE_TYPE_DISK); FAILS("đọc thẳng", ReadFile(h, b, 512, &n, NULL), ERROR_ACCESS_DENIED);
     q[0] = 7; T("không trễ dời đầu đọc", DeviceIoControl(h, 0x2D1400, q, 12, b, 64, &n, NULL) && n == 12 && !b[8]); q[0] = 8; T("có TRIM", DeviceIoControl(h, 0x2D1400, q, 12, b, 64, &n, NULL) && b[8]); q[0] = 6; T("ô 512/4096", DeviceIoControl(h, 0x2D1400, q, 12, b, 64, &n, NULL) && *(u32 *)(b + 16) == 512 && *(u32 *)(b + 20) == 4096);

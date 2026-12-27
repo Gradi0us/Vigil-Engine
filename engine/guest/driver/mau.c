@@ -40,6 +40,31 @@ static VOID NTAPI count_dpc(PKDPC d, PVOID ctx, PVOID a, PVOID b) { (void)d; if 
 static NTSTATUS NTAPI on_done(PDEVICE_OBJECT dev, PIRP irp, PVOID ctx) { (void)dev; *(NTSTATUS *)ctx = irp->IoStatus.Status; return STATUS_MORE_PROCESSING_REQUIRED; }
 static void self_test(PDEVICE_OBJECT dev) {
     LARGE_INTEGER t, a, b; HANDLE h; PVOID o; OBJECT_ATTRIBUTES oa; IO_STATUS_BLOCK io; tests = first_bad = 0;
+    {
+        typedef ULONG (NTAPI *Count)(USHORT);
+        typedef ULONG (NTAPI *Index)(PULONG);
+        typedef NTSTATUS (NTAPI *Number)(ULONG,PULONG);
+        UNICODE_STRING c0 = RTL_CONSTANT_STRING(L"KeQueryActiveProcessorCountEx");
+        UNICODE_STRING c1 = RTL_CONSTANT_STRING(L"KeGetProcessorIndexFromNumber");
+        UNICODE_STRING c2 = RTL_CONSTANT_STRING(L"KeGetProcessorNumberFromIndex");
+        UNICODE_STRING c3 = RTL_CONSTANT_STRING(L"KeGetCurrentProcessorNumberEx");
+        Count count = (Count)MmGetSystemRoutineAddress(&c0);
+        Index index = (Index)MmGetSystemRoutineAddress(&c1);
+        Number number = (Number)MmGetSystemRoutineAddress(&c2);
+        Index current = (Index)MmGetSystemRoutineAddress(&c3);
+        T(count && index && number && current);
+        if (count && index && number && current) {
+            ULONG n = count(0), p = 0;
+            T(n && n <= 64 && count(0xffff) == n && count(1) == 0);
+            for (ULONG i = 0; i < n && i < 64; ++i)
+                T(number(i,&p) == STATUS_SUCCESS && p == (i << 16) && index(&p) == i);
+            T(number(n,&p) == STATUS_INVALID_PARAMETER);
+            p = 1; T(index(&p) == 0xffffffffu);
+            p = n << 16; T(index(&p) == 0xffffffffu);
+            ULONG cpu = current(&p);
+            T(cpu < n && index(&p) == cpu && current(NULL) < n);
+        }
+    }
     KIRQL old; T(KeGetCurrentIrql() == PASSIVE_LEVEL); KeRaiseIrql(DISPATCH_LEVEL, &old); T(old == PASSIVE_LEVEL && KeGetCurrentIrql() == DISPATCH_LEVEL); KeLowerIrql(old); T(KeGetCurrentIrql() == PASSIVE_LEVEL);
     KSPIN_LOCK l; KLOCK_QUEUE_HANDLE qh; KeInitializeSpinLock(&l); KeAcquireSpinLock(&l, &old); T(KeGetCurrentIrql() == DISPATCH_LEVEL); KeReleaseSpinLock(&l, old); KeAcquireInStackQueuedSpinLock(&l, &qh); T(l); KeReleaseInStackQueuedSpinLock(&qh); T(!l && !KeGetCurrentIrql());
     // luồng, event, mutex, semaphore
