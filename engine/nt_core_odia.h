@@ -5,19 +5,76 @@
 // Ổ của điện thoại có hạn ghi: mặc định 32 GB mỗi giờ (cộng qua các lần chạy; một lần mở game nặng ghi chừng 2,5 GB), chừa 3 GB ở chế độ cũ, ít nhất 2 GB khi đặt trần.
 enum { DISK_CHUNK = 2 << 20, DISK_SLOTS = 32768 };
 #include "nt_core_rate.h"
-typedef struct { u64 at; u32 since, wait; } DiskSlot;           // at 0: trống. since, wait: giây; ô bị ghi lại thì lần sau phải nguội lâu hơn
+#include "nt_core_nhip.h"
+typedef struct { u64 at; u32 since, wait, unread, bucket; } DiskSlot;           // at 0: trống. since, wait: giây; ô bị ghi lại thì lần sau phải nguội lâu hơn
 static DiskSlot disk_slot[DISK_SLOTS]; static u32 disk_top;      // giữ vm_mu
 static int disk_fd = -1, disk_log = -1; static u32 disk_max;
-static bool disk_buffered;
+static bool disk_buffered, disk_can_sample;
 static u8 *disk_view;
 static _Atomic u64 disk_wrote, disk_back; static bool disk_try;  // disk_try: để thử, không đợi máy thiếu RAM
 
-static void disk_forget(u64 a, u64 e) { // giữ vm_mu. Bỏ một phần ô thì phần kia vẫn đang nằm trên tệp: chưa cho dùng lại chỗ
+static u32 disk_sec(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (u32)t.tv_sec; }
+// Giữ vm_mu. Tuổi tính từ khi thấy tập trang ổn định, không tính theo số lần quét.
+typedef struct { u64 at; u32 since, shape, out, backing; } DiskLife;
+static DiskLife disk_life[65536];
+typedef struct { u64 area; u32 last, returns; } DiskArea;
+static DiskArea disk_area[4096];
+static DiskLife *disk_lifetime(u64 at) {
+    u64 k = at / DISK_CHUNK;
+    return &disk_life[(k ^ (k >> 16)) % 65536];
+}
+static void disk_reset(u64 a, u64 e) {
+    if (!disk_max || a >= e) return;
+    if (e - a >= 65536ull * DISK_CHUNK) {
+        // Có thể trả một vùng địa chỉ thưa rất lớn. Chỉ duyệt sổ hữu hạn.
+        for (u32 i = 0; i < 65536; i++)
+            if (disk_life[i].at < e && disk_life[i].at + DISK_CHUNK > a) disk_life[i].at = 0;
+        return;
+    }
+    u32 now = disk_sec();
+    // Chỉ đếm một lần trả cho mỗi vùng 64 MB, kể cả khi trả nhiều ô.
+    for (u64 at = a & ~((u64)DISK_CHUNK - 1); at < e; at += DISK_CHUNK) {
+        DiskLife *d = disk_lifetime(at);
+        if (d->at == at) d->at = 0;
+        if (at / DISK_CHUNK != a / DISK_CHUNK && (at & ((64ull << 20) - 1))) continue;
+        u64 area = at >> 26;
+        DiskArea *h = &disk_area[area % 4096];
+        if (h->area != area || now - h->last >= 30) *h = (DiskArea){.area = area};
+        h->last = now;
+        if (h->returns < 3) h->returns++;
+    }
+}
+static void disk_observe(u64 at, u32 now, u32 shape, u32 out) {
+    DiskLife *d = disk_lifetime(at);
+    if (d->at != at || d->shape != shape || out < d->out)
+        *d = (DiskLife){at, now, shape, out, d->at == at ? d->backing : 0};
+    d->out = out;
+}
+static bool disk_ready(u64 at, u32 now, int pressure, bool slight, u32 *age) {
+    DiskLife *d = disk_lifetime(at);
+    *age = d->at == at ? now - d->since : 0;
+    DiskArea *h = &disk_area[(at >> 26) % 4096];
+    bool churn = h->area == (at >> 26) && h->returns >= 3 && now - h->last < 30;
+    return *age >= disk_min_age(opt_on(OPT_MEM_WASTE), pressure, slight, churn, ram_pages.quota, disk_limit);
+}
+static void disk_waste(DiskSlot *s) {
+    if (s->unread) atomic_fetch_add(&ram_pages.waste[s->bucket], s->unread);
+    s->unread = 0;
+}
+static void disk_forget(u64 a, u64 e) { // Bỏ một phần ô vẫn phải giữ chỗ cho phần còn lại.
     u32 top = 0;
-    for (u32 i = 0; i < disk_top; i++) { DiskSlot *s = &disk_slot[i]; if (s->at && s->at >= a && s->at + DISK_CHUNK <= e) { s->at = 0; atomic_fetch_sub(&ram_pages.used, DISK_CHUNK); ram_note(LOG_ODIA, -(i64)DISK_CHUNK); } if (s->at) top = i + 1; }
+    for (u32 i = 0; i < disk_top; i++) {
+        DiskSlot *s = &disk_slot[i];
+        if (s->at && s->at >= a && s->at + DISK_CHUNK <= e) {
+            disk_waste(s);
+            s->at = 0;
+            atomic_fetch_sub(&ram_pages.used, DISK_CHUNK);
+            ram_note(LOG_ODIA, -(i64)DISK_CHUNK);
+        }
+        if (s->at) top = i + 1;
+    }
     disk_top = top;
 }
-static u32 disk_sec(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (u32)t.tv_sec; }
 #include "nt_core_ghi.h"
 static Region *disk_fit(u64 at) { // giữ vm_mu. Cả ô nằm trong một vùng VirtualAlloc, mọi trang đều đọc ghi thường
     Region *r = region_at(at); if (!r || r->type != MEM_PRIVATE || at < r->base || at + DISK_CHUNK > r->base + r->size) return NULL;
@@ -28,13 +85,29 @@ static Region *disk_fit(u64 at) { // giữ vm_mu. Cả ô nằm trong một vùn
 static bool disk_cold(int map, u64 at) {
     u64 e[DISK_CHUNK / 4096]; const u64 hp = host_page(), n = DISK_CHUNK / hp; u32 out = 0;
     if (pread(map, e, n * 8, (off_t)(at / hp * 8)) != (ssize_t)(n * 8)) return false;
-    for (u64 i = 0; i < n; i++) out += disk_try ? e[i] >> 62 != 0 : e[i] >> 62 & 1;
+    u32 shape = 0;
+    bool present = false;
+    for (u64 i = 0; i < n; i++) {
+        if ((e[i] >> 61 & 5) == 5) present = true;
+        out += disk_try ? e[i] >> 62 != 0 : e[i] >> 62 & 1;
+        if ((e[i] >> 61 & 5) == 4 || (e[i] >> 62 & 1)) shape = shape * 33 + (u32)i + 1;
+    }
+    LOCK(vm_mu);
+    disk_observe(at, disk_sec(), shape, out);
+    u32 backing = disk_lifetime(at)->backing;
+    if (backing && disk_slot[backing - 1].at == at) {
+        DiskSlot *s = &disk_slot[backing - 1];
+        if (present) s->unread = 0;
+        else if (shape || out) disk_waste(s);
+    }
+    UNLOCK(vm_mu);
     return out >= n * 3 / 4;
 }
 // Một ô. 1: đã xuống ổ, 0: bỏ qua, -1: hết chỗ hoặc hết hạn mức
-static int disk_move(u64 at, u8 *copy) {
+static int disk_move(u64 at, u8 *copy, int pressure, bool slight) {
     struct iovec to = { copy, DISK_CHUNK }, from = { (void *)at, DISK_CHUNK }; int slot = -1, old = -1; const u32 t = disk_sec();
-    LOCK(vm_mu); bool fit = disk_fit(at) != NULL;
+    u32 age;
+    LOCK(vm_mu); bool fit = disk_ready(at, t, pressure, slight, &age) && disk_fit(at) != NULL;
     for (u32 i = 0; i < disk_max && fit; i++) { if (!disk_slot[i].at) { if (slot < 0) slot = (int)i; if (i >= disk_top) break; } else if (disk_slot[i].at == at) old = (int)i; }
     const u32 wait = old < 0 ? 0 : disk_slot[old].wait; if (old >= 0 && t - disk_slot[old].since < wait) fit = false;
     UNLOCK(vm_mu);
@@ -42,7 +115,9 @@ static int disk_move(u64 at, u8 *copy) {
     if (slot < 0) return -1;
     if (syscall(SYS_process_vm_readv, getpid(), &to, 1, &from, 1, 0) != DISK_CHUNK) return 0; // không đọc thẳng: vùng có thể vừa bị trả
     const bool blank = !copy[0] && !memcmp(copy, copy + 1, DISK_CHUNK - 1);
+    u64 before = disk_wrote;
     if (!blank && !disk_store(slot, copy)) return disk_busy ? -2 : -1;
+    u32 written = (u32)(disk_wrote - before), bucket = disk_age_bucket(age);
     if (!blank && opt_on(OPT_MEM_REWRITE))
         atomic_fetch_add(old < 0 ? &ram_pages.fresh : &ram_pages.rewrite, 1);
     // Ghi có thể qua hết khe. Chờ khe mới trước khi khóa ghi, chưa giữ vm_mu.
@@ -58,14 +133,20 @@ static int disk_move(u64 at, u8 *copy) {
                 span_forget(at, at + DISK_CHUNK); // cũng trả ngăn cũ của chính ô này
                 atomic_fetch_add(&ram_pages.used, DISK_CHUNK);
                 ram_note(LOG_ODIA, DISK_CHUNK);
-                disk_slot[slot] = (DiskSlot){ at, t, disk_try ? 0 : old < 0 ? 30 : wait < 600 ? wait * 2 : wait }; if (disk_top <= (u32)slot) disk_top = (u32)slot + 1;
+                disk_slot[slot] = (DiskSlot){ at, t, disk_try ? 0 : old < 0 ? 30 : wait < 600 ? wait * 2 : wait, disk_can_sample ? written : 0, bucket };
+                if (disk_top <= (u32)slot) disk_top = (u32)slot + 1;
                 r->filed = true; done = 1; if (old >= 0) atomic_fetch_add(&disk_back, 1);
             }
         }
         region_apply(r, (at - r->base) / PG, DISK_CHUNK / PG);
         atomic_store(&split_hi, 0); atomic_store(&split_lo, 0);
     }
+    DiskLife *life = disk_lifetime(at);
+    if (done && !blank && !disk_buffered)
+        *life = (DiskLife){.at = at, .since = t, .backing = (u32)slot + 1};
+    else if (life->at == at) life->at = 0;
     UNLOCK(vm_mu);
+    if (!done && written) atomic_fetch_add(&ram_pages.waste[bucket], written);
     if (done) opt_count(OPT_MEM_DISK, DISK_CHUNK);
     else if (disk_buffered && !blank) {
         // Dữ liệu đã đổi lúc chép, không để bản nháp chiếm đệm.
@@ -90,6 +171,7 @@ static void *disk_main(void *unused UNUSED) {
     extern void role_background(void) __attribute__((weak)); if (role_background) role_background();
     prctl(PR_SET_NAME, "vg-odia"); if (nice(5) == -1) { }
     char p[600]; int map = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC); u8 *copy = MAP_FAILED; RamInfo m;
+    disk_can_sample = map >= 0;
     disk_buffered = disk_speed || opt_on(OPT_MEM_CACHE) || ram_limit() || opt_on(OPT_MEM_PAGE);
     if (map < 0 && !disk_buffered) return NULL;
     while (!disk_try && !disk_buffered) { ram_info(&m); if (opt_on(OPT_MEM_DISK) && m.swap > 256ull << 20) break; sleep(2); }
@@ -99,7 +181,9 @@ static void *disk_main(void *unused UNUSED) {
     if (disk_fd < 0) disk_fd = open(p, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     unlink(p); // tiến trình chết kiểu gì thì tệp cũng tự mất
     snprintf(p, sizeof p, "%s/.vigil/odia.gio", vg_root); disk_log = open(p, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    LOCK(vm_mu);
     disk_max = (u32)(ram_page_size() / DISK_CHUNK);
+    UNLOCK(vm_mu);
     if (disk_buffered && disk_fd >= 0) {
         if (ftruncate(disk_fd, (off_t)ram_page_size())) goto startup_failed;
         disk_view = mmap(NULL, ram_page_size(), PROT_NONE, MAP_SHARED, disk_fd, 0);
@@ -113,7 +197,7 @@ static void *disk_main(void *unused UNUSED) {
         ram_info(&m); u32 got = 0; bool full = false, busy = false;
         if (opt_on(OPT_MEM_DISK) && (disk_try || m.avail < m.total / 2)) for (u64 at = 0x10000; (at = disk_next(at)) && !full && opt_on(OPT_MEM_DISK); at += DISK_CHUNK)
             if (disk_cold(map, at)) {
-                int k = disk_move(at, copy); full = k < 0; busy = k == -2;
+                int k = disk_move(at, copy, opt_on(OPT_MEM_WASTE) ? ram_pressure() : 0, false); full = k < 0; busy = k == -2;
                 if (k > 0) {
                     got++; usleep(disk_try ? 200 : m.avail < m.total / 4 ? 3000 : 20000);
                     if (!(got & 63)) {

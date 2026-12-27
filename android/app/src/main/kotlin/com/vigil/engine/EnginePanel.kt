@@ -189,14 +189,14 @@ class EnginePanel(private val a: Activity, private val list: LinearLayout, priva
             if (page !in sizes) t("Không đủ chỗ cho ${page / 1024} GB đã chọn, hãy chọn mức nhỏ hơn.", "Not enough space for the saved ${page / 1024} GB. Choose a smaller size.")
             else t("Game lớn ít bị đóng hơn nhưng sẽ ghi thêm vào bộ nhớ máy.", "Helps large games stay open but writes more to storage."), sizes, page)
         if (page == -1) return
-        val guard = Store.memory(a, Store.GUARD).let { if (it == 0) 32 else it }
+        val guard = Store.memory(a, Store.GUARD)
         row(Store.GUARD, t("Bảo vệ bộ nhớ máy", "Storage protection"),
-            if (guard == -1) t("Không giới hạn ghi có thể làm bộ nhớ máy nhanh mòn.", "Unlimited writes can wear out storage faster.")
+            if (guard == 120) t("Cho phép RAM ảo ghi tới 120 GB mỗi giờ có thể làm bộ nhớ máy mau mòn hơn.", "Allowing virtual RAM to write up to 120 GB per hour can wear out storage faster.")
             else t("Giới hạn ghi mỗi giờ giúp giảm hao mòn, nhưng RAM ảo có thể ngừng nhận dữ liệu.", "An hourly write limit reduces wear but can pause new writes to virtual RAM."),
-            listOf(16, 32, 64, -1), guard, listOf(t("Cao · 16 GB", "High · 16 GB"), t("Cân bằng · 32 GB", "Balanced · 32 GB"),
-                t("Thấp · 64 GB", "Low · 64 GB"), t("Không giới hạn", "Unlimited")))
+            listOf(16, 32, 64, 120), guard, listOf(t("Cao · 16 GB", "High · 16 GB"), t("Cân bằng · 32 GB", "Balanced · 32 GB"),
+                t("Thấp · 64 GB", "Low · 64 GB"), t("Rất thấp · 120 GB", "Very low · 120 GB")))
         val used = Store.writtenGB(a)?.let { String.format(java.util.Locale.getDefault(), "%.2f", it) } ?: "—"
-        val amount = if (guard == -1) "$used GB / ∞" else "$used / $guard GB"
+        val amount = "$used / $guard GB"
         list.addView(words(t("Đã ghi $amount trong giờ qua", "Written in the last hour · $amount"), 13f, Look.TEXT, true))
         row(Store.MBPS, t("Tốc độ RAM ảo", "Virtual RAM speed"),
             t("Ghi và đọc trước nhanh hơn có thể làm chậm tác vụ khác. Game luôn đọc ngay khi cần.",

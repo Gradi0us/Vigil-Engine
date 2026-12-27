@@ -1,7 +1,7 @@
 // Sổ 61 ngăn tương thích bản cũ. Cộng phút hiện tại và 59 phút trước.
 typedef struct { u64 minute, bytes; } DiskMinute;
 static void disk_account(u64 sum, bool blocked) {
-    if (!opt_on(OPT_MEM_QUOTA)) return;
+    if (!opt_on(OPT_MEM_QUOTA) && !opt_on(OPT_MEM_WASTE)) return;
     atomic_store(&ram_pages.quota, sum);
     if (!atomic_exchange(&ram_pages.exhausted, blocked) && blocked)
         fprintf(stderr, "mem.odia: hết hạn mức ghi quota=%.3f/%.0f MB\n", sum / 1048576., disk_limit / 1048576.);
@@ -22,22 +22,42 @@ static bool disk_charge_locked(u64 n) {
         u64 need = reserve + n;
         if (v.f_bavail < need / v.f_frsize + (need % v.f_frsize != 0)) return false;
     }
-    ssize_t bytes = pread(disk_log, m, sizeof m, 0);
-    if (bytes != 0 && bytes != (ssize_t)sizeof m) return false;
-    for (unsigned i = 0; i < 61; i++) {
+    struct stat st;
+    if (fstat(disk_log, &st)) return false;
+    bool broken = st.st_size && st.st_size != (off_t)sizeof m;
+    if (!broken && st.st_size && pread(disk_log, m, sizeof m, 0) != (ssize_t)sizeof m) return false;
+    u64 future = 0;
+    for (unsigned i = 0; i < 61 && !broken; i++) {
         if (!m[i].bytes) continue;
-        if (m[i].minute > now || m[i].minute % 61 != i || m[i].bytes > UINT64_MAX / 64) return false;
-        if (now - m[i].minute < 60) sum += m[i].bytes;
+        if (m[i].minute % 61 != i || m[i].bytes > UINT64_MAX / 64) {
+            broken = true;
+        } else if (m[i].minute > now) {
+            future += m[i].bytes;
+            m[i] = (DiskMinute){0};
+        } else if (now - m[i].minute < 60) sum += m[i].bytes;
     }
-    if (!n || sum >= disk_limit || n > disk_limit - sum) {
-        disk_account(sum, n || sum >= disk_limit ||
-            (!n && ram_pages.exhausted && ram_pages.quota == sum));
-        return !n;
+    DiskMinute *k = &m[now % 61];
+    if (k->minute != now) *k = (DiskMinute){now, 0};
+    // Gộp cả ngăn trùng chỉ số khi đồng hồ lùi đúng bội số 61 phút.
+    if (broken || future > UINT64_MAX / 64 - k->bytes) {
+        memset(m, 0, sizeof m);
+        sum = disk_limit == UINT64_MAX ? disk_guard(120) : disk_limit;
+        *k = (DiskMinute){now, sum};
+        broken = true;
+    } else {
+        k->bytes += future;
+        sum += future;
     }
-    DiskMinute *k = &m[now % 61]; if (k->minute != now) *k = (DiskMinute){ now, 0 };
-    k->bytes += n; bool ok = pwrite(disk_log, m, sizeof m, 0) == (ssize_t)sizeof m;
-    if (ok) disk_account(sum + n, sum + n == disk_limit);
-    return ok;
+    bool allowed = !n || (sum < disk_limit && n <= disk_limit - sum && n <= UINT64_MAX / 64 - k->bytes);
+    if (allowed) { k->bytes += n; sum += n; }
+    // Kể cả khi chỉ xem hoặc đã hết hạn mức, phải lưu mốc mới để nó tự hết hạn.
+    if (broken || future || (allowed && n)) {
+        if (pwrite(disk_log, m, sizeof m, 0) != (ssize_t)sizeof m) return false;
+        if (st.st_size > (off_t)sizeof m && ftruncate(disk_log, sizeof m)) return false;
+    }
+    disk_account(sum, !allowed || sum >= disk_limit ||
+        (!n && ram_pages.exhausted && ram_pages.quota == sum));
+    return allowed;
 }
 static bool disk_reserve(u64 n) {
     disk_busy = false;
@@ -68,6 +88,7 @@ static bool disk_store(int slot, const u8 *copy) {
         if (wrote != DISK_CHUNK) return false;
         disk_latency(start,DISK_CHUNK);
         atomic_fetch_add(&disk_wrote, DISK_CHUNK);
+        atomic_fetch_add(&ram_pages.writes, DISK_CHUNK);
         return true;
     }
     const u64 hp = 4096; // Trang Windows, kể cả khi trang máy lớn hơn.

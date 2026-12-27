@@ -99,6 +99,7 @@ internal object EngineText {
         "mem.ramao" to "Set private virtual memory size",
         "mem.demao" to "Cache virtual memory pages",
         "mem.hanmuc" to "Report the disk write limit",
+        "mem.ghithua" to "Delay virtual RAM writes for short-lived data",
         "mem.ghilai" to "Avoid rewriting nearly unchanged pages",
         "mem.onong" to "Shrink the cache in stages and retain reused pages",
         "mem.daysom" to "Reserve memory based on GPU speed",

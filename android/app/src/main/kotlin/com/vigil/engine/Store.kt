@@ -125,6 +125,7 @@ object Store {
         if (!file.exists() || file.length() == 0L) return 0.0
         return try {
             val bytes = ByteArray(61 * 16)
+            if (file.length() != bytes.size.toLong()) return null
             file.inputStream().use { java.io.DataInputStream(it).readFully(bytes) }
             val buf = java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN)
             val minute = System.currentTimeMillis() / 60000
@@ -132,12 +133,21 @@ object Store {
             repeat(61) {
                 val time = buf.long
                 val n = buf.long
-                if (time in (minute - 59)..minute && n in 0..(Long.MAX_VALUE / 32)) total += n
+                if (n !in 0..(Long.MAX_VALUE / 32) || (n != 0L && time % 61 != it.toLong())) return null
+                if (time >= minute - 59) total += n
             }
             total / (1L shl 30)
         } catch (_: java.io.IOException) { null }
     }
-    fun memory(c: Context, key: String) = prefs(c).getInt(key, 0)
+    fun memory(c: Context, key: String): Int {
+        val value = prefs(c).getInt(key, 0)
+        if (key != GUARD) return value
+        return when (value) {
+            -1 -> 120
+            16, 32, 64, 120 -> value
+            else -> 32
+        }
+    }
     fun memoryMax(info: android.app.ActivityManager.MemoryInfo): Int {
         val keep = maxOf(info.threshold, info.totalMem / 10, 1L shl 30)
         return ((info.totalMem - keep).coerceAtLeast(0L) shr 20).toInt().coerceAtMost(65536)
@@ -172,7 +182,7 @@ object Store {
         if (page != 0) e[PAGE] = page.toString()
         if (page != -1) {
             if (memory(c, CACHE) > 0) e[CACHE] = memory(c, CACHE).toString()
-            e[GUARD] = (memory(c, GUARD).takeIf { it in listOf(16, 64, -1) } ?: 32).toString()
+            e[GUARD] = memory(c, GUARD).toString()
             e[MBPS] = memory(c, MBPS).toString()
         }
         e["VIGIL_LOW_BYTES"] = info.threshold.toString()

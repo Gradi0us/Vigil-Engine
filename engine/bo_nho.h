@@ -37,6 +37,7 @@ void ram_report(FILE *f);                         // in cùng opt_report: từng
 typedef struct { u64 total, avail, swap_total, swap_free, rss, swap, anon, file, minflt, majflt; } RamInfo; // byte, trừ hai số lỗi trang
 typedef struct {
     _Atomic u64 used, cached, mapped, hits, misses, reads, writes, backs, limit, quota, fresh, rewrite, hot;
+    _Atomic u64 waste[3];
     _Atomic bool exhausted;
 } RamPageStats;
 extern RamPageStats ram_pages;

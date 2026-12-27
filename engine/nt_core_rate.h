@@ -12,7 +12,7 @@ static u64 disk_clock(void) {
 }
 static u64 disk_guard(int gb) {
     if (gb == -1) return UINT64_MAX;
-    return (u64)(gb == 16 || gb == 64 ? gb : 32) << 30;
+    return (u64)(gb == 16 || gb == 64 || gb == 120 ? gb : 32) << 30;
 }
 static int disk_rate(int speed, double ns_mb, u64 loss) {
     if (speed) return speed;
