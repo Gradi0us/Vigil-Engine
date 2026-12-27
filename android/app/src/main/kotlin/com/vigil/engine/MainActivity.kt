@@ -49,6 +49,11 @@ class MainActivity : Activity() {
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         Look.initLanguage(this)
+        if (packageName == "com.vigil.pc") {
+            startActivity(Launch.desktop(this, null))
+            finish()
+            return
+        }
         vietnamese = Look.vi()
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; fitsSystemWindows = true; setPadding(dp(12), dp(4), dp(12), dp(4)) }
         box.addView(row(*listOf(Look.t("Chương trình", "Programs"), Look.t("Tự kiểm", "Tests"), Look.t("Tối ưu", "Tune"), Look.t("Kết quả", "Results")).mapIndexed { i, s -> button(s) { tab = i; show() } }.toTypedArray()))
@@ -61,7 +66,7 @@ class MainActivity : Activity() {
     override fun onSaveInstanceState(o: Bundle) { super.onSaveInstanceState(o); o.putInt("tab", tab) }
     override fun onResume() {
         super.onResume()
-        if (busy) return
+        if (isFinishing || busy) return
         Look.initLanguage(this)
         if (vietnamese != Look.vi()) recreate() else show()
     }

@@ -23,6 +23,7 @@ object Store {
     fun games(c: Context) = File(c.filesDir, "games").apply { mkdirs() }                  // game đã chép vào app: đọc nhanh nhất, không qua lớp FUSE
     fun outside(c: Context) = File(c.getExternalFilesDir(null) ?: c.filesDir, "exe").apply { mkdirs() } // chép bằng adb hoặc cáp USB
     fun samples(c: Context) = File(c.filesDir, "tu-kiem").apply { mkdirs() }
+    fun imports(c: Context) = File(c.filesDir, "imports").apply { mkdirs() }
     fun results(c: Context) = File(c.getExternalFilesDir(null) ?: c.filesDir, "ketqua").apply { mkdirs() }
     fun tmp(c: Context) = File(c.cacheDir, "tmp").apply { mkdirs() }
     fun envFile(c: Context) = File(c.filesDir, "run.env")

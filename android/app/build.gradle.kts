@@ -7,6 +7,14 @@ plugins {
 
 android {
     namespace = "com.vigil.engine"
+    flavorDimensions += "edition"
+    productFlavors {
+        create("engine") { dimension = "edition" }
+        create("pc") {
+            dimension = "edition"
+            applicationId = "com.vigil.pc"
+        }
+    }
     compileSdk = 35
     ndkVersion = "27.1.12297006"                 // từ r27 trở lên. Máy có bản khác thì đổi số này theo SDK Manager
     defaultConfig {
@@ -30,7 +38,7 @@ android {
 }
 
 // Bản dựng cũ thiếu libvigilrun.so thì tự kiểm không chạy được: báo ngay lúc dựng thay vì để tới lúc cài
-tasks.matching { it.name == "assembleDebug" || it.name == "assembleRelease" }.configureEach {
+tasks.matching { it.name.matches(Regex("assemble(Engine|Pc)(Debug|Release)")) }.configureEach {
     val apks = layout.buildDirectory.dir("outputs/apk")
     doLast {
         apks.get().asFile.walk().filter { it.extension == "apk" }.forEach { apk ->

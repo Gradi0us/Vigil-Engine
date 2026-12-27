@@ -72,7 +72,7 @@ class PeInfo private constructor(private val f: RandomAccessFile) {
         val pick = all.filter { it.size >= want }.minWithOrNull(compareBy({ it.size }, { -it.bits })) ?: all.maxWithOrNull(compareBy({ it.size }, { it.bits })) ?: return null
         val e = entries(base + (icons.second and 0x7fffffffL)).firstOrNull { it.first == pick.id } ?: return null
         val d = leaf(base, e.second)
-        if (d.capacity() > 8 && d.getInt(0) == 0x474e5089) return BitmapFactory.decodeByteArray(d.array(), 0, d.capacity())
+        if (d.capacity() > 8 && d.getInt(0) == 0x474e5089) return Covers.decode(android.graphics.ImageDecoder.createSource(ByteBuffer.wrap(d.array())), want)
         return dib(d)
     }
     private fun dib(d: ByteBuffer): Bitmap? {

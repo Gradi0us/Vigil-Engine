@@ -6,16 +6,17 @@ import java.io.IOException
 import java.util.Locale
 
 /** Một chương trình hiện trên màn hình nền. */
-class Program(val name: String, val exe: File, val args: List<String> = emptyList(), val cover: File? = null, val library: Boolean = false)
+class Program(val name: String, val exe: File, val args: List<String> = emptyList(), val cover: File? = null, val library: Boolean = false, val folder: File = exe.parentFile ?: exe, val query: String = "")
 
 /** Gom chương trình từ thư viện của app chứa engine, lối tắt Windows đã cài, và các thư mục game. */
 object Programs {
     fun shelf(c: Context) = File(c.filesDir, "ban-game.tsv") // app chứa engine ghi: tên, EXE, ảnh bìa, tham số
-    private val dull = Regex("(unins|uninst|setup|install|crash|report|redist|vcredist|dxsetup|dxwebsetup|helper|updater|update|prereq|touchup|cleanup|dotnet|directx|oalinst|physx|launchermod|quicksfv|easyanticheat|start_protected_game).*", RegexOption.IGNORE_CASE)
+    internal val dull = Regex("(unins|uninst|setup|install|crash|report|redist|vcredist|dxsetup|dxwebsetup|helper|updater|update|prereq|touchup|cleanup|dotnet|directx|oalinst|physx|launchermod|quicksfv|easyanticheat|start_protected_game).*", RegexOption.IGNORE_CASE)
 
     fun find(c: Context): List<Program> {
         val out = LinkedHashMap<String, Program>()
-        fun add(p: Program) { if (p.exe.isFile) out.putIfAbsent(p.exe.path.lowercase(Locale.ROOT), p) }
+        val hidden = Library.read(c, out)
+        fun add(p: Program) { if (out.size < 2000 && p.exe.path.lowercase() !in hidden && p.exe.isFile) out.putIfAbsent(p.exe.path.lowercase(Locale.ROOT), p) }
         try {
             shelf(c).takeIf { it.isFile }?.forEachLine { row ->
                 val f = row.split('\t')

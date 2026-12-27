@@ -13,6 +13,9 @@ internal fun checkedUrl(uri: URI, hosts: Collection<String>): URI {
 }
 
 internal fun File.sha256(tick: () -> Unit = {}): String {
+    tick()
+    runCatching { Core.Job().request(7, this)?.getString("sha256") }.getOrNull()
+        ?.takeIf { it.matches(Regex("[0-9a-fA-F]{64}")) }?.let { tick(); return it.lowercase() }
     val digest = MessageDigest.getInstance("SHA-256")
     inputStream().use { src ->
         val buf = ByteArray(65536)
@@ -80,6 +83,10 @@ internal fun <T> recover(file: File, empty: () -> T, parse: (String) -> T): T {
 internal data class BinaryInfo(val arch: String, val clr: Boolean, val imports: Set<String>)
 
 internal fun binaryInfo(file: File): BinaryInfo? = runCatching {
+    runCatching { Core.Job().request(1, file) }.getOrNull()?.let { info ->
+        if (info.has("clr") && info.has("arch") && info.has("imports"))
+            return BinaryInfo(info.getString("arch"), info.getBoolean("clr"), info.getJSONArray("imports").strings().toSet())
+    }
     RandomAccessFile(file, "r").use { f ->
         fun word(at: Long): Int { f.seek(at); return java.lang.Short.reverseBytes(f.readShort()).toInt() and 65535 }
         fun num(at: Long): Long { f.seek(at); return Integer.reverseBytes(f.readInt()).toLong() and 0xffffffffL }

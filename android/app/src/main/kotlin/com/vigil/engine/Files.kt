@@ -15,35 +15,51 @@ object Files {
     /** content://com.android.externalstorage.documents/tree/primary:Games -> /storage/emulated/0/Games. Engine cần đường dẫn thật; null nếu là kho trên mạng. */
     fun pathOf(tree: Uri): File? {
         if (tree.authority != "com.android.externalstorage.documents") return null
-        val id = DocumentsContract.getTreeDocumentId(tree)
+        val id = if (DocumentsContract.isTreeUri(tree)) DocumentsContract.getTreeDocumentId(tree) else DocumentsContract.getDocumentId(tree)
         val at = id.indexOf(':')
         if (at < 0) return null
         val volume = id.substring(0, at); val rest = id.substring(at + 1)
+        if (!volume.matches(Regex("[a-zA-Z0-9_-]+")) || rest.split('/').any { it == ".." || it == "." }) return null
         val base = if (volume == "primary") Environment.getExternalStorageDirectory() else File("/storage/$volume")
         return if (rest.isEmpty()) base else File(base, rest)
     }
 
     /** Chép cả cây vào thư mục riêng của app, không cần quyền truy cập mọi tệp. Trả về số tệp. */
-    fun copyTree(c: Context, tree: Uri, to: File, say: (String) -> Unit): Int {
+    fun copyTree(c: Context, tree: Uri, to: File, tick: () -> Unit = {}, say: (String) -> Unit): Int {
         var files = 0; var bytes = 0L; var told = 0L
-        fun walk(id: String, dir: File) {
+        val buffer = ByteArray(65536)
+        var left = 100000
+        fun walk(id: String, dir: File, depth: Int) {
+            require(depth <= 48)
             if (!dir.isDirectory && !dir.mkdirs()) throw IOException(Look.t("không tạo được ${dir.path}", "Can't create ${dir.path}"))
             val kids = ArrayList<Triple<String, String, Boolean>>()
             c.contentResolver.query(DocumentsContract.buildChildDocumentsUriUsingTree(tree, id),
                 arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_MIME_TYPE), null, null, null)?.use { q ->
-                while (q.moveToNext()) kids.add(Triple(q.getString(0), q.getString(1), q.getString(2) == DocumentsContract.Document.MIME_TYPE_DIR))
-            }
+                while (q.moveToNext()) {
+                    tick()
+                    require(--left >= 0 && q.getString(0).length <= 4096 && q.getString(1).length in 1..255)
+                    kids.add(Triple(q.getString(0), q.getString(1), q.getString(2) == DocumentsContract.Document.MIME_TYPE_DIR))
+                }
+            } ?: throw IOException(Look.t("Không đọc được thư mục", "Cannot read folder"))
             for ((kid, name, isDir) in kids) {
                 if (name.contains('/') || name == "." || name == "..") continue           // tên do bên ngoài đưa: không cho thoát khỏi thư mục đích
                 val target = File(dir, name)
-                if (isDir) { walk(kid, target); continue }
+                if (isDir) { walk(kid, target, depth + 1); continue }
                 val from = c.contentResolver.openInputStream(DocumentsContract.buildDocumentUriUsingTree(tree, kid)) ?: throw IOException(Look.t("không đọc được $name", "Can't read $name"))
-                from.use { i -> target.outputStream().use { o -> bytes += i.copyTo(o, 1 shl 20) } }
+                from.use { i -> target.outputStream().use { o ->
+                    while (true) {
+                        tick()
+                        val n = i.read(buffer)
+                        if (n < 0) break
+                        o.write(buffer, 0, n)
+                        bytes += n
+                    }
+                } }
                 files++
                 val now = System.nanoTime(); if (now - told > 300_000_000) { told = now; say(Look.t("Đang chép: $files tệp, ${bytes shr 20} MB\n$name", "Copying: $files files, ${bytes shr 20} MB\n$name")) }
             }
         }
-        walk(DocumentsContract.getTreeDocumentId(tree), to)
+        walk(DocumentsContract.getTreeDocumentId(tree), to, 0)
         return files
     }
 
