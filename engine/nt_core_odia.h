@@ -365,5 +365,5 @@ static void disk_start(void) {
     disk_speed = speed ? atoi(speed) : 0;
     if (disk_speed < -1 || disk_speed > 65536) disk_speed = 0;
     const char *t = getenv("VIGIL_ODIA_THU"); disk_try = t && *t == '1'; pthread_t h; pthread_attr_t a; opt_unit(OPT_MEM_DISK, "byte");
-    pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 256 << 10); pthread_create(&h, &a, disk_main, NULL); pthread_attr_destroy(&a);
+    pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 256 << 10); role_create(&h, &a, disk_main, NULL); pthread_attr_destroy(&a);
 }

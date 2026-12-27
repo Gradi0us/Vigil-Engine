@@ -4371,6 +4371,7 @@ static void *ahead_loop(void *);
 #pragma weak ram_pressure
 #pragma weak pe_jit_prot
 static void *translate_loop(void *unused) {
+    role_auxiliary();
     (void)unused;
     pthread_mutex_lock(&jobs_mu);
     for (;;) {
@@ -4478,14 +4479,14 @@ bool jit_init(void) {
     if (opt_on(OPT_CPU_AHEAD_ENABLE) && module_at) {
         opt_unit(OPT_CPU_AHEAD_ENABLE, "khối đã dùng");
         pthread_t worker;
-        if (!pthread_create(&worker, NULL, ahead_loop, NULL)) {
+        if (!role_create(&worker, NULL, ahead_loop, NULL)) {
             pthread_detach(worker);
             ahead_on = true;
         }
     }
     if (opt_on(OPT_CPU_BUILDTHREAD)) {
         pthread_t worker;
-        if (!pthread_create(&worker, NULL, translate_loop, NULL)) {
+        if (!role_create(&worker, NULL, translate_loop, NULL)) {
             pthread_detach(worker);
             jobs_on = true;
         }
@@ -4786,6 +4787,7 @@ static Block *load_block(u64 rip, bool extra, RestoreBatch *batch) {
     return b;
 }
 static void *ahead_loop(void *unused) {
+    role_auxiliary();
     (void)unused;
     for (;;) {
         AheadBatch batch;

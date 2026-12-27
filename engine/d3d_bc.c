@@ -131,7 +131,7 @@ static void *job_run(void *p) {
 }
 void bc_decode(VkFormat f, const u8 *s, u64 row, u32 w, u32 h, u8 *d, u64 drow, int threads) {
     Job j = { .f = f, .s = s, .row = row, .w = w, .h = h, .d = d, .drow = drow }; pthread_t t[8]; int n = 0; if (threads > 8) threads = 8; if ((u64)w * h < 1 << 16) threads = 1;
-    pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 256 << 10); while (n < threads - 1 && !pthread_create(&t[n], &a, job_run, &j)) n++; pthread_attr_destroy(&a);
+    pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 256 << 10); while (n < threads - 1 && !role_create(&t[n], &a, job_run, &j)) n++; pthread_attr_destroy(&a);
     job_run(&j); while (n) pthread_join(t[--n], NULL);
 }
 

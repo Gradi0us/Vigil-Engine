@@ -6,6 +6,7 @@
 //   epoll theo sườn: thử rồi xếp hàng đều làm khi giữ s->mu, nên sườn đến giữa chừng phải chờ khóa và sẽ thấy lượt vừa xếp.
 #define _GNU_SOURCE
 #include "nt_ext.h"
+#include "toi_uu.h"
 #include "nt_them_mang2.h"
 #include "nt_them_mang2_bang.h"
 #include <fnmatch.h>
@@ -308,7 +309,7 @@ static void engine_start(void) {
     enable_tso(); // từ đây có luồng khác ghi vào bộ nhớ của chương trình
     pthread_t t; pthread_attr_t a;
     pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 256 << 10);
-    if (epfd < 0 || pthread_create(&t, &a, engine_main, NULL)) die("không mở được luồng mạng");
+    if (epfd < 0 || role_create(&t, &a, engine_main, NULL)) die("không mở được luồng mạng");
     pthread_attr_destroy(&a);
 }
 static void watch(Sock *s) { // đang giữ s->mu. Đăng ký một lần cho cả đời fd; epoll báo ngay nếu đã sẵn sàng

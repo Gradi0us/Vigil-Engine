@@ -92,12 +92,68 @@ static void check_scores(void) {
     assert(!truncate(path, 9) && !load_scores(path, &h, copy));
     unlink(path);
 }
+static void check_balance(const double *power, int peak, int second) {
+    Member m[10] = {0};
+    for (int i = 0; i < 10; i++) {
+        m[i].tid = 10 + i;
+        if (i < 9) m[i].next = &m[i + 1];
+        for (int j = 0; j < 8; j++) CPU_SET(j, &m[i].old);
+        m[i].spent = 100;
+    }
+    ChildStart child = {.old = m->old};
+    CPU_SET(peak, &child.inherited);
+    assert(inherited_pin(&child, &child.inherited));
+    cpu_set_t changed = child.inherited;
+    CPU_SET(second, &changed);
+    assert(!inherited_pin(&child, &changed));
+    m[9].role = BACKGROUND;
+    m[1].spent = 1;
+    m[1].strong_until = 60;
+    m[0].spent = 79;
+    assert(reserve_for(m, power, 8, 100, false) == -1);
+    assert(reserve_for(m, power, 8, 100, true) == peak);
+    m[0].spent = 64;
+    assert(reserve_for(m, power, 8, 100, true) == -1);
+    m[0].spent = 90;
+    int reserved = reserve_for(m, power, 8, 100, false);
+    assert(reserved == peak);
+    plan_load(m, 10, reserved, power, 8, 100, 10);
+    cpu_set_t used;
+    CPU_ZERO(&used);
+    for (int i = 0; i < 10; i++) {
+        cpu_set_t set = balance_mask(&m[i], 10, reserved, power, 8, 10);
+        assert(!!CPU_ISSET(peak, &set) == (i == 0));
+        if (i == 1) assert(CPU_ISSET(second, &set));
+        if (i >= 8) { assert(CPU_COUNT(&set) == 7); continue; }
+        assert(CPU_COUNT(&set) == 1);
+        CPU_OR(&used, &used, &set);
+    }
+    assert(CPU_COUNT(&used) == 8);
+    cpu_set_t idle = balance_mask(&m[1], 10, reserved, power, 8, 61);
+    assert(CPU_COUNT(&idle) == 7);
+    m[2].strong_until = 60;
+    plan_load(m, 10, reserved, power, 8, 100, 20);
+    assert(m[2].boost_cpu == (peak == 6 ? second : second + 1));
+    m[2].strong_until = 0;
+    CPU_ZERO(&m[1].old);
+    CPU_SET(3, &m[1].old);
+    plan_load(m, 10, reserved, power, 8, 100, 20);
+    cpu_set_t narrow = balance_mask(&m[1], 10, reserved, power, 8, 20);
+    assert(CPU_EQUAL(&narrow, &m[1].old));
+    plan_load(m, 10, -1, power, 8, 100, 61);
+    cpu_set_t released = balance_mask(&m[9], 10, -1, power, 8, 61);
+    assert(CPU_COUNT(&released) == 8);
+}
 int main(void) {
     double triple[] = {400,400,400,400,800,800,800,1000};
     double dual[] = {500,500,500,500,900,900,900,900};
     double pair[] = {500,500,500,500,500,500,900,900};
     double equal[] = {800,800,800,800,800,800,800,800};
     double tiny[] = {400,900};
+    vg_opt[OPT_SYNC_BALANCE] = 0;
+    check_balance(triple, 7, 4);
+    check_balance(pair, 6, 7);
+    check_balance(equal, 0, 1);
     check_layout(triple, 8, 7, 1, 4);
     check_layout(dual, 8, 4, 4, 4);
     check_layout(pair, 8, 6, 2, 6);

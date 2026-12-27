@@ -87,7 +87,7 @@ static void *dir_watch_main(void *a UNUSED) {
 }
 static void watch_wake(void) { u64 one = 1; if (watch_bell >= 0 && write(watch_bell, &one, 8) < 0) {} }
 static DirWatch *watch_new(File *f, u32 filter, bool tree, Obj *signal) { // đang giữ dir_mu
-    if (watch_bell < 0) { pthread_t t; pthread_attr_t a; watch_bell = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK); pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); sigset_t all, old; sigfillset(&all); pthread_sigmask(SIG_SETMASK, &all, &old); pthread_create(&t, &a, dir_watch_main, NULL); pthread_sigmask(SIG_SETMASK, &old, NULL); pthread_attr_destroy(&a); }
+    if (watch_bell < 0) { pthread_t t; pthread_attr_t a; watch_bell = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK); pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); sigset_t all, old; sigfillset(&all); pthread_sigmask(SIG_SETMASK, &all, &old); role_create(&t, &a, dir_watch_main, NULL); pthread_sigmask(SIG_SETMASK, &old, NULL); pthread_attr_destroy(&a); }
     int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC); if (fd < 0) return NULL;
     DirWatch *w = calloc(1, sizeof *w); w->f = f; w->fd = fd; w->filter = filter; w->tree = tree; w->tail = &w->head; w->signal = signal; watch_dir(w, "", 0); if (!w->dir_n) { close(fd); free(w); return NULL; } // chưa canh được chính thư mục gốc
     w->over = false; w->next = dir_watches; dir_watches = w; return w;

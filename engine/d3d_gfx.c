@@ -1265,7 +1265,7 @@ static bool try_hold(GShader *s) { int n = atomic_load(&s->o.refs); while (n > 0
 static bool job_busy(const Job *j) { return j && j->state != 3; }
 static Job *job_find(const Dev *d, u64 key) { for (Job *j = ah.by[key & 1023]; j; j = j->same) if (j->key == key && j->d == d) return j; return NULL; }
 static void ahead_wake(void) {
-    if (ah.crew < 2) { pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 4u << 20); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); if (!pthread_create(&t, &a, ahead_loop, NULL)) ah.crew++; pthread_attr_destroy(&a); }
+    if (ah.crew < 2) { pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 4u << 20); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); if (!role_create(&t, &a, ahead_loop, NULL)) ah.crew++; pthread_attr_destroy(&a); }
     pthread_cond_signal(&ah.work);
 }
 static Pending *queue_variant(GCtx *g, const PKey *k) {

@@ -173,7 +173,7 @@ static void job_put(Job *j) { // luồng đọc mở dần theo số việc đan
     int most=limit>0?MIN(limit,16):6;
     atomic_fetch_add(&j->b->left, 1); j->next = NULL;
     pthread_mutex_lock(&job_mu); bool more = (jobs || !workers) && workers < most;
-    if (more) { pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 256 << 10); if (!pthread_create(&t, &a, job_main, NULL)) workers++; pthread_attr_destroy(&a); }
+    if (more) { pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 256 << 10); if (!role_create(&t, &a, job_main, NULL)) workers++; pthread_attr_destroy(&a); }
     if (!workers) { pthread_mutex_unlock(&job_mu); job_run(j); return; } // không mở được luồng nào: tự làm
     *jobs_end = j; jobs_end = &j->next; pthread_cond_signal(&job_cv); pthread_mutex_unlock(&job_mu);
 }
