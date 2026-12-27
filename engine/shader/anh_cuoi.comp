@@ -62,7 +62,10 @@ void search(ivec2 g,int side) {
             if(best<.006) break;
             ivec2 base=v;
             int r=stepSize==4 ? 3 : 1;
-            for(int y=-r;y<=r;y++) for(int x=-r;x<=r;x++) {
+            // Base is a multiple of 2*stepSize. Nonzero offsets therefore cost
+            // at least .00035*stepSize, even when every colour matches.
+            float floorCost=.00035*float(stepSize);
+            for(int y=-r;y<=r && best>floorCost;y++) for(int x=-r;x<=r;x++) {
                 if(x==0 && y==0) continue;
                 ivec2 d=base+ivec2(x,y)*stepSize;
                 float e=cost(a,p,d,side);
@@ -85,8 +88,10 @@ void main() {
     }
     if(!inside(p)) return;
     int i=2*n+p.y*size.x+p.x;
-    uint a=pixel(p,0), b=pixel(p,1);
-    if(changed==0u || bad*5u>=2u*uint(cells) || a==b) { data[i]=a; return; }
+    uint a=pixel(p,0);
+    if(changed==0u || bad*5u>=2u*uint(cells)) { data[i]=a; return; }
+    uint b=pixel(p,1);
+    if(a==b) { data[i]=a; return; }
     uint result=packUnorm4x8(.5*(unpackUnorm4x8(a)+unpackUnorm4x8(b)));
     float best=.065;
     for(int side=0;side<2;side++) {
@@ -94,7 +99,9 @@ void main() {
         if(all(equal(v,ivec2(0)))) continue;
         ivec2 x=p-ivec2(round(vec2(v)*.5)), y=x+v;
         if(!inside(x)||!inside(y)) continue;
-        if(length(vec2(flow(x,side)-v))>1.5 || length(vec2(flow(y,1-side)+v))>1.5) continue;
+        // Integer vectors: length <= 1.5 iff both absolute components are <= 1.
+        ivec2 error=max(abs(flow(x,side)-v),abs(flow(y,1-side)+v));
+        if(any(greaterThan(error,ivec2(1)))) continue;
         uint u=pixel(x,side), w=pixel(y,1-side);
         float e=diff(u,w);
         if(e<best) {

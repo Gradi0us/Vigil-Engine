@@ -11,7 +11,10 @@ typedef struct {
     uint32_t width, height;
     int fp16, upscale;
     struct AHardwareBuffer *input, *output;
+    int filter;
+    float gain;
 } NpuGraph;
+enum { NPU_BASE, NPU_RCAS, NPU_OPTICS_LIGHT };
 
 enum { NPU_OK, NPU_INVALID, NPU_UNAVAILABLE, NPU_SYSTEM, NPU_TIMEOUT,
        NPU_DRIVER, NPU_BUSY, NPU_FD };

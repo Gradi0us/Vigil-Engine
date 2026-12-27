@@ -134,8 +134,12 @@ static void fluid_record(Swap *s, Frame *f, u32 at, Picture area, int interval, 
     FluidJob *j = &g->jobs[slot];
     *j = (FluidJob){ .at=at, .area=area, .interval=interval, .time=time, .period=g->gap };
     if (atomic_load(&g->skip)) {
-        atomic_fetch_sub(&g->skip,1);
+        // Only the final skipped frame can be the reference for the next pair.
+        // The presenter only ever extends this counter. The producer alone
+        // decrements it, so returning early cannot leave a stale A/B slot.
+        u32 remaining = atomic_fetch_sub(&g->skip,1);
         j->throttled = true;
+        if (remaining > 1) return;
     } else if (pair && g->gap >= 8000000 && g->gap+500000 >= 2*atomic_load(&g->refresh)) {
         VkResult r = d->vkAcquireNextImageKHR(d->h,s->chain,0,g->stats[slot].got,0,&j->middle);
         j->compute = !r || r == VK_SUBOPTIMAL_KHR;

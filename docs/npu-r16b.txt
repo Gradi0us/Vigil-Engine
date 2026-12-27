@@ -1,0 +1,10 @@
+request_sync 1
+libneuronusdk_adapter.10.mtk.so RCAS 640x360 rc=0 samples=12 max_abs=0.000869691 npu_ms=13.150 total_ms=15.833 p95_ms=24.083 fences=14 quality=PASS
+libneuronusdk_adapter.10.mtk.so OpticsLight2x 640x360 rc=0 samples=12 max_abs=0.000304759 npu_ms=8.413 total_ms=10.920 p95_ms=14.485 fences=14 quality=PASS
+libneuronusdk_adapter.10.mtk.so RCAS 1280x720 rc=0 samples=12 max_abs=0.000869691 npu_ms=55.918 total_ms=60.596 p95_ms=67.010 fences=14 quality=PASS
+libneuronusdk_adapter.10.mtk.so OpticsLight2x 1280x720 rc=0 samples=12 max_abs=0.000304759 npu_ms=21.567 total_ms=27.020 p95_ms=34.757 fences=14 quality=PASS
+request_sync 0
+libneuronusdk_adapter.10.mtk.so RCAS 640x360 rc=0 samples=12 max_abs=0.000869691 npu_ms=12.378 total_ms=14.817 p95_ms=18.189 fences=0 quality=PASS
+libneuronusdk_adapter.10.mtk.so OpticsLight2x 640x360 rc=0 samples=12 max_abs=0.000304759 npu_ms=7.188 total_ms=10.517 p95_ms=13.228 fences=0 quality=PASS
+libneuronusdk_adapter.10.mtk.so RCAS 1280x720 rc=0 samples=12 max_abs=0.000869691 npu_ms=54.615 total_ms=61.223 p95_ms=69.010 fences=0 quality=PASS
+libneuronusdk_adapter.10.mtk.so OpticsLight2x 1280x720 rc=0 samples=12 max_abs=0.000304759 npu_ms=25.408 total_ms=33.992 p95_ms=40.616 fences=0 quality=PASS
