@@ -91,6 +91,8 @@ android/vigil_android.c
 android/vigil_android.h
 core/nhip.c
 core/nhip.h
+docs/img/results-dark.svg
+docs/img/results-light.svg
 engine/Makefile
 engine/arm_caps.h
 engine/bo_nho.c

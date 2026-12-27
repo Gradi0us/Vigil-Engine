@@ -8,7 +8,8 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-DOCS = ("README.md", "THIRD-PARTY.md", "RELEASE-CHECK.md", ".gitignore")
+CLIPS = ("docs/img/demo.webp", "docs/img/fluidmotion.webp")
+DOCS = ("README.md", "THIRD-PARTY.md", "RELEASE-CHECK.md", ".gitignore", "docs/img/banner.svg", *CLIPS)
 WRAPPER = "android/gradle/wrapper/gradle-wrapper.jar"
 WRAPPER_SHA = "7d3a4ac4de1c32b59bc6a4eb8ecb8e612ccd0cf1ae1e99f66902da64df296172"
 OCTET = r"(?:25[0-5]|2[0-4]\d|1?\d?\d)"
@@ -47,6 +48,11 @@ def scan(file, name):
                 digest.update(chunk)
             if digest.hexdigest() != WRAPPER_SHA:
                 raise ValueError("unexpected wrapper")
+        return
+    if name in CLIPS:  # ảnh động đã xem bằng mắt; chỉ nhận WebP không kèm siêu dữ liệu
+        data = file.read_bytes()
+        if data[:4] + data[8:12] != b"RIFFWEBP" or b"EXIF" in data[:64] or b"XMP " in data[:64]:
+            raise ValueError(f"unexpected clip: {name}")
         return
     with file.open(encoding="utf8") as stream:
         for number, line in enumerate(stream, 1):

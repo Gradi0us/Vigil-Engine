@@ -9,8 +9,8 @@ from xml.etree import ElementTree as ET
 HERE = Path(__file__).resolve().parent
 OUT = HERE.parents[1] / 'docs' / 'img'
 FIELDS = ('release', 'device', 'game', 'duration', 'scene')
-METRICS = dict(average_fps='Average FPS', minimum_fps='Lowest FPS',
-               peak_ram_gb='Peak RAM (GB)', writes_gb_per_hour='Storage writes (GB/h)')
+METRICS = dict(average_fps='Average FPS', minimum_fps='Lowest one-second FPS',
+               ram_gib='Game memory while moving (GiB)', writes_mb='Storage writes per run (MB)')
 THEMES = {
     'light': ('#eef3f8', '#ffffff', '#14243a', '#076d68'),
     'dark': ('#101822', '#1c2939', '#f2f7fc', '#59ddc5'),
@@ -63,6 +63,8 @@ def render(rows, theme):
     label(16, y, 'Vigil PC', 23, True)
     for i, row in enumerate(rows, 1):
         for key in FIELDS:
+            if i > 1 and key != 'release' and row[key] == rows[0][key]:
+                continue  # cùng điều kiện với dòng đầu
             value = row[key] or 'not measured'
             prefix = f'[{i}] Release' if key == 'release' else key.title()
             for part in textwrap.wrap(f'{prefix}: {value}', width=26):
@@ -107,7 +109,7 @@ def self_test():
         other = dict(row, average_fps=dict(value=2, source='test:1'),
                      minimum_fps=dict(value=0, source='test:2'))
         third = dict(row, average_fps=dict(value=1, source='test:3'),
-                     peak_ram_gb=dict(value=4, source='test:4'))
+                     ram_gib=dict(value=4, source='test:4'))
         svg = ET.fromstring(render([row, other, third], theme))
         bars = svg.findall(".//{*}rect[@height='13']")
         assert [float(b.get('width')) for b in bars] == [356, 178, 0, 356]
