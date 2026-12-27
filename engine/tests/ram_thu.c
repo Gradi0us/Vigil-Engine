@@ -154,7 +154,8 @@ int main(int argc, char **argv) {
         ram_pages.fresh = 12;
         ram_pages.rewrite = 3;
         ram_report(stdout);
-        return !opt_on(OPT_MEM_EARLY) || opt_on(OPT_MEM_WASTE) || opt_on(OPT_MEM_CHUNK) || opt_on(OPT_MEM_DYNAMIC) || opt_on(OPT_MEM_STALE);
+        return !opt_on(OPT_MEM_EARLY) || opt_on(OPT_MEM_WASTE) || opt_on(OPT_MEM_CHUNK) || opt_on(OPT_MEM_DYNAMIC) || opt_on(OPT_MEM_STALE)
+            || opt_on(OPT_MEM_PREPARE) || opt_on(OPT_MEM_YIELD) || opt_on(OPT_MEM_PROTECT);
     }
     if (argc > 1 && !strcmp(argv[1], "ledger")) {
         ram_stats_start();
