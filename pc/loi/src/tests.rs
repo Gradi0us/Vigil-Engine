@@ -97,6 +97,18 @@ fn fixture(bits: u8) -> Vec<u8> {
     b
 }
 #[test]
+fn manual_scan() {
+    let d = Sandbox::new();
+    let s = format!(r#"{{"path":{},"manual":true}}"#, q(&d.0));
+    assert!(request(3, &s).contains(r#""games":[]"#));
+    fs::write(d.0.join("d3d11cube.exe"), b"MZ").unwrap();
+    assert!(request(3, &s).contains("d3d11cube.exe"));
+    fs::create_dir(d.0.join("launcher")).unwrap();
+    fs::write(d.0.join("launcher/Setup.EXE"), []).unwrap();
+    let result = request(3, &s);
+    assert!(result.contains("launcher/Setup.EXE") && result.contains("d3d11cube.exe"));
+}
+#[test]
 fn metadata_and_scan() {
     let d = Sandbox::new();
     let path = d.0.join("main.exe");

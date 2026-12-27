@@ -6,8 +6,6 @@ import android.graphics.Color
 import android.hardware.input.InputManager
 import android.os.Build
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
 import android.os.PowerManager
 import android.os.VibrationEffect
 import android.os.Vibrator
@@ -22,7 +20,6 @@ import android.view.View
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
-import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
 import android.widget.TextView
 import android.widget.Toast
@@ -34,6 +31,7 @@ import kotlin.math.roundToInt
 /** Màn hình chạy một chương trình Windows, trong tiến trình :engine. Chương trình xong thì cả tiến trình kết thúc và màn hình này tự mất. */
 class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputManager.InputDeviceListener {
     companion object {
+        const val READY = "firstFrame"
         const val EXE = "exe"
         const val ARGS = "args"
         const val SCREEN = "screen"
@@ -44,13 +42,17 @@ class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputM
         const val FLAGS = "flags"
     }
     private lateinit var screen: ScreenView
-    private lateinit var keys: PadView
-    private lateinit var corner: TextView
+    private lateinit var box: FrameLayout
+    private var keys: PadView? = null
+    private var corner: TextView? = null
+    private var session: PlaySession? = null
+    private var first = true
+    private var visible = false
+    private var mode = PadView.Mode.NONE
     private var started = false
     private var wide = 1280; private var high = 720
     private var drag = false                    // kéo ngón để di chuột tương đối, cho game góc nhìn thứ nhất
     private var hint = true; private var hinted = 0; private var period = 16_666_667L
-    private val clock = Handler(Looper.getMainLooper())
     private var fps: FpsLog? = null
 
     override fun onCreate(state: Bundle?) {
@@ -61,17 +63,14 @@ class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputM
         Regex("(\\d+)x(\\d+)").matchEntire(intent.getStringExtra(SCREEN) ?: "")?.let { wide = max(160, it.groupValues[1].toInt()); high = max(120, it.groupValues[2].toInt()) }
         drag = intent.getBooleanExtra(DRAG, false); hint = intent.getBooleanExtra(HINT, true)
         screen = ScreenView(this, wide, high, drag); screen.holder.addCallback(this)
-        keys = PadView(this, screen); keys.mode = PadView.Mode.entries.getOrElse(intent.getIntExtra(PAD, 0)) { PadView.Mode.NONE }
-        corner = TextView(this).apply { setTextColor(Color.WHITE); setShadowLayer(4f, 0f, 0f, Color.BLACK); textSize = 12f; visibility = if (intent.getBooleanExtra(FPS, true)) View.VISIBLE else View.GONE }
-        val box = FrameLayout(this)
-        box.setBackgroundColor(Color.BLACK)
+        box = FrameLayout(this)
         box.addView(screen, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
-        box.addView(keys, FrameLayout.LayoutParams(-1, -1))
-        box.addView(corner, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL))
+        controls(PadView.Mode.entries.getOrElse(intent.getIntExtra(PAD, 0)) { PadView.Mode.NONE })
+        if (intent.getBooleanExtra(FPS, false)) toggleFps()
         setContentView(box)
         screen.requestFocus()
         fastScreen()
-        getSystemService(InputManager::class.java).registerInputDeviceListener(this, clock)
+        getSystemService(InputManager::class.java).registerInputDeviceListener(this, null)
         try { startForegroundService(Intent(this, KeepService::class.java).putExtra(EXE, intent.getStringExtra(EXE))) } catch (_: IllegalStateException) { } // máy không cho: vẫn chơi được, chỉ dễ bị tắt khi ra nền
     }
     override fun onNewIntent(i: Intent?) { super.onNewIntent(i); if (i?.hasExtra(EXE) == true && i.getStringExtra(EXE) != intent.getStringExtra(EXE)) Toast.makeText(this, Look.t("Đang chạy chương trình khác. Đóng nó trước", "Close the other program first."), Toast.LENGTH_LONG).show() }
@@ -96,16 +95,43 @@ class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputM
     }
     override fun onWindowFocusChanged(has: Boolean) {
         super.onWindowFocusChanged(has)
-        if (has) { hideBars(); if (drag) screen.requestPointerCapture() } else { keys.drop(); padsOff() }
+        if (has) { hideBars(); if (drag) screen.requestPointerCapture() } else { keys?.drop(); screen.cancel(); padsOff() }
     }
-    private val beat = object : Runnable {
-        override fun run() {
-            if (started) { hinted = Engine.hint(hint, period); fps?.tick(hinted); corner.text = fps?.line ?: "" }
-            clock.postDelayed(this, 500)
+    private fun controls(next: PadView.Mode) {
+        mode = next
+        keys?.let { it.drop(); box.removeView(it) }
+        keys = if (next == PadView.Mode.NONE) null else PadView(this, screen).also {
+            it.mode = next
+            box.addView(it, 1, FrameLayout.LayoutParams(-1, -1))
         }
     }
-    override fun onResume() { super.onResume(); Engine.background(false); clock.post(beat) }
-    override fun onPause() { clock.removeCallbacks(beat); Engine.background(true); super.onPause() }
+    private fun toggleFps() {
+        corner?.let { box.removeView(it); corner = null; return }
+        corner = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            setShadowLayer(4f, 0f, 0f, Color.BLACK)
+            textSize = 12f
+            box.addView(this, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL))
+        }
+    }
+    @Suppress("DEPRECATION")
+    private fun frame() {
+        if (first) {
+            first = false
+            intent.getParcelableExtra<android.os.ResultReceiver>(READY)?.send(1, null)
+            intent.removeExtra(READY)
+        }
+        if (!visible) return
+        hinted = Engine.hint(hint, period)
+        fps?.tick(hinted)
+        corner?.let { if (it.text != fps?.line) it.text = fps?.line }
+    }
+    override fun onResume() { super.onResume(); visible = true; Engine.background(false) }
+    override fun onPause() { visible = false; Engine.background(true); super.onPause() }
+    internal fun flushSession() {
+        session?.flush()
+        fps?.flush()
+    }
     override fun onDestroy() {
         getSystemService(InputManager::class.java).unregisterInputDeviceListener(this)
         if (isFinishing) { stopService(Intent(this, KeepService::class.java)); if (started) Engine.stop() else android.os.Process.killProcess(android.os.Process.myPid()) } // tiến trình còn sạch cũng bỏ: lần sau cần biến môi trường mới
@@ -119,12 +145,21 @@ class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputM
         Engine.surface(h.surface)
         if (started) return
         Launch.surfaceSize(screen, w, hh)
-        started = true
         val exe = intent.getStringExtra(EXE) ?: return finish()
+        started = true
+        Engine.hint(hint, period)
         fps = FpsLog(this, exe)
+        val active = if (packageName == "com.vigil.pc" || packageName == "com.vigil.engine") try {
+            PlaySession(Store.log(this), ::frame) { fps?.flush() }
+        } catch (e: Exception) {
+            started = false
+            Toast.makeText(this, e.userText(), Toast.LENGTH_LONG).show()
+            return finish()
+        } else null
+        session = active
         try { Store.lastRun(this).writeText(exe) } catch (_: java.io.IOException) { } // màn hình nền đọc để báo vì sao chương trình đóng
-        val r = Engine.start(exe, intent.getStringArrayExtra(ARGS), Store.root(this).path, Store.tmp(this).path, Store.log(this).path, intent.getStringExtra(FLAGS) ?: "") // biến môi trường đã đặt trong App
-        if (r != 0) { Toast.makeText(this, EngineText.failure(r), Toast.LENGTH_LONG).show(); started = false; finish() }
+        val r = Engine.start(exe, intent.getStringArrayExtra(ARGS), Store.root(this).path, Store.tmp(this).path, active?.channel ?: Store.log(this).path, intent.getStringExtra(FLAGS) ?: "") // biến môi trường đã đặt trong App
+        if (r != 0) { active?.flush(); Toast.makeText(this, EngineText.failure(r), Toast.LENGTH_LONG).show(); started = false; finish() }
     }
     override fun surfaceDestroyed(h: SurfaceHolder) { Engine.surface(null) } // về khi khung đang chép đã xong
 
@@ -146,15 +181,15 @@ class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputM
     // ---- menu ----
     @Deprecated("Legacy back handling enabled in manifest")
     override fun onBackPressed() {
-        val rows = arrayOf(Look.t("Bàn phím", "Keyboard"), Look.t("Nút ảo: ${keys.mode.label}", "Touch controls: ${keys.mode.label}"), if (drag) Look.t("Chuột: kéo để xoay góc nhìn", "Mouse: drag to look around") else Look.t("Chuột: chạm đâu tới đó", "Mouse: tap to move"), if (corner.visibility == View.VISIBLE) Look.t("Ẩn số FPS", "Hide FPS") else Look.t("Hiện số FPS", "Show FPS"),
+        val rows = arrayOf(Look.t("Bàn phím", "Keyboard"), Look.t("Nút ảo: ${mode.label}", "Touch controls: ${mode.label}"), if (drag) Look.t("Chuột: kéo để xoay góc nhìn", "Mouse: drag to look around") else Look.t("Chuột: chạm đâu tới đó", "Mouse: tap to move"), if (corner != null) Look.t("Ẩn số FPS", "Hide FPS") else Look.t("Hiện số FPS", "Show FPS"),
             if (hint) Look.t("Gợi ý hiệu năng: bật ($hinted luồng)", "Performance hints on ($hinted threads)") else Look.t("Gợi ý hiệu năng: tắt", "Performance hints off"), Look.t("Công tắc tối ưu đổi được ngay", "Change settings while playing"), Look.t("Ghi bảng tối ưu ra tệp", "Save optimization report"), Look.t("Đóng chương trình", "Close program"))
         GlassDialog(this).setItems(rows) { _, i ->
             when (i) {
-                0 -> { screen.requestFocus(); getSystemService(InputMethodManager::class.java).showSoftInput(screen, 0) }
-                1 -> keys.mode = PadView.Mode.entries[(keys.mode.ordinal + 1) % PadView.Mode.entries.size]
+                0 -> { screen.openKeyboard() }
+                1 -> controls(PadView.Mode.entries[(mode.ordinal + 1) % PadView.Mode.entries.size])
                 2 -> { drag = !drag; screen.drag = drag; screen.cancel(); if (drag) screen.requestPointerCapture() else screen.releasePointerCapture() }
-                3 -> corner.visibility = if (corner.visibility == View.VISIBLE) View.GONE else View.VISIBLE
-                4 -> hint = !hint
+                3 -> toggleFps()
+                4 -> { hint = !hint; Engine.hint(hint, period) }
                 5 -> liveOpts()
                 6 -> report()
                 7 -> Engine.stop()

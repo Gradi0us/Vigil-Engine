@@ -5,33 +5,39 @@ import android.os.Build
 import android.os.PowerManager
 import android.os.SystemClock
 import java.io.File
-import java.io.FileOutputStream
 import java.io.IOException
 import java.util.Locale
 
-/** Đọc nhịp khung từ engine, hiện lên góc màn hình, và ghi mỗi giây một dòng: tiến trình tắt ngang cũng không mất số đã đo. */
+/** Giữ tối đa 600 mẫu gần nhất, chỉ ghi khi kết thúc. */
 class FpsLog(private val c: Context, exe: String) {
     private val power = c.getSystemService(PowerManager::class.java)
-    private val out: FileOutputStream? = try {
-        FileOutputStream(File(Store.results(c), "fps-${File(exe).nameWithoutExtension.replace(',', '_')}-${Store.stamp()}.csv"))
-    } catch (_: IOException) { null }
+    private val file = File(Store.results(c), "fps-${File(exe).nameWithoutExtension.replace(',', '_')}-${Store.stamp()}.csv")
+    private val rows = ArrayDeque<String>(600)
     private val buf = FloatArray(512)
-    private val second = ArrayList<Float>()
     private val began = SystemClock.elapsedRealtime()
     private var last = began; private var frames = 0L; private var room = Float.NaN; private var ticks = 0
     private var sent = Engine.submitted()
     var line = "-- FPS"; private set
 
-    private val stats = Store.env(c)["VIGIL_STATS"] == "1"
+    private val stats = android.system.Os.getenv("VIGIL_STATS") == "1"
     private val columns = if (stats) ",gpu_ms,present_cpu_ms,present_ngu_ms,cho_gpu_ms" else ""
-    init { write("giay,fps,trung_binh_ms,p95_ms,lau_nhat_ms,muc_nhiet,suc_nong,luong_goi_y,hut_tieng,do_tre_tieng_ms$columns\n") }
-    private fun write(s: String) { try { out?.write(s.toByteArray()) } catch (_: IOException) { } }
-
-    /** Gọi chừng hai lần mỗi giây. */
+    private fun write(s: String) {
+        if (rows.size == 600) rows.removeFirst()
+        rows.addLast(s)
+    }
+    fun flush() {
+        if (rows.isEmpty()) return
+        try {
+            file.bufferedWriter().use { out ->
+                out.write("giay,fps,trung_binh_ms,p95_ms,lau_nhat_ms,muc_nhiet,suc_nong,luong_goi_y,hut_tieng,do_tre_tieng_ms$columns\n")
+                rows.forEach { out.write(it) }
+            }
+        } catch (_: IOException) { }
+    }
     fun tick(hinted: Int) {
-        while (true) { val n = Engine.gaps(buf); for (i in 0 until n) second.add(buf[i]); if (n < buf.size) break }
         val now = SystemClock.elapsedRealtime()
         if (now - last < 1000) return
+        val n = Engine.gaps(buf)
         val total = Engine.frames(); val fps = (total - frames) * 1000.0 / (now - last)
         val submitted = Engine.submitted()
         val rate = if (submitted >= 0 && sent >= 0)
@@ -40,15 +46,18 @@ class FpsLog(private val c: Context, exe: String) {
         sent = submitted
         frames = total; last = now
         if (Build.VERSION.SDK_INT >= 30 && ticks++ % 10 == 0) room = power.getThermalHeadroom(10) // 1.0 là lúc máy bắt đầu tự giảm xung; hỏi dày hơn thì máy trả NaN
-        second.sort()
-        val mean = if (second.isEmpty()) 0.0 else second.average(); val p95 = if (second.isEmpty()) 0f else second[(second.size - 1) * 95 / 100]; val worst = second.lastOrNull() ?: 0f
+        buf.sort(0, n)
+        var sum = 0.0
+        for (i in 0 until n) sum += buf[i]
+        val mean = sum / maxOf(n, 1)
+        val p95 = if (n == 0) 0f else buf[(n - 1) * 95 / 100]
+        val worst = if (n == 0) 0f else buf[n - 1]
         val s = Engine.sound()
         line = String.format(Locale.US, "%s  %.1f ms (p95 %.1f)%s", rate, mean, p95, if (room.isNaN()) "" else String.format(Locale.US, Look.t("  nóng %.0f%%", "  heat %.0f%%"), room * 100))
         val extra = if (stats) Engine.timings()?.joinToString(",", prefix = ",") {
             if (it < 0) "" else String.format(Locale.US, "%.3f", it)
         } ?: ",,,," else ""
         write(String.format(Locale.US, "%d,%.1f,%.2f,%.2f,%.2f,%d,%.2f,%d,%d,%.1f%s\n", (now - began) / 1000, fps, mean, p95, worst, power.currentThermalStatus, room, hinted, s?.getOrNull(0) ?: 0, (s?.getOrNull(2) ?: 0) / 48.0, extra))
-        second.clear()
     }
 
     companion object {

@@ -142,6 +142,7 @@ fn run(op: i32, data: &[u8], fd: i32) -> R<String> {
                 &a.path("path")?,
                 op == 3,
                 a.raw("jars") == Some("true"),
+                op == 3 && a.raw("manual") == Some("true"),
                 &job,
             )
         }

@@ -49,16 +49,31 @@ android {
         ndk { abiFilters += "arm64-v8a" }
         externalNativeBuild { cmake { targets += listOf("vigilengine", "vigilrun", "vigil-probe", "vigilnpu"); arguments += "-DANDROID_STL=none" } }
     }
-    externalNativeBuild { cmake { path = file("../CMakeLists.txt"); version = "3.22.1" } }
+    externalNativeBuild { cmake { path = file("CMakeLists.txt"); version = "3.22.1" } }
     packaging { jniLibs { useLegacyPackaging = true } } // giải nén ra nativeLibraryDir: Android chỉ cho chạy chương trình nằm ở đó
     androidResources { noCompress += "exe" }
     sourceSets.getByName("main").jniLibs.srcDir(nativeRoot)
+    for (variant in listOf("engine", "pcDebug")) {
+        sourceSets.maybeCreate(variant).apply {
+            java.srcDir("src/tools/kotlin")
+        }
+    }
     buildTypes {
-        getByName("release") { isMinifyEnabled = false; signingConfig = signingConfigs.getByName("debug") } // bản cài tay
+        getByName("release") {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            signingConfig = signingConfigs.getByName("debug")
+        } // bản cài tay
     }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = "17" }
     lint { abortOnError = false; checkReleaseBuilds = false }
+}
+
+androidComponents.onVariants(androidComponents.selector().withName("pcRelease")) {
+    it.androidResources.ignoreAssetsPatterns.add("tu-kiem")
+    it.packaging.jniLibs.excludes.addAll(listOf("**/libvigilnpu.so", "**/libvigilprobe.so"))
 }
 
 val abi = "aarch64-linux-android"
@@ -106,7 +121,7 @@ tasks.matching { it.name.matches(Regex("assemble(Engine|Pc)(Debug|Release)")) }.
     doLast {
         apks.get().asFile.walk().filter { it.extension == "apk" }.forEach { apk ->
             ZipFile(apk).use { z ->
-                for (n in listOf("libvigilpc.so", "libvigilengine.so", "libvigilrun.so", "libvigilprobe.so", "libvigilnpu.so")) if (z.getEntry("lib/arm64-v8a/$n") == null) logger.warn("CẢNH BÁO: ${apk.name} thiếu $n, xem mục Lỗi hay gặp trong docs/CHAY-TREN-DIEN-THOAI.md")
+                for (n in listOf("libvigilpc.so", "libvigilengine.so", "libvigilrun.so", "libvigilprobe.so", "libvigilnpu.so")) if (!(apk.name.startsWith("app-pc-release") && n in listOf("libvigilnpu.so", "libvigilprobe.so")) && z.getEntry("lib/arm64-v8a/$n") == null) logger.warn("CẢNH BÁO: ${apk.name} thiếu $n, xem mục Lỗi hay gặp trong docs/CHAY-TREN-DIEN-THOAI.md")
             }
         }
     }

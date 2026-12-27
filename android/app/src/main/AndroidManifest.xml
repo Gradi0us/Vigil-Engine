@@ -33,10 +33,10 @@
             </intent-filter>
         </activity>
         <!-- Tiến trình riêng: engine thay bộ xử lý tín hiệu, chiếm các địa chỉ cố định của Windows, và kết thúc bằng _exit -->
-        <activity android:label="@string/vigil_engine_name" android:name=".PlayActivity" android:process=":engine" android:exported="false" android:launchMode="singleTask" android:taskAffinity="${applicationId}.choi"
+        <activity android:label="@string/vigil_engine_name" android:hardwareAccelerated="false" android:name=".PlayActivity" android:process=":engine" android:exported="false" android:launchMode="singleTask" android:taskAffinity="${applicationId}.choi"
             android:screenOrientation="sensorLandscape" android:theme="@style/Vigil.Play" android:resizeableActivity="true"
             android:configChanges="keyboard|keyboardHidden|orientation|screenSize|screenLayout|smallestScreenSize|density|navigation|uiMode|touchscreen|fontScale|locale|layoutDirection" />
-        <activity android:label="@string/vigil_engine_name" android:name=".DesktopActivity" android:process=":desk" android:exported="false" android:launchMode="singleTask" android:taskAffinity="${applicationId}.may"
+        <activity android:label="@string/vigil_engine_name" android:hardwareAccelerated="false" android:name=".DesktopActivity" android:process=":desk" android:exported="false" android:launchMode="singleTask" android:taskAffinity="${applicationId}.may"
             android:screenOrientation="sensorLandscape" android:theme="@style/Vigil.Play" android:resizeableActivity="true" android:windowSoftInputMode="adjustNothing"
             android:configChanges="keyboard|keyboardHidden|orientation|screenSize|screenLayout|smallestScreenSize|density|navigation|uiMode|touchscreen|fontScale|locale|layoutDirection" />
         <service android:label="@string/vigil_engine_name" android:name=".DeskKeep" android:process=":desk" android:exported="false" android:foregroundServiceType="specialUse">

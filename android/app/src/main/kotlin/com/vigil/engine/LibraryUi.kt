@@ -45,7 +45,7 @@ internal class LibraryUi(private val a: DesktopActivity, private val refresh: ()
     fun destroy() { job?.stop(); progress?.dismiss() }
 
     private fun <T> work(label: String, action: (Core.Job) -> T, done: (T) -> Unit) {
-        if (job != null) return
+        if (job != null) return tell(t("Đang bận, thử lại sau", "Busy, please try again"))
         val task = Core.Job()
         job = task
         val box = dialog().setMessage(label).setCancelable(false).setNegativeButton(cancel, null).show()
@@ -63,7 +63,8 @@ internal class LibraryUi(private val a: DesktopActivity, private val refresh: ()
                 if (!a.isDestroyed && !a.isFinishing) {
                     box.dismiss()
                     result.fold(done) {
-                        if (it !is CancellationException) tell(it.userText())
+                        if (it !is CancellationException) dialog().setMessage(it.userText())
+                            .setPositiveButton("OK", null).show()
                     }
                 }
             }
@@ -146,68 +147,89 @@ internal class LibraryUi(private val a: DesktopActivity, private val refresh: ()
         val old = changing
         changing = null
         val direct = runCatching { Files.pathOf(uri) }.getOrNull()
-        if (direct != null && direct.canRead() && (if (code == TREE) direct.isDirectory else direct.isFile)) {
+        val fullAccess = android.os.Build.VERSION.SDK_INT < 30 || android.os.Environment.isExternalStorageManager()
+        if (direct != null && direct.canRead() && (if (code == TREE) fullAccess && direct.isDirectory else direct.isFile)) {
             select(direct, old)
-            return
+        } else if (code == TREE) {
+            work(t("Đang tìm EXE…", "Finding EXEs…"), { Files.treeExes(a, uri, it) }) { (paths, small) ->
+                choosePath(paths) { path ->
+                    if (small) copy(uri, old, path, true) else askCopy(uri, old, path)
+                }
+            }
+        } else askCopy(uri, old, null)
+    }
+
+    private fun choosePath(paths: List<String>, pick: (String) -> Unit) {
+        when (paths.size) {
+            0 -> dialog().setMessage(t("Không tìm thấy EXE trong thư mục đã chọn.", "No EXE found in the selected folder."))
+                .setPositiveButton("OK", null).show()
+            1 -> pick(paths.first())
+            else -> dialog().setTitle(t("Chọn EXE chính", "Choose main EXE"))
+                .setItems(paths.toTypedArray()) { _, i -> pick(paths[i]) }.show()
         }
+    }
+
+    private fun askCopy(uri: Uri, old: Program?, path: String?) {
         dialog().setTitle(t("Chép vào ứng dụng?", "Copy into the app?")).setMessage(
-            if (code == TREE) t("Không đọc trực tiếp được. Chép toàn bộ thư mục, có thể tốn nhiều dung lượng.", "Direct access unavailable. Copying the entire folder may use significant storage.")
+            if (path != null) t("Không đọc trực tiếp được. Chép toàn bộ thư mục, có thể tốn nhiều dung lượng.", "Direct access unavailable. Copying the entire folder may use significant storage.")
             else t("Chỉ chép EXE. Nếu game cần tệp đi kèm, hãy chọn cả thư mục.", "Only the EXE will be copied. Select the folder instead if other files are needed."))
-            .setNegativeButton(cancel, null).setPositiveButton(t("Chép", "Copy")) { _, _ ->
-                work(t("Đang chép…", "Copying…"), { task ->
-                    val dir = java.nio.file.Files.createTempDirectory(Store.imports(a).toPath(), "game-").toFile()
-                    try {
-                        if (code == TREE) {
-                            Files.copyTree(a, uri, dir, task::check) { status ->
-                                a.runOnUiThread { if (job === task) progress?.setMessage(status) }
+            .setNegativeButton(cancel, null).setPositiveButton(t("Chép", "Copy")) { _, _ -> copy(uri, old, path, false) }.show()
+    }
+
+    private fun copy(uri: Uri, old: Program?, path: String?, small: Boolean) {
+        work(t("Đang chép…", "Copying…"), { task ->
+            val dir = java.nio.file.Files.createTempDirectory(Store.imports(a).toPath(), "game-").toFile()
+            try {
+                if (path != null) {
+                    val count = Files.copyTree(a, uri, dir, task::check, if (small) Files.AUTO_COPY else Long.MAX_VALUE) { status ->
+                        a.runOnUiThread { if (job === task) progress?.setMessage(status) }
+                    }
+                    task.check()
+                    require((!small || count == 1) && File(dir, path).isFile)
+                    dir
+                } else {
+                    val resolver = a.contentResolver
+                    val name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null,null,null)?.use {
+                        if (it.moveToFirst()) it.getString(0) else null
+                    } ?: "game.exe"
+                    require(name.endsWith(".exe", true) && '/' !in name && '\\' !in name)
+                    val target = File(dir, name)
+                    requireNotNull(resolver.openInputStream(uri)).use { input ->
+                        target.outputStream().use { output ->
+                            val buf = ByteArray(65536)
+                            while (true) {
+                                task.check()
+                                val n = input.read(buf)
+                                if (n < 0) break
+                                output.write(buf, 0, n)
                             }
-                            task.check()
-                            dir
-                        } else {
-                            val resolver = a.contentResolver
-                            val name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null,null,null)?.use {
-                                if (it.moveToFirst()) it.getString(0) else null
-                            } ?: "game.exe"
-                            require(name.endsWith(".exe", true) && '/' !in name && '\\' !in name)
-                            val target = File(dir, name)
-                            requireNotNull(resolver.openInputStream(uri)).use { input ->
-                                target.outputStream().use { output ->
-                                    val buf = ByteArray(65536)
-                                    while (true) {
-                                        task.check()
-                                        val n = input.read(buf)
-                                        if (n < 0) break
-                                        output.write(buf, 0, n)
-                                    }
-                                }
-                            }
-                            target
                         }
-                    } catch (e: Exception) { dir.deleteRecursively(); throw e }
-                }) { select(it, old) }
-            }.show()
+                    }
+                    target
+                }
+            } catch (e: Exception) { dir.deleteRecursively(); throw e }
+        }) { result ->
+            if (path == null) select(result, old) else addSelected(result, File(result, path), old)
+        }
     }
 
     fun select(file: File, old: Program? = null) {
-        fun choose(exe: File) {
-            if (!exe.extension.equals("exe", true)) { tell(t("Hãy chọn EXE", "Select an EXE")); return }
-            val dir = when {
-                file.isDirectory -> file
-                old != null && exe.path.startsWith(old.folder.path + "/") -> old.folder
-                else -> exe.parentFile!!
-            }
-            val title = Programs.tidy(exe.nameWithoutExtension)
-            edit(Program(old?.name ?: title, exe, old?.args.orEmpty(), library = true, folder = dir, query = Covers.clean(title)), old)
+        if (!file.isDirectory) { addSelected(file, file, old); return }
+        work(t("Đang tìm EXE…", "Finding EXEs…"), { Library.scan(file, it, manual = true) }) { list ->
+            choosePath(list.map { it.relativeTo(file).path }) { addSelected(file, File(file, it), old) }
         }
-        if (!file.isDirectory) { choose(file); return }
-        work(t("Đang tìm EXE…", "Finding EXEs…"), { Library.scan(file, it) }) { list ->
-            when (list.size) {
-                0 -> tell(t("Không tìm thấy EXE", "No EXE found"))
-                1 -> choose(list.first())
-                else -> dialog().setTitle(t("Chọn EXE chính", "Choose main EXE"))
-                    .setItems(list.map { it.relativeTo(file).path }.toTypedArray()) { _, i -> choose(list[i]) }.show()
-            }
+    }
+
+    private fun addSelected(file: File, exe: File, old: Program?) {
+        if (!exe.extension.equals("exe", true)) { tell(t("Hãy chọn EXE", "Select an EXE")); return }
+        val dir = when {
+            file.isDirectory -> file
+            old != null && exe.path.startsWith(old.folder.path + "/") -> old.folder
+            else -> exe.parentFile!!
         }
+        val title = Programs.tidy(exe.nameWithoutExtension)
+        val item = Program(old?.name ?: title, exe, old?.args.orEmpty(), library = true, folder = dir, query = Covers.clean(title))
+        if (file.isDirectory) commit(old, item) else edit(item, old)
     }
 
     fun manage(p: Program) {
@@ -253,9 +275,14 @@ internal class LibraryUi(private val a: DesktopActivity, private val refresh: ()
 
     private fun commit(old: Program?, p: Program?) {
         work(t("Đang lưu…", "Saving…"), { task ->
-            if (p != null) try { Covers.download(a, p, task) } catch (_: Exception) { }
             task.check()
             Library.change(a, old, p)
-        }) { refresh() }
+        }) {
+            refresh()
+            if (p != null) {
+                tell(t("Đã lưu vào kho · ", "Saved to library · ") + p.name)
+                a.loadCover(p)
+            }
+        }
     }
 }

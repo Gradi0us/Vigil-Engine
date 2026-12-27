@@ -27,7 +27,7 @@ object Programs {
         for (d in listOf("ProgramData/Microsoft/Windows/Start Menu", "users", "Users")) walk(File(root, d), 9) { if (it.name.endsWith(".lnk", true)) target(root, it)?.let { t -> if (!dull.matches(it.name)) add(Program(it.name.dropLast(4), t)) } }
         for (dir in listOf(Store.games(c), Store.outside(c)) + Store.folders(c)) {
             if (!dir.isDirectory) continue
-            val games = try { Library.scan(dir, Core.Job(), jars = true) } catch (_: IOException) { continue }
+            val games = try { Library.scan(dir, Core.Job(), manual = false) } catch (_: IOException) { continue }
             games.forEach { add(Program(tidy(it.nameWithoutExtension), it)) }
         }
         return out.values.toList()

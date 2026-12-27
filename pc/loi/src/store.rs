@@ -147,6 +147,7 @@ struct Walk<'a> {
     j: &'a Job,
     start: Instant,
     scan: bool,
+    manual: bool,
     packing: bool,
     skipped: bool,
     count: u32,
@@ -219,7 +220,7 @@ impl Walk<'_> {
             if rel.len() > 1024 {
                 return Err(LIMIT);
             }
-            if self.scan && skip(&name.to_ascii_lowercase()) {
+            if self.scan && !self.manual && skip(&name.to_ascii_lowercase()) {
                 continue;
             }
             if kind.is_dir() {
@@ -243,17 +244,19 @@ impl Walk<'_> {
         Ok(())
     }
 }
-pub fn survey(p: &Path, scan: bool, jars: bool, j: &Job) -> R<String> {
+pub fn survey(p: &Path, scan: bool, jars: bool, manual: bool, j: &Job) -> R<String> {
     let mut walk = Walk {
         j,
         start: Instant::now(),
         scan,
+        manual,
         packing: false,
         skipped: false,
         count: 0,
     };
     let (mut files, mut total) = (0u64, 0u64);
     let mut top = Vec::with_capacity(33);
+    let mut top_manual = Vec::new();
     let mut more = false;
     let mut rank = |score: i32, rel: &str| {
         top.push((score, rel.to_owned()));
@@ -269,6 +272,15 @@ pub fn survey(p: &Path, scan: bool, jars: bool, j: &Job) -> R<String> {
             return Ok(());
         }
         let lower = rel.to_ascii_lowercase();
+        if manual {
+            if lower.ends_with(".exe") {
+                if top_manual.len() >= 256 {
+                    return Err(LIMIT);
+                }
+                top_manual.push((0, rel.to_owned()));
+            }
+            return Ok(());
+        }
         if jars && lower.ends_with(".jar") {
             rank(0, rel);
             return Ok(());
@@ -308,6 +320,10 @@ pub fn survey(p: &Path, scan: bool, jars: bool, j: &Job) -> R<String> {
     if !scan {
         res?;
         return Ok(format!(r#"{{"bytes":{total},"files":{files}}}"#));
+    }
+    if manual {
+        top_manual.sort_unstable();
+        top = top_manual;
     }
     let truncated = match res {
         Ok(()) => more || walk.skipped,
@@ -378,6 +394,7 @@ fn archive(root: &Path, out: &mut File, j: &Job) -> R<()> {
         j,
         start: Instant::now(),
         scan: false,
+        manual: false,
         packing: true,
         skipped: false,
         count: 0,

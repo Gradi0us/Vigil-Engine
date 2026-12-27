@@ -211,7 +211,7 @@ class EnginePanel(private val a: Activity, private val list: LinearLayout, priva
         val prefs = Store.prefs(a)
         line(t("Mức chạy", "Performance"), if (Store.fast(a)) t("Nhanh hơn, máy ấm hơn và tốn pin hơn. Không đổi hình.", "Faster, warmer, uses more battery. Same image.") else t("Cân bằng giữa tốc độ, nhiệt và pin.", "Balances speed, heat and battery."),
             choice(listOf(t("Cân bằng", "Balanced"), t("Hiệu năng cao", "High")), if (Store.fast(a)) 1 else 0) { i -> Store.setFast(a, i == 1); for (o in opts) if (o.fast) { Store.setOpt(a, o.name, null); apply(o, normal(o)) }; apply(); again() })
-        line(t("Hiện FPS", "Show FPS"), t("Số khung hình ở cạnh trên khi chơi.", "Frame rate at the top while playing."), flip(prefs.getBoolean("fps", true), "FPS") { _, x -> prefs.edit().putBoolean("fps", x).apply() })
+        line(t("Hiện FPS", "Show FPS"), t("Số khung hình ở cạnh trên khi chơi.", "Frame rate at the top while playing."), flip(prefs.getBoolean("fps", false), "FPS") { _, x -> prefs.edit().putBoolean("fps", x).apply() })
     }
     // ---- Vigil Engine: cùng tên, cùng cách bày với bảng trong Vigil: mỗi công nghệ một khối gập, dòng đầu ghi mức đang chọn ----
     private fun block(key: String, title: String, now: String?, build: LinearLayout.() -> Unit) {

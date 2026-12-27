@@ -93,7 +93,7 @@ internal object Covers {
         } finally { conn.disconnect() }
     }
 
-    fun download(c: Context, p: Program, job: Core.Job) {
+    fun download(c: Context, p: Program, job: Core.Job, downloaded: () -> Unit) {
         val q = p.query
         if (q.isBlank() || q != clean(q) || !Store.prefs(c).getBoolean("covers.online", false)) return
         val target = cached(c, q)
@@ -122,7 +122,7 @@ internal object Covers {
                 used += file.length()
                 if (used > 32L shl 20) file.delete()
             }
-            temp.renameTo(target)
+            if (temp.renameTo(target)) downloaded()
         } finally { temp.delete() }
     }
 }

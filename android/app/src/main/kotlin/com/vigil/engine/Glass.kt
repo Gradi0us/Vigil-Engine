@@ -113,7 +113,7 @@ class Scene(private val box: View) {
  */
 class Glass(private val scene: Scene, private val v: View, var r: Float, private val tint: Int, private val clear: Float = 0f, private val bend: Float = 1f) : Drawable(), View.OnAttachStateChangeListener, ViewTreeObserver.OnPreDrawListener {
     private val p = Paint(Paint.ANTI_ALIAS_FLAG); private val d = v.resources.displayMetrics.density
-    private var lens = if (Build.VERSION.SDK_INT >= 33) RuntimeShader(CODE) else null
+    private var lens: RuntimeShader? = null
     private val at = IntArray(2); private var x = 0f; private var y = 0f; private var turn = -1; private var glow = 0f
     private val shape = RectF()
     private var lead = 0f; private var tail = 0f
@@ -128,7 +128,7 @@ class Glass(private val scene: Scene, private val v: View, var r: Float, private
 
     override fun onViewAttachedToWindow(x: View) { scene.add(this); v.viewTreeObserver.addOnPreDrawListener(this) }
     override fun onViewDetachedFromWindow(x: View) { scene.drop(this); release(); v.viewTreeObserver.removeOnPreDrawListener(this) }
-    override fun onPreDraw(): Boolean { v.getLocationInWindow(at); if (at[0] + lead * zoom != x || at[1].toFloat() != y) invalidateSelf(); return true } // tấm đang trượt: khúc xạ phải trượt theo
+    override fun onPreDraw(): Boolean { if (!v.isShown || !v.isHardwareAccelerated) return true; v.getLocationInWindow(at); if (at[0] + lead * zoom != x || at[1].toFloat() != y) invalidateSelf(); return true } // tấm đang trượt: khúc xạ phải trượt theo
 
     override fun draw(c: Canvas) {
         val w = bounds.width() - lead - tail; val h = if (tall > 0) min(tall, bounds.height().toFloat()) else bounds.height().toFloat(); val soft = scene.soft; val sharp = scene.sharp
@@ -137,8 +137,8 @@ class Glass(private val scene: Scene, private val v: View, var r: Float, private
     }
     fun release() { p.shader = null; lens = null; turn = -1; invalidateSelf() }
     private fun pane(c: Canvas, w: Float, h: Float, round: Float, soft: Bitmap?, sharp: Bitmap?, moved: Boolean) {
-        if (soft != null && lens == null && Build.VERSION.SDK_INT >= 33) lens = RuntimeShader(CODE)
-        val lens = this.lens
+        if (soft != null && lens == null && c.isHardwareAccelerated && Build.VERSION.SDK_INT >= 33) lens = RuntimeShader(CODE)
+        val lens = if (c.isHardwareAccelerated) this.lens else null
         if (soft == null || sharp == null) { p.shader = null; p.color = tint or (0xE0 shl 24); c.drawRoundRect(0f, 0f, w, h, round, round, p); return }
         if (moved || turn != scene.turn || lens == null) {
             turn = scene.turn

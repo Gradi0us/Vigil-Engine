@@ -38,8 +38,12 @@ internal object Library {
         Core.Job().request(4, ledger(c), args = JSONObject().put("data", data))
     }
 
-    fun scan(dir: File, job: Core.Job, jars: Boolean = false): List<File> {
-        val games = job.request(3, dir, args = JSONObject().put("jars", jars)).getJSONArray("games")
+    fun scan(dir: File, job: Core.Job, manual: Boolean): List<File> {
+        val result = job.request(3, dir, args = JSONObject().put("jars", !manual).put("manual", manual))
+        if (manual && result.optBoolean("truncated")) throw UserFailure(Look.t(
+            "Chưa quét hết. Hãy chọn thư mục nhỏ hơn hoặc chọn trực tiếp EXE.",
+            "Scan incomplete. Choose a smaller folder or select the EXE directly."))
+        val games = result.getJSONArray("games")
         val root = dir.canonicalFile.toPath()
         return List(games.length()) { File(dir, games.getJSONObject(it).getString("path")) }
             .filter { it.canonicalFile.toPath().startsWith(root) && it.isFile }

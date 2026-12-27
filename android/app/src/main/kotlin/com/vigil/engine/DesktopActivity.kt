@@ -85,6 +85,16 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
     private var wins = listOf<Win>(); private var programs = listOf<Program>(); private val owner = HashMap<Int, Program>()
     private var dockShown = true; private var pinned = false        // pinned: người dùng vừa kéo thanh lên
     private var leaving = false
+    private var presented = false
+    private var saved = false
+    private var returnLibrary = false
+    private var launchingWindow = 0
+    private fun retireDesk() {
+        if (leaving && presented && saved && !shown && deskIdle()) {
+            if (open) stopService(Intent(this, DeskKeep::class.java))
+            android.os.Process.killProcess(android.os.Process.myPid())
+        }
+    }
     private val worker = (Executors.newFixedThreadPool(2) as java.util.concurrent.ThreadPoolExecutor).apply {
         setKeepAliveTime(10, java.util.concurrent.TimeUnit.SECONDS)
         allowCoreThreadTimeOut(true)
@@ -101,7 +111,23 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
         worker.execute { reload() }
         if (sheet == null || sheetName != "library") openLibrary()
     }
-    private val pics = object : LruCache<String, Bitmap>(6 shl 20) { override fun sizeOf(k: String, v: Bitmap) = v.byteCount }
+    internal fun loadCover(p: Program) {
+        worker.execute {
+            try {
+                Covers.download(this, p, Core.Job()) {
+                    runOnUiThread {
+                        if (!dead && !released) {
+                            epoch++
+                            pics.evictAll()
+                            dockKey = ""
+                            worker.execute { reload() }
+                        }
+                    }
+                }
+            } catch (_: Exception) { } // Vẫn dùng được biểu tượng EXE khi mất mạng.
+        }
+    }
+    private val pics = object : LruCache<String, Bitmap>(3 shl 20) { override fun sizeOf(k: String, v: Bitmap) = v.byteCount }
 
     private fun dp(v: Number) = (v.toFloat() * resources.displayMetrics.density).roundToInt()
     private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
@@ -126,9 +152,10 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
         makeWidgets(); makeBar(); makeDock(); paper()
         setContentView(box)
         icons.post { icons.layoutParams = icons.layoutParams.apply { width = dp(92) * 5 + dp(20) } }
-        if (state == null) box.addView(BootView(this, { spot() }) { boot -> box.removeView(boot) }, FrameLayout.LayoutParams(-1, -1)) else ready = true
-        if (intent.hasExtra(RUN)) screen.visibility = View.VISIBLE
-        worker.execute { reload() }
+        if (state == null && !Store.prefs(this).getBoolean("intro.pc", false)) box.addView(BootView(this, { spot() }) { boot -> box.removeView(boot) }, FrameLayout.LayoutParams(-1, -1)) else ready = true
+        if (state?.getBoolean("libraryOpen") == true) box.post { if (!dead) openLibrary() }
+        if (state == null && intent.hasExtra(RUN)) screen.visibility = View.VISIBLE
+        if (!ready) worker.execute { reload() }
     }
     private fun BootView(c: Context, home: () -> FloatArray?, done: (View) -> Unit): View { lateinit var v: BootView; v = com.vigil.engine.BootView(c, home) { box.post { done(v); ready = true; if (!dead && host == null && !intent.hasExtra(RUN)) library.welcome() } }; return v }
     private fun spot(): FloatArray? { if (start.width == 0) return null; val a = IntArray(2); val b = IntArray(2); start.getLocationInWindow(a); box.getLocationInWindow(b); return floatArrayOf(a[0] - b[0] + start.width / 2f, a[1] - b[1] + start.height / 2f, minOf(start.width, start.height).toFloat()) }
@@ -146,11 +173,20 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
             }
         }
     }
-    override fun onSaveInstanceState(out: Bundle) { super.onSaveInstanceState(out); library.save(out) }
+    override fun onSaveInstanceState(out: Bundle) { super.onSaveInstanceState(out)
+        library.save(out)
+        out.putBoolean("libraryOpen", returnLibrary || (sheet != null && sheetName == "library"))
+        // Đợi ActivityThread chuyển Bundle cho hệ thống.
+        android.os.Looper.myQueue().addIdleHandler { if (!shown) { saved = true; retireDesk() }; false }
+    }
     @Deprecated("Activity result")
     override fun onActivityResult(code: Int, result: Int, data: Intent?) {
         super.onActivityResult(code, result, data)
-        if (result == RESULT_OK) data?.data?.let { library.result(code, it) }
+        if (result == RESULT_OK) {
+            val uri = data?.data ?: data?.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
+            if (uri == null) toast(t("Trình chọn không trả về đường dẫn", "Picker returned no location"))
+            else library.result(code, uri)
+        }
     }
 
     // ---- mặt vẽ và danh sách cửa sổ ----
@@ -168,13 +204,18 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
         thread(name = "vigil-cua-so", isDaemon = true) {
             var seen = -1
             while (!dead) {
-                seen = Engine.deskWait(seen, 60_000)
+                val changed = Engine.deskWait(seen, 60_000)
+                if (changed == seen) continue
+                seen = changed
                 val rows = Engine.deskRows()?.toString(Charsets.UTF_8)?.lines()?.mapNotNull { val f = it.split('\t', limit = 8); if (f.size < 8) null else Win(f[0].toLong().toInt(), f[1].toInt(), f[2].toInt(), f[3].toInt(), f[4].toInt(), f[5].toInt(), f[6].toInt(), f[7]) } ?: emptyList()
                 runOnUiThread { if (!dead) show(rows) }
                 Thread.sleep(70)                    // gộp những lần đổi dồn dập
             }
         }
-        intent.getStringExtra(RUN)?.let { run(Program(Programs.tidy(File(it).nameWithoutExtension), File(it)), false) }
+        intent.getStringExtra(RUN)?.let {
+            intent.removeExtra(RUN)
+            run(Program(Programs.tidy(File(it).nameWithoutExtension), File(it)), false)
+        }
     }
     override fun surfaceDestroyed(h: SurfaceHolder) = Engine.surface(null)
     override fun rumble(pad: Int, low: Int, high: Int) {}
@@ -432,10 +473,19 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
     private fun launchReady(p: Program, forced: Boolean?, from: View?) {
         worker.execute {
             val full = forced ?: Store.prefs(this).let { s -> if (s.contains("man." + p.exe.path)) s.getBoolean("man." + p.exe.path, false) else p.library || usesGpu(p.exe) }
-            runOnUiThread { if (full) alone(p, from) else window(p, from); closeSheet(); pinned = false }
+            runOnUiThread {
+                if (dead || leaving || !shown) return@runOnUiThread
+                if (full && !deskIdle()) {
+                    toast(t("Đóng chương trình đang chạy trên bàn trước.", "Close running desktop programs first."))
+                    return@runOnUiThread
+                }
+                if (full) alone(p) else window(p, from)
+                closeSheet()
+                pinned = false
+            }
         }
     }
-    internal fun deskIdle() = pendingWindow == null && (!open || Engine.deskAlive() == 0)
+    internal fun deskIdle() = launchingWindow == 0 && pendingWindow == null && (!open || Engine.deskAlive() == 0)
     private var pendingWindow: Pair<Program, View?>? = null
     private fun window(p: Program, at: View?) {
         if (!open) {
@@ -443,28 +493,39 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
             screen.visibility = View.VISIBLE
             return
         }
+        launchingWindow++
         val m = splash(p, at)
         box.postDelayed({ // tạo tiến trình mất vài mili giây: để khung hình đầu của hiệu ứng ra trước
+            launchingWindow--
             val pid = Engine.deskRun(p.exe.path, p.args.toTypedArray(), Store.flags(this).joinToString(" "))
             if (pid <= 0) { m.close(); toast("${p.name}: " + EngineText.failure(pid)) }
             else { Engine.deskDo(pid, HOLD, 0, 0, 0, 0); owner[pid] = p; waits[pid] = m; box.postDelayed({ if (waits.remove(pid, m)) m.close(); Engine.deskDo(pid, FREE, 0, 0, 0, 0) }, 8000) }
         }, 32)
     }
-    private fun splash(p: Program, at: View?, whole: android.graphics.RectF? = null): Morph { // tấm kính mang biểu tượng, đứng đúng chỗ cửa sổ sắp hiện
-        val r = whole ?: places[p.exe.path] ?: android.graphics.RectF(box.width * .125f, box.height * .125f, box.width * .875f, box.height * .875f)
-        val v = FrameLayout(this); val g = Glass.on(v, scene, if (whole != null) 0f else dp(12).toFloat(), if (whole != null) 0xCC080C12.toInt() else 0x8C101722.toInt(), 0f, if (whole != null) 0f else .8f, 16f); val pic = pics.get(p.exe.path)
+    private fun splash(p: Program, at: View?): Morph { // tấm kính mang biểu tượng, đứng đúng chỗ cửa sổ sắp hiện
+        val r = places[p.exe.path] ?: android.graphics.RectF(box.width * .125f, box.height * .125f, box.width * .875f, box.height * .875f)
+        val v = FrameLayout(this); val g = Glass.on(v, scene, dp(12).toFloat(), 0x8C101722.toInt(), 0f, .8f, 16f); val pic = pics.get(p.exe.path)
         v.addView(ImageView(this).apply { icon(p, this) }, FrameLayout.LayoutParams(dp(64), dp(64), Gravity.CENTER))
         box.addView(v, box.indexOfChild(dock), FrameLayout.LayoutParams(r.width().roundToInt(), r.height().roundToInt()).apply { leftMargin = r.left.roundToInt(); topMargin = r.top.roundToInt(); rightMargin = -box.width; bottomMargin = -box.height })
-        return Morph(box, v, r, if (whole != null) 0f else dp(12).toFloat(), g, pic, { spots[p.exe.path]?.takeIf { at == null || !at.isAttachedToWindow || !at.isShown } ?: at }).apply { open() }
+        return Morph(box, v, r, dp(12).toFloat(), g, pic, { spots[p.exe.path]?.takeIf { at == null || !at.isAttachedToWindow || !at.isShown } ?: at }).apply { open() }
     }
-    private fun alone(p: Program, at: View?) { // GPU vẽ thẳng lên màn hình: nhanh nhất cho game
+    private fun alone(p: Program) {
         val i = try { Launch.intent(this, p.exe, p.args) } catch (e: IOException) { toast(e.userText()); return }
-        // Mỗi hãng có kiểu chuyển màn hình riêng: tự bung tấm kính cho phủ kín rồi mới mở, không dùng hiệu ứng của máy.
-        full?.drop(); var gone = false; full = splash(p, at, android.graphics.RectF(0f, 0f, box.width.toFloat(), box.height.toFloat()))
-        val go = { if (!gone && !dead) { gone = true; startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION), android.app.ActivityOptions.makeCustomAnimation(this, 0, 0).toBundle()); leaving = true } }
-        box.postDelayed(go, 330)
+        returnLibrary = sheet != null && sheetName == "library"
+        leaving = true
+        presented = false
+        if (open) stopService(Intent(this, DeskKeep::class.java))
+        val ready = object : android.os.ResultReceiver(android.os.Handler(mainLooper)) {
+            override fun onReceiveResult(code: Int, data: Bundle?) {
+                if (leaving && !dead) {
+                    presented = true
+                    retireDesk()
+                }
+            }
+        }
+        i.putExtra(PlayActivity.READY, ready)
+        startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION))
     }
-    private var full: Morph? = null
 
     // ---- các tấm nổi ----
     private fun openSheet(name: String, w: Int, h: Int, fill: (LinearLayout) -> Unit) { // "start" phủ kín màn hình, còn lại là cửa sổ kính; tất cả bung ra từ biểu tượng trên Dock
@@ -637,7 +698,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
             dockKey = ""
             fillDock()
             fillSettings(v, 0)
-            try { startForegroundService(Intent(this, DeskKeep::class.java)) } catch (_: IllegalStateException) { }
+            if (open) try { startForegroundService(Intent(this, DeskKeep::class.java)) } catch (_: IllegalStateException) { }
         }
         val sizes = LinearLayout(this).apply { background = Look.round(0x14FFFFFF, dp(12).toFloat()); setPadding(dp(3), dp(3), dp(3), dp(3)) }
         val was = Store.prefs(this).getInt("ban.co", 1)
@@ -805,7 +866,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
                 v.alpha = 1f
             }
         }
-        leaving = false; full?.let { m -> full = null; box.postDelayed({ m.close() }, 80) }; shown = true; registerReceiver(minute, IntentFilter(Intent.ACTION_TIME_TICK))
+        saved = false; leaving = false; presented = false; returnLibrary = false; shown = true; registerReceiver(minute, IntentFilter(Intent.ACTION_TIME_TICK))
         registerReceiver(plug, IntentFilter(android.hardware.usb.UsbManager.ACTION_USB_DEVICE_ATTACHED).apply { addAction(android.hardware.usb.UsbManager.ACTION_USB_DEVICE_DETACHED) })
         registerReceiver(plug, IntentFilter(Intent.ACTION_MEDIA_MOUNTED).apply { addAction(Intent.ACTION_MEDIA_REMOVED); addAction(Intent.ACTION_MEDIA_UNMOUNTED); addAction(Intent.ACTION_MEDIA_BAD_REMOVAL); addDataScheme("file") })
         tick(); box.post(peek) }
@@ -813,7 +874,12 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
     override fun onStop() {
         shown = false; unregisterReceiver(minute); unregisterReceiver(plug); super.onStop()
         releaseDesk()
-        if (leaving || hosted) box.postDelayed({ if ((leaving || hosted) && deskIdle()) { stopService(Intent(this, DeskKeep::class.java)); android.os.Process.killProcess(android.os.Process.myPid()) } }, 2000) // vào game một mình: trả hết RAM của màn hình nền, Android dựng lại khi quay về
+        if (hosted && deskIdle()) box.post {
+            if (hosted && !shown && deskIdle()) {
+                stopService(Intent(this, DeskKeep::class.java))
+                android.os.Process.killProcess(android.os.Process.myPid())
+            }
+        }
     }
     private fun releaseDesk() {
         if (released) return
@@ -821,8 +887,6 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
         epoch++
         images.queue.clear()
         box.removeCallbacks(peek)
-        full?.drop()
-        full = null
         leavingPlates.values.toList().forEach { it.first.drop() }
         leavingPlates.clear()
         fun clearImages(v: View) {

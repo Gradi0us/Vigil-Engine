@@ -83,14 +83,35 @@ class ScreenView(c: Context, private val wide: Int, private val high: Int, var d
     }
 
     // ---- bàn phím mềm: chữ đã ghép xong mới gửi, nên gõ tiếng Việt có dấu được ----
-    override fun onCheckIsTextEditor() = true
+    private var editor = context !is PlayActivity
+    fun openKeyboard() {
+        editor = true
+        requestFocus()
+        val ime = context.getSystemService(android.view.inputmethod.InputMethodManager::class.java)
+        ime.restartInput(this)
+        ime.showSoftInput(this, 0)
+    }
+    private var wasTyping = false
+    override fun onApplyWindowInsets(insets: android.view.WindowInsets): android.view.WindowInsets {
+        @Suppress("DEPRECATION")
+        val up = if (android.os.Build.VERSION.SDK_INT >= 30) insets.isVisible(android.view.WindowInsets.Type.ime())
+            else insets.systemWindowInsetBottom > height / 5
+        if (context is PlayActivity && wasTyping && !up) {
+            editor = false
+            context.getSystemService(android.view.inputmethod.InputMethodManager::class.java).restartInput(this)
+        }
+        wasTyping = up
+        return super.onApplyWindowInsets(insets)
+    }
+    override fun onCheckIsTextEditor() = editor
     /** Game toàn màn hình và bàn phím ảo đang ẩn: phím của bàn phím rời đi thẳng vào chương trình, không để bộ gõ của máy nuốt mất (Space, Enter, WASD). */
     @Suppress("DEPRECATION") private fun typing() = rootWindowInsets?.let { if (android.os.Build.VERSION.SDK_INT >= 30) it.isVisible(android.view.WindowInsets.Type.ime()) else it.systemWindowInsetBottom > height / 5 } == true
     override fun onKeyPreIme(code: Int, e: KeyEvent): Boolean {
         if (context !is PlayActivity || e.isSystem || typing()) return super.onKeyPreIme(code, e)
         return (e.action == KeyEvent.ACTION_DOWN || e.action == KeyEvent.ACTION_UP) && (context as PlayActivity).dispatchKeyEvent(e)
     }
-    override fun onCreateInputConnection(out: EditorInfo): InputConnection {
+    override fun onCreateInputConnection(out: EditorInfo): InputConnection? {
+        if (!editor) return null
         out.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         out.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN or EditorInfo.IME_FLAG_NO_EXTRACT_UI
         return object : BaseInputConnection(this, false) {

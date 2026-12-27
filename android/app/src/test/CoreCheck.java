@@ -79,6 +79,19 @@ class CoreCheck {
             call(1, pe, "\"bits\":64", "\"name\":\"main.exe\"", "\"imports\":[]", "\"version\":");
             call(2, pe, "\"png\":\"iVBOR");
             call(3, field("path", root), "\"path\":\"game/main.exe\"", "\"score\":", "\"truncated\":false");
+            Path demo = Files.createDirectory(root.resolve("VigilDemo"));
+            String manual = field("path", demo) + ",\"manual\":true";
+            call(3, manual, "\"games\":[]");
+            Files.writeString(demo.resolve("d3d11cube.exe"), "MZ");
+            call(3, manual, "\"path\":\"d3d11cube.exe\"", "\"truncated\":false");
+            Files.writeString(demo.resolve("Setup.EXE"), "MZ");
+            call(3, manual, "Setup.EXE", "d3d11cube.exe");
+            Path cube = Path.of("src/main/assets/tu-kiem/d3d11cube.exe");
+            if (Files.isRegularFile(cube)) {
+                Files.copy(cube, demo.resolve("d3d11cube.exe"), StandardCopyOption.REPLACE_EXISTING);
+                System.out.println("auto cube " + call(3, field("path", demo)));
+                call(3, manual, "Setup.EXE", "d3d11cube.exe");
+            }
             String book = field("path", root.resolve("library"));
             call(4, book, "\"data\":null");
             String data = "\"data\":{\"game\":{\"name\":\"Đua xe\"}}";
