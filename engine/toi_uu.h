@@ -180,6 +180,11 @@ void optics_frame(OpticsAuto *a, double gpu_ms, bool generated, bool compiled);
     X(MEM_VK_REUSE, "mem.tandung", 0, 0, "tìm lại mảnh Vulkan còn vừa trước khi cấp khối mới") \
     X(GPU_SCOPE, "gpu.tangrao", 0, 0, "giới hạn tầng shader và đầu vào vertex của rào D3D12") \
     X(GPU_FIXED_FMT, "gpu.donfmt", 0, 0, "bỏ quyền đổi format cho ảnh đã định kiểu đủ điều kiện") \
+    X(MEM_RESIDENT, "mem.cutru", 0, 0, "thu hồi khối trống theo ngân sách Vulkan") \
+    X(MEM_BC_BACK, "mem.bclanh", 0, 0, "ghi nền bản BC nguội D3D12 khi thiếu bộ nhớ") \
+    X(MEM_RT_POOL, "mem.chungdich", 0, 0, "dùng lại mảnh cho đích vẽ không cần khối riêng") \
+    X(GPU_RT_LIST, "gpu.nendich", 0, 0, "giới hạn view đích màu để giữ nén mặc định") \
+    X(MEM_VRAM_LOG, "mem.dovram", 0, 0, "đo phân bổ Vulkan và lệnh chạm trong 5 giây") \
     X(MEM_UP_PATCH, "mem.napdem", 0, 0, "gộp cập nhật buffer vào bản nạp chưa gửi")
 enum {
 #define X(id, name, def, live, what) OPT_##id,

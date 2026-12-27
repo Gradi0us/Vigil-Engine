@@ -18,11 +18,15 @@ static const DxFmt family = { .typeless = 9 };
 static const DxFmt *dx_format(u32 f) { return f == 9 ? &family : NULL; }
 static bool bc_is(VkFormat f) { return f == VK_FORMAT_BC1_RGB_UNORM_BLOCK; }
 #include "../d3d_fixed.inc"
+#include "../bo_nho_gpu.h"
+typedef struct { VkImageFormatListCreateInfo i; VkFormat f[12]; bool limited; } FmtList;
+#include "../d3d_rt.inc"
 
 static bool unsupported;
 static VKAPI_ATTR VkResult VKAPI_CALL probe(VkPhysicalDevice device, const VkPhysicalDeviceImageFormatInfo2 *q,
                                            VkImageFormatProperties2 *p) {
-    assert(!device && q->flags == VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT);
+    assert(!device && q->flags == (q->pNext ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT :
+                                  VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT));
     assert(q->usage == (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT));
     p->imageFormatProperties = (VkImageFormatProperties){
         .maxExtent = { 1024, 1024, 1 }, .maxMipLevels = 10, .maxArrayLayers = 6,
@@ -40,6 +44,17 @@ static void test_format(void) {
         .extent = { 512, 512, 1 }, .mipLevels = 1, .arrayLayers = 6, .samples = VK_SAMPLE_COUNT_1_BIT,
         .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT
     };
+    VkImageCreateInfo rt = i;
+    FmtList fl = {0};
+    rt.format = VK_FORMAT_R8G8B8A8_UNORM;
+    rt.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+    assert(!rt_views(&v, &rt, &fl, false));
+    unsupported = true;
+    assert(!rt_views(&v, &rt, &fl, true) && rt.pNext == &family);
+    unsupported = false;
+    assert(rt_views(&v, &rt, &fl, true) && rt.pNext == &fl.i && fl.limited);
+    assert(fl.i.viewFormatCount == 2 && fl.i.pViewFormats == fl.f &&
+           fl.f[0] == rt.format && fl.f[1] == VK_FORMAT_R8G8B8A8_SRGB);
     VkImageCreateFlags orig = i.flags;
     assert(fixed_format(&v, &i, &family, 9));
     DxFmt twin = { .srgb = VK_FORMAT_R8G8B8A8_SRGB };
