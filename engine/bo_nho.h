@@ -42,8 +42,8 @@ typedef struct {
 } RamPageStats;
 extern RamPageStats ram_pages;
 typedef struct {
-    _Atomic u64 target, from_ram, from_swap, gpu_ns;
-    _Atomic int disk_tid;
+    _Atomic u64 target, from_ram, from_swap, gpu_ns, moved, loss;
+    _Atomic int disk_tid, reason, blocked;
     _Atomic bool busy, quiet;
 } RamWave;
 extern RamWave ram_wave;

@@ -34,13 +34,33 @@ static inline bool wave_busy(u64 total, u64 pg, u64 ms, u64 faults, u64 in, u64 
     double pages = (double)total / pg * ms / 1000.;
     return faults > pages / 4096 || in > pages / 256 || out > pages / 256;
 }
-static inline u64 wave_budget(bool quiet, u64 goal, u64 avail, u64 total) {
-    if (!quiet || goal <= avail) return 0;
-    return goal - avail < total / 1024 ? goal - avail : total / 1024;
+static inline bool wave_buffered(bool cache, u64 cap, bool page_file, int speed) {
+    (void)speed; // Chọn tốc độ không đổi cách mở ổ.
+    return cache || cap || page_file;
 }
-static inline bool wave_allowed(bool busy, bool resident, int pressure, bool fallback) {
-    return !busy || resident || (pressure == 3 && fallback);
+static inline u64 wave_loss(u64 before, u64 now, u64 ms) {
+    return ms && before > now ? (before - now) * 1000 / ms : 0;
 }
+static inline bool wave_urgent(u64 total, u64 avail, u64 room, int pressure) {
+    return avail <= total / 8 || room <= total / 24 || pressure == 3;
+}
+typedef struct { u64 budget; bool rescue; } WavePlan;
+static inline WavePlan wave_plan(bool busy, bool quiet, bool urgent, u64 loss,
+                                 u64 goal, u64 avail, u64 chunk) {
+    // Dùng hết công suất đến mẫu tiếp theo khi RAM tụt vì trả một ô
+    // zram thường thu về ít hơn kích thước ô.
+    if (urgent || (busy && loss)) return (WavePlan){UINT64_MAX, true};
+    if (busy) return (WavePlan){chunk, false};
+    return (WavePlan){quiet && goal > avail ? goal - avail : 0, false};
+}
+static inline bool wave_pick(bool busy, bool rescue, bool swapped, int pass) {
+    if (!busy && !rescue) return pass == 0;
+    return pass == 0 ? !swapped : rescue && swapped;
+}
+static inline bool wave_allowed(bool busy, bool resident, bool rescue) {
+    return !busy || resident || rescue;
+}
+enum { WAVE_OK, WAVE_IO, WAVE_GPU, WAVE_QUOTA, WAVE_AGE, WAVE_EMPTY, WAVE_GOAL, WAVE_WAIT };
 static inline u64 wave_check(u64 key, u64 peak) {
     return (key ^ 0x5647444f540001ull) + peak * 0x9e3779b97f4a7c15ull;
 }

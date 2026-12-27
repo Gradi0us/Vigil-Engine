@@ -46,9 +46,9 @@ static u64 wave_faults(int fd, u64 last) {
 }
 static u64 wave_diff(u64 a, u64 b) { return a > b ? a - b : 0; }
 static void wave_tick(const RamInfo *s, i64 t, bool stats) {
-    static int vm = -2, main_fd = -2, disk = -2, io = -2, status = -2;
+    static int vm = -2, main_fd = -2, disk = -2, io = -2, worker_io = -2, status = -2;
     static i64 last, report, until, save_at, started_at;
-    static u64 old_in, old_out, old_fault, old_main, old_disk, old_io, saved;
+    static u64 old_in, old_out, old_fault, old_main, old_disk, old_io, old_worker, prev_avail, saved;
     static u64 si, so, main_sum, disk_sum, prev_gpu;
     static bool have_vm, attempted, first_session;
     static WaveWindow w;
@@ -60,10 +60,13 @@ static void wave_tick(const RamInfo *s, i64 t, bool stats) {
         snprintf(name, sizeof name, "/proc/self/task/%d/stat", getpid());
         main_fd = open(name, O_RDONLY | O_CLOEXEC);
     }
-    if (stats && disk == -2 && ram_wave.disk_tid) {
+    if (disk == -2 && ram_wave.disk_tid) {
         char name[80];
         snprintf(name, sizeof name, "/proc/self/task/%d/stat", (int)ram_wave.disk_tid);
         disk = open(name, O_RDONLY | O_CLOEXEC);
+        snprintf(name, sizeof name, "/proc/self/task/%d/io", (int)ram_wave.disk_tid);
+        worker_io = open(name, O_RDONLY | O_CLOEXEC);
+        old_disk = wave_faults(disk, 0);
     }
     char buf[8192];
     u64 in = 0, out = 0;
@@ -82,9 +85,12 @@ static void wave_tick(const RamInfo *s, i64 t, bool stats) {
         si += in; so += out;
         main_sum += wave_diff(main_now, old_main);
         disk_sum += wave_diff(disk_now, old_disk);
-        if (wave_busy(s->total, page(), t - last, wave_diff(s->majflt, old_fault), in, out))
+        ram_wave.loss = wave_loss(prev_avail, s->avail, t - last);
+        u64 faults = wave_diff(wave_diff(s->majflt, old_fault), wave_diff(disk_now, old_disk));
+        if (wave_busy(s->total, page(), t - last, faults, in, out))
             until = t + 1000;
     } else report = t;
+    prev_avail = s->avail;
     old_main = main_now; old_disk = disk_now; old_fault = s->majflt; last = t;
     ram_wave.busy = t < until;
     if (ram_wave.busy) ram_wave.quiet = false;
@@ -113,20 +119,32 @@ static void wave_tick(const RamInfo *s, i64 t, bool stats) {
     if (prepare || opt_on(OPT_MEM_PROTECT)) {
         if (io == -2) io = open("/proc/self/io", O_RDONLY | O_CLOEXEC);
         bool ok = wave_read(io, buf, sizeof buf);
-        u64 bytes = ok ? field(buf, "read_bytes") + field(buf, "write_bytes") : ram_pages.reads + ram_pages.writes;
+        u64 bytes = ok ? field(buf, "read_bytes") + field(buf, "write_bytes") : 0;
+        u64 worker = wave_read(worker_io, buf, sizeof buf) ?
+            field(buf, "read_bytes") + field(buf, "write_bytes") : ram_pages.writes;
+        u64 external = wave_diff(wave_diff(bytes, old_io), wave_diff(worker, old_worker));
+        old_worker = worker;
         u64 gpu = atomic_exchange(&ram_wave.gpu_ns, 0);
         u64 allocated = prepare ? ram_gpu() : 0;
-        ram_wave.quiet = !ram_wave.busy && wave_diff(bytes, old_io) < s->total / 128 &&
-            wave_diff(allocated, prev_gpu) < s->total / 256 && gpu < (u64)(t - report) * 500000;
+        int blocked = external >= s->total / 128 ? WAVE_IO :
+            wave_diff(allocated, prev_gpu) >= s->total / 256 || gpu >= (u64)(t - report) * 500000 ? WAVE_GPU : WAVE_OK;
+        ram_wave.blocked = blocked;
+        ram_wave.quiet = !ram_wave.busy && !blocked;
         prev_gpu = allocated;
         old_io = bytes;
     }
     if (stats) {
         double mb = 1048576.;
-        fprintf(stderr, "dot/s main=%llu odia=%llu si=%.2fMB so=%.2fMB vm=%d ram=%llu zram=%llu target=%.1fMB avail=%.1fMB\n",
+        static const char *const reasons[] = {"ok","io","gpu","quota","age","empty","target","wait"};
+        bool urgent = wave_urgent(s->total, s->avail, ram_room(s), ram_pressure());
+        int reason = ram_pages.exhausted ? WAVE_QUOTA : atomic_exchange(&ram_wave.reason, WAVE_OK);
+        double rate = atomic_exchange(&ram_wave.moved, 0) / mb * 1000 / (t - report);
+        fprintf(stderr, "dot/s main=%llu odia=%llu si=%.2fMB so=%.2fMB vm=%d ram=%llu zram=%llu target=%.1fMB avail=%.1fMB moved=%.1fMB/s loss=%.1fMB/s state=%s reason=%s\n",
             (unsigned long long)main_sum, (unsigned long long)disk_sum, si * page()/mb, so * page()/mb, valid,
             (unsigned long long)atomic_exchange(&ram_wave.from_ram, 0),
-            (unsigned long long)atomic_exchange(&ram_wave.from_swap, 0), ram_wave.target/mb, s->avail/mb);
+            (unsigned long long)atomic_exchange(&ram_wave.from_swap, 0), ram_wave.target/mb, s->avail/mb,
+            rate, ram_wave.loss/mb, urgent ? "gap" : ram_wave.busy ? "dot" : ram_wave.quiet ? "yen" : "load",
+            reasons[reason]);
     }
     report = t;
     si = so = main_sum = disk_sum = 0;

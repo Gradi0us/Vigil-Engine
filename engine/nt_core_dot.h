@@ -14,7 +14,7 @@ static void disk_count_source(int source) {
 // Một luồng ghi duy nhất. Chỉ dùng ngăn mới cho ô chưa có bản trên ổ.
 // Mỗi đoạn đã đổi là một ánh xạ riêng hợp lệ, kể cả khi đoạn sau thất bại.
 static int disk_stream(int map, u64 at, u8 *copy, int slot, u32 age, int source, bool rescue, u32 first) {
-    enum { PART = 64 << 10 };
+    enum { PART = 512 << 10 };
     u32 bucket = disk_age_bucket(age), moved = 0;
     int error = 0;
     if (source < 0 || host_page() > PART) return 0;
@@ -23,12 +23,12 @@ static int disk_stream(int map, u64 at, u8 *copy, int slot, u32 age, int source,
         u64 addr = at + pos;
         off_t off = (off_t)slot * DISK_CHUNK + pos;
         struct iovec to = {copy, PART}, from = {(void *)addr, PART};
-        if (disk_buffered) {
+        if (disk_buffered && !disk_fast) {
             for (int w = 0; w < 100 && !ram_gap(); w++) usleep(300);
             if (!ram_gap()) break;
         }
         disk_take(PART);
-        if (disk_wave() && (!wave_allowed(true, source == 0, ram_pressure(), rescue) ||
+        if (disk_wave() && (!wave_allowed(true, source == 0, rescue) ||
             (source == 0 && disk_source(map, addr, PART) != 0))) break;
         if (syscall(SYS_process_vm_readv, getpid(), &to, 1, &from, 1, 0) != PART) break;
         if (!disk_reserve(PART)) { error = disk_busy ? -2 : -1; break; }
@@ -78,7 +78,8 @@ static int disk_stream(int map, u64 at, u8 *copy, int slot, u32 age, int source,
         }
         if (!ok) { atomic_fetch_add(&ram_pages.waste[bucket], PART); break; }
         moved += PART;
-        if (disk_wave()) {
+        if (atomic_load(&ram_stats)) atomic_fetch_add(&ram_wave.moved, PART);
+        if (disk_wave() && !disk_fast) {
             madvise(copy, PART, MADV_DONTNEED);
             usleep(500);
         }

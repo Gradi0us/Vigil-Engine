@@ -6,7 +6,7 @@ static void disk_account(u64 sum, bool blocked) {
     if (!atomic_exchange(&ram_pages.exhausted, blocked) && blocked)
         fprintf(stderr, "mem.odia: hết hạn mức ghi quota=%.3f/%.0f MB\n", sum / 1048576., disk_limit / 1048576.);
 }
-static bool disk_busy;
+static bool disk_busy, disk_quota_blocked;
 static void disk_unlock(void) {
     while (flock(disk_log, LOCK_UN) < 0 && errno == EINTR) {}
 }
@@ -55,12 +55,14 @@ static bool disk_charge_locked(u64 n) {
         if (pwrite(disk_log, m, sizeof m, 0) != (ssize_t)sizeof m) return false;
         if (st.st_size > (off_t)sizeof m && ftruncate(disk_log, sizeof m)) return false;
     }
+    disk_quota_blocked = !allowed || sum >= disk_limit;
     disk_account(sum, !allowed || sum >= disk_limit ||
         (!n && ram_pages.exhausted && ram_pages.quota == sum));
     return allowed;
 }
 static bool disk_reserve(u64 n) {
     disk_busy = false;
+    disk_quota_blocked = false;
     if (flock(disk_log, LOCK_EX | LOCK_NB)) {
         disk_busy = errno == EWOULDBLOCK || errno == EINTR;
         return false;

@@ -120,14 +120,13 @@ static int disk_move(int map, u64 at, u8 *copy, int pressure, bool slight, bool 
         int tail = disk_source(map, at + extent, DISK_CHUNK - extent);
         return disk_stream(map, at, copy, old, age, tail, rescue, extent);
     }
-    if (slot < 0) return -1;
+    if (slot < 0) { ram_wave.reason = WAVE_EMPTY; return -1; }
     int source = yield || atomic_load(&ram_stats) ? disk_source(map, at, DISK_CHUNK) : -1;
-    if (busy && (!wave_allowed(true, source == 0, ram_pressure(), rescue) || old >= 0)) return 0;
-    // Không để hai ngăn cùng sở hữu một ô nếu phải dừng giữa chừng.
-    if (yield && source == 1 && old >= 0) return 0;
-    if (yield && (busy || source == 1))
+    if (!wave_allowed(busy, source == 0, rescue)) return 0;
+    // Thay nguyên ô đã có bản cũ để không có hai ngăn cùng sở hữu.
+    if (yield && source == 1 && old < 0)
         return disk_stream(map, at, copy, slot, age, source, rescue, 0);
-    if (disk_wave()) return 0;
+    if (disk_wave() && !rescue && disk_source(map, at, DISK_CHUNK) != 0) return 0;
     if (syscall(SYS_process_vm_readv, getpid(), &to, 1, &from, 1, 0) != DISK_CHUNK) return 0; // không đọc thẳng: vùng có thể vừa bị trả
     const bool blank = !copy[0] && !memcmp(copy, copy + 1, DISK_CHUNK - 1);
     u64 before = disk_wrote;
@@ -136,14 +135,14 @@ static int disk_move(int map, u64 at, u8 *copy, int pressure, bool slight, bool 
     if (!blank && opt_on(OPT_MEM_REWRITE))
         atomic_fetch_add(old < 0 ? &ram_pages.fresh : &ram_pages.rewrite, 1);
     // Ghi có thể qua hết khe. Chờ khe mới trước khi khóa ghi, chưa giữ vm_mu.
-    if (disk_buffered) {
+    if (disk_buffered && !disk_fast) {
         for (int wait = 0; wait < 100 && !ram_gap(); wait++) usleep(300);
     }
-    int done = 0; LOCK(vm_mu); Region *r = !disk_buffered || ram_gap() ? disk_fit(at) : NULL;
+    int done = 0; LOCK(vm_mu); Region *r = !disk_buffered || disk_fast || ram_gap() ? disk_fit(at) : NULL;
     if (r) {
         atomic_store(&split_lo, at); atomic_store(&split_hi, at + DISK_CHUNK); atomic_fetch_add(&split_turn, 1);
         if (!mprotect((void *)at, DISK_CHUNK, PROT_READ) &&
-            (!disk_wave() || disk_source(map, at, DISK_CHUNK) == 0) && !memcmp((void *)at, copy, DISK_CHUNK)) {
+            ((!disk_wave() && !(yield && source == 1)) || map < 0 || disk_source(map, at, DISK_CHUNK) == 0) && !memcmp((void *)at, copy, DISK_CHUNK)) {
             if (blank) { drop_pages(r, at, at + DISK_CHUNK); done = 1; }
             else if (mmap((void *)at, DISK_CHUNK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED | MAP_NORESERVE, disk_fd, (off_t)slot * DISK_CHUNK) != MAP_FAILED) {
                 span_forget(at, at + DISK_CHUNK); // cũng trả ngăn cũ của chính ô này
@@ -163,7 +162,10 @@ static int disk_move(int map, u64 at, u8 *copy, int pressure, bool slight, bool 
     else if (life->at == at) life->at = 0;
     UNLOCK(vm_mu);
     if (!done && written) atomic_fetch_add(&ram_pages.waste[bucket], written);
-    if (done) opt_count(OPT_MEM_DISK, DISK_CHUNK);
+    if (done) {
+        opt_count(OPT_MEM_DISK, DISK_CHUNK);
+        if (atomic_load(&ram_stats)) atomic_fetch_add(&ram_wave.moved, DISK_CHUNK);
+    }
     else if (disk_buffered && !blank) {
         // Dữ liệu đã đổi lúc chép, không để bản nháp chiếm đệm.
         fdatasync(disk_fd);
@@ -190,7 +192,7 @@ static void *disk_main(void *unused UNUSED) {
     ram_wave.disk_tid = (int)syscall(SYS_gettid);
     char p[600]; int map = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC); u8 *copy = MAP_FAILED; RamInfo m;
     disk_can_sample = map >= 0;
-    disk_buffered = opt_on(OPT_MEM_CACHE) || ram_limit() || opt_on(OPT_MEM_PAGE);
+    disk_buffered = wave_buffered(opt_on(OPT_MEM_CACHE), ram_limit(), opt_on(OPT_MEM_PAGE), disk_speed);
     if (map < 0 && !disk_buffered) return NULL;
     while (!disk_try && !disk_buffered && !opt_on(OPT_MEM_PREPARE) && !opt_on(OPT_MEM_YIELD)) { ram_info(&m); if (opt_on(OPT_MEM_DISK) && m.swap > 256ull << 20) break; sleep(2); }
     snprintf(p, sizeof p, "%s/.vigil", vg_root); mkdir(p, 0700);
@@ -221,8 +223,11 @@ static void *disk_main(void *unused UNUSED) {
             for (u64 at = 0x10000; (at = disk_next(at)) && !full && opt_on(OPT_MEM_DISK) && !disk_wave(); at += DISK_CHUNK) {
                 if (!disk_cold(map, at)) continue;
                 int k = disk_move(map, at, copy, opt_on(OPT_MEM_WASTE) ? ram_pressure() : 0, false, false); full = k < 0; busy = k == -2;
+                if (pick && k < 0 && disk_quota_blocked) ram_wave.reason = WAVE_QUOTA;
                 if (k > 0) {
+                    if (pick) ram_wave.reason = WAVE_OK;
                     got++; usleep(disk_try ? 200 : m.avail < m.total / 4 ? 3000 : 20000);
+                    if (pick && disk_wave()) break;
                     if (!(got & 63)) {
                         ram_info(&m);
                         if (!disk_try && m.avail >= m.total / 2) break;
@@ -230,8 +235,9 @@ static void *disk_main(void *unused UNUSED) {
                 }
             }
         }
+        if (pick && got && disk_wave() && !full) continue;
         rest = busy ? 250 : full ? 10000 : got ? 250 : rest < 8000 ? rest * 2 : rest;
-        usleep((disk_try ? 5 : pick && !full && rest > 500 ? 500 : rest) * 1000);
+        usleep((disk_try ? 5 : pick && rest > 250 ? 250 : rest) * 1000);
     }
 startup_failed:
     log_api("mem.odia: không mở được tệp trong %s/.vigil", vg_root);
