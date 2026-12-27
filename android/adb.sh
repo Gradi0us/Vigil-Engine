@@ -16,7 +16,7 @@ build() {
 push() {
     one; ls "$G"/*.exe > /dev/null || { echo "Chưa có EXE thử trong $G: chạy make -C engine test trước"; exit 1; }
     adb_ shell "mkdir -p $TO/exe $TO/mau"
-    adb_ push "$OUT/libvigilrun.so" "$OUT/vigil-probe" android/chay-thu.sh $TO/
+    adb_ push "$OUT/libvigilrun.so" "$OUT/libvigilengine.so" "$OUT/vigil-probe" android/chay-thu.sh $TO/
     for f in "$G"/*.exe "$G"/*.dll; do [ -f "$f" ] && set -- "$@" "$f"; done; adb_ push "$@" $TO/exe/
     set --; for f in "$W"/*.want; do [ -f "$f" ] && set -- "$@" "$f"; done; [ $# = 0 ] || adb_ push "$@" $TO/mau/
     adb_ shell "chmod 755 $TO/libvigilrun.so $TO/vigil-probe"

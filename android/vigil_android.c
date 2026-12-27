@@ -14,6 +14,9 @@
 #include <unistd.h>
 
 int vigil_main(int argc, char **argv);                  // main.c, dịch với -Dmain=vigil_main
+void bionic_begin(void); void relay_join(void);
+__attribute__((visibility("default"))) int vigil_run_main(int argc, char **argv);
+int vigil_run_main(int argc, char **argv) { bionic_begin(); relay_join(); return vigil_main(argc, argv); } // run_main.c gọi
 void bionic_begin(void);
 void relay_host(void); void relay_stop(void); // chuyen_man.c
 enum { ARGS = 64 };
