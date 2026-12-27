@@ -381,7 +381,7 @@ static bool reg_watch_start(void) {
             pthread_attr_init(&a);
             pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
             pthread_attr_setstacksize(&a, 256 << 10);
-            int e = pthread_create(&t, &a, watch_main, NULL);
+            int e = role_create(&t, &a, watch_main, NULL);
             pthread_attr_destroy(&a);
             if (!e) return true;
             close(reg_stop_fd); reg_stop_fd = -1;

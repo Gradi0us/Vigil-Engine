@@ -335,7 +335,7 @@ static void *live(void *path) {
 }
 static void script_load(void) {
     const char *lp = getenv("VIGIL_LIVE"); pthread_t lt;
-    if (lp && *lp && !pthread_create(&lt, NULL, live, (void *)lp)) { pthread_detach(lt); pad_add(0, 0, 22, 1); }
+    if (lp && *lp && !role_create(&lt, NULL, live, (void *)lp)) { pthread_detach(lt); pad_add(0, 0, 22, 1); }
     const char *path = getenv("VIGIL_INPUT");
     FILE *f = path && *path ? fopen(path, "r") : NULL;
     char line[512];

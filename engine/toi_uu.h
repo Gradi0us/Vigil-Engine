@@ -107,6 +107,7 @@ void optics_frame(OpticsAuto *a, double gpu_ms, bool generated, bool compiled);
     X(CPU_JTIME, "cpu.dodich", 0, 0, "đo thời gian dịch luồng chính theo khung") \
     X(SYNC_SKIPWAKE, "nhip.botgoi", 0, 0, "bỏ đánh thức khi chưa ai ngủ") \
     X(CPU_FRAMELOG,"cpu.ghikhung", 0, 0, "Ghi khung chậm") \
+    X(CPU_AHEAD_ENABLE,"cpu.dichtruoc", 0, 0, "Dịch trước nhánh trực tiếp") \
     X(CPU_BUILDTHREAD,"cpu.dichphu", 0, 0, "chuyển dựng khối hụt sang luồng dịch") \
     X(CPU_LIGHTLOCK,"cpu.khoanhe", 0, 0, "dò khóa trước CAS và dịch TryEnter trực tiếp") \
     X(CPU_LOCK,    "cpu.khoa",     0, 0, "lấy và nhả critical section, SRW ngay trong mã dịch; tắc khóa mới gọi hàm C") \
@@ -210,7 +211,9 @@ void optics_frame(OpticsAuto *a, double gpu_ms, bool generated, bool compiled);
     X(RAM_CLUSTER, "mem.doccum", 0, 0, "đọc trước trong vùng cấp phát khi luồng chính lỗi trang") \
     X(CPU_X15_EDGE, "cpu.noico", 0, 0, "giữ cờ qua nhảy tới khối rẽ đã dịch") \
     X(CPU_X15_ZERO, "cpu.rezero", 0, 0, "rẽ theo kết quả OR/XOR khi hai đường ghi đè cờ") \
-    X(CPU_X15_PAIR, "cpu.haidich", 0, 0, "tra ô thứ hai khi trùng đích gián tiếp")
+    X(CPU_X15_SPIN, "cpu.quaynhe", 0, 0, "Chờ đọc trước khi thử lại khóa") \
+    X(CPU_X15_PAIR, "cpu.haidich", 0, 0, "tra ô thứ hai khi trùng đích gián tiếp") \
+    X(SYNC_BALANCE, "nhip.canbang", 0, 0, "1 nhận Present và gỡ ghim con, 2 giữ nhân, 3 ưu tiên luồng được chờ")
 enum {
 #define X(id, name, def, live, what) OPT_##id,
     OPTS(X)
@@ -218,7 +221,7 @@ enum {
     OPT_COUNT
 };
 extern int opt_ram_mb, opt_page_mb, opt_cache_mb;
-extern _Atomic u8 vg_opt[OPT_COUNT];              // gpu.astc có bốn mức, còn lại 0/1
+extern _Atomic u8 vg_opt[OPT_COUNT];              // gpu.astc có bốn mức, cpu.ghikhung có ba mức, còn lại 0/1
 extern _Atomic u64 vg_opt_hits[OPT_COUNT], vg_opt_gain[OPT_COUNT]; // số lần dùng tới, và lượng tiết kiệm (đơn vị do nơi đếm tự chọn, ghi bằng opt_unit)
 static inline u8 opt_compression(void) {
     u8 n = atomic_load_explicit(&vg_opt[OPT_GPU_ASTC], memory_order_relaxed);
@@ -234,6 +237,8 @@ extern bool gate_light;
 void gate_init(void);                             // trước khi có luồng thứ hai và trước jit_init
 void stop_fence(void);
 int opt_find(const char *name);                   // -1 nếu không có
+extern _Atomic u64 cpu_ahead_wasted;
+void cpu_ahead_report(FILE *f);
 void opt_report(FILE *f);
 void man_sample(u64 gap, u64 period);
 void opt_live(char *line);                       // đổi công tắc lúc đang chạy (lệnh "opt" của VIGIL_LIVE). Cùng cú pháp với VIGIL_OPT; chuỗi bị cắt vụn
@@ -253,6 +258,19 @@ int frame_depth(int wanted);                      // số khung được phép b
 i64 frame_next_time(i64 now, i64 period);         // mốc nên trình khung này, theo nhip.deu. period: chu kỳ màn hình nhân interval của game, 0 là game không muốn chờ. Không bao giờ sớm hơn now; bên gọi tự ngủ
 void frame_gpu_name(const char *name);            // tên GPU, để nhạc trưởng nhớ kết quả riêng cho từng máy
 void role_last(void);
+bool role_presenting(void);
+void role_guest(u32 id);
+void role_dependency(int tid, u32 guest);
+// Bài thử riêng có thể không liên kết dieu_phoi.c.
+static inline void role_auxiliary(void) {
+    extern void role_worker(void) __attribute__((weak));
+    if (role_worker && atomic_load_explicit(&vg_opt[OPT_SYNC_BALANCE], memory_order_relaxed) >= 2) role_worker();
+}
+static inline int role_create(pthread_t *thread, const pthread_attr_t *attr, void *(*fn)(void *), void *arg) {
+    extern int role_spawn(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *) __attribute__((weak));
+    if (role_spawn) return role_spawn(thread, attr, fn, arg);
+    return pthread_create(thread, attr, fn, arg);
+}
 void core_child(void);                            // luồng mới gọi lúc bắt đầu: bỏ phần nhân thừa hưởng từ luồng đã được nhip.nhan xếp chỗ
 void frame_session(const char *exe);              // main.c gọi khi đã biết EXE và thư mục gốc
 void frame_report(FILE *f);                       // tóm tắt khung; không in gì nếu chương trình không vẽ khung nào

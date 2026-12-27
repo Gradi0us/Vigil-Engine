@@ -524,7 +524,7 @@ static bool run_aaudio(void) { // false: máy không mở được
     atomic_store(&aa_opening.done, false);
     atomic_store(&backend, "null");
     pthread_t t;
-    if (pthread_create(&t, NULL, aa_opener, NULL)) return false;
+    if (role_create(&t, NULL, aa_opener, NULL)) return false;
     u64 next = run_clock(&aa_opening, 0);
     pthread_join(t, NULL);
     AAudioStream *s = aa_new;
@@ -586,7 +586,7 @@ static void device_init(void) {
     atomic_store(&backend, wav >= 0 ? "wav" : "null");
     pthread_t t; pthread_attr_t at;
     pthread_attr_init(&at); pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&at, 1 << 20);
-    dev_thread = !pthread_create(&t, &at, device_main, NULL);
+    dev_thread = !role_create(&t, &at, device_main, NULL);
     pthread_attr_destroy(&at);
     if (!dev_thread) fprintf(stderr, "vigil: không tạo được luồng tiếng\n");
 }

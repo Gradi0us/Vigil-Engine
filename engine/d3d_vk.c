@@ -503,7 +503,7 @@ static void dev_open(void) {
         make_compute = d->vkCreateComputePipelines; d->vkCreateComputePipelines = count_compute;
         drop_pipeline = d->vkDestroyPipeline; d->vkDestroyPipeline = uncount_pipeline;
     }
-    if (opt_on(OPT_GPU_VET)) vet_install(d);
+    if (opt_on(OPT_GPU_VET) || fl_on()) vet_install(d);
     bc_install(d); clip_install(d);
     formats_patch(d);
     cache_open(d);
@@ -622,7 +622,7 @@ static void cache_tick(Dev *d, bool now) { // ghi đĩa ở luồng riêng, 10 g
     const u64 t = now_ns();
     if ((!now && t < atomic_load(&cache_next)) || atomic_exchange(&cache_busy, true)) return;
     const bool first = !atomic_exchange(&cache_next, t + 10000000000ull); pthread_t h;
-    if (now) cache_save(d); else if (first || pthread_create(&h, NULL, cache_save, d)) atomic_store(&cache_busy, false); else pthread_detach(h);
+    if (now) cache_save(d); else if (first || role_create(&h, NULL, cache_save, d)) atomic_store(&cache_busy, false); else pthread_detach(h);
 }
 
 // ==== bộ nhớ GPU ====

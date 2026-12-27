@@ -7,6 +7,7 @@
 // Địa chỉ về của guest_call nằm ngoài mọi module; gặp nó thì cross() lấy CallFrame để nhảy qua phần C rồi đi tiếp.
 #define _GNU_SOURCE
 #include "nt_obj.h"
+#include "frame_log.h"
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -583,7 +584,7 @@ static bool in_text(u64 pc) {
 }
 
 bool shared_page_touch(u64 at); // nt_shared.c
-static void on_signal(int sig, siginfo_t *si, void *uc_) {
+static void handle_signal(int sig, siginfo_t *si, void *uc_) {
     if (sig == SIGSEGV && shared_page_touch((u64)si->si_addr)) return;
     ucontext_t *uc = uc_; int jit = self && jit_sync ? jit_sync(&self->cpu, uc) : 0; u64 pc, sp; int wr = 0;
 #if defined(__x86_64__)
@@ -614,6 +615,15 @@ static void on_signal(int sig, siginfo_t *si, void *uc_) {
 // Mỗi luồng cần một ngăn xếp riêng cho tín hiệu, vì lỗi có thể là do tràn chính ngăn xếp của nó.
 // Cấp bằng mmap chứ không để trong TLS: khung tín hiệu của máy có SVE tới vài chục KB, còn TLS lớn làm mọi luồng của engine tốn theo.
 static __thread stack_t alt;
+static void on_signal(int sig, siginfo_t *si, void *uc) {
+    bool log = (sig == SIGSEGV || sig == SIGBUS) && fl_detail();
+    u64 start = log ? fl_now() : 0;
+    handle_signal(sig, si, uc);
+    if (log) {
+        atomic_fetch_add_explicit(&fl_signals, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&fl_signal_ns, fl_now() - start, memory_order_relaxed);
+    }
+}
 void seh_thread_signals(void) {
     size_t need = getauxval(51), size = 64 << 10; // AT_MINSIGSTKSZ
     if (need + (32 << 10) > size) size = (need + (48 << 10)) & ~16383ul;

@@ -3,6 +3,7 @@
 // nên chương trình không dùng thì không tốn một luồng đếm giờ.
 #define _GNU_SOURCE
 #include "nt.h"
+#include "toi_uu.h"
 #include "smc.h"
 #include <sys/mman.h>
 #include <time.h>
@@ -75,7 +76,7 @@ bool shared_page_touch(u64 at) {
     update();
     pthread_t t; pthread_attr_t a;
     pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 256 << 10); // phải chứa cả vùng __thread của engine, 64 KB là không đủ
-    pthread_create(&t, &a, ticker, NULL);
+    role_create(&t, &a, ticker, NULL);
     pthread_attr_destroy(&a);
     return true;
 }

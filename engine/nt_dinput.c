@@ -2,7 +2,8 @@
 // Bàn phím và chuột nhận đúng sự kiện mà nt_user.c nhận (dinput_tap); tay cầm hỏi screen_pad_read rồi tự so với lần trước.
 #define GUI_INTERNAL
 #include "nt_ext.h"
-#include "screen.h"
+#include "toi_uu.h"
+#include "tap.h"
 #include <stddef.h>
 #include <time.h>
 
@@ -162,6 +163,7 @@ static bool pad_update(Device *d) {                   // không giữ khoá. fal
     pthread_mutex_lock(&lock);
     d->lost = !on;
     if (on) {
+        d->packet = packet;
         sequence++;
         for (int i = 0; i < d->n; i++) {
             const i32 now = is_axis(d, i) ? scaled(d, i, v[i]) : v[i];
@@ -223,7 +225,7 @@ static void worker_start(void) {                      // giữ khoá
     pthread_attr_t a; pthread_t id;
     if (worker_on) return;
     pthread_attr_init(&a); pthread_attr_setstacksize(&a, 256 << 10); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
-    worker_on = pthread_create(&id, &a, worker, NULL) == 0;
+    worker_on = role_create(&id, &a, worker, NULL) == 0;
     pthread_attr_destroy(&a);
 }
 
@@ -404,6 +406,7 @@ F(dev_state) { // (cỡ, *ra)
             memcpy(o + d->ofs[i], &v, 4);
         } else o[d->ofs[i]] = (u8)d->val[i];
     }
+    if (d->kind == KIND_PAD) tap_pad_seen(d->pad, d->packet); else tap_read();
     pthread_mutex_unlock(&lock);
     return DI_OK;
 }
@@ -417,6 +420,7 @@ F(dev_data) { // (cỡ mỗi mục, *ra, *số, cờ)
     while (got < *n && got < d->count) { if (o) memcpy(o + (size_t)got * each, &d->buf[(d->head + got) % d->cap], each); got++; }
     if (!peek) d->head = (d->head + got) % d->cap, d->count -= got;
     if (d->overflow) r = DI_OVERFLOW, d->overflow = peek;
+    if (o) { if (d->kind == KIND_PAD) tap_pad_seen(d->pad, d->packet); else tap_read(); }
     pthread_mutex_unlock(&lock);
     *n = got;
     return r;

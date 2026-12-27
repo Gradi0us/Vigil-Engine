@@ -481,6 +481,7 @@ static Region **regions; static int region_n, region_cap; // xếp theo base
 MUTEX(vm_mu);
 static u64 vm_generation = 1;
 void vm_jit_forget(void) { vm_generation++; }
+bool vm_jit_try_pin(void) { return !pthread_mutex_trylock(&vm_mu); }
 void vm_jit_pin(bool enter) {
     if (enter) LOCK(vm_mu);
     else UNLOCK(vm_mu);
