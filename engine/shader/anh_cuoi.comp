@@ -17,19 +17,44 @@ ivec2 flow(ivec2 p,int side) {
     uint v=data[indexOf(p/4,side)];
     return ivec2(int(v&255u),int(v>>8))-128;
 }
-float cost(ivec2 p,ivec2 d,int side) {
+// The nine source addresses and packed colours are constant for the entire search.
+// Clamp the reference first, then the offset, including partial edge cells.
+struct Patch { ivec3 x,y; uint c[9]; };
+Patch reference(ivec2 p,int side) {
+    Patch a;
+    a.x=clamp(p.x+ivec3(-3,0,3),0,size.x-1);
+    a.y=clamp(p.y+ivec3(-3,0,3),0,size.y-1);
+    a.c[0]=pixel(ivec2(a.x[0],a.y[0]),side);
+    a.c[1]=pixel(ivec2(a.x[1],a.y[0]),side);
+    a.c[2]=pixel(ivec2(a.x[2],a.y[0]),side);
+    a.c[3]=pixel(ivec2(a.x[0],a.y[1]),side);
+    a.c[4]=pixel(ivec2(a.x[1],a.y[1]),side);
+    a.c[5]=pixel(ivec2(a.x[2],a.y[1]),side);
+    a.c[6]=pixel(ivec2(a.x[0],a.y[2]),side);
+    a.c[7]=pixel(ivec2(a.x[1],a.y[2]),side);
+    a.c[8]=pixel(ivec2(a.x[2],a.y[2]),side);
+    return a;
+}
+float cost(Patch a,ivec2 p,ivec2 d,int side) {
     if (!inside(p+d)) return 10.;
+    ivec3 xx=clamp(a.x+d.x,0,size.x-1);
+    ivec3 yy=clamp(a.y+d.y,0,size.y-1)*size.x+((1-side)^current)*n;
     float e=0.;
-    for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++) {
-        ivec2 a=clamp(p+ivec2(x,y)*3,ivec2(0),size-1);
-        ivec2 b=clamp(a+d,ivec2(0),size-1);
-        e+=diff(pixel(a,side),pixel(b,1-side));
-    }
+    e+=diff(a.c[0],data[yy[0]+xx[0]]);
+    e+=diff(a.c[1],data[yy[0]+xx[1]]);
+    e+=diff(a.c[2],data[yy[0]+xx[2]]);
+    e+=diff(a.c[3],data[yy[1]+xx[0]]);
+    e+=diff(a.c[4],data[yy[1]+xx[1]]);
+    e+=diff(a.c[5],data[yy[1]+xx[2]]);
+    e+=diff(a.c[6],data[yy[2]+xx[0]]);
+    e+=diff(a.c[7],data[yy[2]+xx[1]]);
+    e+=diff(a.c[8],data[yy[2]+xx[2]]);
     return e/9.+.00035*length(vec2(d));
 }
 void search(ivec2 g,int side) {
     ivec2 p=min(g*4+2,size-1);
-    float best=cost(p,ivec2(0),side);
+    Patch a=reference(p,side);
+    float best=cost(a,p,ivec2(0),side);
     if(side==0 && best>.01) atomicAdd(changed,1);
     ivec2 v=ivec2(0);
     if(best>.01) {
@@ -40,7 +65,7 @@ void search(ivec2 g,int side) {
             for(int y=-r;y<=r;y++) for(int x=-r;x<=r;x++) {
                 if(x==0 && y==0) continue;
                 ivec2 d=base+ivec2(x,y)*stepSize;
-                float e=cost(p,d,side);
+                float e=cost(a,p,d,side);
                 if(e<best) { best=e; v=d; }
             }
         }
