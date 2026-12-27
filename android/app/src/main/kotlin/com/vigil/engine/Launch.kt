@@ -74,7 +74,8 @@ object Launch {
             .putExtra(PlayActivity.SCREEN, env["VIGIL_SCREEN"])
             .putExtra(PlayActivity.PAD, p.getInt("pad", 0))
             .putExtra(PlayActivity.DRAG, p.getBoolean("drag", false))
-            .putExtra(PlayActivity.FPS, p.getBoolean("fps", false))
+            .putExtra(PlayActivity.FPS, Store.metricMode(c) > 0)
+            .putExtra("metric", Store.metricMode(c))
             .putExtra(PlayActivity.HINT, p.getBoolean("hint", true))
             .putExtra(PlayActivity.FLAGS, Store.flags(c).joinToString(" "))
     }

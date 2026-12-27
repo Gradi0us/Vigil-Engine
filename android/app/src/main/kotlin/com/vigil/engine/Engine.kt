@@ -33,6 +33,7 @@ object Engine {
     @JvmStatic external fun pad(index: Int, on: Boolean, buttons: Int, lt: Int, rt: Int, lx: Int, ly: Int, rx: Int, ry: Int)
     @JvmStatic external fun submitted(): Long
     @JvmStatic external fun frames(): Long
+    @JvmStatic external fun metric(): DoubleArray?
     @JvmStatic external fun timings(): DoubleArray?
     @JvmStatic external fun gaps(out: FloatArray): Int
     @JvmStatic external fun hint(on: Boolean, frameNs: Long): Int

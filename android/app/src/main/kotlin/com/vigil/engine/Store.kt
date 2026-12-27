@@ -56,6 +56,10 @@ object Store {
     fun extra(c: Context): String = prefs(c).getString("extra", "") ?: ""
 
     // ---- công tắc tối ưu: chỉ lưu những cái người dùng đổi khác mặc định ----
+    fun metricMode(c: Context): Int = prefs(c).let {
+        it.getInt("metric", if (it.getBoolean("fps", false)) 1 else 0).coerceIn(0, 2)
+    }
+    fun metricLabels() = listOf(Look.t("Tắt", "Off"), Look.t("Gọn", "Compact"), Look.t("Đầy đủ", "Full"))
     fun fluid(c: Context) = if (prefs(c).getString("opt.hinh.fluid", null) == "2") 2 else 0
     fun flow(c: Context) = optChoice(c, "hinh.flow") == true
     fun setFlow(c: Context, on: Boolean) {

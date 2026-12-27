@@ -138,8 +138,16 @@ void vigil_hint(bool on, int64_t frame_ns) { atomic_store(&wanted, on); if (fram
 int vigil_hinted(void) { return atomic_load(&hinted); }
 
 // ---- mỗi khung ----
+static i32 last_tid;
+i32 vigil_present_tid(void);
+i32 vigil_present_tid(void) {
+    pthread_mutex_lock(&mu);
+    i32 tid = last_tid;
+    pthread_mutex_unlock(&mu);
+    return tid;
+}
 static void tick(void) {
-    static i32 last_tid; static u64 last_cpu; u64 work_ns = 0; // thời gian CPU của chính luồng trình khung, không tính lúc ngồi chờ
+    static u64 last_cpu; u64 work_ns = 0; // thời gian CPU của chính luồng trình khung, không tính lúc ngồi chờ
     const u64 t = now_ns(CLOCK_MONOTONIC), cpu = now_ns(CLOCK_THREAD_CPUTIME_ID); const i32 tid = (i32)syscall(SYS_gettid);
     pthread_mutex_lock(&mu);
     if (last_ns) { gap[put_at++ % RING] = (float)((double)(t - last_ns) / 1e6); if (put_at - get_at > RING) get_at = put_at - RING; }
