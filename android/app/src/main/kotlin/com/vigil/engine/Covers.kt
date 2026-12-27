@@ -61,12 +61,11 @@ internal object Covers {
             }.getOrNull()
             if (art != null) return art
         }
-        val native = runCatching {
-            Core.Job().request(2, p.exe)?.getString("png")?.let {
+        return runCatching {
+            Core.Job().request(2, p.exe).getString("png").let {
                 decode(ImageDecoder.createSource(ByteBuffer.wrap(Base64.decode(it, Base64.DEFAULT))), size)
             }
         }.getOrNull()
-        return native ?: PeInfo.icon(p.exe, size)
     }
 
     private fun fetch(url: String, out: OutputStream, limit: Int, job: Core.Job) {
@@ -96,7 +95,7 @@ internal object Covers {
 
     fun download(c: Context, p: Program, job: Core.Job) {
         val q = p.query
-        if (q.isBlank() || !Store.prefs(c).getBoolean("covers.online", false)) return
+        if (q.isBlank() || q != clean(q) || !Store.prefs(c).getBoolean("covers.online", false)) return
         val target = cached(c, q)
         if (target.isFile && decode(ImageDecoder.createSource(target), 96) != null) return
         if (local(p).any { it.length() in 1..(16L shl 20) && decode(ImageDecoder.createSource(it), 96) != null }) return

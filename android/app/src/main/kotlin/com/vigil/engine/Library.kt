@@ -4,16 +4,12 @@ import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.nio.file.Files as Nio
 
 internal object Library {
-    private fun ledger(c: Context) = File(c.filesDir, "library.json")
+    private fun ledger(c: Context) = File(c.filesDir, "library")
     private fun load(c: Context): JSONObject {
-        val f = ledger(c)
-        if (!f.exists()) return JSONObject()
-        require(f.length() in 1..1048576)
-        val data = Core.Job().request(4, f, args = JSONObject().put("action", "read"))
-        return data?.getJSONObject("data") ?: JSONObject(f.readText())
+        val result = Core.Job().request(4, ledger(c), args = JSONObject().put("legacy", File(c.filesDir, "library.json").path))
+        return if (result.isNull("data")) JSONObject() else result.getJSONObject("data")
     }
 
     fun read(c: Context, out: MutableMap<String, Program>): Set<String> = MoiTruong.locked(c, "library") {
@@ -39,38 +35,15 @@ internal object Library {
             data.put(key, JSONObject().put("exe", new.exe.path).put("name", new.name)
                 .put("args", JSONArray(new.args)).put("folder", new.folder.path).put("query", new.query))
         }
-        require(data.length() <= 2000 && data.toString().toByteArray().size <= 1048576)
-        val f = ledger(c)
-        if (Core.Job().request(4, f, args = JSONObject().put("action", "write").put("data", data)) == null)
-            f.atomicWrite(data.toString())
+        Core.Job().request(4, ledger(c), args = JSONObject().put("data", data))
     }
 
-    fun scan(dir: File, job: Core.Job): List<File> {
-        val list = job.request(3, dir)?.getJSONArray("games")
-        if (list != null) return List(minOf(list.length(), 256)) { list.getJSONObject(it) }
-            .sortedByDescending { it.optInt("score") }.map { File(it.getString("exe")) }
-            .filter { it.canonicalPath.startsWith(dir.canonicalPath + "/") && it.isFile && it.extension.equals("exe", true) }
-        val found = mutableListOf<File>()
-        Nio.walk(dir.toPath(), 10).use { paths ->
-            for (path in paths.iterator()) {
-                job.check()
-                val f = path.toFile()
-                if (f.extension.equals("exe", true) && !Nio.isSymbolicLink(path) && f.isFile) found.add(f)
-                if (found.size == 256) break
-            }
-        }
-        return found.sortedWith(compareBy<File> { Programs.dull.matches(it.name) }.thenByDescending { it.length() })
+    fun scan(dir: File, job: Core.Job, jars: Boolean = false): List<File> {
+        val games = job.request(3, dir, args = JSONObject().put("jars", jars)).getJSONArray("games")
+        val root = dir.canonicalFile.toPath()
+        return List(games.length()) { File(dir, games.getJSONObject(it).getString("path")) }
+            .filter { it.canonicalFile.toPath().startsWith(root) && it.isFile }
     }
 
-    fun size(dir: File, job: Core.Job): Long {
-        job.request(8, dir)?.let { return it.getLong("bytes") }
-        var total = 0L
-        Nio.walk(dir.toPath(), 64).use { paths ->
-            for (path in paths.iterator()) {
-                job.check()
-                if (!Nio.isSymbolicLink(path) && Nio.isRegularFile(path)) total += Nio.size(path)
-            }
-        }
-        return total
-    }
+    fun size(dir: File, job: Core.Job) = job.request(8, dir).getLong("bytes")
 }

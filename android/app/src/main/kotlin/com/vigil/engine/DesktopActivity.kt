@@ -131,8 +131,8 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
     private fun BootView(c: Context, home: () -> FloatArray?, done: (View) -> Unit): View { lateinit var v: BootView; v = com.vigil.engine.BootView(c, home) { box.post { done(v); ready = true; if (!dead && host == null && !intent.hasExtra(RUN)) library.welcome() } }; return v }
     private fun spot(): FloatArray? { if (start.width == 0) return null; val a = IntArray(2); val b = IntArray(2); start.getLocationInWindow(a); box.getLocationInWindow(b); return floatArrayOf(a[0] - b[0] + start.width / 2f, a[1] - b[1] + start.height / 2f, minOf(start.width, start.height).toFloat()) }
     @Synchronized private fun reload() {
-        val p = try { Programs.find(this) } catch (_: Exception) {
-            runOnUiThread { if (!dead) toast(t("Không đọc được kho game", "Cannot read game library")) }
+        val p = try { Programs.find(this) } catch (e: Exception) {
+            runOnUiThread { if (!dead) toast(t("Không đọc được kho game", "Cannot read game library") + " · " + e.message) }
             return
         }
         runOnUiThread {
@@ -393,7 +393,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
     }
     private fun launchReady(p: Program, forced: Boolean?, from: View?) {
         worker.execute {
-            val full = forced ?: Store.prefs(this).let { s -> if (s.contains("man." + p.exe.path)) s.getBoolean("man." + p.exe.path, false) else p.library || PeInfo.usesGpu(p.exe) }
+            val full = forced ?: Store.prefs(this).let { s -> if (s.contains("man." + p.exe.path)) s.getBoolean("man." + p.exe.path, false) else p.library || usesGpu(p.exe) }
             runOnUiThread { if (full) alone(p, from) else window(p, from); closeSheet(); pinned = false }
         }
     }
@@ -469,17 +469,10 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
 
     private fun openLibrary(): Unit = openSheet("library", dp(710), dp(420)) { v ->
         head(v, t("Kho game", "Game library"), null)
-        val prefs = Store.prefs(this)
         val tools = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(18), 0, dp(18), dp(8))
             addView(action(t("+ Thêm game", "+ Add game")) { library.add() })
-            addView(Switch(context).apply {
-                text = t("Tải bìa từ Steam", "Steam covers")
-                setTextColor(Look.TEXT)
-                isChecked = prefs.getBoolean("covers.online", false)
-                setOnCheckedChangeListener { _, on -> prefs.edit().putBoolean("covers.online", on).apply() }
-            }, LinearLayout.LayoutParams(-2,-2).apply { leftMargin = dp(18) })
         }
         v.addView(tools)
         v.addView(text(t("Chạm để chơi · Giữ để quản lý · Khi bật tải bìa, chỉ tên đã lọc được gửi khi thêm game.",
@@ -596,6 +589,12 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
         val sizes = LinearLayout(this).apply { background = Look.round(0x14FFFFFF, dp(12).toFloat()); setPadding(dp(3), dp(3), dp(3), dp(3)) }
         val was = Store.prefs(this).getInt("ban.co", 1)
         fun pick(now: Int) { sizes.removeAllViews(); listOf(t("Lớn", "Large"), t("Vừa", "Medium"), t("Nhỏ", "Small")).forEachIndexed { i, s -> sizes.addView(text(s, 13.5f, if (i == now) Look.INK else Look.TEXT).apply { gravity = Gravity.CENTER; minHeight = dp(38); background = Look.press(dp(9).toFloat(), if (i == now) Look.round(Look.TEAL, dp(9).toFloat()) else null); setOnClickListener { Store.prefs(context).edit().putInt("ban.co", i).apply(); pick(i); if (i != was) toast(t("Cỡ mới có tác dụng ở lần mở máy sau", "The new size applies next time you start")) } }, LinearLayout.LayoutParams(dp(64), -2)) } }
+        val prefs = Store.prefs(this)
+        line(t("Tải ảnh bìa qua mạng", "Download covers online"),
+            t("Chỉ gửi tên game đã lọc đến Steam.", "Only the cleaned title is sent to Steam."), Switch(this).apply {
+                isChecked = prefs.getBoolean("covers.online", false)
+                setOnCheckedChangeListener { _, on -> prefs.edit().putBoolean("covers.online", on).apply() }
+            })
         pick(was); line(t("Cỡ chữ và cửa sổ", "Text and window size"), "", sizes)
         val m = ActivityManager.MemoryInfo().also { getSystemService(ActivityManager::class.java).getMemoryInfo(it) }
         line(t("Bộ nhớ", "Memory"), t("Còn trống %.1f GB trên %.1f GB", "%.1f GB free of %.1f GB").format(m.availMem / 1073741824f, m.totalMem / 1073741824f), android.widget.Space(this))
@@ -609,9 +608,9 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
         fun storage() {
             line(t("Xuất save", "Export saves"), t("Lưu một thư mục thành .vsave", "Save a folder as .vsave"),
                 action(t("Xuất", "Export")) { library.storage(false) })
-            line(t("Nhập save", "Import saves"), t("Giữ bản cũ trong Sao lưu", "Keep previous files in Backups"),
+            line(t("Nhập save", "Import saves"), t("Giữ bản cũ cạnh thư mục đích", "Keep previous files beside the destination"),
                 action(t("Nhập", "Import")) { library.storage(true) })
-            line(t("Sao lưu", "Backups"), "", action(t("Mở", "Open")) { openFiles(File(filesDir, "backups").apply { mkdirs() }) })
+            line(t("Bản cũ", "Previous saves"), "*.bak-*", action(t("Mở", "Open")) { openFiles(File(Store.root(this), "Users/vigil")) })
         }
         val pages = listOf(t("Chung", "General")) + EnginePanel.Page.entries.map { t(it.vi, it.en) } + t("Lưu trữ", "Storage")
         go = { i -> if (i != at) scroll.scrollTo(0, 0); at = i; list.removeAllViews(); if (i == 0) general() else if (i == pages.lastIndex) storage() else panel.show(EnginePanel.Page.entries[i - 1])

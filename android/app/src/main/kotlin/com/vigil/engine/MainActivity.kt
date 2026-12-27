@@ -124,7 +124,13 @@ class MainActivity : Activity() {
         page.addView(note); page.addView(list, LinearLayout.LayoutParams(-1, 0, 1f))
         thread(name = "vigil-tim") {
             val from = (listOf(Store.games(this), Store.outside(this)) + Store.folders(this) + try { SelfTest.unpack(this) } catch (_: IOException) { Store.samples(this) })
-            val found = from.flatMap { d -> Files.findExe(d).map { Pair(d, it) } }.take(1000)
+            try { Core.requireLoaded() } catch (e: IOException) {
+                runOnUiThread { note.text = e.message }
+                return@thread
+            }
+            val found = from.flatMap { d ->
+                try { Library.scan(d, Core.Job(), jars = true).map { Pair(d, it) } } catch (_: IOException) { emptyList() }
+            }.take(1000)
             runOnUiThread {
                 if (tab != 0) return@runOnUiThread
                 note.text = if (found.none { it.first != Store.samples(this) }) Look.t("Chưa có game. Bấm một trong hai nút trên, hoặc chép vào:\n${Store.outside(this).path}\nBên dưới là các mẫu thử có sẵn.", "No games yet. Add a folder or copy games to:\n${Store.outside(this).path}\nTry the samples below.") else Look.t("Chạm: mở. Giữ: thêm lựa chọn.", "Tap to open. Hold for options.")

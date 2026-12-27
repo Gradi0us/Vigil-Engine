@@ -63,13 +63,6 @@ object Files {
         return files
     }
 
-    /** Các EXE trong một thư mục, sâu tối đa 4 tầng. */
-    fun findExe(dir: File, deep: Int = 4): List<File> {
-        val all = dir.listFiles() ?: return emptyList()
-        val here = all.filter { it.isFile && it.extension.lowercase() in setOf("exe", "jar") }
-        return (here + if (deep > 0) all.filter { it.isDirectory }.flatMap { findExe(it, deep - 1) } else emptyList()).sortedBy { it.path.lowercase() }
-    }
-
     /** Chép tệp kết quả ra Download/Vigil rồi mở bảng chia sẻ. Trả về lỗi, hoặc null nếu xong. */
     fun export(c: Context, f: File): String? {
         val v = ContentValues()

@@ -32,16 +32,13 @@ fn sibling(p: &Path, s: &str) -> R<PathBuf> {
     name.push(s);
     Ok(parent(p)?.join(name))
 }
-fn unique(p: &Path, s: &str) -> R<PathBuf> {
+fn unique_id() -> R<String> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| BAD)?
         .as_nanos();
-    sibling(
-        p,
-        &format!(".{s}-{stamp}-{}", NEXT.fetch_add(1, Ordering::Relaxed)),
-    )
+    Ok(format!("{stamp}-{}", NEXT.fetch_add(1, Ordering::Relaxed)))
 }
 struct Temp(PathBuf, bool);
 impl Drop for Temp {
@@ -74,7 +71,7 @@ fn create(p: &Path) -> R<File> {
     Ok(opts.open(p)?)
 }
 fn temp(p: &Path) -> R<(Temp, File)> {
-    let path = unique(p, "tmp")?;
+    let path = sibling(p, &format!(".tmp-{}", unique_id()?))?;
     let f = create(&path)?;
     Ok((Temp(path, false), f))
 }
@@ -120,6 +117,26 @@ pub fn ledger(a: &Args, j: &Job) -> R<String> {
     }
     let (s, recovered) = match old {
         Ok(v) => (v, false),
+        Err(_) if !exists && !backup && a.raw("legacy").is_some() => {
+            // Nhập một lần từ sổ JSON thuần. Không dùng nó thay cho sổ có checksum bị hỏng.
+            let legacy = a.path("legacy")?;
+            if let Some(meta) = real(&legacy)? {
+                ensure(meta.is_file())?;
+                if meta.len() > MAX as u64 {
+                    return Err(LIMIT);
+                }
+                let mut data = String::new();
+                open(&legacy)?
+                    .take(MAX as u64 + 1)
+                    .read_to_string(&mut data)?;
+                ensure(data.len() <= MAX && data.trim_start().starts_with('{'))?;
+                json::valid(&data)?;
+                write_book(&path, &data, j)?;
+                (data, false)
+            } else {
+                ("null".into(), false)
+            }
+        }
         Err(_) if !exists && !backup => ("null".into(), false),
         Err(_) => (load(&bak, j)?, true),
     };
@@ -226,7 +243,7 @@ impl Walk<'_> {
         Ok(())
     }
 }
-pub fn survey(p: &Path, scan: bool, j: &Job) -> R<String> {
+pub fn survey(p: &Path, scan: bool, jars: bool, j: &Job) -> R<String> {
     let mut walk = Walk {
         j,
         start: Instant::now(),
@@ -238,6 +255,12 @@ pub fn survey(p: &Path, scan: bool, j: &Job) -> R<String> {
     let (mut files, mut total) = (0u64, 0u64);
     let mut top = Vec::with_capacity(33);
     let mut more = false;
+    let mut rank = |score: i32, rel: &str| {
+        top.push((score, rel.to_owned()));
+        top.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        more |= top.len() > 32;
+        top.truncate(32);
+    };
     let res = walk.visit(p, "", 0, &mut |rel, path, size| {
         let size = size.ok_or(BAD)?;
         if !scan {
@@ -245,7 +268,12 @@ pub fn survey(p: &Path, scan: bool, j: &Job) -> R<String> {
             total = total.checked_add(size).ok_or(LIMIT)?;
             return Ok(());
         }
-        if size < 16384 || !rel.to_ascii_lowercase().ends_with(".exe") {
+        let lower = rel.to_ascii_lowercase();
+        if jars && lower.ends_with(".jar") {
+            rank(0, rel);
+            return Ok(());
+        }
+        if size < 16384 || !lower.ends_with(".exe") {
             return Ok(());
         }
         let Ok(f) = open(path) else { return Ok(()) };
@@ -273,10 +301,7 @@ pub fn survey(p: &Path, scan: bool, j: &Job) -> R<String> {
         });
         let score = (size.ilog2() as i32).min(30) + if graphics { 50 } else { 0 }
             - rel.matches('/').count() as i32;
-        top.push((score, rel.to_owned()));
-        top.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        more |= top.len() > 32;
-        top.truncate(32);
+        rank(score, rel);
         Ok(())
     });
     j.check()?;
@@ -458,15 +483,48 @@ fn unpack(f: &mut File, root: &Path, j: &Job) -> R<()> {
         sync(&path)?
     }
 }
+// Nhật ký chỉ chứa hậu tố số. Không dùng đường dẫn lấy từ nội dung tệp.
+fn recover(dest: &Path) -> R<()> {
+    let marker = sibling(dest, ".restore")?;
+    let Some(meta) = real(&marker)? else {
+        return Ok(());
+    };
+    ensure(meta.is_file() && meta.len() <= 96)?;
+    let mut id = String::new();
+    open(&marker)?.take(97).read_to_string(&mut id)?;
+    ensure(!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit() || b == b'-'))?;
+    let stage = sibling(dest, &format!(".tmp-{id}"))?;
+    let bak = sibling(dest, &format!(".bak-{id}"))?;
+    if let Some(m) = real(dest)? {
+        ensure(m.is_dir())?;
+    } else {
+        let source = if real(&stage)?.is_some_and(|m| m.is_dir()) {
+            stage
+        } else {
+            bak
+        };
+        ensure(real(&source)?.ok_or(BAD)?.is_dir())?;
+        fs::rename(source, dest)?;
+    }
+    sync(dest)?;
+    fs::remove_file(marker)?;
+    sync(dest)
+}
+
 pub fn restore(a: &Args, fd: i32, j: &Job) -> R<String> {
     let dest = a.path("dest")?;
+    recover(&dest)?;
+    if a.raw("recover") == Some("true") {
+        return Ok(OK.into());
+    }
     let exists = real(&dest)?
         .map(|x| ensure(x.is_dir()))
         .transpose()?
         .is_some();
     let mut f = input(a, fd)?;
     f.rewind()?;
-    let path = unique(&dest, "tmp")?;
+    let id = unique_id()?;
+    let path = sibling(&dest, &format!(".tmp-{id}"))?;
     let b = fs::DirBuilder::new();
     #[cfg(unix)]
     let b = {
@@ -480,18 +538,28 @@ pub fn restore(a: &Args, fd: i32, j: &Job) -> R<String> {
     unpack(&mut f, &t.0, j)?;
     drop(f);
     j.check()?;
-    let bak = unique(&dest, "bak")?;
+    let bak = sibling(&dest, &format!(".bak-{id}"))?;
     ensure(real(&bak)?.is_none())?;
+    let marker = sibling(&dest, ".restore")?;
+    let (journal, mut file) = temp(&marker)?;
+    file.write_all(id.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    journal.commit(&marker)?;
     if exists {
-        fs::rename(&dest, &bak)?
+        fs::rename(&dest, &bak)?;
+        sync(&dest)?;
     }
     if let Err(e) = fs::rename(&t.0, &dest) {
         if exists {
-            fs::rename(&bak, &dest)?
+            fs::rename(&bak, &dest)?;
         }
+        fs::remove_file(marker)?;
         return Err(e.into());
     }
     t.0.clear();
+    sync(&dest)?;
+    fs::remove_file(marker)?;
     sync(&dest)?;
     let backup = if exists {
         quote(bak.to_str().ok_or(BAD)?)

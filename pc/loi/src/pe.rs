@@ -32,6 +32,8 @@ pub struct Pe<'a> {
     pub job: &'a Job,
     len: u64,
     bits: u8,
+    arm64: bool,
+    clr: bool,
     headers: u32,
     sections: Vec<u8>,
     dirs: [(u32, u32); 3],
@@ -75,6 +77,8 @@ impl<'a> Pe<'a> {
             job,
             len,
             bits,
+            arm64: word(&coff, 4)? == 0xaa64,
+            clr: num > 14 && long(&opt, start + 8 * 14)? != 0,
             headers,
             sections,
             dirs,
@@ -200,11 +204,13 @@ impl<'a> Pe<'a> {
             .collect::<Vec<_>>()
             .join(",");
         Ok(format!(
-            r#"{{"name":{},"version":{},"bits":{},"imports":[{}]}}"#,
+            r#"{{"name":{},"version":{},"bits":{},"imports":[{}]{}{}}}"#,
             quote(name),
             quote(&self.version()?),
             self.bits,
-            imports
+            imports,
+            if self.arm64 { r#","arch":"arm64""# } else { "" },
+            if self.clr { r#","clr":true"# } else { "" }
         ))
     }
 }

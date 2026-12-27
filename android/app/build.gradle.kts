@@ -1,8 +1,31 @@
 import java.util.zip.ZipFile
+import org.jetbrains.kotlin.gradle.tasks.KotlinCompile
 
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+}
+
+val loi = file("../../pc/loi")
+val rustTarget = layout.buildDirectory.dir("cargo")
+val nativeRoot = layout.buildDirectory.dir("generated/vigilpc")
+val windows = System.getProperty("os.name").startsWith("Windows")
+val host = when {
+    windows -> "windows-x86_64"
+    System.getProperty("os.name").startsWith("Mac") -> "darwin-x86_64"
+    else -> "linux-x86_64"
+}
+val rustEnv = mapOf("RUSTUP_HOME" to "D:/Vivo/cong-cu/rust", "CARGO_HOME" to "D:/Vivo/cong-cu/cargo")
+    .mapValues { (key, fallback) -> System.getenv(key) ?: if (windows) fallback else "" }
+    .filterValues { it.isNotEmpty() }
+val cargo = System.getenv("CARGO") ?: "cargo"
+fun Exec.cargoBuild(vararg options: String) {
+    workingDir(loi)
+    inputs.files(fileTree(loi) { include("src/**/*.rs", "Cargo.toml", "Cargo.lock", ".cargo/**", "build.rs") })
+    inputs.properties(rustEnv + mapOf("cargo" to cargo, "options" to options.joinToString(" ")))
+    environment(rustEnv)
+    environment("CARGO_TARGET_DIR", rustTarget.get().asFile)
+    commandLine(cargo, "build", "--offline", "--locked", "--lib", *options)
 }
 
 android {
@@ -29,6 +52,7 @@ android {
     externalNativeBuild { cmake { path = file("../CMakeLists.txt"); version = "3.22.1" } }
     packaging { jniLibs { useLegacyPackaging = true } } // giải nén ra nativeLibraryDir: Android chỉ cho chạy chương trình nằm ở đó
     androidResources { noCompress += "exe" }
+    sourceSets.getByName("main").jniLibs.srcDir(nativeRoot)
     buildTypes {
         getByName("release") { isMinifyEnabled = false; signingConfig = signingConfigs.getByName("debug") } // bản cài tay
     }
@@ -37,13 +61,52 @@ android {
     lint { abortOnError = false; checkReleaseBuilds = false }
 }
 
+val abi = "aarch64-linux-android"
+val so = rustTarget.map { it.file("$abi/release/libvigilpc.so") }
+val buildVigilPc = tasks.register<Exec>("buildVigilPc") {
+    val version = android.ndkVersion
+    val ndk = androidComponents.sdkComponents.sdkDirectory.map { it.dir("ndk/$version") }
+    val linker = ndk.map { it.file("toolchains/llvm/prebuilt/$host/bin/${abi}29-clang" + if (windows) ".cmd" else "") }
+    val flags = "-C link-arg=-Wl,-z,max-page-size=16384"
+    cargoBuild("--target", abi, "--release")
+    inputs.file(linker)
+    inputs.file(ndk.map { it.file("source.properties") })
+    inputs.property("flags", flags)
+    outputs.file(so)
+    environment("RUSTFLAGS", flags)
+    doFirst { environment("CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER", linker.get().asFile.absolutePath) }
+}
+val packageVigilPc = tasks.register<Sync>("packageVigilPc") {
+    dependsOn(buildVigilPc)
+    from(so)
+    into(nativeRoot.map { it.dir("arm64-v8a") })
+}
+tasks.matching { it.name.startsWith("merge") && it.name.endsWith("JniLibFolders") }.configureEach {
+    dependsOn(packageVigilPc)
+}
+
+val hostLib = rustTarget.map { it.dir("debug") }
+val buildHost = tasks.register<Exec>("buildVigilPcHost") {
+    cargoBuild()
+    outputs.file(hostLib.map { it.file(System.mapLibraryName("vigilpc")) })
+}
+tasks.register<JavaExec>("coreCheck") {
+    group = "verification"
+    val classes = tasks.named<KotlinCompile>("compilePcDebugKotlin")
+    dependsOn(buildHost, classes)
+    classpath(classes.flatMap { it.destinationDirectory }, File(Unit::class.java.protectionDomain.codeSource.location.toURI()))
+    jvmArgs("-Xcheck:jni")
+    systemProperty("java.library.path", hostLib.get().asFile.absolutePath)
+    mainClass.set(file("src/test/CoreCheck.java").absolutePath)
+}
+
 // Bản dựng cũ thiếu libvigilrun.so thì tự kiểm không chạy được: báo ngay lúc dựng thay vì để tới lúc cài
 tasks.matching { it.name.matches(Regex("assemble(Engine|Pc)(Debug|Release)")) }.configureEach {
     val apks = layout.buildDirectory.dir("outputs/apk")
     doLast {
         apks.get().asFile.walk().filter { it.extension == "apk" }.forEach { apk ->
             ZipFile(apk).use { z ->
-                for (n in listOf("libvigilengine.so", "libvigilrun.so", "libvigilprobe.so", "libvigilnpu.so")) if (z.getEntry("lib/arm64-v8a/$n") == null) logger.warn("CẢNH BÁO: ${apk.name} thiếu $n, xem mục Lỗi hay gặp trong docs/CHAY-TREN-DIEN-THOAI.md")
+                for (n in listOf("libvigilpc.so", "libvigilengine.so", "libvigilrun.so", "libvigilprobe.so", "libvigilnpu.so")) if (z.getEntry("lib/arm64-v8a/$n") == null) logger.warn("CẢNH BÁO: ${apk.name} thiếu $n, xem mục Lỗi hay gặp trong docs/CHAY-TREN-DIEN-THOAI.md")
             }
         }
     }

@@ -111,6 +111,20 @@ fn metadata_and_scan() {
         );
         assert!(request(2, &s).starts_with(r#"{"png":"iVBOR"#))
     }
+    let mut arm = fixture(64);
+    put(&mut arm, 132, 0x1aa64);
+    put(&mut arm, 260, 15);
+    put(&mut arm, 264 + 14 * 8, 512);
+    let arm_path = d.0.join("arm.dll");
+    fs::write(&arm_path, arm).unwrap();
+    let info = request(1, &format!(r#"{{"path":{}}}"#, q(&arm_path)));
+    assert!(info.contains(r#""arch":"arm64","clr":true"#));
+    fs::remove_file(arm_path).unwrap();
+    let jar = d.0.join("game.jar");
+    fs::write(&jar, []).unwrap();
+    assert!(request(3, &format!(r#"{{"path":{},"jars":true}}"#, q(&d.0))).contains("game.jar"));
+    assert!(!request(3, &format!(r#"{{"path":{}}}"#, q(&d.0))).contains("game.jar"));
+    fs::remove_file(jar).unwrap();
     fs::copy(&path, d.0.join("Setup.EXE")).unwrap();
     let mut other = fixture(64);
     other[700] = b'X';
@@ -192,6 +206,11 @@ fn json_validation() {
 fn transaction() {
     let d = Sandbox::new();
     let book = d.0.join("library");
+    let legacy = d.0.join("library.json");
+    fs::write(&legacy, r#"{"game":null}"#).unwrap();
+    let migrate = format!(r#"{{"path":{},"legacy":{}}}"#, q(&book), q(&legacy));
+    assert!(request(4, &migrate).contains(r#""game":null"#));
+    assert!(legacy.exists());
     for x in [1, 2] {
         request(4, &format!(r#"{{"path":{},"data":[{x}]}}"#, q(&book)));
     }
@@ -289,4 +308,32 @@ fn borrowed_fd() {
     assert!(run(7, b"{}", fd).is_ok());
     assert_eq!(f.metadata().unwrap().len(), 20000);
     assert!(run(7, b"{}", i32::MAX).is_err());
+}
+
+#[test]
+fn interrupted_restore() {
+    for after_second in [false, true] {
+        let d = Sandbox::new();
+        let dest = d.0.join("save");
+        let bak = d.0.join("save.bak-123-0");
+        let stage = d.0.join("save.tmp-123-0");
+        let marker = d.0.join("save.restore");
+        fs::create_dir(&dest).unwrap();
+        fs::create_dir(&stage).unwrap();
+        fs::write(dest.join("v"), "old").unwrap();
+        fs::write(stage.join("v"), "new").unwrap();
+        fs::write(&marker, "123-0").unwrap();
+        fs::rename(&dest, &bak).unwrap();
+        if after_second {
+            fs::rename(&stage, &dest).unwrap();
+        }
+        let s = format!(r#"{{"dest":{},"recover":true}}"#, q(&dest));
+        for _ in 0..2 {
+            let job = Job::start(0).unwrap();
+            store::restore(&Args::parse(&s).unwrap(), -1, &job).unwrap();
+        }
+        assert_eq!(fs::read(dest.join("v")).unwrap(), b"new");
+        assert_eq!(fs::read(bak.join("v")).unwrap(), b"old");
+        assert!(!marker.exists() && !stage.exists());
+    }
 }

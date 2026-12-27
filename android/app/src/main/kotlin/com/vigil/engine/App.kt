@@ -11,6 +11,12 @@ open class App : Application() {
         super.attachBaseContext(base)
         Look.initLanguage(base)
         if (android.os.Build.VERSION.SDK_INT < 29) return
+        if (getProcessName() == packageName || getProcessName().endsWith(":desk")) {
+            try { Saves.recover(this) } catch (e: Exception) {
+                android.widget.Toast.makeText(this, Look.t("Lỗi kiểm tra save · ", "Save check failed · ") + e.message,
+                    android.widget.Toast.LENGTH_LONG).show()
+            }
+        }
         val file = when { getProcessName().endsWith(":engine") -> Store.envFile(this); getProcessName().endsWith(":desk") -> Store.deskEnv(this); else -> return }
         // Vài phần của engine đọc biến môi trường ngay lúc nạp thư viện, nên đặt biến trước rồi mới nạp
         try {

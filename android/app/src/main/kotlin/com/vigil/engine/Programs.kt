@@ -25,11 +25,10 @@ object Programs {
         } catch (_: IOException) { }
         val root = Store.root(c)
         for (d in listOf("ProgramData/Microsoft/Windows/Start Menu", "users", "Users")) walk(File(root, d), 9) { if (it.name.endsWith(".lnk", true)) target(root, it)?.let { t -> if (!dull.matches(it.name)) add(Program(it.name.dropLast(4), t)) } }
-        for (d in listOf(Store.games(c), Store.outside(c)) + Store.folders(c)) for (top in d.listFiles()?.sortedBy { it.name.lowercase() } ?: emptyList()) {
-            val all = if (top.isDirectory) Files.findExe(top, 3) else if (top.extension.lowercase() in setOf("exe", "jar")) listOf(top) else emptyList()
-            val good = all.filter { !dull.matches(it.name) }
-            if (top.isDirectory && good.size > 3) good.maxByOrNull { it.length() }?.let { add(Program(tidy(top.name), it)) } // một game: EXE lớn nhất là game, phần còn lại tìm được trong Tệp
-            else good.forEach { add(Program(tidy(it.nameWithoutExtension), it)) }
+        for (dir in listOf(Store.games(c), Store.outside(c)) + Store.folders(c)) {
+            if (!dir.isDirectory) continue
+            val games = try { Library.scan(dir, Core.Job(), jars = true) } catch (_: IOException) { continue }
+            games.forEach { add(Program(tidy(it.nameWithoutExtension), it)) }
         }
         return out.values.toList()
     }

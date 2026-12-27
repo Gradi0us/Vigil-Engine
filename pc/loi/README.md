@@ -24,6 +24,12 @@ Lỗi dạng `{"error":{"code":1,"text":"..."}}`. Mã 1 dữ liệu sai, 2 I/O, 
 
 Op 3 tối đa 20.000 mục, 10 cấp con, 10 giây, 32 EXE tốt nhất. Ứng viên chính đứng đầu, đường dẫn tương đối. Op 8 tính tổng kích thước logic, tối đa 200.000 mục và 10 cấp con. Cả hai bỏ qua symlink. Op 4 lưu SHA-256 nhị phân trước JSON và giữ một .bak, dữ liệu null nếu chưa có sổ. Nếu bản chính hỏng, đọc bản dự phòng và báo recovered. Ghi kế tiếp thay bản chính.
 
+Op 1 trả thêm `arch:"arm64"` cho PE ARM64 và `clr:true` nếu có thư mục CLR. Op 3 với `jars:true` còn liệt kê JAR (điểm 0) cho màn hình thử và desktop. Mặc định vẫn chỉ tìm EXE.
+
+Op 4 khi đọc có thể truyền thêm `legacy` là đường dẫn sổ JSON thuần của bản thử. Chỉ nhập khi chưa có cả sổ chính lẫn .bak, giữ nguyên tệp cũ.
+
+Op 6 với `{"dest":"save","recover":true}` và fd -1 chỉ khôi phục giao dịch bị ngắt, trả `{"ok":true}`. Gọi khi mở app, dưới cùng khóa liên tiến trình với nhập save. Nhật ký .restore đánh dấu gói đã kiểm tra. Nếu thiếu đích, hoàn tất từ .tmp-… hoặc trả lại .bak-… nếu mất bản tạm. Nếu đích đã có thì giữ nguyên. Bản cũ nằm cạnh đích.
+
 ## VSAVE v1
 
 Số nguyên little endian. Magic 8 byte `56 53 41 56 45 00 01 00`. Mỗi khối mở đầu u16, bit 15 chỉ thư mục, 15 bit thấp là số byte UTF-8 của tên tương đối phân cách bằng /. Khối thư mục kết thúc sau tên, khai báo trước con. Khối tệp tiếp theo có u64 kích thước, u64 giây Unix, u32 nano giây, nội dung gốc và SHA-256 nhị phân 32 byte của nội dung. u16 bằng 0 kết thúc, cấm byte dư. Kiểm tra toàn vẹn nội dung không xác thực nguồn gốc.

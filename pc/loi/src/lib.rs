@@ -138,7 +138,12 @@ fn run(op: i32, data: &[u8], fd: i32) -> R<String> {
         }
         3 | 8 => {
             ensure(fd == -1)?;
-            store::survey(&a.path("path")?, op == 3, &job)
+            store::survey(
+                &a.path("path")?,
+                op == 3,
+                a.raw("jars") == Some("true"),
+                &job,
+            )
         }
         4..=6 => {
             let _guard = WRITE.try_lock().map_err(|_| BUSY)?;

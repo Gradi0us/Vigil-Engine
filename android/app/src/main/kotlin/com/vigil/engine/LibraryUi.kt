@@ -75,8 +75,13 @@ internal class LibraryUi(private val a: DesktopActivity, private val refresh: ()
     fun welcome() {
         val prefs = Store.prefs(a)
         if (prefs.getBoolean("intro.pc", false)) return
-        fun finish() { prefs.edit().putBoolean("intro.pc", true).apply() }
-        dialog().setTitle("Vigil PC").setMessage(t(
+        val online = CheckBox(a).apply {
+            text = t("Tải ảnh bìa qua mạng · Chỉ gửi tên game đã lọc đến Steam.",
+                "Download covers online · Only the cleaned game title is sent to Steam.")
+            isChecked = prefs.getBoolean("covers.online", true)
+        }
+        fun finish() { prefs.edit().putBoolean("covers.online", online.isChecked).putBoolean("intro.pc", true).apply() }
+        dialog().setTitle("Vigil PC").setView(online).setMessage(t(
             "1. Mở Kho game trên thanh dưới.\n\n2. Thêm thư mục game hoặc chọn EXE từ máy hay USB.\n\n3. Chạm để chơi, nhấn giữ để sửa. Sao lưu save trong Cài đặt → Lưu trữ.",
             "1. Open Game library in the dock.\n\n2. Add a game folder or select an EXE from your phone or USB drive.\n\n3. Tap to play, hold to edit. Back up saves in Settings → Storage."))
             .setNegativeButton(t("Bỏ qua", "Skip")) { _, _ -> finish() }
@@ -102,8 +107,8 @@ internal class LibraryUi(private val a: DesktopActivity, private val refresh: ()
                 folder = pos
                 if (!importing) pick(EXPORT)
                 else dialog().setTitle(Saves.folders[pos]).setMessage(t(
-                    "Đóng game trước khi nhập. Toàn bộ thư mục này sẽ được thay bằng nội dung gói. Bản cũ được giữ trong thư mục Sao lưu.",
-                    "Close games first. The archive replaces this entire folder. The previous folder is kept in Backups."))
+                    "Đóng game trước khi nhập. Toàn bộ thư mục này sẽ được thay bằng nội dung gói. Bản cũ được giữ cạnh thư mục đích (.bak-…).",
+                    "Close games first. The archive replaces this entire folder. The previous folder is kept beside the destination (.bak-…)."))
                     .setPositiveButton(t("Chọn .vsave", "Select .vsave")) { _, _ -> pick(IMPORT) }
                     .setNegativeButton(cancel, null).show()
             }.show()
@@ -134,7 +139,7 @@ internal class LibraryUi(private val a: DesktopActivity, private val refresh: ()
                 }
                 Saves.run(a, uri, index, code == IMPORT, task)
             }) { backup ->
-                tell(if (backup != null) t("Bản cũ trong Sao lưu/", "Previous saves in Backups/") + backup.relativeTo(File(a.filesDir,"backups"))
+                tell(if (backup != null) t("Bản cũ tại C:/", "Previous saves at C:/") + backup.relativeTo(Store.root(a))
                     else t("Đã hoàn tất", "Done"))
             }
             return
