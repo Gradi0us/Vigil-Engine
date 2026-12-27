@@ -266,7 +266,9 @@ VK(vkCreateInstance) {
         VkDebugUtilsMessengerCreateInfoEXT *m = chain_find(i.pNext, VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT);
         if (m && (b = callback_new(m->pfnUserCallback, (u64)m->pUserData))) { m->pfnUserCallback = (u64)on_message; m->pUserData = b; }
     }
+    bool unpinned = library_begin();
     i32 r = H(vkCreateInstance)(&i, NULL, P(VkInstance, 2));
+    library_end(unpinned);
     fp_leave(fp);
     free(names);
     if (r) { free(own); free(b); return (u32)r; }
@@ -305,7 +307,9 @@ VK(vkCreateDevice) {
     i.enabledLayerCount = 0; i.ppEnabledLayerNames = NULL;
     Arena a; a.used = 0;
     if (!host_window()) i.pNext = chain_copy(&a, i.pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR);
+    bool unpinned = library_begin();
     i32 r = H(vkCreateDevice)(phys, &i, NULL, P(VkDevice, 3));
+    library_end(unpinned);
     fp_leave(fp);
     free(names);
     if (r) { free(d); return (u32)r; }

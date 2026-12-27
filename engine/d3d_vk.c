@@ -235,8 +235,10 @@ static bool instance_open(Dev *d) {
     static const char *const layer = "VK_LAYER_KHRONOS_validation";
     VkApplicationInfo a = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pEngineName = "Vigil", .engineVersion = 5, .apiVersion = v < VK_API_VERSION_1_3 ? v : VK_API_VERSION_1_3 };
     VkInstanceCreateInfo i = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .flags = port ? VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR : 0, .pApplicationInfo = &a, .enabledLayerCount = debug, .ppEnabledLayerNames = &layer, .enabledExtensionCount = k, .ppEnabledExtensionNames = names };
+    bool unpinned = library_begin();
     VkResult r = make(&i, NULL, &d->inst);
     if (r == VK_ERROR_LAYER_NOT_PRESENT) { i.enabledLayerCount = 0; r = make(&i, NULL, &d->inst); }
+    library_end(unpinned);
     if (r) return false;
 #define X(n) d->n = (PFN_##n)gipa(d->inst, #n); if (!d->n) return false;
     DVK_INSTANCE(X)
@@ -453,12 +455,14 @@ static void dev_open(void) {
     const float one[4] = { 1, .5f, .5f, .5f }; VkDeviceQueueCreateInfo q[16]; const u32 qn = queues_plan(d, q, one);
     VkDeviceCreateInfo i = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &fe.f2, .queueCreateInfoCount = qn, .pQueueCreateInfos = q, .enabledExtensionCount = enabled_n, .ppEnabledExtensionNames = enabled };
     if (drv_on) { mf.pNext = (void *)i.pNext; i.pNext = &mr; }
+    bool device_scope = library_begin();
     VkResult r = d->vkCreateDevice(d->phys, &i, NULL, &d->h);
     fe.f2.pNext = original_features;
     if (r && enabled_n != original_n && (r == VK_ERROR_EXTENSION_NOT_PRESENT || r == VK_ERROR_FEATURE_NOT_PRESENT)) {
         i.enabledExtensionCount = enabled_n = original_n;
         r = d->vkCreateDevice(d->phys, &i, NULL, &d->h);
     }
+    library_end(device_scope);
     if (r) { why = "driver Vulkan từ chối tạo thiết bị"; log_api("vkCreateDevice: %d", r); goto out; }
 #define X(n) if (!(d->n = (PFN_##n)dev_proc(d, #n))) { why = "driver Vulkan thiếu hàm " #n; goto out; }
     DVK_DEVICE(X)

@@ -15,7 +15,7 @@
 void __real_frame_present(void);                             // dieu_phoi.c: d3d_vk.c và nt_vk.c gọi mỗi khung một lần
 void __wrap_frame_present(void);                             // cmake: -Wl,--wrap=frame_present
 
-enum { RING = 1024, HOT = 6 };
+enum { RING = 1024, HOT = 6, GROUP_MAX = 12 };
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;       // giữ rất ngắn: mỗi khung một lần, và app hỏi vài lần mỗi giây
 static float gap[RING]; static u32 put_at, get_at;
 static u64 last_ns; static _Atomic u64 count, gpu_ns;
@@ -47,9 +47,24 @@ static u64 thread_ticks(i32 tid) {
     const char *s = strrchr(b, ')'); unsigned long long user = 0, sys = 0; // tên luồng có thể chứa dấu cách và ngoặc
     return s && sscanf(s + 1, " %*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu", &user, &sys) == 2 ? user + sys : 0;
 }
-static int hot_threads(Hot *all, int *n, int cap, i32 *out, bool *heavy) { // những luồng dùng nhiều CPU nhất trong giây vừa rồi. heavy: có luồng dùng quá nửa nhân
+static int group_limit(long cpus) {
+    return cpus < HOT ? HOT : cpus > GROUP_MAX ? GROUP_MAX : (int)cpus;
+}
+static int select_hot(Hot *all, int n, u64 least, i32 *out, int limit) {
+    int k = 0;
+    for (; k < limit; k++) {
+        int best = -1;
+        for (int i = 0; i < n; i++) if (all[i].took > least && (best < 0 || all[i].took > all[best].took)) best = i;
+        if (best < 0) break;
+        out[k] = all[best].tid; all[best].took = 0;
+    }
+    return k;
+}
+static int hot_threads(Hot *all, int *n, int cap, i32 *out, bool *heavy, bool group) { // những luồng dùng nhiều CPU nhất trong giây vừa rồi. heavy: có luồng dùng quá nửa nhân
     DIR *d = opendir("/proc/self/task"); if (!d) return 0;
-    const i32 me = (i32)syscall(SYS_gettid); int k = 0;
+    const i32 me = (i32)syscall(SYS_gettid);
+    // Lượt trước có thể còn luồng chưa được chọn và đã thoát.
+    if (group) for (int i = 0; i < *n; i++) all[i].took = 0;
     for (struct dirent *e; (e = readdir(d));) {
         const i32 tid = atoi(e->d_name); if (tid <= 0 || tid == me) continue;
         int i = 0; while (i < *n && all[i].tid != tid) i++;
@@ -59,20 +74,28 @@ static int hot_threads(Hot *all, int *n, int cap, i32 *out, bool *heavy) { // nh
     closedir(d);
     const u64 least = (u64)sysconf(_SC_CLK_TCK) / 10;        // dưới 10% một nhân thì không đáng gợi ý
     *heavy = false; for (int i = 0; i < *n; i++) if (all[i].took > least * 5) *heavy = true;
-    for (; k < HOT; k++) {
-        int best = -1;
-        for (int i = 0; i < *n; i++) if (all[i].took > least && (best < 0 || all[i].took > all[best].took)) best = i;
-        if (best < 0) break;
-        out[k] = all[best].tid; all[best].took = 0;
+    return select_hot(all, *n, least, out, group ? group_limit(sysconf(_SC_NPROCESSORS_ONLN)) : HOT);
+}
+static int by_tid(const void *a, const void *b) { return *(const i32 *)a < *(const i32 *)b ? -1 : *(const i32 *)a > *(const i32 *)b; }
+// Gọi khi giữ ph_mu. Nếu máy từ chối nhóm lớn, giữ sáu luồng nặng nhất một phút.
+static int update_group(Manager *m, i32 *now, int k, const i32 *fallback, i64 t, int *cooldown) {
+    if (session && ph.threads && !ph.threads(session, now, (size_t)k)) return k;
+    if (session) ph.close(session);
+    session = ph.create(m, now, (size_t)k, t);
+    if (!session && k > HOT) {
+        *cooldown = 60;
+        k = HOT;
+        memcpy(now, fallback, HOT * sizeof *now);
+        qsort(now, HOT, sizeof *now, by_tid);
+        session = ph.create(m, now, HOT, t);
     }
     return k;
 }
-static int by_tid(const void *a, const void *b) { return *(const i32 *)a < *(const i32 *)b ? -1 : *(const i32 *)a > *(const i32 *)b; }
 static void *hint_main(void *arg) {
     (void)arg; enum { CAP = 512 };
     Hot *all = calloc(CAP, sizeof *all); Manager *m = ph_load() ? ph.manager() : NULL;
     if (!all || !m) { free(all); return NULL; }
-    i32 had[HOT] = { 0 }; int had_n = 0, n = 0; u64 seen = 0; i64 goal = 0; bool loading = false;
+    i32 had[GROUP_MAX] = { 0 }; int had_n = 0, n = 0, cooldown = 0; u64 seen = 0; i64 goal = 0; bool loading = false;
     for (;;) {
         // Đang tải thì không có khung nào để báo thời gian: báo đều rằng việc đang quá hạn, để máy giữ xung cho những luồng nặng
         for (int i = 0; i < 10; i++) {
@@ -80,19 +103,27 @@ static void *hint_main(void *arg) {
             if (loading && session && atomic_load(&count) == seen) { pthread_mutex_lock(&ph_mu); ph.actual(session, 2 * goal); pthread_mutex_unlock(&ph_mu); }
         }
         const u64 f = atomic_load(&count); const bool fresh = f != seen; seen = f; bool heavy = false;
-        i32 now[HOT]; int k = hot_threads(all, &n, CAP, now, &heavy);
+        bool group = opt_on(OPT_SYNC_GROUP);
+        i32 now[GROUP_MAX], fallback[HOT] = {0};
+        int k = hot_threads(all, &n, CAP, now, &heavy, group);
+        if (cooldown) {
+            cooldown--;
+            if (k > HOT) k = HOT;
+        }
+        if (k > HOT) memcpy(fallback, now, sizeof fallback);
         loading = !fresh && f && heavy && opt_on(OPT_SYNC_LOAD);
         const bool on = atomic_load(&wanted) && (fresh || loading);
         if (n == CAP) n = 0;                                 // nhiều luồng đã chết: đếm lại từ đầu
-        if (!on || !k) { if (!on && session) { pthread_mutex_lock(&ph_mu); ph.close(session); session = NULL; had_n = 0; atomic_store(&hinted, 0); pthread_mutex_unlock(&ph_mu); } continue; }
+        if (!on || !k) { if ((!on || group) && session) { pthread_mutex_lock(&ph_mu); ph.close(session); session = NULL; had_n = 0; atomic_store(&hinted, 0); pthread_mutex_unlock(&ph_mu); } continue; }
         qsort(now, (size_t)k, sizeof *now, by_tid);
         const i64 t = atomic_load(&target);
         const bool same = k == had_n && !memcmp(now, had, (size_t)k * sizeof *now);
         if (same && t == goal) continue;
         pthread_mutex_lock(&ph_mu);
         if (session && t != goal) ph.target(session, t);
-        if (!same && !(session && ph.threads && !ph.threads(session, now, (size_t)k))) { if (session) ph.close(session); session = ph.create(m, now, (size_t)k, t); }
-        goal = t; memcpy(had, now, sizeof had); had_n = session ? k : 0; atomic_store(&hinted, had_n);
+        if (!same) k = update_group(m, now, k, fallback, t, &cooldown);
+        if (session && k > HOT) opt_count(OPT_SYNC_GROUP, 0);
+        goal = t; memcpy(had, now, (size_t)k * sizeof *now); had_n = session ? k : 0; atomic_store(&hinted, had_n);
         pthread_mutex_unlock(&ph_mu);
     }
     return NULL;

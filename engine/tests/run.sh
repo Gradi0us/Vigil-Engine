@@ -47,6 +47,8 @@ same() { # so từng byte với bản dịch thẳng cho Linux
 }
 
 if coi loi; then
+gcc -std=gnu11 -O2 -Wall -Wextra -I. -I../core -ffunction-sections -Wl,--gc-sections tests/nhom_thu.c toi_uu.c -pthread -lm -o "$T/nhom_thu" &&
+    VIGIL_OPT="" "$T/nhom_thu" && ok nhom_thu || no nhom_thu
 gcc -std=gnu11 -O2 -Wall -Wextra -I. -I../core tests/vai_thu.c toi_uu.c ../core/nhip.c -pthread -lm -o "$T/vai_thu" &&
     "$T/vai_thu" && ok vai_thu || no vai_thu
 gcc -std=gnu11 -O2 -Wall -Wextra tests/npu_thu.c -pthread -lm -o "$T/npu_thu" && timeout 15 "$T/npu_thu" && ok npu_thu || no npu_thu
@@ -304,6 +306,10 @@ VIGIL_STATS=1 VIGIL_DEM=1 VIGIL_OPT="cpu.trabam=1;cpu.dichphu=1" timeout 120 $A 
 for part in event_latency pool2; do
     VIGIL_OPT="nhip.vai=1;nhip.cuoi=1;nhip.ngu=1;nhip.ngungan=1" timeout 180 $A "$G/threads.exe" "$part" > "$T/nhom.$part.out" 2> "$T/nhom.$part.err" &&
         ok "nhóm việc $part" || no "nhóm việc $part"
+done
+for part in locks cs_heavy kill; do
+    VIGIL_OPT="nhip.canbang=1;nhip.thuvien=1;nhip.nhom=1;cpu.khoa=1" timeout 100 $A "$G/threads.exe" "$part" > "$T/nhom.$part.out" 2>&1 &&
+        grep -Fq "[$part]" "$T/nhom.$part.out" && ok "đồng xử lý $part" || no "đồng xử lý $part"
 done
 python3 tests/khoa_mo_hinh.py && ok "mô hình nguội khóa" || no "mô hình nguội khóa"
 for unlock in 0 1; do
