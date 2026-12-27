@@ -358,17 +358,30 @@ static bool drv_lab(void) {
     const char *v=getenv("VIGIL_DRIVER_LAB");
     return v && !strcmp(v,"1");
 }
-static u64 drv_register(Cpu *c, bool w, u32 type, u32 rights) {
+static u32 drv_string(Cpu *c,bool w,int index,char *buf,size_t cap) {
+    if (!arg(c,index)) return 0;
+    if (w) return w2a(P(u16,index),-1,buf,cap)>=cap ? 87 : 0;
+    const char *s=P(char,index);
+    size_t n=strnlen(s,cap);
+    if (n>=cap) return 87;
+    memcpy(buf,s,n+1);
+    return 0;
+}
+static u64 drv_register(Cpu *c, bool w, u32 type, u32 rights, const DrvConfig *cfg) {
     STR(name,1);
     u32 id=0;
     pthread_mutex_lock(&drv_lock);
     u32 error=drv_open(name,type,rights,&id);
+    if (!error && cfg && (error=drv_configure(id,cfg,true))) {
+        drv_find(id)->record->deleting=true;
+        drv_call(id,DRV_CLOSE,NULL,0,NULL);
+    }
     pthread_mutex_unlock(&drv_lock);
     return error ? fail(c,error) : id;
 }
 AW(OpenService) {
     if (arg(c,0)!=SCM) return fail(c,E_HANDLE);
-    return drv_lab() ? drv_register(c,w,0,U32(2)) : fail(c,1060);
+    return drv_lab() ? drv_register(c,w,0,U32(2),NULL) : fail(c,1060);
 }
 AW(CreateService) {
     if (arg(c,0)!=SCM) return fail(c,E_HANDLE);
@@ -376,9 +389,75 @@ AW(CreateService) {
     if (type!=1 && type!=2) return fail(c,E_ACCESS);
     log_api("SCM driver registration type=%u lab=%d",type,drv_lab());
     if (!drv_lab()) return fail(c,E_ACCESS);
-    STR(path,7);
-    if (!path || !*path) return fail(c,87);
-    return drv_register(c,w,type,U32(3));
+    if (arg(c,9) || arg(c,10) || arg(c,11) || arg(c,12)) return fail(c,E_NOTSUPPORTED);
+    DrvConfig cfg={.start=U32(5), .severity=U32(6)};
+    if (drv_string(c,w,2,cfg.display,sizeof cfg.display) ||
+        drv_string(c,w,7,cfg.path,sizeof cfg.path) ||
+        drv_string(c,w,8,cfg.group,sizeof cfg.group)) return fail(c,87);
+    return drv_register(c,w,type,U32(3),&cfg);
+}
+
+typedef struct {
+    u32 type,start,severity;
+    void *path,*group;
+    u32 tag;
+    void *deps,*account,*display;
+} DrvQuery;
+_Static_assert(sizeof(DrvQuery)==64,"QUERY_SERVICE_CONFIG x64");
+AW(QueryServiceConfig) {
+    u32 *needed=P(u32,3);
+    if (!needed) return fail(c,87);
+    DrvConfig snap;
+    u32 type=0;
+    pthread_mutex_lock(&drv_lock);
+    DrvHandle *h=drv_find(arg(c,0));
+    u32 err=!h ? 6 : !(h->access&1) ? 5 : !h->record->config ? 50 : 0;
+    if (!err) {
+        type=h->record->type;
+        snap=*h->record->config;
+        if (!*snap.display) strcpy(snap.display,h->record->name);
+    }
+    pthread_mutex_unlock(&drv_lock);
+    if (err) return fail(c,err);
+    u32 unit=w?2:1;
+    u32 path=str_out(NULL,0,snap.path,w), group=str_out(NULL,0,snap.group,w);
+    u32 display=str_out(NULL,0,snap.display,w);
+    u32 bytes=sizeof(DrvQuery)+(path+group+display+3)*unit;
+    if (U32(2)<bytes) { *needed=bytes; return fail(c,122); }
+    u8 *dst=P(u8,1);
+    if (!dst) return fail(c,87);
+    memset(dst,0,bytes);
+    DrvQuery q={.type=type,.start=snap.start,.severity=snap.severity};
+    u8 *p=dst+sizeof q;
+    q.path=p; str_out(p,path,snap.path,w); p+=path*unit;
+    q.group=p; str_out(p,group,snap.group,w); p+=group*unit;
+    q.deps=p; p+=2*unit;
+    q.account=p; p+=unit;
+    q.display=p; str_out(p,display,snap.display,w);
+    memcpy(dst,&q,sizeof q);
+    return 1;
+}
+AW(ChangeServiceConfig) {
+    if (arg(c,6) || arg(c,7) || arg(c,8) || arg(c,9)) return fail(c,E_NOTSUPPORTED);
+    DrvConfig fields={0};
+    if (drv_string(c,w,4,fields.path,sizeof fields.path) ||
+        drv_string(c,w,5,fields.group,sizeof fields.group) ||
+        drv_string(c,w,10,fields.display,sizeof fields.display)) return fail(c,87);
+    pthread_mutex_lock(&drv_lock);
+    DrvHandle *h=drv_find(arg(c,0));
+    u32 err=!h ? 6 : !(h->access&2) ? 5 : !h->record->config ? 50 : 0;
+    if (!err && U32(1)!=~0u && U32(1)!=h->record->type) err=50;
+    if (!err) {
+        DrvConfig next=*h->record->config;
+        if (U32(2)!=~0u) next.start=U32(2);
+        if (U32(3)!=~0u) next.severity=U32(3);
+        if (arg(c,4)) strcpy(next.path,fields.path);
+        if (arg(c,5)) strcpy(next.group,fields.group);
+        if (arg(c,10)) strcpy(next.display,fields.display);
+        err=drv_configure(arg(c,0),&next,false);
+    }
+    pthread_mutex_unlock(&drv_lock);
+    return err ? fail(c,err) : 1;
 }
 static u64 drv_api(Cpu *c, enum DrvOp op) {
     u64 id=arg(c,0);
@@ -402,7 +481,7 @@ F(QueryServiceStatusEx) { return drv_api(c,DRV_QUERY_EX); }
 AW(StartService) { (void)w; return drv_api(c,DRV_START); }
 static u64 no_service(Cpu *c) { return fail(c, E_HANDLE); }
 #define NOSVC(n) F(n) { return no_service(c); }
- NOSVC(ControlService) NOSVC(QueryServiceConfigA) NOSVC(QueryServiceConfigW) NOSVC(QueryServiceConfig2A) NOSVC(QueryServiceConfig2W) NOSVC(ChangeServiceConfigA) NOSVC(ChangeServiceConfigW) NOSVC(ChangeServiceConfig2A) NOSVC(ChangeServiceConfig2W)
+NOSVC(ControlService) NOSVC(QueryServiceConfig2A) NOSVC(QueryServiceConfig2W) NOSVC(ChangeServiceConfig2A) NOSVC(ChangeServiceConfig2W)
 NOSVC(QueryServiceObjectSecurity) NOSVC(SetServiceObjectSecurity) NOSVC(NotifyServiceStatusChangeA) NOSVC(NotifyServiceStatusChangeW) NOSVC(SetServiceStatus)
 F(EnumServicesStatusW) { if (arg(c, 0) != SCM) return fail(c, E_HANDLE); *P(u32, 5) = 0; *P(u32, 6) = 0; if (P(u32, 7)) *P(u32, 7) = 0; return 1; }
 #define f_EnumServicesStatusA f_EnumServicesStatusW

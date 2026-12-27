@@ -1,5 +1,6 @@
 #include <assert.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <stdbool.h>
 #include <string.h>
 #include <strings.h>
@@ -10,7 +11,20 @@ typedef uint64_t u64;
 #include "nt_driver_scm.h"
 int main(void) {
     u32 a,b,n=0,s[10]={0},ids[128];
-    (void)drv_lock;
+    pthread_mutex_lock(&drv_lock);
+    DrvConfig cfg={.start=3,.severity=1,.path="Echo.sys"};
+    for (int i=0;i<1000;i++) {
+        assert(!drv_open("Lifecycle",1,0xf01ff,&a));
+        assert(!drv_configure(a,&cfg,true));
+        assert(!drv_open("lifecycle",0,1,&b));
+        assert(drv_configure(b,&cfg,false)==5);
+        assert(!drv_call(a,DRV_DELETE,NULL,0,NULL));
+        assert(drv_configure(a,&cfg,false)==1072);
+        assert(!drv_call(a,DRV_CLOSE,NULL,0,NULL));
+        assert(drv_call(a,DRV_CLOSE,NULL,0,NULL)==6);
+        assert(!drv_call(b,DRV_CLOSE,NULL,0,NULL));
+        assert(drv_open("Lifecycle",0,1,&a)==1060);
+    }
     assert(drv_open("bad/name",1,4,&a)==123);
     assert(drv_open("Echo",0,4,&a)==1060);
     assert(!drv_open("Echo",1,0xf01ff,&a));
@@ -34,5 +48,6 @@ int main(void) {
     assert(drv_open("Overflow",1,4,&a)==4);
     for(int i=0;i<128;i++) assert(!drv_call(ids[i],DRV_CLOSE,NULL,0,NULL));
     assert(drv_open("Overflow",0,4,&a)==1060);
+    pthread_mutex_unlock(&drv_lock);
     puts("SCM driver lifecycle OK");
 }

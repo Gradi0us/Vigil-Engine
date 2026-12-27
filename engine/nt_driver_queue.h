@@ -3,7 +3,7 @@
 #define LAB_HOLD  0x22e108u
 #define LAB_POP   0x22e10cu
 #define LAB_COUNT 0x22e110u
-typedef struct { u64 ov; u32 tid; } LabWait;
+typedef struct { u64 ov; u32 tid; bool skip_port; void *event_ref; } LabWait;
 typedef struct {
     pthread_mutex_t mu;
     unsigned count;

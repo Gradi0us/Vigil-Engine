@@ -1,6 +1,7 @@
 /* Included after io_done. Only this device has extra space after FileX. */
 static bool drv_lab(void);
 void event_reset(Obj *o);
+void event_set(Obj *o);
 typedef struct { FileX base; LabQueue queue; } LabDevice;
 static unsigned lab_finish(File *f, u64 ov, u32 tid, bool release) {
     LabQueue *q=&((LabDevice *)f)->queue;
@@ -8,7 +9,20 @@ static unsigned lab_finish(File *f, u64 ov, u32 tid, bool release) {
     pthread_mutex_lock(&q->mu);
     unsigned n=lab_take(q,ov,tid,release,done);
     pthread_mutex_unlock(&q->mu);
-    for (unsigned i=0;i<n;i++) io_done(f,done[i].ov,release?0:995,0);
+    /* An application may close the original numeric handle while retaining
+       a duplicate. Complete against the event acquired at submission. */
+    for (unsigned i=0;i<n;i++) {
+        Ov *request=(Ov *)done[i].ov;
+        u32 status=release ? 0 : 0xc0000120u;
+        request->bytes=0;
+        atomic_store_explicit((_Atomic u64 *)&request->internal,status,memory_order_release);
+        if (done[i].event_ref) {
+            event_set(done[i].event_ref);
+            obj_put(done[i].event_ref);
+        }
+        if (f->port && !done[i].skip_port)
+            port_post(f->port,f->key,done[i].ov,0,status);
+    }
     return n;
 }
 static void lab_destroy(Obj *o) {
@@ -54,7 +68,8 @@ static u32 lab_dispatch(File *f,u32 code,const void *in,u32 n,void *out,u32 cap,
         if (e) event_reset(e);
         ov->bytes=0;
         atomic_store_explicit((_Atomic u64 *)&ov->internal,0x103,memory_order_release);
-        q->pending[q->count++]=(LabWait){(u64)ov,tid};
+        q->pending[q->count++]=(LabWait){(u64)ov,tid,(ov->event&1)!=0,e};
+        e=NULL; /* owned by the queue until completion */
     }
     pthread_mutex_unlock(&q->mu);
     if (e) obj_put(e);

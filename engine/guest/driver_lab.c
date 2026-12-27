@@ -18,7 +18,27 @@ int main(int argc,char **argv) {
         SERVICE_STATUS st;
         CHECK(QueryServiceStatus(s,&st) && st.dwCurrentState==SERVICE_STOPPED);
         CHECK(!StartServiceW(s,0,NULL) && GetLastError()==ERROR_NOT_SUPPORTED);
+        DWORD required=0;
+        CHECK(!QueryServiceConfigW(s,NULL,0,&required) && GetLastError()==ERROR_INSUFFICIENT_BUFFER);
+        CHECK(required>sizeof(QUERY_SERVICE_CONFIGW) && required<1024);
+        union { QUERY_SERVICE_CONFIGA a; QUERY_SERVICE_CONFIGW w; BYTE bytes[1024]; } cfg;
+        CHECK(QueryServiceConfigW(s,&cfg.w,required,&required));
+        CHECK(cfg.w.dwStartType==SERVICE_DEMAND_START && cfg.w.dwServiceType==SERVICE_KERNEL_DRIVER);
+        CHECK(!wcscmp(cfg.w.lpBinaryPathName,L"VigilLabEcho.sys") && !wcscmp(cfg.w.lpDisplayName,L"VigilLabEcho"));
+        SC_HANDLE observer=OpenServiceA(m,"vigillabecho",SERVICE_QUERY_CONFIG);
+        CHECK(observer);
+        CHECK(!ChangeServiceConfigA(observer,SERVICE_NO_CHANGE,SERVICE_DISABLED,SERVICE_NO_CHANGE,
+            NULL,NULL,NULL,NULL,NULL,NULL,NULL) && GetLastError()==ERROR_ACCESS_DENIED);
+        CHECK(ChangeServiceConfigA(s,SERVICE_NO_CHANGE,SERVICE_DISABLED,SERVICE_ERROR_IGNORE,
+            "Second.sys","Sample",NULL,NULL,NULL,NULL,"Device Sample"));
+        CHECK(!StartServiceW(s,0,NULL) && GetLastError()==ERROR_SERVICE_DISABLED);
+        CHECK(QueryServiceConfigA(observer,&cfg.a,sizeof cfg,&required));
+        CHECK(!strcmp(cfg.a.lpBinaryPathName,"Second.sys") && !strcmp(cfg.a.lpDisplayName,"Device Sample"));
+        CHECK(!strcmp(cfg.a.lpLoadOrderGroup,"Sample") && cfg.a.dwStartType==SERVICE_DISABLED);
         CHECK(DeleteService(s) && CloseServiceHandle(s));
+        CHECK(!OpenServiceW(m,L"VigilLabEcho",SERVICE_QUERY_STATUS) && GetLastError()==ERROR_SERVICE_MARKED_FOR_DELETE);
+        CHECK(CloseServiceHandle(observer));
+        CHECK(!OpenServiceW(m,L"VigilLabEcho",SERVICE_QUERY_STATUS) && GetLastError()==ERROR_SERVICE_DOES_NOT_EXIST);
     }
     CHECK(CloseServiceHandle(m));
     HANDLE h=CreateFileW(L"\\\\.\\VigilLabEcho",GENERIC_READ|GENERIC_WRITE,0,NULL,OPEN_EXISTING,FILE_FLAG_OVERLAPPED,NULL);
@@ -46,9 +66,12 @@ int main(int argc,char **argv) {
     CHECK(DeviceIoControl(h,OP(0x843),NULL,0,NULL,0,&got,&aux));
     CHECK(GetOverlappedResult(h,&ov,&got,FALSE) && !got);
     CHECK(!DeviceIoControl(h,OP(0x842),NULL,0,NULL,0,&got,&ov) && GetLastError()==ERROR_IO_PENDING);
+    HANDLE copy=NULL;
+    CHECK(DuplicateHandle(GetCurrentProcess(),ov.hEvent,GetCurrentProcess(),&copy,0,FALSE,DUPLICATE_SAME_ACCESS));
+    CHECK(CloseHandle(ov.hEvent));
     CHECK(CloseHandle(h));
-    CHECK(WaitForSingleObject(ov.hEvent,500)==WAIT_OBJECT_0 && ov.Internal==0xc0000120u);
-    CHECK(CloseHandle(ov.hEvent) && CloseHandle(aux.hEvent));
+    CHECK(WaitForSingleObject(copy,500)==WAIT_OBJECT_0 && ov.Internal==0xc0000120u);
+    CHECK(CloseHandle(copy) && CloseHandle(aux.hEvent));
     puts("PASS SCM echo timeout cancel release");
     return 0;
 }
