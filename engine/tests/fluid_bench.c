@@ -8,7 +8,7 @@ enum { W=1600,H=720,N=W*H };
 #define VK_CHECK(call) do { VkResult rc_=(call); if (rc_!=VK_SUCCESS) { \
     fprintf(stderr,"%s failed: %d\n",#call,(int)rc_); exit(1); } } while (0)
 static VkPipeline load_pipeline(VkDevice device,VkPipelineLayout layout,const char *file) {
-    uint32_t code[16384];
+    uint32_t code[32768];
     FILE *fp=fopen(file,"rb");
     assert(fp);
     size_t length=fread(code,1,sizeof code,fp);
@@ -52,6 +52,14 @@ static uint32_t average(uint32_t a,uint32_t b) {
 static uint32_t render(int scene,int x,int y,int t) {
     if(scene==9) return t?0xffe0e0e0u:0xff121212u;
     if(scene>=7 && hud(x,y)) return y<44?0xff41c019u:0xffffffffu;
+    if(scene==10) {
+        // Vật gần đi sang phải, vật sau đi sang trái, nền vẫn chuyển động.
+        int front=x-6*t, back=x+4*t;
+        if(front>=540 && front<840 && y>=200 && y<530)
+            return texture(front,y)^0x00ff0000u;
+        if(back>=770 && back<1090 && y>=120 && y<450)
+            return texture(back,y)^0x0000ffffu;
+    }
     int dx=scene==1?4:scene==2?7:scene==4?3:scene==7?-4:8;
     int dy=scene==8?-4:0;
     int u=x+dx*t/2, v=y+dy*t/2;
@@ -69,23 +77,26 @@ typedef struct {
     int accepted;
 } Score;
 
-static Score score(int scene,int variant,const uint32_t *im,const uint32_t *stat,int w,int h,int cells) {
-    int n=w*h,truth=scene==1 || scene==2 || scene==4 || scene==7 || scene==8;
+static Score score(int scene,int variant,const uint32_t *im,const uint32_t *output,const uint32_t *stat,int w,int h,int cells) {
+    int n=w*h,truth=scene==1 || scene==2 || scene==4 || scene==7 || scene==8 || scene==10;
     uint64_t err=0,copy=0,blend=0;
     unsigned samples=0;
     Score s={.accepted=stat[0] && (uint64_t)stat[1]*5 < 2u*cells};
     if(stat[0]>(unsigned)cells || stat[1]>2u*cells) ++s.invalid;
     for(int y=0;y<h;y++) for(int x=0;x<w;x++){
         int i=y*w+x;
-        uint32_t a=im[i],b=im[n+i],out=im[2*n+i];
+        uint32_t a=im[i],b=im[n+i],out=output[i];
         s.invalid+=(out>>24)!=255;
         s.copy_delta+=out!=b;
         if(((scene==5 || scene==6) && (x<80 || y<80)) ||
-           ((scene==7 || scene==8) && hud(x,y))) {
+           ((scene==7 || scene==8 || scene==10) && hud(x,y))) {
             s.hud_errors+=out!=b;
             continue;
         }
         if(!truth) continue;
+        // Chỉ tính tại biên hai vật, kể cả đoạn chồng lấp.
+        if(scene==10 && !((y>=200 && y<530 && (abs(x-546)<=14 || abs(x-846)<=14)) ||
+                          (y>=120 && y<450 && (abs(x-766)<=14 || abs(x-1086)<=14)))) continue;
         uint32_t mid=render(scene,x,y,1);
         err+=rgb_error(out,mid);
         copy+=rgb_error(b,mid);
@@ -146,34 +157,46 @@ int main(int argc,char **argv) {
     vkGetPhysicalDeviceMemoryProperties(gpu,&mem);
     VkBuffer buffers[3];
     VkDeviceMemory allocations[3];
-    void *mapped[3];
-    VkDeviceSize sizes[]={13*N,8,8};
-    VkDescriptorSetLayoutBinding bindings[3];
-    VkDescriptorBufferInfo descriptors[3];
+    void *mapped[3]={0};
+    VkDeviceSize sizes[]={13*N,8,13*N};
+    VkDescriptorSetLayoutBinding bindings[2];
+    VkDescriptorBufferInfo descriptors[2];
     for (uint32_t i=0;i<3;i++) {
         VkBufferCreateInfo bi={.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
             .size=sizes[i],.usage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT};
+        // Ảnh tính toán ở bộ nhớ GPU như trong game. Buffer 2 chỉ để chuyển dữ liệu.
+        if(i==2) bi.usage=0;
+        if(i!=1) bi.usage|=VK_BUFFER_USAGE_TRANSFER_DST_BIT|VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
         VK_CHECK(vkCreateBuffer(device,&bi,NULL,&buffers[i]));
         VkMemoryRequirements req;
         vkGetBufferMemoryRequirements(device,buffers[i],&req);
         uint32_t type=0, flags=VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        if(!i) flags=VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
         while (type<mem.memoryTypeCount && (!(req.memoryTypeBits & (1u<<type)) ||
                (mem.memoryTypes[type].propertyFlags&flags)!=flags)) ++type;
         assert(type<mem.memoryTypeCount);
+        for(uint32_t k=type;i && k<mem.memoryTypeCount;k++) {
+            uint32_t preferred=flags|VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+            if((req.memoryTypeBits & (1u<<k)) && (mem.memoryTypes[k].propertyFlags&preferred)==preferred) {
+                type=k;
+                break;
+            }
+        }
         VkMemoryAllocateInfo ai={.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
             .allocationSize=req.size,.memoryTypeIndex=type};
         VK_CHECK(vkAllocateMemory(device,&ai,NULL,&allocations[i]));
         VK_CHECK(vkBindBufferMemory(device,buffers[i],allocations[i],0));
-        VK_CHECK(vkMapMemory(device,allocations[i],0,sizes[i],0,&mapped[i]));
+        if(i) VK_CHECK(vkMapMemory(device,allocations[i],0,sizes[i],0,&mapped[i]));
+        if(i==2) continue;
         bindings[i]=(VkDescriptorSetLayoutBinding){i,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,NULL};
         descriptors[i]=(VkDescriptorBufferInfo){buffers[i],0,sizes[i]};
     }
     VkDescriptorSetLayout set_layout;
     VkDescriptorSetLayoutCreateInfo si={.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-        .bindingCount=3,.pBindings=bindings};
+        .bindingCount=2,.pBindings=bindings};
     VK_CHECK(vkCreateDescriptorSetLayout(device,&si,NULL,&set_layout));
     VkDescriptorPool pool;
-    VkDescriptorPoolSize storage={VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,3};
+    VkDescriptorPoolSize storage={VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,2};
     VkDescriptorPoolCreateInfo pi={.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
         .maxSets=1,.poolSizeCount=1,.pPoolSizes=&storage};
     VK_CHECK(vkCreateDescriptorPool(device,&pi,NULL,&pool));
@@ -182,7 +205,7 @@ int main(int argc,char **argv) {
         .descriptorPool=pool,.descriptorSetCount=1,.pSetLayouts=&set_layout};
     VK_CHECK(vkAllocateDescriptorSets(device,&sa,&set));
     VkWriteDescriptorSet write={.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-        .dstSet=set,.descriptorCount=3,.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,.pBufferInfo=descriptors};
+        .dstSet=set,.descriptorCount=2,.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,.pBufferInfo=descriptors};
     vkUpdateDescriptorSets(device,1,&write,0,NULL);
     VkPipelineLayout layout;
     VkPushConstantRange range={VK_SHADER_STAGE_COMPUTE_BIT,0,16};
@@ -204,10 +227,10 @@ int main(int argc,char **argv) {
     VkQueryPoolCreateInfo q={.sType=VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,.queryType=VK_QUERY_TYPE_TIMESTAMP,.queryCount=3};
     VK_CHECK(vkCreateQueryPool(device,&q,NULL,&qp));
     VkPipeline pipes[]={load_pipeline(device,layout,"old.spv"),load_pipeline(device,layout,"new.spv")};
-    uint32_t *im=mapped[0], *stat=mapped[1], *ref=malloc(5*N), saved[2]={0};
+    uint32_t *im=malloc(8*N), *staging=mapped[2], *stat=mapped[1], *ref=malloc(5*N), saved[2]={0};
     uint32_t *candidate=fast?malloc(5*N):NULL,fast_stats[2]={0};
-    assert(ref && (!fast || candidate));
-    for(int scene=0;scene<(fast?10:7);scene++){
+    assert(im && ref && (!fast || candidate));
+    for(int scene=0;scene<11;scene++){
         Score scores[2]={{0}};
         int w=scene==4 ? W-1 : W,h=scene==4 ? H-3 : H;
         int n=w*h,cells=((w+3)/4)*((h+3)/4);
@@ -227,28 +250,43 @@ int main(int argc,char **argv) {
             }
             im[side*n+y*w+x]=0xff000000|(val&0xffffff);
         }
+        int current=scene%2;
+        memcpy(staging+current*n,im+n,4*n);
+        memcpy(staging+(1-current)*n,im,4*n);
         int errors=0;
-        for(int i=0;i<26;i++){
+        for(int i=0;i<10;i++){
             int v=(i^(i>>1))&1;
             // A no-op output shader must not inherit a valid result from its peer.
-            if(fast) memset(im+2*n,0,4*n+8*cells);
+            memset(staging+2*n,0,4*n+8*cells);
             VK_CHECK(vkResetCommandPool(device,commands,0));
             VK_CHECK(vkBeginCommandBuffer(cmd,&begin));
             vkCmdResetQueryPool(cmd,qp,0,3);
             vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,layout,0,1,&set,0,NULL);
             vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipes[v]);
-            vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,qp,0);
+            VkBufferCopy upload={0,0,12u*n+8u*cells};
+            vkCmdCopyBuffer(cmd,buffers[2],buffers[0],1,&upload);
+            VkMemoryBarrier ready={.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                .srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT,
+                .dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT};
+            vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 0,1,&ready,0,NULL,0,NULL);
+            vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,qp,0);
             for(int phase=0;phase<2;phase++){
-                int params[]={w,h,1,phase+(fast && v ? 2 : 0)},step=phase?8:32;
+                int params[]={w,h,current,phase+(fast && v ? 2 : 0)},step=phase?8:32;
                 vkCmdPushConstants(cmd,layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof params,params);
-                vkCmdDispatch(cmd,(w+step-1)/step,(h+step-1)/step,phase?1:2);
+                vkCmdDispatch(cmd,(w+step-1)/step,(h+step-1)/step,(phase || (fast && v))?1:2);
                 VkMemoryBarrier barrier={.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER,
                     .srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT,
-                    .dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_HOST_READ_BIT};
+                    .dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_HOST_READ_BIT|VK_ACCESS_TRANSFER_READ_BIT};
                 vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_HOST_BIT,0,1,&barrier,0,NULL,0,NULL);
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_HOST_BIT|VK_PIPELINE_STAGE_TRANSFER_BIT,0,1,&barrier,0,NULL,0,NULL);
                 vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,qp,phase+1);
             }
+            VkBufferCopy download={8u*n,8u*n,4u*n+8u*cells};
+            vkCmdCopyBuffer(cmd,buffers[0],buffers[2],1,&download);
+            ready.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
+            vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,
+                                 0,1,&ready,0,NULL,0,NULL);
             VK_CHECK(vkEndCommandBuffer(cmd));
             VkSubmitInfo submit={.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO,.commandBufferCount=1,.pCommandBuffers=&cmd};
             stat[0]=stat[1]=0;
@@ -258,27 +296,26 @@ int main(int argc,char **argv) {
             VK_CHECK(vkGetQueryPoolResults(device,qp,0,3,sizeof ts,ts,8,VK_QUERY_RESULT_64_BIT));
             uint32_t *baseline=fast && v?candidate:ref,*counts=fast && v?fast_stats:saved;
             if(i==0 || (fast && i==1)) {
-                memcpy(baseline,im+2*n,4*n+8*cells);
+                memcpy(baseline,staging+2*n,4*n+8*cells);
                 memcpy(counts,stat,8);
-                if(fast) scores[v]=score(scene,v,im,stat,w,h,cells);
-            } else if(memcmp(baseline,im+2*n,4*n+8*cells)||memcmp(stat,counts,8)) errors++;
+                if(fast) scores[v]=score(scene,v,im,baseline,stat,w,h,cells);
+            } else if(memcmp(baseline,staging+2*n,4*n+8*cells)||memcmp(stat,counts,8)) errors++;
             if(i>=2)printf("%d %d %.4f %.4f %u %u\n",scene,v,((ts[1]-ts[0])&mask)*props.limits.timestampPeriod/1e6,
                 ((ts[2]-ts[0])&mask)*props.limits.timestampPeriod/1e6,stat[0],stat[1]);
         }
         printf("scene %d mismatch %d\n",scene,errors);
-        if(fast) {
-            int ok=!errors && passes(scene,scores[0],scores[1]);
-            printf("verdict scene=%d %s\n",scene,ok?"PASS":"FAIL");
-            failed+=!ok;
-        } else if(errors) { failed=1; break; }
+        int ok=!errors && (!fast || passes(scene,scores[0],scores[1]));
+        printf("verdict scene=%d %s\n",scene,ok?"PASS":"FAIL");
+        failed+=!ok;
     }
+    free(im);
     free(candidate);
     free(ref);
     vkDestroyQueryPool(device,qp,NULL);
     for(int i=0;i<2;i++) vkDestroyPipeline(device,pipes[i],NULL);
     vkDestroyCommandPool(device,commands,NULL);
     for (int i=0;i<3;i++) {
-        vkUnmapMemory(device,allocations[i]);
+        if(mapped[i]) vkUnmapMemory(device,allocations[i]);
         vkDestroyBuffer(device,buffers[i],NULL);
         vkFreeMemory(device,allocations[i],NULL);
     }
@@ -287,5 +324,6 @@ int main(int argc,char **argv) {
     vkDestroyDescriptorSetLayout(device,set_layout,NULL);
     vkDestroyDevice(device,NULL);
     vkDestroyInstance(instance,NULL);
+    printf("fluid_bench %s %s (%d failed)\n",fast?"fast":"exact",failed?"FAIL":"PASS",failed);
     return failed?2:0;
 }

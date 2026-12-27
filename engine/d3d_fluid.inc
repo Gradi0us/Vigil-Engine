@@ -118,7 +118,7 @@ static void fluid_barrier(Dev *d, VkCommandBuffer cmd) {
         .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_HOST_READ_BIT };
     barriers(d, cmd, NULL, 0, &m);
 }
-static void fluid_record(Swap *s, Frame *f, u32 at, Picture area, int interval, u64 time, u32 w, u32 h) {
+static void fluid_record(Swap *s, Frame *f, u32 at, Picture area, int interval, u64 time, u32 w, u32 h, VkImage ready) {
     FluidGpu *g = s->fm;
     Dev *d = s->d;
     VkCommandBuffer cmd = f->cmd;
@@ -139,7 +139,13 @@ static void fluid_record(Swap *s, Frame *f, u32 at, Picture area, int interval, 
         // decrements it, so returning early cannot leave a stale A/B slot.
         u32 remaining = atomic_fetch_sub(&g->skip,1);
         j->throttled = true;
-        if (remaining > 1) return;
+        if (remaining > 1) {
+            if (ready == s->img[at]) {
+                VkImageMemoryBarrier2 end = turn(ready,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,false,false);
+                barriers(d,cmd,&end,1,NULL);
+            }
+            return;
+        }
     } else if (pair && g->gap >= 8000000 && g->gap+500000 >= 2*atomic_load(&g->refresh)) {
         VkResult r = d->vkAcquireNextImageKHR(d->h,s->chain,0,g->stats[slot].got,0,&j->middle);
         j->compute = !r || r == VK_SUBOPTIMAL_KHR;
@@ -147,7 +153,7 @@ static void fluid_record(Swap *s, Frame *f, u32 at, Picture area, int interval, 
         if (r < 0) s->fm_stale = true;
     }
     u32 pc[] = { s->cw,s->ch,(u32)(s->head&1),0 };
-    VkImage im = s->img[at];
+    VkImage im = ready ? ready : s->img[at];
     // Kết thúc cả đọc lẫn ghi SSBO của lần nộp trước khi xoay A/B.
     fluid_barrier(d,cmd);
     if (j->compute && g->query) {
@@ -155,7 +161,7 @@ static void fluid_record(Swap *s, Frame *f, u32 at, Picture area, int interval, 
         d->vkCmdWriteTimestamp2(cmd,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,g->query,2*slot);
     }
     VkImageMemoryBarrier2 a = turn(im,VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,true,false);
-    barriers(d,cmd,&a,1,NULL);
+    if (!ready) barriers(d,cmd,&a,1,NULL);
     VkBufferImageCopy2 z = { .sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
         .bufferOffset = 4ull*s->cw*s->ch*pc[2], .imageSubresource = {1,0,0,1}, .imageExtent = {s->cw,s->ch,1} };
     VkCopyImageToBufferInfo2 copy = { .sType = VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2,
@@ -163,19 +169,19 @@ static void fluid_record(Swap *s, Frame *f, u32 at, Picture area, int interval, 
         .regionCount = 1, .pRegions = &z };
     d->vkCmdCopyImageToBuffer2(cmd,&copy);
     a = turn(im,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,false,false);
-    barriers(d,cmd,&a,1,NULL);
+    if (im == s->img[at]) barriers(d,cmd,&a,1,NULL);
     if (!j->compute) return;
     d->vkCmdFillBuffer(cmd,g->stats[slot].buf,0,8,0);
     fluid_barrier(d,cmd);
     d->vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,g->pipe);
     d->vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,g->layout,0,1,&g->set[slot],0,NULL);
     // Snapshot once. A live settings change must not mix two flow algorithms.
-    const u32 base = image_level[IMAGE_FLOW] && !atomic_load(&g->still_scene) ? 2 : 0;
+    const u32 base = image_level[IMAGE_FLOW] ? 2 : 0;
     for (u32 pass=0;pass<2;pass++) {
         pc[3]=base+pass;
         u32 step = pass ? 8 : 32;
         d->vkCmdPushConstants(cmd,g->layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof pc,pc);
-        d->vkCmdDispatch(cmd,(s->cw+step-1)/step,(s->ch+step-1)/step,pass ? 1 : 2);
+        d->vkCmdDispatch(cmd,(s->cw+step-1)/step,(s->ch+step-1)/step,(pass || base) ? 1 : 2);
         fluid_barrier(d,cmd);
     }
     im = s->img[j->middle];
@@ -241,9 +247,6 @@ static bool fluid_valid(Swap *s, u32 slot, u64 period) {
     }
     const u32 *stats = mem->map;
     u32 cells = ((s->cw+3)/4)*((s->ch+3)/4);
-    // A zero-motion pair is cheaper with the reference shader. Re-enter
-    // fast search on the next non-static sample without allocating new images.
-    atomic_store(&g->still_scene,stats[0]==0);
     return stats[0] && stats[1]*5 < 2*cells;
 }
 // Chỉ xem fence đã công bố. Slot sau không thể tái sử dụng trước khi tail tăng.

@@ -71,7 +71,7 @@ class EnginePanel(private val a: Activity, private val list: LinearLayout, priva
         })
     }
 
-    private fun reset() { Store.setMemory(a, null); Store.setOptics(a, 0, 100); Store.setSharpness(a, 0); Store.setFluidMode(a, 0); Store.setCompression(a, 0); Store.setOpt(a, "hinh.net", null); Store.setFast(a, false); for (o in opts) Store.setOpt(a, o.name, null); for (o in opts) if (o.name != "ban.chung") apply(o, o.def); again() }
+    private fun reset() { Store.setMemory(a, null); Store.setOptics(a, 0, 100); Store.setSharpness(a, 0); Store.setFluid(a, 0); Store.setFlow(a, false); Store.setCompression(a, 0); Store.setOpt(a, "hinh.net", null); Store.setFast(a, false); for (o in opts) Store.setOpt(a, o.name, null); for (o in opts) if (o.name != "ban.chung") apply(o, o.def); again() }
 
     private fun environment() {
         val top = line("Windows 10 · 64-bit · 19045",
@@ -280,13 +280,18 @@ class EnginePanel(private val a: Activity, private val list: LinearLayout, priva
             addView(words(t("Làm nét viền và chi tiết của hình, không tạo viền trắng. Đổi được ngay khi đang chơi.", "Sharpens edges and detail without white halos. Can be changed while playing."), 12.5f, Look.DIM))
             pills(nets, net) { i -> Store.setSharpness(a, i); apply(); again() }
         }
-        val fluid = Store.fluidMode(a)
-        val motion = listOf(t("Tắt", "Off"), t("2× Chuẩn", "2× Standard"), t("2× Nhanh", "2× Fast"))
+        val fluid = Store.fluid(a) / 2
+        val motion = listOf(t("Tắt", "Off"), "2×")
         block("fluid", "Vigil FluidMotion", motion[fluid]) {
             addView(words(t("Chèn khung hình để chuyển động trông mượt hơn. Điều khiển không nhanh hơn, có thể trễ thêm chút. Tốn thêm GPU.",
                 "Adds frames for smoother motion. Controls do not respond faster and may feel slightly delayed. Uses more GPU power."), 12.5f, Look.DIM))
-            if (fluid == 2) addView(words(t("Phân tích chuyển động ở độ phân giải thấp. Nếu viền vật thể bị méo, chọn 2× Chuẩn.", "Estimates motion at lower resolution. Use 2× Standard if edges distort."), 12.5f, Look.DIM))
-            pills(motion, fluid) { i -> Store.setFluidMode(a, i); apply(); again() }
+            pills(motion, fluid) { i -> Store.setFluid(a, 2 * i); apply(); again() }
+            val label = t("Dò chuyển động nhanh", "Fast motion search")
+            addView(flip(Store.flow(a), label) { _, on -> Store.setFlow(a, on); apply() }.apply {
+                text = label
+                setTextColor(Look.TEXT)
+                minHeight = dp(48)
+            })
         }
         block("lumina", "Vigil Lumina", null) {}
         val level = Store.compression(a); val levels = listOf(t("Tắt", "Off"), t("Chất lượng", "Quality"), t("Vừa", "Medium"), t("Hiệu năng", "Performance"))

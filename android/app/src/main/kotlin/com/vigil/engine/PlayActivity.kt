@@ -240,9 +240,17 @@ class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputM
             .setMultiChoiceItems(live.map { "${it.name}: ${it.what}" }.toTypedArray(), BooleanArray(live.size) { live[it].on }) { _, i, on -> Engine.optSet(live[i].name, on) }
             .setNegativeButton("FluidMotion") { _, _ ->
                 GlassDialog(this).setTitle("Vigil FluidMotion")
-                    .setSingleChoiceItems(arrayOf(Look.t("Tắt", "Off"), Look.t("2× Chuẩn", "2× Standard"), Look.t("2× Nhanh", "2× Fast")), Store.fluidMode(this)) { dialog, level ->
-                        Store.setFluidMode(this, level)
+                    .setSingleChoiceItems(arrayOf(Look.t("Tắt", "Off"), "2×"), Store.fluid(this) / 2) { dialog, level ->
+                        Store.setFluid(this, 2 * level)
                         dialog.dismiss()
+                    }
+                    .setNeutralButton(Look.t("Dò chuyển động nhanh", "Fast motion search")) { _, _ ->
+                        GlassDialog(this).setTitle(Look.t("Dò chuyển động nhanh", "Fast motion search"))
+                            .setSingleChoiceItems(arrayOf(Look.t("Tắt", "Off"), Look.t("Bật", "On")),
+                                if (Store.flow(this)) 1 else 0) { dialog, index ->
+                                Store.setFlow(this, index == 1)
+                                dialog.dismiss()
+                            }.show()
                     }.show()
             }
             .setNeutralButton("Vigil RCAS") { _, _ ->

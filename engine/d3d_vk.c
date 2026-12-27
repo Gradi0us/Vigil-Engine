@@ -1059,7 +1059,6 @@ typedef struct {
     u64 previous, gap;
     u32 expensive;
     _Atomic u32 skip;
-    _Atomic bool still_scene;
     _Atomic u64 refresh;
 } FluidGpu;
 struct Swap {
@@ -1532,7 +1531,8 @@ static VkResult present_driver(Swap *s, VkImage src, VkImageLayout layout, VkFor
     VkSemaphore extra_wait = VK_NULL_HANDLE, extra_signal = VK_NULL_HANDLE;
     if (s->fm) {
         u32 slot = s->head % FRAMES;
-        fluid_record(s,f,at,area,interval,t0,w,h);
+        // Chỉ dùng mid khi blit vừa chép nguyên bit sang ảnh trình.
+        fluid_record(s,f,at,area,interval,t0,w,h,draw ? s->img[at] : s->mid);
         FluidJob *job = &s->fm->jobs[slot];
         if (job->compute) {
             extra_wait = s->fm->stats[slot].got;
