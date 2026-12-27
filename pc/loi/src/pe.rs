@@ -1,0 +1,210 @@
+use super::*;
+pub fn word(b: &[u8], i: usize) -> R<u16> {
+    Ok(u16::from_le_bytes(
+        b.get(i..i + 2).ok_or(BAD)?.try_into().map_err(|_| BAD)?,
+    ))
+}
+pub fn long(b: &[u8], i: usize) -> R<u32> {
+    Ok(u32::from_le_bytes(
+        b.get(i..i + 4).ok_or(BAD)?.try_into().map_err(|_| BAD)?,
+    ))
+}
+fn read(f: &File, mut at: u64, mut b: &mut [u8]) -> R<()> {
+    while !b.is_empty() {
+        #[cfg(unix)]
+        let n = {
+            use std::os::unix::fs::FileExt;
+            f.read_at(b, at)?
+        };
+        #[cfg(windows)]
+        let n = {
+            use std::os::windows::fs::FileExt;
+            f.seek_read(b, at)?
+        };
+        ensure(n > 0)?;
+        b = &mut b[n..];
+        at += n as u64;
+    }
+    Ok(())
+}
+pub struct Pe<'a> {
+    f: &'a File,
+    pub job: &'a Job,
+    len: u64,
+    bits: u8,
+    headers: u32,
+    sections: Vec<u8>,
+    dirs: [(u32, u32); 3],
+    pub dll: bool,
+}
+impl<'a> Pe<'a> {
+    pub fn new(f: &'a File, job: &'a Job) -> R<Self> {
+        let len = f.metadata()?.len();
+        let mut dos = [0; 64];
+        read(f, 0, &mut dos)?;
+        ensure(&dos[..2] == b"MZ")?;
+        let at = long(&dos, 60)? as u64;
+        ensure(at >= 64)?;
+        let mut coff = [0; 24];
+        read(f, at, &mut coff)?;
+        ensure(&coff[..4] == b"PE\0\0")?;
+        let count = word(&coff, 6)? as usize;
+        let size = word(&coff, 20)? as usize;
+        ensure((1..=96).contains(&count) && size <= 4096)?;
+        let mut opt = vec![0; size];
+        read(f, at + 24, &mut opt)?;
+        let (bits, start) = match word(&opt, 0)? {
+            0x10b => (32, 96),
+            0x20b => (64, 112),
+            _ => return Err(BAD),
+        };
+        let mut dirs = [(0, 0); 3];
+        let num = long(&opt, start - 4)? as usize;
+        ensure(num <= (size - start) / 8)?;
+        for (i, d) in dirs.iter_mut().enumerate().take(num) {
+            *d = (long(&opt, start + 8 * i)?, long(&opt, start + 8 * i + 4)?)
+        }
+        let headers = long(&opt, 60)?;
+        let mut sections = vec![0; count * 40];
+        read(f, at + 24 + size as u64, &mut sections)?;
+        for s in sections.as_chunks::<40>().0 {
+            ensure(long(s, 20)? as u64 + long(s, 16)? as u64 <= len)?
+        }
+        Ok(Self {
+            f,
+            job,
+            len,
+            bits,
+            headers,
+            sections,
+            dirs,
+            dll: word(&coff, 22)? & 0x2000 != 0,
+        })
+    }
+    fn offset(&self, r: u32, n: usize) -> R<u64> {
+        ensure(r as u64 + n as u64 <= 1 << 32)?;
+        if (r as u64 + n as u64) <= self.headers as u64 && r as u64 + n as u64 <= self.len {
+            return Ok(r as u64);
+        }
+        for s in self.sections.as_chunks::<40>().0 {
+            if let Some(d) = r.checked_sub(long(s, 12)?) {
+                if d as u64 + n as u64 <= long(s, 16)? as u64 {
+                    return Ok(long(s, 20)? as u64 + d as u64);
+                }
+            }
+        }
+        Err(BAD)
+    }
+    pub fn bytes(&self, r: u32, n: usize) -> R<Vec<u8>> {
+        self.job.check()?;
+        if n > 300000 {
+            return Err(LIMIT);
+        }
+        let off = self.offset(r, n)?;
+        let mut v = vec![0; n];
+        read(self.f, off, &mut v)?;
+        Ok(v)
+    }
+    pub fn imports(&self) -> R<Vec<String>> {
+        let (base, len) = self.dirs[1];
+        let mut out = vec![];
+        if base == 0 {
+            return Ok(out);
+        }
+        let mut total = 0;
+        for i in 0..=(len / 20).min(512).saturating_sub(1) {
+            ensure(len >= 20)?;
+            let b = self.bytes(base.checked_add(i * 20).ok_or(BAD)?, 20)?;
+            if b.iter().all(|&x| x == 0) {
+                return Ok(out);
+            }
+            let r = long(&b, 12)?;
+            ensure(r != 0)?;
+            let off = self.offset(r, 1)?;
+            let n = (self.len - off).min(256) as usize;
+            let mut buf = [0; 256];
+            read(self.f, off, &mut buf[..n])?;
+            let k = buf[..n].iter().position(|&x| x == 0).ok_or(BAD)?;
+            self.offset(r, k + 1)?;
+            ensure(k > 0 && buf[..k].iter().all(|x| x.is_ascii_graphic() || *x == 32))?;
+            total += k;
+            if total > 32768 {
+                return Err(LIMIT);
+            }
+            out.push(String::from_utf8(buf[..k].to_vec()).map_err(|_| BAD)?)
+        }
+        Err(LIMIT)
+    }
+    fn res(&self, d: u32, n: usize) -> R<Vec<u8>> {
+        let (r, size) = self.dirs[2];
+        ensure(r != 0 && d as u64 + n as u64 <= size as u64)?;
+        self.bytes(r.checked_add(d).ok_or(BAD)?, n)
+    }
+    fn entries(&self, d: u32) -> R<Vec<(u32, u32)>> {
+        let b = self.res(d, 16)?;
+        let n = word(&b, 12)? as usize + word(&b, 14)? as usize;
+        if n > 1024 {
+            return Err(LIMIT);
+        }
+        let raw = self.res(d.checked_add(16).ok_or(BAD)?, 8 * n)?;
+        raw.as_chunks::<8>()
+            .0
+            .iter()
+            .map(|x| Ok((long(x, 0)?, long(x, 4)?)))
+            .collect()
+    }
+    pub fn resources(&self, kind: u32) -> R<Vec<(u32, u32, usize)>> {
+        let mut out = vec![];
+        if self.dirs[2].0 == 0 {
+            return Ok(out);
+        }
+        let Some((_, d)) = self.entries(0)?.into_iter().find(|x| x.0 == kind) else {
+            return Ok(out);
+        };
+        ensure(d >> 31 == 1)?;
+        for (id, sub) in self.entries(d & 0x7fffffff)? {
+            ensure(sub >> 31 == 1)?;
+            let langs = self.entries(sub & 0x7fffffff)?;
+            let &(_, leaf) = langs.first().ok_or(BAD)?;
+            ensure(leaf >> 31 == 0)?;
+            let data = self.res(leaf, 16)?;
+            out.push((id, long(&data, 0)?, long(&data, 4)? as usize));
+            if kind == 16 {
+                break;
+            }
+        }
+        Ok(out)
+    }
+    fn version(&self) -> R<String> {
+        let Some(&(_, r, n)) = self.resources(16)?.first() else {
+            return Ok(String::new());
+        };
+        let v = self.bytes(r, n.min(92))?;
+        ensure(word(&v, 0)? as usize <= n && word(&v, 2)? >= 52 && long(&v, 40)? == 0xfeef04bd)?;
+        for (i, c) in "VS_VERSION_INFO\0".encode_utf16().enumerate() {
+            ensure(word(&v, 6 + i * 2)? == c)?
+        }
+        Ok(format!(
+            "{}.{}.{}.{}",
+            word(&v, 50)?,
+            word(&v, 48)?,
+            word(&v, 54)?,
+            word(&v, 52)?
+        ))
+    }
+    pub fn info(&self, name: &str) -> R<String> {
+        let imports = self
+            .imports()?
+            .into_iter()
+            .map(|x| quote(&x))
+            .collect::<Vec<_>>()
+            .join(",");
+        Ok(format!(
+            r#"{{"name":{},"version":{},"bits":{},"imports":[{}]}}"#,
+            quote(name),
+            quote(&self.version()?),
+            self.bits,
+            imports
+        ))
+    }
+}
