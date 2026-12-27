@@ -1,6 +1,7 @@
 // Sổ TSV: loại, tên, nơi gọi, chương trình, số lần.
 #include "nt_thieu.h"
 #include <errno.h>
+#include <strings.h>
 #include <fcntl.h>
 #include <string.h>
 #include <sys/file.h>
@@ -115,4 +116,98 @@ ApiFn missing_bind(const Api *api) {
         CONSTANTS(MATCH)
     }
     return api->fn;
+}
+
+// Bảng chỉ thêm, không giữ khóa khi tiến trình dừng các luồng khác.
+typedef struct Failure {
+    struct Failure *next;
+    _Atomic u64 calls;
+    u32 code;
+    char symbol[];
+} Failure;
+static _Atomic(Failure *) failures[2048];
+__thread u64 api_error_stamp;
+
+void api_error(const char *dll, const char *name, u32 code) {
+    int saved = errno;
+    char key[672];
+    dll = base_name(dll ? dll : "?");
+    snprintf(key, sizeof key, "%s%s!%s", dll, strchr(dll, '.') ? "" : ".dll", identifier(name, 512));
+    u32 h = code;
+    for (const unsigned char *s = (unsigned char *)key; *s; s++) h = h * 33 + *s;
+    _Atomic(Failure *) *slot = &failures[h % 2048];
+    Failure *head = atomic_load(slot), *item = NULL;
+    do {
+        for (Failure *p = head; p; p = p->next) {
+            if (p->code == code && !strcmp(p->symbol, key)) {
+                atomic_fetch_add_explicit(&p->calls, 1, memory_order_relaxed);
+                free(item);
+                goto done;
+            }
+        }
+        if (!item) {
+            item = malloc(sizeof *item + strlen(key) + 1);
+            if (!item) goto done;
+            strcpy(item->symbol, key);
+            item->code = code;
+            atomic_init(&item->calls, 1);
+        }
+        item->next = head;
+    } while (!atomic_compare_exchange_weak(slot, &head, item));
+done:
+    errno = saved;
+}
+
+void api_absent(const char *dll, const char *name, u16 ordinal, u32 code) {
+    char number[16];
+    if (!name) { snprintf(number,sizeof number,"#%u",ordinal); name = number; }
+    api_error(dll,name,code);
+}
+
+void api_result(const char *dll, const char *name, u64 result, u32 before, u32 after) {
+    u32 r = (u32)result;
+    if (!name || !dll || !strcmp(dll,"crt") || !strcmp(name,"GetLastError") ||
+        !strcmp(name,"SetLastError") || !strcmp(name,"WSASetLastError") ||
+        !strcmp(name,"RtlSetLastWin32Error") || !strcmp(name,"RtlRestoreLastWin32Error") ||
+        !strcmp(name,"RestoreLastError") || !strcmp(name,"WSAGetLastError")) return;
+    // LSTATUS, NTSTATUS và HRESULT không cần đổi LastError.
+    if ((!strncmp(name,"Reg",3) && strncmp(name,"Register",8) && !strncmp(dll,"advapi32",8)) ||
+        (!strncmp(name,"XInput",6) && strcmp(name,"XInputEnable")) ||
+        (!strncmp(name,"Msi",3) && strncmp(name,"MsiQuery",8) && strncmp(name,"MsiGetMode",10) &&
+         strncmp(name,"MsiRecord",9) && strncmp(name,"MsiCreateRecord",15)) ||
+        !strncmp(name,"NetUser",7) || !strncmp(name,"NetLocalGroup",13) ||
+        !strncmp(name,"BCrypt",6) || !strncmp(name,"NCrypt",6) ||
+        !strcmp(name,"GetThreadDescription") ||
+        !strcmp(name,"SetThreadDescription") || !strcmp(name,"GetCurrentPackageFullName") ||
+        !strcmp(name,"GetCurrentPackageFamilyName") || !strcmp(name,"GetCurrentApplicationUserModelId")) {
+        if (r) api_error(dll,name,r);
+    } else if (r != UINT32_MAX && (r >> 28 == 8 || r >> 28 == 12 || r >> 28 == 13) &&
+               (result == r || result == (u64)(i64)(i32)r) &&
+               (!strncmp(name,"Nt",2) || !strncmp(name,"Zw",2) || (r & 0xffff0000u) == 0x80070000u ||
+                (r & 0xffff0000u) == 0x80000000u || strncmp(dll,"kernel32",8))) {
+        api_error(dll,name,r);
+    } else if ((!result || r == UINT32_MAX) && after &&
+               (before != after || !strncmp(name,"GetProcAddress",14) ||
+                !strcmp(name,"DeviceIoControl") || !strncmp(name,"WSA",3) ||
+                !strncmp(dll,"ws2_32",6))) api_error(dll,name,after);
+    else if (r == 120 && after == 120 && before != after) api_error(dll,name,r);
+}
+
+void api_report(void) {
+    static atomic_flag writing = ATOMIC_FLAG_INIT;
+    if (!opt_on(OPT_API_ERRORS) || atomic_flag_test_and_set(&writing)) return;
+    const char *path = getenv("VIGIL_LOI");
+    char fallback[64];
+    if (!path || !*path) {
+        snprintf(fallback,sizeof fallback,"loi-api-%ld.tsv",(long)getpid());
+        path = fallback;
+    }
+    int fd = open(path, O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC, 0600);
+    if (fd < 0) { perror(path); return; }
+    for (unsigned i = 0; i < 2048; i++)
+        for (Failure *p = atomic_load(&failures[i]); p; p = p->next)
+            if (dprintf(fd,"%s\t%u\t%llu\n",p->symbol,p->code,(unsigned long long)atomic_load(&p->calls)) < 0)
+                goto done;
+done:
+    close(fd);
 }

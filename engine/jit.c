@@ -1614,6 +1614,7 @@ static bool native(const Insn *i) { // cửa API: gọi thẳng hàm C, không q
     if (wow_on) return false;                                           // tham số phải đổi từ khung 32 bit: nt_wow.c lo
     if ((u32)i->imm == 0xffffffffu) { w(branch_to(A_B, st_return)); return true; }
     void *fn = NULL;
+    if (opt_on(OPT_API_ERRORS)) return false;
     const char *name = native_info((u32)i->imm, &fn);
     if (!name || !fn) return false;
     if (!strcmp(name, "GetLastError") || !strcmp(name, "GetCurrentThreadId")) { // chỉ đọc TEB
@@ -1664,6 +1665,7 @@ static bool inline_cs(u64 target) {
     u32 id;
     memcpy(&id, (const void *)(target + (u64)lead + 1), sizeof id);
     void *fn = NULL;
+    if (opt_on(OPT_API_ERRORS)) return false;
     const char *name = native_info(id, &fn);
     if (!fn || !name) return false;
     if (!strncmp(name, "Rtl", 3)) name += 3;
@@ -4464,7 +4466,7 @@ bool jit_init(void) {
     jit_detail = fl_detail();
     spin_light = opt_on(OPT_CPU_X15_SPIN);
     if (!map_space()) return false;
-    if (opt_on(OPT_CPU_CACHE)) {
+    if (opt_on(OPT_CPU_CACHE) && !opt_on(OPT_API_ERRORS)) {
         if (!split && !rx && opt_on(OPT_CPU_MAP)) {
             long page = sysconf(_SC_PAGESIZE);
             if (page >= 4096 && page <= 65536) map_page = (u32)page;

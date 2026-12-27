@@ -7,6 +7,7 @@
 #include "nt_ext.h"
 extern bool path_host_read(const char *, char *, size_t);
 #include "nt_thieu.h"
+#define set_err(c, e) api_set_error((c), (e))
 #include "bo_nho.h"
 #include "jit_cache.h"
 #include "smc.h"
@@ -1356,6 +1357,7 @@ static u64 proc_locked(Module *m, const char *name, u32 ordinal) { // chuyển t
 F(GetProcAddress) {
     Module *m = module_handle(arg(c, 0)); u64 n = arg(c, 1);
     u64 v = !m ? 0 : n >> 16 ? proc_locked(m, (char *)n, 0) : proc_locked(m, NULL, (u32)n);
+    if (!v && m && opt_on(OPT_API_ERRORS)) api_absent(m->name, n >> 16 ? (char *)n : NULL, (u16)n, n >> 16 ? 127 : 182);
     if (!v && m && opt_on(OPT_MISSING)) missing_symbol("GetProcAddress", m->name, n >> 16 ? (char *)n : NULL, (u16)n, module_at(*((u64 *)c->r[RSP])));
     if (!v && n >> 16) log_api("GetProcAddress %s.%s: không có", m ? m->name : "?", (char *)n);
     return v ? v : fail(c, !m ? 126 : n >> 16 ? 127 : 182);

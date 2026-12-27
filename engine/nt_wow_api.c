@@ -1,6 +1,7 @@
 // Những hàm phải viết riêng cho mã 32 bit: hoặc bố cục khác hẳn bản 64 bit, hoặc liên quan tới module và ngoại lệ 32 bit.
 #include "nt_wow.h"
 #include "nt_thieu.h"
+#define set_err(c, e) api_set_error((c), (e))
 #include <strings.h>
 #include <unistd.h>
 
@@ -173,12 +174,13 @@ S(GetModuleFileNameW) { return file_name(c, a, true, out); }
 S(GetProcAddress) {
     u32 at = wow_proc(a[0] ? a[0] : wow_modules->base, a[1] >> 16 ? PTR(char, a[1]) : NULL, a[1]);
     if (!at) {
-        if (opt_on(OPT_MISSING)) {
+        if (opt_on(OPT_MISSING) || opt_on(OPT_API_ERRORS)) {
             u32 h = a[0] ? a[0] : wow_modules->base;
             Mod32 *m = wow_module_at(h), *caller = wow_module_at(a[-1]);
             Module *b = m ? NULL : module_at(h), from = {0};
             if (caller) memcpy(from.name, caller->name, sizeof from.name);
-            if (m || b) missing_symbol("GetProcAddress", m ? m->name : b->name,
+            if ((m || b) && opt_on(OPT_API_ERRORS)) api_absent(m ? m->name : b->name, a[1] >> 16 ? PTR(char,a[1]) : NULL, (u16)a[1], 127);
+            if ((m || b) && opt_on(OPT_MISSING)) missing_symbol("GetProcAddress", m ? m->name : b->name,
                 a[1] >> 16 ? PTR(char,a[1]) : NULL, (u16)a[1], caller ? &from : NULL);
         }
         set_err(c, 127);

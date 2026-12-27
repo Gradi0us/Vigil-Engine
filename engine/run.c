@@ -1,5 +1,5 @@
 // Vòng chạy, gọi qua lại giữa mã Windows và mã C, và trạng thái luồng.
-#include "nt.h"
+#include "nt_thieu.h"
 #include "frame_log.h"
 #include <strings.h>
 #include <signal.h>
@@ -23,6 +23,7 @@ void die(const char *fmt, ...) {
     vfprintf(stderr, fmt, a);
     fputc('\n', stderr);
     va_end(a);
+    api_report();
     _exit(127);
 }
 
@@ -86,12 +87,17 @@ void native_call(Cpu *c, u32 k) {
         c->trap = 0xC0000096; raise(SIGILL);
         die("HLT tại rip %#lx", (long)c->rip);
     }
+    bool audit = opt_on(OPT_API_ERRORS);
+    if (!natives[k].fn && audit) api_error(natives[k].dll,natives[k].name,127);
     if (!natives[k].fn) die("chưa có hàm %s.%s, bị gọi từ %#lx", natives[k].dll, natives[k].name, (long)*(u64 *)c->r[RSP]);
     c->native++;
     atomic_store_explicit(&c->in_api, 1, memory_order_release);
     bool show = traced(k);
     if (show) fprintf(stderr, "[%u] %s.%s(%lx, %lx, %lx, %lx)\n", self->id, natives[k].dll, natives[k].name, (long)c->r[RCX], (long)c->r[RDX], (long)c->r[R8], (long)c->r[R9]);
+    u64 stamp = audit ? api_error_stamp : 0;
+    u32 before = audit ? get_err(c) : 0;
     u64 v = fl_detail() ? fl_api(c, natives[k].fn, native_group(k)) : natives[k].fn(c); // rip vẫn ở cửa API trong lúc này: phần ngoại lệ dựa vào đó
+    if (audit) api_result(natives[k].dll,natives[k].name,v,stamp == api_error_stamp ? before : 0,get_err(c));
     if (show) fprintf(stderr, "[%u] %s = %lx\n", self->id, natives[k].name, (long)v);
     c->r[RAX] = v;
     c->rip = *(u64 *)c->r[RSP];

@@ -368,10 +368,11 @@ void *svc_read(const char *name, const char *field, u32 type, u32 *size) {
     return copy;
 }
 void svc_write(const char *name, const char *field, u32 type, const void *data, u32 size) {
-    reg_lock();
-    Key *k = svc_key(name, field != NULL);
+    reg_enter(true);
+    Key *k = log_error ? NULL : svc_key(name, field != NULL);
     if (field) val_set(k, field, type, data, size);
     else if (k) key_kill(k);
+    log_end();
     UNLOCK(reg_mu);
 }
 char *svc_names(void) {

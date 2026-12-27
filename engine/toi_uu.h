@@ -147,6 +147,7 @@ void optics_frame(OpticsAuto *a, double gpu_ms, bool generated, bool compiled);
     X(SYNC_CORE,   "nhip.nhan",    0, 1, "xếp luồng nặng của khung lên nhân lớn") \
     X(SYNC_BATCH,  "nhip.nop",     1, 1, "gộp các lần nộp lệnh nhỏ cho GPU") \
     X(SYNC_LOAD,   "nhip.tai",     0, 1, "lúc tải (không có khung mới mà vẫn có luồng nặng) vẫn giữ gợi ý hiệu năng, khỏi để máy hạ xung") \
+    X(API_ERRORS, "so.loi", 0, 0, "tổng hợp lỗi API vào VIGIL_LOI") \
     X(MISSING, "so.thieu", 0, 0, "ghi các hàm và giao diện còn thiếu vào VIGIL_THIEU") \
     X(SYNC_LEAD,   "nhip.tuchon",  0, 0, "nhạc trưởng tự bật thử từng công tắc và giữ cái làm khung ngắn đi") \
     X(CPU_MARK,    "cpu.danhdau",  0, 0, "nới thứ tự đọc ghi theo Volatile Metadata của PE x64") \

@@ -170,6 +170,16 @@ fi
 # Hai khách dùng chung ổ C riêng của từng máy chạy, không làm bẩn bài khác.
 if coi exe || coi w32; then
     if command -v i686-w64-mingw32-gcc >/dev/null; then
+        if i686-w64-mingw32-gcc -std=gnu11 -O2 -Wall -Wextra -DPROBE32 tests/r18.c -o "$T/r18-32.exe"; then
+            for k in x64 arm64; do
+                [ "$k" = x64 ] && R=$X || R=$A
+                err32="$(cd "$T" && pwd)/r18-32.$k.tsv"
+                rm -f "$err32"
+                VIGIL_LOI="$err32" VIGIL_OPT=so.loi=1 timeout 30 $R "$T/r18-32.exe" &&
+                    awk -F '\t' 'tolower($1)=="kernel32.dll!vigilabsentr18" && $2==127 && $3==2 {n++} END {exit n!=1}' "$err32" &&
+                    ok "R18 sổ WOW64 $k" || no "R18 sổ WOW64 $k"
+            done
+        else no "dựng R18 WOW64"; fi
         if i686-w64-mingw32-gcc -std=gnu11 -O2 -Wall -Wextra guest/wow_fs.c -ladvapi32 -o "$T/wow_fs32.exe" &&
            ${WCC:-x86_64-w64-mingw32-gcc} -std=gnu11 -O2 -Wall -Wextra guest/wow_fs.c -ladvapi32 -o "$T/wow_fs64.exe" &&
            printf '%s\n' '__declspec(dllexport) int probe(void) { return 32; }' |
@@ -212,6 +222,18 @@ else no "danhdau tạo bảng PE"; fi
 gcc -std=gnu11 -O2 -Wall -Wextra tests/msi_read.c nt_msi_goi.c -o "$T/msi_read" &&
     timeout 2 "$T/msi_read" && ok msi_read || no msi_read
 echo "== EXE tự kiểm"
+if x86_64-w64-mingw32-gcc -std=gnu11 -O2 -Wall -Wextra -static tests/r18.c -o "$T/r18.exe" -ladvapi32; then
+    for k in x64 arm64; do
+        [ "$k" = x64 ] && R=$X || R=$A
+        sandbox=$(mktemp -d "$VIGIL_ROOT-r18-$k.XXXXXX") || { no "R18 mktemp"; continue; }
+        VIGIL_ROOT="$sandbox" timeout 30 $R "$T/r18.exe" seed &&
+        VIGIL_ROOT="$sandbox" VIGIL_EP=reg-unplug,copy-unplug timeout 30 $R "$T/r18.exe" unplug &&
+        VIGIL_ROOT="$sandbox" VIGIL_EP=reg-ro,copy-ro timeout 30 $R "$T/r18.exe" ro &&
+        VIGIL_ROOT="$sandbox" timeout 30 $R "$T/r18.exe" verify &&
+        [ -z "$(find "$sandbox" -name '.vigil-*' -print -quit)" ] &&
+        ok "R18 giữ dữ liệu $k" || no "R18 giữ dữ liệu $k ($sandbox)"
+    done
+else no "dựng R18"; fi
 # Đổi tên một hàm nhập để chương trình dừng khi gọi cửa thiếu.
 python3 - "$G/thieu.exe" "$T/absent.exe" <<'PY' || no "tạo EXE thiếu hàm"
 from pathlib import Path
@@ -237,11 +259,26 @@ for k in x64 arm64; do
             $1 == "IOCTL" && $2 == "0x12345678" && $5+0 == 1 {e++}
             END {exit (bad || NR != 5 || !(a && b && c && d && e))}' "$book" &&
         ok "sổ đúng 5 dòng $k" || no "sổ đúng 5 dòng $k"
+    errors="$book.errors"
+    rm -f "$errors"
+    VIGIL_LOI="$errors" VIGIL_OPT=so.loi=0 timeout 30 $R "$G/thieu.exe" &&
+        [ ! -e "$errors" ] &&
+        VIGIL_LOI="$errors" VIGIL_OPT=so.loi=1 timeout 30 $R "$G/thieu.exe" &&
+        awk -F '\t' '
+            NF != 3 || seen[$1,$2]++ {bad=1}
+            $1 == "kernel32.dll!VigilAbsentA5" && $2 == 127 && $3 == 2 {a++}
+            $1 == "kernel32.dll!GetProcAddress" && $2 == 127 && $3 == 2 {b++}
+            $1 == "kernel32.dll!DeviceIoControl" && $2 == 1 && $3 == 1 {c++}
+            $1 == "ole32.dll!CoCreateInstance" && $2 == 2147746132 {d++}
+            END {exit (bad || !(a && b && c && d))}' "$errors" &&
+        ok "R18 sổ lỗi $k" || no "R18 sổ lỗi $k"
     crash="$book.crash"
     rm -f "$crash"
-    VIGIL_THIEU="$crash" VIGIL_OPT=so.thieu=1 timeout 30 $R "$T/absent.exe" 2>"$T/absent.$k.err"
+    rm -f "$crash.errors"
+    VIGIL_LOI="$crash.errors" VIGIL_THIEU="$crash" VIGIL_OPT='so.thieu=1;so.loi=1' timeout 30 $R "$T/absent.exe" 2>"$T/absent.$k.err"
     status=$?
     [ "$status" -ne 0 ] && [ "$status" -ne 124 ] &&
+        awk -F '\t' 'tolower($1) == "ole32.dll!xofreeunusedlibraries" && $2 == 127 && $3 == 1 {n++} END {exit n != 1}' "$crash.errors" &&
         awk -F '\t' '$1 == "import" && tolower($2) == "ole32.dll!xofreeunusedlibraries" && $3 == "absent.exe" {a++}
                      $1 == "IID" {b++} END {exit !(a == 1 && b == 1)}' "$crash" &&
         ok "giữ sổ khi gọi hàm nhập thiếu $k" || no "giữ sổ khi gọi hàm nhập thiếu $k"
@@ -266,6 +303,12 @@ TZ=UTC-7 self maywin81 81
 self maywin10 10
 for k in x64 arm64; do
     [ "$k" = x64 ] && R=$X || R=$A
+    timeout 30 $R "$G/that.exe" r18 > "$T/r18.$k.raw" &&
+        tr -d '\r' < "$T/r18.$k.raw" > "$T/r18.$k.txt" &&
+        awk '/^r18\./ {n++} /^r18.query.denied = 5 / {a++} /^r18.enum.denied = 5 / {b++}
+             /^r18.query.missing = 2 / {c++} /^r18.file.missing = 0 \| 2$/ {d++}
+             /^r18.read.invalid = 0 \| 6$/ {e++} END {exit !(n==8 && a && b && c && d && e)}' "$T/r18.$k.txt" &&
+        ok "R18 chỉ đọc $k" || no "R18 chỉ đọc $k"
     VIGIL_DLL='msvcp140=tat;d3d9=tat' timeout 120 $R "$G/maywin.exe" off &&
         ok "maywin off $k" || no "maywin off $k"
 done
