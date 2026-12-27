@@ -559,18 +559,67 @@ typedef struct { u32 zero, len, magic, pad; u64 text; } HStrRef;            // H
 enum { HSTR = 0x48535452, HREF = 0x48524546 };
 static const u16 *hs_text(u64 h, u32 *n) { static const u16 z[1]; if (!h) { *n = 0; return z; } HStr *s = (HStr *)h; if (s->magic == HREF) { *n = ((HStrRef *)h)->len; return (u16 *)((HStrRef *)h)->text; } *n = s->len; return s->text; }
 static u64 hs_new(const u16 *t, u32 n) { if (!n) return 0; HStr *s = malloc(sizeof(*s) + 2 * (size_t)n + 2); if (!s) return 0; atomic_init(&s->ref, 1); s->len = n; s->magic = HSTR; if (t) memcpy(s->text, t, 2 * (size_t)n); s->text[n] = 0; return (u64)s; }
-F(WindowsCreateString) { if (!arg(c, 2) || (!arg(c, 0) && U32(1))) return E_INVALIDARG; *P(u64, 2) = hs_new(P(u16, 0), U32(1)); return S_OK; }
+static u64 hs_result(u64 *out, const u16 *text, u32 n) {
+    if (!out) return E_INVALIDARG;
+    *out = hs_new(text, n);
+    return n && !*out ? E_OUTOFMEMORY : S_OK;
+}
+F(WindowsCreateString) {
+    if (!arg(c, 0) && U32(1)) return E_INVALIDARG;
+    return hs_result(P(u64, 2), P(u16, 0), U32(1));
+}
+static u64 hs_trim(Cpu *c, bool end) {
+    u32 n, count;
+    const u16 *s = hs_text(arg(c, 0), &n), *set = hs_text(arg(c, 1), &count);
+    if (!count || !arg(c, 2)) return E_INVALIDARG;
+    while (n) {
+        u16 ch = s[end ? n-1 : 0];
+        u32 i = 0;
+        while (i < count && set[i] != ch) i++;
+        if (i == count) break;
+        if (!end) s++;
+        n--;
+    }
+    return hs_result(P(u64, 2), s, n);
+}
+F(WindowsTrimStringStart) { return hs_trim(c, false); }
+F(WindowsTrimStringEnd) { return hs_trim(c, true); }
+F(WindowsReplaceString) {
+    u32 n, a, b;
+    const u16 *s = hs_text(arg(c, 0), &n), *from = hs_text(arg(c, 1), &a);
+    const u16 *to = hs_text(arg(c, 2), &b);
+    u64 *out = P(u64, 3);
+    if (!out || !a) return E_INVALIDARG;
+    u64 size = n;
+    for (u32 i = 0; a <= n-i;) {
+        if (memcmp(s+i, from, 2ull*a)) { i++; continue; }
+        size = size - a + b;
+        if (size > 0xffffffffu) return E_INVALIDARG;
+        i += a;
+    }
+    u64 hr = hs_result(out, NULL, (u32)size);
+    if (hr || !size) return hr;
+    u16 *p = ((HStr *)*out)->text;
+    for (u32 i = 0; i < n;) {
+        if (a <= n-i && !memcmp(s+i, from, 2ull*a)) {
+            memcpy(p, to, 2ull*b);
+            p += b;
+            i += a;
+        } else *p++ = s[i++];
+    }
+    return S_OK;
+}
 F(WindowsCreateStringReference) { HStrRef *r = P(HStrRef, 2); if (!r || !arg(c, 3) || (!arg(c, 0) && U32(1))) return E_INVALIDARG; if (U32(1) && P(u16, 0)[U32(1)]) return E_INVALIDARG; *r = (HStrRef){ 0, U32(1), HREF, 0, arg(c, 0) }; *P(u64, 3) = U32(1) ? (u64)r : 0; return S_OK; }
 F(WindowsDeleteString) { HStr *s = P(HStr, 0); if (s && s->magic == HSTR && atomic_fetch_sub(&s->ref, 1) == 1) { s->magic = 0; free(s); } return S_OK; }
-F(WindowsDuplicateString) { u32 n; if (!arg(c, 1)) return E_INVALIDARG; HStr *s = P(HStr, 0); if (!s) *P(u64, 1) = 0; else if (s->magic == HSTR) { atomic_fetch_add(&s->ref, 1); *P(u64, 1) = (u64)s; } else { const u16 *t = hs_text((u64)s, &n); *P(u64, 1) = hs_new(t, n); } return S_OK; }
+F(WindowsDuplicateString) { u32 n; if (!arg(c, 1)) return E_INVALIDARG; HStr *s = P(HStr, 0); if (!s) *P(u64, 1) = 0; else if (s->magic == HSTR) { atomic_fetch_add(&s->ref, 1); *P(u64, 1) = (u64)s; } else { const u16 *t = hs_text((u64)s, &n); return hs_result(P(u64, 1), t, n); } return S_OK; }
 F(WindowsGetStringLen) { u32 n; hs_text(arg(c, 0), &n); return n; }
 F(WindowsGetStringRawBuffer) { u32 n; const u16 *t = hs_text(arg(c, 0), &n); if (P(u32, 1)) *P(u32, 1) = n; return (u64)t; }
 F(WindowsIsStringEmpty) { u32 n; hs_text(arg(c, 0), &n); return !n; }
 F(WindowsStringHasEmbeddedNull) { u32 n, i = 0; const u16 *t = hs_text(arg(c, 0), &n); while (i < n && t[i]) i++; *P(u32, 1) = i < n; return S_OK; }
 F(WindowsCompareStringOrdinal) { u32 a, b, i = 0; const u16 *x = hs_text(arg(c, 0), &a), *y = hs_text(arg(c, 1), &b); while (i < a && i < b && x[i] == y[i]) i++; *P(i32, 2) = i < a && i < b ? x[i] < y[i] ? -1 : 1 : a == b ? 0 : a < b ? -1 : 1; return S_OK; }
-F(WindowsConcatString) { u32 a, b; const u16 *x = hs_text(arg(c, 0), &a), *y = hs_text(arg(c, 1), &b); u64 h = hs_new(NULL, a + b); if (h) { memcpy(((HStr *)h)->text, x, 2 * (size_t)a); memcpy(((HStr *)h)->text + a, y, 2 * (size_t)b); } *P(u64, 2) = h; return S_OK; }
-F(WindowsSubstring) { u32 n, i = U32(1); const u16 *t = hs_text(arg(c, 0), &n); if (i > n) return 0x8000000Bu; *P(u64, 2) = hs_new(t + i, n - i); return S_OK; }
-F(WindowsSubstringWithSpecifiedLength) { u32 n, i = U32(1), k = U32(2); const u16 *t = hs_text(arg(c, 0), &n); if (i > n || k > n - i) return 0x8000000Bu; *P(u64, 3) = hs_new(t + i, k); return S_OK; }
+F(WindowsConcatString) { u32 a, b; const u16 *x = hs_text(arg(c, 0), &a), *y = hs_text(arg(c, 1), &b); if (!arg(c, 2) || a + b < a) return E_INVALIDARG; u64 h = hs_new(NULL, a + b); if (!h && a + b) return E_OUTOFMEMORY; if (h) { memcpy(((HStr *)h)->text, x, 2 * (size_t)a); memcpy(((HStr *)h)->text + a, y, 2 * (size_t)b); } *P(u64, 2) = h; return S_OK; }
+F(WindowsSubstring) { u32 n, i = U32(1); const u16 *t = hs_text(arg(c, 0), &n); if (i > n) return 0x8000000Bu; return hs_result(P(u64, 2), t + i, n - i); }
+F(WindowsSubstringWithSpecifiedLength) { u32 n, i = U32(1), k = U32(2); const u16 *t = hs_text(arg(c, 0), &n); if (i > n || k > n - i) return 0x8000000Bu; return hs_result(P(u64, 3), t + i, k); }
 F(WindowsPreallocateStringBuffer) { u32 n = U32(0); if (!n) { *P(u64, 1) = (u64)u""; *P(u64, 2) = 0; return S_OK; } HStr *s = (HStr *)hs_new(NULL, n); if (!s) return E_OUTOFMEMORY; *P(u64, 1) = (u64)s->text; *P(u64, 2) = (u64)s; return S_OK; }
 F(WindowsPromoteStringBuffer) { *P(u64, 1) = arg(c, 0); return S_OK; }
 F(WindowsDeleteStringBuffer) { return f_WindowsDeleteString(c); }
@@ -578,8 +627,13 @@ F(RoInitialize) { u32 mta = U32(0) == 1; if (com_init && mta != com_mta) return 
 F(RoUninitialize) { if (com_init) com_init--; return 0; }
 F(RoGetActivationFactory) { char n[256]; u32 k; const u16 *t = hs_text(arg(c, 0), &k); w2a(t, k, n, sizeof(n)); log_api("lớp WinRT %s chưa có", n); if (P(u64, 2)) *P(u64, 2) = 0; return REGDB_E_CLASSNOTREG; }
 F(RoActivateInstance) { if (P(u64, 1)) *P(u64, 1) = 0; return REGDB_E_CLASSNOTREG; }
-F(RoRegisterForApartmentShutdown) { if (P(u64, 2)) *P(u64, 2) = 1; return S_OK; }
-F(RoUnregisterForApartmentShutdown) { return S_OK; }
+F(RoRegisterForApartmentShutdown) {
+    if (P(u64, 1)) *P(u64, 1) = 0;
+    if (P(u64, 2)) *P(u64, 2) = 0;
+    log_api("WinRT: chưa hỗ trợ RoRegisterForApartmentShutdown");
+    return E_NOTIMPL;
+}
+F(RoUnregisterForApartmentShutdown) { log_api("WinRT: chưa hỗ trợ RoUnregisterForApartmentShutdown"); return E_NOTIMPL; }
 F(RoGetApartmentIdentifier) { *P(u64, 0) = com_mta ? 1 : self->id; return S_OK; }
 F(RoOriginateError) { return 1; }
 #define f_RoOriginateErrorW f_RoOriginateError
@@ -1082,7 +1136,7 @@ const Api api_com[] = {
     O(ReleaseStgMedium) O(RegisterDragDrop) O(RevokeDragDrop) O(DoDragDrop) O(OleFlushClipboard) O(OleSetClipboard) O(OleGetClipboard) O(OleIsCurrentClipboard) O(OleTranslateColor)
     O(PropVariantClear) O(FreePropVariantArray) O(PropVariantCopy)
     CB(WindowsCreateString) CB(WindowsCreateStringReference) CB(WindowsDeleteString) CB(WindowsDuplicateString) CB(WindowsGetStringLen) CB(WindowsGetStringRawBuffer) CB(WindowsIsStringEmpty)
-    CB(WindowsStringHasEmbeddedNull) CB(WindowsCompareStringOrdinal) CB(WindowsConcatString) CB(WindowsSubstring) CB(WindowsSubstringWithSpecifiedLength) CB(WindowsPreallocateStringBuffer)
+    CB(WindowsStringHasEmbeddedNull) CB(WindowsCompareStringOrdinal) CB(WindowsTrimStringStart) CB(WindowsTrimStringEnd) CB(WindowsReplaceString) CB(WindowsConcatString) CB(WindowsSubstring) CB(WindowsSubstringWithSpecifiedLength) CB(WindowsPreallocateStringBuffer)
     CB(WindowsPromoteStringBuffer) CB(WindowsDeleteStringBuffer) CB(RoInitialize) CB(RoUninitialize) CB(RoGetActivationFactory) CB(RoActivateInstance) CB(RoRegisterForApartmentShutdown)
     CB(RoUnregisterForApartmentShutdown) CB(RoGetApartmentIdentifier) CB(RoOriginateError) CB(RoOriginateErrorW) CB(RoOriginateLanguageException) CB(RoTransformError) CB(RoTransformErrorW)
     CB(RoGetErrorReportingFlags) CB(RoSetErrorReportingFlags) CB(RoCaptureErrorContext) CB(RoClearError) CB(SetRestrictedErrorInfo) CB(GetRestrictedErrorInfo)

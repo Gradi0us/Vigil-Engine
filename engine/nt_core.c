@@ -2792,6 +2792,12 @@ F(QueryInterruptTime) { *P(u64, 0) = tick_100ns(); return 0; }
 F(QueryUnbiasedInterruptTime) { *P(u64, 0) = mono_100ns(); return 1; }
 F(GetTickCount) { ASKED_TIME; return (u32)(tick_100ns() / 10000); }
 F(GetTickCount64) { ASKED_TIME; return tick_100ns() / 10000; }
+F(GetSystemTimeAdjustmentPrecise) {
+    if (!arg(c, 0) || !arg(c, 1) || !arg(c, 2)) return fail(c, E_PARAM);
+    *P(u64, 0) = *P(u64, 1) = 156250;
+    *P(u32, 2) = 1;
+    return 1;
+}
 F(GetSystemTimeAdjustment) { if (P(u32, 0)) *P(u32, 0) = 156250; if (P(u32, 1)) *P(u32, 1) = 156250; if (P(u32, 2)) *P(u32, 2) = 1; return 1; }
 
 static const char *const day_name[] = { "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
@@ -4980,7 +4986,7 @@ const Api api_core[] = {
     K(SetCurrentConsoleFontEx) K2(OutputDebugString) K(GetSystemTimeAsFileTime) K(GetSystemTimePreciseAsFileTime) K(GetSystemTime) K(GetLocalTime) K(SetSystemTime) K(SetLocalTime)
     K(FileTimeToSystemTime) K(SystemTimeToFileTime) K(FileTimeToLocalFileTime) K(LocalFileTimeToFileTime) K(SystemTimeToTzSpecificLocalTime) K(TzSpecificLocalTimeToSystemTime) K(CompareFileTime)
     K(FileTimeToDosDateTime) K(DosDateTimeToFileTime) K(GetTimeZoneInformation) K(GetTimeZoneInformationForYear) K(GetDynamicTimeZoneInformation) K(QueryPerformanceCounter)
-    K(QueryPerformanceFrequency) K(QueryInterruptTime) K(QueryUnbiasedInterruptTime) K(GetTickCount) K(GetTickCount64) K(GetSystemTimeAdjustment) K2(GetDateFormat) K2(GetTimeFormat) K(GetDateFormatEx)
+    K(QueryPerformanceFrequency) K(QueryInterruptTime) K(QueryUnbiasedInterruptTime) K(GetTickCount) K(GetTickCount64) K(GetSystemTimeAdjustment) K(GetSystemTimeAdjustmentPrecise) K2(GetDateFormat) K2(GetTimeFormat) K(GetDateFormatEx)
     K(GetTimeFormatEx) K2(GetEnvironmentVariable) K2(SetEnvironmentVariable) K(GetEnvironmentStrings) K(GetEnvironmentStringsA) K(GetEnvironmentStringsW) K2(FreeEnvironmentStrings)
     K2(ExpandEnvironmentStrings) K2(GetTempPath) K2(GetTempPath2) K2(GetTempFileName) K2(GetWindowsDirectory) K2(GetSystemWindowsDirectory) K2(GetSystemDirectory) K2(GetSystemWow64Directory)
     K2(GetComputerName) K2(GetComputerNameEx) K(ExitProcess) K(GetCurrentProcess) K(GetCurrentProcessId)

@@ -964,8 +964,9 @@ FN(_recalloc) {
 // Khối căn lề: ngay trước con trỏ cất địa chỉ gốc và cỡ
 typedef struct { void *raw; size_t size; } AlignHead;
 static void *al_alloc(size_t n, size_t al, size_t off) {
+    if (!al || (al & (al - 1)) || (off && off >= n)) { ERR = W_EINVAL; return NULL; }
     if (al < 16) al = 16;
-    if (al & (al - 1)) { ERR = W_EINVAL; return NULL; }
+    if (n > SIZE_MAX - al - sizeof(AlignHead)) { ERR = W_ENOMEM; return NULL; }
     char *raw = malloc(n + al + sizeof(AlignHead));
     if (!raw) { ERR = W_ENOMEM; return NULL; }
     u64 p = (((u64)raw + sizeof(AlignHead) + off + al - 1) & ~(u64)(al - 1)) - off;
@@ -989,10 +990,15 @@ static void *al_realloc(void *p, size_t n, size_t al, size_t off, bool zero) {
 FN(_aligned_malloc) { return (u64)al_alloc(arg(c, 0), arg(c, 1), 0); }
 FN(_aligned_free) { al_free(P(void, 0)); return 0; }
 FN(_aligned_realloc) { return (u64)al_realloc(P(void, 0), arg(c, 1), arg(c, 2), 0, false); }
-FN(_aligned_recalloc) { return (u64)al_realloc(P(void, 0), arg(c, 1) * arg(c, 2), arg(c, 3), 0, true); }
+static u64 al_recalloc(Cpu *c, size_t offset) {
+    u64 n;
+    if (__builtin_mul_overflow(arg(c, 1), arg(c, 2), &n)) { ERR = W_ENOMEM; return 0; }
+    return (u64)al_realloc(P(void, 0), n, arg(c, 3), offset, true);
+}
+FN(_aligned_recalloc) { return al_recalloc(c, 0); }
 FN(_aligned_offset_malloc) { return (u64)al_alloc(arg(c, 0), arg(c, 1), arg(c, 2)); }
 FN(_aligned_offset_realloc) { return (u64)al_realloc(P(void, 0), arg(c, 1), arg(c, 2), arg(c, 3), false); }
-FN(_aligned_offset_recalloc) { return (u64)al_realloc(P(void, 0), arg(c, 1) * arg(c, 2), arg(c, 3), arg(c, 4), true); }
+FN(_aligned_offset_recalloc) { return al_recalloc(c, arg(c, 4)); }
 FN(_aligned_msize) { return al_head(P(void, 0)).size; }
 FN(_heapchk) { return (u64)-2; }  // _HEAPOK
 FN(_heapwalk) { return (u64)-5; } // _HEAPEND

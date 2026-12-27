@@ -52,6 +52,7 @@ static VOID NTAPI on_serial(H q, H r, SIZE_T out, SIZE_T in, ULONG code) { // hÃ
     NTSTATUS st = S(ReqOutBuf, r, (SIZE_T)4, &p, NULL); if (NT_SUCCESS(st)) { if (X->order_n < 8) X->order[X->order_n++] = *p; *p = X->clash; } InterlockedDecrement((LONG *)&X->running); V(ReqCompleteInfo, r, st, (ULONG_PTR)4);
 }
 enum { RegRemove = 234, RegQuery = 235, RegQueryMulti = 237, RegSet = 241, RegSetMulti = 243 };
+#include "../../tests/r18_driver.inc"
 static void test_multi(H key) {
     UNICODE_STRING name, first, second, got;
     H src = NULL, dest = NULL, s = NULL;
@@ -91,6 +92,7 @@ static void self_test(void) {
     tests = first_bad = 0; H h, c, m, s; ATTR a = attr(NULL, device), b = attr(&file_type, device); PVOID p; SIZE_T n; UNICODE_STRING u, v; ULONG x;
     T(U(DrvWdm, drv) || 1); T(G(DrvWdm, drv)); T(X->magic == 0xABCD && G(ObjFromCtx, X) == device && !G(ObjCtx, device, &file_type));
     b.Cleanup = obj_cleanup; cleaned = 0; T(NT_SUCCESS(S(ObjCreate, &b, &h))); FileCtx *f = G(ObjCtx, h, &file_type); T(f && !f->opened); T(NT_SUCCESS(S(CollCreate, &a, &c)) && NT_SUCCESS(S(CollAdd, c, h)) && NT_SUCCESS(S(CollAdd, c, device)) && U(CollCount, c) == 2 && G(CollFirst, c) == h && G(CollLast, c) == device); V(CollRemove, c, h); T(U(CollCount, c) == 1 && G(CollItem, c, 0) == device); V(ObjDelete, h); T(cleaned == 1); V(ObjDelete, c);
+    test_r18_driver();
     T(NT_SUCCESS(S(MemCreate, &a, 512, 'fdmK', (SIZE_T)100, &m, &p)) && G(MemBuf, m, &n) == p && n == 100); T(NT_SUCCESS(S(MemIn, m, (SIZE_T)90, "0123456789", (SIZE_T)10)) && !memcmp((char *)p + 90, "0123456789", 10)); T(S(MemIn, m, (SIZE_T)91, "0123456789", (SIZE_T)10) == STATUS_BUFFER_TOO_SMALL); V(ObjDelete, m);
     T(NT_SUCCESS(S(LookCreate, NULL, (SIZE_T)64, 512, NULL, 'fdmK', &h)) && NT_SUCCESS(S(LookMem, h, &m)) && G(MemBuf, m, &n) && n == 64); V(ObjDelete, m); V(ObjDelete, h);
     RtlInitUnicodeString(&u, L"chuá»—i"); T(NT_SUCCESS(S(StrCreate, &u, &a, &s))); V(StrGet, s, &v); T(RtlEqualUnicodeString(&u, &v, FALSE)); V(ObjDelete, s);

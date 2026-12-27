@@ -151,9 +151,26 @@ static Memory *mem_make(WObj *parent, u64 attr, void *p, u64 size, u32 *st) { Me
 F(WdfMemoryCreate) { u32 st; if (!arg(c, 4)) return 0xC000000Du; Memory *m = mem_make(drv(), arg(c, 1), NULL, arg(c, 4), &st); if (m && P(u64, 6)) *P(u64, 6) = (u64)m->p; return out(c, 5, m, st); }
 F(WdfMemoryCreatePreallocated) { u32 st; if (!arg(c, 2) || !arg(c, 3)) return 0xC000000Du; return OUT(4, mem_make(drv(), arg(c, 1), P(void, 2), arg(c, 3), &st)); }
 F(WdfMemoryGetBuffer) { Memory *m = O(Memory, 1, O_MEMORY); if (P(u64, 2)) *P(u64, 2) = m->size; return (u64)m->p; }
-F(WdfMemoryAssignBuffer) { Memory *m = O(Memory, 1, O_MEMORY); if (m->mine) return ST_INVALID; m->p = P(void, 2); m->size = arg(c, 3); return 0; }
-F(WdfMemoryCopyToBuffer) { Memory *m = O(Memory, 1, O_MEMORY); u64 at = arg(c, 2), n = arg(c, 4); if (at > m->size || n > m->size - at) return TOO_SMALL; memcpy(P(void, 3), (u8 *)m->p + at, n); return 0; }
-F(WdfMemoryCopyFromBuffer) { Memory *m = O(Memory, 1, O_MEMORY); u64 at = arg(c, 2), n = arg(c, 4); if (at > m->size || n > m->size - at) return TOO_SMALL; memcpy((u8 *)m->p + at, P(void, 3), n); return 0; }
+F(WdfMemoryAssignBuffer) {
+    Memory *m = O(Memory, 1, O_MEMORY);
+    if (m->mine || !arg(c, 2) || !arg(c, 3)) return 0xC000000Du;
+    m->p = P(void, 2);
+    m->size = arg(c, 3);
+    return 0;
+}
+static u64 memory_copy(Cpu *c, bool write) {
+    Memory *m = O(Memory, 1, O_MEMORY);
+    u64 at = arg(c, 2), n = arg(c, 4);
+    if (!arg(c, 3) || !n) return 0xC000000Du;
+    if (at >= m->size) return write ? 0xC0000206u : TOO_SMALL;
+    if (n > m->size - at) return TOO_SMALL;
+    u8 *p = (u8 *)m->p + at;
+    if (write) memcpy(p, P(void, 3), n);
+    else memcpy(P(void, 3), p, n);
+    return 0;
+}
+F(WdfMemoryCopyToBuffer) { return memory_copy(c, false); }
+F(WdfMemoryCopyFromBuffer) { return memory_copy(c, true); }
 F(WdfLookasideListCreate) { u32 st; Look *l = obj_make(O_LOOKASIDE, sizeof *l, drv(), arg(c, 1), &st); if (l) { l->size = arg(c, 2); if (P(u8, 4)) { memcpy(l->attr, P(u8, 4), 0x38); l->has = true; } } return out(c, 6, l, st); }
 F(WdfMemoryCreateFromLookaside) { u32 st; Look *l = O(Look, 1, O_LOOKASIDE); return OUT(2, mem_make(&l->o, l->has ? (u64)l->attr : 0, NULL, l->size, &st)); }
 static Str *string_make(u64 attr, const void *src, u32 bytes, u32 *st) {

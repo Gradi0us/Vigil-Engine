@@ -960,7 +960,7 @@ F(PeekNamedPipe) { // dùng được cho cả ống không tên
 }
 F(SetNamedPipeHandleState) {
     File *f = (File *)handle_get(arg(c, 0), OBJ_FILE); if (!f) return 0;
-    if (f->pipe && P(u32, 1)) { u32 m = *P(u32, 1); if (m & 2 && !f->pipe->message) { obj_put(&f->o); return fail(c, E_PARAM); } f->pipe->read_message = m & 2; f->pipe->nowait = m & 1; }
+    if (f->pipe && P(u32, 1)) { u32 m = *P(u32, 1); if ((m & ~3u) || ((m & 2) && !f->pipe->message)) { obj_put(&f->o); return fail(c, E_PARAM); } f->pipe->read_message = m & 2; f->pipe->nowait = m & 1; }
     obj_put(&f->o); return 1;
 }
 static u64 pipe_state(Cpu *c, bool w) {
@@ -976,12 +976,13 @@ F(GetNamedPipeHandleStateA) { return pipe_state(c, false); }
 F(GetNamedPipeHandleStateW) { return pipe_state(c, true); }
 F(GetNamedPipeInfo) {
     File *f = (File *)handle_get(arg(c, 0), OBJ_FILE); if (!f) return 0;
-    Pipe *p = f->pipe; int type = f->type; obj_put(&f->o);
-    if (type != 3) return fail(c, E_HANDLE);
+    Pipe *p = f->pipe;
+    if (f->type != 3) { obj_put(&f->o); return fail(c, E_HANDLE); }
     if (P(u32, 1)) *P(u32, 1) = p ? (p->server ? 1u : 0) | (p->message ? 4u : 0) : 0;
     if (P(u32, 2)) *P(u32, 2) = p && p->out ? p->out : 4096;
     if (P(u32, 3)) *P(u32, 3) = p && p->in ? p->in : 4096;
     if (P(u32, 4)) *P(u32, 4) = p ? p->max : 1;
+    obj_put(&f->o);
     return 1;
 }
 static u64 peer(Cpu *c) {
