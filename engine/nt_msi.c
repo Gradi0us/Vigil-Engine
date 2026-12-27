@@ -6,6 +6,10 @@
 #include <sys/file.h>
 #include <stdarg.h>
 #define ARP "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\"
+#define MSI_INDEX "Software\\Vigil\\Installer\\"
+#define PRODUCTS MSI_INDEX "Products\\"
+enum { VIEW64 = 0x100, VIEW32 = 0x200 };
+extern char *reg_text_view(const char *, const char *, u32);
 #define EACH(t, name) for (MTable *t = ms_table(s->db, name); t; t = NULL)
 #define ROWS(t, i) for (int i = 0; i < t->rows; i++)
 #define C(j) cell(t, i, j)
@@ -38,7 +42,7 @@ typedef struct Undo {
     int kind;
     char *path, *name;
     MBlob old;
-    u32 type;
+    u32 type, view;
     u64 root;
     bool existed, key;
 } Undo;
@@ -56,7 +60,7 @@ typedef struct {
     Package *pkg;
     Property *props;
     Undo *undo;
-    u32 handle, ui;
+    u32 handle, ui, view;
     u64 window, button, bar;
     bool remove, reboot, active, failed, cached;
     FILE *log;
@@ -304,12 +308,32 @@ static bool guid(const char *s) {
     }
     return true;
 }
+// Chỉ mục dùng chung cho cả hai bản msiexec. Bản cũ chỉ lưu trong Uninstall.
+static u32 product_view(const char *code) {
+    char path[256];
+    snprintf(path, sizeof path, "2 " ARP "%s", code);
+    char *cache = reg_text_view(path, "LocalPackage", VIEW32);
+    if (!cache)
+        return VIEW64;
+    free(cache);
+    return VIEW32;
+}
+static char *product_text(const char *code, const char *name) {
+    char path[256];
+    snprintf(path, sizeof path, "2 " ARP "%s", code);
+    return reg_text_view(path, name, product_view(code));
+}
 static char *product_path(const char *code) {
     if (!guid(code))
         return NULL;
     char path[256];
-    snprintf(path, sizeof path, "2 " ARP "%s", code);
-    return reg_text(path, "LocalPackage");
+    snprintf(path, sizeof path, "2 " PRODUCTS "%s", code);
+    char *cache = reg_text(path, "LocalPackage");
+    return cache ? cache : product_text(code, "LocalPackage");
+}
+static u32 component_view(Session *s, const char *id) {
+    MTable *t = ms_table(s->db, "Component");
+    return (atoi(cell(t, lookup(t, id), 3)) & 256) ? VIEW64 : VIEW32;
 }
 static Session *session(Cpu *c, MHandle *h) {
     if (h->pkg->session)
@@ -320,6 +344,11 @@ static Session *session(Cpu *c, MHandle *h) {
         return NULL;
     p->session = s;
     s->db = &p->mem;
+    const char *platform = NZ(s->db->summary[7].text);
+    size_t len = strcspn(platform, "; \t");
+    s->view = ((len == 3 && !strncasecmp(platform, "x64", len)) ||
+               (len == 7 && !strncasecmp(platform, "Intel64", len)) ||
+               (len == 5 && !strncasecmp(platform, "Arm64", len))) ? VIEW64 : VIEW32;
     s->pkg = p;
     s->cpu = c;
     s->ui = atomic_load(&ui_level);
@@ -355,7 +384,7 @@ static Session *session(Cpu *c, MHandle *h) {
     if (old) {
         set(s, "Installed", "1");
         if (EQ(old, p->path)) {
-            char *src = reg_text(join(s, "2 " ARP "%s", prop(s, "ProductCode")), "InstallSource");
+            char *src = product_text(prop(s, "ProductCode"), "InstallSource");
             if (src)
                 set(s, "SourceDir", src);
             free(src);
@@ -487,12 +516,12 @@ static u32 change(Session *s, const char *win, MBlob data) {
     u->old = old;
     return write_bytes(host, data) ? 0 : 1603;
 }
-static u32 reg(Session *s, u64 root, const char *key, const char *name, u32 type, const void *value, u32 size) {
+static u32 reg(Session *s, u32 view, u64 root, const char *key, const char *name, u32 type, const void *value, u32 size) {
     Cpu *c = s->cpu;
     u64 h = 0;
     if (s->failed || !*key)
         return 1603;
-    u32 e = ADV("RegOpenKeyExA", root, (u64)key, 0, 0x2001f, (u64)&h);
+    u32 e = ADV("RegOpenKeyExA", root, (u64)key, 0, 0x2001f | view, (u64)&h);
     if (e && e != 2 && e != 3)
         return 1603;
     if (e && !value)
@@ -504,6 +533,7 @@ static u32 reg(Session *s, u64 root, const char *key, const char *name, u32 type
         return 8;
     }
     u->key = !e;
+    u->view = view;
     u->root = root;
     u->name = ms_copy(s->db, name);
     u32 n = 0;
@@ -529,7 +559,7 @@ static u32 reg(Session *s, u64 root, const char *key, const char *name, u32 type
             ADV("RegCloseKey", h);
             return 1603;
         }
-    } else if (ADV("RegCreateKeyExA", root, (u64)key, 0, 0, 0, 0x2001f, 0, (u64)&h, 0))
+    } else if (ADV("RegCreateKeyExA", root, (u64)key, 0, 0, 0, 0x2001f | view, 0, (u64)&h, 0))
         return 1603;
     e = value        ? ADV("RegSetValueExA", h, (u64)name, 0, type, (u64)value, size)
         : u->existed ? ADV("RegDeleteValueA", h, (u64)name)
@@ -537,17 +567,17 @@ static u32 reg(Session *s, u64 root, const char *key, const char *name, u32 type
     ADV("RegCloseKey", h);
     if (!value && !e) {
         u32 sub = 0, vals = 0;
-        if (!ADV("RegOpenKeyExA", root, (u64)key, 0, 0x20019, (u64)&h)) {
+        if (!ADV("RegOpenKeyExA", root, (u64)key, 0, 0x20019 | view, (u64)&h)) {
             bool empty =
                 !ADV("RegQueryInfoKeyA", h, 0, 0, 0, (u64)&sub, 0, 0, (u64)&vals, 0, 0, 0, 0) && !sub && !vals;
             ADV("RegCloseKey", h);
             if (empty)
-                ADV("RegDeleteKeyA", root, (u64)key);
+                ADV("RegDeleteKeyExA", root, (u64)key, view, 0);
         }
     }
     return e ? 1603 : 0;
 }
-static u32 registry(Session *s, int root, const char *key, const char *name, const char *value) {
+static u32 registry(Session *s, u32 view, int root, const char *key, const char *name, const char *value) {
     if (root == -1)
         root = *prop(s, "ALLUSERS") ? 2 : 1;
     if (root < 0 || root > 3)
@@ -574,7 +604,7 @@ static u32 registry(Session *s, int root, const char *key, const char *name, con
                     return 1603;
                 bytes[i / 2] = x;
             }
-            return reg(s, 0x80000000u + root, key, name, 3, bytes, k / 2);
+            return reg(s, view, 0x80000000u + root, key, name, 3, bytes, k / 2);
         } else if (*value == '#') {
             v = strtoul(value + 1, NULL, 10);
             type = 4;
@@ -582,7 +612,7 @@ static u32 registry(Session *s, int root, const char *key, const char *name, con
         data = type == 4 ? (void *)&v : (const void *)value;
         n = type == 4 ? 4 : strlen(value) + 1;
     }
-    return reg(s, 0x80000000u + root, key, name, type, data, n);
+    return reg(s, view, 0x80000000u + root, key, name, type, data, n);
 }
 
 static void finish(Session *,bool);
@@ -628,15 +658,18 @@ static void finish(Session *s, bool rollback) {
             break;
         case REG_CHANGE:
             if (u->existed) {
-                if (!ADV("RegCreateKeyExA", u->root, (u64)u->path, 0, 0, 0, 0x2001f, 0, (u64)&h, 0)) {
+                if (!ADV("RegCreateKeyExA", u->root, (u64)u->path, 0, 0, 0, 0x2001f | u->view, 0, (u64)&h, 0)) {
                     if (ADV("RegSetValueExA", h, (u64)u->name, 0, u->type, (u64)u->old.data, u->old.size))
                         message(s, u->path, 1603);
                     ADV("RegCloseKey", h);
                 }
             } else {
-                ADV("RegDeleteKeyValueA", u->root, (u64)u->path, (u64)u->name);
+                if (!ADV("RegOpenKeyExA", u->root, (u64)u->path, 0, 0x2001f | u->view, (u64)&h)) {
+                    ADV("RegDeleteValueA", h, (u64)u->name);
+                    ADV("RegCloseKey", h);
+                }
                 if (!u->key)
-                    ADV("RegDeleteKeyA", u->root, (u64)u->path);
+                    ADV("RegDeleteKeyExA", u->root, (u64)u->path, u->view, 0);
             }
             break;
         case ENV_CHANGE:
@@ -922,7 +955,8 @@ static u32 publish(Session *s) {
         s->cached = true;
     }
     TRY(membership(s,"Upgrades",prop(s,"UpgradeCode"),NULL));
-    TRY(registry(s,2,key,"Language",s->remove?NULL:prop(s,"ProductLanguage")));
+    TRY(registry(s, VIEW64, 2, join(s, PRODUCTS "%s", code), "LocalPackage", s->remove ? NULL : cache));
+    TRY(registry(s,s->view,2,key,"Language",s->remove?NULL:prop(s,"ProductLanguage")));
     const char *names[] = {"DisplayName",     "DisplayVersion",   "Publisher",    "LocalPackage",
                            "UninstallString", "WindowsInstaller", "InstallSource"};
     const char *values[] = {prop(s, "ProductName"),
@@ -933,7 +967,7 @@ static u32 publish(Session *s) {
                             "#1",
                             prop(s, "SourceDir")};
     for (size_t i = 0; i < sizeof names / sizeof *names; i++)
-        TRY(registry(s, 2, key, names[i], s->remove ? NULL : values[i]));
+        TRY(registry(s, s->view, 2, key, names[i], s->remove ? NULL : values[i]));
     return 0;
 }
 static u32 custom(Session *s, const char *action) {
@@ -1056,7 +1090,7 @@ static u32 migrate_features(Session *s) {
             if (!guid(id)) continue;
             u64 h = 0;
             const char *key = join(s, ARP "%s", id);
-            if (ADV("RegOpenKeyExA", 0x80000002u, (u64)key, 0, 0x20019, (u64)&h)) continue;
+            if (ADV("RegOpenKeyExA", 0x80000002u, (u64)key, 0, 0x20019 | product_view(id), (u64)&h)) continue;
             EACH(f,"Feature") ROWS(f,j) {
                 const char *name = cell(f,j,0), *state = join(s,"&%s",name);
                 if (*prop(s,state)) continue;
@@ -1161,7 +1195,8 @@ static u32 action_run(Session *s, const char *action) {
             int root = atoi(cell(r, j, 1));
             if (root < 0 || root > 3)
                 return 1603;
-            char *v = reg_text(join(s, "%d %s", root, format(s, cell(r, j, 2), NULL)), cell(r, j, 3));
+            u32 view = (atoi(cell(r, j, 4)) & 16) ? VIEW64 : VIEW32;
+            char *v = reg_text_view(join(s, "%d %s", root, format(s, cell(r, j, 2), NULL)), cell(r, j, 3), view);
             if (v)
                 set(s, C(0), v);
             free(v);
@@ -1225,14 +1260,14 @@ static u32 action_run(Session *s, const char *action) {
                 const char *name = format(s, C(3), NULL);
                 if (EQ(name, "+") || EQ(name, "*") || EQ(name, "-"))
                     name = "";
-                TRY(registry(s, atoi(C(1)), format(s, C(2), NULL), name, del ? NULL : format(s, C(4), NULL)));
+                TRY(registry(s, component_view(s, C(5)), atoi(C(1)), format(s, C(2), NULL), name, del ? NULL : format(s, C(4), NULL)));
             }
         }
         if (!del && IS("RemoveRegistryValues")) {
             EACH(t, "RemoveRegistry")
             ROWS(t, i)
             if (component(s, C(4)))
-                TRY(registry(s, atoi(C(1)), format(s, C(2), NULL), format(s, C(3), NULL), NULL));
+                TRY(registry(s, component_view(s, C(4)), atoi(C(1)), format(s, C(2), NULL), format(s, C(3), NULL), NULL));
         }
         return 0;
     }
@@ -1298,7 +1333,7 @@ static u32 action_run(Session *s, const char *action) {
                         value = join(s, "%.*s%s", (int)(a && left[a - 1] == ';' ? a - 1 : a), left,
                                      *right == ';' ? right + 1 : right);
                 }
-                TRY(registry(s, system ? 2 : 1,
+                TRY(registry(s, s->view, system ? 2 : 1,
                              system ? "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment"
                                     : "Environment",
                              name, value));
@@ -1324,7 +1359,7 @@ static u32 action_run(Session *s, const char *action) {
         const char *names[] = {"RegOwner","RegCompany","ProductID"};
         for (int k = 0; k < 3; k++) {
             const char *v = prop(s, fields[k]);
-            if (del || *v) TRY(reg(s,0x80000002u,key,names[k],1,del ? NULL : v,del ? 0 : strlen(v)+1));
+            if (del || *v) TRY(reg(s,s->view,0x80000002u,key,names[k],1,del ? NULL : v,del ? 0 : strlen(v)+1));
         }
         return 0;
     }
@@ -1334,7 +1369,7 @@ static u32 action_run(Session *s, const char *action) {
         if (del == IS("UnpublishFeatures")) {
             EACH(t, "Feature")
             ROWS(t, i)
-            TRY(registry(s, 2, join(s, ARP "%s", prop(s, "ProductCode")), join(s, "Feature.%s", C(0)),
+            TRY(registry(s, s->view, 2, join(s, ARP "%s", prop(s, "ProductCode")), join(s, "Feature.%s", C(0)),
                          del                ? NULL
                          : feature(s, C(0)) ? "#3"
                                             : "#2"));
@@ -1658,9 +1693,7 @@ AW(MsiGetProductInfo) {
     if (!path)
         return 1605;
     free(path);
-    char key[256];
-    snprintf(key, sizeof key, "2 " ARP "%s", code);
-    char *v = reg_text(key, EQ(name, "InstalledProductName") || EQ(name, "ProductName") ? "DisplayName"
+    char *v = product_text(code, EQ(name, "InstalledProductName") || EQ(name, "ProductName") ? "DisplayName"
                             : EQ(name, "VersionString")                                 ? "DisplayVersion"
                                                                                         : name);
     if (!v)
@@ -1789,7 +1822,7 @@ AW(MsiQueryFeatureState) {
     u32 state = 0, size = 4;
     snprintf(key, sizeof key, ARP "%s", code);
     snprintf(value, sizeof value, "Feature.%s", name);
-    return ADV("RegGetValueA", 0x80000002, (u64)key, (u64)value, 16, 0, (u64)&state, (u64)&size) ? (u64)-1 : state;
+    return ADV("RegGetValueA", 0x80000002, (u64)key, (u64)value, 16 | (product_view(code) << 8), 0, (u64)&state, (u64)&size) ? (u64)-1 : state;
 }
 u64 ms_get_mode(u32 handle,u32 mode) {
     HOLD(h,handle,SESSION);

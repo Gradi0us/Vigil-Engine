@@ -15,6 +15,18 @@ static int total, bad;
     } while (0)
 static Octet bytes[65536];
 static const char key[] = "Software\\VigilG4Test";
+static const char uninstall[] = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\" SAMPLE_CODE;
+static int machine_value(const char *path, const char *name, REGSAM view, const char *expected) {
+    HKEY h;
+    char buf[128] = {0};
+    DWORD n = sizeof buf;
+    LONG e = RegOpenKeyExA(HKEY_LOCAL_MACHINE, path, 0, KEY_READ | view, &h);
+    if (!e) {
+        e = RegGetValueA(h, NULL, name, RRF_RT_REG_SZ, NULL, buf, &n);
+        RegCloseKey(h);
+    }
+    return expected ? !e && !strcmp(buf, expected) : e == ERROR_FILE_NOT_FOUND;
+}
 static int content(const char *path, const char *wanted) {
     char buf[32] = {0};
     FILE *f = fopen(path, "rb");
@@ -124,11 +136,16 @@ int main(void) {
     MsiSetInternalUI(INSTALLUILEVEL_NONE, NULL);
     T(MsiInstallProductA(path, "FAIL=1") == 1603);
     T(missing(file) && missing(link) && missing(dir) && value(NULL));
+    T(MsiQueryProductStateA(SAMPLE_CODE) == INSTALLSTATE_UNKNOWN);
+    T(machine_value(key, "Test", KEY_WOW64_32KEY, NULL));
     T(!MsiInstallProductA(path, "USERNAME=TestUser"));
-    DWORD bytesOwner = sizeof pid;
-    T(!RegGetValueA(HKEY_LOCAL_MACHINE,
-        "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\" SAMPLE_CODE,
-        "RegOwner", RRF_RT_REG_SZ, NULL, pid, &bytesOwner) && !strcmp(pid,"TestUser"));
+    T(machine_value(uninstall, "RegOwner", 0, sizeof(void *) == 4 ? "TestUser" : NULL));
+    T(machine_value(uninstall, "RegOwner", KEY_WOW64_32KEY, "TestUser"));
+    T(machine_value(uninstall, "RegOwner", KEY_WOW64_64KEY, NULL));
+    T(machine_value(key, "Test", KEY_WOW64_32KEY, "Vigil G4"));
+    T(machine_value(key, "Test", KEY_WOW64_64KEY, NULL));
+    cap = sizeof pid;
+    T(!MsiGetProductInfoA(SAMPLE_CODE, "InstalledProductName", pid, &cap) && !strcmp(pid, "Vigil G4"));
     T(content(file, "hello"));
     T(value("Vigil G4"));
     T(MsiQueryProductStateA(SAMPLE_CODE) == INSTALLSTATE_DEFAULT);
@@ -146,9 +163,13 @@ int main(void) {
     T(content(file, "old") && value("old") && !missing(link));
     T(execute("f", path) == 0);
     T(content(file, "hello"));
+    T(machine_value(key, "Test", KEY_WOW64_32KEY, "Vigil G4"));
+    T(machine_value(key, "Test", KEY_WOW64_64KEY, NULL));
     T(DeleteFileA(path));
     T(execute("x", SAMPLE_CODE) == 0);
     T(missing(file) && missing(link) && missing(dir) && value(NULL));
+    T(machine_value(key, "Test", KEY_WOW64_32KEY, NULL));
+    T(machine_value(uninstall, "RegOwner", KEY_WOW64_32KEY, NULL));
     T(MsiQueryProductStateA(SAMPLE_CODE) == INSTALLSTATE_UNKNOWN);
     T(execute("x", SAMPLE_CODE) == 1605);
     printf("msi: %d phép thử, %d sai\n", total, bad);

@@ -506,11 +506,15 @@ AW(SHDeleteKey) { return reg_delete(c, w, true, 0); }
 AW(SHDeleteEmptyKey) { return reg_delete(c, w, false, 0); }
 
 // Cho phần khác của engine: path là "2 SOFTWARE\\..." (số là hive), trả chữ UTF-8, người gọi free. NULL nếu không có
-char *reg_text(const char *path, const char *name) {
+char *reg_text_view(const char *path, const char *name, u32 sam) {
+    char wow[PMAX];
     char *r = NULL; reg_lock(); Key *k = path[0] == '0' ? NULL : &hive[path[0] - '0'], *alt = NULL;
     if (!k) { k = hkcr; alt = hkcr_user; }
-    if ((k = walk2(k, &alt, path + 2))) { Val *v = find2(k, alt, name); if (v && is_text(v->type)) { char *t = w2a_dup((u16 *)v->data, (i64)wnlen((u16 *)v->data, v->size / 2)); r = v->type == REG_EXPAND_SZ ? env_expand(t) : strdup(t); free(t); } }
+    if ((k = walk2(k, &alt, wow_path(k, path + 2, sam, wow, sizeof wow)))) { Val *v = find2(k, alt, name); if (v && is_text(v->type)) { char *t = w2a_dup((u16 *)v->data, (i64)wnlen((u16 *)v->data, v->size / 2)); r = v->type == REG_EXPAND_SZ ? env_expand(t) : strdup(t); free(t); } }
     UNLOCK(reg_mu); return r;
+}
+char *reg_text(const char *path, const char *name) {
+    return reg_text_view(path, name, 0x100);
 }
 
 // ---- ntdll ----
