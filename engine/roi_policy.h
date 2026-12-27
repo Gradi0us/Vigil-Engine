@@ -78,3 +78,45 @@ static inline bool roi_usable(RoiPolicy *p, uint64_t ticket, uint64_t now_us,
     if (p->generation != generation || !roi_timely(p, now_us)) roi_invalidate(p);
     return tile_valid && ticket && ticket == p->ticket && p->ready;
 }
+
+enum { ROI_TILE=256, ROI_HALO=8, ROI_CORE=ROI_TILE-2*ROI_HALO, ROI_MIN_SCORE=8 };
+typedef struct { uint32_t x,y,score; } RoiTile;
+typedef struct {
+    uint32_t samples, gpu_us, total_us, peak_us;
+    bool verified;
+} RoiCost;
+
+// Chi phí cùng bộ lọc và kích thước. Dùng đỉnh đã đo để giới hạn số ô.
+static inline unsigned npu_capacity(const RoiCost *cost,uint32_t budget_us,unsigned slots) {
+    if (!cost || !cost->verified || cost->samples<12 || !cost->total_us ||
+        cost->peak_us<cost->total_us || (uint64_t)cost->total_us*ROI_TILE*ROI_TILE >=
+            (uint64_t)cost->gpu_us*ROI_CORE*ROI_CORE) return 0;
+    if (budget_us>ROI_PERIOD_US) budget_us=ROI_PERIOD_US;
+    unsigned cap=budget_us/cost->peak_us;
+    return cap<slots ? cap : slots;
+}
+
+static inline unsigned npu_plan(const RoiCost *cost, uint32_t budget_us,
+                                uint32_t w, uint32_t h, const uint32_t *scores,
+                                unsigned count, RoiTile *out, unsigned slots) {
+    unsigned cap=npu_capacity(cost,budget_us,slots);
+    if (!cap || !w || !h || w>16384 || h>16384 || !scores || !out) return 0;
+    unsigned nx=(w+ROI_CORE-1)/ROI_CORE, ny=(h+ROI_CORE-1)/ROI_CORE;
+    if (count!=nx*ny) return 0;
+    unsigned used=0;
+    for (unsigned i=0;i<count;i++) {
+        uint32_t x=i%nx*ROI_CORE,y=i/nx*ROI_CORE;
+        if (scores[i]<ROI_MIN_SCORE || scores[i]>255) continue;
+        // Ô cuối có thể rất nhỏ, chỉ tính phần GPU tiết kiệm được.
+        uint32_t dx=w-x<ROI_CORE?w-x:ROI_CORE,dy=h-y<ROI_CORE?h-y:ROI_CORE;
+        if ((uint64_t)cost->gpu_us*dx*dy <= (uint64_t)cost->total_us*ROI_TILE*ROI_TILE) continue;
+        unsigned j=used;
+        while (j && scores[i]>out[j-1].score) {
+            if (j<cap) out[j]=out[j-1];
+            --j;
+        }
+        if (j<cap) out[j]=(RoiTile){x,y,scores[i]};
+        if (used<cap) ++used;
+    }
+    return used;
+}

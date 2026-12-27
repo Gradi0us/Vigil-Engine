@@ -26,6 +26,7 @@ typedef struct {
     int (*Model_identifyInputsAndOutputs)(void *, uint32_t, const uint32_t *, uint32_t, const uint32_t *);
     int (*Model_finish)(void *);
     int (*Model_getSupportedOperationsForDevices)(const void *, const void *const *, uint32_t, bool *);
+    int (*Model_getSupportedOperations)(void *, bool *, uint32_t);
     int (*Compilation_create)(void *, void **);
     int (*Compilation_createForDevices)(void *, const void *const *, uint32_t, void **);
     int (*Compilation_finish)(void *);
@@ -83,7 +84,7 @@ static int load_api(Driver *d, NpuBackend *b) {
         }
     }
     if (d->neuron) {
-        NEED(Compilation_create);
+        NEED(Model_getSupportedOperations); NEED(Compilation_create);
     } else {
         NEED(getDeviceCount); NEED(getDevice); NEED(Device_getName); NEED(Device_getType);
         NEED(Model_getSupportedOperationsForDevices); NEED(Compilation_createForDevices);
@@ -186,6 +187,22 @@ static int operand(Driver *d, uint32_t *id, int type, uint32_t rank, const uint3
            (data && d->Model_setOperandValue(d->model,*id,data,bytes));
 }
 
+static int compile_checked(Driver *d,uint32_t count) {
+    bool supported[96]={0};
+    const void *devices[]={d->device};
+    if(!count || count>96) return NPU_INVALID;
+    int rc=d->neuron ? d->Model_getSupportedOperations(d->model,supported,count)
+                     : d->Model_getSupportedOperationsForDevices(d->model,devices,1,supported);
+    if(rc) return NPU_UNAVAILABLE;
+    for(unsigned i=0;i<count;i++) if(!supported[i]) return NPU_UNAVAILABLE;
+    double start=now_ms();
+    rc=d->neuron ? d->Compilation_create(d->model,&d->comp)
+                 : d->Compilation_createForDevices(d->model,devices,1,&d->comp);
+    if(!rc) rc=d->Compilation_finish(d->comp);
+    d->compile_ms=now_ms()-start;
+    return rc ? NPU_DRIVER : 0;
+}
+
 #include "npu_filters.inc"
 
 static uint32_t elements(const NpuGraph *g,int output) {
@@ -231,20 +248,7 @@ static int compile_graph(Driver *d, const NpuGraph *g) {
     }
     if (d->Model_identifyInputsAndOutputs(d->model,1,&input,1,&x) || d->Model_finish(d->model))
         return NPU_DRIVER;
-    double start = now_ms();
-    if (d->neuron) {
-        if (d->Compilation_create(d->model,&d->comp)) return NPU_DRIVER;
-    } else {
-        const void *devices[] = {d->device};
-        bool supported[3] = {0};
-        if (d->Model_getSupportedOperationsForDevices(d->model,devices,1,supported) ||
-            !supported[0] || (g->upscale && (!supported[1] || !supported[2]))) return NPU_UNAVAILABLE;
-        start = now_ms();
-        if (d->Compilation_createForDevices(d->model,devices,1,&d->comp)) return NPU_DRIVER;
-    }
-    int rc = d->Compilation_finish(d->comp);
-    d->compile_ms = now_ms()-start;
-    return rc ? NPU_DRIVER : 0;
+    return compile_checked(d,g->upscale ? 3 : 1);
 }
 
 int npu_build(Npu **out, const NpuBackend *backend, const NpuGraph *g) {

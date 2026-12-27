@@ -1,6 +1,4 @@
-// Signed quantized NHWC. -128 encodes black and 127 encodes white.
-// Fixed analytic weights, not a learned super-resolution model. Scales for
-// subtraction deliberately saturate both ends of the smoothstep parameter.
+// NHWC có dấu, đen -128, trắng 127. Hệ số giải tích, không phải mạng đã học.
 typedef struct {
     int8_t phases[12][27], taps[5][3][27];
     int32_t bias[12];
@@ -35,8 +33,7 @@ static uint32_t qconv(Filter *f,QuantParams *p,uint32_t input,int k,int c,
                c,1,RGB_SCALE,-128);
 }
 static uint32_t qoptics(Filter *f,QuantParams *p) {
-    // 65:18:18:5 is the nearest unity-sum signed-byte kernel to
-    // (1-t)^2, t(1-t), t(1-t), t^2 at t=.2171875.
+    // Tổng 106 giữ nguyên màu phẳng sau lượng tử hóa bốn pha.
     for(int phase=0;phase<4;phase++) for(int c=0;c<3;c++) {
         int dx=phase&1?1:-1,dy=phase&2?3:-3;
         int8_t *w=p->phases[3*phase+c];
@@ -59,8 +56,7 @@ static uint32_t qbinary(Filter *f,int opid,uint32_t x,uint32_t y,int c,float sca
 #define QPAIR(t,x,y,c,s,z) qbinary(f,ANEURALNETWORKS_##t,x,y,c,s,z)
 #define QUNIT(t,x,y,c) QPAIR(t,x,y,c,RGB_SCALE,-128)
 static uint32_t qsmooth(Filter *f,uint32_t span,float a,float b) {
-    // Quantizing span-a with range [0,b-a] clamps in the subtraction.
-    // Requantize by 1/(b-a) to restore normalized values.
+    // Phép trừ bão hòa ở [0,b-a], sau đó chuẩn hóa về [0,1].
     uint32_t t=QPAIR(SUB,span,qconstant(f,a),1,(b-a)/255,-128);
     t=QUNIT(MUL,t,qconstant(f,1/(b-a)),1);
     uint32_t sq=QUNIT(MUL,t,t,1);
@@ -93,8 +89,7 @@ static uint32_t qrcas(Filter *f,QuantParams *p,float gain) {
     end=QUNIT(SUB,qconstant(f,1),end,1);
     weight=QUNIT(MUL,weight,end,1);
     weight=QPAIR(MUL,weight,qconstant(f,gain),1,1.4f*RGB_SCALE,-128);
-    // Project the signed luma high-pass in one convolution to avoid
-    // accumulating rounding error across four intermediate sums.
+    // Gộp bốn hiệu độ sáng để chỉ làm tròn một lần.
     static const int8_t kernel[27]={
         0,0,0, -9,-30,-3, 0,0,0,
         -9,-30,-3, 36,120,12, -9,-30,-3,
