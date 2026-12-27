@@ -168,6 +168,8 @@ engine/nhip_man.h
 engine/npu.c
 engine/npu.h
 engine/npu_android.inc
+engine/npu_filter_test.inc
+engine/npu_filters.inc
 engine/npu_gpu.inc
 engine/npu_spv.inc
 engine/nt.h
