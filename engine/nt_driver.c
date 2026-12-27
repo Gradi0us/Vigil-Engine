@@ -44,13 +44,32 @@ typedef struct Hold { struct Hold *next; u64 h; Obj *o; } Hold;
 typedef struct { pthread_mutex_t mu, tx; pthread_cond_t cv; pthread_t reader; int fd; u32 id; bool dead, closing; Wait *w; Hold *held; File *f; } Conn;
 
 static bool conn_send(Conn *k, DrvReq r, const void *in, const void *out) {
-    size_t more = r.nin + (r.flags & DRV_OUT ? r.nout : 0); u8 *b = malloc(sizeof r + more); if (!b) return false;
-    r.magic = DRV_MAGIC; memcpy(b, &r, sizeof r);
-    if (r.nin) memcpy(b + sizeof r, in, r.nin);
-    if (r.flags & DRV_OUT && r.nout) memcpy(b + sizeof r + r.nin, out, r.nout);
-    pthread_mutex_lock(&k->tx); bool ok = io_all(k->fd, b, sizeof r + more, true); pthread_mutex_unlock(&k->tx);
-    free(b);
-    if (!ok) shutdown(k->fd, SHUT_RDWR); // luồng đọc sẽ thấy và báo cho mọi yêu cầu
+    // conn_call đã đăng ký Wait. Không cấp phát bản sao cả gói ở đây:
+    // nếu thiếu bộ nhớ trước khi gửi, luồng đọc sẽ không bao giờ nhận được trả lời.
+    r.magic = DRV_MAGIC;
+    struct iovec vec[3] = {{ &r, sizeof r }};
+    struct msghdr msg = { .msg_iov = vec, .msg_iovlen = 1 };
+    if (r.nin) vec[msg.msg_iovlen++] = (struct iovec){ (void *)in, r.nin };
+    if ((r.flags & DRV_OUT) && r.nout) vec[msg.msg_iovlen++] = (struct iovec){ (void *)out, r.nout };
+    pthread_mutex_lock(&k->tx);
+    while (msg.msg_iovlen) {
+        ssize_t sent = sendmsg(k->fd, &msg, MSG_NOSIGNAL);
+        if (sent < 0 && errno == EINTR) continue;
+        if (sent <= 0) break;
+        size_t n = (size_t)sent;
+        while (msg.msg_iovlen && n >= msg.msg_iov->iov_len) {
+            n -= msg.msg_iov->iov_len;
+            msg.msg_iov++;
+            msg.msg_iovlen--;
+        }
+        if (n) {
+            msg.msg_iov->iov_base = (u8 *)msg.msg_iov->iov_base + n;
+            msg.msg_iov->iov_len -= n;
+        }
+    }
+    bool ok = !msg.msg_iovlen;
+    if (!ok) shutdown(k->fd, SHUT_RDWR); // gói dở dang: dừng trước khi luồng khác ghi tiếp
+    pthread_mutex_unlock(&k->tx);
     return ok;
 }
 static void wait_put(Wait *w) { if (!--w->refs) { if (w->pending) obj_put(w->q.thread); free(w); } } // đang giữ mu
@@ -192,8 +211,14 @@ u64 driver_open(const char *name, u32 access, u32 *err) {
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &(struct timeval){ 30, 0 }, sizeof(struct timeval));
     Conn *k = calloc(1, sizeof *k); pthread_condattr_t ca; if (!k) { close(fd); *err = 8; return 0; }
     pthread_mutex_init(&k->mu, NULL); pthread_mutex_init(&k->tx, NULL); pthread_condattr_init(&ca); pthread_condattr_setclock(&ca, CLOCK_MONOTONIC); pthread_cond_init(&k->cv, &ca);
+    pthread_condattr_destroy(&ca);
     k->fd = fd; pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 256 << 10);
-    if (pthread_create(&k->reader, &at, conn_reader, k)) { close(fd); free(k); *err = 8; return 0; }
+    int rc = pthread_create(&k->reader, &at, conn_reader, k);
+    pthread_attr_destroy(&at);
+    if (rc) {
+        pthread_cond_destroy(&k->cv); pthread_mutex_destroy(&k->tx); pthread_mutex_destroy(&k->mu);
+        close(fd); free(k); *err = 8; return 0;
+    }
     u64 info;
     u32 st = conn_call(k, (DrvReq){ .major = IRP_CREATE, .nin = (u32)strlen(name), .access = access, .share = 7 }, name, NULL, &info, NULL, mono_ms() + 30000);
     if (st >> 30 == 3 || st >> 30 == 2) { log_api("mở %s: driver trả %08x", name, st); conn_free(k); *err = nt_to_win(st); if (!*err) *err = 31; return 0; }
