@@ -143,7 +143,7 @@ enum { ROOT = 1000, CR_NODE = 13, CR_PTR = 3, CR_SMALL = 0x1A, CR_NOVAL = 0x25, 
 static Dev *node(u32 h) { devs_init(); return h - 1 < (u32)dev_n ? &devs[h - 1] : NULL; }
 AW(CM_Locate_DevNode) { SARG(id, 1, 300); if (!P(u32, 0)) return CR_PTR; if (!id || !*id || !strcasecmp(id, "HTREE\\ROOT\\0")) { *P(u32, 0) = ROOT; return 0; } devs_init(); for (int i = 0; i < dev_n; i++) if (!strcasecmp(devs[i].id, id)) { *P(u32, 0) = (u32)i + 1; return 0; } return strchr(id, '\\') ? CR_NODE : CR_BADID; }
 F(CM_Get_Parent) { if (!P(u32, 0)) return CR_PTR; if (!node(U32(1))) return CR_NODE; *P(u32, 0) = ROOT; return 0; } F(CM_Get_Child) { devs_init(); if (!P(u32, 0)) return CR_PTR; if (U32(1) != ROOT || !dev_n) return CR_NODE; *P(u32, 0) = 1; return 0; } F(CM_Get_Sibling) { if (!P(u32, 0)) return CR_PTR; if (!node(U32(1)) || !node(U32(1) + 1)) return CR_NODE; *P(u32, 0) = U32(1) + 1; return 0; }
-F(CM_Get_DevNode_Status) { if (!P(u32, 0) || !P(u32, 1)) return CR_PTR; if (U32(2) != ROOT && !node(U32(2))) return CR_NODE; *P(u32, 0) = 0x0180000A; *P(u32, 1) = 0; return 0; } // có driver, đã khởi động
+F(CM_Get_DevNode_Status) { if (U32(3)) return CR_BADFLAG; if (!P(u32, 0) || !P(u32, 1)) return CR_PTR; if (U32(2) != ROOT && !node(U32(2))) return CR_NODE; *P(u32, 0) = 0x0180000A; *P(u32, 1) = 0; return 0; } // có driver, đã khởi động
 static const char *node_id(u32 h) { Dev *d = node(h); return h == ROOT ? "HTREE\\ROOT\\0" : d ? d->id : NULL; }
 F(CM_Get_Device_ID_Size) { const char *s = node_id(U32(1)); if (!P(u32, 0)) return CR_PTR; if (!s) { *P(u32, 0) = 0; return CR_NODE; } *P(u32, 0) = (u32)strlen(s); return 0; } AW(CM_Get_Device_ID) { const char *s = node_id(U32(0)); if (!s) return CR_NODE; return str_put(arg(c, 1), U32(2), s, w) <= U32(2) ? 0 : CR_SMALL; }
 static u64 node_prop(Cpu *c, bool w) { Dev *d = node(U32(0)); char t[500]; u32 num = 0, *len = P(u32, 4); if (!d) return CR_NODE; if (!len) return CR_PTR; if (!U32(1) || U32(1) > 0x25) return 0x35; u32 ty = dev_prop(d, U32(1) - 1, t, sizeof t, &num); if (!ty) return CR_NOVAL; if (P(u32, 2)) *P(u32, 2) = ty; u32 cap = *len, n = prop_out(ty, t, num, P(void, 3), cap, w); *len = n; return P(void, 3) && cap >= n ? 0 : CR_SMALL; }
@@ -298,7 +298,7 @@ F(pSetupStringTableDuplicate) { STab *t = P(STab, 0), *n = st_new(t->ex); for (u
 // ======== \\.\PhysicalDriveN, \\.\C:, \\.\MountPointManager và DeviceIoControl ========
 enum { D_DISK = 1, D_VOL, D_MOUNT };
 static u32 disk_io(File *f, int op, u32 code, u64 off, const void *in, u32 nin, void *out, u32 nout, u64 *info, const DevIo *q);
-static const DevOps disk_ops = { disk_io, NULL, NULL };
+const DevOps nhan2_disk_ops = { disk_io, NULL, NULL };
 // tên đã bỏ \\.\ hay \\?\. *err khác 0: tên này là của mình nhưng không mở được. Trả 0 và *err = 0: không biết tên này
 static int device_kind(const char *n, bool raw, u32 *err) {
     static const struct { const char *name; int kind; } fixed[] = { { "PhysicalDrive0", D_DISK }, { "GLOBALROOT\\Device\\Harddisk0\\DR0", D_DISK }, { "GLOBALROOT\\Device\\Harddisk0\\Partition0", D_DISK }, { "GLOBALROOT\\Device\\Harddisk0\\Partition1", D_VOL }, { "GLOBALROOT\\Device\\HarddiskVolume1", D_VOL }, { "HarddiskVolume1", D_VOL },
@@ -321,7 +321,7 @@ u64 nhan2_device_open(const char *name, u32 access, u32 *err) {
     if (driver_open) { u64 h = driver_open(name, access, err); if (h || *err) return h; }
     int kind = device_kind(name + 4, name[2] == '?', err); if (!kind) return 0;
     if (access & 0x40000000u && kind != D_MOUNT) { *err = 5; return 0; } // ghi thẳng vào đĩa: từ chối như với người dùng thường
-    Obj *o = dev_obj(&disk_ops, (void *)(intptr_t)kind, access, kind == D_MOUNT ? 2 : 1); u64 h = handle_new(o); if (!h) { obj_put(o); *err = 8; } return h;
+    Obj *o = dev_obj(&nhan2_disk_ops, (void *)(intptr_t)kind, access, kind == D_MOUNT ? 2 : 1); u64 h = handle_new(o); if (!h) { obj_put(o); *err = 8; } return h;
 }
 static u32 give(const void *p, u32 n, void *out, u32 cap, u32 *got) { u32 k = n < cap ? n : cap; if (!out || !cap) return 122; memcpy(out, p, k); *got = k; return n > cap ? 234 : 0; }
 static u32 file_ioctl(File *f, u32 code, const void *in, u32 nin, void *out, u32 nout, u32 *got) {
@@ -375,10 +375,19 @@ static u32 disk_ioctl(int kind, u32 code, const void *in, u32 nin, void *out, u3
     case 0x7400C: wr4(b, 1); wr4(b + 4, SIGNATURE); wr8(b + 8, PART_AT); wr8(b + 16, part); wr4(b + 28, 1); b[32] = 7; return give(b, 40, out, nout, got); // DRIVE_LAYOUT
     case 0x700F0: wr4(b, 16); return give(b, 16, out, nout, got); // GET_DISK_ATTRIBUTES: đang bật, ghi được
     case 0x70024: case 0x2D4800: case 0x74800: case 0x2D0800: return 0; // IS_WRITABLE, CHECK_VERIFY
-    case 0x2D1080: wr4(b, 7); wr4(b + 8, kind == D_VOL ? 1 : 0); return give(b, 12, out, nout, got); // GET_DEVICE_NUMBER
+    case 0x2D1080: // STORAGE_DEVICE_NUMBER cố định: thiếu chỗ thì không trả từng phần.
+        if (nout < 12) return 122;
+        wr4(b, 7); wr4(b + 8, kind == D_VOL ? 1 : 0); return give(b, 12, out, nout, got);
     case 0x2D0C14: wr4(b, 8); return give(b, 8, out, nout, got); // GET_HOTPLUG_INFO: không tháo được
     case 0x560000: if (kind != D_VOL) return 1; wr4(b, 1); wr8(b + 16, PART_AT); wr8(b + 24, part); return give(b, 32, out, nout, got); // VOLUME_DISK_EXTENTS
-    case 0x4D0008: { static const char *const name[] = { "", "\\Device\\Harddisk0\\DR0", "\\Device\\HarddiskVolume1" }; u16 t[40]; u32 n = (u32)a2w(name[kind], -1, t, 40); wr2(b, (u16)(n * 2)); memcpy(b + 2, t, n * 2); return give(b, 2 + n * 2, out, nout, got); } // MOUNTDEV_QUERY_DEVICE_NAME
+    case 0x4D0008: { // MOUNTDEV_QUERY_DEVICE_NAME: khi thiếu tên, chỉ trả phần đầu.
+        static const char *const name[] = { "", "\\Device\\Harddisk0\\DR0", "\\Device\\HarddiskVolume1" };
+        if (nout < 4) return kind == D_VOL ? 87 : 122;
+        u16 t[40]; u32 n = (u32)a2w(name[kind], -1, t, 40);
+        wr2(b, (u16)(n * 2)); memcpy(b + 2, t, n * 2);
+        if (nout < 2 + n * 2) nout = kind == D_VOL ? 2 : 4;
+        return give(b, 2 + n * 2, out, nout, got);
+    }
     case 0x90064: if (kind != D_VOL) return 1; wr8(b, 0x56494749); wr8(b + 8, total / SECTOR); wr8(b + 16, total / 4096); wr8(b + 24, z.used_free / 4096); wr4(b + 40, SECTOR); wr4(b + 44, 4096); wr4(b + 48, 1024); return give(b, 96, out, nout, got); // GET_NTFS_VOLUME_DATA
     case 0x90028: return kind == D_VOL ? 0 : 1; // IS_VOLUME_MOUNTED
     case 0x90018: case 0x9001C: case 0x90020: return kind == D_VOL ? 5 : 1; // khóa, mở khóa, tháo ổ

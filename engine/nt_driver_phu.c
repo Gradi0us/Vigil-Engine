@@ -73,8 +73,6 @@ F(IoCreateSynchronizationEvent) { c->r[R11] = 1; return f_NamedEvent(c); }
 F(KeSetCoalescableTimer) { return K(KeSetTimerEx, arg(c, 0), arg(c, 1), (u64)U32(2), arg(c, 4)); }
 F(KePulseEvent) { i32 old = event_signal(P(void, 0), 1); event_signal(P(void, 0), 0); return (u64)(i64)old; }
 F(KeExpandKernelStackAndCallout) { call(arg(c, 0), arg(c, 1)); return 0; }
-F(KeGetProcessorIndexFromNumber) { const u16 *p = P(u16, 0); return p[0] ? 0xffffffffu : (u64)*(const u8 *)(p + 1); }
-F(KeGetProcessorNumberFromIndex) { u8 *o = P(u8, 1); if (U32(0) >= (u32)sysconf(_SC_NPROCESSORS_CONF)) return 0xC000000Du; memset(o, 0, 4); o[2] = (u8)U32(0); return 0; }
 F(ExInterlockedAddUlong) { return atomic_fetch_add(P(_Atomic u32, 0), U32(1)); }
 F(ExInterlockedAddLargeInteger) { return atomic_fetch_add(P(_Atomic u64, 0), arg(c, 1)); }
 F(ExAcquireRundownProtectionEx) { for (u32 n = U32(1), i = 0; i < n; i++) if (!(K(ExAcquireRundownProtection, arg(c, 0)) & 0xff)) { while (i--) K(ExReleaseRundownProtection, arg(c, 0)); return 0; } return 1; }
@@ -100,7 +98,7 @@ const Api kernel_phu[] = {
     D(KeInitializeDeviceQueue) D(KeInsertDeviceQueue) D(KeInsertByKeyDeviceQueue) D(KeRemoveDeviceQueue) D(KeRemoveByKeyDeviceQueue) D(KeRemoveEntryDeviceQueue) D(IoStartPacket) D(IoStartNextPacket) D(IoStartNextPacketByKey) AS(IoSetStartIoAttributes, PhuZero)
     D(IoInitializeTimer) D(IoStartTimer) D(IoStopTimer) D(IoInitializeWorkItem) AS(IoUninitializeWorkItem, PhuZero) { "ntoskrnl", "IoSizeofWorkItem", f_WorkSize, NULL }, D(IoSetCompletionRoutineEx) D(IoIsWdmVersionAvailable) D(IoCreateFile) D(IoGetStackLimits) D(IoCreateNotificationEvent) D(IoCreateSynchronizationEvent)
     AS(IoAllocateErrorLogEntry, PhuZero) AS(IoWriteErrorLogEntry, PhuZero) AS(IoFreeErrorLogEntry, PhuZero) AS(IoGetTopLevelIrp, PhuZero) AS(IoSetTopLevelIrp, PhuZero) AS(PsIsSystemThread, PhuOne) AS(IoIsSystemThread, PhuOne)
-    D(KeSetCoalescableTimer) D(KePulseEvent) D(KeExpandKernelStackAndCallout) D(KeGetProcessorIndexFromNumber) D(KeGetProcessorNumberFromIndex) AS(KeGetCurrentNodeNumber, PhuZero) AS(KeQueryHighestNodeNumber, PhuZero)
+    D(KeSetCoalescableTimer) D(KePulseEvent) D(KeExpandKernelStackAndCallout) AS(KeGetCurrentNodeNumber, PhuZero) AS(KeQueryHighestNodeNumber, PhuZero)
     AS(KeSaveExtendedProcessorState, PhuZero) AS(KeRestoreExtendedProcessorState, PhuZero) AS(KeSaveFloatingPointState, PhuZero) AS(KeRestoreFloatingPointState, PhuZero) AS(KeRegisterBugCheckCallback, PhuZero) AS(KeDeregisterBugCheckCallback, PhuZero) AS(KeRegisterBugCheckReasonCallback, PhuZero) AS(KeDeregisterBugCheckReasonCallback, PhuZero)
     D(ExInterlockedAddUlong) D(ExInterlockedAddLargeInteger) D(ExAcquireRundownProtectionEx) D(ExReleaseRundownProtectionEx) D(ExInitializeLookasideListEx) D(ExDeleteLookasideListEx) D(ExAllocatePoolWithQuota)
     D(MmAllocateNonCachedMemory) D(MmFreeNonCachedMemory) D(MmSizeOfMdl) AS(MmAllocateContiguousMemory, PhuNoPages) AS(MmAllocateContiguousMemorySpecifyCache, PhuNoPages) AS(MmFreeContiguousMemory, PhuZero) AS(MmFreeContiguousMemorySpecifyCache, PhuZero) AS(MmAllocatePagesForMdl, PhuNoPages) AS(MmAllocatePagesForMdlEx, PhuNoPages) AS(MmFreePagesFromMdl, PhuZero)

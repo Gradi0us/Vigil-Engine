@@ -51,6 +51,42 @@ static VOID NTAPI on_serial(H q, H r, SIZE_T out, SIZE_T in, ULONG code) { // h�
     PULONG p; LARGE_INTEGER t; t.QuadPart = -30000; (void)q; (void)out; (void)in; (void)code; if (InterlockedIncrement((LONG *)&X->running) != 1) X->clash++; KeDelayExecutionThread(KernelMode, FALSE, &t);
     NTSTATUS st = S(ReqOutBuf, r, (SIZE_T)4, &p, NULL); if (NT_SUCCESS(st)) { if (X->order_n < 8) X->order[X->order_n++] = *p; *p = X->clash; } InterlockedDecrement((LONG *)&X->running); V(ReqCompleteInfo, r, st, (ULONG_PTR)4);
 }
+enum { RegRemove = 234, RegQuery = 235, RegQueryMulti = 237, RegSet = 241, RegSetMulti = 243 };
+static void test_multi(H key) {
+    UNICODE_STRING name, first, second, got;
+    H src = NULL, dest = NULL, s = NULL;
+    WCHAR raw[64]; ULONG bytes = 0, type = 0;
+    const WCHAR expected[] = L"chuỗi\0\u03a9\0";
+    const WCHAR malformed[] = L"A\0\0B\0";
+    RtlInitUnicodeString(&name, L"VigilMulti");
+    RtlInitUnicodeString(&first, L"chuỗi");
+    RtlInitUnicodeString(&second, L"\u03a9");
+    T(NT_SUCCESS(S(CollCreate, NULL, &src)));
+    if (!src) return;
+    T(S(RegSetMulti, key, &name, src) == STATUS_INVALID_PARAMETER);
+    ATTR a = attr(NULL, src);
+    T(NT_SUCCESS(S(StrCreate, &first, &a, &s)) && NT_SUCCESS(S(CollAdd, src, s)));
+    T(NT_SUCCESS(S(StrCreate, &second, &a, &s)) && NT_SUCCESS(S(CollAdd, src, s)));
+    T(NT_SUCCESS(S(RegSetMulti, key, &name, src)));
+    V(ObjDelete, src);
+    T(NT_SUCCESS(S(RegQuery, key, &name, (ULONG)sizeof raw, raw, &bytes, &type)) &&
+        type == REG_MULTI_SZ && bytes == sizeof expected && !memcmp(raw, expected, sizeof expected));
+    T(NT_SUCCESS(S(CollCreate, NULL, &dest)));
+    if (!dest) return;
+    a = attr(NULL, dest); a.Cleanup = obj_cleanup; cleaned = 0;
+    T(NT_SUCCESS(S(RegQueryMulti, key, &name, &a, dest)) && U(CollCount, dest) == 2);
+    if (U(CollCount, dest) == 2) {
+        V(StrGet, G(CollFirst, dest), &got); T(RtlEqualUnicodeString(&got, &first, FALSE));
+        V(StrGet, G(CollLast, dest), &got); T(RtlEqualUnicodeString(&got, &second, FALSE));
+    }
+    T(NT_SUCCESS(S(RegSetU, key, &name, 42)));
+    T(S(RegQueryMulti, key, &name, &a, dest) == STATUS_OBJECT_TYPE_MISMATCH && U(CollCount, dest) == 2);
+    T(NT_SUCCESS(S(RegSet, key, &name, REG_MULTI_SZ, (ULONG)sizeof malformed, malformed)));
+    T(!NT_SUCCESS(S(RegQueryMulti, key, &name, &a, dest)) && U(CollCount, dest) == 2);
+    T(NT_SUCCESS(S(RegRemove, key, &name)));
+    T(S(RegQueryMulti, key, &name, NULL, dest) == STATUS_OBJECT_NAME_NOT_FOUND);
+    cleaned = 0; V(ObjDelete, dest); T(cleaned == 2);
+}
 static void self_test(void) {
     tests = first_bad = 0; H h, c, m, s; ATTR a = attr(NULL, device), b = attr(&file_type, device); PVOID p; SIZE_T n; UNICODE_STRING u, v; ULONG x;
     T(U(DrvWdm, drv) || 1); T(G(DrvWdm, drv)); T(X->magic == 0xABCD && G(ObjFromCtx, X) == device && !G(ObjCtx, device, &file_type));
@@ -60,9 +96,10 @@ static void self_test(void) {
     RtlInitUnicodeString(&u, L"chuỗi"); T(NT_SUCCESS(S(StrCreate, &u, &a, &s))); V(StrGet, s, &v); T(RtlEqualUnicodeString(&u, &v, FALSE)); V(ObjDelete, s);
     T(NT_SUCCESS(S(SpinCreate, &a, &h))); V(SpinAcquire, h); T(KeGetCurrentIrql() == DISPATCH_LEVEL); V(SpinRelease, h); T(KeGetCurrentIrql() == PASSIVE_LEVEL); V(ObjDelete, h);
     LONGLONG t = -10000; T(NT_SUCCESS(S(WaitCreate, &a, &h)) && S(WaitAcquire, h, NULL) == 0 && S(WaitAcquire, h, &t) == STATUS_TIMEOUT); V(WaitRelease, h); T(S(WaitAcquire, h, &t) == 0); V(WaitRelease, h); V(ObjDelete, h);
-    RtlInitUnicodeString(&u, L"Lan"); T(NT_SUCCESS(S(DrvParams, drv, KEY_ALL_ACCESS, NULL, &h)) && NT_SUCCESS(S(RegSetU, h, &u, 1234)) && NT_SUCCESS(S(RegQueryU, h, &u, &x)) && x == 1234); V(RegClose, h);
+    RtlInitUnicodeString(&u, L"Lan"); T(NT_SUCCESS(S(DrvParams, drv, KEY_ALL_ACCESS, NULL, &h)) && NT_SUCCESS(S(RegSetU, h, &u, 1234)) && NT_SUCCESS(S(RegQueryU, h, &u, &x)) && x == 1234); test_multi(h); V(RegClose, h);
     T(S(DmaCreate, device, NULL, NULL, &h) == STATUS_NOT_SUPPORTED); // DMA: chưa có thì trả lỗi rõ
 }
+static H held;
 static VOID NTAPI on_control(H q, H r, SIZE_T out, SIZE_T in, ULONG code) {
     PUCHAR a = NULL, b = NULL; SIZE_T na = 0, nb = 0; NTSTATUS st = STATUS_SUCCESS; (void)q; ((ReqCtx *)G(ObjCtx, r, &req_type))->serial = 0x77;
     switch (code) {
@@ -70,6 +107,24 @@ static VOID NTAPI on_control(H q, H r, SIZE_T out, SIZE_T in, ULONG code) {
     case M_OUT: { H m; if (NT_SUCCESS(st = S(ReqInBuf, r, (SIZE_T)4, &a, NULL)) && NT_SUCCESS(st = S(ReqOutMem, r, &m))) { b = G(MemBuf, m, &nb); for (SIZE_T i = 0; i < nb; i++) b[i] = (UCHAR)(a[0] + i); V(ReqCompleteInfo, r, st, (ULONG_PTR)out); return; } break; }
     case M_NEITHER: st = S(ReqInBuf, r, (SIZE_T)1, &a, NULL); break; // INVALID_DEVICE_REQUEST theo tài liệu
     case M_PEND: st = S(ReqForward, r, X->pend); if (NT_SUCCESS(st)) return; break;
+    case MA(20, METHOD_BUFFERED): { // giữ tham chiếu thứ hai qua lần hủy ở luồng khác
+        H first = NULL;
+        if (held) { st = STATUS_INVALID_DEVICE_STATE; break; }
+        if (NT_SUCCESS(st = S(QFind, X->pend, NULL, NULL, NULL, &first))) {
+            st = S(QFind, X->pend, first, NULL, NULL, &held);
+            V(ObjDeref, first, NULL, 0, NULL);
+        }
+        break;
+    }
+    case MA(21, METHOD_BUFFERED): {
+        H found = NULL;
+        if (!held) { st = STATUS_INVALID_DEVICE_STATE; break; }
+        st = S(QFound, X->pend, held, &found);
+        V(ObjDeref, held, NULL, 0, NULL); held = NULL;
+        if (NT_SUCCESS(st)) V(ReqComplete, found, STATUS_UNSUCCESSFUL);
+        st = st == STATUS_NOT_FOUND && !found ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+        break;
+    }
     case M_KICK: { H o; if (NT_SUCCESS(st = S(QNext, X->pend, &o)) && NT_SUCCESS(st = S(ReqInBuf, r, (SIZE_T)4, &a, NULL)) && NT_SUCCESS(st = S(ReqOutBuf, o, (SIZE_T)4, &b, NULL))) { *(ULONG *)b = *(ULONG *)a; V(ReqCompleteInfo, o, STATUS_SUCCESS, (ULONG_PTR)4); } break; }
     case M_TIMER: if (NT_SUCCESS(st = S(ReqInBuf, r, (SIZE_T)4, &a, NULL))) { LONGLONG t = -10000LL * *(ULONG *)a; X->timer_req = r; U(TimerStart, X->timer, t); return; } break;
     case M_WORK: X->work_req = r; V(WorkEnqueue, X->work); return;
