@@ -6,6 +6,8 @@
 #include "ram_dot.h"
 #include "ram_mau.h"
 #include "ram_cpu.h"
+#include "../ram_v3.h"
+#include "ram_v3.h"
 _Atomic u8 vg_opt[OPT_COUNT];
 #include <errno.h>
 #include <stdlib.h>
@@ -143,6 +145,7 @@ int main(int argc, char **argv) {
         !wave_busy(total, pg, 250, 0, 0, 2049) ||
         wave_busy(total * 2, pg, 250, 129, 0, 0)) return 52;
     if (!wave_simulation()) return 54;
+    if (!ram_v3_test()) return 94;
     u64 record[] = {11, 42, wave_check(11, 42)};
     if (!wave_valid(11, total, record) || wave_valid(12, total, record) || wave_valid(11, 41, record)) return 55;
     record[1]++;

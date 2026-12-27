@@ -292,6 +292,19 @@ void ram_guest(RamInfo *o) {
     }
 }
 static void page_report(FILE *out) {
+    if (opt_on(OPT_RAM_PROBE) || opt_on(OPT_RAM_LEARN) || opt_on(OPT_RAM_CLUSTER)) {
+        flockfile(out);
+        fprintf(out, "mem.odia probe_us[<100,<300,<1000,<3000,<10000,>=10000]=");
+        for (int i = 0; i < 6; i++)
+            fprintf(out, "%s%llu", i ? "," : "", (unsigned long long)ram_pages.probe[i]);
+        fprintf(out, " skip=%llu first_touch_s[<5,<30,>=30]=%llu,%llu,%llu repeat_fast=%llu deferred=%llu ahead[request,hit,miss]=%llu,%llu,%llu\n",
+                (unsigned long long)ram_pages.probe_skip, (unsigned long long)ram_pages.revisit[0],
+                (unsigned long long)ram_pages.revisit[1], (unsigned long long)ram_pages.revisit[2],
+                (unsigned long long)ram_pages.repeat_fast, (unsigned long long)ram_pages.deferred,
+                (unsigned long long)ram_pages.ahead_sent, (unsigned long long)ram_pages.ahead_hit,
+                (unsigned long long)ram_pages.ahead_miss);
+        funlockfile(out);
+    }
     if (!ram_limit() && !opt_on(OPT_MEM_PAGE) && !opt_on(OPT_MEM_CACHE) && !opt_on(OPT_MEM_QUOTA) && !opt_on(OPT_MEM_WASTE)) return;
     RamInfo s; ram_info(&s);
     const double m = 1048576.;

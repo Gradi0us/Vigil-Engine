@@ -38,6 +38,7 @@ typedef struct { u64 total, avail, swap_total, swap_free, rss, swap, anon, file,
 typedef struct {
     _Atomic u64 used, cached, mapped, hits, misses, reads, writes, backs, limit, quota, fresh, rewrite, hot;
     _Atomic u64 waste[3];
+    _Atomic u64 probe[6], probe_skip, revisit[3], repeat_fast, deferred, ahead_sent, ahead_hit, ahead_miss;
     _Atomic bool exhausted;
 } RamPageStats;
 extern RamPageStats ram_pages;
