@@ -190,7 +190,7 @@ static void *disk_main(void *unused UNUSED) {
     ram_wave.disk_tid = (int)syscall(SYS_gettid);
     char p[600]; int map = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC); u8 *copy = MAP_FAILED; RamInfo m;
     disk_can_sample = map >= 0;
-    disk_buffered = disk_speed || opt_on(OPT_MEM_CACHE) || ram_limit() || opt_on(OPT_MEM_PAGE);
+    disk_buffered = opt_on(OPT_MEM_CACHE) || ram_limit() || opt_on(OPT_MEM_PAGE);
     if (map < 0 && !disk_buffered) return NULL;
     while (!disk_try && !disk_buffered && !opt_on(OPT_MEM_PREPARE) && !opt_on(OPT_MEM_YIELD)) { ram_info(&m); if (opt_on(OPT_MEM_DISK) && m.swap > 256ull << 20) break; sleep(2); }
     snprintf(p, sizeof p, "%s/.vigil", vg_root); mkdir(p, 0700);
