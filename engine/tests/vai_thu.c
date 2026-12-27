@@ -225,6 +225,10 @@ static void check_balance(const double *power, int peak, int second) {
     presenter = 0;
 }
 int main(void) {
+    assert(image_level[IMAGE_NPU]==0);
+    assert(!image_set("hinh.npu",2) && image_level[IMAGE_NPU]==0);
+    assert(image_set("hinh.npu",1) && image_level[IMAGE_NPU]==1);
+    assert(image_set("hinh.npu",0) && image_level[IMAGE_NPU]==0);
     double triple[] = {400,400,400,400,800,800,800,1000};
     double dual[] = {500,500,500,500,900,900,900,900};
     double pair[] = {500,500,500,500,500,500,900,900};

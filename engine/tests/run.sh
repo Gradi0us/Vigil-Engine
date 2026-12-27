@@ -47,6 +47,14 @@ same() { # so từng byte với bản dịch thẳng cho Linux
 }
 
 if coi loi; then
+if grep -Ein '(^|[^[:alnum:]])(npu|np_|roi_|neuron|aneuralnetworks|ahardwarebuffer)|->np([^[:alnum:]]|$)' \
+    d3d_fluid.inc shader/anh_cuoi.comp shader/flow.comp shader/giua.comp shader/van_toc.comp shader/ghep.frag tests/fluid_bench.c; then
+    no fluid_gpu_only
+elif [ "$?" = 1 ]; then ok fluid_gpu_only; else no fluid_gpu_only; fi
+for test in npu_filters_host npu_present; do
+    gcc -std=gnu11 -O2 -Wall -Wextra "tests/$test.c" -pthread -lm -o "$T/$test" &&
+        timeout 15 "$T/$test" && ok "$test" || no "$test"
+done
 gcc -std=gnu11 -O2 -Wall -Wextra -I. -I../core tests/vai_thu.c toi_uu.c ../core/nhip.c -pthread -lm -o "$T/vai_thu" &&
     "$T/vai_thu" && ok vai_thu || no vai_thu
 gcc -std=gnu11 -O2 -Wall -Wextra tests/npu_thu.c -pthread -lm -o "$T/npu_thu" && timeout 15 "$T/npu_thu" && ok npu_thu || no npu_thu

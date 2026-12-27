@@ -83,7 +83,7 @@ target_link_options(vigilengine PRIVATE ${LINK} ${WRAP} -Wl,--version-script=${C
 set_target_properties(vigilengine PROPERTIES LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/vigil.map)
 
 add_executable(vigilrun run_main.c)
-target_link_libraries(vigilrun PRIVATE vigilengine)
+target_link_libraries(vigilrun PRIVATE vigilengine dl)
 file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/run.rsp "--enable-new-dtags -rpath=$ORIGIN\n") # tìm thư viện ngay cạnh mình. Để trong tệp vì ninja và shell đều đổi dấu $
 target_link_options(vigilrun PRIVATE ${LINK} -pie -Wl,@${CMAKE_CURRENT_BINARY_DIR}/run.rsp)
 set_target_properties(vigilrun PROPERTIES OUTPUT_NAME vigilrun PREFIX lib SUFFIX .so)

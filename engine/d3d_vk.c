@@ -1062,6 +1062,9 @@ typedef struct {
     _Atomic u64 refresh;
 } FluidGpu;
 struct Swap {
+#ifdef __ANDROID__
+    struct NpSession *np;
+#endif
     Net net;
     _Atomic bool scrgb;
     int frame_mode;
@@ -1307,6 +1310,9 @@ static bool window_open(Swap *s) {
     return s->native = true;
 }
 #include "d3d_net.inc"
+#ifdef __ANDROID__
+#include "d3d_npu.inc"
+#endif
 
 // Đích trung gian không có surface. View sống cùng bản ghi lệnh.
 void swap_filtered(Swap *s, bool filtered) { if (s) s->filtered = filtered; }
@@ -1360,6 +1366,9 @@ static void chain_drop(Swap *s, bool whole) {
     s->man = (Man){0};
     Dev *d = s->d;
     if (s->chain) { pthread_mutex_lock(&d->queue_mu); d->vkQueueWaitIdle(d->queue); pthread_mutex_unlock(&d->queue_mu); net_drop(d, &s->net); d->vkDestroySwapchainKHR(d->h, s->chain, NULL); s->chain = VK_NULL_HANDLE; }
+#ifdef __ANDROID__
+    np_drop(s);
+#endif
     fluid_destroy(s);
     for (u32 i = 0; i < s->img_n; i++) if (s->done[i]) { d->vkDestroySemaphore(d->h, s->done[i], NULL); s->done[i] = VK_NULL_HANDLE; }
     s->img_n = 0;
@@ -1481,6 +1490,12 @@ static VkResult present_driver(Swap *s, VkImage src, VkImageLayout layout, VkFor
         area = picture_fit(w, h, s->cw, s->ch, s->frame_mode);
         filter = upscale && (w < (u32)area.w || h < (u32)area.h) ? mode : 0;
         draw = (level || filter) && net_prepare(s, src, fmt, sampled, samples, filter);
+#ifdef __ANDROID__
+        int active=np_mode(draw && image_level[IMAGE_NPU] && net_rgba(fmt),level,filter,w,h,area.w,area.h);
+        // Với nguồn sRGB, sampler nội suy trong không gian tuyến tính.
+        if(active==NPU_OPTICS_LIGHT && linear) active=0;
+        if(active || s->np) np_begin(s,src,layout,fmt,w,h,level,active);
+#endif
         if (!draw && s->fallback_gamma && !s->mid) {
             if ((r = mid_make(s, s->cw, s->ch, s->fallback_gamma))) { chain_drop(s, false); return r; }
         }
@@ -1497,6 +1512,10 @@ static VkResult present_driver(Swap *s, VkImage src, VkImageLayout layout, VkFor
     }
     if (r == VK_ERROR_SURFACE_LOST_KHR) { chain_drop(s, true); return 0; } // lần trình sau mở lại
     if (r) return r;
+#ifdef __ANDROID__
+    if(s->np && !s->np->disabled && s->np->measured[s->head%FRAMES])
+        np_stamp(s->np,f->cmd,4*(s->head%FRAMES));
+#endif
     if (draw) net_draw(s, f, at, src, layout, linear, level, filter, area, false);
     if (ratio < 100 && (s->logged_w != w || s->logged_h != h)) {
         log_api("Vigil Optics %d: %ux%u -> %ux%u, RCAS %d", draw ? filter : 2, w, h, s->cw, s->ch, draw ? level : 0);
@@ -1528,6 +1547,9 @@ static VkResult present_driver(Swap *s, VkImage src, VkImageLayout layout, VkFor
         a[0] = turn(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, layout, false, false); a[1] = turn(s->img[at], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, false, true);
         { const u32 skip = still(layout); barriers(d, f->cmd, a + skip, 2 - skip, NULL); }
     }
+#ifdef __ANDROID__
+    if(s->np) np_overlay(s,f,at,area);
+#endif
     VkSemaphore extra_wait = VK_NULL_HANDLE, extra_signal = VK_NULL_HANDLE;
     if (s->fm) {
         u32 slot = s->head % FRAMES;
