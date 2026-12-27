@@ -52,7 +52,10 @@ class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputM
     private var started = false
     private var wide = 1280; private var high = 720
     private var drag = false                    // kéo ngón để di chuột tương đối, cho game góc nhìn thứ nhất
-    private var hint = true; private var hinted = 0; private var period = 16_666_667L
+    private var hint = true
+    @Volatile private var hinted = 0
+    private var metricMode = 0
+    private var period = 16_666_667L
     private var fps: FpsLog? = null
 
     override fun onCreate(state: Bundle?) {
@@ -67,7 +70,7 @@ class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputM
         box = FrameLayout(this)
         box.addView(screen, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
         controls(PadView.Mode.entries.getOrElse(intent.getIntExtra(PAD, 0)) { PadView.Mode.NONE })
-        if (intent.getBooleanExtra(FPS, false)) toggleFps()
+        metricMode = intent.getIntExtra("metric", if (intent.getBooleanExtra(FPS, false)) 1 else 0).coerceIn(0, 2)
         setContentView(box)
         screen.requestFocus()
         fastScreen()
@@ -106,14 +109,61 @@ class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputM
             box.addView(it, 1, FrameLayout.LayoutParams(-1, -1))
         }
     }
-    private fun toggleFps() {
-        corner?.let { box.removeView(it); corner = null; return }
-        corner = TextView(this).apply {
-            setTextColor(Color.WHITE)
-            setShadowLayer(4f, 0f, 0f, Color.BLACK)
+    private fun stopMetric() {
+        corner?.let { box.removeView(it) }
+        corner = null
+        fps?.stop()
+        fps = null
+    }
+    private fun startMetric() {
+        if (!started || !visible || metricMode == 0 || corner != null) return
+        val exe = intent.getStringExtra(EXE) ?: return
+        val d = resources.displayMetrics.density
+        val pad = (6 * d).roundToInt()
+        val panel = TextView(this).apply {
+            isClickable = false
+            isFocusable = false
+            includeFontPadding = false
             textSize = 12f
-            box.addView(this, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL))
+            setTextColor(Color.WHITE)
+            setPadding(pad, pad / 2, pad, pad / 2)
+            background = Look.round(0xdd091421.toInt(), 7 * d)
+            text = "Vigil Metric  ·  n/a FPS"
+            fun fitCorner() {
+                val cut = rootWindowInsets?.displayCutout
+                val left = cut?.safeInsetLeft ?: 0
+                val top = cut?.safeInsetTop ?: 0
+                val width = box.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
+                val limit = minOf((300 * d).toInt(), (width * .47f).toInt() - left - pad)
+                if (limit > 0 && maxWidth != limit) maxWidth = limit
+                translationX = left.toFloat()
+                translationY = top.toFloat()
+            }
+            fitCorner()
+            addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> fitCorner() }
         }
+        corner = panel
+        box.addView(panel, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.LEFT).apply {
+            topMargin = pad
+            leftMargin = pad
+        })
+        fps = FpsLog(this, exe, metricMode == 2, { hinted }) { line ->
+            runOnUiThread { if (corner === panel) panel.text = line }
+        }.also { it.start() }
+    }
+    private fun chooseMetric() {
+        GlassDialog(this).setTitle("Vigil Metric")
+            .setSingleChoiceItems(Store.metricLabels().toTypedArray(), metricMode) { dialog, i ->
+                dialog.dismiss()
+                if (i != metricMode) {
+                    metricMode = i
+                    when {
+                        i == 0 -> stopMetric()
+                        fps == null -> startMetric()
+                        else -> fps?.full = i == 2
+                    }
+                }
+            }.show()
     }
     @Suppress("DEPRECATION")
     private fun frame() {
@@ -124,11 +174,9 @@ class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputM
         }
         if (!visible) return
         hinted = Engine.hint(hint, period)
-        fps?.tick(hinted)
-        corner?.let { if (it.text != fps?.line) it.text = fps?.line }
     }
-    override fun onResume() { super.onResume(); visible = true; Engine.background(false) }
-    override fun onPause() { visible = false; screen.releaseHardware(); Engine.background(true); super.onPause() }
+    override fun onResume() { super.onResume(); visible = true; Engine.background(false); startMetric() }
+    override fun onPause() { visible = false; stopMetric(); screen.releaseHardware(); Engine.background(true); super.onPause() }
     internal fun flushSession() {
         session?.flush()
         fps?.flush()
@@ -149,9 +197,8 @@ class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputM
         val exe = intent.getStringExtra(EXE) ?: return finish()
         started = true
         Engine.hint(hint, period)
-        fps = FpsLog(this, exe)
         val active = if (packageName == "com.vigil.pc" || packageName == "com.vigil.engine") try {
-            PlaySession(Store.log(this), ::frame) { fps?.flush() }
+            PlaySession(Store.log(this), ::frame) { stopMetric() }
         } catch (e: Exception) {
             started = false
             Toast.makeText(this, e.userText(), Toast.LENGTH_LONG).show()
@@ -160,7 +207,7 @@ class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputM
         session = active
         try { Store.lastRun(this).writeText(exe) } catch (_: java.io.IOException) { } // màn hình nền đọc để báo vì sao chương trình đóng
         val r = Engine.start(exe, intent.getStringArrayExtra(ARGS), Store.root(this).path, Store.tmp(this).path, active?.channel ?: Store.log(this).path, intent.getStringExtra(FLAGS) ?: "") // biến môi trường đã đặt trong App
-        if (r != 0) { active?.flush(); Toast.makeText(this, EngineText.failure(r), Toast.LENGTH_LONG).show(); started = false; finish() }
+        if (r == 0) startMetric() else { active?.flush(); Toast.makeText(this, EngineText.failure(r), Toast.LENGTH_LONG).show(); started = false; finish() }
     }
     override fun surfaceDestroyed(h: SurfaceHolder) { Engine.surface(null) } // về khi khung đang chép đã xong
 
@@ -214,7 +261,7 @@ class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputM
             Look.t("Bàn phím ảo", "On-screen keyboard"),
             Look.t("Nút ảo · ${mode.label}", "Touch controls · ${mode.label}"),
             if (drag) Look.t("Cảm ứng · Kéo để xoay góc nhìn", "Touch · Drag to look around") else Look.t("Cảm ứng · Chạm để di chuyển", "Touch · Tap to move"),
-            if (corner != null) Look.t("Ẩn số FPS", "Hide FPS") else Look.t("Hiện số FPS", "Show FPS"),
+            "Vigil Metric · " + Store.metricLabels()[metricMode],
             if (hint) Look.t("Gợi ý hiệu năng · Bật ($hinted luồng)", "Performance hints on ($hinted threads)") else Look.t("Gợi ý hiệu năng · Tắt", "Performance hints off"),
             Look.t("Công tắc tối ưu đổi được ngay", "Change settings while playing"),
             Look.t("Ghi bảng tối ưu ra tệp", "Save optimization report"),
@@ -225,7 +272,7 @@ class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputM
                 0 -> { screen.openKeyboard() }
                 1 -> controls(PadView.Mode.entries[(mode.ordinal + 1) % PadView.Mode.entries.size])
                 2 -> { drag = !drag; screen.drag = drag; screen.cancel() }
-                3 -> toggleFps()
+                3 -> chooseMetric()
                 4 -> { hint = !hint; Engine.hint(hint, period) }
                 5 -> liveOpts()
                 6 -> report()

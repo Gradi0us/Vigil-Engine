@@ -158,7 +158,11 @@ internal object EngineText {
         val first = text.substringBefore('\n')
         val header = when {
             first.startsWith("giay,fps,") -> "seconds,fps,mean_ms,p95_ms,worst_ms,thermal_status,heat,threads,audio_underruns,audio_latency_ms" +
-                if (first.contains(",gpu_ms,")) ",gpu_ms,present_cpu_ms,present_sleep_ms,gpu_wait_ms" else ""
+                first.split(',').drop(10).joinToString("") { "," + when (it) {
+                    "present_ngu_ms" -> "present_sleep_ms"
+                    "cho_gpu_ms" -> "gpu_wait_ms"
+                    else -> it
+                } }
             first.startsWith("chuong_trinh,cau_hinh,") -> "program,settings,run,code,ms,fps,cpu_ms_per_frame"
             else -> return text
         }

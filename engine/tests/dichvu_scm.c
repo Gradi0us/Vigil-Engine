@@ -38,6 +38,15 @@ static void WINAPI serve(DWORD argc,LPSTR *argv) {
     if (done) CloseHandle(done);
 }
 static void internal(SC_HANDLE m) {
+    HANDLE pipe=CreateNamedPipeW(L"\\\\.\\pipe\\r18-scm",PIPE_ACCESS_DUPLEX,PIPE_TYPE_MESSAGE,2,512,512,0,NULL);
+    CHECK(pipe!=INVALID_HANDLE_VALUE);
+    if (pipe!=INVALID_HANDLE_VALUE) {
+        DWORD mode=6,flags=0,limit=0;
+        FAIL(SetNamedPipeHandleState(pipe,&mode,NULL,NULL),ERROR_INVALID_PARAMETER);
+        CHECK(GetNamedPipeInfo(pipe,&flags,NULL,NULL,&limit) && limit==2 &&
+              flags==(PIPE_SERVER_END|PIPE_TYPE_MESSAGE));
+        CloseHandle(pipe);
+    }
     const char *names[]={"AudioSrv","msiserver","CryptSvc","EventLog"};
     FAIL(OpenServiceA(m,"RpcSs",SERVICE_QUERY_STATUS),1060);
     for (int i=0;i<4;i++) {
@@ -131,6 +140,13 @@ int main(int argc,char **argv) {
     FAIL(StartServiceA(h,0,NULL),1058);
     FAIL(ChangeServiceConfig2W(ro,3,&on),5);
     FAIL(QueryServiceConfig2A(ro,4,buf,sizeof buf,&need),5);
+    DWORD sid=3, saved=0;
+    CHECK(ChangeServiceConfig2A(h,5,&sid));
+    sid=2;
+    FAIL(ChangeServiceConfig2W(h,5,&sid),87);
+    CHECK(QueryServiceConfig2W(h,5,(BYTE *)&saved,4,&need) && saved==3);
+    sid=0;
+    CHECK(ChangeServiceConfig2W(h,5,&sid));
     for (DWORD level=3;level<=4;level++) {
         CHECK(ChangeServiceConfig2A(h,level,&on));
         FAIL(QueryServiceConfig2W(h,level,NULL,0,&need),122);

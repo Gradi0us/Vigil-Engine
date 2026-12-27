@@ -57,7 +57,7 @@ F(KeReleaseInStackQueuedSpinLockFromDpcLevel) { unspin((u64 *)P(u64, 0)[1]); ret
 
 typedef struct Proc { struct Proc *next; u32 pid; _Alignas(16) u8 obj[256]; } Proc;
 static u8 *process(u32 pid) { static Proc *all; pthread_mutex_lock(&kmu); Proc *p = all; while (p && p->pid != pid) p = p->next; if (!p && (p = calloc(1, sizeof *p))) { p->pid = pid; p->obj[0] = 3; M(u32, p->obj, 0x80) = pid; p->next = all; all = p; } pthread_mutex_unlock(&kmu); return p ? p->obj : NULL; }
-void kthread_enter(u32 pid) { kt.pid = pid; if (!kt.thread) { u8 *t = kt.thread = calloc(1, 0x100); t[0] = 6; M(u32, t, 0x80) = self->id; } M(u64, kt.thread, 0x88) = (u64)process(pid); *(u64 *)(self->teb + 0x188) = (u64)kt.thread; } // gs:[188h]: KTHREAD đang chạy
+void kthread_enter(u32 pid) { kt.pid = pid; if (!kt.thread) { u8 *t = kt.thread = calloc(1, 0x100); t[0] = 6; M(u32, t, 0x80) = self->id; M(i32, t, 0x84) = 8; } M(u64, kt.thread, 0x88) = (u64)process(pid); *(u64 *)(self->teb + 0x188) = (u64)kt.thread; } // gs:[188h]: KTHREAD đang chạy
 F(KeGetCurrentThread) { return (u64)kt.thread; }
 F(PsGetCurrentProcess) { return (u64)process(kt.pid); }
 F(PsGetCurrentProcessId) { return kt.pid; }
@@ -75,7 +75,13 @@ F(PsCreateSystemThread) { // (*handle, quyền, thuộc tính, tiến trình, ci
     *P(u64, 0) = h; if (P(u64, 4)) { P(u64, 4)[0] = 4; P(u64, 4)[1] = id; } return 0;
 }
 F(PsTerminateSystemThread) { thread_exit(U32(0)); }
-F(KeSetPriorityThread) { return 8; }
+// Ưu tiên của luồng khách, không đổi lịch chạy của máy chủ.
+F(KeSetPriorityThread) {
+    return (u32)__atomic_exchange_n(&M(i32, arg(c, 0), 0x84), I32(1), __ATOMIC_RELAXED);
+}
+F(KeQueryPriorityThread) {
+    return (u32)__atomic_load_n(&M(i32, arg(c, 0), 0x84), __ATOMIC_RELAXED);
+}
 
 // Việc chạy ở PASSIVE_LEVEL: luồng rảnh thì dùng lại, không có thì mở thêm, vì một việc được phép ngủ lâu
 typedef struct Job { struct Job *next; void (*fn)(void *); void *arg; } Job;
@@ -361,7 +367,7 @@ const Api kernel_ke[] = {
     D(KeAcquireSpinLockAtDpcLevel) AS(KefAcquireSpinLockAtDpcLevel, KeAcquireSpinLockAtDpcLevel) D(KeReleaseSpinLockFromDpcLevel) AS(KefReleaseSpinLockFromDpcLevel, KeReleaseSpinLockFromDpcLevel) D(KeTryToAcquireSpinLockAtDpcLevel) D(KeTestSpinLock)
     D(KeAcquireInStackQueuedSpinLock) D(KeReleaseInStackQueuedSpinLock) D(KeAcquireInStackQueuedSpinLockAtDpcLevel) D(KeReleaseInStackQueuedSpinLockFromDpcLevel)
     D(KeGetCurrentThread) AS(PsGetCurrentThread, KeGetCurrentThread) D(PsGetCurrentProcess) AS(IoGetCurrentProcess, PsGetCurrentProcess) D(PsGetCurrentProcessId) D(PsGetCurrentThreadId) D(PsGetProcessId) AS(PsGetThreadId, PsGetProcessId) D(IoGetRequestorProcess) D(ExGetPreviousMode) D(PsGetVersion)
-    D(PsCreateSystemThread) D(PsTerminateSystemThread) D(KeSetPriorityThread) AS(KeSetBasePriorityThread, KernelNothing) AS(KeQueryPriorityThread, KeSetPriorityThread) D(IoAllocateWorkItem) D(IoFreeWorkItem) D(IoQueueWorkItem) D(IoQueueWorkItemEx) D(ExQueueWorkItem)
+    D(PsCreateSystemThread) D(PsTerminateSystemThread) D(KeSetPriorityThread) AS(KeSetBasePriorityThread, KernelNothing) D(KeQueryPriorityThread) D(IoAllocateWorkItem) D(IoFreeWorkItem) D(IoQueueWorkItem) D(IoQueueWorkItemEx) D(ExQueueWorkItem)
     D(KeInitializeEvent) D(KeSetEvent) D(KeResetEvent) AS(KeClearEvent, KeResetEvent) D(KeReadStateEvent) AS(KeReadStateMutex, KeReadStateEvent) AS(KeReadStateSemaphore, KeReadStateEvent) AS(KeReadStateTimer, KeReadStateEvent) D(KeWaitForSingleObject) AS(KeWaitForMutexObject, KeWaitForSingleObject) D(KeWaitForMultipleObjects)
     D(KeInitializeMutex) D(KeReleaseMutex) D(KeInitializeSemaphore) D(KeReleaseSemaphore) D(KeDelayExecutionThread) D(KeStallExecutionProcessor) D(KeFlushQueuedDpcs) D(KeInitializeDpc) AS(KeInitializeThreadedDpc, KeInitializeDpc) D(KeInsertQueueDpc) D(KeRemoveQueueDpc) AS(KeSetImportanceDpc, KernelNothing) AS(KeSetTargetProcessorDpc, KernelNothing) AS(KeSetTargetProcessorDpcEx, KernelNothing)
     D(KeInitializeTimer) D(KeInitializeTimerEx) D(KeSetTimer) D(KeSetTimerEx) D(KeCancelTimer)

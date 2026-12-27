@@ -81,7 +81,9 @@ static void log_open(const char *path, const char *tmp, void (*line)(void *, con
 
 // ---- chạy ----
 static int run_argc; static char *run_argv[ARGS + 1];
+static _Atomic int game_tid;
 static void *run_main(void *arg) {
+    atomic_store(&game_tid, gettid());
     char dir[1100]; const char *exe = arg, *cut = strrchr(exe, '/');
     if (cut && cut > exe && snprintf(dir, sizeof dir, "%.*s", (int)(cut - exe), exe) < (int)sizeof dir && chdir(dir)) fprintf(stderr, "vigil: không vào được %s: %s\n", dir, strerror(errno)); // như bấm đúp trong Explorer: thư mục hiện tại là thư mục của EXE
     spots_free();
@@ -254,6 +256,22 @@ static jlong j_submitted(JNIEnv *e, jclass c) {
     return image_level[IMAGE_FLUID] == 2 ? (jlong)fluid_submitted() : -1;
 }
 static jlong j_frames(JNIEnv *e, jclass c) { (void)e; (void)c; return (jlong)vigil_frames(); }
+extern i32 vigil_present_tid(void);
+extern void dvk_memory_stats(u64 out[8]);
+static jdoubleArray j_metric(JNIEnv *e, jclass c) {
+    (void)c;
+    u64 vk[8];
+    dvk_memory_stats(vk);
+    RamInfo m;
+    ram_info(&m);
+    ram_guest(&m); // cùng cách tính với GlobalMemoryStatusEx
+    jdouble values[] = { (double)vk[0], (double)vk[1], (double)atomic_load(&ram_pages.used),
+                         (double)m.total, (double)m.swap_total, atomic_load(&game_tid), vigil_present_tid() };
+    const jsize n = (jsize)(sizeof values / sizeof values[0]);
+    jdoubleArray a = (*e)->NewDoubleArray(e, n);
+    if (a) (*e)->SetDoubleArrayRegion(e, a, 0, n, values);
+    return a;
+}
 static jdoubleArray j_timings(JNIEnv *e, jclass c) {
     (void)c;
     if (!atomic_load(&ram_stats)) return NULL;
@@ -264,7 +282,7 @@ static jdoubleArray j_timings(JNIEnv *e, jclass c) {
 }
 static jint j_gaps(JNIEnv *e, jclass c, jfloatArray out) {
     (void)c;
-    float g[512]; const jsize cap = (*e)->GetArrayLength(e, out); const int n = vigil_gaps(g, cap < 512 ? cap : 512);
+    float g[1024]; const jsize cap = (*e)->GetArrayLength(e, out); const int n = vigil_gaps(g, cap < 1024 ? cap : 1024);
     if (n > 0) (*e)->SetFloatArrayRegion(e, out, 0, n, g);
     return n;
 }
@@ -359,7 +377,7 @@ VIGIL_API jint JNI_OnLoad(JavaVM *v, void *x) {
         { "surface", "(Landroid/view/Surface;)V", (void *)j_surface }, { "stop", "()V", (void *)j_stop }, { "background", "(Z)V", (void *)j_background },
         { "touch", "(IIFF)V", (void *)j_touch }, { "pointer", "(FF)V", (void *)j_pointer }, { "motion", "(II)V", (void *)j_motion }, { "button", "(IZ)V", (void *)j_button }, { "wheel", "(I)V", (void *)j_wheel },
         { "key", "(IZ)Z", (void *)j_key }, { "text", "(I)V", (void *)j_text }, { "pad", "(IZIIIIIII)V", (void *)j_pad },
-        { "vk", "(IZ)V", (void *)j_vk }, { "frames", "()J", (void *)j_frames }, { "submitted", "()J", (void *)j_submitted }, { "timings", "()[D", (void *)j_timings }, { "gaps", "([F)I", (void *)j_gaps }, { "hint", "(ZJ)I", (void *)j_hint },
+        { "vk", "(IZ)V", (void *)j_vk }, { "frames", "()J", (void *)j_frames }, { "submitted", "()J", (void *)j_submitted }, { "metric", "()[D", (void *)j_metric }, { "timings", "()[D", (void *)j_timings }, { "gaps", "([F)I", (void *)j_gaps }, { "hint", "(ZJ)I", (void *)j_hint },
         { "opts", "()[B", (void *)j_opts }, { "optSet", "(Ljava/lang/String;I)Z", (void *)j_opt_set }, { "optReport", "()[B", (void *)j_opt_report }, { "sound", "()[I", (void *)j_sound },
         { "deskOpen", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I", (void *)j_desk_open }, { "deskRun", "(Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;)I", (void *)j_desk_run },
         { "deskRows", "()[B", (void *)j_desk_rows }, { "deskWait", "(II)I", (void *)j_desk_wait }, { "deskDo", "(IIIIII)V", (void *)j_desk_do }, { "deskThumb", "(I[III)Z", (void *)j_desk_thumb },

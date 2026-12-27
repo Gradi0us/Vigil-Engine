@@ -772,6 +772,7 @@ static const char *option_key(u32 level) {
     switch (level) {
     case 3: return "DelayedAutoStart";
     case 4: return "FailureActionsOnNonCrashFailures";
+    case 5: return "ServiceSidType";
     case 7: return "PreshutdownTimeout";
     default: return NULL;
     }
@@ -788,7 +789,8 @@ AW(ChangeServiceConfig2) {
     if (key) {
         u32 value;
         memcpy(&value,P(void,2),4);
-        putnum(name,key,U32(1)==7 ? value : !!value);
+        if (U32(1)==5 && value!=0 && value!=1 && value!=3) return fail(c,87);
+        putnum(name,key,U32(1)<=4 ? !!value : value);
         return 1;
     }
     if (U32(1)==1) {
