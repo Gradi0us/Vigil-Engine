@@ -109,7 +109,7 @@ static int buffer_create(Gpu *g, Buffer *b, uint32_t bytes, int shared) {
     return 0;
 }
 
-static int record(Gpu *g, int side, uint32_t count, int half) {
+static int record(Gpu *g, int side, uint32_t count, int half, int rgb) {
     int rc = buffer_create(g,&g->pixels[side],count*4,0);
     if (!rc) rc = buffer_create(g,&g->tensors[side],count*(1+half),1);
     if (rc) return rc;
@@ -144,7 +144,7 @@ static int record(Gpu *g, int side, uint32_t count, int half) {
         0,0,NULL,1,&barrier,0,NULL);
     vkCmdBindPipeline(c,VK_PIPELINE_BIND_POINT_COMPUTE,g->pipeline);
     vkCmdBindDescriptorSets(c,VK_PIPELINE_BIND_POINT_COMPUTE,g->pl,0,1,&set,0,NULL);
-    uint32_t args[] = {count,half,side};
+    uint32_t args[] = {count,half,side | (rgb ? 2 : 0)};
     vkCmdPushConstants(c,g->pl,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof args,args);
     vkCmdDispatch(c,(count*(1+half)/4+63)/64,1,1);
     barrier.srcAccessMask = barrier.dstAccessMask;
@@ -247,8 +247,8 @@ static int gpu_init(Gpu *g, NpuGraph *graph, int sync) {
             4ull*elements(graph,side)>limits.limits.maxStorageBufferRange) return NPU_INVALID;
     }
     uint32_t size = elements(graph,0);
-    int rc = record(g,0,size,graph->fp16);
-    if (!rc) rc = record(g,1,elements(graph,1),graph->fp16);
+    int rc = record(g,0,size,graph->fp16,graph->filter);
+    if (!rc) rc = record(g,1,elements(graph,1),graph->fp16,graph->filter);
     graph->input = g->tensors[0].ahb;
     graph->output = g->tensors[1].ahb;
     return rc;
@@ -410,9 +410,11 @@ void npu_test(FILE *f) {
     for (int i=0; i<count; i++) if (!backends[i].reason[0]) {
         // Test the actual display-space filters before the generic transfer cases.
         for (int w=640; w<=1280; w*=2) for (int mode=NPU_RCAS; mode<=NPU_OPTICS_LIGHT; mode++) {
-            if (filter_test(f,backends[i],mode,w,w*9/16)<0) {
-                fprintf(f,"aborted: pending filter work or timeout\n");
-                return;
+            for (int half=0; half<=1; half++) {
+                if (filter_test(f,backends[i],mode,w,w*9/16,half)<0) {
+                    fprintf(f,"aborted: pending filter work or timeout\n");
+                    return;
+                }
             }
         }
         for (unsigned w=640; w<=1280; w+=320) for (int s=0; s<2; s++) for (int h=0; h<2; h++) {

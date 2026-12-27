@@ -11,6 +11,8 @@ typedef struct {
     uint32_t width, height;
     int fp16, upscale;
     struct AHardwareBuffer *input, *output;
+    // Filters take padded RGB with a replicated one-pixel border. The FP16
+    // path consumes [0,1], INT8 uses scale 1/255 and zero point -128 for I/O.
     int filter;
     float gain;
 } NpuGraph;

@@ -253,7 +253,7 @@ int npu_build(Npu **out, const NpuBackend *backend, const NpuGraph *g) {
     if (!backend || (unsigned)backend->kind > 3 || !g || !g->width || !g->height ||
         g->width>16384 || g->height>16384 || (unsigned)g->fp16>1 || (unsigned)g->upscale>1 ||
         (unsigned)g->filter>NPU_OPTICS_LIGHT ||
-        (g->filter && (!g->fp16 || g->upscale || g->width>4096 || g->height>4096 ||
+        (g->filter && (g->upscale || g->width>4096 || g->height>4096 ||
             (g->width|g->height)&1 || !(g->gain>=0 && g->gain<=1.4f))) ||
         !g->input || !g->output || g->input==g->output) return NPU_INVALID;
     NpuBackend b = *backend;

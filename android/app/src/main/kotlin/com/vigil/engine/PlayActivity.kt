@@ -240,8 +240,8 @@ class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputM
             .setMultiChoiceItems(live.map { "${it.name}: ${it.what}" }.toTypedArray(), BooleanArray(live.size) { live[it].on }) { _, i, on -> Engine.optSet(live[i].name, on) }
             .setNegativeButton("FluidMotion") { _, _ ->
                 GlassDialog(this).setTitle("Vigil FluidMotion")
-                    .setSingleChoiceItems(arrayOf(Look.t("Tắt", "Off"), "2×"), Store.fluid(this) / 2) { dialog, level ->
-                        Store.setFluid(this, level * 2)
+                    .setSingleChoiceItems(arrayOf(Look.t("Tắt", "Off"), Look.t("2× Chuẩn", "2× Standard"), Look.t("2× Nhanh", "2× Fast")), Store.fluidMode(this)) { dialog, level ->
+                        Store.setFluidMode(this, level)
                         dialog.dismiss()
                     }.show()
             }
