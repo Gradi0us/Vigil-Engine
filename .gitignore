@@ -5,6 +5,7 @@ __pycache__/
 engine/build/
 android/out/
 android/.gradle/
+android/.kotlin/
 android/app/build/
 android/app/.cxx/
 android/build/

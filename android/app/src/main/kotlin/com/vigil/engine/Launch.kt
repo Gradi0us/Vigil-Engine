@@ -24,12 +24,15 @@ object Launch {
     }
     /** Màn hình nền Windows. exe: mở luôn chương trình này, null nếu chỉ mở máy. */
     @JvmStatic fun desktop(c: Context, exe: File?): Intent {
+        write(c, desktopEnv(c), Store.deskEnv(c))
+        return Intent(c, DesktopActivity::class.java).apply { if (exe != null) putExtra(DesktopActivity.RUN, exe.path) }
+    }
+    internal fun desktopEnv(c: Context): Map<String, String> {
         val env = Store.env(c)
         val percent = Store.renderRatio(env["VIGIL_OPT"])
         if (percent < 100) env["VIGIL_OPTICS_BASE"] = DesktopActivity.size(c, 100)
         env["VIGIL_SCREEN"] = DesktopActivity.size(c, percent)
-        write(c, env, Store.deskEnv(c))
-        return Intent(c, DesktopActivity::class.java).apply { if (exe != null) putExtra(DesktopActivity.RUN, exe.path) }
+        return env
     }
     /** App chứa engine đưa thư viện game của nó ra màn hình nền. Mỗi mục: tên, đường dẫn EXE, đường dẫn ảnh bìa hoặc rỗng. */
     @JvmStatic fun shelf(c: Context, names: Array<String>, exes: Array<String>, covers: Array<String>) {

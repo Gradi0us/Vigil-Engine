@@ -48,7 +48,9 @@ object Store {
     /** Cỡ màn hình đưa cho game: khi chọn đầy màn hình thì giữ chiều cao, chiều rộng theo tỉ lệ của máy để không còn dải đen. */
     fun screen(c: Context): String { val high = base(c).substringAfter('x').toIntOrNull() ?: 720; return if (full(c)) wide(c, high) else base(c) }
     fun wide(c: Context, high: Int): String {
-        val m = c.resources.displayMetrics; val b = c.getSystemService(android.view.WindowManager::class.java).let { if (android.os.Build.VERSION.SDK_INT >= 30) it.maximumWindowMetrics.bounds else android.graphics.Rect(0, 0, m.widthPixels, m.heightPixels) }
+        val m = c.resources.displayMetrics; val b = if (android.os.Build.VERSION.SDK_INT >= 30 && c is android.app.Activity)
+            c.getSystemService(android.view.WindowManager::class.java).maximumWindowMetrics.bounds
+        else android.graphics.Rect(0, 0, m.widthPixels, m.heightPixels)
         return "${maxOf(b.width(), b.height()) * high / minOf(b.width(), b.height()) / 8 * 8}x$high"
     }
     fun extra(c: Context): String = prefs(c).getString("extra", "") ?: ""

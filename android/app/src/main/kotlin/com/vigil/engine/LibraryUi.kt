@@ -1,7 +1,6 @@
 package com.vigil.engine
 
 import android.app.Activity
-import android.app.AlertDialog
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
@@ -24,8 +23,8 @@ internal class LibraryUi(private val a: DesktopActivity, private val refresh: ()
     private var folder = 0
     private var changing: Program? = null
     private var job: Core.Job? = null
-    private var progress: AlertDialog? = null
-    private fun dialog() = AlertDialog.Builder(a, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+    private var progress: GlassDialog? = null
+    private fun dialog() = GlassDialog(a)
     private fun tell(msg: String) = Toast.makeText(a, msg, Toast.LENGTH_LONG).show()
     private val cancel get() = t("Huỷ", "Cancel")
 
@@ -51,7 +50,7 @@ internal class LibraryUi(private val a: DesktopActivity, private val refresh: ()
         job = task
         val box = dialog().setMessage(label).setCancelable(false).setNegativeButton(cancel, null).show()
         progress = box
-        box.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener {
+        box.getButton(android.content.DialogInterface.BUTTON_NEGATIVE).setOnClickListener {
             task.stop()
             it.isEnabled = false
             box.setMessage(t("Đang huỷ…", "Cancelling…"))
@@ -64,8 +63,7 @@ internal class LibraryUi(private val a: DesktopActivity, private val refresh: ()
                 if (!a.isDestroyed && !a.isFinishing) {
                     box.dismiss()
                     result.fold(done) {
-                        if (it !is CancellationException) tell(t("Không hoàn tất được. ", "Could not finish. ") +
-                            (it.message ?: t("Kiểm tra tệp và dung lượng trống.", "Check the file and free space.")))
+                        if (it !is CancellationException) tell(it.userText())
                     }
                 }
             }
@@ -75,15 +73,17 @@ internal class LibraryUi(private val a: DesktopActivity, private val refresh: ()
     fun welcome() {
         val prefs = Store.prefs(a)
         if (prefs.getBoolean("intro.pc", false)) return
-        val online = CheckBox(a).apply {
-            text = t("Tải ảnh bìa qua mạng · Chỉ gửi tên game đã lọc đến Steam.",
-                "Download covers online · Only the cleaned game title is sent to Steam.")
+        val online = Switch(a).apply {
+            setTextColor(Look.TEXT)
+            switchPadding = (12 * resources.displayMetrics.density).toInt()
+            text = t("Tải ảnh bìa qua mạng\nChỉ gửi tên game đã lọc đến Steam.",
+                "Download covers online\nOnly the cleaned game title is sent to Steam.")
             isChecked = prefs.getBoolean("covers.online", true)
         }
         fun finish() { prefs.edit().putBoolean("covers.online", online.isChecked).putBoolean("intro.pc", true).apply() }
         dialog().setTitle("Vigil PC").setView(online).setMessage(t(
-            "1. Mở Kho game trên thanh dưới.\n\n2. Thêm thư mục game hoặc chọn EXE từ máy hay USB.\n\n3. Chạm để chơi, nhấn giữ để sửa. Sao lưu save trong Cài đặt → Lưu trữ.",
-            "1. Open Game library in the dock.\n\n2. Add a game folder or select an EXE from your phone or USB drive.\n\n3. Tap to play, hold to edit. Back up saves in Settings → Storage."))
+            "1. Mở Kho game trên thanh dưới.\n2. Thêm thư mục game hoặc chọn EXE từ máy hay USB.\n3. Chạm để chơi, nhấn giữ để sửa. Sao lưu save trong Cài đặt → Lưu trữ.",
+            "1. Open Game library in the dock.\n2. Add a game folder or select an EXE from your phone or USB drive.\n3. Tap to play, hold to edit. Back up saves in Settings → Storage."))
             .setNegativeButton(t("Bỏ qua", "Skip")) { _, _ -> finish() }
             .setPositiveButton(t("Mở kho game", "Open library")) { _, _ -> finish(); refresh() }
             .setOnCancelListener { finish() }.show()
@@ -133,13 +133,11 @@ internal class LibraryUi(private val a: DesktopActivity, private val refresh: ()
         if (code == IMPORT || code == EXPORT) {
             val index = folder
             work(t("Đang xử lý save…", "Processing saves…"), { task ->
-                check(Engine.deskAlive() == 0 && a.getSystemService(android.app.ActivityManager::class.java)
-                    .runningAppProcesses.orEmpty().none { it.processName == a.packageName + ":engine" }) {
-                    t("Hãy đóng game trước", "Close running games first")
-                }
-                Saves.run(a, uri, index, code == IMPORT, task)
+                if (!(a.deskIdle() && a.getSystemService(android.app.ActivityManager::class.java)
+                    .runningAppProcesses.orEmpty().none { it.processName == a.packageName + ":engine" })) throw UserFailure(t("Hãy đóng game trước", "Close running games first"))
+                Saves.run(a, uri, index, code == IMPORT, task)?.relativeTo(Store.root(a).canonicalFile)
             }) { backup ->
-                tell(if (backup != null) t("Bản cũ tại C:/", "Previous saves at C:/") + backup.relativeTo(Store.root(a))
+                tell(if (backup != null) t("Bản cũ tại C:/", "Previous saves at C:/") + backup
                     else t("Đã hoàn tất", "Done"))
             }
             return
@@ -231,8 +229,7 @@ internal class LibraryUi(private val a: DesktopActivity, private val refresh: ()
     }
 
     private fun edit(p: Program, old: Program?) {
-        val pad = (20 * a.resources.displayMetrics.density).toInt()
-        val fields = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL; setPadding(pad,0,pad,0) }
+        val fields = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL }
         fun field(label: String, value: String, max: Int) = EditText(a).apply {
             fields.addView(TextView(a).also { it.text = label })
             setSingleLine(max == 120)
@@ -245,7 +242,7 @@ internal class LibraryUi(private val a: DesktopActivity, private val refresh: ()
         val args = field(t("Tham số · mỗi dòng một tham số", "Arguments · one per line"), p.args.joinToString("\n"), 4096)
         if (Store.prefs(a).getBoolean("covers.online", false) && p.query.isNotEmpty())
             fields.addView(TextView(a).apply { text = t("Tìm bìa trên Steam · ", "Steam cover search · ") + p.query })
-        dialog().setTitle(p.exe.name).setView(ScrollView(a).apply { addView(fields) })
+        dialog().setTitle(p.exe.name).setView(fields)
             .setNegativeButton(cancel, null).setPositiveButton(t("Lưu", "Save")) { _, _ ->
                 val title = name.text.toString().trim()
                 val values = args.text.lines().filter { it.isNotEmpty() }

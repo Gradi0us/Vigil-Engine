@@ -31,7 +31,7 @@ object Files {
         var left = 100000
         fun walk(id: String, dir: File, depth: Int) {
             require(depth <= 48)
-            if (!dir.isDirectory && !dir.mkdirs()) throw IOException(Look.t("không tạo được ${dir.path}", "Can't create ${dir.path}"))
+            if (!dir.isDirectory && !dir.mkdirs()) throw UserFailure(Look.t("không tạo được ${dir.path}", "Can't create ${dir.path}"))
             val kids = ArrayList<Triple<String, String, Boolean>>()
             c.contentResolver.query(DocumentsContract.buildChildDocumentsUriUsingTree(tree, id),
                 arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_MIME_TYPE), null, null, null)?.use { q ->
@@ -40,12 +40,12 @@ object Files {
                     require(--left >= 0 && q.getString(0).length <= 4096 && q.getString(1).length in 1..255)
                     kids.add(Triple(q.getString(0), q.getString(1), q.getString(2) == DocumentsContract.Document.MIME_TYPE_DIR))
                 }
-            } ?: throw IOException(Look.t("Không đọc được thư mục", "Cannot read folder"))
+            } ?: throw UserFailure(Look.t("Không đọc được thư mục", "Cannot read folder"))
             for ((kid, name, isDir) in kids) {
                 if (name.contains('/') || name == "." || name == "..") continue           // tên do bên ngoài đưa: không cho thoát khỏi thư mục đích
                 val target = File(dir, name)
                 if (isDir) { walk(kid, target, depth + 1); continue }
-                val from = c.contentResolver.openInputStream(DocumentsContract.buildDocumentUriUsingTree(tree, kid)) ?: throw IOException(Look.t("không đọc được $name", "Can't read $name"))
+                val from = c.contentResolver.openInputStream(DocumentsContract.buildDocumentUriUsingTree(tree, kid)) ?: throw UserFailure(Look.t("không đọc được $name", "Can't read $name"))
                 from.use { i -> target.outputStream().use { o ->
                     while (true) {
                         tick()
@@ -75,6 +75,6 @@ object Files {
             val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             c.startActivity(Intent.createChooser(send, Look.t("Đã lưu vào Download/Vigil. Gửi luôn?", "Saved to Download/Vigil. Share now?")))
             return null
-        } catch (e: IOException) { return e.message ?: Look.t("lỗi ghi tệp", "Can't write the file") }
+        } catch (e: IOException) { return Look.t("lỗi ghi tệp", "Can't write the file") }
     }
 }

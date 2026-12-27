@@ -82,14 +82,16 @@ internal object MoiTruong {
         if (!p.zip || row == null || row.optString("result") != "installed") return false
         val dir = p.home(c)
         val tag = File(dir, ".vigil-owner")
-        return dir.canonicalFile == dir.absoluteFile && row.optString("location") == winPath(c, dir) &&
+        try { PrivatePath.resolve(c.filesDir, dir.relativeTo(c.filesDir).invariantSeparatorsPath) }
+        catch (_: SecurityException) { return false }
+        return row.optString("location") == winPath(c, dir) &&
             tag.isFile && tag.length() == 36L && tag.readText() == row.optString("owner")
     }
 
     private fun exclusive(c: Context, body: () -> Unit) {
         RandomAccessFile(File(c.filesDir, "runtime.lock"), "rw").use { f ->
             val lock = try { f.channel.tryLock() } catch (_: java.nio.channels.OverlappingFileLockException) { null }
-            checkNotNull(lock) { Look.t("Đang xử lý gói khác", "Another package is in progress") }.use { body() }
+            (lock ?: throw UserFailure(Look.t("Đang xử lý gói khác", "Another package is in progress"))).use { body() }
         }
     }
 
@@ -100,9 +102,9 @@ internal object MoiTruong {
         val trash = File(dir.parentFile, ".remove-" + java.util.UUID.randomUUID())
         check(dir.renameTo(trash))
         try {
-            check(treeHash(trash) == row.getString("tree")) {
+            if (treeHash(trash) != row.getString("tree")) throw UserFailure(
                 Look.t("Thư mục đã thay đổi. Giữ lại để tránh mất tệp.", "The folder changed. Kept it to protect your files.")
-            }
+            )
         } catch (e: Exception) {
             check(trash.renameTo(dir))
             throw e
@@ -140,7 +142,7 @@ internal object MoiTruong {
         @Volatile var running = false
         private fun tick() { if (cancel) throw CancellationException() }
         private fun space(dir: File, bytes: Long) {
-            check(dir.usableSpace > bytes + (16L shl 20)) { Look.t("Không đủ chỗ trống", "Not enough free space") }
+            if (!(dir.usableSpace > bytes + (16L shl 20))) throw UserFailure(Look.t("Không đủ chỗ trống", "Not enough free space"))
         }
 
         private fun download(p: Component, file: File, progress: (String) -> Unit) {
@@ -167,7 +169,7 @@ internal object MoiTruong {
                     }
                     if (status == 416) {
                         file.delete(); tag.delete()
-                        throw IOException(Look.t("Bấm Cài để tải lại", "Tap Install to restart"))
+                        throw UserFailure(Look.t("Bấm Cài để tải lại", "Tap Install to restart"))
                     }
                     check(status == 200 || status == 206) { "HTTP $status" }
                     var done = if (status == 206) offset else 0L
@@ -201,7 +203,7 @@ internal object MoiTruong {
                     return
                 } finally { conn.disconnect() }
             }
-            error(Look.t("Quá nhiều chuyển hướng", "Too many redirects"))
+            throw UserFailure(Look.t("Quá nhiều chuyển hướng", "Too many redirects"))
         }
 
         fun install(c: Context, p: Component, progress: (String) -> Unit) = exclusive(c) {
@@ -218,10 +220,10 @@ internal object MoiTruong {
                 download(p, file, progress)
                 complete = true
                 hash = file.sha256()
-                check(p.digest == null || hash == p.digest) { Look.t("SHA-256 không khớp", "SHA-256 mismatch") }
+                if (!(p.digest == null || hash == p.digest)) throw UserFailure(Look.t("SHA-256 không khớp", "SHA-256 mismatch"))
                 tick()
                 val parent = if (p.zip) p.home(c).parentFile!! else c.filesDir
-                require(parent.canonicalFile == parent.absoluteFile)
+                if (p.zip) PrivatePath.resolve(c.filesDir, p.home(c).relativeTo(c.filesDir).invariantSeparatorsPath)
                 parent.mkdirs()
                 val dir = Files.createTempDirectory(parent.toPath(), ".install-").toFile()
                 temp = dir
@@ -245,14 +247,14 @@ internal object MoiTruong {
                         val args = p.data.getJSONArray(key).strings().map { it.replace("{dir}", winPath(c, dir)) }
                         val result = Runner.exe(c, f, args, emptyMap(), 600)
                         code = result.code
-                        check(result.ok) { Look.t("Bộ cài dừng, mã ", "Installer stopped, code ") + code }
+                        if (!(result.ok)) throw UserFailure(Look.t("Bộ cài dừng, mã ", "Installer stopped, code ") + code)
                     }
                     run(exe, "args")
                     if (p.data.has("setup")) run(dir.listFiles()!!.single {
                         it.name.equals(p.data.getString("setup"), true)
                     }, "setupArgs")
                 }
-                check(p.detected(c)) { Look.t("Không tìm thấy tệp sau khi cài", "Expected files missing after setup") }
+                if (!(p.detected(c))) throw UserFailure(Look.t("Không tìm thấy tệp sau khi cài", "Expected files missing after setup"))
                 record(c, p, hash, "installed", code, token, tree)
             } catch (e: Exception) {
                 record(c, p, hash, if (e is CancellationException) "cancelled" else "failed", code)

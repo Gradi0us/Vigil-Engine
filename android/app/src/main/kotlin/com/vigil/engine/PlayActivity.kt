@@ -1,7 +1,6 @@
 package com.vigil.engine
 
 import android.app.Activity
-import android.app.AlertDialog
 import android.content.Intent
 import android.graphics.Color
 import android.hardware.input.InputManager
@@ -149,7 +148,7 @@ class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputM
     override fun onBackPressed() {
         val rows = arrayOf(Look.t("Bàn phím", "Keyboard"), Look.t("Nút ảo: ${keys.mode.label}", "Touch controls: ${keys.mode.label}"), if (drag) Look.t("Chuột: kéo để xoay góc nhìn", "Mouse: drag to look around") else Look.t("Chuột: chạm đâu tới đó", "Mouse: tap to move"), if (corner.visibility == View.VISIBLE) Look.t("Ẩn số FPS", "Hide FPS") else Look.t("Hiện số FPS", "Show FPS"),
             if (hint) Look.t("Gợi ý hiệu năng: bật ($hinted luồng)", "Performance hints on ($hinted threads)") else Look.t("Gợi ý hiệu năng: tắt", "Performance hints off"), Look.t("Công tắc tối ưu đổi được ngay", "Change settings while playing"), Look.t("Ghi bảng tối ưu ra tệp", "Save optimization report"), Look.t("Đóng chương trình", "Close program"))
-        AlertDialog.Builder(this).setItems(rows) { _, i ->
+        GlassDialog(this).setItems(rows) { _, i ->
             when (i) {
                 0 -> { screen.requestFocus(); getSystemService(InputMethodManager::class.java).showSoftInput(screen, 0) }
                 1 -> keys.mode = PadView.Mode.entries[(keys.mode.ordinal + 1) % PadView.Mode.entries.size]
@@ -164,17 +163,17 @@ class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputM
     }
     private fun liveOpts() {
         val live = Engine.optList().filter { it.live }
-        AlertDialog.Builder(this).setTitle(Look.t("Đổi và nhìn FPS", "Adjust settings and check FPS"))
+        GlassDialog(this).setTitle(Look.t("Đổi và nhìn FPS", "Adjust settings and check FPS"))
             .setMultiChoiceItems(live.map { "${it.name}: ${it.what}" }.toTypedArray(), BooleanArray(live.size) { live[it].on }) { _, i, on -> Engine.optSet(live[i].name, on) }
             .setNegativeButton("FluidMotion") { _, _ ->
-                AlertDialog.Builder(this).setTitle("Vigil FluidMotion")
+                GlassDialog(this).setTitle("Vigil FluidMotion")
                     .setSingleChoiceItems(arrayOf(Look.t("Tắt", "Off"), "2×"), Store.fluid(this) / 2) { dialog, level ->
                         Store.setFluid(this, level * 2)
                         dialog.dismiss()
                     }.show()
             }
             .setNeutralButton("Vigil RCAS") { _, _ ->
-                AlertDialog.Builder(this).setTitle("Vigil RCAS")
+                GlassDialog(this).setTitle("Vigil RCAS")
                     .setSingleChoiceItems(arrayOf(Look.t("Tắt", "Off"), Look.t("Nhẹ", "Lite"), Look.t("Vừa", "Medium"), Look.t("Mạnh", "Ultra")), Store.sharpness(this)) { dialog, level ->
                         Store.setSharpness(this, level)
                         dialog.dismiss()

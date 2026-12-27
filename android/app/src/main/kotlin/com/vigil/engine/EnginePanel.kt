@@ -1,7 +1,6 @@
 package com.vigil.engine
 
 import android.app.Activity
-import android.app.AlertDialog
 import android.graphics.Typeface
 import android.view.Gravity
 import android.view.View
@@ -152,10 +151,10 @@ class EnginePanel(private val a: Activity, private val list: LinearLayout, priva
                 hint = "1–$max MB"
                 if (ram > 0) { setText(ram.toString()); selectAll() }
             }
-            val dialog = AlertDialog.Builder(a).setTitle(t("RAM thật tối đa (MB)", "Maximum RAM (MB)"))
+            val dialog = GlassDialog(a).setTitle(t("RAM thật tối đa (MB)", "Maximum RAM (MB)"))
                 .setView(input).setNegativeButton(t("Hủy", "Cancel"), null)
                 .setPositiveButton(t("Đồng ý", "OK"), null).show()
-            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE).setOnClickListener {
                 val n = input.text.toString().toIntOrNull()
                 if (n == null || n !in 1..max) input.error = "1–$max MB"
                 else { dialog.dismiss(); save(Store.RAM, n) }

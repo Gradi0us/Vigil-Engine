@@ -31,7 +31,7 @@ internal object Library {
         if (old != null) data.put(old.exe.path.lowercase(), JSONObject.NULL)
         if (new != null) {
             val key = new.exe.path.lowercase()
-            require(data.isNull(key)) { Look.t("EXE đã có trong kho", "EXE already in library") }
+            if (!data.isNull(key)) throw UserFailure(Look.t("EXE đã có trong kho", "EXE already in library"))
             data.put(key, JSONObject().put("exe", new.exe.path).put("name", new.name)
                 .put("args", JSONArray(new.args)).put("folder", new.folder.path).put("query", new.query))
         }

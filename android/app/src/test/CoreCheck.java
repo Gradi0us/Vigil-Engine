@@ -1,4 +1,5 @@
 import com.vigil.engine.Core;
+import com.vigil.engine.PrivatePath;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.file.*;
@@ -44,6 +45,35 @@ class CoreCheck {
         Core.INSTANCE.requireLoaded();
         Path root = Files.createTempDirectory(Path.of("build"), "thử-");
         try {
+            Path files = Files.createDirectory(root.resolve("files")).toRealPath();
+            String name = "c/Users/vigil/Saved Games";
+            Path missing = PrivatePath.INSTANCE.resolve(files.resolve("../files").toFile(), name).toPath();
+            if (!missing.equals(files.resolve(name))) throw new AssertionError(missing);
+            call(6, field("dest", missing) + ",\"recover\":true", "\"ok\":true");
+            if (Files.exists(missing)) throw new AssertionError("unexpected save");
+            try {
+                PrivatePath.INSTANCE.resolve(files.toFile(), "c/../../other");
+                throw new AssertionError("escaped filesDir");
+            } catch (SecurityException expected) { }
+            System.out.println("filesDir normalization and missing save OK");
+            Path alias = root.resolve("alias");
+            try {
+                Files.createSymbolicLink(alias, files);
+            } catch (FileSystemException ex) {
+                if (!System.getProperty("os.name").startsWith("Windows")) throw ex;
+                System.out.println("SKIP symlink: " + ex.getReason());
+            }
+            if (Files.isSymbolicLink(alias)) {
+                Path dest = PrivatePath.INSTANCE.resolve(alias.toFile(), name).toPath();
+                if (!dest.equals(files.resolve(name))) throw new AssertionError(dest);
+                call(6, field("dest", dest) + ",\"recover\":true", "\"ok\":true");
+                Files.createSymbolicLink(files.resolve("c"), root.toRealPath());
+                try {
+                    PrivatePath.INSTANCE.resolve(alias.toFile(), name);
+                    throw new AssertionError("escaped filesDir");
+                } catch (SecurityException expected) { }
+                System.out.println("filesDir symlink OK");
+            }
             Path game = Files.createDirectory(root.resolve("game"));
             String pe = field("path", Files.write(game.resolve("main.exe"), exe()));
             call(1, pe, "\"bits\":64", "\"name\":\"main.exe\"", "\"imports\":[]", "\"version\":");

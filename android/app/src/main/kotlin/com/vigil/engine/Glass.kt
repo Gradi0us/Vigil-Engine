@@ -38,7 +38,8 @@ object Wall {
 
     /** Gọi ở luồng nền. Vẽ ở cỡ vừa rồi phóng lên: hình toàn đường cong mềm nên không thấy khác. */
     @Synchronized fun make(w: Int, h: Int): Bitmap {
-        val px = IntArray(w * h); val c = FloatArray(3); val aspect = w.toFloat() / h
+        val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.RGB_565)
+        val px = IntArray(w); val c = FloatArray(3); val aspect = w.toFloat() / h
         fun to(rgb: Int, t: Float) { for (i in 0..2) c[i] += ((rgb shr (16 - 8 * i) and 255) / 255f - c[i]) * t }
         val edge = Array(layers.size) { FloatArray(w) }; val slant = Array(layers.size) { FloatArray(w) }
         for ((n, l) in layers.withIndex()) for (i in 0 until w) { val x = (i + .5f) / h; edge[n][i] = l.base + l.a * sin(x * l.f + l.p) + l.a2 * sin(x * l.f2 + l.p2); slant[n][i] = l.a * l.f * cos(x * l.f + l.p) + l.a2 * l.f2 * cos(x * l.f2 + l.p2) }
@@ -58,11 +59,12 @@ object Wall {
                 }
                 grain = grain * 1103515245 + 12345; val g = ((grain ushr 16 and 255) / 255f - .5f) // hạt rất nhỏ: chuyển màu không thành vệt
                 var out = 0xFF
-                for (q in 0..2) out = out shl 8 or (c[q] * 255 + g + .5f).toInt().coerceIn(0, 255)
-                px[j * w + i] = out
+                for (q in 0..2) out = out shl 8 or (c[q] * 255 + g * (if (q == 1) 4 else 8) + .5f).toInt().coerceIn(0, 255)
+                px[i] = out
             }
+            bitmap.setPixels(px, 0, w, 0, j, w, 1)
         }
-        return Bitmap.createBitmap(px, w, h, Bitmap.Config.ARGB_8888)
+        return bitmap
     }
 }
 
@@ -88,7 +90,8 @@ class Scene(private val box: View) {
     companion object {
         /** Thu nhỏ rồi làm mờ ba lượt hộp: gần bằng Gauss, vài mili giây. */
         fun blur(src: Bitmap): Bitmap {
-            val w = 224; val h = max(1, src.height * w / src.width); val mid = Bitmap.createScaledBitmap(src, w * 2, h * 2, true); val small = Bitmap.createScaledBitmap(mid, w, h, true)
+            val w = 192; val h = (src.height * w / src.width).coerceIn(1, 384)
+            val small = Bitmap.createScaledBitmap(src, w, h, true)
             var a = IntArray(w * h); var b = IntArray(w * h); small.getPixels(a, 0, w, 0, 0, w, h)
             fun pass(from: IntArray, to: IntArray, w: Int, h: Int, r: Int) { // mờ ngang rồi xoay trục
                 val n = 2 * r + 1
@@ -124,7 +127,7 @@ class Glass(private val scene: Scene, private val v: View, var r: Float, private
     var press: Float get() = glow; set(k) { glow = k; invalidateSelf() }
 
     override fun onViewAttachedToWindow(x: View) { scene.add(this); v.viewTreeObserver.addOnPreDrawListener(this) }
-    override fun onViewDetachedFromWindow(x: View) { scene.drop(this); v.viewTreeObserver.removeOnPreDrawListener(this) }
+    override fun onViewDetachedFromWindow(x: View) { scene.drop(this); release(); v.viewTreeObserver.removeOnPreDrawListener(this) }
     override fun onPreDraw(): Boolean { v.getLocationInWindow(at); if (at[0] + lead * zoom != x || at[1].toFloat() != y) invalidateSelf(); return true } // tấm đang trượt: khúc xạ phải trượt theo
 
     override fun draw(c: Canvas) {

@@ -1,7 +1,6 @@
 package com.vigil.engine
 
 import android.app.Activity
-import android.app.AlertDialog
 import android.widget.CheckBox
 import android.widget.Toast
 import java.util.concurrent.CancellationException
@@ -18,13 +17,13 @@ internal class EnvironmentUi(private val a: Activity) {
                 val value = action()
                 post { done(value) }
             } catch (e: Exception) {
-                post { tell(t("Không hoàn tất được. ", "Could not finish. ") + (e.message ?: e.javaClass.simpleName)) }
+                post { tell(e.userText()) }
             }
         }
     }
 
     fun remove(p: Component, refresh: () -> Unit) {
-        AlertDialog.Builder(a).setTitle(p.title)
+        GlassDialog(a).setTitle(p.title)
             .setMessage(t("Gỡ thư mục Java do ứng dụng giải nén? Game dùng bản này có thể không mở được.",
                 "Remove the Java folder extracted by this app? Games using it may stop opening."))
             .setNegativeButton(t("Huỷ", "Cancel"), null)
@@ -34,9 +33,9 @@ internal class EnvironmentUi(private val a: Activity) {
     }
 
     fun install(items: List<Component>, finished: (Boolean) -> Unit) {
-        val box = AlertDialog.Builder(a).setTitle(items.first().title).setMessage("…")
+        val box = GlassDialog(a).setTitle(items.first().title).setMessage("…")
             .setCancelable(false).setNegativeButton(t("Huỷ", "Cancel"), null).show()
-        val cancel = box.getButton(AlertDialog.BUTTON_NEGATIVE)
+        val cancel = box.getButton(android.content.DialogInterface.BUTTON_NEGATIVE)
         val job = MoiTruong.Job()
         cancel.setOnClickListener {
             job.cancel = true
@@ -60,7 +59,7 @@ internal class EnvironmentUi(private val a: Activity) {
                 tell(when (error) {
                     null -> t("Đã cài và tìm thấy tệp cần thiết", "Installed and verified the expected files")
                     is CancellationException -> t("Đã huỷ. Bấm Cài để tiếp tục.", "Cancelled. Tap Install to resume.")
-                    else -> t("Chưa xác nhận được cài đặt. ", "Could not verify installation. ") + (error.message ?: error.javaClass.simpleName)
+                    else -> t("Chưa xác nhận được cài đặt. ", "Could not verify installation. ") + error.userText()
                 })
                 finished(result.isSuccess)
             }
@@ -81,7 +80,7 @@ internal class EnvironmentUi(private val a: Activity) {
             } else {
                 val names = plan.missing.joinToString(", ") { it.title + " (" + it.state() + ")" }
                 val skip = CheckBox(a).apply { text = t("Không hỏi lại cho game này", "Don't ask again for this game") }
-                AlertDialog.Builder(a).setTitle(p.name).setView(skip)
+                GlassDialog(a).setTitle(p.name).setView(skip)
                     .setMessage(t("Game này cần $names. Tải và cài?", "This game needs $names. Download and install?") +
                         (plan.warning?.let { "\n$it" } ?: ""))
                     .setNegativeButton(t("Vẫn mở", "Open anyway")) { _, _ -> start(plan) }

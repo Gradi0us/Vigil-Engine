@@ -2,7 +2,6 @@ package com.vigil.engine
 
 import android.Manifest
 import android.app.Activity
-import android.app.AlertDialog
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Typeface
@@ -50,7 +49,7 @@ class MainActivity : Activity() {
         super.onCreate(state)
         Look.initLanguage(this)
         if (packageName == "com.vigil.pc") {
-            startActivity(Launch.desktop(this, null))
+            startActivity(Intent(this, DesktopActivity::class.java))
             finish()
             return
         }
@@ -87,7 +86,7 @@ class MainActivity : Activity() {
         busy = true; stop = false
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         thread(name = "vigil-viec") {
-            try { work() } catch (e: Exception) { say(Look.t("Lỗi: $e", "Error: $e")) } finally { busy = false; runOnUiThread { window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) } }
+            try { work() } catch (e: Exception) { say(e.userText()) } finally { busy = false; runOnUiThread { window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) } }
         }
     }
     private fun say(s: String) { lastText = s; runOnUiThread { output?.text = s } }
@@ -125,7 +124,7 @@ class MainActivity : Activity() {
         thread(name = "vigil-tim") {
             val from = (listOf(Store.games(this), Store.outside(this)) + Store.folders(this) + try { SelfTest.unpack(this) } catch (_: IOException) { Store.samples(this) })
             try { Core.requireLoaded() } catch (e: IOException) {
-                runOnUiThread { note.text = e.message }
+                runOnUiThread { note.text = e.userText() }
                 return@thread
             }
             val found = from.flatMap { d ->
@@ -148,9 +147,9 @@ class MainActivity : Activity() {
     private fun more(dir: File, exe: File) {
         val rows = mutableListOf(Look.t("Mở kèm tham số", "Run with arguments"), Look.t("Chạy như cửa sổ lệnh, xem chữ in ra", "Run in a console and show output"), Look.t("Kiểm hàm Windows còn thiếu", "Check for missing Windows functions"))
         if (dir in Store.folders(this)) rows.add(Look.t("Bỏ thư mục ${dir.name} khỏi danh sách", "Remove ${dir.name} from the list"))
-        AlertDialog.Builder(this).setTitle(exe.name).setItems(rows.toTypedArray()) { _, i ->
+        GlassDialog(this).setTitle(exe.name).setItems(rows.toTypedArray()) { _, i ->
             when (i) {
-                0 -> { val t = EditText(this); AlertDialog.Builder(this).setTitle(Look.t("Tham số", "Arguments")).setView(t).setPositiveButton(Look.t("Mở", "Run")) { _, _ -> play(exe, t.text.toString().split(' ').filter { it.isNotEmpty() }) }.show() }
+                0 -> { val t = EditText(this); GlassDialog(this).setTitle(Look.t("Tham số", "Arguments")).setView(t).setPositiveButton(Look.t("Mở", "Run")) { _, _ -> play(exe, t.text.toString().split(' ').filter { it.isNotEmpty() }) }.show() }
                 1 -> { tab = 3; show(); background { say(Look.t("Đang chạy ${exe.name}...", "Running ${exe.name}…")); val r = Runner.exe(this, exe, emptyList(), emptyMap(), 120); say("${r.out}\n${EngineText.messages(r.err)}\n[${if (r.cut) Look.t("quá 120 giây, đã cắt", "timed out after 120 seconds") else Look.t("mã thoát ${r.code}", "exit code ${r.code}")}, ${r.ms} ms]") } }
                 2 -> { tab = 3; show(); background { say(Look.t("Đang xem ${exe.name}...", "Checking ${exe.name}…")); val r = Runner.program(Store.runner(this), listOf("--root", Store.root(this).path, "--check", exe.path), Store.env(this), exe.parentFile ?: filesDir, 60); say(r.out + EngineText.messages(r.err)) } }
                 else -> { Store.dropFolder(this, dir); show() }
@@ -162,7 +161,7 @@ class MainActivity : Activity() {
     private fun mayReadAll() = if (Build.VERSION.SDK_INT >= 30) Environment.isExternalStorageManager() else checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
     private fun addFolder() {
         if (mayReadAll()) { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), PICK); return }
-        AlertDialog.Builder(this).setTitle(Look.t("Cần quyền truy cập mọi tệp", "All files access needed"))
+        GlassDialog(this).setTitle(Look.t("Cần quyền truy cập mọi tệp", "All files access needed"))
             .setMessage(Look.t("Chương trình Windows mở tệp bằng đường dẫn thật, nên Vigil Engine cần quyền này để chạy game ngay tại chỗ bạn để nó. App chỉ đọc và ghi trong thư mục bạn chọn và chỗ game tự ghi.\n\nKhông muốn cấp thì dùng nút \"Chép game vào app\": không cần quyền gì, chạy còn nhanh hơn, nhưng tốn thêm chỗ.", "Windows programs use file paths. Vigil Engine needs this permission to run games where you keep them. It only accesses the folder you choose and files the game writes.\n\nTo skip this permission, tap “Copy game”. This runs faster but uses more storage."))
             .setPositiveButton(Look.t("Mở phần cài đặt", "Open settings")) { _, _ ->
                 if (Build.VERSION.SDK_INT < 30) requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), 8)
@@ -202,7 +201,7 @@ class MainActivity : Activity() {
         val rows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val p = Store.prefs(this)
         rows.addView(Switch(this).apply { text = Look.t("Gợi ý hiệu năng cho Android (ADPF)\ncần Android 13 trở lên", "Android performance hints (ADPF)\nRequires Android 13 or later"); isChecked = p.getBoolean("hint", true); setOnCheckedChangeListener { _, on -> p.edit().putBoolean("hint", on).apply() } })
-        val list = try { Engine.optList() } catch (e: UnsatisfiedLinkError) { rows.addView(label(Look.t("Không nạp được engine: ${e.message}", "Can't load the engine: ${e.message}"))); emptyList() }
+        val list = try { Engine.optList() } catch (e: UnsatisfiedLinkError) { rows.addView(label(Look.t("Không nạp được engine", "Can't load the engine"))); emptyList() }
         rows.addView(Switch(this).apply {
             text = Look.t("Hiệu năng cao\nBật cùng lúc: %s. Không đổi hình. Nóng máy và tốn pin hơn", "High performance\nEnables %s. Same graphics, more heat and battery use.").format(list.filter { it.fast }.joinToString(", ") { it.name }); textSize = 16f; setPadding(0, dp(10), 0, dp(10))
             isChecked = Store.fast(context); setOnCheckedChangeListener { _, on -> Store.setFast(context, on); for (o in list) if (o.fast) Store.setOpt(context, o.name, null); show() }
@@ -231,7 +230,7 @@ class MainActivity : Activity() {
         if (!busy) files.firstOrNull { it.name.startsWith("fps-") }?.let { f -> thread { val t = try { FpsLog.summary(f) } catch (_: IOException) { "" }; val exits = SelfTest.exits(this); runOnUiThread { if (tab == 3 && !busy) say(Look.t("Lần chơi gần nhất:\n$t\n\n$exits\nChọn một tệp ở trên để xem.", "Last session:\n$t\n\n$exits\nSelect a file above to view it.")) } } }
     }
     private fun read(f: File) = thread {
-        val t = try { f.inputStream().use { i -> val from = maxOf(0L, f.length() - 200_000); i.skip(from); i.readBytes().toString(Charsets.UTF_8) } } catch (e: IOException) { "$e" }
+        val t = try { f.inputStream().use { i -> val from = maxOf(0L, f.length() - 200_000); i.skip(from); i.readBytes().toString(Charsets.UTF_8) } } catch (e: IOException) { e.userText() }
         val display = when (f.extension) {
             "txt", "log" -> EngineText.messages(t)
             "csv" -> EngineText.csv(t)
@@ -269,7 +268,7 @@ class NpuActivity : Activity() {
                 System.loadLibrary("vigilnpu")
                 check(measure(report.absolutePath))
             } catch (e: Throwable) {
-                report.appendText("error $e\n")
+                report.appendText("${e.userText()}\n")
             } finally {
                 runOnUiThread {
                     finish()

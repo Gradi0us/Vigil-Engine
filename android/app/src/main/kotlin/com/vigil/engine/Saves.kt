@@ -8,21 +8,25 @@ import java.io.File
 internal object Saves {
     val folders = listOf("Saved Games", "Documents", "AppData/Roaming", "AppData/LocalLow", "AppData/Local")
 
-    private fun folder(c: Context, name: String) = File(Store.root(c), "Users/vigil/$name").also {
-        require(it.absoluteFile == it.canonicalFile)
-    }
+    private fun folder(c: Context, name: String) =
+        PrivatePath.resolve(c.filesDir, "c/Users/vigil/$name")
 
-    fun recover(c: Context) = MoiTruong.locked(c, "saves") {
+    fun recover(c: Context) {
         for (name in folders) {
             val dir = folder(c, name)
-            Core.Job().request(6, args = JSONObject().put("dest", dir.path).put("recover", true))
+            // Đích có thể tạm vắng sau khi đổi tên sang bản sao lưu.
+            val marker = File(dir.path + ".restore")
+            if (java.nio.file.Files.notExists(marker.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) continue
+            MoiTruong.locked(c, "saves") {
+                Core.Job().request(6, args = JSONObject().put("dest", dir.path).put("recover", true))
+            }
         }
     }
 
     fun run(c: Context, uri: Uri, index: Int, importing: Boolean, job: Core.Job): File? {
         Core.requireLoaded()
         val dir = folder(c, folders[index])
-        if (importing) dir.parentFile!!.mkdirs() else require(dir.isDirectory)
+        if (importing) dir.parentFile!!.mkdirs() else if (!dir.isDirectory) throw UserFailure(Look.t("Chưa có thư mục save này để xuất.", "There is no save folder to export yet."))
         val mode = if (importing) "r" else "wt"
         return requireNotNull(c.contentResolver.openFileDescriptor(uri, mode)).use { fd ->
             MoiTruong.locked(c, "saves") {

@@ -6,10 +6,20 @@ import java.io.IOException
 import java.util.concurrent.CancellationException
 import java.util.concurrent.atomic.AtomicInteger
 
+internal class UserFailure(message: String) : IOException(message)
+
+internal fun Throwable.userText(): String = when (this) {
+    is UserFailure -> message.orEmpty()
+    is SecurityException -> Look.t("Không có quyền truy cập hoặc đường dẫn không an toàn.", "Access denied or unsafe path.")
+    is java.io.FileNotFoundException -> Look.t("Không mở được tệp. Hãy chọn lại.", "Cannot open this file. Please select it again.")
+    is IllegalArgumentException, is org.json.JSONException -> Look.t("Dữ liệu không hợp lệ hoặc vượt giới hạn.", "Invalid data or size limit exceeded.")
+    else -> Look.t("Không hoàn tất được. Kiểm tra tệp và dung lượng trống.", "Could not finish. Check the file and free space.")
+}
+
 object Core {
     private val loaded = try { System.loadLibrary("vigilpc"); true } catch (_: UnsatisfiedLinkError) { false }
     fun requireLoaded() {
-        if (!loaded) throw IOException(Look.t("Thiếu hoặc không nạp được libvigilpc.so", "Missing or incompatible libvigilpc.so"))
+        if (!loaded) throw UserFailure(Look.t("Thiếu hoặc không nạp được libvigilpc.so", "Missing or incompatible libvigilpc.so"))
     }
     external fun call(op: Int, json: ByteArray, fd: Int): ByteArray
     external fun cancel(id: Int)
@@ -28,9 +38,9 @@ object Core {
             requireLoaded()
             if (file != null) args.put("path", file.path)
             val input = args.put("id", id).toString().toByteArray()
-            require(input.size <= 96 * 1024) { Look.t("Dữ liệu vượt 96 KiB", "Request exceeds 96 KiB") }
+            if (input.size > 96 * 1024) throw UserFailure(Look.t("Dữ liệu vượt 96 KiB", "Request exceeds 96 KiB"))
             val output = try { call(op, input, fd) } catch (e: UnsatisfiedLinkError) {
-                throw IOException("libvigilpc.so JNI", e)
+                throw UserFailure(Look.t("Thư viện Vigil PC không tương thích.", "Incompatible Vigil PC library."))
             }
             val data = JSONObject(output.toString(Charsets.UTF_8))
             data.optJSONObject("error")?.let {
@@ -43,7 +53,7 @@ object Core {
                     6 -> "Không có biểu tượng"
                     else -> it.getString("text")
                 }
-                throw IOException(Look.t(reason, it.getString("text")))
+                throw UserFailure(Look.t(reason, it.getString("text")))
             }
             return data
         }

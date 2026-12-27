@@ -34,7 +34,7 @@ object Runner {
             fun text(o: ByteArrayOutputStream) = synchronized(o) { o.toByteArray() }.toString(Charsets.UTF_8)
             return Result(if (done) p.exitValue() else -9, text(out), text(err), ms, !done)
         } catch (e: IOException) {
-            return Result(-1, "", Look.t("không mở được ${file.name}: ${e.message}", "Can't open ${file.name}: ${e.message}"), 0, false)
+            return Result(-1, "", Look.t("không mở được ${file.name}: ${e.userText()}", "Can't open ${file.name}: ${e.userText()}"), 0, false)
         }
     }
     fun exe(c: Context, exe: File, args: List<String>, extra: Map<String, String>, seconds: Long): Result {
