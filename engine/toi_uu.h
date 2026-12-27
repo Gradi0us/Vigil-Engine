@@ -34,12 +34,14 @@ static inline void wait_note(enum WaitReason reason, u64 n) {
 
 
 // X(mã, "tên", mặc định, đổi được giữa lúc chạy, "việc nó làm")
+enum { IMAGE_NPU_DEFAULT = 0 };
 #define IMAGE_SETTINGS(X) X(NET, "hinh.net", 3) \
     X(OPTICS, "hinh.optics", 5) \
     X(TILE, "hinh.tile", 100) \
     X(TACHCANH, "hinh.tachcanh", 1) \
     X(FLUID, "hinh.fluid", 2) \
-    X(FLOW, "hinh.flow", 1)
+    X(FLOW, "hinh.flow", 1) \
+    X(NPU, "hinh.npu", 1)
 enum {
 #define X(id, name, maxval) IMAGE_##id,
     IMAGE_SETTINGS(X)

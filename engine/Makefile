@@ -14,6 +14,7 @@ WCXX   ?= $(shell command -v x86_64-w64-mingw32-g++-posix || echo x86_64-w64-min
 FLAGS   = -std=gnu11 -O2 -g -Wall -Wextra -ffp-contract=off -I../core -MMD -MP
 SRC     = main run pe decode interp x87 jit toi_uu dieu_phoi bo_nho nt_core nt_nls nt_nls_tab nt_crt nt_crt_stdio nt_thread nt_seh nt_shared nt_user nt_ban nt_gdi nt_gui screen \
           nt_proc nt_dichvu nt_msi_goi nt_msi_sql nt_msi nt_thieu nt_com nt_net nt_snd snd nt_vk $(basename $(wildcard d3d_*.c nt_dxgi.c nt_d3d*.c gl_*.c nt_gl*.c nt_mf*.c mf_*.c nt_dinput.c nt_xaudio.c nt_d2d.c nt_dwrite.c nt_wic.c nt_gdiplus.c nt_wow*.c x86_32*.c jit_*.c nt_them*.c nt_driver*.c nt_ddraw.c nt_msvcp*.c nt_omp.c nt_dstorage.c))
+SRC += npu
 X64     = $(SRC:%=$(OUT)/x64/%.o) $(OUT)/x64/nhip.o
 ARM     = $(SRC:%=$(OUT)/arm64/%.o) $(OUT)/arm64/nhip.o
 GUEST   = maywin maywin81 maywin10 hello thieu crt files sys threads seh gui khoi cpu toan proc ban com sec dichvu msi net snd chu dialog hlsl dxgi do mf pad gdip gl ram nhan2 thietbi driver kmdf cuaso2 mang2 xml avi ring misc6 misc7 nls tls0 kin phu that nen64 tusua

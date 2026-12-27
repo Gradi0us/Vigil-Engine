@@ -18,6 +18,15 @@ endif()
 set(ENGINE ${CMAKE_CURRENT_SOURCE_DIR}/../engine)
 set(CORE ${CMAKE_CURRENT_SOURCE_DIR}/../core)
 
+# Chỉ app đo nạp thư viện này, không kéo Vulkan vào tiến trình game.
+if(ANDROID)
+    add_library(vigilnpu SHARED ${ENGINE}/npu.c npu_jni.c)
+    target_include_directories(vigilnpu PRIVATE ${ENGINE})
+    target_compile_options(vigilnpu PRIVATE -std=gnu11 -O2 -Wall -Wextra -fvisibility=hidden)
+    target_link_libraries(vigilnpu PRIVATE android vulkan dl m)
+    target_link_options(vigilnpu PRIVATE -Wl,-z,max-page-size=16384)
+endif()
+
 # Danh sách tệp lấy thẳng từ engine/Makefile, để hai nơi không bao giờ lệch nhau (vài tệp .c chỉ là phần được #include của tệp khác)
 file(READ ${ENGINE}/Makefile MK)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${ENGINE}/Makefile)

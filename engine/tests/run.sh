@@ -47,6 +47,7 @@ same() { # so từng byte với bản dịch thẳng cho Linux
 }
 
 if coi loi; then
+gcc -std=gnu11 -O2 -Wall -Wextra tests/npu_thu.c -pthread -lm -o "$T/npu_thu" && timeout 15 "$T/npu_thu" && ok npu_thu || no npu_thu
 gcc -std=gnu11 -O2 -Wall -Wextra tests/man_thu.c -o "$T/man_thu" && "$T/man_thu" && ok man_thu || no man_thu
 if command -v i686-w64-mingw32-nm > /dev/null && command -v python3 > /dev/null; then PYTHONUTF8=1 python3 ../tools/so_byte32.py > "$T/byte32.txt" && ok "tham số 32 bit: $(tail -1 "$T/byte32.txt")" || no "tham số 32 bit: $(head -3 "$T/byte32.txt")"; fi
 gcc -std=gnu11 -O2 -Wall -Wextra -I. -I../core tests/snd_clock.c bo_nho.c toi_uu.c dieu_phoi.c ../core/nhip.c -pthread -lm -o "$T/snd_clock" &&
