@@ -4,6 +4,8 @@
 #include "toi_uu.h"
 #include "nt_core_nhip.h"
 #include "ram_dot.h"
+#include "ram_mau.h"
+#include "ram_cpu.h"
 _Atomic u8 vg_opt[OPT_COUNT];
 #include <errno.h>
 #include <stdlib.h>
@@ -80,7 +82,53 @@ static bool wave_simulation(void) {
     }
     return wave_urgent(total, total / 4, total / 32, 1) && !wave_loss(1, 2, 250);
 }
+static bool test_resident_order(void) {
+    DiskCandidate v[] = {
+        {.at=1, .age=6, .swapped=512}, {.at=2, .age=8},
+        {.at=3, .age=10}, {.at=4, .age=9, .swapped=1}
+    };
+    qsort(v, 4, sizeof *v, disk_order);
+    if (v[0].at != 1 || v[1].at != 4 || v[2].at != 3 || v[3].at != 2) return false;
+    qsort(v, 4, sizeof *v, disk_ram_order);
+    return v[0].at == 3 && v[1].at == 2 && v[2].at == 4 && v[3].at == 1;
+}
+static bool test_samples(void) {
+    if (!disk_zram_line("/dev/block/zram0  partition") || !disk_zram_line("/dev/zram12\t") ||
+        disk_zram_line("/dev/zram0file ") || disk_zram_line("/dev/sda1 ")) return false;
+    DiskSamples s = {0};
+    DiskCandidate d = {.age=6, .swapped=1};
+    u64 room = 128ull << 20;
+    if (disk_sample_due(&s, 1, &d, room)) return false;
+    d.swapped = 0;
+    if (disk_sample_due(&s, 1, &d, room / 2)) return false;
+    for (unsigned i = 0; i < 32; i++)
+        if (!disk_sample_due(&s, 1, &d, room)) return false;
+    if (disk_sample_due(&s, 1, &d, room) || !disk_sample_due(&s, 2, &d, room)) return false;
+    d.age = 30;
+    if (disk_sample_due(&s, 2, &d, room)) return false;
+    u32 words[256] = {0};
+    if (disk_rle_bytes(words) != 20) return false;
+    for (unsigned i = 0; i < 256; i++) words[i] = i;
+    return disk_rle_bytes(words) == 1280;
+}
+static bool test_small_mask(void) {
+    cpu_set_t allowed, small;
+    CPU_ZERO(&allowed);
+    CPU_SET(1, &allowed);
+    CPU_SET(2, &allowed);
+    CPU_SET(4, &allowed);
+    unsigned power[CPU_SETSIZE] = {100, 500, 1024, 0, 500};
+    if (!ram_small_mask(&allowed, power, &small) || CPU_COUNT(&small) != 2 ||
+        !CPU_ISSET(1, &small) || !CPU_ISSET(4, &small)) return false;
+    power[2] = 500;
+    if (ram_small_mask(&allowed, power, &small)) return false;
+    power[2] = 0;
+    return !ram_small_mask(&allowed, power, &small);
+}
 int main(int argc, char **argv) {
+    if (!test_resident_order()) return 81;
+    if (!test_samples()) return 82;
+    if (!test_small_mask()) return 83;
     const u64 total = 8ull << 30, pg = 4096;
     WaveWindow window = {0};
     wave_sample(&window, 1, 100);

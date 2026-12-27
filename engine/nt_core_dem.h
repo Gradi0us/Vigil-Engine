@@ -174,12 +174,38 @@ static void disk_cache(int map, u64 limit) {
     atomic_store(&ram_pages.mapped, mapped < cached ? mapped : cached);
 }
 
-typedef struct { u64 at; u32 age, swapped, probe, count; } DiskCandidate;
-static int disk_order(const void *x, const void *y) {
-    const DiskCandidate *a = x, *b = y;
-    if (a->swapped != b->swapped) return a->swapped > b->swapped ? -1 : 1;
-    if (a->age != b->age) return a->age > b->age ? -1 : 1;
-    return (a->at > b->at) - (a->at < b->at);
+#include "ram_mau.h"
+static bool disk_has_zram(void) {
+    FILE *f = fopen("/proc/swaps", "r");
+    if (f) {
+        char line[512];
+        bool found = false;
+        while (fgets(line, sizeof line, f))
+            if (disk_zram_line(line)) { found = true; break; }
+        fclose(f);
+        return found;
+    }
+    // Một số máy giấu danh sách swap nhưng cho đọc kích thước zram.
+    f = fopen("/sys/block/zram0/disksize", "r");
+    if (!f) return false;
+    unsigned long long bytes = 0;
+    bool configured = fscanf(f, "%llu", &bytes) == 1 && bytes;
+    fclose(f);
+    return configured;
+}
+static bool disk_defer(int map, const DiskCandidate *d, u64 free_swap) {
+    static DiskSamples samples;
+    static int zram = -1;
+    if (map < 0 || !disk_sample_due(&samples, disk_sec(), d, free_swap)) return false;
+    if (zram < 0) zram = disk_has_zram();
+    if (!zram || disk_source(map, d->at, DISK_CHUNK) != 0) return false;
+    u32 words[256];
+    struct iovec to = {words, sizeof words}, from[4];
+    for (unsigned j = 0; j < 4; j++)
+        from[j] = (struct iovec){(void *)(d->at + (2*j + 1) * (DISK_CHUNK / 8)), sizeof words / 4};
+    if (syscall(SYS_process_vm_readv, getpid(), &to, 1, from, 4, 0) != (long)sizeof words)
+        return false;
+    return disk_rle_bytes(words) <= sizeof words / 2;
 }
 // Thử một trang như mem.nguoi. Khi không có swap, dùng tuổi của tập trang cư trú ổn định.
 static u32 disk_rank(int map, DiskCandidate *pick, bool swap, bool over, int pressure, bool slight, bool special) {
@@ -252,7 +278,8 @@ static u32 disk_rank(int map, DiskCandidate *pick, bool swap, bool over, int pre
         }
     }
     if (!n && atomic_load(&ram_stats)) ram_wave.reason = young ? WAVE_AGE : WAVE_EMPTY;
-    qsort(pick, n, sizeof *pick, disk_order);
+    qsort(pick, n, sizeof *pick, special && map >= 0 && opt_on(OPT_MEM_RESIDENT) ?
+          disk_ram_order : disk_order);
     return n;
 }
 // Cả đường trực tiếp và có đệm đều dùng cùng thứ tự khi nghẽn.
@@ -317,7 +344,16 @@ static bool disk_special(int map, u8 *copy, DiskCandidate *pick, const RamInfo *
                 ram_info(&live);
                 if (live.avail + DISK_CHUNK > ram_wave.target) { ram_wave.reason = WAVE_GOAL; break; }
             }
+            if (!plan.rescue && !busy && opt_on(OPT_MEM_SAMPLE) &&
+                disk_defer(map, &pick[i], s->swap_free)) {
+                opt_count(OPT_MEM_SAMPLE, 0);
+                continue;
+            }
+            // Sau khi xếp hạng, ô RAM có thể đã bị đẩy ra swap.
+            bool prefer = opt_on(OPT_MEM_RESIDENT) && map >= 0 && !pick[i].swapped;
+            if (prefer && !plan.rescue && disk_source(map, pick[i].at, DISK_CHUNK) != 0) continue;
             k = disk_move(map, pick[i].at, copy, pressure, slight, plan.rescue && (pass || map < 0));
+            if (prefer && k > 0) opt_count(OPT_MEM_RESIDENT, 0);
             if (k < 0) {
                 if (disk_quota_blocked) ram_wave.reason = WAVE_QUOTA;
                 else if (ram_wave.reason != WAVE_EMPTY) ram_wave.reason = WAVE_IO;

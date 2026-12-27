@@ -7,6 +7,7 @@ enum { DISK_CHUNK = 2 << 20, DISK_SLOTS = 32768 };
 #include "nt_core_rate.h"
 #include "nt_core_nhip.h"
 #include "ram_dot.h"
+#include "ram_cpu.h"
 typedef struct { u64 at; u32 since, wait, unread, bucket, extent; } DiskSlot; // extent: phần đầu ô đã đổi ánh xạ
 static DiskSlot disk_slot[DISK_SLOTS]; static u32 disk_top;      // giữ vm_mu
 static int disk_fd = -1, disk_log = -1; static u32 disk_max;
@@ -186,6 +187,7 @@ static u64 disk_next(u64 at) { // ô đáng xem kế tiếp từ at, 0 là hết
 }
 #include "nt_core_dem.h"
 static void *disk_main(void *unused UNUSED) {
+    if (opt_on(OPT_MEM_ECO)) ram_background_cpu();
     sigset_t all; sigfillset(&all); sigdelset(&all, SIGSEGV); sigdelset(&all, SIGBUS); pthread_sigmask(SIG_BLOCK, &all, NULL);
     extern void role_background(void) __attribute__((weak)); if (role_background) role_background();
     prctl(PR_SET_NAME, "vg-odia"); if (nice(5) == -1) { }

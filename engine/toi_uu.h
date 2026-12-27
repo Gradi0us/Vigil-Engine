@@ -173,7 +173,10 @@ void optics_frame(OpticsAuto *a, double gpu_ms, bool generated, bool compiled);
     X(GPU_CHEAP, "gpu.nenre", 1, 0, "bỏ phép tính thừa khi nén ASTC") \
     X(MEM_PREPARE, "mem.dontruoc", 1, 0, "dọn lúc rảnh theo mức tăng RAM của chương trình") \
     X(MEM_YIELD, "mem.nhuongdot", 1, 0, "nhường băng thông swap lúc nghẽn") \
-    X(MEM_PROTECT, "mem.giunong", 1, 0, "ưu tiên thu hồi trang đã thăm dò nguội")
+    X(MEM_PROTECT, "mem.giunong", 1, 0, "ưu tiên thu hồi trang đã thăm dò nguội") \
+    X(MEM_RESIDENT, "mem.itdoc", 0, 0, "dọn ô ít swap trước để giảm đọc lại") \
+    X(MEM_SAMPLE, "mem.maunen", 0, 0, "hoãn ghi ô dễ nén lúc dọn trước") \
+    X(MEM_ECO, "mem.nhannho", 0, 0, "chọn nhân tiết kiệm khi khởi động luồng dọn")
 enum {
 #define X(id, name, def, live, what) OPT_##id,
     OPTS(X)
