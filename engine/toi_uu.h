@@ -196,7 +196,12 @@ void optics_frame(OpticsAuto *a, double gpu_ms, bool generated, bool compiled);
     X(RAM_DUAL, "mem.trajit", 0, 0, "trả mã hết dùng trên ánh xạ JIT kép") \
     X(RAM_POOL, "mem.bangjit", 0, 0, "giới hạn phần dư bảng JIT và trả khi xóa mã") \
     X(RAM_ZERO, "mem.day0", 0, 0, "trả dãy trang 0 trong ô nguội trước khi ghi") \
-    X(RAM_IDLE, "mem.demnguoi", 0, 0, "trả trang đệm sao chép khi nghỉ")
+    X(RAM_IDLE, "mem.demnguoi", 0, 0, "trả trang đệm sao chép khi nghỉ") \
+    X(VRAM_HEAP, "mem.datgon", 0, 0, "cấp heap buffer theo vùng đặt") \
+    X(VRAM_RUSH, "mem.dontang", 0, 0, "trả khối Vulkan nguội khi tăng nhanh") \
+    X(VRAM_FENCE, "mem.trarao", 0, 0, "kiểm tra sớm hàng huỷ D12") \
+    X(VRAM_BATCH, "mem.tranap", 0, 0, "trả upload nội bộ khi lô hoàn tất") \
+    X(MEM_UP_PATCH, "mem.napdem", 0, 0, "gộp cập nhật buffer vào bản nạp chưa gửi")
 enum {
 #define X(id, name, def, live, what) OPT_##id,
     OPTS(X)

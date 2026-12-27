@@ -143,6 +143,10 @@ __attribute__((constructor)) void opt_init(void) {
     opt_unit(OPT_MEM_RT_POOL, "byte dùng lỗ cũ");
     opt_unit(OPT_GPU_RT_LIST, "ảnh giới hạn view");
     opt_unit(OPT_MEM_VRAM_LOG, "lần đo");
+    opt_unit(OPT_VRAM_HEAP, "byte chưa cấp lúc huỷ");
+    opt_unit(OPT_VRAM_RUSH, "byte khối trả");
+    opt_unit(OPT_VRAM_FENCE, "byte thu qua lượt kiểm tra sớm");
+    opt_unit(OPT_VRAM_BATCH, "byte mảnh trả");
     opt_unit(OPT_MEM_UP_PATCH, "byte chép bớt");
     opt_unit(OPT_MEM_BC_MIP, "byte chưa cấp khi huỷ ảnh");
     opt_unit(OPT_MEM_BC_STAGE, "byte vùng tạm bớt cấp");

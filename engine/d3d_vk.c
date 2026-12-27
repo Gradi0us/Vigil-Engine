@@ -676,10 +676,14 @@ static Block *block_new(Dev *d, Pool *p, u32 type, u64 size, VkImage image, VkBu
     *whole = k;
     return b;
 }
-static void block_drop(Dev *d, Block *b, Chunk *k) { // k: mảnh cuối cùng, phủ cả khối và không nằm trong giỏ
+static void block_unlink(Block *b) { // Khối trống đã rời giỏ, giữ mem_mu.
     Pool *p = b->pool; if (p) { for (Block **q = &p->blocks; *q; q = &(*q)->next) if (*q == b) { *q = b->next; break; } p->total -= b->size; }
     if (p) ram_note(LOG_FREE, -(i64)b->size);
-    ms.held -= b->size; ms.blocks--; ms.frees++; ram_add(RAM_OTHER, -(i64)b->size); d->vkFreeMemory(d->h, b->mem, NULL); free(b); free(k);
+    ms.held -= b->size; ms.blocks--; ms.frees++; ram_add(RAM_OTHER, -(i64)b->size);
+}
+static void block_drop(Dev *d, Block *b, Chunk *k) {
+    block_unlink(b);
+    d->vkFreeMemory(d->h, b->mem, NULL); free(b); free(k);
 }
 static u64 mem_trim(Dev *d, u64 older) { // trả các khối trống từ trước mốc `older` (ns)
     u64 got = 0; pthread_mutex_lock(&mem_mu);
@@ -698,6 +702,7 @@ static void vk_shrink(int level) {
 }
 #include "bo_nho_gpu.inc"
 void dvk_memory_tick(Dev *d) {
+    if (opt_on(OPT_VRAM_RUSH)) vram_pretrim(d);
     if (opt_on(OPT_MEM_VK_BUDGET) || opt_on(OPT_MEM_BC_BACK) || opt_on(OPT_MEM_VRAM_LOG)) vram_tick(d);
     if (opt_on(OPT_MEM_DYNAMIC)) return;
     static _Atomic u64 next; u64 t = now_ns(), n = atomic_load(&next); if (t < n || !opt_on(OPT_MEM_SINGLE) || !atomic_compare_exchange_strong(&next, &n, t + 250000000ull)) return; mem_trim(d, t - 500000000ull); } // gọi mỗi khung: khối trống quá nửa giây thì trả máy
