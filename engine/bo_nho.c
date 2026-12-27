@@ -41,6 +41,7 @@ void ram_log_add(int k, i64 delta) {
 }
 static _Atomic u64 machine_ram;
 void ram_stats_start(void) {
+    if (opt_on(OPT_MEM_PREPARE) || opt_on(OPT_MEM_YIELD) || opt_on(OPT_MEM_PROTECT)) ram_start();
     if (opt_on(OPT_MEM_DYNAMIC)) {
         RamInfo s;
         ram_info(&s);
@@ -148,6 +149,7 @@ static u64 pages_in(u64 at, u64 size, u64 mask) {
     return n * pg;
 }
 RamPageStats ram_pages;
+#include "bo_nho_dot.h"
 extern u64 dvk_memory_used(void) __attribute__((weak));
 u64 ram_limit(void) { return opt_on(OPT_MEM_LIMIT) ? (u64)opt_ram_mb << 20 : 0; }
 #define ZONE(label, minimum, maximum, share) \
@@ -559,11 +561,13 @@ static void cold_step(const RamInfo *s, int level, i64 t) {
     static const u16 ask[4] = { 0, 64, 128, 256 }, wait_ms[4] = { 0, 4000, 2000, 1000 }, push_mb[4] = { 0, 16, 32, 64 };
     u64 pg = page(), per = CHUNK / pg, q[512]; int fd = map_fd();
     if (falling >= 8 << 20) fell_at = t;
-    if (!fell_at || t - fell_at > 10000) return; // RAM đứng yên đã lâu: thăm dò cũng tốn lỗi trang, thôi
+    bool protect = opt_on(OPT_MEM_PROTECT) && ram_wave.quiet && !ram_wave.busy;
+    if (!protect && (!fell_at || t - fell_at > 10000)) return;
     if (cold_dead || fd < 0 || pg > 4096 * 16 || s->swap_free < (s->swap_total / 16 > 32 << 20 ? s->swap_total / 16 : 32 << 20)) return;
     if (!cold_mapped || t - cold_mapped > 4000) { cold_map(); cold_mapped = t; }
     beat++;
     u32 asked = 0, ready = 0, *pick = malloc((chunk_n + 1) * 4); if (!pick) return;
+    u64 cooled = 0;
     static u32 from; u32 wait = (u32)wait_ms[level] / 250;
     for (u32 z = 0; z < chunk_n; z++) {
         u32 i = (from + z) % chunk_n; Chunk *c = &chunks[i];
@@ -579,9 +583,22 @@ static void cold_step(const RamInfo *s, int level, i64 t) {
             continue;
         }
         if (c->probes && beat >= c->next) { // tới hạn xem các trang thăm dò
-            bool hot = false; for (int j = 0; j < c->probes; j++) hot |= q[c->probe[j]] >> 63;
+            bool hot = false;
+            for (int j = 0; j < c->probes; j++) {
+                u64 entry = q[c->probe[j]];
+                hot |= protect ? !(entry >> 62 & 1) : (entry >> 63) != 0;
+            }
             c->probes = 0;
             if (hot) { if (c->back < 7) c->back++; c->quiet = 0; c->next = beat + (16u << c->back); } else if (c->quiet < 255) c->quiet++;
+        }
+        // Hai lần trang thử vẫn ở swap. Hạ ưu tiên thu hồi của phần nóng bằng
+        // cách đưa riêng ô nguội xuống cuối LRU, không ép nén cả ô.
+        if (protect && c->quiet >= 2 && !c->probes && pres && !c->back &&
+            cooled + CHUNK <= s->total / 1024 && !madvise((void *)c->at, CHUNK, MADV_COLD)) {
+            cooled += CHUNK;
+            c->quiet = 0;
+            c->next = beat + wait;
+            continue;
         }
         if (c->quiet >= 2 && pres) { pick[ready++] = i; }
         if (c->probes || pres < 8 || beat < c->next || asked >= ask[level]) continue;
@@ -598,7 +615,7 @@ static void cold_step(const RamInfo *s, int level, i64 t) {
     u64 goal = gate_out(s, 1), need = s->avail < goal ? goal - s->avail : 0, room = (u64)push_mb[level] << 20, sent = 0, soon = (u64)(falling * 2);
     if (soon < 16 << 20) need = 0; else if (need > soon) need = soon;
     if (need > room) need = room;
-    if (ready && need) {
+    if (ready && need && (!protect || (opt_on(OPT_MEM_COLD) && atomic_load(&level_now)))) {
         qsort(pick, ready, 4, colder);
         for (u32 i = 0; i < ready && sent < need; i++) {
             Chunk *c = &chunks[pick[i]]; u64 b = c->pres * pg;
@@ -715,6 +732,8 @@ static void *ram_main(void *unused) {
         RamInfo s; u32 b = atomic_load(&bell);
         pthread_mutex_lock(&look_mu); look(&s); pthread_mutex_unlock(&look_mu);
         int level = atomic_load(&level_now); i64 t = now_ms();
+        bool waves = opt_on(OPT_MEM_PREPARE) || opt_on(OPT_MEM_YIELD) || opt_on(OPT_MEM_PROTECT);
+        if (waves || atomic_load(&ram_stats)) wave_tick(&s, t, atomic_load(&ram_stats));
         if (opt_on(OPT_MEM_DYNAMIC)) {
             atomic_store(&machine_ram, s.total);
             zone_tick(level, t);
@@ -739,10 +758,13 @@ static void *ram_main(void *unused) {
         if (opt_on(OPT_MEM_BACK) && t - tidied >= (level ? 1000 : 2000)) { tidied = t; tidy_run(level); }
         u64 out = gate_out(&s, 1);
         if (level && opt_on(OPT_MEM_TRIM) && t - trimmed >= (level == 1 ? 5000 : level == 2 ? 1000 : 250)) { trimmed = t; trim_run(level, s.avail < out ? out - s.avail : 16 << 20); }
-        if (level && opt_on(OPT_MEM_COLD)) cold_step(&s, level, t);
-        if (atomic_exchange(&burst, false) && opt_on(OPT_MEM_COLD) && ahead_on()) ahead_step(&s);
+        if ((level && opt_on(OPT_MEM_COLD) && !(opt_on(OPT_MEM_PROTECT) && ram_wave.busy)) ||
+            (opt_on(OPT_MEM_PROTECT) && ram_wave.quiet))
+            cold_step(&s, level ? level : 1, t);
+        if (atomic_exchange(&burst, false) && opt_on(OPT_MEM_COLD) && ahead_on() &&
+            !(opt_on(OPT_MEM_YIELD) && ram_wave.busy)) ahead_step(&s);
         if (opt_on(OPT_MEM_COLD) && ahead_on() && s.swap_total > s.swap_free) atomic_store(&watch_faults, true); // có thứ ở swap rồi thì mỗi khung mới cần đếm lỗi trang
-        bool quick = s.avail + s.total / 20 < had; i64 ms = level || quick ? 250 : 1000; /* RAM đang tụt nhanh thì đừng ngủ cả giây */ struct timespec d = { ms / 1000, ms % 1000 * 1000000 };
+        bool quick = s.avail + s.total / 20 < had; i64 ms = level || quick || waves ? 250 : 1000; /* RAM đang tụt nhanh thì đừng ngủ cả giây */ struct timespec d = { ms / 1000, ms % 1000 * 1000000 };
         if (atomic_load(&ram_stats) && load_report) {
             i64 left = load_at - now_ms();
             if (left < 1) left = 1;

@@ -42,7 +42,7 @@ static bool disk_held(u64 at, u32 now) {
 // Chuẩn bị bản riêng ngoài khóa, so lại sau khi chặn ghi như disk_move.
 static bool disk_restore(u32 slot, u64 at, u32 now) {
     static u32 hand;
-    if (!ram_gap()) return false;
+    if (disk_wave() || !ram_gap()) return false;
     void *p = mmap(NULL, DISK_CHUNK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p == MAP_FAILED) return false;
     bool ok = false;
@@ -160,7 +160,7 @@ static void disk_cache(int map, u64 limit) {
                 cached += d->cached;
             }
     }
-    if (next && cached + DISK_CHUNK <= limit && (disk_bad < 6 || disk_good * 3 >= disk_bad))
+    if (next && !disk_wave() && cached + DISK_CHUNK <= limit && (disk_bad < 6 || disk_good * 3 >= disk_bad))
         for (u32 i = 0; i < disk_seen; i++) {
             DiskTrack *d = disk_track + i;
             if (d->at == next && !d->cached && !d->ahead) {
@@ -182,7 +182,7 @@ static int disk_order(const void *x, const void *y) {
     return (a->at > b->at) - (a->at < b->at);
 }
 // Thử một trang như mem.nguoi. Khi không có swap, dùng tuổi của tập trang cư trú ổn định.
-static u32 disk_rank(int map, DiskCandidate *pick, bool swap, bool over, int pressure, bool slight) {
+static u32 disk_rank(int map, DiskCandidate *pick, bool swap, bool over, int pressure, bool slight, bool special) {
     static DiskCandidate history[65536];
     u32 now = disk_sec();
     bool early = opt_on(OPT_MEM_EARLY) && !disk_try;
@@ -207,12 +207,14 @@ static u32 disk_rank(int map, DiskCandidate *pick, bool swap, bool over, int pre
             if ((q[j] >> 61 & 5) == 4 || (q[j] >> 62 & 1)) shape = shape * 33 + j + 1;
         }
         if (!anon && !out) continue;
-        bool eligible = over || disk_try || out >= per * 3 / 4;
+        bool resident = anon == per && !out;
+        bool eligible = special ? resident || out >= per * 3 / 4 : over || disk_try || out >= per * 3 / 4;
         if (!eligible && !opt_on(OPT_MEM_WASTE)) continue;
         LOCK(vm_mu);
         disk_observe(at, now, shape, out);
         u32 age;
-        if (!eligible || !disk_ready(at, now, pressure, slight, &age)) {
+        if (!eligible || !disk_ready(at, now, pressure, slight, &age) ||
+            (special && resident && age < 5)) {
             UNLOCK(vm_mu);
             continue;
         }
@@ -234,7 +236,9 @@ static u32 disk_rank(int map, DiskCandidate *pick, bool swap, bool over, int pre
             *d = (DiskCandidate){ .at = at, .count = anon + out };
         d->swapped = out;
         d->age++;
-        if (early ? disk_stable(out, per, d->age, over) : (disk_try || out >= per * 3 / 4 || d->age >= 3)) pick[n++] = *d;
+        if (special) {
+            if (out || d->age >= 3) pick[n++] = *d;
+        } else if (early ? disk_stable(out, per, d->age, over) : (disk_try || out >= per * 3 / 4 || d->age >= 3)) pick[n++] = *d;
         else if (map >= 0 && swap && anon && !d->probe && ram_gap()) {
             if (!madvise((void *)(at + probe * hp), hp, 21)) {
                 u64 entry;
@@ -244,6 +248,57 @@ static u32 disk_rank(int map, DiskCandidate *pick, bool swap, bool over, int pre
     }
     qsort(pick, n, sizeof *pick, disk_order);
     return n;
+}
+// Cả đường trực tiếp và có đệm đều dùng cùng thứ tự khi nghẽn.
+static bool disk_special(int map, u8 *copy, DiskCandidate *pick, const RamInfo *s, bool pushing, bool slight) {
+    static u32 observed;
+    bool busy = disk_wave();
+    // Ghi nhận tuổi từ trước đợt. Không thăm dò bằng PAGEOUT ở lượt này.
+    if (!busy && opt_on(OPT_MEM_YIELD) && map >= 0 && !pushing && disk_sec() - observed >= 2 &&
+        s->avail < s->total / 2 && (!opt_on(OPT_MEM_PREPARE) || s->avail >= ram_wave.target)) {
+        observed = disk_sec();
+        disk_rank(map, pick, false, false, ram_pressure(), false, true);
+        busy = disk_wave();
+    }
+    if (!busy && (!opt_on(OPT_MEM_PREPARE) || pushing)) return false;
+    int pressure = ram_pressure();
+    if (!busy && (pressure >= 2 || ram_wave.busy || map < 0)) return false;
+    u64 budget = busy ? DISK_CHUNK : wave_budget(ram_wave.quiet, ram_wave.target, s->avail, s->total);
+    if (map < 0 || budget < DISK_CHUNK || (busy && !pushing && !pressure && s->avail >= s->total / 2)) {
+        if (disk_buffered) disk_flush();
+        usleep(250000);
+        return true;
+    }
+    u32 n = disk_rank(map, pick, false, pushing, pressure, slight, true);
+    u64 sent = 0, checked = UINT64_MAX;
+    int k = 0;
+    // Khi nghẽn chỉ thử swap sau khi đã thử hết ô cư trú.
+    for (int pass = 0; pass < (busy ? 2 : 1) && !sent; pass++) {
+        if (pass && (pressure != 3 || ram_pressure() != 3)) break;
+        for (u32 i = 0; i < n && budget - sent >= DISK_CHUNK; i++) {
+            if (busy && !!pick[i].swapped != !!pass) continue;
+            if (disk_wave() != busy || !opt_on(OPT_MEM_DISK) || (!busy && !ram_wave.quiet)) break;
+            if (disk_buffered) {
+                for (int w = 0; w < 100 && !ram_gap(); w++) usleep(300);
+                if (!ram_gap()) { k = -2; break; }
+            }
+            if (!busy && checked != sent) {
+                RamInfo live;
+                ram_info(&live);
+                checked = sent;
+                if (wave_budget(ram_wave.quiet, ram_wave.target, live.avail, live.total) < DISK_CHUNK) break;
+            }
+            k = disk_move(map, pick[i].at, copy, pressure, slight, pass != 0);
+            if (k < 0) break;
+            if (k) sent += DISK_CHUNK;
+        }
+        if (k < 0) break;
+    }
+    if (sent && pushing) opt_count(OPT_MEM_LIMIT, sent);
+    if (disk_buffered && (disk_batch >= 16 || !sent)) disk_flush();
+    if (k == -1) sleep(1);
+    else usleep(busy && sent ? 100000 : 250000);
+    return true;
 }
 static void *disk_manage(int map, u8 *copy) {
     DiskCandidate *pick = calloc(DISK_SLOTS, sizeof *pick);
@@ -289,16 +344,19 @@ static void *disk_manage(int map, u8 *copy) {
         bool reserve = early && map >= 0 && s.swap >= DISK_CHUNK;
         bool exhausted = opt_on(OPT_MEM_QUOTA) && atomic_load(&ram_pages.quota) >= disk_limit;
         bool more = false;
+        if (!exhausted && !disk_try && opt_on(OPT_MEM_DISK) && disk_sec() >= pause &&
+            disk_special(map, copy, pick, &s, pushing, pushing && cpu + retained <= allowed + cap / 20)) continue;
         if (!exhausted && opt_on(OPT_MEM_DISK) && (disk_try || pushing || low || reserve) && disk_sec() >= pause) {
             bool slight = pushing && cpu + retained <= allowed + cap / 20;
-            u32 n = disk_rank(map, pick, s.swap_free > 64ull << 20, pushing, pressure, slight);
+            u32 n = disk_rank(map, pick, s.swap_free > 64ull << 20, pushing, pressure, slight, false);
             u64 sent = 0;
             u64 budget = early ? credit : 32ull << 20;
             if (disk_speed && !disk_try) budget = (disk_speed < 0 ? 128ull : (u64)disk_speed / 10 + 2) << 20;
             for (u32 i = 0; i < n && budget >= DISK_CHUNK; i++) {
                 for (int wait = 0; wait < 100 && !ram_gap(); wait++) usleep(300);
                 if (!ram_gap()) break;
-                int k = disk_move(pick[i].at, copy, pressure, slight);
+                if (disk_wave()) break;
+                int k = disk_move(map, pick[i].at, copy, pressure, slight, false);
                 if (k < 0) { if (k != -2) pause = disk_sec() + 5; break; }
                 budget -= DISK_CHUNK;
                 if (k) sent += DISK_CHUNK;

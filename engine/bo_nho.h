@@ -41,6 +41,13 @@ typedef struct {
     _Atomic bool exhausted;
 } RamPageStats;
 extern RamPageStats ram_pages;
+typedef struct {
+    _Atomic u64 target, from_ram, from_swap, gpu_ns;
+    _Atomic int disk_tid;
+    _Atomic bool busy, quiet;
+} RamWave;
+extern RamWave ram_wave;
+void ram_program(const char *root, u64 key);
 u64 ram_limit(void);
 u64 ram_cpu(const RamInfo *s);
 u64 ram_gpu(void);
