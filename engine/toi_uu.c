@@ -124,7 +124,8 @@ static void apply(char *s, u8 who) {
         }
         int k = opt_find(p);
         if (k < 0) fprintf(stderr, "vigil: không có công tắc \"%s\"\n", p); else if (k == OPT_CPU_FRAMELOG && eq && !strcmp(eq + 1, "2")) put(k, 2, who);
-        else if (k == OPT_GPU_ASTC) {
+        else if (k == OPT_SYNC_BALANCE && !eq) put(k, 1, who);
+        else if (k == OPT_GPU_ASTC || k == OPT_SYNC_BALANCE) {
             if (eq && eq[1] >= '0' && eq[1] <= '3' && !eq[2]) put(k, (u8)(eq[1] - '0'), who);
         } else put(k, !eq || atoi(eq + 1) != 0, who);
     }
