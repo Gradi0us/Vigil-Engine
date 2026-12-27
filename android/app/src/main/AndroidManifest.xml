@@ -21,6 +21,11 @@
         android:requestLegacyExternalStorage="true" android:enableOnBackInvokedCallback="false" android:appCategory="game" android:isGame="true"
         tools:ignore="UnusedAttribute" tools:targetApi="tiramisu">
         <meta-data android:name="android.game_mode_config" android:resource="@xml/game_mode" />
+        <uses-native-library android:name="libneuronusdk_adapter.mtk.so" android:required="false" />
+        <uses-native-library android:name="libneuronusdk_adapter.10.mtk.so" android:required="false" />
+        <uses-native-library android:name="libneuronusdk_adapter.9.mtk.so" android:required="false" />
+        <activity android:name=".NpuActivity" android:process=":npu" android:exported="false"
+            android:launchMode="singleTask" android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|smallestScreenSize|uiMode" />
         <activity android:label="@string/vigil_engine_name" android:name=".MainActivity" android:exported="true" android:configChanges="keyboard|keyboardHidden|navigation">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
