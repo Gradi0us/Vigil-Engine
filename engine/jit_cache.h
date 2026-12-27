@@ -4,6 +4,7 @@
 
 // Khóa theo lượt dịch, không lấy lại khi tra từng trang.
 void vm_jit_pin(bool enter);
+bool vm_jit_try_pin(void);
 int vm_jit_page(u64 at);
 u64 *pe_jit_sealed(u64 at);
 u32 pe_jit_prot(u64 at);

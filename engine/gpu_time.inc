@@ -10,6 +10,7 @@ typedef struct {
     bool busy, failed;
 } TimeSlot;
 typedef struct {
+    u64 stamp;
     GpuSpan spans[TIME_SLOTS];
     int n, pending;
     bool missing;
@@ -72,6 +73,7 @@ static void time_poll(Dev *d) {
 static void time_close(Dev *d) {
     pthread_mutex_lock(&meter.mu);
     time_poll(d);
+    if (fl_on()) meter.frames[meter.current % TIME_FRAMES].stamp = atomic_load(&fl_present_at) ? atomic_load(&fl_serial) + 1 : 0;
     meter.current++;
     while (meter.first < meter.current) {
         TimeFrame *f = &meter.frames[meter.first % TIME_FRAMES];
@@ -88,6 +90,7 @@ static void time_close(Dev *d) {
             }
             if (!f->missing) {
                 u64 ns = (u64)((double)timing_union(f->spans, f->n) * d->props.limits.timestampPeriod);
+                if (fl_on() && fl_gpu) fl_gpu(f->stamp, ns);
                 if (gpu_dem) { dem_busy += ns; dem_samples++; }
                 if (opt_on(OPT_MEM_PREPARE)) atomic_fetch_add(&ram_wave.gpu_ns, ns);
                 if (atomic_load(&ram_stats)) timing_gpu(ns);
@@ -99,7 +102,7 @@ static void time_close(Dev *d) {
     pthread_mutex_unlock(&meter.mu);
 }
 VkResult gpu_submit(Dev *d, VkQueue q, const VkSubmitInfo2 *i, VkFence fence) {
-    if ((!gpu_dem && !atomic_load_explicit(&ram_stats, memory_order_relaxed) && !opt_on(OPT_MEM_PREPARE)) || fence || !i->commandBufferInfoCount)
+    if ((!fl_on() && !gpu_dem && !atomic_load_explicit(&ram_stats, memory_order_relaxed) && !opt_on(OPT_MEM_PREPARE)) || fence || !i->commandBufferInfoCount)
         return submit_parts(d, q, i, fence, NULL);
     u32 family = d->family;
     for (int k = 1; k < 3; k++) if (side_q[k].q == q) family = side_q[k].family;

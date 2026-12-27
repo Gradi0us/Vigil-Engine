@@ -6,6 +6,7 @@
 //   - x87: st[] đánh số theo thanh ghi vật lý, ST(i) = st[(ftop + i) & 7]. ftag: bit n = 1 nghĩa là st[n] đang có giá trị.
 //     TOP nằm ở ftop, không nằm trong fsw.
 #include "exec.h"
+#include "frame_log.h"
 extern void spin_pause(u32 n) __attribute__((weak)); // nt_thread.c: luồng đang quay vòng chờ
 #include <fenv.h>
 #include <math.h>
@@ -1246,6 +1247,7 @@ void execute(Cpu *c, const Insn *i, u64 next) {
         u64 m = 1ull << (b & (8 * n - 1));
         if (op == O_BT) a = DST(n);
         else RMW(n, op == O_BTS ? a | m : op == O_BTR ? a & ~m : a ^ m);
+        if (i->lock && op == O_BTS && (a & m) && fl_detail()) fl_inc(FL_RMW);
         set_cf(c, a & m);
         break;
     }
@@ -1316,7 +1318,10 @@ void execute(Cpu *c, const Insn *i, u64 next) {
         if (i->dk == K_M && i->lock) { a = acc; cas(p, n, &a, b); full_fence(); }
         else { a = DST(n); if (a == acc) PUT(n, b); else if (i->dk == K_M) sto(p, n, a); }
         f_sub(c, acc, a, 0, n);
-        if (a != acc) wr(c, K_R, RAX, n, a);
+        if (a != acc) {
+            if (i->lock && fl_detail()) fl_inc(FL_RMW);
+            wr(c, K_R, RAX, n, a);
+        }
         break;
     }
     case O_XADD: b = rr(c, i->sk, i->s, n);
@@ -1335,6 +1340,7 @@ void execute(Cpu *c, const Insn *i, u64 next) {
             if (!ok) { c->r[RAX] = (u32)old; c->r[RDX] = old >> 32; }
         }
         full_fence();
+        if (!ok && i->lock && fl_detail()) fl_inc(FL_RMW);
         c->nzcv = (c->nzcv & ~FZ) | (ok ? FZ : 0);
         break;
     }

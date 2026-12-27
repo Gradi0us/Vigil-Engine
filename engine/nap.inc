@@ -186,7 +186,7 @@ void load_report(FILE *out) {
 void load_upload(Dev *d, VkCommandBuffer cb, const VkCopyBufferToImageInfo2 *i,
                  VkFormat fmt, u32 bw, u32 bh, u32 bytes, u32 family) {
     LoadStamp s = {0};
-    if (atomic_load_explicit(&ram_stats,memory_order_relaxed) && (d->bc || !bc_is(fmt))) {
+    if (fl_on() || (atomic_load_explicit(&ram_stats,memory_order_relaxed) && (d->bc || !bc_is(fmt)))) {
         u64 total = 0;
         for (u32 k = 0; k < i->regionCount; k++) {
             const VkBufferImageCopy2 *r = &i->pRegions[k];
@@ -194,9 +194,12 @@ void load_upload(Dev *d, VkCommandBuffer cb, const VkCopyBufferToImageInfo2 *i,
             u32 b = r->imageSubresource.aspectMask == VK_IMAGE_ASPECT_STENCIL_BIT ? 1 : bytes;
             total += (u64)((e.width+bw-1)/bw)*((e.height+bh-1)/bh)*e.depth*r->imageSubresource.layerCount*b;
         }
-        load_bytes(total,total,true);
-        if (family == d->family) s = load_begin(cb,0,0);
-        else atomic_fetch_add(&loads.missed,1);
+        if (fl_on()) fl_add(CPU_FRAMELOG_IMAGE, total);
+        if (atomic_load_explicit(&ram_stats,memory_order_relaxed) && (d->bc || !bc_is(fmt))) {
+            load_bytes(total,total,true);
+            if (family == d->family) s = load_begin(cb,0,0);
+            else atomic_fetch_add(&loads.missed,1);
+        }
     }
     d->vkCmdCopyBufferToImage2(cb,i);
     load_end(cb,s);

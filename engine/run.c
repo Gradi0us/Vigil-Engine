@@ -1,6 +1,7 @@
 // Vòng chạy, gọi qua lại giữa mã Windows và mã C, và trạng thái luồng.
 #include "nt.h"
-#include "toi_uu.h"
+#include "frame_log.h"
+#include <strings.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <sys/mman.h>
@@ -9,6 +10,9 @@
 bool use_jit, tso, trace_api;
 _Atomic u64 blocks_made, insns_made, host_bytes;
 __thread Thread *self;
+Thread *fl_current(void);
+Thread *fl_current(void) { return self; }
+extern void fl_forget(Cpu *) __attribute__((weak));
 u64 peb_address; // pe.c cấp
 
 void die(const char *fmt, ...) {
@@ -28,6 +32,15 @@ enum { STUB = 16, STUB_MAX = 32768 };
 static u8 *stubs;
 static struct { ApiFn fn; const char *dll, *name; } natives[STUB_MAX];
 static u32 native_count;
+static u8 groups[STUB_MAX];
+int native_group(u32 k) { return k < STUB_MAX && groups[k] ? groups[k] : CPU_FRAMELOG_OTHER; }
+int fl_group(const char *s) {
+    if (!s) return CPU_FRAMELOG_OTHER;
+    if (!strncasecmp(s, "ntdll", 5) || !strncasecmp(s, "kernel32", 8) || !strncasecmp(s, "kernelbase", 10)) return CPU_FRAMELOG_NT;
+    if (strcasestr(s, "d3d") || strcasestr(s, "dxgi") || strcasestr(s, "direct3d")) return CPU_FRAMELOG_D3D;
+    if (!strncasecmp(s, "user32", 6) || !strncasecmp(s, "win32u", 6)) return CPU_FRAMELOG_GUI;
+    return CPU_FRAMELOG_OTHER;
+}
 static pthread_mutex_t native_lock = PTHREAD_MUTEX_INITIALIZER;
 static u64 return_stub;
 
@@ -36,6 +49,7 @@ u64 native_stub(const char *dll, const char *name, ApiFn fn) { // fn NULL: hàm 
     pthread_mutex_lock(&native_lock);
     if (native_count == STUB_MAX) die("quá nhiều hàm API");
     u32 k = native_count++;
+    groups[k] = fl_group(dll);
     natives[k].fn = fn; natives[k].dll = dll; natives[k].name = name;
     u8 *p = stubs + STUB * k;
     memcpy(p + 1, &k, 4);
@@ -77,7 +91,7 @@ void native_call(Cpu *c, u32 k) {
     atomic_store_explicit(&c->in_api, 1, memory_order_release);
     bool show = traced(k);
     if (show) fprintf(stderr, "[%u] %s.%s(%lx, %lx, %lx, %lx)\n", self->id, natives[k].dll, natives[k].name, (long)c->r[RCX], (long)c->r[RDX], (long)c->r[R8], (long)c->r[R9]);
-    u64 v = natives[k].fn(c); // rip vẫn ở cửa API trong lúc này: phần ngoại lệ dựa vào đó
+    u64 v = fl_detail() ? fl_api(c, natives[k].fn, native_group(k)) : natives[k].fn(c); // rip vẫn ở cửa API trong lúc này: phần ngoại lệ dựa vào đó
     if (show) fprintf(stderr, "[%u] %s = %lx\n", self->id, natives[k].name, (long)v);
     c->r[RAX] = v;
     c->rip = *(u64 *)c->r[RSP];
@@ -94,13 +108,19 @@ const char *native_info(u32 k, void **fn) {
     return natives[k].name ? natives[k].name : "";
 }
 
+bool native_label(u32 k, char *out, size_t cap);
+bool native_label(u32 k, char *out, size_t cap) {
+    if (k >= STUB_MAX || !natives[k].name || !*natives[k].name) return false;
+    snprintf(out, cap, "%s.%s", natives[k].dll ? natives[k].dll : "?", natives[k].name);
+    return true;
+}
 // Tên hàm của cửa API đang đứng ở rip, cho báo cáo ngăn xếp. false: rip không phải cửa API
 bool native_at(u64 rip, char *out, size_t cap);
 bool native_at(u64 rip, char *out, size_t cap) {
     u32 k; if (!rip || (rip - (u64)stubs >= STUB * STUB_MAX && !module_at(rip))) return false;
     if (*(u8 *)rip != 0xf4) return false;
-    memcpy(&k, (u8 *)rip + 1, 4); if (k >= STUB_MAX || !natives[k].name) return false;
-    snprintf(out, cap, "%s.%s", natives[k].dll ? natives[k].dll : "?", natives[k].name); return true;
+    memcpy(&k, (u8 *)rip + 1, 4);
+    return native_label(k, out, cap);
 }
 
 // Hàm ghi lệnh vẽ và hàm của thiết bị D3D12: chỉ đọc tham số game đưa vào, mà luật API cấm luồng khác sửa chúng giữa chừng. Fence, Map, QueryInterface
@@ -277,6 +297,7 @@ Thread *thread_new(u64 stack_size) {
 
 void thread_free(Thread *t) { // luồng tự gọi cho chính nó, hoặc luồng mẹ gọi khi con chưa từng chạy
     if (t == self || !self) { free(decoded); decoded = NULL; }
+    if (fl_forget) fl_forget(&t->cpu);
     jit_thread_free(&t->cpu);
     munmap(t->teb, t->stack_high - (u64)t->teb);
     free(t);

@@ -1,6 +1,7 @@
 // vigil-run: mở một EXE Windows x64.
 #include "nt_ext.h"
 #include "toi_uu.h"
+#include "frame_log.h"
 #include "bo_nho.h"
 #include <signal.h>
 #include <strings.h>
@@ -80,6 +81,7 @@ static struct timespec began;
 static bool opt_table;
 void main_report(void); void jit_help_print(void);
 void main_report(void) {
+    if (fl_on()) fl_finish(stderr);
     if (atomic_load(&ram_stats)) { ram_line(stderr); ram_detail(stderr); }
     if (opt_table) { frame_report(stderr); opt_report(stderr); ram_report(stderr); }
     else if (lock_trace) opt_counters(stderr);

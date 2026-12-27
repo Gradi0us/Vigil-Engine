@@ -17,6 +17,7 @@
 #include <limits.h>
 #include <stddef.h>
 #include "toi_uu.h"
+#include "frame_log.h"
 #include "jit_cache.h"
 #include "smc.h"
 #include "bo_nho.h"
@@ -480,6 +481,7 @@ static Region **regions; static int region_n, region_cap; // xếp theo base
 MUTEX(vm_mu);
 static u64 vm_generation = 1;
 void vm_jit_forget(void) { vm_generation++; }
+bool vm_jit_try_pin(void) { return !pthread_mutex_trylock(&vm_mu); }
 void vm_jit_pin(bool enter) {
     if (enter) LOCK(vm_mu);
     else UNLOCK(vm_mu);
@@ -1888,6 +1890,7 @@ static u64 file_rw(Cpu *c, u64 h, void *buf, u32 n, u32 *got, Ov *ov, bool wr) {
         if (!wr && f->type != FT_DISK) break; // ống và bàn phím: có bao nhiêu trả bấy nhiêu
     }
     if (err && done) err = 0;
+    if (fl_on() && !wr && f->type == FT_DISK) fl_add(CPU_FRAMELOG_READ, done);
     if (!wr && done && f->type == FT_DISK && opt_on(OPT_IO_AHEAD)) ahead_read(f, off, done);
     if (off >= 0 && !(f->flags & 0x40000000)) lseek(f->fd, off + (i64)done, SEEK_SET);
     if (!wr && n && !done && !err) { if (f->type == FT_PIPE) err = E_BROKENPIPE; else if (ov && f->type == FT_DISK) err = E_EOF; }

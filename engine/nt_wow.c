@@ -11,6 +11,7 @@
 //   m, M chuỗi khuôn của printf, scanf (hẹp, rộng)   v tham số thay đổi     V va_list    Bn struct n ô truyền theo giá trị    ! chưa đổi được
 #define _GNU_SOURCE
 #include "nt_wow.h"
+#include "frame_log.h"
 #include <alloca.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -303,7 +304,7 @@ static void *spread(const void *fmt, bool wide, bool scan, u32 **src, u64 *out, 
 }
 
 // ======== cửa API ========
-typedef struct { const char *name, *sig; ApiFn fn; const WowSpecial *special; u16 bytes; bool stdcall_, scan; i8 copy; char hook; i16 slot; } Nat; // slot > 0: hàm thứ slot - 1 của một giao diện COM
+typedef struct { const char *name, *sig; ApiFn fn; const WowSpecial *special; u16 bytes; bool stdcall_, scan; i8 copy; char hook; i16 slot; u8 group; } Nat; // slot > 0: hàm thứ slot - 1 của một giao diện COM
 // Hàm trả về con trỏ tới vùng tĩnh của engine: chép xuống vùng thấp. Số dương: chừng ấy byte. -1: chuỗi, -2: chuỗi rộng, -3: struct lconv
 static const struct { const char *name; i8 copy; } copies[] = { { "localtime", 36 }, { "gmtime", 36 }, { "_localtime32", 36 }, { "_gmtime32", 36 }, { "_localtime64", 36 }, { "_gmtime64", 36 }, { "asctime", -1 }, { "ctime", -1 }, { "_ctime32", -1 }, { "_ctime64", -1 },
     { "strerror", -1 }, { "_strerror", -1 }, { "setlocale", -1 }, { "getenv", -1 }, { "inet_ntoa", -1 }, { "GetCommandLineA", -1 }, { "tmpnam", -1 }, { "_wcserror", -2 }, { "_wasctime", -2 }, { "_wctime", -2 }, { "_wgetenv", -2 }, { "GetCommandLineW", -2 }, { "_wsetlocale", -2 }, { "localeconv", -3 },
@@ -687,6 +688,7 @@ u32 wow_stub_named(const char *dll, const char *name, u64 at64) { // at64: cửa
     k = ++nat_n;
     if (k >= RETURN_STUB) die("quá nhiều hàm API");
     Nat *x = &nats[k];
+    x->group = fl_group(dll);
     x->name = wow_strdup(name); x->fn = (ApiFn)fn; x->sig = sig_find(name);
     x->scan = strstr(name, "scanf") != NULL;
     for (size_t j = 0; j < sizeof copies / sizeof *copies; j++) if (!strcmp(copies[j].name, name)) x->copy = copies[j].copy;
@@ -706,6 +708,7 @@ static u32 method_stub(const char *sig, const char *iface, int slot) {
     u32 k = ++nat_n; Nat *x = &nats[k];
     if (k >= RETURN_STUB) die("quá nhiều hàm API");
     char name[96]; snprintf(name, sizeof name, "%s, hàm thứ %d", iface, slot);
+    x->group = fl_group(iface);
     x->name = wow_strdup(name); x->sig = sig[0] == '?' ? "si!" : sig; x->stdcall_ = sig[0] != 'c'; x->bytes = (u16)sig_bytes(x->sig); x->slot = (i16)(slot + 1); const char *hk = strchr(x->sig, '@'); if (hk) x->hook = hk[1];
     u8 *p = (u8 *)(u64)(stubs32 + k * STUB32);
     memcpy(p + 1, &k, 4); p[0] = 0xf4;
@@ -969,6 +972,7 @@ void wow_native(Cpu *c, u32 k) {
     atomic_store_explicit(&c->in_api, 1, memory_order_release);
     if (wow_trace) fprintf(stderr, "[%u] %s(%x, %x, %x, %x)\n", self->id, x->name, a[0], a[1], a[2], a[3]);
     u64 v = 0;
+    bool outer = fl_detail() && fl_begin(x->group);
     extern bool dxgi_private32(ApiFn, u32 *, u64 *);
     if (!(x->slot && dxgi_private32(fn,a,&v)) && (!x->special || !x->special->fn(c, a, &v))) {
         if (!fn) die("chưa có hàm %s, bị gọi từ %#x (chương trình 32 bit)", x->name, back);
@@ -979,6 +983,7 @@ void wow_native(Cpu *c, u32 k) {
             v = wow_hook_after(c, x->hook, a, v);
         }
     }
+    fl_end(outer);
     if (wow_trace) fprintf(stderr, "[%u] %s = %lx\n", self->id, x->name, (long)v);
     if (atomic_load_explicit(&over_wait, memory_order_relaxed) > 0) over_sync();
     if (atomic_load_explicit(&wave_wait, memory_order_relaxed) > 0) wave_sync();

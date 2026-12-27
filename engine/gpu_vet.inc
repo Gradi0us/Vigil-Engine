@@ -52,27 +52,32 @@ void vet_force(void) {
 }
 #endif
 static VKAPI_ATTR VkResult VKAPI_CALL vet_submit(VkQueue q, u32 n, const VkSubmitInfo2 *i, VkFence f) {
+    if (fl_on()) fl_add(CPU_FRAMELOG_SUBMIT, 1);
     return vet_check(vet.submit(q, n, i, f), "submit");
 }
 static VKAPI_ATTR VkResult VKAPI_CALL vet_fences(VkDevice d, u32 n, const VkFence *f, VkBool32 all, uint64_t t) {
+    if (fl_on()) fl_add(CPU_FRAMELOG_WAIT, 1);
     return vet_check(vet.fences(d, n, f, all, t), "fence");
 }
 static VKAPI_ATTR VkResult VKAPI_CALL vet_wait(VkDevice d, const VkSemaphoreWaitInfo *i, uint64_t t) {
+    if (fl_on()) fl_add(CPU_FRAMELOG_WAIT, 1);
     return vet_check(vet.wait(d, i, t), "wait");
 }
 static VKAPI_ATTR VkResult VKAPI_CALL vet_poll(VkDevice d, VkSemaphore s, uint64_t *p) {
     return vet_check(vet.poll(d, s, p), "poll");
 }
 static VKAPI_ATTR VkResult VKAPI_CALL vet_idle(VkQueue q) {
+    if (fl_on()) fl_add(CPU_FRAMELOG_WAIT, 1);
     return vet_check(vet.idle(q), "idle");
 }
 static void vet_install(Dev *d) {
-    vet.d = d;
+    if (opt_on(OPT_GPU_VET)) vet.d = d;
     vet.submit = d->vkQueueSubmit2; d->vkQueueSubmit2 = vet_submit;
     vet.fences = d->vkWaitForFences; d->vkWaitForFences = vet_fences;
     vet.wait = d->vkWaitSemaphores; d->vkWaitSemaphores = vet_wait;
-    vet.poll = d->vkGetSemaphoreCounterValue; d->vkGetSemaphoreCounterValue = vet_poll;
     vet.idle = d->vkQueueWaitIdle; d->vkQueueWaitIdle = vet_idle;
+    if (!vet.d) return;
+    vet.poll = d->vkGetSemaphoreCounterValue; d->vkGetSemaphoreCounterValue = vet_poll;
 #ifdef VK_EXT_device_fault
     if (dev_ext(d, "VK_EXT_device_fault"))
         vet.fault = (PFN_vkGetDeviceFaultInfoEXT)d->vkGetDeviceProcAddr(d->h, "vkGetDeviceFaultInfoEXT");

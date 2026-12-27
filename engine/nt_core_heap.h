@@ -58,7 +58,12 @@ static inline Lane *lane_in(Heap *h) {
     if (!h->lane) return my_lane ? my_lane : lane_new();
     static _Atomic u32 seq; static __thread u32 mine; if (!mine) mine = 1 + atomic_fetch_add(&seq, 1) % LANES;
     Lane *l = &h->lane[mine - 1];
-    for (u32 spin = 0; atomic_exchange_explicit(&l->busy, 1, memory_order_acquire); spin++) if (spin > 50) sched_yield();
+    u64 start = 0;
+    for (u32 spin = 0; atomic_exchange_explicit(&l->busy, 1, memory_order_acquire); spin++) {
+        if (!spin && fl_detail()) start = fl_now();
+        if (spin > 50) { fl_spin(start); start = 0; sched_yield(); }
+    }
+    fl_spin(start);
     return l;
 }
 static inline void lane_out(Heap *h, Lane *l) { if (h->lane) atomic_store_explicit(&l->busy, 0, memory_order_release); }

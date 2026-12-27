@@ -8,6 +8,16 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#include "frame_log.h"
+_Atomic u64 fl_counts[CPU_FRAMELOG_COUNT], fl_mouse_at, fl_present_at, fl_serial;
+_Thread_local u64 fl_sync, fl_jit, fl_blocks;
+#include "frame_locks.h"
+_Thread_local FlBuild fl_build;
+_Thread_local u64 fl_d3d_start;
+_Thread_local u64 fl_local[CPU_FRAMELOG_COUNT];
+_Thread_local _Atomic u64 fl_signals, fl_signal_ns;
+_Atomic u64 tap_frames, tap_reads;
+
 CsSample *cs_samples;
 bool lock_release, lock_trace;
 _Atomic u32 lock_serial;
@@ -102,7 +112,7 @@ bool image_set(const char *name, int level) { return set_level(name, level, 2); 
 static void apply(char *s, u8 who) {
     for (char *save, *p = strtok_r(s, ";, \t\r\n", &save); p; p = strtok_r(NULL, ";, \t\r\n", &save)) {
         if (!strcasecmp(p, "tat")) for (int i = 0; i < IMAGE_COUNT; i++) set_level(images[i].name, i == IMAGE_TILE ? 100 : 0, who);
-        if (!strcasecmp(p, "tat") || !strcasecmp(p, "bat")) { for (int k = 0; k < OPT_COUNT; k++) if ((k != OPT_GPU_SMOOTH && k != OPT_GPU_CHEAP && k != OPT_GPU_ASTC && k != OPT_GPU_BC_COLD && k != OPT_GPU_BC_FILE && k != OPT_MEM_PAGES && k != OPT_MEM_LIMIT && k != OPT_MEM_PAGE && k != OPT_MEM_CACHE && !(k >= OPT_MEM_QUOTA && k <= OPT_MEM_STALE) && !(k >= OPT_MEM_PREPARE && k <= OPT_RAM_CLUSTER)) || p[0] == 't' || p[0] == 'T') put(k, p[0] == 'b' || p[0] == 'B', who); continue; }
+        if (!strcasecmp(p, "tat") || !strcasecmp(p, "bat")) { for (int k = 0; k < OPT_COUNT; k++) if ((k != OPT_CPU_X15_SPIN && k != OPT_CPU_AHEAD_ENABLE && k != OPT_CPU_FRAMELOG && k != OPT_GPU_SMOOTH && k != OPT_GPU_CHEAP && k != OPT_GPU_ASTC && k != OPT_GPU_BC_COLD && k != OPT_GPU_BC_FILE && k != OPT_MEM_PAGES && k != OPT_MEM_LIMIT && k != OPT_MEM_PAGE && k != OPT_MEM_CACHE && !(k >= OPT_MEM_QUOTA && k <= OPT_MEM_STALE) && !(k >= OPT_MEM_PREPARE && k <= OPT_RAM_CLUSTER)) || p[0] == 't' || p[0] == 'T') put(k, p[0] == 'b' || p[0] == 'B', who); continue; }
         if (!strcasecmp(p, "cao")) { for (size_t k = 0; k < sizeof fast; k++) put(fast[k], true, who); for (size_t k = 0; k < sizeof slow; k++) put(slow[k], false, who); continue; }
         char *eq = strchr(p, '='); if (eq) *eq = 0;
         if (!strncasecmp(p, "hinh.", 5)) {
@@ -113,7 +123,8 @@ static void apply(char *s, u8 who) {
             continue;
         }
         int k = opt_find(p);
-        if (k < 0) fprintf(stderr, "vigil: không có công tắc \"%s\"\n", p); else if (k == OPT_GPU_ASTC) {
+        if (k < 0) fprintf(stderr, "vigil: không có công tắc \"%s\"\n", p); else if (k == OPT_CPU_FRAMELOG && eq && !strcmp(eq + 1, "2")) put(k, 2, who);
+        else if (k == OPT_GPU_ASTC) {
             if (eq && eq[1] >= '0' && eq[1] <= '3' && !eq[2]) put(k, (u8)(eq[1] - '0'), who);
         } else put(k, !eq || atoi(eq + 1) != 0, who);
     }
@@ -264,7 +275,18 @@ void opt_counters(FILE *f) { // bộ đếm khoá, chờ và tra mã; chỉ có 
         fputc('\n', f);
     }
 }
+_Atomic u64 cpu_ahead_wasted;
+void cpu_ahead_report(FILE *f) {
+    if (!opt_on(OPT_CPU_AHEAD_ENABLE)) return;
+    u64 used = atomic_load(&vg_opt_gain[OPT_CPU_AHEAD_ENABLE]);
+    u64 wasted = atomic_load(&cpu_ahead_wasted);
+    u64 made = atomic_load(&vg_opt_hits[OPT_CPU_AHEAD_ENABLE]);
+    fprintf(f, "CPU_AHEAD total=%llu used=%llu wasted=%llu pending=%llu\n",
+        (unsigned long long)made, (unsigned long long)used, (unsigned long long)wasted,
+        (unsigned long long)(made - used - wasted));
+}
 void opt_report(FILE *f) {
+    cpu_ahead_report(f);
     opt_counters(f);
     if (opt_on(OPT_SYNC_MAN)) {
         pthread_mutex_lock(&display_mu);

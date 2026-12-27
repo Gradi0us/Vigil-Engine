@@ -3,6 +3,7 @@
 #include "d3d_bc.h"
 #include "d3d_vram.h"
 #include "toi_uu.h"
+#include "frame_log.h"
 #include "chen_khung.h"
 #include "bo_nho.h"
 #include <dlfcn.h>
@@ -328,7 +329,9 @@ static VKAPI_ATTR void VKAPI_CALL uncount_pool(VkDevice d, VkCommandPool p, cons
 static VKAPI_ATTR VkResult VKAPI_CALL count_graphics(VkDevice d, VkPipelineCache c, u32 n, const VkGraphicsPipelineCreateInfo *i, const VkAllocationCallbacks *a, VkPipeline *p) {
     u64 start = now_ns();
     VkResult r = make_graphics(d, c, n, i, a, p);
-    atomic_fetch_add(&loads.build,now_ns()-start);
+    u64 elapsed = now_ns() - start;
+    if (fl_on()) { fl_add(CPU_FRAMELOG_PIPE, elapsed); if (!r) fl_add(CPU_FRAMELOG_PIPES, n); }
+    atomic_fetch_add(&loads.build,elapsed);
     if (!r) atomic_fetch_add(&loads.pipes,n);
     for (u32 k = 0; k < n; k++) if (p[k]) ram_note(LOG_PIPES, 1);
     return r;
@@ -336,7 +339,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL count_graphics(VkDevice d, VkPipelineCache
 static VKAPI_ATTR VkResult VKAPI_CALL count_compute(VkDevice d, VkPipelineCache c, u32 n, const VkComputePipelineCreateInfo *i, const VkAllocationCallbacks *a, VkPipeline *p) {
     u64 start = now_ns();
     VkResult r = make_compute(d, c, n, i, a, p);
-    atomic_fetch_add(&loads.build,now_ns()-start);
+    u64 elapsed = now_ns() - start;
+    if (fl_on()) { fl_add(CPU_FRAMELOG_PIPE, elapsed); if (!r) fl_add(CPU_FRAMELOG_PIPES, n); }
+    atomic_fetch_add(&loads.build,elapsed);
     if (!r) atomic_fetch_add(&loads.pipes,n);
     for (u32 k = 0; k < n; k++) if (p[k]) ram_note(LOG_PIPES, 1);
     return r;
@@ -490,7 +495,7 @@ static void dev_open(void) {
         }
         pthread_mutex_unlock(&loads.mu);
     }
-    if (atomic_load(&ram_stats)) {
+    if (atomic_load(&ram_stats) || fl_on()) {
         atomic_store(&ram_driver, drv_on);
         make_pool = d->vkCreateCommandPool; d->vkCreateCommandPool = count_pool;
         drop_pool = d->vkDestroyCommandPool; d->vkDestroyCommandPool = uncount_pool;
@@ -498,7 +503,7 @@ static void dev_open(void) {
         make_compute = d->vkCreateComputePipelines; d->vkCreateComputePipelines = count_compute;
         drop_pipeline = d->vkDestroyPipeline; d->vkDestroyPipeline = uncount_pipeline;
     }
-    if (opt_on(OPT_GPU_VET)) vet_install(d);
+    if (opt_on(OPT_GPU_VET) || fl_on()) vet_install(d);
     bc_install(d); clip_install(d);
     formats_patch(d);
     cache_open(d);
@@ -1660,7 +1665,7 @@ u32 swap_present_image(Swap *s, VkImage src, VkImageLayout layout, VkFormat fmt,
         if (!s->surface && !window_open(s)) { fp_leave(fp); return DXGI_STATUS_OCCLUDED; }
     }
     cache_tick(s->d, false);
-    if (gpu_dem || atomic_load_explicit(&ram_stats, memory_order_relaxed) || opt_on(OPT_MEM_PREPARE)) time_close(s->d);
+    if (fl_on() || gpu_dem || atomic_load_explicit(&ram_stats, memory_order_relaxed) || opt_on(OPT_MEM_PREPARE)) time_close(s->d);
     frame_present();
     VkResult r = s->surface ? present_driver(s, src, layout, fmt, w, h, interval, (u32)ww, (u32)wh, sampled, samples) : present_copy(s, src, layout, fmt, w, h, interval);
     fp_leave(fp);
