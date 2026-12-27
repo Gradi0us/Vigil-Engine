@@ -706,6 +706,8 @@ static void batch_test(void) {
     dv = old;
 }
 static void file_test(void) {
+    u8 stream = vg_opt[OPT_VRAM_STREAM];
+    vg_opt[OPT_VRAM_STREAM] = 0; // bài này thử đường ghi ngay của gpu.bctep
     u8 data[64]={0};
     int fd=open("/dev/full",O_WRONLY);
     u64 bytes=file_written;
@@ -745,6 +747,7 @@ static void file_test(void) {
     ok(back_file(NULL, sizeof data) == MAP_FAILED, "không dùng lại con trỏ đã hủy");
     vg_opt[OPT_MEM_BC_BACK] = before;
     atomic_store(&file_active,false);
+    vg_opt[OPT_VRAM_STREAM] = stream;
 }
 static void cold_test(void) {
     u8 src[2][3][80], expected[2][160];
@@ -924,7 +927,8 @@ static void config_test(void) {
         bool def, live;
         const char *name;
         opt_info(k, &name, &def, &live);
-        ok(!def && !live && !opt_on(k) && opt_find(name) == k, "GPU v2/v3 chỉ bật riêng lúc khởi động");
+        bool want = k == OPT_VRAM_STREAM; // lưu nền bản BC gốc là mặc định
+        ok(def == want && !live && opt_find(name) == k && (want || !opt_on(k)), "GPU v2/v3 chỉ bật riêng lúc khởi động");
     }
     char cold[] = "gpu.bcnguoi=1", reset[] = "tat";
     opt_live(cold); ok(opt_on(OPT_GPU_BC_COLD), "bật BC nguội riêng");
