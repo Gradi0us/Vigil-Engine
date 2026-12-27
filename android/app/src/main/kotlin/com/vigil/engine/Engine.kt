@@ -60,6 +60,6 @@ object Engine {
     class Opt(val name: String, val def: Boolean, val live: Boolean, val on: Boolean, val hits: Long, val what: String, val fast: Boolean)
     fun optList(): List<Opt> = opts()?.toString(Charsets.UTF_8)?.lines()?.mapNotNull { row ->
         val f = row.split('\t')
-        if (f.size < 8 || f[7] != "1") null else Opt(f[0], f[1] == "1", f[2] == "1", f[3] == "1", f[4].toLongOrNull() ?: 0, f[5], f[6] == "1")
+        if (f.size < 8 || f[7] != "1") null else Opt(f[0], f[1] == "1", f[2] == "1", f[3] == "1", f[4].toLongOrNull() ?: 0, EngineText.description(f[0], f[5]), f[6] == "1")
     } ?: emptyList()
 }

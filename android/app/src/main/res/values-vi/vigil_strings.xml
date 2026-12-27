@@ -1,0 +1,5 @@
+<resources>
+    <string name="vigil_engine_name">Vigil Engine</string>
+    <string name="vigil_keep_desk">Giữ các chương trình Windows đang mở chạy tiếp khi chuyển sang app khác</string>
+    <string name="vigil_keep_play">Giữ chương trình Windows của người dùng chạy tiếp khi chuyển sang app khác</string>
+</resources>

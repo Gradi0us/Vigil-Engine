@@ -15,30 +15,30 @@
     <uses-feature android:name="android.hardware.gamepad" android:required="false" />
 
     <!-- allowNativeHeapPointerTagging, memtagMode, gwpAsanMode: mã Windows cất dữ liệu ở byte cao của con trỏ, và engine tự lo lấy vùng nhớ của nó -->
-    <application android:name=".App" android:label="Vigil Engine" android:icon="@drawable/ic_vigil" android:theme="@style/Vigil"
+    <application android:name=".App" android:label="@string/vigil_engine_name" android:icon="@drawable/ic_vigil" android:theme="@style/Vigil"
         android:allowNativeHeapPointerTagging="false" android:memtagMode="off" android:gwpAsanMode="never"
         android:largeHeap="true" android:hasFragileUserData="true" android:allowBackup="false"
         android:requestLegacyExternalStorage="true" android:enableOnBackInvokedCallback="false" android:appCategory="game" android:isGame="true"
         tools:ignore="UnusedAttribute" tools:targetApi="tiramisu">
         <meta-data android:name="android.game_mode_config" android:resource="@xml/game_mode" />
-        <activity android:name=".MainActivity" android:exported="true" android:configChanges="keyboard|keyboardHidden|navigation">
+        <activity android:label="@string/vigil_engine_name" android:name=".MainActivity" android:exported="true" android:configChanges="keyboard|keyboardHidden|navigation">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
         <!-- Tiến trình riêng: engine thay bộ xử lý tín hiệu, chiếm các địa chỉ cố định của Windows, và kết thúc bằng _exit -->
-        <activity android:name=".PlayActivity" android:process=":engine" android:exported="false" android:launchMode="singleTask" android:taskAffinity="com.vigil.engine.choi"
+        <activity android:label="@string/vigil_engine_name" android:name=".PlayActivity" android:process=":engine" android:exported="false" android:launchMode="singleTask" android:taskAffinity="com.vigil.engine.choi"
             android:screenOrientation="sensorLandscape" android:theme="@style/Vigil.Play" android:resizeableActivity="true"
             android:configChanges="keyboard|keyboardHidden|orientation|screenSize|screenLayout|smallestScreenSize|density|navigation|uiMode|touchscreen|fontScale|locale|layoutDirection" />
-        <activity android:name=".DesktopActivity" android:process=":desk" android:exported="false" android:launchMode="singleTask" android:taskAffinity="com.vigil.engine.may"
+        <activity android:label="@string/vigil_engine_name" android:name=".DesktopActivity" android:process=":desk" android:exported="false" android:launchMode="singleTask" android:taskAffinity="com.vigil.engine.may"
             android:screenOrientation="sensorLandscape" android:theme="@style/Vigil.Play" android:resizeableActivity="true" android:windowSoftInputMode="adjustNothing"
             android:configChanges="keyboard|keyboardHidden|orientation|screenSize|screenLayout|smallestScreenSize|density|navigation|uiMode|touchscreen|fontScale|locale|layoutDirection" />
-        <service android:name=".DeskKeep" android:process=":desk" android:exported="false" android:foregroundServiceType="specialUse">
-            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="Giữ các chương trình Windows đang mở chạy tiếp khi chuyển sang app khác" />
+        <service android:label="@string/vigil_engine_name" android:name=".DeskKeep" android:process=":desk" android:exported="false" android:foregroundServiceType="specialUse">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="@string/vigil_keep_desk" />
         </service>
-        <service android:name=".KeepService" android:process=":engine" android:exported="false" android:foregroundServiceType="specialUse">
-            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="Giữ chương trình Windows của người dùng chạy tiếp khi chuyển sang app khác" />
+        <service android:label="@string/vigil_engine_name" android:name=".KeepService" android:process=":engine" android:exported="false" android:foregroundServiceType="specialUse">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="@string/vigil_keep_play" />
         </service>
     </application>
 </manifest>

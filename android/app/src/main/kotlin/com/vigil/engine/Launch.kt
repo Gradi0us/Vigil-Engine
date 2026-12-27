@@ -5,6 +5,10 @@ import android.content.Intent
 import java.io.File
 
 object Launch {
+    @JvmStatic fun vietnamese(c: Context): Boolean {
+        Look.initLanguage(c)
+        return Look.vi()
+    }
     @JvmStatic fun fast(c: Context) = Store.fast(c)
     @JvmStatic fun setFast(c: Context, on: Boolean) = Store.setFast(c, on)
     // gpu.astc: giảm nhẹ chất lượng ảnh nên chỉ người dùng mới được bật

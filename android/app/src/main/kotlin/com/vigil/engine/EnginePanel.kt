@@ -37,10 +37,21 @@ class EnginePanel(private val a: Activity, private val list: LinearLayout, priva
     private fun line(title: String, note: String, right: View?, tag: String = "", warn: Boolean = false): LinearLayout {
         val left = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL }
         left.addView(LinearLayout(a).apply { gravity = Gravity.CENTER_VERTICAL
-            addView(words(title, 15f), LinearLayout.LayoutParams(-2, -2, 0f))
+            addView(words(title, 15f), LinearLayout.LayoutParams(0, -2, 1f))
             if (tag.isNotEmpty()) addView(words(tag, 11f, if (warn) Look.RED else Look.DIM).apply { background = Look.round(0x1AFFFFFF, dp(6).toFloat()); setPadding(dp(6), dp(1), dp(6), dp(2)) }, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(8) }) })
         if (note.isNotEmpty()) left.addView(words(note, 12.5f, Look.DIM).apply { setPadding(0, dp(2), dp(12), 0); setLineSpacing(0f, 1.15f) })
-        val row = LinearLayout(a).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(0, dp(10), 0, dp(10)); addView(left, LinearLayout.LayoutParams(0, -2, 1f)); if (right != null) addView(right) }
+        val row = LinearLayout(a).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(10), 0, dp(10))
+            if (right is LinearLayout) {
+                orientation = LinearLayout.VERTICAL
+                addView(left, LinearLayout.LayoutParams(-1, -2))
+                addView(android.widget.HorizontalScrollView(a).apply { addView(right) })
+            } else {
+                addView(left, LinearLayout.LayoutParams(0, -2, 1f))
+                if (right != null) addView(right)
+            }
+        }
         list.addView(row); return row
     }
     private fun choice(names: List<String>, now: Int, pick: (Int) -> Unit) = LinearLayout(a).apply {
@@ -48,6 +59,18 @@ class EnginePanel(private val a: Activity, private val list: LinearLayout, priva
         names.forEachIndexed { i, s -> addView(words(s, 13.5f, if (i == now) Look.INK else Look.TEXT, i == now).apply { gravity = Gravity.CENTER; setPadding(dp(14), 0, dp(14), 0); minHeight = dp(40); background = Look.press(dp(9).toFloat(), if (i == now) Look.round(Look.TEAL, dp(9).toFloat()) else null); isSelected = i == now; setOnClickListener { if (i != now) pick(i) } }) }
     }
     @Suppress("DEPRECATION") private fun flip(on: Boolean, name: String, act: (Switch, Boolean) -> Unit) = Switch(a).apply { isChecked = on; contentDescription = name; setOnCheckedChangeListener { v, x -> if (v.isPressed || v.isAccessibilityFocused) act(this, x) } }
+    fun language(changed: () -> Unit) {
+        val codes = listOf("system", "vi", "en")
+        val labels = listOf(t("Theo máy", "System"), t("Tiếng Việt", "Tiếng Việt"), "English")
+        list.addView(words(t("Ngôn ngữ", "Language"), 15f))
+        list.addView(android.widget.HorizontalScrollView(a).apply {
+            addView(choice(labels, codes.indexOf(Store.language(a))) {
+                Store.setLanguage(a, codes[it])
+                changed()
+            })
+        })
+    }
+
     private fun reset() { Store.setMemory(a, null); Store.setOptics(a, 0, 100); Store.setSharpness(a, 0); Store.setFluid(a, 0); Store.setCompression(a, 0); Store.setOpt(a, "hinh.net", null); Store.setFast(a, false); for (o in opts) Store.setOpt(a, o.name, null); for (o in opts) if (o.name != "ban.chung") apply(o, o.def); again() }
 
     private fun environment() {
@@ -130,8 +153,8 @@ class EnginePanel(private val a: Activity, private val list: LinearLayout, priva
                 if (ram > 0) { setText(ram.toString()); selectAll() }
             }
             val dialog = AlertDialog.Builder(a).setTitle(t("RAM thật tối đa (MB)", "Maximum RAM (MB)"))
-                .setView(input).setNegativeButton(android.R.string.cancel, null)
-                .setPositiveButton(android.R.string.ok, null).show()
+                .setView(input).setNegativeButton(t("Hủy", "Cancel"), null)
+                .setPositiveButton(t("Đồng ý", "OK"), null).show()
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                 val n = input.text.toString().toIntOrNull()
                 if (n == null || n !in 1..max) input.error = "1–$max MB"
@@ -205,7 +228,7 @@ class EnginePanel(private val a: Activity, private val list: LinearLayout, priva
     }
     private fun LinearLayout.pills(names: List<String>, now: Int, slots: Int = names.size, pick: (Int) -> Unit) = addView(LinearLayout(a).apply {
         weightSum = slots.toFloat() // hàng cuối thiếu ô vẫn giữ bề rộng như hàng trên
-        names.forEachIndexed { i, s -> addView(words(s, 14f, if (i == now) Look.INK else Look.TEXT, true).apply { gravity = Gravity.CENTER; maxLines = 1; minHeight = dp(42); background = Look.press(dp(10).toFloat(), Look.round(if (i == now) Look.TEAL else 0x1FFFFFFF, dp(10).toFloat())); isSelected = i == now; setOnClickListener { if (i != now) pick(i) } }, LinearLayout.LayoutParams(0, -2, 1f).apply { if (i > 0) marginStart = dp(6) }) }
+        names.forEachIndexed { i, s -> addView(words(s, 14f, if (i == now) Look.INK else Look.TEXT, true).apply { gravity = Gravity.CENTER; minHeight = dp(42); setPadding(dp(2), dp(4), dp(2), dp(4)); background = Look.press(dp(10).toFloat(), Look.round(if (i == now) Look.TEAL else 0x1FFFFFFF, dp(10).toFloat())); isSelected = i == now; setOnClickListener { if (i != now) pick(i) } }, LinearLayout.LayoutParams(0, -2, 1f).apply { if (i > 0) marginStart = dp(6) }) }
     }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
     private fun vigil() {
         val mode = Store.optics(a)
@@ -252,7 +275,7 @@ class EnginePanel(private val a: Activity, private val list: LinearLayout, priva
             addView(words(hint + t("Áp dụng cho cả ảnh, kể cả chữ, từ lần mở game hoặc màn hình nền sau.",
                 "Applies to the full frame, including text, next time you open the game or desktop."), 12.5f, Look.DIM).apply { setPadding(0, dp(10), 0, 0) })
         }
-        val net = Store.sharpness(a); val nets = listOf(t("Tắt", "Off"), "Lite", "Medium", "Ultra")
+        val net = Store.sharpness(a); val nets = listOf(t("Tắt", "Off"), t("Nhẹ", "Lite"), t("Vừa", "Medium"), t("Mạnh", "Ultra"))
         block("rcas", "Vigil RCAS", nets[net]) {
             addView(words(t("Làm nét viền và chi tiết của hình, không tạo viền trắng. Đổi được ngay khi đang chơi.", "Sharpens edges and detail without white halos. Can be changed while playing."), 12.5f, Look.DIM))
             pills(nets, net) { i -> Store.setSharpness(a, i); apply(); again() }
@@ -265,7 +288,7 @@ class EnginePanel(private val a: Activity, private val list: LinearLayout, priva
             pills(motion, fluid) { i -> Store.setFluid(a, i * 2); apply(); again() }
         }
         block("lumina", "Vigil Lumina", null) {}
-        val level = Store.compression(a); val levels = listOf(t("Tắt", "Off"), "Quality", "Medium", "Performance")
+        val level = Store.compression(a); val levels = listOf(t("Tắt", "Off"), t("Chất lượng", "Quality"), t("Vừa", "Medium"), t("Hiệu năng", "Performance"))
         block("nen", t("Nén ảnh", "Texture compression"), levels[level]) {
             addView(words(listOf(
                 t("Giữ nguyên ảnh của game, tốn RAM nhất.", "Original textures, uses the most RAM."),

@@ -27,7 +27,7 @@ object Files {
     fun copyTree(c: Context, tree: Uri, to: File, say: (String) -> Unit): Int {
         var files = 0; var bytes = 0L; var told = 0L
         fun walk(id: String, dir: File) {
-            if (!dir.isDirectory && !dir.mkdirs()) throw IOException("không tạo được ${dir.path}")
+            if (!dir.isDirectory && !dir.mkdirs()) throw IOException(Look.t("không tạo được ${dir.path}", "Can't create ${dir.path}"))
             val kids = ArrayList<Triple<String, String, Boolean>>()
             c.contentResolver.query(DocumentsContract.buildChildDocumentsUriUsingTree(tree, id),
                 arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_MIME_TYPE), null, null, null)?.use { q ->
@@ -37,10 +37,10 @@ object Files {
                 if (name.contains('/') || name == "." || name == "..") continue           // tên do bên ngoài đưa: không cho thoát khỏi thư mục đích
                 val target = File(dir, name)
                 if (isDir) { walk(kid, target); continue }
-                val from = c.contentResolver.openInputStream(DocumentsContract.buildDocumentUriUsingTree(tree, kid)) ?: throw IOException("không đọc được $name")
+                val from = c.contentResolver.openInputStream(DocumentsContract.buildDocumentUriUsingTree(tree, kid)) ?: throw IOException(Look.t("không đọc được $name", "Can't read $name"))
                 from.use { i -> target.outputStream().use { o -> bytes += i.copyTo(o, 1 shl 20) } }
                 files++
-                val now = System.nanoTime(); if (now - told > 300_000_000) { told = now; say("Đang chép: $files tệp, ${bytes shr 20} MB\n$name") }
+                val now = System.nanoTime(); if (now - told > 300_000_000) { told = now; say(Look.t("Đang chép: $files tệp, ${bytes shr 20} MB\n$name", "Copying: $files files, ${bytes shr 20} MB\n$name")) }
             }
         }
         walk(DocumentsContract.getTreeDocumentId(tree), to)
@@ -61,11 +61,11 @@ object Files {
         v.put(MediaStore.MediaColumns.MIME_TYPE, if (f.name.endsWith(".csv")) "text/csv" else "text/plain")
         v.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/Vigil")
         try {
-            val uri = c.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v) ?: return "Máy không cho tạo tệp trong Download"
-            c.contentResolver.openOutputStream(uri)?.use { o -> f.inputStream().use { it.copyTo(o) } } ?: return "Không ghi được vào Download"
+            val uri = c.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v) ?: return Look.t("Máy không cho tạo tệp trong Download", "Can't create a file in Downloads")
+            c.contentResolver.openOutputStream(uri)?.use { o -> f.inputStream().use { it.copyTo(o) } } ?: return Look.t("Không ghi được vào Download", "Can't write to Downloads")
             val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            c.startActivity(Intent.createChooser(send, "Đã lưu vào Download/Vigil. Gửi luôn?"))
+            c.startActivity(Intent.createChooser(send, Look.t("Đã lưu vào Download/Vigil. Gửi luôn?", "Saved to Download/Vigil. Share now?")))
             return null
-        } catch (e: IOException) { return e.message ?: "lỗi ghi tệp" }
+        } catch (e: IOException) { return e.message ?: Look.t("lỗi ghi tệp", "Can't write the file") }
     }
 }
