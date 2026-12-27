@@ -377,7 +377,6 @@ static const char *sig_find(const char *name) {
         if (!strcmp(key,nt_overrides[i].name)) return nt_overrides[i].sig;
     // Bổ sung ngoài bảng sinh. RegisterMediaTypes nhận cả mảng chuỗi x86.
     static const struct { const char *name, *sig; } overrides[] = {
-        {"GetSystemTimeAdjustmentPrecise","sippp"},
         {"AllocateAndGetIfTableFromStack","siPipi"},
         {"AllocateAndGetIpForwardTableFromStack","siPipi"},
         {"AllocateAndGetIpNetTableFromStack","siPipi"},
@@ -443,7 +442,7 @@ static const char *sig_find(const char *name) {
         {"GetRealProcAddress","sipP"},
         {"GetRequestedRuntimeVersion","sippip"},
         {"GetRequestedRuntimeVersionForCLSID","sippipi"},
-        {"GetTempPath2A","siip"},
+        {"GetSystemTimeAdjustmentPrecise","sippp"}, {"GetTempPath2A","siip"},
         {"GetTempPath2W","siip"},
         {"GetVersionFromProcess","sippip"},
         {"IsApiSetImplemented","sip"},
