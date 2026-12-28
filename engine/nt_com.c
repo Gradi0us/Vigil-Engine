@@ -250,10 +250,18 @@ F(StringFromGUID2) { char t[40]; if (I32(2) < 39) return 0; guid_text(P(Guid, 0)
 static u16 *task_text(const char *s) { size_t n = a2w(s, -1, NULL, 0); u16 *o = proc_alloc((n + 1) * 2, false); if (o) a2w(s, -1, o, n + 1); return o; }
 F(StringFromCLSID) { char t[40]; guid_text(P(Guid, 0), t); return (*P(u64, 1) = (u64)task_text(t)) ? S_OK : E_OUTOFMEMORY; }
 #define f_StringFromIID f_StringFromCLSID
+static const Guid xml_classes[] = {
+    {0xf6d90f11,0x9c73,0x11d3,{0xb3,0x2e,0,0xc0,0x4f,0x99,0x0b,0xb4}},
+    {0x2933bf90,0x7b36,0x11d2,{0xb2,0x0e,0,0xc0,0x4f,0x98,0x3e,0x60}}
+};
 static u32 clsid_from_progid(const char *s, Guid *g) {
     char p[600]; snprintf(p, sizeof(p), "0 %s\\CLSID", s);
     char *t = strlen(s) < 500 ? reg_text(p, NULL) : NULL; bool ok = t && guid_parse(t, g); free(t);
-    if (!ok) memset(g, 0, 16);
+    if (!ok && (!strcasecmp(s,"Msxml2.DOMDocument") || !strcasecmp(s,"MSXML.DOMDocument"))) {
+        *g = xml_classes[strcasecmp(s,"Msxml2.DOMDocument") != 0];
+        return S_OK;
+    }
+    if (!ok) memset(g,0,sizeof *g);
     return ok ? S_OK : CO_E_CLASSSTRING;
 }
 F(CLSIDFromProgID) { char s[600]; if (!arg(c, 0) || !arg(c, 1)) return E_INVALIDARG; w2a(P(u16, 0), -1, s, sizeof(s)); return clsid_from_progid(s, P(Guid, 1)); }
@@ -1108,7 +1116,45 @@ static u32 link_create(const Guid *iid, void **out) {
     u32 e = link_query(l, iid, (u64 *)out); link_drop(l); return e;
 }
 static u32 ftm_create(const Guid *iid, void **out) { u64 u = api_address("ole32", "CoCreateFreeThreadedMarshaler"), p = 0, a[2] = { 0, (u64)&p }; u32 e = self ? (u32)guest_call(&self->cpu, u, 2, a) : E_UNEXPECTED; if (e) return e; e = com_qi((void *)p, iid, out); com_release((void *)p); return e; }
+// netlistmgr.h: IDispatch, four enumeration slots, three connectivity getters.
+extern u32 vigil_net_status(void);
+static const Guid nlm_class={0xdcb00c01,0x570f,0x4a9b,{0x8d,0x69,0x19,0x9f,0xdb,0xa5,0x72,0x3b}};
+static const Guid nlm_iid={0xdcb00000,0x570f,0x4a9b,{0x8d,0x69,0x19,0x9f,0xdb,0xa5,0x72,0x3b}};
+typedef struct { u64 vt; _Atomic u32 refs; } Nlm;
+static bool nlm_supports(const Guid *iid) {
+    static const Guid dispatch={0x20400,0,0,{0xc0,0,0,0,0,0,0,0x46}};
+    return guid_eq(iid,&IID_IUnknown)||guid_eq(iid,&nlm_iid)||guid_eq(iid,&dispatch);
+}
+F(nlm_add) { return atomic_fetch_add(&P(Nlm,0)->refs,1)+1; }
+F(nlm_drop) {
+    Nlm *p=P(Nlm,0); u32 left=atomic_fetch_sub(&p->refs,1)-1;
+    if(!left) free(p);
+    return left;
+}
+F(nlm_qi) {
+    if(!arg(c,2)) return E_POINTER;
+    *P(u64,2)=0;
+    if(!arg(c,1)) return E_POINTER;
+    if(!nlm_supports(P(Guid,1))) return E_NOINTERFACE;
+    f_nlm_add(c); *P(u64,2)=arg(c,0); return S_OK;
+}
+F(nlm_info) { if(!arg(c,1)) return E_POINTER; *P(u32,1)=0; return S_OK; }
+F(nlm_internet) { if(!arg(c,1)) return E_POINTER; *P(u16,1)=(vigil_net_status()&0x440)?0xffff:0; return S_OK; }
+F(nlm_connected) { if(!arg(c,1)) return E_POINTER; *P(u16,1)=vigil_net_status()?0xffff:0; return S_OK; }
+F(nlm_status) { if(!arg(c,1)) return E_POINTER; *P(u32,1)=vigil_net_status(); return S_OK; }
+static u32 nlm_create(const Guid *iid,void **out) {
+    static const ApiFn fn[16]={f_nlm_qi,f_nlm_add,f_nlm_drop,f_nlm_info,
+        [11]=f_nlm_internet,[12]=f_nlm_connected,[13]=f_nlm_status};
+    *out=NULL;
+    if(!nlm_supports(iid)) return E_NOINTERFACE;
+    Nlm *p=calloc(1,sizeof *p); if(!p) return E_OUTOFMEMORY;
+    p->vt=com_vtable("INetworkListManager",fn,16);
+    atomic_init(&p->refs,1); *out=p; return S_OK;
+}
+#include "nt_xml.inc"
 __attribute__((constructor)) static void com_own_classes(void) {
+    for (int i=0;i<2;i++) com_register(&xml_classes[i],xml_create);
+    com_register(&nlm_class,nlm_create);
     static const Guid std_git = { 0x323, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
     com_register(&CLSID_ShellLink, link_create); com_register(&std_git, git_create); com_register(&CLSID_InProcFreeMarshaler, ftm_create);
 }

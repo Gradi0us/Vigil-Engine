@@ -58,9 +58,15 @@ object Launch {
         } catch (e: android.system.ErrnoException) { android.util.Log.w("Vigil", "Optics", e) }
     }
 
-    @JvmStatic fun intent(c: Context, exe: File, args: List<String>): Intent {
+    @JvmStatic fun intent(c: Context, exe: File, args: List<String>): Intent =
+        intent(c, exe, args, null)
+
+    internal fun intent(c: Context, exe: File, args: List<String>, driverMask: Int?, history: Boolean = false): Intent {
         val p = Store.prefs(c)
         val env = Store.env(c)
+        if (history && c.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0)
+            env["VIGIL_HISTORY"] = "1"
+        if (driverMask != null) ProfileEnv.apply(env, driverMask)
         val percent = Store.renderRatio(env["VIGIL_OPT"])
         if (percent < 100) {
             val base = env.getValue("VIGIL_SCREEN")

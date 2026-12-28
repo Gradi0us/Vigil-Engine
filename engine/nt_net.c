@@ -381,11 +381,23 @@ static int send_try(Sock *s, struct msghdr *m, int flags, size_t *sent) {
         return (int)wsa_error(e);
     }
 }
+static int read_socket_error(int fd, int *value) {
+    int rc;
+    socklen_t len;
+    do {
+        len = sizeof *value;
+        rc = getsockopt(fd, SOL_SOCKET, SO_ERROR, value, &len);
+    } while (rc < 0 && errno == EINTR);
+    if (rc < 0) return errno;
+    return len == sizeof *value ? 0 : EIO;
+}
 static int connect_poll(Sock *s) { // lượt nối đang dở đã xong chưa
     if (!s->connecting) return 0;
-    struct pollfd p = { s->fd, POLLOUT, 0 }; int e = 0; socklen_t n = sizeof e;
-    if (poll(&p, 1, 0) <= 0) return AGAIN;
-    getsockopt(s->fd, SOL_SOCKET, SO_ERROR, &e, &n);
+    struct pollfd p = { s->fd, POLLOUT, 0 }; int e = 0;
+    int ready = poll(&p, 1, 0);
+    if (!ready || (ready < 0 && errno == EINTR)) return AGAIN;
+    int err = ready < 0 ? errno : read_socket_error(s->fd, &e);
+    if (err) e = err;
     s->connecting = false;
     if (e) { s->failed = true; return (int)wsa_error(e); }
     s->connected = true; s->since = now_ns();
@@ -408,7 +420,16 @@ static int connect_try(Sock *s, Addr *a, socklen_t len) {
     s->failed = false; atomic_store(&s->so_err, 0);
     int r; do r = connect(s->fd, &a->sa, len); while (r && errno == EINTR);
     if (r && errno == EINPROGRESS) { s->bound = true; s->connecting = true; return AGAIN; }
-    if (r) return (int)(errno == ENOENT ? WSAECONNREFUSED : wsa_error(errno));
+    if (r) {
+        int err = errno;
+        if (err == ENETUNREACH && getenv("VIGIL_HISTORY")) {
+            static atomic_uint reports;
+            if (atomic_fetch_add(&reports, 1) < 12)
+                fprintf(stderr, "[R1819] connect unreachable family=%d stream=%d port=%d\n",
+                        a->sa.sa_family, (int)stream, port_of(a));
+        }
+        return (int)(err == ENOENT ? WSAECONNREFUSED : wsa_error(err));
+    }
     s->bound = s->connected = true; s->since = now_ns();
     return 0;
 }
@@ -660,9 +681,15 @@ static u32 block_on(Sock *s, short ev, i64 deadline) { // 0: thử lại đượ
         struct pollfd p = { s->fd, ev, 0 };
         int r = poll(&p, 1, left_ms(deadline));
         if (atomic_load(&s->closed)) e = WSAEINTR; else if (!r) e = WSAETIMEDOUT;
+        else if (r < 0 && errno != EINTR) e = wsa_error(errno);
+        else if (r > 0 && (p.revents & POLLNVAL)) e = WSAENOTSOCK;
         else if (r > 0 && !(p.revents & ev) && s->type != SOCK_STREAM) { // chỉ có lỗi đang treo: gỡ nó, và đừng quay vòng quá hạn
-            int v; socklen_t n = sizeof v; pop_icmp(s->fd); getsockopt(s->fd, SOL_SOCKET, SO_ERROR, &v, &n);
-            if (deadline >= 0 && left_ms(deadline) == 0) e = WSAETIMEDOUT;
+            int v;
+            pop_icmp(s->fd);
+            int err = read_socket_error(s->fd, &v);
+            if (err) e = wsa_error(err);
+            else if (p.revents & POLLHUP) e = WSAECONNRESET;
+            else if (deadline >= 0 && left_ms(deadline) == 0) e = WSAETIMEDOUT;
         }
     }
     atomic_fetch_sub(&s->blockers, 1);
@@ -1245,7 +1272,15 @@ static u32 get_option(Sock *s, int level, int name, u8 *p, i32 *plen) {
         case 0x1003: v = 1; goto out;
         case 0x1005: v = (int)s->snd_ms; goto out;
         case 0x1006: v = (int)s->rcv_ms; goto out;
-        case 0x1007: settle(s); v = (int)pending_error(s); if (!v && !getsockopt(s->fd, SOL_SOCKET, SO_ERROR, &v, &n)) v = (int)wsa_error(v); goto out;
+        case 0x1007:
+            settle(s);
+            v = (int)pending_error(s);
+            if (!v) {
+                int err = read_socket_error(s->fd, &v);
+                if (err) return wsa_error(err);
+                v = (int)wsa_error(v);
+            }
+            goto out;
         case 0x1008: v = s->type; goto out;
         case 0x2001: case 0x2002: case 0x0040: case 0x3002: case 0x3003: case 0x3005: case 0x3006: case 0x3007: case 0x3008: case 0x7008: goto out;
         case 0x2003: if (s->type == SOCK_STREAM) return WSAENOPROTOOPT; v = 65507; goto out;
@@ -1437,16 +1472,30 @@ F(WSAPoll) {
 // ---- event và thông điệp ----
 F(WSACreateEvent) { return handle_new(event_new(true, false)); }
 F(WSACloseEvent) { return handle_close(arg(c, 0)); }
-static u64 event_do(Cpu *c, bool set) { Obj *o = handle_get(arg(c, 0), OBJ_EVENT); if (!o) return 0; if (set) event_set(o); else event_reset(o); obj_put(o); return 1; }
-F(WSASetEvent) { return event_do(c, true); }
-F(WSAResetEvent) { return event_do(c, false); }
-F(WSAWaitForMultipleEvents) { // (số, handle, tất cả, ms, báo được)
-    u32 n = U32(0); const u64 *h = P(u64, 1); Obj *o[64]; u32 got = 0, r = ~0u;
-    if (!n || n > 64) { set_err(c, WSAEINVAL); return ~0u; }
-    while (got < n && (o[got] = handle_get(h[got], OBJ_ANY))) got++;
-    if (got == n) r = wait_objs((int)n, o, U32(2) && n > 1, deadline_ms(U32(3)), U32(4));
-    while (got) obj_put(o[--got]);
-    return r;
+// Winsock events use Win32 synchronization semantics. Route through nt_proc
+// so named/inherited events, mixed wait sets, APCs and access checks work too.
+extern const Api api_proc[];
+enum { NET_SET, NET_RESET, NET_WAIT, NET_SYNC_COUNT };
+static ApiFn net_sync[NET_SYNC_COUNT];
+static void net_sync_init(void) {
+    static const char *const names[] = { "SetEvent", "ResetEvent", "WaitForMultipleObjectsEx" };
+    for (const Api *a = api_proc; a->name; a++)
+        for (int i = 0; i < NET_SYNC_COUNT; i++)
+            if (!strcmp(a->name, names[i])) net_sync[i] = a->fn;
+}
+static u64 wsa_sync(Cpu *c, int op) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, net_sync_init);
+    if (net_sync[op]) return net_sync[op](c);
+    set_err(c, WSAEOPNOTSUPP);
+    return op == NET_WAIT ? ERR32 : 0;
+}
+F(WSASetEvent) { return wsa_sync(c, NET_SET); }
+F(WSAResetEvent) { return wsa_sync(c, NET_RESET); }
+F(WSAWaitForMultipleEvents) {
+    if (!U32(0) || U32(0) > 64) return wfail(c, WSAEINVAL);
+    if (!arg(c, 1)) return wfail(c, WSAEFAULT);
+    return wsa_sync(c, NET_WAIT);
 }
 static u64 set_events(Cpu *c, Sock *s, Obj *ev, u64 hwnd, u32 msg, int mask) {
     (void)c;
@@ -1527,7 +1576,8 @@ F(InetPtonW) { return pton(c, true); }
 static u64 ntop(Cpu *c, bool wide) {
     int af = I32(0); char t[64]; size_t cap = arg(c, 3);
     if (af != AF_INET && af != WIN_INET6) return fail0(c, WSAEAFNOSUPPORT);
-    if (!arg(c, 1) || !inet_ntop(af == AF_INET ? AF_INET : AF_INET6, P(void, 1), t, sizeof t) || strlen(t) >= cap) return fail0(c, ERR_PARAM);
+    if (!arg(c, 1) || !inet_ntop(af == AF_INET ? AF_INET : AF_INET6, P(void, 1), t, sizeof t)) return fail0(c, ERR_PARAM);
+    if (!arg(c, 2) || strlen(t) >= cap) return fail0(c, WSAEINVAL);
     if (wide) a2w(t, -1, P(u16, 2), cap); else strcpy(P(char, 2), t);
     return arg(c, 2);
 }
@@ -1877,8 +1927,91 @@ F(getprotobynumber) { return find_protocol(c, NULL, I32(0)); }
 // Phần còn lại của ws2_32: nhà cung cấp lớp, QoS, danh bạ dịch vụ
 F(unsupported) { return wfail(c, WSAEOPNOTSUPP); }
 F(unsupported0) { return fail0(c, WSAEOPNOTSUPP); }
-F(WSALookupServiceBegin) { return wfail(c, WSASERVICE_NOT_FOUND); }
-F(WSALookupServiceNext) { return wfail(c, ERR_HANDLE); }
+// x64 WSAQUERYSET. The CEF network notifier needs connected network names,
+// not an Internet reachability test. Reuse the same visibility policy as IP Helper.
+typedef struct {
+    Obj o;
+    pthread_mutex_t mu;
+    int count, cursor;
+    bool ended;
+    char names[16][IF_NAMESIZE];
+} NlaQuery;
+static void nla_destroy(Obj *o) {
+    pthread_mutex_destroy(&((NlaQuery *)o)->mu);
+    free(o);
+}
+static NlaQuery *nla_get(u64 h) {
+    Obj *o = handle_get(h, OBJ_OTHER);
+    if (!o || o->destroy != nla_destroy) { obj_put(o); return NULL; }
+    return (NlaQuery *)o;
+}
+F(WSALookupServiceBegin) {
+    if (!atomic_load(&started)) return wfail(c, WSANOTINITIALISED);
+    u32 *q = P(u32, 0);
+    u64 *out = P(u64, 2);
+    if (!q || !out) return wfail(c, WSAEFAULT);
+    if (wow_on) return wfail(c, WSAEOPNOTSUPP); // WOW thunk lacks variable output storage
+    if (q[0] < 120) return wfail(c, WSAEFAULT);
+    if (q[10] != 15) return wfail(c, WSASERVICE_NOT_FOUND);
+    if (!(U32(1) & 0x10) || ((u64 *)q)[1] || ((u64 *)q)[2] || ((u64 *)q)[6] ||
+        ((u64 *)q)[7] || q[16] || ((u64 *)q)[10] || q[22] || ((u64 *)q)[14])
+        return wfail(c, WSAEOPNOTSUPP); // no filtered or provider-specific queries yet
+    NlaQuery *query = calloc(1, sizeof *query);
+    if (!query) return wfail(c, WSAENOBUFS);
+    obj_init(&query->o, OBJ_OTHER, nla_destroy);
+    pthread_mutex_init(&query->mu, NULL);
+    Nic k[16]; int n = nics(k, 16);
+    for (int i=0; i<n; ++i)
+        if (k[i].n && !(k[i].flags & IFF_LOOPBACK) && (k[i].flags & IFF_RUNNING))
+            memcpy(query->names[query->count++], k[i].name, IF_NAMESIZE);
+    u64 h = handle_new(&query->o);
+    if (!h) { obj_put(&query->o); return wfail(c, WSAENOBUFS); }
+    *out = h;
+    set_err(c, 0);
+    return 0;
+}
+static u64 nla_next(Cpu *c, bool wide) {
+    if (!atomic_load(&started)) return wfail(c, WSANOTINITIALISED);
+    NlaQuery *q = nla_get(arg(c, 0));
+    if (!q) return wfail(c, ERR_HANDLE);
+    u32 *len = P(u32, 2), *out = P(u32, 3), err = 0;
+    pthread_mutex_lock(&q->mu);
+    if (q->ended) err = ERR_HANDLE;
+    else if (!len) err = WSAEFAULT;
+    else if (q->cursor >= q->count) err = 10110; // WSA_E_NO_MORE
+    else {
+        const char *name = q->names[q->cursor];
+        u32 need = 120 + (u32)(strlen(name)+1)*(wide ? 2u : 1u);
+        if (!out || *len < need) { *len = need; err = WSAEFAULT; }
+        else {
+            memset(out, 0, need);
+            out[0] = *len = need;
+            out[10] = 15;
+            ((u64 *)out)[1] = (u64)(out+30);
+            if (wide) a2w(name, -1, (u16 *)(out+30), (need-120)/2);
+            else memcpy(out+30, name, need-120);
+            ++q->cursor;
+        }
+    }
+    pthread_mutex_unlock(&q->mu);
+    obj_put(&q->o);
+    if (err) return wfail(c, err);
+    set_err(c, 0);
+    return 0;
+}
+F(WSALookupServiceNextA) { return nla_next(c, false); }
+F(WSALookupServiceNextW) { return nla_next(c, true); }
+F(WSALookupServiceEnd) {
+    if (!atomic_load(&started)) return wfail(c, WSANOTINITIALISED);
+    NlaQuery *q = nla_get(arg(c, 0));
+    if (!q) return wfail(c, ERR_HANDLE);
+    pthread_mutex_lock(&q->mu);
+    bool ok = !q->ended && handle_close(arg(c, 0));
+    if (ok) q->ended = true;
+    pthread_mutex_unlock(&q->mu);
+    obj_put(&q->o);
+    return ok ? 0 : wfail(c, ERR_HANDLE);
+}
 F(WSAEnumNameSpaceProviders) { *P(u32, 0) = 0; return 0; }
 F(WSAProviderConfigChange) { return wfail(c, WSAEOPNOTSUPP); }
 F(WSASendDisconnect) { arg_home(c)[1] = 1; c->r[RDX] = 1; return f_shutdown(c); }
@@ -1894,6 +2027,23 @@ static u32 default_gateway(char *nic, size_t cap) { // địa chỉ theo thứ t
     return r;
 }
 static int dns_servers(Addr *out, int max) {
+    if (net_level() != 2 || max <= 0) return 0;
+#ifdef __ANDROID__
+    const char *servers = getenv("VIGIL_ANDROID_DNS");
+    if (servers) {
+        char list[320], *next = NULL;
+        if (strlen(servers) >= sizeof list) return 0;
+        strcpy(list, servers);
+        int count = 0;
+        for (char *s = strtok_r(list, ",", &next); s && count < max; s = strtok_r(NULL, ",", &next))
+            if (parse_addr(s, strchr(s, ':') ? AF_INET6 : AF_INET, &out[count])) count++;
+        static _Atomic int previous_count = -1;
+        if (atomic_load_explicit(&previous_count, memory_order_relaxed) != count &&
+            atomic_exchange_explicit(&previous_count, count, memory_order_relaxed) != count)
+            log_api("Android DNS server count=%d", count);
+        return count;
+    }
+#endif
     FILE *f = fopen("/etc/resolv.conf", "re"); char line[256], ip[64]; int n = 0;
     if (!f) return 0;
     while (n < max && fgets(line, sizeof line, f)) if (sscanf(line, " nameserver %63s", ip) == 1 && parse_addr(ip, strchr(ip, ':') ? AF_INET6 : AF_INET, &out[n])) n++;
@@ -2268,12 +2418,15 @@ static u32 http_open(Inet *h) { // nối tới máy chủ của yêu cầu, ho�
     for (u32 i = 0; i < n && !atomic_load(&h->closed); i++) {
         a[i].in.sin_port = htons(px ? vport : h->port);
         if (net_check(&a[i])) continue;
-        int fd = socket(a[i].sa.sa_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0), one = 1, bad = 0; socklen_t bl = sizeof bad;
+        int fd = socket(a[i].sa.sa_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0), one = 1, bad = 0;
         if (fd < 0) continue;
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
         atomic_store(&h->fd, fd);
         bool up = !connect(fd, &a[i].sa, a[i].sa.sa_family == AF_INET6 ? 28 : 16);
-        if (!up && errno == EINPROGRESS && !(e = http_wait(h, POLLOUT, h->connect_ms))) { getsockopt(fd, SOL_SOCKET, SO_ERROR, &bad, &bl); if (!bad) up = true; else e = E_NO_CONNECT; }
+        if (!up && errno == EINPROGRESS && !(e = http_wait(h, POLLOUT, h->connect_ms))) {
+            if (!read_socket_error(fd, &bad) && !bad) up = true;
+            else e = E_NO_CONNECT;
+        }
         if (up) {
             if (px && h->secure) { // đường hầm: proxy chỉ thấy tên máy chủ
                 char line[1024]; int st = 0; size_t k = (size_t)snprintf(line, sizeof line, "CONNECT %s:%d HTTP/1.1\r\nHost: %s:%d\r\n\r\n", h->host, h->port, h->host, h->port); if ((e = raw_write(h, line, k)) || (e = http_line(h, line, sizeof line))) return e;
@@ -2676,6 +2829,22 @@ F(ret_true) { return 1; }
 F(http_unsupported) { return fail0(c, ERR_UNSUPPORTED); }
 
 // ---- wininet ----
+u32 vigil_net_status(void);
+u32 vigil_net_status(void) {
+    int level = net_level();
+    if (!level) return 0;
+    Nic k[16]; int n = nics(k,16);
+    u32 mask = 0;
+    for (int i=0;i<n;i++) if (!(k[i].flags & IFF_LOOPBACK))
+        for (int j=0;j<k[i].n;j++) {
+            Addr *a=&k[i].addr[j];
+            if (a->sa.sa_family == AF_INET6) {
+                bool local=IN6_IS_ADDR_LINKLOCAL(&a->in6.sin6_addr);
+                mask |= level==2 && !local ? 0x400 : 0x200;
+            } else mask |= level==2 && (ntohl(a->in.sin_addr.s_addr)>>16)!=0xa9fe ? 0x40 : 0x20;
+        }
+    return mask;
+}
 static bool online(void) { if (net_level() != 2) return false; Nic k[16]; int n = nics(k, 16); for (int i = 0; i < n; i++) if (!(k[i].flags & IFF_LOOPBACK) && k[i].n) return true; return false; }
 static u64 inet_open(Cpu *c, bool wide) { Inet *h = inet_new(K_SESSION, NULL, true); h->agent = text_arg(arg(c, 0), -1, wide); if (U32(1) == 3) { h->proxy = text_arg(arg(c, 2), -1, wide); h->bypass = text_arg(arg(c, 3), -1, wide); } set_err(c, 0); return inet_publish(h); }
 F(InternetOpenA) { return inet_open(c, false); }
@@ -2842,7 +3011,27 @@ F(InternetGetCookieA) { return get_cookie(c, false); } F(InternetGetCookieW) { r
 #define X(d, n) { d, #n, m_##n, NULL },
 #define X0(d, n) u64 m_##n(Cpu *c);
 MANG2_EARLY(X0)
+// Optional desktop facilities. Resolve imports, but report unsupported
+// operations explicitly. Never modify certificates, leases or databases.
+F(no_cert_dialog) { set_err(c, 120); return 0; }
+F(no_cert_view) {
+    if (P(u32, 1)) *P(u32, 1) = 0;
+    return f_no_cert_dialog(c);
+}
+F(no_dhcp_client) { (void)c; return 50; }
+F(no_jet_engine) { (void)c; return (u32)-1001; } // JET_errFeatureNotAvailable
+#define NO_JET(n) { "esent", #n, f_no_jet_engine, NULL }
 const Api api_net[] = {
+    { "cryptui", "CryptUIDlgCertMgr", f_no_cert_dialog, NULL },
+    { "cryptui", "CryptUIDlgViewCertificateW", f_no_cert_view, NULL },
+    { "cryptui", "CryptUIDlgViewCertificateA", f_no_cert_view, NULL },
+    { "dhcpcsvc", "DhcpCApiInitialize", f_no_dhcp_client, NULL },
+    { "dhcpcsvc", "DhcpRequestParams", f_no_dhcp_client, NULL },
+    NO_JET(JetAttachDatabase2W), NO_JET(JetBeginSessionW), NO_JET(JetCloseTable),
+    NO_JET(JetCreateInstanceW), NO_JET(JetGetTableColumnInfoW), NO_JET(JetInit),
+    NO_JET(JetMove), NO_JET(JetOpenDatabaseW), NO_JET(JetOpenTableW),
+    NO_JET(JetRetrieveColumn), NO_JET(JetSetSystemParameterW), NO_JET(JetTerm),
+#undef NO_JET
     W2(WSAStartup), W2(WSACleanup), W2(WSAGetLastError), W2(WSASetLastError), W2(WSAIsBlocking), W2(WSASetBlockingHook), W2(WSAUnhookBlockingHook), W2(WSACancelBlockingCall),
     W2(socket), W2(closesocket), W2(shutdown), W2(bind), W2(listen), W2(accept), W2(connect), W2(send), W2(sendto), W2(recv), W2(recvfrom), W2(select), W2(__WSAFDIsSet), W2(getsockopt), W(setsockopt), { "wsock32", "setsockopt", f_setsockopt1, NULL },
     W2(getsockname), W2(getpeername), W2(ioctlsocket), W2(htons), W2(htonl), W2A(ntohs, htons), W2A(ntohl, htonl), W2(inet_addr), W2(inet_ntoa), W2(gethostbyname), W2(gethostbyaddr), W2(gethostname), W2(getservbyname), W2(getservbyport), W2(getprotobyname), W2(getprotobynumber),
@@ -2851,7 +3040,7 @@ const Api api_net[] = {
     W(WSACreateEvent), W(WSACloseEvent), W(WSASetEvent), W(WSAResetEvent), W(WSAWaitForMultipleEvents), W(WSAEventSelect), W(WSAEnumNetworkEvents), W(WSAEnumProtocolsA), W(WSAEnumProtocolsW), W(WSADuplicateSocketA), W(WSADuplicateSocketW),
     W(WSAHtonl), W(WSAHtons), WA(WSANtohl, WSAHtonl), WA(WSANtohs, WSAHtons), W(inet_pton), W(InetPtonW), W(inet_ntop), W(InetNtopW), W(WSAAddressToStringA), W(WSAAddressToStringW), W(WSAStringToAddressA), W(WSAStringToAddressW),
     W(getaddrinfo), WA(GetAddrInfoA, getaddrinfo), W(GetAddrInfoW), W(freeaddrinfo), WA(FreeAddrInfoA, freeaddrinfo), WA(FreeAddrInfoW, freeaddrinfo), W(GetAddrInfoExA), W(GetAddrInfoExW), W(FreeAddrInfoExW), WA(FreeAddrInfoEx, FreeAddrInfoExW), W(GetAddrInfoExCancel), W(GetAddrInfoExOverlappedResult), W(getnameinfo), WA(GetNameInfoA, getnameinfo), W(GetNameInfoW), W(GetHostNameW),
-    WA(WSALookupServiceBeginA, WSALookupServiceBegin), WA(WSALookupServiceBeginW, WSALookupServiceBegin), WA(WSALookupServiceNextA, WSALookupServiceNext), WA(WSALookupServiceNextW, WSALookupServiceNext), WA(WSALookupServiceEnd, WSALookupServiceNext),
+    WA(WSALookupServiceBeginA, WSALookupServiceBegin), WA(WSALookupServiceBeginW, WSALookupServiceBegin), WA(WSALookupServiceNextA, WSALookupServiceNextA), WA(WSALookupServiceNextW, WSALookupServiceNextW), WA(WSALookupServiceEnd, WSALookupServiceEnd),
     WA(WSAEnumNameSpaceProvidersA, WSAEnumNameSpaceProviders), WA(WSAEnumNameSpaceProvidersW, WSAEnumNameSpaceProviders), W(WSAProviderConfigChange), WA(WSAConnectByNameW, unsupported0), WA(WSAConnectByNameA, unsupported0), WA(WSAConnectByList, unsupported0), WA(WSAJoinLeaf, unsupported),
     WA(WSANSPIoctl, unsupported), WA(WSASetServiceA, unsupported), WA(WSASetServiceW, unsupported), WA(WSAInstallServiceClassA, unsupported), WA(WSAInstallServiceClassW, unsupported), WA(WSARemoveServiceClass, unsupported), WA(WSAGetServiceClassInfoA, unsupported), WA(WSAGetServiceClassInfoW, unsupported),
     WA(WSAGetServiceClassNameByClassIdA, unsupported), WA(WSAGetServiceClassNameByClassIdW, unsupported), WA(WSAGetQOSByName, unsupported0), WA(WSCEnumProtocols, unsupported), WA(WSCGetProviderPath, unsupported), WA(WSCInstallProvider, unsupported), WA(WSCDeinstallProvider, unsupported), WA(WSCGetProviderInfo, unsupported),

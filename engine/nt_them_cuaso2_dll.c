@@ -35,8 +35,12 @@ static void vis_place(u64 host, Visual *v, float x, float y, int deep) { // từ
     x += v->x + v->m[4]; y += v->y + v->m[5];
     const u64 h = v->content ? chain_hwnd(v->content) : 0;
     if (h && h != host) {
-        if (U32W("GetParent", h) != host) { U32W("SetWindowLongPtrW", h, (u64)-16, 0x48000000u); U32W("SetParent", h, host); } // WS_CHILD | WS_DISABLED: chuột vẫn về cửa sổ đích
+        const bool attaching = U32W("GetParent", h) != host;
+        if (attaching) { U32W("SetWindowLongPtrW", h, (u64)-16, 0x48000000u); U32W("SetParent", h, host); } // WS_CHILD | WS_DISABLED: chuột vẫn về cửa sổ đích
         U32W("SetWindowPos", h, 0, (u64)(i64)lrintf(x), (u64)(i64)lrintf(y), 0, 0, 0x51); // HWND_TOP, giữ cỡ, không giành tiêu điểm, hiện ra
+        if (attaching) history_graphics("dcomp_attach", U32W("GetParent", h) == host ? 0 : 1);
+        extern void gui_composition_commit(u64) __attribute__((weak));
+        if (gui_composition_commit && attaching && U32W("GetParent", h) == host) gui_composition_commit(h);
     }
     if (deep < 32) for (int i = 0; i < v->kids; i++) vis_place(host, v->kid[i], x, y, deep + 1);
 }

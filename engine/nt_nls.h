@@ -6,6 +6,7 @@ typedef struct { u32 lcid; bool neutral; const char *name, *own; } NlsLoc;     /
 typedef struct { u16 cp, hi[128]; } NlsSb;                                      // bảng mã một byte
 typedef struct { u16 cp; u8 lo, last, lead[6]; const u16 *one, *two; } NlsDb;   // bảng mã một hoặc hai byte
 extern const NlsLoc nls_locs[]; extern const int nls_nlocs;
+extern const u32 nls_font[][8];
 extern const NlsSb nls_sb[]; extern const int nls_nsb;
 extern const NlsDb nls_db[]; extern const int nls_ndb;
 const NlsLoc *nls_name(const char *name), *nls_lcid(u32 lcid);                  // NULL: không có. Tên rỗng hay NULL không được coi là ngôn ngữ mặc định ở đây

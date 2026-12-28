@@ -275,6 +275,7 @@ engine/nt_nls.h
 engine/nt_nls_tab.c
 engine/nt_obj.h
 engine/nt_omp.c
+engine/nt_pipe_child.inc
 engine/nt_proc.c
 engine/nt_propertysheet.h
 engine/nt_seh.c

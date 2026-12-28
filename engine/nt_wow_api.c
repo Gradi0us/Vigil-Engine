@@ -5,7 +5,7 @@
 #include <strings.h>
 #include <unistd.h>
 
-const char *native_info(u32 k, void **fn);
+const char *wow_native_info(u32 k, void **fn);
 u32 wow_iob(void);
 extern int crt_fmode;                     // nt_crt.c
 u32 *wow_fmode;                           // ô _fmode mà chương trình thấy
@@ -16,7 +16,7 @@ u32 *wow_fmode;                           // ô _fmode mà chương trình thấ
 // Gọi một hàm của engine bằng tham số 64 bit
 u64 wow_engine_at(Cpu *c, u64 at, int n, const u64 *v) { // at: cửa API của bản 64 bit
     u64 r[16]; void *fn = NULL; u32 k;
-    if (at && wow_is_stub(at, &k)) native_info(k, &fn);
+    if (at && wow_is_stub(at, &k)) wow_native_info(k, &fn);
     if (!fn) die("chưa có hàm mà lớp 32 bit cần");
     memcpy(r, c->r, sizeof r);
     u64 f = ((c->r[RSP] - 8 * (u64)(n < 4 ? 4 : n)) & ~15ull) - 8;
@@ -135,6 +135,8 @@ static char *name_arg(u32 at, bool w) {
 static u64 lib(Cpu *c, u32 at, bool w) {
     if (!at) { set_err(c, 87); return 0; }
     char *s = name_arg(at, w); u32 e, h = s ? wow_library(s, &e) : (e = 8, 0u);
+    if (s && strlen(s)>=11 && !strcasecmp(s+strlen(s)-11,"cabinet.dll") && getenv("VIGIL_HISTORY"))
+        fprintf(stderr,"[CAB27] load=%d error=%u\n",!!h,h?0:e);
     free(s);
     if (!h) set_err(c, e ? e : 126);
     return h;
@@ -173,6 +175,11 @@ S(GetModuleFileNameA) { return file_name(c, a, false, out); }
 S(GetModuleFileNameW) { return file_name(c, a, true, out); }
 S(GetProcAddress) {
     u32 at = wow_proc(a[0] ? a[0] : wow_modules->base, a[1] >> 16 ? PTR(char, a[1]) : NULL, a[1]);
+    if (getenv("VIGIL_HISTORY") && a[0]) {
+        Module *owner=module_at(a[0]);
+        if (owner && !strcasecmp(owner->name,"cabinet.dll"))
+            fprintf(stderr,"[CAB27] proc=%.40s ordinal=%u found=%d\n",a[1]>>16?PTR(char,a[1]):"-",a[1]>>16?0:a[1],!!at);
+    }
     if (!at) {
         if (opt_on(OPT_MISSING) || opt_on(OPT_API_ERRORS)) {
             u32 h = a[0] ? a[0] : wow_modules->base;

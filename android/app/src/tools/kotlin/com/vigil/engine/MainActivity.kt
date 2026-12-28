@@ -60,6 +60,28 @@ class MainActivity : Activity() {
         box.addView(page, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(box)
         tab = state?.getInt("tab") ?: 0
+        // Private one-shot QA request. No external intent, command line or persistent profile edits.
+        val request = File(filesDir, "qa189.request")
+        if (state == null && applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0 &&
+            request.isFile && request.length() in 1L..4096L) {
+            val lines = runCatching { request.readLines() }.getOrNull()
+            if (request.delete() && lines != null && lines.size == 2 && lines[0] in setOf("configured","full")) {
+                val exe = File(lines[1])
+                if (exe.isAbsolute && exe.extension.equals("exe", true) && exe.isFile && exe.canRead()) {
+                    EnvironmentUi(this).open(Program(exe.name, exe, emptyList())) {
+                        val mask = if (lines[0] == "full") 31 else it.driverMask
+                        startActivity(Launch.intent(this, it.exe, it.args, mask, history = true))
+                    }
+                    return
+                }
+            }
+        }
+        if (state == null && StorageProbe186.pending(this)) {
+            tab = 3
+            show()
+            background { say(StorageProbe186.run(applicationContext)) }
+            return
+        }
         if (state == null && intent.getBooleanExtra("npu_test", false) &&
             (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
             intent.removeExtra("npu_test")
@@ -142,7 +164,7 @@ class MainActivity : Activity() {
     private fun play(exe: File, args: List<String>) {
         if (busy) { toast(Look.t("Đang chạy phép thử, chờ xong đã", "Wait for the test to finish.")); return }
         if (!exe.canRead()) { toast(Look.t("Không đọc được ${exe.path}. Cấp lại quyền truy cập mọi tệp", "Can't read ${exe.path}. Allow access to all files again.")); return }
-        EnvironmentUi(this).open(Program(exe.name, exe, args)) { startActivity(Launch.intent(this, it.exe, it.args)) }
+        EnvironmentUi(this).open(Program(exe.name, exe, args)) { startActivity(Launch.intent(this, it.exe, it.args, it.driverMask)) }
     }
     private fun more(dir: File, exe: File) {
         val rows = mutableListOf(Look.t("Mở kèm tham số", "Run with arguments"), Look.t("Chạy như cửa sổ lệnh, xem chữ in ra", "Run in a console and show output"), Look.t("Kiểm hàm Windows còn thiếu", "Check for missing Windows functions"))

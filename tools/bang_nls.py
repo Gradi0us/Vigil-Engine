@@ -12,7 +12,7 @@ def each(n, f, p):
 k.EnumSystemLocalesEx(each, 1, 0, None)
 k.GetLocaleInfoEx.argtypes = [W.LPCWSTR, W.DWORD, W.LPWSTR, C.c_int]
 ID = [0x1, 0x2, 0x3, 0x4, 0x5, 0x6, 0x7, 0x8, 0x9, 0xB, 0xC, 0xD, 0xE, 0xF, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25,
-      0x26, 0x27, 0x28, 0x29, *range(0x2A, 0x50), 0x59, 0x5A, 0x5B, 0x5C, 0x67, 0x68, 0x72, 0x73, 0x79, 0x1001, 0x1002, 0x1003, 0x1004, 0x1005, 0x1006, 0x1007, 0x1008, 0x1009, 0x100A, 0x100C, 0x100D, 0x6D, 0x70, 0x71]
+      0x26, 0x27, 0x28, 0x29, *range(0x2A, 0x50), *range(0x52, 0x58), 0x59, 0x5A, 0x5B, 0x5C, 0x67, 0x68, 0x72, 0x73, 0x79, 0x1001, 0x1002, 0x1003, 0x1004, 0x1005, 0x1006, 0x1007, 0x1008, 0x1009, 0x100A, 0x100C, 0x100D, 0x6D, 0x70, 0x71]
 def ask(n, i):
     b = C.create_unicode_buffer(600)
     return b.value if k.GetLocaleInfoEx(n, i | 0x80000000, b, 600) else None      # không lấy phần người dùng tự chỉnh
@@ -25,12 +25,17 @@ us = {i: ask("en-US", i) for i in ID}
 own_us = open(sys.argv[1].replace("nt_nls_tab.c", "nt_core.c"), encoding="utf8").read().split("} loc[] = {")[1].split("\n};")[0]
 us.update({int(a, 16): b for a, b in re.findall(r'\{ (0x[0-9A-Fa-f]+), "([^"]*)" \}', own_us)})   # engine khai en-US với bảng mã UTF-8: so với bảng đó
 rows = []
+fonts = []
 for n, neutral in sorted(set(names), key=lambda x: x[0].lower()):
     v = {i: ask(n, i) for i in ID}
     lcid = k.LocaleNameToLCID(n, 0x08000000)
     if not lcid or lcid == 0x1000: continue                                       # ngôn ngữ không có số riêng: ít chương trình biết tới
     own = "".join("%x=%s\x01" % (i, v[i]) for i in ID if v[i] is not None and v[i] != us[i] and n not in ("en", "en-US"))
     rows.append('    { 0x%x, %d, "%s", %s },' % (lcid, neutral, n, lit(own)))
+    sig = C.create_unicode_buffer(16)
+    if k.GetLocaleInfoEx(n, 0x80000058, sig, 16) != 16:
+        raise RuntimeError("Missing font signature for " + n)
+    fonts.append("    {" + ",".join("0x%08x" % x for x in (C.c_uint32 * 8).from_buffer(sig)) + "},")
 def table(cp, lead=None):
     o = []
     for a in (range(0x80, 0x100) if lead is None else [lead]):
@@ -63,5 +68,7 @@ for cp in DB:
     lo, hi, r = globals()["r%d" % cp]; f = [x for p in r for x in p] + [0] * 8
     out += ["    { %d, %d, %d, { %s }, one%d, two%d }," % (cp, lo, hi, ",".join(map(str, f[:6])), cp, cp)]
 out += ["};", "const int nls_ndb = %d;" % len(DB), ""]
+out += ["const u32 nls_font[][8] = {", *fonts, "};",
+        '_Static_assert(sizeof nls_font / sizeof *nls_font == sizeof nls_locs / sizeof *nls_locs, "font table");', ""]
 open(sys.argv[1], "w", encoding="utf8", newline="\n").write("\n".join(out))
 print(len(rows), "ngôn ngữ,", len(sb), "+", len(DB), "bảng mã")

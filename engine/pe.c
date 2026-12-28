@@ -5,6 +5,9 @@
 //   DLL tích hợp có một ảnh PE thật trong bộ nhớ: cửa vào từng hàm nằm trong .text, bảng xuất nằm trong .rdata.
 #define _GNU_SOURCE
 #include "nt_ext.h"
+#ifdef __ANDROID__
+#include <android/log.h>
+#endif
 extern bool path_host_read(const char *, char *, size_t);
 #include "nt_thieu.h"
 #define set_err(c, e) api_set_error((c), (e))
@@ -41,6 +44,7 @@ typedef struct {
 static pthread_mutex_t mark_mu = PTHREAD_MUTEX_INITIALIZER;
 typedef struct Image {
     Module m;                                 // phải đứng đầu
+    bool retain_until_detach;
     Marks *marks;
     u64 *sealed; // 0 chưa băm, UINT64_MAX đã đổi quyền
     bool unknown_prot;
@@ -117,12 +121,17 @@ int api_dlls(const char **out, int max) { // tên các DLL có trong bảng, kh�
     return add_aliases(out, n, max);
 }
 static void index_tables(void) {
+    const char *reports = getenv("VIGIL_HID_REPORTS");
+    bool hid_enabled = reports && !strcmp(reports, "1");
     u32 n = 0, cap = 1024;
     for (int k = 0; k < TABLES; k++) for (const Api *a = tables[k]; a && a->name; a++) n++;
     while (cap < n * 2) cap *= 2;
     slots = calloc(cap, sizeof(*slots)); slot_mask = cap - 1;
     if (!slots) die("hết bộ nhớ");
     for (int k = 0; k < TABLES; k++) for (const Api *a = tables[k]; a && a->name; a++) {
+        if (!hid_enabled && !strcasecmp(a->dll, "hid") &&
+            (!strcmp(a->name, "HidP_GetData") || !strcmp(a->name, "HidP_MaxDataListLength") ||
+             !strcmp(a->name, "HidP_InitializeReportForID") || !strcmp(a->name, "HidP_SetUsageValueArray"))) continue;
         size_t dn = strlen(a->dll);
         if (slot_find(a->dll, dn, a->name)) continue; // bảng đứng trước thắng
         u32 h = hash_name(a->dll, dn, a->name);
@@ -152,6 +161,11 @@ static bool has_word(const char *list, const char *w) { // w là một từ tron
 // API set: tên hợp đồng -> DLL chủ. Số cuối cùng của tên không tính, như bộ nạp của Windows. Danh sách là của Windows 10 19045.
 typedef struct { const char *host, *sets; } ApiSet;
 static const ApiSet api_sets[] = { // bỏ "api-ms-win-"; số sau cùng là bản cao nhất của hợp đồng
+    // Windows downlevel API sets. The host can differ even within one family.
+    { "kernelbase", "downlevel-advapi32-l1-1 downlevel-kernel32-l1-1 downlevel-normaliz-l1-1 downlevel-shlwapi-l1-1 downlevel-user32-l1-1 downlevel-version-l1-1" },
+    { "sechost", "downlevel-advapi32-l2-1" }, { "ntmarta", "downlevel-advapi32-l3-1" },
+    { "advapi32", "downlevel-advapi32-l4-1" }, { "kernel32", "downlevel-kernel32-l2-1" },
+    { "combase", "downlevel-ole32-l1-1" }, { "shcore", "downlevel-shell32-l1-1 downlevel-shlwapi-l2-1" },
     { "ucrtbase", "crt-conio-l1-1 crt-convert-l1-1 crt-environment-l1-1 crt-filesystem-l1-1 crt-heap-l1-1 crt-locale-l1-1 crt-math-l1-1 crt-multibyte-l1-1 crt-private-l1-1 crt-process-l1-1 crt-runtime-l1-1 crt-stdio-l1-1 crt-string-l1-1 crt-time-l1-1 crt-utility-l1-1" },
     { "kernelbase", "core-appcompat-l1-1 core-appinit-l1-1 core-comm-l1-1 core-console-l1-2 core-console-l2-2 core-console-l3-2 core-datetime-l1-1 core-debug-l1-1 core-delayload-l1-1 core-enclave-l1-1 core-errorhandling-l1-1 core-fibers-l1-1 core-fibers-l2-1 "
         "core-file-fromapp-l1-1 core-file-l1-2 core-file-l2-1 core-handle-l1-1 core-heap-l1-2 core-heap-l2-1 core-interlocked-l1-2 core-io-l1-1 core-job-l1-1 core-kernel32-legacy-l1-1 core-kernel32-private-l1-1 core-largeinteger-l1-1 core-libraryloader-l1-2 core-libraryloader-l2-1 "
@@ -172,6 +186,8 @@ static const ApiSet api_sets[] = { // bỏ "api-ms-win-"; số sau cùng là b�
     { "winmm", "mm-joystick-l1-1 mm-mci-l1-1 mm-misc-l1-1 mm-misc-l2-1 mm-mme-l1-1 mm-playsound-l1-1 mm-time-l1-1" },
     { "cfgmgr32", "devices-config-l1-1 devices-query-l1-1 devices-swdevice-l1-1" }, { "powrprof", "power-base-l1-1 power-setting-l1-1" }, { "dbgcore", "core-debug-minidump-l1-1" }, { "shell32", "shell-shellfolders-l1-1 shell-changenotify-l1-1" },
 };
+// Compatibility is the release default.
+static bool strict_dll;
 static bool is_api_set(const char *n) { return starts(n, "api-") || starts(n, "ext-"); }
 // n viết thường, có thể có đuôi .dll. NULL: Windows 10 không có hợp đồng này
 static const char *api_set_host(const char *n) {
@@ -394,7 +410,7 @@ u64 module_proc(Module *m, const char *name, u32 ordinal) {
     for (const char *k = IMG(m)->key; *k;) {
         size_t n = strcspn(k, " "); Slot *s = slot_find(k, n, name);
         if (s && !s->a->fn) return (u64)s->a->data;
-        if (!s && (s = slot_named(k, n, name))) return api_address(s->a->dll, s->a->name);
+        if (!s && !strict_dll && (s = slot_named(k, n, name))) return api_address(s->a->dll, s->a->name);
         k += n; if (*k) k++;
     }
     return 0;
@@ -459,7 +475,82 @@ static const OrdinalMap ordinals[] = { // "số Tên", cách nhau bằng dấu c
         "313 ldap_sasl_bindW 314 ldap_sasl_bind_sW 315 ldap_sasl_bindA 316 ldap_sasl_bind_sA 317 ldap_parse_extended_resultW "
         "318 ldap_parse_extended_resultA 319 ldap_create_vlv_controlW 320 ldap_create_vlv_controlA 321 ldap_parse_vlv_controlW 322 ldap_parse_vlv_controlA "
         "329 ldap_start_tls_sW 330 ldap_start_tls_sA 331 ldap_stop_tls_s 332 ldap_extended_operation_sW 333 ldap_extended_operation_sA" },
-    { "oleaut32", "2 SysAllocString 3 SysReAllocString 4 SysAllocStringLen 5 SysReAllocStringLen 6 SysFreeString 7 SysStringLen 8 VariantInit 9 VariantClear 10 VariantCopy 11 VariantCopyInd 12 VariantChangeType 13 VariantTimeToDosDateTime 14 DosDateTimeToVariantTime 15 SafeArrayCreate 16 SafeArrayDestroy "
+    // Windows MSI ordinals shared by the x86 and x64 system libraries.
+    { "msi",
+        "5 MsiAdvertiseProductA 6 MsiAdvertiseProductW 7 MsiCloseAllHandles 8 MsiCloseHandle "
+        "9 MsiCollectUserInfoA 10 MsiCollectUserInfoW 11 MsiConfigureFeatureA 12 MsiConfigureFeatureFromDescriptorA "
+        "13 MsiConfigureFeatureFromDescriptorW 14 MsiConfigureFeatureW 15 MsiConfigureProductA 16 MsiConfigureProductW "
+        "17 MsiCreateRecord 18 MsiDatabaseApplyTransformA 19 MsiDatabaseApplyTransformW 20 MsiDatabaseCommit "
+        "21 MsiDatabaseExportA 22 MsiDatabaseExportW 23 MsiDatabaseGenerateTransformA 24 MsiDatabaseGenerateTransformW "
+        "25 MsiDatabaseGetPrimaryKeysA 26 MsiDatabaseGetPrimaryKeysW 27 MsiDatabaseImportA 28 MsiDatabaseImportW "
+        "29 MsiDatabaseMergeA 30 MsiDatabaseMergeW 31 MsiDatabaseOpenViewA 32 MsiDatabaseOpenViewW "
+        "33 MsiDoActionA 34 MsiDoActionW 35 MsiEnableUIPreview 36 MsiEnumClientsA "
+        "37 MsiEnumClientsW 38 MsiEnumComponentQualifiersA 39 MsiEnumComponentQualifiersW 40 MsiEnumComponentsA "
+        "41 MsiEnumComponentsW 42 MsiEnumFeaturesA 43 MsiEnumFeaturesW 44 MsiEnumProductsA "
+        "45 MsiEnumProductsW 46 MsiEvaluateConditionA 47 MsiEvaluateConditionW 48 MsiGetLastErrorRecord "
+        "49 MsiGetActiveDatabase 50 MsiGetComponentStateA 51 MsiGetComponentStateW 52 MsiGetDatabaseState "
+        "53 MsiGetFeatureCostA 54 MsiGetFeatureCostW 55 MsiGetFeatureInfoA 56 MsiGetFeatureInfoW "
+        "57 MsiGetFeatureStateA 58 MsiGetFeatureStateW 59 MsiGetFeatureUsageA 60 MsiGetFeatureUsageW "
+        "61 MsiGetFeatureValidStatesA 62 MsiGetFeatureValidStatesW 63 MsiGetLanguage 64 MsiGetMode "
+        "65 MsiGetProductCodeA 66 MsiGetProductCodeW 67 MsiGetProductInfoA 68 MsiGetProductInfoFromScriptA "
+        "69 MsiGetProductInfoFromScriptW 70 MsiGetProductInfoW 71 MsiGetProductPropertyA 72 MsiGetProductPropertyW "
+        "73 MsiGetPropertyA 74 MsiGetPropertyW 75 MsiGetSourcePathA 76 MsiGetSourcePathW "
+        "77 MsiGetSummaryInformationA 78 MsiGetSummaryInformationW 79 MsiGetTargetPathA 80 MsiGetTargetPathW "
+        "81 MsiGetUserInfoA 82 MsiGetUserInfoW 83 MsiInstallMissingComponentA 84 MsiInstallMissingComponentW "
+        "85 MsiInstallMissingFileA 86 MsiInstallMissingFileW 87 MsiInstallProductA 88 MsiInstallProductW "
+        "89 MsiLocateComponentA 90 MsiLocateComponentW 91 MsiOpenDatabaseA 92 MsiOpenDatabaseW "
+        "93 MsiOpenPackageA 94 MsiOpenPackageW 95 MsiOpenProductA 96 MsiOpenProductW "
+        "97 MsiPreviewBillboardA 98 MsiPreviewBillboardW 99 MsiPreviewDialogA 100 MsiPreviewDialogW "
+        "101 MsiProcessAdvertiseScriptA 102 MsiProcessAdvertiseScriptW 103 MsiProcessMessage 104 MsiProvideComponentA "
+        "105 MsiProvideComponentFromDescriptorA 106 MsiProvideComponentFromDescriptorW 107 MsiProvideComponentW 108 MsiProvideQualifiedComponentA "
+        "109 MsiProvideQualifiedComponentW 110 MsiQueryFeatureStateA 111 MsiQueryFeatureStateW 112 MsiQueryProductStateA "
+        "113 MsiQueryProductStateW 114 MsiRecordDataSize 115 MsiRecordGetFieldCount 116 MsiRecordGetInteger "
+        "117 MsiRecordGetStringA 118 MsiRecordGetStringW 119 MsiRecordIsNull 120 MsiRecordReadStream "
+        "121 MsiRecordSetInteger 122 MsiRecordSetStreamA 123 MsiRecordSetStreamW 124 MsiRecordSetStringA "
+        "125 MsiRecordSetStringW 126 MsiReinstallFeatureA 127 MsiReinstallFeatureFromDescriptorA 128 MsiReinstallFeatureFromDescriptorW "
+        "129 MsiReinstallFeatureW 130 MsiReinstallProductA 131 MsiReinstallProductW 132 MsiSequenceA "
+        "133 MsiSequenceW 134 MsiSetComponentStateA 135 MsiSetComponentStateW 136 MsiSetExternalUIA "
+        "137 MsiSetExternalUIW 138 MsiSetFeatureStateA 139 MsiSetFeatureStateW 140 MsiSetInstallLevel "
+        "141 MsiSetInternalUI 142 MsiVerifyDiskSpace 143 MsiSetMode 144 MsiSetPropertyA "
+        "145 MsiSetPropertyW 146 MsiSetTargetPathA 147 MsiSetTargetPathW 148 MsiSummaryInfoGetPropertyA "
+        "149 MsiSummaryInfoGetPropertyCount 150 MsiSummaryInfoGetPropertyW 151 MsiSummaryInfoPersist 152 MsiSummaryInfoSetPropertyA "
+        "153 MsiSummaryInfoSetPropertyW 154 MsiUseFeatureA 155 MsiUseFeatureW 156 MsiVerifyPackageA "
+        "157 MsiVerifyPackageW 158 MsiViewClose 159 MsiViewExecute 160 MsiViewFetch "
+        "161 MsiViewGetErrorA 162 MsiViewGetErrorW 163 MsiViewModify 164 MsiDatabaseIsTablePersistentA "
+        "165 MsiDatabaseIsTablePersistentW 166 MsiViewGetColumnInfo 167 MsiRecordClearData 168 MsiEnableLogA "
+        "169 MsiEnableLogW 170 MsiFormatRecordA 171 MsiFormatRecordW 172 MsiGetComponentPathA "
+        "173 MsiGetComponentPathW 174 MsiApplyPatchA 175 MsiApplyPatchW 176 MsiAdvertiseScriptA "
+        "177 MsiAdvertiseScriptW 178 MsiGetPatchInfoA 179 MsiGetPatchInfoW 180 MsiEnumPatchesA "
+        "181 MsiEnumPatchesW 183 MsiGetProductCodeFromPackageCodeA 184 MsiGetProductCodeFromPackageCodeW 185 MsiCreateTransformSummaryInfoA "
+        "186 MsiCreateTransformSummaryInfoW 187 MsiQueryFeatureStateFromDescriptorA 188 MsiQueryFeatureStateFromDescriptorW 189 MsiConfigureProductExA "
+        "190 MsiConfigureProductExW 191 MsiInvalidateFeatureCache 192 MsiUseFeatureExA 193 MsiUseFeatureExW "
+        "194 MsiGetFileVersionA 195 MsiGetFileVersionW 196 MsiLoadStringA 197 MsiLoadStringW "
+        "198 MsiMessageBoxA 199 MsiMessageBoxW 200 MsiDecomposeDescriptorA 201 MsiDecomposeDescriptorW "
+        "202 MsiProvideQualifiedComponentExA 203 MsiProvideQualifiedComponentExW 204 MsiEnumRelatedProductsA 205 MsiEnumRelatedProductsW "
+        "206 MsiSetFeatureAttributesA 207 MsiSetFeatureAttributesW 208 MsiSourceListClearAllA 209 MsiSourceListClearAllW "
+        "210 MsiSourceListAddSourceA 211 MsiSourceListAddSourceW 212 MsiSourceListForceResolutionA 213 MsiSourceListForceResolutionW "
+        "214 MsiIsProductElevatedA 215 MsiIsProductElevatedW 216 MsiGetShortcutTargetA 217 MsiGetShortcutTargetW "
+        "218 MsiGetFileHashA 219 MsiGetFileHashW 220 MsiEnumComponentCostsA 221 MsiEnumComponentCostsW "
+        "222 MsiCreateAndVerifyInstallerDirectory 223 MsiGetFileSignatureInformationA 224 MsiGetFileSignatureInformationW 225 MsiProvideAssemblyA "
+        "226 MsiProvideAssemblyW 227 MsiAdvertiseProductExA 228 MsiAdvertiseProductExW 229 MsiNotifySidChangeA "
+        "230 MsiNotifySidChangeW 231 MsiOpenPackageExA 232 MsiOpenPackageExW 233 MsiDeleteUserDataA "
+        "234 MsiDeleteUserDataW 237 MsiRemovePatchesA 238 MsiRemovePatchesW 239 MsiApplyMultiplePatchesA "
+        "240 MsiApplyMultiplePatchesW 241 MsiExtractPatchXMLDataA 242 MsiExtractPatchXMLDataW 243 MsiGetPatchInfoExA "
+        "244 MsiGetPatchInfoExW 245 MsiEnumProductsExA 246 MsiEnumProductsExW 247 MsiGetProductInfoExA "
+        "248 MsiGetProductInfoExW 249 MsiQueryComponentStateA 250 MsiQueryComponentStateW 251 MsiQueryFeatureStateExA "
+        "252 MsiQueryFeatureStateExW 253 MsiDeterminePatchSequenceA 254 MsiDeterminePatchSequenceW 255 MsiSourceListAddSourceExA "
+        "256 MsiSourceListAddSourceExW 257 MsiSourceListClearSourceA 258 MsiSourceListClearSourceW 259 MsiSourceListClearAllExA "
+        "260 MsiSourceListClearAllExW 261 MsiSourceListForceResolutionExA 262 MsiSourceListForceResolutionExW 263 MsiSourceListEnumSourcesA "
+        "264 MsiSourceListEnumSourcesW 265 MsiSourceListGetInfoA 266 MsiSourceListGetInfoW 267 MsiSourceListSetInfoA "
+        "268 MsiSourceListSetInfoW 269 MsiEnumPatchesExA 270 MsiEnumPatchesExW 271 MsiSourceListEnumMediaDisksA "
+        "272 MsiSourceListEnumMediaDisksW 273 MsiSourceListAddMediaDiskA 274 MsiSourceListAddMediaDiskW 275 MsiSourceListClearMediaDiskA "
+        "276 MsiSourceListClearMediaDiskW 277 MsiDetermineApplicablePatchesA 278 MsiDetermineApplicablePatchesW 279 MsiMessageBoxExA "
+        "280 MsiMessageBoxExW 281 MsiSetExternalUIRecord 282 MsiGetPatchFileListA 283 MsiGetPatchFileListW "
+        "284 MsiBeginTransactionA 285 MsiBeginTransactionW 286 MsiEndTransaction 287 MsiJoinTransaction "
+        "288 MsiSetOfflineContextW 289 MsiEnumComponentsExA 290 MsiEnumComponentsExW 291 MsiEnumClientsExA "
+        "292 MsiEnumClientsExW 293 MsiGetComponentPathExA 294 MsiGetComponentPathExW" },
+    { "cabinet", "20 FDICreate 21 FDIIsCabinet 22 FDICopy 23 FDIDestroy 24 FDITruncateCabinet" },
+    { "oleaut32", "277 VarUI4FromStr 2 SysAllocString 3 SysReAllocString 4 SysAllocStringLen 5 SysReAllocStringLen 6 SysFreeString 7 SysStringLen 8 VariantInit 9 VariantClear 10 VariantCopy 11 VariantCopyInd 12 VariantChangeType 13 VariantTimeToDosDateTime 14 DosDateTimeToVariantTime 15 SafeArrayCreate 16 SafeArrayDestroy "
         "17 SafeArrayGetDim 18 SafeArrayGetElemsize 19 SafeArrayGetUBound 20 SafeArrayGetLBound 21 SafeArrayLock 22 SafeArrayUnlock 23 SafeArrayAccessData 24 SafeArrayUnaccessData 25 SafeArrayGetElement 26 SafeArrayPutElement 27 SafeArrayCopy 28 DispGetParam 29 DispGetIDsOfNames 30 DispInvoke 31 CreateDispTypeInfo "
         "32 CreateStdDispatch 33 RegisterActiveObject 34 RevokeActiveObject 35 GetActiveObject 36 SafeArrayAllocDescriptor 37 SafeArrayAllocData 38 SafeArrayDestroyDescriptor 39 SafeArrayDestroyData 40 SafeArrayRedim 41 SafeArrayAllocDescriptorEx 42 SafeArrayCreateEx 43 SafeArrayCreateVectorEx 44 SafeArraySetRecordInfo "
         "45 SafeArrayGetRecordInfo 77 SafeArrayGetVartype 94 VarDateFromStr 114 VarBstrFromDate 146 DispCallFunc 147 VariantChangeTypeEx 148 SafeArrayPtrOfIndex 149 SysStringByteLen 150 SysAllocStringByteLen 161 LoadTypeLib 162 LoadRegTypeLib 163 RegisterTypeLib 164 QueryPathOfRegTypeLib 165 LHashValOfNameSys 166 LHashValOfNameSysA "
@@ -475,7 +566,8 @@ static const OrdinalMap ordinals[] = { // "số Tên", cách nhau bằng dấu c
     { "xinput1_3", "2 XInputGetState 3 XInputSetState 4 XInputGetCapabilities 5 XInputEnable 6 XInputGetDSoundAudioDeviceGuids 7 XInputGetBatteryInformation 8 XInputGetKeystroke 100 XInputGetStateEx" },
     { "d3d12", "101 D3D12CreateDevice 102 D3D12GetDebugInterface" },
     { "shlwapi", "1 ParseURLA 2 ParseURLW 12 SHCreateMemStream 176 IUnknown_QueryService 219 QISearch 437 IsOS 487 SHLoadIndirectString" },
-    { "shell32", "28 SHILCreateFromPath 155 ILFree 157 ILCreateFromPath 165 SHCreateDirectory 680 IsUserAnAdmin 701 CDefFolderMenu_Create2" },
+    { "winspool.drv", "203 GetDefaultPrinterW" },
+    { "shell32", "2 SHChangeNotifyRegister 4 SHChangeNotifyDeregister 190 ILCreateFromPathW 28 SHILCreateFromPath 155 ILFree 157 ILCreateFromPath 165 SHCreateDirectory 680 IsUserAnAdmin 701 CDefFolderMenu_Create2" },
 };
 static const struct { const char *dll, *to, *name; } same_as[] = { { "shell32", "ILCreateFromPathW", "ILCreateFromPath" }, { "xinput1_4", "XInputGetState", "XInputGetStateEx" }, { "xinput1_3", "XInputGetState", "XInputGetStateEx" } };
 
@@ -507,7 +599,7 @@ static Image *image_build(const char *bare, const char *keys) { // đang giữ m
         for (int t = 0; t < TABLES; t++) for (const Api *a = tables[t]; a && a->name; a++) {
             if (!a->fn || strncmp(a->dll, k, kn) || a->dll[kn]) continue;
             Slot *s = slot_find(k, kn, a->name);
-            if (s->a != a) continue;
+            if (!s || s->a != a) continue;
             if (!s->number) s->number = rd32((u8 *)native_stub(a->dll, a->name, opt_on(OPT_MISSING) ? missing_bind(a) : a->fn) + 1) + 1;
             if (n == cap && !(ex = realloc(ex, (size_t)(cap *= 2) * sizeof(*ex)))) die("hết bộ nhớ");
             ex[n++] = (Export){ a->name, s->number, 0, (u32)(k - keys) };
@@ -635,7 +727,16 @@ static int find_dll(const char *file, bool can_builtin, bool can_file, const Sea
         TRY("C:\\Windows");
         if (!dll_dir) TRY(".");
         char *path = r ? NULL : env_dup("PATH");
-        for (char *p = path, *e; p && *p && !r; p = e) { e = p + strcspn(p, ";"); if (*e) *e++ = 0; if (*p) TRY(p); }
+        for (char *p = path, *e; p && !r; p = e) {
+            e = strchr(p, ';');
+            if (e) *e++ = 0;
+            size_t len = strlen(p);
+            if (len >= 2 && p[0] == '"' && p[len - 1] == '"') {
+                p[len - 1] = 0;
+                p++;
+            }
+            if (*p) TRY(p);
+        }
         free(path);
     }
     #undef TRY
@@ -947,12 +1048,22 @@ static bool import_one(Module *from, Module *dll, const char *dll_name, u64 entr
     u64 v = find_export(dll, name, (u16)entry, h ? rd16(h) : -1, 0);
     if (!v && name && !dll->builtin && IMG(dll)->key) v = module_proc(dll, name, 0);
     if (!v && dll->builtin && name) {
-        if (!(v = module_proc(dll, name, 0)) && (v = near_proc(name))) log_api("%s nhập %s.%s: lấy ở DLL khác", from->name, dll_name, name);
+        if (!(v = module_proc(dll, name, 0)) && !strict_dll && (v = near_proc(name))) log_api("%s nhập %s.%s: lấy ở DLL khác", from->name, dll_name, name);
     }
     if ((*out = v)) return true;
     missing_functions++;
     char shown[32];
     if (!name) snprintf(shown, sizeof(shown), "#%u", (u16)entry);
+    if (strict_dll && !check_mode) {
+        const char *symbol = name ? name : shown;
+#ifdef __ANDROID__
+        __android_log_print(ANDROID_LOG_WARN, "VigilDLL", "import %.100s -> %.100s.%.160s error=%u", from->name, dll_name, symbol, name ? 127u : 182u);
+#endif
+        if (opt_on(OPT_MISSING)) missing_symbol("import", dll_name, name, (u16)entry, from);
+        if (self) log_api("DLL import: %s -> %s.%s (error %u)", from->name, dll_name, symbol, name ? 127u : 182u);
+        else fprintf(stderr, "vigil: %s -> %s.%s missing\n", from->name, dll_name, symbol);
+        return true; // zero address distinguishes a missing export from an invalid PE
+    }
     const char *keep = strdup(name ? name : shown);
     if (opt_on(OPT_MISSING)) missing_symbol("import", dll_name, keep, 0, from);
     if (check_mode) printf("  thiếu %s.%s\n", dll_name, keep);
@@ -974,6 +1085,10 @@ static u32 bind_imports(Image *im, const Search *s, int depth) { // mã lỗi Wi
         if (!dll || !*dll) return 193;
         Module *x = load(dll, s, &err, depth + 1);
         if (!x) {
+#ifdef __ANDROID__
+            if (strict_dll) __android_log_print(ANDROID_LOG_WARN, "VigilDLL", "dependency %.100s -> %.100s error=%u", m->name, dll, (unsigned)(err ? err : 126));
+#endif
+            if (self) log_api("DLL dependency: %s -> %s (error %u)", m->name, dll, (unsigned)(err ? err : 126));
             if (check_mode) printf("  thiếu cả thư viện %s\n", dll);
             else if (!self) fprintf(stderr, err == 193 || err == 216 ? "vigil: %s không phải DLL x64 hợp lệ\n" : "vigil: không tìm thấy %s\n", dll); // lúc mở EXE; sau đó thì LoadLibrary tự báo lỗi
             if (!check_mode) return err ? err : 126;
@@ -988,6 +1103,7 @@ static u32 bind_imports(Image *im, const Search *s, int depth) { // mã lỗi Wi
             if (!from || !to) return 193;
             if (!(v = rd64(from))) break;
             if (!import_one(m, x, dll, v, &got)) return 193;
+            if (!got) return v >> 63 ? 182 : 127;
             wr64(to, got);
         }
     }
@@ -1104,8 +1220,29 @@ static void unlink_image(Image *im) {
     im->linked = false;
 }
 // Bỏ hẳn một ảnh đọc từ tệp. Vỏ Image để lại: luồng khác có thể đang đi qua danh sách module
+// Keep copied labels only. Never follow a released Image from the exception path.
+static struct { u64 base, size; char name[64]; } retired[32];
+static unsigned retired_next;
+void history_retired_image(u64 pc, char *out, size_t cap) {
+    if (pthread_mutex_trylock(&mark_mu)) { snprintf(out, cap, "busy"); return; }
+    snprintf(out, cap, "none");
+    for (unsigned i = 0; i < 32; ++i) {
+        unsigned slot = (retired_next - 1 - i) % 32;
+        if (pc - retired[slot].base < retired[slot].size) {
+            snprintf(out, cap, "%s", retired[slot].name);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&mark_mu);
+}
 static void discard(Image *im) {
     pthread_mutex_lock(&mark_mu);
+    if (getenv("VIGIL_HISTORY")) {
+        unsigned slot = retired_next++ % 32;
+        retired[slot].base = im->m.base;
+        retired[slot].size = im->m.size;
+        snprintf(retired[slot].name, sizeof retired[slot].name, "%s", im->m.name);
+    }
     free(im->marks); im->marks = NULL;
     pthread_mutex_unlock(&mark_mu);
     init_del(im);
@@ -1128,6 +1265,12 @@ static void discard(Image *im) {
 }
 static void release(Image *im) { // bỏ một lượt giữ
     if (im->m.builtin || im->exe || --im->m.refs > 0) return;
+    if (im->started && im->retain_until_detach) {
+        im->m.refs = 1;
+        if (getenv("VIGIL_HISTORY"))
+            fprintf(stderr, "[R1821] pid=%d retained telemetry.dll for launcher lifetime\n", getpid());
+        return;
+    }
     if (im->started && self) notify(self, im, 0, false);
     im->started = false;
     discard(im);
@@ -1141,7 +1284,7 @@ static Module *load(const char *name, const Search *s, u32 *err, int depth) {
     bool path = has_dir(name);
     if (!path && is_api_set(file)) {
         const char *h = api_set_host(file);
-        if (!h && depth && starts(file, "api-ms-win-")) h = "kernelbase"; // nhập tĩnh từ hợp đồng lạ: cứ thử, thiếu hàm nào sẽ báo hàm đó
+        if (!h && !strict_dll && depth && starts(file, "api-ms-win-")) h = "kernelbase"; // nhập tĩnh từ hợp đồng lạ: cứ thử, thiếu hàm nào sẽ báo hàm đó
         if (!h) return NULL;
         base_name(h, file, sizeof(file)); name = file;
     }
@@ -1185,6 +1328,23 @@ static Module *load(const char *name, const Search *s, u32 *err, int depth) {
     if (!(*err = bind_imports(im, s ? &own : NULL, depth))) *err = tls_register(im);
     if (*err) { discard(im); return NULL; }
     if (!check_mode) protect_sections(im);
+    // The HoYoPlay bootstrap releases telemetry while its workers are still
+    // running. Retain one loader reference through process detach, without
+    // changing HYP.exe, the game, or ordinary FreeLibrary behaviour elsewhere.
+    if (!check_mode && !mem && main_module && same_text(main_module->name, "launcher.exe") &&
+        same_text(im->m.name, "telemetry.dll")) {
+        const char *slash = strrchr(host, '/');
+        const char *option = getenv("VIGIL_HYP_RETAIN");
+        char sibling[sizeof host];
+        if (slash && (!option || strcmp(option, "0"))) {
+            size_t prefix = (size_t)(slash + 1 - host);
+            if (prefix + sizeof "HYP.exe" <= sizeof sibling) {
+                memcpy(sibling, host, prefix);
+                memcpy(sibling + prefix, "HYP.exe", sizeof "HYP.exe");
+                if (!stat(sibling, &st) && S_ISREG(st.st_mode)) im->retain_until_detach = true;
+            }
+        }
+    }
     return &im->m;
 }
 static Module *load_and_start(const char *name, const Search *s, u32 *err) {
@@ -1424,7 +1584,7 @@ F(ResolveDelayLoadedAPI) {
     if (!t) return delay_fail(c, dll, name, (u16)entry, (u64)slot, 126);
     wr64(home, t->base);
     pthread_mutex_lock(&load_lock); v = module_proc(t, name, (u16)entry); pthread_mutex_unlock(&load_lock);
-    if (!v && t->builtin && name) v = near_proc(name);
+    if (!v && !strict_dll && t->builtin && name) v = near_proc(name);
     if (!v && opt_on(OPT_MISSING)) missing_symbol("import", dll, name, (u16)entry, m);
     return v ? (*slot = v) : delay_fail(c, dll, name, (u16)entry, (u64)slot, 127);
 }
@@ -1436,7 +1596,7 @@ enum { ST_NO_DLL = 0xc0000135, ST_NO_ENTRY = 0xc0000139 };
 static void ustr(const u8 *s, char *out, size_t cap) { w2a((u16 *)rd64(s + 8), rd16(s) / 2, out, cap); }
 F(LdrGetDllHandle) { char n[2048]; ustr(P(u8, 2), n, sizeof(n)); Module *m = module_find(n); if (!m) return ST_NO_DLL; *P(u64, 3) = m->base; return 0; }
 F(LdrGetDllHandleEx) { char n[2048]; ustr(P(u8, 3), n, sizeof(n)); Module *m = module_find(n); if (!m) return ST_NO_DLL; if (U32(0) & 2) m->refs = 1 << 29; else if (!(U32(0) & 1)) m->refs++; if (P(u64, 4)) *P(u64, 4) = m->base; return 0; }
-F(LdrLoadDll) { char n[2048]; u32 e; ustr(P(u8, 2), n, sizeof(n)); Module *m = module_load(n, &e); if (!m) return e == 193 || e == 216 ? 0xc000007b : e == 1114 ? 0xc0000142 : ST_NO_DLL; *P(u64, 3) = m->base; return 0; }
+F(LdrLoadDll) { char n[2048]; u32 e; ustr(P(u8, 2), n, sizeof(n)); Module *m = module_load(n, &e); if (!m) return e == 193 || e == 216 ? 0xc000007b : e == 1114 ? 0xc0000142 : e == 127 ? ST_NO_ENTRY : e == 182 ? 0xc0000138 : ST_NO_DLL; *P(u64, 3) = m->base; return 0; }
 F(LdrUnloadDll) { return free_library(arg(c, 0)) ? ST_NO_DLL : 0; }
 F(LdrAddRefDll) { Module *m = module_handle(arg(c, 1)); if (!m) return ST_NO_DLL; if (U32(0) & 1) m->refs = 1 << 29; else m->refs++; return 0; }
 F(LdrDisableThreadCalloutsForDll) { return f_DisableThreadLibraryCalls(c) ? 0 : ST_NO_DLL; }
@@ -1444,7 +1604,7 @@ F(LdrGetProcedureAddress) {
     Module *m = module_handle(arg(c, 0)); u8 *s = P(u8, 1); char n[512] = "";
     if (s) snprintf(n, sizeof(n), "%.*s", rd16(s), (char *)rd64(s + 8));
     u64 v = m ? proc_locked(m, s ? n : NULL, U32(2)) : 0;
-    if (!v) return ST_NO_ENTRY;
+    if (!v) return !s && strict_dll ? 0xc0000138 : ST_NO_ENTRY;
     *P(u64, 3) = v;
     return 0;
 }
@@ -1504,7 +1664,14 @@ bool embedded_x64(const char *name) {
 }
 bool system_builtin(const char *name);
 bool system_builtin(const char *name) {
-    return dll_policy(name) != USE_NOTHING && builtin_keys(name) != NULL;
+    char file[128];
+    if (!name || !*name || strlen(name) > sizeof(file) - 5 || has_dir(name)) return false;
+    base_name(name, file, sizeof(file));
+    char *dot = strrchr(file, '.');
+    if (!dot || strcmp(dot, ".dll")) return false;
+    *dot = 0;
+    const char *host = is_api_set(file) ? api_set_host(file) : file;
+    return host && dll_policy(host) != USE_NOTHING && builtin_keys(host) != NULL;
 }
 static u64 find_resource(Cpu *c, u64 type, u64 name, u32 lang, bool w) {
     Module *m = module_handle(arg(c, 0)); u64 d;
@@ -1615,6 +1782,7 @@ Module *pe_driver_load(const char *host, u64 (*find)(const char *, const char *,
 // ======== mở EXE ========
 
 static const char *load_error(u32 e) {
+    if (e == 127 || e == 182) return e == 127 ? "missing DLL export" : "missing DLL ordinal";
     return e == 216 ? "đây không phải EXE x64 (có thể là bản 32 bit)" : e == 193 ? "tệp không phải EXE Windows hợp lệ" : e == 487 ? "vùng địa chỉ EXE cần đã bị chiếm" : e == 8 ? "không đủ bộ nhớ" : e == 126 ? "thiếu thư viện" : "không mở được tệp";
 }
 // Nạp EXE và mọi DLL nó cần. check_only: chỉ in những hàm engine còn thiếu.
@@ -1622,7 +1790,10 @@ void pe_start(const char *host_exe, bool check_only) {
     pthread_mutexattr_t a;
     pthread_mutexattr_init(&a); pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
     pthread_mutex_init(&load_lock, &a);
+    const char *strict = getenv("VIGIL_DLL_STRICT");
+    strict_dll = strict && !strcmp(strict, "1");
     check_mode = check_only;
+    history_start();
     index_tables();
     peb_init();
     if (host_exe && wow_load) {
@@ -1640,6 +1811,7 @@ void pe_start(const char *host_exe, bool check_only) {
     if (!im) die("%s: %s", host_exe, load_error(e));
     im->exe = true;
     main_module = &im->m;
+    history_dump("image", 0);
     link_module(main_module);
     ldr_add(im); // EXE luôn đứng đầu danh sách của PEB
     load("ntdll.dll", NULL, &e, 0);

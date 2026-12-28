@@ -5,13 +5,17 @@
 #include <string.h>
 
 static int failed;
+static int stress;
+static unsigned reads, cancels;
 static void check(const char *name, int ok, DWORD error) {
     if (!ok) failed++;
+    if (stress && ok) return;
     printf("%s %s error=%lu\n", name, ok ? "PASS" : "FAIL", ok ? 0UL : error);
 }
 #define CHECK(name, expr) do { int good = !!(expr); check(name, good, GetLastError()); } while(0)
 
 static void test_cancel(void) {
+    int before = failed;
     HANDLE h = CreateFileA("\\\\.\\VigilWdk16", GENERIC_READ, 3, NULL,
                            OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
     CHECK("async_open", h != INVALID_HANDLE_VALUE);
@@ -38,19 +42,13 @@ static void test_cancel(void) {
         CloseHandle(port);
     }
     CloseHandle(h);
+    if (failed == before) cancels++;
 }
 
-int main(int argc, char **argv) {
-    char path[MAX_PATH];
-    if (argc != 2 || strcmp(argv[1], "--vigil-lab") != 0) return 64;
-    DWORD length = GetModuleFileNameA(NULL, path, MAX_PATH);
-    if (!length || length >= MAX_PATH - 12) return 65;
-    char *tail = strrchr(path, '\\');
-    if (!tail) return 66;
-    memcpy(tail + 1, "vgwdk.sys", sizeof("vgwdk.sys"));
+static void cycle(const char *path) {
     SC_HANDLE manager = OpenSCManagerA(NULL, NULL, SC_MANAGER_ALL_ACCESS);
     CHECK("open_scm", manager);
-    if (!manager) return 1;
+    if (!manager) return;
     SC_HANDLE svc = CreateServiceA(manager, "VigilWdk16", NULL, SERVICE_ALL_ACCESS,
         SERVICE_KERNEL_DRIVER, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL,
         path, NULL, NULL, NULL, NULL, NULL);
@@ -65,13 +63,18 @@ int main(int argc, char **argv) {
             if (h != INVALID_HANDLE_VALUE) {
                 DWORD token = 0, n = 0;
                 DWORD code = CTL_CODE(FILE_DEVICE_UNKNOWN, 0x840, METHOD_BUFFERED, FILE_READ_ACCESS);
-                CHECK("read_marker", DeviceIoControl(h, code, NULL, 0, &token, sizeof token, &n, NULL)
-                      && n == sizeof token && token == 0x1633ABCDu);
+                for (int i = 0; i < (stress ? 100 : 1); ++i) {
+                    token = n = 0;
+                    CHECK("read_marker", DeviceIoControl(h, code, NULL, 0, &token, sizeof token, &n, NULL)
+                          && n == sizeof token && token == 0x1633ABCDu);
+                    if (failed) break;
+                    reads++;
+                }
                 CHECK("short_buffer", !DeviceIoControl(h, code, NULL, 0, &token, 1, &n, NULL)
                       && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
                 CloseHandle(h);
             }
-            test_cancel();
+            for (int i = 0; !failed && i < (stress ? 10 : 1); ++i) test_cancel();
             SERVICE_STATUS state = {0};
             CHECK("stop", ControlService(svc, SERVICE_CONTROL_STOP, &state));
             for (int i = 0; i < 200 && QueryServiceStatus(svc, &state) && state.dwCurrentState != SERVICE_STOPPED; i++) Sleep(20);
@@ -81,6 +84,26 @@ int main(int argc, char **argv) {
         CloseServiceHandle(svc);
     }
     CloseServiceHandle(manager);
+}
+
+int main(int argc, char **argv) {
+    char path[MAX_PATH];
+    stress = argc == 3 && !strcmp(argv[2], "--stress");
+    if ((argc != 2 && !stress) || strcmp(argv[1], "--vigil-lab") != 0) return 64;
+    DWORD length = GetModuleFileNameA(NULL, path, MAX_PATH);
+    if (!length || length >= MAX_PATH - 12) return 65;
+    char *tail = strrchr(path, '\\');
+    if (!tail) return 66;
+    memcpy(tail + 1, "vgwdk.sys", sizeof("vgwdk.sys"));
+    for (int i = 1; i <= (stress ? 100 : 1); ++i) {
+        cycle(path);
+        if (stress) {
+            printf("cycle=%d reads=%u cancels=%u failed=%d\n", i, reads, cancels, failed);
+            fflush(stdout);
+        }
+        if (failed) break;
+    }
+    if (stress) CHECK("totals", reads == 10000 && cancels == 1000);
     puts(failed ? "WDK FAIL" : "WDK PASS");
     return failed != 0;
 }

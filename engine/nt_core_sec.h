@@ -296,7 +296,30 @@ static u8 *sd_default(u32 what, u32 *size) { // người gọi free
 }
 static u64 sd_copy(Cpu *c, u32 what, void *out, u32 cap, u32 *need) { u32 n; u8 *s = sd_default(what, &n); if (need) *need = n; bool ok = out && cap >= n; if (ok) memcpy(out, s, n); free(s); return ok ? 1 : fail(c, E_SMALLBUF); }
 AW(GetFileSecurity) { STR(p, 0); char h[PMAX]; if (!host_of(c, p, h)) return 0; if (access(h, F_OK)) return fail(c, path_err(h)); return sd_copy(c, U32(1), P(void, 2), U32(3), P(u32, 4)); }
-F(GetKernelObjectSecurity) { return sd_copy(c, U32(1), P(void, 2), U32(3), P(u32, 4)); }
+F(GetKernelObjectSecurity) {
+    // Reflect the same guest token level as TokenIntegrityLevel. No host ACL changes.
+    if (U32(1) == 0x10) {
+        Token *t = token_get(c, arg(c, 0));
+        if (t) {
+            char label[32];
+            snprintf(label, sizeof label, "S-1-16-%u", t->integrity);
+            obj_put(&t->o);
+            Sid sid = sid_make(label);
+            // ACL revision 2, one SYSTEM_MANDATORY_LABEL_ACE with NO_WRITE_UP.
+            u8 acl[28] = { 2,0,28,0,1,0,0,0, 0x11,0,20,0,1,0,0,0 };
+            memcpy(acl + 16, &sid, 12);
+            void *parts[4] = { [SD_SACL] = acl };
+            u32 need = sd_pack(parts, 0x10, P(u8, 2), U32(3));
+            if (P(u32, 4)) *P(u32, 4) = need;
+            return P(u8, 2) && U32(3) >= need ? 1 : fail(c, E_SMALLBUF);
+        }
+    }
+    if (U32(1) & 0x10) {
+        if (P(u32, 4)) *P(u32, 4) = 0;
+        return fail(c, 50); // ERROR_NOT_SUPPORTED
+    }
+    return sd_copy(c, U32(1), P(void, 2), U32(3), P(u32, 4));
+}
 F(GetUserObjectSecurity) { return sd_copy(c, *P(u32, 1), P(void, 2), U32(3), P(u32, 4)); }
 F(NtQuerySecurityObject) { return sd_copy(c, U32(1), P(void, 2), U32(3), P(u32, 4)) ? 0 : NTS_SMALL; }
 static u64 sd_info(Cpu *c, int first) { // (…, phần, **chủ, **nhóm, **dacl, **sacl, **sd)

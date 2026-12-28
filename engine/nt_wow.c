@@ -19,7 +19,7 @@
 #include <sys/uio.h>
 #include <unistd.h>
 
-const char *native_info(u32 k, void **fn);  // run.c
+const char *wow_native_info(u32 k, void **fn);  // run.c
 void frame_run(void *jb, Cpu *c);
 extern char crt_iob[][48];                  // nt_crt_stdio.c
 bool wow_trace;
@@ -248,7 +248,7 @@ static u64 cs_cell(u32 *p, bool fresh) { // p[0] là DebugInfo: khối thật c�
     v = p[0];
     if (!fresh && v && p[5] == (CS_MAGIC ^ v)) { pthread_mutex_unlock(&mu); wow_free(q); return v; }
     u64 init = api_address("kernel32", "InitializeCriticalSection"); void *fn = NULL; // ô thật phải ở trạng thái mở
-    u32 k; if (init && wow_is_stub(init, &k)) native_info(k, &fn);
+    u32 k; if (init && wow_is_stub(init, &k)) wow_native_info(k, &fn);
     if (fn) { Cpu t = { .r = { [RCX] = (u64)q }, .gs = self->cpu.gs }; u64 home[8]; t.r[RSP] = (u64)home; ((ApiFn)fn)(&t); }
     p[1] = ~0u; p[2] = p[3] = p[4] = 0;
     p[5] = CS_MAGIC ^ (u32)(u64)q;
@@ -684,7 +684,7 @@ u32 wow_stub_named(const char *dll, const char *name, u64 at64) { // at64: cửa
     u32 h = 2166136261u; for (const char *s = name; *s; s++) h = (h ^ (u8)*s) * 16777619u;
     h &= NATS * 2 - 1;
     void *fn = NULL; u32 k;
-    if (at64 && wow_is_stub(at64, &k)) native_info(k, &fn);
+    if (at64 && wow_is_stub(at64, &k)) wow_native_info(k, &fn);
     for (; (k = stub_map[h]); h = (h + 1) & (NATS * 2 - 1)) if (!strcmp(nats[k].name, name) && nats[k].fn == (ApiFn)fn && (!opt_on(OPT_API_ERRORS) || !strcmp(nats[k].dll, dll))) goto done;
     k = ++nat_n;
     if (k >= RETURN_STUB) die("quá nhiều hàm API");
@@ -966,7 +966,7 @@ void wow_native(Cpu *c, u32 k) {
     ApiFn fn = x->fn;
     if (x->slot) { // hàm của đối tượng COM: lấy ở bảng hàm của đối tượng thật
         u64 real = wow_ptr64(a[0]); u32 idx; void *f = NULL;
-        if (real != a[0] && wow_is_stub(((u64 **)real)[0][x->slot - 1], &idx)) native_info(idx, &f);
+        if (real != a[0] && wow_is_stub(((u64 **)real)[0][x->slot - 1], &idx)) wow_native_info(idx, &f);
         fn = (ApiFn)f;
     }
     bool audit = opt_on(OPT_API_ERRORS);

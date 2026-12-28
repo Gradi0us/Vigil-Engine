@@ -2,6 +2,7 @@
 // khoá có tên người giữ, ô của tiến trình chết được dọn, người đang chờ nó được trả lời.
 #define _GNU_SOURCE
 #include "nt_ban.h"
+#include "frame_probe.h"
 #include "toi_uu.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -30,7 +31,8 @@ typedef struct {
     i32 base_w, base_h, w, h, mode_pid;
     u32 active; Pt cursor;
     i32 order_n; u16 order[BAN_WINS];
-    BanProc proc[BAN_PROCS]; Slot win[BAN_WINS]; Call call[CALLS];
+    BanProc proc[BAN_PROCS]; Slot win[BAN_WINS]; BanWin children[BAN_WINS]; Call call[CALLS];
+    struct Binding { u32 child,parent,root,source_pid,target_pid; } bindings[BAN_PROCS];
 } Share;
 #define HEAD ((sizeof(Share) + 65535) & ~(size_t)65535)
 #define PIC ((size_t)BAN_MAX_W * BAN_MAX_H * 4)
@@ -74,7 +76,13 @@ void ban_changed(void) { atomic_fetch_add(&sh->change, 1); poke(); }
 static u8 *pic(int s, int i) {
     pthread_mutex_lock(&pics_mu);
     if (!pics[s]) {
-        void *p = mmap(NULL, PICS * PIC, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_NORESERVE, sh_fd, (off_t)(HEAD + (size_t)CALLS * BAN_DATA + (size_t)s * PICS * PIC));
+        // Native compositor storage is never exposed as a guest pointer.
+        // Keep it outside the constrained WOW32 allocator on both ends.
+        void *p = (mmap)(NULL, PICS * PIC, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_NORESERVE, sh_fd, (off_t)(HEAD + (size_t)CALLS * BAN_DATA + (size_t)s * PICS * PIC));
+        if (p==MAP_FAILED && getenv("VIGIL_HISTORY")) {
+            static unsigned failures;
+            if (failures++<4) fprintf(stderr,"[B46] framebuffer mmap slot=%d errno=%d\n",s,errno);
+        }
         pics[s] = p == MAP_FAILED ? NULL : p;
     }
     u8 *p = pics[s];
@@ -92,7 +100,79 @@ static void drop_at(int k) { // giữ khoá
 }
 
 // ---- cửa sổ ----
-bool ban_get(u32 h, BanWin *o) { lock(); const int s = find(h); if (s >= 0) *o = sh->win[s].w; unlock(); return s >= 0; }
+// Child HWNDs are addressable, but never enter desktop composition or Z order.
+static BanWin *child_slot(u32 h, bool create) {
+    BanWin *empty = NULL;
+    for (int i = 0; i < BAN_WINS; i++) {
+        BanWin *b = &sh->children[i];
+        if (h && b->h == h) return b;
+        if (!b->h && !empty) empty = b;
+    }
+    return create ? empty : NULL;
+}
+static void drop_children(u32 pid) {
+    for (int i = 0; i < BAN_WINS; i++)
+        if (sh->children[i].pid == pid) sh->children[i].h = 0;
+}
+bool ban_child_put(const BanWin *w) {
+    lock();
+    BanWin *b = child_slot(w->h, true);
+    if (b) *b = *w;
+    unlock();
+    return b != NULL;
+}
+static const BanWin *lookup_window(u32 h) {
+    int s = find(h);
+    return s >= 0 ? &sh->win[s].w : child_slot(h,false);
+}
+static int top_slot(u32 h) {
+    for (int depth=0; depth<32 && h; ++depth) {
+        int s=find(h);
+        if (s>=0) return s;
+        BanWin *b=child_slot(h,false);
+        if (!b) break;
+        h=b->owner;
+    }
+    return -1;
+}
+// Bind only an explicit cross-process SetParent inside this shared desktop.
+bool ban_bind_visual(u32 child,u32 parent,u32 *old) {
+    if (!ban_on || !ban_foreign(child)) return false;
+    lock();
+    const BanWin *c=lookup_window(child), *p=lookup_window(parent);
+    int s=top_slot(parent);
+    bool ok=c && p && p->pid==(u32)me && c->pid!=p->pid && s>=0;
+    if (ok) {
+        struct Binding *b=&sh->bindings[child>>26];
+        *old=b->child==child && b->source_pid==c->pid ? b->parent : c->owner;
+        *b=(struct Binding){child,parent,0,c->pid,p->pid};
+    }
+    unlock();
+    return ok;
+}
+bool ban_publish_visual(u32 child,u32 root,const u32 *px,int w,int h,int pitch) {
+    if (!ban_on) return false;
+    lock();
+    int s=find(root);
+    struct Binding *b=&sh->bindings[ban_slot];
+    bool ok=s>=0 && sh->win[s].w.pid==(u32)me && !(sh->win[s].w.flags & BAN_SHOWN) &&
+        b->child==child && b->source_pid==(u32)me && lookup_window(child);
+    if (ok) b->root=root;
+    unlock();
+    if (ok) {
+        ban_picture(root,px,w,h,pitch,NULL);
+        ban_changed();
+    }
+    return ok;
+}
+bool ban_get(u32 h, BanWin *o) {
+    lock();
+    const int s = find(h);
+    const BanWin *b = s >= 0 ? &sh->win[s].w : child_slot(h, false);
+    if (b) *o = *b;
+    unlock();
+    return b != NULL;
+}
 void ban_put(const BanWin *w) {
     lock();
     int s = find(w->h);
@@ -111,7 +191,7 @@ void ban_put(const BanWin *w) {
     }
     unlock();
 }
-void ban_drop(u32 h) { lock(); for (int i = 0; i < sh->order_n; i++) if (sh->win[sh->order[i]].w.h == h) { drop_at(i); break; } unlock(); ban_changed(); }
+void ban_drop(u32 h) { lock(); BanWin *b = child_slot(h, false); if (b) b->h = 0; for (int i = 0; i < sh->order_n; i++) if (sh->win[sh->order[i]].w.h == h) { drop_at(i); break; } unlock(); ban_changed(); }
 void ban_order(const u32 *mine, int n, u32 raised) {
     lock();
     u16 at[BAN_WINS]; int m = 0;
@@ -170,6 +250,7 @@ void ban_picture(u32 h, const u32 *px, int w, int h_, int pitch, const Rect *car
     lock();
     if (sh->win[s].w.h == h) { sh->win[s].size[i].w = cw; sh->win[s].size[i].h = ch; sh->win[s].front = (u32)i; sh->win[s].drawn = true; }
     unlock();
+    FRAME_PROBE("publish",h,px,w,h_,pitch);
     opt_count(OPT_DESK_SHARE, (u64)cw * (u64)ch * 4);
 }
 // Khung sáng (screen_top): viền để nắm kéo thì không vẽ, góc bo, bóng đổ mềm. Chỉ cho cửa sổ có tiêu đề.
@@ -224,8 +305,31 @@ static int layers(Layer *l, int max, int w, int h) { // chép danh sách rồi n
     lock();
     for (int k = 0; k < sh->order_n && n < max && !full; k++) {
         const int s = sh->order[k]; Slot *t = &sh->win[s];
-        if (!(t->w.flags & BAN_SHOWN) || !t->drawn || held(t->w.pid) || rect_empty(rect_and(t->w.wr, (Rect){ 0, 0, w, h }))) continue;
+        if (!(t->w.flags & BAN_SHOWN) || held(t->w.pid) || rect_empty(rect_and(t->w.wr, (Rect){ 0, 0, w, h }))) continue;
         const int i = (int)t->front;
+        // A browser can move the child from a temporary hidden host to
+        // its main window without issuing SetParent again in the GPU process.
+        for (int jx=0;jx<BAN_PROCS && n+1<max;jx++) {
+            const struct Binding *b=&sh->bindings[jx];
+            if (!b->root || b->target_pid!=t->w.pid || top_slot(b->parent)!=s) continue;
+            int src=find(b->root);
+            const BanWin *p=lookup_window(b->parent), *c=lookup_window(b->child);
+            if (src>=0 && p && c && c->pid==b->source_pid && p->pid==b->target_pid &&
+                c->pid==sh->win[src].w.pid && sh->win[src].drawn &&
+                (p->flags & BAN_SHOWN) && !(sh->win[src].w.flags & BAN_SHOWN)) {
+                Slot *v=&sh->win[src];
+                int j=(int)v->front;
+                BanWin layer={.h=v->w.h,.alpha=255,.wr=rect_and(p->cr,t->w.cr)};
+                if (!rect_empty(layer.wr)) {
+                    layer.flags=BAN_SHAPED;
+                    layer.shape_n=1;
+                    layer.shape[0]=(Rect){0,0,layer.wr.r-layer.wr.l,layer.wr.b-layer.wr.t};
+                    l[n++]=(Layer){layer,src,j,v->size[j].w,v->size[j].h};
+                    atomic_fetch_add(&v->reading[j],1);
+                }
+            }
+        }
+        if (!t->drawn) continue;
         l[n++] = (Layer){ t->w, s, i, t->size[i].w, t->size[i].h };
         atomic_fetch_add(&t->reading[i], 1);
         full = t->w.alpha == 255 && !(t->w.flags & (BAN_KEYED | BAN_PIXEL | BAN_SHAPED)) && !soft_look(&t->w) && t->w.wr.l <= 0 && t->w.wr.t <= 0 && t->w.wr.r >= w && t->w.wr.b >= h && t->size[i].w >= t->w.wr.r - t->w.wr.l && t->size[i].h >= t->w.wr.b - t->w.wr.t;
@@ -242,6 +346,7 @@ static void paint(u32 *px, int w, int h, const Layer *l, int n) {
     pthread_mutex_unlock(&wall_mu);
     while (n--) {
         const Layer *t = &l[n]; const u32 *p = (const u32 *)(const void *)pic(t->s, t->i); if (!p) continue;
+        FRAME_PROBE("layer",t->w.h,p,t->pw,t->ph,t->pw*4);
         if (soft_look(&t->w)) { soft_paint(px, w, h, &t->w, p, t->pw, t->ph); continue; }
         const Rect all = { 0, 0, t->pw, t->ph }; const bool shaped = t->w.flags & BAN_SHAPED, plain = t->w.alpha == 255 && !(t->w.flags & (BAN_KEYED | BAN_PIXEL));
         for (int i = 0; i < (shaped ? t->w.shape_n : 1); i++) {
@@ -374,7 +479,7 @@ static void sweep(void) { // dọn những gì tiến trình chết để lại
     const u32 was = sh->active;
     for (int d = 0; d < n; d++) {
         const i32 pid = dead[d].pid; const int slot = owner_slot(pid);
-        for (int i = 0; i < sh->order_n;) if (sh->win[sh->order[i]].w.pid == (u32)pid) drop_at(i); else i++;
+        drop_children((u32)pid); for (int i = 0; i < sh->order_n;) if (sh->win[sh->order[i]].w.pid == (u32)pid) drop_at(i); else i++;
         for (int i = 0; i < CALLS; i++) {
             Call *k = &sh->call[i]; const u32 s = atomic_load(&k->state);
             if (s == C_FREE) continue;
@@ -534,7 +639,7 @@ bool ban_linger(bool cut) {
     if (!ban_on || !base || me != getpid()) return false; // bản fork đang chờ exec không phải chủ
     int n = 0;
     lock();
-    for (int i = 0; i < sh->order_n;) if (sh->win[sh->order[i]].w.pid == (u32)me) drop_at(i); else i++;
+    drop_children((u32)me); for (int i = 0; i < sh->order_n;) if (sh->win[sh->order[i]].w.pid == (u32)me) drop_at(i); else i++;
     unlock();
     for (int i = 0; i < BAN_PROCS; i++) { const i32 p = atomic_load(&sh->proc[i].pid); if (p && p != me && !gone(p)) { n++; if (cut) kill(p, SIGKILL); } }
     for (int i = 0; i < 64; i++) { const i32 p = atomic_load(&kids[i]); if (p && !gone(p)) { n++; if (cut) kill(p, SIGKILL); } } // vừa fork, chưa kịp vào mặt bàn

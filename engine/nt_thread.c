@@ -220,7 +220,7 @@ enum { MAX_WAIT = 65 }; // 64 của Windows, thêm một cho hàng đợi thông
 typedef struct Waiter { _Atomic u32 wake; int source; bool measure; u32 result; int n; bool all, alertable; struct ThreadObj *thr; Obj **objs; void (*notify)(struct Waiter *, Wakes *); Node node[MAX_WAIT]; } Waiter; // notify: không có luồng nào ngủ, xong thì gọi hàm này (đang giữ khóa big)
 typedef struct Apc { struct Apc *next; u64 fn, a[4]; } Apc;
 
-enum { FLS_MAX = 256, TLS_MAX = 64 + 1024 };
+enum { FLS_MAX = 4080, TLS_MAX = 64 + 1024 };
 typedef struct ThreadObj {
     Waitable w;
     _Atomic bool done, killed;
@@ -243,6 +243,9 @@ typedef struct ThreadObj {
     Apc *apc, **apc_end;
     Mutex *owned;
     u64 *tls_ext, *fls;
+    u32 fls_cap;
+    u32 fls_exiting;
+    u64 fls_exit_value;
     u64 born, died, cpu_ns;
     u16 *desc;
     u64 fiber;
@@ -596,7 +599,11 @@ static u64 open_named(Cpu *c, int type, bool wide) {
     if (!h) obj_put(o);
     return h;
 }
-#define NAMED(fn, W, nameidx, make) API(fn) { char buf[520]; const char *name = obj_name(c, nameidx, W, buf); return publish_access(c, make, name, nameidx == 1 ? U32(3) : ~0u); }
+static u64 inherit_named(Cpu *c, u64 h) {
+    if (h && arg(c, 0) && *(u32 *)(arg(c, 0) + 16)) handle_flag(h, 1);
+    return h;
+}
+#define NAMED(fn, W, nameidx, make) API(fn) { char buf[520]; const char *name = obj_name(c, nameidx, W, buf); return inherit_named(c, publish_access(c, make, name, nameidx == 1 ? U32(3) : ~0u)); }
 NAMED(CreateEventW, true, 3, event_new(U32(1), U32(2)))
 NAMED(CreateEventA, false, 3, event_new(U32(1), U32(2)))
 NAMED(CreateEventExW, true, 1, event_new(U32(2) & 1, U32(2) & 2))
@@ -608,7 +615,7 @@ NAMED(CreateWaitableTimerA, false, 2, timer_new(!!U32(1)))
 static u64 create_timer_ex(Cpu *c, bool wide) {
     char buf[520];
     if (U32(2) & ~3u) return fail(c, ERR_PARAM);
-    return publish_access(c, timer_new(U32(2)), obj_name(c, 1, wide, buf), U32(3));
+    return inherit_named(c, publish_access(c, timer_new(U32(2)), obj_name(c, 1, wide, buf), U32(3)));
 }
 API(CreateWaitableTimerExW) { return create_timer_ex(c, true); }
 API(CreateWaitableTimerExA) { return create_timer_ex(c, false); }
@@ -885,17 +892,31 @@ static __attribute__((constructor)) void thread_init(void) {
 }
 Thread *thread_of_obj(Obj *o) { return o && o->type == OBJ_THREAD ? ((ThreadObj *)o)->t : NULL; }
 
-static struct { bool used; u64 cb; } fls_slot[FLS_MAX];
+static struct { bool used, closing; u64 cb; } fls_slot[FLS_MAX];
 static Lock tls_lock;
 void fls_run_callbacks(void) {
     ThreadObj *o = cur();
     if (!o || !o->fls) return;
-    for (int i = 0; i < FLS_MAX; i++) {
+    // Claim each value exactly once against a concurrent FlsFree. Never run
+    // guest code while holding the slot lock (callbacks can access FLS).
+    lock(&tls_lock);
+    for (u32 i = 1; i < o->fls_cap; i++) {
         u64 v = o->fls[i], cb = fls_slot[i].cb;
         if (!v) continue;
         o->fls[i] = 0;
-        if (cb) guest_call(&self->cpu, cb, 1, &v);
+        if (cb) {
+            // Windows exposes the old value during thread teardown only.
+            // Keep it outside the array so concurrent FlsFree cannot claim it.
+            o->fls_exiting = i;
+            o->fls_exit_value = v;
+            unlock(&tls_lock);
+            guest_call(&self->cpu, cb, 1, &v);
+            lock(&tls_lock);
+            o->fls_exiting = 0;
+            o->fls_exit_value = 0;
+        }
     }
+    unlock(&tls_lock);
 }
 
 static _Atomic int class_nice;        // phần của lớp tiến trình
@@ -1041,8 +1062,9 @@ static ThreadObj *thread_arg(Cpu *c, int i) { return (ThreadObj *)handle_get(arg
 API(OpenThread) {
     ThreadObj *o = thread_by_id(U32(2));
     if (!o) return fail(c, ERR_PARAM);
-    u64 h = handle_new(&o->w.o);
+    u64 h = handle_new_access(&o->w.o, U32(0));
     if (!h) obj_put(&o->w.o);
+    else if (U32(1)) handle_flag(h, 1);
     return h;
 }
 API(GetThreadId) { ThreadObj *o = thread_arg(c, 0); if (!o) return 0; u32 id = o->id; obj_put(&o->w.o); return id; }
@@ -1336,7 +1358,14 @@ API(TlsSetValue) {
 API(FlsAlloc) {
     lock(&tls_lock);
     int i = 1; while (i < FLS_MAX && fls_slot[i].used) i++; // số 0 để trống như Windows
-    if (i < FLS_MAX) { fls_slot[i].used = true; fls_slot[i].cb = arg(c, 0); }
+    if (i < FLS_MAX) {
+        // Never dispatch a new owner's callback for an earlier slot value.
+        lock(&big);
+        for (ThreadObj *t = threads; t; t = t->next)
+            if ((u32)i < t->fls_cap) t->fls[i] = 0;
+        unlock(&big);
+        fls_slot[i].used = true; fls_slot[i].cb = arg(c, 0);
+    }
     unlock(&tls_lock);
     if (i < FLS_MAX) return i;
     set_err(c, ERR_NO_MEMORY);
@@ -1344,30 +1373,66 @@ API(FlsAlloc) {
 }
 API(FlsFree) {
     u32 i = U32(0);
-    if (i >= FLS_MAX || !fls_slot[i].used) return fail(c, ERR_PARAM);
-    u64 cb = fls_slot[i].cb;
-    for (;;) { // gọi callback cho giá trị còn lại ở mọi luồng, không giữ khóa lúc gọi
-        u64 v = 0;
-        lock(&big);
-        for (ThreadObj *o = threads; o && !v; o = o->next) if (o->fls && (v = o->fls[i])) o->fls[i] = 0;
-        unlock(&big);
-        if (!v) break;
-        if (cb) guest_call(c, cb, 1, &v);
+    lock(&tls_lock);
+    if (i >= FLS_MAX || !fls_slot[i].used || fls_slot[i].closing) {
+        unlock(&tls_lock); return fail(c, ERR_PARAM);
     }
-    lock(&tls_lock); fls_slot[i].cb = 0; fls_slot[i].used = false; unlock(&tls_lock);
+    // Detach exactly one batch. A callback can write the slot again and
+    // must not be called recursively on its own new value.
+    u64 cb = fls_slot[i].cb, local[16], *values = local;
+    size_t count = 0;
+    lock(&big);
+    if (cb) {
+        for (ThreadObj *t = threads; t; t = t->next)
+            if (i < t->fls_cap && t->fls[i]) count++;
+        if (count > 16 && !(values = calloc(count, sizeof *values))) {
+            unlock(&big); unlock(&tls_lock); return fail(c, ERR_NO_MEMORY);
+        }
+    }
+    fls_slot[i].closing = true;
+    fls_slot[i].cb = 0;
+    count = 0;
+    for (ThreadObj *t = threads; t; t = t->next) {
+        if (t->fls_exiting == i) t->fls_exiting = 0;
+        if (i >= t->fls_cap || !t->fls[i]) continue;
+        if (cb) values[count++] = t->fls[i];
+        t->fls[i] = 0;
+    }
+    unlock(&big);
+    unlock(&tls_lock);
+    for (size_t j = 0; j < count; ++j) guest_call(c, cb, 1, &values[j]);
+    if (values != local) free(values);
+    lock(&tls_lock);
+    fls_slot[i].cb = 0; fls_slot[i].used = fls_slot[i].closing = false; unlock(&tls_lock);
     return 1;
 }
 API(FlsGetValue) {
     u32 i = U32(0); ThreadObj *o = cur();
-    if (i >= FLS_MAX || !fls_slot[i].used) return fail(c, ERR_PARAM);
+    if (!i || i >= FLS_MAX) return fail(c, ERR_PARAM);
+    lock(&tls_lock);
+    u64 v = i < o->fls_cap ? o->fls[i] : 0;
+    if (o->fls_exiting == i) v = o->fls_exit_value;
+    unlock(&tls_lock);
     set_err(c, 0);
-    return o->fls ? o->fls[i] : 0;
+    return v;
 }
 API(FlsSetValue) {
     u32 i = U32(0); ThreadObj *o = cur();
-    if (i >= FLS_MAX || !fls_slot[i].used) return fail(c, ERR_PARAM);
-    if (!o->fls) { u64 *p = calloc(FLS_MAX, 8); lock(&big); o->fls = p; unlock(&big); }
-    o->fls[i] = arg(c, 1);
+    u64 v = arg(c, 1);
+    if (!i || i >= FLS_MAX) return fail(c, ERR_PARAM);
+    lock(&tls_lock);
+    if (i >= o->fls_cap) {
+        if (!v) { unlock(&tls_lock); return 1; }
+        u32 cap = (i + 64u) & ~63u;
+        if (cap > FLS_MAX) cap = FLS_MAX;
+        u64 *slots = realloc(o->fls, cap * sizeof *slots);
+        if (!slots) { unlock(&tls_lock); return fail(c, ERR_NO_MEMORY); }
+        memset(slots + o->fls_cap, 0, (cap - o->fls_cap) * sizeof *slots);
+        o->fls = slots; o->fls_cap = cap;
+    }
+    if (o->fls_exiting == i) o->fls_exiting = 0;
+    o->fls[i] = v;
+    unlock(&tls_lock);
     return 1;
 }
 
@@ -2051,6 +2116,7 @@ enum { W_ITEM, W_SIMPLE, W_WORK, W_TIMER, W_WAIT, W_IO, W_QUEUE_TIMER, W_REG_WAI
 typedef struct Work {
     struct Work *next;
     int kind, queued, running, detached;
+    Obj *completion; // Retained until the last callback releases this work.
     bool closed;
     u64 cb, ctx; u32 result;
     _Atomic u32 idle;                 // tăng mỗi khi hết việc, là futex
@@ -2115,7 +2181,12 @@ static bool work_unused(Work *w) { return w->closed && !w->queued && !w->running
 static void pool_put(Pool *p) {
     if (p && atomic_fetch_sub(&p->refs, 1) == 1) free(p);
 }
-static void work_free(Work *w) { pool_put(w->pool); if (w->watch) { obj_put(w->watch->obj); free(w->watch); } free(w); }
+static void work_free(Work *w) {
+    if (w->completion) {
+        completion_event_set(w->completion);
+        obj_put(w->completion);
+    }
+    pool_put(w->pool); if (w->watch) { obj_put(w->watch->obj); free(w->watch); } free(w); }
 static void pool_release(Pool *p) { // một chỗ dưới trần vừa trống
     p->running--;
     Work *w = p->head;
@@ -2213,15 +2284,18 @@ static void watch_stop(Work *w) {
     lock(&big); x->stopped = true; if (x->armed) { unlink_waiter(&x->wt); x->armed = false; } unlock(&big);
     alarm_set(&x->alarm, -1, 0); // sau dòng này watch_tick chắc chắn không còn chạy
 }
-static void work_close(Work *w) {
+static bool work_retire(Work *w, Obj *completion) {
     alarm_set(&w->alarm, -1, 0); watch_stop(w);
     lock(&pool);
     if (w->group) { *w->glink = w->gnext; if (w->gnext) w->gnext->glink = w->glink; w->group = NULL; }
+    w->completion = completion;
     w->closed = true;
     bool dead = work_unused(w);
     unlock(&pool);
     if (dead) work_free(w);
+    return !dead;
 }
+static void work_close(Work *w) { work_retire(w, NULL); }
 static void work_alarm(Alarm *a) { submit((Work *)((char *)a - offsetof(Work, alarm))); }
 static u64 one_shot(int kind, u64 cb, u64 ctx, u64 env) { Work *w = work_new(kind, cb, ctx, env); w->closed = true; submit(w); return 1; }
 API(QueueUserWorkItem) { return one_shot(W_ITEM, arg(c, 0), arg(c, 1), 0); }
@@ -2240,12 +2314,18 @@ static void watch_done(Watch *x, u32 result, Wakes *k) { // đang giữ big. run
     lock(&pool); x->w->result = result == WAIT_TIMEOUT ? WAIT_TIMEOUT : 0; x->w->running++; unlock(&pool);
 }
 static void watch_fired(Waiter *wt, Wakes *k) { Watch *x = (Watch *)((char *)wt - offsetof(Watch, wt)); x->armed = false; watch_done(x, wt->result, k); }
+static bool watch_take(Obj *o) {
+    if (o->type == OBJ_SHARED) return shared_watch_take(o);
+    if (!ready(o, NULL)) return false;
+    take(o, NULL);
+    return true;
+}
 static void watch_tick(Alarm *a) { // tới hạn, hoặc tới lượt hỏi lại
     Watch *x = (Watch *)((char *)a - offsetof(Watch, alarm)); Wakes k = { 0 }; i64 next = -1;
     lock(&big);
     bool over = x->deadline >= 0 && now_ns() >= x->deadline;
     if (x->armed && !x->stopped) {
-        if (x->polled && ready(x->obj, NULL)) { take(x->obj, NULL); x->armed = false; watch_done(x, 0, &k); }
+        if (x->polled && watch_take(x->obj)) { x->armed = false; watch_done(x, 0, &k); }
         else if (!over) next = x->polled ? now_ns() + 5000000 : x->deadline;
         else if (x->polled) { x->armed = false; watch_done(x, WAIT_TIMEOUT, &k); }
         else finish(&x->wt, WAIT_TIMEOUT, &k);
@@ -2258,7 +2338,7 @@ static void watch_arm(Watch *x, i64 deadline) {
     lock(&big);
     x->deadline = deadline;
     if (x->stopped) { unlock(&big); return; }
-    if (ready(x->obj, NULL)) { take(x->obj, NULL); watch_done(x, 0, &k); }
+    if (watch_take(x->obj)) { watch_done(x, 0, &k); }
     else if (!deadline) watch_done(x, WAIT_TIMEOUT, &k);
     else {
         Waiter *w = &x->wt; x->armed = true; at = deadline;
@@ -2295,11 +2375,14 @@ API(RegisterWaitForSingleObject) {
 // Đóng việc hẹn giờ hay chờ. done = -1: đợi callback xong; handle khác: báo event đó
 static u64 retire(Cpu *c, Work *w, u64 done) {
     if (!w) return fail(c, ERR_BAD_HANDLE);
-    alarm_set(&w->alarm, -1, 0); watch_stop(w);
-    if (done == ~0ull) work_wait(w, true);
-    work_close(w);
-    Obj *o; if (done && done != ~0ull && (o = handle_get(done, OBJ_EVENT))) { event_set(o); obj_put(o); }
-    return 1;
+    Obj *completion = NULL;
+    if (done && done != ~0ull && !(completion = completion_event_get(done)))
+        return fail(c, ERR_BAD_HANDLE);
+    if (done == ~0ull) {
+        alarm_set(&w->alarm, -1, 0); watch_stop(w);
+        work_wait(w, false);
+    }
+    return work_retire(w, completion) ? fail(c, 997) : 1; // ERROR_IO_PENDING
 }
 API(UnregisterWait) { return retire(c, P(Work, 0), 0); }
 API(UnregisterWaitEx) { return retire(c, P(Work, 0), arg(c, 1)); }

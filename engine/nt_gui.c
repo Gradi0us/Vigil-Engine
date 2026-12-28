@@ -1,6 +1,7 @@
 // Phần còn lại của user32 (màn hình, tài nguyên, bộ nhớ tạm, chữ), các DLL nhỏ quanh nó, giờ của winmm (tiếng ở nt_snd.c), xinput, và bảng api_gui.
 #define GUI_INTERNAL
 #include "nt_ext.h"
+#include "vg_hid.h"
 #include "tap.h"
 #include "toi_uu.h"
 #include <ctype.h>
@@ -480,7 +481,15 @@ static u64 raw_info(Cpu *c, bool wide) { // (thiết bị, lệnh, *ra, *cỡ)
     const u32 v[8] = { 32, kb, kb ? 4 : 2, kb ? 0 : 5, kb, kb ? 12 : 0, 3, 104 };
     if (!size || (cmd != 0x20000007 && cmd != 0x2000000b && cmd != 0x20000005)) { set_err(c, 87); return ~0u; }
     if (!kb && U32(0) != 0x10001) { set_err(c, 6); return ~0u; }
-    if (cmd == 0x20000005) { *size = 0; return 0; } // dữ liệu HID đã phân tích: chuột và phím không có
+    if (cmd == 0x20000005) {
+        const char *enabled = getenv("VIGIL_HID_REPORTS");
+        if (!enabled || strcmp(enabled, "1")) { *size = 0; return 0; }
+        VgHidDesc d = { VG_HID_MAGIC, kb ? 2u : 1u };
+        if (!o || *size < sizeof d) { *size = sizeof d; if (o) set_err(c, 122); return o ? ~0u : 0; }
+        memcpy(o, &d, sizeof d);
+        *size = sizeof d;
+        return sizeof d;
+    }
     const u32 need = cmd == 0x20000007 ? (u32)strlen(s) + 1 : 32;
     if (!o || *size < need) { *size = need; if (o) set_err(c, 122); return o ? ~0u : 0; }
     if (cmd == 0x20000007) put_ascii(o, s, wide); else memcpy(o, v, 32);
@@ -924,6 +933,31 @@ void gui_pads_watch(void) { // nt_user.c gọi mỗi khi lấy sự kiện; nử
 }
 
 static u64 runplug(__attribute__((unused)) Cpu *c) { return 167; }                            // JOYERR_UNPLUGGED
+// No MIDI input endpoint is exposed. Validate the header before handle lookup.
+static u64 midi_input_header(Cpu *c, int op) {
+    u8 *hdr = (u8 *)arg(c, 1);
+    if (!hdr || (u32)arg(c, 2) < 56) return 11; // MMSYSERR_INVALPARAM
+    u32 flags;
+    memcpy(&flags, hdr + 24, sizeof flags);
+    if (!(flags & 2)) {
+        if (op == 0) return 64; // MIDIERR_UNPREPARED
+        if (op == 2) return 0;  // already unprepared
+    }
+    return 5; // MMSYSERR_INVALHANDLE
+}
+static u64 midi_input_add(Cpu *c) { return midi_input_header(c, 0); }
+static u64 midi_input_prepare(Cpu *c) { return midi_input_header(c, 1); }
+static u64 midi_input_release(Cpu *c) { return midi_input_header(c, 2); }
+static u64 no_credential_dialog(Cpu *c) {
+    (void)c;
+    return 50; // ERROR_NOT_SUPPORTED, no Windows credential provider
+}
+static u64 no_dxva9_manager(Cpu *c) {
+    u64 *out = (u64 *)arg(c, 1);
+    if (!out || !arg(c, 0)) return 0x80070057u;
+    *out = 0;
+    return 0x80004001u; // E_NOTIMPL
+}
 static u64 rbaddev(__attribute__((unused)) Cpu *c) { return 2; }                              // MMSYSERR_BADDEVICEID
 
 // ==== bảng ====
@@ -1130,6 +1164,8 @@ API(xinput9_1_0_XInputSetState) { return pad_rumble(c); }
     Z(winmm, waveInGetDevCapsW, rbaddev) Z(winmm, midiOutOpen, rbaddev) Z(winmm, midiOutClose, rbaddev) Z(winmm, midiOutReset, rbaddev) Z(winmm, midiOutShortMsg, rbaddev) \
     Z(winmm, midiOutLongMsg, rbaddev) Z(winmm, midiOutPrepareHeader, rbaddev) Z(winmm, midiOutUnprepareHeader, rbaddev) Z(winmm, midiOutGetDevCapsA, rbaddev) \
     Z(winmm, midiOutGetDevCapsW, rbaddev) Z(winmm, midiOutSetVolume, rbaddev) Z(winmm, midiOutGetVolume, rbaddev) Z(winmm, midiInOpen, rbaddev) Z(winmm, midiInClose, rbaddev) \
+    Z(winmm, midiInAddBuffer, midi_input_add) Z(winmm, midiInPrepareHeader, midi_input_prepare) Z(winmm, midiInUnprepareHeader, midi_input_release) \
+    Z(credui, CredUIPromptForWindowsCredentialsW, no_credential_dialog) Z(dxva2, DXVA2CreateDirect3DDeviceManager9, no_dxva9_manager) \
     Z(winmm, midiInStart, rbaddev) Z(winmm, midiInStop, rbaddev) Z(winmm, midiInReset, rbaddev) Z(winmm, midiInGetDevCapsA, rbaddev) Z(winmm, midiInGetDevCapsW, rbaddev) \
     Z(winmm, midiStreamOpen, rbaddev) Z(winmm, midiStreamClose, rbaddev) Z(winmm, midiStreamOut, rbaddev) Z(winmm, midiStreamRestart, rbaddev) Z(winmm, midiStreamStop, rbaddev) \
     Z(winmm, midiStreamProperty, rbaddev) Z(winmm, mixerOpen, rbaddev) Z(winmm, mixerClose, rbaddev) Z(winmm, mixerGetLineInfoA, rbaddev) Z(winmm, mixerGetLineInfoW, rbaddev) \

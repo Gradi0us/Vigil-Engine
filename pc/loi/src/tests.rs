@@ -97,6 +97,18 @@ fn fixture(bits: u8) -> Vec<u8> {
     b
 }
 #[test]
+fn profile_isolation() {
+    for (mode, cef, mask, expected) in [
+        ("full", false, 0, 31), ("standard", true, 31, 0),
+        ("custom", true, 5, 5), ("auto", true, 0, 24),
+        ("auto", false, 31, 0),
+    ] {
+        let args = format!(r#"{{"mode":"{mode}","cef":{cef},"mask":{mask}}}"#);
+        assert_eq!(request(9, &args), format!(r#"{{"flags":{expected}}}"#));
+    }
+    assert!(run(9, br#"{"mode":"custom","mask":32}"#, -1).is_err());
+}
+#[test]
 fn manual_scan() {
     let d = Sandbox::new();
     let s = format!(r#"{{"path":{},"manual":true}}"#, q(&d.0));
@@ -107,6 +119,42 @@ fn manual_scan() {
     fs::write(d.0.join("launcher/Setup.EXE"), []).unwrap();
     let result = request(3, &s);
     assert!(result.contains("launcher/Setup.EXE") && result.contains("d3d11cube.exe"));
+}
+#[test]
+fn root_launcher_scan() {
+    let d = Sandbox::new();
+    let s = format!(r#"{{"path":{}}}"#, q(&d.0));
+    let pe = fixture(64);
+    fs::write(d.0.join("Launcher.EXE"), &pe).unwrap();
+    fs::write(d.0.join("uninstall.exe"), &pe).unwrap();
+    fs::create_dir(d.0.join("auxiliary")).unwrap();
+    fs::write(d.0.join("auxiliary/launcher.exe"), &pe).unwrap();
+    let result = request(3, &s);
+    assert!(result.contains("Launcher.EXE"));
+    assert!(!result.contains("uninstall.exe") && !result.contains("auxiliary"));
+    fs::write(d.0.join("Launcher.EXE"), vec![0u8; 20000]).unwrap();
+    assert!(!request(3, &s).contains("Launcher.EXE"));
+}
+#[test]
+fn delayed_imports_are_not_required() {
+    let d = Sandbox::new();
+    let path = d.0.join("main.exe");
+    let s = format!(r#"{{"path":{}}}"#, q(&path));
+    for bits in [32,64] {
+        let mut b = fixture(bits);
+        let dir = 152 + if bits == 32 { 96 } else { 112 };
+        put(&mut b, dir-4, 14);
+        put(&mut b, dir+104, 3000);
+        put(&mut b, dir+108, 64);
+        put(&mut b, 3000, 1);
+        put(&mut b, 3004, 3200);
+        b[3200..3208].copy_from_slice(b"late.dll");
+        fs::write(&path, &b).unwrap();
+        assert!(request(1, &s).contains(r#""imports":["d3d11.dll"],"delayed":["late.dll"]"#));
+        put(&mut b, 3004, u32::MAX);
+        fs::write(&path, &b).unwrap();
+        assert!(request(1, &s).contains(r#""invalidDelayImports":true"#));
+    }
 }
 #[test]
 fn metadata_and_scan() {

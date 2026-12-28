@@ -497,7 +497,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
         val m = splash(p, at)
         box.postDelayed({ // tạo tiến trình mất vài mili giây: để khung hình đầu của hiệu ứng ra trước
             launchingWindow--
-            val pid = Engine.deskRun(p.exe.path, p.args.toTypedArray(), Store.flags(this).joinToString(" "))
+            val pid = Engine.deskRun(p.exe.path, p.args.toTypedArray(), (listOfNotNull(p.driverMask?.let { "--vg-profile=$it" }) + Store.flags(this)).joinToString(" "))
             if (pid <= 0) { m.close(); toast("${p.name}: " + EngineText.failure(pid)) }
             else { Engine.deskDo(pid, HOLD, 0, 0, 0, 0); owner[pid] = p; waits[pid] = m; box.postDelayed({ if (waits.remove(pid, m)) m.close(); Engine.deskDo(pid, FREE, 0, 0, 0, 0) }, 8000) }
         }, 32)
@@ -510,7 +510,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
         return Morph(box, v, r, dp(12).toFloat(), g, pic, { spots[p.exe.path]?.takeIf { at == null || !at.isAttachedToWindow || !at.isShown } ?: at }).apply { open() }
     }
     private fun alone(p: Program) {
-        val i = try { Launch.intent(this, p.exe, p.args) } catch (e: IOException) { toast(e.userText()); return }
+        val i = try { Launch.intent(this, p.exe, p.args, p.driverMask) } catch (e: IOException) { toast(e.userText()); return }
         returnLibrary = sheet != null && sheetName == "library"
         leaving = true
         presented = false
@@ -564,7 +564,22 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
     private fun programMenu(at: View, p: Program) {
         val key = "man." + p.exe.path
         fun keep(full: Boolean) { Store.prefs(this).edit().putBoolean(key, full).apply(); run(p, full) }
-        menu(at, p.name, listOf(t("Mở trong cửa sổ", "Open in a window") to { keep(false) }, t("Mở toàn màn hình", "Open full screen") to { keep(true) }, t("Quản lý game", "Manage game") to { library.manage(p) }, t("Tới thư mục", "Show folder") to { openFiles(p.exe.parentFile ?: Store.root(this)) }))
+        menu(at, p.name, listOf(
+            t("Mở trong cửa sổ", "Open in a window") to { keep(false) },
+            t("Mở toàn màn hình", "Open full screen") to { keep(true) },
+            t("Trình điều khiển", "Driver mode") to { openRuntime(p) },
+            t("Quản lý game", "Manage game") to { library.manage(p) },
+            t("Tới thư mục", "Show folder") to { openFiles(p.exe.parentFile ?: Store.root(this)) }
+        ))
+    }
+    private fun openRuntime(p: Program) = openSheet("runtime", dp(540), dp(406)) { v ->
+        head(v, p.name, null)
+        val list = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), 0, dp(16), dp(16))
+        }
+        RuntimeSettings(list, p.exe).show()
+        v.addView(ScrollView(this).apply { addView(list) }, LinearLayout.LayoutParams(-1, 0, 1f))
     }
     private fun action(label: String, click: () -> Unit) = text(label, 14f, Look.INK, true).apply {
         gravity = Gravity.CENTER
@@ -646,8 +661,13 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
             android.app.ApplicationExitInfo.REASON_EXIT_SELF -> { if (secs > 25 || end.status == 0) return; t("Chương trình tự đóng sau $secs giây.", "The program closed itself after $secs seconds.") }
             else -> return
         }
-        val guard = exe.parentFile?.listFiles()?.firstOrNull { it.name.endsWith(".sys", true) }?.name
-        val more = if (guard == null) "" else "\n\n" + t("Nó đi kèm driver Windows $guard, thường là phần chống gian lận. Driver này cần nhân Windows thật nên chưa chạy được ở đây.", "It ships a Windows driver, $guard, usually anti-cheat. That driver needs a real Windows kernel, so it can't run here.")
+        val guard = if (end.reason == android.app.ApplicationExitInfo.REASON_EXIT_SELF)
+            exe.parentFile?.listFiles()?.firstOrNull { it.isFile && it.name.endsWith(".sys", true) }?.name
+        else null
+        val more = if (guard == null) "" else "\n\n" + t(
+            "Thư mục có tệp trình điều khiển Windows $guard. Chưa xác định chương trình có nạp tệp này hay vì sao chương trình thoát.",
+            "The folder contains the Windows driver file $guard. Whether it was loaded and why the program exited are unknown."
+        )
         runOnUiThread { if (!dead) GlassDialog(this).setTitle(name).setMessage(why + more).setPositiveButton(t("Đã hiểu", "OK"), null).show() }
     }
     private fun openWindows(): Unit = openSheet("windows", box.width - dp(48), dp(270)) { v ->
@@ -726,8 +746,16 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
                 action(t("Nhập", "Import")) { library.storage(true) })
             line(t("Bản cũ", "Previous saves"), "*.bak-*", action(t("Mở", "Open")) { openFiles(File(Store.root(this), "Users/vigil")) })
         }
-        val pages = listOf(t("Chung", "General")) + EnginePanel.Page.entries.map { t(it.vi, it.en) } + t("Lưu trữ", "Storage")
-        go = { i -> if (i != at) scroll.scrollTo(0, 0); at = i; list.removeAllViews(); if (i == 0) general() else if (i == pages.lastIndex) storage() else panel.show(EnginePanel.Page.entries[i - 1])
+        val pages = listOf(t("Chung", "General")) + EnginePanel.Page.entries.map {
+            if (it == EnginePanel.Page.COMPAT) "Windows Runtime" else t(it.vi, it.en)
+        } + t("Lưu trữ", "Storage")
+        go = { i -> if (i != at) scroll.scrollTo(0, 0); at = i; list.removeAllViews()
+            when (i) {
+                0 -> general()
+                pages.lastIndex -> storage()
+                EnginePanel.Page.COMPAT.ordinal + 1 -> RuntimeSettings(list, null).show()
+                else -> panel.show(EnginePanel.Page.entries[i - 1])
+            }
             for (n in 0 until side.childCount) side.getChildAt(n).let { it.isSelected = n == i; it.background = Look.press(dp(10).toFloat(), if (n == i) Look.round(0x2EFFFFFF, dp(10).toFloat()) else null) } }
         pages.forEachIndexed { i, n -> side.addView(text(n, 14f).apply { gravity = Gravity.CENTER_VERTICAL; minHeight = dp(44); setPadding(dp(8), dp(4), dp(4), dp(4)); setOnClickListener { go(i) } }, LinearLayout.LayoutParams(-1, -2)) }
         v.addView(LinearLayout(this).apply { addView(ScrollView(context).apply { isVerticalScrollBarEnabled = false; addView(side) }, LinearLayout.LayoutParams(dp(150), -1)); addView(scroll, LinearLayout.LayoutParams(0, -1, 1f)) }, LinearLayout.LayoutParams(-1, 0, 1f))

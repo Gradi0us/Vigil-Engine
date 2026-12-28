@@ -139,6 +139,21 @@ static void t_select(void) {
 
 // ---- WSAEventSelect ----
 static void t_events(void) {
+    char name[96];
+    snprintf(name, sizeof name, "Local\\VigilNet-%lu", (unsigned long)GetCurrentProcessId());
+    HANDLE mixed[2] = { WSACreateEvent(), CreateEventA(NULL, TRUE, FALSE, name) };
+    HANDLE second = OpenEventA(EVENT_MODIFY_STATE | SYNCHRONIZE, FALSE, name);
+    check(mixed[0] && mixed[1] && second, "named event handles");
+    check(WSASetEvent(second) && WSAWaitForMultipleEvents(2, mixed, FALSE, 50, FALSE) == WSA_WAIT_EVENT_0 + 1,
+          "Winsock observes named Win32 event in mixed set");
+    check(WSASetEvent(mixed[0]) && WSAWaitForMultipleEvents(2, mixed, TRUE, 50, FALSE) == WSA_WAIT_EVENT_0,
+          "Winsock mixed wait-all");
+    check(WSAResetEvent(second) && WSAWaitForMultipleEvents(1, mixed + 1, FALSE, 0, FALSE) == WSA_WAIT_TIMEOUT,
+          "Winsock reset propagates through named event");
+    if (second) CloseHandle(second);
+    if (mixed[1]) CloseHandle(mixed[1]);
+    if (mixed[0]) WSACloseEvent(mixed[0]);
+
     int port; SOCKET l = listener(&port), s = socket(AF_INET, SOCK_STREAM, 0); struct sockaddr_in at = lo(port); WSAEVENT el = WSACreateEvent(), es = WSACreateEvent(); WSANETWORKEVENTS ne; char buf[64];
     check(!WSAEventSelect(l, el, FD_ACCEPT) && !WSAEventSelect(s, es, FD_CONNECT | FD_READ | FD_WRITE | FD_CLOSE), "WSAEventSelect");
     connect(s, (struct sockaddr *)&at, sizeof at);

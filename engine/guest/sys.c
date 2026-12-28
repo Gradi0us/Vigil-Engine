@@ -242,7 +242,17 @@ static void loader(void) {
     // móc hàm: ghi đè mấy byte đầu của GetTickCount
     BYTE *g = (BYTE *)(void *)GetProcAddress(k, "GetOEMCP"), keep[6]; T("mở khóa mã của kernel32", VirtualProtect(g, 6, PAGE_EXECUTE_READWRITE, &old) && old == PAGE_EXECUTE_READ);
     memcpy(keep, g, 6); memcpy(g, "\xb8\x34\x12\0\0\xc3", 6); FlushInstructionCache(GetCurrentProcess(), g, 6); T("hàm bị móc", GetOEMCP() == 0x1234); memcpy(g, keep, 6); VirtualProtect(g, 6, old, &old); FlushInstructionCache(GetCurrentProcess(), g, 6); T("gỡ móc", GetOEMCP() != 0x1234 && old == PAGE_EXECUTE_READWRITE);
+    FAILS("unknown export", GetProcAddress(k, "VigilMissingR181"), ERROR_PROC_NOT_FOUND);
+    FAILS("case-sensitive export", GetProcAddress(k, "gettickcount"), ERROR_PROC_NOT_FOUND);
+    FAILS("unknown ordinal", GetProcAddress(k, (LPCSTR)65535), ERROR_INVALID_ORDINAL);
     // API set
+    HMODULE down_shell = LoadLibraryA("api-ms-win-downlevel-shell32-l1-1-0.dll");
+    T("downlevel shell32 -> shcore", down_shell && down_shell == GetModuleHandleA("shcore.dll"));
+    if (down_shell) FreeLibrary(down_shell);
+    HMODULE down_ver = LoadLibraryA("API-MS-WIN-DOWNLEVEL-VERSION-L1-1-0.DLL");
+    T("downlevel version -> kernelbase", down_ver && down_ver == kb);
+    if (down_ver) FreeLibrary(down_ver);
+    T("unknown downlevel family", !LoadLibraryA("api-ms-win-downlevel-shell32-l9-1-0.dll"));
     T("API set trỏ về DLL chủ", LoadLibraryA("api-ms-win-core-synch-l1-2-0") == kb && GetModuleHandleA("api-ms-win-core-file-l1-2-99.dll") == kb && GetProcAddress(kb, "WaitOnAddress")); T("API set không có thật", !LoadLibraryA("api-ms-win-core-synch-l1-9-0.dll") && GetLastError() == ERROR_MOD_NOT_FOUND && !LoadLibraryA("ext-ms-win-khongco-l1-1-0.dll"));
     // PEB: kernel32 phải có trong danh sách, và đứng thứ ba theo thứ tự nạp
 #ifdef _WIN64
@@ -256,6 +266,13 @@ static void loader(void) {
     T("nạp lần nữa là cùng module", LoadLibraryA("c:/NAP/THU.dll") == m && GetModuleHandleA("THU") == m && FreeLibrary(m) && GetModuleHandleA("thu.dll") == m); T("GetModuleFileName của DLL", GetModuleFileNameA(m, t, sizeof t) && !lstrcmpiA(t, "C:\\nap\\thu.dll"));
     HRSRC r = FindResourceA(m, "anh", (LPCSTR)10); T("tài nguyên có tên", r && SizeofResource(m, r) == 5 && !memcmp(LockResource(LoadResource(m, r)), "Vigil", 5)); T("liệt kê tài nguyên", EnumResourceNamesA(m, (LPCSTR)10, on_name, 0) && seen_types == 1); FAILS("không có loại đó", FindResourceA(m, "anh", (LPCSTR)11), ERROR_RESOURCE_TYPE_NOT_FOUND); FAILS("không có tên đó", FindResourceA(m, "khac", (LPCSTR)10), ERROR_RESOURCE_NAME_NOT_FOUND); FAILS("không có ngôn ngữ đó", FindResourceExA(m, (LPCSTR)10, "ANH", 0x407), ERROR_RESOURCE_LANG_NOT_FOUND);
     T("FreeLibrary gỡ hẳn", FreeLibrary(m) && !GetModuleHandleA("thu.dll") && VirtualQuery(m, &mi, sizeof mi) && mi.State == MEM_FREE);
+    char strict_env[8] = { 0 };
+    if (GetEnvironmentVariableA("VIGIL_DLL_STRICT", strict_env, sizeof strict_env) == 1 && strict_env[0] == '1') {
+        make_dll("C:\\nap\\noexport.dll", "kernel32.dll", 0);
+        FAILS("strict missing dependency export", LoadLibraryA("C:\\nap\\noexport.dll"), ERROR_PROC_NOT_FOUND);
+        T("failed image removed", !GetModuleHandleA("noexport.dll"));
+        DeleteFileA("C:\\nap\\noexport.dll");
+    }
     make_dll("C:\\nap\\ghet.dll", NULL, 1); FAILS("DllMain từ chối", LoadLibraryA("C:\\nap\\ghet.dll"), ERROR_DLL_INIT_FAILED); T("DLL bị từ chối không còn trong danh sách", !GetModuleHandleA("ghet.dll"));
     // DLL cần DLL khác ở cùng thư mục con
     make_dll("C:\\nap\\phu\\duoi.dll", NULL, 0); make_dll("C:\\nap\\phu\\tren.dll", "duoi.dll", 0);

@@ -559,7 +559,16 @@ G(Alloc) { return (u64)proc_alloc(arg(c, 0), true); }
 G(Free) { if (arg(c, 0)) proc_free(P(void, 0)); return Ok; }
 G(plusStartup) { // (token*, {phiên bản, gỡ lỗi, không luồng nền, không codec ngoài}, {hook, unhook})
     const u32 *in = P(u32, 1); if (!arg(c, 0) || !in) return BadParam; if (in[0] < 1 || in[0] > 3) return BadVersion;
-    if (*(const u32 *)((const u8 *)in + 16) && P(u64, 2)) { P(u64, 2)[0] = api_address("gdiplus", "GdiplusNotificationHook"); P(u64, 2)[1] = api_address("gdiplus", "GdiplusNotificationUnhook"); }
+    if (in[4] && P(u64, 2)) {
+        // Data pointer conversion alone leaves a 64-bit API stub in WOW32.
+        // Publish callable x86 entry points before narrowing the output struct.
+        static const char *const hooks[] = {"GdiplusNotificationHook", "GdiplusNotificationUnhook"};
+        for (unsigned i=0; i<2; i++) {
+            u64 at=api_address("gdiplus",hooks[i]);
+            extern u32 wow_stub_named(const char *,const char *,u64);
+            P(u64,2)[i]=wow_on ? wow_stub_named("gdiplus.dll",hooks[i],at) : at;
+        }
+    }
     static _Atomic u64 n; *P(u64, 0) = 0x56470000 + atomic_fetch_add(&n, 1) + 1; return Ok;
 }
 G(plusShutdown) { return Ok; }

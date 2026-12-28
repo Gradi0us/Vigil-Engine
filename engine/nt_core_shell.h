@@ -415,7 +415,13 @@ F(MiniDumpWriteDump) {
     for (Module *m = modules; m && i < n; m = m->next, i++) { u8 e[108] = { 0 }; const u8 *b = (const u8 *)m->base; u32 stamp, size = (u32)m->size, name = dump_name(&d, m->path); memcpy(&stamp, b + *(const u32 *)(const void *)(b + 60) + 8, 4); memcpy(e, &m->base, 8); memcpy(e + 8, &size, 4); memcpy(e + 16, &stamp, 4); memcpy(e + 20, &name, 4); memcpy(d.b + list + 8 + 108 * (size_t)i, e, 108); }
     STREAM(4, list + 4, 4 + 108 * n);
     u8 ctx[1232] __attribute__((aligned(16))) = { 0 }; u64 *ex = info ? *(u64 **)(void *)((u8 *)info + 4) : NULL; u32 tid = info ? *(u32 *)info : self->id; // MINIDUMP_EXCEPTION_INFORMATION gói sát 4 byte: luồng, EXCEPTION_POINTERS*, cờ
-    if (ex) memcpy(ctx, (void *)ex[1], 1232); else WIN("RtlCaptureContext", (u64)ctx);
+    if (ex) {
+        memcpy(ctx, (void *)ex[1], 1232);
+        u32 code; u64 pc;
+        memcpy(&code, (void *)ex[0], sizeof code);
+        memcpy(&pc, (void *)(ex[0]+16), sizeof pc);
+        history_exception_site("dump", tid, code, pc);
+    } else WIN("RtlCaptureContext", (u64)ctx);
     u32 cat = dump_put(&d, ctx, 1232); u64 sp = *(u64 *)(void *)(ctx + 0x98), top = self->stack_high; if (sp < self->stack_low || sp >= top) sp = c->r[RSP]; if (top - sp > 1 << 20) top = sp + (1 << 20);
     u32 sat = dump_put(&d, (void *)sp, top - sp), sn = (u32)(top - sp); u8 th[52] = { 1 }; u32 cn = 1232; memcpy(th + 4, &tid, 4); memcpy(th + 20, &c->gs, 8); memcpy(th + 28, &sp, 8); memcpy(th + 36, &sn, 4); memcpy(th + 40, &sat, 4); memcpy(th + 44, &cn, 4); memcpy(th + 48, &cat, 4); at = dump_put(&d, th, 52); STREAM(3, at, 52);
     u8 mem[20] = { 1 }; memcpy(mem + 4, &sp, 8); memcpy(mem + 12, &sn, 4); memcpy(mem + 16, &sat, 4); at = dump_put(&d, mem, 20); STREAM(5, at, 20);

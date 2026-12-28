@@ -172,6 +172,20 @@ fn run(op: i32, data: &[u8], fd: i32) -> R<String> {
             };
             Ok(format!(r#"{{"sha256":"{h}","match":{matched}}}"#))
         }
+        9 => {
+            ensure(fd == -1)?;
+            let mode = a.string("mode")?;
+            let custom = a.raw("mask").unwrap_or("0").parse::<u32>().map_err(|_| BAD)?;
+            ensure(custom <= 31)?;
+            let flags = match mode.as_str() {
+                "standard" => 0,
+                "full" => 31,
+                "custom" => custom,
+                "auto" => if a.raw("cef") == Some("true") { 24 } else { 0 },
+                _ => return Err(BAD),
+            };
+            Ok(format!(r#"{{"flags":{flags}}}"#))
+        }
         _ => Err(BAD),
     }
 }

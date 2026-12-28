@@ -18,8 +18,16 @@ static _Atomic u32 scene_serial11 = 1;
 #include "d3d_bc.h"
 #include "nt_obj.h"
 #include <sched.h>
+#include <unistd.h>
 #include <stddef.h>
 #include <time.h>
+#include <errno.h>
+#include <limits.h>
+#include <linux/futex.h>
+#include <signal.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
 
 #define F(n) static u64 n(__attribute__((unused)) Cpu *c)
 #define HOLD (1ull << 32)
@@ -38,7 +46,18 @@ typedef struct Dv Dv; typedef struct Cx Cx; typedef struct Gam Gam;
 typedef struct Priv { struct Priv *next; Guid id; u32 size; bool unk; u8 data[]; } Priv;
 typedef struct Ob { u64 vt; _Atomic u64 ref; Dv *dev; Priv *priv; struct Ob *next; u8 kind, sub; } Ob; // ref: 32 bit thấp là lượt của chương trình, 32 bit cao là lượt gắn. next: danh sách gộp trùng
 typedef struct { u64 vt; Ob *own; } Sub;            // giao diện phụ, cùng đời với đối tượng chính
-typedef struct { _Atomic int ref; pthread_mutex_t mu; pthread_cond_t cv; u64 key; Dv *who; } Keyed; // IDXGIKeyedMutex, chung cho mọi thiết bị đã mở tài nguyên. who: thiết bị đang giữ
+// Shared memory contains no process-local pointers. Ownership protects the pixel
+// payload. The monotonically changing serial is also a process-shared futex.
+typedef struct {
+    u32 version, w, h, fmt, bind;
+    _Atomic u32 owner, serial;
+    _Atomic u64 key;
+    u8 pixels[];
+} Shared11;
+typedef struct {
+    _Atomic int ref; pthread_mutex_t mu; pthread_cond_t cv; u64 key; Dv *who;
+    Shared11 *ipc; size_t bytes; u32 serial;
+} Keyed;
 typedef struct Res Res;
 struct Res {
     Ob o; u32 generation; Sub surf, dxres, km; Keyed *key; Res *from; u64 share; GBuf *b; GTex *t; const DxFmt *f;
@@ -271,7 +290,12 @@ static u32 make_tex(Dv *d, int kind, Res t, const Init11 *init, void **out) { //
 }
 F(d_CreateBuffer) { u32 *p = P(u32, 1); return p ? make_buffer(dv_of(c), p[0], p[1], p[2], p[3], p[4], dv_of(c)->d10 ? 0 : p[5], P(Init11, 2), P(void *, 3)) : E_INVALIDARG; }
 F(d_CreateTexture1D) { u32 *p = P(u32, 1); if (!p) return E_INVALIDARG; return make_tex(dv_of(c), K_TEX1, (Res){ .w = p[0], .h = 1, .d = 1, .mips = p[1], .layers = p[2], .samples = 1, .fmt = p[3], .usage = p[4], .bind = p[5], .cpu = p[6], .misc = p[7] }, P(Init11, 2), P(void *, 3)); }
-static u32 tex2(Cpu *c, u32 layout) { u32 *p = P(u32, 1); return make_tex(dv_of(c), K_TEX2, (Res){ .w = p[0], .h = p[1], .d = 1, .mips = p[2], .layers = p[3], .fmt = p[4], .samples = p[5], .quality = p[6], .usage = p[7], .bind = p[8], .cpu = p[9], .misc = p[10], .layout = layout }, P(Init11, 2), P(void *, 3)); }
+static void gpu_trace(const char *op, u32 hr, u64 value, u32 detail);
+static u32 tex2(Cpu *c, u32 layout) { u32 *p = P(u32, 1); u32 hr = make_tex(dv_of(c), K_TEX2, (Res){ .w = p[0], .h = p[1], .d = 1, .mips = p[2], .layers = p[3], .fmt = p[4], .samples = p[5], .quality = p[6], .usage = p[7], .bind = p[8], .cpu = p[9], .misc = p[10], .layout = layout }, P(Init11, 2), P(void *, 3));
+    if (hr >> 31 || (p[10] & (M_SHARED | M_NT | M_KEYED)))
+        gpu_trace("CreateTexture2D", hr, ((u64)p[0] << 32) | p[1], (p[4] << 16) | (p[10] & 0xffff));
+    return hr;
+}
 F(d_CreateTexture2D) { return P(u32, 1) ? tex2(c, 0) : E_INVALIDARG; }
 F(d_CreateTexture2D1) { u32 *p = P(u32, 1); return !p || p[11] ? E_INVALIDARG : tex2(c, p[11]); }
 static u32 tex3(Cpu *c) { u32 *p = P(u32, 1); return make_tex(dv_of(c), K_TEX3, (Res){ .w = p[0], .h = p[1], .d = p[2], .mips = p[3], .layers = 1, .samples = 1, .fmt = p[4], .usage = p[5], .bind = p[6], .cpu = p[7], .misc = p[8] }, P(Init11, 2), P(void *, 3)); }
@@ -691,25 +715,62 @@ F(c_Wait) { // mọi thiết bị chung một hàng đợi GPU, nên Signal đã
 }
 
 // ======== tài nguyên dùng chung giữa các thiết bị trong tiến trình ========
-typedef struct { u64 h; Ob *o; char name[96]; } Share;
+// Legacy handles are opaque values. NT handles can be closed, duplicated
+// and recycled, so match the underlying object instead of its slot number.
+typedef struct { u64 h; Ob *o; Obj *token; char name[96]; } Share;
+static void gpu_trace(const char *op, u32 hr, u64 value, u32 detail) {
+    static _Atomic u32 rows;
+    if (!trace_api || atomic_fetch_add_explicit(&rows, 1, memory_order_relaxed) >= 128) return;
+    log_api("GPU11 pid=%d op=%s hr=%08x value=%llx detail=%08x", (int)getpid(), op, hr, (unsigned long long)value, detail);
+}
 static Share *shares; static int nshare, cshare; static pthread_mutex_t share_mu = PTHREAD_MUTEX_INITIALIZER;
-static bool share_put(u64 h, Ob *o, const u16 *name) {
+static bool share_put(u64 h, Ob *o, const u16 *name, Obj *token) {
     char b[96] = ""; if (name) w2a(name, -1, b, sizeof b);
     pthread_mutex_lock(&share_mu); bool ok = true; for (int k = 0; *b && k < nshare; k++) ok &= strcasecmp(shares[k].name, b) != 0;
     if (ok && nshare == cshare) { int cap = cshare ? cshare * 2 : 16; Share *t = realloc(shares, (size_t)cap * sizeof *t); if (t) { shares = t; cshare = cap; } else ok = false; }
-    if (ok) { for (int k = 0; k < nshare; k++) if (shares[k].h == h) shares[k] = shares[--nshare]; // số handle đã đóng rồi cấp lại
-        shares[nshare].h = h; shares[nshare].o = o; memcpy(shares[nshare++].name, b, sizeof b); }
+    if (ok) {
+        shares[nshare].h = h;
+        shares[nshare].o = o;
+        shares[nshare].token = token;
+        memcpy(shares[nshare++].name, b, sizeof b);
+    }
     pthread_mutex_unlock(&share_mu); return ok;
 }
-static void share_gone(const Ob *o) { pthread_mutex_lock(&share_mu); for (int k = 0; k < nshare;) if (shares[k].o == o) shares[k] = shares[--nshare]; else k++; pthread_mutex_unlock(&share_mu); }
-static Ob *share_find(u64 h, const char *name) { // thêm một lượt gắn
-    Ob *o = NULL; pthread_mutex_lock(&share_mu);
-    for (int k = 0; k < nshare && !o; k++) if (name ? *shares[k].name && !strcasecmp(shares[k].name, name) : shares[k].h == h) { o = shares[k].o; u64 was = atomic_load(&o->ref); do if (!was) { o = NULL; break; } while (!atomic_compare_exchange_weak(&o->ref, &was, was + HOLD)); }
-    pthread_mutex_unlock(&share_mu); return o;
+static void share_gone(const Ob *o) {
+    pthread_mutex_lock(&share_mu);
+    for (int k = 0; k < nshare;) {
+        if (shares[k].o != o) { k++; continue; }
+        Obj *token = shares[k].token;
+        shares[k] = shares[--nshare];
+        obj_put(token);
+    }
+    pthread_mutex_unlock(&share_mu);
+}
+static Ob *share_find(u64 h, const char *name) {
+    bool legacy = !name && (h & 0x3f) == 2 && h >= 0x40000002u;
+    Obj *token = name || legacy ? NULL : handle_get(h, OBJ_ANY);
+    if (!name && !legacy && !token) return NULL;
+    if (token && token->type == OBJ_MAPPING && ((Mapping *)token)->gpu_shared &&
+        (mapping_rights(h, token) & 6u) != 6u) { obj_put(token); return NULL; }
+    Ob *o = NULL;
+    pthread_mutex_lock(&share_mu);
+    for (int k = 0; k < nshare && !o; k++) {
+        Share *slot = &shares[k];
+        if (name ? !*slot->name || strcasecmp(slot->name, name) :
+            legacy ? slot->token || slot->h != h : slot->token != token) continue;
+        o = slot->o;
+        u64 was = atomic_load(&o->ref);
+        do if (!was) { o = NULL; break; }
+        while (!atomic_compare_exchange_weak(&o->ref, &was, was + HOLD));
+    }
+    pthread_mutex_unlock(&share_mu);
+    obj_put(token);
+    return o;
 }
 static u32 share_new(Ob *o, const u16 *name, u64 *out) { // handle kiểu NT: chương trình tự CloseHandle
     u64 h = kcall("CreateEventW", 4, (u64)0, (u64)1, (u64)0, (u64)0); if (!h) return E_OUTOFMEMORY;
-    if (!share_put(h, o, name)) { handle_close(h); return name ? DXGI_ERROR_NAME_ALREADY_EXISTS : E_OUTOFMEMORY; }
+    Obj *token = handle_get(h, OBJ_ANY);
+    if (!token || !share_put(h, o, name, token)) { obj_put(token); handle_close(h); return name ? DXGI_ERROR_NAME_ALREADY_EXISTS : E_OUTOFMEMORY; }
     *out = h; return D3D_OK;
 }
 static u32 share_open(Dv *d, Ob *o, const Guid *id, void **out) { // o đã được giữ một lượt gắn, trả lại ở đây
@@ -721,16 +782,27 @@ static u32 share_open(Dv *d, Ob *o, const Guid *id, void **out) { // o đã đư
     ob_drop(o); e = ob_qi(&r->o, id, out); ob_rel(r); return e;
 }
 static Keyed *keyed_new(void) { Keyed *k = calloc(1, sizeof *k); if (k) { atomic_init(&k->ref, 1); pthread_mutex_init(&k->mu, NULL); pthread_cond_init(&k->cv, NULL); } return k; }
+#include "d3d11_ipc.inc"
 F(km_Acquire) {
     Ob *o = P(Sub, 0)->own; Keyed *k = ((Res *)o)->key; u64 key = arg(c, 1); u32 ms = U32(2), r = D3D_OK; struct timespec t; clock_gettime(CLOCK_REALTIME, &t); t.tv_sec += ms / 1000; t.tv_nsec += (long)(ms % 1000) * 1000000; if (t.tv_nsec >= 1000000000) { t.tv_nsec -= 1000000000; t.tv_sec++; }
     pthread_mutex_lock(&k->mu); if (k->who == o->dev) r = DXGI_ERROR_INVALID_CALL;
-    while (!r && (k->who || k->key != key)) if (ms == ~0u) pthread_cond_wait(&k->cv, &k->mu); else if (pthread_cond_timedwait(&k->cv, &k->mu, &t)) r = 0x102; // WAIT_TIMEOUT
-    if (!r) k->who = o->dev;
+    while (!r && !k->ipc && (k->who || k->key != key)) if (ms == ~0u) pthread_cond_wait(&k->cv, &k->mu); else if (pthread_cond_timedwait(&k->cv, &k->mu, &t)) r = 0x102; // WAIT_TIMEOUT
+    if (!r && k->ipc) r = shared11_acquire((Res *)o, key, ms, t);
+    else if (!r) k->who = o->dev;
     pthread_mutex_unlock(&k->mu); return r;
 }
 F(km_Release) {
     Ob *o = P(Sub, 0)->own; Keyed *k = ((Res *)o)->key; if (o->dev->imm) { draw_wait(o->dev->imm); gfx_flush(o->dev->imm->g); } // lệnh của thiết bị này phải vào hàng đợi trước lệnh của thiết bị kế tiếp
-    pthread_mutex_lock(&k->mu); u32 r = k->who == o->dev ? D3D_OK : DXGI_ERROR_INVALID_CALL; if (!r) { k->who = NULL; k->key = arg(c, 1); pthread_cond_broadcast(&k->cv); } pthread_mutex_unlock(&k->mu); return r;
+    pthread_mutex_lock(&k->mu); u32 r = k->who == o->dev ? D3D_OK : DXGI_ERROR_INVALID_CALL; if (!r && k->ipc) {
+        Shared11 *s = k->ipc;
+        if (!shared11_pixels((Res *)o, s, false)) r = E_OUTOFMEMORY;
+        else {
+            k->who = NULL;
+            atomic_store(&s->key, arg(c, 1));
+            k->serial = atomic_fetch_add(&s->serial, 1) + 1;
+            atomic_store(&s->owner, 0); shared11_wake(s);
+        }
+    } else if (!r) { k->who = NULL; k->key = arg(c, 1); pthread_cond_broadcast(&k->cv); } pthread_mutex_unlock(&k->mu); return r;
 }
 F(f_CreateShared) { u64 *o = P(u64, 4); if (!o) return E_INVALIDARG; *o = 0; return P(Fen, 0)->flags & 2 ? share_new(P(Ob, 0), P(u16, 3), o) : E_INVALIDARG; } // D3D11_FENCE_FLAG_SHARED
 
@@ -1475,7 +1547,14 @@ F(d_CreateDeferred) { void **out = P(void *, 2); if (out) *out = NULL; if (U32(1
 F(d_GetImmediate) { Dv *d = dv_of(c); if (P(void *, 1)) { ob_add(d->imm); *P(void *, 1) = d->imm; } return 0; }
 
 // ======== thiết bị ========
-F(d_OpenShared) { void **o = P(void *, 3); if (!o) return E_INVALIDARG; *o = NULL; return P(Guid, 2) ? share_open(dv_of(c), share_find(arg(c, 1), NULL), P(Guid, 2), o) : E_INVALIDARG; }
+F(d_OpenShared) { void **o = P(void *, 3); if (!o) return E_INVALIDARG; *o = NULL; const Guid *iid = P(Guid, 2);
+    Ob *source = iid ? share_find(arg(c, 1), NULL) : NULL;
+    bool found = source != NULL;
+    u32 hr = !iid ? E_INVALIDARG : source ? share_open(dv_of(c), source, iid, o) :
+        shared11_import(dv_of(c), arg(c, 1), iid, o);
+    if (!hr) found = true;
+    gpu_trace(found ? "OpenShared" : "OpenSharedMiss", hr, arg(c, 1), iid ? iid->a : 0);
+    return hr; }
 F(d_OpenSharedName) { void **o = P(void *, 4); char b[96]; if (!o) return E_INVALIDARG; *o = NULL; if (!P(u16, 1) || !P(Guid, 3)) return E_INVALIDARG; w2a(P(u16, 1), -1, b, sizeof b); Ob *r = share_find(0, b); return r ? share_open(dv_of(c), r, P(Guid, 3), o) : 0x80070002u; }
 static bool samples_ok(Dv *d, const DxFmt *f, u32 n) {
     if (!f || !n || n > 32 || n & (n - 1) || f->bw > 1) return false;
@@ -1581,13 +1660,28 @@ F(rs_SharedHandle) { // handle kiểu cũ: một số, sống cùng tài nguyên
     static _Atomic u32 next; u64 *o = P(u64, 1); Res *r = (Res *)P(Sub, 0)->own; if (!o) return E_INVALIDARG; *o = 0; if (!(r->misc & (M_SHARED | M_KEYED)) || r->misc & M_NT) return E_INVALIDARG;
     if (r->from) r = r->from;
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; // không khóa thiết bị của bản gốc: nó có thể đã hủy
-    pthread_mutex_lock(&mu); u32 e = D3D_OK; if (!r->share) { u64 h = 0x40000002u + (atomic_fetch_add(&next, 1) << 6); if (share_put(h, &r->o, NULL)) r->share = h; else e = E_OUTOFMEMORY; } *o = r->share; pthread_mutex_unlock(&mu); return e;
+    pthread_mutex_lock(&mu); u32 e = D3D_OK; if (!r->share) { u64 h = 0x40000002u + (atomic_fetch_add(&next, 1) << 6); if (share_put(h, &r->o, NULL, NULL)) r->share = h; else e = E_OUTOFMEMORY; } *o = r->share; pthread_mutex_unlock(&mu); return e;
 }
 F(rs_GetUsage) { Res *r = (Res *)P(Sub, 0)->own; if (P(u32, 1)) *P(u32, 1) = (r->bind & B_SRV ? 0x10u : 0u) | (r->bind & B_RT ? 0x20u : 0u) | (r->bind & B_UAV ? 0x400u : 0u) | (r->misc & (M_SHARED | M_KEYED) ? 0x80u : 0u); return 0; }
 F(rs_SetEvict) { ((Res *)P(Sub, 0)->own)->evict = U32(1); return 0; }
 F(rs_GetEvict) { if (P(u32, 1)) *P(u32, 1) = ((Res *)P(Sub, 0)->own)->evict; return 0; }
 F(rs_SubSurface) { if (P(void *, 2)) *P(void *, 2) = NULL; return E_NOTIMPL; }
-F(rs_CreateShared) { u64 *o = P(u64, 4); Res *r = (Res *)P(Sub, 0)->own; if (!o) return E_INVALIDARG; *o = 0; if (!(r->misc & M_NT)) return E_INVALIDARG; if (r->from) r = r->from; r->share = r->share ? r->share : 1; return share_new(&r->o, P(u16, 3), o); } // attr, quyền, tên
+F(rs_CreateShared) {
+    u64 *o = P(u64, 4); Res *r = (Res *)P(Sub, 0)->own;
+    if (!o) return E_INVALIDARG;
+    *o = 0;
+    if (!(r->misc & M_NT)) return E_INVALIDARG;
+    if (r->from) r = r->from;
+    if (!r->share) r->share = 1;
+    if (U32(2) == 0x80000001u && r->key && r->o.kind == K_TEX2 &&
+        r->mips == 1 && r->samples == 1 && r->layers == 1 && r->usage == U_DEFAULT &&
+        r->misc == (M_NT | M_KEYED) && shared11_desc(r->w, r->h, r->fmt, r->bind)) {
+        u32 hr = shared11_export(r, P(u16, 3), o);
+        gpu_trace("ExportShared11", hr, *o, r->fmt);
+        return hr;
+    }
+    return share_new(&r->o, P(u16, 3), o);
+}
 
 // ID3D11VideoDevice: có mặt để chương trình hỏi được, và trả lời thật là không có bộ giải mã nào bằng GPU
 F(vd_None3) { if (P(void *, 3)) *P(void *, 3) = NULL; return DXGI_ERROR_UNSUPPORTED; }
@@ -1925,7 +2019,7 @@ static u32 ob_qi(Ob *o, const Guid *id, void **out) {
         for (int k = 0; k < 4; k++) if (guid_eq(id, &IID_dxres[k])) s = &r->dxres;
         if (r->key && guid_eq(id, &IID_Keyed)) s = &r->km;
     }
-    if (!s) return E_NOINTERFACE;
+    if (!s) { gpu_trace("QueryInterface", E_NOINTERFACE, id->a, (u32)o->kind); return E_NOINTERFACE; }
     ob_add(o); *out = s; return D3D_OK;
 }
 
@@ -1942,7 +2036,7 @@ static void ob_destroy(Ob *o) {
     switch (o->kind) {
     case K_DEV: dv_free((Dv *)o); return;
     case K_CTX: { Cx *x = (Cx *)o; draw_close(x); scene_flush11(x,false); free(x->scene); st_release(&x->s); ob_drop(x->cut); if (x->build) ob_rel(x->build); if (o->next) ob_drop(o->next); if (x->g) { if (!x->deferred) gfx_finish(x->g); gfx_free(x->g); } break; }
-    case K_BUF: case K_TEX1: case K_TEX2: case K_TEX3: { Res *r = (Res *)o; if (r->share) share_gone(o); if (r->from) ob_drop(r->from); else { if (r->b) gbuf_free(r->b); if (r->t) gtex_free(r->t); free(r->flat); if (r->uv) ob_drop(r->uv); } if (r->key && atomic_fetch_sub(&r->key->ref, 1) == 1) { pthread_mutex_destroy(&r->key->mu); pthread_cond_destroy(&r->key->cv); free(r->key); } break; }
+    case K_BUF: case K_TEX1: case K_TEX2: case K_TEX3: { Res *r = (Res *)o; if (r->share) share_gone(o); if (r->from) ob_drop(r->from); else { if (r->b) gbuf_free(r->b); if (r->t) gtex_free(r->t); free(r->flat); if (r->uv) ob_drop(r->uv); } keyed_free(r->key); break; }
     case K_SRV: case K_UAV: case K_RTV: case K_DSV: { View *v = (View *)o; if (v->v) gview_free(v->v); if (v->counter) gbuf_free(v->counter); ob_drop(v->res); break; }
     case K_LINK: class_free(((Link *)o)->info); break;
     case K_INSTANCE: ob_drop(((Instance *)o)->link); break;
@@ -1982,6 +2076,12 @@ static u32 make_device(bool d10, u32 flags, const u32 *levels, u32 n, Dv **out) 
     *out = NULL; if (!levels || !n) { levels = def; n = 6; }
     Dev *g = dev_get(); if (!g) return DXGI_ERROR_UNSUPPORTED;
     u32 top = top_level(g), lv = 0; for (u32 k = 0; k < n && !lv; k++) if (levels[k] <= top) lv = levels[k];
+    if (!d10) {
+        history_graphics("d3d11_top", top);
+        history_graphics("d3d11_missing", (!g->f.logicOp ? 1u : 0u) |
+            (!g->f.vertexPipelineStoresAndAtomics ? 2u : 0u) |
+            (!g->f.fragmentStoresAndAtomics ? 4u : 0u));
+    }
     if (!lv) return DXGI_ERROR_UNSUPPORTED;
     Dv *d = calloc(1, sizeof *d); if (!d) return E_OUTOFMEMORY;
     tables_init();
@@ -1999,19 +2099,38 @@ static u32 make_chain(Dv *d, void *adapter, void *desc, void **out) { // xưởn
     if (!adapter) com_call(ad, 2, 0, NULL);
     return r;
 }
-static u32 open11(void *adapter, u32 type, u32 flags, const u32 *lv, u32 n, u32 sdk, void *desc, void **chain, void **dev, u32 *level, void **ctx) {
+static u32 open11_impl(void *adapter, u32 type, u32 flags, const u32 *lv, u32 n, u32 sdk, void *desc, void **chain, void **dev, u32 *level, void **ctx) {
     void *none; if (!chain) chain = &none;
     *chain = NULL; if (dev) *dev = NULL;
     if (level) *level = 0;
     if (ctx) *ctx = NULL;
     if (sdk != 7 || (adapter && type != 0) || (!adapter && type == 0) || type > 5) return E_INVALIDARG; // D3D_DRIVER_TYPE_UNKNOWN chỉ đi với adapter cụ thể
     if (type == 3) return DXGI_ERROR_UNSUPPORTED; // SOFTWARE: không có DLL dựng hình ngoài
-    Dv *d; u32 r = make_device(false, flags, lv, n, &d); if (r) return r;
+    // Validate the requested enum list before allocating a Vulkan device.
+    if (!lv && n) return E_INVALIDARG;
+    if (lv && !n) return DXGI_ERROR_UNSUPPORTED;
+    for (u32 i=0; i<n; ++i) {
+        switch (lv[i]) {
+        case 0x9100: case 0x9200: case 0x9300: case 0xa000: case 0xa100:
+        case 0xb000: case 0xb100: case 0xc000: case 0xc100: case 0xc200: break;
+        default: return E_INVALIDARG;
+        }
+    }
+    Dv *d; u32 r = make_device(false, flags, lv, n, &d);
+    gpu_trace("MakeDevice", r, r ? 0 : d->level, flags);
+    if (!r) history_graphics("d3d11_selected", d->level);
+    if (r) return r;
     if (level) *level = d->level;
     if (desc && chain != &none) { if ((r = make_chain(d, adapter, desc, chain)) >> 31) { ob_rel(d); return r; } }
     if (ctx) { ob_add(d->imm); *ctx = d->imm; }
     if (dev) *dev = d; else ob_rel(d);
     return dev || ctx ? D3D_OK : D3D_FALSE;
+}
+static u32 open11(void *adapter, u32 type, u32 flags, const u32 *lv, u32 n, u32 sdk, void *desc, void **chain, void **dev, u32 *level, void **ctx) {
+    history_graphics("d3d11_begin", n);
+    u32 hr = open11_impl(adapter,type,flags,lv,n,sdk,desc,chain,dev,level,ctx);
+    history_graphics(desc && chain ? "d3d11_with_chain" : "d3d11_result", hr);
+    return hr;
 }
 F(D3D11CreateDevice) { return open11(P(void, 0), U32(1), U32(3), P(u32, 4), U32(5), U32(6), NULL, NULL, P(void *, 7), P(u32, 8), P(void *, 9)); }
 F(D3D11CreateDeviceAndSwapChain) { return open11(P(void, 0), U32(1), U32(3), P(u32, 4), U32(5), U32(6), P(void, 7), P(void *, 8), P(void *, 9), P(u32, 10), P(void *, 11)); }

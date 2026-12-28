@@ -8,6 +8,9 @@
 #include <android/log.h>
 #include <android/native_window_jni.h>
 #include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <fcntl.h>
 #include <jni.h>
 #include <signal.h>
@@ -20,7 +23,27 @@
 int vigil_main(int argc, char **argv);                  // main.c, dịch với -Dmain=vigil_main
 void bionic_begin(void); void relay_join(void);
 __attribute__((visibility("default"))) int vigil_run_main(int argc, char **argv);
-int vigil_run_main(int argc, char **argv) { bionic_begin(); relay_join(); if (getenv("VIGIL_BAN")) ban_init(); return vigil_main(argc, argv); } // run_main.c gọi
+int vigil_run_main(int argc, char **argv) {
+    // Only parse the private option inserted before the exe by vigil_desk_run.
+    if (argc > 4 && !strcmp(argv[1], "--root") && !strncmp(argv[3], "--vg-profile=", 13)) {
+        char *end;
+        long mask = strtol(argv[3]+13, &end, 10);
+        if (*end || mask < 0 || mask > 31 || end == argv[3]+13) return 2;
+        // Windowed apps must stay attached to their existing shared desktop.
+        char opts[96];
+        snprintf(opts, sizeof opts, "he.driver=%d;he.dichvu=%d;ban.chung=1", !!(mask&1), !!(mask&2));
+        const char *old = getenv("VIGIL_OPT");
+        char *merged = NULL;
+        if (asprintf(&merged, "%s;%s", old ? old : "", opts) < 0) return 2;
+        setenv("VIGIL_OPT", merged, 1);
+        free(merged);
+        opt_live(opts);
+        if (mask & 4) setenv("VIGIL_HID_REPORTS", "1", 1); else unsetenv("VIGIL_HID_REPORTS");
+        if (mask & 16) setenv("VIGIL_SHARED_EVENTS", "1", 1); else unsetenv("VIGIL_SHARED_EVENTS");
+        memmove(argv + 3, argv + 4, (size_t)(argc-3) * sizeof(*argv));
+        argc--;
+    }
+    bionic_begin(); relay_join(); if (getenv("VIGIL_BAN")) ban_init(); return vigil_main(argc, argv); } // run_main.c gọi
 void bionic_begin(void);
 void relay_host(void); void relay_stop(void); // chuyen_man.c
 enum { ARGS = 64 };
@@ -85,7 +108,11 @@ static _Atomic int game_tid;
 static void *run_main(void *arg) {
     atomic_store(&game_tid, gettid());
     char dir[1100]; const char *exe = arg, *cut = strrchr(exe, '/');
-    if (cut && cut > exe && snprintf(dir, sizeof dir, "%.*s", (int)(cut - exe), exe) < (int)sizeof dir && chdir(dir)) fprintf(stderr, "vigil: không vào được %s: %s\n", dir, strerror(errno)); // như bấm đúp trong Explorer: thư mục hiện tại là thư mục của EXE
+    if (cut && cut > exe && (snprintf(dir, sizeof dir, "%.*s", (int)(cut-exe), exe) >= (int)sizeof dir || chdir(dir))) {
+        fprintf(stderr,"vigil: cwd unavailable, abort launch\n");
+        fflush(stderr);
+        _exit(126);
+    }
     spots_free();
     vigil_main(run_argc, run_argv); // không bao giờ về: chương trình xong thì process_exit kết thúc cả tiến trình
     return NULL;
@@ -157,7 +184,7 @@ int vigil_desk_run(const char *exe, const char *const *args, const char *flags) 
     if (!p) { // chỉ dùng lời gọi nhân tới lúc exec: luồng khác có thể đang giữ khoá của malloc
         sigset_t none; sigemptyset(&none); sigprocmask(SIG_SETMASK, &none, NULL);
         for (int s = 1; s < 32; s++) if (s != SIGPIPE) signal(s, SIG_DFL);
-        if (chdir(dir)) {}
+        if (chdir(dir)) _exit(126);
         execv(run, v);
         static const char bad[] = "vigil: không mở được libvigilrun.so\n"; if (write(2, bad, sizeof bad - 1) < 0) {}
         _exit(127);

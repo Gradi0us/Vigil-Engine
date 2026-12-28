@@ -183,6 +183,9 @@ class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputM
     }
     override fun onDestroy() {
         getSystemService(InputManager::class.java).unregisterInputDeviceListener(this)
+        // An explicit close may stop the guest before the final socket handshake.
+        if (isFinishing && started && applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0)
+            session?.flush()
         if (isFinishing) { stopService(Intent(this, KeepService::class.java)); if (started) Engine.stop() else android.os.Process.killProcess(android.os.Process.myPid()) } // tiến trình còn sạch cũng bỏ: lần sau cần biến môi trường mới
         super.onDestroy()
     }
@@ -198,7 +201,9 @@ class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputM
         started = true
         Engine.hint(hint, period)
         val active = if (packageName == "com.vigil.pc" || packageName == "com.vigil.engine") try {
-            PlaySession(Store.log(this), ::frame) { stopMetric() }
+            PlaySession(Store.log(this), File(cacheDir, "last-guest.log").takeIf {
+                applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0
+            }, ::frame) { stopMetric() }
         } catch (e: Exception) {
             started = false
             Toast.makeText(this, e.userText(), Toast.LENGTH_LONG).show()
@@ -206,7 +211,22 @@ class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputM
         } else null
         session = active
         try { Store.lastRun(this).writeText(exe) } catch (_: java.io.IOException) { } // màn hình nền đọc để báo vì sao chương trình đóng
-        val r = Engine.start(exe, intent.getStringArrayExtra(ARGS), Store.root(this).path, Store.tmp(this).path, active?.channel ?: Store.log(this).path, intent.getStringExtra(FLAGS) ?: "") // biến môi trường đã đặt trong App
+        // Debug-only fresh prefix for a single launch. Never rename the active C drive.
+        val isolated = applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0 &&
+            android.system.Os.getenv("VIGIL_DIAG_FRESH") == "1"
+        val prefix = if (isolated) try {
+            java.nio.file.Files.createTempDirectory(cacheDir.toPath(), "guest-test-").toFile()
+        } catch (e: java.io.IOException) {
+            android.util.Log.e("Vigil", "Cannot create test prefix", e)
+            return finish()
+        } else null
+        val root = prefix?.resolve("c") ?: Store.root(this)
+        val tmp = prefix?.resolve("tmp") ?: Store.tmp(this)
+        if (prefix != null) {
+            if (!root.mkdir() || !tmp.mkdir()) return finish()
+            android.util.Log.i("Vigil", "Fresh guest prefix " + prefix.name)
+        }
+        val r = Engine.start(exe, intent.getStringArrayExtra(ARGS), root.path, tmp.path, active?.channel ?: Store.log(this).path, intent.getStringExtra(FLAGS) ?: "") // biến môi trường đã đặt trong App
         if (r == 0) startMetric() else { active?.flush(); Toast.makeText(this, EngineText.failure(r), Toast.LENGTH_LONG).show(); started = false; finish() }
     }
     override fun surfaceDestroyed(h: SurfaceHolder) { Engine.surface(null) } // về khi khung đang chép đã xong
@@ -277,7 +297,12 @@ class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputM
                 5 -> liveOpts()
                 6 -> report()
                 7 -> hardwareMenu()
-                8 -> Engine.stop()
+                8 -> {
+                    // stop() can terminate the process before onDestroy or the exit handshake.
+                    if (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0)
+                        flushSession()
+                    Engine.stop()
+                }
             }
         }.show()
     }

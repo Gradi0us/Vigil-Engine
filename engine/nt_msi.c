@@ -1684,23 +1684,53 @@ AW(MsiQueryProductState) {
     free(v);
     return 5;
 }
-AW(MsiGetProductInfo) {
-    SARG(code, 0, 128);
-    SARG(name, 1, 128);
-    if (!name)
+// Only machine registrations are published by publish(). Never expose
+// them as per-user registrations or infer installed state from a GUID alone.
+AW(MsiEnumRelatedProducts) {
+    SARG(upgrade, 0, 128);
+    if (!guid(upgrade) || U32(1) || !arg(c,3))
         return 87;
-    char *path = product_path(code);
-    if (!path)
-        return 1605;
+    char *codes=reg_text("2 " MSI_INDEX "Upgrades",upgrade), *cursor=codes;
+    u32 index=U32(2), result=259;
+    while (cursor && *cursor) {
+        char *code=strsep(&cursor,";");
+        char *cache=product_path(code);
+        if (!cache) continue;
+        free(cache);
+        if (index) { index--; continue; }
+        str_put(arg(c,3),39,code,w);
+        result=0;
+        break;
+    }
+    free(codes);
+    return result;
+}
+static u32 product_info(const char *code,const char *name,bool w,u64 dst,u32 *size) {
+    if (!name || !*name || !guid(code) || (dst && !size))
+        return 87;
+    char *path=product_path(code);
+    if (!path) return 1605;
+    const char *key=EQ(name,"InstalledProductName") || EQ(name,"ProductName") ? "DisplayName" :
+                    EQ(name,"VersionString") ? "DisplayVersion" : name;
+    char *value=EQ(name,"LocalPackage") ? path : EQ(name,"State") ? strdup("5") : product_text(code,key);
+    u32 result=!value ? 1608 : size ? ms_output(value,w,dst,size) : 0;
+    if (value!=path) free(value);
     free(path);
-    char *v = product_text(code, EQ(name, "InstalledProductName") || EQ(name, "ProductName") ? "DisplayName"
-                            : EQ(name, "VersionString")                                 ? "DisplayVersion"
-                                                                                        : name);
-    if (!v)
-        return 1608;
-    u32 e = ms_output(v, w, arg(c, 2), P(u32, 3));
-    free(v);
-    return e;
+    return result;
+}
+AW(MsiGetProductInfo) {
+    SARG(code,0,128);
+    SARG(name,1,128);
+    return product_info(code,name,w,arg(c,2),P(u32,3));
+}
+AW(MsiGetProductInfoEx) {
+    SARG(code,0,128);
+    SARG(name,3,128);
+    u32 context=U32(2);
+    if (!guid(code) || !name || !*name || (arg(c,4) && !arg(c,5))) return 87;
+    if (context==1 || context==2) return 1605;
+    if (context!=4 || arg(c,1)) return 87;
+    return product_info(code,name,w,arg(c,4),P(u32,5));
 }
 AW(MsiReinstallProduct) {
     SARG(code, 0, 128);
@@ -1845,7 +1875,7 @@ static const Api installer_api[] = {
     MS2(MsiDatabaseApplyTransform)
     MS2(MsiEnableLog) MS2(MsiGetProductProperty) MS2(MsiQueryFeatureState) MS(MsiSetInternalUI) MS2(MsiInstallProduct)
         MS2(MsiVerifyPackage) MS2(MsiOpenPackage) MS2(MsiOpenPackageEx) MS2(MsiOpenProduct) MS2(MsiQueryProductState)
-            MS2(MsiGetProductInfo) MS2(MsiReinstallProduct) MS2(MsiConfigureProduct) MS2(MsiConfigureProductEx)
+            MS2(MsiGetProductInfo) MS2(MsiGetProductInfoEx) MS2(MsiEnumRelatedProducts) MS2(MsiReinstallProduct) MS2(MsiConfigureProduct) MS2(MsiConfigureProductEx)
                 MS2(MsiGetProperty) MS2(MsiSetProperty) MS2(MsiSetTargetPath) MS2(MsiGetTargetPath)
                     MS2(MsiGetSourcePath) MS2(MsiEvaluateCondition) MS2(MsiDoAction) MS2(MsiFormatRecord)
                         MS(MsiSetInstallLevel) MS2(MsiSetComponentState) MS2(MsiGetComponentState)

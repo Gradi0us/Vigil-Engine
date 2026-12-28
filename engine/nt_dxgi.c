@@ -430,7 +430,15 @@ typedef struct {
     void *buf[16]; u32 made, cur; bool cycle; _Atomic u32 count; // made: số ảnh có thật. cycle: kiểu D3D12, chương trình tự đi lần lượt qua từng ảnh
     u32 latency; u64 sem; u32 src_w, src_h, rotation; float color[4], matrix[6]; u32 space;
     u64 style, ex_style; Rect place; bool covering, switched, keyed;   // cách cửa sổ trước khi phủ màn hình. keyed: Alt+Enter đang được giữ
+    bool composition;
+    _Atomic bool presented;
 } Chain;
+static _Atomic u64 chain_vt;
+// DirectComposition Commit uses the private window; never expose it via GetHwnd.
+u64 dxgi_chain_window(void *obj) {
+    u64 vt = atomic_load(&chain_vt);
+    return obj && vt && *(u64 *)obj == vt ? ((Chain *)obj)->hwnd : 0;
+}
 
 static bool flip(const Chain *s) { return s->d.effect >= FX_FLIP_SEQUENTIAL; }
 static void shown(void *who) { Chain *s = who; if (s->sem) kcall("ReleaseSemaphore", 3, s->sem, (u64)1, (u64)0); }
@@ -485,12 +493,14 @@ static void alt_enter(Chain *s) { // Windows tự đổi qua lại toàn màn h�
     if (s->full.windowed && oversized(s->d.w, s->d.h)) return;
     s->full.windowed = !s->full.windowed; if (s->full.windowed) full_leave(s); else full_enter(s);
 }
-static u32 present(Chain *s, u32 interval, u32 flags) {
+static u32 present_impl(Chain *s, u32 interval, u32 flags) {
+    if (!s->made) return E_OUTOFMEMORY; // Resize and its rollback both failed.
     if (interval > 4) return DXGI_ERROR_INVALID_CALL;
     if (flags & 0x200 && (interval || !(s->d.flags & SC_TEARING) || !s->full.windowed)) return DXGI_ERROR_INVALID_CALL;
     const bool out = hidden(s);
     if (flags & 1) return out ? DXGI_STATUS_OCCLUDED : D3D_OK; // DXGI_PRESENT_TEST
-    alt_enter(s); budget_tick();
+    if (!s->composition) alt_enter(s);
+    budget_tick();
     u32 r = out ? DXGI_STATUS_OCCLUDED : s->dp->present(s->device, s->buf[s->cur], s->swap, (int)interval, flags);
     if (r & 0x80000000u) return r;
     atomic_fetch_add(&s->count, 1);
@@ -499,7 +509,20 @@ static u32 present(Chain *s, u32 interval, u32 flags) {
     if (!s->sem && r != DXGI_STATUS_OCCLUDED) { const u32 n = s->latency ? s->latency : wrap_latency(s->device); if (n < 3) swap_wait_latency(s->swap, (int)n); }
     return r;
 }
-static u32 resize(Chain *s, u32 count, u32 w, u32 h, u32 fmt, u32 flags) {
+static u32 present(Chain *s, u32 interval, u32 flags) {
+    u32 hr = present_impl(s, interval, flags);
+    // Never log every frame or count a visibility probe as a displayed frame.
+    if (hr >> 31) history_graphics("dxgi_present_error", hr);
+    else if (!(flags & 1) && atomic_load(&s->count) == 1)
+        history_graphics("dxgi_first_present", hr);
+    if (!(flags & 1) && hr == D3D_OK &&
+        !atomic_load_explicit(&s->presented, memory_order_relaxed) &&
+        !atomic_exchange_explicit(&s->presented, true, memory_order_relaxed))
+        history_graphics("dxgi_present_ok", hr);
+    return hr;
+}
+static u32 resize_impl(Chain *s, u32 count, u32 w, u32 h, u32 fmt, u32 flags) {
+    if (s->composition && (!w || !h)) return DXGI_ERROR_INVALID_CALL;
     if (count > 16 || (count == 1 && flip(s))) return DXGI_ERROR_INVALID_CALL;
     if ((flags ^ s->d.flags) & SC_WAITABLE) return DXGI_ERROR_INVALID_CALL; // cờ này không đổi được sau khi tạo
     if (fmt && !dx_format(fmt)) return DXGI_ERROR_INVALID_CALL;
@@ -507,6 +530,7 @@ static u32 resize(Chain *s, u32 count, u32 w, u32 h, u32 fmt, u32 flags) {
     if (w > 16384 || h > 16384) return DXGI_ERROR_INVALID_CALL;
     if (!s->cycle && d3d11_back_busy) for (u32 i = 0; i < s->made; i++) if (d3d11_back_busy(s->buf[i])) { log_api("dxgi: ResizeBuffers khi chương trình còn giữ ảnh nền %u", i); return DXGI_ERROR_INVALID_CALL; }
     const Desc1 old = s->d;
+    const u32 old_src_w = s->src_w, old_src_h = s->src_h;
     swap_wait_latency(s->swap, 0);
     buffers_drop(s);
     s->d.w = w; s->d.h = h; s->d.flags = flags;
@@ -514,10 +538,23 @@ static u32 resize(Chain *s, u32 count, u32 w, u32 h, u32 fmt, u32 flags) {
     if (fmt) s->d.fmt = fmt;
     s->src_w = w; s->src_h = h;
     const u32 r = buffers_make(s);
-    if (r) { s->d = old; buffers_make(s); }
+    if (r) {
+        s->d = old;
+        s->src_w = old_src_w;
+        s->src_h = old_src_h;
+        u32 rollback = buffers_make(s);
+        history_graphics("dxgi_resize_rollback", rollback);
+    }
+    else if (s->composition)
+        user("SetWindowPos", 7, s->hwnd, (u64)0, (u64)0, (u64)0, (u64)w, (u64)h, (u64)0x16);
     else if (oversized(w, h)) fprintf(stderr, "Vigil Optics: ResizeBuffers %ux%u vượt màn hình ảo\n", w, h);
     log_api("dxgi: đổi cỡ ảnh nền %ux%u, dạng %u, %u ảnh: %08x", w, h, s->d.fmt, s->d.count, r);
     return r;
+}
+static u32 resize(Chain *s, u32 count, u32 w, u32 h, u32 fmt, u32 flags) {
+    u32 hr = resize_impl(s, count, w, h, fmt, flags);
+    if (hr) history_graphics("dxgi_resize_error", hr);
+    return hr;
 }
 static void chain_destroy(Base *b) {
     Chain *s = (Chain *)b;
@@ -525,6 +562,8 @@ static void chain_destroy(Base *b) {
     swap_free(s->swap); // chờ khung cuối lên màn hình
     buffers_drop(s);
     if (s->sem) handle_close(s->sem);
+    if (s->composition && user("IsWindow", 1, s->hwnd))
+        user("DestroyWindow", 1, s->hwnd);
     com_release(s->device);
 }
 static Output *chain_output(void) { Adapter *a = dxgi_default_adapter(); Output *o = a ? output_new(a) : NULL; if (a) base_release(&a->b); return o; }
@@ -532,9 +571,19 @@ static Output *chain_output(void) { Adapter *a = dxgi_default_adapter(); Output 
 M(sc, GetDevice) { S; return com_qi(s->device, P(Guid, 1), P(void *, 2)); }
 M(sc, Present) { S; return present(s, U32(1), U32(2)); }
 M(sc, Present1) { S; return present(s, U32(1), U32(2)); } // vùng bẩn và vùng cuộn chỉ là gợi ý: luôn đưa cả ảnh
-M(sc, GetBuffer) { S; if (!P(void *, 3)) return DXGI_ERROR_INVALID_CALL; *P(void *, 3) = NULL; const u32 i = U32(1); return i >= (flip(s) ? s->d.count : 1) ? DXGI_ERROR_INVALID_CALL : com_qi(s->buf[i < s->made ? i : 0], P(Guid, 2), P(void *, 3)); }
+M(sc, GetBuffer) {
+    S;
+    if (!P(void *, 3)) return DXGI_ERROR_INVALID_CALL;
+    *P(void *, 3) = NULL;
+    const u32 i = U32(1);
+    u32 hr = i >= (flip(s) ? s->d.count : 1) ? DXGI_ERROR_INVALID_CALL :
+        !s->made ? E_OUTOFMEMORY : com_qi(s->buf[i < s->made ? i : 0], P(Guid, 2), P(void *, 3));
+    if (hr) history_graphics("dxgi_get_buffer_error", hr);
+    return hr;
+}
 M(sc, SetFullscreenState) {
     S;
+    if (s->composition) return DXGI_ERROR_INVALID_CALL;
     if (!U32(1) && arg(c, 2)) return DXGI_ERROR_INVALID_CALL;
     if (U32(1) && (oversized(s->d.w, s->d.h) || user("IsIconic", 1, s->hwnd)))
         return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
@@ -550,6 +599,7 @@ M(sc, ResizeBuffers) { S; return resize(s, U32(1), U32(2), U32(3), U32(4), U32(5
 M(sc, ResizeBuffers1) { S; return resize(s, U32(1), U32(2), U32(3), U32(4), U32(5)); } // một GPU, một hàng đợi: mặt nạ và danh sách hàng đợi không đổi gì
 M(sc, ResizeTarget) {
     S; const Mode *m = P(Mode, 1);
+    if (s->composition) return DXGI_ERROR_INVALID_CALL;
     if (!m || oversized(m->w, m->h)) return DXGI_ERROR_INVALID_CALL;
     if (!s->full.windowed) { if (s->d.flags & SC_MODE_SWITCH && m->w && m->h) display_mode(s, m->w, m->h); cover(s); return D3D_OK; }
     if (!m->w || !m->h) return D3D_OK;
@@ -561,7 +611,7 @@ M(sc, ResizeTarget) {
 M(sc, GetContainingOutput) { if (!P(void *, 1)) return E_INVALIDARG; *P(void *, 1) = chain_output(); return *P(void *, 1) ? D3D_OK : E_OUTOFMEMORY; }
 M(sc, GetFrameStatistics) { S; return frame_stats(P(void, 1), atomic_load(&s->count)); }
 M(sc, GetLastPresentCount) { S; if (!P(u32, 1)) return E_INVALIDARG; *P(u32, 1) = atomic_load(&s->count); return D3D_OK; }
-M(sc, GetHwnd) { S; if (!P(u64, 1)) return E_INVALIDARG; *P(u64, 1) = s->hwnd; return D3D_OK; }
+M(sc, GetHwnd) { S; if (!P(u64, 1)) return E_INVALIDARG; *P(u64, 1) = s->composition ? 0 : s->hwnd; return s->composition ? DXGI_ERROR_INVALID_CALL : D3D_OK; }
 M(sc, GetCoreWindow) { if (P(void *, 2)) *P(void *, 2) = NULL; return DXGI_ERROR_INVALID_CALL; }
 M(sc, GetRestrictToOutput) { if (!P(void *, 1)) return E_INVALIDARG; *P(void *, 1) = NULL; return D3D_OK; }
 M(sc, SetBackgroundColor) { S; if (!arg(c, 1)) return E_INVALIDARG; memcpy(s->color, P(void, 1), 16); return D3D_OK; }
@@ -589,7 +639,7 @@ M(sc, CheckColorSpaceSupport) { S; if (!P(u32, 2)) return E_INVALIDARG; *P(u32, 
 M(sc, SetColorSpace1) { S; if (!space_ok(s, U32(1))) return E_INVALIDARG; s->space = U32(1); swap_scrgb(s->swap, s->space == 1); return D3D_OK; }
 M(sc, SetHDRMetaData) { const u32 t = U32(1); if (t > 2 || (t && !arg(c, 3))) return E_INVALIDARG; return D3D_OK; } // màn hình SDR: nhận rồi bỏ qua như Windows
 
-static u32 chain_new(Factory *f, void *device, u64 hwnd, const Desc1 *d, const DescFull *full, Chain **out) {
+static u32 chain_new_impl(Factory *f, void *device, u64 hwnd, const Desc1 *d, const DescFull *full, Chain **out) {
     static const ApiFn fn[] = { OBJECT_ROWS, sc_GetDevice, sc_Present, sc_GetBuffer, sc_SetFullscreenState, sc_GetFullscreenState, sc_GetDesc, sc_ResizeBuffers, sc_ResizeTarget, sc_GetContainingOutput, sc_GetFrameStatistics, sc_GetLastPresentCount,
         sc_GetDesc1, sc_GetFullscreenDesc, sc_GetHwnd, sc_GetCoreWindow, sc_Present1, all_zero, sc_GetRestrictToOutput, sc_SetBackgroundColor, sc_GetBackgroundColor, sc_SetRotation, sc_GetRotation,
         sc_SetSourceSize, sc_GetSourceSize, sc_SetMaximumFrameLatency, sc_GetMaximumFrameLatency, sc_GetFrameLatencyWaitableObject, sc_SetMatrixTransform, sc_GetMatrixTransform,
@@ -621,6 +671,7 @@ static u32 chain_new(Factory *f, void *device, u64 hwnd, const Desc1 *d, const D
     com_addref(device);
     base_addref(f);
     base_init(&s->b, com_vtable("IDXGISwapChain4", fn, LEN(fn)), iid_chain, LEN(iid_chain), f, chain_destroy); s->b.sub = true;
+    atomic_store(&chain_vt, s->b.vt);
     log_api("dxgi: swapchain %ux%u, dạng %u, %u ảnh, kiểu %u, cờ %x", s->d.w, s->d.h, s->d.fmt, s->d.count, s->d.effect, s->d.flags);
     if (oversized(s->d.w, s->d.h)) {
         fprintf(stderr, "Vigil Optics: swapchain %ux%u vượt màn hình ảo, giữ cửa sổ\n", s->d.w, s->d.h);
@@ -629,6 +680,12 @@ static u32 chain_new(Factory *f, void *device, u64 hwnd, const Desc1 *d, const D
     if (!s->full.windowed) full_enter(s);
     *out = s;
     return D3D_OK;
+}
+
+static u32 chain_new(Factory *f, void *device, u64 hwnd, const Desc1 *d, const DescFull *full, Chain **out) {
+    u32 hr = chain_new_impl(f, device, hwnd, d, full, out);
+    history_graphics("dxgi_create_chain", hr);
+    return hr;
 }
 
 // ==== factory ====
@@ -654,7 +711,37 @@ M(fac, CreateSwapChain) {
 }
 M(fac, CreateSwapChainForHwnd) { Chain **o = P(Chain *, 6); return !o || !arg(c, 3) ? DXGI_ERROR_INVALID_CALL : chain_new(P(Factory, 0), P(void, 1), arg(c, 2), P(Desc1, 3), P(DescFull, 4), o); }
 M(fac, CreateSwapChainForCoreWindow) { if (!P(void *, 5) || !arg(c, 1) || !arg(c, 2) || !arg(c, 3)) return DXGI_ERROR_INVALID_CALL; *P(void *, 5) = NULL; return E_NOINTERFACE; } // không có CoreWindow nào trong engine: đối tượng đưa vào chắc chắn không phải
-M(fac, CreateSwapChainForComposition) { if (!P(void *, 4) || !arg(c, 1) || !arg(c, 2)) return DXGI_ERROR_INVALID_CALL; *P(void *, 4) = NULL; return DXGI_ERROR_UNSUPPORTED; } // chưa có DirectComposition
+M(fac, CreateSwapChainForComposition) {
+    if (!P(void *, 4) || !arg(c, 1) || !arg(c, 2)) return DXGI_ERROR_INVALID_CALL;
+    *P(void *, 4) = NULL;
+    const Desc1 *d = P(Desc1, 2);
+    if (!d->w || !d->h || d->w > 16384 || d->h > 16384 || d->scaling ||
+        d->effect != FX_FLIP_SEQUENTIAL || d->samples != 1 || d->quality ||
+        d->alpha > 3 || d->stereo || arg(c, 3)) {
+        history_graphics("dxgi_composition_invalid", d->effect);
+        return DXGI_ERROR_INVALID_CALL;
+    }
+    // Hidden WS_POPUP | WS_DISABLED. DirectComposition reparents and shows
+    // it at Commit. Present still goes through the real Vulkan presenter.
+    static const u16 cls[] = { 'S','T','A','T','I','C',0 };
+    const u64 h = user("CreateWindowExW", 12, (u64)0x08000080, (u64)cls,
+        (u64)0, (u64)0x88000000, (u64)0, (u64)0, (u64)d->w, (u64)d->h,
+        (u64)0, (u64)0, (u64)0, (u64)0);
+    if (!h) {
+        history_graphics("dxgi_composition_window_failed", E_FAIL);
+        return E_FAIL;
+    }
+    Chain **out = P(Chain *, 4);
+    u32 hr = chain_new(P(Factory, 0), P(void, 1), h, d, NULL, out);
+    if (hr) user("DestroyWindow", 1, h);
+    else {
+        (*out)->composition = true;
+        extern void gui_composition_window(u64) __attribute__((weak));
+        if (gui_composition_window) gui_composition_window(h);
+    }
+    history_graphics("dxgi_composition", hr);
+    return hr;
+}
 M(fac, CreateSoftwareAdapter) { if (P(void *, 2)) *P(void *, 2) = NULL; return DXGI_ERROR_UNSUPPORTED; }
 M(fac, IsCurrent) { return 1; }
 M(fac, GetSharedResourceAdapterLuid) { if (!P(u32, 2)) return E_INVALIDARG; P(u32, 2)[0] = LUID_LOW; P(u32, 2)[1] = LUID_HIGH; return D3D_OK; }

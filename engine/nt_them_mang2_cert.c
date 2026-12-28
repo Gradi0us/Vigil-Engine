@@ -70,7 +70,21 @@ API(crypt32, CertDuplicateStore) { Store *s = store_get(c, arg(c, 0)); return s 
 static Ctx *store_at(Cpu *c, u64 h, int *i) { // mục thứ *i, đi cả vào kho con; trả lượt giữ mới. d2i_X509(NULL, &ctx->pbCertEncoded, …) của chương trình đẩy con trỏ đi, nên trả nó về chỗ cũ
     Store *s = store_get(c, h); Ctx *k = NULL; if (!s) return NULL; if (*i < s->n) { k = ctx_ref(s->v[*i]); k->der = k->x->der; k->n = (u32)k->x->n; } else { *i -= s->n; for (int j = 0; j < s->ncol && !k; j++) k = store_at(c, s->col[j], i); } obj_put(&s->o); return k;
 }
-static int ctx_index(Cpu *c, u64 h, Ctx *p) { for (int i = 0;; i++) { int j = i; Ctx *k = store_at(c, h, &j); if (!k) return -1; bool hit = k == p || (k->x->n == p->x->n && !memcmp(k->x->der, p->x->der, k->x->n)); ctx_put(k); if (hit) return i; } }
+static int ctx_index(Cpu *c, u64 h, Ctx *p) {
+    // ADD_ALWAYS can create distinct contexts with identical DER. Resuming at
+    // the first byte match would return the second context forever.
+    int equivalent = -1;
+    for (int i = 0;; i++) {
+        int j = i;
+        Ctx *k = store_at(c, h, &j);
+        if (!k) return equivalent;
+        bool exact = k == p;
+        if (!exact && equivalent < 0 && k->x->n == p->x->n &&
+                !memcmp(k->x->der, p->x->der, k->x->n)) equivalent = i;
+        ctx_put(k);
+        if (exact) return i;
+    }
+}
 API(crypt32, CertEnumCertificatesInStore) { Ctx *p = ctx_ok(arg(c, 1)); pthread_mutex_lock(&mu); int i = p ? ctx_index(c, arg(c, 0), p) + 1 : 0; Ctx *k = store_at(c, arg(c, 0), &i); pthread_mutex_unlock(&mu); if (p) ctx_put(p); return k ? (u64)k : bad(c, NOT_FOUND); }
 static void name_text(Span n, char *o, size_t cap, u32 how, const char *sep);
 static bool name_attr(Span n, const char *oid, char *o, size_t cap);
@@ -220,14 +234,71 @@ API(crypt32, CertVerifyCertificateChainPolicy) { // (chính sách, chuỗi, tham
     o[1] = e; ((i32 *)o)[2] = e ? ch : -1; ((i32 *)o)[3] = e ? el : -1; return 1;
 }
 // ---- CryptQueryObject: đọc tệp hay khối chứng chỉ ----
-API(crypt32, CryptQueryObject) { // (loại, vật, nhận nội dung, nhận khuôn, cờ, *mã, *nội dung, *khuôn, *kho, *msg, *ctx)
-    size_t n = 0; u8 *own = NULL; const u8 *p; char t[1024]; if (U32(0) == 1) { w2a(P(u16, 1), -1, t, sizeof t); p = own = read_all(t, &n); if (!p) return bad(c, NO_FILE); } else { Blob *b = P(Blob, 1); p = b->p; n = b->n; } Store *s = store_new(NULL); int got = load_blob(s, p, n); Der q; Span z = { p, n }; bool p7 = false; if (der_want(&z, 0x30, &q)) { Der id; p7 = der_want(&q.body, 6, &id); } bool pem = n > 10 && memmem(p, n, "-----BEGIN", 10); free(own); if (got < 1) { obj_put(&s->o); return bad(c, 0x80092009u); } // CRYPT_E_NO_MATCH
-    if (arg(c, 5)) *P(u32, 5) = 0x10001; if (arg(c, 6)) *P(u32, 6) = p7 ? 8 : 1; if (arg(c, 7)) *P(u32, 7) = pem ? 2 : 1; if (arg(c, 9)) *P(u64, 9) = 0; if (arg(c, 10)) *P(u64, 10) = p7 ? 0 : (u64)ctx_ref(s->v[0]); if (arg(c, 8)) *P(u64, 8) = handle_new(&s->o); else obj_put(&s->o); return 1;
+#include "cert189.inc"
+API(crypt32, CryptQueryObject) {
+    size_t n=0;
+    u8 *own=NULL;
+    const u8 *p=NULL;
+    u32 err=NO_FILE, mask=U32(2);
+    bool embedded=false;
+    if (!arg(c,1)) return bad(c,INVAL);
+    if (U32(0)==1) {
+        char t[1024]; w2a(P(u16,1),-1,t,sizeof t);
+        if (mask & (1u<<10)) {
+            own=embedded_cert(t,&n,&err);
+            embedded=own!=NULL;
+            history_graphics("cert_pe_read",embedded ? 0 : err);
+            if (!own && mask==(1u<<10)) return bad(c,err);
+        }
+        if (!own) own=read_all(t,&n);
+        if (!own) return bad(c,err);
+        p=own;
+    } else if (U32(0)==2) {
+        Blob *b=P(Blob,1); p=b->p; n=b->n;
+        if (!p || !n) return bad(c,INVAL);
+    } else return bad(c,INVAL);
+    Store *s=store_new(NULL);
+    Der q,id; Span z={p,n};
+    bool p7=der_want(&z,0x30,&q) && der_want(&q.body,6,&id) && oid_is(id.body,"1.2.840.113549.1.7.2");
+    bool pem=!embedded && n>10 && memmem(p,n,"-----BEGIN",10);
+    u32 type=embedded ? 10 : p7 ? 8 : 1;
+    u32 format=pem ? 2 : 1;
+    u64 msg=0,store=0;
+    err=0x80092009u;
+    if ((embedded && !p7) || !(mask & (1u<<type)) || !(U32(3)&(1u<<format)) ||
+        load_blob(s,p,n)<1) goto failed;
+    err=8;
+    if (p7 && arg(c,9)) {
+        CertMessage *m=calloc(1,sizeof *m);
+        if (!m) goto failed;
+        obj_init(&m->o,OBJ_OTHER,msg_free);
+        m->certs=store_new(NULL);
+        for (int i=0;i<s->n;i++) {
+            if (!store_push(m->certs,s->v[i])) { obj_put(&m->o); goto failed; }
+            ctx_ref(s->v[i]);
+        }
+        m->encoded=malloc(n);
+        if (!m->encoded) { obj_put(&m->o); goto failed; }
+        memcpy(m->encoded,p,n); m->bytes=(u32)n;
+        msg=handle_new(&m->o);
+        if (!msg) { obj_put(&m->o); goto failed; }
+    }
+    if (arg(c,8) && !(store=handle_new(&s->o))) goto failed;
+    if (arg(c,5)) *P(u32,5)=0x10001;
+    if (arg(c,6)) *P(u32,6)=type;
+    if (arg(c,7)) *P(u32,7)=format;
+    if (arg(c,9)) *P(u64,9)=msg;
+    if (arg(c,10)) *P(u64,10)=p7 ? 0 : (u64)ctx_ref(s->v[0]);
+    if (arg(c,8)) *P(u64,8)=store; else obj_put(&s->o);
+    free(own); return 1;
+failed:
+    if (msg) handle_close(msg);
+    obj_put(&s->o); free(own); return bad(c,err);
 }
 API(crypt32, CryptAcquireCertificatePrivateKey) { return bad(c, 0x8009200Bu); } // CRYPT_E_NO_KEY_PROPERTY: chứng chỉ nhập vào chưa kèm khoá riêng
 API(crypt32, PFXIsPFXBlob) { Blob *b = P(Blob, 0); Span s = { b->p, b->n }; Der q, v, a, id; return der_want(&s, 0x30, &q) && der_want(&q.body, 2, &v) && v.body.n == 1 && v.body.p[0] == 3 && der_want(&q.body, 0x30, &a) && der_want(&a.body, 6, &id) && (oid_is(id.body, "1.2.840.113549.1.7.1") || oid_is(id.body, "1.2.840.113549.1.7.2")); }
 API(crypt32, PFXImportCertStore) { if (!m_PFXIsPFXBlob(c)) return bad(c, BADTAG); return bad(c, 0x80090029u); } // NTE_NOT_SUPPORTED: chưa giải được khối PKCS#12
-API(crypt32, CryptMsgGetParam) { return bad(c, INVAL); } API(crypt32, CryptMsgClose) { return 1; }
+
 
 // ======== secur32: gói Schannel phía khách ========
 #define SE(x) ((u32)(x))

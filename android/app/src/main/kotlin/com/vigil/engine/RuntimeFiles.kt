@@ -64,13 +64,15 @@ internal fun <T> recover(file: File, empty: () -> T, parse: (String) -> T): T {
     }
 }
 
-internal data class BinaryInfo(val arch: String, val clr: Boolean, val imports: Set<String>)
+internal data class BinaryInfo(val arch: String, val clr: Boolean, val imports: Set<String>, val delayed: Set<String>, val invalidDelay: Boolean)
 
 internal fun binaryInfo(file: File): BinaryInfo? = runCatching {
     val info = Core.Job().request(1, file)
     val imports = info.getJSONArray("imports").strings().map { it.lowercase() }.toSet()
     val arch = if (info.getInt("bits") == 64) "x64" else "x86"
-    BinaryInfo(info.optString("arch", arch), info.optBoolean("clr", "mscoree.dll" in imports), imports)
+    BinaryInfo(info.optString("arch", arch), info.optBoolean("clr", "mscoree.dll" in imports), imports,
+        info.optJSONArray("delayed")?.strings().orEmpty().map { it.lowercase() }.toSet(),
+        info.optBoolean("invalidDelayImports"))
 }.getOrNull()
 
 internal fun usesGpu(file: File) = binaryInfo(file)?.imports?.any {

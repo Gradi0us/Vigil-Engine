@@ -26,6 +26,9 @@ extern int ban_slot;                                // ô của tiến trình n�
 static inline bool ban_foreign(u64 h) { return ban_on && (u32)h && (u32)h >> 26 < BAN_PROCS && (int)((u32)h >> 26) != ban_slot && (u32)h >> 16 && ((u32)h & 0xffff) >= 0x100; }
 
 bool ban_get(u32 h, BanWin *o);
+bool ban_bind_visual(u32 child, u32 parent, u32 *old);
+bool ban_publish_visual(u32 child, u32 root, const u32 *px, int w, int h, int pitch);
+bool ban_child_put(const BanWin *w);
 void ban_put(const BanWin *w);                      // thêm hoặc sửa cửa sổ của mình
 void ban_drop(u32 h);
 void ban_order(const u32 *mine, int n, u32 raised); // thứ tự các cửa sổ của mình, trên cùng đứng đầu. raised: vừa được đưa lên trước mọi tiến trình

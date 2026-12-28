@@ -220,7 +220,10 @@ impl Walk<'_> {
             if rel.len() > 1024 {
                 return Err(LIMIT);
             }
-            if self.scan && !self.manual && skip(&name.to_ascii_lowercase()) {
+            // A selected install root can contain a required launcher alongside
+            // the game. It must still pass the normal PE and DLL checks.
+            let entry = depth == 0 && kind.is_file() && name.eq_ignore_ascii_case("launcher.exe");
+            if self.scan && !self.manual && !entry && skip(&name.to_ascii_lowercase()) {
                 continue;
             }
             if kind.is_dir() {

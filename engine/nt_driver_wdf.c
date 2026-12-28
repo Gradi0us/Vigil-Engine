@@ -48,7 +48,19 @@ static void *obj_make(int kind, size_t size, WObj *parent, u64 attr, u32 *st) { 
     if (o->scope < 2 && parent) o->scope = parent->scope;
     if (o->level < 2 && parent) o->level = parent->level;
     if (attr && (*st = ctx_add(o, attr, NULL))) { pool_free(o); return NULL; }
-    if (parent) { pthread_mutex_lock(&tree); o->parent = parent; o->next = parent->child; parent->child = o; pthread_mutex_unlock(&tree); if (!o->sync) o->sync = parent->sync; }
+    if (parent) {
+        pthread_mutex_lock(&tree);
+        // A cleanup callback may attempt to attach after the final child sweep.
+        // Never publish an object on a parent that has begun deletion.
+        if (parent->dead) {
+            pthread_mutex_unlock(&tree);
+            for (Ctx *x = o->ctx, *n; x; x = n) { n = x->next; pool_free(x); }
+            pool_free(o); *st = 0xC0000056u; return NULL;
+        }
+        o->parent = parent; o->next = parent->child; parent->child = o;
+        if (!o->sync) o->sync = parent->sync;
+        pthread_mutex_unlock(&tree);
+    }
     return o;
 }
 static void obj_drop(WObj *o) {
@@ -56,6 +68,7 @@ static void obj_drop(WObj *o) {
     for (Ctx *x = o->ctx, *n; x; x = n) { n = x->next; if (x->destroy) call(x->destroy, (u64)o); }
     for (Ctx *x = o->ctx, *n; x; x = n) { n = x->next; pool_free(x); }
     switch (o->kind) {
+    case O_DRIVER: pool_free(((Driver *)o)->reg); break;
     case O_MEMORY: { Memory *m = (Memory *)o; if (m->mine) pool_free(m->p); break; }
     case O_STRING: pool_free((void *)((Str *)o)->u.buf); break;
     case O_COLLECTION: free(((Coll *)o)->v); break;
@@ -72,7 +85,16 @@ static void obj_delete(WObj *o) { // con trước, cha sau
     if (o->kind == O_TIMER || o->kind == O_DPC) { Tick *t = (Tick *)o; if (o->kind == O_TIMER) K(KeCancelTimer, (u64)t->k); if (kt.irql < 2) dpc_flush(); }
     if (o->kind == O_WORK) while (atomic_load(&((Tick *)o)->queued)) usleep(500);
     if (o->kind == O_QUEUE) queue_purge((Queue *)o, NULL);
-    for (;;) { pthread_mutex_lock(&tree); WObj *k = o->child; pthread_mutex_unlock(&tree); if (!k) break; obj_delete(k); }
+    for (;;) {
+        pthread_mutex_lock(&tree);
+        WObj *k = o->child;
+        // Independent deletion may unlink and release the child after unlock.
+        if (k) atomic_fetch_add(&k->refs, 1);
+        pthread_mutex_unlock(&tree);
+        if (!k) break;
+        obj_delete(k);
+        obj_drop(k);
+    }
     for (Ctx *x = o->ctx; x; x = x->next) if (x->cleanup) call(x->cleanup, (u64)o);
     if (o->kind == O_DEVICE) { Device *d = (Device *)o; pthread_mutex_lock(&listmu); for (Device **p = &devices; *p; p = &(*p)->link) if (*p == d) { *p = d->link; break; } pthread_mutex_unlock(&listmu); K(IoDeleteDevice, d->wdm); }
     if (o->kind == O_KEY && ((Key *)o)->h) K(ZwClose, ((Key *)o)->h);

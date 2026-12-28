@@ -707,20 +707,40 @@ F(MFTEnumEx) { // (loại, cờ, vào, ra, mảng IMFActivate, số lượng)
     const u64 *a = arg_list(c, 0); u64 **out = (u64 **)a[4]; u32 *cnt = (u32 *)a[5]; int hit[K_KINDS];
     if (!out || !cnt) return E_POINTER;
     *out = NULL; *cnt = 0;
-    const u32 fl = (u32)a[1], n = fl && !(fl & 1) && !(fl & 0x10) ? 0 : mft_match((const Guid *)a[0], (const Guid *)a[2], (const Guid *)a[3], hit); // chỉ có loại đồng bộ
+    // Only the low three bits select transform classes. With no class
+    // specified, sorting/local modifiers still enumerate synchronous MFTs.
+    // LOCALMFT must never promote a software MFT to hardware.
+    const u32 classes = (u32)a[1] & 7u;
+    const u32 n = classes && !(classes & 1) ? 0 : mft_match((const Guid *)a[0], (const Guid *)a[2], (const Guid *)a[3], hit);
     if (!n) return S_OK;
     u64 *l = proc_alloc(n * 8, true); if (!l) return E_OUTOFMEMORY;
-    for (u32 i = 0; i < n; i++) { Activate *q = calloc(1, sizeof *q); if (!q) break; attr_init(&q->a, 3, "IMFActivate", v_act, COUNT(v_act)); q->a.destroy = act_free; q->kind = hit[i]; putg(&q->a, &MFT_CLSID, mfts[hit[i]].clsid); put(&q->a, &MFT_NAME, T_STR, mfts[hit[i]].name, (u32)wlen((const u16 *)mfts[hit[i]].name) * 2); l[i] = (u64)q; ++*cnt; }
-    *out = l;
+    for (u32 i = 0; i < n; i++) {
+        Activate *q = calloc(1, sizeof *q);
+        if (!q) goto failed;
+        attr_init(&q->a, 3, "IMFActivate", v_act, COUNT(v_act));
+        q->a.destroy = act_free;
+        q->kind = hit[i];
+        l[i] = (u64)q;
+        if (put(&q->a, &MFT_CLSID, T_GUID, &mfts[hit[i]].clsid, 0) ||
+            put(&q->a, &MFT_NAME, T_STR, mfts[hit[i]].name, (u32)wlen((const u16 *)mfts[hit[i]].name) * 2))
+            goto failed;
+    }
+    *out = l; *cnt = n;
     return S_OK;
+failed:
+    for (u32 i=0; i<n && l[i]; i++) release((void *)l[i]);
+    proc_free(l);
+    return E_OUTOFMEMORY;
 }
 F(MFTEnum) { // (loại, cờ, vào, ra, thuộc tính, mảng CLSID, số lượng)
     const u64 *a = arg_list(c, 0); Guid **out = (Guid **)a[5]; u32 *cnt = (u32 *)a[6]; int hit[K_KINDS];
     if (!out || !cnt) return E_POINTER;
-    *out = NULL; const u32 n = *cnt = mft_match((const Guid *)a[0], (const Guid *)a[2], (const Guid *)a[3], hit);
+    *out = NULL; *cnt = 0;
+    const u32 n = mft_match((const Guid *)a[0], (const Guid *)a[2], (const Guid *)a[3], hit);
     if (!n) return S_OK;
     Guid *l = *out = proc_alloc(n * 16, false); if (!l) return E_OUTOFMEMORY;
     for (u32 i = 0; i < n; i++) l[i] = mfts[hit[i]].clsid;
+    *cnt = n;
     return S_OK;
 }
 

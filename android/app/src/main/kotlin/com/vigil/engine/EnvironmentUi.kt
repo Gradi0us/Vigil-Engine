@@ -1,7 +1,6 @@
 package com.vigil.engine
 
 import android.app.Activity
-import android.widget.CheckBox
 import android.widget.Toast
 import java.util.concurrent.CancellationException
 import kotlin.concurrent.thread
@@ -71,22 +70,34 @@ internal class EnvironmentUi(private val a: Activity) {
             if (plan.program == null) tell(plan.warning ?: t("Không tìm thấy java.exe phù hợp", "No compatible java.exe found"))
             else launch(plan.program)
         }
-        val key = "skip.runtime." + p.exe.path
+        val key = "ack.runtime.183." + p.exe.path
         val prefs = Store.prefs(a)
         work({ GameNeeds.plan(a, p) }) { plan ->
-            if (plan.missing.isEmpty() || prefs.getBoolean(key, false)) {
-                if (plan.program != null) plan.warning?.let { tell(it) }
+            if (plan.missing.isEmpty() && plan.warning == null) {
+                prefs.edit().remove(key).apply()
+                start(plan)
+            } else if (plan.program != null && prefs.getString(key, null) == plan.warningKey) {
                 start(plan)
             } else {
                 val names = plan.missing.joinToString(", ") { it.title + " (" + it.state() + ")" }
-                val skip = CheckBox(a).apply { text = t("Không hỏi lại cho game này", "Don't ask again for this game") }
-                GlassDialog(a).setTitle(p.name).setView(skip)
-                    .setMessage(t("Game này cần $names. Tải và cài?", "This game needs $names. Download and install?") +
-                        (plan.warning?.let { "\n$it" } ?: ""))
-                    .setNegativeButton(t("Vẫn mở", "Open anyway")) { _, _ -> start(plan) }
-                    .setPositiveButton(t("Cài", "Install")) { _, _ ->
-                        install(plan.missing) { ok -> if (ok) work({ GameNeeds.plan(a, p) }, ::start) }
-                    }.setOnDismissListener { if (skip.isChecked) prefs.edit().putBoolean(key, true).apply() }.show()
+                val prompt = if (names.isEmpty()) "" else
+                    t("Game này cần $names. Tải và cài?", "This game needs $names. Download and install?")
+                val box = GlassDialog(a).setTitle(p.name)
+                    .setMessage(listOfNotNull(prompt.takeIf { it.isNotEmpty() }, plan.warning).joinToString("\n"))
+                if (plan.program != null) box.setNegativeButton(t("Vẫn mở", "Open anyway")) { _, _ ->
+                    // The OTG device may have been removed or replaced while
+                    // the warning was visible. Never acknowledge a different scan.
+                    work({ GameNeeds.plan(a, p) }) { current ->
+                        if (current.warningKey == plan.warningKey && current.program != null) {
+                            prefs.edit().putString(key, current.warningKey).apply()
+                            start(current)
+                        } else open(p, launch)
+                    }
+                } else box.setNegativeButton(t("Huỷ", "Cancel"), null)
+                if (plan.missing.isNotEmpty()) box.setPositiveButton(t("Cài", "Install")) { _, _ ->
+                    install(plan.missing) { ok -> if (ok) work({ GameNeeds.plan(a, p) }, ::start) }
+                }
+                box.show()
             }
         }
     }

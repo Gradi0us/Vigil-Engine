@@ -663,8 +663,35 @@ F(DirectInputCreateW) { return P(void *, 2) ? input_new(1, 2, P(void *, 2)) : E_
 F(DirectInputCreateEx) { return P(void *, 3) && P(Guid, 2) ? create7(P(Guid, 2), P(void *, 3)) : E_POINTER; }
 F(class_object) { *P(u64, 2) = 0; return 0x80040111u; }
 
-// ---- hid.dll: tay cầm đi qua XInput và DirectInput, nên không có thiết bị HID thô nào để mở.
-// Cố ý không xuất HidP_GetData và HidP_MaxDataListLength: SDL2 thấy đủ hàm thì bỏ XInput để chờ tay cầm ở Raw Input, nơi engine chưa đưa tay cầm ra. ----
+// HID reports for the opt-in virtual keyboard and mouse only.
+#include "vg_hid.h"
+F(HidP_MaxDataListLength) { return vg_hid_max(vg_hid_kind(P(void, 1)), U32(0)); }
+F(HidP_InitializeReportForID) {
+    return vg_hid_init(vg_hid_kind(P(void, 2)), U32(0), (u8)U32(1), P(u8, 3), U32(4));
+}
+F(HidP_GetData) {
+    return vg_hid_data(vg_hid_kind(P(void, 3)), U32(0), P(VgHidData, 1), P(u32, 2), P(u8, 4), U32(5));
+}
+F(HidP_SetUsageValueArray) {
+    return vg_hid_set_array(vg_hid_kind(P(void, 6)), U32(0), (u16)U32(1), (u16)U32(2), (u16)U32(3), P(u8, 7), U32(8));
+}
+F(HidP_GetCaps) {
+    unsigned kind = vg_hid_kind(P(void, 0));
+    if (!kind) return VG_HID_ERR(1);
+    u16 *caps = P(u16, 1);
+    if (!caps) return VG_HID_ERR(7);
+    memset(caps, 0, 64);
+    caps[0] = kind == 1 ? 2 : 6;
+    caps[1] = 1;
+    caps[2] = (u16)vg_hid_size(kind, 0);
+    caps[3] = (u16)vg_hid_size(kind, 1);
+    caps[22] = 1;
+    caps[23] = kind == 1 ? 1 : 2;
+    caps[24] = kind == 1 ? 3 : 0;
+    caps[25] = kind == 1 ? 8 : 231;
+    if (kind == 2) { caps[26] = 1; caps[28] = 5; }
+    return VG_HID_OK;
+}
 F(HidD_GetHidGuid) { *P(Guid, 0) = (Guid){ 0x4d1e55b2, 0xf16f, 0x11cf, { 0x88, 0xcb, 0, 0x11, 0x11, 0, 0, 0x30 } }; return 0; }
 F(hid_no) { set_err(c, 1167); return 0; }
 F(hidp_no) { return 0xc0110001u; }                    // HIDP_STATUS_INVALID_PREPARSED_DATA
@@ -677,6 +704,7 @@ const Api api_dinput[] = {
     E("dinput", DirectInputCreateA), E("dinput", DirectInputCreateW), E("dinput", DirectInputCreateEx), { "dinput", "DllGetClassObject", f_class_object, NULL }, { "dinput", "DllCanUnloadNow", f_ok, NULL },
     E("hid", HidD_GetHidGuid), H(HidD_GetAttributes), H(HidD_GetPreparsedData), H(HidD_FreePreparsedData), H(HidD_GetProductString), H(HidD_GetManufacturerString), H(HidD_GetSerialNumberString), H(HidD_GetIndexedString),
     H(HidD_GetFeature), H(HidD_SetFeature), H(HidD_GetInputReport), H(HidD_SetOutputReport), H(HidD_GetNumInputBuffers), H(HidD_SetNumInputBuffers), H(HidD_FlushQueue), H(HidD_GetPhysicalDescriptor),
-    HP(HidP_GetCaps), HP(HidP_GetButtonCaps), HP(HidP_GetValueCaps), HP(HidP_GetSpecificButtonCaps), HP(HidP_GetSpecificValueCaps), HP(HidP_GetUsages), HP(HidP_GetUsagesEx), HP(HidP_GetUsageValue), HP(HidP_GetScaledUsageValue),
+    E("hid", HidP_MaxDataListLength), E("hid", HidP_InitializeReportForID), E("hid", HidP_GetData), E("hid", HidP_SetUsageValueArray),
+    E("hid", HidP_GetCaps), HP(HidP_GetButtonCaps), HP(HidP_GetValueCaps), HP(HidP_GetSpecificButtonCaps), HP(HidP_GetSpecificValueCaps), HP(HidP_GetUsages), HP(HidP_GetUsagesEx), HP(HidP_GetUsageValue), HP(HidP_GetScaledUsageValue),
     HP(HidP_GetUsageValueArray), HP(HidP_GetLinkCollectionNodes), HP(HidP_SetUsages), HP(HidP_SetUsageValue), HP(HidP_SetScaledUsageValue), { "hid", "HidP_MaxUsageListLength", f_ok, NULL },
     { 0 } };

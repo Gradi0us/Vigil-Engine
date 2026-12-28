@@ -65,6 +65,8 @@ typedef struct Sub { struct Sub *next; u64 proc, id, data; bool dead; } Sub; // 
 typedef struct Win Win;
 typedef struct { int min, max, page, pos, track; bool dim[2], used; } Bar; // dim: mờ mũi tên đầu, cuối (EnableScrollBar). track: chỗ con trượt khi đang kéo
 struct Win {
+    bool composition, attached;
+    Surf *early_frame;
     u32 h, idx; bool dying, uni, msgonly, lit, erase, nc_dirty, frozen;   // frozen: WM_SETREDRAW tắt
     Win *parent, *child, *next, *owner, *free_next; // child: con trên cùng; next: cửa sổ ngay bên dưới
     Class *cls; Queue *q; u64 proc, id, user, inst, icon, small, menu, sysmenu; u32 style, ex; u16 *title;
@@ -176,13 +178,29 @@ static u32 ban_lift, ban_seen;                      // ban_lift: cửa sổ vừ
 static void ban_sync(void) { // giữ khoá: đưa những gì đổi ở cửa sổ cấp cao nhất lên bảng chung. Không đổi gì thì chỉ là vài phép so
     if (!ban_on) return;
     static u32 last[BAN_WINS]; static int last_n; static BanWin b; u32 mine[BAN_WINS]; int n = 0; bool any = false;
-    for (Win *w = tops; w; w = w->next) {
+    for (Win *w = tops, *next; w; w = next) {
+        next = w->child;
+        if (!next) {
+            Win *p = w;
+            while (p && !p->next) p = p->parent;
+            next = p ? p->next : NULL;
+        }
         if (!w->h || w->dying) continue;
         memset(&b, 0, sizeof b);
         b.h = w->h; b.pid = (u32)getpid(); b.tid = w->q->tid; b.owner = w->owner ? w->owner->h : 0; b.style = w->style; b.ex = w->ex; b.key = w->key; b.alpha = w->alpha; b.wr = w->wr; b.cr = w->cr;
         b.flags = (shown(w) ? BAN_SHOWN : 0) | (w->keyed ? BAN_KEYED : 0) | (w->per_pixel ? BAN_PIXEL : 0) | (w->shaped ? BAN_SHAPED : 0) | (w->uni ? BAN_UNI : 0) | (w->ex & EX_TOPMOST ? BAN_TOP : 0) | (w->msgonly ? BAN_MSG : 0);
         if (w->shaped) { if (w->shape.n <= BAN_SHAPE) memcpy(b.shape, w->shape.r, (size_t)(b.shape_n = w->shape.n) * sizeof(Rect)); else b.shape_n = 1, b.shape[0] = rgn_box(&w->shape); }
         text_give(w->title, (u64)b.title, 256, true); if (w->cls) text_give(w->cls->name, (u64)b.cls, 128, true);
+        if (w->parent) {
+            Pt origin = client_org(w->parent);
+            b.wr = screen_rect(w);
+            b.cr = rect_move(w->cr, origin.x, origin.y);
+            b.owner = w->parent->h;
+            if (w->pub && !memcmp(w->pub, &b, sizeof b)) continue;
+            if (!w->pub && !(w->pub = calloc(1, sizeof b))) continue;
+            if (ban_child_put(&b)) *w->pub = b;
+            continue;
+        }
         if (n < BAN_WINS) mine[n++] = w->h;
         if (w->pub && !memcmp(w->pub, &b, sizeof b)) continue;
         if (!w->pub && !(w->pub = malloc(sizeof b))) continue;
@@ -402,10 +420,78 @@ static bool unfinished(void) {
 }
 static void released(void) { if (pend.dirty && !unfinished() && (pend.big || (screen_ms() - last_show > 16 && first_wait() <= 0))) present(); }
 
-bool gui_present_image(u64 hwnd, const u32 *px, int w, int h, int pitch) {
+#include "frame_probe.h"
+void gui_composition_window(u64 hwnd) {
     gui_lock();
+    Win *v = win_get(hwnd);
+    if (v) v->composition = true;
+    gui_unlock();
+}
+
+// The presenter can finish before the first visual commit. Hand off the
+// newest image under the GUI lock, without another GPU submission.
+static bool composition_blit(Win *v, Surf *src) {
+    Win *top = root_of(v);
+    if (ban_on && v->parent && !shown(top)) {
+        ban_sync();
+        if (ban_publish_visual(v->parent->h,top->h,(const u32 *)src->top,src->w,src->h,src->pitch)) {
+            FRAME_PROBE("remote",top->h,src->top,src->w,src->h,src->pitch);
+            return true;
+        }
+    }
+    if (!v->parent || !has_surf(top)) return false;
+    Pt org = client_org(v);
+    int x = org.x - top->wr.l, y = org.y - top->wr.t;
+    int w = width(v->cr), h = height(v->cr);
+    if (w <= 0 || h <= 0) return false;
+    surf_stretch(top->surf, (Rect){x,y,x+w,y+h}, src, w!=src->w || h!=src->h);
+    FRAME_PROBE("commit",top->h,top->surf->top,top->surf->w,top->surf->h,top->surf->pitch);
+    win_drawn(v->h,0,(i64)w*h,false);
+    return true;
+}
+void gui_composition_commit(u64 hwnd) {
+    gui_lock();
+    Win *v = win_get(hwnd);
+    bool dirty = false;
+    if (v && v->composition && v->parent) {
+        v->attached = true;
+        Surf *src = v->early_frame;
+        if (src) {
+            dirty = composition_blit(v,src);
+            surf_unref(src);
+            v->early_frame = NULL;
+        }
+        history_graphics("dcomp_commit",dirty ? 1 : 0);
+    }
+    gui_unlock();
+    if (dirty) present();
+}
+
+bool gui_present_image(u64 hwnd, const u32 *px, int w, int h, int pitch) {
+    FRAME_PROBE("source",(u32)hwnd,px,w,h,pitch);
+    gui_lock();
+    Win *v = win_get(hwnd);
+    if (v && v->composition && !v->attached && w > 0 && h > 0) {
+        Surf *dst = v->early_frame;
+        if (!dst || dst->w != w || dst->h != h) {
+            surf_unref(dst);
+            v->early_frame = dst = surf_new(w,h);
+        }
+        if (dst) for (int y=0;y<h;y++)
+            memcpy(dst->top+(ptrdiff_t)y*dst->pitch,(const u8 *)px+(ptrdiff_t)y*pitch,(size_t)w*4);
+        gui_unlock();
+        return dst != NULL;
+    }
     Surf *t = NULL; Pt org, size; Rgn vis = { 0 };
     bool ok = win_target((u32)hwnd, false, &t, &org, &size, &vis) && w > 0 && h > 0;
+    if (!ok && v && v->composition && v->attached && w>0 && h>0) {
+        Surf in = { .ref=1, .w=w, .h=h, .pitch=pitch, .top=(u8 *)(uintptr_t)px, .fmt=F32, .bpp=32 };
+        ok = composition_blit(v,&in);
+        rgn_free(&vis);
+        gui_unlock();
+        if (ok) present();
+        return ok;
+    }
     if (ok) {
         Surf in = { .ref = 1, .w = w, .h = h, .pitch = pitch, .top = (u8 *)(uintptr_t)px, .fmt = F32, .bpp = 32 };
         surf_stretch(t, (Rect){ org.x, org.y, org.x + size.x, org.y + size.y }, &in, w != size.x || h != size.y);
@@ -421,6 +507,11 @@ bool gui_present_image(u64 hwnd, const u32 *px, int w, int h, int pitch) {
 bool gui_client_size(u64 hwnd, int *w, int *h) {
     gui_lock();
     Win *v = win_get(hwnd);
+    if (v && v->composition) {
+        *w = width(v->cr); *h = height(v->cr);
+        gui_unlock();
+        return true;
+    }
     if (v) { Pt o, s; Surf *t = NULL; Rgn vis = { 0 }; if (win_target((u32)hwnd, false, &t, &o, &s, &vis)) { *w = s.x; *h = s.y; } else *w = *h = 0; rgn_free(&vis); }
     gui_unlock();
     return v != NULL;
@@ -1102,6 +1193,7 @@ static void free_win(Win *w) { // giữ khoá; w đã rời danh sách
     if (active == w) active = NULL;
     if (w->pub) ban_drop(w->h), free(w->pub), w->pub = NULL;
     surf_unref(w->surf); w->surf = NULL;
+    surf_unref(w->early_frame); w->early_frame = NULL;
     rgn_free(&w->shape);
     free(w->title); w->title = NULL;
     free(w->extra); w->extra = NULL;
@@ -2077,12 +2169,22 @@ API(user32_GetWindow) {
 }
 API(user32_GetWindowThreadProcessId) { BanWin b; if (far_win(arg(c, 0), &b)) { if (P(u32, 1)) *P(u32, 1) = b.pid; return b.tid; } gui_lock(); Win *w = win_get(arg(c, 0)); u32 tid = w ? w->q->tid : 0, *pid = P(u32, 1); gui_unlock(); if (pid) *pid = tid ? *(u32 *)(void *)(self->teb + TEB_PID) : 0; return tid; }
 API(user32_SetParent) {
+    if (ban_foreign(arg(c,0))) {
+        u32 old=0;
+        gui_lock();
+        ban_sync();
+        bool bound=ban_bind_visual(U32(0),U32(1),&old);
+        gui_unlock();
+        history_graphics(bound ? "parent_bound" : "parent_unbound",U32(0));
+        if (bound) return old ? old : DESKTOP;
+    }
+    if (ban_foreign(arg(c,1))) history_graphics("parent_remote_target",U32(1));
     gui_lock();
     Win *w = win_get(arg(c, 0)), *p = win_get(arg(c, 1));
     u64 old = 0;
     bool loop = false;
     for (Win *a = p; a; a = a->parent) loop |= a == w;
-    if (w && !loop) { old = w->parent ? w->parent->h : DESKTOP; unlink_win(w); w->parent = p; w->owner = NULL; link_win(w, 0); surf_unref(w->surf); w->surf = NULL; changed(); if (w->style & WS_VISIBLE) invalidate_all(w); }
+    if (w && !loop) { old = w->parent ? w->parent->h : DESKTOP; if (w->pub) { ban_drop(w->h); free(w->pub); w->pub = NULL; } unlink_win(w); w->parent = p; w->owner = NULL; link_win(w, 0); surf_unref(w->surf); w->surf = NULL; changed(); if (w->style & WS_VISIBLE) invalidate_all(w); }
     gui_unlock();
     return old;
 }
@@ -2325,6 +2427,7 @@ static u64 get_dc(u32 h, bool whole) {
     u64 dc = 0;
     if (w && !whole && w->cls && w->cls->style & 0x60) dc = w->owndc ? w->owndc : (w->owndc = gdi_window_dc(h, false, NULL)); // CS_OWNDC, CS_CLASSDC
     else if (w || !h) dc = gdi_window_dc(h, whole, NULL);
+    else { BanWin remote; if (far_win(h, &remote)) dc = gdi_window_dc(h, whole, NULL); }
     gui_unlock();
     return dc;
 }
@@ -2340,7 +2443,7 @@ API(user32_GetDC) { u64 d = get_dc(U32(0), false); if (!d) set_err(c, 1400); ret
 API(user32_GetWindowDC) { return get_dc(U32(0), true); }
 API(user32_GetDCEx) { return get_dc(U32(0), U32(2) & 1); }
 API(user32_ReleaseDC) { close_dc(arg(c, 1)); return 1; }
-API(user32_WindowFromDC) { return gdi_dc_window(arg(c, 0)); }
+API(user32_WindowFromDC) { return gdi_window_from_dc(arg(c, 0), DESKTOP); }
 
 static u64 begin_paint(u32 h, Paint *p) {
     gui_lock();

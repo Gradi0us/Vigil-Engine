@@ -130,6 +130,11 @@ static ExIo *ex_ios; static pthread_mutex_t ex_mu = PTHREAD_MUTEX_INITIALIZER; s
 static bool ex_finish(u64 ov, u32 err, u32 n) { // trả true nếu yêu cầu này báo bằng hàm hoàn tất
     if (!atomic_load(&ex_count)) return false;
     ExIo *hit = NULL; LOCK(ex_mu); for (ExIo **p = &ex_ios; *p; p = &(*p)->next) if ((*p)->ov == ov) { hit = *p; *p = hit->next; atomic_fetch_sub(&ex_count, 1); break; } UNLOCK(ex_mu); if (!hit) return false;
+    if (main_module && strstr(main_module->name, "setup") && getenv("VIGIL_HISTORY")) {
+        static _Atomic u32 rows;
+        if (atomic_fetch_add_explicit(&rows, 1, memory_order_relaxed) < 160)
+            fprintf(stderr, "[R1823] completion error=%u bytes=%u\n", err, n);
+    }
     thread_queue_apc(hit->thread, hit->fn, 3, (u64[]){ err, n, ov }); obj_put(hit->thread); free(hit); return true;
 }
 static u64 rw_ex(Cpu *c, bool wr) {
@@ -544,10 +549,15 @@ F(NtCompareObjects) { return WIN("CompareObjectHandles", arg(c, 0), arg(c, 1)) ?
 F(NtOpenProcess) { u64 *id = P(u64, 3); if (!id) return NTS_PARAM; u64 h = WIN("OpenProcess", U32(1), 0, (u32)id[0]); if (!h) return get_err(c) == E_PARAM ? 0xC000000Bu : to_status(get_err(c)); *P(u64, 0) = h; return 0; }
 F(NtQueryObject) { // 0 cơ bản, 1 tên, 2 loại, 4 cờ
     Obj *o = NULL; u32 cls = U32(1), cap = U32(3), n; u8 b[1200] = { 0 }; u64 at = arg(c, 2); if (cls != 3 && !(o = handle_get(arg(c, 0), OBJ_ANY))) return NTS_HANDLE; int t = o ? o->type : 0; char host[PMAX] = "";
+    if (t == OBJ_SHARED) {
+        extern int guest_sync_type(const Obj *);
+        t = guest_sync_type(o);
+    }
+    u32 granted = o ? mapping_rights(arg(c, 0), o) : 0;
     if (o && t == OBJ_FILE && ((File *)o)->host) snprintf(host, sizeof host, "%s", ((File *)o)->host);
     obj_put(o);
     static const char *const kind[] = { [OBJ_FILE] = "File", [OBJ_MAPPING] = "Section", [OBJ_EVENT] = "Event", [OBJ_MUTEX] = "Mutant", [OBJ_SEMAPHORE] = "Semaphore", [OBJ_THREAD] = "Thread", [OBJ_PROCESS] = "Process", [OBJ_TIMER] = "Timer", [OBJ_KEY] = "Key", [OBJ_OTHER] = "Token" };
-    if (cls == 0) { n = 56; *(u32 *)(b + 4) = 0x1fffff; *(u32 *)(b + 8) = 2; *(u32 *)(b + 12) = 1; }
+    if (cls == 0) { n = 56; *(u32 *)(b + 4) = granted == ~0u || arg(c,0) >= ~1ull ? 0x1fffff : granted; *(u32 *)(b + 8) = 2; *(u32 *)(b + 12) = 1; }
     else if (cls == 1) { char p[PMAX], q[PMAX + 40] = ""; if (*host) { path_win(host, p, sizeof p); snprintf(q, sizeof q, "\\Device\\HarddiskVolume%d%s", p[0] == 'C' ? 1 : 2, p + 2); } u32 k = (u32)a2w(q, -1, (u16 *)(b + 16), 590) * 2; n = k ? 18 + k : 16; if (k) *(UStr *)(void *)b = (UStr){ (u16)k, (u16)(k + 2), 0, at + 16 }; }
     else if (cls == 2) { const char *s = t > 0 && t <= OBJ_OTHER && kind[t] ? kind[t] : "File"; u32 k = (u32)a2w(s, -1, (u16 *)(b + 104), 40) * 2; *(UStr *)(void *)b = (UStr){ (u16)k, (u16)(k + 2), 0, at + 104 }; n = 104 + k + 2; }
     else if (cls == 4) { u32 fl = 0; WIN("GetHandleInformation", arg(c, 0), (u64)&fl); b[0] = fl & 1; b[1] = fl >> 1 & 1; n = 2; }

@@ -36,7 +36,8 @@ pub struct Pe<'a> {
     clr: bool,
     headers: u32,
     sections: Vec<u8>,
-    dirs: [(u32, u32); 3],
+    dirs: [(u32, u32); 14],
+    image_base: u64,
     pub dll: bool,
 }
 impl<'a> Pe<'a> {
@@ -60,7 +61,7 @@ impl<'a> Pe<'a> {
             0x20b => (64, 112),
             _ => return Err(BAD),
         };
-        let mut dirs = [(0, 0); 3];
+        let mut dirs = [(0, 0); 14];
         let num = long(&opt, start - 4)? as usize;
         ensure(num <= (size - start) / 8)?;
         for (i, d) in dirs.iter_mut().enumerate().take(num) {
@@ -82,6 +83,9 @@ impl<'a> Pe<'a> {
             headers,
             sections,
             dirs,
+            image_base: if bits == 32 { long(&opt, 28)? as u64 } else {
+                u64::from_le_bytes(opt[24..32].try_into().map_err(|_| BAD)?)
+            },
             dll: word(&coff, 22)? & 0x2000 != 0,
         })
     }
@@ -110,19 +114,31 @@ impl<'a> Pe<'a> {
         Ok(v)
     }
     pub fn imports(&self) -> R<Vec<String>> {
-        let (base, len) = self.dirs[1];
+        self.import_names(false)
+    }
+    fn import_names(&self, delayed: bool) -> R<Vec<String>> {
+        let (base, len) = self.dirs[if delayed { 13 } else { 1 }];
+        let stride = if delayed { 32 } else { 20 };
         let mut out = vec![];
         if base == 0 {
             return Ok(out);
         }
         let mut total = 0;
-        for i in 0..=(len / 20).min(512).saturating_sub(1) {
-            ensure(len >= 20)?;
-            let b = self.bytes(base.checked_add(i * 20).ok_or(BAD)?, 20)?;
+        for i in 0..=(len / stride).min(512).saturating_sub(1) {
+            ensure(len >= stride)?;
+            let b = self.bytes(base.checked_add(i * stride).ok_or(BAD)?, stride as usize)?;
             if b.iter().all(|&x| x == 0) {
                 return Ok(out);
             }
-            let r = long(&b, 12)?;
+            let mut r = long(&b, if delayed { 4 } else { 12 })?;
+            if delayed {
+                let attrs = long(&b, 0)?;
+                ensure(attrs <= 1)?;
+                if attrs == 0 {
+                    r = (r as u64).checked_sub(self.image_base).ok_or(BAD)?
+                        .try_into().map_err(|_| BAD)?;
+                }
+            }
             ensure(r != 0)?;
             let off = self.offset(r, 1)?;
             let n = (self.len - off).min(256) as usize;
@@ -203,8 +219,13 @@ impl<'a> Pe<'a> {
             .map(|x| quote(&x))
             .collect::<Vec<_>>()
             .join(",");
+        let delayed = match self.import_names(true) {
+            Ok(v) if v.is_empty() => String::new(),
+            Ok(v) => format!(r#","delayed":[{}]"#, v.iter().map(|x| quote(x)).collect::<Vec<_>>().join(",")),
+            Err(_) => r#","invalidDelayImports":true"#.to_owned(),
+        };
         Ok(format!(
-            r#"{{"name":{},"version":{},"bits":{},"imports":[{}]{}{}}}"#,
+            r#"{{"name":{},"version":{},"bits":{},"imports":[{}]{delayed}{}{}}}"#,
             quote(name),
             quote(&self.version()?),
             self.bits,

@@ -591,7 +591,92 @@ enum { OIDS = sizeof oids / sizeof *oids };
 F(CertAlgIdToOID) { for (int i = 0; i < OIDS; i++) if (oids[i].id == U32(0)) return (u64)oids[i].oid; return 0; } F(CertOIDToAlgId) { for (int i = 0; i < OIDS && P(char, 0); i++) if (!strcmp(oids[i].oid, P(char, 0))) return oids[i].id; return 0; }
 F(CryptFindOIDInfo) { static u8 out[OIDS][56]; static u16 names[OIDS][24]; for (int i = 0; i < OIDS; i++) { char t[64] = ""; if (U32(0) == 2) w2a(P(u16, 1), -1, t, sizeof t); bool hit = U32(0) == 1 ? !strcmp(P(char, 1), oids[i].oid) : U32(0) == 2 ? !strcasecmp(t, oids[i].name) : U32(0) == 3 && *P(u32, 1) == oids[i].id; if (!hit || (U32(2) & 0xffff && (U32(2) & 0xffff) != oids[i].group)) continue; a2w(oids[i].name, -1, names[i], 24); *(u32 *)out[i] = 56; *(u64 *)(out[i] + 8) = (u64)oids[i].oid; *(u64 *)(out[i] + 16) = (u64)names[i]; *(u32 *)(out[i] + 24) = oids[i].group; *(u32 *)(out[i] + 28) = oids[i].id; return (u64)out[i]; } return 0; }
 F(CertGetPublicKeyLength) { Blob *k = (Blob *)(P(u8, 1) + 24); u8 *p = k->p; if (k->n < 9 || p[0] != 0x30) return k->n > 1 && p[0] == 4 ? (k->n - 1) / 2 * 8 : 0; u32 at = p[1] & 0x80 ? 2 + (p[1] & 127) : 2; if (at + 4 > k->n || p[at] != 2) return 0; u32 n = p[at + 1]; if (n & 0x80) { u32 m = n & 127; n = 0; if (at + 2 + m > k->n) return 0; for (u32 i = 0; i < m; i++) n = n << 8 | p[at + 2 + i]; at += m; } if (at + 2 < k->n && !p[at + 2]) n--; return n * 8; } // DER: SEQUENCE { INTEGER n, INTEGER e }
-F(CryptInitOIDFunctionSet) { return (u64)proc_alloc(16, true); } F(CryptGetOIDFunctionAddress) { return fail(c, 2); } F(CryptFreeOIDFunctionAddress) { return 1; } F(CryptRegisterOIDFunction) { return 1; } F(CryptUnregisterOIDFunction) { return 1; } F(CryptEnumOIDInfo) { return 1; } F(CertFindCTLInStore) { return fail(c, 0x80092004u); } F(CertEnumCTLsInStore) { return fail(c, 0x80092004u); } F(CertFindCRLInStore) { return fail(c, 0x80092004u); } F(CertFreeCRLContext) { return 1; } F(CertFreeCTLContext) { return 1; }
+// Process-local OID callbacks belong to the guest, never call them as host functions.
+typedef struct OidEntry {
+    struct OidEntry *next;
+    u64 id, fn;
+    u32 encoding, refs;
+} OidEntry;
+typedef struct OidSet {
+    struct OidSet *next;
+    OidEntry *entries;
+    char name[];
+} OidSet;
+static pthread_mutex_t oid_lock = PTHREAD_MUTEX_INITIALIZER;
+static OidSet *oid_sets;
+static OidSet *oid_set(const char *name) {
+    for (OidSet *s = oid_sets; s; s = s->next)
+        if (!strcasecmp(s->name, name)) return s;
+    OidSet *s = calloc(1, sizeof(*s) + strlen(name) + 1);
+    if (s) { strcpy(s->name, name); s->next = oid_sets; oid_sets = s; }
+    return s;
+}
+F(CryptInitOIDFunctionSet) {
+    const char *name = (const char *)arg(c, 0);
+    if (!name || !*name) return fail(c, 87);
+    pthread_mutex_lock(&oid_lock);
+    OidSet *s = oid_set(name);
+    pthread_mutex_unlock(&oid_lock);
+    return s ? (u64)s : fail(c, 8);
+}
+F(CryptInstallOIDFunctionAddress) {
+    const char *name = (const char *)arg(c, 2);
+    const u64 *pairs = (const u64 *)arg(c, 4);
+    u32 n = (u32)arg(c, 3), flags = (u32)arg(c, 5);
+    if (!name || !*name || !pairs || !n || n > 4096 || flags > 1) return fail(c, 87);
+    for (u32 i = 0; i < n; i++) if (!pairs[i*2] || !pairs[i*2+1]) return fail(c, 87);
+    OidEntry *list = calloc(n, sizeof(*list));
+    if (!list) return fail(c, 8);
+    u32 i = 0;
+    for (; i < n; i++) {
+        u64 key = pairs[i*2];
+        list[i].id = key <= 65535 ? key : (u64)strdup((const char *)key);
+        if (!list[i].id) break;
+        list[i].fn = pairs[i*2+1];
+        list[i].encoding = (u32)arg(c, 1);
+        if (i) list[i-1].next = list+i;
+    }
+    pthread_mutex_lock(&oid_lock);
+    OidSet *s = i == n ? oid_set(name) : NULL;
+    if (s) {
+        OidEntry **at = &s->entries;
+        if (!flags) while (*at) at = &(*at)->next;
+        list[n-1].next = *at;
+        *at = list;
+    }
+    pthread_mutex_unlock(&oid_lock);
+    if (s) return 1;
+    while (i) { i--; if (list[i].id > 65535) free((void *)list[i].id); }
+    free(list);
+    return fail(c, 8);
+}
+F(CryptGetOIDFunctionAddress) {
+    u64 key = arg(c, 2), *fn = (u64 *)arg(c, 4), *ref = (u64 *)arg(c, 5);
+    if (!key || !fn || !ref) return fail(c, 87);
+    *fn = *ref = 0;
+    pthread_mutex_lock(&oid_lock);
+    OidSet *s = oid_sets;
+    while (s && (u64)s != arg(c, 0)) s = s->next;
+    for (OidEntry *e = s ? s->entries : NULL; e; e = e->next) {
+        if (e->encoding != (u32)arg(c, 1)) continue;
+        if (key == e->id || (key > 65535 && e->id > 65535 && !strcmp((char *)key, (char *)e->id))) {
+            *fn = e->fn; *ref = (u64)e; e->refs++; break;
+        }
+    }
+    pthread_mutex_unlock(&oid_lock);
+    return *fn ? 1 : fail(c, s ? 2 : 6);
+}
+F(CryptFreeOIDFunctionAddress) {
+    pthread_mutex_lock(&oid_lock);
+    for (OidSet *s = oid_sets; s; s = s->next)
+        for (OidEntry *e = s->entries; e; e = e->next)
+            if ((u64)e == arg(c, 0) && e->refs) {
+                e->refs--; pthread_mutex_unlock(&oid_lock); return 1;
+            }
+    pthread_mutex_unlock(&oid_lock);
+    return fail(c, 6);
+}
+F(CryptRegisterOIDFunction) { return 1; } F(CryptUnregisterOIDFunction) { return 1; } F(CryptEnumOIDInfo) { return 1; } F(CertFindCTLInStore) { return fail(c, 0x80092004u); } F(CertEnumCTLsInStore) { return fail(c, 0x80092004u); } F(CertFindCRLInStore) { return fail(c, 0x80092004u); } F(CertFreeCRLContext) { return 1; } F(CertFreeCTLContext) { return 1; }
 enum { NTE_NOPROV = 0x80090030u, NTE_NOKEY = 0x80090016u, NTE_BADH = 0x80090026u, NTE_NOSUP = 0x80090029u };
 F(NCryptOpenStorageProvider) { char n[128] = "Microsoft Software Key Storage Provider"; if (P(u16, 1)) w2a(P(u16, 1), -1, n, sizeof n); if (strcmp(n, "Microsoft Software Key Storage Provider")) return NTE_NOPROV; u32 *p = proc_alloc(16, true); p[0] = 0x4E435256; *P(u64, 0) = (u64)p; return 0; } // không có TPM, không có thẻ thông minh
 F(NCryptFreeObject) { u32 *p = P(u32, 0); if (!p || p[0] != 0x4E435256) return NTE_BADH; p[0] = 0; proc_free(p); return 0; } F(NCryptOpenKey) { return NTE_NOKEY; } F(NCryptCreatePersistedKey) { return NTE_NOSUP; } F(NCryptIsKeyHandle) { return 0; } F(NCryptFreeBuffer) { proc_free(P(void, 0)); return 0; } F(NCryptIsAlgSupported) { return NTE_NOSUP; } F(NCryptEnumKeys) { return 0x8009002Au; } F(NCryptImportKey) { return NTE_NOSUP; } F(NCryptGetProperty) { return NTE_NOSUP; } F(NCryptSetProperty) { return NTE_NOSUP; } F(NCryptDeleteKey) { return NTE_BADH; } F(NCryptFinalizeKey) { return NTE_BADH; } F(NCryptSignHash) { return NTE_BADH; } F(NCryptVerifySignature) { return NTE_BADH; } F(NCryptExportKey) { return NTE_BADH; } F(NCryptEncrypt) { return NTE_BADH; } F(NCryptDecrypt) { return NTE_BADH; } F(NCryptSecretAgreement) { return NTE_BADH; } F(NCryptDeriveKey) { return NTE_BADH; }
@@ -793,7 +878,7 @@ const Api api_nhan[] = {
     T("crypt32", CertFindCTLInStore) T("crypt32", CertFindExtension) T("crypt32", CertFindRDNAttr) T("crypt32", CertFreeCRLContext) T("crypt32", CertFreeCTLContext)
     T("crypt32", CertFreeCertificateChainEngine) T("crypt32", CertGetPublicKeyLength) T("crypt32", CertIsWeakHash) T("crypt32", CertOIDToAlgId) T("crypt32", CertResyncCertificateChainEngine)
     T("crypt32", CertVerifyTimeValidity) T("crypt32", CertVerifyValidityNesting) T("crypt32", CryptEnumOIDInfo) T("crypt32", CryptFindOIDInfo) T("crypt32", CryptFreeOIDFunctionAddress)
-    T("crypt32", CryptGetDefaultProviderA) T("crypt32", CryptGetDefaultProviderW) T("crypt32", CryptGetOIDFunctionAddress) T("crypt32", CryptInitOIDFunctionSet) T("crypt32", CryptMemAlloc)
+    T("crypt32", CryptGetDefaultProviderA) T("crypt32", CryptGetDefaultProviderW) T("crypt32", CryptGetOIDFunctionAddress) T("crypt32", CryptInstallOIDFunctionAddress) T("crypt32", CryptInitOIDFunctionSet) T("crypt32", CryptMemAlloc)
     T("crypt32", CryptMemFree) T("crypt32", CryptMemRealloc) T("crypt32", CryptRegisterOIDFunction) T("crypt32", CryptUnregisterOIDFunction) T("ncrypt", NCryptCreatePersistedKey)
     T("ncrypt", NCryptDecrypt) T("ncrypt", NCryptDeleteKey) T("ncrypt", NCryptDeriveKey) T("ncrypt", NCryptEncrypt) T("ncrypt", NCryptEnumKeys) T("ncrypt", NCryptEnumStorageProviders)
     T("ncrypt", NCryptExportKey) T("ncrypt", NCryptFinalizeKey) T("ncrypt", NCryptFreeBuffer) T("ncrypt", NCryptFreeObject) T("ncrypt", NCryptGetProperty) T("ncrypt", NCryptImportKey)

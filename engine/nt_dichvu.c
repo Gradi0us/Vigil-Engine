@@ -475,7 +475,7 @@ AW(OpenSCManager) {
     if (m && !strncmp(m,"\\\\",2)) m += 2;
     if (m && *m && strcmp(m,".") && svc_compare(m,"VIGIL") && svc_compare(m,"localhost")) return fail(c,1722);
     if ((arg(c,0) && !machine) || (arg(c,1) && !db)) return fail(c,87);
-    if (db && *db && svc_compare(db,"ServicesActive")) return fail(c,1065);
+    if (db && svc_compare(db,"ServicesActive")) return fail(c,123);
     pthread_once(&trigger_once,init_triggers);
     return make_handle(c,NULL,U32(2));
 }
@@ -517,7 +517,9 @@ static bool valid(const char *name) {
 AW(OpenService) {
     REQUIRE(0,CONNECT);
     STRING(name,text(P(void,1),w,false));
-    if (!valid(name)) return fail(c,123);
+    if (!name || !*name) return fail(c,123);
+    if (a2w(name,-1,NULL,0)>256) return fail(c,1783); // RPC_X_BAD_STUB_DATA
+    if (strpbrk(name,"/\\")) return fail(c,123);
     GUARD;
     Slot *s = lookup(name,guard,false);
     if (s && s->deleted) return fail(c,1072);
@@ -921,7 +923,7 @@ static u64 enumerate(Cpu *c, bool w, bool ex, bool dependent) {
     u32 cap = base ? U32(i+1) : 0, *bytes = P(u32,i+2), *count = P(u32,i+3);
     u32 *resume = dependent ? NULL : P(u32,i+4);
     if (ex && U32(1)) return fail(c,124);
-    if (!bytes || !count || !state || state>3 || !type) return fail(c,87);
+    if (!bytes || !count || !state || state>3 || !type || (!dependent && (type & ~0x3ffu))) return fail(c,87);
     STRING(group,ex ? text(P(void,i+5),w,false) : NULL);
     GUARD;
     STRING(names,all_names());
@@ -1023,6 +1025,11 @@ static u32 start(Cpu *c, const char *name, Parent *path, bool w, i64 until, bool
         refresh(s);
         changed();
         return 0;
+    }
+    // Count actual SCM driver requests, including failed attempts, not device opens.
+    if (type & 3) {
+        opt_count(OPT_DRIVER, 0);
+        log_api("SCM driver start requested, type=%u enabled=%d", (unsigned)type, opt_on(OPT_DRIVER));
     }
     if (type & 3 && !opt_on(OPT_DRIVER)) return unsupported("driver nhân",50);
     if (s && s->status.pid) return path && s->status.state==RUNNING ? 0 : 1056;

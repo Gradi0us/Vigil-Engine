@@ -1,0 +1,8 @@
+#define XML_GE 0
+#define XML_CONTEXT_BYTES 1024
+#define XML_DEV_URANDOM 1
+#define BYTEORDER 1234
+#define HAVE_MEMMOVE 1
+#define HAVE_STDINT_H 1
+#define HAVE_UNISTD_H 1
+#define HAVE_FCNTL_H 1

@@ -60,14 +60,15 @@ android {
         applicationId = "com.vigil.engine"        // tên riêng: cài song song, không đụng app Vigil PC
         minSdk = 29                               // dưới Android 10, mỗi biến __thread là một lời gọi hàm có thể cấp bộ nhớ, không dùng được trong signal handler
         targetSdk = (providers.gradleProperty("vigilTarget").orNull ?: "34").toInt() // 34: từ 35 máy ép tràn viền mọi màn hình, chưa cần cho bản cài tay
-        versionCode = 510
-        versionName = "1.0"
+        versionCode = 577
+        versionName = "R18.47-preview"
         ndk { abiFilters += "arm64-v8a" }
         externalNativeBuild { cmake { targets += listOf("vigilengine", "vigilrun", "vigil-probe", "vigilnpu"); arguments += "-DANDROID_STL=none" } }
     }
     externalNativeBuild { cmake { path = file("CMakeLists.txt"); version = "3.22.1" } }
     packaging { jniLibs { useLegacyPackaging = true } } // giải nén ra nativeLibraryDir: Android chỉ cho chạy chương trình nằm ở đó
     androidResources { noCompress += "exe" }
+    sourceSets.getByName("debug").assets.srcDir(file("build/qa186"))
     sourceSets.getByName("main").jniLibs.srcDir(nativeRoot)
     for (variant in listOf("engine", "pcDebug")) {
         sourceSets.maybeCreate(variant).apply {
