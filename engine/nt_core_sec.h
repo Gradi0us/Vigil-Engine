@@ -346,7 +346,10 @@ static bool trustee_sid(const Explicit *e, bool w, Sid *o) { // form: 0 SID, 1 t
     const char *e2 = sid_parse(n, o); return e2 && !*e2;
 }
 AW(SetEntriesInAcl) { // (số, mục, acl cũ, **acl mới): cấm đứng trước, cho đứng sau, SET và REVOKE bỏ mục cũ của cùng người
+    if (!arg(c, 3) || (U32(0) && !arg(c, 1))) return 87;
+    if (U32(0) > 65536) return 1344;
     u32 n = U32(0); const Explicit *e = P(Explicit, 1); Acl *old = P(Acl, 2); u8 *b = calloc(1, 65536); u32 at = 8, cnt = 0; Sid *who = calloc(n + 1, sizeof *who); u32 err = 0;
+    if (!b || !who) { free(b); free(who); return 8; }
     for (u32 i = 0; i < n && !err; i++) if (!trustee_sid(&e[i], w, &who[i])) err = 1332;
     for (int pass = 0; pass < 2 && !err; pass++) {
         for (u32 i = 0; i < n; i++) if ((e[i].mode == 3) == !pass && (e[i].mode == 1 || e[i].mode == 2 || e[i].mode == 3)) { u32 z = 8 + sid_len(&who[i]); if (at + z > 65000) { err = 1344; break; } b[at] = !pass; b[at + 1] = (u8)e[i].inherit; b[at + 2] = (u8)z; memcpy(b + at + 4, &e[i].mask, 4); memcpy(b + at + 8, &who[i], z - 8); at += z; cnt++; }

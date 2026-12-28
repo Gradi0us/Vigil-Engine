@@ -22,6 +22,17 @@ int main(int argc,char **argv){
  CHECK(!MsiEnumRelatedProductsA(UP,0,0,code)&&!strcmp(code,GUID_A));
  CHECK(MsiEnumRelatedProductsA(UP,0,1,code)==259);
  CHECK(MsiEnumRelatedProductsA(UP,1,0,code)==87);
+ CHECK(MsiSourceListAddSourceExA(GUID_A,NULL,MSIINSTALLCONTEXT_MACHINE,MSISOURCETYPE_NETWORK,NULL,0)==87);
+ CHECK(MsiSourceListAddSourceExA(GUID_B,NULL,MSIINSTALLCONTEXT_MACHINE,MSISOURCETYPE_NETWORK,"C:\\src",0)==1605);
+ CHECK(!MsiSourceListAddSourceExA(GUID_A,NULL,MSIINSTALLCONTEXT_MACHINE,MSISOURCETYPE_NETWORK,"C:\\src",0));
+ CHECK(!MsiSourceListAddSourceExA(GUID_A,NULL,MSIINSTALLCONTEXT_MACHINE,MSISOURCETYPE_NETWORK,"C:\\src\\",0));
+ HKEY key;
+ CHECK(!RegOpenKeyExA(HKEY_LOCAL_MACHINE,INDEX "Products\\" GUID_A "\\SourceList\\Net",0,KEY_READ|KEY_WOW64_64KEY,&key));
+ CHECK(!RegQueryValueExA(key,"1",NULL,NULL,(BYTE*)val,&n)&&!strcmp(val,"C:\\src\\"));
+ n=sizeof val;
+ CHECK(RegQueryValueExA(key,"2",NULL,NULL,(BYTE*)val,&n)==ERROR_FILE_NOT_FOUND);
+ RegCloseKey(key);
+ n=sizeof val;
  CHECK(!MsiGetProductInfoExA(GUID_A,NULL,MSIINSTALLCONTEXT_MACHINE,"VersionString",val,&n)&&!strcmp(val,"14.38.33130"));
  CHECK(MsiGetProductInfoExA(GUID_B,NULL,MSIINSTALLCONTEXT_MACHINE,"VersionString",val,&n)==1605);
  CHECK(MsiGetProductInfoExA(GUID_A,NULL,MSIINSTALLCONTEXT_USERUNMANAGED,"VersionString",val,&n)==1605);

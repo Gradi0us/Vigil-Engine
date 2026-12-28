@@ -361,7 +361,7 @@ static Session *session(Cpu *c, MHandle *h) {
     set(s, "AdminUser", "1");
     set(s, "Privileged", "1");
     set(s, "WindowsFolder", "C:\\Windows\\");
-    set(s, "SystemFolder", "C:\\Windows\\System32\\");
+    set(s, "SystemFolder", "C:\\Windows\\SysWOW64\\");
     set(s, "System64Folder", "C:\\Windows\\System32\\");
     set(s, "ProgramFilesFolder", "C:\\Program Files (x86)\\");
     set(s, "ProgramFiles64Folder", "C:\\Program Files\\");
@@ -829,7 +829,7 @@ static MBlob cabinet(void *ctx, const char *name) {
         data = ms_file(s->db, join(s, "%s%s", prop(s, "SourceDir"), name));
     return data;
 }
-static u32 install_file(Session *s, const char *id, int seq, int flags, const char *size,const char *version) {
+static u32 install_file_native(Session *s, const char *id, int seq, int flags, const char *size,const char *version) {
     const char *path = file_path(s, id, false);
     if (s->remove)
         return change(s, path, (MBlob){0});
@@ -857,6 +857,16 @@ static u32 install_file(Session *s, const char *id, int seq, int flags, const ch
     if (!b.data || (*size && strtoull(size, NULL, 10) != b.size))
         return 1603;
     return change(s, path, b);
+}
+static u32 install_file(Session *s, const char *id, int seq, int flags, const char *size, const char *version) {
+    // MSI resolves SystemFolder and System64Folder independently of the bootstrapper.
+    Cpu *c = s->cpu;
+    u64 saved = 0;
+    extern bool wow_on __attribute__((weak));
+    bool restore = &wow_on && wow_on && K32("Wow64DisableWow64FsRedirection", (u64)&saved);
+    u32 result = install_file_native(s, id, seq, flags, size, version);
+    if (restore) K32("Wow64RevertWow64FsRedirection", saved);
+    return result;
 }
 static u32 shortcut(Session *s, const char *path, const char *target, const char *args) {
     if (s->remove)
@@ -1674,6 +1684,39 @@ static u32 open_package(Cpu *c, bool w, int k, bool product) {
 AW(MsiOpenPackage) { return open_package(c, w, 1, false); }
 AW(MsiOpenPackageEx) { return open_package(c, w, 2, false); }
 AW(MsiOpenProduct) { return open_package(c, w, 1, true); }
+// Machine products, network/file sources only. Keep the list with the shared MSI index.
+AW(MsiSourceListAddSourceEx) {
+    SARG(code, 0, 128);
+    SARG(source, 4, 4096);
+    if (!guid(code) || arg(c, 1) || U32(2) != 4 || U32(3) != 1 || !source || !*source) return 87;
+    char *cache = product_path(code);
+    if (!cache) return 1605;
+    free(cache);
+    char path[256], value[16], dir[4096];
+    size_t len = strlen(source);
+    if (len + 2 > sizeof dir) return 87;
+    memcpy(dir, source, len);
+    if (dir[len - 1] != '\\') dir[len++] = '\\';
+    dir[len] = 0;
+    snprintf(path, sizeof path, "2 " PRODUCTS "%s\\SourceList\\Net", code);
+    u32 index = 1;
+    for (; index <= 1024; ++index) {
+        snprintf(value, sizeof value, "%u", index);
+        char *old = reg_text_view(path, value, VIEW64);
+        if (!old) break;
+        bool same = EQ(old, dir);
+        free(old);
+        if (same) return 0;
+    }
+    if (index > 1024) return 8;
+    if (U32(5) && U32(5) < index) return 50;
+    u64 key = 0;
+    u32 err = ADV("RegCreateKeyExA", 0x80000002u, (u64)(path + 2), 0, 0, 0, 0x2001f | VIEW64, 0, (u64)&key, 0);
+    if (err) return err;
+    err = ADV("RegSetValueExA", key, (u64)value, 0, 1, (u64)dir, len + 1);
+    ADV("RegCloseKey", key);
+    return err;
+}
 AW(MsiQueryProductState) {
     SARG(code, 0, 128);
     if (!guid(code))
@@ -1873,6 +1916,7 @@ AW(MsiDatabaseApplyTransform) {
 }
 static const Api installer_api[] = {
     MS2(MsiDatabaseApplyTransform)
+    MS2(MsiSourceListAddSourceEx)
     MS2(MsiEnableLog) MS2(MsiGetProductProperty) MS2(MsiQueryFeatureState) MS(MsiSetInternalUI) MS2(MsiInstallProduct)
         MS2(MsiVerifyPackage) MS2(MsiOpenPackage) MS2(MsiOpenPackageEx) MS2(MsiOpenProduct) MS2(MsiQueryProductState)
             MS2(MsiGetProductInfo) MS2(MsiGetProductInfoEx) MS2(MsiEnumRelatedProducts) MS2(MsiReinstallProduct) MS2(MsiConfigureProduct) MS2(MsiConfigureProductEx)

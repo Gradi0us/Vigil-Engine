@@ -461,6 +461,9 @@ static const char *sig_find(const char *name) {
         {"RichEditANSIWndProc","sppipp"},
         {"RtlCopyMemory","sippi"},
         {"SetCPGlobal","sii"},
+        // EXPLICIT_ACCESS is an input array sized by cCountOfExplicitEntries.
+        {"SetEntriesInAclA","siiX4B0pP"},
+        {"SetEntriesInAclW","siiX4B0pP"},
         {"SetIoRingCompletionEvent","sipp"},
         {"SetOaNoCache","si"},
         {"ShutdownTextServices","siU00"},
