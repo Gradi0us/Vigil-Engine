@@ -2,6 +2,7 @@ package com.vigil.engine
 
 import android.content.Context
 import android.hardware.input.InputManager
+import android.os.SystemClock
 import android.text.InputType
 import android.view.InputDevice
 import android.view.KeyEvent
@@ -10,9 +11,7 @@ import android.view.SurfaceView
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
-import kotlin.math.abs
 import kotlin.math.max
-import kotlin.math.roundToInt
 
 /** Mặt vẽ giữ đúng tỉ lệ của màn hình ảo, nhận chạm, chuột và bàn phím mềm. */
 class ScreenView(c: Context, private val wide: Int, private val high: Int, var drag: Boolean = false) : SurfaceView(c), PadView.Mouse {
@@ -52,12 +51,13 @@ class ScreenView(c: Context, private val wide: Int, private val high: Int, var d
     }
     override fun onDetachedFromWindow() {
         input.unregisterInputDeviceListener(devices)
+        cancel()
         releaseHardware()
         super.onDetachedFromWindow()
     }
     override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
         super.onWindowFocusChanged(hasWindowFocus)
-        if (!hasWindowFocus) releaseHardware()
+        if (!hasWindowFocus) { cancel(); releaseHardware() }
     }
     override fun onPointerCaptureChange(hasCapture: Boolean) {
         super.onPointerCaptureChange(hasCapture)
@@ -72,28 +72,55 @@ class ScreenView(c: Context, private val wide: Int, private val high: Int, var d
     }
 
     // ---- ngón tay: toạ độ của khung chứa, tự trừ lề ----
-    private var first = -1; private var second = -1; private var px = 0f; private var py = 0f; private var moved = 0f; private var since = 0L; private var twice = false
+    private var first = -1; private var second = -1; private var twice = false
+    private val camera = CameraDrag(Engine::motion)
+    // Keep rapid taps, virtual buttons and real mouse presses independent.
+    private val tapUp = Array(2) { b -> Runnable { physical.disconnect(Int.MIN_VALUE + b) } }
+    private var touchButtons = 0
+    override fun virtualButton(button: Int, down: Boolean) {
+        val bit = 1 shl button
+        touchButtons = if (down) touchButtons or bit else touchButtons and bit.inv()
+        physical.buttons(Int.MIN_VALUE + 2, touchButtons)
+    }
+    private fun tap(button: Int) {
+        val release = tapUp[button]
+        removeCallbacks(release)
+        release.run()
+        physical.buttons(Int.MIN_VALUE + button, 1 shl button)
+        if (!postDelayed(release, 40L)) release.run()
+    }
     private fun nx(x: Float) = (x - left) / max(1, width); private fun ny(y: Float) = (y - top) / max(1, height)
     override fun down(id: Int, x: Float, y: Float) {
-        if (first < 0) { first = id; px = x; py = y; moved = 0f; since = System.currentTimeMillis(); twice = false; if (!drag) Engine.touch(Engine.DOWN, 0, nx(x), ny(y)) }
+        if (first < 0) {
+            first = id; twice = second >= 0
+            if (drag) camera.start(x, y, SystemClock.uptimeMillis())
+            else Engine.touch(Engine.DOWN, 0, nx(x), ny(y))
+        }
         else if (second < 0) { second = id; twice = true; if (!drag) Engine.touch(Engine.DOWN, 1, nx(x), ny(y)) }
     }
     override fun move(id: Int, x: Float, y: Float) {
         if (!drag) { if (id == first || id == second) Engine.touch(Engine.MOVE, if (id == first) 0 else 1, nx(x), ny(y)); return }
         if (id != first) return
-        val dx = ((x - px) * dragWidth / max(1, width)).roundToInt(); val dy = ((y - py) * dragHeight / max(1, height)).roundToInt()
-        moved += abs(x - px) + abs(y - py)
-        if (dx != 0) px = x
-        if (dy != 0) py = y                  // phần lẻ để dành cho lần sau
-        Engine.motion(dx, dy)
+        camera.motion(x, y, dragWidth.toFloat() / max(1, width), dragHeight.toFloat() / max(1, height))
     }
     override fun up(id: Int, x: Float, y: Float) {
         if (id != first && id != second) return
         if (!drag) Engine.touch(Engine.UP, if (id == first) 0 else 1, nx(x), ny(y))
-        else if (id == first && moved < 24 && System.currentTimeMillis() - since < 250) { val b = if (twice) 1 else 0; Engine.button(b, true); postDelayed({ Engine.button(b, false) }, 40) } // chạm nhanh là bấm; hai ngón là chuột phải
+        else if (id == first) {
+            move(id, x, y) // ACTION_UP may carry the last (or only) movement of a fast swipe.
+            if (camera.isTap(SystemClock.uptimeMillis())) tap(if (twice) 1 else 0)
+        }
         if (id == first) first = -1 else second = -1
     }
-    override fun cancel() { if (first >= 0 || second >= 0) { first = -1; second = -1; Engine.touch(Engine.CANCEL, 0, 0f, 0f) } }
+    override fun cancel() {
+        for (release in tapUp) { removeCallbacks(release); release.run() }
+        touchButtons = 0
+        physical.disconnect(Int.MIN_VALUE + 2)
+        if (first >= 0 || second >= 0) {
+            first = -1; second = -1
+            Engine.touch(Engine.CANCEL, 0, 0f, 0f)
+        }
+    }
 
     // ---- chuột thật ----
     private fun mouseAt(e: MotionEvent) {

@@ -12,13 +12,14 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /** Nút ảo phủ lên màn hình chơi. Ngón nào không chạm nút thì chuyển cho phần chuột. */
-class PadView(c: Context, private val free: Mouse) : View(c) {
+class PadView internal constructor(c: Context, private val free: Mouse, private val player: ControllerState) : View(c) {
     /** Phần nhận những ngón không chạm nút, toạ độ theo cả màn hình. */
     interface Mouse {
         fun down(id: Int, x: Float, y: Float)
         fun move(id: Int, x: Float, y: Float)
         fun up(id: Int, x: Float, y: Float)
         fun cancel()
+        fun virtualButton(button: Int, down: Boolean)
     }
     enum class Mode(private val vi: String, private val en: String) {
         NONE("Không hiện nút", "Off"), PAD("Tay cầm ảo", "Gamepad"), KEYS("Phím và chuột ảo", "Keys & mouse");
@@ -53,7 +54,10 @@ class PadView(c: Context, private val free: Mouse) : View(c) {
     var mode = Mode.NONE
         set(v) { releaseAll(); field = v; visibility = if (v == Mode.NONE) GONE else VISIBLE; invalidate() }
     private val shown get() = when (mode) { Mode.PAD -> pad; Mode.KEYS -> keys; Mode.NONE -> emptyList() }
-    private class Held(val knob: Knob?, var x: Float, var y: Float)
+    private class Held(val knob: Knob?, var x: Float, var y: Float) {
+        var dx = 0f
+        var dy = 0f
+    }
     private val held = SparseArray<Held>()
     private var buttons = 0; private var lt = 0; private var rt = 0; private var lx = 0; private var ly = 0; private var rx = 0; private var ry = 0; private var walking = 0
 
@@ -69,21 +73,24 @@ class PadView(c: Context, private val free: Mouse) : View(c) {
             body.color = if (on != null) Color.argb(110, 90, 170, 255) else Color.argb(50, 0, 0, 0)
             g.drawCircle(x, y, r, body); g.drawCircle(x, y, r, ring)
             if (k.kind <= WASD) {
-                val (dx, dy) = if (on == null) Pair(0f, 0f) else lean(k, on)
+                val dx = on?.dx ?: 0f; val dy = on?.dy ?: 0f
                 body.color = Color.argb(120, 255, 255, 255); g.drawCircle(x + dx * r * .6f, y + dy * r * .6f, r * .4f, body)
             } else { words.textSize = min(r * .8f, r * 2.4f / k.label.length); g.drawText(k.label, x, y + words.textSize * .35f, words) }
         }
     }
     /** Độ nghiêng của cần, -1..1, đã trừ vùng chết ở giữa. */
-    private fun lean(k: Knob, h: Held): Pair<Float, Float> {
-        val r = k.r * height; val dx = (h.x - k.x * width) / r; val dy = (h.y - k.y * height) / r; val d = hypot(dx, dy)
-        if (d < .12f) return Pair(0f, 0f)
-        val s = min(1f, (d - .12f) / .75f) / d
-        return Pair(dx * s, dy * s)
+    private fun lean(k: Knob, h: Held) {
+        val r = k.r * maxOf(1, height)
+        val dx = (h.x - k.x * width) / r; val dy = (h.y - k.y * height) / r
+        val d = hypot(dx, dy)
+        val s = if (!d.isFinite() || d < .12f) 0f else min(1f, (d - .12f) / .75f) / d
+        h.dx = if (s == 0f) 0f else dx * s
+        h.dy = if (s == 0f) 0f else dy * s
     }
     private fun apply(k: Knob, h: Held?) {
         val on = h != null
-        val (dx, dy) = if (h != null && k.kind <= WASD) lean(k, h) else Pair(0f, 0f)
+        if (h != null && k.kind <= WASD) lean(k, h)
+        val dx = h?.dx ?: 0f; val dy = h?.dy ?: 0f
         when (k.kind) {
             STICK_L -> { lx = (dx * 32767).roundToInt(); ly = (-dy * 32767).roundToInt() }
             STICK_R -> { rx = (dx * 32767).roundToInt(); ry = (-dy * 32767).roundToInt() }
@@ -95,13 +102,25 @@ class PadView(c: Context, private val free: Mouse) : View(c) {
             BUTTON -> buttons = if (on) buttons or k.code else buttons and k.code.inv()
             TRIGGER -> if (k.code == 0) lt = if (on) 255 else 0 else rt = if (on) 255 else 0
             KEY -> { Engine.vk(k.code, on); return }
-            MOUSE -> { Engine.button(k.code, on); return }
+            MOUSE -> { free.virtualButton(k.code, on); return }
         }
-        Engine.pad(0, true, buttons, lt, rt, lx, ly, rx, ry)
+        player.overlay(buttons, lt, rt, lx, ly, rx, ry)
+    }
+    private fun owner(k: Knob): Held? {
+        for (i in held.size() - 1 downTo 0) if (held.valueAt(i).knob === k) return held.valueAt(i)
+        return null
     }
     private fun releaseAll() {
-        for (i in 0 until held.size()) held.valueAt(i).knob?.let { apply(it, null) }
-        held.clear(); free.cancel()
+        // Drop all touch axes and buttons in one XInput packet.
+        for (i in held.size() - 1 downTo 0) {
+            val k = held.valueAt(i).knob
+            held.removeAt(i)
+            if (k != null && k.kind >= WASD && k.kind != BUTTON && k.kind != TRIGGER && owner(k) == null)
+                apply(k, null)
+        }
+        buttons = 0; lt = 0; rt = 0; lx = 0; ly = 0; rx = 0; ry = 0
+        player.overlay(0, 0, 0, 0, 0, 0, 0)
+        free.cancel()
     }
     fun drop() { releaseAll(); invalidate() }
 
@@ -110,26 +129,52 @@ class PadView(c: Context, private val free: Mouse) : View(c) {
         if (e.isFromSource(android.view.InputDevice.SOURCE_MOUSE) ||
             e.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE) return false
         val i = e.actionIndex; val id = e.getPointerId(i)
+        var redraw = false
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
                 val x = e.getX(i); val y = e.getY(i)
-                val k = shown.filter { hypot(x - it.x * width, y - it.y * height) <= it.r * height * 1.2f }.minByOrNull { hypot(x - it.x * width, y - it.y * height) }
-                val h = Held(k, x, y); held.put(id, h)
-                if (k != null) apply(k, h) else free.down(id, x, y)
+                var closest: Knob? = null
+                var best = Float.MAX_VALUE
+                for (key in shown) {
+                    val dx = x - key.x * width; val dy = y - key.y * height
+                    val d = dx * dx + dy * dy; val r = key.r * height * 1.2f
+                    if (d <= r * r && d < best) { closest = key; best = d }
+                }
+                val k = closest
+                val h = Held(k, x, y)
+                val first = k != null && owner(k) == null
+                held.put(id, h)
+                if (k == null) free.down(id, x, y)
+                else if (first || k.kind <= WASD && owner(k) === h) {
+                    apply(k, h)
+                    redraw = true
+                }
             }
             MotionEvent.ACTION_MOVE -> for (n in 0 until e.pointerCount) {
                 val h = held.get(e.getPointerId(n)) ?: continue
                 if (h.x == e.getX(n) && h.y == e.getY(n)) continue
                 h.x = e.getX(n); h.y = e.getY(n)
-                if (h.knob == null) free.move(e.getPointerId(n), h.x, h.y) else if (h.knob.kind <= WASD) apply(h.knob, h)
+                if (h.knob == null) free.move(e.getPointerId(n), h.x, h.y)
+                else if (h.knob.kind <= WASD && owner(h.knob) === h) {
+                    apply(h.knob, h)
+                    redraw = true
+                }
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
                 val h = held.get(id); held.remove(id)
-                if (h != null) if (h.knob == null) free.up(id, e.getX(i), e.getY(i)) else apply(h.knob, null)
+                val k = h?.knob
+                if (k != null) {
+                    val remaining = owner(k)
+                    if (remaining == null || k.kind <= WASD) {
+                        apply(k, remaining)
+                        redraw = true
+                    }
+                } else if (h != null) free.up(id, e.getX(i), e.getY(i))
             }
-            MotionEvent.ACTION_CANCEL -> releaseAll()
+            MotionEvent.ACTION_CANCEL -> { releaseAll(); redraw = true }
         }
-        invalidate()
+        // Camera drags and movement within a held button do not change the overlay.
+        if (redraw) invalidate()
         return true
     }
 }

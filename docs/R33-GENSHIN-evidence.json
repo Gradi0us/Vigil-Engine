@@ -1,0 +1,226 @@
+{
+  "sessions": [
+    {
+      "tag": "a2localApi",
+      "mode": "apis",
+      "apk_sha256": "cc8b422e2683a378ac335f58fe3e4bd075f608a53a6d3f9551fda37dd7e1e30a",
+      "exit": "0x000008fd",
+      "public_media": true,
+      "stages": {
+        "top_level_created": 0,
+        "top_level_shown": 0,
+        "dxgi_factory_entered": 0,
+        "graphics_device_entered": 0,
+        "graphics_device_calls": 0,
+        "graphics_device_ok": 0,
+        "output_log_open": 0,
+        "output_log_ok": 0,
+        "dns_ok": 2,
+        "send_positive": 10,
+        "recv_positive": 70,
+        "library_load": 22,
+        "library_load_ok": 22,
+        "file_create_open": 5,
+        "thread_query": 2,
+        "thread_query_ok": 1,
+        "wait_registration": 2,
+        "wait_registration_ok": 2,
+        "environment_query": 67,
+        "environment_found": 0,
+        "scm_open": 0,
+        "nt_load_driver": 0
+      },
+      "sha256": {
+        "a2localApi.evidence.json": "93d76a461b60b29496c1477e2abe6acb1f652ac167f937243bbf1e03b2666766",
+        "a2localApi.log": "96debedeae5fdcaf43586179ee517af7a33e8a06ff02e3e49b817b3343a6c0b9",
+        "a2localApi.control.json": "fae385702c287510ed6b45094cad89e4ff4d43c322a362fa836858e7b5828728",
+        "a2localApi.apis.json": "fd60e52ca67a5d9d0494e64b2a65e9ee6bc4de5eec55b8b5c9824473656a5111"
+      }
+    },
+    {
+      "tag": "a2localFresh",
+      "mode": "apis-fresh",
+      "apk_sha256": "cc8b422e2683a378ac335f58fe3e4bd075f608a53a6d3f9551fda37dd7e1e30a",
+      "exit": "0x000008fd",
+      "public_media": true,
+      "stages": {
+        "top_level_created": 0,
+        "top_level_shown": 0,
+        "dxgi_factory_entered": 0,
+        "graphics_device_entered": 0,
+        "graphics_device_calls": 0,
+        "graphics_device_ok": 0,
+        "output_log_open": 0,
+        "output_log_ok": 0,
+        "dns_ok": 2,
+        "send_positive": 10,
+        "recv_positive": 82,
+        "library_load": 22,
+        "library_load_ok": 22,
+        "file_create_open": 5,
+        "thread_query": 2,
+        "thread_query_ok": 1,
+        "wait_registration": 2,
+        "wait_registration_ok": 2,
+        "environment_query": 67,
+        "environment_found": 0,
+        "scm_open": 0,
+        "nt_load_driver": 0
+      },
+      "sha256": {
+        "a2localFresh.evidence.json": "ffa7b7106ec1af4f9d549a57f70dc5b39f6b44c3940f09eed8fd367bf0215749",
+        "a2localFresh.log": "7ad847fb4ada03c9fbeda3c50d8dd2cf6910e256ccbaafd3f0a54c9ff7da3e9d",
+        "a2localFresh.control.json": "fae385702c287510ed6b45094cad89e4ff4d43c322a362fa836858e7b5828728",
+        "a2localFresh.apis.json": "594c98d0bda500c4fe913ba615bf6eddb15933c5e9652ee38b56ed084edcb0fe"
+      }
+    },
+    {
+      "tag": "a2localNormal",
+      "mode": "off",
+      "apk_sha256": "cc8b422e2683a378ac335f58fe3e4bd075f608a53a6d3f9551fda37dd7e1e30a",
+      "exit": "0x000008fd",
+      "public_media": true,
+      "sha256": {
+        "a2localNormal.evidence.json": "909223a2bf84450ff37c39129e36d97c3c307379550740bf8eb9eb2101a03d66",
+        "a2localNormal.log": "40aad8e96b1641170bc9b2474ad79899a13ddce99c29803d47bacb2fbec58005",
+        "a2localNormal.control.json": "fae385702c287510ed6b45094cad89e4ff4d43c322a362fa836858e7b5828728"
+      }
+    },
+    {
+      "tag": "a2localTrace",
+      "mode": "on",
+      "apk_sha256": "cc8b422e2683a378ac335f58fe3e4bd075f608a53a6d3f9551fda37dd7e1e30a",
+      "exit": "0x000008fd",
+      "public_media": true,
+      "history": {
+        "exit": "0x000008fd",
+        "elapsed_ms": 3634,
+        "last_call": "ExitProcess"
+      },
+      "sha256": {
+        "a2localTrace.evidence.json": "c6a04bfa2d7a5f741e49586085b1b26cec9774d6f55f18da737c5851b00e1c19",
+        "a2localTrace.log": "f73cac1df51e06051025ab1f3245866f759651ca4314896634eda58e1d8775c6",
+        "a2localTrace.control.json": "fae385702c287510ed6b45094cad89e4ff4d43c322a362fa836858e7b5828728"
+      }
+    },
+    {
+      "tag": "b6api",
+      "mode": "apis",
+      "apk_sha256": "a1b79b59be20bc3cace7604f7df195afa05e5e0df6d2819fb0ed43ba55cab0ee",
+      "exit": "0x000008fd",
+      "public_media": null,
+      "stages": {
+        "top_level_created": 0,
+        "top_level_shown": 0,
+        "dxgi_factory_entered": 0,
+        "graphics_device_entered": 0,
+        "graphics_device_calls": 0,
+        "graphics_device_ok": 0,
+        "output_log_open": 0,
+        "output_log_ok": 0,
+        "dns_ok": 2,
+        "send_positive": 10,
+        "recv_positive": 48,
+        "library_load": 22,
+        "library_load_ok": 22,
+        "file_create_open": 5,
+        "thread_query": 2,
+        "thread_query_ok": 1,
+        "wait_registration": 2,
+        "wait_registration_ok": 2,
+        "environment_query": 67,
+        "environment_found": 0,
+        "scm_open": 0,
+        "nt_load_driver": 0
+      },
+      "sha256": {
+        "b6api.evidence.json": "8985e7cc3917d248069dc94789b48ca1d65c1d9d6914b39f6e0d6f57731d2e2b",
+        "b6api.log": "70db4b9b35057f341e1cf4db20dcd101256a434dc65334d0250befb64c6b7a78",
+        "b6api.apis.json": "c193246937ae9c24b03d10dbeed1066e7fe2521e626cc72cf54f5397f448e072"
+      }
+    },
+    {
+      "tag": "b6trace",
+      "mode": "on",
+      "apk_sha256": "a1b79b59be20bc3cace7604f7df195afa05e5e0df6d2819fb0ed43ba55cab0ee",
+      "exit": "0x000008fd",
+      "public_media": null,
+      "history": {
+        "exit": "0x000008fd",
+        "elapsed_ms": 3181,
+        "last_call": "ExitProcess"
+      },
+      "sha256": {
+        "b6trace.evidence.json": "e6c84ea4950bcf717c7482ddc5e1569e4cb027a945f0c6fe0b00a5a9445c8cfe",
+        "b6trace.log": "672a692611dac6aa2feee0e3f08e8650e9028fbc0173b56cc301fa65f0d7d941"
+      }
+    }
+  ],
+  "launches": 6,
+  "public_media_absent_at_boundaries": 0,
+  "subset": {
+    "total": 349,
+    "actual": 349,
+    "matched": 349,
+    "bytes_expected": 1189348417,
+    "extra": 0,
+    "manifest": "bfc45a712f201e3b3af24e4992b05153f11986abece1f969106fee3691e23185",
+    "exe": "c4710d789c15879e99c9239d96ed2b8f78fe4d500bfac5e626e50dc63de8b7dc"
+  },
+  "pc_package": {
+    "manifests": {
+      "pkg_version": "852d80c599c6406ff3e1ffefc66726bdaa61cc8a61a9c54ecc96ac75f83aeda5",
+      "Audio_English(US)_pkg_version": "09bcf49690a98f995078afa02cc11e80e005482f684c1d37c715bd73072ee63d",
+      "beyond_pkg_version": "bdcc230cafb6496702ad2e68f13fe01f1ad291bd4dea0f9320fa6ac07a2405fa"
+    },
+    "expected_files": 8733,
+    "expected_bytes": 162748987393,
+    "groups": {
+      "pkg_version": {
+        "matched": 2870
+      },
+      "Audio_English(US)_pkg_version": {
+        "matched": 180
+      },
+      "beyond_pkg_version": {
+        "matched": 5683
+      }
+    },
+    "totals": {
+      "matched": 8733
+    },
+    "matched_bytes": 162748987393,
+    "finished": true,
+    "ok": true,
+    "elapsed_s": 339.7,
+    "same_manifests": true
+  },
+  "offline_tests": {
+    "total": 33,
+    "passed": 33
+  },
+  "tools_sha256": {
+    "tools/vivo_r21.py": "e43ee7db6c8a3e949cceda1a46496ca89919c46f5f5c1d0c57752df111a995c9",
+    "tools/r33_internal_report.py": "dcf0a58ac704f3af9006a215c84e25c48d3c7edf4da794d148c177d393e59ddb",
+    "tools/r33_pc_manifest.py": "bb598feed20b25a30b2faf28201d5b26a21f6530ad6f18cc5ce2c2e337c63fb9",
+    "tools/test_r33_genshin.py": "b324c31f2e0af7f3937565fdabd524441cd619ae0188e7d2ff2f5f308effbb71",
+    "tools/r32_startup.py": "21c80b3d716cd2d0d630f2563858478d3594341bf1fa2dd1f08e3f01c75d88b0",
+    "tools/verify_otg_manifest.py": "1632c022f55a4f9001a578068937ebd5d141beb087920fa7e894bfbfb2809706"
+  },
+  "builds": {
+    "Engine B6": "a1b79b59be20bc3cace7604f7df195afa05e5e0df6d2819fb0ed43ba55cab0ee",
+    "Engine A2": "cc8b422e2683a378ac335f58fe3e4bd075f608a53a6d3f9551fda37dd7e1e30a",
+    "PC A2": "8fb9a828a7d790a227aeec234e6af6f27ef6feb45ca94a649393d9ad9b51d5d3"
+  },
+  "storage_observations": {
+    "public_media_mounted_during_initial_checks": true,
+    "free_gib_approx": 14,
+    "device_local_subset": true,
+    "no_unplugged_run": true
+  },
+  "notes": [
+    "B6 preflight used a host separator in the link check. A separate Android check found no links.",
+    "A2 verified private game path, internal temp and no removable path in the launch environment.",
+    "Checksums refer to local manifests, not publisher authentication. This subset excludes the bulk asset libraries."
+  ]
+}

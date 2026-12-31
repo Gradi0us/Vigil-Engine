@@ -54,6 +54,7 @@ VIGIL_API int vigil_gaps(float *ms, int cap);           // khoảng cách giữa
 VIGIL_API void vigil_hint(bool on, int64_t frame_ns);   // bật gợi ý hiệu năng, và thời gian mong muốn cho một khung
 VIGIL_API int vigil_hinted(void);                       // số luồng đang được gợi ý; 0 là máy không có hoặc chưa có khung nào
 void vigil_hint_start(void);
+void vigil_metrics_background(bool on);
 void vigil_frame_shown(void);
 
 VIGIL_API void vigil_on_renew(void (*fn)(void *who), void *who); // engine cần mặt vẽ mới cho GPU: app huỷ mặt cũ rồi gọi lại vigil_surface

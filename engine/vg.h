@@ -148,6 +148,8 @@ bool execute32(Cpu *c, const Insn *i, u64 next);      // x86_32.c: false là l�
 void wow_native(Cpu *c, u32 index);                   // nt_wow.c
 u64 wow_call(Cpu *c, u64 fn, int n, const u64 *arg);  // nt_wow.c: guest_call() cho mã 32 bit
 extern u64 stub_low, stub_high;                       // vùng cửa API của run.c: chỉ ở đó F4 mới là O_NATIVE, nơi khác là HLT. Chưa đặt thì mọi F4 là cửa API
+enum { VG_NO_FMA=1, VG_NO_F16C=2, VG_NO_BMI1=4, VG_NO_BMI2=8 };
+extern unsigned vg_cpu_disable;
 extern bool cpu_avx;                                  // interp.c: khai AVX, AVX2, FMA, F16C trong CPUID. VG_AVX=0 tắt
 void decode_init(void);
 bool decode(const u8 *p, u64 rip, Insn *i);           // false và op = O_BAD nếu không hiểu. execute() một O_BAD sẽ báo SIGILL

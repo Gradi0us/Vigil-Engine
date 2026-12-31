@@ -71,17 +71,26 @@ class EnginePanel(private val a: Activity, private val list: LinearLayout, priva
         })
     }
 
-    private fun reset() { Store.setMemory(a, null); Store.setOptics(a, 0, 100); Store.setSharpness(a, 0); Store.setFluid(a, 0); Store.setFlow(a, false); Store.setCompression(a, 0); Store.setOpt(a, "hinh.net", null); Store.setFast(a, false); for (o in opts) Store.setOpt(a, o.name, null); for (o in opts) if (o.name != "ban.chung") apply(o, o.def); again() }
+    private fun reset() { HardwareSettings.reset(a); Store.setMemory(a, null); Store.setOptics(a, 0, 100); Store.setSharpness(a, 0); Store.setFluid(a, 0); Store.setFlow(a, false); Store.setCompression(a, 0); Store.setOpt(a, "hinh.net", null); Store.setFast(a, false); for (o in opts) Store.setOpt(a, o.name, null); for (o in opts) if (o.name != "ban.chung") apply(o, o.def); again() }
 
+    private var environmentSlot = 0
     private fun environment() {
+        val drive = GameDrive(environmentSlot)
+        line(t("Ổ C đang quản lý", "Manage drive C"),
+            t("Chọn PC để xem và cài thành phần Windows. Game giữ lựa chọn riêng.",
+                "Select a PC to manage its Windows components. Game assignments stay unchanged."),
+            choice(GameDrive.SLOTS.map { GameDrive(it).title() }, drive.slot) { index ->
+                environmentSlot = index
+                again()
+            })
         val top = line("Windows 10 · 64-bit · 19045",
             t("Engine khai báo bản này. Mở được chương trình 32-bit và 64-bit. Gói chưa thử có thể không hoạt động.",
               "Version reported by the engine. Runs 32-bit and 64-bit programs. Untested packages may fail."), null)
         val ui = EnvironmentUi(a)
         ui.work({
-            val records = MoiTruong.records(a)
+            val records = MoiTruong.records(a, drive)
             MoiTruong.catalog(a).map { p ->
-                Triple(p, p.detected(a), MoiTruong.owned(a, p, records.optJSONObject(p.id)))
+                Triple(p, p.detected(a, drive), MoiTruong.owned(a, p, records.optJSONObject(p.id), drive))
             }
         }) { rows ->
             if (top.parent !== list) return@work
@@ -97,7 +106,7 @@ class EnginePanel(private val a: Activity, private val list: LinearLayout, priva
                         background = Look.press(dp(12).toFloat(), Look.round(0x24FFFFFF, dp(12).toFloat()))
                         setOnClickListener {
                             val refresh = { if (top.parent === list) again() }
-                            if (owned) ui.remove(pkg, refresh) else ui.install(listOf(pkg)) { refresh() }
+                            if (owned) ui.remove(pkg, drive, refresh) else ui.install(listOf(pkg), drive) { refresh() }
                         }
                     }
                     val use = t(pkg.data.getString("use"), pkg.data.getString("en"))
@@ -209,6 +218,7 @@ class EnginePanel(private val a: Activity, private val list: LinearLayout, priva
             listOf(0, 256, 512, 1024), Store.memory(a, Store.CACHE))
     }
     private fun speed() {
+        HardwareSettings.show(a, list)
         val prefs = Store.prefs(a)
         line(t("Mức chạy", "Performance"), if (Store.fast(a)) t("Nhanh hơn, máy ấm hơn và tốn pin hơn. Không đổi hình.", "Faster, warmer, uses more battery. Same image.") else t("Cân bằng giữa tốc độ, nhiệt và pin.", "Balances speed, heat and battery."),
             choice(listOf(t("Cân bằng", "Balanced"), t("Hiệu năng cao", "High")), if (Store.fast(a)) 1 else 0) { i -> Store.setFast(a, i == 1); for (o in opts) if (o.fast) { Store.setOpt(a, o.name, null); apply(o, normal(o)) }; apply(); again() })

@@ -13,6 +13,42 @@ static void fluid_stop(Swap *s) {
     s->quit = false;
     pthread_mutex_unlock(&s->m);
 }
+static void fluid_program_drop(Swap *s) {
+    FluidProgram *p = &s->fluid_program;
+    Dev *d = s->d;
+    if (p->pipe) d->vkDestroyPipeline(d->h, p->pipe, NULL);
+    if (p->layout) d->vkDestroyPipelineLayout(d->h, p->layout, NULL);
+    if (p->bindings) d->vkDestroyDescriptorSetLayout(d->h, p->bindings, NULL);
+    *p = (FluidProgram){0};
+}
+static bool fluid_program_make(Swap *s) {
+    Dev *d = s->d;
+    FluidProgram *p = &s->fluid_program;
+    if (p->pipe) return true;
+    VkDescriptorSetLayoutBinding bindings[2] = {
+        {0,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,NULL},
+        {1,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,NULL}
+    };
+    VkDescriptorSetLayoutCreateInfo dl = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .bindingCount = 2, .pBindings = bindings };
+    if (d->vkCreateDescriptorSetLayout(d->h, &dl, NULL, &p->bindings)) { p->bindings = 0; return false; }
+    VkPushConstantRange range = { VK_SHADER_STAGE_COMPUTE_BIT,0,16 };
+    VkPipelineLayoutCreateInfo pl = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        .setLayoutCount = 1, .pSetLayouts = &p->bindings, .pushConstantRangeCount = 1, .pPushConstantRanges = &range };
+    if (d->vkCreatePipelineLayout(d->h, &pl, NULL, &p->layout)) { p->layout = 0; return false; }
+    VkShaderModuleCreateInfo sm = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        .codeSize = sizeof fluid_spv, .pCode = fluid_spv };
+    VkShaderModule module;
+    if (d->vkCreateShaderModule(d->h, &sm, NULL, &module)) return false;
+    VkComputePipelineCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .layout = p->layout, .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+        .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = module, .pName = "main" } };
+    VkResult r = d->vkCreateComputePipelines(d->h, d->cache, 1, &ci, NULL, &p->pipe);
+    d->vkDestroyShaderModule(d->h, module, NULL);
+    if (r) { p->pipe = 0; return false; }
+    return true;
+}
+
 static void fluid_destroy(Swap *s) {
     FluidGpu *g = s->fm;
     if (!g) return;
@@ -23,10 +59,7 @@ static void fluid_destroy(Swap *s) {
         if (f->buf) d->vkDestroyBuffer(d->h, f->buf, NULL);
         gpu_free(d, &f->mem);
     }
-    if (g->pipe) d->vkDestroyPipeline(d->h, g->pipe, NULL);
-    if (g->layout) d->vkDestroyPipelineLayout(d->h, g->layout, NULL);
     if (g->pool) d->vkDestroyDescriptorPool(d->h, g->pool, NULL);
-    if (g->bindings) d->vkDestroyDescriptorSetLayout(d->h, g->bindings, NULL);
     if (g->query) d->vkDestroyQueryPool(d->h, g->query, NULL);
     if (g->buf) d->vkDestroyBuffer(d->h, g->buf, NULL);
     gpu_free(d, &g->mem);
@@ -58,19 +91,13 @@ static bool fluid_make(Swap *s, u32 spare) {
     VkBindBufferMemoryInfo bind = { .sType = VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO,
         .buffer = g->buf, .memory = g->mem.mem, .memoryOffset = g->mem.off };
     if (d->vkBindBufferMemory2(d->h, 1, &bind)) return false;
-    VkDescriptorSetLayoutBinding bindings[2] = {
-        {0,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,NULL},
-        {1,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,NULL}
-    };
-    VkDescriptorSetLayoutCreateInfo dl = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-        .bindingCount = 2, .pBindings = bindings };
-    if (d->vkCreateDescriptorSetLayout(d->h, &dl, NULL, &g->bindings)) { g->bindings = 0; return false; }
+    if (!fluid_program_make(s)) return false;
     VkDescriptorPoolSize capacity = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,2*FRAMES};
     VkDescriptorPoolCreateInfo dp = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
         .maxSets = FRAMES, .poolSizeCount = 1, .pPoolSizes = &capacity };
     if (d->vkCreateDescriptorPool(d->h, &dp, NULL, &g->pool)) { g->pool = 0; return false; }
     VkDescriptorSetAllocateInfo alloc = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-        .descriptorPool = g->pool, .descriptorSetCount = 1, .pSetLayouts = &g->bindings };
+        .descriptorPool = g->pool, .descriptorSetCount = 1, .pSetLayouts = &s->fluid_program.bindings };
     VkSemaphoreCreateInfo sem = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
     for (u32 slot=0;slot<FRAMES;slot++) {
         Frame *stats = &g->stats[slot];
@@ -84,20 +111,7 @@ static bool fluid_make(Swap *s, u32 spare) {
             .pBufferInfo = buffers+i };
         d->vkUpdateDescriptorSets(d->h, 2, write, 0, NULL);
     }
-    VkPushConstantRange range = { VK_SHADER_STAGE_COMPUTE_BIT,0,16 };
-    VkPipelineLayoutCreateInfo pl = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-        .setLayoutCount = 1, .pSetLayouts = &g->bindings, .pushConstantRangeCount = 1, .pPushConstantRanges = &range };
-    if (d->vkCreatePipelineLayout(d->h, &pl, NULL, &g->layout)) { g->layout = 0; return false; }
-    VkShaderModuleCreateInfo sm = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-        .codeSize = sizeof fluid_spv, .pCode = fluid_spv };
-    VkShaderModule module;
-    if (d->vkCreateShaderModule(d->h, &sm, NULL, &module)) return false;
-    VkComputePipelineCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-        .layout = g->layout, .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-        .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = module, .pName = "main" } };
-    VkResult r = d->vkCreateComputePipelines(d->h, 0, 1, &ci, NULL, &g->pipe);
-    d->vkDestroyShaderModule(d->h, module, NULL);
-    if (r) return false;
+    // Timestamp slots and descriptors belong to this chain only.
     VkQueryPoolCreateInfo qp = { .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
         .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2*FRAMES };
     if (g->bits && d->vkCreateQueryPool(d->h, &qp, NULL, &g->query)) g->query = 0;
@@ -173,14 +187,14 @@ static void fluid_record(Swap *s, Frame *f, u32 at, Picture area, int interval, 
     if (!j->compute) return;
     d->vkCmdFillBuffer(cmd,g->stats[slot].buf,0,8,0);
     fluid_barrier(d,cmd);
-    d->vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,g->pipe);
-    d->vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,g->layout,0,1,&g->set[slot],0,NULL);
+    d->vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,s->fluid_program.pipe);
+    d->vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,s->fluid_program.layout,0,1,&g->set[slot],0,NULL);
     // Snapshot once. A live settings change must not mix two flow algorithms.
     const u32 base = image_level[IMAGE_FLOW] ? 2 : 0;
     for (u32 pass=0;pass<2;pass++) {
         pc[3]=base+pass;
         u32 step = pass ? 8 : 32;
-        d->vkCmdPushConstants(cmd,g->layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof pc,pc);
+        d->vkCmdPushConstants(cmd,s->fluid_program.layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof pc,pc);
         d->vkCmdDispatch(cmd,(s->cw+step-1)/step,(s->ch+step-1)/step,(pass || base) ? 1 : 2);
         fluid_barrier(d,cmd);
     }
@@ -218,6 +232,7 @@ static bool fluid_present(Swap *s, u32 at, u64 target, bool timed, bool generate
         return false;
     }
     atomic_fetch_add(&fluid_sent,1);
+    if (generated) atomic_fetch_add(&fluid_generated_count,1);
     FluidWindow *out = fluid_window(&s->fluid,now_ns());
     if (out) { ++out->submitted; out->generated += generated; }
     return true;

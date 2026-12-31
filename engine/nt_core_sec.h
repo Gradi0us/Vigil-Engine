@@ -124,7 +124,14 @@ static u32 token_info(Token *t, u32 cls, u64 at, u32 cap, u32 *ret) { // NTSTATU
     else if (cls == 17) { n = 8; *(u32 *)(void *)b = 999; }
     else if (cls == 18) *(u32 *)(void *)b = 1; // TokenElevationTypeDefault
     else if (cls == 19) return 0xC000005Fu; // không có token đi kèm
-    else if (cls == 20) *(u32 *)(void *)b = 1;
+    else if (cls == 20) {
+        // TokenElevation requires an exact ULONG length, even for oversized buffers.
+        if (cap != sizeof(u32)) {
+            if (ret) *ret = sizeof(u32);
+            return 0xC0000004u; // STATUS_INFO_LENGTH_MISMATCH
+        }
+        *(u32 *)(void *)b = 1;
+    }
     else if (cls == 21) *(u32 *)(void *)b = t->restricted;
     else if (cls == 23 || cls == 24 || cls == 26 || cls == 29 || cls == 15 || cls == 32 || cls == 40 || cls == 42) *(u32 *)(void *)b = 0;
     else if (cls == 25) { char l[32]; n = 16; PTR(0); *(u32 *)(void *)(b + 8) = 0x60; snprintf(l, sizeof l, "S-1-16-%u", t->integrity); PUT_SID(sid_make(l)); }

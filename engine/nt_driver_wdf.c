@@ -1,24 +1,24 @@
 // WDFLDR.SYS và khung KMDF 1.x cho driver thuần phần mềm (thiết bị điều khiển, hàng đợi, yêu cầu, bộ nhớ, khóa, hẹn giờ, registry).
 // Dựng trên các hàm nhân của nt_driver_may.c và nt_driver_nhan.c. Số thứ tự hàm và cấu trúc theo tệp tiêu đề WDF công khai của Microsoft (giấy phép MIT).
-// Chưa có: PnP, nguồn điện, bus, USB, DMA, ngắt, WMI, I/O target. Gọi tới thì trả STATUS_NOT_SUPPORTED, hoặc dừng driver nếu hàm đó không trả mã lỗi được.
+// Chưa có: PnP, nguồn điện, bus, USB, DMA, ngắt, WMI, I/O target ngoài tiến trình. Gọi tới thì trả STATUS_NOT_SUPPORTED, hoặc dừng driver nếu hàm đó không trả mã lỗi được.
 #include "nt_driver_may.h"
 #include <unistd.h>
 
 enum { NOT_SUPPORTED = 0xC00000BB, BAD_STATE = 0xC0000184, TOO_SMALL = 0xC0000023, NO_ENTRY = 0x8000001A, FUNCS = 458, COPY_MAX = 440 }; // tới bản 1.13 (440 hàm) driver giữ bản sao của bảng, sau đó chỉ giữ con trỏ
-enum { O_DRIVER = 1, O_DEVICE, O_QUEUE, O_REQUEST, O_FILE, O_MEMORY, O_LOOKASIDE, O_SPIN, O_WAIT, O_TIMER, O_DPC, O_WORK, O_KEY, O_STRING, O_COLLECTION, O_GENERAL };
+enum { O_DRIVER = 1, O_DEVICE, O_QUEUE, O_REQUEST, O_FILE, O_MEMORY, O_LOOKASIDE, O_SPIN, O_WAIT, O_TIMER, O_DPC, O_WORK, O_KEY, O_STRING, O_COLLECTION, O_GENERAL, O_TARGET };
 typedef struct Ctx { struct Ctx *next; u64 type, cleanup, destroy; struct WObj *of; u64 size; u8 data[] __attribute__((aligned(16))); } Ctx;
 typedef struct WObj {
-    u32 magic; u16 kind; bool dead; _Atomic int refs; struct WObj *parent, *child, *next; Ctx *ctx;
+    u32 magic; u16 kind; _Atomic bool dead; _Atomic int refs; struct WObj *parent, *child, *next; Ctx *ctx;
     u32 scope, level; pthread_mutex_t *sync;                       // khóa nối tiếp các hàm gọi lại (NULL: không)
 } WObj;
 typedef struct Device Device; typedef struct Queue Queue; typedef struct Req Req; typedef struct File_ FileObj;
-struct Device { WObj o; u64 wdm; Queue *def, *by[32]; Req *creating; FileObj *files; u64 on_create, on_close, on_cleanup, in_caller; u8 file_attr[0x38], req_attr[0x38]; bool has_file, has_req, named, allow_direct; pthread_mutex_t mu; Device *link; };
-struct Queue { WObj o; Device *dev; int type; bool zero, accept, dispatch; u32 max, owned; u64 on[8], ready, ready_ctx, idle, idle_ctx; int want; Req *head, *tail; pthread_mutex_t mu; pthread_cond_t cv; };
+struct Device { WObj o; u64 wdm, serial; Queue *def, *by[32]; Req *creating; FileObj *files; u64 on_create, on_close, on_cleanup, in_caller; u8 file_attr[0x38], req_attr[0x38]; bool has_file, has_req, named, allow_direct; pthread_mutex_t mu; Device *link; unsigned inbound; bool retire; };
+struct Queue { WObj o; Device *dev; int type; bool zero, accept, dispatch, scheduled; u32 max, owned; u64 on[8], ready, ready_ctx, idle, idle_ctx; int want; Req *head, *tail; pthread_mutex_t mu; pthread_cond_t cv; };
 struct Req { WObj o; u64 irp; Queue *q; Device *dev; Req *next; bool queued, done, owned; u64 cancel; FileObj *file; WObj *in, *out; u8 major; };
-struct File_ { WObj o; u64 fo; Device *dev; u64 name[2]; FileObj *link; };
+struct File_ { WObj o; u64 fo, serial; Device *dev; u64 name[2]; FileObj *link; };
 typedef struct { WObj o; void *p; u64 size; bool mine; WObj *look; } Memory;
 typedef struct { WObj o; u64 size; u8 attr[0x38]; bool has; } Look;
-typedef struct { WObj o; u64 *k; u64 fn; u32 period; _Atomic int queued; bool serial; } Tick; // khóa, hẹn giờ, DPC, việc hoãn
+typedef struct { WObj o; u64 *k; u64 fn; u32 period; unsigned running; bool queued, serial; } Tick; // khóa, hẹn giờ, DPC, việc hoãn
 typedef struct { WObj o; u64 h; } Key;
 typedef struct { WObj o; Ustr u; } Str;
 typedef struct { WObj o; WObj **v; u32 n, cap; } Coll;
@@ -26,7 +26,7 @@ typedef struct { WObj o; u64 unload, wdm; u16 *reg; } Driver;
 typedef struct { u64 name; u32 type, chars; bool excl, direct; u32 io; bool io_direct; u8 file_cfg[0x28], file_attr[0x38], req_attr[0x38]; bool has_cfg, has_file, has_req; u64 in_caller; } Init;
 
 static Driver *driver; static Device *devices; static u64 globals[8], table[FUNCS];
-static pthread_mutex_t tree = PTHREAD_MUTEX_INITIALIZER, listmu = PTHREAD_MUTEX_INITIALIZER; 
+static pthread_mutex_t tree = PTHREAD_MUTEX_INITIALIZER, listmu = PTHREAD_MUTEX_INITIALIZER;
 
 // ---- đối tượng ----
 _Noreturn static void bad(const char *what, u64 v) { klog("WDF: %s (%llx)", what, (long long)v); bugcheck(0x10D, 5, v, 0, 0); } // WDF_VIOLATION
@@ -77,13 +77,38 @@ static void obj_drop(WObj *o) {
     o->magic = 0; pool_free(o);
 }
 static void queue_purge(Queue *q, FileObj *only);
+// Chờ công việc, không chờ tham chiếu do driver giữ.
+static pthread_mutex_t tick_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t tick_cv = PTHREAD_COND_INITIALIZER;
+static _Thread_local Tick *current_tick;
+static void tick_wait(Tick *t) {
+    if (current_tick == t) return;
+    pthread_mutex_lock(&tick_mu);
+    while (t->queued || t->running) pthread_cond_wait(&tick_cv, &tick_mu);
+    pthread_mutex_unlock(&tick_mu);
+}
+static void obj_finish_delete(WObj *o);
 static void obj_delete(WObj *o) { // con trước, cha sau
     pthread_mutex_lock(&tree); if (o->dead) { pthread_mutex_unlock(&tree); return; }
     o->dead = true;
     if (o->parent) for (WObj **p = &o->parent->child; *p; p = &(*p)->next) if (*p == o) { *p = o->next; break; }
     pthread_mutex_unlock(&tree);
+    // An existing local target may still be dispatching against this
+    // device. Detach from the object tree now, retire children after the last
+    // in-flight IRP. No lifecycle lock may be held across a guest callback.
+    if (o->kind == O_DEVICE) {
+        Device *d = (Device *)o;
+        pthread_mutex_lock(&listmu);
+        bool defer = d->inbound != 0;
+        d->retire = defer;
+        pthread_mutex_unlock(&listmu);
+        if (defer) return;
+    }
+    obj_finish_delete(o);
+}
+static void obj_finish_delete(WObj *o) {
     if (o->kind == O_TIMER || o->kind == O_DPC) { Tick *t = (Tick *)o; if (o->kind == O_TIMER) K(KeCancelTimer, (u64)t->k); if (kt.irql < 2) dpc_flush(); }
-    if (o->kind == O_WORK) while (atomic_load(&((Tick *)o)->queued)) usleep(500);
+    if (o->kind == O_WORK || (o->kind == O_TIMER && kt.irql < 2)) tick_wait((Tick *)o);
     if (o->kind == O_QUEUE) queue_purge((Queue *)o, NULL);
     for (;;) {
         pthread_mutex_lock(&tree);
@@ -147,8 +172,28 @@ F(WdfWaitLockCreate) { u32 st; Tick *t = tick(O_WAIT, 0x18, drv(), arg(c, 1), 0,
 F(WdfWaitLockAcquire) { return K(KeWaitForSingleObject, (u64)O(Tick, 1, O_WAIT)->k, 0ull, 0ull, 0ull, arg(c, 2)); }
 F(WdfWaitLockRelease) { event_signal(O(Tick, 1, O_WAIT)->k, 1); return 0; }
 static void tick_run(Tick *t) { WObj *p = t->serial ? t->o.parent : NULL; if (p) locked(p, true); call(t->fn, (u64)t); if (p) locked(p, false); }
-static void tick_job(void *a) { Tick *t = a; atomic_store(&t->queued, 0); tick_run(t); obj_drop(&t->o); }
-F(WdfTickDpc) { Tick *t = P(Tick, 1); if (t->o.dead) return 0; if (t->o.level == 2) { if (!atomic_exchange(&t->queued, 1)) { atomic_fetch_add(&t->o.refs, 1); job(tick_job, t); } } else tick_run(t); return 0; }
+static void tick_job(void *a) {
+    Tick *t = a, *prev = current_tick;
+    pthread_mutex_lock(&tick_mu);
+    t->queued = false;
+    t->running++;
+    pthread_mutex_unlock(&tick_mu);
+    current_tick = t;
+    tick_run(t);
+    current_tick = prev;
+    pthread_mutex_lock(&tick_mu);
+    if (!--t->running && !t->queued) pthread_cond_broadcast(&tick_cv);
+    pthread_mutex_unlock(&tick_mu);
+    obj_drop(&t->o);
+}
+static void tick_enqueue(Tick *t) {
+    pthread_mutex_lock(&tick_mu);
+    bool enqueue = !t->queued && !t->o.dead;
+    if (enqueue) { t->queued = true; atomic_fetch_add(&t->o.refs, 1); }
+    pthread_mutex_unlock(&tick_mu);
+    if (enqueue) job(tick_job, t);
+}
+F(WdfTickDpc) { Tick *t = P(Tick, 1); if (t->o.dead) return 0; if (t->o.level == 2) tick_enqueue(t); else tick_run(t); return 0; }
 static u64 tick_dpc(void) { static u64 at; if (!at) at = native_stub("wdf01000", "WdfTickDpc", f_WdfTickDpc); return at; }
 F(WdfTimerCreate) { // (cấu hình, thuộc tính, *ra)
     u64 cfg = arg(c, 1), attr = arg(c, 2); u32 st; if (M(u32, cfg, 0) < 0x18) return 0xC0000004u;
@@ -158,15 +203,15 @@ F(WdfTimerCreate) { // (cấu hình, thuộc tính, *ra)
     return out(c, 3, t, 0);
 }
 F(WdfTimerStart) { Tick *t = O(Tick, 1, O_TIMER); return K(KeSetTimerEx, (u64)t->k, arg(c, 2), (u64)t->period, (u64)t->k + 0x40) & 0xff; }
-F(WdfTimerStop) { Tick *t = O(Tick, 1, O_TIMER); u64 r = K(KeCancelTimer, (u64)t->k); if (U32(2) & 0xff) { dpc_flush(); while (atomic_load(&t->queued)) usleep(500); } return r & 0xff; }
+F(WdfTimerStop) { Tick *t = O(Tick, 1, O_TIMER); u64 r = K(KeCancelTimer, (u64)t->k); if (U32(2) & 0xff) { dpc_flush(); tick_wait(t); } return r & 0xff; }
 F(WdfTickGetParentObject) { return (u64)O(WObj, 1, 0)->parent; }
 F(WdfDpcCreate) { u64 cfg = arg(c, 1), attr = arg(c, 2); u32 st; if (!attr || !M(u64, attr, 0x20)) return 0xC0200213u; Tick *t = tick(O_DPC, 0x40, NULL, attr, M(u64, cfg, 8), &st); if (t) { t->o.level = 3; t->serial = M(u8, cfg, 0x10); K(KeInitializeDpc, (u64)t->k, tick_dpc(), (u64)t); } return out(c, 3, t, st); }
 F(WdfDpcEnqueue) { return K(KeInsertQueueDpc, (u64)O(Tick, 1, O_DPC)->k, 0ull, 0ull) & 0xff; }
 F(WdfDpcCancel) { u64 r = K(KeRemoveQueueDpc, (u64)O(Tick, 1, O_DPC)->k); if (U32(2) & 0xff) dpc_flush(); return r & 0xff; }
 F(WdfDpcWdmGetDpc) { return (u64)O(Tick, 1, O_DPC)->k; }
 F(WdfWorkItemCreate) { u64 cfg = arg(c, 1), attr = arg(c, 2); u32 st; if (!attr || !M(u64, attr, 0x20)) return 0xC0200213u; Tick *t = tick(O_WORK, 16, NULL, attr, M(u64, cfg, 8), &st); if (t) t->serial = M(u8, cfg, 0x10); return out(c, 3, t, st); }
-F(WdfWorkItemEnqueue) { Tick *t = O(Tick, 1, O_WORK); if (!atomic_exchange(&t->queued, 1)) { atomic_fetch_add(&t->o.refs, 1); job(tick_job, t); } return 0; }
-F(WdfWorkItemFlush) { Tick *t = O(Tick, 1, O_WORK); while (atomic_load(&t->queued) || atomic_load(&t->o.refs) > 1) usleep(500); return 0; }
+F(WdfWorkItemEnqueue) { tick_enqueue(O(Tick, 1, O_WORK)); return 0; }
+F(WdfWorkItemFlush) { tick_wait(O(Tick, 1, O_WORK)); return 0; }
 
 // ---- bộ nhớ, chuỗi, tập hợp ----
 static Memory *mem_make(WObj *parent, u64 attr, void *p, u64 size, u32 *st) { Memory *m = obj_make(O_MEMORY, sizeof *m, parent, attr, st); if (!m) return NULL; m->p = p; m->size = size; if (!p) { m->p = pool(size); m->mine = true; if (!m->p) { obj_delete(&m->o); *st = ST_NOMEM; return NULL; } } return m; }
@@ -336,7 +381,7 @@ F(WdfDeviceCreate) { // (*init, thuộc tính, *ra)
     d->wdm = wdm; d->named = i->name; pthread_mutex_init(&d->mu, NULL); d->o.sync = d->o.scope == 2 ? sync_new() : NULL;
     if (i->has_cfg) { d->on_create = M(u64, i->file_cfg, 8); d->on_close = M(u64, i->file_cfg, 0x10); d->on_cleanup = M(u64, i->file_cfg, 0x18); }
     d->has_file = i->has_file; d->has_req = i->has_req; memcpy(d->file_attr, i->file_attr, 0x38); memcpy(d->req_attr, i->req_attr, 0x38); d->in_caller = i->in_caller;
-    pool_free((void *)i->name); pool_free(i); *pi = 0; pthread_mutex_lock(&listmu); d->link = devices; devices = d; pthread_mutex_unlock(&listmu);
+    pool_free((void *)i->name); pool_free(i); *pi = 0; pthread_mutex_lock(&listmu); static u64 serial; d->serial = ++serial; d->link = devices; devices = d; pthread_mutex_unlock(&listmu);
     return out(c, 3, d, 0);
 }
 F(WdfDeviceCreateSymbolicLink) { // chỉ thiết bị có tên; hỏi lại tên từ nhân để khỏi giữ hai bản
@@ -345,15 +390,113 @@ F(WdfDeviceCreateSymbolicLink) { // chỉ thiết bị có tên; hỏi lại tê
     return K(IoCreateSymbolicLink, arg(c, 2), (u64)&u);
 }
 F(WdfControlFinishInitializing) { M(u32, O(Device, 1, O_DEVICE)->wdm, DEV_FLAGS) &= ~0x80u; return 0; }
+F(WdfDeviceWdmGetAttachedDevice) { return wdf_attached_lower(O(Device, 1, O_DEVICE)->wdm); }
 F(WdfDeviceWdmGetDeviceObject) { return O(Device, 1, O_DEVICE)->wdm; }
-F(WdfWdmDeviceGetWdfDeviceHandle) { Device *d = devices; while (d && d->wdm != arg(c, 1)) d = d->link; return (u64)d; }
+// listmu + serial: khong mo lai thiet bi khac neu dia chi duoc tai su dung.
+static Device *local_device(u64 wdm) {
+    for (Device *d = devices; d; d = d->link) if (d->wdm == wdm && !d->o.dead) return d;
+    return NULL;
+}
+F(WdfWdmDeviceGetWdfDeviceHandle) {
+    pthread_mutex_lock(&listmu); Device *d = local_device(arg(c, 1)); pthread_mutex_unlock(&listmu);
+    return (u64)d;
+}
+typedef struct PeerIo PeerIo;
+typedef struct { WObj o; u64 wdm, serial, file, file_serial; u32 state; PeerIo *pending; } Target;
+enum { T_RUNNING = 1, T_STOPPED, T_QUERY, T_CLOSED, T_PURGED = 6 };
+F(WdfIoTargetCreate) {
+    Device *d = O(Device, 1, O_DEVICE);
+    u64 attr = arg(c, 2);
+    if (!arg(c, 3)) return 0xC000000Du;
+    if (attr && M(u64, attr, 32) && M(u64, attr, 32) != (u64)d) return out(c, 3, NULL, NOT_SUPPORTED);
+    u32 st = 0;
+    Target *t = obj_make(O_TARGET, sizeof *t, &d->o, attr, &st);
+    if (t) t->state = T_CLOSED;
+    return out(c, 3, t, st);
+}
+// listmu protects the device/file lists. File identity is a generation,
+// not just an address which the pool can reuse after IRP_MJ_CLOSE.
+static FileObj *local_file(Device *d, u64 file) {
+    for (FileObj *f = d->files; f; f = f->link)
+        if (f->fo == file && !f->o.dead) return f;
+    return NULL;
+}
+static void target_clear(Target *t) {
+    t->wdm = t->serial = t->file = t->file_serial = 0;
+    t->state = T_CLOSED;
+}
+static u32 target_state(Target *t) {
+    if (t->wdm) {
+        Device *d = local_device(t->wdm);
+        if (!d || d->serial != t->serial) target_clear(t);
+        else if (t->file) {
+            FileObj *f = local_file(d, t->file);
+            if (!f || f->serial != t->file_serial) target_clear(t);
+        }
+    }
+    return t->state;
+}
+static u32 target_open(Target *t, u64 p) {
+    if (!p || M(u32, p, 0) < 48) return 0xC0000004u;
+    u32 type = M(u32, p, 4), st = BAD_STATE;
+    if ((type != 1 && type != 3) || M(u64,p,8) || M(u64,p,16) || M(u64,p,24)) return NOT_SUPPORTED;
+    pthread_mutex_lock(&listmu);
+    u32 state = target_state(t);
+    if (type == 3 && state == T_QUERY) { t->state = T_RUNNING; st = 0; }
+    if (type == 1 && state == T_CLOSED) {
+        Device *d = local_device(M(u64,p,32));
+        u64 file = M(u64,p,40);
+        FileObj *f = file && d ? local_file(d, file) : NULL;
+        // Accept only file objects registered by a local WDF create request.
+        // The caller-supplied pointer is never dereferenced.
+        if (!d || (file && !f)) st = NOT_SUPPORTED;
+        else {
+            t->wdm = d->wdm; t->serial = d->serial;
+            t->file = file; t->file_serial = f ? f->serial : 0;
+            t->state = T_RUNNING; st = 0;
+        }
+    }
+    pthread_mutex_unlock(&listmu);
+    return st;
+}
+F(WdfIoTargetOpen) { return target_open(O(Target, 1, O_TARGET), arg(c, 2)); }
+static u32 target_change(Target *t, u32 next) {
+    pthread_mutex_lock(&listmu);
+    u32 state = target_state(t), st = 0;
+    if (next == T_CLOSED) target_clear(t);
+    else if (state == T_CLOSED || state == T_QUERY) st = BAD_STATE;
+    else t->state = next;
+    pthread_mutex_unlock(&listmu);
+    return st;
+}
+static void target_quiesce(Target *t, bool cancel, bool wait);
+F(WdfIoTargetCloseForQueryRemove) { Target *t = O(Target,1,O_TARGET); u32 st = target_change(t, T_QUERY); if (!st) target_quiesce(t, true, true); return st; }
+F(WdfIoTargetClose) { Target *t = O(Target,1,O_TARGET); target_change(t, T_CLOSED); target_quiesce(t, true, true); return 0; }
+F(WdfIoTargetStart) { return target_change(O(Target,1,O_TARGET), T_RUNNING); }
+F(WdfIoTargetStop) { Target *t = O(Target,1,O_TARGET); u32 st = target_change(t, T_STOPPED); if (!st && U32(2) != 3) target_quiesce(t, U32(2) == 1, true); return st; }
+F(WdfIoTargetPurge) { Target *t = O(Target,1,O_TARGET); u32 st = target_change(t, T_PURGED); if (!st) target_quiesce(t, true, U32(2) == 1); return st; }
+F(WdfIoTargetGetState) {
+    Target *t = O(Target,1,O_TARGET);
+    pthread_mutex_lock(&listmu); u32 state = target_state(t); pthread_mutex_unlock(&listmu);
+    return state;
+}
+F(WdfIoTargetGetDevice) { return (u64)O(Target,1,O_TARGET)->o.parent; }
+static u64 target_wdm(Target *t, bool file) {
+    pthread_mutex_lock(&listmu);
+    u64 value = target_state(t) == T_QUERY ? 0 : (file ? t->file : t->wdm);
+    pthread_mutex_unlock(&listmu);
+    return value;
+}
+F(WdfIoTargetWdmGetTargetDeviceObject) { return target_wdm(O(Target,1,O_TARGET), false); }
+F(WdfIoTargetWdmGetTargetFileObject) { return target_wdm(O(Target,1,O_TARGET), true); }
+#include "wdf_peer.inc"
 F(WdfDeviceGetDriver) { return (u64)driver; }
 F(WdfDeviceGetDefaultQueue) { return (u64)O(Device, 1, O_DEVICE)->def; }
 F(WdfDeviceRetrieveDeviceName) { Device *d = O(Device, 1, O_DEVICE); u16 w[512]; u32 n = 0, st = (u32)K(ObQueryNameString, d->wdm, (u64)w, (u64)sizeof w, (u64)&n); if (st >> 31) return st; Ustr u = *(Ustr *)w; return str_set(O(Str, 2, O_STRING), (void *)u.buf, u.len) ? 0 : ST_NOMEM; }
 F(WdfDeviceGetCharacteristics) { return M(u32, O(Device, 1, O_DEVICE)->wdm, DEV_CHARS); }
 F(WdfDeviceSetCharacteristics) { M(u32, O(Device, 1, O_DEVICE)->wdm, DEV_CHARS) = U32(2); return 0; }
-F(WdfDeviceGetAlignmentRequirement) { return 0; }
-F(WdfDeviceSetAlignmentRequirement) { return 0; }
+F(WdfDeviceGetAlignmentRequirement) { return dev_alignment(O(Device,1,O_DEVICE)->wdm); }
+F(WdfDeviceSetAlignmentRequirement) { dev_set_alignment(O(Device,1,O_DEVICE)->wdm,U32(2)); return 0; }
 static FileObj *file_of(Device *d, u64 fo) { pthread_mutex_lock(&listmu); FileObj *f = d->files; while (f && f->fo != fo) f = f->link; pthread_mutex_unlock(&listmu); return f; }
 F(WdfDeviceGetFileObject) { return (u64)file_of(O(Device, 1, O_DEVICE), arg(c, 2)); }
 F(WdfFileObjectGetFileName) { FileObj *f = O(FileObj, 1, O_FILE); return f->fo ? f->fo + FO_NAME : 0; }
@@ -363,7 +506,15 @@ F(WdfFileObjectWdmGetFileObject) { return O(FileObj, 1, O_FILE)->fo; }
 
 // ---- hàng đợi ----
 static void queue_go(void *a);
-static void queue_look(Queue *q) { atomic_fetch_add(&q->o.refs, 1); job(queue_go, q); } // hỏi lại trên luồng khác: người gọi có thể đang ở trong một hàm của driver
+static void queue_look(Queue *q) {
+    pthread_mutex_lock(&q->mu);
+    bool ready = q->head && q->dispatch && q->type != 3 && (q->type == 2 ? q->owned < q->max : !q->owned);
+    bool notify = q->want && !q->owned && (q->want == 1 || !q->head);
+    bool submit = !q->scheduled && !q->o.dead && (ready || notify);
+    if (submit) { q->scheduled = true; atomic_fetch_add(&q->o.refs, 1); }
+    pthread_mutex_unlock(&q->mu);
+    if (submit) job(queue_go, q);
+}
 static bool cancel_off(Req *r) { return M(_Atomic u64, r->irp, IRP_CANCEL_FN) && atomic_exchange(&M(_Atomic u64, r->irp, IRP_CANCEL_FN), 0); }
 F(WdfCancel);
 static bool cancel_on(Req *r) { // false: yêu cầu đã bị hủy từ trước
@@ -376,8 +527,9 @@ static void complete(Req *r, u32 st) {
     if (r->done) bad("yêu cầu hoàn thành hai lần", (u64)r);
     r->done = true; Queue *q = r->owned ? r->q : NULL; u64 irp = r->irp; M(u32, irp, IRP_STATUS) = st;
     if (r->major == IRP_CREATE && st >> 31 && r->file) { FileObj *f = r->file; pthread_mutex_lock(&listmu); for (FileObj **p = &r->dev->files; *p; p = &(*p)->link) if (*p == f) { *p = f->link; break; } pthread_mutex_unlock(&listmu); obj_delete(&f->o); }
+    if (q) atomic_fetch_add(&q->o.refs, 1);
     obj_delete(&r->o); K(IofCompleteRequest, irp, 0ull);
-    if (q) { pthread_mutex_lock(&q->mu); q->owned--; pthread_mutex_unlock(&q->mu); queue_look(q); }
+    if (q) { pthread_mutex_lock(&q->mu); q->owned--; pthread_mutex_unlock(&q->mu); queue_look(q); obj_drop(&q->o); }
 }
 static u32 length_of(Req *r) { u8 *s = M(u8 *, r->irp, IRP_CUR); return M(u32, s, SL_PARAM); }
 static void present(Queue *q, Req *r) { // không giữ khóa nào
@@ -411,30 +563,73 @@ static void queue_pump(Queue *q) {
     }
     queue_state(q);
 }
-static void queue_go(void *a) { Queue *q = a; if (q->o.magic == 0x4F464457) queue_pump(q); obj_drop(&q->o); }
-static u32 queue_add(Queue *q, Req *r, bool front) { // NTSTATUS. Bước sau (đưa cho driver) là của người gọi
-    pthread_mutex_lock(&q->mu); if (!q->accept || q->o.dead) { pthread_mutex_unlock(&q->mu); return BAD_STATE; }
-    bool was = q->head; r->q = q; r->owned = false; r->queued = true; r->next = NULL;
-    if (front) { r->next = q->head; q->head = r; if (!q->tail) q->tail = r; } else { if (q->tail) q->tail->next = r; else q->head = r; q->tail = r; }
-    bool ok = cancel_on(r); u64 fn = !was && q->type == 3 ? q->ready : 0;
-    if (!ok) { for (Req **p = &q->head, *last = NULL; *p; last = *p, p = &(*p)->next) if (*p == r) { *p = r->next; if (q->tail == r) q->tail = last; break; } r->queued = false; }
+static void queue_go(void *a) {
+    Queue *q = a;
+    pthread_mutex_lock(&q->mu);
+    q->scheduled = false;
     pthread_mutex_unlock(&q->mu);
-    if (!ok) { complete(r, ST_CANCELLED); return 0; }
-    if (fn) call(fn, (u64)q, q->ready_ctx);
-    return 0;
+    if (!q->o.dead) queue_pump(q);
+    obj_drop(&q->o);
+}
+// Publish a forward atomically. A concurrent drain must never see an empty
+// source on a failed transfer. Lock both queues in address order, including
+// opposing forwards. Guest callbacks must run only after releasing both locks.
+enum { WDF_BUSY = 0xc0200204u };
+typedef struct { u64 fn, ctx; bool cancelled; } QueueNotice;
+static QueueNotice ready_notice(Queue *q) {
+    return (QueueNotice){ .fn = q->dispatch && q->type == 3 && q->head ? q->ready : 0, .ctx = q->ready_ctx };
+}
+static u32 queue_publish(Queue *q, Req *r, bool front, QueueNotice *notice, bool (*arm)(Req *)) {
+    Queue *old = r->owned ? r->q : NULL;
+    if (q->dev != r->dev || r->queued || r->done || r->cancel) return ST_INVALID;
+    Queue *first = q, *second = old == q ? NULL : old;
+    if (second && (uintptr_t)second < (uintptr_t)first) { first = old; second = q; }
+    pthread_mutex_lock(&first->mu);
+    if (second) pthread_mutex_lock(&second->mu);
+    u32 st = 0;
+    if (q->o.dead || !q->accept) st = old ? WDF_BUSY : BAD_STATE;
+    else if (old && !old->owned) st = ST_INVALID;
+    else {
+        bool empty = !q->head;
+        if (old) old->owned--;
+        r->q = q; r->owned = false; r->queued = true; r->next = NULL;
+        // A racing cancel callback must take q->mu before inspecting the list.
+        if (!arm(r)) {
+            r->queued = false;
+            r->owned = true;
+            q->owned++;
+            notice->cancelled = true;
+        } else {
+            if (front) { r->next = q->head; q->head = r; }
+            else if (q->tail) q->tail->next = r;
+            else q->head = r;
+            if (!front || !q->tail) q->tail = r;
+            if (empty) *notice = ready_notice(q);
+        }
+    }
+    if (second) pthread_mutex_unlock(&second->mu);
+    pthread_mutex_unlock(&first->mu);
+    return st;
+}
+static u32 queue_add(Queue *q, Req *r, bool front) {
+    QueueNotice notice = {0};
+    u32 status = queue_publish(q, r, front, &notice, cancel_on);
+    if (notice.cancelled) complete(r, ST_CANCELLED);
+    else if (notice.fn) call(notice.fn, (u64)q, notice.ctx);
+    return status;
 }
 static void queue_drop(Queue *q, Req *r) { // yêu cầu còn nằm trong hàng bị hủy
-    if (q->on[7]) { pthread_mutex_lock(&q->mu); r->owned = true; q->owned++; pthread_mutex_unlock(&q->mu); locked(&q->o, true); call(q->on[7], (u64)q, (u64)r); locked(&q->o, false); } else complete(r, ST_CANCELLED);
+    if (q->on[7]) { locked(&q->o, true); call(q->on[7], (u64)q, (u64)r); locked(&q->o, false); } else complete(r, ST_CANCELLED);
 }
 F(WdfCancel) { // (thiết bị, irp): đang giữ khóa hủy của nhân
     u64 irp = arg(c, 1); K(IoReleaseCancelSpinLock, (u64)M(u8, irp, IRP_CANCEL_IRQL)); Req *r = M(Req *, irp, IRP_CONTEXT); Queue *q = r->q; bool in = false;
-    if (q) { pthread_mutex_lock(&q->mu); for (Req **p = &q->head, *last = NULL; *p; last = *p, p = &(*p)->next) if (*p == r) { *p = r->next; if (q->tail == r) q->tail = last; in = true; r->queued = false; break; } pthread_mutex_unlock(&q->mu); }
-    if (in) { queue_drop(q, r); queue_look(q); }
+    if (q) { pthread_mutex_lock(&q->mu); for (Req **p = &q->head, *last = NULL; *p; last = *p, p = &(*p)->next) if (*p == r) { *p = r->next; if (q->tail == r) q->tail = last; in = true; r->queued = false; r->owned = true; q->owned++; break; } pthread_mutex_unlock(&q->mu); }
+    if (in) queue_drop(q, r);
     else if (r->cancel) { WObj *o = q ? &q->o : &r->dev->o; locked(o, true); call(r->cancel, (u64)r); locked(o, false); }
     return 0;
 }
 static void queue_purge(Queue *q, FileObj *only) {
-    for (;;) { pthread_mutex_lock(&q->mu); Req *r = queue_take(q, only, NULL); if (r) { r->owned = false; q->owned--; } pthread_mutex_unlock(&q->mu); if (!r) break; queue_drop(q, r); }
+    for (;;) { pthread_mutex_lock(&q->mu); Req *r = queue_take(q, only, NULL); pthread_mutex_unlock(&q->mu); if (!r) break; queue_drop(q, r); }
 }
 F(WdfIoQueueCreate) { // (thiết bị, cấu hình, thuộc tính, *ra)
     Device *d = O(Device, 1, O_DEVICE); u64 cfg = arg(c, 2); u32 st, size = M(u32, cfg, 0); if (size < 0x50) return 0xC0000004u;
@@ -451,20 +646,21 @@ F(WdfIoQueueCreate) { // (thiết bị, cấu hình, thuộc tính, *ra)
 F(WdfDeviceConfigureRequestDispatching) { Device *d = O(Device, 1, O_DEVICE); u32 k = U32(3); if (k > 31) return 0xC000000Du; if (d->by[k]) return BAD_STATE; d->by[k] = Q(2); return 0; }
 F(WdfIoQueueGetDevice) { return (u64)Q(1)->dev; }
 F(WdfIoQueueGetState) { Queue *q = Q(1); pthread_mutex_lock(&q->mu); u32 n = 0, own = q->owned; for (Req *r = q->head; r; r = r->next) n++; u32 s = (q->accept ? 1 : 0) | (q->dispatch ? 2 : 0) | (n ? 0 : 4) | (own ? 0 : 8); pthread_mutex_unlock(&q->mu); if (P(u32, 2)) *P(u32, 2) = n; if (P(u32, 3)) *P(u32, 3) = own; return s; }
-F(WdfIoQueueStart) { Queue *q = Q(1); pthread_mutex_lock(&q->mu); q->accept = q->dispatch = true; bool any = q->head; u64 fn = any && q->type == 3 ? q->ready : 0; pthread_mutex_unlock(&q->mu); if (fn) call(fn, (u64)q, q->ready_ctx); queue_look(q); return 0; }
+F(WdfIoQueueStart) { Queue *q = Q(1); pthread_mutex_lock(&q->mu); q->accept = q->dispatch = true; QueueNotice n = ready_notice(q); pthread_mutex_unlock(&q->mu); if (n.fn) call(n.fn, (u64)q, n.ctx); queue_look(q); return 0; }
 static u64 halt(Cpu *c, bool accept, bool dispatch, bool purge, int want, bool wait) { // want 1: hết phần driver đang giữ, 2: hết cả hàng
     Queue *q = Q(1); pthread_mutex_lock(&q->mu); q->accept = accept; q->dispatch = dispatch; q->want = want; q->idle = wait ? 0 : arg(c, 2); q->idle_ctx = wait ? 0 : arg(c, 3); pthread_mutex_unlock(&q->mu);
     if (purge) queue_purge(q, NULL);
     if (!wait) { queue_look(q); return 0; }
-    queue_state(q); pthread_mutex_lock(&q->mu); while (q->want) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); t.tv_sec++; pthread_cond_timedwait(&q->cv, &q->mu, &t); if (q->want && !q->owned && (want == 1 || !q->head)) q->want = 0; } pthread_mutex_unlock(&q->mu);
+    if (dispatch && !purge) queue_pump(q); else queue_state(q);
+    pthread_mutex_lock(&q->mu); while (q->want) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); t.tv_sec++; pthread_cond_timedwait(&q->cv, &q->mu, &t); if (q->want && !q->owned && (want == 1 || !q->head)) q->want = 0; } pthread_mutex_unlock(&q->mu);
     return 0;
 }
 F(WdfIoQueueStop) { return halt(c, true, false, false, 1, false); }
 F(WdfIoQueueStopSynchronously) { return halt(c, true, false, false, 1, true); }
 F(WdfIoQueueDrain) { return halt(c, false, true, false, 2, false); }
 F(WdfIoQueueDrainSynchronously) { return halt(c, false, true, false, 2, true); }
-F(WdfIoQueuePurge) { return halt(c, false, true, true, 2, false); }
-F(WdfIoQueuePurgeSynchronously) { return halt(c, false, true, true, 2, true); }
+F(WdfIoQueuePurge) { return halt(c, false, false, true, 2, false); }
+F(WdfIoQueuePurgeSynchronously) { return halt(c, false, false, true, 2, true); }
 F(WdfIoQueueStopAndPurge) { return halt(c, true, false, true, 2, false); }
 F(WdfIoQueueStopAndPurgeSynchronously) { return halt(c, true, false, true, 2, true); }
 static u64 take(Cpu *c, FileObj *f, Req *only, int at) { Queue *q = Q(1); *P(u64, at) = 0; if (q->type == 2) return ST_INVALID; pthread_mutex_lock(&q->mu); u32 st = !q->dispatch ? 0x80000025u : NO_ENTRY; Req *r = q->dispatch ? queue_take(q, f, only) : NULL; pthread_mutex_unlock(&q->mu); if (!r) return only && st == NO_ENTRY ? 0xC0000225u : st; *P(u64, at) = (u64)r; return 0; } // STATUS_WDF_PAUSED
@@ -479,7 +675,7 @@ F(WdfIoQueueFindRequest) { // (hàng, sau yêu cầu này, tệp, *tham số, *r
     if (r) { atomic_fetch_add(&r->o.refs, 1); if (P(u8, 4)) params(r, P(u8, 4)); *P(u64, 5) = (u64)r; }
     pthread_mutex_unlock(&q->mu); return r ? 0 : NO_ENTRY;
 }
-F(WdfIoQueueReadyNotify) { Queue *q = Q(1); if (q->type != 3) return ST_INVALID; pthread_mutex_lock(&q->mu); u32 st = 0; if (arg(c, 2) && q->ready) st = ST_INVALID; else if (!arg(c, 2) && q->dispatch) st = ST_INVALID; else { q->ready = arg(c, 2); q->ready_ctx = arg(c, 3); } bool any = q->head && q->ready; pthread_mutex_unlock(&q->mu); if (!st && any) call(q->ready, (u64)q, q->ready_ctx); return st; }
+F(WdfIoQueueReadyNotify) { Queue *q = Q(1); if (q->type != 3) return ST_INVALID; pthread_mutex_lock(&q->mu); u32 st = 0; if (arg(c, 2) && q->ready) st = ST_INVALID; else if (!arg(c, 2) && q->dispatch) st = ST_INVALID; else { q->ready = arg(c, 2); q->ready_ctx = arg(c, 3); } QueueNotice n = ready_notice(q); pthread_mutex_unlock(&q->mu); if (!st && n.fn) call(n.fn, (u64)q, n.ctx); return st; }
 
 // ---- yêu cầu ----
 #define R(i) O(Req, i, O_REQUEST)
@@ -501,7 +697,7 @@ F(WdfRequestIsCanceled) { return M(u8, R(1)->irp, IRP_CANCEL) != 0; }
 static u64 mark(Req *r, u64 fn, bool ex) { r->cancel = fn; if (cancel_on(r)) return 0; r->cancel = 0; if (ex) return ST_CANCELLED; call(fn, (u64)r); return 0; }
 F(WdfRequestMarkCancelable) { mark(R(1), arg(c, 2), false); return 0; }
 F(WdfRequestMarkCancelableEx) { return mark(R(1), arg(c, 2), true); }
-F(WdfRequestUnmarkCancelable) { return cancel_off(R(1)) ? 0 : ST_CANCELLED; }
+F(WdfRequestUnmarkCancelable) { Req *r = R(1); if (!cancel_off(r)) return ST_CANCELLED; r->cancel = 0; return 0; }
 static u32 buffer(Req *r, bool want_out, void **p, u64 *n) {
     u8 *s = M(u8 *, r->irp, IRP_CUR); u32 code = M(u32, s, SL_PARAM + 16), how = code & 3, nout = M(u32, s, SL_PARAM), nin = M(u32, s, SL_PARAM + 8); u64 mdl = M(u64, r->irp, IRP_MDL); *p = NULL; *n = 0;
     if (r->major == IRP_IOCTL || r->major == 15) {
@@ -534,14 +730,13 @@ F(WdfRequestRetrieveUnsafeUserOutputBuffer) { return unsafe(c, true); }
 F(WdfRequestProbeAndLockUserBuffer) { u32 st; if (!arg(c, 2) || !arg(c, 3)) return 0xC0000206u; return OUT(4, mem_make(&R(1)->o, 0, P(void, 2), arg(c, 3), &st)); }
 static u64 forward(Req *r, Queue *q, bool front) {
     Queue *old = r->owned ? r->q : NULL; u32 st;
-    pthread_mutex_lock(&q->mu); bool ok = q->accept && !q->o.dead; pthread_mutex_unlock(&q->mu); if (!ok) return BAD_STATE; // kiểm trước: hỏng thì yêu cầu vẫn thuộc driver
-    if (old) { pthread_mutex_lock(&old->mu); old->owned--; pthread_mutex_unlock(&old->mu); }
-    st = queue_add(q, r, front); if (st >> 31 && old) { pthread_mutex_lock(&old->mu); old->owned++; pthread_mutex_unlock(&old->mu); r->q = old; r->owned = true; return st; }
+    st = queue_add(q, r, front);
+    if (st) return st;
     if (old && old != q) queue_look(old);
     queue_look(q); return st;
 }
-F(WdfRequestForwardToIoQueue) { Req *r = R(1); Queue *q = Q(2); if (r->q == q) return ST_INVALID; return forward(r, q, false); }
-F(WdfRequestRequeue) { Req *r = R(1); if (!r->q || r->q->type != 3) return ST_INVALID; return forward(r, r->q, true); }
+F(WdfRequestForwardToIoQueue) { Req *r = R(1); Queue *q = Q(2); if (!r->owned || !r->q || r->q == q) return ST_INVALID; return forward(r, q, false); }
+F(WdfRequestRequeue) { Req *r = R(1); if (!r->owned || !r->q || r->q->type != 3) return ST_INVALID; return forward(r, r->q, true); }
 F(WdfDeviceEnqueueRequest) { Device *d = O(Device, 1, O_DEVICE); Req *r = R(2); Queue *q = d->by[r->major & 31] ? d->by[r->major & 31] : d->def; if (!q) return ST_INVALID; return forward(r, q, false); }
 
 F(WdfDispatch) { // hàm IRP_MJ_* của mọi thiết bị
@@ -551,7 +746,12 @@ F(WdfDispatch) { // hàm IRP_MJ_* của mọi thiết bị
     FileObj *f = fo ? file_of(d, fo) : NULL;
     if (major == IRP_CREATE) {
         f = obj_make(O_FILE, sizeof *f, &d->o, d->has_file ? (u64)d->file_attr : 0, &st); if (!f) goto done;
-        f->fo = fo; f->dev = d; pthread_mutex_lock(&listmu); f->link = d->files; d->files = f; pthread_mutex_unlock(&listmu);
+        f->fo = fo; f->dev = d;
+        pthread_mutex_lock(&listmu);
+        static u64 file_serial;
+        f->serial = ++file_serial;
+        f->link = d->files; d->files = f;
+        pthread_mutex_unlock(&listmu);
         if (!d->on_create && !d->by[0]) goto done;
     } else if (major == IRP_CLEANUP) {
         if (d->on_cleanup && f) { locked(&d->o, true); call(d->on_cleanup, (u64)f); locked(&d->o, false); }
@@ -581,12 +781,15 @@ F(WdfMissing) { u32 k = (u32)c->r[R11]; for (size_t i = 0; i < sizeof answers / 
 #define E(k, n) { k, #n, f_##n },
 static const struct { u16 k; const char *name; ApiFn fn; } have[] = {
     E(13, WdfCollectionCreate) E(14, WdfCollectionGetCount) E(15, WdfCollectionAdd) E(16, WdfCollectionRemove) E(17, WdfCollectionRemoveItem) E(18, WdfCollectionGetItem) E(19, WdfCollectionGetFirstItem) E(20, WdfCollectionGetLastItem)
-    E(25, WdfControlDeviceInitAllocate) E(26, WdfDeviceInitNothing) E(27, WdfControlFinishInitializing) E(30, WdfWdmDeviceGetWdfDeviceHandle) E(31, WdfDeviceWdmGetDeviceObject) E(39, WdfDeviceGetDriver) E(40, WdfDeviceRetrieveDeviceName) E(50, WdfDeviceSetCharacteristics) E(51, WdfDeviceGetCharacteristics)
+    E(25, WdfControlDeviceInitAllocate) E(26, WdfDeviceInitNothing) E(27, WdfControlFinishInitializing) E(30, WdfWdmDeviceGetWdfDeviceHandle) E(31, WdfDeviceWdmGetDeviceObject) E(32, WdfDeviceWdmGetAttachedDevice) E(39, WdfDeviceGetDriver) E(40, WdfDeviceRetrieveDeviceName) E(50, WdfDeviceSetCharacteristics) E(51, WdfDeviceGetCharacteristics)
     E(52, WdfDeviceGetAlignmentRequirement) E(53, WdfDeviceSetAlignmentRequirement) E(54, WdfDeviceInitFree) E(61, WdfDeviceInitSetIoType) E(62, WdfDeviceInitSetExclusive) E(63, WdfDeviceInitNothing) E(64, WdfDeviceInitNothing) E(65, WdfDeviceInitNothing) E(66, WdfDeviceInitSetDeviceType)
     E(67, WdfDeviceInitAssignName) E(68, WdfDeviceInitNothing) E(69, WdfDeviceInitNothing) E(70, WdfDeviceInitSetCharacteristics) E(71, WdfDeviceInitSetFileObjectConfig) E(72, WdfDeviceInitSetRequestAttributes) E(74, WdfDeviceInitSetIoInCallerContextCallback) E(75, WdfDeviceCreate) E(80, WdfDeviceCreateSymbolicLink)
     E(90, WdfDeviceGetFileObject) E(91, WdfDeviceEnqueueRequest) E(92, WdfDeviceGetDefaultQueue) E(93, WdfDeviceConfigureRequestDispatching) E(111, WdfDpcCreate) E(112, WdfDpcEnqueue) E(113, WdfDpcCancel) E(114, WdfTickGetParentObject) E(115, WdfDpcWdmGetDpc)
     E(116, WdfDriverCreate) E(117, WdfDriverGetRegistryPath) E(118, WdfDriverWdmGetDriverObject) E(119, WdfDriverOpenParametersRegistryKey) E(120, WdfWdmDriverGetWdfDriverHandle) E(121, WdfVerifierDbgBreakPoint) E(122, WdfDriverRetrieveVersionString) E(123, WdfDriverIsVersionAvailable)
     E(137, WdfFileObjectGetFileName) E(138, WdfFileObjectGetFlags) E(139, WdfFileObjectGetDevice) E(140, WdfFileObjectWdmGetFileObject) E(152, WdfIoQueueCreate) E(153, WdfIoQueueGetState) E(154, WdfIoQueueStart) E(155, WdfIoQueueStop) E(156, WdfIoQueueStopSynchronously)
+    E(167, WdfIoTargetCreate) E(168, WdfIoTargetOpen) E(169, WdfIoTargetCloseForQueryRemove) E(170, WdfIoTargetClose) E(171, WdfIoTargetStart) E(172, WdfIoTargetStop) E(173, WdfIoTargetGetState) E(174, WdfIoTargetGetDevice) E(178, WdfIoTargetWdmGetTargetDeviceObject) E(180, WdfIoTargetWdmGetTargetFileObject) E(420, WdfIoTargetPurge)
+    E(182, WdfIoTargetSendReadSynchronously) E(184, WdfIoTargetSendWriteSynchronously)
+    E(186, WdfIoTargetSendIoctlSynchronously) E(188, WdfIoTargetSendInternalIoctlSynchronously)
     E(157, WdfIoQueueGetDevice) E(158, WdfIoQueueRetrieveNextRequest) E(159, WdfIoQueueRetrieveRequestByFileObject) E(160, WdfIoQueueFindRequest) E(161, WdfIoQueueRetrieveFoundRequest) E(162, WdfIoQueueDrainSynchronously) E(163, WdfIoQueueDrain) E(164, WdfIoQueuePurgeSynchronously) E(165, WdfIoQueuePurge) E(166, WdfIoQueueReadyNotify)
     E(192, WdfMemoryCreate) E(193, WdfMemoryCreatePreallocated) E(194, WdfMemoryGetBuffer) E(195, WdfMemoryAssignBuffer) E(196, WdfMemoryCopyToBuffer) E(197, WdfMemoryCopyFromBuffer) E(198, WdfLookasideListCreate) E(199, WdfMemoryCreateFromLookaside)
     E(202, WdfObjectGetTypedContextWorker) E(203, WdfObjectAllocateContext) E(204, WdfObjectContextGetObject) E(205, WdfObjectReferenceActual) E(206, WdfObjectDereferenceActual) E(207, WdfObjectCreate) E(208, WdfObjectDelete)

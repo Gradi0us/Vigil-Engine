@@ -43,6 +43,8 @@ bool gui_present_image(u64 hwnd, const u32 *px, int w, int h, int pitch);
 // Mặt bàn chung (nt_ban.c), phần mà lớp vỏ của máy cần
 void ban_input(void);                               // backend của chủ vừa có thao tác
 extern bool ban_on;
+u64 ban_begin_launch(void);                         // recent foreground owner in single-app sessions
+void ban_end_launch(u64 ticket, u32 code);
 void ban_kid(int pid);                              // chủ vừa mở tiến trình con
 bool ban_linger(bool cut);                          // chủ sắp thoát: còn tiến trình khác trên mặt bàn không. cut: đóng hết
 void ban_init(void);                                // gọi một lần trước cửa sổ đầu tiên
@@ -50,6 +52,8 @@ void ban_init(void);                                // gọi một lần trướ
 // Mặt bàn không có EXE nào ở tiến trình chủ (android/man_nen.c)
 u32 ban_wait(u32 seen, int ms);                     // chờ danh sách cửa sổ đổi, trả về số đếm mới
 int ban_rows(char *out, int cap);
+int ban_tray_rows(char *out, int cap);
+bool ban_tray_select(u32 cookie);
 bool ban_thumb(u32 h, u32 *px, int w, int k);
 bool ban_wall(const u32 *px, int w, int h);         // hình nền, cỡ bằng màn hình ảo
 int ban_alive(void);                                // số tiến trình khác đang trên mặt bàn

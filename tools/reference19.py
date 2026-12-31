@@ -45,6 +45,8 @@ def main():
     ap.add_argument("output", type=Path)
     ap.add_argument("--serial", required=True)
     ap.add_argument("--runtime", type=Path, required=True)
+    ap.add_argument("--keep-device-root", action="store_true",
+                    help="Retain the disposable runtime only for follow-up device probes")
     args = ap.parse_args()
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -55,6 +57,17 @@ def main():
     adb = ["adb", "-s", args.serial]
     root = "/data/local/tmp/vigil-ref-" + uuid.uuid4().hex[:12]
     subprocess.run(adb + ["shell", "mkdir", root], check=True)
+    try:
+        return run_suites(args, out, adb, root)
+    finally:
+        if args.keep_device_root:
+            print("Device test directory", root)
+        else:
+            # Only this invocation's freshly generated and created UUID root.
+            subprocess.run(adb + ["shell", "rm", "-r", "--", root], check=True)
+
+
+def run_suites(args, out, adb, root):
     for name in ["libvigilengine.so", "libvigilrun.so"]:
         subprocess.run(adb + ["push", str(args.runtime / name), root + "/"], check=True)
     subprocess.run(adb + ["shell", "chmod", "755", root+"/libvigilrun.so"], check=True)
@@ -71,10 +84,16 @@ def main():
             prefix = root + "/" + label
             extra = ("VIGIL_SHARED_EVENTS=1 VIGIL_HID_REPORTS=1 "
                      "'VIGIL_OPT=he.driver=1;he.dichvu=1;ban.chung=1'") if profile == "full" else ""
-            cmd = (f"mkdir {prefix} && cd {prefix} && timeout 75 env LD_LIBRARY_PATH={root} "
+            cmd = (f"mkdir -m 700 {prefix}/c {prefix}/ipc && cd {prefix}/c && timeout 75 env "
+                   f"VIGIL_RUN={prefix}/ipc LD_LIBRARY_PATH={root} "
                    f"VIGIL_CHILD={root}/libvigilrun.so {extra} {root}/libvigilrun.so "
-                   f"--root {prefix} {root}/{exe.name}")
-            state, actual = run(adb + ["shell", "-T", cmd], out/(label+".log"), expected)
+                   f"--root {prefix}/c {root}/{exe.name}")
+            subprocess.run(adb + ["shell", "mkdir", "-m", "700", prefix], check=True, timeout=40)
+            try:
+                state, actual = run(adb + ["shell", "-T", cmd], out/(label+".log"), expected)
+            finally:
+                # --keep-device-root retains reusable binaries, never per-probe IPC state.
+                subprocess.run(adb + ["shell", "rm", "-r", "--", prefix], check=True, timeout=40)
             cases = {}
             for key, value in baseline.items():
                 result = state if state != "OK" else (
@@ -85,7 +104,6 @@ def main():
             failed |= counts.get("PASS", 0) != expected
             results[label] = dict(counts=counts, cases=cases)
             (out/"comparison.json").write_text(json.dumps(results, indent=2), encoding="utf8")
-    print("Device test directory", root)
     return int(failed)
 
 

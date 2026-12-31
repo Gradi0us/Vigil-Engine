@@ -88,10 +88,37 @@ static void test_multi(H key) {
     T(S(RegQueryMulti, key, &name, NULL, dest) == STATUS_OBJECT_NAME_NOT_FOUND);
     cleaned = 0; V(ObjDelete, dest); T(cleaned == 2);
 }
+static volatile LONG flush_count;
+static VOID NTAPI flush_cb(H work) {
+    (void)work;
+    LARGE_INTEGER t;
+    t.QuadPart = -20000;
+    KeDelayExecutionThread(KernelMode, FALSE, &t);
+    InterlockedIncrement(&flush_count);
+}
+static void test_work_flush(void) {
+    H work = NULL;
+    ATTR a = attr(NULL, device);
+    WORKCFG cfg = { sizeof cfg, flush_cb, FALSE };
+    T(NT_SUCCESS(S(WorkCreate, &cfg, &a, &work)));
+    if (!work) return;
+    // Giữ thêm tham chiếu không được làm Flush chờ vô hạn.
+    V(ObjRef, work, NULL, 0, NULL);
+    flush_count = 0;
+    for (LONG i = 1; i <= 8; ++i) {
+        V(WorkEnqueue, work);
+        V(WorkFlush, work);
+        T(flush_count == i);
+    }
+    V(ObjDeref, work, NULL, 0, NULL);
+    V(ObjDelete, work);
+}
 static void self_test(void) {
+
     tests = first_bad = 0; H h, c, m, s; ATTR a = attr(NULL, device), b = attr(&file_type, device); PVOID p; SIZE_T n; UNICODE_STRING u, v; ULONG x;
     T(U(DrvWdm, drv) || 1); T(G(DrvWdm, drv)); T(X->magic == 0xABCD && G(ObjFromCtx, X) == device && !G(ObjCtx, device, &file_type));
     b.Cleanup = obj_cleanup; cleaned = 0; T(NT_SUCCESS(S(ObjCreate, &b, &h))); FileCtx *f = G(ObjCtx, h, &file_type); T(f && !f->opened); T(NT_SUCCESS(S(CollCreate, &a, &c)) && NT_SUCCESS(S(CollAdd, c, h)) && NT_SUCCESS(S(CollAdd, c, device)) && U(CollCount, c) == 2 && G(CollFirst, c) == h && G(CollLast, c) == device); V(CollRemove, c, h); T(U(CollCount, c) == 1 && G(CollItem, c, 0) == device); V(ObjDelete, h); T(cleaned == 1); V(ObjDelete, c);
+    test_work_flush();
     test_r18_driver();
     T(NT_SUCCESS(S(MemCreate, &a, 512, 'fdmK', (SIZE_T)100, &m, &p)) && G(MemBuf, m, &n) == p && n == 100); T(NT_SUCCESS(S(MemIn, m, (SIZE_T)90, "0123456789", (SIZE_T)10)) && !memcmp((char *)p + 90, "0123456789", 10)); T(S(MemIn, m, (SIZE_T)91, "0123456789", (SIZE_T)10) == STATUS_BUFFER_TOO_SMALL); V(ObjDelete, m);
     T(NT_SUCCESS(S(LookCreate, NULL, (SIZE_T)64, 512, NULL, 'fdmK', &h)) && NT_SUCCESS(S(LookMem, h, &m)) && G(MemBuf, m, &n) && n == 64); V(ObjDelete, m); V(ObjDelete, h);

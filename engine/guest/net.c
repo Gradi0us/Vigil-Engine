@@ -126,7 +126,7 @@ static void t_select(void) {
     FD_ZERO(&r); FD_SET(a, &r); FD_SET(b, &r); double t = now(); int n = select(0, &r, NULL, NULL, &t50); t = now() - t; check(n == 0 && r.fd_count == 0 && t > 0.045, "select hết giờ, tập rỗng");
     send(b, "hi", 2, 0); FD_ZERO(&r); FD_ZERO(&w); FD_SET(b, &r); FD_SET(a, &r); FD_SET(a, &w); n = select(0, &r, &w, NULL, NULL); check(n == 2 && r.fd_count == 1 && r.fd_array[0] == a && FD_ISSET(a, &w), "select đọc và ghi");
     WSAPOLLFD p[3] = { { a, POLLRDNORM | POLLWRNORM, 0 }, { b, POLLRDNORM, 0 }, { (SOCKET)0x5554, POLLRDNORM, 0 } };
-    n = WSAPoll(p, 2, 0); check(n == 1 && p[0].revents == (POLLRDNORM | POLLWRNORM) && !p[1].revents, "WSAPoll"); n = WSAPoll(p + 2, 1, 0); check(n == 1 && p[2].revents == POLLNVAL, "WSAPoll với handle sai");
+    n = WSAPoll(p, 2, 0); check(n == 1 && p[0].revents == (POLLRDNORM | POLLWRNORM) && !p[1].revents, "WSAPoll"); n = WSAPoll(p + 2, 1, 0); check(n == SOCKET_ERROR && WSAGetLastError() == WSAENOTSOCK && p[2].revents == POLLNVAL, "WSAPoll với handle sai");
     recv(a, buf, 8, 0); closesocket(b); p[0].events = POLLRDNORM; n = WSAPoll(p, 1, 1000); check(n == 1 && p[0].revents & (POLLHUP | POLLRDNORM), "WSAPoll thấy đầu kia đóng"); closesocket(a);
     int port; SOCKET l = listener(&port), s = socket(AF_INET, SOCK_STREAM, 0); struct sockaddr_in at = lo(port); nonblock(s);
     FD_ZERO(&w); FD_SET(s, &w); n = select(0, NULL, &w, NULL, &z); check(n == 0, "ổ chưa nối thì chưa ghi được");

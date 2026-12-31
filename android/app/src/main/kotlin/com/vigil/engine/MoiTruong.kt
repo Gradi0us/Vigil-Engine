@@ -11,8 +11,8 @@ import java.util.concurrent.CancellationException
 import javax.net.ssl.HttpsURLConnection
 
 internal fun JSONArray.strings() = List(length()) { getString(it) }
-internal fun winPath(c: Context, file: File): String {
-    val root = Store.root(c)
+internal fun winPath(c: Context, file: File, drive: GameDrive = GameDrive(0)): String {
+    val root = if (drive.slot == 0) Store.root(c) else drive.root(c.filesDir)
     return (if (file.startsWith(root)) "C:/" + file.relativeTo(root).path else "Z:" + file.path).replace('/', '\\')
 }
 
@@ -28,9 +28,9 @@ internal class Component(val data: JSONObject) {
     val digest = if (data.isNull("sha256")) null else data.getString("sha256")
     val hosts = data.getJSONArray("hosts").strings()
     val rules = data.getJSONArray("detect").strings()
-    fun home(c: Context) = File(Store.root(c), rules.first().substringBefore("/bin/"))
-    fun detected(c: Context): Boolean = rules.all { path ->
-        fun find(p: String) = Programs.host(Store.root(c), "C:\\" + p.replace('/', '\\'))
+    fun home(c: Context, drive: GameDrive = GameDrive(0)) = File(drive.root(c.filesDir), rules.first().substringBefore("/bin/"))
+    fun detected(c: Context, drive: GameDrive = GameDrive(0)): Boolean = rules.all { path ->
+        fun find(p: String) = Programs.host(drive.root(c.filesDir), "C:\\" + p.replace('/', '\\'))
         if ('*' in path) find(path.substringBefore("/8.*"))?.listFiles()?.any {
             it.name.startsWith("8.") && File(it, path.substringAfter("*/")).isFile
         } == true else find(path)?.let { it.isFile && it.length() > 0 } == true
@@ -46,8 +46,8 @@ internal object MoiTruong {
     @Volatile var env: Map<String, String> = emptyMap()
         private set
 
-    fun selectJava(c: Context, java: File?) {
-        val home = java?.parentFile?.parentFile?.let { winPath(c, it) }
+    fun selectJava(c: Context, java: File?, drive: GameDrive = GameDrive(0)) {
+        val home = java?.parentFile?.parentFile?.let { winPath(c, it, drive) }
         env = if (home == null) emptyMap() else mapOf("VGENV_JAVA_HOME" to home,
             "VGENV_PATH" to "$home\\bin;C:\\Windows\\system32;C:\\Windows")
         for (key in listOf("VGENV_JAVA_HOME", "VGENV_PATH")) {
@@ -65,26 +65,26 @@ internal object MoiTruong {
             f.channel.lock().use { body() }
         }
 
-    private fun ledger(c: Context) = File(c.filesDir, "moi-truong-da-cai.json")
-    fun records(c: Context) = locked(c, "ledger") { recover(ledger(c), { JSONObject() }) { JSONObject(it) } }
+    private fun ledger(c: Context, drive: GameDrive = GameDrive(0)) = drive.ledger(c.filesDir)
+    fun records(c: Context, drive: GameDrive = GameDrive(0)) = locked(c, "ledger") { recover(ledger(c, drive), { JSONObject() }) { JSONObject(it) } }
 
-    private fun record(c: Context, p: Component, hash: String?, result: String, code: Int?, token: String? = null, tree: String? = null) =
+    private fun record(c: Context, p: Component, hash: String?, result: String, code: Int?, token: String? = null, tree: String? = null, drive: GameDrive = GameDrive(0)) =
         locked(c, "ledger") {
-            val rows = recover(ledger(c), { JSONObject() }) { JSONObject(it) }
+            val rows = recover(ledger(c, drive), { JSONObject() }) { JSONObject(it) }
             val row = JSONObject().put("id", p.id).put("version", p.version).put("arch", p.arch)
                 .put("source", p.url).put("sha256", hash ?: JSONObject.NULL).put("date", Instant.now().toString())
-                .put("location", if (p.zip) winPath(c, p.home(c)) else p.rules.joinToString(", "))
+                .put("location", if (p.zip) winPath(c, p.home(c, drive), drive) else p.rules.joinToString(", "))
                 .put("result", result).put("exit", code ?: JSONObject.NULL).put("owner", token).put("tree", tree)
-            ledger(c).atomicWrite(rows.put(p.id, row).toString(2))
+            ledger(c, drive).atomicWrite(rows.put(p.id, row).toString(2))
         }
 
-    fun owned(c: Context, p: Component, row: JSONObject?): Boolean {
+    fun owned(c: Context, p: Component, row: JSONObject?, drive: GameDrive = GameDrive(0)): Boolean {
         if (!p.zip || row == null || row.optString("result") != "installed") return false
-        val dir = p.home(c)
+        val dir = p.home(c, drive)
         val tag = File(dir, ".vigil-owner")
-        try { PrivatePath.resolve(c.filesDir, dir.relativeTo(c.filesDir).invariantSeparatorsPath) }
+        try { PrivatePath.resolve(c.filesDir, dir.relativeTo(c.filesDir.canonicalFile).invariantSeparatorsPath) }
         catch (_: SecurityException) { return false }
-        return row.optString("location") == winPath(c, dir) &&
+        return row.optString("location") == winPath(c, dir, drive) &&
             tag.isFile && tag.length() == 36L && tag.readText() == row.optString("owner")
     }
 
@@ -95,10 +95,10 @@ internal object MoiTruong {
         }
     }
 
-    fun remove(c: Context, p: Component) = exclusive(c) {
-        val row = checkNotNull(records(c).optJSONObject(p.id))
-        check(owned(c, p, row))
-        val dir = p.home(c)
+    fun remove(c: Context, p: Component, drive: GameDrive = GameDrive(0)) = exclusive(c) {
+        val row = checkNotNull(records(c, drive).optJSONObject(p.id))
+        check(owned(c, p, row, drive))
+        val dir = p.home(c, drive)
         val trash = File(dir.parentFile, ".remove-" + java.util.UUID.randomUUID())
         check(dir.renameTo(trash))
         try {
@@ -110,7 +110,7 @@ internal object MoiTruong {
             throw e
         }
         erase(trash)
-        record(c, p, row.getString("sha256"), "removed", null)
+        record(c, p, row.getString("sha256"), "removed", null, drive = drive)
     }
 
     // Chỉ gỡ khi toàn bộ cây tệp vẫn giống lúc giải nén.
@@ -206,8 +206,8 @@ internal object MoiTruong {
             throw UserFailure(Look.t("Quá nhiều chuyển hướng", "Too many redirects"))
         }
 
-        fun install(c: Context, p: Component, progress: (String) -> Unit) = exclusive(c) {
-            if (p.detected(c)) return@exclusive
+        fun install(c: Context, p: Component, drive: GameDrive = GameDrive(0), progress: (String) -> Unit) = exclusive(c) {
+            if (p.detected(c, drive)) return@exclusive
             val file = File(c.filesDir, p.id + "-" + (p.digest ?: "latest") + ".part")
             var code: Int? = null
             var hash: String? = null
@@ -222,8 +222,8 @@ internal object MoiTruong {
                 hash = file.sha256()
                 if (!(p.digest == null || hash == p.digest)) throw UserFailure(Look.t("SHA-256 không khớp", "SHA-256 mismatch"))
                 tick()
-                val parent = if (p.zip) p.home(c).parentFile!! else c.filesDir
-                if (p.zip) PrivatePath.resolve(c.filesDir, p.home(c).relativeTo(c.filesDir).invariantSeparatorsPath)
+                val parent = if (p.zip) p.home(c, drive).parentFile!! else c.filesDir
+                if (p.zip) PrivatePath.resolve(c.filesDir, p.home(c, drive).relativeTo(c.filesDir.canonicalFile).invariantSeparatorsPath)
                 parent.mkdirs()
                 val dir = Files.createTempDirectory(parent.toPath(), ".install-").toFile()
                 temp = dir
@@ -234,18 +234,18 @@ internal object MoiTruong {
                 progress(Look.t("Đang hoàn tất cài đặt…", "Finishing setup…"))
                 if (p.zip) {
                     val src = dir.listFiles()!!.single()
-                    require(File(src, "bin/java.exe").length() > 0 && !p.home(c).exists())
+                    require(File(src, "bin/java.exe").length() > 0 && !p.home(c, drive).exists())
                     token = java.util.UUID.randomUUID().toString()
                     File(src, ".vigil-owner").writeText(token)
                     tree = treeHash(src)
-                    check(src.renameTo(p.home(c)))
+                    check(src.renameTo(p.home(c, drive)))
                 } else {
                     val exe = if (p.data.has("archive")) dir.listFiles()!!.single {
                         it.name.equals(p.data.getString("archive"), true)
                     } else File(dir, "package." + p.kind).also { check(file.renameTo(it)) }
                     fun run(f: File, key: String) {
-                        val args = p.data.getJSONArray(key).strings().map { it.replace("{dir}", winPath(c, dir)) }
-                        val result = Runner.exe(c, f, args, emptyMap(), 600)
+                        val args = p.data.getJSONArray(key).strings().map { it.replace("{dir}", winPath(c, dir, drive)) }
+                        val result = Runner.exe(c, f, args, emptyMap(), 600, drive)
                         code = result.code
                         if (!(result.ok)) throw UserFailure(Look.t("Bộ cài dừng, mã ", "Installer stopped, code ") + code)
                     }
@@ -254,10 +254,10 @@ internal object MoiTruong {
                         it.name.equals(p.data.getString("setup"), true)
                     }, "setupArgs")
                 }
-                if (!(p.detected(c))) throw UserFailure(Look.t("Không tìm thấy tệp sau khi cài", "Expected files missing after setup"))
-                record(c, p, hash, "installed", code, token, tree)
+                if (!(p.detected(c, drive))) throw UserFailure(Look.t("Không tìm thấy tệp sau khi cài", "Expected files missing after setup"))
+                record(c, p, hash, "installed", code, token, tree, drive)
             } catch (e: Exception) {
-                record(c, p, hash, if (e is CancellationException) "cancelled" else "failed", code)
+                record(c, p, hash, if (e is CancellationException) "cancelled" else "failed", code, drive = drive)
                 throw e
             } finally {
                 if (complete) file.delete()

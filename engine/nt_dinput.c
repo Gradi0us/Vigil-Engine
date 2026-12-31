@@ -279,12 +279,20 @@ static u32 object_fill(const Device *d, int i, u8 *o, u32 size, bool wide) { // 
     return size;
 }
 static u64 enum_objects(Cpu *c, bool wide) { // (callback, dữ liệu, loại)
-    DEV; const u64 fn = arg(c, 1), who = arg(c, 2); const u32 want = U32(3) & 0xff;
+    DEV; const u64 fn = arg(c, 1), who = arg(c, 2); const u32 flags = U32(3), want = flags & 0xff;
     _Alignas(16) u8 b[576];
     if (!fn) return E_INVALIDARG;
+    u32 required = flags & FF_ACTUATOR;
+    if (d->ver == 8) {
+        if (flags & 0xe0000020u) return E_INVALIDARG; // các bit không thuộc bộ lọc DIDFT_*
+        required |= flags & (0x02000000u | 0x10000000u); // FFEFFECTTRIGGER, OUTPUT
+        // wCollectionNumber của mọi đối tượng hiện là 0. NOCOLLECTION cần kèm loại.
+        const u32 collection = flags & 0x00ffff00u;
+        if (collection && (collection != 0x00ffff00u || !want)) return DI_OK;
+    }
     for (int i = 0; i < d->n; i++) {
         if (want && !(d->obj[i].type & want)) continue;
-        if (U32(3) & FF_ACTUATOR && !(d->obj[i].type & FF_ACTUATOR)) continue;
+        if ((d->obj[i].type & required) != required) continue;
         object_fill(d, i, b, wide ? 576 : 316, wide);
         if (!(u32)gcall(fn, 2, (u64)b, who)) break;
     }
@@ -294,10 +302,10 @@ F(dev_objs_a) { return enum_objects(c, false); }
 F(dev_objs_w) { return enum_objects(c, true); }
 static int find_obj(const Device *d, u32 obj, u32 how) { // how: 1 theo chỗ trong định dạng, 2 theo loại và số thứ tự
     for (int i = 0; i < d->n; i++) {
-        if (how == 1 && (d->has_format ? d->ofs[i] == (i32)obj : d->obj[i].native == obj)) return i;
+        if (how == 1 && (d->has_format ? d->ofs[i] >= 0 && (u32)d->ofs[i] == obj : d->obj[i].native == obj)) return i;
         if (how == 2 && (d->obj[i].type & 0xffffff) == (obj & 0xffffff)) return i;
         if (how == 2 && (d->obj[i].type & 0xffff00) == (obj & 0xffff00) && d->obj[i].type & obj & 0xff) return i;
-        if (how == 3 && (u32)(d->obj[i].page | d->obj[i].usage << 16) == obj) return i;
+        if (how == 3 && (((u32)d->obj[i].page << 16) | d->obj[i].usage) == obj) return i; // DIMAKEUSAGEDWORD(page, usage)
     }
     return -1;
 }
@@ -584,11 +592,21 @@ F(in_qi) {
 }
 F(in_addref) { return (u64)atomic_fetch_add(&P(Input, 0)->ref, 1) + 1; }
 F(in_free) { IN; const int left = atomic_fetch_sub(&in->ref, 1) - 1; if (!left) free(in); return (u64)left; }
+static int device_kind(const Guid *g, int *index) {
+    const Guid sys = DEVG(g->a), pad = instance_guid(KIND_PAD, g->d[7] & 3);
+    *index = 0;
+    if (guid_eq(g, &pad)) { *index = pad.d[7]; return KIND_PAD; }
+    if (!guid_eq(g, &sys)) return -1;
+    switch (g->a) {
+    case 0x6f1d2b60: case 0x6f1d2b80: case 0x6f1d2b81: return KIND_MOUSE;
+    case 0x6f1d2b61: case 0x6f1d2b82: case 0x6f1d2b83: return KIND_KEYBOARD;
+    case 0x6f1d2b70: return KIND_PAD;
+    default: return -1;
+    }
+}
 static u32 open_device(Input *in, const Guid *g, u64 *out) {
-    const Guid mouse = DEVG(g->a), pad = instance_guid(KIND_PAD, g->d[7] & 3); int kind = -1, index = 0;
+    int index; const int kind = device_kind(g, &index);
     static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, keys_once);
-    if (guid_eq(g, &mouse)) kind = g->a == 0x6f1d2b60 || g->a == 0x6f1d2b80 || g->a == 0x6f1d2b81 ? KIND_MOUSE : g->a == 0x6f1d2b61 || g->a == 0x6f1d2b82 || g->a == 0x6f1d2b83 ? KIND_KEYBOARD : g->a == 0x6f1d2b70 ? KIND_PAD : -1;
-    else if (guid_eq(g, &pad)) kind = KIND_PAD, index = pad.d[7];
     u32 packet; i32 v[16];
     if (kind < 0 || (kind == KIND_PAD && !pad_values(index, &packet, v))) return E_NOTREG;
     Device *d = calloc(1, sizeof(*d));
@@ -617,6 +635,12 @@ F(in_enum) { // (loại, callback, dữ liệu, cờ)
     IN; const u32 cls = U32(1), fl = U32(4); const u64 fn = arg(c, 2), who = arg(c, 3);
     _Alignas(16) u8 b[1104];
     if (!fn) return E_INVALIDARG;
+    if (in->ver == 8) {
+        // DI8DEVCLASS_ALL..GAMECTRL, DI8DEVTYPE_DEVICE..SUPPLEMENTAL.
+        if (cls > 4 && (cls < 0x11 || cls > 0x1c)) return E_INVALIDARG;
+        // ATTACHEDONLY, FORCEFEEDBACK, INCLUDEALIASES, INCLUDEPHANTOMS, INCLUDEHIDDEN.
+        if (fl & ~0x70101u) return E_INVALIDARG;
+    }
     for (int k = 0; k < 6; k++) {
         const int kind = k == 0 ? KIND_MOUSE : k == 1 ? KIND_KEYBOARD : KIND_PAD, pad = MAX(k - 2, 0);
         u32 packet; i32 v[16];
@@ -627,7 +651,20 @@ F(in_enum) { // (loại, callback, dữ liệu, cờ)
     }
     return DI_OK;
 }
-F(in_status) { const Guid *g = P(Guid, 1), pad = instance_guid(KIND_PAD, g ? g->d[7] & 3 : 0); u32 packet; i32 v[16]; if (!g) return E_POINTER; return guid_eq(g, &pad) && !pad_values(pad.d[7], &packet, v) ? DI_NOTATTACHED : DI_OK; }
+F(in_status) {
+    IN; const Guid *g = P(Guid, 1); int index;
+    if (!g) return E_POINTER;
+    const int kind = device_kind(g, &index);
+    if (in->ver == 8) {
+        if (kind < 0) return E_NOTREG;
+        // GUID_SysMouseEm[2], GUID_SysKeyboardEm[2] có thể mở nhưng không được liệt kê là đang gắn.
+        if (g->a >= 0x6f1d2b80 && g->a <= 0x6f1d2b83) return DI_NOTATTACHED;
+    }
+    if (kind != KIND_PAD || (in->ver != 8 && g->a == 0x6f1d2b70)) return DI_OK;
+    u32 packet; i32 v[16];
+    if (pad_values(index, &packet, v)) return DI_OK;
+    return g->a == 0x6f1d2b70 ? E_NOTREG : DI_NOTATTACHED;
+}
 F(in_init) { return U32(2) < 0x300 ? E_INVALIDARG : DI_OK; }
 F(in_find) { return 0x80070002u; }
 static u64 input_vt(int wide, int ver) {
@@ -665,6 +702,52 @@ F(class_object) { *P(u64, 2) = 0; return 0x80040111u; }
 
 // HID reports for the opt-in virtual keyboard and mouse only.
 #include "vg_hid.h"
+F(HidP_GetButtonCaps) {
+    return vg_hid_caps(vg_hid_kind(P(void, 3)), U32(0), 0, 0, 0, 0, P(void, 1), P(u16, 2));
+}
+F(HidP_GetValueCaps) {
+    return vg_hid_caps(vg_hid_kind(P(void, 3)), U32(0), 1, 0, 0, 0, P(void, 1), P(u16, 2));
+}
+F(HidP_GetSpecificButtonCaps) {
+    return vg_hid_caps(vg_hid_kind(P(void, 6)), U32(0), 0, (u16)U32(1), (u16)U32(2), (u16)U32(3), P(void, 4), P(u16, 5));
+}
+F(HidP_GetSpecificValueCaps) {
+    return vg_hid_caps(vg_hid_kind(P(void, 6)), U32(0), 1, (u16)U32(1), (u16)U32(2), (u16)U32(3), P(void, 4), P(u16, 5));
+}
+F(HidP_GetUsages) {
+    return vg_hid_usages(vg_hid_kind(P(void, 5)), U32(0), (u16)U32(1), (u16)U32(2), 0,
+        P(void, 3), P(u32, 4), P(u8, 6), U32(7));
+}
+F(HidP_GetUsagesEx) {
+    return vg_hid_usages(vg_hid_kind(P(void, 4)), U32(0), 0, (u16)U32(1), 1,
+        P(void, 2), P(u32, 3), P(u8, 5), U32(6));
+}
+F(HidP_MaxUsageListLength) {
+    return vg_hid_usage_count(vg_hid_kind(P(void, 2)), U32(0), (u16)U32(1));
+}
+static u32 axis_report(Cpu *c, bool write, bool scaled) {
+    return vg_hid_axis(vg_hid_kind(P(void, 5)), U32(0), (u16)U32(1), (u16)U32(2), (u16)U32(3),
+        write ? NULL : P(u32, 4), write ? U32(4) : 0, write, scaled, P(u8, 6), U32(7));
+}
+F(HidP_GetUsageValue) { return axis_report(c, false, false); }
+F(HidP_GetScaledUsageValue) { return axis_report(c, false, true); }
+F(HidP_SetUsageValue) { return axis_report(c, true, false); }
+F(HidP_SetScaledUsageValue) { return axis_report(c, true, true); }
+F(HidP_GetUsageValueArray) {
+    return vg_hid_set_array(vg_hid_kind(P(void, 6)), U32(0), (u16)U32(1), (u16)U32(2), (u16)U32(3), P(u8, 7), U32(8));
+}
+F(HidP_GetLinkCollectionNodes) {
+    unsigned kind = vg_hid_kind(P(void, 2));
+    if (!kind) return VG_HID_ERR(1);
+    u32 *count = P(u32, 1);
+    if (!count) return VG_HID_ERR(7);
+    u32 n = *count;
+    *count = 1;
+    if (!P(void, 0) || !n) return VG_HID_ERR(7);
+    u32 node[6] = { 0x10000u | (kind == 1 ? 2u : 6u), 0, 0, 1, 0, 0 };
+    memcpy(P(void, 0), node, sizeof node);
+    return VG_HID_OK;
+}
 F(HidP_MaxDataListLength) { return vg_hid_max(vg_hid_kind(P(void, 1)), U32(0)); }
 F(HidP_InitializeReportForID) {
     return vg_hid_init(vg_hid_kind(P(void, 2)), U32(0), (u8)U32(1), P(u8, 3), U32(4));
@@ -705,6 +788,6 @@ const Api api_dinput[] = {
     E("hid", HidD_GetHidGuid), H(HidD_GetAttributes), H(HidD_GetPreparsedData), H(HidD_FreePreparsedData), H(HidD_GetProductString), H(HidD_GetManufacturerString), H(HidD_GetSerialNumberString), H(HidD_GetIndexedString),
     H(HidD_GetFeature), H(HidD_SetFeature), H(HidD_GetInputReport), H(HidD_SetOutputReport), H(HidD_GetNumInputBuffers), H(HidD_SetNumInputBuffers), H(HidD_FlushQueue), H(HidD_GetPhysicalDescriptor),
     E("hid", HidP_MaxDataListLength), E("hid", HidP_InitializeReportForID), E("hid", HidP_GetData), E("hid", HidP_SetUsageValueArray),
-    E("hid", HidP_GetCaps), HP(HidP_GetButtonCaps), HP(HidP_GetValueCaps), HP(HidP_GetSpecificButtonCaps), HP(HidP_GetSpecificValueCaps), HP(HidP_GetUsages), HP(HidP_GetUsagesEx), HP(HidP_GetUsageValue), HP(HidP_GetScaledUsageValue),
-    HP(HidP_GetUsageValueArray), HP(HidP_GetLinkCollectionNodes), HP(HidP_SetUsages), HP(HidP_SetUsageValue), HP(HidP_SetScaledUsageValue), { "hid", "HidP_MaxUsageListLength", f_ok, NULL },
+    E("hid", HidP_GetCaps), E("hid", HidP_GetButtonCaps), E("hid", HidP_GetValueCaps), E("hid", HidP_GetSpecificButtonCaps), E("hid", HidP_GetSpecificValueCaps), E("hid", HidP_GetUsages), E("hid", HidP_GetUsagesEx), E("hid", HidP_GetUsageValue), E("hid", HidP_GetScaledUsageValue),
+    E("hid", HidP_GetUsageValueArray), E("hid", HidP_GetLinkCollectionNodes), HP(HidP_SetUsages), E("hid", HidP_SetUsageValue), E("hid", HidP_SetScaledUsageValue), E("hid", HidP_MaxUsageListLength),
     { 0 } };

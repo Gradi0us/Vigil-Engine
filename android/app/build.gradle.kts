@@ -2,11 +2,27 @@ import java.util.Properties
 import java.util.zip.ZipFile
 import org.jetbrains.kotlin.gradle.tasks.KotlinCompile
 
+buildscript {
+    if (file("src/pc/google-services.json").isFile &&
+        providers.gradleProperty("vigilFirebase").orNull != "false") {
+        repositories { google(); mavenCentral() }
+        dependencies { classpath("com.google.gms:google-services:4.4.2") }
+    }
+}
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
 }
 
+// A clean checkout builds offline. Never bind the test engine to the PC project.
+val hasFirebase = file("src/pc/google-services.json").isFile &&
+    providers.gradleProperty("vigilFirebase").orNull != "false"
+if (hasFirebase) {
+    apply(plugin = "com.google.gms.google-services")
+    tasks.matching { it.name.startsWith("processEngine") && it.name.endsWith("GoogleServices") }
+        .configureEach { enabled = false }
+}
 val loi = file("../../pc/loi")
 val rustTarget = layout.buildDirectory.dir("cargo")
 val nativeRoot = layout.buildDirectory.dir("generated/vigilpc")
@@ -52,6 +68,8 @@ android {
         create("pc") {
             dimension = "edition"
             applicationId = "com.vigil.pc"
+            versionCode = 511
+            versionName = "1.0.1"
         }
     }
     compileSdk = 35
@@ -60,8 +78,8 @@ android {
         applicationId = "com.vigil.engine"        // tên riêng: cài song song, không đụng app Vigil PC
         minSdk = 29                               // dưới Android 10, mỗi biến __thread là một lời gọi hàm có thể cấp bộ nhớ, không dùng được trong signal handler
         targetSdk = (providers.gradleProperty("vigilTarget").orNull ?: "34").toInt() // 34: từ 35 máy ép tràn viền mọi màn hình, chưa cần cho bản cài tay
-        versionCode = 579
-        versionName = "R18.49-preview"
+        versionCode = 675
+        versionName = "R31.5.0-preview"
         ndk { abiFilters += "arm64-v8a" }
         externalNativeBuild { cmake { targets += listOf("vigilengine", "vigilrun", "vigil-probe", "vigilnpu"); arguments += "-DANDROID_STL=none" } }
     }
@@ -70,6 +88,8 @@ android {
     androidResources { noCompress += "exe" }
     sourceSets.getByName("debug").assets.srcDir(file("build/qa186"))
     sourceSets.getByName("main").jniLibs.srcDir(nativeRoot)
+    sourceSets.getByName("engine").java.srcDir("src/offline/kotlin")
+    sourceSets.getByName("pc").java.srcDir(if (hasFirebase) "src/telemetry/kotlin" else "src/offline/kotlin")
     for (variant in listOf("engine", "pcDebug")) {
         sourceSets.maybeCreate(variant).apply {
             java.srcDir("src/tools/kotlin")
@@ -90,7 +110,7 @@ android {
 
 androidComponents.onVariants(androidComponents.selector().withName("pcRelease")) {
     it.androidResources.ignoreAssetsPatterns.add("tu-kiem")
-    it.packaging.jniLibs.excludes.addAll(listOf("**/libvigilnpu.so", "**/libvigilprobe.so"))
+    it.packaging.jniLibs.excludes.add("**/libvigilprobe.so")
 }
 
 val abi = "aarch64-linux-android"
@@ -138,10 +158,16 @@ tasks.matching { it.name.matches(Regex("assemble(Engine|Pc)(Debug|Release)")) }.
     doLast {
         apks.get().asFile.walk().filter { it.extension == "apk" }.forEach { apk ->
             ZipFile(apk).use { z ->
-                for (n in listOf("libvigilpc.so", "libvigilengine.so", "libvigilrun.so", "libvigilprobe.so", "libvigilnpu.so")) if (!(apk.name.startsWith("app-pc-release") && n in listOf("libvigilnpu.so", "libvigilprobe.so")) && z.getEntry("lib/arm64-v8a/$n") == null) logger.warn("CẢNH BÁO: ${apk.name} thiếu $n, xem mục Lỗi hay gặp trong docs/CHAY-TREN-DIEN-THOAI.md")
+                for (n in listOf("libvigilpc.so", "libvigilengine.so", "libvigilrun.so", "libvigilprobe.so", "libvigilnpu.so")) if (!(apk.name.startsWith("app-pc-release") && n == "libvigilprobe.so") && z.getEntry("lib/arm64-v8a/$n") == null) logger.warn("CẢNH BÁO: ${apk.name} thiếu $n, xem mục Lỗi hay gặp trong docs/CHAY-TREN-DIEN-THOAI.md")
             }
         }
     }
 }
 
-dependencies { testImplementation("junit:junit:4.13.2") }
+dependencies {
+    testImplementation("junit:junit:4.13.2")
+    if (hasFirebase) {
+        add("pcImplementation", platform("com.google.firebase:firebase-bom:33.16.0"))
+        add("pcImplementation", "com.google.firebase:firebase-analytics")
+    }
+}

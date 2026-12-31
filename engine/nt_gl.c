@@ -1,6 +1,7 @@
 // opengl32.dll của engine: OpenGL 1.1 tới 3.3 (core và compatibility) trên máy vẽ d3d_gfx.c.
 // Mọi ảnh, kể cả ảnh cửa sổ, nằm trong bộ nhớ theo đúng OpenGL: hàng 0 là đáy. Chỉ lúc đưa ra màn hình mới lật lại, nên glReadPixels, FBO, gl_FragCoord không cần xử lý riêng.
 // Hàm 1.1 xuất từ dll "opengl32"; hàm mở rộng nằm ở tên giả "vigl", chỉ lấy được qua wglGetProcAddress.
+#include "metric_api.h"
 #include "gl_slang.h"
 #include "gl_fmt.h"
 #include "toi_uu.h"
@@ -413,7 +414,32 @@ G(glGetUniformiv) { Prog *p = pr_get(g, U32(0)); int l = I32(1); i32 *o = P(i32,
 // ======== ma trận ========
 static void m_id(float *m) { memset(m, 0, 64); m[0] = m[5] = m[10] = m[15] = 1; }
 static void m_mul(float *o, const float *a, const float *b) { float r[16]; for (int c = 0; c < 4; c++) for (int j = 0; j < 4; j++) r[c * 4 + j] = a[j] * b[c * 4] + a[4 + j] * b[c * 4 + 1] + a[8 + j] * b[c * 4 + 2] + a[12 + j] * b[c * 4 + 3]; memcpy(o, r, 64); }
-static void m_inv(float *o, const float *m) { double a[4][8]; for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) { a[i][j] = m[j * 4 + i]; a[i][4 + j] = i == j; } for (int i = 0; i < 4; i++) { int p = i; for (int k = i + 1; k < 4; k++) if (fabs(a[k][i]) > fabs(a[p][i])) p = k; if (a[p][i] == 0) { m_id(o); return; } for (int j = 0; j < 8; j++) { double t = a[i][j]; a[i][j] = a[p][j]; a[p][j] = t; } double q = 1 / a[i][i]; for (int j = 0; j < 8; j++) a[i][j] *= q; for (int k = 0; k < 4; k++) if (k != i) { double f = a[k][i]; for (int j = 0; j < 8; j++) a[k][j] -= f * a[i][j]; } } for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) o[j * 4 + i] = (float)a[i][4 + j]; }
+// Nửa trái chứa ma trận theo hàng. Khi thành công, nửa phải chứa nghịch đảo.
+// GLU cần phân biệt ma trận suy biến với ma trận đơn vị và giữ độ chính xác double.
+static bool m_inverse_rows(double a[4][8]) {
+    for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) a[i][4 + j] = i == j;
+    for (int i = 0; i < 4; i++) {
+        int p = i;
+        for (int k = i + 1; k < 4; k++) if (fabs(a[k][i]) > fabs(a[p][i])) p = k;
+        if (a[p][i] == 0) return false;
+        if (p != i) for (int j = 0; j < 8; j++) {
+            double t = a[i][j]; a[i][j] = a[p][j]; a[p][j] = t;
+        }
+        double q = 1 / a[i][i];
+        for (int j = 0; j < 8; j++) a[i][j] *= q;
+        for (int k = 0; k < 4; k++) if (k != i) {
+            double f = a[k][i];
+            for (int j = 0; j < 8; j++) a[k][j] -= f * a[i][j];
+        }
+    }
+    return true;
+}
+static void m_inv(float *o, const float *m) {
+    double a[4][8];
+    for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) a[i][j] = m[j * 4 + i];
+    if (!m_inverse_rows(a)) { m_id(o); return; }
+    for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) o[j * 4 + i] = (float)a[i][4 + j];
+}
 static void m_vec(float *o, const float *m, const float *v) { float r[4]; for (int j = 0; j < 4; j++) r[j] = m[j] * v[0] + m[4 + j] * v[1] + m[8 + j] * v[2] + m[12 + j] * v[3]; memcpy(o, r, 16); }
 static Stk *stk(GL *g) { return g->mm == 0x1701 ? &g->pj : g->mm == 0x1702 ? &g->tx[g->act & 7] : &g->mv; }
 static float *top(Stk *s) { return s->m[s->n]; }
@@ -747,7 +773,13 @@ static u64 wgl_swap(Cpu *c) {
     u64 w = gdi_dc_window(arg(c, 0)); GL *g = cur; if (!g || !w || g->hwnd != w) return 1; if (!g->swap && !(g->swap = swap_new(g->d, w))) return 0; if (!fb_size(g)) return 0; GTex *src = g->col, *tmp = NULL; const GTexDesc *q = gtex_desc(src); if (q->samples > 1) { GTexDesc r = *q; r.samples = 1; tmp = gtex_new(g->d, &r, NULL); if (!tmp) return 0; gfx_resolve(g->g, tmp, 0, 0, src, 0, 0, q->fmt); src = tmp; }
     if (!g->flip) g->flip = prog_from(g, "#version 330\nvoid main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(p*2.0-1.0,0.0,1.0);}", "#version 330\nuniform sampler2D t0;out vec4 o;void main(){ivec2 z=textureSize(t0,0);ivec2 p=ivec2(gl_FragCoord.xy);o=vec4(texelFetch(t0,ivec2(p.x,z.y-1-p.y),0).rgb,1.0);}"); // lật trục y đúng một lần, ở đây
     if (g->flip) { GView *sv = plain_view(g, src, 0, 0, G_SRV), *rt = g->vback; gfx_targets(g->g, &rt, 1, NULL); VkViewport v = { 0, 0, (float)g->w, (float)g->h, 0, 1 }; gfx_viewports(g->g, &v, 1); GBlend b; memset(&b, 0, sizeof b); b.sample_mask = ~0u; b.rt[0].mask = 15; gfx_blend(g->g, &b); GDepth z; memset(&z, 0, sizeof z); gfx_depth(g->g, &z); GRaster r; memset(&r, 0, sizeof r); r.depth_clip = 1; gfx_raster(g->g, &r); gfx_input(g->g, NULL, 0); gfx_shader(g->g, SH_VS, g->flip->vs); gfx_shader(g->g, SH_GS, NULL); gfx_shader(g->g, SH_PS, fs_get(g, g->flip, 0, false)); gfx_topology(g->g, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, 0, false); if (sv) gfx_srv(g->g, SH_PS, 0, sv); gfx_draw(g->g, 3, 1, 0, 0); gfx_srv(g->g, SH_PS, 0, NULL); if (sv) gview_free(sv); }
-    if (tmp) gtex_free(tmp); u32 r = gfx_present(g->g, g->swap, g->back, wf_get(w)->interval); g->frames++; frame_present(); return !(r >> 31);
+    if (tmp) gtex_free(tmp);
+    // gfx_present -> swap_present_image owns the frame boundary for GL
+    // and D3D alike. A second tick here doubles FPS and halves ADPF periods.
+    u32 r = gfx_present(g->g, g->swap, g->back, wf_get(w)->interval);
+    g->frames++;
+    if (!r) METRIC_API(2);
+    return !(r >> 31);
 }
 static u64 wgl_interval(Cpu *c) { if (I32(0) < -1) return 0; GL *g = cur; if (g && g->hwnd) wf_get(g->hwnd)->interval = abs(I32(0)); return 1; } static u64 wgl_getint(Cpu *c) { (void)c; GL *g = cur; return g && g->hwnd ? (u64)wf_get(g->hwnd)->interval : 1; }
 static u64 wgl_exts(Cpu *c) { (void)c; return (u64)"WGL_ARB_extensions_string WGL_EXT_extensions_string WGL_ARB_create_context WGL_ARB_create_context_profile WGL_ARB_pixel_format WGL_EXT_swap_control WGL_ARB_multisample WGL_ARB_framebuffer_sRGB "; }
@@ -784,6 +816,95 @@ L(gluOrtho2D) {
     mulm(g, m);
     return 0;
 }
+// Không cần ngữ cảnh WGL. Đọc dữ liệu của chương trình trước khi ghi ba kết quả.
+static void glu_vec(double *out, const double *m, const double *v) {
+    for (int i = 0; i < 4; i++)
+        out[i] = m[i]*v[0] + m[i+4]*v[1] + m[i+8]*v[2] + m[i+12]*v[3];
+}
+static u64 glu_coords(Cpu *c, bool inverse) {
+    const double *model = P(double, 3), *proj = P(double, 4);
+    const i32 *vp = P(i32, 5);
+    double *x = P(double, 6), *y = P(double, 7), *z = P(double, 8);
+    if (!model || !proj || !vp || !x || !y || !z) return 0;
+    double v[4] = { argd(c, 0), argd(c, 1), argd(c, 2), 1 }, out[4];
+    if (inverse) {
+        double a[4][8], col[4];
+        for (int j = 0; j < 4; j++) {
+            glu_vec(col, proj, model + 4*j);
+            for (int i = 0; i < 4; i++) a[i][j] = col[i];
+        }
+        if (!m_inverse_rows(a)) return 0;
+        v[0] = 2 * ((v[0] - vp[0]) / vp[2]) - 1;
+        v[1] = 2 * ((v[1] - vp[1]) / vp[3]) - 1;
+        v[2] = 2 * v[2] - 1;
+        for (int i = 0; i < 4; i++)
+            out[i] = a[i][4]*v[0] + a[i][5]*v[1] + a[i][6]*v[2] + a[i][7];
+    } else {
+        double eye[4];
+        glu_vec(eye, model, v);
+        glu_vec(out, proj, eye);
+    }
+    if (out[3] == 0) return 0;
+    for (int i = 0; i < 3; i++) out[i] /= out[3];
+    if (!inverse) {
+        out[0] = vp[0] + vp[2] * ((out[0] + 1) * 0.5);
+        out[1] = vp[1] + vp[3] * ((out[1] + 1) * 0.5);
+        out[2] = (out[2] + 1) * 0.5;
+    }
+    *x = out[0]; *y = out[1]; *z = out[2];
+    return 1;
+}
+static u64 gluProject(Cpu *c) { return glu_coords(c, false); }
+static u64 gluUnProject(Cpu *c) { return glu_coords(c, true); }
+static u64 gluGetString(Cpu *c) {
+    switch (U32(0)) {
+    case 100800: return (u64)"1.2.2.0 Vigil";
+    case 100801: return (u64)"";
+    default: return 0;
+    }
+}
+
+static void glu_cross(double *out, const double *a, const double *b) {
+    out[0] = a[1]*b[2] - a[2]*b[1];
+    out[1] = a[2]*b[0] - a[0]*b[2];
+    out[2] = a[0]*b[1] - a[1]*b[0];
+}
+static void glu_normalize(double *v) {
+    double length = hypot(hypot(v[0], v[1]), v[2]);
+    if (length != 0) for (int i = 0; i < 3; i++) v[i] /= length;
+}
+L(gluLookAt) {
+    if (g->in) { err(g, 0x502); return 0; }
+    double eye[3], back[3], up[3], right[3];
+    for (int i = 0; i < 3; i++) {
+        eye[i] = argd(c, i);
+        back[i] = eye[i] - argd(c, i+3);
+        up[i] = argd(c, i+6);
+    }
+    glu_normalize(back);
+    glu_cross(right, up, back);
+    glu_normalize(right);
+    glu_cross(up, back, right);
+    float m[16]; m_id(m);
+    for (int i = 0; i < 3; i++) {
+        m[4*i] = (float)right[i];
+        m[4*i+1] = (float)up[i];
+        m[4*i+2] = (float)back[i];
+    }
+    mulm(g, m);
+    transl(g, (float)-eye[0], (float)-eye[1], (float)-eye[2]);
+    return 0;
+}
+// LV sao chép viewport khi biên dịch display list, kể cả khi chương trình đổi mảng sau đó.
+LV(gluPickMatrix, 4, 4 * sizeof(i32)) {
+    const i32 *vp = P(i32, 4);
+    double x = argd(c, 0), y = argd(c, 1), w = argd(c, 2), h = argd(c, 3);
+    if (!vp || w <= 0 || h <= 0) return 0;
+    if (g->in) { err(g, 0x502); return 0; }
+    transl(g, (float)((vp[2] - 2*(x - vp[0])) / w), (float)((vp[3] - 2*(y - vp[1])) / h), 0);
+    scale(g, (float)(vp[2] / w), (float)(vp[3] / h), 1);
+    return 0;
+}
 static u64 gluErrorString(Cpu *c) {
     static const char *const errors[] = { "invalid enumerant", "invalid value", "invalid operation",
         "stack overflow", "stack underflow", "out of memory" };
@@ -796,6 +917,11 @@ static u64 gluErrorString(Cpu *c) {
     return 0;
 }
 const Api api_gl[] = {
+    { "glu32", "gluGetString", gluGetString, NULL },
+    { "glu32", "gluLookAt", gluLookAt, NULL },
+    { "glu32", "gluPickMatrix", gluPickMatrix, NULL },
+    { "glu32", "gluProject", gluProject, NULL },
+    { "glu32", "gluUnProject", gluUnProject, NULL },
     { "glu32", "gluPerspective", gluPerspective, NULL },
     { "glu32", "gluOrtho2D", gluOrtho2D, NULL },
     { "glu32", "gluErrorString", gluErrorString, NULL },

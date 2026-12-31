@@ -50,9 +50,15 @@ internal class PlaySession(private val log: File, private val debugLog: File?, f
             for (i in 0 until n) when (messages[i].toInt().toChar()) {
                 'F' -> frame()
                 'X' -> {
-                    flush(closing = true)
-                    end()
-                    Os.write(fd, messages, 0, 1)
+                    try {
+                        flush(closing = true)
+                        end()
+                    } finally {
+                        // The native side has a bounded exit wait and may
+                        // have closed its end during a slow filesystem flush.
+                        try { Os.write(fd, messages, 0, 1) }
+                        catch (_: android.system.ErrnoException) { }
+                    }
                     return@addOnFileDescriptorEventListener 0
                 }
             }

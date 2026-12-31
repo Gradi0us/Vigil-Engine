@@ -57,6 +57,8 @@ for test in npu_filters_host npu_present; do
 done
 gcc -std=gnu11 -O2 -Wall -Wextra -I. -I../core -ffunction-sections -Wl,--gc-sections tests/nhom_thu.c toi_uu.c -pthread -lm -o "$T/nhom_thu" &&
     VIGIL_OPT="" "$T/nhom_thu" && ok nhom_thu || no nhom_thu
+gcc -std=gnu11 -O2 -Wall -Wextra tests/vk_guest_memory.c -pthread -o "$T/vk_guest_memory" &&
+    "$T/vk_guest_memory" && ok vk_guest_memory || no vk_guest_memory
 gcc -std=gnu11 -O2 -Wall -Wextra -I. -I../core tests/vai_thu.c toi_uu.c ../core/nhip.c -pthread -lm -o "$T/vai_thu" &&
     "$T/vai_thu" && ok vai_thu || no vai_thu
 gcc -std=gnu11 -O2 -Wall -Wextra tests/npu_thu.c -pthread -lm -o "$T/npu_thu" && timeout 15 "$T/npu_thu" && ok npu_thu || no npu_thu
@@ -66,6 +68,8 @@ gcc -std=gnu11 -O2 -Wall -Wextra -I. -I../core tests/snd_clock.c bo_nho.c toi_uu
     "$T/snd_clock" > "$T/snd_clock.txt" &&
     VIGIL_OPT=mem.dong=1 "$T/snd_clock" > "$T/snd_dynamic.txt" && ok snd_clock || no snd_clock
 gcc -std=gnu11 -O2 -Wall -Wextra -o "$T/arm_caps" tests/arm_caps.c && "$T/arm_caps" && ok "tắt từng tính năng ARM" || no arm_caps
+gcc -std=gnu11 -O2 -Wall -Wextra -I. -I../core tests/jit_index.c -o "$T/jit_index" &&
+    "$T/jit_index" && ok "JIT cache index" || no jit_index
 gcc -std=gnu11 -O2 -Wall -Wextra -o "$T/vai_thu" tests/vai_thu.c toi_uu.c ../core/nhip.c -lm -lpthread 2> "$T/vai_thu.dung" && "$T/vai_thu" > /dev/null 2>&1 && ok "vai_thu: chọn nhân theo sức" || no "vai_thu"
 gcc -std=gnu11 -O2 -I. -I../core -o "$T/ram_thu" tests/ram_thu.c bo_nho.c dieu_phoi.c toi_uu.c ../core/nhip.c -lm -lpthread && "$T/ram_thu" cao > "$T/cao.txt" 2>&1 && ok "$(tail -1 "$T/cao.txt")" || no "mức cao"
 gcc -std=gnu11 -O2 -Wall -Wextra -I. -I../core tests/ram_dong.c dieu_phoi.c toi_uu.c ../core/nhip.c -lm -lpthread -o "$T/ram_dong" &&
@@ -541,6 +545,7 @@ if { coi 3d || coi arm3d; } && [ -s "$G/d11.exe" ] && [ -f "$ICD" ]; then # lớ
     } END {exit !(total==17 && peak==17)}' "$T/d12.nap.1.err" && ok "nap COPY 17 không Present" || no "nap COPY 17 không Present"
     [ "$(wc -l < "$T/nap.0.rgba")" -eq 64 ] && cmp "$T/nap.0.rgba" "$T/nap.1.rgba" && ok "nap RGBA" || no "nap RGBA"
     gcc -std=gnu11 -O2 -Wall -Wextra tests/d3d_area.c -o "$T/d3d_area" && "$T/d3d_area" && ok d3d_area || no d3d_area
+    gcc -std=gnu11 -O2 -Wall -Wextra tests/d3d_vrs.c -o "$T/d3d_vrs" && "$T/d3d_vrs" && ok d3d_vrs || no d3d_vrs
     VIGIL_TEST_MB=1 VIGIL_OPT="mem.conlai=1" ve dxgi.budget "$X" "$G/dxgi.exe" budget
     # In hex không mất bit, bỏ phần đệm hàng. Giữ nguyên mọi công tắc khác giữa các lần chạy.
     for api in d11 d12; do

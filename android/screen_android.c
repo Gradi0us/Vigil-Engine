@@ -13,6 +13,18 @@ extern int screen_w, screen_h;                      // cỡ màn hình ảo hi�
 // ---- mặt vẽ ----
 static pthread_mutex_t win_mu = PTHREAD_MUTEX_INITIALIZER;
 static ANativeWindow *win;
+static _Atomic bool detached; // only after Android has withdrawn an existing surface
+bool gui_native_occluded(void);
+bool gui_native_occluded(void) {
+    return atomic_load_explicit(&detached, memory_order_acquire);
+}
+bool gui_native_matches(const void *window);
+bool gui_native_matches(const void *window) {
+    pthread_mutex_lock(&win_mu);
+    bool match = win && window == win;
+    pthread_mutex_unlock(&win_mu);
+    return match;
+}
 static Picture picture;
 static bool taken; // Vulkan đang giữ mặt vẽ, CPU không được khoá.
 void gui_native_picture(void *window, Picture area);
@@ -42,7 +54,9 @@ static void show(void) { // giữ win_mu
 static bool open_screen(int w, int h) { (void)w; (void)h; return true; }
 static void put_frame(const u32 *px, int w, int h, int pitch, bool from_kid) {
     pthread_mutex_lock(&win_mu);
-    if (relayed && !from_kid) { pthread_mutex_unlock(&win_mu); return; }
+    // A GDI repaint of the underlying HWND isn't a presented frame when a
+    // native swapchain owns the output. Avoid converting an invisible bitmap.
+    if (taken || (relayed && !from_kid)) { pthread_mutex_unlock(&win_mu); return; }
     relayed = from_kid;
     if (w != last_w || h != last_h) {
         u32 *p = malloc((size_t)w * (size_t)h * 4);
@@ -66,7 +80,13 @@ void vigil_surface(ANativeWindow *w) {
     if (w) ANativeWindow_acquire(w);
     pthread_mutex_lock(&win_mu);
     ANativeWindow *old = win;
-    win = w; taken = touched = false; picture = (Picture){0};
+    // Surface lifetime and renderer ownership are independent. Reserving the
+    // new queue until Vulkan returns prevents show() binding it to the CPU
+    // in the gap between surfaceChanged and the next DXGI Present.
+    if (old != w) { touched = false; picture = (Picture){0}; }
+    win = w;
+    if (w) detached = false;
+    else if (old) { detached = true; gui_filled(0); }
     show();
     pthread_cond_broadcast(&win_cv);
     pthread_mutex_unlock(&win_mu);
@@ -77,6 +97,16 @@ void *gui_native_window(u64 hwnd) { // nt_vk.c: mặt vẽ cho VkSurfaceKHR, ch�
     static ANativeWindow *lent;                     // giữ hộ tới lần hỏi sau, để app thả mặt vẽ giữa chừng thì driver chưa cầm con trỏ chết
     if (ban_on) return NULL;                        // mặt bàn chung ghép bằng CPU: ảnh của game đi đường chép
     pthread_mutex_lock(&win_mu);
+    if (!win && detached) {
+        // Occluded applications sometimes present in a tight retry loop. Sleep
+        // only while detached. Reattaching signals this condition immediately.
+        struct timespec until;
+        clock_gettime(CLOCK_MONOTONIC, &until);
+        until.tv_nsec += 50000000;
+        if (until.tv_nsec >= 1000000000) { until.tv_sec++; until.tv_nsec -= 1000000000; }
+        while (!win && detached)
+            if (pthread_cond_timedwait_monotonic_np(&win_cv, &win_mu, &until)) break;
+    }
     if (win && touched && !taken && !asking && renew) { // CPU đã vẽ lên đây (nền cửa sổ, màn chờ): xin app mặt vẽ mới tinh rồi mới cho mượn
         struct timespec t; clock_gettime(CLOCK_REALTIME, &t); t.tv_sec += 2;
         asking = true; pthread_mutex_unlock(&win_mu); renew(renew_who); pthread_mutex_lock(&win_mu);
@@ -84,7 +114,8 @@ void *gui_native_window(u64 hwnd) { // nt_vk.c: mặt vẽ cho VkSurfaceKHR, ch�
         asking = false;
     }
     if (win != lent) { if (lent) ANativeWindow_release(lent); if ((lent = win)) ANativeWindow_acquire(lent); }
-    taken = win != NULL; gui_filled(taken ? hwnd : 0);
+    if (win) taken = true;
+    gui_filled(win ? hwnd : 0);
     ANativeWindow *w = win;
     pthread_mutex_unlock(&win_mu);
     return w;

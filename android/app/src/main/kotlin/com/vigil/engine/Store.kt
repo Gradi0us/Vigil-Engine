@@ -180,6 +180,21 @@ object Store {
     fun env(c: Context): LinkedHashMap<String, String> {
         val e = LinkedHashMap<String, String>()
         e.putAll(MoiTruong.env)
+        e.putAll(HardwareSettings.read(c).environment())
+        // Map the actual system zone once per launch. A raw offset such as
+        // "+07" is not a Windows time-zone key and cannot identify DST rules.
+        android.icu.util.TimeZone.getWindowsID(java.util.TimeZone.getDefault().id)
+            ?.takeIf { it.isNotBlank() && it.length < 128 }
+            ?.let { e["VIGIL_TZ_KEY"] = it }
+        // powrprof reads seconds. Do not modify the phone's timeout or
+        // request write access. Some vendor profiles restrict this query.
+        try {
+            val ms = android.provider.Settings.System.getInt(
+                c.contentResolver, android.provider.Settings.System.SCREEN_OFF_TIMEOUT, -1
+            )
+            if (ms >= 0) e["VIGIL_DISPLAY_IDLE_S"] = ((ms.toLong() + 999) / 1000).toString()
+        } catch (_: SecurityException) { /* Setting is unavailable. */ }
+        TempStorage.configure(c, e, TempStorage.mode(c))
         val tmp = tmp(c).path
         e["HOME"] = tmp; e["TMPDIR"] = tmp
         e["VIGIL_CHILD"] = runner(c).path                                                 // CreateProcess mở tiến trình con bằng tệp này

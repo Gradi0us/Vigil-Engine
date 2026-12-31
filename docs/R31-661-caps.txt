@@ -1,0 +1,12 @@
+c8e95dbd5ad1c3c606aeea68427a648743c37a3a6807fe0f61b7ead20cc8b2f1  /data/local/tmp/vigil-ref-66100000a12b/libvigilengine.so
+[R31CAP] vendor=5045 device=3900702736 driver=226496512 api=4206897 uuid=699fa480eab7ea092d2070d95de8b1a9 top=45056 selected=0 required=511 native=509 partial=2 missing=2 formats_missing=0 samples=31 stage_buffers=8388608 stage_images=8388608 set_buffers=8388608 set_images=8388608 outputs=16777224 cb_range=2147483648 cb_alignment=16 dim1=16384 dim2=16384 dim3=16384 layers=4096 mrt=8 threads=1024
+[R31CAP] vendor=5045 device=3900702736 driver=226496512 api=4206897 uuid=699fa480eab7ea092d2070d95de8b1a9 top=45056 selected=45056 required=511 native=509 partial=2 missing=2 formats_missing=0 samples=31 stage_buffers=8388608 stage_images=8388608 set_buffers=8388608 set_images=8388608 outputs=16777224 cb_range=2147483648 cb_alignment=16 dim1=16384 dim2=16384 dim3=16384 layers=4096 mrt=8 threads=1024
+QA693 only=887a0004 selected=0
+QA693 logic=1 partial=1 offset=1 copy=0 forced_mrt=0
+QA693 optional_hr=00000000 tiled=0 minmax=1
+QA693 forced=0 hr=00000000
+QA693 forced=1 hr=00000000
+QA693 forced=4 hr=00000000
+QA693 forced=8 hr=00000000
+QA693 forced=16 hr=80070057
+QA693 level=b000 checks=56 failures=0 blocked=1

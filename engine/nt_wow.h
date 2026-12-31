@@ -32,6 +32,8 @@ u32 wow_iface_named(const char *name);
 bool wow_is_rev(u64 v);                      // v là bản đại diện của một đối tượng do chương trình 32 bit viết
 u64 wow_engine_at(Cpu *c, u64 at, int n, const u64 *v); // nt_wow_api.c
 u32 wow_stub_named(const char *dll, const char *name, u64 at64);
+bool wow_prepare_teb(Thread *owner);
+void wow_release_teb(Cpu *c);
 void wow_thread(Cpu *c);
 enum { WOW_ERRNO = 0x800 };                  // chỗ trong TEB32 giữ errno mà chương trình thấy
 extern __thread int *wow_errno;
@@ -54,6 +56,8 @@ u64 wow_cs_cell(u32 *p);                     // nt_wow.c: CRITICAL_SECTION của
 bool wow_unload(Cpu *c, u32 base);
 typedef struct Mod32 {
     struct Mod32 *next;
+    bool pinned, unresolved;
+    u8 resource_tag;
     u32 base, size, entry, tls_dir, tls_index; int refs; bool exe, started, embedded;
     char name[64], path[1024];
 } Mod32;
@@ -62,6 +66,9 @@ u32 wow_proc(u32 module, const char *name, u32 ordinal);
 u32 wow_library(const char *name, u32 *err);
 Mod32 *wow_module_at(u32 at);
 Mod32 *wow_module_named(const char *name);
+u32 wow_library_flags(const char *name, u32 flags, u32 *err);
+u32 wow_module_query(const char *name, u32 address, u32 flags);
+Mod32 *wow_resource_handle(u32 handle);
 extern u32 wow_peb;
 u32 wow_data(const char *name);             // nt_wow_api.c: biến do msvcrt xuất ra, 0 nếu không biết
 

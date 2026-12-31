@@ -195,6 +195,7 @@ typedef struct Member {
     cpu_set_t base; // mặt nạ do nhip.nhan hoặc luồng nộp lệnh chọn khi không dùng vai
     bool have_base, in_library;
     bool sampled, heavy, extra, moved, lowered, clamped;
+    int spread; // 0 = mặc định, n = thử nhân n - 1
 } Member;
 static pthread_mutex_t role_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_key_t member_key;
@@ -203,6 +204,19 @@ static __thread Member *mine;
 static Member *members;
 static cpu_set_t online;
 static bool have_initial, running, active, loading, requested;
+// Android may narrow the process cpuset while the activity is hidden. The
+// effective mask of a pinned native worker can remain narrow after promotion.
+// Only repair restrictions also witnessed on the unpinned lifecycle thread.
+// All state here is protected by role_mu. Nothing is added to frame_present.
+static struct {
+    bool paused, settling;
+    int control_tid;
+    cpu_set_t foreground, background;
+    i64 deadline;
+    unsigned resumes, recovered, deferred, timeouts;
+} lifecycle;
+static unsigned config_epoch;
+static bool transitioning(void) { return lifecycle.paused || lifecycle.settling; }
 static i64 crowded_until; // nhân đỉnh đang bị việc khác giành: cho luồng chính sang nhân mạnh kế tiếp tới lúc này
 
 static _Atomic i64 shown_at;
@@ -211,6 +225,7 @@ static int fastest = -1;
 static Masks masks;
 static _Atomic int presenter;
 static int reserved_cpu = -1;
+static int spread_main = -1;
 static _Atomic u64 dependency;
 static _Atomic bool tail_pending;
 static i64 hint_expiry;
@@ -264,12 +279,12 @@ static void observe(Member *r, const cpu_set_t *now) {
 }
 static bool observe_member(Member *r) {
     cpu_set_t now;
-    if (r->role == FREE || sched_getaffinity(r->tid, sizeof now, &now)) return false;
+    if (transitioning() || r->role == FREE || sched_getaffinity(r->tid, sizeof now, &now)) return false;
     observe(r, &now);
     return true;
 }
 static void move_member(Member *r, const cpu_set_t *mask) {
-    if (r->in_library) return;
+    if (transitioning() || r->in_library) return;
     cpu_set_t set;
     cpu_set_t allowed, current;
     CPU_AND(&allowed, &r->old, &online);
@@ -370,15 +385,40 @@ static void position(Member *r) {
     if (role == GAME && boost && opt_on(OPT_SYNC_TAIL)) role = HEAVY;
     Masks local;
     bool by_role = opt_on(OPT_SYNC_ROLE);
-    bool enable = active && by_role && local_masks(&local, role_power, role_n, &r->old);
-    const cpu_set_t *mask = enable ? role_mask(&local, role, loading, primary.current >= 0) : NULL;
-    if (enable && role == HEAVY && r->extra && CPU_COUNT(&local.extra)) mask = &local.extra;
-    if (enable && role == MAIN && crowded_until) mask = &local.wide;
+    // The common case has the same eligible CPUs as probe_roles(). Reuse
+    // the tier calculation even when some of the original CPUs went offline.
+    const Masks *available = &masks;
+    bool enable = active && by_role;
+    if (enable) {
+        cpu_set_t allowed;
+        CPU_AND(&allowed, &r->old, &online);
+        if (CPU_EQUAL(&allowed, &online)) enable = CPU_COUNT(&masks.main) != 0;
+        else {
+            available = &local;
+            enable = local_masks(&local, role_power, role_n, &r->old);
+        }
+    }
+    const cpu_set_t *mask = enable ? role_mask(available, role, loading, primary.current >= 0) : NULL;
+    if (enable && role == HEAVY && r->extra && CPU_COUNT(&available->extra)) mask = &available->extra;
+    if (enable && role == MAIN && crowded_until) mask = &available->wide;
     if (!by_role && r->have_base && (r->role == HEAVY || opt_on(OPT_SYNC_CORE))) mask = &r->base;
     cpu_set_t set;
     if (active && level >= 2) {
         set = balance_mask(r, primary.current, reserved_cpu, role_power, role_n, level == 3 && boost, mask);
         mask = &set;
+    } else if (active && by_role && level == 1 && !loading && !crowded_until &&
+               !boost && opt_on(OPT_SYNC_SPREAD) && spread_main >= 0) {
+        int core = role == MAIN ? spread_main : r->spread - 1;
+        if (core >= 0 && CPU_ISSET(core, &r->old) && CPU_ISSET(core, &online)) {
+            CPU_ZERO(&set);
+            CPU_SET(core, &set);
+            mask = &set;
+        } else if (core < 0 && (r->role == WORKER || r->role == GAME)) {
+            // A shared top tier can include the presenter's reserved CPU.
+            CPU_AND(&set, &online, mask ? mask : &r->old);
+            CPU_CLR(spread_main, &set);
+            if (CPU_COUNT(&set)) mask = &set;
+        }
     }
     move_member(r, mask);
     if (enable && role == BACKGROUND && !r->lowered) {
@@ -462,6 +502,16 @@ static void process_hints(i64 now) {
 void core_child(void) { join_role(GAME); }
 void role_background(void) { join_role(BACKGROUND); }
 void role_worker(void) { join_role(WORKER); }
+int role_capacity(void) {
+    // A game thread may temporarily be pinned by our own scheduler. Use
+    // its original cpuset intersected with the processors still online.
+    cpu_set_t set;
+    if (!mine) return sched_getaffinity(0, sizeof set, &set) ? 0 : CPU_COUNT(&set);
+    pthread_mutex_lock(&role_mu);
+    CPU_AND(&set, &mine->old, &online);
+    pthread_mutex_unlock(&role_mu);
+    return CPU_COUNT(&set);
+}
 static void set_base(Member *r, const cpu_set_t *mask) {
     r->have_base = mask != NULL;
     if (mask) r->base = *mask;
@@ -589,16 +639,23 @@ static bool probe_roles(const Hardware *h, const cpu_set_t *up) {
         used += snprintf(tier_text + used, sizeof tier_text - used, "%s%d", k == 1 ? "" : "+", size);
     }
     bool varied = make_masks(&masks, &tiers, role_n, fastest);
-    return varied || (balance_level() >= 2 && fastest >= 0 && CPU_COUNT(up) > 1);
+    return varied || ((balance_level() >= 2 ||
+            (balance_level() == 1 && opt_on(OPT_SYNC_SPREAD))) && fastest >= 0 && CPU_COUNT(up) > 1);
 }
 // ns luồng đã sẵn sàng chạy mà phải xếp hàng đợi nhân
-static u64 queue_ns(int tid) {
+static bool read_queue(int tid, u64 *value) {
     char path[64]; unsigned long long run = 0, wait = 0;
     snprintf(path, sizeof path, "/proc/self/task/%d/schedstat", tid);
     FILE *f = fopen(path, "re");
-    if (!f) return 0;
-    if (fscanf(f, "%llu %llu", &run, &wait) != 2) wait = 0;
+    if (!f) return false;
+    bool valid = fscanf(f, "%llu %llu", &run, &wait) == 2 && run != 0;
     fclose(f);
+    if (valid) *value = wait;
+    return valid;
+}
+static u64 queue_ns(int tid) {
+    u64 wait = 0;
+    read_queue(tid, &wait);
     return wait;
 }
 // Chờ quá 1/8 thời gian thì nới sang các nhân mạnh trong 5 giây rồi thử ghim lại
@@ -620,6 +677,123 @@ static void pick_heavy(i64 span, int room, int extra) {
         else least->extra = true;
         count--;
     }
+}
+typedef struct {
+    int main_tid, n, tids[16], slot[16], pressure, worse, cooldown, slower;
+    cpu_set_t pool;
+    u64 waits[16];
+    u64 last_frames, baseline_rate;
+    unsigned baseline;
+    bool active;
+} SpreadState;
+static SpreadState spread;
+
+// Reserve one eligible CPU for the presenter, including on symmetric or
+// multi-prime topologies. Rank slots only when the group changes. No per-frame
+// sort, or dependency on CPU numbering, device names or executable names.
+static int spread_pool(const Member *main_thread, const double *power, int count,
+                       const cpu_set_t *up, cpu_set_t *pool) {
+    cpu_set_t allowed;
+    CPU_AND(&allowed, &main_thread->old, up);
+    int main_cpu = best_allowed(power, count, &allowed, -1);
+    CPU_ZERO(pool);
+    for (int i = 0; i < count; i++)
+        if (i != main_cpu && power[i] > 0 && CPU_ISSET(i, up)) CPU_SET(i, pool);
+    return main_cpu;
+}
+static void assign_slots(SpreadState *s, Member **team, const double *power, int count) {
+    cpu_set_t unused = s->pool;
+    for (int i = 0; i < s->n; i++) s->slot[i] = -1;
+    for (int i = 0; i < s->n; i++) {
+        int j = -1;
+        for (int k = 0; k < s->n; k++) if (s->slot[k] < 0 &&
+                (j < 0 || team[k]->spent > team[j]->spent)) j = k;
+        int cpu = best_allowed(power, count, &unused, -1);
+        if (cpu < 0) {
+            for (int c = 0; c < CPU_SETSIZE; c++) if (CPU_ISSET(c, &unused)) { cpu = c; break; }
+        }
+        if (cpu < 0 || j < 0) return;
+        CPU_CLR(cpu, &unused);
+        s->slot[j] = cpu;
+    }
+}
+
+// A burst of workers with similar duty cycles can queue behind one another
+// while other cores are idle. Only split when every member fits. If the app
+// changes a mask, the CPU topology changes or the team shrinks, undo it.
+// Never infer the number of workers from a game or a device name.
+static int spread_team(SpreadState *s, Member *list, int main_tid, i64 span,
+                       const cpu_set_t *pool, bool (*sample)(int, u64 *)) {
+    Member *team[16];
+    int n = 0, limit = CPU_COUNT(pool);
+    cpu_set_t common = *pool;
+    u64 lo = UINT64_MAX, hi = 0;
+    bool ok = main_tid > 0 && span > 0 && span <= 1000000000 && limit >= 2;
+    for (Member *r = list; r; r = r->next) {
+        bool member = r->spread != 0;
+        r->spread = 0;
+        if (!ok || r->tid == main_tid || r->role != GAME || !r->sampled ||
+            r->spent * 100 < (u64)span * (member ? 14 : 19) ||
+            r->spent * 100 > (u64)span * 60) continue;
+        CPU_AND(&common, &common, &r->old);
+        if (n >= limit || n >= 16) { ok = false; continue; }
+        if (r->spent < lo) lo = r->spent;
+        if (r->spent > hi) hi = r->spent;
+        int j = n++;
+        while (j && team[j - 1]->tid > r->tid) { team[j] = team[j - 1]; j--; }
+        team[j] = r;
+    }
+    if (s->cooldown > 0) { s->cooldown--; return 0; }
+    if (!ok || n < 2 || n > CPU_COUNT(&common) || (hi - lo) * 100 > (u64)span * 18) {
+        *s = (SpreadState){0};
+        return 0;
+    }
+    // A complete team alone is not evidence of contention. Measure actual
+    // runnable wait on the existing role worker, never in frame_present.
+    bool same = s->main_tid == main_tid && s->n == n && CPU_EQUAL(&common, &s->pool);
+    u64 sum = 0;
+    int waiting = 0;
+    for (int i = 0; i < n; i++) {
+        u64 q;
+        if (!sample(team[i]->tid, &q)) { *s = (SpreadState){0}; return 0; }
+        if (s->tids[i] != team[i]->tid || q < s->waits[i] || q - s->waits[i] > (u64)span)
+            same = false;
+        if (same) {
+            u64 delta = q - s->waits[i];
+            sum += delta;
+            waiting += delta * 100 >= (u64)span * 4;
+        }
+        s->tids[i] = team[i]->tid;
+        s->waits[i] = q;
+    }
+    u64 frames = atomic_load_explicit(&tap_frames, memory_order_relaxed);
+    u64 recent = frames - s->last_frames;
+    s->last_frames = frames;
+    if (!same) {
+        s->main_tid = main_tid; s->n = n; s->pool = common;
+        s->active = false; s->pressure = s->worse = s->slower = 0;
+        return 0;
+    }
+    u64 rate = recent * 1000000000ull / (u64)span;
+    unsigned percent = sum * 100 / ((u64)span * n);
+    if (!s->active) {
+        if (percent < 6 || waiting * 2 < n) { s->pressure = 0; return 0; }
+        if (++s->pressure < 2) { s->baseline_rate = rate; return 0; }
+        s->active = true;
+        s->baseline = percent;
+        s->baseline_rate = (s->baseline_rate + rate) / 2;
+        assign_slots(s, team, role_power, role_n);
+    } else {
+        // Keep a successful mapping stable. Drop it if queue time fails
+        // to improve for three samples, then let Android run for ~5 s.
+        s->worse = percent >= s->baseline ? s->worse + 1 : 0;
+        // A queue can improve while frames regress on slower CPUs. Require
+        // sustained evidence so one compilation or upload cannot flip modes.
+        s->slower = s->baseline_rate >= 10 && rate * 100 < s->baseline_rate * 88 ? s->slower + 1 : 0;
+        if (s->worse >= 3 || s->slower >= 4) { *s = (SpreadState){.cooldown = 14}; return 0; }
+    }
+    for (int i = 0; i < n; i++) team[i]->spread = s->slot[i] + 1;
+    return n;
 }
 static void sample_threads(bool first, i64 span) {
     Winner winner = {-1,0};
@@ -661,6 +835,17 @@ static void sample_threads(bool first, i64 span) {
         extra = CPU_COUNT(&local.extra);
     }
     pick_heavy(span, room, extra);
+    spread_main = -1;
+    if (!first && !loading && !crowded_until && main_thread && balance == 1 &&
+        opt_on(OPT_SYNC_SPREAD) && span > 0 && main_thread->spent * 100 >= (u64)span * 50) {
+        cpu_set_t pool;
+        int leader = spread_pool(main_thread, role_power, role_n, &online, &pool);
+        int split = spread_team(&spread, members, primary.current, leader < 0 ? 0 : span, &pool, read_queue);
+        if (split) { spread_main = leader; opt_count(OPT_SYNC_SPREAD, split); }
+    } else {
+        spread = (SpreadState){0};
+        for (Member *r = members; r; r = r->next) r->spread = 0;
+    }
     static int queue_tid = -1; static u64 queue_was;
     const u64 queued = primary.current >= 0 ? queue_ns(primary.current) : 0;
     const i64 now = mono();
@@ -670,6 +855,8 @@ static void sample_threads(bool first, i64 span) {
     if (!first) opt_count(OPT_SYNC_ROLE, 0);
 }
 static void stop_roles(void) {
+    spread_main = -1;
+    spread = (SpreadState){0};
     active = false;
     primary.current = primary.pending = reserved_cpu = -1; crowded_until = 0;
     for (Member *r = members; r; r = r->next) {
@@ -679,8 +866,101 @@ static void stop_roles(void) {
     atomic_fetch_add(&core_epoch, 1);
 }
 static int previous_level;
-static bool previous_role;
-static unsigned config_epoch;
+static bool previous_role, previous_spread;
+
+static bool proper_subset(const cpu_set_t *a, const cpu_set_t *b) {
+    cpu_set_t common;
+    CPU_AND(&common, a, b);
+    return CPU_COUNT(a) && CPU_EQUAL(&common, a) && !CPU_EQUAL(a, b);
+}
+static void sample_background_mask(void) {
+    cpu_set_t mask;
+    if (lifecycle.control_tid > 0 &&
+        !sched_getaffinity(lifecycle.control_tid, sizeof mask, &mask) &&
+        proper_subset(&mask, &lifecycle.foreground))
+        lifecycle.background = mask;
+}
+static void reset_window(void) {
+    spread_main = -1;
+    spread = (SpreadState){0};
+    primary.pending = -1;
+    crowded_until = hint_expiry = 0;
+    atomic_store(&tail_pending, false);
+    atomic_store(&dependency, 0);
+    for (Member *r = members; r; r = r->next) {
+        r->sampled = r->heavy = r->extra = false;
+        r->strong_until = 0;
+        r->spent = 0;
+        r->spread = 0;
+        atomic_store(&r->tail_at, 0);
+    }
+}
+void role_app_background(bool background) {
+    pthread_mutex_lock(&role_mu);
+    int tid = (int)syscall(SYS_gettid);
+    if (lifecycle.control_tid != tid) {
+        lifecycle.control_tid = tid;
+        CPU_ZERO(&lifecycle.foreground);
+        CPU_ZERO(&lifecycle.background);
+    }
+    if (background != lifecycle.paused) {
+        lifecycle.paused = background;
+        config_epoch++;
+        if (background) {
+            if (!lifecycle.settling) CPU_ZERO(&lifecycle.background);
+            lifecycle.settling = false;
+            sample_background_mask();
+        } else {
+            lifecycle.resumes++;
+            reset_window();
+            lifecycle.settling = running && CPU_COUNT(&lifecycle.background);
+            lifecycle.deadline = mono() + 1500000000ll;
+            atomic_fetch_add(&core_epoch, 1);
+        }
+    }
+    if (!transitioning())
+        (void)sched_getaffinity(tid, sizeof lifecycle.foreground, &lifecycle.foreground);
+    pthread_mutex_unlock(&role_mu);
+}
+// Called by the existing scheduler, never by the UI. Do not widen an app's
+// explicit pin, a new worker, a borrowed library thread, or a restricted CPU set.
+static bool resume_roles(i64 now) {
+    if (!lifecycle.settling) return true;
+    cpu_set_t current, expected;
+    CPU_AND(&expected, &online, &lifecycle.foreground);
+    if (sched_getaffinity(lifecycle.control_tid, sizeof current, &current) ||
+        !CPU_COUNT(&expected) || !CPU_EQUAL(&expected, &current)) {
+        if (now < lifecycle.deadline) { lifecycle.deferred++; return false; }
+        lifecycle.timeouts++;
+        lifecycle.settling = false;
+        return true; // promotion did not complete, respect the effective limits
+    }
+    for (Member *r = members; r; r = r->next) {
+        if (!r->moved || r->in_library || r->role == FREE || r->role == BACKGROUND) continue;
+        cpu_set_t effective, prior, limited, available;
+        CPU_AND(&prior, &r->applied, &online);
+        CPU_AND(&limited, &prior, &lifecycle.background);
+        CPU_AND(&available, &r->old, &online);
+        if (!CPU_COUNT(&prior)) continue;
+        if (!CPU_COUNT(&limited)) {
+            // When the pinned CPU disappears from a cpuset, the kernel can
+            // fall back to the entire group. Never infer this from a lone CPU.
+            CPU_AND(&limited, &available, &lifecycle.background);
+            if (CPU_COUNT(&limited) < 2 || !proper_subset(&limited, &available)) continue;
+        } else if (!proper_subset(&limited, &prior)) continue;
+        if (sched_getaffinity(r->tid, sizeof effective, &effective) ||
+            !CPU_EQUAL(&effective, &limited)) continue;
+        CPU_AND(&prior, &available, &current);
+        if (!CPU_EQUAL(&prior, &available)) continue;
+        // Record the kernel's actual mask and let position() apply the next
+        // policy once. A failed write stays visible and can be retried.
+        r->applied = effective;
+        lifecycle.recovered++;
+    }
+    lifecycle.foreground = current;
+    lifecycle.settling = false;
+    return true;
+}
 static void *role_loop(void *unused) {
     (void)unused;
     Hardware h;
@@ -693,7 +973,11 @@ static void *role_loop(void *unused) {
     while (roles_enabled() && h.n > 1) {
         if (seen != config_epoch) {
             seen = config_epoch;
-            sample_at = 0;
+            previous_sample = sample_at = 0;
+        }
+        if (lifecycle.paused) {
+            sample_background_mask();
+            goto sleep_role;
         }
         i64 now = mono();
         bool update = false;
@@ -708,13 +992,16 @@ static void *role_loop(void *unused) {
             }
             pthread_mutex_lock(&role_mu);
             if (!roles_enabled()) break;
-            if (!probe_roles(&h, &up)) {
+            if (lifecycle.paused || seen != config_epoch) continue;
+            bool viable = probe_roles(&h, &up);
+            if (!resume_roles(now)) goto sleep_role;
+            if (!viable) {
                 if (active) stop_roles();
                 sample_at = now + 1000000000ll;
                 continue;
             }
             i64 period = balance_level() ? 350000000 : 1000000000ll;
-            sample_threads(!active, previous_sample ? now - previous_sample : period);
+            sample_threads(!active || !previous_sample, previous_sample ? now - previous_sample : period);
             previous_sample = now;
             sample_at = now + period;
             update = true;
@@ -728,11 +1015,15 @@ static void *role_loop(void *unused) {
             for (Member *r = members; r; r = r->next) position(r);
         }
 sleep_role:
+        ;
+        long sleep_ns = lifecycle.paused ? 150000000 : lifecycle.settling ? 50000000 :
+            (balance_level() == 3 || opt_on(OPT_SYNC_TAIL) ? 10000000 : 50000000);
         pthread_mutex_unlock(&role_mu);
-        struct timespec delay = {0, balance_level() == 3 || opt_on(OPT_SYNC_TAIL) ? 10000000 : 50000000};
+        struct timespec delay = {0, sleep_ns};
         nanosleep(&delay, NULL);
         pthread_mutex_lock(&role_mu);
     }
+    lifecycle.settling = false;
     if (active) stop_roles();
     running = false;
     pthread_mutex_unlock(&role_mu);
@@ -751,7 +1042,12 @@ void role_refresh(void) {
     }
     int level = balance_level();
     bool by_role = opt_on(OPT_SYNC_ROLE);
-    if (previous_level != level || previous_role != by_role) {
+    bool split = opt_on(OPT_SYNC_SPREAD);
+    if (previous_level != level || previous_role != by_role || previous_spread != split) {
+        previous_spread = split;
+        spread_main = -1;
+        spread = (SpreadState){0};
+        for (Member *r = members; r; r = r->next) r->spread = 0;
         config_epoch++;
         atomic_store(&dependency, 0);
         hint_expiry = 0;
@@ -1073,6 +1369,10 @@ void frame_report(FILE *f) {
             tier_text, primary.current, primary.changes, fastest);
     if (opt_on(OPT_SYNC_BALANCE))
         fprintf(f, "nhip.canbang=%d Present tid=%d, nhân riêng %d\n", balance_level(), atomic_load(&presenter), reserved_cpu);
+    if (lifecycle.resumes)
+        fprintf(f, "nhip.resume transitions=%u matched=%u deferred=%u timeout=%u fg_cpus=%d bg_cpus=%d\n",
+                lifecycle.resumes, lifecycle.recovered, lifecycle.deferred, lifecycle.timeouts,
+                (int)CPU_COUNT(&lifecycle.foreground), (int)CPU_COUNT(&lifecycle.background));
     pthread_mutex_unlock(&role_mu);
     opt_unit(OPT_SYNC_PACE, "µs giữ khung");
     pthread_mutex_lock(&mu);

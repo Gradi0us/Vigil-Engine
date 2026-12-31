@@ -138,7 +138,7 @@ internal object GameNeeds {
     }
 
     class Plan(val missing: List<Component>, val program: Program?, val warning: String?, val warningKey: String)
-    fun plan(c: Context, p: Program): Plan {
+    fun plan(c: Context, p: Program, drive: GameDrive = GameDrive.read(c.filesDir, p.exe)): Plan {
         val t0 = android.os.SystemClock.elapsedRealtimeNanos()
         val row = cached(c, p.exe)
         val t1 = android.os.SystemClock.elapsedRealtimeNanos()
@@ -153,9 +153,9 @@ internal object GameNeeds {
         val level = row.getInt("java")
         val java = catalog.sortedBy { it.arch != "x64" }.firstOrNull {
             it.zip && (jar || it.arch == row.getString("arch")) &&
-                it.id.substringBefore('-').removePrefix("java").toInt() >= level && it.detected(c)
+                it.id.substringBefore('-').removePrefix("java").toInt() >= level && it.detected(c, drive)
         }
-        val need = catalog.filter { it.id in required && !(it.zip && java != null) && !it.detected(c) }
+        val need = catalog.filter { it.id in required && !(it.zip && java != null) && !it.detected(c, drive) }
         val arch = row.getString("arch")
         val bad = row.getJSONArray("incompatible").strings().take(4).joinToString(", ")
         val system = if (arch == "x86") "SysWOW64" else "System32"
@@ -164,7 +164,7 @@ internal object GameNeeds {
             it.endsWith(".dll") && it !in incompatible
         }
         val present = if (unresolved.isEmpty()) emptySet() else
-            Programs.host(Store.root(c), "C:\\Windows\\$system")?.list()?.map { it.lowercase() }?.toSet().orEmpty()
+            Programs.host(drive.root(c.filesDir), "C:\\Windows\\$system")?.list()?.map { it.lowercase() }?.toSet().orEmpty()
         val absent = unresolved.filterNot { it in present }
         val detail = absent.take(4).joinToString(", ") + if (absent.size > 4) " (+${absent.size - 4})" else ""
         val warning = when {
@@ -178,11 +178,11 @@ internal object GameNeeds {
         }
         // Delay-load imports are optional until requested. Never prompt for them.
         RuntimeProfiles.record(c, p.exe, row, flags, absent + incompatible, need.map { it.id })
-        val warningKey = digest(listOf(flags, row.getString("identity"), row.getString("parent"), row.getString("stamp"),
+        val warningKey = digest(listOf(drive.slot, flags, row.getString("identity"), row.getString("parent"), row.getString("stamp"),
             arch, bad, level, row.getBoolean("clr"), absent, need.map { it.id + it.version }).joinToString("|"))
         if (!jar) {
-            MoiTruong.selectJava(c, java?.let { File(it.home(c), "bin/java.exe") })
-            return Plan(need, Program(p.name, p.exe, p.args, p.cover, p.library, p.folder, p.query, flags), warning, warningKey)
+            MoiTruong.selectJava(c, java?.let { File(it.home(c, drive), "bin/java.exe") }, drive)
+            return Plan(need, Program(p.name, p.exe, p.args, p.cover, p.library, p.folder, p.query, flags, drive.slot), warning, warningKey)
         }
         val own = row.optString("privateJava", "")
         val exe = if (own.lowercase() in listOf("jre", "runtime"))

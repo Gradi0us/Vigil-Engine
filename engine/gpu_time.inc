@@ -1,5 +1,6 @@
 // Chỉ dùng khi đo. Mỗi cặp lệnh thuộc một họ hàng đợi, chỉ dùng lại sau fence.
 // Giữ thứ tự khung, bỏ mẫu thiếu thay vì bắt luồng vẽ chờ số đo.
+#include "gpu_sample.h"
 static u64 dem_busy, dem_samples;
 enum { TIME_SLOTS = 128, TIME_FRAMES = 16 };
 typedef struct {
@@ -13,6 +14,7 @@ typedef struct {
     u64 stamp;
     GpuSpan spans[TIME_SLOTS];
     int n, pending;
+    unsigned weight;
     bool missing;
 } TimeFrame;
 static struct {
@@ -92,7 +94,9 @@ static void time_close(Dev *d) {
                 u64 ns = (u64)((double)timing_union(f->spans, f->n) * d->props.limits.timestampPeriod);
                 if (fl_on() && fl_gpu) fl_gpu(f->stamp, ns);
                 if (gpu_dem) { dem_busy += ns; dem_samples++; }
-                if (opt_on(OPT_MEM_PREPARE)) atomic_fetch_add(&ram_wave.gpu_ns, ns);
+                // Only the background memory policy uses the time estimate.
+                // HUD and logs always use actual query durations.
+                if (opt_on(OPT_MEM_PREPARE)) atomic_fetch_add(&ram_wave.gpu_ns, ns * f->weight);
                 if (atomic_load(&ram_stats)) timing_gpu(ns);
             }
         }
@@ -107,6 +111,13 @@ VkResult gpu_submit(Dev *d, VkQueue q, const VkSubmitInfo2 *i, VkFence fence) {
     u32 family = d->family;
     for (int k = 1; k < 3; k++) if (side_q[k].q == q) family = side_q[k].family;
     pthread_mutex_lock(&meter.mu);
+    TimeFrame *f = &meter.frames[meter.current % TIME_FRAMES];
+    unsigned weight = gpu_sample_weight(meter.current, opt_on(OPT_GPU_SAMPLE), fl_on() || gpu_dem);
+    if (!weight) {
+        pthread_mutex_unlock(&meter.mu);
+        return submit_parts(d, q, i, fence, NULL);
+    }
+    f->weight = weight;
     if (!meter.count) {
         meter.count = 16; meter.bits = 64;
         d->vkGetPhysicalDeviceQueueFamilyProperties(d->phys, &meter.count, meter.props);
@@ -115,7 +126,6 @@ VkResult gpu_submit(Dev *d, VkQueue q, const VkSubmitInfo2 *i, VkFence fence) {
             if (bits && bits < meter.bits) meter.bits = bits;
         }
     }
-    TimeFrame *f = &meter.frames[meter.current % TIME_FRAMES];
     TimeSlot *s = NULL;
     if (family < meter.count && meter.props[family].timestampValidBits) {
         for (int pass = 0; !s && pass < 2; pass++) {

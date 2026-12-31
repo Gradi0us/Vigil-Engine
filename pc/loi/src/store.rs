@@ -147,6 +147,7 @@ struct Walk<'a> {
     j: &'a Job,
     start: Instant,
     scan: bool,
+    jars: bool,
     manual: bool,
     packing: bool,
     skipped: bool,
@@ -216,9 +217,20 @@ impl Walk<'_> {
                 continue;
             }
             let name = item.file_name().into_string().map_err(|_| BAD)?;
-            let rel = format!("{prefix}{name}");
-            if rel.len() > 1024 {
+            if prefix.len() + name.len() > 1024 {
                 return Err(LIMIT);
+            }
+            // Asset files dominate large installs. Check the suffix before building
+            // paths or requesting metadata (often a separate FUSE/OTG operation).
+            // Keep the traversal count, deadline and path limit above this filter.
+            if self.scan && kind.is_file() {
+                let suffix = name.as_bytes();
+                let suffix = &suffix[suffix.len().saturating_sub(4)..];
+                if !suffix.eq_ignore_ascii_case(b".exe")
+                    && !(self.jars && suffix.eq_ignore_ascii_case(b".jar"))
+                {
+                    continue;
+                }
             }
             // A selected install root can contain a required launcher alongside
             // the game. It must still pass the normal PE and DLL checks.
@@ -226,6 +238,7 @@ impl Walk<'_> {
             if self.scan && !self.manual && !entry && skip(&name.to_ascii_lowercase()) {
                 continue;
             }
+            let rel = format!("{prefix}{name}");
             if kind.is_dir() {
                 if depth >= DEPTH {
                     if self.scan {
@@ -252,6 +265,7 @@ pub fn survey(p: &Path, scan: bool, jars: bool, manual: bool, j: &Job) -> R<Stri
         j,
         start: Instant::now(),
         scan,
+        jars: jars && !manual,
         manual,
         packing: false,
         skipped: false,
@@ -274,21 +288,18 @@ pub fn survey(p: &Path, scan: bool, jars: bool, manual: bool, j: &Job) -> R<Stri
             total = total.checked_add(size).ok_or(LIMIT)?;
             return Ok(());
         }
-        let lower = rel.to_ascii_lowercase();
         if manual {
-            if lower.ends_with(".exe") {
-                if top_manual.len() >= 256 {
-                    return Err(LIMIT);
-                }
-                top_manual.push((0, rel.to_owned()));
+            if top_manual.len() >= 256 {
+                return Err(LIMIT);
             }
+            top_manual.push((0, rel.to_owned()));
             return Ok(());
         }
-        if jars && lower.ends_with(".jar") {
+        if jars && rel.as_bytes()[rel.len() - 4..].eq_ignore_ascii_case(b".jar") {
             rank(0, rel);
             return Ok(());
         }
-        if size < 16384 || !lower.ends_with(".exe") {
+        if size < 16384 {
             return Ok(());
         }
         let Ok(f) = open(path) else { return Ok(()) };
@@ -298,22 +309,9 @@ pub fn survey(p: &Path, scan: bool, jars: bool, manual: bool, j: &Job) -> R<Stri
         if pe.dll {
             return Ok(());
         }
-        let Ok(dll) = pe.imports() else {
+        let Ok(graphics) = pe.imports_graphics() else {
             return j.check();
         };
-        let graphics = dll.iter().any(|s| {
-            matches!(
-                s.to_ascii_lowercase().as_str(),
-                "d3d8.dll"
-                    | "d3d9.dll"
-                    | "d3d10.dll"
-                    | "d3d11.dll"
-                    | "d3d12.dll"
-                    | "dxgi.dll"
-                    | "opengl32.dll"
-                    | "vulkan-1.dll"
-            )
-        });
         let score = (size.ilog2() as i32).min(30) + if graphics { 50 } else { 0 }
             - rel.matches('/').count() as i32;
         rank(score, rel);
@@ -397,6 +395,7 @@ fn archive(root: &Path, out: &mut File, j: &Job) -> R<()> {
         j,
         start: Instant::now(),
         scan: false,
+        jars: false,
         manual: false,
         packing: true,
         skipped: false,
@@ -592,6 +591,35 @@ pub fn restore(a: &Args, fd: i32, j: &Job) -> R<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn survey_breaks_ties_by_path_at_the_result_limit() {
+        let root = std::env::temp_dir().join(format!("vigil-survey-{}", unique_id().unwrap()));
+        fs::create_dir(&root).unwrap();
+        let dir = Temp(root, true);
+        let job = Job::start(0).unwrap();
+        let scan = || survey(&dir.0, true, true, false, &job).unwrap();
+        fs::create_dir(dir.0.join("00-dir.jar")).unwrap();
+        for name in ["00.jar.bak", "00.jaré", "😀ar", "00.ExE"] {
+            fs::write(dir.0.join(name), []).unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("00.ExE", dir.0.join("00-link.jar")).unwrap();
+
+        for i in (1..=32).rev() {
+            fs::write(dir.0.join(format!("{i:02}.JaR")), []).unwrap();
+        }
+        let expected = |first: usize, truncated: bool| {
+            let games = (first..first + 32)
+                .map(|i| format!(r#"{{"path":"{i:02}.JaR","score":0}}"#))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(r#"{{"truncated":{truncated},"games":[{games}]}}"#)
+        };
+        assert_eq!(scan(), expected(1, false));
+        fs::write(dir.0.join("00.JaR"), []).unwrap();
+        assert_eq!(scan(), expected(0, true));
+    }
+
     #[test]
     fn unsafe_names() {
         for bad in [

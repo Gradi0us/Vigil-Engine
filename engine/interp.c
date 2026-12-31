@@ -5,7 +5,12 @@
 //   - Chia cho 0 hoặc tràn thương: raise(SIGFPE). INT3: raise(SIGTRAP). Ai muốn đổi thành ngoại lệ Windows thì bắt hai tín hiệu đó.
 //   - x87: st[] đánh số theo thanh ghi vật lý, ST(i) = st[(ftop + i) & 7]. ftag: bit n = 1 nghĩa là st[n] đang có giá trị.
 //     TOP nằm ở ftop, không nằm trong fsw.
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "exec.h"
+#include "vg_cpu_profile.h"
+#include <sched.h>
 #include "frame_log.h"
 extern void spin_pause(u32 n) __attribute__((weak)); // nt_thread.c: luồng đang quay vòng chờ
 #include <fenv.h>
@@ -16,8 +21,29 @@ extern void spin_pause(u32 n) __attribute__((weak)); // nt_thread.c: luồng đa
 #include <time.h>
 #include <unistd.h>
 
+unsigned vg_cpu_disable;
 bool cpu_avx = true;
-__attribute__((constructor)) static void read_options(void) { const char *v = getenv("VG_AVX"); if (v && *v == '0') cpu_avx = false; }
+int vg_cpu_count = 1;
+__attribute__((constructor)) static void read_options(void) {
+    const char *avx = getenv("VG_AVX"), *cores = getenv("VG_CPU_CORES");
+    cpu_avx = !avx || strcmp(avx, "0") != 0;
+    const char *disabled = getenv("VG_CPU_DISABLE");
+    if (disabled && *disabled >= '0' && *disabled <= '9') {
+        char *end;
+        unsigned long bits = strtoul(disabled, &end, 10);
+        if (!*end && bits <= 15) vg_cpu_disable = (unsigned)bits;
+    }
+    cpu_set_t mask;
+    long count = sched_getaffinity(0, sizeof mask, &mask) == 0 ? (long)CPU_COUNT(&mask) : sysconf(_SC_NPROCESSORS_ONLN);
+    if (count < 1) count = 1;
+    if (count > 64) count = 64;
+    if (cores && *cores >= '1' && *cores <= '9') {
+        char *end;
+        long n = strtol(cores, &end, 10);
+        if (!*end && n > 0 && n < count) count = n;
+    }
+    vg_cpu_count = (int)count;
+}
 
 // So sánh rồi ghi, nguyên tử. Sai thì *old nhận giá trị đang có.
 static bool cas16(u64 p, V128 *old, const V128 *v) {
@@ -381,20 +407,20 @@ static void string_op(Cpu *c, const Insn *i) {
 // ---------------------------------------------------------------- CPUID, đồng hồ
 
 static void cpuid(Cpu *c) {
-    static const char brand[49] = "Vigil Engine Virtual CPU @ 2.50GHz";
+    static const char brand[49] = VG_CPU_BRAND;
     u32 leaf = (u32)c->r[RAX], sub = (u32)c->r[RCX], a = 0, b = 0, x = 0, d = 0;
-    long cpus = sysconf(_SC_NPROCESSORS_ONLN);
-    if (cpus < 1) cpus = 1;
-    if (cpus > 64) cpus = 64;
+    const long cpus = vg_cpu_count;
     u32 lg = 0;
     while (1l << lg < cpus) lg++;
     switch (leaf) {
     case 0: a = 0x16; b = 0x756e6547; d = 0x49656e69; x = 0x6c65746e; break; // GenuineIntel
     case 1:
-        a = cpu_avx ? 0x000506e3 : 0x000106a5; b = 8 << 8 | (u32)cpus << 16;
+        a = vg_cpu_signature(); b = 8 << 8 | (u32)cpus << 16;
         x = 1u << 0 | 1u << 1 | 1u << 9 | 1u << 13 | 1u << 19 | 1u << 20 | 1u << 22 | 1u << 23 | 1u << 25 | 1u << 30; // SSE3 PCLMUL SSSE3 CX16 SSE4.1 SSE4.2 MOVBE POPCNT AES RDRAND
         if (cpu_avx) x |= 1u << 12 | 1u << 26 | 1u << 27 | 1u << 28 | 1u << 29; // FMA XSAVE OSXSAVE AVX F16C
-        d = 1u << 0 | 1u << 4 | 1u << 8 | 1u << 15 | 1u << 19 | 1u << 23 | 1u << 24 | 1u << 25 | 1u << 26 | 1u << 28; // FPU TSC CX8 CMOV CLFSH MMX FXSR SSE SSE2 HTT
+        if (vg_cpu_disable & VG_NO_FMA) x &= ~(1u << 12);
+        if (vg_cpu_disable & VG_NO_F16C) x &= ~(1u << 29);
+        d = vg_cpu_features(); // FPU TSC CX8 CMOV CLFSH MMX FXSR SSE SSE2 HTT
         break;
     case 4: // bộ đệm: 32K, 32K, 1M, 8M
         if (sub < 4) {
@@ -405,6 +431,8 @@ static void cpuid(Cpu *c) {
     case 7:
         if (sub) break;
         b = 1u << 3 | 1u << 8 | 1u << 9 | 1u << 18 | 1u << 19 | 1u << 23 | 1u << 24 | 1u << 29; // BMI1 BMI2 ERMS RDSEED ADX CLFLUSHOPT CLWB SHA
+        if (vg_cpu_disable & VG_NO_BMI1) b &= ~(1u << 3);
+        if (vg_cpu_disable & VG_NO_BMI2) b &= ~(1u << 8);
         if (cpu_avx) b |= 1u << 5; // AVX2
         break;
     case 0xd: // vùng XSAVE: 512 byte cũ, 64 byte đầu mục, 256 byte nửa cao YMM
@@ -413,7 +441,7 @@ static void cpuid(Cpu *c) {
         break;
     case 0xb: x = sub; if (sub == 0) a = 0, b = 1, x |= 1 << 8; else if (sub == 1) a = lg, b = (u32)cpus, x |= 2 << 8; break;
     case 0x15: a = 1; b = 100; x = 25000000; break;
-    case 0x16: a = 2500; b = 2500; x = 100; break;
+    case 0x16: a = VG_CPU_MHZ; b = VG_CPU_MHZ; x = 100; break;
     case 0x80000000: a = 0x80000008; break;
     case 0x80000001: x = 1u << 0 | 1u << 5 | 1u << 8; d = 1u << 11 | 1u << 20 | 1u << 27 | 1u << 29; break; // LAHF LZCNT PREFETCHW; SYSCALL NX RDTSCP LM
     case 0x80000002: case 0x80000003: case 0x80000004: {
@@ -426,11 +454,21 @@ static void cpuid(Cpu *c) {
     }
     c->r[RAX] = a; c->r[RBX] = b; c->r[RCX] = x; c->r[RDX] = d;
 }
-static void xgetbv(Cpu *c) { c->r[RAX] = cpu_avx ? 7 : 3; c->r[RDX] = 0; }
-static u64 random_bits(void) { // lấy theo lô cho đỡ gọi hệ điều hành
+// Giữ XGETBV(1) và XSTATE_BV cùng quy tắc. SSE luôn lưu, như XSAVE.
+static u32 xstate_in_use(const Cpu *c) {
+    u32 have = 2;
+    if (c->ftag || c->fsw || c->ftop || c->fcw != 0x37f) have |= 1;
+    for (int k = 0; k < 16; k++) if (c->yh[k].q[0] | c->yh[k].q[1]) return have | 4;
+    return have;
+}
+static bool random_bits(u64 *out) { // lấy theo lô cho đỡ gọi hệ điều hành
     static __thread u64 pool[32]; static __thread int left;
-    if (!left) { while (getrandom(pool, sizeof pool, 0) != (ssize_t)sizeof pool) ; left = 32; }
-    return pool[--left];
+    if (!left) {
+        if (getrandom(pool, sizeof pool, 0) != (ssize_t)sizeof pool) { *out = 0; return false; }
+        left = 32;
+    }
+    *out = pool[--left];
+    return true;
 }
 static void lar(Cpu *c, const Insn *i, u32 sel) { // LAR, LSL, VERR, VERW với các selector của Windows x64
     static const struct { u16 sel; u32 rights, limit; } t[] = {
@@ -445,13 +483,11 @@ static void lar(Cpu *c, const Insn *i, u32 sel) { // LAR, LSL, VERR, VERW với 
 
 // ---- XSAVE: x87 (bit 0), SSE (bit 1), nửa cao YMM (bit 2) ----
 static void xsave(Cpu *c, u64 p, int kind) {
-    u32 all = cpu_avx ? 7 : 3, want = (u32)c->r[RAX] & all, have = 2;
+    u32 all = cpu_avx ? 7 : 3, want = (u32)c->r[RAX] & all, have = xstate_in_use(c);
     if (p & 63) { throw_code(c, c->rip, 0xC0000005); return; }
     V128 old[32]; // phần kiểu FXSAVE dựng ở đây rồi mới chép đúng những mảnh được hỏi
     x87_fxsave(c, (u64)old);
     const u8 *b = (const u8 *)old;
-    if (c->ftag || c->fsw || c->ftop || c->fcw != 0x37f) have |= 1;
-    for (int k = 0; k < 16; k++) if (c->yh[k].q[0] | c->yh[k].q[1]) have |= 4;
     before_store();
     if (want & 1 && (kind != 2 || have & 1)) { memcpy((void *)p, b, 24); memcpy((void *)(p + 32), b + 32, 128); }
     if (want & (kind == 2 ? 2 : 6)) memcpy((void *)(p + 24), b + 24, 8);
@@ -798,6 +834,9 @@ static u32 half_to_float(u32 h) {
 }
 static u32 float_to_half(u32 f, int mode, bool daz) { // mode theo MXCSR: 0 gần nhất, 1 xuống, 2 lên, 3 cắt
     u32 sign = f >> 16 & 0x8000, a = f & 0x7fffffff;
+    // Normal half exponent, nearest-even. Carry into exp=31 gives infinity.
+    if (!mode && a - 0x38800000u < 0x48000000u - 0x38800000u)
+        return sign | ((a - 0x38000000u + 0xfffu + ((a >> 13) & 1u)) >> 13);
     if (a > 0x7f800000) return sign | 0x7e00 | (a >> 13 & 0x1ff);
     if (a == 0x7f800000) return sign | 0x7c00;
     if (a < 0x800000 && daz) a = 0;
@@ -1026,16 +1065,47 @@ static V128 lane(Cpu *c, const Insn *i, V128 d, V128 s, V128 m, u32 imm) {
 
 static void gather(Cpu *c, const Insn *i, u64 p) { // mỗi làn xong là ghi ngay cả đích lẫn mặt nạ: vấp lỗi giữa chừng thì chạy lại chỉ làm phần còn thiếu
     int z = i->msize, zi = i->cond, L = i->size, count = L / (z > zi ? z : zi);
+    // AVX2 gathers with matching index and data widths. Retire each active lane before the next
+    // potentially faulting load, including when the index is negative.
+    if (z == zi && (z == 4 || z == 8) && !i->a32) {
+        for (int h = 0; h < L / 16; ++h) {
+            V128 *bank = h ? c->yh : c->x;
+            V128 *mask = &bank[i->v];
+            if (z == 8) {
+                for (int j = 0; j < 2; ++j) {
+                    if (!(mask->q[j] >> 63)) continue;
+                    u64 index = bank[i->s].q[j];
+                    bank[i->d].q[j] = ld(p + (index << i->scale), 8);
+                    mask->q[j] = 0;
+                    barrier();
+                }
+                continue;
+            }
+            if (!((mask->q[0] | mask->q[1]) & 0x8000000080000000ull)) continue;
+            for (int j = 0; j < 4; ++j) {
+                if (!(mask->d[j] >> 31)) continue;
+                u64 index = (u64)(i64)(i32)bank[i->s].d[j];
+                bank[i->d].d[j] = (u32)ld(p + (index << i->scale), 4);
+                mask->d[j] = 0;
+                barrier();
+            }
+        }
+        if (L == 16) c->yh[i->d] = (V128){0};
+        c->x[i->v] = c->yh[i->v] = (V128){0};
+        return;
+    }
 #define HALF(r, k, z) ((k) * (z) < 16 ? &c->x[r] : &c->yh[r])
 #define AT(r, k, z) (HALF(r, k, z)->b + (k) * (z) % 16)
-    V128 lo = c->x[i->s], hi = c->yh[i->s];
+    // Decode rejects aliases between destination, mask and index. Read the
+    // index in place, including mixed widths, and fold segment setup once.
+    u64 seg = i->a32 ? seg_base(c, i) : 0;
+    u64 base = p - seg;
     for (int k = 0; k < count; k++) {
         if (!(AT(i->v, k, z)[z - 1] >> 7)) continue;
-        i64 x = 0;
-        const u8 *from = (k * zi < 16 ? lo.b : hi.b) + k * zi % 16;
-        if (zi == 4) { i32 t; memcpy(&t, from, 4); x = t; } else memcpy(&x, from, 8);
-        u64 at = p + ((u64)x << i->scale);
-        if (i->a32) at = (u32)(p - seg_base(c, i) + ((u64)x << i->scale)) + seg_base(c, i);
+        const V128 *indices = HALF(i->s, k, zi);
+        u64 index = zi == 4 ? (u64)(i64)(i32)indices->d[k & 3] : indices->q[k & 1];
+        u64 at = base + (index << i->scale);
+        if (i->a32) at = (u32)at + seg;
         u64 v = ld(at, z);
         memcpy(AT(i->d, k, z), &v, z);
         memset(AT(i->v, k, z), 0, z);
@@ -1061,15 +1131,24 @@ static void sse(Cpu *c, const Insn *i, u64 p) {
     case O_V_GATHER: gather(c, i, p); return;
     case O_V_MASKMOVD: case O_V_MASKMOVQ: {
         int z = op == O_V_MASKMOVD ? 4 : 8;
-        V128 m[2] = { c->x[i->v], c->yh[i->v] }, t[2] = { zero, zero };
-        if (i->dk == K_M) t[0] = c->x[i->s], t[1] = c->yh[i->s];
-        for (int k = 0; k < n / z; k++) {
-            if (!(((u8 *)m)[k * z + z - 1] >> 7)) continue;
-            u64 v = 0;
-            if (i->dk == K_M) { memcpy(&v, (u8 *)t + k * z, z); sto(p + (u64)(k * z), z, v); }
-            else { v = ld(p + (u64)(k * z), z); memcpy((u8 *)t + k * z, &v, z); }
+        // Preserve masked fault suppression and commit loads only after all
+        // active lanes succeed. Stores need no temporary vector copies.
+        V128 result[2];
+        bool store = i->dk == K_M;
+        if (!store) result[0] = result[1] = zero;
+        for (int h = 0; h < n / 16; ++h) {
+            const V128 *mask = h ? &c->yh[i->v] : &c->x[i->v];
+            if (!((mask->q[0] | mask->q[1]) & (z == 4 ? 0x8000000080000000ull : 0x8000000000000000ull)))
+                continue;
+            const V128 *src = store ? (h ? &c->yh[i->s] : &c->x[i->s]) : NULL;
+            for (int j = 0; j < 16; j += z) {
+                if (!(mask->b[j + z - 1] & 128)) continue;
+                u64 at = p + (u64)(16 * h + j), v = 0;
+                if (store) { memcpy(&v, src->b + j, z); sto(at, z, v); }
+                else { v = ld(at, z); memcpy(result[h].b + j, &v, z); }
+            }
         }
-        if (i->dk == K_X) c->x[i->d] = t[0], c->yh[i->d] = t[1];
+        if (!store) c->x[i->d] = result[0], c->yh[i->d] = result[1];
         return;
     }
     }
@@ -1356,7 +1435,13 @@ void execute(Cpu *c, const Insn *i, u64 next) {
     case O_CPUID: cpuid(c); break;
     case O_RDTSC: a = tsc(); c->r[RAX] = (u32)a; c->r[RDX] = a >> 32; break;
     case O_RDTSCP: a = tsc(); c->r[RAX] = (u32)a; c->r[RDX] = a >> 32; c->r[RCX] = 0; break;
-    case O_XGETBV: xgetbv(c); break;
+    case O_XGETBV: {
+        u32 index = (u32)c->r[RCX];
+        if (index > 1) { throw_code(c, next - i->len, 0xC0000005); return; }
+        c->r[RAX] = index ? xstate_in_use(c) : 7;
+        c->r[RDX] = 0;
+        break;
+    }
     case O_CLD: c->df = 0; break;
     case O_STD: c->df = 1; break;
     case O_CLC: set_cf(c, 0); break;
@@ -1381,7 +1466,13 @@ void execute(Cpu *c, const Insn *i, u64 next) {
         wr(c, K_R, i->d, n, t); c->nzcv = (c->nzcv & ~bit) | (k ? bit : 0);
         break;
     }
-    case O_RDRAND: case O_RDSEED: wr(c, K_R, i->d, n, random_bits()); put_flags(c, 0, 0, 1, 0, 1); break;
+    case O_RDRAND: case O_RDSEED: {
+        u64 bits;
+        bool ok = random_bits(&bits);
+        wr(c, K_R, i->d, n, bits);
+        put_flags(c, 0, 0, ok, 0, 1);
+        break;
+    }
     case O_MMX: // MASKMOVQ lấy địa chỉ ở RDI
         mmx_exec(c, i, i->sk == K_M ? p : !i->cond && i->esc == 0xf7 ? seg_base(c, i) + (i->a32 ? (u32)c->r[RDI] : c->r[RDI]) : 0);
         break;

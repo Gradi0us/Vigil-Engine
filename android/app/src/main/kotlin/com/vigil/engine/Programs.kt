@@ -6,7 +6,7 @@ import java.io.IOException
 import java.util.Locale
 
 /** Một chương trình hiện trên màn hình nền. */
-class Program(val name: String, val exe: File, val args: List<String> = emptyList(), val cover: File? = null, val library: Boolean = false, val folder: File = exe.parentFile ?: exe, val query: String = "", val driverMask: Int? = null)
+class Program(val name: String, val exe: File, val args: List<String> = emptyList(), val cover: File? = null, val library: Boolean = false, val folder: File = exe.parentFile ?: exe, val query: String = "", val driverMask: Int? = null, val driveSlot: Int = 0)
 
 /** Gom chương trình từ thư viện của app chứa engine, lối tắt Windows đã cài, và các thư mục game. */
 object Programs {

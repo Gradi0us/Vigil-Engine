@@ -113,7 +113,7 @@ void swap_wait_latency(Swap *s, int frames);        // chờ tới khi không qu
 
 // ======== shader -> SPIR-V ========
 enum { SH_VS, SH_HS, SH_DS, SH_GS, SH_PS, SH_CS, SH_AS, SH_MS, SH_STAGES };
-enum { RES_CBV, RES_SRV, RES_UAV, RES_SAMPLER };
+enum { RES_CBV, RES_SRV, RES_UAV, RES_SAMPLER, RES_VS_BUFFER };
 enum { DIM_NONE, DIM_TBUF, DIM_RAW, DIM_STRUCT, DIM_1D, DIM_1DA, DIM_2D, DIM_2DA, DIM_2DMS, DIM_2DMSA, DIM_3D, DIM_CUBE, DIM_CUBEA };
 typedef struct {
     u8 cls, dim, comp;                              // comp: 0 float, 1 int, 2 uint (texture và typed buffer)
@@ -136,10 +136,18 @@ typedef struct {
     bool xfb; const void *so_decl; u32 so_count; u32 so_stride[4]; int so_raster; // stream output: D3D11_SO_DECLARATION_ENTRY[]
     u32 spec[8];                                    // riêng cho từng bộ dịch. DXBC: [0] = 1 là dual source (SV_Target1 thành Index 1), [1] = 1 là driver thiếu StorageImageReadWithoutFormat, [2] = 1 là buffer thô/cấu trúc có độ lệch byte (hỏi locate với counter 2, 3), [3] = số mẫu của đích vẽ, [4] = hàng vào PS theo từng primitive. D3D9: xem d3d_sm3.h
     const u32 *class_tables; u32 class_count;
-    bool so_compute;
+    bool so_compute, vs_uav_compute;
+    bool gs_split; // Raster with independent GS atomic reduced by the runtime.
 } ShOpts;
 enum { SO_WORDS = 132 }; // bốn từ điều khiển và 32 thanh ghi vec4
 typedef struct { u32 stream; const char *name; u32 index; u8 start, count, slot; } SoField;
+// Four draw words + four words/register fit seven inputs in the portable
+// 128-byte push range. Wider signatures use an immutable raw SRV instead.
+enum { VS_FETCH_INLINE=7, VS_FETCH_MAX=32 };
+// Private descriptors of a vertex shader lowered to compute. Indices here
+// are independent of the application's t0..127 and u0..63 registers.
+enum { VS_BUF_OUT, VS_BUF_ARGS, VS_BUF_IB, VS_BUF_META, VS_BUF_FETCH,
+       VS_BUF_COUNT = VS_BUF_FETCH + VS_FETCH_MAX };
 typedef struct { char name[32]; u8 index, reg, mask, used, sysval, type, stream; } ShElem; // type: 1 uint, 2 int, 3 float. sysval: số D3D_NAME (1 POSITION, 2 CLIP, 3 CULL, 4 RT_INDEX, 5 VP_INDEX, 6 VERTEXID, 8 INSTANCEID, 64 TARGET, 65 DEPTH, 66 COVERAGE...)
 typedef struct {
     u32 *code; size_t words;                        // SPIR-V 1.6 (Vulkan 1.3). malloc, dùng shader_free
@@ -147,8 +155,15 @@ typedef struct {
     ShElem in[32], out[64], patch[32]; int in_n, out_n, patch_n;
     u32 local[3];                                   // CS: numthreads
     u32 cp_in, cp_out, domain, partition, out_prim; // HS, DS
+    u32 gs_sum_kind, gs_sum_word, gs_sum_value, gs_sum_slot, ticket_word, ticket_bias, ticket_step;
+    u16 tess_triangles, tess_vertices; // Per integer patch; 0 unknown, 0xffff mapped factors.
+    u16 tess_factor_map; // Two bits per outer/inner lane. Bit 12 denotes quad.
     u32 gs_in, gs_out, gs_max;                      // GS
-    bool early_z, writes_depth, writes_coverage, sample_rate;
+    bool early_z, writes_depth, writes_coverage, sample_rate, vs_uav_compute;
+    u8 tess_lanes; // bit mask of the outer factors in one float4
+    u8 tess_activity; // 0 unknown, 1 statically culled, 2 statically active, 3+slot for cb[PrimitiveID].x
+    u8 fetch_n, fetch_reg[VS_FETCH_MAX], fetch_type[VS_FETCH_MAX];
+    u8 replay_regs; // Physical float4 records, independent of packed signature length.
     char err[256];
 } Shader;
 // spec[6] của SM5 là mặt nạ thanh ghi nội suy tuyến tính được xử lý ở cả VS và PS.
@@ -185,11 +200,12 @@ GShader *gshader_so(Dev *d, Shader *s, const ShOpts *o);
 typedef bool (*GSpecialize)(Dev *, const void *, Shader *);
 GShader *gshader_variant(GShader *base, GSpecialize build, const void *data, size_t size);
 GShader *gshader_new(Dev *d, const Shader *s); void gshader_free(GShader *s);
+GShader *gshader_split_gs(Dev *, const Shader *);
 
 typedef struct { u32 loc, slot, off; VkFormat fmt; bool instance; u32 step; } GAttr;
 typedef struct { bool on, a2c, logic; VkLogicOp op; u32 sample_mask; bool independent; struct { bool on; u8 src, dst, op, srca, dsta, opa, mask; } rt[8]; } GBlend; // các số là VkBlendFactor, VkBlendOp; mask: VkColorComponentFlags
 typedef struct { bool test, write, stencil; u8 cmp; u8 rmask, wmask; struct { u8 fail, zfail, pass, cmp; } front, back; } GDepth;
-typedef struct { u8 cull, front_ccw, wire, depth_clip, scissor, msaa, line_aa; i32 bias; float bias_clamp, bias_slope; } GRaster;   // cull: VkCullModeFlags
+typedef struct { u8 cull, front_ccw, wire, depth_clip, scissor, msaa, line_aa, forced_samples; i32 bias; float bias_clamp, bias_slope; } GRaster;   // cull: VkCullModeFlags
 
 GCtx *gfx_new(Dev *d); void gfx_free(GCtx *g);
 void gfx_shader(GCtx *g, int stage, GShader *s);    // NULL: bỏ tầng đó

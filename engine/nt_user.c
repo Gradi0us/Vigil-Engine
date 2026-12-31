@@ -8,6 +8,7 @@
 #include "frame_log.h"
 #include "tap.h"
 #include "nt_ban.h"
+#include "nt_thieu.h"
 #include <errno.h>
 #include <math.h>
 #include <stdarg.h>
@@ -198,7 +199,7 @@ static void ban_sync(void) { // giữ khoá: đưa những gì đổi ở cửa 
             b.owner = w->parent->h;
             if (w->pub && !memcmp(w->pub, &b, sizeof b)) continue;
             if (!w->pub && !(w->pub = calloc(1, sizeof b))) continue;
-            if (ban_child_put(&b)) *w->pub = b;
+            if (ban_child_put(&b)) { *w->pub = b; any = true; }
             continue;
         }
         if (n < BAN_WINS) mine[n++] = w->h;
@@ -1104,6 +1105,7 @@ static bool set_pos(u32 h, u64 after, int x, int y, int cx, int cy, u32 fl) {
     if (fl & SHOWWINDOW) { if (!(w->style & WS_VISIBLE) && !w->parent && !w->msgonly) w->first_draw = screen_ms(); w->style |= WS_VISIBLE; }
     if (fl & HIDEWINDOW) w->style &= ~(u32)WS_VISIBLE;
     bool vis = w->style & WS_VISIBLE, tell = moved || sized || z || vis != was || fl & FRAMECHANGED;
+    if (vis && !was && !w->parent && !w->msgonly && opt_on(OPT_API_ERRORS)) api_stage(QA_TOP_SHOWN);
     if (tell) changed();
     if (w->parent && (moved || sized || vis != was || z)) { // phần cha lộ ra phải được vẽ lại
         Rect dirty = rect_or(was ? old : (Rect){ 0 }, vis ? nr : (Rect){ 0 });
@@ -1188,6 +1190,7 @@ static bool show_window(u32 h, int cmd) {
 
 // ==== hủy ====
 static void free_win(Win *w) { // giữ khoá; w đã rời danh sách
+    if (w->h) ban_tray_destroy(w->h);
     if (capture == w) capture = NULL;
     if (focus == w) focus = NULL;
     if (active == w) active = NULL;
@@ -1213,8 +1216,9 @@ static void free_win(Win *w) { // giữ khoá; w đã rời danh sách
 }
 static void kill_timers(u32 h, const Queue *q);
 static void menu_free(u64 menu);
-static void destroy_tree(u32 h) {
-    send(h, WM_DESTROY, 0, 0);
+static void destroy_tree(u32 h, bool created) {
+    // WM_NCCREATE bị từ chối: chỉ gửi WM_NCDESTROY, vẫn dọn con, hẹn giờ và hàng đợi.
+    if (created) send(h, WM_DESTROY, 0, 0);
     for (;;) {
         gui_lock();
         Win *w = win_get(h), *c = w ? w->child : NULL;
@@ -1223,7 +1227,7 @@ static void destroy_tree(u32 h) {
         if (c) c->dying = true;
         gui_unlock();
         if (!ch) break;
-        destroy_tree(ch);
+        destroy_tree(ch, true);
     }
     send(h, WM_NCDESTROY, 0, 0);
     kill_timers(h, NULL);
@@ -1266,7 +1270,7 @@ static bool destroy_window(u32 h) {
     if (vis) set_pos(h, 0, 0, 0, 0, 0, NOSIZE | NOMOVE | NOZORDER | NOACTIVATE | HIDEWINDOW);
     if (active == w) activate_next(w);
     if (framed) send(h, 0x0090, 0, 0); // WM_UAHDESTROYWINDOW trước khi hủy khung
-    destroy_tree(h);
+    destroy_tree(h, true);
     return true;
 }
 
@@ -1847,6 +1851,13 @@ API(user32_CallWindowProcA) { return call_raw(arg(c, 0), U32(1), U32(2), arg(c, 
 EACH_PROC(X)
 #undef X
 API(user32_vg_plain) { return def_proc(U32(0), U32(1), arg(c, 2), arg(c, 3), true); }
+// Native USER32 callbacks may be called directly by a subclass, not only
+// through CallWindowProc. Expose a callable guest entry for each bitness.
+static u64 control_callback(const char *name) {
+    u64 at=api_address("user32",name);
+    extern u32 wow_stub_named(const char *,const char *,u64);
+    return wow_on && at ? wow_stub_named("user32.dll",name,at) : at;
+}
 static void sys_classes(void) {
     if (class_n) return;
     static const struct { const char *name, *proc; Native fn; int brush; } k[] = {
@@ -1857,7 +1868,7 @@ static void sys_classes(void) {
     for (size_t i = 0; i < sizeof(k) / sizeof(*k); i++) {
         Class *n = calloc(1, sizeof(*n));
         if (!n) die("hết bộ nhớ");
-        *n = (Class){ .name = a2wdup(k[i].name), .style = 8 | 3, .proc = api_address("user32", k[i].proc), .cursor = STD_CURSOR + (k[i].fn == edit_proc ? 32513 : 32512), .brush = (u64)k[i].brush, .uni = true, .system = true, .native = k[i].fn, .wnd_extra = 32 };
+        *n = (Class){ .name = a2wdup(k[i].name), .style = 8 | 3, .proc = control_callback(k[i].proc), .cursor = STD_CURSOR + (k[i].fn == edit_proc ? 32513 : 32512), .brush = (u64)k[i].brush, .uni = true, .system = true, .native = k[i].fn, .wnd_extra = 32 };
         classes[class_n++] = n;
     }
 }
@@ -2014,15 +2025,27 @@ static u32 make_window(const Make *k_, u32 *error) {
     }
     bool ok = true;
     if (hooked(H_CBT)) { struct { u64 cs, after; } cbt = { (u64)&cs, 0 }; ok = !hook_call(H_CBT, CBT_CREATEWND, h, (u64)&cbt); }
-    ok = ok && call_raw(proc, h, WM_NCCREATE, 0, (u64)&cs, uni) != 0;
     if (ok) {
-        nc_calc(h, true);
-        ok = (i32)call_raw(w->proc, h, WM_CREATE, 0, (u64)&cs, w->uni) != -1;
-        if (!ok) destroy_tree(h);
+        const bool nc = call_raw(proc, h, WM_NCCREATE, 0, (u64)&cs, uni) != 0;
+        if (nc) nc_calc(h, true);
+        // WndProc có thể huỷ cửa sổ hoặc thay thủ tục trong lúc xử lý thông điệp.
+        gui_lock();
+        bool live = win_get(h) == w && !w->dying;
+        const u64 create_proc = live ? w->proc : 0;
+        const bool create_uni = live && w->uni;
+        gui_unlock();
+        ok = nc && live && (i32)call_raw(create_proc, h, WM_CREATE, 0, (u64)&cs, create_uni) != -1;
+        if (!ok && live) {
+            gui_lock();
+            live = win_get(h) == w && !w->dying;
+            if (live) w->dying = true;
+            gui_unlock();
+            if (live) destroy_tree(h, nc);
+        }
     }
     free(t2); free(n2);
     gui_lock();
-    if (win_get(h) != w) ok = false;
+    if (win_get(h) != w || w->dying) ok = false;
     else if (!ok) unlink_win(w), free_win(w);
     u64 size = ok ? size_lp(w) : 0, at = ok ? pack(w->cr.l, w->cr.t) : 0;
     u32 ph = ok && child && !(ex & EX_NOPARENTNOTIFY) ? w->parent->h : 0;
@@ -2030,6 +2053,8 @@ static u32 make_window(const Make *k_, u32 *error) {
     ban_sync();
     gui_unlock();
     if (!ok) { *error = 1400; return 0; }
+    if (opt_on(OPT_API_ERRORS))
+        api_stage(message ? QA_MSG_CREATED : child ? QA_CHILD_CREATED : QA_TOP_CREATED);
     if (child || (style & (WS_VISIBLE | WS_POPUP))) {
         send(h, WM_SIZE, 0, size);
         send(h, WM_MOVE, 0, at);
@@ -2184,7 +2209,16 @@ API(user32_SetParent) {
     u64 old = 0;
     bool loop = false;
     for (Win *a = p; a; a = a->parent) loop |= a == w;
-    if (w && !loop) { old = w->parent ? w->parent->h : DESKTOP; if (w->pub) { ban_drop(w->h); free(w->pub); w->pub = NULL; } unlink_win(w); w->parent = p; w->owner = NULL; link_win(w, 0); surf_unref(w->surf); w->surf = NULL; changed(); if (w->style & WS_VISIBLE) invalidate_all(w); }
+    if (w && !loop) {
+        old = w->parent ? w->parent->h : DESKTOP;
+        if (w->parent!=p || w->owner) {
+            if (w->pub) { ban_reparent(w->h); free(w->pub); w->pub = NULL; }
+            unlink_win(w); w->parent = p; w->owner = NULL; link_win(w, 0);
+            surf_unref(w->surf); w->surf = NULL; changed();
+            if (w->style & WS_VISIBLE) invalidate_all(w);
+            ban_sync();
+        }
+    }
     gui_unlock();
     return old;
 }
@@ -2800,7 +2834,7 @@ API(user32_vg_subclass) { return run_sub(U32(0), U32(1), arg(c, 2), arg(c, 3), f
 API(comctl32_DefSubclassProc) { return run_sub(U32(0), U32(1), arg(c, 2), arg(c, 3), true); }
 static Sub *sub_find(Win *w, u64 proc, u64 id) { Sub *s = w ? w->subs : NULL; while (s && (s->dead || s->proc != proc || s->id != id)) s = s->next; return s; }
 API(comctl32_SetWindowSubclass) {
-    u64 master = api_address("user32", "vg_subclass");
+    u64 master = control_callback("vg_subclass");
     gui_lock();
     Win *w = win_get(arg(c, 0));
     Sub *s = sub_find(w, arg(c, 1), arg(c, 2));
@@ -3114,6 +3148,24 @@ static u64 ban_run(Sent *s, Win *w) { // trên luồng có cửa sổ, không gi
     switch (s->msg) {
     case BAN_ACTIVATE: if (w->style & WS_MINIMIZE) show_window(s->h, 9); else activate(s->h, false); return 1;
     case BAN_SHOW: return show_window(s->h, (int)s->wp);
+    case BAN_RETURN: { // Revalidate after crossing the GUI thread's message queue.
+        gui_lock();
+        const bool eligible = win_get(s->h) == w && !w->dying && !shown(w);
+        const bool minimized = eligible && (w->style & WS_MINIMIZE);
+        gui_unlock();
+        if (!eligible || !ban_take_return(s->h, s->wp)) return 0;
+        // Use the taskbar restore path even without desktop chrome. A hidden
+        // browser can issue WM_PAINT but leave its renderer suspended until
+        // the iconic -> restored transition. Never repeat a minimize.
+        if (!minimized) {
+            show_window(s->h, 7); // SW_SHOWMINNOACTIVE
+        }
+        gui_lock();
+        const bool iconic = win_get(s->h) == w && !w->dying && (w->style & WS_MINIMIZE);
+        gui_unlock();
+        if (iconic) show_window(s->h, 9); // SW_RESTORE
+        return iconic;
+    }
     case BAN_POS: { i32 v[5]; memcpy(v, k.data, sizeof v); return set_pos(s->h, s->wp, v[0], v[1], v[2], v[3], (u32)v[4]); }
     case BAN_LEAVE: // cửa sổ s->wp của tiến trình khác vừa lên trước
         if (!ban_foreign(ban_active())) return 0; // mình vừa giành lại

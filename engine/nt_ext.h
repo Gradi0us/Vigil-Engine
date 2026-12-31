@@ -3,6 +3,14 @@
 #include "nt_obj.h"
 
 extern const Api api_proc[], api_com[], api_net[], api_snd[], api_vk[];
+u64 gui_pick_folder(void *ofn); // shared desktop picker, UTF-16 OPENFILENAME
+bool ban_notify_icon(u32 action, const void *data, bool wide);
+bool ban_icon_rect(const void *identifier, void *rect);
+// For variable length guest buffers, including SOCKET_ADDRESS_LIST entries.
+bool guest_range_ok(const void *p, size_t bytes, bool write);
+u64 act_query_setting(Cpu *c);
+bool act_is_active(u64 handle);
+u32 net_address_pairs(const void *dest, u32 count, u64 *out, u32 *nout);
 
 // ---- socket nằm trong bảng handle (nt_net.c) và cổng hoàn tất (nt_core.c) ----
 enum { OBJ_SOCKET = OBJ_OTHER + 1 };

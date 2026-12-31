@@ -136,6 +136,131 @@ fn root_launcher_scan() {
     assert!(!request(3, &s).contains("Launcher.EXE"));
 }
 #[test]
+fn scan_filters_assets_without_changing_inventory() {
+    let d = Sandbox::new();
+    for name in ["a", "a😀", "cache.exe.bin", "tools.Jar", "X.eXe"] {
+        fs::write(d.0.join(name), b"MZ").unwrap();
+    }
+    fs::create_dir(d.0.join("assets.dat")).unwrap();
+    fs::write(d.0.join("assets.dat/GaMe.ExE"), fixture(32)).unwrap();
+    let p = q(&d.0);
+    let auto = request(3, &format!(r#"{{"path":{p},"jars":true}}"#));
+    assert!(auto.contains("assets.dat/GaMe.ExE") && auto.contains("tools.Jar"));
+    assert!(!auto.contains("X.eXe") && !auto.contains("cache.exe.bin"));
+    let manual = request(3, &format!(r#"{{"path":{p},"jars":true,"manual":true}}"#));
+    assert!(manual.contains("X.eXe") && manual.contains("assets.dat/GaMe.ExE"));
+    assert!(!manual.contains("tools.Jar") && !manual.contains("cache.exe.bin"));
+    assert_eq!(request(8, &format!(r#"{{"path":{p}}}"#)), r#"{"bytes":20010,"files":6}"#);
+}
+#[test]
+fn imports_across_windows_and_malformed_tail() {
+    let d = Sandbox::new();
+    let path = d.0.join("main.exe");
+    let info = format!(r#"{{"path":{}}}"#, q(&path));
+    let scan = format!(r#"{{"path":{}}}"#, q(&d.0));
+    for bits in [32, 64] {
+        let mut b = fixture(bits);
+        let dir = 152 + if bits == 32 { 96 } else { 112 };
+        put(&mut b, dir + 8, 3000);
+        put(&mut b, dir + 12, 201 * 20);
+        for i in 0..200 {
+            let at = 9000 + i * 19;
+            put(&mut b, 3012 + i * 20, at as u32);
+            b[at..at + 9].copy_from_slice(b"plain.dll");
+        }
+        put(&mut b, 3012 + 199 * 20, 19990);
+        b[19990..19999].copy_from_slice(b"D3D12.DlL");
+        fs::write(&path, &b).unwrap();
+        let result = request(1, &info);
+        assert_eq!(result.matches("plain.dll").count(), 199);
+        assert!(result.contains("D3D12.DlL"));
+        assert!(request(3, &scan).contains(r#""score":64"#));
+        // A valid graphics import followed by a bad descriptor still fails.
+        put(&mut b, 3012 + 200 * 20, u32::MAX);
+        fs::write(&path, &b).unwrap();
+        assert!(run(1, info.as_bytes(), -1).is_err());
+        assert!(!request(3, &scan).contains("main.exe"));
+    }
+}
+#[test]
+fn native_and_delay_import_refills() {
+    let d = Sandbox::new();
+    let path = d.0.join("refill.exe");
+    let info = format!(r#"{{"path":{}}}"#, q(&path));
+    for bits in [32, 64] {
+        let mut b = fixture(bits);
+        let dir = 152 + if bits == 32 { 96 } else { 112 };
+        put(&mut b, dir - 4, 14);
+        let image_base = if bits == 32 { 0x400000 } else { 0 };
+        put(&mut b, 152 + 28, image_base);
+        let mut expected = Vec::new();
+        for (slot, table, stride, field) in [(1, 3000, 20, 12), (13, 6000, 32, 4)] {
+            // Descriptor 102 straddles the native window. Delay descriptor 64
+            // starts exactly at the next window. Both names cross byte 2048.
+            let refill = 2048 / stride;
+            put(&mut b, dir + slot * 8, table as u32);
+            put(&mut b, dir + slot * 8 + 4, ((refill + 3) * stride) as u32);
+            let mut names = Vec::new();
+            for i in 0..=refill + 1 {
+                let descriptor = table + i * stride;
+                let at = if i == refill { 10000 + 2044 } else { 10000 };
+                let name = if i == refill { "boundary.dll" } else { "base.dll" };
+                b[at..at + name.len()].copy_from_slice(name.as_bytes());
+                let mut addr = at as u32;
+                if slot == 13 {
+                    if bits == 32 {
+                        addr += image_base;
+                    } else {
+                        put(&mut b, descriptor, 1);
+                    }
+                }
+                put(&mut b, descriptor + field, addr);
+                names.push(quote(name));
+            }
+            expected.push(names.join(","));
+        }
+        fs::write(&path, &b).unwrap();
+        let lists = format!(r#""imports":[{}],"delayed":[{}]"#, expected[0], expected[1]);
+        assert!(request(1, &info).contains(&lists));
+        put(&mut b, 6000 + 2048, 2);
+        fs::write(&path, &b).unwrap();
+        assert!(request(1, &info).contains(r#""invalidDelayImports":true"#));
+    }
+}
+#[test]
+fn cancelled_delay_imports_propagate_without_resources() {
+    let d = Sandbox::new();
+    let path = d.0.join("delay.exe");
+    let mut b = fixture(64);
+    let dir = 152 + 112;
+    put(&mut b, dir - 4, 14);
+    put(&mut b, dir + 8, 0);
+    put(&mut b, dir + 16, 0);
+    put(&mut b, dir + 104, 3000);
+    put(&mut b, dir + 108, 32);
+    fs::write(&path, b).unwrap();
+    let file = open(&path).unwrap();
+    let job = Job::start(302).unwrap();
+    let pe = pe::Pe::new(&file, &job).unwrap();
+    cancel(302);
+    assert!(matches!(pe.info("delay.exe"), Err(Error(4, _))));
+}
+#[test]
+fn import_name_cannot_switch_mappings() {
+    let d = Sandbox::new();
+    let path = d.0.join("overlap.exe");
+    let mut b = fixture(64);
+    // Only the first four bytes map through the header. The overlapping
+    // section maps the complete name RVA to a different file offset.
+    put(&mut b, 212, 704);
+    put(&mut b, 412, 1024);
+    put(&mut b, 408, 18976);
+    put(&mut b, 264 + 16, 0);
+    fs::write(&path, b).unwrap();
+    let info = format!(r#"{{"path":{}}}"#, q(&path));
+    assert!(run(1, info.as_bytes(), -1).is_err());
+}
+#[test]
 fn delayed_imports_are_not_required() {
     let d = Sandbox::new();
     let path = d.0.join("main.exe");

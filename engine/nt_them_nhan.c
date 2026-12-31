@@ -46,7 +46,7 @@ SAME(ActivateActCtxWorker, "kernel32", ActivateActCtx, 2) SAME(AddRefActCtxWorke
 SAME(FindActCtxSectionStringWWorker, "kernel32", FindActCtxSectionStringW, 5) SAME(GetCurrentActCtxWorker, "kernel32", GetCurrentActCtx, 1) SAME(QueryActCtxWWorker, "kernel32", QueryActCtxW, 7) SAME(ReleaseActCtxWorker, "kernel32", ReleaseActCtx, 1)
 F(FindActCtxSectionGuid) { return fail(c, 14007); } // ERROR_SXS_KEY_NOT_FOUND: không manifest nào khai COM theo GUID
 #define f_FindActCtxSectionGuidWorker f_FindActCtxSectionGuid
-F(QueryActCtxSettingsW) { return fail(c, 14007); }
+F(QueryActCtxSettingsW) { return act_query_setting(c); }
 F(ZombifyActCtx) { return 1; }
 SAME(GetApplicationRestartSettingsWorker, "kernel32", GetApplicationRestartSettings, 4) SAME(WerSetFlagsWorker, "kernel32", WerSetFlags, 1) SAME(WerGetFlagsWorker, "kernel32", WerGetFlags, 2)
 SAME(WerRegisterFileWorker, "kernel32", WerRegisterFile, 3) SAME(WerRegisterMemoryBlockWorker, "kernel32", WerRegisterMemoryBlock, 2) SAME(WerRegisterRuntimeExceptionModuleWorker, "kernel32", WerRegisterRuntimeExceptionModule, 2)
@@ -250,7 +250,7 @@ F(RtlIdnToAscii) { return idn(c, "IdnToAscii"); } F(RtlIdnToUnicode) { return id
 // ======== ntdll: ngữ cảnh kích hoạt, nguyên tử, môi trường, registry, giờ ========
 F(RtlReleaseActivationContext) { K32("ReleaseActCtx", arg(c, 0)); return 0; } F(RtlAddRefActivationContext) { K32("AddRefActCtx", arg(c, 0)); return 0; }
 F(RtlActivateActivationContext) { set_err(c, 0); return nts(c, K32("ActivateActCtx", arg(c, 1), arg(c, 2))); } F(RtlDeactivateActivationContext) { K32("DeactivateActCtx", U32(0), arg(c, 1)); return 0; } NTS(RtlGetActiveActivationContext, "kernel32", GetCurrentActCtx, 1)
-F(RtlFindActivationContextSectionString) { return 0xC0150008u; } F(RtlFindActivationContextSectionGuid) { return 0xC0150008u; } F(RtlZombifyActivationContext) { return 0; } F(RtlIsActivationContextActive) { return 0; }
+F(RtlFindActivationContextSectionString) { return 0xC0150008u; } F(RtlFindActivationContextSectionGuid) { return 0xC0150008u; } F(RtlZombifyActivationContext) { return 0; } F(RtlIsActivationContextActive) { return act_is_active(arg(c, 0)); }
 F(RtlFreeThreadActivationContextStack) { return 0; }
 F(NtAddAtom) { u16 t[256]; u32 n = U32(1) / 2; if (n > 255 || !n) return S_PARAM; memcpy(t, P(void, 0), n * 2); t[n] = 0; u32 a = (u16)K32("GlobalAddAtomW", (u64)t); if (!a) return S_PARAM; if (P(u16, 2)) *P(u16, 2) = (u16)a; return 0; }
 F(NtFindAtom) { u16 t[256]; u32 n = U32(1) / 2; if (n > 255 || !n) return S_PARAM; memcpy(t, P(void, 0), n * 2); t[n] = 0; u32 a = (u16)K32("GlobalFindAtomW", (u64)t); if (!a) return S_NONAME; if (P(u16, 2)) *P(u16, 2) = (u16)a; return 0; }

@@ -17,6 +17,11 @@ android {
     kotlinOptions { jvmTarget = "17" }
     sourceSets.getByName("main").res.srcDirs("../app/src/main/res")
     sourceSets.getByName("main").assets.srcDir(layout.buildDirectory.dir("runtimeAssets"))
+    sourceSets.getByName("main").jniLibs.srcDir(project(":app").layout.buildDirectory.dir("generated/vigilpc"))
+}
+
+tasks.matching { it.name.startsWith("merge") && it.name.endsWith("JniLibFolders") }.configureEach {
+    dependsOn(":app:packageVigilPc")
 }
 
 val runtimeAssets by tasks.registering(Copy::class) {
@@ -25,7 +30,7 @@ val runtimeAssets by tasks.registering(Copy::class) {
 }
 tasks.named("preBuild") { dependsOn(runtimeAssets) }
 
-kotlin.sourceSets.getByName("main").kotlin.srcDirs("../app/src/main/kotlin")
+kotlin.sourceSets.getByName("main").kotlin.srcDirs("../app/src/main/kotlin", "../app/src/offline/kotlin")
 tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {
     exclude("**/MainActivity.kt", "**/SelfTest.kt", "**/Tune.kt")
 }

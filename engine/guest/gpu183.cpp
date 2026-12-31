@@ -11,7 +11,13 @@ using Microsoft::WRL::ComPtr;
 // AcquireSync may return positive WAIT_TIMEOUT or WAIT_ABANDONED, so SUCCEEDED isn't sufficient.
 #define HR(expr) do { HRESULT status = (expr); if (status!=S_OK) { fprintf(stderr,"FAIL pid=%lu line=%d %s hr=%08lx\n",GetCurrentProcessId(),__LINE__,#expr,status); return 2; } } while(0)
 
-constexpr unsigned W=37, H=19;
+#ifdef R31_STRESS
+constexpr unsigned W=127, H=61, rounds=64;
+constexpr DXGI_FORMAT pixelFormat=DXGI_FORMAT_B8G8R8A8_UNORM;
+#else
+constexpr unsigned W=37, H=19, rounds=1;
+constexpr DXGI_FORMAT pixelFormat=DXGI_FORMAT_R8G8B8A8_UNORM;
+#endif
 static DWORD pixel(unsigned x, unsigned y, unsigned phase) {
     return 0xff000000u | (phase << 16) | (y << 8) | x;
 }
@@ -23,8 +29,16 @@ struct Fixture {
     ComPtr<IDXGIKeyedMutex> mutex;
 
     int init(HANDLE incoming) {
+#ifdef R39_REQUIRE_111
+        const D3D_FEATURE_LEVEL required = D3D_FEATURE_LEVEL_11_1;
+        D3D_FEATURE_LEVEL actual = D3D_FEATURE_LEVEL_9_1;
+        HR(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,0,&required,1,
+            D3D11_SDK_VERSION,&device,&actual,&ctx));
+        CHECK(actual==required && device->GetFeatureLevel()==required);
+#else
         HR(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,0,nullptr,0,
             D3D11_SDK_VERSION,&device,nullptr,&ctx));
+#endif
         if (incoming) {
             ComPtr<ID3D11Device1> d;
             HR(device.As(&d));
@@ -34,7 +48,7 @@ struct Fixture {
             D3D11_TEXTURE2D_DESC desc={};
             desc.Width=W; desc.Height=H;
             desc.MipLevels=desc.ArraySize=desc.SampleDesc.Count=1;
-            desc.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
+            desc.Format=pixelFormat;
             desc.BindFlags=D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_RENDER_TARGET;
             desc.MiscFlags=D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX|D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
             HR(device->CreateTexture2D(&desc,nullptr,&tex));
@@ -51,7 +65,7 @@ struct Fixture {
     int verify(unsigned phase) {
         D3D11_TEXTURE2D_DESC desc={};
         tex->GetDesc(&desc);
-        CHECK(desc.Width==W && desc.Height==H && desc.Format==DXGI_FORMAT_R8G8B8A8_UNORM);
+        CHECK(desc.Width==W && desc.Height==H && desc.Format==pixelFormat);
         desc.BindFlags=desc.MiscFlags=0;
         desc.Usage=D3D11_USAGE_STAGING;
         desc.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
@@ -84,10 +98,12 @@ int main(int argc,char **argv) {
         UnmapViewOfFile(view); CloseHandle(box);
         CHECK(incoming && f.init(incoming)==0);
         CHECK(f.mutex->AcquireSync(0,0)==WAIT_TIMEOUT);
-        HR(f.mutex->AcquireSync(1,5000));
-        CHECK(f.verify(1)==0);
-        f.write(2);
-        HR(f.mutex->ReleaseSync(2));
+        for(unsigned i=1;i<2*rounds;i+=2){
+            HR(f.mutex->AcquireSync(i,5000));
+            CHECK(f.verify(i)==0);
+            f.write(i+1);
+            HR(f.mutex->ReleaseSync(i+1));
+        }
         return 0;
     }
     CHECK(argc==1 && f.init(nullptr)==0);
@@ -118,6 +134,12 @@ int main(int argc,char **argv) {
     DWORD error=copied?0:GetLastError();
     CloseHandle(nt);
     CHECK(SetEvent(ready));
+    if(copied) for(unsigned i=2;i<2*rounds;i+=2){
+        HR(f.mutex->AcquireSync(i,15000));
+        CHECK(f.verify(i)==0);
+        f.write(i+1);
+        HR(f.mutex->ReleaseSync(i+1));
+    }
     CHECK(WaitForSingleObject(pi.hProcess,45000)==WAIT_OBJECT_0);
     DWORD result;
     CHECK(GetExitCodeProcess(pi.hProcess,&result));
@@ -125,9 +147,13 @@ int main(int argc,char **argv) {
     UnmapViewOfFile(view); CloseHandle(box);
     if (!copied) { fprintf(stderr,"FAIL DuplicateHandle win32=%lu\n",error); return 4; }
     CHECK(result==0);
-    HR(f.mutex->AcquireSync(2,5000));
-    CHECK(f.verify(2)==0);
+    HR(f.mutex->AcquireSync(2*rounds,5000));
+    CHECK(f.verify(2*rounds)==0);
     HR(f.mutex->ReleaseSync(0));
+#ifdef R31_STRESS
+    printf("QA714 level=%x rounds=%u pixels=%u checks=%u failures=0 blocked=0\n",f.device->GetFeatureLevel(),rounds,2*rounds*W*H,2*rounds);
+#else
     printf("PASS processes=2 NT_handle=1 keys=0,1,2,0 wrong_key_timeout=1 pixels_checked=%u\n",2*W*H);
+#endif
     return 0;
 }

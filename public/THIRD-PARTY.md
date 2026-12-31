@@ -2,6 +2,9 @@
 
 ## PC release
 
+- XML processing uses [Expat 2.8.2](engine/vendor/expat/README.vigil). The MIT [copyright and permission notice](engine/vendor/expat/COPYING) accompanies the sources.
+- The distributed APK includes Firebase Analytics 22.5.0 (Firebase BoM 33.16.0), Google Play services measurement components and AndroidX dependencies. Collection starts disabled. See the [Firebase Android SDK](https://github.com/firebase/firebase-android-sdk) and [Google Play services terms](https://developers.google.com/android/guides/terms). Builds without Firebase configuration omit these analytics dependencies.
+
 - The Android build uses Kotlin standard library 2.0.21 and JetBrains annotations 13.0 (Apache-2.0). R8 can remove unused code.
 - The Rust library links Rust standard library code (MIT or Apache-2.0). Cargo.lock lists no external crates.
 - The engine includes generated Windows API layout data derived from MinGW-w64 headers and locale tables generated from Windows APIs. The generated tables are in engine/nt_wow_tab.c and engine/nt_nls_tab.c. Keep their provenance comments.

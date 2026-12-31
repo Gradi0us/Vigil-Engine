@@ -299,17 +299,52 @@ static Output *output_new(Adapter *a) {
 }
 
 // ==== GPU ====
-static void adapter_desc(const Adapter *a, void *out, int ver) { // DXGI_ADAPTER_DESC, DESC1, DESC2, DESC3 chung phần đầu
-    struct { u16 name[128]; u32 vendor, device, subsys, rev; u64 vram, sys, shared; u32 low, high, flags, gfx, compute; } d = { .vendor = 0x5647, .device = 0x500, .low = LUID_LOW, .high = LUID_HIGH };
+#include "gpu_profile.h"
+static VigilGpuProfile adapter_profile;
+static void gpu_profile_init(void) {
+    VigilGpuProfile d = { .vendor = 0x5647, .device = 0x500 };
     const Dev *v = dev_get();
     if (v) {
         const bool own = v->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU; const u64 heap = (u64)v->gpu_memory_mb << 20; // GPU chung RAM với CPU: chia đôi, nửa coi như bộ nhớ riêng
-        a2w(v->name, -1, d.name, 128);
+        d.name = v->name;
         d.vendor = v->props.vendorID; d.device = v->props.deviceID; d.vram = own ? heap : heap / 2; d.shared = own ? 0 : heap / 2;
         if (tight(v)) { RamInfo r; ram_info(&r); if (r.total / 4 && d.vram > r.total / 4) d.vram = r.total / 4; }
         for (u32 i = 0; own && i < v->mem.memoryHeapCount; i++) if (!(v->mem.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)) d.shared += v->mem.memoryHeaps[i].size;
-    } else { a2w("Vigil Basic Display", -1, d.name, 128); d.flags = 2; }
+    } else { d.name = "Vigil Basic Display"; d.flags = 2; }
     if (ram_limit()) { d.vram = MIN(d.vram, ram_limit() / 2); d.shared = MIN(d.shared, ram_limit() / 2); }
+    const char *mode = getenv("VG_GPU_PROFILE");
+    if (v && mode && (!strcmp(mode, "virtual") || !strcmp(mode, "compat"))) {
+        bool compat = !strcmp(mode, "compat");
+        d.name = compat ? "Vigil Compatibility GPU" : "Vigil Virtual GPU";
+        d.vendor = 0x5647;
+        d.device = compat ? 0x502 : 0x501;
+    }
+    switch (d.vendor) {
+    case 0x5647: d.provider = "Vigil"; break;
+    case 0x10de: d.provider = "NVIDIA"; break;
+    case 0x1002: d.provider = "Advanced Micro Devices, Inc."; break;
+    case 0x8086: d.provider = "Intel Corporation"; break;
+    case 0x13b5: d.provider = "ARM"; break;
+    case 0x5143: d.provider = "Qualcomm"; break;
+    default: d.provider = "Unknown"; break;
+    }
+    // DXGI uses full IDs. PCI fields are 16-bit.
+    snprintf(d.hardware, sizeof d.hardware, "PCI\\VEN_%04X&DEV_%04X&SUBSYS_00000000&REV_00", d.vendor & 65535, d.device & 65535);
+    snprintf(d.instance, sizeof d.instance, "%s\\3&11583659&0&10", d.hardware);
+    adapter_profile = d;
+}
+const VigilGpuProfile *vigil_gpu_profile(void) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, gpu_profile_init);
+    return &adapter_profile;
+}
+
+static void adapter_desc(const Adapter *a, void *out, int ver) { // DXGI_ADAPTER_DESC, DESC1, DESC2, DESC3 chung phần đầu
+    struct { u16 name[128]; u32 vendor, device, subsys, rev; u64 vram, sys, shared; u32 low, high, flags, gfx, compute; } d = { .vendor = 0x5647, .device = 0x500, .low = LUID_LOW, .high = LUID_HIGH };
+    const VigilGpuProfile *profile = vigil_gpu_profile();
+    a2w(profile->name, -1, d.name, 128);
+    d.vendor = profile->vendor; d.device = profile->device; d.flags = profile->flags;
+    d.vram = profile->vram; d.shared = profile->shared;
     if (a->warp) { memset(d.name, 0, sizeof d.name); a2w("Microsoft Basic Render Driver", -1, d.name, 128); d.vendor = 0x1414; d.device = 0x8c; d.low = LUID_WARP; d.flags = 2; } // DXGI_ADAPTER_FLAG_SOFTWARE: chương trình nhận ra bằng các số này
     memcpy(out, &d, ver == 0 ? 304 : ver == 1 ? 312 : 320);
 }
@@ -441,6 +476,11 @@ u64 dxgi_chain_window(void *obj) {
 }
 
 static bool flip(const Chain *s) { return s->d.effect >= FX_FLIP_SEQUENTIAL; }
+static bool chain_format(u32 fmt, bool flips) {
+    const DxFmt *df = dx_format(fmt);
+    if (!df || df->typeless == fmt || df->bw > 1 || df->depth) return false;
+    return !flips || fmt == 28 || fmt == 87 || fmt == 24 || fmt == 10;
+}
 static void shown(void *who) { Chain *s = who; if (s->sem) kcall("ReleaseSemaphore", 3, s->sem, (u64)1, (u64)0); }
 static void buffers_drop(Chain *s) { for (u32 i = 0; i < s->made; i++) { const u32 left = com_release(s->buf[i]); if (left) log_api("dxgi: ảnh nền %u còn %u lượt giữ lúc đổi cỡ", i, left); s->buf[i] = NULL; } s->made = 0; s->cur = 0; }
 static u32 buffers_make(Chain *s) {
@@ -493,12 +533,15 @@ static void alt_enter(Chain *s) { // Windows tự đổi qua lại toàn màn h�
     if (s->full.windowed && oversized(s->d.w, s->d.h)) return;
     s->full.windowed = !s->full.windowed; if (s->full.windowed) full_leave(s); else full_enter(s);
 }
+bool gui_native_occluded(void) __attribute__((weak));
 static u32 present_impl(Chain *s, u32 interval, u32 flags) {
     if (!s->made) return E_OUTOFMEMORY; // Resize and its rollback both failed.
     if (interval > 4) return DXGI_ERROR_INVALID_CALL;
     if (flags & 0x200 && (interval || !(s->d.flags & SC_TEARING) || !s->full.windowed)) return DXGI_ERROR_INVALID_CALL;
     const bool out = hidden(s);
-    if (flags & 1) return out ? DXGI_STATUS_OCCLUDED : D3D_OK; // DXGI_PRESENT_TEST
+    // Visibility probes must not acquire a buffer or alter the chain. The
+    // Windows HWND can still have a size while its Android surface is gone.
+    if (flags & 1) return out || (gui_native_occluded && gui_native_occluded()) ? DXGI_STATUS_OCCLUDED : D3D_OK;
     if (!s->composition) alt_enter(s);
     budget_tick();
     u32 r = out ? DXGI_STATUS_OCCLUDED : s->dp->present(s->device, s->buf[s->cur], s->swap, (int)interval, flags);
@@ -524,8 +567,10 @@ static u32 present(Chain *s, u32 interval, u32 flags) {
 static u32 resize_impl(Chain *s, u32 count, u32 w, u32 h, u32 fmt, u32 flags) {
     if (s->composition && (!w || !h)) return DXGI_ERROR_INVALID_CALL;
     if (count > 16 || (count == 1 && flip(s))) return DXGI_ERROR_INVALID_CALL;
-    if ((flags ^ s->d.flags) & SC_WAITABLE) return DXGI_ERROR_INVALID_CALL; // cờ này không đổi được sau khi tạo
-    if (fmt && !dx_format(fmt)) return DXGI_ERROR_INVALID_CALL;
+    if ((flags ^ s->d.flags) & SC_WAITABLE) return DXGI_ERROR_INVALID_CALL;
+    if ((flags ^ s->d.flags) & SC_TEARING) return E_INVALIDARG;
+    // UNKNOWN keeps the existing format. Reject bad replacements before dropping the buffers.
+    if (fmt && !chain_format(fmt, flip(s))) return E_INVALIDARG;
     fill_size(s, &w, &h);
     if (w > 16384 || h > 16384) return DXGI_ERROR_INVALID_CALL;
     if (!s->cycle && d3d11_back_busy) for (u32 i = 0; i < s->made; i++) if (d3d11_back_busy(s->buf[i])) { log_api("dxgi: ResizeBuffers khi chương trình còn giữ ảnh nền %u", i); return DXGI_ERROR_INVALID_CALL; }
@@ -648,9 +693,9 @@ static u32 chain_new_impl(Factory *f, void *device, u64 hwnd, const Desc1 *d, co
     *out = NULL;
     if (!device || !d) return DXGI_ERROR_INVALID_CALL;
     if (!hwnd || !gui_client_size(hwnd, &w, &h)) return DXGI_ERROR_INVALID_CALL;
-    const bool flips = d->effect >= FX_FLIP_SEQUENTIAL; const DxFmt *df = dx_format(d->fmt);
-    if (d->effect > FX_FLIP_DISCARD || d->effect == 2 || !d->count || d->count > 16 || d->samples > 32 || !df || df->typeless == d->fmt || df->bw > 1 || df->depth || d->w > 16384 || d->h > 16384) return DXGI_ERROR_INVALID_CALL;
-    if (flips && (d->count < 2 || d->samples > 1 || (d->fmt != 28 && d->fmt != 87 && d->fmt != 24 && d->fmt != 10))) return DXGI_ERROR_INVALID_CALL;
+    const bool flips = d->effect >= FX_FLIP_SEQUENTIAL;
+    if (d->effect > FX_FLIP_DISCARD || d->effect == 2 || !d->count || d->count > 16 || d->samples > 32 || !chain_format(d->fmt, flips) || d->w > 16384 || d->h > 16384) return DXGI_ERROR_INVALID_CALL;
+    if (flips && (d->count < 2 || d->samples > 1)) return DXGI_ERROR_INVALID_CALL;
     if (!flips && d->flags & (SC_WAITABLE | SC_TEARING)) return DXGI_ERROR_INVALID_CALL;
     pthread_mutex_lock(&wrap_mu); // con trỏ IDXGIDevice cũng được nhận: đổi về thiết bị thật
     for (Wrap *x = wraps; x; x = x->next) if ((void *)x == device) { device = x->outer; break; }
@@ -716,7 +761,7 @@ M(fac, CreateSwapChainForComposition) {
     *P(void *, 4) = NULL;
     const Desc1 *d = P(Desc1, 2);
     if (!d->w || !d->h || d->w > 16384 || d->h > 16384 || d->scaling ||
-        d->effect != FX_FLIP_SEQUENTIAL || d->samples != 1 || d->quality ||
+        (d->effect != FX_FLIP_SEQUENTIAL && d->effect != FX_FLIP_DISCARD) || d->samples != 1 || d->quality ||
         d->alpha > 3 || d->stereo || arg(c, 3)) {
         history_graphics("dxgi_composition_invalid", d->effect);
         return DXGI_ERROR_INVALID_CALL;

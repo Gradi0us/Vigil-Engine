@@ -16,3 +16,4 @@ __pycache__/
 *.key
 *.log
 .env
+google-services*.json

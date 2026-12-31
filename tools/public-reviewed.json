@@ -1,0 +1,68 @@
+{
+  "exact": {
+    "android/app/src/test/kotlin/com/vigil/engine/PerformanceRollupTest.kt": [
+      "assertEquals(\"Game\", PerformanceSchema.game(\"C:\\\\private\\\\test\", \"/any/Game.exe\"))",
+      "assertEquals(\"Game\", PerformanceSchema.game(\"user@example.org\", \"/storage/1234/Game.EXE\"))",
+      "assertEquals(\"OpenTTD\", PerformanceSchema.game(null, \"C:\\\\user\\\\files\\\\OpenTTD.exe\"))",
+      "val events=PerformanceSchema.events(mapOf(\"game_name\" to \"Test\", \"path\" to \"/home/me\","
+    ],
+    "engine/cert189.inc": [
+      "info.serial=msg_blob(a,serial.body,true);"
+    ],
+    "engine/nt_core.c": [
+      "if (under(host, external_game, &n)) snprintf(out, cap, \"C:/ExternalGame%s\", host+n);",
+      "log_api(\"External guest directory mapped to C:/ExternalGame\");"
+    ],
+    "engine/nt_driver_wdf.c": [
+      "// listmu + serial: khong mo lai thiet bi khac neu dia chi duoc tai su dung."
+    ],
+    "engine/nt_thread.c": [
+      "// Manual-reset, one-shot, wait-thread and timed waits retain serial dispatch."
+    ],
+    "engine/run.c": [
+      "!strncasecmp(name,\"C:\\\\Users\\\\\",9) ? \"profile\" :",
+      "else if (!strncasecmp(resolved,\"C:\\\\Users\\\\\",9)) kind=\"profile\";",
+      "else if (!strncasecmp(resolved,\"Z:\\\\sdcard\\\\\",10)) kind=\"internal\";",
+      "else if (!strncasecmp(resolved,\"Z:\\\\storage\\\\\",11)) kind=\"volume\";",
+      "if (!strncasecmp(path,\"C:\\\\ssl\\\\\",7)) {",
+      "if (!strncasecmp(resolved,\"Z:\\\\storage\\\\emulated\\\\\",20)) kind=\"internal\";"
+    ]
+  },
+  "upstream": {
+    "engine/vendor/expat/COPYING": "31b15de82aa19a845156169a17a5488bf597e561b2c318d159ed583139b25e87",
+    "engine/vendor/expat/ascii.h": "42f8b392c70366743eacbc60ce021389ccaa333598dd49eef6ee5c93698ca205",
+    "engine/vendor/expat/asciitab.h": "1cc0ae749019fc0e488cd1cf245f6beaa6d4f7c55a1fc797e5aa40a408bc266b",
+    "engine/vendor/expat/expat.h": "eb43180fbdca40e36d9558060e6e654ef4c451ca656ad679e9e1269eb45456b3",
+    "engine/vendor/expat/expat_external.h": "6eb9cf931ecc6710c90e4b08ac1c973096729e4c1bb01ac10d787017d2540fd4",
+    "engine/vendor/expat/fallthrough.h": "3dac2e4fdec819ede1b081ef776f2421c98ab509f69d5647a21d63d651179df2",
+    "engine/vendor/expat/iasciitab.h": "ad8b01e9f323cc4208bcd22241df383d7e8641fe3c8b3415aa513de82531f89f",
+    "engine/vendor/expat/internal.h": "4feb1df53898a48ae0ae04b5d0352c90395c8e693e5c2675f8ced41903d6fa94",
+    "engine/vendor/expat/latin1tab.h": "eab66226da100372e01e42e1cbcd8ac2bbbb5c1b5f95d735289cc85c7a8fc2ba",
+    "engine/vendor/expat/memory_sanitizer.h": "10c66f1cf9dc28608d57cb19adc8c7c654800e8b5b1b9be176eaed802deca2d9",
+    "engine/vendor/expat/nametab.h": "67dcf415d37a4b692a6a8bb46f990c02d83f2ef3d01a65cd61c8594a084246f2",
+    "engine/vendor/expat/random_arc4random.c": "18447dc342183cda691c43b5325ab9aabf7763022fb9fefb26f30758d509ad72",
+    "engine/vendor/expat/random_arc4random.h": "f07b8dd117765caa4a8c69b4d443b2a8e594822fecfae290f5c8954c77e797f1",
+    "engine/vendor/expat/random_arc4random_buf.c": "c773468d9a511a34805f4d1b9efbb5004cc9501bc6b72f1e8c23f8f4e2b85664",
+    "engine/vendor/expat/random_arc4random_buf.h": "35f51f27d305b2dfd1a6256fb489495738293bb442cca73222b802b82c7c42bf",
+    "engine/vendor/expat/random_dev_urandom.c": "d437ba9af04e5d82422bd38d0d3035da13836097c4bb032383d3466ff7625ce5",
+    "engine/vendor/expat/random_dev_urandom.h": "1c417526f3c63bf327f5cf55e98d7702f5fd549d404d08a3d3460d2aefb25fcc",
+    "engine/vendor/expat/random_getentropy.c": "3b87e6c4b5c22da1f9dd6c912bd996c5baa1dc717560794faa89770d1a6cf6b2",
+    "engine/vendor/expat/random_getentropy.h": "e3b8c0ae84db0f29743b19eac2cfb1a45d945f34e8e661f901ad7a1e4263d0d7",
+    "engine/vendor/expat/random_getrandom.c": "ee2c577ab3ebac0ac81c7c2e4a327e121e8ab5aee94d31bd1b0125459f24ad1e",
+    "engine/vendor/expat/random_getrandom.h": "8753352bbbb276bfbde4908ea886e4cd8e6b63ae578ba6f9bf8046fd1ca7e3b8",
+    "engine/vendor/expat/random_rand_s.c": "dddf9803dcf5a08b6fbc809bd53cbb0a0d92e46232df3aa5e0840b5488b5a972",
+    "engine/vendor/expat/random_rand_s.h": "6f77bc881012fc32fd3613636d8c3580fed1aec3df5278910290f7b4f155564f",
+    "engine/vendor/expat/siphash.h": "c1be28dd62282e668d4daedfe756edb68b7da165c442202bb06a9e597cd5c289",
+    "engine/vendor/expat/utf8tab.h": "8cd26bd461d334d5e1caedb3af4518d401749f2fc66d56208542b29085159c18",
+    "engine/vendor/expat/winconfig.h": "e70948500d34dfcba4e9f0b305319dfe2a937c7cbfb687905128b56e1a6f8b33",
+    "engine/vendor/expat/xcsinc.c": "071345c5ccfbe2e46a02839331ee60ee20048348b4408964bff48c4355473b9e",
+    "engine/vendor/expat/xmlparse.c": "73851a9f793c5fc94c4d116c7aa4a3eaf7847e8d3a3b6ff64a2b93dbf5d6b600",
+    "engine/vendor/expat/xmlrole.c": "5b81f0eb0e144b611dbd1bc9e6037075a16bff94f823d57a81eb2a3e4999e91a",
+    "engine/vendor/expat/xmlrole.h": "92e41f373b67f6e0dcd7735faef3c3f1e2c17fe59e007e6b74beef6a2e70fa88",
+    "engine/vendor/expat/xmltok.c": "0c842b1876503e699517994317805dd2298d9e11c94dcc87c2ecb6c2b8e00bc0",
+    "engine/vendor/expat/xmltok.h": "91bf003a725a675761ea8d92cebc299a76fd28c3a950572f41bc7ce5327ee7b5",
+    "engine/vendor/expat/xmltok_impl.c": "94eeaef9ed46d10f80f748924fbf41f950b4859d6f234f61fdb2c8f1a8e77bd1",
+    "engine/vendor/expat/xmltok_impl.h": "f05ad4fe5e98429a7349ff04f57192cac58c324601f2a2e5e697ab0bc05d36d5",
+    "engine/vendor/expat/xmltok_ns.c": "b2188c7e5fa5b33e355cf6cf342dfb8f6e23859f2a6b1ddf79841d7f84f7b196"
+  }
+}

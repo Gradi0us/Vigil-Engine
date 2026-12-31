@@ -365,6 +365,18 @@ static const char *sig_find(const char *name) {
         {"RtlInitializeBitMapEx","sippq"}, {"RtlFindClearBitsAndSetEx","sqpqq"},
         {"RtlNumberOfSetBitsEx","sqp"},
         {"DWriteCreateFactory","siipJ1"}, {"VirtualAlloc2","spppiiipi"},
+        // A certificate context is an owned, retained object, not a temporary
+        // CERT_CONTEXT struct. The EKU output has a variable sized pointer tail.
+        {"CertAddCertificateContextToStore","sippiP"}, {"CertAddCertificateLinkToStore","sippiP"},
+        {"CertDeleteCertificateFromStore","sip"}, {"CertDuplicateCertificateContext","spp"},
+        {"CertEnumCertificateContextProperties","sipi"}, {"CertEnumCertificatesInStore","sppp"},
+        {"CertFindCertificateInStore","sppiiipp"}, {"CertFreeCertificateContext","sip"},
+        {"RtlRegisterWait","siPpppii"},
+        {"CertGetCertificateChain","sippppS2dipP"}, {"CertGetCertificateContextProperty","sipipp"},
+        {"CertGetEnhancedKeyUsage","sipipp"}, {"CertGetIntendedKeyUsage","siiT1Hpi"},
+        {"CertGetIssuerCertificateFromStore","sppppp"},
+        {"CertGetNameStringA","sipiippi"}, {"CertGetNameStringW","sipiippi"},
+        {"CertSetCertificateContextProperty","sipiip"}, {"CertVerifySubjectCertificateContext","sippp"},
         {"CryptCreateHash","sipipiP"}, {"CryptDeriveKey","sipipiP"},
         {"CryptDestroyHash","sip"}, {"CryptDestroyKey","sip"}, {"CryptReleaseContext","sipi"},
         {"CryptEncrypt","sippiippi"}, {"CryptDecrypt","sippiipp"},
@@ -694,7 +706,9 @@ u32 wow_stub_named(const char *dll, const char *name, u64 at64) { // at64: cửa
     Nat *x = &nats[k];
     x->dll = wow_strdup(dll);
     x->group = fl_group(dll);
-    x->name = wow_strdup(name); x->fn = (ApiFn)fn; x->sig = sig_find(name);
+    x->name = wow_strdup(name); x->fn = (ApiFn)fn;
+    x->sig = !strcmp(dll,"user32.dll") && !strncmp(name,"vg_",3)
+        ? sig_find("DefWindowProcW") : sig_find(name);
     x->scan = strstr(name, "scanf") != NULL;
     for (size_t j = 0; j < sizeof copies / sizeof *copies; j++) if (!strcmp(copies[j].name, name)) x->copy = copies[j].copy;
     x->stdcall_ = x->sig ? x->sig[0] == 's' : strcmp(dll, "crt") != 0;
@@ -982,6 +996,7 @@ void wow_native(Cpu *c, u32 k) {
     u64 v = 0;
     u64 stamp = audit ? api_error_stamp : 0;
     u32 before = audit ? get_err(c) : 0;
+    if (audit) api_enter(x->name);
     bool outer = fl_detail() && fl_begin(x->group);
     extern bool dxgi_private32(ApiFn, u32 *, u64 *);
     if (!(x->slot && dxgi_private32(fn,a,&v)) && (!x->special || !x->special->fn(c, a, &v))) {

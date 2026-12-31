@@ -11,7 +11,9 @@
 
 enum { BAN_PROCS = 32, BAN_WINS = 256, BAN_SHAPE = 24, BAN_DATA = 1 << 20, BAN_MAX_W = 3840, BAN_MAX_H = 2160 };
 enum { BAN_SHOWN = 1, BAN_KEYED = 2, BAN_PIXEL = 4, BAN_SHAPED = 8, BAN_UNI = 16, BAN_TOP = 32, BAN_MSG = 64 }; // BanWin.flags
-enum { BAN_ACTIVATE = 0x7f000001, BAN_LEAVE, BAN_SHOW, BAN_POS };                                // thư nội bộ: msg của ban_call, ngoài dải của Windows
+enum { BAN_ACTIVATE = 0x7f000001, BAN_LEAVE, BAN_SHOW, BAN_POS, BAN_RETURN };                    // thư nội bộ: msg của ban_call, ngoài dải của Windows
+bool ban_take_return(u32 h, u64 ticket);
+void ban_tray_destroy(u32 h);
 
 typedef struct {
     u32 h, pid, tid, owner, style, ex, flags, key, alpha;
@@ -31,6 +33,7 @@ bool ban_publish_visual(u32 child, u32 root, const u32 *px, int w, int h, int pi
 bool ban_child_put(const BanWin *w);
 void ban_put(const BanWin *w);                      // thêm hoặc sửa cửa sổ của mình
 void ban_drop(u32 h);
+void ban_reparent(u32 h);  // same HWND, keep its child visual registrations
 void ban_order(const u32 *mine, int n, u32 raised); // thứ tự các cửa sổ của mình, trên cùng đứng đầu. raised: vừa được đưa lên trước mọi tiến trình
 int ban_list(u32 *o, int max);                      // mọi cửa sổ, trên cùng đứng đầu
 u32 ban_at(int x, int y);

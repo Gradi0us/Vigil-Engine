@@ -1,0 +1,105 @@
+{
+  "sessions": [
+    {
+      "tag": "usbapi",
+      "mode": "apis",
+      "apk_sha256": "cc8b422e2683a378ac335f58fe3e4bd075f608a53a6d3f9551fda37dd7e1e30a",
+      "exit": "0x000008fd",
+      "public_media": false,
+      "stages": {
+        "top_level_created": 0,
+        "top_level_shown": 0,
+        "dxgi_factory_entered": 0,
+        "graphics_device_entered": 0,
+        "graphics_device_calls": 0,
+        "graphics_device_ok": 0,
+        "output_log_open": 0,
+        "output_log_ok": 0,
+        "dns_ok": 2,
+        "send_positive": 10,
+        "recv_positive": 76,
+        "library_load": 22,
+        "library_load_ok": 22,
+        "file_create_open": 5,
+        "thread_query": 2,
+        "thread_query_ok": 1,
+        "wait_registration": 2,
+        "wait_registration_ok": 2,
+        "environment_query": 67,
+        "environment_found": 0,
+        "scm_open": 0,
+        "nt_load_driver": 0
+      },
+      "sha256": {
+        "usbapi.evidence.json": "25d6b17b2136470f5dc57430cb8eda7670e400d248af085578b4713cec71bc3a",
+        "usbapi.log": "379cd7e7dbb362c8bb56eb95ede02bc355420714c525a0bd416eb95aff9f4d3b",
+        "usbapi.apis.json": "6160007a8a03a302878d86093be382a8156f94764cae8a0dc73e2623b5801ddd"
+      }
+    },
+    {
+      "tag": "usbfresh",
+      "mode": "apis-fresh",
+      "apk_sha256": "cc8b422e2683a378ac335f58fe3e4bd075f608a53a6d3f9551fda37dd7e1e30a",
+      "exit": "0x000008fd",
+      "public_media": false,
+      "stages": {
+        "top_level_created": 0,
+        "top_level_shown": 0,
+        "dxgi_factory_entered": 0,
+        "graphics_device_entered": 0,
+        "graphics_device_calls": 0,
+        "graphics_device_ok": 0,
+        "output_log_open": 0,
+        "output_log_ok": 0,
+        "dns_ok": 2,
+        "send_positive": 10,
+        "recv_positive": 86,
+        "library_load": 22,
+        "library_load_ok": 22,
+        "file_create_open": 5,
+        "thread_query": 2,
+        "thread_query_ok": 1,
+        "wait_registration": 2,
+        "wait_registration_ok": 2,
+        "environment_query": 67,
+        "environment_found": 0,
+        "scm_open": 0,
+        "nt_load_driver": 0
+      },
+      "sha256": {
+        "usbfresh.evidence.json": "be6da9f26791e9dfc3563fc2a2dd37a2088e00764b7bd1fc28ade592457370b7",
+        "usbfresh.log": "8cbebaeae556a710ba13c1743787230f6a560809d147cb3297c32748142c4acc",
+        "usbfresh.apis.json": "3753d157d0f7983e6c5559694d5fe5feab1d223b1d96a472860fbd5acf4096c4"
+      }
+    },
+    {
+      "tag": "usbnormal",
+      "mode": "off",
+      "apk_sha256": "cc8b422e2683a378ac335f58fe3e4bd075f608a53a6d3f9551fda37dd7e1e30a",
+      "exit": "0x000008fd",
+      "public_media": false,
+      "sha256": {
+        "usbnormal.evidence.json": "48ed4255d8a802cef7d36c44598bc1e6a986fce8d1438cec9c47b454926a17b3",
+        "usbnormal.log": "c639a059ca2465e4279abc1e8b0a23a8eb34221bbb2dc56baa94ec9a659de7ae"
+      }
+    },
+    {
+      "tag": "usbtrace",
+      "mode": "on",
+      "apk_sha256": "cc8b422e2683a378ac335f58fe3e4bd075f608a53a6d3f9551fda37dd7e1e30a",
+      "exit": "0x000008fd",
+      "public_media": false,
+      "history": {
+        "exit": "0x000008fd",
+        "elapsed_ms": 3379,
+        "last_call": "ExitProcess"
+      },
+      "sha256": {
+        "usbtrace.evidence.json": "4445036f55e2f839344be932352c379c188bed3eda0b2556e6a7140f369f3f73",
+        "usbtrace.log": "e4fd56835a3f7acb556211c9fbf168643784967707609ad0dff5168df13dfb66"
+      }
+    }
+  ],
+  "launches": 4,
+  "public_media_absent_at_boundaries": 4
+}

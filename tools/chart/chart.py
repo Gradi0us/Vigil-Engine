@@ -2,7 +2,7 @@
 import argparse
 import json
 import math
-import textwrap
+
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
@@ -49,53 +49,94 @@ def validate(rows):
 def render(rows, theme):
     validate(rows)
     bg, card, ink, accent = THEMES[theme]
+    dark = theme == 'dark'
+    muted, rule, warm = (('#a8bfd1', '#314356', '#ffb575') if dark else
+                         ('#415973', '#dbe4ed', '#a64010'))
     root = ET.Element('svg', xmlns='http://www.w3.org/2000/svg', role='img',
-                      width='400', **{'font-family': 'Arial, sans-serif'})
+                      width='960', **{'font-family': 'Arial, Helvetica, sans-serif'})
     ET.SubElement(root, 'title').text = 'Vigil PC performance by release'
-    ET.SubElement(root, 'rect', width='100%', height='100%', fill=bg)
+    ET.SubElement(root, 'desc').text = 'Frame rate, sample duration and memory. Values with no measurement stay blank.'
 
-    def label(x, y, text, size=17, bold=False):
-        ET.SubElement(root, 'text', x=str(x), y=str(y), fill=ink, **{
-            'font-size': str(size), 'font-weight': '700' if bold else '400'
-        }).text = text
+    def box(x, y, w, h, fill, radius=0):
+        return ET.SubElement(root, 'rect', x=str(x), y=str(y), width=str(w),
+                             height=str(h), fill=fill, rx=str(radius))
 
-    y = 30
-    label(16, y, 'Vigil PC', 23, True)
-    for i, row in enumerate(rows, 1):
-        for key in FIELDS:
-            if i > 1 and key != 'release' and row[key] == rows[0][key]:
-                continue  # cùng điều kiện với dòng đầu
-            value = row[key] or 'not measured'
-            prefix = f'[{i}] Release' if key == 'release' else key.title()
-            for part in textwrap.wrap(f'{prefix}: {value}', width=26):
-                y += 23
-                label(16, y, part, 16, key == 'release')
-        y += 10
+    def label(x, y, text, size=16, color=ink, bold=False, end=False):
+        ET.SubElement(root, 'text', x=str(x), y=str(y), fill=color, **{
+            'font-size': str(size), 'font-weight': '700' if bold else '400',
+            'text-anchor': 'end' if end else 'start'
+        }).text = str(text)
 
-    for key, title in METRICS.items():
-        y += 10
-        ET.SubElement(root, 'rect', x='8', y=str(y), width='384', rx='12',
-                      height=str(56 + 60 * len(rows)), fill=card)
-        y += 32
-        label(22, y, title, 20, True)
-        maximum = max(row[key]['value'] or 0 for row in rows)
-        for i, row in enumerate(rows, 1):
+    box(0, 0, 960, '100%', bg, 18)
+    first = rows[0]
+    label(28, 42, first['game'] or 'not measured', 25, ink, True)
+    label(932, 40, first['device'] or 'not measured', 17, muted, end=True)
+    label(28, 73, first['scene'] or 'not measured', 16, muted)
+    top = 128
+    box(20, 91, 920, 43 + 62 * len(rows), card, 14)
+    for x, title, end in [(38, 'BUILD', False), (246, 'AVERAGE FPS', False),
+                          (652, 'LOWEST 1 s', True), (774, 'PSS', True), (919, 'WRITES', True)]:
+        label(x, 118, title, 13, muted, True, end)
+    maximum = max(30, max(r['average_fps']['value'] or 0 for r in rows))
+    for i, row in enumerate(rows):
+        y = top + i * 62
+        box(38, y, 881, 1, rule)
+        name = row['release'] or 'not measured'
+        label(38, y + 26, name.split(' (')[0], 18, accent if i == 0 else ink, True)
+        label(38, y + 47, row['duration'] or 'not measured', 14, muted)
+        for key, x, unit in [('average_fps', 510, ''), ('minimum_fps', 652, ''),
+                             ('ram_gib', 774, ' GiB'), ('writes_mb', 919, ' MB')]:
             item = row[key]
-            value = item['value']
-            y += 31
-            label(22, y, f'[{i}]')
-            label(77, y, 'not measured' if value is None else str(value), 17, True)
-            if value is not None:
-                width = 356 * (value / maximum) if maximum else 0
-                bar = ET.SubElement(root, 'rect', x='22', y=str(y + 9),
-                                    width=str(width), height='13', rx='4', fill=accent)
-                ET.SubElement(bar, 'title').text = item['source']
-            y += 29
-        y += 24
-    root.set('height', str(y + 10))
-    root.set('viewBox', f'0 0 400 {y + 10}')
-    return ET.tostring(root, encoding='unicode') + '\n'
+            v = item['value']
+            if v is None:
+                label(x, y + 36, 'not measured', 14, muted, end=True)
+                continue
+            if key == 'average_fps':
+                box(246, y + 24, 194, 13, rule, 6)
+                box(246, y + 24, round(194 * v / maximum, 2), 13, accent if i == 0 else muted, 6)
+            text = str(v) if unit else f'{v:.1f}'
+            label(x, y + 38, text + unit, 19, ink, True, True)
+            ET.SubElement(root[-1], 'title').text = item['source']
 
+    y = top + len(rows) * 62 + 24
+    detail = first.get('trace')
+    if detail:
+        fps = detail['fps']
+        heat = detail['surface_c']
+        if len(fps) < 2 or len(heat) < 2 or not all(type(v) in (int, float) and
+                math.isfinite(v) and v >= 0 for v in fps + heat):
+            raise ValueError('Expected finite trace data')
+        if abs(sum(fps) / len(fps) - first['average_fps']['value']) > .01 or min(fps) != first['minimum_fps']['value']:
+            raise ValueError('Trace and FPS summary disagree')
+        ts = detail['sample_s']
+        if len(ts) != len(heat) or ts != sorted(set(ts)) or not all(isinstance(t,(int,float)) and math.isfinite(t) for t in ts):
+            raise ValueError('Invalid thermal sample times')
+        box(20, y, 920, 152, card, 14)
+        label(38, y + 29, first['release'] + '   /   Presented frames per second', 16, ink, True)
+        label(531, y + 29, 'Phone surface temperature', 16, ink, True)
+        label(918, y + 29, f'{heat[0]:.1f} → {heat[-1]:.1f} °C', 15, warm, True, True)
+        for x, xs, values, color in [(40, list(range(1, len(fps) + 1)), fps, accent),
+                                     (532, ts, heat, warm)]:
+            lo, hi = math.floor(min(values)) - 1, math.ceil(max(values)) + 1
+            for tick in [lo, hi]:
+                py = y + (112 if tick == lo else 53)
+                box(x + 31, py, 352, 1, rule)
+                label(x, py + 5, tick, 14, muted)
+            points = [(x + 31 + 352 * (t - xs[0]) / (xs[-1] - xs[0]),
+                       y + 112 - (v - lo) * 59 / (hi - lo)) for t, v in zip(xs, values)]
+            ET.SubElement(root, 'polyline', fill='none', stroke=color,
+                          points=' '.join(f'{a:.1f},{b:.1f}' for a, b in points),
+                          **{'stroke-width': '3', 'stroke-linejoin': 'round'})
+            for a, b in points:
+                ET.SubElement(root, 'circle', cx=f'{a:.1f}', cy=f'{b:.1f}', r='3.7', fill=color)
+            label(x + 31, y + 136, '1 s' if x == 40 else 'Start', 13, muted)
+            label(x + 383, y + 136, f'{len(fps)} s' if x == 40 else 'End', 13, muted, end=True)
+        y += 160
+    label(28, y + 22, 'Frame generation off   ·   Whole-device writes   ·   Different sample lengths limit comparisons', 15, muted)
+    height = y + 44
+    root.set('height', str(height))
+    root.set('viewBox', f'0 0 960 {height}')
+    return ET.tostring(root, encoding='unicode') + '\n'
 
 def self_test():
     row = dict.fromkeys(FIELDS, 'Test & <sample>')
@@ -112,7 +153,15 @@ def self_test():
                      ram_gib=dict(value=4, source='test:4'))
         svg = ET.fromstring(render([row, other, third], theme))
         bars = svg.findall(".//{*}rect[@height='13']")
-        assert [float(b.get('width')) for b in bars] == [356, 178, 0, 356]
+        assert [float(b.get('width')) for b in bars] == [194, 12.93, 194, 6.47]
+        detail = dict(other, trace=dict(fps=[0, 4], sample_s=[0, 2], surface_c=[27, 28]))
+        assert len(ET.fromstring(render([detail], theme)).findall(".//{*}polyline")) == 2
+        try:
+            render([dict(detail, average_fps=dict(value=4, source='bad'))], theme)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('Inconsistent FPS trace')
     for invalid in (dict(value=None), dict(value=0, source=None),
                     dict(value=1, source=' '), dict(value=-1, source='test'),
                     dict(value=float('nan'), source='test')):

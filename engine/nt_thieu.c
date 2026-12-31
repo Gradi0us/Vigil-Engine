@@ -126,6 +126,10 @@ typedef struct Failure {
     char symbol[];
 } Failure;
 static _Atomic(Failure *) failures[2048];
+static _Atomic u64 client_stages[QA_STAGE_COUNT];
+void api_stage(enum ClientStage stage) {
+    atomic_fetch_add_explicit(&client_stages[stage], 1, memory_order_relaxed);
+}
 __thread u64 api_error_stamp;
 
 void api_error(const char *dll, const char *name, u32 code) {
@@ -164,12 +168,150 @@ void api_absent(const char *dll, const char *name, u16 ordinal, u32 code) {
     api_error(dll,name,code);
 }
 
+// LastError is sticky on success. In particular bind/listen/connect return
+// zero on success, recv returns zero on EOF, and select returns zero on a
+// timeout. None of them should inherit a prior environment lookup error.
+static u32 winsock_error(const char *name, u64 value, u32 after) {
+    const u32 r=(u32)value;
+    if (!strcmp(name,"WSAStartup") || !strcasecmp(name,"getaddrinfo") ||
+        !strcmp(name,"GetAddrInfoA") || !strcmp(name,"GetAddrInfoW") ||
+        !strcasecmp(name,"getnameinfo") || !strcmp(name,"GetNameInfoW") ||
+        !strncmp(name,"GetAddrInfoEx",13)) return r;
+    if (!after) return 0;
+    if (!strcmp(name,"WSAGetOverlappedResult") || !strcmp(name,"WSACreateEvent") ||
+        !strcmp(name,"WSAResetEvent") || !strcmp(name,"WSASetEvent") ||
+        !strcmp(name,"WSACloseEvent") || !strcmp(name,"gethostbyname") ||
+        !strcmp(name,"gethostbyaddr") || !strncmp(name,"getservby",9) ||
+        !strncmp(name,"getprotoby",10) || !strncmp(name,"WSAAsyncGet",11) ||
+        !strcmp(name,"inet_ntop") || !strncmp(name,"InetNtop",8))
+        return value ? 0 : after;
+    // Address and byte-order helpers can legitimately return all bits set.
+    if (r != UINT32_MAX || !strcmp(name,"inet_addr") || !strcmp(name,"htonl") ||
+        !strcmp(name,"ntohl") || !strcmp(name,"htons") || !strcmp(name,"ntohs")) return 0;
+    return after;
+}
+
+static bool device_api(const char *name) {
+    return (name[0]=='D' && (!strcmp(name,"D3D11CreateDevice") ||
+            !strcmp(name,"D3D11CreateDeviceAndSwapChain") ||
+            !strcmp(name,"D3D11CoreCreateDevice") || !strcmp(name,"D3D11On12CreateDevice") ||
+            !strcmp(name,"D3D12CreateDevice"))) ||
+            (name[0]=='v' && !strcmp(name,"vkCreateDevice"));
+}
+
+// Count at dispatch even if the process exits before returning. No arguments
+// or identifiers are retained. Only the opt-in QA path calls this function.
+void api_enter(const char *name) {
+    if (!name) return;
+    // Đếm ngay khi vào hàm, không thu tên dịch vụ, đường dẫn hay dữ liệu I/O.
+#define AW_IS(n) (!strcmp(name, #n "A") || !strcmp(name, #n "W"))
+    switch (name[0]) {
+    case 'O':
+        if (AW_IS(OpenSCManager)) api_stage(QA_SCM_ENTER);
+        else if (AW_IS(OpenService)) api_stage(QA_SVC_OPEN);
+        break;
+    case 'S':
+        if (AW_IS(StartService)) api_stage(QA_SVC_START);
+        else if (AW_IS(SetupDiGetClassDevs) || AW_IS(SetupDiGetClassDevsEx)) api_stage(QA_PNP_ENUM);
+        break;
+    case 'C':
+        if (AW_IS(CreateService)) api_stage(QA_SVC_CREATE);
+        else if (AW_IS(CreateProcess) || AW_IS(CreateProcessAsUser)) api_stage(QA_PROC_CREATE);
+        else if (AW_IS(CreateFile) || !strcmp(name,"CreateFile2")) api_stage(QA_FILE_ENTER);
+        break;
+    case 'Q':
+        if (!strcmp(name,"QueryServiceStatus") || !strcmp(name,"QueryServiceStatusEx")) api_stage(QA_SVC_QUERY);
+        else if (AW_IS(QueryDosDevice)) api_stage(QA_DOS_DEVICE);
+        break;
+    case 'G':
+        if (AW_IS(GetVolumeInformation) || AW_IS(GetVolumePathName) ||
+            AW_IS(GetVolumeNameForVolumeMountPoint) || AW_IS(GetVolumePathNamesForVolumeName) ||
+            !strcmp(name,"GetVolumeInformationByHandleW")) api_stage(QA_VOLUME_QUERY);
+        break;
+    case 'N': case 'Z':
+        if (!strcmp(name,"NtLoadDriver") || !strcmp(name,"ZwLoadDriver")) api_stage(QA_DRIVER_LOAD);
+        else if (!strcmp(name,"NtDeviceIoControlFile") || !strcmp(name,"ZwDeviceIoControlFile"))
+            api_stage(QA_NT_IOCTL);
+        break;
+    case 'D': if (!strcmp(name,"DeviceIoControl")) api_stage(QA_IOCTL_ENTER); break;
+    case 'L': if (AW_IS(LoadLibrary) || AW_IS(LoadLibraryEx)) api_stage(QA_LOADER_ENTER); break;
+    case 'R': if (!strcmp(name,"RegisterWaitForSingleObject")) api_stage(QA_WAIT_REGISTER); break;
+    }
+#undef AW_IS
+    if (device_api(name)) api_stage(QA_GFX_ENTER);
+    else if (name[0]=='C') {
+        if (!strcmp(name,"CreateDXGIFactory") || !strcmp(name,"CreateDXGIFactory1") ||
+            !strcmp(name,"CreateDXGIFactory2")) api_stage(QA_DXGI_ENTER);
+        else if (!strcmp(name,"CancelWaitableTimer")) api_stage(QA_TIMER_CANCEL);
+        else if (!strcmp(name,"CreateDirectoryExA") || !strcmp(name,"CreateDirectoryExW"))
+            api_stage(QA_MKDIR_EX);
+    } else if (name[0]=='S' && (!strcmp(name,"SetWaitableTimer") || !strcmp(name,"SetWaitableTimerEx")))
+        api_stage(QA_TIMER_SET);
+}
+
 void api_result(const char *dll, const char *name, u64 result, u32 before, u32 after) {
     u32 r = (u32)result;
     if (!name || !dll || !strcmp(dll,"crt") || !strcmp(name,"GetLastError") ||
         !strcmp(name,"SetLastError") || !strcmp(name,"WSASetLastError") ||
         !strcmp(name,"RtlSetLastWin32Error") || !strcmp(name,"RtlRestoreLastWin32Error") ||
         !strcmp(name,"RestoreLastError") || !strcmp(name,"WSAGetLastError")) return;
+    if (!strncasecmp(dll,"ws2_32",6) || !strncasecmp(dll,"wsock32",7)) {
+        if ((i32)r > 0 && !strcmp(name,"recv")) api_stage(QA_RECEIVED);
+        else if ((i32)r > 0 && !strcmp(name,"send")) api_stage(QA_SENT);
+        else if (!r && (!strcasecmp(name,"getaddrinfo") || !strcmp(name,"GetAddrInfoW") ||
+                       !strcmp(name,"GetAddrInfoA"))) api_stage(QA_DNS_OK);
+        u32 err=winsock_error(name,result,after);
+        if (err) api_error(dll,name,err);
+        return;
+    }
+    if (device_api(name)) {
+        api_stage(QA_GFX_ATTEMPT);
+        if (!r) api_stage(QA_GFX_SUCCESS);
+    }
+    // Count completed public calls without persisting arguments or return data.
+    switch (name[0]) {
+    case 'R':
+        if (r && !strcmp(name,"RegisterWaitForSingleObject")) api_stage(QA_WAIT_REGISTER_OK);
+        break;
+    case 't':
+        if (!strcmp(name,"timeGetTime") || !strcmp(name,"timeGetSystemTime")) api_stage(QA_WINMM_CLOCK);
+        break;
+    case 'L':
+        if (result && (!strcmp(name,"LoadLibraryW") || !strcmp(name,"LoadLibraryA") ||
+                       !strcmp(name,"LoadLibraryExW") || !strcmp(name,"LoadLibraryExA"))) api_stage(QA_LIBRARY_OK);
+        break;
+    case 'N': case 'Z':
+        if (!strcmp(name,"NtQueryInformationThread") || !strcmp(name,"ZwQueryInformationThread")) {
+            api_stage(QA_THREAD_QUERY);
+            if ((i32)r >= 0) api_stage(QA_THREAD_QUERY_OK);
+        }
+        break;
+    case 'G':
+        if (!strcmp(name,"GetTickCount") || !strcmp(name,"GetTickCount64")) api_stage(QA_UPTIME);
+        else if (!strcmp(name,"GetDiskFreeSpaceExA") || !strcmp(name,"GetDiskFreeSpaceExW") ||
+                 !strcmp(name,"GetDiskFreeSpaceA") || !strcmp(name,"GetDiskFreeSpaceW")) {
+            api_stage(QA_DISK_SPACE);
+            if (r) api_stage(QA_DISK_SPACE_OK);
+        }
+        break;
+    }
+    // Public API activity only. ERROR_INSUFFICIENT_BUFFER on the first of a pair
+    // of queries is normal. A count of calls is not a count of errors.
+    if (name[0]=='C' && (!strcmp(name,"CreateActCtxW") || !strcmp(name,"CreateActCtxA"))) {
+        api_stage(QA_SXS_CREATE);
+        if (r!=UINT32_MAX) api_stage(QA_SXS_CREATE_OK);
+    } else if ((name[0]=='Q' && (!strcmp(name,"QueryActCtxW") || !strcmp(name,"QueryActCtxSettingsW"))) ||
+               (name[0]=='G' && !strcmp(name,"GetCurrentActCtx"))) {
+        api_stage(QA_SXS_QUERY);
+        if (r) api_stage(QA_SXS_QUERY_OK);
+    } else if (name[0]=='A' && !strcmp(name,"ActivateActCtx")) {
+        api_stage(QA_SXS_ACTIVATE);
+        if (r) api_stage(QA_SXS_ACTIVATE_OK);
+    } else if (name[0]=='F' && (!strcmp(name,"FindActCtxSectionStringW") ||
+               !strcmp(name,"FindActCtxSectionStringA") || !strcmp(name,"FindActCtxSectionGuid"))) {
+        api_stage(QA_SXS_LOOKUP);
+        if (r) api_stage(QA_SXS_LOOKUP_OK);
+    }
     // LSTATUS, NTSTATUS và HRESULT không cần đổi LastError.
     if ((!strncmp(name,"Reg",3) && strncmp(name,"Register",8) && !strncmp(dll,"advapi32",8)) ||
         (!strncmp(name,"XInput",6) && strcmp(name,"XInputEnable")) ||
@@ -188,22 +330,46 @@ void api_result(const char *dll, const char *name, u64 result, u32 before, u32 a
         api_error(dll,name,r);
     } else if ((!result || r == UINT32_MAX) && after &&
                (before != after || !strncmp(name,"GetProcAddress",14) ||
-                !strcmp(name,"DeviceIoControl") || !strncmp(name,"WSA",3) ||
-                !strncmp(dll,"ws2_32",6))) api_error(dll,name,after);
+                !strcmp(name,"DeviceIoControl"))) api_error(dll,name,after);
     else if (r == 120 && after == 120 && before != after) api_error(dll,name,r);
 }
 
-void api_report(void) {
+void api_report(u32 exit_code) {
     static atomic_flag writing = ATOMIC_FLAG_INIT;
     if (!opt_on(OPT_API_ERRORS) || atomic_flag_test_and_set(&writing)) return;
     const char *path = getenv("VIGIL_LOI");
+    const char *dir = getenv("VIGIL_LOI_DIR");
     char fallback[64];
-    if (!path || !*path) {
-        snprintf(fallback,sizeof fallback,"loi-api-%ld.tsv",(long)getpid());
-        path = fallback;
+    int fd;
+    if (dir && *dir) {
+        // One private QA run may contain a bootstrap, launcher, browser
+        // helpers and a game. A shared O_EXCL file only kept the first exit.
+        // Never place a sidecar into the game directory on a failed open.
+        int folder = open(dir, O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+        if (folder < 0) return;
+        snprintf(fallback,sizeof fallback,"api-%ld-%08x.tsv",(long)getpid(),exit_code);
+        fd = openat(folder, fallback, O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC, 0600);
+        close(folder);
+        if (fd < 0) return;
+        // Only emit counts in the private per-process report. Explicit zero
+        // differs from a report produced before these counters were available.
+        // Derive totals from this same snapshot if another thread is still running.
+        u64 snapshot[QA_STAGE_COUNT];
+        for (unsigned i=0; i<QA_STAGE_COUNT; ++i)
+            snapshot[i] = atomic_load_explicit(&client_stages[i],memory_order_relaxed);
+        snapshot[QA_ENV_FOUND] = snapshot[QA_ENV_EMPTY] + snapshot[QA_ENV_VALUE] + snapshot[QA_ENV_RESIZE];
+        snapshot[QA_ENV_QUERY] = snapshot[QA_ENV_FOUND] + snapshot[QA_ENV_MISSING] + snapshot[QA_ENV_OTHER];
+        for (unsigned i=0; i<QA_STAGE_COUNT; ++i)
+            if (dprintf(fd,"@stage-v7\t%u\t%llu\n",i,(unsigned long long)snapshot[i])<0)
+                goto done;
+    } else {
+        if (!path || !*path) {
+            snprintf(fallback,sizeof fallback,"loi-api-%ld.tsv",(long)getpid());
+            path = fallback;
+        }
+        fd = open(path, O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC, 0600);
+        if (fd < 0) { perror(path); return; }
     }
-    int fd = open(path, O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC, 0600);
-    if (fd < 0) { perror(path); return; }
     for (unsigned i = 0; i < 2048; i++)
         for (Failure *p = atomic_load(&failures[i]); p; p = p->next)
             if (dprintf(fd,"%s\t%u\t%llu\n",p->symbol,p->code,(unsigned long long)atomic_load(&p->calls)) < 0)

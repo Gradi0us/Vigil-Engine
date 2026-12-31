@@ -29,9 +29,10 @@ internal class MetricProbe {
         raw.substringBefore('%').trim().toIntOrNull()?.takeIf { it in 0..100 }
     }
 
-    fun memory(): Map<String, Long> {
+    fun memory(pss: Boolean = true): Map<String, Long> {
         val result = mutableMapOf<String, Long>()
         for (path in listOf("status", "smaps_rollup")) {
+            if (!pss && path == "smaps_rollup") continue
             runCatching {
                 File("/proc/self/$path").forEachLine { line ->
                     val key = line.substringBefore(':')

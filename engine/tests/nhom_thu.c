@@ -19,12 +19,18 @@ static void close_mock(Session *s) {
     closed++;
 }
 int main(void) {
-    char presets[] = "cao,bat", enable[] = "nhip.nhom=1,nhip.thuvien=1", off[] = "tat";
+    char presets[] = "bat", enable[] = "cao", off[] = "tat";
+    char explicit_on[] = "cao;nhip.nhom=1;nhip.thuvien=1";
+    char overrides[] = "cao;nhip.nhom=0;nhip.thuvien=0";
     assert(!opt_on(OPT_SYNC_GROUP) && !opt_on(OPT_SYNC_LIBRARY));
     opt_live(presets);
     assert(!opt_on(OPT_SYNC_GROUP) && !opt_on(OPT_SYNC_LIBRARY));
     opt_live(enable);
+    assert(!opt_on(OPT_SYNC_GROUP) && !opt_on(OPT_SYNC_LIBRARY));
+    opt_live(explicit_on);
     assert(opt_on(OPT_SYNC_GROUP) && opt_on(OPT_SYNC_LIBRARY));
+    opt_live(overrides);
+    assert(!opt_on(OPT_SYNC_GROUP) && !opt_on(OPT_SYNC_LIBRARY));
     opt_live(off);
     assert(!opt_on(OPT_SYNC_GROUP) && !opt_on(OPT_SYNC_LIBRARY));
     assert(group_limit(-1) == HOT && group_limit(128) == GROUP_MAX);
@@ -46,6 +52,30 @@ int main(void) {
     int n = 1;
     bool heavy = true;
     assert(!hot_threads(&stale, &n, 1, now, &heavy, true) && !heavy && !stale.took);
+    assert(!n);
+    const char *names[] = {"12 (vg-odia) S", "90 (vg-ram) R", "2 (vg-ram-other) S",
+                           "21 (GXWorker:1) R", "33 (name (vg-ram)) S", "invalid"};
+    for (int j = 0; j < 6; j++)
+        assert(maintenance_thread(names[j], strrchr(names[j], ')')) == (j < 2));
+    end_hints();
+    end_hints();
+    assert(!session && closed == 2 && !vigil_hinted());
+    float gaps[4];
+    tick(); tick();
+    assert(vigil_frames() == 2 && vigil_present_tid());
+    assert(vigil_gaps(gaps, 4) == 1);
+    tick();
+    vigil_metrics_background(true);
+    vigil_metrics_background(true);
+    tick(); tick();
+    assert(!vigil_present_tid() && vigil_frames() == 3 && !vigil_gaps(gaps, 4));
+    vigil_metrics_background(false);
+    tick();
+    assert(vigil_frames() == 4 && !vigil_gaps(gaps, 4));
+    vigil_metrics_background(false);
+    tick();
+    assert(vigil_frames() == 5 && vigil_gaps(gaps, 4) == 1);
+    assert(atomic_load(&visibility_epoch) == 2);
     puts("nhom_thu OK");
     return 0;
 }

@@ -1,6 +1,7 @@
 """Export the reviewed PC source tree to an empty directory, offline."""
 import argparse
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -8,7 +9,8 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-CLIPS = ("docs/img/demo.webp", "docs/img/fluidmotion.webp")
+CLIPS = ("docs/img/demo.gif", "docs/img/fluidmotion.gif")
+REVIEWED = json.loads(Path(__file__).with_name("public-reviewed.json").read_text(encoding="utf8"))
 DOCS = ("README.md", "THIRD-PARTY.md", "RELEASE-CHECK.md", ".gitignore", "docs/img/banner.svg", *CLIPS)
 WRAPPER = "android/gradle/wrapper/gradle-wrapper.jar"
 WRAPPER_SHA = "7d3a4ac4de1c32b59bc6a4eb8ecb8e612ccd0cf1ae1e99f66902da64df296172"
@@ -29,6 +31,9 @@ PATTERNS = {k: re.compile(v, re.I) for k, v in RULES.items()}
 
 
 def check(name, line):
+    # Synthetic path fixtures, fixed guest paths and C identifiers reviewed in full.
+    if line.strip() in REVIEWED["exact"].get(name, ()):
+        return
     # Fixed guest WIC version string.
     if name == "engine/nt_wic.c" and line.strip() == 'M(info, GetVersion) { return text_out(c, "10.0.0.0"); }':
         return
@@ -41,6 +46,12 @@ def check(name, line):
 
 def scan(file, name):
     check(name, name)
+    # Unmodified Expat sources include upstream attribution email addresses.
+    if name in REVIEWED["upstream"]:
+        content = file.read_bytes().replace(b"\r\n", b"\n")
+        if hashlib.sha256(content).hexdigest() != REVIEWED["upstream"][name]:
+            raise ValueError(f"unreviewed upstream edit: {name}")
+        return
     if name == WRAPPER:
         with file.open("rb") as stream:
             digest = hashlib.sha256()
@@ -49,10 +60,20 @@ def scan(file, name):
             if digest.hexdigest() != WRAPPER_SHA:
                 raise ValueError("unexpected wrapper")
         return
-    if name in CLIPS:  # ảnh động đã xem bằng mắt; chỉ nhận WebP không kèm siêu dữ liệu
-        data = file.read_bytes()
-        if data[:4] + data[8:12] != b"RIFFWEBP" or b"EXIF" in data[:64] or b"XMP " in data[:64]:
+    if name in CLIPS:
+        from PIL import Image
+        if file.stat().st_size > 8 * 1024 * 1024:
             raise ValueError(f"unexpected clip: {name}")
+        with Image.open(file) as clip:
+            if clip.format != "GIF" or clip.size != (600, 300) or not 2 <= clip.n_frames <= 120:
+                raise ValueError(f"unexpected preview: {name}")
+            for i in range(clip.n_frames):
+                clip.seek(i)
+                clip.load()
+                if any(k in clip.info for k in ("comment", "xmp", "exif", "icc_profile")):
+                    raise ValueError(f"metadata in {name}")
+                if clip.info.get("extension", (b"NETSCAPE2.0",))[0] != b"NETSCAPE2.0":
+                    raise ValueError(f"unexpected extension in {name}")
         return
     with file.open(encoding="utf8") as stream:
         for number, line in enumerate(stream, 1):

@@ -1,6 +1,7 @@
 // setupapi và cfgmgr32: cây thiết bị dựng từ những gì máy thật có (GPU, đĩa, mạng, tiếng, tay cầm), và bộ đọc tệp INF cho bộ cài.
 // Cuối tệp là các thiết bị mở bằng \\.\: đĩa, ổ, và mã DeviceIoControl của chúng.
 #include "nt_them_nhan2.h"
+#include "vg_cpu_profile.h"
 #include <fcntl.h>
 #include <errno.h>
 #include <dirent.h>
@@ -50,7 +51,7 @@ static void dev_scan(void) {
     // GPU hỏi DXGI để tên và mã khớp với những gì game thấy ở chỗ khác
     u8 iid[16] = { 0x78, 0xae, 0x0a, 0x77, 0x6f, 0xf2, 0xba, 0x4d, 0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87 }; u64 f = 0, ad = 0;
     if (api_address("dxgi", "CreateDXGIFactory1") && !(u32)CALL("dxgi", "CreateDXGIFactory1", (u64)iid, (u64)&f) && f) { for (u32 i = 0; i < 4 && !(u32)com_call((void *)f, 7, 2, (u64[]){ i, (u64)&ad }) && ad; i++) { u8 d[320] = { 0 }; if (!com_call((void *)ad, 8, 1, (u64[]){ (u64)d })) { char nm[256]; w2a((u16 *)(void *)d, 128, nm, sizeof nm); u32 v = rd4(d + 256), dv = rd4(d + 260), sub = rd4(d + 264), rev = rd4(d + 268);
-                snprintf(id, sizeof id, "PCI\\VEN_%04X&DEV_%04X&SUBSYS_%08X&REV_%02X\\3&11583659&0&%02X", v & 0xffff, dv & 0xffff, sub, rev & 255, 0x10 + i * 8); snprintf(hw, sizeof hw, "PCI\\VEN_%04X&DEV_%04X&SUBSYS_%08X&REV_%02X", v & 0xffff, dv & 0xffff, sub, rev & 255); dev_add(0, id, hw, nm, v == 0x10de ? "NVIDIA" : v == 0x1002 ? "Advanced Micro Devices, Inc." : v == 0x8086 ? "Intel Corporation" : v == 0x13b5 ? "ARM" : v == 0x5143 ? "Qualcomm" : "Unknown", "vigilgpu", &if_display); } com_call((void *)ad, 2, 0, NULL); ad = 0; } com_call((void *)f, 2, 0, NULL); }
+                snprintf(id, sizeof id, "PCI\\VEN_%04X&DEV_%04X&SUBSYS_%08X&REV_%02X\\3&11583659&0&%02X", v & 0xffff, dv & 0xffff, sub, rev & 255, 0x10 + i * 8); snprintf(hw, sizeof hw, "PCI\\VEN_%04X&DEV_%04X&SUBSYS_%08X&REV_%02X", v & 0xffff, dv & 0xffff, sub, rev & 255); dev_add(0, id, hw, nm, v == 0x10de ? "NVIDIA" : v == 0x1002 ? "Advanced Micro Devices, Inc." : v == 0x8086 ? "Intel Corporation" : v == 0x13b5 ? "ARM" : v == 0x5143 ? "Qualcomm" : v == 0x5647 ? "Vigil" : "Unknown", "vigilgpu", &if_display); } com_call((void *)ad, 2, 0, NULL); ad = 0; } com_call((void *)f, 2, 0, NULL); }
     dev_add(1, "SCSI\\DISK&VEN_VIGIL&PROD_VIRTUAL_DISK\\4&2617AEAE&0&000000", "SCSI\\DiskVIGIL___Virtual_Disk____1.0_", "Vigil Virtual Disk", "(Standard disk drives)", "disk", &if_disk);
     dev_add(C_VOLUME, "STORAGE\\VOLUME\\{00000000-0000-0000-0000-000000000001}#0000000000100000", "STORAGE\\Volume", "Volume", "Microsoft", "volume", &if_vol);
     DIR *dir = opendir("/sys/class/net"); struct dirent *e; int k = 0; while (dir && (e = readdir(dir)) && k < 6) { if (e->d_name[0] == '.' || !strcmp(e->d_name, "lo")) continue; snprintf(p, sizeof p, "/sys/class/net/%s/address", e->d_name); read_line(p, t, sizeof t); if (strlen(t) != 17) continue; bool wl = !strncmp(e->d_name, "wl", 2); snprintf(id, sizeof id, "ROOT\\NET\\%04d", k++); snprintf(desc, sizeof desc, "%s Network Adapter (%s)", wl ? "Wireless" : "Ethernet", e->d_name); dev_add(2, id, "root\\vigilnet", desc, "Vigil", "vigilnet", &if_net); } if (dir) closedir(dir);
@@ -58,7 +59,7 @@ static void dev_scan(void) {
     dir = opendir("/sys/class/input"); k = 0; while (dir && (e = readdir(dir)) && k < 8) { if (strncmp(e->d_name, "event", 5)) continue; char v[16], pr[16], nm[160], abs_[64], key[300]; snprintf(p, sizeof p, "/sys/class/input/%s/device/capabilities/abs", e->d_name); read_line(p, abs_, sizeof abs_); snprintf(p, sizeof p, "/sys/class/input/%s/device/capabilities/key", e->d_name); read_line(p, key, sizeof key); if (!*abs_ || !strcmp(abs_, "0")) continue;
         char *q = key; int words = 1; for (char *s = key; *s; s++) if (*s == ' ') words++; for (int i = 0; i < words - 5 && (q = strchr(q, ' ')); i++) q++; u64 w4 = words >= 5 && q ? strtoull(q, NULL, 16) : 0; if (!(w4 >> 48 & 1)) continue; // BTN_SOUTH = 0x130: từ thứ tư, bit 48
         snprintf(p, sizeof p, "/sys/class/input/%s/device/id/vendor", e->d_name); read_line(p, v, sizeof v); snprintf(p, sizeof p, "/sys/class/input/%s/device/id/product", e->d_name); read_line(p, pr, sizeof pr); snprintf(p, sizeof p, "/sys/class/input/%s/device/name", e->d_name); read_line(p, nm, sizeof nm); u32 vi = (u32)strtoul(v, NULL, 16), pi = (u32)strtoul(pr, NULL, 16); snprintf(id, sizeof id, "HID\\VID_%04X&PID_%04X&IG_00\\7&%X&0&0000", vi, pi, 0x1000 + k++); snprintf(hw, sizeof hw, "HID\\VID_%04X&PID_%04X&IG_00", vi, pi); dev_add(4, id, hw, *nm ? nm : "HID-compliant game controller", "(Standard system devices)", "HidUsb", &if_hid); } if (dir) closedir(dir);
-    long n = sysconf(_SC_NPROCESSORS_ONLN); for (long i = 0; i < n && i < 16; i++) { snprintf(id, sizeof id, "ACPI\\VIGILCPU_-_X86-64\\_%ld", i); dev_add(9, id, "ACPI\\VigilCPU_-_x86-64", "Vigil x86-64 Processor", "Vigil", "intelppm", &if_cpu); }
+    long n = vg_cpu_count; for (long i = 0; i < n; i++) { snprintf(id, sizeof id, "ACPI\\VIGILCPU_-_X86-64\\_%ld", i); dev_add(9, id, "ACPI\\VigilCPU_-_x86-64", VG_CPU_BRAND, VG_CPU_VENDOR, "intelppm", &if_cpu); }
     dev_add(5, "DISPLAY\\DEFAULT_MONITOR\\4&1&0&UID0", "MONITOR\\Default_Monitor", "Generic PnP Monitor", "(Standard monitor types)", "monitor", NULL);
     dev_add(C_KEYBOARD, "ROOT\\VIGIL_KEYBOARD\\0000", "root\\vigil_keyboard", "Vigil Keyboard", "Vigil", "kbdclass", &if_kbd); dev_add(C_MOUSE, "ROOT\\VIGIL_MOUSE\\0000", "root\\vigil_mouse", "Vigil Mouse", "Vigil", "mouclass", &if_mouse); // trùng tên GetRawInputDeviceInfo đưa ra
     dev_add(C_ENDPOINT, "SWD\\MMDEVAPI\\{0.0.0.00000000}.{5A1F6B3C-7D20-4E55-9C1E-56494749414C}", "MMDEVAPI\\AudioEndpoints", "Speakers", "Microsoft", "", &if_render); dev_add(C_ENDPOINT, "SWD\\MMDEVAPI\\{0.0.1.00000000}.{5A1F6B3D-7D20-4E55-9C1E-56494749414C}", "MMDEVAPI\\AudioEndpoints", "Microphone", "Microsoft", "", &if_capture); // cùng số với IMMDevice::GetId trong nt_snd.c
@@ -296,16 +297,18 @@ F(pSetupStringTableLookUpStringEx) { char s[1100]; STab *t = P(STab, 0); str_in(
 F(pSetupStringTableDuplicate) { STab *t = P(STab, 0), *n = st_new(t->ex); for (u32 i = 0; i < t->n; i++) st_add(n, t->v[i].s, true, t->v[i].x, t->ex); return (u64)n; }
 
 // ======== \\.\PhysicalDriveN, \\.\C:, \\.\MountPointManager và DeviceIoControl ========
-enum { D_DISK = 1, D_VOL, D_MOUNT };
+enum { D_DISK = 1, D_VOL, D_MOUNT, D_HOST_VOL };
 static u32 disk_io(File *f, int op, u32 code, u64 off, const void *in, u32 nin, void *out, u32 nout, u64 *info, const DevIo *q);
 const DevOps nhan2_disk_ops = { disk_io, NULL, NULL };
 // tên đã bỏ \\.\ hay \\?\. *err khác 0: tên này là của mình nhưng không mở được. Trả 0 và *err = 0: không biết tên này
 static int device_kind(const char *n, bool raw, u32 *err) {
     static const struct { const char *name; int kind; } fixed[] = { { "PhysicalDrive0", D_DISK }, { "GLOBALROOT\\Device\\Harddisk0\\DR0", D_DISK }, { "GLOBALROOT\\Device\\Harddisk0\\Partition0", D_DISK }, { "GLOBALROOT\\Device\\Harddisk0\\Partition1", D_VOL }, { "GLOBALROOT\\Device\\HarddiskVolume1", D_VOL }, { "HarddiskVolume1", D_VOL },
-        { "Volume{56474c00-0000-0000-0000-000000000043}", D_VOL }, { "MountPointManager", D_MOUNT }, { "GLOBALROOT\\Device\\MountPointManager", D_MOUNT } };
+        { "Volume{56474c00-0000-0000-0000-000000000043}", D_VOL }, { "Volume{56474c00-0000-0000-0000-00000000005a}", D_HOST_VOL },
+        { "GLOBALROOT\\Device\\HarddiskVolume2", D_HOST_VOL }, { "HarddiskVolume2", D_HOST_VOL },
+        { "MountPointManager", D_MOUNT }, { "GLOBALROOT\\Device\\MountPointManager", D_MOUNT } };
     *err = 0;
     for (size_t i = 0; i < sizeof fixed / sizeof *fixed; i++) if (!strcasecmp(n, fixed[i].name)) return fixed[i].kind;
-    if (((n[0] | 32) >= 'a' && (n[0] | 32) <= 'z') && n[1] == ':') { if (n[2]) return 0; if ((n[0] | 32) == 'c') return D_VOL; *err = 2; return 0; }
+    if (((n[0] | 32) >= 'a' && (n[0] | 32) <= 'z') && n[1] == ':') { if (n[2]) return 0; if ((n[0] | 32) == 'c') return D_VOL; if ((n[0] | 32) == 'z') return D_HOST_VOL; *err = 2; return 0; }
     if (raw && strchr(n, '#') && strchr(n, '{')) { // đường dẫn giao diện mà setupapi đưa ra
         devs_init();
         for (int i = 0; i < dev_n; i++) if (devs[i].iface && !strcasecmp(devs[i].path + 4, n)) { if (devs[i].iface == &if_disk) return D_DISK; if (devs[i].iface == &if_vol) return D_VOL; *err = 5; return 0; } // thiết bị có thật nhưng không cho mở thẳng
@@ -336,20 +339,23 @@ static u32 file_ioctl(File *f, u32 code, const void *in, u32 nin, void *out, u32
 typedef struct { u64 total, used_free; } DiskSize;
 static DiskSize disk_size(void) { struct statvfs v; if (statvfs(vg_root, &v)) return (DiskSize){ 256ull << 30, 0 }; return (DiskSize){ ((u64)v.f_blocks * v.f_frsize) & ~0xfffffull, (u64)v.f_bavail * v.f_frsize }; }
 enum { SECTOR = 512, HEADS = 255, TRACK = 63, SIGNATURE = 0x47494956, PART_AT = 1 << 20 };
-static u32 storage_query(const void *in, u32 nin, void *out, u32 nout, u32 *got) { // IOCTL_STORAGE_QUERY_PROPERTY { mã, kiểu hỏi }
+static u32 storage_query(bool host, const void *in, u32 nin, void *out, u32 nout, u32 *got) { // IOCTL_STORAGE_QUERY_PROPERTY { mã, kiểu hỏi }
     if (nin < 8) return 87;
     const u32 id = rd4(in), kind = rd4((const u8 *)in + 4); u8 b[200] = { 0 }; bool known = id <= 1 || (id >= 6 && id <= 8);
     if (kind == 1) return known ? 0 : 1; // PropertyExistsQuery
     if (kind || !known) return kind > 1 ? 87 : 1;
     if (!id) { // STORAGE_DEVICE_DESCRIPTOR, chữ nằm phía sau và trỏ tới bằng độ lệch
-        static const char *const text[] = { "Vigil", "Virtual Disk", "1.0", "VIGIL0001" }; u32 k = 40;
-        wr4(b, 40); b[11] = 1; wr4(b + 28, 17); // có hàng lệnh; BusTypeNvme
+        const char *const text[] = { "Vigil", host ? "Host Volume" : "Virtual Disk", "1.0", host ? "VIGIL0002" : "VIGIL0001" }; u32 k = 40;
+        wr4(b, 40); b[11] = 1; wr4(b + 28, host ? 14 : 17); // có hàng lệnh; BusTypeNvme
         for (int i = 0; i < 4; i++) { size_t n = strlen(text[i]) + 1; wr4(b + 12 + i * 4, k); memcpy(b + k, text[i], n); k += (u32)n; }
-        wr4(b + 4, k); return give(b, k, out, nout, got);
+        wr4(b + 4, k); return give(b, k < nout ? k : nout, out, nout, got);
     }
-    if (id == 1) { wr4(b, 32); wr4(b + 4, 32); wr4(b + 8, 1 << 20); wr4(b + 12, 256); wr4(b + 16, 3); b[21] = 1; b[24] = 17; return give(b, 32, out, nout, got); } // STORAGE_ADAPTER_DESCRIPTOR
-    if (id == 6) { wr4(b, 28); wr4(b + 4, 28); wr4(b + 8, 64); wr4(b + 16, SECTOR); wr4(b + 20, 4096); return give(b, 28, out, nout, got); } // căn lề: ô lôgic 512, ô thật 4096
-    wr4(b, 12); wr4(b + 4, 12); b[8] = id == 8; return give(b, 12, out, nout, got); // 7: không mất thời gian dời đầu đọc (bộ nhớ flash). 8: có TRIM
+    // Fixed-size properties support the header-only discovery call. The
+    // Size field always advertises the complete descriptor, even on retry.
+    if (!out || nout < 8) { *got = 0; return 122; }
+    if (id == 1) { wr4(b, 32); wr4(b + 4, 32); wr4(b + 8, 1 << 20); wr4(b + 12, 256); wr4(b + 16, 3); b[21] = 1; b[24] = host ? 14 : 17; return give(b, nout < 32 ? 8 : 32, out, nout, got); } // STORAGE_ADAPTER_DESCRIPTOR
+    if (id == 6) { wr4(b, 28); wr4(b + 4, 28); wr4(b + 8, 64); wr4(b + 16, SECTOR); wr4(b + 20, 4096); return give(b, nout < 28 ? 8 : 28, out, nout, got); } // căn lề: ô lôgic 512, ô thật 4096
+    wr4(b, 12); wr4(b + 4, 12); b[8] = id == 8; return give(b, nout < 12 ? 8 : 12, out, nout, got); // 7: không mất thời gian dời đầu đọc (bộ nhớ flash). 8: có TRIM
 }
 static u32 mount_ioctl(u32 code, const void *in, u32 nin, void *out, u32 nout, u32 *got) { // MountPointManager
     if (code != 0x6D0030 && code != 0x6D0034) return 1; // QUERY_DOS_VOLUME_PATH, _PATHS
@@ -360,9 +366,17 @@ static u32 mount_ioctl(u32 code, const void *in, u32 nin, void *out, u32 nout, u
     wr4(b, 8); b[2] = (u16)d[0]; b[3] = ':'; return give(b, 12, out, nout, got); // cỡ MULTI_SZ rồi chữ, hai số 0
 }
 static u32 disk_ioctl(int kind, u32 code, const void *in, u32 nin, void *out, u32 nout, u32 *got) { // mã lỗi Windows, 1: không biết mã này
+    // Z: spans multiple host filesystems. Expose virtual metadata only.
+    bool host = kind == D_HOST_VOL;
+    if (code == 0x2D1400) return storage_query(host, in, nin, out, nout, got);
+    if (host) {
+        if (code == 0x90028) return 0;
+        if (code != 0x4D0008) return 1;
+        kind = D_VOL;
+    }
     const DiskSize z = disk_size(); const u64 total = z.total, part = total - PART_AT; u8 b[256] = { 0 };
     switch (code) {
-    case 0x2D1400: return storage_query(in, nin, out, nout, got);
+
     case 0x70000: case 0x700A0: // GET_DRIVE_GEOMETRY, _EX
         wr8(b, total / (HEADS * TRACK * SECTOR)); wr4(b + 8, 12); wr4(b + 12, HEADS); wr4(b + 16, TRACK); wr4(b + 20, SECTOR); if (code == 0x70000) return give(b, 24, out, nout, got);
         wr8(b + 24, total); wr4(b + 32, 24); wr4(b + 36, 0); wr4(b + 40, SIGNATURE); wr4(b + 56, 8); return give(b, 24 + 8 + 24 + 32, out, nout, got);
@@ -383,7 +397,7 @@ static u32 disk_ioctl(int kind, u32 code, const void *in, u32 nin, void *out, u3
     case 0x4D0008: { // MOUNTDEV_QUERY_DEVICE_NAME: khi thiếu tên, chỉ trả phần đầu.
         static const char *const name[] = { "", "\\Device\\Harddisk0\\DR0", "\\Device\\HarddiskVolume1" };
         if (nout < 4) return kind == D_VOL ? 87 : 122;
-        u16 t[40]; u32 n = (u32)a2w(name[kind], -1, t, 40);
+        u16 t[40]; u32 n = (u32)a2w(host ? "\\Device\\HarddiskVolume2" : name[kind], -1, t, 40);
         wr2(b, (u16)(n * 2)); memcpy(b + 2, t, n * 2);
         if (nout < 2 + n * 2) nout = kind == D_VOL ? 2 : 4;
         return give(b, 2 + n * 2, out, nout, got);

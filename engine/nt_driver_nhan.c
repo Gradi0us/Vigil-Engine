@@ -85,10 +85,10 @@ F(KeQueryPriorityThread) {
 
 // Việc chạy ở PASSIVE_LEVEL: luồng rảnh thì dùng lại, không có thì mở thêm, vì một việc được phép ngủ lâu
 typedef struct Job { struct Job *next; void (*fn)(void *); void *arg; } Job;
-static Job *jobs, **job_tail = &jobs; static int idle, waiting; static pthread_mutex_t jmu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t jcv = PTHREAD_COND_INITIALIZER;
+static Job *jobs, **job_tail = &jobs; static int idle, waiting, starting, workers; static pthread_mutex_t jmu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t jcv = PTHREAD_COND_INITIALIZER;
 static void worker(void *arg) {
     (void)arg; kthread_enter(4);
-    pthread_mutex_lock(&jmu);
+    pthread_mutex_lock(&jmu); starting--; workers++;
     for (;;) {
         while (!jobs) { idle++; pthread_cond_wait(&jcv, &jmu); idle--; }
         Job *j = jobs; if (!(jobs = j->next)) job_tail = &jobs;
@@ -97,8 +97,19 @@ static void worker(void *arg) {
 }
 void job(void (*fn)(void *), void *arg) {
     Job *j = malloc(sizeof *j); if (!j) bugcheck(0x4D, 0, 0, 0, 0); *j = (Job){ NULL, fn, arg };
-    pthread_mutex_lock(&jmu); *job_tail = j; job_tail = &j->next; waiting++; bool more = waiting > idle; pthread_cond_signal(&jcv); pthread_mutex_unlock(&jmu);
-    if (more) thread_start_host(worker, NULL);
+    pthread_mutex_lock(&jmu); *job_tail = j; job_tail = &j->next; waiting++;
+    // Trừ cả luồng đang khởi động để tránh mở thừa khi dồn nhiều việc.
+    bool more = waiting > idle + starting;
+    if (more) starting++;
+    if (idle) pthread_cond_signal(&jcv);
+    pthread_mutex_unlock(&jmu);
+    if (more && !thread_start_host(worker, NULL)) {
+        pthread_mutex_lock(&jmu);
+        starting--;
+        bool stalled = waiting && !workers && !starting;
+        pthread_mutex_unlock(&jmu);
+        if (stalled) bugcheck(0x4D, 0, 0, 0, 0);
+    }
 }
 typedef struct { u64 dev, fn, ctx; bool ex, own; } Work;
 static void work_run(void *arg) { Work *w = arg, v = *w; if (v.ex) call(v.fn, v.dev, v.ctx, (u64)w); else call(v.fn, v.dev, v.ctx); if (kt.irql) bugcheck(0xE1, v.fn, kt.irql, 0, 0); } // WORKER_THREAD_RETURNED_AT_BAD_IRQL

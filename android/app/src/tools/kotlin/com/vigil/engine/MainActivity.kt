@@ -29,7 +29,7 @@ import java.io.IOException
 import kotlin.concurrent.thread
 
 /** Trang chính: danh sách EXE, Tự kiểm, Tối ưu, Kết quả. Không dùng thư viện ngoài. */
-class MainActivity : Activity() {
+class MainActivity : PcHomeActivity() {
     private companion object { const val PICK = 1; const val COPY = 2; val SIZES = Store.SIZES + listOf("1024x768", "800x600") }
     private lateinit var page: LinearLayout
     private var vietnamese = false
@@ -47,12 +47,8 @@ class MainActivity : Activity() {
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
+        if (pcHome) return
         Look.initLanguage(this)
-        if (packageName == "com.vigil.pc") {
-            startActivity(Intent(this, DesktopActivity::class.java))
-            finish()
-            return
-        }
         vietnamese = Look.vi()
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; fitsSystemWindows = true; setPadding(dp(12), dp(4), dp(12), dp(4)) }
         box.addView(row(*listOf(Look.t("Chương trình", "Programs"), Look.t("Tự kiểm", "Tests"), Look.t("Tối ưu", "Tune"), Look.t("Kết quả", "Results")).mapIndexed { i, s -> button(s) { tab = i; show() } }.toTypedArray()))
@@ -65,12 +61,30 @@ class MainActivity : Activity() {
         if (state == null && applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0 &&
             request.isFile && request.length() in 1L..4096L) {
             val lines = runCatching { request.readLines() }.getOrNull()
-            if (request.delete() && lines != null && lines.size == 2 && lines[0] in setOf("configured","full")) {
+            if (request.delete() && lines != null && lines.size in 2..5 && (lines.size < 5 || lines[4] in setOf("internal","external")) && (lines.size < 4 || lines[3] in setOf("0", "2")) &&
+                (lines.size == 2 || lines[2] in setOf("off", "on", "dispatch", "apis", "apis-fresh", "cpu-cold", "cpu-strict", "cpu-reference")) && lines[0] in setOf("configured","full","desktop")) {
                 val exe = File(lines[1])
                 if (exe.isAbsolute && exe.extension.equals("exe", true) && exe.isFile && exe.canRead()) {
+                    // The shared desktop runs its own normal EnvironmentUi check.
+                    // Do not silently apply fullscreen-only overrides in this mode.
+                    if (lines[0] == "desktop") {
+                        if (lines.size == 3 && lines[2] in setOf("off", "apis")) {
+                            startActivity(Launch.qaDesktop(this, exe, lines[2] == "apis"))
+                            return
+                        }
+                        show()
+                        return
+                    }
                     EnvironmentUi(this).open(Program(exe.name, exe, emptyList())) {
                         val mask = if (lines[0] == "full") 31 else it.driverMask
-                        startActivity(Launch.intent(this, it.exe, it.args, mask, history = true))
+                        val audit = lines.getOrNull(2) in setOf("apis", "apis-fresh")
+                        startActivity(Launch.intent(this, it.exe, it.args, mask,
+                            history = !audit && lines.getOrNull(2) != "off", dispatchOnly = lines.getOrNull(2) == "dispatch",
+                            qaTemp = lines.getOrNull(4), qaApis = audit,
+                            qaCpu = lines.getOrNull(2)?.takeIf { rule -> rule.startsWith("cpu-") }).apply {
+                            if (lines.getOrNull(2) == "apis-fresh") putExtra("qaFreshPrefix", true)
+                            lines.getOrNull(3)?.toIntOrNull()?.let { mode -> putExtra("metric", mode) }
+                        })
                     }
                     return
                 }
@@ -93,7 +107,7 @@ class MainActivity : Activity() {
     override fun onSaveInstanceState(o: Bundle) { super.onSaveInstanceState(o); o.putInt("tab", tab) }
     override fun onResume() {
         super.onResume()
-        if (isFinishing || busy) return
+        if (pcHome || isFinishing || busy) return
         Look.initLanguage(this)
         if (vietnamese != Look.vi()) recreate() else show()
     }
@@ -193,6 +207,7 @@ class MainActivity : Activity() {
     @Deprecated("Requires AndroidX")
     override fun onActivityResult(ask: Int, result: Int, data: Intent?) {
         super.onActivityResult(ask, result, data)
+        if (pcHome) return
         val tree = data?.data ?: return
         if (result != RESULT_OK) return
         if (ask == PICK) {
@@ -221,6 +236,7 @@ class MainActivity : Activity() {
         page.addView(row(button(Look.t("Đo nhanh", "Quick test")) { measure(false) }, button(Look.t("Đo từng công tắc", "Test each")) { measure(true) }, button(Look.t("Dừng", "Stop")) { stop = true }, button(Look.t("Gửi bảng", "Share")) { send("last-tune") }))
         page.addView(label(Look.t("Các công tắc dưới đây áp cho lần mở chương trình sau. Chọn mức nén ảnh trong Cài đặt → Hình ảnh.", "Changes apply next time you start a program. Set texture compression in Settings → Graphics."), 12f))
         val rows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        HardwareSettings.show(this, rows)
         val p = Store.prefs(this)
         rows.addView(Switch(this).apply { text = Look.t("Gợi ý hiệu năng cho Android (ADPF)\ncần Android 13 trở lên", "Android performance hints (ADPF)\nRequires Android 13 or later"); isChecked = p.getBoolean("hint", true); setOnCheckedChangeListener { _, on -> p.edit().putBoolean("hint", on).apply() } })
         val list = try { Engine.optList() } catch (e: UnsatisfiedLinkError) { rows.addView(label(Look.t("Không nạp được engine", "Can't load the engine"))); emptyList() }
@@ -228,12 +244,12 @@ class MainActivity : Activity() {
             text = Look.t("Hiệu năng cao\nBật cùng lúc: %s. Không đổi hình. Nóng máy và tốn pin hơn", "High performance\nEnables %s. Same graphics, more heat and battery use.").format(list.filter { it.fast }.joinToString(", ") { it.name }); textSize = 16f; setPadding(0, dp(10), 0, dp(10))
             isChecked = Store.fast(context); setOnCheckedChangeListener { _, on -> Store.setFast(context, on); for (o in list) if (o.fast) Store.setOpt(context, o.name, null); show() }
         })
-        for (o in list.filterNot { it.name == "gpu.astc" }) rows.addView(Switch(this).apply {
+        for (o in list.filterNot { it.name == "gpu.astc" || it.name == "cpu.cache" }) rows.addView(Switch(this).apply {
             text = "${o.name}${if (o.def) "" else Look.t(" (mặc định tắt)", " (off by default)")}\n${o.what}"; setPadding(0, dp(6), 0, dp(6))
             isChecked = Store.optChoice(context, o.name) ?: (o.def || o.fast && Store.fast(context))
             setOnCheckedChangeListener { _, on -> Store.setOpt(context, o.name, if (on == (o.def || o.fast && Store.fast(context))) null else on) }
         })
-        rows.addView(button(Look.t("Trả hết về mặc định", "Reset all to defaults")) { Store.setFast(this, false); for (o in list) Store.setOpt(this, o.name, null); show() })
+        rows.addView(button(Look.t("Trả hết về mặc định", "Reset all to defaults")) { HardwareSettings.reset(this); Store.setFast(this, false); for (o in list) Store.setOpt(this, o.name, null); show() })
         page.addView(ScrollView(this).apply { addView(rows) }, LinearLayout.LayoutParams(-1, 0, 1f))
         page.addView(console(), LinearLayout.LayoutParams(-1, 0, 1f))
     }

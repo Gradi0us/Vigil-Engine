@@ -35,7 +35,9 @@ internal object Library {
             data.put(key, JSONObject().put("exe", new.exe.path).put("name", new.name)
                 .put("args", JSONArray(new.args)).put("folder", new.folder.path).put("query", new.query))
         }
-        Core.Job().request(4, ledger(c), args = JSONObject().put("data", data))
+        Core.Job().request(4, ledger(c), args = JSONObject().put("data", data)).also {
+            if (old != null && old.exe.path != new?.exe?.path) PinnedGame.forget(c, old)
+        }
     }
 
     fun scan(dir: File, job: Core.Job, manual: Boolean): List<File> {

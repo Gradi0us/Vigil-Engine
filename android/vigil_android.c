@@ -4,6 +4,7 @@
 #include "bo_nho.h"
 #include "snd.h"
 #include "toi_uu.h"
+#include "gpu_compile_stats.h"
 #include <sys/prctl.h>
 #include <android/log.h>
 #include <android/native_window_jni.h>
@@ -202,7 +203,11 @@ void vigil_stop(void) {
     vigil_close_request();
     if (!thread_run(stop_main, NULL, 256 << 10)) { relay_stop(); _exit(130); }
 }
-void vigil_background(bool on) { snd_background(on); } // chưa đóng băng luồng Windows (AND-13): chương trình vẫn chạy, chỉ im tiếng
+void vigil_background(bool on) {
+    vigil_metrics_background(on);
+    role_app_background(on);
+    snd_background(on);
+}
 
 // ======== JNI: com.vigil.engine.Engine ========
 static JavaVM *vm; static jclass engine; static jmethodID on_log, on_rumble, on_renew;
@@ -278,6 +283,8 @@ static void j_pad(JNIEnv *e, jclass c, jint i, jboolean on, jint buttons, jint l
 }
 static void j_vk(JNIEnv *e, jclass c, jint vk, jboolean down) { (void)e; (void)c; vigil_key(vk, down); }
 extern uint64_t fluid_submitted(void);
+extern uint64_t fluid_generated_total(void);
+extern _Atomic int vigil_metric_api;
 static jlong j_submitted(JNIEnv *e, jclass c) {
     (void)e; (void)c;
     return image_level[IMAGE_FLUID] == 2 ? (jlong)fluid_submitted() : -1;
@@ -285,18 +292,50 @@ static jlong j_submitted(JNIEnv *e, jclass c) {
 static jlong j_frames(JNIEnv *e, jclass c) { (void)e; (void)c; return (jlong)vigil_frames(); }
 extern i32 vigil_present_tid(void);
 extern void dvk_memory_stats(u64 out[8]);
+extern uint64_t vigil_guest_vk_bytes(void);
 static jdoubleArray j_metric(JNIEnv *e, jclass c) {
     (void)c;
     u64 vk[8];
     dvk_memory_stats(vk);
+    // Direct vulkan-1.dll allocations bypass the GL/D3D suballocator.
+    const uint64_t direct = vigil_guest_vk_bytes();
     RamInfo m;
     ram_info(&m);
     ram_guest(&m); // cùng cách tính với GlobalMemoryStatusEx
-    jdouble values[] = { (double)vk[0], (double)vk[1], (double)atomic_load(&ram_pages.used),
-                         (double)m.total, (double)m.swap_total, atomic_load(&game_tid), vigil_present_tid() };
+    jdouble values[] = { direct == UINT64_MAX ? -1 : (double)vk[0] + direct,
+                         direct == UINT64_MAX ? -1 : (double)vk[1] + direct, (double)atomic_load(&ram_pages.used),
+                         (double)m.total, (double)m.swap_total, atomic_load(&game_tid), vigil_present_tid(), (double)fluid_generated_total(), atomic_load(&vigil_metric_api) };
     const jsize n = (jsize)(sizeof values / sizeof values[0]);
     jdoubleArray a = (*e)->NewDoubleArray(e, n);
     if (a) (*e)->SetDoubleArrayRegion(e, a, 0, n, values);
+    return a;
+}
+static jlong j_guest_exit(JNIEnv *e, jclass c) {
+    (void)e; (void)c;
+    extern _Atomic int64_t vigil_guest_exit;
+    return (jlong)atomic_load(&vigil_guest_exit);
+}
+static jstring j_gpu_model(JNIEnv *e, jclass c) {
+    (void)c;
+    const char *name = vigil_compile_gpu();
+    if (!name) return NULL;
+    // Driver strings are UTF-8. Restrict the diagnostic label to printable
+    // ASCII before passing to JNI's modified UTF-8 interface.
+    char safe[96];
+    size_t n = 0;
+    for (; n + 1 < sizeof safe && name[n]; n++)
+        safe[n] = name[n] >= 32 && name[n] < 127 ? name[n] : ' ';
+    safe[n] = 0;
+    return (*e)->NewStringUTF(e, safe);
+}
+static jlongArray j_compile_stats(JNIEnv *e, jclass c) {
+    (void)c;
+    if (!vigil_compile_gpu()) return NULL;
+    jlong v[VC_FIELDS];
+    for (int i = 0; i < VC_FIELDS; i++)
+        v[i] = (jlong)atomic_load_explicit(vigil_compile+i, memory_order_relaxed);
+    jlongArray a = (*e)->NewLongArray(e, VC_FIELDS);
+    if (a) (*e)->SetLongArrayRegion(e, a, 0, VC_FIELDS, v);
     return a;
 }
 static jdoubleArray j_timings(JNIEnv *e, jclass c) {
@@ -370,6 +409,16 @@ static jint j_desk_run(JNIEnv *e, jclass c, jstring exe, jobjectArray args, jstr
     return r;
 }
 static jbyteArray j_desk_rows(JNIEnv *e, jclass c) { (void)c; enum { CAP = 128 << 10 }; char *b = malloc(CAP); if (!b) return NULL; const int n = ban_rows(b, CAP); jbyteArray a = bytes_of(e, b, (size_t)n); free(b); return a; }
+static jbyteArray j_tray_rows(JNIEnv *e, jclass c) {
+    (void)c;
+    char rows[20 << 10];
+    int n = ban_tray_rows(rows, sizeof rows);
+    return bytes_of(e, rows, (size_t)n);
+}
+static jboolean j_tray_select(JNIEnv *e, jclass c, jint cookie) {
+    (void)e; (void)c;
+    return ban_tray_select((u32)cookie);
+}
 static jint j_desk_wait(JNIEnv *e, jclass c, jint seen, jint ms) { (void)e; (void)c; return (jint)ban_wait((u32)seen, ms); }
 static void j_desk_do(JNIEnv *e, jclass c, jint h, jint what, jint l, jint t, jint r, jint b) { (void)e; (void)c; ban_do_rect((u32)h, what, l, t, r, b); }
 static jboolean j_desk_thumb(JNIEnv *e, jclass c, jint h, jintArray out, jint w, jint k) {
@@ -399,11 +448,14 @@ VIGIL_API jint JNI_OnLoad(JavaVM *v, void *x) {
     prctl(PR_SET_DUMPABLE, 1); // bản phát hành bị hệ thống đặt 0: /proc/self/pagemap thuộc root, RAM ảo không đọc được trang và game hết RAM
     (void)x;
     static const JNINativeMethod fn[] = {
+        { "trayRows", "()[B", (void *)j_tray_rows }, { "traySelect", "(I)Z", (void *)j_tray_select },
         { "builtin", "(Ljava/lang/String;)Z", (void *)j_builtin },
         { "start", "(Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I", (void *)j_start },
         { "surface", "(Landroid/view/Surface;)V", (void *)j_surface }, { "stop", "()V", (void *)j_stop }, { "background", "(Z)V", (void *)j_background },
         { "touch", "(IIFF)V", (void *)j_touch }, { "pointer", "(FF)V", (void *)j_pointer }, { "motion", "(II)V", (void *)j_motion }, { "button", "(IZ)V", (void *)j_button }, { "wheel", "(I)V", (void *)j_wheel },
         { "key", "(IZ)Z", (void *)j_key }, { "text", "(I)V", (void *)j_text }, { "pad", "(IZIIIIIII)V", (void *)j_pad },
+        { "guestExit", "()J", (void *)j_guest_exit },
+        { "gpuModel", "()Ljava/lang/String;", (void *)j_gpu_model }, { "compileStats", "()[J", (void *)j_compile_stats },
         { "vk", "(IZ)V", (void *)j_vk }, { "frames", "()J", (void *)j_frames }, { "submitted", "()J", (void *)j_submitted }, { "metric", "()[D", (void *)j_metric }, { "timings", "()[D", (void *)j_timings }, { "gaps", "([F)I", (void *)j_gaps }, { "hint", "(ZJ)I", (void *)j_hint },
         { "opts", "()[B", (void *)j_opts }, { "optSet", "(Ljava/lang/String;I)Z", (void *)j_opt_set }, { "optReport", "()[B", (void *)j_opt_report }, { "sound", "()[I", (void *)j_sound },
         { "deskOpen", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I", (void *)j_desk_open }, { "deskRun", "(Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;)I", (void *)j_desk_run },

@@ -1,3 +1,4 @@
+#include "gpu_profile.h"
 // Registry: cây khóa trong bộ nhớ và một nhật ký chỉ ghi thêm trên đĩa. Phần của nt_core.c, tách ra cho dễ đọc.
 //
 //   Tệp Windows\System32\config\vigil.reglog của ổ C: chứa mọi thay đổi, mỗi bản ghi có CRC32. Mọi tiến trình cùng ghi vào một tệp dưới
@@ -6,7 +7,7 @@
 
 enum { REG_SZ = 1, REG_EXPAND_SZ = 2, REG_BINARY = 3, REG_DWORD = 4, REG_MULTI_SZ = 7, REG_QWORD = 11 };
 typedef struct Val { struct Val *next; char *name; u32 hash, type, size; u8 *data; bool def; } Val; // chữ cất bằng UTF-16, như Windows. def: giá trị mặc định chưa ai đổi
-typedef struct Key { struct Key *next, *child, *up; char *name; u32 hash; Val *vals; u64 time; bool dead, vol, def; } Key; // vol: mất khi tắt máy
+typedef struct Key { struct Key *next, *child, *up; char *name; u32 hash, max_data; Val *vals; u64 time; bool dead, vol, def; } Key; // vol: mất khi tắt máy
 typedef struct { Val *last; u64 epoch; } RegHint;
 typedef struct { Obj o; Key *k, *alt; RegHint *hint; } KeyObj;
 static u64 reg_epoch; // dưới reg_mu, đổi trước khi bỏ bất kỳ Val nào, kể cả replay
@@ -79,6 +80,8 @@ static bool val_set(Key *k, const char *name, u32 type, const void *data, u32 si
         *t = v;
     }
     free(v->data); v->data = d; v->size = size; v->type = type; v->def = reg_default; k->time = now_ft();
+    // The allocation hint survives replacement by a shorter value.
+    if (size > k->max_data) k->max_data = size;
     if (!reg_replay) reg_changed(k);
     return true;
 }
@@ -92,6 +95,7 @@ static u32 val_del(Key *k, const char *n) {
     if (!reg_replay && !log_put(4, k, v->name, 0, NULL, 0)) return log_error;
     reg_epoch++;
     for (Val **t = &k->vals; *t; t = &(*t)->next) if (*t == v) { *t = v->next; break; }
+    if (!k->vals) k->max_data = 0;
     if (v->def) gone_add(k, v->name);
     if (!reg_replay) reg_changed(k);
     free(v->name); free(v->data); free(v);
@@ -269,6 +273,7 @@ static void log_compact(const char *path) { // chỉ khi không ai khác đang m
 // ---- giá trị mặc định ----
 static void reg_str(const char *path, const char *name, const char *s) { u16 *t = a2w_dup(s); val_set(key_walk(&hive[path[0] - '0'], path + 2, true, NULL), name, REG_SZ, t, (u32)(wlen(t) + 1) * 2); free(t); }
 static void reg_dw(const char *path, const char *name, u32 v) { val_set(key_walk(&hive[path[0] - '0'], path + 2, true, NULL), name, REG_DWORD, &v, 4); }
+static Key *display_pending;
 static void reg_defaults(void) {
     #define NTV "2 SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"
     #define WCV "2 SOFTWARE\\Microsoft\\Windows\\CurrentVersion"
@@ -292,7 +297,7 @@ static void reg_defaults(void) {
         { CCS "\\Control\\Session Manager\\KnownDLLs", "kernel32", "kernel32.dll" }, { CCS "\\Control\\Nls\\CodePage", "ACP", "65001" }, { CCS "\\Control\\Nls\\CodePage", "OEMCP", "65001" }, { CCS "\\Control\\Nls\\CodePage", "MACCP", "10000" }, { CCS "\\Control\\Nls\\Language", "Default", "0409" }, { CCS "\\Control\\Nls\\Language", "InstallLanguage", "0409" }, { CCS "\\Control\\Nls\\Locale", "00000409", "1" },
         { CCS "\\Control\\ComputerName\\ComputerName", "ComputerName", "VIGIL" }, { CCS "\\Control\\ComputerName\\ActiveComputerName", "ComputerName", "VIGIL" }, { CCS "\\Services\\Tcpip\\Parameters", "Hostname", "vigil" }, { CCS "\\Services\\Tcpip\\Parameters", "NV Hostname", "vigil" }, { CCS "\\Services\\Tcpip\\Parameters", "Domain", "" },
         { CCS "\\Control\\ProductOptions", "ProductType", "WinNT" }, { CCS "\\Control\\Keyboard Layouts\\00000409", "Layout Text", "US" }, { CCS "\\Control\\Keyboard Layouts\\00000409", "Layout File", "KBDUS.DLL" }, { CCS "\\Control\\GraphicsDrivers", NULL, NULL }, { CCS "\\Control\\MediaProperties\\PrivateProperties\\Joystick\\OEM", NULL, NULL },
-        { DISPLAY, "DriverDesc", "Vigil Graphics Adapter" }, { DISPLAY, "ProviderName", "Vigil" }, { DISPLAY, "DriverVersion", "31.0.15.5222" }, { DISPLAY, "DriverDate", "6-11-2024" }, { DISPLAY, "MatchingDeviceId", "pci\\ven_10de&dev_1c82" }, { DISPLAY, "HardwareInformation.AdapterString", "Vigil Graphics Adapter" }, { "2 HARDWARE\\DEVICEMAP\\VIDEO", "\\Device\\Video0", "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0000" },
+        { DISPLAY, "DriverVersion", VIGIL_DISPLAY_VERSION }, { "2 HARDWARE\\DEVICEMAP\\VIDEO", "\\Device\\Video0", "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0000" },
         { "2 HARDWARE\\DESCRIPTION\\System", "Identifier", "AT/AT COMPATIBLE" }, { BIOS, "SystemManufacturer", "Vigil" }, { BIOS, "SystemProductName", "Vigil PC" }, { BIOS, "BIOSVendor", "Vigil" }, { BIOS, "BIOSVersion", "5.0" }, { BIOS, "BaseBoardManufacturer", "Vigil" }, { BIOS, "BaseBoardProduct", "Vigil PC" },
         { "1 Control Panel\\Desktop", "FontSmoothing", "2" }, { "1 Control Panel\\Desktop", "Wallpaper", "" }, { "1 Control Panel\\Desktop", "WheelScrollLines", "3" }, { "1 Control Panel\\Desktop", "ScreenSaveActive", "0" }, { "1 Control Panel\\Mouse", "MouseSpeed", "1" }, { "1 Control Panel\\Mouse", "MouseThreshold1", "6" }, { "1 Control Panel\\Mouse", "MouseThreshold2", "10" },
         { "1 Control Panel\\Mouse", "MouseSensitivity", "10" }, { "1 Control Panel\\Mouse", "DoubleClickSpeed", "500" }, { "1 Control Panel\\Keyboard", "KeyboardDelay", "1" }, { "1 Control Panel\\Keyboard", "KeyboardSpeed", "31" }, { INTL, "LocaleName", "en-US" }, { INTL, "Locale", "00000409" }, { INTL, "sCountry", "United States" }, { INTL, "sDecimal", "." }, { INTL, "sThousand", "," },
@@ -319,11 +324,14 @@ static void reg_defaults(void) {
         reg_str(SHF, home[i][0], full); reg_str(USF, home[i][0], rel); Val *u = val_find(key_walk(&hive[1], &USF[2], true, NULL), home[i][0]); if (u) u->type = REG_EXPAND_SZ;
     }
     reg_dw(NTV, "CurrentMajorVersionNumber", 10); reg_dw(NTV, "CurrentMinorVersionNumber", 0); reg_dw(NTV, "UBR", WIN_UBR); reg_dw(NTV, "InstallDate", 1700000000);
-    for (int i = 0; i < cpu_count(); i++) { char p[80]; snprintf(p, sizeof p, "2 HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\%d", i); reg_str(p, "ProcessorNameString", "Vigil x86-64 Processor"); reg_str(p, "VendorIdentifier", "GenuineIntel"); reg_str(p, "Identifier", "Intel64 Family 6 Model 23 Stepping 10"); reg_dw(p, "~MHz", 2800); reg_dw(p, "FeatureSet", 0x3d3e3fff); }
-    reg_dw(WCV "\\Policies\\System", "EnableLUA", 1); reg_dw(WCV "\\Policies\\System", "ConsentPromptBehaviorAdmin", 5); reg_dw(CCS "\\Control\\Windows", "CSDVersion", 0); reg_dw(CCS "\\Control\\Session Manager\\Memory Management", "PagingFiles", 0); reg_dw(CCS "\\Control\\FileSystem", "LongPathsEnabled", 1);
+    for (int i = 0; i < cpu_count(); i++) { char p[80]; snprintf(p, sizeof p, "2 HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\%d", i); reg_str(p, "ProcessorNameString", VG_CPU_BRAND); reg_str(p, "VendorIdentifier", VG_CPU_VENDOR); reg_str(p, "Identifier", vg_cpu_identifier()); reg_dw(p, "~MHz", VG_CPU_MHZ); reg_dw(p, "FeatureSet", 0x3d3e3fff); }
+    reg_dw(WCV "\\Policies\\System", "EnableLUA", 1); reg_dw(WCV "\\Policies\\System", "ConsentPromptBehaviorAdmin", 5); reg_dw(CCS "\\Control\\Windows", "CSDVersion", 0);
+    // No Windows pagefile path exists for host ZRAM or private cache files.
+    val_set(key_walk(&hive[2], "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management", true, NULL),
+            "PagingFiles", REG_MULTI_SZ, u"\0", 4);
+    reg_dw(CCS "\\Control\\FileSystem", "LongPathsEnabled", 1);
     reg_dw("1 Software\\Microsoft\\GameBar", "AutoGameModeEnabled", 0); reg_dw("1 System\\GameConfigStore", "GameDVR_Enabled", 0); reg_dw("1 Software\\Microsoft\\Windows\\CurrentVersion\\GameDVR", "AppCaptureEnabled", 0); reg_dw("1 Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", "AppsUseLightTheme", 1); reg_dw("1 Control Panel\\Desktop", "LogPixels", 96);
-    u64 total, a, b, st; mem_info(&total, &a, &b, &st); u64 vram = total / 2 > 8ull << 30 ? 8ull << 30 : total / 2 < 2ull << 30 ? 2ull << 30 : total / 2; u32 small = vram >> 32 ? 0xFFF00000u : (u32)vram; // máy dùng chung bộ nhớ: báo một nửa RAM
-    val_set(key_walk(&hive[2], &DISPLAY[2], true, NULL), "HardwareInformation.qwMemorySize", REG_QWORD, &vram, 8); val_set(key_walk(&hive[2], &DISPLAY[2], true, NULL), "HardwareInformation.MemorySize", REG_BINARY, &small, 4);
+    display_pending = key_walk(&hive[2], &DISPLAY[2], true, NULL);
     if (system_builtin("vcruntime140") && system_builtin("msvcp140") && embedded_x64("msvcp140") && system_builtin("ucrtbase")) {
         const char *vc = "2 SOFTWARE\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\x64";
         reg_dw(vc, "Installed", 1);
@@ -345,7 +353,8 @@ static void reg_defaults(void) {
     reg_dw(zone, "ActiveTimeBias", tz[0]);
     reg_dw(zone, "StandardBias", tz[21]);
     reg_dw(zone, "DaylightBias", tz[42]);
-    reg_str(zone, "TimeZoneKeyName", name);
+    const char *zone_key = getenv("VIGIL_TZ_KEY");
+    reg_str(zone, "TimeZoneKeyName", zone_key && *zone_key && strlen(zone_key) < 128 ? zone_key : name);
     reg_str(zone, "StandardName", name);
     reg_str(zone, "DaylightName", name);
     key_walk(&hive[3], ".DEFAULT\\Software", true, NULL); key_walk(&hive[5], "Software", true, NULL); key_walk(&hive[5], "System", true, NULL);
@@ -497,7 +506,25 @@ static u64 keyobj_new(Key *k, Key *alt) {
 #define REG_WRITE(k, h) REG_ENTER(k, h, true)
 #define REG_END() do { u32 error_ = log_end(); UNLOCK(reg_mu); obj_put(hold); return error_ && !(rc & 0x80000000u) ? error_ : rc; } while (0)
 static Key *walk2(Key *k, Key **alt, const char *p) { Key *a = k ? key_walk(k, p, false, NULL) : NULL, *b = *alt ? key_walk(*alt, p, false, NULL) : NULL; if (!a) { a = b; b = NULL; } *alt = b; return a; } // tìm ở cả hai nhánh của HKCR
-static Val *find2(Key *k, Key *alt, const char *n) { Val *v = alt ? val_find(alt, n) : NULL; return v ? v : val_find(k, n); } // nhánh của người dùng thắng
+// Defer Vulkan initialization until a display key is read.
+static void display_defaults(Key *k) {
+    if (!display_pending || k != display_pending) return;
+    display_pending = NULL;
+    const VigilGpuProfile *gpu = vigil_gpu_profile();
+    const char *values[][2] = {
+        { "DriverDesc", gpu->name }, { "ProviderName", gpu->provider },
+        { "MatchingDeviceId", gpu->hardware }, { "HardwareInformation.AdapterString", gpu->name }
+    };
+    bool replay = reg_replay, def = reg_default;
+    reg_default = reg_replay = true;
+    for (unsigned i = 0; i < sizeof values / sizeof *values; ++i)
+        if (!val_find(k, values[i][0])) reg_str(DISPLAY, values[i][0], values[i][1]);
+    u32 small = gpu->vram > 0xfff00000u ? 0xfff00000u : (u32)gpu->vram;
+    if (!val_find(k, "HardwareInformation.qwMemorySize")) val_set(k, "HardwareInformation.qwMemorySize", REG_QWORD, &gpu->vram, 8);
+    if (!val_find(k, "HardwareInformation.MemorySize")) val_set(k, "HardwareInformation.MemorySize", REG_BINARY, &small, 4);
+    reg_replay = replay; reg_default = def;
+}
+static Val *find2(Key *k, Key *alt, const char *n) { display_defaults(k); Val *v = alt ? val_find(alt, n) : NULL; return v ? v : val_find(k, n); } // nhánh của người dùng thắng
 
 // Khung nhìn 32 bit: HKLM\SOFTWARE\X -> HKLM\SOFTWARE\WOW6432Node\X
 static const char *wow_path(Key *k, const char *p, u32 sam, char *buf, size_t cap) {
@@ -553,7 +580,19 @@ static u32 reg_open(u64 h, const char *path, bool make, bool vol, u32 sam, u64 *
     if (rc && out) *out = 0;
     REG_END();
 }
-AW(RegOpenKeyEx) { STR(p, 1); return reg_open(arg(c, 0), p, false, false, U32(3), P(u64, 4), NULL); }
+AW(RegOpenKeyEx) {
+    STR(p, 1);
+    u64 h = arg(c, 0), *out = P(u64, 4);
+    u32 sam = U32(3), root = (u32)h - 0x80000000u;
+    // RegOpenKeyEx returns the predefined alias for an empty subkey. A
+    // specific WOW64 view or an ordinary key still owns a fresh handle.
+    if (out && (!p || !*p) && !(sam & 0x300) && (root < 4 || root == 5) &&
+        (h >> 32 == 0 || h >> 32 == 0xffffffff)) {
+        *out = h;
+        return 0;
+    }
+    return reg_open(h, p, false, false, sam, out, NULL);
+}
 AW(RegOpenKey) { STR(p, 1); return reg_open(arg(c, 0), p, false, false, 0, P(u64, 2), NULL); }
 AW(RegCreateKeyEx) { STR(p, 1); return p ? reg_open(arg(c, 0), p, true, U32(4) & 1, U32(5), P(u64, 7), P(u32, 8)) : E_PARAM; }
 AW(RegCreateKey) { STR(p, 1); return reg_open(arg(c, 0), p, true, false, 0, P(u64, 2), NULL); }
@@ -621,6 +660,7 @@ static u32 val_out(const Val *v, u32 *type, void *out, u32 *cb, bool w) {
     return 0;
 }
 static Val *reg_query(Obj *hold, Key *k, Key *alt, const char *name) {
+    display_defaults(k);
     if (!hold || alt || !opt_on(OPT_NT_REG)) return find2(k, alt, name);
     KeyObj *o = (KeyObj *)hold;
     RegHint *hint = o->hint;
@@ -639,28 +679,90 @@ static Val *reg_query(Obj *hold, Key *k, Key *alt, const char *name) {
     return v;
 }
 AW(RegQueryValueEx) {
+    u32 *type = P(u32, 3), *cb = P(u32, 5);
+    u8 *out = P(u8, 4);
+    if (arg(c, 2) || (out && !cb)) return E_PARAM;
     STR(n, 1); REG_BEGIN(k, arg(c, 0));
-    if (!rc) { Val *v = reg_query(hold, k, alt, n); rc = v ? val_out(v, P(u32, 3), P(void, 4), P(u32, 5), w) : E_NOFILE; }
+    if (!rc) {
+        Val *v = reg_query(hold, k, alt, n);
+        if (!v) {
+            if (type) *type = 0;
+            rc = E_NOFILE;
+        } else {
+            u32 cap = out ? *cb : 0, unit = w ? 2 : 1;
+            rc = val_out(v, type, out, cb, w);
+            // Spare space allows a NUL but the byte count remains the stored length.
+            if (!rc && out && is_text(v->type) && cap - *cb >= unit && v->size >= 2 &&
+                !(v->size & 1) && ((u16 *)v->data)[v->size / 2 - 1])
+                memset(out + *cb, 0, unit);
+        }
+    }
     REG_END();
 }
 AW(RegQueryValue) { STR(p, 1); REG_BEGIN(k, arg(c, 0)); char wow[PMAX]; if (!rc) { Key *t = walk2(k, &alt, wow_path(k, p, 0, wow, sizeof wow)); Val *v = t ? find2(t, alt, NULL) : NULL; rc = v ? val_out(v, NULL, P(void, 2), P(u32, 3), w) : E_NOFILE; } REG_END(); }
-AW(RegGetValue) {
-    STR(p, 1); STR(n, 2); u32 fl = U32(3); char wow[PMAX]; reg_fonts(p); REG_BEGIN(k, arg(c, 0));
-    if ((fl & 0x30000) == 0x30000) rc = E_PARAM;
-    if (!rc) {
-        Key *t = walk2(k, &alt, wow_path(k, p, (fl >> 8) & 0x300, wow, sizeof wow)); Val *v = t ? find2(t, alt, n) : NULL;
-        if (!v) rc = E_NOFILE;
-        else {
-            u32 bit = v->type == 0 ? 1 : v->type == REG_SZ ? 2 : v->type == REG_EXPAND_SZ ? fl & 0x10000000 ? 4 : 6 : v->type == REG_BINARY ? 8 : v->type == REG_DWORD ? 0x10 : v->type == REG_MULTI_SZ ? 0x20 : v->type == REG_QWORD ? 0x40 : 0;
-            Val tmp = *v; u16 *own = NULL;
-            if ((fl & 0xFFFF) && !(fl & bit)) rc = 1630; // ERROR_UNSUPPORTED_TYPE
-            else {
-                if (is_text(v->type) && (v->size < 2 || ((u16 *)v->data)[v->size / 2 - 1])) { own = calloc(v->size / 2 + 1, 2); memcpy(own, v->data, v->size & ~1u); tmp.data = (u8 *)own; tmp.size = (v->size & ~1u) + 2; } // hàm này hứa chuỗi luôn kết thúc bằng 0
-                if (v->type == REG_EXPAND_SZ && !(fl & 0x10000000)) { char *a = w2a_dup((u16 *)tmp.data, (i64)wnlen((u16 *)tmp.data, tmp.size / 2)), *e = env_expand(a); free(own); own = a2w_dup(e); tmp.data = (u8 *)own; tmp.size = (u32)(wlen(own) + 1) * 2; tmp.type = REG_SZ; free(a); free(e); }
-                rc = val_out(&tmp, P(u32, 4), P(void, 5), P(u32, 6), w); free(own);
+// RegGetValue reports an upper bound on a sizing call for raw strings. Once
+// the data fits, count only the terminator actually missing in the value.
+static u32 reg_get_out(const Val *v, u32 flags, u32 *type, u8 *out, u32 *cb, bool w) {
+    u32 cap = out ? *cb : 0, unit = w ? 2 : 1;
+    bool expand = v->type == REG_EXPAND_SZ && !(flags & 0x10000000);
+    Val tmp = *v;
+    if (expand) {
+        char *a = w2a_dup((u16 *)v->data, (i64)wnlen((u16 *)v->data, v->size / 2));
+        char *e = a ? env_expand(a) : NULL;
+        free(a);
+        if (!e) return E_MEMORY;
+        tmp.data = (u8 *)a2w_dup(e);
+        free(e);
+        if (!tmp.data) return E_MEMORY;
+        tmp.size = (u32)(wlen((u16 *)tmp.data) + 1) * 2;
+        tmp.type = REG_SZ;
+    } else if (is_text(tmp.type)) tmp.size &= ~1u;
+    u32 rc = val_out(&tmp, type, out, cb, w);
+    if (expand) free(tmp.data);
+    else if (is_text(tmp.type) && cb) {
+        bool multi = tmp.type == REG_MULTI_SZ;
+        if (!out || rc == E_MOREDATA) *cb += unit * (multi ? 2 : 1);
+        else if (!rc) {
+            const u16 *s = (const u16 *)tmp.data;
+            u32 count = tmp.size / 2;
+            if (!count || s[count-1] || (multi && (count < 2 || s[count-2]))) {
+                if (cap - *cb < unit) rc = E_MOREDATA;
+                else memset(out + *cb, 0, unit);
+                *cb += unit;
             }
         }
     }
+    u32 bit = tmp.type == 0 ? 1 : tmp.type == REG_SZ ? 2 : tmp.type == REG_EXPAND_SZ ? 4 :
+              tmp.type == REG_BINARY ? 8 : tmp.type == REG_DWORD ? 0x10 : tmp.type == REG_MULTI_SZ ? 0x20 :
+              tmp.type == REG_QWORD ? 0x40 : 0;
+    u32 mask = flags & 0xffff;
+    if (mask != 0xffff && !(mask & bit)) return 1630; // ERROR_UNSUPPORTED_TYPE
+    // RRF_RT_DWORD / QWORD accept short binary values. Check the stored
+    // length even on size probes and before returning ERROR_MORE_DATA.
+    if (tmp.type == REG_BINARY && ((mask == 0x18 && tmp.size > 4) ||
+                                   (mask == 0x48 && tmp.size > 8))) return 1629; // ERROR_DATATYPE_MISMATCH
+    return rc;
+}
+AW(RegGetValue) {
+    u32 flags = U32(3), *type = P(u32, 4), *cb = P(u32, 6);
+    u8 *out = P(u8, 5);
+    if (out && !cb) return E_PARAM;
+    u32 cap = out ? *cb : 0;
+    if (!(flags & 0xffff) || (flags & 0x30000) == 0x30000) {
+        if ((flags & 0x20000000) && cap) memset(out, 0, cap);
+        return E_PARAM;
+    }
+    STR(p, 1); STR(n, 2); char wow[PMAX]; reg_fonts(p); REG_BEGIN(k, arg(c, 0));
+    if (!rc) {
+        Key *t = walk2(k, &alt, wow_path(k, p, (flags >> 8) & 0x300, wow, sizeof wow));
+        Val *v = t ? find2(t, alt, n) : NULL;
+        if (!v) {
+            if (t && type) *type = 0;
+            rc = E_NOFILE;
+        } else rc = reg_get_out(v, flags, type, out, cb, w);
+    }
+    // RRF_ZEROONFAILURE always uses the original capacity, never the larger required size.
+    if (rc && (flags & 0x20000000) && cap) memset(out, 0, cap);
     REG_END();
 }
 static u32 reg_store(Key *k, const char *name, u32 type, const void *data, u32 size, bool w) {
@@ -700,7 +802,7 @@ AW(RegDeleteKeyTransacted) { return reg_delete(c, w, false, U32(2)); }
 AW(RegDeleteTree) { return reg_delete(c, w, true, 0); }
 static u32 name_put(void *o, u32 *cch, const char *s, bool w) { u32 n = (u32)(w ? a2w(s, -1, NULL, 0) : strlen(s)); if (*cch <= n) return E_MOREDATA; str_out(o, *cch, s, w); *cch = n; return 0; }
 static Key *nth_key(Key *k, Key *alt, u32 i) { Key *t = k->child; for (; t && i; t = t->next) i--; if (t || !alt) return t; for (t = alt->child; t; t = t->next) if (!key_child(k, t->name, strlen(t->name)) && !i--) return t; return NULL; }
-static Val *nth_val(Key *k, Key *alt, u32 i) { Val *v = k->vals; for (; v && i; v = v->next) i--; if (v || !alt) return v; for (v = alt->vals; v; v = v->next) if (!val_find(k, v->name) && !i--) return v; return NULL; }
+static Val *nth_val(Key *k, Key *alt, u32 i) { display_defaults(k); Val *v = k->vals; for (; v && i; v = v->next) i--; if (v || !alt) return v; for (v = alt->vals; v; v = v->next) if (!val_find(k, v->name) && !i--) return v; return NULL; }
 AW(RegEnumKeyEx) {
     REG_BEGIN(k, arg(c, 0));
     if (!rc) { Key *t = nth_key(k, alt, U32(1)); rc = t ? name_put(P(void, 2), P(u32, 3), t->name, w) : E_NOMOREITEMS; if (!rc) { ft_put(P(FT, 7), t->time); if (P(void, 5) && P(u32, 6) && *P(u32, 6)) { if (w) *P(u16, 5) = 0; else *P(char, 5) = 0; } if (P(u32, 6)) *P(u32, 6) = 0; } }
@@ -708,13 +810,41 @@ AW(RegEnumKeyEx) {
 }
 AW(RegEnumKey) { REG_BEGIN(k, arg(c, 0)); u32 n = U32(3); if (!rc) { Key *t = nth_key(k, alt, U32(1)); rc = t ? name_put(P(void, 2), &n, t->name, w) : E_NOMOREITEMS; } REG_END(); }
 AW(RegEnumValue) {
+    void *name = P(void, 2), *data = P(void, 6);
+    u32 *cch = P(u32, 3), *type = P(u32, 5), *cb = P(u32, 7);
+    if (arg(c, 4) || !cch || (data && !cb)) return E_PARAM;
     REG_BEGIN(k, arg(c, 0));
-    if (!rc) { Val *v = nth_val(k, alt, U32(1)); rc = v ? name_put(P(void, 2), P(u32, 3), v->name, w) : E_NOMOREITEMS; if (!rc) rc = val_out(v, P(u32, 5), P(void, 6), P(u32, 7), w); }
+    if (!rc) {
+        Val *v = nth_val(k, alt, U32(1));
+        if (!v) {
+            if (w && type) *type = 0;
+            rc = E_NOMOREITEMS;
+        }
+        else if (w) {
+            // W can return the complete name even if the data buffer is short.
+            rc = name_put(name, cch, v->name, true);
+            u32 status = val_out(v, type, rc ? NULL : data, cb, true);
+            if (!rc) rc = status;
+        } else {
+            // A reports the converted size on either overflow. An exact name
+            // fit without room for NUL returns data and a terminated prefix.
+            size_t len = strlen(v->name);
+            rc = val_out(v, type, *cch < len ? NULL : data, cb, false);
+            if (!rc && *cch <= len) {
+                if (name && len && *cch == len) {
+                    memcpy(name, v->name, len - 1);
+                    ((char *)name)[len - 1] = 0;
+                }
+                rc = E_MOREDATA;
+            } else if (!rc) rc = name_put(name, cch, v->name, false);
+        }
+    }
     REG_END();
 }
 typedef struct { u32 keys, key_len, vals, val_len, data_len; } KeyInfo;
 static KeyInfo key_info(Key *k, Key *alt) {
     KeyInfo o = { 0 }; u32 n; Key *t; Val *v;
+    o.data_len = alt && alt->max_data > k->max_data ? alt->max_data : k->max_data;
     for (; (t = nth_key(k, alt, o.keys)); o.keys++) if ((n = (u32)a2w(t->name, -1, NULL, 0)) > o.key_len) o.key_len = n;
     for (; (v = nth_val(k, alt, o.vals)); o.vals++) { if ((n = (u32)a2w(v->name, -1, NULL, 0)) > o.val_len) o.val_len = n; if (v->size > o.data_len) o.data_len = v->size; }
     return o;
@@ -724,7 +854,8 @@ AW(RegQueryInfoKey) {
     if (!rc) {
         KeyInfo i = key_info(k, alt);
         if (P(void, 1) && P(u32, 2) && *P(u32, 2)) { if (w) *P(u16, 1) = 0; else *P(char, 1) = 0; *P(u32, 2) = 0; }
-        const u32 out[] = { i.keys, i.key_len, 0, i.vals, i.val_len, w ? i.data_len : i.data_len * 2, 0 };
+        // Both A and W report the maximum stored byte count, including UTF-16 strings.
+        const u32 out[] = { i.keys, i.key_len, 0, i.vals, i.val_len, i.data_len, 0 };
         for (int n = 0; n < 7; n++) if (P(u32, 4 + n)) *P(u32, 4 + n) = out[n];
         ft_put(P(FT, 11), k->time);
     }

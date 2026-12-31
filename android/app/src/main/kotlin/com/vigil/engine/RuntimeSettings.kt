@@ -1,5 +1,6 @@
 package com.vigil.engine
 
+import android.app.Activity
 import android.content.res.ColorStateList
 import android.graphics.Typeface
 import android.view.Gravity
@@ -9,7 +10,9 @@ import android.widget.RadioButton
 import android.widget.RadioGroup
 import android.widget.Switch
 import android.widget.TextView
+import android.widget.Toast
 import java.io.File
+import java.io.IOException
 
 /** Only the settings sheet reads preferences. Launch resolves the selected profile separately. */
 internal class RuntimeSettings(private val list: LinearLayout, private val game: File?) {
@@ -22,6 +25,36 @@ internal class RuntimeSettings(private val list: LinearLayout, private val game:
         setTextColor(if (heading) Look.TEXT else Look.DIM)
         if (heading) typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         setPadding(dp(4), dp(8), dp(4), dp(8))
+    }
+
+    private fun resolution(exe: File) {
+        val activity = c as? Activity ?: return
+        val profile = GameResolution(c.filesDir, exe)
+        val title = t("Độ phân giải gốc", "Base resolution")
+        val choices = listOf(t("Theo máy PC", "Use PC settings")) + Store.SIZES.map { it.substringAfter('x') + "p" }
+        var current = Store.SIZES.indexOf(profile.read()) + 1
+        fun caption() = "$title  ·  ${choices[current]}  ›"
+        list.addView(label(caption(), true).apply {
+            minHeight = dp(48)
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+            setTextColor(Look.TEAL)
+            background = Look.press(dp(12).toFloat(), Look.round(0x14FFFFFF, dp(12).toFloat()))
+            setOnClickListener {
+                GlassDialog(activity).setTitle(title).setSingleChoiceItems(choices.toTypedArray(), current) { dialog, index ->
+                    dialog.dismiss()
+                    if (index != current) try {
+                        profile.save(Store.SIZES.getOrNull(index - 1))
+                        current = index
+                        text = caption()
+                    } catch (e: IOException) {
+                        Toast.makeText(c, e.userText(), Toast.LENGTH_LONG).show()
+                    }
+                }.show()
+            }
+        }, LinearLayout.LayoutParams(-1, -2))
+        list.addView(label(t("Chỉ áp dụng khi mở game toàn màn hình. Khung hình và Vigil Optics vẫn theo máy PC.",
+            "Only applies when opening this game in full screen. Picture shape and Vigil Optics still follow the PC settings.")))
     }
 
     fun show() {
@@ -81,7 +114,7 @@ internal class RuntimeSettings(private val list: LinearLayout, private val game:
                     if (key == mode) Look.round(0x202FD5BC, dp(12).toFloat()) else null)
             }
             note.text = when (mode) {
-                "inherit" -> t("Game sẽ dùng cài đặt hiện tại của máy PC.", "This game follows your PC settings.")
+                "inherit" -> t("Game dùng chế độ trình điều khiển của máy PC.", "This game uses the PC driver mode.")
                 "standard" -> t("Tắt các thành phần nâng cao để giảm tải.", "Leave advanced components off to reduce overhead.")
                 "full" -> t("Bật dịch vụ Windows, driver phần mềm, HID và chia sẻ giữa các tiến trình. Một số driver nhân chưa được hỗ trợ.",
                     "Enable Windows services, software drivers, HID and process sharing. Some kernel drivers remain unsupported.")
@@ -130,6 +163,7 @@ internal class RuntimeSettings(private val list: LinearLayout, private val game:
         list.addView(note)
         list.addView(advanced)
         game?.let { exe ->
+            resolution(exe)
             val scan = RuntimeProfiles.last(c, exe)
             if (scan != null && scan.optInt("drivers") > 0) {
                 val count = scan.optInt("drivers")

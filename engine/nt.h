@@ -67,7 +67,7 @@ extern Module *modules, *main_module;
 void history_start(void);
 void history_dump(const char *why, u32 code);
 void history_graphics(const char *event, u32 code);
-void history_missing(const char *name, u32 error, u32 disposition);
+void history_missing(const char *name, u32 error, u32 disposition, const char *reason);
 void history_exception_site(const char *phase, u32 tid, u32 code, u64 pc);
 Module *module_find(const char *name);              // đã nạp chưa; nhận có hoặc không có đuôi .dll
 Module *module_at(u64 addr);                        // module chứa địa chỉ

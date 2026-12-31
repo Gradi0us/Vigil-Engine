@@ -13,7 +13,11 @@ import java.io.File
 import java.util.concurrent.CancellationException
 import kotlin.concurrent.thread
 
-internal class LibraryUi(private val a: DesktopActivity, private val refresh: () -> Unit) {
+internal class LibraryUi(
+    private val a: Activity,
+    private val loadCover: (Program) -> Unit,
+    private val refresh: () -> Unit
+) {
     private companion object {
         const val TREE = 40
         const val EXE = 41
@@ -21,6 +25,7 @@ internal class LibraryUi(private val a: DesktopActivity, private val refresh: ()
         const val IMPORT = 43
     }
     private var folder = 0
+    private var saveDrive = GameDrive(0)
     private var changing: Program? = null
     private var job: Core.Job? = null
     private var progress: GlassDialog? = null
@@ -30,6 +35,7 @@ internal class LibraryUi(private val a: DesktopActivity, private val refresh: ()
 
     fun save(out: Bundle) {
         out.putInt("saveFolder", folder)
+        out.putInt("saveDrive", saveDrive.slot)
         changing?.let {
             out.putString("changing", it.exe.path)
             out.putString("title", it.name)
@@ -38,6 +44,7 @@ internal class LibraryUi(private val a: DesktopActivity, private val refresh: ()
     }
     fun restore(state: Bundle?) {
         folder = state?.getInt("saveFolder") ?: 0
+        saveDrive = GameDrive(state?.getInt("saveDrive") ?: 0)
         state?.getString("changing")?.let {
             changing = Program(state.getString("title").orEmpty(), File(it), state.getStringArray("arguments").orEmpty().toList())
         }
@@ -95,7 +102,7 @@ internal class LibraryUi(private val a: DesktopActivity, private val refresh: ()
             TREE -> Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
             EXPORT -> Intent(Intent.ACTION_CREATE_DOCUMENT).setType("application/octet-stream")
                 .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE,
-                    Saves.folders[folder].substringAfterLast('/') + "-" + Store.stamp() + ".vsave")
+                    "PC" + saveDrive.slot + "-" + Saves.folders[folder].substringAfterLast('/') + "-" + Store.stamp() + ".vsave")
             else -> Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
         }
         try { a.startActivityForResult(intent, code) }
@@ -103,11 +110,20 @@ internal class LibraryUi(private val a: DesktopActivity, private val refresh: ()
     }
 
     fun storage(importing: Boolean) {
+        val drives = GameDrive.SLOTS.map { GameDrive(it) }
+        dialog().setTitle(t("Chọn môi trường lưu game", "Choose the PC for saves"))
+            .setItems(drives.map { it.title() }.toTypedArray()) { _, index ->
+                saveDrive = drives[index]
+                chooseFolder(importing)
+            }.show()
+    }
+
+    private fun chooseFolder(importing: Boolean) {
         dialog().setTitle(t("Thư mục trong C:\\Users\\vigil", "Folder in C:\\Users\\vigil"))
             .setItems(Saves.folders.toTypedArray()) { _, pos ->
                 folder = pos
                 if (!importing) pick(EXPORT)
-                else dialog().setTitle(Saves.folders[pos]).setMessage(t(
+                else dialog().setTitle(saveDrive.title() + " · " + Saves.folders[pos]).setMessage(t(
                     "Đóng game trước khi nhập. Toàn bộ thư mục này sẽ được thay bằng nội dung gói. Bản cũ được giữ cạnh thư mục đích (.bak-…).",
                     "Close games first. The archive replaces this entire folder. The previous folder is kept beside the destination (.bak-…)."))
                     .setPositiveButton(t("Chọn .vsave", "Select .vsave")) { _, _ -> pick(IMPORT) }
@@ -133,10 +149,11 @@ internal class LibraryUi(private val a: DesktopActivity, private val refresh: ()
     fun result(code: Int, uri: Uri) {
         if (code == IMPORT || code == EXPORT) {
             val index = folder
+            val drive = saveDrive
             work(t("Đang xử lý save…", "Processing saves…"), { task ->
-                if (!(a.deskIdle() && a.getSystemService(android.app.ActivityManager::class.java)
+                if (!((a as? DesktopActivity)?.deskIdle() == true && a.getSystemService(android.app.ActivityManager::class.java)
                     .runningAppProcesses.orEmpty().none { it.processName == a.packageName + ":engine" })) throw UserFailure(t("Hãy đóng game trước", "Close running games first"))
-                Saves.run(a, uri, index, code == IMPORT, task)?.relativeTo(Store.root(a).canonicalFile)
+                Saves.run(a, uri, index, code == IMPORT, task, drive)?.relativeTo(drive.path(a.filesDir))
             }) { backup ->
                 tell(if (backup != null) t("Bản cũ tại C:/", "Previous saves at C:/") + backup
                     else t("Đã hoàn tất", "Done"))
@@ -170,10 +187,25 @@ internal class LibraryUi(private val a: DesktopActivity, private val refresh: ()
     }
 
     private fun askCopy(uri: Uri, old: Program?, path: String?) {
-        dialog().setTitle(t("Chép vào ứng dụng?", "Copy into the app?")).setMessage(
-            if (path != null) t("Không đọc trực tiếp được. Chép toàn bộ thư mục, có thể tốn nhiều dung lượng.", "Direct access unavailable. Copying the entire folder may use significant storage.")
-            else t("Chỉ chép EXE. Nếu game cần tệp đi kèm, hãy chọn cả thư mục.", "Only the EXE will be copied. Select the folder instead if other files are needed."))
-            .setNegativeButton(cancel, null).setPositiveButton(t("Chép", "Copy")) { _, _ -> copy(uri, old, path, false) }.show()
+        if (path == null) {
+            // Some vendor file pickers only grant the EXE. Keep its siblings
+            // available by letting the user choose the game tree directly.
+            dialog().setTitle(t("Chọn thư mục game", "Choose game folder"))
+                .setMessage(t("Trình chọn tệp chỉ cho phép đọc EXE. Chọn thư mục chứa game để dùng cả dữ liệu đi kèm.",
+                    "The picker only provided the EXE. Choose its game folder to include the other files."))
+                .setNegativeButton(cancel, null)
+                .setNeutralButton(t("Chép EXE", "Copy EXE")) { _, _ -> copy(uri, old, null, false) }
+                .setPositiveButton(t("Chọn thư mục", "Choose folder")) { _, _ ->
+                    changing = old
+                    pick(TREE)
+                }.show()
+            return
+        }
+        dialog().setTitle(t("Chép vào ứng dụng?", "Copy into the app?"))
+            .setMessage(t("Không đọc trực tiếp được. Chép toàn bộ thư mục có thể tốn nhiều dung lượng.",
+                "Direct access unavailable. Copying the entire folder may use significant storage."))
+            .setNegativeButton(cancel, null)
+            .setPositiveButton(t("Chép", "Copy")) { _, _ -> copy(uri, old, path, false) }.show()
     }
 
     private fun copy(uri: Uri, old: Program?, path: String?, small: Boolean) {
@@ -281,7 +313,7 @@ internal class LibraryUi(private val a: DesktopActivity, private val refresh: ()
             refresh()
             if (p != null) {
                 tell(t("Đã lưu vào kho · ", "Saved to library · ") + p.name)
-                a.loadCover(p)
+                loadCover(p)
             }
         }
     }

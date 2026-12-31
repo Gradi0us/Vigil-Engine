@@ -27,6 +27,30 @@ fn read(f: &File, mut at: u64, mut b: &mut [u8]) -> R<()> {
     }
     Ok(())
 }
+// Import descriptors and DLL names are two independent streams. Keep their
+// read-ahead buffers local to this pass so interleaving them never evicts
+// the descriptor table, and never retain data across files or scans.
+struct Window {
+    bytes: [u8; 2048],
+    start: u64,
+    end: u64,
+}
+impl Window {
+    fn new() -> Self {
+        Self { bytes: [0; 2048], start: 0, end: 0 }
+    }
+    fn get(&mut self, pe: &Pe, off: u64, n: usize) -> R<&[u8]> {
+        ensure(n <= self.bytes.len() && off <= pe.len && n as u64 <= pe.len - off)?;
+        if off < self.start || off + n as u64 > self.end {
+            let size = (pe.len - off).min(self.bytes.len() as u64) as usize;
+            read(pe.f, off, &mut self.bytes[..size])?;
+            self.start = off;
+            self.end = off + size as u64;
+        }
+        let i = (off - self.start) as usize;
+        Ok(&self.bytes[i..i + n])
+    }
+}
 pub struct Pe<'a> {
     f: &'a File,
     pub job: &'a Job,
@@ -113,26 +137,44 @@ impl<'a> Pe<'a> {
         read(self.f, off, &mut v)?;
         Ok(v)
     }
-    pub fn imports(&self) -> R<Vec<String>> {
-        self.import_names(false)
+    pub fn imports_graphics(&self) -> R<bool> {
+        let mut graphics = false;
+        // Even after a match, validate the remainder and the terminator.
+        self.visit_imports(false, |name| {
+            if !graphics {
+                graphics = [
+                    "d3d8.dll", "d3d9.dll", "d3d10.dll", "d3d11.dll", "d3d12.dll",
+                    "dxgi.dll", "opengl32.dll", "vulkan-1.dll",
+                ].iter().any(|dll| name.eq_ignore_ascii_case(dll));
+            }
+        })?;
+        Ok(graphics)
     }
     fn import_names(&self, delayed: bool) -> R<Vec<String>> {
+        let mut out = vec![];
+        self.visit_imports(delayed, |name| out.push(name.to_owned()))?;
+        Ok(out)
+    }
+    fn visit_imports(&self, delayed: bool, mut visit: impl FnMut(&str)) -> R<()> {
         let (base, len) = self.dirs[if delayed { 13 } else { 1 }];
         let stride = if delayed { 32 } else { 20 };
-        let mut out = vec![];
         if base == 0 {
-            return Ok(out);
+            return Ok(());
         }
+        let mut descriptors = Window::new();
+        let mut names = Window::new();
         let mut total = 0;
-        for i in 0..=(len / stride).min(512).saturating_sub(1) {
-            ensure(len >= stride)?;
-            let b = self.bytes(base.checked_add(i * stride).ok_or(BAD)?, stride as usize)?;
+        ensure(len >= stride)?;
+        for i in 0..(len / stride).min(512) {
+            self.job.check()?;
+            let off = self.offset(base.checked_add(i * stride).ok_or(BAD)?, stride as usize)?;
+            let b = descriptors.get(self, off, stride as usize)?;
             if b.iter().all(|&x| x == 0) {
-                return Ok(out);
+                return Ok(());
             }
-            let mut r = long(&b, if delayed { 4 } else { 12 })?;
+            let mut r = long(b, if delayed { 4 } else { 12 })?;
             if delayed {
-                let attrs = long(&b, 0)?;
+                let attrs = long(b, 0)?;
                 ensure(attrs <= 1)?;
                 if attrs == 0 {
                     r = (r as u64).checked_sub(self.image_base).ok_or(BAD)?
@@ -142,16 +184,16 @@ impl<'a> Pe<'a> {
             ensure(r != 0)?;
             let off = self.offset(r, 1)?;
             let n = (self.len - off).min(256) as usize;
-            let mut buf = [0; 256];
-            read(self.f, off, &mut buf[..n])?;
-            let k = buf[..n].iter().position(|&x| x == 0).ok_or(BAD)?;
-            self.offset(r, k + 1)?;
+            let buf = names.get(self, off, n)?;
+            let k = buf.iter().position(|&x| x == 0).ok_or(BAD)?;
+            // The full name must map to the same bytes as its first character.
+            ensure(self.offset(r, k + 1)? == off)?;
             ensure(k > 0 && buf[..k].iter().all(|x| x.is_ascii_graphic() || *x == 32))?;
             total += k;
             if total > 32768 {
                 return Err(LIMIT);
             }
-            out.push(String::from_utf8(buf[..k].to_vec()).map_err(|_| BAD)?)
+            visit(std::str::from_utf8(&buf[..k]).map_err(|_| BAD)?);
         }
         Err(LIMIT)
     }
@@ -214,12 +256,15 @@ impl<'a> Pe<'a> {
     }
     pub fn info(&self, name: &str) -> R<String> {
         let imports = self
-            .imports()?
+            .import_names(false)?
             .into_iter()
             .map(|x| quote(&x))
             .collect::<Vec<_>>()
             .join(",");
-        let delayed = match self.import_names(true) {
+        let delayed = self.import_names(true);
+        // Optional delay-import diagnostics must never hide job cancellation.
+        self.job.check()?;
+        let delayed = match delayed {
             Ok(v) if v.is_empty() => String::new(),
             Ok(v) => format!(r#","delayed":[{}]"#, v.iter().map(|x| quote(x)).collect::<Vec<_>>().join(",")),
             Err(_) => r#","invalidDelayImports":true"#.to_owned(),

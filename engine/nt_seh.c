@@ -86,6 +86,7 @@ static void ctx_extend(Cpu *c, XCtx *x) { // thêm phần AVX vào CONTEXT đã 
     memset(&x->x, 0, sizeof x->x); x->x.mask = 4; x->x.compact = 1ull << 63 | 4; memcpy(x->x.high, c->yh, sizeof c->yh);
 }
 static XArea *ctx_xarea(const Ctx *x) { // vùng AVX của một CONTEXT do chương trình hay engine dựng, NULL nếu không có
+    if (!cpu_avx) return NULL;
     const CtxEx *e = (const CtxEx *)(x + 1);
     return (x->flags & (0x100000 | HAS_XSTATE)) == (0x100000 | HAS_XSTATE) && e->xstate.len >= sizeof(XArea) ? (XArea *)((u8 *)e + e->xstate.off) : NULL;
 }
@@ -906,7 +907,12 @@ API(SetXStateFeaturesMask) {
 API(CopyContext) { // (đích, cờ, nguồn)
     Ctx *d = P(Ctx, 0), *s = P(Ctx, 2); u32 f = U32(1); XArea *a = ctx_xarea(d), *b = ctx_xarea(s);
     ctx_parts(d, s, f & s->flags);
-    if (f & HAS_XSTATE) { if (!a) { set_err(c, 87); return 0; } a->mask = b ? b->mask : 0; if (b) memcpy(a->high, b->high, sizeof a->high); }
+    if (f & HAS_XSTATE) {
+        if (!a) { set_err(c, 87); return 0; }
+        a->mask = b ? b->mask & 4 : 0;
+        if (a->mask) memmove(a->high, b->high, sizeof a->high);
+        else memset(a->high, 0, sizeof a->high);
+    }
     return 1;
 }
 

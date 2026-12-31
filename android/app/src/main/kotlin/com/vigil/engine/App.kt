@@ -11,7 +11,8 @@ open class App : Application() {
         super.attachBaseContext(base)
         Look.initLanguage(base)
         if (android.os.Build.VERSION.SDK_INT < 29) return
-        if (getProcessName() == packageName || getProcessName().endsWith(":desk")) {
+        // PC runs its desktop in :desk. The PC reporting process never opens saves.
+        if ((getProcessName() == packageName && packageName != "com.vigil.pc") || getProcessName().endsWith(":desk")) {
             try { Saves.recover(this) } catch (e: Exception) {
                 android.widget.Toast.makeText(this, Look.t("Lỗi kiểm tra save · ", "Save check failed · ") + e.userText(),
                     android.widget.Toast.LENGTH_LONG).show()

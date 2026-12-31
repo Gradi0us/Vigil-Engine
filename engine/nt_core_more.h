@@ -59,8 +59,8 @@ AW(EnumResourceLanguagesEx) { return w ? WIN("EnumResourceLanguagesW", arg(c, 0)
 AW(CreateFileMappingNuma) { return w ? WIN("CreateFileMappingW", arg(c, 0), arg(c, 1), U32(2), U32(3), U32(4), arg(c, 5)) : WIN("CreateFileMappingA", arg(c, 0), arg(c, 1), U32(2), U32(3), U32(4), arg(c, 5)); }
 F(QueryInterruptTimePrecise) { *P(u64, 0) = tick_100ns(); return 0; }
 F(QueryUnbiasedInterruptTimePrecise) { *P(u64, 0) = mono_100ns(); return 0; }
-F(SystemTimeToTzSpecificLocalTimeEx) { return WIN("SystemTimeToTzSpecificLocalTime", arg(c, 0), arg(c, 1), arg(c, 2)); } // DYNAMIC_TIME_ZONE_INFORMATION bắt đầu bằng TIME_ZONE_INFORMATION
-F(TzSpecificLocalTimeToSystemTimeEx) { return WIN("TzSpecificLocalTimeToSystemTime", arg(c, 0), arg(c, 1), arg(c, 2)); }
+F(SystemTimeToTzSpecificLocalTimeEx) { return st_shift(c, 1, true); }
+F(TzSpecificLocalTimeToSystemTimeEx) { return st_shift(c, -1, true); }
 F(GetMachineTypeAttributes) { *P(u32, 1) = U32(0) == 0x8664 ? 1 : 0; return 0; }
 AW(SetEnvironmentStrings) { // khối "tên=trị\0...\0\0" thay toàn bộ môi trường
     char **v = NULL; int n = 0; const u8 *p = P(u8, 0); if (!p) return fail(c, E_PARAM); for (;;) { size_t k = glen(p, w); if (!k) break; v = realloc(v, (size_t)(n + 1) * sizeof *v); v[n++] = w ? w2a_dup((const u16 *)(const void *)p, -1) : strdup((const char *)p); p += (k + 1) * (w ? 2 : 1); } env_replace(v, n); return 1; }
@@ -96,8 +96,9 @@ F(NtCreateSemaphore) { u16 *n; i32 a = I32(3), b = I32(4); if (b <= 0 || a < 0 |
 F(NtOpenMutant) { u16 *n; wide_name(arg(c, 2), &n); if (!n) return NTS_PARAM; u64 h = WIN("OpenMutexW", U32(1), 0, (u64)n); free(n); if (!h) return 0xC0000034u; *P(u64, 0) = h; return 0; }
 F(NtOpenSemaphore) { u16 *n; wide_name(arg(c, 2), &n); if (!n) return NTS_PARAM; u64 h = WIN("OpenSemaphoreW", U32(1), 0, (u64)n); free(n); if (!h) return 0xC0000034u; *P(u64, 0) = h; return 0; }
 F(NtCreateTimer) { u16 *n; wide_name(arg(c, 2), &n); u64 h = WIN("CreateWaitableTimerW", 0, U32(3) == 0, (u64)n); free(n); if (!h) return to_status(get_err(c)); *P(u64, 0) = h; return 0; } // 0: NotificationTimer, bật rồi giữ nguyên
-F(NtSetTimer) { if (P(u8, 6)) *P(u8, 6) = 0; return WIN("SetWaitableTimer", arg(c, 0), arg(c, 1), U32(5), arg(c, 2), arg(c, 3), U32(4) & 0xff) ? 0 : to_status(get_err(c)); }
-F(NtCancelTimer) { if (P(u8, 1)) *P(u8, 1) = 0; return WIN("CancelWaitableTimer", arg(c, 0)) ? 0 : to_status(get_err(c)); }
+extern u64 vg_timer_change(Cpu *, bool);
+F(NtSetTimer) { return vg_timer_change(c,false) ? 0 : to_status(get_err(c)); }
+F(NtCancelTimer) { return vg_timer_change(c,true) ? 0 : to_status(get_err(c)); }
 F(NtGetContextThread) { return WIN("GetThreadContext", arg(c, 0), arg(c, 1)) ? 0 : to_status(get_err(c)); }
 F(NtSetContextThread) { return WIN("SetThreadContext", arg(c, 0), arg(c, 1)) ? 0 : to_status(get_err(c)); }
 F(NtSignalAndWaitForSingleObject) { const i64 *t = P(i64, 3); u32 ms = !t ? ~0u : *t >= 0 ? 0 : (u32)((-*t + 9999) / 10000), r = (u32)WIN("SignalObjectAndWait", arg(c, 0), arg(c, 1), ms, U32(2) & 0xff); return r == ~0u ? to_status(get_err(c)) : r == 258 ? 0x102 : r; }

@@ -33,8 +33,9 @@ F(GetRTTAndHopCount) { return 0; } ERR(GetOwnerModuleFromTcpEntry, E_NF) ERR(Get
 static u64 tcp_v2(Cpu *c, u32 af, u32 rec, u32 pid_at) { u32 *n = P(u32, 1), need = 0, e; (void)pid_at; if (!n) return E_PARAM; e = (u32)CALL("iphlpapi", "GetExtendedTcpTable", 0, (u64)&need, U32(2), af, 5, 0); if (e != E_SMALL && e) return e; u8 *t = calloc(1, need + 64), *o = P(u8, 0); need += 64; if ((e = (u32)CALL("iphlpapi", "GetExtendedTcpTable", (u64)t, (u64)&need, U32(2), af, 5, 0))) { free(t); return e; } u32 k = *(u32 *)t, src = af == 2 ? 24 : 56, z = 4 + k * rec; if (!o || *n < z) { *n = z; free(t); return E_SMALL; } *n = z; *(u32 *)o = k; for (u32 i = 0; i < k; i++) { u8 *s = t + 4 + i * src, *d = o + 4 + i * rec; memset(d, 0, rec); if (af == 2) memcpy(d, s, 24); else { memcpy(d, s, 16); memcpy(d + 16, s + 16, 4); memcpy(d + 20, s + 20, 4); memcpy(d + 24, s + 24, 16); memcpy(d + 40, s + 40, 4); memcpy(d + 44, s + 44, 4); memcpy(d + 48, s + 48, 4); memcpy(d + 52, s + 52, 4); } } free(t); return 0; }
 F(GetTcpTable2) { return tcp_v2(c, 2, 28, 20); } F(GetTcp6Table2) { return tcp_v2(c, 23, 60, 52); }
 F(GetUdp6Table) { u32 *n = P(u32, 1); if (!n) return E_PARAM; return CALL("iphlpapi", "GetExtendedUdpTable", arg(c, 0), arg(c, 1), U32(2), 23, 0, 0); }
-F(CreateSortedAddressPairs) { // SOCKADDR_IN6 28 byte; ghép mỗi đích với nguồn rỗng, giữ thứ tự của DNS
-    u32 n = U32(3); if (!arg(c, 2) || !n || n > 500 || !arg(c, 5) || !arg(c, 6)) return E_PARAM; u8 *b = proc_alloc(n * (16 + 56ull), true); if (!b) return 8; for (u32 i = 0; i < n; i++) { u8 *s = b + n * 16ull + i * 56ull, *d = s + 28; memcpy(d, P(u8, 2) + 28ull * i, 28); *(u16 *)s = 23; ((u64 *)b)[2 * i] = (u64)s; ((u64 *)b)[2 * i + 1] = (u64)d; } *P(u64, 5) = (u64)b; *P(u32, 6) = n; return 0;
+F(CreateSortedAddressPairs) {
+    if (arg(c, 0) || U32(1)) return E_PARAM; // explicit source lists are reserved
+    return net_address_pairs(P(u8, 2), U32(3), P(u64, 5), P(u32, 6));
 }
 static u64 icmp_replies(Cpu *c, u32 min) { if (!arg(c, 0) || U32(1) < min) return fail(c, E_PARAM); return *P(u32, 0) || min == 40 ? 1 : fail(c, 11010); } F(IcmpParseReplies) { return icmp_replies(c, 40); } F(Icmp6ParseReplies) { return icmp_replies(c, 36); }
 F(ParseNetworkString) { // (chữ, loại nhận, *thông tin, *cổng, *độ dài tiền tố)

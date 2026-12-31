@@ -176,7 +176,14 @@ static _Noreturn void run_child(int fd) {
     run(b.exe, false, b.tso);
 }
 
+#ifdef VIGIL_QA_USB
+int qa_usb_mount(const char *exe);
+#endif
 int main(int argc, char **argv) {
+#ifdef VIGIL_QA_USB
+    if (argc == 3 && !strcmp(argv[1], "--start") && qa_usb_mount(NULL))
+        die("USB test volume unavailable");
+#endif
     bool check = false, force_tso = false;
     int i = 1;
     if (argc == 3 && !strcmp(argv[1], "--start")) run_child(atoi(argv[2]));
@@ -203,6 +210,9 @@ int main(int argc, char **argv) {
     }
     char exe[4096], win[1100];
     if (!realpath(argv[i], exe)) die("không mở được %s", argv[i]);
+#ifdef VIGIL_QA_USB
+    if (qa_usb_mount(argv[i])) die("USB test volume unavailable");
+#endif
     opt_init();
     opt_begin(exe);
     begin();

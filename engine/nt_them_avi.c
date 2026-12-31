@@ -237,13 +237,12 @@ F(AVIStreamRead) {
 }
 
 // Các đoạn delta RLE giữ lại điểm ảnh của khung trước.
-static bool unpack(Frames *g,const u8 *p,size_t n,bool four) {
-    u32 w=rd32(g->dib+4),h=rd32(g->dib+8),x=0,y=0;
-    u8 *pixels=g->dib+g->header;
+static bool unpack_pixels(const u8 *p,size_t n,bool four,u32 w,u32 h,u8 *pixels,u32 stride) {
+    u32 x=0,y=0;
     while (n>=2) {
         u32 run=p[0],v=p[1];
         p+=2; n-=2;
-        if (!run && !v) { x=0; y++; continue; }
+        if (!run && !v) { if (y>=h) return false; x=0; y++; continue; }
         if (!run && v==1) return true;
         if (!run && v==2) {
             if (n<2) return false;
@@ -254,7 +253,7 @@ static bool unpack(Frames *g,const u8 *p,size_t n,bool four) {
         u32 len=run?run:v,bytes=run?0:four?(len+1)/2:len;
         bytes=(bytes+1)&~1u;
         if (bytes>n || y>=h || x>w || len>w-x) return false;
-        u8 *row=pixels+g->stride*y;
+        u8 *row=pixels+(size_t)stride*y;
         for (u32 i=0;i<len;i++,x++) {
             u8 b=run?v:p[four?i/2:i];
             if (!four) row[x]=b;
@@ -312,7 +311,8 @@ F(AVIStreamGetFrame) {
         if (b.size) {
             u8 *p=malloc(b.size);
             if (!p) return 0;
-            bool ok=fetch(g->stream->file,b.offset,p,b.size) && unpack(g,p,b.size,comp==2);
+            bool ok=fetch(g->stream->file,b.offset,p,b.size) &&
+                unpack_pixels(p,b.size,comp==2,rd32(g->dib+4),rd32(g->dib+8),dst,g->stride);
             free(p);
             if (!ok) { g->next=0; memset(dst,0,g->bytes); return 0; }
         }
@@ -391,6 +391,7 @@ F(DrawDibDraw) {
     return fn && (i32)guest_call(c,fn,13,a)>0;
 }
 F(VideoForWindowsVersion) { (void)c; return 0x010a0000; }
+#include "vfw_codec.inc"
 #define A(n) {"avifil32",#n,av_##n,NULL}
 #define D(n) {"msvfw32",#n,av_##n,NULL}
 const Api api_avi[]={
@@ -399,5 +400,6 @@ const Api api_avi[]={
     A(AVIStreamInfoA),A(AVIStreamInfoW),A(AVIStreamAddRef),A(AVIStreamRelease),A(AVIStreamLength),
     A(AVIStreamStart),A(AVIStreamReadFormat),A(AVIStreamRead),A(AVIStreamFindSample),A(AVIStreamTimeToSample),
     A(AVIStreamSampleToTime),A(AVIStreamGetFrameOpen),A(AVIStreamGetFrame),A(AVIStreamGetFrameClose),
+    D(ICInfo),D(ICOpen),D(ICClose),D(ICGetInfo),D(ICSendMessage),D(ICCompress),D(ICDecompress),
     D(DrawDibOpen),D(DrawDibClose),D(DrawDibDraw),D(DrawDibBegin),D(DrawDibEnd),D(VideoForWindowsVersion),{0}
 };

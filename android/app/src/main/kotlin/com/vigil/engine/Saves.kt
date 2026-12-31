@@ -8,12 +8,16 @@ import java.io.File
 internal object Saves {
     val folders = listOf("Saved Games", "Documents", "AppData/Roaming", "AppData/LocalLow", "AppData/Local")
 
-    private fun folder(c: Context, name: String) =
-        PrivatePath.resolve(c.filesDir, "c/Users/vigil/$name")
-
     fun recover(c: Context) {
+        for (slot in GameDrive.SLOTS) {
+            val drive = GameDrive(slot)
+            if (drive.path(c.filesDir).isDirectory) recover(c, drive)
+        }
+    }
+
+    private fun recover(c: Context, drive: GameDrive) {
         for (name in folders) {
-            val dir = folder(c, name)
+            val dir = drive.userFolder(c.filesDir, name)
             // Đích có thể tạm vắng sau khi đổi tên sang bản sao lưu.
             val marker = File(dir.path + ".restore")
             if (java.nio.file.Files.notExists(marker.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) continue
@@ -23,9 +27,9 @@ internal object Saves {
         }
     }
 
-    fun run(c: Context, uri: Uri, index: Int, importing: Boolean, job: Core.Job): File? {
+    fun run(c: Context, uri: Uri, index: Int, importing: Boolean, job: Core.Job, drive: GameDrive = GameDrive(0)): File? {
         Core.requireLoaded()
-        val dir = folder(c, folders[index])
+        val dir = drive.userFolder(c.filesDir, folders[index])
         if (importing) dir.parentFile!!.mkdirs() else if (!dir.isDirectory) throw UserFailure(Look.t("Chưa có thư mục save này để xuất.", "There is no save folder to export yet."))
         val mode = if (importing) "r" else "wt"
         return requireNotNull(c.contentResolver.openFileDescriptor(uri, mode)).use { fd ->

@@ -1,0 +1,332 @@
+{
+  "date": "2026-12-30",
+  "device": "Vivo V2502A",
+  "branch": "engine/r31-fl111",
+  "artifacts_sha256": {
+    "GH20": "e734143ebedf3fd872eed18131c5079a09ac32abfc03ee5c3ece54936d59bfc0",
+    "B6_engine": "a1b79b59be20bc3cace7604f7df195afa05e5e0df6d2819fb0ed43ba55cab0ee",
+    "B6_PC": "d92bec4899e740ac3850cc0a099da4a5b93f23f9ce7746e7d6f2044ab5f05d81"
+  },
+  "cases_exit_code": {
+    "r32_com_x64": {
+      "GH20_Vivo": 1,
+      "B6_Vivo": 0,
+      "B6_PC_native_Vivo": 0
+    },
+    "r32_com_x86": {
+      "GH20_Vivo": 1,
+      "B6_Vivo": 0,
+      "B6_PC_native_Vivo": 0
+    },
+    "r32_cpu_x64": {
+      "GH20_Vivo": 0,
+      "B6_Vivo": 0,
+      "B6_PC_native_Vivo": 0
+    },
+    "r32_cpu_x86": {
+      "GH20_Vivo": 0,
+      "B6_Vivo": 0,
+      "B6_PC_native_Vivo": 0
+    },
+    "r32_dxgi": {
+      "GH20_Vivo": 1,
+      "B6_Vivo": 0,
+      "B6_PC_native_Vivo": 0
+    },
+    "r32_fs_x64": {
+      "GH20_Vivo": 1,
+      "B6_Vivo": 0,
+      "B6_PC_native_Vivo": 0
+    },
+    "r32_fs_x86": {
+      "GH20_Vivo": 1,
+      "B6_Vivo": 0,
+      "B6_PC_native_Vivo": 0
+    },
+    "r32_opts": {
+      "GH20_Vivo": 1,
+      "B6_Vivo": 0,
+      "B6_PC_native_Vivo": 0
+    },
+    "r32_pad_x64": {
+      "GH20_Vivo": 1,
+      "B6_Vivo": 0,
+      "B6_PC_native_Vivo": 0
+    },
+    "r32_pad_x86": {
+      "GH20_Vivo": 1,
+      "B6_Vivo": 0,
+      "B6_PC_native_Vivo": 0
+    },
+    "r32_pe": {
+      "GH20_Vivo": 1,
+      "B6_Vivo": 0,
+      "B6_PC_native_Vivo": 0
+    },
+    "r32_proc_x64": {
+      "GH20_Vivo": 1,
+      "B6_Vivo": 0,
+      "B6_PC_native_Vivo": 0
+    },
+    "r32_proc_x86": {
+      "GH20_Vivo": 1,
+      "B6_Vivo": 0,
+      "B6_PC_native_Vivo": 0
+    },
+    "r32_reg_x64": {
+      "GH20_Vivo": 1,
+      "B6_Vivo": 0,
+      "B6_PC_native_Vivo": 0
+    },
+    "r32_reg_x86": {
+      "GH20_Vivo": 1,
+      "B6_Vivo": 0,
+      "B6_PC_native_Vivo": 0
+    },
+    "r32_scm_x64": {
+      "GH20_Vivo": 1,
+      "B6_Vivo": 0,
+      "B6_PC_native_Vivo": 0
+    },
+    "r32_scm_x86": {
+      "GH20_Vivo": 1,
+      "B6_Vivo": 0,
+      "B6_PC_native_Vivo": 0
+    },
+    "r32_sound_x64": {
+      "GH20_Vivo": 1,
+      "B6_Vivo": 0,
+      "B6_PC_native_Vivo": 0
+    },
+    "r32_sound_x86": {
+      "GH20_Vivo": 1,
+      "B6_Vivo": 0,
+      "B6_PC_native_Vivo": 0
+    },
+    "r32_sync_x64": {
+      "GH20_Vivo": 1,
+      "B6_Vivo": 0,
+      "B6_PC_native_Vivo": 0
+    },
+    "r32_sync_x86": {
+      "GH20_Vivo": 1,
+      "B6_Vivo": 0,
+      "B6_PC_native_Vivo": 0
+    },
+    "r32_vk": {
+      "GH20_Vivo": 0,
+      "B6_Vivo": 0,
+      "B6_PC_native_Vivo": 0
+    },
+    "r32_window_x64": {
+      "GH20_Vivo": 1,
+      "B6_Vivo": 0,
+      "B6_PC_native_Vivo": 0
+    },
+    "r32_window_x86": {
+      "GH20_Vivo": 1,
+      "B6_Vivo": 0,
+      "B6_PC_native_Vivo": 0
+    },
+    "r32_gfx_--fl110": {
+      "GH20_Vivo": 1,
+      "B6_Vivo": 0,
+      "B6_PC_native_Vivo": 0
+    }
+  },
+  "strict_r32_gfx": {
+    "vivo": 4,
+    "windows": 0,
+    "vivo_hr": "0x887a0004",
+    "vivo_selected": 0,
+    "windows_selected": "0xb100"
+  },
+  "gameplay": {
+    "Genshin_OTG": {
+      "direct": {
+        "exit_counts": {
+          "0x000008fd": 1
+        },
+        "reports": [
+          {
+            "exit": "0x000008fd",
+            "stages": {
+              "top_level_created": 0,
+              "top_level_shown": 0,
+              "dxgi_factory_entered": 0,
+              "graphics_device_entered": 0,
+              "graphics_device_calls": 0,
+              "graphics_device_ok": 0,
+              "output_log_open": 0,
+              "output_log_ok": 0,
+              "dns_ok": 2,
+              "send_positive": 10,
+              "recv_positive": 57
+            }
+          }
+        ]
+      },
+      "direct_history": [
+        {
+          "exit": "0x000008fd",
+          "elapsed_ms": 3429,
+          "last_call": "ExitProcess"
+        }
+      ]
+    },
+    "OpenTTD_15_3_x64": {
+      "profile": "full",
+      "B6": "menu and survey dialog, test closed",
+      "sha256": "18415435c3e6bad3cbea9f7bdfb1393b1d3148039658366cbed43a8ad65dfe2c"
+    }
+  },
+  "local_results": {
+    "b6baseline": {
+      "manifest_sha256": "1394f8056434d5f5bb9e18789b77f313dfd9c64cf1258753929ad015a0f5ef89",
+      "count": 25,
+      "issues": [
+        "r32_com_x64-vivo",
+        "r32_com_x86-vivo",
+        "r32_dxgi-vivo",
+        "r32_fs_x64-vivo",
+        "r32_fs_x86-vivo",
+        "r32_opts-vivo",
+        "r32_pad_x64-vivo",
+        "r32_pad_x86-vivo",
+        "r32_pe-vivo",
+        "r32_proc_x64-vivo",
+        "r32_proc_x86-vivo",
+        "r32_reg_x64-vivo",
+        "r32_reg_x86-vivo",
+        "r32_scm_x64-vivo",
+        "r32_scm_x86-vivo",
+        "r32_sound_x64-vivo",
+        "r32_sound_x86-vivo",
+        "r32_sync_x64-vivo",
+        "r32_sync_x86-vivo",
+        "r32_window_x64-vivo",
+        "r32_window_x86-vivo",
+        "r32_gfx_--fl110-vivo"
+      ]
+    },
+    "b6final": {
+      "manifest_sha256": "0015573590483f462b3f12de82cefe2babc6ffaab3d18b2e4b42b7323cc60790",
+      "count": 50,
+      "issues": [
+        "r32_gfx-vivo"
+      ]
+    },
+    "b6diag": {
+      "manifest_sha256": "e01be2b2bd3ab72d06f932b182406de8904a708351f067b04f0daa17757a6a7e",
+      "count": 1,
+      "issues": []
+    },
+    "b6pc": {
+      "manifest_sha256": "3956e316f5b2ec858ada865dd1c9893d738edad12e96b23ccae70b950a122d61",
+      "count": 25,
+      "issues": []
+    },
+    "b6graphics": {
+      "manifest_sha256": "434c0b4c23b93534c8a6b441060232ae11a4afb69918a4ae0c1fbdc9c84eb931",
+      "count": 21,
+      "issues": [
+        "vb31-vivo",
+        "ref693-vivo"
+      ]
+    },
+    "b6pcdx": {
+      "manifest_sha256": "415de6d1b3fc02d9e27ef19957a47d76ad7e46148600742510f721440cb97d8d",
+      "count": 4,
+      "issues": [
+        "vb31-vivo",
+        "ref693-vivo"
+      ]
+    },
+    "b6combined2": {
+      "manifest_sha256": "1916eea7588a65c488dfbfca51e87f36e367755cc109e821695157b0e587620b",
+      "count": 68,
+      "issues": []
+    },
+    "b6bench": {
+      "manifest_sha256": "18e93f9838adf784ffb704428fe4039b994f76fcfb3d3109858ffc7560ec894a",
+      "count": 12,
+      "issues": []
+    }
+  },
+  "public_references": {
+    "Winlator": {
+      "url": "https://raw.githubusercontent.com/brunodev85/winlator/main/README.md",
+      "blob": "e0ecba0c498cae510d307982eb663b947d1b4acd",
+      "size": 3447
+    },
+    "GameNative": {
+      "url": "https://raw.githubusercontent.com/utkarshdalal/GameNative/master/README.md",
+      "blob": "6c5c6c4eee721f2351e729c0e751abd677ada30a",
+      "size": 8044
+    },
+    "Moonlight": {
+      "url": "https://raw.githubusercontent.com/moonlight-stream/moonlight-android/master/README.md",
+      "blob": "d03d4ce32d2953a8a22380f47c17f6804b99b609",
+      "size": 2160
+    },
+    "DXVK": {
+      "url": "https://raw.githubusercontent.com/doitsujin/dxvk/master/README.md",
+      "blob": "b5d8a2690c169c74fda2c7f14d1b047fbe1104bb",
+      "size": 11324
+    },
+    "Box64": {
+      "url": "https://raw.githubusercontent.com/ptitSeb/box64/main/README.md",
+      "blob": "6e219facbdaf119d13bf41a55a137b12c135960e",
+      "size": 7151
+    },
+    "vkd3d-proton": {
+      "url": "https://raw.githubusercontent.com/HansKristian-Work/vkd3d-proton/master/README.md",
+      "blob": "17dff71c2496bb6a282ae4c13d44e001945532b0",
+      "size": 23810
+    },
+    "MS": {
+      "url": "https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-exitprocess",
+      "blob": "9553f5507e0cb749e2745998539920bc8e43674a",
+      "size": 55746
+    }
+  },
+  "source_sha256": {
+    "android/app/src/main/kotlin/com/vigil/engine/DesktopActivity.kt": "32bd3ac56ed0fc60cc1b448a01198dc33d13c41c07ca5a81e24640daf792ccbf",
+    "engine/d3d_gfx.c": "0d5883855d8e74b4eb4101f9587cb9545f14daa11a0ff7decd4ba55b2a167f51",
+    "engine/d3d_vk.c": "ce5118f6f08cc1c6557fbbff05d9a4c67b0a72996ebe4ddcec3e2235c7320ccb",
+    "engine/jit.c": "77a6da3cf1c4cde8753bf1a9e23fe7766ed9e4f092e42bf155b458f9ec9c84bd",
+    "engine/nt_com.c": "2b2097881712530d43c0e4cdd6580016ec7d022a8d35d881b3f03bba4078e739",
+    "engine/nt_core.c": "11883d40aa040cd48ad0ead8c88fb2ff5fce5c7e48858b479fe095f550016387",
+    "engine/nt_core_reg.h": "2b159c558a8a350ed41d29b604c0720f0954ea5dee7161377a636838f41a6541",
+    "engine/nt_d3d11.c": "0446ee900729a94b6245f156a9be8ded6f1e6777c588be74d4fcdd8518a9ab7d",
+    "engine/nt_dichvu.c": "056f3a5c9377a9365efae82af02b5bf3b055fba61f5c4425f71f334967979580",
+    "engine/nt_dinput.c": "037fdd82cd3b4aefa92e6ee12813bcef6e5777cb7f6b87eb56710e4529e17583",
+    "engine/nt_dxgi.c": "97b39b2564a6a24c49d4835903016b881d76eecafca71e9cff04920e29445dfa",
+    "engine/nt_proc.c": "9002052a011e0a7c95fba782665d7d4727895c6d6d759dfc92d495e569e00a1d",
+    "engine/nt_snd.c": "caf1ebbf5772306fb57c922fdd01fb98380b33105b0d55b7ec40af5a2e1aad45",
+    "engine/nt_thread.c": "4d657ff5ee9a8b0d0b215a81d18666f287dce6b15b0d09e05760818728eb09a1",
+    "engine/nt_user.c": "2f142951040251b80bc01049bc21239c545b90dd9156c9b011c39653c1b5e1ff",
+    "engine/pe.c": "50ae794c77a1a98450b5ed9f1130d53886e8c7ff5f74a7d6d01ddff5a19723ff",
+    "android/app/src/main/kotlin/com/vigil/engine/DesktopOverlays.kt": "48fd88cd1c73e28c70d8741fa599960ebe641c9e4265ffd4e6844c94d4ab1ad6",
+    "android/app/src/test/kotlin/com/vigil/engine/DesktopOverlaysTest.kt": "460442dca86abe6a36d3a6f05966848eb6ddb3761c1a24184718ebee6248dac0",
+    "tools/build_r32.cmd": "3ae673a442256ccb52589021c7b3f5f9ab89a2a7d41079eb0f407894b8ddfe7a",
+    "tools/r32_parity.py": "3941d79b887edcbf71265377e9459e5ce20a0f9d9329a571c10a0b01785bb482",
+    "tools/r32_startup.py": "21c80b3d716cd2d0d630f2563858478d3594341bf1fa2dd1f08e3f01c75d88b0",
+    "tools/test_r32_startup.py": "19b0f9ffc64b6bc77050eb5036719059aa9e02dae0e7e5e8c102586668ecb67a",
+    "engine/guest/r32_com.c": "352b2a105e4d9f4265f013a58b58e488e8daeb764382749ab7a893613b80d2b8",
+    "engine/guest/r32_cpu.c": "d22c07c243a30402a549f59b0bdd318170cd014889d381308ddc1c7110fe2c2a",
+    "engine/guest/r32_dxgi.cpp": "edca936cd5786f95015a8aafd0e7b4f7dc91853fb17d88fa799f9b030b3f1bc7",
+    "engine/guest/r32_fs.c": "68dac057c35f04fe2bc144ab700d200321811da2624734d1ea29df6a2fc916be",
+    "engine/guest/r32_gfx.cpp": "03490e8ea253671622abb13ceeed6f6cc82d99205b56f42a363cbfec479b31c5",
+    "engine/guest/r32_opts.cpp": "506b87f1e353b4fdbbd143455b217d696e1877ae45e6fa145c6e304282ae8348",
+    "engine/guest/r32_pad.c": "c4731b01ec898671720a2109f2a7d097e534155677fe0f7bc83e9f5b53799b29",
+    "engine/guest/r32_pe.c": "754b390e62f43dfcfb7468a3edda3ced1b66431947b4c752afe213536d3cf6d5",
+    "engine/guest/r32_proc.c": "7438922a741b88561d6dc1991da6f61ee0c29e1a9f4019962d0a4d0a64d0b7d6",
+    "engine/guest/r32_reg.c": "9f1178c5694040f3b2cbbb8a355b9a6b230c821b79a1d2db5f0c1600bded0501",
+    "engine/guest/r32_scm.c": "c4aa0410bce91273916e2fc005a6cebf914cab63c9a9acc50b8db9a634cbd11a",
+    "engine/guest/r32_sound.c": "36b29da2688dc4b0ce08b2ea0fdc3265008fdbfb296922d2c4d5f8e1f4983db5",
+    "engine/guest/r32_sync.c": "42a10409a570424ed2a0ee9428b95f09775dbb787d759aecfa14f77440895349",
+    "engine/guest/r32_vk.cpp": "e307d076f63f17accff55eb213d4f2bb5feedf6c8512f5bc54ad81681b39e5ea",
+    "engine/guest/r32_window.c": "674bb91c82d8f2a22494ae6aa4416b07bcb1a150b76588d06af4b8a60106ba7f"
+  }
+}

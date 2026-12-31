@@ -1,14 +1,13 @@
 package com.vigil.engine
 
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.BatteryManager
 import android.os.Build
 import android.os.PowerManager
 import android.os.Process
 import android.os.SystemClock
-import android.text.Spanned
-import android.text.SpannableStringBuilder
-import android.text.style.ForegroundColorSpan
-import android.text.style.RelativeSizeSpan
 import java.io.File
 import java.io.IOException
 import java.util.Locale
@@ -16,21 +15,26 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 internal class FpsLog(c: Context, exe: String, @Volatile var full: Boolean,
-                     private val hints: () -> Int, private val show: (CharSequence) -> Unit) {
+                     private val hints: () -> Int, private val report: PerformanceRun?,
+                     private val hidden: Boolean, private val show: (List<MetricRow>) -> Unit) {
     private val file = File(Store.results(c), "fps-${File(exe).nameWithoutExtension.replace(',', '_')}-${Store.stamp()}.csv")
     private val rows = ArrayDeque<String>(600)
     private val buf = FloatArray(1024)
     private val power = c.getSystemService(PowerManager::class.java)
+    private val app = c.applicationContext
+    private val battery = IntentFilter(Intent.ACTION_BATTERY_CHANGED)
+    private var batteryC: Double? = null
     private val probe by lazy { MetricProbe() }
     private val stats = android.system.Os.getenv("VIGIL_STATS") == "1"
     private val columns = (if (stats) ",gpu_ms,present_cpu_ms,present_ngu_ms,cho_gpu_ms" else "") +
         ",fluid_x,submitted_fps,cpu_pct,policy_mhz,running,threads_total,top_threads,gpu_busy_pct," +
         "vk_used_bytes,vk_held_bytes,pss_kib,rss_kib,virtual_kib,swap_kib,page_used_bytes,win_ram_bytes,win_swap_bytes,light_threshold" +
-        (if (stats) "" else ",gpu_ms")
+        (if (stats) "" else ",gpu_ms") + ",battery_c,mono_ns,online_cores"
     private var began = 0L
     private var last = 0L
     private var frames = 0L
     private var sent = -1L
+    private var generated = -1L
     private var cpu = 0L
     private var room: Float? = null
     private var light: Float? = null
@@ -40,7 +44,7 @@ internal class FpsLog(c: Context, exe: String, @Volatile var full: Boolean,
     fun start() {
         worker.scheduleWithFixedDelay({
             runCatching { tick() }.onFailure { android.util.Log.w("VigilMetric", "sample", it) }
-        }, 0, 1000, TimeUnit.MILLISECONDS)
+        }, 0, if (hidden) 2500 else 1000, TimeUnit.MILLISECONDS)
     }
 
     fun stop() {
@@ -60,6 +64,7 @@ internal class FpsLog(c: Context, exe: String, @Volatile var full: Boolean,
 
     private fun tick() {
         val now = SystemClock.elapsedRealtime()
+        val monoNs = System.nanoTime()
         val dt = now - last
         val total = Engine.frames()
         val submitted = Engine.submitted()
@@ -73,21 +78,32 @@ internal class FpsLog(c: Context, exe: String, @Volatile var full: Boolean,
         sent = submitted
         cpu = spent
         last = now
+        val data = Engine.metric()
+        val counter = data?.getOrNull(7)?.toLong() ?: -1L
+        val hasGenerated = generated >= 0 && counter > generated
+        generated = counter
         if (began == 0L) {
             began = now
-            probe.threads(0, 0, 0)
+            if (!hidden) probe.threads(0, 0, 0)
             return
         }
         // Thứ tự bên j_metric: Vulkan dùng/giữ, tệp trang, RAM/swap Windows, TID game/trình khung.
-        val data = Engine.metric()
-        fun nativeValue(i: Int) = data?.getOrNull(i)?.toLong()
-        val top = probe.threads(dt, nativeValue(5)?.toInt() ?: 0, nativeValue(6)?.toInt() ?: 0)
+        fun nativeValue(i: Int) = data?.getOrNull(i)?.toLong()?.takeUnless { i in 0..1 && it < 0L }
+        val main = nativeValue(5)?.toInt() ?: 0
+        val present = nativeValue(6)?.toInt() ?: 0
+        val top = if (hidden) "" else probe.threads(dt, main, present)
         val clocks = probe.clocks()
         val busy = probe.busy()
-        val mem = probe.memory()
-        val status = runCatching { power?.currentThermalStatus }.getOrNull()
+        val mem = probe.memory(pss = !hidden)
+        val status = runCatching { power?.currentThermalStatus }.getOrNull()?.takeIf { it in 0..6 }
         if (now >= nextHeat) {
             nextHeat = now + 10000
+            // Sticky system snapshot on the metrics worker. No active receiver,
+            // shell access, or per-frame temperature query. This is the battery.
+            batteryC = runCatching {
+                val info = app.registerReceiver(null, battery)
+                batteryDegrees(info?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE))
+            }.getOrNull()
             if (Build.VERSION.SDK_INT >= 30)
                 room = runCatching { power?.getThermalHeadroom(10) }.getOrNull()?.takeIf { it.isFinite() && it >= 0 }
             if (Build.VERSION.SDK_INT >= 35)
@@ -102,46 +118,14 @@ internal class FpsLog(c: Context, exe: String, @Volatile var full: Boolean,
         val worst = if (n > 0) buf[n - 1] else null
         val gpu = times?.getOrNull(0)?.takeIf { it >= 0 }
         fun fmt(v: Number?, digits: Int = 1) = v?.let { String.format(Locale.US, "%.${digits}f", it.toDouble()) } ?: "n/a"
-        fun pct(v: Float?) = if (v == null) "n/a" else fmt(v * 100, 0) + "%"
-        fun mib(v: Long?, unit: Int = 1048576) = fmt(v?.div(unit.toDouble()), 0)
-        fun t(vi: String, en: String) = Look.t(vi, en)
-        val out = SpannableStringBuilder()
-        fun color(start: Int, rgb: Int) = out.setSpan(ForegroundColorSpan(rgb), start, out.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        out.append(fmt(fps, 0)).append(t(" FPS thật", " rendered FPS"))
-        color(0, 0xff7cebd2.toInt())
-        if (submitted >= 0) {
-            val at = out.length
-            out.append("  FluidMotion 2× → " + fmt(shown, 0) + t(" đã nộp", " submitted"))
-            out.setSpan(RelativeSizeSpan(.88f), at, out.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        }
-        if (full) {
-            out.append("\nVigil Metric   " + t("TB ", "Avg ") + fmt(mean) + "  p95 " + fmt(p95) + " ms")
-            out.append("\nCPU  " + fmt(load, 0) + "%   " + t("Luồng chạy ", "Running ") +
-                (probe.running ?: "n/a") + "/" + (probe.count ?: "n/a"))
-            out.append("\nMHz  $clocks\n" + t("Nặng  ", "Top  ") + top)
-            out.append("\nGPU  " + fmt(gpu) + " ms   " + t("Bận ", "Busy ") + (busy?.let { "$it%" } ?: "n/a"))
-            out.append("\nVRAM  " + mib(nativeValue(0)) + t(" dùng / ", " used / ") + mib(nativeValue(1)) + t(" giữ", " held") + " MiB")
-            out.append("\nPSS / RSS  " + mib(mem["Pss"], 1024) + " / " + mib(mem["VmRSS"], 1024) + " MiB")
-            out.append("\n" + t("Ảo / Swap  ", "Virtual / Swap  ") + mib(mem["VmSize"], 1024) + " / " + mib(mem["VmSwap"], 1024) + " MiB")
-            out.append("\nWindows RAM + Swap  " + mib(nativeValue(3)) + " + " + mib(nativeValue(4)) + " MiB")
-            out.append("\n" + t("Tệp trang  ", "Page file  ") + mib(nativeValue(2)) + t(" dùng", " used") + " MiB")
-            val at = out.length
-            val level = when (status) {
-                0 -> t("Bình thường", "Normal")
-                1 -> t("Nhẹ", "Light")
-                2 -> t("Vừa", "Moderate")
-                3 -> t("Nặng", "Severe")
-                4 -> t("Nguy cấp", "Critical")
-                5 -> t("Khẩn cấp", "Emergency")
-                6 -> t("Tắt máy", "Shutdown")
-                else -> "n/a"
-            }
-            out.append("\n" + t("Nhiệt  ", "Thermal  ") + level + " · " + t("Dự báo 10s ", "Headroom 10s ") + pct(room))
-            out.append("\n" + t("Giảm xung  ", "Throttle  ") + pct(light) + t(" nhẹ · 100% nặng", " light · 100% severe"))
-            val risk = (room ?: 0f) / (light ?: 1f)
-            if ((status ?: 0) >= 1 || risk >= .9f)
-                color(at, if ((status ?: 0) >= 3 || risk >= 1f) 0xffff887c.toInt() else 0xffffcf66.toInt())
-        }
+        val cores = android.system.Os.sysconf(android.system.OsConstants._SC_NPROCESSORS_ONLN)
+        if (worker.isShutdown) return
+        report?.sample(dt, total > 0, fps, shown, hasGenerated, p95?.toDouble(), worst?.toDouble(), load,
+            cores, gpu, busy, mem, nativeValue(0), status, batteryC, hints(), nativeValue(8)?.toInt(),
+            clocks, main, present)
+        if (hidden) return
+        val out = metricRows(full, load, cores, clocks, busy, nativeValue(0), mem["VmRSS"],
+            mem["VmSwap"], fps, shown.takeIf { hasGenerated }, nativeValue(8)?.toInt(), status, batteryC)
         val sound = Engine.sound()
         val row = buildList<Any?> {
             addAll(listOf((now - began) / 1000, fmt(fps), fmt(mean, 2), fmt(p95, 2), fmt(worst, 2),
@@ -151,6 +135,9 @@ internal class FpsLog(c: Context, exe: String, @Volatile var full: Boolean,
                 top, busy, nativeValue(0), nativeValue(1), mem["Pss"], mem["VmRSS"], mem["VmSize"], mem["VmSwap"],
                 nativeValue(2), nativeValue(3), nativeValue(4), light))
             if (!stats) add(fmt(gpu, 3))
+            add(fmt(batteryC))
+            add(monoNs)
+            add(cores.takeIf { it > 0 })
         }.joinToString(",", postfix = "\n") { it?.toString() ?: "n/a" }
         synchronized(this) {
             if (worker.isShutdown) return

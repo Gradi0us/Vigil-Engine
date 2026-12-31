@@ -25,7 +25,7 @@ void die(const char *fmt, ...) {
     fputc('\n', stderr);
     va_end(a);
     history_dump("fatal", 127);
-    api_report();
+    api_report(127);
     _exit(127);
 }
 
@@ -35,7 +35,7 @@ enum { STUB = 16, STUB_MAX = 32768 };
 static u8 *stubs;
 static struct { ApiFn fn; const char *dll, *name; } natives[STUB_MAX];
 static u32 native_count;
-static bool history_enabled;
+static bool history_enabled, qa_dispatch_only;
 // R19: optional per-thread diagnostics. Never retain arguments or pointer values.
 enum { HISTORY_SIZE = 1024, HISTORY_BUDGET = 16 * 1024 * 1024 };
 typedef struct { u64 seq, entered_us; u32 error, elapsed_us; u16 api; char result; } ApiStep;
@@ -154,6 +154,108 @@ static void history_group_dump(void) {
 }
 // Only record result transitions on a small allowlist. A later success
 // can refer to a different file/socket, so never label this as recovery.
+// Aggregate only fixed API names. No paths, arguments, handles or packet data.
+static const char *const milestones[]={
+    "OpenProcessToken","OpenThreadToken","GetTokenInformation","NtQueryInformationToken",
+    "CheckTokenMembership","AccessCheck","GetFileSecurityW","GetNamedSecurityInfoW",
+    "CoInitializeEx","CoCreateInstance","CoSetProxyBlanket","RpcBindingFromStringBindingW",
+    "SetupDiGetClassDevsW","OpenSCManagerA","OpenSCManagerW","OpenServiceA","OpenServiceW",
+    "CreateServiceA","CreateServiceW","QueryServiceStatus","QueryServiceStatusEx",
+    "NtLoadDriver","ZwLoadDriver","GetConsoleScreenBufferInfo","GetConsoleMode",
+    "ReadConsoleA","ReadConsoleW","WriteConsoleA","WriteConsoleW",
+    "StartServiceA","StartServiceW","D3D11CreateDevice","D3D11CreateDeviceAndSwapChain",
+    "CreateDXGIFactory1","CreateDXGIFactory2","connect","send","recv","closesocket","select",
+    "GetAddrInfoW","getaddrinfo","WSAPoll","WSARecv","WSASend","CreateWindowExW","CreateWindowExA",
+    "WinHttpOpen","WinHttpConnect","WinHttpSendRequest","WinHttpReceiveResponse","WinHttpQueryHeaders",
+    "HttpSendRequestW","HttpSendRequestA","InitializeSecurityContextA","InitializeSecurityContextW",
+    "CertGetCertificateChain","CertVerifyCertificateChainPolicy","CreateDXGIFactory","D3D12CreateDevice",
+    "vkCreateInstance","vkCreateDevice","CreateProcessW","CreateProcessA","OpenFileMappingW","OpenEventW",
+    "OpenMutexW","GetFileVersionInfoW","RegOpenKeyExW","RegQueryValueExW","LoadLibraryExW",
+    // Read-only aggregate counters in an explicit QA run. No arguments or
+    // file, storage, certificate or connection details.
+    "VirtualAlloc","VirtualAlloc2","VirtualAllocEx","VirtualFree","NtAllocateVirtualMemory",
+    "CreateFileW","ReadFile","WriteFile","GetFileSizeEx","SetFilePointerEx",
+    "CreateFileMappingA","CreateFileMappingW","MapViewOfFile","MapViewOfFileEx",
+    "UnmapViewOfFile","CreateDirectoryW","GetTempPathW","SHGetKnownFolderPath",
+    "CryptQueryObject","CryptMsgGetParam","CertGetNameStringW","CertFindCertificateInStore",
+    "CertGetIntendedKeyUsage","CertGetEnhancedKeyUsage","CryptMsgClose",
+    // Fixed scheduler labels only. Do not persist handles, targets or arguments.
+    "Sleep","SleepEx","NtDelayExecution","WaitForSingleObject","WaitForSingleObjectEx",
+    "NtWaitForSingleObject","WaitForMultipleObjects","WaitForMultipleObjectsEx",
+    "NtWaitForMultipleObjects","MsgWaitForMultipleObjects","MsgWaitForMultipleObjectsEx",
+    "WSAWaitForMultipleEvents","WaitOnAddress","SleepConditionVariableCS",
+    "SleepConditionVariableSRW","GetQueuedCompletionStatus","GetQueuedCompletionStatusEx",
+    "RegisterWaitForSingleObject","UnregisterWaitEx","SetThreadpoolWait",
+    "CreateThread","CreateEventA","CreateEventW","CreateMutexA","CreateMutexW",
+    "SignalObjectAndWait","WaitForThreadpoolWaitCallbacks","WaitForThreadpoolWorkCallbacks"
+};
+enum { MILESTONES=sizeof milestones/sizeof *milestones };
+_Static_assert(MILESTONES < 255, "milestone index must fit in u8");
+static _Atomic u64 first_call_us[MILESTONES], total_call_us[MILESTONES];
+static _Atomic u64 longest_us[MILESTONES];
+static _Atomic u32 timed_out[MILESTONES], timed_calls[MILESTONES];
+static _Atomic u8 milestone_id[STUB_MAX];
+static _Atomic u32 visits[MILESTONES], done[MILESTONES], pending_calls[MILESTONES], eof_calls[MILESTONES], failed_calls[MILESTONES];
+static unsigned milestone_start(u32 k, u64 entered) {
+    unsigned id=atomic_load_explicit(&milestone_id[k],memory_order_relaxed);
+    if (!id) {
+        id=MILESTONES+1;
+        for (unsigned i=0;i<MILESTONES;i++)
+            if (!strcmp(natives[k].name,milestones[i])) { id=i+1; break; }
+        atomic_store_explicit(&milestone_id[k],id,memory_order_relaxed);
+    }
+    if (id<=MILESTONES && !atomic_fetch_add_explicit(&visits[id-1],1,memory_order_relaxed))
+        atomic_store_explicit(&first_call_us[id-1],entered,memory_order_relaxed);
+    return id-1;
+}
+static void milestone_end(unsigned i,u32 result,u32 err) {
+    if (i>=MILESTONES) return;
+    atomic_fetch_add_explicit(&done[i],1,memory_order_relaxed);
+    const char *name=milestones[i];
+    if (!strcmp(name,"recv") && !result) atomic_fetch_add(&eof_calls[i],1);
+    if (result==UINT32_MAX && (!strcmp(name,"recv") || !strcmp(name,"send") ||
+        !strcmp(name,"connect") || !strcmp(name,"select") || !strcmp(name,"WSAPoll"))) {
+        if (err==10035 || err==997) atomic_fetch_add(&pending_calls[i],1);
+        else atomic_fetch_add(&failed_calls[i],1);
+    }
+}
+// Run only in history mode. Summed times can overlap across workers. Only
+// documented timeout results are counted (FALSE alone is not a timeout).
+static void milestone_time(unsigned i,u64 us,u32 result,u32 error) {
+    atomic_fetch_add_explicit(&total_call_us[i],us,memory_order_relaxed);
+    atomic_fetch_add_explicit(&timed_calls[i],1,memory_order_relaxed);
+    u64 max=atomic_load_explicit(&longest_us[i],memory_order_relaxed);
+    while (us>max && !atomic_compare_exchange_weak_explicit(&longest_us[i],&max,us,
+            memory_order_relaxed,memory_order_relaxed)) {}
+    const char *n=milestones[i];
+    bool timeout=false;
+    if (result==258) { // WAIT_TIMEOUT or STATUS_TIMEOUT
+        timeout=!strncmp(n,"WaitForSingleObject",19) || !strncmp(n,"WaitForMultipleObjects",22) ||
+                !strncmp(n,"MsgWaitForMultipleObjects",25) || !strcmp(n,"WSAWaitForMultipleEvents") ||
+                !strcmp(n,"NtWaitForSingleObject") || !strcmp(n,"NtWaitForMultipleObjects") ||
+                !strcmp(n,"SignalObjectAndWait");
+    } else if (!result) {
+        if (error==1460) timeout=!strcmp(n,"WaitOnAddress") || !strncmp(n,"SleepConditionVariable",22);
+        if (error==258) timeout=!strncmp(n,"GetQueuedCompletionStatus",25);
+    }
+    if (timeout) atomic_fetch_add_explicit(&timed_out[i],1,memory_order_relaxed);
+}
+static void milestone_report(void) {
+    for (unsigned i=0;i<MILESTONES;i++) if (atomic_load(&visits[i]))
+        fprintf(stderr,"[R1860] api=%s entered=%u returned=%u socket_pending=%u socket_errors=%u recv_zero=%u\n",
+            milestones[i],atomic_load(&visits[i]),atomic_load(&done[i]),atomic_load(&pending_calls[i]),
+            atomic_load(&failed_calls[i]),atomic_load(&eof_calls[i]));
+    for (unsigned i=0;i<MILESTONES;i++) if (atomic_load(&visits[i]))
+        fprintf(stderr,"[R1876] pid=%d api=%s first_us=%llu total_us=%llu calls=%u returned=%u\n",
+            getpid(),milestones[i],(unsigned long long)atomic_load(&first_call_us[i]),
+            (unsigned long long)atomic_load(&total_call_us[i]),atomic_load(&visits[i]),atomic_load(&done[i]));
+    for (unsigned i=0;i<MILESTONES;i++) if (atomic_load(&visits[i]))
+        fprintf(stderr,"[R315TIME] api=%s entered=%u returned=%u timed=%u timeouts=%u longest_us=%llu total_us=%llu\n",
+            milestones[i],atomic_load(&visits[i]),atomic_load(&done[i]),atomic_load(&timed_calls[i]),
+            atomic_load(&timed_out[i]),(unsigned long long)atomic_load(&longest_us[i]),
+            (unsigned long long)atomic_load(&total_call_us[i]));
+    fprintf(stderr,"[R1860] summary_end\n");
+}
 static void history_outcome(u32 k, u64 result, u32 after, u64 us) {
     // Keep installer I/O independent of the general transition log's row cap.
     // Do not record paths, handles, or payloads.
@@ -180,7 +282,19 @@ static void history_outcome(u32 k, u64 result, u32 after, u64 us) {
         {"kernel32","GetEnvironmentVariableW",LENGTH_API},
         {"kernel32","CreateFileW",HANDLE_API},
         {"kernel32","GetConsoleScreenBufferInfo",BOOL_API},
+        {"kernel32","VirtualAlloc",BOOL_API},
+        {"kernel32","VirtualAlloc2",BOOL_API},
+        {"kernel32","CreateFileMappingW",BOOL_API},
+        {"kernel32","MapViewOfFile",BOOL_API},
+        {"kernel32","MapViewOfFileEx",BOOL_API},
+        {"kernel32","GetFileSizeEx",BOOL_API},
+        {"kernel32","SetFilePointerEx",BOOL_API},
+        {"kernel32","ReadFile",BOOL_API},
+        {"kernel32","WriteFile",BOOL_API},
         {"crypt32","CryptQueryObject",BOOL_API},
+        {"crypt32","CryptMsgGetParam",BOOL_API},
+        {"crypt32","CertFindCertificateInStore",BOOL_API},
+        {"crypt32","CertGetEnhancedKeyUsage",BOOL_API},
         {"ws2_32","connect",SOCKET_API}, {"ws2_32","recv",SOCKET_API},
         {"ws2_32","send",SOCKET_API}, {"ws2_32","getsockopt",SOCKET_API},
         {"advapi32","RegOpenKeyExW",STATUS_API},
@@ -286,9 +400,21 @@ static void history_mark(const char *why, u32 code) {
     fprintf(stderr, "[R182] ms=%lld pid=%d ppid=%d tid=%u role=%s image=%.63s event=%s code=%08x\n",
             (long long)t.tv_sec*1000+t.tv_nsec/1000000, getpid(), getppid(), self ? self->id : 0,
             history_role(), main_module ? main_module->name : "-", why, code);
+    // Aggregate elapsed time on the JIT initialization thread only. No guest
+    // addresses or symbol names. Can be used even when no window was created.
+    if (!strcmp(why,"image") || !strcmp(why,"exit") || !strcmp(why,"terminate")) {
+        u64 freq = atomic_load_explicit(&jit_freq, memory_order_relaxed);
+        if (!freq) return;
+        unsigned long long us[JT_COUNT];
+        for (int i = 0; i < JT_COUNT; ++i)
+            us[i] = (unsigned long long)((double)atomic_load_explicit(&jit_ticks[i],
+                memory_order_relaxed) * 1000000.0 / (double)freq);
+        fprintf(stderr, "[R315JIT] phase=%s build_us=%llu restore_us=%llu clear_us=%llu link_us=%llu\n",
+                why, us[JT_BUILD], us[JT_RESTORE], us[JT_CLEAR], us[JT_LINK]);
+    }
 }
 // Never record guest paths, private variable names, or their values.
-void history_missing(const char *name, u32 error, u32 disposition) {
+void history_missing(const char *name, u32 error, u32 disposition, const char *reason) {
     static _Atomic u32 files;
     static _Atomic u64 env_seen;
     if (!history_enabled || !name) return;
@@ -298,9 +424,22 @@ void history_missing(const char *name, u32 error, u32 disposition) {
             "ProgramData","USERDOMAIN_ROAMINGPROFILE","SystemRoot","windir","PATH","ComSpec","OS",
             "PROCESSOR_ARCHITEW6432","NUMBER_OF_PROCESSORS","PSModulePath","PUBLIC","ProgramFiles",
             "ProgramFiles(x86)","CommonProgramFiles","SystemDrive","SESSIONNAME","USERNAME","USERDOMAIN",
-            "ALLUSERSPROFILE","HOMEDRIVE","__COMPAT_LAYER","LANG","TZ","HOME"};
+            "ALLUSERSPROFILE","HOMEDRIVE","__COMPAT_LAYER","LANG","TZ","HOME",
+            "ProgramW6432","CommonProgramW6432","CommonProgramFiles(x86)","PATHEXT","LOGONSERVER",
+            "PROCESSOR_LEVEL","PROCESSOR_REVISION","PROCESSOR_IDENTIFIER","PROCESSOR_ARCHITECTURE",
+            "COMPUTERNAME","OSVER","OneDrive","APPDATA_ROAMING","LOCALAPPDATALOW","WINDIR_OVERRIDE",
+            "WINEPREFIX","WINEDEBUG","DXVK_CONFIG_FILE","VK_ICD_FILENAMES","OMP_NUM_THREADS"};
         size_t index=0;
         for (size_t i=0;i<sizeof keys/sizeof *keys;i++) if (!strcasecmp(keys[i],name)) {kind=keys[i];index=i+1;break;}
+        _Static_assert(sizeof keys/sizeof *keys < 51, "reserve category bits");
+        if (!strncasecmp(name,"mimalloc_",9)) {kind="mimalloc";index=51;}
+        if (!strcasecmp(name,"SSLKEYLOGFILE")) {kind="tls_debug";index=52;}
+        if (!strcasecmp(name,"no_proxy")) {kind="no_proxy";index=53;}
+        if (!strcasecmp(name,"http_proxy")) {kind="http_proxy";index=54;}
+        if (!strcasecmp(name,"https_proxy")) {kind="https_proxy";index=55;}
+        if (!strcasecmp(name,"all_proxy")) {kind="all_proxy";index=56;}
+        if (!strcasecmp(name,"SSL_CERT_FILE")) {kind="tls_file";index=57;}
+        if (!strcasecmp(name,"SSL_CERT_DIR")) {kind="tls_dir";index=58;}
         if (!strncasecmp(name,"QT_",3)) {kind="qt";index=60;}
         if (!strncasecmp(name,"SDL_",4)) {kind="sdl";index=61;}
         if (!strncasecmp(name,"OPENSSL_",8)) {kind="openssl";index=62;}
@@ -333,21 +472,96 @@ void history_missing(const char *name, u32 error, u32 disposition) {
                 else kind="unmapped";
             } else if (name[0]=='\\' && name[1]=='\\') kind="unc";
         }
+        if (!strcmp(kind,"system_drive") || !strcmp(kind,"relative_or_unc")) {
+            char path[4096];
+            extern bool path_full(const char *, char *, size_t);
+            if (path_full(name,path,sizeof path)) {
+                static const char *const dirs[]={"Windows","Program Files","Program Files (x86)","HoYoPlay","Users","ProgramData","Temp"};
+                static const char *const labels[]={"windows","programfiles","programfiles32","launcher","profile","programdata","temp"};
+                if (path[0]=='C') for (size_t i=0;i<sizeof dirs/sizeof *dirs;i++) {
+                    size_t n=strlen(dirs[i]);
+                    if (!strncasecmp(path+3,dirs[i],n) && (!path[n+3] || path[n+3]=='\\')) { kind=labels[i]; break; }
+                }
+                if (!strncasecmp(path,"C:\\ssl\\",7)) {
+                    kind="ssl";
+                    if (!strcasecmp(path+7,"openssl.cnf")) kind="ssl_config";
+                    if (!strcasecmp(path+7,"cert.pem")) kind="ssl_bundle";
+                }
+                unsigned depth=0;
+                static _Thread_local u64 previous;
+                u64 key=5381;
+                for (const unsigned char *q=(const unsigned char *)path; *q; ++q) {
+                    if (*q=='\\') ++depth;
+                    key=key*33u+*q;
+                }
+                fprintf(stderr,"[path-check] tid=%u depth=%u repeat=%d relative=%d\n",
+                    self ? self->id : 0,depth,previous==key,!(name[0] && name[1]==':'));
+                previous=key;
+            }
+        }
         const char *dot=strrchr(name,'.');
         static const char *const types[]={".log",".ini",".json",".exe",".dll",".sys",".dat",".cfg",".txt",".xml",".db",".tmp",".pak"};
         if (dot) for (size_t i=0;i<sizeof types/sizeof *types;i++)
             if (!strcasecmp(dot,types[i])) {ext=types[i]+1;break;}
     }
-    fprintf(stderr,"[R1811] pid=%d tid=%u missing=%u category=%s ext=%s disposition=%u\n",
-        getpid(),self ? self->id : 0,error,kind,ext,disposition);
+    fprintf(stderr,"[R1811] pid=%d tid=%u missing=%u category=%s ext=%s disposition=%u reason=%s trailing=%d\n",
+        getpid(),self ? self->id : 0,error,kind,ext,disposition,reason,
+        error==3 && *name && (name[strlen(name)-1]=='\\' || name[strlen(name)-1]=='/'));
+}
+void history_wait(const char *event, u32 code);
+void history_wait(const char *event, u32 code) {
+    static _Atomic u32 marks;
+    if (history_enabled && atomic_fetch_add_explicit(&marks,1,memory_order_relaxed)<64)
+        history_mark(event,code);
 }
 void history_graphics(const char *event, u32 code) {
     static _Atomic u32 marks;
     if (history_enabled && atomic_fetch_add_explicit(&marks,1,memory_order_relaxed)<96)
         history_mark(event,code);
 }
+// Startup diagnostics for Win32 compatibility. Keep only the identities of
+// Vigil's implemented Windows APIs and aggregate counters. No arguments,
+// environment, registry keys, return values or guest pointers are retained.
+// Gate all work on VIGIL_HISTORY=1. Calls on short-lived threads count too.
+typedef struct {
+    _Atomic u32 count, zero, invalid, changed;
+    _Atomic u64 first_us, last_us;
+} StartupCounts;
+static StartupCounts *startup_counts;
+
+static void startup_collect(u32 k, u64 result, u32 before, u32 after, u64 us) {
+    if (!startup_counts) return;
+    StartupCounts *s = &startup_counts[k];
+    if (!atomic_fetch_add_explicit(&s->count,1,memory_order_relaxed))
+        atomic_store_explicit(&s->first_us,us,memory_order_relaxed);
+    atomic_store_explicit(&s->last_us,us,memory_order_relaxed);
+    if (!result) atomic_fetch_add_explicit(&s->zero,1,memory_order_relaxed);
+    if ((u32)result == UINT32_MAX)
+        atomic_fetch_add_explicit(&s->invalid,1,memory_order_relaxed);
+    if (after && after != before)
+        atomic_fetch_add_explicit(&s->changed,1,memory_order_relaxed);
+}
+static void startup_report(void) {
+    if (!startup_counts) return;
+    u32 emitted=0, skipped=0;
+    for (u32 k=0;k<STUB_MAX;++k) {
+        StartupCounts *s = &startup_counts[k];
+        u32 n=atomic_load_explicit(&s->count,memory_order_relaxed);
+        if (!n) continue;
+        if (emitted >= 512) { skipped++; continue; }
+        const char *name=natives[k].name, *dll=natives[k].dll;
+        if (!name || !dll || !*dll || !*name) continue;
+        fprintf(stderr,"[R39API] %.32s.%.64s count=%u zero=%u invalid=%u changed=%u first_us=%llu last_us=%llu\n",
+                dll,name,n,atomic_load(&s->zero),atomic_load(&s->invalid),
+                atomic_load(&s->changed),(unsigned long long)atomic_load(&s->first_us),
+                (unsigned long long)atomic_load(&s->last_us));
+        emitted++;
+    }
+    fprintf(stderr,"[R39API] emitted=%u skipped=%u\n",emitted,skipped);
+}
 void history_start(void) {
     const char *flag = getenv("VIGIL_HISTORY");
+    qa_dispatch_only = flag && !strcmp(flag,"dispatch");
     history_enabled = flag && !strcmp(flag,"1");
     if (!history_enabled) return;
     if (pthread_key_create(&history_key,history_release)) {
@@ -355,6 +569,7 @@ void history_start(void) {
         fprintf(stderr,"[R19] history unavailable\n");
         return;
     }
+    startup_counts=calloc(STUB_MAX,sizeof(*startup_counts));
     history_mark("start",0);
     fprintf(stderr,"[R19] history_pid=%d ring=%u bytes=%zu max_rings=%u\n",
             getpid(),(unsigned)HISTORY_SIZE,sizeof(ApiHistory),(unsigned)HISTORY_LIMIT);
@@ -363,8 +578,10 @@ void history_dump(const char *why, u32 code) {
     if (!history_enabled) return;
     history_mark(why, code);
     if (code || !strcmp(why,"exit") || !strcmp(why,"terminate")) {
+        milestone_report();
         history_first_dump();
         history_group_dump();
+        startup_report();
     }
     if (!code) return;
     fprintf(stderr,"[R19] history_pid=%d live=%u skipped=%u\n",getpid(),
@@ -458,13 +675,18 @@ void native_call(Cpu *c, u32 k) {
     if (show) fprintf(stderr, "[%u] %s.%s(%lx, %lx, %lx, %lx)\n", self->id, natives[k].dll, natives[k].name, (long)c->r[RCX], (long)c->r[RDX], (long)c->r[R8], (long)c->r[R9]);
     u64 stamp = audit ? api_error_stamp : 0;
     bool capture_first = history_enabled;
+    unsigned mark = capture_first ? milestone_start(k,step ? step->entered_us : 0) : MILESTONES;
     u32 before = (audit || capture_first) ? get_err(c) : 0;
+    if (audit) api_enter(natives[k].name);
     u64 v = fl_detail() ? fl_api(c, natives[k].fn, native_group(k)) : natives[k].fn(c); // rip vẫn ở cửa API trong lúc này: phần ngoại lệ dựa vào đó
+    if (mark < MILESTONES) milestone_end(mark,(u32)v,get_err(c));
     if (step && step->seq == seq) {
         u64 now = history_us();
         u64 elapsed = now >= step->entered_us ? now-step->entered_us : 0;
+        if (mark < MILESTONES) milestone_time(mark,elapsed,(u32)v,get_err(c));
         step->elapsed_us = elapsed > UINT32_MAX ? UINT32_MAX : (u32)elapsed;
         step->error = get_err(c);
+        startup_collect(k,v,before,step->error,step->entered_us);
         // Classify the return value, not success: individual APIs differ.
         step->result = !v ? 'Z' : v == ~0ull ? 'M' : 'V';
     }
@@ -484,7 +706,7 @@ const char *native_info(u32 k, void **fn);
 // History disables JIT shortcuts, not the WOW import resolver.
 const char *wow_native_info(u32 k, void **fn);
 const char *native_info(u32 k, void **fn) {
-    if (k >= STUB_MAX || !natives[k].fn || history_enabled || traced(k)) return NULL;
+    if (k >= STUB_MAX || !natives[k].fn || history_enabled || qa_dispatch_only || traced(k)) return NULL;
     return wow_native_info(k, fn);
 }
 const char *wow_native_info(u32 k, void **fn) {

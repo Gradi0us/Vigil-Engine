@@ -26,6 +26,7 @@ bool named_set(const char *name, Obj *o);
 
 // Tiến trình hiện tại: handle -1. Có thể chờ, không bao giờ xong khi mã còn chạy.
 extern Obj process_obj;
+u64 nt_register_wait(Cpu *c, void *slot, u64 h, u64 cb, u64 ctx, u32 ms, u32 flags, u32 (*narrow)(u64));
 
 int handle_fd(u64 h);                    // fd của máy đứng sau handle tệp, -1 nếu không phải tệp. fd chỉ mượn
 u64 handle_from_fd(int fd, u32 access, bool own); // bọc fd thành handle tệp; own: đóng fd khi đóng handle
@@ -88,6 +89,7 @@ typedef struct { Obj o; int fd; u64 size; u32 prot; u64 base; int hold; char *na
 Obj *file_obj(int fd, u32 access, u32 flags, Pipe *pipe, const char *host);
 u64 file_wrap(int fd, u32 access, u32 flags, Pipe *pipe);
 void io_done(File *f, u64 overlapped, u32 err, u32 bytes); // err là mã lỗi Windows. Gọi được từ mọi luồng
+bool shared_watch_auto(Obj *o);
 bool shared_watch_take(Obj *o);
 Obj *completion_event_get(u64 h);
 void completion_event_set(Obj *o);
@@ -129,5 +131,10 @@ extern bool opt_interp, opt_stats;
 
 typedef struct { u64 base; u32 size; u16 loads; char path[300]; } KernelModule; // ntoskrnl, hal và các driver đang chạy trong tiến trình riêng
 
-typedef struct { u32 v[8]; u16 show; char *title; } StartInfo; // v: dwX..dwFlags của STARTUPINFO, đúng thứ tự
+typedef struct {
+    u32 v[8]; // dwX..dwFlags of STARTUPINFO, in ABI order
+    u16 show;
+    bool captured_stderr;
+    char *title;
+} StartInfo;
 extern StartInfo start_info;

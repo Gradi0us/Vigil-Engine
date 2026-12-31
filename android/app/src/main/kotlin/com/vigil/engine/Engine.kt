@@ -34,6 +34,9 @@ object Engine {
     @JvmStatic external fun submitted(): Long
     @JvmStatic external fun frames(): Long
     @JvmStatic external fun metric(): DoubleArray?
+    @JvmStatic external fun gpuModel(): String?
+    @JvmStatic external fun guestExit(): Long
+    @JvmStatic external fun compileStats(): LongArray?
     @JvmStatic external fun timings(): DoubleArray?
     @JvmStatic external fun gaps(out: FloatArray): Int
     @JvmStatic external fun hint(on: Boolean, frameNs: Long): Int
@@ -46,6 +49,8 @@ object Engine {
     @JvmStatic external fun deskOpen(root: String, tmp: String, log: String?): Int
     @JvmStatic external fun deskRun(exe: String, args: Array<String>?, flags: String): Int
     @JvmStatic external fun deskRows(): ByteArray?
+    @JvmStatic external fun trayRows(): ByteArray?
+    @JvmStatic external fun traySelect(cookie: Int): Boolean
     @JvmStatic external fun deskWait(seen: Int, ms: Int): Int
     @JvmStatic external fun deskDo(window: Int, what: Int, l: Int, t: Int, r: Int, b: Int)
     @JvmStatic external fun deskThumb(window: Int, out: IntArray, w: Int, h: Int): Boolean

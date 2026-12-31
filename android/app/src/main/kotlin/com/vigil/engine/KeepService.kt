@@ -25,8 +25,9 @@ open class KeepService : Service() {
     }
     override fun onTaskRemoved(i: Intent?) {
         if (i?.component?.className != null && i.component?.className != screen.name) return
-        (Engine.listener as? PlayActivity)?.flushSession()
+        // onTaskRemoved can race with onDestroy. Let the guest finish and
+        // flush its final log once, as for the in-game close action.
+        (Engine.listener as? PlayActivity)?.closeGuest("user_exit")
         stopSelf()
-        android.os.Process.killProcess(android.os.Process.myPid())
     }
 }
