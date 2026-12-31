@@ -982,6 +982,24 @@ static void dump(Method *m, Tr *t) {
     char b[600]; fprintf(stderr, "== %s.%s khung %d\n", cls_fullname(m->cls, b, sizeof b, 0), m->name, t->max);
     for (u32 i = 0; i < t->n; i++) { const Ins *c = &t->code[i]; fprintf(stderr, "%4u IL_%04x %-9s d=%d a=%d b=%d", i, t->ilm[i], clr_op_name[c->h], c->d, c->a, c->b); if (c->h >= OP_BR && c->h <= OP_BGEUD) fprintf(stderr, " -> %ld", (long)(i64)c->p); else if (c->h == OP_CALL || c->h == OP_CALLN || c->h == OP_CALLIC || c->h == OP_NEWOBJ || c->h == OP_CALLV) fprintf(stderr, " %s.%s", ((Method *)c->p)->cls->name, ((Method *)c->p)->name); else fprintf(stderr, " p=%p", c->p); fputc('\n', stderr); }
 }
+static u32 fuse(const Ins *c, u32 i, u32 n) { // op chạy gộp lệnh i với lệnh sau nó, xem CLR_FUSED. c: mã trước khi thay nhãn, đích nhảy còn là chỉ số
+    static const u16 pairs[][3] = {
+#define Y(a, b) { OP_##a, OP_##b, OP_F_##a##_##b },
+        CLR_FUSED(Y)
+#undef Y
+    };
+    static u16 *tab; static u8 first[OP_COUNT]; // tab[a * OP_COUNT + b]
+    if (!tab) { u16 *q = perm((u64)OP_COUNT * OP_COUNT * sizeof *q); for (size_t k = 0; k < sizeof pairs / sizeof *pairs; k++) { q[pairs[k][0] * OP_COUNT + pairs[k][1]] = pairs[k][2]; first[pairs[k][0]] = 1; } tab = q; }
+    const u32 a = c[i].h; if (i + 1 >= n) return a; const Ins *x = c + i, *y = x + 1;
+#define TOHOT(q) ((q)->u < n && c[(q)->u].h == OP_HOT)
+    if (a == OP_ADD4I) {
+        if (y->h == OP_BLT4 && y->a == x->d && y->b != x->d && TOHOT(y)) return OP_F_ADDBLT; if (y->h == OP_BLT4I && y->a == x->d && TOHOT(y)) return OP_F_ADDBLTI;
+        if (y->h == OP_LDLEN && i + 2 < n && y[1].h == OP_BLT4 && y[1].a == x->d && y[1].b == y->d && y->d != x->d && TOHOT(y + 1)) return OP_F_ADDLENBLT;
+    }
+#undef TOHOT
+    if (a == OP_LDLEN && y->h == OP_BLT4 && y->b == x->d && y->a != x->d) return OP_F_LENBLT;
+    return first[a] && tab[a * OP_COUNT + y->h] ? tab[a * OP_COUNT + y->h] : a;
+}
 bool clr_translate(ClrThread *th, Method *m) {
     static int dbg = -1; static const char *dbgname; if (dbg < 0) { dbgname = getenv("VIGIL_CLR_DUMP"); dbg = dbgname != NULL; }
     LOCKED();
@@ -1027,7 +1045,7 @@ bool clr_translate(ClrThread *th, Method *m) {
         if (dbg && (!*dbgname || strstr(m->name, dbgname))) dump(m, t);
         Ins *code = perm((t->n + 1) * sizeof *code); memcpy(code, t->code, t->n * sizeof *code);
         for (u32 i = 0; i < t->nfix; i++) { const Fix *f = &t->fix[i]; Ins *to = code + (f->cx ? cx.at[f->il] : f->il); if (f->table < 0) code[f->ins].p = to; else ((Ins **)code[f->ins].p)[f->table] = to; }
-        for (u32 i = 0; i < t->n; i++) code[i].h = op_table[code[i].h];
+        for (u32 i = 0; i < t->n; i++) code[i].h = op_table[clr_jit_on ? code[i].h : fuse(t->code, i, t->n)];
         code[t->n].h = op_table[OP_BADCALL]; code[t->n].p = m;
         m->ilmap = perm((t->n + 1) * 4); memcpy(m->ilmap, t->ilm, t->n * 4);
         if (cx.ncl) { m->cl = perm(cx.ncl * sizeof *m->cl); m->ncl = cx.ncl; for (u32 i = 0; i < cx.ncl; i++) { Clause *c = &m->cl[i]; *c = cx.cl[i]; c->from = cx.at[c->from]; c->to = c->to >= b.size ? t->n : cx.at[c->to]; c->handler = cx.at[c->handler]; c->hend = c->hend >= b.size ? t->n : cx.at[c->hend]; if (c->kind == 1) c->filter = cx.at[c->filter]; } }

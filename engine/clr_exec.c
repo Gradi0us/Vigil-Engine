@@ -322,6 +322,38 @@ void clr_interp(ClrThread *t, Frame *unused) {
     OP(CMPXCHG4): { BASE(p) u32 e = S(u32, (i32)ip->i); __atomic_compare_exchange_n((u32 *)p, &e, S(u32, ip->b), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); S(u32, ip->d) = e; NEXT; }
     OP(CMPXCHG8): { BASE(p) u64 e = S(u64, (i32)ip->i); __atomic_compare_exchange_n((u64 *)p, &e, S(u64, ip->b), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); S(u64, ip->d) = e; NEXT; }
     OP(GETTYPE): { Object *const o = S(Object *, ip->a); if (unlikely(!o)) goto nre; SAVE; S(Object *, ip->d) = likely(o->cls->type_obj != NULL) ? o->cls->type_obj : type_object(t, o->cls); NEXT; }
+    // ---- cặp gộp: làm lệnh đầu rồi nhảy thẳng vào thân lệnh sau (ip đã chỉ đúng lệnh sau nên ngoại lệ vẫn đúng chỗ) ----
+#define B_MOV4 S(u32, ip->d) = S(u32, ip->a);
+#define B_MOV8 S(u64, ip->d) = S(u64, ip->a);
+#define B_MOV_U1 S(i32, ip->d) = S(u8, ip->a);
+#define B_LDC4 S(i32, ip->d) = ip->a;
+#define B_LEA S(u8 *, ip->d) = fp + ip->a;
+#define B_ADD4 S(u32, ip->d) = S(u32, ip->a) + S(u32, ip->b);
+#define B_ADD4I S(u32, ip->d) = S(u32, ip->a) + (u32)ip->b;
+#define B_XOR4 S(u32, ip->d) = S(u32, ip->a) ^ S(u32, ip->b);
+#define B_SHR4I S(i32, ip->d) = S(i32, ip->a) >> (ip->b & 31);
+#define B_MUL8I S(u64, ip->d) = S(u64, ip->a) * (u64)ip->b;
+#define B_SX48 S(i64, ip->d) = S(i32, ip->a);
+#define B_CEQ4I S(i32, ip->d) = S(i32, ip->a) == ip->b;
+#define B_CGT4 S(i32, ip->d) = S(i32, ip->a) > S(i32, ip->b);
+#define B_CGTU8I S(i32, ip->d) = S(u64, ip->a) > (u64)(i64)ip->b;
+#define B_MULD S(double, ip->d) = S(double, ip->a) * S(double, ip->b);
+#define B_ADDD S(double, ip->d) = S(double, ip->a) + S(double, ip->b);
+#define B_LD4 BASE(p) S(u32, ip->d) = *(u32 *)(p + ip->b);
+#define B_LD8 BASE(p) S(u64, ip->d) = *(u64 *)(p + ip->b);
+#define B_LDELEMA ELEM S(u8 *, ip->d) = r->data + k * ip->u;
+#define B_LDE_U1 ELEM S(i32, ip->d) = r->data[k];
+#define B_LDE4 ELEM S(u32, ip->d) = ((u32 *)r->data)[k];
+#define B_STE1 SELEM r->data[k] = S(u8, ip->b);
+#define B_STRCH const u32 k = S(u32, ip->b); BASE(q) String *const r = (String *)q; if (unlikely(k >= (u32)r->len)) goto oor; S(i32, ip->d) = r->ch[k];
+#define FUSED(a_, b_) OP(F_##a_##_##b_): { B_##a_ } ip++; goto L_##b_;
+    CLR_FUSED(FUSED)
+    // cuối vòng lặp: đích là OP_HOT, chỉ cần ngó yêu cầu dừng rồi vào thẳng thân vòng
+#define LOOP(q_) do { ip = (q_)->p; if (likely(!atomic_load_explicit(&t->pend, memory_order_relaxed))) ip++; GO; } while (0)
+    OP(F_ADDBLT): { const i32 x = (i32)(S(u32, ip->a) + (u32)ip->b); S(i32, ip->d) = x; if (x < S(i32, ip[1].b)) LOOP(ip + 1); ip++; NEXT; }
+    OP(F_ADDBLTI): { const i32 x = (i32)(S(u32, ip->a) + (u32)ip->b); S(i32, ip->d) = x; if (x < ip[1].b) LOOP(ip + 1); ip++; NEXT; }
+    OP(F_ADDLENBLT): { const i32 x = (i32)(S(u32, ip->a) + (u32)ip->b); S(i32, ip->d) = x; ip++; BASE(p) const i32 n = *(i32 *)(p + 16); S(i32, ip->d) = n; if (x < n) LOOP(ip + 1); ip++; NEXT; }
+    OP(F_LENBLT): { BASE(p) const i32 n = *(i32 *)(p + 16); S(i32, ip->d) = n; ip++; if (S(i32, ip->a) < n) { ip = ip->p; GO; } NEXT; }
 nre: SAVE; throw_nre(t);
 oor: SAVE; throw_oor(t);
     L_EXIT: SAVE; return;
