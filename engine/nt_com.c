@@ -153,7 +153,7 @@ F(CoRegisterClassObject) {
 F(CoRevokeClassObject) {
     Reg *hit = NULL;
     LOCK(class_mu); for (Reg **p = &regs; *p; p = &(*p)->next) if ((*p)->cookie == U32(0)) { hit = *p; *p = hit->next; break; } UNLOCK(class_mu);
-    if (!hit) return E_INVALIDARG;
+    if (!hit) return U32(0) && U32(0) < next_cookie ? S_OK : E_INVALIDARG; // số đã thu hồi rồi thì Windows vẫn báo thành công
     if (hit->fd>=0) shutdown(hit->fd,SHUT_RDWR);
     reg_put(hit); return S_OK;
 }
@@ -165,6 +165,7 @@ static void suspend_classes(bool pause) {
 F(CoResumeClassObjects) { suspend_classes(false); return S_OK; }
 F(CoSuspendClassObjects) { suspend_classes(true); return S_OK; }
 
+static _Atomic u32 com_security;                        // khác 0: mức bảo mật của tiến trình đã chốt
 static u32 class_object(u32 ctx,const Guid *id, const Guid *iid, u64 *out) {
     *out = 0;
     ComCreate make = (ctx&3)?class_find(id):NULL;
@@ -184,14 +185,17 @@ static u32 class_object(u32 ctx,const Guid *id, const Guid *iid, u64 *out) {
         if (!get) return 0x800401F8u; // CO_E_DLLNOTFOUND
         u64 k[3] = { (u64)id, (u64)iid, (u64)out }; return (u32)guest_call(&self->cpu, get, 3, k);
     }
+    if (ctx & 0x14) atomic_fetch_or(&com_security, 1); // hỏi tới máy chủ ngoài tiến trình là COM tự chốt mức bảo mật mặc định
     if (ctx&4) return local_server(id,iid,out);
     if (opt_on(OPT_MISSING)) missing_event(&self->cpu, "CLSID", t);
     log_api("lớp COM %s chưa có", t);
     return REGDB_E_CLASSNOTREG;
 }
+static bool com_never(void);
 static u32 create_instance(u32 ctx,const Guid *id, u64 outer, const Guid *iid, u64 *out) {
-    if (!out) return E_POINTER;
+    if (!out) return E_INVALIDARG;
     *out = 0;
+    if (com_never()) return CO_E_NOTINITIALIZED;
     ComCreate make = (ctx&3)?class_find(id):NULL;
     if (make) {
         u32 hr = outer ? CLASS_E_NOAGGREGATION : make(iid, (void **)out);
@@ -222,8 +226,13 @@ F(CoCreateInstanceEx) {
 static __thread u32 com_init; static __thread bool com_mta; static _Atomic u32 mta_users;
 // Lu?ng STA ??u ti?n l? MAINSTA. M?t MTA t?n t?i cho c? ti?n tr?nh.
 static _Atomic u32 main_sta;
-static __thread bool com_main;
+static __thread bool com_main; static __thread u32 ole_init;
+static _Atomic bool com_ever; // đã có ai vào căn hộ nào chưa. Nhiều DLL của Windows tự mở MTA ngầm, nên chỉ chắc là chưa khởi tạo khi chưa ai gọi
+static bool com_never(void) { return !atomic_load(&com_ever) && !atomic_load(&mta_users); }
+void vigil_com_started(void); // hệ con tự mở MTA ngầm (Media Foundation) gọi hàm này
+void vigil_com_started(void) { atomic_store(&com_ever, true); }
 static u64 apartment_enter(bool mta) {
+    atomic_store(&com_ever, true);
     if (com_init && mta != com_mta) return 0x80010106u;
     if (com_init++) return S_FALSE;
     com_mta = mta;
@@ -240,25 +249,24 @@ void vigil_com_thread_done(void) {
     if (com_mta) atomic_fetch_sub(&mta_users, 1);
     if (com_main) atomic_store(&main_sta, 0);
     com_main = com_mta = false;
-    com_init = 0;
+    com_init = 0; ole_init = 0;
 }
-F(CoInitializeEx) { return apartment_enter(!(U32(1) & 2)); }
-F(CoInitialize) { return apartment_enter(false); }
+F(CoInitializeEx) { return arg(c, 0) ? E_INVALIDARG : apartment_enter(!(U32(1) & 2)); }
+F(CoInitialize) { return arg(c, 0) ? E_INVALIDARG : apartment_enter(false); }
 F(CoUninitialize) {
     if (com_init == 1) vigil_com_thread_done();
     else if (com_init) com_init--;
     return 0;
 }
-#define f_OleInitialize f_CoInitialize
-#define f_OleUninitialize f_CoUninitialize
+F(OleInitialize) { u32 e = (u32)f_CoInitialize(c); return (i32)e < 0 ? e : ole_init++ ? S_FALSE : S_OK; } // S_FALSE là OLE đã có, không phải COM đã có
+F(OleUninitialize) { if (!ole_init) return 0; ole_init--; return f_CoUninitialize(c); }
 F(CoInitializeSecurity) {
-    static _Atomic u32 security;
-    if (security) return 0x80010119u; // RPC_E_TOO_LATE
+    if (com_security) return 0x80010119u; // RPC_E_TOO_LATE
     if (I32(1) < -1 || (I32(1) > 0 && !arg(c, 2)) || arg(c, 3) || arg(c, 8) ||
         U32(4) > 6 || U32(5) > 4) return E_INVALIDARG;
     if (arg(c, 0) || I32(1) > 0 || arg(c, 6) || U32(7)) return E_NOTIMPL;
     u32 empty = 0, flags = 1 | (U32(4) << 8) | (U32(5) << 16);
-    return atomic_compare_exchange_strong(&security, &empty, flags) ? S_OK : 0x80010119u;
+    return atomic_compare_exchange_strong(&com_security, &empty, flags) ? S_OK : 0x80010119u;
 }
 F(CoGetApartmentType) {
     if (!arg(c, 0) || !arg(c, 1)) return E_POINTER;
@@ -302,13 +310,31 @@ static u32 clsid_from_progid(const char *s, Guid *g) {
 }
 F(CLSIDFromProgID) { char s[600]; if (!arg(c, 0) || !arg(c, 1)) return E_INVALIDARG; w2a(P(u16, 0), -1, s, sizeof(s)); return clsid_from_progid(s, P(Guid, 1)); }
 #define f_CLSIDFromProgIDEx f_CLSIDFromProgID
-F(CLSIDFromString) {
-    char s[600]; Guid *g = P(Guid, 1); if (!g) return E_INVALIDARG;
-    memset(g, 0, 16); if (!arg(c, 0)) return S_OK;
-    w2a(P(u16, 0), -1, s, sizeof(s));
-    return *s == '{' ? guid_parse(s, g) ? S_OK : CO_E_CLASSSTRING : clsid_from_progid(s, g);
+static bool hex_run(const u16 **p, int n, u32 *v) { *v = 0; for (; n; n--, ++*p) { u32 h = **p, d = h - '0' < 10 ? h - '0' : (h | 32) - 'a' < 6 ? (h | 32) - 'a' + 10 : 16; if (d > 15) return false; *v = *v << 4 | d; } return true; }
+static bool guid_fill(const u16 *p, Guid *g) { // "{...}": ghi dần từng phần như Windows, chữ sai giữa chừng vẫn để lại phần đã đọc
+    static const u8 dash[8] = { 1, 0, 1 };
+    u32 v; bool ok;
+    p++;
+    ok = hex_run(&p, 8, &v); g->a = ok ? v : 0; if (!ok || *p++ != '-') return false;
+    if (!hex_run(&p, 4, &v)) return false;
+    g->b = (u16)v; if (*p++ != '-' || !hex_run(&p, 4, &v)) return false;
+    g->c = (u16)v;
+    for (int i = 0; i < 8; i++) { if (dash[i] && *p++ != '-') return false; if (!hex_run(&p, 2, &v)) return false; g->d[i] = (u8)v; }
+    return *p == '}' && !p[1];
 }
-F(IIDFromString) { char s[64]; if (!arg(c, 1)) return E_INVALIDARG; memset(P(void, 1), 0, 16); if (!arg(c, 0)) return S_OK; w2a(P(u16, 0), -1, s, sizeof(s)); return *s == '{' && guid_parse(s, P(Guid, 1)) ? S_OK : 0x800401F4u; }
+F(CLSIDFromString) {
+    char s[600]; Guid *g = P(Guid, 1); const u16 *w = P(u16, 0); if (!g) return E_INVALIDARG;
+    if (!w) { memset(g, 0, 16); return S_OK; }
+    if (!*w) return CO_E_CLASSSTRING;
+    if (*w == '{') return guid_fill(w, g) ? S_OK : CO_E_CLASSSTRING;
+    w2a(w, -1, s, sizeof(s)); return clsid_from_progid(s, g);
+}
+F(IIDFromString) { // sai độ dài là tham số sai, đúng độ dài mà sai chữ mới là CO_E_IIDSTRING
+    Guid *g = P(Guid, 1); const u16 *w = P(u16, 0); if (!g) return E_INVALIDARG;
+    if (!w) { memset(g, 0, 16); return S_OK; }
+    if (wlen(w) != 38) return E_INVALIDARG;
+    return *w == '{' && guid_fill(w, g) ? S_OK : 0x800401F4u;
+}
 F(ProgIDFromCLSID) { char t[40], p[100]; if (!arg(c, 1)) return E_INVALIDARG; guid_text(P(Guid, 0), t); snprintf(p, sizeof(p), "0 CLSID\\%s\\ProgID", t); char *s = reg_text(p, NULL); *P(u64, 1) = s ? (u64)task_text(s) : 0; free(s); return *P(u64, 1) ? S_OK : REGDB_E_CLASSNOTREG; }
 F(IsEqualGUID) { return guid_eq(P(Guid, 0), P(Guid, 1)); }
 static void guid_new(Guid *g) {
@@ -346,7 +372,7 @@ F(mal_free) { proc_free(P(void, 1)); return 0; }
 F(mal_size) { return arg(c, 1) ? proc_size(P(void, 1)) : ~0ull; }
 F(mal_mine) { return !arg(c, 1) ? ~0ull : proc_size(P(void, 1)) != ~0ull; }
 F(mal_min) { return 0; }
-F(CoGetMalloc) { static const ApiFn fn[] = { f_mal_qi, f_mal_one, f_mal_one, f_mal_alloc, f_mal_realloc, f_mal_free, f_mal_size, f_mal_mine, f_mal_min }; malloc_vt = com_vtable("IMalloc", fn, 9); if (!arg(c, 1)) return E_INVALIDARG; *P(u64, 1) = (u64)&malloc_vt; return S_OK; }
+F(CoGetMalloc) { static const ApiFn fn[] = { f_mal_qi, f_mal_one, f_mal_one, f_mal_alloc, f_mal_realloc, f_mal_free, f_mal_size, f_mal_mine, f_mal_min }; malloc_vt = com_vtable("IMalloc", fn, 9); if (!arg(c, 1)) return E_INVALIDARG; *P(u64, 1) = 0; if (U32(0) != 1) return E_INVALIDARG; *P(u64, 1) = (u64)&malloc_vt; return S_OK; }
 F(CoGetMallocOnly) { c->r[RDX] = arg(c, 0); c->r[RCX] = 1; return f_CoGetMalloc(c); }
 
 // ======== IStream: trên HGLOBAL hoặc trên tệp ========
@@ -394,12 +420,12 @@ static u32 st_write(Stream *s, const void *buf, u32 n, u32 *put) {
     else { LOCK(s->g->mu); if (s->g->h) s->g->mem = hglobal_ptr(s->g->h); bool ok = s->pos + n <= s->g->size || glob_size(s->g, s->pos + n); if (ok && n) memcpy(s->g->mem + s->pos, buf, n); UNLOCK(s->g->mu); if (!ok) return 0x80030070u; }
     s->pos += n; *put = n; return S_OK;
 }
-F(st_read_) { u32 n; if (!arg(c, 1)) return 0x80030009u; u32 r = st_read(P(Stream, 0), P(void, 1), U32(2), &n); if (P(u32, 3)) *P(u32, 3) = n; return r ? r : S_OK; }
+F(st_read_) { u32 n; if (!arg(c, 1)) return P(Stream, 0)->fd < 0 ? E_INVALIDARG : 0x80030009u; u32 r = st_read(P(Stream, 0), P(void, 1), U32(2), &n); if (P(u32, 3)) *P(u32, 3) = n; return r ? r : S_OK; }
 F(st_write_) { u32 n; if (!arg(c, 1)) return 0x80030009u; u32 r = st_write(P(Stream, 0), P(void, 1), U32(2), &n); if (P(u32, 3)) *P(u32, 3) = n; return r; }
 static u64 st_len(Stream *s) { struct stat t; return s->fd < 0 ? s->g->size : fstat(s->fd, &t) ? 0 : (u64)t.st_size; }
 F(st_seek) {
-    Stream *s = P(Stream, 0); i64 d = (i64)arg(c, 1); u32 how = U32(2); if (how > 2) return 0x80030001u;
-    i64 to = how == 0 ? d : how == 1 ? (i64)s->pos + d : (i64)st_len(s) + d; if (to < 0) return 0x80030001u; // STG_E_INVALIDFUNCTION
+    Stream *s = P(Stream, 0); i64 d = (i64)arg(c, 1); u32 how = U32(2); if (how > 2) return 0x80030019u;
+    i64 to = how == 0 ? d : how == 1 ? (i64)s->pos + d : (i64)st_len(s) + d; if (to < 0) return 0x80030019u; // STG_E_SEEKERROR
     s->pos = (u64)to; if (P(u64, 3)) *P(u64, 3) = s->pos;
     return S_OK;
 }
@@ -418,7 +444,7 @@ F(st_nolock) { return 0x80030001u; }
 F(st_stat) {
     Stream *s = P(Stream, 0); u8 *o = P(u8, 1); if (!o) return 0x80030009u; // STATSTG 80 byte
     memset(o, 0, 80); if (!(U32(2) & 1) && s->name[0]) *(u64 *)o = (u64)task_text(s->name);
-    *(u32 *)(o + 8) = 2; *(u64 *)(o + 16) = st_len(s); *(u32 *)(o + 48) = s->mode; return S_OK;
+    *(u32 *)(o + 8) = 2; *(u64 *)(o + 16) = st_len(s); *(u32 *)(o + 48) = s->fd >= 0 ? s->mode : 0; return S_OK;
 }
 F(st_clone) { Stream *s = P(Stream, 0), *n; if (!arg(c, 1)) return 0x80030009u; int fd = s->fd >= 0 ? fcntl(s->fd, F_DUPFD_CLOEXEC, 3) : -1; if (s->g) atomic_fetch_add(&s->g->ref, 1); n = stream_new(s->g, fd); n->pos = s->pos; n->mode = s->mode; strcpy(n->name, s->name); *P(u64, 1) = (u64)n; return S_OK; }
 static Stream *stream_new(Glob *g, int fd) {
@@ -640,9 +666,6 @@ F(CoWaitForMultipleHandles) { // (cờ, ms, số, mảng, *chỉ số)
 F(CoWaitForMultipleObjects) { return f_CoWaitForMultipleHandles(c); }
 #include "nt_com_moniker.h"
 F(CoGetInstanceFromFile) { return E_NOTIMPL; }
-F(GetRunningObjectTable) { if (P(u64, 1)) *P(u64, 1) = 0; return E_UNEXPECTED; }
-F(CreateBindCtx) { if (P(u64, 1)) *P(u64, 1) = 0; return E_NOTIMPL; }
-F(CreateItemMoniker) { if (P(u64, 2)) *P(u64, 2) = 0; return E_NOTIMPL; }
 F(StgIsStorageFile) { char n[2048], h[4096]; u8 b[8] = { 0 }; w2a(P(u16, 0), -1, n, sizeof(n)); FILE *f = path_host(n, h, sizeof(h)) ? fopen(h, "re") : NULL; if (!f) return 0x80030002u; size_t k = fread(b, 1, 8, f); fclose(f); return k == 8 && !memcmp(b, "\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", 8) ? S_OK : S_FALSE; }
 F(OleRun) { return S_OK; }
 F(OleIsRunning) { return 1; }
@@ -654,12 +677,96 @@ F(ReleaseStgMedium) { // {tymed, con trỏ, pUnkForRelease}
     if (unk) com_release(unk); else if (m[0] == 1) proc_free(p); else if (m[0] == 2) proc_free(p); else if (m[0] == 4 || m[0] == 8) com_release(p);
     memset(m, 0, 24); return 0;
 }
-F(RegisterDragDrop) { return S_OK; }
-F(RevokeDragDrop) { return S_OK; }
+// Cửa sổ nhận kéo thả: giữ lượt của IDropTarget tới khi gỡ, đúng cách OLE làm
+typedef struct Drop { struct Drop *next; u64 hwnd; void *target; } Drop;
+static Drop *drops;
+MUTEX(drop_mu);
+static bool is_window(Cpu *c, u64 h) { u64 fn = h ? api_address("user32", "IsWindow") : 0; return fn && guest_call(c, fn, 1, &h); }
+F(RegisterDragDrop) {
+    u64 h = arg(c, 0); void *t = P(void, 1);
+    if (!t) return E_INVALIDARG;
+    if (!is_window(c, h)) return 0x80040102u; // DRAGDROP_E_INVALIDHWND
+    Drop *n = malloc(sizeof *n); if (!n) return E_OUTOFMEMORY;
+    LOCK(drop_mu);
+    Drop *d = drops; while (d && d->hwnd != h) d = d->next;
+    if (!d) { n->hwnd = h; n->target = t; n->next = drops; drops = n; }
+    UNLOCK(drop_mu);
+    if (d) { free(n); return 0x80040101u; } // DRAGDROP_E_ALREADYREGISTERED
+    com_addref(t); return S_OK;
+}
+F(RevokeDragDrop) {
+    u64 h = arg(c, 0); Drop *hit = NULL;
+    LOCK(drop_mu); for (Drop **p = &drops; *p; p = &(*p)->next) if ((*p)->hwnd == h) { hit = *p; *p = hit->next; break; } UNLOCK(drop_mu);
+    if (!hit) return is_window(c, h) ? 0x80040100u : 0x80040102u;
+    com_release(hit->target); free(hit); return S_OK;
+}
 F(DoDragDrop) { if (P(u32, 3)) *P(u32, 3) = 0; return 0x00040101u; } // DRAGDROP_S_CANCEL
 F(OleFlushClipboard) { return S_OK; }
 F(OleSetClipboard) { return arg(c, 0) ? E_NOTIMPL : S_OK; }
-F(OleGetClipboard) { if (P(u64, 0)) *P(u64, 0) = 0; return 0x800401D0u; } // CLIPBRD_E_CANT_OPEN
+// IDataObject nhìn vào bộ nhớ tạm của user32: mọi dữ liệu trao bằng HGLOBAL, người gọi giữ bản sao
+typedef struct { u16 cf, pad[3]; u64 ptd; u32 aspect; i32 index; u32 tymed, pad2; } FormatEtc;
+typedef struct { u32 tymed, pad; u64 h, unk; } StgMedium;
+static u64 u32fn(const char *fn, int n, const u64 *a) { return guest_call(&self->cpu, api_address("user32", fn), n, a); }
+typedef struct { u64 vt; _Atomic u32 ref; u32 n, at; u16 fmt[]; } ClipObj; // cùng khuôn cho đối tượng dữ liệu và bộ đếm dạng
+static bool clip_iid(const Guid *g, u32 a) { Guid id = IID_IUnknown; if (g && guid_eq(g, &id)) return true; id.a = a; return g && guid_eq(g, &id); }
+static u64 clip_query(Cpu *c, u32 a) { if (!arg(c, 2)) return E_POINTER; bool ok = clip_iid(P(Guid, 1), a); *P(u64, 2) = ok ? arg(c, 0) : 0; if (ok) atomic_fetch_add(&P(ClipObj, 0)->ref, 1); return ok ? S_OK : missing_iid(P(Guid, 1)); }
+F(cb_qi) { return clip_query(c, 0x10e); }
+F(cb_add) { return atomic_fetch_add(&P(ClipObj, 0)->ref, 1) + 1; }
+F(cb_release) { ClipObj *o = P(ClipObj, 0); u32 n = atomic_fetch_sub(&o->ref, 1) - 1; if (!n) free(o); return n; }
+static u32 cb_check(const FormatEtc *f) {
+    if (!f) return E_INVALIDARG;
+    if (f->index != -1 && f->index) return 0x80040068u; // DV_E_LINDEX
+    if (f->aspect != 1) return 0x8004006Bu;             // DV_E_DVASPECT
+    if (!u32fn("IsClipboardFormatAvailable", 1, (u64[]){ f->cf })) return 0x80040064u; // DV_E_FORMATETC
+    return f->tymed & 1 ? S_OK : 0x80040069u;           // DV_E_TYMED
+}
+F(cb_get) {
+    const FormatEtc *f = P(FormatEtc, 1); StgMedium *m = P(StgMedium, 2); if (!m) return E_INVALIDARG;
+    memset(m, 0, sizeof *m);
+    u32 e = cb_check(f); if (e) return e;
+    if (!u32fn("OpenClipboard", 1, (u64[]){ 0 })) return 0x800401D0u; // CLIPBRD_E_CANT_OPEN
+    u64 h = u32fn("GetClipboardData", 1, (u64[]){ f->cf }), n = h ? hglobal_size(h) : ~0ull; void *from = n != ~0ull ? hglobal_ptr(h) : NULL;
+    u64 copy = from ? k32("GlobalAlloc", 2, (u64[]){ 0x2002, n }) : 0;
+    if (copy) memcpy(hglobal_ptr(copy), from, n);
+    u32fn("CloseClipboard", 0, NULL);
+    if (!copy) return from ? 0x80030008u : 0x80040064u;
+    m->tymed = 1; m->h = copy; return S_OK;
+}
+F(cb_ask) { return cb_check(P(FormatEtc, 1)); }
+F(cb_canon) { if (!arg(c, 1) || !arg(c, 2)) return E_INVALIDARG; *P(FormatEtc, 2) = *P(FormatEtc, 1); P(FormatEtc, 2)->ptd = 0; return 0x00040130u; } // DATA_S_SAMEFORMATETC
+F(cb_noadvise) { return 0x80040003u; }                  // OLE_E_ADVISENOTSUPPORTED
+F(fe_qi) { return clip_query(c, 0x103); }
+F(fe_next) {
+    ClipObj *o = P(ClipObj, 0); FormatEtc *f = P(FormatEtc, 2); u32 n = 0; if (!f || (U32(1) != 1 && !arg(c, 3))) return E_INVALIDARG;
+    for (; n < U32(1) && o->at < o->n; n++) f[n] = (FormatEtc){ .cf = o->fmt[o->at++], .aspect = 1, .index = -1, .tymed = 1 };
+    if (arg(c, 3)) *P(u32, 3) = n;
+    return n == U32(1) ? S_OK : S_FALSE;
+}
+F(fe_skip) { ClipObj *o = P(ClipObj, 0); u32 left = o->n - o->at, n = U32(1); o->at += n < left ? n : left; return n <= left ? S_OK : S_FALSE; }
+F(fe_reset) { P(ClipObj, 0)->at = 0; return S_OK; }
+static ClipObj *formats_new(u32 n) {
+    static const ApiFn fn[] = { f_fe_qi, f_cb_add, f_cb_release, f_fe_next, f_fe_skip, f_fe_reset, NULL };
+    ClipObj *o = calloc(1, sizeof *o + n * 2); if (!o) return NULL;
+    o->vt = com_vtable("IEnumFORMATETC", fn, 7); atomic_init(&o->ref, 1); return o;
+}
+F(cb_enum) {
+    if (!arg(c, 2)) return E_POINTER;
+    *P(u64, 2) = 0; if (U32(1) != 1) return E_NOTIMPL;
+    ClipObj *o = formats_new(64); if (!o) return E_OUTOFMEMORY;
+    if (u32fn("OpenClipboard", 1, (u64[]){ 0 })) {
+        for (u64 f = 0; o->n < 64 && (f = (u32)u32fn("EnumClipboardFormats", 1, (u64[]){ f })); ) if (f != 2 && f != 3 && f != 9 && f != 14) o->fmt[o->n++] = (u16)f; // bỏ các dạng không nằm trong HGLOBAL
+        u32fn("CloseClipboard", 0, NULL);
+    }
+    *P(void *, 2) = o; return S_OK;
+}
+F(OleGetClipboard) {
+    static const ApiFn fn[] = { f_cb_qi, f_cb_add, f_cb_release, f_cb_get, NULL, f_cb_ask, f_cb_canon, NULL, f_cb_enum, f_cb_noadvise, f_cb_noadvise, f_cb_noadvise };
+    if (!arg(c, 0)) return E_INVALIDARG;
+    *P(u64, 0) = 0; if (!ole_init) return CO_E_NOTINITIALIZED;
+    ClipObj *o = calloc(1, sizeof *o); if (!o) return E_OUTOFMEMORY;
+    o->vt = com_vtable("IDataObject", fn, 12); atomic_init(&o->ref, 1);
+    *P(void *, 0) = o; return S_OK;
+}
 F(OleIsCurrentClipboard) { return S_FALSE; }
 F(OleTranslateColor) { u32 v = U32(0); if (v >> 24 == 0x80) { u64 f = api_address("user32", "GetSysColor"), a = v & 0xff; v = f ? (u32)guest_call(c, f, 1, &a) : 0; } if (P(u32, 2)) *P(u32, 2) = v & 0xffffff; return S_OK; }
 
@@ -865,7 +972,7 @@ static u32 sa_copy_items(Sa *to, const Sa *from) { u64 n = sa_count(from); if (f
 static Sa *sa_dup(const Sa *a) { Sa *n = sa_desc(a->dims); if (!n) return NULL; memcpy((u8 *)n - 16, (const u8 *)a - 16, 16 + sizeof(Sa) + sizeof(Bound) * a->dims); n->locks = 0; n->features &= (u16)~(FA_STATIC | FA_FIXED | 1); n->data = proc_alloc(sa_count(a) * a->size, true); if (!n->data) { sa_free_desc(n); return NULL; } sa_copy_items(n, a); return n; }
 F(SafeArrayCreate) { return (u64)sa_new((u16)U32(0), U32(1), P(Bound, 2)); }
 #define f_SafeArrayCreateEx f_SafeArrayCreate
-F(SafeArrayCreateVector) { Bound b = { U32(2), I32(1) }; return (u64)sa_new((u16)U32(0), 1, &b); }
+F(SafeArrayCreateVector) { Bound b = { U32(2), I32(1) }; Sa *a = sa_new((u16)U32(0), 1, &b); if (a && !wow_on) a->features |= 0x2000; return (u64)a; } // FADF_CREATEVECTOR chỉ có ở bản 64 bit
 #define f_SafeArrayCreateVectorEx f_SafeArrayCreateVector
 F(SafeArrayAllocDescriptor) { if (!arg(c, 1)) return E_POINTER; Sa *a = sa_desc(U32(0)); *P(u64, 1) = (u64)a; return a ? S_OK : E_INVALIDARG; }
 F(SafeArrayAllocDescriptorEx) { Sa *a = sa_desc(U32(1)); *P(u64, 2) = (u64)a; if (!a) return E_INVALIDARG; u16 vt = (u16)U32(0); *sa_vt(a) = vt; a->size = vt_size(vt); a->features = (u16)(FA_VARTYPE | (vt == 8 ? FA_BSTR : vt == 13 ? FA_UNKNOWN : vt == 9 ? FA_DISPATCH : vt == 12 ? FA_VARIANT : 0)); return S_OK; }
@@ -948,18 +1055,36 @@ F(DosDateTimeToVariantTime) { u32 d = U32(0), t = U32(1); SysTime s = { (u16)(19
 F(VariantTimeToDosDateTime) { SysTime s; if (!date_to_st(argd(c, 0), &s) || s.y < 1980 || s.y > 2107) return 0; *P(u16, 1) = (u16)((s.y - 1980) << 9 | s.m << 5 | s.d); *P(u16, 2) = (u16)(s.h << 11 | s.mi << 5 | s.s / 2); return 1; }
 static bool parse_date(const char *s, double *v) { int a, b, y, h = 0, m = 0, sec = 0; char ap[4] = ""; SysTime t = { 0 }; if (sscanf(s, "%d-%d-%d%*[ T]%d:%d:%d", &y, &a, &b, &h, &m, &sec) >= 3 && y > 31) {} else if (sscanf(s, "%d/%d/%d %d:%d:%d %3s", &a, &b, &y, &h, &m, &sec, ap) < 3) return false; if (y < 100) y += y < 30 ? 2000 : 1900; if ((ap[0] | 32) == 'p' && h < 12) h += 12; if ((ap[0] | 32) == 'a' && h == 12) h = 0; if (a < 1 || a > 12 || b < 1 || b > 31 || h > 23 || m > 59 || sec > 59) return false; t = (SysTime){ (u16)y, (u16)a, 0, (u16)b, (u16)h, (u16)m, (u16)sec, 0 }; *v = st_to_date(&t); return true; }
 
+static bool money_text(char *p, char *o) { // "$1,234.5", "(5)", " -1,000 ": bỏ dấu tiền, dấu hàng nghìn và ngoặc âm. o ít nhất dài bằng p
+    size_t n = strlen(p); bool neg = false, cash = false, dot = false, digit = false; char *w = o;
+    if (n > 1 && p[0] == '(' && p[n - 1] == ')') { neg = true; p[n - 1] = 0; p++; }
+    for (; *p; p++) {
+        if (*p == '$' && !cash && !digit && !dot) cash = true;
+        else if ((*p == '-' || *p == '+') && !digit && !dot && w == o && !neg) *w++ = *p;
+        else if (*p == ' ' && !digit && !dot) {}
+        else if (*p == ',' && digit && !dot) {}
+        else if (*p == '.' && !dot) { dot = true; *w++ = *p; }
+        else if (*p >= '0' && *p <= '9') { digit = true; *w++ = *p; }
+        else if ((*p | 32) == 'e' && digit) { while (*p) *w++ = *p++; break; }
+        else return false;
+    }
+    *w = 0; if (!digit) return false;
+    if (neg) { memmove(o + 1, o, strlen(o) + 1); *o = '-'; }
+    return true;
+}
 static bool num_text(const u16 *w, u32 n, double *d, i64 *i, bool *whole) { // số trong chữ; bỏ khoảng trắng hai đầu
     char t[400], *p = t, *e; w2a(w, n, t, sizeof(t)); while (*p == ' ' || *p == '\t') p++;
     size_t k = strlen(p); while (k && (p[k - 1] == ' ' || p[k - 1] == '\t')) p[--k] = 0;
     if (!*p) return false;
     if (p[0] == '&' && (p[1] | 32) == 'h') { *i = (i64)strtoull(p + 2, &e, 16); *d = (double)*i; *whole = true; return !*e; }
+    char plain[402]; if (*p != '&' && strpbrk(p, "$,(")) { if (!money_text(p, plain)) return false; p = plain; }
     if ((*p | 32) == 'i' || (*p | 32) == 'n' || strchr(p, 'x') || strchr(p, 'X')) return false;
     *d = strtod(p, &e); if (*e) return false;
     *whole = !strpbrk(p, ".eE"); *i = *whole ? (i64)strtoll(p, NULL, 10) : 0; return true;
 }
 u32 var_dec_change(void *out, u16 to, const void *in, u16 from) __attribute__((weak)); // nt_them_cuaso2_var.c: DECIMAL
 static i64 round_even(double v) { return (i64)nearbyint(v); } // Windows làm tròn về số chẵn
-static u32 var_change(Var *out, const Var *src, u16 vt) {
+static u32 var_change_ex(Var *out, const Var *src, u16 flags, u16 vt) {
     Var v, r = { .vt = vt }; u32 e = var_deref(&v, src); double d = 0; i64 i = 0; u64 u = 0; bool real = false, big = false;
     if (e) return e;
     if (v.vt == vt) { Var t = { 0 }; if ((e = var_copy(&t, &v))) return e; if (out == src || out->vt) var_clear(out); *out = t; return S_OK; }
@@ -975,7 +1100,7 @@ static u32 var_change(Var *out, const Var *src, u16 vt) {
     case VT_BSTR: {
         bool whole = false; u32 n = bstr_bytes(v.q) / 2; char t[128]; w2a(v.p, n < 127 ? n : 127, t, sizeof(t));
         if (vt == VT_BOOL) { if (!strcasecmp(t, "true") || !strcasecmp(t, "#TRUE#")) { r.i2 = -1; goto done; } if (!strcasecmp(t, "false") || !strcasecmp(t, "#FALSE#")) { r.i2 = 0; goto done; } }
-        if (vt == VT_DATE) { if (parse_date(t, &r.r8)) goto done; }
+        if (vt == VT_DATE) { if (parse_date(t, &r.r8)) goto done; return DISP_E_TYPEMISMATCH; } // chữ chỉ có số không phải ngày
         if (!num_text(v.p, n, &d, &i, &whole)) return DISP_E_TYPEMISMATCH;
         real = !whole; break; }
     case VT_UNKNOWN: if (vt == VT_DISPATCH) { static const Guid disp = { 0x20400, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } }; if (!v.p || com_qi(v.p, &disp, &r.p)) return DISP_E_TYPEMISMATCH; goto done; } return DISP_E_TYPEMISMATCH;
@@ -983,6 +1108,8 @@ static u32 var_change(Var *out, const Var *src, u16 vt) {
     default: return DISP_E_TYPEMISMATCH;
     }
     if (real && (vt == VT_I1 || vt == VT_I2 || vt == VT_I4 || vt == VT_INT || vt == VT_I8 || vt == VT_UI1 || vt == VT_UI2 || vt == VT_UI4 || vt == VT_UINT || vt == VT_UI8)) { if (!(d > -9.3e18 && d < (vt == VT_UI8 ? 1.85e19 : 9.3e18))) return DISP_E_OVERFLOW; if (vt == VT_UI8 && d >= 9.2e18) { r.q = (u64)d; goto done; } i = round_even(d); }
+    if (v.vt == VT_BOOL && i && vt >= VT_UI1 && vt <= VT_UINT && vt != VT_INT && vt != VT_I8) { r.q = vt == VT_UI1 ? 0xff : vt == VT_UI2 ? 0xffff : vt == VT_UI8 ? ~0ull : 0xffffffffu; goto done; } // VARIANT_TRUE là -1 theo bit
+    if ((v.vt == VT_I4 || v.vt == VT_INT) && (vt == VT_UI4 || vt == VT_UINT)) { r.u4 = (u32)v.i4; goto done; } // cùng cỡ thì giữ nguyên bit
     #define FIT(lo, hi) do { if (big || i < (lo) || i > (hi)) return DISP_E_OVERFLOW; } while (0)
     switch (vt) {
     case VT_EMPTY: case VT_NULL: break;
@@ -995,9 +1122,9 @@ static u32 var_change(Var *out, const Var *src, u16 vt) {
     case VT_CY: d = real ? d : (double)i; if (fabs(d) > 9.2e14) return DISP_E_OVERFLOW; r.i8 = round_even(d * 10000.0); break;
     case VT_BSTR: {
         char t[64];
-        if (v.vt == VT_EMPTY) strcpy(t, ""); else if (v.vt == VT_BOOL) strcpy(t, v.i2 ? "True" : "False"); else if (v.vt == VT_UI8) snprintf(t, sizeof(t), "%llu", (unsigned long long)u); else if (v.vt == VT_ERROR) return DISP_E_TYPEMISMATCH;
+        if (v.vt == VT_EMPTY) strcpy(t, ""); else if (v.vt == VT_BOOL) { if (flags & 2) strcpy(t, v.i2 ? "True" : "False"); else snprintf(t, sizeof t, "%d", v.i2); } // VARIANT_ALPHABOOL else if (v.vt == VT_UI8) snprintf(t, sizeof(t), "%llu", (unsigned long long)u); else if (v.vt == VT_ERROR) return DISP_E_TYPEMISMATCH;
         else if (v.vt == VT_DATE) { SysTime s; if (!date_to_st(d, &s)) return DISP_E_OVERFLOW; u32 h = s.h % 12 ? s.h % 12 : 12; bool time = d != trunc(d), day = trunc(d) != 0 || !time; size_t n = 0; t[0] = 0; if (day) n = (size_t)snprintf(t, sizeof(t), "%u/%u/%u", s.m, s.d, s.y); if (time) snprintf(t + n, sizeof(t) - n, "%s%u:%02u:%02u %s", day ? " " : "", h, s.mi, s.s, s.h < 12 ? "AM" : "PM"); }
-        else if (real) { snprintf(t, sizeof(t), v.vt == VT_R4 ? "%.7G" : "%.15G", d); } else snprintf(t, sizeof(t), "%lld", (long long)i);
+        else if (real) { int top = v.vt == VT_R4 ? 7 : 15; snprintf(t, sizeof(t), "%.*G", top, d); char *x = strstr(t, "E-"); if (x) { int digits = 0; for (char *q = t; q < x; q++) digits += *q >= '0' && *q <= '9'; int after = atoi(x + 2) + digits - 1; if (after <= top) snprintf(t, sizeof(t), "%.*f", after, d); } } else snprintf(t, sizeof(t), "%lld", (long long)i);
         if (!(r.q = bstr_text(t))) return E_OUTOFMEMORY;
         break; }
     default: return DISP_E_TYPEMISMATCH;
@@ -1006,12 +1133,13 @@ done:
     if (out != src || !(src->vt & VT_BYREF)) var_clear(out);
     *out = r; return S_OK;
 }
+static u32 var_change(Var *out, const Var *src, u16 vt) { return var_change_ex(out, src, 2, vt); }
 F(VariantInit) { P(Var, 0)->vt = VT_EMPTY; return 0; }
 F(VariantClear) { return var_clear(P(Var, 0)); }
 F(VariantCopy) { return arg(c, 0) && arg(c, 1) ? var_copy(P(Var, 0), P(Var, 1)) : E_INVALIDARG; }
 F(VariantCopyInd) { Var t; u32 e = var_deref(&t, P(Var, 1)); return e ? e : var_copy(P(Var, 0), &t); }
-F(VariantChangeType) { return arg(c, 0) && arg(c, 1) ? var_change(P(Var, 0), P(Var, 1), (u16)U32(3)) : E_INVALIDARG; }
-F(VariantChangeTypeEx) { return arg(c, 0) && arg(c, 1) ? var_change(P(Var, 0), P(Var, 1), (u16)U32(4)) : E_INVALIDARG; }
+F(VariantChangeType) { return arg(c, 0) && arg(c, 1) ? var_change_ex(P(Var, 0), P(Var, 1), (u16)U32(2), (u16)U32(3)) : E_INVALIDARG; }
+F(VariantChangeTypeEx) { return arg(c, 0) && arg(c, 1) ? var_change_ex(P(Var, 0), P(Var, 1), (u16)U32(3), (u16)U32(4)) : E_INVALIDARG; }
 // VarXFromStr, VarBstrFromX: đi qua var_change
 static u32 from_text(Cpu *c, u16 vt, u32 n) { Var s = { .vt = VT_BSTR }, o = { 0 }; s.q = bstr_new(P(void, 0), (u32)wlen(P(u16, 0)) * 2); u32 e = var_change(&o, &s, vt); bstr_free(s.q); if (!e) memcpy(P(void, 3), &o.q, n); return e; }
 #define FROM(T, vt, n) F(Var##T##FromStr) { return from_text(c, vt, n); }
@@ -1090,7 +1218,11 @@ F(OleCreateFontIndirect) { if (P(u64, 2)) *P(u64, 2) = 0; return E_NOTIMPL; }
 
 // PROPVARIANT cùng khuôn với VARIANT, thêm vài kiểu
 static void prop_clear(Var *v) { if (!v) return; u16 t = v->vt; if (t == 30 || t == 31 || t == 72 || t == 71) proc_free(v->p); else if (t == 65 || t == 70) proc_free((void *)v->rec[1]); else if (t & 0x1000) { if ((t & 0xfff) == 30 || (t & 0xfff) == 31) for (u32 i = 0; i < v->u4; i++) proc_free(((void **)v->rec[1])[i]); proc_free((void *)v->rec[1]); } else if (t >= 66 && t <= 69) com_release(v->p); else if (vt_ok(t)) var_clear(v); memset(v, 0, 24); }
-F(PropVariantClear) { prop_clear(P(Var, 0)); return S_OK; }
+static bool prop_ok(u16 vt) { // các kiểu PROPVARIANT được phép mang
+    u16 t = vt & 0xfff; if (vt & 0x8000 || (vt & 0x1000 && vt & 0x6000)) return false;
+    return t <= VT_DECIMAL ? t != 15 : (t >= VT_I1 && t <= VT_UINT) || t == 30 || t == 31 || (t >= 64 && t <= 73);
+}
+F(PropVariantClear) { Var *v = P(Var, 0); if (!v) return S_OK; if (!prop_ok(v->vt)) return 0x80030057u; prop_clear(v); return S_OK; } // STG_E_INVALIDPARAMETER
 F(FreePropVariantArray) { for (u32 i = 0; i < U32(0); i++) prop_clear(P(Var, 1) + i); return S_OK; }
 F(PropVariantCopy) {
     Var *o = P(Var, 0); const Var *v = P(Var, 1); u16 t = v->vt; *o = *v;

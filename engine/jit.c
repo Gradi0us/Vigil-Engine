@@ -1952,6 +1952,7 @@ static bool system_op(const Insn *i) {
         ubfx(3, RNZ, 30, 2); bfi(4, 1, 3, 6, 2); ubfx(3, RNZ, 28, 1); bfi(4, 1, 3, 11, 1);
         cpu_ld(2, 3, offsetof(Cpu, df)); bfi(4, 1, 3, 10, 1);
         cpu_ld(2, 3, offsetof(Cpu, ef_id)); bfi(4, 1, 3, 18, 1); ubfx(3, 3, 1, 1); bfi(4, 1, 3, 21, 1);
+        cpu_ld(2, 3, offsetof(Cpu, af)); bfi(4, 1, 3, 4, 1);
         push(1);
         return true;
     case O_POPF:
@@ -1964,16 +1965,40 @@ static bool system_op(const Insn *i) {
             ubfx(1, 0, 2, 1); logi(4, 2, RPF, 1, 1);
         }
         nat = N_NONE; canon = true;
-        ubfx(1, 0, 10, 1); cpu_st(2, 1, offsetof(Cpu, df));
+        ubfx(1, 0, 10, 1); cpu_st(2, 1, offsetof(Cpu, df)); ubfx(1, 0, 4, 1); cpu_st(2, 1, offsetof(Cpu, af));
         ubfx(1, 0, 18, 1); ubfx(3, 0, 21, 1); bfi(4, 1, 3, 1, 1); cpu_st(2, 1, offsetof(Cpu, ef_id));
         slow_done(from);
         return true;
     }
     return false;
 }
+static u8 af_need[MAXI];                                                // PUSHF hay LAHF sau đó đọc AF do lệnh này đặt
+static bool fp_traps;                                                   // luồng đang để hở ngoại lệ số thực SSE: phép chia phải dừng đúng chỗ
+static void af_scan(void) {
+    memset(af_need, 0, sizeof af_need);
+    for (int k = 1; k < n_in; k++) if (in[k].op == O_PUSHF || in[k].op == O_LAHF)
+        for (int j = k - 1; j >= 0; j--) if ((flag_def(&in[j]) | LC) == LALL) { af_need[j] = 1; break; }
+}
+static bool af_emit(const Insn *i) { // tính AF từ toán hạng trước khi làm phép tính. false: để execute() làm cả hai
+    if (i->lock || i->dk != K_R || (i->sk != K_R && i->sk != K_I && i->sk != K_NONE)) return false;
+    bool sub = true;
+    switch (i->op) {
+    case O_AND: case O_OR: case O_XOR: case O_TEST: cpu_st(2, ZR, offsetof(Cpu, af)); return true;
+    case O_ADD: case O_INC: sub = false; break;
+    case O_SUB: case O_CMP: case O_DEC: break;
+    case O_NEG: ubfx(2, dst(i, 0), 0, 4); r3(A_SUB, 2, ZR, 2); goto put;
+    default: return false;
+    }
+    if (i->op == O_INC || i->op == O_DEC) mov_imm(4, 3, 1); else if (i->sk == K_I) mov_imm(4, 3, i->imm & 15); else ubfx(3, G(i->s), 0, 4);
+    ubfx(2, dst(i, 0), 0, 4); r3(sub ? A_SUB : A_ADD, 2, 2, 3);
+put:
+    ubfx(2, 2, 4, 1); cpu_st(2, 2, offsetof(Cpu, af));
+    return true;
+}
 static bool bcd_near;                                                   // khối có DAA, AAA...: các phép tính byte phải để lại AF, việc của execute32()
 static bool integer(const Insn *i) {
     int sz = i->size, lg = LG(sz);
+    if (af_need[cur] && !af_emit(i)) return false;
     if (bcd_near && sz == 1 && i->dk == K_R && (i->op == O_ADD || i->op == O_ADC || i->op == O_SUB || i->op == O_SBB || i->op == O_CMP)) return false;
     switch (i->op) {
     case O_ADD: case O_SUB: case O_AND: case O_OR: case O_XOR: case O_CMP: case O_TEST:
@@ -3653,7 +3678,13 @@ body:
         bool moved = src1 >= 0;
         if (moved && i->dk == K_X) asrc = VR(src1);
         if (cur == spin_index && (!i->lock || (i->op == O_BTS && !lse))) spin_probe(i, ea_reg(ea(i, 0)));
-        bool done = !op_is_vec(i->op) ? integer(i) : i->vex ? vex(i) : sse(i);
+        const int from = ncold; bool checked = false, risky = fp_traps && ((i->op >= O_V_DIVPS && i->op <= O_V_DIVSD) || (i->op >= O_V_SQRTPS && i->op <= O_V_SQRTSD));
+        if (risky && (i->op == O_V_DIVSS || i->op == O_V_DIVSD) && i->sk == K_X && !i->vex && !moved) { // số chia bằng 0 thì để execute() báo lỗi đúng lệnh này
+            const bool db = i->op == O_V_DIVSD;
+            umov(db ? 3 : 2, 0, VR(i->s), 0); ubfx(0, 0, 0, db ? 63 : 31); slow(cbz(8, false, 0)); checked = true; risky = false;
+        }
+        bool done = risky ? false : !op_is_vec(i->op) ? integer(i) : i->vex ? vex(i) : sse(i);
+        if (checked) slow_done(from);
         asrc = -1;
         if (order_now) vrun = false;
         if (!done) {
@@ -3881,6 +3912,13 @@ static Block *build(u64 rip) {
 
     bcd_near = false;
     for (int k = 0; wow_on && k < n_in; k++) bcd_near |= in[k].op == O_BCD;
+    af_scan();
+    fp_traps = hint && ~hint->mxcsr & 0x1f80; bool x87_open = hint && ~hint->fcw & 0x3f;
+    for (int k = 0; k < n_in; k++) { // từ điều khiển có thể đổi ngay trong khối
+        fp_traps |= in[k].op == O_LDMXCSR;
+        x87_open |= in[k].op == O_X87 && in[k].esc == 0xd9 && in[k].modrm < 0xc0 && (in[k].modrm >> 3 & 6) == 4;
+    }
+    if (x87_open) for (int k = 0; k < n_in; k++) if (in[k].op == O_NOP && in[k].cond == 1) { in[k].op = O_X87; in[k].esc = 0xd9; in[k].modrm = 0xd0; } // FWAIT như FNOP: có xét lỗi treo
 
     if (ahead_work && atomic_load(&ahead_waiters)) return NULL;
     jit_loop_turns = (u32)turns;
@@ -4459,7 +4497,9 @@ static void *translate_loop(void *unused) {
     }
     return NULL;
 }
+bool vm_noexec(u64 at) __attribute__((weak));
 static void *translate_request(Cpu *c, u64 rip) {
+    if (vm_noexec && vm_noexec(rip)) return NULL;                       // để step() báo lỗi
     if (!jobs_on) { hint = c; return jit_block(rip); }
     Translation job = { .ready = PTHREAD_COND_INITIALIZER, .cpu = c, .rip = rip };
     jit_note(JR_QUEUE);

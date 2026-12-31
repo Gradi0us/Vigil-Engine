@@ -511,7 +511,7 @@ static inline __attribute__((always_inline)) bool decode_any(const u8 *code, u64
     case 0x90: i->op = O_NOP; if (d.rex & 1) { i->op = O_XCHG; i->dk = i->sk = K_R; i->d = RAX; i->s = R8; } break;
     case 0x98: i->op = O_CBW; break;
     case 0x99: i->op = O_CWD; break;
-    case 0x9b: i->op = O_NOP; break;
+    case 0x9b: i->op = O_NOP; i->cond = 1; break; // FWAIT: chỉ có việc khi x87 còn lỗi chưa che
     case 0x9c: i->op = O_PUSHF; i->size = st; break;
     case 0x9d: i->op = O_POPF; i->size = st; break;
     case 0x9e: i->op = O_SAHF; break;

@@ -601,6 +601,9 @@ static u32 divide_error(Cpu *c) { // chia cho 0 hay thương quá to: nhìn lạ
     return v ? ST_INT_OVERFLOW : ST_DIV_ZERO;
 }
 
+static __thread bool no_exec;
+void seh_no_exec(Cpu *c);
+void seh_no_exec(Cpu *c) { no_exec = true; c->trap = ST_ACCESS; raise(SIGILL); } // DEP: chạy lệnh ở trang không cho chạy
 extern bool driver_fault(Cpu *c) __attribute__((weak)); // nt_driver_may.c: lệnh của nhân mà máy chủ driver làm thay được (CR8, trang KUSER_SHARED_DATA)
 extern bool vm_guard_hit_for(u64 at, bool wr); // nt_core.c
 static _Noreturn void fault_entry(void) { // đã rời signal handler, đang ở ngăn xếp thường của máy
@@ -615,7 +618,7 @@ static _Noreturn void fault_entry(void) { // đã rời signal handler, đang �
     else if (fault.sig == SIGTRAP) { r.code = ST_BREAKPOINT; r.n = 1; }
     else { // SIGILL do execute() báo: mã nằm sẵn trong c->trap. Bằng 0 thì là lệnh lạ trong chính mã C của engine
         r.code = c->trap ? c->trap : ST_ILLEGAL; if (c->trap) fault.pc = 0;
-        if (r.code == ST_ACCESS) { r.n = 2; r.info[1] = ~0ull; } // #GP: Windows không biết địa chỉ nên ghi -1
+        if (r.code == ST_ACCESS) { r.n = 2; r.info[0] = no_exec ? 8 : 0; r.info[1] = no_exec ? c->rip : ~0ull; bad_jump = no_exec; no_exec = false; } // #GP: Windows không biết địa chỉ nên ghi -1
         if (r.code == ST_BREAKPOINT) r.n = 1;
         c->trap = 0;
     }

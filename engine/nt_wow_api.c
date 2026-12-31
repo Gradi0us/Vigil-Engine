@@ -442,8 +442,8 @@ static bool query(Cpu *c, u32 at, u32 to, u32 len, u64 *out) { // MEMORY_BASIC_I
     if (image) {
         o[1] = image->base; o[2] = 0x80; o[6] = 0x1000000;
         u32 end = image->base + ((image->size + 0xfff) & ~0xfffu);
-        if (at < end && o[0] + o[3] > end) o[3] = end - o[0]; // phần giữ chỗ tới mốc 64 KB không thuộc ảnh
-    }
+        if (at < end && o[0] + o[3] > end) o[3] = end - o[0];
+    } else if (o[1] && wow_module_at(o[1])) { o[1] = o[2] = o[6] = 0; o[4] = 0x10000; o[5] = 1; } // phần giữ chỗ tới mốc 64 KB không thuộc ảnh: với chương trình là chỗ trống
     RET(28);
 }
 S(VirtualQuery) { return query(c, a[0], a[1], a[2], out); }

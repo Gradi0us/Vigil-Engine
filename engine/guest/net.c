@@ -181,7 +181,7 @@ static void t_overlapped(void) {
     send(b, "12345678", 8, 0); Sleep(5); fl = 0; r = WSARecv(a, two, 2, &n, &fl, &ov, NULL); check(!r && n == 8 && !memcmp(x, "123", 3) && !memcmp(y, "45678", 5) && WaitForSingleObject(ov.hEvent, 0) == 0, "có sẵn thì xong ngay, hai bộ đệm");
     WSAOVERLAPPED o2 = { 0 }; fl = 0; WSARecv(a, &v, 1, NULL, &fl, &o2, routine); send(b, "apc", 3, 0); Sleep(30); check(!routine_hits, "thủ tục hoàn tất chờ luồng nghỉ kiểu báo được");
     check(SleepEx(2000, TRUE) == WAIT_IO_COMPLETION && routine_hits == 1 && routine_n == 3 && !routine_err, "thủ tục hoàn tất");
-    fl = 0; WSARecv(a, &v, 1, NULL, &fl, &ov, NULL); closesocket(a); check(WaitForSingleObject(ov.hEvent, 2000) == 0 && ov.Internal == 0xC0000120, "đóng socket thì lượt treo bị hủy");
+    fl = 0; WSARecv(a, &v, 1, NULL, &fl, &ov, NULL); closesocket(a); check(WaitForSingleObject(ov.hEvent, 2000) == 0 && ov.Internal == 0xC0000241, "đóng socket thì lượt treo bị hủy");
     closesocket(b); WSACloseEvent(ov.hEvent);
     pair(&a, &b); size_t big = 8 << 20; char *p = malloc(big), *q = malloc(big); for (size_t i = 0; i < big; i++) p[i] = (char)(i * 31 >> 7);
     WSABUF s = { (ULONG)big, p }; memset(&ov, 0, sizeof ov); ov.hEvent = WSACreateEvent(); r = WSASend(a, &s, 1, &n, 0, &ov, NULL); check(r == SOCKET_ERROR && ERR == WSA_IO_PENDING, "gửi 8 MB phải treo");

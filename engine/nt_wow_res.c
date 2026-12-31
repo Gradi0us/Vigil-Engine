@@ -77,7 +77,7 @@ typedef struct { i32 flags, family, type, proto; u64 len, name, addr, next; } In
 static bool lookup(Cpu *c, const char *fname, bool w, u32 *a, u64 *out) {
     u64 fn = api_address("ws2_32", fname), done = api_address("ws2_32", w ? "FreeAddrInfoW" : "freeaddrinfo"), list = 0; Info64 h = { 0 }; const Info32 *q = PTR(Info32, a[2]);
     if (!fn || !done || !a[3]) return false;
-    if (q) memcpy(&h, q, 16);
+    if (q) { memcpy(&h, q, 16); h.len = q->len; h.name = q->name; h.addr = q->addr; h.next = q->next; }
     u32 *put = PTR(u32, a[3]); *put = 0;
     u32 r = (u32)wow_engine_at(c, fn, 4, (u64[]){ a[0], a[1], q ? (u64)&h : 0, (u64)&list });
     if (!r) {

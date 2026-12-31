@@ -756,6 +756,8 @@ static __thread u32 decoded_epoch;
 static _Atomic u32 code_epoch;
 
 void x87_slow(Cpu *c);
+bool vm_noexec(u64 at) __attribute__((weak));    // nt_core.c: trang không cho chạy
+void seh_no_exec(Cpu *c) __attribute__((weak));  // nt_seh.c
 static void step(Cpu *c) {
     if (__builtin_expect(c->ftag & 0x300, 0)) x87_slow(c); // bộ dịch để x87 ở dạng riêng
     u32 now = atomic_load_explicit(&code_epoch, memory_order_acquire), size = use_jit ? DECODED_JIT : DECODED;
@@ -767,6 +769,7 @@ static void step(Cpu *c) {
     Decoded *e = &decoded[(c->rip * 0x9e3779b97f4a7c15ull) >> 51 & (size - 1)];
     if (!c->rip || e->rip != c->rip || memcmp(e->raw, (const void *)c->rip, e->i.len)) { // 0 cũng là dấu ô trống, không được chạy lệnh cũ
         e->rip = 0; // decode có thể vấp trang cấm và nhảy ra ngoài: không để lại ô nửa vời
+        if (vm_noexec && seh_no_exec && c->rip && vm_noexec(c->rip)) { seh_no_exec(c); return; }
         bool ok = decode((const u8 *)c->rip, c->rip, &e->i);
         if (ok && e->i.len <= sizeof e->raw) { memcpy(e->raw, (const void *)c->rip, e->i.len); e->rip = c->rip; }
     }

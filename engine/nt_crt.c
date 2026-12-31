@@ -90,7 +90,9 @@ FN(_get_doserrno) { if (!arg(c, 0)) return W_EINVAL; *P(u32, 0) = tls.doserr; re
 FN(_set_doserrno) { tls.doserr = U32(0); return 0; }
 
 // ucrt thật dừng hẳn chương trình khi không có handler. Mặc định ở đây chỉ trả lỗi, vì game lỏng lẻo hay vấp; VG_CRT_STRICT=1 thì làm đúng như ucrt.
-static u64 bad_param_fn; static __thread u64 bad_param_tls;
+static u64 bad_param_fns[2]; static __thread u64 bad_param_tlss[2]; // msvcrt và ucrt mỗi bên một handler riêng
+#define bad_param_fn bad_param_fns[UCRT]
+#define bad_param_tls bad_param_tlss[UCRT]
 void crt_invalid(Cpu *c, int e) {
     u64 fn = bad_param_tls ? bad_param_tls : bad_param_fn;
     ERR = e;
@@ -776,7 +778,8 @@ static u32 nclass(int ch) { return ch >= -1 && ch < 256 ? ctab[ch + 1] : 0; }
 CLASS(isalpha, iswalpha, C_UP | C_LOW, C_UP | C_LOW | C_ALPHA) CLASS(isupper, iswupper, C_UP, C_UP) CLASS(islower, iswlower, C_LOW, C_LOW) CLASS(isdigit, iswdigit, C_DIG, C_DIG)
 CLASS(isxdigit, iswxdigit, C_HEX, C_HEX) CLASS(isspace, iswspace, C_SP, C_SP) CLASS(ispunct, iswpunct, C_PUN, C_PUN) CLASS(iscntrl, iswcntrl, C_CTL, C_CTL)
 CLASS(isalnum, iswalnum, C_UP | C_LOW | C_DIG, C_UP | C_LOW | C_DIG | C_ALPHA) CLASS(isgraph, iswgraph, C_UP | C_LOW | C_DIG | C_PUN, C_UP | C_LOW | C_DIG | C_PUN | C_ALPHA)
-CLASS(isprint, iswprint, C_UP | C_LOW | C_DIG | C_PUN | C_BLK, C_UP | C_LOW | C_DIG | C_PUN | C_ALPHA | C_BLK)
+FN(isprint) { return nclass(I32(0)) & (C_UP | C_LOW | C_DIG | C_PUN | C_BLK); }
+FN(iswprint) { u16 ch = (u16)arg(c, 0); return ch == 0xa0 && !UCRT ? C_BLK : wclass(ch) & (C_UP | C_LOW | C_DIG | C_PUN | C_ALPHA | C_BLK); } // msvcrt coi dấu cách không ngắt là in được
 FN(isblank) { int ch = I32(0); return ch == ' ' || ch == '\t'; }
 FN(iswblank) { u16 ch = (u16)arg(c, 0); return ch == '\t' || (wclass(ch) & C_BLK) != 0; }
 FN(_isctype) { return nclass(I32(0)) & U32(1); }
@@ -1239,8 +1242,9 @@ static __attribute__((noinline)) double math_err(double r, double a, double b) {
 }
 static inline double mcheck(double r, double a, double b) { return __builtin_expect(isfinite(r), 1) ? r : math_err(r, a, b); }
 #define M1(n) FN(n) { double a = argd(c, 0); return retd(c, mcheck(n(a), a, 0)); } FN(n##f) { float a = argf(c, 0); return retf(c, (float)mcheck((double)n##f(a), (double)a, 0)); }
+#define MQ(n) FN(n) { return retd(c, n(argd(c, 0))); } FN(n##f) { return retf(c, n##f(argf(c, 0))); } // không bao giờ báo lỗi, kể cả với NaN
 #define M2(n) FN(n) { double a = argd(c, 0), b = argd(c, 1); return retd(c, mcheck(n(a, b), a, b)); } FN(n##f) { float a = argf(c, 0), b = argf(c, 1); return retf(c, (float)mcheck((double)n##f(a, b), (double)a, (double)b)); }
-M1(acos) M1(asin) M1(atan) M1(cos) M1(cosh) M1(exp) M1(fabs) M1(log) M1(log10) M1(sin) M1(sinh) M1(sqrt) M1(tan) M1(tanh) M1(ceil) M1(floor) M1(trunc) M1(round)
+M1(acos) M1(asin) M1(atan) M1(cos) M1(cosh) M1(exp) MQ(fabs) M1(log) M1(log10) M1(sin) M1(sinh) M1(sqrt) M1(tan) M1(tanh) MQ(ceil) MQ(floor) M1(trunc) M1(round)
 M1(acosh) M1(asinh) M1(atanh) M1(cbrt) M1(erf) M1(erfc) M1(exp2) M1(expm1) M1(lgamma) M1(log1p) M1(log2) M1(logb) M1(tgamma)
 M2(atan2) M2(fmod) M2(hypot) M2(copysign) M2(fdim) M2(fmax) M2(fmin) M2(remainder)
 static double tiny(double r, bool lost) { if (__builtin_expect(lost, 0)) ERR = W_ERANGE; return r; } // kết quả tụt xuống 0 hay dưới chuẩn cũng là lỗi tầm

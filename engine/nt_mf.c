@@ -1346,7 +1346,8 @@ u32 mf_size(u32 sub, u32 w, u32 h) { return vid_size(sub, w, h); }
 bool mf_raw(u32 sub) { return !compressed(sub); }
 const char *mf_mft(int i, Guid *clsid, Guid *cat, u32 *major, const u32 **in, const u32 **out, const u16 **name) { if (i < 0 || i >= K_KINDS) return NULL; *clsid = mfts[i].clsid; *cat = mfts[i].cat; *major = mfts[i].major; *in = mfts[i].sin; *out = mfts[i].sout; *name = mfts[i].name; return "mft"; }
 
-F(MFStartup) { const u32 v = U32(0); return (v & 0xffff) == 0x70 && v >> 16 <= 2 ? S_OK : MF_E(0x36E3); } // MF_VERSION của Vista là 1.0x70, từ Windows 7 là 2.0x70
+void vigil_com_started(void); // nt_com.c
+F(MFStartup) { const u32 v = U32(0); vigil_com_started(); return (v & 0xffff) == 0x70 && v >> 16 <= 2 ? S_OK : MF_E(0x36E3); } // MF_VERSION của Vista là 1.0x70, từ Windows 7 là 2.0x70
 __attribute__((constructor)) static void mf_classes(void) { static const ComCreate make[K_KINDS] = { make_K_H264, make_K_AAC, make_K_MP3, make_K_RESAMPLE, make_K_VIDEO, make_K_COLOR }; for (int i = 0; i < K_KINDS; i++) com_register(&mfts[i].clsid, make[i]); }
 
 // Direct DLL activation shares the registered MFT's IClassFactory. Restrict

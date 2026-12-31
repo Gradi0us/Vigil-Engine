@@ -106,7 +106,7 @@ static int hex1(char x) { return x >= '0' && x <= '9' ? x - '0' : (x | 32) >= 'a
 static void url_unescape(char *s, bool only_path) { char *o = s; bool stop = false; for (; *s; s++) { if (only_path && (*s == '?' || *s == '#')) stop = true; if (*s == '%' && !stop && hex1(s[1]) >= 0 && hex1(s[2]) >= 0) { *o++ = (char)(hex1(s[1]) << 4 | hex1(s[2])); s += 2; } else *o++ = *s; } *o = 0; }
 static char *url_escape(const char *s, u32 fl) { // trả bản mới. fl: 0x1000 chỉ khoảng trắng, 0x2000 cả đoạn kể cả / ? #, 0x80000 kể cả %
     size_t n = strlen(s), k = 0, from = fl & 0x2000 ? 0 : url_scheme(s); char *o = malloc(3 * n + 1); bool stop = false; if (!(fl & 0x2000) && from && s[from + 1] == '/' && s[from + 2] == '/') { from += 3; while (s[from] && s[from] != '/' && s[from] != '?') from++; }
-    for (size_t i = 0; i < n; i++) { u8 x = (u8)s[i]; if (i < from) { o[k++] = (char)x; continue; } if (!(fl & 0x2000) && (x == '?' || x == '#') && fl & 0x2000000) stop = true; bool esc = fl & 0x1000 ? x == ' ' : x <= 32 || x >= 127 || strchr("<>\"{}|\\^[]`", x) || (x == '%' && fl & 0x81000) || (fl & 0x2000 && strchr("/?#;:@&=", x)); if (esc && !stop) k += (size_t)sprintf(o + k, "%%%02X", x); else o[k++] = (char)x; }
+    for (size_t i = 0; i < n; i++) { u8 x = (u8)s[i]; if (i < from) { o[k++] = (char)x; continue; } if (!(fl & 0x2000) && (x == '?' || x == '#') && (!(fl & 0x1000) || fl & 0x2000000)) stop = true; bool esc = fl & 0x1000 ? x == ' ' : x <= 32 || x >= 127 || strchr("<>\"{}|\\^[]`", x) || (x == '%' && fl & 0x81000) || (fl & 0x2000 && strchr("/?#;:@&=", x)); if (esc && !stop) k += (size_t)sprintf(o + k, "%%%02X", x); else o[k++] = (char)x; }
     o[k] = 0; return o;
 }
 AW(UrlEscape) { char *s = txt(c, 0, w); if (!s || !P(u32, 2)) { free(s); return 0x80070057u; } char *o = url_escape(s, U32(3)); u64 r = hr_out(P(void, 1), P(u32, 2), o, w); free(o); free(s); return r; }
@@ -249,6 +249,7 @@ AW(ShellExecuteEx) {
     if (!f && fl & 4 && q[8]) { char t[PMAX]; if (pidl_path((u8 *)q[8], t, sizeof t)) f = strdup(t); }
     u32 e = f ? shell_run(c, f, a, d, *(i32 *)(i + 48), &h) : 2; q[7] = se_code(e); q[13] = 0; if (e) log_api("ShellExecuteEx %s: lỗi %u", f ? f : "", e); else if (fl & 0x40) q[13] = h; else if (h) handle_close(h); free(f); free(a); free(d); return e ? fail(c, e) : 1;
 }
+#define WIN2(dll, name, ...) win_call(c, dll, name, (int)(sizeof((u64[]){ __VA_ARGS__ }) / 8), (u64[]){ __VA_ARGS__ })
 static u64 sh_file_info(Cpu *c, bool w) { // SHFILEINFO: hIcon, iIcon, thuộc tính, tên 260, loại 80
     u32 fl = U32(4), cap = U32(3); u8 *o = P(u8, 2); char p[PMAX], h[PMAX]; struct stat st; bool have = false, dir; if (fl & 8) { if (!pidl_path(P(u8, 0), p, sizeof p)) return 0; } else { char *t = txt(c, 0, w); if (!t) return 0; snprintf(p, sizeof p, "%s", t); free(t); }
     if (fl & 0x10) dir = U32(1) & 0x10; else { have = path_host(p, h, sizeof h) && !stat(h, &st); if (!have) return 0; dir = S_ISDIR(st.st_mode); }
@@ -258,7 +259,13 @@ static u64 sh_file_info(Cpu *c, bool w) { // SHFILEINFO: hIcon, iIcon, thuộc t
     if (fl & 0x800) *(u32 *)(o + 12) = dir ? 0x70000177u | 0x20000000u : 0x40400177u;
     if (fl & 0x200) str_out(o + 16, 260, name, w);
     if (fl & 0x400) { char t[80]; if (dir) strcpy(t, "File folder"); else if (x && !cmpi(x, ".exe")) strcpy(t, "Application"); else if (x && x[1]) { snprintf(t, sizeof t, "%.60s File", x + 1); for (char *q = t; *q && *q != ' '; q++) if (*q >= 'a' && *q <= 'z') *q -= 32; } else strcpy(t, "File"); str_out(o + 16 + 260 * (w ? 2 : 1), 80, t, w); }
-    return fl & 0x5100 && !(fl & 0xE00) ? 0 : 1; // không có biểu tượng để đưa
+    if (fl & 0x100) { // SHGFI_ICON: biểu tượng của chính EXE, không có thì hình chung của hệ thống
+        u64 icon = 0;
+        if (have && x && !cmpi(x, ".exe")) { u16 *wp = a2w_dup(p); WIN2("shell32", "ExtractIconExW", (u64)wp, 0, fl & 1 ? 0 : (u64)&icon, fl & 1 ? (u64)&icon : 0, 1); free(wp); }
+        if (!icon) icon = WIN2("user32", "CopyIcon", WIN2("user32", "LoadIconW", 0, 32512));
+        *(u64 *)o = icon; return icon != 0;
+    }
+    return fl & 0x5000 && !(fl & 0xE00) ? 0 : 1; // không có danh sách biểu tượng hệ thống
 }
 AW(SHGetFileInfo) { return sh_file_info(c, w); }
 static u32 sh_op_one(u32 op, const char *from, const char *to, u32 fl) { char h[PMAX]; struct stat st; if (op == 3) { if (!path_host(from, h, sizeof h) || lstat(h, &st)) return 2; return fs_delete(from, S_ISDIR(st.st_mode), S_ISDIR(st.st_mode)); } return op == 2 ? fs_copy_tree(from, to) : fs_move(from, to, op == 4 || fl & 1); }
@@ -487,7 +494,7 @@ static const char *ver_desc(const char *file) { // FileDescription: có chương
 static u32 ver_blob(u8 *b, const char *file) { // VS_VERSIONINFO 10.0.26100.x, đúng kiểu DLL hệ thống
     static const u32 fixed[13] = { 0xFEEF04BD, 0x10000, 0x000A0000, ((u32)WIN_FILE_BUILD << 16) | WIN_UBR, 0x000A0000, ((u32)WIN_FILE_BUILD << 16) | WIN_UBR, 0x3F, 0, 0x40004, 2, 0, 0, 0 }; u32 root, sfi, tab, one, var, at = ver_node(b, 0, "VS_VERSION_INFO", fixed, 52, 52, 0, &root); at = ver_node(b, (at + 3) & ~3u, "StringFileInfo", NULL, 0, 0, 1, &sfi); at = ver_node(b, (at + 3) & ~3u, "040904B0", NULL, 0, 0, 1, &tab);
     const char *desc = ver_desc(file), *inner = !strcmp(file, "kernel32.dll") ? "kernel32" : file; // kernel32 không ghi đuôi
-    const char *kv[][2] = { { "CompanyName", "Microsoft Corporation" }, { "FileDescription", desc }, { "FileVersion", WIN_FILE_VERSION " (WinBuild.160101.0800)" }, { "InternalName", inner }, { "LegalCopyright", "\xC2\xA9 Microsoft Corporation. All rights reserved." }, { "OriginalFilename", file }, { "ProductName", "Microsoft\xC2\xAE Windows\xC2\xAE Operating System" }, { "ProductVersion", WIN_FILE_VERSION } };
+    const char *kv[][2] = { { "CompanyName", "Microsoft Corporation" }, { "FileDescription", desc }, { "FileVersion", WIN_FILE_VERSION " (WinBuild.160101.0800)" }, { "InternalName", inner }, { "LegalCopyright", "\xC2\xA9 Microsoft Corporation. All rights reserved." }, { "OriginalFilename", inner }, { "ProductName", "Microsoft\xC2\xAE Windows\xC2\xAE Operating System" }, { "ProductVersion", WIN_FILE_VERSION } };
     for (int i = 0; i < 8; i++) { u16 t[128]; u32 n = (u32)a2w(kv[i][1], -1, t, 128) + 1; at = ver_node(b, (at + 3) & ~3u, kv[i][0], t, 2 * n, (u16)n, 1, &one); ver_end(b, one, at); } ver_end(b, tab, at); ver_end(b, sfi, at); u32 tr = 0x04B00409; at = ver_node(b, (at + 3) & ~3u, "VarFileInfo", NULL, 0, 0, 1, &var); at = ver_node(b, (at + 3) & ~3u, "Translation", &tr, 4, 4, 0, &one); ver_end(b, one, at); ver_end(b, var, at); ver_end(b, root, at); return at;
 }
 u32 builtin_version(u8 *out, const char *file);
@@ -528,7 +535,7 @@ static void stubs_make(void) {
         u32 hash = 2166136261u;
         for (int i = 0; i < count; i++)
             for (const char *p = names[i]; *p; p++) hash = (hash ^ (u8)*p) * 16777619u;
-        snprintf(mark, sizeof mark, "%s/vigil-2-" WIN_FILE_VERSION "-%08x.dau", dir, hash);
+        snprintf(mark, sizeof mark, "%s/vigil-3-" WIN_FILE_VERSION "-%08x.dau", dir, hash);
         if (!access(mark, F_OK)) continue;
         bool complete = true;
         for (int i = 0; i < count; i++) {

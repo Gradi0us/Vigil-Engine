@@ -940,8 +940,17 @@ F(RegSetKeySecurity) { return 0; }
 F(RegQueryReflectionKey) { *P(u32, 1) = 1; return 0; }
 F(RegDisableReflectionKey) { return 0; }
 F(RegEnableReflectionKey) { return 0; }
-AW(SHGetValue) { STR(p, 1); STR(n, 2); REG_BEGIN(k, arg(c, 0)); char wow[PMAX]; if (!rc) { Key *t = walk2(k, &alt, wow_path(k, p, 0, wow, sizeof wow)); Val *v = t ? find2(t, alt, n) : NULL; rc = v ? val_out(v, P(u32, 3), P(void, 4), P(u32, 5), w) : E_NOFILE; } REG_END(); }
-AW(SHQueryValueEx) { STR(n, 1); REG_BEGIN(k, arg(c, 0)); if (!rc) { Val *v = find2(k, alt, n); rc = v ? val_out(v, P(u32, 3), P(void, 4), P(u32, 5), w) : E_NOFILE; } REG_END(); }
+static u32 val_expand(const Val *v, u32 *type, void *out, u32 *cb, bool w) { // REG_EXPAND_SZ: shlwapi thay biến môi trường rồi trả về như REG_SZ
+    if (v->type != 2 || (!out && !cb)) { u32 rc = val_out(v, type, out, cb, w); if (type && *type == 2) *type = 1; return rc; }
+    u32 n = v->size / 2; u16 *s = calloc(n + 1, 2); if (!s) return 8;
+    memcpy(s, v->data, n * 2);
+    u32 k = env_expand_w(s, NULL, 0); u16 *t = calloc(k + 1, 2); if (!t) { free(s); return 8; }
+    env_expand_w(s, t, k); free(s);
+    Val e = *v; e.type = 1; e.data = (void *)t; e.size = k * 2;
+    u32 rc = val_out(&e, type, out, cb, w); free(t); return rc;
+}
+AW(SHGetValue) { STR(p, 1); STR(n, 2); REG_BEGIN(k, arg(c, 0)); char wow[PMAX]; if (!rc) { Key *t = walk2(k, &alt, wow_path(k, p, 0, wow, sizeof wow)); Val *v = t ? find2(t, alt, n) : NULL; rc = v ? val_expand(v, P(u32, 3), P(void, 4), P(u32, 5), w) : E_NOFILE; } REG_END(); }
+AW(SHQueryValueEx) { STR(n, 1); REG_BEGIN(k, arg(c, 0)); if (!rc) { Val *v = find2(k, alt, n); rc = v ? val_expand(v, P(u32, 3), P(void, 4), P(u32, 5), w) : E_NOFILE; } REG_END(); }
 AW(SHSetValue) { STR(p, 1); STR(n, 2); REG_WRITE(k, arg(c, 0)); char wow[PMAX]; if (!rc) rc = reg_store(key_walk(k, wow_path(k, p, 0, wow, sizeof wow), true, NULL), n, U32(3), P(void, 4), U32(5), w); REG_END(); }
 AW(SHDeleteValue) { STR(p, 1); STR(n, 2); REG_WRITE(k, arg(c, 0)); char wow[PMAX]; if (!rc) { Key *t = key_walk(k, wow_path(k, p, 0, wow, sizeof wow), false, NULL); rc = t ? val_del(t, n) : E_NOFILE; } REG_END(); }
 AW(SHDeleteKey) { return reg_delete(c, w, true, 0); }

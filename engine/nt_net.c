@@ -213,6 +213,8 @@ struct Sock {
     u32 trace_id; _Atomic unsigned trace_io;
     pthread_mutex_t mu;
     int fd, af, type, proto;          // af theo Linux
+    bool overlapped;                  // socket(), WSASocket có WSA_FLAG_OVERLAPPED
+    bool unnamed;                     // nối bằng AcceptEx, ConnectEx mà chưa SO_UPDATE_*_CONTEXT: getpeername báo chưa nối
     bool nonblock, listening, connecting, connected, failed, reuse, exclusive, quiet_refused, in_epoll;
     _Atomic bool bound, closed, tcp_reset;
     _Atomic int blockers, refused;    // refused: lỗi ICMP đã gặp lúc gửi, để dành cho lượt nhận kế
@@ -315,6 +317,8 @@ static Sock *sock_wrap(int fd, int af, int type, int proto) {
 static int raw_socket(int af, int type, int proto) { // fd mới với các mặc định của Windows
     int fd = socket(af, type | SOCK_NONBLOCK | SOCK_CLOEXEC, proto), one = 1;
     if (fd < 0) return -1;
+    static const int hops = 128; // TTL mặc định của Windows, Linux là 64
+    if (af == AF_INET) setsockopt(fd, IPPROTO_IP, IP_TTL, &hops, sizeof hops); else if (af == AF_INET6) setsockopt(fd, IPPROTO_IPV6, IPV6_UNICAST_HOPS, &hops, sizeof hops);
     if (af == AF_INET6) setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof one);
     if (type == SOCK_DGRAM && af != AF_UNIX) { // cổng đích đóng thì recvfrom của Windows báo WSAECONNRESET
         if (af == AF_INET) setsockopt(fd, IPPROTO_IP, IP_RECVERR, &one, sizeof one); else setsockopt(fd, IPPROTO_IPV6, IPV6_RECVERR, &one, sizeof one);
@@ -455,6 +459,7 @@ static int send_try(Sock *s, struct msghdr *m, int flags, size_t *sent) {
         if (e == EAGAIN) return AGAIN;
         if (s->type != SOCK_STREAM && e == ECONNREFUSED && tries++ < 16) { pop_icmp(s->fd); if (!s->quiet_refused) atomic_store(&s->refused, 1); continue; } // lỗi của gói trước, không phải của gói này
         if (e == EPIPE && !s->connected) return WSAENOTCONN;
+        if (e == EDESTADDRREQ && s->type != SOCK_STREAM) return WSAENOTCONN; // send() trên UDP chưa connect
         remember_reset(s, e);
         return (int)wsa_error(e);
     }
@@ -638,6 +643,7 @@ static int op_step(Sock *s, Op *o) {
     case OP_DISCONNECT: return 0;
     case OP_CONNECT:
         if (s->connecting && (e = connect_poll(s))) return e;
+        s->unnamed = true;
         return o->n ? op_send_all(s, o) : 0;
     case OP_ACCEPT: {
         Addr a; socklen_t n; int fd = accept_fd(s, &a, &n); Sock *p = o->peer;
@@ -645,7 +651,7 @@ static int op_step(Sock *s, Op *o) {
         if (fd < 0) return -fd;
         pthread_mutex_lock(&p->mu);
         dup3(fd, p->fd, O_CLOEXEC); close(fd); // thay ruột của ổ đã tạo sẵn; đăng ký epoll cũ tự mất theo fd cũ
-        p->in_epoll = false; p->bound = p->connected = true; p->since = now_ns();
+        p->in_epoll = false; p->unnamed = true; p->bound = p->connected = true; p->since = now_ns();
         atomic_store(&p->tcp_reset, false);
         p->posted = FD_CONNECT_; // An accepted socket never completed an outbound connect.
         p->pending = 0;
@@ -707,18 +713,22 @@ static u64 op_submit(Cpu *c, Sock *s, Op *o, int d, u64 ov, u64 fn, u32 *bytes) 
     if (r) set_err(c, err);
     return r;
 }
-static bool cancel_ops(Sock *s, u64 ov, u32 tid) { // đang giữ s->mu
+static bool cancel_ops_as(Sock *s, u64 ov, u32 tid, bool closing) { // đang giữ s->mu
     bool any = false;
     for (int d = 0; d < 2; d++) {
         Op *o = s->q[d], *next; s->q[d] = NULL; s->qe[d] = &s->q[d];
         for (; o; o = next) {
             next = o->next;
             if ((ov && o->ov != ov) || (tid && o->tid != tid)) { o->next = NULL; *s->qe[d] = o; s->qe[d] = &o->next; }
-            else { any = true; o->got = 0; op_finish(s, o, ERR_ABORTED, false); }
+            else { // đóng ổ TCP đang nối: cổng hoàn tất nhận STATUS_CONNECTION_ABORTED (1236), không phải lượt bị hủy
+                const bool lost = closing && !o->fn && s->type == SOCK_STREAM && s->connected && (o->kind == OP_RECV || o->kind == OP_SEND);
+                any = true; o->got = 0; op_finish(s, o, lost ? WSAECONNABORTED : ERR_ABORTED, false);
+            }
         }
     }
     return any;
 }
+static bool cancel_ops(Sock *s, u64 ov, u32 tid) { return cancel_ops_as(s, ov, tid, false); }
 bool socket_cancel(Obj *socket, u64 ov, u32 tid) {
     Sock *s = (Sock *)socket;
     pthread_mutex_lock(&s->mu); bool any = cancel_ops(s, ov, tid); pthread_mutex_unlock(&s->mu);
@@ -916,7 +926,7 @@ F(WSAUnhookBlockingHook) { return wfail(c, WSAEOPNOTSUPP); }
 F(WSACancelBlockingCall) { return wfail(c, WSAEOPNOTSUPP); }
 
 // ---- mở, đóng ----
-static u64 open_socket(Cpu *c, int af, int type, int proto) {
+static u64 open_socket(Cpu *c, int af, int type, int proto, bool overlapped) {
     if (!atomic_load(&started)) return sfail(c, WSANOTINITIALISED);
     if (!af) af = AF_INET;
     if (af != AF_INET && af != WIN_INET6 && af != AF_UNIX) return sfail(c, WSAEAFNOSUPPORT);
@@ -925,9 +935,11 @@ static u64 open_socket(Cpu *c, int af, int type, int proto) {
     if (af != AF_UNIX && proto && ((type == SOCK_STREAM && proto != IPPROTO_TCP) || (type == SOCK_DGRAM && proto != IPPROTO_UDP))) return sfail(c, WSAEPROTONOSUPPORT);
     int host = af == WIN_INET6 ? AF_INET6 : af, fd = raw_socket(host, type, proto);
     if (fd < 0) return sfail(c, type == SOCK_RAW && (errno == EPERM || errno == EPROTONOSUPPORT) ? WSAEACCES : wsa_error(errno));
-    return sock_publish(c, sock_wrap(fd, host, type, type == SOCK_STREAM ? (af == AF_UNIX ? 0 : IPPROTO_TCP) : type == SOCK_DGRAM ? IPPROTO_UDP : proto));
+    Sock *s = sock_wrap(fd, host, type, type == SOCK_STREAM ? (af == AF_UNIX ? 0 : IPPROTO_TCP) : type == SOCK_DGRAM ? IPPROTO_UDP : proto);
+    s->overlapped = overlapped;
+    return sock_publish(c, s);
 }
-F(socket) { return open_socket(c, I32(0), I32(1), I32(2)); }
+F(socket) { return open_socket(c, I32(0), I32(1), I32(2), true); }
 F(WSASocketW) { // WSAPROTOCOL_INFO: họ, kiểu, giao thức nằm cùng chỗ ở bản A và W
     const u8 *info = P(u8, 3); int v[3] = { I32(0), I32(1), I32(2) };
     if (info) {
@@ -937,7 +949,7 @@ F(WSASocketW) { // WSAPROTOCOL_INFO: họ, kiểu, giao thức nằm cùng chỗ
         if (v[1] == -1 || !v[1]) v[1] = *(const i32 *)(info + 88);
         if (v[2] == -1 || !v[2]) v[2] = *(const i32 *)(info + 92);
     }
-    return open_socket(c, v[0], v[1], v[2]);
+    return open_socket(c, v[0], v[1], v[2], U32(5) & 1);
 }
 // Classic Winsock calls clear the previous would-block error on success.
 static u64 sync_socket_result(Cpu *c, u32 error, u64 value) {
@@ -950,7 +962,7 @@ F(closesocket) {
     if (!s) return ERR32;
     pthread_mutex_lock(&s->mu);
     atomic_store(&s->closed, true); s->mask = 0;
-    cancel_ops(s, 0, 0); afd_check(s);
+    cancel_ops_as(s, 0, 0, true); afd_check(s);
     pthread_mutex_unlock(&s->mu);
     if (atomic_load(&s->blockers)) shutdown(s->fd, SHUT_RDWR); // có luồng đang chờ trên fd này: đánh thức
     bool ok = handle_close(h);
@@ -998,7 +1010,8 @@ static u32 do_bind(Sock *s, Addr *a, socklen_t len) {
 F(bind) {
     Sock *s = sock_get(c, arg(c, 0)); Addr a; socklen_t n;
     if (!s) return ERR32;
-    u32 e = addr_in(P(void, 1), I32(2), &a, &n);
+    const int want = s->af == AF_INET6 ? WIN_INET6 : s->af; // sai họ địa chỉ được báo trước cả sai độ dài
+    u32 e = P(void, 1) && I32(2) >= 16 && *P(u16, 1) != want ? WSAEAFNOSUPPORT : addr_in(P(void, 1), I32(2), &a, &n);
     if (!e) e = do_bind(s, &a, n);
     obj_put(&s->o);
     return e ? wfail(c, e) : 0;
@@ -1036,7 +1049,7 @@ static u64 do_accept(Cpu *c, u64 cond, u64 cond_data) {
         if (say) { struct linger now = { 1, 0 }; setsockopt(fd, SOL_SOCKET, SO_LINGER, &now, sizeof now); close(fd); e = say == 2 ? WSATRY_AGAIN : WSAECONNREFUSED; }
     }
     if (!e) {
-        Sock *t = sock_wrap(fd, s->af, s->type, s->proto);
+        Sock *t = sock_wrap(fd, s->af, s->type, s->proto); t->overlapped = s->overlapped;
         t->connected = t->bound = true; t->since = now_ns(); t->nonblock = s->nonblock; t->rcv_ms = s->rcv_ms; t->snd_ms = s->snd_ms; t->reuse = s->reuse;
         socklen_t ln = sizeof t->local; getsockname(fd, &t->local.sa, &ln);
         if (out) { if (n <= 2 && s->af == AF_UNIX) a.un.sun_path[0] = 0; *outlen = addr_out(&a, n, out, *outlen); } else if (outlen) *outlen = 0;
@@ -1256,6 +1269,7 @@ F(WSAGetOverlappedResult) {
 // ReadFile và WriteFile trên socket (nt_core.c gọi sang)
 u64 socket_file_io(Cpu *c, Obj *o_, void *buf, u32 n, u32 *done, u64 ov, bool wr) {
     Sock *s = (Sock *)o_; WsaBuf b = { n, 0, (u64)buf }; u32 e = 0; size_t k = 0;
+    if (!ov && s->overlapped) { if (done) *done = 0; set_err(c, ERR_PARAM); return 0; } // ổ chồng lấp đòi OVERLAPPED, như mọi handle FILE_FLAG_OVERLAPPED
     if (ov) { if (op_submit(c, s, op_new(wr ? OP_SEND : OP_RECV, &b, 1), wr, ov, 0, done)) e = get_err(c); }
     else {
         struct iovec v = { buf, n }; struct msghdr m = { .msg_iov = &v, .msg_iovlen = 1 };
@@ -1366,9 +1380,10 @@ static u32 set_option(Sock *s, int level, int name, const u8 *p, int len) {
         case 0x700B: { // SO_UPDATE_ACCEPT_CONTEXT: giá trị là handle của ổ nghe
             u64 h = 0; memcpy(&h, p, len >= 8 ? 8 : (size_t)len); Obj *l = handle_get(h, OBJ_SOCKET);
             if (!l) return WSAENOTSOCK;
-            s->nonblock |= ((Sock *)l)->nonblock; obj_put(l); return 0;
+            s->nonblock |= ((Sock *)l)->nonblock; s->unnamed = false; obj_put(l); return 0;
         }
-        case 0x7010: case 0x3002: case 0x3005: case 0x3006: case 0x3007: case 0x3008: case 0x7008: case 0x2002: case 0x0040: case 0x1003: return 0;
+        case 0x7010: s->unnamed = false; return 0; // SO_UPDATE_CONNECT_CONTEXT
+        case 0x3002: case 0x3005: case 0x3006: case 0x3007: case 0x3008: case 0x7008: case 0x2002: case 0x0040: case 0x1003: return 0;
         case 0x0002: case 0x1007: case 0x1008: case 0x1009: return WSAENOPROTOOPT;
     }
     if (level == 0) switch (name) {
@@ -1423,6 +1438,9 @@ static u32 get_option(Sock *s, int level, int name, u8 *p, i32 *plen) {
     if (!p || !plen) return WSAEFAULT;
     int len = *plen, v = 0; socklen_t n = sizeof v; bool flag = false; // flag: kiểu BOOL, cho phép vùng nhận 1 byte
     const OptMap *o = sock_opt_find(level, name);
+    if (level != SOL_WIN && level != 0 && level != 6 && level != 17 && level != 41) { *plen = 0; return WSAEINVAL; }
+    if (level == SOL_WIN && name == 0x0020 && s->type == SOCK_STREAM) return WSAENOPROTOOPT; // SO_BROADCAST chỉ có ở gói tin
+    const bool one = (level == 6 && name == 1) || (level == SOL_WIN && name == 0x0008); // TCP_NODELAY, SO_KEEPALIVE: tcpip.sys trả đúng 1 byte
     if (level == SOL_WIN) switch (name) {
         case 0x0002: v = s->listening; flag = true; goto out;
         case 0x0004: v = s->reuse; flag = true; goto out;
@@ -1457,13 +1475,14 @@ static u32 get_option(Sock *s, int level, int name, u8 *p, i32 *plen) {
     if (level == 0 && name == 14) { if (getsockopt(s->fd, IPPROTO_IP, IP_MTU_DISCOVER, &v, &n)) return wsa_error(errno); v = v == IP_PMTUDISC_DO; goto out; }
     if (level == 41 && name == 23) { v = 10; goto out; }
     if (level == 6 && (name == 2 || name == 5 || name == 10 || name == 15)) goto out;
+    if (!o) *plen = 0;
     if (!o || (level == 6 && s->type != SOCK_STREAM)) return WSAENOPROTOOPT;
     if (getsockopt(s->fd, o->hlevel, o->hname, &v, &n)) return wsa_error(errno);
     flag = (level == SOL_WIN && name <= 0x100) || (level == 6 && name == 1) || (level == 41 && name == 27);
     if (flag) v = v != 0;
 out:
     if (len < 4 && !(flag && len >= 1)) return WSAEFAULT;
-    if (len < 4) { *p = (u8)v; *plen = 1; } else { memcpy(p, &v, 4); *plen = 4; }
+    if (len < 4 || one) { *p = (u8)v; *plen = 1; } else { memcpy(p, &v, 4); *plen = 4; }
     return 0;
 }
 F(getsockopt) { Sock *s = sock_get(c, arg(c, 0)); if (!s) return ERR32; u32 e = get_option(s, I32(1), I32(2), P(u8, 3), P(i32, 4)); obj_put(&s->o); return sync_socket_result(c, e, 0); }
@@ -1475,6 +1494,7 @@ static u64 name_out(Cpu *c, bool peer) {
     int need = s->af == AF_INET6 ? 28 : s->af == AF_INET ? 16 : 2;
     if (!arg(c, 1) || !len || *len < need) e = WSAEFAULT;
     else if (!peer && !s->bound) e = WSAEINVAL;
+    else if (peer && s->unnamed) e = WSAENOTCONN;
     else if (peer ? getpeername(s->fd, &a.sa, &n) : getsockname(s->fd, &a.sa, &n)) e = wsa_error(errno);
     else *len = addr_out(&a, n, P(void, 1), *len);
     obj_put(&s->o);
@@ -1691,7 +1711,7 @@ static u64 wsa_sync(Cpu *c, int op) {
 F(WSASetEvent) { return wsa_sync(c, NET_SET); }
 F(WSAResetEvent) { return wsa_sync(c, NET_RESET); }
 F(WSAWaitForMultipleEvents) {
-    if (!U32(0) || U32(0) > 64) return wfail(c, WSAEINVAL);
+    if (!U32(0) || U32(0) > 64) return wfail(c, U32(0) ? ERR_PARAM : WSAEINVAL);
     if (!arg(c, 1)) return wfail(c, WSAEFAULT);
     return wsa_sync(c, NET_WAIT);
 }
@@ -1775,7 +1795,7 @@ F(htons) { return htons((u16)arg(c, 0)); }
 F(htonl) { return htonl(U32(0)); }
 F(WSAHtonl) { if (!arg(c, 2)) return wfail(c, WSAEFAULT); *P(u32, 2) = htonl(U32(1)); return 0; }
 F(WSAHtons) { if (!arg(c, 2)) return wfail(c, WSAEFAULT); *P(u16, 2) = htons((u16)arg(c, 1)); return 0; }
-F(inet_addr) { const char *s = P(char, 0); if (!s) return ~0u; if (!*s || !strcmp(s, " ")) return 0; return inet_addr(s); }
+F(inet_addr) { const char *s = P(char, 0); if (!s) return ~0u; if (!strcmp(s, " ")) return 0; return inet_addr(s); } // chỉ " " là 0.0.0.0
 F(inet_ntoa) { static __thread char buf[16]; struct in_addr a = { U32(0) }; inet_ntop(AF_INET, &a, buf, sizeof buf); return (u64)buf; }
 static u64 pton(Cpu *c, bool wide) {
     int af = I32(0); const char *s = P(char, 1); char t[80];
@@ -1784,6 +1804,7 @@ static u64 pton(Cpu *c, bool wide) {
     if (wide) { w2a((const u16 *)s, -1, t, sizeof t); s = t; }
     if (af == AF_INET) for (const char *q = s; *q; q++) // Windows không nhận số 0 đứng đầu, bionic thì nhận
         if (*q == '0' && (q == s || q[-1] == '.') && q[1] >= '0' && q[1] <= '9') return 0;
+    if (af == AF_INET) { size_t k = strspn(s, "0123456789."); if (s[k] && k < 16) { char h[16]; memcpy(h, s, k); h[k] = 0; inet_pton(AF_INET, h, P(void, 2)); return 0; } } // thừa chữ ở đuôi: vẫn hỏng nhưng địa chỉ đã được ghi
     return (u64)inet_pton(af == AF_INET ? AF_INET : AF_INET6, s, P(void, 2));
 }
 F(inet_pton) { return pton(c, false); }
@@ -1988,6 +2009,7 @@ static u32 lookup(const char *node, const char *serv, const Ai *hint, int kind, 
     int family = hint ? hint->family : 0, type = hint ? hint->type : 0, proto = hint ? hint->proto : 0, only = 0; u32 flags = hint ? (u32)hint->flags : 0; u16 port = 0;
     *out = 0;
     if (!node && !serv) return WSAHOST_NOT_FOUND;
+    if (hint && ((u32)hint->addrlen || hint->canon || hint->addr || hint->next)) return WSANO_RECOVERY; // các ô còn lại của gợi ý phải là 0
     if (family && family != AF_INET && family != WIN_INET6) return WSAEAFNOSUPPORT;
     if (flags & 2 && !node) return WSAEINVAL;
     if (type < 0 || type > 5) return WSAESOCKTNOSUPPORT;
@@ -2007,6 +2029,7 @@ static u32 lookup(const char *node, const char *serv, const Ai *hint, int kind, 
             for (n = 0; !e && n < k; n++) { u32 v = a[n].in.sin_addr.s_addr; memset(&a[n], 0, sizeof *a); a[n].sa.sa_family = AF_INET6; a[n].in6.sin6_addr.s6_addr[10] = a[n].in6.sin6_addr.s6_addr[11] = 0xff; memcpy(a[n].in6.sin6_addr.s6_addr + 12, &v, 4); }
         }
         if (e) return e;
+        Addr num; if (flags & 2 && port && n == 1 && parse_addr(node, a[0].sa.sa_family, &num)) { num = a[0]; num.in.sin_port = htons(port); addr_text(&num, canon, sizeof canon); } // địa chỉ số kèm cổng: Windows ghi cả cổng vào tên chuẩn
     }
     u64 *tail = out;
     for (u32 i = 0; i < n; i++) {
@@ -2631,7 +2654,7 @@ typedef struct Inet {
     u8 *body; size_t nbody;
     _Atomic int fd; _Atomic bool closed;
     char *head; int status, mode; i64 left; bool first_chunk;
-    u8 buf[16384]; int at, end; u32 avail;
+    u8 buf[16384]; int at, end; u32 avail; bool eof, sent;
     pthread_mutex_t tmu; Tls *tls; u32 ignore, fail, protocols; X509 *peer[10]; int npeer; int tls_ver, tls_suite; // fail: lỗi chứng chỉ của lần bắt tay cuối
     char *proxy, *bypass; bool upgrade; u64 ws_left; u32 ws_mask, ws_at; u8 ws_op, ws_key[4]; bool ws_fin, ws_masked, ws_text, ws_closed, ws_sent_close; u16 ws_status; u8 ws_reason[124]; u32 ws_reason_n; bool ws_mid; char ws_accept[32];
 } Inet;
@@ -2728,7 +2751,7 @@ static u32 http_more(Inet *h) { // nạp thêm vào vùng đệm. end == at sau 
     for (;;) {
         if (h->response_deadline && !left_ms(h->response_deadline)) return E_TIMEOUT;
         ssize_t r = recv(h->fd, h->buf + h->end, sizeof h->buf - (size_t)h->end, MSG_DONTWAIT);
-        if (r >= 0) { h->end += (int)r; return r ? 0 : E_CONN_LOST; }
+        if (r >= 0) { h->end += (int)r; h->eof = !r; return r ? 0 : E_CONN_LOST; }
         if (errno == EINTR) continue;
         if (errno != EAGAIN) return E_CONN_LOST;
         u32 e = http_wait(h, POLLIN, h->recv_ms); if (e) return e;
@@ -2877,7 +2900,7 @@ static u32 receive_headers(Inet *h) {
     char line[8192]; size_t n; const char *v;
     for (;;) {
         char *head = NULL; size_t cap = 0; u32 e = http_line(h, line, sizeof line); int major, minor, at = 0;
-        if (e) return e;
+        if (e) return e == E_CONN_LOST && h->eof && !h->win ? E_BAD_REPLY : e; // đóng êm mà chưa trả lời gì
         if (sscanf(line, "HTTP/%d.%d %d%n", &major, &minor, &h->status, &at) != 3) return E_BAD_REPLY;
         FILE *f = open_memstream(&head, &cap); fprintf(f, "%s\r\n", line);
         while (!(e = http_line(h, line, sizeof line)) && *line) fprintf(f, "%s\r\n", line);
@@ -2988,10 +3011,11 @@ static void basic_auth(Inet *h, const char *user, const char *pass) {
 static u64 crack(Cpu *c, u64 url, u32 len, u8 *o, bool wide, bool win) {
     char *s = text_arg(url, len ? (i64)len : -1, wide); Url u; u32 unit = wide ? 2 : 1;
     if (!s || !o) { free(s); return fail0(c, ERR_PARAM); }
-    if (!parse_url(s, &u) || (!win && u.scheme != 1 && u.scheme != 2)) { bool has = strstr(s, "://"); free(s); return fail0(c, has ? E_BAD_SCHEME : win ? E_BAD_URL : E_BAD_SCHEME); }
-    const char *p = strstr(s, "://") + 3, *end = p + strcspn(p, "/?#"), *at = memrchr(p, '@', (size_t)(end - p)), *extra = end + strcspn(end, "?#"), *host = at ? at + 1 : p; if (*host == '[') host++;
+    if (!parse_url(s, &u) || (!win && !u.scheme)) { bool has = strstr(s, "://"), known = u.scheme; free(s); return fail0(c, has ? known && !win ? E_BAD_URL : E_BAD_SCHEME : win ? E_BAD_URL : E_BAD_SCHEME); }
+    if (!win && u.scheme == 3) u.port = u.port == 21 && !memmem(s, strlen(s), ":21", 3) ? 0 : u.port; // WinHTTP nhận ftp:// nhưng không biết cổng của nó
+    const char *p = strstr(s, "://") + 3, *end = p + strcspn(p, "/?#"), *at = memrchr(p, '@', (size_t)(end - p)), *extra = end + strcspn(end, "?#"), *host = at ? at + 1 : p; size_t hn = strlen(u.host); if (*host == '[') { if (win) host++; else hn += 2; } // WinHTTP giữ ngoặc vuông của IPv6
     const char *colon = at ? memchr(p, ':', (size_t)(at - p)) : NULL; size_t ul = at ? (size_t)((colon ? colon : at) - p) : 0;
-    struct { int off; const char *from; size_t n; } part[6] = { { 8, s, (size_t)(p - 3 - s) }, { 24, host, strlen(u.host) }, { 40, at ? p : NULL, ul }, { 56, colon ? colon + 1 : NULL, colon ? (size_t)(at - colon - 1) : 0 }, { 72, end, (size_t)(extra - end) }, { 88, extra, strlen(extra) } };
+    struct { int off; const char *from; size_t n; } part[6] = { { 8, s, (size_t)(p - 3 - s) }, { 24, host, hn }, { 40, at ? p : NULL, ul }, { 56, colon ? colon + 1 : NULL, colon ? (size_t)(at - colon - 1) : 0 }, { 72, end, (size_t)(extra - end) }, { 88, extra, strlen(extra) } };
     if (win ? *(u64 *)(o + 88) == 0 && *(u32 *)(o + 96) == 0 : false) part[4].n += part[5].n; // không ai nhận phần ?...: gộp vào đường dẫn
     u64 ok = 1;
     for (int k = 0; k < 6; k++) {
@@ -3012,7 +3036,9 @@ static u32 for_winhttp(u32 e) { return e == E_SECURE ? 12175 : e; }
 static u32 for_wininet(Inet *h, u32 e) { return e != E_SECURE || !h->fail ? e : h->fail & VE_DATE ? 12037 : h->fail & VE_UNTRUSTED ? 12045 : h->fail & VE_NAME ? 12038 : h->fail & VE_USAGE ? 12157 : 12169; } // DATE_INVALID, INVALID_CA, CN_INVALID, CHANNEL_ERROR, INVALID_CERT // ERROR_WINHTTP_SECURE_FAILURE
 enum { CB_CLOSING = 0x800, CB_HEADERS = 0x20000, CB_DATA = 0x40000, CB_READ = 0x80000, CB_WRITE = 0x100000, CB_ERROR = 0x200000, CB_SENT = 0x400000, CB_SECURE = 0x10000, CB_WSCLOSE = 0x2000000, CB_WSDOWN = 0x4000000 };
 enum { J_SEND = 1, J_RECEIVE, J_AVAIL, J_READ, J_WRITE, J_WSSEND, J_WSRECV, J_WSCLOSE, J_WSDOWN };
-static void notify(Inet *h, u32 status, u64 info, u32 len) { if (h->cb && h->cb_mask & status) guest_call(&self->cpu, h->cb, 5, (u64[]){ h->handle, h->ctx, status, info, len }); }
+static void notify(Inet *h, u32 status, u64 info, u32 len) {
+    u32 r32[3]; if (wow_on && status == CB_ERROR && len >= 16) { const u64 *r = (const u64 *)info; r32[0] = (u32)r[0]; r32[1] = (u32)r[1]; r32[2] = len >= 24 ? (u32)r[2] : 0; info = (u64)r32; len = len >= 24 ? 12 : 8; } // WINHTTP_ASYNC_RESULT bản 32 bit
+    if (h->cb && h->cb_mask & status) guest_call(&self->cpu, h->cb, 5, (u64[]){ h->handle, h->ctx, status, info, len }); }
 static void secure_failed(Inet *h) { u32 f = h->fail, v = (f & VE_UNTRUSTED ? 8 : 0) | (f & VE_NAME ? 0x10 : 0) | (f & VE_DATE ? 0x20 : 0) | (f & VE_USAGE ? 0x40 : 0) | (f & VE_BAD ? 4 : 0); if (!v) v = 0x80000000u; notify(h, CB_SECURE, (u64)&v, 4); }
 // ---- WebSocket (RFC 6455) ----
 static u32 ws_frame(Inet *h, u8 op, const u8 *p, u32 n) { // khách luôn che dữ liệu bằng khoá ngẫu nhiên
@@ -3141,6 +3167,7 @@ F(WinHttpOpenRequest) { // (kết nối, phương thức, đường dẫn, bản
 static u64 add_request_headers(Cpu *c, bool wide) { // (yêu cầu, chữ, độ dài, cờ)
     Inet *r = inet_get(c, arg(c, 0), K_REQUEST); if (!r) return 0;
     char *s = text_arg(arg(c, 1), U32(2) == ~0u ? -1 : (i64)U32(2), wide);
+    if (!r->win && s) for (const char *q = s; *q; q += strcspn(q, "\r\n"), q += strspn(q, "\r\n")) if (!memchr(q, ':', strcspn(q, "\r\n"))) { free(s); obj_put(&r->o); return fail0(c, ERR_PARAM); } // dòng không có dấu hai chấm
     add_headers(&r->headers, s, U32(3) & 0x80000000); free(s); obj_put(&r->o);
     return 1;
 }
@@ -3150,11 +3177,12 @@ F(WinHttpSendRequest) { // (yêu cầu, dòng đầu, độ dài, thân, cỡ, t
     Inet *r = inet_get(c, arg(c, 0), K_REQUEST); if (!r) return 0;
     char *s = text_arg(arg(c, 1), U32(2) == ~0u ? -1 : (i64)U32(2), true); if (s) { add_headers(&r->headers, s, false); free(s); }
     if (arg(c, 6)) r->ctx = arg(c, 6);
+    r->sent = true; r->eof = false;
     take_body(r, P(void, 3), U32(4));
     return http_job(c, r, J_SEND, U32(5) > U32(4) ? U32(5) : U32(4), 0, NULL);
 }
 F(WinHttpWriteData) { Inet *r = inet_get(c, arg(c, 0), K_REQUEST); return r ? http_job(c, r, J_WRITE, arg(c, 1), U32(2), P(u32, 3)) : 0; }
-F(WinHttpReceiveResponse) { Inet *r = inet_get(c, arg(c, 0), K_REQUEST); return r ? http_job(c, r, J_RECEIVE, 0, 0, NULL) : 0; }
+F(WinHttpReceiveResponse) { Inet *r = inet_get(c, arg(c, 0), K_REQUEST); if (r && !r->sent) { obj_put(&r->o); return fail0(c, E_WRONG_STATE); } return r ? http_job(c, r, J_RECEIVE, 0, 0, NULL) : 0; }
 F(WinHttpQueryDataAvailable) { Inet *r = inet_get(c, arg(c, 0), K_REQUEST); return r ? http_job(c, r, J_AVAIL, 0, 0, P(u32, 1)) : 0; }
 F(WinHttpReadData) { Inet *r = inet_get(c, arg(c, 0), K_REQUEST); return r ? http_job(c, r, J_READ, arg(c, 1), U32(2), P(u32, 3)) : 0; }
 F(WinHttpQueryHeaders) { // (yêu cầu, mục, tên, ra, *cỡ, *thứ tự)

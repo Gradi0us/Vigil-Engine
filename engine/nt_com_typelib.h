@@ -365,6 +365,28 @@ static u32 tl_register(Cpu *c,TLib *l,const u16 *path,bool user) {
     TL_ADV("RegCloseKey",h);
     return err?TL_REG:0;
 }
+// stdole2.tlb của hệ thống: tên, GUID và loại của các kiểu mà thư viện khác hay trỏ tới. Không kèm mô tả từng hàm.
+static TLib *tl_stdole(void) {
+    static const struct { const char *name; u32 kind; Guid id; } t[]={
+        {"IUnknown",3,{0,0,0,{192,0,0,0,0,0,0,70}}},{"IDispatch",3,{0x20400,0,0,{192,0,0,0,0,0,0,70}}},
+        {"IEnumVARIANT",3,{0x20404,0,0,{192,0,0,0,0,0,0,70}}},
+        {"OLE_COLOR",6,{0x66504301,0xbe0f,0x101a,{0x8b,0xbb,0,0xaa,0,0x30,0x0c,0xab}}},
+        {"IFont",3,{0xbef6e002,0xa874,0x101a,{0x8b,0xba,0,0xaa,0,0x30,0x0c,0xab}}},
+        {"Font",4,{0xbef6e003,0xa874,0x101a,{0x8b,0xba,0,0xaa,0,0x30,0x0c,0xab}}},
+        {"StdFont",5,{0x0be35203,0x8f91,0x11ce,{0x9d,0xe3,0,0xaa,0,0x4b,0xb8,0x51}}},
+        {"IPicture",3,{0x7bf80980,0xbf32,0x101a,{0x8b,0xbb,0,0xaa,0,0x30,0x0c,0xab}}},
+        {"Picture",4,{0x7bf80981,0xbf32,0x101a,{0x8b,0xbb,0,0xaa,0,0x30,0x0c,0xab}}},
+        {"StdPicture",5,{0x0be35204,0x8f91,0x11ce,{0x9d,0xe3,0,0xaa,0,0x4b,0xb8,0x51}}},
+    };
+    enum { N=sizeof t/sizeof *t };
+    TLib *l=calloc(1,sizeof *l+N*sizeof(TInfo));
+    if (!l) return NULL;
+    l->lib=l; l->refs=1; l->count=N; l->sys=wow_on?1:3; l->version=2;
+    l->iid=(Guid){0x20430,0,0,{192,0,0,0,0,0,0,70}};
+    strcpy(l->name,"stdole");
+    for (u32 i=0;i<N;i++) { TInfo *o=l->info+i; o->lib=l; o->index=i; o->kind=t[i].kind; o->iid=t[i].id; strcpy(o->name,t[i].name); }
+    return l;
+}
 static u32 tl_load(Cpu *c,const u16 *path,u32 mode,TLib **out) {
     static const ApiFn libfn[13]={f_tl_qi,f_tl_add,f_tl_release,f_tl_count,f_tl_get,f_tl_kind,
         f_tl_byid,f_tl_attr,NULL,f_tl_doc,NULL,NULL,f_tl_free_attr};
@@ -385,10 +407,12 @@ static u32 tl_load(Cpu *c,const u16 *path,u32 mode,TLib **out) {
     }
     if (!path_host(winpath,host,sizeof host)) return TL_BAD;
     FILE *f=fopen(host,"rb");
-    if (!f) return TL_BAD;
+    char *leaf=strrchr(winpath,'\\');
+    leaf=leaf?leaf+1:winpath;
+    if (!f && strcasecmp(leaf,"stdole2.tlb") && strcasecmp(leaf,"stdole32.tlb")) return TL_BAD;
     struct stat st;
-    TLib *l=NULL;
-    if (!fstat(fileno(f),&st) && S_ISREG(st.st_mode) && st.st_size>=4 && st.st_size<=64*1024*1024) {
+    TLib *l=f?NULL:tl_stdole();
+    if (f && !fstat(fileno(f),&st) && S_ISREG(st.st_mode) && st.st_size>=4 && st.st_size<=64*1024*1024) {
         u32 n=(u32)st.st_size;
         u8 *p=malloc(n);
         if (p && fread(p,1,n,f)==n) {
@@ -397,7 +421,7 @@ static u32 tl_load(Cpu *c,const u16 *path,u32 mode,TLib **out) {
         }
         free(p);
     }
-    fclose(f);
+    if (f) fclose(f);
     if (!l) { log_api("COM: TYPELIB khong hop le hoac chua ho tro"); return TL_BAD; }
     l->vt=com_vtable("ITypeLib",libfn,13);
     u64 vt=com_vtable("ITypeInfo",infofn,22);

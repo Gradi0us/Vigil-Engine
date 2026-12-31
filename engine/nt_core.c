@@ -929,6 +929,23 @@ bool vm_smc_code(u64 at) {
     u32 prot = page_prot(r, at);
     return prot != UINT32_MAX && !(prot & PAGE_GUARD) && (prot & 0xc0);
 }
+// Trang mà chính chương trình đặt quyền và không cho chạy (DEP). Bộ nhớ của engine, heap và section của module không tính, để không bắt nhầm.
+// Tiến trình 32 bit chỉ có DEP khi EXE khai NX_COMPAT, như chính sách mặc định của Windows.
+bool vm_noexec(u64 at);
+bool vm_noexec(u64 at) {
+    static int on = -1;
+    if (on < 0) {
+        if (!main_module) return false;
+        const u8 *h = (const u8 *)main_module->base; u32 pe; u16 flags; memcpy(&pe, h + 0x3c, 4); memcpy(&flags, h + pe + 24 + 70, 2);
+        const char *off = getenv("VIGIL_NX"); on = !(off && *off == '0') && (!WOW_ON || flags & 0x100);
+    }
+    if (!on) return false;
+    LOCK(vm_mu);
+    Region *r = region_at(at);
+    u32 p = r && !r->uncertain ? r->pg[(at - r->base) / PG] : 0;
+    UNLOCK(vm_mu);
+    return p && !(p & (PG_HOST | PAGE_EXEC | PAGE_GUARD | PAGE_NOACCESS));
+}
 int vm_jit_page(u64 at) {
     static struct { u64 page, gen; int access; } memo[256];
     u64 page = at >> 12;
@@ -5920,7 +5937,14 @@ AW(PathFindFileName) { STR(p, 0); return p ? str_at(c, 0, name_at(p), p, w) : 0;
 AW(PathFindExtension) { STR(p, 0); return p ? str_at(c, 0, ext_at(p), p, w) : 0; }
 AW(PathCombine) { STR(d, 1); STR(f, 2); char o[PMAX]; if (!d && !f) return 0; path_join(o, sizeof o, d, f); put_back(c, 0, o, w); return arg(c, 0); }
 AW(PathAppend) { STR(d, 0); STR(f, 1); char o[PMAX]; while (f && is_sep(*f) && !is_sep(f[1])) f++; path_join(o, sizeof o, d, f); put_back(c, 0, o, w); return 1; }
-AW(PathCanonicalize) { STR(p, 1); char o[PMAX]; path_join(o, sizeof o, NULL, p); if (!*o) strcpy(o, "\\"); put_back(c, 0, o, w); return 1; }
+AW(PathCanonicalize) { STR(p, 1); char o[PMAX]; path_join(o, sizeof o, NULL, p);
+    if (*p != '\\' && !(*p && p[1] == ':') && *o && *o != '\\') { // đường dẫn tương đối lùi về tới gốc: Windows để lại dấu \ ở đầu ("a\..\b" thành "\b")
+        int depth = 0; bool top = false;
+        for (const char *s = p; *s;) { size_t k = strcspn(s, "\\"); if (k == 2 && s[0] == '.' && s[1] == '.') { if (depth && !--depth) top = true; } else if (!(k == 1 && *s == '.')) depth++; s += k + (s[k] != 0); }
+        if (top && strlen(o) < sizeof o - 1) { memmove(o + 1, o, strlen(o) + 1); *o = '\\'; }
+    }
+    if (!*o) strcpy(o, "\\");
+    put_back(c, 0, o, w); return 1; }
 AW(PathRemoveFileSpec) {
     STR(p, 0); char t[PMAX]; if (!p) return 0; snprintf(t, sizeof t, "%s", p);
     char *s = strrchr(t, '\\');
@@ -5977,7 +6001,7 @@ F(StrCmpLogicalW) { // số trong tên so theo giá trị
     }
     return *a ? 1 : *b ? BAD32 : 0;
 }
-AW(StrToInt) { STR(s, 0); return s ? (u32)strtol(s, NULL, 10) : 0; }
+AW(StrToInt) { STR(s, 0); return s && *s != ' ' && *s != '\t' && *s != '\n' ? (u32)strtol(s, NULL, 10) : 0; }
 AW(StrToIntEx) { STR(s, 0); char *e; long v = strtol(s, &e, U32(1) & 1 ? 16 : 10); if (e == s) return 0; *P(i32, 2) = (i32)v; return 1; }
 AW(StrDup) { if (!arg(c, 0)) return 0; size_t n = w ? (wlen(P(u16, 0)) + 1) * 2 : strlen(P(char, 0)) + 1; void *p = heap_alloc(&proc_heap, n, false); memcpy(p, P(void, 0), n); return (u64)p; }
 
@@ -6028,7 +6052,7 @@ F(SHGetKnownFolderPath) {
     return 0x80070002;
 }
 static u64 dir_deep(Cpu *c, int i, bool w) { HOST(h, i); struct stat st; if (!stat(h, &st)) return S_ISDIR(st.st_mode) ? E_EXISTS : E_FILEEXISTS; mkdirs(h); return stat(h, &st) ? E_NOPATH : 0; }
-AW(SHCreateDirectoryEx) { return dir_deep(c, 1, w); }
+AW(SHCreateDirectoryEx) { STR(p, 1); if (!p || !((p[0] && p[1] == ':') || (p[0] == '\\' && p[1] == '\\'))) return 161; return dir_deep(c, 1, w); } // chỉ nhận đường dẫn đầy đủ: ERROR_BAD_PATHNAME
 F(SHCreateDirectory) { return dir_deep(c, 1, true); }
 F(SHChangeNotify) { return 0; }
 F(CommandLineToArgvW) {
@@ -6739,7 +6763,7 @@ AW(PathRelativePathTo) {
     const char *rest = b + cut; if (*rest == '\\') rest++;
     snprintf(o + n, sizeof o - n, "%s%s", n ? "\\" : ".\\", rest); put_back(c, 0, o, w); return 1;
 }
-static u64 byte_size(u64 v, void *o, u32 cap, bool w) { static const char *const u[] = { "KB", "MB", "GB", "TB", "PB", "EB" }; char t[40]; double d = (double)v; int i = -1; while (d >= 1000 && i < 5) { d /= 1024; i++; } if (i < 0) snprintf(t, sizeof t, "%llu bytes", (unsigned long long)v); else snprintf(t, sizeof t, d < 10 ? "%.2f %s" : d < 100 ? "%.1f %s" : "%.0f %s", d, u[i]); str_out(o, cap, t, w); return (u64)o; }
+static u64 byte_size(u64 v, void *o, u32 cap, bool w) { static const char *const u[] = { "KB", "MB", "GB", "TB", "PB", "EB" }; char t[40]; double d = (double)v; int i = -1; while (d >= (i < 0 ? 1024 : 1000) && i < 5) { d /= 1024; i++; } if (i >= 0) { double k = d < 10 ? 100 : d < 100 ? 10 : 1; d = floor(d * k) / k; /* cắt bớt chứ không làm tròn */ } if (i < 0) snprintf(t, sizeof t, "%llu bytes", (unsigned long long)v); else snprintf(t, sizeof t, d < 10 ? "%.2f %s" : d < 100 ? "%.1f %s" : "%.0f %s", d, u[i]); str_out(o, cap, t, w); return (u64)o; }
 F(StrFormatByteSizeA) { return byte_size(U32(0), P(void, 1), U32(2), false); }
 F(StrFormatByteSizeW) { return byte_size(arg(c, 0), P(void, 1), U32(2), true); }
 F(StrFormatByteSize64A) { return byte_size(arg(c, 0), P(void, 1), U32(2), false); }
