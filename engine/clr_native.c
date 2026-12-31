@@ -164,7 +164,7 @@ static void pinvoke_go(ClrThread *t, Method *m, Plan *pl, u8 *a, void *r) {
         free(tmp[i].buf); q += slot;
     }
     while (nadd) { Object *o = addref[--nadd]; if (cls_is(o->cls, K.safehandle)) clr_invoke(t, cls_method(K.safehandle, "DangerousRelease", 0), (u64[]){ (u64)o }, NULL); }
-    u64 rv = x; if (pl->hresult) { if ((i32)x < 0) clr_throw_new(t, "System.Runtime.InteropServices", "COMException", "Exception from HRESULT: 0x%08X", (u32)x); rv = hrv; }
+    u64 rv = x; if (pl->hresult) { if ((i32)x < 0) { Object *e = NULL; clr_invoke(t, cls_method(cls_get("System.Runtime.InteropServices", "Marshal"), "GetExceptionForHR", 1), (u64[]){ (u32)x }, &e); if (e) clr_throw(t, e); } rv = hrv; }
     const MKind *k = &pl->ret;
     switch (k->k) {
     case MK_VOID: break; case MK_F4: RET(float, fx.f[0]); break; case MK_F8: RET(double, fx.g[0]); break; case MK_BOOL4: RET(i32, (u32)rv != 0); break; case MK_BOOL1: RET(i32, (u8)rv != 0); break; case MK_VARBOOL: RET(i32, (u16)rv != 0); break; case MK_CHAR1: RET(i32, (u8)rv); break;
@@ -197,6 +197,8 @@ void pinvoke_prepare(ClrThread *t, Method *m) {
     gc_leave(t); Module *mod = NULL; char alt[1100];
     if (!strpbrk(dll, "/\\") && !im->corlib && main_module) { char *s; snprintf(alt, sizeof alt, "%s", main_module->path); if ((s = strrchr(alt, '\\'))) { snprintf(s + 1, sizeof alt - (size_t)(s + 1 - alt), "%s%s", dll, strrchr(dll, '.') ? "" : ".dll"); char h[4096]; if (path_host(alt, h, sizeof h)) { FILE *f = fopen(h, "rb"); if (f) { fclose(f); mod = module_load(alt, &err); } } } }
     if (!mod) mod = module_load(dll, &err); if (!mod && !strrchr(dll, '.')) { snprintf(alt, sizeof alt, "%s.dll", dll); mod = module_load(alt, &err); }
+    static const char *const own[] = { "lib\\x86_64\\", "bin\\" }; // thư viện đi kèm Mono: MonoPosixHelper...
+    for (int i = 0; i < 2 && !mod && !strpbrk(dll, "/\\"); i++) { snprintf(alt, sizeof alt, "C:\\windows\\mono\\mono-2.0\\%s%s%s", own[i], dll, strrchr(dll, '.') ? "" : ".dll"); mod = module_load(alt, &err); }
     u64 at = 0; if (mod) { char x[300]; if (fl & 1) at = find_proc(mod, fn); else if (wide) { snprintf(x, sizeof x, "%sW", fn); at = find_proc(mod, x); if (!at) at = find_proc(mod, fn); } else { at = find_proc(mod, fn); if (!at) { snprintf(x, sizeof x, "%sA", fn); at = find_proc(mod, x); } } }
     gc_enter(t);
     if (!mod) { clr_type_error("System", "DllNotFoundException", "Unable to load DLL '%s': The specified module could not be found. (Exception from HRESULT: 0x8007007E)", dll); return; }

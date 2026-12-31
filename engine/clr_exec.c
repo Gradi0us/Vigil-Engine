@@ -58,12 +58,12 @@ Object *obj_new(ClrThread *t, Class *c) {
 }
 Object *obj_box(ClrThread *t, Class *c, const void *v) {
     Class *n = cls_nullable_arg(c);
-    if (unlikely(n)) { cls_layout(c); if (!*(const u8 *)((const u8 *)v + cls_field(c, "has_value")->offset)) return NULL; return obj_box(t, n, (const u8 *)v + cls_field(c, "value")->offset); }
+    if (unlikely(n)) { cls_layout(c); if (!*(const u8 *)((const u8 *)v + cls_field(c, "hasValue")->offset)) return NULL; return obj_box(t, n, (const u8 *)v + cls_field(c, "value")->offset); }
     u64 keep[4]; const u32 s = c->vsize; if (s <= sizeof keep) { memcpy(keep, v, s); v = keep; }
     Object *o = obj_new(t, c); memcpy((u8 *)o + OBJ_HDR, v, s); return o;
 }
 static __attribute__((noinline)) void unbox_nullable(ClrThread *t, Class *c, Object *o, u8 *d) {
-    Class *n = cls_nullable_arg(c); Field *h = cls_field(c, "has_value"), *v = cls_field(c, "value"); cls_layout(c);
+    Class *n = cls_nullable_arg(c); Field *h = cls_field(c, "hasValue"), *v = cls_field(c, "value"); cls_layout(c);
     if (o && o->cls != n && !(o->cls->is_enum && o->cls->elem == n) && !(n->is_enum && n->elem == o->cls)) throw_cast(t, o->cls, n);
     memset(d, 0, (c->vsize + 7) & ~7u); if (o) { d[h->offset] = 1; memcpy(d + v->offset, (u8 *)o + OBJ_HDR, n->vsize); }
 }
@@ -104,6 +104,7 @@ static u8 *md_elem(ClrThread *t, Method *m, u8 *a) { // địa chỉ ô của m�
     return r->data + (u64)k * r->o.cls->elem->vsize;
 }
 static __attribute__((noinline)) void md_op(ClrThread *t, Method *m, u8 *a, u8 *r) {
+    if (m->wrap >= 20) { extern void dlg_begin(ClrThread *, Method *, u8 *, u8 *), dlg_end(ClrThread *, Method *, u8 *, u8 *); (m->wrap == 20 ? dlg_begin : dlg_end)(t, m, a, r); return; }
     Class *e = m->cls->elem;
     switch (m->wrap) {
     case 10: { u8 *p = md_elem(t, m, a); switch (e->st) { case S_I1: *(i32 *)r = *(i8 *)p; break; case S_U1: *(i32 *)r = *p; break; case S_I2: *(i32 *)r = *(i16 *)p; break; case S_U2: *(i32 *)r = *(u16 *)p; break; case S_I4: case S_U4: case S_R4: *(i32 *)r = *(i32 *)p; break; case S_VT: memcpy(r, p, e->vsize); break; default: *(u64 *)r = *(u64 *)p; } break; }
@@ -115,7 +116,7 @@ static __attribute__((noinline)) void md_op(ClrThread *t, Method *m, u8 *a, u8 *
 static void sync_obj(ClrThread *t, Method *m, u8 *fp, bool enter) { Object *o = m->hasthis ? *(Object **)fp : type_object(t, m->cls); if (enter) mon_enter(t, o); else mon_exit(t, o); }
 static u32 dlg_mode(ClrThread *t, Object *d, Method *m) { // 1: target vào ô 0; 2: bỏ ô delegate; 3: bỏ ô delegate rồi tìm phương thức ảo
     (void)t; mth_sig(m); Method *inv = d->cls->invoke; mth_sig(inv);
-    u32 k; if (m->hasthis) k = FLD(d, K.d_target, Object *) ? 1 : (m->flags & M_VIRTUAL) && FLD(d, K.d_virtual, u8) ? 3 : 2; else k = m->nparams == inv->nparams + 1 ? 1 : 2;
+    u32 k; if (m->hasthis) k = FLD(d, K.d_target, Object *) ? 1 : (m->flags & M_VIRTUAL) ? 3 : 2; else k = m->nparams == inv->nparams + 1 ? 1 : 2;
     FLD(d, K.d_impl, u64) = k; return k;
 }
 Object *dlg_new(ClrThread *t, Class *c, Object *target, Method *m) {

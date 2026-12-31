@@ -270,8 +270,8 @@ static void bool_branch(Tr *t, bool sense, u32 target) {
         if (!sense) { static const u8 inv[] = { C_NE, C_EQ, C_GE, C_GT, C_LE, C_LT, C_GEU, C_GTU, C_LEU, C_LTU }, finv[] = { C_NE, C_EQ, C_GEU, C_GTU, C_LEU, C_LTU, C_GE, C_GT, C_LE, C_LT }; k = f >= 40 ? finv[k] : inv[k]; }
         t->n--; flush(t); branch(t, OP_BEQ4 + f + k, c.a, c.b, target); return;
     }
-    if (a.k == E_C4 || a.k == E_C8) { flush(t); if ((a.imm != 0) == sense) branch(t, OP_BR, 0, 0, target); return; }
-    if (a.k == E_ADDR) { flush(t); if (sense) branch(t, OP_BR, 0, 0, target); return; }
+    if (a.k == E_C4 || a.k == E_C8) { flush(t); if ((a.imm != 0) == sense) branch(t, OP_BR, 0, 0, target); else if (target < t->cx->size) save_shape(t, t->cx, target); return; } // nhánh không đi vẫn phải ghi dạng ngăn xếp cho khối đích
+    if (a.k == E_ADDR) { flush(t); if (sense) branch(t, OP_BR, 0, 0, target); else if (target < t->cx->size) save_shape(t, t->cx, target); return; }
     const i32 s = src(t, &a); flush(t);
     branch(t, a.v == V_I4 ? (sense ? OP_BT4 : OP_BF4) : (sense ? OP_BT8 : OP_BF8), s, 0, target);
 }
@@ -830,7 +830,7 @@ static bool synth(ClrThread *t, Method *m) { // InternalCall, P/Invoke, Invoke c
     else if (m->cls->is_dlg && (m->iflags & MI_RUNTIME)) { if (m == m->cls->invoke) c = one_ins(m, OP_MCAST, m->argsize * 2 + 96 + m->rsize), c[1].h = op_table[OP_DLGNEXT], m->zoff = m->argsize, m->zsize = 16; else c = one_ins(m, OP_BADCALL, fr); }
     else if (m->flags & M_ABSTRACT) c = one_ins(m, OP_BADCALL, fr);
     else if (m->is_icall || (m->iflags & 3) == MI_RUNTIME) { if (!m->icall) m->icall = icall_find(m); c = one_ins(m, m->icall ? OP_ICBODY : OP_BADCALL, fr); }
-    else if (m->is_pinvoke) { pinvoke_prepare(t, m); c = one_ins(m, OP_ICBODY, fr); }
+    else if (m->is_pinvoke) { pinvoke_prepare(t, m); if (clr_pending_type_error()) return false; c = one_ins(m, OP_ICBODY, fr); }
     if (!c) return false;
     __atomic_store_n(&m->ins, c, __ATOMIC_RELEASE);
     return true;
@@ -845,7 +845,7 @@ bool clr_translate(ClrThread *th, Method *m) {
     if (m->ins) { UNLOCK(); return true; }
     mth_sig(m); cls_layout(m->cls);
     if (clr_pending_type_error()) { UNLOCK(); return false; }
-    if (synth(th, m)) { UNLOCK(); return true; }
+    if (synth(th, m)) { UNLOCK(); return true; } if (clr_pending_type_error()) { UNLOCK(); return false; }
     Body b; if (!method_body(m, &b)) { clr_type_error("System", "InvalidProgramException", "Method %s has no body.", m->name); UNLOCK(); return false; }
     if (m->is_open) { char n[512]; clr_type_error("System", "InvalidOperationException", "Could not execute the method '%s.%s' because either the method itself or the containing type is not fully instantiated.", cls_fullname(m->cls, n, sizeof n, 0), m->name); UNLOCK(); return false; }
     Tr *t = calloc(1, sizeof *t); t->t = th; t->m = m;

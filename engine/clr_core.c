@@ -168,11 +168,11 @@ ClrThread *clr_attach(Cpu *c) { // luồng Windows gọi vào .NET lần đầu
     if (clr_self) return clr_self;
     ClrThread *t = thread_make(c, 16 << 20); Object *volatile in = ithread_new(t); FLD(in, off_state, u32) = t->main ? 0 : TS_BACKGROUND; Object *th = obj_new(t, K.thread); FLD(th, off_internal, Object *) = in; thread_bind(t, th, in); return t;
 }
-typedef struct { Object *th, *in, *start; u64 h; i32 stack; bool fg; } Start;
+typedef struct { Object *th, *in, *start; u64 h; Object *arg; i32 stack; bool fg; } Start;
 static void run_thread(void *p) {
     Start *s = p; ClrThread *t = thread_make(&self->cpu, s->stack > (16 << 20) ? (u64)s->stack : 16 << 20);
-    Object *volatile start = s->start; Object *in = s->in; bool fg = s->fg; thread_bind(t, s->th, in); gch_free(s->h); free(s);
-    Class *c = start->cls; Object *arg = NULL; mth_sig(c->invoke);
+    Object *volatile start = s->start, *volatile arg = s->arg; Object *in = s->in; bool fg = s->fg; thread_bind(t, s->th, in); gch_free(s->h); free(s);
+    Class *c = start->cls; mth_sig(c->invoke);
     Object *x = clr_invoke_catch(t, c->invoke, (u64[]){ (u64)start, (u64)arg }, NULL);
     if (x) { if (strcmp(x->cls->name, "ThreadAbortException")) clr_unhandled(t, x); }
     in = t->internal; pthread_mutex_lock(&join_lock); FLD(in, off_state, u32) = (FLD(in, off_state, u32) & ~(u32)(TS_WAIT | TS_UNSTARTED)) | TS_STOPPED; FLD(in, off_ithread, void *) = NULL;
@@ -244,7 +244,7 @@ bool val_from_obj(ClrThread *t, Class *c, Object *v, void *out) {
     (void)t; cls_layout(c);
     if (c->st == S_REF) { if (v && !cls_isinst(v->cls, c)) return false; *(Object **)out = v; return true; }
     Class *n = cls_nullable_arg(c);
-    if (n) { memset(out, 0, c->vsize); if (!v) return true; cls_layout(n); *((u8 *)out + cls_field(c, "has_value")->offset) = 1; return val_from_obj(t, n, v, (u8 *)out + cls_field(c, "value")->offset); }
+    if (n) { memset(out, 0, c->vsize); if (!v) return true; cls_layout(n); *((u8 *)out + cls_field(c, "hasValue")->offset) = 1; return val_from_obj(t, n, v, (u8 *)out + cls_field(c, "value")->offset); }
     if (!v) { memset(out, 0, c->vsize); return true; }
     if (c->kind == K_PTR) { if (v->cls == K.i || v->cls == K.u) { *(u64 *)out = *(u64 *)((u8 *)v + OBJ_HDR); return true; } return false; }
     if (v->cls == c) { memcpy(out, (u8 *)v + OBJ_HDR, c->vsize); return true; }
@@ -289,7 +289,9 @@ IC(b_cpy) { memmove(A(void *, 0), A(void *, 1), (size_t)A(i32, 2)); }
 IC(rt_zero) { memset(A(void *, 0), 0, A(u32, 1)); }
 IC(rt_move) { memmove(A(void *, 0), A(void *, 1), A(u32, 2)); }
 IC(rt_movewb) { const u32 n = A(u32, 2); Class *c = A(Class *, 3); cls_layout(c); memmove(A(void *, 0), A(void *, 1), (size_t)n * c->vsize); }
-IC(rt_ecvt) { char *b = A(char *, 0); int dec = 0, sg = 0; const int n = A(i32, 3); int *pd = A(int *, 4), *ps = A(int *, 5); extern char *ecvt(double, int, int *, int *); snprintf(b, (size_t)A(i32, 1), "%s", ecvt(A(double, 2), n, &dec, &sg)); *pd = dec; *ps = sg; }
+IC(rt_ecvt) { // như _ecvt_s của Windows: n chữ số, làm tròn đúng; dấu chấm đứng sau *pd chữ số
+    char *b = A(char *, 0), x[420]; const i32 cap = A(i32, 1); int n = A(i32, 3); double v = A(double, 2); int *pd = A(int *, 4), *ps = A(int *, 5); if (n < 1) n = 1; if (n > 380) n = 380; if (n >= cap) n = cap - 1; snprintf(x, sizeof x, "%.*e", n - 1, fabs(v)); int k = 0; const char *q = x; for (; *q && *q != 'e'; q++) if (*q != '.') b[k++] = *q; b[k] = 0; *ps = signbit(v) != 0; *pd = v == 0 ? 0 : atoi(q + 1) + 1;
+}
 IC(rh_initarr) { Array *x = A(Array *, 0); Field *f = A(Field *, 1); if (!x || !f) throw_argnull(t, "array"); const void *p = static_addr(t, f); memcpy(x->data, p, (u64)x->len * x->o.cls->elem->vsize); }
 IC(rh_getval) { Object *o = A(Object *, 0); if (!o || !o->cls->is_vt) { RET(Object *, o); return; } o_clone(t, a, r); }
 IC(rh_cctor) { Class *c = A(Class *, 0); if (c) cls_init(t, c); }
@@ -363,7 +365,7 @@ IC(th_current) { Object **p = A(Object **, 0); *p = t->thread_obj; }
 IC(th_start) {
     Object *th = A(Object *, 0), *d = A(Object *, 1); if (!FLD(th, off_internal, Object *)) { Object *i = ithread_new(t); FLD(th, off_internal, Object *) = i; }
     Object *in = FLD(th, off_internal, Object *); if (!(ist(in) & TS_UNSTARTED)) clr_throw_new(t, "System.Threading", "ThreadStateException", "Thread is running or terminated; it cannot restart.");
-    Start *s = calloc(1, sizeof *s); Array *k = arr_new(t, K.a_object, 3); ARR(k, Object *)[0] = th; ARR(k, Object *)[1] = in; ARR(k, Object *)[2] = d;
+    Start *s = calloc(1, sizeof *s); Array *k = arr_new(t, K.a_object, 4); Object *arg = FLD(th, fld_off(K.thread, "m_ThreadStartArg"), Object *); ARR(k, Object *)[3] = arg; s->arg = arg; ARR(k, Object *)[0] = th; ARR(k, Object *)[1] = in; ARR(k, Object *)[2] = d;
     s->th = th; s->in = in; s->start = d; s->h = gch_new(&k->o, 2); s->stack = FLD(in, fld_off(K.ithread, "stack_size"), i32); s->fg = !(ist(in) & TS_BACKGROUND);
     pthread_mutex_lock(&join_lock); FLD(in, off_state, u32) &= ~(u32)TS_UNSTARTED; pthread_mutex_unlock(&join_lock); if (s->fg) atomic_fetch_add(&foreground, 1);
     if (!thread_start_host(run_thread, s)) { if (s->fg) atomic_fetch_sub(&foreground, 1); clr_throw_new(t, "System", "OutOfMemoryException", "Failed to create a thread."); }
@@ -553,7 +555,13 @@ IC(rng_init) { RET(u64, 1); }
 IC(rng_bytes) { u8 *p = A(u8 *, 1); const u64 n = A(u64, 2), h = A(u64, 0); for (u64 i = 0; i < n;) { const u32 k = n - i > 256 ? 256 : (u32)(n - i); extern int getentropy(void *, size_t); if (getentropy(p + i, k)) { RET(u64, 0); return; } i += k; } RET(u64, h); }
 IC(mono_name) { RET(String *, str_utf8(t, "6.13 (Vigil)")); }
 
+static Object *context0; // Context mặc định của remoting: cả tiến trình chỉ có một
+IC(cx_get) { static Class *c; LOCKED(); if (!context0) { c = cls_get("System.Runtime.Remoting.Contexts", "Context"); cls_ready(c); context0 = gc_alloc_slow(t, c, c->size); gc_root(&context0); } UNLOCK(); RET(Object *, context0); }
+IC(cx_set) { Object *n = A(Object *, 0); if (n && n != context0) clr_unsupported("Context riêng của remoting"); cx_get(t, a, r); }
+IC(ic_no) { RET(i32, 0); }
 const IcEnt ic_core[] = {
+    { "Mono.RuntimeMarshal::FreeAssemblyName", ic_nop }, { "System.AppDomain::InternalGetContext", cx_get }, { "System.AppDomain::InternalGetDefaultContext", cx_get }, { "System.AppDomain::InternalSetContext", cx_set }, { "System.Runtime.Remoting.RemotingServices::IsTransparentProxy", ic_no }, { "System.RuntimeType::IsWindowsRuntimeObjectType", ic_no }, { "System.RuntimeType::IsTypeExportedToWindowsRuntime", ic_no },
+    { "System.Reflection.RuntimeConstructorInfo::get_core_clr_security_level", ic_no }, { "System.Reflection.RuntimeFieldInfo::get_core_clr_security_level", ic_no }, { "System.Reflection.RuntimeMethodInfo::get_core_clr_security_level", ic_no }, { "System.RuntimeType::get_core_clr_security_level", ic_no },
     { "System.Object::GetType", o_gettype }, { "System.Object::MemberwiseClone", o_clone }, { "System.Object::InternalGetHashCode", o_hash },
     { "System.String::FastAllocateString", s_alloc }, { "System.String::InternalIsInterned", s_isintern }, { "System.String::InternalIntern", s_intern },
     { "System.String::.ctor(System.Char[])", s_ctor_ca }, { "System.String::.ctor(System.ReadOnlySpan`1[System.Char])", s_ctor_span }, { "System.String::.ctor(System.Char[],System.Int32,System.Int32)", s_ctor_ca3 }, { "System.String::.ctor(System.Char*)", s_ctor_p }, { "System.String::.ctor(System.Char*,System.Int32,System.Int32)", s_ctor_p3 },
@@ -607,13 +615,13 @@ static ICall ic_get(const char *s, size_t n) { for (u32 h = ichash(s, n); ictab[
 static ICall ic_find(const char *b);
 static const char *ov_cls[32]; static int ov_n;
 void clr_overrides(Class *c); void clr_overrides(Class *c) { // phương thức có mã IL nhưng bộ chạy làm thay: tên trong bảng bắt đầu bằng '+'
-    if (!ov_n) { const IcEnt *all[] = { ic_core, ic_refl, ic_io, ic_globe, ic_native, ic_marshal }; for (size_t i = 0; i < sizeof all / sizeof *all; i++) for (const IcEnt *e = all[i]; e->name; e++) if (*e->name == '+') { const char *q = strstr(e->name, "::"); const size_t n = (size_t)(q - e->name - 1); char b[200]; memcpy(b, e->name + 1, n); b[n] = 0; int k = 0; while (k < ov_n && strcmp(ov_cls[k], b)) k++; if (k == ov_n && ov_n < 32) ov_cls[ov_n++] = perm_str(b); } if (!ov_n) ov_n = 1, ov_cls[0] = ""; }
+    if (!ov_n) { const IcEnt *all[] = { ic_core, ic_refl, ic_io, ic_globe, ic_native, ic_marshal, ic_sys }; for (size_t i = 0; i < sizeof all / sizeof *all; i++) for (const IcEnt *e = all[i]; e->name; e++) if (*e->name == '+') { const char *q = strstr(e->name, "::"); const size_t n = (size_t)(q - e->name - 1); char b[200]; memcpy(b, e->name + 1, n); b[n] = 0; int k = 0; while (k < ov_n && strcmp(ov_cls[k], b)) k++; if (k == ov_n && ov_n < 32) ov_cls[ov_n++] = perm_str(b); } if (!ov_n) ov_n = 1, ov_cls[0] = ""; }
     if (c->nest) return; char b[300]; snprintf(b, sizeof b, "%s.%s", c->ns, c->name); int k = 0; while (k < ov_n && strcmp(ov_cls[k], b)) k++; if (k == ov_n) return;
     for (u32 i = 0; i < c->nmethods; i++) { char s[1024] = "+"; Method *m = &c->methods[i]; mth_signame(m, s + 1, sizeof s - 1); ICall f = ic_find(s); if (f) { m->is_icall = true; m->icall = f; } }
 }
 static ICall ic_find(const char *b) {
     static bool ready; LOCKED();
-    if (!ready) { const IcEnt *all[] = { ic_core, ic_refl, ic_io, ic_globe, ic_native, ic_marshal }; for (size_t i = 0; i < sizeof all / sizeof *all; i++) for (const IcEnt *e = all[i]; e->name; e++) { u32 h = ichash(e->name, strlen(e->name)); while (ictab[h].e) h = (h + 1) & 4095; ictab[h].e = e; } ready = true; }
+    if (!ready) { const IcEnt *all[] = { ic_core, ic_refl, ic_io, ic_globe, ic_native, ic_marshal, ic_sys }; for (size_t i = 0; i < sizeof all / sizeof *all; i++) for (const IcEnt *e = all[i]; e->name; e++) { u32 h = ichash(e->name, strlen(e->name)); while (ictab[h].e) h = (h + 1) & 4095; ictab[h].e = e; } ready = true; }
     UNLOCK();
     ICall f = ic_get(b, strlen(b)); if (!f) f = ic_get(b, (size_t)(strchr(b, '(') - b));
     return f;
@@ -653,6 +661,7 @@ void clr_main(Cpu *c) {
     char host[4096]; if (!path_host(main_module->path, host, sizeof host)) die("clr: không thấy %s", main_module->path);
     ClrThread *t = clr_attach(c); t->main = true; FLD(t->internal, off_state, u32) = 0;
     Object *d = obj_new(t, K.appdomain); domain = d; gc_root(&domain); { Field *f = cls_field(K.appdomain, "default_domain"); if (f) *(Object **)static_addr(t, f) = d; }
+    *(Object **)static_addr(t, cls_field(K.string, "Empty")) = &str_intern(t, str_alloc(t, 0), true)->o;
     Image *im = image_open(host, false); if (!im) process_exit(0x8007000bu);
     im->user = main_module;
     if ((im->cli_flags & 2) && !(im->cli_flags & 0x20000) && !im->pe64) clr_unsupported("chương trình chỉ chạy 32 bit");

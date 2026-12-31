@@ -117,10 +117,11 @@ IC(idx_switch) { // this, s1, sindex, count, s2, opt, first
 IC(cmp_icall) { const i32 v = (i32)K32(CompareStringEx, (u64)u"", nls_flags(A(u32, 4)), A(u64, 0), (u32)A(i32, 1), A(u64, 2), (u32)A(i32, 3), 0, 0, 0); RET(i32, v - 2); }
 static void nf(ClrThread *t, String *s, u32 form, u8 *a, void *r) { (void)a; i32 n = (i32)K32(NormalizeString, form, (u64)s->ch, (u32)s->len, 0, 0); if (n <= 0) n = s->len * 3 + 16; u16 *b = malloc(2 * (size_t)n + 2); n = (i32)K32(NormalizeString, form, (u64)s->ch, (u32)s->len, (u64)b, (u32)n); String *o = n > 0 ? str_u16(t, b, n) : s; free(b); RET(String *, o); }
 static u32 nform(i32 f) { return f == 0 ? 1 : f == 1 ? 2 : f == 2 ? 5 : f == 3 ? 6 : (u32)f; }
-IC(nrm_do) { nf(t, A(String *, 0), nform(A(i32, 1)), a, r); }
-IC(nrm_is) { String *s = A(String *, 0); RET(i32, (u32)K32(IsNormalizedString, nform(A(i32, 1)), (u64)s->ch, (u32)s->len) != 0); }
+IC(nrm_do) { nf(t, A(String *, 0), A(u32, 1), a, r); } IC(nrm_doi) { nf(t, A(String *, 0), nform(A(i32, 1)), a, r); }
+IC(nrm_is) { String *s = A(String *, 0); RET(i32, (u32)K32(IsNormalizedString, A(u32, 1), (u64)s->ch, (u32)s->len) != 0); } IC(nrm_isi) { String *s = A(String *, 0); RET(i32, (u32)K32(IsNormalizedString, nform(A(i32, 1)), (u64)s->ch, (u32)s->len) != 0); }
 const IcEnt ic_globe[] = {
+    { "System.Text.Normalization::load_normalization_resource", io_nop },
     { "System.Globalization.CultureInfo::construct_internal_locale_from_name", cu_name }, { "System.Globalization.CultureInfo::construct_internal_locale_from_lcid", cu_lcid }, { "System.Globalization.CultureInfo::get_current_locale_name", cu_current }, { "System.Globalization.CultureInfo::internal_get_cultures", cu_list }, { "System.Globalization.CultureData::fill_culture_data", cd_fill }, { "System.Globalization.CultureData::fill_number_data", num_fill }, { "System.Globalization.CalendarData::fill_calendar_data", cal_fill }, { "System.Globalization.RegionInfo::construct_internal_region_from_name", rg_name }, { "System.Globalization.CompareInfo::internal_compare_icall", cmp_icall },
-    { "+System.Globalization.CompareInfo::internal_compare_switch", cmp_switch }, { "+System.Globalization.CompareInfo::internal_index_switch", idx_switch }, { "+System.Text.Normalization::Normalize", nrm_do }, { "+System.Text.Normalization::IsNormalized", nrm_is },
+    { "+System.Globalization.CompareInfo::internal_compare_switch", cmp_switch }, { "+System.Globalization.CompareInfo::internal_index_switch", idx_switch }, { "+System.Text.Normalization::Normalize(System.String,System.Text.NormalizationForm)", nrm_do }, { "+System.Text.Normalization::IsNormalized(System.String,System.Text.NormalizationForm)", nrm_is }, { "+System.Text.Normalization::Normalize(System.String,System.Int32)", nrm_doi }, { "+System.Text.Normalization::IsNormalized(System.String,System.Int32)", nrm_isi },
     { NULL, NULL } };
 const IcEnt ic_marshal[] = { { NULL, NULL } };

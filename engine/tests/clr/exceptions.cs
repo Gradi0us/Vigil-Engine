@@ -1,0 +1,22 @@
+// Ngoại lệ: lồng nhau, finally, filter, ném lại, ngoại lệ trong finally, ngoại lệ của bộ chạy.
+using System; using System.IO;
+class My : Exception { public int Code; public My(string m, int c) : base(m) { Code = c; } public My(string m, Exception i) : base(m, i) { } }
+class Bad { static Bad() { throw new My("cctor", 1); } public static int X; }
+class P {
+    static void W(object o) { Console.WriteLine(o); } static int Fin() { try { return 1; } finally { W("fin"); } } static int Fin2() { int x = 1; try { x = 2; return x; } finally { x = 3; W("x=" + x); } }
+    static void Deep(int n) { if (n == 0) throw new My("deep", 7); try { Deep(n - 1); } finally { Console.Write("f" + n + " "); } } static bool Log(string s) { Console.Write("[" + s + "]"); return false; } static bool Yes(Exception e) { return e.Message == "yes"; }
+    static void T(string n, Action a) { try { a(); W(n + " none"); } catch (Exception e) { W(n + " " + e.GetType().Name + ": " + e.Message); } }
+    static string Loop() { string s = ""; for (int i = 0; i < 4; i++) { try { if (i == 1) continue; if (i == 3) break; s += i; } finally { s += "f"; } } return s; }
+    static void Main() {
+        W(Fin()); W(Fin2()); try { Deep(3); } catch (My e) { W(e.Message + e.Code); } W(Loop());
+        try { try { throw new My("a", 1); } catch (My e) { throw new My("b", e); } } catch (My e) { W(e.Message + "<" + e.InnerException.Message); } try { try { throw new My("r", 1); } catch { Console.Write("re "); throw; } } catch (Exception e) { W(e.Message); }
+        try { try { throw new My("first", 1); } finally { throw new My("second", 2); } } catch (My e) { W(e.Message); } try { throw new My("yes", 1); } catch (My e) when (Log("no")) { W("wrong"); } catch (My e) when (Yes(e)) { W("filtered " + e.Message); }
+        try { try { throw new My("order", 1); } finally { Console.Write("inner-finally "); } } catch (My) when (Log("filter-first") || true) { W("caught"); }
+        T("nre", () => { string s = null; s.ToString(); }); T("nrefield", () => { My m = null; m.Code = 1; }); T("oor", () => { var a = new int[2]; a[2] = 1; }); T("oorneg", () => { var a = new int[2]; int i = -1; a[i] = 1; }); T("cast", () => { object o = "s"; var x = (Exception)o; }); T("atm", () => { object[] a = new string[1]; a[0] = 5; }); T("div", () => { int z = 0; W(1 / z); }); T("neglen", () => { int n = -1; var a = new int[n]; }); T("argnull", () => string.Join(",", (string[])null)); T("argrange", () => "abc".Substring(5)); T("fmt", () => int.Parse("x")); T("ovf", () => int.Parse("99999999999")); T("key", () => new System.Collections.Generic.Dictionary<string, int>()["q"]++); T("inv", () => new System.Collections.Generic.Stack<int>().Pop()); T("fnf", () => { try { File.OpenRead("khong_co_tep_nay"); } catch (FileNotFoundException e) { throw new Exception("FNF " + (e.FileName != null)); } }); T("ni", () => { throw new NotImplementedException(); }); T("enum", () => Enum.Parse(typeof(DayOfWeek), "Xday"));
+        T("cctor1", () => Bad.X++); T("cctor2", () => Bad.X++); try { Bad.X++; } catch (TypeInitializationException e) { W(e.TypeName + " " + e.InnerException.Message); } try { throw null; } catch (NullReferenceException) { W("throw null"); }
+        var ag = new AggregateException(new My("p", 1), new My("q", 2)); W(ag.InnerExceptions.Count); try { T2(); } catch (Exception e) { W(e.StackTrace != null); W(e.TargetSite != null); W(e.StackTrace.Contains("T2")); W(e.HResult.ToString("X")); } W(new My("d", 1).Data.Count); var ex = new ArgumentException("msg", "par"); W(ex.ParamName); W(new ArgumentNullException("pp").ParamName); W(new My("base", new My("in", 3)).GetBaseException().Message);
+        try { checked { int i = int.MaxValue; i++; } } catch (OverflowException) { W("ovf"); } int depth = 0; try { Rec(ref depth); } catch (My) { W("depth " + depth); } using (new D("u1")) using (new D("u2")) { try { throw new My("in using", 1); } catch (My) { W("c"); } }
+        AppDomain.CurrentDomain.UnhandledException += (s, e) => { W("unhandled " + ((Exception)e.ExceptionObject).Message + " " + e.IsTerminating); Environment.Exit(5); }; throw new My("last", 1);
+    }
+    static void Rec(ref int d) { d++; if (d == 5000) throw new My("x", 1); try { Rec(ref d); } finally { d++; } } static void T2() { throw new InvalidOperationException("t2"); } class D : IDisposable { string s; public D(string s) { this.s = s; } public void Dispose() { W("dispose " + s); } }
+}

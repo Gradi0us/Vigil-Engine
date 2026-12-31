@@ -1,0 +1,17 @@
+// ref:System.Xml.dll
+// ref:System.Xml.Linq.dll
+// ref:System.Runtime.Serialization.dll
+// ref:System.Web.Extensions.dll
+// XmlDocument, XmlReader/Writer, LINQ to XML, XPath, XmlSerializer, DataContract, JSON.
+using System; using System.Collections.Generic; using System.IO; using System.Linq; using System.Runtime.Serialization; using System.Runtime.Serialization.Json; using System.Text; using System.Xml; using System.Xml.Linq; using System.Xml.Serialization; using System.Xml.XPath; using System.Web.Script.Serialization;
+public class Item { [XmlAttribute] public string Name; public int Qty { get; set; } public List<string> Tags = new List<string>(); [XmlIgnore] public int Skip; } public class Order { public DateTime When; [XmlElement("It")] public Item[] Items; public DayOfWeek Day; public double? D; } [DataContract] public class DC { [DataMember] public int A; [DataMember(Name = "bb")] public string B; [DataMember] public List<int> L; }
+class P {
+    static void W(object o) { Console.WriteLine(o); }
+    static void Main() {
+        var d = new XmlDocument(); d.LoadXml("<r a='1'><x>t</x><x id=\"2\">&lt;u&gt;</x><!-- c --><y><![CDATA[z]]></y></r>"); W(d.DocumentElement.Attributes["a"].Value + d.SelectNodes("//x").Count + d.SelectSingleNode("//x[@id='2']").InnerText + d.SelectSingleNode("/r/y").InnerXml); var ne = d.CreateElement("n"); ne.SetAttribute("k", "v&\""); d.DocumentElement.AppendChild(ne); W(d.OuterXml); try { d.LoadXml("<a><b></a>"); } catch (XmlException e) { W(e.LineNumber + ":" + e.LinePosition); }
+        var sb = new StringBuilder(); using (var w = XmlWriter.Create(sb, new XmlWriterSettings { Indent = true, NewLineChars = "\n" })) { w.WriteStartElement("p", "root", "urn:x"); w.WriteElementString("e", "é<"); w.WriteEndElement(); } W(sb); using (var r = XmlReader.Create(new StringReader("<a><b c='d'/>text</a>"))) while (r.Read()) Console.Write(r.NodeType + r.Name + r.Value + r.AttributeCount + ";"); W("");
+        var x = XDocument.Parse("<l><i n='1'>a</i><i n='2'>b</i></l>"); W(string.Join(",", x.Descendants("i").Where(e => (int)e.Attribute("n") > 1).Select(e => e.Value))); W(new XElement("a", new XAttribute("b", 1), new XElement("c", 2.5), "t").ToString(SaveOptions.DisableFormatting)); x.Root.Add(new XElement("i", 3)); W(x.Root.Elements().Count() + x.XPathSelectElement("//i[@n='1']").Value);
+        var s = new XmlSerializer(typeof(Order)); var sw = new StringWriter(); s.Serialize(sw, new Order { When = new DateTime(2020, 1, 2, 3, 4, 5), Items = new[] { new Item { Name = "n", Qty = 2, Tags = { "t1", "t2" } } }, Day = DayOfWeek.Friday, D = 1.5 }); W(sw.ToString().Replace("\r\n", "\n")); var o = (Order)s.Deserialize(new StringReader(sw.ToString())); W(o.Items[0].Name + o.Items[0].Qty + o.Items[0].Tags[1] + o.When.Second + o.Day + o.D);
+        var js = new DataContractJsonSerializer(typeof(DC)); var ms = new MemoryStream(); js.WriteObject(ms, new DC { A = 1, B = "q\"", L = new List<int> { 1, 2 } }); W(Encoding.UTF8.GetString(ms.ToArray())); ms.Position = 0; W(((DC)js.ReadObject(ms)).B); var dcs = new DataContractSerializer(typeof(DC)); ms = new MemoryStream(); dcs.WriteObject(ms, new DC { A = 5 }); W(Encoding.UTF8.GetString(ms.ToArray())); var jss = new JavaScriptSerializer(); W(jss.Serialize(new { a = 1, b = new[] { "x", null }, c = 2.5, d = true })); var dyn = (Dictionary<string, object>)jss.DeserializeObject("{\"k\":[1,2,{\"z\":null}],\"s\":\"\\u0041\"}"); W(dyn["s"] + "" + ((object[])dyn["k"]).Length);
+    }
+}

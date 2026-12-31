@@ -301,7 +301,7 @@ Object *const_box(ClrThread *t, Image *im, u32 coded_parent, Class *as); // hằ
 
 // ---- InternalCall ----
 typedef struct { const char *name; ICall fn; } IcEnt;    // "Lớp::Tên" hoặc "Lớp::Tên(kiểu,kiểu)"
-extern const IcEnt ic_core[], ic_refl[], ic_io[], ic_globe[], ic_native[], ic_marshal[];
+extern const IcEnt ic_core[], ic_refl[], ic_io[], ic_globe[], ic_native[], ic_marshal[], ic_sys[];
 ICall icall_find(Method *m);
 char *mth_signame(Method *m, char *out, size_t cap);     // "Lớp::Tên(kiểu,...)"
 #define IC(n) static void n(ClrThread *t __attribute__((unused)), u8 *a __attribute__((unused)), void *r __attribute__((unused)))

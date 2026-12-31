@@ -1,0 +1,50 @@
+fin
+1
+x=3
+2
+f1 f2 f3 deep7
+0ff2ff
+b<a
+re r
+second
+[no]filtered yes
+[filter-first]inner-finally caught
+nre NullReferenceException: Object reference not set to an instance of an object.
+nrefield NullReferenceException: Object reference not set to an instance of an object.
+oor IndexOutOfRangeException: Index was outside the bounds of the array.
+oorneg IndexOutOfRangeException: Index was outside the bounds of the array.
+cast InvalidCastException: Unable to cast object of type 'System.String' to type 'System.Exception'.
+atm ArrayTypeMismatchException: Attempted to access an element as a type incompatible with the array.
+div DivideByZeroException: Attempted to divide by zero.
+neglen OverflowException: Arithmetic operation resulted in an overflow.
+argnull ArgumentNullException: Value cannot be null.
+Parameter name: value
+argrange ArgumentOutOfRangeException: startIndex cannot be larger than length of string.
+Parameter name: startIndex
+fmt FormatException: Input string was not in a correct format.
+ovf OverflowException: Value was either too large or too small for an Int32.
+key KeyNotFoundException: The given key 'q' was not present in the dictionary.
+inv InvalidOperationException: Stack empty.
+fnf Exception: FNF True
+ni NotImplementedException: The method or operation is not implemented.
+enum ArgumentException: Requested value 'Xday' was not found.
+cctor1 TypeInitializationException: The type initializer for 'Bad' threw an exception.
+cctor2 TypeInitializationException: The type initializer for 'Bad' threw an exception.
+Bad cctor
+throw null
+2
+True
+True
+True
+80131509
+0
+par
+pp
+in
+ovf
+depth 9999
+c
+dispose u2
+dispose u1
+unhandled last True
+#thoát 5

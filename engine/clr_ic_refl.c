@@ -122,6 +122,7 @@ IC(ty_guid) { // GuidAttribute hoặc băm của tên
 }
 IC(ty_packing) { Class *c = TY(0); i32 *p = A(i32 *, 1), *s = A(i32 *, 2); const u32 k = c->kind <= K_INST ? md_find(c->im, T_CLASSLAYOUT, 2, c->row) : 0; *p = k ? (i32)md(c->im, T_CLASSLAYOUT, k, 0) : 8; *s = k ? (i32)md(c->im, T_CLASSLAYOUT, k, 1) : 0; if (!*p) *p = 8; }
 IC(ty_code) { Class *c = TY(0); i32 v = 1; Class *b = c; if (c->kind != K_BYREF) { if (c->is_enum) { cls_layout(c); b = c->elem; } static const u8 m[] = { [ET_BOOLEAN] = 3, [ET_CHAR] = 4, [ET_I1] = 5, [ET_U1] = 6, [ET_I2] = 7, [ET_U2] = 8, [ET_I4] = 9, [ET_U4] = 10, [ET_I8] = 11, [ET_U8] = 12, [ET_R4] = 13, [ET_R8] = 14, [ET_STRING] = 18 }; if (b->et <= ET_STRING && m[b->et]) v = m[b->et]; else if (b == K.decimal) v = 15; else if (b == K.datetime) v = 16; else if (b == K.dbnull) v = 2; } RET(i32, v); }
+IC(ty_nop) {}
 IC(ty_create) { Class *c = TY(0); if (cls_nullable_arg(c)) { RET(u64, 0); return; } if (c->is_abstract || c->is_iface) clr_throw_new(t, "System", "MissingMethodException", "Cannot create an abstract class."); cls_ready(c); te(t); cls_init(t, c); RET(Object *, obj_new(t, c)); }
 IC(ty_declmethod) { Class *c = TY(0); RET(Object *, c->kind == K_MVAR ? method_object(t, c->gpar_owner, NULL) : NULL); }
 IC(ty_decltype) { Class *c = TY(0); Class *d = c->kind == K_VAR ? c->gpar_owner : c->kind == K_MVAR ? ((Method *)c->gpar_owner)->cls : c->kind <= K_INST ? c->nest : NULL; RET(Object *, d ? type_object(t, d) : NULL); }
@@ -208,7 +209,7 @@ IC(mi_info) {
     FLD(o, FO(c, "parent") - OBJ_HDR, Object *) = p; FLD(o, FO(c, "ret") - OBJ_HDR, Object *) = q; FLD(o, FO(c, "attrs") - OBJ_HDR, u32) = m->flags; FLD(o, FO(c, "iattrs") - OBJ_HDR, u32) = m->iflags; FLD(o, FO(c, "callconv") - OBJ_HDR, u32) = (m->vararg ? 2 : 1) | (m->hasthis ? 0x20 : 0);
 }
 IC(mi_attrs) { RET(i32, A(Method *, 0)->flags); }
-static u32 param_row(Method *m, u32 seq) { if (m->wrap || !m->row) return 0; Image *im = m->im; const u32 f = md(im, T_METHOD, m->row, 5), e = md_list_end(im, T_METHOD, m->row, 5, T_PARAM); for (u32 i = f; i < e; i++) if (md(im, T_PARAM, i, 1) == seq) return i; return 0; }
+static u32 param_row(Method *m, u32 seq) { if ((m->wrap && m->wrap < 20) || !m->row) return 0; Image *im = m->im; const u32 f = md(im, T_METHOD, m->row, 5), e = md_list_end(im, T_METHOD, m->row, 5, T_PARAM); for (u32 i = f; i < e; i++) if (md(im, T_PARAM, i, 1) == seq) return i; return 0; }
 IC(mi_params) {
     Method *m = A(Method *, 0); Object *volatile mem = A(Object *, 1); mth_sig(m); te(t); static Class *ac; if (!ac) ac = cls_array(cls_get("System.Reflection", "ParameterInfo")); Array *volatile v = arr_new(t, ac, m->nparams); Class *c = K.rparam;
     for (u32 i = 0; i < m->nparams; i++) {
@@ -249,6 +250,36 @@ Object *clr_invoke_obj(ClrThread *t, Method *m, Object *self_, Object **argv, in
     for (int i = 0; i < n; i++) if (m->params[i]->kind == K_BYREF) argv[i] = ARR(keep, Object *)[i];
     Object *r = NULL; Class *rt = m->ret; if (rt->st == S_REF) r = *(Object **)out; else if (rt->kind == K_BYREF) { r = rt->elem->st == S_REF ? **(Object ***)out : obj_box(t, rt->elem, *(void **)out); } else if (rt->kind == K_PTR) { cls_ready(K.i); r = obj_box(t, K.i, out); } else if (rt->st != S_VOID) { cls_ready(rt); r = obj_box(t, rt, out); }
     free(out); return r;
+}
+// BeginInvoke, EndInvoke của delegate: AsyncResult.object_data giữ { tham số, kết quả, ngoại lệ }
+#define AR(o, n, T) FLD(o, fld_off((o)->cls, n), T)
+static Object *box_at(ClrThread *t, Class *p, const void *v) { cls_layout(p); if (p->kind == K_BYREF) { p = p->elem; cls_layout(p); v = *(void *const *)v; } if (p->st == S_REF) return *(Object *const *)v; if (p->kind == K_PTR || p->kind == K_FNPTR) p = K.i; cls_ready(p); return obj_box(t, p, v); }
+static u32 arg_size(Class *p) { cls_layout(p); return p->st == S_VT ? (p->vsize + 7) & ~7u : 8; }
+void dlg_begin(ClrThread *t, Method *m, u8 *a, u8 *r); void dlg_begin(ClrThread *t, Method *m, u8 *a, u8 *r) {
+    const int n = m->nparams - 2; Array *volatile v = arr_new(t, K.a_object, n), *volatile data = arr_new(t, K.a_object, 3); ARR(data, Object *)[0] = &v->o; u8 *q = a + 8;
+    for (int i = 0; i < n; i++) { ARR(v, Object *)[i] = box_at(t, m->params[i], q); q += arg_size(m->params[i]); }
+    static Class *c; static Method *queue; if (!c) { c = cls_get("System.Runtime.Remoting.Messaging", "AsyncResult"); cls_ready(c); queue = cls_method(cls_get("System.Threading", "ThreadPool"), "UnsafeQueueCustomWorkItem", 2); }
+    Object *volatile o = obj_new(t, c); AR(o, "async_delegate", Object *) = *(Object **)a; AR(o, "async_callback", Object *) = ((Object **)q)[0]; AR(o, "async_state", Object *) = ((Object **)q)[1]; AR(o, "object_data", Object *) = &data->o;
+    clr_invoke(t, queue, (u64[]){ (u64)o, 0 }, NULL); *(Object **)r = o;
+}
+IC(dlg_boxed) { Object *d = A(Object *, 0); Array *v = A(Array *, 1); RET(Object *, clr_invoke_obj(t, d->cls->invoke, d, ARR(v, Object *), v->len, NULL)); }
+IC(ar_invoke) {
+    Object *volatile o = A(Object *, 0); static Method *call; if (!call) { Method *x = perm(sizeof *x); *x = (Method){ .cls = K.object, .name = "Invoke", .im = K.object->im, .is_icall = true, .icall = dlg_boxed, .argsize = 16, .rsize = 8, .resolved = 1, .slot = -1, .flags = M_STATIC, .ret = K.object, .nparams = 0 }; call = x; }
+    Array *volatile data = AR(o, "object_data", Array *); Object *res = NULL; Object *volatile x = clr_invoke_catch(t, call, (u64[]){ (u64)AR(o, "async_delegate", Object *), (u64)ARR(data, Object *)[0] }, &res);
+    if (x) ARR(data, Object *)[2] = x; else ARR(data, Object *)[1] = res;
+    clr_invoke(t, cls_method(o->cls, "SyncProcessMessage", 1), (u64[]){ (u64)o, 0 }, (u64[2]){ 0 }); RET(Object *, res);
+}
+void dlg_end(ClrThread *t, Method *m, u8 *a, u8 *r); void dlg_end(ClrThread *t, Method *m, u8 *a, u8 *r) {
+    const int n = m->nparams - 1; Object *volatile o = *(Object **)(a + 8 + 8 * n); if (!o) throw_argnull(t, "result");
+    if (strcmp(o->cls->name, "AsyncResult") || AR(o, "async_delegate", Object *) != *(Object **)a) clr_throw_new(t, "System", "InvalidOperationException", "The IAsyncResult object provided does not match this delegate.");
+    if (AR(o, "endinvoke_called", u8)) clr_throw_new(t, "System", "InvalidOperationException", "EndInvoke can only be called once for each asynchronous operation."); AR(o, "endinvoke_called", u8) = 1;
+    clr_invoke(t, cls_method(o->cls, "EndInvoke", 0), (u64[]){ (u64)o }, (u64[2]){ 0 }); Array *data = AR(o, "object_data", Array *); extern _Noreturn void clr_rethrow(ClrThread *, Object *);
+    if (ARR(data, Object *)[2]) clr_rethrow(t, ARR(data, Object *)[2]);
+    Method *inv = m->cls->invoke; mth_sig(inv); Array *v = (Array *)ARR(data, Object *)[0]; int k = 0;
+    for (int i = 0; i < inv->nparams && k < n; i++) if (inv->params[i]->kind == K_BYREF) { Class *e = inv->params[i]->elem; void *at = *(void **)(a + 8 + 8 * k++); Object *x = ARR(v, Object *)[i]; cls_layout(e); if (e->st == S_REF) *(Object **)at = x; else val_from_obj(t, e, x, at); }
+    if (m->ret->st == S_VOID) return;
+    Object *x = ARR(data, Object *)[1]; if (m->ret->st == S_REF) { *(Object **)r = x; return; } u64 *z = calloc(1, m->rsize + 8); val_from_obj(t, m->ret, x, z);
+    if (m->ret->st < S_I4) *z = (u64)(m->ret->st == S_I1 ? *(i8 *)z : m->ret->st == S_U1 ? *(u8 *)z : m->ret->st == S_I2 ? *(i16 *)z : *(u16 *)z); memcpy(r, z, m->rsize); free(z);
 }
 IC(mi_invoke) {
     Object *mi = A(Object *, 0), *volatile o = A(Object *, 1); Array *volatile p = A(Array *, 2); Object **exc = A(Object **, 3); *exc = NULL; Method *m = MTH(mi); mth_sig(m); te(t); const bool ctor = mi->cls == K.rctor; Object *made = NULL;
@@ -311,7 +342,7 @@ IC(mb_body) {
 static bool attr_parent(Object *o, Image **im, u32 *coded) {
     Class *c = o->cls;
     if (c == K.rtype) { Class *k = type_class(o); *im = k->im; if (k->kind <= K_INST) *coded = k->row << 5 | 3; else if (k->kind >= K_VAR) *coded = k->gpar_row << 5 | 19; else return false; return true; }
-    if (c == K.rmethod || c == K.rctor) { Method *m = MTH(o); if (m->wrap || !m->row) return false; *im = m->im; *coded = m->row << 5; return true; }
+    if (c == K.rmethod || c == K.rctor) { Method *m = MTH(o); if ((m->wrap && m->wrap < 20) || !m->row) return false; *im = m->im; *coded = m->row << 5; return true; }
     if (c == K.rfield) { Field *f = FH(o); *im = f->cls->im; *coded = f->row << 5 | 1; return true; }
     if (c == K.rprop) { Prop *p = PH(o); *im = p->im; *coded = p->row << 5 | 9; return true; } if (c == K.revent) { Prop *p = EH(o); *im = p->im; *coded = p->row << 5 | 10; return true; }
     if (c == K.rassembly) { *im = obj_image(o); *coded = 1 << 5 | 14; return true; } if (c == K.rmodule) { *im = FLD(o, FO(K.rmodule, "_impl"), Image *); *coded = 1 << 5 | 7; return true; }
@@ -448,7 +479,16 @@ static String *trace_string(ClrThread *t, Object *st, bool nl) {
 IC(st_tostring) { RET(String *, trace_string(t, A(Object *, 0), true)); } IC(st_tostring1) { RET(String *, trace_string(t, A(Object *, 0), A(i32, 1) == 1)); }
 IC(th_traces) { *A(u64 *, 0) = 0; *A(u64 *, 1) = 0; clr_unsupported("Thread.GetStackTraces"); }
 
+static Object *marshal_attr(ClrThread *t, Image *im, u32 coded) { // MarshalAsAttribute dựng lại từ bảng FieldMarshal
+    const u32 r = im->t[T_FIELDMARSHAL].rows ? md_find(im, T_FIELDMARSHAL, 0, coded) : 0; if (!r) return NULL; u32 n; const u8 *p = md_blob(im, md(im, T_FIELDMARSHAL, r, 1), &n), *e = p + n; static Class *c; if (!c) { c = cls_get("System.Runtime.InteropServices", "MarshalAsAttribute"); cls_ready(c); }
+    Object *o = obj_new(t, c); const u8 k = *p++; FLD(o, fld_off(c, "utype"), i32) = k; if (k == 0x17 || k == 0x1e) { if (p < e) FLD(o, fld_off(c, "SizeConst"), i32) = (i32)sig_u(&p); if (k == 0x1e && p < e) FLD(o, fld_off(c, "ArraySubType"), i32) = *p; } else if (k == 0x2a) { if (p < e) FLD(o, fld_off(c, "ArraySubType"), i32) = *p++; if (p < e) FLD(o, fld_off(c, "SizeParamIndex"), i16) = (i16)sig_u(&p); if (p < e) FLD(o, fld_off(c, "SizeConst"), i32) = (i32)sig_u(&p); } return o;
+}
+IC(fi_marsh) { Field *f = FH(A(Object *, 0)); RET(Object *, f->cls->kind <= K_INST ? marshal_attr(t, f->cls->im, f->row << 1) : NULL); }
+IC(mi_retmarsh) { Method *m = A(Method *, 0); const u32 r_ = param_row(m, 0); RET(Object *, r_ ? marshal_attr(t, m->im, r_ << 1 | 1) : NULL); }
 const IcEnt ic_refl[] = {
+    { "System.Reflection.FieldInfo::get_marshal_info", fi_marsh }, { "System.Reflection.MonoMethodInfo::get_retval_marshal", mi_retmarsh },
+    { "System.Runtime.Remoting.Activation.ActivationServices::AllocateUninitializedClassInstance", ty_create }, { "System.Runtime.Remoting.Activation.ActivationServices::EnableProxyActivation", ty_nop },
+    { "System.Runtime.Remoting.Messaging.AsyncResult::Invoke", ar_invoke },
     { "Mono.RuntimeGPtrArrayHandle::GPtrArrayFree", pa_free }, { "Mono.RuntimeClassHandle::GetTypeFromClass", rh_same }, { "System.Type::internal_from_handle", ty_fromhandle },
 #define RT(n) "System.RuntimeType::" n
     { RT("make_array_type"), ty_md }, { RT("make_byref_type"), ty_ref }, { RT("MakePointerType"), ty_ptr }, { RT("MakeGenericType"), ty_inst }, { RT("GetMethodsByName_native"), ty_methods }, { RT("GetPropertiesByName_native"), ty_props }, { RT("GetConstructors_native"), ty_ctors }, { RT("GetFields_native"), ty_fields }, { RT("GetEvents_native"), ty_events }, { RT("GetNestedTypes_native"), ty_nested }, { RT("GetInterfaceMapData"), ty_ifmap }, { RT("GetGUID"), ty_guid }, { RT("GetPacking"), ty_packing }, { RT("GetTypeCodeImplInternal"), ty_code }, { RT("CreateInstanceInternal"), ty_create }, { RT("get_DeclaringMethod"), ty_declmethod }, { RT("getFullName"), ty_fullname }, { RT("GetGenericArgumentsInternal"), ty_gargs }, { RT("GetGenericParameterPosition"), ty_gpos }, { RT("GetInterfaces"), ty_itfs }, { RT("get_DeclaringType"), ty_decltype }, { RT("get_Name"), ty_name }, { RT("get_Namespace"), ty_ns },

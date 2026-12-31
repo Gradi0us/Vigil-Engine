@@ -354,7 +354,7 @@ void cls_layout(Class *c) {
         for (u32 i = 0; i < c->nfields; i++) if (!(c->fields[i].flags & F_STATIC)) {
             Class *ty = c->fields[i].type;
             if (c->is_enum && !c->elem) { c->elem = ty; c->st = ty->st; }
-            cls_layout(ty);
+            if (ty->is_vt) cls_layout(ty); else { ty->vsize = st_size[ty->st]; ty->align = (u8)(ty->vsize ? ty->vsize : 1); } // kiểu tham chiếu: chưa cần xếp ruột, nhờ vậy vòng qua lớp không thành lỗi
         }
         if (c->is_enum && c->elem) { c->vsize = c->elem->vsize; c->align = c->elem->align; end = c->vsize; maxal = c->align; }
         else if (kind == 0x10) { // chỉ rõ từng trường
@@ -434,6 +434,7 @@ void cls_members(Class *c) {
                 if (m->sig[0] & 0x10) { m->gargs = make_gparams(im, r << 1 | 1, &m->ngargs, K_MVAR, m); m->is_open = true; }
                 if ((m->flags & (M_SPECIAL | M_STATIC)) == (M_SPECIAL | M_STATIC) && !strcmp(m->name, ".cctor")) c->cctor = m;
                 if (c->is_dlg && !strcmp(m->name, "Invoke")) c->invoke = m;
+                else if (c->is_dlg && (m->iflags & MI_RUNTIME) && !strcmp(m->name, "BeginInvoke")) m->wrap = 20; else if (c->is_dlg && (m->iflags & MI_RUNTIME) && !strcmp(m->name, "EndInvoke")) m->wrap = 21;
                 if (m->hasthis && !strcmp(m->name, ".ctor") && m->sig[1] == 0) c->ctor0 = m;
             }
             c->methods = v; c->nmethods = n; c->has_cctor = c->cctor != NULL;
