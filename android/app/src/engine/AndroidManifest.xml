@@ -1,0 +1,7 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <activity android:name=".ui.KitGallery" android:exported="true"
+            android:hardwareAccelerated="true" android:screenOrientation="sensorLandscape"
+            android:windowSoftInputMode="adjustResize" />
+    </application>
+</manifest>
