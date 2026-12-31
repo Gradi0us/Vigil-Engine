@@ -311,6 +311,7 @@ char *mth_signame(Method *m, char *out, size_t cap);     // "Lớp::Tên(kiểu,
 #define RET(T, v) (*(ALIAS(T) *)r = (v))
 
 // ---- mã Windows ----
+bool cls_is_com(Class *c); bool com_has(ClrThread *t, Object *o, Class *itf); Method *com_method(Method *decl); void com_ctor(ClrThread *t, u8 *a, void *r); // COM: clr_native.c
 void pinvoke_prepare(ClrThread *t, Method *m);           // đặt m->icall
 u64 win(ClrThread *t, const char *dll, const char *fn, int n, const u64 *arg); // gọi API Windows từ C, cất GetLastError vào t->last_err
 #define WIN(dll, fn, ...) win(t, dll, #fn, (int)(sizeof((u64[]){ __VA_ARGS__ }) / 8), (u64[]){ __VA_ARGS__ })

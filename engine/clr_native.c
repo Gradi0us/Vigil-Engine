@@ -8,10 +8,11 @@ u64 native_stub(const char *dll, const char *name, ApiFn fn); // run.c
 extern void cls_ready(Class *c);
 enum { NT_BOOL = 2, NT_I1, NT_U1, NT_I2, NT_U2, NT_I4, NT_U4, NT_I8, NT_U8, NT_R4, NT_R8, NT_CURRENCY = 0xf, NT_BSTR = 0x13, NT_LPSTR, NT_LPWSTR, NT_LPTSTR, NT_BYVALTSTR, NT_IUNKNOWN = 0x19, NT_IDISPATCH, NT_STRUCT, NT_INTERFACE, NT_SAFEARRAY, NT_BYVALARRAY, NT_SYSINT, NT_SYSUINT,
        NT_VARBOOL = 0x25, NT_FUNC, NT_ASANY = 0x28, NT_LPARRAY = 0x2a, NT_LPSTRUCT, NT_CUSTOM, NT_ERROR, NT_UTF8 = 0x30 };
-enum { MK_RAW, MK_F4, MK_F8, MK_BOOL4, MK_BOOL1, MK_VARBOOL, MK_CHAR1, MK_CHAR2, MK_STR, MK_BSTR, MK_SB, MK_ARR, MK_VT, MK_REF, MK_DLG, MK_HANDLE, MK_CLASS, MK_VOID, MK_INLSTR, MK_INLARR, MK_UNK, MK_NONE, MK_DATE, MK_CUSTOM, MK_NEST };
+enum { MK_RAW, MK_F4, MK_F8, MK_BOOL4, MK_BOOL1, MK_VARBOOL, MK_CHAR1, MK_CHAR2, MK_STR, MK_BSTR, MK_SB, MK_ARR, MK_VT, MK_REF, MK_DLG, MK_HANDLE, MK_CLASS, MK_VOID, MK_INLSTR, MK_INLARR, MK_UNK, MK_NONE, MK_DATE, MK_CUSTOM, MK_NEST, MK_VARIANT };
 typedef struct { char *type, *cookie; Image *im; Object *inst; } Custom; // ICustomMarshaler
 static __thread Image *kind_im;
-typedef struct { u8 k, wide, nt, ent, sizeidx, hasidx; u32 size, align, n; Class *c; u32 moff, noff; bool in, out; Custom *cm; } MKind; // wide: chữ 16 bit
+#define WC(k) (u8)((k)->wide | (k)->com << 1) // bit 0: chữ 16 bit, bit 1: quy tắc mặc định của COM
+typedef struct { u8 com; u8 k, wide, nt, ent, sizeidx, hasidx; u32 size, align, n; Class *c; u32 moff, noff; bool in, out; Custom *cm; } MKind; // wide: chữ 16 bit
 
 static u64 call_native(ClrThread *t, u64 fn, int n, const u64 *a, bool keep_err) {
     Cpu *c = t->cpu; gc_leave(t); const u64 v = guest_call(c, fn, n, a); if (keep_err) t->last_err = get_err(c); gc_enter(t); return v;
@@ -25,18 +26,18 @@ u64 win(ClrThread *t, const char *dll, const char *fn, int n, const u64 *a) {
 
 // ---- loại dữ liệu ----
 static u32 field_marsh(Image *im, u32 coded, const u8 **p) { const u32 r = im->t[T_FIELDMARSHAL].rows ? md_find(im, T_FIELDMARSHAL, 0, coded) : 0; if (!r) return 0; u32 n; *p = md_blob(im, md(im, T_FIELDMARSHAL, r, 1), &n); return n; }
-static MKind kind_of(Class *c, const u8 *ms, u32 mn, bool wide, bool field) {
-    MKind k = { .c = c, .wide = wide, .size = 8, .align = 8 }; const u8 *e = ms + mn; k.nt = mn ? *ms++ : 0; cls_layout(c);
+static MKind kind_of(Class *c, const u8 *ms, u32 mn, u8 wc, bool field) {
+    const bool wide = wc & 1, com = wc >> 1 & 1; MKind k = { .c = c, .wide = wide, .com = com, .size = 8, .align = 8 }; const u8 *e = ms + mn; k.nt = mn ? *ms++ : 0; cls_layout(c);
     if (k.nt == NT_LPSTR || k.nt == NT_UTF8 || k.nt == NT_BYVALTSTR) k.wide = k.nt == NT_BYVALTSTR ? wide : 0; else if (k.nt == NT_LPWSTR) k.wide = 1; else if (k.nt == NT_LPTSTR) k.wide = 1;
     if (k.nt == NT_CUSTOM) { // guid, tên kiểu native, tên lớp chuyển đổi, cookie
         char *v[4]; for (int i = 0; i < 4; i++) { const u32 n = ms < e ? sig_u(&ms) : 0; v[i] = perm(n + 1); memcpy(v[i], ms, n); ms += n; } k.k = c->kind == K_BYREF ? MK_REF : MK_CUSTOM; k.cm = perm(sizeof *k.cm); *k.cm = (Custom){ v[2], v[3], kind_im, NULL }; return k;
     }
 #define SZ(s) (k.size = k.align = (s))
-    if (c == K.string) { if (k.nt == NT_BYVALTSTR) { k.k = MK_INLSTR; k.n = ms < e ? sig_u(&ms) : 1; k.size = k.n * (k.wide ? 2 : 1); k.align = k.wide ? 2 : 1; } else k.k = k.nt == NT_BSTR ? MK_BSTR : MK_STR; return k; }
+    if (c == K.string) { if (k.nt == NT_BYVALTSTR) { k.k = MK_INLSTR; k.n = ms < e ? sig_u(&ms) : 1; k.size = k.n * (k.wide ? 2 : 1); k.align = k.wide ? 2 : 1; } else k.k = k.nt == NT_BSTR || (com && !k.nt) ? MK_BSTR : MK_STR; return k; }
     if (c == K.stringbuilder) { k.k = MK_SB; return k; }
     if (c->kind == K_SZARRAY) {
         if (field && k.nt == NT_BYVALARRAY) { k.k = MK_INLARR; k.n = ms < e ? sig_u(&ms) : 1; k.ent = ms < e ? *ms : 0; const u8 en = k.ent; MKind q = kind_of(c->elem, &en, en ? 1 : 0, wide, true); k.size = q.size * k.n; k.align = q.align; return k; }
-        if (k.nt == NT_SAFEARRAY) clr_unsupported("SAFEARRAY"); k.k = MK_ARR; if (k.nt == NT_LPARRAY) { k.ent = ms < e ? *ms++ : 0; if (k.ent == 0x50) k.ent = 0; if (ms < e) { k.sizeidx = (u8)sig_u(&ms); k.hasidx = 1; if (ms < e) k.n = sig_u(&ms); } } return k;
+        if (k.nt == NT_SAFEARRAY || (com && !k.nt)) clr_unsupported("SAFEARRAY"); k.k = MK_ARR; if (k.nt == NT_LPARRAY) { k.ent = ms < e ? *ms++ : 0; if (k.ent == 0x50) k.ent = 0; if (ms < e) { k.sizeidx = (u8)sig_u(&ms); k.hasidx = 1; if (ms < e) k.n = sig_u(&ms); } } return k;
     }
     if (c->kind == K_BYREF) { k.k = MK_REF; return k; }
     if (c->kind == K_PTR || c->kind == K_FNPTR) { k.k = MK_RAW; return k; }
@@ -45,7 +46,7 @@ static MKind kind_of(Class *c, const u8 *ms, u32 mn, bool wide, bool field) {
     if (c == K.handleref) { k.k = MK_HANDLE; return k; }
     switch (c->is_enum ? c->elem->et : c->et) {
     case ET_VOID: k.k = MK_VOID; k.size = 0; return k;
-    case ET_BOOLEAN: if (k.nt == NT_I1 || k.nt == NT_U1) { k.k = MK_BOOL1; SZ(1); } else if (k.nt == NT_VARBOOL) { k.k = MK_VARBOOL; SZ(2); } else { k.k = MK_BOOL4; SZ(4); } return k;
+    case ET_BOOLEAN: if (k.nt == NT_I1 || k.nt == NT_U1) { k.k = MK_BOOL1; SZ(1); } else if (k.nt == NT_VARBOOL || (com && !k.nt)) { k.k = MK_VARBOOL; SZ(2); } else { k.k = MK_BOOL4; SZ(4); } return k;
     case ET_CHAR: if (k.nt == NT_U2 || k.nt == NT_I2 || (k.wide && k.nt != NT_U1 && k.nt != NT_I1)) { k.k = MK_CHAR2; SZ(2); } else { k.k = MK_CHAR1; SZ(1); } return k;
     case ET_R4: k.k = MK_F4; SZ(4); return k; case ET_R8: k.k = MK_F8; SZ(8); return k;
     case ET_I1: case ET_U1: SZ(1); return k; case ET_I2: case ET_U2: SZ(2); return k; case ET_I4: case ET_U4: SZ(4); return k; case ET_I8: case ET_U8: case ET_I: case ET_U: SZ(8); return k;
@@ -53,6 +54,7 @@ static MKind kind_of(Class *c, const u8 *ms, u32 mn, bool wide, bool field) {
     if (c == K.datetime) { k.k = MK_DATE; return k; }
     if (c->is_vt) { k.k = MK_VT; k.size = marsh_size(c, &k.align); return k; }
     if (c == K.object && k.nt == NT_ASANY) { k.k = MK_CLASS; return k; }
+    if (c == K.object && (k.nt == NT_STRUCT || (com && !k.nt))) { k.k = MK_VARIANT; k.size = 24; k.align = 8; return k; }
     if (c->is_iface || c == K.object || k.nt == NT_IUNKNOWN || k.nt == NT_INTERFACE || k.nt == NT_IDISPATCH) { k.k = MK_UNK; return k; }
     if (field && k.nt != NT_LPSTRUCT && (c->flags & 0x18)) { k.k = MK_NEST; k.size = marsh_size(c, &k.align); return k; } // lớp có bố cục làm trường: nằm thẳng trong struct ngoài
     k.k = MK_CLASS; return k; // lớp có bố cục: con trỏ tới bản sao
@@ -91,17 +93,21 @@ static u64 str_native(ClrThread *t, String *s, bool wide) { // bản sao cấp b
 static String *native_str(ClrThread *t, u64 p, bool wide) { if (!p) return NULL; return wide ? str_u16(t, (u16 *)p, (i32)wlen((u16 *)p)) : str_utf8(t, (char *)p); }
 static void handle_get(Object *o, u64 *v) { *v = o ? FLD(o, fld_off(cls_is(o->cls, K.safehandle) ? K.safehandle : K.criticalhandle, "handle"), u64) : 0; }
 
+static u64 com_out(ClrThread *t, Object *o, Class *itf, u8 nt); static Object *com_in(ClrThread *t, u64 p); static void com_release(ClrThread *t, u64 p);
+static Method *variant_fn(const char *n, int np) { return cls_method(cls_get("System.Runtime.InteropServices", "Marshal"), n, np); }
+static void variant_out(ClrThread *t, Object *o, u8 *n) { static Method *m; if (!m) m = variant_fn("GetNativeVariantForObject", 2); memset(n, 0, 24); clr_invoke(t, m, (u64[]){ (u64)o, (u64)n }, NULL); }
+static Object *variant_in(ClrThread *t, const u8 *n) { static Method *m; if (!m) m = variant_fn("GetObjectForNativeVariant", 1); Object *o = NULL; if (*(const u16 *)n) clr_invoke(t, m, (u64[]){ (u64)n }, &o); return o; }
 // giá trị trong struct hay ô mảng: từ .NET sang mã Windows và ngược lại
 static void one_out(ClrThread *t, const MKind *k, const u8 *m, u8 *n) {
     switch (k->k) {
     case MK_RAW: memcpy(n, m, k->size); break; case MK_F4: memcpy(n, m, 4); break; case MK_F8: memcpy(n, m, 8); break; case MK_BOOL4: *(i32 *)n = *m != 0; break; case MK_BOOL1: *n = *m != 0; break; case MK_VARBOOL: *(i16 *)n = *m ? -1 : 0; break; case MK_CHAR2: *(u16 *)n = *(u16 *)m; break; case MK_CHAR1: { const u16 c = *(u16 *)m; *n = c < 128 ? (u8)c : '?'; break; }
     case MK_STR: *(u64 *)n = str_native(t, *(String **)m, k->wide); break; case MK_BSTR: { String *s = *(String **)m; *(u64 *)n = s ? WIN("oleaut32", SysAllocStringLen, (u64)s->ch, (u64)s->len) : 0; break; }
     case MK_INLSTR: { String *s = *(String **)m; memset(n, 0, k->size); if (!s) break; if (k->wide) { const u32 c = (u32)s->len < k->n - 1 ? (u32)s->len : k->n - 1; memcpy(n, s->ch, 2 * c); } else { char *q = str_c(s); strncpy((char *)n, q, k->n - 1); free(q); } break; }
-    case MK_INLARR: { Array *a = *(Array **)m; memset(n, 0, k->size); if (!a) break; const MKind q = kind_of(a->o.cls->elem, &k->ent, k->ent ? 1 : 0, k->wide, true); for (u32 i = 0; i < k->n && i < (u32)a->len; i++) one_out(t, &q, a->data + (u64)i * a->o.cls->elem->vsize, n + i * q.size); break; }
+    case MK_INLARR: { Array *a = *(Array **)m; memset(n, 0, k->size); if (!a) break; const MKind q = kind_of(a->o.cls->elem, &k->ent, k->ent ? 1 : 0, WC(k), true); for (u32 i = 0; i < k->n && i < (u32)a->len; i++) one_out(t, &q, a->data + (u64)i * a->o.cls->elem->vsize, n + i * q.size); break; }
     case MK_VT: marsh_to_native(t, k->c, m, n); break; case MK_DLG: *(u64 *)n = dlg_to_native(t, *(Object **)m); break; case MK_HANDLE: handle_get(*(Object **)m, (u64 *)n); break;
     case MK_NEST: { Object *o = *(Object **)m; if (o) marsh_to_native(t, o->cls, (u8 *)(o + 1), n); else memset(n, 0, k->size); break; }
     case MK_CLASS: { Object *o = *(Object **)m; if (!o) { *(u64 *)n = 0; break; } u64 p = co_alloc(t, marsh_size(o->cls, NULL)); marsh_to_native(t, o->cls, (u8 *)(o + 1), (u8 *)p); *(u64 *)n = p; break; }
-    case MK_UNK: if (*(u64 *)m) clr_unsupported("đối tượng COM trong struct"); *(u64 *)n = 0; break;
+    case MK_UNK: *(u64 *)n = com_out(t, *(Object **)m, k->c, k->nt); break; case MK_VARIANT: variant_out(t, *(Object **)m, n); break;
     default: clr_unsupported("trường kiểu %s trong struct đưa ra ngoài", k->c->name);
     }
 }
@@ -110,15 +116,15 @@ static void one_in(ClrThread *t, const MKind *k, const u8 *n, u8 *m) {
     case MK_RAW: memcpy(m, n, k->size); break; case MK_F4: memcpy(m, n, 4); break; case MK_F8: memcpy(m, n, 8); break; case MK_BOOL4: *m = *(i32 *)n != 0; break; case MK_BOOL1: *m = *n != 0; break; case MK_VARBOOL: *m = *(i16 *)n != 0; break; case MK_CHAR2: *(u16 *)m = *(u16 *)n; break; case MK_CHAR1: *(u16 *)m = *n; break;
     case MK_STR: { String *s = native_str(t, *(u64 *)n, k->wide); *(String **)m = s; break; } case MK_BSTR: { const u64 p = *(u64 *)n; String *s = p ? str_u16(t, (u16 *)p, (i32)(*(u32 *)(p - 4) / 2)) : NULL; *(String **)m = s; break; }
     case MK_INLSTR: { String *s; if (k->wide) { u32 c = 0; while (c < k->n && ((u16 *)n)[c]) c++; s = str_u16(t, (u16 *)n, (i32)c); } else s = str_utf8n(t, (char *)n, (i64)strnlen((char *)n, k->n)); *(String **)m = s; break; }
-    case MK_INLARR: { Array *volatile a = arr_new(t, k->c, k->n); *(Object **)m = (Object *)a; const MKind q = kind_of(a->o.cls->elem, &k->ent, k->ent ? 1 : 0, k->wide, true); for (u32 i = 0; i < k->n; i++) one_in(t, &q, n + i * q.size, a->data + (u64)i * a->o.cls->elem->vsize); break; }
+    case MK_INLARR: { Array *volatile a = arr_new(t, k->c, k->n); *(Object **)m = (Object *)a; const MKind q = kind_of(a->o.cls->elem, &k->ent, k->ent ? 1 : 0, WC(k), true); for (u32 i = 0; i < k->n; i++) one_in(t, &q, n + i * q.size, a->data + (u64)i * a->o.cls->elem->vsize); break; }
     case MK_VT: marsh_from_native(t, k->c, n, m); break; case MK_DLG: { Object *o = *(u64 *)n ? dlg_from_native(t, *(u64 *)n, k->c) : NULL; *(Object **)m = o; break; } case MK_HANDLE: break;
     case MK_NEST: { cls_ready(k->c); Object *o = obj_new(t, k->c); *(Object **)m = o; marsh_from_native(t, k->c, n, (u8 *)(o + 1)); break; }
     case MK_CLASS: { const u64 p = *(u64 *)n; if (!p) { *(Object **)m = NULL; break; } cls_ready(k->c); Object *volatile o = obj_new(t, k->c); *(Object **)m = o; marsh_from_native(t, k->c, (u8 *)p, (u8 *)(o + 1)); break; }
-    case MK_UNK: if (*(u64 *)n) clr_unsupported("đối tượng COM trong struct"); *(Object **)m = NULL; break;
+    case MK_UNK: { Object *o = com_in(t, *(u64 *)n); *(Object **)m = o; break; } case MK_VARIANT: { Object *o = variant_in(t, n); *(Object **)m = o; break; }
     default: clr_unsupported("trường kiểu %s trong struct lấy vào", k->c->name);
     }
 }
-static void one_free(ClrThread *t, const MKind *k, u8 *n) { switch (k->k) { case MK_STR: co_free(t, *(u64 *)n); *(u64 *)n = 0; break; case MK_BSTR: if (*(u64 *)n) WIN("oleaut32", SysFreeString, *(u64 *)n); *(u64 *)n = 0; break; case MK_VT: case MK_NEST: marsh_free(t, k->c, n); break; case MK_CLASS: if (*(u64 *)n) { marsh_free(t, k->c, *(u8 **)n); co_free(t, *(u64 *)n); } break; } }
+static void one_free(ClrThread *t, const MKind *k, u8 *n) { switch (k->k) { case MK_UNK: com_release(t, *(u64 *)n); *(u64 *)n = 0; break; case MK_VARIANT: WIN("oleaut32", VariantClear, (u64)n); break; case MK_STR: co_free(t, *(u64 *)n); *(u64 *)n = 0; break; case MK_BSTR: if (*(u64 *)n) WIN("oleaut32", SysFreeString, *(u64 *)n); *(u64 *)n = 0; break; case MK_VT: case MK_NEST: marsh_free(t, k->c, n); break; case MK_CLASS: if (*(u64 *)n) { marsh_free(t, k->c, *(u8 **)n); co_free(t, *(u64 *)n); } break; } }
 void marsh_to_native(ClrThread *t, Class *c, const u8 *v, u8 *n) { if (c->is_vt && c->st != S_VT) { const MKind k = kind_of(c, NULL, 0, false, true); one_out(t, &k, v, n); return; } Layout *l = layout(c); if (l->blit) { memcpy(n, v, l->size); return; } memset(n, 0, l->size); for (u32 i = 0; i < l->n; i++) one_out(t, &l->f[i], v + l->f[i].moff, n + l->f[i].noff); }
 void marsh_from_native(ClrThread *t, Class *c, const u8 *n, u8 *v) { if (c->is_vt && c->st != S_VT) { const MKind k = kind_of(c, NULL, 0, false, true); one_in(t, &k, n, v); return; } Layout *l = layout(c); if (l->blit) { memcpy(v, n, l->size); return; } for (u32 i = 0; i < l->n; i++) one_in(t, &l->f[i], n + l->f[i].noff, v + l->f[i].moff); }
 void marsh_free(ClrThread *t, Class *c, u8 *n) { if (c->is_vt && c->st != S_VT) return; Layout *l = layout(c); if (l->blit) return; for (u32 i = 0; i < l->n; i++) one_free(t, &l->f[i], n + l->f[i].noff); }
@@ -128,18 +134,19 @@ typedef struct { u64 fn; bool set_err, hresult, simple; u8 np; MKind ret; MKind 
 static bool blit_elem(const MKind *k) { return k->k == MK_RAW || k->k == MK_F4 || k->k == MK_F8 || k->k == MK_CHAR2 || (k->k == MK_VT && layout(k->c)->blit); }
 static Method *sb_m(const char *n, int np, Class *p0) { cls_members(K.stringbuilder); for (u32 i = 0; i < K.stringbuilder->nmethods; i++) { Method *m = &K.stringbuilder->methods[i]; if (strcmp(m->name, n)) continue; mth_sig(m); if (m->nparams == np && (!np || m->params[0] == p0)) return m; } die("clr: StringBuilder.%s", n); }
 static int reg_kind(const MKind *k) { return k->k == MK_F4 ? 1 : k->k == MK_F8 ? 2 : 0; }
-static void pinvoke_go(ClrThread *t, Method *m, Plan *pl, u8 *a, void *r) {
-    u64 v[64]; Cpu *c = t->cpu; int n = 0; u64 rbuf[32]; u8 *rb = NULL;
-    if (pl->simple) { // mọi tham số nằm gọn trong thanh ghi hay một ô
+static void pinvoke_go(ClrThread *t, Method *m, Plan *pl, u8 *a, void *r, u64 self_, u64 fn) { // self_: con trỏ COM đứng trước mọi tham số
+    u64 v[66]; Cpu *c = t->cpu; int n = 0; u64 rbuf[32]; u8 *rb = NULL;
+    if (pl->simple && !self_) { // mọi tham số nằm gọn trong thanh ghi hay một ô
         for (int i = 0; i < pl->np; i++) { const MKind *k = &pl->p[i]; const u64 raw = ((u64 *)a)[i]; v[i] = k->k == MK_RAW && k->size < 8 ? (k->c->st == S_I4 ? (u64)(i64)(i32)raw : raw & 0xffffffff) : raw; if (i < 4 && k->k != MK_RAW) { c->x[i].q[0] = raw; c->x[i].q[1] = 0; if (k->k == MK_F4) c->x[i].q[0] &= 0xffffffff; } }
         n = pl->np;
         if (pl->set_err) set_err(c, 0);
-        const u64 x = call_native(t, pl->fn, n, v, pl->set_err);
+        const u64 x = call_native(t, fn, n, v, pl->set_err);
         switch (pl->ret.k) { case MK_VOID: break; case MK_F4: RET(float, c->x[0].f[0]); break; case MK_F8: RET(double, c->x[0].g[0]); break; case MK_BOOL4: RET(i32, (u32)x != 0); break; default: RET(u64, x); }
         return;
     }
     struct { u8 *buf; u64 h; } tmp[64]; memset(tmp, 0, sizeof *tmp * pl->np); Object *volatile addref[64]; int nadd = 0; u8 *q = a;
     const bool retptr = pl->ret.k == MK_VT && !(pl->ret.size == 1 || pl->ret.size == 2 || pl->ret.size == 4 || pl->ret.size == 8);
+    if (self_) v[n++] = self_;
     if (retptr) { rb = pl->ret.size > sizeof rbuf ? calloc(1, pl->ret.size) : (u8 *)rbuf; v[n++] = (u64)rb; }
     for (int i = 0; i < pl->np; i++) {
         const MKind *k = &pl->p[i]; u64 x = 0; const u32 slot = k->k == MK_VT || (k->k == MK_HANDLE && k->c == K.handleref) || k->k == MK_DATE ? (k->c->vsize + 7) & ~7u : 8;
@@ -149,32 +156,34 @@ static void pinvoke_go(ClrThread *t, Method *m, Plan *pl, u8 *a, void *r) {
         case MK_STR: { String *s = *(String **)q; if (!s) break; if (k->wide) x = (u64)s->ch; else { tmp[i].buf = (u8 *)str_c(s); x = (u64)tmp[i].buf; } break; }
         case MK_BSTR: { String *s = *(String **)q; if (s) x = tmp[i].h = WIN("oleaut32", SysAllocStringLen, (u64)s->ch, (u64)s->len); break; }
         case MK_SB: { Object *volatile sb = *(Object **)q; if (!sb) break; u64 cap = 0, s = 0; clr_invoke(t, sb_m("get_Capacity", 0, NULL), (u64[]){ (u64)sb }, &cap); clr_invoke(t, sb_m("ToString", 0, NULL), (u64[]){ (u64)sb }, &s); String *sv = (String *)s; const u32 cn = (u32)cap; tmp[i].buf = calloc(cn + 4, k->wide ? 2 : 3); tmp[i].h = cn; if (k->wide) memcpy(tmp[i].buf, sv->ch, 2 * (size_t)sv->len); else w2a(sv->ch, sv->len, (char *)tmp[i].buf, 3 * (size_t)cn + 3); x = (u64)tmp[i].buf; break; }
-        case MK_ARR: { Array *ar = *(Array **)q; if (!ar) break; const MKind e = kind_of(ar->o.cls->elem, &k->ent, k->ent ? 1 : 0, k->wide, true); if (blit_elem(&e)) { x = (u64)ar->data; break; } if (e.k == MK_CHAR1) { tmp[i].buf = calloc((size_t)ar->len + 1, 1); for (i32 z = 0; z < ar->len; z++) one_out(t, &e, ar->data + 2 * z, tmp[i].buf + z); } else { tmp[i].buf = calloc((size_t)ar->len + 1, e.size); for (i32 z = 0; z < ar->len; z++) one_out(t, &e, ar->data + (u64)z * ar->o.cls->elem->vsize, tmp[i].buf + (u64)z * e.size); } x = (u64)tmp[i].buf; break; }
+        case MK_ARR: { Array *ar = *(Array **)q; if (!ar) break; const MKind e = kind_of(ar->o.cls->elem, &k->ent, k->ent ? 1 : 0, WC(k), true); if (blit_elem(&e)) { x = (u64)ar->data; break; } if (e.k == MK_CHAR1) { tmp[i].buf = calloc((size_t)ar->len + 1, 1); for (i32 z = 0; z < ar->len; z++) one_out(t, &e, ar->data + 2 * z, tmp[i].buf + z); } else { tmp[i].buf = calloc((size_t)ar->len + 1, e.size); for (i32 z = 0; z < ar->len; z++) one_out(t, &e, ar->data + (u64)z * ar->o.cls->elem->vsize, tmp[i].buf + (u64)z * e.size); } x = (u64)tmp[i].buf; break; }
         case MK_VT: { const u32 s = k->size; tmp[i].buf = calloc(1, s + 16); marsh_to_native(t, k->c, q, tmp[i].buf); if (s == 1 || s == 2 || s == 4 || s == 8) memcpy(&x, tmp[i].buf, s); else x = (u64)tmp[i].buf; break; }
         case MK_REF: { u8 *p = *(u8 **)q; if (!p) break;
             if (k->cm) { tmp[i].buf = calloc(1, 16); if (k->in && *(Object **)p) *(u64 *)tmp[i].buf = tmp[i].h = custom_call(t, k->cm, "MarshalManagedToNative", *(u64 *)p); x = (u64)tmp[i].buf; break; }
-            Class *e = k->c->elem; const MKind ek = kind_of(e, &k->nt, k->nt ? 1 : 0, k->wide, false); if (blit_elem(&ek)) { x = (u64)p; break; }
+            Class *e = k->c->elem; const MKind ek = kind_of(e, &k->nt, k->nt ? 1 : 0, WC(k), false); if (blit_elem(&ek)) { x = (u64)p; break; }
             if (ek.k == MK_HANDLE) { tmp[i].buf = calloc(1, 8); handle_get(*(Object **)p, (u64 *)tmp[i].buf); x = (u64)tmp[i].buf; break; } if (ek.k == MK_ARR) clr_unsupported("ref tới mảng trong P/Invoke");
             tmp[i].buf = calloc(1, ek.size + 16); if (k->in) one_out(t, &ek, p, tmp[i].buf); tmp[i].h = *(u64 *)tmp[i].buf; x = (u64)tmp[i].buf; break; }
         case MK_DLG: x = dlg_to_native(t, *(Object **)q); break;
         case MK_CUSTOM: { Object *o = *(Object **)q; if (o) x = tmp[i].h = custom_call(t, k->cm, "MarshalManagedToNative", (u64)o); break; }
         case MK_HANDLE: if (k->c == K.handleref) { x = *(u64 *)(q + cls_field(K.handleref, "_handle")->offset); break; } { Object *o = *(Object **)q; if (!o) throw_argnull(t, "handle"); handle_get(o, &x); addref[nadd++] = o; if (cls_is(o->cls, K.safehandle)) { u8 ok = 0; clr_invoke(t, cls_method(K.safehandle, "DangerousAddRef", 1), (u64[]){ (u64)o, (u64)&ok }, NULL); } } break;
         case MK_CLASS: { Object *o = *(Object **)q; if (!o) break; if (k->nt == NT_ASANY) { if (o->cls == K.string) { String *s = (String *)o; if (k->wide) x = (u64)s->ch; else { tmp[i].h = 1; tmp[i].buf = (u8 *)str_c(s); x = (u64)tmp[i].buf; } break; } if (o->cls->kind == K_SZARRAY) { x = (u64)((Array *)o)->data; break; } if (o->cls == K.stringbuilder) clr_unsupported("StringBuilder với UnmanagedType.AsAny"); } Layout *l = layout(o->cls); if (l->blit && !o->cls->is_vt) { x = (u64)(o + 1); break; } tmp[i].buf = calloc(1, l->size + 16); marsh_to_native(t, o->cls, (u8 *)(o + 1), tmp[i].buf); x = (u64)tmp[i].buf; break; }
-        case MK_UNK: { Object *o = *(Object **)q; if (!o) break; if (k->nt == NT_ASANY || o->cls->is_vt || o->cls == K.string || o->cls->kind == K_SZARRAY) { x = o->cls == K.string ? (u64)((String *)o)->ch : o->cls->kind == K_SZARRAY ? (u64)((Array *)o)->data : (u64)(o + 1); break; } clr_unsupported("truyền đối tượng COM cho %s", m->name); }
+        case MK_VARIANT: tmp[i].buf = calloc(1, 24); variant_out(t, *(Object **)q, tmp[i].buf); x = (u64)tmp[i].buf; break;
+        case MK_UNK: { Object *o = *(Object **)q; if (!o) break; if (k->nt == NT_ASANY || o->cls->is_vt || o->cls == K.string || o->cls->kind == K_SZARRAY) { x = o->cls == K.string ? (u64)((String *)o)->ch : o->cls->kind == K_SZARRAY ? (u64)((Array *)o)->data : (u64)(o + 1); break; } x = tmp[i].h = com_out(t, o, k->c, k->nt); break; }
         default: clr_unsupported("tham số %d kiểu %s của %s", i + 1, k->c->name, m->name);
         }
         const int rk = reg_kind(k); if (n < 4 && rk) { c->x[n].q[0] = x; c->x[n].q[1] = 0; } v[n++] = x; q += slot;
     }
-    u64 hrv = 0; if (pl->hresult && pl->ret.k != MK_VOID) v[n++] = (u64)&hrv;
+    u64 hrv = 0, hvar[3] = { 0 }; if (pl->hresult && pl->ret.k != MK_VOID) v[n++] = pl->ret.k == MK_VARIANT ? (u64)hvar : (u64)&hrv;
     if (pl->set_err) set_err(c, 0);
-    const u64 x = call_native(t, pl->fn, n, v, pl->set_err); const V128 fx = c->x[0]; const u32 keep = t->last_err; q = a;
+    const u64 x = call_native(t, fn, n, v, pl->set_err); const V128 fx = c->x[0]; const u32 keep = t->last_err; q = a;
     for (int i = 0; i < pl->np; i++) {
         const MKind *k = &pl->p[i]; const u32 slot = k->k == MK_VT || (k->k == MK_HANDLE && k->c == K.handleref) || k->k == MK_DATE ? (k->c->vsize + 7) & ~7u : 8;
         switch (k->k) {
         case MK_SB: if (tmp[i].buf) { Object *volatile sb = *(Object **)q; String *volatile s; if (k->wide) { u32 z = 0; while (z < tmp[i].h + 1 && ((u16 *)tmp[i].buf)[z]) z++; s = str_u16(t, (u16 *)tmp[i].buf, (i32)z); } else s = str_utf8(t, (char *)tmp[i].buf); clr_invoke(t, sb_m("set_Length", 1, K.i4), (u64[]){ (u64)sb, 0 }, NULL); u64 d; clr_invoke(t, sb_m("Append", 1, K.string), (u64[]){ (u64)sb, (u64)s }, &d); } break;
-        case MK_ARR: if (tmp[i].buf) { Array *ar = *(Array **)q; const MKind e = kind_of(ar->o.cls->elem, &k->ent, k->ent ? 1 : 0, k->wide, true); if (k->out || !k->in) for (i32 z = 0; z < ar->len; z++) one_in(t, &e, tmp[i].buf + (u64)z * e.size, ar->data + (u64)z * ar->o.cls->elem->vsize); for (i32 z = 0; z < ar->len; z++) one_free(t, &e, tmp[i].buf + (u64)z * e.size); } break;
-        case MK_REF: if (tmp[i].buf && k->cm) { const u64 nv = *(u64 *)tmp[i].buf; if (k->out) { const u64 o = nv ? custom_call(t, k->cm, "MarshalNativeToManaged", nv) : 0; **(u64 **)q = o; } if (nv) custom_call(t, k->cm, "CleanUpNativeData", nv); break; } if (tmp[i].buf) { u8 *p = *(u8 **)q; const MKind ek = kind_of(k->c->elem, &k->nt, k->nt ? 1 : 0, k->wide, false); if (ek.k == MK_HANDLE) { Class *hc = k->c->elem; cls_ready(hc); if (hc->ctor0 && k->out) { Object *volatile o = obj_new(t, hc); clr_invoke(t, hc->ctor0, (u64[]){ (u64)o }, NULL); FLD(o, fld_off(hc, "handle"), u64) = *(u64 *)tmp[i].buf; *(Object **)p = o; } break; } if (k->out) { one_in(t, &ek, tmp[i].buf, p); } if (ek.k == MK_STR || ek.k == MK_BSTR || ek.k == MK_VT) one_free(t, &ek, tmp[i].buf); } break;
+        case MK_ARR: if (tmp[i].buf) { Array *ar = *(Array **)q; const MKind e = kind_of(ar->o.cls->elem, &k->ent, k->ent ? 1 : 0, WC(k), true); if (k->out || !k->in) for (i32 z = 0; z < ar->len; z++) one_in(t, &e, tmp[i].buf + (u64)z * e.size, ar->data + (u64)z * ar->o.cls->elem->vsize); for (i32 z = 0; z < ar->len; z++) one_free(t, &e, tmp[i].buf + (u64)z * e.size); } break;
+        case MK_REF: if (tmp[i].buf && k->cm) { const u64 nv = *(u64 *)tmp[i].buf; if (k->out) { const u64 o = nv ? custom_call(t, k->cm, "MarshalNativeToManaged", nv) : 0; **(u64 **)q = o; } if (nv) custom_call(t, k->cm, "CleanUpNativeData", nv); break; } if (tmp[i].buf) { u8 *p = *(u8 **)q; const MKind ek = kind_of(k->c->elem, &k->nt, k->nt ? 1 : 0, WC(k), false); if (ek.k == MK_HANDLE) { Class *hc = k->c->elem; cls_ready(hc); if (hc->ctor0 && k->out) { Object *volatile o = obj_new(t, hc); clr_invoke(t, hc->ctor0, (u64[]){ (u64)o }, NULL); FLD(o, fld_off(hc, "handle"), u64) = *(u64 *)tmp[i].buf; *(Object **)p = o; } break; } if (k->out) { one_in(t, &ek, tmp[i].buf, p); } if (ek.k == MK_STR || ek.k == MK_BSTR || ek.k == MK_VT || ek.k == MK_UNK || ek.k == MK_VARIANT) one_free(t, &ek, tmp[i].buf); } break;
         case MK_CLASS: if (tmp[i].buf) { Object *o = *(Object **)q; if (o->cls == K.string) break; if (k->out || !k->in) marsh_from_native(t, o->cls, tmp[i].buf, (u8 *)(o + 1)); marsh_free(t, o->cls, tmp[i].buf); } break;
+        case MK_UNK: com_release(t, tmp[i].h); break; case MK_VARIANT: WIN("oleaut32", VariantClear, (u64)tmp[i].buf); break;
         case MK_CUSTOM: if (tmp[i].h) { if (k->out) custom_call(t, k->cm, "MarshalNativeToManaged", tmp[i].h); custom_call(t, k->cm, "CleanUpNativeData", tmp[i].h); } break;
         case MK_VT: marsh_free(t, k->c, tmp[i].buf); break; case MK_BSTR: if (tmp[i].h) WIN("oleaut32", SysFreeString, tmp[i].h); break;
         }
@@ -191,13 +200,13 @@ static void pinvoke_go(ClrThread *t, Method *m, Plan *pl, u8 *a, void *r) {
     case MK_VT: { u8 *s = retptr ? rb : (u8 *)&rv; u64 big[64]; u8 *d = k->c->vsize > sizeof big ? malloc(k->c->vsize) : (u8 *)big; memset(d, 0, k->c->vsize); marsh_from_native(t, k->c, s, d); memcpy(r, d, k->c->vsize); if (d != (u8 *)big) free(d); if (rb && rb != (u8 *)rbuf) free(rb); break; }
     case MK_DLG: { Object *o = rv ? dlg_from_native(t, rv, k->c) : NULL; RET(Object *, o); break; }
     case MK_CLASS: { if (!rv) { RET(u64, 0); break; } cls_ready(k->c); Object *volatile o = obj_new(t, k->c); marsh_from_native(t, k->c, (u8 *)rv, (u8 *)(o + 1)); RET(Object *, o); break; }
-    case MK_UNK: if (!rv) { RET(u64, 0); break; } clr_unsupported("đối tượng COM trả về từ %s", m->name);
+    case MK_UNK: { Object *volatile o = com_in(t, rv); com_release(t, rv); RET(Object *, o); break; } case MK_VARIANT: { u8 *vp = pl->hresult ? (u8 *)hvar : (u8 *)rv; Object *volatile o = variant_in(t, vp); WIN("oleaut32", VariantClear, (u64)vp); RET(Object *, o); break; }
     default: RET(u64, rv);
     }
     t->last_err = keep;
 }
-static void pinvoke_ic(ClrThread *t, u8 *a, void *r) { Method *m = t->fr->m; pinvoke_go(t, m, m->native, a, r); }
-static Plan *plan(Method *m, u64 fn, bool wide, bool preserve, bool set) { // chữ ký đã có
+static void pinvoke_ic(ClrThread *t, u8 *a, void *r) { Method *m = t->fr->m; pinvoke_go(t, m, m->native, a, r, 0, ((Plan *)m->native)->fn); }
+static Plan *plan(Method *m, u64 fn, u8 wide, bool preserve, bool set) { // chữ ký đã có
     Plan *p = perm(sizeof *p + m->nparams * sizeof(MKind)); p->fn = fn; p->np = (u8)m->nparams; p->set_err = set; p->hresult = !preserve; if (m->nparams > 60) clr_unsupported("P/Invoke quá 60 tham số");
     kind_im = m->im; const u8 *ms = NULL; u32 mn = 0; const u32 f = m->row ? md(m->im, T_METHOD, m->row, 5) : 0, e = m->row ? md_list_end(m->im, T_METHOD, m->row, 5, T_PARAM) : 0; bool simple = preserve;
     for (u32 i = 0; i <= m->nparams; i++) {
@@ -233,29 +242,34 @@ Method *native_method(ClrThread *t, Method *sig, u64 fn) {
 }
 
 // ---- delegate thành con trỏ hàm: mẩu mã Windows nạp số hiệu vào r11 rồi nhảy vào cửa chung ----
-typedef struct Thunk { u8 code[32]; u64 h; Class *c; Plan *pl; struct Thunk *next; Object *key; } Thunk;
+typedef struct Thunk { u8 code[32]; Method *com; u64 h; Class *c; Plan *pl; struct Thunk *next; Object *key; } Thunk;
 static Thunk *th_tab[1024]; static u8 *th_mem, *th_end;
-static u64 enter_managed(Cpu *c) {
-    Thunk *k = (Thunk *)c->r[R11]; bool fresh = clr_self == NULL; ClrThread *t = clr_attach(c); if (!fresh) gc_enter(t); Object *volatile d = gch_get(k->h); Plan *pl = k->pl; Method *inv = k->c->invoke; u64 av[128]; u8 *q = (u8 *)av; *(Object **)q = d; q += 8; if (!d) { fprintf(stderr, "vigil-clr: gọi delegate đã bị thu hồi\n"); process_exit(0xC0000005u); }
-    const bool retptr = pl->ret.k == MK_VT && !(pl->ret.size == 1 || pl->ret.size == 2 || pl->ret.size == 4 || pl->ret.size == 8); int n = retptr; struct { u8 *nat; Object *box; } rf[64]; Array *volatile keep = arr_new(t, K.a_object, pl->np); u64 rp = arg(c, 0);
+static Object *ccw_object(u64 p);
+static u64 hr_of(ClrThread *t, Object *x) { (void)t; return cls_is(x->cls, K.exception) ? FLD(x, K.x_hr, u32) : 0x80131500u; }
+static u8 *thunk_room(ClrThread *t); static void thunk_code(Thunk *k);
+static u64 enter_managed(Cpu *c) { // delegate, hoặc phương thức của giao diện COM do lớp .NET cài đặt (k->com)
+    Thunk *k = (Thunk *)c->r[R11]; bool fresh = clr_self == NULL; ClrThread *t = clr_attach(c); if (!fresh) gc_enter(t); const int me = k->com != NULL; Object *volatile d = me ? ccw_object(arg(c, 0)) : gch_get(k->h); Plan *pl = k->pl; if (!d) { fprintf(stderr, "vigil-clr: gọi %s đã bị thu hồi\n", me ? "đối tượng COM" : "delegate"); process_exit(0xC0000005u); }
+    Method *inv = me ? itf_find(d->cls, k->com) : k->c->invoke; u64 av[128]; u8 *q = (u8 *)av; *(u64 *)q = (u64)d + inv->thisadj; q += 8; mth_sig(inv);
+    const bool retptr = pl->ret.k == MK_VT && !pl->hresult && !(pl->ret.size == 1 || pl->ret.size == 2 || pl->ret.size == 4 || pl->ret.size == 8); int n = me + retptr; struct { u8 *nat; Object *box; } rf[64]; Array *volatile keep = arr_new(t, K.a_object, pl->np); u64 rp = arg(c, me);
     for (int i = 0; i < pl->np; i++, n++) {
         const MKind *p = &pl->p[i]; const u64 x = n < 4 && reg_kind(p) ? c->x[n].q[0] : arg(c, n); rf[i].nat = NULL; u32 sz = 8; *(u64 *)q = 0;
         switch (p->k) {
         case MK_RAW: switch (p->c->st) { case S_I1: *(i32 *)q = (i8)x; break; case S_U1: *(i32 *)q = (u8)x; break; case S_I2: *(i32 *)q = (i16)x; break; case S_U2: *(i32 *)q = (u16)x; break; default: *(u64 *)q = x; } break;
         case MK_F4: *(u32 *)q = (u32)x; break; case MK_F8: *(u64 *)q = x; break; case MK_BOOL4: *(i32 *)q = (u32)x != 0; break; case MK_BOOL1: *(i32 *)q = (u8)x != 0; break; case MK_VARBOOL: *(i32 *)q = (u16)x != 0; break; case MK_CHAR2: *(i32 *)q = (u16)x; break; case MK_CHAR1: *(i32 *)q = (u8)x; break;
         case MK_VT: { sz = (p->c->vsize + 7) & ~7u; memset(q, 0, sz); marsh_from_native(t, p->c, p->size == 1 || p->size == 2 || p->size == 4 || p->size == 8 ? (const u8 *)&x : (const u8 *)x, q); break; }
-        case MK_REF: { Class *e = p->c->elem; const MKind ek = kind_of(e, &p->nt, p->nt ? 1 : 0, p->wide, false); if (!x || blit_elem(&ek)) { *(u64 *)q = x; break; } cls_ready(e); if (e->st == S_REF) { Array *b = arr_new(t, K.a_object, 1); ARR(keep, Object *)[i] = &b->o; if (p->in) one_in(t, &ek, (u8 *)x, b->data); *(u64 *)q = (u64)b->data; } else { Object *b = obj_new(t, e); ARR(keep, Object *)[i] = b; if (p->in) one_in(t, &ek, (u8 *)x, (u8 *)(b + 1)); *(u64 *)q = (u64)(b + 1); } rf[i].nat = (u8 *)x; break; }
+        case MK_REF: { Class *e = p->c->elem; const MKind ek = kind_of(e, &p->nt, p->nt ? 1 : 0, WC(p), false); if (!x || blit_elem(&ek)) { *(u64 *)q = x; break; } cls_ready(e); if (e->st == S_REF) { Array *b = arr_new(t, K.a_object, 1); ARR(keep, Object *)[i] = &b->o; if (p->in) one_in(t, &ek, (u8 *)x, b->data); *(u64 *)q = (u64)b->data; } else { Object *b = obj_new(t, e); ARR(keep, Object *)[i] = b; if (p->in) one_in(t, &ek, (u8 *)x, (u8 *)(b + 1)); *(u64 *)q = (u64)(b + 1); } rf[i].nat = (u8 *)x; break; }
         case MK_ARR: { // số phần tử: SizeConst cộng tham số SizeParamIndex
-            if (!x) break; u32 cnt = p->n; if (p->hasidx && p->sizeidx < pl->np) cnt += (u32)arg(c, (int)p->sizeidx + retptr); if (!cnt) cnt = p->hasidx ? 0 : 1; Array *b = arr_new(t, p->c, cnt); ARR(keep, Object *)[i] = &b->o; *(u64 *)q = (u64)b; rf[i].nat = (u8 *)x; const MKind e = kind_of(p->c->elem, &p->ent, p->ent ? 1 : 0, p->wide, true); if (p->in || !p->out) for (u32 z = 0; z < cnt; z++) one_in(t, &e, (u8 *)x + (u64)z * e.size, b->data + (u64)z * p->c->elem->vsize); break;
+            if (!x) break; u32 cnt = p->n; if (p->hasidx && p->sizeidx < pl->np) cnt += (u32)arg(c, (int)p->sizeidx + retptr); if (!cnt) cnt = p->hasidx ? 0 : 1; Array *b = arr_new(t, p->c, cnt); ARR(keep, Object *)[i] = &b->o; *(u64 *)q = (u64)b; rf[i].nat = (u8 *)x; const MKind e = kind_of(p->c->elem, &p->ent, p->ent ? 1 : 0, WC(p), true); if (p->in || !p->out) for (u32 z = 0; z < cnt; z++) one_in(t, &e, (u8 *)x + (u64)z * e.size, b->data + (u64)z * p->c->elem->vsize); break;
         }
+        case MK_VARIANT: { Object *o = variant_in(t, (u8 *)x); ARR(keep, Object *)[i] = o; *(Object **)q = o; break; }
         case MK_SB: clr_unsupported("StringBuilder trong callback");
         default: { u64 raw = x, out = 0; MKind z = *p; if (z.k == MK_CLASS && x) { cls_ready(z.c); } one_in(t, &z, (u8 *)&raw, (u8 *)&out); ARR(keep, u64)[i] = out; *(u64 *)q = out; }
         }
         q += sz;
     }
-    u64 rbuf[64] = { 0 }; clr_invoke(t, inv, av, rbuf);
-    for (int i = 0; i < pl->np; i++) if (rf[i].nat && pl->p[i].out) { const MKind *p = &pl->p[i]; if (p->k == MK_ARR) { Array *b = (Array *)ARR(keep, Object *)[i]; const MKind e = kind_of(p->c->elem, &p->ent, p->ent ? 1 : 0, p->wide, true); for (i32 z = 0; z < b->len; z++) one_out(t, &e, b->data + (u64)z * p->c->elem->vsize, rf[i].nat + (u64)z * e.size); continue; } const MKind ek = kind_of(p->c->elem, &p->nt, p->nt ? 1 : 0, p->wide, false); Object *b = ARR(keep, Object *)[i]; one_out(t, &ek, p->c->elem->st == S_REF ? ((Array *)b)->data : (u8 *)(b + 1), rf[i].nat); }
-    u64 rv = rbuf[0]; const MKind *p = &pl->ret; V128 fx = { 0 };
+    u64 rbuf[64] = { 0 }; if (me) { Object *x = clr_invoke_catch(t, inv, av, rbuf); if (x) { const u64 hr = hr_of(t, x); if (clr_trace) fprintf(stderr, "vigil-clr: %s ném %s ra COM\n", inv->name, x->cls->name); gc_leave(t); return hr; } } else clr_invoke(t, inv, av, rbuf);
+    for (int i = 0; i < pl->np; i++) if (rf[i].nat && pl->p[i].out) { const MKind *p = &pl->p[i]; if (p->k == MK_ARR) { Array *b = (Array *)ARR(keep, Object *)[i]; const MKind e = kind_of(p->c->elem, &p->ent, p->ent ? 1 : 0, WC(p), true); for (i32 z = 0; z < b->len; z++) one_out(t, &e, b->data + (u64)z * p->c->elem->vsize, rf[i].nat + (u64)z * e.size); continue; } const MKind ek = kind_of(p->c->elem, &p->nt, p->nt ? 1 : 0, WC(p), false); Object *b = ARR(keep, Object *)[i]; one_out(t, &ek, p->c->elem->st == S_REF ? ((Array *)b)->data : (u8 *)(b + 1), rf[i].nat); }
+    u64 rv = rbuf[0]; const MKind *p = &pl->ret; V128 fx = { 0 }; if (pl->hresult) { if (p->k != MK_VOID) { u8 *o = (u8 *)arg(c, n); if (o) one_out(t, p, (u8 *)rbuf, o); } gc_leave(t); return 0; }
     switch (p->k) { case MK_VOID: rv = 0; break; case MK_F4: fx.d[0] = (u32)rv; break; case MK_F8: fx.q[0] = rv; break; case MK_BOOL4: case MK_BOOL1: rv = (u8)rv != 0; break; case MK_VARBOOL: rv = (u8)rv ? 0xffff : 0; break; case MK_VT: { u64 o = 0; if (retptr) { marsh_to_native(t, p->c, (u8 *)rbuf, (u8 *)rp); rv = rp; } else { marsh_to_native(t, p->c, (u8 *)rbuf, (u8 *)&o); rv = o; } break; } case MK_RAW: case MK_CHAR2: case MK_CHAR1: break; default: { u64 o = 0; one_out(t, p, (u8 *)rbuf, (u8 *)&o); rv = o; } }
     gc_leave(t); if (p->k == MK_F4 || p->k == MK_F8) c->x[0] = fx; return rv;
 }
@@ -263,16 +277,90 @@ u64 dlg_to_native(ClrThread *t, Object *d) {
     if (!d) return 0; Method *m = FLD(d, K.d_method, Method *); if (m && m->is_pinvoke && m->native && !FLD(d, K.d_list, Object *) && m->cls->is_dlg) return ((Plan *)m->native)->fn; // vốn đã là hàm Windows
     const u32 h = (u32)((u64)d >> 5) & 1023; for (Thunk *k = __atomic_load_n(&th_tab[h], __ATOMIC_ACQUIRE); k; k = k->next) if (k->key == d && gch_get(k->h) == d) return (u64)k->code;
     Class *c = d->cls; cls_members(c); mth_sig(c->invoke); if (clr_pending_type_error()) clr_throw_type_error(t); Method *nm = native_method(t, c->invoke, 1); // chỉ để lấy kế hoạch đổi kiểu
-    static u64 door; const u64 gh = gch_new(d, 0); LOCKED(); if (!door) door = native_stub("clr", "delegate", enter_managed);
-    if (th_mem + sizeof(Thunk) > th_end) { th_mem = (u8 *)WIN("kernel32", VirtualAlloc, 0, 65536, 0x3000, 0x40); th_end = th_mem + 65536; }
-    Thunk *k = (Thunk *)th_mem; th_mem += (sizeof(Thunk) + 15) & ~15ul; k->h = gh; k->c = c; k->pl = nm->native; k->key = d;
-    u8 *o = k->code; *o++ = 0x49; *o++ = 0xbb; memcpy(o, &k, 8); o += 8; *o++ = 0x48; *o++ = 0xb8; memcpy(o, &door, 8); o += 8; *o++ = 0xff; *o++ = 0xe0; code_changed((u64)k->code, 32);
+    const u64 gh = gch_new(d, 0); LOCKED(); Thunk *k = (Thunk *)thunk_room(t); k->com = NULL; k->h = gh; k->c = c; k->pl = nm->native; k->key = d; thunk_code(k);
     k->next = th_tab[h]; __atomic_store_n(&th_tab[h], k, __ATOMIC_RELEASE); UNLOCK(); return (u64)k->code;
 }
 Object *dlg_from_native(ClrThread *t, u64 fn, Class *c) {
     if (!fn) return NULL; if (th_mem) for (int i = 0; i < 1024; i++) for (Thunk *k = th_tab[i]; k; k = k->next) if ((u64)k->code == fn) { Object *o = gch_get(k->h); if (o && cls_isinst(o->cls, c)) return o; }
     cls_members(c); cls_ready(c); if (!c->invoke) throw_arg(t, "Type must derive from Delegate."); mth_sig(c->invoke); return dlg_new(t, c, NULL, native_method(t, c->invoke, fn));
 }
+
+// ---- COM ----
+// CCW: lớp .NET nhìn từ phía Windows. Mỗi giao diện một ô { bảng hàm, chủ }; bảng hàm chung cho mọi đối tượng cùng giao diện.
+// RCW: đối tượng COM nhìn từ phía .NET là một __ComObject giữ IUnknown và các giao diện đã hỏi; gọi phương thức giao diện thì vào com_call.
+typedef struct CcwItf { u64 *vt; struct Ccw *o; Class *itf; } CcwItf;
+typedef struct Ccw { _Atomic i32 ref; u64 strong, weak; Object *key; struct Ccw *next; int n; CcwItf itf[24]; } Ccw;
+typedef struct Rcw { u64 unk; int n; struct { Class *c; u64 p; } itf[16]; u64 weak; struct Rcw *next; i32 uses; } Rcw;
+static Ccw *ccw_tab[1024]; static Rcw *rcw_tab[1024]; static u64 *vt_unk; static pthread_mutex_t com_m = PTHREAD_MUTEX_INITIALIZER;
+static const u8 IID_UNK[16] = { 0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46 };
+extern void cls_guid(Class *c, u8 out[16]);
+static Class *com_class(void) { static Class *c; if (!c) c = cls_get("System", "__ComObject"); return c; }
+bool cls_is_com(Class *c) { return cls_is(c, com_class()); }
+static bool is_import(Class *c) { return (c->flags & 0x1000) != 0; }
+static u64 vcall(ClrThread *t, u64 p, int slot, int n, const u64 *a) { u64 v[8] = { p }; for (int i = 0; i < n; i++) v[1 + i] = a[i]; return call_native(t, (*(u64 **)p)[slot], n + 1, v, false); }
+static void com_release(ClrThread *t, u64 p) { if (p) vcall(t, p, 2, 0, NULL); }
+static CcwItf *ccw_of(u64 p) { return p && vt_unk && (*(u64 **)p)[1] == vt_unk[1] ? (CcwItf *)p : NULL; } // AddRef của mình: đây là CCW
+static Object *ccw_object(u64 p) { CcwItf *i = ccw_of(p); if (!i) return NULL; Object *o = i->o->strong ? gch_get(i->o->strong) : NULL; return o ? o : gch_get(i->o->weak); }
+static u32 itf_base(Class *c) { // số ô của giao diện gốc: IUnknown 3, IDispatch 7
+    const int k = cls_custom_attr(c->im, c->row << 5 | 3, "System.Runtime.InteropServices", "InterfaceTypeAttribute"); u32 v = 0; if (k) { const u8 *p = md_blob(c->im, md(c->im, T_CUSTOMATTR, (u32)k, 2), NULL); v = p[2]; return v == 1 ? 3 : v == 3 ? 6 : 7; } return is_import(c) ? 7 : 7;
+}
+static u32 itf_slot(Class *c, Method *m) { u32 at = itf_base(c); for (u32 i = 0; i < c->nmethods; i++) { Method *q = &c->methods[i]; int gap; if (!strncmp(q->name, "_VtblGap", 8)) { const char *u = strchr(q->name + 8, '_'); at += u && (gap = atoi(u + 1)) > 0 ? (u32)gap : 1; continue; } if (q == m) return at; if (!(q->flags & M_STATIC)) at++; } die("clr: %s không thuộc giao diện %s", m->name, c->name); }
+static u64 ccw_query(Cpu *c); static u64 ccw_addref(Cpu *c) { Ccw *w = ((CcwItf *)arg(c, 0))->o; const i32 n = atomic_fetch_add(&w->ref, 1) + 1; if (n == 1) { ClrThread *t = clr_attach(c); gc_enter(t); pthread_mutex_lock(&com_m); if (!w->strong) w->strong = gch_new(gch_get(w->weak), 2); pthread_mutex_unlock(&com_m); gc_leave(t); } return (u32)n; }
+static u64 ccw_release(Cpu *c) { Ccw *w = ((CcwItf *)arg(c, 0))->o; const i32 n = atomic_fetch_sub(&w->ref, 1) - 1; if (n == 0) { pthread_mutex_lock(&com_m); if (atomic_load(&w->ref) == 0 && w->strong) { gch_free(w->strong); w->strong = 0; } pthread_mutex_unlock(&com_m); } return (u32)(n < 0 ? 0 : n); }
+static u64 ccw_notimpl(Cpu *c) { (void)c; return 0x80004001; }
+static u8 *thunk_room(ClrThread *t) { if (th_mem + sizeof(Thunk) > th_end) { th_mem = (u8 *)WIN("kernel32", VirtualAlloc, 0, 65536, 0x3000, 0x40); th_end = th_mem + 65536; } u8 *p = th_mem; th_mem += (sizeof(Thunk) + 15) & ~15ul; return p; }
+static u64 thunk_door(void) { static u64 door; if (!door) door = native_stub("clr", "delegate", enter_managed); return door; }
+static void thunk_code(Thunk *k) { const u64 door = thunk_door(); u8 *o = k->code; *o++ = 0x49; *o++ = 0xbb; memcpy(o, &k, 8); o += 8; *o++ = 0x48; *o++ = 0xb8; memcpy(o, &door, 8); o += 8; *o++ = 0xff; *o++ = 0xe0; code_changed((u64)k->code, 32); }
+static u64 *itf_table(ClrThread *t, Class *c) { // gọi khi đã khoá clr_lock
+    if (!vt_unk) { vt_unk = perm(3 * 8); vt_unk[0] = native_stub("clr", "QueryInterface", ccw_query); vt_unk[1] = native_stub("clr", "AddRef", ccw_addref); vt_unk[2] = native_stub("clr", "Release", ccw_release); }
+    if (!c) return vt_unk; static struct { Class *c; u64 *vt; } *known_; static int n, cap; for (int i = 0; i < n; i++) if (known_[i].c == c) return known_[i].vt;
+    cls_members(c); u32 at = itf_base(c); u64 *v = perm((at + c->nmethods * 2 + 200) * 8); memcpy(v, vt_unk, 24); static u64 nope; if (!nope) nope = native_stub("clr", "không viết", ccw_notimpl); for (u32 i = 3; i < at; i++) v[i] = nope;
+    for (u32 i = 0; i < c->nmethods; i++) { Method *m = &c->methods[i]; if (m->flags & M_STATIC || !strncmp(m->name, "_VtblGap", 8)) continue; mth_sig(m); if (clr_pending_type_error()) return NULL; Thunk *k = (Thunk *)thunk_room(t); k->com = m; k->c = c; k->pl = plan(m, 1, 3, (m->iflags & 0x80) != 0, false); thunk_code(k); v[itf_slot(c, m)] = (u64)k->code; }
+    if (n == cap) { cap = cap * 2 + 16; known_ = realloc(known_, (size_t)cap * sizeof *known_); } known_[n].c = c; known_[n++].vt = v; return v;
+}
+static u64 ccw_get(ClrThread *t, Object *o, Class *itf) { // con trỏ COM của giao diện itf (NULL: IUnknown), đã AddRef
+    const u32 h = (u32)((u64)o >> 4 ^ (u64)o >> 14) & 1023; LOCKED(); Ccw *w = ccw_tab[h]; for (; w; w = w->next) if (w->key == o && gch_get(w->weak) == o) break;
+    if (!w) { w = perm(sizeof *w); w->key = o; w->weak = gch_new(o, 1); w->itf[w->n++] = (CcwItf){ itf_table(t, NULL), w, NULL }; w->next = ccw_tab[h]; ccw_tab[h] = w; }
+    CcwItf *i = NULL; for (int k = 0; k < w->n; k++) if (w->itf[k].itf == itf) i = &w->itf[k];
+    if (!i) { if (w->n == 24) clr_unsupported("đối tượng .NET có hơn 23 giao diện COM"); u64 *v = itf_table(t, itf); if (!v) { UNLOCK(); clr_throw_type_error(t); } i = &w->itf[w->n]; *i = (CcwItf){ v, w, itf }; w->n++; }
+    if (atomic_fetch_add(&w->ref, 1) == 0 && !w->strong) w->strong = gch_new(o, 2); UNLOCK(); return (u64)i;
+}
+static u64 ccw_query(Cpu *c) {
+    CcwItf *me = (CcwItf *)arg(c, 0); const u8 *iid = (u8 *)arg(c, 1); u64 *out = (u64 *)arg(c, 2); if (!out) return 0x80004003; *out = 0; ClrThread *t = clr_attach(c); gc_enter(t); Object *volatile o = ccw_object((u64)me); u64 p = 0;
+    if (!memcmp(iid, IID_UNK, 16)) p = ccw_get(t, o, NULL); else { cls_vtable(o->cls); for (u32 i = 0; i < o->cls->nitf && !p; i++) { Class *q = o->cls->itfs[i]; u8 g[16]; if (q->gdef || q->is_open) continue; if (!cls_custom_attr(q->im, q->row << 5 | 3, "System.Runtime.InteropServices", "GuidAttribute")) continue; cls_guid(q, g); if (!memcmp(g, iid, 16)) p = ccw_get(t, o, q); } }
+    if (clr_trace) fprintf(stderr, "vigil-clr: QueryInterface %08x lên %s: %s\n", *(const u32 *)iid, o->cls->name, p ? "có" : "không"); gc_leave(t); *out = p; return p ? 0 : 0x80004002;
+}
+// phía .NET
+static u32 off_unk, off_tab; static Rcw *rcw(Object *o) { if (!off_unk) { off_unk = fld_off(com_class(), "iunknown"); off_tab = fld_off(com_class(), "hash_table"); } return FLD(o, off_tab, Rcw *); }
+static Object *rcw_bind(ClrThread *t, Object *volatile o, u64 unk) { (void)t; (void)rcw(o); Rcw *w = calloc(1, sizeof *w); w->unk = unk; w->uses = 1; w->weak = gch_new(o, 0); FLD(o, off_unk, u64) = unk; FLD(o, off_tab, Rcw *) = w; const u32 h = (u32)(unk >> 4 ^ unk >> 14) & 1023; pthread_mutex_lock(&com_m); w->next = rcw_tab[h]; rcw_tab[h] = w; pthread_mutex_unlock(&com_m); return o; } // nhận quyền giữ unk
+static Object *com_in(ClrThread *t, u64 p) { // không nhận quyền giữ p
+    if (!p) return NULL; Object *mine = ccw_object(p); if (mine) return mine; u64 unk = 0; if ((i32)vcall(t, p, 0, 2, (u64[]){ (u64)IID_UNK, (u64)&unk }) < 0 || !unk) return NULL;
+    const u32 h = (u32)(unk >> 4 ^ unk >> 14) & 1023; Object *o = NULL; pthread_mutex_lock(&com_m); for (Rcw *w = rcw_tab[h]; w; w = w->next) if (w->unk == unk && (o = gch_get(w->weak))) { w->uses++; break; } pthread_mutex_unlock(&com_m); if (o) { com_release(t, unk); return o; }
+    Class *c = com_class(); cls_ready(c); return rcw_bind(t, obj_new(t, c), unk);
+}
+static void rcw_drop(ClrThread *t, Object *o) { Rcw *w = rcw(o); if (!w) return; FLD(o, off_tab, Rcw *) = NULL; FLD(o, off_unk, u64) = 0; pthread_mutex_lock(&com_m); Rcw **q = &rcw_tab[(u32)(w->unk >> 4 ^ w->unk >> 14) & 1023]; while (*q && *q != w) q = &(*q)->next; if (*q) *q = w->next; pthread_mutex_unlock(&com_m); for (int i = 0; i < w->n; i++) com_release(t, w->itf[i].p); com_release(t, w->unk); gch_free(w->weak); free(w); }
+static u64 rcw_itf(ClrThread *t, Object *o, Class *itf) { // không AddRef thêm; 0 nếu đối tượng không có giao diện
+    Rcw *w = rcw(o); if (!w) clr_throw_new(t, "System.Runtime.InteropServices", "InvalidComObjectException", "COM object that has been separated from its underlying RCW cannot be used."); if (!itf) return w->unk; for (int i = 0; i < w->n; i++) if (w->itf[i].c == itf) return w->itf[i].p;
+    u8 g[16]; cls_guid(itf, g); u64 p = 0; if ((i32)vcall(t, w->unk, 0, 2, (u64[]){ (u64)g, (u64)&p }) < 0 || !p) return 0; pthread_mutex_lock(&com_m); if (w->n < 16) { w->itf[w->n].p = p; w->itf[w->n].c = itf; __atomic_thread_fence(__ATOMIC_RELEASE); w->n++; } pthread_mutex_unlock(&com_m); return p;
+}
+bool com_has(ClrThread *t, Object *o, Class *itf) { return itf->is_iface && itf->kind == K_DEF && rcw_itf(t, o, itf) != 0; }
+static u64 com_out(ClrThread *t, Object *o, Class *itf, u8 nt) { // đã AddRef
+    (void)nt; if (!o) return 0; if (!itf->is_iface || itf->kind != K_DEF) itf = NULL; if (cls_is_com(o->cls)) { const u64 p = rcw_itf(t, o, itf); if (!p) throw_cast(t, o->cls, itf); vcall(t, p, 1, 0, NULL); return p; } return ccw_get(t, o, itf);
+}
+static void com_call(ClrThread *t, u8 *a, void *r) { Method *m = t->fr->m; Object *volatile o = *(Object **)a; if (!o) throw_nre(t); const u64 p = rcw_itf(t, o, m->cls); if (!p) throw_cast(t, o->cls, m->cls); Plan *pl = m->native; pinvoke_go(t, m, pl, a + 8, r, p, (*(u64 **)p)[pl->fn]); __asm__ volatile("" : : "r"(o)); }
+Method *com_method(Method *decl) { // phương thức giao diện gọi trên đối tượng COM
+    Method *m = __atomic_load_n((Method **)&decl->native, __ATOMIC_ACQUIRE); if (m) return m; LOCKED(); if (!(m = decl->native)) { mth_sig(decl); cls_members(decl->cls); m = perm(sizeof *m); *m = *decl; m->ins = NULL; m->flags &= (u16)~(M_ABSTRACT | M_VIRTUAL); m->iflags |= MI_ICALL; m->is_icall = true; m->icall = com_call; m->slot = -1; m->native = plan(decl, itf_slot(decl->cls, decl), 3, (decl->iflags & 0x80) != 0, false); __atomic_store_n(&decl->native, (void *)m, __ATOMIC_RELEASE); } UNLOCK(); return m;
+}
+void com_ctor(ClrThread *t, u8 *a, void *r) { // new của lớp [ComImport]
+    (void)r; Object *volatile o = *(Object **)a; Class *c = o->cls; while (c && !is_import(c)) c = c->parent; if (!c) c = o->cls; u8 g[16]; cls_guid(c, g); u64 unk = 0; const u32 hr = (u32)WIN("ole32", CoCreateInstance, (u64)g, 0, 0x17, (u64)IID_UNK, (u64)&unk);
+    if ((i32)hr < 0 || !unk) { char b[500]; clr_throw_new(t, "System.Runtime.InteropServices", "COMException", "Creating an instance of the COM component with CLSID {%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x} from the IClassFactory failed due to the following error: %08x. (%s)", *(u32 *)g, *(u16 *)(g + 4), *(u16 *)(g + 6), g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15], hr, cls_fullname(c, b, sizeof b, 0)); } rcw_bind(t, o, unk);
+}
+IC(cm_is) { Object *o = A(Object *, 0); if (!o) throw_argnull(t, "o"); RET(i32, cls_is_com(o->cls)); } IC(cm_istype) { RET(i32, cls_is_com(type_class(A(Object *, 0)))); }
+IC(cm_unk) { Object *o = A(Object *, 0); if (!o) throw_argnull(t, "o"); RET(u64, com_out(t, o, K.object, 0)); } IC(cm_itf) { Object *o = A(Object *, 0); if (!o) throw_argnull(t, "o"); RET(u64, com_out(t, o, type_class(A(Object *, 1)), 0)); }
+IC(cm_from) { const u64 p = A(u64, 0); if (!p) throw_argnull(t, "pUnk"); RET(Object *, com_in(t, p)); }
+IC(cm_rel) { Object *o = A(Object *, 0); if (!o || !cls_is_com(o->cls)) throw_arg(t, "The object's type must be __ComObject or derived from __ComObject."); Rcw *w = rcw(o); i32 n = 0; if (w) { pthread_mutex_lock(&com_m); n = --w->uses; pthread_mutex_unlock(&com_m); if (n <= 0) rcw_drop(t, o); } RET(i32, n < 0 ? 0 : n); }
+IC(cm_final) { Object *o = A(Object *, 0); if (!o || !cls_is_com(o->cls)) throw_arg(t, "The object's type must be __ComObject or derived from __ComObject."); rcw_drop(t, o); RET(i32, 0); }
+IC(cm_drop) { rcw_drop(t, A(Object *, 0)); } IC(cm_rcw) { Class *c = type_class(A(Object *, 0)); cls_ready(c); Object *volatile o = obj_new(t, c); u64 a1[1] = { (u64)o }; com_ctor(t, (u8 *)a1, NULL); RET(Object *, o); }
 
 // ---- System.Runtime.InteropServices.Marshal ----
 extern Class *type_arg(ClrThread *t, Object *o, const char *name);
@@ -302,6 +390,6 @@ IC(ss_utf8) { String *s = *A(String **, 0); if (!s) { RET(u64, 0); return; } RET
 const IcEnt ic_native[] = {
     { MA("AllocCoTaskMem"), ma_cota }, { MA("AllocCoTaskMemSize"), ma_cotas }, { MA("AllocHGlobal"), ma_hg }, { MA("FreeHGlobal"), ma_hgfree }, { MA("FreeCoTaskMem"), ma_cofree }, { MA("ReAllocHGlobal"), ma_rehg }, { MA("ReAllocCoTaskMem"), ma_reco }, { MA("copy_to_unmanaged_fixed"), ma_cpout }, { MA("copy_from_unmanaged_fixed"), ma_cpin }, { MA("DestroyStructure"), ma_destroy }, { MA("FreeBSTR"), ma_bstrfree }, { MA("GetLastWin32Error"), ma_lasterr }, { MA("SetLastWin32Error"), ma_setlast }, { MA("OffsetOf"), ma_offset },
     { MA("PtrToStringAnsi(System.IntPtr)"), ma_p2ansi }, { MA("PtrToStringAnsi(System.IntPtr,System.Int32)"), ma_p2ansin }, { MA("PtrToStringUTF8(System.IntPtr)"), ma_p2ansi }, { MA("PtrToStringUTF8(System.IntPtr,System.Int32)"), ma_p2ansin }, { MA("PtrToStringUni(System.IntPtr)"), ma_p2uni }, { MA("PtrToStringUni(System.IntPtr,System.Int32)"), ma_p2unin }, { MA("PtrToStringBSTR"), ma_p2bstr }, { MA("PtrToStructure(System.IntPtr,System.Object)"), ma_p2s }, { MA("PtrToStructure(System.IntPtr,System.Type)"), ma_p2st }, { MA("StructureToPtr"), ma_s2p }, { MA("SizeOf"), ma_sizeof },
-    { MA("StringToHGlobalAnsi"), ma_s2hga }, { MA("StringToHGlobalUni"), ma_s2hgu }, { MA("BufferToBSTR"), ma_bstr }, { MA("UnsafeAddrOfPinnedArrayElement"), ma_elem }, { MA("GetDelegateForFunctionPointerInternal"), ma_dlgfrom }, { MA("GetFunctionPointerForDelegateInternal"), ma_dlgto }, { MA("IsComObject"), ma_false }, { MA("Prelink"), ma_nop }, { MA("PrelinkAll"), ma_nop }, { MA("AddRefInternal"), ma_addref }, { MA("ReleaseInternal"), ma_release }, { MA("QueryInterfaceInternal"), ma_qi }, { MA("IsTypeVisibleFromCom"), ma_false },
-    { "Mono.SafeStringMarshal::StringToUtf8_icall", ss_utf8 }, { "Mono.SafeStringMarshal::GFree", ss_free }, { "System.RuntimeTypeHandle::IsComObject", ma_false },
+    { MA("StringToHGlobalAnsi"), ma_s2hga }, { MA("StringToHGlobalUni"), ma_s2hgu }, { MA("BufferToBSTR"), ma_bstr }, { MA("UnsafeAddrOfPinnedArrayElement"), ma_elem }, { MA("GetDelegateForFunctionPointerInternal"), ma_dlgfrom }, { MA("GetFunctionPointerForDelegateInternal"), ma_dlgto }, { MA("IsComObject"), cm_is }, { "+" MA("GetObjectForIUnknown"), cm_from }, { "+" MA("GetTypedObjectForIUnknown"), cm_from }, { "+" MA("GetUniqueObjectForIUnknown"), cm_from }, { "+" MA("GetIUnknownForObject(System.Object)"), cm_unk }, { "+" MA("GetComInterfaceForObject(System.Object,System.Type)"), cm_itf }, { "+" MA("ReleaseComObject"), cm_rel }, { "+" MA("FinalReleaseComObject"), cm_final }, { MA("GetIUnknownForObjectInternal"), cm_unk }, { MA("GetCCW"), cm_itf }, { MA("GetObjectForCCW"), cm_from }, { "System.__ComObject::ReleaseInterfaces", cm_drop }, { "System.__ComObject::CreateRCW", cm_rcw }, { MA("Prelink"), ma_nop }, { MA("PrelinkAll"), ma_nop }, { MA("AddRefInternal"), ma_addref }, { MA("ReleaseInternal"), ma_release }, { MA("QueryInterfaceInternal"), ma_qi }, { MA("IsTypeVisibleFromCom"), ma_false },
+    { "Mono.SafeStringMarshal::StringToUtf8_icall", ss_utf8 }, { "Mono.SafeStringMarshal::GFree", ss_free }, { "System.RuntimeTypeHandle::IsComObject", cm_istype },
     { NULL, NULL } };

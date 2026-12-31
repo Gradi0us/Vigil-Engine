@@ -267,8 +267,8 @@ void clr_interp(ClrThread *t, Frame *unused) {
     OP(BOX): { Class *const c = ip->p; SAVE; S(Object *, ip->d) = obj_box(t, c, fp + ip->a); NEXT; }
     OP(UNBOX): { Object *const o = S(Object *, ip->a); if (unlikely(!o)) goto nre; Class *const c = ip->p; if (unlikely(o->cls != c) && !unbox_ok(o, c)) { SAVE; throw_cast(t, o->cls, c); } S(u8 *, ip->d) = (u8 *)o + OBJ_HDR; NEXT; }
     OP(UNBOXN): { Object *const o = S(Object *, ip->a); SAVE; unbox_nullable(t, ip->p, o, fp + ip->d); NEXT; }
-    OP(CAST): { Object *const o = S(Object *, ip->a); if (o) { CastCache *const k = ip->p; Class *const c = o->cls; if (c != k->to && c != atomic_load_explicit(&k->yes, memory_order_relaxed) && !cast_slow(k, c)) { SAVE; throw_cast(t, c, k->to); } } S(Object *, ip->d) = o; NEXT; }
-    OP(ISINST): { Object *o = S(Object *, ip->a); if (o) { CastCache *const k = ip->p; Class *const c = o->cls; if (c != k->to && c != atomic_load_explicit(&k->yes, memory_order_relaxed) && !cast_slow(k, c)) o = NULL; } S(Object *, ip->d) = o; NEXT; }
+    OP(CAST): { Object *const o = S(Object *, ip->a); if (o) { CastCache *const k = ip->p; Class *const c = o->cls; if (c != k->to && c != atomic_load_explicit(&k->yes, memory_order_relaxed) && !cast_slow(k, c)) { SAVE; if (!cls_is_com(c) || !com_has(t, o, k->to)) throw_cast(t, c, k->to); } } S(Object *, ip->d) = o; NEXT; }
+    OP(ISINST): { Object *o = S(Object *, ip->a); if (o) { CastCache *const k = ip->p; Class *const c = o->cls; if (c != k->to && c != atomic_load_explicit(&k->yes, memory_order_relaxed) && !cast_slow(k, c)) { SAVE; if (!cls_is_com(c) || !com_has(t, o, k->to)) o = NULL; } } S(Object *, ip->d) = o; NEXT; }
     OP(LDFTNV): { Object *const o = S(Object *, ip->a); if (unlikely(!o)) goto nre; SAVE; Method *m = vt_find(o->cls, ip->p); if (!m) bad_call(t, ip->p); S(Method *, ip->d) = m; NEXT; }
     OP(CINIT): { Class *const c = ip->p; if (atomic_load_explicit(&c->init, memory_order_acquire) != 2) { SAVE; cls_init(t, c); } if (atomic_load_explicit(&c->init, memory_order_acquire) == 2) __atomic_store_n(&ip->h, table[OP_NOP], __ATOMIC_RELAXED); NEXT; }
     OP(ZEROM): { BASE(p) memset(p, 0, (u32)ip->b); NEXT; }

@@ -124,6 +124,7 @@ Class *cls_typedef(Image *im, u32 row) {
             if (!strcmp(p->name, "Enum")) c->is_enum = 1;
             c->is_vt = 1; if (c->et == ET_CLASS) c->et = ET_VALUETYPE;
         }
+        if ((c->flags & 0x1000) && p == K.object && !c->is_iface) c->parent = cls_get("System", "__ComObject"); // lớp COM nhập
         if (p && im->corlib && !strcmp(p->name, "Delegate") && !strcmp(c->name, "MulticastDelegate")) c->is_dlg = 0;
         else if (p && p->im && p->im->corlib && !strcmp(p->name, "MulticastDelegate")) c->is_dlg = 1;
     } else if (c->is_iface) c->parent = NULL;
@@ -704,6 +705,7 @@ Method *itf_find(Class *c, Method *decl) {
     for (u32 i = 0; i < k->nitf; i++) if (k->itfs[i] == it) { m = k->vt[k->itf_off[i] + slot]; break; }
     if (!m && it->gdef) for (u32 i = 0; i < k->nitf; i++) if (variant_ok(it, k->itfs[i])) { m = k->vt[k->itf_off[i] + slot]; break; }
     if (m && decl->gdef) m = mth_inst(m, decl->gargs, decl->ngargs);
+    if (!m && cls_is_com(c) && !decl->gdef) return com_method(decl);
     return m;
 }
 Method *vt_find(Class *c, Method *decl) {
