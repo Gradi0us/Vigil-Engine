@@ -58,7 +58,7 @@ static void clocks(void) {
 }
 
 static void environment(void) {
-    char b[300]; DWORD n; T("SystemRoot", GetEnvironmentVariableA("SYSTEMROOT", b, 300) > 0 && b[1] == ':'); T("PROCESSOR_ARCHITECTURE", GetEnvironmentVariableA("PROCESSOR_ARCHITECTURE", b, 300) == 5 && !strcmp(b, "AMD64"));
+    char b[300]; DWORD n; T("SystemRoot", GetEnvironmentVariableA("SYSTEMROOT", b, 300) > 0 && b[1] == ':'); T("PROCESSOR_ARCHITECTURE", GetEnvironmentVariableA("PROCESSOR_ARCHITECTURE", b, 300) && !strcmp(b, sizeof(void *) == 8 ? "AMD64" : "x86"));
     FAILS("biến không có", GetEnvironmentVariableA("VIGIL_KHONG", b, 300), ERROR_ENVVAR_NOT_FOUND); T("đặt và đọc biến", SetEnvironmentVariableW(L"VigilThu", L"được") && GetEnvironmentVariableA("VIGILTHU", b, 300) > 0);
     SetEnvironmentVariableA("VT2", "12345"); T("vùng đệm thiếu", GetEnvironmentVariableA("VT2", b, 5) == 6); T("vừa đủ", GetEnvironmentVariableA("VT2", b, 6) == 5 && !strcmp(b, "12345"));
     n = ExpandEnvironmentStringsA("[%VT2%] %VIGIL_KHONG% 5%", b, 300); T("ExpandEnvironmentStrings", !strcmp(b, "[12345] %VIGIL_KHONG% 5%") && n >= strlen(b) + 1);
