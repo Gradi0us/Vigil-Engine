@@ -5450,7 +5450,7 @@ static const struct { u32 id; const char *s; } loc[] = {
     { 0xE, "." }, { 0xF, "," }, { 0x10, "3;0" }, { 0x11, "2" }, { 0x12, "1" }, { 0x13, "0123456789" }, { 0x14, "$" }, { 0x15, "USD" }, { 0x16, "." }, { 0x17, "," }, { 0x18, "3;0" }, { 0x19, "2" }, { 0x1A, "2" }, { 0x1B, "0" }, { 0x1C, "0" }, { 0x1D, "/" }, { 0x1E, ":" },
     { 0x1F, "M/d/yyyy" }, { 0x20, "dddd, MMMM d, yyyy" }, { 0x21, "0" }, { 0x22, "0" }, { 0x23, "0" }, { 0x24, "1" }, { 0x25, "0" }, { 0x26, "0" }, { 0x27, "0" }, { 0x28, "AM" }, { 0x29, "PM" }, { 0x50, "" }, { 0x51, "-" }, { 0x52, "3" }, { 0x53, "0" }, { 0x54, "1" }, { 0x55, "0" }, { 0x56, "1" }, { 0x57, "0" }, { 0x59, "en" }, { 0x5A, "US" }, { 0x5B, "244" }, { 0x5C, "en-US" },
     { 0x74, "1" }, { 0x75, "1" }, { 0x76, "%" }, { 0x77, "\u2030" }, { 0x78, "MMMM d" }, { 0x7D, "0" }, { 0x80, "0" }, { 0x666, "1252" }, { 0x999, "437" }, { 0x1012, "037" }, { 0x1014, "1" },
-    { 0x67, "eng" }, { 0x68, "USA" }, { 0x69, "NaN" }, { 0x6A, "Infinity" }, { 0x6B, "-Infinity" }, { 0x72, "English" }, { 0x73, "English" }, { 0x79, "h:mm tt" }, { 0x1001, "English" }, { 0x1002, "United States" }, { 0x1003, "h:mm:ss tt" }, { 0x1004, "65001" }, { 0x1005, "0" }, { 0x1006, "MMMM yyyy" }, { 0x1007, "US Dollar" }, { 0x1008, "US Dollar" },
+    { 0x67, "eng" }, { 0x68, "USA" }, { 0x69, "NaN" }, { 0x6A, "Infinity" }, { 0x6B, "-Infinity" }, { 0x72, "English (United States)" }, { 0x73, "English (United States)" }, { 0x79, "h:mm tt" }, { 0x1001, "English" }, { 0x1002, "United States" }, { 0x1003, "h:mm:ss tt" }, { 0x1004, "65001" }, { 0x1005, "0" }, { 0x1006, "MMMM yyyy" }, { 0x1007, "US Dollar" }, { 0x1008, "US Dollar" },
     { 0x1009, "1" }, { 0x100A, "1" }, { 0x100B, "1" }, { 0x100C, "6" }, { 0x100D, "0" }, { 0x1010, "1" }, { 0x1011, "65001" }, { 0x6D, "en-US" }, { 0x6E, "" }, { 0x70, "0" }, { 0x71, "2" },
 };
 static const NlsLoc *us_loc(void) { static const NlsLoc *l; return l ? l : (l = nls_name("en-US")); }
@@ -5517,6 +5517,7 @@ static const char *loc_value(const NlsLoc *l, u32 id, char *b, size_t cap) { // 
     if (id == 0x71) return l->neutral ? "1" : "0";
     if (id == 0x6d && l->lcid == LCID_US) return "en";
     if (id == 0x6d && l->lcid == 9) return "";
+    if (l->lcid == 9 && (id == 2 || id == 0x72 || id == 0x73)) return "English";
     // Windows 11: đồng Việt Nam không còn số lẻ.
     if (id == 0x19 && (l->lcid == 0x42a || l->lcid == 0x2a)) return "0";
     // Bảng mã đời cũ của ngôn ngữ này, không phải bảng mã đang dùng (GetACP): Java 8 hỏi chỗ này và không hiểu 65001.

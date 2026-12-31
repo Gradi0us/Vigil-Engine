@@ -172,7 +172,10 @@ static void thread_free_(ClrThread *t) {
     munmap(t->stack, (size_t)(t->asp_end + 4096 - t->stack)); free(t);
 }
 static void thread_bind(ClrThread *t, Object *th, Object *in) {
-    t->thread_obj = th; t->internal = in; FLD(in, off_tid, i64) = t->id; FLD(in, off_ithread, ClrThread *) = t;
+    pthread_mutex_lock(&join_lock); t->thread_obj = th; t->internal = in; FLD(in, off_tid, i64) = t->id; FLD(in, off_ithread, ClrThread *) = t;
+    if (FLD(in, fld_off(K.ithread, "thread_interrupt_requested"), u8)) atomic_store(&t->interrupted, true); // Interrupt và Abort gọi khi luồng vừa Start mà chưa kịp chạy
+    if (FLD(in, fld_off(K.ithread, "interruption_requested"), i32)) { t->abort_state = FLD(in, fld_off(K.ithread, "abort_exc"), Object *); atomic_fetch_or(&t->pend, 1); }
+    pthread_mutex_unlock(&join_lock);
     Field *f = cls_field(K.thread, "current_thread"); *(Object **)static_addr(t, f) = th;
 }
 ClrThread *clr_attach(Cpu *c) { // luồng Windows gọi vào .NET lần đầu
@@ -407,12 +410,12 @@ IC(th_join) {
 }
 IC(th_sleep) {
     const i32 ms = A(i32, 0); if (ms == 0) { sched_yield(); if (wake(t)) interrupted(t); return; }
-    struct timespec until; if (ms >= 0) deadline(&until, ms); static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
-    gc_leave(t); pthread_mutex_lock(&m); t->wait_on = NULL; while (!wake(t)) { if (ms < 0) pthread_cond_wait(&t->cv, &m); else if (pthread_cond_timedwait(&t->cv, &m, &until)) break; } pthread_mutex_unlock(&m); gc_enter(t);
+    struct timespec until; if (ms >= 0) deadline(&until, ms);
+    gc_leave(t); pthread_mutex_lock(&join_lock); t->wait_on = NULL; while (!wake(t)) { if (ms < 0) pthread_cond_wait(&t->cv, &join_lock); else if (pthread_cond_timedwait(&t->cv, &join_lock, &until)) break; } pthread_mutex_unlock(&join_lock); gc_enter(t);
     if (wake(t)) interrupted(t);
 }
 static void kick(ClrThread *t, Object *volatile in, int tries, u32 want);
-IC(th_interrupt) { Object *in = FLD(A(Object *, 0), off_internal, Object *); ClrThread *x = in ? FLD(in, off_ithread, ClrThread *) : NULL; if (!x) return; atomic_store(&x->interrupted, true); if (x != t) kick(t, in, 6, 0); }
+IC(th_interrupt) { Object *in = FLD(A(Object *, 0), off_internal, Object *); if (!in) return; pthread_mutex_lock(&join_lock); ClrThread *x = FLD(in, off_ithread, ClrThread *); if (x) atomic_store(&x->interrupted, true); else if (!(ist(in) & TS_STOPPED)) FLD(in, fld_off(K.ithread, "thread_interrupt_requested"), u8) = 1; pthread_mutex_unlock(&join_lock); if (x && x != t) kick(t, in, 6, 0); }
 IC(th_yield) { RET(i32, sched_yield() == 0); }
 
 IC(th_getname) { Object *in = A(Object *, 0); const u16 *p = FLD(in, fld_off(K.ithread, "name_chars"), u16 *); RET(String *, p ? str_u16(t, p, FLD(in, fld_off(K.ithread, "name_length"), i32)) : NULL); }
@@ -441,8 +444,9 @@ static ClrThread *live(Object *in) { return in ? FLD(in, off_ithread, ClrThread 
 IC(th_sockcancel) { Object *th = A(Object *, 0); if (!th) return; Object *in = FLD(th, fld_off(K.thread, "internal_thread"), Object *); pthread_mutex_lock(&join_lock); ClrThread *x = live(in); if (x && x->in_sock) atomic_store(&x->sock_stop, true); pthread_mutex_unlock(&join_lock); } // đóng socket khi luồng khác đang chặn trên nó
 static void kick(ClrThread *t, Object *volatile in, int tries, u32 want) { // đánh thức luồng đang chờ ở bất cứ đâu cho tới khi nó nhận
     u64 h = 0; for (int i = 0; i < tries; i++) {
-        pthread_mutex_lock(&join_lock); ClrThread *x = live(in); const bool go = x && (want ? (atomic_load(&x->pend) & want) != 0 : atomic_load(&x->interrupted)); const u32 id = x ? x->id : 0; if (go) pthread_cond_broadcast(&x->cv); pthread_cond_broadcast(&join_cv); pthread_mutex_unlock(&join_lock); if (!go) break;
-        for (int k = 0; k < 256; k++) { pthread_mutex_lock(&buckets[k].m); pthread_cond_broadcast(&buckets[k].c); pthread_mutex_unlock(&buckets[k].m); }
+        pthread_mutex_lock(&join_lock); ClrThread *x = live(in); const bool go = x && (want ? (atomic_load(&x->pend) & want) != 0 : atomic_load(&x->interrupted)); const u32 id = x ? x->id : 0; if (go) pthread_cond_broadcast(&x->cv); pthread_cond_broadcast(&join_cv);
+        for (int k = 0; go && k < 256; k++) { pthread_mutex_lock(&buckets[k].m); pthread_cond_broadcast(&buckets[k].c); pthread_cond_broadcast(&x->cv); pthread_mutex_unlock(&buckets[k].m); } // Monitor.Wait chờ trên x->cv với khoá của ngăn
+        pthread_mutex_unlock(&join_lock); if (!go) break;
         if (!i || i == 5) { if (!h) h = WIN("kernel32", OpenThread, 0x1fffff, 0, id); const u64 k32 = WIN("kernel32", GetModuleHandleA, (u64)"kernel32"), fn = k32 ? WIN("kernel32", GetProcAddress, k32, (u64)"SwitchToThread") : 0; if (h && fn) WIN("kernel32", QueueUserAPC, fn, h, 0); }
         gc_leave(t); usleep(i < 5 ? 200 : 2000); gc_enter(t);
     }
@@ -459,7 +463,7 @@ IC(th_abort) {
     Object *volatile in = A(Object *, 0), *volatile st = A(Object *, 1); if (!in) return; pthread_mutex_lock(&join_lock);
     if (ist(in) & (TS_UNSTARTED | TS_STOPPED)) { if (ist(in) & TS_UNSTARTED) FLD(in, off_state, u32) |= 128; pthread_mutex_unlock(&join_lock); return; }
     ClrThread *x = live(in); if (x && x != t && ist(in) & 64) { pthread_mutex_unlock(&join_lock); clr_throw_new(t, "System.Threading", "ThreadStateException", "Thread is suspended; attempting to abort."); }
-    if (x) { x->abort_state = st; if (!atomic_load(&x->aborting)) { FLD(in, off_state, u32) |= 128; atomic_fetch_or(&x->pend, 1); } } pthread_mutex_unlock(&join_lock);
+    if (x) { x->abort_state = st; if (!atomic_load(&x->aborting)) { FLD(in, off_state, u32) |= 128; atomic_fetch_or(&x->pend, 1); } } else { FLD(in, off_state, u32) |= 128; FLD(in, fld_off(K.ithread, "abort_exc"), Object *) = st; FLD(in, fld_off(K.ithread, "interruption_requested"), i32) = 1; } pthread_mutex_unlock(&join_lock);
     if (x == t) abort_now(t); if (x) kick(t, in, 30, 1);
 }
 IC(th_reset) { if (!atomic_load(&t->aborting) && !(atomic_load(&t->pend) & 1)) clr_throw_new(t, "System.Threading", "ThreadStateException", "Unable to reset abort because no abort was requested."); atomic_store(&t->aborting, 0); atomic_fetch_and(&t->pend, ~1u); t->abort_state = NULL; pthread_mutex_lock(&join_lock); FLD(t->internal, off_state, u32) &= ~128u; pthread_mutex_unlock(&join_lock); }

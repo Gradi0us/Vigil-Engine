@@ -1,0 +1,10 @@
+thieu: FileNotFoundException: Could not find file '<d>\iomsg_tmp\az'.
+thieu thu muc: DirectoryNotFoundException: Could not find a part of the path '<d>\iomsg_tmp\q\z'.
+co roi: IOException: The file '<d>\iomsg_tmp\a' already exists.
+rong: ArgumentException: Empty path name is not legal.
+dang dung: IOException: The process cannot access the file '<d>\iomsg_tmp\a' because it is being used by another process.
+chi doc: UnauthorizedAccessException: Access to the path '<d>\iomsg_tmp\a' is denied.
+The system cannot find the file specified|Access is denied|Unknown error (0x12345)
+English (United States)|English|German (Germany)
+200 True
+#thoát 0

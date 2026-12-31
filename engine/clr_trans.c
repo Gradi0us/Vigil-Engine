@@ -714,6 +714,27 @@ static void leave(Tr *t, Ctx *cx, u32 from, u32 target) { // chạy các finally
     for (u32 i = 0; i < cx->ncl; i++) { const Clause *c = &cx->cl[i]; if (c->kind < 2 && from >= c->handler && from < c->hend && !(target >= c->handler && target < c->hend)) { emit(t, OP_ABORTCK, 0, 0, 0, NULL); break; } } // ThreadAbortException tự ném lại khi ra khỏi catch
     branch(t, OP_BR, 0, 0, target);
 }
+// Thư viện lớp của Mono có vài câu báo lỗi khác .NET Framework; chương trình ghi ra nhật ký hoặc so chuỗi thì phải thấy câu của .NET.
+static const char *net_text(const u16 *q, u32 n) {
+    static const char *const map[][2] = {
+        { "Could not find file \"{0}\"", "Could not find file '{0}'." },
+        { "Could not find a part of the path \"{0}\"", "Could not find a part of the path '{0}'." }, { "Could not find a part of the path \"{0}\".", "Could not find a part of the path '{0}'." },
+        { "Access to the path \"{0}\" is denied.", "Access to the path '{0}' is denied." },
+        { "Could not create file \"{0}\". File already exists.", "The file '{0}' already exists." },
+        { "Sharing violation on path {0}", "The process cannot access the file '{0}' because it is being used by another process." },
+        { "Lock violation on path {0}", "The process cannot access the file because another process has locked a portion of the file.\r\n" },
+        { "Disk full. Path {0}", "There is not enough space on the disk.\r\n" }, { "Directory {0} is not empty", "The directory is not empty.\r\n" },
+        { "The directory name is invalid", "The directory name is invalid.\r\n" }, { "Invalid parameter", "The parameter is incorrect.\r\n" },
+        { "Could not find the drive  '{0}'. The drive might not be ready or might not be mapped.", "Could not find the drive '{0}'. The drive might not be ready or might not be mapped." },
+        { "Cannot create a file that already exist.", "Cannot create a file when that file already exists.\r\n" },
+        { "Source and destination are not on the same device", "The system cannot move the file to a different disk drive.\r\n" },
+        { "Invalid handle to path \"{0}\"", "The handle is invalid.\r\n" }, { "Write fault on path {0}", "The system cannot write to the specified device.\r\n" },
+        { "Too many open files", "The system cannot open the file.\r\n" }, { "Path is empty", "Empty path name is not legal." }, { "Name has invalid chars", "Illegal characters in path." },
+    };
+    if (n < 13 || n > 100) return NULL;
+    for (size_t i = 0; i < sizeof map / sizeof *map; i++) { const char *a = map[i][0]; u32 k = 0; while (k < n && a[k] && q[k] == (u8)a[k]) k++; if (k == n && !a[k]) return map[i][1]; }
+    return NULL;
+}
 static __attribute__((noinline)) bool translate_body(Tr *t, Ctx *cx, Body *body) {
     // biến cục bộ
     if (body->locals) {
@@ -848,7 +869,8 @@ static __attribute__((noinline)) bool translate_body(Tr *t, Ctx *cx, Body *body)
         case 0x72: { // ldstr
             if (cx->im->dyn) { String *s = dyn_string(cx->im, R32(p + 1)); if (!s) goto invalid; s = str_intern(t->t, s, true); push_c8(t, (i64)s, V_REF, K.string); t->st[t->sp - 1].exact = 1; break; }
             const u32 off = R32(p + 1) & 0xffffff; const u8 *q = cx->im->us + off; const u32 n = sig_u(&q) / 2;
-            String *s = str_intern(t->t, str_u16(t->t, (const u16 *)q, (i32)n), true); push_c8(t, (i64)s, V_REF, K.string); t->st[t->sp - 1].exact = 1; break;
+            const char *alt = (cx->im->corlib || !strcmp(cx->im->name, "System")) ? net_text((const u16 *)q, n) : NULL;
+            String *s = str_intern(t->t, alt ? str_utf8(t->t, alt) : str_u16(t->t, (const u16 *)q, (i32)n), true); push_c8(t, (i64)s, V_REF, K.string); t->st[t->sp - 1].exact = 1; break;
         }
         case 0x73: { Method *m = mth_token(cx->im, R32(p + 1), &cx->g, NULL); if (!m || bad(t)) { t->fail = true; return false; } access_check(t, m, NULL); do_newobj(t, m); break; }
         case 0x74: case 0x75: { // castclass, isinst
