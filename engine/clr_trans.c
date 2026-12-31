@@ -65,12 +65,6 @@ static void flush(Tr *t) { for (u32 i = 0; i < t->sp; i++) home(t, &t->st[i]); }
 static void flush_vol(Tr *t) { for (u32 i = 0; i < t->sp; i++) if (t->st[i].vol && t->st[i].k == E_SLOT) home(t, &t->st[i]); }
 static void flush_var(Tr *t, i32 off, i32 size) { for (u32 i = 0; i < t->sp; i++) if (t->st[i].k == E_SLOT && t->st[i].off < off + size && t->st[i].off + t->st[i].size > off) home(t, &t->st[i]); }
 static bool bad(Tr *t) { if (clr_pending_type_error()) t->fail = true; return t->fail; }
-static bool may_call(Tr *t, Method *by, Image *im, Method *m) { // phương thức private chỉ lớp chứa nó và các lớp lồng bên trong gọi được
-    if (likely((m->flags & 7) != 1) || m->cls->kind > K_INST || !by || by->wrap || !by->cls || (im->dyn && dyn_home(im) != im)) return true; // DynamicMethod: không xét
-    Class *const own = m->cls->gdef ? m->cls->gdef : m->cls; for (Class *c = by->cls->gdef ? by->cls->gdef : by->cls; c; c = c->nest) if (c == own) return true;
-    if (im->corlib || im->t[T_DECLSEC].rows || cls_custom_attr(im, 1 << 5 | 14, "System.Runtime.CompilerServices", "IgnoresAccessChecksToAttribute")) return true; // assembly xin SkipVerification thì .NET không xét
-    char a[400], b[400]; clr_type_error("System", "MethodAccessException", "Attempt by method '%s.%s' to access method '%s.%s' failed.", cls_fullname(by->cls, a, sizeof a, 0), by->name, cls_fullname(m->cls, b, sizeof b, 0), m->name); return !(t->fail = true);
-}
 
 // ---- ép kiểu trên ngăn xếp ----
 static void as_v(Tr *t, Ent *e, u8 v) { // đổi mục sang I8, F, D khi IL cho phép ngầm
@@ -431,6 +425,12 @@ static Method *va_pinvoke(Tr *t, Method *m, Image *im, u32 tok, const GCtx *g) {
     Class *x[64]; const u32 n = sig_extra(im, tok, g, x, 64); if (n == ~0u) { bad(t); t->fail = true; return m; } Method *v = perm(sizeof *v); *v = *m; v->ins = NULL; v->native = NULL; v->icall = NULL; v->vararg = 0; v->argsize -= 8; v->params = perm((m->nparams + n + 1) * sizeof(Class *)); memcpy(v->params, m->params, m->nparams * sizeof(Class *));
     for (u32 i = 0; i < n; i++) { cls_layout(x[i]); v->params[v->nparams++] = x[i]; v->argsize += (x[i]->vsize + 7) & ~7u; } return v;
 }
+static void access_check(Tr *t, Method *m, Field *f) { // không có quyền thì ném đúng lúc chạy tới lệnh này, như .NET
+    Method *const from = t->cx->m; Class *const o = m ? m->cls : f->cls; const u32 vis = (m ? m->flags : f->flags) & 7;
+    Image *const im = from->im; if (from->body || from->wrap || (o->im == im && (vis == 6 || vis == 3) && !o->nest) || (im->dyn && (dyn_home(im) != im || vis != 1)) || acc_member(from->cls, o, vis)) return; // DynamicMethod: không xét; assembly động chỉ xét private, vì mscorlib cũng tự dựng assembly động dùng thành viên internal của nó (GetTypeFromCLSID)
+    if (im->corlib || im->t[T_DECLSEC].rows || cls_custom_attr(im, 1 << 5 | 14, "System.Runtime.CompilerServices", "IgnoresAccessChecksToAttribute")) return; // assembly xin SkipVerification thì .NET không xét
+    void **v = perm(3 * sizeof *v); v[0] = from; v[1] = m; v[2] = f; flush_vol(t); emit(t, OP_NOACC, 0, 0, 0, v);
+}
 static void do_call(Tr *t, Method *m, bool virt, Class *constr) {
     mth_sig(m); if (bad(t)) return;
     const u32 n = m->nparams + m->hasthis + m->vararg; Ent args[260]; if (n > 256 || t->sp < n) { pop(t); t->fail = true; return; }
@@ -463,7 +463,8 @@ static void do_call(Tr *t, Method *m, bool virt, Class *constr) {
     if (direct && intrinsic(t, m, args, n)) return;
     if (direct) { if (!m->hasthis || !strcmp(m->name, ".ctor") || !m->cls->before_field_init) { if (!(m->cls->before_field_init)) cinit(t, m->cls); } }
     if (bad(t)) return;
-    if (crawl_name(m) && t->cx->inl) { t->abort_inline = true; }
+    if (crawl_name(m)) m->crawls = 1;
+    if (m->crawls) { t->cx->m->crawls = 1; if (t->cx->inl) t->abort_inline = true; }
     flush_vol(t);
     t->top = base + (n ? args[n - 1].home + args[n - 1].size - base : 0); if (t->top > t->max) t->max = t->top;
     if (direct && !tail && !m->is_open && !(m->iflags & MI_NOINLINE)) {
@@ -478,7 +479,7 @@ static void do_call(Tr *t, Method *m, bool virt, Class *constr) {
                 if (has_ret) { Ent r = t->st[t->sp]; push(t, m->ret); Ent *e = &t->st[t->sp - 1]; if (r.k != E_HOME) { const i32 h = e->home; const u8 v0 = e->v; Class *c0 = e->c; if (r.v != v0) { r.home = h; coerce(t, &r, m->ret); } r.home = h; if (!r.c || r.c != c0) { if (!r.exact) r.c = c0; } r.size = e->size; *e = r; } else { e->ins = r.ins; } }
                 return;
             }
-            t->n = n0; t->top = top1;
+            t->n = n0; t->top = top1; if (m->crawls) { t->cx->m->crawls = 1; if (t->cx->inl) { t->abort_inline = true; return; } }
         }
         (void)nullck;
     }
@@ -499,7 +500,8 @@ static void do_call(Tr *t, Method *m, bool virt, Class *constr) {
     else { if (base + 8 > t->max) t->max = base + 8; emit(t, op, base, base, b, p); }
 }
 static void do_newobj(Tr *t, Method *m) {
-    Class *c = m->cls; mth_sig(m); cls_layout(c); cls_vtable(c); if (bad(t)) return; if (m->vararg) clr_unsupported("hàm tạo vararg của %s", c->name);
+    Class *c = m->cls; mth_sig(m); cls_layout(c); cls_vtable(c); if (unlikely((c->gdef ? c->gdef : c)->lack != NULL)) { extern void cls_ready(Class *); cls_ready(c); } if (bad(t)) return; if (m->vararg) clr_unsupported("hàm tạo vararg của %s", c->name);
+    if (crawl_name(m)) { m->crawls = t->cx->m->crawls = 1; if (t->cx->inl) { t->abort_inline = true; return; } }
     const u32 n = m->nparams; Ent args[260]; if (n > 256 || t->sp < n) { t->fail = true; return; }
     for (u32 i = n; i--;) { args[i] = pop(t); }
     for (u32 i = n; i--;) coerce(t, &args[i], m->params[i]);
@@ -778,19 +780,18 @@ static __attribute__((noinline)) bool translate_body(Tr *t, Ctx *cx, Body *body)
         case 0x27: { Method *m = mth_token(cx->im, R32(p + 1), &cx->g, NULL); if (!m || bad(t)) { t->fail = true; return false; } mth_sig(m); if (cx->ncl || cx->m->iflags & MI_SYNC) goto invalid; emit(t, OP_TAIL, 0, 0, OP_CALL, NULL); emit(t, OP_CALL, 0, 0, 0, m); dead = true; t->sp = cx->base_n; break; }
         case 0x28: case 0x6f: { // call, callvirt
             Method *m = mth_token(cx->im, R32(p + 1), &cx->g, NULL); if (!m || bad(t)) { t->fail = true; return false; }
-            if (!may_call(t, cx->m, cx->im, m)) return false;
             if (o == 0x28 && !constr && (m->flags & M_ABSTRACT)) { clr_type_error("System", "BadImageFormatException", "Bad IL format."); t->fail = true; return false; }
             mth_sig(m); if (m->vararg) { if (m->is_pinvoke) m = va_pinvoke(t, m, cx->im, R32(p + 1), &cx->g); else va_pack(t, cx->im, R32(p + 1), &cx->g); if (t->fail) return false; }
-            do_call(t, m, o == 0x6f && m->hasthis, constr); constr = NULL; break;
+            access_check(t, m, NULL); do_call(t, m, o == 0x6f && m->hasthis, constr); constr = NULL; break;
         }
         case 0x29: { // calli
             const u8 *s = cx->im->dyn ? dyn_sig(cx->im, R32(p + 1)) : md_blob(cx->im, md(cx->im, T_SIGNATURE, R32(p + 1) & 0xffffff, 0), NULL); if (!s) goto invalid; Method *m = perm(sizeof *m); m->cls = K.object; m->name = "calli"; m->im = cx->im; m->sig = s; m->hasthis = (*s & 0x20) != 0 && !(*s & 0x40);
             m->gargs = cx->g.m; m->ngargs = cx->g.nm; if (cx->g.nc) { Class *q = perm(sizeof *q); *q = *K.object; q->gargs = cx->g.c; q->ngargs = cx->g.nc; m->cls = q; }
             mth_sig(m); if (bad(t)) return false;
             if ((*s & 0xf) != 0) { m->is_pinvoke = true; m->flags |= M_STATIC; }
-            Ent f = pop(t); const u32 n = m->nparams + m->hasthis; Ent a[260]; if (n > 256) goto invalid; for (u32 k = n; k--;) { a[k] = pop(t); if (!m->hasthis || k) coerce(t, &a[k], m->params[k - m->hasthis]); }
+            bool tail = t->tail && !m->is_pinvoke; t->tail = false; Ent f = pop(t); const u32 n = m->nparams + m->hasthis; Ent a[260]; if (n > 256) goto invalid; for (u32 k = n; k--;) { a[k] = pop(t); if (!m->hasthis || k) coerce(t, &a[k], m->params[k - m->hasthis]); }
             flush_vol(t); const i32 base = t->top; const i32 end = n ? a[n - 1].home + a[n - 1].size : base; put(t, &f, end); if (end + 8 > t->max) t->max = end + 8;
-            set_args(t, a, n, 0); const i32 d = m->ret->st != S_VOID ? push(t, m->ret) : base; if (base + 8 > t->max) t->max = base + 8; emit(t, OP_CALLPTR, d, base, end, m); break;
+            for (u32 k = 0; k < n; k++) if (a[k].k == E_ADDR) tail = false; set_args(t, a, n, 0); if (tail) emit(t, OP_TAIL, 0, base, OP_CALLPTR, NULL); const i32 d = m->ret->st != S_VOID ? push(t, m->ret) : base; if (base + 8 > t->max) t->max = base + 8; emit(t, OP_CALLPTR, d, base, end, m); break;
         }
         case 0x2a: { // ret
             Class *rt = cx->m->ret;
@@ -849,7 +850,7 @@ static __attribute__((noinline)) bool translate_body(Tr *t, Ctx *cx, Body *body)
             const u32 off = R32(p + 1) & 0xffffff; const u8 *q = cx->im->us + off; const u32 n = sig_u(&q) / 2;
             String *s = str_intern(t->t, str_u16(t->t, (const u16 *)q, (i32)n), true); push_c8(t, (i64)s, V_REF, K.string); t->st[t->sp - 1].exact = 1; break;
         }
-        case 0x73: { Method *m = mth_token(cx->im, R32(p + 1), &cx->g, NULL); if (!m || bad(t)) { t->fail = true; return false; } if (!may_call(t, cx->m, cx->im, m)) return false; do_newobj(t, m); break; }
+        case 0x73: { Method *m = mth_token(cx->im, R32(p + 1), &cx->g, NULL); if (!m || bad(t)) { t->fail = true; return false; } access_check(t, m, NULL); do_newobj(t, m); break; }
         case 0x74: case 0x75: { // castclass, isinst
             Class *c = cls_token(cx->im, R32(p + 1), &cx->g); if (!c || bad(t)) { t->fail = true; return false; }
             Ent a = pop(t); Class *n = cls_nullable_arg(c); cls_vtable(c); const i32 s = src(t, &a), d = push(t, K.object); t->st[t->sp - 1].c = c; emit(t, o == 0x74 ? OP_CAST : OP_ISINST, d, s, 0, cast_cache(n ? n : c)); break;
@@ -864,6 +865,7 @@ static __attribute__((noinline)) bool translate_body(Tr *t, Ctx *cx, Body *body)
         }
         case 0x8c: { // box
             Class *c = cls_token(cx->im, R32(p + 1), &cx->g); if (!c || bad(t)) { t->fail = true; return false; } if (!c->is_vt) break;
+            if (c->is_byreflike || c == K.typedref) { clr_type_error("System", "BadImageFormatException", "Cannot box IsByRefLike type '%s'.", c->name); t->fail = true; return false; }
             cls_layout(c); cls_vtable(c); cls_statics(c); Ent a = pop(t); coerce(t, &a, c);
             // box T rồi brtrue/brfalse: so null với kiểu giá trị, không cần cấp phát
             if (next < cx->size && !cx->lead[next] && !cls_nullable_arg(c) && (il[next] == 0x2c || il[next] == 0x2d || il[next] == 0x39 || il[next] == 0x3a)) { push_c8(t, 1, V_REF, NULL); break; }
@@ -871,7 +873,7 @@ static __attribute__((noinline)) bool translate_body(Tr *t, Ctx *cx, Body *body)
         }
         case 0x7a: { Ent a = pop(t); const i32 s = src(t, &a); emit(t, OP_THROW, 0, s, 0, NULL); dead = true; t->sp = cx->base_n; break; }
         case 0x7b: { // ldfld
-            Field *f = fld_token(cx->im, R32(p + 1), &cx->g); if (!f || bad(t)) { t->fail = true; return false; } Ent a = pop(t); if (t->fail) return false;
+            Field *f = fld_token(cx->im, R32(p + 1), &cx->g); if (!f || bad(t)) { t->fail = true; return false; } access_check(t, NULL, f); Ent a = pop(t); if (t->fail) return false;
             if (f->flags & F_STATIC) { push_static(t, f, false); break; }
             cls_layout(f->cls);
             if (a.v == V_VT || (a.c && a.c->is_vt && a.c == f->cls && a.v != V_I8 && a.v != V_REF)) { // trường của giá trị trên ngăn xếp
@@ -883,21 +885,21 @@ static __attribute__((noinline)) bool translate_body(Tr *t, Ctx *cx, Body *body)
             if (px_far(t, &a, f)) { px_own(t, &a); emit(t, OP_PXFLD, -1, a.home, 0, f); } load_mem(t, f->type, &a, (i32)f->offset + (f->cls->is_vt ? 0 : OBJ_HDR)); if (vol) { home(t, &t->st[t->sp - 1]); fence(t); vol = false; } break;
         }
         case 0x7c: { // ldflda
-            Field *f = fld_token(cx->im, R32(p + 1), &cx->g); if (!f || bad(t)) { t->fail = true; return false; } Ent a = pop(t); if (t->fail) return false; cls_layout(f->cls); vol = false;
+            Field *f = fld_token(cx->im, R32(p + 1), &cx->g); if (!f || bad(t)) { t->fail = true; return false; } access_check(t, NULL, f); Ent a = pop(t); if (t->fail) return false; cls_layout(f->cls); vol = false;
             if (f->flags & F_STATIC) { push_static(t, f, true); break; }
             const i32 off = (i32)f->offset + (f->cls->is_vt ? 0 : OBJ_HDR);
             if (a.k == E_ADDR) { Ent *e = push_raw(t, E_ADDR, V_I8, cls_byref(f->type), 8); e->off = a.off + off; break; }
             if (px_far(t, &a, f)) { px_own(t, &a); emit(t, OP_PXFLD, -1, a.home, 2, f); } const bool ptr = a.v == V_I8 && f->cls->is_vt; const i32 s = src(t, &a), d = pushv(t, V_I8); t->st[t->sp - 1].c = cls_byref(f->type); emit(t, ptr ? OP_ADD8I : OP_LDFLDA, d, s, off, NULL); break;
         }
         case 0x7d: { // stfld
-            Field *f = fld_token(cx->im, R32(p + 1), &cx->g); if (!f || bad(t)) { t->fail = true; return false; } Ent v = pop(t), a = pop(t); if (t->fail) return false; cls_layout(f->cls);
+            Field *f = fld_token(cx->im, R32(p + 1), &cx->g); if (!f || bad(t)) { t->fail = true; return false; } access_check(t, NULL, f); Ent v = pop(t), a = pop(t); if (t->fail) return false; cls_layout(f->cls);
             if (f->flags & F_STATIC) { t->st[t->sp] = a; goto store_static; store_static:; cinit(t, f->cls); if (dom_neutral(f->cls)) clr_unsupported("stfld trên trường tĩnh"); void *at = static_addr(t->t, f); coerce(t, &v, f->type); emit(t, op_sts[f->type->st], 0, src(t, &v), (i32)f->type->vsize, at); break; }
             i32 far = -1; if (px_far(t, &a, f)) { px_own(t, &a); far = v.home + (i32)slot_size(f->type) + 16; if (far + 8 > t->max) t->max = far + 8; emit(t, OP_PXFLD, far, a.home, 1, f); }
             if (vol) fence(t); store_mem(t, f->type, &a, (i32)f->offset + (f->cls->is_vt ? 0 : OBJ_HDR), &v); if (far >= 0) emit(t, OP_PXFST, 0, a.home, far, f); if (vol) { fence(t); vol = false; } break;
         }
-        case 0x7e: case 0x7f: { Field *f = fld_token(cx->im, R32(p + 1), &cx->g); if (!f || bad(t)) { t->fail = true; return false; } push_static(t, f, o == 0x7f); if (vol && o == 0x7e) fence(t); vol = false; if (bad(t)) return false; break; }
+        case 0x7e: case 0x7f: { Field *f = fld_token(cx->im, R32(p + 1), &cx->g); if (!f || bad(t)) { t->fail = true; return false; } access_check(t, NULL, f); push_static(t, f, o == 0x7f); if (vol && o == 0x7e) fence(t); vol = false; if (bad(t)) return false; break; }
         case 0x80: { // stsfld
-            Field *f = fld_token(cx->im, R32(p + 1), &cx->g); if (!f || bad(t)) { t->fail = true; return false; } Ent v = pop(t); if (t->fail) return false; cls_statics(f->cls); cls_layout(f->type); coerce(t, &v, f->type); if (bad(t)) return false;
+            Field *f = fld_token(cx->im, R32(p + 1), &cx->g); if (!f || bad(t)) { t->fail = true; return false; } access_check(t, NULL, f); Ent v = pop(t); if (t->fail) return false; cls_statics(f->cls); cls_layout(f->type); coerce(t, &v, f->type); if (bad(t)) return false;
             // cinit có thể chạy mã tuỳ ý: giá trị đang chờ phải nằm yên
             if (need_init(f->cls) && v.vol) home(t, &v);
             cinit(t, f->cls);
@@ -934,13 +936,13 @@ static __attribute__((noinline)) bool translate_body(Tr *t, Ctx *cx, Body *body)
             if (!c) goto invalid; t->sp = cx->base_n; emit(t, OP_ENDFIN, 0, c->slot, 0, NULL); dead = true; break;
         }
         case 0xdd: case 0xde: leave(t, cx, i, next + (o == 0xdd ? R32(p + 1) : (u32)(i32)(i8)p[1])); dead = true; break;
-        case 0x100: { if (!cx->m->vararg) goto invalid; const i32 d = push(t, cls_get("System", "RuntimeArgumentHandle")); emit(t, OP_MOV8, d, (i32)cx->m->argsize - 8, 0, NULL); break; }
+        case 0x100: { if (!cx->m->vararg) goto invalid; Class *const hc = cls_get("System", "RuntimeArgumentHandle"); cls_layout(hc); const i32 d = push(t, hc); emit(t, OP_MOV8, d, (i32)cx->m->argsize - 8, 0, NULL); break; }
         case 0x101: compare(t, C_EQ); break; case 0x102: compare(t, C_GT); break; case 0x103: compare(t, C_GTU); break; case 0x104: compare(t, C_LT); break; case 0x105: compare(t, C_LTU); break;
-        case 0x106: { Method *m = mth_token(cx->im, R32(p + 2), &cx->g, NULL); if (!m || bad(t)) { t->fail = true; return false; } if (!may_call(t, cx->m, cx->im, m)) return false; mth_sig(m); if (!m->cls->before_field_init && (m->flags & M_STATIC)) cinit(t, m->cls); push_c8(t, (i64)m, V_I8, K.i); break; }
-        case 0x107: { Method *m = mth_token(cx->im, R32(p + 2), &cx->g, NULL); if (!m || bad(t)) { t->fail = true; return false; } mth_sig(m); cls_vtable(m->cls); Ent a = pop(t); const i32 s = src(t, &a), d = pushv(t, V_I8); emit(t, OP_LDFTNV, d, s, 0, m); break; }
+        case 0x106: { Method *m = mth_token(cx->im, R32(p + 2), &cx->g, NULL); if (!m || bad(t)) { t->fail = true; return false; } mth_sig(m); access_check(t, m, NULL); if (!m->cls->before_field_init && (m->flags & M_STATIC)) cinit(t, m->cls); push_c8(t, (i64)m, V_I8, K.i); break; }
+        case 0x107: { Method *m = mth_token(cx->im, R32(p + 2), &cx->g, NULL); if (!m || bad(t)) { t->fail = true; return false; } mth_sig(m); cls_vtable(m->cls); access_check(t, m, NULL); Ent a = pop(t); const i32 s = src(t, &a), d = pushv(t, V_I8); emit(t, OP_LDFTNV, d, s, 0, m); break; }
         case 0x10f: { Ent a = pop(t); if (a.v == V_I4) as_v(t, &a, V_I8); const i32 s = src(t, &a), d = pushv(t, V_I8); emit(t, OP_LOCALLOC, d, s, 0, NULL); break; }
         case 0x111: { Ent a = pop(t); as_v(t, &a, V_I4); const i32 s = src(t, &a); emit(t, OP_ENDFILTER, 0, s, 0, NULL); dead = true; t->sp = cx->base_n; break; }
-        case 0x114: t->tail = !cx->inl && !cx->ncl && !(cx->m->iflags & MI_SYNC) && next + 5 < cx->size && (il[next] == 0x28 || il[next] == 0x6f) && il[next + 5] == 0x2a; break;
+        case 0x114: t->tail = !cx->inl && !cx->ncl && !(cx->m->iflags & MI_SYNC) && next + 5 < cx->size && (il[next] == 0x28 || il[next] == 0x6f || il[next] == 0x29) && il[next + 5] == 0x2a; break;
         case 0x112: case 0x119: break; // unaligned., tail., no.
         case 0x113: vol = true; i = next; continue;
         case 0x115: { Class *c = cls_token(cx->im, R32(p + 2), &cx->g); if (!c || bad(t)) { t->fail = true; return false; } cls_layout(c); Ent a = pop(t); const i32 vs = (i32)c->vsize;

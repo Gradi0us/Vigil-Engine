@@ -1,0 +1,9 @@
+[]
+Int32=1 Int64=2 Int16=-3 Byte=250 SByte=-7 Char=c Boolean=True Single=1.5 Double=2.25 String=chuoi Object=null Decimal=12.5 DayOfWeek=Friday 
+dau P3(1,1099511627776,x) P3=P3(7,-1,trong) String=zzzzz Int32[]=System.Int32[] 
+140
+8 900 5:9:0.5:String=q Int32=3 
+System.InvalidOperationException
+22 -12|abc|3.142|   42|ff
+T1 T2 T3 Main 4 F2
+#thoát 0

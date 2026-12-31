@@ -597,7 +597,8 @@ void ad_name0(ClrThread *t, u8 *a, void *r); void ad_name0(ClrThread *t, u8 *a, 
 static i32 data_at(Array *dom_data, String *k) { if (dom_data) for (i32 i = 0; i < dom_data->len; i += 2) { String *s = ARR(dom_data, String *)[i]; if (s && s->len == k->len && !memcmp(s->ch, k->ch, 2 * (size_t)k->len)) return i; } return -1; }
 IC(ad_get) { String *k = A(String *, 1); if (!k) throw_argnull(t, "name"); char *n = str_c(k); Object *v = NULL; Dom *const d = ad_dom(A(Object *, 0)); Array *const da = d ? d->data : dom_data; const i32 i = data_at(da, k); if (i >= 0) v = ARR(da, Object *)[i + 1]; else if (d && (!strcmp(n, "APPBASE") || !strcmp(n, "APP_CONFIG_FILE")) && d->setup) v = FLD(d->setup, fld_off(d->setup->cls, n[3] == 'B' ? "application_base" : "configuration_file"), Object *); else if (!strcmp(n, "APPBASE")) { char b[1100]; v = &str_utf8(t, exe_dir(b, sizeof b))->o; } else if (!strcmp(n, "APP_CONFIG_FILE")) { char b[1100]; snprintf(b, sizeof b, "%s.config", main_module->path); v = &str_utf8(t, b)->o; } free(n); RET(Object *, v); }
 IC(ad_set) { String *volatile k = A(String *, 1); Object *volatile v = A(Object *, 2); Dom *const d = ad_dom(A(Object *, 0)); Array **const p = d ? &d->data : &dom_data; if (!k) throw_argnull(t, "name"); i32 i = data_at(*p, k); if (i < 0) { const i32 n = *p ? (*p)->len : 0; Array *x = arr_new(t, K.a_object, n + 2); if (n) memcpy(x->data, (*p)->data, 8 * (size_t)n); static bool on; if (!d && !on) { on = true; gc_root(&dom_data); } *p = x; i = n; ARR(x, String *)[i] = k; } ARR(*p, Object *)[i + 1] = v; }
-static bool raise_event(ClrThread *t, const char *field, Object *arg) { Object *d = FLD(domain, fld_off(K.appdomain, field), Object *); if (!d) return false; cls_members(d->cls); Object *x = clr_invoke_catch(t, d->cls->invoke, (u64[]){ (u64)d, (u64)domain, (u64)arg }, NULL); (void)x; return true; }
+static bool raise_on(ClrThread *t, Object *ad, const char *field, Object *arg) { Object *d = ad ? FLD(ad, fld_off(K.appdomain, field), Object *) : NULL; if (!d) return false; cls_members(d->cls); Object *x = clr_invoke_catch(t, d->cls->invoke, (u64[]){ (u64)d, (u64)ad, (u64)arg }, NULL); (void)x; return true; }
+static bool raise_event(ClrThread *t, const char *field, Object *arg) { return raise_on(t, domain, field, arg); }
 extern void clr_prof_report(void); void clr_exit(ClrThread *t, u32 code) { clr_jit_report(); clr_prof_report();
     if (!exiting) { exiting = true; exit_code = (i32)code; Class *c = cls_get("System", "EventArgs"); cls_init(t, c); raise_event(t, "ProcessExit", *(Object **)static_addr(t, cls_field(c, "Empty"))); code = (u32)exit_code; }
     fflush(stdout); process_exit(code);
@@ -607,7 +608,8 @@ void clr_unhandled(ClrThread *t, Object *exc) {
     Object *volatile x = exc; t->depth = 0;
     if (t->main && !strcmp(exc->cls->name, "ThreadAbortException")) { gc_leave(t); pthread_mutex_lock(&join_lock); while (atomic_load(&foreground) > 0) pthread_cond_wait(&join_cv, &join_lock); pthread_mutex_unlock(&join_lock); gc_enter(t); clr_exit(t, (u32)exit_code); }
     Class *ac = cls_get("System", "UnhandledExceptionEventArgs"); Object *volatile ea = obj_new(t, ac);
-    if (!clr_invoke_catch(t, cls_method(ac, ".ctor", 2), (u64[]){ (u64)ea, (u64)x, 1 }, NULL)) raise_event(t, "UnhandledException", ea);
+    if (!clr_invoke_catch(t, cls_method(ac, ".ctor", 2), (u64[]){ (u64)ea, (u64)x, 1 }, NULL)) { // domain đang chạy trước, rồi tới domain mặc định
+        Dom *const d = t->dom; if (d) raise_on(t, d->ad, "UnhandledException", ea); t->dom = NULL; raise_event(t, "UnhandledException", ea); t->dom = d; }
     u64 s = 0; Object *e = clr_invoke_catch(t, vt_find(x->cls, cls_method(K.object, "ToString", 0)), (u64[]){ (u64)x }, &s);
     char *m = e || !s ? NULL : str_c((String *)s); if (!m) { m = malloc(600); cls_fullname(x->cls, m, 600, 0); }
     con_err(t, "\nUnhandled Exception: "); con_err(t, m); con_err(t, "\n");

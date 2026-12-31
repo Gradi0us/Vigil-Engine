@@ -126,6 +126,7 @@ struct Class {
     const u8 *fnsig; Image *fnim;
     Class *px, *proxy_of; u64 *px_rc; bool px_act, shadow; u8 neu;   // lớp proxy của kiểu này; kiểu được bọc nếu đây là lớp proxy; xem clr_remote.c
     Method *ctor0, *lack; u8 *alloc_info; // lack: phương thức trừu tượng hay của giao diện mà lớp thiếu
+    const char *bad;                     // lý do kiểu không nạp được: mọi lần dùng sau đều ném TypeLoadException
 };
 typedef struct { i32 off; u32 size; } JNote;                // size > 0: biến có thể bị trỏ tới; 0: ô có trường nhỏ hơn 8 byte bị ghi riêng
 struct Ins { u32 h; i32 d, a, b; union { void *p; i64 i; double r; u64 u; float f; }; };
@@ -140,7 +141,7 @@ struct Method {
     i32 slot;
     Class *cls; const char *name;
     Image *im; u32 row; const u8 *sig;
-    Class *ret; Class **params; u16 nparams; u8 hasthis, resolved, vararg, wrap; // wrap: phương thức do bộ chạy dựng
+    Class *ret; Class **params; u16 nparams; u8 hasthis, resolved, vararg, crawls, wrap; // wrap: phương thức do bộ chạy dựng. crawls: có hỏi ngăn xếp gọi, không được chép vào nơi gọi
     Class **gargs; u32 ngargs; Method *gdef, *next_hash; bool is_open, is_icall, is_pinvoke, no_inline, trivial_ctor;
     u32 ninl; u8 inl_state, busy;
     ICall icall; void *native;           // native: kế hoạch P/Invoke
@@ -186,7 +187,7 @@ Method *itf_find(Class *c, Method *decl);
 u32 gparam_rows(Image *im, u32 owner_coded, u32 *first);
 int cls_custom_attr(Image *im, u32 coded_parent, const char *ns, const char *name); // dòng CustomAttribute, 0 nếu không có
 const char *mth_ctor_class(Image *im, u32 type_coded, const char **ns);
-bool gctx_open(const GCtx *g);
+bool gctx_open(const GCtx *g); bool acc_class(Class *from, Class *c), acc_member(Class *from, Class *owner, u32 vis); // luật truy cập: mã của lớp from có được dùng kiểu c, thành viên có mức vis (flags & 7) của owner không
 GCtx mth_ctx(Method *m); GCtx cls_ctx(Class *c);
 
 extern struct Known {

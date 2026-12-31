@@ -57,9 +57,15 @@ Class *px_class(ClrThread *t, Class *T) {
         gc_root(&p->type_obj); __atomic_store_n(&T->px, p, __ATOMIC_RELEASE);
     } UNLOCK(); return T->px;
 }
+typedef struct Rc { u64 q[6]; struct Rc *from, *kids, *sib; Class *add; } Rc; // ô _class của proxy: q[2] là lớp; mỗi lần CanCastTo nhận một kiểu nữa thì proxy chuyển sang nút con, nên lần sau khỏi hỏi lại
+static bool rc_has(Rc *k, Class *to) { for (; k; k = k->from) if (k->add == to) return true; return false; }
+static void rc_add(Object *o, Class *to) {
+    Rc **const at = &FLD(o, fld_off(tpc, "_class"), Rc *); LOCKED(); Rc *k = *at, *n = k->kids; while (n && n->add != to) n = n->sib;
+    if (!n) { n = perm(sizeof *n); memcpy(n->q, k->q, sizeof n->q); n->from = k; n->add = to; n->sib = k->kids; k->kids = n; } *at = n; UNLOCK();
+}
 bool px_has(ClrThread *t, Object *o, Class *to) { // ép kiểu proxy không thành theo lớp: hỏi IRemotingTypeInfo
-    if (to == tpc) return true; if (!FLD(o, off_custom, u8)) return false; Object *volatile rp = FLD(o, off_rp, Object *); static Class *ti; static Method *can; if (!can) { ti = cls_get("System.Runtime.Remoting", "IRemotingTypeInfo"); cls_vtable(ti); can = cls_method(ti, "CanCastTo", 2); }
-    if (!cls_isinst(((Object *)rp)->cls, ti)) return false; Object *ty = type_object(t, to); i32 ok = 0; clr_invoke(t, vt_find(((Object *)rp)->cls, can), (u64[]){ (u64)rp, (u64)ty, (u64)o }, &ok); return (ok & 0xff) != 0;
+    if (to == tpc || rc_has(FLD(o, fld_off(tpc, "_class"), Rc *), to)) return true; if (!FLD(o, off_custom, u8)) return false; Object *volatile rp = FLD(o, off_rp, Object *); static Class *ti; static Method *can; if (!can) { ti = cls_get("System.Runtime.Remoting", "IRemotingTypeInfo"); cls_vtable(ti); can = cls_method(ti, "CanCastTo", 2); }
+    if (!cls_isinst(((Object *)rp)->cls, ti)) return false; Object *volatile keep = o; Object *ty = type_object(t, to); i32 ok = 0; clr_invoke(t, vt_find(((Object *)rp)->cls, can), (u64[]){ (u64)rp, (u64)ty, (u64)keep }, &ok); if (!(ok & 0xff)) return false; if (to->is_iface) rc_add(keep, to); return true;
 }
 Object *px_new(ClrThread *t, Class *c) { // new trên lớp MarshalByRefObject: ContextBoundObject và kiểu đăng ký từ xa thì qua ActivationServices
     if (!cbo) cbo = cls_get("System", "ContextBoundObject"); if (cls_is(c, cbo) || c->px_act) {
@@ -77,7 +83,7 @@ Object *px_load(ClrThread *t, Object *o, Field *f, bool get) {
 void px_store(ClrThread *t, Object *o, Field *f, Object *tmp) { if (tmp == px_near(t, o)) return; Object *volatile p = o, *volatile v = clr_box_at(t, f->type, (u8 *)tmp + OBJ_HDR + f->offset); clr_invoke(t, cls_method(tpc, "StoreRemoteField", 3), (u64[]){ (u64)p, (u64)f->cls, (u64)f, (u64)v }, NULL); }
 IC(px_get) { // RealProxy.InternalGetTransparentProxy(className)
     Object *volatile rp = A(Object *, 0); Object *ty = FLD(rp, fld_off(((Object *)rp)->cls, "class_to_proxy"), Object *); Class *T = ty ? type_class(ty) : NULL; if (!T) throw_argnull(t, "classToProxy"); cls_layout(T); px_mode = true;
-    Class *p = px_class(t, T); Object *volatile o = obj_new(t, p); FLD(o, off_rp, Object *) = rp; if (!T->px_rc) { u64 *q = perm(48); q[2] = (u64)(T->is_iface ? mbr : T); T->px_rc = q; } FLD(o, fld_off(tpc, "_class"), u64 *) = T->px_rc; Class *ti = cls_get("System.Runtime.Remoting", "IRemotingTypeInfo"); FLD(o, off_custom, u8) = cls_isinst(((Object *)rp)->cls, ti); RET(Object *, o);
+    Class *p = px_class(t, T); Object *volatile o = obj_new(t, p); FLD(o, off_rp, Object *) = rp; if (!T->px_rc) { u64 *q = perm(sizeof(Rc)); q[2] = (u64)(T->is_iface ? mbr : T); T->px_rc = q; } FLD(o, fld_off(tpc, "_class"), u64 *) = T->px_rc; Class *ti = cls_get("System.Runtime.Remoting", "IRemotingTypeInfo"); FLD(o, off_custom, u8) = cls_isinst(((Object *)rp)->cls, ti); RET(Object *, o);
 }
 IC(px_type) { Object *o = A(Object *, 0); RET(Object *, o ? type_object(t, o->cls->proxy_of ? o->cls->proxy_of : o->cls) : NULL); }
 IC(px_is) { Object *o = A(Object *, 0); RET(i32, o && o->cls->proxy_of); }

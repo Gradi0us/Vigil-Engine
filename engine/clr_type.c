@@ -38,6 +38,9 @@ void clr_throw_type_error(ClrThread *t) {
     clr_throw_new(t, ns, name, "%s", msg);
 }
 
+static void bad_class(Class *c) { clr_type_error("System", "TypeLoadException", "%s", c->bad); }
+static void set_bad(Class *c, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void set_bad(Class *c, const char *fmt, ...) { char b[1024]; va_list v; va_start(v, fmt); vsnprintf(b, sizeof b, fmt, v); va_end(v); if (!c->bad) c->bad = perm_str(b); bad_class(c); }
 static Class *cls_new(int kind) { Class *c = perm(sizeof *c); c->kind = (u8)kind; c->sc = 0xff; return c; }
 static void set_supers(Class *c) {
     const u32 d = c->parent ? c->parent->depth : 0;
@@ -141,9 +144,11 @@ Class *cls_typedef(Image *im, u32 row) {
 // ---- thể hiện generic ----
 static Class **inst_hash; static u32 inst_cap, inst_n;
 static u32 args_hash(const void *d, Class **a, u32 n) { u64 h = (u64)d >> 4; for (u32 i = 0; i < n; i++) h = (h ^ (u64)a[i] >> 4) * 0x9e3779b97f4a7c15ull; return (u32)(h >> 32 ^ h); }
+static bool bad_garg(const Class *c) { return c->et == ET_VOID || c->kind == K_BYREF || c->is_byreflike || c->et == ET_TYPEDBYREF; } // không thể làm tham số generic
 Class *cls_inst(Class *def, Class **args, u32 n) {
     if (!def || !def->is_gdef || n != def->ngargs) { clr_type_error("System", "TypeLoadException", "Bad generic instantiation of '%s'.", def ? def->name : "?"); return NULL; }
     if (!memcmp(def->gargs, args, n * sizeof *args)) return def;
+    for (u32 i = 0; i < n; i++) if (bad_garg(args[i])) { char b[600]; clr_type_error("System", "TypeLoadException", "The generic type '%s' was used with an invalid instantiation in assembly '%s'.", cls_fullname(def, b, sizeof b, 0), def->im->name); return NULL; }
     const u32 h = args_hash(def, args, n);
     LOCKED();
     if (inst_n * 2 >= inst_cap) {
@@ -363,7 +368,7 @@ static void add_refs(u32 **v, u32 *n, u32 *cap, Class *ty, u32 at) {
 }
 static u32 *keep_refs(u32 *v, u32 n) { u32 *r = NULL; if (n) { r = perm(n * 4); memcpy(r, v, n * 4); } free(v); return r; }
 void cls_layout(Class *c) {
-    if (__atomic_load_n(&c->lv_layout, __ATOMIC_ACQUIRE) == 2) return;
+    if (__atomic_load_n(&c->lv_layout, __ATOMIC_ACQUIRE) == 2) { if (unlikely(c->bad != NULL)) bad_class(c); return; }
     LOCKED();
     if (unlikely(c->im && c->im->dyn) && c->kind <= K_INST && dyn_unmade(c->im, c->row)) { clr_type_error("System", "TypeLoadException", "Could not load type '%s' from assembly '%s'.", c->name, c->im->name); UNLOCK(); return; }
     if (c->lv_layout) { // 1: đang làm, tức là kiểu giá trị chứa chính nó
@@ -389,9 +394,10 @@ void cls_layout(Class *c) {
         else if (kind == 0x10) { // chỉ rõ từng trường
             for (u32 i = 0; i < c->nfields; i++) { Field *f = &c->fields[i]; if (f->flags & F_STATIC) continue;
                 const u32 r = md_find(c->im, T_FIELDLAYOUT, 1, f->row); const u32 at = base + (r ? md(c->im, T_FIELDLAYOUT, r, 0) : 0);
+                if (at % 8 && (f->type->st == S_REF || f->type->has_refs)) set_bad(c, "Could not load type '%s%s%s' from assembly '%s' because it contains an object field at offset %u that is incorrectly aligned or overlapped by a non-object field.", c->ns, *c->ns ? "." : "", c->name, c->im->name, at - base);
                 f->offset = at; if (at + f->type->vsize > end) end = at + f->type->vsize;
                 if (!(at % f->type->align) && f->type->align > maxal) maxal = f->type->align;
-                if (at % 8 == 0 || f->type->st != S_REF) add_refs(&refs, &nr, &cap, f->type, at); }
+                if (at % 8 == 0) add_refs(&refs, &nr, &cap, f->type, at); }
             if (pack && maxal > pack) maxal = pack;
         } else if (c->is_vt || kind == 8) { // struct, hoặc lớp ghi Sequential: đúng thứ tự khai báo, vì mã quản lý ghim đối tượng rồi ghi theo Marshal.OffsetOf
             for (u32 i = 0; i < c->nfields; i++) { Field *f = &c->fields[i]; if (f->flags & F_STATIC) continue;
@@ -454,7 +460,7 @@ u32 fld_off(Class *c, const char *name) { Field *f = cls_field(c, name); if (!f)
 
 // ---- phương thức ----
 void cls_members(Class *c) {
-    if (__atomic_load_n(&c->lv_members, __ATOMIC_ACQUIRE) & 1) return;
+    if (__atomic_load_n(&c->lv_members, __ATOMIC_ACQUIRE) & 1) { if (unlikely(c->bad != NULL)) bad_class(c); return; }
     LOCKED();
     if (!(c->lv_members & 1)) {
         if (c->kind <= K_INST && unlikely(c->im->dyn != NULL) && dyn_unmade(c->im, c->row)) { clr_type_error("System", "TypeLoadException", "Could not load type '%s' from assembly '%s'.", c->name, c->im->name); UNLOCK(); return; }
@@ -468,6 +474,7 @@ void cls_members(Class *c) {
                 else { m->iflags = (u16)md(im, T_METHOD, r, 1); m->flags = (u16)md(im, T_METHOD, r, 2); m->name = md_name(im, T_METHOD, r, 3); m->sig = md_blob(im, md(im, T_METHOD, r, 4), NULL);
                     m->is_icall = (m->iflags & MI_ICALL) != 0; m->is_pinvoke = (m->flags & M_PINVOKE) != 0; }
                 m->im = im; m->row = r; m->cls = c; m->slot = -1; m->hasthis = !(m->flags & M_STATIC); m->thisadj = c->is_vt && m->hasthis ? OBJ_HDR : 0; m->is_open = c->is_open;
+                if (c->is_vt && (m->iflags & MI_SYNC) && m->hasthis) set_bad(c, "Could not load type '%s%s%s' from assembly '%s' because the method '%s' is synchronized, which a value type does not allow.", c->ns, *c->ns ? "." : "", c->name, im->name, m->name);
                 if (m->sig[0] & 0x10) { m->gargs = make_gparams(im, r << 1 | 1, &m->ngargs, K_MVAR, m); m->is_open = true; }
                 if ((m->flags & (M_SPECIAL | M_STATIC)) == (M_SPECIAL | M_STATIC) && !strcmp(m->name, ".cctor")) c->cctor = m;
                 if (c->is_dlg && !strcmp(m->name, "Invoke")) c->invoke = m;
@@ -548,6 +555,7 @@ Method *mth_inst(Method *def, Class **args, u32 n) {
     if (def->gdef) def = def->gdef;
     if (n != def->ngargs) { clr_type_error("System", "InvalidOperationException", "Bad generic method instantiation of '%s'.", def->name); return NULL; }
     if (!memcmp(def->gargs, args, n * sizeof *args)) return def;
+    for (u32 i = 0; i < n; i++) if (bad_garg(args[i])) { clr_type_error("System", "BadImageFormatException", "The generic method '%s' was used with an invalid instantiation.", def->name); return NULL; }
     const u32 h = args_hash(def, args, n);
     LOCKED();
     if (minst_n * 2 >= minst_cap) {
@@ -589,6 +597,7 @@ Class **cls_ditfs(Class *c, u32 *n) {
 typedef struct { Class **v; u32 n, cap; } CVec;
 static bool cvec_add(CVec *s, Class *c) { for (u32 i = 0; i < s->n; i++) if (s->v[i] == c) return false; if (s->n == s->cap) { s->cap = s->cap * 2 + 8; s->v = realloc(s->v, s->cap * sizeof *s->v); } s->v[s->n++] = c; return true; }
 static void collect_itf(CVec *s, Class *i) { if (!cvec_add(s, i)) return; u32 n; Class **d = cls_ditfs(i, &n); for (u32 k = 0; k < n; k++) collect_itf(s, d[k]); }
+static Method *dim_find(Class *k, Class *it, Method *base, u32 *cnt);
 static Method *find_virtual(Class *c, Method *like, bool pub) {
     for (; c; c = c->parent) {
         cls_members(c);
@@ -597,7 +606,7 @@ static Method *find_virtual(Class *c, Method *like, bool pub) {
     return NULL;
 }
 void cls_vtable(Class *c) {
-    if (__atomic_load_n(&c->lv_vt, __ATOMIC_ACQUIRE) == 2) return;
+    if (__atomic_load_n(&c->lv_vt, __ATOMIC_ACQUIRE) == 2) { if (unlikely(c->bad != NULL)) bad_class(c); return; }
     LOCKED();
     if (c->lv_vt) { UNLOCK(); return; }
     c->lv_vt = 1;
@@ -619,6 +628,7 @@ void cls_vtable(Class *c) {
         for (u32 i = 0; i < c->nmethods; i++) c->methods[i].slot = d->methods[i].slot;
         for (u32 i = 0; i < d->nitf; i++) { c->itfs[i] = cls_inflate(d->itfs[i], &g); cls_vtable(c->itfs[i]); }
         for (u32 i = 0; i < total; i++) c->vt[i] = mth_inflate(d->vt[i], &g);
+        if (d->bad) c->bad = d->bad;
         goto done;
     }
     {
@@ -660,7 +670,8 @@ void cls_vtable(Class *c) {
                 Method *up = NULL; for (u32 q = np; q-- > 0;) if (p->itfs[q] == it) { up = p->vt[p->itf_off[q] + (u32)im->slot]; break; } // tên trùng ở lớp cha chỉ tính tới lớp đang cài giao diện này
                 if (!got && declared) { got = find_virtual(c, im, true); if (got && up && (got->cls == up->cls || !cls_is(got->cls, up->cls))) got = NULL; }
                 if (!got && up) { got = up; if (got && got->slot >= 0 && !got->cls->is_iface && (u32)got->slot < n && cls_is(c, got->cls)) { Method *v2 = c->vt[got->slot]; if (v2) got = v2; } }
-                c->vt[c->itf_off[i] + (u32)im->slot] = got; if (!got && (im->flags & M_ABSTRACT) && !c->lack) c->lack = im;
+                c->vt[c->itf_off[i] + (u32)im->slot] = got; u32 cnt = 0; // thân mặc định trong giao diện, kể cả bản bị trừu tượng lại, thì không tính là thiếu
+                if (!got && (im->flags & (M_ABSTRACT | M_FINAL)) == M_ABSTRACT && !c->lack && !dim_find(c, it, im, &cnt) && !cnt) c->lack = im;
             }
         }
         for (u32 i = 0; i < n && !c->lack; i++) if (c->vt[i] && (c->vt[i]->flags & M_ABSTRACT)) c->lack = c->vt[i];
@@ -670,6 +681,40 @@ done:
     __atomic_store_n(&c->lv_vt, 2, __ATOMIC_RELEASE);
     UNLOCK();
 }
+
+// ---- luật truy cập ----
+static bool friend_of(Image *im, Image *who) { // [assembly: InternalsVisibleTo("who")]
+    static struct { Image *a, *b; bool ok; } memo[256]; const u32 h = (u32)(((u64)im >> 5 ^ (u64)who >> 9) & 255); LOCKED();
+    if (memo[h].a == im && memo[h].b == who) { const bool ok = memo[h].ok; UNLOCK(); return ok; }
+    bool ok = false; const u32 par = 1 << 5 | 14; u32 r = im->t[T_CUSTOMATTR].rows ? md_find(im, T_CUSTOMATTR, 0, par) : 0;
+    for (; r && !ok && r <= im->t[T_CUSTOMATTR].rows && md(im, T_CUSTOMATTR, r, 0) == par; r++) {
+        const char *ns, *n = mth_ctor_class(im, md(im, T_CUSTOMATTR, r, 1), &ns); if (strcmp(n, "InternalsVisibleToAttribute")) continue;
+        u32 len; const u8 *p = md_blob(im, md(im, T_CUSTOMATTR, r, 2), &len); if (len < 4 || p[2] == 0xff) continue; p += 2; u32 k = sig_u(&p), e = 0; while (e < k && p[e] != ',') e++; while (e && p[e - 1] == ' ') e--;
+        ok = strlen(who->name) == e && !strncasecmp((const char *)p, who->name, e);
+    }
+    memo[h].a = im; memo[h].b = who; memo[h].ok = ok; UNLOCK(); return ok;
+}
+static bool same_def(const Class *a, const Class *b) { return a->im == b->im && a->row == b->row; }
+static bool same_asm(Class *from, Class *c) { return from->im == c->im || (from->im->dyn && c->im->dyn && from->im->asm_obj == c->im->asm_obj) || friend_of(c->im, from->im); }
+static bool family(Class *from, Class *owner) {
+    for (Class *k = from; k; k = k->nest) { for (Class *q = k; q; q = q->parent) if (same_def(q, owner)) return true; if (owner->is_iface) { cls_vtable(k); for (u32 i = 0; i < k->nitf; i++) if (same_def(k->itfs[i], owner)) return true; } }
+    return false;
+}
+static bool acc_level(Class *from, Class *owner, u32 vis) { // 1 private, 2 fam và asm, 3 asm, 4 fam, 5 fam hoặc asm, 6 public
+    switch (vis) {
+    case 6: return true; case 5: return same_asm(from, owner) || family(from, owner); case 4: return family(from, owner); case 3: return same_asm(from, owner); case 2: return same_asm(from, owner) && family(from, owner);
+    case 1: for (Class *k = from; k; k = k->nest) if (same_def(k, owner)) return true; return false;
+    }
+    return from->im == owner->im; // không có tên để gọi từ ngoài
+}
+bool acc_class(Class *from, Class *c) {
+    while (c->kind >= K_SZARRAY && c->kind <= K_BYREF) c = c->elem;
+    if (c->kind > K_INST) return true;
+    static const u8 lv[8] = { 0, 0, 6, 1, 4, 3, 2, 5 }; const u32 v = c->flags & 7; // TypeAttributes: nested public, private, family, assembly, famandassem, famorassem
+    if (!c->nest) return v == 1 || same_asm(from, c);
+    return acc_level(from, c->nest, lv[v]) && acc_class(from, c->nest);
+}
+bool acc_member(Class *from, Class *owner, u32 vis) { return owner->kind > K_INST || (acc_level(from, owner, vis) && acc_class(from, owner)); }
 
 // ---- quan hệ kiểu ----
 static Class *arr_reduce(Class *e) { // kiểu ô mảng thu gọn: enum -> kiểu nền, không dấu -> có dấu
@@ -738,18 +783,19 @@ static Method *arr_method(Class *arr, Method *decl) { // giao diện generic c�
     if (!m) { snprintf(n, sizeof n, "InternalArray__%s", decl->name); for (u32 i = 0; i < K.array->nmethods && !m; i++) if (!strcmp(K.array->methods[i].name, n)) m = &K.array->methods[i]; }
     return m && m->ngargs ? mth_inst(m, decl->cls->gargs, 1) : m;
 }
-static Method *dim_find(Class *k, Class *it, Method *base) { // thân mặc định trong giao diện: lấy bản của giao diện cụ thể nhất
+static Method *dim_find(Class *k, Class *it, Method *base, u32 *cnt) { // thân mặc định trong giao diện: lấy bản của giao diện cụ thể nhất. cnt: số bản thấy được
     Method *m[32]; Class *w[32]; u32 n = 0;
     for (u32 i = 0; i < k->nitf && n < 32; i++) {
-        Class *j = k->itfs[i]; Method *b = NULL; if (!j->im) continue; cls_members(j); const bool same = j == it || variant_ok(it, j);
-        if (same && !(base->flags & M_ABSTRACT)) b = j == it ? base : &j->methods[base - it->methods];
+        Class *j = k->itfs[i]; Method *b = NULL; if (!j->im) continue; cls_members(j);
+        if (j == it && !(base->flags & M_ABSTRACT)) b = base;
         const u32 row = j->row; u32 mi = j->im->t[T_METHODIMPL].rows ? md_find(j->im, T_METHODIMPL, 0, row) : 0; const GCtx g = cls_ctx(j);
         for (; mi && mi <= j->im->t[T_METHODIMPL].rows && md(j->im, T_METHODIMPL, mi, 0) == row; mi++) {
             const u32 bt = md(j->im, T_METHODIMPL, mi, 1), dt = md(j->im, T_METHODIMPL, mi, 2); Method *d = mth_token(j->im, (dt & 1 ? T_MEMBERREF : T_METHOD) << 24 | dt >> 1, &g, NULL);
-            if (d && (d == base || (d->cls != it && d->row == base->row && d->im == base->im && variant_ok(it, d->cls)))) b = mth_token(j->im, (bt & 1 ? T_MEMBERREF : T_METHOD) << 24 | bt >> 1, &g, NULL);
+            if (d == base) b = mth_token(j->im, (bt & 1 ? T_MEMBERREF : T_METHOD) << 24 | bt >> 1, &g, NULL);
         }
         if (b) { m[n] = b; w[n++] = j; }
     }
+    if (cnt) *cnt = n;
     for (u32 i = 0; i < n; i++) { bool best = true; for (u32 q = 0; q < n && best; q++) if (q != i && !cls_isinst(w[i], w[q])) best = false; if (best) return m[i]->flags & M_ABSTRACT ? NULL : m[i]; }
     return NULL;
 }
@@ -758,8 +804,8 @@ Method *itf_find(Class *c, Method *decl) {
     cls_vtable(c); cls_vtable(it); const u32 slot = (u32)base->slot; Class *k = c;
     if (c->kind == K_SZARRAY || c->kind == K_MDARRAY) { if (c->kind == K_SZARRAY && it->gdef && arr_itf(it->gdef)) return arr_method(c, decl); k = K.array; cls_vtable(k); }
     for (u32 i = k->nitf; i-- > 0;) if (k->itfs[i] == it) { m = k->vt[k->itf_off[i] + slot]; break; }
-    if (!m && it->gdef) for (u32 i = 0; i < k->nitf; i++) if (variant_ok(it, k->itfs[i])) { m = k->vt[k->itf_off[i] + slot]; break; }
-    if (!m) m = dim_find(k, it, base);
+    u32 cnt = 0; if (!m) m = dim_find(k, it, base, &cnt); // lượt một: đúng giao diện này
+    if (!m && !cnt && it->gdef) for (u32 i = 0; i < k->nitf && !m && !cnt; i++) if (k->itfs[i] != it && variant_ok(it, k->itfs[i])) { m = k->vt[k->itf_off[i] + slot]; if (!m) m = dim_find(k, k->itfs[i], &k->itfs[i]->methods[base - it->methods], &cnt); } // lượt hai: giao diện hiệp biến đầu tiên theo thứ tự khai báo
     if (m && decl->gdef) { const bool px = c->proxy_of && m->native && m->is_icall; m = mth_inst(px ? m->native : m, decl->gargs, decl->ngargs); if (px && m) m = px_method(m); } // proxy: khởi tạo phương thức gốc rồi mới bọc
     if (!m && c->proxy_of) return px_method(decl);
     if (!m && cls_is_com(c) && !decl->gdef) return com_method(decl);

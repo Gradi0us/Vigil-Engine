@@ -147,9 +147,11 @@ Method *dyn_method(Image *im, u32 tok, const GCtx *g); Method *dyn_method(Image 
 Field *dyn_field(Image *im, u32 tok, const GCtx *g); Field *dyn_field(Image *im, u32 tok, const GCtx *g) { Ent *e; Object *o = dyn_obj(im, tok, &e); if (!o) { clr_type_error("System", "BadImageFormatException", "Bad field token 0x%08x.", tok); return NULL; } Field *f = obj_field(clr_self, im, o, g, false); if (f) args_made(f->cls); return f; }
 String *dyn_string(Image *im, u32 tok); String *dyn_string(Image *im, u32 tok) { Ent *e; Object *o = dyn_obj(im, tok, &e); return o && o->cls == K.string ? (String *)o : NULL; }
 int dyn_kind(Image *im, u32 tok); int dyn_kind(Image *im, u32 tok) { Ent *e; Object *o = dyn_obj(im, tok, &e); if (e && e->res) return DT; if (!o) return 0; if (cls_is(o->cls, K.type)) return DT; static Class *f; if (!f) f = cls_get("System.Reflection", "FieldInfo"); return cls_is(o->cls, f) ? DF : DM; }
+static void mods(ClrThread *t, Image *im, Buf *b, Array *req, Array *opt); static Array *jag(Array *v, i32 i);
 static void sig_blob(ClrThread *t, Buf *b, Object *h) { // SignatureHelper
+    Array *const rq = OF(h, "modreqs", Array *), *const op = OF(h, "modopts", Array *); Object *const mb = OF(h, "module", Object *);
     const i32 k = OF(h, "type", i32); Array *a = OF(h, "arguments", Array *); const u32 n = a ? (u32)a->len : 0; if (k == 1) { b1(b, 7); bu(b, n); } else if (k == 0) b1(b, 6); else { const u32 cc = OF(h, "callConv", u32), un = OF(h, "unmanagedCallConv", u32); b1(b, (cc & 0x20 ? 0x20 : 0) | (cc & 0x40 ? 0x40 : 0) | (un ? un - 1 ? un : 1 : (cc & 3) == 2 ? 5 : 0)); bu(b, n); enc_type(t, b, OF(h, "returnType", Object *)); }
-    for (u32 i = 0; i < n; i++) enc_type(t, b, ARR(a, Object *)[i]);
+    for (u32 i = 0; i < n; i++) { if (rq || op) { if (!mb) clr_unsupported("SignatureHelper có modreq/modopt mà không gắn với module"); mods(t, mod_image(mb), b, jag(rq, (i32)i), jag(op, (i32)i)); } enc_type(t, b, ARR(a, Object *)[i]); }
 }
 const u8 *dyn_sig(Image *im, u32 tok); const u8 *dyn_sig(Image *im, u32 tok) { // chữ ký của calli
     Ent *e; Object *o = dyn_obj(im, tok, &e); if (!o) return NULL; Buf b = { 0 }; if (o->cls == K.a_u1) { Array *v = (Array *)o; bn(&b, v->data, (u32)v->len); } else sig_blob(clr_self, &b, o); u8 *p = perm(b.n + 1); memcpy(p, b.p, b.n); free(b.p); return p;
@@ -355,7 +357,7 @@ static u32 sv_mtok(Sv *S, u32 tok) { if (tok >> 24 == T_METHOD && !(tok & DYN) &
     b1(&b, cc); bu(&b, n + x); bn(&b, p, (u32)(a.n - (p - a.p))); b1(&b, ET_SENTINEL); for (u32 i = 0; i < x; i++) sv_sig(S, &b, S->im, &va); free(a.p); const u32 par = sv_parent(S, m->cls); return 0x0a000000u | SROW(T_MEMBERREF, par, sv_str(S, m->name), sv_bufblob(S, &b)); }
 static u32 sv_token(Sv *S, u32 tok, u32 op) {
     static const u8 tt[3] = { T_TYPEDEF, T_TYPEREF, T_TYPESPEC }; const u32 tb = tok >> 24; Image *im = S->im; if (tb == 0x70) { String *s = dyn_string(im, tok); return s ? sv_us(S, s) : tok; }
-    if (op == 0x29) { const u8 *q = dyn_sig(im, tok); if (!q) return tok; return 0x11000000u | SROW(T_SIGNATURE, sv_sigblob(S, im, q)); }
+    if (op == 0x29 || ({ Ent *e; Object *o = dyn_obj(im, tok, &e); o && is_a(o, "SignatureHelper"); })) { const u8 *q = dyn_sig(im, tok); if (!q) return tok; return 0x11000000u | SROW(T_SIGNATURE, sv_sigblob(S, im, q)); }
     if (!(tok & DYN) && !ent_get(im, tok)) { if (tb == T_METHOD) return 0x06000000u | S->mm[tok & 0xffffff]; if (tb == T_FIELD) return 0x04000000u | S->fm[tok & 0xffffff]; return tok; }
     const int k = dyn_kind(im, tok); if (k == DT) { Class *c = dyn_class(im, tok, NULL); te(S->t); const u32 v = sv_coded(S, c, op == 0xd0); return (u32)tt[v & 3] << 24 | v >> 2; }
     if (k == DF) { Field *f = dyn_field(im, tok, NULL); te(S->t); return sv_field(S, f); } return sv_mtok(S, tok);

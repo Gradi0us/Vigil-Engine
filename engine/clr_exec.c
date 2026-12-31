@@ -59,7 +59,7 @@ void cls_ready(Class *c); void cls_ready(Class *c) { // sẵn sàng để tạo 
 }
 extern void gc_finalizable(Object *o);
 Object *obj_new(ClrThread *t, Class *c) {
-    if (unlikely(!c->alloc_info)) cls_ready(c);
+    if (unlikely(!c->alloc_info)) { cls_ready(c); if (clr_pending_type_error()) clr_throw_type_error(t); }
     Object *o = c->sc != 0xff ? gc_alloc(t, c, c->size, c->sc) : gc_alloc_slow(t, c, c->size);
     if (unlikely(c->has_final)) gc_finalizable(o);
     return o;
@@ -104,6 +104,11 @@ static __attribute__((noinline)) u8 *new_array(ClrThread *t, Class *c, i64 n) { 
 static __attribute__((noinline)) void bad_call(ClrThread *t, Method *m) {
     char b[600]; if (m->is_icall || (m->iflags & 3)) clr_unsupported("hàm nội bộ %s", mth_signame(m, b, sizeof b));
     clr_throw_new(t, "System", "EntryPointNotFoundException", "Entry point was not found.");
+}
+static __attribute__((noinline)) void no_access(ClrThread *t, void **v) { // v: phương thức đang chạy, phương thức hoặc trường bị cấm
+    char a[1000], b[1000]; mth_signame(v[0], a, sizeof a); if (v[1]) mth_signame(v[1], b, sizeof b); else { const Field *f = v[2]; cls_fullname(f->cls, b, 500, 0); const size_t n = strlen(b); snprintf(b + n, sizeof b - n, "::%s", f->name); }
+    for (int i = 0; i < 2; i++) { char *s = i ? b : a, *q = strstr(s, "::"); if (q) { memmove(q + 1, q + 2, strlen(q + 1)); *q = '.'; } }
+    clr_throw_new(t, "System", v[1] ? "MethodAccessException" : "FieldAccessException", "Attempt by method '%s' to access %s '%s' failed.", a, v[1] ? "method" : "field", b);
 }
 static u8 *md_elem(ClrThread *t, Method *m, u8 *a) { // địa chỉ ô của mảng nhiều chiều
     Array *r = *(Array **)a; if (!r) throw_nre(t);
@@ -299,6 +304,7 @@ void clr_interp(ClrThread *t, Frame *unused) {
     OP(ENDFIN): { Ins *const to = S(Ins *, ip->a); if (likely(to)) { ip = to; GO; } SAVE; extern _Noreturn void unwind_resume(ClrThread *, u64 *); unwind_resume(t, &S(u64, ip->a)); }
     OP(ENDFILTER): { const u32 v = S(u32, ip->a); fr--; t->fr = fr; ip = fr->ip; fp = fr->fp; S(u64, 0) = v; NEXT; }
     OP(SYNCENTER): SAVE; sync_obj(t, ip->p, fp, true); NEXT; OP(SYNCEXIT): SAVE; sync_obj(t, ip->p, fp, false); NEXT;
+    OP(NOACC): SAVE; no_access(t, ip->p); NEXT;
     OP(BADCALL): SAVE; bad_call(t, ip->p); NEXT;
     OP(MKREF): { u8 *const p = S(u8 *, ip->a); const i32 d = ip->d; Class *const c = ip->p; SAVE; Object *ty = type_object(t, c); memset(fp + d, 0, K.typedref->vsize); S(Class *, d + (i32)cls_field(K.typedref, "type")->offset) = c; S(u8 *, d + (i32)cls_field(K.typedref, "Value")->offset) = p; S(Class *, d + (i32)cls_field(K.typedref, "Type")->offset) = c; (void)ty; NEXT; }
     OP(REFANYV): { Class *const c = S(Class *, ip->a + (i32)cls_field(K.typedref, "type")->offset); if (c != ip->p) { SAVE; clr_throw_new(t, "System", "InvalidCastException", NULL); } S(u8 *, ip->d) = S(u8 *, ip->a + (i32)cls_field(K.typedref, "Value")->offset); NEXT; }
@@ -313,7 +319,8 @@ void clr_interp(ClrThread *t, Frame *unused) {
     OP(HOT): { if (unlikely(atomic_load_explicit(&t->pend, memory_order_relaxed))) { SAVE; clr_pend(t); } Method *const m = fr->m; if (unlikely(++m->hot >= (u32)ip->a) && clr_jit_on && !m->jbad && !m->jcode) { LOCKED(); const bool ok = clr_jit_compile(m); UNLOCK(); if (ok) GO; } NEXT; }
     OP(TAIL): { // gọi đuôi: chép tham số về đầu khung rồi thay khung. a: chỗ tham số, b: op của lời gọi ngay sau
         const Ins *const q = ip + 1; u8 *const n = fp + ip->a; Method *m = q->p; SAVE;
-        if (ip->b != OP_CALL) { Object *const o = *(Object **)n; if (unlikely(!o)) NEXT; if (ip->b == OP_CALLV) m = o->cls->vt[q->b]; else if (ip->b == OP_CALLC) m = cache_find(t, q->p, o); if (ip->b != OP_CALLN) *(u64 *)n += m->thisadj; }
+        if (ip->b == OP_CALLPTR) { m = S(Method *, q->b); if (unlikely(!m)) goto nre; }
+        else if (ip->b != OP_CALL) { Object *const o = *(Object **)n; if (unlikely(!o)) NEXT; if (ip->b == OP_CALLV) m = o->cls->vt[q->b]; else if (ip->b == OP_CALLC) m = cache_find(t, q->p, o); if (ip->b != OP_CALLN) *(u64 *)n += m->thisadj; }
         if (unlikely(!m->ins)) clr_prepare(t, m); if (unlikely(fp + m->frame > send)) overflow(t);
         memmove(fp, n, m->argsize); fr->m = m; fr->asp = fr[-1].asp; ip = m->ins; SAVE; if (m->zsize) zero_area(fp + m->zoff, m->zsize); GO; }
     OP(JIT): { // chạy mã máy tới khi nó nhường: bit 0 = 1 là chạy bản gốc của Ins đó

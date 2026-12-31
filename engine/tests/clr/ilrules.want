@@ -1,0 +1,17 @@
+nested ok
+asm ok
+family ok
+before
+Attempt by method 'Program.T1()' to access method 'Hidden.Priv(System.Int32)' failed.
+Attempt by method 'Program.T2()' to access field 'Hidden.secret' failed.
+Attempt by method 'Program.T3()' to access method 'Hidden.Fam()' failed.
+System.TypeLoadException
+System.TypeLoadException
+System.TypeLoadException
+System.TypeLoadException
+System.TypeLoadException
+Child
+Hidden
+Hidden
+500000500000
+#thoát 7
