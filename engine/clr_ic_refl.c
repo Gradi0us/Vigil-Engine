@@ -99,17 +99,18 @@ IC(ty_fields) {
     if (c->kind <= K_INST) for (; c; c = c->parent) { cls_layout(c); for (u32 i = 0; i < c->nfields; i++) { Field *f = &c->fields[i]; if (!m_match(f->flags, bf, c == own) || (lt && nm && cmp_name(nm, f->name, ci))) continue; pa_add(p, f); } if (bf & BF_DECLARED) break; }
     te(t); RET(PArr *, p);
 }
+static bool acc_same(Method *a, Method *b) { if (a->slot >= 0 && a->slot == b->slot) return true; if (a->cls->gdef && b->cls->gdef && a->cls->gdef == b->cls->gdef) { a = &a->cls->gdef->methods[a - a->cls->methods]; b = &b->cls->gdef->methods[b - b->cls->methods]; } return sig_same(a, b); }
 IC(ty_props) {
     Class *c = TY(0), *own = c; const char *nm = A(char *, 1); const u32 bf = A(u32, 2), lt = A(u32, 3); PArr *p = pa_new(); const bool ci = (bf & 1) || lt == 2;
     if (c->kind <= K_MDARRAY) for (; c; c = c->parent) { Props *q = props(c); cls_vtable(c);
         for (u32 i = 0; i < q->np; i++) { Prop *x = &q->p[i]; const bool self_ = c == own; u32 fl = x->get ? x->get->flags : x->set ? x->set->flags : 0;
             const bool pub = (x->get && (x->get->flags & 7) == 6) || (x->set && (x->set->flags & 7) == 6); if (pub ? !(bf & BF_PUBLIC) : !((bf & BF_NONPUBLIC) && ((x->get && (self_ || (x->get->flags & 7) != 1)) || (x->set && (self_ || (x->set->flags & 7) != 1))))) continue;
             if (fl & M_STATIC ? !((bf & BF_STATIC) && ((bf & BF_FLATTEN) || self_)) : !(bf & BF_INSTANCE)) continue; if (lt && nm && cmp_name(nm, x->name, ci)) continue;
-            bool dup = false; Method *a1 = x->get ? x->get : x->set; for (i32 k = 0; k < p->len && !dup; k++) { Prop *y = p->data[k]; Method *b1 = x->get ? y->get : y->set; if (y->cls != c && !strcmp(y->name, x->name) && b1 && a1 && a1->slot >= 0 && a1->slot == b1->slot) dup = true; } if (!dup) pa_add(p, x); }
+            bool dup = false; for (i32 k = 0; k < p->len && !dup; k++) { Prop *y = p->data[k]; if (y->cls != c && !strcmp(y->name, x->name) && !(x->get && y->get && !acc_same(x->get, y->get)) && !(x->set && y->set && !acc_same(x->set, y->set))) dup = true; } if (!dup) pa_add(p, x); }
         if (bf & BF_DECLARED) break; }
     te(t); RET(PArr *, p);
 }
-IC(ty_events) { Class *c = TY(0); const char *nm = A(char *, 1); const u32 lt = A(u32, 2); PArr *p = pa_new(); if (c->kind <= K_INST) for (; c; c = c->parent) { Props *q = props(c); for (u32 i = 0; i < q->ne; i++) { if (lt && nm && cmp_name(nm, q->e[i].name, lt == 2)) continue; pa_add(p, &q->e[i]); } } RET(PArr *, p); }
+IC(ty_events) { Class *c = TY(0); const char *nm = A(char *, 1); const u32 lt = A(u32, 2); PArr *p = pa_new(); Class *own = c; if (c->kind <= K_INST) for (; c; c = c->parent) { Props *q = props(c); const i32 before = p->len; for (u32 i = 0; i < q->ne; i++) { if (c != own) { const Method *m = q->e[i].get ? q->e[i].get : q->e[i].set ? q->e[i].set : q->e[i].raise; if (!m || (m->flags & 7) == 1) continue; bool dup = false; for (i32 k = 0; k < before && !dup; k++) if (!strcmp(((Prop *)p->data[k])->name, q->e[i].name)) dup = true; if (dup) continue; } if (lt && nm && cmp_name(nm, q->e[i].name, lt == 2)) continue; pa_add(p, &q->e[i]); } } RET(PArr *, p); }
 IC(ty_nested) { Class *c = TY(0); const char *nm = A(char *, 1); const u32 bf = A(u32, 2), lt = A(u32, 3); PArr *p = pa_new(); if (c->kind <= K_INST) for (u32 i = 1; i <= c->im->t[T_NESTED].rows; i++) if (md(c->im, T_NESTED, i, 1) == c->row) { Class *n = cls_typedef(c->im, md(c->im, T_NESTED, i, 0)); if ((n->flags & 7) == 2 ? !(bf & BF_PUBLIC) : !(bf & BF_NONPUBLIC)) continue; if (lt && nm && cmp_name(nm, n->name, lt == 2 || (bf & 1))) continue; pa_add(p, n); } te(t); RET(PArr *, p); }
 IC(ty_ifmap) {
     Class *c = TY(0), *i = TY(1); Object **ot = A(Object **, 2), **om = A(Object **, 3); cls_vtable(c); cls_vtable(i); *ot = *om = NULL; if (!cls_isinst(c, i)) return; Class *ac = cls_array(cls_get("System.Reflection", "MethodInfo")); Array *volatile x = arr_new(t, ac, i->nmethods), *volatile y = arr_new(t, ac, i->nmethods);
@@ -165,6 +166,7 @@ static Class *find_in(Image *im, char *nm, bool ci) { // nm: phần tên tới t
     char *in = nm; while ((in = strchr(in, '+')) && in > nm && in[-1] == '\\') in++; if (in) *in++ = 0;
     char *dot = strrchr(nm, '.'); const char *ns = ""; const char *base = nm; if (dot && dot > nm) { *dot = 0; ns = nm; base = dot + 1; }
     Class *c = image_find(im, ns, base); if (!c && ci) for (u32 i = 1; i <= im->t[T_TYPEDEF].rows && !c; i++) if (!im->nest_of[i] && !strcasecmp(md_name(im, T_TYPEDEF, i, 1), base) && !strcasecmp(md_name(im, T_TYPEDEF, i, 2), ns)) c = cls_typedef(im, i);
+    if (!c && dot && dot > nm && nm[strcspn(nm, "\\")]) c = NULL;
     if (dot && dot > nm) *dot = '.';
     while (c && in) { char *nx = strchr(in, '+'); if (nx) *nx = 0; c = find_nested(c, in, ci); if (nx) *nx++ = '+'; in = nx; }
     return c;
@@ -421,13 +423,25 @@ IC(as_calling) { Frame *f = user_frame(t, 1); if (!f) f = user_frame(t, 0); RET(
 typedef struct { const char *name, *culture; const u8 *hash, *key; char token[17]; u32 halg, hlen, flags; u16 v[4], arch; } AName; _Static_assert(offsetof(AName, halg) == 52 && offsetof(AName, arch) == 72, "MonoAssemblyName");
 static void aname_fill(Image *im, AName *n) { memset(n, 0, sizeof *n); n->name = im->name; n->culture = im->culture; n->key = im->pubkey_len ? im->blob + md(im, T_ASSEMBLY, 1, 6) : NULL; if (im->has_token) for (int i = 0; i < 8; i++) sprintf(n->token + 2 * i, "%02x", im->token[i]); n->halg = 0x8004; n->flags = im->asm_flags & ~1u; memcpy(n->v, im->ver, 8); n->arch = im->pe64 ? 4 : im->cli_flags & 2 ? 2 : 1; }
 IC(an_native) { Image *im = A(Image *, 0); AName *n = perm(sizeof *n); aname_fill(im, n); RET(AName *, n); }
-IC(an_parse) {
-    const char *s = A(char *, 0); AName *n = A(AName *, 1); u8 *vd = A(u8 *, 2), *td = A(u8 *, 3); memset(n, 0, sizeof *n); *vd = *td = 0; const char *c = strchr(s, ','); size_t k = c ? (size_t)(c - s) : strlen(s); while (k && s[k - 1] == ' ') k--; while (k && *s == ' ') { s++; k--; } if (k > 1 && *s == '"' && s[k - 1] == '"') { s++; k -= 2; } if (!k) { RET(i32, 0); return; } char *nm = malloc(k + 1); memcpy(nm, s, k); nm[k] = 0; n->name = nm; n->halg = 0;
-    while (c) { c++; while (*c == ' ') c++; const char *e = strchr(c, ','); const size_t l = e ? (size_t)(e - c) : strlen(c); char f[1200]; snprintf(f, sizeof f, "%.*s", (int)l, c); size_t fl = strlen(f); while (fl && f[fl - 1] == ' ') f[--fl] = 0; char *q = strchr(f, '='); if (!q) { RET(i32, 0); return; } *q++ = 0; for (char *z = q - 2; z > f && *z == ' '; z--) *z = 0; while (*q == ' ') q++;
-        if (!strcasecmp(f, "Version")) { u32 v[4] = { 0, 0, 0xffff, 0xffff }; if (sscanf(q, "%u.%u.%u.%u", &v[0], &v[1], &v[2], &v[3]) < 1) { RET(i32, 0); return; } if (v[2] == 0xffff) v[2] = 0; if (v[3] == 0xffff) v[3] = 0; for (int i = 0; i < 4; i++) n->v[i] = (u16)v[i]; *vd = 1; } else if (!strcasecmp(f, "Culture") || !strcasecmp(f, "Language")) n->culture = strcasecmp(q, "neutral") ? strdup(q) : strdup(""); else if (!strcasecmp(f, "PublicKeyToken")) { *td = 1; if (strcasecmp(q, "null") && strlen(q) == 16) { for (int i = 0; i < 16; i++) n->token[i] = (char)(q[i] | (q[i] >= 'A' && q[i] <= 'F' ? 0x20 : 0)); } } else if (!strcasecmp(f, "Retargetable") && !strcasecmp(q, "yes")) n->flags |= 0x100; else if (!strcasecmp(f, "ProcessorArchitecture")) n->arch = !strcasecmp(q, "MSIL") ? 1 : !strcasecmp(q, "x86") ? 2 : !strcasecmp(q, "AMD64") ? 4 : 0;
-        c = e; }
-    RET(i32, 1);
+static bool an_hex(const char *q, char *o, size_t n) { if (strlen(q) != n) return false; for (size_t i = 0; i < n; i++) { const char c = (char)(q[i] | 0x20); if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false; o[i] = q[i] >= 'A' && q[i] <= 'F' ? c : q[i]; } o[n] = 0; return true; }
+static bool an_do(const char *s, AName *n, u8 *vd, u8 *td) { // "Tên, Version=..., Culture=..., PublicKeyToken=..."
+    memset(n, 0, sizeof *n); *vd = *td = 0; const char *ws = " \t\r\n"; s += strspn(s, ws); char nm[1024]; size_t k = 0; const char *c = s;
+    if (*c == '"' || *c == '\'') { const char q = *c++; while (*c && *c != q) { if (*c == '\\' && c[1]) c++; if (k < sizeof nm - 1) nm[k++] = *c; c++; } if (*c != q) return false; c++; c += strspn(c, ws); if (*c && *c != ',') return false; }
+    else { while (*c && *c != ',') { if (*c == '\\' && c[1]) c++; else if (*c == '=' || *c == '"') return false; if (k < sizeof nm - 1) nm[k++] = *c; c++; } while (k && strchr(ws, nm[k - 1])) k--; }
+    nm[k] = 0; if (!k) return false; n->name = strdup(nm);
+    while (*c == ',') {
+        c++; const size_t l = strcspn(c, ","); char f[5000]; if (l >= sizeof f) return false; memcpy(f, c, l); f[l] = 0; c += l; char *a = f + strspn(f, ws), *q = strchr(a, '='); if (!q) return false; *q++ = 0;
+        size_t z = strlen(a); while (z && strchr(ws, a[z - 1])) a[--z] = 0; q += strspn(q, ws); z = strlen(q); while (z && strchr(ws, q[z - 1])) q[--z] = 0; if (z > 1 && *q == '"' && q[z - 1] == '"') { q[z - 1] = 0; q++; } if (!*q) return false;
+        if (!strcasecmp(a, "Version")) { u32 v[4] = { 0 }; int used = 0; const int r = sscanf(q, "%u.%u.%u.%u%n", &v[0], &v[1], &v[2], &v[3], &used); if (r < 1 || (r == 4 && q[used])) return false; for (int i = 0; i < 4; i++) { if (v[i] > 65535) return false; n->v[i] = (u16)v[i]; } *vd = 1; }
+        else if (!strcasecmp(a, "Culture") || !strcasecmp(a, "Language")) n->culture = strdup(strcasecmp(q, "neutral") ? q : "");
+        else if (!strcasecmp(a, "PublicKeyToken")) { if (n->key) continue; *td = 1; if (strcasecmp(q, "null") && !an_hex(q, n->token, 16)) return false; }
+        else if (!strcasecmp(a, "PublicKey")) { if (!strcasecmp(q, "null")) continue; const size_t h = strlen(q); char *t2 = malloc(h + 1); if (h < 32 || h & 1 || !an_hex(q, t2, h)) { free(t2); return false; } const u32 m = (u32)(h / 2); u8 *b = malloc(m + 4), *w = b; if (m < 128) *w++ = (u8)m; else { *w++ = (u8)(0x80 | m >> 8); *w++ = (u8)m; } for (u32 i = 0; i < m; i++) { unsigned x; sscanf(t2 + 2 * i, "%2x", &x); w[i] = (u8)x; } free(t2); n->key = b; n->flags |= 1; u8 tk[8]; public_key_token(w, m, tk); for (int i = 0; i < 8; i++) sprintf(n->token + 2 * i, "%02x", tk[i]); *td = 1; }
+        else if (!strcasecmp(a, "Retargetable")) { if (!strcasecmp(q, "yes")) n->flags |= 0x100; else if (strcasecmp(q, "no")) return false; }
+        else if (!strcasecmp(a, "ProcessorArchitecture")) { static const char *const ar[] = { "none", "MSIL", "x86", "IA64", "AMD64", "ARM" }; int i = 5; while (i >= 0 && strcasecmp(q, ar[i])) i--; if (i <= 0) return false; n->arch = (u16)i; }
+    }
+    return !*c;
 }
+IC(an_parse) { AName *n = A(AName *, 1); u8 *vd = A(u8 *, 2), *td = A(u8 *, 3); RET(i32, an_do(A(const char *, 0), n, vd, td)); }
 IC(an_token) { public_key_token(A(u8 *, 1), (u32)A(i32, 2), A(u8 *, 0)); }
 IC(an_refs) { Image *im = IMG(0); PArr *p = pa_new(); for (u32 i = 1; i <= im->t[T_ASMREF].rows; i++) { AName *n = perm(sizeof *n); n->name = md_name(im, T_ASMREF, i, 6); n->culture = md_name(im, T_ASMREF, i, 7); for (int k = 0; k < 4; k++) n->v[k] = (u16)md(im, T_ASMREF, i, k); u32 l; const u8 *b = md_blob(im, md(im, T_ASMREF, i, 5), &l); u8 tk[8]; if (l) { if (l == 8) memcpy(tk, b, 8); else public_key_token(b, l, tk); for (int k = 0; k < 8; k++) sprintf(n->token + 2 * k, "%02x", tk[k]); } n->flags = md(im, T_ASMREF, i, 4) & ~1u; pa_add(p, n); } RET(PArr *, p); }
 IC(an_file) { char *f = str_c(A(String *, 0)); AName *n = A(AName *, 1); Object **cb = A(Object **, 2); char h[4096]; Image *im = path_host(f, h, sizeof h) ? image_open(h, true) : NULL; if (!im) { char b[1000]; snprintf(b, sizeof b, "%s", f); free(f); clr_throw_new(t, "System.IO", "FileNotFoundException", "Could not load file or assembly '%s' or one of its dependencies. The system cannot find the file specified.", b); } free(f); aname_fill(im, n); char w[1200]; path_win(im->path, w, sizeof w); String *s = str_utf8(t, w); *cb = &s->o; }

@@ -59,7 +59,7 @@ struct Image {
     void **strs;                        // ldstr đã nội hoá, theo lệch trong #US (bảng băm nhỏ)
     void *user;
     Object *asm_obj, *mod_obj;          // RuntimeAssembly, RuntimeModule
-    bool corlib, from_bytes;
+    bool corlib, from_bytes, refonly;
     struct Dyn *dyn;                    // Reflection.Emit, xem clr_emit.c
 };
 extern Image *clr_images, *corlib;
@@ -246,7 +246,7 @@ _Noreturn void clr_throw(ClrThread *t, Object *exc);
 _Noreturn void clr_throw_new(ClrThread *t, const char *ns, const char *name, const char *fmt, ...) __attribute__((format(printf, 4, 5)));
 Object *clr_exc_new(ClrThread *t, const char *ns, const char *name, const char *msg);
 _Noreturn void throw_nre(ClrThread *t); _Noreturn void throw_oor(ClrThread *t); _Noreturn void throw_argnull(ClrThread *t, const char *p);
-_Noreturn void throw_arg(ClrThread *t, const char *msg);
+_Noreturn void throw_arg(ClrThread *t, const char *msg); _Noreturn void throw_range(ClrThread *t, const char *param, const char *msg); // ArgumentOutOfRangeException(param, msg)
 _Noreturn void throw_cast(ClrThread *t, Class *from, Class *to);
 void clr_type_error(const char *ns, const char *name, const char *fmt, ...) __attribute__((format(printf, 3, 4))); // ghi lỗi nạp kiểu của luồng này
 bool clr_pending_type_error(void); _Noreturn void clr_throw_type_error(ClrThread *t);

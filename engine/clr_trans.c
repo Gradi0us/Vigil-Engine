@@ -324,7 +324,8 @@ static void cinit(Tr *t, Class *c) { // trước khi chạm trường tĩnh, ph�
     flush_vol(t); emit(t, OP_CINIT, 0, 0, 0, c);
 }
 static bool translate_body(Tr *t, Ctx *cx, Body *b);
-static bool gives_up(Method *m) { return (m->flags & (M_ABSTRACT | M_PINVOKE)) || m->is_icall || m->wrap || m->no_inline || (m->iflags & (MI_ICALL | MI_RUNTIME | MI_SYNC | MI_NOINLINE)) || m->vararg; }
+static bool crawl_name(Method *m);
+static bool gives_up(Method *m) { return crawl_name(m) || (m->flags & (M_ABSTRACT | M_PINVOKE)) || m->is_icall || m->wrap || m->no_inline || (m->iflags & (MI_ICALL | MI_RUNTIME | MI_SYNC | MI_NOINLINE)) || m->vararg; }
 static int inline_state(Method *m) { // 1: có thể chép vào nơi gọi
     if (m->inl_state) return m->inl_state;
     int s = 2; Body b;

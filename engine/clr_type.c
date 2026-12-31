@@ -826,6 +826,7 @@ int cls_custom_attr(Image *im, u32 parent, const char *ns, const char *name) {
 
 // ---- tên ----
 static size_t put(char *o, size_t cap, size_t at, const char *s) { const size_t n = strlen(s); if (at + n + 1 <= cap) memcpy(o + at, s, n + 1); else if (at < cap) { memcpy(o + at, s, cap - at - 1); o[cap - 1] = 0; } return at + n < cap ? at + n : cap - 1; }
+static size_t put_esc(char *o, size_t cap, size_t at, const char *s) { if (!s[strcspn(s, ",+*&[]\\")]) return put(o, cap, at, s); for (char b[3]; *s; s++) { b[0] = '\\'; b[1] = *s; b[2] = 0; at = put(o, cap, at, strchr(",+*&[]\\", *s) ? b : b + 1); } return at; }
 static size_t fullname(Class *c, char *o, size_t cap, size_t at, int style) {
     char b[1024];
     switch (c->kind) {
@@ -835,9 +836,10 @@ static size_t fullname(Class *c, char *o, size_t cap, size_t at, int style) {
     case K_BYREF: at = fullname(c->elem, o, cap, at, style); return put(o, cap, at, "&");
     case K_VAR: case K_MVAR: case K_FNPTR: return put(o, cap, at, c->name);
     }
-    if (c->nest) { at = fullname(c->nest, o, cap, at, 3); at = put(o, cap, at, style == 2 ? "." : "+"); }
-    else if (*c->ns && style != 4) { at = put(o, cap, at, c->ns); at = put(o, cap, at, "."); }
-    at = put(o, cap, at, c->name);
+    const bool esc = style != 2 && style != 4; // tên có dấu lạ (C++/CLI, mã làm rối): thêm \\ như .NET
+    if (c->nest) { at = fullname(c->nest, o, cap, at, esc ? 3 : 5); at = put(o, cap, at, style == 2 || style == 5 ? "." : "+"); }
+    else if (*c->ns && style != 4) { at = (esc ? put_esc : put)(o, cap, at, c->ns); at = put(o, cap, at, "."); }
+    at = (esc ? put_esc : put)(o, cap, at, c->name);
     if (c->ngargs && style < 3 && (c->kind == K_INST || style != 1)) {
         at = put(o, cap, at, "[");
         for (u32 i = 0; i < c->ngargs; i++) {

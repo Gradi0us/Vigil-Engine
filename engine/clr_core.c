@@ -64,7 +64,9 @@ Object *type_object(ClrThread *t, Class *c) {
 }
 _Noreturn void clr_unsupported(const char *fmt, ...) {
     va_list v; fflush(stdout); fprintf(stderr, "vigil-clr: chưa hỗ trợ "); va_start(v, fmt); vfprintf(stderr, fmt, v); va_end(v); fputc('\n', stderr);
-    ClrThread *t = clr_self; if (clr_trace && t) for (Frame *f = t->fr; f && f > t->frames; f--) if (f->m && f->m->cls) { char b[400]; fprintf(stderr, "   tại %s.%s\n", cls_fullname(f->m->cls, b, sizeof b, 2), f->m->name); }
+    ClrThread *t = clr_self; static int soft = -1; if (soft < 0) soft = getenv("VIGIL_CLR_SOFT") != NULL; // chỉ để chạy trọn các bộ thử: ném NotSupportedException thay vì dừng
+    if (soft && t && t->fr && clr_lock.__data.__owner != (int)gettid()) clr_throw_new(t, "System", "NotSupportedException", "vigil-clr: chưa hỗ trợ");
+    if (clr_trace && t) for (Frame *f = t->fr; f && f > t->frames; f--) if (f->m && f->m->cls) { char b[400]; fprintf(stderr, "   tại %s.%s\n", cls_fullname(f->m->cls, b, sizeof b, 2), f->m->name); }
     process_exit(0x80131700u);
 }
 
@@ -182,15 +184,15 @@ static pthread_key_t exit_key; static void on_exit_key(void *p) { ClrThread *t =
 static void run_thread(void *p) {
     static pthread_once_t once = PTHREAD_ONCE_INIT; extern void clr_mk_exit_key(void); pthread_once(&once, clr_mk_exit_key);
     Start *s = p; ClrThread *t = thread_make(&self->cpu, s->stack > (16 << 20) ? (u64)s->stack : 16 << 20);
-    Object *volatile start = s->start, *volatile arg = s->arg; Object *in = s->in; bool fg = s->fg; thread_bind(t, s->th, in); t->fg = fg; pthread_setspecific(exit_key, t); gch_free(s->h); free(s);
+    Object *volatile start = s->start, *volatile arg = s->arg; Object *in = s->in; bool fg = s->fg; thread_bind(t, s->th, in); t->fg = fg; if (FLD(in, off_apart, u8) == 2) FLD(in, off_apart, u8) = 1; pthread_setspecific(exit_key, t); gch_free(s->h); free(s);
     Class *c = start->cls; mth_sig(c->invoke);
     Object *x = FLD(in, off_state, u32) & 128 ? NULL : clr_invoke_catch(t, c->invoke, (u64[]){ (u64)start, (u64)arg }, NULL);
     if (x) { if (strcmp(x->cls->name, "ThreadAbortException")) clr_unhandled(t, x); }
     (void)fg; thread_over(t);
 }
 static void thread_over(ClrThread *t) {
-    Object *in = t->internal; pthread_mutex_lock(&join_lock); const bool fg = t->fg; FLD(in, off_state, u32) = (FLD(in, off_state, u32) & ~(u32)(TS_WAIT | TS_UNSTARTED)) | TS_STOPPED; FLD(in, off_ithread, void *) = NULL;
-    if (fg && !(FLD(in, off_state, u32) & TS_BACKGROUND)) atomic_fetch_sub(&foreground, 1);
+    Object *in = t->internal; pthread_mutex_lock(&join_lock); const bool fg = t->fg; const u32 st0 = FLD(in, off_state, u32); FLD(in, off_state, u32) = (st0 & ~(u32)(TS_WAIT | TS_UNSTARTED | TS_BACKGROUND)) | TS_STOPPED; FLD(in, off_ithread, void *) = NULL;
+    if (fg && !(st0 & TS_BACKGROUND)) atomic_fetch_sub(&foreground, 1);
     pthread_cond_broadcast(&join_cv); pthread_mutex_unlock(&join_lock);
     thread_free_(t);
 }
@@ -216,19 +218,20 @@ IC(ic_null) { RET(u64, 0); }
 // ---- String ----
 IC(s_alloc) { RET(String *, str_alloc(t, A(i32, 0))); }
 IC(s_ctor_ca) { Array *c = A(Array *, 0); RET(String *, c ? str_u16(t, ARR(c, u16), c->len) : str_alloc(t, 0)); }
-IC(s_ctor_ca3) { Array *c = A(Array *, 0); const i32 i = A(i32, 1), n = A(i32, 2); if (!c) throw_argnull(t, "value"); if (i < 0) clr_throw_new(t, "System", "ArgumentOutOfRangeException", "StartIndex cannot be less than zero."); if (n < 0) clr_throw_new(t, "System", "ArgumentOutOfRangeException", "Length cannot be less than zero."); if (i > c->len - n) clr_throw_new(t, "System", "ArgumentOutOfRangeException", "Index was out of range. Must be non-negative and less than the size of the collection."); RET(String *, str_u16(t, ARR(c, u16) + i, n)); }
+IC(s_ctor_ca3) { Array *c = A(Array *, 0); const i32 i = A(i32, 1), n = A(i32, 2); if (!c) throw_argnull(t, "value"); if (i < 0) throw_range(t, "startIndex", "StartIndex cannot be less than zero."); if (n < 0) throw_range(t, "length", "Length cannot be less than zero."); if (i > c->len - n) throw_range(t, "startIndex", "Index was out of range. Must be non-negative and less than the size of the collection."); RET(String *, str_u16(t, ARR(c, u16) + i, n)); }
 IC(s_ctor_p) { const u16 *p = A(u16 *, 0); RET(String *, p ? str_u16(t, p, (i32)wlen(p)) : str_alloc(t, 0)); }
-IC(s_ctor_p3) { const u16 *p = A(u16 *, 0); const i32 i = A(i32, 1), n = A(i32, 2); RET(String *, p ? str_u16(t, p + i, n) : str_alloc(t, 0)); }
+static void ptr_range(ClrThread *t, const void *p, i32 i, i32 n) { if (i < 0) throw_range(t, "startIndex", "StartIndex cannot be less than zero."); if (n < 0) throw_range(t, "length", "Length cannot be less than zero."); if (!p && (n || i)) throw_range(t, "ptr", "Pointer startIndex and length do not refer to a valid string."); }
+IC(s_ctor_p3) { const u16 *p = A(u16 *, 0); const i32 i = A(i32, 1), n = A(i32, 2); ptr_range(t, p, i, n); RET(String *, p ? str_u16(t, p + i, n) : str_alloc(t, 0)); }
 static String *ansi(ClrThread *t, const char *p, i32 n) { return str_utf8n(t, p, n); }
 IC(s_ctor_sb) { const char *p = A(char *, 0); RET(String *, p ? ansi(t, p, (i32)strlen(p)) : str_alloc(t, 0)); }
-IC(s_ctor_sb3) { const char *p = A(char *, 0); const i32 i = A(i32, 1), n = A(i32, 2); RET(String *, p ? ansi(t, p + i, n) : str_alloc(t, 0)); }
+IC(s_ctor_sb3) { const char *p = A(char *, 0); const i32 i = A(i32, 1), n = A(i32, 2); ptr_range(t, p, i, n); RET(String *, p ? ansi(t, p + i, n) : str_alloc(t, 0)); }
 IC(s_ctor_sb4) { // có Encoding
     const u8 *p = A(u8 *, 0); const i32 i = A(i32, 1), n = A(i32, 2); Object *volatile enc = A(Object *, 3); if (!enc) { s_ctor_sb3(t, a, r); return; }
     Array *b = arr_new(t, cls_array(K.u1), n); memcpy(b->data, p + i, (size_t)n); Method *g = NULL; Class *ec = cls_get("System.Text", "Encoding"); cls_members(ec);
     for (u32 k = 0; k < ec->nmethods; k++) if (!strcmp(ec->methods[k].name, "GetString")) { mth_sig(&ec->methods[k]); if (ec->methods[k].nparams == 1) g = &ec->methods[k]; }
     u64 v = 0; clr_invoke(t, vt_find(enc->cls, g), (u64[]){ (u64)enc, (u64)b }, &v); RET(u64, v);
 }
-IC(s_ctor_rep) { const u16 c = A(u16, 0); const i32 n = A(i32, 1); if (n < 0) clr_throw_new(t, "System", "ArgumentOutOfRangeException", "'count' must be non-negative."); String *s = str_alloc(t, n); for (i32 i = 0; i < n; i++) s->ch[i] = c; RET(String *, s); }
+IC(s_ctor_rep) { const u16 c = A(u16, 0); const i32 n = A(i32, 1); if (n < 0) throw_range(t, "count", "'count' must be non-negative."); String *s = str_alloc(t, n); for (i32 i = 0; i < n; i++) s->ch[i] = c; RET(String *, s); }
 IC(s_ctor_span) { const u16 *p = A(u16 *, 0); const i32 n = A(i32, 1); RET(String *, str_u16(t, p, n)); }
 IC(s_isintern) { RET(String *, str_intern(t, A(String *, 0), false)); }
 IC(s_intern) { RET(String *, str_intern(t, A(String *, 0), true)); }
@@ -298,7 +301,7 @@ IC(a_create) {
     RET(Array *, arr_new_md(t, cls_mdarray(e, len->len), ARR(len, i32), lo ? ARR(lo, i32) : NULL));
 }
 IC(a_clear) { Array *x = A(Array *, 0); const i32 i = A(i32, 1), n = A(i32, 2); if (!x) throw_nre(t); memset(x->data + (u64)i * x->o.cls->elem->vsize, 0, (u64)n * x->o.cls->elem->vsize); }
-IC(b_block) { Array *s = A(Array *, 0), *d = A(Array *, 2); const i64 so = A(i32, 1), dof = A(i32, 3), n = A(i32, 4); if (so + n > (i64)((u64)s->len * s->o.cls->elem->vsize) || dof + n > (i64)((u64)d->len * d->o.cls->elem->vsize)) { RET(i32, 0); return; } memmove(d->data + dof, s->data + so, (size_t)n); RET(i32, 1); }
+IC(b_block) { Array *s = A(Array *, 0), *d = A(Array *, 2); const i64 so = A(i32, 1), dof = A(i32, 3), n = A(i32, 4); if (s->o.cls->elem->st == S_REF || s->o.cls->elem->st == S_VT || d->o.cls->elem->st == S_REF || d->o.cls->elem->st == S_VT) { RET(i32, 0); return; } if (so + n > (i64)((u64)s->len * s->o.cls->elem->vsize) || dof + n > (i64)((u64)d->len * d->o.cls->elem->vsize)) { RET(i32, 0); return; } memmove(d->data + dof, s->data + so, (size_t)n); RET(i32, 1); }
 IC(b_len) { Array *s = A(Array *, 0); Class *e = s->o.cls->elem; RET(i32, e->st == S_REF || e->st == S_VT || e->is_enum ? (e->is_enum ? (i32)((u32)s->len * e->vsize) : -1) : (i32)((u32)s->len * e->vsize)); }
 IC(b_cpy) { memmove(A(void *, 0), A(void *, 1), (size_t)A(i32, 2)); }
 IC(rt_zero) { memset(A(void *, 0), 0, A(u32, 1)); }
@@ -307,7 +310,7 @@ IC(rt_movewb) { const u32 n = A(u32, 2); Class *c = A(Class *, 3); cls_layout(c)
 IC(rt_ecvt) { // như _ecvt_s của Windows: n chữ số, làm tròn đúng; dấu chấm đứng sau *pd chữ số
     char *b = A(char *, 0), x[420]; const i32 cap = A(i32, 1); int n = A(i32, 3); double v = A(double, 2); int *pd = A(int *, 4), *ps = A(int *, 5); if (n < 1) n = 1; if (n > 380) n = 380; if (n >= cap) n = cap - 1; snprintf(x, sizeof x, "%.*e", n - 1, fabs(v)); int k = 0; const char *q = x; for (; *q && *q != 'e'; q++) if (*q != '.') b[k++] = *q; b[k] = 0; *ps = signbit(v) != 0; *pd = v == 0 ? 0 : atoi(q + 1) + 1;
 }
-IC(rh_initarr) { Array *x = A(Array *, 0); Field *f = A(Field *, 1); if (!x || !f) throw_argnull(t, "array"); const void *p = static_addr(t, f); memcpy(x->data, p, (u64)x->len * x->o.cls->elem->vsize); }
+IC(rh_initarr) { Array *x = A(Array *, 0); Field *f = A(Field *, 1); if (!x) throw_argnull(t, "array"); if (!f) throw_argnull(t, "fldHandle"); if (!(f->flags & 0x100)) throw_arg(t, "Value of field handle does not represent initialization data."); const void *p = static_addr(t, f); memcpy(x->data, p, (u64)x->len * x->o.cls->elem->vsize); }
 IC(rh_getval) { Object *o = A(Object *, 0); if (!o || !o->cls->is_vt) { RET(Object *, o); return; } o_clone(t, a, r); }
 IC(rh_cctor) { Class *c = A(Class *, 0); if (c) cls_init(t, c); }
 IC(rh_stack) { RET(i32, (u64)(t->stack_end - t->fr->fp) > 1 << 20 && (u64)(t->frames_end - t->fr) > 4000); }
@@ -350,7 +353,7 @@ IC(gc_rereg) { Object *o = A(Object *, 0); if (o && o->cls->has_final) gc_finali
 IC(gh_target) { RET(Object *, gch_get(A(u64, 0))); }
 IC(gh_new) { Object *o = A(Object *, 0); const u64 h = A(u64, 1); const i32 k = A(i32, 2); if (h && k == -1) { gch_set(h, o); RET(u64, h); return; } RET(u64, gch_new(o, k < 0 ? 2 : k)); }
 IC(gh_free) { gch_free(A(u64, 0)); }
-IC(gh_addr) { Object *o = gch_get(A(u64, 0)); u8 *p = NULL; if (o) p = o->cls == K.string ? (u8 *)((String *)o)->ch : o->cls->kind == K_SZARRAY || o->cls->kind == K_MDARRAY ? ((Array *)o)->data : (u8 *)o + OBJ_HDR; RET(u8 *, p); }
+IC(gh_addr) { extern int gch_kind(u64 h); if (gch_kind(A(u64, 0)) != 3) { RET(i64, -2); return; } Object *o = gch_get(A(u64, 0)); u8 *p = NULL; if (o) p = o->cls == K.string ? (u8 *)((String *)o)->ch : o->cls->kind == K_SZARRAY || o->cls->kind == K_MDARRAY ? ((Array *)o)->data : (u8 *)o + OBJ_HDR; RET(u8 *, p); }
 
 // ---- Monitor, Interlocked, Volatile ----
 IC(mo_enter) { mon_enter(t, A(Object *, 0)); }
@@ -393,7 +396,7 @@ IC(th_join) {
     pthread_mutex_unlock(&join_lock); gc_enter(t); if (!(ist(in) & TS_STOPPED) && wake(t)) interrupted(t); RET(i32, ok);
 }
 IC(th_sleep) {
-    const i32 ms = A(i32, 0); if (ms == 0) { sched_yield(); return; }
+    const i32 ms = A(i32, 0); if (ms == 0) { sched_yield(); if (wake(t)) interrupted(t); return; }
     struct timespec until; if (ms >= 0) deadline(&until, ms); static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
     gc_leave(t); pthread_mutex_lock(&m); t->wait_on = NULL; while (!wake(t)) { if (ms < 0) pthread_cond_wait(&t->cv, &m); else if (pthread_cond_timedwait(&t->cv, &m, &until)) break; } pthread_mutex_unlock(&m); gc_enter(t);
     if (wake(t)) interrupted(t);
@@ -403,7 +406,7 @@ IC(th_interrupt) { Object *in = FLD(A(Object *, 0), off_internal, Object *); Clr
 IC(th_yield) { RET(i32, sched_yield() == 0); }
 IC(th_domid) { RET(i32, 1); }
 IC(th_getname) { Object *in = A(Object *, 0); const u16 *p = FLD(in, fld_off(K.ithread, "name_chars"), u16 *); RET(String *, p ? str_u16(t, p, FLD(in, fld_off(K.ithread, "name_length"), i32)) : NULL); }
-IC(th_setname) { Object *in = A(Object *, 0); const u16 *p = A(u16 *, 1); const i32 n = A(i32, 2); u16 *c = NULL; if (p) { c = malloc(2 * (size_t)n + 2); memcpy(c, p, 2 * (size_t)n); c[n] = 0; } free(FLD(in, fld_off(K.ithread, "name_chars"), u16 *)); FLD(in, fld_off(K.ithread, "name_chars"), u16 *) = c; FLD(in, fld_off(K.ithread, "name_length"), i32) = n; }
+IC(th_setname) { Object *in = A(Object *, 0); if (FLD(in, fld_off(K.ithread, "name_chars"), u16 *) && !FLD(in, off_pool, u8)) clr_throw_new(t, "System", "InvalidOperationException", "This property has already been set and cannot be modified."); const u16 *p = A(u16 *, 1); const i32 n = A(i32, 2); u16 *c = NULL; if (p) { c = malloc(2 * (size_t)n + 2); memcpy(c, p, 2 * (size_t)n); c[n] = 0; } free(FLD(in, fld_off(K.ithread, "name_chars"), u16 *)); FLD(in, fld_off(K.ithread, "name_chars"), u16 *) = c; FLD(in, fld_off(K.ithread, "name_length"), i32) = n; }
 IC(th_getstate) { RET(u32, ist(A(Object *, 0))); }
 static void bg_change(Object *in, u32 was) { const u32 now = ist(in); if (((was ^ now) & TS_BACKGROUND) && !(now & (TS_UNSTARTED | TS_STOPPED))) { ClrThread *x = FLD(in, off_ithread, ClrThread *); if (x && !x->main) { atomic_fetch_add(&foreground, now & TS_BACKGROUND ? -1 : 1); pthread_cond_broadcast(&join_cv); } } }
 IC(th_setstate) { Object *in = A(Object *, 0); pthread_mutex_lock(&join_lock); const u32 w = ist(in); FLD(in, off_state, u32) |= A(u32, 1); bg_change(in, w); pthread_mutex_unlock(&join_lock); }
@@ -483,12 +486,12 @@ void tp_run(void (*fn)(ClrThread *, void *), void *arg); void tp_run(void (*fn)(
 IC(tp_request) { pthread_mutex_lock(&tp_m); tp_want++; tp_kick(); RET(i32, 1); }
 IC(tp_getmin) { *A(i32 *, 0) = tp_min; *A(i32 *, 1) = tp_iomin; } IC(tp_getmax) { *A(i32 *, 0) = tp_max; *A(i32 *, 1) = tp_iomax; }
 IC(tp_setmin) { const i32 w = A(i32, 0), i = A(i32, 1); if (w <= 0 || w > tp_max || i <= 0 || i > tp_iomax) { RET(i32, 0); return; } tp_min = w; tp_iomin = i; RET(i32, 1); }
-IC(tp_setmax) { const i32 w = A(i32, 0), i = A(i32, 1); const i32 nc = (i32)sysconf(_SC_NPROCESSORS_ONLN); if (w < tp_min || w < nc || i < tp_iomin || i < nc) { RET(i32, 0); return; } tp_max = w; tp_iomax = i; RET(i32, 1); }
+IC(tp_setmax) { const i32 w = A(i32, 0), i = A(i32, 1); const i32 nc = (i32)sysconf(_SC_NPROCESSORS_ONLN); if (w < tp_min || w < nc || i < tp_iomin || i < nc) { RET(i32, 0); return; } tp_max = w > 32767 ? 32767 : w; tp_iomax = i > 1000 ? 1000 : i; RET(i32, 1); }
 IC(tp_avail) { *A(i32 *, 0) = tp_max - (tp_n - tp_idle); *A(i32 *, 1) = tp_iomax; }
 
 // ---- chờ, sự kiện, mutex: qua kernel32 của engine ----
 IC(wh_wait) {
-    const u64 h = A(u64, 0); const i32 n = A(i32, 1), all = A(i32, 2), ms = A(i32, 3); struct timespec until, now; if (ms > 0) deadline(&until, ms); u32 v; i64 left = ms;
+    const u64 h = A(u64, 0); const i32 n = A(i32, 1), all = A(i32, 2), ms = A(i32, 3); if (all) for (i32 i = 0; i < n; i++) for (i32 k = 0; k < i; k++) if (((u64 *)h)[i] == ((u64 *)h)[k]) clr_throw_new(t, "System", "DuplicateWaitObjectException", "Duplicate objects in argument."); struct timespec until, now; if (ms > 0) deadline(&until, ms); u32 v; i64 left = ms;
     while ((v = (u32)WIN("kernel32", WaitForMultipleObjectsEx, (u64)n, h, (u64)all, (u32)left, 1)) == 0xc0) { if (wake(t)) interrupted(t); if (ms > 0) { clock_gettime(CLOCK_MONOTONIC, &now); left = (until.tv_sec - now.tv_sec) * 1000 + (until.tv_nsec - now.tv_nsec) / 1000000; if (left < 0) left = 0; } }
     i32 o; if (v == 0x102) o = 0x102; else if (v >= 0x80 && v < 0x80u + (u32)n) o = (i32)v; else if (v == 0xc0) o = 0xc0; else if (v == 0xffffffff) { if (t->last_err == 6) clr_throw_new(t, "System", "ObjectDisposedException", "Safe handle has been closed"); o = -1; } else o = (i32)v;
     RET(i32, o);
@@ -568,7 +571,7 @@ IC(e_cmp) { Object *x = A(Object *, 0), *y = A(Object *, 1); if (!x) throw_nre(t
 IC(e_under) { Class *c = type_arg(t, A(Object *, 0), "enumType"); cls_layout(c); if (!c->is_enum || !c->elem) throw_arg(t, "Type provided must be an Enum."); RET(Object *, type_object(t, c->elem)); }
 static u64 const_raw(Image *im, u32 row) { const u8 et = (u8)md(im, T_CONSTANT, row, 0); const u8 *p = md_blob(im, md(im, T_CONSTANT, row, 2), NULL); switch (et) { case ET_I1: return (u64)(i64)*(const i8 *)p; case ET_BOOLEAN: case ET_U1: return *p; case ET_I2: { i16 v; memcpy(&v, p, 2); return (u64)(i64)v; } case ET_CHAR: case ET_U2: { u16 v; memcpy(&v, p, 2); return v; } case ET_I4: { i32 v; memcpy(&v, p, 4); return (u64)(i64)v; } case ET_U4: { u32 v; memcpy(&v, p, 4); return v; } case ET_I8: case ET_U8: { u64 v; memcpy(&v, p, 8); return v; } } return 0; }
 IC(e_values) {
-    Class *c = type_arg(t, A(Object *, 0), "enumType"); Object **ov = A(Object **, 1), **on = A(Object **, 2); cls_layout(c); i32 n = 0; for (u32 i = 0; i < c->nfields; i++) if (c->fields[i].flags & F_LITERAL) n++;
+    Class *c = type_arg(t, A(Object *, 0), "enumType"); if (!c->is_enum) throw_arg(t, "Type provided must be an Enum.\r\nParameter name: enumType"); Object **ov = A(Object **, 1), **on = A(Object **, 2); cls_layout(c); i32 n = 0; for (u32 i = 0; i < c->nfields; i++) if (c->fields[i].flags & F_LITERAL) n++;
     Array *volatile v = arr_new(t, cls_array(K.u8_), n), *volatile s = arr_new(t, K.a_string, n); n = 0; bool sorted = true;
     for (u32 i = 0; i < c->nfields; i++) if (c->fields[i].flags & F_LITERAL) { const u32 k = md_find(c->im, T_CONSTANT, 1, c->fields[i].row << 2); ARR(v, u64)[n] = k ? const_raw(c->im, k) : 0; if (n && ARR(v, u64)[n] < ARR(v, u64)[n - 1]) sorted = false; String *q = str_utf8(t, c->fields[i].name); ARR(s, String *)[n++] = q; }
     *ov = &v->o; *on = &s->o; RET(i32, sorted);
@@ -594,7 +597,7 @@ IC(v_hash) {
 IC(d_alloc) { Object *d = A(Object *, 0); RET(Object *, obj_new(t, d->cls)); }
 static Method *minfo_method(Object *mi) { return FLD(mi, fld_off(mi->cls, "mhandle"), Method *); }
 IC(d_create) {
-    Class *c = type_arg(t, A(Object *, 0), "type"); Object *target = A(Object *, 1), *mi = A(Object *, 2); Method *m = minfo_method(mi); cls_members(c); cls_ready(c);
+    Class *c = type_arg(t, A(Object *, 0), "type"); Object *target = A(Object *, 1), *mi = A(Object *, 2); Method *m = minfo_method(mi); cls_members(c); cls_ready(c); mth_sig(m); if (m->is_open) { RET(u64, 0); return; } if (target && m->hasthis && m->flags & M_VIRTUAL && c->invoke) { mth_sig(c->invoke); if (c->invoke->nparams == m->nparams) { Method *v = vt_find(target->cls, m); if (v) m = v; } }
     Object *volatile keep = mi; Object *d = dlg_new(t, c, target, m); FLD(d, K.d_minfo, Object *) = keep; RET(Object *, d);
 }
 IC(d_virt) { Object *d = A(Object *, 0); Object *tg = FLD(d, K.d_target, Object *); Method *m = FLD(d, K.d_method, Method *); if (tg && m->hasthis) { Method *v = vt_find(tg->cls, m); if (v) m = v; } RET(Object *, m ? method_object(t, m, NULL) : NULL); }

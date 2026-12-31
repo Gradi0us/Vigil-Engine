@@ -433,6 +433,11 @@ void clr_throw_new(ClrThread *t, const char *ns, const char *name, const char *f
 void throw_nre(ClrThread *t) { clr_throw_new(t, "System", "NullReferenceException", NULL); }
 void throw_oor(ClrThread *t) { clr_throw_new(t, "System", "IndexOutOfRangeException", NULL); }
 void throw_argnull(ClrThread *t, const char *p) { Object *o = clr_exc_new(t, "System", "ArgumentNullException", p); clr_throw(t, o); }
+void throw_range(ClrThread *t, const char *param, const char *msg) {
+    Class *c = cls_get("System", "ArgumentOutOfRangeException"); Object *volatile o = obj_new(t, c); Object *volatile a = &str_utf8(t, param)->o; Object *volatile b = &str_utf8(t, msg)->o; cls_members(c);
+    for (u32 i = 0; i < c->nmethods; i++) { Method *m = &c->methods[i]; mth_sig(m); if (!strcmp(m->name, ".ctor") && m->nparams == 2 && m->params[0] == K.string && m->params[1] == K.string) clr_invoke(t, m, (u64[]){ (u64)o, (u64)a, (u64)b }, NULL); }
+    clr_throw(t, o);
+}
 void throw_arg(ClrThread *t, const char *msg) { clr_throw_new(t, "System", "ArgumentException", "%s", msg); }
 void throw_cast(ClrThread *t, Class *from, Class *to) { char a[700], b[700]; clr_throw_new(t, "System", "InvalidCastException", from->is_vt && to->is_vt ? "Specified cast is not valid." : "Unable to cast object of type '%s' to type '%s'.", cls_fullname(from, a, sizeof a, 1), cls_fullname(to, b, sizeof b, 1)); }
 

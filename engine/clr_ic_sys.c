@@ -197,7 +197,10 @@ IC(mm_unmap) { View *v = A(View *, 0); const bool ok = (u32)K32(UnmapViewOfFile,
 #define PR(n) "System.Diagnostics.Process::" n
 #define SO(n) "System.Net.Sockets.Socket::" n
 #define MM(n) "System.IO.MemoryMappedFiles.MemoryMapImpl::" n
+IC(kp_yes) { RET(i32, 1); } // tệp khoá nằm trong hồ sơ người dùng: coi như đã được bảo vệ
 const IcEnt ic_sys[] = {
+#define KP(n) "Mono.Security.Cryptography.KeyPairPersistence::" n
+    { KP("_CanSecure"), kp_yes }, { KP("_ProtectUser"), kp_yes }, { KP("_ProtectMachine"), kp_yes }, { KP("_IsUserProtected"), kp_yes }, { KP("_IsMachineProtected"), kp_yes },
     { "System.Diagnostics.Stopwatch::GetTimestamp", sw_now }, { NM("GetCurrentProcess"), pr_cur }, { NM("GetExitCodeProcess"), pr_exit }, { NM("GetProcessIdFromHandle"), pr_idof }, { NM("TerminateProcess"), pr_kill }, { NM("WaitForInputIdle"), pr_idle }, { NM("GetProcessWorkingSetSize"), pr_getws }, { NM("SetProcessWorkingSetSize"), pr_setws }, { NM("GetProcessTimes"), pr_times }, { NM("GetCurrentProcessId"), pr_pid }, { NM("GetPriorityClass"), pr_getpc }, { NM("SetPriorityClass"), pr_setpc }, { NM("CloseProcess"), pr_close },
     { PR("MainWindowHandle_icall"), pr_window }, { PR("GetModules_icall"), pr_mods }, { PR("GetProcessData"), pr_data }, { PR("ProcessName_icall"), pr_name }, { PR("GetProcess_internal"), pr_open }, { PR("GetProcesses_internal"), pr_all }, { PR("ShellExecuteEx_internal"), pr_shell }, { PR("CreateProcess_internal"), pr_create },
     { "System.Diagnostics.DefaultTraceListener::WriteWindowsDebugString", dbg_out }, { "System.Diagnostics.FileVersionInfo::GetVersionInfo_icall", fv_get }, { "System.IO.FileSystemWatcher::InternalSupportsFSW", sys_one }, { "System.Configuration.DefaultConfig::get_bundled_machine_config", sys_null }, { "System.Configuration.DefaultConfig::get_machine_config_path", sys_cfg }, { "System.Configuration.InternalConfigurationHost::get_bundled_machine_config", sys_null }, { "System.Configuration.InternalConfigurationHost::get_bundled_app_config", sys_null },

@@ -179,6 +179,7 @@ typedef struct { Object *o; u8 kind, used; u32 next; } GcH;
 enum { GCH_CHUNK = 4096 };
 static GcH *gch[4096]; static u32 ngch, gch_free_list; static pthread_mutex_t gch_lock = PTHREAD_MUTEX_INITIALIZER;
 static GcH *gch_at(u64 h) { const u64 i = h / 4 - 1; return i < ngch ? &gch[i / GCH_CHUNK][i % GCH_CHUNK] : NULL; }
+int gch_kind(u64 h); int gch_kind(u64 h) { GcH *g = h ? gch_at(h) : NULL; return g && g->used ? g->kind : -1; }
 u64 gch_new(Object *o, int kind) {
     pthread_mutex_lock(&gch_lock); u32 i;
     if (gch_free_list) { i = gch_free_list - 1; gch_free_list = gch_at(((u64)i + 1) * 4)->next; }
@@ -233,6 +234,12 @@ static void finish_sweep(void) { // sau lượt này: ô đang dùng khi và ch�
     }
 }
 static double now(void) { struct timespec s; clock_gettime(CLOCK_MONOTONIC, &s); return (double)s.tv_sec * 1e3 + (double)s.tv_nsec / 1e6; }
+static void eph_mark(void) { // khoá còn sống giữ giá trị; phải chạy lại sau khi finalizer làm khoá sống lại
+    for (bool again = true; again;) { again = false;
+        for (u32 i = 0; i < ephs.n; i++) if (MARKED(ephs.v[i])) { Array *a = (Array *)ephs.v[i]; Object **v = ARR(a, Object *); for (i32 k = 0; k < a->len; k++) if (v[2 * k] && (v[2 * k] == gc_tombstone || MARKED(v[2 * k])) && v[2 * k + 1] && !MARKED(v[2 * k + 1])) { mark(v[2 * k + 1]); again = true; } }
+        drain();
+    }
+}
 static __attribute__((noinline)) void collect(ClrThread *self_) { // đang giữ heap_lock
     u8 here; save_regs(self_->regs); self_->host_sp = &here; const double t0 = clr_trace ? now() : 0;
     if (!mstack) { mstack = mmap(NULL, heap_max / 8, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0); if (mstack == MAP_FAILED) die("clr: không xin được ngăn xếp đánh dấu"); }
@@ -265,15 +272,12 @@ static __attribute__((noinline)) void collect(ClrThread *self_) { // đang giữ
         drain();
     }
     drain();
-    for (bool again = true; again;) { again = false;
-        for (u32 i = 0; i < ephs.n; i++) if (MARKED(ephs.v[i])) { Array *a = (Array *)ephs.v[i]; Object **v = ARR(a, Object *); for (i32 k = 0; k < a->len; k++) if (v[2 * k] && (v[2 * k] == gc_tombstone || MARKED(v[2 * k])) && v[2 * k + 1] && !MARKED(v[2 * k + 1])) { mark(v[2 * k + 1]); again = true; } }
-        drain();
-    }
+    eph_mark();
     // con trỏ yếu ngắn hạn mất trước khi finalizer làm sống lại
     for (u32 i = 0; i < ngch; i++) { GcH *g = &gch[i / GCH_CHUNK][i % GCH_CHUNK]; if (g->used && g->kind == 0 && g->o && !MARKED(g->o)) g->o = NULL; }
     { u32 k = 0, q0 = fqueue.n; for (u32 i = 0; i < finalizable.n; i++) { Object *o = finalizable.v[i]; if (MARKED(o)) finalizable.v[k++] = o; else ov_add(&fqueue, o); } finalizable.n = k;
       { static Class *crit; if (!crit) crit = image_find(corlib, "System.Runtime.ConstrainedExecution", "CriticalFinalizerObject"); u32 a = q0; for (u32 i = q0; crit && i < fqueue.n; i++) if (cls_is(fqueue.v[i]->cls, crit)) { Object *o = fqueue.v[i]; fqueue.v[i] = fqueue.v[a]; fqueue.v[a++] = o; } } // lấy từ cuối: loại Critical chạy sau cùng
-      for (u32 i = q0; i < fqueue.n; i++) mark(fqueue.v[i]); drain(); if (fqueue.n) atomic_store(&gc_fin_pending, 1); }
+      for (u32 i = q0; i < fqueue.n; i++) mark(fqueue.v[i]); drain(); eph_mark(); if (fqueue.n) atomic_store(&gc_fin_pending, 1); }
     { u32 k = 0; for (u32 i = 0; i < ephs.n; i++) if (MARKED(ephs.v[i])) { Array *a = (Array *)ephs.v[i]; Object **v = ARR(a, Object *); for (i32 q = 0; q < a->len; q++) if (v[2 * q] && v[2 * q] != gc_tombstone && !MARKED(v[2 * q])) { v[2 * q] = gc_tombstone; v[2 * q + 1] = NULL; } ephs.v[k++] = ephs.v[i]; } ephs.n = k; }
     for (u32 i = 0; i < ngch; i++) { GcH *g = &gch[i / GCH_CHUNK][i % GCH_CHUNK]; if (g->used && g->kind == 1 && g->o && !MARKED(g->o)) g->o = NULL; }
     // xếp lại các khối

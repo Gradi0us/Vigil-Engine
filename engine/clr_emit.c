@@ -226,8 +226,8 @@ IC(em_str) { Object *mb = A(Object *, 0), *s = A(Object *, 1); LOCKED(); const u
 static u32 obj_token(Object *mb, Object *o) {
     Image *im = mod_image(mb); u32 tb = T_MEMBERREF; if (cls_is(o->cls, K.type)) tb = T_TYPESPEC; else if (is_a(o, "SignatureHelper")) tb = T_SIGNATURE; else if (o->cls == K.rmethod && OF(o, "mhandle", Method *)->ngargs) tb = T_METHODSPEC; LOCKED(); const u32 k = tok_new(im, tb, 0, NULL, o); UNLOCK(); return k;
 }
-IC(em_token) { RET(u32, obj_token(A(Object *, 0), A(Object *, 1))); }
-IC(em_mtoken) { Array *v = A(Array *, 2); if (v && v->len) clr_unsupported("gọi phương thức vararg trong Reflection.Emit"); RET(u32, obj_token(A(Object *, 0), A(Object *, 1))); }
+IC(em_token) { if (!A(Object *, 1)) throw_argnull(t, "obj"); RET(u32, obj_token(A(Object *, 0), A(Object *, 1))); }
+IC(em_mtoken) { Array *v = A(Array *, 2); if (v && v->len) clr_unsupported("gọi phương thức vararg trong Reflection.Emit"); if (!A(Object *, 1)) throw_argnull(t, "method"); RET(u32, obj_token(A(Object *, 0), A(Object *, 1))); }
 IC(em_reg) { Object *mb = A(Object *, 0), *o = A(Object *, 1); const u32 k = A(u32, 2); LOCKED(); ent_put(mod_image(mb), k, 0, NULL, o); UNLOCK(); }
 IC(em_getreg) { Ent *e = ent_get(mod_image(A(Object *, 0)), A(u32, 1)); RET(Object *, e && e->gc ? gch_get(e->gc) : NULL); }
 IC(em_save) { (void)a; clr_unsupported("AssemblyBuilder.Save"); }
