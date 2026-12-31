@@ -456,6 +456,8 @@ Object *clr_exc_new(ClrThread *t, const char *ns, const char *name, const char *
     for (u32 i = 0; i < c->nmethods; i++) { Method *x = &c->methods[i]; if (strcmp(x->name, ".ctor")) continue; mth_sig(x); if (msg ? x->nparams == 1 && x->params[0] == K.string : x->nparams == 0) m = x; }
     if (!m) die("clr: %s không có ctor cần dùng", name);
     clr_invoke(t, m, (u64[]){ (u64)o, (u64)s }, NULL);
+    static const char lead[] = "Could not load file or assembly '"; if (msg && !strcmp(name, "FileNotFoundException") && !strncmp(msg, lead, sizeof lead - 1)) { // FileName: tên assembly hay tệp không thấy
+        const char *q = msg + sizeof lead - 1, *e = strstr(q, "' or one of its"); if (e) { String *f = str_utf8n(t, q, e - q); FLD(o, fld_off(c, "<FileName>k__BackingField"), String *) = f; } }
     return o;
 }
 void clr_throw_new(ClrThread *t, const char *ns, const char *name, const char *fmt, ...) {

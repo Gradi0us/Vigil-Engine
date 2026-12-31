@@ -59,6 +59,7 @@ struct Image {
     void **strs;                        // ldstr đã nội hoá, theo lệch trong #US (bảng băm nhỏ)
     void *user;
     Object *asm_obj, *mod_obj;          // RuntimeAssembly, RuntimeModule
+    Image *manifest; Image **files;      // netmodule: assembly chứa nó; assembly nhiều tệp: các netmodule theo dòng bảng File, xem image_module
     bool corlib, from_bytes, refonly; u8 wraps; int dom; // dom: AppDomain đã nạp nó, 0 là mặc định
     struct Dyn *dyn;                    // Reflection.Emit, xem clr_emit.c
 };
@@ -68,6 +69,7 @@ Image *image_from_bytes(const u8 *data, size_t n);
 extern __thread bool image_refonly;                      // đang nạp cho ReflectionOnlyLoad
 Image *image_by_name(const char *name, Image *asker);   // nạp theo tên đơn, NULL nếu không thấy
 Image *image_asmref(Image *im, u32 row);
+Image *image_module(Image *im, u32 row);                 // netmodule ở dòng row của bảng File; NULL nếu thiếu tệp hay chỉ là tệp tài nguyên
 const u8 *image_rva(Image *im, u32 rva);
 u32 md(Image *im, int table, u32 row, int col);         // row đếm từ 1
 static inline const char *md_str(Image *im, u32 off) { return (const char *)im->strings + off; }

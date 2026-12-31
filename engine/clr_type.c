@@ -226,7 +226,10 @@ static Class *typeref(Image *im, u32 row) {
     const u32 scope = md(im, T_TYPEREF, row, 0); const char *name = md_name(im, T_TYPEREF, row, 1), *ns = md_name(im, T_TYPEREF, row, 2); Class *c = NULL;
     switch (scope & 3) {
     case 0: c = image_find(im, ns, name); break;
-    case 1: clr_type_error("System", "TypeLoadException", "Multi-module assemblies are not supported."); return NULL;
+    case 1: { // module khác của cùng assembly
+        const char *mn = md_name(im, T_MODULEREF, scope >> 2, 0); Image *top = im->manifest ? im->manifest : im, *to = !strcmp(md_name(top, T_MODULE, 1, 1), mn) ? top : NULL; for (u32 i = 1; i <= top->t[T_FILE].rows && !to; i++) if (!strcasecmp(md_name(top, T_FILE, i, 1), mn)) to = image_module(top, i);
+        if (!to) { clr_type_error("System.IO", "FileNotFoundException", "Could not load file or assembly '%s' or one of its dependencies. The system cannot find the file specified.", mn); return NULL; } if (!(c = image_find(to, ns, name))) return no_type(im, ns, name, top->name); break;
+    }
     case 2: {
         Image *to = image_asmref(im, scope >> 2);
         if (!to) {

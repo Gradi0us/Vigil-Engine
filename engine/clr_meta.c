@@ -260,9 +260,21 @@ Class *image_find(Image *im, const char *ns, const char *name) {
         if (!strcmp(md_name(im, T_EXPTYPE, i, 2), name) && !strcmp(md_name(im, T_EXPTYPE, i, 3), ns)) return exported(im, i);
     return NULL;
 }
+Image *image_module(Image *im, u32 row) {
+    if (row - 1 >= im->t[T_FILE].rows || (md(im, T_FILE, row, 0) & 1)) return NULL; LOCKED(); if (!im->files) im->files = perm((im->t[T_FILE].rows + 1) * sizeof(void *)); Image *r = im->files[row];
+    if (!r && !im->from_bytes) { // nằm cạnh tệp chính
+        char p[2048]; const char *s = strrchr(im->path, '/'); snprintf(p, sizeof p, "%.*s/%s", s ? (int)(s - im->path) : 0, im->path, md_name(im, T_FILE, row, 1)); const int fd = open(p, O_RDONLY | O_CLOEXEC); struct stat st;
+        if (fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size >= 0x200) {
+            void *m = mmap(NULL, (size_t)st.st_size + 64, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0); Image *n = perm(sizeof *n); if (m != MAP_FAILED) { n->file = m; n->file_size = (size_t)st.st_size; snprintf(n->path, sizeof n->path, "%.1023s", p); if (image_parse(n, true)) { r = n; r->manifest = im; r->name = im->name; r->culture = im->culture; memcpy(r->ver, im->ver, sizeof r->ver); memcpy(r->token, im->token, 8); r->has_token = im->has_token; r->corlib = false; r->dom = im->dom; r->refonly = im->refonly; im->files[row] = r; } else munmap(m, (size_t)st.st_size + 64); }
+        }
+        if (fd >= 0) close(fd);
+    }
+    UNLOCK(); return r;
+}
 static Class *exported(Image *im, u32 row) {
     const u32 impl = md(im, T_EXPTYPE, row, 4);
     if ((impl & 3) == 1) { Image *to = image_asmref(im, impl >> 2); return to && to != im ? image_find(to, md_name(im, T_EXPTYPE, row, 3), md_name(im, T_EXPTYPE, row, 2)) : NULL; }
+    if (!(impl & 3) && impl) { Image *to = image_module(im, impl >> 2); return to ? image_find(to, md_name(im, T_EXPTYPE, row, 3), md_name(im, T_EXPTYPE, row, 2)) : NULL; }
     return NULL;
 }
 const char *image_resource(Image *im, const char *name, const u8 **p, u32 *n) {

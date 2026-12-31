@@ -51,10 +51,10 @@ Object *field_object(ClrThread *t, Field *f, Class *refl) {
 }
 static Object *prop_object(ClrThread *t, Prop *p, Class *refl) { Object *o = rget(p, refl); if (o) return o; Object *n = obj_new(t, K.rprop); FLD(n, FO(K.rprop, "klass"), Class *) = refl; FLD(n, FO(K.rprop, "prop"), Prop *) = p; return rput(p, refl, n); }
 static Object *event_object(ClrThread *t, Prop *p, Class *refl) { Object *o = rget(p, refl); if (o) return o; Object *n = obj_new(t, K.revent); FLD(n, FO(K.revent, "klass"), Class *) = refl; FLD(n, FO(K.revent, "handle"), Prop *) = p; return rput(p, refl, n); }
-Object *assembly_object(ClrThread *t, Image *im) { if (im->asm_obj) return im->asm_obj; Object *o = obj_new(t, K.rassembly); FLD(o, FO(K.rassembly, "_mono_assembly"), Image *) = im; FLD(o, FO(K.rassembly, "fromByteArray"), u8) = im->from_bytes; LOCKED(); if (!im->asm_obj) { gc_root(&im->asm_obj); im->asm_obj = o; } UNLOCK(); return im->asm_obj; }
+Object *assembly_object(ClrThread *t, Image *im) { if (im->manifest) im = im->manifest; if (im->asm_obj) return im->asm_obj; Object *o = obj_new(t, K.rassembly); FLD(o, FO(K.rassembly, "_mono_assembly"), Image *) = im; FLD(o, FO(K.rassembly, "fromByteArray"), u8) = im->from_bytes; LOCKED(); if (!im->asm_obj) { gc_root(&im->asm_obj); im->asm_obj = o; } UNLOCK(); return im->asm_obj; }
 Object *module_object(ClrThread *t, Image *im) {
     if (im->mod_obj) return im->mod_obj; Object *as = assembly_object(t, im); Class *c = K.rmodule; Object *volatile o = obj_new(t, c); FLD(o, FO(c, "_impl"), Image *) = im; FLD(o, FO(c, "assembly"), Object *) = as; const char *nm = md_name(im, T_MODULE, 1, 1);
-    char w[1200]; if (im->from_bytes) snprintf(w, sizeof w, "<Unknown>"); else path_win(im->path, w, sizeof w); String *s = str_utf8(t, w); FLD(o, FO(c, "fqname"), String *) = s; s = str_utf8(t, nm); FLD(o, FO(c, "name"), String *) = s; FLD(o, FO(c, "scopename"), String *) = s; FLD(o, FO(c, "token"), u32) = 1;
+    char w[1200]; if (im->from_bytes) snprintf(w, sizeof w, "<Unknown>"); else path_win(im->path, w, sizeof w); String *s = str_utf8(t, w); FLD(o, FO(c, "fqname"), String *) = s; s = str_utf8(t, nm); FLD(o, FO(c, "scopename"), String *) = s; { const char *b = strrchr(im->path, '/'); if (!im->from_bytes && b) s = str_utf8(t, b + 1); } FLD(o, FO(c, "name"), String *) = s; /* Name là tên tệp, ScopeName là tên trong bảng Module */ FLD(o, FO(c, "token"), u32) = 1;
     LOCKED(); if (!im->mod_obj) { gc_root(&im->mod_obj); im->mod_obj = o; } UNLOCK(); return im->mod_obj;
 }
 typedef struct { void **data; i32 len; i32 cap; } PArr;
@@ -512,13 +512,25 @@ IC(as_codebase) { Image *im = IMG(0); char b[1300] = "file:///"; if (im->dyn && 
 IC(as_rtver) { RET(String *, str_utf8(t, IMG(0)->runtime_ver)); }
 IC(as_gac) { RET(i32, strstr(IMG(0)->path, "/mono-2.0/") || strstr(IMG(0)->path, "/lib/mono/") ? 1 : 0); }
 IC(as_entry) { Image *im = IMG(0); if (!im->entry) { RET(u64, 0); return; } Method *m = mth_token(im, im->entry, NULL, NULL); RET(Object *, method_object(t, m, NULL)); }
-IC(as_resinfo) { Image *im = IMG(0); char *n = str_c(A(String *, 1)); Object *o = A(Object *, 2); bool ok = false; for (u32 i = 1; i <= im->t[T_MANRES].rows; i++) if (!strcmp(md_name(im, T_MANRES, i, 2), n)) { ok = true; if (!md(im, T_MANRES, i, 3)) FLD(o, fld_off(o->cls, "<ResourceLocation>k__BackingField"), u32) = 5; } free(n); RET(i32, ok); }
+IC(as_resinfo) { Image *im = IMG(0); char *n = str_c(A(String *, 1)); Object *o = A(Object *, 2); bool ok = false; for (u32 i = 1; i <= im->t[T_MANRES].rows; i++) if (!strcmp(md_name(im, T_MANRES, i, 2), n)) { ok = true; const u32 im_ = md(im, T_MANRES, i, 3); if (!im_) FLD(o, fld_off(o->cls, "<ResourceLocation>k__BackingField"), u32) = 5; else if ((im_ & 3) == 0) { String *fn = str_utf8(t, md_name(im, T_FILE, im_ >> 2, 1)); FLD(o, fld_off(o->cls, "<FileName>k__BackingField"), String *) = fn; } else if ((im_ & 3) == 1) { Image *to = image_asmref(im, im_ >> 2); Object *ao = to ? assembly_object(t, to) : NULL; FLD(o, fld_off(o->cls, "<ReferencedAssembly>k__BackingField"), Object *) = ao; FLD(o, fld_off(o->cls, "<ResourceLocation>k__BackingField"), u32) = 2; } } free(n); RET(i32, ok); }
 IC(as_resnames) { Image *im = IMG(0); const u32 n = im->t[T_MANRES].rows; Array *volatile v = arr_new(t, K.a_string, n); for (u32 i = 0; i < n; i++) { String *s = str_utf8(t, md_name(im, T_MANRES, i + 1, 2)); ARR(v, String *)[i] = s; } RET(Array *, v); }
 IC(as_res) { Image *im = IMG(0); char *n = str_c(A(String *, 1)); i32 *sz = A(i32 *, 2); Object **mo = A(Object **, 3); const u8 *p = NULL; u32 k = 0; const char *f = image_resource(im, n, &p, &k); free(n); *mo = module_object(t, im); *sz = (i32)k; RET(const u8 *, f ? p : NULL); }
 IC(as_mod) { RET(Object *, module_object(t, IMG(0))); }
-IC(as_mods) { Object *m = module_object(t, IMG(0)); Array *v = arr_new(t, cls_array(cls_get("System.Reflection", "Module")), 1); ARR(v, Object *)[0] = m; RET(Array *, v); }
+static void file_path(Image *im, const char *n, char *w, size_t cap) { char h[2048]; const char *s = strrchr(im->path, '/'); snprintf(h, sizeof h, "%.*s/%s", s ? (int)(s - im->path) : 0, im->path, n); path_win(h, w, cap); }
+IC(as_mods) { // module chính, rồi các netmodule và tệp tài nguyên ghi trong bảng File
+    Image *im = IMG(0); const u32 nf = im->t[T_FILE].rows; Object *m = module_object(t, im); Array *volatile v = arr_new(t, cls_array(cls_get("System.Reflection", "Module")), 1 + nf); ARR(v, Object *)[0] = m;
+    for (u32 i = 1; i <= nf; i++) {
+        const char *n = md_name(im, T_FILE, i, 1); if (md(im, T_FILE, i, 0) & 1) { // tệp tài nguyên
+            Object *as = assembly_object(t, im); Class *c = K.rmodule; Object *volatile o = obj_new(t, c); char w[1300]; if (im->from_bytes) snprintf(w, sizeof w, "%s", n); else file_path(im, n, w, sizeof w); FLD(o, FO(c, "assembly"), Object *) = as; String *s = str_utf8(t, w); FLD(o, FO(c, "fqname"), String *) = s; s = str_utf8(t, n); FLD(o, FO(c, "name"), String *) = s; FLD(o, FO(c, "scopename"), String *) = s; FLD(o, FO(c, "is_resource"), u8) = 1; ARR(v, Object *)[i] = o; continue; }
+        Image *x = image_module(im, i); if (!x) { char b[1000]; snprintf(b, sizeof b, "Could not load file or assembly '%s' or one of its dependencies. The system cannot find the file specified.", n); clr_throw_new(t, "System.IO", "FileNotFoundException", "%s", b); }
+        m = module_object(t, x); ARR(v, Object *)[i] = m;
+    } RET(Array *, v);
+}
 static Array *all_types(ClrThread *t, Image *im, bool exported) { const u32 n = im->t[T_TYPEDEF].rows; Class **v = malloc((n + 1) * sizeof *v); u32 k = 0; for (u32 i = 2; i <= n; i++) { if (exported) { u32 q = i; bool pub = true; while (im->nest_of[q]) { if ((md(im, T_TYPEDEF, q, 0) & 7) != 2) pub = false; q = im->nest_of[q]; } if ((md(im, T_TYPEDEF, q, 0) & 7) != 1) pub = false; if (!pub) continue; } v[k] = cls_typedef(im, i); if (clr_pending_type_error()) { free(v); clr_throw_type_error(t); } k++; } Array *a = types_array(t, v, k, false); free(v); return a; }
-IC(as_types) { RET(Array *, all_types(t, IMG(0), A(u8, 1))); }
+IC(as_types) {
+    Image *im = IMG(0); const bool ex = A(u8, 1); Array *volatile v = all_types(t, im, ex); for (u32 i = 1; i <= im->t[T_FILE].rows; i++) { Image *x = image_module(im, i); if (!x) continue; Array *volatile y = all_types(t, x, ex); Array *w = arr_new(t, v->o.cls, v->len + y->len); memcpy(w->data, v->data, 8 * (size_t)v->len); memcpy(w->data + 8 * (size_t)v->len, y->data, 8 * (size_t)y->len); v = w; }
+    RET(Array *, v);
+}
 static bool tn_bad(const char *n) { for (const char *q = n; *q; q++) if (*q == '\\' && q[1]) q++; else if ((*q == '&' || *q == '*') && q[1] == '[' && q[2] && q[2] != ']' && q[2] != ',' && q[2] != '*') return true;
     // tên kiểu sai cú pháp: '&' không phải dấu cuối, kiểu con trỏ hay tham chiếu làm tham số generic
     if (strchr("&*[", *n) || !*n) return true; for (const char *q = n; *q; q++) { if (*q == '\\' && q[1]) { q++; continue; } if (*q == '&' && q[1]) return true; if (*q == '*' && (q[1] == ']' || q[1] == ',') && q > n && q[-1] != '[' && q[-1] != ',') return true; } return false;
@@ -631,7 +643,11 @@ IC(fi_marsh) { Field *f = FH(A(Object *, 0)); RET(Object *, f->cls->kind <= K_IN
 IC(mi_retmarsh) { Method *m = A(Method *, 0); const u32 r_ = param_row(m, 0); RET(Object *, r_ ? marshal_attr(t, m->im, r_ << 1 | 1) : NULL); }
 IC(as_false) { RET(i32, 0); }
 IC(as_refonly) { RET(i32, IMG(0)->refonly); }
-IC(as_files) { Image *im = IMG(0); String *n = A(String *, 1); char w[1200]; path_win(im->path, w, sizeof w); String *s = str_utf8(t, w); if (n) { RET(Object *, NULL); return; } Array *volatile v = arr_new(t, K.a_string, 1); ARR(v, String *)[0] = s; RET(Array *, v); }
+IC(as_files) { // các tệp ngoài tệp chính; có tên thì trả đường dẫn của đúng tệp đó
+    Image *im = IMG(0); String *n = A(String *, 1); const bool all = A(u8, 2); const u32 nf = im->t[T_FILE].rows; char w[1300];
+    if (n) { char *q = str_c(n); for (u32 i = 1; i <= nf; i++) if (!strcasecmp(md_name(im, T_FILE, i, 1), q)) { file_path(im, md_name(im, T_FILE, i, 1), w, sizeof w); free(q); RET(String *, str_utf8(t, w)); return; } free(q); if (im->from_bytes) { RET(Object *, NULL); return; } path_win(im->path, w, sizeof w); String *s = str_utf8(t, w); const char *b = strrchr(w, '\\'); q = str_c(n); const bool me = !strcasecmp(b ? b + 1 : w, q); free(q); RET(Object *, me ? &s->o : NULL); return; }
+    u32 k = 0; for (u32 i = 1; i <= nf; i++) k += all || !(md(im, T_FILE, i, 0) & 1); Array *volatile v = arr_new(t, K.a_string, k); k = 0; for (u32 i = 1; i <= nf; i++) if (all || !(md(im, T_FILE, i, 0) & 1)) { file_path(im, md_name(im, T_FILE, i, 1), w, sizeof w); String *s = str_utf8(t, w); ARR(v, String *)[k++] = s; } RET(Array *, v);
+}
 const IcEnt ic_refl[] = {
     { "System.Reflection.RuntimeAssembly::get_ReflectionOnly", as_refonly }, { "System.Reflection.RuntimeAssembly::GetAotIdInternal", as_false }, { "System.Reflection.RuntimeAssembly::LoadPermissions", as_false }, { "System.Reflection.RuntimeAssembly::GetFilesInternal", as_files },
     { "System.Reflection.FieldInfo::get_marshal_info", fi_marsh }, { "System.Reflection.MonoMethodInfo::get_retval_marshal", mi_retmarsh },

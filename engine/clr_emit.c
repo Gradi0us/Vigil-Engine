@@ -259,9 +259,9 @@ IC(em_asm) {
     Object *ab = A(Object *, 0); char *n = str_c(OF(ab, "name", String *)); Image *im = dyn_image(n); free(n); String *v = OF(ab, "version", String *); if (v) { char *s = str_c(v); unsigned x[4] = { 0 }; sscanf(s, "%u.%u.%u.%u", x, x + 1, x + 2, x + 3); for (int i = 0; i < 4; i++) im->ver[i] = (u16)x[i]; free(s); }
     if (OF(ab, "culture", String *)) { char *q = str_c(OF(ab, "culture", String *)); im->culture = perm_str(q); free(q); } { Array *k = OF(ab, "public_key", Array *); if (k && k->len > 16) { public_key_token(k->data, (u32)k->len, im->token); im->has_token = true; } }
     { const u32 ac = OF(ab, "access", u32); im->dyn->norun = !(ac & 1); im->refonly = ac == 6; }
-    OF(ab, "_mono_assembly", Image *) = im; gc_root(&im->asm_obj); im->asm_obj = ab; extern void image_link(Image *); LOCKED(); image_link(im); UNLOCK();
+    OF(ab, "_mono_assembly", Image *) = im; gc_root(&im->asm_obj); im->asm_obj = ab; im->dom = dom_cur(); extern void image_link(Image *); LOCKED(); image_link(im); UNLOCK();
 }
-IC(em_mod) { Object *mb = A(Object *, 0), *ab = OF(mb, "assemblyb", Object *); Image *im = OF(ab, "_mono_assembly", Image *); LOCKED(); if (im->mod_obj) { Image *n = dyn_image(im->name); n->dyn->norun = im->dyn->norun; n->refonly = im->refonly; n->asm_obj = im->asm_obj; gc_root(&n->asm_obj); memcpy(n->ver, im->ver, sizeof n->ver); im = n; } gc_root(&im->mod_obj); im->mod_obj = mb; UNLOCK(); OF(mb, "_impl", Image *) = im; }
+IC(em_mod) { Object *mb = A(Object *, 0), *ab = OF(mb, "assemblyb", Object *); Image *im = OF(ab, "_mono_assembly", Image *); LOCKED(); if (im->mod_obj) { Image *n = dyn_image(im->name); n->dyn->norun = im->dyn->norun; n->refonly = im->refonly; n->dom = im->dom; n->asm_obj = im->asm_obj; gc_root(&n->asm_obj); memcpy(n->ver, im->ver, sizeof n->ver); im = n; } gc_root(&im->mod_obj); im->mod_obj = mb; UNLOCK(); OF(mb, "_impl", Image *) = im; }
 IC(em_nop) {}
 IC(em_str) { Object *mb = A(Object *, 0), *s = A(Object *, 1); LOCKED(); const u32 k = tok_new(mod_image(mb), 0x70, DSTR, NULL, s); UNLOCK(); RET(u32, k); }
 static u32 obj_token(Object *mb, Object *o, bool open) { // open: kiểu generic trần là thể hiện trên chính tham số của nó (mọi lệnh trừ ldtoken)
@@ -373,7 +373,7 @@ static void sv_decl(Sv *S, u32 parent, Array *v) { if (v) for (i32 i = 0; i < v-
 static void sv_resources(Sv *S, Array *v, u32 impl) {
     if (v) for (i32 i = 0; i < v->len; i++) {
         Array *d = VT(v, i, Array *, "data"); String *n = VT(v, i, String *, "name"), *fn = VT(v, i, String *, "filename"); const u32 at = VT(v, i, u32, "attrs"); if (impl) { SROW(T_MANRES, VT(v, i, u32, "offset"), at, sv_sobj(S, n), impl); continue; }
-        if (fn) { u8 h[20]; if (d) sha1_buf(d->data, (size_t)d->len, h); const u32 k = SROW(T_FILE, 1, sv_sobj(S, fn), d ? sv_blob(S, h, 20) : 0); SROW(T_MANRES, 0, at, sv_sobj(S, n), k << 2); continue; }
+        if (fn) { u8 h[20]; if (d) sha1_buf(d->data, (size_t)d->len, h); char *fp = str_c(fn), *bs = strrchr(fp, '\\'), *sl = strrchr(fp, '/'); if (sl > bs || !bs) bs = sl; const u32 fk = sv_str(S, bs ? bs + 1 : fp); free(fp); /* bảng File chỉ ghi tên, không ghi đường dẫn */ const u32 k = SROW(T_FILE, 1, fk, d ? sv_blob(S, h, 20) : 0); SROW(T_MANRES, 0, at, sv_sobj(S, n), k << 2); continue; }
         pad4(&S->res, 8); const u32 off = S->res.n, len = d ? (u32)d->len : 0; bn(&S->res, &len, 4); if (d) bn(&S->res, d->data, len); VT(v, i, u32, "offset") = off; SROW(T_MANRES, off, at, sv_sobj(S, n), 0);
     }
 }
