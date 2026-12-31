@@ -332,6 +332,8 @@ static u64 icon_file(const u8 *b, size_t n, int want, bool cur) { // .ico, .cur
     if (h && cur) { gui_lock(); Icon *i = icon_get(h); if (i) i->cursor = true, i->hot = hot; gui_unlock(); }
     return h;
 }
+u64 gui_icon_data(const u8 *b, size_t n, int want, bool cur); // nt_com_picture.h
+u64 gui_icon_data(const u8 *b, size_t n, int want, bool cur) { return icon_file(b, n, want, cur); }
 static u64 load_image(Cpu *c, bool wide) { // (inst, tên, loại, cx, cy, cờ)
     const u64 inst = arg(c, 0), name = arg(c, 1); const u32 type = U32(2), fl = U32(5); const int cx = I32(3), cy = I32(4), want = cx ? cx : 32;
     u64 r = 0; size_t n; u16 *t; u32 len;

@@ -1251,9 +1251,8 @@ F(GetErrorInfo) { if (!arg(c, 1)) return E_INVALIDARG; *P(u64, 1) = (u64)thread_
 F(RegisterActiveObject) { if (P(u32, 3)) *P(u32, 3) = 1; return S_OK; }
 F(RevokeActiveObject) { return S_OK; }
 F(GetActiveObject) { if (P(u64, 2)) *P(u64, 2) = 0; return 0x800401E3u; } // MK_E_UNAVAILABLE
-F(OleLoadPicture) { if (P(u64, 4)) *P(u64, 4) = 0; return E_NOTIMPL; }
 F(OleLoadPicturePath) { if (P(u64, 5)) *P(u64, 5) = 0; return E_NOTIMPL; }
-F(OleCreatePictureIndirect) { if (P(u64, 3)) *P(u64, 3) = 0; return E_NOTIMPL; }
+#include "nt_com_picture.h"
 F(OleCreateFontIndirect) { if (P(u64, 2)) *P(u64, 2) = 0; return E_NOTIMPL; }
 
 // PROPVARIANT cùng khuôn với VARIANT, thêm vài kiểu

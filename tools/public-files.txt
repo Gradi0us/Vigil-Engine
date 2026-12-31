@@ -316,6 +316,7 @@ engine/nt_clr_anh.c
 engine/nt_cmd.inc
 engine/nt_com.c
 engine/nt_com_moniker.h
+engine/nt_com_picture.h
 engine/nt_com_rpc.h
 engine/nt_com_typelib.h
 engine/nt_core.c
