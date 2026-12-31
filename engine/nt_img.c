@@ -232,7 +232,7 @@ static Surf *cursor_drawn(u32 id, Pt *hot) {
 }
 
 // ==== biểu tượng và con trỏ ====
-typedef struct { Surf *s; Pt hot; bool cursor; } Icon;
+typedef struct { Surf *s; Pt hot; bool cursor, mono; } Icon; // mono: dựng từ hai mặt nạ 1 bit, không có ảnh màu
 static Icon icons[4096], std_icons[2][256]; static u32 icon_n;
 enum { ICON_BASE = 0x40000 };
 static u64 icon_add(Surf *s, Pt hot, bool cur) {
@@ -240,7 +240,7 @@ static u64 icon_add(Surf *s, Pt hot, bool cur) {
     gui_lock();
     u32 k = 0;
     while (k < icon_n && icons[k].s) k++;
-    if (k < 4096) { icons[k] = (Icon){ s, hot, cur }; icon_n = MAX(icon_n, k + 1); } else surf_unref(s);
+    if (k < 4096) { icons[k] = (Icon){ s, hot, cur, false }; icon_n = MAX(icon_n, k + 1); } else surf_unref(s);
     gui_unlock();
     return k < 4096 ? ICON_BASE + k * 4 : 0;
 }
@@ -253,6 +253,8 @@ static Icon *icon_get(u64 h) { // giữ khoá khi dùng kết quả
     if (!i->s) { i->cursor = cur; i->s = cur ? cursor_drawn(id, &i->hot) : icon_drawn(id, 32); if (!cur) i->hot = (Pt){ 16, 16 }; }
     return i->s ? i : NULL;
 }
+bool icon_known(u64 h);                              // nt_user.c hỏi, đang giữ khoá
+bool icon_known(u64 h) { return icon_get(h) != NULL; }
 static u16 rd16(const u8 *p) { u16 v; memcpy(&v, p, 2); return v; }
 static u32 rd32(const u8 *p) { u32 v; memcpy(&v, p, 4); return v; }
 static u64 icon_bits(const u8 *p, u32 n, bool cur) {
@@ -274,24 +276,28 @@ static u64 icon_group(u64 inst, u64 name, int want, bool cur) {
     u32 n = 0; const u8 *g = resource(inst, cur ? 12 : 14, name, &n); const u32 id = icon_pick(g, n, want, cur); const u8 *p = id ? resource(inst, cur ? 1 : 3, id, &n) : NULL;
     return p ? icon_bits(p, n, cur) : 0;
 }
+static bool has_resources(u64 inst) { const u8 *b = (const u8 *)(inst & ~3ull); if (rd16(b) != 0x5a4d) return false; const u8 *o = b + rd32(b + 0x3c) + 24; return rd32(o + (rd16(o) == 0x20b ? 112 : 96) + 16) != 0; }
+static bool std_known(u64 id, bool cur) { return id >= 32512 && (id <= (cur ? 32516u : 32518u) || (cur && ((id >= 32631 && id <= 32651) || id == 32671 || id == 32672))); }
 static u64 std_image(u64 id, bool cur) { return (cur ? STD_CURSOR : STD_ICON) + id; }
 static struct { u64 inst, name; u16 *text; bool cur; u64 h; } shared[256]; static int shared_n; // LoadIcon, LoadCursor trả cùng một hình cho cùng một tên
-static u64 load_icon(u64 inst, u64 name, bool wide, bool cur) {
+static u64 load_icon(Cpu *c, u64 inst, u64 name, bool wide, bool cur) {
     u16 *t; const u64 n = res_name(name, wide, &t);
-    if (!inst && n < 0x10000) { free(t); return std_image(n, cur); }
+    if (!inst && n < 0x10000) { free(t); if (std_known(n, cur)) return std_image(n, cur); if (c) set_err(c, 1814); return 0; }
+    u32 size; const bool there = inst && resource(inst, cur ? 12 : 14, n, &size);
     u64 h = 0;
     gui_lock();
     for (int i = 0; i < shared_n && !h; i++) if (shared[i].inst == inst && shared[i].cur == cur && (n < 0x10000 ? shared[i].name == n : shared[i].text && wsame(shared[i].text, (const u16 *)n))) h = shared[i].h;
     if (!h && (h = icon_group(inst, n, 32, cur)) && shared_n < 256) shared[shared_n].inst = inst, shared[shared_n].name = n < 0x10000 ? n : 1ull << 40, shared[shared_n].text = n < 0x10000 ? NULL : wdup((const u16 *)n), shared[shared_n].cur = cur, shared[shared_n++].h = h;
     gui_unlock();
     free(t);
-    return h ? h : std_image(32512, cur); // thiếu hình thì dùng hình chung, để chương trình đi tiếp
+    if (!h && !there) { if (c) set_err(c, has_resources(inst) ? 1814 : 1812); return 0; } // không có tên này, hay module không có tài nguyên
+    return h ? h : std_image(32512, cur); // có mà không đọc được thì dùng hình chung, để chương trình đi tiếp
 }
-API(user32_LoadIconA) { return load_icon(arg(c, 0), arg(c, 1), false, false); }
-API(user32_LoadIconW) { return load_icon(arg(c, 0), arg(c, 1), true, false); }
-API(user32_LoadCursorA) { return load_icon(arg(c, 0), arg(c, 1), false, true); }
-API(user32_LoadCursorW) { return load_icon(arg(c, 0), arg(c, 1), true, true); }
-u64 gui_load_icon(u64 inst, u64 name) { u32 n; return resource(inst, 14, name, &n) ? load_icon(inst, name, true, false) : 0; }
+API(user32_LoadIconA) { return load_icon(c, arg(c, 0), arg(c, 1), false, false); }
+API(user32_LoadIconW) { return load_icon(c, arg(c, 0), arg(c, 1), true, false); }
+API(user32_LoadCursorA) { return load_icon(c, arg(c, 0), arg(c, 1), false, true); }
+API(user32_LoadCursorW) { return load_icon(c, arg(c, 0), arg(c, 1), true, true); }
+u64 gui_load_icon(u64 inst, u64 name) { u32 n; return resource(inst, 14, name, &n) ? load_icon(NULL, inst, name, true, false) : 0; }
 u64 gui_load_bitmap(u64 inst, u64 name) { u32 n = 0; const u8 *p = resource(inst, 2, name, &n); return p ? gdi_bitmap_from_dib(p, n) : 0; }
 void gui_icon_size(u64 h, int *cx, int *cy) { gui_lock(); const Icon *i = icon_get(h); *cx = i ? i->s->w : 0; *cy = i ? i->s->h : 0; gui_unlock(); }
 void gui_icon_draw(u64 dc, u64 h, Rect to) { gui_lock(); const Icon *i = icon_get(h); if (i) gdi_draw_surf(dc, i->s, to, true); gui_unlock(); }
@@ -399,7 +405,9 @@ static u64 icon_masks(int w, int h, int bpp, const u8 *and_, const u8 *xor_, Pt 
         if (hole) { if (v) v = 0; else a = 0; } // mặt nạ 1 mà hình khác 0 là đảo màu nền; ở đây vẽ thành đen
         ((u32 *)(void *)(s->top + (ptrdiff_t)y * s->pitch))[x] = a ? 0xff000000 | v : 0;
     }
-    return icon_add(s, hot, cur);
+    const u64 made = icon_add(s, hot, cur);
+    if (made && bpp == 1) { gui_lock(); Icon *i = icon_get(made); if (i) i->mono = true; gui_unlock(); }
+    return made;
 }
 API(user32_CreateIcon) { return icon_masks(I32(1), I32(2), MAX((int)(arg(c, 3) & 255), 1) * (int)(arg(c, 4) & 255), P(u8, 5), P(u8, 6), (Pt){ I32(1) / 2, I32(2) / 2 }, false); }
 API(user32_CreateCursor) { return icon_masks(I32(3), I32(4), 1, P(u8, 5), P(u8, 6), (Pt){ I32(1), I32(2) }, true); }
@@ -416,7 +424,9 @@ API(user32_CopyImage) {
     return o ? gdi_bitmap_of(o) : 0;
 }
 API(user32_DestroyIcon) {
-    const u64 h = arg(c, 0); bool keep = h < ICON_BASE || h >= ICON_BASE + 4096 * 4;
+    const u64 h = arg(c, 0);
+    if (!h) { set_err(c, 1402); return 0; } // ERROR_INVALID_CURSOR_HANDLE
+    bool keep = h < ICON_BASE || h >= ICON_BASE + 4096 * 4;
     gui_lock();
     for (int i = 0; i < shared_n; i++) keep |= shared[i].h == h; // hình dùng chung không bị xoá
     Icon *i = keep ? NULL : icon_get(h);
@@ -427,14 +437,16 @@ API(user32_DestroyIcon) {
 API(user32_GetIconInfo) {
     u8 *o = P(u8, 1);
     gui_lock();
-    const Icon *i = icon_get(arg(c, 0)); const int w = i ? i->s->w : 0, h = i ? i->s->h : 0; const u32 head[3] = { !(i && i->cursor), i ? (u32)i->hot.x : 0, i ? (u32)i->hot.y : 0 };
-    Surf *m = i ? surf_new(w, h) : NULL, *k = i ? surf_new(w, h) : NULL;
+    const Icon *i = icon_get(arg(c, 0)); const int w = i ? i->s->w : 0, h = i ? i->s->h : 0; const bool mono = i && i->mono; const u32 head[3] = { !(i && i->cursor), i ? (u32)i->hot.x : 0, i ? (u32)i->hot.y : 0 };
+    Surf *m = i ? surf_new(w, mono ? h * 2 : h) : NULL, *k = i ? surf_new(w, h) : NULL; // hình đen trắng: mặt nạ AND ở trên, XOR ở dưới, không có ảnh màu
     for (int y = 0; m && k && y < h; y++) for (int x = 0; x < w; x++) { // màu trả ra chưa nhân alpha; mặt nạ trắng là trong suốt
         const u32 v = ((const u32 *)(const void *)(i->s->top + (ptrdiff_t)y * i->s->pitch))[x], a = v >> 24; u32 *q = (u32 *)(void *)(k->top + (ptrdiff_t)y * k->pitch) + x;
         ((u32 *)(void *)(m->top + (ptrdiff_t)y * m->pitch))[x] = a ? 0 : 0xffffff;
+        if (mono) ((u32 *)(void *)(m->top + (ptrdiff_t)(y + h) * m->pitch))[x] = v & 0xffffff;
         *q = a ? a << 24 | MIN((v >> 16 & 255) * 255 / a, 255u) << 16 | MIN((v >> 8 & 255) * 255 / a, 255u) << 8 | MIN((v & 255) * 255 / a, 255u) : 0;
     }
-    const u64 hb[2] = { m ? gdi_bitmap_of(m) : 0, k ? gdi_bitmap_of(k) : 0 };
+    const u64 hb[2] = { m ? gdi_bitmap_of(m) : 0, k && !mono ? gdi_bitmap_of(k) : 0 };
+    if (mono) surf_unref(k);
     gui_unlock();
     if (!i || !o) { set_err(c, 1402); return 0; }
     memset(o, 0, 32); memcpy(o, head, 12); memcpy(o + 16, hb, 16);

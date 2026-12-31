@@ -710,6 +710,12 @@ static u32 reserved_ordinals(const char *bare) {
 }
 extern u32 builtin_version(u8 *out, const char *file) __attribute__((weak)); // nt_core_shell.h: khối VS_VERSIONINFO, tối đa 4 KB
 extern u32 wow_door_add(Module *m, u64 at, u32 n) __attribute__((weak));     // nt_wow.c: n cửa 32 bit liền nhau trong ảnh; trả về số của cửa đầu
+// Hai DLL dùng chung một bảng nhưng bản thật thiếu hàm này: chương trình dò GetProcAddress để đoán đời của XInput.
+static bool absent_from(const char *bare, const char *name) {
+    static const struct { const char *dll, *name; } no[] = { { "xinput1_4", "XInputGetDSoundAudioDeviceGuids" }, { "xinput1_3", "XInputGetAudioDeviceIds" }, { "xinput1_2", "XInputGetAudioDeviceIds" }, { "xinput1_1", "XInputGetAudioDeviceIds" } };
+    for (size_t i = 0; i < sizeof no / sizeof *no; i++) if (!strcmp(no[i].dll, bare) && !strcmp(no[i].name, name)) return true;
+    return false;
+}
 static Image *made; // mọi ảnh tích hợp đã dựng
 static pthread_mutex_t made_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -726,6 +732,7 @@ static Image *image_build(const char *bare, const char *keys) { // đang giữ m
         size_t kn = strcspn(k, " ");
         for (int t = 0; t < TABLES; t++) for (const Api *a = tables[t]; a && a->name; a++) {
             if (!a->fn || strncmp(a->dll, k, kn) || a->dll[kn]) continue;
+            if (absent_from(bare, a->name)) continue;
             Slot *s = slot_find(k, kn, a->name);
             if (!s || s->a != a || (!strcmp(bare, "comctl32") && has_word(only_v6, a->name)) || (!strcmp(bare, "kernel32") && has_word(base_only, a->name))) continue;
             if (!s->number) s->number = rd32((u8 *)native_stub(a->dll, a->name, opt_on(OPT_MISSING) ? missing_bind(a) : a->fn) + 1) + 1;

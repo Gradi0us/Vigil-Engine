@@ -450,12 +450,17 @@ S(VirtualQuery) { return query(c, a[0], a[1], a[2], out); }
 S(VirtualQueryEx) { return query(c, a[1], a[2], a[3], out); }
 
 // ---- cửa sổ: GetWindowLong của Win32 chính là GetWindowLongPtr ----
+static bool own_slot(Cpu *c, u32 h, i32 at) { // ô riêng của cửa sổ, của lớp rộng đúng 4 byte ở đây; ghi 8 byte sẽ đè ô bên cạnh
+    if (at < 0) return false;
+    char t[16] = { 0 }; wow_engine(c, "user32", "GetClassNameA", 3, (u64[]){ wow_ptr64(h), (u64)t, 16 });
+    return strcmp(t, "#32770") != 0;
+}
 static i32 long_at(Cpu *c, u32 h, i32 at) { // ô riêng của hộp thoại: DWL_DLGPROC là 4 ở đây, 8 trong engine; DWL_USER là 8 ở đây, 16 trong engine
     if (at != 4 && at != 8) return at;
     char t[16] = { 0 }; wow_engine(c, "user32", "GetClassNameA", 3, (u64[]){ wow_ptr64(h), (u64)t, 16 });
     return strcmp(t, "#32770") ? at : 2 * at;
 }
-#define LONGPTR(n, k) S(n) { u64 v[3] = { wow_ptr64(a[0]), (u64)(i64)(#n[3] == 'W' ? long_at(c, a[0], (i32)a[1]) : (i32)a[1]), k > 2 ? wow_ptr64(a[2]) : 0 }; char t[40]; size_t z = strlen(#n); snprintf(t, sizeof t, "%.*sPtr%c", (int)z - 1, #n, #n[z - 1]); RET(wow_ptr32(wow_engine(c, "user32", t, k, v))); }
+#define LONGPTR(n, k) S(n) { if (own_slot(c, a[0], (i32)a[1])) RET((u32)wow_engine(c, "user32", #n, k, (u64[]){ wow_ptr64(a[0]), (u64)a[1], k > 2 ? a[2] : 0 })); u64 v[3] = { wow_ptr64(a[0]), (u64)(i64)(#n[3] == 'W' ? long_at(c, a[0], (i32)a[1]) : (i32)a[1]), k > 2 ? wow_ptr64(a[2]) : 0 }; char t[40]; size_t z = strlen(#n); snprintf(t, sizeof t, "%.*sPtr%c", (int)z - 1, #n, #n[z - 1]); RET(wow_ptr32(wow_engine(c, "user32", t, k, v))); }
 LONGPTR(GetWindowLongA, 2) LONGPTR(GetWindowLongW, 2) LONGPTR(SetWindowLongA, 3) LONGPTR(SetWindowLongW, 3)
 LONGPTR(GetClassLongA, 2) LONGPTR(GetClassLongW, 2) LONGPTR(SetClassLongA, 3) LONGPTR(SetClassLongW, 3)
 
@@ -514,7 +519,7 @@ S(CallWindowProcA) { return a[4] >> 16 && send(c, "CallWindowProcA", a, 2, wow_s
 S(CallWindowProcW) { return a[4] >> 16 && send(c, "CallWindowProcW", a, 2, wow_stub_name(a[0]), out); }
 S(SendInput) { // INPUT: 28 byte ở đây, 40 byte trong engine
     u32 n = a[0] > 1024 ? 1024 : a[0]; u64 t[1024 / 8 * 5];
-    if (a[2] != 28 || !a[1]) { set_err(c, 87); RET(0); }
+    if (a[2] != 28 || !a[1] || !n) { set_err(c, 87); RET(0); }
     u32 done = 0;
     while (done < n) {
         u32 k = n - done > 128 ? 128 : n - done; memset(t, 0, 40 * (size_t)k);
@@ -537,6 +542,34 @@ S(GetRawInputData) { // RAWINPUTHEADER: 16 byte ở đây, 24 byte trong engine
     u64 dev, w; u32 total; memcpy(&total, t + 4, 4); memcpy(&dev, t + 8, 8); memcpy(&w, t + 16, 8);
     u32 *o = PTR(u32, a[2]); memcpy(o, t, 4); o[1] = total - 8; o[2] = wow_ptr32(dev); o[3] = (u32)w; memcpy(o + 4, t + 24, r - 24);
     RET(r - 8);
+}
+
+// Mảng RAWINPUTDEVICELIST (8 và 16 byte), RAWINPUTDEVICE (12 và 16 byte): bảng chữ ký chỉ đổi được một phần tử
+S(GetRawInputDeviceList) {
+    u64 t[2 * 64]; u32 *n = PTR(u32, a[1]), *o = PTR(u32, a[0]);
+    if (!n || a[2] != 8) { set_err(c, 87); RET(~0u); }
+    if (o && *n > 64) *n = 64;
+    const u32 r = (u32)wow_engine(c, "user32", "GetRawInputDeviceList", 3, (u64[]){ o ? (u64)t : 0, (u64)n, 16 });
+    for (u32 i = 0; o && r != ~0u && i < r; i++) o[i * 2] = wow_ptr32(t[i * 2]), o[i * 2 + 1] = (u32)t[i * 2 + 1];
+    RET(r);
+}
+S(RegisterRawInputDevices) {
+    u64 t[2 * 64]; const u32 *p = PTR(u32, a[0]);
+    if (!p || a[2] != 12 || !a[1] || a[1] > 64) { set_err(c, 87); RET(0); }
+    for (u32 i = 0; i < a[1]; i++) { memcpy(&t[i * 2], p + i * 3, 8); t[i * 2 + 1] = wow_ptr64(p[i * 3 + 2]); }
+    RET(wow_engine(c, "user32", "RegisterRawInputDevices", 3, (u64[]){ (u64)t, a[1], 16 }));
+}
+S(GetRegisteredRawInputDevices) {
+    u64 t[2 * 64]; u32 *n = PTR(u32, a[1]), *o = PTR(u32, a[0]);
+    if (!n || a[2] != 12) { set_err(c, 87); RET(~0u); }
+    if (o && *n > 64) *n = 64;
+    const u32 r = (u32)wow_engine(c, "user32", "GetRegisteredRawInputDevices", 3, (u64[]){ o ? (u64)t : 0, (u64)n, 16 });
+    for (u32 i = 0; o && r != ~0u && i < r; i++) { memcpy(o + i * 3, &t[i * 2], 8); o[i * 3 + 2] = wow_ptr32(t[i * 2 + 1]); }
+    RET(r);
+}
+S(GetRawInputBuffer) { // WOW64 thật cũng để nguyên bản ghi 64 bit (đầu 24 byte), chương trình 32 bit tự bù 8 byte
+    if (a[2] != 16) { set_err(c, 87); RET(~0u); }
+    RET(wow_engine(c, "user32", "GetRawInputBuffer", 3, (u64[]){ a[0], a[1], 24 }));
 }
 
 static bool set_hook(Cpu *c, const char *name, u32 *a, u64 *out) {
@@ -612,6 +645,7 @@ const WowSpecial wow_specials[] = {
     A(_allmul, 16) A(_alldiv, 16) A(_allrem, 16) A(_aulldiv, 16) A(_aullrem, 16) A(_allshl, 0) A(_allshr, 0) A(_aullshr, 0)
     A(EncodePointer, 4) { "DecodePointer", 4, s_EncodePointer }, { "EncodeSystemPointer", 4, s_EncodePointer }, { "DecodeSystemPointer", 4, s_EncodePointer }, { "RtlEncodePointer", 4, s_EncodePointer }, { "RtlDecodePointer", 4, s_EncodePointer },
     A(CreateThread, 24) { "_beginthreadex", -1, s_beginthreadex }, { "_beginthread", -1, s_beginthread }, A(SetWindowsHookExA, 16) A(SetWindowsHookExW, 16) A(SendMessageA, 16) A(SendMessageW, 16) A(SendDlgItemMessageA, 20) A(SendDlgItemMessageW, 20) A(SendInput, 12) A(GetRawInputData, 20)
+    A(GetRawInputDeviceList, 12) A(RegisterRawInputDevices, 12) A(GetRegisteredRawInputDevices, 12) A(GetRawInputBuffer, 12)
     A(GetStartupInfoA, 4) A(GetStartupInfoW, 4) A(GetLogicalProcessorInformation, 8) A(GetLogicalProcessorInformationEx, 12) A(IsWow64Process, 8) A(IsWow64Process2, 12) A(GetSystemInfo, 4) A(GetNativeSystemInfo, 4) A(VirtualQuery, 12) A(VirtualQueryEx, 16)
     A(GetWindowLongA, 8) A(GetWindowLongW, 8) A(SetWindowLongA, 12) A(SetWindowLongW, 12) A(GetClassLongA, 8) A(GetClassLongW, 8) A(SetClassLongA, 12) A(SetClassLongW, 12)
     { "RaiseException", 16, wow_s_RaiseException }, { "SetUnhandledExceptionFilter", 4, wow_s_SetFilter }, { "UnhandledExceptionFilter", 4, wow_s_CallFilter }, { "RtlUnwind", 16, wow_s_RtlUnwind },

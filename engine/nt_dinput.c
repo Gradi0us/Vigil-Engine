@@ -314,6 +314,7 @@ F(dev_getprop) {
     if (!h || h[1] != 16) return E_INVALIDARG;
     const int i = h[3] ? find_obj(d, h[2], h[3]) : -1;
     if (h[3] && i < 0) return E_NOTFOUND;
+    if (d->kind == KIND_KEYBOARD && ((id >= 4 && id <= 6) || id == 18 || id == 19)) return E_UNSUPPORTED; // bàn phím không có trục
     switch (id) {
     case 1: h[4] = d->cap; return DI_OK;
     case 2: h[4] = !d->abs; return DI_OK;             // DIPROPAXISMODE_ABS 0, REL 1
@@ -400,6 +401,7 @@ static u32 refresh(Device *d) {                       // trước mỗi lần đ
 }
 F(dev_state) { // (cỡ, *ra)
     DEV; const u32 size = U32(1); u8 *o = P(u8, 2);
+    if (!d->acquired) return E_NOTACQUIRED;
     if (!o || size != d->data_size) return E_INVALIDARG;
     const u32 r = refresh(d);
     if (r) return r;
@@ -437,7 +439,8 @@ typedef struct { const Guid *guid; u32 ofs, type, flags, pad; } FormatObj;
 typedef struct { u32 size, obj_size, flags, data_size, n, pad; const FormatObj *obj; } Format;
 F(dev_format) {
     DEV; const Format *f = P(Format, 1);
-    if (!f || f->size != 32 || f->obj_size != 24 || !f->obj || f->n > 4096 || f->data_size > 65536) return E_INVALIDARG;
+    if (!f) return E_POINTER;
+    if (f->size != 32 || f->obj_size != 24 || !f->obj || f->n > 4096 || f->data_size > 65536) return E_INVALIDARG;
     if (d->acquired) return E_ACQUIRED;
     i32 ofs[256]; int spare = d->n;
     memset(ofs, 0xff, sizeof(ofs));
@@ -462,7 +465,10 @@ F(dev_format) {
     return DI_OK;
 }
 F(dev_event) { DEV; if (d->acquired) return E_ACQUIRED; d->event = arg(c, 1); return DI_OK; }
-F(dev_coop) { DEV; const u32 k = U32(2), a = k & 3, b = k & 12; if ((a != 1 && a != 2) || (b != 4 && b != 8)) return E_INVALIDARG; if (d->acquired) return E_ACQUIRED; d->coop = k; return DI_OK; }
+F(dev_coop) { DEV; const u32 k = U32(2), a = k & 3, b = k & 12; if ((a != 1 && a != 2) || (b != 4 && b != 8)) return E_INVALIDARG; if (d->acquired) return E_ACQUIRED;
+    if (arg(c, 1) ? !gcall(api_address("user32", "IsWindow"), 1, arg(c, 1)) : k != 10) return 0x80070006u; // không cửa sổ thì chỉ được NONEXCLUSIVE | BACKGROUND
+    if (k == 9 && d->kind != KIND_PAD) return E_UNSUPPORTED; // giành riêng bàn phím, chuột ở phía sau: không cho
+    d->coop = k; return DI_OK; }
 static u64 object_info(Cpu *c, bool wide) { DEV; u8 *o = P(u8, 1); const int i = find_obj(d, U32(2), U32(3)); if (!o) return E_POINTER; if (i < 0) return E_NOTFOUND; u32 n; memcpy(&n, o, 4); return object_fill(d, i, o, n, wide) ? DI_OK : E_INVALIDARG; }
 F(dev_objinfo_a) { return object_info(c, false); }
 F(dev_objinfo_w) { return object_info(c, true); }
@@ -693,7 +699,7 @@ F(DirectInput8Create) { // (hinst, bản, iid, *ra, ngoài)
     if (!P(void *, 3) || !P(Guid, 2)) return E_POINTER;
     *P(void *, 3) = NULL;
     if (arg(c, 4)) return E_NOAGG;
-    return U32(1) < 0x800 ? 0x8007047Eu : U32(1) > 0x800 ? 0x80070481u : create8(P(Guid, 2), P(void *, 3)); // cũ quá, mới quá
+    return !arg(c, 0) ? E_INVALIDARG : U32(1) < 0x800 ? 0x80070481u : U32(1) > 0x800 ? 0x8007047Eu : create8(P(Guid, 2), P(void *, 3)); // cũ quá, mới quá
 }
 F(DirectInputCreateA) { return P(void *, 2) ? input_new(0, 2, P(void *, 2)) : E_POINTER; }
 F(DirectInputCreateW) { return P(void *, 2) ? input_new(1, 2, P(void *, 2)) : E_POINTER; }

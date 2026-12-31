@@ -35,7 +35,7 @@ enum {
 enum { WS_CHILD = 0x40000000, WS_MINIMIZE = 0x20000000, WS_VISIBLE = 0x10000000, WS_DISABLED = 0x8000000, WS_CLIPSIBLINGS = 0x4000000, WS_CLIPCHILDREN = 0x2000000, WS_MAXIMIZE = 0x1000000,
        WS_VSCROLL = 0x200000, WS_HSCROLL = 0x100000, WS_TABSTOP = 0x10000, WS_CAPTION = 0xc00000, WS_BORDER = 0x800000, WS_DLGFRAME = 0x400000, WS_SYSMENU = 0x80000, WS_THICKFRAME = 0x40000, WS_GROUP = 0x20000, WS_MINIMIZEBOX = 0x20000, WS_MAXIMIZEBOX = 0x10000 };
 enum { EX_DLGFRAME = 1, EX_NOPARENTNOTIFY = 4, EX_TOPMOST = 8, EX_TRANSPARENT = 0x20, EX_TOOL = 0x80, EX_CLIENTEDGE = 0x200, EX_STATICEDGE = 0x20000, EX_LAYERED = 0x80000, EX_NOACTIVATE = 0x8000000, EX_CONTROLPARENT = 0x10000, EX_LEFTSCROLL = 0x4000 };
-enum { NOSIZE = 1, NOMOVE = 2, NOZORDER = 4, NOREDRAW = 8, NOACTIVATE = 16, FRAMECHANGED = 32, SHOWWINDOW = 64, HIDEWINDOW = 128, NOSENDCHANGING = 1024 };
+enum { NOSIZE = 1, NOMOVE = 2, NOZORDER = 4, NOREDRAW = 8, NOACTIVATE = 16, FRAMECHANGED = 32, SHOWWINDOW = 64, HIDEWINDOW = 128, NOSENDCHANGING = 1024, NOCLIENTSIZE = 0x800, NOCLIENTMOVE = 0x1000, STATECHANGE = 0x8000, WILL_ACTIVATE = 0x10000 }; // ba cờ cuối: Windows tự ghi vào WM_WINDOWPOSCHANGED
 #define CAPTION_H (screen_top ? 30 : 23)
 enum { MENU_H = 20, BAR_W = 17 }; // BAR_W: bề dày thanh cuộn
 enum { RAW_NONE, RAW_MOUSE, RAW_KEY, RAW_CALLBACK }; // Msg.raw & 255, chỉ dùng bên trong
@@ -51,11 +51,12 @@ typedef u64 (*Native)(u32 h, u32 msg, u64 wp, u64 lp, bool uni);
 typedef struct Class {
     u16 *name; u32 style; u64 proc, inst, icon, cursor, brush, menu, small; int cls_extra, wnd_extra; u8 *extra; bool uni, system; Native native;
 } Class;
-typedef struct { Msg *m; int n, cap; } List;
+typedef struct { Msg *m; int n, cap; u32 *fresh; bool hw; } List; // hw: hàng nhập liệu
 typedef struct Queue Queue;
 typedef struct Sent { struct Sent *next; int ban; u32 h, msg; u64 wp, lp, result, callback, data; bool uni, done, lost, nowait; Queue *from; } Sent; // ban: số thư của tiến trình khác, cộng 1
 struct Queue {
     Queue *next; Thread *t; u32 tid; pthread_cond_t cv; bool woken, quit; int quit_code;
+    u32 fresh, clear, only;                         // QS_*: loại thông điệp mới tới từ lần ngó hàng đợi trước; bit phải xoá ở lần ngó này; PM_QS_* của lần ngó này
     List posted, input; Sent *sent, *cur; u8 keys[256]; u32 time; Pt pt; u64 extra;
     u32 hook_at;                                    // móc đang chạy, để CallNextHookEx biết đi tiếp từ đâu
     u64 event;                                      // có tín hiệu cùng lúc với cv, cho MsgWaitForMultipleObjects chờ chung với handle của chương trình
@@ -67,6 +68,7 @@ typedef struct Win Win;
 typedef struct { int min, max, page, pos, track; bool dim[2], used; } Bar; // dim: mờ mũi tên đầu, cuối (EnableScrollBar). track: chỗ con trượt khi đang kéo
 struct Win {
     bool composition, attached;
+    bool owe_size, to_max, layered; u32 affinity; i32 dpi; // owe_size: còn nợ WM_SIZE, WM_MOVE lúc hiện lần đầu. to_max: khôi phục về phóng to. dpi: ngữ cảnh DPI lúc tạo
     Surf *early_frame;
     u32 h, idx; bool dying, uni, msgonly, lit, erase, nc_dirty, frozen;   // frozen: WM_SETREDRAW tắt
     Win *parent, *child, *next, *owner, *free_next; // child: con trên cùng; next: cửa sổ ngay bên dưới
@@ -286,7 +288,8 @@ static void compose_win(const Win *w) {
 }
 // Con nháy nhập liệu được vẽ đè lúc ghép, không vào mặt ảnh của cửa sổ, nên chương trình vẽ lại dưới nó không để vết.
 static struct { u32 h; Rect r; int hidden; double since; Surf *shape; } caret;
-static bool caret_phase(void) { return ((i64)((screen_ms() - caret.since) / 500) & 1) == 0; }
+u32 gui_blink_ms(void);                             // nt_gui.c
+static bool caret_phase(void) { return ((i64)((screen_ms() - caret.since) / gui_blink_ms()) & 1) == 0; }
 static bool caret_live(void) { const Win *w = caret.h ? win_get(caret.h) : NULL; return w && caret.hidden <= 0 && shown(w) && focus == w; }
 static bool caret_drawn;
 static void compose_caret(void) {
@@ -531,7 +534,7 @@ static Queue *queue(void) {
     pthread_condattr_init(&a);
     pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
     pthread_cond_init(&q->cv, &a);
-    q->t = self; q->tid = self->id;
+    q->t = self; q->tid = self->id; q->posted.fresh = q->input.fresh = &q->fresh; q->input.hw = true;
     gui_lock();
     if (!queues) cursor = ban_on ? ban_cursor() : (Pt){ screen_w / 2, screen_h / 2 };
     q->next = queues; queues = q;
@@ -551,8 +554,18 @@ static void wait_q(Queue *q, double ms) { // đang giữ khoá đúng một lầ
     q->woken = false;
 }
 static u32 now32(void) { return (u32)(u64)screen_ms(); } // cùng gốc với GetTickCount
+enum { QS_KEY_ = 1, QS_MOVE_ = 2, QS_BUTTON_ = 4, QS_POST_ = 0x108, QS_TIMER_ = 0x10, QS_PAINT_ = 0x20, QS_SEND_ = 0x40, QS_HOTKEY_ = 0x80, QS_RAW_ = 0x400, QS_EVERY = 0x5ff };
+static u32 msg_bit(const Msg *m, bool hw) {
+    const u32 k = m->message;
+    if (k == 0x312) return QS_HOTKEY_;
+    if (!hw) return QS_POST_;
+    return k == WM_INPUT ? QS_RAW_ : k == WM_MOUSEMOVE || k == WM_NCMOUSEMOVE ? QS_MOVE_ : (k > WM_MOUSEMOVE && k <= WM_MOUSEHWHEEL) || (k > WM_NCMOUSEMOVE && k <= 0xad) ? QS_BUTTON_ : QS_KEY_;
+}
+static u64 extra_ring[256]; static u32 extra_at; static u64 inject_extra; static bool injected; // GetMessageExtraInfo của sự kiện bơm vào; Msg.priv giữ số ô, cộng 1
 static bool push(List *l, Msg m) {
     if (l->n >= 10000) return false;
+    if (l->hw && inject_extra && !m.priv) { extra_ring[extra_at++ & 255] = inject_extra; m.priv = ((extra_at - 1) & 255) + 1; }
+    if (l->fresh) *l->fresh |= msg_bit(&m, l->hw);
     if (l->n == l->cap) { int cap = l->cap ? l->cap * 2 : 32; Msg *p = realloc(l->m, (size_t)cap * sizeof(Msg)); if (!p) return false; l->m = p; l->cap = cap; }
     l->m[l->n++] = m;
     return true;
@@ -691,7 +704,7 @@ static void run_sent(Queue *q) { // không giữ khoá
         if (mine) free(s);
     }
 }
-static void enqueue_sent(Queue *to, Sent *s) { Sent **p = &to->sent; while (*p) p = &(*p)->next; *p = s; wake(to); }
+static void enqueue_sent(Queue *to, Sent *s) { to->fresh |= QS_SEND_; Sent **p = &to->sent; while (*p) p = &(*p)->next; *p = s; wake(to); }
 static u64 send_cross(Queue *to, u32 h, u32 msg, u64 wp, u64 lp, bool uni, double limit, bool *ok) { // vào với khoá đang giữ, ra thì đã nhả
     Queue *me = queue();
     Sent *s = calloc(1, sizeof(*s));
@@ -782,14 +795,27 @@ static bool holds_focus(const Win *w);
 static u64 pack(int x, int y) { return ((u32)x & 0xffff) | (u64)((u32)y & 0xffff) << 16; }
 
 // ==== khung viền ====
-static Rect frame_of(u32 style, u32 ex, bool menu) { // độ nở ra mỗi phía, theo số của Windows 10
-    int b = style & WS_THICKFRAME ? 8 : style & WS_DLGFRAME ? 3 : style & WS_BORDER ? 1 : 0;
+// EXE ghi phiên bản hệ con từ 6.0 (mọi bộ dịch từ VS2012) thì Windows cho khung có đệm: viền cố định của cửa sổ có tiêu đề cũng dày 8. EXE cũ hơn thấy số cũ.
+bool gui_new_frames(void);
+bool gui_new_frames(void) {
+    static int known = -1;
+    if (known < 0) { const u8 *b = main_module ? (const u8 *)main_module->base : NULL; u16 v = 6; u32 at; if (b && b[0] == 'M' && b[1] == 'Z') memcpy(&at, b + 0x3c, 4), memcpy(&v, b + at + 72, 2); known = v >= 6; }
+    return known;
+}
+int gui_scaled(int v, int dpi);
+int gui_scaled(int v, int dpi) { return (v * dpi + 48) / 96; }
+static Rect frame_dpi(u32 style, u32 ex, bool menu, int dpi) { // độ nở ra mỗi phía
+    const bool cap = (style & WS_CAPTION) == WS_CAPTION; int b;
+    if (gui_new_frames()) { const int pad = gui_scaled(4, dpi), size = gui_scaled(1, dpi) + 2; b = style & WS_THICKFRAME ? size + pad + ((style & WS_BORDER) != 0) : cap ? size + pad + 1 : style & WS_DLGFRAME ? 3 : (style & WS_BORDER) != 0; }
+    else b = style & WS_THICKFRAME ? 8 : style & WS_DLGFRAME ? 3 : (style & WS_BORDER) != 0;
     if (ex & EX_DLGFRAME && b < 3) b = 3;
     if (ex & EX_CLIENTEDGE) b += 2;
     if (ex & EX_STATICEDGE) b += 1;
-    int cap = (style & WS_CAPTION) == WS_CAPTION ? CAPTION_H : 0;
-    return (Rect){ b, b + cap + (menu && !(style & WS_CHILD) ? MENU_H : 0), b, b };
+    return (Rect){ b, b + (cap ? gui_scaled(CAPTION_H - 1, dpi) + 1 : 0) + (menu && !(style & WS_CHILD) ? gui_scaled(MENU_H - 1, dpi) + 1 : 0), b, b };
 }
+static Rect frame_of(u32 style, u32 ex, bool menu) { return frame_dpi(style, ex, menu, 96); }
+static u32 edge_ex(u32 style, u32 ex) { return ex & EX_DLGFRAME || (!(ex & EX_STATICEDGE) && style & (WS_DLGFRAME | WS_THICKFRAME)) ? ex | 0x100 : ex & ~0x100u; } // WS_EX_WINDOWEDGE do Windows tự tính
+static bool sizes_asked(u32 style) { return style & WS_THICKFRAME || !(style & (WS_POPUP | WS_CHILD)); } // cửa sổ được hỏi WM_GETMINMAXINFO
 static bool menu_bar(u64 menu);                      // nt_menu.c: menu có thật và có mục
 static void menu_bar_paint(u32 h, u64 dc, Rect r);
 static Rect win_border(const Win *w) { return frame_of(w->style, w->ex, w->menu && !(w->style & WS_CHILD) && menu_bar(w->menu)); }
@@ -812,7 +838,7 @@ static bool tool_window(const Win *w) { return w->ex & EX_TOOL; }
 static Rect button_box(const Win *w, int i) { // 0 đóng, 1 phóng, 2 thu; theo toạ độ cửa sổ
     if (screen_top) { const int f = frame_of(w->style, w->ex, false).l, l = MAX(f - 1, 0) + 5 + (i == 0 ? 0 : i == 2 ? 30 : 60); return (Rect){ l, 0, l + 30, f + CAPTION_H }; } // đèn bên trái: đóng, thu, phóng
     int b = frame_of(w->style, w->ex, false).l, right = width(w->wr) - b - i * 34;
-    return (Rect){ right - 34, w->style & WS_THICKFRAME ? 4 : b, right, b + CAPTION_H - 1 };
+    return (Rect){ right - 34, w->style & WS_THICKFRAME || b >= 8 ? 4 : b, right, b + CAPTION_H - 1 };
 }
 static int button_count(const Win *w) { return !(w->style & WS_SYSMENU) ? 0 : w->style & (WS_MINIMIZEBOX | WS_MAXIMIZEBOX) && !tool_window(w) ? 3 : 1; }
 static u64 nc_icon(const Win *w) { u64 k = w->small ? w->small : w->icon; return screen_top || tool_window(w) || w->ex & EX_DLGFRAME || !(w->style & WS_SYSMENU) || (k >= STD_ICON && k < STD_ICON + 0x10000) ? 0 : k; }
@@ -937,7 +963,7 @@ static u32 hit_test(const Win *w, int x, int y) { // toạ độ màn hình -> H
         if (y >= H - 8) return (u32[]){ 16, 15, 17 }[col];
         if (col != 1) return col ? 11 : 10;
     }
-    if (cap && y < b + CAPTION_H) return nc_icon(w) && x >= b && x < b + 22 ? 3 : 2;
+    if (cap && y < b + CAPTION_H) return x >= b && x < b + 22 && (nc_icon(w) || (!screen_top && w->style & WS_SYSMENU && !tool_window(w) && !(w->ex & EX_DLGFRAME))) ? 3 : 2;
     return y < f.t ? 5 : 18;
 }
 
@@ -947,6 +973,7 @@ static void invalidate(Win *w, const Rect *r, bool erase, bool kids) { // r theo
     if (rect_empty(k) || w->frozen) return;
     if (w->update.n > 40) rgn_set(&w->update, rect_or(rgn_box(&w->update), k)); else { const Rgn one = { 1, 1, &k }; rgn_or(&w->update, &one); }
     w->erase |= erase;
+    w->q->fresh |= QS_PAINT_;
     wake(w->q);
     if (!kids || w->style & WS_CLIPCHILDREN) return; // cha không chừa chỗ cho con thì con cũng phải vẽ lại
     for (Win *c = w->child; c; c = c->next) {
@@ -1094,7 +1121,9 @@ static bool set_pos(u32 h, u64 after, int x, int y, int cx, int cy, u32 fl) {
     if (after < (u64)-2 && ban_foreign(after)) fl |= NOZORDER;
     gui_lock();
     Win *w = win_get(h);
-    if (!w) { gui_unlock(); return false; }
+    if (!w || (!(fl & NOZORDER) && after > 1 && after < (u64)-2 && !win_get(after))) { gui_unlock(); return false; }
+    const Pt off = { w->cr.l, w->cr.t }, was_client = { width(w->cr), height(w->cr) }; const u32 state = fl & STATECHANGE; const bool will = fl & WILL_ACTIVATE || (!(fl & (NOACTIVATE | HIDEWINDOW)) && !w->parent && w->style & WS_VISIBLE);
+    fl &= 0x67ff;
     WinPos p = { h, after, x, y, cx, cy, fl };
     if (fl & NOMOVE) p.x = w->wr.l, p.y = w->wr.t;
     if (fl & NOSIZE) p.cx = width(w->wr), p.cy = height(w->wr);
@@ -1130,14 +1159,16 @@ static bool set_pos(u32 h, u64 after, int x, int y, int cx, int cy, u32 fl) {
     if (!z) p.flags |= NOZORDER;
     gui_unlock();
     if (sized || fl & FRAMECHANGED) nc_calc(h, false);
+    if (will && active != w && !(fl & NOSENDCHANGING)) { WinPos up = { h, 0, 0, 0, 0, 0, NOSIZE | NOMOVE }; send(h, WM_WINDOWPOSCHANGING, 0, &up); } // lượt nâng cửa sổ lên của việc kích hoạt
     gui_lock();
     ban_sync();
     if (!(w = win_get(h))) { gui_unlock(); return true; }
     p.x = w->wr.l; p.y = w->wr.t; p.cx = width(w->wr); p.cy = height(w->wr);
+    p.flags |= state | (width(w->cr) == was_client.x && height(w->cr) == was_client.y ? NOCLIENTSIZE : 0) | (w->cr.l == off.x && w->cr.t == off.y ? NOCLIENTMOVE : 0);
     if (vis && !(fl & NOREDRAW) && (sized || !was || fl & FRAMECHANGED || ((moved || z) && w->parent))) invalidate_all(w);
     bool act = vis && !(fl & NOACTIVATE) && !w->parent, mdi = vis && !(fl & NOACTIVATE) && z && w->parent && w->ex & 0x40;
     gui_unlock();
-    if (tell) send(h, WM_WINDOWPOSCHANGED, 0, &p);
+    if (tell || state) send(h, WM_WINDOWPOSCHANGED, 0, &p);
     if (act) activate(h, false); else if (mdi) send(h, 0x22, 0, 0); // WM_CHILDACTIVATE
     return true;
 }
@@ -1147,10 +1178,11 @@ static MinMax min_max(u32 h) {
     gui_lock();
     Win *w = win_get(h);
     int f = w && (w->style & WS_CAPTION) == WS_CAPTION ? win_frame(w).l : 0;
+    const Rect edge = w ? win_border(w) : (Rect){ 0 }; const Pt least = f || !w ? (Pt){ 136, 39 } : (Pt){ edge.l + edge.r, edge.t + edge.b };
     const int area = f ? screen_top : 0; // cửa sổ có tiêu đề phóng to thì chừa thanh menu, game không viền thì phủ kín
     gui_unlock();
     // max_track rộng hơn Windows thật: game trên điện thoại hay xin vùng client đúng bằng màn hình rồi cộng thêm khung.
-    MinMax m = { .max_size = { screen_w + 2 * f, screen_h - area + 2 * f }, .max_pos = { -f, area - f }, .min_track = { 136, 39 }, .max_track = { screen_w * 2 + 64, screen_h * 2 + 64 } };
+    MinMax m = { .max_size = { screen_w + 2 * f, screen_h - area + 2 * f }, .max_pos = { -f, area - f }, .min_track = { least.x, least.y }, .max_track = { screen_w * 2 + 64, screen_h * 2 + 64 } };
     send(h, WM_GETMINMAXINFO, 0, &m);
     return m;
 }
@@ -1160,45 +1192,56 @@ static bool show_window(u32 h, int cmd) {
     gui_lock();
     Win *w = win_get(h);
     if (!w) { gui_unlock(); return false; }
+    const bool hidden_parent = w->parent && !vis_style(w->parent), to_max_was = w->to_max;
     const bool was = w->style & WS_VISIBLE, min = w->style & WS_MINIMIZE, max = w->style & WS_MAXIMIZE, child = w->parent != NULL;
     const Rect normal = w->normal, now = w->wr;
     gui_unlock();
     if (cmd == 0) { // SW_HIDE
         if (!was) return false;
         send(h, WM_SHOWWINDOW, 0, 0);
-        set_pos(h, 0, 0, 0, 0, 0, NOSIZE | NOMOVE | NOZORDER | NOACTIVATE | HIDEWINDOW);
+        if (hidden_parent) { gui_lock(); if (win_get(h) == w) w->style &= ~(u32)WS_VISIBLE, changed(), ban_sync(); gui_unlock(); } // cha đang ẩn: chỉ đổi bit
+        else set_pos(h, 0, 0, 0, 0, 0, NOSIZE | NOMOVE | NOZORDER | NOACTIVATE | HIDEWINDOW);
         gui_lock();
         bool alive = win_get(h) == w, lost = alive && active == w, held = alive && holds_focus(w);
         gui_unlock();
         if (lost) activate_next(w); else if (held) set_focus(0);
         return true;
     }
-    const bool to_min = cmd == 2 || cmd == 6 || cmd == 7 || cmd == 11, to_max = cmd == 3 || (cmd == 9 && min && max), act = !to_min && cmd != 4 && cmd != 8;
+    const bool to_min = cmd == 2 || cmd == 6 || cmd == 7 || cmd == 11, to_max = cmd == 3 || (cmd == 9 && min && (max || to_max_was)), act = !to_min && cmd != 4 && cmd != 8;
     const bool restore = !to_min && !to_max && (cmd == 9 || cmd == 1 || cmd == 4) && (min || max);
-    u32 fl = NOACTIVATE | SHOWWINDOW | (act && !child ? 0 : NOZORDER);
+    u32 fl = NOACTIVATE | SHOWWINDOW | (act && !child ? WILL_ACTIVATE : NOZORDER);
+    if (was && !min && !max && (cmd == 4 || cmd == 8)) return was; // đã hiện, lại không đòi kích hoạt
+    if (min && (to_max || restore) && !send(h, WM_QUERYOPEN, 0, 0)) return was;
     if (!was) send(h, WM_SHOWWINDOW, 1, 0);
+    if (!was && hidden_parent && !to_min && !to_max && !restore) { gui_lock(); if (win_get(h) == w) w->style |= WS_VISIBLE, changed(), ban_sync(); gui_unlock(); return was; }
     if (to_min) {
         gui_lock();
-        if ((w = win_get(h))) { if (!max && !min) w->normal = now; w->style |= WS_MINIMIZE; changed(); ban_sync(); }
+        const int low = child && (w = win_get(h)) && w->parent ? MAX(height(w->parent->cr) - 28, 0) : -32000;
+        if ((w = win_get(h)) && !min) { if (!max) w->normal = now; w->to_max = max; w->style = (w->style | WS_MINIMIZE) & ~(u32)WS_MAXIMIZE; w->owe_size = false; changed(); ban_sync(); }
         gui_unlock();
-        if (!was) set_pos(h, 0, 0, 0, 0, 0, fl | NOSIZE | NOMOVE);
-        if (!min) send(h, WM_SIZE, 1, 0);
+        if (!min) set_pos(h, 0, child ? 0 : -32000, low, 160, 28, fl | FRAMECHANGED | STATECHANGE); // chỗ và cỡ Windows để cửa sổ thu nhỏ
+        else if (!was) set_pos(h, 0, 0, 0, 0, 0, fl | NOSIZE | NOMOVE);
         if (active == w) activate_next(w);
         return was;
     }
     if (to_max && (!max || min)) {
         MinMax m = min_max(h);
         gui_lock();
-        if ((w = win_get(h))) { if (!max && !min) w->normal = now; w->style = (w->style | WS_MAXIMIZE) & ~(u32)WS_MINIMIZE; }
+        if ((w = win_get(h))) { if (!max && !min) w->normal = now; w->style = (w->style | WS_MAXIMIZE) & ~(u32)WS_MINIMIZE; w->to_max = true; w->owe_size = false; }
         gui_unlock();
-        set_pos(h, 0, m.max_pos.x, m.max_pos.y, m.max_size.x, m.max_size.y, fl | FRAMECHANGED);
+        set_pos(h, 0, m.max_pos.x, m.max_pos.y, m.max_size.x, m.max_size.y, fl | FRAMECHANGED | STATECHANGE);
     } else if (restore) {
         gui_lock();
-        if ((w = win_get(h))) w->style &= ~(u32)(WS_MAXIMIZE | WS_MINIMIZE);
+        if ((w = win_get(h))) w->style &= ~(u32)(WS_MAXIMIZE | WS_MINIMIZE), w->to_max = w->owe_size = false;
         gui_unlock();
-        set_pos(h, 0, normal.l, normal.t, width(normal), height(normal), fl | FRAMECHANGED);
+        set_pos(h, 0, normal.l, normal.t, width(normal), height(normal), fl | FRAMECHANGED | STATECHANGE);
     } else set_pos(h, 0, 0, 0, 0, 0, fl | NOSIZE | NOMOVE);
     if (act && !child) activate(h, false); else if (act && w && w->ex & 0x40) send(h, 0x22, 0, 0); // WM_CHILDACTIVATE cho con của MDI
+    gui_lock();
+    const bool owe = (w = win_get(h)) && w->owe_size; const u64 size = owe ? size_lp(w) : 0, at = owe ? pack(w->cr.l, w->cr.t) : 0; const u32 kind = owe && w->style & WS_MAXIMIZE ? 2 : 0;
+    if (owe) w->owe_size = false;
+    gui_unlock();
+    if (owe) { send(h, WM_SIZE, kind, size); send(h, WM_MOVE, 0, at); }
     return was;
 }
 
@@ -1230,6 +1273,7 @@ static void free_win(Win *w) { // giữ khoá; w đã rời danh sách
 }
 static void kill_timers(u32 h, const Queue *q);
 static void menu_free(u64 menu);
+static void hotkeys_drop(u32 h, const Queue *q);
 static void destroy_tree(u32 h, bool created) {
     // WM_NCCREATE bị từ chối: chỉ gửi WM_NCDESTROY, vẫn dọn con, hẹn giờ và hàng đợi.
     if (created) send(h, WM_DESTROY, 0, 0);
@@ -1256,6 +1300,7 @@ static void destroy_tree(u32 h, bool created) {
         free_win(w);
     }
     if (caret.h == h) caret.h = 0;
+    hotkeys_drop(h, NULL);
     gui_unlock();
     if (menu) menu_free(menu);
     if (sysmenu) menu_free(sysmenu);
@@ -1269,6 +1314,7 @@ static bool destroy_window(u32 h) {
     if (!w || w->dying) { gui_unlock(); return false; }
     w->dying = true;
     bool vis = w->style & WS_VISIBLE;
+    const bool ph_child = w->parent != NULL;
     bool framed = !w->parent && (w->ex & 0x100);
     u32 ph = w->parent && !(w->ex & EX_NOPARENTNOTIFY) ? w->parent->h : 0;
     u64 id = w->id;
@@ -1283,7 +1329,8 @@ static bool destroy_window(u32 h) {
         if (!oh) break;
         destroy_window(oh);
     }
-    if (vis) set_pos(h, 0, 0, 0, 0, 0, NOSIZE | NOMOVE | NOZORDER | NOACTIVATE | HIDEWINDOW);
+    if (vis && ph_child) show_window(h, 0); // cửa sổ con được báo WM_SHOWWINDOW, cửa sổ gốc thì không
+    else if (vis) set_pos(h, 0, 0, 0, 0, 0, NOSIZE | NOMOVE | NOZORDER | NOACTIVATE | HIDEWINDOW);
     if (active == w) activate_next(w);
     if (framed) send(h, 0x0090, 0, 0); // WM_UAHDESTROYWINDOW trước khi hủy khung
     destroy_tree(h, true);
@@ -1291,7 +1338,7 @@ static bool destroy_window(u32 h) {
 }
 
 // ==== hẹn giờ ====
-typedef struct Timer { struct Timer *next; u32 h; u64 id, proc; u32 period; double due; Queue *q; } Timer;
+typedef struct Timer { struct Timer *next; u32 h; u64 id, proc; u32 period; double due; Queue *q; bool told; } Timer; // told: đã báo QS_TIMER cho lượt này
 static Timer *timers;
 static void kill_timers(u32 h, const Queue *q) {
     gui_lock();
@@ -1313,7 +1360,7 @@ static u64 set_timer(Cpu *c) {
         t->next = timers; timers = t;
         t->h = h; t->id = id; t->q = q;
     }
-    t->period = MIN(MAX(ms, 10u), 0x7fffffffu); t->proc = proc; t->due = screen_ms() + t->period;
+    t->period = MIN(MAX(ms, 10u), 0x7fffffffu); t->proc = proc; t->due = screen_ms() + t->period; t->told = false;
     wake(q);
     gui_unlock();
     return h && !id ? 1 : id;
@@ -1340,9 +1387,9 @@ static Timer *due_timer(const Queue *q, u64 h, double now) {
 }
 static double next_due(const Queue *q) {
     double d = 1e18; const Win *c = caret.h ? win_get(caret.h) : NULL;
-    if (c && c->q == q && caret_live()) d = caret.since + (floor((screen_ms() - caret.since) / 500) + 1) * 500;
+    if (c && c->q == q && caret_live()) d = caret.since + (floor((screen_ms() - caret.since) / gui_blink_ms()) + 1) * gui_blink_ms();
     if (pend.dirty) for (Win *w = tops; w; w = w->next) if (w->first_draw && w->q == q) d = MIN(d, w->first_draw + FIRST_WAIT);
-    for (Timer *t = timers; t; t = t->next) if (t->q == q && t->due < d) d = t->due;
+    for (Timer *t = timers; t; t = t->next) if (t->q == q && !t->told && t->due < d) d = t->due;
     return d;
 }
 
@@ -1365,21 +1412,23 @@ static Win *at_point(Win *w, int x, int y, bool input) { // toạ độ trong kh
     return NULL;
 }
 static Win *key_target(void) { return focus ? focus : active; }
-static bool raw_only(u16 usage) { for (int i = 0; i < raw_n; i++) if (raw_dev[i].usage == usage && (raw_dev[i].flags & 0x30) == 0x30) return true; return false; } // RIDEV_NOLEGACY
+static bool raw_off(u16 usage) { for (int i = 0; i < raw_n; i++) if (raw_dev[i].page == 1 && raw_dev[i].usage == usage && (raw_dev[i].flags & 0x30) == 0x10) return true; return false; } // RIDEV_EXCLUDE
+static bool raw_only(u16 usage) { for (int i = 0; i < raw_n; i++) if (raw_dev[i].page == 1 && (raw_dev[i].usage == usage || (!raw_dev[i].usage && !raw_off(usage))) && (raw_dev[i].flags & 0x30) == 0x30) return true; return false; } // RIDEV_NOLEGACY
 static void raw_post(const void *rec, u32 size, u16 usage) {
     for (int i = 0; i < raw_n; i++) {
-        if (raw_dev[i].page != 1 || raw_dev[i].usage != usage) continue;
+        if (raw_dev[i].page != 1 || (raw_dev[i].usage != usage && (raw_dev[i].usage || raw_off(usage)))) continue;
         Win *w = raw_dev[i].target ? win_get(raw_dev[i].target) : key_target();
-        if (!w) continue;
+        const bool front = active != NULL && (!ban_on || !ban_foreign(ban_active()));
+        if (!w || (!front && !(raw_dev[i].flags & 0x1100))) continue; // chỉ RIDEV_INPUTSINK, EXINPUTSINK nhận khi ở phía sau
         u32 at = raw_at++ & 255;
         memcpy(raw_ring[at], rec, size);
-        push(&w->q->input, (Msg){ .hwnd = w->h, .message = WM_INPUT, .lp = 0x52000000u | at, .time = now32(), .pt = cursor });
+        push(&w->q->input, (Msg){ .hwnd = w->h, .message = WM_INPUT, .wp = !front, .lp = 0x52000000u | at, .time = now32(), .pt = cursor });
         wake(w->q);
         return;
     }
 }
 static void raw_mouse(int dx, int dy, u16 buttons, i16 data) {
-    struct { u32 type, size; u64 dev, wp; u16 flags, pad, btn; i16 data; u32 raw; i32 x, y; u32 extra; } r = { 0, 48, 0x10001, 0, 0, 0, buttons, data, 0, dx, dy, 0 };
+    struct { u32 type, size; u64 dev, wp; u16 flags, pad, btn; i16 data; u32 raw; i32 x, y; u32 extra; } r = { 0, 48, injected ? 0 : 0x10001, 0, 0, 0, buttons, data, 0, dx, dy, (u32)inject_extra };
     _Static_assert(sizeof(r) == 48, "RAWINPUT chuột");
     raw_post(&r, 48, 2);
 }
@@ -1416,6 +1465,41 @@ u32 gui_dik(int vk) { // mã DIK_* của DirectInput: mã quét, phím mở rộ
     return vk == 0x13 ? 0xc5 : vk == 0x2c ? 0xb7 : vk == 0x90 ? 0x45 : vk < 0 || vk > 255 || !vk_scan[vk] ? 0 : vk_scan[vk] | (vk_ext(vk) ? 0x80u : 0);
 }
 const u8 *gui_async(void) { return async_keys; }
+// ---- phím nóng (RegisterHotKey) ----
+typedef struct { Queue *q; u32 h; i32 id; u32 mods, vk; } HotKey; // h 0: gửi cho luồng. mods: 1 Alt, 2 Ctrl, 4 Shift, 8 Win, 0x4000 không lặp
+static HotKey hotkeys[64]; static int hotkey_n;
+static void hotkeys_drop(u32 h, const Queue *q) { for (int i = 0; i < hotkey_n;) if (q ? hotkeys[i].q == q : h && hotkeys[i].h == h) hotkeys[i] = hotkeys[--hotkey_n]; else i++; } // giữ khoá
+static bool hotkey_hit(u32 vk, bool repeat) { // giữ khoá; true: phím này không tới cửa sổ nào nữa
+    for (int i = 0; i < raw_n; i++) if (raw_dev[i].page == 1 && raw_dev[i].usage == 6 && raw_dev[i].flags & 0x200) return false; // RIDEV_NOHOTKEYS
+    const u8 *k = async_keys; const u32 mods = (k[0x12] >> 7) | (k[0x11] >> 7) << 1 | (k[0x10] >> 7) << 2 | (u32)((k[0x5b] | k[0x5c]) >> 7) << 3;
+    for (int i = 0; i < hotkey_n; i++) {
+        const HotKey *t = &hotkeys[i];
+        if (t->vk != vk || (t->mods & 15) != mods) continue;
+        if (!repeat || !(t->mods & 0x4000)) post(t->q, t->h, 0x312, (u64)(i64)t->id, mods | vk << 16);
+        return true;
+    }
+    return false;
+}
+API(user32_RegisterHotKey) {
+    const u32 h = U32(0), mods = U32(2), vk = U32(3); Queue *q = queue(); u32 e = 0;
+    gui_lock();
+    const Win *w = win_get(h);
+    if (h && !w) e = 1400; else if (w && w->q != q) e = 1408; else if (mods & ~0x400fu) e = 1004;
+    for (int i = 0; i < hotkey_n && !e; i++) if (hotkeys[i].vk == vk && (hotkeys[i].mods & 15) == (mods & 15)) e = 1409;
+    if (!e && hotkey_n == 64) e = 8;
+    if (!e) hotkeys[hotkey_n++] = (HotKey){ q, h, I32(1), mods, vk };
+    gui_unlock();
+    if (e) set_err(c, e);
+    return !e;
+}
+API(user32_UnregisterHotKey) {
+    const u32 h = U32(0); Queue *q = queue(); bool hit = false;
+    gui_lock();
+    for (int i = 0; i < hotkey_n;) if (hotkeys[i].q == q && hotkeys[i].h == h && hotkeys[i].id == I32(1)) hotkeys[i] = hotkeys[--hotkey_n], hit = true; else i++;
+    gui_unlock();
+    if (!hit) set_err(c, 1419);
+    return hit;
+}
 static void input_event(const ScreenEvent *e) { // giữ khoá
     if (fl_on() && (e->type == SE_BUTTON || e->type == SE_KEY) && e->down) {
         if (e->type == SE_BUTTON) { fl_add(CPU_FRAMELOG_MOUSE, 1); atomic_store(&fl_mouse_at, fl_now()); }
@@ -1438,10 +1522,11 @@ static void input_event(const ScreenEvent *e) { // giữ khoá
         u32 scan = vk_scan[vk], ext = vk_ext(vk);
         bool alt = async_keys[0x12] & 0x80, sys = (alt && !(async_keys[0x11] & 0x80)) || both == 0x12 || vk == 0x79;
         u32 msg = (sys ? WM_SYSKEYDOWN : WM_KEYDOWN) + !e->down;
-        struct { u32 type, size; u64 dev, wp; u16 make, flags, res, vk; u32 msg, extra; } r = { 1, 40, 0x10003, 0, (u16)scan, (u16)((e->down ? 0 : 1) | ext << 1), 0, (u16)both, msg, 0 };
+        struct { u32 type, size; u64 dev, wp; u16 make, flags, res, vk; u32 msg, extra; } r = { 1, 40, injected ? 0 : 0x10003, 0, (u16)scan, (u16)((e->down ? 0 : 1) | ext << 1), 0, (u16)both, msg, (u32)inject_extra };
         raw_post(&r, 40, 6);
+        if (e->down && hotkey_n && hotkey_hit((u32)both, was)) break;
         if (!w || raw_only(6)) break;
-        push(&w->q->input, (Msg){ .hwnd = w->h, .message = msg, .raw = RAW_KEY | (u32)vk << 8, .wp = (u64)both, .lp = 1 | scan << 16 | ext << 24 | (u32)alt << 29 | (u32)was << 30 | (u32)!e->down << 31, .time = now32(), .pt = cursor });
+        push(&w->q->input, (Msg){ .hwnd = w->h, .message = msg, .raw = RAW_KEY | (u32)vk << 8, .wp = (u64)both, .lp = 1 | scan << 16 | (ext | (vk == 0x90)) << 24 | (u32)alt << 29 | (u32)was << 30 | (u32)!e->down << 31, .time = now32(), .pt = cursor });
         wake(w->q);
         break; }
     case SE_MOVE: { Pt old = cursor; move_cursor(e->x, e->y); raw_mouse(e->x - old.x, e->y - old.y, 0, 0); mouse_msg(WM_MOUSEMOVE, 0); break; }
@@ -1484,7 +1569,7 @@ static void input_event(const ScreenEvent *e) { // giữ khoá
     default: break;
     }
 }
-static bool low_hook(const ScreenEvent *e, bool injected) { // true: móc đã nuốt sự kiện. Không giữ khoá
+static bool low_hook(const ScreenEvent *e, bool made, u64 extra) { // true: móc đã nuốt sự kiện. Không giữ khoá
     const bool key = e->type == SE_KEY, mouse = e->type == SE_MOVE || e->type == SE_RELATIVE || e->type == SE_BUTTON || e->type == SE_WHEEL; const int kind = key ? H_KEYBOARD_LL : H_MOUSE_LL;
     static __thread int deep;
     if ((!key && !mouse) || !hooked(kind) || deep) return false;
@@ -1494,10 +1579,10 @@ static bool low_hook(const ScreenEvent *e, bool injected) { // true: móc đã n
         int vk = e->key & 255;
         if (vk >= 0x10 && vk <= 0x12) vk = 0xa0 + (vk - 0x10) * 2;
         const bool alt = async_keys[0x12] & 0x80 || vk == 0xa4 || vk == 0xa5;
-        k.vk = (u32)vk; k.scan = vk_scan[vk]; k.flags = (vk_ext(vk) ? 1u : 0) | (injected ? 0x10u : 0) | (alt ? 0x20u : 0) | (e->down ? 0 : 0x80u); k.time = now32(); wp = (alt ? WM_SYSKEYDOWN : WM_KEYDOWN) + !e->down;
+        k.vk = (u32)vk; k.scan = vk_scan[vk]; k.flags = (vk_ext(vk) ? 1u : 0) | (made ? 0x10u : 0) | (alt ? 0x20u : 0) | (e->down ? 0 : 0x80u); k.time = now32(); k.extra = extra; wp = (alt ? WM_SYSKEYDOWN : WM_KEYDOWN) + !e->down;
     } else {
         static const u32 msg[5] = { WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MBUTTONDOWN, WM_XBUTTONDOWN, WM_XBUTTONDOWN };
-        m.pt = e->type == SE_MOVE ? (Pt){ e->x, e->y } : e->type == SE_RELATIVE ? (Pt){ cursor.x + e->x, cursor.y + e->y } : cursor; m.flags = injected; m.time = now32();
+        m.pt = e->type == SE_MOVE ? (Pt){ e->x, e->y } : e->type == SE_RELATIVE ? (Pt){ cursor.x + e->x, cursor.y + e->y } : cursor; m.flags = made; m.time = now32(); m.extra = extra;
         m.data = e->type == SE_WHEEL ? (u32)e->wheel << 16 : e->type == SE_BUTTON && e->button >= 3 ? (u32)(e->button - 2) << 16 : 0; wp = e->type == SE_WHEEL ? WM_MOUSEWHEEL : e->type == SE_BUTTON ? msg[MIN(e->button, 4)] + !e->down : WM_MOUSEMOVE;
     }
     Hook *h = hook_from(kind, 0, 0); // tid của móc mức thấp luôn là 0
@@ -1541,7 +1626,7 @@ static void pump_input(void) { // không giữ khoá
         if (any && !hooked(H_KEYBOARD_LL) && !hooked(H_MOUSE_LL)) { input_event(&e); gui_unlock(); continue; }
         gui_unlock();
         if (!any) return;
-        if (!low_hook(&e, false)) { gui_lock(); input_event(&e); gui_unlock(); }
+        if (!low_hook(&e, false, 0)) { gui_lock(); input_event(&e); gui_unlock(); }
     }
 }
 
@@ -1549,6 +1634,7 @@ void gui_devnodes(void) { gui_lock(); for (Win *w = tops; w; w = w->next) post(w
 void gui_pump(void) { pump_input(); }                // cho ai hỏi phím thẳng, không qua thông điệp
 
 // Thông điệp chuột chỉ thành hình lúc chương trình lấy ra: khi đó mới hỏi WM_NCHITTEST được. false: bỏ thông điệp này.
+extern _Atomic u32 gui_double_ms;                   // nt_gui.c
 static bool finish_mouse(Msg *m) {
     static struct { u32 h, msg, time; Pt at; } last;
     gui_lock();
@@ -1584,7 +1670,7 @@ static bool finish_mouse(Msg *m) {
         if (dead) { if (down) activate(top, true); return false; }
     }
     if (down) {
-        if (dbl && last.h == h && last.msg == msg && m->time - last.time < 500 && abs(last.at.x - m->pt.x) <= 4 && abs(last.at.y - m->pt.y) <= 4) m->message += 2, last.h = 0;
+        if (dbl && last.h == h && last.msg == msg && m->time - last.time < gui_double_ms && abs(last.at.x - m->pt.x) <= 4 && abs(last.at.y - m->pt.y) <= 4) m->message += 2, last.h = 0;
         else last.h = h, last.msg = msg, last.time = m->time, last.at = m->pt;
     }
     if (!grabbed && hit != 1) { // ngoài vùng client
@@ -1619,14 +1705,31 @@ static void note_key(Queue *q, const Msg *m) { // GetKeyState đi theo thông đ
 // ==== lấy thông điệp: thư gửi thẳng, thư đặt, WM_QUIT, nhập liệu, vẽ, hẹn giờ ====
 static _Atomic int tip_windows; // nt_cc.c
 static void tip_relay(const Msg *m);
+static u32 queue_bits(Queue *q) { // giữ khoá: QS_* của những gì đang chờ. Hẹn giờ vừa tới hạn thì cũng tính là mới
+    u32 b = q->posted.n || q->quit ? QS_POST_ : 0; const double now = screen_ms();
+    for (int i = 0; i < q->posted.n && !(b & QS_HOTKEY_); i++) b |= msg_bit(&q->posted.m[i], false);
+    for (int i = 0; i < q->input.n; i++) b |= msg_bit(&q->input.m[i], true);
+    if (q->sent) b |= QS_SEND_;
+    if (find_paint(tops, q, false)) b |= QS_PAINT_;
+    for (Timer *t = timers; t; t = t->next) if (t->q == q && t->due <= now) { b |= QS_TIMER_; if (!t->told) t->told = true, q->fresh |= QS_TIMER_; }
+    return b;
+}
+static bool overlaps(u32 lo, u32 hi, u32 a, u32 b) { return lo <= b && hi >= a; }
+static u32 filter_bits(u32 lo, u32 hi) { // loại thông điệp mà bộ lọc của PeekMessage đụng tới
+    if (!lo && !hi) return QS_EVERY;
+    return QS_POST_ | QS_SEND_ | (overlaps(lo, hi, WM_KEYDOWN, 0x109) ? QS_KEY_ : 0) | (overlaps(lo, hi, WM_MOUSEMOVE, WM_MOUSEMOVE) || overlaps(lo, hi, WM_NCMOUSEMOVE, WM_NCMOUSEMOVE) ? QS_MOVE_ : 0) | (overlaps(lo, hi, WM_LBUTTONDOWN, WM_MOUSEHWHEEL) || overlaps(lo, hi, WM_NCLBUTTONDOWN, 0xad) ? QS_BUTTON_ : 0)
+        | (overlaps(lo, hi, WM_PAINT, WM_PAINT) ? QS_PAINT_ : 0) | (overlaps(lo, hi, WM_TIMER, WM_TIMER) ? QS_TIMER_ : 0) | (overlaps(lo, hi, WM_INPUT, WM_INPUT) ? QS_RAW_ : 0) | (overlaps(lo, hi, 0x312, 0x312) ? QS_HOTKEY_ : 0);
+}
 static bool in_range(u32 msg, u32 lo, u32 hi) { return (!lo && !hi) || (msg >= lo && msg <= hi); }
 static bool peek(Queue *q, Msg *out, u64 h, u32 lo, u32 hi, bool take) {
+    const u32 only = q->only ? q->only : QS_EVERY; q->only = 0;
     if (pend.big && !unfinished()) present();
 again:
     run_sent(q);
     pump_input();
     gui_lock();
     if (q->sent) { gui_unlock(); goto again; }
+    if (q->clear) { if (q->clear & QS_TIMER_) queue_bits(q); q->fresh &= ~q->clear; q->clear = 0; }
     for (int i = 0; i < q->posted.n; i++) {
         Msg m = q->posted.m[i];
         if (m.raw == RAW_CALLBACK) {
@@ -1637,12 +1740,12 @@ again:
             free(s);
             goto again;
         }
-        if (!in_filter(m.hwnd, h) || !in_range(m.message, lo, hi)) continue;
+        if (!(only & msg_bit(&m, false)) || !in_filter(m.hwnd, h) || !in_range(m.message, lo, hi)) continue;
         if (take) drop(&q->posted, i);
         *out = m;
         goto found;
     }
-    if (q->quit && !q->posted.n) {
+    if (q->quit && !q->posted.n && only & QS_POST_) {
         if (take) q->quit = false;
         *out = (Msg){ .message = WM_QUIT, .wp = (u64)(i64)q->quit_code, .time = now32(), .pt = cursor };
         goto found;
@@ -1650,7 +1753,7 @@ again:
     for (int i = 0; i < q->input.n; i++) {
         Msg m = q->input.m[i];
         if ((m.raw & 255) == RAW_KEY || m.message == WM_CHAR) { Win *w = key_target(); if (w && w->q == q) m.hwnd = w->h; } // phím tới nơi đang có tiêu điểm lúc lấy ra, không phải lúc bấm
-        if (!in_filter(m.hwnd, h)) continue;
+        if (!(only & msg_bit(&m, true)) || !in_filter(m.hwnd, h)) continue;
         if (m.raw == RAW_MOUSE) { // làm xong thông điệp chuột rồi quét lại, vì vừa gọi mã Windows
             drop(&q->input, i);
             Win *w = capture ? capture : at_point(tops, m.pt.x, m.pt.y, true); // từ lúc có sự kiện tới giờ, cửa sổ giữ chuột hay thứ tự cửa sổ có thể đã đổi
@@ -1660,12 +1763,14 @@ again:
             m.raw = RAW_NONE;
             gui_lock();
             i = MIN(i, q->input.n);
+            const u32 fresh = q->fresh; // đặt lại chỗ cũ, không phải thông điệp mới
             if (ok && push(&q->input, m)) { memmove(q->input.m + i + 1, q->input.m + i, (size_t)(q->input.n - 1 - i) * sizeof(Msg)); q->input.m[i] = m; }
+            q->fresh = fresh;
             gui_unlock();
             goto again;
         }
         if (!in_range(m.message, lo, hi)) continue;
-        if (take) { drop(&q->input, i); note_key(q, &m); }
+        if (take) { drop(&q->input, i); note_key(q, &m); q->extra = m.priv ? extra_ring[m.priv - 1] : 0; }
         const bool key = (m.raw & 255) == RAW_KEY, mouse = (m.message >= WM_MOUSEMOVE && m.message <= WM_MOUSEHWHEEL) || (m.message >= WM_NCMOUSEMOVE && m.message <= 0xad);
         if ((key && hooked(H_KEYBOARD)) || (mouse && hooked(H_MOUSE))) {
             struct { Pt pt; u64 h; u32 hit, pad; u64 extra; u32 data, pad2; } mh = { m.pt, m.hwnd, m.message < WM_MOUSEMOVE ? (u32)m.wp : 1, 0, 0, m.message == WM_MOUSEWHEEL ? (u32)m.wp & 0xffff0000u : 0, 0 };
@@ -1678,16 +1783,16 @@ again:
         goto found;
     }
     if (find_paint(tops, q, true)) { gui_unlock(); paint_frames(q); gui_lock(); }
-    if (in_range(WM_PAINT, lo, hi)) {
+    if (only & QS_PAINT_ && in_range(WM_PAINT, lo, hi)) {
         Win *w = find_paint(tops, q, false);
         if (w && in_filter(w->h, h)) { *out = (Msg){ .hwnd = w->h, .message = WM_PAINT, .time = now32(), .pt = cursor }; goto found; }
     }
-    if (in_range(WM_TIMER, lo, hi)) {
+    if (only & QS_TIMER_ && in_range(WM_TIMER, lo, hi)) {
         double now = screen_ms();
         Timer *t = due_timer(q, h, now);
         if (t) {
             *out = (Msg){ .hwnd = t->h, .message = WM_TIMER, .wp = t->id, .lp = t->proc, .time = now32(), .pt = cursor };
-            if (take) t->due = t->due + t->period > now ? t->due + t->period : now + t->period; // trễ thì không dồn
+            if (take) t->due = t->due + t->period > now ? t->due + t->period : now + t->period, t->told = false; // trễ thì không dồn
             goto found;
         }
     }
@@ -1720,7 +1825,8 @@ API(user32_GetMessageW) {
     Msg *m = P(Msg, 0); u64 h = arg(c, 1); u32 lo = U32(2), hi = U32(3);
     Queue *q = queue();
     if (!m || (h && (u32)h != ~0u && !win_get(h))) { set_err(c, m ? 1400 : 998); return (u32)-1; }
-    while (!peek(q, m, h, lo, hi, true)) sleep_q(q, 1e9);
+    q->clear = filter_bits(lo, hi);
+    while (!peek(q, m, h, lo, hi, true)) sleep_q(q, 1e9), q->clear = filter_bits(lo, hi);
     return m->message != WM_QUIT;
 }
 // Vòng PeekMessage rỗng: không có thông điệp, giữa hai lần hỏi cũng không làm gì (dưới 50 us), kéo dài quá 2 ms. Cho ngủ từng giấc 0,25 ms, có thông điệp là dậy ngay.
@@ -1734,11 +1840,19 @@ static void spin_nap(Queue *q) {
     q->spin_last = screen_ms();
     opt_count(OPT_SYNC_PARK, (u64)((q->spin_last - now) * 1000));
 }
-API(user32_PeekMessageW) { Queue *q = queue(); const u64 r = peek(q, P(Msg, 0), arg(c, 1), U32(2), U32(3), U32(4) & 1); if (!r) { proc_input_idle(); spin_nap(q); } else q->spin_from = screen_ms(); return r; }
-API(user32_WaitMessage) { Queue *q = queue(); Msg m; while (!peek(q, &m, 0, 0, 0, false)) sleep_q(q, 1e9); return 1; }
-
-static u64 msg_wait(u32 n, u64 handles, bool all, u32 ms, bool alertable) {
+API(user32_PeekMessageW) {
+    Queue *q = queue(); const u64 h = arg(c, 1); const u32 lo = U32(2), hi = U32(3), only = U32(4) >> 16;
+    if (!P(Msg, 0) || (h && (u32)h != ~0u && !win_get(h))) { set_err(c, P(Msg, 0) ? 1400 : 998); return 0; }
+    q->only = only ? only | (only & 8 ? 0x100u : 0) : 0;
+    q->clear = filter_bits(lo, hi) & (only ? only : QS_EVERY);
+    const u64 r = peek(q, P(Msg, 0), h, lo, hi, U32(4) & 1);
+    if (!r) { proc_input_idle(); spin_nap(q); } else q->spin_from = screen_ms();
+    return r;
+}
+// Chỉ thông điệp mới tới từ lần ngó hàng đợi trước mới đánh thức, trừ khi ready (MWMO_INPUTAVAILABLE). mask: QS_*.
+static u64 msg_wait(u32 n, u64 handles, bool all, u32 ms, bool alertable, u32 mask, bool ready) {
     Queue *q = queue();
+    if (mask & 8) mask |= 0x100;
     const double end = ms == ~0u ? 1e18 : screen_ms() + ms;
     const bool joint = (n || alertable) && n < 64 && !all; u64 list[64];
     if (joint) { // chờ handle của chương trình và hàng đợi trong cùng một giấc ngủ
@@ -1752,7 +1866,12 @@ static u64 msg_wait(u32 n, u64 handles, bool all, u32 ms, bool alertable) {
             u64 r = kcall("WaitForMultipleObjectsEx", 5, (u64)n, handles, (u64)all, (u64)0, (u64)alertable) & 0xffffffffu;
             if (r != 258) return r;
         }
-        if (q->sent || peek(q, &m, 0, 0, 0, false)) return n;
+        if (q->sent && mask & QS_SEND_) return n;
+        peek(q, &m, 0, 0, 0, false);
+        gui_lock();
+        const u32 bits = queue_bits(q); const bool hit = (q->fresh | (ready ? bits : 0)) & mask;
+        gui_unlock();
+        if (hit) return n;
         if (!n && alertable && (u32)kcall("SleepEx", 2, (u64)0, (u64)1) == 192) return 192;
         if (left <= 0) return 258;
         if (!joint && !n) { sleep_q(q, left); continue; }
@@ -1765,10 +1884,20 @@ static u64 msg_wait(u32 n, u64 handles, bool all, u32 ms, bool alertable) {
         gui_lock(); screen_idle(); gui_unlock();
     }
 }
-API(user32_MsgWaitForMultipleObjects) { return msg_wait(U32(0), arg(c, 1), U32(2), U32(3), false); }
-API(user32_MsgWaitForMultipleObjectsEx) { u32 f = U32(4); return msg_wait(U32(0), arg(c, 1), f & 1, U32(2), f & 2); }
-API(user32_GetQueueStatus) { Msg m; u64 f = U32(0); return peek(queue(), &m, 0, 0, 0, false) ? f << 16 | f : 0; }
-API(user32_GetInputState) { Queue *q = queue(); pump_input(); gui_lock(); int n = q->input.n; gui_unlock(); return n > 0; }
+API(user32_MsgWaitForMultipleObjects) { return msg_wait(U32(0), arg(c, 1), U32(2), U32(3), false, U32(4), false); }
+API(user32_MsgWaitForMultipleObjectsEx) { u32 f = U32(4); return msg_wait(U32(0), arg(c, 1), f & 1, U32(2), f & 2, U32(3), f & 4); }
+API(user32_WaitMessage) { msg_wait(0, 0, false, ~0u, false, QS_EVERY, false); return 1; }
+API(user32_GetQueueStatus) {
+    Queue *q = queue(); const u32 f = U32(0);
+    if (f & ~0x1dffu) { set_err(c, 1004); return 0; }
+    pump_input();
+    gui_lock();
+    const u32 now = queue_bits(q), r = (now & f) << 16 | (q->fresh & f);
+    q->fresh &= ~f;
+    gui_unlock();
+    return r;
+}
+API(user32_GetInputState) { Queue *q = queue(); pump_input(); gui_lock(); const u32 now = queue_bits(q); gui_unlock(); return (now & (QS_KEY_ | QS_BUTTON_)) != 0; }
 
 static u64 dispatch(Cpu *c, bool uni) {
     const Msg m = *P(Msg, 0);
@@ -1786,10 +1915,17 @@ static u64 send_message(Cpu *c, bool uni) {
 }
 API(user32_SendMessageW) { return send_message(c, true); }
 API(user32_SendMessageA) { return send_message(c, false); }
+static bool by_pointer(u32 m, u64 wp) { // thông điệp hệ thống mà lParam hay wParam trỏ tới dữ liệu: chỉ gửi được, không đặt được
+    static const u16 k[] = { 1, 0xc, 0xd, 0x24, 0x2b, 0x2c, 0x2d, 0x39, 0x46, 0x47, 0x4a, 0x4e, 0x53, 0x7c, 0x7d, 0x81, 0x83, 0xb2, 0xb3, 0xb4, 0xc2, 0xc4, 0xcb, 0x143, 0x145, 0x148, 0x14a, 0x14c, 0x14d, 0x152, 0x158, 0x180, 0x181, 0x189, 0x18c, 0x18d, 0x18f, 0x192, 0x198, 0x1a2, 0x213, 0x214, 0x216 };
+    if (m == 0x219) return wp & 0x8000;
+    for (size_t i = 0; i < sizeof(k) / sizeof(*k); i++) if (k[i] == m) return true;
+    return false;
+}
 API(user32_PostMessageW) {
     u64 h = arg(c, 0);
     Queue *q = queue();
     bool ok = true;
+    if (by_pointer(U32(1), arg(c, 2))) { set_err(c, 1159); return 0; }
     gui_lock();
     if (!h) ok = post(q, 0, U32(1), arg(c, 2), arg(c, 3));
     else if (h == 0xffff) {
@@ -1798,8 +1934,9 @@ API(user32_PostMessageW) {
         for (int i = 0; i < n; i++) if (ban_foreign(l[i])) gui_post(l[i], U32(1), arg(c, 2), arg(c, 3));
     }
     else ok = gui_post(h, U32(1), arg(c, 2), arg(c, 3));
+    const bool full = !ok && (!h || win_get(h));
     gui_unlock();
-    if (!ok) set_err(c, 1400);
+    if (!ok) set_err(c, full ? 1816 : 1400); // hàng đợi đầy: ERROR_NOT_ENOUGH_QUOTA
     return ok;
 }
 API(user32_PostThreadMessageW) {
@@ -1808,7 +1945,7 @@ API(user32_PostThreadMessageW) {
     if (!ok) set_err(c, 1444);
     return ok;
 }
-API(user32_PostQuitMessage) { Queue *q = queue(); gui_lock(); q->quit = true; q->quit_code = I32(0); wake(q); gui_unlock(); return 0; }
+API(user32_PostQuitMessage) { Queue *q = queue(); gui_lock(); q->quit = true; q->quit_code = I32(0); q->fresh |= QS_POST_; wake(q); gui_unlock(); return 0; }
 static u64 send_timeout(Cpu *c, bool uni) { // (hwnd, msg, wp, lp, cờ, ms, *kết quả)
     u64 h = arg(c, 0), wp = arg(c, 2), lp = arg(c, 3), *out = P(u64, 6), r; u32 msg = U32(1), ms = U32(5);
     Queue *me = queue();
@@ -1817,7 +1954,7 @@ static u64 send_timeout(Cpu *c, bool uni) { // (hwnd, msg, wp, lp, cờ, ms, *k�
     Win *w = win_get(h);
     bool ok = true;
     if (!w && ban_foreign(h)) { gui_unlock(); r = ban_send(h, msg, wp, lp, uni, ms, true, &ok); if (out) *out = r; if (!ok) set_err(c, 1460); return ok; }
-    if (!w) { gui_unlock(); return h == 0xffff; }
+    if (!w) { gui_unlock(); if (h != 0xffff) set_err(c, 1400); return h == 0xffff; }
     if (w->q == me) { gui_unlock(); r = gui_send(h, msg, wp, lp, uni); } else r = send_cross(w->q, (u32)h, msg, wp, lp, uni, ms, &ok);
     if (out) *out = r;
     if (!ok) set_err(c, 1460);
@@ -1894,7 +2031,7 @@ static void sys_classes(void) {
     for (size_t i = 0; i < sizeof(k) / sizeof(*k); i++) {
         Class *n = calloc(1, sizeof(*n));
         if (!n) die("hết bộ nhớ");
-        *n = (Class){ .name = a2wdup(k[i].name), .style = 8 | 3, .proc = control_callback(k[i].proc), .cursor = STD_CURSOR + (k[i].fn == edit_proc ? 32513 : 32512), .brush = (u64)k[i].brush, .uni = true, .system = true, .native = k[i].fn, .wnd_extra = 32 };
+        *n = (Class){ .name = a2wdup(k[i].name), .style = k[i].fn == button_proc || k[i].fn == combo_proc || k[i].fn == scrollbar_proc ? 0x8b : k[i].fn == edit_proc || k[i].fn == static_proc || k[i].fn == listbox_proc ? 0x88 : k[i].fn == dialog_proc ? 0x808 : 8 | 3, .proc = control_callback(k[i].proc), .cursor = STD_CURSOR + (k[i].fn == edit_proc ? 32513 : 32512), .brush = (u64)k[i].brush, .uni = true, .system = true, .native = k[i].fn, .wnd_extra = 32 };
         classes[class_n++] = n;
     }
 }
@@ -1914,6 +2051,7 @@ static u64 class_add(Cpu *c, const u8 *p, bool ex, bool wide) {
     const u64 *t = (const u64 *)(const void *)(p + 8); // WNDCLASSEX chỉ thêm cbSize ở đầu và hIconSm ở cuối
     Class *k = calloc(1, sizeof(*k));
     gui_lock();
+    if (p && ((ex && *(const u32 *)(const void *)p != 80) || (i32)(u32)t[1] < 0 || (i32)(t[1] >> 32) < 0)) p = NULL;
     Class *old = p && t[7] ? class_find(t[7], wide, NULL) : NULL;
     int i = 0;
     while (i < class_n && classes[i]) i++;
@@ -1977,8 +2115,9 @@ static u64 class_long(Cpu *c, bool set, bool q) {
         case -26: old = k->style; if (set) k->style = (u32)v; break;
         case -20: old = (u64)k->cls_extra; break; case -18: old = (u64)k->wnd_extra; break;
         case -32: for (int n = 0; n < class_n; n++) if (classes[n] == k) old = 0xc000 + (u64)n; break;
-        default: old = bytes_at(k->extra, k->cls_extra, i, v, set, q);
+        default: if (i < 0 || i > k->cls_extra - (q ? 8 : 4)) set_err(c, 1413); else old = bytes_at(k->extra, k->cls_extra, i, v, set, q);
     }
+    else set_err(c, 1400);
     if (f) { old = *f; if (set) *f = v; }
     gui_unlock();
     return old;
@@ -1994,6 +2133,7 @@ API(user32_GetClassNameW) { return class_name(c, true); }
 // ==== tạo cửa sổ ====
 static u64 menu_load(u64 inst, u64 name, bool wide);  // nt_menu.c
 static void menu_free(u64 menu);
+i32 gui_dpi_now(void);                              // nt_gui.c: ngữ cảnh DPI của luồng
 typedef struct { u32 ex, style; u64 cls, title, parent, menu, inst, param; int x, y, cx, cy; bool wide; } Make;
 static u32 make_window(const Make *k_, u32 *error) {
     u32 ex = k_->ex, style = k_->style; const u64 cname = k_->cls, title = k_->title, parent = k_->parent, inst = k_->inst, param = k_->param; u64 menu = k_->menu;
@@ -2004,11 +2144,11 @@ static u32 make_window(const Make *k_, u32 *error) {
     gui_lock();
     Class *k = class_find(cname, wide, NULL);
     Win *p = message ? NULL : win_get(parent), *w = NULL;
-    u32 err = !k ? 1407 : child && !p ? 1406 : parent && !p && !message && parent != DESKTOP ? 1400 : !(w = win_new()) ? 1158 : 0;
+    u32 err = !k ? 1407 : child && !p ? (parent ? 1400 : 1406) : parent && !p && !message && parent != DESKTOP ? 1400 : !(w = win_new()) ? 1158 : 0;
     if (err) { gui_unlock(); *error = err; return 0; }
     if (!child && !(style & WS_POPUP)) style |= WS_CAPTION;
     if (!child) style |= WS_CLIPSIBLINGS;
-    if (!child && (style & WS_CAPTION) == WS_CAPTION) ex |= 0x100; // WS_EX_WINDOWEDGE
+    ex = edge_ex(style, ex);
     if (cx == DEFAULT) cx = child ? 0 : screen_w * 3 / 4, cy = child ? 0 : screen_h * 3 / 4;
     cx = MIN(MAX(cx, 0), (int)MAXW); cy = MIN(MAX(cy, 0), (int)MAXW);
     if (x == DEFAULT) {
@@ -2029,7 +2169,7 @@ static u32 make_window(const Make *k_, u32 *error) {
     const u32 h = w->h; const u64 cls_menu = !child && !menu ? k->menu : 0, cls_inst = k->inst; const bool cls_uni = k->uni;
     w->cls = k; w->q = q; w->proc = k->proc; w->uni = k->uni; w->style = style & ~(u32)(WS_VISIBLE | WS_MAXIMIZE | WS_MINIMIZE); w->ex = ex & ~(u32)EX_TOPMOST; w->inst = inst; w->icon = k->icon; w->small = k->small;
     if (child) w->id = menu, w->parent = p; else w->menu = menu, w->owner = p ? root_of(p) : NULL;
-    w->msgonly = message;
+    w->msgonly = message; w->owe_size = !child && !(style & (WS_POPUP | WS_VISIBLE)); w->dpi = gui_dpi_now();
     w->wr = w->cr = w->normal = (Rect){ x, y, x + cx, y + cy };
     w->extra = calloc(1, (size_t)MAX(k->wnd_extra, 0) + 8);
     link_win(w, ex & EX_TOPMOST ? (u64)-1 : child ? 1 : 0); // con tạo sau nằm dưới con tạo trước
@@ -2040,10 +2180,10 @@ static u32 make_window(const Make *k_, u32 *error) {
     void *t2 = NULL, *n2 = NULL; // chuỗi trong CREATESTRUCT theo bộ mã của WndProc
     if (uni != wide && title) t2 = wide ? (void *)w2adup((const u16 *)title) : (void *)a2wdup((const char *)title);
     if (uni != wide && cname >= 0x10000) n2 = wide ? (void *)w2adup((const u16 *)cname) : (void *)a2wdup((const char *)cname);
-    Create cs = { param, inst, menu, parent, cy, cx, y, x, (i32)style, t2 ? (u64)t2 : title, n2 ? (u64)n2 : cname, ex };
-    if (!child && style & (WS_CAPTION | WS_THICKFRAME)) {
+    Create cs = { param, inst, menu, parent, cy, cx, y, x, (i32)k_->style, t2 ? (u64)t2 : title, n2 ? (u64)n2 : cname, ex };
+    if (sizes_asked(style)) {
         MinMax m = min_max(h);
-        if (style & WS_THICKFRAME) cs.cx = MAX(cs.cx, m.min_track.x), cs.cy = MAX(cs.cy, m.min_track.y);
+        cs.cx = MAX(cs.cx, m.min_track.x), cs.cy = MAX(cs.cy, m.min_track.y);
         cs.cx = MAX(MIN(cs.cx, m.max_track.x), 0); cs.cy = MAX(MIN(cs.cy, m.max_track.y), 0);
         gui_lock();
         w->wr.r = w->wr.l + cs.cx; w->wr.b = w->wr.t + cs.cy; w->cr = w->normal = w->wr;
@@ -2081,7 +2221,7 @@ static u32 make_window(const Make *k_, u32 *error) {
     if (!ok) { *error = 1400; return 0; }
     if (opt_on(OPT_API_ERRORS))
         api_stage(message ? QA_MSG_CREATED : child ? QA_CHILD_CREATED : QA_TOP_CREATED);
-    if (child || (style & (WS_VISIBLE | WS_POPUP))) {
+    if (!w->owe_size) { // cửa sổ chồng tạo ẩn: gửi lúc ShowWindow lần đầu
         send(h, WM_SIZE, 0, size);
         send(h, WM_MOVE, 0, at);
     }
@@ -2133,6 +2273,7 @@ void gui_thread_exit(Thread *t) {
     for (Queue **p = &queues; *p; p = &(*p)->next) if (*p == q) { *p = q->next; break; }
     for (Sent *s = q->sent, *n; s; s = n) { n = s->next; s->done = true; ban_answer(s, 0); if (s->from && !s->lost && !s->nowait) wake(s->from); else free(s); }
     for (Queue *o = queues; o; o = o->next) for (Sent *s = o->sent; s; s = s->next) if (s->from == q) s->from = NULL, s->lost = true, s->callback = 0;
+    hotkeys_drop(0, q);
     t->gui = NULL;
     gui_unlock();
     free(q->posted.m); free(q->input.m);
@@ -2142,7 +2283,9 @@ void gui_thread_exit(Thread *t) {
 }
 
 // ==== hỏi và đổi cửa sổ ====
-API(user32_ShowWindow) { return show_window(U32(0), I32(1)); }
+static bool win_known(u32 h) { BanWin b; gui_lock(); const bool ok = win_get(h) || far_win(h, &b); gui_unlock(); return ok; }
+API(user32_ShowWindow) { if (!win_known(U32(0))) { set_err(c, 1400); return 0; } return show_window(U32(0), I32(1)) ? 24 : 0; } // Windows 11 trả 24, không phải 1, khi cửa sổ vốn đang hiện
+API(user32_ShowWindowAsync) { if (!win_known(U32(0))) { set_err(c, 1400); return 0; } show_window(U32(0), I32(1)); return 1; }
 API(user32_CloseWindow) { show_window(U32(0), 6); return 1; }
 API(user32_OpenIcon) { show_window(U32(0), 9); return 1; }
 API(user32_UpdateWindow) { update_now(U32(0)); if (pend.big) present(); return 1; }
@@ -2252,6 +2395,7 @@ API(user32_SetParent) {
 }
 static bool enable_window(u32 h, bool on) {
     bool was = false, held = false;
+    if (!on) send(h, WM_CANCELMODE, 0, 0);
     gui_lock();
     Win *w = win_get(h);
     if (w) { was = w->style & WS_DISABLED; w->style = on ? w->style & ~(u32)WS_DISABLED : w->style | WS_DISABLED; held = !on && focus == w; ban_sync(); }
@@ -2280,8 +2424,8 @@ static u64 win_long(Cpu *c, bool set, bool q, bool uni) {
     case -6: old = w->inst; if (set) w->inst = v; break;
     case -8: old = w->parent ? w->parent->h : w->owner ? w->owner->h : 0; if (set && !w->parent) { Win *o = win_get(v); w->owner = o && root_of(o) != w ? root_of(o) : NULL; } break;
     case -12: old = w->id; if (set) w->id = v; break;
-    case -16: old = w->style; if (set) { bool flip = (w->style ^ (u32)v) & WS_VISIBLE; w->style = (u32)v; win_gen++; if (flip) { changed(); if (v & WS_VISIBLE) invalidate_all(w); } } break;
-    case -20: old = w->ex; if (set) w->ex = (u32)v, win_gen++; break;
+    case -16: old = w->style; if (set) { if (!w->parent) v |= WS_CLIPSIBLINGS; w->ex = edge_ex((u32)v, w->ex); bool flip = (w->style ^ (u32)v) & WS_VISIBLE; w->style = (u32)v; win_gen++; if (flip) { changed(); if (v & WS_VISIBLE) invalidate_all(w); } } break;
+    case -20: old = w->ex; if (set) { w->ex = edge_ex(w->style, (u32)v); if (!(v & EX_LAYERED)) w->layered = false; win_gen++; } break;
     case -21: old = w->user; if (set) w->user = v; break;
     default:
         if (!w->cls || i < 0 || i > (int)w->cls->wnd_extra - (q ? 8 : 4)) set_err(c, 1413);
@@ -2299,10 +2443,10 @@ API(user32_GetWindowLongW) { return (u32)win_long(c, false, false, true); }
 API(user32_SetWindowLongW) { return (u32)win_long(c, true, false, true); }
 API(user32_SetWindowLongA) { return (u32)win_long(c, true, false, false); }
 
-static u64 set_text(Cpu *c, bool uni) { return pos_result(c, gui_send(arg(c, 0), WM_SETTEXT, 0, arg(c, 1), uni) != 0); }
+static u64 set_text(Cpu *c, bool uni) { if (!win_known(U32(0))) { set_err(c, 1400); return 1; } return pos_result(c, gui_send(arg(c, 0), WM_SETTEXT, 0, arg(c, 1), uni) != 0); }
 API(user32_SetWindowTextA) { return set_text(c, false); }
 API(user32_SetWindowTextW) { return set_text(c, true); }
-static u64 get_text(Cpu *c, bool uni) { u64 out = arg(c, 1); int cap = I32(2); if (!out || cap <= 0) return 0; memset((void *)out, 0, uni ? 2 : 1); BanWin b; if (far_win(arg(c, 0), &b)) return text_give(b.title, out, cap, uni); return (u32)gui_send(arg(c, 0), WM_GETTEXT, (u64)cap, out, uni); }
+static u64 get_text(Cpu *c, bool uni) { u64 out = arg(c, 1); int cap = I32(2); if (!out || cap <= 0) return 0; memset((void *)out, 0, uni ? 2 : 1); BanWin b; if (far_win(arg(c, 0), &b)) return text_give(b.title, out, cap, uni); if (!win_known(U32(0))) { set_err(c, 1400); return 0; } return (u32)gui_send(arg(c, 0), WM_GETTEXT, (u64)cap, out, uni); }
 API(user32_GetWindowTextA) { return get_text(c, false); }
 API(user32_GetWindowTextW) { return get_text(c, true); }
 API(user32_InternalGetWindowText) { gui_lock(); Win *w = win_get(arg(c, 0)); u64 r = w ? text_give(w->title, arg(c, 1), I32(2), true) : 0; gui_unlock(); return r; }
@@ -2325,6 +2469,7 @@ static u64 get_rect(Cpu *c, bool client) {
 API(user32_GetClientRect) { return get_rect(c, true); }
 API(user32_GetWindowRect) { return get_rect(c, false); }
 static u64 adjust(Rect *r, u32 style, bool menu, u32 ex) { if (!r) return 0; Rect f = frame_of(style, ex, menu); *r = (Rect){ r->l - f.l, r->t - f.t, r->r + f.r, r->b + f.b }; return 1; }
+API(user32_AdjustWindowRectExForDpi) { Rect *r = P(Rect, 0); if (!r) { set_err(c, 998); return 0; } const Rect f = frame_dpi(U32(1), U32(3), U32(2), (int)MAX(U32(4), 48u)); *r = (Rect){ r->l - f.l, r->t - f.t, r->r + f.r, r->b + f.b }; return 1; }
 API(user32_AdjustWindowRect) { return adjust(P(Rect, 0), U32(1), U32(2), 0); }
 API(user32_AdjustWindowRectEx) { return adjust(P(Rect, 0), U32(1), U32(2), U32(3)); }
 static Pt org_of(u64 h) { BanWin b; return far_win(h, &b) ? (Pt){ b.cr.l, b.cr.t } : client_org(win_get(h)); }
@@ -2359,18 +2504,19 @@ typedef struct { u32 length, flags, show; Pt min, max; Rect normal; } Placement;
 API(user32_GetWindowPlacement) {
     gui_lock();
     Win *w = win_get(arg(c, 0)); Placement *p = P(Placement, 1);
-    if (w && p) *p = (Placement){ 44, 0, w->style & WS_MINIMIZE ? 2 : w->style & WS_MAXIMIZE ? 3 : 1, { -1, -1 }, { -1, -1 }, w->style & (WS_MINIMIZE | WS_MAXIMIZE) ? w->normal : w->wr };
+    if (w && p) *p = (Placement){ 44, w->to_max ? 2 : 0, w->style & WS_MINIMIZE ? 2 : w->style & WS_MAXIMIZE ? 3 : 1, { -1, -1 }, { -1, -1 }, w->style & (WS_MINIMIZE | WS_MAXIMIZE) ? w->normal : w->wr };
     gui_unlock();
     return w && p;
 }
 API(user32_SetWindowPlacement) {
+    if (!P(Placement, 1) || P(Placement, 1)->length != 44) { set_err(c, 87); return 0; }
     const Placement p = *P(Placement, 1); u32 h = U32(0);
     gui_lock();
     Win *w = win_get(h);
     bool big = w && w->style & (WS_MAXIMIZE | WS_MINIMIZE);
-    if (w) w->normal = p.normal;
+    if (w) { w->normal = p.normal; if (p.flags & 2) w->to_max = true; }
     gui_unlock();
-    if (!w) return 0;
+    if (!w) { set_err(c, 1400); return 0; }
     if (!big) set_pos(h, 0, p.normal.l, p.normal.t, width(p.normal), height(p.normal), NOZORDER | NOACTIVATE);
     show_window(h, (int)p.show);
     return 1;
@@ -2453,12 +2599,42 @@ API(user32_RemovePropW) { return prop(c, true, 2); }
 // ---- lớp mờ, hình dạng ----
 API(user32_SetLayeredWindowAttributes) {
     gui_lock();
-    Win *w = win_get(arg(c, 0)); u32 f = U32(3);
-    if (w) { w->keyed = f & 1; w->key = rgb_pix(U32(1) & 0xffffff); w->alpha = f & 2 ? (u8)arg(c, 2) : 255; w->per_pixel = false; changed(); }
+    Win *w = win_get(arg(c, 0)); const u32 f = U32(3); const u32 e = !w ? 1400 : !(w->ex & EX_LAYERED) ? 87 : 0;
+    if (!e) { w->keyed = f & 1; w->key = rgb_pix(U32(1) & 0xffffff); w->alpha = f & 2 ? (u8)arg(c, 2) : 255; w->per_pixel = false; w->layered = true; changed(); }
     gui_unlock();
+    if (e) set_err(c, e);
+    return !e;
+}
+API(user32_GetLayeredWindowAttributes) {
+    gui_lock();
+    Win *w = win_get(arg(c, 0)); const bool ok = w && w->layered;
+    if (ok) { if (P(u32, 1)) *P(u32, 1) = rgb_pix(w->key); if (P(u8, 2)) *P(u8, 2) = w->alpha; if (P(u32, 3)) *P(u32, 3) = (u32)w->keyed | 2; }
+    gui_unlock();
+    if (!w) set_err(c, 1400);
+    return ok;
+}
+API(user32_SetWindowDisplayAffinity) { // WDA_*: engine không cho ai chụp màn hình, nên chỉ nhớ
+    const u32 v = U32(1); gui_lock(); Win *w = win_get(arg(c, 0)); const u32 e = !w ? 1400 : v != 0 && v != 1 && v != 0x11 ? 87 : 0; if (!e) w->affinity = v; gui_unlock();
+    if (e) set_err(c, e);
+    return !e;
+}
+API(user32_GetWindowDisplayAffinity) { gui_lock(); const Win *w = win_get(arg(c, 0)); u32 *o = P(u32, 1); if (w && o) *o = w->affinity; gui_unlock(); if (!w) set_err(c, 1400); return w && o; }
+API(user32_GetTitleBarInfo) { // TITLEBARINFO: cỡ, khung tiêu đề, trạng thái của sáu phần
+    u32 *o = P(u32, 1); if (!o || o[0] != 44) { set_err(c, 87); return 0; }
+    gui_lock();
+    const Win *w = win_get(arg(c, 0));
+    if (w) {
+        const bool cap = (w->style & WS_CAPTION) == WS_CAPTION, sys = cap && w->style & WS_SYSMENU; const Rect s = screen_rect(w), f = frame_of(w->style, w->ex, false); enum { GONE = 0x8000, OFF = 1, FOCUSABLE = 0x100000 };
+        const u32 v[6] = { FOCUSABLE | (cap ? 0 : GONE), GONE, !sys || !(w->style & (WS_MINIMIZEBOX | WS_MAXIMIZEBOX)) ? GONE : w->style & WS_MINIMIZEBOX ? 0 : OFF, !sys || !(w->style & (WS_MINIMIZEBOX | WS_MAXIMIZEBOX)) ? GONE : w->style & WS_MAXIMIZEBOX ? 0 : OFF, sys && w->ex & 0x400 ? 0 : GONE, sys ? 0 : GONE };
+        const Rect r = cap ? (Rect){ s.l + f.l, s.t + f.t - CAPTION_H, s.r - f.r, s.t + f.t } : (Rect){ 0 };
+        memcpy(o + 1, &r, 16); memcpy(o + 5, v, 24);
+    }
+    gui_unlock();
+    if (!w) set_err(c, 1400);
     return w != NULL;
 }
-API(user32_GetLayeredWindowAttributes) { gui_lock(); Win *w = win_get(arg(c, 0)); if (w) { if (P(u32, 1)) *P(u32, 1) = rgb_pix(w->key); if (P(u8, 2)) *P(u8, 2) = w->alpha; if (P(u32, 3)) *P(u32, 3) = (u32)w->keyed | 2; } gui_unlock(); return w != NULL; }
+u32 gui_window_dpi(u64 h, i32 *context);             // nt_gui.c: 0 nếu không có cửa sổ này
+u32 gui_window_dpi(u64 h, i32 *context) { gui_lock(); const Win *w = win_get(h); const i32 v = w ? w->dpi : 0; gui_unlock(); if (context) *context = v; return v ? 96 : 0; }
 API(user32_UpdateLayeredWindow) { // (hwnd, dcDst, *vị trí, *cỡ, dcSrc, *gốc nguồn, key, *BLENDFUNCTION, cờ)
     u32 h = U32(0), key = U32(6), f = U32(8); const Pt *at = P(Pt, 2), *size = P(Pt, 3), *src = P(Pt, 5); const u8 *blend = P(u8, 7); u64 sdc = arg(c, 4);
     if (at || size) set_pos(h, 0, at ? at->x : 0, at ? at->y : 0, size ? size->x : 0, size ? size->y : 0, NOZORDER | NOACTIVATE | NOREDRAW | (at ? 0 : NOMOVE) | (size ? 0 : NOSIZE));
@@ -2543,7 +2719,8 @@ API(user32_InvalidateRect) {
     if (w && vis_style(w)) invalidate(w, P(Rect, 1), U32(2), true);
     if (!arg(c, 0)) for (Win *t = tops; t; t = t->next) if (t->style & WS_VISIBLE) invalidate_all(t);
     gui_unlock();
-    return w || !arg(c, 0);
+    if (!w && arg(c, 0)) set_err(c, 1400); // Windows vẫn trả 1
+    return 1;
 }
 API(user32_ValidateRect) { gui_lock(); Win *w = win_get(arg(c, 0)); if (w) validate(w, P(Rect, 1)); gui_unlock(); return w != NULL; }
 API(user32_InvalidateRgn) {
@@ -2555,8 +2732,24 @@ API(user32_InvalidateRgn) {
     return 1;
 }
 API(user32_ValidateRgn) { gui_lock(); Win *w = win_get(arg(c, 0)); Rgn g = { 0 }; if (w) { if (arg(c, 1) && gdi_rgn_copy(arg(c, 1), &g)) { rgn_sub(&w->update, &g); if (!w->update.n) w->erase = false; } else validate(w, NULL); } rgn_free(&g); gui_unlock(); return w != NULL; }
+static Win *find_erase(Win *w) { for (Win *c; w; w = w->next) { if (!(w->style & WS_VISIBLE) || w->style & WS_MINIMIZE || w->dying || w->frozen) continue; if (w->erase && pending(w)) return w; if ((c = find_erase(w->child))) return c; } return NULL; }
+static void erase_now(u32 h) { // RDW_ERASENOW: khung và nền ngay bây giờ, WM_PAINT để sau
+    gui_lock();
+    Win *w = win_get(h); const bool go = w && shown(w) && pending(w) && !w->frozen, erase = go && w->erase, frame = go && w->nc_dirty; Rgn clip = { 0 };
+    if (go) { rgn_and_rect(&w->update, client_box(w)); rgn_copy(&clip, &w->update); w->erase = w->nc_dirty = false; }
+    gui_unlock();
+    if (frame) send(h, WM_NCPAINT, 1, 0);
+    if (erase) {
+        const u64 dc = gdi_window_dc(h, false, NULL);
+        gdi_paint_clip(dc, &clip);
+        const bool done = send(h, WM_ERASEBKGND, dc, 0) != 0;
+        gdi_free_dc(dc);
+        gui_lock(); if (!done && (w = win_get(h))) w->erase = true; gui_unlock();
+    }
+    rgn_free(&clip);
+}
 API(user32_RedrawWindow) { // (hwnd, *rect, rgn, cờ RDW_*)
-    enum { INVALIDATE = 1, ERASE = 4, VALIDATE = 8, NOERASE = 0x20, NOCHILDREN = 0x40, ALLCHILDREN = 0x80, UPDATENOW = 0x100, FRAME = 0x400 };
+    enum { INVALIDATE = 1, ERASE = 4, VALIDATE = 8, NOERASE = 0x20, NOCHILDREN = 0x40, ALLCHILDREN = 0x80, UPDATENOW = 0x100, ERASENOW = 0x200, FRAME = 0x400 };
     u32 h = U32(0), f = U32(3);
     gui_lock();
     Win *w = win_get(h);
@@ -2570,6 +2763,7 @@ API(user32_RedrawWindow) { // (hwnd, *rect, rgn, cờ RDW_*)
     if (w && f & VALIDATE) validate(w, P(Rect, 1));
     if (w && f & NOERASE) w->erase = false;
     gui_unlock();
+    if (w && f & ERASENOW && !(f & UPDATENOW)) { erase_now(h); for (int i = 0; i < 256 && !(f & NOCHILDREN); i++) { gui_lock(); w = win_get(h); Win *k = w ? find_erase(w->child) : NULL; const u32 kh = k ? k->h : 0; gui_unlock(); if (!kh) break; erase_now(kh); } }
     if (!w || !(f & UPDATENOW)) return 1;
     update_now(h);
     for (int i = 0; i < 256 && !(f & NOCHILDREN); i++) {
@@ -2763,6 +2957,7 @@ static void move_loop(u32 h, Pt grab) { // kéo tiêu đề, grab: chỗ bấm c
 }
 static void menu_bar_track(u32 h, Pt at, u32 key);  // nt_menu.c
 static void system_menu_show(u32 h, Pt at);
+static u64 set_capture(u32 h);
 static bool alt_alone;                              // Alt vừa nhấn mà chưa kèm phím nào: nhả ra thì mở thanh menu
 static u64 def_proc(u32 h, u32 msg, u64 wp, u64 lp, bool uni) {
     gui_lock();
@@ -2776,7 +2971,10 @@ static u64 def_proc(u32 h, u32 msg, u64 wp, u64 lp, bool uni) {
     case WM_SETTEXT: free(w->title); w->title = text_arg(lp, uni); ban_sync(); w->nc_dirty |= !w->parent; wake(w->q); r = 1; goto done;
     case WM_GETTEXT: r = text_give(w->title, lp, (int)wp, uni); goto done;
     case WM_GETTEXTLENGTH: r = !w->title ? 0 : uni ? wlen(w->title) : w2a(w->title, -1, NULL, 0); goto done;
-    case WM_NCCALCSIZE: { Rect *k = (Rect *)lp, f = win_frame(w); w->bars = w->style & (WS_VSCROLL | WS_HSCROLL); if (k) *k = (Rect){ k->l + f.l, k->t + f.t, k->r - f.r, k->b - f.b }; goto done; }
+    case WM_NCCALCSIZE: { Rect *k = (Rect *)lp, f = win_frame(w); w->bars = w->style & (WS_VSCROLL | WS_HSCROLL);
+        if (k && w->style & WS_MINIMIZE) { k->r = k->l; k->b = k->t; } // thu nhỏ thì không còn vùng client
+        else if (k) *k = (Rect){ k->l + f.l, k->t + f.t, k->r - f.r, k->b - f.b };
+        goto done; }
     case WM_NCHITTEST: r = hit_test(w, (i16)lp, (i16)(lp >> 16)); goto done;
     case WM_NCACTIVATE: w->lit = wp; w->nc_dirty = true; r = 1; goto done;
     case WM_GETICON: r = wp == 1 ? w->icon : w->small; goto done;
@@ -2798,10 +2996,15 @@ static u64 def_proc(u32 h, u32 msg, u64 wp, u64 lp, bool uni) {
     case WM_PAINT: { Paint ps; if (begin_paint(h, &ps)) close_dc(ps.dc); return 0; }
     case WM_CLOSE: destroy_window(h); return 0;
     case WM_ACTIVATE: if (wp & 0xffff && !(style & WS_MINIMIZE)) set_focus(h); return 0;
+    case WM_WINDOWPOSCHANGING: {
+        WinPos *p = (WinPos *)lp;
+        if (p && !(p->flags & NOSIZE) && sizes_asked(style)) { const MinMax m = min_max(h); if (!(style & WS_MINIMIZE)) p->cx = MAX(MIN(p->cx, m.max_track.x), m.min_track.x), p->cy = MAX(MIN(p->cy, m.max_track.y), m.min_track.y); }
+        return 0; }
+    case WM_CANCELMODE: { gui_lock(); const bool held = capture && capture == win_get(h); gui_unlock(); if (held) set_capture(0); return 0; }
     case WM_WINDOWPOSCHANGED: {
         const WinPos *p = (const WinPos *)lp;
-        if (!(p->flags & NOMOVE)) { gui_lock(); u64 at = win_get(h) ? pack(w->cr.l, w->cr.t) : 0; gui_unlock(); gui_send(h, WM_MOVE, 0, at, uni); }
-        if (!(p->flags & NOSIZE) || p->flags & FRAMECHANGED) gui_send(h, WM_SIZE, style & WS_MAXIMIZE ? 2 : 0, pack(client.r, client.b), uni);
+        if (!(p->flags & NOCLIENTMOVE)) { gui_lock(); u64 at = win_get(h) ? pack(w->cr.l, w->cr.t) : 0; gui_unlock(); gui_send(h, WM_MOVE, 0, at, uni); }
+        if (!(p->flags & NOCLIENTSIZE) || p->flags & STATECHANGE) gui_send(h, WM_SIZE, style & WS_MINIMIZE ? 1 : style & WS_MAXIMIZE ? 2 : 0, pack(client.r, client.b), uni);
         return 0; }
     case WM_SETCURSOR: {
         u32 hit = lp & 0xffff;
@@ -2909,59 +3112,82 @@ API(user32_GetAsyncKeyState) {
     gui_unlock();
     return r;
 }
-API(user32_GetKeyboardState) { const u8 *k = gui_keys(); for (int i = 0; i < 256; i++) P(u8, 0)[i] = k[i] & 0x81; tap_read(); return 1; }
-API(user32_SetKeyboardState) { memcpy(queue()->keys, P(u8, 0), 256); return 1; }
-static u32 vk_char(int vk, bool shift, bool caps, bool ctrl) { // bàn phím Mỹ; 0 nếu phím không ra chữ
-    static const struct { u8 vk, lo, hi, ctl; } k[] = { { 0x6a, '*', '*', 0 }, { 0x6b, '+', '+', 0 }, { 0x6d, '-', '-', 0 }, { 0x6e, '.', '.', 0 }, { 0x6f, '/', '/', 0 }, { 8, 8, 8, 127 }, { 9, 9, 9, 0 }, { 13, 13, 13, 10 }, { 27, 27, 27, 27 }, { 32, 32, 32, 32 },
-        { 0xba, ';', ':', 0 }, { 0xbb, '=', '+', 0 }, { 0xbc, ',', '<', 0 }, { 0xbd, '-', '_', 31 }, { 0xbe, '.', '>', 0 }, { 0xbf, '/', '?', 0 }, { 0xc0, '`', '~', 0 }, { 0xdb, '[', '{', 27 }, { 0xdc, '\\', '|', 28 }, { 0xdd, ']', '}', 29 }, { 0xde, '\'', '"', 0 }, { 0xe2, '\\', '|', 28 } };
-    if (vk >= 'A' && vk <= 'Z') return ctrl ? (u32)vk - 64 : (u32)vk + (shift != caps ? 0 : 32);
-    if (vk >= '0' && vk <= '9') return ctrl ? 0 : shift ? (u8)")!@#$%^&*("[vk - '0'] : (u32)vk;
-    if (vk >= 0x60 && vk <= 0x69) return (u32)vk - 0x60 + '0';
-    for (size_t i = 0; i < sizeof(k) / sizeof(*k); i++) if (k[i].vk == vk) return ctrl ? k[i].ctl : shift ? k[i].hi : k[i].lo;
-    return 0;
+API(user32_GetKeyboardState) { if (!P(u8, 0)) { set_err(c, 998); return 0; } const u8 *k = gui_keys(); for (int i = 0; i < 256; i++) P(u8, 0)[i] = k[i] & 0x81; tap_read(); return 1; }
+API(user32_SetKeyboardState) { if (!P(u8, 0)) { set_err(c, 998); return 0; } memcpy(queue()->keys, P(u8, 0), 256); return 1; }
+enum { M_SHIFT = 1, M_CTRL = 2, M_ALT = 4, M_CAPS = 8 };
+static int vk_char(int vk, int mod) { // bàn phím Mỹ; -1 nếu phím không ra chữ với các phím bổ trợ này
+    static const struct { u8 vk, lo, hi; i16 ctl; } k[] = { { 3, 3, 3, 3 }, { 8, 8, 8, 127 }, { 9, 9, 9, -1 }, { 13, 13, 13, 10 }, { 27, 27, 27, 27 }, { 32, 32, 32, 32 }, { 0x6a, '*', '*', -1 }, { 0x6b, '+', '+', -1 }, { 0x6d, '-', '-', -1 }, { 0x6e, '.', '.', -1 }, { 0x6f, '/', '/', -1 },
+        { 0xba, ';', ':', -1 }, { 0xbb, '=', '+', -1 }, { 0xbc, ',', '<', -1 }, { 0xbd, '-', '_', -1 }, { 0xbe, '.', '>', -1 }, { 0xbf, '/', '?', -1 }, { 0xc0, '`', '~', -1 }, { 0xdb, '[', '{', 27 }, { 0xdc, '\\', '|', 28 }, { 0xdd, ']', '}', 29 }, { 0xde, '\'', '"', -1 }, { 0xe2, '\\', '|', 28 } };
+    const bool shift = mod & M_SHIFT;
+    if (mod & M_CTRL) {
+        if (mod & M_ALT) return -1; // AltGr: bàn phím Mỹ không có
+        if (vk >= 'A' && vk <= 'Z') return vk - 64;
+        if (shift) return vk == '2' ? 0 : vk == '6' ? 30 : vk == 0xbd ? 31 : -1;
+    } else {
+        if (vk >= 'A' && vk <= 'Z') return shift != !!(mod & M_CAPS) ? vk : vk + 32;
+        if (vk >= '0' && vk <= '9') return shift ? (u8)")!@#$%^&*("[vk - '0'] : vk;
+        if (vk >= 0x60 && vk <= 0x69) return mod & (M_SHIFT | M_ALT) ? -1 : vk - 0x60 + '0'; // Alt + số bàn phím phụ là gõ mã
+    }
+    for (size_t i = 0; i < sizeof(k) / sizeof(*k); i++) if (k[i].vk == vk) return mod & M_CTRL ? k[i].ctl : shift ? k[i].hi : k[i].lo;
+    return -1;
 }
-static u32 state_char(int vk, const u8 *k) { return vk_char(vk, k[0x10] & 0x80, k[0x14] & 1, k[0x11] & 0x80 && !(k[0x12] & 0x80)); }
+static int key_text(int vk, u32 scan, const u8 *k) { return vk == 0xe7 ? (int)scan : vk_char(vk, (k[0x10] >> 7) * M_SHIFT | (k[0x11] >> 7) * M_CTRL | (k[0x12] >> 7) * M_ALT | (k[0x14] & 1) * M_CAPS); } // VK_PACKET mang chữ trong mã quét
+static u32 state_char(int vk, const u8 *k) { return (u32)MAX(key_text(vk, 0, k), 0); }
 static bool translate_msg(const Msg *m) {
     if (m->message != WM_KEYDOWN && m->message != WM_SYSKEYDOWN) return m->message == WM_KEYUP || m->message == WM_SYSKEYUP;
-    Queue *q = queue(); const u32 ch = state_char((int)m->wp & 255, q->keys);
-    if (ch) { gui_lock(); push(&q->posted, (Msg){ .hwnd = m->hwnd, .message = m->message == WM_KEYDOWN ? WM_CHAR : WM_SYSCHAR, .wp = ch, .lp = m->lp, .time = m->time, .pt = m->pt }); gui_unlock(); }
+    Queue *q = queue(); const int ch = key_text((int)m->wp & 255, m->lp >> 16 & 255, q->keys);
+    if (ch >= 0) { gui_lock(); push(&q->posted, (Msg){ .hwnd = m->hwnd, .message = m->message == WM_KEYDOWN ? WM_CHAR : WM_SYSCHAR, .wp = (u64)ch, .lp = m->lp, .time = m->time, .pt = m->pt }); gui_unlock(); }
     return true;
 }
 API(user32_TranslateMessage) { const Msg m = *P(Msg, 0); return translate_msg(&m); }
-static u64 map_key(u32 v, u32 type) { // MAPVK_*
-    if (type == 0) return v < 256 ? vk_scan[v] : 0;
-    if (type == 4) {
-        bool keypad = (v >= 0x21 && v <= 0x28) || v == 0x2d || v == 0x2e;
-        return v < 256 && vk_scan[v] ? vk_scan[v] | (!keypad && vk_ext((int)v) ? 0xe000u : 0) : 0;
-    }
-    if (type == 2) return v < 256 ? (v >= 'A' && v <= 'Z' ? v : vk_char((int)v, false, false, false)) : 0;
-    if (type != 1 && type != 3) return 0;
-    const bool ext = v & 0xe000;
-    v &= 0xff;
-    if (type == 3 && (v == 0x2a || v == 0x36)) return v == 0x2a ? 0xa0 : 0xa1;
-    if (type == 3 && (v == 0x1d || v == 0x38)) return (v == 0x1d ? 0xa2u : 0xa4u) + ext;
-    if (v == 0x36) return 0x10;
-    if (v == 0x4c && !ext) return 0x0c; // VK_CLEAR
-    for (int pass = 0; pass < 2; pass++) for (int i = 8; i < 256; i++) if (vk_scan[i] == v && (pass || i < 0x60 || (i > 0x69 && i != 0x6e)) && (type == 1 || pass || vk_ext(i) == ext)) return (u64)i;
+// Bảng của bàn phím Mỹ: mã quét bộ 1 -> phím ảo, không có tiền tố và có tiền tố E0. vk_scan ở trên là phím thật của máy; các hàm Map* trả theo bảng này.
+static const u8 scan_vk[128] = { 0, 0x1b, '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', 0xbd, 0xbb, 8, 9, 'Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P', 0xdb, 0xdd, 0x0d, 0xa2, 'A', 'S',
+    'D', 'F', 'G', 'H', 'J', 'K', 'L', 0xba, 0xde, 0xc0, 0xa0, 0xdc, 'Z', 'X', 'C', 'V', 'B', 'N', 'M', 0xbc, 0xbe, 0xbf, 0xa1, 0x6a, 0xa4, 0x20, 0x14, 0x70, 0x71, 0x72, 0x73, 0x74,
+    0x75, 0x76, 0x77, 0x78, 0x79, 0x90, 0x91, 0x24, 0x26, 0x21, 0x6d, 0x25, 0x0c, 0x27, 0x6b, 0x23, 0x28, 0x22, 0x2d, 0x2e, 0x2c, 0, 0xe2, 0x7a, 0x7b, 0x0c, 0xee, 0xf1, 0xea, 0xf9, 0xf5, 0xf3,
+    0, 0, 0xfb, 0x2f, 0x7c, 0x7d, 0x7e, 0x7f, 0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0xed, 0, 0xe9, 0, 0xc1, 0, 0, 0x87, 0, 0, 0, 0, 0xeb, 9, 0, 0xc2, 0 };
+static const u8 scan_vk_e0[128] = { [0x10] = 0xb1, [0x19] = 0xb0, [0x1c] = 0x0d, 0xa3, [0x20] = 0xad, 0xb7, 0xb3, [0x24] = 0xb2, [0x2e] = 0xae, [0x30] = 0xaf, [0x32] = 0xac, [0x35] = 0x6f, [0x37] = 0x2c, 0xa5,
+    [0x46] = 3, 0x24, 0x26, 0x21, [0x4b] = 0x25, [0x4d] = 0x27, [0x4f] = 0x23, 0x28, 0x22, 0x2d, 0x2e, [0x5b] = 0x5b, 0x5c, 0x5d, [0x5f] = 0x5f, [0x65] = 0xaa, 0xab, 0xa8, 0xa9, 0xa7, 0xa6, 0xb6, 0xb4, 0xb5 };
+static u32 vk_to_scan(u32 v) { // kèm tiền tố 0xe000, 0xe100
+    static const u8 pad[15] = { 0x52, 0x4f, 0x50, 0x51, 0x4b, 0x4c, 0x4d, 0x47, 0x48, 0x49, 0, 0, 0, 0, 0x53 };
+    if (v == 0x13) return 0xe11d;
+    if (v >= 0x10 && v <= 0x12) v = 0xa0 + (v - 0x10) * 2;
+    if (!v || v > 255) return 0;
+    if (v >= 0x60 && v <= 0x6e && pad[v - 0x60]) return pad[v - 0x60];
+    for (u32 i = 0; i < 128; i++) if (scan_vk[i] == v) return i;
+    for (u32 i = 0; i < 128; i++) if (scan_vk_e0[i] == v) return i | 0xe000;
     return 0;
 }
+static u64 map_key(u32 v, u32 type) { // MAPVK_*
+    if (type == 0) { const u32 s = vk_to_scan(v); return s >> 8 == 0xe1 ? 0 : s & 255; }
+    if (type == 4) return vk_to_scan(v);
+    if (type == 2) return v >= 'A' && v <= 'Z' ? v : v < 256 ? (u64)MAX(vk_char((int)v, 0), 0) : 0;
+    if (type != 1 && type != 3) return 0;
+    if (v == 0xe11d) return 0x13;
+    if ((v & 0xff) > 127 || (v >> 8 && v >> 8 != 0xe0)) return 0;
+    const u32 k = (v >> 8 ? scan_vk_e0 : scan_vk)[v & 127];
+    return type == 1 && k >= 0xa0 && k <= 0xa5 ? 0x10 + (k - 0xa0) / 2 : k;
+}
 API(user32_MapVirtualKeyW) { return map_key(U32(0), U32(1)); }
-static u64 key_scan(u32 ch) { for (int s = 0; s < 2; s++) for (int v = 8; v < 256; v++) if (!(v >= 0x60 && v <= 0x6f) && vk_char(v, s, false, false) == ch) return (u64)(v | s << 8); return 0xffff; }
+static u64 key_scan(u32 ch) { // cờ byte cao: 1 Shift, 2 Ctrl
+    for (int m = 0; m < 4; m++) for (int v = 1; v < 256; v++) if (!(v >= 0x60 && v <= 0x6f) && vk_char(v, m) == (int)ch) return (u64)(v | m << 8);
+    return 0xffff;
+}
 API(user32_VkKeyScanW) { return key_scan((u16)arg(c, 0)); }
 API(user32_VkKeyScanA) { return key_scan((u8)arg(c, 0)); }
-static u32 to_char(Cpu *c) { return U32(1) & 0x8000 ? 0 : state_char((int)arg(c, 0) & 255, P(u8, 2) ? P(u8, 2) : gui_keys()); }
-API(user32_ToUnicode) { u32 ch = to_char(c); u16 *o = P(u16, 3); int cap = I32(4); if (!ch || !o || cap < 1) return 0; o[0] = (u16)ch; if (cap > 1) o[1] = 0; return 1; } // (vk, scan, *trạng thái, *ra, cỡ, cờ)
-API(user32_ToAscii) { u32 ch = to_char(c); if (!ch) return 0; *P(u16, 3) = (u16)ch; return 1; }
+static int to_char(Cpu *c) { return U32(1) & 0x8000 ? -1 : key_text((int)arg(c, 0) & 255, U32(1) & 0x7fff, P(u8, 2) ? P(u8, 2) : gui_keys()); }
+API(user32_ToUnicode) { const int ch = to_char(c); u16 *o = P(u16, 3); int cap = I32(4); if (ch < 0 || !o || cap < 1) return 0; o[0] = (u16)ch; if (cap > 1) o[1] = 0; return 1; } // (vk, scan, *trạng thái, *ra, cỡ, cờ)
+API(user32_ToAscii) { const int ch = to_char(c); if (ch < 0 || !P(u16, 3)) return 0; *P(u16, 3) = (u16)ch; return 1; }
 static u64 key_name(Cpu *c, bool wide) {
-    static const struct { u8 vk; const char *name; } k[] = { { 8, "Backspace" }, { 9, "Tab" }, { 13, "Enter" }, { 27, "Esc" }, { 32, "Space" }, { 0x14, "Caps Lock" }, { 0x21, "Page Up" }, { 0x22, "Page Down" }, { 0x23, "End" }, { 0x24, "Home" }, { 0x25, "Left" }, { 0x26, "Up" }, { 0x27, "Right" }, { 0x28, "Down" },
-        { 0x2d, "Insert" }, { 0x2e, "Delete" }, { 0xa0, "Shift" }, { 0xa1, "Right Shift" }, { 0xa2, "Ctrl" }, { 0xa3, "Right Ctrl" }, { 0xa4, "Alt" }, { 0xa5, "Right Alt" }, { 0x90, "Num Lock" }, { 0x91, "Scroll Lock" } };
-    u32 lp = U32(0); int vk = (int)map_key((lp >> 16 & 0xff) | (lp >> 24 & 1 ? 0xe000 : 0), 3);
+    static const struct { u8 scan, ext; const char *name; } k[] = { { 1, 0, "Esc" }, { 0x0e, 0, "Backspace" }, { 0x0f, 0, "Tab" }, { 0x1c, 0, "Enter" }, { 0x1d, 0, "Ctrl" }, { 0x2a, 0, "Shift" }, { 0x36, 0, "Right Shift" }, { 0x37, 0, "Num *" }, { 0x38, 0, "Alt" }, { 0x39, 0, "Space" }, { 0x3a, 0, "Caps Lock" },
+        { 0x45, 0, "Pause" }, { 0x46, 0, "Scroll Lock" }, { 0x47, 0, "Num 7" }, { 0x48, 0, "Num 8" }, { 0x49, 0, "Num 9" }, { 0x4a, 0, "Num -" }, { 0x4b, 0, "Num 4" }, { 0x4c, 0, "Num 5" }, { 0x4d, 0, "Num 6" }, { 0x4e, 0, "Num +" }, { 0x4f, 0, "Num 1" }, { 0x50, 0, "Num 2" }, { 0x51, 0, "Num 3" }, { 0x52, 0, "Num 0" }, { 0x53, 0, "Num Del" },
+        { 0x54, 0, "Sys Req" }, { 0x57, 0, "F11" }, { 0x58, 0, "F12" }, { 0x7c, 0, "F13" }, { 0x7d, 0, "F14" }, { 0x7e, 0, "F15" }, { 0x7f, 0, "F16" }, { 0x1c, 1, "Num Enter" }, { 0x1d, 1, "Right Ctrl" }, { 0x35, 1, "Num /" }, { 0x37, 1, "Prnt Scrn" }, { 0x38, 1, "Right Alt" }, { 0x45, 1, "Num Lock" }, { 0x46, 1, "Break" },
+        { 0x47, 1, "Home" }, { 0x48, 1, "Up" }, { 0x49, 1, "Page Up" }, { 0x4b, 1, "Left" }, { 0x4d, 1, "Right" }, { 0x4f, 1, "End" }, { 0x50, 1, "Down" }, { 0x51, 1, "Page Down" }, { 0x52, 1, "Insert" }, { 0x53, 1, "Delete" }, { 0x5b, 1, "Left Windows" }, { 0x5c, 1, "Right Windows" }, { 0x5d, 1, "Application" } };
+    const u32 lp = U32(0); u32 scan = lp >> 16 & 0xff, ext = lp >> 24 & 1;
+    if (lp >> 25 & 1) { if (scan == 0x36) scan = 0x2a; else if (scan == 0x1d || scan == 0x38) ext = 0; } // không cần phân biệt trái phải
     char s[16] = "";
-    for (size_t i = 0; i < sizeof(k) / sizeof(*k); i++) if (k[i].vk == vk) snprintf(s, sizeof(s), "%s", k[i].name);
-    if (!(lp & 0x1000000)) for (int i = 0; i < 10; i++)
-        if (vk_scan[0x60 + i] == (lp >> 16 & 0xff)) snprintf(s, sizeof s, "Num %d", i);
-    if (vk >= 0x70 && vk <= 0x7b) snprintf(s, sizeof(s), "F%d", vk - 0x6f);
-    if (!*s) { u32 ch = (u32)map_key((u32)vk, 2); if (ch > 32) s[0] = (char)ch, s[1] = 0; }
+    for (size_t i = 0; i < sizeof(k) / sizeof(*k) && !*s; i++) if (k[i].scan == scan && k[i].ext == ext) snprintf(s, sizeof(s), "%s", k[i].name);
+    if (!*s && !ext && scan >= 0x3b && scan <= 0x44) snprintf(s, sizeof(s), "F%d", (int)scan - 0x3a);
+    if (!*s && !ext) { const u32 ch = (u32)map_key((u32)map_key(scan, 1), 2); if (ch > 32) s[0] = (char)ch, s[1] = 0; }
     u16 *w = a2wdup(s);
     u64 r = text_give(w, arg(c, 1), I32(2), wide);
     free(w);
@@ -2975,56 +3201,97 @@ API(user32_SetCursorPos) { queue(); gui_lock(); Pt old = cursor; move_cursor(I32
 API(user32_ClipCursor) { screen_init(); gui_lock(); const Rect *r = P(Rect, 0); clipped = r != NULL; if (r) cursor_clip = *r; move_cursor(cursor.x, cursor.y); gui_unlock(); return 1; }
 API(user32_GetClipCursor) { screen_init(); *P(Rect, 0) = clipped ? cursor_clip : screen_box(); return 1; }
 API(user32_ShowCursor) { gui_lock(); int n = U32(0) ? ++cursor_show : --cursor_show; gui_unlock(); return (u32)n; }
-API(user32_SetCursor) { gui_lock(); u64 old = cursor_now; cursor_now = arg(c, 0); gui_unlock(); return old; }
+bool icon_known(u64 h);                             // nt_img.c
+API(user32_SetCursor) { gui_lock(); if (arg(c, 0) && !icon_known(arg(c, 0))) { gui_unlock(); set_err(c, 1402); return 0; } u64 old = cursor_now; cursor_now = arg(c, 0); gui_unlock(); return old; }
 API(user32_GetCursor) { return cursor_now; }
-API(user32_GetCursorInfo) { u8 *p = P(u8, 0); *(u32 *)(void *)(p + 4) = cursor_show >= 0 && cursor_now; *(u64 *)(void *)(p + 8) = cursor_now; *(Pt *)(void *)(p + 16) = cursor; return 1; }
+API(user32_GetCursorInfo) { u8 *p = P(u8, 0); if (!p || *(const u32 *)(const void *)p != 24) { set_err(c, 87); return 0; } *(u32 *)(void *)(p + 4) = cursor_show >= 0 && cursor_now; *(u64 *)(void *)(p + 8) = cursor_now; *(Pt *)(void *)(p + 16) = cursor; return 1; }
 static u64 set_capture(u32 h) {
     gui_lock(); u32 old = capture ? capture->h : 0; capture = win_get(h); gui_unlock();
-    if (old && old != h) tell(old, WM_CAPTURECHANGED, 0, h);
+    if (old) tell(old, WM_CAPTURECHANGED, 0, h);
     return old;
 }
 API(user32_SetCapture) { return set_capture(U32(0)); }
 API(user32_ReleaseCapture) { set_capture(0); return 1; }
 API(user32_GetCapture) { gui_lock(); u64 h = capture ? capture->h : 0; gui_unlock(); return h; }
-API(user32_TrackMouseEvent) { const u8 *p = P(u8, 0); u32 f = *(const u32 *)(const void *)(p + 4); if (f & 0x80000000u) track_win = 0; else if (f & 2) track_win = *(const u32 *)(const void *)(p + 8); return 1; }
-static void inject(ScreenEvent e) { queue(); if (low_hook(&e, true)) return; gui_lock(); input_event(&e); gui_unlock(); }
-static void inject_mouse(u32 f, int x, int y, i32 data) { // MOUSEEVENTF_*
-    if (f & 1) inject(f & 0x8000 ? (ScreenEvent){ .type = SE_MOVE, .x = (i32)((i64)x * screen_w / 65536), .y = (i32)((i64)y * screen_h / 65536) } : (ScreenEvent){ .type = SE_RELATIVE, .x = x, .y = y });
-    for (int k = 0; k < 8; k++) if (f >> (1 + k) & 1) inject((ScreenEvent){ .type = SE_BUTTON, .button = (u8)(k / 2 == 3 && data == 2 ? 4 : k / 2), .down = !(k & 1) });
-    if (f & 0x800) inject((ScreenEvent){ .type = SE_WHEEL, .wheel = data });
+API(user32_TrackMouseEvent) { // TRACKMOUSEEVENT: cỡ, cờ TME_*, cửa sổ, thời gian đứng yên
+    u32 *p = P(u32, 0);
+    if (!p || p[0] != 24) { set_err(c, 87); return 0; }
+    if (p[1] & 0x40000000) { gui_lock(); const u32 h = track_win; gui_unlock(); p[1] = h ? 2 : 0; p[2] = h; p[3] = 0; p[4] = 0; return 1; } // TME_QUERY
+    gui_lock();
+    const bool ok = win_get(p[2]) != NULL;
+    if (ok && p[1] & 2) { if (!(p[1] & 0x80000000u)) track_win = p[2]; else if (track_win == p[2]) track_win = 0; }
+    gui_unlock();
+    if (!ok) set_err(c, 1400);
+    return ok;
+}
+static void inject(ScreenEvent e, u64 extra) { queue(); if (low_hook(&e, true, extra)) return; gui_lock(); injected = true; inject_extra = extra; input_event(&e); injected = false; inject_extra = 0; gui_unlock(); }
+static void inject_mouse(u32 f, int x, int y, i32 data, u64 extra) { // MOUSEEVENTF_*
+    if (f & 1) inject(f & 0x8000 ? (ScreenEvent){ .type = SE_MOVE, .x = (i32)((i64)x * screen_w / 65536), .y = (i32)((i64)y * screen_h / 65536) } : (ScreenEvent){ .type = SE_RELATIVE, .x = x, .y = y }, extra);
+    for (int k = 0; k < 8; k++) if (f >> (1 + k) & 1) inject((ScreenEvent){ .type = SE_BUTTON, .button = (u8)(k / 2 == 3 && data == 2 ? 4 : k / 2), .down = !(k & 1) }, extra);
+    if (f & 0x1000) { // MOUSEEVENTF_HWHEEL
+        gui_lock();
+        injected = true; inject_extra = extra;
+        raw_mouse(0, 0, 0x800, (i16)data);
+        Win *w = key_target();
+        if (w && !raw_only(2)) { push(&w->q->input, (Msg){ .hwnd = w->h, .message = WM_MOUSEHWHEEL, .wp = mouse_keys(async_keys) | (u64)((u32)data & 0xffff) << 16, .lp = pack(cursor.x, cursor.y), .time = now32(), .pt = cursor }); wake(w->q); }
+        injected = false; inject_extra = 0;
+        gui_unlock();
+    }
+    if (f & 0x800) inject((ScreenEvent){ .type = SE_WHEEL, .wheel = data }, extra);
 }
 API(user32_SendInput) { // INPUT: loại, rồi hợp 32 byte
     u32 n = U32(0), size = U32(2); const u8 *p = P(u8, 1);
+    if (!n || !p || size != 40) { set_err(c, 87); return 0; }
     for (u32 i = 0; i < n; i++, p += size) {
         const u32 type = *(const u32 *)(const void *)p; const i32 *v = (const i32 *)(const void *)(p + 8);
-        if (type == 0) { inject_mouse((u32)v[3], v[0], v[1], v[2]); continue; }
+        if (type == 0) { u64 more; memcpy(&more, p + 32, 8); inject_mouse((u32)v[3], v[0], v[1], v[2], more); continue; }
         if (type != 1) continue;
-        const u16 vk = (u16)v[0], scan = (u16)((u32)v[0] >> 16); const u32 f = (u32)v[1];
-        if (f & 4) { if (!(f & 2)) inject((ScreenEvent){ .type = SE_TEXT, .ch = scan }); } // KEYEVENTF_UNICODE
-        else inject((ScreenEvent){ .type = SE_KEY, .key = f & 8 ? (u16)map_key(scan | (f & 1 ? 0xe000u : 0), 3) : vk, .down = !(f & 2) });
+        const u16 vk = (u16)v[0], scan = (u16)((u32)v[0] >> 16); const u32 f = (u32)v[1]; u64 more; memcpy(&more, p + 24, 8);
+        if (f & 4) { if (!(f & 2)) inject((ScreenEvent){ .type = SE_TEXT, .ch = scan }, more); } // KEYEVENTF_UNICODE
+        else inject((ScreenEvent){ .type = SE_KEY, .key = f & 8 ? (u16)map_key(scan | (f & 1 ? 0xe000u : 0), 3) : vk, .down = !(f & 2) }, more);
     }
     return n;
 }
-API(user32_keybd_event) { inject((ScreenEvent){ .type = SE_KEY, .key = (u8)arg(c, 0), .down = !(U32(2) & 2) }); return 0; }
-API(user32_mouse_event) { inject_mouse(U32(0), I32(1), I32(2), I32(3)); return 0; }
+API(user32_keybd_event) { inject((ScreenEvent){ .type = SE_KEY, .key = (u8)arg(c, 0), .down = !(U32(2) & 2) }, arg(c, 3)); return 0; }
+API(user32_mouse_event) { inject_mouse(U32(0), I32(1), I32(2), I32(3), arg(c, 4)); return 0; }
 
 // ---- nhập thô ----
+static u32 raw_wrong(const RawDev *d) { // giữ khoá: những tổ hợp mà Windows từ chối
+    const u32 f = d->flags, how = f & 0x30;
+    if (f & ~0x3731u || !d->page) return 87;
+    if (how == 0x20 ? d->usage != 0 : how != 0x30 && !d->usage) return 87;       // RIDEV_PAGEONLY đi với usage 0, các kiểu khác thì cần usage
+    if (f & 1) return d->target ? 87 : 0;                                        // RIDEV_REMOVE không kèm cửa sổ
+    if (f & 0x1100 && !d->target) return 87;                                     // RIDEV_INPUTSINK, EXINPUTSINK cần cửa sổ
+    if (how == 0x30 && (d->page != 1 || (d->usage != 2 && d->usage != 6 && d->usage != 0))) return 87; // RIDEV_NOLEGACY chỉ cho chuột và bàn phím
+    if (f & 0x200 && !(d->page == 1 && (d->usage == 6 || (d->usage == 2 && how == 0x30)))) return 87; // CAPTUREMOUSE, NOHOTKEYS
+    if (f & 0x400 && !(d->page == 1 && d->usage == 6 && how == 0x30)) return 87; // APPKEYS
+    return d->target && !win_get(d->target) ? 87 : 0;
+}
+void gui_raw_pads(void);                            // nt_gui.c: gui_raw_device cho từng tay cầm đang cắm
+void gui_raw_device(u16 usage, u64 device, bool on);
 API(user32_RegisterRawInputDevices) {
-    const RawDev *d = P(RawDev, 0);
+    const RawDev *d = P(RawDev, 0); u32 bad = !d || !U32(1) || U32(2) != sizeof(RawDev) ? 87 : 0;
     gui_lock();
+    for (u32 i = 0; i < U32(1) && !bad; i++) bad = raw_wrong(&d[i]);
+    if (bad) { gui_unlock(); set_err(c, bad); return 0; }
+    u32 fresh = 0;
     for (u32 i = 0; i < U32(1); i++) {
         int k = 0;
         while (k < raw_n && (raw_dev[k].page != d[i].page || raw_dev[k].usage != d[i].usage)) k++;
         if (d[i].flags & 1) { if (k < raw_n) raw_dev[k] = raw_dev[--raw_n]; } // RIDEV_REMOVE
-        else if (k < 16) { raw_dev[k] = d[i]; raw_n = MAX(raw_n, k + 1); }
+        else if (k < 16) { fresh |= k == raw_n && d[i].flags & 0x2000 && d[i].page == 1 ? d[i].usage == 2 ? 1u : d[i].usage == 6 ? 2u : d[i].usage == 5 ? 4u : 0u : 0u; raw_dev[k] = d[i]; raw_n = MAX(raw_n, k + 1); }
     }
     gui_unlock();
+    if (fresh & 1) gui_raw_device(2, 0x10001, true); // máy đang cắm sẵn cũng được báo một lần
+    if (fresh & 2) gui_raw_device(6, 0x10003, true);
+    if (fresh & 4) gui_raw_pads();
     return 1;
 }
-API(user32_GetRegisteredRawInputDevices) { u32 *n = P(u32, 1), k = (u32)raw_n; if (!P(RawDev, 0)) { *n = k; return 0; } k = MIN(k, *n); memcpy(P(RawDev, 0), raw_dev, k * sizeof(RawDev)); return k; }
+API(user32_GetRegisteredRawInputDevices) { u32 *n = P(u32, 1), k = (u32)raw_n; if (!n || U32(2) != sizeof(RawDev)) { set_err(c, 87); return ~0u; } if (P(RawDev, 0) && *n < k) { *n = k; set_err(c, 122); return ~0u; } if (!P(RawDev, 0)) { *n = k; return 0; } k = MIN(k, *n); memcpy(P(RawDev, 0), raw_dev, k * sizeof(RawDev)); return k; }
 API(user32_GetRawInputData) { // (handle, lệnh, *ra, *cỡ, cỡ đầu)
     u32 h = U32(0), *size = P(u32, 3);
-    if (h >> 24 != 0x52 || !size) return ~0u;
+    if (!size || U32(4) != 24 || (U32(1) != 0x10000003 && U32(1) != 0x10000005)) { set_err(c, 87); return ~0u; }
+    if (h >> 24 != 0x52) { set_err(c, 6); return ~0u; }
     const u8 *r = raw_ring[h & 255];
     u32 need = U32(1) == 0x10000005 ? 24 : *(const u32 *)(const void *)(r + 4);
     if (!P(u8, 2)) { *size = need; return 0; }
@@ -3035,7 +3302,7 @@ API(user32_GetRawInputData) { // (handle, lệnh, *ra, *cỡ, cỡ đầu)
 }
 API(user32_GetRawInputBuffer) { // rút hết WM_INPUT đang chờ, mỗi bản ghi canh 8 byte
     u8 *o = P(u8, 0); u32 *size = P(u32, 1), used = 0, n = 0; Queue *q = queue();
-    if (!size) return ~0u;
+    if (!size || U32(2) != 24) { set_err(c, 87); return ~0u; }
     pump_input();
     gui_lock();
     List *l = &q->input;
@@ -3047,11 +3314,19 @@ API(user32_GetRawInputBuffer) { // rút hết WM_INPUT đang chờ, mỗi bản 
         memcpy(o + used, r, need); used += room; n++;
         drop(l, i);
     }
-    if (!o && !l->n) *size = 0;
+    if (!o) { bool any = false; for (int i = 0; i < l->n; i++) any |= l->m[i].message == WM_INPUT; if (!any) *size = 0; }
     if (o) tap_read();
     gui_unlock();
     return n;
 }
+
+void gui_raw_device(u16 usage, u64 device, bool on);
+void gui_raw_device(u16 usage, u64 device, bool on) { // WM_INPUT_DEVICE_CHANGE cho ai xin RIDEV_DEVNOTIFY
+    gui_lock();
+    for (int i = 0; i < raw_n; i++) if (raw_dev[i].page == 1 && raw_dev[i].flags & 0x2000 && (raw_dev[i].usage == usage || !raw_dev[i].usage)) { const Win *w = win_get(raw_dev[i].target); if (w) post(w->q, w->h, 0xfe, on ? 1 : 2, device); }
+    gui_unlock();
+}
+API(user32_DefRawInputProc) { return U32(2) == (wow_on ? 16u : 24u) ? 0 : ~0ull; }
 
 // ==== thanh cuộn của cửa sổ ====
 typedef struct { u32 size, mask; i32 min, max; u32 page; i32 pos, track; } ScrollInfo; // SCROLLINFO
@@ -3122,7 +3397,7 @@ API(user32_GetScrollBarInfo) { // (hwnd, OBJID_VSCROLL -5, HSCROLL -6, CLIENT -4
 
 // ==== móc ====
 static u64 hook_add(Cpu *c, int kind, u64 proc, u32 tid) {
-    if (kind < H_MSGFILTER || kind > H_MOUSE_LL || kind == 0 || kind == 1 || !proc) { set_err(c, kind == 0 || kind == 1 ? 5 : 1426); return 0; } // ghi và phát lại nhật ký: không cho
+    if (kind < H_MSGFILTER || kind > H_MOUSE_LL || kind == 0 || kind == 1 || !proc) { set_err(c, kind == 0 || kind == 1 ? 5 : proc ? 1426 : 1427); return 0; } // ghi và phát lại nhật ký: không cho
     Hook *k = calloc(1, sizeof(*k)); Queue *q = queue();
     if (!k) return 0;
     gui_lock();
@@ -3131,7 +3406,7 @@ static u64 hook_add(Cpu *c, int kind, u64 proc, u32 tid) {
     gui_unlock();
     return k->h;
 }
-API(user32_SetWindowsHookExW) { return hook_add(c, I32(0), arg(c, 1), U32(3)); }
+API(user32_SetWindowsHookExW) { if (!U32(3) && !arg(c, 2) && P(void, 1) && I32(0) > 1 && I32(0) < H_KEYBOARD_LL) { set_err(c, 1428); return 0; } return hook_add(c, I32(0), arg(c, 1), U32(3)); }
 API(user32_SetWindowsHookW) { return hook_add(c, I32(0), arg(c, 1), self->id); }
 static bool hook_drop(u32 h, int kind, u64 proc) { // giữ ô lại vì có thể đang chạy trong nó; dọn khi không còn móc sống nào cùng loại
     bool hit = false;
@@ -3252,7 +3527,7 @@ API(user32_GetWindowInfo) { // WINDOWINFO
     Win *w = win_get(arg(c, 0)); u8 *o = P(u8, 1);
     if (w && o) {
         Pt p = client_org(w); Rect r[2] = { screen_rect(w), rect_move(client_box(w), p.x, p.y) };
-        u32 b = (u32)win_frame(w).l, v[6] = { w->style, w->ex, active == w, b, b, 0x0a000000 };
+        u32 b = (u32)win_frame(w).l, v[6] = { w->style, w->ex, active == w, b, b, 0x05000000 };
         memcpy(o + 4, r, 32); memcpy(o + 36, v, 24);
     }
     gui_unlock();
