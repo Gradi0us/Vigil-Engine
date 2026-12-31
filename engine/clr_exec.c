@@ -142,6 +142,23 @@ Object *dlg_new(ClrThread *t, Class *c, Object *target, Method *m) {
 }
 static __attribute__((noinline)) Method *dlg_virtual(ClrThread *t, Method *m, u8 *nfp) { Object *o = *(Object **)nfp; if (!o) throw_nre(t); m = vt_find(o->cls, m); if (!m) throw_nre(t); *(u64 *)nfp += m->thisadj; return m; }
 
+// ---- cho mã máy (clr_jit.c): cùng nghĩa với op cùng tên. Bên gọi đã ghi khung và fr->ip ----
+extern u64 jx_icall(ClrThread *, Method *, u8 *); u64 jx_icall(ClrThread *t, Method *m, u8 *n) { // ENTER + ICBODY; kết quả 8 byte trả qua thanh ghi, cỡ khác chép thẳng vào khung gọi
+    Frame *const fr = t->fr; fr->nret = NULL; if (unlikely(n + m->frame > t->stack_end || fr + 2 >= t->frames_end)) overflow(t);
+    fr[1].m = m; fr[1].fp = n; fr[1].asp = fr->asp; fr[1].ip = m->ins; atomic_signal_fence(memory_order_release); t->fr = fr + 1;
+    u8 *const r = n + m->argsize; if (m->wrap >= 10) md_op(t, m, n, r); else m->icall(t, n, r);
+    t->fr = fr; const u32 rs = m->rsize; const u8 st = m->ret->st;
+    if (rs != 8) { if (rs) memmove(fr->fp + fr->ip->d, r, rs); return 0; }
+    return st >= S_I4 ? *(ALIAS(u64) *)r : (u32)(st == S_I1 ? *(i8 *)r : st == S_U1 ? *r : st == S_I2 ? *(i16 *)r : *(u16 *)r);
+}
+extern Method *jx_find(ClrThread *, void *, Object *); Method *jx_find(ClrThread *t, void *k, Object *o) { return cache_find(t, k, o); }
+extern int jx_isinst(CastCache *, Class *); int jx_isinst(CastCache *k, Class *c) { return cast_slow(k, c) ? 1 : c->proxy_of || cls_is_com(c) ? 2 : 0; } // 2: để vòng thông dịch xét
+extern void jx_sync(ClrThread *, Method *, u8 *, int); void jx_sync(ClrThread *t, Method *m, u8 *fp, int enter) { sync_obj(t, m, fp, enter != 0); }
+extern void jx_unboxn(ClrThread *, Class *, Object *, u8 *); void jx_unboxn(ClrThread *t, Class *c, Object *o, u8 *d) { unbox_nullable(t, c, o, d); }
+extern void jx_ldftnv(ClrThread *, Method *, Object *, u8 *); void jx_ldftnv(ClrThread *t, Method *q, Object *o, u8 *d) { if (!o) throw_nre(t); Method *m = vt_find(o->cls, q); if (!m) bad_call(t, q); *(ALIAS(Method *) *)d = m; }
+extern void jx_localloc(ClrThread *, Frame *, u64, u8 *); void jx_localloc(ClrThread *t, Frame *fr, u64 n, u8 *d) { n = (n + 15) & ~15ull; if (unlikely(n > (u64)(t->asp_end - fr->asp))) overflow(t); memset(fr->asp, 0, n); *(ALIAS(u8 *) *)d = fr->asp; fr->asp += n; }
+extern void jx_cpblk(ClrThread *, u8 *, const u8 *, u32), jx_initblk(ClrThread *, u8 *, u8, u32); void jx_cpblk(ClrThread *t, u8 *x, const u8 *y, u32 n) { if (n) { if (!x || !y) throw_nre(t); memmove(x, y, n); } } void jx_initblk(ClrThread *t, u8 *x, u8 v, u32 n) { if (n) { if (!x) throw_nre(t); memset(x, v, n); } }
+
 static inline void zero_area(u8 *p, u32 n) { u64 *q = (u64 *)p; for (u32 i = 0; i < n; i += 8) { *q++ = 0; __asm__ volatile("" : : : "memory"); } }
 
 #define S(T, o) (*(ALIAS(T) *)(fp + (o)))
