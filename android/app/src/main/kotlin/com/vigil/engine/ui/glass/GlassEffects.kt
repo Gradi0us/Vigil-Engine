@@ -42,7 +42,7 @@ internal class GlassEffects(style: GlassStyle, density: Float) {
         val width = r.width() * scale
         val height = r.height() * scale
         if (dirty || !scene.hasDisplayList()) {
-            scene.setPosition(0, 0, 2 * pad + ceil(width).toInt(), 2 * pad + ceil(height).toInt())
+            scene.setPosition(0, 0, step(2 * pad + ceil(width).toInt()), step(2 * pad + ceil(height).toInt()))
             val output = scene.beginRecording()
             try {
                 // Lấy thêm cảnh ở cả bốn phía trước khi cắt. Phần ngoài cửa sổ có nền đặc.
@@ -65,6 +65,11 @@ internal class GlassEffects(style: GlassStyle, density: Float) {
         canvas.restore()
         return refract
     }
+
+    // GPU chỉ dùng lại vùng nhớ cùng cỡ. Kính co giãn từng điểm ảnh sẽ xin vùng mới mỗi khung.
+    private fun step(size: Int) = (size + STEP - 1) / STEP * STEP
+
+    private companion object { const val STEP = 64 }
 
     fun release() {
         scene.discardDisplayList()

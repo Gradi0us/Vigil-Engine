@@ -1,13 +1,16 @@
 package com.vigil.engine.ui.glass
 
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
 import com.vigil.engine.ui.theme.Dim
 import com.vigil.engine.ui.theme.Palette
+import kotlin.math.ceil
 
 /** Bóng ở cùng mặt phẳng với con. Hai vệt chéo thay ánh sáng theo pháp tuyến trên máy cũ. */
 internal class GlassFinish(private val style: GlassStyle, palette: Palette, private val unit: Float) {
@@ -17,10 +20,18 @@ internal class GlassFinish(private val style: GlassStyle, palette: Palette, priv
     private val span = Dim.DOCK_CELL * unit
     private var dark = palette.scrim
 
+    private var strip: Bitmap? = null
+    private var stripHeight = 0f
+    private var stripRadius = 0f
+    private val from = Rect()
+    private val to = RectF()
+    private val smooth = Paint(Paint.FILTER_BITMAP_FLAG)
+
     init { update(palette) }
 
     fun update(palette: Palette) {
         dark = palette.scrim
+        strip = null
         val depth = style.shadow * unit
         if (depth > 0f) {
             cast.color = android.graphics.Color.BLACK
@@ -38,12 +49,42 @@ internal class GlassFinish(private val style: GlassStyle, palette: Palette, priv
         }
     }
 
-    fun shadow(canvas: Canvas, shape: Path) {
+    // Dock co giãn bề ngang mỗi khung. Tính lại bóng mờ từng ấy lần rất tốn GPU,
+    // nên dựng hai đầu một lần rồi kéo giãn phần giữa.
+    private fun slices(canvas: Canvas, r: RectF, radius: Float): Boolean {
+        val margin = ceil(style.shadow * unit * 2.5f)
+        val end = margin + ceil(radius + margin)
+        if (r.width() < 2 * (end - margin)) return false
+        if (strip == null || stripHeight != r.height() || stripRadius != radius) {
+            stripHeight = r.height()
+            stripRadius = radius
+            val image = Bitmap.createBitmap((end * 2 + 2).toInt(), ceil(r.height() + 2 * margin).toInt(), Bitmap.Config.ARGB_8888)
+            Canvas(image).drawRoundRect(margin, margin, image.width - margin, margin + r.height(), radius, radius, cast)
+            strip = image
+        }
+        val image = strip ?: return false
+        val e = end.toInt()
+        val left = r.left - margin
+        val right = r.right + margin
+        val top = r.top - margin
+        val bottom = top + image.height
+        fun part(a: Int, b: Int, x: Float, y: Float) {
+            from.set(a, 0, b, image.height)
+            to.set(x, top, y, bottom)
+            canvas.drawBitmap(image, from, to, smooth)
+        }
+        part(0, e, left, left + end)
+        part(e, e + 2, left + end, right - end)
+        part(e + 2, image.width, right - end, right)
+        return true
+    }
+
+    fun shadow(canvas: Canvas, shape: Path, r: RectF, radius: Float) {
         if (style.shadow <= 0f) return
         // Chỉ giữ phần mờ ngoài đường bao. Không để lớp màu đặc lót dưới mép kính.
         canvas.save()
         canvas.clipOutPath(shape)
-        canvas.drawPath(shape, cast)
+        if (style !== GlassStyle.DOCK || !slices(canvas, r, radius)) canvas.drawPath(shape, cast)
         canvas.restore()
     }
 

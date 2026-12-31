@@ -209,7 +209,7 @@ open class GlassPane(c: Context, val glass: GlassStyle, vararg val behind: Backd
         val k = corner(r)
         if (k > 0f || glass.shadow > 0f) outline(r, k)
         // Khi cha cắt đúng khung, bóng ngoài chỉ còn bốn góc vuông.
-        if (r != full || (parent as? ViewGroup)?.clipChildren != true) finish.shadow(canvas, shape)
+        if (r != full || (parent as? ViewGroup)?.clipChildren != true) finish.shadow(canvas, shape, r, k)
         canvas.save()
         if (k > 0f) canvas.clipPath(shape) else canvas.clipRect(r)
         super.draw(canvas)
