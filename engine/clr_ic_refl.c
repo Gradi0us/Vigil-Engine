@@ -200,7 +200,7 @@ IC(rh_token) { Class *c = TY(0); RET(u32, c->kind <= K_INST ? 0x02000000u | c->r
 IC(rh_gdef) { Class *c = TY(0); RET(Object *, c->is_gdef ? type_object(t, c) : c->kind == K_INST ? type_object(t, c->gdef) : NULL); }
 IC(rh_et) { Class *c = TY(0); RET(i32, c->kind == K_INST ? ET_GENERICINST : c->et == ET_TYPEDBYREF ? ET_VALUETYPE : c->et); }
 IC(rh_hasinst) { Class *c = TY(0); RET(i32, c->kind <= K_INST && c->ngargs != 0); } IC(rh_isgdef) { RET(i32, TY(0)->is_gdef); } IC(rh_isvar) { Class *c = TY(0); RET(i32, c->kind == K_VAR || c->kind == K_MVAR); }
-IC(rh_isinst) { Class *c = TY(0); Object *o = A(Object *, 1); Class *n = cls_nullable_arg(c); if (n) c = n; RET(i32, o && cls_isinst(o->cls, c)); }
+IC(rh_isinst) { Class *c = TY(0); Object *o = A(Object *, 1); Class *n = cls_nullable_arg(c); if (n) c = n; RET(i32, o && (cls_isinst(o->cls, c) || (cls_is_com(o->cls) && com_has(t, o, c)))); } // đối tượng COM: hỏi QueryInterface
 IC(rh_hasrefs) { Class *c = TY(0); cls_layout(c); RET(i32, c->st == S_REF || c->has_refs); }
 IC(rh_rank) { RET(i32, TY(0)->rank); }
 IC(rh_asm) { RET(Object *, assembly_object(t, TY(0)->im)); } IC(rh_mod) { RET(Object *, module_object(t, TY(0)->im)); }
@@ -307,8 +307,8 @@ Object *clr_invoke_obj(ClrThread *t, Method *m, Object *self_, Object **argv, in
     Array *volatile keep = arr_new(t, K.a_object, n); u64 *buf = calloc(1, m->argsize + 16), *q = buf; Object *err = NULL; if (m->hasthis) *q++ = (u64)me + m->thisadj;
     for (int i = 0; i < n && !err; i++) {
         Class *p = m->params[i]; Object *v = argv[i]; cls_layout(p);
-        if (p->kind == K_BYREF) { Class *e = p->elem; cls_layout(e); if (e->st == S_REF) { if (v && !cls_isinst(v->cls, e)) goto bad; ARR(keep, Object *)[i] = v; *q++ = (u64)&ARR(keep, Object *)[i]; } else { cls_ready(e); Object *b = obj_new(t, e); if (!val_from_obj(t, e, v, b + 1)) goto bad; ARR(keep, Object *)[i] = b; *q++ = (u64)(b + 1); } }
-        else { if (!val_from_obj(t, p, v, q)) goto bad; if (p->st < S_I4) *(i32 *)q = p->st == S_I1 ? *(i8 *)q : p->st == S_U1 ? *(u8 *)q : p->st == S_I2 ? *(i16 *)q : *(u16 *)q; q = (u64 *)((u8 *)q + ((p->vsize + 7) & ~7u)); }
+        if (p->kind == K_BYREF) { Class *e = p->elem; cls_layout(e); if (e->st == S_REF) { if (v && !cls_isinst(v->cls, e) && !(cls_is_com(v->cls) && com_has(t, v, e))) goto bad; ARR(keep, Object *)[i] = v; *q++ = (u64)&ARR(keep, Object *)[i]; } else { cls_ready(e); Object *b = obj_new(t, e); if (!val_from_obj(t, e, v, b + 1)) goto bad; ARR(keep, Object *)[i] = b; *q++ = (u64)(b + 1); } }
+        else { if (p->st == S_REF && v && cls_is_com(v->cls) && com_has(t, v, p)) *(Object **)q = v; else if (!val_from_obj(t, p, v, q)) goto bad; if (p->st < S_I4) *(i32 *)q = p->st == S_I1 ? *(i8 *)q : p->st == S_U1 ? *(u8 *)q : p->st == S_I2 ? *(i16 *)q : *(u16 *)q; q = (u64 *)((u8 *)q + ((p->vsize + 7) & ~7u)); }
         continue;
     bad: { free(buf); char x[500], y[500]; clr_throw_new(t, "System", "ArgumentException", "Object of type '%s' cannot be converted to type '%s'.", v ? cls_fullname(v->cls, x, sizeof x, 0) : "null", cls_fullname(p, y, sizeof y, 0)); }
     }

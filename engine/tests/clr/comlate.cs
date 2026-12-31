@@ -16,6 +16,7 @@ unsafe class Fwd {
         vt[5] = P(new N((me, riid, nm, n, l, id) => names(d, riid, nm, n, l, id))); vt[6] = P(new I((me, id, riid, l, fl, p, r, e, a) => inv(d, id, riid, l, fl, p, r, e, a)));
         var o2 = Marshal.GetObjectForIUnknown(self); Marshal.Release(self); return o2; }
 }
+[ComImport, Guid("00020400-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)] public interface IDisp { } public class Holder { public readonly IDisp D; public Holder(IDisp d) { D = d; } }
 [ComVisible(true)] public class Calc {
     public int Total { get; set; } public string Name = "calc"; int[] cells = new int[8]; public Calc Child { get { return new Calc { Name = "con" }; } }
     public int Add(int a, int b) { return a + b; } public string Join(string a, object b) { return a + "/" + (b == null ? "null" : b.GetType().Name + ":" + Convert.ToString(b, CultureInfo.InvariantCulture)); }
@@ -39,6 +40,7 @@ class Program {
         dynamic d = c; Console.WriteLine(d.Add(10, 20)); d.Total = 5; d.Total += 3; Console.WriteLine(d.Total); d[2] = 11; Console.WriteLine(d[2] + real[2]); Console.WriteLine(d.Join("k", "v").Length); Console.WriteLine(d.Opt(b: 7, a: 1)); Console.WriteLine(d.Child.Name); string s = d.Name; Console.WriteLine(s); foreach (var x in d.Range(3)) Console.Write(x + ","); Console.WriteLine();
         for (int i = 0; i < 2000; i++) d.Total = d.Add(d.Total, 1); Console.WriteLine(d.Total); Try("dynamic không có", () => d.Nope()); Try("dynamic ném", () => d.Fail()); d = "chuỗi"; Console.WriteLine(d.Length); d = real; Console.WriteLine(d.Add(1, 1));
         IntPtr p = Marshal.GetIDispatchForObject(real); Console.WriteLine(Marshal.GetObjectForIUnknown(p) == (object)real); Marshal.Release(p); Try("delegate", () => Marshal.GetIDispatchForObject(new Hid()));
+        Console.WriteLine(((Holder)Activator.CreateInstance(typeof(Holder), c)).D == c); Console.WriteLine(typeof(IDisp).IsInstanceOfType(c) + " " + typeof(IDisposable).IsInstanceOfType(c));
         d = null; Marshal.FinalReleaseComObject(c); Try("đã nhả", () => Call(c, "Add", M, 1, 2)); Console.WriteLine(Fwd.Alive);
     }
     static string Show(Array a) { var s = ""; foreach (var x in a) s += (x ?? "null") + ","; return s; }

@@ -58,6 +58,8 @@ dynamic ném: InvalidOperationException 00000000 hỏng rồi |
 2
 True
 delegate: InvalidCastException 00000000 Specified cast is not valid. | 
+True
+True False
 đã nhả: InvalidComObjectException 00000000 COM object that has been separated from its underlying RCW cannot be used. | 
 1
 #thoát 0
