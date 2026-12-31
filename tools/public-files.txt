@@ -163,6 +163,7 @@ engine/clr_ic_io.c
 engine/clr_ic_refl.c
 engine/clr_ic_sys.c
 engine/clr_jit.c
+engine/clr_remote.c
 engine/clr_meta.c
 engine/clr_native.c
 engine/clr_ops.h

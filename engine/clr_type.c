@@ -660,6 +660,7 @@ static bool variant_ok(Class *to, Class *from) { // hai thể hiện của cùng
 static bool arr_itf(Class *d) { return d == K.ilist || d == K.icollection || d == K.ienumerable || d == K.rolist || d == K.rocollection; }
 static bool elem_ok(Class *to, Class *from) { return to == from || (from->st == S_REF && !from->is_vt ? to->st == S_REF && !to->is_vt && cls_assignable(to, from) : to->is_vt && arr_reduce(to) == arr_reduce(from)); }
 bool cls_isinst_slow(Class *c, Class *to) {
+    if (unlikely(c->proxy_of != NULL) && c->proxy_of->is_iface && (to == c->proxy_of || cls_isinst_slow(c->proxy_of, to))) return true;
     if (to->is_iface) {
         cls_vtable(c);
         for (u32 i = 0; i < c->nitf; i++) if (c->itfs[i] == to) return true;
@@ -723,6 +724,7 @@ Method *itf_find(Class *c, Method *decl) {
     if (!m && it->gdef) for (u32 i = 0; i < k->nitf; i++) if (variant_ok(it, k->itfs[i])) { m = k->vt[k->itf_off[i] + slot]; break; }
     if (!m) m = dim_find(k, it, base);
     if (m && decl->gdef) m = mth_inst(m, decl->gargs, decl->ngargs);
+    if (!m && c->proxy_of) return px_method(decl);
     if (!m && cls_is_com(c) && !decl->gdef) return com_method(decl);
     return m;
 }

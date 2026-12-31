@@ -327,7 +327,9 @@ static void cinit(Tr *t, Class *c) { // trước khi chạm trường tĩnh, ph�
 }
 static bool translate_body(Tr *t, Ctx *cx, Body *b);
 static bool crawl_name(Method *m);
-static bool gives_up(Method *m) { return crawl_name(m) || (m->flags & (M_ABSTRACT | M_PINVOKE)) || m->is_icall || m->wrap || m->no_inline || (m->iflags & (MI_ICALL | MI_RUNTIME | MI_SYNC | MI_NOINLINE)) || m->vararg; }
+// trường của đối tượng MarshalByRefObject khác `this`: có thể là proxy
+#define PXF do { if (px_mode && a.v == V_REF && !(a.k == E_SLOT && !a.off && cx->m->hasthis) && px_mbr(f->cls)) { const i32 s_ = src(t, &a); emit(t, OP_PXFLD, 0, s_, 0, f); } } while (0)
+static bool gives_up(Method *m) { return crawl_name(m) || (px_mode && m->hasthis && px_mbr(m->cls) && strcmp(m->name, ".ctor")) || (m->flags & (M_ABSTRACT | M_PINVOKE)) || m->is_icall || m->wrap || m->no_inline || (m->iflags & (MI_ICALL | MI_RUNTIME | MI_SYNC | MI_NOINLINE)) || m->vararg; }
 static int inline_state(Method *m) { // 1: có thể chép vào nơi gọi
     if (m->inl_state) return m->inl_state;
     int s = 2; Body b;
@@ -495,7 +497,8 @@ static void do_newobj(Tr *t, Method *m) {
         t->top = base; const i32 d = push(t, c); emit(t, c->st == S_VT ? (vs == 8 ? OP_MOV8 : vs == 16 ? OP_MOV16 : OP_MOVV) : op_mov[c->st], d, tmp, vs, NULL);
         return;
     }
-    if (!m->is_open && !m->is_icall && inline_state(m) == 1 && n < 15) { // cấp phát rồi chép thân ctor vào đây
+    const bool px = px_mode && px_mbr(c); // có thể là ContextBoundObject
+    if (!px && !m->is_open && !m->is_icall && inline_state(m) == 1 && n < 15) { // cấp phát rồi chép thân ctor vào đây
         const i32 end = n ? args[n - 1].home + args[n - 1].size : base; const u32 n0 = t->n;
         Ent a2[16]; a2[0] = (Ent){ .k = E_SLOT, .v = V_REF, .c = c, .exact = 1, .off = end, .home = end, .size = 8, .ins = -1 }; memcpy(a2 + 1, args, n * sizeof *args);
         t->top = end + 8; if (t->top > t->max) t->max = t->top;
@@ -506,7 +509,7 @@ static void do_newobj(Tr *t, Method *m) {
     }
     set_args(t, args, n, 16);
     const i32 d = push(t, c); t->st[t->sp - 1].exact = 1; const i32 e = base + 16 + (n ? args[n - 1].home + args[n - 1].size - base : 0); if (e > t->max) t->max = e;
-    emit(t, OP_NEWOBJ, d, base + 8, 0, m);
+    emit(t, px ? OP_PXNEW : OP_NEWOBJ, d, base + 8, 0, m);
 }
 static void push_static(Tr *t, Field *f, bool addr) {
     Class *c = f->cls; cls_statics(c); if (bad(t)) return;
@@ -775,19 +778,19 @@ static __attribute__((noinline)) bool translate_body(Tr *t, Ctx *cx, Body *body)
                 else { const i32 d = push(t, ft); (void)h; if (f->offset || ft->st < S_I4 || ft->st == S_VT) emit(t, ft->st == S_VT && ft->vsize == 8 ? OP_MOV8 : op_mov[ft->st], d, s + (i32)f->offset, (i32)ft->vsize, NULL); else t->st[t->sp - 1].ins = -1; }
                 break;
             }
-            load_mem(t, f->type, &a, (i32)f->offset + (f->cls->is_vt ? 0 : OBJ_HDR)); if (vol) { home(t, &t->st[t->sp - 1]); fence(t); vol = false; } break;
+            PXF; load_mem(t, f->type, &a, (i32)f->offset + (f->cls->is_vt ? 0 : OBJ_HDR)); if (vol) { home(t, &t->st[t->sp - 1]); fence(t); vol = false; } break;
         }
         case 0x7c: { // ldflda
             Field *f = fld_token(cx->im, R32(p + 1), &cx->g); if (!f || bad(t)) { t->fail = true; return false; } Ent a = pop(t); if (t->fail) return false; cls_layout(f->cls); vol = false;
             if (f->flags & F_STATIC) { push_static(t, f, true); break; }
             const i32 off = (i32)f->offset + (f->cls->is_vt ? 0 : OBJ_HDR);
             if (a.k == E_ADDR) { Ent *e = push_raw(t, E_ADDR, V_I8, cls_byref(f->type), 8); e->off = a.off + off; break; }
-            const bool ptr = a.v == V_I8 && f->cls->is_vt; const i32 s = src(t, &a), d = pushv(t, V_I8); t->st[t->sp - 1].c = cls_byref(f->type); emit(t, ptr ? OP_ADD8I : OP_LDFLDA, d, s, off, NULL); break;
+            PXF; const bool ptr = a.v == V_I8 && f->cls->is_vt; const i32 s = src(t, &a), d = pushv(t, V_I8); t->st[t->sp - 1].c = cls_byref(f->type); emit(t, ptr ? OP_ADD8I : OP_LDFLDA, d, s, off, NULL); break;
         }
         case 0x7d: { // stfld
             Field *f = fld_token(cx->im, R32(p + 1), &cx->g); if (!f || bad(t)) { t->fail = true; return false; } Ent v = pop(t), a = pop(t); if (t->fail) return false; cls_layout(f->cls);
             if (f->flags & F_STATIC) { t->st[t->sp] = a; goto store_static; store_static:; cinit(t, f->cls); void *at = static_addr(t->t, f); coerce(t, &v, f->type); emit(t, op_sts[f->type->st], 0, src(t, &v), (i32)f->type->vsize, at); break; }
-            if (vol) fence(t); store_mem(t, f->type, &a, (i32)f->offset + (f->cls->is_vt ? 0 : OBJ_HDR), &v); if (vol) { fence(t); vol = false; } break;
+            PXF; if (vol) fence(t); store_mem(t, f->type, &a, (i32)f->offset + (f->cls->is_vt ? 0 : OBJ_HDR), &v); if (vol) { fence(t); vol = false; } break;
         }
         case 0x7e: case 0x7f: { Field *f = fld_token(cx->im, R32(p + 1), &cx->g); if (!f || bad(t)) { t->fail = true; return false; } push_static(t, f, o == 0x7f); if (vol && o == 0x7e) fence(t); vol = false; if (bad(t)) return false; break; }
         case 0x80: { // stsfld
@@ -905,6 +908,7 @@ bool clr_translate(ClrThread *th, Method *m) {
         if (t->top > t->max) t->max = t->top;
     }
     if (clr_jit_on) emit(t, OP_HOT, 0, (i32)(60 / clr_jit_div), 0, NULL);
+    if (m->hasthis && px_mode && px_mbr(m->cls)) emit(t, OP_PXCK, 0, 0, 0, m); else m->noprox = 1;
     if (m->iflags & MI_SYNC) emit(t, OP_SYNCENTER, 0, 0, 0, m);
     find_leaders(&cx);
     if (!t->fail && b.neh) { // ô ngăn xếp lúc vào handler: đối tượng ngoại lệ ở ô nhà đầu tiên; vị trí đó chỉ biết sau khi xếp biến cục bộ

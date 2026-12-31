@@ -165,7 +165,7 @@ Image *image_open(const char *path, bool quiet) {
     Image *im = perm(sizeof *im);
     im->file = m; im->file_size = (size_t)st.st_size; snprintf(im->path, sizeof im->path, "%s", real);
     if (!image_parse(im, quiet)) { munmap(m, (size_t)st.st_size + 64); return NULL; }
-    image_link(im);
+    px_scan(im); image_link(im);
     if (clr_trace) fprintf(stderr, "vigil-clr: nạp %s\n", real);
     return im;
 }
@@ -173,7 +173,7 @@ Image *image_from_bytes(const u8 *data, size_t n) {
     Image *im = perm(sizeof *im); u8 *d = malloc(n + 64); memcpy(d, data, n); memset(d + n, 0, 64);
     im->file = d; im->file_size = n; im->from_bytes = true;
     if (!image_parse(im, true)) { free(d); return NULL; }
-    image_link(im);
+    px_scan(im); image_link(im);
     return im;
 }
 static bool try_file(Image **out, const char *fmt, ...) {

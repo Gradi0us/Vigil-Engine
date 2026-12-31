@@ -124,7 +124,7 @@ void cls_guid(Class *c, u8 *o); void cls_guid(Class *c, u8 *o) { // GuidAttribut
 IC(ty_guid) { cls_guid(TY(0), A(Array *, 1)->data); }
 IC(ty_packing) { Class *c = TY(0); i32 *p = A(i32 *, 1), *s = A(i32 *, 2); const u32 k = c->kind <= K_INST ? md_find(c->im, T_CLASSLAYOUT, 2, c->row) : 0; *p = k ? (i32)md(c->im, T_CLASSLAYOUT, k, 0) : 8; *s = k ? (i32)md(c->im, T_CLASSLAYOUT, k, 1) : 0; if (!*p) *p = 8; }
 IC(ty_code) { Class *c = TY(0); i32 v = 1; Class *b = c; if (c->kind != K_BYREF) { if (c->is_enum) { cls_layout(c); b = c->elem; } static const u8 m[] = { [ET_BOOLEAN] = 3, [ET_CHAR] = 4, [ET_I1] = 5, [ET_U1] = 6, [ET_I2] = 7, [ET_U2] = 8, [ET_I4] = 9, [ET_U4] = 10, [ET_I8] = 11, [ET_U8] = 12, [ET_R4] = 13, [ET_R8] = 14, [ET_STRING] = 18 }; if (b->et <= ET_STRING && m[b->et]) v = m[b->et]; else if (b == K.decimal) v = 15; else if (b == K.datetime) v = 16; else if (b == K.dbnull) v = 2; } RET(i32, v); }
-IC(ty_nop) {}
+
 IC(ty_create) { Class *c = TY(0); if (cls_nullable_arg(c)) { RET(u64, 0); return; } if (c->is_abstract || c->is_iface) clr_throw_new(t, "System", "MissingMethodException", "Cannot create an abstract class."); cls_ready(c); te(t); cls_init(t, c); RET(Object *, obj_new(t, c)); }
 IC(ty_declmethod) { Class *c = TY(0); RET(Object *, c->kind == K_MVAR ? method_object(t, c->gpar_owner, NULL) : NULL); }
 IC(ty_decltype) { Class *c = TY(0); Class *d = c->kind == K_VAR ? c->gpar_owner : c->kind == K_MVAR ? ((Method *)c->gpar_owner)->cls : c->kind <= K_INST ? c->nest : NULL; RET(Object *, d ? type_object(t, d) : NULL); }
@@ -256,7 +256,8 @@ Object *clr_invoke_obj(ClrThread *t, Method *m, Object *self_, Object **argv, in
 }
 // BeginInvoke, EndInvoke của delegate: AsyncResult.object_data giữ { tham số, kết quả, ngoại lệ }
 #define AR(o, n, T) FLD(o, fld_off((o)->cls, n), T)
-static Object *box_at(ClrThread *t, Class *p, const void *v) { cls_layout(p); if (p->kind == K_BYREF) { p = p->elem; cls_layout(p); v = *(void *const *)v; } if (p->st == S_REF) return *(Object *const *)v; if (p->kind == K_PTR || p->kind == K_FNPTR) p = K.i; cls_ready(p); return obj_box(t, p, v); }
+Object *clr_box_at(ClrThread *t, Class *p, const void *v); static Object *box_at(ClrThread *t, Class *p, const void *v) { cls_layout(p); if (p->kind == K_BYREF) { p = p->elem; cls_layout(p); v = *(void *const *)v; } if (p->st == S_REF) return *(Object *const *)v; if (p->kind == K_PTR || p->kind == K_FNPTR) p = K.i; cls_ready(p); return obj_box(t, p, v); }
+Object *clr_box_at(ClrThread *t, Class *p, const void *v) { return box_at(t, p, v); }
 static u32 arg_size(Class *p) { cls_layout(p); return p->st == S_VT ? (p->vsize + 7) & ~7u : 8; }
 void dlg_begin(ClrThread *t, Method *m, u8 *a, u8 *r); void dlg_begin(ClrThread *t, Method *m, u8 *a, u8 *r) {
     const int n = m->nparams - 2; Array *volatile v = arr_new(t, K.a_object, n), *volatile data = arr_new(t, K.a_object, 3); ARR(data, Object *)[0] = &v->o; u8 *q = a + 8;
@@ -514,7 +515,7 @@ IC(as_files) { Image *im = IMG(0); String *n = A(String *, 1); char w[1200]; pat
 const IcEnt ic_refl[] = {
     { "System.Reflection.RuntimeAssembly::get_ReflectionOnly", as_false }, { "System.Reflection.RuntimeAssembly::GetAotIdInternal", as_false }, { "System.Reflection.RuntimeAssembly::LoadPermissions", as_false }, { "System.Reflection.RuntimeAssembly::GetFilesInternal", as_files },
     { "System.Reflection.FieldInfo::get_marshal_info", fi_marsh }, { "System.Reflection.MonoMethodInfo::get_retval_marshal", mi_retmarsh },
-    { "System.Runtime.Remoting.Activation.ActivationServices::AllocateUninitializedClassInstance", ty_create }, { "System.Runtime.Remoting.Activation.ActivationServices::EnableProxyActivation", ty_nop },
+    { "System.Runtime.Remoting.Activation.ActivationServices::AllocateUninitializedClassInstance", ty_create }, 
     { "System.Runtime.Remoting.Messaging.AsyncResult::Invoke", ar_invoke },
     { "Mono.RuntimeGPtrArrayHandle::GPtrArrayFree", pa_free }, { "Mono.RuntimeClassHandle::GetTypeFromClass", rh_same }, { "System.Type::internal_from_handle", ty_fromhandle },
 #define RT(n) "System.RuntimeType::" n

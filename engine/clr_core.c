@@ -200,7 +200,7 @@ void clr_mk_exit_key(void) { pthread_key_create(&exit_key, on_exit_key); }
 bool thread_start_host(void (*fn)(void *), void *arg); // nt_thread.c
 
 // ---- InternalCall: đối tượng ----
-IC(o_gettype) { Object *o = A(Object *, 0); if (!o) throw_nre(t); RET(Object *, type_object(t, o->cls)); }
+IC(o_gettype) { Object *o = A(Object *, 0); if (!o) throw_nre(t); RET(Object *, o->cls->type_obj ? o->cls->type_obj : type_object(t, o->cls)); }
 IC(o_clone) {
     Object *volatile o = A(Object *, 0); if (!o) throw_nre(t); Class *c = o->cls; Object *n;
     if (c == K.string) n = &str_u16(t, ((String *)o)->ch, ((String *)o)->len)->o;
@@ -621,10 +621,11 @@ IC(mono_name) { RET(String *, str_utf8(t, "6.13 (Vigil)")); }
 
 static Object *context0; // Context mặc định của remoting: cả tiến trình chỉ có một
 IC(cx_get) { static Class *c; LOCKED(); if (!context0) { c = cls_get("System.Runtime.Remoting.Contexts", "Context"); cls_ready(c); context0 = gc_alloc_slow(t, c, c->size); gc_root(&context0); } UNLOCK(); RET(Object *, context0); }
-IC(cx_set) { Object *n = A(Object *, 0); if (n && n != context0) clr_unsupported("Context riêng của remoting"); cx_get(t, a, r); }
+IC(cx_cur) { if (t->context) { RET(Object *, t->context); return; } cx_get(t, a, r); }
+IC(cx_set) { Object *n = A(Object *, 0), *old = NULL; cx_cur(t, a, &old); t->context = n && n != context0 ? n : NULL; RET(Object *, old); }
 IC(ic_no) { RET(i32, 0); }
 const IcEnt ic_core[] = {
-    { "Mono.RuntimeMarshal::FreeAssemblyName", ic_nop }, { "System.AppDomain::InternalGetContext", cx_get }, { "System.AppDomain::InternalGetDefaultContext", cx_get }, { "System.AppDomain::InternalSetContext", cx_set }, { "System.Runtime.Remoting.RemotingServices::IsTransparentProxy", ic_no }, { "System.RuntimeType::IsWindowsRuntimeObjectType", ic_no }, { "System.RuntimeType::IsTypeExportedToWindowsRuntime", ic_no },
+    { "Mono.RuntimeMarshal::FreeAssemblyName", ic_nop }, { "System.AppDomain::InternalGetContext", cx_cur }, { "System.AppDomain::InternalGetDefaultContext", cx_get }, { "System.AppDomain::InternalSetContext", cx_set }, { "System.RuntimeType::IsWindowsRuntimeObjectType", ic_no }, { "System.RuntimeType::IsTypeExportedToWindowsRuntime", ic_no },
     { "System.Reflection.RuntimeConstructorInfo::get_core_clr_security_level", ic_crit }, { "System.Reflection.RuntimeFieldInfo::get_core_clr_security_level", ic_crit }, { "System.Reflection.RuntimeMethodInfo::get_core_clr_security_level", ic_crit }, { "System.RuntimeType::get_core_clr_security_level", ic_crit },
     { "System.Object::GetType", o_gettype }, { "System.Object::MemberwiseClone", o_clone }, { "System.Object::InternalGetHashCode", o_hash },
     { "System.String::FastAllocateString", s_alloc }, { "System.String::InternalIsInterned", s_isintern }, { "System.String::InternalIntern", s_intern },
@@ -679,13 +680,13 @@ static ICall ic_get(const char *s, size_t n) { for (u32 h = ichash(s, n); ictab[
 static ICall ic_find(const char *b);
 static const char *ov_cls[32]; static int ov_n;
 void clr_overrides(Class *c); void clr_overrides(Class *c) { // phương thức có mã IL nhưng bộ chạy làm thay: tên trong bảng bắt đầu bằng '+'
-    if (!ov_n) { const IcEnt *all[] = { ic_core, ic_refl, ic_io, ic_globe, ic_native, ic_marshal, ic_sys, ic_emit }; for (size_t i = 0; i < sizeof all / sizeof *all; i++) for (const IcEnt *e = all[i]; e->name; e++) if (*e->name == '+') { const char *q = strstr(e->name, "::"); const size_t n = (size_t)(q - e->name - 1); char b[200]; memcpy(b, e->name + 1, n); b[n] = 0; int k = 0; while (k < ov_n && strcmp(ov_cls[k], b)) k++; if (k == ov_n && ov_n < 32) ov_cls[ov_n++] = perm_str(b); } if (!ov_n) ov_n = 1, ov_cls[0] = ""; }
+    if (!ov_n) { const IcEnt *all[] = { ic_core, ic_refl, ic_io, ic_globe, ic_native, ic_marshal, ic_sys, ic_emit, ic_remote }; for (size_t i = 0; i < sizeof all / sizeof *all; i++) for (const IcEnt *e = all[i]; e->name; e++) if (*e->name == '+') { const char *q = strstr(e->name, "::"); const size_t n = (size_t)(q - e->name - 1); char b[200]; memcpy(b, e->name + 1, n); b[n] = 0; int k = 0; while (k < ov_n && strcmp(ov_cls[k], b)) k++; if (k == ov_n && ov_n < 32) ov_cls[ov_n++] = perm_str(b); } if (!ov_n) ov_n = 1, ov_cls[0] = ""; }
     if (c->nest) return; char b[300]; snprintf(b, sizeof b, "%s.%s", c->ns, c->name); int k = 0; while (k < ov_n && strcmp(ov_cls[k], b)) k++; if (k == ov_n) return;
     for (u32 i = 0; i < c->nmethods; i++) { char s[1024] = "+"; Method *m = &c->methods[i]; mth_signame(m, s + 1, sizeof s - 1); ICall f = ic_find(s); if (f) { m->is_icall = true; m->icall = f; } }
 }
 static ICall ic_find(const char *b) {
     static bool ready; LOCKED();
-    if (!ready) { const IcEnt *all[] = { ic_core, ic_refl, ic_io, ic_globe, ic_native, ic_marshal, ic_sys, ic_emit }; for (size_t i = 0; i < sizeof all / sizeof *all; i++) for (const IcEnt *e = all[i]; e->name; e++) { u32 h = ichash(e->name, strlen(e->name)); while (ictab[h].e) h = (h + 1) & 4095; ictab[h].e = e; } ready = true; }
+    if (!ready) { const IcEnt *all[] = { ic_core, ic_refl, ic_io, ic_globe, ic_native, ic_marshal, ic_sys, ic_emit, ic_remote }; for (size_t i = 0; i < sizeof all / sizeof *all; i++) for (const IcEnt *e = all[i]; e->name; e++) { u32 h = ichash(e->name, strlen(e->name)); while (ictab[h].e) h = (h + 1) & 4095; ictab[h].e = e; } ready = true; }
     UNLOCK();
     ICall f = ic_get(b, strlen(b)); if (!f) f = ic_get(b, (size_t)(strchr(b, '(') - b));
     return f;

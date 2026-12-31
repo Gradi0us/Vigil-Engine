@@ -264,7 +264,7 @@ static __attribute__((noinline)) void collect(ClrThread *self_) { // đang giữ
     for (u32 i = 0; i < fqueue.n; i++) mark(fqueue.v[i]);
     mark(gc_tombstone);
     for (ClrThread *t = clr_threads; t; t = t->next) {
-        mark(t->thread_obj); mark(t->internal); mark(t->unw_exc); mark(t->wait_on); mark(t->abort_state);
+        mark(t->thread_obj); mark(t->internal); mark(t->unw_exc); mark(t->wait_on); mark(t->abort_state); mark(t->context);
         if (t->fr) { u8 *top = t->fr->fp + (t->fr->m ? t->fr->m->frame : 0) + 256; if (top > t->stack_end) top = t->stack_end; scan(t->stack, top); }
         scan(t->host_sp, t->host_base); scan(t->regs, t->regs + 12);
         if (t->asp0) scan(t->asp0, t->fr ? t->fr->asp : t->asp0);
