@@ -54,6 +54,8 @@ class Genie(private val overlay: ViewGroup) {
         else mesh.update(value, source.left, source.top, source.width(), source.height(),
             dock.left, dock.top, dock.width(), dock.height())
         layer.invalidate()
+        // Đuôi lò xo mắt không thấy được: trao ngay cho ảnh thu nhỏ hoặc cửa sổ thật.
+        if (!calm && motion.running && (if (minimizing) 1f - value < .11f else value < .003f)) finished()
     }
 
     fun start(bitmap: Bitmap, window: RectF, target: RectF, minimize: Boolean = true,

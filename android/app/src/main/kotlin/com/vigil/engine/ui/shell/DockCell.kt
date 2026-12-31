@@ -37,7 +37,10 @@ internal class DockCell(
         set(value) {
             if (field == value) return
             field = value
-            artwork.alpha = if (value) 0f else 1f
+            artwork.animate().cancel()
+            if (value) artwork.alpha = 0f
+            else if (calm || artwork.alpha == 1f) artwork.alpha = 1f
+            else artwork.animate().alpha(1f).setDuration(90)
         }
     private val dotWidth = px(4)
     private val dotHeight = px(3)
