@@ -239,7 +239,10 @@ static u32 builtin_proc(Module *m, const char *name, u32 ordinal) {
     char num[24]; u32 idx; bool stub = at && wow_is_stub(at, &idx);
     if (!name) { snprintf(num, sizeof num, "#%u", ordinal); name = num; }
     const char *key = strstr(m->name, "crt") ? "crt" : m->name;
-    if (!stub) for (const WowSpecial *s = wow_specials; s->name; s++) if (!strcmp(s->name, name)) return wow_stub_named(key, name, 0);
+    // Hàm chỉ có ở lớp 32 bit thì DLL nào hỏi cũng trả. Tên mà kernel32 hay user32 xuất thì DLL không xuất nó trả NULL như Windows:
+    // .NET dò GetProcAddress(ntdll, "FreeLibrary") trước khi hỏi kernel32
+    bool elsewhere = !at && (api_address("kernel32", name) || api_address("user32", name));
+    if (!stub && !elsewhere) for (const WowSpecial *s = wow_specials; s->name; s++) if (!strcmp(s->name, name)) return wow_stub_named(key, name, 0);
     if (at && !stub) return at >> 31 ? 0 : (u32)at; // biến do DLL xuất ra
     u32 door = at ? wow_door_of(at) : 0;
     return door ? door : at ? wow_stub_named(key, name, at) : 0;

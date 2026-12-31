@@ -1,6 +1,7 @@
 // Những DLL trước đây chưa có bảng nào: dcomp, oleacc, uiautomationcore, riched20, msftedit, oledlg, mscoree, hlink, shdocvw, ieframe, gamingtcui.
 #define _GNU_SOURCE
 #include "nt_them_cuaso2.h"
+#include "nt_wow.h" // wow_library, wow_proc cho chương trình 32 bit
 u64 dxgi_chain_window(void *swapchain) __attribute__((weak)); // nt_dxgi.c: cửa sổ ẩn đứng sau chuỗi khung kiểu Composition
 
 // ======== dcomp: cây hình trỏ tới chuỗi khung. Commit đưa cửa sổ ẩn của từng chuỗi khung vào làm con của cửa sổ đích, đúng chỗ, đúng thứ tự ========
@@ -249,9 +250,46 @@ W(mscoree, LoadStringRC) { return (u32)CLR_NONE; }
 W(mscoree, LoadStringRCEx) { return (u32)CLR_NONE; }
 W(mscoree, LockClrVersion) { return arg(c, 0) && arg(c, 1) && arg(c, 2) ? 0 : E_POINTER; }
 W(mscoree, CorExitProcess) { process_exit(U32(0)); }
-static _Noreturn void net_main(void) { no_net(NULL); process_exit((u32)CLR_NONE); }
-W(mscoree, _CorExeMain) { net_main(); }
-W(mscoree, _CorExeMain2) { net_main(); }
+// Có Mono của Wine Mono ở C:\windows\mono\mono-2.0 thì EXE .NET chạy bằng nó: ghi phần chủ nhúng (guest/clr/vgclr.c) ra đĩa rồi gọi vào.
+extern const u8 vg_clr64[], vg_clr32[]; extern const u32 vg_clr64_size, vg_clr32_size;
+static bool clr_here(void) {
+    char host[4096]; struct stat st;
+    return path_host(wow_on ? "C:\\windows\\mono\\mono-2.0\\bin\\libmono-2.0-x86.dll" : "C:\\windows\\mono\\mono-2.0\\bin\\libmono-2.0-x86_64.dll", host, sizeof host) && !stat(host, &st);
+}
+static bool clr_put(const char *win, const u8 *data, u32 size) { // chỉ ghi khi tệp chưa đúng; ghi tệp tạm rồi đổi tên để tiến trình khác không thấy tệp dở
+    char host[4096], tmp[4200];
+    if (!path_host(win, host, sizeof host)) return false;
+    FILE *f = fopen(host, "rb");
+    if (f) {
+        u8 *old = malloc((size_t)size + 1);
+        const bool same = old && fread(old, 1, (size_t)size + 1, f) == size && !memcmp(old, data, size);
+        free(old); fclose(f);
+        if (same) return true;
+    }
+    snprintf(tmp, sizeof tmp, "%s.%d", host, (int)getpid());
+    if (!(f = fopen(tmp, "wb"))) return false;
+    const bool ok = fwrite(data, 1, size, f) == size;
+    if (fclose(f) || !ok || rename(tmp, host)) { unlink(tmp); return false; }
+    return true;
+}
+static _Noreturn void net_main(Cpu *c) {
+    if (clr_here()) {
+        const char *host = wow_on ? "C:\\windows\\mono\\vgclr-x86.dll" : "C:\\windows\\mono\\vgclr-x64.dll";
+        u64 entry = 0; u32 err = 0;
+        if (clr_put(host, wow_on ? vg_clr32 : vg_clr64, wow_on ? vg_clr32_size : vg_clr64_size)) {
+            if (wow_on) { const u32 h = wow_library(host, &err); if (h) entry = wow_proc(h, "VgCorExeMain", 0); }
+            else { Module *m = module_load(host, &err); if (m) entry = module_proc(m, "VgCorExeMain", 0); }
+        }
+        if (entry) { guest_call(c, entry, 0, NULL); process_exit(0); }
+        fprintf(stderr, "vigil: không nạp được phần chạy .NET (mã lỗi %u)\n", err);
+    } else {
+        log_api("mscoree: chưa có Wine Mono");
+        fprintf(stderr, "vigil: chương trình cần .NET Framework: đặt Wine Mono vào C:\\windows\\mono\\mono-2.0 (tools/wine-mono/dung.sh)\n");
+    }
+    process_exit((u32)CLR_NONE);
+}
+W(mscoree, _CorExeMain) { net_main(c); }
+W(mscoree, _CorExeMain2) { net_main(c); }
 VAL(mscoree, _CorDllMain, 1)
 VAL(mscoree, _CorValidateImage, 0)
 VAL(mscoree, _CorImageUnloading, 0)

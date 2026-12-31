@@ -1,0 +1,14 @@
+diff --git a/mcs/class/corlib/System/Console.cs b/mcs/class/corlib/System/Console.cs
+index 551f5fcd..0c469906 100644
+--- a/mcs/class/corlib/System/Console.cs
++++ b/mcs/class/corlib/System/Console.cs
+@@ -105,6 +105,9 @@ static Console ()
+ 				try {
+ 					inputEncoding = Encoding.GetEncoding (WindowsConsole.GetInputCodePage ());
+ 					outputEncoding = Encoding.GetEncoding (WindowsConsole.GetOutputCodePage ());
++					// .NET Framework never writes a byte order mark to the console
++					if (outputEncoding.CodePage == 65001)
++						outputEncoding = EncodingHelper.UTF8Unmarked;
+ 					// ArgumentException and NotSupportedException can be thrown as well
+ 				} catch {
+ 					// FIXME: I18N assemblies are not available when compiling mcs

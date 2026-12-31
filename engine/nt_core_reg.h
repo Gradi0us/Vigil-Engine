@@ -339,6 +339,17 @@ static void reg_defaults(void) {
         reg_dw(vc, "Installed", 1);
         reg_dw(vc, "Major", 14);
     }
+    // Wine Mono đã đặt vào ổ C: bộ cài thấy .NET Framework như khi MSI của Wine Mono ghi
+    bool path_host(const char *win, char *out, size_t cap);
+    char clr[4096]; struct stat clr_st;
+    if (path_host("C:\\windows\\mono\\mono-2.0", clr, sizeof clr) && !stat(clr, &clr_st)) {
+        static const char *const ndp[] = { "v4\\Full", "v4\\Client", "v3.5", "v3.0", "v2.0.50727" };
+        for (int w = 0; w < 2; w++) for (size_t i = 0; i < sizeof ndp / sizeof *ndp; i++) {
+            char k[160]; snprintf(k, sizeof k, "2 SOFTWARE\\%sMicrosoft\\NET Framework Setup\\NDP\\%s", w ? "WOW6432Node\\" : "", ndp[i]);
+            reg_dw(k, "Install", 1); reg_dw(k, "SP", i == 2 ? 1 : i == 4 ? 2 : 0);
+            if (i < 2) { reg_dw(k, "Release", 533320); reg_str(k, "Version", "4.8.09032"); }
+        }
+    }
     if (system_builtin("d3d9")) {
         const char *dx[] = {"2 SOFTWARE\\Microsoft\\DirectX", "2 SOFTWARE\\WOW6432Node\\Microsoft\\DirectX"};
         for (int i = 0; i <= (wow_load != NULL); i++) {

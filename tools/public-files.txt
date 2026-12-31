@@ -244,6 +244,8 @@ engine/gpu_profile.h
 engine/gpu_sample.h
 engine/gpu_time.inc
 engine/gpu_vet.inc
+engine/guest/clr/dung.sh
+engine/guest/clr/vgclr.c
 engine/guest/cpuwaves.c
 engine/guest/owner101.c
 engine/guest/psowave.cpp
@@ -285,6 +287,7 @@ engine/nt_anh.h
 engine/nt_ban.c
 engine/nt_ban.h
 engine/nt_cc.c
+engine/nt_clr_anh.c
 engine/nt_cmd.inc
 engine/nt_com.c
 engine/nt_com_moniker.h
@@ -562,3 +565,6 @@ tools/vigil_clock.c
 tools/vigil_dashboard.html
 tools/vigil_frame_capture.py
 tools/vigil_frame_report.py
+tools/wine-mono/dung.sh
+tools/wine-mono/mono.patch
+tools/wine-mono/wine-mono.patch

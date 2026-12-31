@@ -2039,10 +2039,13 @@ static void sys_classes(void) {
         classes[class_n++] = n;
     }
 }
+// Nguyên tử lớp không bao giờ có byte thấp bằng 0: GetClassInfo trả nguyên tử ở chỗ của BOOL và Mono chỉ đọc byte thấp
+static u64 class_atom(int i) { return 0xc000 + (u64)(i / 255 * 256 + i % 255 + 1); }
+static int atom_class(u64 atom) { u32 v = (u32)atom - 0xc000; return atom >= 0xc000 && v & 0xff ? (int)((v >> 8) * 255 + (v & 0xff) - 1) : -1; }
 static Class *class_find(u64 name, bool wide, int *at) { // tên hoặc atom; giữ khoá
     int i = -1;
     sys_classes();
-    if (name && name < 0x10000) { if (name >= 0xc000 && (int)name - 0xc000 < class_n) i = (int)name - 0xc000; }
+    if (name && name < 0x10000) { i = atom_class(name); if (i >= class_n) i = -1; }
     else if (name) {
         u16 *w = text_arg(name, wide);
         for (i = w ? class_n - 1 : -1; i >= 0 && !(classes[i] && wsame(classes[i]->name, w)); i--) {} // lớp đăng ký sau che lớp dựng sẵn
@@ -2065,7 +2068,7 @@ static u64 class_add(Cpu *c, const u8 *p, bool ex, bool wide) {
     classes[i] = k;
     class_n = MAX(class_n, i + 1);
     gui_unlock();
-    return 0xc000 + (u64)i;
+    return class_atom(i);
 }
 API(user32_RegisterClassA) { return class_add(c, P(u8, 0), false, false); }
 API(user32_RegisterClassW) { return class_add(c, P(u8, 0), false, true); }
@@ -2096,7 +2099,7 @@ static u64 class_info(Cpu *c, bool ex, bool wide) {
     }
     gui_unlock();
     if (!k) set_err(c, 1411);
-    return k ? 0xc000 + (u64)at : 0;
+    return k ? class_atom(at) : 0;
 }
 API(user32_GetClassInfoA) { return class_info(c, false, false); }
 API(user32_GetClassInfoW) { return class_info(c, false, true); }
@@ -2118,7 +2121,7 @@ static u64 class_long(Cpu *c, bool set, bool q) {
         case -24: f = &k->proc; break; case -14: f = &k->icon; break; case -34: f = &k->small; break; case -12: f = &k->cursor; break; case -10: f = &k->brush; break; case -16: f = &k->inst; break; case -8: f = &k->menu; break;
         case -26: old = k->style; if (set) k->style = (u32)v; break;
         case -20: old = (u64)k->cls_extra; break; case -18: old = (u64)k->wnd_extra; break;
-        case -32: for (int n = 0; n < class_n; n++) if (classes[n] == k) old = 0xc000 + (u64)n; break;
+        case -32: for (int n = 0; n < class_n; n++) if (classes[n] == k) old = class_atom(n); break;
         default: if (i < 0 || i > k->cls_extra - (q ? 8 : 4)) set_err(c, 1413); else old = bytes_at(k->extra, k->cls_extra, i, v, set, q);
     }
     else set_err(c, 1400);
