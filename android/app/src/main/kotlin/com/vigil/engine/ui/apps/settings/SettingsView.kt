@@ -202,8 +202,9 @@ class SettingsView(context: Context, internal val spec: SettingsSpec, internal v
         sides.firstOrNull { it.isSelected }?.let { selected ->
             navigation.post {
                 if (selected.parent !== entries || !selected.isSelected) return@post
-                val top = selected.top
-                val bottom = selected.bottom - navigation.height
+                // Chừa đủ chỗ để mục đang chọn không nằm trong vùng mờ ở mép.
+                val top = maxOf(0, selected.top - selected.height)
+                val bottom = selected.bottom + selected.height - navigation.height
                 if (top < navigation.scrollY) navigation.scrollTo(0, top)
                 else if (bottom > navigation.scrollY) navigation.scrollTo(0, bottom)
             }

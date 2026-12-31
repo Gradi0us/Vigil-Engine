@@ -143,7 +143,7 @@ internal class GlassDialog(private val a: Activity) {
         actions[id] = PushButton(a, s, kind).apply {
             minWidth = dp(Dim.CONTROL * 2)
             val backgroundColor = if (kind == PushButton.Kind.DANGER) col.danger else col.accent
-            if (kind != PushButton.Kind.PLAIN && Color.luminance(backgroundColor) > .18f)
+            if (kind != PushButton.Kind.PLAIN && Color.luminance(backgroundColor) > .4f)
                 setTextColor(Look.INK)
             setOnClickListener { dismiss(); f?.invoke(this@GlassDialog, id) }
         }

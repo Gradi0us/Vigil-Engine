@@ -100,8 +100,9 @@ internal class EngineIntro(c: Context) : KitLine(c) {
         state.accessibilityLiveRegion = ACCESSIBILITY_LIVE_REGION_POLITE
         addView(state, WRAP, WRAP)
     }
-    fun update(enabled: Boolean) {
-        state.text = if (enabled) t("Đang bật", "Enabled") else t("Đã tắt", "Off")
+    fun update(count: Int) {
+        val enabled = count > 0
+        state.text = if (enabled) t("$count mục đang bật", "$count on") else t("Đã tắt", "Off")
         state.setTextColor(if (enabled) col.onAccent else col.text2)
         state.setSurface(rounded(if (enabled) SidebarColors(col).plate(Accent.TEAL.light, 4.6) else col.fill, Dim.MENU_R))
     }

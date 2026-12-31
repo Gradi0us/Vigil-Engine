@@ -66,7 +66,7 @@ internal class SettingsPage(private val host: SettingsView, private val list: Li
         val intro = EngineIntro(c)
         list.addView(intro, MATCH, WRAP)
         refreshEngine = {
-            intro.update(engineEnabled { data.value(host.spec.byId.getValue(it)) })
+            intro.update(engineCount { data.value(host.spec.byId.getValue(it)) })
         }
         refreshEngine()
         for (item in rows) {

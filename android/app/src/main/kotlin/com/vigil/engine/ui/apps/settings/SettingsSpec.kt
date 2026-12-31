@@ -83,9 +83,11 @@ internal val engineSummary = Words("Tinh chỉnh độ nét và chuyển động
 internal val engineLink = Words("Độ nét, tỉ lệ dựng và chuyển động", "Sharpness, render scale and motion")
 internal val engineFooter = Words("Áp dụng từ lần mở game sau.", "Changes apply the next time you launch a game.")
 
-internal fun engineEnabled(value: (String) -> Any?) =
+internal fun engineEnabled(value: (String) -> Any?) = engineCount(value) > 0
+
+internal fun engineCount(value: (String) -> Any?) =
     listOf("opt.hinh.optics", "opt.hinh.net", "opt.hinh.fluid", "opt.gpu.astc")
-        .any { (value(it) as? Int ?: 0) > 0 }
+        .count { (value(it) as? Int ?: 0) > 0 }
 
 internal object SettingsLayout {
     const val SIDEBAR = 184
