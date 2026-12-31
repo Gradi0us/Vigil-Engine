@@ -26,10 +26,10 @@ internal class AdaptiveInk(val foreground: Int, val overlay: Int, private val li
             return low
         }
 
-        fun choose(samples: IntArray, minimum: Int = 0, target: Double = 4.6): AdaptiveInk {
+        fun choose(samples: IntArray, minimum: Int = 0, target: Double = 4.6, fixed: Int? = null): AdaptiveInk {
             val darken = strength(samples, Ui.WHITE, Ui.BLACK, target)
             val lighten = strength(samples, Ui.BLACK, Ui.WHITE, target)
-            val white = darken < lighten || darken == lighten &&
+            val white = if (fixed != null) fixed == Ui.WHITE else darken < lighten || darken == lighten &&
                 samples.sumOf(Contrast::luminance) < .179 * samples.size
             val ink = if (white) Ui.WHITE else Ui.BLACK
             val tint = if (white) Ui.BLACK else Ui.WHITE

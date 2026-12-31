@@ -15,7 +15,7 @@ import com.vigil.engine.ui.theme.Dim
 import com.vigil.engine.ui.theme.Ui
 import kotlin.math.abs
 
-/** Mỗi mục dùng một màu mực. Chuyển sắc trong khoảng đệm giữa hai mục. */
+/** Cả thanh dùng một màu mực; lớp phủ đậm nhạt theo nền dưới từng mục. */
 internal class MenuBand(
     c: Context, private val rail: ViewGroup, private val applyInk: (View, Int) -> Unit
 ) : View(c) {
@@ -44,6 +44,9 @@ internal class MenuBand(
         val n = samples.columns
         fun mean(x: Int) = samples.region(x, x + n / 4).sumOf(Contrast::luminance) / (samples.rows * (n / 4))
         val minimum = if (abs(mean(0) - mean(n - n / 4)) > .16) 12 else 0
+        // Trắng trừ khi phần lớn nền sáng hẳn, như macOS.
+        val all = samples.region(0, n, 1, samples.rows - 1)
+        val ink0 = if (all.count { Contrast.luminance(it) > .4 } * 2 > all.size) Ui.BLACK else Ui.WHITE
         val stops = ArrayList<Float>()
         val colors = ArrayList<Int>()
         val order = if (rail.layoutDirection == LAYOUT_DIRECTION_RTL)
@@ -57,7 +60,7 @@ internal class MenuBand(
             if (left >= right) continue
             val start = (left * n).toInt()
             val end = minOf(n, (right * n).toInt() + 1)
-            val ink = AdaptiveInk.choose(samples.region(start, end, 1, samples.rows - 1), minimum)
+            val ink = AdaptiveInk.choose(samples.region(start, end, 1, samples.rows - 1), minimum, fixed = ink0)
             applyInk(item, ink.foreground)
             stops.add(left)
             stops.add(right)
