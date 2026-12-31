@@ -764,6 +764,12 @@ static bool straight_from(Surf *s, ImgRaw *o) { // mặt ảnh có alpha nhân s
     for (int y = 0; y < s->h; y++) { const u32 *r = (const u32 *)(const void *)(s->top + (ptrdiff_t)y * s->pitch); for (int x = 0; x < s->w; x++) { const u32 v = r[x], a = v >> 24; o->px[(size_t)y * (size_t)s->w + (size_t)x] = !a ? 0 : a == 255 ? v : a << 24 | MIN((v >> 16 & 255) * 255 / a, 255u) << 16 | MIN((v >> 8 & 255) * 255 / a, 255u) << 8 | MIN((v & 255) * 255 / a, 255u); } }
     return true;
 }
+static void ico_colors(const u8 *d, u64 n, ImgRaw *o) { // mục 1, 4, 8 bit: lấy bảng màu, và giữ màu của cả những điểm bị mặt nạ che
+    if (n < 40 || le32(d + 16)) return; const u32 bits = le16(d + 14), hd = le32(d); if (bits != 1 && bits != 4 && bits != 8) return;
+    const u32 used = le32(d + 32), k = used && used <= 1u << bits ? used : 1u << bits; const u64 w = (u64)o->w, h = (u64)o->h, st = (w * bits + 31) / 32 * 4, ms = (w + 31) / 32 * 4, px = (u64)hd + k * 4ull, mask = px + st * h;
+    if (hd > n || mask + ms * h > n) return; o->ncol = 1 << bits; memset(o->pal, 0, sizeof o->pal); for (u32 i = 0; i < k; i++) o->pal[i] = 0xff000000 | (le32(d + hd + i * 4) & 0xffffff);
+    for (u64 y = 0; y < h; y++) { const u8 *s = d + px + (h - 1 - y) * st, *m = d + mask + (h - 1 - y) * ms; for (u64 x = 0; x < w; x++) { const u32 v = bits == 8 ? s[x] : bits == 4 ? s[x / 2] >> (x & 1 ? 0 : 4) & 15 : s[x / 8] >> (7 - (x & 7)) & 1; o->px[y * w + x] = (o->pal[v] & 0xffffff) | (m[x / 8] >> (7 - (x & 7)) & 1 ? 0 : 0xff000000); } }
+}
 bool img_decode(const void *q, u64 n, int frame, ImgRaw *o) {
     const u8 *p = q; memset(o, 0, sizeof *o); o->kind = img_kind(p, n); o->frames = 1; bool ok = false;
     switch (o->kind) {
@@ -777,7 +783,7 @@ bool img_decode(const void *q, u64 n, int frame, ImgRaw *o) {
         for (u32 i = 0; i < k && 6 + (u64)i * 16 + 16 <= n; i++) { const u8 *t = p + 6 + i * 16; const u64 v = (u64)(t[0] ? t[0] : 256) * 1000 + le16(t + 6); if (frame ? (int)i == frame : v > best) best = v, e = t; }
         if (!e || le32(e + 12) > n || le32(e + 8) > n - le32(e + 12)) break;
         const u8 *d = p + le32(e + 12); const u64 dn = le32(e + 8); const int kind = o->kind, fr = o->frames;
-        if (img_kind(d, dn) == IMG_PNG) { ok = img_decode(d, dn, 0, o); o->kind = kind; o->frames = fr; } else { Surf *s = surf_from_dib(d, dn, true); ok = straight_from(s, o); surf_unref(s); }
+        if (img_kind(d, dn) == IMG_PNG) { ok = img_decode(d, dn, 0, o); o->kind = kind; o->frames = fr; } else { Surf *s = surf_from_dib(d, dn, true); ok = straight_from(s, o); surf_unref(s); if (ok) ico_colors(d, dn, o); }
         o->bpp = 32; o->alpha = true; break; }
     default: break;
     }

@@ -384,7 +384,7 @@ void cls_layout(Class *c) {
                 if (!(at % f->type->align) && f->type->align > maxal) maxal = f->type->align;
                 if (at % 8 == 0 || f->type->st != S_REF) add_refs(&refs, &nr, &cap, f->type, at); }
             if (pack && maxal > pack) maxal = pack;
-        } else if (c->is_vt) {
+        } else if (c->is_vt || kind == 8) { // struct, hoặc lớp ghi Sequential: đúng thứ tự khai báo, vì mã quản lý ghim đối tượng rồi ghi theo Marshal.OffsetOf
             for (u32 i = 0; i < c->nfields; i++) { Field *f = &c->fields[i]; if (f->flags & F_STATIC) continue;
                 u32 al = f->type->align ? f->type->align : 1; if (pack && al > pack && !f->type->has_refs && f->type->st != S_REF) al = pack;
                 if (al > maxal) maxal = al;

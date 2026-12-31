@@ -1,0 +1,45 @@
+// ref:System.Drawing.dll
+// GDI+ qua System.Drawing: các giá trị trong drawing.want là của GDI+ trên Windows, lấy từ bộ thử System.Drawing của Mono (viết theo .NET Framework thật).
+using System; using System.Drawing; using System.Drawing.Drawing2D; using System.Drawing.Imaging; using System.Globalization; using System.IO; using System.Text;
+static class T {
+    static string F(float v) { v = (float)Math.Round(v, 3); return (v == 0 ? 0 : v).ToString("0.###", CultureInfo.InvariantCulture); }
+    static string M(Matrix m) { var b = new StringBuilder(); foreach (var e in m.Elements) b.Append(b.Length > 0 ? " " : "").Append(F(e)); return b.ToString(); }
+    static string B(RectangleF r) { return F(r.X) + " " + F(r.Y) + " " + F(r.Width) + " " + F(r.Height); }
+    static void Bad(string n, Action a) { try { a(); Console.WriteLine(n + ": không lỗi"); } catch (Exception e) { Console.WriteLine(n + ": " + e.GetType().Name); } }
+    static void Main() {
+        // dốc thẳng: hướng nằm trong Transform
+        var r = new Rectangle(0, 0, 32, 32);
+        foreach (var a in new[] { 0f, 22.5f, 45, 90, 135, 180, 270, 315 }) using (var g = new LinearGradientBrush(r, Color.Blue, Color.Red, a)) Console.WriteLine("dốc " + F(a) + ": " + M(g.Transform));
+        using (var g = new LinearGradientBrush(new RectangleF(30, 60, 90, 50), Color.Blue, Color.Red, 15, true)) Console.WriteLine("dốc co giãn: " + M(g.Transform));
+        using (var g = new LinearGradientBrush(new Point(100, 100), new Point(150, 225), Color.Black, Color.White)) Console.WriteLine("dốc hai điểm: " + M(g.Transform) + " | " + B(g.Rectangle));
+        // điểm ảnh của dốc xiên phải đổi dần từ góc này sang góc kia
+        using (var b = new Bitmap(32, 32)) { using (var g = Graphics.FromImage(b)) using (var k = new LinearGradientBrush(r, Color.FromArgb(0, 0, 0), Color.FromArgb(200, 200, 200), 45f)) g.FillRectangle(k, r); Console.WriteLine("chéo: " + (b.GetPixel(0, 0).R < 10) + " " + (Math.Abs(b.GetPixel(31, 0).R - 100) < 8) + " " + (Math.Abs(b.GetPixel(0, 31).R - 100) < 8) + " " + (b.GetPixel(31, 31).R > 190)); }
+        // tham số sai
+        var flat = new Matrix(123, 24, 82, 16, 47, 30); var odd = (MatrixOrder)int.MinValue;
+        Bad("Multiply thứ tự lạ", () => new Matrix().Multiply(new Matrix(), odd)); Bad("Rotate thứ tự lạ", () => new Matrix().Rotate(10, odd));
+        Bad("bút không khả nghịch", () => new Pen(Color.Red).Transform = flat); Bad("cọ không khả nghịch", () => new LinearGradientBrush(r, Color.Red, Color.Red, 0f).MultiplyTransform(flat));
+        Bad("đa giác 2 điểm", () => new GraphicsPath().AddPolygon(new[] { new Point(1, 1), new Point(2, 2) }));
+        Bad("nguồn tính bằng inch", () => { using (var b = new Bitmap(9, 9)) using (var g = Graphics.FromImage(b)) g.DrawImage(b, r, r, GraphicsUnit.Inch); });
+        Bad("ma trận xám thiếu", () => new ImageAttributes().SetColorMatrix(new ColorMatrix(), ColorMatrixFlag.AltGrays));
+        // đường
+        using (var p = new GraphicsPath()) { p.AddRectangle(new Rectangle(1, 1, 0, 0)); Console.Write("chữ nhật rỗng: " + p.PointCount); p.AddRectangle(new Rectangle(10, 10, 20, 20)); Console.WriteLine(" " + p.PointCount + " " + p.IsVisible(9.4f, 9.4f) + p.IsVisible(9.5f, 9.5f) + p.IsVisible(29.5f, 29.4f)); }
+        using (var p = new GraphicsPath()) { p.AddLine(0, 1, 2, 3); p.SetMarkers(); p.CloseFigure(); p.AddBezier(5, 6, 7, 8, 9, 10, 11, 12); p.CloseFigure(); p.Reverse(); Console.WriteLine("đảo: " + string.Join(" ", p.PathTypes)); }
+        // bút nét đứt
+        using (var p = new Pen(Color.Red)) { p.DashStyle = DashStyle.DashDot; p.DashStyle = DashStyle.Custom; Console.WriteLine("nét: " + string.Join(" ", p.DashPattern)); }
+        // vùng cắt dưới phép xoay và khung chứa
+        using (var b = new Bitmap(20, 20)) using (var g = Graphics.FromImage(b)) {
+            g.Clip = new Region(new Rectangle(0, 0, 8, 8)); g.RotateTransform(90); Console.WriteLine("cắt xoay: " + B(g.ClipBounds) + " | " + B(g.Clip.GetBounds(g))); g.ResetTransform();
+            var c = g.BeginContainer(); Console.Write("khung: " + g.Clip.IsInfinite(g)); g.FillRectangle(Brushes.Red, 0, 0, 20, 20); g.EndContainer(c);
+            Console.WriteLine(" " + (b.GetPixel(7, 7).ToArgb() == Color.Red.ToArgb()) + " " + b.GetPixel(8, 8).ToArgb() + " " + B(g.ClipBounds));
+            var h = g.GetHdc(); g.ReleaseHdc(h); var h2 = g.GetHdc(); g.ReleaseHdc(h2); Console.WriteLine("cùng HDC: " + (h == h2));
+        }
+        // ma trận màu
+        using (var b = new Bitmap(1, 1)) using (var o = new Bitmap(1, 1)) using (var g = Graphics.FromImage(o)) {
+            b.SetPixel(0, 0, Color.Gray); var a = new ImageAttributes(); var m = new ColorMatrix(); m.Matrix00 = 2; var gm = new ColorMatrix(); gm.Matrix11 = 0;
+            foreach (ColorMatrixFlag f in new[] { ColorMatrixFlag.Default, ColorMatrixFlag.SkipGrays, ColorMatrixFlag.AltGrays }) { a.SetColorMatrices(m, gm, f); g.Clear(Color.Transparent); g.DrawImage(b, new Rectangle(0, 0, 1, 1), 0, 0, 1, 1, GraphicsUnit.Pixel, a); Console.WriteLine(f + ": " + o.GetPixel(0, 0).ToArgb().ToString("x8")); }
+        }
+        Console.WriteLine("bộ giải mã: " + ImageCodecInfo.GetImageDecoders().Length + " bộ ghi: " + ImageCodecInfo.GetImageEncoders().Length);
+        using (var b = new Bitmap(4, 4, PixelFormat.Format32bppRgb)) { var s = new MemoryStream(); b.Save(s, ImageFormat.Png); s.Position = 0; using (var q = new Bitmap(s)) Console.WriteLine("png: " + q.PixelFormat + " " + q.GetPixel(1, 1).A); }
+        using (var b = new Bitmap(10, 10)) using (var g = Graphics.FromImage(b)) using (var f = new Font("Arial", 12)) { var h = f.GetHeight(g); g.PageScale = 3; Console.WriteLine("chiều cao chữ: " + (Math.Abs(h - f.GetHeight(g)) < .01f)); }
+    }
+}

@@ -60,7 +60,7 @@ typedef struct { bool on; int n; float *pos, *fac; u32 *col; } Blend; // col kh�
 typedef struct Brush {
     int kind; u32 color; int hatch; u32 fore, back;
     Mat x; int wrap; Img *img; struct Attr *attr;
-    PF p0, p1; RF rect; double la, lb, lc; u32 c2[2]; bool gamma; Blend blend;    // dốc thẳng: t = la*x + lb*y + lc
+    RF rect; double la, lb, lc; u32 c2[2]; bool gamma; Blend blend;    // dốc thẳng: t = la*x + lb*y + lc
     Path *path; PF center; u32 ccol; u32 *surr; int nsurr; float fx, fy; bool pts;
 } Brush;
 typedef struct Cap { int kind; float height, width, inset; bool fill; Path *fp, *sp; int base; float binset, scale; int c0, c1, join; } Cap; // kind 0: hình riêng, 1: mũi tên
@@ -71,10 +71,10 @@ typedef struct { u16 name[32]; const void *face; int refs; } Family;
 typedef struct { u16 name[32]; float size; int style, unit; } GFont;
 typedef struct { bool priv; int n, cap; u16 (*name)[32]; } FontSet;
 typedef struct { u32 flags; int align, valign, trim, hot, digits, ntab, nrange; u16 lang; bool tight, fixed; float first, *tab; i32 (*range)[2]; } Format;
-typedef struct State { struct State *up; u32 id; Mat world, base; int unit; float scale; bool clipped; Rgn clip; int comp, compq, smooth, offset, hint, interp, ox, oy; u32 contrast; bool box; } State;
-typedef struct Gfx { u32 tag; u64 hdc; bool window, owndc; Img *img; State s; u32 next; u64 lent; Surf *lentsurf; float dx, dy; } Gfx;
+typedef struct State { struct State *up; u32 id; Mat world, base; int unit; float scale; bool clipped; Rgn clip; int comp, compq, smooth, offset, hint, interp, ox, oy; u32 contrast; bool lim; Rgn limit; } State; // limit: vùng cắt của các BeginContainer bên ngoài, chương trình không thấy
+typedef struct Gfx { u32 tag; u64 hdc; bool window, owndc; Img *img; State s; u32 next; u64 lent, memdc, membmp; Surf *lentsurf; float dx, dy; } Gfx;
 enum { TAG_GFX = 0x47465831 };
-typedef struct { bool set, mat, thr, gam, noop, key, map; float m[25], t, g; u32 lo, hi; u32 (*remap)[2]; int nmap; int chan; } Adjust;
+typedef struct { bool set, mat, thr, gam, noop, key, map; int gray; float m[25], gm[25], t, g; /* gray: 1 bỏ qua màu xám, 2 màu xám dùng gm */ u32 lo, hi; u32 (*remap)[2]; int nmap; int chan; } Adjust;
 typedef struct Attr { Adjust a[6]; int wrap; u32 edge; } Attr;
 
 static void *zalloc(size_t n) { return calloc(1, n ? n : 1); }
@@ -147,7 +147,8 @@ static void img_take(Img *m, ImgRaw *r) { // ImgRaw -> Img; ảnh chỉ số gi�
     m->w = r->w; m->h = r->h; m->own = true;
     if (r->idx && r->ncol && !(r->kind == IMG_GIF && r->frames > 1)) { m->fmt = r->bpp == 1 ? F1IDX : r->bpp == 4 ? F4IDX : F8IDX; m->npal = r->bpp == 1 ? 2 : r->bpp == 4 ? 16 : r->ncol; memcpy(m->pal, r->pal, sizeof m->pal); if (r->alpha) m->palflags = 1; }
     else m->fmt = r->kind == IMG_JPEG && r->ncol ? F8IDX : r->alpha || r->kind == IMG_GIF ? F32ARGB : r->kind == IMG_BMP && r->bpp == 32 ? F32RGB : r->kind == IMG_BMP && r->bpp == 16 ? F16_555 : F24RGB;
-    if (m->fmt == F8IDX && !r->idx) gray_pal(m, 8), m->palflags = 2;
+    if (r->kind == IMG_ICO && r->ncol) m->npal = r->ncol, memcpy(m->pal, r->pal, sizeof m->pal); // điểm ảnh đã là 32 bit nhưng bảng màu gốc vẫn hỏi được
+    if (m->fmt == F8IDX && !r->idx) gray_pal(m, 8);
     m->stride = (m->w * fmt_bits(m->fmt) + 31) / 32 * 4; m->scan = calloc((size_t)m->stride, (size_t)m->h); if (!m->scan) { free(r->px); free(r->idx); m->w = m->h = 0; return; }
     for (int y = 0; y < m->h; y++) {
         const u32 *s = r->px + (size_t)y * (size_t)m->w; u8 *d = img_line(m, y); const u8 *ix = r->idx ? r->idx + (size_t)y * (size_t)m->w : NULL;
@@ -159,6 +160,11 @@ static void img_take(Img *m, ImgRaw *r) { // ImgRaw -> Img; ảnh chỉ số gi�
     if (r->orient) { const u16 v = (u16)r->orient; prop_set(m, 0x112, 3, &v, 2); }
     free(r->px); free(r->idx);
 }
+static u8 *ico_pick(const u8 *p, u64 n, int i, u64 *len) { // tách mục thứ i của tệp ICO thành một tệp ICO một mục
+    if (n < 6) return NULL; const int k = p[4] | p[5] << 8; if (i < 0) i = k - 1; if (i < 0 || i >= k || 22 + (u64)i * 16 > n) return NULL;
+    const u8 *e = p + 6 + i * 16; u32 sz, at_; memcpy(&sz, e + 8, 4); memcpy(&at_, e + 12, 4); if (at_ > n || sz > n - at_) return NULL;
+    u8 *b = malloc(22 + (size_t)sz); if (!b) return NULL; memcpy(b, p, 6); b[4] = 1; b[5] = 0; memcpy(b + 6, e, 16); const u32 here = 22; memcpy(b + 18, &here, 4); memcpy(b + 22, p + at_, sz); *len = 22 + (u64)sz; return b;
+}
 static u64 img_load(const u8 *p, u64 n, Img **o) {
     ImgRaw r; *o = NULL; const int kind = img_kind(p, n);
     const bool emf = !kind && n > 88 && !memcmp(p + 40, " EMF", 4), wmf = !kind && n > 18 && (!memcmp(p, "\xd7\xcd\xc6\x9a", 4) || (p[0] == 1 && !p[1] && p[2] == 9));
@@ -167,11 +173,12 @@ static u64 img_load(const u8 *p, u64 n, Img **o) {
         u64 h; if (emf) { const u64 a[2] = { n, (u64)p }; h = guest_call(&self->cpu, api_address("gdi32", "SetEnhMetaFileBits"), 2, a); i32 b[4]; memcpy(b, p + 8, 16); m->bounds = (Rect){ b[0], b[1], b[2] + 1, b[3] + 1 }; m->dx = m->dy = 96; }
         else { const bool pl = p[0] == 0xd7; const u8 *q = pl ? p + 22 : p; i16 b[5]; memcpy(b, p + 6, 10); if (pl) m->bounds = (Rect){ b[0], b[1], b[2], b[3] }; else m->bounds = (Rect){ 0, 0, 100, 100 }; m->dx = m->dy = pl && b[4] > 0 ? b[4] : 96; const u64 a[2] = { n - (u64)(q - p), (u64)q }; h = guest_call(&self->cpu, api_address("gdi32", "SetMetaFileBitsEx"), 2, a); }
         if (!h) { free(m); return UnknownFormat; }
-        m->tag = TAG_IMG; m->type = 2; m->meta = h; m->wmf = wmf; m->w = MAX(m->bounds.r - m->bounds.l, 1); m->h = MAX(m->bounds.b - m->bounds.t, 1); m->fmt = F32RGB; m->frames = 1; m->flags = 0x10003; *o = m; return Ok;
+        m->tag = TAG_IMG; m->type = 2; m->meta = h; m->wmf = wmf; m->w = MAX(m->bounds.r - m->bounds.l, 1); m->h = MAX(m->bounds.b - m->bounds.t, 1); m->fmt = F32RGB; m->frames = 1; m->flags = 0x50003; *o = m; return Ok;
     }
-    if (!img_decode(p, n, 0, &r)) return kind ? NoMemory : UnknownFormat; // GDI+ báo OutOfMemory cho tệp hỏng
+    int frames = 0; if (kind == IMG_ICO) { u64 k; u8 *b = ico_pick(p, n, -1, &k); const bool ok = b && img_decode(b, k, 0, &r); free(b); if (!ok) return NoMemory; frames = p[4] | p[5] << 8; r.frames = frames; }
+    else if (!img_decode(p, n, 0, &r)) return kind ? NoMemory : UnknownFormat; // GDI+ báo OutOfMemory cho tệp hỏng
     Img *m = zalloc(sizeof *m); if (!m) { free(r.px); free(r.idx); return NoMemory; }
-    m->tag = TAG_IMG; m->type = 1; const int loops = r.loops; const int d0 = r.delay_ms; img_take(m, &r); if (!m->scan) { free(m); return NoMemory; }
+    m->tag = TAG_IMG; m->type = 1; const int loops = r.loops; const int d0 = r.delay_ms; img_take(m, &r); if (!m->scan) { free(m); return NoMemory; } if (frames) m->frame = frames - 1;
     if (m->kind == IMG_GIF) {
         u32 *d = calloc((size_t)m->frames, 4); if (d) { d[0] = (u32)d0 / 10; int k = 0; for (u64 i = 13; i + 8 < n && k < m->frames; i++) if (p[i] == 0x21 && p[i + 1] == 0xf9 && p[i + 2] == 4 && !p[i + 7]) { d[k++] = (u32)p[i + 4] | (u32)p[i + 5] << 8; i += 7; } prop_set(m, 0x5100, 4, d, (u32)m->frames * 4); free(d); }
         const u16 l = loops < 0 ? 1 : (u16)loops; prop_set(m, 0x5101, 3, &l, 2);
@@ -190,7 +197,7 @@ static Path *path_new(int fill) { Path *p = zalloc(sizeof *p); if (p) p->fill = 
 static void path_free(Path *p) { if (p) { free(p->p); free(p->t); free(p); } }
 static Path *path_dup(const Path *s) { Path *p = path_new(s->fill); if (!p || !path_room(p, s->n)) return p; memcpy(p->p, s->p, (size_t)s->n * sizeof(PF)); memcpy(p->t, s->t, (size_t)s->n); p->n = s->n; p->fresh = s->fresh; return p; }
 static void path_wipe(Path *p) { free(p->p); free(p->t); *p = (Path){ .fresh = true }; }
-static void path_rect(Path *p, double x, double y, double w, double h) { p->fresh = true; path_pt(p, x, y, 0); path_pt(p, x + w, y, 1); path_pt(p, x + w, y + h, 1); path_pt(p, x, y + h, 1); path_close(p); }
+static void path_rect(Path *p, double x, double y, double w, double h) { if (!(w > 0) || !(h > 0)) return; p->fresh = true; path_pt(p, x, y, 0); path_pt(p, x + w, y, 1); path_pt(p, x + w, y + h, 1); path_pt(p, x, y + h, 1); path_close(p); }
 static double arc_turn(double deg, double rx, double ry) { const double a = deg * M_PI / 180, k = floor((a + M_PI) / (2 * M_PI)); return atan2(rx * sin(a), ry * cos(a)) + k * 2 * M_PI; } // góc tính theo tia thật, không theo tham số của elip
 static void path_arc(Path *p, double x, double y, double w, double h, double start, double sweep) {
     const double rx = w / 2, ry = h / 2, cx = x + rx, cy = y + ry; if (sweep > 360) sweep = 360; if (sweep < -360) sweep = -360;
@@ -386,7 +393,9 @@ static u32 adjust(const Adjust *a, u32 v) {
     if (a->noop) return v;
     if (a->key) { bool in = true; for (int s = 0; s < 24; s += 8) in &= (v >> s & 255) >= (a->lo >> s & 255) && (v >> s & 255) <= (a->hi >> s & 255); if (in) return 0; }
     for (int i = 0; i < a->nmap; i++) if (a->remap[i][0] == v) { v = a->remap[i][1]; break; }
-    if (a->mat) { const float f[4] = { (float)(v >> 16 & 255) / 255, (float)(v >> 8 & 255) / 255, (float)(v & 255) / 255, (float)(v >> 24) / 255 }; float o[4]; for (int k = 0; k < 4; k++) { o[k] = a->m[20 + k]; for (int i = 0; i < 4; i++) o[k] += f[i] * a->m[i * 5 + k]; o[k] = o[k] < 0 ? 0 : o[k] > 1 ? 1 : o[k]; } v = (u32)(o[3] * 255 + .5f) << 24 | (u32)(o[0] * 255 + .5f) << 16 | (u32)(o[1] * 255 + .5f) << 8 | (u32)(o[2] * 255 + .5f); }
+    const bool gray = a->gray && (v >> 16 & 255) == (v >> 8 & 255) && (v & 255) == (v >> 8 & 255); const float *const cm = gray ? a->gm : a->m;
+    if (a->mat && !(gray && a->gray == 1)) { const float f[4] = { (float)(v >> 16 & 255) / 255, (float)(v >> 8 & 255) / 255, (float)(v & 255) / 255, (float)(v >> 24) / 255 }; float o[4]; for (int k = 0; k < 4; k++) { o[k] = cm[20 + k]; for (int i = 0; i < 4; i++) o[k] += f[i] * cm[i * 5 + k]; o[k] = o[k] < 0 ? 0 : o[k] > 1 ? k == 3 && o[k] < 1e6f ? (float)((int)(o[k] * 255 + .5f) & 255) / 255 : 1 : o[k]; } // riêng alpha của GDI+ tràn vòng theo byte, không kẹp ở 255
+        v = (u32)(o[3] * 255 + .5f) << 24 | (u32)(o[0] * 255 + .5f) << 16 | (u32)(o[1] * 255 + .5f) << 8 | (u32)(o[2] * 255 + .5f); }
     if (a->gam && a->g > 0) { u32 o = v & 0xff000000; for (int s = 0; s < 24; s += 8) o |= (u32)(pow((v >> s & 255) / 255., a->g) * 255 + .5) << s; v = o; }
     if (a->thr) { u32 o = v & 0xff000000; for (int s = 0; s < 24; s += 8) if ((float)(v >> s & 255) / 255 >= a->t) o |= 255u << s; v = o; }
     return v;
@@ -467,7 +476,7 @@ static Mat device(const Gfx *g) { const double k = g->s.unit == 2 || g->s.unit =
 static bool offset_half(const Gfx *g) { return g->s.offset == 2 || g->s.offset == 4; }
 static Mat device_mid(const Gfx *g) { const Mat m = device(g); return offset_half(g) ? m : mul(m, m_move(.5, .5)); } // tâm điểm ảnh nằm ở toạ độ nguyên, trừ khi chọn Half
 static bool smooth(const Gfx *g) { return g->s.smooth == 2 || g->s.smooth == 4 || g->s.smooth == 5; }
-static Rect target_box(const Gfx *g) { Rect r = { 0, 0, 0, 0 }; if (g->img) r = (Rect){ 0, 0, g->img->w, g->img->h }; else gdi_dc_box(g->hdc, &r); if (g->s.clipped) r = rect_and(r, rgn_box(&g->s.clip)); return r; }
+static Rect target_box(const Gfx *g) { Rect r = { 0, 0, 0, 0 }; if (g->img) r = (Rect){ 0, 0, g->img->w, g->img->h }; else gdi_dc_box(g->hdc, &r); if (g->s.clipped) r = rect_and(r, rgn_box(&g->s.clip)); if (g->s.lim) r = rect_and(r, rgn_box(&g->s.limit)); return r; }
 typedef struct { const Gfx *g; Paint *p; const Mask *m; u32 *tmp; bool copy, dc; } Emit;
 static void emit_row(void *who, int x, int y, int n, u32 *px) { // px: ARGB không nhân của ảnh, hoặc điểm nhân sẵn của DC
     const Emit *e = who;
@@ -496,13 +505,13 @@ static void emit_row(void *who, int x, int y, int n, u32 *px) { // px: ARGB khô
 }
 static u64 emit(Gfx *g, const Mask *m, Paint *p) {
     u32 *tmp = malloc(4096 * 4), *row = g->img ? malloc((size_t)g->img->w * 4 + 4) : NULL; Emit e = { g, p, m, tmp, g->s.comp == 1, !g->img }; const Rect one = m->box; const Rect *r = &one; int n = 1; if (!tmp || (g->img && !row)) { free(tmp); free(row); return NoMemory; }
-    if (g->s.clipped) r = g->s.clip.r, n = g->s.clip.n;
+    Rgn both = { 0 }; if (g->s.clipped) r = g->s.clip.r, n = g->s.clip.n; if (g->s.lim) { rgn_copy(&both, &g->s.limit); if (g->s.clipped) rgn_and(&both, &g->s.clip); r = both.r; n = both.n; }
     for (int i = 0; i < n; i++) {
         const Rect q = rect_and(r[i], m->box); if (rect_empty(q)) continue;
         if (!g->img) { gdi_paint_rows(g->hdc, q, emit_row, &e); continue; }
         Img *t = g->img; for (int y = q.t; y < q.b; y++) { u8 *l = img_line(t, y); if (t->fmt == F32ARGB) { emit_row(&e, q.l, y, q.r - q.l, (u32 *)(void *)l + q.l); continue; } row_get(t->fmt, l, q.l, q.r - q.l, t->pal, row); emit_row(&e, q.l, y, q.r - q.l, row); row_put(t->fmt, l, q.l, q.r - q.l, t->pal, t->npal, row); }
     }
-    free(tmp); free(row); return Ok;
+    rgn_free(&both); free(tmp); free(row); return Ok;
 }
 static u64 fill_poly(Gfx *g, const Poly *q, bool winding, bool aa, const Brush *b, const Mat *bm) {
     Mask m; if (!raster(q, winding, aa, target_box(g), &m)) return Ok;
@@ -550,6 +559,7 @@ static void node_rgn(const Node *n, const Mat *m, Rgn *o) {
 }
 static void region_join(Region *r, Node *n, int mode) { if (!mode) { node_free(r->n); r->n = n; return; } if (mode == 1 && r->n->op == 0) { node_free(r->n); r->n = n; return; } Node *k = node_new(10 + mode); if (!k) { node_free(n); return; } k->a = r->n; k->b = n; r->n = k; }
 static Node *node_from_rgn(const Rgn *g, const Mat *m) { if (!g->n) return node_new(1); Node *n; if (g->n == 1) { n = node_new(2); if (n) n->r = (RF){ (float)g->r[0].l, (float)g->r[0].t, (float)(g->r[0].r - g->r[0].l), (float)(g->r[0].b - g->r[0].t) }; } else { n = node_new(3); if (n && (n->path = path_new(1))) for (int i = 0; i < g->n; i++) path_rect(n->path, g->r[i].l, g->r[i].t, g->r[i].r - g->r[i].l, g->r[i].b - g->r[i].t); } if (n && m) node_map(n, m); return n; }
+static bool rgn_hit(const Rgn *g, double x, double y) { for (int i = 0; i < g->n; i++) if (x >= g->r[i].l && x < g->r[i].r && y >= g->r[i].t && y < g->r[i].b) return true; return false; }
 static bool rgn_same(const Rgn *a, const Rgn *b) { return a->n == b->n && !memcmp(a->r, b->r, (size_t)a->n * sizeof(Rect)); }
 static void clip_mix(Gfx *g, const Rgn *b, int mode) { Rgn a = { 0 }; if (g->s.clipped) rgn_copy(&a, &g->s.clip); else rgn_set(&a, all_plane); rgn_mix(&a, b, mode); rgn_copy(&g->s.clip, &a); g->s.clipped = !(a.n == 1 && a.r[0].l <= -BIG && a.r[0].t <= -BIG && a.r[0].r >= BIG && a.r[0].b >= BIG); rgn_free(&a); }
 static u64 clip_node(Gfx *g, const Node *n, int mode) { if (mode < 0 || mode > 5) return BadParam; const Mat m = device(g); Rgn b = { 0 }; node_rgn(n, &m, &b); clip_mix(g, &b, mode); rgn_free(&b); return Ok; }
@@ -588,18 +598,19 @@ GI(CreateMatrix3) { NEED(arg(c, 0), arg(c, 1), arg(c, 2)); PF *q = points(arg(c,
 G(CloneMatrix) { NEED(arg(c, 0), arg(c, 1)); Mat *m = malloc(sizeof *m); if (!m) return NoMemory; *m = *MAT(0); *P(Mat *, 1) = m; return Ok; }
 G(DeleteMatrix) { NEED(arg(c, 0)); free(P(void, 0)); return Ok; }
 G(SetMatrixElements) { NEED(arg(c, 0)); for (int i = 0; i < 6; i++) MAT(0)->m[i] = argf(c, i + 1); return Ok; }
-G(MultiplyMatrix) { NEED(arg(c, 0), arg(c, 1)); combine(MAT(0), *MAT(1), U32(2)); return Ok; }
-G(TranslateMatrix) { NEED(arg(c, 0)); combine(MAT(0), m_move(R(1), R(2)), U32(3)); return Ok; }
-G(ScaleMatrix) { NEED(arg(c, 0)); combine(MAT(0), m_scale(R(1), R(2)), U32(3)); return Ok; }
-G(RotateMatrix) { NEED(arg(c, 0)); combine(MAT(0), m_turn(R(1)), U32(2)); return Ok; }
-G(ShearMatrix) { NEED(arg(c, 0)); combine(MAT(0), (Mat){ { 1, argf(c, 2), argf(c, 1), 1, 0, 0 } }, U32(3)); return Ok; }
+#define ORDER(i) do { if (U32(i) > 1) return BadParam; } while (0) // MatrixOrder: 0 trước, 1 sau
+G(MultiplyMatrix) { NEED(arg(c, 0), arg(c, 1)); ORDER(2); combine(MAT(0), *MAT(1), U32(2)); return Ok; }
+G(TranslateMatrix) { NEED(arg(c, 0)); ORDER(3); combine(MAT(0), m_move(R(1), R(2)), U32(3)); return Ok; }
+G(ScaleMatrix) { NEED(arg(c, 0)); ORDER(3); combine(MAT(0), m_scale(R(1), R(2)), U32(3)); return Ok; }
+G(RotateMatrix) { NEED(arg(c, 0)); ORDER(2); combine(MAT(0), m_turn(R(1)), U32(2)); return Ok; }
+G(ShearMatrix) { NEED(arg(c, 0)); ORDER(3); combine(MAT(0), (Mat){ { 1, argf(c, 2), argf(c, 1), 1, 0, 0 } }, U32(3)); return Ok; }
 G(InvertMatrix) { NEED(arg(c, 0)); Mat m; if (!invert(*MAT(0), &m)) return BadParam; *MAT(0) = m; return Ok; }
 static u64 map_points(const Mat *m, u64 p, int n, bool ints, bool vec) { if (!m || !p || n <= 0) return BadParam; Mat k = *m; if (vec) k.m[4] = k.m[5] = 0; for (int i = 0; i < n; i++) if (ints) { i32 *q = (i32 *)p + i * 2; const V2 v = at(&k, q[0], q[1]); q[0] = (i32)lround(v.x); q[1] = (i32)lround(v.y); } else { PF *q = (PF *)p + i; const V2 v = at(&k, q->x, q->y); *q = (PF){ (float)v.x, (float)v.y }; } return Ok; }
 GI(TransformMatrixPoints) { return map_points(MAT(0), arg(c, 1), I32(2), ints, false); }
 GI(VectorTransformMatrixPoints) { return map_points(MAT(0), arg(c, 1), I32(2), ints, true); }
 G(GetMatrixElements) { NEED(arg(c, 0), arg(c, 1)); memcpy(P(void, 1), P(void, 0), sizeof(Mat)); return Ok; }
 G(IsMatrixInvertible) { NEED(arg(c, 0)); Mat m; OUT(i32, 1, invert(*MAT(0), &m)); }
-G(IsMatrixIdentity) { NEED(arg(c, 0)); bool same = true; for (int i = 0; i < 6; i++) same &= fabsf(MAT(0)->m[i] - ident.m[i]) < 1e-6f; OUT(i32, 1, same); }
+G(IsMatrixIdentity) { NEED(arg(c, 0)); bool same = true; for (int i = 0; i < 6; i++) same &= fabsf(MAT(0)->m[i] - ident.m[i]) < 0x1p-11f; /* sai số GDI+ chấp nhận */ OUT(i32, 1, same); }
 G(IsMatrixEqual) { NEED(arg(c, 0), arg(c, 1)); OUT(i32, 2, !memcmp(P(void, 0), P(void, 1), sizeof(Mat))); }
 
 // ======== đường ========
@@ -623,6 +634,7 @@ G(ClearPathMarkers) { NEED(arg(c, 0)); for (int i = 0; i < PATH(0)->n; i++) PATH
 G(ReversePath) {
     NEED(arg(c, 0)); Path *p = PATH(0), *o = path_new(p->fill); if (!o || !path_room(o, p->n)) { path_free(o); return NoMemory; }
     for (int end = p->n; end > 0;) { int s = end - 1; while (s > 0 && p->t[s] & 7) s--; const bool shut = p->t[end - 1] & 0x80; for (int i = end; i-- > s;) { o->p[o->n] = p->p[i]; o->t[o->n++] = i == end - 1 ? 0 : p->t[i + 1] & 7; } if (shut) o->t[o->n - 1] |= 0x80; end = s; }
+    for (int i = 0; i + 1 < p->n; i++) if (p->t[i] & 0x20) o->t[p->n - 2 - i] |= 0x20; // dấu nằm giữa hai điểm, đảo xong vẫn giữa hai điểm ấy
     free(p->p); free(p->t); const int f = p->fill; *p = *o; p->fill = f; free(o); p->fresh = p->n && p->t[p->n - 1] >> 7; return Ok;
 }
 G(GetPathLastPoint) { NEED(arg(c, 0), arg(c, 1)); if (!PATH(0)->n) return BadParam; *P(PF, 1) = PATH(0)->p[PATH(0)->n - 1]; return Ok; }
@@ -633,7 +645,7 @@ GI(AddPathBezier) { NEED(arg(c, 0)); path_to(PATH(0), V(1), V(2)); path_pt(PATH(
 static u64 add_beziers(Path *p, u64 pts, int n, bool ints) { PF *q = points(pts, n, ints); if (!q || n % 3 != 1) { free(q); return BadParam; } path_to(p, q[0].x, q[0].y); for (int i = 1; i < n; i++) path_pt(p, q[i].x, q[i].y, 3); free(q); return Ok; }
 static u64 add_curve(Path *p, u64 pts, int n, bool ints, int from, int segs, double t, bool closed) { PF *q = points(pts, n, ints); if (!q || n < (closed ? 3 : 2) || from < 0 || segs < 1 || (!closed && from + segs > n - 1)) { free(q); return BadParam; } if (closed) p->fresh = true; path_curve(p, q, n, from, segs, t, closed); free(q); return Ok; }
 static u64 add_rects(Path *p, u64 r, int n, bool ints) { if (!r || n < 1) return BadParam; for (int i = 0; i < n; i++) { const RF q = rect_at(r, i, ints); path_rect(p, q.x, q.y, q.w, q.h); } return Ok; }
-static u64 add_polygon(Path *p, u64 pts, int n, bool ints) { PF *q = points(pts, n, ints); if (!q || n < 2) { free(q); return BadParam; } p->fresh = true; for (int i = 0; i < n; i++) path_pt(p, q[i].x, q[i].y, 1); path_close(p); free(q); return Ok; }
+static u64 add_polygon(Path *p, u64 pts, int n, bool ints, int least) { PF *q = points(pts, n, ints); if (!q || n < least) { free(q); return BadParam; } p->fresh = true; for (int i = 0; i < n; i++) path_pt(p, q[i].x, q[i].y, 1); path_close(p); free(q); return Ok; }
 GI(AddPathBeziers) { NEED(arg(c, 0)); return add_beziers(PATH(0), arg(c, 1), I32(2), ints); }
 GI(AddPathCurve) { NEED(arg(c, 0)); return add_curve(PATH(0), arg(c, 1), I32(2), ints, 0, I32(2) - 1, .5, false); }
 GI(AddPathCurve2) { NEED(arg(c, 0)); return add_curve(PATH(0), arg(c, 1), I32(2), ints, 0, I32(2) - 1, R(3), false); }
@@ -644,7 +656,7 @@ GI(AddPathRectangle) { NEED(arg(c, 0)); path_rect(PATH(0), V(1), V(2), V(3), V(4
 GI(AddPathRectangles) { NEED(arg(c, 0)); return add_rects(PATH(0), arg(c, 1), I32(2), ints); }
 GI(AddPathEllipse) { NEED(arg(c, 0)); path_oval(PATH(0), V(1), V(2), V(3), V(4)); return Ok; }
 GI(AddPathPie) { NEED(arg(c, 0)); path_pie(PATH(0), V(1), V(2), V(3), V(4), R(5), R(6)); return Ok; }
-GI(AddPathPolygon) { NEED(arg(c, 0)); return add_polygon(PATH(0), arg(c, 1), I32(2), ints); }
+GI(AddPathPolygon) { NEED(arg(c, 0)); return add_polygon(PATH(0), arg(c, 1), I32(2), ints, 3); }
 static void path_append(Path *p, const Path *s, bool join) { if (!path_room(p, s->n)) return; const int k = p->n; const bool can = join && p->n && !p->fresh; memmove(p->p + k, s->p, (size_t)s->n * sizeof(PF)); memmove(p->t + k, s->t, (size_t)s->n); if (can && s->n) p->t[k] = (u8)((p->t[k] & 0xf8) | 1); p->n += s->n; if (s->n) p->fresh = s->fresh; }
 G(AddPathPath) { NEED(arg(c, 0), arg(c, 1)); path_append(PATH(0), PATH(1), U32(2)); return Ok; }
 static void poly_path(const Poly *q, Path *p) { p->n = 0; p->fresh = true; for (int i = 0, from = 0; i < q->rings; from = q->end[i++]) { p->fresh = true; for (int j = from; j < q->end[i]; j++) path_pt(p, q->p[j].x, q->p[j].y, 1); if (q->shut[i]) path_close(p); } }
@@ -653,7 +665,7 @@ G(WindingModeOutline) { NEED(arg(c, 0)); Poly q = { 0 }; flatten(PATH(0), arg(c,
 G(WidenPath) { NEED(arg(c, 0), arg(c, 1)); Poly q = { 0 }; if (PATH(0)->n < 2) return NoMemory; stroke_path(PATH(0), P(Pen, 1), arg(c, 2) ? MAT(2) : &ident, P(Pen, 1)->width, &q, false); poly_path(&q, PATH(0)); PATH(0)->fill = 1; poly_free(&q); return Ok; }
 G(TransformPath) { NEED(arg(c, 0)); if (!arg(c, 1)) return Ok; Path *p = PATH(0); for (int i = 0; i < p->n; i++) { const V2 v = at(MAT(1), p->p[i].x, p->p[i].y); p->p[i] = (PF){ (float)v.x, (float)v.y }; } return Ok; }
 G(WarpPath) { // (đường, ma trận, điểm đích, số, x, y, w, h, kiểu, độ phẳng): 4 điểm là phối cảnh hoặc song tuyến, 3 điểm là hình bình hành
-    NEED(arg(c, 0), arg(c, 2)); Path *p = PATH(0); const PF *d = P(PF, 2); const int n = I32(3); const double x = R(4), y = R(5), w = R(6), h = R(7); if ((n != 3 && n != 4) || w == 0 || h == 0) return BadParam;
+    NEED(arg(c, 0), arg(c, 2)); Path *p = PATH(0); const PF *d = P(PF, 2); const int n = I32(3); const double x = R(4), y = R(5), w = R(6), h = R(7); if (n < 1 || w == 0 || h == 0) return BadParam; if (n < 3) { const int f = p->fill; path_wipe(p); p->fill = f; return Ok; } if (n > 4) return BadParam;
     const V2 a = { d[0].x, d[0].y }, b = { d[1].x, d[1].y }, e = { d[2].x, d[2].y }, f = n == 4 ? (V2){ d[3].x, d[3].y } : (V2){ b.x + e.x - a.x, b.y + e.y - a.y }; Poly q = { 0 }; flatten(p, arg(c, 1) ? MAT(1) : &ident, .1, &q);
     const double dx1 = b.x - f.x, dx2 = e.x - f.x, sx = a.x - b.x + f.x - e.x, dy1 = b.y - f.y, dy2 = e.y - f.y, sy = a.y - b.y + f.y - e.y, det = dx1 * dy2 - dx2 * dy1, g = det ? (sx * dy2 - dx2 * sy) / det : 0, k = det ? (dx1 * sy - sx * dy1) / det : 0;
     for (int i = 0; i < q.n; i++) { const double u = (q.p[i].x - x) / w, v = (q.p[i].y - y) / h; if (U32(8) == 1) q.p[i] = (V2){ (a.x * (1 - u) + b.x * u) * (1 - v) + (e.x * (1 - u) + f.x * u) * v, (a.y * (1 - u) + b.y * u) * (1 - v) + (e.y * (1 - u) + f.y * u) * v }; else { const double z = g * u + k * v + 1; q.p[i] = (V2){ ((b.x - a.x + g * b.x) * u + (e.x - a.x + k * e.x) * v + a.x) / z, ((b.y - a.y + g * b.y) * u + (e.y - a.y + k * e.y) * v + a.y) / z }; } }
@@ -666,7 +678,9 @@ GI(GetPathWorldBounds) {
     poly_free(&q); rect_put(arg(c, 1), 0, r, ints); return Ok;
 }
 static bool poly_has(const Poly *q, bool winding, double x, double y) { int w = 0; for (int i = 0, from = 0; i < q->rings; from = q->end[i++]) for (int j = from; j < q->end[i]; j++) { const V2 a = q->p[j], b = q->p[j + 1 < q->end[i] ? j + 1 : from]; if ((a.y <= y) != (b.y <= y) && a.x + (y - a.y) * (b.x - a.x) / (b.y - a.y) <= x) w += winding ? a.y < b.y ? 1 : -1 : 1; } return winding ? w != 0 : w & 1; }
-GI(IsVisiblePathPoint) { NEED(arg(c, 0), arg(c, 4)); Poly q = { 0 }; flatten(PATH(0), &ident, .05, &q); *P(i32, 4) = poly_has(&q, PATH(0)->fill == 1, V(1), V(2)); poly_free(&q); return Ok; }
+GI(IsVisiblePathPoint) { // như GDI+: đưa cả đường lẫn điểm sang toạ độ thiết bị, làm tròn tới điểm ảnh rồi mới xét
+    NEED(arg(c, 0), arg(c, 4)); const Mat m = arg(c, 3) ? device(P(Gfx, 3)) : ident; const V2 v = at(&m, V(1), V(2)); Rgn g = { 0 }; path_rgn(PATH(0), &m, &g); *P(i32, 4) = rgn_hit(&g, floor(v.x + .5), floor(v.y + .5)); rgn_free(&g); return Ok;
+}
 GI(IsOutlineVisiblePathPoint) { NEED(arg(c, 0), arg(c, 3), arg(c, 5)); Poly q = { 0 }; stroke_path(PATH(0), P(Pen, 3), &ident, MAX(P(Pen, 3)->width, 1), &q, false); *P(i32, 5) = poly_has(&q, true, V(1), V(2)); poly_free(&q); return Ok; }
 typedef struct { Path *p; int sub, mark, type; } Iter;
 #define ITER P(Iter, 0)
@@ -701,16 +715,18 @@ G(CreateHatchBrush) { NEED(arg(c, 3)); if (U32(0) > 52) return BadParam; Brush *
 G(GetHatchStyle) { NEED(arg(c, 0)); OUT(i32, 1, BR(0)->hatch); }
 G(GetHatchForegroundColor) { NEED(arg(c, 0)); OUT(u32, 1, BR(0)->fore); }
 G(GetHatchBackgroundColor) { NEED(arg(c, 0)); OUT(u32, 1, BR(0)->back); }
-static void line_points(Brush *b, PF p, PF q) { const double dx = q.x - p.x, dy = q.y - p.y, l = MAX(dx * dx + dy * dy, 1e-12); b->la = dx / l; b->lb = dy / l; b->lc = -(p.x * dx + p.y * dy) / l; b->p0 = p; b->p1 = q; }
+static void line_frame(Brush *b, double x, double y, bool scaled) { // (x, y): hướng dốc. Như GDI+: dốc luôn chạy từ mép trái sang mép phải của rect, còn hướng nằm trong phép biến đổi của cọ
+    const RF r = b->rect; const double l = hypot(x, y), co = x / l, si = y / l, along = r.w * fabs(co) + r.h * fabs(si), over = r.w * fabs(si) + r.h * fabs(co), cx = r.x + r.w / 2., cy = r.y + r.h / 2.;
+    const double k = fabs(co) + fabs(si), m[4] = { scaled ? co * k : co * along / r.w, scaled ? si * k * r.h / r.w : si * along / r.w, scaled ? -si * k * r.w / r.h : -si * over / r.h, scaled ? co * k : co * over / r.h }; // scaled: góc tính trên hình vuông rồi kéo giãn theo rect
+    b->x = (Mat){ { (float)m[0], (float)m[1], (float)m[2], (float)m[3], (float)(cx - cx * m[0] - cy * m[2]), (float)(cy - cx * m[1] - cy * m[3]) } }; b->la = 1. / r.w; b->lb = 0; b->lc = -(double)r.x / r.w;
+}
 static Brush *line_new(u32 a, u32 b, int wrap) { Brush *k = zalloc(sizeof *k); if (k) k->kind = 4, k->x = ident, k->c2[0] = a, k->c2[1] = b, k->wrap = wrap; return k; }
-GI(CreateLineBrush) { NEED(arg(c, 0), arg(c, 1), arg(c, 5)); PF *p = points(arg(c, 0), 1, ints), *q = points(arg(c, 1), 1, ints); if (!p || !q || U32(4) == 4 || (p->x == q->x && p->y == q->y)) { const bool same = p && q && p->x == q->x && p->y == q->y; free(p); free(q); return same ? NoMemory : BadParam; } Brush *b = line_new(U32(2), U32(3), I32(4)); if (b) { line_points(b, *p, *q); b->rect = (RF){ MIN(p->x, q->x), MIN(p->y, q->y), fabsf(p->x - q->x), fabsf(p->y - q->y) }; if (!b->rect.w) b->rect.w = b->rect.h, b->rect.x -= b->rect.h / 2; if (!b->rect.h) b->rect.h = b->rect.w, b->rect.y -= b->rect.w / 2; } free(p); free(q); *P(Brush *, 5) = b; return b ? Ok : NoMemory; }
+GI(CreateLineBrush) { NEED(arg(c, 0), arg(c, 1), arg(c, 5)); PF *p = points(arg(c, 0), 1, ints), *q = points(arg(c, 1), 1, ints); if (!p || !q || U32(4) == 4 || (p->x == q->x && p->y == q->y)) { const bool same = p && q && p->x == q->x && p->y == q->y; free(p); free(q); return same ? NoMemory : BadParam; } Brush *b = line_new(U32(2), U32(3), I32(4)); if (b) { b->rect = (RF){ MIN(p->x, q->x), MIN(p->y, q->y), fabsf(p->x - q->x), fabsf(p->y - q->y) }; if (!b->rect.w) b->rect.w = b->rect.h, b->rect.x -= b->rect.h / 2; if (!b->rect.h) b->rect.h = b->rect.w, b->rect.y -= b->rect.w / 2; line_frame(b, q->x - p->x, q->y - p->y, false); } free(p); free(q); *P(Brush *, 5) = b; return b ? Ok : NoMemory; }
 static u64 line_rect(RF r, double deg, bool scaled, u32 a, u32 e, int wrap, Brush **o) { // góc: độ, theo chiều kim đồng hồ
     if (!o || wrap == 4) return BadParam;
     if (r.w <= 0 || r.h <= 0) return r.w == 0 || r.h == 0 ? NoMemory : BadParam;
-    Brush *b = line_new(a, e, wrap); if (!b) return NoMemory; b->rect = r; double t = deg * M_PI / 180;
-    if (scaled) t = atan2(sin(t) * r.w, cos(t) * r.h);
-    const double x = cos(t), y = sin(t), p[4] = { r.x * x + r.y * y, (r.x + r.w) * x + r.y * y, r.x * x + (r.y + r.h) * y, (r.x + r.w) * x + (r.y + r.h) * y }; double lo = p[0], hi = p[0]; for (int i = 1; i < 4; i++) lo = MIN(lo, p[i]), hi = MAX(hi, p[i]);
-    b->la = x / (hi - lo); b->lb = y / (hi - lo); b->lc = -lo / (hi - lo); *o = b; return Ok;
+    Brush *b = line_new(a, e, wrap); if (!b) return NoMemory; b->rect = r; const double t = deg * M_PI / 180;
+    line_frame(b, cos(t), sin(t), scaled); *o = b; return Ok;
 }
 GI(CreateLineBrushFromRect) { NEED(arg(c, 0), arg(c, 5)); static const double deg[4] = { 0, 90, 45, 135 }; if (U32(3) > 3) return BadParam; return line_rect(rect_at(arg(c, 0), 0, ints), deg[U32(3)], U32(3) > 1, U32(1), U32(2), I32(4), P(Brush *, 5)); }
 GI(CreateLineBrushFromRectWithAngle) { NEED(arg(c, 0), arg(c, 6)); return line_rect(rect_at(arg(c, 0), 0, ints), R(3), U32(4), U32(1), U32(2), I32(5), P(Brush *, 6)); }
@@ -737,9 +753,9 @@ static u64 blend_shape(Blend *b, double focus, double scale, bool bell) { // hì
 TWIN(SetLineSigmaBlend, SetPathGradientSigmaBlend, { NEED(arg(c, 0)); return blend_shape(&BR(0)->blend, R(1), R(2), true); })
 TWIN(SetLineLinearBlend, SetPathGradientLinearBlend, { NEED(arg(c, 0)); return blend_shape(&BR(0)->blend, R(1), R(2), false); })
 #define XFORM(N, S, G_, Rs, Mu, Tr, Sc, Ro) /* phép biến đổi riêng của một loại cọ */ \
-    G(S) { NEED(arg(c, 0), arg(c, 1)); N->x = *MAT(1); return Ok; } G(G_) { NEED(arg(c, 0), arg(c, 1)); *MAT(1) = N->x; return Ok; } G(Rs) { NEED(arg(c, 0)); N->x = ident; return Ok; } \
-    G(Mu) { NEED(arg(c, 0)); if (arg(c, 1)) combine(&N->x, *MAT(1), U32(2)); return Ok; } G(Tr) { NEED(arg(c, 0)); combine(&N->x, m_move(R(1), R(2)), U32(3)); return Ok; } \
-    G(Sc) { NEED(arg(c, 0)); combine(&N->x, m_scale(R(1), R(2)), U32(3)); return Ok; } G(Ro) { NEED(arg(c, 0)); combine(&N->x, m_turn(R(1)), U32(2)); return Ok; }
+    G(S) { NEED(arg(c, 0), arg(c, 1)); Mat t; if (!invert(*MAT(1), &t)) return BadParam; N->x = *MAT(1); return Ok; } G(G_) { NEED(arg(c, 0), arg(c, 1)); *MAT(1) = N->x; return Ok; } G(Rs) { NEED(arg(c, 0)); N->x = ident; return Ok; } \
+    G(Mu) { NEED(arg(c, 0)); Mat t; if (arg(c, 1)) { if (!invert(*MAT(1), &t)) return BadParam; combine(&N->x, *MAT(1), U32(2)); } return Ok; } G(Tr) { NEED(arg(c, 0)); ORDER(3); combine(&N->x, m_move(R(1), R(2)), U32(3)); return Ok; } \
+    G(Sc) { NEED(arg(c, 0)); ORDER(3); combine(&N->x, m_scale(R(1), R(2)), U32(3)); return Ok; } G(Ro) { NEED(arg(c, 0)); ORDER(2); combine(&N->x, m_turn(R(1)), U32(2)); return Ok; }
 XFORM(BR(0), SetLineTransform, GetLineTransform, ResetLineTransform, MultiplyLineTransform, TranslateLineTransform, ScaleLineTransform, RotateLineTransform)
 XFORM(BR(0), SetPathGradientTransform, GetPathGradientTransform, ResetPathGradientTransform, MultiplyPathGradientTransform, TranslatePathGradientTransform, ScalePathGradientTransform, RotatePathGradientTransform)
 XFORM(BR(0), SetTextureTransform, GetTextureTransform, ResetTextureTransform, MultiplyTextureTransform, TranslateTextureTransform, ScaleTextureTransform, RotateTextureTransform)
@@ -748,12 +764,13 @@ G(SetLineWrapMode) { NEED(arg(c, 0)); if (U32(1) > 3) return BadParam; BR(0)->wr
 TWIN(SetTextureWrapMode, SetPathGradientWrapMode, { NEED(arg(c, 0)); if (U32(1) > 4) return BadParam; BR(0)->wrap = I32(1); return Ok; })
 TWIN(GetLineWrapMode, GetTextureWrapMode, { NEED(arg(c, 0)); OUT(i32, 1, BR(0)->wrap); })
 G(GetPathGradientWrapMode) { return g_GetLineWrapMode(c); }
-static u64 grad_path(Path *p, int wrap, bool pts, Brush **o) { // nhận luôn p
-    Brush *b = zalloc(sizeof *b); if (!b) { path_free(p); return NoMemory; } b->kind = 3; b->x = ident; b->wrap = wrap; b->path = p; b->ccol = 0xff000000; b->pts = pts; double x = 0, y = 0; int n = p->n; if (n > 1 && fabsf(p->p[0].x - p->p[n - 1].x) < 1e-3f && fabsf(p->p[0].y - p->p[n - 1].y) < 1e-3f) n--; for (int i = 0; i < n; i++) x += p->p[i].x, y += p->p[i].y; // điểm khép trùng điểm đầu chỉ tính một lần
+static u64 grad_path(Path *p, int wrap, bool pts, u32 mid, Brush **o) { // nhận luôn p
+    Brush *b = zalloc(sizeof *b); if (!b) { path_free(p); return NoMemory; } b->kind = 3; b->x = ident; b->wrap = wrap; b->path = p; b->ccol = mid; b->pts = pts; double x = 0, y = 0; int n = p->n; if (n > 1 && fabsf(p->p[0].x - p->p[n - 1].x) < 1e-3f && fabsf(p->p[0].y - p->p[n - 1].y) < 1e-3f) n--; for (int i = 0; i < n; i++) x += p->p[i].x, y += p->p[i].y; // điểm khép trùng điểm đầu chỉ tính một lần
     if (n) b->center = (PF){ (float)(x / n), (float)(y / n) }; b->surr = malloc(4); if (b->surr) b->surr[0] = 0xffffffff, b->nsurr = 1; *o = b; return Ok;
 }
-GI(CreatePathGradient) { NEED(arg(c, 0), arg(c, 3)); if (I32(1) < 2) return NoMemory; Path *p = path_new(0); if (!p) return NoMemory; const u64 r = add_polygon(p, arg(c, 0), I32(1), ints); if (r) { path_free(p); return r; } return grad_path(p, I32(2), true, P(Brush *, 3)); }
-G(CreatePathGradientFromPath) { NEED(arg(c, 0), arg(c, 1)); if (PATH(0)->n < 2) return NoMemory; return grad_path(path_dup(PATH(0)), 4, false, P(Brush *, 1)); }
+GI(CreatePathGradient) { NEED(arg(c, 0), arg(c, 3)); if (I32(1) < 2) return NoMemory; Path *p = path_new(0); if (!p) return NoMemory; const u64 r = add_polygon(p, arg(c, 0), I32(1), ints, 2); if (r) { path_free(p); return r; } return grad_path(p, I32(2), true, 0xff000000, P(Brush *, 3)); }
+G(CreatePathGradientFromPath) { NEED(arg(c, 0), arg(c, 1)); if (PATH(0)->n < 2) return NoMemory; return grad_path(path_dup(PATH(0)), 4, false, 0xffffffff, P(Brush *, 1)); // tạo từ đường thì tâm mặc định màu trắng, từ điểm thì màu đen
+}
 G(GetPathGradientCenterColor) { NEED(arg(c, 0)); OUT(u32, 1, BR(0)->ccol); }
 G(SetPathGradientCenterColor) { NEED(arg(c, 0)); BR(0)->ccol = U32(1); return Ok; }
 G(GetPathGradientSurroundColorsWithCount) { NEED(arg(c, 0), arg(c, 1), arg(c, 2)); const Brush *b = BR(0); if (*P(i32, 2) < b->nsurr) return SmallBuffer; memcpy(P(void, 1), b->surr, (size_t)b->nsurr * 4); *P(i32, 2) = b->nsurr; return Ok; }
@@ -780,10 +797,16 @@ G(CreatePen1) { return pen_make(brush_solid(U32(0)), argf(c, 1), I32(2), P(Pen *
 G(CreatePen2) { NEED(arg(c, 0)); return pen_make(brush_dup(BR(0)), argf(c, 1), I32(2), P(Pen *, 3)); }
 G(ClonePen) { NEED(arg(c, 0), arg(c, 1)); Pen *p = malloc(sizeof *p); if (!p) return NoMemory; *p = *PEN; p->b = brush_dup(PEN->b); p->k0 = cap_dup(PEN->k0); p->k1 = cap_dup(PEN->k1); p->dash = p->comp = NULL; if (PEN->dash && (p->dash = malloc((size_t)p->ndash * 4))) memcpy(p->dash, PEN->dash, (size_t)p->ndash * 4); if (PEN->comp && (p->comp = malloc((size_t)p->ncomp * 4))) memcpy(p->comp, PEN->comp, (size_t)p->ncomp * 4); *P(Pen *, 1) = p; return Ok; }
 G(DeletePen) { NEED(arg(c, 0)); brush_free(PEN->b); cap_free(PEN->k0); cap_free(PEN->k1); free(PEN->dash); free(PEN->comp); free(PEN); return Ok; }
+static u64 floats_set(float **d, int *n, const float *s, int k) { if (!s || k < 1) return BadParam; float *p = malloc((size_t)k * 4); if (!p) return NoMemory; memcpy(p, s, (size_t)k * 4); free(*d); *d = p; *n = k; return Ok; }
 #define FIELD(S, Gt, T, f, get) G(S) { NEED(arg(c, 0)); PEN->f = get; return Ok; } G(Gt) { NEED(arg(c, 0)); OUT(T, 1, PEN->f); }
 FIELD(SetPenWidth, GetPenWidth, float, width, argf(c, 1)) FIELD(SetPenUnit, GetPenUnit, i32, unit, I32(1)) FIELD(SetPenStartCap, GetPenStartCap, i32, c0, I32(1)) FIELD(SetPenEndCap, GetPenEndCap, i32, c1, I32(1)) FIELD(SetPenDashCap197819, GetPenDashCap197819, i32, dcap, I32(1))
-FIELD(SetPenLineJoin, GetPenLineJoin, i32, join, I32(1)) FIELD(SetPenMiterLimit, GetPenMiterLimit, float, miter, MAX(argf(c, 1), 1)) FIELD(SetPenMode, GetPenMode, i32, align, I32(1)) FIELD(SetPenDashStyle, GetPenDashStyle, i32, style, I32(1)) FIELD(SetPenDashOffset, GetPenDashOffset, float, off, argf(c, 1))
-G(SetPenLineCap197819) { NEED(arg(c, 0)); PEN->c0 = I32(1); PEN->c1 = I32(2); PEN->dcap = I32(3); return Ok; }
+FIELD(SetPenLineJoin, GetPenLineJoin, i32, join, I32(1)) FIELD(SetPenMiterLimit, GetPenMiterLimit, float, miter, MAX(argf(c, 1), 1)) FIELD(SetPenMode, GetPenMode, i32, align, I32(1)) FIELD(SetPenDashOffset, GetPenDashOffset, float, off, argf(c, 1))
+G(GetPenDashStyle) { NEED(arg(c, 0)); OUT(i32, 1, PEN->style); }
+G(SetPenDashStyle) { // sang kiểu tự đặt thì giữ mẫu của kiểu đang dùng; nét liền thì mẫu là {1}
+    NEED(arg(c, 0)); const int k = I32(1); if (k == 5 && PEN->style != 5) { float d[64] = { 1 }; const int n = MAX(dash_of(PEN, d), 1); if (n == 1) d[0] = 1; const u64 r = floats_set(&PEN->dash, &PEN->ndash, d, n); if (r) return r; }
+    PEN->style = k; return Ok;
+}
+G(SetPenLineCap197819) { NEED(arg(c, 0)); PEN->c0 = I32(1); PEN->c1 = I32(2); PEN->dcap = U32(3) == 2 || U32(3) == 3 ? I32(3) : 0; return Ok; } // đầu nét đứt lạ thì về Flat
 G(SetPenCustomStartCap) { NEED(arg(c, 0)); cap_free(PEN->k0); PEN->k0 = cap_dup(P(Cap, 1)); PEN->c0 = PEN->k0 ? 0xff : 0; return Ok; }
 G(SetPenCustomEndCap) { NEED(arg(c, 0)); cap_free(PEN->k1); PEN->k1 = cap_dup(P(Cap, 1)); PEN->c1 = PEN->k1 ? 0xff : 0; return Ok; }
 G(GetPenCustomStartCap) { NEED(arg(c, 0)); OUT(Cap *, 1, cap_dup(PEN->k0)); }
@@ -794,7 +817,6 @@ G(SetPenBrushFill) { NEED(arg(c, 0), arg(c, 1)); Brush *b = brush_dup(BR(1)); if
 G(GetPenBrushFill) { NEED(arg(c, 0), arg(c, 1)); return (*P(Brush *, 1) = brush_dup(PEN->b)) ? Ok : NoMemory; }
 G(GetPenFillType) { NEED(arg(c, 0)); OUT(i32, 1, PEN->b->kind); }
 G(GetPenDashCount) { NEED(arg(c, 0)); float d[64]; OUT(i32, 1, dash_of(PEN, d)); }
-static u64 floats_set(float **d, int *n, const float *s, int k) { if (!s || k < 1) return BadParam; float *p = malloc((size_t)k * 4); if (!p) return NoMemory; memcpy(p, s, (size_t)k * 4); free(*d); *d = p; *n = k; return Ok; }
 G(SetPenDashArray) { NEED(arg(c, 0), arg(c, 1)); for (int i = 0; i < I32(2); i++) if (!(P(float, 1)[i] > 0)) return BadParam; const u64 r = floats_set(&PEN->dash, &PEN->ndash, P(float, 1), I32(2)); if (!r) PEN->style = 5; return r; }
 G(GetPenDashArray) { NEED(arg(c, 0), arg(c, 1)); float d[64]; const int n = dash_of(PEN, d); if (I32(2) < 0) return BadParam; if (I32(2) < n) return SmallBuffer; memcpy(P(void, 1), d, (size_t)n * 4); return Ok; }
 G(GetPenCompoundCount) { NEED(arg(c, 0)); OUT(i32, 1, PEN->ncomp); }
@@ -831,15 +853,15 @@ G(CombineRegionPath) { NEED(arg(c, 0), arg(c, 1)); if (U32(2) > 5) return BadPar
 G(CombineRegionRegion) { NEED(arg(c, 0), arg(c, 1)); if (U32(2) > 5) return BadParam; region_join(REG(0), node_dup(REG(1)->n), I32(2)); return Ok; }
 GI(TranslateRegion) { NEED(arg(c, 0)); const Mat m = m_move(V(1), V(2)); node_map(REG(0)->n, &m); return Ok; }
 G(TransformRegion) { NEED(arg(c, 0), arg(c, 1)); node_map(REG(0)->n, MAT(1)); return Ok; }
+static RF box_back(const Mat *i, Rect b) { const V2 v[4] = { at(i, b.l, b.t), at(i, b.r, b.t), at(i, b.r, b.b), at(i, b.l, b.b) }; double e[4] = { v[0].x, v[0].y, v[0].x, v[0].y }; for (int k = 1; k < 4; k++) e[0] = MIN(e[0], v[k].x), e[1] = MIN(e[1], v[k].y), e[2] = MAX(e[2], v[k].x), e[3] = MAX(e[3], v[k].y); return (RF){ (float)e[0], (float)e[1], (float)(e[2] - e[0]), (float)(e[3] - e[1]) }; } // khung thiết bị -> khung bao trong hệ thế giới
 static Mat gfx_mat(const Gfx *g) { return g ? device(g) : ident; }
 static bool plane(const Rgn *g) { return g->n == 1 && g->r[0].l <= -BIG && g->r[0].t <= -BIG && g->r[0].r >= BIG && g->r[0].b >= BIG; }
-GI(GetRegionBounds) { NEED(arg(c, 0), arg(c, 1), arg(c, 2)); const Node *n = REG(0)->n; if (n->op == 2) { rect_put(arg(c, 2), 0, n->r, ints); return Ok; } const Mat m = gfx_mat(P(Gfx, 1)); Mat i; Rgn g = { 0 }; node_rgn(n, &m, &g); Rect b = rgn_box(&g); RF r = { (float)b.l, (float)b.t, (float)(b.r - b.l), (float)(b.b - b.t) }; if (g.n && !plane(&g) && invert(m, &i) && m_plain(&i)) { const V2 p = at(&i, b.l, b.t), q = at(&i, b.r, b.b); r = (RF){ (float)MIN(p.x, q.x), (float)MIN(p.y, q.y), (float)fabs(q.x - p.x), (float)fabs(q.y - p.y) }; } rgn_free(&g); rect_put(arg(c, 2), 0, r, ints); return Ok; }
+GI(GetRegionBounds) { NEED(arg(c, 0), arg(c, 1), arg(c, 2)); const Node *n = REG(0)->n; if (n->op == 2) { rect_put(arg(c, 2), 0, n->r, ints); return Ok; } const Mat m = gfx_mat(P(Gfx, 1)); Mat i; Rgn g = { 0 }; node_rgn(n, &m, &g); Rect b = rgn_box(&g); RF r = { (float)b.l, (float)b.t, (float)(b.r - b.l), (float)(b.b - b.t) }; if (g.n && !plane(&g) && invert(m, &i)) r = box_back(&i, b); rgn_free(&g); rect_put(arg(c, 2), 0, r, ints); return Ok; }
 G(GetRegionHRgn) { NEED(arg(c, 0), arg(c, 2)); const Mat m = gfx_mat(P(Gfx, 1)); Rgn g = { 0 }; node_rgn(REG(0)->n, &m, &g); if (plane(&g)) *P(u64, 2) = 0; else { const u64 a[4] = { 0 }, h = guest_call(c, api_address("gdi32", "CreateRectRgn"), 4, a); if (h) gdi_rgn_put(h, &g); *P(u64, 2) = h; } rgn_free(&g); return Ok; }
 static u64 region_ask(const Region *r, const Gfx *gr, i32 *o, int what) { if (!r || !o) return BadParam; const Mat m = gfx_mat(gr); Rgn g = { 0 }; node_rgn(r->n, &m, &g); *o = what ? plane(&g) : !g.n; rgn_free(&g); return Ok; }
 G(IsEmptyRegion) { return region_ask(REG(0), P(Gfx, 1), P(i32, 2), 0); }
 G(IsInfiniteRegion) { return region_ask(REG(0), P(Gfx, 1), P(i32, 2), 1); }
 G(IsEqualRegion) { NEED(arg(c, 0), arg(c, 1), arg(c, 3)); const Mat m = gfx_mat(P(Gfx, 2)); Rgn a = { 0 }, b = { 0 }; node_rgn(REG(0)->n, &m, &a); node_rgn(REG(1)->n, &m, &b); *P(i32, 3) = rgn_same(&a, &b); rgn_free(&a); rgn_free(&b); return Ok; }
-static bool rgn_hit(const Rgn *g, double x, double y) { for (int i = 0; i < g->n; i++) if (x >= g->r[i].l && x < g->r[i].r && y >= g->r[i].t && y < g->r[i].b) return true; return false; }
 GI(IsVisibleRegionPoint) { NEED(arg(c, 0), arg(c, 4)); const Mat m = gfx_mat(P(Gfx, 3)); const V2 v = at(&m, V(1), V(2)); Rgn g = { 0 }; node_rgn(REG(0)->n, &m, &g); *P(i32, 4) = rgn_hit(&g, v.x, v.y); rgn_free(&g); return Ok; }
 GI(IsVisibleRegionRect) { NEED(arg(c, 0), arg(c, 6)); const Mat m = gfx_mat(P(Gfx, 5)); Rgn g = { 0 }, h = { 0 }; node_rgn(REG(0)->n, &m, &g); Node *n = rect_node((RF){ (float)V(1), (float)V(2), (float)V(3), (float)V(4) }); node_rgn(n, &m, &h); rgn_and(&g, &h); *P(i32, 6) = g.n > 0; rgn_free(&g); rgn_free(&h); node_free(n); return Ok; }
 G(GetRegionScansCount) { NEED(arg(c, 0), arg(c, 1), arg(c, 2)); Rgn g = { 0 }; node_rgn(REG(0)->n, MAT(2), &g); *P(u32, 1) = (u32)g.n; rgn_free(&g); return Ok; }
@@ -855,21 +877,22 @@ static Gfx *gfx_new(u64 hdc, Img *m) { Gfx *g = zalloc(sizeof *g); if (!g) retur
 G(CreateFromHDC) { NEED(arg(c, 1)); Rect r; if (!arg(c, 0)) return NoMemory; if (!gdi_dc_box(arg(c, 0), &r)) return NoMemory; return (*P(Gfx *, 1) = gfx_new(arg(c, 0), NULL)) ? Ok : NoMemory; }
 G(CreateFromHDC2) { NEED(arg(c, 2)); if (!arg(c, 0)) return NoMemory; return (*P(Gfx *, 2) = gfx_new(arg(c, 0), NULL)) ? Ok : NoMemory; }
 G(CreateFromHWND) { NEED(arg(c, 1)); const u64 a = arg(c, 0), h = guest_call(c, api_address("user32", "GetDC"), 1, &a); if (!h) return NoMemory; Gfx *g = gfx_new(h, NULL); if (!g) return NoMemory; g->owndc = true; *P(Gfx *, 1) = g; return Ok; }
-static void state_drop(State *s) { rgn_free(&s->clip); }
-G(DeleteGraphics) { NEED(arg(c, 0)); Gfx *g = GR; if (g->tag != TAG_GFX) return BadParam; if (g->owndc) { const u64 a[2] = { 0, g->hdc }; guest_call(c, api_address("user32", "ReleaseDC"), 2, a); } while (g->s.up) { State *u = g->s.up; state_drop(&g->s); g->s = *u; free(u); } state_drop(&g->s); surf_unref(g->lentsurf); if (g->img && g->img->gfx == g) g->img->gfx = NULL; g->tag = 0; free(g); return Ok; }
+static void state_drop(State *s) { rgn_free(&s->clip); rgn_free(&s->limit); }
+G(DeleteGraphics) { NEED(arg(c, 0)); Gfx *g = GR; if (g->tag != TAG_GFX) return BadParam; if (g->owndc) { const u64 a[2] = { 0, g->hdc }; guest_call(c, api_address("user32", "ReleaseDC"), 2, a); } while (g->s.up) { State *u = g->s.up; state_drop(&g->s); g->s = *u; free(u); } state_drop(&g->s); if (g->memdc) { guest_call(c, api_address("gdi32", "DeleteDC"), 1, &g->memdc); guest_call(c, api_address("gdi32", "DeleteObject"), 1, &g->membmp); } surf_unref(g->lentsurf); if (g->img && g->img->gfx == g) g->img->gfx = NULL; g->tag = 0; free(g); return Ok; }
 G(GetImageGraphicsContext) { Img *m = image(arg(c, 0)); NEED(m != NULL, arg(c, 1)); if (m->type != 1 || m->fmt & 0x10000) return NoMemory; Gfx *g = gfx_new(0, m); if (!g) return NoMemory; *P(Gfx *, 1) = g; return Ok; }
 G(Flush) { NEED(arg(c, 0)); return Ok; }
 G(GetDC) { // ảnh: cho mượn một DC có bản sao, trả thì chép ngược lại
     NEED(arg(c, 0), arg(c, 1)); Gfx *g = GR; if (g->lent) return Busy; if (!g->img) { *P(u64, 1) = g->lent = g->hdc; return Ok; }
-    Img *m = g->img; Surf *s = surf_new(m->w, m->h); const u64 z = 0, dc = guest_call(c, api_address("gdi32", "CreateCompatibleDC"), 1, &z); if (!s || !dc) return NoMemory;
+    Img *m = g->img; if (!g->memdc) { Surf *n = surf_new(m->w, m->h); const u64 z = 0, h = guest_call(c, api_address("gdi32", "CreateCompatibleDC"), 1, &z); if (!n || !h) return NoMemory; g->lentsurf = surf_ref(n); g->memdc = h; g->membmp = gdi_bitmap_of(n); gdi_select(h, g->membmp); }
+    Surf *s = g->lentsurf; const u64 dc = g->memdc; guest_call(c, api_address("gdi32", "SaveDC"), 1, &dc); // trả DC thì mọi lựa chọn trên nó trở về như lúc mượn
     for (int y = 0; y < m->h; y++) { u32 *d = (u32 *)(void *)(s->top + (ptrdiff_t)y * s->pitch); row_get(m->fmt, img_line(m, y), 0, m->w, m->pal, d); for (int x = 0; x < m->w; x++) d[x] = premul(d[x]); }
-    g->lentsurf = surf_ref(s); const u64 bmp = gdi_bitmap_of(s); gdi_select(dc, bmp); g->lent = dc; *P(u64, 1) = dc; return Ok;
+    g->lent = dc; *P(u64, 1) = dc; return Ok;
 }
 G(ReleaseDC) {
     NEED(arg(c, 0)); Gfx *g = GR; if (!g->lent || g->lent != arg(c, 1)) return BadParam; if (!g->img) { g->lent = 0; return Ok; }
-    Img *m = g->img; const Surf *s = g->lentsurf; u32 *t = malloc((size_t)m->w * 4), *o = malloc((size_t)m->w * 4); const u64 z = 0; (void)z;
+    Img *m = g->img; const Surf *s = g->lentsurf; u32 *t = malloc((size_t)m->w * 4), *o = malloc((size_t)m->w * 4);
     for (int y = 0; t && o && y < m->h; y++) { const u32 *d = (const u32 *)(const void *)(s->top + (ptrdiff_t)y * s->pitch); row_get(m->fmt, img_line(m, y), 0, m->w, m->pal, o); bool any = false; for (int x = 0; x < m->w; x++) { const u32 p = premul(o[x]); if (d[x] != p) { any = true; o[x] = (d[x] & 0xffffff) != (p & 0xffffff) && !(d[x] >> 24) ? d[x] | 0xff000000 : unmul(d[x]); } } if (any) row_put(m->fmt, img_line(m, y), 0, m->w, m->pal, m->npal, o); } // GDI không ghi alpha: điểm nó vừa vẽ coi như đục
-    free(t); free(o); const u64 dc = g->lent, old = 0; (void)old; guest_call(c, api_address("gdi32", "DeleteDC"), 1, &dc); surf_unref(g->lentsurf); g->lentsurf = NULL; g->lent = 0; return Ok;
+    free(t); free(o); const u64 back[2] = { g->lent, 1 }; guest_call(c, api_address("gdi32", "RestoreDC"), 2, back); g->lent = 0; return Ok;
 }
 #undef FIELD
 #define FIELD(S, Gt, T, f, ok) G(S) { NEED(arg(c, 0)); if (!(ok)) return BadParam; GR->s.f = (T)U32(1); return Ok; } G(Gt) { NEED(arg(c, 0)); OUT(T, 1, GR->s.f); }
@@ -898,11 +921,12 @@ G(GetDpiY) { NEED(arg(c, 0)); OUT(float, 1, GR->dy); }
 GI(TransformPoints) { NEED(arg(c, 0), arg(c, 3)); if (U32(1) > 2 || U32(2) > 2 || I32(4) <= 0) return BadParam; const Gfx *g = GR; Mat to[3]; to[0] = device(g); to[1] = mul(m_scale(unit_px(g, g->s.unit, false) * g->s.scale, unit_px(g, g->s.unit, true) * g->s.scale), g->s.base); to[2] = ident; Mat inv; if (!invert(to[U32(1)], &inv)) return GenericError; const Mat m = mul(to[U32(2)], inv); return map_points(&m, arg(c, 3), I32(4), ints, false); }
 G(GetNearestColor) { NEED(arg(c, 0), arg(c, 1)); if (GR->img && !GR->img->npal && GR->img->fmt == F16_565) { u16 t; row_put(F16_565, (u8 *)&t, 0, 1, NULL, 0, P(u32, 1)); row_get(F16_565, (u8 *)&t, 0, 1, NULL, P(u32, 1)); } return Ok; }
 G(CreateHalftonePalette) { return guest_call(c, api_address("gdi32", "CreateHalftonePalette"), 1, (u64[]){ 0 }); }
-static u32 state_push(Gfx *g) { State *u = malloc(sizeof *u); if (!u) return 0; *u = g->s; g->s.up = u; g->s.id = g->next++; g->s.clip = (Rgn){ 0 }; rgn_copy(&g->s.clip, &u->clip); return g->s.id; }
+static u32 state_push(Gfx *g) { State *u = malloc(sizeof *u); if (!u) return 0; *u = g->s; g->s.up = u; g->s.id = g->next++; g->s.clip = g->s.limit = (Rgn){ 0 }; rgn_copy(&g->s.clip, &u->clip); rgn_copy(&g->s.limit, &u->limit); return g->s.id; }
 static void state_pop(Gfx *g, u32 id) { const State *s = &g->s; while (s && s->id != id) s = s->up; if (!s || !id) return; for (;;) { const bool hit = g->s.id == id; State *u = g->s.up; state_drop(&g->s); g->s = *u; free(u); if (hit) break; } }
 G(SaveGraphics) { NEED(arg(c, 0), arg(c, 1)); return (*P(u32, 1) = state_push(GR)) ? Ok : NoMemory; }
 G(RestoreGraphics) { NEED(arg(c, 0)); state_pop(GR, U32(1)); return Ok; }
-static u64 box_begin(Gfx *g, const RF *d, const RF *s, int unit, u32 *id) { if (!id) return BadParam; const Mat m = device(g); if (!(*id = state_push(g))) return NoMemory; Mat k = ident; if (d && s) { const double q = unit_px(g, unit, false); if (s->w == 0 || s->h == 0) return BadParam; k = mul(m_move(-s->x * q, -s->y * q), mul(m_scale(d->w / (s->w * q), d->h / (s->h * q)), m_move(d->x, d->y))); } g->s.base = mul(k, m); g->s.world = ident; g->s.unit = 1; g->s.scale = 1; g->s.comp = 0; g->s.smooth = 0; g->s.interp = 3; return Ok; }
+static u64 box_begin(Gfx *g, const RF *d, const RF *s, int unit, u32 *id) { if (!id || unit < 2 || unit > 6 || (s && (s->w == 0 || s->h == 0))) return BadParam; const Mat m = device(g); if (!(*id = state_push(g))) return NoMemory; Mat k = ident; if (d && s) { const double q = unit_px(g, unit, false); k = mul(m_move(-s->x * q, -s->y * q), mul(m_scale(d->w / (s->w * q), d->h / (s->h * q)), m_move(d->x, d->y))); } g->s.base = mul(k, m); g->s.world = ident; g->s.unit = 1; g->s.scale = 1; g->s.comp = g->s.compq = g->s.smooth = g->s.offset = g->s.hint = 0; g->s.interp = 3; g->s.contrast = 4;
+    if (g->s.clipped) { if (g->s.lim) rgn_and(&g->s.limit, &g->s.clip); else rgn_copy(&g->s.limit, &g->s.clip); g->s.lim = true; g->s.clipped = false; g->s.clip.n = 0; } return Ok; }
 GI(BeginContainer) { NEED(arg(c, 0), arg(c, 1), arg(c, 2)); const RF d = rect_at(arg(c, 1), 0, ints), s = rect_at(arg(c, 2), 0, ints); return box_begin(GR, &d, &s, I32(3), P(u32, 4)); }
 G(BeginContainer2) { NEED(arg(c, 0)); return box_begin(GR, NULL, NULL, 2, P(u32, 1)); }
 G(EndContainer) { NEED(arg(c, 0)); state_pop(GR, U32(1)); return Ok; }
@@ -916,13 +940,13 @@ G(SetClipHrgn) { NEED(arg(c, 0)); Rgn g = { 0 }; if (!gdi_rgn_copy(arg(c, 1), &g
 G(ResetClip) { NEED(arg(c, 0)); GR->s.clipped = false; GR->s.clip.n = 0; return Ok; }
 GI(TranslateClip) { NEED(arg(c, 0)); if (GR->s.clipped) { const Mat m = device(GR); rgn_offset(&GR->s.clip, (int)lround(V(1) * m.m[0] + V(2) * m.m[2]), (int)lround(V(1) * m.m[1] + V(2) * m.m[3])); } return Ok; }
 G(GetClip) { NEED(arg(c, 0), arg(c, 1)); Mat i; Region *r = REG(1); node_free(r->n); if (!GR->s.clipped) r->n = node_new(0); else { const bool ok = invert(device(GR), &i); r->n = node_from_rgn(&GR->s.clip, ok ? &i : NULL); } return Ok; }
-static RF box_world(const Gfx *g, Rect b) { Mat i; if (!invert(device(g), &i)) return (RF){ 0, 0, 0, 0 }; const V2 v[4] = { at(&i, b.l, b.t), at(&i, b.r, b.t), at(&i, b.r, b.b), at(&i, b.l, b.b) }; double e[4] = { v[0].x, v[0].y, v[0].x, v[0].y }; for (int k = 1; k < 4; k++) e[0] = MIN(e[0], v[k].x), e[1] = MIN(e[1], v[k].y), e[2] = MAX(e[2], v[k].x), e[3] = MAX(e[3], v[k].y); return (RF){ (float)e[0], (float)e[1], (float)(e[2] - e[0]), (float)(e[3] - e[1]) }; }
+static RF box_world(const Gfx *g, Rect b) { Mat i; if (!invert(device(g), &i)) return (RF){ 0, 0, 0, 0 }; return box_back(&i, b); }
 GI(GetClipBounds) { NEED(arg(c, 0), arg(c, 1)); rect_put(arg(c, 1), 0, GR->s.clipped ? box_world(GR, rgn_box(&GR->s.clip)) : box_world(GR, all_plane), ints); return Ok; }
 GI(GetVisibleClipBounds) { NEED(arg(c, 0), arg(c, 1)); rect_put(arg(c, 1), 0, box_world(GR, target_box(GR)), ints); return Ok; }
 G(IsClipEmpty) { NEED(arg(c, 0)); OUT(i32, 1, GR->s.clipped && !GR->s.clip.n); }
 G(IsVisibleClipEmpty) { NEED(arg(c, 0)); OUT(i32, 1, rect_empty(target_box(GR))); }
-GI(IsVisiblePoint) { NEED(arg(c, 0), arg(c, 3)); const Mat m = device(GR); const V2 v = at(&m, V(1), V(2)); const Rect b = target_box(GR); *P(i32, 3) = rect_has(b, (int)floor(v.x), (int)floor(v.y)) && (!GR->s.clipped || rgn_hit(&GR->s.clip, v.x, v.y)); return Ok; }
-GI(IsVisibleRect) { NEED(arg(c, 0), arg(c, 5)); const Mat m = device(GR); Node *n = rect_node((RF){ (float)V(1), (float)V(2), (float)V(3), (float)V(4) }); Rgn g = { 0 }; node_rgn(n, &m, &g); rgn_and_rect(&g, target_box(GR)); if (GR->s.clipped) rgn_and(&g, &GR->s.clip); *P(i32, 5) = g.n > 0; rgn_free(&g); node_free(n); return Ok; }
+GI(IsVisiblePoint) { NEED(arg(c, 0), arg(c, 3)); const Mat m = device(GR); const V2 v = at(&m, V(1), V(2)); const Rect b = target_box(GR); *P(i32, 3) = rect_has(b, (int)floor(v.x), (int)floor(v.y)) && (!GR->s.clipped || rgn_hit(&GR->s.clip, v.x, v.y)) && (!GR->s.lim || rgn_hit(&GR->s.limit, v.x, v.y)); return Ok; }
+GI(IsVisibleRect) { NEED(arg(c, 0), arg(c, 5)); const Mat m = device(GR); Node *n = rect_node((RF){ (float)V(1), (float)V(2), (float)V(3), (float)V(4) }); Rgn g = { 0 }; node_rgn(n, &m, &g); rgn_and_rect(&g, target_box(GR)); if (GR->s.clipped) rgn_and(&g, &GR->s.clip); if (GR->s.lim) rgn_and(&g, &GR->s.limit); *P(i32, 5) = g.n > 0; rgn_free(&g); node_free(n); return Ok; }
 
 // vẽ và tô
 G(GraphicsClear) { NEED(arg(c, 0)); Gfx *g = GR; const Mask m = { target_box(g), NULL }; if (rect_empty(m.box)) return Ok; const int was = g->s.comp; g->s.comp = 1; Paint p = { .solid = true, .color = U32(1) }; const u64 r = emit(g, &m, &p); g->s.comp = was; return r; }
@@ -938,7 +962,7 @@ SHAPE(Rectangle, 1, (path_rect(&p, V(2), V(3), V(4), V(5)), Ok))
 SHAPE(Rectangles, 1, add_rects(&p, arg(c, 2), I32(3), ints))
 SHAPE(Ellipse, 1, (path_oval(&p, V(2), V(3), V(4), V(5)), Ok))
 SHAPE(Pie, 1, (path_pie(&p, V(2), V(3), V(4), V(5), R(6), R(7)), Ok))
-SHAPE(Polygon, 1, add_polygon(&p, arg(c, 2), I32(3), ints))
+SHAPE(Polygon, 1, add_polygon(&p, arg(c, 2), I32(3), ints, 2))
 SHAPE(Curve, 1, add_curve(&p, arg(c, 2), I32(3), ints, 0, I32(3) - 1, .5, false))
 SHAPE(Curve2, 1, add_curve(&p, arg(c, 2), I32(3), ints, 0, I32(3) - 1, R(4), false))
 SHAPE(Curve3, 1, add_curve(&p, arg(c, 2), I32(3), ints, I32(4), I32(5), R(6), false))
@@ -947,8 +971,8 @@ SHAPE(ClosedCurve2, 1, add_curve(&p, arg(c, 2), I32(3), ints, 0, I32(3), R(4), t
 G(DrawPath) { NEED(arg(c, 0), arg(c, 1), arg(c, 2)); return draw_path(GR, P(Pen, 1), PATH(2)); }
 SOLID(Rectangle, 1, 0, (path_rect(&p, V(2), V(3), V(4), V(5)), Ok))
 SOLID(Rectangles, 1, 1, add_rects(&p, arg(c, 2), I32(3), ints))
-SOLID(Polygon, 1, I32(4), add_polygon(&p, arg(c, 2), I32(3), ints))
-SOLID(Polygon2, 1, 0, add_polygon(&p, arg(c, 2), I32(3), ints))
+SOLID(Polygon, 1, I32(4), add_polygon(&p, arg(c, 2), I32(3), ints, 2))
+SOLID(Polygon2, 1, 0, add_polygon(&p, arg(c, 2), I32(3), ints, 2))
 SOLID(Ellipse, 1, 0, (path_oval(&p, V(2), V(3), V(4), V(5)), Ok))
 SOLID(Pie, 1, 0, (path_pie(&p, V(2), V(3), V(4), V(5), R(6), R(7)), Ok))
 SOLID(ClosedCurve, 1, 0, add_curve(&p, arg(c, 2), I32(3), ints, 0, I32(3), .5, true))
@@ -982,7 +1006,7 @@ static Img *shrink(const Paint *p, double kx, double ky, int *ow, int *oh) { // 
     *ow = w; *oh = h; return o;
 }
 static u64 image_draw(Gfx *g, const Img *m, const PF q[3], RF s, int unit, const Attr *at_) { // q: trên trái, trên phải, dưới trái theo hệ thế giới
-    if (!m) return BadParam; if (m->type == 2) return meta_draw(g, m, q); if (unit != 2 && unit != 0 && unit != 1) { const double k = unit_px(g, unit, false), l = unit_px(g, unit, true); s.x *= (float)k; s.w *= (float)k; s.y *= (float)l; s.h *= (float)l; }
+    if (!m) return BadParam; for (int i = 0; i < 3; i++) if (!(fabsf(q[i].x) < 0x1p30f && fabsf(q[i].y) < 0x1p30f)) return Overflow; if (m->type == 2) return meta_draw(g, m, q); if (unit != 2) return unit > 2 && unit <= 6 ? NotImpl : BadParam; // GDI+ chỉ nhận vùng nguồn tính bằng điểm ảnh
     if (s.w == 0 || s.h == 0) return Ok;
     Mat t, d = device(g); PF e[3] = { q[0], q[1], q[2] }; if (s.w < 0) s.x += s.w, s.w = -s.w, e[0] = q[1], e[1] = q[0], e[2] = (PF){ q[2].x + q[1].x - q[0].x, q[2].y + q[1].y - q[0].y }; if (s.h < 0) { const PF a = e[0], b = e[1], z = e[2]; s.y += s.h; s.h = -s.h; e[0] = z; e[1] = (PF){ z.x + b.x - a.x, z.y + b.y - a.y }; e[2] = a; }
     const int x0 = (int)floorf(s.x + 1e-3f), y0 = (int)floorf(s.y + 1e-3f), x1 = (int)ceilf(s.x + s.w - 1e-3f), y1 = (int)ceilf(s.y + s.h - 1e-3f); if ((i64)(x1 - x0) * (y1 - y0) > 1 << 28 || x1 <= x0 || y1 <= y0) return BadParam;
@@ -1006,7 +1030,7 @@ GI(DrawImageRect) { IMG_; return image_rect(GR, m, V(2), V(3), V(4), V(5), whole
 GI(DrawImagePoints) { IMG_; if (I32(3) != 3) return I32(3) == 4 ? NotImpl : BadParam; PF *q = points(arg(c, 2), 3, ints); if (!q) return BadParam; const u64 r = image_draw(GR, m, q, whole(m), 2, NULL); free(q); return r; }
 GI(DrawImagePointRect) { IMG_; const RF s = { (float)V(4), (float)V(5), (float)V(6), (float)V(7) }; const double k = unit_px(GR, 4, false) / MAX(m->dx, 1) / unit_px(GR, GR->s.unit, false); return image_rect(GR, m, V(2), V(3), s.w * k, s.h * k, s, I32(8), NULL); }
 GI(DrawImageRectRect) { IMG_; return image_rect(GR, m, V(2), V(3), V(4), V(5), (RF){ (float)V(6), (float)V(7), (float)V(8), (float)V(9) }, I32(10), P(Attr, 11)); }
-GI(DrawImagePointsRect) { IMG_; if (I32(3) != 3) return NotImpl; PF *q = points(arg(c, 2), 3, ints); if (!q) return BadParam; const u64 r = image_draw(GR, m, q, (RF){ (float)V(4), (float)V(5), (float)V(6), (float)V(7) }, I32(8), P(Attr, 9)); free(q); return r; }
+GI(DrawImagePointsRect) { IMG_; if (I32(3) != 3) return I32(3) == 4 ? NotImpl : BadParam; PF *q = points(arg(c, 2), 3, ints); if (!q) return BadParam; const u64 r = image_draw(GR, m, q, (RF){ (float)V(4), (float)V(5), (float)V(6), (float)V(7) }, I32(8), P(Attr, 9)); free(q); return r; }
 G(DrawImageFX) { IMG_; const RF s = arg(c, 2) ? *P(RF, 2) : whole(m); PF q[3] = { { s.x, s.y }, { s.x + s.w, s.y }, { s.x, s.y + s.h } }; if (arg(c, 3)) for (int i = 0; i < 3; i++) { const V2 v = at(MAT(3), q[i].x, q[i].y); q[i] = (PF){ (float)v.x, (float)v.y }; } if (arg(c, 4)) return NotImpl; return image_draw(GR, m, q, s, I32(6), P(Attr, 5)); }
 G(CreateCachedBitmap) { const Img *m = image(arg(c, 0)); NEED(m != NULL, arg(c, 2)); return (*P(Img *, 2) = img_convert(m, 0, 0, m->w, m->h, F32ARGB)) ? Ok : NoMemory; }
 G(DeleteCachedBitmap) { NEED(arg(c, 0)); img_free(P(Img, 0)); return Ok; }
@@ -1017,7 +1041,7 @@ static u8 *file_all(const u16 *name, u64 *n) { char w[4096], h[4096]; struct sta
 static u8 *stream_all(void *s, u64 *n) { u8 *b = NULL; u64 at_ = 0, cap = 0; const u64 seek[3] = { 0, 0, 0 }; com_call(s, 5, 3, seek); for (;;) { if (at_ + 65536 > cap) { cap = cap * 2 + 65536 * 2; u8 *p = realloc(b, cap); if (!p) break; b = p; } u32 got = 0; const u64 a[3] = { (u64)b + at_, 65536, (u64)&got }; const u32 e = com_call(s, 3, 3, a); at_ += got; if ((e && e != 1) || !got || at_ > 1u << 30) break; } *n = at_; return b; }
 static u64 load_file(const u16 *name, Img **o) { if (!name || !o) return BadParam; u64 n = 0; u8 *b = file_all(name, &n); if (!b) return NoFile; const u64 r = img_load(b, n, o); free(b); return r; }
 static u64 load_stream(void *s, Img **o) { if (!s || !o) return BadParam; u64 n = 0; u8 *b = stream_all(s, &n); if (!b) return NoMemory; const u64 r = img_load(b, n, o); free(b); return r == UnknownFormat ? BadParam : r; }
-G(LoadImageFromFile) { return load_file(P(u16, 0), P(Img *, 1)); }
+G(LoadImageFromFile) { const u64 r = load_file(P(u16, 0), P(Img *, 1)); return r == UnknownFormat ? NoMemory : r; } // GDI+ báo OutOfMemory cho tệp không phải ảnh
 #define g_LoadImageFromFileICM g_LoadImageFromFile
 #define g_LoadImageFromStreamICM g_LoadImageFromStream
 #define g_CreateBitmapFromFileICM g_CreateBitmapFromFile
@@ -1053,7 +1077,7 @@ G(GetImageHeight) { IM0; OUT(u32, 1, m->h); }
 G(GetImageHorizontalResolution) { IM0; OUT(float, 1, m->dx); }
 G(GetImageVerticalResolution) { IM0; OUT(float, 1, m->dy); }
 G(GetImageFlags) { IM0; OUT(u32, 1, m->flags); }
-static Guid kind_guid(int k, const Img *m) { static const u8 last[7] = { 0xaa, 0xab, 0xaf, 0xae, 0xb0, 0xb1, 0xb5 }; return (Guid){ 0xb96b3c00u | (m && m->type == 2 ? m->wmf ? 0xadu : 0xacu : last[k]), 0x0728, 0x11d3, { 0x9d, 0x7b, 0, 0, 0xf8, 0x1e, 0xf3, 0x2e } }; }
+static Guid kind_guid(int k, const Img *m) { static const u8 last[7] = { 0xaa, 0xab, 0xaf, 0xae, 0xb0, 0xb1, 0xb5 }; return (Guid){ 0xb96b3c00u | (k == 100 ? 0xacu : k == 101 ? 0xadu : m && m->type == 2 ? m->wmf ? 0xadu : 0xacu : last[k]), 0x0728, 0x11d3, { 0x9d, 0x7b, 0, 0, 0xf8, 0x1e, 0xf3, 0x2e } }; }
 G(GetImageRawFormat) { IM0; NEED(arg(c, 1)); *P(Guid, 1) = kind_guid(m->kind, m); return Ok; }
 G(GetImagePixelFormat) { IM0; OUT(u32, 1, m->fmt); }
 G(GetImagePaletteSize) { IM0; OUT(i32, 1, m->npal ? 8 + m->npal * 4 : 12); }
@@ -1091,7 +1115,7 @@ static const Guid dim_time = { 0x6aedbd6d, 0x3fb5, 0x418a, { 0x83, 0xa6, 0x7f, 0
 G(ImageGetFrameDimensionsCount) { IM0; OUT(u32, 1, 1); }
 G(ImageGetFrameDimensionsList) { IM0; NEED(arg(c, 1)); if (U32(2) < 1) return BadParam; *P(Guid, 1) = m->kind == IMG_GIF ? dim_time : dim_page; return Ok; }
 G(ImageGetFrameCount) { IM0; NEED(arg(c, 1)); if (!guid_eq(P(Guid, 1), &dim_time) && !guid_eq(P(Guid, 1), &dim_page)) return Win32Error; OUT(u32, 2, m->frames); }
-G(ImageSelectActiveFrame) { IM0; const int k = I32(2); if (k < 0 || k >= m->frames) return Win32Error; if (!m->file || k == m->frame) return Ok; ImgRaw r; if (!img_decode(m->file, m->filen, k, &r)) return Win32Error; const int n = m->frames; Img t = { 0 }; img_take(&t, &r); if (!t.scan) return NoMemory; if (m->own) free(m->scan); m->scan = t.scan; m->own = true; m->stride = t.stride; m->w = t.w; m->h = t.h; m->fmt = t.fmt; memcpy(m->pal, t.pal, sizeof m->pal); m->npal = t.npal; m->frames = n; m->frame = k; for (int i = 0; i < t.nprops; i++) free(t.props[i].data); free(t.props); return Ok; }
+G(ImageSelectActiveFrame) { IM0; const int k = I32(2); if (k < 0 || k >= m->frames) return Win32Error; if (!m->file || k == m->frame) return Ok; ImgRaw r; if (m->kind == IMG_ICO) { u64 l; u8 *b = ico_pick(m->file, m->filen, k, &l); const bool ok = b && img_decode(b, l, 0, &r); free(b); if (!ok) return Win32Error; } else if (!img_decode(m->file, m->filen, k, &r)) return Win32Error; const int n = m->frames; Img t = { 0 }; img_take(&t, &r); if (!t.scan) return NoMemory; if (m->own) free(m->scan); m->scan = t.scan; m->own = true; m->stride = t.stride; m->w = t.w; m->h = t.h; m->fmt = t.fmt; memcpy(m->pal, t.pal, sizeof m->pal); m->npal = t.npal; m->frames = n; m->frame = k; for (int i = 0; i < t.nprops; i++) free(t.props[i].data); free(t.props); return Ok; }
 G(ImageForceValidation) { IM0; return Ok; }
 G(ImageSetAbort) { return Ok; }
 #define g_FindFirstImageItem g_nyi
@@ -1107,26 +1131,35 @@ G(GetPropertySize) { IM0; NEED(arg(c, 1), arg(c, 2)); u32 n = (u32)(m->nprops * 
 G(GetAllPropertyItems) { IM0; NEED(arg(c, 3)); if (U32(2) != (u32)m->nprops) return BadParam; PropItem *o = P(PropItem, 3); u8 *d = (u8 *)(o + m->nprops); for (int i = 0; i < m->nprops; i++) { const struct Prop *p = &m->props[i]; o[i] = (PropItem){ p->id, p->len, p->type, { 0 }, (u64)d }; memcpy(d, p->data, p->len); d += p->len; } return Ok; }
 G(SetPropertyItem) { IM0; NEED(arg(c, 1)); const PropItem *p = P(PropItem, 1); prop_set(m, p->id, p->type, (void *)p->value, p->len); return Ok; }
 G(RemovePropertyItem) { IM0; for (int i = 0; i < m->nprops; i++) if (m->props[i].id == U32(1)) { free(m->props[i].data); memmove(m->props + i, m->props + i + 1, (size_t)(m->nprops - i - 1) * sizeof *m->props); m->nprops--; return Ok; } return NoProperty; }
-static const struct { u32 id; int kind; const char *name, *desc, *ext, *mime, *sig; u32 sn; } codecs[] = {
-    { 0x557cf400, IMG_BMP, "Built-in BMP Codec", "BMP", "*.BMP;*.DIB;*.RLE", "image/bmp", "BM", 2 }, { 0x557cf401, IMG_JPEG, "Built-in JPEG Codec", "JPEG", "*.JPG;*.JPEG;*.JPE;*.JFIF", "image/jpeg", "\xff\xd8", 2 }, { 0x557cf402, IMG_GIF, "Built-in GIF Codec", "GIF", "*.GIF", "image/gif", "GIF8", 4 },
-    { 0x557cf405, IMG_TIFF, "Built-in TIFF Codec", "TIFF", "*.TIF;*.TIFF", "image/tiff", "II", 2 }, { 0x557cf406, IMG_PNG, "Built-in PNG Codec", "PNG", "*.PNG", "image/png", "\x89PNG\r\n\x1a\n", 8 }, { 0x557cf407, IMG_ICO, "Built-in ICO Codec", "ICO", "*.ICO", "image/x-icon", "\0\0\1\0", 4 } };
+enum { IMG_EMF = 100, IMG_WMF, DECODERS = 8, ENCODERS = 5 };
+static int codec_nth(int i, bool enc) { return enc && i > 2 ? i + 2 : i; } // bộ ghi không có EMF, WMF, ICO
+static const struct { u32 id; int kind; const char *name, *desc, *ext, *mime, *sig; u32 sn, sigs; } codecs[] = { // sigs: số mẫu nhận dạng nối nhau trong sig
+    { 0x557cf400, IMG_BMP, "Built-in BMP Codec", "BMP", "*.BMP;*.DIB;*.RLE", "image/bmp", "BM", 2, 1 }, { 0x557cf401, IMG_JPEG, "Built-in JPEG Codec", "JPEG", "*.JPG;*.JPEG;*.JPE;*.JFIF", "image/jpeg", "\xff\xd8", 2, 1 }, { 0x557cf402, IMG_GIF, "Built-in GIF Codec", "GIF", "*.GIF", "image/gif", "GIF89aGIF87a", 6, 2 },
+    { 0x557cf403, IMG_EMF, "Built-in EMF Codec", "EMF", "*.EMF", "image/x-emf", "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0 EMF", 44, 1 }, { 0x557cf404, IMG_WMF, "Built-in WMF Codec", "WMF", "*.WMF", "image/x-wmf", "\xd7\xcd\xc6\x9a", 4, 1 },
+    { 0x557cf405, IMG_TIFF, "Built-in TIFF Codec", "TIFF", "*.TIF;*.TIFF", "image/tiff", "IIMM", 2, 2 }, { 0x557cf406, IMG_PNG, "Built-in PNG Codec", "PNG", "*.PNG", "image/png", "\x89PNG\r\n\x1a\n", 8, 1 }, { 0x557cf407, IMG_ICO, "Built-in ICO Codec", "ICO", "*.ICO", "image/x-icon", "\0\0\1\0", 4, 1 } };
 typedef struct { Guid id, fmt; u64 text[5]; u32 flags, version, sigs, sig_size; u64 pattern, mask; } Codec;
 _Static_assert(sizeof(Codec) == 104, "ImageCodecInfo");
-static u32 codec_size(int n) { u32 k = (u32)(n * (int)sizeof(Codec)); for (int i = 0; i < n; i++) k += 2 * (u32)(strlen(codecs[i].name) + strlen(codecs[i].desc) + strlen(codecs[i].ext) + strlen(codecs[i].mime) + 4) + 2 * codecs[i].sn + 8; return (k + 7) & ~7u; }
-static u64 codec_list(int n, u32 cap, Codec *o, bool enc) {
-    if (!o || cap < codec_size(n)) return BadParam; u8 *d = (u8 *)(o + n);
-    for (int i = 0; i < n; i++) { Codec *k = &o[i]; *k = (Codec){ .id = { codecs[i].id, 0x1a04, 0x11d3, { 0x9a, 0x73, 0, 0, 0xf8, 0x1e, 0xf3, 0x2e } }, .fmt = kind_guid(codecs[i].kind, NULL), .flags = 0x10000u | 4 | (enc ? 1 : 2) | (codecs[i].kind == IMG_ICO ? 0 : 3), .version = 1, .sigs = 1, .sig_size = codecs[i].sn }; const char *t[5] = { codecs[i].name, NULL, codecs[i].desc, codecs[i].ext, codecs[i].mime }; for (int j = 0; j < 5; j++) if (t[j]) { const size_t l = strlen(t[j]) + 1; k->text[j] = (u64)d; a2w(t[j], -1, (u16 *)(void *)d, l); d += l * 2; } k->pattern = (u64)d; memcpy(d, codecs[i].sig, codecs[i].sn); d += codecs[i].sn; k->mask = (u64)d; memset(d, 255, codecs[i].sn); d += codecs[i].sn; d += (u64)d & 1; }
+static u32 codec_size(bool enc) { const int n = enc ? ENCODERS : DECODERS; u32 k = (u32)(n * (int)sizeof(Codec)); for (int j = 0; j < n; j++) { const int i = codec_nth(j, enc); k += 2 * (u32)(strlen(codecs[i].name) + strlen(codecs[i].desc) + strlen(codecs[i].ext) + strlen(codecs[i].mime) + 4) + 2 * codecs[i].sn * codecs[i].sigs + 8; } return (k + 7) & ~7u; }
+static u64 codec_list(u32 cap, Codec *o, bool enc) {
+    const int n = enc ? ENCODERS : DECODERS; if (!o || cap < codec_size(enc)) return BadParam; u8 *d = (u8 *)(o + n);
+    for (int j = 0; j < n; j++) {
+        const int i = codec_nth(j, enc); Codec *k = &o[j]; const bool two = i < 3 || (codecs[i].kind != IMG_ICO && codecs[i].kind < IMG_EMF); const u32 len = codecs[i].sn * codecs[i].sigs;
+        *k = (Codec){ .id = { codecs[i].id, 0x1a04, 0x11d3, { 0x9a, 0x73, 0, 0, 0xf8, 0x1e, 0xf3, 0x2e } }, .fmt = kind_guid(codecs[i].kind, NULL), .flags = 0x10000u | 4 | (enc ? 1 : 2) | (two ? 3 : 0), .version = 1, .sigs = codecs[i].sigs, .sig_size = codecs[i].sn };
+        const char *t[5] = { codecs[i].name, NULL, codecs[i].desc, codecs[i].ext, codecs[i].mime }; for (int q = 0; q < 5; q++) if (t[q]) { const size_t l = strlen(t[q]) + 1; k->text[q] = (u64)d; a2w(t[q], -1, (u16 *)(void *)d, l); d += l * 2; }
+        k->pattern = (u64)d; memcpy(d, codecs[i].sig, len); d += len; k->mask = (u64)d; memset(d, 255, len); if (codecs[i].kind == IMG_EMF) memset(d, 0, 40); d += len; d += (u64)d & 1;
+    }
     return Ok;
 }
-G(GetImageDecodersSize) { NEED(arg(c, 0), arg(c, 1)); *P(u32, 0) = 6; *P(u32, 1) = codec_size(6); return Ok; }
-G(GetImageEncodersSize) { NEED(arg(c, 0), arg(c, 1)); *P(u32, 0) = 5; *P(u32, 1) = codec_size(5); return Ok; }
-G(GetImageDecoders) { if (U32(0) != 6) return GenericError; return codec_list(6, U32(1), P(Codec, 2), false); }
-G(GetImageEncoders) { if (U32(0) != 5) return GenericError; return codec_list(5, U32(1), P(Codec, 2), true); }
+G(GetImageDecodersSize) { NEED(arg(c, 0), arg(c, 1)); *P(u32, 0) = DECODERS; *P(u32, 1) = codec_size(false); return Ok; }
+G(GetImageEncodersSize) { NEED(arg(c, 0), arg(c, 1)); *P(u32, 0) = ENCODERS; *P(u32, 1) = codec_size(true); return Ok; }
+G(GetImageDecoders) { if (U32(0) != DECODERS) return GenericError; return codec_list(U32(1), P(Codec, 2), false); }
+G(GetImageEncoders) { if (U32(0) != ENCODERS) return GenericError; return codec_list(U32(1), P(Codec, 2), true); }
 static u64 img_save(const Img *m, const Guid *id, const u8 *par, u8 **o, u64 *n) {
-    int kind = 0, q = 75; if (!m || !id) return BadParam; if (m->type != 1) return NotImpl; for (int i = 0; i < 5; i++) if (id->a == codecs[i].id) kind = codecs[i].kind; if (!kind) return UnknownFormat;
+    int kind = 0, q = 75; if (!m || !id) return BadParam; if (m->type != 1) return NotImpl; for (int i = 0; i < ENCODERS; i++) if (id->a == codecs[codec_nth(i, true)].id) kind = codecs[codec_nth(i, true)].kind; if (!kind) return UnknownFormat;
     if (par) { u32 k; memcpy(&k, par, 4); for (u32 i = 0; i < k && i < 16; i++) { const u8 *p = par + 8 + i * 32; u32 a, type; u64 v; memcpy(&a, p, 4); memcpy(&type, p + 20, 4); memcpy(&v, p + 24, 8); if (a == 0x1d5be4b5 && type == 4 && v) q = *(i32 *)v; } }
     u32 *t = malloc((size_t)m->w * (size_t)m->h * 4); if (!t) return NoMemory; for (int y = 0; y < m->h; y++) row_get(m->fmt, img_line(m, y), 0, m->w, m->pal, t + (size_t)y * (size_t)m->w);
-    bool alpha = m->fmt & 0x40000; if (m->fmt & 0x10000) for (int i = 0; i < m->npal; i++) alpha |= m->pal[i] >> 24 != 255; if (kind == IMG_BMP || kind == IMG_JPEG) { if (kind == IMG_JPEG && alpha) for (i64 i = 0; i < (i64)m->w * m->h; i++) t[i] = premul(t[i]); if (kind == IMG_BMP && m->fmt == F32RGB) alpha = true; }
+    bool alpha = m->fmt & 0x40000; if (m->fmt & 0x10000) for (int i = 0; i < m->npal; i++) alpha |= m->pal[i] >> 24 != 255; if (kind == IMG_BMP || kind == IMG_JPEG) { if (kind == IMG_JPEG && alpha) for (i64 i = 0; i < (i64)m->w * m->h; i++) t[i] = premul(t[i]); } if (m->fmt == F32RGB && kind != IMG_JPEG && kind != IMG_GIF) alpha = true; // ảnh 32 bit không alpha ghi ra 32 bit, mọi điểm đều đục
+   
     *o = img_encode(kind, t, m->w, m->h, q, alpha, m->dx, n); free(t); return *o ? Ok : NoMemory;
 }
 G(SaveImageToFile) { NEED(arg(c, 1)); u8 *b; u64 n; const u64 r = img_save(image(arg(c, 0)), P(Guid, 2), P(u8, 3), &b, &n); if (r) return r; char w[4096], h[4096]; w2a(P(u16, 1), -1, w, sizeof w); const int fd = path_host(w, h, sizeof h) ? open(h, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666) : -1; bool ok = fd >= 0; for (u64 k = 0; ok && k < n;) { const ssize_t z = write(fd, b + k, n - k); if (z <= 0) ok = false; else k += (u64)z; } if (fd >= 0) close(fd); free(b); return ok ? Ok : GenericError; }
@@ -1140,13 +1173,15 @@ G(BitmapGetHistogram) { IM0; const u32 f = U32(1), n = U32(2); static const u8 o
 
 // ======== ImageAttributes ========
 #define ATT P(Attr, 0)
-#define ADJ if (!arg(c, 0) || U32(1) > 5) return BadParam; Adjust *a = &ATT->a[U32(1)]; const bool on = U32(2) != 0; if (on) a->set = true
+#define ADJ if (!arg(c, 0) || U32(1) > 4) return BadParam; Adjust *a = &ATT->a[U32(1)]; const bool on = U32(2) != 0; if (on) a->set = true
 G(CreateImageAttributes) { NEED(arg(c, 0)); Attr *a = zalloc(sizeof *a); if (!a) return NoMemory; a->wrap = 4; *P(Attr *, 0) = a; return Ok; }
 G(DisposeImageAttributes) { NEED(arg(c, 0)); for (int i = 0; i < 6; i++) free(ATT->a[i].remap); free(ATT); return Ok; }
 G(CloneImageAttributes) { NEED(arg(c, 0), arg(c, 1)); Attr *a = malloc(sizeof *a); if (!a) return NoMemory; *a = *ATT; for (int i = 0; i < 6; i++) if (a->a[i].remap) { const size_t n = (size_t)a->a[i].nmap * 8; u32 (*m)[2] = malloc(n); if (m) memcpy(m, a->a[i].remap, n); else a->a[i].nmap = 0; a->a[i].remap = m; } *P(Attr *, 1) = a; return Ok; }
 G(ResetImageAttributes) { NEED(arg(c, 0)); if (U32(1) > 5) return BadParam; free(ATT->a[U32(1)].remap); ATT->a[U32(1)] = (Adjust){ 0 }; return Ok; }
 G(SetImageAttributesToIdentity) { return g_ResetImageAttributes(c); }
-G(SetImageAttributesColorMatrix) { ADJ; if (on && !arg(c, 3)) return BadParam; a->mat = on; if (on) memcpy(a->m, P(void, 3), 100); return Ok; }
+G(SetImageAttributesColorMatrix) { // (attr, loại, bật, ma trận, ma trận xám, cờ)
+    if (U32(2) && (!arg(c, 3) || U32(5) > 2 || (U32(5) == 2 && !arg(c, 4)))) return BadParam; ADJ; a->mat = on; if (on) { memcpy(a->m, P(void, 3), 100); a->gray = I32(5); if (a->gray == 2) memcpy(a->gm, P(void, 4), 100); } return Ok;
+}
 G(SetImageAttributesThreshold) { ADJ; a->thr = on; a->t = argf(c, 3); return Ok; }
 G(SetImageAttributesGamma) { ADJ; if (on && !(R(3) > 0)) return BadParam; a->gam = on; a->g = argf(c, 3); return Ok; }
 G(SetImageAttributesNoOp) { ADJ; a->noop = on; return Ok; }
@@ -1188,7 +1223,7 @@ G(GetFontSize) { NEED(arg(c, 0)); OUT(float, 1, FNT(0)->size); }
 G(GetFontUnit) { NEED(arg(c, 0)); OUT(i32, 1, FNT(0)->unit); }
 static double unit_dpi(int unit, double dpi) { return unit == 3 ? dpi / 72 : unit == 4 ? dpi : unit == 5 ? dpi / 300 : unit == 6 ? dpi / 25.4 : 1; }
 static double em_world(const Gfx *g, const GFont *f) { return f->unit == 0 ? f->size : f->size * unit_dpi(f->unit, g ? g->dy : 96) / (g ? unit_px(g, g->s.unit, true) * g->s.scale : 1); } // cỡ chữ theo đơn vị thế giới
-G(GetFontHeight) { NEED(arg(c, 0), arg(c, 2)); Face f; if (!face_of(FNT(0)->name, FNT(0)->style, &f)) return NoFamily; *P(float, 2) = (float)(em_world(P(Gfx, 1), FNT(0)) * f.line / f.upem); return Ok; }
+G(GetFontHeight) { NEED(arg(c, 0), arg(c, 2)); Face f; if (!face_of(FNT(0)->name, FNT(0)->style, &f)) return NoFamily; const Gfx *g = P(Gfx, 1); *P(float, 2) = (float)(em_world(g, FNT(0)) * (g ? g->s.scale : 1) * f.line / f.upem); return Ok; }
 G(GetFontHeightGivenDPI) { NEED(arg(c, 0), arg(c, 2)); Face f; if (!face_of(FNT(0)->name, FNT(0)->style, &f)) return NoFamily; *P(float, 2) = (float)(FNT(0)->size * unit_dpi(FNT(0)->unit, R(1)) * f.line / f.upem); return Ok; }
 static void log_of(const GFont *f, const Gfx *g, LogW *l) { memset(l, 0, sizeof *l); l->h = -(i32)lround(em_world(g, f) * (g ? unit_px(g, g->s.unit, true) * g->s.scale * m_size(&g->s.world) : 1)); l->weight = f->style & 1 ? 700 : 400; l->it = !!(f->style & 2); l->un = !!(f->style & 4); l->st = !!(f->style & 8); l->cs = 1; memcpy(l->face, f->name, 64); }
 G(GetLogFontW) { NEED(arg(c, 0), arg(c, 2)); log_of(FNT(0), P(Gfx, 1), P(LogW, 2)); return Ok; }
@@ -1248,7 +1283,7 @@ static u64 text_lay(const Gfx *g, const u16 *s, int len, const u16 *name, int st
     }
     if (from < t->n || !line || (len && line && s[len - 1] == '\n')) END_LINE(t->n);
     t->lines = line; int show = line;
-    if (tall > 0) { const int fit = f->flags & 0x2000 ? (int)floor(tall / t->height + 1e-3) : (int)ceil(tall / t->height - 1e-3); if (fit < show) show = f->flags & 0x2000 ? MAX(fit, 0) : MAX(fit, 1); }
+    if (tall > 0 && tall < t->height * (line + 1.)) { const int fit = f->flags & 0x2000 ? (int)floor(tall / t->height + 1e-3) : (int)ceil(tall / t->height - 1e-3); if (fit < show) show = f->flags & 0x2000 ? MAX(fit, 0) : MAX(fit, 1); }
     t->fitted = len; const bool cut = show < line || (!wrap && room > 0);
     if (cut && f->trim && show > 0) { // cắt bớt dòng cuối, thêm dấu ba chấm nếu được yêu cầu
         Line *l = &t->l[show - 1]; const bool more = show < line; double dots = 0; if (f->trim >= 3) { gfont_glyph(t->f.face, 0x2026, false, NULL, &dots, NULL); dots *= em; }
@@ -1292,7 +1327,9 @@ G(MeasureString) {
     *P(RF, 6) = o; if (P(i32, 7)) *P(i32, 7) = t.fitted; if (P(i32, 8)) *P(i32, 8) = t.lines; text_free(&t); return Ok;
 }
 G(MeasureCharacterRanges) {
-    NEED(arg(c, 0), arg(c, 1), arg(c, 3), arg(c, 4), arg(c, 5), arg(c, 7)); const Format *s = P(Format, 5); if (I32(6) < s->nrange) return BadParam; Text t; const GFont *f = FNT(3); const u64 r = text_lay(GR, P(u16, 1), I32(2), f->name, f->style, em_world(GR, f), *P(RF, 4), s, &t); if (r) return r; const Mat o = text_frame(&t);
+    NEED(arg(c, 0), arg(c, 1), arg(c, 3), arg(c, 4), arg(c, 5), arg(c, 7)); const Format *s = P(Format, 5); if (I32(6) < s->nrange) return BadParam; const int all = I32(2) < 0 ? (int)wlen(P(u16, 1)) : I32(2); for (int i = 0; i < s->nrange; i++) if ((i64)s->range[i][0] + s->range[i][1] > all) return BadParam;
+    if (P(RF, 4)->w < 0 || P(RF, 4)->h < 0) { for (int i = 0; i < s->nrange; i++) if (P(Region *, 7)[i]) { node_free(P(Region *, 7)[i]->n); P(Region *, 7)[i]->n = node_new(0); } return Ok; } // khung âm: vùng vô hạn
+    Text t; const GFont *f = FNT(3); const u64 r = text_lay(GR, P(u16, 1), I32(2), f->name, f->style, em_world(GR, f), *P(RF, 4), s, &t); if (r) return r; const Mat o = text_frame(&t);
     for (int i = 0; i < s->nrange; i++) { Region *q = P(Region *, 7)[i]; if (!q) continue; Path *p = path_new(1); if (!p) break; const int a = s->range[i][0], b = a + s->range[i][1]; for (int l = 0; l < t.lines; l++) { double x0 = 1e9, x1 = -1e9; for (int j = t.l[l].from; j < t.l[l].to; j++) if (t.k[j].src >= a && t.k[j].src < b) x0 = MIN(x0, t.k[j].x), x1 = MAX(x1, t.k[j].x + t.k[j].adv); if (x1 > x0) path_rect(p, t.l[l].x + x0, t.top + l * t.height, x1 - x0, t.height); } node_free(q->n); if (!p->n) { q->n = node_new(1); path_free(p); continue; } if (p->n == 4 && !t.vert) { q->n = rect_node((RF){ p->p[0].x, p->p[0].y, p->p[1].x - p->p[0].x, p->p[2].y - p->p[1].y }); path_free(p); } else if ((q->n = node_new(3))) q->n->path = p; node_map(q->n, &o); }
     text_free(&t); return Ok;
 }
@@ -1310,7 +1347,7 @@ G(CreateStreamOnFile) { NEED(arg(c, 0), arg(c, 2)); const u64 a[3] = { arg(c, 0)
 static u64 meta_wrap(u64 h, bool own, bool wmf, Rect b, Img **o) { (void)own; Img *m = zalloc(sizeof *m); if (!m) return NoMemory; m->tag = TAG_IMG; m->type = 2; m->meta = h; m->wmf = wmf; m->bounds = b; m->w = MAX(b.r - b.l, 1); m->h = MAX(b.b - b.t, 1); m->fmt = F32RGB; m->dx = m->dy = 96; m->frames = 1; *o = m; return Ok; }
 static bool emf_box(Cpu *c, u64 h, u32 *head) { const u64 a[3] = { h, 100, (u64)head }; return guest_call(c, api_address("gdi32", "GetEnhMetaFileHeader"), 3, a) != 0; }
 G(CreateMetafileFromEmf) { NEED(arg(c, 0), arg(c, 2)); u32 h[25] = { 0 }; if (!emf_box(c, arg(c, 0), h)) return GenericError; const i32 *b = (i32 *)h + 2; return meta_wrap(arg(c, 0), U32(1), false, (Rect){ b[0], b[1], b[2] + 1, b[3] + 1 }, P(Img *, 2)); }
-G(CreateMetafileFromFile) { Img *m = NULL; u64 r = load_file(P(u16, 0), &m); if (!r && m->type != 2) { img_free(m); r = GenericError; } if (!r) *P(Img *, 1) = m; return r; }
+G(CreateMetafileFromFile) { Img *m = NULL; u64 r = load_file(P(u16, 0), &m); if (!r && m->type != 2) { img_free(m); r = GenericError; } if (r == NoFile) r = GenericError; if (!r) *P(Img *, 1) = m; return r; }
 G(CreateMetafileFromStream) { Img *m = NULL; u64 r = load_stream(P(void, 0), &m); if (!r && m->type != 2) { img_free(m); r = GenericError; } if (!r) *P(Img *, 1) = m; return r; }
 G(GetHemfFromMetafile) { IM0; NEED(arg(c, 1)); if (m->type != 2 || m->wmf || !m->meta) return BadParam; *P(u64, 1) = m->meta; m->meta = 0; return Ok; }
 G(EmfToWmfBits) { return 0; }

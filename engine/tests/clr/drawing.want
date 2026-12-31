@@ -1,0 +1,31 @@
+dốc 0: 1 0 0 1 0 0
+dốc 22.5: 1.207 0.5 -0.5 1.207 4.686 -11.314
+dốc 45: 1 1 -1 1 16 -16
+dốc 90: 0 1 -1 0 32 0
+dốc 135: -1 1 -1 -1 48 16
+dốc 180: -1 0 0 -1 32 32
+dốc 270: 0 -1 1 0 0 32
+dốc 315: 1 -1 1 1 -16 16
+dốc co giãn: 1.183 0.176 -0.571 1.183 34.773 -28.764
+dốc hai điểm: 1 2.5 -0.69 0.276 112.069 -194.828 | 100 100 50 125
+chéo: True True True True
+Multiply thứ tự lạ: ArgumentException
+Rotate thứ tự lạ: ArgumentException
+bút không khả nghịch: ArgumentException
+cọ không khả nghịch: ArgumentException
+đa giác 2 điểm: ArgumentException
+nguồn tính bằng inch: NotImplementedException
+ma trận xám thiếu: ArgumentException
+chữ nhật rỗng: 0 4 FalseTrueFalse
+đảo: 0 3 3 163 0 129
+nét: 3 1 1 1
+cắt xoay: 0 -8 8 8 | 0 -8 8 8
+khung: True True 0 0 0 8 8
+cùng HDC: True
+Default: ffff8080
+SkipGrays: ff808080
+AltGrays: ff800080
+bộ giải mã: 8 bộ ghi: 5
+png: Format32bppArgb 255
+chiều cao chữ: True
+#thoát 0
