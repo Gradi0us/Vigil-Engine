@@ -163,6 +163,7 @@ engine/clr_exec.c
 engine/clr_gc.c
 engine/clr_ic_io.c
 engine/clr_ic_refl.c
+engine/clr_ic_perf.c
 engine/clr_ic_sys.c
 engine/clr_jit.c
 engine/clr_remote.c

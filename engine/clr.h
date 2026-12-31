@@ -310,7 +310,7 @@ Object *const_box(ClrThread *t, Image *im, u32 coded_parent, Class *as); // hằ
 
 // ---- InternalCall ----
 typedef struct { const char *name; ICall fn; } IcEnt;    // "Lớp::Tên" hoặc "Lớp::Tên(kiểu,kiểu)"
-extern const IcEnt ic_core[], ic_refl[], ic_io[], ic_globe[], ic_native[], ic_marshal[], ic_sys[], ic_emit[], ic_remote[], ic_domain[];
+extern const IcEnt ic_core[], ic_refl[], ic_io[], ic_globe[], ic_native[], ic_marshal[], ic_sys[], ic_emit[], ic_remote[], ic_domain[], ic_perf[];
 typedef struct Dom { struct Dom *next; int id; Object *ad, *setup; Array *data; char *name; bool dead, unloading; Class **k, **v; u32 n, mask; const char *dirs[8]; int ndirs; } Dom;
 extern bool px_dom; bool dom_neutral(Class *c); Class *dom_class(Dom *d, Class *c); int dom_cur(void); Object *dom_ad(ClrThread *t);
 static inline Class *dom_here(ClrThread *t, Class *c) { return unlikely(t && t->dom != NULL) && !c->shadow && dom_neutral(c) ? dom_class(t->dom, c) : c; }

@@ -696,13 +696,13 @@ static ICall ic_get(const char *s, size_t n) { for (u32 h = ichash(s, n); ictab[
 static ICall ic_find(const char *b);
 static const char *ov_cls[32]; static int ov_n;
 void clr_overrides(Class *c); void clr_overrides(Class *c) { // phương thức có mã IL nhưng bộ chạy làm thay: tên trong bảng bắt đầu bằng '+'
-    if (!ov_n) { const IcEnt *all[] = { ic_core, ic_refl, ic_io, ic_globe, ic_native, ic_marshal, ic_sys, ic_emit, ic_remote, ic_domain }; for (size_t i = 0; i < sizeof all / sizeof *all; i++) for (const IcEnt *e = all[i]; e->name; e++) if (*e->name == '+') { const char *q = strstr(e->name, "::"); const size_t n = (size_t)(q - e->name - 1); char b[200]; memcpy(b, e->name + 1, n); b[n] = 0; int k = 0; while (k < ov_n && strcmp(ov_cls[k], b)) k++; if (k == ov_n && ov_n < 32) ov_cls[ov_n++] = perm_str(b); } if (!ov_n) ov_n = 1, ov_cls[0] = ""; }
+    if (!ov_n) { const IcEnt *all[] = { ic_core, ic_refl, ic_io, ic_globe, ic_native, ic_marshal, ic_sys, ic_emit, ic_remote, ic_domain, ic_perf }; for (size_t i = 0; i < sizeof all / sizeof *all; i++) for (const IcEnt *e = all[i]; e->name; e++) if (*e->name == '+') { const char *q = strstr(e->name, "::"); const size_t n = (size_t)(q - e->name - 1); char b[200]; memcpy(b, e->name + 1, n); b[n] = 0; int k = 0; while (k < ov_n && strcmp(ov_cls[k], b)) k++; if (k == ov_n && ov_n < 32) ov_cls[ov_n++] = perm_str(b); } if (!ov_n) ov_n = 1, ov_cls[0] = ""; }
     if (c->nest) return; char b[300]; snprintf(b, sizeof b, "%s.%s", c->ns, c->name); int k = 0; while (k < ov_n && strcmp(ov_cls[k], b)) k++; if (k == ov_n) return;
     for (u32 i = 0; i < c->nmethods; i++) { char s[1024] = "+"; Method *m = &c->methods[i]; mth_signame(m, s + 1, sizeof s - 1); ICall f = ic_find(s); if (f) { m->is_icall = true; m->icall = f; } }
 }
 static ICall ic_find(const char *b) {
     static bool ready; LOCKED();
-    if (!ready) { const IcEnt *all[] = { ic_core, ic_refl, ic_io, ic_globe, ic_native, ic_marshal, ic_sys, ic_emit, ic_remote, ic_domain }; for (size_t i = 0; i < sizeof all / sizeof *all; i++) for (const IcEnt *e = all[i]; e->name; e++) { u32 h = ichash(e->name, strlen(e->name)); while (ictab[h].e) h = (h + 1) & 4095; ictab[h].e = e; } ready = true; }
+    if (!ready) { const IcEnt *all[] = { ic_core, ic_refl, ic_io, ic_globe, ic_native, ic_marshal, ic_sys, ic_emit, ic_remote, ic_domain, ic_perf }; for (size_t i = 0; i < sizeof all / sizeof *all; i++) for (const IcEnt *e = all[i]; e->name; e++) { u32 h = ichash(e->name, strlen(e->name)); while (ictab[h].e) h = (h + 1) & 4095; ictab[h].e = e; } ready = true; }
     UNLOCK();
     ICall f = ic_get(b, strlen(b)); if (!f) f = ic_get(b, (size_t)(strchr(b, '(') - b));
     return f;
