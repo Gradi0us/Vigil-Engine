@@ -44,7 +44,7 @@ class SettingsView(context: Context, internal val spec: SettingsSpec, internal v
     private var scroll: ScrollView? = null
     private var results = emptyList<Setting>()
     private var deviceCard: DeviceCard? = null
-    private val sides = mutableListOf<Sidebar>()
+    private val sides = mutableListOf<SectionEntry>()
     internal var titleChanged: (() -> Unit)? = null
     internal var install: MoiTruong.Job? = null
     internal val actions = SettingsActions(this)
@@ -76,7 +76,7 @@ class SettingsView(context: Context, internal val spec: SettingsSpec, internal v
         entries = column()
         navigation = sidebarScroll(entries)
         side.addView(navigation, LinearLayout.LayoutParams(MATCH, 0, 1f))
-        body.addView(side, px(Dim.SIDEBAR), MATCH)
+        body.addView(side, px(SettingsLayout.SIDEBAR), MATCH)
         body.addView(View(c).apply { setBackgroundColor(colors.line) }, maxOf(1, px(Dim.HAIRLINE)), MATCH)
         val right = column().apply { setBackgroundColor(colors.window) }
         toolbar = Toolbar(c).apply { setPadding(px(Dim.GAP), 0, px(Dim.GAP), 0) }
@@ -130,15 +130,15 @@ class SettingsView(context: Context, internal val spec: SettingsSpec, internal v
                 marginStart = px(Dim.ROW_PAD)
                 marginEnd = marginStart
             })
-            val side = Sidebar(c)
-            side.plain = false
-            side.setSurface(null)
-            side.setPadding(px(Dim.GAP), px(Dim.SPACE), px(Dim.GAP), px(Dim.SPACE))
-            side.items = list.map { it.item(Ui.dark(c)) }
-            side.selected = page.section.name
-            side.onSelect = { visit(Page(Section.valueOf(it))) }
-            sides.add(side)
-            entries.addView(side, MATCH, WRAP)
+            for (section in list) {
+                val entry = SectionEntry(c, section) { visit(Page(section)) }
+                entry.select(page.section)
+                sides.add(entry)
+                entries.addView(entry, LinearLayout.LayoutParams(MATCH, px(Dim.HIT)).apply {
+                    marginStart = px(Dim.GAP)
+                    marginEnd = marginStart
+                })
+            }
         }
     }
 
@@ -160,6 +160,8 @@ class SettingsView(context: Context, internal val spec: SettingsSpec, internal v
         }
         render(if (next.child != null) 1 else 0, target)
     }
+
+    internal fun openEngine() = visit(Page(Section.ENGINE))
 
     internal fun child(row: Setting) = visit(Page(row.section, row.id))
 
@@ -193,14 +195,24 @@ class SettingsView(context: Context, internal val spec: SettingsSpec, internal v
         toolbar.back = if (cursor > 0) ({ move(-1) }) else null
         toolbar.forward = if (cursor < history.lastIndex) ({ move(1) }) else null
         deviceCard?.isSelected = page.section == Section.PC
-        for (side in sides) side.selected = page.section.name
+        for (side in sides) side.select(page.section)
+        sides.firstOrNull { it.isSelected }?.let { selected ->
+            navigation.post {
+                if (selected.parent !== entries || !selected.isSelected) return@post
+                val top = selected.top
+                val bottom = selected.bottom - navigation.height
+                if (top < navigation.scrollY) navigation.scrollTo(0, top)
+                else if (bottom > navigation.scrollY) navigation.scrollTo(0, bottom)
+            }
+        }
         val list = column()
-        val pad = px(Dim.GROUP_GAP)
-        list.setPadding(pad, pad, pad, pad)
+        val pad = px(SettingsLayout.INSET)
+        list.setPadding(pad, px(SettingsLayout.TOP), pad, pad)
         val panel = SettingsPage(this, list)
         val active = spec.visible(state).filter { it.section == page.section && it.parent == page.child }
         val next = ScrollView(context).apply {
-            isVerticalScrollBarEnabled = false
+            isVerticalScrollBarEnabled = true
+            isSmoothScrollingEnabled = true
             addView(list, MATCH, WRAP)
         }
         content.removeAllViews()
@@ -357,23 +369,6 @@ class SettingsView(context: Context, internal val spec: SettingsSpec, internal v
 }
 
 internal fun divider(c: Context) = View(c).apply { setBackgroundColor(Ui.colors(c).line) }
-
-private fun Section.item(dark: Boolean): Sidebar.Item {
-    val (icon, color) = when (this) {
-        Section.PC, Section.GENERAL -> Icon.GEAR to Accent.GRAPHITE
-        Section.LOOK -> Icon.SUN to Accent.PURPLE
-        Section.DESK -> Icon.MONITOR to Accent.BLUE
-        Section.SPEED -> Icon.GAUGE to Accent.ORANGE
-        Section.IMAGE -> Icon.IMAGE to Accent.PINK
-        Section.MEMORY -> Icon.MEMORY to Accent.GREEN
-        Section.HARDWARE -> Icon.CPU to Accent.GRAPHITE
-        Section.WINDOWS -> Icon.WINDOWS to Accent.BLUE
-        Section.INPUT -> Icon.GAMEPAD to Accent.PURPLE
-        Section.DISKS -> Icon.DISK to Accent.TEAL
-        Section.ADVANCED -> Icon.WRENCH to Accent.GRAPHITE
-    }
-    return Sidebar.Item(name, icon, if (dark) color.dark else color.light, label.text())
-}
 
 private fun afterLayout(view: View, action: () -> Unit) {
     view.addOnLayoutChangeListener(object : View.OnLayoutChangeListener {

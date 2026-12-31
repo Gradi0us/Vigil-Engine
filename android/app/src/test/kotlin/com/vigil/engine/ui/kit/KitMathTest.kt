@@ -1,8 +1,8 @@
 package com.vigil.engine.ui.kit
 
 import com.vigil.engine.ui.apps.settings.Section
+import com.vigil.engine.ui.apps.settings.SettingsLayout
 import com.vigil.engine.ui.theme.Dim
-import com.vigil.engine.ui.theme.Type
 import java.io.File
 import kotlin.math.roundToInt
 import org.junit.Assert.assertTrue
@@ -31,13 +31,13 @@ class KitMathTest {
         val fontClass = Class.forName("java.awt.Font")
         val contextClass = Class.forName("java.awt.font.FontRenderContext")
         val base = fontClass.getMethod("createFont", Int::class.java, File::class.java).invoke(null, 0, file)
-        val font = fontClass.getMethod("deriveFont", Float::class.java).invoke(base, Type.BODY * 3.5f)
+        val font = fontClass.getMethod("deriveFont", Float::class.java).invoke(base, SettingsLayout.LABEL_SIZE * 3.5f)
         val context = contextClass.getConstructor(Class.forName("java.awt.geom.AffineTransform"), Boolean::class.java, Boolean::class.java)
             .newInstance(null, true, true)
         val canDisplay = fontClass.getMethod("canDisplayUpTo", String::class.java)
         val bounds = fontClass.getMethod("getStringBounds", String::class.java, contextClass)
         val width = Class.forName("java.awt.geom.RectangularShape").getMethod("getWidth")
-        val available = (Dim.SIDEBAR - 5 * Dim.GAP - Dim.SIDE_ICON) * 3.5f
+        val available = SettingsLayout.LABEL_WIDTH * 3.5f
         for (section in Section.entries) for (text in listOf(section.label.vi, section.label.en)) {
             assertEquals(text, -1, canDisplay.invoke(font, text))
             assertTrue(text, (width.invoke(bounds.invoke(font, text, context)) as Double) <= available)

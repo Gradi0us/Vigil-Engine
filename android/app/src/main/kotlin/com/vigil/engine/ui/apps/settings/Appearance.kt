@@ -5,13 +5,14 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Rect
+import android.view.GestureDetector
+import android.view.MotionEvent
 import android.view.Gravity
 import android.view.View
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import com.vigil.engine.ui.kit.*
 import com.vigil.engine.ui.theme.*
-import kotlin.math.roundToInt
 
 internal class ModeTile(c: Context, private val mode: String, selected: Boolean) : View(c) {
     private val theme = Ui.colors(c)
@@ -65,7 +66,7 @@ internal class ModeTile(c: Context, private val mode: String, selected: Boolean)
 internal fun modePicker(c: Context, row: Setting, current: Any?, tiles: MutableList<ModeTile>, pick: (Any) -> Unit) =
     LinearLayout(c).apply {
         val pad = px(Dim.ROW_PAD)
-        setPadding(pad, pad, pad, pad)
+        setPadding(pad, px(Dim.GAP), pad, px(Dim.GAP))
         row.options.forEachIndexed { index, option ->
             val name = option.label.text()
             val selected = option.value == current
@@ -76,7 +77,7 @@ internal fun modePicker(c: Context, row: Setting, current: Any?, tiles: MutableL
                 interactive(name)
                 buttonRole(android.widget.RadioButton::class.java.name)
                 isSelected = selected
-                addView(tile, MATCH, px(Dim.TITLE + Dim.LIGHT_GAP))
+                addView(tile, MATCH, px(Dim.HIT))
                 addView(label(c, Type.BODY, 500).apply {
                     text = name
                     gravity = Gravity.CENTER
@@ -128,7 +129,6 @@ internal fun accents(c: Context, row: Setting, current: Any?, pick: (Any) -> Uni
 }
 
 internal fun percent(c: Context, row: Setting, now: Int, pick: (Int) -> Unit) = KitLine(c).apply {
-    val range = row.range
     val amount = label(c, Type.NOTE, 400, Ui.colors(c).text2).apply {
         gravity = Gravity.END
         text = "$now%"
@@ -136,12 +136,30 @@ internal fun percent(c: Context, row: Setting, now: Int, pick: (Int) -> Unit) = 
     addView(amount, px(Dim.HIT), WRAP)
     addView(Slider(c).apply {
         contentDescription = row.title.text()
-        steps = range.last - range.first
-        value = (now - range.first).toFloat() / steps
+        steps = row.divisions
+        value = row.sliderPosition(now)
         onChange = {
-            val n = range.first + (it * steps).roundToInt()
+            val n = row.sliderPercent(it)
             amount.text = "$n%"
             pick(n)
         }
-    }, px(Dim.SIDEBAR - Dim.ROW_PAD), WRAP)
+        if (row.key == ICON_SCALE) {
+            val hint = Words("Bấm đúp để về 100%", "Double-tap to reset to 100%").text()
+            tooltipText = hint
+            contentDescription = row.title.text() + ". " + hint
+            val taps = GestureDetector(c, object : GestureDetector.SimpleOnGestureListener() {
+                override fun onDown(e: MotionEvent) = false
+                override fun onDoubleTap(e: MotionEvent): Boolean {
+                    val reset = row.percent(row.default)
+                    value = row.sliderPosition(reset)
+                    amount.text = "$reset%"
+                    pick(reset)
+                    return true
+                }
+                override fun onDoubleTapEvent(e: MotionEvent) = true
+            }).apply { setIsLongpressEnabled(false) }
+            // Let Track handle the first tap and all drags. Consume the entire second tap.
+            setOnTouchListener { _, event -> taps.onTouchEvent(event) }
+        }
+    }, px(144), WRAP)
 }
