@@ -517,6 +517,7 @@ static i32 idx(Tr *t, Ent *e) { if (e->v == V_I4) return src(t, e); if (e->k == 
 static CastCache *cast_cache(Class *c) { CastCache *k = perm(sizeof *k); k->to = c; return k; }
 static Class *elem_of(Ent *e) { return e->c && (e->c->kind == K_PTR || e->c->kind == K_BYREF) ? e->c->elem : NULL; }
 
+static void same(Tr *t, Ent *a, Class *c) { Ent *e = push_raw(t, a->k, a->v, c, a->size); const i32 h = e->home; *e = *a; if (a->k == E_HOME && a->home != h) { e->k = E_SLOT; e->off = a->home; } e->home = h; e->c = c; e->exact = 0; e->ins = -1; } // cùng giá trị, kiểu khác
 static bool is_m(Method *m, const char *cls, const char *name) { return !strcmp(m->name, name) && !strcmp(m->cls->name, cls); }
 static bool intrinsic(Tr *t, Method *m, Ent *a, u32 n) { // phương thức hay gọi của mscorlib làm bằng một lệnh. a đã pop
     Class *c = m->cls; if (!m->im->corlib) return false;
@@ -534,7 +535,7 @@ static bool intrinsic(Tr *t, Method *m, Ent *a, u32 n) { // phương thức hay 
         if (!strcmp(m->name, "ReferenceEquals")) { const i32 y = src(t, &a[1]), x = src(t, &a[0]), d = push(t, K.boolean); emit(t, OP_CEQ8, d, x, y, NULL); return true; }
         return false;
     }
-    if (c == K.array) { if (!strcmp(m->name, "get_Length")) { const i32 s = src(t, &a[0]), d = push(t, K.i4); emit(t, OP_LDLEN, d, s, 0, NULL); return true; } return false; }
+    if (c == K.array && m->name[0] != 'U') { if (!strcmp(m->name, "get_Length")) { const i32 s = src(t, &a[0]), d = push(t, K.i4); emit(t, OP_LDLEN, d, s, 0, NULL); return true; } return false; }
     if (!strcmp(c->ns, "System") && !strcmp(c->name, "Math")) {
         int op = -1; Class *p = n ? m->params[0] : NULL;
         if (!strcmp(m->name, "Sqrt")) op = OP_SQRTD; else if (!strcmp(m->name, "Abs")) op = p == K.r8 ? OP_ABSD : p == K.r4 ? OP_ABSF : -1; else if (!strcmp(m->name, "Floor") && p == K.r8) op = OP_FLOORD; else if (!strcmp(m->name, "Ceiling") && p == K.r8) op = OP_CEILD;
@@ -545,6 +546,25 @@ static bool intrinsic(Tr *t, Method *m, Ent *a, u32 n) { // phương thức hay 
     if (c == K.i || c == K.u) {
         if (!strcmp(m->name, "op_Equality") || !strcmp(m->name, "op_Inequality")) { const i32 y = src(t, &a[1]), x = src(t, &a[0]), d = push(t, K.boolean); emit(t, m->name[3] == 'E' ? OP_CEQ8 : OP_CNE8, d, x, y, NULL); return true; }
         return false;
+    }
+    if (c == K.array && m->ngargs == 2 && !m->is_open && !strcmp(m->name, "UnsafeMov")) { // đổi kiểu mà không kiểm: enum sang số, tham chiếu sang tham chiếu
+        Class *x = m->gargs[0], *y = m->gargs[1]; cls_layout(x); cls_layout(y); if (x->st == S_VT || y->st == S_VT || (x->st == S_REF) != (y->st == S_REF) || vk(x) != vk(y)) return false; same(t, &a[0], y); return true;
+    }
+    if (!strcmp(c->name, "Unsafe") && !strcmp(c->ns + (strncmp(c->ns, "Internal.", 9) ? 7 : 9), "Runtime.CompilerServices") && !m->is_open) { // thân trong mscorlib chỉ ném NotImplementedException
+        Class *g = m->ngargs ? m->gargs[0] : NULL; const char *q = m->name; if (g) cls_layout(g); const i64 sz = g ? g->vsize : 0; if (n > 0 && a[0].v == V_I4) as_v(t, &a[0], V_I8);
+        if (!strcmp(q, "As") || !strcmp(q, "AsPointer") || !strcmp(q, "AsRef")) { same(t, &a[0], m->ret); return true; }
+        if (!strcmp(q, "SizeOf")) { push_c4(t, (i32)sz); return true; }
+        const int cmp = !strcmp(q, "AreSame") ? OP_CEQ8 : !strcmp(q, "IsAddressLessThan") ? OP_CLTU8 : !strcmp(q, "IsAddressGreaterThan") ? OP_CGTU8 : 0;
+        if (cmp) { const i32 y = src(t, &a[1]), x = src(t, &a[0]), d = push(t, K.boolean); emit(t, cmp, d, x, y, NULL); return true; }
+        const bool add = !strcmp(q, "Add"), sub = !strcmp(q, "Subtract");
+        if (add || sub || !strcmp(q, "AddByteOffset") || !strcmp(q, "ByteOffset") || !strcmp(q, "SubtractByteOffset")) {
+            as_v(t, &a[1], V_I8); i32 y = src(t, &a[1]); const i32 x = src(t, &a[0]); if ((add || sub) && sz != 1) { const i32 h = a[1].home; emit(t, OP_MUL8I, h, y, (i32)sz, NULL); y = h; }
+            const i32 d = push(t, m->ret); if (*q == 'B') emit(t, OP_SUB8, d, y, x, NULL); else emit(t, sub || *q == 'S' ? OP_SUB8 : OP_ADD8, d, x, y, NULL); return true;
+        }
+        if (!strcmp(q, "Read") || !strcmp(q, "ReadUnaligned")) { load_mem(t, g, &a[0], 0); return true; }
+        if (!strcmp(q, "Write") || !strcmp(q, "WriteUnaligned")) { store_mem(t, g, &a[0], 0, &a[1]); return true; }
+        if (!strncmp(q, "CopyBlock", 9) || !strncmp(q, "InitBlock", 9)) { flush_vol(t); const i32 k = src(t, &a[2]), y = src(t, &a[1]), x = src(t, &a[0]); emit(t, *q == 'C' ? OP_CPBLK : OP_INITBLK, k, x, y, NULL); return true; }
+        clr_unsupported("Unsafe.%s", q);
     }
     if (is_m(m, "RuntimeHelpers", "get_OffsetToStringData")) { push_c4(t, STR_CHARS); return true; }
     if (is_m(m, "RuntimeHelpers", "IsReferenceOrContainsReferences") && m->ngargs == 1 && !m->is_open) { cls_layout(m->gargs[0]); push_c4(t, m->gargs[0]->st == S_REF || m->gargs[0]->has_refs); return true; }
