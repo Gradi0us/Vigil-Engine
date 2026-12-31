@@ -210,6 +210,7 @@ IC(o_clone) {
     RET(Object *, n);
 }
 IC(o_hash) { RET(i32, obj_hash(A(Object *, 0))); }
+IC(ic_crit) { RET(i32, 2); } // CoreCLR không bật: mọi mã đều là SecurityCritical
 IC(ic_nop) {}
 IC(ic_false) { RET(i32, 0); }
 IC(ic_true) { RET(i32, 1); }
@@ -428,6 +429,7 @@ void clr_pend(ClrThread *t) {
     if ((atomic_load(&t->pend) & 1) && !in_guarded(t)) abort_now(t);
 }
 static ClrThread *live(Object *in) { return in ? FLD(in, off_ithread, ClrThread *) : NULL; } // gọi khi giữ join_lock
+IC(th_sockcancel) { Object *th = A(Object *, 0); if (!th) return; Object *in = FLD(th, fld_off(K.thread, "internal_thread"), Object *); pthread_mutex_lock(&join_lock); ClrThread *x = live(in); if (x && x->in_sock) atomic_store(&x->sock_stop, true); pthread_mutex_unlock(&join_lock); } // đóng socket khi luồng khác đang chặn trên nó
 static void kick(ClrThread *t, Object *volatile in, int tries, u32 want) { // đánh thức luồng đang chờ ở bất cứ đâu cho tới khi nó nhận
     u64 h = 0; for (int i = 0; i < tries; i++) {
         pthread_mutex_lock(&join_lock); ClrThread *x = live(in); const bool go = x && (want ? (atomic_load(&x->pend) & want) != 0 : atomic_load(&x->interrupted)); const u32 id = x ? x->id : 0; if (go) pthread_cond_broadcast(&x->cv); pthread_cond_broadcast(&join_cv); pthread_mutex_unlock(&join_lock); if (!go) break;
@@ -620,7 +622,7 @@ IC(cx_set) { Object *n = A(Object *, 0); if (n && n != context0) clr_unsupported
 IC(ic_no) { RET(i32, 0); }
 const IcEnt ic_core[] = {
     { "Mono.RuntimeMarshal::FreeAssemblyName", ic_nop }, { "System.AppDomain::InternalGetContext", cx_get }, { "System.AppDomain::InternalGetDefaultContext", cx_get }, { "System.AppDomain::InternalSetContext", cx_set }, { "System.Runtime.Remoting.RemotingServices::IsTransparentProxy", ic_no }, { "System.RuntimeType::IsWindowsRuntimeObjectType", ic_no }, { "System.RuntimeType::IsTypeExportedToWindowsRuntime", ic_no },
-    { "System.Reflection.RuntimeConstructorInfo::get_core_clr_security_level", ic_no }, { "System.Reflection.RuntimeFieldInfo::get_core_clr_security_level", ic_no }, { "System.Reflection.RuntimeMethodInfo::get_core_clr_security_level", ic_no }, { "System.RuntimeType::get_core_clr_security_level", ic_no },
+    { "System.Reflection.RuntimeConstructorInfo::get_core_clr_security_level", ic_crit }, { "System.Reflection.RuntimeFieldInfo::get_core_clr_security_level", ic_crit }, { "System.Reflection.RuntimeMethodInfo::get_core_clr_security_level", ic_crit }, { "System.RuntimeType::get_core_clr_security_level", ic_crit },
     { "System.Object::GetType", o_gettype }, { "System.Object::MemberwiseClone", o_clone }, { "System.Object::InternalGetHashCode", o_hash },
     { "System.String::FastAllocateString", s_alloc }, { "System.String::InternalIsInterned", s_isintern }, { "System.String::InternalIntern", s_intern },
     { "System.String::.ctor(System.Char[])", s_ctor_ca }, { "System.String::.ctor(System.ReadOnlySpan`1[System.Char])", s_ctor_span }, { "System.String::.ctor(System.Char[],System.Int32,System.Int32)", s_ctor_ca3 }, { "System.String::.ctor(System.Char*)", s_ctor_p }, { "System.String::.ctor(System.Char*,System.Int32,System.Int32)", s_ctor_p3 },
@@ -637,7 +639,7 @@ const IcEnt ic_core[] = {
 #define IL(n) "System.Threading.Interlocked::" n
     { IL("CompareExchange(System.Int32&,System.Int32,System.Int32)"), il_cas4 }, { IL("CompareExchange(System.Int32&,System.Int32,System.Int32,System.Boolean&)"), il_cas4b }, { IL("CompareExchange(System.Object&,System.Object&,System.Object&,System.Object&)"), il_caso }, { IL("CompareExchange(System.Single&,System.Single,System.Single)"), il_cas4 }, { IL("CompareExchange(System.Int64&,System.Int64,System.Int64)"), il_cas8 }, { IL("CompareExchange(System.IntPtr&,System.IntPtr,System.IntPtr)"), il_cas8 }, { IL("CompareExchange(System.Double&,System.Double,System.Double)"), il_cas8 },
     { IL("Decrement(System.Int32&)"), il_dec4 }, { IL("Decrement(System.Int64&)"), il_dec8 }, { IL("Increment(System.Int32&)"), il_inc4 }, { IL("Increment(System.Int64&)"), il_inc8 }, { IL("Exchange(System.Int32&,System.Int32)"), il_xchg4 }, { IL("Exchange(System.Object&,System.Object&,System.Object&)"), il_xchgo }, { IL("Exchange(System.Single&,System.Single)"), il_xchg4 }, { IL("Exchange(System.Int64&,System.Int64)"), il_xchg8 }, { IL("Exchange(System.IntPtr&,System.IntPtr)"), il_xchg8 }, { IL("Exchange(System.Double&,System.Double)"), il_xchg8 },
-    { IL("Read"), il_read }, { IL("Add(System.Int32&,System.Int32)"), il_add4 }, { IL("Add(System.Int64&,System.Int64)"), il_add8 }, { IL("MemoryBarrierProcessWide"), il_barrier }, { "System.Threading.Thread::MemoryBarrier", il_barrier },
+    { IL("Read"), il_read }, { IL("Add(System.Int32&,System.Int32)"), il_add4 }, { IL("Add(System.Int64&,System.Int64)"), il_add8 }, { IL("MemoryBarrierProcessWide"), il_barrier }, { "System.Net.Sockets.Socket::cancel_blocking_socket_operation", th_sockcancel }, { "System.Threading.Thread::MemoryBarrier", il_barrier },
 #define TV(ty, n) { "System.Threading.Thread::VolatileRead(System." ty "&)", vr_##n }, { "System.Threading.Thread::VolatileWrite(System." ty "&,System." ty ")", vw_##n }
     TV("Byte", u1), TV("SByte", i1), TV("Int16", i2), TV("UInt16", u2), TV("Int32", 4), TV("UInt32", 4), TV("Single", 4), TV("Int64", 8), TV("UInt64", 8), TV("IntPtr", 8), TV("UIntPtr", 8), TV("Object", 8), TV("Double", 8), { "System.Threading.Volatile::Read", vr_8 }, { "System.Threading.Volatile::Write", vw_8 },
 #define TH(n) "System.Threading.Thread::" n

@@ -226,7 +226,7 @@ struct ClrThread {
     int depth; bool background, pool, main, fg;
     pthread_cond_t cv;                   // Monitor.Wait
     Object *wait_on; bool pulsed; ClrThread *wait_next; u32 id;
-    _Atomic bool interrupted; _Atomic u32 pend, aborting; Object *abort_state; // pend: 1 Thread.Abort đang chờ, 2 Thread.Suspend; xem clr_pend
+    _Atomic bool interrupted, sock_stop; bool in_sock; _Atomic u32 pend, aborting; Object *abort_state; // pend: 1 Thread.Abort đang chờ, 2 Thread.Suspend; xem clr_pend
     jmp_buf *oom;
 };
 extern __thread ClrThread *clr_self;

@@ -111,7 +111,9 @@ static int opnd(const u8 *p) {
     if (o == 0xde) return 1;
     return 0;
 }
+u32 il_length(const u8 *p);
 static u32 il_len(const u8 *p) { const int n = opnd(p); const u32 b = p[0] == 0xfe ? 2 : 1; return n == 9 ? 5 + 4 * R32(p + 1) : b + (u32)(n == 0xff ? 0 : n); }
+u32 il_length(const u8 *p) { return il_len(p); }
 typedef struct { const u8 *il; u32 size, max; const u8 *eh; bool fat_eh, init; u32 neh, locals; } Body;
 static const u8 *local_sig(Image *im, u32 tok) { if (im->dyn && dyn_owns(im, tok)) return dyn_locals(im); return md_blob(im, md(im, T_SIGNATURE, tok & 0xffffff, 0), NULL); }
 static bool method_body(Method *m, Body *b) {

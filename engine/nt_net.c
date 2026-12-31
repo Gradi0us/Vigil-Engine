@@ -2414,6 +2414,7 @@ static void *take(Arena *a, size_t n) { size_t at = a->at; a->at += (n + 7) & ~7
 static void *take_addr(Arena *a, const Addr *v) { int n = v->sa.sa_family == AF_INET6 ? 28 : 16; void *p = take(a, 32); if (p) addr_out(v, (socklen_t)n, p, n); return p; }
 static u16 *take_wide(Arena *a, const char *s) { size_t n = strlen(s) + 1; u16 *p = take(a, n * 2); if (p) a2w(s, -1, p, n); return p; }
 
+static bool host_v6(void) { static int v = -1; if (v < 0) { const int s = socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0); v = s >= 0; if (s >= 0) close(s); } return v; } // máy chủ tắt IPv6 thì đừng báo card có IPv6
 F(GetAdaptersAddresses) { // (họ, cờ, 0, ra, *cỡ)
     u32 af = U32(0), flags = U32(1), *len = P(u32, 4); Nic k[16]; int n = nics(k, 16); char gwnic[64] = "", guid[64], fr[64], de[64]; Addr dns[4]; int nd = dns_servers(dns, 4);
     if (!len || (af && af != AF_INET && af != WIN_INET6)) return ERR_PARAM;
@@ -2427,7 +2428,7 @@ F(GetAdaptersAddresses) { // (họ, cờ, 0, ra, *cỡ)
         if (p) {
             *(u32 *)p = 448; *(u32 *)(p + 4) = (u32)k[i].index; *(u64 *)(p + 16) = (u64)id; *(u64 *)(p + 56) = (u64)w1; *(u64 *)(p + 64) = (u64)w2; if (!(flags & 0x20)) *(u64 *)(p + 72) = (u64)w3;
             if (!lo) memcpy(p + 80, k[i].mac, 6), *(u32 *)(p + 88) = 6;
-            *(u32 *)(p + 92) = 0x180 | (lo ? 0 : 4); *(u32 *)(p + 96) = lo ? ~0u : (u32)k[i].mtu; *(u32 *)(p + 100) = nic_type(&k[i]); *(u32 *)(p + 104) = 1; *(u32 *)(p + 108) = (u32)k[i].index;
+            *(u32 *)(p + 92) = (host_v6() ? 0x180 : 0x80) | (lo ? 0 : 4); *(u32 *)(p + 96) = lo ? ~0u : (u32)k[i].mtu; *(u32 *)(p + 100) = nic_type(&k[i]); *(u32 *)(p + 104) = 1; *(u32 *)(p + 108) = (u32)k[i].index;
             for (int z = 0; z < 16; z++) *(u32 *)(p + 112 + 4 * z) = (u32)k[i].index;
             *(u64 *)(p + 184) = *(u64 *)(p + 192) = lo ? 1073741824 : 1000000000; *(u32 *)(p + 216) = *(u32 *)(p + 220) = lo ? 75 : 25; *(u64 *)(p + 224) = (u64)nic_type(&k[i]) << 48 | (u64)k[i].index << 24; *(u32 *)(p + 248) = 1; *(u32 *)(p + 268) = 1;
         }

@@ -82,6 +82,19 @@ const u8 *image_rva(Image *im, u32 rva) {
 }
 static u32 name_hash(const char *ns, const char *n) { u32 h = 5381; for (; *ns; ns++) h = h * 33 ^ (u8)*ns; h = h * 33 ^ '.'; for (; *n; n++) h = h * 33 ^ (u8)*n; return h ^ h >> 15; }
 
+void md_widths(Table *all, u8 heaps); void md_widths(Table *all, u8 heaps) { // cỡ cột theo số dòng của các bảng
+    for (int i = 0; i <= T_GENPARAMCON; i++) {
+        Table *t = &all[i]; u32 off = 0; int c = 0;
+        for (; c < 9 && schema[i][c]; c++) {
+            const u8 k = schema[i][c]; int w;
+            if (k == '2') w = 2; else if (k == '4') w = 4; else if (k == HS) w = heaps & 1 ? 4 : 2; else if (k == HG) w = heaps & 2 ? 4 : 2; else if (k == HB) w = heaps & 4 ? 4 : 2;
+            else if (k < 0x80) { u32 r = all[k - 0x40].rows; w = r < 0x10000 ? 2 : 4; }
+            else { u32 max = 0; for (const u8 *q = coded[k - 0x80].t; *q != 0xff; q++) if (all[*q].rows > max) max = all[*q].rows; w = max < (0x10000u >> coded[k - 0x80].bits) ? 2 : 4; }
+            t->off[c] = (u8)off; t->w[c] = (u8)w; off += (u32)w;
+        }
+        t->ncol = (u8)c; t->size = (u16)off;
+    }
+}
 static Image *image_parse(Image *im, bool quiet) {
     const u8 *f = im->file; const size_t n = im->file_size;
 #define BAD(msg) do { if (!quiet) fprintf(stderr, "vigil-clr: %s: %s\n", im->path, msg); return NULL; } while (0)
@@ -114,18 +127,8 @@ static Image *image_parse(Image *im, bool quiet) {
     const u8 *p = tables + 24;
     for (int i = 0; i < 64; i++) if (valid >> i & 1) { if (i > T_GENPARAMCON) BAD("có bảng metadata lạ"); im->t[i].rows = R32(p); p += 4; }
     if (heaps & 0x40) p += 4;
-    for (int i = 0; i <= T_GENPARAMCON; i++) {
-        Table *t = &im->t[i]; u32 off = 0; int c = 0;
-        for (; c < 9 && schema[i][c]; c++) {
-            const u8 k = schema[i][c]; int w;
-            if (k == '2') w = 2; else if (k == '4') w = 4; else if (k == HS) w = heaps & 1 ? 4 : 2; else if (k == HG) w = heaps & 2 ? 4 : 2; else if (k == HB) w = heaps & 4 ? 4 : 2;
-            else if (k < 0x80) { u32 r = im->t[k - 0x40].rows; w = r < 0x10000 ? 2 : 4; }
-            else { u32 max = 0; for (const u8 *q = coded[k - 0x80].t; *q != 0xff; q++) if (im->t[*q].rows > max) max = im->t[*q].rows; w = max < (0x10000u >> coded[k - 0x80].bits) ? 2 : 4; }
-            t->off[c] = (u8)off; t->w[c] = (u8)w; off += (u32)w;
-        }
-        t->ncol = (u8)c; t->size = (u16)off; t->data = p; p += (size_t)off * t->rows;
-        if (p > f + n) BAD("bảng metadata bị cụt");
-    }
+    md_widths(im->t, heaps);
+    for (int i = 0; i <= T_GENPARAMCON; i++) { Table *t = &im->t[i]; t->data = p; p += (size_t)t->size * t->rows; if (p > f + n) BAD("bảng metadata bị cụt"); }
     if (im->t[T_FIELDPTR].rows || im->t[T_METHODPTR].rows) BAD("metadata chưa nén (#-) có bảng con trỏ, chưa hỗ trợ");
     const u32 ntd = im->t[T_TYPEDEF].rows;
     im->typedefs = perm((ntd + 1) * sizeof(void *)); im->typerefs = perm((im->t[T_TYPEREF].rows + 1) * sizeof(void *)); im->asmrefs = perm((im->t[T_ASMREF].rows + 1) * sizeof(void *));

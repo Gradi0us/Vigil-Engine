@@ -229,7 +229,7 @@ IC(mi_fromhandle) { Method *m = A(Method *, 0); Class *c = A(Class *, 1); const 
 IC(mi_name) { RET(String *, str_utf8(t, MTH(A(Object *, 0))->name)); }
 IC(mi_token) { Object *o = A(Object *, 0); RET(u32, 0x06000000u | MTH(o)->row); }
 IC(mi_base) {
-    Object *o = A(Object *, 0); const bool def = A(u8, 1); Method *m = MTH(o); if (m->gdef) m = m->gdef; cls_vtable(m->cls); if (!(m->flags & M_VIRTUAL) || m->slot < 0 || m->cls->is_iface || (m->flags & M_NEWSLOT)) { RET(Object *, o); return; }
+    Object *o = A(Object *, 0); const bool def = A(u8, 1); Method *m = MTH(o); if (m->gdef) m = m->gdef; cls_vtable(m->cls); if (!(m->flags & M_VIRTUAL) || m->slot < 0 || m->cls->is_iface || (m->flags & M_NEWSLOT)) { RET(Object *, def && !m->ngargs ? method_object(t, m, NULL) : o); return; }
     Method *b = m; for (Class *p = m->cls->parent; p; p = p->parent) { cls_vtable(p); if ((u32)m->slot >= p->nvt) break; for (u32 i = 0; i < p->nmethods; i++) if (p->methods[i].slot == m->slot && (p->methods[i].flags & M_VIRTUAL)) { b = &p->methods[i]; break; } if (!def && b != m) break; } RET(Object *, method_object(t, b, NULL));
 }
 IC(mi_pinvoke) { Method *m = MTH(A(Object *, 0)); u32 *f = A(u32 *, 1); Object **e = A(Object **, 2), **d = A(Object **, 3); const u32 r1 = md_find(m->im, T_IMPLMAP, 1, m->row << 1 | 1); *f = md(m->im, T_IMPLMAP, r1, 0); String *s = str_utf8(t, md_name(m->im, T_IMPLMAP, r1, 2)); *e = &s->o; s = str_utf8(t, md_name(m->im, T_MODULEREF, md(m->im, T_IMPLMAP, r1, 3), 0)); *d = &s->o; }
@@ -287,7 +287,8 @@ void dlg_end(ClrThread *t, Method *m, u8 *a, u8 *r); void dlg_end(ClrThread *t, 
 IC(mi_invoke) {
     Object *mi = A(Object *, 0), *volatile o = A(Object *, 1); Array *volatile p = A(Array *, 2); Object **exc = A(Object **, 3); *exc = NULL; Method *m = MTH(mi); mth_sig(m); te(t); const bool ctor = mi->cls == K.rctor; Object *made = NULL;
     if (m->is_open) clr_throw_new(t, "System", "InvalidOperationException", "Late bound operations cannot be performed on types or methods for which ContainsGenericParameters is true.");
-    if (!ctor && m->hasthis) { if (!o) { *exc = clr_exc_new(t, "System.Reflection", "TargetException", "Non-static method requires a target."); RET(u64, 0); return; } if (!cls_isinst(o->cls, m->cls)) { *exc = clr_exc_new(t, "System.Reflection", "TargetException", "Object does not match target type."); RET(u64, 0); return; } }
+    if (!ctor && m->hasthis) { if (!o) { *exc = clr_exc_new(t, "System.Reflection", "TargetException", "Non-static method requires a target."); RET(u64, 0); return; } { Class *n = cls_nullable_arg(m->cls); if (n && o->cls == n) { cls_ready(m->cls); Object *volatile w = obj_new(t, m->cls); val_from_obj(t, m->cls, o, w + 1); o = w; } } if (!cls_isinst(o->cls, m->cls)) { *exc = clr_exc_new(t, "System.Reflection", "TargetException", "Object does not match target type."); RET(u64, 0); return; } }
+    if (m->ret && m->ret->kind == K_BYREF) clr_throw_new(t, "System", "NotSupportedException", "ByRef return value not supported in reflection invocation.");
     if ((m->flags & M_ABSTRACT) && !m->hasthis) clr_throw_new(t, "System", "InvalidOperationException", "Cannot invoke abstract method.");
     if ((p ? p->len : 0) != m->nparams) { *exc = clr_exc_new(t, "System.Reflection", "TargetParameterCountException", "Parameter count mismatch."); RET(u64, 0); return; }
     if (ctor && !o && !(m->flags & M_STATIC)) {
@@ -297,7 +298,7 @@ IC(mi_invoke) {
         if (c == K.string) { u64 b[8] = { 0 }; for (u32 i = 0; i < m->nparams; i++) val_from_obj(t, m->params[i], ARR(p, Object *)[i], &b[i]); if (!m->icall) m->icall = icall_find(m); Object *s = NULL; m->icall(t, (u8 *)b, &s); RET(Object *, s); return; }
         made = o = obj_new(t, c);
     }
-    Object *volatile keep = made; Object *res = clr_invoke_obj(t, m, o, p ? ARR(p, Object *) : NULL, p ? p->len : 0, exc); RET(Object *, keep ? keep : res);
+    Object *volatile keep = made; Object *res = clr_invoke_obj(t, m, o, p ? ARR(p, Object *) : NULL, p ? p->len : 0, exc); if (keep && cls_nullable_arg(m->cls)) { RET(Object *, obj_box(t, m->cls, keep + 1)); return; } RET(Object *, keep ? keep : res);
 }
 #define FH(o) FLD(o, FO(K.rfield, "fhandle"), Field *)
 IC(fi_parent) { Object *o = A(Object *, 0); RET(Object *, type_object(t, A(u8, 1) ? FH(o)->cls : FLD(o, FO(K.rfield, "klass"), Class *))); }
@@ -338,10 +339,14 @@ IC(mb_body) {
     u32 size, max = 8, loc = 0; const u8 *il; bool ini = false; if ((*p & 3) == 2) { size = *p >> 2; il = p + 1; } else { u16 f; memcpy(&f, p, 2); u16 x; memcpy(&x, p + 2, 2); max = x; memcpy(&size, p + 4, 4); memcpy(&loc, p + 8, 4); il = p + 4 * (f >> 12); ini = (f & 0x10) != 0; }
     Object *volatile o = obj_new(t, c); Array *b = arr_new(t, K.a_u1, size); memcpy(b->data, il, size); FLD(o, FO(c, "il"), Array *) = b; FLD(o, FO(c, "max_stack"), i32) = (i32)max; FLD(o, FO(c, "init_locals"), u8) = ini; FLD(o, FO(c, "sig_token"), u32) = loc; const u8 *s = NULL; u32 n = 0; if (loc) { s = md_blob(m->im, md(m->im, T_SIGNATURE, loc & 0xffffff, 0), NULL) + 1; n = sig_u(&s); }
     Array *volatile l = arr_new(t, cls_array(lc), n); const GCtx g = mth_ctx(m); for (u32 i = 0; i < n; i++) { const bool pin = *s == ET_PINNED; Class *k = cls_sig(m->im, &s, &g); te(t); Object *volatile v = obj_new(t, lc); ARR(l, Object *)[i] = v; Object *ty = type_object(t, k); FLD(v, FO(lc, "type"), Object *) = ty; FLD(v, FO(lc, "is_pinned"), u8) = pin; FLD(v, FO(lc, "position"), u16) = (u16)i; } FLD(o, FO(c, "locals"), Array *) = l;
-    Array *e = arr_new(t, cls_array(cls_get("System.Reflection", "ExceptionHandlingClause")), 0); FLD(o, FO(c, "clauses"), Array *) = e; RET(Object *, o);
+    static Class *xc; if (!xc) xc = cls_get("System.Reflection", "ExceptionHandlingClause"); const u8 *h = NULL; u32 ne = 0; bool fat = false; if ((*p & 3) == 3 && (*p & 8)) { h = (const u8 *)(((u64)(il + size) + 3) & ~3ull); fat = (*h & 0x40) != 0; ne = fat ? ((u32)h[1] | (u32)h[2] << 8 | (u32)h[3] << 16) / 24 : h[1] / 12u; h += 4; }
+    Array *volatile e = arr_new(t, cls_array(xc), ne); for (u32 i = 0; i < ne; i++) { u32 w[6]; if (fat) memcpy(w, h + 24 * i, 24); else { const u8 *q = h + 12 * i; w[0] = q[0]; w[1] = q[2] | (u32)q[3] << 8; w[2] = q[4]; w[3] = q[5] | (u32)q[6] << 8; w[4] = q[7]; memcpy(&w[5], q + 8, 4); }
+        Object *volatile x = obj_new(t, xc); ARR(e, Object *)[i] = x; FLD(x, FO(xc, "flags"), u32) = w[0]; FLD(x, FO(xc, "try_offset"), u32) = w[1]; FLD(x, FO(xc, "try_length"), u32) = w[2]; FLD(x, FO(xc, "handler_offset"), u32) = w[3]; FLD(x, FO(xc, "handler_length"), u32) = w[4]; if (w[0] == 1) FLD(x, FO(xc, "filter_offset"), u32) = w[5]; else if (!w[0]) { Class *k = cls_token(m->im, w[5], &g); te(t); Object *ty = type_object(t, k); FLD(x, FO(xc, "catch_type"), Object *) = ty; } }
+    FLD(o, FO(c, "clauses"), Array *) = e; RET(Object *, o);
 }
 
 // ---- thuộc tính tuỳ biến ----
+static u32 attr_next(Image *im, u32 k, u32 cp) { for (k++; k <= im->t[T_CUSTOMATTR].rows; k++) { if (md(im, T_CUSTOMATTR, k, 0) == cp) return k; if (!im->dyn) break; } return 0; } // assembly động: các dòng có thể rời nhau
 static bool attr_parent(Object *o, Image **im, u32 *coded) {
     Class *c = o->cls;
     if (c == K.rtype) { Class *k = type_class(o); *im = k->im; if (k->kind <= K_INST) *coded = k->row << 5 | 3; else if (k->kind >= K_VAR) *coded = k->gpar_row << 5 | 19; else return false; return true; }
@@ -349,6 +354,7 @@ static bool attr_parent(Object *o, Image **im, u32 *coded) {
     if (c == K.rfield) { Field *f = FH(o); *im = f->cls->im; *coded = f->row << 5 | 1; return true; }
     if (c == K.rprop) { Prop *p = PH(o); *im = p->im; *coded = p->row << 5 | 9; return true; } if (c == K.revent) { Prop *p = EH(o); *im = p->im; *coded = p->row << 5 | 10; return true; }
     if (c == K.rassembly) { *im = obj_image(o); *coded = 1 << 5 | 14; return true; } if (c == K.rmodule) { *im = FLD(o, FO(K.rmodule, "_impl"), Image *); *coded = 1 << 5 | 7; return true; }
+    { extern bool dyn_attr_parent(Object *o, Image **im, u32 *coded); if (dyn_attr_parent(o, im, coded)) return true; }
     if (cls_isinst(c, K.rparam->parent)) { const u32 r = parinfo_row(o, im); *coded = r << 5 | 4; return r != 0; }
     return false;
 }
@@ -376,14 +382,14 @@ static Object *attr_make(ClrThread *t, Image *im, u32 row, Method *m) {
 static Array *obj_list(ClrThread *t, Array *a, i32 n, Object *o, Class *ac) { if (n == a->len) { Object *volatile keep = o; Array *volatile old = a; Array *b = arr_new(t, ac, n * 2 + 4); memcpy(b->data, old->data, 8 * (size_t)n); a = b; o = keep; } ARR(a, Object *)[n] = o; return a; }
 IC(ca_get) {
     Object *volatile o = A(Object *, 0); Object *fo = A(Object *, 1); Class *flt = fo ? type_class(fo) : NULL; Image *im; u32 cp; Class *ac = cls_array(K.attribute); Array *volatile v = arr_new(t, ac, 0); i32 n = 0;
-    if (o && attr_parent(o, &im, &cp)) for (u32 k = md_find(im, T_CUSTOMATTR, 0, cp); k && k <= im->t[T_CUSTOMATTR].rows && md(im, T_CUSTOMATTR, k, 0) == cp; k++) { Method *m = attr_ctor(im, k); if (!m) { if (clr_trace) fprintf(stderr, "vigil-clr: bỏ qua thuộc tính không nạp được\n"); clr_clear_type_error(); continue; } if (flt && !cls_assignable(flt, m->cls)) continue; Object *x = attr_make(t, im, k, m); v = obj_list(t, v, n++, x, ac); }
+    if (o && attr_parent(o, &im, &cp)) for (u32 k = md_find(im, T_CUSTOMATTR, 0, cp); k; k = attr_next(im, k, cp)) { Method *m = attr_ctor(im, k); if (!m) { if (clr_trace) fprintf(stderr, "vigil-clr: bỏ qua thuộc tính không nạp được\n"); clr_clear_type_error(); continue; } if (flt && !cls_assignable(flt, m->cls)) continue; Object *x = attr_make(t, im, k, m); v = obj_list(t, v, n++, x, ac); }
     if (n != v->len) { Array *w = arr_new(t, ac, n); memcpy(w->data, v->data, 8 * (size_t)n); v = w; } RET(Array *, v);
 }
-bool attrs_defined(Image *im, u32 cp, Class *flt) { for (u32 k = md_find(im, T_CUSTOMATTR, 0, cp); k && k <= im->t[T_CUSTOMATTR].rows && md(im, T_CUSTOMATTR, k, 0) == cp; k++) { Method *m = attr_ctor(im, k); if (!m) { clr_clear_type_error(); continue; } if (!flt || cls_assignable(flt, m->cls)) return true; } return false; }
+bool attrs_defined(Image *im, u32 cp, Class *flt) { for (u32 k = md_find(im, T_CUSTOMATTR, 0, cp); k; k = attr_next(im, k, cp)) { Method *m = attr_ctor(im, k); if (!m) { clr_clear_type_error(); continue; } if (!flt || cls_assignable(flt, m->cls)) return true; } return false; }
 IC(ca_isdef) { Object *o = A(Object *, 0); Image *im; u32 cp; RET(i32, o && attr_parent(o, &im, &cp) && attrs_defined(im, cp, type_class(A(Object *, 1)))); }
 IC(ca_data) {
     Object *o = A(Object *, 0); static Class *c; if (!c) c = cls_get("System.Reflection", "CustomAttributeData"); Class *ac = cls_array(c); Image *im; u32 cp; Array *volatile v = arr_new(t, ac, 0); i32 n = 0; Method *ct = cls_method(c, ".ctor", 4);
-    if (o && attr_parent(o, &im, &cp)) for (u32 k = md_find(im, T_CUSTOMATTR, 0, cp); k && k <= im->t[T_CUSTOMATTR].rows && md(im, T_CUSTOMATTR, k, 0) == cp; k++) { Method *m = attr_ctor(im, k); if (!m) { clr_clear_type_error(); continue; } u32 len; const u8 *p = md_blob(im, md(im, T_CUSTOMATTR, k, 2), &len); Object *mo = method_object(t, m, NULL), *as = assembly_object(t, im); Object *volatile x = obj_new(t, c); clr_invoke(t, ct, (u64[]){ (u64)x, (u64)mo, (u64)as, (u64)p, len }, NULL); v = obj_list(t, v, n++, x, ac); }
+    if (o && attr_parent(o, &im, &cp)) for (u32 k = md_find(im, T_CUSTOMATTR, 0, cp); k; k = attr_next(im, k, cp)) { Method *m = attr_ctor(im, k); if (!m) { clr_clear_type_error(); continue; } u32 len; const u8 *p = md_blob(im, md(im, T_CUSTOMATTR, k, 2), &len); Object *mo = method_object(t, m, NULL), *as = assembly_object(t, im); Object *volatile x = obj_new(t, c); clr_invoke(t, ct, (u64[]){ (u64)x, (u64)mo, (u64)as, (u64)p, len }, NULL); v = obj_list(t, v, n++, x, ac); }
     if (n != v->len) { Array *w = arr_new(t, ac, n); memcpy(w->data, v->data, 8 * (size_t)n); v = w; } RET(Array *, v);
 }
 static Object *typed_arg(ClrThread *t, Class *ty, Object *v) { // CustomAttributeTypedArgument đã đóng hộp; mảng thành ReadOnlyCollection do phần quản lý lo

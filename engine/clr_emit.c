@@ -7,6 +7,8 @@
 // DynamicMethod có Image nhỏ của riêng nó; token là vị trí (từ 1) trong mảng refs.
 #include "clr.h"
 #include <sys/mman.h>
+#include <time.h>
+#define K32(fn, ...) WIN("kernel32", fn, __VA_ARGS__)
 
 extern void cls_ready(Class *c); extern void clr_clear_type_error(void);
 #define DYN 0x800000u
@@ -16,7 +18,7 @@ struct Dyn {
     bool dm; Ent *e; u32 n, cap; i32 *hash; u32 mask; u32 next;      // bảng token động
     u32 strings_n, blob_n, body_n; u8 *body;                          // chỗ đã dùng của các heap
     u32 *nf, *nm; u8 *made;                                           // theo dòng TypeDef: số trường, số phương thức, đã CreateType
-    u64 refs; const u8 *locals; Class *owner;                         // DynamicMethod
+    u32 na, nma; u8 *pe; u32 pe_n; u64 refs; const u8 *locals; Class *owner;                         // DynamicMethod
 };
 static void *reserve(size_t n) { void *p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0); if (p == MAP_FAILED) die("clr: hết vùng địa chỉ cho assembly động"); return p; }
 enum { MB = 1 << 20, STR_CAP = 16 * MB, BLOB_CAP = 32 * MB, BODY_CAP = 64 * MB, TYPE_ROWS = 65536 };
@@ -87,7 +89,8 @@ static Class *shell(ClrThread *t, Object *tb) {
     if (OF(tb, "table_idx", i32) == 1) row = 1;
     else {
         if (im->t[T_TYPEDEF].rows >= TYPE_ROWS) die("clr: assembly động quá nhiều kiểu"); String *n = OF(tb, "tname", String *), *ns = OF(tb, "nspace", String *);
-        row = ROW(T_TYPEDEF, OF(tb, "attrs", u32), h_strn(im, n), h_strn(im, ns), 0, 1, 1); if (out && out->im == im) { ROW(T_NESTED, row, out->row); im->nest_of[row] = out->row; }
+        { const u32 want = OF(tb, "table_idx", u32); if (want >= TYPE_ROWS) die("clr: assembly động quá nhiều kiểu"); while (im->t[T_TYPEDEF].rows < want) ROW(T_TYPEDEF, 0, 0, 0, 0, 1, 1); row = want; } // số dòng phải bằng table_idx: token của TypeBuilder tính từ đó
+        row_set(im, T_TYPEDEF, row, 0, OF(tb, "attrs", u32)); row_set(im, T_TYPEDEF, row, 1, h_strn(im, n)); row_set(im, T_TYPEDEF, row, 2, h_strn(im, ns)); if (out && out->im == im) { ROW(T_NESTED, row, out->row); im->nest_of[row] = out->row; }
         gparams(t, im, OF(tb, "generic_params", Array *), row << 1); Object *p = OF(tb, "parent", Object *);
         if (p) { row_set(im, T_TYPEDEF, row, 3, type_coded(t, im, p)); } if (!out) name_add(im, row, md_name(im, T_TYPEDEF, row, 2), md_name(im, T_TYPEDEF, row, 1));
     }
@@ -163,8 +166,22 @@ static u8 *put_body(ClrThread *t, Image *im, Object *ilg, Array *raw, bool init,
     }
     return p;
 }
+static bool attr_vis(Image *im, Object *cab) { // như Mono: thuộc tính mà kiểu không nhìn thấy được từ module này thì bỏ
+    Object *k = OF(cab, "ctor", Object *); if (k->cls != K.rctor) return true; Class *c = OF(k, "mhandle", Method *)->cls; if (c->kind == K_INST) c = c->gdef; const u32 v = c->flags & 7; return c->im == im || v == 1 || v == 2;
+}
 static void attrs_add(Image *im, u32 parent, Array *v) { // CustomAttributeBuilder[]
-    if (v) for (i32 i = 0; i < v->len; i++) { Object *c = ARR(v, Object *)[i]; if (!c) continue; Array *d = OF(c, "data", Array *); ROW(T_CUSTOMATTR, parent, (tok_new(im, T_MEMBERREF, DM, NULL, OF(c, "ctor", Object *)) & 0xffffff) << 3 | 3, h_blob(im, d->data, (u32)d->len)); }
+    if (v) for (i32 i = 0; i < v->len; i++) { Object *c = ARR(v, Object *)[i]; if (!c || !attr_vis(im, c)) continue; Array *d = OF(c, "data", Array *); ROW(T_CUSTOMATTR, parent, (tok_new(im, T_MEMBERREF, DM, NULL, OF(c, "ctor", Object *)) & 0xffffff) << 3 | 3, h_blob(im, d->data, (u32)d->len)); }
+}
+static void attrs_sync(Image *im, u32 parent, Array *v, u32 *done) { // AssemblyBuilder, ModuleBuilder: thuộc tính thêm lúc nào cũng được
+    LOCKED(); if (v && (u32)v->len > *done) { const u32 r0 = im->t[T_CUSTOMATTR].rows; (void)r0; for (u32 i = *done; i < (u32)v->len; i++) { Object *c = ARR(v, Object *)[i]; if (!c || !attr_vis(im, c)) continue; Array *d = OF(c, "data", Array *); ROW(T_CUSTOMATTR, parent, (tok_new(im, T_MEMBERREF, DM, NULL, OF(c, "ctor", Object *)) & 0xffffff) << 3 | 3, h_blob(im, d->data, (u32)d->len)); } *done = (u32)v->len; } UNLOCK();
+}
+bool dyn_attr_parent(Object *o, Image **im, u32 *coded); bool dyn_attr_parent(Object *o, Image **im, u32 *coded) {
+    if (is_a(o, "AssemblyBuilder")) { *im = OF(o, "_mono_assembly", Image *); *coded = 1 << 5 | 14; attrs_sync(*im, *coded, OF(o, "cattrs", Array *), &(*im)->dyn->na); return true; }
+    if (is_a(o, "ModuleBuilder")) { *im = mod_image(o); *coded = 1 << 5 | 7; attrs_sync(*im, *coded, OF(o, "cattrs", Array *), &(*im)->dyn->nma); return true; }
+    if (is_a(o, "MethodBuilder") || is_a(o, "ConstructorBuilder")) { Method *m = OF(o, "mhandle", Method *); if (!m) return false; *im = m->im; *coded = m->row << 5; return true; }
+    if (is_a(o, "TypeBuilder") || is_a(o, "EnumBuilder")) { Class *c = shell(clr_self, is_a(o, "EnumBuilder") ? OF(o, "_tb", Object *) : o); *im = c->im; *coded = c->row << 5 | 3; return true; }
+    if (is_a(o, "FieldBuilder")) { Field *f = OF(o, "handle", Field *); if (!f) return false; *im = f->cls->im; *coded = f->row << 5 | 1; return true; }
+    return false;
 }
 static void const_add(Image *im, u32 parent, Object *v) {
     if (!v) return; u8 et = ET_CLASS; u32 z = 0; const u8 *p = (u8 *)&z; u32 n = 4; Class *c = v->cls; if (c == K.string) { et = ET_STRING; p = (u8 *)((String *)v)->ch; n = 2 * (u32)((String *)v)->len; } else if (c->is_vt) { if (c->is_enum) c = c->elem; et = c->et; p = (u8 *)(v + 1); n = c->vsize; } ROW(T_CONSTANT, et, parent, h_blob(im, p, n));
@@ -188,7 +205,7 @@ static u32 add_method(ClrThread *t, Image *im, Object *mb, bool ctor) {
     return row;
 }
 IC(em_create) { // TypeBuilder.create_runtime_class
-    Object *volatile tb = A(Object *, 0); Class *c = shell(t, tb); Image *im = c->im; struct Dyn *d = im->dyn; const u32 row = c->row; LOCKED(); if (d->made[row] && row != 1) { UNLOCK(); RET(Object *, type_object(t, c)); return; }
+    Object *volatile tb = A(Object *, 0); if (OF(tb, "table_idx", u32) == 0xffffff) { RET(Object *, type_object(t, K.object)); return; } Class *c = shell(t, tb); Image *im = c->im; struct Dyn *d = im->dyn; const u32 row = c->row; LOCKED(); if (d->made[row] && row != 1) { UNLOCK(); RET(Object *, type_object(t, c)); return; }
     if (row == 1 && c->lv_members) { UNLOCK(); RET(Object *, type_object(t, c)); return; } // <Module> không có gì mới
     Array *fs = OF(tb, "fields", Array *), *ms = OF(tb, "methods", Array *), *cs = OF(tb, "ctors", Array *), *is = OF(tb, "interfaces", Array *); const u32 nf = fs ? OF(tb, "num_fields", u32) : 0, nm = ms ? OF(tb, "num_methods", u32) : 0, nc = cs ? (u32)cs->len : 0; Object *p = OF(tb, "parent", Object *);
     row_set(im, T_TYPEDEF, row, 0, OF(tb, "attrs", u32)); c->flags = OF(tb, "attrs", u32); c->is_abstract = (c->flags & 0x80) != 0; c->before_field_init = (c->flags & 0x100000) != 0; { extern void cls_reparent(Class *, Class *); const GCtx g = cls_ctx(c); Class *np = p ? obj_class(t, im, p, &g) : NULL; if (np != c->parent) { row_set(im, T_TYPEDEF, row, 3, type_coded(t, im, p)); cls_reparent(c, np); } }
@@ -200,7 +217,7 @@ IC(em_create) { // TypeBuilder.create_runtime_class
     const u32 f0 = im->t[T_FIELD].rows + 1, m0 = im->t[T_METHOD].rows + 1; row_set(im, T_TYPEDEF, row, 4, f0); row_set(im, T_TYPEDEF, row, 5, m0);
     for (u32 i = 0; i < nf; i++) {
         Object *f = ARR(fs, Object *)[i]; Buf b = { 0 }; b1(&b, 6); mods(t, im, &b, OF(f, "modReq", Array *), OF(f, "modOpt", Array *)); enc_type(t, &b, OF(f, "type", Object *)); Array *rv = OF(f, "rva_data", Array *); Object *dv = OF(f, "def_value", Object *), *mi = OF(f, "marshal_info", Object *); u32 at = OF(f, "attrs", u32) & 0xffff; if (mi) at |= 0x1000; if (dv) at |= 0x8000; if (rv) at |= 0x100;
-        const u32 r_ = ROW(T_FIELD, at, h_strn(im, OF(f, "name", String *)), h_blob(im, b.p, b.n)); free(b.p); const_add(im, r_ << 2, dv); marsh_add(im, r_ << 1, mi); attrs_add(im, r_ << 5 | 1, OF(f, "cattrs", Array *)); if (OF(f, "offset", i32) >= 0) ROW(T_FIELDLAYOUT, OF(f, "offset", u32), r_); if (rv) { u32 rva; memcpy(body_room(im, (u32)rv->len, &rva), rv->data, (size_t)rv->len); ROW(T_FIELDRVA, rva, r_); }
+        const u32 r_ = ROW(T_FIELD, at, h_strn(im, OF(f, "name", String *)), h_blob(im, b.p, b.n)); free(b.p); const_add(im, r_ << 2, dv); marsh_add(im, r_ << 1, mi); attrs_add(im, r_ << 5 | 1, OF(f, "cattrs", Array *)); if (OF(f, "offset", i32) >= 0) ROW(T_FIELDLAYOUT, OF(f, "offset", u32), r_); if (rv) { u32 rva; u8 *q = body_room(im, (u32)rv->len + 8, &rva); memcpy(q, &rv->len, 4); memcpy(q + 8, rv->data, (size_t)rv->len); ROW(T_FIELDRVA, rva + 8, r_); }
     }
     d->nf[row] = nf; for (u32 i = 0; i < nc; i++) add_method(t, im, ARR(cs, Object *)[i], true); for (u32 i = 0; i < nm; i++) add_method(t, im, ARR(ms, Object *)[i], false); d->nm[row] = nc + nm;
     for (u32 i = 0; i < nm; i++) { Object *m = ARR(ms, Object *)[i]; Array *ov = OF(m, "override_methods", Array *); if (ov) for (i32 k = 0; k < ov->len; k++) ROW(T_METHODIMPL, row, (m0 + nc + i) << 1, (tok_new(im, T_MEMBERREF, DM, NULL, ARR(ov, Object *)[k]) & 0xffffff) << 1 | 1); }
@@ -211,13 +228,16 @@ IC(em_create) { // TypeBuilder.create_runtime_class
     if (es && es->len) { ROW(T_EVENTMAP, row, im->t[T_EVENT].rows + 1); for (i32 i = 0; i < es->len; i++) { Object *q = ARR(es, Object *)[i]; const u32 r_ = ROW(T_EVENT, OF(q, "attrs", u32), h_strn(im, OF(q, "name", String *)), type_coded(t, im, OF(q, "type", Object *))); attrs_add(im, r_ << 5 | 10, OF(q, "cattrs", Array *)); u32 mr; if ((mr = MROW(OF(q, "add_method", Object *)))) ROW(T_METHODSEM, 8, mr, r_ << 1); if ((mr = MROW(OF(q, "remove_method", Object *)))) ROW(T_METHODSEM, 0x10, mr, r_ << 1); if ((mr = MROW(OF(q, "raise_method", Object *)))) ROW(T_METHODSEM, 0x20, mr, r_ << 1); } }
     d->made[row] = 1; cls_members(c); for (u32 i = 0; i < nc; i++) OF(ARR(cs, Object *)[i], "mhandle", Method *) = &c->methods[i]; for (u32 i = 0; i < nm; i++) OF(ARR(ms, Object *)[i], "mhandle", Method *) = &c->methods[nc + i];
     for (u32 i = 0; i < nm; i++) { Array *g = OF(ARR(ms, Object *)[i], "generic_params", Array *); Method *m = &c->methods[nc + i]; if (g) for (i32 k = 0; k < g->len; k++) { Object *x = ARR(g, Object *)[k]; Class *v = m->gargs[k]; v->gpar_flags = OF(x, "attrs", u32); Object *bt = OF(x, "base_type", Object *); Array *ic = OF(x, "iface_constraints", Array *); if (bt) ROW(T_GENPARAMCON, v->gpar_row, type_coded(t, im, bt)); if (ic) for (i32 q = 0; q < ic->len; q++) ROW(T_GENPARAMCON, v->gpar_row, type_coded(t, im, ARR(ic, Object *)[q])); } }
-    cls_layout(c); for (u32 i = 0; i < nf && i < c->nfields; i++) OF(ARR(fs, Object *)[i], "handle", Field *) = &c->fields[i]; UNLOCK(); if (clr_pending_type_error()) clr_throw_type_error(t);
+    cls_layout(c);
+    if (c->parent == K.enum_) { u32 k = 0; Field *v = NULL; for (u32 i = 0; i < c->nfields; i++) if (!(c->fields[i].flags & F_STATIC)) k++, v = &c->fields[i]; const char *e = NULL; if (k != 1) e = "an enum must have exactly one instance field"; else if ((c->flags & 0x18) != 0) e = "an enum must have automatic layout"; else if (v->type && !(v->type->im == corlib && v->type->et >= ET_BOOLEAN && v->type->et <= ET_U8) && !(v->type->et == ET_I || v->type->et == ET_U) && !v->type->is_enum) e = "an enum must have an integral underlying type"; if (e) { d->made[row] = 0; UNLOCK(); clr_throw_new(t, "System", "TypeLoadException", "Could not load type '%s': %s.", c->name, e); } }
+    for (u32 i = 0; i < nf && i < c->nfields; i++) OF(ARR(fs, Object *)[i], "handle", Field *) = &c->fields[i]; UNLOCK(); if (clr_pending_type_error()) clr_throw_type_error(t);
     cls_vtable(c); if (clr_pending_type_error()) clr_throw_type_error(t); RET(Object *, type_object(t, c));
 }
 
 // ---- assembly và module ----
 IC(em_asm) {
     Object *ab = A(Object *, 0); char *n = str_c(OF(ab, "name", String *)); Image *im = dyn_image(n); free(n); String *v = OF(ab, "version", String *); if (v) { char *s = str_c(v); unsigned x[4] = { 0 }; sscanf(s, "%u.%u.%u.%u", x, x + 1, x + 2, x + 3); for (int i = 0; i < 4; i++) im->ver[i] = (u16)x[i]; free(s); }
+    if (OF(ab, "culture", String *)) { char *q = str_c(OF(ab, "culture", String *)); im->culture = perm_str(q); free(q); } { Array *k = OF(ab, "public_key", Array *); if (k && k->len > 16) { public_key_token(k->data, (u32)k->len, im->token); im->has_token = true; } }
     OF(ab, "_mono_assembly", Image *) = im; gc_root(&im->asm_obj); im->asm_obj = ab; extern void image_link(Image *); LOCKED(); image_link(im); UNLOCK();
 }
 IC(em_mod) { Object *mb = A(Object *, 0), *ab = OF(mb, "assemblyb", Object *); Image *im = OF(ab, "_mono_assembly", Image *); LOCKED(); if (im->mod_obj) { Image *n = dyn_image(im->name); n->asm_obj = im->asm_obj; gc_root(&n->asm_obj); memcpy(n->ver, im->ver, sizeof n->ver); im = n; } gc_root(&im->mod_obj); im->mod_obj = mb; UNLOCK(); OF(mb, "_impl", Image *) = im; }
@@ -230,7 +250,172 @@ IC(em_token) { if (!A(Object *, 1)) throw_argnull(t, "obj"); RET(u32, obj_token(
 IC(em_mtoken) { Array *v = A(Array *, 2); if (v && v->len) clr_unsupported("gọi phương thức vararg trong Reflection.Emit"); if (!A(Object *, 1)) throw_argnull(t, "method"); RET(u32, obj_token(A(Object *, 0), A(Object *, 1))); }
 IC(em_reg) { Object *mb = A(Object *, 0), *o = A(Object *, 1); const u32 k = A(u32, 2); LOCKED(); ent_put(mod_image(mb), k, 0, NULL, o); UNLOCK(); }
 IC(em_getreg) { Ent *e = ent_get(mod_image(A(Object *, 0)), A(u32, 1)); RET(Object *, e && e->gc ? gch_get(e->gc) : NULL); }
-IC(em_save) { (void)a; clr_unsupported("AssemblyBuilder.Save"); }
+// ---- AssemblyBuilder.Save: đổi Image trong bộ nhớ thành tệp PE ----
+// Dòng TypeDef giữ nguyên số; trường, phương thức, tham số, tham số generic được đánh số lại cho đúng thứ tự chuẩn.
+// Token động và ET_INTERNAL trong chữ ký đổi thành TypeRef, MemberRef, TypeSpec... của tệp mới.
+static void te(ClrThread *t) { if (clr_pending_type_error()) { UNLOCK(); clr_throw_type_error(t); } } // em_save đang giữ khoá đúng một lần
+typedef struct { u32 *v; u32 n, cap; } Tab;
+typedef struct { u64 *k; u32 *v; u32 n, mask; } Map;
+typedef struct { ClrThread *t; Image *im; Tab tb[T_GENPARAMCON + 1]; Buf str, blob, us, guid, code, res; Map mstr, mblob, mptr, mus; u32 *fm, *mm, *pm, *gm; u32 base; bool main; } Sv;
+static u32 *map_at(Map *m, u64 key) { // 0: chưa có
+    if (m->n * 2 >= m->mask) { const u32 q = m->mask ? m->mask * 2 + 1 : 255; u64 *k = calloc(q + 1, 8); u32 *v = calloc(q + 1, 4); for (u32 i = 0; m->mask && i <= m->mask; i++) if (m->k[i]) { u32 x = (u32)(m->k[i] * 0x9e3779b97f4a7c15ull >> 32) & q; while (k[x]) x = (x + 1) & q; k[x] = m->k[i]; v[x] = m->v[i]; } free(m->k); free(m->v); m->k = k; m->v = v; m->mask = q; }
+    u32 x = (u32)(key * 0x9e3779b97f4a7c15ull >> 32) & m->mask; while (m->k[x] && m->k[x] != key) x = (x + 1) & m->mask; if (!m->k[x]) { m->k[x] = key; m->n++; } return &m->v[x];
+}
+static u64 hash64(const u8 *p, size_t n) { u64 h = 0xcbf29ce484222325ull ^ n; for (size_t i = 0; i < n; i++) h = (h ^ p[i]) * 0x100000001b3ull; h ^= h >> 29; h *= 0xbf58476d1ce4e5b9ull; return h | 1; }
+#define SROW(tbl, ...) sv_row(S, tbl, (u32[9]){ __VA_ARGS__ })
+static u32 sv_row(Sv *S, int tb, const u32 *v) { Tab *q = &S->tb[tb]; if (q->n == q->cap) { q->cap = q->cap * 2 + 16; q->v = realloc(q->v, q->cap * 36ul); } memcpy(q->v + 9ul * q->n, v, 36); return ++q->n; }
+static u32 sv_str(Sv *S, const char *s) { if (!*s) return 0; const size_t n = strlen(s) + 1; u64 h = hash64((const u8 *)s, n); for (;; h += 2) { u32 *at = map_at(&S->mstr, h); if (*at && !strcmp((char *)S->str.p + *at, s)) return *at; if (!*at) { *at = S->str.n; bn(&S->str, s, (u32)n); return *at; } } }
+static u32 sv_sobj(Sv *S, String *s) { if (!s) return 0; char *c = str_c(s); const u32 k = sv_str(S, c); free(c); return k; }
+static u32 sv_blob(Sv *S, const u8 *p, u32 n) { if (!n) return 0; Buf b = { 0 }; bu(&b, n); bn(&b, p, n); u64 h = hash64(b.p, b.n); for (;; h += 2) { u32 *at = map_at(&S->mblob, h); if (*at && *at + b.n <= S->blob.n && !memcmp(S->blob.p + *at, b.p, b.n)) { free(b.p); return *at; } if (!*at) { *at = S->blob.n; bn(&S->blob, b.p, b.n); free(b.p); return *at; } } }
+static u32 sv_bufblob(Sv *S, Buf *b) { const u32 k = sv_blob(S, b->p, b->n); free(b->p); return k; }
+static u32 sv_us(Sv *S, String *s) { const u32 n = (u32)s->len; u64 h = hash64((const u8 *)s->ch, 2ul * n); u32 *at = map_at(&S->mus, h); if (*at) { const u8 *q = S->us.p + *at; const u32 k = sig_u(&q); if (k == 2 * n + 1 && !memcmp(q, s->ch, 2ul * n)) return 0x70000000u | *at; } const u32 r = S->us.n; *at = r; bu(&S->us, 2 * n + 1); bn(&S->us, s->ch, 2 * n); u8 f = 0; for (u32 i = 0; i < n; i++) { const u16 c = s->ch[i]; if (c >> 8 || (c >= 1 && c <= 8) || (c >= 0xe && c <= 0x1f) || c == 0x27 || c == 0x2d || c == 0x7f) f = 1; } b1(&S->us, f); return 0x70000000u | r; }
+static u32 sv_asmref(Sv *S, Image *im) { u32 *at = map_at(&S->mptr, (u64)im); if (*at) return *at; Buf b = { 0 }; if (im->has_token) bn(&b, im->token, 8); const u32 tk = b.n ? sv_bufblob(S, &b) : 0; const u32 r = SROW(T_ASMREF, im->ver[0], im->ver[1], im->ver[2], im->ver[3], 0, tk, sv_str(S, im->name), sv_str(S, im->culture ? im->culture : "")); *map_at(&S->mptr, (u64)im) = r; return r; }
+static u32 sv_modref(Sv *S, const char *n) { for (u32 i = 0; i < S->tb[T_MODULEREF].n; i++) if (!strcmp((char *)S->str.p + S->tb[T_MODULEREF].v[9 * i], n)) return i + 1; return SROW(T_MODULEREF, sv_str(S, n)); }
+static u32 sv_typeref(Sv *S, Class *c) {
+    u32 *at = map_at(&S->mptr, (u64)c); if (*at) return *at; u32 scope; if (c->nest) scope = sv_typeref(S, c->nest) << 2 | 3; else if (c->im->dyn && c->im->asm_obj == S->im->asm_obj && c->im->mod_obj) { char *n = str_c(OF(c->im->mod_obj, "fqname", String *)); scope = sv_modref(S, n) << 2 | 1; free(n); } else scope = sv_asmref(S, c->im) << 2 | 2;
+    const u32 r = SROW(T_TYPEREF, scope, sv_str(S, md_name(c->im, T_TYPEDEF, c->row, 1)), sv_str(S, md_name(c->im, T_TYPEDEF, c->row, 2))); *map_at(&S->mptr, (u64)c) = r; return r;
+}
+static void sv_type(Sv *S, Buf *b, Class *c);
+static u32 sv_spec(Sv *S, Class *c) { u32 *at = map_at(&S->mptr, (u64)c ^ 1ull << 62); if (*at) return *at; Buf b = { 0 }; sv_type(S, &b, c); const u32 r = SROW(T_TYPESPEC, sv_bufblob(S, &b)); *map_at(&S->mptr, (u64)c ^ 1ull << 62) = r; return r; }
+static u32 sv_coded(Sv *S, Class *c, bool open) { // TypeDefOrRef; open: kiểu generic trần, không thay bằng thể hiện trên chính tham số của nó
+    if (c->kind == K_DEF && (open || !c->is_gdef)) return c->im == S->im ? c->row << 2 : sv_typeref(S, c) << 2 | 1; return sv_spec(S, c) << 2 | 2;
+}
+static void sv_type(Sv *S, Buf *b, Class *c) {
+    switch (c->kind) {
+        case K_SZARRAY: b1(b, ET_SZARRAY); sv_type(S, b, c->elem); return; case K_PTR: b1(b, ET_PTR); sv_type(S, b, c->elem); return; case K_BYREF: b1(b, ET_BYREF); sv_type(S, b, c->elem); return;
+        case K_MDARRAY: b1(b, ET_ARRAY); sv_type(S, b, c->elem); bu(b, c->rank); bu(b, 0); bu(b, c->rank); for (int i = 0; i < c->rank; i++) bu(b, 0); return;
+        case K_VAR: b1(b, ET_VAR); bu(b, c->gpar_index); return; case K_MVAR: b1(b, ET_MVAR); bu(b, c->gpar_index); return;
+        case K_FNPTR: clr_unsupported("con trỏ hàm trong AssemblyBuilder.Save");
+    }
+    Class *d = c->kind == K_INST ? c->gdef : c; cls_layout(d); if (c->kind == K_INST || c->is_gdef) { b1(b, ET_GENERICINST); b1(b, d->is_vt ? ET_VALUETYPE : ET_CLASS); bu(b, sv_coded(S, d, true)); bu(b, c->ngargs); for (u32 i = 0; i < c->ngargs; i++) sv_type(S, b, c->gargs[i]); return; }
+    if (d->im == corlib && d->et != ET_CLASS && d->et != ET_VALUETYPE && d->et && !d->is_enum && d->kind == K_DEF) { b1(b, d->et); return; } b1(b, d->is_vt ? ET_VALUETYPE : ET_CLASS); bu(b, sv_coded(S, d, true));
+}
+static void sv_msig(Sv *S, Buf *b, Image *si, const u8 **p);
+static void sv_sig(Sv *S, Buf *b, Image *si, const u8 **p) { // một kiểu trong chữ ký của si
+    const u8 e = *(*p)++; Class *c;
+    switch (e) {
+        case ET_INTERNAL: memcpy(&c, *p, 8); *p += 8; sv_type(S, b, c); return;
+        case ET_CMOD_REQD: case ET_CMOD_OPT: c = cls_token(si, tok_typedefref(sig_u(p)), NULL); te(S->t); b1(b, e); bu(b, sv_coded(S, c, false)); sv_sig(S, b, si, p); return;
+        case ET_PTR: case ET_BYREF: case ET_SZARRAY: case ET_PINNED: case ET_SENTINEL: b1(b, e); sv_sig(S, b, si, p); return;
+        case ET_ARRAY: { b1(b, e); sv_sig(S, b, si, p); const u32 rk = sig_u(p), ns = sig_u(p); bu(b, rk); bu(b, ns); for (u32 i = 0; i < ns; i++) bu(b, sig_u(p)); const u32 nl = sig_u(p); bu(b, nl ? nl : rk); for (u32 i = 0; i < nl; i++) bu(b, sig_u(p)); if (!nl) for (u32 i = 0; i < rk; i++) bu(b, 0); return; }
+        case ET_VAR: case ET_MVAR: b1(b, e); bu(b, sig_u(p)); return;
+        case ET_CLASS: case ET_VALUETYPE: c = cls_token(si, tok_typedefref(sig_u(p)), NULL); te(S->t); b1(b, e); bu(b, sv_coded(S, c, true)); return;
+        case ET_GENERICINST: { const u8 k = *(*p)++; if (k == ET_INTERNAL) { memcpy(&c, *p, 8); *p += 8; } else { c = cls_token(si, tok_typedefref(sig_u(p)), NULL); te(S->t); } cls_layout(c); b1(b, e); b1(b, c->is_vt ? ET_VALUETYPE : ET_CLASS); bu(b, sv_coded(S, c, true)); const u32 n = sig_u(p); bu(b, n); for (u32 i = 0; i < n; i++) sv_sig(S, b, si, p); return; }
+        case ET_FNPTR: b1(b, e); sv_msig(S, b, si, p); return;
+        default: b1(b, e);
+    }
+}
+static void sv_msig(Sv *S, Buf *b, Image *si, const u8 **p) { // cả chữ ký trường, biến, thuộc tính
+    const u8 cc = *(*p)++, k = cc & 15; b1(b, cc); if (k == 6) { sv_sig(S, b, si, p); return; } if (cc & 0x10 && k != 10) bu(b, sig_u(p)); u32 n = sig_u(p); bu(b, n); if (k != 7 && k != 10) n++; while (n--) sv_sig(S, b, si, p);
+}
+static u32 sv_sigblob(Sv *S, Image *si, const u8 *p) { Buf b = { 0 }; sv_msig(S, &b, si, &p); return sv_bufblob(S, &b); }
+static u32 sv_parent(Sv *S, Class *c) { return c->kind == K_DEF && !c->is_gdef ? c->im == S->im ? c->row << 3 : sv_typeref(S, c) << 3 | 1 : sv_spec(S, c) << 3 | 4; } // MemberRefParent
+static u32 sv_method(Sv *S, Method *m) { // token
+    if (m->gdef) { u32 *at = map_at(&S->mptr, (u64)m ^ 1ull << 61); if (*at) return *at; const u32 k = sv_method(S, m->gdef); Buf b = { 0 }; b1(&b, 10); bu(&b, m->ngargs); for (u32 i = 0; i < m->ngargs; i++) sv_type(S, &b, m->gargs[i]); const u32 r = 0x2b000000u | SROW(T_METHODSPEC, (k & 0xffffff) << 1 | (k >> 24 == T_MEMBERREF), sv_bufblob(S, &b)); *map_at(&S->mptr, (u64)m ^ 1ull << 61) = r; return r; }
+    Class *c = m->cls; if (c->kind == K_DEF && c->im == S->im && !c->is_gdef) return 0x06000000u | S->mm[m->row]; u32 *at = map_at(&S->mptr, (u64)m); if (*at) return *at; u32 sg;
+    if (c->kind == K_SZARRAY || c->kind == K_MDARRAY) { mth_sig(m); Buf b = { 0 }; b1(&b, 0x20); bu(&b, m->nparams); if (m->ret->st == S_VOID) b1(&b, ET_VOID); else sv_type(S, &b, !strcmp(m->name, "Get") ? c->elem : m->ret); for (int i = 0; i < m->nparams; i++) sv_type(S, &b, m->params[i]); sg = sv_bufblob(S, &b); } else sg = sv_sigblob(S, m->im, m->sig ? m->sig : md_blob(m->im, md(m->im, T_METHOD, m->row, 4), NULL));
+    const u32 par = sv_parent(S, c), r = 0x0a000000u | SROW(T_MEMBERREF, par, sv_str(S, m->name), sg); *map_at(&S->mptr, (u64)m) = r; return r;
+}
+static u32 sv_field(Sv *S, Field *f) { Class *c = f->cls; if (c->kind == K_DEF && c->im == S->im && !c->is_gdef) return 0x04000000u | S->fm[f->row]; u32 *at = map_at(&S->mptr, (u64)f); if (*at) return *at; Image *si = (c->kind == K_INST ? c->gdef : c)->im; const u32 sg = sv_sigblob(S, si, md_blob(si, md(si, T_FIELD, f->row, 2), NULL)), par = sv_parent(S, c), r = 0x0a000000u | SROW(T_MEMBERREF, par, sv_str(S, f->name), sg); *map_at(&S->mptr, (u64)f) = r; return r; }
+static u32 sv_ctype(Sv *S, u32 v, bool open) { if (!v) return 0; Class *c = cls_token(S->im, tok_typedefref(v), NULL); te(S->t); return sv_coded(S, c, open); } // cột TypeDefOrRef cũ -> mới
+static u32 sv_mtok(Sv *S, u32 tok) { if (tok >> 24 == T_METHOD && !(tok & DYN) && !ent_get(S->im, tok)) return 0x06000000u | S->mm[tok & 0xffffff]; Method *m = NULL; Ent *e; Object *o = dyn_obj(S->im, tok, &e); if (o) m = obj_method(S->t, S->im, o, NULL, true); te(S->t); if (!m) clr_throw_new(S->t, "System", "BadImageFormatException", "Bad method token 0x%08x.", tok); return sv_method(S, m); }
+static u32 sv_token(Sv *S, u32 tok, u32 op) {
+    static const u8 tt[3] = { T_TYPEDEF, T_TYPEREF, T_TYPESPEC }; const u32 tb = tok >> 24; Image *im = S->im; if (tb == 0x70) { String *s = dyn_string(im, tok); return s ? sv_us(S, s) : tok; }
+    if (op == 0x29) { const u8 *q = dyn_sig(im, tok); if (!q) return tok; return 0x11000000u | SROW(T_SIGNATURE, sv_sigblob(S, im, q)); }
+    if (!(tok & DYN) && !ent_get(im, tok)) { if (tb == T_METHOD) return 0x06000000u | S->mm[tok & 0xffffff]; if (tb == T_FIELD) return 0x04000000u | S->fm[tok & 0xffffff]; return tok; }
+    const int k = dyn_kind(im, tok); if (k == DT) { Class *c = dyn_class(im, tok, NULL); te(S->t); const u32 v = sv_coded(S, c, op == 0xd0); return (u32)tt[v & 3] << 24 | v >> 2; }
+    if (k == DF) { Field *f = dyn_field(im, tok, NULL); te(S->t); return sv_field(S, f); } return sv_mtok(S, tok);
+}
+static void pad4(Buf *b, u32 n) { while (b->n % n) b1(b, 0); }
+static u32 sv_body(Sv *S, const u8 *p) { // thân do put_body viết: luôn đầu 12 byte
+    extern u32 il_length(const u8 *); u32 n, ls; memcpy(&n, p + 4, 4); memcpy(&ls, p + 8, 4); if (ls) ls = 0x11000000u | SROW(T_SIGNATURE, sv_sigblob(S, S->im, md_blob(S->im, md(S->im, T_SIGNATURE, ls & 0xffffff, 0), NULL))); u8 *c = malloc(n + 8); memcpy(c, p + 12, n); memset(c + n, 0, 8);
+    for (u32 i = 0; i < n;) { const u32 op = c[i], k = il_length(c + i); const u32 o2 = op == 0xfe ? c[i + 1] | 0x100u : op; const bool tk = op == 0xfe ? o2 == 0x106 || o2 == 0x107 || o2 == 0x115 || o2 == 0x116 || o2 == 0x11c : (op >= 0x27 && op <= 0x29) || (op >= 0x6f && op <= 0x75) || op == 0x79 || (op >= 0x7b && op <= 0x81) || op == 0x8c || op == 0x8d || op == 0x8f || (op >= 0xa3 && op <= 0xa5) || op == 0xc2 || op == 0xc6 || op == 0xd0; if (tk && i + k <= n) { u32 v; u8 *q = c + i + (op == 0xfe ? 2 : 1); memcpy(&v, q, 4); v = sv_token(S, v, o2); memcpy(q, &v, 4); } i += k; }
+    pad4(&S->code, 4); const u32 rva = S->base + S->code.n; bn(&S->code, p, 8); bn(&S->code, &ls, 4); bn(&S->code, c, n); free(c); if (!(p[0] & 8)) return rva; const u8 *x = p + 12 + ((n + 3) & ~3u); u32 hd; memcpy(&hd, x, 4); x += 4; pad4(&S->code, 4); bn(&S->code, &hd, 4); for (u32 i = 0; i < (hd >> 8) / 24; i++, x += 24) { u32 w[6]; memcpy(w, x, 24); if (!w[0]) w[5] = sv_token(S, w[5], 0x74); bn(&S->code, w, 24); } return rva;
+}
+static int sv_key, sv_key2; static int sv_cmp(const void *a, const void *b) { const u32 *x = a, *y = b; if (x[sv_key] != y[sv_key]) return x[sv_key] < y[sv_key] ? -1 : 1; if (sv_key2 >= 0 && x[sv_key2] != y[sv_key2]) return x[sv_key2] < y[sv_key2] ? -1 : 1; return x[8] < y[8] ? -1 : x[8] > y[8]; }
+static void sv_sort(Sv *S, int tb, int k, int k2) { Tab *q = &S->tb[tb]; for (u32 i = 0; i < q->n; i++) q->v[9 * i + 8] = i; sv_key = k; sv_key2 = k2; if (q->n) qsort(q->v, q->n, 36, sv_cmp); for (u32 i = 0; i < q->n; i++) q->v[9 * i + 8] = 0; }
+#define VT(arr, i, T, name) (*(T *)((arr)->data + (u64)(i) * (arr)->o.cls->elem->vsize + cls_field((arr)->o.cls->elem, name)->offset)) // trường của phần tử kiểu giá trị
+static void sv_decl(Sv *S, u32 parent, Array *v) { if (v) for (i32 i = 0; i < v->len; i++) { String *s = VT(v, i, String *, "pset"); SROW(T_DECLSEC, VT(v, i, u32, "action"), parent, s ? sv_blob(S, (const u8 *)s->ch, 2 * (u32)s->len) : 0); } }
+static void sv_resources(Sv *S, Array *v, u32 impl) {
+    if (v) for (i32 i = 0; i < v->len; i++) {
+        Array *d = VT(v, i, Array *, "data"); String *n = VT(v, i, String *, "name"), *fn = VT(v, i, String *, "filename"); const u32 at = VT(v, i, u32, "attrs"); if (impl) { SROW(T_MANRES, VT(v, i, u32, "offset"), at, sv_sobj(S, n), impl); continue; }
+        if (fn) { u8 h[20]; if (d) sha1_buf(d->data, (size_t)d->len, h); const u32 k = SROW(T_FILE, 1, sv_sobj(S, fn), d ? sv_blob(S, h, 20) : 0); SROW(T_MANRES, 0, at, sv_sobj(S, n), k << 2); continue; }
+        pad4(&S->res, 8); const u32 off = S->res.n, len = d ? (u32)d->len : 0; bn(&S->res, &len, 4); if (d) bn(&S->res, d->data, len); VT(v, i, u32, "offset") = off; SROW(T_MANRES, off, at, sv_sobj(S, n), 0);
+    }
+}
+static void sv_hashfile(Sv *S, ClrThread *t, Object *ab, String *fq, u8 out[20]) { // băm tệp module đã ghi
+    (void)S; String *dir = OF(ab, "dir", String *); u16 w[1024]; u32 n = 0; if (dir && dir->len && dir->len < 700) { memcpy(w, dir->ch, 2ul * (u32)dir->len); n = (u32)dir->len; if (w[n - 1] != '\\' && w[n - 1] != '/') w[n++] = '\\'; } if (fq->len < 300) { memcpy(w + n, fq->ch, 2ul * (u32)fq->len); n += (u32)fq->len; } w[n] = 0;
+    const u64 h = K32(CreateFileW, (u64)w, 0x80000000u, 7, 0, 3, 0x80, 0); if (h == ~0ull) { memset(out, 0, 20); return; } const u32 z = (u32)K32(GetFileSize, h, 0); u8 *b = malloc(z + 1ul); u32 got = 0; K32(ReadFile, h, (u64)b, z, (u64)&got, 0); K32(CloseHandle, h); sha1_buf(b, got, out); free(b);
+}
+static u32 rs_dir(Buf *b, u32 n) { const u32 at = b->n, z = 0; bn(b, &z, 4); bn(b, &z, 4); bn(b, &z, 4); const u32 k = n << 16; bn(b, &k, 4); for (u32 i = 0; i < 2 * n; i++) bn(b, &z, 4); return at; }
+static void sv_win32(Buf *b, Array *v, u32 rva) { // .rsrc: kiểu -> số -> ngôn ngữ
+    typedef struct { u32 ty, id, lang; Array *d; } R; const u32 n = (u32)v->len; R *r = calloc(n, sizeof *r); for (u32 i = 0; i < n; i++) { R x = { VT(v, i, u32, "res_type"), VT(v, i, u32, "res_id"), VT(v, i, u32, "lang_id"), VT(v, i, Array *, "data") }; u32 k = i; while (k && (r[k - 1].ty > x.ty || (r[k - 1].ty == x.ty && (r[k - 1].id > x.id || (r[k - 1].id == x.id && r[k - 1].lang > x.lang))))) { r[k] = r[k - 1]; k--; } r[k] = x; }
+#define W32(at, val) do { const u32 v_ = (val); memcpy(b->p + (at), &v_, 4); } while (0)
+    u32 nt = 0; for (u32 i = 0; i < n; i++) nt += !i || r[i].ty != r[i - 1].ty; const u32 top = rs_dir(b, nt); u32 a = 0, *leaf = calloc(n, 4);
+    for (u32 i = 0; i < n;) { u32 e = i, ni = 0; while (e < n && r[e].ty == r[i].ty) { ni += e == i || r[e].id != r[e - 1].id; e++; } const u32 d2 = rs_dir(b, ni); W32(top + 16 + 8 * a, r[i].ty); W32(top + 20 + 8 * a, d2 | 0x80000000u); a++; u32 q = 0; while (i < e) { u32 f = i; while (f < e && r[f].id == r[i].id) f++; const u32 d3 = rs_dir(b, f - i); W32(d2 + 16 + 8 * q, r[i].id); W32(d2 + 20 + 8 * q, d3 | 0x80000000u); q++; for (u32 k = 0; i < f; i++, k++) { W32(d3 + 16 + 8 * k, r[i].lang); leaf[i] = d3 + 20 + 8 * k; } } }
+    for (u32 i = 0; i < n; i++) { const u32 z[4] = { 0, r[i].d ? (u32)r[i].d->len : 0, 0, 0 }; W32(leaf[i], b->n); leaf[i] = b->n; bn(b, z, 16); } for (u32 i = 0; i < n; i++) { pad4(b, 8); W32(leaf[i], rva + b->n); if (r[i].d) bn(b, r[i].d->data, (u32)r[i].d->len); } free(leaf); free(r);
+}
+static void sv_metadata(Sv *S, Buf *o) {
+    extern void md_widths(Table *, u8); extern const u8 *md_columns(int); pad4(&S->str, 4); pad4(&S->us, 4); pad4(&S->blob, 4); Table w[T_GENPARAMCON + 1] = { 0 }; u64 valid = 0; for (int i = 0; i <= T_GENPARAMCON; i++) if ((w[i].rows = S->tb[i].n)) valid |= 1ull << i; const u8 heaps = (u8)((S->str.n > 0xffff) | (S->blob.n > 0xffff) << 2); md_widths(w, heaps); Buf b = { 0 };
+    { const u32 z = 0; bn(&b, &z, 4); b1(&b, 2); b1(&b, 0); b1(&b, heaps); b1(&b, 1); bn(&b, &valid, 8); const u64 sorted = 0x16003325fa00ull; bn(&b, &sorted, 8); for (int i = 0; i <= T_GENPARAMCON; i++) if (w[i].rows) bn(&b, &w[i].rows, 4); }
+    for (int i = 0; i <= T_GENPARAMCON; i++) for (u32 r = 0; r < w[i].rows; r++) for (int c = 0; c < w[i].ncol; c++) bn(&b, &S->tb[i].v[9 * r + (u32)c], w[i].w[c]); pad4(&b, 4);
+    const struct { const char *n; Buf *b; } st[5] = { { "#~", &b }, { "#Strings", &S->str }, { "#US", &S->us }, { "#GUID", &S->guid }, { "#Blob", &S->blob } }; const u32 h[4] = { 0x424a5342, 0x10001, 0, 12 }; bn(o, h, 16); bn(o, "v4.0.30319\0", 12); const u32 fs = 5u << 16; bn(o, &fs, 4); u32 at = 32; for (int i = 0; i < 5; i++) at += 8 + (((u32)strlen(st[i].n) + 4) & ~3u);
+    for (int i = 0; i < 5; i++) { bn(o, &at, 4); bn(o, &st[i].b->n, 4); char nm[12] = { 0 }; strcpy(nm, st[i].n); bn(o, nm, ((u32)strlen(nm) + 4) & ~3u); at += st[i].b->n; } for (int i = 0; i < 5; i++) bn(o, st[i].b->p, st[i].b->n); free(b.p);
+}
+IC(em_save) { // ModuleBuilder.build_metadata
+    Object *mb = A(Object *, 0), *ab = OF(mb, "assemblyb", Object *); Image *im = mod_image(mb); struct Dyn *d = im->dyn; Sv *S = calloc(1, sizeof *S); S->t = t; S->im = im; S->base = 0x2000 + 80; S->main = OF(mb, "is_main", u8); b1(&S->str, 0); b1(&S->blob, 0); b1(&S->us, 0); LOCKED();
+    if (S->main) attrs_sync(im, 1 << 5 | 14, OF(ab, "cattrs", Array *), &d->na); attrs_sync(im, 1 << 5 | 7, OF(mb, "cattrs", Array *), &d->nma); if (OF(ab, "loaded_modules", Array *) && S->main) { UNLOCK(); clr_unsupported("AddModule trong AssemblyBuilder.Save"); }
+    Array *gd = OF(mb, "guid", Array *); if (gd) bn(&S->guid, gd->data, (u32)gd->len); SROW(T_MODULE, 0, sv_sobj(S, OF(mb, S->main ? "fqname" : "name", String *)), gd ? 1 : 0, 0, 0);
+    const u32 nt = im->t[T_TYPEDEF].rows, nf = im->t[T_FIELD].rows, nm = im->t[T_METHOD].rows, np = im->t[T_PARAM].rows, ng = im->t[T_GENPARAM].rows; S->fm = calloc(nf + 1, 4); S->mm = calloc(nm + 1, 4); S->pm = calloc(np + 1, 4); S->gm = calloc(ng + 1, 4); u32 *fo = calloc(nf + 1, 4), *mo = calloc(nm + 1, 4), *po = calloc(np + 1, 4), kf = 0, km = 0, kp = 0;
+    // số mới của trường, phương thức, tham số
+    for (u32 i = 1; i <= nt; i++) { const u32 f0 = md(im, T_TYPEDEF, i, 4), m0 = md(im, T_TYPEDEF, i, 5); for (u32 k = 0; k < d->nf[i]; k++) { S->fm[f0 + k] = ++kf; fo[kf] = f0 + k; } for (u32 k = 0; k < d->nm[i]; k++) { const u32 r0 = m0 + k; S->mm[r0] = ++km; mo[km] = r0; const u32 p0 = md(im, T_METHOD, r0, 5), pe = r0 < nm ? md(im, T_METHOD, r0 + 1, 5) : np + 1; for (u32 q = p0; q < pe; q++) { S->pm[q] = ++kp; po[kp] = q; } } }
+    { u32 cf = 1, cm = 1; for (u32 i = 1; i <= nt; i++) { const u32 fl = md(im, T_TYPEDEF, i, 0); SROW(T_TYPEDEF, fl, sv_str(S, md_name(im, T_TYPEDEF, i, 1)), sv_str(S, md_name(im, T_TYPEDEF, i, 2)), fl & 0x20 ? 0 : sv_ctype(S, md(im, T_TYPEDEF, i, 3), false), cf, cm); cf += d->nf[i]; cm += d->nm[i]; } }
+    for (u32 i = 1; i <= ng; i++) { const u32 o = md(im, T_GENPARAM, i, 2); SROW(T_GENPARAM, md(im, T_GENPARAM, i, 0), md(im, T_GENPARAM, i, 1), o & 1 ? S->mm[o >> 1] << 1 | 1 : o, sv_str(S, md_name(im, T_GENPARAM, i, 3)), i); } { Tab *q = &S->tb[T_GENPARAM]; sv_key = 2; sv_key2 = 0; if (q->n) { for (u32 i = 0; i < q->n; i++) q->v[9 * i + 8] = 0; qsort(q->v, q->n, 36, sv_cmp); } for (u32 i = 0; i < q->n; i++) { S->gm[q->v[9 * i + 4]] = i + 1; q->v[9 * i + 4] = 0; } }
+    for (u32 i = 1; i <= kf; i++) { const u32 r0 = fo[i]; SROW(T_FIELD, md(im, T_FIELD, r0, 0), sv_str(S, md_name(im, T_FIELD, r0, 1)), sv_sigblob(S, im, md_blob(im, md(im, T_FIELD, r0, 2), NULL))); }
+    for (u32 i = 1; i <= kp; i++) SROW(T_PARAM, md(im, T_PARAM, po[i], 0), md(im, T_PARAM, po[i], 1), sv_str(S, md_name(im, T_PARAM, po[i], 2)));
+    { u32 cp = 1; for (u32 i = 1; i <= km; i++) { const u32 r0 = mo[i], rva = md(im, T_METHOD, r0, 0), p0 = md(im, T_METHOD, r0, 5), pe = r0 < nm ? md(im, T_METHOD, r0 + 1, 5) : np + 1; SROW(T_METHOD, rva ? sv_body(S, d->body + rva) : 0, md(im, T_METHOD, r0, 1), md(im, T_METHOD, r0, 2), sv_str(S, md_name(im, T_METHOD, r0, 3)), sv_sigblob(S, im, md_blob(im, md(im, T_METHOD, r0, 4), NULL)), cp); cp += pe - p0; } }
+#define EACH(tb) for (u32 i = 1; i <= im->t[tb].rows; i++)
+#define C(tb, k) md(im, tb, i, k)
+#define BL(tb, k) ({ u32 n_; const u8 *p_ = md_blob(im, C(tb, k), &n_); sv_blob(S, p_, n_); })
+    EACH(T_IFACEIMPL) SROW(T_IFACEIMPL, C(T_IFACEIMPL, 0), sv_ctype(S, C(T_IFACEIMPL, 1), false)); sv_sort(S, T_IFACEIMPL, 0, -1);
+    EACH(T_CONSTANT) { const u32 v = C(T_CONSTANT, 1); SROW(T_CONSTANT, C(T_CONSTANT, 0), ((v & 3) == 0 ? S->fm[v >> 2] : (v & 3) == 1 ? S->pm[v >> 2] : v >> 2) << 2 | (v & 3), BL(T_CONSTANT, 2)); } sv_sort(S, T_CONSTANT, 1, -1);
+    EACH(T_CUSTOMATTR) { u32 v = C(T_CUSTOMATTR, 0), k = v & 31, r_ = v >> 5; const u32 ct = C(T_CUSTOMATTR, 1); if (k == 14 && !S->main) continue; r_ = k == 0 ? S->mm[r_] : k == 1 ? S->fm[r_] : k == 4 ? S->pm[r_] : k == 19 ? S->gm[r_] : r_; const u32 m = sv_mtok(S, (u32)((ct & 7) == 2 ? T_METHOD : T_MEMBERREF) << 24 | ct >> 3); SROW(T_CUSTOMATTR, r_ << 5 | k, (m & 0xffffff) << 3 | (m >> 24 == T_METHOD ? 2 : 3), BL(T_CUSTOMATTR, 2)); } sv_sort(S, T_CUSTOMATTR, 0, -1);
+    EACH(T_FIELDMARSHAL) { const u32 v = C(T_FIELDMARSHAL, 0); SROW(T_FIELDMARSHAL, (v & 1 ? S->pm[v >> 1] : S->fm[v >> 1]) << 1 | (v & 1), BL(T_FIELDMARSHAL, 1)); } sv_sort(S, T_FIELDMARSHAL, 0, -1);
+    EACH(T_CLASSLAYOUT) SROW(T_CLASSLAYOUT, C(T_CLASSLAYOUT, 0), C(T_CLASSLAYOUT, 1), C(T_CLASSLAYOUT, 2)); sv_sort(S, T_CLASSLAYOUT, 2, -1); EACH(T_FIELDLAYOUT) SROW(T_FIELDLAYOUT, C(T_FIELDLAYOUT, 0), S->fm[C(T_FIELDLAYOUT, 1)]); sv_sort(S, T_FIELDLAYOUT, 1, -1);
+    EACH(T_EVENTMAP) SROW(T_EVENTMAP, C(T_EVENTMAP, 0), C(T_EVENTMAP, 1)); EACH(T_EVENT) SROW(T_EVENT, C(T_EVENT, 0), sv_str(S, md_name(im, T_EVENT, i, 1)), sv_ctype(S, C(T_EVENT, 2), false)); EACH(T_PROPMAP) SROW(T_PROPMAP, C(T_PROPMAP, 0), C(T_PROPMAP, 1)); EACH(T_PROPERTY) SROW(T_PROPERTY, C(T_PROPERTY, 0), sv_str(S, md_name(im, T_PROPERTY, i, 1)), sv_sigblob(S, im, md_blob(im, C(T_PROPERTY, 2), NULL)));
+    EACH(T_METHODSEM) SROW(T_METHODSEM, C(T_METHODSEM, 0), S->mm[C(T_METHODSEM, 1)], C(T_METHODSEM, 2)); sv_sort(S, T_METHODSEM, 2, -1);
+#define MDR(v) ({ const u32 v_ = (v), k_ = v_ & 1 ? sv_mtok(S, 0x0a000000u | v_ >> 1) : 0x06000000u | S->mm[v_ >> 1]; (k_ & 0xffffff) << 1 | (k_ >> 24 == T_MEMBERREF); })
+    EACH(T_METHODIMPL) SROW(T_METHODIMPL, C(T_METHODIMPL, 0), MDR(C(T_METHODIMPL, 1)), MDR(C(T_METHODIMPL, 2))); sv_sort(S, T_METHODIMPL, 0, -1);
+    EACH(T_IMPLMAP) { const u32 v = C(T_IMPLMAP, 1); SROW(T_IMPLMAP, C(T_IMPLMAP, 0), S->mm[v >> 1] << 1 | 1, sv_str(S, md_name(im, T_IMPLMAP, i, 2)), sv_modref(S, md_name(im, T_MODULEREF, C(T_IMPLMAP, 3), 0))); } sv_sort(S, T_IMPLMAP, 1, -1);
+    EACH(T_FIELDRVA) { pad4(&S->code, 8); const u32 f = C(T_FIELDRVA, 1); const u8 *q = d->body + C(T_FIELDRVA, 0); u32 z; memcpy(&z, q - 8, 4); SROW(T_FIELDRVA, S->base + S->code.n, S->fm[f]); bn(&S->code, q, z); } sv_sort(S, T_FIELDRVA, 1, -1);
+    EACH(T_NESTED) SROW(T_NESTED, C(T_NESTED, 0), C(T_NESTED, 1)); sv_sort(S, T_NESTED, 0, -1); EACH(T_GENPARAMCON) SROW(T_GENPARAMCON, S->gm[C(T_GENPARAMCON, 0)], sv_ctype(S, C(T_GENPARAMCON, 1), false)); sv_sort(S, T_GENPARAMCON, 0, -1);
+    Array *ts = OF(mb, "types", Array *); const u32 nts = ts ? OF(mb, "num_types", u32) : 0; for (u32 i = 0; i < nts; i++) { Object *tb = ARR(ts, Object *)[i]; Class *c = type_class(tb); if (!c) continue; sv_decl(S, c->row << 2, OF(tb, "permissions", Array *)); for (int k = 0; k < 2; k++) { Array *v = k ? OF(tb, "methods", Array *) : OF(tb, "ctors", Array *); const u32 n = !v ? 0 : k ? OF(tb, "num_methods", u32) : (u32)v->len; for (u32 q = 0; q < n; q++) { Object *m = ARR(v, Object *)[q]; Array *ps = OF(m, "permissions", Array *); if (ps) sv_decl(S, S->mm[OF(m, "mhandle", Method *)->row] << 2 | 1, ps); } } }
+    u32 snz = 0;
+    if (S->main) {
+        String *ver = OF(ab, "version", String *), *cul = OF(ab, "culture", String *); u32 x[4] = { 0 }; if (ver) { char *s = str_c(ver); sscanf(s, "%u.%u.%u.%u", x, x + 1, x + 2, x + 3); free(s); } Array *pk = OF(ab, "public_key", Array *); const u32 alg = OF(ab, "algid", u32); if (pk && pk->len) snz = pk->len == 16 ? 128 : pk->len >= 32 + 48 ? (u32)pk->len - 32 : 128;
+        SROW(T_ASSEMBLY, alg ? alg : 0x8004, x[0], x[1], x[2], x[3], OF(ab, "flags", u32) | (pk && pk->len ? 1 : 0), pk ? sv_blob(S, pk->data, (u32)pk->len) : 0, sv_sobj(S, OF(ab, "name", String *)), sv_sobj(S, cul));
+        for (int k = 0; k < 3; k++) sv_decl(S, 1 << 2 | 2, k == 0 ? OF(ab, "permissions_minimum", Array *) : k == 1 ? OF(ab, "permissions_optional", Array *) : OF(ab, "permissions_refused", Array *));
+        Array *ms = OF(ab, "modules", Array *), *fw = OF(ab, "type_forwarders", Array *);
+        if (ms) for (i32 i = 0; i < ms->len; i++) { Object *o = ARR(ms, Object *)[i]; if (o == mb || OF(o, "transient", u8)) continue; String *fq = OF(o, "fqname", String *); u8 h[20]; sv_hashfile(S, t, ab, fq, h); const u32 k = SROW(T_FILE, 0, sv_sobj(S, fq), sv_blob(S, h, 20)); Array *v = OF(o, "types", Array *); const u32 n = v ? OF(o, "num_types", u32) : 0; for (u32 q = 0; q < n; q++) { Object *tb = ARR(v, Object *)[q]; Class *c = type_class(tb); if (!c || c->nest || (OF(tb, "attrs", u32) & 7) != 1) continue; SROW(T_EXPTYPE, OF(tb, "attrs", u32), 0x02000000u | c->row, sv_sobj(S, OF(tb, "tname", String *)), sv_sobj(S, OF(tb, "nspace", String *)), k << 2); } sv_resources(S, OF(o, "resources", Array *), k << 2); }
+        if (fw) for (i32 i = 0; i < fw->len; i++) { Class *c = type_class(ARR(fw, Object *)[i]); if (!c) continue; SROW(T_EXPTYPE, 0x200000, 0, sv_str(S, md_name(c->im, T_TYPEDEF, c->row, 1)), sv_str(S, md_name(c->im, T_TYPEDEF, c->row, 2)), sv_asmref(S, c->im) << 2 | 1); }
+        sv_resources(S, OF(ab, "resources", Array *), 0); sv_resources(S, OF(mb, "resources", Array *), 0);
+    } else { Array *v = OF(mb, "resources", Array *); const Tab keep = S->tb[T_MANRES]; sv_resources(S, v, 0); S->tb[T_MANRES] = keep; }
+    sv_sort(S, T_DECLSEC, 1, 0); u32 entry = 0; { Object *ep = OF(ab, "entry_point", Object *); if (ep && S->main) { Method *m = obj_method(t, im, ep, NULL, true); if (m && m->im == im) entry = 0x06000000u | S->mm[m->row]; } }
+    // xếp tệp: .text = IAT, đầu CLI, mã, tài nguyên, metadata, chữ ký, bảng nhập, lời gọi mồi
+    Buf tx = { 0 }, md_ = { 0 }, rs = { 0 }; for (int i = 0; i < 80; i++) b1(&tx, 0); bn(&tx, S->code.p, S->code.n); pad4(&tx, 8); const u32 rres = 0x2000 + tx.n; bn(&tx, S->res.p, S->res.n); pad4(&tx, 4); const u32 rmd = 0x2000 + tx.n; sv_metadata(S, &md_); bn(&tx, md_.p, md_.n); pad4(&tx, 4); const u32 rsn = 0x2000 + tx.n; for (u32 i = 0; i < snz; i++) b1(&tx, 0); pad4(&tx, 4);
+    const u32 kind = OF(ab, "pekind", u32); const bool dll = !entry || kind == 1 || !S->main; const u32 imp = tx.n, hn = imp + 48, dn = hn + 14, stub = (dn + 12 + 3) & ~3u; for (u32 i = imp; i < stub + 8; i++) b1(&tx, 0); Buf *b = &tx;
+    W32(0, 0x2000 + hn); W32(imp, 0x2000 + imp + 40); W32(imp + 12, 0x2000 + dn); W32(imp + 16, 0x2000); W32(imp + 40, 0x2000 + hn); memcpy(tx.p + hn + 2, dll ? "_CorDllMain" : "_CorExeMain", 12); memcpy(tx.p + dn, "mscoree.dll", 12); tx.p[stub + 2] = 0xff; tx.p[stub + 3] = 0x25; W32(stub + 4, 0x402000);
+    const u32 pk_ = OF(ab, "peKind", u32); W32(8, 72); W32(12, 5u << 16 | 2); W32(16, rmd); W32(20, md_.n); W32(24, 1 | (pk_ & 2)); W32(28, entry); if (S->res.n) { W32(32, rres); W32(36, S->res.n); } if (snz) { W32(40, rsn); W32(44, snz); }
+    const u32 tv = tx.n, traw = (tv + 0x1ff) & ~0x1ffu; Array *wr = S->main ? OF(ab, "win32_resources", Array *) : NULL; const u32 rrs = 0x2000 + ((tv + 0x1fff) & ~0x1fffu); if (wr && wr->len) sv_win32(&rs, wr, rrs); const u32 rsv = rs.n, rsraw = (rsv + 0x1ff) & ~0x1ffu, rrl = rrs + ((rsv + 0x1fff) & ~0x1fffu);
+    Buf pe = { 0 }; b = &pe; for (int i = 0; i < 0x200; i++) b1(&pe, 0); u8 *h = pe.p; static const u8 dos[64] = { 'M', 'Z', 0x90, 0, 3, 0, 0, 0, 4, 0, 0, 0, 0xff, 0xff, 0, 0, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0x40, [60] = 0x80 }; static const u8 msg[] = "\x0e\x1f\xba\x0e\0\xb4\x09\xcd!\xb8\x01L\xcd!This program cannot be run in DOS mode.\r\r\n$"; memcpy(h, dos, 64); memcpy(h + 64, msg, sizeof msg);
+    const u32 ns = rsv ? 3 : 2; W32(0x80, 0x4550); W32(0x84, 0x14c | ns << 16); W32(0x88, (u32)time(NULL)); W32(0x94, 0xe0 | (dll ? 0x210eu : 0x10eu) << 16); u32 o = 0x98; W32(o, 0x0008010b); W32(o + 4, traw); W32(o + 8, rsraw + 0x200); W32(o + 16, 0x2000 + stub + 2); W32(o + 20, 0x2000); W32(o + 24, rsv ? rrs : rrl); W32(o + 28, 0x400000); W32(o + 32, 0x2000); W32(o + 36, 0x200); W32(o + 40, 4); W32(o + 48, 4); W32(o + 56, rrl + 0x2000); W32(o + 60, 0x200); W32(o + 68, (kind == 3 ? 2u : 3u) | 0x8540u << 16); W32(o + 72, 0x100000); W32(o + 76, 0x1000); W32(o + 80, 0x100000); W32(o + 84, 0x1000); W32(o + 92, 16);
+    o += 96; W32(o + 8, 0x2000 + imp); W32(o + 12, stub - imp); if (rsv) { W32(o + 16, rrs); W32(o + 20, rsv); } W32(o + 40, rrl); W32(o + 44, 12); W32(o + 96, 0x2000); W32(o + 100, 8); W32(o + 112, 0x2008); W32(o + 116, 72); o += 128;
+#define SEC(nm_, vs, va, raw, at, fl) do { memcpy(h + o, nm_, sizeof nm_ - 1); W32(o + 8, vs); W32(o + 12, va); W32(o + 16, raw); W32(o + 20, at); W32(o + 36, fl); o += 40; } while (0)
+    SEC(".text", tv, 0x2000, traw, 0x200, 0x60000020); if (rsv) SEC(".rsrc", rsv, rrs, rsraw, 0x200 + traw, 0x40000040); SEC(".reloc", 12, rrl, 0x200, 0x200 + traw + rsraw, 0x42000040);
+    bn(&pe, tx.p, tv); pad4(&pe, 0x200); bn(&pe, rs.p, rsv); pad4(&pe, 0x200); { const u32 at = 0x2000 + stub + 4, v[3] = { at & ~0xfffu, 12, 0x3000 | (at & 0xfff) }; bn(&pe, v, 12); } pad4(&pe, 0x200); UNLOCK();
+    free(d->pe); d->pe = pe.p; d->pe_n = pe.n; for (int i = 0; i <= T_GENPARAMCON; i++) free(S->tb[i].v); Buf *bs[] = { &S->str, &S->blob, &S->us, &S->guid, &S->code, &S->res, &tx, &md_, &rs }; for (int i = 0; i < 9; i++) free(bs[i]->p); Map *mp[] = { &S->mstr, &S->mblob, &S->mptr, &S->mus }; for (int i = 0; i < 4; i++) free(mp[i]->k), free(mp[i]->v); free(S->fm); free(S->mm); free(S->pm); free(S->gm); free(fo); free(mo); free(po); free(S);
+}
+IC(em_write) { struct Dyn *d = mod_image(A(Object *, 0))->dyn; const u64 h = A(u64, 1); for (u32 at = 0; at < d->pe_n;) { u32 n = 0; if (!(u32)K32(WriteFile, h, (u64)(d->pe + at), d->pe_n - at, (u64)&n, 0) || !n) clr_throw_new(t, "System.IO", "IOException", "Cannot write the assembly file."); at += n; } free(d->pe); d->pe = NULL; d->pe_n = 0; }
 IC(em_enum) { Object *eb = A(Object *, 0), *ty = A(Object *, 1); (void)ty; Class *c = shell(t, OF(eb, "_tb", Object *)); FLD(eb, K.t_impl, Class *) = c; }
 static Array *bytes_of(ClrThread *t, Buf *b) { Array *v = arr_new(t, K.a_u1, b->n); memcpy(v->data, b->p, b->n); free(b->p); return v; }
 IC(em_sigloc) { Buf b = { 0 }; sig_blob(t, &b, A(Object *, 0)); RET(Array *, bytes_of(t, &b)); }
@@ -270,5 +455,5 @@ IC(em_dm) {
 #define EM(n) "System.Reflection.Emit." n
 const IcEnt ic_emit[] = {
     { EM("AssemblyBuilder::basic_init"), em_asm }, { EM("AssemblyBuilder::UpdateNativeCustomAttributes"), em_nop }, { EM("CustomAttributeBuilder::GetBlob"), em_blob }, { EM("DynamicMethod::create_dynamic_method"), em_dm }, { EM("EnumBuilder::setup_enum_type"), em_enum }, { EM("ModuleBuilder::basic_init"), em_mod }, { EM("ModuleBuilder::set_wrappers_type"), em_nop }, { EM("ModuleBuilder::getUSIndex"), em_str }, { EM("ModuleBuilder::getToken"), em_token }, { EM("ModuleBuilder::getMethodToken"), em_mtoken },
-    { EM("ModuleBuilder::RegisterToken"), em_reg }, { EM("ModuleBuilder::GetRegisteredToken"), em_getreg }, { EM("ModuleBuilder::build_metadata"), em_save }, { EM("ModuleBuilder::WriteToFile"), em_save }, { EM("SignatureHelper::get_signature_local"), em_sigloc }, { EM("SignatureHelper::get_signature_field"), em_sigloc }, { EM("TypeBuilder::create_runtime_class"), em_create },
+    { EM("ModuleBuilder::RegisterToken"), em_reg }, { EM("ModuleBuilder::GetRegisteredToken"), em_getreg }, { EM("ModuleBuilder::build_metadata"), em_save }, { EM("ModuleBuilder::WriteToFile"), em_write }, { EM("SignatureHelper::get_signature_local"), em_sigloc }, { EM("SignatureHelper::get_signature_field"), em_sigloc }, { EM("TypeBuilder::create_runtime_class"), em_create },
     { NULL, NULL } };

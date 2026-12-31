@@ -70,7 +70,7 @@ IC(pr_shell) {
     const bool ok = (u32)WIN("shell32", ShellExecuteExW, (u64)x) != 0; if (!ok) pi->pid = -(i32)t->last_err; else { pi->handle = x[13]; pi->pid = x[13] ? (i32)K32(GetProcessId, x[13]) : 0; } RET(i32, ok);
 }
 IC(dbg_out) { K32(OutputDebugStringW, A(u64, 0)); }
-IC(sys_cfg) { RET(String *, str_utf8(t, "C:\\windows\\mono\\mono-2.0\\etc\\mono\\4.5\\machine.config")); } IC(sys_null) { RET(u64, 0); } IC(sys_nop) {} IC(sys_one) { RET(i32, 1); }
+IC(sys_cfg) { RET(String *, str_utf8(t, "C:\\windows\\mono\\mono-2.0\\etc\\mono\\4.5\\machine.config")); } IC(sys_null) { RET(u64, 0); } IC(sys_one) { RET(i32, 1); }
 IC(se_create) { i32 *e = A(i32 *, 4); const u64 h = K32(CreateSemaphoreW, 0, A(u32, 0), A(u32, 1), A(u64, 2)); *e = (i32)t->last_err; RET(u64, h); }
 IC(se_open) { i32 *e = A(i32 *, 3); const u64 h = K32(OpenSemaphoreW, A(u32, 2), 0, A(u64, 0)); *e = h ? 0 : (i32)t->last_err; RET(u64, h); }
 IC(se_release) { RET(i32, (u32)K32(ReleaseSemaphore, A(u64, 0), A(u32, 1), A(u64, 2)) != 0); }
@@ -80,12 +80,22 @@ static void ws_start(ClrThread *t) { static _Atomic bool up; if (atomic_load(&up
 static i32 ws_err(ClrThread *t) { return (i32)t->last_err; } // win() đã cất mã lỗi của lời gọi vừa xong; Winsock dùng chung ô với GetLastError
 #define SOCKERR(e, bad) (*(e) = (bad) ? ws_err(t) : 0)
 typedef struct { u32 n, pad; u64 s[64]; } Fds;
+// Chờ trước lời gọi chặn để Thread.Abort và Close từ luồng khác đánh thức được. 0: gọi tiếp; khác 0: mã lỗi Winsock.
+static i32 so_wait(ClrThread *t, u64 s, i16 ev, bool blocking) {
+    if (!blocking) return 0; i32 lim = 0, n = 4; WS(getsockopt, s, 0xffff, ev == 0x100 ? 0x1006 : 0x1005, (u64)&lim, (u64)&n); atomic_store(&t->sock_stop, false); t->in_sock = true; i32 rc = 0;
+    for (i32 left = lim > 0 ? lim : -1;;) {
+        struct { u64 s; i16 ev, re; u32 pad; } p = { s, ev, 0, 0 }; const i32 step = left >= 0 && left < 50 ? left : 50; const i32 k = (i32)WS(WSAPoll, (u64)&p, 1, (u32)step); if (k) break;
+        if (atomic_load(&t->sock_stop)) { rc = 10004; break; } if (atomic_load(&t->pend)) { t->in_sock = false; clr_pend(t); t->in_sock = true; } if (left >= 0 && (left -= step) <= 0) { rc = 10060; break; }
+    }
+    t->in_sock = false; return rc;
+}
+#define SOWAIT(ev, bi, bad) do { const i32 w_ = so_wait(t, A(u64, 0), ev, A(u8, bi)); if (w_) { *e = w_; RET(u64, (u64)(i64)(bad)); return; } } while (0)
 IC(so_new) { ws_start(t); i32 *e = A(i32 *, 3); i32 fam = A(i32, 0); const u64 s = WS(socket, (u32)fam, A(u32, 1), A(u32, 2)); SOCKERR(e, s == ~0ull); RET(u64, s); }
 IC(so_close) { i32 *e = A(i32 *, 1); const i32 r_ = (i32)WS(closesocket, A(u64, 0)); SOCKERR(e, r_ != 0); }
 IC(so_lasterr) { RET(i32, ws_err(t)); }
 IC(so_avail) { i32 *e = A(i32 *, 1); u32 n = 0; const i32 k = (i32)WS(ioctlsocket, A(u64, 0), 0x4004667f, (u64)&n); SOCKERR(e, k); RET(i32, (i32)n); }
 IC(so_block) { i32 *e = A(i32 *, 2); u32 v = !A(u8, 1); const i32 k = (i32)WS(ioctlsocket, A(u64, 0), 0x8004667e, (u64)&v); SOCKERR(e, k); }
-IC(so_accept) { i32 *e = A(i32 *, 1); const u64 s = WS(accept, A(u64, 0), 0, 0); SOCKERR(e, s == ~0ull); RET(u64, s); }
+IC(so_accept) { i32 *e = A(i32 *, 1); SOWAIT(0x100, 2, -1); const u64 s = WS(accept, A(u64, 0), 0, 0); SOCKERR(e, s == ~0ull); RET(u64, s); }
 IC(so_listen) { i32 *e = A(i32 *, 2); const i32 k = (i32)WS(listen, A(u64, 0), A(u32, 1)); SOCKERR(e, k); }
 static Object *sa_new(ClrThread *t, const u8 *d, i32 n) { Class *c = sys_cls(t, "System.Net", "SocketAddress"); Object *volatile o = obj_new(t, c); Array *b = arr_new(t, K.a_u1, n < 2 ? 2 : n); memcpy(b->data, d, (size_t)n); OF(o, "m_Size", i32) = n; OF(o, "m_Buffer", Array *) = b; OF(o, "m_changed", u8) = 1; return o; }
 static u8 *sa_get(Object *o, i32 *n) { *n = OF(o, "m_Size", i32); return OF(o, "m_Buffer", Array *)->data; }
@@ -94,12 +104,12 @@ IC(so_remote) { i32 *e = A(i32 *, 2); u8 b[128]; i32 n = sizeof b; const i32 k =
 IC(so_bind) { i32 *e = A(i32 *, 2), n; u8 *p = sa_get(A(Object *, 1), &n); const i32 k = (i32)WS(bind, A(u64, 0), (u64)p, (u32)n); SOCKERR(e, k); }
 IC(so_connect) { i32 *e = A(i32 *, 2), n; u8 *p = sa_get(A(Object *, 1), &n); const i32 k = (i32)WS(connect, A(u64, 0), (u64)p, (u32)n); SOCKERR(e, k); }
 IC(so_disc) { i32 *e = A(i32 *, 2); const i32 k = (i32)WS(shutdown, A(u64, 0), 2); SOCKERR(e, k); } IC(so_shut) { i32 *e = A(i32 *, 2); const i32 k = (i32)WS(shutdown, A(u64, 0), A(u32, 1)); SOCKERR(e, k); }
-IC(so_recv) { i32 *e = A(i32 *, 4); const i32 k = (i32)WS(recv, A(u64, 0), A(u64, 1), A(u32, 2), A(u32, 3)); SOCKERR(e, k < 0); RET(i32, k < 0 ? 0 : k); }
-IC(so_send) { i32 *e = A(i32 *, 4); const i32 k = (i32)WS(send, A(u64, 0), A(u64, 1), A(u32, 2), A(u32, 3)); SOCKERR(e, k < 0); RET(i32, k < 0 ? 0 : k); }
-IC(so_recvv) { i32 *e = A(i32 *, 4); u32 got = 0, fl = A(u32, 3); const i32 k = (i32)WS(WSARecv, A(u64, 0), A(u64, 1), A(u32, 2), (u64)&got, (u64)&fl, 0, 0); SOCKERR(e, k); RET(i32, (i32)got); }
-IC(so_sendv) { i32 *e = A(i32 *, 4); u32 got = 0; const i32 k = (i32)WS(WSASend, A(u64, 0), A(u64, 1), A(u32, 2), (u64)&got, A(u32, 3), 0, 0); SOCKERR(e, k); RET(i32, (i32)got); }
-IC(so_recvfrom) { Object **sa = A(Object **, 4); i32 *e = A(i32 *, 5), n; sa_get(*sa, &n); u8 b[128]; i32 bn = sizeof b; const i32 k = (i32)WS(recvfrom, A(u64, 0), A(u64, 1), A(u32, 2), A(u32, 3), (u64)b, (u64)&bn); SOCKERR(e, k < 0); if (k >= 0) { Object *o = bn ? sa_new(t, b, bn) : NULL; *sa = o; } RET(i32, k < 0 ? 0 : k); }
-IC(so_sendto) { i32 *e = A(i32 *, 5), n; u8 *p = sa_get(A(Object *, 4), &n); const i32 k = (i32)WS(sendto, A(u64, 0), A(u64, 1), A(u32, 2), A(u32, 3), (u64)p, (u32)n); SOCKERR(e, k < 0); RET(i32, k < 0 ? 0 : k); }
+IC(so_recv) { i32 *e = A(i32 *, 4); SOWAIT(0x100, 5, 0); const i32 k = (i32)WS(recv, A(u64, 0), A(u64, 1), A(u32, 2), A(u32, 3)); SOCKERR(e, k < 0); RET(i32, k < 0 ? 0 : k); }
+IC(so_send) { i32 *e = A(i32 *, 4); SOWAIT(0x10, 5, 0); const i32 k = (i32)WS(send, A(u64, 0), A(u64, 1), A(u32, 2), A(u32, 3)); SOCKERR(e, k < 0); RET(i32, k < 0 ? 0 : k); }
+IC(so_recvv) { i32 *e = A(i32 *, 4); SOWAIT(0x100, 5, 0); u32 got = 0, fl = A(u32, 3); const i32 k = (i32)WS(WSARecv, A(u64, 0), A(u64, 1), A(u32, 2), (u64)&got, (u64)&fl, 0, 0); SOCKERR(e, k); RET(i32, (i32)got); }
+IC(so_sendv) { i32 *e = A(i32 *, 4); SOWAIT(0x10, 5, 0); u32 got = 0; const i32 k = (i32)WS(WSASend, A(u64, 0), A(u64, 1), A(u32, 2), (u64)&got, A(u32, 3), 0, 0); SOCKERR(e, k); RET(i32, (i32)got); }
+IC(so_recvfrom) { Object **sa = A(Object **, 4); i32 *e = A(i32 *, 5), n; SOWAIT(0x100, 6, 0); sa_get(*sa, &n); u8 b[128]; i32 bn = sizeof b; const i32 k = (i32)WS(recvfrom, A(u64, 0), A(u64, 1), A(u32, 2), A(u32, 3), (u64)b, (u64)&bn); SOCKERR(e, k < 0); if (k >= 0) { Object *o = bn ? sa_new(t, b, bn) : NULL; *sa = o; } RET(i32, k < 0 ? 0 : k); }
+IC(so_sendto) { i32 *e = A(i32 *, 5), n; SOWAIT(0x10, 6, 0); u8 *p = sa_get(A(Object *, 4), &n); const i32 k = (i32)WS(sendto, A(u64, 0), A(u64, 1), A(u32, 2), A(u32, 3), (u64)p, (u32)n); SOCKERR(e, k < 0); RET(i32, k < 0 ? 0 : k); }
 IC(so_poll) { const u64 s = A(u64, 0); const i32 mode = A(i32, 1), us = A(i32, 2); i32 *e = A(i32 *, 3); Fds f = { .n = 1, .s = { s } }; i32 tv[2] = { us / 1000000, us % 1000000 }; const i32 k = (i32)WS(select, 0, mode == 0 ? (u64)&f : 0, mode == 1 ? (u64)&f : 0, mode == 2 ? (u64)&f : 0, us < 0 ? 0 : (u64)tv); SOCKERR(e, k < 0); RET(i32, k > 0); }
 static u64 so_handle(Object *s) { Object *h = OF(s, "m_Handle", Object *); return h ? OF(h, "handle", u64) : ~0ull; }
 IC(so_select) { // mảng: đọc, null, ghi, null, lỗi
@@ -114,13 +124,21 @@ IC(so_getobj) {
     if (lv == 0xffff && nm == 0x80) { Class *c = sys_cls(t, "System.Net.Sockets", "LingerOption"); Object *q = obj_new(t, c); OF(q, "enabled", u8) = v[0] != 0; OF(q, "lingerTime", i32) = v[1]; *o = q; return; }
     i32 x; memcpy(&x, v, 4); if (nm == 0xffffff7fu) x = !v[0]; if (n == 1) x &= 0xff; cls_ready(K.i4); Object *q = obj_box(t, K.i4, &x); *o = q;
 }
-static u32 ip4(Object *a) { return a ? (u32)OF(a, "m_Address", i64) : 0; }
+static u32 ip4(Object *a) { return a ? (u32)OF(a, "_addressOrScopeId", u32) : 0; }
 IC(so_setopt) {
     const u64 s = A(u64, 0); u32 lv = A(u32, 1), nm = A(u32, 2); Object *o = A(Object *, 3); Array *b = A(Array *, 4); i32 v = A(i32, 5), *e = A(i32 *, 6), k; if (nm == 0xffffff7fu) { nm = 0x80; u16 l[2] = { (u16)!v, 0 }; k = (i32)WS(setsockopt, s, lv, nm, (u64)l, 4); SOCKERR(e, k); return; }
     if (o) { const char *c = o->cls->name; if (!strcmp(c, "LingerOption")) { u16 l[2] = { OF(o, "enabled", u8), (u16)OF(o, "lingerTime", i32) }; k = (i32)WS(setsockopt, s, lv, nm, (u64)l, 4); } else if (!strcmp(c, "MulticastOption")) { u32 m[2] = { ip4(OF(o, "group", Object *)), ip4(OF(o, "localAddress", Object *)) }; if (!m[1]) m[1] = __builtin_bswap32((u32)OF(o, "ifIndex", i32)); k = (i32)WS(setsockopt, s, lv, nm, (u64)m, 8); } else { clr_unsupported("SetSocketOption với %s", c); } }
     else if (b) k = (i32)WS(setsockopt, s, lv, nm, (u64)b->data, (u32)b->len); else k = (i32)WS(setsockopt, s, lv, nm, (u64)&v, 4); SOCKERR(e, k);
 }
-IC(so_sendfile) { (void)a; clr_unsupported("Socket.SendFile"); } IC(so_dup) { (void)a; clr_unsupported("Socket.DuplicateAndClose"); }
+IC(so_sendfile) { // sock, tên tệp, trước, sau, cờ, lỗi, blocking
+    String *f = A(String *, 1); Array *b[2] = { A(Array *, 2), A(Array *, 3) }; i32 *e = A(i32 *, 5); *e = 0; bool ok = true; u8 *buf = malloc(65536); u64 h = ~0ull;
+    if (f && f->len) { h = K32(CreateFileW, (u64)f->ch, 0x80000000u, 3, 0, 3, 0x80, 0); if (h == ~0ull) { *e = (i32)t->last_err; free(buf); RET(i32, 0); return; } }
+    for (int k = 0; k < 3 && ok; k++) for (u32 at = 0; ok;) {
+        const u8 *p = buf; u32 n = 0; if (k == 1) { if (h == ~0ull || !(u32)K32(ReadFile, h, (u64)buf, 65536, (u64)&n, 0) || !n) break; } else { Array *v = b[k / 2]; if (!v || at >= (u32)v->len) break; p = v->data; n = (u32)v->len; }
+        u32 z = k == 1 ? 0 : at; for (; z < n;) { const i32 w = (i32)WS(send, A(u64, 0), (u64)(p + z), n - z, 0); if (w < 0) { *e = ws_err(t); ok = false; break; } z += (u32)w; } at = z;
+    }
+    if (h != ~0ull) K32(CloseHandle, h); free(buf); if (ok && (A(u32, 4) & 3)) WS(shutdown, A(u64, 0), 2); RET(i32, ok);
+} IC(so_dup) { (void)a; clr_unsupported("Socket.DuplicateAndClose"); }
 
 // IOSelector: chờ socket sẵn sàng rồi đưa công việc vào bể luồng. Một luồng chờ chung, đánh thức qua một cặp UDP nội bộ.
 typedef struct Job { struct Job *next; u64 s, gc; u32 ops; bool gone; } Job;
@@ -206,6 +224,6 @@ const IcEnt ic_sys[] = {
     { "System.Diagnostics.DefaultTraceListener::WriteWindowsDebugString", dbg_out }, { "System.Diagnostics.FileVersionInfo::GetVersionInfo_icall", fv_get }, { "System.IO.FileSystemWatcher::InternalSupportsFSW", sys_one }, { "System.Configuration.DefaultConfig::get_bundled_machine_config", sys_null }, { "System.Configuration.DefaultConfig::get_machine_config_path", sys_cfg }, { "System.Configuration.InternalConfigurationHost::get_bundled_machine_config", sys_null }, { "System.Configuration.InternalConfigurationHost::get_bundled_app_config", sys_null },
     { "System.Threading.Semaphore::CreateSemaphore_icall", se_create }, { "System.Threading.Semaphore::OpenSemaphore_icall", se_open }, { "System.Threading.Semaphore::ReleaseSemaphore_internal", se_release },
     { "System.IOSelector::Add", sel_add }, { "System.IOSelector::Remove", sel_del }, { "System.Net.Dns::GetHostByName_icall", dns_name }, { "System.Net.Dns::GetHostByAddr_icall", dns_addr }, { "System.Net.Dns::GetHostName_icall", dns_me }, { "System.Net.Sockets.SocketException::WSAGetLastError_icall", so_lasterr },
-    { SO("Socket_icall"), so_new }, { SO("Available_icall"), so_avail }, { SO("LocalEndPoint_icall"), so_local }, { SO("Blocking_icall"), so_block }, { SO("RemoteEndPoint_icall"), so_remote }, { SO("Select_icall"), so_select }, { SO("Poll_icall"), so_poll }, { SO("Accept_icall"), so_accept }, { SO("Bind_icall"), so_bind }, { SO("Listen_icall"), so_listen }, { SO("Connect_icall"), so_connect }, { SO("Disconnect_icall"), so_disc }, { SO("Receive_array_icall"), so_recvv }, { SO("Receive_icall"), so_recv }, { SO("ReceiveFrom_icall"), so_recvfrom }, { SO("Send_array_icall"), so_sendv }, { SO("Send_icall"), so_send }, { SO("SendTo_icall"), so_sendto }, { SO("SendFile_icall"), so_sendfile }, { SO("Duplicate_icall"), so_dup }, { SO("GetSocketOption_arr_icall"), so_getarr }, { SO("GetSocketOption_obj_icall"), so_getobj }, { SO("SetSocketOption_icall"), so_setopt }, { SO("IOControl_icall"), so_ioctl }, { SO("Close_icall"), so_close }, { SO("Shutdown_icall"), so_shut }, { SO("cancel_blocking_socket_operation"), sys_nop }, { SO("SupportsPortReuse"), sys_null },
+    { SO("Socket_icall"), so_new }, { SO("Available_icall"), so_avail }, { SO("LocalEndPoint_icall"), so_local }, { SO("Blocking_icall"), so_block }, { SO("RemoteEndPoint_icall"), so_remote }, { SO("Select_icall"), so_select }, { SO("Poll_icall"), so_poll }, { SO("Accept_icall"), so_accept }, { SO("Bind_icall"), so_bind }, { SO("Listen_icall"), so_listen }, { SO("Connect_icall"), so_connect }, { SO("Disconnect_icall"), so_disc }, { SO("Receive_array_icall"), so_recvv }, { SO("Receive_icall"), so_recv }, { SO("ReceiveFrom_icall"), so_recvfrom }, { SO("Send_array_icall"), so_sendv }, { SO("Send_icall"), so_send }, { SO("SendTo_icall"), so_sendto }, { SO("SendFile_icall"), so_sendfile }, { SO("Duplicate_icall"), so_dup }, { SO("GetSocketOption_arr_icall"), so_getarr }, { SO("GetSocketOption_obj_icall"), so_getobj }, { SO("SetSocketOption_icall"), so_setopt }, { SO("IOControl_icall"), so_ioctl }, { SO("Close_icall"), so_close }, { SO("Shutdown_icall"), so_shut },  { SO("SupportsPortReuse"), sys_null },
     { MM("OpenFileInternal"), mm_file }, { MM("OpenHandleInternal"), mm_handle }, { MM("CloseMapping"), mm_close }, { MM("Flush"), mm_flush }, { MM("ConfigureHandleInheritability"), mm_inherit }, { MM("Unmap"), mm_unmap }, { MM("MapInternal"), mm_view },
     { NULL, NULL } };
