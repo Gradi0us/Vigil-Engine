@@ -12,6 +12,8 @@ ROOT = Path(__file__).resolve().parents[1]
 CLIPS = ("docs/img/demo.gif", "docs/img/fluidmotion.gif")
 REVIEWED = json.loads(Path(__file__).with_name("public-reviewed.json").read_text(encoding="utf8"))
 DOCS = ("README.md", "THIRD-PARTY.md", "RELEASE-CHECK.md", ".gitignore", "docs/img/banner.svg", *CLIPS)
+DEMO = "android/app/src/pc/assets/demo/Beacon Bay.exe"
+DEMO_SHA = "8d06ba036faf28b7d364a1c62aa8a559a5c77bdb87e094d5688712c758ef77e3"
 WRAPPER = "android/gradle/wrapper/gradle-wrapper.jar"
 WRAPPER_SHA = "7d3a4ac4de1c32b59bc6a4eb8ecb8e612ccd0cf1ae1e99f66902da64df296172"
 OCTET = r"(?:25[0-5]|2[0-4]\d|1?\d?\d)"
@@ -51,6 +53,11 @@ def scan(file, name):
         content = file.read_bytes().replace(b"\r\n", b"\n")
         if hashlib.sha256(content).hexdigest() != REVIEWED["upstream"][name]:
             raise ValueError(f"unreviewed upstream edit: {name}")
+        return
+    # Reproducible repo-owned guest built by tools/build_r40_play.cmd.
+    if name == DEMO:
+        if hashlib.sha256(file.read_bytes()).hexdigest() != DEMO_SHA:
+            raise ValueError("unexpected demo executable")
         return
     if name == WRAPPER:
         with file.open("rb") as stream:
@@ -94,7 +101,7 @@ def export(root, dest, names):
     with tempfile.TemporaryDirectory(dir=dest.parent) as temp:
         stage = Path(temp)
         for name in names:
-            if not re.fullmatch(r"[\w./-]+", name) or any(p in ("", ".", "..") for p in name.split("/")):
+            if (name != DEMO and not re.fullmatch(r"[\w./-]+", name)) or any(p in ("", ".", "..") for p in name.split("/")):
                 raise ValueError("invalid manifest path")
             src = root / "public" / name if name in DOCS else root / name
             if not src.is_file() or src.resolve() != src.absolute() or src.is_symlink():

@@ -7,11 +7,17 @@
       "val events=PerformanceSchema.events(mapOf(\"game_name\" to \"Test\", \"path\" to \"/home/me\","
     ],
     "engine/cert189.inc": [
-      "info.serial=msg_blob(a,serial.body,true);"
+      "info.serial=msg_blob(a,serial.body,true);",
+      "Blob issuer=msg_blob(a,p.issuer,false), serial=msg_blob(a,p.serial,true);",
+      "MsgInfo32 v={.issuer=msg_blob32(issuer),.serial=msg_blob32(serial)};",
+      "v.serial=msg_blob(a,p.serial,true);"
     ],
     "engine/nt_core.c": [
       "if (under(host, external_game, &n)) snprintf(out, cap, \"C:/ExternalGame%s\", host+n);",
-      "log_api(\"External guest directory mapped to C:/ExternalGame\");"
+      "log_api(\"External guest directory mapped to C:/ExternalGame\");",
+      "if (serial) *serial = volume_serial(st.st_dev);",
+      "u32 serial = volume_serial(f->dev);",
+      "// Keep the original DOS spelling, even for aliases such as C:\\ExternalGame."
     ],
     "engine/nt_driver_wdf.c": [
       "// listmu + serial: khong mo lai thiet bi khac neu dia chi duoc tai su dung."
@@ -26,6 +32,28 @@
       "else if (!strncasecmp(resolved,\"Z:\\\\storage\\\\\",11)) kind=\"volume\";",
       "if (!strncasecmp(path,\"C:\\\\ssl\\\\\",7)) {",
       "if (!strncasecmp(resolved,\"Z:\\\\storage\\\\emulated\\\\\",20)) kind=\"internal\";"
+    ],
+    "android/app/src/main/kotlin/com/vigil/engine/Launch.kt": [
+      "Regex(\"/data/user/0/com[.]vigil[.]engine/cache/qa-usb-[0-9a-f]{16}/game/[^/]+[.]exe\").matches(exe.path)) {"
+    ],
+    "android/app/src/test/kotlin/com/vigil/engine/GameDriveTest.kt": [
+      "\"VGENV_TEMP\" to \"D:\\\\TEMP\", \"VGENV_TMP\" to \"D:\\\\TMP\", \"VIGIL_SCREEN\" to \"1280x720\",",
+      "\"VGENV_Temp\" to \"D:\\\\Temp\", \"VGENV_tmp\" to \"D:\\\\tmp\", \"VGENV_TEMPLATE\" to \"keep\")"
+    ],
+    "android/app/src/test/kotlin/com/vigil/engine/PinnedGameTest.kt": [
+      "private val token = \"45fef048-6a97-495e-82a4-41508eaee815\""
+    ],
+    "android/qa_usb.c": [
+      "#define PARENT \"/data/user/0/com.vigil.engine/cache/qa-usb-\""
+    ],
+    "engine/cert_context32.inc": [
+      "v->info=(CertInfo32){.version=i->ver,.serial=cert_blob32(i->serial),"
+    ],
+    "engine/nt_core_ext.h": [
+      "File *f = file_get(c, arg(c, 0), 0); struct statvfs s; u64 *io = P(u64, 1); u8 b[128] = { 0 }; u32 n, cap = U32(3); if (!f) return NTS_HANDLE; bool ok = f->fd >= 0 && !fstatvfs(f->fd, &s); int type = f->type; u32 serial = volume_serial(f->dev); obj_put(&f->o); if (!ok) memset(&s, 0, sizeof s); u64 unit = s.f_frsize ? s.f_frsize : PG;"
+    ],
+    "engine/nt_them_mang2_cert.c": [
+      "Blob serial=wow_on ? cert_blob64(f32->serial) : f->serial;"
     ]
   },
   "upstream": {
