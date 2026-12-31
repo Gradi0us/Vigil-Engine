@@ -80,6 +80,7 @@ internal class AppRegistry(val a: DesktopActivity, val root: FrameLayout) :
         else if (active == null) a.paper.remember()
     }
     fun open(id: String) {
+        if (dock.pinned) dock.unpin()
         val app = own.firstOrNull { it.id == id } ?: return
         if (wm.list.any { it.id == id }) wm.restore(id) else wm.open(app, dock.anchor(id))
     }
@@ -141,6 +142,7 @@ internal class AppRegistry(val a: DesktopActivity, val root: FrameLayout) :
                 if (fav) shelf.order.favorites.remove(key) else shelf.order.favorites.add(key)
                 shelf.saveOrder()
             },
+            MenuItem(t("Ghim ra màn hình Android", "Pin to Android home screen"), Icon.PLUS) { shelf.pinShortcut(p) },
             pinItem(p)
         )
     }
@@ -191,7 +193,6 @@ internal class AppRegistry(val a: DesktopActivity, val root: FrameLayout) :
         })
     }
     fun guestFront(rect: RectF) {
-        dock.unpin()
         wm.guestFront(rect)
     }
     fun changed() {

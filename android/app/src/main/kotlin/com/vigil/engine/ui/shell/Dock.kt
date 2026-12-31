@@ -18,29 +18,29 @@ import android.view.DragEvent
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
-internal fun dockScale(distance: Float, zoom: Float): Float {
-    val k = (1f - abs(distance) / 2.5f).coerceIn(0f, 1f)
-    return 1f + zoom * k * k * (3f - 2f*k)
-}
-
 internal class Dock(private val a: DesktopActivity, private val apps: AppRegistry) : FrameLayout(a) {
     private val glass = GlassPane(a, GlassStyle.DOCK, apps.behind)
     private val scroller = HorizontalScrollView(a)
     private val rail = LinearLayout(a)
     private val label = label(a, Type.SECTION, 600)
-    private val cells = mutableListOf<Cell>()
+    private val cells = mutableListOf<DockCell>()
     private val guests get() = a.guests
     private val shelf get() = a.shelf
     private val order get() = shelf.order
     private val margin = px(6)
     private val slop = ViewConfiguration.get(a).scaledTouchSlop
     private var cell = px(Dim.DOCK_CELL)
+    private var size = px(Dim.DOCK_ICON)
+    private var safe = 0
+    private val dockArea = Box()
+    private val tap = DockTap(slop)
+    private var scrollStart = 0f
     private var zoom = 0f
     private var down = 0f
     private var startY = 0f
-    private var hover: Cell? = null
-    private var dragging: Cell? = null
-    private var pressedItem: Cell? = null
+    private var hover: DockCell? = null
+    private var dragging: DockCell? = null
+    private var pressedItem: DockCell? = null
     private var changedDuringTouch = false
     private var scrolling = false
     private var menu = false
@@ -48,30 +48,19 @@ internal class Dock(private val a: DesktopActivity, private val apps: AppRegistr
     var hidden = false; private set
     var pinned = false; private set
     private val lift = Motion(this, Springs.DOCK) {
-        translationY = it * (cell + 2*margin)
+        translationY = it * (size + 3*margin)
     }
-    val grip = FrameLayout(a).apply {
+    val grip = object : FrameLayout(a) {
+        override fun dispatchTouchEvent(e: MotionEvent): Boolean {
+            if (e.actionMasked == MotionEvent.ACTION_DOWN && e.y < height - 2 * margin) return false
+            return super.dispatchTouchEvent(e)
+        }
+    }.apply {
+        addView(View(a).apply { background = rounded(Ui.colors(a).onAccent); alpha = .65f },
+            LayoutParams(px(48), px(3), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { bottomMargin = margin })
         visibility = GONE
         interactive(t("Hiện Dock", "Show Dock"))
-        val bar = View(a)
-        bar.background = rounded(Ui.colors(a).onAccent)
-        addView(bar, LayoutParams(px(56), px(5), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
-            bottomMargin = px(6)
-        })
         setOnClickListener { reveal() }
-        var y = 0f
-        setOnTouchListener { v, event ->
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> { y = event.rawY; lift.stop() }
-                MotionEvent.ACTION_MOVE -> lift.snap((1f - (y-event.rawY)/this@Dock.height.coerceAtLeast(1)).coerceIn(0f, 1f))
-                MotionEvent.ACTION_UP -> {
-                    v.performClick()
-                    if (y-event.rawY > apps.root.height*.45f) apps.open("start")
-                }
-                MotionEvent.ACTION_CANCEL -> hideIfNeeded()
-            }
-            true
-        }
     }
     private val settle = Runnable { unpin() }
     private val press = Runnable {
@@ -87,6 +76,8 @@ internal class Dock(private val a: DesktopActivity, private val apps: AppRegistr
         rail.clipChildren = false
         rail.clipToPadding = false
         rail.gravity = Gravity.CENTER_VERTICAL
+        scroller.z = glass.z + 1f
+        label.z = scroller.z + 1f
         scroller.clipChildren = false
         scroller.clipToPadding = false
         scroller.isHorizontalScrollBarEnabled = false
@@ -97,7 +88,6 @@ internal class Dock(private val a: DesktopActivity, private val apps: AppRegistr
         label.maxWidth = px(200)
         label.maxLines = 1
         label.ellipsize = android.text.TextUtils.TruncateAt.END
-        label.setPadding(px(9), px(5), px(9), px(5))
         addView(label, LayoutParams(-2, -2))
         setOnDragListener { _, event ->
             val p = event.localState as? Program
@@ -105,7 +95,7 @@ internal class Dock(private val a: DesktopActivity, private val apps: AppRegistr
                 when (event.action) {
                     DragEvent.ACTION_DRAG_STARTED -> reveal()
                     DragEvent.ACTION_DRAG_ENTERED -> removeCallbacks(settle)
-                    DragEvent.ACTION_DRAG_ENDED -> if (pinned) postDelayed(settle, 3000)
+                    DragEvent.ACTION_DRAG_ENDED -> if (pinned) { removeCallbacks(settle); postDelayed(settle, 3000) }
                     DragEvent.ACTION_DROP -> {
                         val pins = cells.filter { it.program != null && it.key in order.pins }
                         val at = pins.firstOrNull { event.x < center(it) }?.let { order.pins.indexOf(it.key) } ?: -1
@@ -117,59 +107,21 @@ internal class Dock(private val a: DesktopActivity, private val apps: AppRegistr
             }
         }
     }
-    private inner class Cell(
-        val key: String, val title: String, val program: Program?, val section: MutableList<String>?,
-        val active: Boolean, val waiting: Boolean, val click: () -> Unit, val more: () -> List<MenuItem>
-    ) : FrameLayout(a) {
-        val image = ImageView(a)
-        private val swell = Motion(image, Springs.DOCK) {
-            image.scaleX = it
-            image.scaleY = it
-        }
-        private val bounce = Motion(image, Springs.MOVE) { image.translationY = -it * cell * .32f }
-        private val up: () -> Unit = { jump(true) }
-        private val rest: () -> Unit = { jump(false) }
-        private fun jump(high: Boolean) {
-            if (waiting && isAttachedToWindow && !calm) bounce.to(if (high) 1f else 0f, end = if (high) rest else up)
-        }
-        fun target(k: Float) {
-            if (calm) swell.snap(1f) else swell.to(k)
-        }
-        init {
-            interactive(title)
-            clipChildren = false
-            val size = px(Dim.DOCK_ICON * Ui.dockSize(a))
-            image.pivotX = size/2f
-            image.pivotY = size.toFloat()
-            addView(image, LayoutParams(size, size, Gravity.CENTER))
-            swell.snap(1f)
-            if (active) addView(View(a).apply { background = rounded(Ui.colors(a).text) },
-                LayoutParams(px(4), px(3), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
-            setOnClickListener { click() }
-            setOnLongClickListener {
-                val items = more()
-                if (items.isNotEmpty()) apps.popup(it, items)
-                items.isNotEmpty()
-            }
-            setOnFocusChangeListener { _, on -> if (!isInTouchMode) {
-                if (on) { reveal(); focusAt(center(this)) } else clearHot()
-            } }
-        }
-        override fun onAttachedToWindow() { super.onAttachedToWindow(); jump(true) }
-        fun stop() { bounce.stop(); swell.stop() }
-    }
     private fun add(key: String, title: String, kind: AppIcon.Kind?, p: Program? = null, pic: Bitmap? = null,
                     section: MutableList<String>? = null, active: Boolean = false, waiting: Boolean = false,
                     click: () -> Unit, more: () -> List<MenuItem> = { emptyList() }) {
-        val c = Cell(key, title, p, section, active, waiting, click, more)
+        val c = DockCell(a, size, calm, key, title, p, section, active, waiting, click, more)
         when {
             pic != null -> c.image.setImageBitmap(pic)
             p != null -> shelf.icon(p, c.image)
             kind != null -> c.image.setImageBitmap(AppIcon.own(kind, cell, Ui.dark(a)))
             else -> c.image.setImageBitmap(Tile.letter(title, cell))
         }
+        c.setOnFocusChangeListener { _, on -> if (!isInTouchMode) {
+            if (on) { reveal(); focusAt(center(c)) } else clearHot()
+        } }
         cells.add(c)
-        rail.addView(c, cell, cell)
+        rail.addView(c, cell, size + 2*margin)
     }
     private fun divider() {
         rail.addView(View(a).apply { setBackgroundColor(Ui.colors(a).line) },
@@ -186,15 +138,19 @@ internal class Dock(private val a: DesktopActivity, private val apps: AppRegistr
         val palette = Ui.colors(a)
         calm = Ui.calm(a)
         zoom = if (calm) 0f else Ui.dockZoom(a)
-        cell = maxOf(px(Dim.HIT), px(Dim.DOCK_CELL*Ui.dockSize(a)))
-        val data = listOf(palette, cell, zoom, calm, Look.vi(), open, idle, wins, waiting, shelf.programs,
+        size = px(Dim.DOCK_ICON * Ui.dockSize(a))
+        cell = maxOf(px(Dim.HIT), size + margin)
+        glass.radius = Ui.dp(a, Dim.inner(Dim.DOCK_R, 6f) * Ui.dockSize(a)) + margin
+        val data = listOf(palette, size, zoom, calm, Look.vi(), open, idle, wins.map { it.copy(l = 0, t = 0, r = 0, b = 0) }, waiting, shelf.programs,
             order.pins.toList(), order.system.toList())
-        if (data == last) { hideIfNeeded(); return }
+        if (data == last) { checkOverlap(); return }
         release()
         last = data
         label.background = rounded(palette.window, Dim.MENU_R)
         label.setTextColor(palette.text)
-        rail.setPadding(margin, 0, margin, 0)
+        label.setPadding(px(9), px(5), px(9), px(5))
+        val pad = (cell - size) / 2
+        rail.setPadding(margin - pad, 0, margin - (cell - size - pad), 0)
         val own = apps.own.associateBy { it.id }
         val overview = "overview"
         val keys = own.keys + overview
@@ -238,42 +194,48 @@ internal class Dock(private val a: DesktopActivity, private val apps: AppRegistr
         }
         add("trash", t("Thùng rác", "Trash"), AppIcon.Kind.TRASH, click = apps::trash, more = apps::trashMenu)
         requestLayout()
-        hideIfNeeded()
+        checkOverlap()
     }
     override fun onMeasure(w: Int, h: Int) {
         val available = MeasureSpec.getSize(w)
-        scroller.measure(MeasureSpec.makeMeasureSpec((available-2*margin).coerceAtLeast(1), MeasureSpec.AT_MOST),
-            MeasureSpec.makeMeasureSpec(cell, MeasureSpec.EXACTLY))
+        scroller.measure(MeasureSpec.makeMeasureSpec((available-2*maxOf(safe, margin)).coerceAtLeast(1), MeasureSpec.AT_MOST),
+            MeasureSpec.makeMeasureSpec(size + 2*margin, MeasureSpec.EXACTLY))
         glass.measure(MeasureSpec.makeMeasureSpec(scroller.measuredWidth, MeasureSpec.EXACTLY),
-            MeasureSpec.makeMeasureSpec(cell+margin/2, MeasureSpec.EXACTLY))
+            MeasureSpec.makeMeasureSpec(size + 2*margin, MeasureSpec.EXACTLY))
         label.measure(MeasureSpec.makeMeasureSpec(available, MeasureSpec.AT_MOST), MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
-        setMeasuredDimension(available, cell + margin*2)
+        setMeasuredDimension(available, size + 3*margin)
     }
     override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
         super.onLayout(changed, l, t, r, b)
-        scroller.translationY = -margin/4f
+        dockArea.set(glass.left.toFloat(), top.toFloat(), glass.width.toFloat(), glass.height.toFloat())
+        translationY = lift.value * height
+        // Chỉ cắt hai đầu khi dải biểu tượng dài hơn màn hình.
+        scroller.clipBounds = if (rail.width > scroller.width)
+            android.graphics.Rect(0, -size * 2, scroller.width, scroller.height) else null
+        checkOverlap()
         label.translationY = -label.height - cell*zoom
         measured.clear()
         for (c in cells) if (c.width > 0) measured[c.key] = boundsOf(c)
     }
     private val measured = mutableMapOf<String, RectF>()
-    private fun center(c: Cell) = scroller.left + c.left + c.width/2f - scroller.scrollX
+    private fun center(c: DockCell) = scroller.left + c.left + c.width/2f - scroller.scrollX
     fun anchor(id: String): RectF? {
         val c = cells.firstOrNull { it.key == "min:$id" } ?: cells.firstOrNull { it.key == id }
         return if (c != null && c.width > 0) boundsOf(c) else measured["min:$id"] ?: measured[id]
     }
-    private fun boundsOf(c: Cell): RectF {
+    private fun boundsOf(c: DockCell): RectF {
         val x = center(c).coerceIn(scroller.left.toFloat(), scroller.right.toFloat())
-        val y = top + scroller.top.toFloat()
-        return RectF(x-cell/2, y, x+cell/2, y+cell)
+        val y = top + scroller.top + margin.toFloat()
+        return RectF(x-size/2, y, x+size/2, y+size)
     }
     private fun focusAt(x: Float) {
-        var next: Cell? = null
+        var next: DockCell? = null
         for (i in cells.indices) {
             val c = cells[i]
             val d = (x-center(c))/cell
             if (abs(d) <= .5f) next = c
-            c.target(dockScale(d, zoom))
+            val shift = -d.coerceIn(-1f, 1f) * size * zoom * .88f
+            c.target(dockScale(d, zoom), shift)
         }
         if (hover === next && !scrolling) return
         hover = next
@@ -290,32 +252,35 @@ internal class Dock(private val a: DesktopActivity, private val apps: AppRegistr
         for (i in cells.indices) cells[i].target(1f)
     }
     override fun dispatchHoverEvent(e: MotionEvent): Boolean {
-        if (e.actionMasked == MotionEvent.ACTION_HOVER_EXIT) clearHot() else focusAt(e.x)
+        if (hidden || !contains(e.x, e.y + top + translationY) || e.actionMasked == MotionEvent.ACTION_HOVER_EXIT) clearHot() else focusAt(e.x)
         return super.dispatchHoverEvent(e)
     }
     override fun dispatchTouchEvent(e: MotionEvent): Boolean {
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                if (hidden) return false
-                if (e.x < scroller.left || e.x >= scroller.right) return false
+                if (hidden || !contains(e.x, e.y + top + translationY)) return false
+                tap.down(e.x, e.y)
+                scrollStart = e.x
                 down = e.x
                 startY = e.y
                 scrolling = false
                 menu = false
                 focusAt(down)
-                pressedItem = hover ?: return false
+                pressedItem = hover ?: run { clearHot(); return false }
                 removeCallbacks(settle)
                 postDelayed(press, ViewConfiguration.getLongPressTimeout().toLong())
             }
+            MotionEvent.ACTION_POINTER_DOWN -> { tap.cancel(); removeCallbacks(press) }
             MotionEvent.ACTION_MOVE -> {
                 val c = pressedItem ?: return true
                 if (menu) return true
-                if (abs(e.x-down) > slop || abs(e.y-startY) > slop) removeCallbacks(press)
-                if (startY-e.y > slop*2 && c.section != null) dragging = c
-                if (dragging == null && scroller.canScrollHorizontally(if (e.x < down) 1 else -1) &&
+                for (i in 0 until e.historySize) tap.track(e.getHistoricalX(i), e.getHistoricalY(i))
+                if (!tap.track(e.x, e.y)) removeCallbacks(press)
+                if (!scrolling && startY-e.y > maxOf(slop*2f, abs(e.x-down)) && c.section != null) dragging = c
+                if (dragging == null && scroller.canScrollHorizontally(if (e.x < scrollStart) 1 else -1) &&
                     abs(e.x-down) > slop && abs(e.x-down) > abs(e.y-startY)) {
-                    scroller.scrollBy((down-e.x).roundToInt(), 0)
-                    down = e.x
+                    scroller.scrollBy((scrollStart-e.x).roundToInt(), 0)
+                    scrollStart = e.x
                     scrolling = true
                 }
                 if (dragging != null) {
@@ -343,35 +308,50 @@ internal class Dock(private val a: DesktopActivity, private val apps: AppRegistr
                         shelf.saveOrder()
                     }
                 }
+                val click = accept && c == null && tap.track(e.x, e.y) && target === pressedItem &&
+                    abs(e.x - center(requireNotNull(target))) <= cell / 2f && e.y in 0f..glass.height.toFloat()
                 dragging = null
                 pressedItem = null
                 clearHot()
-                if (accept && c == null) target?.performClick()
+                if (click) {
+                    unpin()
+                    target?.performClick()
+                }
                 if (changedDuringTouch) { changedDuringTouch = false; refresh() }
-                if (pinned) postDelayed(settle, 3000)
+                if (pinned) { removeCallbacks(settle); postDelayed(settle, 3000) }
             }
         }
         return true
     }
-    private fun hideIfNeeded() {
-        val overlapping = apps.front == null && guests.wins.any {
-            !it.small && guests.area(it).bottom > apps.root.height - cell - margin
-        }
-        hidden = !pinned && guests.launching.isEmpty() && (Ui.dockHide(a) || overlapping)
+    fun safeMargin(value: Int) {
+        if (safe != value) { safe = value; requestLayout() }
+    }
+    fun contains(x: Float, y: Float) = !hidden && x >= glass.left && x < glass.right &&
+        y >= top + translationY && y < top + translationY + glass.height
+
+    fun checkOverlap() {
+        val overlap = guests.wins.any { !it.small && guests.touches(it, dockArea) }
+        val next = hideDock(pinned, apps.front != null, overlap, Ui.dockHide(a))
+        val goal = if (next) 1f else 0f
+        if (hidden == next && (lift.running || lift.value == goal)) return
+        hidden = next
+        if (next) clearHot()
         grip.visibility = if (hidden) VISIBLE else GONE
-        lift.to(if (hidden) 1f else 0f)
+        descendantFocusability = if (hidden) FOCUS_BLOCK_DESCENDANTS else FOCUS_AFTER_DESCENDANTS
+        lift.to(goal)
     }
     fun reveal() {
         pinned = true
         removeCallbacks(settle)
         postDelayed(settle, 3000)
-        hideIfNeeded()
+        checkOverlap()
         apps.bar.refresh()
     }
     fun unpin() {
+        if (!pinned) return
         pinned = false
         removeCallbacks(settle)
-        hideIfNeeded()
+        checkOverlap()
         apps.bar.refresh()
     }
     fun pause() {
@@ -381,6 +361,7 @@ internal class Dock(private val a: DesktopActivity, private val apps: AppRegistr
         pressedItem = null
         dragging = null
         last = emptyList()
+        clearHot()
         for (c in cells) c.stop()
         lift.stop()
     }

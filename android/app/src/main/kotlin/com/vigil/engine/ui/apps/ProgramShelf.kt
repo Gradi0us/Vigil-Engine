@@ -78,6 +78,7 @@ internal class ProgramShelf(val a: DesktopActivity, state: Bundle?) {
             a.runOnUiThread {
                 if (!worker.active || job !== worker.job || request != epoch) return@runOnUiThread
                 programs = data.getOrElse {
+                    a.libraryScanned(false)
                     a.toast(t("Không đọc được kho game", "Cannot read game library"))
                     return@runOnUiThread
                 }
@@ -87,6 +88,7 @@ internal class ProgramShelf(val a: DesktopActivity, state: Bundle?) {
                     loaded = true
                 }
                 a.apps.refresh()
+                a.libraryScanned(true)
             }
         }
     }
@@ -132,6 +134,11 @@ internal class ProgramShelf(val a: DesktopActivity, state: Bundle?) {
                     target.setImageBitmap(b)
                 }
             }
+        }
+    }
+    fun pinShortcut(p: Program) {
+        if (!PinnedGame.pin(a, p, pics.get("cover:" + p.exe.path) ?: pics.get("icon:" + p.exe.path))) {
+            a.toast(t("Không tạo được lối tắt", "Could not create shortcut"))
         }
     }
     fun start() { worker.start(); images.start() }

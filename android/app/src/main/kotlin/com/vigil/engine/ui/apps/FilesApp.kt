@@ -80,10 +80,11 @@ internal class FilesApp(a: DesktopActivity) : DesktopApp(a, "files", AppIcon.Kin
         val exe = !dir && (file.extension.equals("exe", true) || file.extension.equals("jar", true))
     }
     override fun build() {
+        side.plain = true
         val find = SearchField(a, t("Tìm tệp", "Find files"))
         find.input.setText(query)
         find.onQuery = { query = it; refresh() }
-        tools.actions.addView(find, dp(126), dp(Dim.HIT))
+        tools.actions.addView(find, dp(154), dp(Dim.HIT))
         tools.addRight(action(Icon.CHEVRON_UP, t("Lên một cấp", "Up one level")) { up() })
         tools.addRight(action(Icon.PLUS, newFolder, ::create))
         tools.addRight(action(Icon.COLUMNS, t("Kiểu xem", "View mode")) { apps.popup(tools.actions, modes()) })
@@ -219,7 +220,6 @@ internal class FilesApp(a: DesktopActivity) : DesktopApp(a, "files", AppIcon.Kin
             val f = row.file
             val v = KitLine(a)
             v.interactive(f.name)
-            v.setPadding(dp(8), dp(4), dp(8), dp(4))
             if (grid) { v.orientation = LinearLayout.VERTICAL; v.gravity = Gravity.CENTER }
             val size = dp(if (grid) 46 else 28)
             val prog = Program(Programs.tidy(f.nameWithoutExtension), f)
@@ -234,6 +234,7 @@ internal class FilesApp(a: DesktopActivity) : DesktopApp(a, "files", AppIcon.Kin
             }, if (grid) Line(-1, -2) else Line(0, -2, 1f))
             if (!grid && !row.dir) v.addView(label(a, Type.NOTE, 400, palette.text2).apply { text = row.size })
             if (f.path == shelf.place.selected || f == here) v.background = v.rounded(palette.select)
+            v.setPadding(dp(12), dp(4), dp(12), dp(4))
             v.setOnLongClickListener { apps.popup(it, menu(row)); true }
             v.setOnClickListener {
                 when {

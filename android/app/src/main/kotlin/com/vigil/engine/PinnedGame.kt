@@ -18,12 +18,16 @@ internal class PinnedGame {
             else action.substring(PREFIX.length).takeIf(token::matches)
         return waiting != null
     }
+    val pending get() = waiting != null
     fun take(): String? = waiting.also { waiting = null }
 
     companion object {
         private const val PREFIX = "com.vigil.pc.PLAY."
         private const val KEY = "home.pin."
         private val token = Regex("[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+
+        fun entry(action: String?, restored: Boolean, history: Boolean): String =
+            if (PinnedGame().offer(action, restored, history)) requireNotNull(action) else Intent.ACTION_MAIN
 
         fun resolve(path: String?, entries: List<Program>): Program? =
             if (path.isNullOrBlank()) null else entries.singleOrNull { it.exe.path == path }
@@ -55,7 +59,7 @@ internal class PinnedGame {
                 val square = Bitmap.createBitmap(cover, (cover.width-side)/2, (cover.height-side)/2, side, side)
                 Icon.createWithBitmap(Bitmap.createScaledBitmap(square, 160, 160, true))
             }
-            val intent = Intent(a, a.javaClass).setAction(PREFIX + key)
+            val intent = Intent(a, MainActivity::class.java).setAction(PREFIX + key)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             val info = ShortcutInfo.Builder(a, key).setShortLabel(label)
                 .setLongLabel(label).setIcon(icon).setIntent(intent).build()

@@ -41,16 +41,25 @@ class WindowManager(
     private val entries = mutableMapOf<String, Entry>()
     private var overview: Overview? = null
     private val hint = SnapPreview(c)
+    private var safeLeft = 0
+    private var safeRight = 0
+    fun insets(left: Int, right: Int) {
+        if (left == safeLeft && right == safeRight) return
+        safeLeft = left
+        safeRight = right
+        windows.requestLayout()
+    }
     private val windows: FrameLayout = object : FrameLayout(c) {
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
             val w = MeasureSpec.getSize(widthMeasureSpec)
             val h = MeasureSpec.getSize(heightMeasureSpec)
-            if (w > 0 && h > 0 && (w != measuredWidth || h != measuredHeight)) resize(w, h)
+            if (w > 0 && h > 0 && (w != measuredWidth || h != measuredHeight ||
+                    this@WindowManager::layout.isInitialized && (layout.area.x != safeLeft.toFloat() || layout.area.right != (w - safeRight).toFloat()))) resize(w, h)
             super.onMeasure(widthMeasureSpec, heightMeasureSpec)
         }
         private fun resize(w: Int, h: Int) {
             val top = minOf(Ui.dp(c, Dim.MENU_BAR), (h - 1).toFloat())
-            this@WindowManager.layout = WindowLayout(Box(0f, top, w.toFloat(), h - top),
+            this@WindowManager.layout = WindowLayout(Box(safeLeft.toFloat(), top, (w - safeLeft - safeRight).coerceAtLeast(1).toFloat(), h - top),
                 Ui.dp(c, Dim.SIDEBAR + Dim.HIT * 4), Ui.dp(c, Dim.TITLE * 4))
             for (entry in entries.values.toList()) entry.fit()
             hint.visibility = INVISIBLE
@@ -92,7 +101,7 @@ class WindowManager(
             e.frame.active = e === top
             e.isFocusableInTouchMode = e === top
             e.isFocusable = e === top
-            e.descendantFocusability = if (e === top) FrameLayout.FOCUS_AFTER_DESCENDANTS else FrameLayout.FOCUS_BLOCK_DESCENDANTS
+            e.descendantFocusability = if (e === top) FrameLayout.FOCUS_BEFORE_DESCENDANTS else FrameLayout.FOCUS_BLOCK_DESCENDANTS
             if (e !== top && e.hasFocus()) e.clearFocus()
         }
         if (top != null && !top.hasFocus() && overview == null) top.requestFocus()
@@ -101,13 +110,14 @@ class WindowManager(
 
     fun open(app: VigilApp, from: RectF? = null) {
         if (app.id in entries) return restore(app.id)
-        val entry = Entry(app, from?.box())
+        val entry = Entry(app, from?.box(), entries[order.front]?.frame?.resting?.copy())
         entries[app.id] = entry
         order.show(app.id)
         windows.addView(entry, -1, -1)
         if (::layout.isInitialized) entry.fit()
         entry.frame.install(app.view(entry))
         app.shown()
+        entry.requestFocus()
         changed()
     }
 
@@ -208,7 +218,7 @@ class WindowManager(
         panel.requestFocus()
     }
 
-    private inner class Entry(val app: VigilApp, private val launch: Box?) : FrameLayout(c), WindowHost {
+    private inner class Entry(val app: VigilApp, private val launch: Box?, private val previous: Box?) : FrameLayout(c), WindowHost {
         override val activity = c.owner()
         var caption = app.name
         val frame = WindowFrame(c, backdrop, this, { restore(app.id) }, ::preview, ::persist)
@@ -260,13 +270,12 @@ class WindowManager(
 
         fun fit() {
             if (opening) {
-                val a = layout.area
                 val w = app.width * density
                 val h = app.height * density
                 frame.limits = layout
-                val dock = Ui.dp(c, Dim.DOCK_CELL * Ui.dockSize(c) + Dim.ROW_PAD)
-                val room = if (h + dock <= a.h) a.h - dock else a.h
-                frame.commit(saved[app.id]?.scaled(density) ?: Box((a.w - w) / 2, a.y + (room - h) / 2, w, h), false)
+                val stored = saved[app.id]?.scaled(density)
+                val initial = layout.initial(stored?.w ?: w, stored?.h ?: h, previous, Ui.dp(c, 24))
+                frame.commit(if (previous == null && stored != null) stored else initial, false)
             } else {
                 if (genie.running || scale.running) {
                     genie.clear()

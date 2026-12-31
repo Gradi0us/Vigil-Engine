@@ -41,6 +41,19 @@ internal class WindowLayout(val area: Box, minimumWidth: Float, minimumHeight: F
         return b
     }
 
+    fun initial(w: Float, h: Float, previous: Box?, step: Float): Box {
+        val b = fit(Box(area.x, area.y, w, h))
+        b.x = area.x + (area.w - b.w) / 2
+        b.y = area.y + (area.h - b.h) / 2
+        if (previous != null) {
+            b.x = previous.x + step
+            b.y = previous.y + step
+            if (b.right > area.right && previous.x - step >= area.x) b.x = previous.x - step
+            if (b.bottom > area.bottom && previous.y - step >= area.y) b.y = previous.y - step
+        }
+        return fit(b)
+    }
+
     fun edge(x: Float, y: Float, reach: Float) = when {
         y <= area.y + reach -> Snap.FULL
         x <= area.x + reach -> Snap.LEFT
