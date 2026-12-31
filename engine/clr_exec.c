@@ -64,7 +64,7 @@ Object *obj_box(ClrThread *t, Class *c, const void *v) {
 }
 static __attribute__((noinline)) void unbox_nullable(ClrThread *t, Class *c, Object *o, u8 *d) {
     Class *n = cls_nullable_arg(c); Field *h = cls_field(c, "hasValue"), *v = cls_field(c, "value"); cls_layout(c);
-    if (o && o->cls != n && !(o->cls->is_enum && o->cls->elem == n) && !(n->is_enum && n->elem == o->cls)) throw_cast(t, o->cls, n);
+    if (o && o->cls != n) throw_cast(t, o->cls, n);
     memset(d, 0, (c->vsize + 7) & ~7u); if (o) { d[h->offset] = 1; memcpy(d + v->offset, (u8 *)o + OBJ_HDR, n->vsize); }
 }
 static __attribute__((noinline)) bool unbox_ok(Object *o, Class *c) { // enum và kiểu nền của nó đổi chỗ được
@@ -113,10 +113,10 @@ static __attribute__((noinline)) void md_op(ClrThread *t, Method *m, u8 *a, u8 *
     default: clr_unsupported("gọi thẳng ctor của mảng");
     }
 }
-static void sync_obj(ClrThread *t, Method *m, u8 *fp, bool enter) { Object *o = m->hasthis ? *(Object **)fp : type_object(t, m->cls); if (enter) mon_enter(t, o); else mon_exit(t, o); }
+static void sync_obj(ClrThread *t, Method *m, u8 *fp, bool enter) { Object *o = m->hasthis ? *(Object **)fp : type_object(t, m->cls); if (enter) mon_enter(t, o); else if (!mon_exit(t, o)) clr_throw_new(t, "System.Threading", "SynchronizationLockException", "Object synchronization method was called from an unsynchronized block of code."); }
 static u32 dlg_mode(ClrThread *t, Object *d, Method *m) { // 1: target vào ô 0; 2: bỏ ô delegate; 3: bỏ ô delegate rồi tìm phương thức ảo
     (void)t; mth_sig(m); Method *inv = d->cls->invoke; mth_sig(inv);
-    u32 k; if (m->hasthis) k = FLD(d, K.d_target, Object *) ? 1 : (m->flags & M_VIRTUAL) ? 3 : 2; else k = m->nparams == inv->nparams + 1 ? 1 : 2;
+    u32 k; if (m->hasthis) k = FLD(d, K.d_target, Object *) || m->nparams == inv->nparams ? 1 : (m->flags & M_VIRTUAL) ? 3 : 2; else k = m->nparams == inv->nparams + 1 ? 1 : 2;
     FLD(d, K.d_impl, u64) = k; return k;
 }
 Object *dlg_new(ClrThread *t, Class *c, Object *target, Method *m) {
@@ -294,6 +294,11 @@ void clr_interp(ClrThread *t, Frame *unused) {
     OP(FLOORD): S(double, ip->d) = floor(S(double, ip->a)); NEXT; OP(CEILD): S(double, ip->d) = ceil(S(double, ip->a)); NEXT;
     OP(HASHOBJ): OP(REFEQ): OP(MEMCLS): OP(LDFE4): OP(LDFE8): OP(INCBR): OP(LISTGET): NEXT;
     OP(HOT): { Method *const m = fr->m; if (unlikely(++m->hot >= (u32)ip->a) && !m->jbad) { LOCKED(); const bool ok = clr_jit_compile(m); UNLOCK(); if (ok) GO; } NEXT; }
+    OP(TAIL): { // gọi đuôi: chép tham số về đầu khung rồi thay khung. a: chỗ tham số, b: op của lời gọi ngay sau
+        const Ins *const q = ip + 1; u8 *const n = fp + ip->a; Method *m = q->p; SAVE;
+        if (ip->b != OP_CALL) { Object *const o = *(Object **)n; if (unlikely(!o)) NEXT; if (ip->b == OP_CALLV) m = o->cls->vt[q->b]; else if (ip->b == OP_CALLC) m = cache_find(t, q->p, o); if (ip->b != OP_CALLN) *(u64 *)n += m->thisadj; }
+        if (unlikely(!m->ins)) clr_prepare(t, m); if (unlikely(fp + m->frame > send)) overflow(t);
+        memmove(fp, n, m->argsize); fr->m = m; fr->asp = fr[-1].asp; ip = m->ins; SAVE; if (m->zsize) zero_area(fp + m->zoff, m->zsize); GO; }
     OP(JIT): { // chạy mã máy tới khi nó nhường: bit 0 = 1 là chạy bản gốc của Ins đó
         u64 r = clr_jit_go(t, fr, fp, clr_jit_entry(fr->m, ip)); fr = t->fr; fp = fr->fp; ip = (Ins *)(r & ~1ull);
         if (unlikely(atomic_load_explicit(&t->park_req, memory_order_relaxed))) { extern void gc_park_now(ClrThread *); gc_park_now(t); }
@@ -368,7 +373,7 @@ static _Noreturn void unwind(ClrThread *t, Object *exc, Frame *to, int cl, int f
             if (f == to && i == cl) { FLD(f->fp, c->slot, Object *) = exc; FLD(f->fp, c->xoff, Object *) = exc; f->ip = m->ins + c->handler; t->unw_exc = NULL; land(t, f, NULL); }
             if (c->kind >= 2 && at >= c->from && at < c->to) { u64 *s = (u64 *)(f->fp + c->slot); s[0] = 0; s[1] = (u64)exc; s[2] = (u64)to; s[3] = (u64)(u32)cl << 32 | (u32)(i + 1); f->ip = m->ins + c->handler; land(t, f, NULL); }
         }
-        if (m->iflags & MI_SYNC && m->cls) { t->fr = f; if (f->ip > m->ins) sync_obj(t, m, f->fp, false); }
+        if (m->iflags & MI_SYNC && m->cls) { t->fr = f; if (f->ip > m->ins + clr_jit_on && f->ip[0].h != op_table[OP_SYNCEXIT]) { t->fr = f - 1; sync_obj(t, m, f->fp, false); } }
     }
 }
 _Noreturn void unwind_resume(ClrThread *t, u64 *s);

@@ -279,7 +279,7 @@ Class *type_arg(ClrThread *t, Object *o, const char *name); Class *type_arg(ClrT
 IC(a_create) {
     Class *e = type_arg(t, A(Object *, 0), "elementType"); Array *len = A(Array *, 1), *lo = A(Array *, 2); if (e->is_open && e->kind != K_DEF && e->kind != K_INST) clr_throw_new(t, "System", "NotSupportedException", "Specified method is not supported.");
     if (e == K.void_ || e->kind == K_BYREF) clr_throw_new(t, "System", "NotSupportedException", "Arrays of System.Void are not supported."); cls_layout(e);
-    if (len->len == 1 && !lo) { RET(Array *, arr_new(t, cls_array(e), ARR(len, i32)[0])); return; }
+    if (len->len == 1 && (!lo || !ARR(lo, i32)[0])) { RET(Array *, arr_new(t, cls_array(e), ARR(len, i32)[0])); return; }
     RET(Array *, arr_new_md(t, cls_mdarray(e, len->len), ARR(len, i32), lo ? ARR(lo, i32) : NULL));
 }
 IC(a_clear) { Array *x = A(Array *, 0); const i32 i = A(i32, 1), n = A(i32, 2); if (!x) throw_nre(t); memset(x->data + (u64)i * x->o.cls->elem->vsize, 0, (u64)n * x->o.cls->elem->vsize); }
@@ -542,7 +542,7 @@ IC(d_create) {
     Object *volatile keep = mi; Object *d = dlg_new(t, c, target, m); FLD(d, K.d_minfo, Object *) = keep; RET(Object *, d);
 }
 IC(d_virt) { Object *d = A(Object *, 0); Object *tg = FLD(d, K.d_target, Object *); Method *m = FLD(d, K.d_method, Method *); if (tg && m->hasthis) { Method *v = vt_find(tg->cls, m); if (v) m = v; } RET(Object *, m ? method_object(t, m, NULL) : NULL); }
-IC(md_cur) { Frame *f = t->fr; while (f > t->frames && (!f->m->cls || f->m->is_icall)) f--; RET(Object *, method_object(t, f->m->gdef ? f->m->gdef : f->m, NULL)); }
+IC(md_cur) { Frame *f = t->fr; while (f > t->frames && (!f->m->cls || f->m->is_icall)) f--; Method *m = f->m->gdef ? f->m->gdef : f->m; if (m->cls->gdef) m = &m->cls->gdef->methods[m - m->cls->methods]; RET(Object *, method_object(t, m, NULL)); }
 IC(nf_tables) { // bảng của NumberFormatter: dựng như mono/metadata/number-formatter.h
     static u64 man[2049]; static i32 ex[2049]; static const u16 lo[] = u"0123456789abcdef", up[] = u"0123456789ABCDEF"; static i64 ten[19]; static i32 dec[100];
     LOCKED(); if (!ten[0]) { // 2^(e - 1075) = man[e] / 2^64 * 10^ex[e]

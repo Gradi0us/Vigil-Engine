@@ -176,6 +176,7 @@ static void scan(const Ins *q, u32 op, Scan *s) {
     case OP_ENDFIN: case OP_ENDFILTER: ACC(a, AR); s->x = X_END; return;
     case OP_FINCALL: ACC(a, AW); return;
     case OP_RET: s->x = X_END; return;
+    case OP_TAIL: s->all = true; s->x = X_END; return;
     case OP_RET8: ACC(a, AR); s->x = X_END; return;
     case OP_RETV: RNG(a, (u32)b, AR); s->x = X_END; return;
     case OP_XADD4: case OP_XADD8: case OP_XCHG4: case OP_XCHG8: ACC(a, AR | AG); ACC(b, AR | AG); ACC(d, AW | AG); return;
@@ -404,7 +405,7 @@ static void emit_one(u32 k, const Scan *sc) {
     case OP_NEWDLG: { mov(8, 2, useg(8, a, 2)); mov(8, 3, useg(8, b, 3)); sync_all(); save_ip(k); mov(8, 0, TH); movp(1, q->p); lda(4, d); ccall(h_newdlg); return; }
     case OP_CALLIC: sync_all(); save_ip(k); mov(8, 0, TH); lda(1, a); lda(2, d); ccall((void *)((Method *)q->p)->icall); return;
     case OP_FINCALL: movp(2, &I[k + 1]); fing(8, a, 2); jump_to(jmp(), (u32)((const Ins *)q->p - I)); return;
-    case OP_THROW: case OP_RETHROW: case OP_ENDFIN: case OP_ENDFILTER: sync_all(); yield_to(st_raw, k); return;
+    case OP_THROW: case OP_RETHROW: case OP_ENDFIN: case OP_ENDFILTER: case OP_TAIL: sync_all(); yield_to(st_raw, k); return;
     case OP_RET: b_to(st_ret); return;
     case OP_RET8: mov(8, 0, useg(8, a, 0)); b_to(st_ret); return;
     case OP_RETV: sync_all(); lda(1, a); movi(2, (u32)b); b_to(st_retv); return;
@@ -489,7 +490,7 @@ bool clr_jit_compile(Method *m) { // gọi khi đang giữ clr_lock
         const u32 op = opc[i]; const bool br = op >= OP_BR && op <= OP_BGEUD;
         if (br || op == OP_FINCALL) { const u32 to = (u32)((Ins *)I[i].p - I); if (to >= N) goto out; lead[to] = 1; if (i + 1 < N) lead[i + 1] = 1; if (to <= i) { dep[to]++; dep[i + 1]--; } }
         else if (op == OP_SWITCH) { for (i32 k = 0; k < I[i].b; k++) { const u32 to = (u32)(((Ins **)I[i].p)[k] - I); if (to >= N) goto out; lead[to] = 1; if (to <= i) { dep[to]++; dep[i + 1]--; } } if (i + 1 < N) lead[i + 1] = 1; }
-        else if (op == OP_THROW || op == OP_RETHROW || (op >= OP_ENDFIN && op <= OP_RETV)) { if (i + 1 < N) lead[i + 1] = 1; }
+        else if (op == OP_THROW || op == OP_RETHROW || op == OP_TAIL || (op >= OP_ENDFIN && op <= OP_RETV)) { if (i + 1 < N) lead[i + 1] = 1; }
     }
     for (u32 i = 0; i < m->ncl; i++) { const Clause *c = &m->cl[i]; lead[c->from] = 1; if (c->to < N) lead[c->to] = 1; lead[c->handler] = 1; if (c->hend < N) lead[c->hend] = 1; if (c->kind == 1) lead[c->filter] = 1; }
     for (u32 i = 1; i <= N; i++) dep[i] += dep[i - 1];

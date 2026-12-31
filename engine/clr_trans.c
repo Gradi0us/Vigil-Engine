@@ -26,7 +26,7 @@ typedef struct Ctx {
 typedef struct { u32 ins; Ctx *cx; u32 il; i32 table; } Fix;
 typedef struct Tr {
     ClrThread *t; Method *m; Ins *code; u32 *ilm; u32 n, cap; Ent st[1024]; u32 sp; i32 top, max; u32 blk;
-    Fix *fix; u32 nfix, cfix; Ctx *cx; u32 il; bool fail, abort_inline; int depth; u32 inl_total; JNote *jn; u32 njn, cjn;
+    Fix *fix; u32 nfix, cfix; Ctx *cx; u32 il; bool fail, abort_inline; int depth; u32 inl_total; bool tail; JNote *jn; u32 njn, cjn;
 } Tr;
 static void note(Tr *t, i32 off, u32 size) { if (!clr_jit_on) return; for (u32 i = t->njn; i-- > 0 && i + 32 > t->njn;) if (t->jn[i].off == off && t->jn[i].size == size) return; if (t->njn == t->cjn) { t->cjn = t->cjn * 2 + 16; t->jn = realloc(t->jn, t->cjn * sizeof *t->jn); } t->jn[t->njn++] = (JNote){ off, size }; }
 
@@ -127,9 +127,9 @@ static void find_leaders(Ctx *cx) {
     const u8 *il = cx->il;
     for (u32 i = 0; i < cx->size;) {
         const u8 o = il[i]; const u32 n = il_len(il + i), next = i + n;
-        if ((o >= 0x2b && o <= 0x37) || o == 0xde) { const u32 to = next + (u32)(i32)(i8)il[i + 1]; if (to < cx->size) cx->lead[to] = to <= i && o != 0xde ? 2 : cx->lead[to] ? cx->lead[to] : 1; if (next < cx->size && !cx->lead[next]) cx->lead[next] = 1; }
-        else if ((o >= 0x38 && o <= 0x44) || o == 0xdd) { const u32 to = next + R32(il + i + 1); if (to < cx->size) cx->lead[to] = to <= i && o != 0xdd ? 2 : cx->lead[to] ? cx->lead[to] : 1; if (next < cx->size && !cx->lead[next]) cx->lead[next] = 1; }
-        else if (o == 0x45) { const u32 k = R32(il + i + 1); for (u32 q = 0; q < k; q++) { const u32 to = next + R32(il + i + 5 + 4 * q); if (to < cx->size && !cx->lead[to]) cx->lead[to] = 1; } if (next < cx->size && !cx->lead[next]) cx->lead[next] = 1; }
+        if ((o >= 0x2b && o <= 0x37) || o == 0xde) { const u32 to = next + (u32)(i32)(i8)il[i + 1]; if (to < cx->size) cx->lead[to] |= to > i ? 1 : o != 0xde ? 7 : 5; if (next < cx->size && !cx->lead[next]) cx->lead[next] = 1; }
+        else if ((o >= 0x38 && o <= 0x44) || o == 0xdd) { const u32 to = next + R32(il + i + 1); if (to < cx->size) cx->lead[to] |= to > i ? 1 : o != 0xdd ? 7 : 5; if (next < cx->size && !cx->lead[next]) cx->lead[next] = 1; }
+        else if (o == 0x45) { const u32 k = R32(il + i + 1); for (u32 q = 0; q < k; q++) { const u32 to = next + R32(il + i + 5 + 4 * q); if (to < cx->size) cx->lead[to] |= to > i ? 1 : 5; } if (next < cx->size && !cx->lead[next]) cx->lead[next] = 1; }
         else if (o == 0x2a || o == 0x7a || o == 0xdc || (o == 0xfe && (il[i + 1] == 0x1a || il[i + 1] == 0x11))) { if (next < cx->size && !cx->lead[next]) cx->lead[next] = 1; }
         i = next;
     }
@@ -397,7 +397,8 @@ static void do_call(Tr *t, Method *m, bool virt, Class *constr) {
     for (u32 i = n; i--;) { args[i] = pop(t); }
     for (u32 i = n; i--;) { const u32 pi = i - m->hasthis; if (!m->hasthis || i) coerce(t, &args[i], m->params[pi]); else if (args[0].v == V_I4) as_v(t, &args[0], V_I8); }
     if (t->fail) return;
-    const i32 base = t->top; const bool has_ret = m->ret->st != S_VOID; bool direct = !virt;
+    const i32 base = t->top; const bool has_ret = m->ret->st != S_VOID; bool direct = !virt; bool tail = t->tail; t->tail = false;
+    for (u32 i = 0; tail && i < n; i++) if (args[i].k == E_ADDR || (i >= m->hasthis && (m->params[i - m->hasthis]->kind == K_BYREF || m->params[i - m->hasthis]->kind == K_PTR || m->params[i - m->hasthis]->is_byreflike)) || (!i && m->hasthis && m->cls->is_vt)) tail = false;
     if (constr && m->hasthis) {
         cls_layout(constr);
         if (constr->st == S_REF && !constr->is_vt) { Ent p = args[0]; const i32 s = src(t, &p); emit(t, OP_LD8, p.home, s, 0, NULL); args[0] = p; args[0].k = E_HOME; args[0].ins = -1; args[0].vol = 0; args[0].exact = 0; args[0].c = constr; }
@@ -425,7 +426,7 @@ static void do_call(Tr *t, Method *m, bool virt, Class *constr) {
     if (crawl_name(m) && t->cx->inl) { t->abort_inline = true; }
     flush_vol(t);
     t->top = base + (n ? args[n - 1].home + args[n - 1].size - base : 0); if (t->top > t->max) t->max = t->top;
-    if (direct && !m->is_open && !(m->iflags & MI_NOINLINE)) {
+    if (direct && !tail && !m->is_open && !(m->iflags & MI_NOINLINE)) {
         bool nullck = virt && m->hasthis && args[0].k != E_ADDR && !args[0].exact && !(t->cx->m->hasthis && args[0].k == E_SLOT && !t->cx->inl && args[0].off == 0 && !t->cx->av[0].addr);
         if (inline_state(m) == 1) {
             const u32 n0 = t->n; const i32 top1 = t->top;
@@ -453,6 +454,7 @@ static void do_call(Tr *t, Method *m, bool virt, Class *constr) {
     else if (m->is_icall && !(m->iflags & MI_SYNC) && (m->icall || (m->icall = icall_find(m)))) { op = OP_CALLIC; if (virt && m->hasthis) emit(t, OP_NULLCK, 0, base, 0, NULL); }
     else if (virt && m->hasthis) op = OP_CALLN;
     if (bad(t)) return;
+    if (tail && (op == OP_CALL || op == OP_CALLN || op == OP_CALLV || op == OP_CALLC)) emit(t, OP_TAIL, 0, base, op, NULL);
     if (has_ret) { const i32 d = push(t, m->ret); emit(t, op, d, base, b, p); if (m->ret->st < S_I4 && op == OP_CALLIC) emit(t, op_mov[m->ret->st], d, d, 0, NULL); }
     else { if (base + 8 > t->max) t->max = base + 8; emit(t, op, base, base, b, p); }
 }
@@ -629,6 +631,7 @@ static __attribute__((noinline)) bool translate_body(Tr *t, Ctx *cx, Body *body)
     const u8 *il = cx->il;
     for (u32 i = 0; i < cx->size;) {
         const u8 *p = il + i; u32 o = *p; const u32 next = i + il_len(p); if (!cx->inl) t->il = i;
+        if (dead && cx->lead[i] && !(cx->lead[i] & 4) && !cx->shape[i]) { cx->at[i] = t->n; i = next; continue; } // không ai tới được
         if (cx->lead[i] || i == 0) {
             if (i && !dead) { flush(t); save_shape(t, cx, i); }
             if (i) {
@@ -639,7 +642,7 @@ static __attribute__((noinline)) bool translate_body(Tr *t, Ctx *cx, Body *body)
         }
         if (dead) { cx->at[i] = t->n; i = next; continue; }
         cx->at[i] = t->n;
-        if (cx->lead[i] == 2 && clr_jit_on) { emit(t, OP_HOT, 0, (i32)(400 / clr_jit_div), 0, NULL); t->blk = t->n; } // đầu vòng lặp
+        if (cx->lead[i] & 2 && clr_jit_on) { emit(t, OP_HOT, 0, (i32)(400 / clr_jit_div), 0, NULL); t->blk = t->n; } // đầu vòng lặp
         if (o == 0xfe) o = 0x100 + p[1];
         switch (o) {
         case 0x00: break;
@@ -665,7 +668,7 @@ static __attribute__((noinline)) bool translate_body(Tr *t, Ctx *cx, Body *body)
         case 0x25: { // dup
             Ent a = t->st[t->sp - 1]; if (t->sp <= cx->base_n) goto invalid; Ent *e = push_raw(t, a.k, a.v, a.c, a.size); const i32 h = e->home; *e = a; e->home = h; e->ins = -1; if (a.k == E_HOME) { e->k = E_SLOT; e->off = a.home; e->vol = 0; t->st[t->sp - 2].ins = -1; } break; }
         case 0x26: { Ent e = pop(t); if (e.k == E_HOME && e.ins >= 0 && (u32)e.ins == t->n - 1 && t->n > t->blk) { const u32 op = t->code[e.ins].h; if (op >= OP_MOV_I1 && op <= OP_LEA) t->n--; } break; }
-        case 0x27: clr_unsupported("lệnh jmp");
+        case 0x27: { Method *m = mth_token(cx->im, R32(p + 1), &cx->g, NULL); if (!m || bad(t)) { t->fail = true; return false; } mth_sig(m); if (cx->ncl || cx->m->iflags & MI_SYNC) goto invalid; emit(t, OP_TAIL, 0, 0, OP_CALL, NULL); emit(t, OP_CALL, 0, 0, 0, m); dead = true; t->sp = cx->base_n; break; }
         case 0x28: case 0x6f: { // call, callvirt
             Method *m = mth_token(cx->im, R32(p + 1), &cx->g, NULL); if (!m || bad(t)) { t->fail = true; return false; }
             if (o == 0x28 && (m->flags & M_ABSTRACT)) { clr_type_error("System", "BadImageFormatException", "Bad IL format."); t->fail = true; return false; }
@@ -827,7 +830,8 @@ static __attribute__((noinline)) bool translate_body(Tr *t, Ctx *cx, Body *body)
         case 0x107: { Method *m = mth_token(cx->im, R32(p + 2), &cx->g, NULL); if (!m || bad(t)) { t->fail = true; return false; } mth_sig(m); cls_vtable(m->cls); Ent a = pop(t); const i32 s = src(t, &a), d = pushv(t, V_I8); emit(t, OP_LDFTNV, d, s, 0, m); break; }
         case 0x10f: { Ent a = pop(t); if (a.v == V_I4) as_v(t, &a, V_I8); const i32 s = src(t, &a), d = pushv(t, V_I8); emit(t, OP_LOCALLOC, d, s, 0, NULL); break; }
         case 0x111: { Ent a = pop(t); as_v(t, &a, V_I4); const i32 s = src(t, &a); emit(t, OP_ENDFILTER, 0, s, 0, NULL); dead = true; t->sp = cx->base_n; break; }
-        case 0x112: case 0x114: case 0x119: break; // unaligned., tail., no.
+        case 0x114: t->tail = !cx->inl && !cx->ncl && !(cx->m->iflags & MI_SYNC) && next + 5 < cx->size && (il[next] == 0x28 || il[next] == 0x6f) && il[next + 5] == 0x2a; break;
+        case 0x112: case 0x119: break; // unaligned., tail., no.
         case 0x113: vol = true; i = next; continue;
         case 0x115: { Class *c = cls_token(cx->im, R32(p + 2), &cx->g); if (!c || bad(t)) { t->fail = true; return false; } cls_layout(c); Ent a = pop(t); const i32 vs = (i32)c->vsize;
             if (a.k == E_ADDR) { flush_var(t, a.off, vs); if (vs & 7 || a.off & 7) { const i32 s = src(t, &a); emit(t, OP_ZEROM, 0, s, vs, NULL); } else emit(t, vs == 8 ? OP_ZERO8 : OP_ZERO, a.off, 0, vs, NULL); }
@@ -892,7 +896,7 @@ bool clr_translate(ClrThread *th, Method *m) {
             if (b.fat_eh) { f = R32(e); a = R32(e + 4); n = R32(e + 8); h = R32(e + 12); hn = R32(e + 16); x = R32(e + 20); } else { f = R16(e); a = R16(e + 2); n = e[4]; h = R16(e + 5); hn = e[7]; x = R32(e + 8); }
             c->kind = (u8)f; c->from = a; c->to = a + n; c->handler = h; c->hend = h + hn; c->slot = t->top; t->top += c->kind >= 2 ? 32 : 8;
             if (f == 1) c->filter = x; if (f == 0) { c->cls = cls_token(m->im, x, &cx.g); if (!c->cls || clr_pending_type_error()) { t->fail = true; break; } cls_vtable(c->cls); }
-            cx.lead[h] = 1; cx.lead[a] = 1; if (c->to < b.size) cx.lead[c->to] = 1; if (c->hend < b.size) cx.lead[c->hend] = 1; if (f == 1) cx.lead[x] = 1;
+            cx.lead[h] |= 5; cx.lead[a] |= 1; if (c->to < b.size) cx.lead[c->to] |= 1; if (c->hend < b.size) cx.lead[c->hend] |= 1; if (f == 1) cx.lead[x] |= 5;
         }
         if (t->top > t->max) t->max = t->top;
     }

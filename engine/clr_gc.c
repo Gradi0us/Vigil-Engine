@@ -271,7 +271,9 @@ static __attribute__((noinline)) void collect(ClrThread *self_) { // đang giữ
     }
     // con trỏ yếu ngắn hạn mất trước khi finalizer làm sống lại
     for (u32 i = 0; i < ngch; i++) { GcH *g = &gch[i / GCH_CHUNK][i % GCH_CHUNK]; if (g->used && g->kind == 0 && g->o && !MARKED(g->o)) g->o = NULL; }
-    { u32 k = 0, q0 = fqueue.n; for (u32 i = 0; i < finalizable.n; i++) { Object *o = finalizable.v[i]; if (MARKED(o)) finalizable.v[k++] = o; else ov_add(&fqueue, o); } finalizable.n = k; for (u32 i = q0; i < fqueue.n; i++) mark(fqueue.v[i]); drain(); if (fqueue.n) atomic_store(&gc_fin_pending, 1); }
+    { u32 k = 0, q0 = fqueue.n; for (u32 i = 0; i < finalizable.n; i++) { Object *o = finalizable.v[i]; if (MARKED(o)) finalizable.v[k++] = o; else ov_add(&fqueue, o); } finalizable.n = k;
+      { static Class *crit; if (!crit) crit = image_find(corlib, "System.Runtime.ConstrainedExecution", "CriticalFinalizerObject"); u32 a = q0; for (u32 i = q0; crit && i < fqueue.n; i++) if (cls_is(fqueue.v[i]->cls, crit)) { Object *o = fqueue.v[i]; fqueue.v[i] = fqueue.v[a]; fqueue.v[a++] = o; } } // lấy từ cuối: loại Critical chạy sau cùng
+      for (u32 i = q0; i < fqueue.n; i++) mark(fqueue.v[i]); drain(); if (fqueue.n) atomic_store(&gc_fin_pending, 1); }
     { u32 k = 0; for (u32 i = 0; i < ephs.n; i++) if (MARKED(ephs.v[i])) { Array *a = (Array *)ephs.v[i]; Object **v = ARR(a, Object *); for (i32 q = 0; q < a->len; q++) if (v[2 * q] && v[2 * q] != gc_tombstone && !MARKED(v[2 * q])) { v[2 * q] = gc_tombstone; v[2 * q + 1] = NULL; } ephs.v[k++] = ephs.v[i]; } ephs.n = k; }
     for (u32 i = 0; i < ngch; i++) { GcH *g = &gch[i / GCH_CHUNK][i % GCH_CHUNK]; if (g->used && g->kind == 1 && g->o && !MARKED(g->o)) g->o = NULL; }
     // xếp lại các khối

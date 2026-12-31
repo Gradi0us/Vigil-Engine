@@ -627,8 +627,9 @@ void cls_vtable(Class *c) {
             for (u32 k = 0; k < it->nmethods; k++) {
                 Method *im = &it->methods[k], *got = NULL; if (im->slot < 0) continue;
                 for (u32 q = 0; q < nmi; q++) if (impl[q].decl == im) got = impl[q].body;
-                if (!got && declared) got = find_virtual(c, im, true);
-                if (!got && i < np) { got = p->vt[p->itf_off[i] + (u32)im->slot]; if (got && got->slot >= 0 && !got->cls->is_iface && (u32)got->slot < n && cls_is(c, got->cls)) { Method *v2 = c->vt[got->slot]; if (v2) got = v2; } }
+                Method *up = NULL; for (u32 q = np; q-- > 0;) if (p->itfs[q] == it) { up = p->vt[p->itf_off[q] + (u32)im->slot]; break; } // tên trùng ở lớp cha chỉ tính tới lớp đang cài giao diện này
+                if (!got && declared) { got = find_virtual(c, im, true); if (got && up && (got->cls == up->cls || !cls_is(got->cls, up->cls))) got = NULL; }
+                if (!got && up) { got = up; if (got && got->slot >= 0 && !got->cls->is_iface && (u32)got->slot < n && cls_is(c, got->cls)) { Method *v2 = c->vt[got->slot]; if (v2) got = v2; } }
                 c->vt[c->itf_off[i] + (u32)im->slot] = got;
             }
         }
@@ -642,7 +643,7 @@ done:
 // ---- quan hệ kiểu ----
 static Class *arr_reduce(Class *e) { // kiểu ô mảng thu gọn: enum -> kiểu nền, không dấu -> có dấu
     if (e->is_enum) { cls_layout(e); e = e->elem; }
-    switch (e->et) { case ET_U1: return K.i1; case ET_U2: return K.i2; case ET_U4: return K.i4; case ET_U8: return K.i8; case ET_U: return K.i; }
+    switch (e->et) { case ET_U1: return K.i1; case ET_U2: return K.i2; case ET_U4: return K.i4; case ET_U8: case ET_U: case ET_I: return K.i8; }
     return e;
 }
 static bool variant_ok(Class *to, Class *from) { // hai thể hiện của cùng giao diện hay delegate
@@ -698,12 +699,28 @@ static Method *arr_method(Class *arr, Method *decl) { // giao diện generic c�
     if (!m) { snprintf(n, sizeof n, "InternalArray__%s", decl->name); for (u32 i = 0; i < K.array->nmethods && !m; i++) if (!strcmp(K.array->methods[i].name, n)) m = &K.array->methods[i]; }
     return m && m->ngargs ? mth_inst(m, decl->cls->gargs, 1) : m;
 }
+static Method *dim_find(Class *k, Class *it, Method *base) { // thân mặc định trong giao diện: lấy bản của giao diện cụ thể nhất
+    Method *m[32]; Class *w[32]; u32 n = 0;
+    for (u32 i = 0; i < k->nitf && n < 32; i++) {
+        Class *j = k->itfs[i]; Method *b = NULL; if (!j->im) continue; cls_members(j); const bool same = j == it || variant_ok(it, j);
+        if (same && !(base->flags & M_ABSTRACT)) b = j == it ? base : &j->methods[base - it->methods];
+        const u32 row = j->row; u32 mi = j->im->t[T_METHODIMPL].rows ? md_find(j->im, T_METHODIMPL, 0, row) : 0; const GCtx g = cls_ctx(j);
+        for (; mi && mi <= j->im->t[T_METHODIMPL].rows && md(j->im, T_METHODIMPL, mi, 0) == row; mi++) {
+            const u32 bt = md(j->im, T_METHODIMPL, mi, 1), dt = md(j->im, T_METHODIMPL, mi, 2); Method *d = mth_token(j->im, (dt & 1 ? T_MEMBERREF : T_METHOD) << 24 | dt >> 1, &g, NULL);
+            if (d && (d == base || (d->cls != it && d->row == base->row && d->im == base->im && variant_ok(it, d->cls)))) b = mth_token(j->im, (bt & 1 ? T_MEMBERREF : T_METHOD) << 24 | bt >> 1, &g, NULL);
+        }
+        if (b) { m[n] = b; w[n++] = j; }
+    }
+    for (u32 i = 0; i < n; i++) { bool best = true; for (u32 q = 0; q < n && best; q++) if (q != i && !cls_isinst(w[i], w[q])) best = false; if (best) return m[i]->flags & M_ABSTRACT ? NULL : m[i]; }
+    return NULL;
+}
 Method *itf_find(Class *c, Method *decl) {
     Class *it = decl->cls; Method *base = decl->gdef ? decl->gdef : decl, *m = NULL;
     cls_vtable(c); cls_vtable(it); const u32 slot = (u32)base->slot; Class *k = c;
     if (c->kind == K_SZARRAY || c->kind == K_MDARRAY) { if (c->kind == K_SZARRAY && it->gdef && arr_itf(it->gdef)) return arr_method(c, decl); k = K.array; cls_vtable(k); }
-    for (u32 i = 0; i < k->nitf; i++) if (k->itfs[i] == it) { m = k->vt[k->itf_off[i] + slot]; break; }
+    for (u32 i = k->nitf; i-- > 0;) if (k->itfs[i] == it) { m = k->vt[k->itf_off[i] + slot]; break; }
     if (!m && it->gdef) for (u32 i = 0; i < k->nitf; i++) if (variant_ok(it, k->itfs[i])) { m = k->vt[k->itf_off[i] + slot]; break; }
+    if (!m) m = dim_find(k, it, base);
     if (m && decl->gdef) m = mth_inst(m, decl->gargs, decl->ngargs);
     if (!m && cls_is_com(c) && !decl->gdef) return com_method(decl);
     return m;
@@ -752,7 +769,7 @@ Method *mth_token(Image *im, u32 tok, const GCtx *g, Class **constr) {
             for (u32 i = 0; i < k->nmethods; i++) {
                 Method *m = &k->methods[i];
                 if (strcmp(m->name, name) || m->ngargs != ng) continue;
-                if (m->wrap) { if (m->nparams == np) return m; continue; }
+                if (m->wrap && m->wrap < 20) { if (m->nparams == np) return m; continue; }
                 const u8 *mq = m->sig; const u8 mcc = *mq++; if (mcc & 0x10) sig_u(&mq); const u32 mnp = sig_u(&mq);
                 if ((mcc & 0x20) != (cc & 0x20) || (mnp != np && (cc & 0xf) != 5)) continue;
                 Class *par[64], *ret = NULL; u32 n = 0; bool va; const GCtx mg = { c->gargs, c->ngargs, m->gargs, m->ngargs };
@@ -781,7 +798,12 @@ Field *fld_token(Image *im, u32 tok, const GCtx *g) {
     if (tok >> 24 == T_FIELD && row - 1 < im->t[T_FIELD].rows) { Class *c = own_inst(cls_typedef(im, owner_row(im, 4, row)), g); if (!c) return NULL; cls_layout(c); return &c->fields[row - md(im, T_TYPEDEF, c->row, 4)]; }
     if (tok >> 24 == T_MEMBERREF) {
         Class *c = memberref_parent(im, row, g); if (!c) return NULL;
-        Field *f = cls_field(c, md_name(im, T_MEMBERREF, row, 1)); if (f) return f;
+        const char *fname = md_name(im, T_MEMBERREF, row, 1); Field *f = cls_field(c, fname);
+        if (f) { // tên trùng nhau, khác kiểu (hay gặp ở mã đã làm rối)
+            Class *k = f->cls; bool dup = false; for (u32 i = 0; i < k->nfields; i++) if (&k->fields[i] != f && !strcmp(k->fields[i].name, fname)) dup = true;
+            if (dup) { const u8 *p = md_blob(im, md(im, T_MEMBERREF, row, 2), NULL) + 1; const GCtx kg = cls_ctx(k); Class *ft = cls_sig(im, &p, &kg); for (u32 i = 0; ft && i < k->nfields; i++) if (!strcmp(k->fields[i].name, fname) && type_same(ft, k->fields[i].type)) return &k->fields[i]; }
+            return f;
+        }
         char b[512]; clr_type_error("System", "MissingFieldException", "Field not found: '%s.%s'.", cls_fullname(c, b, sizeof b, 0), md_name(im, T_MEMBERREF, row, 1)); return NULL;
     }
     clr_type_error("System", "BadImageFormatException", "Bad field token 0x%08x.", tok);
