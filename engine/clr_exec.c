@@ -122,7 +122,7 @@ static u32 dlg_mode(ClrThread *t, Object *d, Method *m) { // 1: target vào ô 0
 }
 void dlg_null(ClrThread *t, Class *c, Method *m); void dlg_null(ClrThread *t, Class *c, Method *m) { mth_sig(m); cls_members(c); if (c->invoke) mth_sig(c->invoke); if (m->hasthis && c->invoke && c->invoke->nparams == m->nparams) throw_arg(t, "Delegate to an instance method cannot have null 'this'."); }
 Object *dlg_new(ClrThread *t, Class *c, Object *target, Method *m) {
-    cls_members(c); Object *d; Object *volatile keep = target; d = obj_new(t, c);
+    cls_members(c); if (unlikely(m->flags & M_ABSTRACT) && target) { Method *v = vt_find(target->cls, m); if (v) m = v; } /* ldftn trên phương thức trừu tượng */ Object *d; Object *volatile keep = target; d = obj_new(t, c);
     FLD(d, K.d_target, Object *) = keep; FLD(d, K.d_method, Method *) = m; FLD(d, K.d_ptr, Method *) = m; dlg_mode(t, d, m); return d;
 }
 static __attribute__((noinline)) Method *dlg_virtual(ClrThread *t, Method *m, u8 *nfp) { Object *o = *(Object **)nfp; if (!o) throw_nre(t); m = vt_find(o->cls, m); if (!m) throw_nre(t); *(u64 *)nfp += m->thisadj; return m; }

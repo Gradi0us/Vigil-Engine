@@ -153,10 +153,13 @@ static Image *image_parse(Image *im, bool quiet) {
 }
 u32 image_name_hash(const char *ns, const char *n); u32 image_name_hash(const char *ns, const char *n) { return name_hash(ns, n); }
 void image_link(Image *im); void image_link(Image *im) { Image **p = &clr_images; while (*p) p = &(*p)->next; atomic_thread_fence(memory_order_release); *p = im; }
+// Đang nạp để soi (ReflectionOnly): ảnh nạp ra là bản riêng, không lẫn với bản để chạy. mscorlib thì dùng chung vì mọi kiểu gốc phải là một.
+__thread bool image_refonly;
+static bool seen(const Image *i) { return i->corlib || (i->refonly == image_refonly && i->dom == dom_cur()); }
 Image *image_open(const char *path, bool quiet) {
     char real[4096];
     if (!realpath(path, real)) return NULL;
-    for (Image *i = clr_images; i; i = i->next) if (!i->from_bytes && (i->corlib || i->dom == dom_cur()) && !strcmp(i->path, real)) return i;
+    for (Image *i = clr_images; i; i = i->next) if (!i->from_bytes && seen(i) && !strcmp(i->path, real)) return i;
     const int fd = open(real, O_RDONLY | O_CLOEXEC); struct stat st;
     if (fd < 0) return NULL;
     if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0x200) { close(fd); return NULL; }
@@ -165,7 +168,7 @@ Image *image_open(const char *path, bool quiet) {
     Image *im = perm(sizeof *im);
     im->file = m; im->file_size = (size_t)st.st_size; snprintf(im->path, sizeof im->path, "%s", real);
     if (!image_parse(im, quiet)) { munmap(m, (size_t)st.st_size + 64); return NULL; }
-    im->dom = dom_cur(); px_scan(im); image_link(im);
+    im->dom = dom_cur(); im->refonly = image_refonly; if (!im->refonly) px_scan(im); image_link(im);
     if (clr_trace) fprintf(stderr, "vigil-clr: nạp %s\n", real);
     return im;
 }
@@ -173,7 +176,7 @@ Image *image_from_bytes(const u8 *data, size_t n) {
     Image *im = perm(sizeof *im); u8 *d = malloc(n + 64); memcpy(d, data, n); memset(d + n, 0, 64);
     im->file = d; im->file_size = n; im->from_bytes = true;
     if (!image_parse(im, true)) { free(d); return NULL; }
-    im->dom = dom_cur(); px_scan(im); image_link(im);
+    im->dom = dom_cur(); im->refonly = image_refonly; if (!im->refonly) px_scan(im); image_link(im);
     return im;
 }
 static bool try_file(Image **out, const char *fmt, ...) {
@@ -207,7 +210,7 @@ Image *image_peek(const char *path); Image *image_peek(const char *path) { // ch
 }
 Image *image_by_name(const char *name, Image *asker) {
     char p[2048], file[600]; Image *im = NULL;
-    for (Image *i = clr_images; i; i = i->next) if ((i->corlib || i->dom == dom_cur()) && !strcasecmp(i->name, name)) return i;
+    for (Image *i = clr_images; i; i = i->next) if (seen(i) && !strcasecmp(i->name, name)) return i;
     if (strlen(name) > 250 || strpbrk(name, "/\\")) return NULL;
     find_dirs();
     snprintf(p, sizeof p, "%.1000s/gac/%s", mono_dir, name); struct stat st;
@@ -239,13 +242,14 @@ Image *image_asmref(Image *im, u32 row) {
     if (im->asmrefs[row]) return im->asmrefs[row];
     const char *culture = md_name(im, T_ASMREF, row, 7);
     if (*culture) return NULL;
-    Image *r = image_by_name(md_name(im, T_ASMREF, row, 6), im); static __thread u32 busy;
+    const bool ro = image_refonly; image_refonly = im->refonly; Image *r = image_by_name(md_name(im, T_ASMREF, row, 6), im); static __thread u32 busy;
     if (!r && !im->corlib && !busy) { // hỏi AppDomain.AssemblyResolve: chương trình tự nhúng DLL của mình
         char full[1200]; u32 n; const u8 *k = md_blob(im, md(im, T_ASMREF, row, 5), &n); u8 tok[8]; if (n > 8) { public_key_token(k, n, tok); k = tok; n = 8; }
         int q = snprintf(full, sizeof full, "%s, Version=%u.%u.%u.%u, Culture=neutral, PublicKeyToken=", md_name(im, T_ASMREF, row, 6), md(im, T_ASMREF, row, 0), md(im, T_ASMREF, row, 1), md(im, T_ASMREF, row, 2), md(im, T_ASMREF, row, 3));
         if (n == 8) for (u32 i = 0; i < 8; i++) q += snprintf(full + q, sizeof full - (size_t)q, "%02x", k[i]); else snprintf(full + q, sizeof full - (size_t)q, "null");
         extern Image *clr_resolve_asm(const char *, Image *); busy = 1; r = clr_resolve_asm(full, im); busy = 0;
     }
+    image_refonly = ro;
     return im->asmrefs[row] = r;
 }
 static Class *exported(Image *im, u32 row);

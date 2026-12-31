@@ -232,7 +232,7 @@ IC(s_ctor_sb) { const char *p = A(char *, 0); RET(String *, p ? ansi(t, p, (i32)
 static void sb_range(ClrThread *t, const char *p, i32 i, i32 n) { if (n < 0) throw_range(t, "length", "Non-negative number required."); if (i < 0) throw_range(t, "startIndex", "Non-negative number required."); if ((u64)p + (u64)i < (u64)p) throw_range(t, "value", "Value, startIndex and length do not refer to a valid string."); if (!p && n) throw_argnull(t, "value"); }
 IC(s_ctor_sb3) { const char *p = A(char *, 0); const i32 i = A(i32, 1), n = A(i32, 2); sb_range(t, p, i, n); RET(String *, p ? ansi(t, p + i, n) : str_alloc(t, 0)); }
 IC(s_ctor_sb4) { // có Encoding
-    const u8 *p = A(u8 *, 0); const i32 i = A(i32, 1), n = A(i32, 2); Object *volatile enc = A(Object *, 3); if (!enc) { s_ctor_sb3(t, a, r); return; } sb_range(t, (const char *)p, i, n); if (!n) { RET(String *, str_alloc(t, 0)); return; }
+    const u8 *p = A(u8 *, 0); const i32 i = A(i32, 1), n = A(i32, 2); Object *volatile enc = A(Object *, 3); if (!enc) { s_ctor_sb3(t, a, r); return; } if (i >= 0 && n >= 0 && (u64)p + (u64)i < (u64)p) throw_range(t, "startIndex", "Pointer startIndex and length do not refer to a valid string."); sb_range(t, (const char *)p, i, n); if (!n) { RET(String *, str_alloc(t, 0)); return; }
     Array *b = arr_new(t, cls_array(K.u1), n); memcpy(b->data, p + i, (size_t)n); Method *g = NULL; Class *ec = cls_get("System.Text", "Encoding"); cls_members(ec);
     for (u32 k = 0; k < ec->nmethods; k++) if (!strcmp(ec->methods[k].name, "GetString")) { mth_sig(&ec->methods[k]); if (ec->methods[k].nparams == 1) g = &ec->methods[k]; }
     u64 v = 0; clr_invoke(t, vt_find(enc->cls, g), (u64[]){ (u64)enc, (u64)b }, &v); RET(u64, v);
@@ -302,7 +302,7 @@ IC(a_copy) {
 Class *type_arg(ClrThread *t, Object *o, const char *name); Class *type_arg(ClrThread *t, Object *o, const char *name) { if (!o) throw_argnull(t, name); return type_class(o); }
 IC(a_create) {
     Class *e = type_arg(t, A(Object *, 0), "elementType"); Array *len = A(Array *, 1), *lo = A(Array *, 2); if (e->is_open && e->kind != K_DEF && e->kind != K_INST) clr_throw_new(t, "System", "NotSupportedException", "Specified method is not supported.");
-    if (e == K.void_ || e->kind == K_BYREF) clr_throw_new(t, "System", "NotSupportedException", "Arrays of System.Void are not supported."); cls_layout(e); if (!len->len) throw_arg(t, "Must provide at least one rank."); for (i32 i = 0; i < len->len; i++) if (ARR(len, i32)[i] < 0) throw_range(t, "length", "Non-negative number required.");
+    if (e == K.typedref) clr_throw_new(t, "System", "InvalidProgramException", "Arrays of System.TypedReference are not supported."); if (e == K.void_ || e->kind == K_BYREF) clr_throw_new(t, "System", "NotSupportedException", "Arrays of System.Void are not supported."); cls_layout(e); if (!len->len) throw_arg(t, "Must provide at least one rank."); for (i32 i = 0; i < len->len; i++) if (ARR(len, i32)[i] < 0) throw_range(t, "length", "Non-negative number required.");
     if (len->len == 1 && (!lo || !ARR(lo, i32)[0])) { RET(Array *, arr_new(t, cls_array(e), ARR(len, i32)[0])); return; }
     RET(Array *, arr_new_md(t, cls_mdarray(e, len->len), ARR(len, i32), lo ? ARR(lo, i32) : NULL));
 }
@@ -340,7 +340,7 @@ IC(gc_coll) { gc_collect(t); }
 IC(gc_eph) { gc_ephemerons(A(Array *, 0)); }
 extern Object *gc_tombstone;
 IC(gc_tomb) { if (!gc_tombstone) gc_tombstone = obj_new(t, K.object); RET(Object *, gc_tombstone); }
-IC(gc_allocd) { RET(i64, gc_total()); }
+IC(gc_allocd) { extern i64 gc_thread_bytes(ClrThread *); RET(i64, gc_thread_bytes(t)); }
 IC(gc_total_) { if (A(i32, 0)) gc_collect(t); RET(i64, gc_total()); }
 extern _Atomic u32 gc_fin_pending; extern Object *gc_next_final(void); extern void gc_unfinalizable(Object *); extern void gc_finalizable(Object *);
 static pthread_mutex_t fin_m = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t fin_cv = PTHREAD_COND_INITIALIZER, fin_done = PTHREAD_COND_INITIALIZER; static u32 fin_req, fin_ack; static bool fin_on, fin_busy;
@@ -507,7 +507,7 @@ IC(tp_setmax) { const i32 w = A(i32, 0), i = A(i32, 1); const i32 nc = (i32)sysc
 IC(tp_queued) { __atomic_add_fetch(&tp_total, 1, __ATOMIC_RELAXED); }
 i64 tp_threads(void) { return tp_n; }
 i64 tp_done_count(void) { return tp_total; }
-IC(tp_avail) { *A(i32 *, 0) = tp_max - (tp_n - tp_idle); *A(i32 *, 1) = tp_iomax; }
+IC(tp_avail) { { const i32 k = tp_max - (tp_n - tp_idle); *A(i32 *, 0) = k > 0 ? k : 0; } *A(i32 *, 1) = tp_iomax; }
 
 // ---- chờ, sự kiện, mutex: qua kernel32 của engine ----
 IC(wh_wait) { if (wake(t)) interrupted(t);
@@ -618,7 +618,7 @@ IC(v_hash) {
 IC(d_alloc) { Object *d = A(Object *, 0); RET(Object *, obj_new(t, d->cls)); }
 static Method *minfo_method(Object *mi) { return FLD(mi, fld_off(mi->cls, "mhandle"), Method *); }
 IC(d_create) {
-    Class *c = type_arg(t, A(Object *, 0), "type"); Object *target = A(Object *, 1), *mi = A(Object *, 2); Method *m = minfo_method(mi); cls_members(c); cls_ready(c); mth_sig(m); if (m->is_open) { RET(u64, 0); return; } if (target && m->hasthis && m->flags & M_VIRTUAL && c->invoke) { mth_sig(c->invoke); if (c->invoke->nparams == m->nparams) { Method *v = vt_find(target->cls, m); if (v) m = v; } }
+    Class *c = type_arg(t, A(Object *, 0), "type"); Object *target = A(Object *, 1), *mi = A(Object *, 2); Method *m = minfo_method(mi); cls_members(c); cls_ready(c); mth_sig(m); if (m->is_open) throw_argp(t, "method", "Cannot bind to the target method because it contains unassigned generic parameters."); if (target && m->hasthis && m->flags & M_VIRTUAL && c->invoke) { mth_sig(c->invoke); if (c->invoke->nparams == m->nparams) { Method *v = vt_find(target->cls, m); if (v) m = v; } }
     Object *volatile keep = mi; Object *d = dlg_new(t, c, target, m); FLD(d, K.d_minfo, Object *) = keep; RET(Object *, d);
 }
 IC(d_virt) { Object *d = A(Object *, 0); Object *tg = FLD(d, K.d_target, Object *); Method *m = FLD(d, K.d_method, Method *); if (tg && m->hasthis) { Method *v = vt_find(tg->cls, m); if (v) m = v; } RET(Object *, m ? method_object(t, m, NULL) : NULL); }

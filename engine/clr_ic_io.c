@@ -55,12 +55,17 @@ static i32 loc_index(const u16 *name) { LOCKED(); for (i32 i = 0; i < nlocs; i++
 static i32 li(ClrThread *t, const u16 *n, u32 id, u16 *b, i32 cap) { b[0] = 0; const i32 k = (i32)K32(GetLocaleInfoEx, (u64)n, id, (u64)b, (u64)cap); return k > 0 ? k - 1 : 0; }
 static i32 ln(ClrThread *t, const u16 *n, u32 id) { u16 b[128]; li(t, n, id, b, 128); i32 v = 0; for (u16 *p = b; *p >= '0' && *p <= '9'; p++) v = v * 10 + (*p - '0'); return v; }
 static String *ls(ClrThread *t, const u16 *n, u32 id) { u16 b[512]; const i32 k = li(t, n, id, b, 512); return str_u16(t, b, k); }
+static __thread bool any_lcid; // đang dựng văn hoá cha, chấp nhận loại không có LCID riêng (0x1000)
 static bool fill_culture(ClrThread *t, Object *volatile o, const u16 *name, i32 lcid) {
-    Class *c = o->cls; while (strcmp(c->name, "CultureInfo")) c = c->parent; u16 b[512]; if (!(u32)K32(IsValidLocaleName, (u64)name)) return false; if (!lcid) lcid = (i32)K32(LocaleNameToLCID, (u64)name, 0x08000000); if (!lcid || lcid == 0x1000) return false;
+    Class *c = o->cls; while (strcmp(c->name, "CultureInfo")) c = c->parent; u16 b[512]; if (!(u32)K32(IsValidLocaleName, (u64)name)) return false; if (!lcid) lcid = (i32)K32(LocaleNameToLCID, (u64)name, 0x08000000); if (!lcid || (lcid == 0x1000 && !any_lcid)) return false;
 #define SS(f, id) do { String *s_ = ls(t, name, id); FLD(o, fld_off(c, f), String *) = s_; } while (0)
     SS("m_name", 0x5c); SS("englishname", 0x72); SS("nativename", 0x73); SS("win3lang", 3); SS("iso3lang", 0x67); SS("iso2lang", 0x59); const bool neutral = ln(t, name, 0x71) != 0; if (!neutral) SS("territory", 0x5a);
     Array *volatile v = arr_new(t, K.a_string, 16); String *g = str_utf8(t, "Gregorian Calendar"); for (i32 i = 0; i < v->len; i++) ARR(v, String *)[i] = g; FLD(o, fld_off(c, "native_calendar_names"), Array *) = v;
-    li(t, name, 0x6d, b, 512); i32 par = b[0] ? (i32)K32(LocaleNameToLCID, (u64)b, 0x08000000) : 0x7f; FLD(o, fld_off(c, "cultureID"), i32) = lcid; FLD(o, fld_off(c, "parent_lcid"), i32) = par; const i32 k = loc_index(name); FLD(o, fld_off(c, "datetime_index"), i32) = k; FLD(o, fld_off(c, "number_index"), i32) = k;
+    li(t, name, 0x6d, b, 512); i32 par = b[0] ? (i32)K32(LocaleNameToLCID, (u64)b, 0x08000000) : 0x7f; FLD(o, fld_off(c, "cultureID"), i32) = lcid; FLD(o, fld_off(c, "parent_lcid"), i32) = par; const i32 k = loc_index(name); if (par == 0x1000) { // phần quản lý tìm cha theo LCID; cha chỉ có tên thì đặt sẵn ở đây
+        Object *volatile q = obj_new(t, c); Method *ct = NULL; cls_members(c); for (u32 i = 0; i < c->nmethods; i++) { Method *m = &c->methods[i]; mth_sig(m); if (!strcmp(m->name, ".ctor") && m->nparams == 1 && m->params[0] == K.string) ct = m; }
+        String *pn = str_u16(t, b, (i32)wlen(b)); const bool was = any_lcid; any_lcid = true; Object *x = clr_invoke_catch(t, ct, (u64[]){ (u64)q, (u64)pn }, NULL); any_lcid = was; if (x) clr_throw(t, x); FLD(o, fld_off(c, "parent_culture"), Object *) = q;
+    }
+    FLD(o, fld_off(c, "datetime_index"), i32) = k; FLD(o, fld_off(c, "number_index"), i32) = k;
     i32 cal = ln(t, name, 0x1009); FLD(o, fld_off(c, "default_calendar_type"), i32) = cal == 7 ? 2 << 8 : cal == 23 ? 3 << 8 : cal == 6 ? 4 << 8 : 1 << 8 | (cal == 2 ? 2 : 1); /* Thái, UmAlQura, Hijri */ Loc *l = locs[k]; l->td.ansi = ln(t, name, 0x1004); l->td.oem = ln(t, name, 0xb); l->td.mac = ln(t, name, 0x1011); l->td.ebcdic = ln(t, name, 0x1012); l->td.rtl = ln(t, name, 0x70) == 1; li(t, name, 0xc, b, 512); l->td.sep = (u8)b[0]; if (l->td.ansi == 65001 || !l->td.ansi) l->td.ansi = lcid == 0x409 || lcid == 9 ? 1252 : l->td.ansi; FLD(o, fld_off(c, "textinfo_data"), TextData *) = &l->td;
     return true;
 }

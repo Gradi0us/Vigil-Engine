@@ -467,16 +467,17 @@ void cls_members(Class *c) {
             if (c->im->corlib && c->kind == K_DEF && K.a_i4) { extern void clr_overrides(Class *); __atomic_or_fetch(&c->lv_members, 1, __ATOMIC_RELEASE); clr_overrides(c); }
         } else if (c->kind == K_MDARRAY || c->kind == K_SZARRAY) { // Get, Set, Address, .ctor(độ dài), .ctor(cận dưới, độ dài)
             static const char *const nm[] = { "Get", "Set", "Address", ".ctor", ".ctor" };
-            Method *v = perm(5 * sizeof *v); const u32 rk = c->rank;
-            for (int i = 0; i < 5; i++) {
-                Method *m = &v[i]; m->cls = c; m->im = c->im; m->name = nm[i]; m->flags = i > 2 ? M_SPECIAL | 6 : 6; m->slot = -1; m->hasthis = 1; m->resolved = 1; m->wrap = (u8)(10 + i); m->is_open = c->is_open;
-                m->nparams = (u16)(i == 1 ? rk + 1 : i == 4 ? rk * 2 : rk); m->params = perm((m->nparams + 1) * sizeof(void *));
+            u32 jag = 0; if (c->kind == K_SZARRAY) for (Class *e = c->elem; e->kind == K_SZARRAY; e = e->elem) jag++; // mảng lồng: thêm .ctor tạo sẵn các mảng con
+            const int nm_ = c->kind == K_SZARRAY ? 4 + (int)jag : 5; Method *v = perm((size_t)nm_ * sizeof *v); const u32 rk = c->rank;
+            for (int i = 0; i < nm_; i++) {
+                Method *m = &v[i]; m->cls = c; m->im = c->im; m->name = nm[i > 4 ? 4 : i]; m->flags = i > 2 ? M_SPECIAL | 6 : 6; m->slot = -1; m->hasthis = 1; m->resolved = 1; m->wrap = (u8)(i > 4 ? 14 : 10 + i); m->is_open = c->is_open;
+                m->nparams = (u16)(i == 1 ? rk + 1 : i < 4 ? rk : c->kind == K_SZARRAY ? (u32)i - 2 : rk * 2); m->params = perm((m->nparams + 1) * sizeof(void *));
                 for (u32 k = 0; k < m->nparams; k++) m->params[k] = K.i4;
                 if (i == 1) m->params[rk] = c->elem;
                 m->ret = i == 0 ? c->elem : i == 2 ? cls_byref(c->elem) : K.void_; cls_layout(c->elem);
                 m->argsize = 8 + 8 * (i == 1 ? rk : m->nparams) + (i == 1 ? (c->elem->vsize + 7) & ~7u : 0); m->rsize = i == 0 ? (c->elem->vsize + 7) & ~7u : i == 2 ? 8 : 0;
             }
-            c->methods = v; c->nmethods = 5;
+            c->methods = v; c->nmethods = (u32)nm_;
         }
         __atomic_or_fetch(&c->lv_members, 1, __ATOMIC_RELEASE);
     }
@@ -674,7 +675,11 @@ static bool variant_ok(Class *to, Class *from) { // hai thể hiện của cùng
     return true;
 }
 static bool arr_itf(Class *d) { return d == K.ilist || d == K.icollection || d == K.ienumerable || d == K.rolist || d == K.rocollection; }
-static bool elem_ok(Class *to, Class *from) { return to == from || (from->st == S_REF && !from->is_vt ? to->st == S_REF && !to->is_vt && cls_assignable(to, from) : to->is_vt && arr_reduce(to) == arr_reduce(from)); }
+static bool var_ref(Class *c) { // tham số generic chắc chắn là kiểu tham chiếu: có ràng buộc class, hoặc ràng buộc bằng một lớp hay một tham số như vậy
+    if (c->gpar_flags & 4) return true; if (c->gpar_flags & 8) return false; extern Class **gpar_constraints(Class *); Class **g = gpar_constraints(c);
+    for (u32 i = 0; i < c->ngcons; i++) { Class *k = g[i]; if (k->kind == K_VAR || k->kind == K_MVAR ? k != c && var_ref(k) : !k->is_iface && k != K.object && k != K.valuetype && k != K.enum_) return true; } return false;
+}
+static bool elem_ok(Class *to, Class *from) { if (to != from && (from->kind == K_VAR || from->kind == K_MVAR) && !var_ref(from)) return false; return to == from || (from->st == S_REF && !from->is_vt ? to->st == S_REF && !to->is_vt && cls_assignable(to, from) : to->is_vt && arr_reduce(to) == arr_reduce(from)); }
 bool cls_isinst_slow(Class *c, Class *to) {
     if (unlikely(c->proxy_of != NULL) && c->proxy_of->is_iface && (to == c->proxy_of || cls_isinst_slow(c->proxy_of, to))) return true;
     if (to->is_iface) {
@@ -701,7 +706,7 @@ bool cls_assignable(Class *to, Class *from) {
         return to == K.valuetype && (from->gpar_flags & 8);
     }
     if (from->is_iface) return to == K.object || cls_isinst_slow(from, to);
-    if (from->kind == K_BYREF && to->kind == K_BYREF && from->elem->is_vt && to->elem->is_vt) { cls_layout(from->elem); cls_layout(to->elem); Class *x = from->elem->is_enum ? from->elem->elem : from->elem, *y = to->elem->is_enum ? to->elem->elem : to->elem; return x == y; }
+    if (from->kind == K_BYREF && to->kind == K_BYREF && from->elem->is_vt && to->elem->is_vt) { cls_layout(from->elem); cls_layout(to->elem); return arr_reduce(from->elem) == arr_reduce(to->elem); }
     if (from->kind == K_BYREF && to->kind == K_BYREF && !from->elem->is_vt && !to->elem->is_vt && from->elem->kind < K_VAR && to->elem->kind < K_VAR) return cls_assignable(to->elem, from->elem);
     if (from->kind == K_SZARRAY && to->is_gdef && to->is_iface && (from->elem == to->gargs[0] || from->elem == K.ilist->gargs[0]) && arr_itf(to)) return true;
     if (from->kind == K_PTR || from->kind == K_BYREF || to->kind == K_PTR || to->kind == K_BYREF || to->kind == K_VAR || to->kind == K_MVAR) return false;

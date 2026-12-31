@@ -132,7 +132,7 @@ Object *gc_alloc_slow(ClrThread *t, Class *c, u64 size) {
         if (k->cur >= k->end) {
             heap_get();
             for (;;) {
-                if (k->block && refill(k, (u32)(u64)k->block - 1)) break;
+                if (k->block && refill(k, (u32)(u64)k->block - 1)) { t->allocated += k->end - k->cur; break; }
                 if (k->block) { blk[(u32)(u64)k->block - 1].owned = 0; k->block = NULL; }
                 if (atomic_load_explicit(&budget, memory_order_relaxed) <= 0) { collect(t); continue; }
                 if (avail[sc]) { const u32 i = avail[sc] - 1; avail[sc] = blk[i].next; blk[i].owned = 1; k->block = (void *)(u64)(i + 1); continue; }
@@ -151,7 +151,7 @@ Object *gc_alloc_slow(ClrThread *t, Class *c, u64 size) {
     const u32 n = (u32)((size + BLK - 1) / BLK);
     heap_get();
     if (atomic_load_explicit(&budget, memory_order_relaxed) <= 0) collect(t);
-    atomic_fetch_sub_explicit(&budget, (i64)n * BLK, memory_order_relaxed); used_since += (i64)n * BLK;
+    atomic_fetch_sub_explicit(&budget, (i64)n * BLK, memory_order_relaxed); used_since += (i64)n * BLK; t->allocated += (i64)((size + 15) & ~15ull);
     u32 i = take_blocks(n);
     if (i == ~0u) { collect(t); i = take_blocks(n); }
     if (i == ~0u) { pthread_mutex_unlock(&heap_lock); out_of_memory(t); }
@@ -289,7 +289,7 @@ static __attribute__((noinline)) void collect(ClrThread *self_) { // đang giữ
     for (u32 i = 0; i < ngch; i++) { GcH *g = &gch[i / GCH_CHUNK][i % GCH_CHUNK]; if (g->used && g->kind == 1 && g->o && !MARKED(g->o)) g->o = NULL; }
     // xếp lại các khối
     memset(avail, 0, sizeof avail); live_bytes = 0; free_list = 0; nfree = 0;
-    for (ClrThread *t = clr_threads; t; t = t->next) memset(t->cache, 0, sizeof t->cache);
+    for (ClrThread *t = clr_threads; t; t = t->next) { for (int i = 0; i < NSC; i++) t->allocated -= t->cache[i].end - t->cache[i].cur; memset(t->cache, 0, sizeof t->cache); }
     for (u32 i = hi_blk; i--;) {
         Blk *b = &blk[i];
         if (b->kind == 1) {
@@ -316,6 +316,7 @@ void gc_collect(ClrThread *t) {
     for (int i = 0; i < 200 && atomic_load(&heap_wait) && atomic_load(&heap_grant) == g; i++) { struct timespec s = { 0, 10000 }; nanosleep(&s, NULL); }
     heap_get(); const double t0 = now(); collect(t); last_end = now(); last_ms = last_end - t0; pthread_mutex_unlock(&heap_lock);
 }
+i64 gc_thread_bytes(ClrThread *t); i64 gc_thread_bytes(ClrThread *t) { i64 n = t->allocated; for (int i = 0; i < NSC; i++) n -= t->cache[i].end - t->cache[i].cur; return n; } // số byte luồng này đã cấp từ trước tới nay
 i64 gc_total(void) { return live_bytes + used_since; }
 void gc_thread_flush(ClrThread *t) { // luồng kết thúc: phần dải còn trống để lượt GC sau thu lại
     heap_get(); for (int i = 0; i < NSC; i++) if (t->cache[i].block) blk[(u32)(u64)t->cache[i].block - 1].owned = 0; memset(t->cache, 0, sizeof t->cache); pthread_mutex_unlock(&heap_lock);

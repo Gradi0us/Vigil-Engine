@@ -65,6 +65,7 @@ struct Image {
 extern Image *clr_images, *corlib;
 Image *image_open(const char *host_path, bool quiet);
 Image *image_from_bytes(const u8 *data, size_t n);
+extern __thread bool image_refonly;                      // đang nạp cho ReflectionOnlyLoad
 Image *image_by_name(const char *name, Image *asker);   // nạp theo tên đơn, NULL nếu không thấy
 Image *image_asmref(Image *im, u32 row);
 const u8 *image_rva(Image *im, u32 rva);
