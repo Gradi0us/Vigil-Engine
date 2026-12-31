@@ -16,11 +16,32 @@ internal object GameArt {
 
     private val skies = intArrayOf(0x65adeb, 0xf19766, 0x69cfc7, 0xae97ee, 0xf0849b, 0x79c396, 0xffba69, 0x7e9bff)
     private val bases = intArrayOf(0x122b56, 0x572042, 0x123655, 0x2f2256, 0x432444, 0x123a40, 0x573034, 0x232561)
-    fun colors(title: String): Colors {
+    private val iconSkies = intArrayOf(0x33dafe, 0xffad36, 0x1bdfba, 0xe078fc, 0xff7969, 0x81df44, 0xffc63a, 0x5bafff)
+    private val iconBases = intArrayOf(0x0055d5, 0xe52b42, 0x007687, 0x6527e5, 0xd00c71, 0x007653, 0xd64413, 0x4933e4)
+
+    private fun paletteIndex(title: String): Int {
         val hash = title.lowercase().hashCode()
-        val index = (hash xor (hash ushr 16)) and 7
+        return (hash xor (hash ushr 16)) and 7
+    }
+
+    fun colors(title: String): Colors {
+        val index = paletteIndex(title)
         return Colors(skies[index] or Color.BLACK, bases[index] or Color.BLACK)
     }
+
+    fun iconColors(title: String): Colors {
+        val index = paletteIndex(title)
+        return Colors(iconSkies[index] or Color.BLACK, iconBases[index] or Color.BLACK)
+    }
+
+    fun initial(title: String): String {
+        val text = title.trim().ifEmpty { "?" }
+        return text.substring(0, Character.charCount(text.codePointAt(0))).uppercase()
+    }
+
+    // Kích thước trên khung 100 × 100. Giới hạn phóng 2× chỉ dùng cho bìa lớn.
+    fun iconSpan(w: Int, h: Int, picture: Boolean): Float =
+        if (isBadge(w, h) && !picture) 78f else 100f * maxOf(w, h) / minOf(w, h)
 
     fun colors(image: Bitmap): Colors {
         // Lấy mẫu thưa, bỏ vùng trong suốt quanh biểu tượng.

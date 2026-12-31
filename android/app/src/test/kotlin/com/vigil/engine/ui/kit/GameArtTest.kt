@@ -5,6 +5,29 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class GameArtTest {
+    @Test fun dockBadgesAndCoverCropUseTheSameFrameAtAnyResolution() {
+        for (side in listOf(16, 32, 48, 128, 256)) {
+            assertEquals(78f, GameArt.iconSpan(side, side, false), .001f)
+        }
+        assertEquals(100f, GameArt.iconSpan(128, 128, true), .001f)
+        assertEquals(150f, GameArt.iconSpan(128, 192, true), .001f)
+        assertEquals(150f, GameArt.iconSpan(192, 128, false), .001f)
+    }
+
+    @Test fun gameTileUsesAStablePaletteAndACompleteInitial() {
+        assertEquals("?", GameArt.initial("   "))
+        assertEquals("Đ", GameArt.initial("  đường đua"))
+        assertEquals("🎲", GameArt.initial("🎲 Game"))
+        assertEquals(GameArt.iconColors("Portal"), GameArt.iconColors("PORTAL"))
+        val colors = ('A'..'Z').map { GameArt.iconColors(it.toString()) }.toSet()
+        assertEquals(8, colors.size)
+        for (pair in colors) {
+            assertEquals(255, pair.sky ushr 24)
+            assertEquals(255, pair.base ushr 24)
+            assertTrue(Contrast.luminance(pair.sky) > Contrast.luminance(pair.base))
+        }
+    }
+
     @Test fun smallImagesStayWithinBothLimits() {
         assertTrue(GameArt.isBadge(95, 140))
         assertFalse(GameArt.isBadge(96, 140))

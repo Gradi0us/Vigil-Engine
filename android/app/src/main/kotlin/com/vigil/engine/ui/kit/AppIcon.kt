@@ -6,6 +6,7 @@ import android.graphics.Color
 import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.Rect
 import android.graphics.Shader
 import android.graphics.Typeface
 import android.util.LruCache
@@ -31,50 +32,26 @@ internal fun trashHasItems(folder: File): Boolean {
 /** Dựng sẵn tới cỡ phóng tiêu chuẩn của Dock. */
 object AppIcon {
     enum class Kind(val light: Int, val deep: Int) {
-        APPS(0xffbd72e5.toInt(), 0xff8131bc.toInt()),
-        FILES(0xff58acff.toInt(), 0xff0968e6.toInt()),
-        LIBRARY(0xfff671a6.toInt(), 0xffcc2869.toInt()),
-        SETTINGS(0xffa8adb6.toInt(), 0xff555b66.toInt()),
+        APPS(0xfffffef8.toInt(), 0xffe4e9f1.toInt()),
+        FILES(0xff55d9ff.toInt(), 0xff0065f9.toInt()),
+        LIBRARY(0xffff9346.toInt(), 0xffab1cf5.toInt()),
+        SETTINGS(0xffe3e7ee.toInt(), 0xff8a95a5.toInt()),
         TRASH(0xffa9aeb9.toInt(), 0xff616774.toInt()),
-        WINDOWS(0xff50bdad.toInt(), 0xff087d70.toInt())
+        WINDOWS(0xff35e4cc.toInt(), 0xff0099ac.toInt())
     }
 
-    private fun tile(size: Int, top: Int, base: Int, dark: Boolean, draw: Canvas.(Paint) -> Unit): Bitmap {
+    private fun tile(size: Int, top: Int, base: Int, dark: Boolean,
+                     content: IconCanvas.(Paint) -> Unit): Bitmap {
         val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
         canvas.scale(size / 100f, size / 100f)
-        val shape = Path().apply {
-            moveTo(50f, 1f)
-            lineTo(64f, 1f)
-            cubicTo(90f, 1f, 99f, 10f, 99f, 36f)
-            lineTo(99f, 64f)
-            cubicTo(99f, 90f, 90f, 99f, 64f, 99f)
-            lineTo(36f, 99f)
-            cubicTo(10f, 99f, 1f, 90f, 1f, 64f)
-            lineTo(1f, 36f)
-            cubicTo(1f, 10f, 10f, 1f, 36f, 1f)
-            close()
+        val art = IconCanvas(canvas)
+        art.tile(top, base, dark) { shape ->
+            canvas.save()
+            canvas.clipPath(shape)
+            art.content(Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+            canvas.restore()
         }
-        val p = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-        p.shader = LinearGradient(50f, 1f, 50f, 99f, top, base, Shader.TileMode.CLAMP)
-        canvas.drawPath(shape, p)
-        p.shader = null
-        if (dark) {
-            p.color = 0x20031229
-            canvas.drawPath(shape, p)
-        }
-        canvas.save()
-        canvas.clipPath(shape)
-        p.color = Color.WHITE
-        draw.invoke(canvas, p)
-        canvas.restore()
-        p.reset()
-        p.isAntiAlias = true
-        p.style = Paint.Style.STROKE
-        p.strokeWidth = 1.4f
-        p.color = Color.WHITE
-        p.shader = LinearGradient(50f, 0f, 50f, 100f, 0x78ffffff, 0x28ffffff, Shader.TileMode.CLAMP)
-        canvas.drawPath(shape, p)
         return bitmap
     }
 
@@ -140,27 +117,27 @@ object AppIcon {
     }
 
     internal fun letter(title: String, size: Int, dark: Boolean, face: Typeface): Bitmap {
-        val colors = GameArt.colors(title)
+        val colors = GameArt.iconColors(title)
         return tile(size, colors.sky, colors.base, dark) { p ->
+            waves()
             p.color = Color.WHITE
             p.textAlign = Paint.Align.CENTER
             p.typeface = face
-            p.textSize = 51f
-            val text = title.trim().ifEmpty { "?" }
-            val initial = text.substring(0, Character.charCount(text.codePointAt(0))).uppercase()
-            p.textSize *= minOf(1f, 66f / p.measureText(initial))
-            drawText(initial, 50f, 50f - (p.ascent() + p.descent()) / 2, p)
+            p.textSize = 48f
+            val initial = GameArt.initial(title)
+            p.textSize *= minOf(1f, 64f / p.measureText(initial))
+            val bounds = Rect()
+            p.getTextBounds(initial, 0, initial.length, bounds)
+            p.setShadowLayer(3f, 0f, 2f, 0x55132356)
+            canvas.drawText(initial, 50f, 50f - bounds.exactCenterY(), p)
         }
     }
 
     fun plate(icon: Bitmap, size: Int, dark: Boolean = false): Bitmap {
         val src = if (icon.config == Bitmap.Config.HARDWARE) icon.copy(Bitmap.Config.ARGB_8888, false) else icon
-        val colors = GameArt.colors(src)
-        return tile(size, colors.sky, colors.base, dark) { p ->
-            val span = if (GameArt.isBadge(src.width, src.height) && !GameArt.isPicture(src))
-                GameArt.span(src.width, src.height, size, .74f) * 100f / size
-            else 100f * maxOf(src.width, src.height) / minOf(src.width, src.height)
-            GameArt.center(this, src, span, p)
+        return tile(size, Kind.APPS.light, Kind.APPS.deep, dark) { p ->
+            val span = GameArt.iconSpan(src.width, src.height, GameArt.isPicture(src))
+            GameArt.center(canvas, src, span, p)
         }
     }
 }
