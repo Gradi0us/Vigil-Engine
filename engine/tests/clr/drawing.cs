@@ -40,6 +40,15 @@ static class T {
         }
         Console.WriteLine("bộ giải mã: " + ImageCodecInfo.GetImageDecoders().Length + " bộ ghi: " + ImageCodecInfo.GetImageEncoders().Length);
         using (var b = new Bitmap(4, 4, PixelFormat.Format32bppRgb)) { var s = new MemoryStream(); b.Save(s, ImageFormat.Png); s.Position = 0; using (var q = new Bitmap(s)) Console.WriteLine("png: " + q.PixelFormat + " " + q.GetPixel(1, 1).A); }
+        // JPEG 4:2:0: từng điểm ảnh phải trùng thư viện JPEG chuẩn (GDI+ cũng cho đúng các giá trị đó)
+        using (var q = new Bitmap(new MemoryStream(Convert.FromBase64String("/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAA0JCgsKCA0LCgsODg0PEyAVExISEyccHhcgLikxMC4pLSwzOko+MzZGNywtQFdBRkxOUlNSMj5aYVpQYEpRUk//2wBDAQ4ODhMREyYVFSZPNS01T09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT0//wAARCAANABMDASIAAhEBAxEB/8QAFgABAQEAAAAAAAAAAAAAAAAABQAE/8QAJRAAAAQFAgcAAAAAAAAAAAAAAAQFEQECAxMiBjESFCEjYZLS/8QAFgEBAQEAAAAAAAAAAAAAAAAABQQG/8QAHhEAAQQCAwEAAAAAAAAAAAAAAQADBAUCERIhQZH/2gAMAwEAAhEDEQA/ABSiXtiGiiazYhYsTp9BjOL1NNUapTkrltsrrO8IR2byF5li6ScW+yoamU6/lxbGytUqdjDEQOl1Qe4Ydgp6TfQgEbGVtbAR5WvPq//Z")))) { uint h = 0; for (int y = 0; y < q.Height; y++) for (int x = 0; x < q.Width; x++) { var c = q.GetPixel(x, y); h = ((h * 31 + c.R) * 31 + c.G) * 31 + c.B; } Console.WriteLine("jpeg: " + q.Size + " " + h); }
+        // metafile: ghi, đọc phần đầu, phát lại, lưu thành ảnh; tệp chỉ có nội dung sau khi đóng Graphics
+        var name = Path.Combine(Path.GetTempPath(), "drawing-test.emf"); Metafile mf; using (var b = new Bitmap(50, 50)) using (var g = Graphics.FromImage(b)) { var dc = g.GetHdc(); mf = new Metafile(name, dc, new Rectangle(0, 0, 50, 40), MetafileFrameUnit.Pixel, EmfType.EmfOnly); g.ReleaseHdc(dc); }
+        using (var g = Graphics.FromImage(mf)) { g.FillRectangle(Brushes.Red, 0, 0, 25, 40); using (var k = new SolidBrush(Color.FromArgb(128, 0, 0, 255))) g.FillRectangle(k, 25, 0, 25, 20); g.FillEllipse(Brushes.Lime, 30, 25, 12, 12); Console.WriteLine("metafile: " + new FileInfo(name).Length); }
+        Bad("ghi lần hai", () => Graphics.FromImage(mf)); mf.Dispose();
+        using (var m = new Metafile(name)) using (var b = new Bitmap(100, 80)) { var mh = m.GetMetafileHeader(); Console.WriteLine(mh.Type + " " + mh.Bounds + " " + (mh.MetafileSize == new FileInfo(name).Length) + " " + F(mh.DpiX)); using (var g = Graphics.FromImage(b)) g.DrawImage(m, 0, 0, 100, 80);
+            Console.WriteLine("phát: " + b.GetPixel(10, 10).ToArgb().ToString("x8") + " " + b.GetPixel(90, 5).A + " " + b.GetPixel(90, 5).B + " " + b.GetPixel(72, 62).ToArgb().ToString("x8") + " " + b.GetPixel(98, 78).A); var s = new MemoryStream(); m.Save(s, ImageFormat.Png); s.Position = 0; using (var q = new Bitmap(s)) Console.WriteLine("lưu: " + (q.GetPixel(5, 5).ToArgb() == Color.Red.ToArgb())); }
+        File.Delete(name);
         using (var b = new Bitmap(10, 10)) using (var g = Graphics.FromImage(b)) using (var f = new Font("Arial", 12)) { var h = f.GetHeight(g); g.PageScale = 3; Console.WriteLine("chiều cao chữ: " + (Math.Abs(h - f.GetHeight(g)) < .01f)); }
     }
 }

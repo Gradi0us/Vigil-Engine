@@ -587,16 +587,27 @@ static void jscan(Jpg *j, const int *pick, int n, int ss, int se, int ah, int al
         if (j->stop && j->p + 2 >= j->end && !j->restart) return;
     }
 }
+static void jline(const i32 *d, int st, i32 out[8], int bias, int down) { // biến đổi 8 điểm bằng số nguyên 13 bit (Loeffler, Ligtenberg, Moschytz), làm tròn giống thư viện JPEG chuẩn nên từng điểm ảnh trùng Windows
+    const i32 z1 = (d[2 * st] + d[6 * st]) * 4433, e2 = z1 - d[6 * st] * 15137, e3 = z1 + d[2 * st] * 6270, e0 = (d[0] + d[4 * st]) * 8192, e1 = (d[0] - d[4 * st]) * 8192, c0 = e0 + e3, c3 = e0 - e3, c1 = e1 + e2, c2 = e1 - e2;
+    const i32 o7 = d[7 * st], o5 = d[5 * st], o3 = d[3 * st], o1 = d[st], z5 = (o7 + o3 + o5 + o1) * 9633, a1 = -(o7 + o1) * 7373, a2 = -(o5 + o3) * 20995, a3 = -(o7 + o3) * 16069 + z5, a4 = -(o5 + o1) * 3196 + z5;
+    const i32 t0 = o7 * 2446 + a1 + a3, t1 = o5 * 16819 + a2 + a4, t2 = o3 * 25172 + a2 + a3, t3 = o1 * 12299 + a1 + a4;
+    const i32 v[8] = { c0 + t3, c1 + t2, c2 + t1, c3 + t0, c3 - t0, c2 - t1, c1 - t2, c0 - t3 }; for (int i = 0; i < 8; i++) out[i] = (v[i] + bias) >> down;
+}
 static void jidct(const i16 *b, const u16 *q, u8 *o, int pitch) {
-    static float cs[8][8]; static bool ready; if (!ready) { for (int x = 0; x < 8; x++) for (int u = 0; u < 8; u++) cs[x][u] = (float)((u ? 1 : M_SQRT1_2) * .5 * cos((2 * x + 1) * u * M_PI / 16)); ready = true; }
-    float t[64]; bool flat = true; for (int i = 1; i < 64 && flat; i++) flat = !b[i];
-    if (flat) { const int v = (int)lrintf((float)b[0] * q[0] / 8 + 128); for (int y = 0; y < 8; y++) memset(o + y * pitch, v < 0 ? 0 : v > 255 ? 255 : v, 8); return; }
-    for (int v = 0; v < 8; v++) {
-        float r[8]; bool z = true; for (int u = 0; u < 8; u++) r[u] = (float)b[v * 8 + u] * q[v * 8 + u], z &= !b[v * 8 + u];
-        if (z) { memset(t + v * 8, 0, 32); continue; }
-        for (int x = 0; x < 8; x++) { float s = 0; for (int u = 0; u < 8; u++) s += cs[x][u] * r[u]; t[v * 8 + x] = s; }
-    }
-    for (int x = 0; x < 8; x++) for (int y = 0; y < 8; y++) { float s = 128; for (int v = 0; v < 8; v++) s += cs[y][v] * t[v * 8 + x]; o[y * pitch + x] = (u8)(s < 0 ? 0 : s > 255 ? 255 : (int)(s + .5f)); }
+    bool flat = true; for (int i = 1; i < 64 && flat; i++) flat = !b[i];
+    if (flat) { const int v = ((b[0] * q[0] + 4) >> 3) + 128; for (int y = 0; y < 8; y++) memset(o + y * pitch, v < 0 ? 0 : v > 255 ? 255 : v, 8); return; }
+    i32 d[64], t[64], r[8]; for (int i = 0; i < 64; i++) { const i32 v = b[i] * q[i]; d[i] = v < -32768 ? -32768 : v > 32767 ? 32767 : v; } // tệp hỏng có thể cho hệ số quá lớn
+    for (int x = 0; x < 8; x++) { jline(d + x, 8, r, 1 << 10, 11); for (int y = 0; y < 8; y++) t[y * 8 + x] = r[y] < -65535 ? -65535 : r[y] > 65535 ? 65535 : r[y]; }
+    for (int y = 0; y < 8; y++) { jline(t + y * 8, 1, r, 1 << 17, 18); for (int x = 0; x < 8; x++) { const i32 v = r[x] + 128; o[y * pitch + x] = (u8)(v < 0 ? 0 : v > 255 ? 255 : v); } }
+}
+static int jup(const JComp *c, const u8 *pl, int hm, int vm, int x, int y) { // phóng kênh màu bị lấy mẫu thưa: tam giác 3:1 bằng số nguyên khi tỉ lệ là 2, còn lại lấy điểm gần nhất
+    const int pitch = c->bw * 8, sx = hm / c->h, sy = vm / c->v; if (sx * c->h != hm || sy * c->v != vm || sx > 2 || sy > 2 || (sx == 2 && c->cw < 3)) return pl[(size_t)MIN(y * c->v / vm, c->ch - 1) * (size_t)pitch + (size_t)MIN(x * c->h / hm, c->cw - 1)];
+    const int x0 = MIN(x / sx, c->cw - 1), y0 = MIN(y / sy, c->ch - 1); const u8 *r = pl + (size_t)y0 * (size_t)pitch, *n = r;
+    if (sy == 2) { const int y1 = y & 1 ? y0 + 1 : y0 - 1; n = pl + (size_t)(y1 < 0 ? 0 : y1 >= c->ch ? c->ch - 1 : y1) * (size_t)pitch; }
+    if (sx == 1) return sy == 2 ? (r[x0] * 3 + n[x0] + (y & 1 ? 2 : 1)) >> 2 : r[x0];
+    const int x1 = x & 1 ? x0 + 1 : x0 - 1; const bool edge = x1 < 0 || x1 >= c->cw;
+    if (sy == 1) return edge ? r[x0] : (r[x0] * 3 + r[x1] + (x & 1 ? 2 : 1)) >> 2;
+    const int a = r[x0] * 3 + n[x0], b = edge ? a : r[x1] * 3 + n[x1]; return edge ? (a * 4 + (x & 1 ? 7 : 8)) >> 4 : (a * 3 + b + (x & 1 ? 7 : 8)) >> 4;
 }
 static int exif_orient(const u8 *p, u32 n) { // khối TIFF trong APP1
     if (n < 14 || memcmp(p, "Exif\0\0", 6)) return 0;
@@ -648,11 +659,10 @@ static bool jpeg_read(const u8 *p, u64 n, ImgRaw *o) {
             for (int i = 0; i < j->nc; i++) {
                 const JComp *c = &j->c[i]; const int pitch = c->bw * 8;
                 if (c->h == j->hm && c->v == j->vm) { v[i] = pl[i][(size_t)y * (size_t)pitch + (size_t)x]; continue; }
-                const float fx = MAX((x + .5f) * (float)c->h / (float)j->hm - .5f, 0), fy = MAX((y + .5f) * (float)c->v / (float)j->vm - .5f, 0); const int x0 = MIN((int)fx, c->cw - 1), y0 = MIN((int)fy, c->ch - 1), x1 = MIN(x0 + 1, c->cw - 1), y1 = MIN(y0 + 1, c->ch - 1); const float a = fx - (float)x0, b = fy - (float)y0; const u8 *r0 = pl[i] + (size_t)y0 * (size_t)pitch, *r1 = pl[i] + (size_t)y1 * (size_t)pitch;
-                v[i] = (int)(((float)r0[x0] * (1 - a) + (float)r0[x1] * a) * (1 - b) + ((float)r1[x0] * (1 - a) + (float)r1[x1] * a) * b + .5f);
+                v[i] = jup(c, pl[i], j->hm, j->vm, x, y);
             }
             int r = v[0], g = v[1], b = v[2]; if (j->nc == 1) g = b = r;
-            if (ycc) { const int Y = v[0], cb = v[1] - 128, cr = v[2] - 128; r = Y + ((91881 * cr + 32768) >> 16); g = Y - ((22554 * cb + 46802 * cr + 32768) >> 16); b = Y + ((116130 * cb + 32768) >> 16); r = r < 0 ? 0 : r > 255 ? 255 : r; g = g < 0 ? 0 : g > 255 ? 255 : g; b = b < 0 ? 0 : b > 255 ? 255 : b; }
+            if (ycc) { const int Y = v[0], cb = v[1] - 128, cr = v[2] - 128; r = Y + ((91881 * cr + 32768) >> 16); g = Y + ((-22554 * cb - 46802 * cr + 32768) >> 16); b = Y + ((116130 * cb + 32768) >> 16); r = r < 0 ? 0 : r > 255 ? 255 : r; g = g < 0 ? 0 : g > 255 ? 255 : g; b = b < 0 ? 0 : b > 255 ? 255 : b; }
             if (j->nc == 4) { if (j->adobe >= 0) { if (ycc) { r = 255 - r; g = 255 - g; b = 255 - b; } r = r * v[3] / 255; g = g * v[3] / 255; b = b * v[3] / 255; if (ycc) { r = (255 - v[0]) * v[3] / 255; } } else { r = (255 - r) * (255 - v[3]) / 255; g = (255 - g) * (255 - v[3]) / 255; b = (255 - b) * (255 - v[3]) / 255; } }
             o->px[(size_t)y * (size_t)j->w + (size_t)x] = 0xff000000 | (u32)r << 16 | (u32)g << 8 | (u32)b;
         }

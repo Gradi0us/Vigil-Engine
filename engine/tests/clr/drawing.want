@@ -27,5 +27,11 @@ SkipGrays: ff808080
 AltGrays: ff800080
 bộ giải mã: 8 bộ ghi: 5
 png: Format32bppArgb 255
+jpeg: {Width=19, Height=13} 2984983245
+metafile: 0
+ghi lần hai: OutOfMemoryException
+Emf {X=0,Y=0,Width=50,Height=40} True 96
+phát: ffff0000 128 255 ff00ff00 0
+lưu: True
 chiều cao chữ: True
 #thoát 0

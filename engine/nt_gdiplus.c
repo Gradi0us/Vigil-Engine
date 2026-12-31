@@ -52,7 +52,7 @@ typedef struct Img {
     float dx, dy; int kind; u32 flags; u8 *lockbuf; Rect lock; u32 lockfmt, lockmode; int lockstride; bool locked;
     u8 *file; u64 filen; int frames, frame;       // ảnh nhiều khung: giữ tệp gốc
     struct Prop { u32 id, len; u16 type; u8 *data; } *props; int nprops;
-    u64 meta; bool wmf; Rect bounds; struct Gfx *gfx;
+    u64 meta; bool wmf, placed; Rect bounds; struct Rec *rec; struct Gfx *gfx; // metafile; rec: đang ghi
 } Img;
 enum { TAG_IMG = 0x494d4731 };
 enum { F1IDX = 0x30101, F4IDX = 0x30402, F8IDX = 0x30803, F16GRAY = 0x101004, F16_555 = 0x21005, F16_565 = 0x21006, F16_1555 = 0x61007, F24RGB = 0x21808, F32RGB = 0x22009, F32ARGB = 0x26200a, F32PARGB = 0xe200b, F48RGB = 0x10300c, F64ARGB = 0x34400d, F64PARGB = 0x1a400e };
@@ -72,7 +72,8 @@ typedef struct { u16 name[32]; float size; int style, unit; } GFont;
 typedef struct { bool priv; int n, cap; u16 (*name)[32]; } FontSet;
 typedef struct { u32 flags; int align, valign, trim, hot, digits, ntab, nrange; u16 lang; bool tight, fixed; float first, *tab; i32 (*range)[2]; } Format;
 typedef struct State { struct State *up; u32 id; Mat world, base; int unit; float scale; bool clipped; Rgn clip; int comp, compq, smooth, offset, hint, interp, ox, oy; u32 contrast; bool lim; Rgn limit; } State; // limit: vùng cắt của các BeginContainer bên ngoài, chương trình không thấy
-typedef struct Gfx { u32 tag; u64 hdc; bool window, owndc; Img *img; State s; u32 next; u64 lent, memdc, membmp; Surf *lentsurf; float dx, dy; } Gfx;
+typedef struct Rec { u8 *p; size_t n, cap; u32 count; int type; bool drawn, framed; RF frame; /* 0,01 mm */ Rect box, dev; char *path; u64 stream; u16 *desc; } Rec; // metafile đang ghi: các bản ghi EMF nối nhau, chưa có phần đầu
+typedef struct Gfx { u32 tag; Img *rec; u64 hdc; bool window, owndc; Img *img; State s; u32 next; u64 lent, memdc, membmp; Surf *lentsurf; float dx, dy; } Gfx;
 enum { TAG_GFX = 0x47465831 };
 typedef struct { bool set, mat, thr, gam, noop, key, map; int gray; float m[25], gm[25], t, g; /* gray: 1 bỏ qua màu xám, 2 màu xám dùng gm */ u32 lo, hi; u32 (*remap)[2]; int nmap; int chan; } Adjust;
 typedef struct Attr { Adjust a[6]; int wrap; u32 edge; } Attr;
@@ -172,7 +173,7 @@ static u64 img_load(const u8 *p, u64 n, Img **o) {
         Img *m = zalloc(sizeof *m); if (!m) return NoMemory;
         u64 h; if (emf) { const u64 a[2] = { n, (u64)p }; h = guest_call(&self->cpu, api_address("gdi32", "SetEnhMetaFileBits"), 2, a); i32 b[4]; memcpy(b, p + 8, 16); m->bounds = (Rect){ b[0], b[1], b[2] + 1, b[3] + 1 }; m->dx = m->dy = 96; }
         else { const bool pl = p[0] == 0xd7; const u8 *q = pl ? p + 22 : p; i16 b[5]; memcpy(b, p + 6, 10); if (pl) m->bounds = (Rect){ b[0], b[1], b[2], b[3] }; else m->bounds = (Rect){ 0, 0, 100, 100 }; m->dx = m->dy = pl && b[4] > 0 ? b[4] : 96; const u64 a[2] = { n - (u64)(q - p), (u64)q }; h = guest_call(&self->cpu, api_address("gdi32", "SetMetaFileBitsEx"), 2, a); }
-        if (!h) { free(m); return UnknownFormat; }
+        if (!h) { free(m); return UnknownFormat; } m->placed = p[0] == 0xd7;
         m->tag = TAG_IMG; m->type = 2; m->meta = h; m->wmf = wmf; m->w = MAX(m->bounds.r - m->bounds.l, 1); m->h = MAX(m->bounds.b - m->bounds.t, 1); m->fmt = F32RGB; m->frames = 1; m->flags = 0x50003; *o = m; return Ok;
     }
     int frames = 0; if (kind == IMG_ICO) { u64 k; u8 *b = ico_pick(p, n, -1, &k); const bool ok = b && img_decode(b, k, 0, &r); free(b); if (!ok) return NoMemory; frames = p[4] | p[5] << 8; r.frames = frames; }
@@ -476,7 +477,7 @@ static Mat device(const Gfx *g) { const double k = g->s.unit == 2 || g->s.unit =
 static bool offset_half(const Gfx *g) { return g->s.offset == 2 || g->s.offset == 4; }
 static Mat device_mid(const Gfx *g) { const Mat m = device(g); return offset_half(g) ? m : mul(m, m_move(.5, .5)); } // tâm điểm ảnh nằm ở toạ độ nguyên, trừ khi chọn Half
 static bool smooth(const Gfx *g) { return g->s.smooth == 2 || g->s.smooth == 4 || g->s.smooth == 5; }
-static Rect target_box(const Gfx *g) { Rect r = { 0, 0, 0, 0 }; if (g->img) r = (Rect){ 0, 0, g->img->w, g->img->h }; else gdi_dc_box(g->hdc, &r); if (g->s.clipped) r = rect_and(r, rgn_box(&g->s.clip)); if (g->s.lim) r = rect_and(r, rgn_box(&g->s.limit)); return r; }
+static Rect target_box(const Gfx *g) { Rect r = { 0, 0, 0, 0 }; if (g->rec) r = (Rect){ -16384, -16384, 16384, 16384 }; else if (g->img) r = (Rect){ 0, 0, g->img->w, g->img->h }; else gdi_dc_box(g->hdc, &r); if (g->s.clipped) r = rect_and(r, rgn_box(&g->s.clip)); if (g->s.lim) r = rect_and(r, rgn_box(&g->s.limit)); return r; }
 typedef struct { const Gfx *g; Paint *p; const Mask *m; u32 *tmp; bool copy, dc; } Emit;
 static void emit_row(void *who, int x, int y, int n, u32 *px) { // px: ARGB không nhân của ảnh, hoặc điểm nhân sẵn của DC
     const Emit *e = who;
@@ -503,9 +504,24 @@ static void emit_row(void *who, int x, int y, int n, u32 *px) { // px: ARGB khô
         x += k; px += k; n -= k;
     }
 }
+static bool rec_put(Rec *k, const void *d, size_t n) { if (k->n + n > k->cap) { const size_t cap = MAX(k->cap * 2, k->n + n + 4096); u8 *q = realloc(k->p, cap); if (!q) return false; k->p = q; k->cap = cap; } memcpy(k->p + k->n, d, n); k->n += n; return true; }
+static u64 rec_blend(Rec *k, Rect q, int w, int h, const u32 *px) { // EMR_ALPHABLEND: ảnh w x h (nhân sẵn alpha, hàng trên trước) kéo vào khung q
+    const u32 bits = (u32)w * (u32)h * 4; u32 r[27 + 10] = { 114, 148 + bits, (u32)q.l, (u32)q.t, (u32)(q.r - 1), (u32)(q.b - 1), (u32)q.l, (u32)q.t, (u32)(q.r - q.l), (u32)(q.b - q.t), 0x01ff0000, 0, 0, 0x3f800000, 0, 0, 0x3f800000, 0, 0, 0xffffff, 0, 108, 40, 148, bits, (u32)w, (u32)h, 40, (u32)w, (u32)h, 1 | 32u << 16, 0, bits };
+    if (!rec_put(k, r, sizeof r)) return NoMemory; for (int y = h; y--;) if (!rec_put(k, px + (size_t)y * (size_t)w, (size_t)w * 4)) return NoMemory;
+    k->box = k->drawn ? (Rect){ MIN(k->box.l, q.l), MIN(k->box.t, q.t), MAX(k->box.r, q.r), MAX(k->box.b, q.b) } : q; k->drawn = true; k->count++; return Ok;
+}
 static u64 emit(Gfx *g, const Mask *m, Paint *p) {
     u32 *tmp = malloc(4096 * 4), *row = g->img ? malloc((size_t)g->img->w * 4 + 4) : NULL; Emit e = { g, p, m, tmp, g->s.comp == 1, !g->img }; const Rect one = m->box; const Rect *r = &one; int n = 1; if (!tmp || (g->img && !row)) { free(tmp); free(row); return NoMemory; }
     Rgn both = { 0 }; if (g->s.clipped) r = g->s.clip.r, n = g->s.clip.n; if (g->s.lim) { rgn_copy(&both, &g->s.limit); if (g->s.clipped) rgn_and(&both, &g->s.clip); r = both.r; n = both.n; }
+    if (g->rec) { // vẽ vào metafile: mỗi lần tô thành một bản ghi ảnh có alpha, tô đặc nguyên chữ nhật thì chỉ cần ảnh 1x1
+        u64 e_ = Ok; for (int i = 0; !e_ && i < n; i++) {
+            const Rect q = rect_and(r[i], m->box); const int w = q.r - q.l, h = q.b - q.t; if (rect_empty(q)) continue; bool flat = p->solid;
+            for (int y = q.t; flat && m->px && y < q.b; y++) { const u8 *c = m->px + (size_t)(y - m->box.t) * (size_t)(m->box.r - m->box.l) + (q.l - m->box.l); for (int x = 0; flat && x < w; x++) flat = c[x] == 255; }
+            if (flat) { const u32 v = premul(p->color); if (v) e_ = rec_blend(g->rec->rec, q, 1, 1, &v); continue; }
+            u32 *px = (i64)w * h <= 1 << 26 ? calloc((size_t)w * (size_t)h, 4) : NULL; if (!px) { e_ = NoMemory; break; } for (int y = 0; y < h; y++) emit_row(&e, q.l, q.t + y, w, px + (size_t)y * (size_t)w); e_ = rec_blend(g->rec->rec, q, w, h, px); free(px);
+        }
+        rgn_free(&both); free(tmp); free(row); return e_;
+    }
     for (int i = 0; i < n; i++) {
         const Rect q = rect_and(r[i], m->box); if (rect_empty(q)) continue;
         if (!g->img) { gdi_paint_rows(g->hdc, q, emit_row, &e); continue; }
@@ -877,12 +893,14 @@ static Gfx *gfx_new(u64 hdc, Img *m) { Gfx *g = zalloc(sizeof *g); if (!g) retur
 G(CreateFromHDC) { NEED(arg(c, 1)); Rect r; if (!arg(c, 0)) return NoMemory; if (!gdi_dc_box(arg(c, 0), &r)) return NoMemory; return (*P(Gfx *, 1) = gfx_new(arg(c, 0), NULL)) ? Ok : NoMemory; }
 G(CreateFromHDC2) { NEED(arg(c, 2)); if (!arg(c, 0)) return NoMemory; return (*P(Gfx *, 2) = gfx_new(arg(c, 0), NULL)) ? Ok : NoMemory; }
 G(CreateFromHWND) { NEED(arg(c, 1)); const u64 a = arg(c, 0), h = guest_call(c, api_address("user32", "GetDC"), 1, &a); if (!h) return NoMemory; Gfx *g = gfx_new(h, NULL); if (!g) return NoMemory; g->owndc = true; *P(Gfx *, 1) = g; return Ok; }
+static void rec_end(Cpu *c, Img *m);
 static void state_drop(State *s) { rgn_free(&s->clip); rgn_free(&s->limit); }
-G(DeleteGraphics) { NEED(arg(c, 0)); Gfx *g = GR; if (g->tag != TAG_GFX) return BadParam; if (g->owndc) { const u64 a[2] = { 0, g->hdc }; guest_call(c, api_address("user32", "ReleaseDC"), 2, a); } while (g->s.up) { State *u = g->s.up; state_drop(&g->s); g->s = *u; free(u); } state_drop(&g->s); if (g->memdc) { guest_call(c, api_address("gdi32", "DeleteDC"), 1, &g->memdc); guest_call(c, api_address("gdi32", "DeleteObject"), 1, &g->membmp); } surf_unref(g->lentsurf); if (g->img && g->img->gfx == g) g->img->gfx = NULL; g->tag = 0; free(g); return Ok; }
-G(GetImageGraphicsContext) { Img *m = image(arg(c, 0)); NEED(m != NULL, arg(c, 1)); if (m->type != 1 || m->fmt & 0x10000) return NoMemory; Gfx *g = gfx_new(0, m); if (!g) return NoMemory; *P(Gfx *, 1) = g; return Ok; }
+G(DeleteGraphics) { NEED(arg(c, 0)); Gfx *g = GR; if (g->tag != TAG_GFX) return BadParam; if (g->rec) rec_end(c, g->rec); if (g->owndc) { const u64 a[2] = { 0, g->hdc }; guest_call(c, api_address("user32", "ReleaseDC"), 2, a); } while (g->s.up) { State *u = g->s.up; state_drop(&g->s); g->s = *u; free(u); } state_drop(&g->s); if (g->memdc) { guest_call(c, api_address("gdi32", "DeleteDC"), 1, &g->memdc); guest_call(c, api_address("gdi32", "DeleteObject"), 1, &g->membmp); } surf_unref(g->lentsurf); if (g->img && g->img->gfx == g) g->img->gfx = NULL; g->tag = 0; free(g); return Ok; }
+G(GetImageGraphicsContext) { Img *m = image(arg(c, 0)); NEED(m != NULL, arg(c, 1)); if (m->type == 2 && m->rec && !m->gfx) { Gfx *g = gfx_new(0, NULL); if (!g) return NoMemory; g->rec = m; m->gfx = g; *P(Gfx *, 1) = g; return Ok; } // chỉ ghi được một lần
+    if (m->type != 1 || m->fmt & 0x10000) return NoMemory; Gfx *g = gfx_new(0, m); if (!g) return NoMemory; *P(Gfx *, 1) = g; return Ok; }
 G(Flush) { NEED(arg(c, 0)); return Ok; }
 G(GetDC) { // ảnh: cho mượn một DC có bản sao, trả thì chép ngược lại
-    NEED(arg(c, 0), arg(c, 1)); Gfx *g = GR; if (g->lent) return Busy; if (!g->img) { *P(u64, 1) = g->lent = g->hdc; return Ok; }
+    NEED(arg(c, 0), arg(c, 1)); Gfx *g = GR; if (g->lent) return Busy; if (g->rec) return NotImpl; /* gdi32 chưa có DC ghi metafile */ if (!g->img) { *P(u64, 1) = g->lent = g->hdc; return Ok; }
     Img *m = g->img; if (!g->memdc) { Surf *n = surf_new(m->w, m->h); const u64 z = 0, h = guest_call(c, api_address("gdi32", "CreateCompatibleDC"), 1, &z); if (!n || !h) return NoMemory; g->lentsurf = surf_ref(n); g->memdc = h; g->membmp = gdi_bitmap_of(n); gdi_select(h, g->membmp); }
     Surf *s = g->lentsurf; const u64 dc = g->memdc; guest_call(c, api_address("gdi32", "SaveDC"), 1, &dc); // trả DC thì mọi lựa chọn trên nó trở về như lúc mượn
     for (int y = 0; y < m->h; y++) { u32 *d = (u32 *)(void *)(s->top + (ptrdiff_t)y * s->pitch); row_get(m->fmt, img_line(m, y), 0, m->w, m->pal, d); for (int x = 0; x < m->w; x++) d[x] = premul(d[x]); }
@@ -949,7 +967,7 @@ GI(IsVisiblePoint) { NEED(arg(c, 0), arg(c, 3)); const Mat m = device(GR); const
 GI(IsVisibleRect) { NEED(arg(c, 0), arg(c, 5)); const Mat m = device(GR); Node *n = rect_node((RF){ (float)V(1), (float)V(2), (float)V(3), (float)V(4) }); Rgn g = { 0 }; node_rgn(n, &m, &g); rgn_and_rect(&g, target_box(GR)); if (GR->s.clipped) rgn_and(&g, &GR->s.clip); if (GR->s.lim) rgn_and(&g, &GR->s.limit); *P(i32, 5) = g.n > 0; rgn_free(&g); node_free(n); return Ok; }
 
 // vẽ và tô
-G(GraphicsClear) { NEED(arg(c, 0)); Gfx *g = GR; const Mask m = { target_box(g), NULL }; if (rect_empty(m.box)) return Ok; const int was = g->s.comp; g->s.comp = 1; Paint p = { .solid = true, .color = U32(1) }; const u64 r = emit(g, &m, &p); g->s.comp = was; return r; }
+G(GraphicsClear) { NEED(arg(c, 0)); Gfx *g = GR; const Mask m = { g->rec ? rect_and(target_box(g), g->rec->rec->dev) : target_box(g), NULL }; if (rect_empty(m.box)) return Ok; const int was = g->s.comp; g->s.comp = 1; Paint p = { .solid = true, .color = U32(1) }; const u64 r = emit(g, &m, &p); g->s.comp = was; return r; }
 #define SHAPE(N, need, make) GI(Draw##N) { NEED(arg(c, 0), arg(c, 1)); if (!(need)) return BadParam; Path p = { .fresh = true }; u64 r = (make); if (!r) r = draw_path(GR, P(Pen, 1), &p); free(p.p); free(p.t); return r; }
 #define SOLID(N, need, mode, make) GI(Fill##N) { NEED(arg(c, 0), arg(c, 1)); if (!(need)) return BadParam; Path p = { .fresh = true, .fill = (mode) }; u64 r = (make); if (!r) r = fill_path(GR, BR(1), &p); free(p.p); free(p.t); return r; }
 SHAPE(Line, 1, (path_pt(&p, V(2), V(3), 0), path_pt(&p, V(4), V(5), 1), Ok))
@@ -982,7 +1000,7 @@ G(FillRegion) { NEED(arg(c, 0), arg(c, 1), arg(c, 2)); Gfx *g = GR; const Mat m 
 
 // ======== vẽ ảnh ========
 static u64 meta_draw(Gfx *g, const Img *m, const PF q[3]) { // metafile: phát vào hai mặt nền đen và trắng rồi suy ra alpha
-    const Mat d = device(g); const V2 a = at(&d, q[0].x, q[0].y), b = at(&d, q[1].x, q[1].y), e = at(&d, q[2].x, q[2].y); const int w = (int)ceil(hypot(b.x - a.x, b.y - a.y)), h = (int)ceil(hypot(e.x - a.x, e.y - a.y)); if (w < 1 || h < 1 || w > 8192 || h > 8192) return Ok;
+    if (!m->meta) return m->rec ? Ok : BadParam; const Mat d = device(g); const V2 a = at(&d, q[0].x, q[0].y), b = at(&d, q[1].x, q[1].y), e = at(&d, q[2].x, q[2].y); const int w = (int)ceil(hypot(b.x - a.x, b.y - a.y)), h = (int)ceil(hypot(e.x - a.x, e.y - a.y)); if (w < 1 || h < 1 || w > 8192 || h > 8192) return Ok;
     Img *o = img_new(w, h, F32ARGB, 0, NULL); if (!o) return NoMemory; Surf *s[2] = { 0 }; Cpu *c = &self->cpu;
     for (int k = 0; k < 2; k++) {
         const u64 z = 0, dc = guest_call(c, api_address("gdi32", "CreateCompatibleDC"), 1, &z); if (!(s[k] = surf_new(w, h)) || !dc) break; surf_ref(s[k]); const u64 bmp = gdi_bitmap_of(s[k]); gdi_select(dc, bmp); gdi_fill_color(dc, (Rect){ 0, 0, w, h }, k ? 0xffffff : 0); const Rect r = { 0, 0, w, h };
@@ -1066,8 +1084,8 @@ static Surf *surf_of(const Img *m, bool back, u32 bg) { Surf *s = surf_new(m->w,
 G(CreateHBITMAPFromBitmap) { const Img *m = image(arg(c, 0)); NEED(m != NULL, arg(c, 1)); if (m->type != 1) return BadParam; Surf *s = surf_of(m, true, premul(U32(2))); if (!s) return NoMemory; *P(u64, 1) = gdi_bitmap_of(s); return Ok; }
 G(CreateHICONFromBitmap) { const Img *m = image(arg(c, 0)); NEED(m != NULL, arg(c, 1)); if (m->type != 1) return BadParam; Surf *s = surf_of(m, false, 0); if (!s) return NoMemory; *P(u64, 1) = gui_icon_from(s); return Ok; }
 GI(CloneBitmapArea) { const Img *m = image(arg(c, 5)); NEED(m != NULL, arg(c, 6)); if (m->type != 1) return BadParam; u32 f = U32(4); if (!fmt_ok(f)) f = m->fmt; Img *o = img_convert(m, (int)V(0), (int)V(1), (int)V(2), (int)V(3), f); *P(Img *, 6) = o; return o ? Ok : NoMemory; }
-G(CloneImage) { const Img *m = image(arg(c, 0)); NEED(m != NULL, arg(c, 1)); if (m->type == 2) { const u64 a[2] = { m->meta, 0 }; if (m->wmf) return NotImpl; const u64 h = guest_call(c, api_address("gdi32", "CopyEnhMetaFileW"), 2, a); Img *o = h ? malloc(sizeof *o) : NULL; if (!o) return NoMemory; *o = *m; o->meta = h; o->props = NULL; o->nprops = 0; *P(Img *, 1) = o; return Ok; } Img *o = img_convert(m, 0, 0, m->w, m->h, m->fmt); if (!o) return NoMemory; o->flags = m->flags; o->kind = m->kind; o->frame = m->frame; for (int i = 0; i < m->nprops; i++) prop_set(o, m->props[i].id, m->props[i].type, m->props[i].data, m->props[i].len); if (m->file && (o->file = malloc(m->filen))) memcpy(o->file, m->file, m->filen), o->filen = m->filen, o->frames = m->frames; *P(Img *, 1) = o; return Ok; }
-G(DisposeImage) { Img *m = image(arg(c, 0)); NEED(m != NULL); if (m->type == 2 && m->meta) guest_call(c, api_address("gdi32", m->wmf ? "DeleteMetaFile" : "DeleteEnhMetaFile"), 1, &m->meta); img_free(m); return Ok; }
+G(CloneImage) { const Img *m = image(arg(c, 0)); NEED(m != NULL, arg(c, 1)); if (m->type == 2) { if (m->rec) return NotImpl; const u64 a[2] = { m->meta, 0 }; const u64 h = guest_call(c, api_address("gdi32", m->wmf ? "CopyMetaFileW" : "CopyEnhMetaFileW"), 2, a); Img *o = h ? malloc(sizeof *o) : NULL; if (!o) return NoMemory; *o = *m; o->meta = h; o->props = NULL; o->nprops = 0; *P(Img *, 1) = o; return Ok; } Img *o = img_convert(m, 0, 0, m->w, m->h, m->fmt); if (!o) return NoMemory; o->flags = m->flags; o->kind = m->kind; o->frame = m->frame; for (int i = 0; i < m->nprops; i++) prop_set(o, m->props[i].id, m->props[i].type, m->props[i].data, m->props[i].len); if (m->file && (o->file = malloc(m->filen))) memcpy(o->file, m->file, m->filen), o->filen = m->filen, o->frames = m->frames; *P(Img *, 1) = o; return Ok; }
+G(DisposeImage) { Img *m = image(arg(c, 0)); NEED(m != NULL); if (m->rec) { Gfx *g = m->gfx; rec_end(c, m); if (g) g->rec = NULL; } if (m->type == 2 && m->meta) guest_call(c, api_address("gdi32", m->wmf ? "DeleteMetaFile" : "DeleteEnhMetaFile"), 1, &m->meta); img_free(m); return Ok; }
 #define IM0 Img *m = image(arg(c, 0)); NEED(m != NULL)
 G(GetImageBounds) { IM0; NEED(arg(c, 1), arg(c, 2)); *P(RF, 1) = m->type == 2 ? (RF){ (float)m->bounds.l, (float)m->bounds.t, (float)m->w, (float)m->h } : whole(m); *P(i32, 2) = 2; return Ok; }
 G(GetImageDimension) { IM0; NEED(arg(c, 1), arg(c, 2)); *P(float, 1) = (float)m->w; *P(float, 2) = (float)m->h; return Ok; }
@@ -1155,7 +1173,10 @@ G(GetImageEncodersSize) { NEED(arg(c, 0), arg(c, 1)); *P(u32, 0) = ENCODERS; *P(
 G(GetImageDecoders) { if (U32(0) != DECODERS) return GenericError; return codec_list(U32(1), P(Codec, 2), false); }
 G(GetImageEncoders) { if (U32(0) != ENCODERS) return GenericError; return codec_list(U32(1), P(Codec, 2), true); }
 static u64 img_save(const Img *m, const Guid *id, const u8 *par, u8 **o, u64 *n) {
-    int kind = 0, q = 75; if (!m || !id) return BadParam; if (m->type != 1) return NotImpl; for (int i = 0; i < ENCODERS; i++) if (id->a == codecs[codec_nth(i, true)].id) kind = codecs[codec_nth(i, true)].kind; if (!kind) return UnknownFormat;
+    int kind = 0, q = 75; if (!m || !id) return BadParam; if (m->type == 2) { // metafile: vẽ ra ảnh rồi ghi ảnh đó
+        Img *t = m->meta ? img_new(MIN(m->w, 16384), MIN(m->h, 16384), F32ARGB, 0, NULL) : NULL; Gfx *g = t ? gfx_new(0, t) : NULL; const PF q3[3] = { { 0, 0 }, { t ? (float)t->w : 0, 0 }, { 0, t ? (float)t->h : 0 } }; u64 r = g ? meta_draw(g, m, q3) : NoMemory; if (g) state_drop(&g->s), free(g); if (!r) r = img_save(t, id, par, o, n); img_free(t); return r;
+    }
+    for (int i = 0; i < ENCODERS; i++) if (id->a == codecs[codec_nth(i, true)].id) kind = codecs[codec_nth(i, true)].kind; if (!kind) return UnknownFormat;
     if (par) { u32 k; memcpy(&k, par, 4); for (u32 i = 0; i < k && i < 16; i++) { const u8 *p = par + 8 + i * 32; u32 a, type; u64 v; memcpy(&a, p, 4); memcpy(&type, p + 20, 4); memcpy(&v, p + 24, 8); if (a == 0x1d5be4b5 && type == 4 && v) q = *(i32 *)v; } }
     u32 *t = malloc((size_t)m->w * (size_t)m->h * 4); if (!t) return NoMemory; for (int y = 0; y < m->h; y++) row_get(m->fmt, img_line(m, y), 0, m->w, m->pal, t + (size_t)y * (size_t)m->w);
     bool alpha = m->fmt & 0x40000; if (m->fmt & 0x10000) for (int i = 0; i < m->npal; i++) alpha |= m->pal[i] >> 24 != 255; if (kind == IMG_BMP || kind == IMG_JPEG) { if (kind == IMG_JPEG && alpha) for (i64 i = 0; i < (i64)m->w * m->h; i++) t[i] = premul(t[i]); } if (m->fmt == F32RGB && kind != IMG_JPEG && kind != IMG_GIF) alpha = true; // ảnh 32 bit không alpha ghi ra 32 bit, mọi điểm đều đục
@@ -1349,7 +1370,61 @@ static bool emf_box(Cpu *c, u64 h, u32 *head) { const u64 a[3] = { h, 100, (u64)
 G(CreateMetafileFromEmf) { NEED(arg(c, 0), arg(c, 2)); u32 h[25] = { 0 }; if (!emf_box(c, arg(c, 0), h)) return GenericError; const i32 *b = (i32 *)h + 2; return meta_wrap(arg(c, 0), U32(1), false, (Rect){ b[0], b[1], b[2] + 1, b[3] + 1 }, P(Img *, 2)); }
 G(CreateMetafileFromFile) { Img *m = NULL; u64 r = load_file(P(u16, 0), &m); if (!r && m->type != 2) { img_free(m); r = GenericError; } if (r == NoFile) r = GenericError; if (!r) *P(Img *, 1) = m; return r; }
 G(CreateMetafileFromStream) { Img *m = NULL; u64 r = load_stream(P(void, 0), &m); if (!r && m->type != 2) { img_free(m); r = GenericError; } if (!r) *P(Img *, 1) = m; return r; }
-G(GetHemfFromMetafile) { IM0; NEED(arg(c, 1)); if (m->type != 2 || m->wmf || !m->meta) return BadParam; *P(u64, 1) = m->meta; m->meta = 0; return Ok; }
+G(GetHemfFromMetafile) { IM0; NEED(arg(c, 1)); if (m->type != 2 || !m->meta) return BadParam; /* WMF: trả đúng tay cầm HMETAFILE như GDI+ */ *P(u64, 1) = m->meta; m->meta = 0; return Ok; }
+// Ghi metafile. Nội dung luôn là EMF thường (mỗi nét vẽ là một bản ghi ảnh có alpha), kể cả khi chương trình xin EMF+: máy đọc nào cũng phát được, chỉ là không còn từng hình riêng.
+static void rec_end(Cpu *c, Img *m) { // đóng tệp: thêm phần đầu và bản ghi cuối, nạp thành HENHMETAFILE, ghi ra tệp hoặc luồng nếu có
+    Rec *k = m->rec; if (!k) return; m->rec = NULL; m->gfx = NULL; enum { DW = 1920, DH = 960, MW = 508, MH = 254 }; // thiết bị giả 96 dpi, chia hết để không lệch tỉ lệ
+    const RF f = k->framed ? k->frame : k->drawn ? (RF){ (float)(k->box.l * 2540. / 96), (float)(k->box.t * 2540. / 96), (float)((k->box.r - k->box.l) * 2540. / 96), (float)((k->box.b - k->box.t) * 2540. / 96) } : (RF){ 0, 0, 0, 0 };
+    const u32 nd = k->desc ? (u32)wlen(k->desc) + 2 : 0, head = 108 + ((nd * 2 + 3) & ~3u), all = head + (u32)k->n + 20; u8 *b = calloc(1, all);
+    if (b) {
+        u32 h[27] = { 1, head, (u32)k->box.l, (u32)k->box.t, (u32)(k->box.r - 1), (u32)(k->box.b - 1), (u32)lroundf(f.x), (u32)lroundf(f.y), (u32)lroundf(f.x + f.w), (u32)lroundf(f.y + f.h), 0x464d4520, 0x10000, all, k->count + 2, 1, nd, nd ? 108 : 0, 0, DW, DH, MW, MH, 0, 0, 0, MW * 1000, MH * 1000 }; if (!k->drawn) h[2] = h[3] = 0, h[4] = h[5] = ~0u;
+        memcpy(b, h, 108); if (nd) memcpy(b + 108, k->desc, (size_t)(nd - 2) * 2); memcpy(b + head, k->p, k->n); const u32 eof[5] = { 14, 20, 0, 16, 20 }; memcpy(b + all - 20, eof, 20);
+        const u64 a[2] = { all, (u64)b }; m->meta = guest_call(c, api_address("gdi32", "SetEnhMetaFileBits"), 2, a); m->wmf = false;
+        m->bounds = (Rect){ (int)lroundf(f.x * 96 / 2540), (int)lroundf(f.y * 96 / 2540), (int)lroundf((f.x + f.w) * 96 / 2540), (int)lroundf((f.y + f.h) * 96 / 2540) }; m->w = MAX(m->bounds.r - m->bounds.l, 1); m->h = MAX(m->bounds.b - m->bounds.t, 1);
+        if (k->path) { const int fd = open(k->path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666); bool ok = fd >= 0; for (u32 at_ = 0; ok && at_ < all;) { const ssize_t z = write(fd, b + at_, all - at_); if (z <= 0) ok = false; else at_ += (u32)z; } if (fd >= 0) close(fd); if (!ok) fprintf(stderr, "vigil: không ghi được metafile %s\n", k->path); }
+        if (k->stream) { u32 put = 0; const u64 w[3] = { (u64)b, all, (u64)&put }; com_call((void *)k->stream, 4, 3, w); }
+        free(b);
+    }
+    if (k->stream) com_call((void *)k->stream, 2, 0, NULL);
+    free(k->p); free(k->path); free(k->desc); free(k);
+}
+static u64 rec_begin(Cpu *c, u64 hdc, u32 type, const RF *f, u32 unit, const u16 *desc, const u16 *path, u64 stream, Img **o) { // kiểu: 3 EMF, 4 chỉ EMF+, 5 cả hai; đơn vị khung: 2 điểm ảnh ... 6 mm, 7 là 0,01 mm
+    Rect dev = { 0, 0, 0, 0 }; if (!o || !hdc || type < 3 || type > 5 || (f && (unit < 2 || unit > 7)) || !gdi_dc_box(hdc, &dev)) return BadParam;
+    Img *m = NULL; Rec *k = zalloc(sizeof *k); if (!k || meta_wrap(0, true, false, dev, &m)) { free(k); return NoMemory; } k->type = (int)type; k->dev = dev; m->flags = 0x50003;
+    if (f && f->w > 0 && f->h > 0) { static const double hmm[8] = { [2] = 2540. / 96, 2540. / 72, 2540, 2540. / 300, 100, 1 }; const float u = (float)hmm[unit]; k->framed = true; k->frame = (RF){ f->x * u, f->y * u, f->w * u, f->h * u }; k->dev = (Rect){ (int)floorf(k->frame.x * 96 / 2540), (int)floorf(k->frame.y * 96 / 2540), (int)ceilf((k->frame.x + k->frame.w) * 96 / 2540), (int)ceilf((k->frame.y + k->frame.h) * 96 / 2540) }; }
+    if (desc && *desc && (k->desc = malloc(((size_t)wlen(desc) + 1) * 2))) memcpy(k->desc, desc, ((size_t)wlen(desc) + 1) * 2);
+    m->rec = k;
+    if (path) { char w[4096], h[4096]; w2a(path, -1, w, sizeof w); const int fd = path_host(w, h, sizeof h) ? open(h, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666) : -1; if (fd < 0) { free(k->desc); free(k); m->rec = NULL; img_free(m); return GenericError; } close(fd); k->path = strdup(h); } // tệp có ngay nhưng rỗng tới khi ghi xong
+    if (stream) com_call((void *)stream, 1, 0, NULL), k->stream = stream;
+    (void)c; *o = m; return Ok;
+}
+GI(RecordMetafile) { RF f = arg(c, 2) ? rect_at(arg(c, 2), 0, ints) : (RF){ 0, 0, 0, 0 }; return rec_begin(c, arg(c, 0), U32(1), arg(c, 2) ? &f : NULL, U32(3), P(u16, 4), NULL, 0, P(Img *, 5)); }
+GI(RecordMetafileFileName) { NEED(arg(c, 0)); RF f = arg(c, 3) ? rect_at(arg(c, 3), 0, ints) : (RF){ 0, 0, 0, 0 }; return rec_begin(c, arg(c, 1), U32(2), arg(c, 3) ? &f : NULL, U32(4), P(u16, 5), P(u16, 0), 0, P(Img *, 6)); }
+GI(RecordMetafileStream) { NEED(arg(c, 0)); RF f = arg(c, 3) ? rect_at(arg(c, 3), 0, ints) : (RF){ 0, 0, 0, 0 }; return rec_begin(c, arg(c, 1), U32(2), arg(c, 3) ? &f : NULL, U32(4), P(u16, 5), NULL, arg(c, 0), P(Img *, 6)); }
+static u64 meta_head(Cpu *c, const Img *m, u8 *o) { // MetafileHeader: kiểu, cỡ, bản, cờ EMF+, dpi, khung, phần đầu gốc, rồi ba số của EMF+
+    if (!m || m->type != 2 || !o) return BadParam; u32 h[35] = { 0 }; float dpi = 96; if (m->rec) { h[0] = (u32)m->rec->type; h[4] = h[5] = 0x42c00000; memcpy(o, h, 140); return Ok; }
+    const u64 a[3] = { m->meta, 0, 0 }; const u32 n = (u32)guest_call(c, api_address("gdi32", m->wmf ? "GetMetaFileBitsEx" : "GetEnhMetaFileBits"), 3, a); u8 *b = n >= (m->wmf ? 18u : 88u) ? malloc(n) : NULL; if (!b) return BadParam;
+    const u64 a2[3] = { m->meta, n, (u64)b }; guest_call(c, api_address("gdi32", m->wmf ? "GetMetaFileBitsEx" : "GetEnhMetaFileBits"), 3, a2); i32 r[4] = { m->bounds.l, m->bounds.t, m->bounds.r - m->bounds.l, m->bounds.b - m->bounds.t };
+    if (m->wmf) { u32 size; u16 ver; memcpy(&size, b + 6, 4); memcpy(&ver, b + 4, 2); h[0] = m->placed ? 2 : 1; h[1] = size * 2; h[2] = ver; dpi = m->placed ? m->dx : 0; if (!m->placed) memset(r, 0, sizeof r); memcpy(h + 10, b, 18); }
+    else {
+        i32 e[22]; memcpy(e, b, 88); h[0] = 3; h[1] = (u32)e[12]; h[2] = (u32)e[11]; memcpy(h + 10, e, 88); const double dx = e[20] ? e[18] * 25.4 / e[20] : 96, dy = e[21] ? e[19] * 25.4 / e[21] : 96; dpi = (float)dx;
+        r[0] = (i32)lround(e[6] * dx / 2540); r[1] = (i32)lround(e[7] * dy / 2540); r[2] = (i32)lround((e[8] - e[6]) * dx / 2540); r[3] = (i32)lround((e[9] - e[7]) * dy / 2540); const float fy = (float)dy; memcpy(h + 5, &fy, 4);
+        for (u32 at_ = (u32)e[1], k; at_ + 44 <= n && (memcpy(&k, b + at_ + 4, 4), k >= 8) && k <= n - at_; at_ += k) { u32 q[11]; memcpy(q, b + at_, 44); if (q[0] == 70 && q[3] == 0x2b464d45 && (q[4] & 0xffff) == 0x4001) { h[0] = q[4] >> 16 & 1 ? 5 : 4; h[2] = q[7]; h[3] = q[8]; h[32] = q[5]; h[33] = q[9]; h[34] = q[10]; break; } } // có phần đầu EMF+
+    }
+    memcpy(h + 4, &dpi, 4); if (m->wmf) h[5] = h[4]; memcpy(h + 6, r, 16); memcpy(o, h, 140); free(b); return Ok;
+}
+static void meta_off(Cpu *c, Img *m) { if (m && m->type == 2 && m->meta) guest_call(c, api_address("gdi32", m->wmf ? "DeleteMetaFile" : "DeleteEnhMetaFile"), 1, &m->meta); img_free(m); }
+static u64 head_of(Cpu *c, u64 r, Img *m, u8 *o) { if (r == NoFile) r = GenericError; if (!r) r = m->type == 2 ? meta_head(c, m, o) : GenericError; meta_off(c, m); return r; }
+G(GetMetafileHeaderFromMetafile) { return meta_head(c, image(arg(c, 0)), P(u8, 1)); }
+G(GetMetafileHeaderFromFile) { NEED(arg(c, 0), arg(c, 1)); Img *m = NULL; const u64 r = load_file(P(u16, 0), &m); return head_of(c, r, m, P(u8, 1)); }
+G(GetMetafileHeaderFromStream) { NEED(arg(c, 0), arg(c, 1)); Img *m = NULL; const u64 r = load_stream(P(void, 0), &m); return head_of(c, r, m, P(u8, 1)); }
+G(GetMetafileHeaderFromEmf) { NEED(arg(c, 0), arg(c, 1)); u32 h[25] = { 0 }; if (!emf_box(c, arg(c, 0), h) || h[0] != 1 || h[10] != 0x464d4520) return BadParam; Img m = { .type = 2, .meta = arg(c, 0) }; return meta_head(c, &m, P(u8, 1)); }
+static u64 wmf_img(Cpu *c, u64 h, const u8 *place, Img *m) { // place: phần đầu 22 byte của WMF "đặt được chỗ", NULL nếu không có
+    u8 b[18]; const u64 a[3] = { h, 18, (u64)b }; if (!h || guest_call(c, api_address("gdi32", "GetMetaFileBitsEx"), 3, a) < 18) return BadParam; i16 v[5] = { 0, 0, 100, 100, 96 }; if (place) memcpy(v, place + 6, 10);
+    m->tag = TAG_IMG; m->type = 2; m->wmf = true; m->placed = place != NULL; m->meta = h; m->bounds = (Rect){ v[0], v[1], v[2], v[3] }; m->dx = m->dy = v[4] > 0 ? v[4] : 96; m->w = MAX(v[2] - v[0], 1); m->h = MAX(v[3] - v[1], 1); m->fmt = F32RGB; m->frames = 1; m->flags = 0x50003; return Ok;
+}
+G(GetMetafileHeaderFromWmf) { NEED(arg(c, 0), arg(c, 2)); Img m = { 0 }; const u64 r = wmf_img(c, arg(c, 0), P(u8, 1), &m); return r ? r : meta_head(c, &m, P(u8, 2)); }
+G(CreateMetafileFromWmf) { NEED(arg(c, 0), arg(c, 3)); Img *m = zalloc(sizeof *m); if (!m) return NoMemory; const u64 r = wmf_img(c, arg(c, 0), P(u8, 2), m); if (r) { free(m); return r; } *P(Img *, 3) = m; return Ok; }
 G(EmfToWmfBits) { return 0; }
 G(TestControl) { return Ok; }
 // Bảng xuất của gdiplus.dll. N: hàm chưa làm, trả NotImplemented đúng kiểu GpStatus.
@@ -1540,14 +1615,14 @@ const Api api_gdiplus[] = {
     E(GdipWidenPath, WidenPath) E(GdipWindingModeOutline, WindingModeOutline) E(GdiplusNotificationHook, plusNotificationHook)
     E(GdiplusNotificationUnhook, plusNotificationUnhook) E(GdiplusShutdown, plusShutdown) E(GdiplusStartup, plusStartup)
     N(GdipBitmapApplyEffect) N(GdipBitmapCreateApplyEffect) N(GdipConvertToEmfPlus) N(GdipConvertToEmfPlusToFile) N(GdipConvertToEmfPlusToStream)
-    N(GdipCreateBitmapFromDirectDrawSurface) N(GdipCreateEffect) N(GdipCreateMetafileFromWmf) N(GdipCreateMetafileFromWmfFile) N(GdipDeleteEffect)
+    N(GdipCreateBitmapFromDirectDrawSurface) N(GdipCreateEffect) E(GdipCreateMetafileFromWmf, CreateMetafileFromWmf) N(GdipCreateMetafileFromWmfFile) N(GdipDeleteEffect)
     N(GdipEnumerateMetafileDestPoint) N(GdipEnumerateMetafileDestPointI) N(GdipEnumerateMetafileDestPoints) N(GdipEnumerateMetafileDestPointsI)
     N(GdipEnumerateMetafileDestRect) N(GdipEnumerateMetafileDestRectI) N(GdipEnumerateMetafileSrcRectDestPoint) N(GdipEnumerateMetafileSrcRectDestPointI)
     N(GdipEnumerateMetafileSrcRectDestPoints) N(GdipEnumerateMetafileSrcRectDestPointsI) N(GdipEnumerateMetafileSrcRectDestRect) N(GdipEnumerateMetafileSrcRectDestRectI)
     N(GdipFindFirstImageItem) N(GdipFindNextImageItem) N(GdipGetEffectParameterSize) N(GdipGetEffectParameters) N(GdipGetImageItemData)
-    N(GdipGetMetafileDownLevelRasterizationLimit) N(GdipGetMetafileHeaderFromEmf) N(GdipGetMetafileHeaderFromFile) N(GdipGetMetafileHeaderFromMetafile)
-    N(GdipGetMetafileHeaderFromStream) N(GdipGetMetafileHeaderFromWmf) N(GdipGetPathGradientPath) N(GdipPlayMetafileRecord) N(GdipPlayTSClientRecord) N(GdipRecordMetafile)
-    N(GdipRecordMetafileFileName) N(GdipRecordMetafileFileNameI) N(GdipRecordMetafileI) N(GdipRecordMetafileStream) N(GdipRecordMetafileStreamI) N(GdipSaveAdd)
+    N(GdipGetMetafileDownLevelRasterizationLimit) E(GdipGetMetafileHeaderFromEmf, GetMetafileHeaderFromEmf) E(GdipGetMetafileHeaderFromFile, GetMetafileHeaderFromFile) E(GdipGetMetafileHeaderFromMetafile, GetMetafileHeaderFromMetafile)
+    E(GdipGetMetafileHeaderFromStream, GetMetafileHeaderFromStream) E(GdipGetMetafileHeaderFromWmf, GetMetafileHeaderFromWmf) N(GdipGetPathGradientPath) N(GdipPlayMetafileRecord) N(GdipPlayTSClientRecord) E(GdipRecordMetafile, RecordMetafile)
+    E(GdipRecordMetafileFileName, RecordMetafileFileName) E(GdipRecordMetafileFileNameI, RecordMetafileFileNameI) E(GdipRecordMetafileI, RecordMetafileI) E(GdipRecordMetafileStream, RecordMetafileStream) E(GdipRecordMetafileStreamI, RecordMetafileStreamI) N(GdipSaveAdd)
     N(GdipSaveAddImage) N(GdipSetEffectParameters) N(GdipSetImageAttributesOutputChannelColorProfile) N(GdipSetMetafileDownLevelRasterizationLimit)
     N(GdipSetPathGradientPath)
 #undef N
