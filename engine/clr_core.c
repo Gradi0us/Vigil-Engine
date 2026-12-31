@@ -489,7 +489,7 @@ IC(ad_get) { String *k = A(String *, 1); char *n = str_c(k); Object *v = NULL; c
 IC(ad_set) { String *volatile k = A(String *, 1); Object *volatile v = A(Object *, 2); i32 i = data_at(k); if (i < 0) { const i32 n = dom_data ? dom_data->len : 0; Array *x = arr_new(t, K.a_object, n + 2); if (n) memcpy(x->data, dom_data->data, 8 * (size_t)n); if (!dom_data) gc_root(&dom_data); dom_data = x; i = n; ARR(x, String *)[i] = k; } ARR(dom_data, Object *)[i + 1] = v; }
 IC(ad_guid) { RET(String *, A(String *, 0)); }
 static bool raise_event(ClrThread *t, const char *field, Object *arg) { Object *d = FLD(domain, fld_off(K.appdomain, field), Object *); if (!d) return false; cls_members(d->cls); Object *x = clr_invoke_catch(t, d->cls->invoke, (u64[]){ (u64)d, (u64)domain, (u64)arg }, NULL); (void)x; return true; }
-void clr_exit(ClrThread *t, u32 code) {
+void clr_exit(ClrThread *t, u32 code) { clr_jit_report();
     if (!exiting) { exiting = true; exit_code = (i32)code; Class *c = cls_get("System", "EventArgs"); cls_init(t, c); raise_event(t, "ProcessExit", *(Object **)static_addr(t, cls_field(c, "Empty"))); code = (u32)exit_code; }
     fflush(stdout); process_exit(code);
 }

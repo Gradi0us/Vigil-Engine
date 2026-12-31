@@ -26,8 +26,9 @@ typedef struct Ctx {
 typedef struct { u32 ins; Ctx *cx; u32 il; i32 table; } Fix;
 typedef struct Tr {
     ClrThread *t; Method *m; Ins *code; u32 *ilm; u32 n, cap; Ent st[1024]; u32 sp; i32 top, max; u32 blk;
-    Fix *fix; u32 nfix, cfix; Ctx *cx; u32 il; bool fail, abort_inline; int depth; u32 inl_total;
+    Fix *fix; u32 nfix, cfix; Ctx *cx; u32 il; bool fail, abort_inline; int depth; u32 inl_total; JNote *jn; u32 njn, cjn;
 } Tr;
+static void note(Tr *t, i32 off, u32 size) { if (!clr_jit_on) return; for (u32 i = t->njn; i-- > 0 && i + 32 > t->njn;) if (t->jn[i].off == off && t->jn[i].size == size) return; if (t->njn == t->cjn) { t->cjn = t->cjn * 2 + 16; t->jn = realloc(t->jn, t->cjn * sizeof *t->jn); } t->jn[t->njn++] = (JNote){ off, size }; }
 
 static u32 emit(Tr *t, int op, i32 d, i32 a, i32 b, void *p) {
     if (t->n == t->cap) { t->cap = t->cap ? t->cap * 2 : 128; t->code = realloc(t->code, t->cap * sizeof *t->code); t->ilm = realloc(t->ilm, t->cap * 4); }
@@ -126,10 +127,10 @@ static void find_leaders(Ctx *cx) {
     const u8 *il = cx->il;
     for (u32 i = 0; i < cx->size;) {
         const u8 o = il[i]; const u32 n = il_len(il + i), next = i + n;
-        if ((o >= 0x2b && o <= 0x37) || o == 0xde) { const u32 to = next + (u32)(i32)(i8)il[i + 1]; if (to < cx->size) cx->lead[to] = 1; if (next < cx->size) cx->lead[next] = 1; }
-        else if ((o >= 0x38 && o <= 0x44) || o == 0xdd) { const u32 to = next + R32(il + i + 1); if (to < cx->size) cx->lead[to] = 1; if (next < cx->size) cx->lead[next] = 1; }
-        else if (o == 0x45) { const u32 k = R32(il + i + 1); for (u32 q = 0; q < k; q++) { const u32 to = next + R32(il + i + 5 + 4 * q); if (to < cx->size) cx->lead[to] = 1; } if (next < cx->size) cx->lead[next] = 1; }
-        else if (o == 0x2a || o == 0x7a || o == 0xdc || (o == 0xfe && (il[i + 1] == 0x1a || il[i + 1] == 0x11))) { if (next < cx->size) cx->lead[next] = 1; }
+        if ((o >= 0x2b && o <= 0x37) || o == 0xde) { const u32 to = next + (u32)(i32)(i8)il[i + 1]; if (to < cx->size) cx->lead[to] = to <= i && o != 0xde ? 2 : cx->lead[to] ? cx->lead[to] : 1; if (next < cx->size && !cx->lead[next]) cx->lead[next] = 1; }
+        else if ((o >= 0x38 && o <= 0x44) || o == 0xdd) { const u32 to = next + R32(il + i + 1); if (to < cx->size) cx->lead[to] = to <= i && o != 0xdd ? 2 : cx->lead[to] ? cx->lead[to] : 1; if (next < cx->size && !cx->lead[next]) cx->lead[next] = 1; }
+        else if (o == 0x45) { const u32 k = R32(il + i + 1); for (u32 q = 0; q < k; q++) { const u32 to = next + R32(il + i + 5 + 4 * q); if (to < cx->size && !cx->lead[to]) cx->lead[to] = 1; } if (next < cx->size && !cx->lead[next]) cx->lead[next] = 1; }
+        else if (o == 0x2a || o == 0x7a || o == 0xdc || (o == 0xfe && (il[i + 1] == 0x1a || il[i + 1] == 0x11))) { if (next < cx->size && !cx->lead[next]) cx->lead[next] = 1; }
         i = next;
     }
 }
@@ -176,7 +177,7 @@ static void store_slot(Tr *t, Class *c, i32 off, Ent *v) { // ghi vào khung, đ
 }
 static void store_mem(Tr *t, Class *c, Ent *p, i32 off, Ent *v) {
     cls_layout(c);
-    if (p->k == E_ADDR) { store_slot(t, c, p->off + off, v); return; }
+    if (p->k == E_ADDR) { if (c->vsize < 8) note(t, p->off + off, 0); store_slot(t, c, p->off + off, v); return; }
     coerce(t, v, c); flush_vol(t);
     if (p->k == E_C8 && p->imm) { emit(t, op_sts[c->st], 0, src(t, v), (i32)c->vsize, PU(p->imm + off)); return; }
     const i32 a = src(t, p), b = src(t, v);
@@ -471,7 +472,7 @@ static void do_newobj(Tr *t, Method *m) {
         // giá trị phải nằm ngoài vùng tham số cho tới khi ctor xong
         const i32 tmp = end; t->top = tmp + vs; if (t->top > t->max) t->max = t->top;
         emit(t, vs == 8 ? OP_ZERO8 : OP_ZERO, tmp, 0, vs, NULL);
-        Ent a2[261]; a2[0] = (Ent){ .k = E_ADDR, .v = V_I8, .off = tmp, .home = t->top, .size = 8, .ins = -1 }; t->top += 8; memcpy(a2 + 1, args, n * sizeof *args); if (t->top > t->max) t->max = t->top;
+        note(t, tmp, (u32)vs); Ent a2[261]; a2[0] = (Ent){ .k = E_ADDR, .v = V_I8, .off = tmp, .home = t->top, .size = 8, .ins = -1 }; t->top += 8; memcpy(a2 + 1, args, n * sizeof *args); if (t->top > t->max) t->max = t->top;
         const u32 n0 = t->n; const i32 top1 = t->top;
         bool done = false;
         if (!m->is_open && inline_state(m) == 1 && n < 15) { done = try_inline(t, m, a2, n + 1, t->top, NULL); if (!done) { t->n = n0; } t->top = top1; }
@@ -613,6 +614,7 @@ static __attribute__((noinline)) bool translate_body(Tr *t, Ctx *cx, Body *body)
         }
         if (dead) { cx->at[i] = t->n; i = next; continue; }
         cx->at[i] = t->n;
+        if (cx->lead[i] == 2 && clr_jit_on) { emit(t, OP_HOT, 0, (i32)(400 / clr_jit_div), 0, NULL); t->blk = t->n; } // đầu vòng lặp
         if (o == 0xfe) o = 0x100 + p[1];
         switch (o) {
         case 0x00: break;
@@ -623,11 +625,11 @@ static __attribute__((noinline)) bool translate_body(Tr *t, Ctx *cx, Body *body)
             else load_var(t, &cx->av[k]);
             break;
         }
-        case 0x0f: case 0x10a: { const u32 k = o == 0x0f ? p[1] : R16(p + 2); if (k >= cx->nargs) goto invalid; Ent *e = push_raw(t, E_ADDR, V_I8, cls_byref(cx->av[k].c), 8); e->off = cx->av[k].off; break; }
+        case 0x0f: case 0x10a: { const u32 k = o == 0x0f ? p[1] : R16(p + 2); if (k >= cx->nargs) goto invalid; Ent *e = push_raw(t, E_ADDR, V_I8, cls_byref(cx->av[k].c), 8); e->off = cx->av[k].off; note(t, e->off, (u32)slot_size(cx->av[k].c)); break; }
         case 0x10: case 0x10b: { const u32 k = o == 0x10 ? p[1] : R16(p + 2); if (k >= cx->nargs) goto invalid; Ent e = pop(t); store_var(t, &cx->av[k], &e); break; }
         case 0x06: case 0x07: case 0x08: case 0x09: case 0x11: case 0x10c: { const u32 k = o < 0x0a ? o - 6 : o == 0x11 ? p[1] : R16(p + 2); if (k >= cx->nloc) goto invalid; load_var(t, &cx->loc[k]); break; }
         case 0x0a: case 0x0b: case 0x0c: case 0x0d: case 0x13: case 0x10e: { const u32 k = o < 0x0e ? o - 0x0a : o == 0x13 ? p[1] : R16(p + 2); if (k >= cx->nloc) goto invalid; Ent e = pop(t); store_var(t, &cx->loc[k], &e); break; }
-        case 0x12: case 0x10d: { const u32 k = o == 0x12 ? p[1] : R16(p + 2); if (k >= cx->nloc) goto invalid; Ent *e = push_raw(t, E_ADDR, V_I8, cls_byref(cx->loc[k].c), 8); e->off = cx->loc[k].off; break; }
+        case 0x12: case 0x10d: { const u32 k = o == 0x12 ? p[1] : R16(p + 2); if (k >= cx->nloc) goto invalid; Ent *e = push_raw(t, E_ADDR, V_I8, cls_byref(cx->loc[k].c), 8); e->off = cx->loc[k].off; note(t, e->off, (u32)slot_size(cx->loc[k].c)); break; }
         case 0x14: push_c8(t, 0, V_REF, NULL); break;
         case 0x15: case 0x16: case 0x17: case 0x18: case 0x19: case 0x1a: case 0x1b: case 0x1c: case 0x1d: case 0x1e: push_c4(t, (i32)o - 0x16); break;
         case 0x1f: push_c4(t, (i8)p[1]); break;
@@ -869,6 +871,7 @@ bool clr_translate(ClrThread *th, Method *m) {
         }
         if (t->top > t->max) t->max = t->top;
     }
+    if (clr_jit_on) emit(t, OP_HOT, 0, (i32)(60 / clr_jit_div), 0, NULL);
     if (m->iflags & MI_SYNC) emit(t, OP_SYNCENTER, 0, 0, 0, m);
     find_leaders(&cx);
     if (!t->fail && b.neh) { // ô ngăn xếp lúc vào handler: đối tượng ngoại lệ ở ô nhà đầu tiên; vị trí đó chỉ biết sau khi xếp biến cục bộ
@@ -890,9 +893,10 @@ bool clr_translate(ClrThread *th, Method *m) {
         m->ilmap = perm((t->n + 1) * 4); memcpy(m->ilmap, t->ilm, t->n * 4);
         if (cx.ncl) { m->cl = perm(cx.ncl * sizeof *m->cl); m->ncl = cx.ncl; for (u32 i = 0; i < cx.ncl; i++) { Clause *c = &m->cl[i]; *c = cx.cl[i]; c->from = cx.at[c->from]; c->to = c->to >= b.size ? t->n : cx.at[c->to]; c->handler = cx.at[c->handler]; c->hend = c->hend >= b.size ? t->n : cx.at[c->hend]; if (c->kind == 1) c->filter = cx.at[c->filter]; } }
         m->frame = (u32)t->max; m->nins = t->n;
+        if (t->njn) { m->jn = perm(t->njn * sizeof *m->jn); memcpy(m->jn, t->jn, t->njn * sizeof *m->jn); m->njn = t->njn; }
         __atomic_store_n(&m->ins, code, __ATOMIC_RELEASE);
     } else if (!clr_pending_type_error()) clr_type_error("System", "InvalidProgramException", "Common Language Runtime detected an invalid program.");
-    free(cx.cl); ctx_free(&cx); free(t->code); free(t->ilm); free(t->fix); free(t);
+    free(cx.cl); ctx_free(&cx); free(t->code); free(t->ilm); free(t->fix); free(t->jn); free(t);
     UNLOCK();
     return ok;
 }

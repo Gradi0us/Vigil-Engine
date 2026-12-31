@@ -5,6 +5,7 @@
 //   clr_gc.c      heap: đánh dấu và quét, không dời đối tượng
 //   clr_trans.c   IL -> mã trong (Ins)
 //   clr_exec.c    vòng chạy, ngoại lệ, gọi hàm từ C
+//   clr_jit.c     mã trong -> lệnh ARM64 cho phương thức chạy nhiều
 //   clr_core.c    khởi động, chuỗi, mảng, khoá, luồng
 //   clr_ic_*.c    các hàm mà mscorlib gọi vào bộ chạy (InternalCall)
 //   clr_native.c  P/Invoke, delegate thành con trỏ hàm
@@ -121,6 +122,7 @@ struct Class {
     const u8 *fnsig; Image *fnim;
     Method *ctor0; u8 *alloc_info;
 };
+typedef struct { i32 off; u32 size; } JNote;                // size > 0: biến có thể bị trỏ tới; 0: ô có trường nhỏ hơn 8 byte bị ghi riêng
 struct Ins { u32 h; i32 d, a, b; union { void *p; i64 i; double r; u64 u; float f; }; };
 _Static_assert(sizeof(Ins) == 24, "Ins");
 typedef struct { u32 from, to, handler, hend, filter; u8 kind; i32 slot, xoff; Class *cls; } Clause; // kind: 0 catch, 1 filter, 2 finally, 4 fault. slot: chỗ cất riêng trong khung
@@ -142,6 +144,7 @@ struct Method {
     const u8 *body;                      // thân của DynamicMethod
     Object *refl; Class *refl_of;        // MethodInfo đã tạo
     u32 rsize;                           // cỡ giá trị trả về, làm tròn 8
+    void *jcode; u32 *jorig, *jent; u32 hot; u8 jbad; u32 njn; JNote *jn; // mã máy, xem clr_jit.c: op gốc và cửa vào theo từng Ins
 };
 enum { F_STATIC = 0x10, F_LITERAL = 0x40, M_STATIC = 0x10, M_FINAL = 0x20, M_VIRTUAL = 0x40, M_NEWSLOT = 0x100, M_ABSTRACT = 0x400, M_SPECIAL = 0x800, M_PINVOKE = 0x2000, MI_RUNTIME = 3, MI_ICALL = 0x1000, MI_SYNC = 0x20, MI_NOINLINE = 8 };
 
@@ -195,7 +198,7 @@ void *perm(size_t n);                                    // bộ nhớ sống m�
 char *perm_str(const char *s);
 
 // ---- khung chạy và luồng ----
-typedef struct Frame { Method *m; Ins *ip; u8 *fp; u8 *asp; } Frame;
+typedef struct Frame { Method *m; Ins *ip; u8 *fp; u8 *asp; void *nret; } Frame; // nret: chỗ mã máy quay lại sau lời gọi đang chạy; NULL: vòng thông dịch gọi
 typedef struct Act { sigjmp_buf jb; struct Act *prev; Frame *base; Cpu *cpu_saved; CallFrame *gframes; u64 r[16], rip; u32 in_api, catch_all; Object *exc; } Act;
 enum { NSC = 40 };
 typedef struct { u8 *cur, *end; void *block; } Cache;
@@ -232,6 +235,7 @@ extern ClrThread *clr_threads; extern pthread_mutex_t threads_lock;
 void clr_interp(ClrThread *t, Frame *base);              // chạy tới khi khung `base` trả về
 bool clr_translate(ClrThread *t, Method *m);             // dịch m; ném ngoại lệ nếu hỏng
 void clr_prepare(ClrThread *t, Method *m);
+extern bool clr_jit_on, clr_jit_prof; extern u32 clr_jit_div; void clr_jit_report(void); void clr_jit_count(Method *m, const Ins *ip, bool raw); void clr_jit_init(void); bool clr_jit_compile(Method *m); void *clr_jit_entry(const Method *m, const Ins *ip); u64 clr_jit_go(ClrThread *t, Frame *fr, u8 *fp, void *code);
 void clr_invoke(ClrThread *t, Method *m, const u64 *args, void *ret);        // args: đúng bố cục khung (mỗi tham số bội số 8 byte)
 Object *clr_invoke_catch(ClrThread *t, Method *m, const u64 *args, void *ret); // trả về ngoại lệ, NULL nếu êm
 Object *clr_invoke_obj(ClrThread *t, Method *m, Object *self_, Object **argv, int n, Object **exc); // kiểu MethodInfo.Invoke: tham số đóng hộp

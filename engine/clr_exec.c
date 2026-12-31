@@ -20,11 +20,11 @@ static u64 d2u8(double v) { return v < 9223372036854775808.0 ? (u64)d2i8(v) : (u
 static __attribute__((noinline, cold, noreturn)) void throw_div(ClrThread *t) { clr_throw_new(t, "System", "DivideByZeroException", NULL); }
 static __attribute__((noinline, cold, noreturn)) void throw_ovf(ClrThread *t) { clr_throw_new(t, "System", "OverflowException", NULL); }
 static __attribute__((noinline, cold, noreturn)) void throw_atm(ClrThread *t) { clr_throw_new(t, "System", "ArrayTypeMismatchException", NULL); }
-static __attribute__((noinline, cold, noreturn)) void overflow(ClrThread *t) {
+extern _Noreturn void overflow(ClrThread *t); __attribute__((noinline, cold, noreturn)) void overflow(ClrThread *t) {
     fflush(stdout); fprintf(stderr, "\nProcess is terminated due to StackOverflowException.\n"); if (clr_trace) for (int i = 0; i < 20 && t->fr - i > t->frames; i++) fprintf(stderr, "  %s.%s\n", t->fr[-i].m->cls ? t->fr[-i].m->cls->name : "", t->fr[-i].m->name);
     process_exit(0xC00000FD);
 }
-static __attribute__((noinline)) u64 conv_ovf(ClrThread *t, u64 raw, int code) { // code: đích | không dấu << 8 | nguồn << 9 (0: i4, 1: i8, 2: r8)
+extern u64 conv_ovf(ClrThread *t, u64 raw, int code); __attribute__((noinline)) u64 conv_ovf(ClrThread *t, u64 raw, int code) { // code: đích | không dấu << 8 | nguồn << 9 (0: i4, 1: i8, 2: r8)
     const int to = code & 0xff, from = code >> 9; const bool un = code >> 8 & 1; i64 v; bool big = false; // big: giá trị không dấu vượt i64
     if (from == 2) {
         double d; memcpy(&d, &raw, 8);
@@ -131,7 +131,7 @@ static inline void zero_area(u8 *p, u32 n) { u64 *q = (u64 *)p; for (u32 i = 0; 
 #define NEXT do { ip++; goto *(base_label + (i32)ip->h); } while (0)
 #define GO goto *(base_label + (i32)ip->h)
 #define SAVE (fr->ip = ip)
-#define ENTER(M, N) do { Method *m_ = (M); u8 *n_ = (N); SAVE; \
+#define ENTER(M, N) do { Method *m_ = (M); u8 *n_ = (N); SAVE; fr->nret = NULL; \
     if (unlikely(!m_->ins)) clr_prepare(t, m_); \
     if (unlikely(n_ + m_->frame > send || fr + 2 >= fend)) overflow(t); \
     fr[1].m = m_; fr[1].fp = n_; fr[1].asp = fr->asp; fr++; atomic_signal_fence(memory_order_release); t->fr = fr; fp = n_; ip = m_->ins; \
@@ -270,7 +270,7 @@ void clr_interp(ClrThread *t, Frame *unused) {
     OP(CAST): { Object *const o = S(Object *, ip->a); if (o) { CastCache *const k = ip->p; Class *const c = o->cls; if (c != k->to && c != atomic_load_explicit(&k->yes, memory_order_relaxed) && !cast_slow(k, c)) { SAVE; if (!cls_is_com(c) || !com_has(t, o, k->to)) throw_cast(t, c, k->to); } } S(Object *, ip->d) = o; NEXT; }
     OP(ISINST): { Object *o = S(Object *, ip->a); if (o) { CastCache *const k = ip->p; Class *const c = o->cls; if (c != k->to && c != atomic_load_explicit(&k->yes, memory_order_relaxed) && !cast_slow(k, c)) { SAVE; if (!cls_is_com(c) || !com_has(t, o, k->to)) o = NULL; } } S(Object *, ip->d) = o; NEXT; }
     OP(LDFTNV): { Object *const o = S(Object *, ip->a); if (unlikely(!o)) goto nre; SAVE; Method *m = vt_find(o->cls, ip->p); if (!m) bad_call(t, ip->p); S(Method *, ip->d) = m; NEXT; }
-    OP(CINIT): { Class *const c = ip->p; if (atomic_load_explicit(&c->init, memory_order_acquire) != 2) { SAVE; cls_init(t, c); } if (atomic_load_explicit(&c->init, memory_order_acquire) == 2) __atomic_store_n(&ip->h, table[OP_NOP], __ATOMIC_RELAXED); NEXT; }
+    OP(CINIT): { Class *const c = ip->p; if (atomic_load_explicit(&c->init, memory_order_acquire) != 2) { SAVE; cls_init(t, c); } if (atomic_load_explicit(&c->init, memory_order_acquire) == 2 && !fr->m->jcode) __atomic_store_n(&ip->h, table[OP_NOP], __ATOMIC_RELAXED); NEXT; }
     OP(ZEROM): { BASE(p) memset(p, 0, (u32)ip->b); NEXT; }
     OP(CPBLK): { const u32 n = S(u32, ip->d); u8 *const x = S(u8 *, ip->a), *const y = S(u8 *, ip->b); if (n) { if (!x || !y) goto nre; memmove(x, y, n); } NEXT; }
     OP(INITBLK): { const u32 n = S(u32, ip->d); u8 *const x = S(u8 *, ip->a); if (n) { if (!x) goto nre; memset(x, S(u8, ip->b), n); } NEXT; }
@@ -293,6 +293,12 @@ void clr_interp(ClrThread *t, Frame *unused) {
     OP(MIN4): { const i32 x = S(i32, ip->a), y = S(i32, ip->b); S(i32, ip->d) = x < y ? x : y; NEXT; } OP(MAX4): { const i32 x = S(i32, ip->a), y = S(i32, ip->b); S(i32, ip->d) = x > y ? x : y; NEXT; }
     OP(FLOORD): S(double, ip->d) = floor(S(double, ip->a)); NEXT; OP(CEILD): S(double, ip->d) = ceil(S(double, ip->a)); NEXT;
     OP(HASHOBJ): OP(REFEQ): OP(MEMCLS): OP(LDFE4): OP(LDFE8): OP(INCBR): OP(LISTGET): NEXT;
+    OP(HOT): { Method *const m = fr->m; if (unlikely(++m->hot >= (u32)ip->a) && !m->jbad) { LOCKED(); const bool ok = clr_jit_compile(m); UNLOCK(); if (ok) GO; } NEXT; }
+    OP(JIT): { // chạy mã máy tới khi nó nhường: bit 0 = 1 là chạy bản gốc của Ins đó
+        u64 r = clr_jit_go(t, fr, fp, clr_jit_entry(fr->m, ip)); fr = t->fr; fp = fr->fp; ip = (Ins *)(r & ~1ull);
+        if (unlikely(atomic_load_explicit(&t->park_req, memory_order_relaxed))) { extern void gc_park_now(ClrThread *); gc_park_now(t); }
+        if (unlikely(clr_jit_prof)) clr_jit_count(fr->m, ip, r & 1);
+        if (r & 1) goto *(base_label + (i32)fr->m->jorig[ip - fr->m->ins]); GO; }
     OP(XADD4): { BASE(p) S(u32, ip->d) = __atomic_add_fetch((u32 *)p, S(u32, ip->b), __ATOMIC_SEQ_CST); NEXT; } OP(XADD8): { BASE(p) S(u64, ip->d) = __atomic_add_fetch((u64 *)p, S(u64, ip->b), __ATOMIC_SEQ_CST); NEXT; }
     OP(XCHG4): { BASE(p) S(u32, ip->d) = __atomic_exchange_n((u32 *)p, S(u32, ip->b), __ATOMIC_SEQ_CST); NEXT; } OP(XCHG8): { BASE(p) S(u64, ip->d) = __atomic_exchange_n((u64 *)p, S(u64, ip->b), __ATOMIC_SEQ_CST); NEXT; }
     OP(CMPXCHG4): { BASE(p) u32 e = S(u32, (i32)ip->i); __atomic_compare_exchange_n((u32 *)p, &e, S(u32, ip->b), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); S(u32, ip->d) = e; NEXT; }
@@ -303,7 +309,7 @@ oor: SAVE; throw_oor(t);
     L_EXIT: SAVE; return;
 }
 void exec_setup(void) {
-    clr_interp(NULL, NULL);
+    clr_interp(NULL, NULL); clr_jit_init();
     entry_code[0].h = op_table[OP_NOP]; entry_code[1].h = op_table[OP_COUNT]; entry_method.ins = entry_code; entry_method.frame = 64; entry_method.name = ""; entry_method.nins = 2;
 }
 
@@ -317,13 +323,13 @@ static __attribute__((noinline)) Object *invoke(ClrThread *t, Method *m, const u
     Frame *const f = was ? was + 1 : t->frames + 1;
     if (base + m->argsize + m->rsize + 65536 > t->stack_end || f + 4 >= t->frames_end) overflow(t);
     memcpy(base, args, m->argsize);
-    *f = (Frame){ &entry_method, entry_code, base, was ? was->asp : t->asp0 }; k.base = f;
+    *f = (Frame){ &entry_method, entry_code, base, was ? was->asp : t->asp0, NULL }; k.base = f;
     t->act = &k; t->fr = f;
     if (!sigsetjmp(k.jb, 0)) {
         // khung giả bao cả vùng tham số trong lúc dịch
         if (!m->ins) { Method tmp = entry_method; tmp.frame = m->argsize + 64; f->m = &tmp; clr_prepare(t, m); f->m = &entry_method; }
         if (m->cls->has_cctor && !m->cls->before_field_init) cls_init(t, m->cls);
-        f[1] = (Frame){ m, m->ins, base, f->asp }; t->fr = f + 1; if (base + m->frame > t->stack_end) overflow(t);
+        f[1] = (Frame){ m, m->ins, base, f->asp, NULL }; t->fr = f + 1; if (base + m->frame > t->stack_end) overflow(t);
         if (m->zsize) memset(base + m->zoff, 0, m->zsize);
     } else { act_restore(t, &k); if (k.exc) { t->act = k.prev; t->fr = was; return k.exc; } }
     clr_interp(t, f);
@@ -344,9 +350,9 @@ static _Noreturn void land(ClrThread *t, Frame *f, Object *caught) { // chạy t
 static __attribute__((noinline)) bool run_filter(ClrThread *t, Frame *f, const Clause *c, Object *exc) { // trên bản sao của khung f, đặt trên đỉnh ngăn xếp
     Act k; Frame *const was = t->fr; act_begin(t, &k); k.catch_all = 1; Method *m = f->m; const u32 n = m->frame;
     u8 *base = (u8 *)(((u64)(was->fp + was->m->frame) + 15) & ~15ull); Frame *g = was + 1; if (base + 2 * n + 65536 > t->stack_end) return false;
-    *g = (Frame){ &entry_method, entry_code, base, was->asp }; k.base = g; bool yes = false; u8 *copy = base + 64;
+    *g = (Frame){ &entry_method, entry_code, base, was->asp, NULL }; k.base = g; bool yes = false; u8 *copy = base + 64;
     memcpy(copy, f->fp, n); *(Object **)(copy + c->xoff) = exc;
-    g[1] = (Frame){ m, m->ins + c->filter, copy, g->asp }; t->act = &k; t->fr = g + 1;
+    g[1] = (Frame){ m, m->ins + c->filter, copy, g->asp, NULL }; t->act = &k; t->fr = g + 1;
     if (!sigsetjmp(k.jb, 0)) goto go;
     act_restore(t, &k); if (k.exc) goto out;
 go: clr_interp(t, g); yes = *(u32 *)base != 0; memcpy(f->fp, copy, n);
