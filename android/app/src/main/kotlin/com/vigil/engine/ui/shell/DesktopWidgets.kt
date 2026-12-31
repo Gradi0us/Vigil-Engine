@@ -55,7 +55,7 @@ internal class DesktopIcons(private val a: DesktopActivity) : ViewGroup(a),
             addView(image, 1, 1)
             addView(title, -1, -2)
             interactive(title.text)
-            setOnClickListener { a.run(game) }
+            setOnClickListener { a.run(game, origin = image.iconBounds(a.apps.root)) }
             setOnLongClickListener { a.apps.popup(it, a.apps.programMenu(game)); true }
         }
 

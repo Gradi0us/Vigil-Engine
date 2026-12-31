@@ -27,7 +27,7 @@ internal class AppRegistry(val a: DesktopActivity, val root: FrameLayout) :
     private val windows = BackdropSource(a)
     val behind = StackBackdrop(a.paper.behind, windows)
     val dock = Dock(a, this)
-    val wm = WindowManager(windows, a.paper.behind, dock::anchor)
+    val wm = WindowManager(windows, a.paper.behind, dock.anchors)
     private val library = LibraryApp(a)
     private val files = FilesApp(a)
     private val launcher = AppsApp(a)
@@ -139,10 +139,10 @@ internal class AppRegistry(val a: DesktopActivity, val root: FrameLayout) :
         if (active is DesktopApp) active.capture()?.let { place.mark = it }
         else if (active == null) place.mark = null
     }
-    fun open(id: String) {
+    fun open(id: String, origin: RectF? = null) {
         if (dock.pinned) dock.unpin()
         val app = own.firstOrNull { it.id == id } ?: return
-        if (wm.list.any { it.id == id }) wm.restore(id) else wm.open(app, dock.anchor(id))
+        if (wm.list.any { it.id == id }) wm.restore(id) else wm.open(app, origin ?: dock.anchor(id))
     }
     fun openFiles(folder: File) {
         files.navigate(folder)
@@ -241,7 +241,7 @@ internal class AppRegistry(val a: DesktopActivity, val root: FrameLayout) :
         }
         a.screen.releaseHardware()
         wm.overview(guests.wins.map { w ->
-            GuestCard(w.title, guests.area(w), guests.picture(w) ?: guests.look(w),
+            GuestCard(w.title, if (w.small) dock.anchor(w.id) ?: guests.area(w) else guests.area(w), guests.picture(w) ?: guests.look(w),
                 { guests.raise(w) }, { guests.close(w) })
         })
     }

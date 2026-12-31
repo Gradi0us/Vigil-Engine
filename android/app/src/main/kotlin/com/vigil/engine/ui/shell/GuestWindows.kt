@@ -49,7 +49,11 @@ internal class GuestWindows(private val a: DesktopActivity, box: FrameLayout) {
     @Volatile private var watchTurn = 0
     @Volatile private var watching = false
     @Volatile private var dead = false
-    private var pending: Pair<Program, Program>? = null
+    private var pending: Triple<Program, Program, RectF?>? = null
+    private val opening = mutableSetOf<Int>()
+    private val origins = mutableMapOf<Int, RectF>()
+    val restoring = mutableSetOf<Int>()
+    private val anchors get() = a.apps.dock.anchors
     private var starting = 0
     private val owners = mutableMapOf<Int, Program>()
     private val waiting = mutableMapOf<Int, Runnable>()
@@ -88,13 +92,13 @@ internal class GuestWindows(private val a: DesktopActivity, box: FrameLayout) {
     fun owner(w: Win) = owners[w.pid]
     fun picture(w: Win) = previews[w.h]
     fun cancelPending() { pending = null }
-    fun launch(ready: Program, original: Program) {
+    fun launch(ready: Program, original: Program, origin: RectF?) {
         if (!a.open) {
             if (pending != null) {
                 a.toast(t("Đang mở cửa sổ", "Opening a window"))
                 return
             }
-            pending = ready to original
+            pending = Triple(ready, original, origin)
             screen.visibility = View.VISIBLE
             return
         }
@@ -107,6 +111,7 @@ internal class GuestWindows(private val a: DesktopActivity, box: FrameLayout) {
             return
         }
         owners[pid] = original
+        if (origin != null) origins[pid] = origin
         // Không giữ mặt vẽ vô hạn nếu tiến trình không tạo cửa sổ.
         Engine.deskDo(pid, HOLD, 0, 0, 0, 0)
         val timeout = Runnable { free(pid); a.apps.changed() }
@@ -118,13 +123,15 @@ internal class GuestWindows(private val a: DesktopActivity, box: FrameLayout) {
     }
 
     private fun free(pid: Int) {
+        opening.remove(pid)
+        origins.remove(pid)
         val timer = waiting.remove(pid) ?: return
         layer.removeCallbacks(timer)
         Engine.deskDo(pid, FREE, 0, 0, 0, 0)
     }
 
     fun connected() {
-        pending?.let { pending = null; launch(it.first, it.second) }
+        pending?.let { pending = null; launch(it.first, it.second, it.third) }
         thread(name = "vigil-cua-so", isDaemon = true) {
             var seen = -1
             var turn = -1
@@ -188,14 +195,39 @@ internal class GuestWindows(private val a: DesktopActivity, box: FrameLayout) {
             val w = next[i]
             old.h == w.h && old.pid == w.pid && old.state == w.state && old.title == w.title
         }
-        val launched = next.any { !it.small && it.pid in waiting && it.active }
-        for (w in next) if (!w.small && w.r > w.l && w.pid in waiting) {
-            // Chỉ đặt lúc mở. Không giành lại vị trí sau khi người dùng tự kéo.
-            w.initialBounds(available(true), wide, high)?.let { place(w, it) }
-            free(w.pid)
+        val launched = next.any { !it.small && it.pid in waiting && it.pid !in opening && it.active && it.h !in flights }
+        for (w in before) {
+            val now = next.firstOrNull { it.h == w.h && it.pid == w.pid }
+            if (now == null || now.small != w.small) {
+                if (now == null || !now.small) {
+                    restoring.remove(w.h)
+                    anchors.finish(w.id)
+                }
+                flights.remove(w.h)?.clear()
+                if (w.pid in waiting) free(w.pid)
+            }
         }
         wins = next
         insets(a.apps.safe)
+        for (w in next) if (!w.small && w.r > w.l && w.pid in waiting && w.pid !in opening && w.h !in flights) {
+            val fit = w.initialBounds(available(true), wide, high)
+            if (fit != null) place(w, fit)
+            val origin = origins.remove(w.pid)
+            val pic = if (origin != null && !Ui.calm(a)) look(w) else null
+            if (origin == null || pic == null) free(w.pid)
+            else {
+                val end = if (fit == null) w else w.copy(l = ceil(fit.x).toInt(), t = ceil(fit.y).toInt(),
+                    r = floor(fit.right).toInt(), b = floor(fit.bottom).toInt())
+                opening.add(w.pid)
+                val genie = Genie(layer)
+                flights[w.h] = genie
+                genie.start(pic, area(end), origin, false) {
+                    flights.remove(w.h)
+                    free(w.pid)
+                    a.apps.changed()
+                }
+            }
+        }
         val active = front
         if (movedOnly && !launched && before.isNotEmpty()) {
             if (active != null && a.apps.front == null && active != previous) a.apps.guestFront(area(active))
@@ -213,10 +245,10 @@ internal class GuestWindows(private val a: DesktopActivity, box: FrameLayout) {
         if (active != null && (launched || previous?.h != active.h || previous.pid != active.pid ||
             a.apps.front == null && active != previous)) a.apps.guestFront(area(active))
         for (w in before) {
-            if (w.small || next.any { it.h == w.h && !it.small }) continue
+            if (w.small || next.none { it.h == w.h && it.pid == w.pid && it.small }) continue
             val pic = look(w) ?: previews[w.h] ?: continue
             previews[w.h] = pic
-            fly(w, pic, true)
+            minimize(w, pic)
         }
         previews.keys.retainAll(next.map { it.h }.toSet())
         for (w in next) if (w.small && previews[w.h] == null) look(w)?.let { previews[w.h] = it }
@@ -238,20 +270,47 @@ internal class GuestWindows(private val a: DesktopActivity, box: FrameLayout) {
         val px = IntArray(pw * ph)
         return if (Engine.deskThumb(w.h, px, pw, ph)) Bitmap.createBitmap(px, pw, ph, Bitmap.Config.ARGB_8888) else null
     }
-    private fun fly(w: Win, pic: Bitmap, down: Boolean) {
-        val dock = a.apps.dock
-        val target = dock.anchor(w.id) ?: dock.anchor(owner(w)?.exe?.path ?: "overview") ?: return
+    private fun minimize(w: Win, pic: Bitmap) {
+        restoring.remove(w.h)
+        anchors.minimize(w.id) { target ->
+            if (target == null) anchors.finish(w.id)
+            else fly(w, pic, target, true)
+        }
+    }
+
+    private fun fly(w: Win, pic: Bitmap, target: RectF, down: Boolean) {
         val genie = flights.getOrPut(w.h) { Genie(layer) }
-        val done: () -> Unit = { flights.remove(w.h); if (!down) command(w, FRONT) }
-        if (genie.running) genie.to(down, done)
+        val done: () -> Unit = {
+            flights.remove(w.h)
+            anchors.finish(w.id)
+            if (!down) command(w, FRONT)
+        }
+        if (genie.running) genie.to(down, done, if (down) target else null)
         else genie.start(pic, area(w), target, down, done)
     }
+
     fun raise(w: Win) {
-        a.apps.guestFront(area(w))
         val pic = if (w.small) previews[w.h] ?: look(w) else null
-        if (pic == null || a.apps.dock.anchor(w.id) == null) command(w, FRONT)
-        else fly(w, pic, false)
+        val origin = if (pic != null) anchors.current(w.id) else null
+        a.apps.guestFront(area(w))
+        if (w.h in restoring) {
+            if (pic != null && w.h in flights) {
+                minimize(w, pic)
+                a.apps.changed()
+            }
+            return
+        }
+        if (anchors.cancel(w.id) || pic == null || origin == null) {
+            anchors.finish(w.id)
+            command(w, FRONT)
+            return
+        }
+        restoring.add(w.h)
+        anchors.mask(w.id, true)
+        fly(w, pic, origin, false)
+        a.apps.changed()
     }
+
     fun flip(w: Win) {
         if (w.active && a.apps.front == null) command(w, SMALL) else raise(w)
     }
@@ -304,6 +363,8 @@ internal class GuestWindows(private val a: DesktopActivity, box: FrameLayout) {
     fun trim() = previews.clear()
     fun release() {
         waiting.keys.toList().forEach(::free)
+        wins.forEach { anchors.finish(it.id) }
+        restoring.clear()
         flights.values.forEach { it.clear() }
         flights.clear()
         trim()

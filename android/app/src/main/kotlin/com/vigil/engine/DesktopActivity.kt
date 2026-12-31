@@ -137,7 +137,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
     override fun rumble(pad: Int, low: Int, high: Int) {}
     override fun renew() {}
 
-    internal fun run(p: Program, forced: Boolean? = null, fromShortcut: Boolean = false) {
+    internal fun run(p: Program, forced: Boolean? = null, fromShortcut: Boolean = false, origin: android.graphics.RectF? = null) {
         if (departure.leaving || isDestroyed || isFinishing) return
         if (!p.exe.canRead()) { toast(t("Không đọc được ${p.exe.name}", "Cannot read ${p.exe.name}")); return }
         val drive = try { GameDrive.read(filesDir, p.exe) }
@@ -186,7 +186,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
                     } else { alone(ready, p.exe.path); recover() }
                 } else {
                     recover()
-                    guests.launch(ready, p)
+                    guests.launch(ready, p, origin)
                 }
             }
         }

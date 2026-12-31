@@ -170,7 +170,7 @@ internal class ProgramTiles(
         a.shelf.icon(game, tile.getChildAt(0) as ImageView, covers)
         (tile.getChildAt(1) as TextView).text = title
         tile.setOnTouchListener(ProgramDrag(game))
-        tile.setOnClickListener { a.run(game) }
+        tile.setOnClickListener { a.run(game, origin = tile.getChildAt(0).iconBounds(a.apps.root)) }
         tile.setOnLongClickListener { a.apps.popup(it, a.apps.programMenu(game)); true }
         return tile
     }

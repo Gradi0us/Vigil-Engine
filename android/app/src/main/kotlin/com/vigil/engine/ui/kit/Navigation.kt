@@ -59,6 +59,8 @@ class Sidebar(c: Context) : KitLine(c) {
     var active = true
         set(v) { field = v; refresh() }
     var onSelect: ((String) -> Unit)? = null
+    internal fun icon(id: String): View? = items.indexOfFirst { it.id == id }.takeIf { it >= 0 }
+        ?.let { (getChildAt(it) as Entry).emblem }
     init {
         orientation = VERTICAL
         setBackgroundColor(col.sidebar)
@@ -75,7 +77,7 @@ class Sidebar(c: Context) : KitLine(c) {
         private val inset = Dim.SIDE_INSET
         private val selection = rounded(col.accent)
         private val highlight = InsetDrawable(selection, 0, px(inset), 0, px(inset))
-        private val emblem = Emblem(context, item.icon, if (plain) null else ink.plate(item.tint))
+        val emblem = Emblem(context, item.icon, if (plain) null else ink.plate(item.tint))
         init {
             interactive(listOfNotNull(item.title, item.badge).joinToString(", "), inset)
             val pad = px(Dim.GAP)

@@ -18,8 +18,8 @@ import kotlin.math.roundToInt
 
 internal class DockCell(
     a: DesktopActivity, size: Int, private val calm: Boolean,
-    val key: String, title: String, val program: Program?, val section: MutableList<String>?,
-    active: Boolean, private val waiting: Boolean, pic: Bitmap?, click: () -> Unit, more: () -> List<MenuItem>
+    val key: String, val title: String, val program: Program?, val section: MutableList<String>?,
+    val pic: Bitmap?, val style: List<Any?>, val motion: DockMotion
 ) : FrameLayout(a) {
     val image = ImageView(a)
     private val preview = pic?.let { DockPreview(it.width, it.height, size) }
@@ -27,11 +27,21 @@ internal class DockCell(
     val iconSize = preview?.badge?.roundToInt() ?: size
     // Ảnh thường vẫn là con trực tiếp của ô để IconFlight tính đúng điểm nắm.
     val artwork = if (pic == null) image else preview(pic)
-    private val dot = if (active) Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Ui.colors(a).text } else null
+    val picture: View = if (artwork is FrameLayout) artwork.getChildAt(0) else artwork
+    private val dot = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Ui.colors(a).text }
+    private var active = false
+    private var waiting = false
+    private lateinit var click: () -> Unit
+    private lateinit var more: () -> List<MenuItem>
+    var masked = false
+        set(value) {
+            if (field == value) return
+            field = value
+            artwork.alpha = if (value) 0f else 1f
+        }
     private val dotWidth = px(4)
     private val dotHeight = px(3)
     private val dotMargin = px(1)
-    var dividerAfter: View? = null
     val gap = Spring(Springs.DOCK.response, 1f)
     private val bounce = Motion(this, Springs.DOCK) { artwork.translationY = -it * size * .32f }
     private val rest: () -> Unit = { bounce.to(0f) }
@@ -47,14 +57,15 @@ internal class DockCell(
     }
 
     fun indicator(color: Int) {
-        if (dot == null || color == 0 || dot.color == color) return
+        if (color == 0 || dot.color == color) return
         dot.color = color
         invalidate()
     }
 
     override fun dispatchDraw(canvas: Canvas) {
         super.dispatchDraw(canvas)
-        val paint = dot ?: return
+        if (!active) return
+        val paint = dot
         val x = (width - dotWidth) / 2f
         val y = (height - dotMargin).toFloat()
         val radius = dotHeight / 2f
@@ -69,6 +80,7 @@ internal class DockCell(
             background = rounded(Ui.colors(context).window, Dim.SPACE)
             clipToOutline = true
             elevation = px(Dim.SPACE).toFloat()
+            scaleType = ImageView.ScaleType.FIT_XY
             setImageBitmap(pic)
         }
         group.addView(snapshot, LayoutParams(box.w.roundToInt().coerceAtLeast(1),
@@ -94,9 +106,17 @@ internal class DockCell(
             items.isNotEmpty()
         }
     }
-    override fun onAttachedToWindow() {
-        super.onAttachedToWindow()
-        if (waiting && !calm) bounce.to(1f, end = rest)
+    fun bind(open: Boolean, launching: Boolean, action: () -> Unit, menu: () -> List<MenuItem>) {
+        click = action
+        more = menu
+        isEnabled = true
+        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_AUTO
+        if (active != open) { active = open; invalidate() }
+        if (waiting != launching) {
+            waiting = launching
+            if (!calm) bounce.to(if (launching) 1f else 0f, end = if (launching) rest else null)
+        }
     }
-    fun stop() { bounce.stop() }
+
+    fun stop() { waiting = false; bounce.snap(0f) }
 }

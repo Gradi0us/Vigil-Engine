@@ -12,6 +12,9 @@ class Genie(private val overlay: ViewGroup) {
     private var image: Bitmap? = null
     private val source = RectF()
     private val dock = RectF()
+    private val from = RectF()
+    private var destination: RectF? = null
+    private var turn = 0f
     private val mesh = GenieMesh()
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private var calm = false
@@ -41,6 +44,12 @@ class Genie(private val overlay: ViewGroup) {
     }
 
     private fun update(value: Float) {
+        val end = destination
+        if (end != null) {
+            val k = ((value - turn) / (1f - turn).coerceAtLeast(.00001f)).coerceIn(0f, 1f)
+            dock.set(from.left + (end.left - from.left) * k, from.top + (end.top - from.top) * k,
+                from.right + (end.right - from.right) * k, from.bottom + (end.bottom - from.bottom) * k)
+        }
         if (calm) layer.alpha = 1f - value.coerceIn(0f, 1f)
         else mesh.update(value, source.left, source.top, source.width(), source.height(),
             dock.left, dock.top, dock.width(), dock.height())
@@ -56,12 +65,19 @@ class Genie(private val overlay: ViewGroup) {
         calm = com.vigil.engine.ui.theme.Ui.calm(overlay.context)
         layer.alpha = 1f
         overlay.addView(layer, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        // Có thể bắt đầu trong pre-draw, sau lượt layout của lớp cha.
+        layer.layout(0, 0, overlay.width, overlay.height)
         motion.snap(if (minimize) 0f else 1f)
-        to(minimize, end)
+        to(minimize, end, if (minimize) target else null)
     }
 
-    fun to(minimize: Boolean, end: (() -> Unit)? = null) {
+    fun to(minimize: Boolean, end: (() -> Unit)? = null) = to(minimize, end, null)
+
+    internal fun to(minimize: Boolean, end: (() -> Unit)?, target: RectF?) {
         if (image == null) return
+        from.set(dock)
+        turn = progress
+        destination = target
         minimizing = minimize
         completion = end
         motion.to(if (minimize) 1f else 0f, end = finished)
@@ -71,6 +87,7 @@ class Genie(private val overlay: ViewGroup) {
 
     fun clear() {
         motion.stop()
+        destination = null
         overlay.removeView(layer)
         completion = null
         image = null

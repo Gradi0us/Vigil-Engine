@@ -12,6 +12,7 @@ import com.vigil.engine.ui.kit.*
 import com.vigil.engine.ui.motion.Motion
 import com.vigil.engine.ui.motion.Springs
 import com.vigil.engine.ui.shell.WindowHost
+import com.vigil.engine.ui.shell.iconBounds
 import com.vigil.engine.ui.theme.*
 import android.view.MotionEvent
 import android.view.DragEvent
@@ -98,7 +99,7 @@ internal class AppsApp(a: DesktopActivity) : DesktopApp(a, "start", AppIcon.Kind
         side.selected = filter
         side.onSelect = {
             if (it == "all" || it == "pins") { filter = it; page = 0; refresh() }
-            else { side.selected = filter; apps.open(it) }
+            else { side.selected = filter; apps.open(it, side.icon(it)?.iconBounds(apps.root)) }
         }
         search = SearchField(a, t("Tìm chương trình", "Search programs"))
         search.input.setText(query)

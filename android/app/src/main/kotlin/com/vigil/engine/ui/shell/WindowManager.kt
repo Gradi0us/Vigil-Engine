@@ -26,9 +26,9 @@ private tailrec fun Context.owner(): Activity = when (this) {
 internal fun Box.rect() = RectF(x, y, right, bottom)
 private fun RectF.box() = Box(left, top, width(), height())
 
-class WindowManager(
+class WindowManager internal constructor(
     private val root: FrameLayout, private val backdrop: Backdrop,
-    private val dockAnchor: (String) -> RectF?
+    private val dock: WindowAnchors
 ) {
     private val c = root.context
     private val density = c.resources.displayMetrics.density
@@ -147,8 +147,11 @@ class WindowManager(
         e.thumbnail = e.frame.snapshot(480) ?: e.thumbnail
         order.hide(id, State.MINIMIZED)
         e.app.hidden()
+        dock.mask(id, true)
         changed()
-        e.shrink(true)
+        dock.minimize(id) { target ->
+            if (minimized(id)) e.shrink(true, target ?: e.anchor())
+        }
     }
 
     fun restore(id: String) {
@@ -244,10 +247,12 @@ class WindowManager(
         private var opening = true
         private var shrinking = false
         private var calm = false
-        private var source = Box()
-        private var target = Box()
+        private val source = Box()
+        private val target = Box()
+        private var landing: RectF? = null
         private val home = Box()
         private val done: () -> Unit = {
+            dock.finish(app.id)
             if (shrinking) visibility = GONE
             frame.visibility = VISIBLE
             frame.alpha = 1f
@@ -261,7 +266,6 @@ class WindowManager(
             frame.accessibilityPaneTitle = caption
             addView(frame, 1, 1)
         }
-
         override fun close() = this@WindowManager.close(app.id)
         override fun minimize() = this@WindowManager.minimize(app.id)
         override fun zoom() = frame.zoom()
@@ -295,7 +299,6 @@ class WindowManager(
                 frame.refit(layout)
             }
         }
-
         override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
             super.onLayout(changed, l, t, r, b)
             if (!opening || !this@WindowManager::layout.isInitialized) return
@@ -308,23 +311,23 @@ class WindowManager(
             opacity.snap(1f)
             fade(false)
         }
-
         fun anchor(): RectF {
-            dockAnchor(app.id)?.takeUnless { it.isEmpty }?.let { return it }
+            dock.current(app.id)?.takeUnless { it.isEmpty }?.let { return it }
             val d = Ui.dp(c, Dim.DOCK_ICON)
             return RectF((width - d) / 2, height - d, (width + d) / 2, height.toFloat())
         }
-
         fun fade(out: Boolean) {
             opacity.to(if (out) 1f else 0f) { if (out) visibility = GONE }
         }
-
         fun reveal(previous: State?) {
-            if (previous == State.MINIMIZED || genie.running || scale.running) shrink(false)
-            else if (previous == State.CLOSING && !Ui.calm(c)) frame.animateFrom(frame.pose, home)
+            if (previous == State.MINIMIZED || genie.running || scale.running) {
+                val waiting = dock.cancel(app.id)
+                dock.mask(app.id, true)
+                if (waiting && !genie.running && !scale.running) dock.finish(app.id)
+                else shrink(false, anchor())
+            } else if (previous == State.CLOSING && !Ui.calm(c)) frame.animateFrom(frame.pose, home)
             fade(false)
         }
-
         fun dismiss() {
             if (visibility == GONE || opening) return remove()
             if (!genie.running && !scale.running) {
@@ -339,43 +342,45 @@ class WindowManager(
             windows.removeView(this)
             onChange()
         }
-
         fun release() {
             if (entries.remove(app.id) == null) return
             order.remove(app.id)
+            dock.finish(app.id)
             genie.clear()
             app.closed()
         }
 
         private fun applyScale(progress: Float) {
             if (calm) frame.alpha = 1f - progress
-            else frame.transform(source, target, progress)
+            else {
+                landing?.let { target.set(it.left, it.top, it.width(), it.height()) }
+                frame.transform(source, target, progress)
+            }
         }
-
-        fun shrink(out: Boolean) {
+        fun shrink(out: Boolean, bounds: RectF) {
             shrinking = out
-            if (genie.running) return genie.to(out, done)
+            if (genie.running) return genie.to(out, done, if (out) bounds else null)
+            if (out || !scale.running) landing = bounds
             if (scale.running) return scale.to(if (out) 1f else 0f, end = done)
             home.set(frame.resting)
             frame.stop()
             opacity.snap(0f)
             if (opening) {
+                dock.finish(app.id)
                 visibility = if (out) GONE else VISIBLE
                 return
             }
-            source = frame.pose.copy()
-            target = anchor().box()
+            source.set(frame.pose)
             calm = Ui.calm(c)
             val image = if (Ui.genie(c) && !calm) frame.snapshot(1600) else null
             if (image != null) {
                 frame.visibility = INVISIBLE
-                genie.start(image, source.rect(), target.rect(), out, done)
+                genie.start(image, source.rect(), bounds, out, done)
             } else {
                 scale.snap(if (out) 0f else 1f)
                 scale.to(if (out) 1f else 0f, end = done)
             }
         }
-
         override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
             if (order[app.id] == State.BEHIND) return false
             if (order[app.id] == State.CLOSING && ev.actionMasked == MotionEvent.ACTION_DOWN &&
