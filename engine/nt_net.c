@@ -503,7 +503,7 @@ static int connect_try(Sock *s, Addr *a, socklen_t len) {
     if (no) return (int)no;
     s->failed = false; atomic_store(&s->so_err, 0);
     net_stage(s, "connect", s->af, port_of(a));
-    int r; do r = connect(s->fd, &a->sa, len); while (r && errno == EINTR);
+    int r, again = 1; do r = connect(s->fd, &a->sa, len); while (r && (errno == EINTR || (errno == ECONNABORTED && again--))); // Linux: sau một lần connect hỏng, lần kế tiếp trả ECONNABORTED rồi socket mới dùng lại được; Windows thì dùng lại được ngay
     net_stage(s, "connect_return", r ? errno : 0, 0);
     if (r && errno == EINPROGRESS) { s->bound = true; s->connecting = true; return AGAIN; }
     if (r) {
@@ -2428,7 +2428,7 @@ F(GetAdaptersAddresses) { // (họ, cờ, 0, ra, *cỡ)
         if (p) {
             *(u32 *)p = 448; *(u32 *)(p + 4) = (u32)k[i].index; *(u64 *)(p + 16) = (u64)id; *(u64 *)(p + 56) = (u64)w1; *(u64 *)(p + 64) = (u64)w2; if (!(flags & 0x20)) *(u64 *)(p + 72) = (u64)w3;
             if (!lo) memcpy(p + 80, k[i].mac, 6), *(u32 *)(p + 88) = 6;
-            *(u32 *)(p + 92) = (host_v6() ? 0x180 : 0x80) | (lo ? 0 : 4); *(u32 *)(p + 96) = lo ? ~0u : (u32)k[i].mtu; *(u32 *)(p + 100) = nic_type(&k[i]); *(u32 *)(p + 104) = 1; *(u32 *)(p + 108) = (u32)k[i].index;
+            *(u32 *)(p + 92) = (host_v6() ? 0x180 : 0x80) | (lo ? 0 : 4); *(u32 *)(p + 96) = lo ? ~0u : (u32)k[i].mtu; *(u32 *)(p + 100) = nic_type(&k[i]); *(u32 *)(p + 104) = 1; *(u32 *)(p + 108) = host_v6() ? (u32)k[i].index : 0;
             for (int z = 0; z < 16; z++) *(u32 *)(p + 112 + 4 * z) = (u32)k[i].index;
             *(u64 *)(p + 184) = *(u64 *)(p + 192) = lo ? 1073741824 : 1000000000; *(u32 *)(p + 216) = *(u32 *)(p + 220) = lo ? 75 : 25; *(u64 *)(p + 224) = (u64)nic_type(&k[i]) << 48 | (u64)k[i].index << 24; *(u32 *)(p + 248) = 1; *(u32 *)(p + 268) = 1;
         }
