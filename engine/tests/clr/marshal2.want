@@ -1,0 +1,39 @@
+3:5,6,73
+True
+1,60
+1234 9
+98099
+99
+42
+22
+DATE 2.5
+1900-01-02T18:00:00
+1900-01-01T12:00:00
+1.5
+4.5 3.75
+15,2
+3
+4 35000
+1900-01-03T00:00:003.5
+16
+ArgumentException: Type 'Au' cannot be marshaled as an unmanaged structure; no meaningful size or offset can be computed.
+64
+7
+8
+09-08-07
+Unspecified error (Exception from HRESULT: 0x80004005 (E_FAIL))
+Class not registered (Exception from HRESULT: 0x80040154 (REGDB_E_CLASSNOTREG))
+True
+NullReferenceException: Object reference not set to an instance of an object.
+NullReferenceException: Object reference not set to an instance of an object.
+NullReferenceException: Object reference not set to an instance of an object.
+InvalidCastException: Specified cast is not valid.
+InvalidCastException: Unable to cast object of type 'System.Int32' to type 'System.String'.
+InvalidCastException: Specified cast is not valid.
+Access is denied
+The system cannot find the file specified
+Unknown error (0x1234567)
+English (United States)|English (United States)|English (United States)
+English|English|English
+English (United Kingdom)|English (United Kingdom)|English (United Kingdom)
+#thoát 0

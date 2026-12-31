@@ -215,7 +215,7 @@ void clr_interp(ClrThread *t, Frame *unused) {
     OP(DI4): S(i32, ip->d) = d2i4(S(double, ip->a)); NEXT; OP(FI4): S(i32, ip->d) = d2i4(S(float, ip->a)); NEXT; OP(DI8): S(i64, ip->d) = d2i8(S(double, ip->a)); NEXT; OP(DU4): S(u32, ip->d) = (u32)d2i8(S(double, ip->a)); NEXT; OP(DU8): S(u64, ip->d) = d2u8(S(double, ip->a)); NEXT;
     OP(CONVO): SAVE; S(u64, ip->d) = conv_ovf(t, S(u64, ip->a), ip->b); NEXT;
     OP(CKFIN): { const double v = S(double, ip->a); if (!isfinite(v)) { SAVE; clr_throw_new(t, "System", "ArithmeticException", NULL); } S(double, ip->d) = v; NEXT; }
-#define BASE(v) u8 *const v = S(u8 *, ip->a); if (unlikely(!v)) goto nre;
+#define BASE(v) u8 *const v = S(u8 *, ip->a); if (unlikely((u64)v < 65536)) goto nre; /* 64 KB đầu không bao giờ có dữ liệu: p->trường với p rỗng cũng là NullReferenceException */
 #define LD(n, T, D) OP(n): { BASE(p) S(D, ip->d) = *(T *)(p + ip->b); NEXT; }
     LD(LD_I1, i8, i32) LD(LD_U1, u8, i32) LD(LD_I2, i16, i32) LD(LD_U2, u16, i32) LD(LD4, u32, u32) LD(LD8, u64, u64)
     OP(LD16): { BASE(p) const u64 x = *(u64 *)(p + ip->b), y = *(u64 *)(p + ip->b + 8); S(u64, ip->d) = x; S(u64, ip->d + 8) = y; NEXT; }
@@ -539,7 +539,7 @@ void throw_range(ClrThread *t, const char *param, const char *msg) {
     clr_throw(t, o);
 }
 void throw_arg(ClrThread *t, const char *msg) { clr_throw_new(t, "System", "ArgumentException", "%s", msg); }
-void throw_cast(ClrThread *t, Class *from, Class *to) { char a[700], b[700]; clr_throw_new(t, "System", "InvalidCastException", from->is_vt && to->is_vt ? "Specified cast is not valid." : "Unable to cast object of type '%s' to type '%s'.", cls_fullname(from, a, sizeof a, 1), cls_fullname(to, b, sizeof b, 1)); }
+void throw_cast(ClrThread *t, Class *from, Class *to) { char a[700], b[700]; clr_throw_new(t, "System", "InvalidCastException", to->is_vt ? "Specified cast is not valid." : "Unable to cast object of type '%s' to type '%s'.", cls_fullname(from, a, sizeof a, 1), cls_fullname(to, b, sizeof b, 1)); }
 
 // ---- cctor ----
 static pthread_mutex_t init_lock = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t init_cv = PTHREAD_COND_INITIALIZER;
