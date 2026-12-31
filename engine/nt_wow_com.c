@@ -194,6 +194,27 @@ void *wow_chain(u32 at, u32 iface) { // XAUDIO2_EFFECT_CHAIN { số, * { hiệu 
     return t;
 }
 static u64 curve64(u32 at, u8 *t) { if (!at) return 0; u64 p = PTR(u32, at)[0]; memcpy(t, &p, 8); memcpy(t + 8, PTR(u8, at) + 4, 4); return (u64)t; }
+// MFTEnumEx, MFTEnum2: mảng IMFActivate do engine cấp có ô 8 byte, mã 32 bit cần ô 4 byte trỏ tới bản đại diện
+u32 wow_wrap_named(u64 real, const char *iface);
+static bool mft_list(Cpu *c, const char *name, u32 *a, u64 *out) { // a: GUID theo giá trị (4 ô), cờ, vào, ra, [thuộc tính], *mảng, *số
+    const bool two = name[7] == '2'; const u32 *q = a + (two ? 8 : 7);
+    const u64 fn = api_address("mfplat", name), take = api_address("ole32", "CoTaskMemAlloc"), drop = api_address("ole32", "CoTaskMemFree");
+    if (!fn || !take || !drop || !q[0] || !q[1]) return false;
+    u64 *l = NULL; u32 n = 0; u64 v[7] = { (u64)a, a[4], a[5], a[6] }; int k = 4;
+    if (two) v[k++] = wow_obj64(a[7], wow_iface_named("IMFAttributes"));
+    v[k++] = (u64)&l; v[k++] = (u64)&n;
+    *out = wow_engine_at(c, fn, k, v);
+    *PTR(u32, q[0]) = 0; *PTR(u32, q[1]) = n;
+    if (!l) return true;
+    const u64 low = wow_engine_at(c, take, 1, (u64[]){ 4 * (u64)n });
+    for (u32 i = 0; low && i < n; i++) ((u32 *)low)[i] = wow_wrap_named(l[i], "IMFActivate");
+    wow_engine_at(c, drop, 1, (u64[]){ (u64)l });
+    *PTR(u32, q[0]) = wow_ptr32(low);
+    if (!low) *out = 0x8007000Eu;
+    return true;
+}
+bool wow_s_MFTEnumEx(Cpu *c, u32 *a, u64 *out) { return mft_list(c, "MFTEnumEx", a, out); }
+bool wow_s_MFTEnum2(Cpu *c, u32 *a, u64 *out) { return mft_list(c, "MFTEnum2", a, out); }
 bool wow_s_X3DAudioCalculate(Cpu *c, u32 *a, u64 *out) {
     u64 fn = api_address("x3daudio1_7", "X3DAudioCalculate");
     if (!fn || !a[1] || !a[2] || !a[4]) return false;
@@ -202,8 +223,8 @@ bool wow_s_X3DAudioCalculate(Cpu *c, u32 *a, u64 *out) {
     v = *PTR(u32, a[2]); memcpy(e, &v, 8); memcpy(e + 8, e3 + 4, 64); v = *PTR(u32, a[2] + 68); memcpy(e + 72, &v, 8);
     for (int k = 0; k < 5; k++) { v = curve64(*PTR(u32, a[2] + 72 + 4 * (u32)k), cv[k]); memcpy(e + 80 + 8 * k, &v, 8); }
     memcpy(e + 120, e3 + 92, 8);
-    v = *PTR(u32, a[4]); memcpy(d, &v, 8); v = *PTR(u32, a[4] + 4); memcpy(d + 8, &v, 8); memcpy(d + 16, d3 + 8, 32);
+    v = *PTR(u32, a[4]); memcpy(d, &v, 8); v = *PTR(u32, a[4] + 4); memcpy(d + 8, &v, 8); memcpy(d + 16, d3 + 8, 40);
     *out = wow_engine_at(c, fn, 5, (u64[]){ a[0], (u64)l, (u64)e, a[3], (u64)d });
-    memcpy(d3 + 8, d + 16, 32);
+    memcpy(d3 + 8, d + 16, 40);
     return true;
 }

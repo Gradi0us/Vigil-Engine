@@ -211,7 +211,7 @@ static void test_xaudio2(void) {
         IXAudio2SourceVoice_DestroyVoice(av);
     }
     WAVEFORMATEX wma = { 0x161, 2, 44100, 16000, 2230, 16, 0 };
-    check(FAILED(IXAudio2_CreateSourceVoice(xa, &av, &wma, 0, 2, NULL, NULL, NULL)), "xWMA chưa có thì báo lỗi");
+    av = NULL; check(IXAudio2_CreateSourceVoice(xa, &av, &wma, 0, 2, NULL, NULL, NULL) == S_OK && av, "giọng xWMA tạo được"); if (av) IXAudio2SourceVoice_DestroyVoice(av);
 
     // vọng: đuôi còn sau khi nguồn đã hết
     fx = NULL;
@@ -368,7 +368,7 @@ static double fx_gain(Apo *a, double hz, double amp, double *peak) { // độ l�
 static void test_effects(void) {
     static const GUID EQ = { 0xf5e01117, 0xd6c4, 0x485a, { 0xa3, 0xf5, 0x69, 0x51, 0x96, 0xf3, 0xdb, 0xfa } }, LIM = { 0xc4137916, 0x2be1, 0x46fd, { 0x85, 0x99, 0x44, 0x15, 0x36, 0xf4, 0x98, 0x56 } }, REV = { 0x7d9aca56, 0xcb68, 0x4807, { 0xb6, 0x32, 0xb1, 0x37, 0x35, 0x2e, 0x85, 0x96 } }, PARAM = { 0x26d95c66, 0x80f2, 0x499a, { 0xad, 0x54, 0x5a, 0xe7, 0xf0, 0x1c, 0x6d, 0x98 } };
     HMODULE m = LoadLibraryA("xaudio2_9.dll"); HRESULT (WINAPI *make)(REFCLSID, Apo **, const void *, UINT32) = m ? (void *)GetProcAddress(m, "CreateFX") : NULL; Apo *a = NULL; ApoP *p = NULL; const WAVEFORMATEX f = { WAVE_FORMAT_IEEE_FLOAT, 2, 48000, 384000, 8, 32, 0 }; const XLock l = { &f, 480 }; double pk;
-    check(make && make(&GUID_NULL, &a, NULL, 0) == REGDB_E_CLASSNOTREG, "CreateFX: CLSID lạ"); if (!make) return;
+    check(make && make(&GUID_NULL, &a, NULL, 0) == E_OUTOFMEMORY, "CreateFX: CLSID lạ"); if (!make) return;
     check(make(&EQ, &a, NULL, 0) == S_OK && a->v->in_ok(a, &f, &f, NULL) == S_OK && a->v->lock(a, 1, &l, 1, &l) == S_OK && a->v->qi(a, &PARAM, (void **)&p) == S_OK, "FXEQ"); if (!a || !p) return;
     near_to(fx_gain(a, 1000, 0.1, NULL), 1, 1e-6, "FXEQ mặc định không đổi tiếng"); float e[12] = { 100, 1, 1, 1000, 1, 1, 4000, 0.25f, 1, 12000, 1, 1 }; p->v->set(p, e, sizeof e);
     p->v->set(p, (float[12]){ 100, 1, 1, 1000, 4, 1, 4000, 1, 1, 12000, 1, 1 }, 48); near_to(fx_gain(a, 1000, 0.1, NULL), 4, 0.02, "FXEQ nâng 12 dB ở 1000 Hz"); p->v->set(p, e, sizeof e); /* hai dải kề nhau chồng lên nhau nên đo từng dải */ near_to(fx_gain(a, 4000, 0.1, NULL), 0.25, 0.02, "FXEQ hạ 12 dB ở 4000 Hz"); near_to(fx_gain(a, 60, 0.1, NULL), 1, 0.05, "FXEQ không đụng tới 60 Hz"); float back[12]; p->v->get(p, back, sizeof back); check(!memcmp(back, e, sizeof e), "FXEQ GetParameters"); p->v->rel(p); a->v->unlock(a); check(!a->v->rel(a), "FXEQ trả hết");

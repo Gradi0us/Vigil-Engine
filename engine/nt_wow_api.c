@@ -592,7 +592,7 @@ S(beginthread) { u32 n = stack_reserve(); if (a[1] < n) a[1] = n; return false; 
 X(uncaught_old) X(processing) X(current_ctx) X(adjust_ptr) X(destruct) X(tail) X(node) X(RtlRaiseException) X(RtlRaiseStatus) X(NtRaise) X(NtContinue) X(BackTrace) X(AddVch) X(RemoveVch) X(setjmp3) X(local_unwind2) X(local_unwind4) X(global_unwind2) X(longjmp_unwind) X(longjmp_unwind4) X(cast) X(typeid) X(castvoid) X(ti_name) X(ti_compare) X(ti_hash) X(exc_dtor) X(exc_what)
 X(RaiseException) X(SetFilter) X(CallFilter) X(RtlUnwind) X(AddVeh) X(RemoveVeh) X(setjmp) X(longjmp) X(handler3) X(handler4) X(cxx3) X(cxxthrow) X(current) X(uncaught) X(excopy) X(exfree)
 #undef X
-bool wow_s_X3DAudioCalculate(Cpu *c, u32 *a, u64 *out); // nt_wow_com.c
+bool wow_s_X3DAudioCalculate(Cpu *c, u32 *a, u64 *out); bool wow_s_MFTEnumEx(Cpu *c, u32 *a, u64 *out); bool wow_s_MFTEnum2(Cpu *c, u32 *a, u64 *out); // nt_wow_com.c
 #define X(n) bool wow_r_##n(Cpu *c, u32 *a, u64 *out); // nt_wow_res.c
 X(FindResourceA) X(FindResourceW) X(FindResourceExA) X(FindResourceExW) X(LoadResource) X(SizeofResource) X(LockResource) X(EnumResourceNamesA) X(EnumResourceNamesW)
 X(SListInit) X(SListPush) X(SListPop) X(SListFlush) X(SListDepth) X(WSAStartup) X(GetAddrInfoExA) X(GetAddrInfoExW) X(FreeAddrInfoEx) X(getaddrinfo) X(GetAddrInfoW) X(freeaddrinfo) X(gethostbyname) X(gethostbyaddr) X(WSAPoll) X(GetThreadContext) X(SetThreadContext) X(RtlCaptureContext) X(QueuedEx)
@@ -661,7 +661,7 @@ const WowSpecial wow_specials[] = {
     { "__current_exception", -1, wow_s_current }, { "__uncaught_exceptions", -1, wow_s_uncaught },
     { "__std_exception_copy", -1, wow_s_excopy }, { "__std_exception_destroy", -1, wow_s_exfree },
     { "_except_handler3", -1, wow_s_handler3 }, { "_except_handler4_common", -1, wow_s_handler4 },
-    { "X3DAudioCalculate", -1, wow_s_X3DAudioCalculate },
+    { "X3DAudioCalculate", -1, wow_s_X3DAudioCalculate }, { "MFTEnumEx", 36, wow_s_MFTEnumEx }, { "MFTEnum2", 40, wow_s_MFTEnum2 },
 #define R(n, b) { #n, b, wow_r_##n },
     R(LockResource, 4)
     { "InitializeSListHead", 4, wow_r_SListInit }, { "RtlInitializeSListHead", 4, wow_r_SListInit }, { "InterlockedPushEntrySList", 8, wow_r_SListPush }, { "RtlInterlockedPushEntrySList", 8, wow_r_SListPush }, { "InterlockedPopEntrySList", 4, wow_r_SListPop }, { "RtlInterlockedPopEntrySList", 4, wow_r_SListPop },

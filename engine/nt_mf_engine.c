@@ -429,7 +429,7 @@ static u32 sess_op(Sess *s, int op, Topo *t, i64 at, u32 flags) { if (s->down) r
 static void sess_note(void *who, int what) { if (what == NOTE_END) sess_op(who, OP_ENDED, NULL, 0, 0); }
 F(z_topo) { Topo *t = P(Topo, 2); if (!t) return U32(1) & 4 ? sess_op(SS, OP_CLEAR, NULL, 0, 0) : E_INVALIDARG; Topo *k = topo_new(); if (!k) return E_OUTOFMEMORY; topo_copy(t, k); k->id = t->id; const u32 e = sess_op(SS, OP_TOPO, k, 0, U32(1)); o_release(k); return e; } // chép lại: chương trình hay thả sơ đồ ngay
 F(z_clear) { return sess_op(SS, OP_CLEAR, NULL, 0, 0); }
-F(z_start) { static const Guid z; const u8 *v = P(u8, 2); if (P(Guid, 1) && !guid_eq(P(Guid, 1), &z)) return MF_E(0x36C6); const u16 t = v ? *(const u16 *)v : 0; if (t != 0 && t != 20 && t != 21) return MF_E(0x36BD); return sess_op(SS, OP_START, NULL, t ? *(const i64 *)(v + 8) : 0, t != 0); }
+F(z_start) { static const Guid z; const u8 *v = P(u8, 2); if (P(Guid, 1) && !guid_eq(P(Guid, 1), &z)) return MF_E(0x36C5); const u16 t = v ? *(const u16 *)v : 0; if (t != 0 && t != 20 && t != 21) return MF_E(0x36BD); return sess_op(SS, OP_START, NULL, t ? *(const i64 *)(v + 8) : 0, t != 0); }
 F(z_pause) { return sess_op(SS, OP_PAUSE, NULL, 0, 0); }
 F(z_stop) { return sess_op(SS, OP_STOP, NULL, 0, 0); }
 F(z_close) { return sess_op(SS, OP_CLOSE, NULL, 0, 0); }

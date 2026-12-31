@@ -1,5 +1,6 @@
 // Phần tiếng nằm ngoài nt_snd.c: mmio* của winmm (đọc ghi tệp RIFF, game đời cũ dùng để mở .wav).
 #include "nt_ext.h"
+#include "nt_mf.h"
 #include <unistd.h>
 
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
@@ -114,5 +115,6 @@ F(mmioStringToFOURCCW) { char s[16]; w2a(P(u16, 0), -1, s, sizeof(s)); return fo
 F(mmioInstallIOProc) { return 0; }
 
 #define E(n) { "winmm", #n, f_##n, NULL }
-const Api api_xaudio[] = { E(mmioOpenA), E(mmioOpenW), E(mmioClose), E(mmioFlush), E(mmioRead), E(mmioWrite), E(mmioSeek), E(mmioGetInfo), E(mmioSetInfo), E(mmioAdvance), E(mmioSetBuffer), E(mmioDescend), E(mmioCreateChunk), E(mmioAscend),
+#define MCI_ROW(n) { "winmm", #n, mci_##n, NULL },
+const Api api_xaudio[] = { MCI_LIST(MCI_ROW) E(mmioOpenA), E(mmioOpenW), E(mmioClose), E(mmioFlush), E(mmioRead), E(mmioWrite), E(mmioSeek), E(mmioGetInfo), E(mmioSetInfo), E(mmioAdvance), E(mmioSetBuffer), E(mmioDescend), E(mmioCreateChunk), E(mmioAscend),
     E(mmioStringToFOURCCA), E(mmioStringToFOURCCW), { "winmm", "mmioInstallIOProcA", f_mmioInstallIOProc, NULL }, { "winmm", "mmioInstallIOProcW", f_mmioInstallIOProc, NULL }, { 0 } };

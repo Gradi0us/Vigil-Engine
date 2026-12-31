@@ -61,12 +61,12 @@ static void wave_format(Track *t, const u8 *f, u32 n) {
     if (tag == 0xff) extra_set(t, f + 18, cb);
     if (t->ch < 1 || t->ch > 8 || t->rate < 1000 || t->rate > 400000) t->codec = 0;
 }
-static void pcm_units(Media *m, Track *t, u64 off, u64 len) { // chia đều: khối nguyên của ADPCM, hoặc chừng 1/20 giây
+static void pcm_units(Media *m, Track *t, u64 off, u64 len) { // chia đều: khối nguyên của ADPCM, hoặc 1/10 giây như nguồn WAV của Windows
     if (off > m->src.size) return;
     len = MIN(len, m->src.size - off);
     if (t->align < 1) return;
     const bool ad = t->codec == CC4('M','S','A','D') || t->codec == CC4('I','M','A',' ');
-    const u32 fr = ad ? (u32)MAX(t->per_block, 1) : (u32)MAX(t->rate / 20, 1), sz = ad ? (u32)t->align : fr * (u32)t->align;
+    const u32 fr = ad ? (u32)MAX(t->per_block, 1) : (u32)MAX(t->rate / 10, 1), sz = ad ? (u32)t->align : fr * (u32)t->align;
     u64 frames = 0;
     for (u64 at = 0; at < len; at += sz) {
         const u32 k = (u32)MIN(sz, len - at), f = ad ? fr : k / (u32)t->align;
@@ -476,7 +476,7 @@ int msadpcm_block(const u8 *d, size_t n, int ch, int per, const i16 *co, int nco
     for (int c = 0; c < ch; c++) { const int k = MIN(d[c], nco - 1); a[c] = co[k * 2]; b[c] = co[k * 2 + 1]; dl[c] = (i16)l16(d + ch + c * 2); s1[c] = (i16)l16(d + ch * 3 + c * 2); s2[c] = (i16)l16(d + ch * 5 + c * 2); out[c] = (float)s2[c] / 32768; out[ch + c] = (float)s1[c] / 32768; }
     int k = 2 * ch; const int end = per * ch;
     for (size_t i = (size_t)ch * 7; i < n; i++) for (int h = 4; h >= 0 && k < end; h -= 4, k++) {
-        const int c = k % ch, x = d[i] >> h & 15; int v = (s1[c] * a[c] + s2[c] * b[c]) / 256 + (x & 8 ? x - 16 : x) * dl[c];
+        const int c = k % ch, x = d[i] >> h & 15; int v = ((s1[c] * a[c] + s2[c] * b[c]) >> 8) + (x & 8 ? x - 16 : x) * dl[c];
         v = v < -32768 ? -32768 : v > 32767 ? 32767 : v;
         s2[c] = s1[c]; s1[c] = v; dl[c] = (int)((i64)ada[x] * dl[c] >> 8); if (dl[c] < 16) dl[c] = 16; if (dl[c] > 1 << 24) dl[c] = 1 << 24;
         out[k] = (float)v / 32768;

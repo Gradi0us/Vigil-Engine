@@ -169,7 +169,8 @@ F(wgl_no_layer) { return 0; } // không có lớp phủ
     GI(glIndexd) GI(glIndexdv) GI(glIndexf) GI(glIndexfv) GI(glIndexi) GI(glIndexiv) GI(glIndexs) GI(glIndexsv) GI(glIndexub) GI(glIndexubv) GI(glIndexMask) GI(glClearIndex) GW(wglDescribeLayerPlane) GW(wglGetLayerPaletteEntries) GW(wglSetLayerPaletteEntries) GW(wglRealizeLayerPalette) GW(wglGetDefaultProcAddress)
 
 // msacm32 nằm ở nt_them_mang2_phim.c
-u64 m_acmGetVersion(Cpu *c); u64 m_acmDriverEnum(Cpu *c); u64 m_acmDriverOpen(Cpu *c); u64 m_acmDriverClose(Cpu *c); u64 m_acmMetrics(Cpu *c); u64 m_acmStreamOpen(Cpu *c); u64 m_acmStreamClose(Cpu *c); u64 m_acmStreamReset(Cpu *c); u64 m_acmStreamMessage(Cpu *c); u64 m_acmStreamSize(Cpu *c); u64 m_acmStreamPrepareHeader(Cpu *c); u64 m_acmStreamUnprepareHeader(Cpu *c); u64 m_acmStreamConvert(Cpu *c); u64 m_acmFormatSuggest(Cpu *c); 
+#define ACM_DECL(n) u64 m_##n(Cpu *c);
+ACM_LIST(ACM_DECL)
 #define T(d, n) { d, #n, f_##n, NULL },
 #define A2(d, n) { d, #n "A", f_##n##A, NULL }, { d, #n "W", f_##n##A, NULL },
 #define V(n) { "dxva2", #n, f_ddc_none, NULL },
@@ -179,6 +180,7 @@ u64 m_acmGetVersion(Cpu *c); u64 m_acmDriverEnum(Cpu *c); u64 m_acmDriverOpen(Cp
 #define N(n) T("wininet", n)
 #define C(n) T("crypt32", n)
 #define B(n) T("bcrypt", n)
+#define ACM_ROW(n) { "msacm32", #n, m_##n, NULL },
 const Api api_mang2[] = {
     I(AllocateAndGetIfTableFromStack) I(AllocateAndGetIpAddrTableFromStack) I(AllocateAndGetIpForwardTableFromStack) I(AllocateAndGetIpNetTableFromStack) I(AllocateAndGetTcpTableFromStack) I(AllocateAndGetUdpTableFromStack) I(AllocateAndGetTcpExTableFromStack)
     I(CreateIpNetEntry) I(CreateProxyArpEntry) I(DeleteIpNetEntry) I(DeleteProxyArpEntry) I(SetIfEntry) I(SetIpForwardEntry) I(SetIpNetEntry) I(SetIpStatistics) I(SetIpTTL) I(SetTcpEntry) I(UnenableRouter) I(SetPerTcp6ConnectionEStats) I(GetTcpStatisticsEx) I(GetUdpStatisticsEx) I(GetIpStatisticsEx) I(GetIcmpStatistics) I(GetIcmpStatisticsEx)
@@ -196,6 +198,6 @@ const Api api_mang2[] = {
     V(RestoreMonitorFactoryColorDefaults) V(RestoreMonitorFactoryDefaults) V(SaveCurrentMonitorSettings) V(SaveCurrentSettings) V(SetMonitorBrightness) V(SetMonitorColorTemperature) V(SetMonitorContrast) V(SetMonitorDisplayAreaPosition) V(SetMonitorDisplayAreaSize) V(SetMonitorRedGreenOrBlueDrive) V(SetMonitorRedGreenOrBlueGain) V(SetVCPFeature)
     { "dxva2", "DXVA2CreateVideoService", f_hr_noimpl, NULL }, { "dxva2", "DXVAHD_CreateDevice", f_no_video, NULL }, { "dxva2", "OPMGetVideoOutputsFromHMONITOR", f_no_opm, NULL }, { "dxva2", "OPMGetVideoOutputsFromIDirect3DDevice9Object", f_no_opm, NULL },
     GL_ROWS
-    { "msacm32", "acmGetVersion", m_acmGetVersion, NULL }, { "msacm32", "acmDriverEnum", m_acmDriverEnum, NULL }, { "msacm32", "acmDriverOpen", m_acmDriverOpen, NULL }, { "msacm32", "acmDriverClose", m_acmDriverClose, NULL }, { "msacm32", "acmMetrics", m_acmMetrics, NULL }, { "msacm32", "acmStreamOpen", m_acmStreamOpen, NULL }, { "msacm32", "acmStreamClose", m_acmStreamClose, NULL }, { "msacm32", "acmStreamReset", m_acmStreamReset, NULL }, { "msacm32", "acmStreamMessage", m_acmStreamMessage, NULL }, { "msacm32", "acmStreamSize", m_acmStreamSize, NULL }, { "msacm32", "acmStreamPrepareHeader", m_acmStreamPrepareHeader, NULL }, { "msacm32", "acmStreamUnprepareHeader", m_acmStreamUnprepareHeader, NULL }, { "msacm32", "acmStreamConvert", m_acmStreamConvert, NULL }, { "msacm32", "acmFormatSuggest", m_acmFormatSuggest, NULL }, 
+    ACM_LIST(ACM_ROW)
     { NULL, NULL, NULL, NULL }
 };

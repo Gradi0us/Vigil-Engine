@@ -540,10 +540,27 @@ F(en_list) {
 }
 F(en_default) { if (U32(1) > 1 || U32(2) > 2) return E_INVALIDARG; return device_new(U32(1) == 1, P(void *, 3)); }
 static int device_of(const u16 *id) { char s[128]; w2a(id, -1, s, sizeof s); for (int i = 0; i < 2; i++) if (strcasestr(s, device_id[i])) return i; return -1; }
-F(en_get) { if (!P(u16, 1) || !P(void *, 2)) return E_POINTER; const int i = device_of(P(u16, 1)); return i < 0 ? E_NOTFOUND : device_new(i, P(void *, 2)); }
-static const ApiFn v_enum[] = { UNK, f_en_list, f_en_default, f_en_get, f_ok, f_ok }; // chỉ có một thiết bị ảo, không bao giờ đổi: không có gì để báo cho IMMNotificationClient
+F(en_get) { if (!P(u16, 1) || !P(void *, 2)) return E_POINTER; const int i = device_of(P(u16, 1)); if (i < 0) { char s[8]; w2a(P(u16, 1), 6, s, sizeof s); return strncmp(s, "{0.0.", 5) ? E_INVALIDARG : E_NOTFOUND; } return device_new(i, P(void *, 2)); }
+typedef struct { Com com; void *note[32]; } Enumer;              // chỉ có một thiết bị ảo, không bao giờ đổi: giữ danh sách IMMNotificationClient cho đúng luật, không có gì để báo
+F(en_watch) {
+    Enumer *d = THIS(Enumer); void *cb = P(void, 1); int at = -1;
+    if (!cb) return E_POINTER;
+    LOCK(au_mu); for (int i = 0; i < (int)COUNT(d->note) && at < 0; i++) if (!d->note[i]) d->note[at = i] = cb; UNLOCK(au_mu);
+    if (at < 0) return E_OUTOFMEMORY;
+    com_call(cb, 1, 0, NULL);
+    return S_OK;
+}
+F(en_unwatch) {
+    Enumer *d = THIS(Enumer); void *cb = P(void, 1); bool hit = false;
+    if (!cb) return E_POINTER;
+    LOCK(au_mu); for (int i = 0; i < (int)COUNT(d->note) && !hit; i++) if (d->note[i] == cb) d->note[i] = NULL, hit = true; UNLOCK(au_mu);
+    if (!hit) return E_NOTFOUND;
+    com_call(cb, 2, 0, NULL);
+    return S_OK;
+}
+static const ApiFn v_enum[] = { UNK, f_en_list, f_en_default, f_en_get, f_en_watch, f_en_unwatch };
 static const FaceInfo enum_faces[] = { { "IMMDeviceEnumerator", v_enum, COUNT(v_enum), 0, { &IID_IMMDeviceEnumerator } }, { 0 } };
-static u32 enumerator_create(const Guid *iid, void **out) { return simple_new(enum_faces, iid, out); }
+static u32 enumerator_create(const Guid *iid, void **out) { Enumer *o = calloc(1, sizeof *o); if (!o) return E_OUTOFMEMORY; com_init(&o->com, enum_faces, plain_free); return com_give(&o->com, iid, out); }
 
 typedef struct { Com com; void *handler; u64 result; u32 hr; Guid iid; bool capture; } Activation;
 static void activation_free(Com *o) { Activation *a = (Activation *)o; if (a->result) com_call((void *)a->result, 2, 0, NULL); if (a->handler) com_call(a->handler, 2, 0, NULL); free(a); }
@@ -801,7 +818,7 @@ static u32 fx_new(int kind, void **out) {
 }
 F(CreateAudioReverb) { return fx_new(FX_REVERB, P(void *, 0)); }
 F(CreateAudioVolumeMeter) { return fx_new(FX_METER, P(void *, 0)); }
-F(CreateFX) { // xapofx. CLSID của XAudio2 2.8 trở lên, rồi của XAPOFX rời đời cũ
+static u64 make_fx(Cpu *c, u32 unknown) { // xapofx. CLSID của XAudio2 2.8 trở lên, rồi của XAPOFX rời đời cũ
     static const struct { Guid id; int kind; } t[] = {
         { { 0xf5e01117, 0xd6c4, 0x485a, { 0xa3, 0xf5, 0x69, 0x51, 0x96, 0xf3, 0xdb, 0xfa } }, FX_EQ }, { { 0xc4137916, 0x2be1, 0x46fd, { 0x85, 0x99, 0x44, 0x15, 0x36, 0xf4, 0x98, 0x56 } }, FX_LIMIT },
         { { 0x7d9aca56, 0xcb68, 0x4807, { 0xb6, 0x32, 0xb1, 0x37, 0x35, 0x2e, 0x85, 0x96 } }, FX_ROOM }, { { 0x5039d740, 0xf736, 0x449a, { 0x84, 0xd3, 0xa5, 0x62, 0x02, 0x55, 0x7b, 0x87 } }, FX_ECHO },
@@ -812,8 +829,10 @@ F(CreateFX) { // xapofx. CLSID của XAudio2 2.8 trở lên, rồi của XAPOFX 
     for (int i = 0; i < (int)COUNT(t); i++) if (guid_eq(g, &t[i].id)) return fx_new(t[i].kind, P(void *, 1));
     log_api("CreateFX: hiệu ứng %08x lạ", g->a);
     *P(void *, 1) = NULL;
-    return 0x80040154;
+    return unknown;
 }
+F(CreateFX) { return make_fx(c, 0x80040154); }
+F(CreateFX8) { return make_fx(c, E_OUTOFMEMORY); } // xaudio2_8, xaudio2_9 trả mã này với CLSID lạ
 
 // ---- trộn ----
 static bool filter_flat(const XFilter *f) { return f->type == 0 && f->f >= 1 && f->q >= 1; } // Microsoft: bộ giá trị này nghĩa là không lọc
@@ -891,7 +910,9 @@ static void fx_chain(XVoice *v, float *x, int n) {
 }
 
 static void source_fire(XVoice *v, int slot, u64 ctx) { if (v->cb) x_call(v->e, v->cb, slot, slot == 2 ? 0 : 1, &ctx); }
+static bool is_wma(const SndFormat *f);
 static void source_read(XVoice *v, const XBuf *b, float *out, u32 n) {
+    if (is_wma(&v->fmt)) { memset(out, 0, sizeof(float) * n * (size_t)v->ch); return; }
     if (v->fmt.tag != 2) { snd_decode(&v->fmt, b->data + (size_t)v->at * v->fmt.align, out, (int)n); return; }
     for (u32 at = v->at; n;) {
         const u32 k = at / v->fmt.block, in = at % v->fmt.block; const u8 *p = b->data + (size_t)k * v->fmt.align;
@@ -1046,6 +1067,7 @@ static void voice_free(XVoice *v) { // giữ khoá; đã gỡ khỏi danh sách
     if (nfx) { UNLOCK(e->mu); fxs_free(fx, nfx); enter(e); }
 }
 static void ops_purge(XOp **p, const XVoice *v) { while (*p) { XOp *o = *p; if (o->v == v || o->to == v) { *p = o->next; free(o); } else p = &o->next; } }
+static bool voice_fed(const XVoice *v) { for (const XVoice *o = v->e->voices; o; o = o->next) for (int i = 0; i < o->nsend && !o->dead; i++) if (o->sends[i].to == v) return true; return false; } // giữ khoá
 static void voice_destroy(XVoice *v) { // giữ khoá
     XEngine *e = v->e;
     if (v->dead) return;
@@ -1221,7 +1243,7 @@ F(xv_matrix) {
     return ok && P(float, 4) ? op_do(v, OP_MATRIX, U32(5), 0, to, P(float, 4), 4 * s * d) : XAUDIO2(1);
 }
 F(xv_get_matrix) { V(0); enter(e); const XSend *p = send_find(v, P(XVoice, 1)); if (p && P(float, 4) && U32(2) == (u32)v->out_ch && U32(3) == (u32)p->to->ch) memcpy(P(float, 4), p->m, 4 * U32(2) * U32(3)); UNLOCK(e->mu); return 0; }
-F(xv_destroy) { V(0); enter(e); voice_destroy(v); UNLOCK(e->mu); return 0; }
+F(xv_destroy) { V(0); enter(e); if (!voice_fed(v)) voice_destroy(v); UNLOCK(e->mu); return 0; } // còn giọng khác đổ vào thì Windows không huỷ
 
 F(xs_start) { V(0); if (U32(1)) return XAUDIO2(1); return op_do(v, OP_START, U32(2), 0, NULL, NULL, 0); }
 F(xs_stop) { V(0); if (U32(1) & ~0x20u) return XAUDIO2(1); return op_do(v, OP_STOP, U32(2), 0, NULL, NULL, 0); }
@@ -1230,7 +1252,9 @@ F(xs_submit) { // XAUDIO2_BUFFER xếp sát: cờ, số byte, *dữ liệu, Play
     if (!p || !rd64(p + 8)) return E_INVALIDARG;
     const SndFormat *f = &v->fmt;
     XBuf b = { .flags = rd32(p), .bytes = rd32(p + 4), .data = (const u8 *)rd64(p + 8), .begin = rd32(p + 16), .loop_begin = rd32(p + 24), .loops = rd32(p + 32), .ctx = rd64(p + 36) };
-    const u32 total = f->tag == 2 ? (b.bytes + f->align - 1) / f->align * f->block : b.bytes / f->align, play = rd32(p + 20), loop = rd32(p + 28);
+    const u8 *seek = is_wma(f) ? P(u8, 2) : NULL; // XAUDIO2_BUFFER_WMA: *số byte PCM cộng dồn sau mỗi gói, số gói
+    if (is_wma(f) && (!seek || !rd64(seek) || !rd32(seek + 8) || b.bytes % f->align || rd32(seek + 8) != b.bytes / f->align)) return XAUDIO2(1);
+    const u32 total = seek ? rd32((const u8 *)rd64(seek) + 4 * (size_t)(rd32(seek + 8) - 1)) / (2u * f->ch) : f->tag == 2 ? (b.bytes + f->align - 1) / f->align * f->block : b.bytes / f->align, play = rd32(p + 20), loop = rd32(p + 28);
     b.end = play ? b.begin + play : total; b.loop_end = loop ? b.loop_begin + loop : b.end;
     if (!total || b.begin >= total || b.end > total || b.end <= b.begin || b.loops > 255) return XAUDIO2(1);
     if (b.loops ? b.loop_end <= b.loop_begin || b.loop_end > b.end || b.loop_end <= b.begin : b.loop_begin || loop) return XAUDIO2(1);
@@ -1306,11 +1330,20 @@ static u32 voice_finish(XEngine *e, XVoice *v, const u8 *sends, const u8 *chain,
     UNLOCK(e->mu);
     return r;
 }
+static bool xwma_format(SndFormat *f, const u8 *w) { // WAVE_FORMAT_WMAUDIO2, WMAUDIO3. Chưa có bộ giải mã: chỉ giữ thời lượng để game vẫn chạy, và ghi nhật ký
+    *f = (SndFormat){ .tag = (u16)rd32(w), .ch = (u16)(rd32(w) >> 16), .rate = rd32(w + 4), .align = (u16)rd32(w + 12), .bits = 16, .block = 1 };
+    return (f->tag == 0x161 || f->tag == 0x162) && f->ch && f->ch <= SND_MAX_CH && f->align;
+}
+static bool is_wma(const SndFormat *f) { return f->tag == 0x161 || f->tag == 0x162; }
 F(xa_source) { // (*giọng, WAVEFORMATEX, cờ, tỉ lệ tối đa, callback, đầu ra, hiệu ứng)
     XEngine *e = THIS(XEngine); u64 *o = P(u64, 1); const u8 *w = P(u8, 2); SndFormat f;
-    if (!o || !w) return E_INVALIDARG;
+    if (!o) return E_INVALIDARG;
     *o = 0;
-    if (!snd_format(&f, w) || f.rate < 1000 || f.rate > 200000) { log_api("XAudio2: chưa phát được định dạng %#x, %u bit", (u32)w[0] | (u32)w[1] << 8, (u32)w[14]); return AUDCLNT(8); } // gồm xWMA, XMA
+    if (e->ver > 27) { enter(e); const bool none = !e->master; UNLOCK(e->mu); if (none) return XAUDIO2(1); } // chưa có giọng chính thì mọi lời gọi đều sai, kể cả khi danh sách đích rỗng
+    if (!w) return E_INVALIDARG;
+    const bool wma = e->ver != 28 && xwma_format(&f, w); // bản 2.8 không nhận xWMA
+    if ((!wma && !snd_format(&f, w)) || f.rate < 1000 || f.rate > 200000) { log_api("XAudio2: chưa phát được định dạng %#x, %u bit", (u32)w[0] | (u32)w[1] << 8, (u32)w[14]); return AUDCLNT(8); } // XMA chỉ có trên Xbox
+    if (wma) log_api("XAudio2: chưa giải mã được xWMA %#x, giọng này im lặng nhưng chạy đúng thời lượng", f.tag);
     XVoice *v = voice_new(e, X_SOURCE, f.ch, f.rate, U32(3));
     if (!v) return E_OUTOFMEMORY;
     const size_t n = f.tag == 1 && w[0] == 1 && !w[1] ? 18 : 18 + (size_t)(u16)rd32(w + 16);
@@ -1318,7 +1351,7 @@ F(xa_source) { // (*giọng, WAVEFORMATEX, cờ, tỉ lệ tối đa, callback, 
     if (f.tag == 2) v->block = calloc((size_t)f.block * f.ch + 4, sizeof(float));
     if (!v->has_rs || !v->wfx || (f.tag == 2 && !v->block)) { enter(e); voice_free(v); UNLOCK(e->mu); return E_OUTOFMEMORY; }
     memcpy(v->wfx, w, n == 18 && w[0] == 1 ? 16 : n);
-    snd_format(&v->fmt, v->wfx);
+    if (wma) v->fmt = f; else snd_format(&v->fmt, v->wfx);
     v->max_ratio = argf(c, 4) > 0 ? MIN(argf(c, 4), 1024.f) : 2; v->cb = P(void, 5);
     return voice_finish(e, v, P(u8, 6), P(u8, 7), o);
 }
@@ -1448,8 +1481,9 @@ static u32 engine_new(int ver, u64 *out) {
     *out = (u64)&e->com.f[0];
     return S_OK;
 }
-F(XAudio2Create8) { return P(u64, 0) ? engine_new(28, P(u64, 0)) : E_INVALIDARG; }
-F(XAudio2Create9) { return P(u64, 0) ? engine_new(29, P(u64, 0)) : E_INVALIDARG; }
+static u64 xaudio2_create(Cpu *c, int ver) { if (!P(u64, 0)) return E_INVALIDARG; if (U32(1) & ~0x1a001u) return XAUDIO2(1); return engine_new(ver, P(u64, 0)); } // cờ: DEBUG_ENGINE, STOP_ENGINE_WHEN_IDLE, 1024_QUANTUM, NO_VIRTUAL_AUDIO_CLIENT
+F(XAudio2Create8) { return xaudio2_create(c, 28); }
+F(XAudio2Create9) { return xaudio2_create(c, 29); }
 static u32 xaudio27_create(const Guid *iid, void **out) { u64 o; const u32 r = engine_new(27, &o); return r ? r : com_give(((Face *)o)->own, iid, out); }
 
 // ======== X3DAudio ========
@@ -1468,7 +1502,8 @@ static float curve(const u8 *cv, float x, float at0, float at1) { // X3DAUDIO_DI
     return p[2 * n - 1];
 }
 static float cone_mix(const float *k, float angle, int in) { // nón: trong góc nhỏ lấy giá trị in, ngoài góc lớn lấy in + 1, ở giữa thì pha
-    const float a = k[0] / 2, b = k[1] / 2, t = angle <= a ? 0 : angle >= b ? 1 : b > a ? (angle - a) / (b - a) : 1;
+    const float slack = 0.05f; // Windows nới cả hai biên của nón thêm chừng này (đo trên máy thật)
+    const float a = k[0] / 2 + slack, b = k[1] / 2 + slack, t = angle <= a ? 0 : angle >= b ? 1 : b > a ? (angle - a) / (b - a) : 1;
     return k[in] + (k[in + 1] - k[in]) * t;
 }
 // Vị trí loa theo góc, nhưng chỉ số trong ma trận theo thứ tự bit của mặt nạ.
@@ -1505,17 +1540,17 @@ static void pan(const Speaker *layout, u32 n, float deg, float gain, float *out,
     out[left.channel * stride] += w * a;
     out[right.channel * stride] += w * b;
 }
-static u64 x3d_init(Cpu *c) { u8 *h = P(u8, 2); const float speed = argf(c, 1); if (!h || !(speed > 0)) return E_INVALIDARG; memset(h, 0, 20); wr32(h, U32(0)); wr32(h + 4, (u32)__builtin_popcount(U32(0))); memcpy(h + 8, &speed, 4); return S_OK; }
+static u64 x3d_init(Cpu *c) { u8 *h = P(u8, 2); const float speed = argf(c, 1); if (!h || !(speed > 0)) return E_INVALIDARG; const u32 mask = U32(0); wr32(h, mask); wr32(h + 4, (u32)__builtin_popcount(mask)); wr32(h + 8, mask & 8 ? (u32)__builtin_popcount(mask & 7) : ~0u); memcpy(h + 12, &speed, 4); const float next = nextafterf(speed, INFINITY); memcpy(h + 16, &next, 4); return S_OK; } // mặt nạ, số loa, chỉ số loa trầm (-1: không có), tốc độ âm
 F(X3DAudioInitialize) { return x3d_init(c); }
 F(X3DAudioCalculate) { // (handle, X3DAUDIO_LISTENER, X3DAUDIO_EMITTER, cờ, X3DAUDIO_DSP_SETTINGS), mọi struct xếp sát
     const u8 *h = P(u8, 0), *l = P(u8, 1), *e = P(u8, 2); const u32 flags = U32(3); u8 *o = P(u8, 4);
     if (!h || !l || !e || !o) return E_INVALIDARG;
     const u32 mask = rd32(h), src = rd32(o + 16), dst = rd32(o + 20); float speed, radius, inner_angle, scale, doppler, ch_radius;
-    memcpy(&speed, h + 8, 4); memcpy(&radius, e + 56, 4); memcpy(&inner_angle, e + 60, 4); memcpy(&ch_radius, e + 68, 4); memcpy(&scale, e + 120, 4); memcpy(&doppler, e + 124, 4);
+    memcpy(&speed, h + 12, 4); memcpy(&radius, e + 56, 4); memcpy(&inner_angle, e + 60, 4); memcpy(&ch_radius, e + 68, 4); memcpy(&scale, e + 120, 4); memcpy(&doppler, e + 124, 4);
     const Vec lf = vec(l), lt = vec(l + 12), lp = vec(l + 24), ep = vec(e + 32), to = { ep.x - lp.x, ep.y - lp.y, ep.z - lp.z }, lr = cross3(lt, lf);
     const float dist = len3(to), near = dist / (scale > 0 ? scale : 1);
     const float *ec = (const float *)rd64(e), *lc = (const float *)rd64(l + 48);
-    float vol = 1, lpf = 1, rev_lpf = 1, rev = 1, angle = (float)M_PI_2;
+    float vol = 1, lpf = 1, rev_lpf = 1, rev = 1, cut = 0, angle = (float)M_PI_2;
     if (dist > 0 && (ec || (flags & 64))) {
         const Vec front = vec(e + 8);
         const float cosine = -dot3(front, to) / (dist * MAX(len3(front), 1e-6f));
@@ -1523,9 +1558,9 @@ F(X3DAudioCalculate) { // (handle, X3DAUDIO_LISTENER, X3DAUDIO_EMITTER, cờ, X3
     }
     if (ec) {
         const float cone_angle = dist > 0 ? angle : 0;
-        vol *= cone_mix(ec, cone_angle, 2); lpf *= cone_mix(ec, cone_angle, 4); rev *= cone_mix(ec, cone_angle, 6);
+        vol *= cone_mix(ec, cone_angle, 2); lpf *= cone_mix(ec, cone_angle, 4); rev_lpf = lpf; rev *= cone_mix(ec, cone_angle, 6);
     }
-    if (lc && dist > 0) { const float a = acosf(MIN(MAX(dot3(lf, to) / dist, -1.f), 1.f)); vol *= cone_mix(lc, a, 2); lpf *= cone_mix(lc, a, 4); rev *= cone_mix(lc, a, 6); }
+    if (lc && dist > 0) { const float a = acosf(MIN(MAX(dot3(lf, to) / dist, -1.f), 1.f)); vol *= cone_mix(lc, a, 2); cut = cone_mix(lc, a, 4); rev *= cone_mix(lc, a, 6); }
     const u8 *vc = (const u8 *)rd64(e + 80), *fc = (const u8 *)rd64(e + 88);
     const float attenuation = near > 1 ? 1 / near : 1;
     if (flags & 1 && rd64(o)) {
@@ -1577,8 +1612,8 @@ F(X3DAudioCalculate) { // (handle, X3DAUDIO_LISTENER, X3DAUDIO_EMITTER, cờ, X3
         for (u32 i = 0; i < dst; i++) d[i] = 0;
         if (dst > 1) { d[0] = MAX(ms, 0); d[1] = MAX(-ms, 0); }
     }
-    if (flags & 4) { v = lpf * curve((const u8 *)rd64(e + 96), near, 1, 0.75f); memcpy(o + 24, &v, 4); }
-    if (flags & 8) { v = rev_lpf * curve((const u8 *)rd64(e + 104), near, 0.75f, 0.75f); memcpy(o + 28, &v, 4); }
+    if (flags & 4) { v = MAX(lpf * curve((const u8 *)rd64(e + 96), near, 1, 0.75f) - cut, 0.f); /* nón của người nghe là số trừ, không phải hệ số nhân */ memcpy(o + 24, &v, 4); }
+    if (flags & 8) { v = MAX(rev_lpf * curve((const u8 *)rd64(e + 104), near, 0.75f, 0.75f) - cut, 0.f); memcpy(o + 28, &v, 4); }
     if (flags & 16) { v = rev * curve((const u8 *)rd64(e + 112), near, 1, 0); memcpy(o + 32, &v, 4); }
     if (flags & 32) {
         float vl = 0, ve = 0;
@@ -1620,7 +1655,7 @@ typedef struct { u32 size; Vec pos, vel; u32 in, out; Vec cone; i32 cone_volume;
 typedef struct { u32 size; Vec pos, vel, front, top; float distance, rolloff, doppler; } DsEar;                        // DS3DLISTENER
 _Static_assert(sizeof(Ds3d) == 64 && sizeof(DsEar) == 64, "bố cục 3D của DirectSound");
 typedef struct DsBuf DsBuf;
-typedef struct Ds { Com com; _Atomic int hold; pthread_mutex_t mu; u32 level; DsBuf *bufs, *primary; DsEar ear, ear_next; bool ear_dirty; i32 volume, pan; } Ds;
+typedef struct Ds { Com com; _Atomic int hold; pthread_mutex_t mu; u32 level; bool ready; DsBuf *bufs, *primary; DsEar ear, ear_next; bool ear_dirty; i32 volume, pan; } Ds;
 struct DsBuf {
     Com com; Ds *ds; DsBuf *next, **link;
     DsMem *mem; u32 flags, bytes, frames; SndFormat f; u8 wfx[40]; u32 wfx_n;
@@ -1894,6 +1929,7 @@ F(ds_create) { // (DSBUFFERDESC: cỡ, cờ, số byte, 0, *định dạng), **r
     *o = 0;
     const u32 flags = rd32(d + 4), bytes = rd32(d + 8); const u8 *w = (const u8 *)rd64(d + 16);
     if (arg(c, 3)) return 0x80040110;
+    if (!ds->ready) return DSERR(170);
     if (flags & DSB_PRIMARY) {
         if (w || bytes) return E_INVALIDARG;
         LOCK(ds->mu); DsBuf *p = ds->primary; if (p) atomic_fetch_add(&p->com.ref, 1); UNLOCK(ds->mu);
@@ -1918,8 +1954,10 @@ F(ds_create) { // (DSBUFFERDESC: cỡ, cờ, số byte, 0, *định dạng), **r
     *o = (u64)&b->com.f[0];
     return S_OK;
 }
+#define DS_READY if (!THIS(Ds)->ready) return DSERR(170) // DSERR_UNINITIALIZED
 F(ds_caps) { // DSCAPS 96 byte: mọi thứ làm bằng phần mềm
     u32 *o = P(u32, 1);
+    DS_READY;
     if (!o || o[0] < 96) return E_INVALIDARG;
     memset(o + 1, 0, 92);
     o[1] = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x100 | 0x200 | 0x400 | 0x800; o[2] = 100; o[3] = 200000; o[4] = o[5] = o[6] = o[7] = 1;
@@ -1940,11 +1978,14 @@ F(ds_duplicate) {
     *o = (u64)&b->com.f[0];
     return S_OK;
 }
-F(ds_level) { if (U32(2) < 1 || U32(2) > 4) return E_INVALIDARG; THIS(Ds)->level = U32(2); return S_OK; }
-F(ds_compact) { return THIS(Ds)->level < 2 ? DSERR(70) : S_OK; }
-F(ds_speaker) { if (!P(u32, 1)) return E_INVALIDARG; *P(u32, 1) = 0x00140004; return S_OK; } // DSSPEAKER_STEREO, góc rộng
-F(ds_verify) { if (!P(u32, 1)) return E_INVALIDARG; *P(u32, 1) = 1; return S_OK; }            // DS_UNCERTIFIED
-static const ApiFn v_ds[] = { UNK, f_ds_create, f_ds_caps, f_ds_duplicate, f_ds_level, f_ds_compact, f_ds_speaker, f_ok, f_ok, f_ds_verify };
+F(ds_level) { DS_READY; if (U32(2) < 1 || U32(2) > 4) return E_INVALIDARG; THIS(Ds)->level = U32(2); return S_OK; }
+F(ds_compact) { DS_READY; return THIS(Ds)->level < 2 ? DSERR(70) : S_OK; }
+F(ds_speaker) { DS_READY; if (!P(u32, 1)) return E_INVALIDARG; *P(u32, 1) = 0x00140004; return S_OK; } // DSSPEAKER_STEREO, góc rộng
+F(ds_verify) { DS_READY; if (!P(u32, 1)) return E_INVALIDARG; *P(u32, 1) = 1; return S_OK; }            // DS_UNCERTIFIED
+static bool ds_known(const Guid *g) { return !g || guid_eq(g, &DS_DEVICE) || (g->a & ~2u) == 0xdef00000; } // NULL, thiết bị của ta, DSDEVID_Default*Playback
+F(ds_speaker_set) { DS_READY; return S_OK; }
+F(ds_init) { Ds *ds = THIS(Ds); if (ds->ready) return DSERR(162); if (!ds_known(P(Guid, 1))) return DSERR(120); ds->ready = true; return S_OK; } // đối tượng tạo bằng CoCreateInstance phải qua Initialize
+static const ApiFn v_ds[] = { UNK, f_ds_create, f_ds_caps, f_ds_duplicate, f_ds_level, f_ds_compact, f_ds_speaker, f_ds_speaker_set, f_ds_init, f_ds_verify };
 static const FaceInfo ds_faces[] = { { "IDirectSound8", v_ds, COUNT(v_ds), 0, { &IID_IDirectSound, &IID_IDirectSound8 } }, { 0 } };
 static void ds_free(Com *o) { // IDirectSound mất thì mọi bộ đệm im, dù chương trình quên nhả chúng
     Ds *ds = (Ds *)o;
@@ -1960,8 +2001,7 @@ static u32 ds_make(const Guid *iid, void **out) {
     ds->ear = (DsEar){ .size = sizeof ds->ear, .front = { 0, 0, 1 }, .top = { 0, 1, 0 }, .distance = 1, .rolloff = 1, .doppler = 1 }; ds->ear_next = ds->ear;
     return com_give(&ds->com, iid, out);
 }
-static bool ds_known(const Guid *g) { return !g || guid_eq(g, &DS_DEVICE) || (g->a & ~2u) == 0xdef00000; } // NULL, thiết bị của ta, DSDEVID_Default*Playback
-static u32 ds_open_api(Cpu *c, const Guid *iid) { if (P(void *, 1)) *P(void *, 1) = NULL; return arg(c, 2) ? 0x80040110u : !ds_known(P(Guid, 0)) ? DSERR(120) : ds_make(iid, P(void *, 1)); }
+static u32 ds_open_api(Cpu *c, const Guid *iid) { void **o = P(void *, 1); if (o) *o = NULL; if (arg(c, 2)) return 0x80040110u; if (!ds_known(P(Guid, 0))) return DSERR(120); const u32 r = ds_make(iid, o); if (!r) ((Ds *)((Face *)*o)->own)->ready = true; return r; }
 F(DirectSoundCreate) { return ds_open_api(c, &IID_IDirectSound); }
 F(DirectSoundCreate8) { return ds_open_api(c, &IID_IDirectSound8); }
 static u64 ds_list(Cpu *c, bool wide, bool in) {
@@ -2343,7 +2383,7 @@ __attribute__((constructor)) static void snd_classes(void) { // CoCreateInstance
 #define A(dll, n) { dll, #n, f_##n, NULL },
 #define X3D(dll) A(dll, X3DAudioInitialize) A(dll, X3DAudioCalculate)
 #define XAPOFX(dll) A(dll, CreateFX)
-#define XA2(dll, make) { dll, "XAudio2Create", make, NULL }, A(dll, CreateAudioReverb) A(dll, CreateAudioVolumeMeter) A(dll, CreateFX) X3D(dll)
+#define XA2(dll, make) { dll, "XAudio2Create", make, NULL }, A(dll, CreateAudioReverb) A(dll, CreateAudioVolumeMeter) { dll, "CreateFX", f_CreateFX8, NULL }, X3D(dll)
 #define COM(dll) A(dll, DllGetClassObject) A(dll, DllCanUnloadNow)
 #define AV(n) A("kernel32", n) A("avrt", n)
 #define W(n) A("winmm", n)

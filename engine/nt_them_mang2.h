@@ -84,3 +84,8 @@ bool tls_ready(const Tls *t); bool tls_ended(const Tls *t); const char *tls_erro
 int tls_version(const Tls *t); int tls_suite(const Tls *t); const char *tls_alpn(const Tls *t);
 X509 **tls_chain(const Tls *t, int *n);                                     // chuỗi máy chủ gửi, thuộc về t
 size_t tls_need(const Tls *t);                                              // số byte còn thiếu để đủ một bản ghi
+
+// ---- msacm32 (nt_them_mang2_phim.c) ----
+#define ACM_LIST(X) X(acmGetVersion) X(acmMetrics) X(acmDriverEnum) X(acmDriverID) X(acmDriverOpen) X(acmDriverClose) X(acmDriverDetailsA) X(acmDriverDetailsW) X(acmDriverMessage) X(acmDriverPriority) X(acmDriverAddA) X(acmDriverAddW) X(acmDriverRemove) \
+    X(acmFormatTagDetailsA) X(acmFormatTagDetailsW) X(acmFormatTagEnumA) X(acmFormatTagEnumW) X(acmFormatDetailsA) X(acmFormatDetailsW) X(acmFormatEnumA) X(acmFormatEnumW) X(acmFormatSuggest) X(acmFormatChooseA) X(acmFormatChooseW) X(acmFilterEnumA) X(acmFilterEnumW) X(acmFilterTagEnumA) X(acmFilterTagEnumW) \
+    X(acmStreamOpen) X(acmStreamClose) X(acmStreamReset) X(acmStreamMessage) X(acmStreamSize) X(acmStreamPrepareHeader) X(acmStreamUnprepareHeader) X(acmStreamConvert)

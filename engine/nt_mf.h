@@ -63,3 +63,8 @@ static inline void o_set32(void *o, const Guid *k, u32 v) { const u64 a[2] = { (
 static inline void o_set64(void *o, const Guid *k, u64 v) { const u64 a[2] = { (u64)k, v }; com_call(o, 22, 2, a); }
 static inline void o_setg(void *o, const Guid *k, const Guid *v) { const u64 a[2] = { (u64)k, (u64)v }; com_call(o, 24, 2, a); }
 static inline void o_setb(void *o, const Guid *k, const void *p, u32 n) { const u64 a[3] = { (u64)k, (u64)p, n }; com_call(o, 26, 3, a); }
+
+// ---- nt_mf_mci.c: hàm mci* của winmm, ghép vào bảng của nt_xaudio.c ----
+#define MCI_LIST(X) X(mciSendStringA) X(mciSendStringW) X(mciExecute) X(mciSendCommandA) X(mciSendCommandW) X(mciGetDeviceIDA) X(mciGetDeviceIDW) X(mciGetErrorStringA) X(mciGetErrorStringW) X(mciGetCreatorTask) X(mciGetYieldProc) X(mciSetYieldProc)
+#define MCI_DECL(n) u64 mci_##n(Cpu *c);
+MCI_LIST(MCI_DECL)

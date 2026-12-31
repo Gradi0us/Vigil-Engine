@@ -27,6 +27,7 @@ enum { S_OK = 0, S_FALSE = 1 };
 #define E_INVALIDARG 0x80070057u
 #define MF_E(n) (0xC00D0000u | (n))
 #define E_BUFFERTOOSMALL MF_E(0x36B1)
+#define E_INSUFFICIENT 0x8007007Au
 #define E_REQUEST MF_E(0x36B2)
 #define E_STREAMNUMBER MF_E(0x36B3)
 #define E_MEDIATYPE MF_E(0x36B4)
@@ -65,6 +66,7 @@ GUID(MT_RATE, 0x5faeeae7, 0x0290, 0x4c31, { 0x9e, 0x8a, 0xc5, 0x34, 0xf6, 0x8d, 
 GUID(MT_ALIGN, 0x322de230, 0x9eeb, 0x43bd, { 0xab, 0x7a, 0xff, 0x41, 0x22, 0x51, 0x54, 0x1d });
 GUID(MT_AVG, 0x1aab75c8, 0xcfef, 0x451c, { 0xab, 0x95, 0xac, 0x03, 0x4b, 0x8e, 0x17, 0x31 });
 GUID(MT_BITS, 0xf2deb57f, 0x40fa, 0x4764, { 0xaa, 0x33, 0xed, 0x4f, 0x2d, 0x1f, 0xf6, 0x69 });
+GUID(MT_PREFER, 0xa901aaba, 0xe037, 0x458a, { 0xbd, 0xf6, 0x54, 0x5b, 0xe2, 0x07, 0x40, 0x42 }); // MF_MT_AUDIO_PREFER_WAVEFORMATEX
 GUID(MT_USER, 0xb6bc765f, 0x4c3b, 0x40a4, { 0xbd, 0x51, 0x25, 0x35, 0xb6, 0x6f, 0xe0, 0x9d });
 GUID(MT_SEQ, 0x3c036de7, 0x3ad0, 0x4c9e, { 0x92, 0x16, 0xee, 0x6d, 0x6a, 0xc2, 0x1c, 0xb3 });
 GUID(MT_PAYLOAD, 0xbfbabe79, 0x7434, 0x4d1c, { 0x94, 0xf0, 0x72, 0xa3, 0xb9, 0xe1, 0x71, 0x88 });
@@ -89,6 +91,8 @@ GUID(IID_IMFSourceResolver, 0xfbe5a32d, 0xa497, 0x4b61, { 0xbb, 0x85, 0x97, 0xb1
 GUID(IID_VIGIL_SOURCE, 0x7d1c2a90, 0x55e1, 0x4b1d, { 0x9a, 0x31, 0x5e, 0x0c, 0x71, 0x22, 0x9b, 0x46 }); // hỏi xem nguồn có phải của ta không
 GUID(RD_D3D, 0xec822da2, 0xe1e9, 0x4b29, { 0xa0, 0xd8, 0x56, 0x3c, 0x71, 0x9f, 0x52, 0x69 });
 GUID(PD_DURATION, 0x6c990d33, 0xbb8e, 0x477a, { 0x85, 0x98, 0x0d, 0x5d, 0x96, 0xfc, 0xd8, 0x8a });
+GUID(PD_FILE_SIZE, 0x6c990d34, 0xbb8e, 0x477a, { 0x85, 0x98, 0x0d, 0x5d, 0x96, 0xfc, 0xd8, 0x8a });
+GUID(PD_MIME, 0x6c990d37, 0xbb8e, 0x477a, { 0x85, 0x98, 0x0d, 0x5d, 0x96, 0xfc, 0xd8, 0x8a });
 GUID(SA_D3D11, 0x206b4fc8, 0xfcf9, 0x4c51, { 0xaf, 0xe3, 0x97, 0x64, 0x36, 0x9e, 0x33, 0xa0 }); // MF_SA_D3D11_AWARE
 GUID(RD_CHARS, 0x6d23f5c8, 0xc5d7, 0x4a9b, { 0x99, 0x71, 0x5d, 0x11, 0xf8, 0xbc, 0xa8, 0x80 });
 GUID(RD_CALLBACK, 0x1e3dbeac, 0xbb43, 0x4c35, { 0xb5, 0x07, 0xcd, 0x64, 0x44, 0x64, 0xc9, 0x65 });
@@ -166,10 +170,10 @@ F(at_GetUINT64) { Item t; if (!val(A(0), P(Guid, 1), T_U64, &t)) return miss(A(0
 F(at_GetDouble) { Item t; if (!val(A(0), P(Guid, 1), T_R8, &t)) return miss(A(0), P(Guid, 1)); *P(u64, 2) = t.u; return S_OK; }
 F(at_GetGUID) { Item t; if (!val(A(0), P(Guid, 1), T_GUID, &t)) return miss(A(0), P(Guid, 1)); *P(Guid, 2) = t.g; return S_OK; }
 F(at_GetStringLength) { Item t; if (!val(A(0), P(Guid, 1), T_STR, &t)) return miss(A(0), P(Guid, 1)); *P(u32, 2) = t.n / 2; return S_OK; }
-F(at_GetString) { Item t; if (!val(A(0), P(Guid, 1), T_STR, &t)) return miss(A(0), P(Guid, 1)); if (P(u32, 4)) *P(u32, 4) = t.n / 2; if (U32(3) < t.n / 2 + 1) return E_BUFFERTOOSMALL; memcpy(P(u8, 2), t.p, t.n + 2u); return S_OK; }
+F(at_GetString) { Item t; if (!val(A(0), P(Guid, 1), T_STR, &t)) return miss(A(0), P(Guid, 1)); if (P(u32, 4)) *P(u32, 4) = t.n / 2; if (U32(3) < t.n / 2 + 1) return E_INSUFFICIENT; memcpy(P(u8, 2), t.p, t.n + 2u); return S_OK; }
 F(at_GetAllocatedString) { Item t; if (!val(A(0), P(Guid, 1), T_STR, &t)) return miss(A(0), P(Guid, 1)); void *p = proc_alloc(t.n + 2u, false); if (!p) return E_OUTOFMEMORY; memcpy(p, t.p, t.n + 2u); *P(void *, 2) = p; if (P(u32, 3)) *P(u32, 3) = t.n / 2; return S_OK; }
 F(at_GetBlobSize) { Item t; if (!val(A(0), P(Guid, 1), T_BLOB, &t)) return miss(A(0), P(Guid, 1)); *P(u32, 2) = t.n; return S_OK; }
-F(at_GetBlob) { Item t; if (!val(A(0), P(Guid, 1), T_BLOB, &t)) return miss(A(0), P(Guid, 1)); if (P(u32, 4)) *P(u32, 4) = t.n; if (U32(3) < t.n) return E_BUFFERTOOSMALL; memcpy(P(u8, 2), t.p, t.n); return S_OK; }
+F(at_GetBlob) { Item t; if (!val(A(0), P(Guid, 1), T_BLOB, &t)) return miss(A(0), P(Guid, 1)); if (P(u32, 4)) *P(u32, 4) = t.n; if (U32(3) < t.n) return E_INSUFFICIENT; memcpy(P(u8, 2), t.p, t.n); return S_OK; }
 F(at_GetAllocatedBlob) { Item t; if (!val(A(0), P(Guid, 1), T_BLOB, &t)) return miss(A(0), P(Guid, 1)); void *p = proc_alloc(t.n + 1u, false); if (!p) return E_OUTOFMEMORY; memcpy(p, t.p, t.n); *P(void *, 2) = p; if (P(u32, 3)) *P(u32, 3) = t.n; return S_OK; }
 F(at_GetUnknown) { Item t; if (!val(A(0), P(Guid, 1), T_UNK, &t)) return miss(A(0), P(Guid, 1)); if (!t.p) return E_NOINTERFACE; const u64 a[2] = { arg(c, 2), arg(c, 3) }; return com_call(t.p, 0, 2, a); }
 F(at_SetItem) {
@@ -203,7 +207,7 @@ static u32 sub_of(Attr *a, const Guid *k) { Item t; const Guid base = sub_guid(0
 static bool compressed(u32 s) { return !(s == SUB_RGB32 || s == SUB_ARGB32 || s == SUB_NV12 || s == SUB_YUY2 || s == SUB_IYUV || s == SUB_I420 || s == SUB_YV12 || s == 1 || s == 3); }
 F(mt_major) { Item t; if (!val(A(0), &MT_MAJOR, T_GUID, &t)) return E_ATTR; *P(Guid, 1) = t.g; return S_OK; }
 F(mt_compressed) { *P(u32, 1) = compressed(sub_of(A(0), &MT_SUB)); return S_OK; }
-F(mt_equal) { Attr *a = A(0), *b = A(1); if (!b || !P(u32, 2)) return E_POINTER; u32 f = 0; const Guid *k[2] = { &MT_MAJOR, &MT_SUB }; for (int i = 0; i < 2; i++) { Item x, y; if (val(a, k[i], T_GUID, &x) && val(b, k[i], T_GUID, &y) && guid_eq(&x.g, &y.g)) f |= 1u << i; } bool all = a->n == b->n; for (u32 i = 0; i < a->n && all; i++) { const Item *t = find(b, &a->it[i].key); all = t && same(t, &a->it[i]); } if (all) f |= 12; *P(u32, 2) = f; return f == 15 ? S_OK : S_FALSE; }
+F(mt_equal) { Attr *a = A(0), *b = A(1); if (!b || !P(u32, 2)) return E_POINTER; u32 f = 0; const Guid *k[2] = { &MT_MAJOR, &MT_SUB }; for (int i = 0; i < 2; i++) { Item x, y; if (val(a, k[i], T_GUID, &x) && val(b, k[i], T_GUID, &y) && guid_eq(&x.g, &y.g)) f |= 1u << i; } bool all = a->n == b->n; for (u32 i = 0; i < a->n && all; i++) { const Item *t = find(b, &a->it[i].key); all = t && same(t, &a->it[i]); } if (all) f |= 4; { Item x = { 0 }, y = { 0 }; const bool p = val(a, &MT_USER, T_BLOB, &x), q = val(b, &MT_USER, T_BLOB, &y); if (p == q && (!p || same(&x, &y))) f |= 8; } *P(u32, 2) = f; return f == 15 ? S_OK : S_FALSE; }
 F(mt_format) { // IMFAudioMediaType::GetAudioFormat, IMFVideoMediaType::GetVideoFormat: con trỏ sống cùng kiểu
     Attr *a = A(0); void *q = NULL; u32 n = 0; if ((sub_of(a, &MT_MAJOR) == MAJOR_AUDIO ? mf_wave_of(a, &q, &n) : mf_vidfmt_of(a, &q, &n)) || !q) return 0;
     void *k = malloc(n); if (k) memcpy(k, q, n); proc_free(q); free(a->fmt); a->fmt = k; return (u64)k;
@@ -343,7 +347,7 @@ static u32 total(Sample *s) { u32 n = 0; for (int i = 0; i < s->nbuf; i++) { u32
 static void gather(Sample *s, u8 *o) { for (int i = 0; i < s->nbuf; i++) { u8 *p; u32 k = 0; if (!buf_lock(s->buf[i], &p, &k)) continue; memcpy(o, p, k); o += k; com_call(s->buf[i], 4, 0, NULL); } }
 F(s_contig) {
     Sample *s = SM;
-    if (!s->nbuf) return E_REQUEST;
+    if (!s->nbuf) return 0x8000FFFFu; // E_UNEXPECTED
     if (s->nbuf > 1) { const u32 n = total(s); Buf *b = buf_new(n, 15); if (!b) return E_OUTOFMEMORY; gather(s, b->data); b->cur = n; for (int i = 0; i < s->nbuf; i++) release(s->buf[i]); s->buf[0] = b; s->nbuf = 1; }
     if (P(void *, 1)) { addref(s->buf[0]); *P(void *, 1) = s->buf[0]; }
     return S_OK;
@@ -512,9 +516,9 @@ static void vid_write(const VidFrame *f, u32 sub, u8 *d) { // các hàng liền 
 
 // ======== bộ biến đổi: IMFTransform ========
 
-enum { K_H264, K_AAC, K_MP3, K_RESAMPLE, K_VIDEO, K_KINDS };
+enum { K_H264, K_AAC, K_MP3, K_RESAMPLE, K_VIDEO, K_COLOR, K_KINDS };    // K_COLOR: Color Converter DMO, cùng lõi với K_VIDEO
 typedef struct {
-    u64 vt; _Atomic u32 ref; int kind; pthread_mutex_t mu; Attr *in, *out, *attrs;
+    u64 vt; _Atomic u32 ref; int kind; bool dmo; pthread_mutex_t mu; Attr *in, *out, *attrs;
     H264 *h; Aac *aac; Mp3 *mp3; Conv conv; Scaled scaled;
     bool have, drain, tail, has_pts; VidFrame vf; int w, hh, num, den; i64 pts, dur, frames;   // tiếng: pts là mốc của mẫu đầu, frames số khung đã ra từ đó
     int rate, ch, bits, orate, och, obits; bool flt, oflt, adts;
@@ -525,7 +529,8 @@ static const struct { Guid clsid, cat; const u16 *name; u32 major, sin[6], sout[
     { { 0x32d186a7, 0x218f, 0x4c75, { 0x88, 0x76, 0xdd, 0x77, 0x27, 0x3a, 0x89, 0x99 } }, { 0x9ea73fb4, 0xef7a, 0x4559, { 0x8d, 0x5d, 0x71, 0x9d, 0x8f, 0x04, 0x26, 0xc7 } }, u"Microsoft AAC Audio Decoder MFT", MAJOR_AUDIO, { 0x1610 }, { 3, 1 } },
     { { 0xbbeea841, 0x0a63, 0x4f52, { 0xa7, 0xab, 0xa9, 0xb3, 0xa8, 0x4e, 0xd3, 0x8a } }, { 0x9ea73fb4, 0xef7a, 0x4559, { 0x8d, 0x5d, 0x71, 0x9d, 0x8f, 0x04, 0x26, 0xc7 } }, u"MP3 Decoder MFT", MAJOR_AUDIO, { 0x55 }, { 3, 1 } },
     { { 0xf447b69e, 0x1884, 0x4a7e, { 0x80, 0x55, 0x34, 0x6f, 0x74, 0xd6, 0xed, 0xb3 } }, { 0x11064c48, 0x3648, 0x4ed0, { 0x93, 0x2e, 0x05, 0xce, 0x8a, 0xc8, 0x11, 0xb7 } }, u"Resampler MFT", MAJOR_AUDIO, { 3, 1 }, { 3, 1 } },
-    { { 0x88753b26, 0x5b24, 0x49bd, { 0xb2, 0xe7, 0x0c, 0x44, 0x5c, 0x78, 0xc9, 0x82 } }, { 0x302ea3fc, 0xaa5f, 0x47f9, { 0x9f, 0x7a, 0xc2, 0x18, 0x8b, 0xb1, 0x63, 0x02 } }, u"Microsoft Video Processor MFT", MAJOR_VIDEO, { SUB_NV12, SUB_YV12, SUB_IYUV, SUB_I420, SUB_YUY2, SUB_RGB32 }, { SUB_RGB32, SUB_ARGB32, SUB_NV12, SUB_IYUV, SUB_I420, SUB_YUY2 } } };
+    { { 0x88753b26, 0x5b24, 0x49bd, { 0xb2, 0xe7, 0x0c, 0x44, 0x5c, 0x78, 0xc9, 0x82 } }, { 0x302ea3fc, 0xaa5f, 0x47f9, { 0x9f, 0x7a, 0xc2, 0x18, 0x8b, 0xb1, 0x63, 0x02 } }, u"Microsoft Video Processor MFT", MAJOR_VIDEO, { SUB_NV12, SUB_YV12, SUB_IYUV, SUB_I420, SUB_YUY2, SUB_RGB32 }, { SUB_RGB32, SUB_ARGB32, SUB_NV12, SUB_IYUV, SUB_I420, SUB_YUY2 } },
+    { { 0x98230571, 0x0087, 0x4204, { 0xb0, 0x20, 0x32, 0x82, 0x53, 0x8e, 0x57, 0xd3 } }, { 0x12e17c21, 0x532c, 0x4a6e, { 0x8a, 0x1c, 0x40, 0x82, 0x5a, 0x73, 0x63, 0x97 } }, u"Color Converter MFT", MAJOR_VIDEO, { SUB_NV12, SUB_YV12, SUB_IYUV, SUB_I420, SUB_YUY2, SUB_RGB32 }, { SUB_RGB32, SUB_ARGB32, SUB_NV12, SUB_IYUV, SUB_I420, SUB_YUY2 } } };
 #define TF P(Mft, 0)
 #define E_NOTSET 0xC00D6D60u
 #define E_CHANGE 0xC00D6D61u
@@ -574,7 +579,14 @@ static Attr *snd_type(u32 sub, int rate, int ch, int bits) {
 }
 F(t_outavail) {
     Mft *t = TF; if (U32(1)) return E_STREAMNUMBER; if (!P(void *, 3)) return E_POINTER;
-    if (!t->in) return E_NOTSET;
+    if (!t->in) { // hai DMO cũ liệt kê khuôn thô ngay từ đầu, chỉ có loại lớn và loại nhỏ
+        if (t->kind == K_VIDEO && !t->dmo) return E_NO_MORE_TYPES;
+        if (t->kind != K_RESAMPLE && !t->dmo) return E_NOTSET;
+        const u32 k = list_at(mfts[t->kind].sout, U32(2)); if (!k) return E_NO_MORE_TYPES;
+        Attr *a = type_new(); if (!a) return E_OUTOFMEMORY;
+        putg(a, &MT_MAJOR, sub_guid(mfts[t->kind].major)); putg(a, &MT_SUB, sub_guid(k)); *P(void *, 3) = a;
+        return S_OK;
+    }
     const bool snd = mfts[t->kind].major == MAJOR_AUDIO; const u32 i = U32(2), s = list_at(mfts[t->kind].sout, snd ? i & 1 : i);
     if (!s || (snd && i > (t->ch > 2 ? 3u : 1u))) return E_NO_MORE_TYPES;
     return (*P(void *, 3) = snd ? snd_type(s, t->rate, i > 1 ? 2 : t->ch, s == 3 ? 32 : 16) : vid_type(s, t->w, t->hh, t->num, t->den)) ? S_OK : E_OUTOFMEMORY;
@@ -749,7 +761,7 @@ F(t_output) {
 static const ApiFn v_mft[] = { f_t_qi, f_t_addref, f_t_release, f_t_limits, f_t_count, f_notimpl, f_t_ininfo, f_t_outinfo, f_t_attrs, f_notimpl, f_notimpl, f_notimpl, f_notimpl, f_t_inavail, f_t_outavail, f_t_setin, f_t_setout, f_t_getin, f_t_getout, f_t_instat, f_t_outstat, f_notimpl, f_notimpl, f_t_message, f_t_input, f_t_output };
 static u32 mft_new(int kind, const Guid *iid, void **out) {
     *out = NULL; Mft *t = calloc(1, sizeof *t); if (!t) return E_OUTOFMEMORY;
-    t->vt = com_vtable("IMFTransform", v_mft, COUNT(v_mft)); atomic_init(&t->ref, 1); t->kind = kind; pthread_mutex_init(&t->mu, NULL); t->attrs = calloc(1, sizeof(Attr));
+    t->vt = com_vtable("IMFTransform", v_mft, COUNT(v_mft)); atomic_init(&t->ref, 1); t->kind = kind == K_COLOR ? K_VIDEO : kind; t->dmo = kind == K_COLOR; pthread_mutex_init(&t->mu, NULL); t->attrs = calloc(1, sizeof(Attr));
     if (!t->attrs) { free(t); return E_OUTOFMEMORY; }
     attr_init(t->attrs, 0, "IMFAttributes", v_attr, COUNT(v_attr));
     if (kind == K_H264) put32(t->attrs, &SA_D3D11, 1);
@@ -757,7 +769,7 @@ static u32 mft_new(int kind, const Guid *iid, void **out) {
     return e;
 }
 #define MAKER(k) static u32 make_##k(const Guid *iid, void **out) { return mft_new(k, iid, out); }
-MAKER(K_H264) MAKER(K_AAC) MAKER(K_MP3) MAKER(K_RESAMPLE) MAKER(K_VIDEO)
+MAKER(K_H264) MAKER(K_AAC) MAKER(K_MP3) MAKER(K_RESAMPLE) MAKER(K_VIDEO) MAKER(K_COLOR)
 
 // ---- tìm bộ biến đổi ----
 typedef struct { Attr a; int kind; void *obj; } Activate;
@@ -859,11 +871,29 @@ static void buf_device(Buf *b, void *dev, u32 sub, u32 rows) { b->vt3 = com_vtab
 // ======== vài hàm tính sẵn ========
 
 F(MFCreate2DMediaBuffer) { const u32 w = U32(0), h = U32(1), s = U32(2); if (!P(void *, 4)) return E_POINTER; if (!w || !h || w > 16384 || h > 16384 || compressed(s)) return E_INVALIDARG; Buf *b = buf_new(vid_size(s, w, h), 15); if (!b) return E_OUTOFMEMORY; b->pitch = (int)vid_pitch(s, w); *P(void *, 4) = b; return S_OK; }
-F(MFCalculateImageSize) { const Guid *g = P(Guid, 0); if (!g || !P(u32, 3)) return E_POINTER; if (compressed(g->a)) return E_MEDIATYPE; *P(u32, 3) = vid_size(g->a, U32(1), U32(2)); return S_OK; }
+F(MFCalculateImageSize) { const Guid *g = P(Guid, 0); if (!g || !P(u32, 3)) return E_POINTER; if (compressed(g->a)) return E_INVALIDARG; *P(u32, 3) = vid_size(g->a, U32(1), U32(2)); return S_OK; }
 F(MFGetStrideForBitmapInfoHeader) { if (!P(i32, 2)) return E_POINTER; const u32 s = U32(0); if (compressed(s)) return E_MEDIATYPE; *P(i32, 2) = is_rgb(s) ? -(i32)vid_pitch(s, U32(1)) : (i32)vid_pitch(s, U32(1)); return S_OK; }
 F(MFCopyImage) { const u64 *a = arg_list(c, 0); u8 *d = (u8 *)a[0]; const u8 *s = (const u8 *)a[2]; const i64 dp = (i32)a[1], sp = (i32)a[3]; if (!d || !s) return E_POINTER; for (u32 y = 0; y < (u32)a[5]; y++) memcpy(d + dp * y, s + sp * y, (u32)a[4]); return S_OK; }
-F(MFFrameRateToAverageTimePerFrame) { if (!U32(0) || !U32(1) || !P(u64, 2)) return E_INVALIDARG; *P(u64, 2) = (u64)U32(1) * 10000000 / U32(0); return S_OK; }
-F(MFAverageTimePerFrameToFrameRate) { const u64 t = arg(c, 0); u32 *n = P(u32, 1), *d = P(u32, 2); if (!n || !d) return E_POINTER; if (!t) { *n = 0; *d = 0; return S_OK; } static const u32 k[][2] = { {60000,1001},{60,1},{50,1},{30000,1001},{30,1},{25,1},{24000,1001},{24,1} }; for (int i = 0; i < 8; i++) { const i64 w = (i64)((u64)k[i][1] * 10000000 / k[i][0]); if (llabs(w - (i64)t) <= 1) { *n = k[i][0]; *d = k[i][1]; return S_OK; } } *n = 10000000; *d = (u32)MIN(t, 0xffffffffull); return S_OK; }
+// Các nhịp hình thông dụng có trị cố định theo tài liệu (làm tròn, riêng 23,976 là 417188); nhịp khác chia cắt
+static const struct { u32 num, den, ticks; } rates[] = { { 60000, 1001, 166833 }, { 30000, 1001, 333667 }, { 24000, 1001, 417188 }, { 60, 1, 166667 }, { 30, 1, 333333 }, { 50, 1, 200000 }, { 25, 1, 400000 }, { 24, 1, 416667 } };
+F(MFFrameRateToAverageTimePerFrame) {
+    const u64 n = U32(0), d = U32(1); u64 *o = P(u64, 2);
+    if (!o) return E_POINTER;
+    if (!n || !d) return E_INVALIDARG;
+    for (int i = 0; i < COUNT(rates); i++) if (n * rates[i].den == d * rates[i].num) { *o = rates[i].ticks; return S_OK; }
+    *o = d * 10000000 / n;
+    return S_OK;
+}
+F(MFAverageTimePerFrameToFrameRate) {
+    const u64 t = arg(c, 0); u32 *n = P(u32, 1), *d = P(u32, 2);
+    if (!n || !d) return E_POINTER;
+    if (!t) { *n = *d = 0; return S_OK; }
+    for (int i = 0; i < COUNT(rates); i++) if (llabs((i64)rates[i].ticks - (i64)t) <= (rates[i].num == 24000 ? 105 : 1)) { *n = rates[i].num; *d = rates[i].den; return S_OK; } // 417083 (chia thẳng) cũng là 23,976
+    u64 a = 10000000, b = t; while (b) { const u64 q = a % b; a = b; b = q; }
+    if (t / a > 0xffffffffull) return E_INVALIDARG;
+    *n = (u32)(10000000 / a); *d = (u32)(t / a);
+    return S_OK;
+}
 F(MFCreateWaveFormatExFromMFMediaType) { // (kiểu, WAVEFORMATEX **, cỡ *, cờ)
     Attr *a = P(Attr, 0); u8 **o = P(u8 *, 1); Item x = { 0 }; if (!a || !o) return E_POINTER;
     const u32 sub = sub_of(a, &MT_SUB), ch = get32(a, &MT_CH, 0), rate = get32(a, &MT_RATE, 0), bits = get32(a, &MT_BITS, 0); const bool ex = val(a, &MT_USER, T_BLOB, &x); const u32 n = 18 + (ex ? x.n : 0);
@@ -876,7 +906,7 @@ F(MFInitMediaTypeFromWaveFormatEx) { // (kiểu, WAVEFORMATEX *, cỡ)
     Attr *a = P(Attr, 0); const u8 *w = P(u8, 1); const u32 n = U32(2); if (!a || !w) return E_POINTER; if (n < 16) return E_INVALIDARG;
     u32 tag = *(const u16 *)w; const u32 ex = n >= 18 ? *(const u16 *)(w + 16) : 0; const u8 *x = w + 18; u32 xn = 18 + ex <= n ? ex : 0;
     if (tag == 0xfffe && xn >= 22) { tag = *(const u32 *)(w + 24); x += 22; xn -= 22; }
-    putg(a, &MT_MAJOR, sub_guid(MAJOR_AUDIO)); putg(a, &MT_SUB, sub_guid(tag)); put32(a, &MT_CH, *(const u16 *)(w + 2)); put32(a, &MT_RATE, *(const u32 *)(w + 4)); put32(a, &MT_AVG, *(const u32 *)(w + 8)); put32(a, &MT_ALIGN, *(const u16 *)(w + 12)); put32(a, &MT_BITS, *(const u16 *)(w + 14)); if (tag == 1 || tag == 3) put32(a, &MT_INDEP, 1); if (xn) put(a, &MT_USER, T_BLOB, x, xn);
+    putg(a, &MT_MAJOR, sub_guid(MAJOR_AUDIO)); putg(a, &MT_SUB, sub_guid(tag)); put32(a, &MT_PREFER, 1); put32(a, &MT_CH, *(const u16 *)(w + 2)); put32(a, &MT_RATE, *(const u32 *)(w + 4)); put32(a, &MT_AVG, *(const u32 *)(w + 8)); put32(a, &MT_ALIGN, *(const u16 *)(w + 12)); put32(a, &MT_BITS, *(const u16 *)(w + 14)); if (tag == 1 || tag == 3) put32(a, &MT_INDEP, 1); if (xn) put(a, &MT_USER, T_BLOB, x, xn);
     return S_OK;
 }
 typedef struct { u64 vt; _Atomic u32 ref; void **p; u32 n; } Coll;
@@ -951,7 +981,8 @@ F(r_setcur) {
     if (i < 0) return E_STREAMNUMBER;
     if (!a) return E_POINTER;
     const Track *t = &r->m->trk[i]; Stream *s = &r->s[i]; const u32 sub = sub_of(a, &MT_SUB), maj = sub_of(a, &MT_MAJOR);
-    if (maj != (t->kind == TRK_VIDEO ? MAJOR_VIDEO : MAJOR_AUDIO)) return E_MEDIATYPE;
+    if (!maj || !sub) return E_INVALIDARG;
+    if (maj != (t->kind == TRK_VIDEO ? MAJOR_VIDEO : MAJOR_AUDIO)) return E_CODEC;
     if (compressed(sub)) { if (sub != native_sub(t)) return E_MEDIATYPE; pthread_mutex_lock(&r->mu); s->sub = 0; pthread_mutex_unlock(&r->mu); return S_OK; }
     int w = t->w, h = t->h; const int rate = (int)get32(a, &MT_RATE, (u32)t->rate), ch = (int)get32(a, &MT_CH, (u32)t->ch), bits = (int)get32(a, &MT_BITS, sub == 3 ? 32 : 16);
     if (t->kind == TRK_VIDEO) { Item z; if (val(a, &MT_FRAME_SIZE, T_U64, &z) && z.u) { w = (int)(z.u >> 32); h = (int)(u32)z.u; } if (w < 1 || h < 1 || w > 8192 || h > 8192 || sub == 1 || sub == 3) return E_MEDIATYPE; }
@@ -968,8 +999,8 @@ F(r_setcur) {
 F(r_setpos) {
     Reader *r = RD; static const Guid z; const u8 *v = P(u8, 2);
     if (!v) return E_POINTER;
-    if (P(Guid, 1) && !guid_eq(P(Guid, 1), &z)) return MF_E(0x36C6);
-    const u16 vt = *(const u16 *)v; if (vt != 20 && vt != 21) return E_ATTRTYPE;
+    if (P(Guid, 1) && !guid_eq(P(Guid, 1), &z)) return MF_E(0x36C5); // MF_E_UNSUPPORTED_TIME_FORMAT
+    const u16 vt = *(const u16 *)v; if (vt != 20 && vt != 21) return E_INVALIDARG;
     const i64 at = *(const i64 *)(v + 8);
     pthread_mutex_lock(&r->mu);
     for (int i = 0; i < r->m->ntrk; i++) { Stream *s = &r->s[i]; if (s->dec) dec_seek(s->dec, at); s->raw = track_find(&r->m->trk[i], at, true); s->have = s->eos = s->ended = false; s->from = INT64_MIN; if (s->conv.open) conv_set(&s->conv, s->conv.ci, s->conv.ri, s->conv.co, s->conv.ro); }
@@ -1064,7 +1095,13 @@ F(r_attr) {
     Reader *r = RD; u8 *v = P(u8, 3); const Guid *g = P(Guid, 2);
     if (!v) return E_POINTER;
     memset(v, 0, 24);
-    if (U32(1) == 0xFFFFFFFFu) { if (guid_eq(g, &PD_DURATION)) { *(u16 *)v = T_U64; *(i64 *)(v + 8) = r->m->dur; return S_OK; } if (guid_eq(g, &RD_CHARS)) { *(u16 *)v = T_U32; *(u32 *)(v + 8) = 0x4 | 0x20 | 0x10; return S_OK; } return E_ATTR; }
+    if (U32(1) == 0xFFFFFFFFu) { if (guid_eq(g, &PD_DURATION)) { *(u16 *)v = T_U64; *(i64 *)(v + 8) = r->m->dur; return S_OK; } if (guid_eq(g, &RD_CHARS)) { *(u16 *)v = T_U32; *(u32 *)(v + 8) = 0x2 | 0x4 | 0x80; return S_OK; } // tua được, dừng được, không dùng mạng
+        if (guid_eq(g, &PD_FILE_SIZE)) { *(u16 *)v = T_U64; *(u64 *)(v + 8) = r->m->src.size; return S_OK; }
+        if (guid_eq(g, &PD_MIME)) {
+            static const struct { const char *kind; const u16 *mime; } k[] = { { "wav", u"audio/wav" }, { "mp3", u"audio/mpeg" }, { "aac", u"audio/vnd.dlna.adts" }, { "mp4", u"video/mp4" }, { "avi", u"video/avi" }, { "asf", u"video/x-ms-asf" } };
+            for (int i = 0; i < COUNT(k); i++) if (!strcmp(r->m->kind, k[i].kind)) { const u32 n = ((u32)wlen(k[i].mime) + 1) * 2; void *q = proc_alloc(n, false); if (!q) return E_OUTOFMEMORY; memcpy(q, k[i].mime, n); *(u16 *)v = T_STR; *(void **)(v + 8) = q; return S_OK; }
+        }
+        return E_ATTR; }
     return stream_of(r, U32(1)) < 0 ? E_STREAMNUMBER : E_ATTR;
 }
 static const ApiFn v_reader[] = { f_r_qi, f_r_addref, f_r_release, f_r_getsel, f_r_setsel, f_r_native, f_r_getcur, f_r_setcur, f_r_setpos, f_r_read, f_r_flush, f_r_service, f_r_attr };
@@ -1140,11 +1177,14 @@ bool mf_cancel(u64 key) {
     if (l) release(l->r);
     free(l); return l != NULL;
 }
-F(MFPutWorkItem) { return P(void, 1) ? job_put(result_new(NULL, P(void, 1), P(void, 2))) : E_POINTER; }
-F(MFPutWorkItem2) { return P(void, 2) ? job_put(result_new(NULL, P(void, 2), P(void, 3))) : E_POINTER; }
-F(MFPutWorkItemEx) { addref(P(void, 1)); return job_put(P(Result, 1)); }
+static _Atomic u32 queues;                       // hàng đợi riêng đã cấp: 0x80000001 trở đi
+static bool queue_ok(u32 id) { return id <= 7 || id - 0x80000001u < atomic_load(&queues); }
+#define E_QUEUE MF_E(0x36FF)
+F(MFPutWorkItem) { if (!queue_ok(U32(0))) return E_QUEUE; return P(void, 1) ? job_put(result_new(NULL, P(void, 1), P(void, 2))) : E_POINTER; }
+F(MFPutWorkItem2) { if (!queue_ok(U32(0))) return E_QUEUE; return P(void, 2) ? job_put(result_new(NULL, P(void, 2), P(void, 3))) : E_POINTER; }
+F(MFPutWorkItemEx) { if (!queue_ok(U32(0))) return E_QUEUE; addref(P(void, 1)); return job_put(P(Result, 1)); }
 F(MFInvokeCallback) { addref(P(void, 0)); return job_put(P(Result, 0)); }
-F(MFAllocateWorkQueue) { static _Atomic u32 n; *P(u32, 0) = 0x80000001u + atomic_fetch_add(&n, 1); return S_OK; }
+F(MFAllocateWorkQueue) { if (!P(u32, 0)) return E_POINTER; *P(u32, 0) = 0x80000001u + atomic_fetch_add(&queues, 1); return S_OK; }
 F(MFGetSystemTime) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (u64)t.tv_sec * 10000000 + (u64)t.tv_nsec / 100; }
 // ======== sự kiện và nguồn phim: đủ cho game mở tệp qua IMFSourceResolver ========
 
@@ -1305,8 +1345,8 @@ u32 mf_size(u32 sub, u32 w, u32 h) { return vid_size(sub, w, h); }
 bool mf_raw(u32 sub) { return !compressed(sub); }
 const char *mf_mft(int i, Guid *clsid, Guid *cat, u32 *major, const u32 **in, const u32 **out, const u16 **name) { if (i < 0 || i >= K_KINDS) return NULL; *clsid = mfts[i].clsid; *cat = mfts[i].cat; *major = mfts[i].major; *in = mfts[i].sin; *out = mfts[i].sout; *name = mfts[i].name; return "mft"; }
 
-F(MFStartup) { return S_OK; }
-__attribute__((constructor)) static void mf_classes(void) { static const ComCreate make[K_KINDS] = { make_K_H264, make_K_AAC, make_K_MP3, make_K_RESAMPLE, make_K_VIDEO }; for (int i = 0; i < K_KINDS; i++) com_register(&mfts[i].clsid, make[i]); }
+F(MFStartup) { const u32 v = U32(0); return (v & 0xffff) == 0x70 && v >> 16 <= 2 ? S_OK : MF_E(0x36E3); } // MF_VERSION của Vista là 1.0x70, từ Windows 7 là 2.0x70
+__attribute__((constructor)) static void mf_classes(void) { static const ComCreate make[K_KINDS] = { make_K_H264, make_K_AAC, make_K_MP3, make_K_RESAMPLE, make_K_VIDEO, make_K_COLOR }; for (int i = 0; i < K_KINDS; i++) com_register(&mfts[i].clsid, make[i]); }
 
 // Direct DLL activation shares the registered MFT's IClassFactory. Restrict
 // this path to the CLSID implemented by the requested in-process server.

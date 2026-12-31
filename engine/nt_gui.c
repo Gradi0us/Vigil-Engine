@@ -1332,7 +1332,7 @@ API(xinput9_1_0_XInputSetState) { return pad_rumble(c); }
     Z(gdi32, EnumObjects, r0) Z(gdi32, CreateScalableFontResourceA, r0) Z(gdi32, CreateScalableFontResourceW, r0) \
     Z(gdi32, GetAspectRatioFilterEx, r0) Z(gdi32, GetCharacterPlacementA, r0) Z(gdi32, GetCharacterPlacementW, r0) \
     Z(winmm, waveInGetNumDevs, r0) Z(winmm, midiOutGetNumDevs, r0) Z(winmm, midiInGetNumDevs, r0) Z(winmm, mixerGetNumDevs, r0) \
-    Z(winmm, auxGetNumDevs, r0) Z(winmm, mciGetErrorStringA, r0) Z(winmm, mciGetErrorStringW, r0) \
+    Z(winmm, auxGetNumDevs, r0) \
     Z(winmm, waveInOpen, rbaddev) Z(winmm, waveInClose, rbaddev) Z(winmm, waveInStart, rbaddev) Z(winmm, waveInStop, rbaddev) Z(winmm, waveInReset, rbaddev) \
     Z(winmm, waveInAddBuffer, rbaddev) Z(winmm, waveInPrepareHeader, rbaddev) Z(winmm, waveInUnprepareHeader, rbaddev) Z(winmm, waveInGetDevCapsA, rbaddev) \
     Z(winmm, waveInGetDevCapsW, rbaddev) Z(winmm, midiOutOpen, rbaddev) Z(winmm, midiOutClose, rbaddev) Z(winmm, midiOutReset, rbaddev) Z(winmm, midiOutShortMsg, rbaddev) \
@@ -1344,8 +1344,8 @@ API(xinput9_1_0_XInputSetState) { return pad_rumble(c); }
     Z(winmm, midiStreamOpen, rbaddev) Z(winmm, midiStreamClose, rbaddev) Z(winmm, midiStreamOut, rbaddev) Z(winmm, midiStreamRestart, rbaddev) Z(winmm, midiStreamStop, rbaddev) \
     Z(winmm, midiStreamProperty, rbaddev) Z(winmm, mixerOpen, rbaddev) Z(winmm, mixerClose, rbaddev) Z(winmm, mixerGetLineInfoA, rbaddev) Z(winmm, mixerGetLineInfoW, rbaddev) \
     Z(winmm, mixerGetDevCapsA, rbaddev) Z(winmm, mixerGetDevCapsW, rbaddev) Z(winmm, mixerGetLineControlsA, rbaddev) Z(winmm, mixerGetLineControlsW, rbaddev) \
-    Z(winmm, mixerGetControlDetailsA, rbaddev) Z(winmm, mixerGetControlDetailsW, rbaddev) Z(winmm, mixerSetControlDetails, rbaddev) Z(winmm, mciSendStringA, rbaddev) \
-    Z(winmm, mciSendStringW, rbaddev) Z(winmm, mciSendCommandA, rbaddev) Z(winmm, mciSendCommandW, rbaddev) Z(winmm, auxGetDevCapsA, rbaddev) Z(winmm, auxGetDevCapsW, rbaddev) \
+    Z(winmm, mixerGetControlDetailsA, rbaddev) Z(winmm, mixerGetControlDetailsW, rbaddev) Z(winmm, mixerSetControlDetails, rbaddev) \
+    Z(winmm, auxGetDevCapsA, rbaddev) Z(winmm, auxGetDevCapsW, rbaddev) \
     Z(winmm, auxGetVolume, rbaddev) Z(winmm, auxSetVolume, rbaddev) \
     Z(winmm, joyGetNumDevs, r16) \
     Z(winmm, joyGetPosEx, joy_pos_ex) Z(winmm, joyGetPos, joy_pos) Z(winmm, joyGetDevCapsA, joy_caps_a) Z(winmm, joyGetDevCapsW, joy_caps_w) Z(winmm, joySetCapture, joy_no_device) \
