@@ -273,7 +273,7 @@ void clr_interp(ClrThread *t, Frame *unused) {
     OP(NEWALLOC): { Class *const c = ip->p; SAVE; S(Object *, ip->d) = likely(c->sc != 0xff && !c->has_final) ? gc_alloc(t, c, c->size, c->sc) : obj_new(t, c); NEXT; }
     OP(NEWARR): { Class *const c = ip->p; const i64 n = S(i64, ip->a); SAVE; const u64 sz = ARR_DATA + (u64)n * c->elem->vsize; if (likely((u64)n < 4096 && sz <= 1024)) { Array *const r = (Array *)gc_alloc(t, c, sz, gc_sizeclass(sz)); r->len = (i32)n; S(Array *, ip->d) = r; } else S(u8 *, ip->d) = new_array(t, c, n); NEXT; }
     OP(NEWMD): { Class *const c = ip->p; i32 n[64]; for (int i = 0; i < ip->b; i++) n[i] = S(i32, ip->a + 8 * i); SAVE; i32 ln[32], lo[32]; const bool two = ip->b == 2 * c->rank; for (int i = 0; i < c->rank; i++) { ln[i] = n[two ? 2 * i + 1 : i]; lo[i] = two ? n[2 * i] : 0; } S(Array *, ip->d) = arr_new_md(t, c, ln, lo); NEXT; }
-    OP(NEWDLG): { SAVE; Object *const o = S(Object *, ip->a); Method *const m = S(Method *, ip->b); if (unlikely(!o)) dlg_null(t, ip->p, m); S(Object *, ip->d) = dlg_new(t, ip->p, o, m); NEXT; }
+    OP(NEWDLG): { SAVE; Object *const o = S(Object *, ip->a); Method *m = S(Method *, ip->b); if (unlikely(o && m->flags & M_ABSTRACT)) m = vt_find(o->cls, m); if (unlikely(!o)) dlg_null(t, ip->p, m); S(Object *, ip->d) = dlg_new(t, ip->p, o, m); NEXT; }
     OP(BOX): { Class *const c = ip->p; SAVE; S(Object *, ip->d) = obj_box(t, c, fp + ip->a); NEXT; }
     OP(UNBOX): { Object *const o = S(Object *, ip->a); if (unlikely(!o)) goto nre; Class *const c = ip->p; if (unlikely(o->cls != c) && !unbox_ok(o, c)) { SAVE; throw_cast(t, o->cls, c); } S(u8 *, ip->d) = (u8 *)o + OBJ_HDR; NEXT; }
     OP(UNBOXN): { Object *const o = S(Object *, ip->a); SAVE; unbox_nullable(t, ip->p, o, fp + ip->d); NEXT; }

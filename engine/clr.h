@@ -334,6 +334,7 @@ const char *image_resource(Image *im, const char *name, const u8 **p, u32 *n); /
 bool dyn_owns(Image *im, u32 tok);                       // token do Reflection.Emit cấp
 Class *dyn_class(Image *im, u32 tok, const GCtx *g); Method *dyn_method(Image *im, u32 tok, const GCtx *g); Field *dyn_field(Image *im, u32 tok, const GCtx *g); String *dyn_string(Image *im, u32 tok);
 u32 dyn_mtok(Image *im, u32 row); u32 dyn_utok(Image *im, u32 tok); bool dyn_norun(Image *im); Image *dyn_home(Image *im);
+const u8 *dyn_vasig(Image *im, u32 tok); u32 sig_extra(Image *im, u32 tok, const GCtx *g, Class **out, u32 max);
 int dyn_kind(Image *im, u32 tok); const u8 *dyn_sig(Image *im, u32 tok); const u8 *dyn_locals(Image *im); bool dyn_unmade(Image *im, u32 row); u32 dyn_list_end(Image *im, u32 row, int col); const u8 *dyn_rva(Image *im, u32 rva); const char *dyn_attr_class(Image *im, u32 row, const char **ns);
 Class *type_by_name(ClrThread *t, const char *name, Image *asker, bool icase, bool loads);
 void asm_fullname(Image *im, char *out, size_t cap);

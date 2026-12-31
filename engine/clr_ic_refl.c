@@ -208,13 +208,14 @@ IC(rh_gpinfo) { Class *c = TY(0); extern Class **gpar_constraints(Class *); Clas
 
 // ---- tìm kiểu theo tên: "A.B+C`1[[X, asm],[Y]][,]&, assembly" ----
 static Class *find_nested(Class *o, const char *nm, bool ci) { for (u32 i = 1; i <= o->im->t[T_NESTED].rows; i++) if (md(o->im, T_NESTED, i, 1) == o->row) { const u32 in = md(o->im, T_NESTED, i, 0); if (!cmp_name(md_name(o->im, T_TYPEDEF, in, 1), nm, ci)) return cls_typedef(o->im, in); } return NULL; }
+static char *tn_plus(char *s) { for (; *s; s++) if (*s == '\\' && s[1]) s++; else if (*s == '+') return s; return NULL; } // dấu '+' không bị '\' che
+static char *tn_unesc(const char *s, char *o) { char *q = o; for (; *s; s++) { if (*s == '\\' && s[1]) s++; *q++ = *s; } *q = 0; return o; }
 static Class *find_in(Image *im, char *nm, bool ci) { // nm: phần tên tới trước '[' (có '+')
-    char *in = nm; while ((in = strchr(in, '+')) && in > nm && in[-1] == '\\') in++; if (in) *in++ = 0;
+    char raw[1024]; char *in = tn_plus(nm); if (in) *in++ = 0; if (strchr(nm, '\\')) nm = tn_unesc(nm, raw);
     char *dot = strrchr(nm, '.'); const char *ns = ""; const char *base = nm; if (dot && dot > nm) { *dot = 0; ns = nm; base = dot + 1; }
     Class *c = image_find(im, ns, base); if (!c && ci) for (u32 i = 1; i <= im->t[T_TYPEDEF].rows && !c; i++) if (!im->nest_of[i] && !strcasecmp(md_name(im, T_TYPEDEF, i, 1), base) && !strcasecmp(md_name(im, T_TYPEDEF, i, 2), ns)) c = cls_typedef(im, i);
-    if (!c && dot && dot > nm && nm[strcspn(nm, "\\")]) c = NULL;
     if (dot && dot > nm) *dot = '.';
-    while (c && in) { char *nx = strchr(in, '+'); if (nx) *nx = 0; c = find_nested(c, in, ci); if (nx) *nx++ = '+'; in = nx; }
+    while (c && in) { char *nx = tn_plus(in), w[1024]; if (nx) *nx = 0; c = find_nested(c, tn_unesc(in, w), ci); if (nx) *nx++ = '+'; in = nx; }
     return c;
 }
 Image *asm_by_fullname(ClrThread *t, const char *full, Image *asker); // NULL nếu không thấy
@@ -353,6 +354,7 @@ IC(mi_invoke) {
     if (!ctor && m->hasthis) { if (!o) { *exc = clr_exc_new(t, "System.Reflection", "TargetException", "Non-static method requires a target."); RET(u64, 0); return; } { Class *n = cls_nullable_arg(m->cls); if (n && o->cls == n) { cls_ready(m->cls); Object *volatile w = obj_new(t, m->cls); val_from_obj(t, m->cls, o, w + 1); o = w; } } if (!cls_isinst(o->cls, m->cls)) { *exc = clr_exc_new(t, "System.Reflection", "TargetException", "Object does not match target type."); RET(u64, 0); return; } }
     if (m->ret && m->ret->kind == K_BYREF) { *exc = clr_exc_new(t, "System", "NotSupportedException", "ByRef return value not supported in reflection invocation."); RET(u64, 0); return; }
     if ((m->flags & M_ABSTRACT) && !m->hasthis) clr_throw_new(t, "System", "InvalidOperationException", "Cannot invoke abstract method.");
+    if (m->vararg) { *exc = clr_exc_new(t, "System", "NotSupportedException", "Vararg calling convention not supported."); RET(u64, 0); return; }
     if ((p ? p->len : 0) != m->nparams) { *exc = clr_exc_new(t, "System.Reflection", "TargetParameterCountException", "Parameter count mismatch."); RET(u64, 0); return; }
     if (ctor && !o && !(m->flags & M_STATIC)) {
         Class *c = m->cls; if (c->kind == K_SZARRAY || c->kind == K_MDARRAY) { i32 d[64], lo[32]; for (u32 i = 0; i < m->nparams; i++) if (!val_from_obj(t, K.i4, ARR(p, Object *)[i], &d[i])) throw_arg(t, "Object cannot be converted to type 'System.Int32'.");
@@ -375,6 +377,13 @@ IC(fi_get) { Object *fi = A(Object *, 0), *volatile o = A(Object *, 1); Field *f
 // TypedReference {type, Value, Type}: cùng bố cục với OP_MKREF
 static void tr_get(void *p, Class **c, u8 **at) { cls_layout(K.typedref); *c = *(Class **)((u8 *)p + cls_field(K.typedref, "type")->offset); *at = *(u8 **)((u8 *)p + cls_field(K.typedref, "Value")->offset); }
 IC(tr_obj) { Class *c; u8 *at; tr_get(A(void *, 0), &c, &at); if (!c) { RET(Object *, NULL); return; } RET(Object *, clr_box_at(t, c, at)); }
+// ArgIterator { sig, args, next_arg, num_args }: args trỏ mảng do va_pack dựng; ô ẩn trong khung của hàm vararg giữ nó sống
+static Class *ai_cls(void) { static Class *c; if (!c) c = cls_get("System", "ArgIterator"); return c; }
+#define AI(p, n, T) (*(ALIAS(T) *)((u8 *)(p) + cls_field(ai_cls(), n)->offset))
+IC(ai_setup) { u8 *it = A(u8 *, 0); Array *v = A(Array *, 1); cls_layout(ai_cls()); AI(it, "args", Array *) = v; AI(it, "next_arg", i32) = 0; AI(it, "num_args", i32) = v->len / 2; }
+static void ai_ref(u8 *it, u8 *res, Class *as) { Array *v = AI(it, "args", Array *); const i32 i = AI(it, "next_arg", i32)++; Object **q = &ARR(v, Object *)[2 * i]; Class *c = type_class(q[0]); u8 *at = c->st == S_REF ? (u8 *)&q[1] : (u8 *)(q[1] + 1); if (as) c = as; cls_layout(K.typedref); *(Class **)(res + cls_field(K.typedref, "type")->offset) = c; *(u8 **)(res + cls_field(K.typedref, "Value")->offset) = at; *(Class **)(res + cls_field(K.typedref, "Type")->offset) = c; }
+IC(ai_next) { ai_ref(A(u8 *, 0), A(u8 *, 1), NULL); } IC(ai_nextas) { ai_ref(A(u8 *, 0), A(u8 *, 1), A(Class *, 2)); }
+IC(ai_type) { u8 *it = A(u8 *, 0); RET(Class *, type_class(ARR(AI(it, "args", Array *), Object *)[2 * AI(it, "next_arg", i32)])); }
 IC(tr_make) {
     u8 *res = A(u8 *, 0); Object *o = A(Object *, 1); Array *fl = A(Array *, 2); Class *last = TY(3); u8 *at = (u8 *)o + OBJ_HDR; for (i32 i = 0; i < fl->len; i++) at += ARR(fl, Field *)[i]->offset;
     cls_layout(K.typedref); *(Class **)(res + cls_field(K.typedref, "type")->offset) = last; *(u8 **)(res + cls_field(K.typedref, "Value")->offset) = at; *(Class **)(res + cls_field(K.typedref, "Type")->offset) = last;
@@ -630,6 +639,7 @@ const IcEnt ic_refl[] = {
     { "System.Runtime.Remoting.Messaging.AsyncResult::Invoke", ar_invoke },
     { "Mono.RuntimeGPtrArrayHandle::GPtrArrayFree", pa_free }, { "Mono.RuntimeClassHandle::GetTypeFromClass", rh_same }, { "System.Type::internal_from_handle", ty_fromhandle },
 #define RT(n) "System.RuntimeType::" n
+    { "System.ArgIterator::Setup", ai_setup }, { "System.ArgIterator::IntGetNextArg", ai_next }, { "System.ArgIterator::IntGetNextArgWithType", ai_nextas }, { "System.ArgIterator::IntGetNextArgType", ai_type },
     { RT("GetCorrespondingInflatedMethod"), rt_infm }, { RT("GetCorrespondingInflatedConstructor"), rt_infm }, { RT("make_array_type"), ty_md }, { RT("make_byref_type"), ty_ref }, { RT("MakePointerType"), ty_ptr }, { RT("MakeGenericType"), ty_inst }, { RT("GetMethodsByName_native"), ty_methods }, { RT("GetPropertiesByName_native"), ty_props }, { RT("GetConstructors_native"), ty_ctors }, { RT("GetFields_native"), ty_fields }, { RT("GetEvents_native"), ty_events }, { RT("GetNestedTypes_native"), ty_nested }, { RT("GetInterfaceMapData"), ty_ifmap }, { RT("GetGUID"), ty_guid }, { RT("GetPacking"), ty_packing }, { RT("GetTypeCodeImplInternal"), ty_code }, { RT("CreateInstanceInternal"), ty_create }, { RT("get_DeclaringMethod"), ty_declmethod }, { RT("getFullName"), ty_fullname }, { RT("GetGenericArgumentsInternal"), ty_gargs }, { RT("GetGenericParameterPosition"), ty_gpos }, { RT("GetInterfaces"), ty_itfs }, { RT("get_DeclaringType"), ty_decltype }, { RT("get_Name"), ty_name }, { RT("get_Namespace"), ty_ns },
 #define RH(n) "System.RuntimeTypeHandle::" n
     { RH("GetAttributes"), rh_attrs }, { RH("GetMetadataToken"), rh_token }, { RH("GetGenericTypeDefinition_impl"), rh_gdef }, { RH("GetCorElementType"), rh_et }, { RH("HasInstantiation"), rh_hasinst }, { RH("IsInstanceOfType"), rh_isinst }, { RH("HasReferences"), rh_hasrefs }, { RH("GetArrayRank"), rh_rank }, { RH("GetAssembly"), rh_asm }, { RH("GetElementType"), rh_elem }, { RH("GetModule"), rh_mod }, { RH("IsGenericVariable"), rh_isvar }, { RH("GetBaseType"), rh_base }, { RH("type_is_assignable_from"), rh_assign }, { RH("IsGenericTypeDefinition"), rh_isgdef }, { RH("GetGenericParameterInfo"), rh_gpinfo }, { RH("is_subclass_of"), rh_subclass }, { RH("IsByRefLike"), rh_reflike }, { RH("internal_from_name"), rh_byname },

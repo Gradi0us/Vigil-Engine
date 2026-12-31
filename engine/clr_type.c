@@ -264,7 +264,7 @@ void sig_skip1(const u8 **p) { // bỏ qua đúng một kiểu mà không nạp 
         case ET_PTR: case ET_BYREF: case ET_SZARRAY: case ET_PINNED: case ET_SENTINEL: need++; break; case ET_CMOD_REQD: case ET_CMOD_OPT: sig_u(p); need++; break;
         case ET_VALUETYPE: case ET_CLASS: case ET_VAR: case ET_MVAR: sig_u(p); break; case ET_GENERICINST: (*p)++; sig_u(p); need += (int)sig_u(p); break;
         case ET_ARRAY: { sig_skip1(p); sig_u(p); for (int k = 0; k < 2; k++) { u32 z = sig_u(p); while (z--) sig_u(p); } break; }
-        case ET_FNPTR: { const u32 cc = *(*p)++; if (cc & 0x10) sig_u(p); need += (int)sig_u(p) + 1; break; } default: break; } }
+        case ET_FNPTR: { const u32 cc = *(*p)++; if (cc & 0x10) sig_u(p); need += (int)sig_u(p) + 1; break; } case ET_INTERNAL: *p += 8; break; default: break; } }
 }
 static void skip_sig(Image *im, const u8 **p) { GCtx g = { 0 }; (void)g;
     u32 cc = *(*p)++, n; if (cc & 0x10) sig_u(p); n = sig_u(p);
@@ -317,6 +317,12 @@ Class *cls_sig(Image *im, const u8 **p, const GCtx *g) {
         default: clr_type_error("System", "BadImageFormatException", "Bad element type 0x%02x in signature.", e); return NULL;
         }
     }
+}
+// Kiểu của các tham số sau dấu "..." ở nơi gọi vararg; trả về số lượng, ~0u nếu lỗi
+u32 sig_extra(Image *im, u32 tok, const GCtx *g, Class **out, u32 max) {
+    const u8 *p; if (im->dyn) p = dyn_vasig(im, tok); else if (tok >> 24 == T_MEMBERREF) p = md_blob(im, md(im, T_MEMBERREF, tok & 0xffffff, 2), NULL); else return 0; // MethodDef: không có gì thêm
+    if (!p) return 0; const u8 cc = *p++; if (cc & 0x10) sig_u(&p); const u32 n = sig_u(&p); u32 k = 0; bool more = false; if (!im->dyn) sig_skip1(&p);
+    for (u32 i = 0; i < n; i++) { if (*p == ET_SENTINEL) { p++; more = true; } if (!more) { sig_skip1(&p); continue; } if (k == max || !(out[k++] = cls_sig(im, &p, g))) return ~0u; } return k;
 }
 Class *cls_get(const char *ns, const char *name) {
     char buf[128]; snprintf(buf, sizeof buf, "%s", name); char *in = strchr(buf, '/'); if (in) *in++ = 0;
@@ -503,6 +509,7 @@ void mth_sig(Method *m) {
         m->ret = ret; m->params = par; m->nparams = (u16)np; m->vararg = va;
         u32 a = m->hasthis ? 8 : 0;
         for (u32 i = 0; i < np; i++) { cls_layout(par[i]); a += (par[i]->vsize + 7) & ~7u; }
+        if (va) a += 8; // vararg: tham số ẩn cuối cùng, xem va_pack trong clr_trans.c
         cls_layout(ret); m->argsize = a; m->rsize = (ret->vsize + 7) & ~7u;
         __atomic_store_n(&m->resolved, 1, __ATOMIC_RELEASE);
     }

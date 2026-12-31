@@ -411,12 +411,25 @@ out:
 }
 static void set_args(Tr *t, Ent *e, u32 n, i32 shift) { for (u32 i = n; i--;) { if (!shift) home(t, &e[i]); else { Ent x = e[i]; put(t, &x, e[i].home + shift); } } const i32 end = n ? e[n - 1].home + e[n - 1].size + shift : t->top + shift; if (end > t->max) t->max = end; }
 static bool intrinsic(Tr *t, Method *m, Ent *a, u32 n);
+// Lời gọi vararg: các tham số sau "..." gói vào một object[] { kiểu, giá trị đóng hộp, kiểu, giá trị... } đặt ở ô ẩn ngay sau tham số cố định.
+// Hàm được gọi đọc nó qua __arglist (RuntimeArgumentHandle) và ArgIterator, xem ai_* trong clr_ic_refl.c.
+static void va_pack(Tr *t, Image *im, u32 tok, const GCtx *g) {
+    Class *x[128]; const u32 n = sig_extra(im, tok, g, x, 128); if (n == ~0u) { bad(t); t->fail = true; return; } if (t->sp < n) { t->fail = true; return; }
+    Class *const ac = K.a_object; cls_layout(ac); cls_vtable(ac); push_c8(t, 2 * n, V_I8, NULL); { Ent k = pop(t); const i32 s = src(t, &k), d = push(t, ac); emit(t, OP_NEWARR, d, s, 0, ac); }
+    const Ent arr = t->st[t->sp - 1]; const u32 at = t->sp - 1 - n;
+    for (u32 i = 0; i < n; i++) {
+        Class *c = x[i]; Ent v = t->st[at + i]; cls_layout(c); cls_vtable(c); if (cls_nullable_arg(c) || c->is_byreflike) clr_unsupported("tham số vararg kiểu %s", c->name); coerce(t, &v, c); i32 s = src(t, &v);
+        if (c->st != S_REF) { cls_ready(c); const i32 d = push(t, K.object); emit(t, OP_BOX, d, s, 0, c->is_vt ? c : K.i); s = d; }
+        push_c8(t, (i64)type_object(t->t, c), V_REF, K.type); Ent ty = pop(t); const i32 ts = src(t, &ty); t->top = ty.home + 8; Ent k0 = { .k = E_C4, .v = V_I4, .imm = 2 * i, .home = t->top }, k1 = k0; k1.imm++; const i32 room = t->top + 8; t->top += 16; if (t->top > t->max) t->max = t->top;
+        i32 k = src(t, &k0); emit(t, OP_STE8, arr.home, k, ts, PU(8)); k1.home = room; k = src(t, &k1); emit(t, OP_STE8, arr.home, k, s, PU(8)); while (t->sp > at + n + 1) pop(t); t->top = arr.home + 8;
+    }
+    if (bad(t)) return; const i32 to = n ? t->st[at].home : arr.home; if (to != arr.home) emit(t, OP_MOV8, to, arr.home, 0, NULL); t->st[at] = arr; t->st[at].home = to; t->st[at].ins = -1; t->sp = at + 1; t->top = to + 8;
+}
 static void do_call(Tr *t, Method *m, bool virt, Class *constr) {
     mth_sig(m); if (bad(t)) return;
-    if (m->vararg) clr_unsupported("gọi hàm varargs %s", m->name);
-    const u32 n = m->nparams + m->hasthis; Ent args[260]; if (n > 256 || t->sp < n) { pop(t); t->fail = true; return; }
+    const u32 n = m->nparams + m->hasthis + m->vararg; Ent args[260]; if (n > 256 || t->sp < n) { pop(t); t->fail = true; return; }
     for (u32 i = n; i--;) { args[i] = pop(t); }
-    for (u32 i = n; i--;) { const u32 pi = i - m->hasthis; if (!m->hasthis || i) coerce(t, &args[i], m->params[pi]); else if (args[0].v == V_I4) as_v(t, &args[0], V_I8); }
+    for (u32 i = n; i--;) { const u32 pi = i - m->hasthis; if (pi == m->nparams && (i || !m->hasthis)) continue; if (!m->hasthis || i) coerce(t, &args[i], m->params[pi]); else if (args[0].v == V_I4) as_v(t, &args[0], V_I8); }
     if (t->fail) return;
     const i32 base = t->top; const bool has_ret = m->ret->st != S_VOID; bool direct = !virt; bool tail = t->tail; t->tail = false;
     for (u32 i = 0; tail && i < n; i++) if (args[i].k == E_ADDR  || (!i && m->hasthis && m->cls->is_vt)) tail = false;
@@ -480,7 +493,7 @@ static void do_call(Tr *t, Method *m, bool virt, Class *constr) {
     else { if (base + 8 > t->max) t->max = base + 8; emit(t, op, base, base, b, p); }
 }
 static void do_newobj(Tr *t, Method *m) {
-    Class *c = m->cls; mth_sig(m); cls_layout(c); cls_vtable(c); if (bad(t)) return;
+    Class *c = m->cls; mth_sig(m); cls_layout(c); cls_vtable(c); if (bad(t)) return; if (m->vararg) clr_unsupported("hàm tạo vararg của %s", c->name);
     const u32 n = m->nparams; Ent args[260]; if (n > 256 || t->sp < n) { t->fail = true; return; }
     for (u32 i = n; i--;) { args[i] = pop(t); }
     for (u32 i = n; i--;) coerce(t, &args[i], m->params[i]);
@@ -761,6 +774,7 @@ static __attribute__((noinline)) bool translate_body(Tr *t, Ctx *cx, Body *body)
             Method *m = mth_token(cx->im, R32(p + 1), &cx->g, NULL); if (!m || bad(t)) { t->fail = true; return false; }
             if (!may_call(t, cx->m, cx->im, m)) return false;
             if (o == 0x28 && !constr && (m->flags & M_ABSTRACT)) { clr_type_error("System", "BadImageFormatException", "Bad IL format."); t->fail = true; return false; }
+            mth_sig(m); if (m->vararg) { if (m->is_pinvoke) clr_unsupported("P/Invoke vararg %s", m->name); va_pack(t, cx->im, R32(p + 1), &cx->g); if (t->fail) return false; }
             do_call(t, m, o == 0x6f && m->hasthis, constr); constr = NULL; break;
         }
         case 0x29: { // calli
@@ -914,7 +928,7 @@ static __attribute__((noinline)) bool translate_body(Tr *t, Ctx *cx, Body *body)
             if (!c) goto invalid; t->sp = cx->base_n; emit(t, OP_ENDFIN, 0, c->slot, 0, NULL); dead = true; break;
         }
         case 0xdd: case 0xde: leave(t, cx, i, next + (o == 0xdd ? R32(p + 1) : (u32)(i32)(i8)p[1])); dead = true; break;
-        case 0x100: clr_unsupported("arglist");
+        case 0x100: { if (!cx->m->vararg) goto invalid; const i32 d = push(t, cls_get("System", "RuntimeArgumentHandle")); emit(t, OP_MOV8, d, (i32)cx->m->argsize - 8, 0, NULL); break; }
         case 0x101: compare(t, C_EQ); break; case 0x102: compare(t, C_GT); break; case 0x103: compare(t, C_GTU); break; case 0x104: compare(t, C_LT); break; case 0x105: compare(t, C_LTU); break;
         case 0x106: { Method *m = mth_token(cx->im, R32(p + 2), &cx->g, NULL); if (!m || bad(t)) { t->fail = true; return false; } if (!may_call(t, cx->m, cx->im, m)) return false; mth_sig(m); if (!m->cls->before_field_init && (m->flags & M_STATIC)) cinit(t, m->cls); push_c8(t, (i64)m, V_I8, K.i); break; }
         case 0x107: { Method *m = mth_token(cx->im, R32(p + 2), &cx->g, NULL); if (!m || bad(t)) { t->fail = true; return false; } mth_sig(m); cls_vtable(m->cls); Ent a = pop(t); const i32 s = src(t, &a), d = pushv(t, V_I8); emit(t, OP_LDFTNV, d, s, 0, m); break; }
@@ -978,7 +992,7 @@ bool clr_translate(ClrThread *th, Method *m) {
     cx.nargs = m->nparams + m->hasthis; ctx_alloc(&cx, cx.nargs); i32 off = 0;
     for (u32 i = 0; i < cx.nargs; i++) { Class *c = m->hasthis ? (i ? m->params[i - 1] : m->cls->is_vt ? cls_byref(m->cls) : m->cls) : m->params[i]; cls_layout(c); cx.av[i] = (Var){ .off = off, .c = c, .v = vk(c), .small = c->st < S_I4 }; off += slot_size(c); }
     for (u32 i = 0; i < b.size;) { const u8 *q = b.il + i; u32 k = ~0u; if (*q == 0x0f) k = q[1]; else if (*q == 0xfe && q[1] == 0x0a) k = R16(q + 2); if (k < cx.nargs) cx.av[k].addr = 1; i += il_len(q); }
-    t->top = t->max = off; t->cx = &cx;
+    if (m->vararg) off += 8; t->top = t->max = off; t->cx = &cx;
     if (b.neh) { // khối bảo vệ
         cx.cl = calloc(b.neh, sizeof *cx.cl); cx.ncl = b.neh;
         for (u32 i = 0; i < b.neh; i++) {

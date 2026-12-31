@@ -237,7 +237,7 @@ static void lda(int d, i32 off) { addi(8, d, FP, off); }
 // ---- hàm C phụ ----
 static void h_newarr(ClrThread *t, Class *c, i64 n, u8 *d) { *(ALIAS(Object *) *)d = (Object *)arr_new(t, c, n); }
 static void h_box(ClrThread *t, Class *c, u8 *a, u8 *d) { *(ALIAS(Object *) *)d = obj_box(t, c, a); }
-static void h_newdlg(ClrThread *t, Class *c, Object *o, Method *m, u8 *d) { extern void dlg_null(ClrThread *, Class *, Method *); if (!o) dlg_null(t, c, m); *(ALIAS(Object *) *)d = dlg_new(t, c, o, m); }
+static void h_newdlg(ClrThread *t, Class *c, Object *o, Method *m, u8 *d) { extern void dlg_null(ClrThread *, Class *, Method *); if (!o) dlg_null(t, c, m); if (unlikely(m->flags & M_ABSTRACT)) m = vt_find(o->cls, m); *(ALIAS(Object *) *)d = dlg_new(t, c, o, m); }
 static void h_convo(ClrThread *t, u64 v, int code, u8 *d) { extern u64 conv_ovf(ClrThread *, u64, int); *(ALIAS(u64) *)d = conv_ovf(t, v, code); }
 static void h_tls(ClrThread *t, Field *f, u8 *d) { *(ALIAS(void *) *)d = static_addr(t, f); }
 extern void gc_park_now(ClrThread *t); extern _Noreturn void overflow(ClrThread *t);

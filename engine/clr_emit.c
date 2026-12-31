@@ -13,7 +13,7 @@
 extern void cls_ready(Class *c); extern void clr_clear_type_error(void);
 #define DYN 0x800000u
 enum { DT = 1, DM, DF, DS, DSTR }; // loại đã biết sẵn: kiểu, phương thức, trường, chữ ký, chuỗi
-typedef struct { u32 tok; u8 k; void *res; u64 gc; } Ent;
+typedef struct { u32 tok; u8 k; void *res; u64 gc; const u8 *va; } Ent; // va: lời gọi vararg, chữ ký chỉ gồm các tham số sau "..."
 struct Dyn {
     bool dm, norun; Ent *e; u32 n, cap; i32 *hash; u32 mask; u32 next[T_COUNT * 2]; // bảng token động; norun: AssemblyBuilderAccess không có Run
     Image *home; u32 *mrow, *mtok, mcap; u64 *kk; u32 *kv, kn, kmask;  // DynamicMethod: module chứa nó. Số table_idx của MethodBuilder <-> dòng. Đối tượng đã cấp token
@@ -52,7 +52,7 @@ static Image *dyn_image(const char *name) {
 static void ent_put(Image *im, u32 tok, u8 k, void *res, Object *o) {
     struct Dyn *d = im->dyn; if (d->n * 2 >= d->mask) { const u32 m = d->mask ? d->mask * 2 + 1 : 63; i32 *h = malloc((m + 1) * 4ul); memset(h, 0xff, (m + 1) * 4ul); for (u32 i = 0; i < d->n; i++) { u32 x = d->e[i].tok * 2654435761u >> 7 & m; while (h[x] >= 0) x = (x + 1) & m; h[x] = (i32)i; } free(d->hash); d->hash = h; d->mask = m; }
     u32 x = tok * 2654435761u >> 7 & d->mask; while (d->hash[x] >= 0) { if (d->e[d->hash[x]].tok == tok) { Ent *q = &d->e[d->hash[x]]; q->k = k; q->res = res; if (o) gch_set(q->gc, o); return; } x = (x + 1) & d->mask; }
-    if (d->n == d->cap) { d->cap = d->cap * 2 + 32; d->e = realloc(d->e, d->cap * sizeof *d->e); } d->e[d->n] = (Ent){ tok, k, res, o ? gch_new(o, 2) : 0 }; d->hash[x] = (i32)d->n++;
+    if (d->n == d->cap) { d->cap = d->cap * 2 + 32; d->e = realloc(d->e, d->cap * sizeof *d->e); } d->e[d->n] = (Ent){ tok, k, res, o ? gch_new(o, 2) : 0, NULL }; d->hash[x] = (i32)d->n++;
 }
 static Ent *ent_get(Image *im, u32 tok) { struct Dyn *d = im->dyn; if (!d->mask) return NULL; for (u32 x = tok * 2654435761u >> 7 & d->mask; d->hash[x] >= 0; x = (x + 1) & d->mask) if (d->e[d->hash[x]].tok == tok) return &d->e[d->hash[x]]; return NULL; }
 static bool tok_ref(u32 tok) { const u32 tb = tok >> 24; return tb == T_TYPEREF || tb == T_MEMBERREF || tb == T_TYPESPEC || tb == T_METHODSPEC; } // các bảng này không có dòng thật: đánh số từ 1 như tệp do Mono, .NET dựng
@@ -272,7 +272,13 @@ static u32 obj_token(Object *mb, Object *o, bool open) { // open: kiểu generic
     if (!k) { k = tok_new(im, tb, 0, NULL, o); if (key) { d->kk[x] = kk; d->kv[x] = k; d->kn++; } } UNLOCK(); return k;
 }
 IC(em_token) { if (!A(Object *, 1)) throw_argnull(t, "obj"); RET(u32, obj_token(A(Object *, 0), A(Object *, 1), A(u8, 2))); }
-IC(em_mtoken) { Array *v = A(Array *, 2); if (v && v->len) clr_unsupported("gọi phương thức vararg trong Reflection.Emit"); if (!A(Object *, 1)) throw_argnull(t, "method"); RET(u32, obj_token(A(Object *, 0), A(Object *, 1), true)); }
+const u8 *dyn_vasig(Image *im, u32 tok) { Ent *e = ent_get(im, tok); return e ? e->va : NULL; }
+IC(em_mtoken) {
+    Array *v = A(Array *, 2); Object *o = A(Object *, 1); if (!o) throw_argnull(t, "method");
+    if (v && v->len) { // EmitCall kèm kiểu của các tham số thêm: mỗi nơi gọi một token
+        Image *im = mod_image(A(Object *, 0)); Buf b = { 0 }; b1(&b, 5); bu(&b, (u32)v->len); b1(&b, ET_SENTINEL); LOCKED(); for (i32 i = 0; i < v->len; i++) enc_type(t, &b, ARR(v, Object *)[i]); u8 *s = perm(b.n + 1); memcpy(s, b.p, b.n); free(b.p); const u32 k = tok_new(im, T_MEMBERREF, 0, NULL, o); ent_get(im, k)->va = s; UNLOCK(); if (clr_pending_type_error()) clr_throw_type_error(t); RET(u32, k); return;
+    }
+ RET(u32, obj_token(A(Object *, 0), A(Object *, 1), true)); }
 IC(em_reg) { Object *mb = A(Object *, 0), *o = A(Object *, 1); const u32 k = A(u32, 2); LOCKED(); ent_put(mod_image(mb), k, 0, NULL, o); UNLOCK(); }
 IC(em_getreg) { Ent *e = ent_get(mod_image(A(Object *, 0)), A(u32, 1)); RET(Object *, e && e->gc ? gch_get(e->gc) : NULL); }
 // ---- AssemblyBuilder.Save: đổi Image trong bộ nhớ thành tệp PE ----
@@ -343,7 +349,10 @@ static u32 sv_method(Sv *S, Method *m) { // token
 }
 static u32 sv_field(Sv *S, Field *f) { Class *c = f->cls; if (c->kind == K_DEF && c->im == S->im && !c->is_gdef) return 0x04000000u | S->fm[f->row]; u32 *at = map_at(&S->mptr, (u64)f); if (*at) return *at; Image *si = (c->kind == K_INST ? c->gdef : c)->im; const u32 sg = sv_sigblob(S, si, md_blob(si, md(si, T_FIELD, f->row, 2), NULL)), par = sv_parent(S, c), r = 0x0a000000u | SROW(T_MEMBERREF, par, sv_str(S, f->name), sg); *map_at(&S->mptr, (u64)f) = r; return r; }
 static u32 sv_ctype(Sv *S, u32 v, bool open) { if (!v) return 0; Class *c = cls_token(S->im, tok_typedefref(v), NULL); te(S->t); return sv_coded(S, c, open); } // cột TypeDefOrRef cũ -> mới
-static u32 sv_mtok(Sv *S, u32 tok) { if (tok >> 24 == T_METHOD && !(tok & DYN) && !ent_get(S->im, tok)) return 0x06000000u | S->mm[tok & 0xffffff]; Method *m = NULL; Ent *e; Object *o = dyn_obj(S->im, tok, &e); if (o) m = obj_method(S->t, S->im, o, NULL, true); te(S->t); if (!m) clr_throw_new(S->t, "System", "BadImageFormatException", "Bad method token 0x%08x.", tok); return sv_method(S, m); }
+static u32 sv_mtok(Sv *S, u32 tok) { if (tok >> 24 == T_METHOD && !(tok & DYN) && !ent_get(S->im, tok)) return 0x06000000u | S->mm[tok & 0xffffff]; Method *m = NULL; Ent *e; Object *o = dyn_obj(S->im, tok, &e); if (o) m = obj_method(S->t, S->im, o, NULL, true); te(S->t); if (!m) clr_throw_new(S->t, "System", "BadImageFormatException", "Bad method token 0x%08x.", tok);
+    const u8 *va = tok & DYN || tok_ref(tok) ? dyn_vasig(S->im, tok) : NULL; if (!va) return sv_method(S, m);
+    Buf a = { 0 }, b = { 0 }; const u8 *p = m->sig ? m->sig : md_blob(m->im, md(m->im, T_METHOD, m->row, 4), NULL); sv_msig(S, &a, m->im, &p); p = a.p; const u8 cc = *p++; const u32 n = sig_u(&p); va++; const u32 x = sig_u(&va); va++; // chữ ký ở nơi gọi: tham số cố định, dấu ngăn, tham số thêm
+    b1(&b, cc); bu(&b, n + x); bn(&b, p, (u32)(a.n - (p - a.p))); b1(&b, ET_SENTINEL); for (u32 i = 0; i < x; i++) sv_sig(S, &b, S->im, &va); free(a.p); const u32 par = sv_parent(S, m->cls); return 0x0a000000u | SROW(T_MEMBERREF, par, sv_str(S, m->name), sv_bufblob(S, &b)); }
 static u32 sv_token(Sv *S, u32 tok, u32 op) {
     static const u8 tt[3] = { T_TYPEDEF, T_TYPEREF, T_TYPESPEC }; const u32 tb = tok >> 24; Image *im = S->im; if (tb == 0x70) { String *s = dyn_string(im, tok); return s ? sv_us(S, s) : tok; }
     if (op == 0x29) { const u8 *q = dyn_sig(im, tok); if (!q) return tok; return 0x11000000u | SROW(T_SIGNATURE, sv_sigblob(S, im, q)); }
