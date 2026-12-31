@@ -250,6 +250,81 @@ static Buf *buf_new(u32 max, u32 align) {
 F(MFCreateMemoryBuffer) { if (!P(void *, 1)) return E_POINTER; void *b = buf_new(U32(0), 15); *P(void *, 1) = b; return b ? S_OK : E_OUTOFMEMORY; }
 F(MFCreateAlignedMemoryBuffer) { if (!P(void *, 2)) return E_POINTER; const u32 a = U32(1); if (a & (a + 1) || a > 4095) return E_INVALIDARG; void *b = buf_new(U32(0), MAX(a, 15)); *P(void *, 2) = b; return b ? S_OK : E_OUTOFMEMORY; }
 
+// A view keeps a COM reference, never a raw address past Unlock. Forward Lock
+// to support a caller's own IMFMediaBuffer (and nested views), not just Buf.
+typedef struct {
+    u64 vt;
+    _Atomic u32 ref, current;
+    void *source;
+    u32 offset, length;
+} MediaView;
+#define MV P(MediaView, 0)
+F(mv_qi) {
+    const Guid *id = P(Guid, 1);
+    void **out = P(void *, 2);
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (!id) return E_POINTER;
+    if (!guid_eq(id, &IID_IUnknown) && !guid_eq(id, &IID_IMFMediaBuffer)) return E_NOINTERFACE;
+    *out = MV;
+    atomic_fetch_add(&MV->ref, 1);
+    return S_OK;
+}
+F(mv_addref) { return atomic_fetch_add(&MV->ref, 1) + 1; }
+F(mv_release) {
+    MediaView *v = MV;
+    u32 n = atomic_fetch_sub(&v->ref, 1) - 1;
+    if (!n) { release(v->source); free(v); }
+    return n;
+}
+F(mv_lock) {
+    MediaView *v = MV;
+    u8 **out = P(u8 *, 1), *base = NULL;
+    u32 *max = P(u32, 2), *length = P(u32, 3), capacity = 0;
+    if (!out) return E_POINTER;
+    *out = NULL;
+    u64 a[] = { (u64)&base, (u64)&capacity, 0 };
+    u32 hr = com_call(v->source, 3, 3, a);
+    if ((i32)hr < 0) return hr;
+    if ((!base && (v->offset || v->length)) || v->offset > capacity || v->length > capacity - v->offset) {
+        com_call(v->source, 4, 0, NULL);
+        return E_INVALIDARG;
+    }
+    *out = base ? base + v->offset : NULL;
+    if (max) *max = v->length;
+    if (length) *length = v->current;
+    return S_OK;
+}
+F(mv_unlock) { return com_call(MV->source, 4, 0, NULL); }
+F(mv_cur) { if (!P(u32, 1)) return E_POINTER; *P(u32, 1) = MV->current; return S_OK; }
+F(mv_set) { if (U32(1) > MV->length) return E_INVALIDARG; MV->current = U32(1); return S_OK; }
+F(mv_max) { if (!P(u32, 1)) return E_POINTER; *P(u32, 1) = MV->length; return S_OK; }
+#undef MV
+static const ApiFn view_methods[] = {
+    f_mv_qi, f_mv_addref, f_mv_release, f_mv_lock, f_mv_unlock, f_mv_cur, f_mv_set, f_mv_max
+};
+F(MFCreateMediaBufferWrapper) {
+    void *source = P(void, 0);
+    u32 off = U32(1), n = U32(2), valid = 0;
+    MediaView **out = P(MediaView *, 3);
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (!source) return E_POINTER;
+    u64 a = (u64)&valid;
+    u32 hr = com_call(source, 5, 1, &a);
+    if ((i32)hr < 0) return hr;
+    if (off > valid || n > valid - off) return E_OUTOFMEMORY;
+    MediaView *v = calloc(1, sizeof *v);
+    if (!v) return E_OUTOFMEMORY;
+    v->vt = com_vtable("IMFMediaBuffer", view_methods, COUNT(view_methods));
+    atomic_init(&v->ref, 1);
+    atomic_init(&v->current, n);
+    addref(source);
+    v->source = source; v->offset = off; v->length = n;
+    *out = v;
+    return S_OK;
+}
+
 // ======== mẫu ========
 
 typedef struct { Attr a; u32 flags; i64 time, dur; bool has_time, has_dur; void *buf[16]; int nbuf; } Sample;
@@ -707,20 +782,40 @@ F(MFTEnumEx) { // (loại, cờ, vào, ra, mảng IMFActivate, số lượng)
     const u64 *a = arg_list(c, 0); u64 **out = (u64 **)a[4]; u32 *cnt = (u32 *)a[5]; int hit[K_KINDS];
     if (!out || !cnt) return E_POINTER;
     *out = NULL; *cnt = 0;
-    const u32 fl = (u32)a[1], n = fl && !(fl & 1) && !(fl & 0x10) ? 0 : mft_match((const Guid *)a[0], (const Guid *)a[2], (const Guid *)a[3], hit); // chỉ có loại đồng bộ
+    // Only the low three bits select transform classes. With no class
+    // specified, sorting/local modifiers still enumerate synchronous MFTs.
+    // LOCALMFT must never promote a software MFT to hardware.
+    const u32 classes = (u32)a[1] & 7u;
+    const u32 n = classes && !(classes & 1) ? 0 : mft_match((const Guid *)a[0], (const Guid *)a[2], (const Guid *)a[3], hit);
     if (!n) return S_OK;
     u64 *l = proc_alloc(n * 8, true); if (!l) return E_OUTOFMEMORY;
-    for (u32 i = 0; i < n; i++) { Activate *q = calloc(1, sizeof *q); if (!q) break; attr_init(&q->a, 3, "IMFActivate", v_act, COUNT(v_act)); q->a.destroy = act_free; q->kind = hit[i]; putg(&q->a, &MFT_CLSID, mfts[hit[i]].clsid); put(&q->a, &MFT_NAME, T_STR, mfts[hit[i]].name, (u32)wlen((const u16 *)mfts[hit[i]].name) * 2); l[i] = (u64)q; ++*cnt; }
-    *out = l;
+    for (u32 i = 0; i < n; i++) {
+        Activate *q = calloc(1, sizeof *q);
+        if (!q) goto failed;
+        attr_init(&q->a, 3, "IMFActivate", v_act, COUNT(v_act));
+        q->a.destroy = act_free;
+        q->kind = hit[i];
+        l[i] = (u64)q;
+        if (put(&q->a, &MFT_CLSID, T_GUID, &mfts[hit[i]].clsid, 0) ||
+            put(&q->a, &MFT_NAME, T_STR, mfts[hit[i]].name, (u32)wlen((const u16 *)mfts[hit[i]].name) * 2))
+            goto failed;
+    }
+    *out = l; *cnt = n;
     return S_OK;
+failed:
+    for (u32 i=0; i<n && l[i]; i++) release((void *)l[i]);
+    proc_free(l);
+    return E_OUTOFMEMORY;
 }
 F(MFTEnum) { // (loại, cờ, vào, ra, thuộc tính, mảng CLSID, số lượng)
     const u64 *a = arg_list(c, 0); Guid **out = (Guid **)a[5]; u32 *cnt = (u32 *)a[6]; int hit[K_KINDS];
     if (!out || !cnt) return E_POINTER;
-    *out = NULL; const u32 n = *cnt = mft_match((const Guid *)a[0], (const Guid *)a[2], (const Guid *)a[3], hit);
+    *out = NULL; *cnt = 0;
+    const u32 n = mft_match((const Guid *)a[0], (const Guid *)a[2], (const Guid *)a[3], hit);
     if (!n) return S_OK;
     Guid *l = *out = proc_alloc(n * 16, false); if (!l) return E_OUTOFMEMORY;
     for (u32 i = 0; i < n; i++) l[i] = mfts[hit[i]].clsid;
+    *cnt = n;
     return S_OK;
 }
 
@@ -958,7 +1053,12 @@ F(r_read) {
     *out = s;
     return e;
 }
-F(r_flush) { Reader *r = RD; if (r->cb) return enqueue(r, U32(1), true); return S_OK; }
+F(r_flush) {
+    Reader *r = RD;
+    u32 stream = U32(1);
+    if (stream != 0xFFFFFFFEu && stream_of(r, stream) < 0) return E_STREAMNUMBER;
+    return r->cb ? enqueue(r, stream, true) : S_OK;
+}
 F(r_service) { if (P(u64, 4)) *P(u64, 4) = 0; return E_SERVICE; }
 F(r_attr) {
     Reader *r = RD; u8 *v = P(u8, 3); const Guid *g = P(Guid, 2);
@@ -1208,12 +1308,31 @@ const char *mf_mft(int i, Guid *clsid, Guid *cat, u32 *major, const u32 **in, co
 F(MFStartup) { return S_OK; }
 __attribute__((constructor)) static void mf_classes(void) { static const ComCreate make[K_KINDS] = { make_K_H264, make_K_AAC, make_K_MP3, make_K_RESAMPLE, make_K_VIDEO }; for (int i = 0; i < K_KINDS; i++) com_register(&mfts[i].clsid, make[i]); }
 
+// Direct DLL activation shares the registered MFT's IClassFactory. Restrict
+// this path to the CLSID implemented by the requested in-process server.
+static u64 video_class_object(Cpu *c, int kind) {
+    u64 *out = P(u64, 2);
+    if (!out) return E_POINTER;
+    *out = 0;
+    if (!arg(c, 0) || !arg(c, 1)) return E_POINTER;
+    if (!guid_eq(P(Guid, 0), &mfts[kind].clsid)) return 0x80040111u; // CLASS_E_CLASSNOTAVAILABLE
+    const u64 args[] = { arg(c, 0), 1, 0, arg(c, 1), (u64)out };
+    return guest_call(c, api_address("ole32", "CoGetClassObject"), 5, args);
+}
+F(h264_factory) { return video_class_object(c, K_H264); }
+F(vproc_factory) { return video_class_object(c, K_VIDEO); }
+// Built-in transforms and factories share process-lifetime vtables.
+F(video_keep_loaded) { return S_FALSE; }
 #define E1(dll, n) { dll, #n, f_##n, NULL }
 #define NI(dll, n) { dll, n, f_notimpl, NULL }
 #define PLAT(n) E1("mfplat", n)
 const Api api_mf[] = {
+    { "msmpeg2vdec", "DllGetClassObject", f_h264_factory, NULL },
+    { "msmpeg2vdec", "DllCanUnloadNow", f_video_keep_loaded, NULL },
+    { "msvproc", "DllGetClassObject", f_vproc_factory, NULL },
+    { "msvproc", "DllCanUnloadNow", f_video_keep_loaded, NULL },
     PLAT(MFStartup), { "mfplat", "MFShutdown", f_ok, NULL }, { "mfplat", "MFLockPlatform", f_ok, NULL }, { "mfplat", "MFUnlockPlatform", f_ok, NULL }, { "mfplat", "MFUnlockWorkQueue", f_ok, NULL }, { "mfplat", "MFLockWorkQueue", f_ok, NULL },
-    PLAT(MFCreateAttributes), PLAT(MFCreateMediaType), PLAT(MFCreateSample), PLAT(MFCreateMemoryBuffer), PLAT(MFCreateAlignedMemoryBuffer), PLAT(MFCreateFile), PLAT(MFCreateMFByteStreamOnStream), PLAT(MFCreateAsyncResult),
+    PLAT(MFCreateAttributes), PLAT(MFCreateMediaType), PLAT(MFCreateSample), PLAT(MFCreateMemoryBuffer), PLAT(MFCreateMediaBufferWrapper), PLAT(MFCreateAlignedMemoryBuffer), PLAT(MFCreateFile), PLAT(MFCreateMFByteStreamOnStream), PLAT(MFCreateAsyncResult),
     PLAT(MFPutWorkItem), PLAT(MFPutWorkItem2), PLAT(MFPutWorkItemEx), PLAT(MFInvokeCallback), PLAT(MFAllocateWorkQueue), PLAT(MFGetSystemTime), PLAT(MFTEnumEx), PLAT(MFTEnum),
     PLAT(MFCreateSourceResolver), E1("mf", MFCreateSourceResolver), PLAT(MFCreateDXGIDeviceManager), PLAT(MFCreateEventQueue), PLAT(MFCreateMediaEvent), PLAT(MFCreate2DMediaBuffer), PLAT(MFCreateCollection), PLAT(MFCreateStreamDescriptor), PLAT(MFCreatePresentationDescriptor),
     PLAT(MFCalculateImageSize), PLAT(MFGetStrideForBitmapInfoHeader), PLAT(MFCopyImage), PLAT(MFFrameRateToAverageTimePerFrame), PLAT(MFAverageTimePerFrameToFrameRate), PLAT(MFCreateWaveFormatExFromMFMediaType), PLAT(MFInitMediaTypeFromWaveFormatEx), { "mfplat", "MFTRegisterLocal", f_ok, NULL }, { "mfplat", "MFTRegisterLocalByCLSID", f_ok, NULL }, { "mfplat", "MFTUnregisterLocal", f_ok, NULL }, { "mfplat", "MFTUnregisterLocalByCLSID", f_ok, NULL },

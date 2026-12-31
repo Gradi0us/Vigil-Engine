@@ -1,0 +1,3 @@
+-keep class com.vigil.engine.Engine { *; }
+-keep class com.vigil.engine.Core { native <methods>; }
+-keepclasseswithmembernames class * { native <methods>; }

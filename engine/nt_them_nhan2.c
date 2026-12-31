@@ -261,12 +261,23 @@ E1(NtOpenIoCompletion, S_NONAME) // tạo cổng hoàn tất có tên không đ�
 static u64 open_by(Cpu *c, const char *f) { char s[300]; u16 w[300]; oa_name(arg(c, 2), s, sizeof s); if (!*s) return 0xC0000033u; set_err(c, 0); u64 h = K32(f, U32(1), 0, (u64)wide(s, w, 300)); if (!h) return status_of(get_err(c)); *P(u64, 0) = h; return 0; }
 F(NtOpenTimer) { return open_by(c, "OpenWaitableTimerW"); } F(NtOpenJobObject) { return open_by(c, "OpenJobObjectW"); }
 // Bố cục đầu của đối tượng chờ trong nt_thread.c: Obj rồi hai con trỏ hàng đợi
-typedef struct { Obj o; void *q[2]; bool manual, set; } XEvent; typedef struct { Obj o; void *q[2]; i32 count, max; } XSem; typedef struct { Obj o; void *q[2]; void *owner; u32 depth; bool left; } XMutex; typedef struct { Obj o; void *q[2]; bool manual, set; i64 due; } XTimer;
+typedef struct { Obj o; void *q[2]; bool manual, set; } XEvent; typedef struct { Obj o; void *q[2]; i32 count, max; } XSem; typedef struct { Obj o; void *q[2]; void *owner; u32 depth; bool left; } XMutex;
 #define QOBJ(T, type, n) if (U32(1)) return S_CLASS; if (U32(3) != n) return S_LEN; T *x = (T *)handle_get(arg(c, 0), type); if (!x) { x = (T *)handle_get(arg(c, 0), OBJ_ANY); if (!x) return S_HANDLE; obj_put(&x->o); return 0xC0000024u; } u32 *o UNUSED = P(u32, 2); if (P(u32, 4)) *P(u32, 4) = n;
 F(NtQueryEvent) { QOBJ(XEvent, OBJ_EVENT, 8) o[0] = !x->manual; o[1] = x->set; obj_put(&x->o); return 0; }
 F(NtQuerySemaphore) { QOBJ(XSem, OBJ_SEMAPHORE, 8) o[0] = (u32)x->count; o[1] = (u32)x->max; obj_put(&x->o); return 0; }
 F(NtQueryMutant) { QOBJ(XMutex, OBJ_MUTEX, 8) o[0] = 1 - x->depth; o[1] = (x->owner && x->owner == self->obj) | (x->left ? 256u : 0); obj_put(&x->o); return 0; }
-F(NtQueryTimer) { QOBJ(XTimer, OBJ_TIMER, 16) struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); i64 left = x->due < 0 ? 0 : (x->due - ((i64)t.tv_sec * 1000000000 + t.tv_nsec)) / 100; wr8(o, (u64)left); o[2] = x->set; o[3] = 0; obj_put(&x->o); return 0; }
+extern u32 vg_timer_snapshot(Cpu *, u64, i64 *, bool *);
+F(NtQueryTimer) {
+    if (U32(1)) return S_CLASS;
+    if (U32(3) != 16) return S_LEN;
+    i64 left; bool state;
+    u32 status = vg_timer_snapshot(c,arg(c,0),&left,&state);
+    if (status) return status;
+    u32 *o = P(u32,2);
+    wr8(o,(u64)left); o[2]=state; o[3]=0;
+    if (P(u32,4)) *P(u32,4)=16;
+    return 0;
+}
 F(NtQueryIoCompletion) { if (U32(1)) return S_CLASS; if (U32(3) != 4) return S_LEN; Obj *o = handle_get(arg(c, 0), OBJ_ANY); if (!o) return S_HANDLE; obj_put(o); return S_NOTSUP; }
 F(NtQueryMultipleValueKey) { // KEY_VALUE_ENTRY { tên, cỡ, lệch, kiểu }
     u8 *e = P(u8, 1); u32 n = U32(2), at = 0, *len = P(u32, 4), cap = *len, st = 0; for (u32 i = 0; i < n; i++, e += 24) { char s[300]; u16 w[300]; ustr_text((UStr *)rd8(e), s, sizeof s); u32 type = 0, sz = 0; if ((u32)ADV("RegQueryValueExW", arg(c, 0), (u64)wide(s, w, 300), 0, (u64)&type, 0, (u64)&sz)) return S_NONAME;

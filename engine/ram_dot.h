@@ -44,6 +44,27 @@ static inline u64 wave_loss(u64 before, u64 now, u64 ms) {
 static inline bool wave_urgent(u64 total, u64 avail, u64 room, int pressure) {
     return avail <= total / 8 || room <= total / 24 || pressure == 3;
 }
+// Age of a cold region changes in seconds. Rewalking the entire pagemap at
+// 100 Hz when it yielded no candidates competes with the game and the driver.
+// Never slow the first retry, active reclaim, a sharp drop or a tight reserve.
+static inline unsigned wave_retry_ms(unsigned empty, u64 total, u64 avail,
+                                     u64 room, u64 loss, int pressure) {
+    if (empty < 2 || !total || avail <= total / 9 || room <= total / 32 ||
+        pressure >= 3 || loss >= (128ull << 20)) return 10;
+    return empty >= 5 ? 125 : 10u << (empty - 1);
+}
+// Quét lại mincore + pagemap cho từng ô 2 MiB không giúp tìm ô lạnh mới.
+// Chỉ gộp khâu thống kê cache, không trì hoãn xếp hạng hay đẩy trang ra đĩa.
+typedef struct { u64 checked, written, limit; } WaveCache;
+static inline bool wave_cache_due(WaveCache *c, bool playing, u64 now, u64 written, u64 limit,
+                                  u64 cached, u64 total, u64 avail, u64 loss, int pressure) {
+    if (playing && c->checked && now >= c->checked && now - c->checked < 100000000 &&
+        written == c->written && limit == c->limit && cached <= limit && total &&
+        avail > total / 12 && loss < (128ull << 20) && pressure < 3)
+        return false;
+    *c = (WaveCache){ now, written, limit };
+    return true;
+}
 typedef struct { u64 budget; bool rescue; } WavePlan;
 static inline WavePlan wave_plan(bool busy, bool quiet, bool urgent, u64 loss,
                                  u64 goal, u64 avail, u64 chunk) {

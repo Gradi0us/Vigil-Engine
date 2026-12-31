@@ -95,12 +95,16 @@ static Sha *class_shader(Sha *h,Instance **instances,u32 count) {
     if (slot!=count) return NULL;
     ShOpts opts; opts_for(h->o.dev,&opts); opts.class_tables=ids; opts.class_count=count;
     Shader s={0};
-    if (!shader_dxbc(h->blob,h->size,&opts,&s)) { log_api("D3D11 linkage: %s",s.err); shader_free(&s); return NULL; }
+    u32 hr=translate_stage11(h->o.dev,h->o.sub,h->blob,h->size,&opts,&s);
+    if (hr) { log_api("D3D11 linkage: 0x%08x %s",hr,s.err); shader_free(&s); return NULL; }
     Sha *v=ob_new(h->o.dev,sizeof *v+count*sizeof(void *),K_SHADER,h->o.sub);
-    if (v) v->s=gshader_new(h->o.dev->d,&s);
+    if (v) {
+        v->uav=shader_uses_uav11(&s,&opts);
+        v->s=opts.gs_split ? gshader_split_gs(h->o.dev->d,&s) : gshader_new(h->o.dev->d,&s);
+    }
     shader_free(&s);
     if (!v || !v->s) { if (v) ob_rel(v); return NULL; }
-    v->original=h; ob_hold(h); v->uav=h->uav; v->nc=count;
+    v->original=h; ob_hold(h); v->nc=count;
     for (u32 i=0;i<count;i++) { v->ci[i]=instances[i]; ob_hold(instances[i]); }
     return v;
 }

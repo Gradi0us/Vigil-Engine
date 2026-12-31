@@ -1,0 +1,98 @@
+{
+  "date": "2026-12-30",
+  "phone": "Vivo V2502A",
+  "tested_source": {
+    "tree": "9787062d8b7e50307ef90b551133b204e0dfe167",
+    "base": "0fcd6caaafb425d7a4817ce9996bda9cf1d3e577",
+    "location": "ve-r31-github"
+  },
+  "apks": {
+    "engine_debug": "e734143ebedf3fd872eed18131c5079a09ac32abfc03ee5c3ece54936d59bfc0",
+    "pc_release_local": "cbf4e811b288b59f088289d0c26cbb98e75db3b5432237c60f6797670e5e5908"
+  },
+  "runs": {
+    "GH20combined": {
+      "apk": "engine_debug",
+      "n": 68,
+      "nonzero": {},
+      "results_json_sha256": "1838da7c3816d350521fcc0e701a6e2508c304838dec5b74e09cbec8db2e271d"
+    },
+    "GH20graphics": {
+      "apk": "engine_debug",
+      "n": 6,
+      "nonzero": {
+        "vb31-vivo": 4,
+        "ref693-vivo": 4
+      },
+      "results_json_sha256": "14f16a98bb4a11f1a11721e8d16e7eecb774627528382cd57bbb0c1eef552f2f"
+    },
+    "GH20d11": {
+      "apk": "engine_debug",
+      "n": 2,
+      "nonzero": {},
+      "results_json_sha256": "42f99f7ce664b9bca378670a417c7f0542fd792d49cc1cf17626e7a33654d5c2"
+    },
+    "GH20bench": {
+      "apk": "engine_debug",
+      "n": 12,
+      "nonzero": {},
+      "results_json_sha256": "80bf2ff35f34593f3d517222eed757d5de1a694513ca7709eb9705fdf4b6cc71"
+    },
+    "GH20more": {
+      "apk": "engine_debug",
+      "n": 14,
+      "nonzero": {},
+      "results_json_sha256": "b9c82f54123dd01f82b459edbc81c5830084ac5b22634560cce5eae7d802cc81"
+    },
+    "GH20PCrun2": {
+      "apk": "pc_release_local",
+      "n": 12,
+      "nonzero": {
+        "ref693-vivo": 4
+      },
+      "results_json_sha256": "4caf04f34ae22bf16e3c6b536693df059667593944f0b452b1165908e9efaefb"
+    }
+  },
+  "openttd": {
+    "version": "15.3 Windows x64",
+    "apk": "engine_debug",
+    "mode": "full / PlayActivity",
+    "storage": "internal",
+    "interaction": "ADB tap",
+    "save": "Unnamed, 1950-01-16.sav",
+    "bytes": 88324,
+    "sha256_before_and_after": "b946a35f1ad2578b98562115d255dc0c7e90f7d994af3ec55cf2b556a6c35afc",
+    "reload": "cold",
+    "map": "256x256",
+    "game_date": "1950-01-16",
+    "balance_gbp": 100000,
+    "paused": true,
+    "captures": {
+      "new.png": "bda006248b13271dafd04c5b2358b03ef8ee21d1d8275eba7c5b21efd084b100",
+      "map.png": "f19a440a155120a7ce8e28f1591aed7fc2f5d60a1892a1af26ee60036164faa2",
+      "saved.png": "dc1e17914f72023e4dce350e082d498a0f5140416bb31ae704a6b52f30e07a94",
+      "second.png": "517a6e0c249092f0500384a488d0198c9ec965c066ef91b8a5fd07ad5fb1e8ec",
+      "details.png": "52726f41d06f93ef09bf0ac4b9c1c4a17b462194344c54b343f379b4d0910fa5",
+      "reloaded.png": "66b1bfd966b81ba82c71d1851aec0346e7d5b17e1b39084cb04a42ae9f147991",
+      "checkAgain.png": "66b1bfd966b81ba82c71d1851aec0346e7d5b17e1b39084cb04a42ae9f147991"
+    }
+  },
+  "limitations": [
+    "No PC edition gameplay test",
+    "No sustained FPS, audio or physical gamepad measurement",
+    "Feature level 11.1 blocked",
+    "Genshin not retested on GH20"
+  ],
+  "testEngineDebugUnitTest": {
+    "tests": 69,
+    "skipped": 1,
+    "errors": 0,
+    "failures": 0
+  },
+  "testPcDebugUnitTest": {
+    "tests": 69,
+    "skipped": 1,
+    "errors": 0,
+    "failures": 0
+  }
+}

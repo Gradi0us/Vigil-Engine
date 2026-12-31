@@ -45,7 +45,14 @@ bool opt_pinned(int id) { return pinned[id] != 0; }
 void opt_info(int id, const char **name, bool *def, bool *live) { if (name) *name = info[id].name; if (def) *def = info[id].def; if (live) *live = info[id].live; }
 
 // Mức "cao": mọi công tắc tăng tốc đang tắt sẵn vì tốn pin hay chưa đo đủ máy. Không cái nào đụng tới hình.
-static const u8 fast[] = { OPT_SYNC_CORE, OPT_SYNC_ROLE, OPT_SYNC_BALANCE, OPT_SYNC_PARK, OPT_SYNC_BUFFER, OPT_IO_AHEAD, OPT_MEM_FILE, OPT_MEM_COLD, OPT_CPU_VEC, OPT_CPU_L3, OPT_CPU_LOCK, OPT_GPU_ASK, OPT_CPU_D3DGATE, OPT_GPU_NEAR, OPT_CPU_DIRECT };
+static const u8 fast[] = {
+    OPT_SYNC_CORE, OPT_SYNC_ROLE, OPT_SYNC_BALANCE, OPT_SYNC_PARK, OPT_SYNC_BUFFER,
+    // Worker grouping, library affinity and X15 spinning require explicit opt-in.
+    OPT_SYNC_SHORT, OPT_SYNC_SPREAD, OPT_GPU_SAMPLE, OPT_GPU_CREW,
+    OPT_IO_AHEAD, OPT_MEM_FILE, OPT_MEM_COLD, OPT_CPU_VEC, OPT_CPU_L3,
+    OPT_CPU_LOCK, OPT_GPU_ASK, OPT_CPU_D3DGATE, OPT_GPU_NEAR, OPT_CPU_DIRECT,
+    OPT_CPU_LIGHTLOCK, OPT_MEM_RETRY
+};
 static const u8 slow[] = { OPT_SYNC_PACE }; // mức "cao" tắt: giữ khung cho đều là bắt luồng chính của game ngủ, game nghẽn CPU thì mất hẳn chừng đó thời gian (đo: 16,9 -> 19,5 khung/giây)
 bool opt_fast(int id) { for (size_t k = 0; k < sizeof fast; k++) if (fast[k] == id) return true; return false; }
 bool opt_ready(int id) { return id >= 0 && id < OPT_COUNT; }
@@ -112,7 +119,7 @@ bool image_set(const char *name, int level) { return set_level(name, level, 2); 
 static void apply(char *s, u8 who) {
     for (char *save, *p = strtok_r(s, ";, \t\r\n", &save); p; p = strtok_r(NULL, ";, \t\r\n", &save)) {
         if (!strcasecmp(p, "tat")) for (int i = 0; i < IMAGE_COUNT; i++) set_level(images[i].name, i == IMAGE_TILE ? 100 : 0, who);
-        if (!strcasecmp(p, "tat") || !strcasecmp(p, "bat")) { for (int k = 0; k < OPT_COUNT; k++) if ((k != OPT_SYNC_LIBRARY && k != OPT_SYNC_GROUP && k != OPT_SYNC_BALANCE && k != OPT_CPU_X15_SPIN && k != OPT_CPU_AHEAD_ENABLE && k != OPT_CPU_FRAMELOG && k != OPT_GPU_SMOOTH && k != OPT_GPU_CHEAP && k != OPT_GPU_ASTC && k != OPT_GPU_BC_COLD && k != OPT_GPU_BC_FILE && k != OPT_MEM_PAGES && k != OPT_MEM_LIMIT && k != OPT_MEM_PAGE && k != OPT_MEM_CACHE && !(k >= OPT_MEM_QUOTA && k <= OPT_MEM_STALE) && !(k >= OPT_MEM_PREPARE && k <= OPT_RAM_CLUSTER)) || p[0] == 't' || p[0] == 'T') put(k, p[0] == 'b' || p[0] == 'B', who); continue; }
+        if (!strcasecmp(p, "tat") || !strcasecmp(p, "bat")) { for (int k = 0; k < OPT_COUNT; k++) if ((k != OPT_GPU_VRS && k != OPT_SYNC_SPREAD && k != OPT_API_ERRORS && k != OPT_SYNC_LIBRARY && k != OPT_SYNC_GROUP && k != OPT_SYNC_BALANCE && k != OPT_CPU_X15_SPIN && k != OPT_CPU_AHEAD_ENABLE && k != OPT_CPU_FRAMELOG && k != OPT_GPU_SMOOTH && k != OPT_GPU_CHEAP && k != OPT_GPU_ASTC && k != OPT_GPU_BC_COLD && k != OPT_GPU_BC_FILE && k != OPT_MEM_PAGES && k != OPT_MEM_LIMIT && k != OPT_MEM_PAGE && k != OPT_MEM_CACHE && !(k >= OPT_MEM_QUOTA && k <= OPT_MEM_STALE) && !(k >= OPT_MEM_PREPARE && k <= OPT_RAM_CLUSTER)) || p[0] == 't' || p[0] == 'T') put(k, p[0] == 'b' || p[0] == 'B', who); continue; }
         if (!strcasecmp(p, "cao")) { for (size_t k = 0; k < sizeof fast; k++) put(fast[k], true, who); for (size_t k = 0; k < sizeof slow; k++) put(slow[k], false, who); continue; }
         char *eq = strchr(p, '='); if (eq) *eq = 0;
         if (!strncasecmp(p, "hinh.", 5)) {
@@ -170,6 +177,9 @@ __attribute__((constructor)) void opt_init(void) {
     opt_unit(OPT_GPU_SCOPE, "trạng thái thu hẹp");
     opt_unit(OPT_GPU_FIXED_FMT, "ảnh bỏ mutable");
     opt_unit(OPT_SYNC_SHORT, "ns bớt yêu cầu ngủ");
+    opt_unit(OPT_MEM_RETRY, "ms giãn lần quét");
+    opt_unit(OPT_SYNC_SPREAD, "lượt chia luồng");
+    opt_unit(OPT_GPU_VRS, "pipeline 2x2");
     opt_unit(OPT_SYNC_AUDIO, "mẫu thiếu");
     opt_unit(OPT_GPU_THREAD, "lệnh xếp hàng");
     opt_unit(OPT_GPU_EARLY, "buffer xếp hàng");
@@ -183,10 +193,17 @@ __attribute__((constructor)) void opt_init(void) {
     if (opt_on(OPT_MEM_CACHE) && opt_page_mb != -1)
         for (int k = OPT_MEM_QUOTA; k <= OPT_MEM_EARLY; k++) put(k, 1, 2);
     if (getenv("VIGIL_PAGE_GUARD_GB") || getenv("VIGIL_PAGE_MBPS")) put(OPT_MEM_QUOTA,1,2);
-    if (!e) return;
+    const char *gpu = getenv("VG_GPU_PROFILE");
+    if (!e && !gpu) return;
     done = true;
-    char s[4096]; snprintf(s, sizeof s, "%s", e);
+    char s[4096]; snprintf(s, sizeof s, "%s", e ? e : "");
     apply(s, 2);
+    if (gpu && !strcmp(gpu, "compat")) {
+        put(OPT_GPU_MERGE, 0, 2);
+        put(OPT_GPU_LOAD, 0, 2);
+        put(OPT_GPU_TILE, 0, 2);
+        put(OPT_GPU_BARRIER, 0, 2);
+    }
 }
 extern void role_refresh(void) __attribute__((weak));
 void opt_live(char *line) { apply(line, 2); if (role_refresh) role_refresh(); }

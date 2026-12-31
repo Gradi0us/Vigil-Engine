@@ -16,6 +16,8 @@
 bool thread_start_host(void (*fn)(void *), void *arg); // nt_thread.c
 Obj *event_new(bool manual, bool set);
 void event_set(Obj *o);
+bool gui_post(u64 hwnd, u32 msg, u64 wp, u64 lp);
+bool gui_post_thread(u32 tid, u32 msg, u64 wp, u64 lp);
 
 #define UNUSED __attribute__((unused))
 #define F(n) static u64 f_##n(Cpu *c UNUSED)
@@ -1469,82 +1471,131 @@ static float cone_mix(const float *k, float angle, int in) { // nón: trong góc
     const float a = k[0] / 2, b = k[1] / 2, t = angle <= a ? 0 : angle >= b ? 1 : b > a ? (angle - a) / (b - a) : 1;
     return k[in] + (k[in + 1] - k[in]) * t;
 }
-// Chia một nguồn ở góc az cho hai loa kề nhau, công suất không đổi
-static void pan(float az, u32 mask, int n, float gain, bool centre, float *out, int stride) {
-    static const struct { u32 bit; float deg; } pos[] = { { 1, -30 }, { 2, 30 }, { 4, 0 }, { 0x10, -110 }, { 0x20, 110 }, { 0x40, -15 }, { 0x80, 15 }, { 0x100, 180 }, { 0x200, -90 }, { 0x400, 90 } };
-    int sp[16], k = 0; float deg[16];
-    if (n == 1) { out[0] += gain; return; }
-    for (int i = 0, ch = 0; ch < n && i < 18; i++) {
-        if (!(mask >> i & 1)) continue;
-        for (size_t j = 0; j < COUNT(pos); j++) if (pos[j].bit == 1u << i && (centre || pos[j].bit != 4 || n < 5)) {
-            float d = pos[j].deg;
-            if (n == 2) d = d < 0 ? -90 : 90; else if (n == 4) d = d < -90 ? -135 : d > 90 ? 135 : d < 0 ? -45 : 45; else if (n == 8 && (i == 4 || i == 5)) d = d < 0 ? -150 : 150;
-            int at = k++; while (at && deg[at - 1] > d) { deg[at] = deg[at - 1]; sp[at] = sp[at - 1]; at--; }
-            deg[at] = d; sp[at] = ch;
-        }
-        ch++;
+// Vị trí loa theo góc, nhưng chỉ số trong ma trận theo thứ tự bit của mặt nạ.
+typedef struct { float deg; u32 channel; } Speaker;
+static u32 speaker_layout(Speaker *layout, u32 mask, u32 dst, bool centre) {
+    static const struct { u32 bit; float deg; } positions[] = {
+        { 0x10, -135 }, { 0x200, -90 }, { 1, -45 }, { 0x40, -22.5f }, { 4, 0 },
+        { 0x80, 22.5f }, { 2, 45 }, { 0x400, 90 }, { 0x20, 135 }, { 0x100, 180 }
+    };
+    u32 n = 0;
+    for (size_t i = 0; i < COUNT(positions); i++) {
+        const u32 bit = positions[i].bit;
+        if (!(mask & bit) || (!centre && bit == 4 && dst > 1)) continue;
+        const u32 ch = (u32)__builtin_popcount(mask & (bit - 1));
+        if (ch >= dst) continue;
+        float deg = positions[i].deg;
+        if ((mask & ~8u) == 3) deg *= 2; // stereo và 2.1
+        layout[n++] = (Speaker){ deg, ch };
     }
-    if (!k) return;
-    float d = az * 57.29578f; d = d - 360 * floorf((d + 180) / 360);
-    int hi = 0; while (hi < k && deg[hi] <= d) hi++;
-    const int lo = (hi + k - 1) % k; hi %= k;
-    float span = deg[hi] - deg[lo], off = d - deg[lo];
-    if (span <= 0) span += 360;
-    if (off < 0) off += 360;
-    const float t = lo == hi ? 0 : off / span * (float)M_PI_2;
-    out[sp[lo] * stride] += gain * cosf(t); if (lo != hi) out[sp[hi] * stride] += gain * sinf(t);
+    return n;
+}
+// Chia theo góc giữa hai loa kề nhau, chuẩn hoá để tổng hệ số bằng gain.
+static void pan(const Speaker *layout, u32 n, float deg, float gain, float *out, u32 stride) {
+    if (!n || gain == 0) return;
+    if (n == 1) { out[layout[0].channel * stride] += gain; return; }
+    if (deg < layout[0].deg) deg += 360;
+    if (deg >= layout[0].deg + 360) deg -= 360;
+    u32 hi = 1;
+    while (hi < n && layout[hi].deg <= deg) hi++;
+    const Speaker left = layout[hi - 1], right = layout[hi % n];
+    const float span = right.deg - left.deg + (hi == n ? 360.f : 0.f);
+    const float t = (deg - left.deg) / span * (float)M_PI_2;
+    const float a = cosf(t), b = sinf(t), w = gain / (a + b);
+    out[left.channel * stride] += w * a;
+    out[right.channel * stride] += w * b;
 }
 static u64 x3d_init(Cpu *c) { u8 *h = P(u8, 2); const float speed = argf(c, 1); if (!h || !(speed > 0)) return E_INVALIDARG; memset(h, 0, 20); wr32(h, U32(0)); wr32(h + 4, (u32)__builtin_popcount(U32(0))); memcpy(h + 8, &speed, 4); return S_OK; }
 F(X3DAudioInitialize) { return x3d_init(c); }
 F(X3DAudioCalculate) { // (handle, X3DAUDIO_LISTENER, X3DAUDIO_EMITTER, cờ, X3DAUDIO_DSP_SETTINGS), mọi struct xếp sát
     const u8 *h = P(u8, 0), *l = P(u8, 1), *e = P(u8, 2); const u32 flags = U32(3); u8 *o = P(u8, 4);
     if (!h || !l || !e || !o) return E_INVALIDARG;
-    const u32 mask = rd32(h), src = rd32(o + 16), dst = rd32(o + 20); float speed, radius, scale, doppler, ch_radius;
-    memcpy(&speed, h + 8, 4); memcpy(&radius, e + 56, 4); memcpy(&ch_radius, e + 68, 4); memcpy(&scale, e + 120, 4); memcpy(&doppler, e + 124, 4);
+    const u32 mask = rd32(h), src = rd32(o + 16), dst = rd32(o + 20); float speed, radius, inner_angle, scale, doppler, ch_radius;
+    memcpy(&speed, h + 8, 4); memcpy(&radius, e + 56, 4); memcpy(&inner_angle, e + 60, 4); memcpy(&ch_radius, e + 68, 4); memcpy(&scale, e + 120, 4); memcpy(&doppler, e + 124, 4);
     const Vec lf = vec(l), lt = vec(l + 12), lp = vec(l + 24), ep = vec(e + 32), to = { ep.x - lp.x, ep.y - lp.y, ep.z - lp.z }, lr = cross3(lt, lf);
     const float dist = len3(to), near = dist / (scale > 0 ? scale : 1);
-    float vol = 1, lpf = 1, rev_lpf = 1, rev = 1, angle = 0;
-    if (dist > 0) angle = acosf(MIN(MAX(-dot3(vec(e + 8), to) / (dist * MAX(len3(vec(e + 8)), 1e-6f)), -1.f), 1.f)); // giữa hướng nguồn và hướng tới người nghe
     const float *ec = (const float *)rd64(e), *lc = (const float *)rd64(l + 48);
-    if (ec) { vol *= cone_mix(ec, angle, 2); lpf *= cone_mix(ec, angle, 4); rev *= cone_mix(ec, angle, 6); }
+    float vol = 1, lpf = 1, rev_lpf = 1, rev = 1, angle = (float)M_PI_2;
+    if (dist > 0 && (ec || (flags & 64))) {
+        const Vec front = vec(e + 8);
+        const float cosine = -dot3(front, to) / (dist * MAX(len3(front), 1e-6f));
+        angle = acosf(MIN(MAX(cosine, -1.f), 1.f));
+    }
+    if (ec) {
+        const float cone_angle = dist > 0 ? angle : 0;
+        vol *= cone_mix(ec, cone_angle, 2); lpf *= cone_mix(ec, cone_angle, 4); rev *= cone_mix(ec, cone_angle, 6);
+    }
     if (lc && dist > 0) { const float a = acosf(MIN(MAX(dot3(lf, to) / dist, -1.f), 1.f)); vol *= cone_mix(lc, a, 2); lpf *= cone_mix(lc, a, 4); rev *= cone_mix(lc, a, 6); }
     const u8 *vc = (const u8 *)rd64(e + 80), *fc = (const u8 *)rd64(e + 88);
-    const float fall = vc ? curve(vc, near, 1, 0) : near > 1 ? 1 / near : 1;
+    const float attenuation = near > 1 ? 1 / near : 1;
     if (flags & 1 && rd64(o)) {
+        const float fall = vc ? curve(vc, near, 1, 0) : attenuation;
         float *m = (float *)rd64(o); const float *az = (const float *)rd64(e + 72);
+        Speaker layout[10];
+        const u32 count = speaker_layout(layout, mask, dst, !(flags & 0x10000));
+        const u32 lfe = mask & 8 ? (u32)__builtin_popcount(mask & 7) : dst;
+        const float bass = lfe < dst && fc ? curve(fc, near, 1, 0) : attenuation;
+        const float slope = sinf(inner_angle);
         memset(m, 0, sizeof(float) * src * dst);
         for (u32 s = 0; s < src; s++) {
             Vec p = to;
             if (src > 1 && az) {
-                if (az[s] >= 6.2831f) { // kênh trầm
-                    u32 lfe = mask & 8 ? (u32)__builtin_popcount(mask & 7) : dst; const float g = fc ? curve(fc, near, 1, 0) : fall;
-                    if (lfe < dst) m[lfe * src + s] = g * vol;
+                if (az[s] == 6.283185307f) { // X3DAUDIO_2PI, kênh trầm riêng
+                    if (lfe < dst) m[lfe * src + s] = bass * vol;
                     continue;
                 }
                 const Vec f = vec(e + 8), t = vec(e + 20), r = cross3(t, f); const float a = sinf(az[s]) * ch_radius, b = cosf(az[s]) * ch_radius;
                 p = (Vec){ to.x + r.x * a + f.x * b, to.y + r.y * a + f.y * b, to.z + r.z * a + f.z * b };
             }
             const float x = dot3(p, lr), z = dot3(p, lf), flat = sqrtf(x * x + z * z), g = vol * fall;
-            // Nguồn ở sát đầu, trên đầu hay trong InnerRadius thì toả đều ra mọi loa thay vì nhảy qua lại giữa hai tai
-            const float all = len3(p), focus = all <= 0 ? 0 : (radius > 0 && all < radius ? all / radius : 1) * (flat / all);
-            if (focus > 0) pan(atan2f(x, z), mask, (int)dst, g * focus, !(flags & 0x10000), m + s, (int)src);
-            if (focus < 1) for (u32 d = 0; d < dst; d++) { if (dst >= 6 && d == 3) continue; float *q = &m[d * src + s]; *q = sqrtf(*q * *q + g * g * (1 - focus * focus) / (float)(dst >= 6 ? dst - 1 : dst)); }
+            // Bên trong bán kính, trộn thêm hướng đối diện. Nửa trong
+            // cùng chuyển dần sang chia đều trên các loa toàn dải.
+            const float extent = MAX(radius + dot3(p, lt) * slope, 4.f * __FLT_EPSILON__);
+            const float focus = flat <= __FLT_EPSILON__ ? 0 : radius > 0 ? MIN(2 * flat / radius, 1.f) : 1;
+            if (focus < 1 && count) {
+                const float diffuse = g * (1 - focus) / (float)count;
+                for (u32 i = 0; i < count; i++) m[layout[i].channel * src + s] += diffuse;
+            }
+            if (focus > 0) {
+                const float azimuth = atan2f(x, z);
+                const float deg = azimuth * 57.29578f;
+                const float direct = flat < extent ? 1 / (1 + tanf((1 - flat / extent) * (float)M_PI_4)) : 1;
+                // Windows XAudio 2.9 routes the exact -90 degree boundary
+                // to front left for SPEAKER_5POINT1_SURROUND only.
+                const bool front_left = mask == 0x60f && azimuth == -(float)M_PI_2;
+                pan(layout, count, front_left ? -45.f : deg, g * focus * direct, m + s, src);
+                if (direct < 1) pan(layout, count, deg + 180, g * focus * (1 - direct), m + s, src);
+            }
+            if ((flags & 0x20000) && lfe < dst) m[lfe * src + s] = bass * vol / (float)src;
         }
-        if (flags & 0x20000 && mask & 8) for (u32 s = 0; s < src; s++) m[(u32)__builtin_popcount(mask & 7) * src + s] += fall * vol;
     }
     float v;
-    if (flags & 2 && rd64(o + 8)) { float *d = (float *)rd64(o + 8); const float ms = dist > 0 ? dot3(to, lr) / dist * 0.33f : 0; for (u32 i = 0; i < dst; i++) d[i] = 0; if (dst > 1) { d[0] = MAX(ms, 0); d[1] = MAX(-ms, 0); } }
+    if (flags & 2 && rd64(o + 8)) {
+        float *d = (float *)rd64(o + 8);
+        const float x = dot3(to, lr), z = dot3(to, lf), flat = sqrtf(x * x + z * z);
+        const float ms = flat > 0 ? x / flat : 0;
+        for (u32 i = 0; i < dst; i++) d[i] = 0;
+        if (dst > 1) { d[0] = MAX(ms, 0); d[1] = MAX(-ms, 0); }
+    }
     if (flags & 4) { v = lpf * curve((const u8 *)rd64(e + 96), near, 1, 0.75f); memcpy(o + 24, &v, 4); }
     if (flags & 8) { v = rev_lpf * curve((const u8 *)rd64(e + 104), near, 0.75f, 0.75f); memcpy(o + 28, &v, 4); }
     if (flags & 16) { v = rev * curve((const u8 *)rd64(e + 112), near, 1, 0); memcpy(o + 32, &v, 4); }
     if (flags & 32) {
         float vl = 0, ve = 0;
         if (dist > 0) { vl = -dot3(vec(l + 36), to) / dist; ve = -dot3(vec(e + 44), to) / dist; } // thành phần theo hướng nguồn -> người nghe
-        const float lim = speed * 0.99f, a = MIN(vl * doppler, lim), b = MIN(ve * doppler, lim);
-        v = doppler > 0 ? (speed - a) / (speed - b) : 1; v = MIN(MAX(v, 1 / 1024.f), 1024.f);
+        // Bound each scaled radial speed below the speed of sound. Keep the
+        // unscaled components in the DSP output, including when Doppler is off.
+        v = 1;
+        if (doppler > 0 && speed > 0) {
+            const float lim = nextafterf(speed, 0.f);
+            const float a = MIN(MAX(vl * doppler, -lim), lim);
+            const float b = MIN(MAX(ve * doppler, -lim), lim);
+            v = (speed - a) / (speed - b);
+        }
         memcpy(o + 36, &v, 4); memcpy(o + 48, &ve, 4); memcpy(o + 52, &vl, 4);
     }
-    memcpy(o + 40, &angle, 4); memcpy(o + 44, &dist, 4);
+    if (flags & 64) memcpy(o + 40, &angle, 4); // X3DAUDIO_CALCULATE_EMITTER_ANGLE
+    memcpy(o + 44, &dist, 4);
     return S_OK;
 }
 
@@ -2053,21 +2104,43 @@ enum { WHDR_DONE = 1, WHDR_PREPARED = 2, WHDR_BEGIN = 4, WHDR_END = 8, WHDR_INQU
 typedef struct { bool used; SndWave *w; u32 flags, volume, avg, align, rate; u64 cb, inst; } WaveOut;
 static WaveOut outs[WAVES]; static pthread_mutex_t wo_mu = PTHREAD_MUTEX_INITIALIZER;
 static WaveOut *wo_get(u64 h) { const u32 i = (u32)h - WAVE_HANDLE; return i < WAVES && outs[i].used && outs[i].w ? &outs[i] : NULL; }
-static void wo_tell(const WaveOut *o, u32 msg, u64 hdr) {
-    const u64 h = WAVE_HANDLE + (u64)(o - outs), a[5] = { o->cb, msg, h, hdr }, f[5] = { h, msg, o->inst, hdr, 0 };
-    switch (o->flags & 0x70000) {
-    case 0x10000: api_call("user32", "PostMessageW", 4, a); break;       // CALLBACK_WINDOW
-    case 0x20000: api_call("user32", "PostThreadMessageW", 4, a); break; // CALLBACK_THREAD
-    case 0x30000: guest_call(&self->cpu, o->cb, 5, f); break;            // CALLBACK_FUNCTION
-    case 0x50000: api_call("kernel32", "SetEvent", 1, a); break;         // CALLBACK_EVENT
-    default: break;
+// DCB_TYPEMASK lives in bits 0..2 for DriverCallback, 16..18 for waveOut.
+// Keep callback arguments pointer-sized and avoid guest re-entry for local notifications.
+static bool mm_dispatch(Cpu *c, u64 cb, u32 flags, u64 h, u32 msg, u64 inst, u64 p1, u64 p2) {
+    if (!cb) return false;
+    switch (flags & 7u) {
+    case 1: case 2: {
+        // Let user32 handle HWND_BROADCAST and create the current thread's queue.
+        const bool window = (flags & 7u) == 1;
+        if (window && cb != 0xffff) return gui_post(cb, msg, h, p1);
+        if (!window && (u32)cb != self->id) return gui_post_thread((u32)cb, msg, h, p1);
+        const u64 args[4] = { cb, msg, h, p1 };
+        return (u32)api_call("user32", window ? "PostMessageW" : "PostThreadMessageW", 4, args) != 0;
     }
+    case 3: {                                                  // DCB_FUNCTION
+        const u64 args[5] = { h, msg, inst, p1, p2 };
+        guest_call(c, cb, 5, args);
+        return true;
+    }
+    case 5: {                                                  // DCB_EVENT
+        Obj *e = completion_event_get(cb);
+        if (!e) return false;
+        completion_event_set(e);
+        obj_put(e);
+        return true;
+    }
+    default: return false;
+    }
+}
+F(DriverCallback) { return mm_dispatch(c, arg(c, 0), U32(1), arg(c, 2), U32(3), arg(c, 4), arg(c, 5), arg(c, 6)); }
+static void wo_tell(const WaveOut *o, u32 msg, u64 hdr) {
+    if (o->cb) mm_dispatch(&self->cpu, o->cb, o->flags >> 16, WAVE_HANDLE + (u64)(o - outs), msg, o->inst, hdr, 0);
 }
 static void wo_done(void *who, void *tag) { WaveHdr *h = tag; h->flags = (h->flags & ~(u32)WHDR_INQUEUE) | WHDR_DONE; wo_tell(who, 0x3bd, (u64)tag); } // WOM_DONE
 F(waveOutOpen) { // (*handle, thiết bị, WAVEFORMATEX, callback, dữ liệu, cờ)
     u64 *out = P(u64, 0); const u8 *f = P(u8, 2); const u32 flags = U32(5); const u64 cb = arg(c, 3), inst = arg(c, 4);
-    if (U32(1) != ~0u && U32(1)) return 2;                               // MMSYSERR_BADDEVICEID
     if (!f) return 11;
+    if (U32(1) != ~0u && U32(1)) return 2;                               // MMSYSERR_BADDEVICEID
     if (flags & 1) return snd_wave_open(NULL, f, NULL, NULL);            // WAVE_FORMAT_QUERY
     if (!out) return 11;
     LOCK(wo_mu);
@@ -2119,15 +2192,15 @@ F(waveOutGetPosition) { // MMTIME: loại, rồi hợp
     if (t[0] == 1 && o->avg) t[1] = (u32)(b * 1000 / o->avg); else if (t[0] == 2 && o->align) t[1] = (u32)(b / o->align); else { t[0] = 4; t[1] = (u32)b; }
     return 0;
 }
-F(waveOutGetVolume) { const WaveOut *o = wo_get(arg(c, 0)); if (!P(u32, 1)) return 11; *P(u32, 1) = o ? o->volume : ~0u; return 0; }
+F(waveOutGetVolume) { const WaveOut *o = wo_get(arg(c, 0)); if (!P(u32, 1)) return 11; if (!o && U32(0) && U32(0) != ~0u) return 2; *P(u32, 1) = o ? o->volume : ~0u; return 0; }
 F(waveOutSetVolume) { WaveOut *o = wo_get(arg(c, 0)); if (o) { o->volume = U32(1); snd_wave_volume(o->w, U32(1)); } return 0; }
 F(waveOutSetPlaybackRate) { WaveOut *o = wo_get(arg(c, 0)); if (!o) return 5; if (!U32(1)) return 11; snd_wave_speed(o->w, U32(1) / 65536.); return 0; }
-F(waveOutSetPitch) { return 8; }                                         // MMSYSERR_NOTSUPPORTED
-F(waveOutGetPitch) { if (P(u32, 1)) *P(u32, 1) = 0x10000; return 8; }
+F(waveOutSetPitch) { return wo_get(arg(c, 0)) ? 8 : 5; }                                         // MMSYSERR_NOTSUPPORTED
+F(waveOutGetPitch) { if (!P(u32, 1)) return 11; return wo_get(arg(c, 0)) ? 8 : 5; }
 F(waveOutGetPlaybackRate) { WaveOut *o = wo_get(arg(c, 0)); if (!o) return 5; if (!P(u32, 1)) return 11; *P(u32, 1) = (u32)(o->w->ratio * 65536); return 0; }
 F(waveOutGetNumDevs) { return 1; }
 F(waveOutGetID) { if (!wo_get(arg(c, 0))) return 5; if (!P(u32, 1)) return 11; *P(u32, 1) = 0; return 0; }
-F(waveOutMessage) { return 8; }
+F(waveOutMessage) { if (U32(0) && U32(0) != ~0u && !wo_get(arg(c, 0))) return 2; return 8; }
 static u64 wo_caps(Cpu *c, bool wide) { // WAVEOUTCAPS
     u8 b[84] = { 1, 0, 1, 0, 0, 10 }; const u32 formats = 0xfffff; const size_t tail = 8 + (wide ? 64 : 32); // hãng, sản phẩm, phiên bản, tên, định dạng, số kênh, khả năng
     if (U32(0) != ~0u && U32(0) && !wo_get(arg(c, 0))) return 2;
@@ -2139,41 +2212,76 @@ static u64 wo_caps(Cpu *c, bool wide) { // WAVEOUTCAPS
 }
 F(waveOutGetDevCapsA) { return wo_caps(c, false); }
 F(waveOutGetDevCapsW) { return wo_caps(c, true); }
-static const char *wo_error(u32 e) {
-    switch (e) {
-    case 0: return "The specified command was carried out."; case 2: return "The specified device identifier is out of range."; case 4: return "The specified device is already in use. Wait until it is free, and then try again.";
-    case 5: return "The specified device handle is invalid."; case 7: return "There is not enough memory available for this task."; case 8: return "This function is not supported."; case 11: return "An invalid parameter was passed to a system function.";
-    case 32: return "The specified format is not supported or cannot be translated."; case 33: return "Cannot perform this operation while media data is still playing."; case 34: return "The wave header was not prepared.";
-    }
-    return "Undefined external error.";
-}
-static u32 midi_error(Cpu *c, bool wide) {
-    static const char *const midi[] = {
-        "The MIDI header was not prepared.", "MIDI data is still playing.",
-        "The MIDI device is not ready.", "The MIDI device is not a synthesizer.",
-        "The MIDI device is already connected.", "The MIDI device is not connected.",
-        "The MIDI device is already open.", "The MIDI operation had no effect."
+static u32 mm_error_text(Cpu *c, bool wide, bool midi) {
+    static const char *const common[] = {
+        "The specified command was carried out.",
+        "Undefined external error.",
+        "A device ID has been used that is out of range for your system.",
+        "The driver was not enabled.",
+        "The specified device is already in use.  Wait until it is free, and then try again.",
+        "The specified device handle is invalid.",
+        "There is no driver installed on your system.",
+        "There is not enough memory available for this task.  Quit one or more applications to increase available memory, and then try again.",
+        "This function is not supported.  Use the Capabilities function to determine which functions and messages the driver supports.",
+        "An error number was specified that is not defined in the system.",
+        "An invalid flag was passed to a system function.",
+        "An invalid parameter was passed to a system function.",
+        "Handle being used simultaneously on another thread (eg callback).",
+        "Specified alias not found in WIN.INI.",
+        "The registry database is corrupt.",
+        "The specified registry key was not found.",
+        "The registry could not be opened or could not be read.",
+        "The registry could not be written to.",
+        "The specified registry key could not be deleted.",
+        "The specified registry key value could not be found.",
+        "The driver did not generate a valid OPEN callback.",
     };
-    u32 code = U32(0), cap = U32(2);
-    if (!arg(c, 1)) return 11;
+    static const char *const wave_errors[] = {
+        "The specified format is not supported or cannot be translated.  Use the Capabilities function to determine the supported formats.",
+        "Cannot perform this operation while media data is still playing.  Reset the device, or wait until the data is finished playing.",
+        "The wave header was not prepared.  Use the Prepare function to prepare the header, and then try again.",
+        "Cannot open the device without using the WAVE_ALLOWSYNC flag.  Use the flag, and then try again.",
+    };
+    static const char *const midi_errors[] = {
+        "The MIDI header was not prepared.  Use the Prepare function to prepare the header, and then try again.",
+        "Cannot perform this operation while media data is still playing.  Reset the device, or wait until the data is finished playing.",
+        "A MIDI map was not found.  There may be a problem with the driver, or the MIDIMAP.CFG file may be corrupt or missing.",
+        "The port is transmitting data to the device.  Wait until the data has been transmitted, and then try again.",
+        "The current MIDI Mapper setup refers to a MIDI device that is not installed on the system.  Use MIDI Mapper to edit the setup.",
+        "The current MIDI setup is damaged.  Copy the original MIDIMAP.CFG file to the Windows SYSTEM directory, and then try again.",
+        "A MIDI call was made which is invalid with the current open mode. Reopen the device with the correct mode.",
+        "Driver condition - do not callback this input event",
+    };
+    const u32 code = U32(0), cap = U32(2);
     if (!cap) return 0;
-    const char *msg = code < 22 ? wo_error(code) :
-        code >= 64 && code < 72 ? midi[code - 64] : NULL;
+    if (!arg(c, 1)) return 11;
+    const char *msg = NULL;
+    if (code <= 20) msg = common[code];
+    // Code 21 is in the system range but has no string. A NUL-only buffer skips lookup.
+    else if (code == 21 && cap == 1) msg = "";
+    else if (midi && code >= 64 && code <= 71) msg = midi_errors[code - 64];
+    else if (!midi && code >= 32 && code <= 35) msg = wave_errors[code - 32];
+    size_t n = msg ? strlen(msg) : 0;
+    if (n >= cap) n = cap - 1;
     if (wide) {
         u16 *out = P(u16, 1);
-        size_t n = msg ? strlen(msg) : 0;
-        if (n >= cap) n = cap - 1;
         for (size_t i = 0; i < n; i++) out[i] = (u8)msg[i];
         out[n] = 0;
-    } else snprintf(P(char, 1), cap, "%s", msg ? msg : "");
+    } else {
+        char *out = P(char, 1);
+        if (n) memcpy(out, msg, n);
+        out[n] = 0;
+    }
     return msg ? 0 : 9; // MMSYSERR_BADERRNUM
 }
-F(midiInGetErrorTextA) { return midi_error(c, false); }
-F(midiInGetErrorTextW) { return midi_error(c, true); }
-F(midiOutGetErrorTextA) { return midi_error(c, false); }
-F(midiOutGetErrorTextW) { return midi_error(c, true); }
-F(waveOutGetErrorTextA) { if (!P(char, 1) || !U32(2)) return 11; snprintf(P(char, 1), U32(2), "%s", wo_error(U32(0))); return 0; }
-F(waveOutGetErrorTextW) { if (!P(u16, 1) || !U32(2)) return 11; a2w(wo_error(U32(0)), -1, P(u16, 1), U32(2)); return 0; }
+F(midiInGetErrorTextA) { return mm_error_text(c, false, true); }
+F(midiInGetErrorTextW) { return mm_error_text(c, true, true); }
+F(midiOutGetErrorTextA) { return mm_error_text(c, false, true); }
+F(midiOutGetErrorTextW) { return mm_error_text(c, true, true); }
+F(waveInGetErrorTextA) { return mm_error_text(c, false, false); }
+F(waveInGetErrorTextW) { return mm_error_text(c, true, false); }
+F(waveOutGetErrorTextA) { return mm_error_text(c, false, false); }
+F(waveOutGetErrorTextW) { return mm_error_text(c, true, false); }
 
 // Mỗi lúc chỉ có một tiếng PlaySound
 static pthread_mutex_t ps_mu = PTHREAD_MUTEX_INITIALIZER; static SndWave *ps_wave;
@@ -2247,6 +2355,7 @@ const Api api_snd[] = {
     A("dsound", DirectSoundCaptureEnumerateA) A("dsound", DirectSoundCaptureEnumerateW) A("dsound", DirectSoundFullDuplexCreate) A("dsound", GetDeviceID)
     AV(AvSetMmThreadCharacteristicsA) AV(AvSetMmThreadCharacteristicsW) AV(AvSetMmMaxThreadCharacteristicsA) AV(AvSetMmMaxThreadCharacteristicsW) AV(AvRevertMmThreadCharacteristics) AV(AvSetMmThreadPriority) AV(AvQuerySystemResponsiveness)
     W(waveOutOpen) W(waveOutPrepareHeader) W(waveOutUnprepareHeader) W(waveOutWrite) W(waveOutPause) W(waveOutRestart) W(waveOutReset) W(waveOutBreakLoop) W(waveOutClose) W(waveOutGetPosition) W(waveOutGetVolume) W(waveOutSetVolume)
+    W(DriverCallback) W(waveInGetErrorTextA) W(waveInGetErrorTextW)
     W(midiInGetErrorTextA) W(midiInGetErrorTextW) W(midiOutGetErrorTextA) W(midiOutGetErrorTextW)
     W(waveOutSetPlaybackRate) W(waveOutGetPlaybackRate) W(waveOutSetPitch) W(waveOutGetPitch) W(waveOutGetNumDevs) W(waveOutGetID) W(waveOutMessage) W(waveOutGetDevCapsA) W(waveOutGetDevCapsW) W(waveOutGetErrorTextA) W(waveOutGetErrorTextW)
     W(PlaySoundA) W(PlaySoundW) { "winmm", "PlaySound", f_PlaySoundA, NULL }, W(sndPlaySoundA) W(sndPlaySoundW)

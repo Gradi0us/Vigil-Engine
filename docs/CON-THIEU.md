@@ -26,7 +26,7 @@ Cập nhật 24/12/2026 sau vòng sáu. Xếp theo mức chặn game thật. M�
 - **WinVerifyTrust** không bao giờ báo chữ ký hợp lệ, nên bộ cài nào đòi chữ ký sẽ từ chối.
 - **Mạng bảo mật**: chưa kiểm thu hồi chứng chỉ, chưa có chứng chỉ phía khách, HTTP/2.
 - **EXE 32 bit**: Direct2D, Direct3D 12, Vulkan, ngoại lệ C++ của Visual C++ x86 (`__CxxFrameHandler3`), `msvcp140` bản 32 bit; `sys`, `dxgi`, `sec`, `net` bản 32 bit còn vài mục sai; Direct3D 10 và 11 chép cả buffer mỗi lần Unmap.
-- **Driver `.sys`**: không nạp, trả lỗi. Phần mềm cần driver riêng (nhiều loại chống gian lận, ổ đĩa ảo) không chạy.
+- **Driver `.sys`**: R20 đã kiểm chứng hai mẫu thiết bị phần mềm KMDF 1.15 và 1.33 trong driver host thử nghiệm. Chưa hỗ trợ đầy đủ PnP, DMA, ngắt, phần cứng thật hay driver bảo vệ. Xem [ma trận KMDF](R20.0-NT-KERNEL-KMDF.md).
 
 ## 3. Hàm Windows
 

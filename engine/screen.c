@@ -134,7 +134,10 @@ void gui_exit_report(void) {
     static atomic_flag once = ATOMIC_FLAG_INIT;
     if (!screen_ledger || atomic_flag_test_and_set(&once)) return;
     win_flush(true);
-    if (!stats) return;
+    // Screen initialization can precede decoding STARTF_USESTDHANDLES.
+    // Recheck after child startup so the FPS summary stays out of guest stderr.
+    const char *enabled = getenv("VIGIL_STATS");
+    if (!stats || !enabled || *enabled != '1') return;
     u64 n = screen_frames();
     double mean = gaps ? (last_ms - first_ms) / gaps : 0, var = 0, p95 = 0;
     for (u32 i = 0; i < gaps; i++) var += (gap[i] - mean) * (gap[i] - mean);

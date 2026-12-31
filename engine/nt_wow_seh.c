@@ -39,6 +39,22 @@ typedef struct { u32 rec, ctx; Rec32 r; Ctx32 x; } Pack;
 static u32 last_chance(Cpu *c, u32 ptrs) { u32 fn = atomic_load(&filter); return fn ? call(c, fn, 1, (u64[]){ ptrs }) : 0; }
 
 static _Noreturn void unhandled(const Pack *p) {
+    if (p->r.code==0xc0000096 && getenv("VIGIL_HISTORY")) {
+        Module *owner=module_at(p->r.at);
+        fprintf(stderr,"[WOW35] owner=%s base=%lx\n",owner?owner->name:"-",owner?(long)owner->base:0L);
+        if(owner && p->r.at+5ull<=owner->base+owner->size) {
+            u32 k;
+            if (wow_is_stub(p->r.at,&k)) {
+                extern bool native_label(u32,char*,size_t);
+                char label[128];
+                fprintf(stderr,"[WOW35] stub=%u name=%s\n",k,native_label(k,label,sizeof label)?label:"-");
+            }
+        }
+        for(unsigned i=0;i<24 && p->x.esp+4ull*i+4<=self->stack_high && p->x.esp>=self->stack_low;i++){
+            u32 ret=PTR(u32,p->x.esp)[i];Mod32 *src=wow_module_at(ret);
+            if(src)fprintf(stderr,"[WOW35] stack=%u %s+%x\n",i,src->name,ret-src->base);
+        }
+    }
     Mod32 *m = wow_module_at(p->r.at);
     fflush(NULL);
     fprintf(stderr, "vigil: ngoại lệ %08x không ai xử lý tại eip %#x (%s+%#x)", p->r.code, p->r.at, m ? m->name : "?", m ? p->r.at - m->base : 0);

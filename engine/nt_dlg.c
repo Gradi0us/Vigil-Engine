@@ -462,16 +462,33 @@ static void files_fill(u32 h, FileBox *f) {
     send(list, WM_SETREDRAW, 1, 0); redraw(list);
     gui_send(item(h, ID_PATH), WM_SETTEXT, 0, (u64)f->dir, true);
 }
-static bool file_take(u32 h, FileBox *f) { // nút Mở hoặc Lưu
+static bool file_take(u32 h, FileBox *f, bool navigate) { // nút Mở hoặc Lưu
     u16 name[900] = { 0 }, path[1100]; const bool list_on = focus && focus->h == item(h, ID_LIST); const i64 sel = (i32)send(item(h, ID_LIST), 0x188, 0, 0);
     if (list_on && sel >= 0) send(item(h, ID_LIST), 0x189, sel, name); else gui_send(item(h, ID_NAME), WM_GETTEXT, 900, (u64)name, true);
     size_t n = wlen(name);
     if (n > 1 && name[0] == '[' && name[n - 1] == ']') name[n - 1] = 0, memmove(name, name + 1, n * 2 - 2);
-    if (!name[0]) return false;
+    if (!name[0]) {
+        if (!f->folder_only || navigate) return false;
+        u32 current=file_attr(f->dir);
+        if (current==~0u || !(current & 16)) return false;
+        memcpy(f->out,f->dir,sizeof f->out);
+        return true;
+    }
     for (const u16 *s = name; *s; s++) if (*s == '*' || *s == '?') return false;
     path_join(path, 1100, f->dir, name);
     u32 a = file_attr(path);
-    if (a != ~0u && a & 16) { kcall("GetFullPathNameW", 4, (u64)path, (u64)1024, (u64)f->dir, (u64)0); gui_send(item(h, ID_NAME), WM_SETTEXT, 0, (u64)u"", true); files_fill(h, f); return false; }
+    if (a != ~0u && a & 16) {
+        bool choose=f->folder_only && !navigate;
+        u16 full[1024]={0};
+        u32 written=(u32)kcall("GetFullPathNameW",4,(u64)path,(u64)1024,(u64)full,(u64)0);
+        if (!written || written>=1024) return false;
+        if (choose) { memcpy(f->out,full,sizeof full); return true; }
+        memcpy(f->dir,full,sizeof full);
+        gui_send(item(h,ID_NAME),WM_SETTEXT,0,(u64)u"",true);
+        files_fill(h,f);
+        return false;
+    }
+    if (f->folder_only) return false;
     if (a == ~0u && f->def_ext && *f->def_ext) { const u16 *dot = NULL; for (const u16 *s = path; *s; s++) if (*s == '.') dot = s; else if (*s == '\\') dot = NULL; if (!dot) w_cat(path, 1100, u"."), w_cat(path, 1100, f->def_ext), a = file_attr(path); }
     if (!f->save && f->flags & 0x1000 && a == ~0u) { u16 t[1200] = { 0 }; w_cat(t, 1200, path); w_cat(t, 1200, u"\nKhông tìm thấy tệp này."); message_box(h, (u64)t, (u64)u"Mở tệp", 0x30, true); return false; }
     if (f->save && f->flags & 2 && a != ~0u) { u16 t[1200] = { 0 }; w_cat(t, 1200, path); w_cat(t, 1200, u"\nTệp đã có sẵn. Ghi đè lên nó?"); if (message_box(h, (u64)t, (u64)u"Lưu tệp", 0x34, true) != 6) return false; }
@@ -482,16 +499,28 @@ static u64 file_proc(u32 h, u32 msg, u64 wp, u64 lp) {
     Dlg *d = dlg_of(h); FileBox *f = d ? d->data : NULL; (void)lp;
     if (!f || msg != WM_COMMAND) return 0;
     const u32 id = wp & 0xffff, code = (u32)(wp >> 16);
-    if (id == 1) { if (file_take(h, f)) dlg_end(h, 1); }
+    if (id == 1) { if (file_take(h, f, false)) dlg_end(h, 1); }
     else if (id == 2) dlg_end(h, 0);
-    else if (id == ID_UP) path_up(f->dir), files_fill(h, f);
+    else if (id == ID_UP) {
+        path_up(f->dir);
+        if (!f->save) gui_send(item(h,ID_NAME),WM_SETTEXT,0,(u64)u"",true);
+        files_fill(h,f);
+    }
     else if (id == ID_TYPE && code == 1) files_fill(h, f);
-    else if (id == ID_LIST && code == 1) { u16 s[300] = { 0 }; const i64 sel = (i32)send(item(h, ID_LIST), 0x188, 0, 0); if (sel >= 0) send(item(h, ID_LIST), 0x189, sel, s); if (s[0] && s[0] != '[') gui_send(item(h, ID_NAME), WM_SETTEXT, 0, (u64)s, true); }
-    else if (id == ID_LIST && code == 2) { if (file_take(h, f)) dlg_end(h, 1); }
+    else if (id == ID_LIST && code == 1) {
+        u16 s[300]={0};
+        const i64 sel=(i32)send(item(h,ID_LIST),0x188,0,0);
+        if (sel>=0) send(item(h,ID_LIST),0x189,sel,s);
+        // The Open button takes focus before dispatching WM_COMMAND. Keep
+        // the chosen directory even after the list loses keyboard focus.
+        if (s[0] && (s[0]!='[' || !f->save))
+            gui_send(item(h,ID_NAME),WM_SETTEXT,0,(u64)s,true);
+    }
+    else if (id == ID_LIST && code == 2) { if (file_take(h, f, true)) dlg_end(h, 1); }
     return 1;
 }
-static u64 file_name_dialog(Cpu *c, bool wide, bool save) { // OPENFILENAME
-    u8 *p = P(u8, 0); u64 v[8]; u32 err = 0;
+static u64 file_name_dialog(u8 *p, bool wide, bool save, bool folders) { // OPENFILENAME
+    u64 v[8]; u32 err = 0;
     if (!p || r32(p) < 136) return 0;
     if (screen_auto()) { fprintf(stderr, "vigil: hộp chọn tệp, tự huỷ\n"); return 0; }
 #define FIELD(at) ({ u64 q_; memcpy(&q_, p + (at), 8); q_; })
@@ -502,25 +531,25 @@ static u64 file_name_dialog(Cpu *c, bool wide, bool save) { // OPENFILENAME
         lab[n] = text_arg(s, wide); s += wide ? (wlen((u16 *)s) + 1) * 2 : strlen((char *)s) + 1;
         pat[n++] = text_arg(s, wide); s += wide ? (wlen((u16 *)s) + 1) * 2 : strlen((char *)s) + 1;
     }
-    f->pattern = pat; f->label = lab; f->filters = n; f->save = save; f->flags = r32(p + 96); f->def_ext = text_arg(v[5], wide); f->font = font_px(u"Segoe UI", -12, 400);
+    f->pattern = pat; f->label = lab; f->filters = n; f->save = save; f->folder_only = folders; f->flags = r32(p + 96); f->def_ext = text_arg(v[5], wide); f->font = font_px(u"Segoe UI", -12, 400);
     if (dir && *dir) kcall("GetFullPathNameW", 4, (u64)dir, (u64)1024, (u64)f->dir, (u64)0);
     if (!f->dir[0] || file_attr(f->dir) == ~0u) kcall("GetCurrentDirectoryW", 2, (u64)1024, (u64)f->dir);
     const u16 *base = file ? file : u"";
     for (const u16 *s = base; *s; s++) if (*s == '\\' || *s == '/') base = s + 1;
     if (file && base != file) { u16 full[1024] = { 0 }; kcall("GetFullPathNameW", 4, (u64)file, (u64)1024, (u64)full, (u64)0); path_up(full); if (file_attr(full) != ~0u) memcpy(f->dir, full, sizeof(full)); }
-    const u32 h = own_dialog((u32)v[0], title && *title ? title : save ? u"Lưu tệp" : u"Mở tệp", 560, 380, WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN, file_proc, f); i64 r = 0;
+    const u32 h = own_dialog((u32)v[0], title && *title ? title : folders ? u"Chọn thư mục" : save ? u"Lưu tệp" : u"Mở tệp", 560, 380, WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN, file_proc, f); i64 r = 0;
     if (h) {
         own_control(h, "Static", f->dir, 0x4080 | 0x200, 0, (Rect){ 12, 10, 460, 33 }, ID_PATH, f->font);
         own_control(h, "Button", u"&Lên", WS_TABSTOP, 0, (Rect){ 468, 10, 548, 33 }, ID_UP, f->font);
         own_control(h, "ListBox", NULL, WS_TABSTOP | WS_VSCROLL | 0x103, EX_CLIENTEDGE, (Rect){ 12, 40, 548, 290 }, ID_LIST, f->font); // LBS_NOTIFY | LBS_SORT | LBS_NOINTEGRALHEIGHT
-        own_control(h, "Static", u"&Tên tệp:", 0x200, 0, (Rect){ 12, 302, 90, 325 }, 1090, f->font);
+        own_control(h, "Static", folders ? u"&Thư mục" : u"&Tên tệp:", 0x200, 0, (Rect){ 12, 302, 90, 325 }, 1090, f->font);
         const u32 name = own_control(h, "Edit", base, WS_TABSTOP | 0x80, EX_CLIENTEDGE, (Rect){ 92, 302, 456, 325 }, ID_NAME, f->font);
-        own_control(h, "Button", save ? u"&Lưu" : u"&Mở", WS_TABSTOP | 1, 0, (Rect){ 468, 302, 548, 325 }, 1, f->font);
-        own_control(h, "Static", u"&Loại tệp:", 0x200, 0, (Rect){ 12, 336, 90, 359 }, 1089, f->font);
-        const u32 type = own_control(h, "ComboBox", NULL, WS_TABSTOP | WS_VSCROLL | 3, 0, (Rect){ 92, 336, 456, 520 }, ID_TYPE, f->font);
+        own_control(h, "Button", folders ? u"&Chọn" : save ? u"&Lưu" : u"&Mở", WS_TABSTOP | 1, 0, (Rect){ 468, 302, 548, 325 }, 1, f->font);
+        if (!folders) own_control(h, "Static", u"&Loại tệp:", 0x200, 0, (Rect){ 12, 336, 90, 359 }, 1089, f->font);
+        const u32 type = folders ? 0 : own_control(h, "ComboBox", NULL, WS_TABSTOP | WS_VSCROLL | 3, 0, (Rect){ 92, 336, 456, 520 }, ID_TYPE, f->font);
         own_control(h, "Button", u"Hủy", WS_TABSTOP, 0, (Rect){ 468, 336, 548, 359 }, 2, f->font);
-        for (int i = 0; i < n; i++) send(type, 0x143, 0, lab[i]);
-        send(type, 0x14e, r32(p + 44) ? r32(p + 44) - 1 : 0, 0);
+        if (type) for (int i = 0; i < n; i++) send(type, 0x143, 0, lab[i]);
+        if (type) send(type, 0x14e, r32(p + 44) ? r32(p + 44) - 1 : 0, 0);
         Dlg *d = dlg_of(h); if (d) d->focus = name, d->def_id = 1;
         files_fill(h, f);
         const u32 kept = type; r = 0;
@@ -552,10 +581,11 @@ static u64 file_name_dialog(Cpu *c, bool wide, bool save) { // OPENFILENAME
     dlg_error = err;
     return r == 1;
 }
-API(comdlg32_GetOpenFileNameA) { return file_name_dialog(c, false, false); }
-API(comdlg32_GetOpenFileNameW) { return file_name_dialog(c, true, false); }
-API(comdlg32_GetSaveFileNameA) { return file_name_dialog(c, false, true); }
-API(comdlg32_GetSaveFileNameW) { return file_name_dialog(c, true, true); }
+u64 gui_pick_folder(void *ofn) { return file_name_dialog(ofn,true,false,true); }
+API(comdlg32_GetOpenFileNameA) { return file_name_dialog(P(u8,0), false, false, false); }
+API(comdlg32_GetOpenFileNameW) { return file_name_dialog(P(u8,0), true, false, false); }
+API(comdlg32_GetSaveFileNameA) { return file_name_dialog(P(u8,0), false, true, false); }
+API(comdlg32_GetSaveFileNameW) { return file_name_dialog(P(u8,0), true, true, false); }
 API(comdlg32_CommDlgExtendedError) { return dlg_error; }
 static u64 file_title(Cpu *c, bool wide) { u16 *s = text_arg(arg(c, 0), wide), *b = s; for (u16 *k = s; k && *k; k++) if (*k == '\\' || *k == '/' || *k == ':') b = k + 1; const int cap = (int)(u16)arg(c, 2); const u64 n = b ? (wide ? wlen(b) : w2a(b, -1, NULL, 0)) + 1 : 0; u64 r = 0; if (!b || !*b) r = (u64)-1; else if ((u64)cap < n) r = n; else text_give(b, arg(c, 1), cap, wide); free(s); return r; }
 API(comdlg32_GetFileTitleA) { return file_title(c, false); }

@@ -1,7 +1,7 @@
 // Nhiều tiến trình: CreateProcess, ống có tên, event/mutex/semaphore và vùng nhớ có tên dùng chung, nhóm việc (job).
 //
 //   Mỗi tiến trình Windows là một tiến trình của máy, chạy chính tệp vigil-run này. Mọi thứ chúng chia nhau nằm trong một thư mục
-//   chạy riêng cho mỗi ổ C: (VIGIL_RUN, hoặc /tmp/vigil-<uid>-<ổ>, hoặc cạnh ổ C:):
+//   chạy riêng cho mỗi ổ C: (VIGIL_RUN, hoặc /tmp/vigil-<uid>-<ổ> trên Linux, hoặc cạnh ổ C:):
 //     p/<pid>   một trang nhớ chung cho mỗi tiến trình: mã thoát 32 bit, đường dẫn. Khóa trên tệp còn giữ nghĩa là tiến trình còn sống
 //     n/<tên>   socket của ống có tên; đuôi .m là kiểu thông điệp, .b là kiểu dòng byte
 //     m/<tên>   vùng nhớ có tên
@@ -10,6 +10,7 @@
 #include "nt_ext.h"
 extern bool path_host_read(const char *, char *, size_t);
 #include "toi_uu.h"
+#include "screen.h"
 #include <dirent.h>
 #include <stdarg.h>
 #include <strings.h>
@@ -74,17 +75,28 @@ static char *text_arg(Cpu *c, int i, bool w) { // người gọi free; NULL gi�
 static char run_dir[PATH_MAX - 300]; static bool run_ok;
 static bool own_dir(const char *p) { struct stat s; mkdir(p, 0700); return !lstat(p, &s) && S_ISDIR(s.st_mode) && s.st_uid == getuid(); } // người khác tạo sẵn thì không tin
 static void run_init_(void) {
-    char p[PATH_MAX], b[1200]; const char *e = getenv("VIGIL_RUN"); struct stat s = { 0 };
+    char p[PATH_MAX], b[1200]; const char *e = getenv("VIGIL_RUN");
     path_host("C:\\", b, sizeof(b)); // để ổ C: có thật
-    stat(vg_root, &s);
-    if (e && *e) snprintf(run_dir, sizeof(run_dir), "%s", e);
-    else if (!access("/tmp", W_OK | X_OK)) snprintf(run_dir, sizeof(run_dir), "/tmp/vigil-%u-%llx.%llx", getuid(), (unsigned long long)s.st_dev, (unsigned long long)s.st_ino);
-    else snprintf(run_dir, sizeof(run_dir), "%s.run", vg_root);
-    run_ok = own_dir(run_dir);
+    int n;
+    if (e && *e) n = snprintf(run_dir, sizeof(run_dir), "%s", e);
+#ifndef __ANDROID__
+    else if (!access("/tmp", W_OK | X_OK)) {
+        struct stat s = { 0 };
+        stat(vg_root, &s);
+        n = snprintf(run_dir, sizeof(run_dir), "/tmp/vigil-%u-%llx.%llx", getuid(), (unsigned long long)s.st_dev, (unsigned long long)s.st_ino);
+    }
+#endif
+    // Android: /tmp có thể cho ghi nhưng hết trang tmpfs khi chạm mmap.
+    // Đặt c.run cạnh c để dọn cùng thư mục cha của bài thử, ngoài ổ C:.
+    else n = snprintf(run_dir, sizeof(run_dir), "%s.run", vg_root);
+    run_ok = n > 0 && (size_t)n < sizeof(run_dir) && own_dir(run_dir);
     for (const char *d = "pnm"; *d && run_ok; d++) { snprintf(p, sizeof(p), "%s/%c", run_dir, *d); run_ok = own_dir(p); }
     if (!run_ok) log_api("không dùng được thư mục chạy %s: đối tượng có tên chỉ thấy được trong tiến trình này", run_dir);
 }
 static bool run_ready(void) { static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, run_init_); return run_ok; }
+const char *vg_rpc_session(void);
+const char *vg_rpc_session(void) { return run_ready() ? run_dir : NULL; }
+
 // Tên của Windows -> tên tệp. Tên dài thì thay phần đuôi bằng mã băm.
 static void run_path(char *out, size_t cap, char kind, const char *name, const char *tail) {
     static const char hex[] = "0123456789abcdef";
@@ -103,13 +115,14 @@ static bool file_free(int fd) { struct flock l = { .l_type = F_WRLCK, .l_whence 
 
 // ======== hồ sơ tiến trình ========
 
-enum { REC_MAGIC = 0x56475052, REC_SIZE = 0x4000, RUNNING = 1, ENDED = 2 };
+enum { REC_MAGIC = 0x56475052, REC_SIZE = 0x4000, RUNNING = 1, ENDED = 2, ENDING = 3 };
 typedef struct {
     u32 magic; _Atomic u32 state, code;        // code: mã thoát đủ 32 bit, có nghĩa khi state = ENDED
     u32 pid, parent, tid; _Atomic u32 go;      // go: 0 là còn bị treo (CREATE_SUSPENDED)
     u64 born; _Atomic u64 died;
     char path[2048], cmd[8192];
     _Atomic u32 input_idle; // 1 đã chờ thông điệp, 2 tiến trình console
+    _Atomic u32 machine;
 } Rec;
 static Rec *my_rec; static int my_rec_fd = -1; // fd giữ khóa cho tới khi tiến trình chết
 static Rec *rec_map(int fd) { Rec *r = mmap(NULL, REC_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0); return r == MAP_FAILED ? NULL : r; }
@@ -117,7 +130,12 @@ static int rec_open(u32 pid) { char p[PATH_MAX]; if (!run_ready()) return -1; sn
 static bool rec_alive(int fd) { return !file_free(fd); }
 static void my_rec_free(void) { char p[PATH_MAX]; if (my_rec) { snprintf(p, sizeof(p), "%s/p/%u", run_dir, (u32)getpid()); unlink(p); } }
 // Gọi khi EXE đã nạp xong. Tiến trình do người dùng mở thẳng tự lập hồ sơ; con thì dùng hồ sơ mẹ đưa.
+extern bool wow_on __attribute__((weak));
+static u16 local_machine(void) { return &wow_on && wow_on ? 0x14c : 0x8664; }
 void proc_begin(void) {
+    bool x86 = local_machine() == 0x14c;
+    env_set("PROCESSOR_ARCHITECTURE", x86 ? "x86" : "AMD64");
+    env_set("PROCESSOR_ARCHITEW6432", x86 ? "AMD64" : NULL);
     if (!my_rec && run_ready()) {
         char p[PATH_MAX]; snprintf(p, sizeof(p), "%s/p/%u", run_dir, (u32)getpid());
         unlink(p);
@@ -126,6 +144,7 @@ void proc_begin(void) {
         else if (fd >= 0) { unlink(p); close(fd); }
     }
     if (!my_rec) return;
+    atomic_store(&my_rec->machine, local_machine());
     if (main_module && pe_subsystem() == 3) {
         atomic_store(&my_rec->input_idle, 2);
         futex_ring(&my_rec->input_idle, INT_MAX);
@@ -136,12 +155,25 @@ void proc_begin(void) {
     u32 none = 0; atomic_compare_exchange_strong(&my_rec->state, &none, RUNNING);
     while (!atomic_load(&my_rec->go)) futex_sleep(&my_rec->go, 0, -1);
 }
+// Process, TerminateProcess and job teardown share one exit record. Publish
+// ENDED only after the winning writer has committed the full DWORD and time.
+static void rec_finish(Rec *r, u32 code) {
+    if (!r) return;
+    u32 state = atomic_load(&r->state);
+    while (state == RUNNING || state == 0) {
+        if (atomic_compare_exchange_weak(&r->state, &state, ENDING)) {
+            atomic_store(&r->code, code);
+            atomic_store(&r->died, now_ft());
+            atomic_store(&r->state, ENDED);
+            break;
+        }
+    }
+}
 void proc_end(u32 code) { // ngay trước _exit
     extern void svc_shutdown(void);
     svc_shutdown();
     if (!my_rec) return;
-    u32 s = RUNNING;
-    if (atomic_compare_exchange_strong(&my_rec->state, &s, ENDED) || !s) { atomic_store(&my_rec->code, code); atomic_store(&my_rec->died, now_ft()); atomic_store(&my_rec->state, ENDED); }
+    rec_finish(my_rec, code);
     my_rec_free();
 }
 u32 proc_parent(void) { return my_rec && my_rec->parent ? my_rec->parent : 4; }
@@ -150,16 +182,42 @@ u32 proc_parent(void) { return my_rec && my_rec->parent ? my_rec->parent : 4; }
 
 // Handle của tiến trình (và luồng chính của nó) là một event của nt_thread.c, bật khi tiến trình kết thúc; nhờ vậy mọi hàm chờ dùng được ngay.
 // Bảng bên dưới cho biết event nào là của tiến trình nào.
-typedef struct Proc { struct Proc *next; Obj *ev; void (*destroy)(Obj *); Rec *rec; u32 pid, code; _Atomic bool done; bool child, thread; struct Job *job; } Proc;
+typedef struct Proc { struct Proc *next; Obj *ev, *primary; void (*destroy)(Obj *); Rec *rec; u32 pid, code; u64 launch; _Atomic bool done; bool child; struct Job *job; int channel; pthread_mutex_t transfer_mu; } Proc;
 static Proc *procs;
 MUTEX(proc_mu);
 static void proc_gone(Obj *o) {
     Proc *p = NULL;
     LOCK(proc_mu); for (Proc **q = &procs; *q; q = &(*q)->next) if ((*q)->ev == o) { p = *q; *q = p->next; break; } UNLOCK(proc_mu);
     if (!p) return;
+    if(p->channel) close(p->channel-1);
+    pthread_mutex_destroy(&p->transfer_mu);
     p->destroy(o);
     if (p->rec) munmap(p->rec, REC_SIZE);
     free(p);
+}
+// A primary thread has its own waitable object. Its last handle can outlive
+// every process handle, so keep the process record until both are gone.
+static void primary_gone(Obj *o) {
+    LOCK(proc_mu);
+    Proc *p = procs;
+    while (p && p->primary != o) p = p->next;
+    if (p) p->primary = NULL;
+    UNLOCK(proc_mu);
+    if (p) {
+        p->destroy(o);
+        obj_put(p->ev);
+    }
+}
+static Obj *primary_new(Proc *p) {
+    obj_ref(p->ev);
+    LOCK(proc_mu);
+    bool done = atomic_load(&p->done);
+    Obj *o = event_new(true, done);
+    o->destroy = primary_gone;
+    p->primary = o;
+    if (!done) obj_ref(o); // proc_finished holds this through event_set
+    UNLOCK(proc_mu);
+    return o;
 }
 static u32 status_code(int st) { // không để lại mã thoát: bị nhân của máy giết, hoặc engine dừng giữa chừng
     if (WIFEXITED(st)) return (u32)WEXITSTATUS(st);
@@ -168,8 +226,23 @@ static u32 status_code(int st) { // không để lại mã thoát: bị nhân c�
 }
 static void proc_finished(Proc *p, int st) {
     p->code = p->rec && atomic_load(&p->rec->state) == ENDED ? atomic_load(&p->rec->code) : status_code(st);
+    if (p->child && main_module && strstr(main_module->name, "setup") && getenv("VIGIL_HISTORY"))
+        fprintf(stderr, "[R1823] child=%u exit=%08x host_status=%d\n", p->pid, p->code, st);
+    LOCK(proc_mu);
     atomic_store(&p->done, true);
+    Obj *primary = p->primary;
+    UNLOCK(proc_mu);
+    // The process handle may remain open long after exit.
+    LOCK(p->transfer_mu);
+    if (p->channel) { close(p->channel - 1); p->channel = 0; }
+    UNLOCK(p->transfer_mu);
+    log_api("child_exit parent=%d child=%u code=%08x", getpid(), p->pid, p->code);
+    if (p->launch) ban_end_launch(p->launch, p->code);
     if (p->rec) futex_ring(&p->rec->input_idle, INT_MAX);
+    if (primary) {
+        event_set(primary);
+        obj_put(primary);
+    }
     event_set(p->ev);
 }
 static void *proc_watch(void *a) {
@@ -185,12 +258,22 @@ static Proc *proc_new(u32 pid, Rec *rec, bool child) { // trả về đã có m�
     Proc *p = calloc(1, sizeof(*p)); pthread_t t; pthread_attr_t a;
     if (!p) return NULL;
     p->ev = event_new(true, false); p->destroy = p->ev->destroy; p->ev->destroy = proc_gone;
+    if (pthread_mutex_init(&p->transfer_mu, NULL)) die("IPC lock");
     p->pid = pid; p->rec = rec; p->child = child;
+    if (child) p->launch = ban_begin_launch();
     LOCK(proc_mu); p->next = procs; procs = p; UNLOCK(proc_mu);
     obj_ref(p->ev);
     pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 256 << 10);
-    if (role_create(&t, &a, proc_watch, p)) obj_put(p->ev);
+    int error = role_create(&t, &a, proc_watch, p);
     pthread_attr_destroy(&a);
+    if (error) {
+        // No watcher can signal the handles. The caller still owns rec.
+        if (p->launch) ban_end_launch(p->launch, E_MEMORY);
+        p->rec = NULL;
+        obj_put(p->ev);
+        obj_put(p->ev);
+        return NULL;
+    }
     return p;
 }
 // NULL và LastError = 6 nếu không phải tiến trình khác. Xong thì obj_put(p->ev). Handle của chính mình: xem is_me.
@@ -201,7 +284,15 @@ static Proc *proc_get(u64 h) {
     if (!p) { obj_put(o); if (self) set_err(&self->cpu, E_HANDLE); }
     return p;
 }
-static bool is_me(u64 h) { if (h == BAD) return true; Obj *o = handle_get(h, OBJ_PROCESS); obj_put(o); return o == &process_obj; }
+static bool is_me(u64 h) {
+    if (h == BAD) return true;
+    // Remote process handles are backed by events. A type-specific probe
+    // would set ERROR_INVALID_HANDLE even on a successful query.
+    Obj *o = handle_get(h, OBJ_ANY);
+    bool local = o == &process_obj;
+    obj_put(o);
+    return local;
+}
 
 void proc_input_idle(void) {
     u32 zero = 0;
@@ -215,7 +306,7 @@ u64 user32_WaitForInputIdle(Cpu *c) {
     if (!p) { set_err(c, E_HANDLE); return ~0u; }
     u32 result = ~0u, ms = U32(1);
     i64 end = now_ns() + (i64)ms * 1000000;
-    if (!p->rec || p->thread) set_err(c, E_HANDLE);
+    if (!p->rec) set_err(c, E_HANDLE);
     else for (;;) {
         u32 idle = atomic_load(&p->rec->input_idle);
         if (idle == 1) { result = 0; break; }
@@ -244,34 +335,98 @@ int proc_list(WinProc *out, int max) { // mọi tiến trình đang sống của
     return n;
 }
 
+extern u64 handle_new_access(Obj *, u32);
 F(OpenProcess) {
     u32 pid = U32(2); u64 h;
-    if (pid == (u32)getpid()) return handle_new(obj_ref(&process_obj));
+    if (pid == (u32)getpid()) {
+        h = handle_new_access(obj_ref(&process_obj), U32(0));
+        if (!h) { obj_put(&process_obj); return fail(c, E_MEMORY); }
+        if (U32(1)) handle_flag(h, 1);
+        return h;
+    }
     int fd = pid ? rec_open(pid) : -1;
     Rec *r = fd >= 0 && rec_alive(fd) ? rec_map(fd) : NULL;
     if (fd >= 0) close(fd);
     if (!r || r->magic != REC_MAGIC) { if (r) munmap(r, REC_SIZE); return fail(c, E_PARAM); }
     Proc *p = proc_new(pid, r, false);
-    if (!p || !(h = handle_new(p->ev))) return fail(c, E_MEMORY);
+    if (!p) { munmap(r, REC_SIZE); return fail(c, E_MEMORY); }
+    h = handle_new_access(p->ev, U32(0));
+    if (!h) { obj_put(p->ev); return fail(c, E_MEMORY); }
     if (U32(1)) handle_flag(h, 1);
     return h;
 }
-F(GetProcessId) { if (is_me(arg(c, 0))) return (u32)getpid(); Proc *p = proc_get(arg(c, 0)); if (!p) return 0; u32 v = p->pid; obj_put(p->ev); return v; }
+// PROCESS_QUERY_INFORMATION or PROCESS_QUERY_LIMITED_INFORMATION.
+// Return a held reference for a remote process, NULL for this process.
+static u32 process_query(u64 h, Proc **out) {
+    bool local = is_me(h);
+    Proc *p = local ? NULL : proc_get(h);
+    if (!local && !p) return E_HANDLE;
+    u32 rights = (u32)h == ~0u ? ~0u : mapping_rights(h, local ? &process_obj : p->ev);
+    if (!(rights & 0x80001400u)) {
+        if (p) obj_put(p->ev);
+        return E_ACCESS;
+    }
+    *out = p;
+    return 0;
+}
+// Reuse the same access check and hold the remote object throughout.
+u32 proc_query_times(u64 h, bool *local, u64 *born, u64 *died);
+u32 proc_query_times(u64 h, bool *local, u64 *born, u64 *died) {
+    Proc *p;
+    u32 error = process_query(h, &p);
+    if (error) return error;
+    *local = !p;
+    if (p) {
+        *born = p->rec ? p->rec->born : 0;
+        *died = p->rec ? atomic_load(&p->rec->died) : 0;
+        obj_put(p->ev);
+    }
+    return 0;
+}
+F(GetProcessId) {
+    Proc *p;
+    u32 error = process_query(arg(c, 0), &p);
+    if (error) return fail(c, error);
+    if (!p) return (u32)getpid();
+    u32 pid = p->pid;
+    obj_put(p->ev);
+    return pid;
+}
+u32 proc_guest_machine(u64 h, u16 *machine);
+u32 proc_guest_machine(u64 h, u16 *machine) {
+    Proc *p;
+    u32 error = process_query(h, &p);
+    if (error) return error;
+    u32 m = !p ? local_machine() : p->rec ? atomic_load(&p->rec->machine) : 0;
+    if (p) obj_put(p->ev);
+    if (m != 0x8664 && m != 0x14c) return 299; // ERROR_PARTIAL_COPY, child not loaded yet
+    *machine = (u16)m;
+    return 0;
+}
 F(GetExitCodeProcess) {
-    if (is_me(arg(c, 0))) { *P(u32, 1) = 259; return 1; }
-    Proc *p = proc_get(arg(c, 0)); if (!p) return 0;
-    *P(u32, 1) = atomic_load(&p->done) ? p->code : 259; obj_put(p->ev);
+    Proc *p;
+    u32 error = process_query(arg(c, 0), &p);
+    if (error) return fail(c, error);
+    u32 code = p && atomic_load(&p->done) ? p->code : 259;
+    if (p) obj_put(p->ev);
+    if (!arg(c, 1)) return fail(c, 998);
+    *P(u32, 1) = code;
     return 1;
 }
 static void proc_kill(Proc *p, u32 code) {
     if (atomic_load(&p->done)) return;
-    if (p->rec) { u32 s = RUNNING; atomic_store(&p->rec->code, code); if (!atomic_compare_exchange_strong(&p->rec->state, &s, ENDED) && !s) atomic_store(&p->rec->state, ENDED); atomic_store(&p->rec->died, now_ft()); }
+    rec_finish(p->rec, code);
     kill((pid_t)p->pid, SIGKILL);
 }
 _Noreturn void process_kill_self(u32 code); // nt_core.c
 F(TerminateProcess) {
-    if (is_me(arg(c, 0))) { log_api("TerminateProcess %x", U32(1)); process_kill_self(U32(1)); }
-    Proc *p = proc_get(arg(c, 0)); if (!p) return 0;
+    u64 h = arg(c, 0);
+    if (is_me(h)) {
+        if ((u32)h != ~0u && !(mapping_rights(h, &process_obj) & 1)) return fail(c, E_ACCESS);
+        log_api("TerminateProcess %x", U32(1)); process_kill_self(U32(1));
+    }
+    Proc *p = proc_get(h); if (!p) return 0;
+    if (!(mapping_rights(h, p->ev) & 1)) { obj_put(p->ev); return fail(c, E_ACCESS); }
     bool gone = atomic_load(&p->done);
     proc_kill(p, U32(1)); obj_put(p->ev);
     return gone ? fail(c, E_ACCESS) : 1;
@@ -280,7 +435,7 @@ bool proc_info(u64 h, WinProc *o) { // tiến trình khác; false: là mình ho�
     if (is_me(h)) return false;
     Proc *p = proc_get(h);
     if (!p) return false;
-    o->pid = p->pid; o->parent = p->rec ? p->rec->parent : 0; o->done = atomic_load(&p->done); o->code = p->code;
+    o->pid = p->pid; o->parent = p->rec ? p->rec->parent : 0; o->done = atomic_load(&p->done); o->code = o->done ? p->code : 259;
     o->born = p->rec ? p->rec->born : 0; o->died = p->rec ? atomic_load(&p->rec->died) : 0;
     snprintf(o->path, sizeof(o->path), "%s", p->rec ? p->rec->path : "");
     obj_put(p->ev);
@@ -290,35 +445,90 @@ bool proc_info(u64 h, WinProc *o) { // tiến trình khác; false: là mình ho�
 // Luồng chính của tiến trình con mang cùng kiểu handle. Những hàm luồng hay dùng với nó được chặn ở đây, còn lại chuyển cho nt_thread.c
 static ApiFn thread_api(const char *name) { for (const Api *a = api_thread; a->name; a++) if (!strcmp(a->name, name)) return a->fn; return NULL; }
 #define NEXT(name) ({ static ApiFn fn_; if (!fn_) fn_ = thread_api(#name); fn_(c); })
-static Proc *foreign_thread(u64 h) {
-    if (!atomic_load((Proc *_Atomic *)&procs)) return NULL;
-    u32 e = get_err(&self->cpu); Proc *p = proc_get(h); set_err(&self->cpu, e);
+static Proc *foreign_thread(u64 h, u32 *rights) {
+    Obj *o = handle_get(h, OBJ_ANY);
+    if (!o) return NULL;
+    Proc *p = NULL;
+    if (o->destroy == primary_gone) {
+        LOCK(proc_mu);
+        for (p = procs; p && p->primary != o; p = p->next) {}
+        if (p) obj_ref(p->ev);
+        UNLOCK(proc_mu);
+        if (p) *rights = mapping_rights(h, o);
+    }
+    obj_put(o);
     return p;
 }
 F(ResumeThread) {
-    Proc *p = foreign_thread(arg(c, 0)); if (!p) return NEXT(ResumeThread);
+    u32 rights;
+    Proc *p = foreign_thread(arg(c, 0), &rights); if (!p) return NEXT(ResumeThread);
+    if (!(rights & 2)) { obj_put(p->ev); set_err(c, E_ACCESS); return ~0u; }
     u32 old = 1; if (p->rec) { old = !atomic_exchange(&p->rec->go, 1); futex_ring(&p->rec->go, INT_MAX); }
     obj_put(p->ev); return old;
 }
-F(SuspendThread) { Proc *p = foreign_thread(arg(c, 0)); if (!p) return NEXT(SuspendThread); obj_put(p->ev); set_err(c, E_ACCESS); return ~0u; }
-F(GetThreadId) { Proc *p = foreign_thread(arg(c, 0)); if (!p) return NEXT(GetThreadId); u32 v = p->rec && p->rec->tid ? p->rec->tid : 0x100; obj_put(p->ev); return v; }
-F(GetProcessIdOfThread) { Proc *p = foreign_thread(arg(c, 0)); if (!p) return NEXT(GetProcessIdOfThread); u32 v = p->pid; obj_put(p->ev); return v; }
-F(GetExitCodeThread) { Proc *p = foreign_thread(arg(c, 0)); if (!p) return NEXT(GetExitCodeThread); *P(u32, 1) = atomic_load(&p->done) ? p->code : 259; obj_put(p->ev); return 1; }
-F(TerminateThread) { Proc *p = foreign_thread(arg(c, 0)); if (!p) return NEXT(TerminateThread); proc_kill(p, U32(1)); obj_put(p->ev); return 1; }
+F(SuspendThread) { u32 rights; Proc *p = foreign_thread(arg(c, 0), &rights); if (!p) return NEXT(SuspendThread); obj_put(p->ev); set_err(c, E_ACCESS); return ~0u; }
+// THREAD_QUERY_INFORMATION, THREAD_QUERY_LIMITED_INFORMATION or GENERIC_READ
+#define PRIMARY_QUERY(name) \
+    u32 rights; Proc *p = foreign_thread(arg(c, 0), &rights); \
+    if (!p) return NEXT(name); \
+    if (!(rights & 0x80000840u)) { obj_put(p->ev); return fail(c, E_ACCESS); }
+F(GetThreadId) {
+    PRIMARY_QUERY(GetThreadId)
+    u32 tid = p->rec && p->rec->tid ? p->rec->tid : 0x100;
+    obj_put(p->ev);
+    return tid;
+}
+F(GetProcessIdOfThread) {
+    PRIMARY_QUERY(GetProcessIdOfThread)
+    u32 pid = p->pid;
+    obj_put(p->ev);
+    return pid;
+}
+F(GetExitCodeThread) {
+    PRIMARY_QUERY(GetExitCodeThread)
+    u32 code = atomic_load(&p->done) ? p->code : 259;
+    obj_put(p->ev);
+    if (!arg(c, 1)) return fail(c, 998);
+    *P(u32, 1) = code;
+    return 1;
+}
+#undef PRIMARY_QUERY
+F(TerminateThread) {
+    u32 rights;
+    Proc *p = foreign_thread(arg(c, 0), &rights); if (!p) return NEXT(TerminateThread);
+    if (!(rights & 1)) { obj_put(p->ev); return fail(c, E_ACCESS); }
+    proc_kill(p, U32(1)); obj_put(p->ev); return 1;
+}
 
 // ======== event, mutex, semaphore có tên: ô nhớ chung ========
 
-enum { S_FREE, S_EVENT, S_MUTEX, S_SEMAPHORE, S_SLOTS = 4096, S_HOLDERS = 24 };
+enum { S_FREE, S_EVENT, S_MUTEX, S_SEMAPHORE, S_JOB, S_SLOTS = 4096, S_HOLDERS = 24 };
 typedef struct {
     u32 type, param;                             // param: event tự tắt là 0, bật tới khi có người tắt là 1; semaphore: mức tối đa
     _Atomic u32 state, waiters;                  // event: đang bật; mutex: 1 là đang giữ; semaphore: số lượt còn
     _Atomic u32 owner_pid, owner_tid; u32 depth;
     u32 hold_n; struct { u32 pid, n; } hold[S_HOLDERS]; // ai đang mở. Người giữ chết hết thì ô coi như trống
     char name[272];
+    // Previously zeroed padding. Keep all existing offsets and the 512-byte slot.
+    u32 leased_holders;
 } Sync;
 _Static_assert(sizeof(Sync) <= 512, "Sync");
+_Static_assert(offsetof(Sync, leased_holders) == 496 && S_HOLDERS <= 32, "sync file ABI");
 typedef struct { Obj o; Sync *s; } Shared;
-enum { OBJ_SHARED = OBJ_OTHER + 9 };
+
+int guest_sync_type(const Obj *o);
+int guest_sync_type(const Obj *o) {
+    const Shared *shared = (const Shared *)o;
+    switch (shared->s->type) {
+        case S_EVENT: return OBJ_EVENT;
+        case S_MUTEX: return OBJ_MUTEX;
+        case S_SEMAPHORE: return OBJ_SEMAPHORE;
+        default: return OBJ_OTHER;
+    }
+}
+typedef struct { u32 limits, n, total, max; u32 pids[512]; u8 info[144]; } JobData;
+#define SYNC_BYTES ((512 + sizeof(JobData)) * S_SLOTS)
+static u64 job_handle(Cpu *c, Sync *slot, u32 rights);
 static u8 *sync_mem; static int sync_fd = -1;
 static _Atomic u32 shared_open;                  // số đối tượng chung mà tiến trình này từng mở: 0 thì mọi hàm đi đường cũ
 static _Atomic u64 shared_bits[64];              // lọc nhanh: handle nào có thể là đối tượng chung
@@ -326,36 +536,97 @@ MUTEX(sync_mu);
 static __thread u32 my_tid;
 static u32 tid(void) { return my_tid ? my_tid : (my_tid = (u32)syscall(SYS_gettid)); }
 static Sync *sync_at(u32 i) { return (Sync *)(sync_mem + 512 * (u64)i); }
+static JobData *job_data(Sync *s) {
+    return (JobData *)(sync_mem + 512 * S_SLOTS) + ((u8 *)s - sync_mem) / 512;
+}
+// An Android PID can be recycled by an unrelated app. kill(pid, 0) then
+// succeeds or reports EPERM even after the last guest closed. Use one OFD
+// byte lock per process, released by the kernel even on an abrupt exit.
+// Byte zero is reserved for table_lock. No new file or work per frame/wait.
+static bool sync_leased;
+static int sync_lease(int fd, u32 pid, bool claim) {
+    struct flock l = { .l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = (off_t)pid+1, .l_len = 1 };
+    int rc;
+    do rc = fcntl(fd, claim ? F_OFD_SETLK : F_OFD_GETLK, &l); while (rc && errno == EINTR);
+    if (rc) return -1;
+    return claim || l.l_type != F_UNLCK;
+}
+static void sync_drop_holder(Sync *s, u32 i) {
+    u32 last = --s->hold_n;
+    s->hold[i] = s->hold[last];
+    u32 leased = (s->leased_holders >> last) & 1u;
+    s->leased_holders &= ~((1u << last) | (1u << i));
+    if (i != last) s->leased_holders |= leased << i;
+    if (!last) s->type = S_FREE;
+}
 static void sync_init(void) {
     char p[PATH_MAX];
     if (!run_ready()) return;
     snprintf(p, sizeof(p), "%s/sync", run_dir);
     int fd = open(p, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-    if (fd < 0 || ftruncate(fd, 512 * S_SLOTS)) { if (fd >= 0) close(fd); return; }
-    u8 *m = mmap(NULL, 512 * S_SLOTS, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (fd < 0 || ftruncate(fd, SYNC_BYTES)) { if (fd >= 0) close(fd); return; }
+    u8 *m = mmap(NULL, SYNC_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (m == MAP_FAILED) { close(fd); return; }
+    if (!file_lock(fd, F_WRLCK, true)) { munmap(m, SYNC_BYTES); close(fd); return; }
     sync_mem = m; sync_fd = fd;
-    file_lock(fd, F_WRLCK, true); // số hiệu tiến trình được máy dùng lại: bỏ dấu của người cũ mang cùng số
-    for (u32 i = 1; i <= *(u32 *)m && i < S_SLOTS; i++) { Sync *s = (Sync *)(m + 512 * (u64)i); for (u32 k = 0; k < s->hold_n && k < S_HOLDERS; k++) if (s->hold[k].pid == (u32)getpid()) { s->hold[k] = s->hold[--s->hold_n]; break; } if (s->type && !s->hold_n) s->type = S_FREE; }
+    u32 pid = (u32)getpid();
+    if (*(u32 *)m >= S_SLOTS) *(u32 *)m = S_SLOTS - 1;
+    for (u32 i = 1; i <= *(u32 *)m; i++) {
+        Sync *s = sync_at(i);
+        if (s->hold_n > S_HOLDERS) s->hold_n = 0;
+        for (u32 k = 0; k < s->hold_n;) {
+            if (s->hold[k].pid == pid) sync_drop_holder(s, k);
+            else k++;
+        }
+        if (!s->hold_n) s->type = S_FREE;
+    }
+    sync_leased = sync_lease(fd, pid, true) == 1;
     file_lock(fd, F_UNLCK, false);
 }
 static bool sync_ready(void) { static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, sync_init); return sync_mem != NULL; }
 static void table_lock(void) { LOCK(sync_mu); file_lock(sync_fd, F_WRLCK, true); }
 static void table_unlock(void) { file_lock(sync_fd, F_UNLCK, false); UNLOCK(sync_mu); }
+static bool sync_owner_gone(u32 pid, bool leased) {
+    if (pid == (u32)getpid()) return false;
+    if (!pid || pid > INT_MAX) return true;
+    if (leased) {
+        int status = sync_lease(sync_fd, pid, false);
+        if (status >= 0) return status == 0;
+    }
+    // Old files have no lease. Never mistake a reused non-guest PID for
+    // an owner. Preserve the handle on transient errors (e.g. EMFILE).
+    if (kill((pid_t)pid, 0) && errno == ESRCH) return true;
+    int fd = rec_open(pid);
+    if (fd < 0) return errno == ENOENT;
+    bool gone = !rec_alive(fd);
+    close(fd);
+    return gone;
+}
 static void sync_prune(Sync *s) { // bỏ những người giữ đã chết
-    for (u32 i = 0; i < s->hold_n;) if (s->hold[i].pid != (u32)getpid() && kill((pid_t)s->hold[i].pid, 0) && errno == ESRCH) s->hold[i] = s->hold[--s->hold_n]; else i++;
+    for (u32 i = 0; i < s->hold_n;) {
+        bool leased = (s->leased_holders >> i) & 1u;
+        if (!sync_owner_gone(s->hold[i].pid, leased)) { i++; continue; }
+        if (getenv("VIGIL_HISTORY")) fprintf(stderr, "[sync] stale type=%u lease=%u\n", s->type, leased);
+        sync_drop_holder(s,i);
+    }
     if (!s->hold_n) s->type = S_FREE;
 }
 static bool sync_hold(Sync *s, u32 pid, int d) { // đang giữ khóa bảng
-    for (u32 i = 0; i < s->hold_n; i++) if (s->hold[i].pid == pid) { s->hold[i].n += (u32)d; if (!s->hold[i].n) s->hold[i] = s->hold[--s->hold_n]; if (!s->hold_n) s->type = S_FREE; return true; }
+    for (u32 i = 0; i < s->hold_n; i++) if (s->hold[i].pid == pid) {
+        s->hold[i].n += (u32)d;
+        if (!s->hold[i].n) sync_drop_holder(s,i);
+        return true;
+    }
     if (d < 0) return true;
     if (s->hold_n == S_HOLDERS) return false;
+    if (sync_leased) s->leased_holders |= 1u << s->hold_n;
+    else s->leased_holders &= ~(1u << s->hold_n);
     s->hold[s->hold_n].pid = pid; s->hold[s->hold_n++].n = (u32)d;
     return true;
 }
 static void shared_destroy(Obj *o) { Shared *x = (Shared *)o; table_lock(); sync_hold(x->s, (u32)getpid(), -1); table_unlock(); free(x); }
 extern Obj *sync_handle(Cpu *, u64, int, u32);
-extern u64 handle_new_access(Obj *, u32);
+
 void sync_duplicate(Obj *o, u64 h) {
     if (o->type == OBJ_SHARED) atomic_fetch_or(&shared_bits[(h >> 8) & 63], 1ull << (h >> 2 & 63));
 }
@@ -364,7 +635,7 @@ static u64 shared_handle(Cpu *c, Sync *s, u32 access) { // đã giữ một lư�
     if (!x) die("hết bộ nhớ");
     obj_init(&x->o, OBJ_SHARED, shared_destroy); x->s = s;
     u64 h = handle_new_access(&x->o, access);
-    if (!h) { obj_put(&x->o); return fail(c, E_MEMORY); }
+    if (!h) { obj_put(&x->o); return c ? fail(c, E_MEMORY) : 0; }
     atomic_fetch_add(&shared_open, 1);
     atomic_fetch_or(&shared_bits[(h >> 8) & 63], 1ull << (h >> 2 & 63));
     return h;
@@ -385,7 +656,7 @@ static u64 sync_open(Cpu *c, const char *name, u32 type, u32 param, u32 state, b
     for (u32 i = 1; i <= *top; i++) {
         Sync *s = sync_at(i);
         if (!s->type) { if (!room) room = s; continue; }
-        if (!name || strcmp(s->name, bare(name))) continue;
+        if (!name || strncmp(s->name, bare(name), sizeof s->name)) continue;
         sync_prune(s);
         if (s->type) { hit = s; break; }
         room = s; // chủ cũ đã chết hết
@@ -397,12 +668,13 @@ static u64 sync_open(Cpu *c, const char *name, u32 type, u32 param, u32 state, b
     if (!err && !hit) {
         hit = room; memset(hit, 0, 512); hit->type = type; hit->param = param; atomic_store(&hit->state, state);
         if (name) strcpy(hit->name, bare(name));
+        if (type == S_JOB) memset(job_data(hit), 0, sizeof(JobData));
         if (own) { atomic_store(&hit->owner_pid, (u32)getpid()); atomic_store(&hit->owner_tid, tid()); hit->depth = 1; }
     }
     if (!err && !sync_hold(hit, (u32)getpid(), 1)) err = E_MEMORY;
     table_unlock();
     if (err) return fail(c, err);
-    u64 h = shared_handle(c, hit, access);
+    u64 h = type == S_JOB ? job_handle(c, hit, access) : shared_handle(c, hit, access);
     if (h) set_err(c, old && create ? E_EXISTS : 0);
     return h;
 }
@@ -441,10 +713,38 @@ static u32 sync_wait(Sync *s, i64 deadline, bool alertable) {
         atomic_fetch_sub(&s->waiters, 1);
     }
 }
-static void sync_set(Sync *s) { atomic_store(&s->state, 1); if (atomic_load(&s->waiters)) futex_ring(&s->state, s->param ? INT_MAX : 1); }
-void signal_handle(u64 h) { // bật event đứng sau handle, từ luồng nào cũng được
+static u32 sync_set(Sync *s) {
+    u32 old = atomic_exchange(&s->state, 1);
+    if (atomic_load(&s->waiters)) futex_ring(&s->state, s->param ? INT_MAX : 1);
+    return old;
+}
+bool shared_watch_auto(Obj *o) {
+    Sync *s = ((Shared *)o)->s;
+    return s->type == S_EVENT && !s->param;
+}
+bool shared_watch_take(Obj *o) {
+    Sync *s = ((Shared *)o)->s;
+    // Never acquire guest mutex ownership on a polling worker.
+    return (s->type == S_EVENT || s->type == S_SEMAPHORE) && sync_try(s) != WAIT_TIMEOUT;
+}
+Obj *completion_event_get(u64 h) {
     Obj *o = handle_get(h, OBJ_ANY);
-    if (o && o->type == OBJ_EVENT) event_set(o); else if (o && o->type == OBJ_SHARED && ((Shared *)o)->s->type == S_EVENT) sync_set(((Shared *)o)->s);
+    if (o && (o->type == OBJ_EVENT || (o->type == OBJ_SHARED && ((Shared *)o)->s->type == S_EVENT))) return o;
+    obj_put(o);
+    return NULL;
+}
+void event_reset(Obj *o);
+void completion_event_reset(Obj *o) {
+    if (o->type == OBJ_EVENT) event_reset(o);
+    else atomic_store(&((Shared *)o)->s->state, 0);
+}
+void completion_event_set(Obj *o) {
+    if (o->type == OBJ_EVENT) event_set(o);
+    else sync_set(((Shared *)o)->s);
+}
+void signal_handle(u64 h) { // bật event đứng sau handle, từ luồng nào cũng được
+    Obj *o = completion_event_get(h);
+    if (o) completion_event_set(o);
     obj_put(o);
 }
 
@@ -494,11 +794,16 @@ F(WaitForSingleObjectEx) { Shared *x = shared_get(arg(c, 0)); return x ? one_wai
 F(WaitForMultipleObjects) { return any_shared(U32(0), P(u64, 1)) ? mixed_wait(c, U32(0), P(u64, 1), U32(2) && U32(0) > 1, deadline_ms(U32(3)), false) : NEXT(WaitForMultipleObjects); }
 F(WaitForMultipleObjectsEx) { return any_shared(U32(0), P(u64, 1)) ? mixed_wait(c, U32(0), P(u64, 1), U32(2) && U32(0) > 1, deadline_ms(U32(3)), U32(4)) : NEXT(WaitForMultipleObjectsEx); }
 
-static u64 shared_op(Cpu *c, Shared *x, u32 type, int op) {
+static u64 shared_op_ex(Cpu *c, Shared *x, u32 type, int op, u32 *previous) {
     Sync *s = x->s; u64 r = 1;
     if (s->type != type) r = fail(c, E_HANDLE);
     else if (type != S_MUTEX && !shared_allowed(c, x, arg(c, 0), 2)) r = 0;
-    else if (type == S_EVENT) { if (op == 1) atomic_store(&s->state, 0); else { sync_set(s); if (op == 2) { sched_yield(); atomic_store(&s->state, 0); } } }
+    else if (type == S_EVENT) {
+        // Trả về giá trị ngay trước phép đổi, kể cả khi luồng chờ đã thức dậy.
+        u32 old = op == 1 ? atomic_exchange(&s->state, 0) : sync_set(s);
+        if (op == 2) { sched_yield(); atomic_store(&s->state, 0); }
+        if (previous) *previous = old;
+    }
     else if (type == S_MUTEX) { if (atomic_load(&s->owner_pid) != (u32)getpid() || atomic_load(&s->owner_tid) != tid() || !atomic_load(&s->state)) r = fail(c, E_NOTOWNER); else sync_undo(s); }
     else {
         u32 n = U32(1), v = atomic_load(&s->state);
@@ -507,6 +812,9 @@ static u64 shared_op(Cpu *c, Shared *x, u32 type, int op) {
     }
     obj_put(&x->o);
     return r;
+}
+static u64 shared_op(Cpu *c, Shared *x, u32 type, int op) {
+    return shared_op_ex(c, x, type, op, NULL);
 }
 F(SetEvent) { Shared *x = shared_get(arg(c, 0)); return x ? shared_op(c, x, S_EVENT, 0) : NEXT(SetEvent); }
 F(ResetEvent) { Shared *x = shared_get(arg(c, 0)); return x ? shared_op(c, x, S_EVENT, 1) : NEXT(ResetEvent); }
@@ -521,9 +829,14 @@ static i64 nt_deadline(const i64 *t) { // đơn vị 100 ns; âm là tương đ�
     return now_ns() + (left > 0 ? left * 100 : 0);
 }
 static u64 nt_result(Cpu *c, u64 ok) { return ok ? 0 : get_err(c) == E_ACCESS ? 0xC0000022u : *(u32 *)(c->gs + TEB_ERR) == E_NOTOWNER ? 0xC0000046u : *(u32 *)(c->gs + TEB_ERR) == E_POSTS ? 0xC0000047u : 0xC0000008u; }
-#define NT_OP(n, type, op) F(n) { Shared *x = shared_get(arg(c, 0)); if (!x) return NEXT(n); if (type != S_SEMAPHORE && arg(c, 1)) *P(u32, 1) = 0; return nt_result(c, shared_op(c, x, type, op)); }
+#define NT_OP(n, type, op) F(n) { \
+    Shared *x = shared_get(arg(c, 0)); \
+    if (!x) return NEXT(n); \
+    if (type == S_MUTEX && arg(c, 1)) *P(u32, 1) = 0; \
+    return nt_result(c, shared_op_ex(c, x, type, op, type == S_EVENT ? P(u32, 1) : NULL)); \
+}
 NT_OP(NtSetEvent, S_EVENT, 0) NT_OP(NtPulseEvent, S_EVENT, 2) NT_OP(NtReleaseMutant, S_MUTEX, 0) NT_OP(NtReleaseSemaphore, S_SEMAPHORE, 0)
-F(NtResetEvent) { Shared *x = shared_get(arg(c, 0)); if (!x) return NEXT(NtResetEvent); if (arg(c, 1)) *P(u32, 1) = 0; return nt_result(c, shared_op(c, x, S_EVENT, 1)); }
+NT_OP(NtResetEvent, S_EVENT, 1)
 F(NtClearEvent) { Shared *x = shared_get(arg(c, 0)); return x ? nt_result(c, shared_op(c, x, S_EVENT, 1)) : NEXT(NtClearEvent); }
 static u64 nt_wait_code(Cpu *c, u32 r) {
     if (r != ~0u) return r == WAIT_TIMEOUT ? 0x102 : r;
@@ -548,7 +861,7 @@ static bool sa_inherit(u64 sa) { return sa && *(u32 *)(sa + 16); }
 static u64 with_inherit(u64 h, u64 sa) { if (h && sa_inherit(sa)) handle_flag(h, 1); return h; }
 #define MAKE(fn, W, name_i, type, param, state, own) \
     F(fn) { u64 sa = arg(c, 0); char *n = text_arg(c, name_i, W); \
-        if ((!n || !*n) && !sa_inherit(sa)) { free(n); return NEXT(fn); } \
+        if ((!n || !*n) && !sa_inherit(sa) && !(type == S_EVENT && getenv("VIGIL_SHARED_EVENTS"))) { free(n); return NEXT(fn); } \
         if (!sync_ready()) { free(n); return NEXT(fn); } \
         u64 h = sync_open(c, n && *n ? n : NULL, type, param, state, own, true, name_i == 1 ? U32(3) : ~0u); free(n); return with_inherit(h, sa); }
 MAKE(CreateEventW, true, 3, S_EVENT, U32(1) != 0, U32(2) != 0, false)
@@ -733,7 +1046,7 @@ static u64 create_pipe(Cpu *c, bool w) {
 F(CreateNamedPipeA) { return create_pipe(c, false); }
 F(CreateNamedPipeW) { return create_pipe(c, true); }
 void pipe_destroy(Pipe *p) {
-    if (p->server) {
+    if (p->server && p->listen >= 0) {
         LOCK(pipe_mu);
         for (Listener **q = &listeners; *q; q = &(*q)->next) if (!strcmp((*q)->name, p->name)) {
             Listener *l = *q; l->count--;
@@ -874,9 +1187,12 @@ static u64 pipe_write_async(Cpu *c, File *f, const void *buf, u32 n, u32 *got, O
     while (r->sent < r->n) { ssize_t k = send(f->fd, r->data + r->sent, r->n - r->sent, MSG_NOSIGNAL | MSG_DONTWAIT); if (k > 0) r->sent += (size_t)k; else if (errno != EINTR) break; }
     if (r->sent == r->n || errno != EAGAIN) {
         bool ok = r->sent == r->n; sem_post(&f->pipe->w); free(r->data); free(r);
-        io_done(f, (u64)ov, ok ? 0 : E_NODATA, ok ? n : 0);
-        if (got && ok) *got = n;
-        return ok ? 1 : fail(c, E_NODATA);
+        // A synchronous rejection transfers no ownership of OVERLAPPED.
+        // Windows leaves Internal pending and posts no completion packet.
+        if (!ok) return fail(c, E_NODATA);
+        io_done(f, (u64)ov, 0, n);
+        if (got) *got = n;
+        return 1;
     }
     if (ov->event & ~1ull) { Cpu t = *c; t.r[RCX] = ov->event & ~1ull; f_ResetEvent(&t); }
     obj_ref(&f->o);
@@ -907,10 +1223,17 @@ F(ConnectNamedPipe) {
     File *f = pipe_get(c, arg(c, 0)); Ov *ov = P(Ov, 1); u64 r;
     if (!f) return 0;
     if (!f->pipe->server) r = fail(c, 1); else if (f->fd >= 0) { char b; ssize_t k = recv(f->fd, &b, 1, MSG_PEEK | MSG_DONTWAIT); r = fail(c, k == 0 ? E_NODATA : E_PIPECONNECTED); }
+    else if (f->pipe->listen < 0) r = fail(c, E_NOTCONNECTED);
     else {
         struct pollfd q = { f->pipe->listen, POLLIN, 0 };
         if (ov && f->pipe->overlapped) { fcntl(f->pipe->listen, F_SETFL, O_NONBLOCK); u32 e = pipe_accept(f); r = e == E_LISTENING ? op_queue(c, f, 2, NULL, 0, ov) : e ? fail(c, e) : fail(c, E_PIPECONNECTED); }
-        else if (f->pipe->nowait) r = poll(&q, 1, 0) > 0 && !pipe_accept(f) ? 1 : fail(c, E_LISTENING);
+        else if (poll(&q,1,0)>0 && (q.revents & POLLIN)) {
+            // A client opened the pipe before ConnectNamedPipe. Keep the
+            // accepted endpoint, but report the Windows pre-connected state.
+            u32 e = pipe_accept(f);
+            r = fail(c,e ? e : E_PIPECONNECTED);
+        }
+        else if (f->pipe->nowait) r = fail(c, E_LISTENING);
         else { u32 e; while ((e = poll(&q, 1, 50) > 0 ? pipe_accept(f) : E_LISTENING) == E_LISTENING) wait_objs(0, NULL, false, 0, false); r = e ? fail(c, e) : 1; }
     }
     obj_put(&f->o);
@@ -960,7 +1283,7 @@ F(PeekNamedPipe) { // dùng được cho cả ống không tên
 }
 F(SetNamedPipeHandleState) {
     File *f = (File *)handle_get(arg(c, 0), OBJ_FILE); if (!f) return 0;
-    if (f->pipe && P(u32, 1)) { u32 m = *P(u32, 1); if (m & 2 && !f->pipe->message) { obj_put(&f->o); return fail(c, E_PARAM); } f->pipe->read_message = m & 2; f->pipe->nowait = m & 1; }
+    if (f->pipe && P(u32, 1)) { u32 m = *P(u32, 1); if ((m & ~3u) || ((m & 2) && !f->pipe->message)) { obj_put(&f->o); return fail(c, E_PARAM); } f->pipe->read_message = m & 2; f->pipe->nowait = m & 1; }
     obj_put(&f->o); return 1;
 }
 static u64 pipe_state(Cpu *c, bool w) {
@@ -976,12 +1299,13 @@ F(GetNamedPipeHandleStateA) { return pipe_state(c, false); }
 F(GetNamedPipeHandleStateW) { return pipe_state(c, true); }
 F(GetNamedPipeInfo) {
     File *f = (File *)handle_get(arg(c, 0), OBJ_FILE); if (!f) return 0;
-    Pipe *p = f->pipe; int type = f->type; obj_put(&f->o);
-    if (type != 3) return fail(c, E_HANDLE);
+    Pipe *p = f->pipe;
+    if (f->type != 3) { obj_put(&f->o); return fail(c, E_HANDLE); }
     if (P(u32, 1)) *P(u32, 1) = p ? (p->server ? 1u : 0) | (p->message ? 4u : 0) : 0;
     if (P(u32, 2)) *P(u32, 2) = p && p->out ? p->out : 4096;
     if (P(u32, 3)) *P(u32, 3) = p && p->in ? p->in : 4096;
     if (P(u32, 4)) *P(u32, 4) = p ? p->max : 1;
+    obj_put(&f->o);
     return 1;
 }
 static u64 peer(Cpu *c) {
@@ -1039,12 +1363,15 @@ static u32 get32(Buf *b) { u32 v; get(b, &v, 4); return v; }
 static u64 get64(Buf *b) { u64 v; get(b, &v, 8); return v; }
 static char *get_text(Buf *b) { u32 n = get32(b); if (!n || b->bad || n > b->cap - b->n) { if (n) b->bad = true; return NULL; } char *s = (char *)b->p + b->n; b->n += n; s[n - 1] = 0; return s; }
 
-enum { START_MAGIC = 0x56475354, OPT_INTERP = 1, OPT_TSO = 2, OPT_TRACE = 4, OPT_STATS = 8 };
-enum { H_FILE = 1, H_PIPE, H_MAPPING, H_SYNC, H_PROCESS };
+enum { START_MAGIC = 0x56475354, OPT_INTERP = 1, OPT_TSO = 2, OPT_TRACE = 4, OPT_STATS = 8,
+       OPT_CAPTURED_STDERR = 32 };
+enum { H_FILE = 1, H_PIPE, H_MAPPING, H_SYNC, H_PROCESS, H_MAPPING_RIGHTS, H_SYNC_RIGHTS,
+       H_PROCESS_RIGHTS, H_PRIMARY_RIGHTS };
 StartInfo start_info;
 static u64 start_std[3]; static Buf start_buf; static u32 start_handles;
 
 // Trong con, trước khi làm bất cứ gì: lấy lựa chọn, ổ C:, thư mục hiện tại, dòng lệnh, môi trường
+#include "nt_pipe_child.inc"
 bool proc_start_read(int fd, StartBlob *o) {
     struct stat st; Buf b = { 0 };
     if (fstat(fd, &st) || st.st_size < 16) return false;
@@ -1053,6 +1380,15 @@ bool proc_start_read(int fd, StartBlob *o) {
     close(fd);
     u32 opt = get32(&b);
     o->interp = opt & OPT_INTERP; o->tso = opt & OPT_TSO; o->stats = opt & OPT_STATS; trace_api = opt & OPT_TRACE;
+    // STARTF_USESTDHANDLES can connect stderr to an installer parser.
+    // Keep guest writes intact but don't inject engine telemetry into its pipe.
+    start_info.captured_stderr = (opt & OPT_CAPTURED_STDERR) != 0;
+    if (start_info.captured_stderr) {
+        unsetenv("VIGIL_HISTORY");
+        unsetenv("VIGIL_STATS");
+        o->stats = false;
+        trace_api = false;
+    }
     char *root = get_text(&b); if (!root) return false;
     snprintf(vg_root, sizeof(vg_root), "%s", root);
     char *run = get_text(&b); if (run) setenv("VIGIL_RUN", run, 1);
@@ -1064,6 +1400,7 @@ bool proc_start_read(int fd, StartBlob *o) {
     for (u32 i = 0; i < n; i++) if (!(env[i] = get_text(&b))) env[i] = "";
     env_replace(env, (int)n); free(env);
     for (int i = 0; i < 3; i++) start_std[i] = get64(&b);
+    if(opt&16) { parent_pipe=(int)get32(&b); fcntl(parent_pipe,F_SETFD,FD_CLOEXEC); }
     start_handles = get32(&b); start_buf = b; // handle dựng sau, khi ổ C: đã sẵn
     if (b.bad) return false;
     fcntl(rec, F_SETFD, FD_CLOEXEC);
@@ -1076,22 +1413,41 @@ void proc_start_handles(void) {
     for (u32 i = 0; i < start_handles && !b->bad; i++) {
         u64 h = get64(b); u32 kind = get32(b), a = get32(b), flags = get32(b); int fd = (int)get32(b); u64 x = get64(b); char *name = get_text(b); Obj *o = NULL;
         if (fd >= 0) fcntl(fd, F_SETFD, FD_CLOEXEC);
+        // Legacy H_SYNC records do not carry a rights field.
+        u32 rights = (kind == H_MAPPING_RIGHTS || kind == H_SYNC_RIGHTS) ? get32(b) : ~0u;
         if (kind == H_FILE || kind == H_PIPE) {
             Pipe *p = NULL;
             if (kind == H_PIPE && (p = calloc(1, sizeof(*p)))) { pthread_mutex_init(&p->r, NULL); sem_init(&p->w, 0, 1); p->listen = -1; p->max = 255; p->message = x & 1; p->read_message = x & 2; p->overlapped = flags & 0x40000000; p->name = strdup(name ? name : ""); }
             o = file_obj(fd, a, flags, p, name && !p ? name : NULL);
-        } else if (kind == H_MAPPING) o = mapping_obj(fd, x, a, name, flags);
-        else if (kind == H_SYNC && sync_ready()) {
+        } else if (kind == H_MAPPING || kind == H_MAPPING_RIGHTS) {
+            o = mapping_obj(fd, x, a, name, (flags & IPC_SECTION_SHIFT)!=0);
+            ((Mapping *)o)->gpu_shared = (flags & IPC_SECTION_GPU)!=0;
+        }
+        else if ((kind == H_SYNC || kind == H_SYNC_RIGHTS) && sync_ready()) {
             Shared *s = calloc(1, sizeof(*s));
             if (s && x < S_SLOTS && sync_at((u32)x)->type) {
                 obj_init(&s->o, OBJ_SHARED, shared_destroy); s->s = sync_at((u32)x); o = &s->o;
                 table_lock(); sync_hold(s->s, (u32)getpid(), 1); table_unlock();
                 atomic_fetch_add(&shared_open, 1); atomic_fetch_or(&shared_bits[(h >> 8) & 63], 1ull << (h >> 2 & 63));
             } else free(s);
-        } else if (kind == H_PROCESS) { int r = rec_open((u32)x); Rec *rec = r >= 0 ? rec_map(r) : NULL; if (r >= 0) close(r); if (rec) o = proc_new((u32)x, rec, false)->ev; }
-        if (o && !handle_put(h, o, 1)) obj_put(o);
+        } else if (kind == H_PROCESS || kind == H_PROCESS_RIGHTS || kind == H_PRIMARY_RIGHTS) {
+            if (kind != H_PROCESS) rights = a;
+            int r = rec_open((u32)x);
+            Rec *rec = r >= 0 ? rec_map(r) : NULL;
+            if (r >= 0) close(r);
+            if (rec) {
+                Proc *p = proc_new((u32)x, rec, false);
+                if (!p) munmap(rec, REC_SIZE);
+                else if (kind == H_PRIMARY_RIGHTS) {
+                    o = primary_new(p);
+                    obj_put(p->ev);
+                } else o = p->ev;
+            }
+        }
+        if (o && !handle_put(h, o, 1, rights)) obj_put(o);
     }
     for (int i = 0; i < 3; i++) if (start_std[i]) std_handle_set(i, start_std[i]);
+    pipe_receiver_start();
     start_handles = 0; // vùng đệm để lại: đường dẫn và dòng lệnh trỏ vào đó
 }
 
@@ -1099,12 +1455,23 @@ static void describe(Buf *b, u64 h, int *keep, int *keep_n) { // một handle đ
     Obj *o = handle_get(h, OBJ_ANY); int fd = -1; u32 kind = 0, a = 0, flags = 0; u64 x = 0; const char *name = NULL;
     if (!o) return;
     if (o->type == OBJ_FILE) { File *f = (File *)o; if (f->fd >= 0) { kind = f->pipe ? H_PIPE : H_FILE; fd = f->fd; a = f->access; flags = f->flags; if (f->pipe) { x = f->pipe->message | (f->pipe->read_message ? 2 : 0); name = f->pipe->name; } else name = f->host; } }
-    else if (o->type == OBJ_MAPPING) { Mapping *m = (Mapping *)o; kind = H_MAPPING; fd = m->fd; a = m->prot; x = m->size; flags = m->base != 0; name = m->name; }
-    else if (o->type == OBJ_SHARED) { kind = H_SYNC; x = (u64)((u8 *)((Shared *)o)->s - sync_mem) / 512; }
-    else if (o->type == OBJ_EVENT) { LOCK(proc_mu); for (Proc *p = procs; p; p = p->next) if (p->ev == o) { kind = H_PROCESS; x = p->pid; } UNLOCK(proc_mu); }
+    else if (o->type == OBJ_MAPPING) { Mapping *m = (Mapping *)o; kind = H_MAPPING_RIGHTS; fd = m->fd; a = m->prot; x = m->size; flags = section_mode(m); name = m->name; }
+    else if (o->type == OBJ_SHARED) { kind = H_SYNC_RIGHTS; x = (u64)((u8 *)((Shared *)o)->s - sync_mem) / 512; }
+    else if (o == &process_obj) { kind = H_PROCESS_RIGHTS; x = (u32)getpid(); a = mapping_rights(h, o); }
+    else if (o->type == OBJ_EVENT) {
+        LOCK(proc_mu);
+        for (Proc *p = procs; p; p = p->next) if (p->ev == o || p->primary == o) {
+            kind = p->ev == o ? H_PROCESS_RIGHTS : H_PRIMARY_RIGHTS;
+            x = p->pid;
+            break;
+        }
+        UNLOCK(proc_mu);
+        if (kind) a = mapping_rights(h, o);
+    }
     if (kind) {
         if (fd >= 0) { fd = fcntl(fd, F_DUPFD_CLOEXEC, 10); if (fd >= 0) keep[(*keep_n)++] = fd; }
         put64(b, h); put32(b, kind); put32(b, a); put32(b, flags); put32(b, (u32)fd); put64(b, x); put_text(b, name);
+        if (kind == H_MAPPING_RIGHTS || kind == H_SYNC_RIGHTS) put32(b, mapping_rights(h, o));
     }
     obj_put(o);
 }
@@ -1129,7 +1496,7 @@ bool opt_interp, opt_stats; // main.c đặt, để truyền cho con
 typedef struct { u32 cb, pad; u64 reserved, desktop, title; u32 v[8]; u16 show, cb2; u32 pad2; u64 reserved2, std[3]; AttrList *attrs; } Startup;
 
 static char *child_command(void) { const char *e = getenv("VIGIL_CHILD"); return e && *e ? strdup(e) : NULL; } // lệnh mở engine, các phần cách nhau bằng dấu cách; cần khi /proc/self/exe không chạy lại được (Android, qemu)
-static u32 spawn_error(int e) { return e == ENOENT ? E_NOFILE : e == EACCES ? E_ACCESS : e == ENOMEM ? E_MEMORY : e == EAGAIN ? 1450 : 31; }
+static u32 spawn_error(int e) { return e == ENOTDIR ? 267 : e == ENOENT ? E_NOFILE : e == EACCES ? E_ACCESS : e == ENOMEM ? E_MEMORY : e == EAGAIN ? 1450 : 31; }
 
 static int move_up(int fd) { int up = fcntl(fd, F_DUPFD_CLOEXEC, 10); if (up < 0) return fd; close(fd); return up; } // tránh 0, 1, 2 vì con sẽ ghi đè
 // Mở một tiến trình của engine. exe: đường dẫn máy của EXE, hoặc NULL nếu là dòng lệnh cmd (script). Trả về mã lỗi, *out là tiến trình đã có một lượt giữ
@@ -1145,13 +1512,21 @@ static u32 spawn(const char *exe, const char *script, const char *line, const ch
     if (look >= 0) close(look);
     if (!r || blob < 0) { u32 e = errno_to_win(errno); if (rec >= 0) { close(rec); unlink(rec_new); } if (blob >= 0) close(blob); if (r) munmap(r, REC_SIZE); return e; }
     file_lock(rec, F_WRLCK, true); // khóa gắn với lần mở này: con thừa kế và giữ nó tới lúc chết
+    // ResumeThread may be called before the child has read its startup blob.
+    atomic_store(&r->go, !(flags & 4));
     rec = move_up(rec); blob = move_up(blob);
-    put32(&b, START_MAGIC); put32(&b, (opt_interp ? OPT_INTERP : 0) | (tso ? OPT_TSO : 0) | (trace_api ? OPT_TRACE : 0) | (opt_stats ? OPT_STATS : 0));
+    int pair[2]={-1,-1};
+    bool channel=exe && !script && !socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,pair);
+    bool use_std = si && si->v[7] & 0x100;
+    // With no new redirection the grandchild inherits the same fd 2.
+    bool captured = use_std ? si->std[2] != 0 : start_info.captured_stderr;
+    put32(&b, START_MAGIC); put32(&b, (channel?16:0) | (captured ? OPT_CAPTURED_STDERR : 0) |
+        (opt_interp ? OPT_INTERP : 0) | (tso ? OPT_TSO : 0) | (trace_api ? OPT_TRACE : 0) | (opt_stats ? OPT_STATS : 0));
     put_text(&b, vg_root); put_text(&b, run_dir); put_text(&b, exe); put_text(&b, script); put_text(&b, line);
     put32(&b, (u32)rec); put32(&b, (u32)getpid()); put32(&b, flags);
     static const u32 zero[8]; put(&b, si ? si->v : zero, 32); put32(&b, si ? si->show : 1); put_text(&b, title);
     put32(&b, (u32)env_n); for (int i = 0; i < env_n; i++) put_text(&b, env[i]);
-    bool use_std = si && si->v[7] & 0x100; u64 given[3] = { 0 };
+    u64 given[3] = { 0 };
     for (int i = 0; i < 3; i++) {
         u64 h = use_std ? si->std[i] : std_handle(i);
         for (int k = 0; k < inherit_n; k++) if (inherit[k] == h && h) given[i] = h; // chỉ handle thật sự được thừa kế mới có nghĩa ở con
@@ -1159,6 +1534,7 @@ static u32 spawn(const char *exe, const char *script, const char *line, const ch
         std[i] = fd >= 0 && (use_std || given[i]) ? fcntl(fd, F_DUPFD_CLOEXEC, 10) : -1;
         put64(&b, given[i]);
     }
+    if(channel) { put32(&b,pair[1]); keep[kept++]=pair[1]; }
     size_t count_at = b.n; u32 count = 0; put32(&b, 0);
     for (int i = 0; i < inherit_n && kept < 500; i++) { size_t was = b.n; describe(&b, inherit[i], keep, &kept); count += b.n != was; }
     memcpy(b.p + count_at, &count, 4);
@@ -1178,7 +1554,12 @@ static u32 spawn(const char *exe, const char *script, const char *line, const ch
         for (int i = 0; i < kept; i++) fcntl(keep[i], F_SETFD, 0);
         fcntl(rec, F_SETFD, 0); fcntl(blob, F_SETFD, 0);
         for (int i = 0; i < 3; i++) if (std[i] >= 0) dup2(std[i], i); else if (use_std) dup2(nul, i);
-        if (chdir(host_cwd)) {}
+        if (chdir(host_cwd)) {
+            // Directory can disappear between stat and fork. Never exec from the parent's cwd.
+            int error = errno == EACCES || errno == EPERM ? EACCES : ENOTDIR;
+            while (write(report[1], &error, sizeof error) < 0 && errno == EINTR) {}
+            _exit(127);
+        }
         if (strchr(argv[0], '/')) execv(argv[0], argv); else execvp(argv[0], argv); // execvp gặp tệp lạ thì gọi sh, không phải điều ta muốn
 #if defined(__aarch64__)
         execvp(qemu[0], qemu); // đang thử bản ARM64 trên máy x86
@@ -1195,14 +1576,35 @@ static u32 spawn(const char *exe, const char *script, const char *line, const ch
     free(cmd); close(rec); close(blob);
     for (int i = 0; i < kept; i++) close(keep[i]);
     for (int i = 0; i < 3; i++) if (std[i] >= 0) close(std[i]);
-    if (err) { unlink(rec_new); munmap(r, REC_SIZE); return err; }
+    if (err) { if(channel) close(pair[0]); unlink(rec_new); munmap(r, REC_SIZE); return err; }
     r->pid = (u32)pid; r->parent = (u32)getpid(); r->tid = 0x100; r->born = now_ft(); // con sẽ tự ghi lại; điền trước để OpenProcess thấy ngay
+    if (main_module && strstr(main_module->name, "setup") && getenv("VIGIL_HISTORY"))
+        fprintf(stderr, "[R1823] child=%d redirected=%d archive=%d role=%s\n", pid, use_std,
+                !!(exe && strcasestr(exe, "7z")), !exe ? "script" :
+                strcasestr(exe, "vc_redist") ? "vcredist" : strcasestr(exe, "launcher.exe") ? "launcher" :
+                strcasestr(exe, "7z.exe") ? "archive" : "other");
     if (exe) path_win(exe, r->path, sizeof(r->path)); else strcpy(r->path,script && !strcmp(script,"@driver")?"C:\\Windows\\System32\\vigil-driver.exe":script && !strcmp(script,"@msiexec")?"C:\\Windows\\System32\\msiexec.exe":"C:\\Windows\\System32\\cmd.exe");
     r->magic = REC_MAGIC;
     snprintf(rec_final, sizeof(rec_final), "%s/p/%u", run_dir, (u32)pid);
     if (rename(rec_new, rec_final)) unlink(rec_new);
     *out = proc_new((u32)pid, r, true);
-    return *out ? 0 : E_MEMORY;
+    if (!*out) {
+        // In particular, never leave a CREATE_SUSPENDED child stranded.
+        if (channel) close(pair[0]);
+        kill(pid, SIGKILL);
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+        unlink(rec_final);
+        munmap(r, REC_SIZE);
+        return E_MEMORY;
+    }
+    if (channel) {
+        Proc *child = *out;
+        LOCK(child->transfer_mu);
+        if (!atomic_load(&child->done)) child->channel = pair[0] + 1;
+        else close(pair[0]);
+        UNLOCK(child->transfer_mu);
+    }
+    return 0;
 }
 
 static bool is_script(const char *p) { const char *e = strrchr(p, '.'); return e && (!strcasecmp(e, ".bat") || !strcasecmp(e, ".cmd")); }
@@ -1227,8 +1629,14 @@ static bool search_exe(const char *name, char *host, size_t cap) {
     return ok;
 }
 // Quyết định dòng lệnh này mở gì. exe hoặc script được điền; trả về mã lỗi
-static u32 choose(const char *app, const char *line, char *exe, size_t cap, char **script) {
+static u32 choose(const char *app, const char *line, char *exe, size_t cap, char **script, char **quoted) {
     char name[1024]; *script = NULL; exe[0] = 0; const char *rest = "";
+    *quoted = NULL;
+    if (app && (!line || !*line)) {
+        if (asprintf(quoted, "\"%s\"", app) < 0) { *quoted = NULL; return E_MEMORY; }
+        line = *quoted;
+    }
+    if (!line) return E_PARAM;
     if (app) { snprintf(name, sizeof(name), "%s", app); rest = line ? line : ""; }
     else {
         while (*line == ' ' || *line == '\t') line++;
@@ -1256,7 +1664,14 @@ static u32 choose(const char *app, const char *line, char *exe, size_t cap, char
     }
     if (!exe[0] && !(app ? is_file(name, exe, cap) : search_exe(name, exe, cap))) return strpbrk(name, "\\/") && !app ? E_NOFILE : E_NOFILE;
     if (is_script(exe)) { size_t n = strlen(rest) + strlen(name) + 16; *script = malloc(n); if (*script) snprintf(*script, n, "/c %s", *rest ? rest : name); exe[0] = 0; return 0; }
-    return pe_probe(exe, NULL);
+    u32 err = pe_probe(exe, NULL);
+    // When probing consumed more than one token, Windows quotes only the
+    // matched executable in the child's command line. Preserve the caller's
+    // spelling and the exact argument tail, including tabs and empty args.
+    if (!err && !app && *line != '"' && strpbrk(name, " \t")) {
+        if (asprintf(quoted, "\"%s\"%s", name, line + strlen(name)) < 0) { *quoted = NULL; return E_MEMORY; }
+    }
+    return err;
 }
 static char **env_parse(const void *block, bool w, int *n) { // khối "A=1\0B=2\0\0" -> mảng, người gọi giải phóng bằng env_free
     char **v = NULL; *n = 0;
@@ -1276,10 +1691,17 @@ typedef struct { u64 process, thread; u32 pid, tid; } ProcessInfo;
 static u64 create_process(Cpu *c, int first, bool w) { // first: chỗ của lpApplicationName trong tham số
     char *app = text_arg(c, first, w), *line = text_arg(c, first + 1, w), *cwd = text_arg(c, first + 7, w), *script = NULL, *title = NULL, exe[PATH_MAX]; u32 flags = U32(first + 5), err;
     const Startup *si = P(Startup, first + 8); ProcessInfo *pi = P(ProcessInfo, first + 9); bool inherit = U32(first + 4); Proc *p = NULL; char **env = NULL; int env_n = 0; u64 list[512]; int n = 0;
+    char *quoted = NULL;
     if ((!app && !line) || !si || !pi) { err = E_PARAM; goto out; }
+    // These flag conflicts fail before Windows writes PROCESS_INFORMATION,
+    // even if the executable cannot be resolved.
+    const u32 console = 0x00000008u | 0x00000010u; // DETACHED_PROCESS | CREATE_NEW_CONSOLE
+    const u32 vdm = 0x00000800u | 0x00001000u; // CREATE_SEPARATE_WOW_VDM | CREATE_SHARED_WOW_VDM
+    if ((flags & console) == console || (flags & vdm) == vdm) { err = E_PARAM; goto out; }
     memset(pi, 0, sizeof(*pi));
-    if (!line) { line = malloc(strlen(app) + 3); if (line) sprintf(line, "\"%s\"", app); }
-    if ((err = choose(app, line, exe, sizeof(exe), &script))) goto out;
+    // EXTENDED_STARTUPINFO_PRESENT requires STARTUPINFOEX, including the attribute pointer.
+    if ((flags & 0x80000u) && si->cb < sizeof(Startup)) { err = E_PARAM; goto out; }
+    if ((err = choose(app, line, exe, sizeof(exe), &script, &quoted))) goto out;
     if (arg(c, first + 6)) env = env_parse(P(void, first + 6), flags & 0x400, &env_n); else env = env_copy(&env_n);
     if (si->title) { if (w) { size_t k = w2a((u16 *)si->title, -1, NULL, 0); title = malloc(k + 1); if (title) w2a((u16 *)si->title, -1, title, k + 1); } else title = strdup((char *)si->title); }
     if (inherit) {
@@ -1291,17 +1713,30 @@ static u64 create_process(Cpu *c, int first, bool w) { // first: chỗ của lpA
             n = m;
         }
     }
-    err = spawn(exe[0] ? exe : NULL, script, line, cwd, env, env_n, flags, si, title, list, n, &p);
+    err = spawn(exe[0] ? exe : NULL, script, quoted ? quoted : line, cwd, env, env_n, flags, si, title, list, n, &p);
     if (!err) {
-        obj_ref(p->ev);
-        pi->process = handle_new(p->ev); pi->thread = handle_new(p->ev); pi->pid = p->pid; pi->tid = 0x100;
+        Obj *primary = primary_new(p);
+        pi->process = handle_new(p->ev);
+        pi->thread = pi->process ? handle_new(primary) : 0;
+        if (!pi->thread) {
+            proc_kill(p, 1);
+            if (pi->process) handle_close(pi->process); else obj_put(p->ev);
+            obj_put(primary);
+            pi->process = 0;
+            p = NULL;
+            err = E_MEMORY;
+            goto out;
+        }
+        extern void handle_mark_child(u64);
+        handle_mark_child(pi->process);
+        pi->pid = p->pid; pi->tid = 0x100;
         if (sa_inherit(arg(c, first + 2))) handle_flag(pi->process, 1);
         if (sa_inherit(arg(c, first + 3))) handle_flag(pi->thread, 1);
         job_adopt(p);
     }
 out:
-    log_api("CreateProcess %s | %s = %u, pid %u", app ? app : "", line ? line : "", err, p ? p->pid : 0);
-    free(app); free(line); free(cwd); free(script); free(title); env_free(env, env_n);
+    log_api("CreateProcess parent=%d child=%u error=%u", getpid(), p ? p->pid : 0, err);
+    free(app); free(line); free(quoted); free(cwd); free(script); free(title); env_free(env, env_n);
     return err ? fail(c, err) : 1;
 }
 F(CreateProcessA) { return create_process(c, 0, false); }
@@ -1318,12 +1753,13 @@ F(CreateProcessWithTokenW) { // (token, cờ đăng nhập, app, dòng lệnh, c
 // Mở chương trình từ phía engine (ShellExecute, WinExec, cmd). wait: chờ xong và lấy mã thoát
 u32 proc_run(const char *app, const char *line, const char *cwd, int show, bool wait, u32 *code, u64 *handle) {
     char exe[PATH_MAX], *script = NULL; Startup si = { .cb = 104 }; Proc *p = NULL; int n; u64 list[512];
-    u32 e = choose(app, line, exe, sizeof(exe), &script);
+    char *quoted = NULL;
+    u32 e = choose(app, line, exe, sizeof(exe), &script, &quoted);
     if (!e) {
         char **env = env_copy(&n); si.v[7] = 1; si.show = (u16)show;
-        e = spawn(exe[0] ? exe : NULL, script, line, cwd, env, n, 0, &si, NULL, list, handle_inheritable(list, 512), &p); env_free(env, n);
+        e = spawn(exe[0] ? exe : NULL, script, quoted ? quoted : line, cwd, env, n, 0, &si, NULL, list, handle_inheritable(list, 512), &p); env_free(env, n);
     }
-    free(script);
+    free(quoted); free(script);
     if (e) return e;
     if (wait) { wait_objs(1, &p->ev, false, -1, false); if (code) *code = p->code; }
     if (handle) *handle = handle_new(p->ev); else obj_put(p->ev);
@@ -1333,29 +1769,64 @@ F(WinExec) { u32 e = proc_run(NULL, P(char, 0), NULL, I32(1), false, NULL, NULL)
 
 // ======== job ========
 
-typedef struct Job { Obj o; struct Job *next; u32 limits, n, total, max; u32 pids[512]; u8 info[144]; u64 port, key; } Job;
+typedef struct Job { Obj o; struct Job *next; Sync *slot; JobData *data; u64 port, key; } Job;
 static Job *my_job; // job mà chính tiến trình này đã tự xin vào: con mở ra sau đó cũng vào theo
 MUTEX(job_mu);
 static void job_kill(Job *j, u32 code) {
-    for (u32 i = 0; i < j->n; i++) {
-        int fd = rec_open(j->pids[i]); Rec *r = fd >= 0 && rec_alive(fd) ? rec_map(fd) : NULL;
-        if (r) { atomic_store(&r->code, code); atomic_store(&r->state, ENDED); kill((pid_t)j->pids[i], SIGKILL); munmap(r, REC_SIZE); }
+    for (u32 i = 0; i < j->data->n; i++) {
+        int fd = rec_open(j->data->pids[i]); Rec *r = fd >= 0 && rec_alive(fd) ? rec_map(fd) : NULL;
+        if (r) { rec_finish(r, code); kill((pid_t)j->data->pids[i], SIGKILL); munmap(r, REC_SIZE); }
         if (fd >= 0) close(fd);
     }
 }
-static void job_destroy(Obj *o) { Job *j = (Job *)o; if (j->limits & 0x2000) job_kill(j, 0); free(j); } // KILL_ON_JOB_CLOSE
-static void job_add(Job *j, u32 pid) { LOCK(job_mu); if (j->n < 512) j->pids[j->n++] = pid; j->total++; UNLOCK(job_mu); if (j->port) { Obj *p = handle_get(j->port, OBJ_ANY); if (p) port_complete(p, j->key, pid, 6, 0); obj_put(p); } }
+static void job_destroy(Obj *o) {
+    Job *j = (Job *)o;
+    if (j->slot) {
+        table_lock();
+        sync_prune(j->slot);
+        sync_hold(j->slot, (u32)getpid(), -1);
+        if (!j->slot->hold_n && (j->data->limits & 0x2000)) job_kill(j, 0);
+        table_unlock();
+    } else {
+        if (j->data->limits & 0x2000) job_kill(j, 0);
+        free(j->data);
+    }
+    free(j);
+}
+static u64 job_handle(Cpu *c, Sync *slot, u32 rights) {
+    Job *j = calloc(1, sizeof(*j));
+    if (!j) die("job allocation");
+    obj_init(&j->o, OBJ_OTHER, job_destroy);
+    j->slot = slot;
+    j->data = job_data(slot);
+    u64 h = handle_new_access(&j->o, rights);
+    if (!h) { obj_put(&j->o); return fail(c, E_MEMORY); }
+    return h;
+}
+static void job_lock(Job *j) { if (j->slot) table_lock(); else { LOCK(job_mu); } }
+static void job_unlock(Job *j) { if (j->slot) table_unlock(); else { UNLOCK(job_mu); } } // KILL_ON_JOB_CLOSE
+static void job_add(Job *j, u32 pid) { job_lock(j); if (j->data->n < 512) j->data->pids[j->data->n++] = pid; j->data->total++; job_unlock(j); if (j->port) { Obj *p = handle_get(j->port, OBJ_ANY); if (p) port_complete(p, j->key, pid, 6, 0); obj_put(p); } }
 static void job_adopt(Proc *p) { if (my_job) job_add(my_job, p->pid); }
 static Job *job_get(Cpu *c, u64 h) { Job *j = (Job *)handle_get(h, OBJ_OTHER); if (j && j->o.destroy != job_destroy && !named_is(&j->o, job_destroy)) { obj_put(&j->o); set_err(c, E_HANDLE); return NULL; } return j; }
 AW(CreateJobObject) {
-    char *n = text_arg(c, 1, w); Obj *old = n && *n ? named_get(n) : NULL; u64 h;
+    char *n = text_arg(c, 1, w); if (n && *n && sync_ready()) {
+        u64 result = sync_open(c, n, S_JOB, 0, 0, false, true, ~0u);
+        free(n); return with_inherit(result, arg(c, 0));
+    }
+    Obj *old = n && *n ? named_get(n) : NULL; u64 h;
     if (old) { free(n); h = handle_new(old); set_err(c, E_EXISTS); return h; }
     Job *j = calloc(1, sizeof(*j)); if (!j) die("hết bộ nhớ");
+    j->data = calloc(1, sizeof(JobData)); if (!j->data) die("job data");
     obj_init(&j->o, OBJ_OTHER, job_destroy); if (n && *n) named_set(n, &j->o);
     free(n); set_err(c, 0);
     return handle_new(&j->o);
 }
-AW(OpenJobObject) { char *n = text_arg(c, 2, w); Obj *o = n ? named_get(n) : NULL; free(n); return o ? handle_new(o) : fail(c, E_NOFILE); }
+AW(OpenJobObject) { char *n = text_arg(c, 2, w); if (n && *n && sync_ready()) {
+        u64 result = sync_open(c, n, S_JOB, 0, 0, false, false, U32(0));
+        if (result && U32(1)) handle_flag(result, 1);
+        free(n); return result;
+    }
+    Obj *o = n ? named_get(n) : NULL; free(n); return o ? handle_new(o) : fail(c, E_NOFILE); }
 F(AssignProcessToJobObject) {
     Job *j = job_get(c, arg(c, 0)); if (!j) return 0;
     if (is_me(arg(c, 1))) { if (!my_job) { obj_ref(&j->o); my_job = j; } obj_put(&j->o); return 1; }
@@ -1365,7 +1836,7 @@ F(AssignProcessToJobObject) {
 F(IsProcessInJob) { bool in = false; if (is_me(arg(c, 0))) in = my_job != NULL; else { Proc *p = proc_get(arg(c, 0)); if (!p) return 0; in = p->job != NULL; obj_put(p->ev); } *P(u32, 2) = in; return 1; }
 F(SetInformationJobObject) {
     Job *j = job_get(c, arg(c, 0)); u32 k = U32(1), n = U32(3); u8 *in = P(u8, 2); if (!j) return 0;
-    if ((k == 2 || k == 9) && n >= 64) { j->limits = *(u32 *)(in + 16); j->max = *(u32 *)(in + 40); memcpy(j->info, in, n < sizeof(j->info) ? n : sizeof(j->info)); }
+    if ((k == 2 || k == 9) && n >= 64) { job_lock(j); j->data->limits = *(u32 *)(in + 16); j->data->max = *(u32 *)(in + 40); memcpy(j->data->info, in, n < sizeof(j->data->info) ? n : sizeof(j->data->info)); job_unlock(j); }
     else if (k == 7 && n >= 16) { j->key = *(u64 *)in; j->port = *(u64 *)(in + 8); }
     obj_put(&j->o); return 1;
 }
@@ -1373,13 +1844,14 @@ F(QueryInformationJobObject) {
     Job *j = arg(c, 0) ? job_get(c, arg(c, 0)) : my_job ? (Job *)obj_ref(&my_job->o) : NULL; u32 k = U32(1), n = U32(3), need = k == 1 ? 48 : k == 2 ? 64 : k == 9 ? 144 : k == 3 ? 8 : 0; u8 *o = P(u8, 2), b[144] = { 0 };
     if (!j) return arg(c, 0) ? 0 : fail(c, E_ACCESS);
     if (!need || n < need) { obj_put(&j->o); return fail(c, need ? 24 : E_PARAM); }
-    u32 alive = 0; for (u32 i = 0; i < j->n; i++) { int fd = rec_open(j->pids[i]); if (fd >= 0) { if (rec_alive(fd)) { if (k == 3 && 16 + 8 * alive <= n) *(u64 *)(o + 8 + 8 * alive) = j->pids[i]; alive++; } close(fd); } }
+    job_lock(j); u32 alive = 0; for (u32 i = 0; i < j->data->n; i++) { int fd = rec_open(j->data->pids[i]); if (fd >= 0) { if (rec_alive(fd)) { if (k == 3 && 16 + 8 * alive <= n) *(u64 *)(o + 8 + 8 * alive) = j->data->pids[i]; alive++; } close(fd); } }
     if (k == 3) { ((u32 *)o)[0] = alive; ((u32 *)o)[1] = 8 + 8 * alive <= n ? alive : (n - 8) / 8; }
-    else { if (k == 1) { ((u32 *)b)[9] = j->total; ((u32 *)b)[10] = alive; } else memcpy(b, j->info, need); memcpy(o, b, need); }
+    else { if (k == 1) { ((u32 *)b)[9] = j->data->total; ((u32 *)b)[10] = alive; } else memcpy(b, j->data->info, need); memcpy(o, b, need); }
     if (P(u32, 4)) *P(u32, 4) = k == 3 ? 8 + 8 * alive : need;
+    job_unlock(j);
     obj_put(&j->o); return 1;
 }
-F(TerminateJobObject) { Job *j = job_get(c, arg(c, 0)); if (!j) return 0; job_kill(j, U32(1)); obj_put(&j->o); return 1; }
+F(TerminateJobObject) { Job *j = job_get(c, arg(c, 0)); if (!j) return 0; job_lock(j); job_kill(j, U32(1)); job_unlock(j); obj_put(&j->o); return 1; }
 
 // ======== cmd.exe nhỏ: đủ cho "cmd /c ..." và tệp .bat đơn giản của bộ cài và trình khởi chạy ========
 // Có: echo, set, cd, if (exist, errorlevel, so chuỗi), goto, call, start, del, copy, move, md, rd, type, exit, &, &&, ||, chuyển hướng ra tệp.

@@ -319,6 +319,7 @@ for n, k in std.items():
     if n not in sig: sig[n] = 'sp' + 'p' * (k // 4)
 # Kê tay: mảng handle có số phần tử ở tham số khác (A<k>), vùng đệm WSABUF (W<k>), và hàm mà tiêu đề khai khác bản thật
 HAND = {
+    'DriverCallback': 'siiipiiii',
     'WaitForMultipleObjects': 'siiA0ii', 'WaitForMultipleObjectsEx': 'siiA0iii', 'MsgWaitForMultipleObjects': 'siiA0iii', 'MsgWaitForMultipleObjectsEx': 'siiA0iii',
     'CoWaitForMultipleHandles': 'siiiiA2p', 'CoWaitForMultipleObjects': 'siiiiA2p', 'WSAWaitForMultipleEvents': 'siiA0iii', 'ConnectEx': 'siipipipY', 'DisconnectEx': 'siiYii',
     '__getmainargs': 'ciPPPiP'.replace('PPPiP', 'pPPip'), '__wgetmainargs': 'cipPPip', '_initterm': 'cipp', '_initterm_e': 'cipp',
@@ -345,6 +346,7 @@ al, ct = two(iface_id['ID3DXAllocateHierarchyVtbl']), two(iface_id['ID3DXAnimati
 HAND.update({'D3DXFrameFind': 'sppp', 'D3DXFrameAppendChild': 'sipp', 'D3DXFrameNumNamedMatrices': 'sip', 'D3DXFrameDestroy': 'sipU' + al, 'D3DXFrameRegisterNamedMatrices': 'sipU' + ct})
 HAND['XAudio2CreateWithVersionInfo'] = 'siI%siii' % two(iface_id['IXAudio2Vtbl'])
 sig.update(HAND)
+sig['D3D10PreprocessShader'] = sig['D3DPreprocess']
 PASS = 0; A, B = SIDES[0]
 def iid2(n): return two(iface_id[n + 'Vtbl'])
 u = iid2('IUnknown')

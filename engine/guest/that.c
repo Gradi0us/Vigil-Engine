@@ -541,9 +541,36 @@ static void t_native(void) {
     if (cl) printf("nt.NtClose(bad) = %08lx, NtClose(NULL) = %08lx\n", cl((HANDLE)(INT_PTR)0x7ffc), cl(NULL)); if (qo) { HANDLE e = CreateEventA(NULL, 0, 0, NULL); memset(b, 0, sizeof b); LONG r = qo(e, 2, b, 512, &len); Ustr *u = (Ustr *)b; printf("nt.NtQueryObject(type) = %08lx [%.*ls]\n", r, r ? 0 : u->len / 2, r ? L"" : u->buf); CloseHandle(e); } if (dl) { LARGE_INTEGER z; z.QuadPart = 0; printf("nt.NtDelayExecution(0) %s\n", (ULONG)dl(0, &z) & 0x80000000 ? "error" : "ok"); }
     R("sys.IsProcessorFeaturePresent(10)", IsProcessorFeaturePresent(10)); R("sys.IsProcessorFeaturePresent(999)", IsProcessorFeaturePresent(999)); R("sys.GetErrorMode", GetErrorMode()); R("sys.SetErrorMode(1)", SetErrorMode(1)); R("sys.SetErrorMode(0)", SetErrorMode(0)); R("sys.GetACP is valid", IsValidCodePage(GetACP())); R("sys.IsDebuggerPresent", IsDebuggerPresent()); BOOL w = 9; R("sys.IsWow64Process", IsWow64Process(GetCurrentProcess(), &w)); printf("sys.wow64 = %d\n", w); DWORD len2 = 0; R("sys.GetLogicalProcessorInformation(0)", GetLogicalProcessorInformation(NULL, &len2)); MEMORYSTATUSEX ms = { .dwLength = 5 }; R("sys.GlobalMemoryStatusEx(bad size)", GlobalMemoryStatusEx(&ms)); R("sys.Beep-free QueryPerformanceFrequency", QueryPerformanceFrequency(&(LARGE_INTEGER){ 0 }));
 }
+static void t_r18(void) {
+    HKEY h = NULL;
+    DWORD cb = 0;
+    R("r18.open.enum", RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE", 0, KEY_ENUMERATE_SUB_KEYS, &h));
+    if (h) {
+        R("r18.query.denied", RegQueryValueExW(h,L"VigilMissing_R18",NULL,NULL,NULL,&cb));
+        RegCloseKey(h);
+    }
+    h = NULL;
+    R("r18.open.query", RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE", 0, KEY_QUERY_VALUE, &h));
+    if (h) {
+        R("r18.query.missing", RegQueryValueExW(h,L"VigilMissing_R18",NULL,NULL,NULL,&cb));
+        WCHAR buf[256]; cb = 256;
+        R("r18.enum.denied", RegEnumKeyExW(h,0,buf,&cb,NULL,NULL,NULL,NULL));
+        RegCloseKey(h);
+    }
+    HANDLE f;
+    R("r18.file.missing", (f = CreateFileW(L"C:\\Windows\\VigilMissing_R18.tmp",GENERIC_READ,
+        FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,NULL,OPEN_EXISTING,0,NULL)) != INVALID_HANDLE_VALUE);
+    if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+    DWORD got = 0;
+    BYTE byte;
+    R("r18.read.invalid", ReadFile(NULL,&byte,1,&got,NULL));
+    R("r18.read.count", got);
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; void (*fn)(void); } part[] = { { "handles", t_handles }, { "sync", t_sync }, { "threads", t_threads }, { "memory", t_memory }, { "files", t_files }, { "modules", t_modules }, { "registry", t_registry }, { "text", t_text }, { "window", t_window }, { "gdi", t_gdi }, { "net", t_net }, { "native", t_native } };
     setvbuf(stdout, NULL, _IONBF, 0);
+    if (argc == 2 && !strcmp(argv[1],"r18")) { t_r18(); return 0; }
     for (unsigned i = 0; i < sizeof part / sizeof *part; i++) if (argc < 2 || !strcmp(argv[1], part[i].name)) { printf("[%s]\n", part[i].name); part[i].fn(); }
     return 0;
 }

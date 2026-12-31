@@ -615,6 +615,50 @@ static int x15_check(u64 a, u64 c, int *exits) {
     } else run_jit(&got);
     return got.rip != END || !compare(&ref, &got, true);
 }
+static int simd639_test(void) {
+    static Cpu ref;
+    int count = 0;
+    tso = true; taint = 0; fp = false;
+    set_mxcsr(&base, 0x1f80);
+    jit_flush();
+    // Đích x0, x1 hoặc x2. VEX đọc nguồn đầu x1. Nguồn sau x2 hoặc [rbx].
+    for (int kind = 0; kind < 5; ++kind) for (int mem = 0; mem <= 1; ++mem)
+    for (int dst = 0; dst < 3; ++dst) for (int imm = 0; imm < (kind < 3 ? 256 : 16); ++imm) {
+        p = start_at = code + count * 16;
+        if (kind == 0) B("\x66\x0f\x3a\x42");
+        else if (kind == 1) B("\xc4\xe3\x71\x42");
+        else if (kind == 2) B("\xc4\xe3\x75\x42");
+        else if (kind == 3) B("\x66\x0f\x38\x41");
+        else B("\xc4\xe2\x79\x41");
+        b1((mem ? 3 : 0xc2) | dst << 3);
+        if (kind < 3) b1(imm);
+        B("\xff\xe2");
+        Insn i;
+        decode(start_at, (u64)start_at, &i);
+        if (i.op != (kind < 3 ? O_V_MPSADBW : O_V_PHMINPOSUW)) return 2;
+        gen_state();
+        base.r[RBX] = (u64)data + MID;
+        base.r[RDX] = END;
+        if (kind >= 3) {
+            V128 v;
+            memset(&v, 0xff, sizeof v);
+            v.w[imm & 7] = 0x8000;
+            if (imm & 8) v.w[2] = 0x8000;
+            if (mem) memcpy(init + MID, &v, 16); else base.x[2] = v;
+        }
+        ref = base; memcpy(data, init, DATA); run_interp(&ref);
+        memcpy(after, data, DATA); memcpy(data, init, DATA);
+        u64 sp = live.host_sp; live = base; live.host_sp = sp;
+        atomic_store(&live.poll, 0);
+        if (!jit_run(&live, false) || live.rip != END || !compare(&ref, &live, true)) {
+            printf("SIMD639 fail kind=%d mem=%d dst=%d imm=%d\n", kind, mem, dst, imm);
+            return 1;
+        }
+        ++count;
+    }
+    printf("SIMD639 pass=%d\n", count);
+    return 0;
+}
 static int x15_test(void) {
     int bad = 0;
     tso = true; taint = 0; fp = false; start_at = code;
@@ -1291,6 +1335,7 @@ int main(int argc, char **argv) {
         if (single) {
             if (!strcmp(argv[1], "spin")) return spin_test();
             if (!strcmp(argv[1], "ahead")) return ahead_test();
+            if (!strcmp(argv[1], "simd639")) return simd639_test();
             if (!strcmp(argv[1], "x15")) return x15_test();
             if (!strcmp(argv[1], "iat")) return iat_calls() != 0;
             if (proc == 6 && argc == 4 && !strcmp(argv[3], "trig")) return bench_x87();

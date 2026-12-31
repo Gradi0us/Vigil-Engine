@@ -2,6 +2,8 @@
 // khoá có tên người giữ, ô của tiến trình chết được dọn, người đang chờ nó được trả lời.
 #define _GNU_SOURCE
 #include "nt_ban.h"
+#include "nt_obj.h"
+#include "frame_probe.h"
 #include "toi_uu.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -12,7 +14,7 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { MAGIC = 0x314e4142, POSTS = 1024, EVENTS = 256, CALLS = 64, PICS = 2, BACK = 0x1d2733 };
+enum { MAGIC = 0x334e4142, POSTS = 1024, EVENTS = 256, CALLS = 64, PICS = 2, BACK = 0x1d2733 };
 enum { C_FREE, C_FILL, C_SENT, C_TAKEN, C_DONE };
 typedef struct {
     _Atomic i32 pid; _Atomic u32 bell, post_put, post_get, ev_put, ev_get;
@@ -25,12 +27,27 @@ typedef struct {
 } Slot;
 typedef struct { _Atomic u32 state; _Atomic bool left; i32 from, to; u32 h, msg; bool uni, wait; u64 wp, lp, r; i32 len; } Call; // left: người gửi không chờ nữa
 typedef struct {
+    u32 pid, h, id, msg, version, cookie;
+    u8 guid[16];
+    bool hidden;
+    u16 label[128];
+} TrayIcon;
+typedef struct { u32 serial; TrayIcon icons[32]; } Tray;
+typedef struct { u32 code, elapsed_ms; bool restore; } LaunchNotice;
+enum { NOTICE_CAP = 16 };
+typedef struct {
     u32 magic; bool auto_answer; _Atomic i32 lock;                     // pid đang giữ, 0 là trống
     _Atomic i32 host; _Atomic u32 change, poke, table; // change: đếm lần đổi. poke: chủ chờ ở đây. table: danh sách cửa sổ đổi, thanh dưới của app chờ ở đây
     i32 base_w, base_h, w, h, mode_pid;
     u32 active; Pt cursor;
     i32 order_n; u16 order[BAN_WINS];
-    BanProc proc[BAN_PROCS]; Slot win[BAN_WINS]; Call call[CALLS];
+    BanProc proc[BAN_PROCS]; Slot win[BAN_WINS]; BanWin children[BAN_WINS]; Call call[CALLS];
+    struct Binding { u32 child,parent,root,source_pid,target_pid; } bindings[BAN_PROCS];
+    Tray tray;
+    // Fixed-size metadata only. Guest stderr can belong to an installer
+    // or launcher pipe. Only the compositor host writes its own session log.
+    u32 notice_count, notice_lost;
+    LaunchNotice notices[NOTICE_CAP];
 } Share;
 #define HEAD ((sizeof(Share) + 65535) & ~(size_t)65535)
 #define PIC ((size_t)BAN_MAX_W * BAN_MAX_H * 4)
@@ -42,6 +59,19 @@ static u8 *pics[BAN_WINS];                           // ánh xạ khi cần tớ
 static pthread_mutex_t pics_mu = PTHREAD_MUTEX_INITIALIZER;
 static pid_t me;
 static const ScreenBackend *base;                    // màn hình thật, chỉ chủ dùng
+
+// Local to the launcher process. Ticket validation and the empty desktop
+// check run under the table lock, including a second check on the GUI thread.
+static bool return_enabled;
+static struct {
+    u32 h, child_code;
+    u64 serial, started, hidden, due, expires;
+} back;
+static void forget_launcher(void) {
+    back.h = back.child_code = 0;
+    back.started = back.hidden = back.due = back.expires = 0;
+    ++back.serial;
+}
 
 static void fwait(void *a, u32 v, long ms) { syscall(SYS_futex, a, FUTEX_WAIT, v, &(struct timespec){ ms / 1000, ms % 1000 * 1000000 }, NULL, 0); }
 static void fwake(void *a) { syscall(SYS_futex, a, FUTEX_WAKE, 0x7fffffff, NULL, NULL, 0); }
@@ -74,7 +104,13 @@ void ban_changed(void) { atomic_fetch_add(&sh->change, 1); poke(); }
 static u8 *pic(int s, int i) {
     pthread_mutex_lock(&pics_mu);
     if (!pics[s]) {
-        void *p = mmap(NULL, PICS * PIC, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_NORESERVE, sh_fd, (off_t)(HEAD + (size_t)CALLS * BAN_DATA + (size_t)s * PICS * PIC));
+        // Native compositor storage is never exposed as a guest pointer.
+        // Keep it outside the constrained WOW32 allocator on both ends.
+        void *p = (mmap)(NULL, PICS * PIC, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_NORESERVE, sh_fd, (off_t)(HEAD + (size_t)CALLS * BAN_DATA + (size_t)s * PICS * PIC));
+        if (p==MAP_FAILED && getenv("VIGIL_HISTORY")) {
+            static unsigned failures;
+            if (failures++<4) fprintf(stderr,"[B46] framebuffer mmap slot=%d errno=%d\n",s,errno);
+        }
         pics[s] = p == MAP_FAILED ? NULL : p;
     }
     u8 *p = pics[s];
@@ -85,6 +121,7 @@ static int find(u32 h) { if (h) for (int i = 0; i < sh->order_n; i++) if (sh->wi
 static int owner_slot(i32 pid) { for (int i = 0; i < BAN_PROCS; i++) if (atomic_load(&sh->proc[i].pid) == pid) return i; return -1; }
 static void drop_at(int k) { // giữ khoá
     const int s = sh->order[k];
+    if (back.h && back.h == sh->win[s].w.h) forget_launcher();
     sh->order_n--; memmove(sh->order + k, sh->order + k + 1, (size_t)(sh->order_n - k) * sizeof(sh->order[0]));
     if (sh->active == sh->win[s].w.h) sh->active = 0;
     table(); sh->win[s].w.h = 0; sh->win[s].drawn = false; sh->win[s].size[0].w = sh->win[s].size[1].w = 0;
@@ -92,7 +129,183 @@ static void drop_at(int k) { // giữ khoá
 }
 
 // ---- cửa sổ ----
-bool ban_get(u32 h, BanWin *o) { lock(); const int s = find(h); if (s >= 0) *o = sh->win[s].w; unlock(); return s >= 0; }
+// Child HWNDs are addressable, but never enter desktop composition or Z order.
+static BanWin *child_slot(u32 h, bool create) {
+    BanWin *empty = NULL;
+    for (int i = 0; i < BAN_WINS; i++) {
+        BanWin *b = &sh->children[i];
+        if (h && b->h == h) return b;
+        if (!b->h && !empty) empty = b;
+    }
+    return create ? empty : NULL;
+}
+static void drop_children(u32 pid) {
+    for (int i = 0; i < BAN_WINS; i++)
+        if (sh->children[i].pid == pid) sh->children[i].h = 0;
+    for (int i=0;i<BAN_PROCS;i++) {
+        struct Binding *b=&sh->bindings[i];
+        if (b->source_pid==pid || b->target_pid==pid) *b=(struct Binding){0};
+    }
+}
+bool ban_child_put(const BanWin *w) {
+    lock();
+    BanWin *b = child_slot(w->h, true);
+    if (b) *b = *w;
+    unlock();
+    return b != NULL;
+}
+static const BanWin *lookup_window(u32 h) {
+    int s = find(h);
+    return s >= 0 ? &sh->win[s].w : child_slot(h,false);
+}
+static int top_slot(u32 h) {
+    for (int depth=0; depth<32 && h; ++depth) {
+        int s=find(h);
+        if (s>=0) return s;
+        BanWin *b=child_slot(h,false);
+        if (!b) break;
+        h=b->owner;
+    }
+    return -1;
+}
+// Bind only an explicit cross-process SetParent inside this shared desktop.
+bool ban_bind_visual(u32 child,u32 parent,u32 *old) {
+    if (!ban_on || !ban_foreign(child)) return false;
+    lock();
+    const BanWin *c=lookup_window(child), *p=lookup_window(parent);
+    int s=top_slot(parent);
+    bool ok=c && p && p->pid==(u32)me && c->pid!=p->pid && s>=0;
+    if (ok) {
+        // One GPU process can own several independent browser views. Index
+        // the fixed-size table by child window, not by process. Repeating
+        // SetParent must not discard the last frame of a paused renderer.
+        struct Binding *slot=NULL;
+        for (int i=0;i<BAN_PROCS;i++) {
+            struct Binding *b=&sh->bindings[i];
+            if (b->child==child) { slot=b; break; }
+            if (!b->child && !slot) slot=b;
+        }
+        if (!slot) ok=false;
+        else {
+            const bool same=slot->child==child && slot->source_pid==c->pid;
+            const u32 frame=same && slot->target_pid==p->pid ? slot->root : 0;
+            *old=same ? slot->parent : c->owner;
+            *slot=(struct Binding){child,parent,frame,c->pid,p->pid};
+        }
+    }
+    unlock();
+    if (ok) ban_changed();
+    return ok;
+}
+bool ban_publish_visual(u32 child,u32 root,const u32 *px,int w,int h,int pitch) {
+    if (!ban_on || !child) return false;
+    lock();
+    int s=find(root);
+    bool ok=false;
+    if (s>=0 && sh->win[s].w.pid==(u32)me && !(sh->win[s].w.flags & BAN_SHOWN)) {
+        for (int i=0;i<BAN_PROCS;i++) {
+            struct Binding *b=&sh->bindings[i];
+            if (b->child!=child || b->source_pid!=(u32)me) continue;
+            const BanWin *c=lookup_window(child);
+            if (c && c->pid==(u32)me) { b->root=root; ok=true; }
+            break;
+        }
+    }
+    unlock();
+    if (ok) {
+        ban_picture(root,px,w,h,pitch,NULL);
+        ban_changed();
+    }
+    return ok;
+}
+bool ban_get(u32 h, BanWin *o) {
+    lock();
+    const int s = find(h);
+    const BanWin *b = s >= 0 ? &sh->win[s].w : child_slot(h, false);
+    if (b) *o = *b;
+    unlock();
+    return b != NULL;
+}
+static bool launch_window(const BanWin *w) {
+    return w->pid == (u32)me && !w->owner && !(w->flags & BAN_MSG) &&
+        !(w->style & 0x40000000u) && !(w->ex & 0x08000080u) && // child, noactivate, tool
+        (i64)w->wr.r - w->wr.l >= 160 && (i64)w->wr.b - w->wr.t >= 100;
+}
+static void track_launcher(const BanWin *o, const BanWin *w) {
+    if (w->h == back.h && (w->flags & BAN_SHOWN) && back.hidden) forget_launcher();
+    if (o->h != w->h || !(o->flags & BAN_SHOWN) || (w->flags & BAN_SHOWN) ||
+        !launch_window(o) || (sh->active != o->h && back.h != o->h)) return;
+    if (back.h != o->h) { forget_launcher(); back.h = o->h; }
+    back.hidden = (u64)screen_ms();
+}
+u64 ban_begin_launch(void) {
+    if (!ban_on || !return_enabled) return 0;
+    lock();
+    u64 ticket = 0, now = (u64)screen_ms();
+    const int s = find(sh->active);
+    const BanWin *w = s >= 0 ? &sh->win[s].w : NULL;
+    if (w && (w->flags & BAN_SHOWN) && launch_window(w)) {
+        forget_launcher();
+        back.h = w->h;
+    } else if (!back.h || !back.hidden || now > back.hidden + 2000 || back.started) {
+        unlock();
+        return 0;
+    }
+    back.started = now;
+    ticket = ++back.serial;
+    unlock();
+    return ticket;
+}
+// Called under the desktop table lock. Never do I/O under that lock.
+static void launch_notice(u32 code, u64 now, bool restore) {
+    const int host = owner_slot(atomic_load(&sh->host));
+    if (host < 0) return;
+    u32 n = sh->notice_count;
+    if (n < NOTICE_CAP) {
+        sh->notices[n] = (LaunchNotice){code, (u32)(now - back.started), restore};
+        sh->notice_count = n + 1;
+    } else sh->notice_lost++;
+    ring(host);
+}
+void ban_end_launch(u64 ticket, u32 code) {
+    if (!ticket || !code) return;
+    const u64 now = (u64)screen_ms();
+    lock();
+    const bool arm = ticket == back.serial && now <= back.started + 60000;
+    if (arm) {
+        back.child_code = code;
+        launch_notice(code, now, false);
+        back.due = now + 1800; // let the launcher handle the exit first
+        back.expires = back.due + 5000;
+    }
+    unlock();
+    if (arm) ring(ban_slot);
+}
+static bool empty_for_return(u64 now) { // called under lock
+    if (!back.h || !back.hidden || !back.expires || now > back.expires ||
+        back.hidden + 2000 < back.started || back.hidden > back.started + 6000) return false;
+    const int s = find(back.h);
+    if (s < 0) return false;
+    const BanWin *w = &sh->win[s].w;
+    if (w->pid != (u32)me || w->owner || (w->style & 0x08000000u) || (w->ex & 0x08000080u)) return false;
+    for (int i = 0; i < sh->order_n; i++) {
+        const BanWin *b = &sh->win[sh->order[i]].w;
+        if ((b->flags & BAN_SHOWN) && !(b->flags & BAN_MSG) && b->alpha &&
+            b->wr.r > 0 && b->wr.b > 0 && b->wr.l < sh->w && b->wr.t < sh->h &&
+            b->wr.l < b->wr.r && b->wr.t < b->wr.b) return false;
+    }
+    return true;
+}
+bool ban_take_return(u32 h, u64 ticket) {
+    lock();
+    const bool match = h == back.h && ticket == back.serial && !back.due;
+    const u64 now = (u64)screen_ms();
+    const bool ok = match && back.child_code && empty_for_return(now);
+    if (ok) launch_notice(back.child_code, now, true);
+    if (match) forget_launcher();
+    unlock();
+    return ok;
+}
 void ban_put(const BanWin *w) {
     lock();
     int s = find(w->h);
@@ -107,11 +320,26 @@ void ban_put(const BanWin *w) {
     if (s < BAN_WINS) {
         const BanWin *o = &sh->win[s].w;
         if (o->h != w->h || o->style != w->style || o->ex != w->ex || o->owner != w->owner || (o->flags ^ w->flags) & BAN_SHOWN || memcmp(o->title, w->title, sizeof w->title)) table();
+        if (return_enabled) track_launcher(o, w);
         sh->win[s].w = *w;
     }
     unlock();
 }
-void ban_drop(u32 h) { lock(); for (int i = 0; i < sh->order_n; i++) if (sh->win[sh->order[i]].w.h == h) { drop_at(i); break; } unlock(); ban_changed(); }
+static void remove_window(u32 h, bool moving) {
+    lock();
+    BanWin *w=child_slot(h,false);
+    if (w) w->h=0;
+    for (int i=0;i<BAN_PROCS;i++) {
+        struct Binding *b=&sh->bindings[i];
+        if (!moving && (b->child==h || b->parent==h)) *b=(struct Binding){0};
+        else if (b->root==h) b->root=0;
+    }
+    for (int i=0;i<sh->order_n;i++) if (sh->win[sh->order[i]].w.h==h) { drop_at(i); break; }
+    unlock();
+    ban_changed();
+}
+void ban_drop(u32 h) { remove_window(h,false); }
+void ban_reparent(u32 h) { remove_window(h,true); }
 void ban_order(const u32 *mine, int n, u32 raised) {
     lock();
     u16 at[BAN_WINS]; int m = 0;
@@ -170,6 +398,7 @@ void ban_picture(u32 h, const u32 *px, int w, int h_, int pitch, const Rect *car
     lock();
     if (sh->win[s].w.h == h) { sh->win[s].size[i].w = cw; sh->win[s].size[i].h = ch; sh->win[s].front = (u32)i; sh->win[s].drawn = true; }
     unlock();
+    FRAME_PROBE("publish",h,px,w,h_,pitch);
     opt_count(OPT_DESK_SHARE, (u64)cw * (u64)ch * 4);
 }
 // Khung sáng (screen_top): viền để nắm kéo thì không vẽ, góc bo, bóng đổ mềm. Chỉ cho cửa sổ có tiêu đề.
@@ -224,8 +453,31 @@ static int layers(Layer *l, int max, int w, int h) { // chép danh sách rồi n
     lock();
     for (int k = 0; k < sh->order_n && n < max && !full; k++) {
         const int s = sh->order[k]; Slot *t = &sh->win[s];
-        if (!(t->w.flags & BAN_SHOWN) || !t->drawn || held(t->w.pid) || rect_empty(rect_and(t->w.wr, (Rect){ 0, 0, w, h }))) continue;
+        if (!(t->w.flags & BAN_SHOWN) || held(t->w.pid) || rect_empty(rect_and(t->w.wr, (Rect){ 0, 0, w, h }))) continue;
         const int i = (int)t->front;
+        // A browser can move the child from a temporary hidden host to
+        // its main window without issuing SetParent again in the GPU process.
+        for (int jx=0;jx<BAN_PROCS && n+1<max;jx++) {
+            const struct Binding *b=&sh->bindings[jx];
+            if (!b->root || b->target_pid!=t->w.pid || top_slot(b->parent)!=s) continue;
+            int src=find(b->root);
+            const BanWin *p=lookup_window(b->parent), *c=lookup_window(b->child);
+            if (src>=0 && p && c && c->pid==b->source_pid && p->pid==b->target_pid &&
+                c->pid==sh->win[src].w.pid && sh->win[src].drawn &&
+                (p->flags & BAN_SHOWN) && !(sh->win[src].w.flags & BAN_SHOWN)) {
+                Slot *v=&sh->win[src];
+                int j=(int)v->front;
+                BanWin layer={.h=v->w.h,.alpha=255,.wr=rect_and(p->cr,t->w.cr)};
+                if (!rect_empty(layer.wr)) {
+                    layer.flags=BAN_SHAPED;
+                    layer.shape_n=1;
+                    layer.shape[0]=(Rect){0,0,layer.wr.r-layer.wr.l,layer.wr.b-layer.wr.t};
+                    l[n++]=(Layer){layer,src,j,v->size[j].w,v->size[j].h};
+                    atomic_fetch_add(&v->reading[j],1);
+                }
+            }
+        }
+        if (!t->drawn) continue;
         l[n++] = (Layer){ t->w, s, i, t->size[i].w, t->size[i].h };
         atomic_fetch_add(&t->reading[i], 1);
         full = t->w.alpha == 255 && !(t->w.flags & (BAN_KEYED | BAN_PIXEL | BAN_SHAPED)) && !soft_look(&t->w) && t->w.wr.l <= 0 && t->w.wr.t <= 0 && t->w.wr.r >= w && t->w.wr.b >= h && t->size[i].w >= t->w.wr.r - t->w.wr.l && t->size[i].h >= t->w.wr.b - t->w.wr.t;
@@ -242,6 +494,7 @@ static void paint(u32 *px, int w, int h, const Layer *l, int n) {
     pthread_mutex_unlock(&wall_mu);
     while (n--) {
         const Layer *t = &l[n]; const u32 *p = (const u32 *)(const void *)pic(t->s, t->i); if (!p) continue;
+        FRAME_PROBE("layer",t->w.h,p,t->pw,t->ph,t->pw*4);
         if (soft_look(&t->w)) { soft_paint(px, w, h, &t->w, p, t->pw, t->ph); continue; }
         const Rect all = { 0, 0, t->pw, t->ph }; const bool shaped = t->w.flags & BAN_SHAPED, plain = t->w.alpha == 255 && !(t->w.flags & (BAN_KEYED | BAN_PIXEL));
         for (int i = 0; i < (shaped ? t->w.shape_n : 1); i++) {
@@ -263,6 +516,7 @@ static bool to_proc(int p, const BanPost *m) { // giữ khoá
     return true;
 }
 bool ban_post(const BanPost *m) {
+    if (m->h && (m->h >> 26) >= BAN_PROCS) return false;
     int p = -1; bool ok = false;
     lock();
     if (m->h) { if (atomic_load(&sh->proc[m->h >> 26].pid)) p = (int)(m->h >> 26); } // ô nằm ngay trong số hiệu, nên tới được cả cửa sổ con
@@ -274,7 +528,7 @@ bool ban_post(const BanPost *m) {
 }
 static u8 *data_of(int c) { return calls + (size_t)c * BAN_DATA; }
 int ban_call(u32 h, u32 msg, u64 wp, u64 lp, bool uni, bool wait, const void *data, int len) {
-    if (len < 0 || len > BAN_DATA) return -1;
+    if (len < 0 || len > BAN_DATA || (h >> 26) >= BAN_PROCS) return -1;
     int c = -1, p = -1;
     lock();
     if (atomic_load(&sh->proc[h >> 26].pid)) p = (int)(h >> 26);
@@ -311,6 +565,8 @@ void ban_reply(int c, u64 r) {
     if (p >= 0) ring(p);
 }
 
+static int utf8(char *o, const u16 *s);
+#include "ban_tray.inc"
 // ---- luồng nghe của mỗi tiến trình ----
 static void *listen_main(void *arg) {
     (void)arg; BanProc *p = &sh->proc[ban_slot];
@@ -324,9 +580,43 @@ static void *listen_main(void *arg) {
             ban_on_post(&m);
         }
         for (int i = 0; i < CALLS; i++) { u32 s = C_SENT; if (sh->call[i].to == ban_slot && atomic_compare_exchange_strong(&sh->call[i].state, &s, C_TAKEN)) ban_on_call(i); }
-        lock(); const int w = sh->w, h = sh->h; unlock(); if (w != screen_w || h != screen_h) ban_on_mode(w, h);
+        long wait_ms = 5000;
+        u32 restore = 0;
+        u64 ticket = 0;
+        LaunchNotice notices[NOTICE_CAP];
+        u32 count = 0, lost = 0;
+        lock();
+        const int w = sh->w, h = sh->h;
+        if (base && sh->notice_count) {
+            count = sh->notice_count > NOTICE_CAP ? NOTICE_CAP : sh->notice_count;
+            lost = sh->notice_lost;
+            memcpy(notices, sh->notices, count * sizeof *notices);
+            sh->notice_count = sh->notice_lost = 0;
+            // A console bootstrap may not create its own shared desktop.
+            // In that case a redirected GUI child is itself the host.
+            if (start_info.captured_stderr) count = lost = 0;
+        }
+        if (back.due) {
+            const u64 now = (u64)screen_ms();
+            if (now < back.due) wait_ms = (long)(back.due - now);
+            else {
+                back.due = 0;
+                if (empty_for_return(now)) { restore = back.h; ticket = back.serial; }
+                else forget_launcher();
+            }
+        }
+        unlock();
+        for (u32 i = 0; i < count; ++i) {
+            LaunchNotice *n = &notices[i];
+            fprintf(stderr, "%s child_exit=0x%08x elapsed_ms=%u\n",
+                    n->restore ? "[R315RETURN] restore requested" : "[R315CHILD] foreground launch",
+                    n->code, n->elapsed_ms);
+        }
+        if (lost) fprintf(stderr, "[R315CHILD] dropped=%u\n", lost);
+        if (restore) ban_call(restore, BAN_RETURN, ticket, 0, true, false, NULL, 0);
+        if (w != screen_w || h != screen_h) ban_on_mode(w, h);
         gui_wake_all(); // có thao tác mới, hoặc có trả lời
-        fwait(&p->bell, v, 5000);
+        fwait(&p->bell, v, wait_ms);
         if (atomic_load(&p->bell) == v && gone(atomic_load(&sh->host))) _exit(137); // chủ bị giết ngang: không còn màn hình nào để hiện
     }
     return NULL;
@@ -374,7 +664,8 @@ static void sweep(void) { // dọn những gì tiến trình chết để lại
     const u32 was = sh->active;
     for (int d = 0; d < n; d++) {
         const i32 pid = dead[d].pid; const int slot = owner_slot(pid);
-        for (int i = 0; i < sh->order_n;) if (sh->win[sh->order[i]].w.pid == (u32)pid) drop_at(i); else i++;
+        tray_forget(&sh->tray, (u32)pid, 0);
+        drop_children((u32)pid); for (int i = 0; i < sh->order_n;) if (sh->win[sh->order[i]].w.pid == (u32)pid) drop_at(i); else i++;
         for (int i = 0; i < CALLS; i++) {
             Call *k = &sh->call[i]; const u32 s = atomic_load(&k->state);
             if (s == C_FREE) continue;
@@ -450,6 +741,8 @@ static void init_once(void) {
     ban_slot = s;
     if (host) base = screen_backend;
     screen_backend = &screen_ban;
+    const char *mode = getenv("VIGIL_LAUNCH_RETURN");
+    return_enabled = mode && (screen_top ? !strcmp(mode, "desktop") : !strcmp(mode, "1"));
     ban_on = true;
     if (!run(listen_main, 256 << 10) || (host && !run(host_main, 512 << 10))) { ban_on = false; atomic_store(&sh->proc[s].pid, 0); if (host) screen_backend = base; }
 }
@@ -534,7 +827,7 @@ bool ban_linger(bool cut) {
     if (!ban_on || !base || me != getpid()) return false; // bản fork đang chờ exec không phải chủ
     int n = 0;
     lock();
-    for (int i = 0; i < sh->order_n;) if (sh->win[sh->order[i]].w.pid == (u32)me) drop_at(i); else i++;
+    drop_children((u32)me); for (int i = 0; i < sh->order_n;) if (sh->win[sh->order[i]].w.pid == (u32)me) drop_at(i); else i++;
     unlock();
     for (int i = 0; i < BAN_PROCS; i++) { const i32 p = atomic_load(&sh->proc[i].pid); if (p && p != me && !gone(p)) { n++; if (cut) kill(p, SIGKILL); } }
     for (int i = 0; i < 64; i++) { const i32 p = atomic_load(&kids[i]); if (p && !gone(p)) { n++; if (cut) kill(p, SIGKILL); } } // vừa fork, chưa kịp vào mặt bàn

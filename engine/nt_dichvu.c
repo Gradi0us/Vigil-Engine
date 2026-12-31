@@ -87,17 +87,19 @@ static u32 encode(void *dst, const char *s, bool w, bool multi) {
     }
     return (len + 1) * (w ? 2 : 1);
 }
-enum { AUDIO, INSTALLER, CERTS, EVENTS, BACKENDS, IDLE_MS=30000 };
-static const char *const backend_names[BACKENDS]={"AudioSrv","msiserver","CryptSvc","EventLog"};
+enum { AUDIO, INSTALLER, CERTS, EVENTS, PNP_LOCAL, WMI_LOCAL, DNS_LOCAL, NSI_LOCAL, BACKENDS, IDLE_MS=30000 };
+static const char *const backend_names[BACKENDS]={"AudioSrv","msiserver","CryptSvc","EventLog","PlugPlay","Winmgmt","Dnscache","nsi"};
 static _Atomic i64 *active_until;
 #ifdef VIGIL_SVC_BACKENDS
 extern const Api api_snd[],api_net[];
 extern Api api_nhan2[] __attribute__((weak));
 static pthread_once_t backend_once=PTHREAD_ONCE_INIT;
 static bool available[BACKENDS];
+extern int vigil_wmi_linked(void) __attribute__((weak));
 static void detect_backends(void) {
-    const Api *tables[]={api_snd,api_nhan2,api_net,api_core};
-    const char *functions[]={"waveOutOpen","MsiInstallProductW","CertOpenStore","ReportEventW"};
+    available[WMI_LOCAL]=vigil_wmi_linked && vigil_wmi_linked();
+    const Api *tables[]={api_snd,api_nhan2,api_net,api_core,api_nhan2,NULL,api_net,api_net};
+    const char *functions[]={"waveOutOpen","MsiInstallProductW","CertOpenStore","ReportEventW","SetupDiGetClassDevsW",NULL,"DnsQuery_W","GetAdaptersAddresses"};
     for (int i=0;i<BACKENDS;i++) {
         for (const Api *a=tables[i];a && a->name;a++) if (a->fn && !strcmp(a->name,functions[i])) {
             available[i]=true;
@@ -155,7 +157,7 @@ static u32 number(const char *name, const char *field) {
 }
 static void putnum(const char *name, const char *field, u32 n) { svc_write(name, field, 4, &n, 4); }
 static char *readstr(const char *name, const char *field, const char *fallback) {
-    bool multi = !strcmp(field, "DependOnService");
+    bool multi = !strcmp(field, "DependOnService") || !strcmp(field, "RequiredPrivileges");
     if (backend(name)>=0) return multi ? calloc(2,1) : strdup(fallback);
     void *v = svc_read(name, field, multi ? 7 : 1, NULL);
     char *s = text(v, true, multi);
@@ -189,7 +191,9 @@ typedef struct {
     u32 failures,reported;
 } Slot;
 static Slot *slots;
-static char directory[PATH_MAX-300], filename[PATH_MAX];
+extern const char *vg_rpc_session(void);
+static const char *directory;
+static char filename[PATH_MAX];
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 static pthread_once_t trigger_once=PTHREAD_ONCE_INIT;
 static void init_triggers(void);
@@ -198,15 +202,9 @@ static bool lock_byte(int fd, int type, int index) {
     return fcntl(fd, F_OFD_SETLK, &l) == 0;
 }
 static void init(void) {
-    struct stat st = {0};
-    const char *run = getenv("VIGIL_RUN");
-    if (run && *run) snprintf(directory, sizeof directory, "%s", run);
-    else if (!access("/tmp", W_OK | X_OK)) {
-        stat(vg_root, &st);
-        snprintf(directory, sizeof directory, "/tmp/vigil-%u-%llx.%llx", getuid(),
-                 (unsigned long long)st.st_dev, (unsigned long long)st.st_ino);
-    } else snprintf(directory, sizeof directory, "%s.run", vg_root);
-    if (lstat(directory, &st) || !S_ISDIR(st.st_mode) || st.st_uid != getuid()) return;
+    struct stat st;
+    directory = vg_rpc_session();
+    if (!directory || lstat(directory, &st) || !S_ISDIR(st.st_mode) || st.st_uid != getuid()) return;
     snprintf(filename, sizeof filename, "%s/services-v3", directory);
     int fd = open(filename, O_RDWR|O_CREAT|O_NOFOLLOW|O_CLOEXEC, 0600);
     if (fd < 0) return;
@@ -274,7 +272,12 @@ static void touch_backend(int id) {
     i64 at=now();
     if (atomic_exchange(active_until+id,at+IDLE_MS)<=at) changed();
 }
+void svc_wmi_activity(void);
+void svc_wmi_activity(void) { touch_backend(WMI_LOCAL); }
 #define SERVICE_APIS(X) \
+    X("dnsapi",DnsQuery_A,DNS_LOCAL) X("dnsapi",DnsQuery_W,DNS_LOCAL) X("dnsapi",DnsFlushResolverCache,DNS_LOCAL) \
+    X("iphlpapi",GetAdaptersAddresses,NSI_LOCAL) X("iphlpapi",GetIfTable,NSI_LOCAL) \
+    X("setupapi",SetupDiGetClassDevsA,PNP_LOCAL) X("setupapi",SetupDiGetClassDevsW,PNP_LOCAL) \
     X("winmm",waveOutOpen,AUDIO) X("winmm",waveOutWrite,AUDIO) \
     X("winmm",waveInOpen,AUDIO) X("dsound",DirectSoundCreate,AUDIO) \
     X("dsound",DirectSoundCreate8,AUDIO) \
@@ -288,13 +291,13 @@ static void touch_backend(int id) {
 #define BIND(lib,n,id) \
     static _Atomic(ApiFn) real_##n; \
     static u64 call_##n(Cpu *c) { \
-        if (id!=EVENTS) touch_backend(id); \
+        if (id!=EVENTS && id!=PNP_LOCAL) touch_backend(id); \
         u64 result=atomic_load(&real_##n)(c); \
         if (id==EVENTS && result) { \
             pthread_once(&once,init); \
             if (!slots || !journal(c,#n[sizeof(#n)-2]=='W')) return fail(c,29); \
         } \
-        if (id!=EVENTS || result) touch_backend(id); \
+        if (id==PNP_LOCAL ? (result && result!=~0ull) : (id!=EVENTS || result)) touch_backend(id); \
         return result; \
     }
 SERVICE_APIS(BIND)
@@ -307,8 +310,8 @@ static u64 register_provider(Cpu *c) {
 }
 extern u64 native_stub(const char *,const char *,ApiFn);
 u64 svc_native_stub(const char *dll,const char *name,ApiFn fn) {
-    if (fn && dll && name && (!strcmp(dll,"winmm") || !strcmp(dll,"dsound") ||
-        !strcmp(dll,"msi") || !strcmp(dll,"crypt32") || !strcmp(dll,"advapi32"))) {
+    if (fn && dll && name && (!strcmp(dll,"setupapi") || !strcmp(dll,"winmm") || !strcmp(dll,"dsound") ||
+        !strcmp(dll,"dnsapi") || !strcmp(dll,"iphlpapi") || !strcmp(dll,"msi") || !strcmp(dll,"crypt32") || !strcmp(dll,"advapi32"))) {
         if (!strcmp(name,"EventRegister") && !strcmp(dll,"advapi32")) {
             atomic_store(&real_register,fn);
             return native_stub(dll,name,register_provider);
@@ -475,7 +478,8 @@ AW(OpenSCManager) {
     if (m && !strncmp(m,"\\\\",2)) m += 2;
     if (m && *m && strcmp(m,".") && svc_compare(m,"VIGIL") && svc_compare(m,"localhost")) return fail(c,1722);
     if ((arg(c,0) && !machine) || (arg(c,1) && !db)) return fail(c,87);
-    if (db && *db && svc_compare(db,"ServicesActive")) return fail(c,1065);
+    if (db && !svc_compare(db,"ServicesFailed")) return fail(c,1065); // ERROR_DATABASE_DOES_NOT_EXIST
+    if (db && svc_compare(db,"ServicesActive")) return fail(c,123);
     pthread_once(&trigger_once,init_triggers);
     return make_handle(c,NULL,U32(2));
 }
@@ -517,7 +521,9 @@ static bool valid(const char *name) {
 AW(OpenService) {
     REQUIRE(0,CONNECT);
     STRING(name,text(P(void,1),w,false));
-    if (!valid(name)) return fail(c,123);
+    if (!name || !*name) return fail(c,123);
+    if (a2w(name,-1,NULL,0)>256) return fail(c,1783); // RPC_X_BAD_STUB_DATA
+    if (strpbrk(name,"/\\")) return fail(c,123);
     GUARD;
     Slot *s = lookup(name,guard,false);
     if (s && s->deleted) return fail(c,1072);
@@ -552,11 +558,22 @@ static u64 translate(Cpu *c, bool w, bool key) {
     if (!input || !len) return fail(c,87);
     GUARD;
     STRING(out,resolve(input,key,NULL));
-    if (!out) return fail(c,1060);
-    u32 cap = *len, need = encode(NULL,out,w,false)/(w ? 2 : 1);
-    if (!arg(c,2) || cap < need) { *len = need; return fail(c,122); }
-    encode(P(void,2),out,w,false);
-    *len = need-1;
+    // The SCM stubs size the retry in UTF-16 units (twice that for A).
+    // A successful ANSI call preserves the input capacity. Windows also
+    // clears the first character on failure if the stub uses the caller buffer.
+    u32 cap = *len, unit = w ? 2 : 1;
+    void *dst = P(void,2);
+    if (!out || !dst || cap < unit || cap < encode(NULL,out,w,false)/unit) {
+        if (dst && cap >= unit) memset(dst,0,unit);
+        if (!out) {
+            if (!dst || cap < unit) *len = unit;
+            return fail(c,1060);
+        }
+        *len = (encode(NULL,out,true,false)-2)/unit;
+        return fail(c,122);
+    }
+    u32 written = encode(dst,out,w,false);
+    if (w) *len = written/2-1;
     return 1;
 }
 AW(GetServiceKeyName) { return translate(c,w,true); }
@@ -629,6 +646,12 @@ typedef struct { u8 *base; u32 cap,used; bool wide; } Buffer;
 static void *append(Buffer *b, const char *s, bool multi) {
     if (!s) { b->base=NULL; return NULL; }
     u32 n = encode(NULL,s,b->wide,multi);
+    // SCM sizes ANSI replies before converting the UTF-16 payload in place.
+    // The local ANSI encoding is UTF-8, which can also be larger.
+    if (!b->wide) {
+        u32 wide = encode(NULL,s,true,multi);
+        if (wide>n) n=wide;
+    }
     void *p = b->base && b->used+n <= b->cap ? b->base+b->used : NULL;
     if (p) encode(p,s,b->wide,multi);
     b->used += n;
@@ -648,6 +671,11 @@ static void *ptr_at(const void *p, unsigned i) {
     return (void *)value;
 }
 static void store_ptr(void *dst,void *value) { memcpy(dst,&value,wow_on ? 4 : 8); }
+static void *config_string(Buffer *b,const char *s,bool multi) {
+    u32 mask=wow_on ? 3 : 7;
+    b->used=(b->used+mask)&~mask;
+    return append(b,s,multi);
+}
 AW(QueryServiceConfig) {
     REQUIRE(1,QUERY_CONFIG);
     GUARD;
@@ -660,11 +688,12 @@ AW(QueryServiceConfig) {
     STRING(deps,readstr(n,"DependOnService",""));
     STRING(account,readstr(n,"ObjectName","LocalSystem"));
     STRING(display,readstr(n,"DisplayName",n));
-    q.image = append(&b,image,false);
-    q.group = append(&b,group,false);
-    q.deps = append(&b,deps,true);
-    q.account = append(&b,account,false);
-    q.display = append(&b,display,false);
+    if (!image || !group || !deps || !account || !display) return fail(c,8);
+    q.image = config_string(&b,image,false);
+    q.group = config_string(&b,group,false);
+    q.deps = config_string(&b,deps,true);
+    q.account = config_string(&b,account,false);
+    q.display = config_string(&b,display,false);
     if (!finish(c,&b,P(u32,3))) return 0;
     if (wow_on) {
         u32 x[]={q.type,q.start,q.error,(u32)(u64)q.image,(u32)(u64)q.group,q.tag,
@@ -772,6 +801,7 @@ static const char *option_key(u32 level) {
     switch (level) {
     case 3: return "DelayedAutoStart";
     case 4: return "FailureActionsOnNonCrashFailures";
+    case 5: return "ServiceSidType";
     case 7: return "PreshutdownTimeout";
     default: return NULL;
     }
@@ -788,7 +818,8 @@ AW(ChangeServiceConfig2) {
     if (key) {
         u32 value;
         memcpy(&value,P(void,2),4);
-        putnum(name,key,U32(1)==7 ? value : !!value);
+        if (U32(1)==5 && value!=0 && value!=1 && value!=3) return fail(c,87);
+        putnum(name,key,U32(1)<=4 ? !!value : value);
         return 1;
     }
     if (U32(1)==1) {
@@ -840,7 +871,21 @@ AW(QueryServiceConfig2) {
     const char *name = h->slot->name;
     Buffer b = { P(u8,2),U32(3),wow_on ? 4 : 8,w };
     if (U32(1)==8) return w ? query_triggers(c,name,&b) : fail(c,124);
-    const char *key=option_key(U32(1));
+    // Query only. Never grant privileges or change protection settings here.
+    if (U32(1)==6) { // SERVICE_REQUIRED_PRIVILEGES_INFO, optional MULTI_SZ
+        STRING(privs,readstr(name,"RequiredPrivileges",""));
+        if (!privs) return fail(c,8);
+        if (*privs && temporary(b.base)) return fail(c,unsupported("WOW RequiredPrivileges",50));
+        void *list = *privs ? append(&b,privs,true) : NULL;
+        if (!finish(c,&b,P(u32,4))) return 0;
+        store_ptr(b.base,list);
+        return 1;
+    }
+    if (U32(1)==9) { // Preferred NUMA node unavailable on this backend.
+        if (arg(c,4)) *P(u32,4)=0;
+        return fail(c,87);
+    }
+    const char *key=U32(1)==12 ? "LaunchProtected" : option_key(U32(1));
     if (key) {
         b.used=4;
         if (!finish(c,&b,P(u32,4))) return 0;
@@ -912,24 +957,38 @@ static bool needed(const char *name) {
     return false;
 }
 static u64 enumerate(Cpu *c, bool w, bool ex, bool dependent) {
-    REQUIRE(dependent,dependent ? ENUM_DEPENDENTS : ENUM_SERVICES);
     int i = dependent ? 2 : ex ? 4 : 3;
     u32 type = dependent ? ~0u : U32(i-2), state = U32(i-1);
     u8 *base = P(u8,i);
     u32 cap = base ? U32(i+1) : 0, *bytes = P(u32,i+2), *count = P(u32,i+3);
     u32 *resume = dependent ? NULL : P(u32,i+4);
     if (ex && U32(1)) return fail(c,124);
-    if (!bytes || !count || !state || state>3 || !type) return fail(c,87);
+    if (!bytes || !count) return fail(c,87);
+    u32 first=resume ? *resume : 0;
+    // Windows validates the resume cursor before initializing RPC outputs.
+    if (first>262144) return fail(c,1783);
+    *bytes = *count = 0;
+    REQUIRE(dependent,dependent ? ENUM_DEPENDENTS : ENUM_SERVICES);
+    if (!state || state>3 || !type || (!dependent && (type & ~0x3ffu))) return fail(c,87);
     STRING(group,ex ? text(P(void,i+5),w,false) : NULL);
+    if (ex && arg(c,i+5) && !group) return fail(c,87);
+    bool known=!group || !*group;
     GUARD;
     STRING(names,all_names());
     if (!names) return fail(c,8);
     if (temporary(base)) return fail(c,unsupported("WOW EnumServicesStatus",50));
-    u32 index=0, first=resume ? *resume : 0, stride=wow_on ? (ex ? 44 : 36) : (ex ? 56 : 48);
-    *bytes = *count = 0;
-    if (resume) *resume=0;
+    u32 index=0, stride=wow_on ? (ex ? 44 : 36) : (ex ? 56 : 48);
+    cap &= ~1u;
     EACH(n,names) {
-        if (index++ < first) continue;
+        index++;
+        if (index<=first && known) continue;
+        if (group) {
+            STRING(g,readstr(n,"Group",""));
+            if (!g) return fail(c,8);
+            if (svc_compare(group,g)) continue;
+            known=true;
+            if (index<=first) continue;
+        }
         Slot *s = lookup(n,guard,false);
         Status st = s ? s->status : (Status){ .type=number(n,"Type"), .state=STOPPED };
         int id=backend(n);
@@ -937,14 +996,13 @@ static u64 enumerate(Cpu *c, bool w, bool ex, bool dependent) {
         st = shown(st);
         if (!(st.type&type) || !(state & (st.state==STOPPED ? 2 : 1))) continue;
         if (dependent && !depends(n,h->slot->name)) continue;
-        if (group) {
-            STRING(g,readstr(n,"Group",""));
-            if (svc_compare(group,g)) continue;
-        }
         STRING(display,readstr(n,"DisplayName",n));
-        u32 size = encode(NULL,n,w,false)+encode(NULL,display,w,false);
+        if (!display) return fail(c,8);
+        Buffer measure = { NULL,0,0,w };
+        append(&measure,n,false);
+        append(&measure,display,false);
+        u32 size = (measure.used+1)&~1u;
         if (*bytes || stride*(*count+1)+size > cap) {
-            if (!*bytes && resume) *resume=index-1;
             *bytes += stride+size;
             continue;
         }
@@ -957,7 +1015,10 @@ static u64 enumerate(Cpu *c, bool w, bool ex, bool dependent) {
         store_ptr(entry,pair[0]);
         store_ptr(entry+(wow_on ? 4 : 8),pair[1]);
         memcpy(entry+(wow_on ? 8 : 16),&st,ex ? 36 : 28);
+        if (resume) *resume=index;
     }
+    if (!known) return fail(c,1060);
+    if (!*bytes && *count && resume) *resume=0;
     return *bytes ? fail(c,234) : 1;
 }
 AW(EnumServicesStatus) { return enumerate(c,w,false,false); }
@@ -1021,6 +1082,11 @@ static u32 start(Cpu *c, const char *name, Parent *path, bool w, i64 until, bool
         refresh(s);
         changed();
         return 0;
+    }
+    // Count actual SCM driver requests, including failed attempts, not device opens.
+    if (type & 3) {
+        opt_count(OPT_DRIVER, 0);
+        log_api("SCM driver start requested, type=%u enabled=%d", (unsigned)type, opt_on(OPT_DRIVER));
     }
     if (type & 3 && !opt_on(OPT_DRIVER)) return unsupported("driver nhân",50);
     if (s && s->status.pid) return path && s->status.state==RUNNING ? 0 : 1056;
@@ -1102,8 +1168,9 @@ static void recover(void *argp) {
     if (rc || atomic_load(&exiting)) return;
     int fd AUTO(leave)=enter(now()+5000);
     Slot *s=job->slot;
-    if (fd<0 || s->inode!=job->inode || s->deleted) return;
+    if (fd<0 || s->inode!=job->inode) return;
     if (s->status.pid) stopped(s,1067);
+    if (s->deleted) { reap(s,fd); return; }
     if (s->reported && (!s->status.error || !number(s->name,"FailureActionsOnNonCrashFailures"))) return;
     FailureDisk *f AUTO(release)=failure_read(s->name);
     if (!f || !f->count) return;
@@ -1137,11 +1204,9 @@ static void recover(void *argp) {
     }
 }
 static void monitor_failure(Slot *s,u64 handle) {
-    FailureDisk *f AUTO(release)=failure_read(s->name);
-    if (!f || !f->count || !s->inode) return;
-    bool restart=false;
-    for (u32 i=0;i<f->count;i++) if (*((u8 *)f+f->actions+8*i)==1) restart=true;
-    if (!restart) return;
+    // Unexpected exits must wake StartService, ControlService and subscribers
+    // even when the service has no configured recovery actions.
+    if (!s->inode) return;
     Recovery *job=malloc(sizeof *job);
     if (job) {
         *job=(Recovery){s,handle_get(handle,OBJ_EVENT),s->inode};
@@ -1149,7 +1214,7 @@ static void monitor_failure(Slot *s,u64 handle) {
         obj_put(job->process);
         free(job);
     }
-    unsupported("SC_ACTION_RESTART",8);
+    unsupported("service process monitor",8);
 }
 AW(StartService) {
     REQUIRE(1,START);

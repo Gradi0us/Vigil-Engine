@@ -2,6 +2,8 @@
 #define _GNU_SOURCE
 #define GUI_INTERNAL
 #include "nt_ext.h"
+#include "vg_cpu_profile.h"
+#include "gpu_profile.h"
 #include "screen.h"
 #include <strings.h>
 #include <unistd.h>
@@ -70,7 +72,10 @@ F(SHDefExtractIconA) { return def_icon(c, false); }
 F(SHGetImageList) { if (P(u64, 2)) *P(u64, 2) = 0; return HR(HR_NOITF); }
 F(SHChangeNotifyRegister) { static _Atomic u32 n; return atomic_fetch_add(&n, 1) + 1; } // không bao giờ có tin báo, nhưng đăng ký được
 F(SHChangeNotifyDeregister) { return 1; }
-F(Shell_NotifyIconGetRect) { return HR(HR_FAIL); }
+F(Shell_NotifyIconGetRect) {
+    if (!arg(c,0) || !arg(c,1)) return HR(0x80070057);
+    return ban_icon_rect(P(void,0), P(void,1)) ? 0 : HR(HR_FAIL);
+}
 F(ShellAboutW) { return WINCALL("user32", "MessageBoxW", arg(c, 0), arg(c, 2), arg(c, 1), 0x40), 1; }
 F(ShellAboutA) { return WINCALL("user32", "MessageBoxA", arg(c, 0), arg(c, 2), arg(c, 1), 0x40), 1; }
 F(SHFreeNameMappings) { return 0; }
@@ -103,25 +108,107 @@ u32 shell_item_new(const char *path, void **o); u32 shell_items_new(char **path,
 u32 shell_item_new(const char *path, void **o) { Item *t = NULL; const u32 r = item_new(path, &t); *o = t; return r; }
 u32 shell_items_new(char **path, int n, void **o) { Items *t = NULL; const u32 r = items_new(path, n, &t); *o = t; return r; }
 const char *shell_item_path(void *item) { return ((Item *)item)->path; }
-typedef struct { u64 vt; _Atomic u32 ref; bool save; u32 opt, type; u16 *title, *name, *ext, *dir, *filter; char **got; int n; } Dialog;
+typedef struct DialogSink { struct DialogSink *next; void *client; u32 cookie; } DialogSink;
+typedef struct {
+    u64 vt; _Atomic u32 ref;
+    bool save; u32 opt,type;
+    u16 *title,*name,*ext,*dir,*filter; char **got; int n;
+    DialogSink *events;
+    u32 sequence;
+} Dialog;
+static void fd_dispose_events(Dialog *d) {
+    while (d->events) {
+        DialogSink *ev=d->events;
+        d->events=ev->next;
+        invoke(ev->client,2,0,NULL);
+        free(ev);
+    }
+}
+// A shell dialog lives on its owning STA. Sinks may unadvise themselves,
+// unadvise a neighbour or subscribe again inside OnFileOk. Never keep a
+// list cursor across a guest call or notify new subscriptions retroactively.
+static u32 fd_notify(Dialog *d,int slot) {
+    u32 until=d->sequence,after=0;
+    while (after<until) {
+        DialogSink *ev=d->events;
+        while (ev && ev->cookie<=after) ev=ev->next;
+        if (!ev || ev->cookie>until) break;
+        void *client=ev->client;
+        after=ev->cookie;
+        invoke(client,1,0,NULL);
+        u32 hr=invoke(client,slot,1,(u64[]){(u64)d});
+        invoke(client,2,0,NULL);
+        if (getenv("VIGIL_HISTORY") && slot==3)
+            fprintf(stderr,"[R315DLG] event=FileOk items=%d hr=%08x\n",d->n,hr);
+        if (slot==3 && (hr==1 || (hr&0x80000000u))) return hr;
+    }
+    return 0;
+}
 static void dlg_wipe(Dialog *t) { for (int i = 0; i < t->n; i++) free(t->got[i]); free(t->got); t->got = NULL; t->n = 0; }
 static const Guid IID_ModalWindow = { 0xb4db1657, 0x70d7, 0x485e, { 0x8e, 0x3e, 0x6f, 0xcb, 0x5a, 0x5c, 0x18, 0x02 } }, IID_FileDialog = { 0x42f85136, 0xdb7e, 0x439c, { 0x85, 0xf1, 0xe4, 0x07, 0x5d, 0x13, 0x5f, 0xc8 } }, IID_OpenDialog = { 0xd57c7288, 0xd4ad, 0x4768, { 0xbe, 0x02, 0x9d, 0x96, 0x95, 0x32, 0xd9, 0x60 } }, IID_SaveDialog = { 0x84bccd23, 0x5fde, 0x4cdb, { 0xae, 0xa4, 0xaf, 0x64, 0xb8, 0x3d, 0x78, 0xab } };
-COMMON(Dialog, fd, guid_eq(g, &IID_ModalWindow) || guid_eq(g, &IID_FileDialog) || guid_eq(g, P(Dialog, 0)->save ? &IID_SaveDialog : &IID_OpenDialog), dlg_wipe(t); free(t->title); free(t->name); free(t->ext); free(t->dir); free(t->filter))
+COMMON(Dialog, fd, guid_eq(g, &IID_ModalWindow) || guid_eq(g, &IID_FileDialog) || guid_eq(g, P(Dialog, 0)->save ? &IID_SaveDialog : &IID_OpenDialog), fd_dispose_events(t); dlg_wipe(t); free(t->title); free(t->name); free(t->ext); free(t->dir); free(t->filter))
 static void keep(u16 **d, const u16 *s) { free(*d); *d = s ? wdup(s) : NULL; }
 F(fd_show) { // qua GetOpenFileNameW, GetSaveFileNameW
+retry_pick: ;
     Dialog *t = P(Dialog, 0); dlg_wipe(t); struct { u32 size, pad; u64 owner, inst, filter, custom; u32 ncustom, index; u64 file; u32 nfile, pad2; u64 title; u32 ntitle, pad3; u64 dir, cap; u32 flags; u16 off, ext_at; u64 ext, data, hook, tmpl, r; u32 r2, more; } o = { .size = 152 }; const u32 cap = 32768; u16 *b = calloc(cap, 2); if (!b) return HR(HR_MEM);
     if (t->name) memcpy(b, t->name, MIN(wlen(t->name), (size_t)cap - 1) * 2);
     o.owner = arg(c, 1); o.filter = (u64)t->filter; o.index = t->type ? t->type : 1; o.file = (u64)b; o.nfile = cap; o.dir = (u64)t->dir; o.cap = (u64)t->title; o.ext = (u64)t->ext; o.flags = 0x80000 | (t->opt & 2 ? 2 : 0) | (t->opt & 0x200 ? 0x200 : 0) | (t->opt & 0x1000 ? 0x1000 : 0) | (t->opt & 0x800 ? 0x800 : 0) | 8;
-    const u64 r = WINCALL("comdlg32", t->save ? "GetSaveFileNameW" : "GetOpenFileNameW", (u64)&o); if (!r) { free(b); return 0x800704c7u; } // người dùng bỏ
+    bool folders = !t->save && (t->opt & 0x20u); // FOS_PICKFOLDERS
+    const u64 r = folders ? gui_pick_folder(&o) :
+        WINCALL("comdlg32", t->save ? "GetSaveFileNameW" : "GetOpenFileNameW", (u64)&o);
+    if (!r) { free(b); return 0x800704c7u; }
     t->type = o.index; char dir[4096]; w2a(b, -1, dir, sizeof dir); const u16 *p = b + wlen(b) + 1; t->got = calloc(1024, 8); if (!t->got) { free(b); return HR(HR_MEM); }
     if (!(o.flags & 0x200) || !*p) t->got[t->n++] = strdup(dir); else for (; *p && t->n < 1024; p += wlen(p) + 1) { char f[2048], full[6200]; w2a(p, -1, f, sizeof f); snprintf(full, sizeof full, "%s\\%s", dir, f); t->got[t->n++] = strdup(full); }
-    free(b); return 0;
+    free(b);
+    if (!t->n || !t->got[0]) { dlg_wipe(t); return HR(HR_MEM); }
+    if (folders) {
+        u16 *selected=task_w(t->got[0]);
+        if (selected) { keep(&t->dir,selected); proc_free(selected); }
+    }
+    if (getenv("VIGIL_HISTORY"))
+        fprintf(stderr,"[R315DLG] chosen=%s items=%d sink=%d\n",folders?"folder":"file",t->n,t->events!=NULL);
+    if (folders) fd_notify(t,5); // OnFolderChange
+    fd_notify(t,6);             // OnSelectionChange
+    u32 status=fd_notify(t,3);  // OnFileOk, GetResults is valid inside this callback
+    if (status==1) goto retry_pick;
+    if (status&0x80000000u) { dlg_wipe(t); return status; }
+    return 0;
 }
 F(fd_types) { Dialog *t = P(Dialog, 0); const struct { const u16 *name, *spec; } *k = P(void, 2); size_t n = 1; if (U32(1) && !k) return HR(HR_ARG); for (u32 i = 0; i < U32(1); i++) n += wlen(k[i].name) + wlen(k[i].spec) + 2; u16 *b = calloc(n + 1, 2), *q = b; if (!b) return HR(HR_MEM); for (u32 i = 0; i < U32(1); i++) { memcpy(q, k[i].name, wlen(k[i].name) * 2); q += wlen(k[i].name) + 1; memcpy(q, k[i].spec, wlen(k[i].spec) * 2); q += wlen(k[i].spec) + 1; } free(t->filter); t->filter = b; return 0; }
 F(fd_settype) { P(Dialog, 0)->type = U32(1); return 0; }
 F(fd_gettype) { if (!arg(c, 1)) return HR(HR_POINTER); *P(u32, 1) = P(Dialog, 0)->type; return 0; }
 F(fd_ok) { return 0; }
-F(fd_advise) { if (P(u32, 2)) *P(u32, 2) = 1; return 0; }
+F(fd_advise) {
+    Dialog *d=P(Dialog,0);
+    void *client=P(void,1);
+    u32 *cookie=P(u32,2);
+    if (!cookie) return HR(HR_POINTER);
+    *cookie=0;
+    if (!client) return HR(HR_ARG);
+    if (d->sequence==UINT32_MAX) return HR(HR_MEM);
+    DialogSink *ev=calloc(1,sizeof *ev);
+    if (!ev) return HR(HR_MEM);
+    invoke(client,1,0,NULL);
+    ev->client=client;
+    ev->cookie=++d->sequence;
+    DialogSink **link=&d->events;
+    while (*link) link=&(*link)->next;
+    *link=ev;
+    *cookie=ev->cookie;
+    return 0;
+}
+F(fd_unadvise) {
+    Dialog *d=P(Dialog,0);
+    for (DialogSink **link=&d->events;*link;link=&(*link)->next) {
+        DialogSink *ev=*link;
+        if (ev->cookie!=U32(1)) continue;
+        *link=ev->next;
+        invoke(ev->client,2,0,NULL);
+        free(ev);
+        return 0;
+    }
+    return HR(HR_ARG);
+}
 F(fd_setopt) { P(Dialog, 0)->opt = U32(1); return 0; }
 F(fd_getopt) { if (!arg(c, 1)) return HR(HR_POINTER); *P(u32, 1) = P(Dialog, 0)->opt; return 0; }
 F(fd_folder) { u64 w = 0; const u64 a[2] = { 0x80058000, (u64)&w }; if (arg(c, 1) && !invoke(P(void, 1), 5, 2, a) && w) { keep(&P(Dialog, 0)->dir, (u16 *)w); proc_free((void *)w); } return 0; }
@@ -133,7 +220,7 @@ F(fd_ext) { keep(&P(Dialog, 0)->ext, P(u16, 1)); return 0; }
 F(fd_result) { const Dialog *t = P(Dialog, 0); if (!arg(c, 1)) return HR(HR_POINTER); *P(u64, 1) = 0; return t->n ? item_new(t->got[0], P(Item *, 1)) : 0x8000ffffu; }
 F(fd_results) { const Dialog *t = P(Dialog, 0); if (!arg(c, 1)) return HR(HR_POINTER); *P(u64, 1) = 0; if (t->save) return HR(HR_NOTIMPL); return t->n ? items_new(t->got, t->n, P(Items *, 1)) : 0x8000ffffu; }
 static u32 dialog_make(bool save, const Guid *iid, void **out) {
-    static const ApiFn fn[] = { f_fd_qi, f_fd_add, f_fd_rel, f_fd_show, f_fd_types, f_fd_settype, f_fd_gettype, f_fd_advise, f_fd_ok, f_fd_setopt, f_fd_getopt, f_fd_folder, f_fd_folder, f_fd_getfolder, f_fd_getfolder, f_fd_setname, f_fd_getname, f_fd_title, f_fd_ok, f_fd_ok, f_fd_result, f_fd_ok, f_fd_ext, f_fd_ok, f_fd_ok, f_fd_ok, f_fd_ok, f_fd_results, f_fd_results, f_fd_ok, NULL, NULL };
+    static const ApiFn fn[] = { f_fd_qi, f_fd_add, f_fd_rel, f_fd_show, f_fd_types, f_fd_settype, f_fd_gettype, f_fd_advise, f_fd_unadvise, f_fd_setopt, f_fd_getopt, f_fd_folder, f_fd_folder, f_fd_getfolder, f_fd_result, f_fd_setname, f_fd_getname, f_fd_title, f_fd_ok, f_fd_ok, f_fd_result, f_fd_ok, f_fd_ext, f_fd_ok, f_fd_ok, f_fd_ok, f_fd_ok, f_fd_results, f_fd_results, f_fd_ok, NULL, NULL };
     Dialog *t = calloc(1, sizeof *t); if (!t) return HR(HR_MEM); t->vt = com_vtable(save ? "IFileSaveDialog" : "IFileOpenDialog", fn, 32); atomic_init(&t->ref, 1); t->save = save; t->opt = save ? 0x80a : 0x1808; const u64 a[2] = { (u64)iid, (u64)out }; const u32 r = invoke(t, 0, 2, a); invoke(t, 2, 0, NULL); return r;
 }
 static u32 open_make(const Guid *iid, void **out) { return dialog_make(false, iid, out); }
@@ -162,9 +249,9 @@ F(wo_get) { // Get(tên, cờ, VARIANT*, kiểu*, nguồn*)
 #define IS(x) (!strcasecmp(n, x))
     if (IS("__CLASS")) s = t->cls >= 0 ? wmi_name[t->cls] : ""; else if (IS("Status")) s = "OK";
     else switch (t->cls) {
-    case 0: if (IS("Name") || IS("Caption") || IS("Description") || IS("VideoProcessor")) s = "Vigil Graphics Adapter"; else if (IS("DriverVersion")) s = "31.0.15.5222"; else if (IS("DriverDate")) s = "20240611000000.******+***"; else if (IS("AdapterCompatibility")) s = "Vigil"; else if (IS("DeviceID")) s = "VideoController1"; else if (IS("PNPDeviceID")) s = "PCI\\VEN_1AF4&DEV_1050"; else if (IS("AdapterRAM")) num = ms.phys / 2 > 0xfff00000u ? 0xfff00000ll : (i64)(ms.phys / 2); else if (IS("CurrentHorizontalResolution")) num = (i64)WINCALL("user32", "GetSystemMetrics", 0); else if (IS("CurrentVerticalResolution")) num = (i64)WINCALL("user32", "GetSystemMetrics", 1); else if (IS("CurrentRefreshRate")) num = 60; else if (IS("CurrentBitsPerPixel")) num = 32; else if (IS("Availability")) num = 3; break;
-    case 1: if (IS("Name") || IS("Caption") || IS("Description")) { u16 w[64] = { 0 }; u32 k = 126; WINCALL("advapi32", "RegGetValueW", 0x80000002u, (u64)u"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", (u64)u"ProcessorNameString", 2, 0, (u64)w, (u64)&k); w2a(w, -1, tmp, sizeof tmp); s = *tmp ? tmp : "Vigil Virtual CPU"; } else if (IS("Manufacturer")) s = "GenuineIntel"; else if (IS("ProcessorId")) s = "0000000000000000"; else if (IS("DeviceID")) s = "CPU0"; else if (IS("NumberOfCores") || IS("NumberOfLogicalProcessors") || IS("NumberOfEnabledCore")) num = cpus; else if (IS("MaxClockSpeed") || IS("CurrentClockSpeed")) num = 2400; else if (IS("Architecture")) num = 9; else if (IS("AddressWidth") || IS("DataWidth")) num = 64; break;
-    case 2: if (IS("Name") || IS("Caption")) s = "Microsoft Windows 10 Pro"; else if (IS("Version")) s = "10.0.19045"; else if (IS("BuildNumber")) s = "19045"; else if (IS("OSArchitecture")) s = "64-bit"; else if (IS("TotalVisibleMemorySize")) snprintf(tmp, sizeof tmp, "%llu", (unsigned long long)(ms.phys >> 10)), s = tmp; else if (IS("FreePhysicalMemory")) snprintf(tmp, sizeof tmp, "%llu", (unsigned long long)(ms.availp >> 10)), s = tmp; else if (IS("OSLanguage")) num = 1033; else if (IS("ProductType")) num = 1; else if (IS("ServicePackMajorVersion")) num = 0; break;
+    case 0: { const VigilGpuProfile *gpu = vigil_gpu_profile(); if (IS("Name") || IS("Caption") || IS("Description") || IS("VideoProcessor")) s = gpu->name; else if (IS("DriverVersion")) s = VIGIL_DISPLAY_VERSION; else if (IS("AdapterCompatibility")) s = gpu->provider; else if (IS("DeviceID")) s = "VideoController1"; else if (IS("PNPDeviceID")) s = gpu->instance; else if (IS("AdapterRAM")) num = gpu->vram > 0xfff00000u ? 0xfff00000ll : (i64)(gpu->vram); else if (IS("CurrentHorizontalResolution")) num = (i64)WINCALL("user32", "GetSystemMetrics", 0); else if (IS("CurrentVerticalResolution")) num = (i64)WINCALL("user32", "GetSystemMetrics", 1); else if (IS("CurrentRefreshRate")) num = 60; else if (IS("CurrentBitsPerPixel")) num = 32; else if (IS("Availability")) num = 3; break; }
+    case 1: if (IS("Name") || IS("Caption") || IS("Description")) s = VG_CPU_BRAND; else if (IS("Manufacturer")) s = VG_CPU_VENDOR; else if (IS("ProcessorId")) { snprintf(tmp, sizeof tmp, "%08X%08X", vg_cpu_features(), vg_cpu_signature()); s = tmp; } else if (IS("DeviceID")) s = "CPU0"; else if (IS("NumberOfCores") || IS("NumberOfLogicalProcessors") || IS("NumberOfEnabledCore")) num = cpus; else if (IS("MaxClockSpeed") || IS("CurrentClockSpeed")) num = VG_CPU_MHZ; else if (IS("Architecture")) num = 9; else if (IS("AddressWidth") || IS("DataWidth")) num = 64; break;
+    case 2: if (IS("Name") || IS("Caption")) s = "Microsoft Windows 10 Pro"; else if (IS("Version")) s = "10.0.19045"; else if (IS("BuildNumber")) s = "19045"; else if (IS("OSArchitecture")) s = "64-bit"; else if (IS("TotalVisibleMemorySize")) snprintf(tmp, sizeof tmp, "%llu", (unsigned long long)(ms.phys >> 10)), s = tmp; else if (IS("FreePhysicalMemory")) snprintf(tmp, sizeof tmp, "%llu", (unsigned long long)(ms.availp >> 10)), s = tmp; else if (IS("TotalVirtualMemorySize")) snprintf(tmp, sizeof tmp, "%llu", (unsigned long long)(ms.page >> 10)), s = tmp; else if (IS("FreeVirtualMemory")) snprintf(tmp, sizeof tmp, "%llu", (unsigned long long)(ms.availpage >> 10)), s = tmp; else if (IS("SizeStoredInPagingFiles")) snprintf(tmp, sizeof tmp, "%llu", (unsigned long long)((ms.page - ms.phys) >> 10)), s = tmp; else if (IS("OSLanguage")) num = 1033; else if (IS("ProductType")) num = 1; else if (IS("ServicePackMajorVersion")) num = 0; break;
     case 3: if (IS("Manufacturer")) s = "Vigil"; else if (IS("Model")) s = "Virtual"; else if (IS("TotalPhysicalMemory")) snprintf(tmp, sizeof tmp, "%llu", (unsigned long long)ms.phys), s = tmp; else if (IS("NumberOfLogicalProcessors")) num = cpus; else if (IS("NumberOfProcessors")) num = 1; else if (IS("SystemType")) s = "x64-based PC"; break;
     default: if (IS("Manufacturer")) s = "Vigil"; else if (IS("Product") || IS("Name") || IS("Caption")) s = "Virtual"; else if (IS("SerialNumber")) s = "0"; else if (IS("Version") || IS("SMBIOSBIOSVersion")) s = "1.0"; break;
     }
@@ -198,15 +285,84 @@ F(we_next) { // Next(ms, số, đối tượng*, *đã đưa)
 static u32 wmi_enum(const u16 *q, u64 *o) { static const ApiFn fn[] = { f_wm_qi, f_wm_add, f_wm_rel, f_we_reset, f_we_next, f_wm_fail, f_wm_fail, f_wm_fail }; char t[1024]; int cls = -1; if (!q || !o) return 0x80041008u; w2a(q, -1, t, sizeof t); for (int i = 0; i < 6; i++) if (strcasestr(t, wmi_name[i])) { cls = i; break; } { const int k = nhan2_wmi_class(t); if (k >= 0) cls = 100 + k; } if (cls < 0) log_api("WMI: %s chưa có", t); Wmi *e = wmi_new("IEnumWbemClassObject", fn, 8, cls); if (!e) return 0x80041006u; e->where = strdup(t); return *o = (u64)e, 0; }
 F(ws_query) { return wmi_enum(P(u16, 2), P(u64, 5)); }        // ExecQuery(ngôn ngữ, câu hỏi, cờ, ngữ cảnh, *ra)
 F(ws_enum) { return wmi_enum(P(u16, 1), P(u64, 4)); }         // CreateInstanceEnum(lớp, cờ, ngữ cảnh, *ra)
+extern void svc_wmi_activity(void) __attribute__((weak));
+static int wmi_registered;
+int vigil_wmi_linked(void);
+int vigil_wmi_linked(void) { return wmi_registered; }
+// Only IWbemServices owns this secondary interface. Both share one lifetime.
+typedef struct { Wmi base; u64 security; _Atomic u32 policy; } LocalWmi;
+static LocalWmi *sec_owner(Cpu *c) {
+    return (LocalWmi *)(arg(c,0)-__builtin_offsetof(LocalWmi,security));
+}
+static u32 local_qi(LocalWmi *t,const Guid *g,u64 *out) {
+    static const Guid client={0x13d,0,0,{192,0,0,0,0,0,0,70}};
+    static const Guid service={0x9556dc99,0x828c,0x11cf,{163,126,0,170,0,50,64,199}};
+    if (!out || !g) return HR(HR_POINTER);
+    *out=0;
+    if (guid_eq(g,&client)) *out=(u64)&t->security;
+    else if (guid_eq(g,&IID_Unk)||guid_eq(g,&service)) *out=(u64)t;
+    else return HR(HR_NOITF);
+    atomic_fetch_add(&t->base.ref,1);
+    return 0;
+}
+F(local_qi) { return local_qi(P(LocalWmi,0),P(Guid,1),P(u64,2)); }
+F(sec_qi) { return local_qi(sec_owner(c),P(Guid,1),P(u64,2)); }
+F(sec_add) { return atomic_fetch_add(&sec_owner(c)->base.ref,1)+1; }
+F(sec_rel) {
+    LocalWmi *t=sec_owner(c);
+    u32 n=atomic_fetch_sub(&t->base.ref,1)-1;
+    if (!n) free(t);
+    return n;
+}
+F(sec_set) {
+    LocalWmi *t=sec_owner(c);
+    if (arg(c,1)!=(u64)t) return HR(HR_ARG);
+    // Local, same-process preferences only. No delegated identity or RPC.
+    if (U32(2)!=10 || U32(3) || arg(c,4) || U32(5)!=3 ||
+        U32(6)!=3 || arg(c,7) || U32(8)) return HR(HR_NOTIMPL);
+    atomic_store(&t->policy,1);
+    return 0;
+}
+F(sec_query) {
+    LocalWmi *t=sec_owner(c);
+    if (arg(c,1)!=(u64)t) return HR(HR_ARG);
+    if (!atomic_load(&t->policy)) return HR(HR_NOTIMPL);
+    if (arg(c,2)) *P(u32,2)=10;
+    if (arg(c,3)) *P(u32,3)=0;
+    if (arg(c,4)) *P(u64,4)=0;
+    if (arg(c,5)) *P(u32,5)=3;
+    if (arg(c,6)) *P(u32,6)=3;
+    if (arg(c,7)) *P(u64,7)=0;
+    if (arg(c,8)) *P(u32,8)=0;
+    return 0;
+}
 F(wl_connect) { // ConnectServer(chỗ, người, mật khẩu, ngôn ngữ, cờ, quyền, ngữ cảnh, *ra)
-    static const ApiFn fn[26] = { f_wm_qi, f_wm_add, f_wm_rel, f_wm_fail, f_wm_fail, f_wm_fail, f_wm_fail, f_wm_fail, f_wm_fail, f_wm_fail, f_wm_fail, f_wm_fail, f_wm_fail, f_wm_fail, f_wm_fail, f_wm_fail, f_wm_fail, f_wm_fail, f_ws_enum, f_wm_fail, f_ws_query, f_wm_fail, f_wm_fail, f_wm_fail, f_wm_fail, f_wm_fail };
-    if (!arg(c, 8)) return 0x80041008u; return (*P(u64, 8) = (u64)wmi_new("IWbemServices", fn, 26, 0)) ? 0 : 0x80041006u;
+    static const ApiFn fn[26] = { f_local_qi, f_wm_add, f_wm_rel, f_wm_fail, f_wm_fail, f_wm_fail, f_wm_fail, f_wm_fail, f_wm_fail, f_wm_fail, f_wm_fail, f_wm_fail, f_wm_fail, f_wm_fail, f_wm_fail, f_wm_fail, f_wm_fail, f_wm_fail, f_ws_enum, f_wm_fail, f_ws_query, f_wm_fail, f_wm_fail, f_wm_fail, f_wm_fail, f_wm_fail };
+    if (!arg(c,8)) return 0x80041008u;
+    *P(u64,8)=0;
+    char ns[512]={0};
+    if (arg(c,1)) w2a(P(u16,1),-1,ns,sizeof ns);
+    for (char *p=ns; *p; ++p) if (*p=='/') *p='\\';
+    // This provider has no remote transport or credential handling.
+    if (!strncmp(ns,"\\\\",2) && strncmp(ns,"\\\\.\\",4) &&
+        strncasecmp(ns,"\\\\localhost\\",12)) return 0x80041015u;
+    if (arg(c,2) || arg(c,3) || arg(c,6)) return 0x8004100eu;
+    static const ApiFn secfn[]={f_sec_qi,f_sec_add,f_sec_rel,f_sec_query,f_sec_set,f_wm_fail};
+    LocalWmi *t=calloc(1,sizeof *t);
+    if (!t) return 0x80041006u;
+    t->base.vt=com_vtable("IWbemServices",fn,26);
+    atomic_init(&t->base.ref,1);
+    t->security=com_vtable("IClientSecurity",secfn,6);
+    atomic_init(&t->policy,0);
+    *P(u64,8)=(u64)t;
+    if (svc_wmi_activity) svc_wmi_activity();
+    return 0;
 }
 static u32 wbem_make(const Guid *iid, void **out) { static const ApiFn fn[] = { f_wm_qi, f_wm_add, f_wm_rel, f_wl_connect }; Wmi *t = wmi_new("IWbemLocator", fn, 4, 0); if (!t) return HR(HR_MEM); const u64 a[2] = { (u64)iid, (u64)out }; const u32 r = invoke(t, 0, 2, a); invoke(t, 2, 0, NULL); return r; }
 
 __attribute__((constructor)) static void them_classes(void) {
     static const Guid open = { 0xdc1c5a9c, 0xe88a, 0x4dde, { 0xa5, 0xa1, 0x60, 0xf8, 0x2a, 0x20, 0xae, 0xf7 } }, save = { 0xc0b4e2f3, 0xba21, 0x4773, { 0x8d, 0xba, 0x33, 0x5e, 0xc9, 0x46, 0xeb, 0x8b } }, bar = { 0x56fdf344, 0xfd6d, 0x11d0, { 0x95, 0x8a, 0, 0x60, 0x97, 0xc9, 0xa0, 0x90 } }, wbem = { 0x4590f811, 0x1d3a, 0x11d0, { 0x89, 0x1f, 0, 0xaa, 0, 0x4b, 0x2e, 0x24 } };
-    com_register(&open, open_make); com_register(&save, save_make); com_register(&bar, bar_make); com_register(&wbem, wbem_make);
+    com_register(&open, open_make); com_register(&save, save_make); com_register(&bar, bar_make); com_register(&wbem, wbem_make); wmi_registered = 1;
 }
 
 // ======== usp10: chữ Latinh, Việt, Hán. Mỗi ký tự một hình, không ghép chữ ========

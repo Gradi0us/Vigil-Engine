@@ -1,5 +1,6 @@
 // d3d9.dll của engine: IDirect3D9(Ex), IDirect3DDevice9(Ex) và mọi tài nguyên. Vẽ qua máy vẽ d3d_gfx.c, shader qua d3d_sm3.c.
 // Tài nguyên đếm hai loại lượt giữ: ref là của chương trình, hold là của chính lớp này (đang gắn vào device, đang nằm trong state block).
+#include "metric_api.h"
 #include "d3d_sm3.h"
 #include "toi_uu.h"
 #include "bo_nho.h"
@@ -135,7 +136,7 @@ typedef struct {
     Buf *vb[16]; u32 vboff[16], stride[16], freq[16]; Buf *ib; Decl *decl; u32 fvf; Sh *vs, *ps;
     u32 vs8, ps8, base8; /* riêng cho D3D8: số shader, đỉnh gốc của chỉ số */ float mtl[17]; Light light[NLIGHT]; int light_n; float mat[NMAT][16]; u32 vp[6]; Rect sc; float clip[6][4];
 } St;
-typedef struct { u32 rs[8]; u64 tss[8]; u32 samp[NTEX]; u32 tex, vsc[8], psc[8], vsi, psi, vsb, psb, vb, freq; bool ib, decl, vs, ps, mtl, vp, sc; u32 light[2]; u32 mat[9]; u8 clip; } Mask;
+typedef struct { u32 rs[8]; u64 tss[8]; u32 samp[NTEX]; u32 tex, vsc[8], psc[8], vsi, psi, vsb, psb, vb, freq; bool ib, decl, vs, ps, mtl, vp, sc; u32 light[2], light_on[2]; u32 mat[9]; u8 clip; } Mask;
 typedef struct { Res r; St st; Mask m; } Block;
 typedef struct SampC { struct SampC *next; u32 key[13]; GSamp *g; } SampC;
 enum { DI_RT = 1, DI_VP = 2, DI_BLEND = 4, DI_DEPTH = 8, DI_RASTER = 16, DI_VSC = 32, DI_PSC = 64, DI_VSIB = 128, DI_PSIB = 256, DI_TEX = 512, DI_INPUT = 1024, DI_FF = 2048, DI_SYS = 4096, DI_IB = 8192, DI_SHADER = 16384, DI_ALL = 0xffffff };
@@ -477,6 +478,7 @@ static void st_defaults(St *s, bool ds, u32 w, u32 h) {
     s->vp[0] = s->vp[1] = 0; s->vp[2] = w; s->vp[3] = h; s->vp[4] = 0; s->vp[5] = fbits(1); s->sc = (Rect){ 0, 0, (i32)w, (i32)h }; memset(s->clip, 0, sizeof s->clip);
 }
 static void st_unbind(St *s) { for (int k = 0; k < NTEX; k++) set_ref(&s->tex[k], NULL); for (int k = 0; k < 16; k++) set_ref(&s->vb[k], NULL); set_ref(&s->ib, NULL); set_ref(&s->decl, NULL); set_ref(&s->vs, NULL); set_ref(&s->ps, NULL); s->fvf = 0; }
+static Light *light_at(St *s, u32 ix, bool make);
 static void st_copy(St *d, const St *s, const Mask *m) {
     for (int k = 0; k < NRS; k++) if (HAS(m->rs, k)) d->rs[k] = s->rs[k];
     for (int k = 0; k < 8; k++) if (m->tss[k]) for (int j = 0; j < 33; j++) if (m->tss[k] >> j & 1) d->tss[k][j] = s->tss[k][j];
@@ -491,7 +493,13 @@ static void st_copy(St *d, const St *s, const Mask *m) {
     if (m->ps) { set_ref(&d->ps, s->ps); d->ps8 = s->ps8; }
     if (m->mtl) memcpy(d->mtl, s->mtl, sizeof d->mtl);
     for (int k = 0; k < NMAT; k++) if (HAS(m->mat, k)) memcpy(d->mat[k], s->mat[k], 64);
-    for (int k = 0; k < s->light_n; k++) if (HAS(m->light, k)) { int j = 0; while (j < d->light_n && d->light[j].index != s->light[k].index) j++; if (j == NLIGHT) continue; if (j == d->light_n) d->light_n++; d->light[j] = s->light[k]; }
+    for (int k = 0; k < s->light_n; k++) if (HAS(m->light, k) || HAS(m->light_on, k)) {
+        const Light *src = &s->light[k];
+        Light *dst = light_at(d, src->index, true);
+        if (!dst) continue;
+        if (HAS(m->light, k)) { dst->set = src->set; memcpy(dst->raw, src->raw, sizeof dst->raw); }
+        if (HAS(m->light_on, k)) dst->on = src->on;
+    }
     if (m->vp) memcpy(d->vp, s->vp, sizeof d->vp);
     if (m->sc) d->sc = s->sc;
     for (int k = 0; k < 6; k++) if (m->clip >> k & 1) memcpy(d->clip[k], s->clip[k], 16);
@@ -503,15 +511,30 @@ static void mask_type(Mask *m, u32 type, const St *s) { // 1 tất cả, 2 đi�
     if (all) memset(m->rs, 255, sizeof m->rs);
     if (px) for (int k = 0; k < COUNT(rs_pixel); k++) BIT(m->rs, rs_pixel[k]);
     if (vx) for (int k = 0; k < COUNT(rs_vertex); k++) BIT(m->rs, rs_vertex[k]);
-    for (int k = 0; k < 8; k++) m->tss[k] = all || px ? ~0ull : 1ull << 11 | 1ull << 24;
-    for (int k = 0; k < NTEX; k++) m->samp[k] = all || (px && k < 16) || (vx && k >= 16) ? ~0u : vx ? 1u << 13 : 0;
+    // Windows bỏ D3DTSS_CONSTANT (32) kể cả với D3DSBT_ALL. D3DSBT_PIXELSTATE
+    // lấy cả sampler của tầng đỉnh, nhưng chỉ D3DSBT_ALL lấy D3DSAMP_DMAPOFFSET (13).
+    for (int k = 0; k < 8; k++) m->tss[k] = px ? (1ull << 32) - 1 : 1ull << 11 | 1ull << 24;
+    for (int k = 0; k < NTEX; k++) m->samp[k] = all ? ~0u : px ? (1u << 13) - 1 : 0;
     if (px) { m->ps = true; memset(m->psc, 255, sizeof m->psc); m->psi = m->psb = 0xffff; }
-    if (vx) { m->vs = m->decl = true; memset(m->vsc, 255, sizeof m->vsc); m->vsi = m->vsb = 0xffff; m->freq = 0xffff; for (int k = 0; k < s->light_n; k++) BIT(m->light, k); }
+    if (vx) { m->vs = m->decl = true; memset(m->vsc, 255, sizeof m->vsc); m->vsi = m->vsb = 0xffff; m->freq = 0xffff; for (int k = 0; k < s->light_n; k++) { BIT(m->light, k); BIT(m->light_on, k); } }
     if (all) { m->tex = ~0u; m->vb = 0xffff; m->ib = m->mtl = m->vp = m->sc = true; m->clip = 63; memset(m->mat, 255, sizeof m->mat); }
 }
 static void block_destroy(Res *r) { Block *b = (Block *)r; st_unbind(&b->st); free(b); }
 static Block *block_new(Dev9 *d) { Block *b = calloc(1, sizeof *b); if (b) res_init(&b->r, d, K_SB, com_vtable("IDirect3DStateBlock9", v_block, COUNT(v_block)), block_destroy, true); return b; }
-R(sb_capture) { Block *b = P(Block, 0); Dev9 *d = b->r.dev; lock(d); st_copy(&b->st, &d->st, &b->m); unlock(d); return 0; }
+R(sb_capture) {
+    Block *b = P(Block, 0); Dev9 *d = b->r.dev; lock(d);
+    // Mặt nạ của khối dùng thứ tự ghi đèn. Khi Capture, nguồn là device có thể xếp đèn khác thứ tự.
+    Mask m = b->m;
+    memset(m.light, 0, sizeof m.light);
+    memset(m.light_on, 0, sizeof m.light_on);
+    for (int k = 0; k < b->st.light_n; k++) {
+        Light *l = light_at(&d->st, b->st.light[k].index, false);
+        if (!l) continue;
+        if (HAS(b->m.light, k)) BIT(m.light, l - d->st.light);
+        if (HAS(b->m.light_on, k)) BIT(m.light_on, l - d->st.light);
+    }
+    st_copy(&b->st, &d->st, &m); unlock(d); return 0;
+}
 R(sb_apply) { Block *b = P(Block, 0); Dev9 *d = b->r.dev; lock(d); Mask m = b->m; if (!b->st.decl) m.decl = false; st_copy(&d->st, &b->st, &m); // khai báo đỉnh rỗng lúc ghi thì giữ cái đang có
     d->dirty = DI_ALL; unlock(d); return 0; }
 
@@ -915,7 +938,7 @@ D(d_getmtl) { if (!arg(c, 1)) return INVALIDCALL; memcpy(P(void, 1), d->st.mtl, 
 static Light *light_at(St *s, u32 ix, bool make) { for (int k = 0; k < s->light_n; k++) if (s->light[k].index == ix) return &s->light[k]; if (!make || s->light_n == NLIGHT) return NULL; Light *l = &s->light[s->light_n++]; memset(l, 0, sizeof *l); l->index = ix; u32 t = 3; memcpy(l->raw, &t, 4); float one = 1; for (int k = 1; k < 4; k++) memcpy(l->raw + 4 * k, &one, 4); memcpy(l->raw + 18 * 4, &one, 4); return l; }
 D(d_setlight) { const u8 *p = P(u8, 2); u32 t; if (!p) return INVALIDCALL; memcpy(&t, p, 4); if (t < 1 || t > 3) return INVALIDCALL; CUR; Light *l = light_at(s, U32(1), true); if (!l) return E_OUTOFMEMORY; if (d->rec) BIT(m->light, l - s->light); l->set = true; memcpy(l->raw, p, 104); DIRTY(DI_FF | DI_SHADER); return 0; }
 D(d_getlight) { Light *l = light_at(&d->st, U32(1), false); if (!l || !arg(c, 2)) return INVALIDCALL; memcpy(P(void, 2), l->raw, 104); return 0; }
-D(d_lighton) { CUR; Light *l = light_at(s, U32(1), true); if (!l) return E_OUTOFMEMORY; if (d->rec) BIT(m->light, l - s->light); l->on = U32(2) != 0; DIRTY(DI_FF | DI_SHADER); return 0; }
+D(d_lighton) { CUR; Light *l = light_at(s, U32(1), true); if (!l) return E_OUTOFMEMORY; if (d->rec) BIT(m->light_on, l - s->light); l->on = U32(2) != 0; DIRTY(DI_FF | DI_SHADER); return 0; }
 D(d_getlighton) { Light *l = light_at(&d->st, U32(1), false); if (!l || !arg(c, 2)) return INVALIDCALL; *P(u32, 2) = l->on ? 128 : 0; return 0; }
 D(d_setclip) { u32 k = U32(1); if (k >= 6 || !arg(c, 2)) return INVALIDCALL; CUR; m->clip |= (u8)(1 << k); memcpy(s->clip[k], P(void, 2), 16); DIRTY(DI_SYS); return 0; }
 D(d_getclip) { u32 k = U32(1); if (k >= 6 || !arg(c, 2)) return INVALIDCALL; memcpy(P(void, 2), d->st.clip[k], 16); return 0; }
@@ -1086,7 +1109,7 @@ static u32 chain_present(Chain *ch, const Rect *sr, const Rect *dr, u64 wnd, u32
         const GTexDesc *k = ch->tone ? gtex_desc(ch->tone) : NULL; if (!k || k->w != w || k->h != h) { if (ch->tone) gtex_free(ch->tone); GTexDesc q = { w, h, 1, 1, 1, 1, 2, t->vk, G_SRV | G_RT, G_DEFAULT }; ch->tone = gtex_new(d->v, &q, NULL); }
         if (ch->tone && tone_draw(d, ch->tone, g, t->vk, w, h)) g = ch->tone;
     }
-    u32 iv = ch->pp.interval; int n = iv >> 31 || flags & 0x200 ? 0 : iv >= 2 && iv <= 8 ? iv == 2 ? 2 : iv == 4 ? 3 : 4 : 1; ch->presents++; if (d->skips) { atomic_fetch_add_explicit(&vg_opt_hits[OPT_GPU_DEDUP], d->skips, memory_order_relaxed); d->skips = 0; } u32 r = gfx_present(d->g, ch->swap, g, n); if (ch->pp.swap == 2 && ch->n > 1) bb_rotate(ch); d->dirty |= DI_RT; return r >> 31 ? 0 : r == 0x087A0001 && d->ex ? 0x08760878 : 0;
+    u32 iv = ch->pp.interval; int n = iv >> 31 || flags & 0x200 ? 0 : iv >= 2 && iv <= 8 ? iv == 2 ? 2 : iv == 4 ? 3 : 4 : 1; ch->presents++; if (d->skips) { atomic_fetch_add_explicit(&vg_opt_hits[OPT_GPU_DEDUP], d->skips, memory_order_relaxed); d->skips = 0; } u32 r = gfx_present(d->g, ch->swap, g, n); if (!r) METRIC_API(9); if (ch->pp.swap == 2 && ch->n > 1) bb_rotate(ch); d->dirty |= DI_RT; return r >> 31 ? 0 : r == 0x087A0001 && d->ex ? 0x08760878 : 0;
 }
 static void chain_drop(Chain *ch) { for (int k = 0; k < ch->n; k++) if (ch->bb[k]) { ch->bb[k]->container = NULL; unhold(ch->bb[k]); ch->bb[k] = NULL; } if (ch->single) gtex_free(ch->single); if (ch->part) gtex_free(ch->part); if (ch->tone) gtex_free(ch->tone); ch->single = ch->part = ch->tone = NULL; ch->n = 0; }
 static u32 chain_fill(Chain *ch, PP *pp) {

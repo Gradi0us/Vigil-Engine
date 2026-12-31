@@ -60,6 +60,7 @@ F(reflect10) {
     return 0;
 }
 #define SHADER10(d) \
+    {d,"D3D10PreprocessShader",a_preprocess,NULL}, \
     {d,"D3D10CompileShader",compile10,NULL},{d,"D3D10ReflectShader",reflect10,NULL}, \
     {d,"D3D10DisassembleShader",a_disasm,NULL},{d,"D3D10GetShaderDebugInfo",a_debug,NULL}, \
     {d,"D3D10GetInputSignatureBlob",a_in_sig,NULL},{d,"D3D10GetOutputSignatureBlob",a_out_sig,NULL}, \

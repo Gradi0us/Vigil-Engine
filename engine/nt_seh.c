@@ -86,6 +86,7 @@ static void ctx_extend(Cpu *c, XCtx *x) { // thêm phần AVX vào CONTEXT đã 
     memset(&x->x, 0, sizeof x->x); x->x.mask = 4; x->x.compact = 1ull << 63 | 4; memcpy(x->x.high, c->yh, sizeof c->yh);
 }
 static XArea *ctx_xarea(const Ctx *x) { // vùng AVX của một CONTEXT do chương trình hay engine dựng, NULL nếu không có
+    if (!cpu_avx) return NULL;
     const CtxEx *e = (const CtxEx *)(x + 1);
     return (x->flags & (0x100000 | HAS_XSTATE)) == (0x100000 | HAS_XSTATE) && e->xstate.len >= sizeof(XArea) ? (XArea *)((u8 *)e + e->xstate.off) : NULL;
 }
@@ -311,6 +312,7 @@ static void report(const Rec *rec, const Ctx *x, bool walk) {
     static const char *const name[16] = { "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8 ", "r9 ", "r10", "r11", "r12", "r13", "r14", "r15" };
     char where[128]; place(rec->addr, where, sizeof where);
     fflush(stdout);
+    history_dump("unhandled", rec->code);
     fprintf(stderr, "Unhandled exception 0x%08X at 0x%llx (%s), luồng %u\n", rec->code, (unsigned long long)rec->addr, where, self ? self->id : 0);
     if (rec->code == ST_ACCESS && rec->n >= 2) fprintf(stderr, "  không %s được địa chỉ 0x%llx\n", rec->info[0] == 1 ? "ghi" : rec->info[0] == 8 ? "chạy" : "đọc", (unsigned long long)rec->info[1]);
     if (fault.pc) {
@@ -409,6 +411,14 @@ static _Noreturn void restore(Cpu *c, Ctx *x, Rec *rec) {
     guest_resume(c);
 }
 
+void history_exception_site(const char *phase, u32 tid, u32 code, u64 pc) {
+    const char *flag = getenv("VIGIL_HISTORY");
+    if (!flag || strcmp(flag,"1")) return;
+    char where[128]; place(pc, where, sizeof where);
+    fprintf(stderr,"[R1815] pid=%d tid=%u phase=%s exception=%08x location=%s\n",
+            getpid(), tid, phase, code, where);
+}
+
 static _Noreturn void raise_exception(Cpu *c, Rec *rec, Ctx *ctx) {
     if (WOW_ON) { // mã 32 bit: chuỗi fs:[0], CONTEXT và EXCEPTION_RECORD của i386 nằm ở nt_wow_seh.c
         u32 v[15]; for (int k = 0; k < 15; k++) v[k] = (u32)rec->info[k];
@@ -420,8 +430,44 @@ static _Noreturn void raise_exception(Cpu *c, Rec *rec, Ctx *ctx) {
     bool go = dispatch(c, rec, ctx);
     u64 p[2] = { (u64)rec, (u64)ctx }, a = (u64)p, fn = top_filter;
     if (!go && fn && !(rec->flags & F_BAD_STACK)) {
+        history_exception_site("filter", self ? self->id : 0, rec->code, rec->addr);
+        const char *trace = getenv("VIGIL_HISTORY");
+        if (trace && !strcmp(trace, "1") && rec->code == ST_ACCESS && rec->n >= 2) {
+            extern _Atomic int process_ending;
+            const char *access = rec->info[0] == 8 ? "execute" : rec->info[0] == 1 ? "write" : "read";
+            extern void history_retired_image(u64, char *, size_t);
+            char previous[64], perm[16] = "unknown";
+            history_retired_image(ctx->rip, previous, sizeof previous);
+            FILE *maps = fopen("/proc/self/maps", "re");
+            if (maps) {
+                char line[512], rights[5];
+                unsigned long long lo, hi;
+                while (fgets(line, sizeof line, maps)) {
+                    if (sscanf(line, "%llx-%llx %4s", &lo, &hi, rights) == 3 &&
+                        ctx->rip >= lo && ctx->rip < hi) {
+                        snprintf(perm, sizeof perm, "%s", rights);
+                        break;
+                    }
+                }
+                if (feof(maps)) snprintf(perm, sizeof perm, "unmapped");
+                fclose(maps);
+            }
+            fprintf(stderr, "[R1820] pid=%d tid=%u access=%s low_target=%d pc_image=%d ending=%d host=%s retired_range=%s high_pc=%d\n",
+                    getpid(), self ? self->id : 0, access, rec->info[1] < 65536,
+                    in_module(ctx->rip), atomic_load(&process_ending), perm, previous, !!(ctx->rip >> 47));
+        }
         i32 r = (i32)call_marked(c, MARK_RAISE, ctx, NULL, fn, 1, &a);
-        if (r == 1) process_exit(rec->code);
+        if (r == 1) {
+            // A top-level filter can request termination without an unhandled report.
+            // Keep only module-relative metadata, never memory or register contents.
+            const char *history_flag = getenv("VIGIL_HISTORY");
+            if (history_flag && !strcmp(history_flag, "1")) {
+                char where[128]; place(rec->addr, where, sizeof where);
+                fprintf(stderr, "[R189] pid=%d tid=%u filter_exit=%08x location=%s\n",
+                    getpid(), self ? self->id : 0, rec->code, where);
+            }
+            process_exit(rec->code);
+        }
         go = r == -1;
     }
     if (go) { vectored(c, 1, rec, ctx); ctx_put_high(c, ctx); restore(c, ctx, NULL); }
@@ -861,7 +907,12 @@ API(SetXStateFeaturesMask) {
 API(CopyContext) { // (đích, cờ, nguồn)
     Ctx *d = P(Ctx, 0), *s = P(Ctx, 2); u32 f = U32(1); XArea *a = ctx_xarea(d), *b = ctx_xarea(s);
     ctx_parts(d, s, f & s->flags);
-    if (f & HAS_XSTATE) { if (!a) { set_err(c, 87); return 0; } a->mask = b ? b->mask : 0; if (b) memcpy(a->high, b->high, sizeof a->high); }
+    if (f & HAS_XSTATE) {
+        if (!a) { set_err(c, 87); return 0; }
+        a->mask = b ? b->mask & 4 : 0;
+        if (a->mask) memmove(a->high, b->high, sizeof a->high);
+        else memset(a->high, 0, sizeof a->high);
+    }
     return 1;
 }
 

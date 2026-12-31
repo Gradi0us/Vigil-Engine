@@ -1,0 +1,130 @@
+[
+  {
+    "release": "Vigil PC 1.0.1",
+    "device": "vivo X300 Pro, 12 GB, Android 17",
+    "game": "Elden Ring  /  1280 × 720",
+    "duration": "1 run of 20 s",
+    "scene": "Limgrave   ·   D3D12   ·   High performance   ·   ASTC enabled   ·   Character moving",
+    "average_fps": {
+      "value": 27.5,
+      "source": "550 unique SurfaceFlinger presents in 20 seconds, foreground, capture off"
+    },
+    "minimum_fps": {
+      "value": 26,
+      "source": "Lowest non-overlapping second of the same presentation trace"
+    },
+    "ram_gib": {
+      "value": 5.64,
+      "source": "Engine process TOTAL PSS 5912664 KiB, one sample"
+    },
+    "writes_mb": {
+      "value": 420,
+      "source": "Device /proc/vmstat pgpgout delta 409872 KiB, decimal MB"
+    },
+    "trace": {
+      "fps": [
+        26,
+        26,
+        30,
+        26,
+        28,
+        28,
+        27,
+        28,
+        27,
+        29,
+        27,
+        29,
+        28,
+        29,
+        27,
+        27,
+        27,
+        27,
+        28,
+        26
+      ],
+      "sample_s": [
+        -0.43,
+        4.87,
+        9.92,
+        15.0,
+        20.21
+      ],
+      "surface_c": [
+        30.384,
+        30.816,
+        31.233,
+        31.813,
+        32.637
+      ],
+      "battery_c": [
+        22.0,
+        22.4,
+        22.4,
+        22.9,
+        22.9
+      ],
+      "os_level": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "soc_hal_level": [
+        3,
+        4,
+        4,
+        5,
+        5
+      ]
+    }
+  },
+  {
+    "release": "Vigil PC 1.0",
+    "device": "vivo X300 Pro, 12 GB, Android 17",
+    "game": "Elden Ring, 1280x720",
+    "duration": "2 runs of 36 s each",
+    "scene": "Limgrave, character and camera moving, high performance mode, gpu.astc on",
+    "average_fps": {
+      "value": 27.0,
+      "source": "Mean of 27.8 and 26.3, release APK, 2026-12-27"
+    },
+    "minimum_fps": {
+      "value": 18.6,
+      "source": "Lower of 18.6 and 21.1, same runs"
+    },
+    "ram_gib": {
+      "value": 5.9,
+      "source": "dumpsys meminfo TOTAL PSS: 6197058 and 6228905 kB"
+    },
+    "writes_mb": {
+      "value": 574,
+      "source": "/proc/vmstat pgpgout: mean of 444 and 704 MB"
+    }
+  },
+  {
+    "release": "Before 1.0 (core balancing off)",
+    "device": "vivo X300 Pro, 12 GB, Android 17",
+    "game": "Elden Ring, 1280x720",
+    "duration": "2 runs of 36 s each",
+    "scene": "Limgrave, character and camera moving, high performance mode, gpu.astc on",
+    "average_fps": {
+      "value": 25.3,
+      "source": "Mean of 24.9 and 25.8, test build with nhip.canbang=0, 2026-12-27"
+    },
+    "minimum_fps": {
+      "value": 14.3,
+      "source": "Lower of 15.2 and 14.3, same runs"
+    },
+    "ram_gib": {
+      "value": null,
+      "source": null
+    },
+    "writes_mb": {
+      "value": null,
+      "source": null
+    }
+  }
+]

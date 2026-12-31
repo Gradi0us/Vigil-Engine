@@ -1,0 +1,1 @@
+{"build":513,"default":"auto","bits":{"softwareDriver":1,"services":2,"hidReports":4,"desktop":8,"sharedEvents":16},"modes":{"standard":0,"full":31,"custom":"0..31","auto":{"requiredAny":["libcef.dll","qcefview.dll"],"match":24,"otherwise":0}},"androidValidation":"pending","gameResults":[]}

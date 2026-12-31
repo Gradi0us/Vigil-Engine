@@ -1,0 +1,137 @@
+{
+  "build": "R34 B3",
+  "engine_sha256": "f8f0bd2aa5eeb3b875f46697cd27c63ac63c49a9e4fe3f086d4f82bed794d5a7",
+  "host_index": 8733,
+  "storage": {
+    "copied": 6037,
+    "local_bytes": 1744348022,
+    "remote": 2700,
+    "remote_bytes": 161006397037,
+    "seconds": 47.2
+  },
+  "fixture": {
+    "requests": 10,
+    "transferred": 8388732,
+    "log_sha": "195b69b16f7a8d1568774072511a3194e881ea289f7be5e96468e6300af6dbf4",
+    "rows": [
+      "meta_us=283 size=8388731 attrs=21 errors=0",
+      "edges=first read_us=193469 phase_us=194759 errors=0",
+      "edges=repeat read_us=915 phase_us=1456 errors=0",
+      "case_us=1358 errors=0",
+      "stream=first bytes=8388731 read_us=355277 phase_us=358942 errors=0",
+      "stream=repeat bytes=8388731 read_us=8450 phase_us=12047 errors=0",
+      "map_open_us=1052",
+      "map_pass=1 bytes=8388731 scan_us=4486",
+      "map_pass=2 bytes=8388731 scan_us=1775",
+      "map_phase_us=9221 errors=0",
+      "r34_io bits=64 errors=0"
+    ]
+  },
+  "sessions": [
+    {
+      "tag": "b3history1",
+      "source": "usb-private",
+      "history": "on",
+      "exit": 2301,
+      "flags": {
+        "he.driver": 0,
+        "he.dichvu": 0,
+        "ban.chung": 0,
+        "VIGIL_HID_REPORTS": 1,
+        "VIGIL_SHARED_EVENTS": 0,
+        "VIGIL_LAUNCH_RETURN": 1
+      },
+      "mount_check_bytes": 1,
+      "extra_requests": 0,
+      "extra_bytes": 0,
+      "elapsed_ms": 3654,
+      "last_call": "ExitProcess",
+      "sha256": {
+        "b3history1.evidence.json": "43b0ffb65aa589fe2469f287dd4971b8f65958b4f694f8107c3694c0cf660151",
+        "b3history1.log": "03e9ec003b91fdfccf5dc13d8db142d1a3d06a684409ad651d34f96761403bd7",
+        "b3history1.usb.json": "2c7fd17cd6620d66587ed376f55b8f448b7301c0f6aca1be5686c4d71f4f72ff"
+      }
+    },
+    {
+      "tag": "b3host0",
+      "source": "usb-private",
+      "history": "apis",
+      "exit": 2301,
+      "flags": {
+        "he.driver": 0,
+        "he.dichvu": 0,
+        "ban.chung": 0,
+        "VIGIL_HID_REPORTS": 1,
+        "VIGIL_SHARED_EVENTS": 0,
+        "VIGIL_LAUNCH_RETURN": 1
+      },
+      "mount_check_bytes": 1,
+      "extra_requests": 0,
+      "extra_bytes": 0,
+      "stages": {
+        "top_level_created": 0,
+        "top_level_shown": 0,
+        "dxgi_factory_entered": 0,
+        "graphics_device_entered": 0,
+        "graphics_device_calls": 0,
+        "graphics_device_ok": 0,
+        "output_log_open": 0,
+        "output_log_ok": 0,
+        "dns_ok": 2,
+        "send_positive": 10,
+        "recv_positive": 54
+      },
+      "sha256": {
+        "b3host0.evidence.json": "f69a20bc6dba0fe52ca9d9f95140b1172374118ba86061f43e7d3037ab2dd3ce",
+        "b3host0.log": "c781c03508c35962870d45f48dd9934ab73d53886c36a73305297ede3ade4175",
+        "b3host0.usb.json": "7ccc381a5dd169398a5ff28dbcdf1d75892d2c1349b19d2a86b8697b75fdabce",
+        "b3host0.apis.json": "475f71357e4d3cee2ef1e7e95bfbc3c45da3c82374076b3d988541c095f93720"
+      }
+    },
+    {
+      "tag": "b3local0",
+      "source": "internal-startup-subset",
+      "history": "apis",
+      "exit": 2301,
+      "flags": {
+        "he.driver": 0,
+        "he.dichvu": 0,
+        "ban.chung": 0,
+        "VIGIL_HID_REPORTS": 1,
+        "VIGIL_SHARED_EVENTS": 0,
+        "VIGIL_LAUNCH_RETURN": 1
+      },
+      "stages": {
+        "top_level_created": 0,
+        "top_level_shown": 0,
+        "dxgi_factory_entered": 0,
+        "graphics_device_entered": 0,
+        "graphics_device_calls": 0,
+        "graphics_device_ok": 0,
+        "output_log_open": 0,
+        "output_log_ok": 0,
+        "dns_ok": 2,
+        "send_positive": 10,
+        "recv_positive": 61
+      },
+      "sha256": {
+        "b3local0.evidence.json": "ebf950c66a6abe2b2986426b07d5ad677edeb46b98e5e106051c7775747baf71",
+        "b3local0.log": "d498100a479dc925136abca29a6f4fad82de5f7c7d38d6b7d11d49df59575e31",
+        "b3local0.usb.json": "30f0547c8de7e8cf7439fc40388a871d71e2f38bc9cb6257f481998a6f57ec73",
+        "b3local0.apis.json": "03bf96041410fef0e3e98dbfe4ffd5b85f58d5b321eb377931c3d784c3c7c343"
+      }
+    }
+  ],
+  "excluded": [
+    {
+      "tag": "b3history0",
+      "reason": "volume_unavailable",
+      "log_sha256": "066f9dfdf20c0b197a439a33bab559a08d001cf8947c024c7b021f647913f215"
+    },
+    {
+      "tag": "b3pc",
+      "reason": "volume_unavailable",
+      "log_sha256": "390a8b316333befaeb795091e2bfa8b5ad79918bb8f7d0f75f3e623b3cebb813"
+    }
+  ]
+}

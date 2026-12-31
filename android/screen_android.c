@@ -3,6 +3,8 @@
 #include "screen.h"
 #include "../engine/picture.h"
 #include "vigil_android.h"
+#include "tap_pad.h"
+#include "../engine/frame_log.h"
 #include <android/native_window.h>
 #include <time.h>
 
@@ -11,6 +13,18 @@ extern int screen_w, screen_h;                      // cỡ màn hình ảo hi�
 // ---- mặt vẽ ----
 static pthread_mutex_t win_mu = PTHREAD_MUTEX_INITIALIZER;
 static ANativeWindow *win;
+static _Atomic bool detached; // only after Android has withdrawn an existing surface
+bool gui_native_occluded(void);
+bool gui_native_occluded(void) {
+    return atomic_load_explicit(&detached, memory_order_acquire);
+}
+bool gui_native_matches(const void *window);
+bool gui_native_matches(const void *window) {
+    pthread_mutex_lock(&win_mu);
+    bool match = win && window == win;
+    pthread_mutex_unlock(&win_mu);
+    return match;
+}
 static Picture picture;
 static bool taken; // Vulkan đang giữ mặt vẽ, CPU không được khoá.
 void gui_native_picture(void *window, Picture area);
@@ -40,7 +54,9 @@ static void show(void) { // giữ win_mu
 static bool open_screen(int w, int h) { (void)w; (void)h; return true; }
 static void put_frame(const u32 *px, int w, int h, int pitch, bool from_kid) {
     pthread_mutex_lock(&win_mu);
-    if (relayed && !from_kid) { pthread_mutex_unlock(&win_mu); return; }
+    // A GDI repaint of the underlying HWND isn't a presented frame when a
+    // native swapchain owns the output. Avoid converting an invisible bitmap.
+    if (taken || (relayed && !from_kid)) { pthread_mutex_unlock(&win_mu); return; }
     relayed = from_kid;
     if (w != last_w || h != last_h) {
         u32 *p = malloc((size_t)w * (size_t)h * 4);
@@ -64,7 +80,13 @@ void vigil_surface(ANativeWindow *w) {
     if (w) ANativeWindow_acquire(w);
     pthread_mutex_lock(&win_mu);
     ANativeWindow *old = win;
-    win = w; taken = touched = false; picture = (Picture){0};
+    // Surface lifetime and renderer ownership are independent. Reserving the
+    // new queue until Vulkan returns prevents show() binding it to the CPU
+    // in the gap between surfaceChanged and the next DXGI Present.
+    if (old != w) { touched = false; picture = (Picture){0}; }
+    win = w;
+    if (w) detached = false;
+    else if (old) { detached = true; gui_filled(0); }
     show();
     pthread_cond_broadcast(&win_cv);
     pthread_mutex_unlock(&win_mu);
@@ -75,6 +97,16 @@ void *gui_native_window(u64 hwnd) { // nt_vk.c: mặt vẽ cho VkSurfaceKHR, ch�
     static ANativeWindow *lent;                     // giữ hộ tới lần hỏi sau, để app thả mặt vẽ giữa chừng thì driver chưa cầm con trỏ chết
     if (ban_on) return NULL;                        // mặt bàn chung ghép bằng CPU: ảnh của game đi đường chép
     pthread_mutex_lock(&win_mu);
+    if (!win && detached) {
+        // Occluded applications sometimes present in a tight retry loop. Sleep
+        // only while detached. Reattaching signals this condition immediately.
+        struct timespec until;
+        clock_gettime(CLOCK_MONOTONIC, &until);
+        until.tv_nsec += 50000000;
+        if (until.tv_nsec >= 1000000000) { until.tv_sec++; until.tv_nsec -= 1000000000; }
+        while (!win && detached)
+            if (pthread_cond_timedwait_monotonic_np(&win_cv, &win_mu, &until)) break;
+    }
     if (win && touched && !taken && !asking && renew) { // CPU đã vẽ lên đây (nền cửa sổ, màn chờ): xin app mặt vẽ mới tinh rồi mới cho mượn
         struct timespec t; clock_gettime(CLOCK_REALTIME, &t); t.tv_sec += 2;
         asking = true; pthread_mutex_unlock(&win_mu); renew(renew_who); pthread_mutex_lock(&win_mu);
@@ -82,7 +114,8 @@ void *gui_native_window(u64 hwnd) { // nt_vk.c: mặt vẽ cho VkSurfaceKHR, ch�
         asking = false;
     }
     if (win != lent) { if (lent) ANativeWindow_release(lent); if ((lent = win)) ANativeWindow_acquire(lent); }
-    taken = win != NULL; gui_filled(taken ? hwnd : 0);
+    if (win) taken = true;
+    gui_filled(win ? hwnd : 0);
     ANativeWindow *w = win;
     pthread_mutex_unlock(&win_mu);
     return w;
@@ -129,7 +162,7 @@ void vigil_button(int button, bool down) { if (button >= 0 && button <= 4) put((
 void vigil_wheel(int delta) { if (delta) put((ScreenEvent){ .type = SE_WHEEL, .wheel = delta }); }
 void vigil_key(int vk, bool down) { if (vk > 0 && vk < 255) put((ScreenEvent){ .type = SE_KEY, .key = (u16)vk, .down = down }); }
 void vigil_text(u32 ch) { if (ch && ch < 0x110000) put((ScreenEvent){ .type = SE_TEXT, .ch = ch }); }
-void vigil_close_request(void) { put((ScreenEvent){ .type = SE_CLOSE }); }
+void vigil_close_request(void) { if (fl_on()) fl_summary(); put((ScreenEvent){ .type = SE_CLOSE }); }
 static void button_at(int button, bool down, float x, float y) { pointer_at((ScreenEvent){ .type = SE_BUTTON, .button = (u8)button, .down = down }, x, y); }
 void vigil_touch(int action, int finger, float x, float y) {
     static bool left, right; static float at_x, at_y;
@@ -161,24 +194,35 @@ bool vigil_android_key(int k, bool down) {
 
 // ---- tay cầm ----
 static pthread_mutex_t pad_mu = PTHREAD_MUTEX_INITIALIZER;
-static struct { bool on; u32 packet; VigilPad p; } pads[4];
+static TapPad pads[4];
 static void (*rumble)(void *, int, int, int); static void *rumble_who;
 _Static_assert(sizeof(VigilPad) == 12, "XINPUT_GAMEPAD");
 void vigil_pad(int i, const VigilPad *p) {
     if (i < 0 || i > 3) return;
     pthread_mutex_lock(&pad_mu);
-    if (!p) pads[i].on = false;
-    else if (!pads[i].on || memcmp(&pads[i].p, p, sizeof *p)) { pads[i].on = true; pads[i].p = *p; pads[i].packet++; }
+    u64 frame = atomic_load(&fl_present_at);
+    tap_pad_send(&pads[i], p, frame, fl_now());
     pthread_mutex_unlock(&pad_mu);
 }
 bool vigil_pad_read(int i, u32 *packet, void *out) {
     if (i < 0 || i > 3) return false;
     pthread_mutex_lock(&pad_mu);
+    if (pads[i].count) {
+        u64 frame = atomic_load(&fl_present_at);
+        tap_pad_poll(&pads[i], frame, fl_now());
+    }
     const bool on = pads[i].on;
     if (on && packet) *packet = pads[i].packet;
     if (on && out) memcpy(out, &pads[i].p, sizeof(VigilPad));
     pthread_mutex_unlock(&pad_mu);
     return on;
+}
+// Dò thiết bị và luồng nền DirectInput không xác nhận thay trò chơi.
+void vigil_pad_seen(int i, u32 packet) {
+    if ((unsigned)i >= 4) return;
+    pthread_mutex_lock(&pad_mu);
+    if (pads[i].on && pads[i].packet == packet) pads[i].reads++;
+    pthread_mutex_unlock(&pad_mu);
 }
 void vigil_pad_rumble(int i, u16 low, u16 high) { if (rumble) rumble(rumble_who, i, low, high); }
 void vigil_on_rumble(void (*fn)(void *, int, int, int), void *who) { rumble_who = who; rumble = fn; }

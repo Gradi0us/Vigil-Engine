@@ -143,6 +143,29 @@ static _Noreturn void run_child(int fd) {
     if (!proc_start_read(fd, &b)) die("gói khởi động hỏng");
     opt_interp = b.interp; opt_stats = b.stats;
     cmdline_utf8 = b.line ? b.line : "";
+    // Restrict the V8 interpreter experiment to HoYoPlay's renderer.
+    const char *path = b.exe ? b.exe : "";
+    const char *leaf = strrchr(path,'/');
+    leaf = leaf ? leaf+1 : path;
+    const char *back = strrchr(leaf,'\\');
+    if (back) leaf = back+1;
+    static const char role[] = " --type=renderer";
+    const char *renderer = strstr(cmdline_utf8,role);
+    const char *after = renderer ? renderer + sizeof(role)-1 : NULL;
+    const char *profile = getenv("VIGIL_CEF_JITLESS");
+    if (!strcasecmp(leaf,"HYPHelper.exe") && after &&
+        (!*after || *after==' ' || *after=='\t') && (!profile || strcmp(profile,"0")) &&
+        !strstr(cmdline_utf8,"--js-flags")) {
+        size_t n = strlen(cmdline_utf8);
+        static const char extra[] = " --js-flags=--jitless";
+        char *line = n < 32767-sizeof extra ? malloc(n+sizeof extra) : NULL;
+        if (line) {
+            memcpy(line,cmdline_utf8,n);
+            memcpy(line+n,extra,sizeof extra);
+            cmdline_utf8=line;
+            if (getenv("VIGIL_HISTORY")) fprintf(stderr,"[R1818] CEF renderer requested jitless\n");
+        }
+    }
     split_line(cmdline_utf8);
     opt_begin(b.exe);
     begin();
@@ -153,7 +176,14 @@ static _Noreturn void run_child(int fd) {
     run(b.exe, false, b.tso);
 }
 
+#ifdef VIGIL_QA_USB
+int qa_usb_mount(const char *exe);
+#endif
 int main(int argc, char **argv) {
+#ifdef VIGIL_QA_USB
+    if (argc == 3 && !strcmp(argv[1], "--start") && qa_usb_mount(NULL))
+        die("USB test volume unavailable");
+#endif
     bool check = false, force_tso = false;
     int i = 1;
     if (argc == 3 && !strcmp(argv[1], "--start")) run_child(atoi(argv[2]));
@@ -180,6 +210,9 @@ int main(int argc, char **argv) {
     }
     char exe[4096], win[1100];
     if (!realpath(argv[i], exe)) die("không mở được %s", argv[i]);
+#ifdef VIGIL_QA_USB
+    if (qa_usb_mount(argv[i])) die("USB test volume unavailable");
+#endif
     opt_init();
     opt_begin(exe);
     begin();

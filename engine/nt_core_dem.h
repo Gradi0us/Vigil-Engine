@@ -376,12 +376,22 @@ static bool disk_special(int map, u8 *copy, DiskCandidate *pick, const RamInfo *
         }
     }
     disk_fast = false;
+    // A candidate may have become ineligible between ranking and disk_move.
+    // Count fruitless scans, not candidates. Only the disk manager writes this.
+    static unsigned empty;
+    if (sent || k < 0 || !plan.rescue || pushing || !opt_on(OPT_MEM_RETRY) || !ram_rendering()) empty = 0;
+    else if (empty < 5) empty++;
     if (sent && pushing) opt_count(OPT_MEM_LIMIT, sent);
     if (disk_buffered && (disk_batch >= 16 || !sent)) disk_flush();
     if (k == -1) sleep(1);
     else if (!sent) {
         if (n && !ram_wave.reason) ram_wave.reason = busy && !plan.rescue ? WAVE_WAIT : WAVE_EMPTY;
-        usleep(plan.rescue ? 10000 : 250000);
+        unsigned delay = plan.rescue ? 10 : 250;
+        if (empty) {
+            delay = wave_retry_ms(empty, s->total, s->avail, ram_room(s), ram_wave.loss, pressure);
+            if (delay > 10) opt_count(OPT_MEM_RETRY, delay - 10);
+        }
+        usleep(delay * 1000);
     } else if (busy && !plan.rescue) usleep(100000);
     return true;
 }
@@ -394,12 +404,16 @@ static void *disk_manage(int map, u8 *copy) {
     u32 pause = 0, refresh = 0;
     u64 prev_gpu = 0, prev_avail = 0, prev_ms = 0, credit = 0;
     bool early = opt_on(OPT_MEM_EARLY) && !disk_try;
+    WaveCache cache_sample = {0};
     for (;;) {
         disk_copy_idle(copy);
         RamInfo s; ram_info(&s);
         int pressure = ram_pressure();
         u64 cache_limit = ram_cache_size(&s, pressure);
-        disk_cache(map, cache_limit);
+        bool sample_cache = opt_on(OPT_MEM_RETRY) && !disk_try && !pushing && ram_rendering();
+        if (wave_cache_due(&cache_sample, sample_cache, disk_clock(), atomic_load(&disk_wrote),
+                           cache_limit, ram_pages.cached, s.total, s.avail, ram_wave.loss, pressure))
+            disk_cache(map, cache_limit);
         if (disk_tracking() && opt_on(OPT_MEM_DISK)) disk_monitor(map, copy, &s, ram_pages.cached, cache_limit);
         u64 cap = ram_limit(), gpu = ram_gpu(), cpu = ram_cpu(&s);
         if (opt_on(OPT_MEM_QUOTA) && disk_sec() >= refresh) {

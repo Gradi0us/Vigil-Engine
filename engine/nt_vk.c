@@ -8,6 +8,8 @@
 //   - callback báo lỗi từ driver vào mã Windows
 // và vài hàm Windows mà chỉ DXVK, VKD3D cần: D3DKMT*.
 #define _GNU_SOURCE
+#include "metric_api.h"
+#include "vk_guest_memory.h"
 #include "nt_ext.h"
 #include "toi_uu.h"
 #include <dlfcn.h>
@@ -56,6 +58,9 @@ typedef struct Device { struct Device *next; u64 h, phys; bool swapchain; int fa
 typedef struct Queue { struct Queue *next; u64 h; Device *dev; u32 family; pthread_mutex_t m; } Queue;
 static Instance *instances; static Device *devices; static Queue *_Atomic queues;
 static int device_count;
+static GuestAllocations guest_memory = GUEST_ALLOCATIONS_INIT;
+uint64_t vigil_guest_vk_bytes(void);
+uint64_t vigil_guest_vk_bytes(void) { return guest_total(&guest_memory); }
 
 static u32 hash_str(const char *s) { u32 h = 2166136261u; for (; *s; s++) h = (h ^ (u8)*s) * 16777619u; return h ^ h >> 13; }
 static int cmd_find(const char *name) {
@@ -335,6 +340,25 @@ static u64 features(Cpu *c, PFN_vkGetPhysicalDeviceFeatures2 f) {
 VK(vkGetPhysicalDeviceFeatures2) { return features(c, H(vkGetPhysicalDeviceFeatures2)); }
 VK(vkGetPhysicalDeviceFeatures2KHR) { return features(c, H(vkGetPhysicalDeviceFeatures2KHR)); }
 static Device *device_of(u64 h) { pthread_mutex_lock(&lock); Device *d = devices; while (d && d->h != h) d = d->next; pthread_mutex_unlock(&lock); return d; }
+VK(vkAllocateMemory) {
+    u64 device = arg(c, 0);
+    const VkMemoryAllocateInfo *info = P(VkMemoryAllocateInfo, 1);
+    VkDeviceMemory *out = P(VkDeviceMemory, 3);
+    u64 fp = fp_enter();
+    VkResult result = H(vkAllocateMemory)(device, info, NULL, out);
+    fp_leave(fp);
+    if (result == 0) guest_allocated(&guest_memory, device, *out, info->allocationSize);
+    return (u32)result;
+}
+VK(vkFreeMemory) {
+    u64 device = arg(c, 0), handle = arg(c, 1);
+    // Drop the record before the driver can recycle this handle on another thread.
+    guest_released(&guest_memory, device, handle);
+    u64 fp = fp_enter();
+    H(vkFreeMemory)(device, handle, NULL);
+    fp_leave(fp);
+    return 0;
+}
 VK(vkDestroyDevice) {
     u64 h = arg(c, 0);
     if (!h) return 0;
@@ -342,6 +366,7 @@ VK(vkDestroyDevice) {
     pthread_mutex_lock(&lock);
     for (Queue *q = queues; q; q = q->next) if (q->dev && q->dev->h == h) { q->dev = NULL; q->h = 0; } // ô để lại dùng cho queue sau: luồng khác có thể đang đi qua danh sách
     for (Device **p = &devices; *p; p = &(*p)->next) if ((*p)->h == h) { Device *d = *p; *p = d->next; free(d); device_count--; break; }
+    guest_device_gone(&guest_memory, h, !device_count);
     if (device_count) refresh(2); // không refresh khi hết device: hàm cũ có thể còn được hỏi, và lần tạo sau sẽ đặt lại
     pthread_mutex_unlock(&lock);
     return 0;
@@ -718,7 +743,7 @@ static u32 present_host(Queue *q, const VkPresentInfoKHR *p) {
 static u32 present(Queue *q, const VkPresentInfoKHR *p) {
     u64 cmd[16]; u32 n = p->swapchainCount; i32 r = 0, worst = 0;
     if (!n || n > 16) return (u32)VK_ERROR_OUT_OF_HOST_MEMORY;
-    frame_present();
+    frame_present(); METRIC_API(3);
     if (((Swapchain *)p->pSwapchains[0])->host) return present_host(q, p);
     Swapchain *first = (Swapchain *)p->pSwapchains[0]; u64 d = first->dev->h;
     for (u32 k = 0; k < n && !r; k++) { Swapchain *s = (Swapchain *)p->pSwapchains[k]; r = record_copy(s, q, p->pImageIndices[k]); cmd[k] = s->cmd; }

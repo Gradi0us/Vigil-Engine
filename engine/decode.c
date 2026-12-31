@@ -1,6 +1,10 @@
 // Đọc lệnh x86-64, chế độ 64 bit: SSE tới SSE4.2, AVX, AVX2, FMA, F16C, BMI, ADX, AES, SHA, MMX. Không có AVX-512 (CPUID cũng không khai).
 #include "vg.h"
 
+// Một số bài thử GPU liên kết riêng bộ giải mã, không có interp.c.
+extern bool cpu_avx __attribute__((weak));
+extern unsigned vg_cpu_disable __attribute__((weak));
+
 #define X(n) #n,
 const char *const op_name[] = { OPS(X) };
 #undef X
@@ -166,7 +170,9 @@ static bool mmx(D *d, int map, u8 o, int pfx) {
     if (map == 2) { if (pfx || !(o < 0x0c || (o >= 0x1c && o <= 0x1e))) return false; }
     else if (map == 3) { if (pfx || o != 0x0f) return false; imm = 1; }
     else switch (o) {
-    case 0x2a: if (pfx > 1) return false; break;
+    case 0x2a:
+        if (pfx > 1) return false;
+        break;
     case 0x2c: case 0x2d: if (pfx > 1) return false; n = pfx ? 16 : 8; break;
     case 0xd6: if (pfx < 2) return false; only = REG; break;            // MOVQ2DQ, MOVDQ2Q
     case 0x6e: case 0x7e: if (pfx) return false; n = g; break;
@@ -576,6 +582,18 @@ ok:
     }
     i->len = d.p - code;
     if (i->len > 15) goto too_long;
+    // Chặn trước khi tạo block JIT. BMI cũng có tiền tố VEX nhưng không cần XSTATE.
+    unsigned off = &vg_cpu_disable ? vg_cpu_disable : 0;
+    if ((off & VG_NO_BMI1) && i->op == O_TZCNT) i->op = O_BSF;
+    bool disabled = ((off & VG_NO_FMA) && i->op >= O_V_FMADD && i->op <= O_V_FMSUBADD) ||
+                    ((off & VG_NO_F16C) && (i->op == O_V_CVTPH2PS || i->op == O_V_CVTPS2PH)) ||
+                    ((off & VG_NO_BMI1) && i->op >= O_ANDN && i->op <= O_BLSR) ||
+                    ((off & VG_NO_BMI2) && i->op >= O_BZHI && i->op <= O_SHRX);
+    if (disabled || (&cpu_avx && !cpu_avx && ((i->vex && (op_is_vec(i->op) || i->op == O_LDMXCSR || i->op == O_STMXCSR)) ||
+            i->op == O_XGETBV || i->op == O_XSAVE || i->op == O_XRSTOR))) {
+        i->dk = i->sk = K_NONE;
+        trap(&d, T_ILLEGAL);
+    }
     if (lock && i->op != O_UD2 ? !can_lock(i) : lock && i->cond == T_PRIV) trap(&d, T_LOCK);
     return true;
 too_long: // CPU báo #GP, không phải #UD

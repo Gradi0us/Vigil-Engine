@@ -2,6 +2,9 @@
 #define _GNU_SOURCE
 #include "nt_nls.h"
 #include "nt_ext.h"
+#include "vg_cpu_profile.h"
+#include "nt_thieu.h"
+#define set_err(c, e) api_set_error((c), (e))
 #include <dirent.h>
 #include <ctype.h>
 #include <errno.h>
@@ -83,7 +86,7 @@ void log_api(const char *fmt, ...) {
     if (!trace_api) return;
     va_list a; char b[1024];
     va_start(a, fmt); vsnprintf(b, sizeof b, fmt, a); va_end(a);
-    fprintf(stderr, "[api %u] %s\n", self ? self->id : 0, b);
+    fprintf(stderr, "[api %u] %s [hostpid=%d]\n", self ? self->id : 0, b, getpid());
 }
 
 // ======== chữ ========
@@ -224,7 +227,10 @@ static u32 str_out(void *out, u32 cap, const char *s, bool w) {
 u32 errno_to_win(int e) {
     switch (e) {
     case 0: return 0;
-    case EPERM: case EACCES: case EROFS: case EISDIR: case ETXTBSY: return E_ACCESS;
+    case EROFS: return 19; // ERROR_WRITE_PROTECT
+    case ENODEV: case ENXIO: case ESTALE: case ENOTCONN: return 1167;
+    case ENOMEDIUM: return 21;
+    case EPERM: case EACCES: case EISDIR: case ETXTBSY: return E_ACCESS;
     case ENOENT: return E_NOFILE;
     case ENOTDIR: case ELOOP: return E_NOPATH;
     case EMFILE: case ENFILE: return E_TOOMANY;
@@ -251,8 +257,9 @@ void set_errno_err(Cpu *c) { set_err(c, errno_to_win(errno)); }
 
 // ======== bảng handle ========
 
-typedef struct { Obj *o; u32 flags; union { u32 next, access; }; } Slot; // next: ô trống kế tiếp, đếm từ 1
+typedef struct { Obj *o; u32 flags:31, child_process:1; union { u32 next, access; }; } Slot; // next: ô trống kế tiếp, đếm từ 1
 enum { SLOT_LIMIT = 1u << 22 };
+_Static_assert(sizeof(Slot) <= 16, "guest slot footprint");
 static Slot *slots; static u32 slot_cap, slot_free, slot_live;
 // Chỉ xét co khi số đang dùng qua một mốc lũy thừa hai. Giữ nguyên chỉ số còn sống.
 static void slot_trim(void) {
@@ -300,6 +307,17 @@ u64 handle_new_access(Obj *o, u32 access) {
     slot_free = slots[i].next;
     slots[i] = (Slot){ .o = o, .access = access };
     slot_live++;
+    if (trace_api && slot_live >= 4096 && !(slot_live & (slot_live - 1))) {
+        u32 counts[32] = {0};
+        for (u32 k=0; k<slot_cap; k++)
+            if (slots[k].o) counts[(u32)slots[k].o->type & 31]++;
+        u32 top=0;
+        for (u32 k=1;k<32;k++) if(counts[k]>counts[top]) top=k;
+        u32 live = slot_live;
+        UNLOCK(slot_mu);
+        log_api("guest handles pid=%d live=%u dominant=%u count=%u",getpid(),live,top,counts[top]);
+        return (u64)(i + 1) * 4;
+    }
     UNLOCK(slot_mu);
     return (u64)(i + 1) * 4;
 }
@@ -320,17 +338,27 @@ Obj *handle_get(u64 h, int type) {
     if (self) set_err(&self->cpu, E_HANDLE);
     return NULL;
 }
+static void port_destroy(Obj *o);
+static void port_abandon(Obj *o);
 bool handle_close(u64 h) {
     if (h == ~0ull || h == ~0ull - 1) return true;
     LOCK(slot_mu);
     Slot *s = slot_at(h); Obj *o = s ? s->o : NULL;
+    bool abandon = false;
     if (o && !(s->flags & 2)) {
         *s = (Slot){ .next = slot_free }; slot_free = (u32)(h >> 2);
         slot_live--; slot_trim();
+        // Waiters and attached files retain references but are not open handles.
+        if (o->destroy == port_destroy) {
+            abandon = true;
+            for (u32 i=0; i<slot_cap; ++i)
+                if (slots[i].o == o) { abandon=false; break; }
+        }
     }
     else o = NULL; // HANDLE_FLAG_PROTECT_FROM_CLOSE
     UNLOCK(slot_mu);
     if (!o) { if (self) set_err(&self->cpu, E_HANDLE); return false; }
+    if (abandon) port_abandon(o);
     obj_put(o);
     return true;
 }
@@ -374,7 +402,14 @@ bool named_set(const char *name, Obj *o) {
 
 void handle_flag(u64 h, u32 set) { LOCK(slot_mu); Slot *s = slot_at(h); if (s) s->flags |= set; UNLOCK(slot_mu); }
 int handle_inheritable(u64 *out, int max) { int n = 0; LOCK(slot_mu); for (u32 i = 0; i < slot_cap && n < max; i++) if (slots[i].o && slots[i].flags & 1) out[n++] = (u64)(i + 1) * 4; UNLOCK(slot_mu); return n; }
-bool handle_put(u64 h, Obj *o, u32 flags) { // đặt vào đúng số đã biết: handle thừa kế từ tiến trình mẹ
+u32 mapping_rights(u64 h, Obj *o) {
+    LOCK(slot_mu);
+    Slot *s = slot_at(h);
+    u32 rights = s && s->o == o ? s->access : 0;
+    UNLOCK(slot_mu);
+    return rights;
+}
+bool handle_put(u64 h, Obj *o, u32 flags, u32 access) { // đặt vào đúng số đã biết: handle thừa kế từ tiến trình mẹ
     u32 want = (u32)(h >> 2); bool ok = false;
     if (!want || h >> 32 || want > SLOT_LIMIT) return false;
     LOCK(slot_mu);
@@ -385,7 +420,7 @@ bool handle_put(u64 h, Obj *o, u32 flags) { // đặt vào đúng số đã bi�
         for (u32 i = slot_cap; i < n; i++) s[i] = (Slot){ .next = i + 1 < n ? i + 2 : slot_free };
         slot_free = slot_cap + 1; slots = s; slot_cap = n;
     }
-    for (u32 *p = &slot_free; *p; p = &slots[*p - 1].next) if (*p == want) { *p = slots[want - 1].next; slots[want - 1] = (Slot){ .o = o, .flags = flags, .access = ~0u }; ok = true; break; }
+    for (u32 *p = &slot_free; *p; p = &slots[*p - 1].next) if (*p == want) { *p = slots[want - 1].next; slots[want - 1] = (Slot){ .o = o, .flags = flags, .access = access }; ok = true; break; }
     if (ok) slot_live++;
     UNLOCK(slot_mu);
     return ok;
@@ -428,10 +463,58 @@ int sync_group(Cpu *c, const u64 *h, Obj **out, int n) {
 }
 F(CloseHandle) { return handle_close(arg(c, 0)); }
 extern void sync_duplicate(Obj *, u64);
+void handle_mark_child(u64 h);
+Obj *handle_child_target(u64 h);
+void handle_mark_child(u64 h) {
+    LOCK(slot_mu);
+    Slot *s = slot_at(h);
+    if (s) s->child_process = true;
+    UNLOCK(slot_mu);
+}
+Obj *handle_child_target(u64 h) {
+    LOCK(slot_mu);
+    Slot *s = slot_at(h);
+    Obj *o = s && s->child_process && (s->access & 0x40) ? obj_ref(s->o) : NULL;
+    UNLOCK(slot_mu);
+    return o;
+}
+Obj *guest_section_ref(u64 h, u32 *access, bool move);
+Obj *guest_section_ref(u64 h, u32 *access, bool move) {
+    Obj *o = NULL;
+    LOCK(slot_mu);
+    Slot *s = slot_at(h);
+    if (s && s->o->type == OBJ_MAPPING && (!move || !(s->flags & 2))) {
+        *access = s->access;
+        o = s->o;
+        if (move) {
+            *s = (Slot){ .next = slot_free };
+            slot_free = (u32)(h >> 2);
+            slot_live--;
+            slot_trim();
+        } else obj_ref(o);
+    }
+    UNLOCK(slot_mu);
+    return o;
+}
+static bool local_dup_process(u64 process) {
+    if ((u32)process == ~0u) return true;
+    return (mapping_rights(process, &process_obj) & 0x40u) != 0; // PROCESS_DUP_HANDLE
+}
 F(DuplicateHandle) {
+    bool child_process = false;
     u64 *out = P(u64, 3); u32 opt = U32(6);
     u64 src = arg(c, 1);
     u32 access = U32(4);
+    bool local_target = local_dup_process(arg(c, 2));
+    // Never interpret a child's handle number in the local slot table.
+    if (!local_dup_process(arg(c, 0))) {
+        extern u64 proc_receive_section(u64, u64, bool, bool);
+        if (!out || !local_target || !(opt & 2)) return fail(c, E_ACCESS);
+        u64 h = proc_receive_section(arg(c, 0), src, U32(5) != 0, (opt & 1) != 0);
+        if (!h) return fail(c, E_HANDLE);
+        *out = h;
+        return 1;
+    }
     Obj *o;
     if (src == ~0ull - 1 || (u32)src == ~0u) {
         o = handle_get(src, OBJ_ANY);
@@ -440,14 +523,37 @@ F(DuplicateHandle) {
         LOCK(slot_mu);
         Slot *s = slot_at(src);
         o = s ? obj_ref(s->o) : NULL;
+        child_process = s && s->child_process && (s->access & 0x40);
         if (s && (opt & 2)) access = s->access;
         UNLOCK(slot_mu);
     }
     if (!o) return fail(c, E_HANDLE);
+    if (o->type == OBJ_MAPPING && !(opt & 2) && (access & ~mapping_rights(src, o))) {
+        obj_put(o);
+        return fail(c, E_ACCESS);
+    }
     if (!arg(c, 2)) { obj_put(o); return opt & 1 ? handle_close(arg(c, 1)) : fail(c, E_HANDLE); } // không có đích, chỉ xin đóng nguồn: Go làm vậy trước khi đọc ống của tiến trình con
-    if (arg(c, 2) != ~0ull && arg(c, 0) != arg(c, 2)) { Obj *t = handle_get(arg(c, 2), OBJ_PROCESS); obj_put(t); if (!t) { obj_put(o); return fail(c, E_ACCESS); } } // sang tiến trình khác: chưa có
+    // Only a local source reaches this point. A section can be sent with
+    // reduced rights (validated above), including from a real process handle.
+    if (!local_target && out && (o->type==OBJ_MAPPING ||
+        ((opt&2) && (o->type==OBJ_FILE || o->type==OBJ_SHARED || o->type==OBJ_EVENT)))) {
+        extern u64 proc_send_ipc(u64,Obj *,bool,u32,bool);
+        u64 remote=proc_send_ipc(arg(c,2),o,U32(5)!=0,access,(opt&1)!=0);
+        if(remote) {
+            obj_put(o);
+            if(opt&1) handle_close(src);
+            *out=remote;
+            return 1;
+        }
+    }
+    if (!local_target) {
+        log_api("IPC rejected type=%u opt=%u rights=%x", (unsigned)o->type, opt, access);
+        obj_put(o);
+        return fail(c, E_ACCESS);
+    }
     u64 h = handle_new_access(o, access);
     if (!h) { obj_put(o); return fail(c, E_MEMORY); }
+    if (child_process) handle_mark_child(h);
     sync_duplicate(o, h);
     if (U32(5)) handle_flag(h, 1);
     if (opt & 1) handle_close(arg(c, 1));
@@ -460,7 +566,7 @@ F(GetHandleInformation) {
     *P(u32, 1) = v; return 1;
 }
 F(SetHandleInformation) {
-    LOCK(slot_mu); Slot *s = slot_at(arg(c, 0)); if (s) s->flags = (s->flags & ~U32(1)) | (U32(2) & U32(1)); UNLOCK(slot_mu);
+    LOCK(slot_mu); Slot *s = slot_at(arg(c, 0)); if (s) s->flags = (s->flags & ~(U32(1) & 3u)) | (U32(2) & U32(1) & 3u); UNLOCK(slot_mu);
     return s ? 1 : fail(c, E_HANDLE);
 }
 F(CompareObjectHandles) {
@@ -500,7 +606,12 @@ static Region *region_add(u64 base, u64 size, u32 alloc, u32 type, u16 fill) {
     if (!r || !(r->pg = calloc(n, 2))) { free(r); return NULL; }
     r->base = base; r->size = size; r->alloc = alloc; r->type = type;
     if (fill) for (u64 i = 0; i < n; i++) r->pg[i] = fill;
-    if (region_n == region_cap) regions = realloc(regions, (size_t)(region_cap = region_cap ? region_cap * 2 : 256) * sizeof *regions);
+    if (region_n == region_cap) {
+        int cap = region_cap ? region_cap * 2 : 256;
+        Region **next = realloc(regions, (size_t)cap * sizeof *next);
+        if (!next) { free(r->pg); free(r); return NULL; }
+        regions = next; region_cap = cap;
+    }
     int i = region_pos(base) + 1;
     memmove(regions + i + 1, regions + i, (size_t)(region_n++ - i) * sizeof *regions);
     regions[i] = r;
@@ -691,11 +802,13 @@ static void vm_unmap(void *p, u64 size) {
     if (pin) UNLOCK(vm_mu);
 }
 void vg_unalloc(void *p, u64 size) {
+    Obj *map = NULL;
     LOCK(vm_mu);
     Region *r = region_at((u64)p);
-    if (r && r->base == (u64)p) { size = r->size; region_del(r); }
+    if (r && r->base == (u64)p) { size = r->size; map = r->map; region_del(r); }
     UNLOCK(vm_mu);
     vm_unmap(p, size);
+    obj_put(map);
 }
 
 static u32 page_prot(Region *r, u64 at) {
@@ -931,7 +1044,48 @@ static u32 vm_reset(u64 at, u64 size, bool undo) {
 
 extern u64 seh_guard_bytes(void); extern u32 seh_guard_set(u64 to, bool lock);
 static bool own_stack(u64 a, u64 e) { return self && a >= self->stack_low && e > a && e <= self->stack_high; } // ngăn xếp luôn cam kết sẵn, không nằm trong bảng vùng
-static u32 vm_alloc(u64 *addr, u64 size, u32 type, u32 prot) { // trả về mã lỗi Windows
+typedef struct { u64 low, high, alignment; } AllocWindow;
+// vm_mu held. An aligned reserve is ordinary private memory once located.
+// Never use MAP_FIXED to replace a mapping at a guest-requested address.
+static void *map_window(const AllocWindow *w, u64 len) {
+    const int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
+    const u64 span = round_up(len, host_page());
+    const u64 limit = WOW_ON ? 0x7fff0000ull : 0x7fffffff0000ull;
+    const u64 stop = w->high ? w->high + 1 : limit;
+    const u64 align = w->alignment ? w->alignment : GRAN;
+    if (span > stop || align > stop - span) return NULL;
+    if (!w->low && !w->high) {
+        // map_low already supplies GRAN alignment. Reserve only virtual space,
+        // then trim on host-page boundaries before registering the region.
+        u64 reserve = round_up(span, WOW_ON ? GRAN : host_page()) + align - GRAN;
+        if (reserve <= limit) {
+            void *p = map_low(reserve, PROT_NONE, flags, -1, 0);
+            if (p) {
+                u64 base = (u64)p, at = round_up(base, align);
+                if (at <= stop - span && at - base <= reserve - span) {
+                    if (at > base) munmap(p, at - base);
+                    if (base + reserve > at + span)
+                        munmap((void *)(at + span), base + reserve - at - span);
+                    return (void *)at;
+                }
+                munmap(p, reserve);
+            }
+        }
+    }
+    // Explicit inclusive bounds, or too little address space to over-reserve.
+    // Skip entire known regions. Bound retries for foreign mappings.
+    u64 at = w->low ? w->low : align;
+    for (unsigned i = 0; i < 256 && at <= stop - span; ++i) {
+        Region *r = region_at(at);
+        if (r) { at = round_up(r->base + r->size, align); continue; }
+        void *p = map_exact(at, span, PROT_NONE, flags, -1, 0);
+        if (p) return p;
+        if (errno != EEXIST && errno != EINVAL && errno != EPERM) break;
+        at += align;
+    }
+    return NULL;
+}
+static u32 vm_alloc_ex(u64 *addr, u64 size, u32 type, u32 prot, const AllocWindow *window) {
     u64 at = *addr;
     if (!size || size > 0x7FFFFFFF0000ull || !prot_valid(prot)) return E_PARAM;
     if (type & 0x1080000) return vm_reset(at, size, type & 0x1000000);
@@ -942,9 +1096,10 @@ static u32 vm_alloc(u64 *addr, u64 size, u32 type, u32 prot) { // trả về mã
     LOCK(vm_mu);
     if ((type & MEM_RESERVE) || !at) {
         u64 base = at & ~(GRAN - 1), len = round_up(at - base + size, PG);
-        void *p = len < size || (at && !base) ? NULL : map_at(base, len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        void *p = len < size || (at && !base) ? NULL : window ? map_window(window, len) :
+            map_at(base, len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         Region *r = p ? region_add((u64)p, len, prot, MEM_PRIVATE, type & MEM_COMMIT ? (u16)prot : 0) : NULL;
-        if (!r) { if (p) munmap(p, len); err = at ? E_BADADDR : E_MEMORY; }
+        if (!r) { if (p) munmap(p, len); err = at || (window && (window->low || window->high)) ? E_BADADDR : E_MEMORY; }
         else { if (type & MEM_COMMIT) { region_apply(r, 0, len / PG); ram_add(RAM_GAME, (i64)len); } *addr = (u64)p; }
     } else {
         u64 a = at & ~(PG - 1), e = round_up(at + size, PG); Region *r = region_at(a);
@@ -963,6 +1118,9 @@ static u32 vm_alloc(u64 *addr, u64 size, u32 type, u32 prot) { // trả về mã
         int one = 1; if ((forced || ram_limit() || opt_on(OPT_MEM_PAGE) || opt_on(OPT_MEM_CACHE) || ram_held(RAM_GAME) > 256ull << 20) && atomic_compare_exchange_strong(&disk, &one, 2)) disk_start();
     }
     return err;
+}
+static u32 vm_alloc(u64 *addr, u64 size, u32 type, u32 prot) {
+    return vm_alloc_ex(addr, size, type, prot, NULL);
 }
 // Trang con vừa bỏ [a, e) phải là 0 khi cấp lại. Trang của máy chỉ bỏ một phần thì không trả cho máy được: xóa bằng tay, quyền thật đặt lại ở region_apply.
 static void vm_forget(Region *r, u64 a, u64 e) {
@@ -1107,6 +1265,36 @@ static bool vm_query(u64 at, Mbi *m) {
 }
 
 F(VirtualAlloc) { u64 at = arg(c, 0); u32 e = vm_alloc(&at, arg(c, 1), U32(2), U32(3)); log_api("VirtualAlloc %llx %llx = %u", (long long)at, (long long)arg(c, 1), e); return e ? fail(c, e) : at; }
+bool guest_range_ok(const void *p, size_t bytes, bool write);
+static u32 allocation_window(const void *param, u32 count, u64 at, u64 bytes, AllocWindow *out) {
+    if (!param) return E_PARAM;
+    if (count != 1) return E_NOTSUPPORTED;
+    // MEM_EXTENDED_PARAMETER has two 64-bit words in both ABIs, while
+    // MEM_ADDRESS_REQUIREMENTS contains three native-width values.
+    u64 raw[2];
+    if (!guest_range_ok(param, sizeof raw, false)) return E_NOACCESS;
+    memcpy(raw, param, sizeof raw);
+    if (raw[0] != 1) return E_NOTSUPPORTED;
+    const void *req = (const void *)(WOW_ON ? (u64)(u32)raw[1] : raw[1]);
+    if (!req) return E_PARAM;
+    if (WOW_ON) {
+        u32 v[3];
+        if (!guest_range_ok(req, sizeof v, false)) return E_NOACCESS;
+        memcpy(v, req, sizeof v);
+        *out = (AllocWindow){v[0], v[1], v[2]};
+    } else {
+        if (!guest_range_ok(req, sizeof *out, false)) return E_NOACCESS;
+        memcpy(out, req, sizeof *out);
+    }
+    const u64 limit = WOW_ON ? 0x7fff0000ull : 0x7fffffff0000ull;
+    const u64 align = out->alignment ? out->alignment : GRAN;
+    if (at && (out->low || out->high || out->alignment)) return E_PARAM;
+    if (align < GRAN || (align & (align - 1)) || (out->low & (align - 1)) ||
+        out->high >= limit || (out->high && ((out->high + 1) & (GRAN - 1)))) return E_PARAM;
+    const u64 stop = out->high ? out->high + 1 : limit;
+    if (out->low >= stop || bytes > stop - out->low) return E_PARAM;
+    return 0;
+}
 F(VirtualAlloc2) {
     if (arg(c, 0) && arg(c, 0) != ~0ull) {
         Obj *o = handle_get(arg(c, 0), OBJ_PROCESS);
@@ -1115,9 +1303,14 @@ F(VirtualAlloc2) {
         obj_put(o);
         if (!local) return fail(c, E_NOTSUPPORTED);
     }
-    if (U32(6)) return fail(c, arg(c, 5) ? E_NOTSUPPORTED : E_PARAM);
-    u64 at = arg(c, 1);
-    u32 e = vm_alloc(&at, arg(c, 2), U32(3), U32(4));
+    u64 at = arg(c, 1), bytes = arg(c, 2);
+    AllocWindow bounds, *window = NULL;
+    if (U32(6)) {
+        u32 err = allocation_window(P(void, 5), U32(6), at, bytes, &bounds);
+        if (err) return fail(c, err);
+        if (!at && (bounds.low || bounds.high || bounds.alignment > GRAN)) window = &bounds;
+    }
+    u32 e = vm_alloc_ex(&at, bytes, U32(3), U32(4), window);
     return e ? fail(c, e) : at;
 }
 F(VirtualAllocEx) { u64 at = arg(c, 1); u32 e = vm_alloc(&at, arg(c, 2), U32(3), U32(4)); return e ? fail(c, e) : at; }
@@ -1207,6 +1400,9 @@ static u64 bad_ptr(u64 p, u64 n, bool write) {
     if (!n) return 0;
     for (u64 a = p, e = p + n; a < e; a = m.base + m.size) if (a < 0x10000 || !vm_query(a, &m) || m.state != MEM_COMMIT || !(prot_host(m.prot) & (write ? PROT_WRITE : PROT_READ))) return 1;
     return 0;
+}
+bool guest_range_ok(const void *p, size_t bytes, bool write) {
+    return (u64)p <= UINT64_MAX - bytes && !bad_ptr((u64)p, bytes, write);
 }
 F(IsBadReadPtr) { return bad_ptr(arg(c, 0), arg(c, 1), false); }
 F(IsBadWritePtr) { return bad_ptr(arg(c, 0), arg(c, 1), true); }
@@ -1319,7 +1515,7 @@ static void mkdirs(const char *host) {
 }
 static void stubs_make(void); // nt_core_shell.h
 static void root_setup(void) {
-    static const char *const dirs[] = { "Windows/System32/drivers/etc", "Windows/SysWOW64", "Windows/Temp", "Windows/Fonts", "Program Files/Common Files", "Program Files (x86)/Common Files", "ProgramData",
+    static const char *const dirs[] = { "Windows/System32/drivers/etc", "Windows/System32/wbem", "Windows/SysWOW64", "Windows/Temp", "Windows/Fonts", "Program Files/Common Files", "Program Files (x86)/Common Files", "ProgramData",
         "Users/Public/Documents", "Users/vigil/AppData/Local/Temp", "Users/vigil/AppData/LocalLow", "Users/vigil/AppData/Roaming", "Users/vigil/Documents", "Users/vigil/Desktop",
         "Users/vigil/Downloads", "Users/vigil/Music", "Users/vigil/Pictures", "Users/vigil/Videos", "Users/vigil/Saved Games" };
     if (!vg_root[0]) {
@@ -1338,6 +1534,20 @@ static void root_setup(void) {
 }
 static const char *root_dir(void) { static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, root_setup); return vg_root; }
 
+// Optional guest drive alias for a directory already linked by the user.
+// Resolve once per launch. Both cwd and executable must use the same prefix.
+static char external_game[PATH_MAX];
+static void resolve_external_game(void) {
+    const char *enabled = getenv("VIGIL_EXTERNAL_ALIAS");
+    if (!enabled || strcmp(enabled, "1")) return;
+    char path[PATH_MAX], target[PATH_MAX];
+    struct stat st;
+    if (snprintf(path, sizeof path, "%s/ExternalGame", root_dir()) >= (int)sizeof path ||
+        lstat(path, &st) || !S_ISLNK(st.st_mode) || !realpath(path, target) ||
+        strncmp(target, "/storage/", 9) || stat(target, &st) || !S_ISDIR(st.st_mode)) return;
+    strcpy(external_game, target);
+    log_api("External guest directory mapped to C:/ExternalGame");
+}
 static bool under(const char *path, const char *dir, size_t *n) { *n = strlen(dir); return *n > 1 && !strncmp(path, dir, *n) && (path[*n] == '/' || !path[*n]); }
 void path_win(const char *host, char *out, size_t cap) {
     static char real[PMAX];
@@ -1346,7 +1556,12 @@ void path_win(const char *host, char *out, size_t cap) {
     const char *root = root_dir();
     if (!real[0]) { char t[PATH_MAX]; snprintf(real, sizeof real, "%s", realpath(root, t) ? t : root); }
     if (under(host, root, &n) || under(host, real, &n)) snprintf(out, cap, "C:%s", host[n] ? host + n : "/");
-    else snprintf(out, cap, "Z:%s", host);
+    else {
+        static pthread_once_t once = PTHREAD_ONCE_INIT;
+        pthread_once(&once, resolve_external_game);
+        if (under(host, external_game, &n)) snprintf(out, cap, "C:/ExternalGame%s", host+n);
+        else snprintf(out, cap, "Z:%s", host);
+    }
     for (char *p = out; *p; p++) if (*p == '/') *p = '\\';
     n = strlen(out);
     while (n > 3 && out[n - 1] == '\\') out[--n] = 0;
@@ -1395,18 +1610,43 @@ static bool path_extended(const char *p) {
     return is_sep(p[0]) && (is_sep(p[1]) || p[1] == '?') && p[2] == '?' && is_sep(p[3]);
 }
 
+// The volume IDs must be identical for drive queries, handles and mapped views.
+static const char *drive_device(int d) {
+    return d == 'C' ? "\\Device\\HarddiskVolume1" : d == 'Z' ? "\\Device\\HarddiskVolume2" : NULL;
+}
+static const char *drive_volume(int d) {
+    return d == 'C' ? "\\\\?\\Volume{56474c00-0000-0000-0000-000000000043}" :
+           d == 'Z' ? "\\\\?\\Volume{56474c00-0000-0000-0000-00000000005a}" : NULL;
+}
+
 // Đường dẫn bất kỳ -> dạng đầy đủ "X:\a\b", đã gộp "." và "..", bỏ dấu chấm và dấu cách ở cuối tên
 bool path_full(const char *p, char *out, size_t cap) {
     char cwd[PMAX]; bool raw = false;
     if (path_extended(p)) { p += 4; raw = true; }
     else if (!strncmp(p, "\\\\.\\", 4) || !strncmp(p, "//?/", 4)) p += 4;
     if (cap < 4 || !*p || (is_sep(p[0]) && is_sep(p[1]))) return false; // UNC: không có mạng
-    cwd_get(cwd, sizeof cwd);
+    if (raw && !strncasecmp(p, "Volume{", 7)) {
+        for (const char *d = "CZ"; *d; d++) {
+            const char *id = drive_volume(*d) + 4;
+            size_t n = strlen(id);
+            if (!strncasecmp(p, id, n) && is_sep(p[n])) {
+                out[0] = *d; strcpy(out + 1, ":\\");
+                return path_parts(p + n, out, cap, 3, true);
+            }
+        }
+        return false;
+    }
+    // Absolute drive paths never depend on the process CWD. Avoid taking the
+    // shared CWD lock and copying the directory on every parallel asset query.
     if (((p[0] | 32) >= 'a' && (p[0] | 32) <= 'z') && p[1] == ':') {
         char d = (char)(p[0] & ~32); p += 2;
+        if (!is_sep(*p)) cwd_get(cwd, sizeof cwd);
         if (!is_sep(*p) && cwd[0] == d) snprintf(out, cap, "%s", cwd); else { out[0] = d; strcpy(out + 1, ":\\"); }
-    } else if (is_sep(p[0])) { out[0] = cwd[0]; strcpy(out + 1, ":\\"); }
-    else snprintf(out, cap, "%s", cwd);
+    } else {
+        cwd_get(cwd, sizeof cwd);
+        if (is_sep(p[0])) { out[0] = cwd[0]; strcpy(out + 1, ":\\"); }
+        else snprintf(out, cap, "%s", cwd);
+    }
     return path_parts(p, out, cap, 3, raw);
 }
 
@@ -1660,7 +1900,23 @@ static File files = { .next = &files, .prev = &files };
 MUTEX(file_mu);
 
 typedef struct Packet { struct Packet *next; u64 key, ov, status; u32 bytes; } Packet;
-struct Port { Obj o; pthread_mutex_t mu; pthread_cond_t cv; Packet *head, **tail; };
+struct Port { Obj o; pthread_mutex_t mu; pthread_cond_t cv; Packet *head, **tail, *spare; unsigned cached; bool closed; Obj *alert; };
+Obj *event_new(bool manual, bool set);
+void completion_event_set(Obj *o);
+// Transfer this generation to the poster before waking guest threads.
+static void port_unlock_notify(Port *p) {
+    Obj *alert = p->alert;
+    p->alert = NULL;
+    UNLOCK(p->mu);
+    if (alert) { completion_event_set(alert); obj_put(alert); }
+}
+static void port_abandon(Obj *o) {
+    Port *p = (Port *)o;
+    LOCK(p->mu);
+    p->closed=true;
+    pthread_cond_broadcast(&p->cv);
+    port_unlock_notify(p);
+}
 
 static void names_free(char **v, int n) { for (int i = 0; i < n; i++) free(v[i]); free(v); }
 static void watch_file_gone(File *f); static int watch_cancel(File *f, u64 ov); static bool ex_finish(u64 ov, u32 err, u32 n); // nt_core_ext.h
@@ -1748,7 +2004,40 @@ static bool share_ok(const struct stat *st, u32 access, u32 share) { // đang gi
 }
 
 extern u64 nhan2_device_open(const char *name, u32 access, u32 *err) __attribute__((weak)); // nt_them_nhan2.c: \\.\PhysicalDriveN, \\.\C:, \\.\CdRom0
+static u64 file_open_impl(Cpu *c, const char *name, u32 access, u32 share, u32 disp, u32 flags);
+static void hyp_file_event(const char *path, const char *op, u32 disp, u32 error) {
+    if (!path || !main_module || strcasecmp(main_module->name, "hyp.exe")) return;
+    const char *flag = getenv("VIGIL_HISTORY");
+    if (!flag || *flag != '1') return;
+    const char *leaf = path;
+    for (const char *p = path; *p; p++) if (*p == '/' || *p == '\\') leaf = p + 1;
+    static const char *const names[] = {"gamedata.dat", "gamedata.dat.crc", "appstore.dat",
+        "usersettings.dat", "GenshinImpact.exe", "config.ini", "Genshin Impact game"};
+    static _Atomic u32 hits[sizeof names / sizeof *names];
+    for (unsigned i = 0; i < sizeof names / sizeof *names; i++) if (!strcasecmp(leaf, names[i])) {
+        if (atomic_fetch_add_explicit(&hits[i], 1, memory_order_relaxed) < 32)
+            fprintf(stderr, "[R1824] op=%s file=%s disposition=%u error=%u\n", op, names[i], disp, error);
+        return;
+    }
+}
 static u64 file_open(Cpu *c, const char *name, u32 access, u32 share, u32 disp, u32 flags) {
+    u64 h = file_open_impl(c, name, access, share, disp, flags);
+    if (opt_on(OPT_API_ERRORS) && name) {
+        // Count only the documented log basename. No paths or payloads leave here.
+        const char *leaf = name;
+        for (const char *p = name; *p; ++p) if (is_sep(*p)) leaf = p + 1;
+        if (!strcasecmp(leaf, "output_log.txt")) {
+            u32 error = h == BAD_HANDLE ? get_err(c) : 0;
+            api_stage(QA_LOG_OPEN);
+            api_stage(h != BAD_HANDLE ? QA_LOG_OPEN_OK :
+                      error == 2 || error == 3 ? QA_LOG_MISSING :
+                      error == 5 ? QA_LOG_ACCESS : error == 32 ? QA_LOG_SHARING : QA_LOG_OTHER);
+        }
+    }
+    hyp_file_event(name, "open", disp, h == BAD_HANDLE ? get_err(c) : 0);
+    return h;
+}
+static u64 file_open_impl(Cpu *c, const char *name, u32 access, u32 share, u32 disp, u32 flags) {
     char h[PMAX]; struct stat st; const char *pipe; bool ex = true;
     if (!name || !*name) return failv(c, E_NOPATH, BAD_HANDLE);
     if ((pipe = pipe_name(name))) return pipe_open(c, pipe, access, flags);
@@ -1783,7 +2072,10 @@ static u64 file_open(Cpu *c, const char *name, u32 access, u32 share, u32 disp, 
             close(fd); fd = -1;
         }
     }
-    if (!host_mode(c, name, h, disp == 3 && !wr && !ap && !(access & (A_DELETE | 0x110)) && !(flags & 0x04000000))) return BAD_HANDLE;
+    if (!host_mode(c, name, h, disp == 3 && !wr && !ap && !(access & (A_DELETE | 0x110)) && !(flags & 0x04000000))) {
+        if (get_err(c) == E_NOPATH) history_missing(name, E_NOPATH, disp, "resolve");
+        return BAD_HANDLE;
+    }
     LOCK(file_mu);
     ex = !stat(h, &st);
     if (!ex) { u32 e = path_err(h); if (disp == 3 || disp == 5 || e != E_NOFILE) err = e; else if (is_sep(name[strlen(name) - 1])) err = E_NAME; }
@@ -1800,7 +2092,7 @@ static u64 file_open(Cpu *c, const char *name, u32 access, u32 share, u32 disp, 
             // mở cả đọc lẫn ghi khi được: khóa vùng kiểu chia sẻ cần quyền đọc
             bool want = wr || ap || disp == 2;
             fd = open(h, o | (want ? O_RDWR : O_RDONLY), 0666);
-            if (fd < 0 && errno == EACCES && want) fd = open(h, o | O_WRONLY, 0666);
+            if (fd < 0 && errno == EACCES && want && !rd) fd = open(h, o | O_WRONLY, 0666);
             if (fd < 0 && errno == EACCES && !want && !rd) fd = open(h, O_PATH | O_CLOEXEC);
         }
         if (fd < 0) err = path_err(h);
@@ -1812,25 +2104,46 @@ static u64 file_open(Cpu *c, const char *name, u32 access, u32 share, u32 disp, 
     }
     UNLOCK(file_mu);
     log_api("CreateFile %s -> %s = %u", name, h, err);
+    if (err == E_NOPATH)
+        history_missing(name, err, disp, !ex ? "lookup" : S_ISDIR(st.st_mode) ? "directory" : "open");
     if (err) return failv(c, err, BAD_HANDLE);
 opened:;
     if (f->type == FT_DISK && !f->dir && opt_on(OPT_IO_AHEAD)) { // chương trình tự nói trước cách đọc
         if (flags & 0x08000000) ((FileX *)f)->run = 2;
         else if (flags & 0x10000000) { posix_fadvise(f->fd, 0, 0, POSIX_FADV_RANDOM); ((FileX *)f)->random = true; }
     }
-    u64 r = handle_new(&f->o);
+    // Keep the expanded file rights in the handle table for NtQueryObject
+    // and DUPLICATE_SAME_ACCESS, including implicit CreateFile rights.
+    u32 granted = (access & 0x001f01ffu) | 0x00100080u;
+    u64 r = handle_new_access(&f->o, granted);
     if (!r) { obj_put(&f->o); return failv(c, E_TOOMANY, BAD_HANDLE); }
     set_err(c, disp != 3 && ex && (disp == 2 || disp == 4) ? E_EXISTS : 0);
     return r;
 }
 static u64 keep_inherit(u64 h, u64 sa) { if (h && h != BAD_HANDLE && sa && *(u32 *)(sa + 16)) handle_flag(h, 1); return h; } // SECURITY_ATTRIBUTES.bInheritHandle
-AW(CreateFile) { STR(p, 0); return keep_inherit(file_open(c, p, U32(1), U32(2), U32(4), U32(5)), arg(c, 3)); }
+AW(CreateFile) {
+    STR(p, 0);
+    u64 h = file_open(c, p, U32(1), U32(2), U32(4), U32(5));
+
+    return keep_inherit(h, arg(c, 3));
+}
 F(CreateFile2) { bool w = true; STR(p, 0); u32 *e = P(u32, 4); return keep_inherit(file_open(c, p, U32(1), U32(2), U32(3), e ? e[1] | e[2] : 0), e ? *(u64 *)(e + 4) : 0); }
 
 // Báo xong cho OVERLAPPED: sự kiện của người gọi, rồi cổng hoàn tất
-static void port_post(Port *p, u64 key, u64 ov, u32 bytes, u64 status) {
-    Packet *k = malloc(sizeof *k); *k = (Packet){ NULL, key, ov, status, bytes };
-    LOCK(p->mu); *p->tail = k; p->tail = &k->next; pthread_cond_signal(&p->cv); UNLOCK(p->mu);
+static u32 port_post(Port *p, u64 key, u64 ov, u32 bytes, u64 status) {
+    LOCK(p->mu);
+    if (p->closed) { UNLOCK(p->mu); return E_HANDLE; }
+    Packet *k = p->spare;
+    if (k) { p->spare = k->next; p->cached--; }
+    else {
+        UNLOCK(p->mu);
+        k = malloc(sizeof *k);
+        if (!k) return E_MEMORY;
+        LOCK(p->mu);
+        if (p->closed) { UNLOCK(p->mu); free(k); return E_HANDLE; }
+    }
+    *k = (Packet){ NULL, key, ov, status, bytes };
+    *p->tail = k; p->tail = &k->next; pthread_cond_signal(&p->cv); port_unlock_notify(p); return 0;
 }
 static u32 to_status(u32 e); static u64 dev_rw(Cpu *c, File *f, void *buf, u32 n, u32 *got, Ov *ov, bool wr); static bool dev_nt_rw(Cpu *c, bool wr, u32 *st); // nt_core_dev.h
 static void ov_done(Cpu *c UNUSED, File *f, Ov *ov, u32 err, u64 n) {
@@ -1862,6 +2175,10 @@ static ssize_t fd_io(int fd, void *p, size_t n, i64 off, bool write_) {
         free(t); errno = e; return r;
     }
 }
+#ifdef VIGIL_QA_USB
+int qa_usb_known(int fd);
+ssize_t qa_usb_read(int fd, void *buf, size_t len, int64_t offset);
+#endif
 static u64 file_rw(Cpu *c, u64 h, void *buf, u32 n, u32 *got, Ov *ov, bool wr) {
     if (got) *got = 0;
     Obj *any = handle_get(h, OBJ_ANY);
@@ -1874,6 +2191,17 @@ static u64 file_rw(Cpu *c, u64 h, void *buf, u32 n, u32 *got, Ov *ov, bool wr) {
     i64 off = -1; u64 done = 0; u32 err = 0;
     if (ov && f->type == FT_DISK) { off = (i64)((u64)ov->off_hi << 32 | ov->off); if (off < 0) off = wr && off == -1 ? lseek(f->fd, 0, SEEK_END) : 0; }
     if (wr && f->fd == 1) fflush(stdout);
+#ifdef VIGIL_QA_USB
+    if (f->type == FT_DISK && !f->dir && qa_usb_known(f->fd)) {
+        if (wr) err = E_ACCESS;
+        else if (n) {
+            ssize_t nr = qa_usb_read(f->fd, buf, n, off);
+            if (nr < 0) err = errno_to_win(errno);
+            else done = (u64)nr;
+        }
+        goto completed_disk_io;
+    }
+#endif
     if (!wr && n >= 256 << 10 && f->type == FT_DISK && !f->dir && opt_on(OPT_MEM_FILE)) {
         u64 at = off < 0 ? (u64)lseek(f->fd, 0, SEEK_CUR) : (u64)off, skip = 0, got_ = span_read(f->fd, (u64)buf, n, at, &skip);
         if (got_) { // phần đầu lẻ trang
@@ -1889,7 +2217,11 @@ static u64 file_rw(Cpu *c, u64 h, void *buf, u32 n, u32 *got, Ov *ov, bool wr) {
         done += (u64)r;
         if (!wr && f->type != FT_DISK) break; // ống và bàn phím: có bao nhiêu trả bấy nhiêu
     }
-    if (err && done) err = 0;
+#ifdef VIGIL_QA_USB
+completed_disk_io:
+#endif
+    if (wr && !err && done < n) err = E_DISKFULL;
+    if (err && done && f->type != FT_DISK) err = 0;
     if (fl_on() && !wr && f->type == FT_DISK) fl_add(CPU_FRAMELOG_READ, done);
     if (!wr && done && f->type == FT_DISK && opt_on(OPT_IO_AHEAD)) ahead_read(f, off, done);
     if (off >= 0 && !(f->flags & 0x40000000)) lseek(f->fd, off + (i64)done, SEEK_SET);
@@ -1927,9 +2259,8 @@ F(CancelIoEx) { Obj *so = handle_get(arg(c, 0), OBJ_SOCKET); if (so) { bool hit 
     File *f = file_get(c, arg(c, 0), 0); if (!f) return 0; int n = f->pipe ? pipe_cancel(f, arg(c, 1)) : f->ops ? f->ops->cancel ? f->ops->cancel(f, arg(c, 1)) : 0 : f->dir ? watch_cancel(f, arg(c, 1)) : 0; obj_put(&f->o); return n ? 1 : fail(c, E_NOTFOUND); }
 F(CancelSynchronousIo) { return fail(c, E_NOTFOUND); }
 
-static void port_destroy(Obj *o);
 void port_complete(Obj *port, u64 key, u64 overlapped, u32 bytes, u32 status) { if (port) port_post((Port *)port, key, overlapped, bytes, status); }
-static void port_destroy(Obj *o) { Port *p = (Port *)o; for (Packet *k = p->head, *n; k; k = n) { n = k->next; free(k); } pthread_mutex_destroy(&p->mu); pthread_cond_destroy(&p->cv); free(p); }
+static void port_destroy(Obj *o) { Port *p = (Port *)o; obj_put(p->alert); *p->tail = p->spare; for (Packet *k = p->head, *n; k; k = n) { n = k->next; free(k); } pthread_mutex_destroy(&p->mu); pthread_cond_destroy(&p->cv); free(p); }
 F(CreateIoCompletionPort) {
     u64 fh = arg(c, 0), ph = arg(c, 1); Port *p;
     if (ph) { p = (Port *)handle_get(ph, OBJ_OTHER); if (!p || p->o.destroy != port_destroy) { obj_put((Obj *)p); return fail(c, E_HANDLE); } }
@@ -1950,28 +2281,66 @@ F(CreateIoCompletionPort) {
     return ph;
 }
 static Port *port_get(Cpu *c, u64 h) { Port *p = (Port *)handle_get(h, OBJ_OTHER); if (p && p->o.destroy != port_destroy) { obj_put(&p->o); p = NULL; set_err(c, E_HANDLE); } return p; }
-F(PostQueuedCompletionStatus) { Port *p = port_get(c, arg(c, 0)); if (!p) return 0; port_post(p, arg(c, 2), arg(c, 3), U32(1), 0); obj_put(&p->o); return 1; }
+F(PostQueuedCompletionStatus) { Port *p = port_get(c, arg(c, 0)); if (!p) return 0; u32 err = port_post(p, arg(c, 2), arg(c, 3), U32(1), 0); obj_put(&p->o); return err ? fail(c, err) : 1; }
 static int port_take(Port *p, Packet *out, int max, u32 ms) {
-    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); t.tv_sec += ms / 1000; t.tv_nsec += (long)(ms % 1000) * 1000000; if (t.tv_nsec >= 1000000000) { t.tv_sec++; t.tv_nsec -= 1000000000; }
+    struct timespec t;
     int n = 0, r = 0;
     LOCK(p->mu);
-    while (!p->head && !r) r = ms == ~0u ? pthread_cond_wait(&p->cv, &p->mu) : ms ? pthread_cond_timedwait(&p->cv, &p->mu, &t) : ETIMEDOUT;
-    for (Packet *k; n < max && (k = p->head); n++) { out[n] = *k; if (!(p->head = k->next)) p->tail = &p->head; free(k); }
+    if (!p->head && ms && ms != ~0u) {
+        clock_gettime(CLOCK_MONOTONIC, &t);
+        t.tv_sec += ms / 1000; t.tv_nsec += (long)(ms % 1000) * 1000000;
+        if (t.tv_nsec >= 1000000000) { t.tv_sec++; t.tv_nsec -= 1000000000; }
+    }
+    while (!p->head && !r && !p->closed) r = ms == ~0u ? pthread_cond_wait(&p->cv, &p->mu) : ms ? pthread_cond_timedwait(&p->cv, &p->mu, &t) : ETIMEDOUT;
+    if (p->closed) { UNLOCK(p->mu); return -1; }
+    for (Packet *k; n < max && (k = p->head); n++) {
+        out[n] = *k;
+        if (!(p->head = k->next)) p->tail = &p->head;
+        if (p->cached < 128) { k->next = p->spare; p->spare = k; p->cached++; }
+        else free(k);
+    }
     UNLOCK(p->mu);
     return n;
+}
+enum { PORT_APC = -2 };
+static int port_alertable(Port *p, Packet *out, int max, i64 deadline) {
+    for (;;) {
+        LOCK(p->mu);
+        if (p->closed) { UNLOCK(p->mu); return -1; }
+        if (p->head) {
+            UNLOCK(p->mu);
+            int n = port_take(p, out, max, 0);
+            if (n) return n;
+            continue;
+        }
+        if (!p->alert) p->alert = event_new(true, false);
+        Obj *event = obj_ref(p->alert);
+        UNLOCK(p->mu);
+        u32 status = wait_objs(1, &event, false, deadline, true);
+        obj_put(event);
+        if (status == 0xc0) return PORT_APC;
+        if (status) return 0;
+    }
 }
 F(GetQueuedCompletionStatus) {
     Port *p = port_get(c, arg(c, 0)); Packet k;
     if (!p) { *P(u64, 3) = 0; return 0; }
     int n = port_take(p, &k, 1, U32(4)); obj_put(&p->o);
-    if (!n) { *P(u64, 3) = 0; return fail(c, E_TIMEOUT); }
+    if (n <= 0) { *P(u64, 3) = 0; return fail(c, n < 0 ? 735 : E_TIMEOUT); }
     *P(u32, 1) = k.bytes; *P(u64, 2) = k.key; *P(u64, 3) = k.ov;
     return !(k.status >> 31 & 1) ? 1 : fail(c, nt_to_win((u32)k.status));
 }
 F(GetQueuedCompletionStatusEx) {
     Port *p = port_get(c, arg(c, 0)); Packet k[64]; u64 *e = P(u64, 1); u32 max = U32(2);
     if (!p) return 0;
-    int n = port_take(p, k, max < 64 ? (int)max : 64, U32(4)); obj_put(&p->o);
+    if (!max || !e || !P(u32, 3)) { obj_put(&p->o); return fail(c, E_PARAM); }
+    int limit = max < 64 ? (int)max : 64;
+    u32 ms = U32(4);
+    int n = U32(5) ? port_alertable(p, k, limit, ms == ~0u ? -1 : ms ? mono_ns() + ms * 1000000ll : 0)
+                   : port_take(p, k, limit, ms);
+    obj_put(&p->o);
+    if (n == PORT_APC) { *P(u32, 3) = 0; return fail(c, 0xc0); }
+    if (n < 0) { *P(u32, 3) = 0; return fail(c, 735); } // ERROR_ABANDONED_WAIT_0
     *P(u32, 3) = (u32)n;
     for (int i = 0; i < n; i++, e += 4) { e[0] = k[i].key; e[1] = k[i].ov; e[2] = k[i].status; e[3] = k[i].bytes; }
     return n ? 1 : fail(c, E_TIMEOUT);
@@ -2023,7 +2392,9 @@ F(FlushFileBuffers) {
 }
 F(SetEndOfFile) {
     File *f = file_get(c, arg(c, 0), A_WRITE); if (!f) return 0;
-    int r = ftruncate(f->fd, lseek(f->fd, 0, SEEK_CUR)); if (r) set_errno_err(c);
+    off_t pos = lseek(f->fd, 0, SEEK_CUR);
+    int r = pos < 0 ? -1 : ftruncate(f->fd, pos);
+    if (r) set_errno_err(c);
     obj_put(&f->o); return !r;
 }
 F(SetFileValidData) { return fail(c, E_NOPRIV); }
@@ -2101,9 +2472,11 @@ F(SetFileTime) {
 typedef struct { u32 attr; FT birth, access, write; u32 serial, size_hi, size_lo, links, id_hi, id_lo; } ByHandle;
 _Static_assert(sizeof(ByHandle) == 52, "BY_HANDLE_FILE_INFORMATION");
 enum { VOL_SERIAL = 0x56470050 };
+// Use the backing filesystem identity across aliases, file IDs and NT queries.
+static u32 volume_serial(u64 dev) { return (u32)dev ^ VOL_SERIAL; }
 F(GetFileInformationByHandle) {
     struct stat st; if (!file_stat(c, arg(c, 0), &st, NULL)) return 0;
-    *P(ByHandle, 1) = (ByHandle){ attr_of(&st), ft_make(birth_ft(&st)), ft_make(ts_ft(st.st_atim)), ft_make(ts_ft(st.st_mtim)), (u32)st.st_dev ^ VOL_SERIAL,
+    *P(ByHandle, 1) = (ByHandle){ attr_of(&st), ft_make(birth_ft(&st)), ft_make(ts_ft(st.st_atim)), ft_make(ts_ft(st.st_mtim)), volume_serial(st.st_dev),
         (u32)((u64)st.st_size >> 32), (u32)st.st_size, (u32)st.st_nlink, (u32)((u64)st.st_ino >> 32), (u32)st.st_ino };
     return 1;
 }
@@ -2136,7 +2509,9 @@ static char **dir_list(const char *host, const char *pat, bool dots, int *n) { /
     return v;
 }
 static bool stat_in(const char *dir, const char *name, struct stat *st) {
-    char b[PMAX + NAME_MAX]; snprintf(b, sizeof b, "%s/%s", strcmp(dir, "/") ? dir : "", name);
+    char b[PMAX + NAME_MAX + 1];
+    if ((size_t)snprintf(b, sizeof b, "%s/%s", strcmp(dir, "/") ? dir : "", name) >= sizeof b)
+        return false;
     return !stat(b, st) || !lstat(b, st);
 }
 
@@ -2147,15 +2522,18 @@ static AttrData attr_data(const struct stat *st) {
 }
 typedef struct { Obj o; char *dir, **names; int n, i; bool only_dirs; } Find;
 static void find_destroy(Obj *o) { Find *f = (Find *)o; names_free(f->names, f->n); free(f->dir); free(f); }
+static void find_write(void *out, bool w, const char *name, const struct stat *st) {
+    memset(out, 0, w ? 592 : 320);
+    *(AttrData *)out = attr_data(st);
+    if (w) a2w(name, -1, (u16 *)((u8 *)out + 44), 260); else snprintf((char *)out + 44, 260, "%s", name);
+}
 static bool find_step(Find *f, void *out, bool w) { // WIN32_FIND_DATA: 592 byte bản W, 320 byte bản A
     struct stat st;
     while (f->i < f->n) {
         const char *name = f->names[f->i++];
         if (!stat_in(f->dir, name, &st)) continue;
         if (f->only_dirs && !S_ISDIR(st.st_mode)) continue;
-        memset(out, 0, w ? 592 : 320);
-        *(AttrData *)out = attr_data(&st);
-        if (w) a2w(name, -1, (u16 *)((u8 *)out + 44), 260); else snprintf((char *)out + 44, 260, "%s", name);
+        find_write(out, w, name, &st);
         return true;
     }
     return false;
@@ -2174,14 +2552,16 @@ static u64 find_first(Cpu *c, const char *p, void *out, u32 op, bool w) {
         return handle_new(&f->o);
     }
     if (!strncmp(p, "\\\\.\\", 4) && !strchr(p + 4, ':')) return failv(c, E_NAME, BAD_HANDLE);
-    snprintf(d, sizeof d, "%s", p);
+    if ((size_t)snprintf(d, sizeof d, "%s", p) >= sizeof d) return failv(c, E_TOOLONG, BAD_HANDLE);
     char *s = NULL; for (char *q = d; *q; q++) if (is_sep(*q)) s = q;
     if (s) { pat = s + 1; } else if (d[0] && d[1] == ':') pat = d + 2; else pat = d;
     if (!*pat) {
         if (path_host(d, h, sizeof h) && !stat(h, &st) && !S_ISDIR(st.st_mode)) return failv(c, 267, BAD_HANDLE);
         return failv(c, E_NOFILE, BAD_HANDLE);
     }
-    char pattern[1024]; snprintf(pattern, sizeof pattern, "%s", pat);
+    char pattern[1024];
+    if ((size_t)snprintf(pattern, sizeof pattern, "%s", pat) >= sizeof pattern)
+        return failv(c, E_TOOLONG, BAD_HANDLE);
     *pat = 0; if (!*d) strcpy(d, ".");
     if (!strcmp(pattern, ".") || !strcmp(pattern, "..")) { strcpy(pattern, "*"); }
     else if (strncmp(p, "\\\\?\\", 4) && !strpbrk(pattern, "*?")) {
@@ -2194,15 +2574,40 @@ static u64 find_first(Cpu *c, const char *p, void *out, u32 op, bool w) {
         drop_last(h);
         if (!*h) strcpy(h, "/");
     } else if (!host_of(c, d, h)) return BAD_HANDLE;
-    if (stat(h, &st)) return failv(c, errno == ENOTDIR ? 267 : E_NOPATH, BAD_HANDLE);
-    if (!S_ISDIR(st.st_mode)) return failv(c, 267, BAD_HANDLE);
+    bool exact = opt_on(OPT_IO_DIR) && !strpbrk(pattern, "*?<>\"") && pattern[strlen(pattern) - 1] != '.';
+    // An exact match consumes the entire search. Use one fresh metadata
+    // snapshot, never keep a directory listing or reuse it across calls.
+    bool found = exact && stat_in(h, pattern, &st);
+    if (!found) {
+        if (stat(h, &st)) return failv(c, errno == ENOTDIR ? 267 : E_NOPATH, BAD_HANDLE);
+        if (!S_ISDIR(st.st_mode)) return failv(c, 267, BAD_HANDLE);
+    }
+    if (exact) {
+        char hit[NAME_MAX + 1];
+        if (!found && (dir_find(h, pattern, hit, sizeof hit) <= 0 || !stat_in(h, hit, &st)))
+            return failv(c, E_NOFILE, BAD_HANDLE);
+        if (op == 1 && !S_ISDIR(st.st_mode)) return failv(c, E_NOFILE, BAD_HANDLE);
+        const char *leaf = found ? pattern : hit;
+#ifdef __ANDROID__
+        // Shared storage can accept mismatched case in stat(). Use the
+        // directory entry for display, retaining the fresh file metadata.
+        size_t base;
+        if (found && (under(h, "/storage", &base) || under(h, "/sdcard", &base) ||
+                      strstr(h, "/ExternalGame")) &&
+            dir_find(h, pattern, hit, sizeof hit) > 0 && strcmp(hit, pattern)) {
+            struct stat alternate;
+            if (stat_in(h, hit, &alternate) && alternate.st_dev == st.st_dev && alternate.st_ino == st.st_ino)
+                leaf = hit;
+        }
+#endif
+        Find *f = calloc(1, sizeof *f);
+        if (!f) return failv(c, 8, BAD_HANDLE);
+        obj_init(&f->o, OBJ_FIND, find_destroy);
+        find_write(out, w, leaf, &st);
+        return handle_new(&f->o);
+    }
     char full[PMAX]; bool root = path_full(d, full, sizeof full) && !full[3];
-    int n; char **v = NULL, hit[NAME_MAX + 1];
-    if (opt_on(OPT_IO_DIR) && !strpbrk(pattern, "*?<>\"") && pattern[strlen(pattern) - 1] != '.') { // hỏi đúng một tên: khỏi đọc cả thư mục
-        n = stat_in(h, pattern, &st) ? snprintf(hit, sizeof hit, "%s", pattern) > 0 : dir_find(h, pattern, hit, sizeof hit) > 0;
-        if (!n) return failv(c, E_NOFILE, BAD_HANDLE);
-        v = malloc(sizeof *v); *v = strdup(hit);
-    } else v = dir_list(h, pattern, !root, &n);
+    int n; char **v = dir_list(h, pattern, !root, &n);
     if (!v) { set_errno_err(c); return BAD_HANDLE; }
     Find *f = calloc(1, sizeof *f); obj_init(&f->o, OBJ_FIND, find_destroy);
     f->dir = strdup(h); f->names = v; f->n = n; f->only_dirs = op == 1;
@@ -2223,25 +2628,81 @@ static u32 do_delete(const char *h, bool dir) {
     if (!ok) return E_SHARING;
     return (dir ? rmdir(h) : unlink(h)) ? errno_to_win(errno) : 0;
 }
+static bool forced(const char *what);
 static u32 do_copy(const char *a, const char *b, bool keep) {
-    struct stat st, dt; int in = open(a, O_RDONLY | O_CLOEXEC);
+    struct stat st, dt;
+    int in = open(a, O_RDONLY | O_CLOEXEC | O_NONBLOCK), out = -1;
     if (in < 0) return path_err(a);
-    fstat(in, &st);
-    if (S_ISDIR(st.st_mode)) { close(in); return E_ACCESS; }
-    bool ex = !stat(b, &dt);
-    if (ex && (keep || S_ISDIR(dt.st_mode) || !(dt.st_mode & 0222) || (dt.st_ino == st.st_ino && dt.st_dev == st.st_dev))) { close(in); return keep ? E_FILEEXISTS : dt.st_ino == st.st_ino ? E_SHARING : E_ACCESS; }
-    int out = open(b, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666); u32 err = 0;
-    if (out < 0) { err = path_err(b); close(in); return err; }
+    u32 err = 0;
+    char tmp[PMAX];
+    const char *target = b;
+    if (fstat(in, &st)) { err = errno_to_win(errno); goto done; }
+    if (!S_ISREG(st.st_mode)) { err = E_ACCESS; goto done; }
+    bool ex = !lstat(b, &dt);
+    if (!ex && errno != ENOENT) { err = path_err(b); goto done; }
+    LOCK(file_mu);
+    bool readable = share_ok(&st, A_READ, 7);
+    UNLOCK(file_mu);
+    if (!readable) { err = E_SHARING; goto done; }
+    if (ex) {
+        if (keep) { err = E_FILEEXISTS; goto done; }
+        if (dt.st_ino == st.st_ino && dt.st_dev == st.st_dev) { err = E_SHARING; goto done; }
+        if (!S_ISREG(dt.st_mode) || !(dt.st_mode & 0222)) { err = E_ACCESS; goto done; }
+        if (access(b, W_OK)) { err = errno_to_win(errno); goto done; }
+        LOCK(file_mu);
+        bool ok = share_ok(&dt, A_WRITE | A_DELETE, 7);
+        UNLOCK(file_mu);
+        if (!ok) { err = E_SHARING; goto done; }
+        // Chỉ thay bản cũ sau khi đã đẩy đủ dữ liệu xuống ổ.
+        const char *slash = strrchr(b,'/');
+        int n = snprintf(tmp, sizeof tmp, "%.*s.vigil-XXXXXX", slash ? (int)(slash-b+1) : 0, b);
+        if (n < 0 || (size_t)n >= sizeof tmp) { err = E_TOOLONG; goto done; }
+        target = tmp;
+        out = mkostemp(tmp, O_CLOEXEC);
+    } else out = open(b, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+    if (out < 0) { err = path_err(b); goto done; }
+    struct stat created;
+    if (fstat(out, &created)) { err = errno_to_win(errno); close(out); goto done; }
     char *buf = malloc(1 << 18);
-    for (ssize_t n; !err && (n = read(in, buf, 1 << 18)) != 0;) {
+    if (!buf) err = E_MEMORY;
+    off_t total = 0;
+    while (!err) {
+        ssize_t n = read(in, buf, 1 << 18);
+        if (n < 0 && errno == EINTR) continue;
         if (n < 0) { err = errno_to_win(errno); break; }
-        for (ssize_t k = 0; k < n;) { ssize_t r = write(out, buf + k, (size_t)(n - k)); if (r < 0) { err = errno_to_win(errno); break; } k += r; }
+        if (!n) { if (total < st.st_size) err = E_IODEVICE; break; }
+        for (ssize_t k = 0; k < n;) {
+            ssize_t r = write(out, buf + k, (size_t)(n - k));
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) { err = r ? errno_to_win(errno) : E_DISKFULL; break; }
+            k += r;
+            total += r;
+        }
     }
     free(buf);
-    futimens(out, (struct timespec[2]){ st.st_atim, st.st_mtim });
-    if (!(st.st_mode & 0222)) fchmod(out, 0444);
-    close(in); close(out);
-    if (err) unlink(b);
+    if (!err && forced("copy-unplug")) err = errno_to_win(ENODEV);
+    if (!err && forced("copy-ro")) err = errno_to_win(EROFS);
+    if (!err) {
+        futimens(out, (struct timespec[2]){ st.st_atim, st.st_mtim });
+        if (!(st.st_mode & 0222)) fchmod(out, 0444);
+        else if (ex) fchmod(out, dt.st_mode & 0777);
+        if (fsync(out)) err = errno_to_win(errno);
+    }
+    if (close(out) && !err) err = errno_to_win(errno);
+    struct stat current;
+    if (lstat(target, &current) || current.st_dev != created.st_dev || current.st_ino != created.st_ino) {
+        if (!err) err = 1167;
+        goto done;
+    }
+    if (!err && ex) {
+        struct stat now;
+        if (lstat(b,&now)) err = path_err(b);
+        else if (now.st_dev != dt.st_dev || now.st_ino != dt.st_ino) err = E_SHARING;
+        else if (rename(tmp,b)) err = path_err(b);
+    }
+    if (err) unlink(target);
+done:
+    close(in);
     return err;
 }
 static u32 do_move(const char *a, const char *b, u32 flags) {
@@ -2260,8 +2721,20 @@ static u32 do_move(const char *a, const char *b, u32 flags) {
         return 0;
     }
     if (errno != EXDEV || S_ISDIR(st.st_mode) || !(flags & 2)) return path_err(b);
-    u32 e = do_copy(a, b, false);
-    if (!e && unlink(a)) e = errno_to_win(errno);
+    u32 e = do_copy(a, b, !(flags & 1));
+    if (!e) {
+        char dir[PMAX];
+        snprintf(dir, sizeof dir, "%s", b);
+        char *slash = strrchr(dir, '/');
+        if (slash) slash[slash == dir] = 0;
+        int fd = open(slash ? dir : ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (fd < 0) return errno_to_win(errno);
+        if (fsync(fd)) e = errno_to_win(errno);
+        close(fd);
+        if (!e && lstat(a, &dt)) e = path_err(a);
+        if (!e && (st.st_dev != dt.st_dev || st.st_ino != dt.st_ino)) e = E_SHARING;
+        if (!e && unlink(a)) e = errno_to_win(errno);
+    }
     return e;
 }
 // Cho cmd nhỏ và SHFileOperation: đường dẫn kiểu Windows, trả mã lỗi
@@ -2311,7 +2784,18 @@ static u64 make_dir(Cpu *c, int i, bool w) {
     return fail(c, errno == EEXIST ? E_EXISTS : errno == ENOENT || errno == ENOTDIR ? E_NOPATH : errno_to_win(errno));
 }
 AW(CreateDirectory) { return make_dir(c, 0, w); }
-AW(CreateDirectoryEx) { return make_dir(c, 1, w); }
+AW(CreateDirectoryEx) {
+    // Windows opens the template first, even when the destination exists.
+    STR(src, 0);
+    if (src && bad_name(src)) return fail(c, E_NAME);
+    char h[PMAX]; struct stat st;
+    if (!host_mode(c, src, h, true)) return 0;
+    if (stat(h, &st)) return fail(c, path_err(h));
+    if (!S_ISDIR(st.st_mode)) return fail(c, E_NOTADIR);
+    STR(dst, 1);
+    if (dst && !cmpi(src, dst)) return fail(c, E_NAME);
+    return make_dir(c, 1, w);
+}
 AW(MoveFile) { HOST(a, 0); HOST(b, 1); RET(do_move(a, b, 2)); }
 AW(MoveFileEx) { if (!arg(c, 1)) return U32(2) & 4 ? 1 : fail(c, E_PARAM); HOST(a, 0); HOST(b, 1); RET(do_move(a, b, U32(2))); } // bit 4: xóa khi khởi động lại, bỏ qua
 AW(MoveFileWithProgress) { HOST(a, 0); HOST(b, 1); RET(do_move(a, b, U32(4))); }
@@ -2321,19 +2805,18 @@ AW(CopyFileEx) { READ_HOST(a, 0); HOST(b, 1); RET(do_copy(a, b, U32(5) & 1)); }
 #undef READ_HOST
 AW(ReplaceFile) {
     HOST(a, 0); HOST(b, 1); struct stat st;
-    if (stat(a, &st) || stat(b, &st)) return fail(c, E_NOFILE);
-    if (arg(c, 2)) { HOST(k, 2); u32 e = do_move(a, k, 1); if (e) return fail(c, e); }
+    if (stat(a, &st)) return fail(c, path_err(a));
+    if (stat(b, &st)) return fail(c, path_err(b));
+    if (arg(c, 2)) { HOST(k, 2); u32 e = do_copy(a, k, false); if (e) return fail(c, e); }
     RET(do_move(b, a, 1));
 }
 // Android cấm app tạo liên kết cứng, thẻ nhớ FAT thì không có thứ đó: báo như ổ FAT của Windows để chương trình tự chép. Thư mục không có quyền ghi thì vẫn là "bị từ chối".
 static bool link_barred(const char *to, const char *from) { char d[PMAX]; struct stat st; snprintf(d, sizeof d, "%s", to); char *s = strrchr(d, '/'); if (!s) return false; s[s == d] = 0; return !access(d, W_OK | X_OK) && !stat(from, &st) && S_ISREG(st.st_mode); }
-static bool forced(const char *what);
 AW(CreateHardLink) { HOST(a, 0); HOST(b, 1); if (!forced("link") && !link(b, a)) return 1; int e = forced("link") ? EACCES : errno; if ((e == EPERM || e == EACCES || e == EOPNOTSUPP) && link_barred(a, b)) return fail(c, E_FUNCTION); return fail(c, e == ENOENT ? path_err(b) : errno_to_win(e)); }
 AW(CreateSymbolicLink) { return fail(c, E_NOPRIV); }
 static bool stat_plain(const char *p, struct stat *st) { char f[PMAX], h[PMAX]; return p && *p && opt_on(OPT_IO_DIR) && !path_device(p) && path_plain(p, f, h, sizeof h, true, NULL) >= 0 && !stat(h, st); } // gõ đúng tên thì một lời gọi là đủ
-AW(GetFileAttributes) {
-    { STR(p, 0); if (p && bad_name(p)) return failv(c, E_NAME, BAD32); }
-    STR(p, 0); char h[PMAX]; struct stat st;
+static u64 attr_impl(Cpu *c, const char *p) {
+    char h[PMAX]; struct stat st;
     if (!stat_plain(p, &st)) {
         if (!host_mode(c, p, h, true)) return BAD32;
         if (stat(h, &st) && lstat(h, &st)) return failv(c, path_err(h), BAD32);
@@ -2341,8 +2824,14 @@ AW(GetFileAttributes) {
     if (!S_ISDIR(st.st_mode) && is_sep(p[strlen(p) - 1])) return failv(c, E_NAME, BAD32);
     return attr_of(&st);
 }
-AW(GetFileAttributesEx) {
-    STR(p, 0); struct stat st; char h[PMAX];
+AW(GetFileAttributes) {
+    STR(p, 0);
+    u64 result = attr_impl(c, p);
+    hyp_file_event(p, "probe", 0, result == BAD32 ? get_err(c) : 0);
+    return result;
+}
+static u64 attr_implEx(Cpu *c, const char *p) {
+    char h[PMAX]; struct stat st;
     if (U32(1) || (p && path_device(p))) return fail(c, E_PARAM);
     if (p && bad_name(p)) return fail(c, E_NAME);
     if (!stat_plain(p, &st)) {
@@ -2351,6 +2840,12 @@ AW(GetFileAttributesEx) {
     }
     if (!S_ISDIR(st.st_mode) && is_sep(p[strlen(p) - 1])) return fail(c, E_NAME);
     *P(AttrData, 2) = attr_data(&st); return 1;
+}
+AW(GetFileAttributesEx) {
+    STR(p, 0);
+    u64 result = attr_implEx(c, p);
+    hyp_file_event(p, "probeEx", 0, result == 0 ? get_err(c) : 0);
+    return result;
 }
 AW(SetFileAttributes) { // chỉ giữ được READONLY
     HOST(h, 0); struct stat st;
@@ -2380,14 +2875,28 @@ static u64 dir_info(Cpu *c, File *f, u32 cls, u8 *out, u32 cap) {
     }
     return last ? 1 : fail(c, E_NOMOREFILES);
 }
+// The NT and Win32 queries return the same layouts. Guest buffers can be unaligned.
+static void file_basic_info(u8 *out, const struct stat *st) {
+    const u64 info[5] = { birth_ft(st), ts_ft(st->st_atim), ts_ft(st->st_mtim), ts_ft(st->st_ctim), attr_of(st) };
+    memcpy(out, info, sizeof info);
+}
+static void file_standard_info(u8 *out, const struct stat *st, const File *f) {
+    const u64 size[2] = { (u64)st->st_blocks * 512, f->dir ? 0 : (u64)st->st_size };
+    const u32 links = (u32)st->st_nlink;
+    memcpy(out, size, sizeof size);
+    memcpy(out + 16, &links, sizeof links);
+    out[20] = f->del;
+    out[21] = f->dir;
+    out[22] = out[23] = 0;
+}
 F(GetFileInformationByHandleEx) {
     u32 cls = U32(1), cap = U32(3); u8 *o = P(u8, 2); File *f; struct stat st; u64 r = 1;
     if (!file_stat(c, arg(c, 0), &st, &f)) return 0;
-    static const u8 need[24] = { [0] = 40, [1] = 24, [2] = 8, [7] = 8, [8] = 12, [9] = 8, [18] = 24 };
+    static const u8 need[24] = { [0] = 40, [1] = 24, [2] = 8, [7] = 8, [8] = 12, [9] = 8, [16] = 28, [17] = 4, [18] = 24 };
     if (cls < 24 && need[cls] > cap) r = fail(c, E_BADLENGTH);
     else switch (cls) {
-    case 0: { u64 *q = (u64 *)o; q[0] = birth_ft(&st); q[1] = ts_ft(st.st_atim); q[2] = ts_ft(st.st_mtim); q[3] = ts_ft(st.st_ctim); q[4] = attr_of(&st); break; }
-    case 1: { u64 *q = (u64 *)o; q[0] = (u64)st.st_blocks * 512; q[1] = f->dir ? 0 : (u64)st.st_size; q[2] = 0; *(u32 *)(o + 16) = (u32)st.st_nlink; o[20] = f->del; o[21] = f->dir; break; }
+    case 0: file_basic_info(o, &st); break;
+    case 1: file_standard_info(o, &st, f); break;
     case 2: {
         char p[PMAX]; path_win(f->host ? f->host : "/", p, sizeof p); u32 n = (u32)a2w(p + 2, -1, NULL, 0); // không kèm chữ ổ đĩa
         *(u32 *)o = n * 2;
@@ -2398,7 +2907,19 @@ F(GetFileInformationByHandleEx) {
     case 8: memset(o, 0, 12); break;
     case 9: ((u32 *)o)[0] = attr_of(&st); ((u32 *)o)[1] = 0; break;
     case 10: case 11: case 14: case 15: r = dir_info(c, f, cls, o, cap); break;
-    case 18: memset(o, 0, 24); ((u64 *)o)[0] = (u64)st.st_dev ^ VOL_SERIAL; ((u64 *)o)[1] = st.st_ino; break;
+    case 16: { // FILE_STORAGE_INFO. Same virtual sectors as GetDiskFreeSpace.
+        if (f->type != FT_DISK) { r = fail(c, E_PARAM); break; }
+        const u32 geometry[7] = { 512, 4096, 4096, 4096, 3, 0, 0 };
+        memcpy(o, geometry, sizeof geometry);
+        break;
+    }
+    case 17: { // FILE_ALIGNMENT_INFO.AlignmentRequirement is a mask.
+        if (f->type != FT_DISK) { r = fail(c, E_PARAM); break; }
+        const u32 mask = 3;
+        memcpy(o, &mask, sizeof mask);
+        break;
+    }
+    case 18: memset(o, 0, 24); ((u64 *)o)[0] = volume_serial(st.st_dev); ((u64 *)o)[1] = st.st_ino; break;
     default: r = fail(c, E_PARAM);
     }
     obj_put(&f->o); return r;
@@ -2435,16 +2956,35 @@ F(SetFileInformationByHandle) {
     }
     obj_put(&f->o); return r;
 }
+static bool fd_dos_path(int fd, const char *host, char *out, size_t cap) {
+    char link[64], h[PMAX];
+    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(link, h, sizeof h - 1);
+    if (n > 0 && (size_t)n < sizeof h - 1) h[n] = 0;
+    else if (host) snprintf(h, sizeof h, "%s", host);
+    else return false;
+    if (h[0] != '/' || !strncmp(h, "/memfd:", 7)) return false;
+    path_win(h, out, cap);
+    return true;
+}
+static bool volume_path(const char *dos, u32 volume, char *out, size_t cap) {
+    if (!dos[0] || dos[1] != ':') return false;
+    int d = dos[0] & ~32;
+    const char *prefix = volume == 1 ? drive_volume(d) : volume == 2 ? drive_device(d) : volume == 4 ? "" : "\\\\?\\";
+    if (!prefix) return false;
+    int n = snprintf(out, cap, "%s%s", prefix, volume ? dos + 2 : dos);
+    return n > 0 && (size_t)n < cap;
+}
 AW(GetFinalPathNameByHandle) {
-    File *f = file_get(c, arg(c, 0), 0); char l[64], h[PMAX], p[PMAX + 8]; ssize_t n = -1;
+    u32 flags = U32(3), volume = flags & 7;
+    if ((flags & ~15u) || (volume & (volume - 1))) return fail(c, E_PARAM);
+    File *f = file_get(c, arg(c, 0), 0);
     if (!f) return 0;
-    snprintf(l, sizeof l, "/proc/self/fd/%d", f->fd); n = readlink(l, h, sizeof h - 1);
-    if (n > 0) h[n] = 0; else snprintf(h, sizeof h, "%s", f->host ? f->host : "");
+    char dos[PMAX + 4], path[PMAX + 64];
+    bool found = fd_dos_path(f->fd, f->host, dos, sizeof dos);
     obj_put(&f->o);
-    if (h[0] != '/') return fail(c, E_NOFILE);
-    strcpy(p, "\\\\?\\"); path_win(h, p + 4, sizeof p - 4);
-    if (U32(3) & 4) memmove(p, p + 6, strlen(p + 6) + 1); // VOLUME_NAME_NONE
-    return str_out(P(void, 1), U32(2), p, w);
+    if (!found || !volume_path(dos, volume, path, sizeof path)) return fail(c, E_NOFILE);
+    return str_out(P(void, 1), U32(2), path, w);
 }
 
 // Ổ đĩa
@@ -2452,26 +2992,35 @@ static int drive_of(const char *p) { return p && p[0] && p[1] == ':' ? p[0] & ~3
 AW(GetDriveType) { STR(p, 0); if (!p) return 3; int d = drive_of(p); if (!d && is_sep(p[0]) && !p[1]) return 3; return (d == 'C' || d == 'Z') && (!p[2] || (is_sep(p[2]) && !p[3])) ? 3 : 1; }
 F(GetLogicalDrives) { return 1u << 2 | 1u << 25; }
 AW(GetLogicalDriveStrings) {
-    static const char s[] = "C:\\\0Z:\\"; u32 cap = U32(0); // kèm hai số 0 ở cuối
+    static const char s[] = "C:\\\0Z:\\\0"; u32 cap = U32(0);
     if (cap < sizeof s + 0u || !arg(c, 1)) return sizeof s;
     for (u32 i = 0; i < sizeof s; i++) { if (w) P(u16, 1)[i] = (u8)s[i]; else P(char, 1)[i] = s[i]; }
-    return 8;
+    return sizeof s - 1;
 }
-static bool disk_free(Cpu *c, const char *p, struct statvfs *s) {
+static bool disk_free(Cpu *c, const char *p, struct statvfs *s, u32 *serial) {
     char h[PMAX]; if (!p) p = "."; 
     if (!host_of(c, p, h)) return false;
+    // Windows disk-space queries require an existing directory. statvfs
+    // alone accepts regular files and would report the containing volume.
+    struct stat st;
+    if (stat(h, &st)) {
+        set_err(c, errno == ENOENT || errno == ENOTDIR ? E_NOPATH : errno_to_win(errno));
+        return false;
+    }
+    if (!S_ISDIR(st.st_mode)) { set_err(c, E_NOTADIR); return false; }
     if (statvfs(h, s)) { set_err(c, path_err(h)); return false; }
+    if (serial) *serial = volume_serial(st.st_dev);
     return true;
 }
 AW(GetDiskFreeSpaceEx) {
-    STR(p, 0); struct statvfs s; if (!disk_free(c, p, &s)) return 0;
+    STR(p, 0); struct statvfs s; if (!disk_free(c, p, &s, NULL)) return 0;
     if (P(u64, 1)) *P(u64, 1) = (u64)s.f_bavail * s.f_frsize;
     if (P(u64, 2)) *P(u64, 2) = (u64)s.f_blocks * s.f_frsize;
     if (P(u64, 3)) *P(u64, 3) = (u64)s.f_bfree * s.f_frsize;
     return 1;
 }
 AW(GetDiskFreeSpace) {
-    STR(p, 0); struct statvfs s; if (!disk_free(c, p, &s)) return 0;
+    STR(p, 0); struct statvfs s; if (!disk_free(c, p, &s, NULL)) return 0;
     u64 per = 8 * 512, f = (u64)s.f_bavail * s.f_frsize / per, t = (u64)s.f_blocks * s.f_frsize / per;
     if (P(u32, 1)) *P(u32, 1) = 8;
     if (P(u32, 2)) *P(u32, 2) = 512;
@@ -2479,30 +3028,82 @@ AW(GetDiskFreeSpace) {
     if (P(u32, 4)) *P(u32, 4) = t > 0x7fffffff ? 0x7fffffff : (u32)t;
     return 1;
 }
-AW(GetVolumeInformation) {
-    STR(p, 0); int d = p ? drive_of(p) : 'C';
-    if (d != 'C' && d != 'Z') return fail(c, E_NOPATH);
-    if (P(void, 1)) str_out(P(void, 1), U32(2), d == 'C' ? "Vigil" : "Host", w);
-    if (P(u32, 3)) *P(u32, 3) = VOL_SERIAL + (d == 'Z');
+static u64 volume_info(Cpu *c, bool w, int drive, u32 serial, const struct statvfs *volume) {
+    if (P(void, 1)) str_out(P(void, 1), U32(2), drive == 'C' ? "Vigil" : "Host", w);
+    if (P(u32, 3)) *P(u32, 3) = serial;
     if (P(u32, 4)) *P(u32, 4) = 255;
-    if (P(u32, 5)) *P(u32, 5) = 0x3E706FF & ~0x90000u;
+    if (P(u32, 5)) *P(u32, 5) = (0x3E706FF & ~0x90000u) | ((volume->f_flag & ST_RDONLY) ? 0x80000u : 0);
     if (P(void, 6)) str_out(P(void, 6), U32(7), "NTFS", w);
     return 1;
+}
+AW(GetVolumeInformation) {
+    STR(p, 0); char full[PMAX];
+    if (!path_full(p ? p : ".", full, sizeof full)) return fail(c, E_NOPATH);
+    struct statvfs volume;
+    u32 serial;
+    if (!disk_free(c, full, &volume, &serial)) return 0;
+    return volume_info(c, w, full[0], serial, &volume);
 }
 F(GetVolumeInformationByHandleW) {
     File *f = (File *)handle_get(arg(c, 0), OBJ_FILE);
     if (!f) return 0;
+    struct statvfs volume;
+    if (fstatvfs(f->fd, &volume)) { set_errno_err(c); obj_put(&f->o); return 0; }
+    char dos[PMAX + 4];
+    u32 serial = volume_serial(f->dev);
+    int drive = fd_dos_path(f->fd, NULL, dos, sizeof dos) ? dos[0] : 'C';
     obj_put(&f->o);
-    if (P(void, 1)) str_out(P(void, 1), U32(2), "Vigil", true);
-    if (P(u32, 3)) *P(u32, 3) = VOL_SERIAL;
-    if (P(u32, 4)) *P(u32, 4) = 255;
-    if (P(u32, 5)) *P(u32, 5) = 0x3E706FF & ~0x90000u;
-    if (P(void, 6)) str_out(P(void, 6), U32(7), "NTFS", true);
+    return volume_info(c, true, drive, serial, &volume);
+}
+// A single DOS drive may span several filesystems. Walk up from the nearest
+// existing directory, stopping at the mount boundary or the guest drive root.
+// Keep the original DOS spelling, even for aliases such as C:\ExternalGame.
+static bool volume_mount(char *dos) {
+    char host[PMAX];
+    if (!path_host(dos, host, sizeof host)) return false;
+    size_t end = strlen(dos), best = 0;
+    struct stat st;
+    dev_t dev = 0;
+    for (;;) {
+        if (!stat(host, &st) && S_ISDIR(st.st_mode)) {
+            if (best && dev != st.st_dev) break;
+            dev = st.st_dev;
+            best = end;
+        } else if (best) break;
+        if (end <= 3) break;
+        char *slash = strrchr(host, '/');
+        if (!slash) break;
+        slash[slash == host] = 0;
+        while (end > 3 && dos[end-1] != '\\') --end;
+        if (end > 3) --end;
+    }
+    if (!best) return false;
+    if (dos[best-1] != '\\') dos[best++] = '\\';
+    dos[best] = 0;
+    return true;
+}
+AW(GetVolumePathName) {
+    STR(p, 0); char full[PMAX + 1];
+    if (!p || !path_full(p, full, PMAX)) return fail(c, E_NAME);
+    if (!volume_mount(full)) return fail(c, E_NOPATH);
+    if (!P(void, 1) || str_out(P(void, 1), U32(2), full, w) > U32(2)) return fail(c, E_TOOLONG);
     return 1;
 }
-AW(GetVolumePathName) { STR(p, 0); char f[PMAX]; if (!p || !path_full(p, f, sizeof f)) return fail(c, E_NAME); f[3] = 0; if (U32(2) < 4) return fail(c, E_TOOLONG); str_out(P(void, 1), U32(2), f, w); return 1; }
 AW(SetVolumeLabel) { return fail(c, E_ACCESS); }
-AW(QueryDosDevice) { STR(p, 0); if (!p) return fail(c, E_SMALLBUF); int d = drive_of(p); if (d != 'C' && d != 'Z') return fail(c, E_NOFILE); u32 r = str_out(P(void, 1), U32(2), d == 'C' ? "\\Device\\HarddiskVolume1" : "\\Device\\HarddiskVolume2", w); if (r >= U32(2)) return fail(c, E_SMALLBUF); return r + 2; }
+AW(QueryDosDevice) {
+    STR(p, 0);
+    static const char drives[] = "C:\0Z:\0";
+    const char *s = p ? drive_device(drive_of(p)) : drives;
+    if (!s || (p && p[2])) return fail(c, E_NOFILE);
+    u32 n = p ? (u32)strlen(s) + 2 : (u32)sizeof drives;
+    if (!arg(c, 1) || U32(2) < n) return fail(c, E_SMALLBUF);
+    for (u32 i = 0; i < n; i++) {
+        char ch = i + 1 == n ? 0 : s[i];
+        if (w) P(u16, 1)[i] = (u8)ch;
+        else P(char, 1)[i] = ch;
+    }
+    return n;
+}
 
 extern u64 nhan2_ioctl(u64 h, u32 code, const void *in, u32 nin, void *out, u32 nout, u32 *got) __attribute__((weak)); // nt_them_nhan2.c: 0 xong, 1 không biết mã, còn lại là mã lỗi
 
@@ -2558,11 +3159,29 @@ AW(OpenFileMapping) {
     if (!o && n && *n) { Mapping *m = mapping_named(n, false, NULL, -1, 0, 0, &old); if (m) { o = &m->o; named_set(n, o); } }
     if (!o) return fail(c, E_NOFILE);
     if (o->type != OBJ_MAPPING) { obj_put(o); return fail(c, E_HANDLE); }
-    return handle_new(o);
+    // Reopening a section grants only the rights requested by this handle.
+    u32 access = U32(0);
+    if (!access) { obj_put(o); return fail(c, E_ACCESS); }
+    if (access == 1u) access = 4u; // FILE_MAP_COPY needs SECTION_MAP_READ
+    if (access & 0x20u) access = (access & ~0x20u) | 8u; // FILE_MAP_EXECUTE
+    if (access & 0x80000000u) access |= 0x20005u; // GENERIC_READ
+    if (access & 0x40000000u) access |= 0x20002u; // GENERIC_WRITE
+    if (access & 0x20000000u) access |= 0x20008u; // GENERIC_EXECUTE
+    access &= ~0xe0000000u;
+    u64 h = handle_new_access(o, access);
+    if (!h) { obj_put(o); return fail(c, E_TOOMANY); }
+    if (U32(1)) handle_flag(h, 1);
+    return h;
 }
 static u64 map_view(Cpu *c, u64 h, u32 access, u64 off, u64 size, u64 at) {
     Mapping *m = (Mapping *)handle_get(h, OBJ_MAPPING); u32 err = 0; void *p = NULL;
     if (!m) return 0;
+    u32 required = (access & 2) ? 2u : 4u;
+    if (access & 0x20) required |= 8u;
+    if (m->gpu_shared || (mapping_rights(h, &m->o) & required) != required) {
+        obj_put(&m->o);
+        return fail(c, E_ACCESS);
+    }
     bool wr = access & 2, cow = (access & 0x1F) == 1 || (wr && (m->prot == PAGE_WRITECOPY || m->prot == 0x80)); // FILE_MAP_COPY = 1
     if (off & (GRAN - 1) || at & (GRAN - 1)) err = E_ALIGN;
     else if (off >= m->size || (size && size > round_up(m->size, PG) - off)) err = E_ACCESS;
@@ -2574,10 +3193,19 @@ static u64 map_view(Cpu *c, u64 h, u32 access, u64 off, u64 size, u64 at) {
         if (access & 0x20 && m->prot >= 0x10) pp <<= 4;
         LOCK(vm_mu);
         p = map_at(at, size, prot_host(pp), cow ? MAP_PRIVATE : MAP_SHARED, m->fd, (i64)(m->base + off));
-        if (!p) err = at ? E_BADADDR : E_MEMORY; else { region_add((u64)p, size, pp, MEM_MAPPED, (u16)pp); ram_add(RAM_FILE, (i64)size); }
+        if (!p) err = at ? E_BADADDR : E_MEMORY;
+        else {
+            Region *r = region_add((u64)p, size, pp, MEM_MAPPED, (u16)pp);
+            if (!r) { munmap(p, size); err = E_MEMORY; }
+            else {
+                // Transfer this reference. Views outlive file and section handles.
+                r->map = &m->o;
+                ram_add(RAM_FILE, (i64)size);
+            }
+        }
         UNLOCK(vm_mu);
     }
-    obj_put(&m->o);
+    if (err) obj_put(&m->o);
     return err ? fail(c, err) : (u64)p;
 }
 F(MapViewOfFile) { return map_view(c, arg(c, 0), U32(1), U64LH(3, 2), arg(c, 4), 0); }
@@ -2588,12 +3216,14 @@ static u64 unmap_view(Cpu *c, u64 at) {
     Region *r = region_at(at);
     if (!r || r->type != MEM_MAPPED) { UNLOCK(vm_mu); return fail(c, E_BADADDR); }
     u64 base = r->base, size = r->size; bool exec = false;
+    Obj *map = r->map;
     for (u64 i = 0; i < size / PG; i++) exec |= (r->pg[i] & PAGE_EXEC) != 0;
     region_del(r);
     UNLOCK(vm_mu);
     if (exec) code_changed(base, size);
     ram_add(RAM_FILE, -(i64)size);
     vm_unmap((void *)base, size);
+    obj_put(map); // named section cleanup can take other locks, never under vm_mu
     return 1;
 }
 F(UnmapViewOfFile) { return unmap_view(c, arg(c, 0)); }
@@ -2617,11 +3247,22 @@ void std_handle_set(int i, u64 h) { std_handle(i); std_h[i] = h; }
 F(GetStdHandle) { for (int i = 0; i < 3; i++) if (std_id[i] == U32(0)) return std_handle(i); return failv(c, E_HANDLE, BAD_HANDLE); }
 F(SetStdHandle) { for (int i = 0; i < 3; i++) if (std_id[i] == U32(0)) { std_handle(i); std_h[i] = arg(c, 1); return 1; } return fail(c, E_HANDLE); }
 
-static int con_fd(Cpu *c, u64 h) { File *f = file_get(c, h, 0); if (!f) return -1; int fd = f->fd; obj_put(&f->o); return fd; }
-static int con_tty(Cpu *c, u64 h) { int fd = con_fd(c, h); if (fd >= 0 && !isatty(fd)) { set_err(c, E_HANDLE); return -1; } return fd; }
+static int con_fd(Cpu *c, u64 h, bool console_io) {
+    File *f = file_get(c, h, 0);
+    if (!f) return -1;
+    int fd = f->fd;
+    // Read/WriteConsole must not consume or inject bytes on redirected pipes.
+    if (console_io && f->type == FT_PIPE) {
+        fd = -1;
+        set_err(c, E_FUNCTION);
+    }
+    obj_put(&f->o);
+    return fd;
+}
+static int con_tty(Cpu *c, u64 h) { int fd = con_fd(c, h, false); if (fd >= 0 && !isatty(fd)) { set_err(c, E_HANDLE); return -1; } return fd; }
 static bool is_input(int fd) { return fd == 0 || (fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY; }
 AW(WriteConsole) {
-    int fd = con_fd(c, arg(c, 0)); u32 n = U32(2);
+    int fd = con_fd(c, arg(c, 0), true); u32 n = U32(2);
     if (fd < 0) return 0;
     char *t = w ? w2a_dup(P(u16, 1), n) : P(char, 1); size_t k = w ? w2a(P(u16, 1), n, NULL, 0) : n; bool ok = true;
     for (size_t i = 0; i < k && ok;) { ssize_t r = write(fd, t + i, k - i); if (r < 0 && errno != EINTR) ok = false; else if (r > 0) i += (size_t)r; }
@@ -2632,7 +3273,7 @@ AW(WriteConsole) {
 }
 AW(ReadConsole) { // trả về một dòng, kết thúc bằng \r\n như Windows
     static __thread char line[8192]; static __thread size_t have, pos;
-    int fd = con_fd(c, arg(c, 0)); u32 cap = U32(2), n = 0;
+    int fd = con_fd(c, arg(c, 0), true); u32 cap = U32(2), n = 0;
     if (fd < 0) return 0;
     if (pos >= have) {
         ssize_t r; do r = read(fd, line, sizeof line - 1); while (r < 0 && errno == EINTR);
@@ -2758,16 +3399,31 @@ F(FileTimeToSystemTime) { u64 v = ft_get(P(FT, 0)); if (v >> 63) return fail(c, 
 F(SystemTimeToFileTime) { if (!st_valid(P(St, 0))) return fail(c, E_PARAM); *P(FT, 1) = ft_make(st_ft(P(St, 0))); return 1; }
 F(FileTimeToLocalFileTime) { *P(FT, 1) = ft_make(ft_get(P(FT, 0)) + (u64)(tz_off() * 10000000)); return 1; }
 F(LocalFileTimeToFileTime) { *P(FT, 1) = ft_make(ft_get(P(FT, 0)) - (u64)(tz_off() * 10000000)); return 1; }
-static u64 st_shift(Cpu *c, int dir) { // theo múi giờ có hiệu lực ở đúng thời điểm đó
-    const St *in = P(St, 1); if (!st_valid(in)) return fail(c, E_PARAM);
-    u64 v = st_ft(in); struct tm m; time_t t = (time_t)(v / 10000000) - (time_t)EPOCH_1601;
-    localtime_r(&t, &m);
-    if (dir < 0) { t -= m.tm_gmtoff; localtime_r(&t, &m); }
-    if (arg(c, 0)) m.tm_gmtoff = -(P(i32, 0)[0] * 60);
-    *P(St, 2) = ft_st(v + (u64)(dir * (i64)m.tm_gmtoff * 10000000)); return 1;
+#include "nt_time_rules.inc"
+static u64 st_shift(Cpu *c, int dir, bool dynamic) {
+    const St *in = P(St, 1);
+    St *out = P(St, 2);
+    if (!in || !out || !st_valid(in)) return fail(c, E_PARAM);
+    if (arg(c, 0)) {
+        GuestTzi zone;
+        memcpy(&zone, P(const u8, 0), sizeof zone);
+        if (dynamic) zone_dynamic(&zone, P(const u8, 0), in->year);
+        if (!zone_convert(&zone, in, dir, out)) return fail(c, E_PARAM);
+        return 1;
+    }
+    u64 v = st_ft(in), shifted;
+    struct tm m;
+    time_t t = (time_t)(v / 10000000) - (time_t)EPOCH_1601;
+    if (!localtime_r(&t, &m)) return fail(c, E_PARAM);
+    if (dir < 0) { t -= m.tm_gmtoff; if (!localtime_r(&t, &m)) return fail(c, E_PARAM); }
+    // System tzdata can include historical offsets with second precision.
+    shifted = v + (u64)(dir * (i64)m.tm_gmtoff * 10000000);
+    if (shifted > INT64_MAX) return fail(c, E_PARAM);
+    *out = ft_st(shifted);
+    return 1;
 }
-F(SystemTimeToTzSpecificLocalTime) { return st_shift(c, 1); }
-F(TzSpecificLocalTimeToSystemTime) { return st_shift(c, -1); }
+F(SystemTimeToTzSpecificLocalTime) { return st_shift(c, 1, false); }
+F(TzSpecificLocalTimeToSystemTime) { return st_shift(c, -1, false); }
 F(CompareFileTime) { u64 a = ft_get(P(FT, 0)), b = ft_get(P(FT, 1)); return a < b ? BAD32 : a > b; }
 F(FileTimeToDosDateTime) { St s = ft_st(ft_get(P(FT, 0)) + 19999999ull); if (s.year < 1980 || s.year > 2107) return fail(c, E_PARAM); *P(u16, 1) = (u16)((s.year - 1980) << 9 | s.month << 5 | s.day); *P(u16, 2) = (u16)(s.hour << 11 | s.min << 5 | s.sec / 2); return 1; }
 F(DosDateTimeToFileTime) { u32 d = U32(0), t = U32(1); St s = { (u16)((d >> 9 & 127) + 1980), (u16)(d >> 5 & 15), 0, (u16)(d & 31), (u16)(t >> 11 & 31), (u16)(t >> 5 & 63), (u16)((t & 31) * 2), 0 }; if (!st_valid(&s)) return fail(c, E_PARAM); *P(FT, 2) = ft_make(st_ft(&s)); return 1; }
@@ -2782,8 +3438,29 @@ static u32 tz_info(u8 *o) {
     return 0;
 }
 F(GetTimeZoneInformation) { return tz_info(P(u8, 0)); }
-F(GetTimeZoneInformationForYear) { tz_info(P(u8, 2)); return 1; }
-F(GetDynamicTimeZoneInformation) { u8 *o = P(u8, 0); memset(o, 0, 432); u32 r = tz_info(o); memcpy(o + 172, o + 4, 64); return r; }
+F(GetTimeZoneInformationForYear) {
+    GuestTzi zone;
+    if (!arg(c, 2)) return fail(c, E_PARAM);
+    if (arg(c, 1)) {
+        memcpy(&zone, P(const u8, 1), sizeof zone);
+        if (!zone_dynamic(&zone, P(const u8, 1), (u16)U32(0))) return fail(c, E_NOFILE);
+    } else {
+        tz_info((u8 *)&zone);
+        const char *key = getenv("VIGIL_TZ_KEY");
+        if (key) zone_by_year(&zone, key, (u16)U32(0), false);
+    }
+    memcpy(P(u8, 2), &zone, sizeof zone);
+    return 1;
+}
+F(GetDynamicTimeZoneInformation) {
+    u8 *o = P(u8, 0);
+    memset(o, 0, 432);
+    u32 r = tz_info(o);
+    const char *key = getenv("VIGIL_TZ_KEY");
+    if (key && *key && strlen(key) < 128) a2w(key, -1, (u16 *)(o + 172), 128);
+    else memcpy(o + 172, o + 4, 64);
+    return r;
+}
 extern void spin_clock(void) __attribute__((weak)); // nt_thread.c: luồng quay vòng hỏi giờ thì cho nghỉ
 #define ASKED_TIME if (spin_clock) spin_clock()
 F(QueryPerformanceCounter) { ASKED_TIME; *P(u64, 0) = mono_100ns(); return 1; }
@@ -2792,6 +3469,12 @@ F(QueryInterruptTime) { *P(u64, 0) = tick_100ns(); return 0; }
 F(QueryUnbiasedInterruptTime) { *P(u64, 0) = mono_100ns(); return 1; }
 F(GetTickCount) { ASKED_TIME; return (u32)(tick_100ns() / 10000); }
 F(GetTickCount64) { ASKED_TIME; return tick_100ns() / 10000; }
+F(GetSystemTimeAdjustmentPrecise) {
+    if (!arg(c, 0) || !arg(c, 1) || !arg(c, 2)) return fail(c, E_PARAM);
+    *P(u64, 0) = *P(u64, 1) = 156250;
+    *P(u32, 2) = 1;
+    return 1;
+}
 F(GetSystemTimeAdjustment) { if (P(u32, 0)) *P(u32, 0) = 156250; if (P(u32, 1)) *P(u32, 1) = 156250; if (P(u32, 2)) *P(u32, 2) = 1; return 1; }
 
 static const char *const day_name[] = { "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
@@ -2852,22 +3535,46 @@ static void env_put(const char *name, const char *v) { // đang giữ env_mu; v 
     if (!v) return;
     char *s = malloc(strlen(name) + strlen(v) + 2); sprintf(s, "%s=%s", name, v);
     if (env_n == env_cap) env = realloc(env, (size_t)(env_cap = env_cap ? env_cap * 2 : 64) * sizeof *env);
-    for (i = 0; i < env_n && cmpi(env[i], s) < 0; i++) {}
+    // Sort by name only. '=' sorts after digits, but KEY must precede KEY0.
+    size_t nk = strlen(name);
+    for (i = 0; i < env_n; i++) {
+        size_t ek = strcspn(env[i] + 1, "=") + 1; // preserve leading '=' in drive keys
+        int order = cmpin(env[i], name, ek < nk ? ek : nk);
+        if (order > 0 || (!order && ek >= nk)) break;
+    }
     memmove(env + i + 1, env + i, (size_t)(env_n++ - i) * sizeof *env); env[i] = s;
 }
-static int cpu_count(void) { static int n; if (!n) { cpu_set_t s; n = sched_getaffinity(0, sizeof s, &s) ? 1 : CPU_COUNT(&s); if (n > 64) n = 64; if (n < 1) n = 1; } return n; }
+static int cpu_count(void) { return vg_cpu_count; }
 extern char **environ;
 static void env_init(void) {
     static const char *const d[] = { "ALLUSERSPROFILE", "C:\\ProgramData", "APPDATA", "C:\\Users\\vigil\\AppData\\Roaming", "CommonProgramFiles", "C:\\Program Files\\Common Files", "COMPUTERNAME", "VIGIL",
         "CommonProgramFiles(x86)", "C:\\Program Files (x86)\\Common Files", "CommonProgramW6432", "C:\\Program Files\\Common Files", "ComSpec", "C:\\Windows\\system32\\cmd.exe", "HOMEDRIVE", "C:", "HOMEPATH", "\\Users\\vigil",
         "LOCALAPPDATA", "C:\\Users\\vigil\\AppData\\Local", "LOGONSERVER", "\\\\VIGIL", "OS", "Windows_NT", "Path", "C:\\Windows\\system32;C:\\Windows", "PATHEXT", ".COM;.EXE;.BAT;.CMD",
-        "PROCESSOR_ARCHITECTURE", "AMD64", "PROCESSOR_IDENTIFIER", "Intel64 Family 6 Model 23 Stepping 10, GenuineIntel", "PROCESSOR_LEVEL", "6", "PROCESSOR_REVISION", "170a", "ProgramData", "C:\\ProgramData",
+        "PROCESSOR_ARCHITECTURE", "AMD64", "PROCESSOR_LEVEL", "6", "ProgramData", "C:\\ProgramData",
         "ProgramFiles", "C:\\Program Files", "ProgramFiles(x86)", "C:\\Program Files (x86)", "ProgramW6432", "C:\\Program Files", "PUBLIC", "C:\\Users\\Public", "SESSIONNAME", "Console", "SystemDrive", "C:",
         "SystemRoot", "C:\\Windows", "TEMP", "C:\\Users\\vigil\\AppData\\Local\\Temp", "TMP", "C:\\Users\\vigil\\AppData\\Local\\Temp", "USERDOMAIN", "VIGIL", "USERNAME", "vigil", "USERPROFILE", "C:\\Users\\vigil", "windir", "C:\\Windows" };
     char n[16]; root_dir();
     for (size_t i = 0; i < sizeof d / sizeof *d; i += 2) env_put(d[i], d[i + 1]);
+    // Recheck removable storage after Android has prepared the guest environment.
+    const char *tmp = getenv("VG_TEMP_DIR");
+    if (tmp && !strncmp(tmp, "/storage/", 9) && strlen(tmp) < PMAX - 4) {
+        struct stat st;
+        if (!lstat(tmp, &st) && S_ISDIR(st.st_mode) && !access(tmp, W_OK | X_OK)) {
+            char path[PMAX];
+            path_win(tmp, path, sizeof path);
+            env_put("TMP", path);
+            env_put("TEMP", path);
+        }
+    }
+    char identity[80];
+    snprintf(identity, sizeof identity, "%s, %s", vg_cpu_identifier(), VG_CPU_VENDOR);
+    env_put("PROCESSOR_IDENTIFIER", identity);
+    snprintf(n, sizeof n, "%04x", (unsigned)vg_cpu_revision());
+    env_put("PROCESSOR_REVISION", n);
     snprintf(n, sizeof n, "%d", cpu_count()); env_put("NUMBER_OF_PROCESSORS", n);
     // biến của máy có tiền tố VGENV_ được chuyển vào chương trình; DXVK_ và VKD3D_ thì chuyển nguyên
+    const char *hid_opt = getenv("VIGIL_HID_REPORTS");
+    if (hid_opt && !strcmp(hid_opt, "1")) env_put("SDL_JOYSTICK_RAWINPUT", "0");
     for (char **e = environ; e && *e; e++) {
         bool own = !strncmp(*e, "VGENV_", 6), dx = !strncmp(*e, "DXVK_", 5) || !strncmp(*e, "VKD3D_", 6);
         if (!own && !dx) continue;
@@ -2886,17 +3593,45 @@ void env_replace(char **v, int n) {
     UNLOCK(env_mu);
 }
 char **env_copy(int *n) { env_lock(); char **v = malloc(((size_t)env_n + 1) * sizeof *v); for (int i = 0; i < env_n; i++) v[i] = strdup(env[i]); *n = env_n; UNLOCK(env_mu); return v; } // người gọi giải phóng từng chuỗi rồi cả mảng
-char *env_dup(const char *name) { env_lock(); int i = env_find(name, strlen(name)); char *r = i >= 0 ? strdup(env[i] + strlen(name) + 1) : NULL; UNLOCK(env_mu); return r; }
+static char *env_lookup(const char *name, bool *present) {
+    size_t len = strlen(name);
+    env_lock();
+    int i = env_find(name, len);
+    if (present) *present = i >= 0;
+    char *value = i >= 0 ? strdup(env[i] + len + 1) : NULL;
+    UNLOCK(env_mu);
+    return value;
+}
+char *env_dup(const char *name) { return env_lookup(name, NULL); }
 bool env_set(const char *name, const char *v) { if (!*name || strchr(name + 1, '=')) return false; env_lock(); bool had = env_find(name, strlen(name)) >= 0; env_put(name, v); UNLOCK(env_mu); return v || had; }
+// Environment names are not paths. A fixed PMAX conversion can merge distinct keys.
 AW(GetEnvironmentVariable) {
-    STR(n, 0); char *v = n ? env_dup(n) : NULL;
+    char *key = w && arg(c, 0) ? w2a_dup(P(u16, 0), -1) : NULL;
+    const char *name = w ? key : P(char, 0);
+    bool present = false;
+    char *v = name ? env_lookup(name, &present) : NULL;
+    if (!v) history_missing(name, E_NOENV, 0, "unset");
+    // One count at the lookup, including calls from other Windows APIs.
+    // A successful empty read can return 0 with an unchanged LastError of 203.
+    if (!v && opt_on(OPT_API_ERRORS)) api_stage(name && !present ? QA_ENV_MISSING : QA_ENV_OTHER);
+    free(key);
     if (!v) return fail(c, E_NOENV);
-    set_err(c, 0); u32 r = str_out(P(void, 1), U32(2), v, w); free(v); return r;
+    // Only a short W read of a present key clears the first character.
+    u32 cap = U32(2), r = str_out(P(void, 1), cap, v, w);
+    if (w && cap && r > cap && arg(c, 1)) P(u16, 1)[0] = 0;
+    if (opt_on(OPT_API_ERRORS))
+        api_stage(!arg(c, 1) || r > cap ? QA_ENV_RESIZE : r ? QA_ENV_VALUE : QA_ENV_EMPTY);
+    free(v);
+    return r;
 }
 AW(SetEnvironmentVariable) {
-    STR(n, 0); if (!n || !*n || strchr(n + 1, '=')) return fail(c, E_PARAM);
-    char *v = w ? arg(c, 1) ? w2a_dup(P(u16, 1), -1) : NULL : P(char, 1);
-    env_set(n, v); if (w) free(v);
+    char *key = w && arg(c, 0) ? w2a_dup(P(u16, 0), -1) : NULL;
+    const char *name = w ? key : P(char, 0);
+    if (!name || !*name || strchr(name + 1, '=')) { free(key); return fail(c, E_PARAM); }
+    char *v = w && arg(c, 1) ? w2a_dup(P(u16, 1), -1) : NULL;
+    env_set(name, w ? v : P(char, 1));
+    free(v);
+    free(key);
     return 1;
 }
 static u64 env_block(bool w) {
@@ -2923,33 +3658,113 @@ static char *env_expand(const char *s) {
     }
     o[n] = 0; return o;
 }
-AW(ExpandEnvironmentStrings) {
-    char *s = w ? w2a_dup(P(u16, 0), -1) : strdup(P(char, 0)), *o = env_expand(s);
-    u32 cap = U32(2);
-    if (!w && cap) cap--; // Bản A cần thêm một ô kể cả khi vừa đủ chỗ cho NUL.
-    u32 r = str_out(P(void, 1), cap, o, w);
-    free(s); free(o);
-    return r + (!w || r < cap);
+// The wide API copies literal UTF-16 units individually. Each substitution
+// writes a whole value with its NUL or clears just the current output unit.
+// Continue counting even after a short write so callers can resize and retry.
+static u32 env_expand_w(const u16 *s, u16 *out, size_t cap) {
+    size_t need = 0, used = 0;
+    if (!out) cap = 0;
+    env_lock();
+    while (s && *s) {
+        if (*s == '%') {
+            const u16 *end = s + 1;
+            while (*end && *end != '%') end++;
+            if (*end && end > s + 1) {
+                char *key = w2a_dup(s + 1, end - s - 1);
+                size_t len = strlen(key);
+                int idx = env_find(key, len);
+                free(key);
+                if (idx >= 0) {
+                    const char *value = env[idx] + len + 1;
+                    size_t count = a2w(value, -1, NULL, 0);
+                    if (count < cap - used) {
+                        a2w(value, -1, out + used, count + 1);
+                        used += count;
+                    } else if (used < cap) out[used] = 0;
+                    need += count;
+                    s = end + 1;
+                    continue;
+                }
+            }
+        }
+        if (need + 1 < cap) out[used++] = *s;
+        need++;
+        s++;
+    }
+    UNLOCK(env_mu);
+    if (need < cap) out[used] = 0;
+    return (u32)need + 1;
 }
-static void temp_dir(char *o, size_t cap) { char *t = env_dup("TMP"); if (!t) t = env_dup("TEMP"); snprintf(o, cap, "%s", t ? t : "C:\\Windows\\Temp"); free(t); size_t n = strlen(o); if (n && !is_sep(o[n - 1]) && n + 1 < cap) strcpy(o + n, "\\"); }
-AW(GetTempPath) { char t[PMAX]; temp_dir(t, sizeof t); return str_out(P(void, 1), U32(0), t, w); }
-AW(GetTempPath2) { char t[PMAX]; temp_dir(t, sizeof t); return str_out(P(void, 1), U32(0), t, w); }
+AW(ExpandEnvironmentStrings) {
+    u32 cap = U32(2);
+    if (w) return env_expand_w(P(u16, 0), P(u16, 1), cap);
+    char *out = P(char, 1), *o = env_expand(P(char, 0));
+    // A needs one extra byte on sizing or short reads.
+    u32 r = str_out(out, cap ? cap - 1 : 0, o, false);
+    if (out && cap && r >= cap) out[0] = 0;
+    free(o);
+    return r + 1;
+}
+static u64 temp_dir(Cpu *c, bool wide) {
+    static const char *const keys[] = { "TMP", "TEMP", "USERPROFILE" };
+    char t[PMAX], *value = NULL;
+    for (unsigned i = 0; i < sizeof keys / sizeof keys[0]; ++i) {
+        value = env_dup(keys[i]);
+        if (value && *value) break;
+        free(value);
+        value = NULL;
+    }
+    // GetTempPath resolves a guest path, even if that directory does not exist.
+    const char *src = value ? value : "C:\\Windows";
+    bool ok = is_sep(src[0]) && is_sep(src[1])
+        ? snprintf(t, sizeof t, "%s", src) < (int)sizeof t
+        : path_full(src, t, sizeof t);
+    free(value);
+    if (!ok) return fail(c, 206);
+    for (char *p = t; *p; ++p) if (*p == '/') *p = '\\';
+    size_t n = strlen(t);
+    if (n && t[n - 1] != '\\') {
+        if (n + 1 >= sizeof t) return fail(c, 206);
+        t[n++] = '\\'; t[n] = 0;
+    }
+    return str_out(P(void, 1), U32(0), t, wide);
+}
+AW(GetTempPath) { return temp_dir(c, w); }
+AW(GetTempPath2) { return temp_dir(c, w); }
 AW(GetTempFileName) {
-    STR(d, 0); STR(p, 1); u32 u = U32(2) & 0xffff; char t[PMAX * 2], h[PMAX]; struct stat st;
+    STR(d, 0); u32 u = U32(2) & 0xffff; char t[PMAX], h[PMAX]; struct stat st;
+    // Reserve the separator, three WCHARs, four hex digits, ".tmp" and NUL
+    // before touching the directory. A failed call must not leave an unnamed save.
+    if (d && (w ? wlen(P(u16, 0)) : strlen(d)) > 260 - 13) return fail(c, 111); // ERROR_BUFFER_OVERFLOW
     if (!host_of(c, d, h)) return 0;
     if (stat(h, &st) || !S_ISDIR(st.st_mode)) return fail(c, E_NOTADIR);
-    size_t n = strlen(d); const char *sep = n && is_sep(d[n - 1]) ? "" : "\\"; bool make = !u;
+    char prefix[3 * 3 + 1] = {0};
+    if (arg(c, 1)) {
+        if (w) {
+            const u16 *p = P(u16, 1);
+            size_t k = 0;
+            while (k < 3 && p[k]) k++;
+            w2a(p, k, prefix, sizeof prefix);
+        } else snprintf(prefix, sizeof prefix, "%.3s", P(char, 1));
+    }
+    size_t n = strlen(d); const char *sep = n && d[n - 1] == '\\' ? "" : "\\"; bool make = !u;
     if (make) u = (u32)(mono_100ns() / 10000) & 0xffff;
     for (int i = 0; i < 65536; i++, u = (u + 1) & 0xffff) {
         if (!u) continue;
-        snprintf(t, sizeof t, "%s%s%.3s%X.tmp", d, sep, p ? p : "", u);
-        if (!make) break;
-        if (!host_of(c, t, h)) return 0;
-        int fd = open(h, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0666);
-        if (fd >= 0) { close(fd); break; }
-        if (errno != EEXIST) return fail(c, path_err(h));
+        snprintf(t, sizeof t, "%s%s%s%X.tmp", d, sep, prefix, u);
+        if (make) {
+            if (!host_of(c, t, h)) return 0;
+            int fd = open(h, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0666);
+            if (fd < 0) {
+                if (errno == EEXIST) continue;
+                return fail(c, path_err(h));
+            }
+            close(fd);
+        }
+        str_out(P(void, 3), 260, t, w);
+        return u;
     }
-    str_out(P(void, 3), 260, t, w); return u;
+    return fail(c, E_FILEEXISTS);
 }
 static u64 sys_dir(Cpu *c, const char *s, bool w) { return str_out(P(void, 0), U32(1), s, w); }
 AW(GetWindowsDirectory) { return sys_dir(c, "C:\\Windows", w); }
@@ -2972,22 +3787,50 @@ AW(GetUserNameEx) { return name_out(c, "VIGIL\\vigil", w, 1, 2, false); }
 
 // ======== tiến trình và hệ thống ========
 
+static atomic_bool guest_cleanup_done;
+#ifdef __ANDROID__
+// Captured before Linux narrows a Windows process exit to eight bits.
+_Atomic int64_t vigil_guest_exit = -1;
+#endif
 static _Noreturn void leave(u32 code) { // mã 32 bit nằm trong trang nhớ chung, Linux chỉ giữ 8 bit
+#ifdef __ANDROID__
+    atomic_store(&vigil_guest_exit, (int64_t)code);
+#endif
     if (tty_changed) tcsetattr(0, TCSANOW, &tty_saved);
+    api_report(code);
     proc_end(code);
+    // Android wraps _exit and can keep presenting child windows indefinitely.
+    // The guest teardown watchdog must not re-enter proc_end during that wait.
+    atomic_store(&guest_cleanup_done, true);
     _exit(code & 255 ? (int)(code & 255) : code ? 1 : 0);
 }
-_Noreturn void process_kill_self(u32 code) { fflush(NULL); leave(code); } // TerminateProcess: không báo cho DLL nào
+_Noreturn void process_kill_self(u32 code) { history_dump("terminate", code); fflush(NULL); leave(code); } // TerminateProcess: không báo cho DLL nào
 static u32 exit_code;
-static void *exit_watchdog(void *p) { (void)p; sleep(5); fprintf(stderr, "vigil: đóng tiến trình quá 5 giây, dừng hẳn\n"); leave(exit_code); return NULL; }
+static void *exit_watchdog(void *p) {
+    (void)p;
+    unsigned remaining = 5;
+    while (remaining) remaining = sleep(remaining);
+    if (atomic_load(&guest_cleanup_done)) return NULL;
+    if (!start_info.captured_stderr)
+        fprintf(stderr, "vigil: đóng tiến trình quá 5 giây, dừng hẳn\n");
+    leave(exit_code);
+}
 // Đúng thứ tự của Windows: các luồng khác đứng lại, hàm dọn FLS, DllMain theo thứ tự ngược, rồi đẩy hết dữ liệu ra tệp
 _Atomic int process_ending; // khác 0 khi đang đóng tiến trình; RtlDllShutdownInProgress hỏi
 _Noreturn void process_exit(u32 code) {
     static _Atomic int once; static __thread bool mine;
     extern void crt_stdio_flush(void), gui_exit_report(void), main_report(void), fls_run_callbacks(void);
     if (atomic_exchange(&once, 1)) { if (mine) { fflush(NULL); leave(code); } for (;;) pause(); } // gọi lần hai từ trong DllMain thì xong ngay; luồng khác thì đợi
+    history_dump("exit", code);
     mine = true; exit_code = code; atomic_store(&process_ending, 1);
-    log_api("process_exit %u (0x%x)", code, code);
+    // The parent can be parsing an exact byte stream. Preserve the DWORD
+    // via proc_end and the private QA report, never through a guest pipe.
+    if (!start_info.captured_stderr) {
+        if (code && !trace_api)
+            fprintf(stderr, "Vigil Windows process_exit %u (0x%08x), host status %u\n",
+                    code, code, (code & 255u) ? code & 255u : 1u);
+        else log_api("process_exit %u (0x%x)", code, code);
+    }
     if (self && main_module && code >> 30 != 3) { // đang chết vì ngoại lệ (mã 0xC...) thì không chạy thêm mã của chương trình
         pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 256 << 10);
         pthread_create(&t, &a, exit_watchdog, NULL); pthread_attr_destroy(&a);
@@ -3006,11 +3849,30 @@ F(GetCurrentProcess) { return ~0ull; }
 F(GetCurrentProcessId) { return (u32)getpid(); }
 typedef struct { u32 cb, pad; u64 reserved, desktop, title; u32 v[8]; u16 show, cb2; u32 pad2; u64 reserved2, in, out, err; } StartupInfo;
 _Static_assert(sizeof(StartupInfo) == 104, "STARTUPINFO");
+// proc_start_read has already decoded the launcher's STARTUPINFO. Keep
+// GetStartupInfo in step with the process parameters built in peb_finish.
+// The returned title must remain valid after the call (also across threads).
+static const char *startup_title(void) {
+    return start_info.title ? start_info.title : main_module ? main_module->path : "";
+}
+static u16 *startup_wide_title;
+static void startup_title_init(void) { startup_wide_title = a2w_dup(startup_title()); }
 static u64 startup_info(Cpu *c, bool w) {
-    static u16 dw[16], tw[1024]; static const char da[] = "Winsta0\\Default"; const char *t = main_module ? main_module->path : "";
-    StartupInfo *s = P(StartupInfo, 0); memset(s, 0, sizeof *s); s->cb = sizeof *s;
-    if (w && !dw[0]) { a2w(t, -1, tw, 1024); a2w(da, -1, dw, 16); }
-    s->desktop = w ? (u64)dw : (u64)da; s->title = w ? (u64)tw : (u64)t;
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    static u16 desktop_w[] = { 'W','i','n','s','t','a','0','\\','D','e','f','a','u','l','t',0 };
+    StartupInfo *s = P(StartupInfo, 0);
+    memset(s, 0, sizeof *s);
+    s->cb = sizeof *s;
+    memcpy(s->v, start_info.v, sizeof s->v);
+    s->show = start_info.show;
+    if (w) pthread_once(&once, startup_title_init);
+    s->desktop = w ? (u64)desktop_w : (u64)"Winsta0\\Default";
+    s->title = w ? (u64)startup_wide_title : (u64)startup_title();
+    if (s->v[7] & 0x100) { // STARTF_USESTDHANDLES, resolved in the child.
+        s->in = std_handle(0);
+        s->out = std_handle(1);
+        s->err = std_handle(2);
+    }
     return 0;
 }
 F(GetStartupInfoA) { return startup_info(c, false); }
@@ -3029,12 +3891,31 @@ F(GetProcessVersion) { return 0x60000; }
 static u32 err_mode;
 F(SetErrorMode) { u32 o = err_mode; err_mode = U32(0); return o; }
 F(GetErrorMode) { return err_mode; }
-F(SetThreadErrorMode) { if (P(u32, 1)) *P(u32, 1) = err_mode; return 1; }
-F(GetThreadErrorMode) { return err_mode; }
+static _Thread_local u32 thread_error_mode;
+F(SetThreadErrorMode) {
+    // FAILCRITICALERRORS, NOGPFAULTERRORBOX, NOOPENFILEERRORBOX only.
+    u32 mode = U32(0);
+    if (mode & ~0x8003u) return fail(c, E_PARAM);
+    if (P(u32, 1)) *P(u32, 1) = thread_error_mode;
+    thread_error_mode = mode;
+    return 1;
+}
+F(GetThreadErrorMode) { return thread_error_mode; }
 F(GetLastError) { return get_err(c); }
 F(SetLastError) { set_err(c, U32(0)); return 0; }
+extern u32 proc_query_times(u64 h, bool *local, u64 *born, u64 *died) __attribute__((weak));
 F(GetProcessTimes) {
-    WinProc o; if (arg(c, 0) != ~0ull && proc_info(arg(c, 0), &o)) { ft_put(P(FT, 1), o.born); ft_put(P(FT, 2), o.died); ft_put(P(FT, 3), 0); ft_put(P(FT, 4), 0); return 1; }
+    if ((u32)arg(c, 0) != ~0u) {
+        bool local;
+        u64 born, died;
+        u32 err = proc_query_times ? proc_query_times(arg(c, 0), &local, &born, &died) : E_HANDLE;
+        if (err) return fail(c, err);
+        if (!local) {
+            ft_put(P(FT, 1), born); ft_put(P(FT, 2), died);
+            ft_put(P(FT, 3), 0); ft_put(P(FT, 4), 0);
+            return 1;
+        }
+    }
     struct rusage r; getrusage(RUSAGE_SELF, &r);
     ft_put(P(FT, 1), start_ft); ft_put(P(FT, 2), 0);
     ft_put(P(FT, 3), (u64)r.ru_stime.tv_sec * 10000000 + (u64)r.ru_stime.tv_usec * 10); ft_put(P(FT, 4), (u64)r.ru_utime.tv_sec * 10000000 + (u64)r.ru_utime.tv_usec * 10);
@@ -3092,15 +3973,36 @@ F(GetSystemPowerStatus) { u8 *o = P(u8, 0); memset(o, 0, 12); o[0] = 1; o[1] = 1
 
 typedef struct { u16 arch, r; u32 page; u64 min, max, mask; u32 n, type, gran; u16 level, rev; } SysInfo;
 _Static_assert(sizeof(SysInfo) == 48, "SYSTEM_INFO");
-F(GetSystemInfo) { *P(SysInfo, 0) = (SysInfo){ 9, 0, 4096, 0x10000, 0x7FFFFFFEFFFF, cpu_mask(), (u32)cpu_count(), 8664, 65536, 6, 0x170a }; return 0; }
+F(GetSystemInfo) { *P(SysInfo, 0) = (SysInfo){ 9, 0, 4096, 0x10000, 0x7FFFFFFEFFFF, cpu_mask(), (u32)cpu_count(), 8664, 65536, 6, vg_cpu_revision() }; return 0; }
 #define f_GetNativeSystemInfo f_GetSystemInfo
 static void sys_ram(RamInfo *m) { // hỏi dồn (có game gọi mỗi khung) thì trả số cũ dưới 100 ms
     static RamInfo last; static u64 at; MUTEX(mu); struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); u64 now = (u64)t.tv_sec * 1000 + (u64)t.tv_nsec / 1000000 + 1;
-    LOCK(mu); if (!at || now - at > 100) { ram_info(&last); ram_guest(&last); at = now; } *m = last; UNLOCK(mu);
+    LOCK(mu);
+    if (!at || now - at > 100) {
+        ram_info(&last);
+        u64 phys = last.total, room = ram_room(&last);
+        ram_guest(&last);
+        if (last.total > phys) last.total = phys;
+        if (last.total < PG) last.total = PG;
+        if (last.avail > room) last.avail = room;
+        if (last.avail > last.total) last.avail = last.total;
+        // ZRAM is shared host pressure relief, not a second guest commit budget.
+        if (opt_on(OPT_MEM_PAGE) && opt_page_mb > 0) {
+            u64 used = atomic_load(&ram_pages.used), cap = ram_page_size();
+            if (used > cap) used = cap;
+            if (last.swap_free > cap - used) last.swap_free = cap - used;
+            last.swap_total = used + last.swap_free;
+        } else last.swap_total = last.swap_free = 0;
+        last.total &= ~(PG - 1); last.avail &= ~(PG - 1);
+        last.swap_total &= ~(PG - 1); last.swap_free &= ~(PG - 1);
+        at = now;
+    }
+    *m = last;
+    UNLOCK(mu);
 }
 static void mem_info(u64 *total, u64 *avail, u64 *swap, u64 *swap_total) { RamInfo m; sys_ram(&m); *total = m.total; *avail = m.avail; *swap = m.swap_free; *swap_total = m.swap_total; }
 F(GlobalMemoryStatusEx) {
-    u32 *o = P(u32, 0); u64 t, a, s, st, *q = (u64 *)o; if (o[0] != 64) return fail(c, E_PARAM);
+    u32 *o = P(u32, 0); u64 t, a, s, st, *q = (u64 *)o; if (!o || o[0] != 64) return fail(c, E_PARAM);
     mem_info(&t, &a, &s, &st); o[1] = (u32)(100 - a * 100 / t);
     q[1] = t; q[2] = a; q[3] = t + st; q[4] = a + s; q[5] = 0x7FFFFFFE0000; q[6] = 0x7FFF00000000; q[7] = 0; return 1;
 }
@@ -3152,8 +4054,25 @@ F(IsProcessorFeaturePresent) { // FASTFAIL (23) báo không có để CRT kết 
     if (cpu_avx && (U32(0) == 17 || U32(0) == 39 || U32(0) == 40)) return 1; // XSAVE, AVX, AVX2: khớp với CPUID
     return U32(0) < 64 && (yes >> U32(0) & 1);
 }
-F(IsWow64Process) { *P(u32, 1) = 0; return 1; }
-F(IsWow64Process2) { *P(u16, 1) = 0; if (P(u16, 2)) *P(u16, 2) = 0x8664; return 1; }
+extern u32 proc_guest_machine(u64 h, u16 *machine) __attribute__((weak));
+static u64 query_wow_machine(Cpu *c, bool extended) {
+    u16 machine = WOW_ON ? 0x14c : 0x8664;
+    u64 h = arg(c, 0);
+    // IsWow64Process2(NULL, ...) queries the native architecture only.
+    if (extended && !h) machine = 0;
+    else {
+        u32 error = proc_guest_machine ? proc_guest_machine(h, &machine) : (h == BAD_HANDLE ? 0 : E_HANDLE);
+        if (error) return fail(c, error);
+    }
+    if (!arg(c, 1)) return fail(c, 998);
+    if (extended) {
+        *P(u16, 1) = machine == 0x14c ? machine : 0;
+        if (P(u16, 2)) *P(u16, 2) = 0x8664;
+    } else *P(u32, 1) = machine == 0x14c;
+    return 1;
+}
+F(IsWow64Process) { return query_wow_machine(c, false); }
+F(IsWow64Process2) { return query_wow_machine(c, true); }
 F(Wow64DisableWow64FsRedirection) {
     if (!WOW_ON) return fail(c, E_FUNCTION);
     if (!P(u64, 0)) return fail(c, E_PARAM);
@@ -3217,7 +4136,16 @@ F(DecodePointer) { u64 v = arg(c, 0); return v == 0x5647ull << 48 ? 0 : v ^ 0x56
 #define f_DecodeSystemPointer f_DecodePointer
 F(EncodeRemotePointer) { *P(u64, 2) = arg(c, 1); return 0; }
 F(DecodeRemotePointer) { *P(u64, 2) = arg(c, 1); return 0; }
-F(SetSearchPathMode) { return 1; }
+static _Atomic u32 search_mode;
+F(SetSearchPathMode) {
+    u32 mode = U32(0);
+    if (mode != 1 && mode != 0x8001 && mode != 0x10000) return fail(c, E_PARAM);
+    u32 old = atomic_load(&search_mode);
+    do {
+        if (old & 0x8000) return fail(c, E_ACCESS);
+    } while (!atomic_compare_exchange_weak(&search_mode, &old, mode));
+    return 1;
+}
 F(MulDiv) {
     i64 a = I32(0), b = I32(1), d = I32(2);
     if (!d) return BAD32;
@@ -3235,13 +4163,30 @@ AW(SearchPath) {
     snprintf(n, sizeof n, "%s%s", name, ext && !dot ? ext : "");
     if (is_sep(n[0]) || n[1] == ':') strcpy(list, "");
     else if (dirs) snprintf(list, sizeof list, "%s", dirs);
-    else { char *p = env_dup("PATH"); Module *m = main_module; char own[1024] = ""; if (m) { snprintf(own, sizeof own, "%s", m->path); char *s = strrchr(own, '\\'); if (s) *s = 0; } snprintf(list, sizeof list, "%s;.;C:\\Windows\\system32;C:\\Windows;%.8000s", own, p ? p : ""); free(p); }
+    else { char *p = env_dup("PATH"); Module *m = main_module; char own[1024] = ""; if (m) { snprintf(own, sizeof own, "%s", m->path); char *s = strrchr(own, '\\'); if (s) *s = 0; } snprintf(list, sizeof list, (atomic_load(&search_mode) & 1) ? "%s;C:\\Windows\\system32;C:\\Windows;.;%.8000s" : "%s;.;C:\\Windows\\system32;C:\\Windows;%.8000s", own, p ? p : ""); free(p); }
     for (char *s = list, *e;; s = e + 1) {
         e = s + strcspn(s, ";"); bool last = !*e; *e = 0;
         snprintf(t, sizeof t, "%s%s%s", s, *s && !is_sep(e[-1]) ? "\\" : "", n);
-        if (path_host_read(t, h, sizeof h) && !stat(h, &st) && !S_ISDIR(st.st_mode) && path_full(t, f, sizeof f)) {
+        // SearchPath accepts directories and preserves an explicit trailing separator.
+        bool trailing = is_sep(t[strlen(t) - 1]);
+        if (path_host_read(t, h, sizeof h) && !stat(h, &st) &&
+            (!trailing || S_ISDIR(st.st_mode)) && path_full(t, f, sizeof f)) {
+            size_t len = strlen(f);
+            if (trailing && f[len - 1] != '\\') {
+                if (len + 1 >= sizeof f) return fail(c, E_TOOLONG);
+                f[len++] = '\\';
+                f[len] = 0;
+            }
             u32 r = str_out(P(void, 4), U32(3), f, w);
-            if (P(u64, 5) && r < U32(3)) { char *b = strrchr(f, '\\'); *b = 0; *P(u64, 5) = arg(c, 4) + (w ? (a2w(f, -1, NULL, 0) + 1) * 2 : strlen(f) + 1); }
+            if (P(u64, 5) && r < U32(3)) {
+                char *b = strrchr(f, '\\');
+                u64 offset = 0;
+                if (b && b[1]) {
+                    *b = 0;
+                    offset = w ? (a2w(f, -1, NULL, 0) + 1) * 2 : strlen(f) + 1;
+                }
+                *P(u64, 5) = arg(c, 4) + offset;
+            }
             return r;
         }
         if (last) return fail(c, E_NOFILE);
@@ -3788,7 +4733,8 @@ enum { LCID_US = 0x409 };
 static const struct { u32 id; const char *s; } loc[] = {
     { 0x1, "0409" }, { 0x2, "English (United States)" }, { 0x3, "ENU" }, { 0x4, "English (United States)" }, { 0x5, "1" }, { 0x6, "United States" }, { 0x7, "USA" }, { 0x8, "United States" }, { 0x9, "0409" }, { 0xA, "1" }, { 0xB, "65001" }, { 0xC, "," }, { 0xD, "1" },
     { 0xE, "." }, { 0xF, "," }, { 0x10, "3;0" }, { 0x11, "2" }, { 0x12, "1" }, { 0x13, "0123456789" }, { 0x14, "$" }, { 0x15, "USD" }, { 0x16, "." }, { 0x17, "," }, { 0x18, "3;0" }, { 0x19, "2" }, { 0x1A, "2" }, { 0x1B, "0" }, { 0x1C, "0" }, { 0x1D, "/" }, { 0x1E, ":" },
-    { 0x1F, "M/d/yyyy" }, { 0x20, "dddd, MMMM d, yyyy" }, { 0x21, "0" }, { 0x22, "0" }, { 0x23, "0" }, { 0x24, "1" }, { 0x25, "0" }, { 0x26, "0" }, { 0x27, "0" }, { 0x28, "AM" }, { 0x29, "PM" }, { 0x50, "" }, { 0x51, "-" }, { 0x59, "en" }, { 0x5A, "US" }, { 0x5B, "244" }, { 0x5C, "en-US" },
+    { 0x1F, "M/d/yyyy" }, { 0x20, "dddd, MMMM d, yyyy" }, { 0x21, "0" }, { 0x22, "0" }, { 0x23, "0" }, { 0x24, "1" }, { 0x25, "0" }, { 0x26, "0" }, { 0x27, "0" }, { 0x28, "AM" }, { 0x29, "PM" }, { 0x50, "" }, { 0x51, "-" }, { 0x52, "3" }, { 0x53, "0" }, { 0x54, "1" }, { 0x55, "0" }, { 0x56, "1" }, { 0x57, "0" }, { 0x59, "en" }, { 0x5A, "US" }, { 0x5B, "244" }, { 0x5C, "en-US" },
+    { 0x74, "1" }, { 0x75, "1" }, { 0x7D, "0" }, { 0x80, "0" }, { 0x666, "1252" }, { 0x999, "437" }, { 0x1012, "037" }, { 0x1014, "1" },
     { 0x67, "eng" }, { 0x68, "USA" }, { 0x69, "NaN" }, { 0x6A, "Infinity" }, { 0x6B, "-Infinity" }, { 0x72, "English" }, { 0x73, "English" }, { 0x79, "h:mm tt" }, { 0x1001, "English" }, { 0x1002, "United States" }, { 0x1003, "h:mm:ss tt" }, { 0x1004, "65001" }, { 0x1005, "0" }, { 0x1006, "MMMM yyyy" }, { 0x1007, "US Dollar" }, { 0x1008, "US Dollar" },
     { 0x1009, "1" }, { 0x100A, "0" }, { 0x100B, "1" }, { 0x100C, "6" }, { 0x100D, "0" }, { 0x1010, "1" }, { 0x1011, "65001" }, { 0x6D, "en-US" }, { 0x6E, "" }, { 0x70, "0" }, { 0x71, "2" },
 };
@@ -3796,14 +4742,59 @@ static const NlsLoc *us_loc(void) { static const NlsLoc *l; return l ? l : (l = 
 static const NlsLoc *loc_of(Cpu *c, int i, bool named) { // tham số thứ i là tên hay số. NULL: không có ngôn ngữ đó. Tên rỗng và LOCALE_INVARIANT dùng số liệu en-US
     if (!named) { u32 l = U32(i); return !l || l == 0x400 || l == 0x800 || l == 0x7F || l == 0xC00 || l == 0x1000 ? us_loc() : nls_lcid(l); }
     char b[90]; if (!P(u16, i)) return us_loc();
-    w2a(P(u16, i), -1, b, sizeof b); return !*b || *b == '!' ? us_loc() : nls_name(b);
+    if (w2a(P(u16, i), -1, b, sizeof b) >= sizeof b) return NULL;
+    if (!*b || !strcasecmp(b, "!x-sys-default-locale")) return us_loc();
+    for (char *sep = b; *sep; ++sep) if (*sep == '_') *sep = '-';
+    return nls_name(b);
 }
-static u64 locale_info(Cpu *c, const NlsLoc *l, u32 t, void *o, i32 cap, bool w) {
+// The generated LOCALE_ILANGUAGE of a neutral language is its specific LCID.
+// The table omits en-US defaults so English has no explicit entry for this key.
+static u32 specific_lcid(const NlsLoc *l) {
+    if (!l->neutral) return l->lcid;
+    char hex[12];
+    return nls_text(l, 1, hex, sizeof hex) ? (u32)strtoul(hex, NULL, 16) : LCID_US;
+}
+static const NlsLoc *specific_locale(const NlsLoc *l) {
+    return l && l->neutral ? nls_lcid(specific_lcid(l)) : l;
+}
+// GetLocaleInfoA rejects these fields even on size queries. The W and Ex
+// entry points accept both the decimal string and LOCALE_RETURN_NUMBER.
+static bool locale_wide_numeric(u32 id) {
+    return id == 0x74 || id == 0x75 || id == 0x7d || id == 0x80 || id == 0x666 || id == 0x999;
+}
+static bool locale_numeric(u32 id) {
+    // Windows accepts LOCALE_RETURN_NUMBER for these numeric table fields only.
+    return id == 1 || id == 5 || (id >= 9 && id <= 0xb) || id == 0xd ||
+           id == 0x11 || id == 0x12 || (id >= 0x19 && id <= 0x1c) ||
+           (id >= 0x21 && id <= 0x27) || (id >= 0x52 && id <= 0x57) ||
+           id == 0x5b || id == 0x70 || id == 0x71 || locale_wide_numeric(id) ||
+           id == 0x1012 || id == 0x1014 || id == 0x1004 ||
+           id == 0x1005 || (id >= 0x1009 && id <= 0x100d) || id == 0x1010 || id == 0x1011;
+}
+static u64 locale_info(Cpu *c, const NlsLoc *l, u32 t, void *o, i32 cap, bool w, bool invariant) {
     char b[32], own[256]; const char *s = NULL; u32 id = t & 0xffff;
-    if (!l) return fail(c, E_PARAM);
-    if (nls_text(l, id, own, sizeof own)) s = own;
+    if (!l || cap < 0 || (cap && !o)) return fail(c, E_PARAM);
+    if (!w && locale_wide_numeric(id)) return fail(c, E_BADFLAGS);
+    if ((t & 0x20000000) && !locale_numeric(id)) return fail(c, E_BADFLAGS);
+    if (id == 0x58) { // LOCALESIGNATURE is binary, even on the ANSI API.
+        i32 need = w ? 16 : 32;
+        if (!cap) return (u64)need;
+        if (cap < need) return fail(c, E_SMALLBUF);
+        memcpy(o, nls_font[l - nls_locs], 32);
+        return (u64)need;
+    }
+    if (invariant && id == 1) s = "007f";
+    else if (invariant && (id == 0x5c || id == 0x6d)) s = "";
+    else if (invariant && (id == 0x74 || id == 0x75)) s = "0";
+    else if (invariant && id == 0x59) s = "iv";
+    else if (invariant && id == 0x5a) s = "IV";
+    else if (id == 0x5c) s = l->name;
+    else if (id == 0x71) s = l->neutral ? "1" : "0";
+    else if (id == 0x6d && l->lcid == LCID_US) s = "en";
+    else if (id == 0x6d && l->lcid == 9) s = "";
+    else if (nls_text(l, id, own, sizeof own)) s = own;
     // Bảng mã đời cũ của ngôn ngữ này, không phải bảng mã đang dùng (GetACP): Java 8 hỏi chỗ này và không hiểu 65001.
-    if (l == us_loc() && (id == 0xB || id == 0x1004)) s = id == 0xB ? "437" : "1252";
+    if ((l == us_loc() || l->lcid == 9) && (id == 0xB || id == 0x1004)) s = id == 0xB ? "437" : "1252";
     if (s) {}
     else if (id >= 0x2A && id <= 0x30) s = day_name[(id - 0x2A + 1) % 7];
     else if (id >= 0x31 && id <= 0x37) { snprintf(b, sizeof b, "%.3s", day_name[(id - 0x31 + 1) % 7]); s = b; }
@@ -3811,7 +4802,7 @@ static u64 locale_info(Cpu *c, const NlsLoc *l, u32 t, void *o, i32 cap, bool w)
     else if (id >= 0x44 && id <= 0x4F) { snprintf(b, sizeof b, "%.3s", month_name[id - 0x44]); s = b; }
     else if (id == 0x100E || id == 0x100F) s = "";
     else for (size_t i = 0; i < sizeof loc / sizeof *loc; i++) if (loc[i].id == id) s = loc[i].s;
-    if (!s) return fail(c, E_BADFLAGS);
+    if (!s) { history_graphics("nls_unsupported", t); return fail(c, E_BADFLAGS); }
     if (t & 0x20000000) { // LOCALE_RETURN_NUMBER
         u32 v = (u32)strtoul(s, NULL, id == 1 || id == 9 ? 16 : 10); i32 need = w ? 2 : 4;
         if (!cap) return (u64)need;
@@ -3820,17 +4811,59 @@ static u64 locale_info(Cpu *c, const NlsLoc *l, u32 t, void *o, i32 cap, bool w)
     }
     return nls_out(c, o, cap, s, w);
 }
-AW(GetLocaleInfo) { return locale_info(c, loc_of(c, 0, false), U32(1), P(void, 2), I32(3), w); }
-F(GetLocaleInfoEx) { return locale_info(c, loc_of(c, 0, true), U32(1), P(void, 2), I32(3), true); }
+AW(GetLocaleInfo) {
+    // LCID APIs resolve neutral names. The Ex variant preserves them.
+    const NlsLoc *l = specific_locale(loc_of(c, 0, false));
+    return locale_info(c, l, U32(1), P(void, 2), I32(3), w, U32(0) == 0x7f);
+}
+F(GetLocaleInfoEx) {
+    return locale_info(c, loc_of(c, 0, true), U32(1), P(void, 2), I32(3), true, P(u16, 0) && !*P(u16, 0));
+}
 AW(SetLocaleInfo) { return 1; }
 F(GetUserDefaultLCID) { return LCID_US; }
 F(GetUserDefaultLocaleName) { return nls_out(c, P(void, 0), I32(1), "en-US", true); }
-F(LCIDToLocaleName) { if (U32(0) == 0x7F) return nls_out(c, P(void, 1), I32(2), "", true); const NlsLoc *l = loc_of(c, 0, false); return l ? nls_out(c, P(void, 1), I32(2), l->name, true) : fail(c, E_PARAM); }
-F(LocaleNameToLCID) { if (P(u16, 0) && !*P(u16, 0)) return 0x7F; const NlsLoc *l = loc_of(c, 0, true); return l ? l->lcid : fail(c, E_PARAM); }
-F(ResolveLocaleName) { const NlsLoc *l = loc_of(c, 0, true); char b[90]; if (l && l->neutral && nls_text(l, 0x5C, b, sizeof b) && nls_name(b)) l = nls_name(b); return nls_out(c, P(void, 1), I32(2), l && !l->neutral ? l->name : "en-US", true); }
+F(LCIDToLocaleName) {
+    if (U32(0) == 0x7F) return nls_out(c, P(void, 1), I32(2), "", true);
+    const NlsLoc *l = loc_of(c, 0, false);
+    if (!(U32(3) & 0x08000000)) l = specific_locale(l);
+    return l ? nls_out(c, P(void, 1), I32(2), l->name, true) : fail(c, E_PARAM);
+}
+F(LocaleNameToLCID) {
+    if (P(u16, 0) && !*P(u16, 0)) return 0x7F;
+    const NlsLoc *l = loc_of(c, 0, true);
+    if (!l) return fail(c, E_PARAM);
+    return U32(1) & 0x08000000 ? l->lcid : specific_lcid(l);
+}
+F(ResolveLocaleName) {
+    const u16 *name = P(u16, 0);
+    const NlsLoc *l = !name || *name ? loc_of(c, 0, true) : NULL;
+    if (!l && name && *name) {
+        char tag[85];
+        if (w2a(name, -1, tag, sizeof tag) >= sizeof tag) return fail(c, E_PARAM);
+        char *cut = NULL;
+        for (char *s = tag; *s; ++s) {
+            if (*s == '-' || *s == '_') { *s = '-'; cut = s; }
+            else if (!isalnum((unsigned char)*s)) return fail(c, E_PARAM);
+        }
+        while (!l && cut) {
+            *cut = 0;
+            l = nls_name(tag);
+            cut = strrchr(tag, '-');
+        }
+    }
+    l = specific_locale(l);
+    return nls_out(c, P(void, 1), I32(2), l ? l->name : "", true);
+}
 F(IsValidLocale) { return loc_of(c, 0, false) != NULL; }
-F(IsValidLocaleName) { return P(u16, 0) && loc_of(c, 0, true); }
-F(ConvertDefaultLocale) { u32 l = U32(0); return l == 0x400 || l == 0x800 || !l || l == 9 ? LCID_US : l; }
+F(IsValidLocaleName) { return P(u16, 0) && *P(u16, 0) != '!' && loc_of(c, 0, true); }
+F(ConvertDefaultLocale) {
+    u32 id = U32(0);
+    if (!id || id == 0x400 || id == 0x800 || id == 0xc00 || id == 0x1000 || id == 0x2000) return LCID_US;
+    const NlsLoc *l = nls_lcid(id);
+    if (!l || !l->neutral) return id;
+    u32 specific = specific_lcid(l);
+    return specific == 0x1000 ? 0xc00 : specific;
+}
 F(SetThreadLocale) { return 1; }
 F(SetThreadUILanguage) { return LCID_US; }
 F(GetUserGeoID) { return 244; }
@@ -3880,7 +4913,7 @@ static u64 number_format(Cpu *c, const NlsLoc *l, const char *in, const u8 *f, v
 AW(GetNumberFormat) { STR(s, 2); return number_format(c, loc_of(c, 0, false), s, P(u8, 3), P(void, 4), I32(5), w, ""); }
 AW(GetCurrencyFormat) { STR(s, 2); return number_format(c, loc_of(c, 0, false), s, P(u8, 3), P(void, 4), I32(5), w, "$"); }
 F(GetNumberFormatEx) { bool w = true; STR(s, 2); return number_format(c, loc_of(c, 0, true), s, P(u8, 3), P(void, 4), I32(5), true, ""); }
-static u64 calendar_info(Cpu *c, int i, bool w) { return P(u32, i + 2) ? (*P(u32, i + 2) = 2049, w ? 2 : 4) : locale_info(c, us_loc(), 0x1F, P(void, i), I32(i + 1), w); }
+static u64 calendar_info(Cpu *c, int i, bool w) { return P(u32, i + 2) ? (*P(u32, i + 2) = 2049, w ? 2 : 4) : locale_info(c, us_loc(), 0x1F, P(void, i), I32(i + 1), w, false); }
 AW(GetCalendarInfo) { return calendar_info(c, 3, w); }
 
 // lstr*
@@ -4051,6 +5084,9 @@ F(checked_RegCloseKey) {
 }
 #define KEY_CALL(n, right) F(checked_##n) { return key_call_checked(c, f_##n, right); }
 #define KEY_CALL2(n, right) KEY_CALL(n##A, right) KEY_CALL(n##W, right)
+KEY_CALL2(RegSetKeyValue, KEY_SET)
+KEY_CALL2(RegDeleteKeyValue, KEY_SET)
+KEY_CALL2(RegQueryMultipleValues, KEY_QUERY)
 KEY_CALL2(RegSetValueEx, KEY_SET)
 KEY_CALL2(RegDeleteValue, KEY_SET)
 KEY_CALL2(RegQueryValueEx, KEY_QUERY)
@@ -4068,7 +5104,6 @@ F(SystemFunction036) { random_fill(P(void, 0), U32(1)); return 1; }
 F(ProcessPrng) { random_fill(P(void, 0), arg(c, 1)); return 1; }
 
 #include "nt_core_crypt.h"
-#include "nt_thieu.h"
 #include "nt_core_sec.h"
 #include "nt_core_authz.h"
 // Handle tăng dần để không dùng lại đăng ký vừa đóng.
@@ -4285,19 +5320,46 @@ AW(SHGetFolderPath) { int i = folder_csidl(U32(1)); char t[PMAX]; if (i < 0) ret
 AW(SHGetSpecialFolderPath) { int i = folder_csidl(U32(2)); char t[PMAX]; if (i < 0) return 0; if (!folder_path(i, t, sizeof t)) return 0; put_back(c, 1, t, w); return 1; }
 F(SHGetKnownFolderPath) {
     u32 id = *P(u32, 0); char t[PMAX]; *P(u64, 3) = 0;
-    for (size_t i = 0; i < sizeof folders / sizeof *folders; i++) if (folders[i].id == id) { if (!folder_path((int)i, t, sizeof t)) return 0x80070003u; size_t n = strlen(t) + 1; u16 *o = heap_alloc(&proc_heap, n * 2, false); a2w(t, -1, o, n); *P(u64, 3) = (u64)o; return 0; }
+    bool audit_low = id == 0xA520A1A4 && opt_on(OPT_API_ERRORS);
+    if (audit_low) api_stage(QA_LOW_REQUEST);
+    for (size_t i = 0; i < sizeof folders / sizeof *folders; i++) if (folders[i].id == id) {
+        if (!folder_path((int)i, t, sizeof t)) return 0x80070003u;
+        size_t n = strlen(t) + 1;
+        u16 *o = heap_alloc(&proc_heap, n * 2, false);
+        if (!o) return 0x8007000eu;
+        a2w(t, -1, o, n);
+        *P(u64, 3) = (u64)o;
+        if (audit_low) api_stage(QA_LOW_OK);
+        return 0;
+    }
     return 0x80070002;
 }
 static u64 dir_deep(Cpu *c, int i, bool w) { HOST(h, i); struct stat st; if (!stat(h, &st)) return S_ISDIR(st.st_mode) ? E_EXISTS : E_FILEEXISTS; mkdirs(h); return stat(h, &st) ? E_NOPATH : 0; }
 AW(SHCreateDirectoryEx) { return dir_deep(c, 1, w); }
 F(SHCreateDirectory) { return dir_deep(c, 1, true); }
 F(SHChangeNotify) { return 0; }
-F(CommandLineToArgvW) { // luật của Microsoft: 2n dấu \ rồi " là n dấu \, 2n+1 thì " là chữ
-    const u16 *s = P(u16, 0); size_t len = wlen(s), max = len / 2 + 2, n = 0;
-    if (!len) { static u16 self_w[1024]; if (main_module) a2w(main_module->path, -1, self_w, 1024); s = self_w; len = wlen(s); max = len / 2 + 2; }
-    u64 *v = heap_alloc(&proc_heap, (max + 1) * 8 + (len + max + 1) * 2, true); u16 *o = (u16 *)(v + max + 1);
-    v[n++] = (u64)o; // tên chương trình: chỉ xét dấu nháy
-    if (*s == '"') { s++; while (*s && *s != '"') *o++ = *s++; if (*s) s++; while (*s && *s != ' ' && *s != '\t') *o++ = *s++; } else while (*s && *s != ' ' && *s != '\t') *o++ = *s++;
+F(CommandLineToArgvW) {
+    const u16 *s = P(u16, 0);
+    if (!s || !P(u32, 1)) return fail(c, E_PARAM);
+    // An empty command line is one complete module path, including any spaces.
+    if (!*s) {
+        const char *path = main_module ? main_module->path : "";
+        size_t chars = a2w(path, -1, NULL, 0) + 1;
+        u64 *v = heap_alloc(&proc_heap, 2 * sizeof *v + chars * sizeof(u16), true);
+        if (!v) return fail(c, E_MEMORY);
+        v[0] = (u64)(v + 2);
+        a2w(path, -1, (u16 *)v[0], chars);
+        *P(u32, 1) = 1;
+        return (u64)v;
+    }
+    size_t len = wlen(s), max = len / 2 + 2, n = 0;
+    u64 *v = heap_alloc(&proc_heap, (max + 1) * sizeof *v + (len + max + 1) * sizeof(u16), true);
+    if (!v) return fail(c, E_MEMORY);
+    u16 *o = (u16 *)(v + max + 1);
+    v[n++] = (u64)o;
+    // Shell32 ends a quoted executable at the first closing quote, even before a non-space.
+    if (*s == '"') { s++; while (*s && *s != '"') *o++ = *s++; if (*s) s++; }
+    else while (*s && *s != ' ' && *s != '\t') *o++ = *s++;
     *o++ = 0;
     for (;;) {
         while (*s == ' ' || *s == '\t') s++;
@@ -4305,8 +5367,20 @@ F(CommandLineToArgvW) { // luật của Microsoft: 2n dấu \ rồi " là n dấ
         v[n++] = (u64)o; bool q = false;
         while (*s && (q || (*s != ' ' && *s != '\t'))) {
             size_t b = 0; while (*s == '\\') { b++; s++; }
-            if (*s == '"') { for (size_t i = 0; i < b / 2; i++) *o++ = '\\'; if (b & 1) *o++ = '"'; else if (q && s[1] == '"') { *o++ = '"'; s++; } else q = !q; s++; }
-            else { while (b--) *o++ = '\\'; if (*s && (q || (*s != ' ' && *s != '\t'))) *o++ = *s++; }
+            if (*s == '"') {
+                for (size_t i = 0; i < b / 2; i++) *o++ = '\\';
+                unsigned count = q ? 1 : 0;
+                if (b & 1) { *o++ = '"'; s++; }
+                // In a run of quotes, three quote boundaries produce one literal quote.
+                while (*s == '"') {
+                    if (++count == 3) { *o++ = '"'; count = 0; }
+                    s++;
+                }
+                q = count == 1;
+            } else {
+                while (b--) *o++ = '\\';
+                if (*s && (q || (*s != ' ' && *s != '\t'))) *o++ = *s++;
+            }
         }
         *o++ = 0;
     }
@@ -4315,33 +5389,38 @@ F(CommandLineToArgvW) { // luật của Microsoft: 2n dấu \ rồi " là n dấ
 
 // ======== version: đọc RT_VERSION từ tệp PE trên đĩa ========
 
-static u8 *version_read(const char *win, u32 *size) { // NULL nếu không có; người gọi free
-    char h[PMAX]; struct stat st; int fd; u8 *r = NULL;
-    if (!win || !path_host(win, h, sizeof h) || (fd = open(h, O_RDONLY | O_CLOEXEC)) < 0) return NULL;
-    if (fstat(fd, &st) || st.st_size < 512) { close(fd); return NULL; }
-    u64 n = (u64)st.st_size; const u8 *b = mmap(NULL, n, PROT_READ, MAP_PRIVATE, fd, 0); close(fd);
-    if (b == MAP_FAILED) return NULL;
-    #define IN(at, len) ((u64)(at) + (len) <= n)
-    #define RD32(at) (*(const u32 *)(b + (at)))
-    #define RD16(at) (*(const u16 *)(b + (at)))
-    u32 pe = RD32(0x3C); if (b[0] != 'M' || b[1] != 'Z' || !IN(pe, 264) || RD32(pe) != 0x4550) goto end;
-    u32 opt = pe + 24, dir = opt + (RD16(opt) == 0x20B ? 112 : 96) + 16, rva = RD32(dir), sec = opt + RD16(pe + 20), ns = RD16(pe + 6), root = 0, delta = 0; // pe nhỏ hơn cỡ tệp nên các tổng này không tràn
-    for (u32 i = 0; i < ns && IN(sec + i * 40, 40); i++) { u32 s = sec + i * 40, va = RD32(s + 12), vs = RD32(s + 8) > RD32(s + 16) ? RD32(s + 8) : RD32(s + 16); if (rva >= va && rva - va < vs) { delta = va - RD32(s + 20); root = rva - delta; } }
-    u32 at = root; if (!rva || !root) goto end;
-    for (int level = 0; level < 3; level++) { // loại 16, rồi mục đầu, rồi ngôn ngữ đầu
-        if (!IN(at, 16)) goto end;
-        u32 cnt = RD16(at + 12) + RD16(at + 14), hit = 0;
-        for (u32 i = 0; i < cnt && IN(at + 16 + i * 8, 8); i++) if (level || RD32(at + 16 + i * 8) == 16) { hit = RD32(at + 20 + i * 8); break; }
-        if (!hit) goto end;
-        at = root + (hit & 0x7fffffff); if (at < root) goto end;
-    }
-    if (IN(at, 8)) { u32 off = RD32(at) - delta, len = RD32(at + 4); if (IN(off, len) && len > 92) { r = malloc(len); memcpy(r, b + off, len); *size = len; } }
-end:
-    munmap((void *)b, n);
-    return r;
+#include "pe_data_resource.h"
+
+static u8 *version_read(const char *win, u32 *size) {
+    char host[PMAX];
+    if (!win || !path_host(win, host, sizeof host)) return NULL;
+    int fd = open(host, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return NULL;
+    // The VS_VERSIONINFO header stores its length in a WORD. Leave room for padding.
+    PeDataRequest request = {.type=16, .maximum=1u<<20};
+    u8 *bytes = NULL;
+    u32 error = pe_read_data(fd, &request, &bytes, size);
+    close(fd);
+    if (error || *size <= 92) { free(bytes); return NULL; }
+    return bytes;
 }
-static u64 ver_size(Cpu *c, const char *p, u32 *zero) { u32 n = 0; u8 *v = version_read(p, &n); if (zero) *zero = 0; free(v); return v ? n * 2 + 4 : fail(c, E_NORESTYPE); } // phần sau để VerQueryValueA đổi chữ
-static u64 ver_get(Cpu *c, const char *p, u32 cap, u8 *o) { u32 n = 0; u8 *v = version_read(p, &n); if (!v) return fail(c, E_NORESTYPE); memcpy(o, v, n < cap ? n : cap); free(v); return n <= cap ? 1 : fail(c, E_SMALLBUF); }
+static u64 ver_size(Cpu *c, const char *path, u32 *zero) {
+    u32 n=0;
+    u8 *v=version_read(path, &n);
+    if (zero) *zero=0;
+    if (!v) return fail(c,E_NORESTYPE);
+    free(v);
+    return n*2+4; // VerQueryValueA uses the second half for converted strings
+}
+static u64 ver_get(Cpu *c, const char *path, u32 cap, u8 *out) {
+    if (!out || !cap) return fail(c,E_PARAM);
+    u32 n=0;
+    u8 *v=version_read(path,&n);
+    if (!v) return fail(c,E_NORESTYPE);
+    memcpy(out,v,n < cap ? n : cap);
+    free(v);
+    return n<=cap ? 1 : fail(c,E_SMALLBUF);
+}
 AW(GetFileVersionInfoSize) { STR(p, 0); return ver_size(c, p, P(u32, 1)); }
 AW(GetFileVersionInfoSizeEx) { STR(p, 1); return ver_size(c, p, P(u32, 2)); }
 AW(GetFileVersionInfo) { STR(p, 0); return ver_get(c, p, U32(2), P(u8, 3)); }
@@ -4374,7 +5453,49 @@ F(EnumProcesses) { WinProc *v = malloc(256 * sizeof *v); int n = proc_list(v, 25
 static u64 module_text(Cpu *c, int i, bool full, bool w) { Module *m = arg(c, i) ? module_at(arg(c, i)) : main_module; if (!m) return fail(c, E_HANDLE); const char *s = m->path, *b = strrchr(s, '\\'); if (!full && b) s = b + 1; u32 cap = U32(i + 2), r = str_out(P(void, i + 1), cap, s, w); return r < cap ? r : cap; }
 AW(GetModuleBaseName) { return module_text(c, 1, false, w); }
 AW(GetModuleFileNameEx) { return module_text(c, 1, true, w); }
-AW(GetMappedFileName) { return module_text(c, 1, true, w); }
+extern bool wow_image_path_at(u64, char *, size_t) __attribute__((weak));
+extern bool image_path_at(u64, char *, size_t) __attribute__((weak));
+AW(GetMappedFileName) {
+    if ((u32)arg(c, 0) != ~0u) {
+        Obj *proc = handle_get(arg(c, 0), OBJ_PROCESS);
+        if (!proc) return fail(c, E_HANDLE);
+        bool local = proc == &process_obj;
+        u32 rights = mapping_rights(arg(c, 0), proc);
+        obj_put(proc);
+        if (!local) return fail(c, E_NOTSUPPORTED);
+        if (!(rights & 0x400u)) return fail(c, E_ACCESS);
+    }
+    u64 at = arg(c, 1);
+    u32 cap = U32(3);
+    if (!cap || !arg(c, 2)) return fail(c, E_SMALLBUF);
+    char dos[PMAX + 4], nt[PMAX + 64];
+    LOCK(vm_mu);
+    Region *r = region_at(at);
+    Mapping *m = r && r->map ? (Mapping *)obj_ref(r->map) : NULL;
+    UNLOCK(vm_mu);
+    if (m) {
+        // File descriptors are resolved only on query, never during a map.
+        bool found = !m->base && fd_dos_path(m->fd, NULL, dos, sizeof dos);
+        obj_put(&m->o);
+        if (!found) return fail(c, 1006); // ERROR_FILE_INVALID, pagefile section
+    } else {
+        // A loader can release a DLL on another thread. Copy the name under
+        // the matching PE loader lock, after releasing the VM lock.
+        bool ok = WOW_ON ? wow_image_path_at && wow_image_path_at(at, dos, sizeof dos)
+                         : image_path_at && image_path_at(at, dos, sizeof dos);
+        if (!ok) return fail(c, 59); // no section for this address
+    }
+    if (!volume_path(dos, 2, nt, sizeof nt)) return fail(c, E_NOFILE);
+    size_t n;
+    if (w) n = a2w(nt, -1, P(u16, 2), cap);
+    else {
+        n = strlen(nt);
+        size_t put = n < cap ? n : cap - 1;
+        memcpy(P(char, 2), nt, put); P(char, 2)[put] = 0;
+    }
+    if (n >= cap) { set_err(c, E_SMALLBUF); return cap; }
+    return n;
+}
 F(GetModuleInformation) { Module *m = module_at(arg(c, 1)); if (!m) return fail(c, E_HANDLE); u64 *o = P(u64, 2); if (U32(3) < 24) return fail(c, E_SMALLBUF); o[0] = m->base; o[1] = (u32)m->size; o[2] = m->entry; return 1; }
 AW(GetProcessImageFileName) { u32 cap = U32(2), r = str_out(P(void, 1), cap, main_module ? main_module->path : "", w); return r < cap ? r : 0; }
 AW(QueryFullProcessImageName) { WinProc o; const char *path = proc_info(arg(c, 0), &o) ? o.path : main_module ? main_module->path : ""; u32 *n = P(u32, 3), cap = *n, r = str_out(P(void, 2), cap, path, w); if (r >= cap) return fail(c, E_SMALLBUF); *n = r; return 1; }
@@ -4383,7 +5504,11 @@ F(GetPerformanceInfo) { // tính bằng trang 4 KB
     u64 *o = P(u64, 0); if (U32(1) < 104) return fail(c, E_BADLENGTH);
     RamInfo m; struct sysinfo s; sys_ram(&m); sysinfo(&s); memset(o, 0, 104); *(u32 *)o = 104;
     u64 used = m.total - m.avail + m.swap_total - m.swap_free, cache = (u64)s.bufferram * s.mem_unit + (m.avail > (u64)s.freeram * s.mem_unit ? m.avail - (u64)s.freeram * s.mem_unit : 0);
-    o[1] = used / PG; o[2] = (m.total + m.swap_total) / PG; o[3] = o[1]; o[4] = m.total / PG; o[5] = m.avail / PG; o[6] = cache / PG; o[10] = PG;
+    static _Atomic u64 peak;
+    u64 prev = atomic_load(&peak);
+    while (prev < used && !atomic_compare_exchange_weak(&peak, &prev, used)) {}
+    o[1] = used / PG; o[2] = (m.total + m.swap_total) / PG; o[3] = atomic_load(&peak) / PG;
+    o[4] = m.total / PG; o[5] = m.avail / PG; o[6] = (cache < m.total ? cache : m.total) / PG; o[10] = PG;
     u32 *t = (u32 *)(o + 11), ids[1024]; LOCK(slot_mu); for (u32 i = 0; i < slot_cap; i++) t[0] += slots[i].o != NULL; UNLOCK(slot_mu); t[1] = 1; int n = thread_ids(ids, 1024); t[2] = n > 0 ? (u32)n : 1;
     return 1;
 }
@@ -4436,9 +5561,16 @@ static u32 system_handles(void *out, u32 cap, u32 *need) {
 F(NtQuerySystemInformation) {
     u32 cls = U32(0), cap = U32(2), n = 0; u8 b[64 * 48] = { 0 }; int cpus = cpu_count(); struct sysinfo si; sysinfo(&si);
     switch (cls) {
-    case 0: if (ram_limit()) { si.totalram = ram_limit(); si.mem_unit = 1; } n = 64; *(u32 *)(b + 4) = 156250; *(u32 *)(b + 8) = 4096; *(u32 *)(b + 12) = (u32)(si.totalram * si.mem_unit / PG); *(u32 *)(b + 16) = 1; *(u32 *)(b + 20) = (u32)(si.totalram * si.mem_unit / PG); *(u32 *)(b + 24) = 65536; *(u64 *)(b + 32) = 0x10000; *(u64 *)(b + 40) = 0x7FFFFFFEFFFF; *(u64 *)(b + 48) = cpu_mask(); b[56] = (u8)cpus; break;
-    case 1: n = 12; *(u16 *)b = 9; *(u16 *)(b + 2) = 6; *(u16 *)(b + 4) = 0x170a; *(u16 *)(b + 6) = (u16)cpus; break;
-    case 3: n = cap < 48 ? cap : 48; *(u64 *)b = now_ft() - (u64)si.uptime * 10000000; *(u64 *)(b + 8) = now_ft(); *(i64 *)(b + 16) = -tz_off() * 10000000; break;
+    case 0: { RamInfo m; sys_ram(&m); si.totalram = m.total; si.mem_unit = 1; } n = 64; *(u32 *)(b + 4) = 156250; *(u32 *)(b + 8) = 4096; *(u32 *)(b + 12) = (u32)(si.totalram * si.mem_unit / PG); *(u32 *)(b + 16) = 1; *(u32 *)(b + 20) = (u32)(si.totalram * si.mem_unit / PG); *(u32 *)(b + 24) = 65536; *(u64 *)(b + 32) = 0x10000; *(u64 *)(b + 40) = 0x7FFFFFFEFFFF; *(u64 *)(b + 48) = cpu_mask(); b[56] = (u8)cpus; break;
+    case 1: n = 12; *(u16 *)b = 9; *(u16 *)(b + 2) = 6; *(u16 *)(b + 4) = vg_cpu_revision(); *(u16 *)(b + 6) = (u16)cpus; break;
+    case 3: { // SystemTimeOfDayInformation: sysinfo.uptime loses sub-second precision.
+        const u64 utc = now_ft(), uptime = tick_100ns();
+        n = cap < 48 ? cap : 48;
+        *(u64 *)b = utc - uptime;
+        *(u64 *)(b + 8) = utc;
+        *(i64 *)(b + 16) = -(i64)tz_off() * 10000000;
+        break;
+    }
     case 8: n = (u32)cpus * 48; break; // thời gian từng lõi: để 0
     case 16: return system_handles(P(void, 1), cap, P(u32, 3));
     case 35: n = 2; b[1] = 1; break; // không có trình gỡ lỗi kernel
@@ -4453,12 +5585,38 @@ F(NtQuerySystemInformation) {
 F(NtQueryInformationProcess) {
     u32 cls = U32(1), cap = U32(3), n = 8; u64 v[8] = { 0 };
     switch (cls) {
-    case 0: n = 48; v[0] = 0x103; v[1] = *(u64 *)(c->gs + TEB_PEB); v[2] = cpu_mask(); v[3] = 8; v[4] = (u32)getpid(); v[5] = proc_parent();
+    case 0: { // ProcessBasicInformation or PROCESS_EXTENDED_BASIC_INFORMATION
+        if (WOW_ON) {
+            // Windows WOW64 marshals six 32-bit slots and leaves BasePriority
+            // untouched. Do not truncate the native PEB or write past slot 5.
+            if (cap != 24 && cap != 32) return ST_INFOLEN;
+            if (!arg(c, 2)) return 0xC0000005;
+            extern u32 wow_peb __attribute__((weak));
+            u32 info[8] = {32, 0x103, &wow_peb ? wow_peb : 0, (u32)cpu_mask(),
+                           0, (u32)getpid(), proc_parent(), 2 /* IsWow64Process */};
+            const u32 offset = cap == 32 ? 0 : 1;
+            u32 split = (4 - offset) * sizeof(u32);
+            memcpy(P(void, 2), info + offset, split);
+            memcpy(P(u8, 2) + split + 4, info + 5, cap - split - 4);
+            if (arg(c, 4)) *P(u32, 4) = cap;
+            return 0;
+        }
+        n = 48; v[0] = 0x103; v[1] = *(u64 *)(c->gs + TEB_PEB); v[2] = cpu_mask();
+        switch (prio_class) {
+        case 0x40: v[3] = 4; break;
+        case 0x4000: v[3] = 6; break;
+        case 0x8000: v[3] = 10; break;
+        case 0x80: v[3] = 13; break;
+        case 0x100: v[3] = 24; break;
+        default: v[3] = 8; break;
+        }
+        v[4] = (u32)getpid(); v[5] = proc_parent();
         if (cap == 64) {
             memmove(v + 1, v, n);
             v[0] = n = 64;
         }
         break;
+    }
     case 7: case 26: break; // cổng gỡ lỗi, WOW64: không
     case 12: n = 4; v[0] = err_mode ^ 1u; break; // bit đầu của HardErrorMode ngược với SEM_FAILCRITICALERRORS
     case 20:
@@ -4600,10 +5758,10 @@ F(ReOpenFile) { // mở lại cùng tệp với quyền khác
     if (f->host) path_win(f->host, p, sizeof p); else *p = 0;
     obj_put(&f->o); return file_open(c, p, U32(1), U32(2), 3, U32(3));
 }
-AW(GetVolumeNameForVolumeMountPoint) { STR(p, 0); int d = drive_of(p); if (d != 'C' && d != 'Z') return fail(c, E_NAME); char t[64]; snprintf(t, sizeof t, "\\\\?\\Volume{56474c00-0000-0000-0000-0000000000%02x}\\", d); if (U32(2) < strlen(t) + 1) return fail(c, E_TOOLONG); str_out(P(void, 1), U32(2), t, w); return 1; }
+AW(GetVolumeNameForVolumeMountPoint) { STR(p, 0); const char *id = drive_volume(drive_of(p)); if (!id) return fail(c, E_NAME); char t[64]; snprintf(t, sizeof t, "%s\\", id); if (U32(2) < strlen(t) + 1) return fail(c, E_TOOLONG); str_out(P(void, 1), U32(2), t, w); return 1; }
 AW(GetBinaryType) { STR(p, 0); char h[PMAX]; if (!host_of(c, p, h)) return 0; if (access(h, R_OK)) return fail(c, path_err(h)); *P(u32, 1) = 6; return 1; }
 F(GetProcessIoCounters) { memset(P(void, 1), 0, 48); return 1; }
-F(QueryProcessCycleTime) { struct rusage r; getrusage(RUSAGE_SELF, &r); *P(u64, 1) = ((u64)(r.ru_utime.tv_sec + r.ru_stime.tv_sec) * 1000000 + (u64)(r.ru_utime.tv_usec + r.ru_stime.tv_usec)) * 2800; return 1; }
+F(QueryProcessCycleTime) { struct rusage r; getrusage(RUSAGE_SELF, &r); *P(u64, 1) = ((u64)(r.ru_utime.tv_sec + r.ru_stime.tv_sec) * 1000000 + (u64)(r.ru_utime.tv_usec + r.ru_stime.tv_usec)) * VG_CPU_MHZ; return 1; }
 F(GetProcessGroupAffinity) { u16 *n = P(u16, 1); if (*n < 1) { *n = 1; return fail(c, E_SMALLBUF); } *n = 1; *P(u16, 2) = 0; return 1; }
 F(GetProcessInformation) { return fail(c, E_PARAM); }
 F(GetSystemCpuSetInformation) { // 32 byte mỗi nhân, mã bắt đầu từ 256. Trả lỗi ở đây thì game tưởng máy có một nhân và dồn mọi việc vào một luồng
@@ -4618,13 +5776,7 @@ F(GetProcessDefaultCpuSets) { if (P(u32, 3)) *P(u32, 3) = 0; return 1; }
 F(SetProcessDefaultCpuSets) { return 1; }
 static void bare_free(Obj *o) { free(o); }
 static u64 bare_object(void) { Obj *o = calloc(1, sizeof *o); obj_init(o, OBJ_OTHER, bare_free); return handle_new(o); }
-AW(CreateActCtx) { return 0x41435458; }
-F(ActivateActCtx) { if (P(u64, 1)) *P(u64, 1) = 1; return 1; }
-F(DeactivateActCtx) { return 1; }
-F(ReleaseActCtx) { return 0; }
-F(AddRefActCtx) { return 0; }
-F(GetCurrentActCtx) { *P(u64, 0) = 0; return 1; }
-F(QueryActCtxW) { return fail(c, E_PARAM); }
+#include "nt_actctx.inc"
 AW(FindActCtxSectionString) { return fail(c, 14007); }
 F(PowerCreateRequest) { return bare_object(); }
 F(PowerSetRequest) { return 1; }
@@ -4685,7 +5837,7 @@ F(GetNLSVersion) { u32 *o = P(u32, 2); if (o[0] < 12) return fail(c, E_SMALLBUF)
 F(GetNLSVersionEx) { u32 *o = P(u32, 2); if (o[0] < 12) return fail(c, E_SMALLBUF); memset(o + 1, 0, o[0] - 4); o[1] = 0x60305; o[2] = 0x60305; return 1; }
 F(IsNLSDefinedString) { return 1; }
 F(GetUserDefaultGeoName) { return nls_out(c, P(void, 0), I32(1), "US", true); }
-F(GetCalendarInfoEx) { return P(u32, 6) ? (*P(u32, 6) = 2049, 2) : locale_info(c, us_loc(), 0x1F, P(void, 4), I32(5), true); }
+F(GetCalendarInfoEx) { return P(u32, 6) ? (*P(u32, 6) = 2049, 2) : locale_info(c, us_loc(), 0x1F, P(void, 4), I32(5), true, false); }
 static u64 find_nls(Cpu *c, i32 *found) {
     u32 fl = U32(1), cmp = fl & 0x0F0F003Fu; const u16 *a = P(u16, 2), *b = P(u16, 4); if (!a || !b) return failv(c, E_PARAM, BAD32);
     i64 n = I32(3) < 0 ? (i64)wlen(a) : I32(3), m = I32(5) < 0 ? (i64)wlen(b) : I32(5); bool back = fl & 0x800000, one = fl & 0x300000;
@@ -4811,8 +5963,28 @@ AW(StrTrim) { STR(s, 0); STR(set, 1); char t[PMAX]; if (!s || !set) return 0; si
 
 // ======== shell32: phần thêm ========
 
-AW(Shell_NotifyIcon) { return 1; }
-AW(SHBrowseForFolder) { return 0; }
+AW(Shell_NotifyIcon) { return ban_notify_icon(U32(0), P(void,1), w); }
+// Common filesystem picker. A restricted shell namespace and callback-driven
+// dialogs need their own navigation policy and may not fall back to C:\.
+static u64 pidl_new(const char *path);
+u64 gui_pick_folder(void *ofn);
+AW(SHBrowseForFolder) {
+    typedef struct { u64 hwnd, root, display, title; u32 flags, pad; u64 cb, param; i32 image; } Browse;
+    Browse *b=P(Browse,0);
+    if (!b || b->root || b->cb || (b->flags & (0x1000|0x2000))) return 0;
+    u64 ofn[19]={152,b->hwnd};
+    u16 out[1024]={0}, title[512]={0};
+    if (b->title && !w) a2w((const char *)b->title,-1,title,512);
+    ofn[6]=(u64)out; ofn[7]=1024;
+    ofn[11]=w ? b->title : (u64)title;
+    if (!gui_pick_folder(ofn)) return 0;
+    char path[PMAX];
+    if (w2a(out,-1,path,sizeof path)<=0) return 0;
+    const char *leaf=strrchr(path,'\\');
+    if (b->display) str_out((void *)b->display,260,leaf && leaf[1] ? leaf+1 : path,w);
+    b->image=0;
+    return pidl_new(path);
+}
 F(SHOpenFolderAndSelectItems) { return 0x80004005; }
 F(SHAppBarMessage) { return 0; }
 F(SHGetStockIconInfo) { return 0x80004005; }
@@ -4867,15 +6039,15 @@ F(NtQueryInformationFile) {
     static const u8 need[36] = { [4] = 40, [5] = 24, [6] = 8, [7] = 4, [8] = 4, [14] = 8, [16] = 4, [17] = 4, [35] = 8 };
     u32 r = k >= sizeof need || !need[k] ? ST_BADCLASS : n < need[k] ? ST_INFOLEN : fstat(f->fd, &st) ? ST_HANDLE : 0;
     if (!r) {
-        memset(b, 0, need[k]); u64 q[5] = { 0 }; bool dir = S_ISDIR(st.st_mode);
+        memset(b, 0, need[k]);
         switch (k) {
-        case 4: q[0] = q[1] = q[2] = q[3] = (u64)st.st_mtim.tv_sec * 10000000 + (u64)st.st_mtim.tv_nsec / 100 + 116444736000000000ull; q[4] = dir ? 0x10 : 0x80; memcpy(b, q, 40); break;
-        case 5: q[0] = (u64)st.st_blocks * 512; q[1] = (u64)st.st_size; memcpy(b, q, 16); b[16] = (u8)st.st_nlink; b[21] = dir; break;
-        case 6: q[0] = st.st_ino; memcpy(b, q, 8); break;
+        case 4: file_basic_info(b, &st); break;
+        case 5: file_standard_info(b, &st, f); break;
+        case 6: { u64 id = st.st_ino; memcpy(b, &id, sizeof id); break; }
         case 8: { u32 v = f->access; memcpy(b, &v, 4); break; }
-        case 14: { off_t at = lseek(f->fd, 0, SEEK_CUR); q[0] = at < 0 ? 0 : (u64)at; memcpy(b, q, 8); break; }
+        case 14: { off_t at = lseek(f->fd, 0, SEEK_CUR); u64 pos = at < 0 ? 0 : (u64)at; memcpy(b, &pos, sizeof pos); break; }
         case 16: { u32 v = 0x20; memcpy(b, &v, 4); break; } // FILE_SYNCHRONOUS_IO_NONALERT
-        case 35: { u32 v = dir ? 0x10 : 0x80; memcpy(b, &v, 4); break; }
+        case 35: { u32 v = attr_of(&st); memcpy(b, &v, 4); break; }
         default: break;
         }
         io[1] = need[k];
@@ -4924,6 +6096,12 @@ F(checked_GetCurrencyFormatEx) {
 #define f_RegOpenKeyW f_checked_RegOpenKeyW
 #define f_RegCreateKeyA f_checked_RegCreateKeyA
 #define f_RegCreateKeyW f_checked_RegCreateKeyW
+#define f_RegSetKeyValueA f_checked_RegSetKeyValueA
+#define f_RegSetKeyValueW f_checked_RegSetKeyValueW
+#define f_RegDeleteKeyValueA f_checked_RegDeleteKeyValueA
+#define f_RegDeleteKeyValueW f_checked_RegDeleteKeyValueW
+#define f_RegQueryMultipleValuesA f_checked_RegQueryMultipleValuesA
+#define f_RegQueryMultipleValuesW f_checked_RegQueryMultipleValuesW
 #define f_RegSetValueExA f_checked_RegSetValueExA
 #define f_RegSetValueExW f_checked_RegSetValueExW
 #define f_RegDeleteValueA f_checked_RegDeleteValueA
@@ -4980,7 +6158,7 @@ const Api api_core[] = {
     K(SetCurrentConsoleFontEx) K2(OutputDebugString) K(GetSystemTimeAsFileTime) K(GetSystemTimePreciseAsFileTime) K(GetSystemTime) K(GetLocalTime) K(SetSystemTime) K(SetLocalTime)
     K(FileTimeToSystemTime) K(SystemTimeToFileTime) K(FileTimeToLocalFileTime) K(LocalFileTimeToFileTime) K(SystemTimeToTzSpecificLocalTime) K(TzSpecificLocalTimeToSystemTime) K(CompareFileTime)
     K(FileTimeToDosDateTime) K(DosDateTimeToFileTime) K(GetTimeZoneInformation) K(GetTimeZoneInformationForYear) K(GetDynamicTimeZoneInformation) K(QueryPerformanceCounter)
-    K(QueryPerformanceFrequency) K(QueryInterruptTime) K(QueryUnbiasedInterruptTime) K(GetTickCount) K(GetTickCount64) K(GetSystemTimeAdjustment) K2(GetDateFormat) K2(GetTimeFormat) K(GetDateFormatEx)
+    K(QueryPerformanceFrequency) K(QueryInterruptTime) K(QueryUnbiasedInterruptTime) K(GetTickCount) K(GetTickCount64) K(GetSystemTimeAdjustment) K(GetSystemTimeAdjustmentPrecise) K2(GetDateFormat) K2(GetTimeFormat) K(GetDateFormatEx)
     K(GetTimeFormatEx) K2(GetEnvironmentVariable) K2(SetEnvironmentVariable) K(GetEnvironmentStrings) K(GetEnvironmentStringsA) K(GetEnvironmentStringsW) K2(FreeEnvironmentStrings)
     K2(ExpandEnvironmentStrings) K2(GetTempPath) K2(GetTempPath2) K2(GetTempFileName) K2(GetWindowsDirectory) K2(GetSystemWindowsDirectory) K2(GetSystemDirectory) K2(GetSystemWow64Directory)
     K2(GetComputerName) K2(GetComputerNameEx) K(ExitProcess) K(GetCurrentProcess) K(GetCurrentProcessId)

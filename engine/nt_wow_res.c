@@ -5,7 +5,7 @@
 #define RET(v) do { *out = (u64)(v); return true; } while (0)
 typedef struct { const u8 *root; u32 bytes, base, size; } Tree;
 
-static Mod32 *mod_of(u64 h) { h &= ~3ull; return !h ? wow_modules : h >> 31 ? NULL : wow_module_at((u32)h); }
+static Mod32 *mod_of(u64 h) { return !h ? wow_modules : h >> 31 ? NULL : wow_resource_handle((u32)h); }
 static bool tree_of(const Mod32 *m, Tree *t) {
     const u8 *b = PTR(u8, m->base), *pe = b + *(const u32 *)(const void *)(b + 0x3c); u32 d[2];
     if (*(const u32 *)(const void *)(pe + 0x74) < 3) return false;

@@ -1,0 +1,431 @@
+{
+  "date_local": "2026-12-31",
+  "device": "Vivo V2502A",
+  "sha256": {
+    "pc": "1b0ce75b1c3be8e35210f1cd4ae78cff009ed2208a9822b99034607f18a0d5db",
+    "engine": "f4739afeb06b7ffa097939e49dd2c2c20ae27de875209446354976b8f211db55"
+  },
+  "checks": {
+    "pc-combined": {
+      "runner_ok": 68,
+      "all": 68,
+      "nonzero_issues": {},
+      "results_sha256": "415f93ba2c56f6c666750fbc5155ef4290196548b938990011939d80edc22d72"
+    },
+    "pc-env-x64": {
+      "runner_ok": 2,
+      "all": 2,
+      "nonzero_issues": {},
+      "results_sha256": "d2db062fee48bc834bc9fa6258d145db308d05b2442ee1ce1dd94b38a157fa22"
+    },
+    "pc-env-x86": {
+      "runner_ok": 2,
+      "all": 2,
+      "nonzero_issues": {},
+      "results_sha256": "46961d2a8818ec635d52d7e5e3eb0bb86fee7680bc831eea55ceddbebd1cf03c"
+    },
+    "pc-r33proc-x64": {
+      "runner_ok": 10,
+      "all": 10,
+      "nonzero_issues": {},
+      "results_sha256": "218a84fa83bf5d414b4350f1e172d4e6060691c9f584fef54a0817b7efb932ac"
+    },
+    "pc-r33proc-x86": {
+      "runner_ok": 10,
+      "all": 10,
+      "nonzero_issues": {},
+      "results_sha256": "148dfabf0ba66af0a4129d2d85451be7a4a4c75f04d414986299bcdcde5f4e27"
+    },
+    "pc-r34vol-x64": {
+      "runner_ok": 2,
+      "all": 2,
+      "nonzero_issues": {},
+      "results_sha256": "8d3a1e009b6764bac5e8dc3ef76d7e50761166cee641451b12f65430d805db9a"
+    },
+    "pc-r34vol-x86": {
+      "runner_ok": 2,
+      "all": 2,
+      "nonzero_issues": {},
+      "results_sha256": "397a0f6509b56b7e029c88424880543e04411682a6315d644f1dcac4e7d1a5fe"
+    },
+    "pc-r34clock-x64": {
+      "runner_ok": 2,
+      "all": 2,
+      "nonzero_issues": {},
+      "results_sha256": "dc1e6ec081d9d297c520e372fd0439b35be710e12febd879848f1d6f44f314f5"
+    },
+    "pc-r34clock-x86": {
+      "runner_ok": 2,
+      "all": 2,
+      "nonzero_issues": {},
+      "results_sha256": "87b172d98b6948b8dbb598de50a7bec180b0a4d603ae54986b7d89e4ff69c072"
+    },
+    "pc-loadfinal-x64": {
+      "runner_ok": 1,
+      "all": 1,
+      "nonzero_issues": {},
+      "results_sha256": "8ae4e89bcafbbad5cac6c8c5297761e84a35751f4522913650346606354e1b1a"
+    },
+    "pc-loadfinal-x86": {
+      "runner_ok": 1,
+      "all": 1,
+      "nonzero_issues": {},
+      "results_sha256": "65b7ffe9ddf41e3393b5779164072914a2a7d6b1f8bb0a3d9655d39ed3b76393"
+    },
+    "pc-wait-x64": {
+      "runner_ok": 1,
+      "all": 1,
+      "nonzero_issues": {},
+      "results_sha256": "7245a0c1fcf5bb8a8168a5da1627aec2f3d4cefcdaea49fecf8c97ce68f34d1f"
+    },
+    "pc-wait-x86": {
+      "runner_ok": 1,
+      "all": 1,
+      "nonzero_issues": {},
+      "results_sha256": "680b5ddf8692743784de8c7348b432923b682f9d1594de78b967d21c5523cbd7"
+    },
+    "pc-gfx": {
+      "runner_ok": 5,
+      "all": 8,
+      "nonzero_issues": {
+        "r37_gfx-vivo": 4,
+        "r37_gfx_--uav1-vivo": 4,
+        "r32_gfx-vivo": 4
+      },
+      "results_sha256": "054a0cb3dcadb01678bf1572ff1a4baa9450584c9c20609b082a40bc89a4a628"
+    },
+    "pc-structured": {
+      "runner_ok": 1,
+      "all": 1,
+      "nonzero_issues": {},
+      "results_sha256": "6ec3023a8b5694e23a8c39668602651980de6ed3c67e92fa710dc2af7c23b7d8"
+    },
+    "pc-adj": {
+      "runner_ok": 1,
+      "all": 2,
+      "nonzero_issues": {
+        "r37_adj-vivo": 4
+      },
+      "results_sha256": "47bd1f2f69186700a501d15f061ca91a0ad5404f1652adb954baf308c87f11b8"
+    },
+    "engine-recheck": {
+      "runner_ok": 68,
+      "all": 68,
+      "nonzero_issues": {},
+      "results_sha256": "4ce8b2bb833c23dc0e9c226a07bac67f121f046919e173d280b77631e3668e17"
+    },
+    "engine-env-x64": {
+      "runner_ok": 2,
+      "all": 2,
+      "nonzero_issues": {},
+      "results_sha256": "72bc1818c920429a03928af47377dd61f75dc0d77c9f7a33683c2968c6e4d528"
+    },
+    "engine-env-x86": {
+      "runner_ok": 2,
+      "all": 2,
+      "nonzero_issues": {},
+      "results_sha256": "73b72d8b9042f426ddfa1b53cc58cc2775734d41c82a050362bef435aff10ad2"
+    },
+    "engine-r33proc-x64": {
+      "runner_ok": 10,
+      "all": 10,
+      "nonzero_issues": {},
+      "results_sha256": "2fe983355bd2dbbae4854c0fe5e554640d4fec943a67140340afc09f2fc3264f"
+    },
+    "engine-r33proc-x86": {
+      "runner_ok": 10,
+      "all": 10,
+      "nonzero_issues": {},
+      "results_sha256": "279ebac0b7dff99792a65c7eac6e7aaafdb5e52e33d720c7afadffb11661555f"
+    },
+    "engine-r34vol-x64": {
+      "runner_ok": 2,
+      "all": 2,
+      "nonzero_issues": {},
+      "results_sha256": "8c03396a5bda48afa70c38c86c5a69eac7da52f7559aa9379bed7143cd605ab9"
+    },
+    "engine-r34vol-x86": {
+      "runner_ok": 2,
+      "all": 2,
+      "nonzero_issues": {},
+      "results_sha256": "d1ae4e48989b6240ec20ac31ba1be0ef30e58e91275cf6a9a94677b2bca39b76"
+    },
+    "engine-r34clock-x64": {
+      "runner_ok": 2,
+      "all": 2,
+      "nonzero_issues": {},
+      "results_sha256": "508448f49f548390ba15bc6989412f6f70634c6a6b7bc493074bb2474c2a3ae8"
+    },
+    "engine-r34clock-x86": {
+      "runner_ok": 2,
+      "all": 2,
+      "nonzero_issues": {},
+      "results_sha256": "604953a10313264836581059a1b7a3186b751cddd6908020009d4803a1f37e72"
+    },
+    "engine-loadfinal-x64": {
+      "runner_ok": 1,
+      "all": 1,
+      "nonzero_issues": {},
+      "results_sha256": "70bab41139ac246641203cd4084434465497af8b759674765426b76091dc9ddb"
+    },
+    "engine-loadfinal-x86": {
+      "runner_ok": 1,
+      "all": 1,
+      "nonzero_issues": {},
+      "results_sha256": "6eb3fb2db80fec69972d2609aacc48d2de1f8f6448beb48470783b737c4f7622"
+    },
+    "engine-wait-x64": {
+      "runner_ok": 1,
+      "all": 1,
+      "nonzero_issues": {},
+      "results_sha256": "613f13d98ab77eff1c8307083a2b32efcb23c6464af3ca47c08ad4e5663b41cf"
+    },
+    "engine-wait-x86": {
+      "runner_ok": 1,
+      "all": 1,
+      "nonzero_issues": {},
+      "results_sha256": "b8b2f275058e25a56e7d52af324a3fd4ee82382909069d860577263df5f9d0e9"
+    },
+    "engine-gfx": {
+      "runner_ok": 5,
+      "all": 8,
+      "nonzero_issues": {
+        "r37_gfx-vivo": 4,
+        "r37_gfx_--uav1-vivo": 4,
+        "r32_gfx-vivo": 4
+      },
+      "results_sha256": "54dc3141d2d37738f8fa0cec16e835b2004b3ad98f18a4b9234059c017a1228e"
+    },
+    "engine-structured": {
+      "runner_ok": 1,
+      "all": 1,
+      "nonzero_issues": {},
+      "results_sha256": "41faf42b812b77cfab1e4c7508fdfeaefccadc9357356d47caafc231521db336"
+    },
+    "engine-adj": {
+      "runner_ok": 1,
+      "all": 2,
+      "nonzero_issues": {
+        "r37_adj-vivo": 4
+      },
+      "results_sha256": "01e4029de01f5eaefb717b6017c8e59b7a9e69b2c1c93468e6d61fdf576126c6"
+    }
+  },
+  "R37": {
+    "pc": {
+      "r37_gfx-vivo": "blocked-device",
+      "r37_gfx_--uav1-vivo": "blocked-device",
+      "r37_gfx_--fl110-vivo": "pass",
+      "r37_gfx_--fl110_--uav1-vivo": "pass"
+    },
+    "engine": {
+      "r37_gfx-vivo": "blocked-device",
+      "r37_gfx_--uav1-vivo": "blocked-device",
+      "r37_gfx_--fl110-vivo": "pass",
+      "r37_gfx_--fl110_--uav1-vivo": "pass"
+    }
+  },
+  "Genshin": {
+    "C1/otg-compare": {
+      "source": "OTG",
+      "exit": 2301,
+      "qa_close_requested": false,
+      "history": "apis",
+      "sha256": "ae7168d37e29eaee38a6d209e66eaf8f9b3fddd48f48963bd526bd2380d732cd",
+      "counters": {
+        "dns_ok": 2,
+        "send_positive": 10,
+        "recv_positive": 82,
+        "library_load_ok": 22,
+        "environment_query": 67,
+        "environment_missing": 67,
+        "thread_query": 2,
+        "thread_query_ok": 1,
+        "top_level_created": 0,
+        "graphics_device_entered": 0,
+        "dxgi_factory_entered": 0
+      }
+    },
+    "C1/otg-default": {
+      "source": "OTG",
+      "exit": 2301,
+      "qa_close_requested": false,
+      "history": "apis",
+      "sha256": "eed7fd6d5a48924ec4aafffb5c55a7c7b9c4bfb381b195e3b9db2a1c48834012",
+      "counters": {
+        "dns_ok": 2,
+        "send_positive": 10,
+        "recv_positive": 79,
+        "library_load_ok": 22,
+        "environment_query": 67,
+        "environment_missing": 67,
+        "thread_query": 2,
+        "thread_query_ok": 1,
+        "top_level_created": 0,
+        "graphics_device_entered": 0,
+        "dxgi_factory_entered": 0
+      }
+    },
+    "C1/otg-history": {
+      "source": "OTG",
+      "exit": 2301,
+      "qa_close_requested": false,
+      "history": "on",
+      "sha256": "604f753ee84a530008331d00ceff31cd189b690cfe10fa302bc2f50d4386b7ff"
+    },
+    "C4/normal": {
+      "source": "OTG",
+      "exit": 2301,
+      "qa_close_requested": false,
+      "history": "off",
+      "sha256": "c88e15bc02a5d889f553338baa288ec567cc882e0f74be2091ec044d1d9bcb13"
+    },
+    "C4/otg-c4": {
+      "source": "OTG",
+      "exit": 2301,
+      "qa_close_requested": false,
+      "history": "apis",
+      "sha256": "41fa9ce25c83ae73eb7ea228607ca65972c9774ae8415a5f07e28f7355845aaf",
+      "counters": {
+        "dns_ok": 2,
+        "send_positive": 10,
+        "recv_positive": 78,
+        "library_load_ok": 22,
+        "environment_query": 67,
+        "environment_missing": 67,
+        "thread_query": 2,
+        "thread_query_ok": 1,
+        "top_level_created": 0,
+        "graphics_device_entered": 0,
+        "dxgi_factory_entered": 0
+      }
+    }
+  },
+  "OpenTTD": {
+    "mapC2": {
+      "seconds": 20,
+      "frames": 1200,
+      "p50_ms": 16.562,
+      "p95_ms": 16.563,
+      "max_ms": 33.124,
+      "presented_fps": 60.0,
+      "trace_sha256": "5a9151a3120785dffa23e4b85c92a2eaf4207bd160a6892dd8161d40ffcf2885",
+      "zero_frame_seconds": 0,
+      "apk_sha256": "4969635fd111b01b399c5eb2437ef1ea2943517e318ce2206af9ddc2be39fd7f"
+    },
+    "mapC4": {
+      "seconds": 20,
+      "frames": 1201,
+      "p50_ms": 16.563,
+      "p95_ms": 16.564,
+      "max_ms": 33.127,
+      "presented_fps": 60.05,
+      "trace_sha256": "a56acebaf564c7f9ddd35e4556232958a2e7fa6a091ae5f476c30195f1f27bc1",
+      "zero_frame_seconds": 0,
+      "apk_sha256": "1b0ce75b1c3be8e35210f1cd4ae78cff009ed2208a9822b99034607f18a0d5db"
+    },
+    "menu35": {
+      "seconds": 20,
+      "frames": 1181,
+      "p50_ms": 16.562,
+      "p95_ms": 16.563,
+      "max_ms": 314.666,
+      "presented_fps": 59.05,
+      "trace_sha256": "616f1714afd02dca664ce95a7e4a6a4f6c88ed3297f972fbe3b021704ec42e56",
+      "zero_frame_seconds": 0,
+      "apk_sha256": "4969635fd111b01b399c5eb2437ef1ea2943517e318ce2206af9ddc2be39fd7f"
+    },
+    "reload": {
+      "before": "efd08af0eddabfc677c4e16c93cff158ebbcc4799bace0e421ebd15377beb0ec",
+      "after": "a61809f15071c4e5cd0fe97c30a45e4264e0d4ca82829dcc7adfafe1013639ca",
+      "scores": [
+        0.05,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "saves": "b946a35f1ad2578b98562115d255dc0c7e90f7d994af3ec55cf2b556a6c35afc  Unnamed, 1950-01-16.sav\r\n94431b0270c2009e5f0db62ca27dae97d21cb3d768238247255bd2bda975f762  Unnamed, 1950-03-09.sav",
+      "pc": "1b0ce75b1c3be8e35210f1cd4ae78cff009ed2208a9822b99034607f18a0d5db"
+    }
+  },
+  "adb_failures": [
+    "engine-combined/gsthreadinfo64-vivo.log",
+    "threadcheck-pc-4/gsthreadinfo64-vivo.log"
+  ],
+  "tests_android_Engine": {
+    "tests": 87,
+    "failures": 0,
+    "skipped": 1,
+    "errors": 0
+  },
+  "tests_android_Pc": {
+    "tests": 87,
+    "failures": 0,
+    "skipped": 1,
+    "errors": 0
+  },
+  "tests_python": 192,
+  "release_activity_seconds": [
+    [
+      0.83,
+      "play"
+    ],
+    [
+      1.58,
+      "play"
+    ],
+    [
+      2.3,
+      "play"
+    ],
+    [
+      3.66,
+      "play"
+    ],
+    [
+      4.47,
+      "play"
+    ],
+    [
+      5.2,
+      "home"
+    ]
+  ],
+  "notes": "C4. Các lượt SurfaceFlinger đo khung được trình bày. FL11.1 bị chặn. Mã 2301 của Genshin được ghi trong Engine. Vigil PC chỉ xác nhận ứng dụng tự thoát.",
+  "images": {
+    "early-exit.png": "bcb47e9d7cd90a6f788d8439349cfa321ba0b2c7127d05b7c601e692025a1986",
+    "library-final.png": "75b26ea148df6daf8f611c4fc99e017e573fe21efa21b2909f53332abcb3e426",
+    "mapC4-end.png": "9d314be3bda61d31ac25e13dd9db2c15830092f5ae2da6a2cf1169411594125b",
+    "restored35.png": "a61809f15071c4e5cd0fe97c30a45e4264e0d4ca82829dcc7adfafe1013639ca",
+    "saved35.png": "efd08af0eddabfc677c4e16c93cff158ebbcc4799bace0e421ebd15377beb0ec"
+  },
+  "sources": {
+    "engine/nt_d3d11.c": "0446ee900729a94b6245f156a9be8ded6f1e6777c588be74d4fcdd8518a9ab7d",
+    "engine/jit_cache.c": "d56ef6f249d777dc647be8a8baad3fec215321047aeab8aea0b709f88086641f",
+    "engine/nt_core.c": "58c37ca6f48ecd490a577ef6b2d1cb1f771fe4a94f8febe30c7264dd95a17194",
+    "engine/nt_thread.c": "84709d46eace8a5116c3979a1890a78347e139c0978b4543c695dbc5ad58fe5b",
+    "engine/pe.c": "05698548a237756bdb25c2248e7fbb753fd66f74d9f825af9ea261fb47ddd01d",
+    "engine/nt_wow_pe.c": "a69953b205f32085758effa14c53abe84210a2fa7a64a26fed3d7ea1845db783",
+    "engine/d3d_gfx.c": "c9a1673f5273cd35d6aad72e476df0278aa8c14306ded108ca494a3cf16c8c3f",
+    "engine/d3d_sm5.c": "d7f94dc19b1e4b61a5340845a11f8432ae589120b7d076d0a16405dcb2277b3b",
+    "engine/guest/r36_wait.c": "33a4bcde7fa59921548d4bb49df7e73f4355e198db9e518b4a1c6ed9f997da12",
+    "engine/guest/r36_loader.c": "0eed2d39938a700c9a07f5cdd4d171db0aa182ee129d76964cfa31b5f7418332",
+    "engine/guest/r37_gfx.cpp": "2c717824cd8a4d12f36dd179eac2707159b1b74fffb0c6cf40304aadcb1c417b",
+    "tools/r37_gfx_check.py": "cdf239b359e6f8c20790feee45b4cf3e82a9bb30fa7c874a67c03f8fb79b0f96",
+    "tools/r38_measure.py": "1648820824ef862e2e1f115e7176143f60baab39ae1a8ede531d75eb9bf864f6",
+    "android/app/build.gradle.kts": "4a77688555a64fdbe0a2394daaa1b3c2dccd9c4acf75e1e87a5722621472941d",
+    "android/app/src/main/kotlin/com/vigil/engine/HomeLaunch.kt": "89fd49f0d36d6c021a574081b262e2bf7f62653c3bb89a0beb2428939cc67a5a",
+    "android/app/src/main/kotlin/com/vigil/engine/PcHomeActivity.kt": "4c747f05eb05211f89cbee359ec25bb2219bc37330b352fd14047d7e256b651f",
+    "android/app/src/main/kotlin/com/vigil/engine/LibraryUi.kt": "28f699f6b2604fc349ba7c637dfdd7bd192f7693d5e83d6060f53a853f39d808",
+    "android/app/src/main/kotlin/com/vigil/engine/DisplayCadence.kt": "d3eb6262c6ffbee4f2bc6aeee3ae9c5e57b78c5b4abc7eefe53a485b2ac676a6",
+    "android/app/src/main/kotlin/com/vigil/engine/ControllerState.kt": "ef43f4fab358af898573202c090230d1621dd8e0ea7db732413cfb6bf1e054d5",
+    "android/app/src/main/kotlin/com/vigil/engine/PlayActivity.kt": "33c25c708ba42363d6ccbb2638673b5daecce7b2063859c5dfdec290630d292b",
+    "android/app/src/pcRelease/kotlin/com/vigil/engine/MainActivity.kt": "df643fc35821c035d25c2b50c2ab75224d43cb523e55895ebd3e49e0c63730b6",
+    "android/app/src/tools/kotlin/com/vigil/engine/MainActivity.kt": "c5f5189dcb9bde2b21e1471537ec64080d671d8b4e0b126cedc09cf66d9e415e"
+  },
+  "test_exes": {
+    "GenshinImpact.exe": "c4710d789c15879e99c9239d96ed2b8f78fe4d500bfac5e626e50dc63de8b7dc",
+    "openttd.exe": "360f615cb74cafcedf0486398a396577e8f1470e0f8158f66b7e29557fdb711d"
+  }
+}

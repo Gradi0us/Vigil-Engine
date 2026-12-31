@@ -6,16 +6,17 @@ import java.io.IOException
 import java.util.Locale
 
 /** Một chương trình hiện trên màn hình nền. */
-class Program(val name: String, val exe: File, val args: List<String> = emptyList(), val cover: File? = null, val library: Boolean = false)
+class Program(val name: String, val exe: File, val args: List<String> = emptyList(), val cover: File? = null, val library: Boolean = false, val folder: File = exe.parentFile ?: exe, val query: String = "", val driverMask: Int? = null, val driveSlot: Int = 0)
 
 /** Gom chương trình từ thư viện của app chứa engine, lối tắt Windows đã cài, và các thư mục game. */
 object Programs {
     fun shelf(c: Context) = File(c.filesDir, "ban-game.tsv") // app chứa engine ghi: tên, EXE, ảnh bìa, tham số
-    private val dull = Regex("(unins|uninst|setup|install|crash|report|redist|vcredist|dxsetup|dxwebsetup|helper|updater|update|prereq|touchup|cleanup|dotnet|directx|oalinst|physx|launchermod|quicksfv|easyanticheat|start_protected_game).*", RegexOption.IGNORE_CASE)
+    internal val dull = Regex("(unins|uninst|setup|install|crash|report|redist|vcredist|dxsetup|dxwebsetup|helper|updater|update|prereq|touchup|cleanup|dotnet|directx|oalinst|physx|launchermod|quicksfv|easyanticheat|start_protected_game).*", RegexOption.IGNORE_CASE)
 
     fun find(c: Context): List<Program> {
         val out = LinkedHashMap<String, Program>()
-        fun add(p: Program) { if (p.exe.isFile) out.putIfAbsent(p.exe.path.lowercase(Locale.ROOT), p) }
+        val hidden = Library.read(c, out)
+        fun add(p: Program) { if (out.size < 2000 && p.exe.path.lowercase() !in hidden && p.exe.isFile) out.putIfAbsent(p.exe.path.lowercase(Locale.ROOT), p) }
         try {
             shelf(c).takeIf { it.isFile }?.forEachLine { row ->
                 val f = row.split('\t')
@@ -24,11 +25,10 @@ object Programs {
         } catch (_: IOException) { }
         val root = Store.root(c)
         for (d in listOf("ProgramData/Microsoft/Windows/Start Menu", "users", "Users")) walk(File(root, d), 9) { if (it.name.endsWith(".lnk", true)) target(root, it)?.let { t -> if (!dull.matches(it.name)) add(Program(it.name.dropLast(4), t)) } }
-        for (d in listOf(Store.games(c), Store.outside(c)) + Store.folders(c)) for (top in d.listFiles()?.sortedBy { it.name.lowercase() } ?: emptyList()) {
-            val all = if (top.isDirectory) Files.findExe(top, 3) else if (top.extension.lowercase() in setOf("exe", "jar")) listOf(top) else emptyList()
-            val good = all.filter { !dull.matches(it.name) }
-            if (top.isDirectory && good.size > 3) good.maxByOrNull { it.length() }?.let { add(Program(tidy(top.name), it)) } // một game: EXE lớn nhất là game, phần còn lại tìm được trong Tệp
-            else good.forEach { add(Program(tidy(it.nameWithoutExtension), it)) }
+        for (dir in listOf(Store.games(c), Store.outside(c)) + Store.folders(c)) {
+            if (!dir.isDirectory) continue
+            val games = try { Library.scan(dir, Core.Job(), manual = false) } catch (_: IOException) { continue }
+            games.forEach { add(Program(tidy(it.nameWithoutExtension), it)) }
         }
         return out.values.toList()
     }

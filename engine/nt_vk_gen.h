@@ -1397,6 +1397,8 @@ static u64 h_vkEnumerateDeviceLayerProperties(Cpu *c);
 static u64 h_vkGetDeviceQueue(Cpu *c);
 static u64 h_vkQueueSubmit(Cpu *c);
 static u64 h_vkQueueWaitIdle(Cpu *c);
+static u64 h_vkAllocateMemory(Cpu *c);
+static u64 h_vkFreeMemory(Cpu *c);
 static u64 h_vkQueueBindSparse(Cpu *c);
 static u64 h_vkCreateImage(Cpu *c);
 static u64 h_vkEnumerateInstanceVersion(Cpu *c);
@@ -1438,8 +1440,6 @@ static u64 t_vkGetPhysicalDeviceProperties(Cpu *c) { u64 fp = fp_enter(); ((void
 static u64 t_vkGetPhysicalDeviceQueueFamilyProperties(Cpu *c) { u64 fp = fp_enter(); ((void (*)(u64, u64, u64))FN(vkGetPhysicalDeviceQueueFamilyProperties))(arg(c, 0), arg(c, 1), arg(c, 2)); fp_leave(fp); return 0; }
 static u64 t_vkGetPhysicalDeviceMemoryProperties(Cpu *c) { u64 fp = fp_enter(); ((void (*)(u64, u64))FN(vkGetPhysicalDeviceMemoryProperties))(arg(c, 0), arg(c, 1)); fp_leave(fp); return 0; }
 static u64 t_vkDeviceWaitIdle(Cpu *c) { u64 fp = fp_enter(); u64 v = (u32)((i32 (*)(u64))FN(vkDeviceWaitIdle))(arg(c, 0)); fp_leave(fp); return v; }
-static u64 t_vkAllocateMemory(Cpu *c) { u64 fp = fp_enter(); u64 v = (u32)((i32 (*)(u64, u64, const void *, u64))FN(vkAllocateMemory))(arg(c, 0), arg(c, 1), (const void *)NULL, arg(c, 3)); fp_leave(fp); return v; }
-static u64 t_vkFreeMemory(Cpu *c) { u64 fp = fp_enter(); ((void (*)(u64, u64, const void *))FN(vkFreeMemory))(arg(c, 0), arg(c, 1), (const void *)NULL); fp_leave(fp); return 0; }
 static u64 t_vkMapMemory(Cpu *c) { u64 fp = fp_enter(); u64 v = (u32)((i32 (*)(u64, u64, u64, u64, u32, u64))FN(vkMapMemory))(arg(c, 0), arg(c, 1), arg(c, 2), arg(c, 3), (u32)arg(c, 4), arg(c, 5)); fp_leave(fp); return v; }
 static u64 t_vkUnmapMemory(Cpu *c) { u64 fp = fp_enter(); ((void (*)(u64, u64))FN(vkUnmapMemory))(arg(c, 0), arg(c, 1)); fp_leave(fp); return 0; }
 static u64 t_vkFlushMappedMemoryRanges(Cpu *c) { u64 fp = fp_enter(); u64 v = (u32)((i32 (*)(u64, u32, u64))FN(vkFlushMappedMemoryRanges))(arg(c, 0), (u32)arg(c, 1), arg(c, 2)); fp_leave(fp); return v; }
@@ -2032,8 +2032,8 @@ static u64 t_vkCmdSetLineStippleKHR(Cpu *c) { u64 fp = fp_enter(); ((void (*)(u6
     { "vulkan-1", "vkQueueSubmit", h_vkQueueSubmit, NULL }, \
     { "vulkan-1", "vkQueueWaitIdle", h_vkQueueWaitIdle, NULL }, \
     { "vulkan-1", "vkDeviceWaitIdle", t_vkDeviceWaitIdle, NULL }, \
-    { "vulkan-1", "vkAllocateMemory", t_vkAllocateMemory, NULL }, \
-    { "vulkan-1", "vkFreeMemory", t_vkFreeMemory, NULL }, \
+    { "vulkan-1", "vkAllocateMemory", h_vkAllocateMemory, NULL }, \
+    { "vulkan-1", "vkFreeMemory", h_vkFreeMemory, NULL }, \
     { "vulkan-1", "vkMapMemory", t_vkMapMemory, NULL }, \
     { "vulkan-1", "vkUnmapMemory", t_vkUnmapMemory, NULL }, \
     { "vulkan-1", "vkFlushMappedMemoryRanges", t_vkFlushMappedMemoryRanges, NULL }, \

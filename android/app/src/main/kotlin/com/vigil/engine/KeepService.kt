@@ -23,5 +23,11 @@ open class KeepService : Service() {
         if (Build.VERSION.SDK_INT >= 34) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE) else startForeground(1, n)
         return START_NOT_STICKY // tiến trình đã tắt thì không có gì để mở lại
     }
-    override fun onTaskRemoved(i: Intent?) { stopSelf(); android.os.Process.killProcess(android.os.Process.myPid()) } // vuốt app khỏi danh sách: tắt hẳn
+    override fun onTaskRemoved(i: Intent?) {
+        if (i?.component?.className != null && i.component?.className != screen.name) return
+        // onTaskRemoved can race with onDestroy. Let the guest finish and
+        // flush its final log once, as for the in-game close action.
+        (Engine.listener as? PlayActivity)?.closeGuest("user_exit")
+        stopSelf()
+    }
 }

@@ -1,0 +1,1 @@
+﻿{"version":512,"windows_reference":{"ipc_transfers":10000,"mapping_checks":5000,"stale_target_rejected":true,"d3d11_same_process_duplicate":true},"engine_host_tests":{"hid_parser":"pass","physical_input_jvm_passed":5},"android_device":{"status":"not_run","reason":"adb_disconnected"},"stable":false}
