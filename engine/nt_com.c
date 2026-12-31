@@ -1289,18 +1289,29 @@ F(CM_MapCrToWin32Err) { return U32(0) ? U32(1) : 0; }
 // ======== IShellLink và IPersistFile: ghi đọc tệp .lnk theo tài liệu MS-SHLLINK ========
 
 enum { L_PATH, L_DESC, L_REL, L_DIR, L_ARGS, L_ICON, L_N };
-typedef struct { u64 vt[3]; _Atomic u32 ref; i32 icon; u32 show, attr; char *s[L_N], *file; u16 hotkey; bool dirty; } Link; // vt: IShellLinkW, IShellLinkA, IPersistFile
+typedef struct { u64 vt[3]; _Atomic u32 ref; i32 icon; u32 show, attr; char *s[L_N], *file; u16 hotkey; bool dirty; void *store; } Link; // vt: IShellLinkW, IShellLinkA, IPersistFile
 static const Guid IID_LinkW = { 0x214F9, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } }, IID_LinkA = { 0x214EE, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } }, IID_IPersist = { 0x10C, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } },
     IID_IPersistFile = { 0x10B, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } }, CLSID_ShellLink = { 0x21401, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
 // Mỗi hàm viết một lần: l là đối tượng, w cho biết bản W hay A
 #define LINK(n) static u64 link_##n(Cpu *c UNUSED, Link *l UNUSED, bool w UNUSED); F(lw_##n) { return link_##n(c, P(Link, 0), true); } F(la_##n) { return link_##n(c, (Link *)(arg(c, 0) - 8), false); } static u64 link_##n(Cpu *c UNUSED, Link *l UNUSED, bool w UNUSED)
+// Lối tắt còn là kho thuộc tính: bộ cài (Inno Setup) đặt AppUserModelID qua đó rồi mới ghi tệp
+static u32 link_store(Link *l, u64 *o) {
+    static const Guid st = { 0x886D8EEB, 0x8CF2, 0x4446, { 0x8D, 0x02, 0xCD, 0xBA, 0x1D, 0xBD, 0xCF, 0x99 } };
+    if (!l->store) {
+        u64 a[2] = { (u64)&st, (u64)&l->store };
+        const u32 e = self ? (u32)guest_call(&self->cpu, api_address("propsys", "PSCreateMemoryPropertyStore"), 2, a) : E_UNEXPECTED;
+        if (e) { *o = 0; return e; }
+    }
+    return com_qi(l->store, &st, (void **)o);
+}
 static u32 link_query(Link *l, const Guid *g, u64 *o) {
     if (!o) return E_POINTER;
+    if (g->a == 0x886D8EEB && g->b == 0x8CF2 && g->c == 0x4446) return link_store(l, o);
     int k = guid_eq(g, &IID_IUnknown) || guid_eq(g, &IID_LinkW) ? 0 : guid_eq(g, &IID_LinkA) ? 1 : guid_eq(g, &IID_IPersistFile) || guid_eq(g, &IID_IPersist) ? 2 : -1;
     *o = k < 0 ? 0 : (u64)&l->vt[k]; if (k < 0) return E_NOINTERFACE;
     atomic_fetch_add(&l->ref, 1); return S_OK;
 }
-static u32 link_drop(Link *l) { u32 n = atomic_fetch_sub(&l->ref, 1) - 1; if (!n) { for (int i = 0; i < L_N; i++) free(l->s[i]); free(l->file); free(l); } return n; }
+static u32 link_drop(Link *l) { u32 n = atomic_fetch_sub(&l->ref, 1) - 1; if (!n) { for (int i = 0; i < L_N; i++) free(l->s[i]); free(l->file); com_release(l->store); free(l); } return n; }
 static void link_put(Link *l, int i, const void *s, bool w) { free(l->s[i]); l->s[i] = NULL; if (s) { size_t n = w ? w2a(s, -1, NULL, 0) : strlen(s); l->s[i] = malloc(n + 1); if (l->s[i]) { if (w) w2a(s, -1, l->s[i], n + 1); else strcpy(l->s[i], s); } } l->dirty = true; }
 static u64 link_out(Link *l, int i, void *o, i32 cap, bool w) { const char *s = l->s[i] ? l->s[i] : ""; if (!o || cap < 1) return E_INVALIDARG; if (w) { a2w(s, -1, o, (size_t)cap); ((u16 *)o)[cap - 1] = 0; } else snprintf(o, (size_t)cap, "%s", s); return S_OK; }
 LINK(qi) { u32 hr = link_query(l, P(Guid, 1), P(u64, 2)); return hr == E_NOINTERFACE ? missing_iid(P(Guid, 1)) : hr; }

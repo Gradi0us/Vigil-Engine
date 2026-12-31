@@ -760,10 +760,11 @@ static Image *image_build(const char *bare, const char *keys) { // đang giữ m
         } else ex[uniq++] = ex[i];
     }
     n = uniq;
-    u32 top = reserved_ordinals(bare); size_t text = 0, chars = strlen(bare) + 8;
-    top = assign_ordinals(ex,n,bare,ordinals,sizeof ordinals / sizeof *ordinals,top);
-    if (WOW_ON) top = assign_ordinals(ex,n,bare,wow_ordinals,sizeof wow_ordinals / sizeof *wow_ordinals,top);
-    else top = assign_ordinals(ex,n,bare,x64_ordinals,sizeof x64_ordinals / sizeof *x64_ordinals,top);
+    const char *family = !strcmp(bare, "comctl32v6") ? "comctl32" : bare; // bản 6 giữ nguyên số thứ tự của comctl32
+    u32 top = reserved_ordinals(family); size_t text = 0, chars = strlen(bare) + 8;
+    top = assign_ordinals(ex,n,family,ordinals,sizeof ordinals / sizeof *ordinals,top);
+    if (WOW_ON) top = assign_ordinals(ex,n,family,wow_ordinals,sizeof wow_ordinals / sizeof *wow_ordinals,top);
+    else top = assign_ordinals(ex,n,family,x64_ordinals,sizeof x64_ordinals / sizeof *x64_ordinals,top);
     u32 next = top; // hàm không có số riêng thì đánh số tiếp theo thứ tự tên
     for (int i = 0; i < n; i++) { if (!ex[i].ordinal) ex[i].ordinal = ++next; chars += strlen(ex[i].name) + 1; }
     u32 last = next ? next : 1;
@@ -1574,13 +1575,14 @@ static void release(Image *im) { // bỏ một lượt giữ
 static const char *const system_deps[][2] = { { "d3d11", "dxgi" }, { "d3d10", "dxgi" }, { "d3d10_1", "dxgi" }, { "d3d10core", "dxgi" }, { "dwmapi", "user32" }, { "user32", "gdi32" }, { "comctl32", "user32" }, { "shell32", "user32" }, { "winmm", "user32" } };
 void pe_release(Module *m) { pthread_mutex_lock(&load_lock); release(IMG(m)); pthread_mutex_unlock(&load_lock); }
 static Module *link_builtin(const char *bare) {
+    const char *family = bare;
     if (!strcmp(bare, "comctl32") && act_controls_v6 && act_controls_v6()) bare = "comctl32v6";
     Image *im = builtin_image(bare);
     if (!im) return NULL;
     if (im->m.refs < PINNED) im->m.refs++;
     if (!im->linked) { // dsound tự giữ mình lại sau lần nạp đầu, vì luồng trộn tiếng còn chạy
         im->m.refs = !strcmp(bare, "dsound") ? PINNED : 1; link_module(&im->m); ldr_add(im);
-        for (size_t k = 0; k < sizeof system_deps / sizeof *system_deps; k++) if (!strcmp(system_deps[k][0], bare)) {
+        for (size_t k = 0; k < sizeof system_deps / sizeof *system_deps; k++) if (!strcmp(system_deps[k][0], family)) {
             char file[64]; snprintf(file, sizeof file, "%s.dll", system_deps[k][1]);
             Module *x = module_find(file);
             if (x) x->refs++; else x = link_builtin(system_deps[k][1]);
@@ -1620,7 +1622,11 @@ const char *pe_sxs_path(const char *name, char *buf, size_t cap) {
     base_name(name, file, sizeof file); snprintf(bare, sizeof bare, "%s", file);
     char *dot = strrchr(bare, '.'); if (dot && !strcmp(dot, ".dll")) *dot = 0;
     if (dll_policy(bare) != USE_FILE_FIRST) return NULL; // bản tích hợp thắng, như KnownDLLs
-    return act_dll_path(file, buf, cap) ? buf : NULL;
+    if (!act_dll_path(file, buf, cap)) return NULL;
+    // Manifest kê tệp mà tệp không nằm đó (Inno Setup kê loadFrom System32): DLL tích hợp vẫn phải nạp được
+    char host[4096];
+    if (builtin_keys(bare) && !(path_host_read(buf, host, sizeof host) && real_file(host))) return NULL;
+    return buf;
 }
 static Module *load(const char *name, const Search *s, u32 *err, int depth) {
     char file[64], bare[64], rel[1024], host[4096], full[4096];

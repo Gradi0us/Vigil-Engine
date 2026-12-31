@@ -645,10 +645,11 @@ static int lb_insert(u32 h, Win *w, List_ *l, int at, u64 lp, bool uni) {
     LbItem k = { .h = l->ih };
     if (lb_strings(w)) k.s = lp ? text_arg(lp, uni) : wdup(empty_text); else k.data = lp;
     if (at < 0 || at > l->n) at = l->n;
-    if (w->style & 0x20) k.h = lb_measure_item(h, w, l, at, lb_strings(w) ? (u64)k.s : k.data);
     memmove(l->it + at + 1, l->it + at, (size_t)(l->n - at) * sizeof(*l->it));
     l->it[at] = k; l->n++;
     if (l->cur >= at) l->cur++;
+    // Windows chèn mục xong mới hỏi chiều cao: trong WM_MEASUREITEM chương trình đọc được chính mục đó
+    if (w->style & 0x20) { const int tall = lb_measure_item(h, w, l, at, lb_strings(w) ? (u64)k.s : k.data); if (at < l->n) l->it[at].h = tall; }
     if (!w->frozen) { lb_bars(h, w, l); redraw(h); }
     return at;
 }

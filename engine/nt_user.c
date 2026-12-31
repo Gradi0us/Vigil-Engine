@@ -2177,7 +2177,7 @@ static u32 make_window(const Make *k_, u32 *error) {
     w->wr = w->cr = w->normal = (Rect){ x, y, x + cx, y + cy };
     w->extra = calloc(1, (size_t)MAX(k->wnd_extra, 0) + 8);
     link_win(w, ex & EX_TOPMOST ? (u64)-1 : child ? 1 : 0); // con tạo sau nằm dưới con tạo trước
-    const bool uni = w->uni; const u64 proc = w->proc;
+    const bool uni = w->uni;
     gui_unlock();
     if (cls_menu && (menu = menu_load(cls_inst, cls_menu, cls_uni))) w->menu = menu; // menu ghi sẵn trong lớp
 
@@ -2196,7 +2196,13 @@ static u32 make_window(const Make *k_, u32 *error) {
     bool ok = true;
     if (hooked(H_CBT)) { struct { u64 cs, after; } cbt = { (u64)&cs, 0 }; ok = !hook_call(H_CBT, CBT_CREATEWND, h, (u64)&cbt); }
     if (ok) {
-        const bool nc = call_raw(proc, h, WM_NCCREATE, 0, (u64)&cs, uni) != 0;
+        // WM_GETMINMAXINFO và móc CBT chạy trước đó có thể đã thay thủ tục cửa sổ (InitWndProc của Delphi tự thay ở thông điệp đầu tiên): đọc lại
+        gui_lock();
+        const bool here = win_get(h) == w && !w->dying;
+        const u64 nc_proc = here ? w->proc : 0;
+        const bool nc_uni = here && w->uni;
+        gui_unlock();
+        const bool nc = here && call_raw(nc_proc, h, WM_NCCREATE, 0, (u64)&cs, nc_uni) != 0;
         if (nc) nc_calc(h, true);
         // WndProc có thể huỷ cửa sổ hoặc thay thủ tục trong lúc xử lý thông điệp.
         gui_lock();
