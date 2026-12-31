@@ -6,6 +6,7 @@
 #include "clr.h"
 #include "clr_ops.h"
 #include <math.h>
+extern int pthread_getattr_np(pthread_t, pthread_attr_t *);
 #pragma GCC optimize("no-gcse")
 
 const u32 *op_table;
@@ -21,7 +22,7 @@ static __attribute__((noinline, cold, noreturn)) void throw_div(ClrThread *t) { 
 static __attribute__((noinline, cold, noreturn)) void throw_ovf(ClrThread *t) { clr_throw_new(t, "System", "OverflowException", NULL); }
 static __attribute__((noinline, cold, noreturn)) void throw_atm(ClrThread *t) { clr_throw_new(t, "System", "ArrayTypeMismatchException", NULL); }
 extern _Noreturn void overflow(ClrThread *t); __attribute__((noinline, cold, noreturn)) void overflow(ClrThread *t) {
-    fflush(stdout); fprintf(stderr, "\nProcess is terminated due to StackOverflowException.\n"); if (clr_trace) for (int i = 0; i < 20 && t->fr - i > t->frames; i++) fprintf(stderr, "  %s.%s\n", t->fr[-i].m->cls ? t->fr[-i].m->cls->name : "", t->fr[-i].m->name);
+    fflush(stdout); fprintf(stderr, "\nProcess is terminated due to StackOverflowException.\n"); if (clr_trace) for (int i = 0; i < 40 && t->fr - i > t->frames; i++) fprintf(stderr, "  %s.%s\n", t->fr[-i].m->cls ? t->fr[-i].m->cls->name : "", t->fr[-i].m->name);
     process_exit(0xC00000FD);
 }
 extern u64 conv_ovf(ClrThread *t, u64 raw, int code); __attribute__((noinline)) u64 conv_ovf(ClrThread *t, u64 raw, int code) { // code: đích | không dấu << 8 | nguồn << 9 (0: i4, 1: i8, 2: r8)
@@ -260,9 +261,9 @@ void clr_interp(ClrThread *t, Frame *unused) {
     OP(RET): fr--; t->fr = fr; ip = fr->ip; fp = fr->fp; NEXT;
     OP(RET8): { const u64 v = S(u64, ip->a); fr--; t->fr = fr; ip = fr->ip; fp = fr->fp; S(u64, ip->d) = v; NEXT; }
     OP(RETV): { u8 *const v = fp + ip->a; const u32 n = (u32)ip->b; fr--; t->fr = fr; ip = fr->ip; fp = fr->fp; memmove(fp + ip->d, v, n); NEXT; }
-    OP(PXCK): { Object *const o = S(Object *, 0); if (unlikely(o && o->cls->proxy_of)) { Method *const w = px_method(fr->m); if (!w->ins) { SAVE; clr_prepare(t, w); } fr->m = w; ip = w->ins; GO; } NEXT; } // đầu phương thức của lớp MarshalByRefObject
+    OP(PXCK): { Object *const o = S(Object *, 0); if (unlikely(o && o->cls->proxy_of)) { if (t->px_skip == fr->m) { t->px_skip = NULL; NEXT; } Method *const w = px_method(fr->m); if (!w->ins) { SAVE; clr_prepare(t, w); } fr->m = w; ip = w->ins; GO; } NEXT; } // đầu phương thức của lớp MarshalByRefObject
     OP(PXNEW): { Method *const m = ip->p; SAVE; Object *const o = px_new(t, m->cls); S(Object *, ip->d) = o; S(Object *, ip->a) = o; ENTER(m, fp + ip->a); }
-    OP(PXFLD): { Object *const o = S(Object *, ip->a); const bool far = o && o->cls->proxy_of; if (ip->d >= 0) S(Object *, ip->d) = far ? o : NULL; if (unlikely(far)) { SAVE; if (ip->b == 2) clr_unsupported("lấy địa chỉ trường %s qua proxy", ((Field *)ip->p)->name); S(Object *, ip->a) = px_load(t, o, ip->p, ip->b == 0); } NEXT; }
+    OP(PXFLD): { Object *const o = S(Object *, ip->a); const bool far = o && o->cls->proxy_of; if (ip->d >= 0) S(Object *, ip->d) = far ? o : NULL; if (unlikely(far)) { SAVE; Object *const x = px_load(t, o, ip->p, ip->b == 0); if (ip->b == 2 && x->cls->proxy_of == NULL && !px_same(t, o, x)) clr_throw_new(t, "System", "InvalidOperationException", "Attempt to load field address from object in another domain."); S(Object *, ip->a) = x; } NEXT; }
     OP(PXFST): { Object *const o = S(Object *, ip->b); if (unlikely(o != NULL)) { SAVE; px_store(t, o, ip->p, S(Object *, ip->a)); } NEXT; }
     OP(NEWOBJ): { Method *const m = ip->p; Class *const c = m->cls; SAVE; Object *const o = likely(c->sc != 0xff && !c->has_final) ? gc_alloc(t, c, c->size, c->sc) : obj_new(t, c); S(Object *, ip->d) = o; S(Object *, ip->a) = o; ENTER(m, fp + ip->a); }
     OP(NEWALLOC): { Class *const c = ip->p; SAVE; S(Object *, ip->d) = likely(c->sc != 0xff && !c->has_final) ? gc_alloc(t, c, c->size, c->sc) : obj_new(t, c); NEXT; }
@@ -332,7 +333,9 @@ static __attribute__((noinline)) Object *invoke(ClrThread *t, Method *m, const u
     Act k; Frame *const was = t->fr; act_begin(t, &k); k.catch_all = catch_all;
     mth_sig(m); if (clr_pending_type_error()) clr_throw_type_error(t);
     u8 *base = was ? was->fp + was->m->frame : t->stack; base = (u8 *)(((u64)base + 15) & ~15ull);
+    if (!t->cstk) { pthread_attr_t at; void *lo = NULL; size_t sz = 0; if (!pthread_getattr_np(pthread_self(), &at)) { pthread_attr_getstack(&at, &lo, &sz); pthread_attr_destroy(&at); } t->cstk = lo && sz ? (u8 *)lo + (sz > 1 << 20 ? 192 << 10 : sz / 4) : (u8 *)1; }
     Frame *const f = was ? was + 1 : t->frames + 1;
+    if ((u8 *)__builtin_frame_address(0) < t->cstk) overflow(t); // lồng quá sâu qua mã C
     if (base + m->argsize + m->rsize + 65536 > t->stack_end || f + 4 >= t->frames_end) overflow(t);
     memcpy(base, args, m->argsize);
     *f = (Frame){ &entry_method, entry_code, base, was ? was->asp : t->asp0, NULL }; k.base = f;

@@ -19,8 +19,16 @@ void px_scan(Image *im) { // assembly mới nạp có dùng tới remoting khôn
     for (u32 i = 1; i <= im->t[T_MEMBERREF].rows; i++) if (!strcmp(md_name(im, T_MEMBERREF, i, 1), "CreateDomain")) { px_mode = true; return; }
 }
 
+bool px_cbo(Class *c) { if (!cbo) cbo = cls_get("System", "ContextBoundObject"); return cls_is(c, cbo); } // this của lớp này có thể là proxy
+// ContextBoundObject được gọi ngay trong Context của nó: khỏi qua chuỗi sink; this vẫn là proxy như .NET, trường thì đọc thẳng ở đối tượng thật
+static Object *px_near(ClrThread *t, Object *o) {
+    if (!cbo) cbo = cls_get("System", "ContextBoundObject"); if (!cls_is(o->cls->proxy_of, cbo)) return NULL; Object *rp = FLD(o, off_rp, Object *); static u32 oc, os; if (!os) { oc = fld_off(rp->cls, "_targetContext"); os = fld_off(rp->cls, "_server"); }
+    Object *cx = FLD(rp, oc, Object *); static Method *cur; if (!cx) return NULL; if (!t->context) { static u64 none; if (!cur) cur = cls_method(cls_get("System.Runtime.Remoting.Contexts", "Context"), "get_DefaultContext", 0); Object *d = NULL; clr_invoke(t, cur, &none, &d); if (d != cx) return NULL; } else if (t->context != cx) return NULL;
+    return FLD(rp, os, Object *);
+}
 static void px_call(ClrThread *t, u8 *a, void *r) {
     Method *const m = t->fr->m->native; Object *volatile self_ = *(Object **)a; if (!self_) throw_nre(t); Object *volatile rp = FLD(self_, off_rp, Object *);
+    { Object *near = px_near(t, self_); if (near) { u64 v[260]; u32 n = m->argsize / 8; if (n > 260) clr_unsupported("quá nhiều tham số qua proxy"); memcpy(v, a, n * 8); Method *k = m->slot >= 0 ? vt_find(near->cls, m) : m; if (px_mbr(k->cls)) t->px_skip = k; clr_invoke(t, k, v, r); t->px_skip = NULL; return; } }
     static Class *mc; static Method *init, *inv; if (!inv) { mc = cls_get("System.Runtime.Remoting.Messaging", "MonoMethodMessage"); cls_ready(mc); init = cls_method(mc, "InitMessage", 2); inv = cls_method(cls_get("System.Runtime.Remoting.Proxies", "RealProxy"), "PrivateInvoke", 4); }
     Object *mo = method_object(t, m, NULL); Object *volatile msg = obj_new(t, mc); clr_invoke(t, init, (u64[]){ (u64)msg, (u64)mo, 0 }, NULL); Array *volatile v = FLD(msg, cls_field(mc, "args")->offset + OBJ_HDR, Array *);
     const u8 *p = a + 8; for (int i = 0; i < m->nparams; i++) { Class *c = m->params[i]; Object *x = clr_box_at(t, c, p); ARR(v, Object *)[i] = x; p += c->kind == K_BYREF || c->st == S_REF ? 8 : (c->vsize + 7) & ~7u; }
@@ -62,10 +70,11 @@ Object *px_new(ClrThread *t, Class *c) { // new trên lớp MarshalByRefObject: 
 
 // trường của đối tượng ở xa: qua TransparentProxy.LoadRemoteFieldNew và StoreRemoteField. tmp là đối tượng thường của đúng lớp, chỉ dùng để chở giá trị
 Object *px_load(ClrThread *t, Object *o, Field *f, bool get) {
+    { Object *near = px_near(t, o); if (near) return near; }
     Object *volatile p = o; cls_ready(f->cls); te(t); Object *volatile x = gc_alloc_slow(t, f->cls, f->cls->size); if (!get) return x;
     Object *v = NULL; clr_invoke(t, cls_method(tpc, "LoadRemoteFieldNew", 2), (u64[]){ (u64)p, (u64)f->cls, (u64)f }, &v); u8 *at = (u8 *)(Object *)x + OBJ_HDR + f->offset; if (f->type->st == S_REF) *(Object **)at = v; else if (v && !val_from_obj(t, f->type, v, at)) throw_cast(t, v->cls, f->type); return x;
 }
-void px_store(ClrThread *t, Object *o, Field *f, Object *tmp) { Object *volatile p = o, *volatile v = clr_box_at(t, f->type, (u8 *)tmp + OBJ_HDR + f->offset); clr_invoke(t, cls_method(tpc, "StoreRemoteField", 3), (u64[]){ (u64)p, (u64)f->cls, (u64)f, (u64)v }, NULL); }
+void px_store(ClrThread *t, Object *o, Field *f, Object *tmp) { if (tmp == px_near(t, o)) return; Object *volatile p = o, *volatile v = clr_box_at(t, f->type, (u8 *)tmp + OBJ_HDR + f->offset); clr_invoke(t, cls_method(tpc, "StoreRemoteField", 3), (u64[]){ (u64)p, (u64)f->cls, (u64)f, (u64)v }, NULL); }
 IC(px_get) { // RealProxy.InternalGetTransparentProxy(className)
     Object *volatile rp = A(Object *, 0); Object *ty = FLD(rp, fld_off(((Object *)rp)->cls, "class_to_proxy"), Object *); Class *T = ty ? type_class(ty) : NULL; if (!T) throw_argnull(t, "classToProxy"); cls_layout(T); px_mode = true;
     Class *p = px_class(t, T); Object *volatile o = obj_new(t, p); FLD(o, off_rp, Object *) = rp; if (!T->px_rc) { u64 *q = perm(48); q[2] = (u64)(T->is_iface ? mbr : T); T->px_rc = q; } FLD(o, fld_off(tpc, "_class"), u64 *) = T->px_rc; Class *ti = cls_get("System.Runtime.Remoting", "IRemotingTypeInfo"); FLD(o, off_custom, u8) = cls_isinst(((Object *)rp)->cls, ti); RET(Object *, o);
@@ -75,7 +84,7 @@ IC(px_is) { Object *o = A(Object *, 0); RET(i32, o && o->cls->proxy_of); }
 IC(px_exec) { // RemotingServices.InternalExecute(method, obj, params, out out_args): chạy trên đối tượng thật
     static u32 off_m; Object *mo = A(Object *, 0), *volatile o = A(Object *, 1); Array *volatile v = A(Array *, 2); Object **out = A(Object **, 3); if (!off_m) off_m = fld_off(mo->cls, "mhandle"); Method *m = FLD(mo, off_m, Method *); mth_sig(m); te(t); *out = NULL;
     if (m->cls == K.object && (!strcmp(m->name, "FieldGetter") || !strcmp(m->name, "FieldSetter"))) { // đọc, ghi trường từ xa: (tên kiểu, tên trường, giá trị)
-        const bool get = m->name[5] == 'G'; char *fn = str_c((String *)ARR(v, Object *)[1]); Field *f = cls_field(((Object *)o)->cls, fn); free(fn); if (!f) clr_throw_new(t, "System", "MissingFieldException", "Field not found."); u8 *at = (u8 *)(Object *)o + OBJ_HDR + f->offset; Array *volatile z = arr_new(t, K.a_object, 1);
+        const bool get = m->name[5] == 'G'; if (((Object *)o)->cls->proxy_of) { Object *n = px_near(t, o); if (n) o = n; } char *fn = str_c((String *)ARR(v, Object *)[1]); Field *f = cls_field(((Object *)o)->cls, fn); free(fn); if (!f) clr_throw_new(t, "System", "MissingFieldException", "Field not found."); u8 *at = (u8 *)(Object *)o + OBJ_HDR + f->offset; Array *volatile z = arr_new(t, K.a_object, 1);
         if (get) { Object *x = clr_box_at(t, f->type, at); ARR(z, Object *)[0] = x; } else if (f->type->st == S_REF) *(Object **)at = ARR(v, Object *)[2]; else val_from_obj(t, f->type, ARR(v, Object *)[2], at); if (get) *out = (Object *)z; RET(u64, 0); return;
     }
     Object *res = clr_invoke_obj(t, m, o, v ? ARR(v, Object *) : NULL, v ? v->len : 0, NULL); Object *volatile keep = res; i32 k = 0; for (int i = 0; i < m->nparams; i++) k += m->params[i]->kind == K_BYREF; Array *z = arr_new(t, K.a_object, k); k = 0; for (int i = 0; i < m->nparams; i++) if (m->params[i]->kind == K_BYREF) ARR(z, Object *)[k++] = ARR(v, Object *)[i]; *out = (Object *)z; RET(Object *, keep);
@@ -145,3 +154,4 @@ const IcEnt ic_domain[] = {
     { AD("createDomain"), dm_create }, { AD("getCurDomain"), dm_cur }, { AD("getRootDomain"), dm_root }, { AD("InternalSetDomain"), dm_set }, { AD("InternalSetDomainByID"), dm_setid }, { AD("InternalPushDomainRef"), dm_push }, { AD("InternalPushDomainRefByID"), dm_pushid }, { AD("InternalPopDomainRef"), dm_pop },
     { AD("InternalIsFinalizingForUnload"), dm_fin }, { AD("InternalGetProcessGuid"), dm_guid }, { AD("InternalUnload"), dm_unload }, { AD("getFriendlyName"), dm_name }, { "System.Threading.Thread::GetDomainID", dm_id },
     { NULL, NULL } };
+bool px_same(ClrThread *t, Object *o, Object *x) { return px_near(t, o) == x; }

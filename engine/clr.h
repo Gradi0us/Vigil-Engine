@@ -88,7 +88,7 @@ enum { K_DEF, K_INST, K_SZARRAY, K_MDARRAY, K_PTR, K_BYREF, K_FNPTR, K_VAR, K_MV
 // cách cất một giá trị trong bộ nhớ
 enum { S_I1, S_U1, S_I2, S_U2, S_I4, S_U4, S_I8, S_R4, S_R8, S_REF, S_VT, S_VOID };
 
-struct Field { Class *cls; Class *type; const char *name; u32 offset, row; u16 flags; bool tls, has_rva; Field *def; };
+struct Field { Class *cls; Class *type; const char *name; u32 offset, row; u16 flags; u8 tls; bool has_rva; Field *def; };
 struct Class {
     Class **supers; Method **vt;         // vòng chạy dùng nhiều nhất
     u32 size;                            // cỡ đối tượng kể cả đầu; chuỗi, mảng: phần cố định
@@ -205,7 +205,7 @@ enum { NSC = 40 };
 typedef struct { u8 *cur, *end; void *block; } Cache;
 struct ClrThread {
     Frame *fr;                           // khung đang chạy
-    u8 *stack_end; Frame *frames_end;
+    u8 *stack_end, *cstk; Frame *frames_end;
     _Atomic u32 in_alloc, park_req;      // xem clr_gc.c
     u32 tid;                             // số nhỏ, dùng trong khoá
     u64 alloc_left;
@@ -219,7 +219,7 @@ struct ClrThread {
     u64 regs[12]; _Atomic u32 parked;    // thanh ghi lúc rời; số hiệu lượt GC đang đứng chờ
     pthread_t pt;
     Object *thread_obj, *internal;       // Thread, InternalThread
-    u8 **tls; u32 ntls;
+    u8 **tls; u32 ntls; Method *px_skip;
     ClrThread *next; bool dead;
     Object *unw_exc; Frame *unw_to; int unw_cl;
     u32 last_err;                        // GetLastWin32Error
@@ -314,7 +314,7 @@ extern const IcEnt ic_core[], ic_refl[], ic_io[], ic_globe[], ic_native[], ic_ma
 typedef struct Dom { struct Dom *next; int id; Object *ad, *setup; Array *data; char *name; bool dead, unloading; Class **k, **v; u32 n, mask; const char *dirs[8]; int ndirs; } Dom;
 extern bool px_dom; bool dom_neutral(Class *c); Class *dom_class(Dom *d, Class *c); int dom_cur(void); Object *dom_ad(ClrThread *t);
 static inline Class *dom_here(ClrThread *t, Class *c) { return unlikely(t && t->dom != NULL) && !c->shadow && dom_neutral(c) ? dom_class(t->dom, c) : c; }
-extern bool px_mode; bool px_mbr(Class *c); void px_scan(Image *im); Method *px_method(Method *g); bool px_has(ClrThread *t, Object *o, Class *to); Object *px_new(ClrThread *t, Class *c); Object *px_load(ClrThread *t, Object *o, Field *f, bool get); void px_store(ClrThread *t, Object *o, Field *f, Object *tmp); // clr_remote.c
+extern bool px_mode; bool px_cbo(Class *c); bool px_same(ClrThread *t, Object *o, Object *x); bool px_mbr(Class *c); void px_scan(Image *im); Method *px_method(Method *g); bool px_has(ClrThread *t, Object *o, Class *to); Object *px_new(ClrThread *t, Class *c); Object *px_load(ClrThread *t, Object *o, Field *f, bool get); void px_store(ClrThread *t, Object *o, Field *f, Object *tmp); // clr_remote.c
 ICall icall_find(Method *m);
 char *mth_signame(Method *m, char *out, size_t cap);     // "Lớp::Tên(kiểu,...)"
 #define IC(n) static void n(ClrThread *t __attribute__((unused)), u8 *a __attribute__((unused)), void *r __attribute__((unused)))

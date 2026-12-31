@@ -157,7 +157,10 @@ Class *cls_inst(Class *def, Class **args, u32 n) {
     c->ngargs = n; c->gargs = perm(n * sizeof *args); memcpy(c->gargs, args, n * sizeof *args);
     for (u32 i = 0; i < n; i++) if (args[i]->is_open) c->is_open = 1;
     c->next_hash = inst_hash[h & (inst_cap - 1)]; inst_hash[h & (inst_cap - 1)] = c; inst_n++;
-    if (def->parent) { const GCtx g = cls_ctx(c); c->parent = cls_inflate(def->parent, &g); }
+    if (def->parent) {
+        static u32 deep; const GCtx g = cls_ctx(c); // kiểu cha nở ra vô hạn thì từ chối như Windows
+        if (deep > 200) { clr_type_error("System", "TypeLoadException", "Could not load type '%s' from assembly '%s'.", def->name, def->im->name); c->parent = K.object; } else { deep++; c->parent = cls_inflate(def->parent, &g); deep--; if (!c->parent) c->parent = K.object; }
+    }
     set_supers(c);
     UNLOCK();
     return c;
@@ -328,7 +331,7 @@ static void load_fields(Class *c) {
             f[i].type = cls_sig(c->im, &p, &g);
             if (!f[i].type) f[i].type = K.object; // lỗi đã ghi lại, nơi gọi ném
             f[i].has_rva = (f[i].flags & 0x100) != 0;
-            if ((f[i].flags & (F_STATIC | F_LITERAL)) == F_STATIC && c->im->t[T_CUSTOMATTR].rows) f[i].tls = cls_custom_attr(c->im, (from + i) << 5 | 1, "System", "ThreadStaticAttribute") != 0;
+            if ((f[i].flags & (F_STATIC | F_LITERAL)) == F_STATIC && c->im->t[T_CUSTOMATTR].rows) f[i].tls = cls_custom_attr(c->im, (from + i) << 5 | 1, "System", "ThreadStaticAttribute") ? 1 : cls_custom_attr(c->im, (from + i) << 5 | 1, "System", "ContextStaticAttribute") ? 2 : 0;
         }
     }
     c->nfields = n; __atomic_store_n(&c->fields, f, __ATOMIC_RELEASE);
@@ -416,6 +419,11 @@ void *static_addr(ClrThread *t, Field *f) {
     Class *c = f->cls; cls_statics(c);
     if (f->has_rva) { const u32 r = md_find(c->im, T_FIELDRVA, 1, f->row); return (void *)image_rva(c->im, md(c->im, T_FIELDRVA, r, 0)); }
     if (!f->tls) return dom_here(t, c)->statics + f->offset;
+    if (f->tls == 2 && t->context) { // ContextStatic ngoài Context mặc định: mỗi (Context, lớp) một vùng, giữ tới hết tiến trình vì chương trình chỉ tạo vài Context
+        static struct Cs { struct Cs *next; Object *cx; Class *c; u8 *p; } *list; LOCKED(); struct Cs *q = list; while (q && (q->cx != t->context || q->c != c)) q = q->next;
+        if (!q) { q = calloc(1, sizeof *q); q->cx = t->context; q->c = c; q->p = calloc(1, (c->tls_size + 7) & ~7u); gc_root(&q->cx); for (u32 i = 0; i < c->ntrefs; i++) gc_root((Object **)(q->p + c->trefs[i])); q->next = list; list = q; }
+        UNLOCK(); return q->p + f->offset;
+    }
     if (t->ntls <= c->tls_id) { const u32 n = (c->tls_id | 63) + 1; u8 **v = calloc(n, sizeof *v); if (t->tls) memcpy(v, t->tls, t->ntls * sizeof *v); u8 **old = t->tls; __atomic_store_n(&t->tls, v, __ATOMIC_RELEASE); t->ntls = n; free(old); }
     if (!t->tls[c->tls_id]) t->tls[c->tls_id] = calloc(1, (c->tls_size + 7) & ~7u);
     return t->tls[c->tls_id] + f->offset;
@@ -724,7 +732,7 @@ Method *itf_find(Class *c, Method *decl) {
     for (u32 i = k->nitf; i-- > 0;) if (k->itfs[i] == it) { m = k->vt[k->itf_off[i] + slot]; break; }
     if (!m && it->gdef) for (u32 i = 0; i < k->nitf; i++) if (variant_ok(it, k->itfs[i])) { m = k->vt[k->itf_off[i] + slot]; break; }
     if (!m) m = dim_find(k, it, base);
-    if (m && decl->gdef) m = mth_inst(m, decl->gargs, decl->ngargs);
+    if (m && decl->gdef) { const bool px = c->proxy_of && m->native && m->is_icall; m = mth_inst(px ? m->native : m, decl->gargs, decl->ngargs); if (px && m) m = px_method(m); } // proxy: khởi tạo phương thức gốc rồi mới bọc
     if (!m && c->proxy_of) return px_method(decl);
     if (!m && cls_is_com(c) && !decl->gdef) return com_method(decl);
     return m;
@@ -737,7 +745,7 @@ Method *vt_find(Class *c, Method *decl) {
     if (c->kind == K_SZARRAY || c->kind == K_MDARRAY) { cls_vtable(K.array); c = K.array; }
     if (b->slot < 0) return decl;
     Method *m = c->vt[b->slot];
-    if (m && decl->gdef) m = mth_inst(m, decl->gargs, decl->ngargs);
+    if (m && decl->gdef) { const bool px = c->proxy_of && m->native && m->is_icall; m = mth_inst(px ? m->native : m, decl->gargs, decl->ngargs); if (px && m) m = px_method(m); } // proxy: khởi tạo phương thức gốc rồi mới bọc
     return m;
 }
 

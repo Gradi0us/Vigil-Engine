@@ -468,6 +468,7 @@ IC(th_resume) {
     Object *in = FLD(A(Object *, 0), off_internal, Object *); pthread_mutex_lock(&join_lock); ClrThread *x = live(in); const bool ok = x && atomic_load(&x->pend) & 2; if (ok) { atomic_fetch_and(&x->pend, ~2u); FLD(in, off_state, u32) &= ~2u; pthread_cond_broadcast(&susp_cv); } pthread_mutex_unlock(&join_lock);
     if (!ok) clr_throw_new(t, "System.Threading", "ThreadStateException", "Thread has not been started, or is dead.");
 }
+static bool tp_quiet(Object *e) { return !strcmp(e->cls->name, "ThreadAbortException") || !strcmp(e->cls->name, "AppDomainUnloadedException"); } // luồng của thread pool bỏ qua hai ngoại lệ này
 
 // ---- bể luồng ----
 static pthread_mutex_t tp_m = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t tp_cv = PTHREAD_COND_INITIALIZER; static i32 tp_want, tp_idle, tp_n, tp_min, tp_max = 32767, tp_iomin, tp_iomax = 1000; static bool tp_gate; static u64 tp_progress;
@@ -480,7 +481,7 @@ static void tp_work(void *x) {
         if (!tp_want && !tp_jobs) { struct timespec s; clock_gettime(CLOCK_REALTIME, &s); s.tv_sec += 20; tp_idle++; int e = 0; while (!tp_want && !tp_jobs && !e) e = pthread_cond_timedwait(&tp_cv, &tp_m, &s); tp_idle--; if (e && !tp_want && !tp_jobs) break; }
         TpJob *j = tp_jobs; if (j) { if (!(tp_jobs = j->next)) tp_tail = &tp_jobs; } else tp_want--;
         tp_progress++; pthread_mutex_unlock(&tp_m); gc_enter(t);
-        if (j) { j->fn(t, j->arg); free(j); } else { u64 v = 0; Object *e = clr_invoke_catch(t, cb, NULL, &v); if (e) clr_unhandled(t, e); }
+        if (j) { j->fn(t, j->arg); free(j); } else { u64 v = 0; Object *e = clr_invoke_catch(t, cb, NULL, &v); if (e && !tp_quiet(e)) clr_unhandled(t, e); }
         FLD(t->internal, off_state, u32) = TS_BACKGROUND;
         gc_leave(t); pthread_mutex_lock(&tp_m);
     }
@@ -496,7 +497,7 @@ static void tp_kick(void) { // giữ tp_m; nhả ra khi về
     pthread_mutex_unlock(&tp_m); if (start) thread_start_host(tp_work, NULL); if (gate) thread_start_host(tp_gate_loop, NULL);
 }
 void tp_run(void (*fn)(ClrThread *, void *), void *arg); void tp_run(void (*fn)(ClrThread *, void *), void *arg) { TpJob *j = calloc(1, sizeof *j); j->fn = fn; j->arg = arg; pthread_mutex_lock(&tp_m); *tp_tail = j; tp_tail = &j->next; tp_kick(); }
-static void tp_dom_job(ClrThread *t, void *arg) { static Method *cb; if (!cb) cb = cls_method(cls_get("System.Threading", "_ThreadPoolWaitCallback"), "PerformWaitCallback", 0); Dom *d = arg; if (d->dead) return; t->dom = d; u64 v = 0; Object *e = clr_invoke_catch(t, cb, NULL, &v); if (e && strcmp(e->cls->name, "ThreadAbortException")) clr_unhandled(t, e); atomic_store(&t->aborting, 0); t->dom = NULL; }
+static void tp_dom_job(ClrThread *t, void *arg) { static Method *cb; if (!cb) cb = cls_method(cls_get("System.Threading", "_ThreadPoolWaitCallback"), "PerformWaitCallback", 0); Dom *d = arg; if (d->dead) return; t->dom = d; u64 v = 0; Object *e = clr_invoke_catch(t, cb, NULL, &v); if (e && !tp_quiet(e)) clr_unhandled(t, e); atomic_store(&t->aborting, 0); t->dom = NULL; }
 IC(tp_request) { if (t->dom) { tp_run(tp_dom_job, t->dom); RET(i32, 1); return; } pthread_mutex_lock(&tp_m); tp_want++; tp_kick(); RET(i32, 1); }
 IC(tp_getmin) { *A(i32 *, 0) = tp_min; *A(i32 *, 1) = tp_iomin; } IC(tp_getmax) { *A(i32 *, 0) = tp_max; *A(i32 *, 1) = tp_iomax; }
 IC(tp_setmin) { const i32 w = A(i32, 0), i = A(i32, 1); if (w <= 0 || w > tp_max || i <= 0 || i > tp_iomax) { RET(i32, 0); return; } tp_min = w; tp_iomin = i; RET(i32, 1); }
