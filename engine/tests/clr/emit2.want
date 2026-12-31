@@ -1,0 +1,28 @@
+6000001
+6000003
+First
+Second
+System.String Empty
+True
+True
+token hỏng: ArgumentException
+chuỗi
+System.Collections.Generic.List`1[T]
+Int32
+String
+d05fa6ff-c317-3ec3-9479-c721b96355e4
+8b9ed2c8-9152-34a0-a1fb-84cb119f315c
+f61b1610-9dcb-3f80-806a-a461434f3823
+adb5c583-99e4-30a0-910f-b648a9065f21
+thiếu phương thức: TypeLoadException
+Holder
+chỉ ghi: NotSupportedException
+private: MethodAccessException
+Late
+1
+3
+bọc hello
+RuntimeWrappedException hello
+System.Int32
+TypeDelegator: ok
+#thoát 0

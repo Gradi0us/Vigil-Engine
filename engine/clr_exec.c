@@ -48,6 +48,7 @@ void cls_ready(Class *c); void cls_ready(Class *c) { // sẵn sàng để tạo 
     Class *k = c; bool fin = false;
     if (c->kind <= K_INST && !c->is_vt && c->vt) { static i32 slot = -1; if (slot < 0) { cls_vtable(K.object); Method *f = cls_method(K.object, "Finalize", 0); slot = f ? f->slot : 0; } Method *f = c->vt[slot]; fin = f && f->cls != K.object; }
     (void)k; c->has_final = fin; if (c->kind != K_SZARRAY && c->kind != K_MDARRAY && c != K.string) c->sc = (u8)gc_sizeclass(c->size);
+    { const Class *d = c->kind == K_INST ? c->gdef : c; if (unlikely(d->lack != NULL)) { clr_type_error("System", "TypeLoadException", "Method '%s' in type '%s%s%s' from assembly '%s' does not have an implementation.", d->lack->name, d->ns, *d->ns ? "." : "", d->name, d->im->name); return; } }
     __atomic_store_n(&c->alloc_info, (u8 *)c, __ATOMIC_RELEASE);
 }
 extern void gc_finalizable(Object *o);
@@ -400,11 +401,19 @@ static void trace_add(ClrThread *t, Object *exc, const Frame *f) {
     if (!a || n + 2 > a->len) { if (n > 4000) return; t->unw_exc = exc; Array *b = arr_new(t, ac, n ? n * 2 : 16); if (a) memcpy(b->data, a->data, (size_t)n * 8); a = b; FLD(exc, K.x_trace, Array *) = a; }
     const u32 at = (u32)(f->ip - m->ins); ARR(a, u64)[n + 1] = m->ilmap && at < m->nins ? m->ilmap[at] : 0; ARR(a, u64)[n] = (u64)m;
 }
+static bool image_wraps(ClrThread *t, Image *im) { // RuntimeCompatibilityAttribute(WrapNonExceptionThrows = true) trên assembly
+    im = dyn_home(im); if (!im) return false; if (im->wraps) return im->wraps == 2; u32 cp = 1 << 5 | 14; Image *ai = im; if (im->dyn) { extern bool dyn_attr_parent(Object *, Image **, u32 *); dyn_attr_parent(assembly_object(t, im), &ai, &cp); }
+    const int k = cls_custom_attr(ai, cp, "System.Runtime.CompilerServices", "RuntimeCompatibilityAttribute"); u32 n = 0; const u8 *p = k ? md_blob(ai, md(ai, T_CUSTOMATTR, (u32)k, 2), &n) : NULL; const bool y = p && n >= 30 && p[5] == 2 && p[6] == 22 && !memcmp(p + 7, "WrapNonExceptionThrows", 22) && p[29]; if (!im->dyn) im->wraps = y ? 2 : 1; return y;
+}
 static _Noreturn void throw_at(ClrThread *t, Object *exc, bool again) {
     if (!t->fr) clr_unhandled(t, exc);
     if (++t->depth > 200) die("clr: ngoại lệ lồng quá sâu (%s)", exc->cls->name);
     t->unw_exc = exc;
-    const bool isx = cls_is(exc->cls, K.exception); bool first = true;
+    // Ném thứ không phải Exception (C++/CLI, IL): assembly có RuntimeCompatibility(WrapNonExceptionThrows = true), tức mọi assembly C#, chỉ thấy RuntimeWrappedException; assembly khác thấy đúng vật đã ném
+    static Class *rw; if (!rw) rw = cls_get("System.Runtime.CompilerServices", "RuntimeWrappedException"); Object *volatile bare = NULL;
+    if (!cls_is(exc->cls, K.exception)) { bare = exc; Object *volatile w = obj_new(t, rw); Method *k = cls_method(rw, ".ctor", 1); clr_invoke(t, k, (u64[]){ (u64)w, (u64)bare }, NULL); t->unw_exc = exc = w; again = false; }
+    else if (exc->cls == rw) bare = FLD(exc, fld_off(rw, "m_wrappedException"), Object *);
+    const bool isx = true; bool first = true;
     if (isx && !again) { FLD(exc, K.x_trace, Object *) = NULL; }
     Act *act = t->act;
     for (Frame *f = t->fr; f > t->frames; f--) {
@@ -415,7 +424,8 @@ static _Noreturn void throw_at(ClrThread *t, Object *exc, bool again) {
         first = false; const u32 at = (u32)(f->ip - m->ins);
         for (u32 i = 0; i < m->ncl; i++) {
             const Clause *c = &m->cl[i]; if (c->kind > 1 || at < c->from || at >= c->to) continue;
-            if (c->kind == 0 ? cls_isinst(exc->cls, c->cls) : run_filter(t, f, c, exc)) { t->depth = 0; unwind(t, exc, f, (int)i, 0); }
+            Object *const x = unlikely(bare != NULL) && !image_wraps(t, m->im) ? bare : exc;
+            if (c->kind == 0 ? cls_isinst(x->cls, c->cls) : run_filter(t, f, c, x)) { t->depth = 0; unwind(t, x, f, (int)i, 0); }
         }
     }
     clr_unhandled(t, exc);

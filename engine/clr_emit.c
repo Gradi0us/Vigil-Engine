@@ -15,7 +15,8 @@ extern void cls_ready(Class *c); extern void clr_clear_type_error(void);
 enum { DT = 1, DM, DF, DS, DSTR }; // loại đã biết sẵn: kiểu, phương thức, trường, chữ ký, chuỗi
 typedef struct { u32 tok; u8 k; void *res; u64 gc; } Ent;
 struct Dyn {
-    bool dm; Ent *e; u32 n, cap; i32 *hash; u32 mask; u32 next;      // bảng token động
+    bool dm, norun; Ent *e; u32 n, cap; i32 *hash; u32 mask; u32 next[T_COUNT * 2]; // bảng token động; norun: AssemblyBuilderAccess không có Run
+    Image *home; u32 *mrow, *mtok, mcap; u64 *kk; u32 *kv, kn, kmask;  // DynamicMethod: module chứa nó. Số table_idx của MethodBuilder <-> dòng. Đối tượng đã cấp token
     u32 strings_n, blob_n, body_n; u8 *body;                          // chỗ đã dùng của các heap
     u32 *nf, *nm; u8 *made;                                           // theo dòng TypeDef: số trường, số phương thức, đã CreateType
     u32 na, nma; u8 *pe; u32 pe_n; u64 refs; const u8 *locals; Class *owner;                         // DynamicMethod
@@ -54,7 +55,8 @@ static void ent_put(Image *im, u32 tok, u8 k, void *res, Object *o) {
     if (d->n == d->cap) { d->cap = d->cap * 2 + 32; d->e = realloc(d->e, d->cap * sizeof *d->e); } d->e[d->n] = (Ent){ tok, k, res, o ? gch_new(o, 2) : 0 }; d->hash[x] = (i32)d->n++;
 }
 static Ent *ent_get(Image *im, u32 tok) { struct Dyn *d = im->dyn; if (!d->mask) return NULL; for (u32 x = tok * 2654435761u >> 7 & d->mask; d->hash[x] >= 0; x = (x + 1) & d->mask) if (d->e[d->hash[x]].tok == tok) return &d->e[d->hash[x]]; return NULL; }
-static u32 tok_new(Image *im, u32 table, u8 k, void *res, Object *o) { const u32 tok = table << 24 | DYN | ++im->dyn->next; ent_put(im, tok, k, res, o); return tok; }
+static bool tok_ref(u32 tok) { const u32 tb = tok >> 24; return tb == T_TYPEREF || tb == T_MEMBERREF || tb == T_TYPESPEC || tb == T_METHODSPEC; } // các bảng này không có dòng thật: đánh số từ 1 như tệp do Mono, .NET dựng
+static u32 tok_new(Image *im, u32 table, u8 k, void *res, Object *o) { const u32 tok = table << 24 | (!im->dyn->dm && tok_ref(table << 24) ? 0 : DYN) | ++im->dyn->next[table]; ent_put(im, tok, k, res, o); return tok; }
 
 // ---- đối tượng Type của Emit -> chữ ký ----
 typedef struct { u8 *p; u32 n, cap; } Buf;
@@ -72,7 +74,11 @@ static void enc_type(ClrThread *t, Buf *b, Object *o) {
     if (is_a(o, "GenericTypeParameterBuilder")) { b1(b, OF(o, "mbuilder", Object *) ? ET_MVAR : ET_VAR); bu(b, OF(o, "index", u32)); return; }
     if (is_a(o, "ArrayType")) { const i32 r = OF(o, "rank", i32); b1(b, r ? ET_ARRAY : ET_SZARRAY); enc_type(t, b, OF(o, "m_baseType", Object *)); if (r) { bu(b, (u32)r); bu(b, 0); bu(b, 0); } return; }
     if (is_a(o, "ByRefType")) { b1(b, ET_BYREF); enc_type(t, b, OF(o, "m_baseType", Object *)); return; } if (is_a(o, "PointerType")) { b1(b, ET_PTR); enc_type(t, b, OF(o, "m_baseType", Object *)); return; }
-    Class *c = cls_is(o->cls, K.type) ? type_class(o) : NULL; if (!c) clr_unsupported("Reflection.Emit với kiểu %s", o->cls->name); enc_class(b, c);
+    Class *c = cls_is(o->cls, K.type) && o->cls->im == corlib && !is_a(o, "TypeDelegator") ? type_class(o) : NULL;
+    if (!c) { // lớp con của Type do chương trình viết, TypeDelegator: dùng kiểu nằm dưới
+        Object *u = NULL, *x = clr_invoke_catch(t, vt_find(o->cls, cls_method(K.type, "get_UnderlyingSystemType", 0)), (u64[]){ (u64)o }, &u); if (!x && u && u != o && u->cls->im == corlib && !is_a(u, "TypeDelegator")) { enc_type(t, b, u); return; }
+        clr_type_error("System", "NotSupportedException", "User defined subclasses of System.Type are not yet supported"); c = K.object;
+    } enc_class(b, c);
 }
 static u32 type_coded(ClrThread *t, Image *im, Object *o) { (void)t; return o ? (tok_new(im, T_TYPESPEC, DT, NULL, o) & 0xffffff) << 2 | 2 : 0; } // TypeDefOrRef
 static Class *obj_class(ClrThread *t, Image *im, Object *o, const GCtx *g) { Buf b = { 0 }; enc_type(t, &b, o); const u8 *p = b.p; Class *c = cls_sig(im, &p, g); free(b.p); return c; }
@@ -112,28 +118,33 @@ static Method *obj_method(ClrThread *t, Image *im, Object *o, const GCtx *g, boo
     }
     if (is_a(o, "ConstructorOnTypeBuilderInst")) { Class *c = obj_class(t, im, OF(o, "instantiation", Object *), g); if (!c) return NULL; Method *m = obj_method(t, im, OF(o, "cb", Object *), g, true); return m ? on_class(c, m) : NULL; }
     if (is_a(o, "MonoArrayMethod")) { Class *c = obj_class(t, im, OF(o, "parent", Object *), g); char *n = str_c(OF(o, "name", String *)); if (c) cls_members(c); Method *m = c ? cls_method(c, n, -1) : NULL; free(n); return m; }
-    if (o->cls == K.rmethod || o->cls == K.rctor || is_a(o, "DynamicMethod")) return OF(o, "mhandle", Method *);
+    if (is_a(o, "DynamicMethod")) return OF(o, "mhandle", Method *);
+    if (o->cls == K.rmethod || o->cls == K.rctor) { // thành viên đã dựng xong, trên thể hiện mở: vẫn phải thế tham số của nơi gọi
+        Method *m = OF(o, "mhandle", Method *); if (raw || !m || !g || !m->is_open || im->dyn->dm) return m; Class *c = m->cls->is_open ? cls_inflate(m->cls, g) : m->cls; if (!c) return NULL; Method *d = m->gdef ? m->gdef : m, *n = c == m->cls ? d : mth_on(c, d); if (!m->gdef || !n) return m->ngargs ? m : n;
+        Class *v[32]; if (m->ngargs > 32) return NULL; for (u32 i = 0; i < m->ngargs; i++) if (!(v[i] = cls_inflate(m->gargs[i], g))) return NULL; return mth_inst(n, v, m->ngargs);
+    }
     clr_unsupported("Reflection.Emit với phương thức %s", o->cls->name);
 }
 static Field *obj_field(ClrThread *t, Image *im, Object *o, const GCtx *g, bool raw) {
     if (is_a(o, "FieldBuilder")) { Field *f = OF(o, "handle", Field *); if (!f) { not_made(OF(o, "typeb", Object *)); return NULL; } if (!raw && f->cls->is_gdef && g && g->nc == f->cls->ngargs) { Class *c = cls_inst(f->cls, g->c, g->nc); cls_layout(c); return &c->fields[f - f->cls->fields]; } return f; }
     if (is_a(o, "FieldOnTypeBuilderInst")) { Class *c = obj_class(t, im, OF(o, "instantiation", Object *), g); if (!c) return NULL; Field *f = obj_field(t, im, OF(o, "fb", Object *), g, true); if (!f || c == f->cls) return f; if (f->def) f = f->def; cls_layout(c); return &c->fields[f - f->cls->fields]; }
-    if (o->cls == K.rfield) return OF(o, "fhandle", Field *);
+    if (o->cls == K.rfield) { Field *f = OF(o, "fhandle", Field *); if (raw || !f || !g || !f->cls->is_open || im->dyn->dm) return f; Class *c = cls_inflate(f->cls, g); if (!c || c == f->cls) return f; cls_layout(c); return &c->fields[f - f->cls->fields]; }
     clr_unsupported("Reflection.Emit với trường %s", o->cls->name);
 }
 
 // ---- cửa cho phần dịch IL: token động -> kiểu, phương thức, trường ----
 static Object *dyn_obj(Image *im, u32 tok, Ent **pe) { // NULL nếu không phải token động
-    struct Dyn *d = im->dyn; *pe = NULL; if (tok & DYN) { Ent *e = ent_get(im, tok); *pe = e; return e && e->gc ? gch_get(e->gc) : NULL; }
+    struct Dyn *d = im->dyn; *pe = NULL; if (tok & DYN || (!d->dm && tok_ref(tok))) { Ent *e = ent_get(im, tok); *pe = e; return e && e->gc ? gch_get(e->gc) : NULL; }
     if (d->dm) { Array *v = (Array *)gch_get(d->refs); return v && tok - 1 < (u32)v->len ? ARR(v, Object *)[tok - 1] : NULL; } return NULL;
 }
-bool dyn_owns(Image *im, u32 tok); bool dyn_owns(Image *im, u32 tok) { return im->dyn && ((tok & DYN) || im->dyn->dm); }
+bool dyn_owns(Image *im, u32 tok); bool dyn_owns(Image *im, u32 tok) { return im->dyn && ((tok & DYN) || tok_ref(tok) || im->dyn->dm); }
+static void args_made(Class *c) { bool dyn_unmade(Image *, u32); if (c && c->kind == K_INST) for (u32 i = 0; i < c->ngargs; i++) { Class *a = c->gargs[i]; if (a->kind <= K_INST && a->im->dyn) dyn_unmade(a->im, a->row); else args_made(a); } } // nạp thể hiện generic là nạp cả tham số: kiểu chưa CreateType thì báo AppDomain.TypeResolve
 Class *dyn_class(Image *im, u32 tok, const GCtx *g); Class *dyn_class(Image *im, u32 tok, const GCtx *g) {
     Ent *e; ClrThread *t = clr_self; Object *o = dyn_obj(im, tok, &e); if (e && e->res) return cls_inflate(e->res, g ? g : none_ctx()); if (!o) { clr_type_error("System", "BadImageFormatException", "Bad type token 0x%08x.", tok); return NULL; }
-    Class *c = obj_class(t, im, o, g); return c && c->is_open && g ? cls_inflate(c, g) : c;
+    Class *c = obj_class(t, im, o, g); return c && c->is_open && g && (tok >> 24 != T_TYPEREF || im->dyn->dm) ? cls_inflate(c, g) : c; // TypeRef: ldtoken List<> giữ nguyên định nghĩa trần
 }
-Method *dyn_method(Image *im, u32 tok, const GCtx *g); Method *dyn_method(Image *im, u32 tok, const GCtx *g) { Ent *e; Object *o = dyn_obj(im, tok, &e); if (!o) { clr_type_error("System", "BadImageFormatException", "Bad method token 0x%08x.", tok); return NULL; } return obj_method(clr_self, im, o, g, false); }
-Field *dyn_field(Image *im, u32 tok, const GCtx *g); Field *dyn_field(Image *im, u32 tok, const GCtx *g) { Ent *e; Object *o = dyn_obj(im, tok, &e); if (!o) { clr_type_error("System", "BadImageFormatException", "Bad field token 0x%08x.", tok); return NULL; } return obj_field(clr_self, im, o, g, false); }
+Method *dyn_method(Image *im, u32 tok, const GCtx *g); Method *dyn_method(Image *im, u32 tok, const GCtx *g) { Ent *e; Object *o = dyn_obj(im, tok, &e); if (!o) { clr_type_error("System", "BadImageFormatException", "Bad method token 0x%08x.", tok); return NULL; } Method *m = obj_method(clr_self, im, o, g, false); if (m) args_made(m->cls); return m; }
+Field *dyn_field(Image *im, u32 tok, const GCtx *g); Field *dyn_field(Image *im, u32 tok, const GCtx *g) { Ent *e; Object *o = dyn_obj(im, tok, &e); if (!o) { clr_type_error("System", "BadImageFormatException", "Bad field token 0x%08x.", tok); return NULL; } Field *f = obj_field(clr_self, im, o, g, false); if (f) args_made(f->cls); return f; }
 String *dyn_string(Image *im, u32 tok); String *dyn_string(Image *im, u32 tok) { Ent *e; Object *o = dyn_obj(im, tok, &e); return o && o->cls == K.string ? (String *)o : NULL; }
 int dyn_kind(Image *im, u32 tok); int dyn_kind(Image *im, u32 tok) { Ent *e; Object *o = dyn_obj(im, tok, &e); if (e && e->res) return DT; if (!o) return 0; if (cls_is(o->cls, K.type)) return DT; static Class *f; if (!f) f = cls_get("System.Reflection", "FieldInfo"); return cls_is(o->cls, f) ? DF : DM; }
 static void sig_blob(ClrThread *t, Buf *b, Object *h) { // SignatureHelper
@@ -144,6 +155,12 @@ const u8 *dyn_sig(Image *im, u32 tok); const u8 *dyn_sig(Image *im, u32 tok) { /
     Ent *e; Object *o = dyn_obj(im, tok, &e); if (!o) return NULL; Buf b = { 0 }; if (o->cls == K.a_u1) { Array *v = (Array *)o; bn(&b, v->data, (u32)v->len); } else sig_blob(clr_self, &b, o); u8 *p = perm(b.n + 1); memcpy(p, b.p, b.n); free(b.p); return p;
 }
 const u8 *dyn_locals(Image *im); const u8 *dyn_locals(Image *im) { return im->dyn->locals; }
+// MethodBuilder.GetToken trả số thứ tự lúc khai báo; dòng thật trong bảng chỉ có khi CreateType và nằm liền nhau theo kiểu
+static void mrow_set(Image *im, u32 idx, u32 row) { struct Dyn *d = im->dyn; const u32 top = idx > row ? idx : row; if (top >= d->mcap) { const u32 n = top * 2 + 64; u32 *a = calloc(n, 4), *b = calloc(n, 4); if (d->mcap) { memcpy(a, d->mrow, d->mcap * 4ul); memcpy(b, d->mtok, d->mcap * 4ul); } d->mrow = a; d->mtok = b; d->mcap = n; } d->mrow[idx] = row; d->mtok[row] = idx; } // bảng cũ bỏ lại: luồng khác có thể đang đọc
+u32 dyn_mtok(Image *im, u32 row) { struct Dyn *d = im->dyn; return !d->dm && row < d->mcap && d->mtok[row] ? d->mtok[row] : row; }
+u32 dyn_utok(Image *im, u32 tok) { struct Dyn *d = im->dyn; if (d->dm || tok >> 24 != T_METHOD || tok & DYN) return tok; const u32 i = tok & 0xffffff; return i < d->mcap && d->mrow[i] ? 0x06000000u | d->mrow[i] : 0x06fffffeu; } // token người dùng đưa vào -> token theo dòng
+bool dyn_norun(Image *im) { return im->dyn && im->dyn->norun; }
+Image *dyn_home(Image *im) { return im->dyn && im->dyn->dm ? im->dyn->home : im; }
 bool dyn_unmade(Image *im, u32 row); bool dyn_unmade(Image *im, u32 row) { // chưa CreateType: cho chương trình cơ hội tạo nó qua AppDomain.TypeResolve
     if (im->dyn->dm || im->dyn->made[row]) return false; ClrThread *t = clr_self; if (!t || !t->fr) return true;
     char b[800]; clr_type_resolve(t, cls_fullname(cls_typedef(im, row), b, sizeof b, 0)); return !im->dyn->made[row];
@@ -222,7 +239,7 @@ IC(em_create) { // TypeBuilder.create_runtime_class
         Object *f = ARR(fs, Object *)[i]; Buf b = { 0 }; b1(&b, 6); mods(t, im, &b, OF(f, "modReq", Array *), OF(f, "modOpt", Array *)); enc_type(t, &b, OF(f, "type", Object *)); Array *rv = OF(f, "rva_data", Array *); Object *dv = OF(f, "def_value", Object *), *mi = OF(f, "marshal_info", Object *); u32 at = OF(f, "attrs", u32) & 0xffff; if (mi) at |= 0x1000; if (dv) at |= 0x8000; if (rv) at |= 0x100;
         const u32 r_ = ROW(T_FIELD, at, h_strn(im, OF(f, "name", String *)), h_blob(im, b.p, b.n)); free(b.p); const_add(im, r_ << 2, dv); marsh_add(im, r_ << 1, mi); attrs_add(im, r_ << 5 | 1, OF(f, "cattrs", Array *)); if (OF(f, "offset", i32) >= 0) ROW(T_FIELDLAYOUT, OF(f, "offset", u32), r_); if (rv) { u32 rva; u8 *q = body_room(im, (u32)rv->len + 8, &rva); memcpy(q, &rv->len, 4); memcpy(q + 8, rv->data, (size_t)rv->len); ROW(T_FIELDRVA, rva + 8, r_); }
     }
-    d->nf[row] = nf; for (u32 i = 0; i < nc; i++) add_method(t, im, ARR(cs, Object *)[i], true); for (u32 i = 0; i < nm; i++) add_method(t, im, ARR(ms, Object *)[i], false); d->nm[row] = nc + nm;
+    d->nf[row] = nf; for (u32 i = 0; i < nc; i++) mrow_set(im, OF(ARR(cs, Object *)[i], "table_idx", u32), add_method(t, im, ARR(cs, Object *)[i], true)); for (u32 i = 0; i < nm; i++) mrow_set(im, OF(ARR(ms, Object *)[i], "table_idx", u32), add_method(t, im, ARR(ms, Object *)[i], false)); d->nm[row] = nc + nm;
     for (u32 i = 0; i < nm; i++) { Object *m = ARR(ms, Object *)[i]; Array *ov = OF(m, "override_methods", Array *); if (ov) for (i32 k = 0; k < ov->len; k++) ROW(T_METHODIMPL, row, (m0 + nc + i) << 1, (tok_new(im, T_MEMBERREF, DM, NULL, ARR(ov, Object *)[k]) & 0xffffff) << 1 | 1); }
     Array *ps = OF(tb, "properties", Array *), *es = OF(tb, "events", Array *);
 #define MROW(m) ({ Object *q_ = (m); u32 z_ = 0; for (u32 y_ = 0; q_ && y_ < nm; y_++) if (ARR(ms, Object *)[y_] == q_) z_ = m0 + nc + y_; z_; })
@@ -241,16 +258,21 @@ IC(em_create) { // TypeBuilder.create_runtime_class
 IC(em_asm) {
     Object *ab = A(Object *, 0); char *n = str_c(OF(ab, "name", String *)); Image *im = dyn_image(n); free(n); String *v = OF(ab, "version", String *); if (v) { char *s = str_c(v); unsigned x[4] = { 0 }; sscanf(s, "%u.%u.%u.%u", x, x + 1, x + 2, x + 3); for (int i = 0; i < 4; i++) im->ver[i] = (u16)x[i]; free(s); }
     if (OF(ab, "culture", String *)) { char *q = str_c(OF(ab, "culture", String *)); im->culture = perm_str(q); free(q); } { Array *k = OF(ab, "public_key", Array *); if (k && k->len > 16) { public_key_token(k->data, (u32)k->len, im->token); im->has_token = true; } }
+    { const u32 ac = OF(ab, "access", u32); im->dyn->norun = !(ac & 1); im->refonly = ac == 6; }
     OF(ab, "_mono_assembly", Image *) = im; gc_root(&im->asm_obj); im->asm_obj = ab; extern void image_link(Image *); LOCKED(); image_link(im); UNLOCK();
 }
-IC(em_mod) { Object *mb = A(Object *, 0), *ab = OF(mb, "assemblyb", Object *); Image *im = OF(ab, "_mono_assembly", Image *); LOCKED(); if (im->mod_obj) { Image *n = dyn_image(im->name); n->asm_obj = im->asm_obj; gc_root(&n->asm_obj); memcpy(n->ver, im->ver, sizeof n->ver); im = n; } gc_root(&im->mod_obj); im->mod_obj = mb; UNLOCK(); OF(mb, "_impl", Image *) = im; }
+IC(em_mod) { Object *mb = A(Object *, 0), *ab = OF(mb, "assemblyb", Object *); Image *im = OF(ab, "_mono_assembly", Image *); LOCKED(); if (im->mod_obj) { Image *n = dyn_image(im->name); n->dyn->norun = im->dyn->norun; n->refonly = im->refonly; n->asm_obj = im->asm_obj; gc_root(&n->asm_obj); memcpy(n->ver, im->ver, sizeof n->ver); im = n; } gc_root(&im->mod_obj); im->mod_obj = mb; UNLOCK(); OF(mb, "_impl", Image *) = im; }
 IC(em_nop) {}
 IC(em_str) { Object *mb = A(Object *, 0), *s = A(Object *, 1); LOCKED(); const u32 k = tok_new(mod_image(mb), 0x70, DSTR, NULL, s); UNLOCK(); RET(u32, k); }
-static u32 obj_token(Object *mb, Object *o) {
-    Image *im = mod_image(mb); u32 tb = T_MEMBERREF; if (cls_is(o->cls, K.type)) tb = T_TYPESPEC; else if (is_a(o, "SignatureHelper")) tb = T_SIGNATURE; else if (o->cls == K.rmethod && OF(o, "mhandle", Method *)->ngargs) tb = T_METHODSPEC; LOCKED(); const u32 k = tok_new(im, tb, 0, NULL, o); UNLOCK(); return k;
+static u32 obj_token(Object *mb, Object *o, bool open) { // open: kiểu generic trần là thể hiện trên chính tham số của nó (mọi lệnh trừ ldtoken)
+    Image *im = mod_image(mb); u32 tb = T_MEMBERREF; struct Dyn *d = im->dyn; const void *key = NULL; if (o->cls == K.rtype) { Class *c = type_class(o); key = c; const bool def = c->kind == K_DEF && !(open && c->is_gdef); if (def && c->im == im) return 0x02000000u | c->row; tb = def ? T_TYPEREF : T_TYPESPEC; } else if (cls_is(o->cls, K.type)) tb = T_TYPESPEC; else if (o->cls == K.rmethod || o->cls == K.rctor) key = OF(o, "mhandle", void *); else if (o->cls == K.rfield) key = OF(o, "fhandle", void *);
+    if (tb != T_MEMBERREF) ; else if (is_a(o, "SignatureHelper")) tb = T_SIGNATURE; else if (o->cls == K.rmethod && OF(o, "mhandle", Method *)->ngargs) tb = T_METHODSPEC; LOCKED(); u32 k = 0, x = 0; const u64 kk = (u64)key << 1 | (tb == T_TYPESPEC); // cùng một thành viên thì cùng một token
+    if (key) { if (d->kn * 2 >= d->kmask) { const u32 m = d->kmask ? d->kmask * 2 + 1 : 63; u64 *a = calloc(m + 1ul, 8); u32 *b = calloc(m + 1ul, 4); for (u32 i = 0; d->kmask && i <= d->kmask; i++) if (d->kk[i]) { u32 y = (u32)(d->kk[i] * 0x9e3779b97f4a7c15ull >> 32) & m; while (a[y]) y = (y + 1) & m; a[y] = d->kk[i]; b[y] = d->kv[i]; } free(d->kk); free(d->kv); d->kk = a; d->kv = b; d->kmask = m; }
+        x = (u32)(kk * 0x9e3779b97f4a7c15ull >> 32) & d->kmask; while (d->kk[x] && d->kk[x] != kk) x = (x + 1) & d->kmask; if (d->kk[x]) k = d->kv[x]; }
+    if (!k) { k = tok_new(im, tb, 0, NULL, o); if (key) { d->kk[x] = kk; d->kv[x] = k; d->kn++; } } UNLOCK(); return k;
 }
-IC(em_token) { if (!A(Object *, 1)) throw_argnull(t, "obj"); RET(u32, obj_token(A(Object *, 0), A(Object *, 1))); }
-IC(em_mtoken) { Array *v = A(Array *, 2); if (v && v->len) clr_unsupported("gọi phương thức vararg trong Reflection.Emit"); if (!A(Object *, 1)) throw_argnull(t, "method"); RET(u32, obj_token(A(Object *, 0), A(Object *, 1))); }
+IC(em_token) { if (!A(Object *, 1)) throw_argnull(t, "obj"); RET(u32, obj_token(A(Object *, 0), A(Object *, 1), A(u8, 2))); }
+IC(em_mtoken) { Array *v = A(Array *, 2); if (v && v->len) clr_unsupported("gọi phương thức vararg trong Reflection.Emit"); if (!A(Object *, 1)) throw_argnull(t, "method"); RET(u32, obj_token(A(Object *, 0), A(Object *, 1), true)); }
 IC(em_reg) { Object *mb = A(Object *, 0), *o = A(Object *, 1); const u32 k = A(u32, 2); LOCKED(); ent_put(mod_image(mb), k, 0, NULL, o); UNLOCK(); }
 IC(em_getreg) { Ent *e = ent_get(mod_image(A(Object *, 0)), A(u32, 1)); RET(Object *, e && e->gc ? gch_get(e->gc) : NULL); }
 // ---- AssemblyBuilder.Save: đổi Image trong bộ nhớ thành tệp PE ----
@@ -450,7 +472,7 @@ IC(em_blob) { // asm, ctor, args, props, propvals, fields, fieldvals
 // ---- DynamicMethod ----
 IC(em_dm) {
     Object *volatile dm = A(Object *, 0); Object *ilg = OF(dm, "ilgen", Object *), *own = OF(dm, "owner", Object *), *mo = OF(dm, "module", Object *); Array *pa = OF(dm, "parameters", Array *), *refs = OF(dm, "refs", Array *); if (OF(dm, "mhandle", void *)) return;
-    Image *im = perm(sizeof *im); struct Dyn *d = perm(sizeof *d); im->dyn = d; d->dm = true; Image *home = mo ? (is_a(mo, "ModuleBuilder") ? mod_image(mo) : OF(mo, "_impl", Image *)) : NULL; im->name = home ? home->name : "Anonymously Hosted DynamicMethods Assembly"; im->strings = im->us = im->blob = im->guid = (const u8 *)""; im->culture = ""; if (home) { im->asm_obj = assembly_object(t, home); im->mod_obj = mo; } else im->asm_obj = assembly_object(t, corlib); gc_root(&im->asm_obj); gc_root(&im->mod_obj);
+    Image *im = perm(sizeof *im); struct Dyn *d = perm(sizeof *d); im->dyn = d; d->dm = true; Image *home = mo ? (is_a(mo, "ModuleBuilder") ? mod_image(mo) : OF(mo, "_impl", Image *)) : NULL; d->home = home; im->name = home ? home->name : "Anonymously Hosted DynamicMethods Assembly"; im->strings = im->us = im->blob = im->guid = (const u8 *)""; im->culture = ""; if (home) { im->asm_obj = assembly_object(t, home); im->mod_obj = mo; } else im->asm_obj = assembly_object(t, corlib); gc_root(&im->asm_obj); gc_root(&im->mod_obj);
     if (refs) d->refs = gch_new(&refs->o, 2); LOCKED(); Method *m = perm(sizeof *m); char *n = str_c(OF(dm, "name", String *)); m->name = perm_str(n); free(n); m->cls = own && type_class(own) ? type_class(own) : K.object; m->im = im; m->flags = M_STATIC | 6; m->slot = -1; m->no_inline = true;
     Buf b = { 0 }; b1(&b, 0); bu(&b, pa ? (u32)pa->len : 0); enc_type(t, &b, OF(dm, "returnType", Object *)); if (pa) for (i32 i = 0; i < pa->len; i++) enc_type(t, &b, ARR(pa, Object *)[i]); u8 *s = perm(b.n + 1); memcpy(s, b.p, b.n); free(b.p); m->sig = s; u32 rva; m->body = put_body(t, im, ilg, NULL, OF(dm, "init_locals", u8), &rva); UNLOCK();
     mth_sig(m); if (clr_pending_type_error()) clr_throw_type_error(t); OF(dm, "mhandle", Method *) = m;

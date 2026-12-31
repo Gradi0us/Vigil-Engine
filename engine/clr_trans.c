@@ -63,6 +63,12 @@ static void flush(Tr *t) { for (u32 i = 0; i < t->sp; i++) home(t, &t->st[i]); }
 static void flush_vol(Tr *t) { for (u32 i = 0; i < t->sp; i++) if (t->st[i].vol && t->st[i].k == E_SLOT) home(t, &t->st[i]); }
 static void flush_var(Tr *t, i32 off, i32 size) { for (u32 i = 0; i < t->sp; i++) if (t->st[i].k == E_SLOT && t->st[i].off < off + size && t->st[i].off + t->st[i].size > off) home(t, &t->st[i]); }
 static bool bad(Tr *t) { if (clr_pending_type_error()) t->fail = true; return t->fail; }
+static bool may_call(Tr *t, Method *by, Image *im, Method *m) { // phương thức private chỉ lớp chứa nó và các lớp lồng bên trong gọi được
+    if (likely((m->flags & 7) != 1) || m->cls->kind > K_INST || !by || by->wrap || !by->cls || (im->dyn && dyn_home(im) != im)) return true; // DynamicMethod: không xét
+    Class *const own = m->cls->gdef ? m->cls->gdef : m->cls; for (Class *c = by->cls->gdef ? by->cls->gdef : by->cls; c; c = c->nest) if (c == own) return true;
+    if (im->corlib || im->t[T_DECLSEC].rows || cls_custom_attr(im, 1 << 5 | 14, "System.Runtime.CompilerServices", "IgnoresAccessChecksToAttribute")) return true; // assembly xin SkipVerification thì .NET không xét
+    char a[400], b[400]; clr_type_error("System", "MethodAccessException", "Attempt by method '%s.%s' to access method '%s.%s' failed.", cls_fullname(by->cls, a, sizeof a, 0), by->name, cls_fullname(m->cls, b, sizeof b, 0), m->name); return !(t->fail = true);
+}
 
 // ---- ép kiểu trên ngăn xếp ----
 static void as_v(Tr *t, Ent *e, u8 v) { // đổi mục sang I8, F, D khi IL cho phép ngầm
@@ -681,6 +687,7 @@ static __attribute__((noinline)) bool translate_body(Tr *t, Ctx *cx, Body *body)
         case 0x27: { Method *m = mth_token(cx->im, R32(p + 1), &cx->g, NULL); if (!m || bad(t)) { t->fail = true; return false; } mth_sig(m); if (cx->ncl || cx->m->iflags & MI_SYNC) goto invalid; emit(t, OP_TAIL, 0, 0, OP_CALL, NULL); emit(t, OP_CALL, 0, 0, 0, m); dead = true; t->sp = cx->base_n; break; }
         case 0x28: case 0x6f: { // call, callvirt
             Method *m = mth_token(cx->im, R32(p + 1), &cx->g, NULL); if (!m || bad(t)) { t->fail = true; return false; }
+            if (!may_call(t, cx->m, cx->im, m)) return false;
             if (o == 0x28 && !constr && (m->flags & M_ABSTRACT)) { clr_type_error("System", "BadImageFormatException", "Bad IL format."); t->fail = true; return false; }
             do_call(t, m, o == 0x6f && m->hasthis, constr); constr = NULL; break;
         }
@@ -750,7 +757,7 @@ static __attribute__((noinline)) bool translate_body(Tr *t, Ctx *cx, Body *body)
             const u32 off = R32(p + 1) & 0xffffff; const u8 *q = cx->im->us + off; const u32 n = sig_u(&q) / 2;
             String *s = str_intern(t->t, str_u16(t->t, (const u16 *)q, (i32)n), true); push_c8(t, (i64)s, V_REF, K.string); t->st[t->sp - 1].exact = 1; break;
         }
-        case 0x73: { Method *m = mth_token(cx->im, R32(p + 1), &cx->g, NULL); if (!m || bad(t)) { t->fail = true; return false; } do_newobj(t, m); break; }
+        case 0x73: { Method *m = mth_token(cx->im, R32(p + 1), &cx->g, NULL); if (!m || bad(t)) { t->fail = true; return false; } if (!may_call(t, cx->m, cx->im, m)) return false; do_newobj(t, m); break; }
         case 0x74: case 0x75: { // castclass, isinst
             Class *c = cls_token(cx->im, R32(p + 1), &cx->g); if (!c || bad(t)) { t->fail = true; return false; }
             Ent a = pop(t); Class *n = cls_nullable_arg(c); cls_vtable(c); const i32 s = src(t, &a), d = push(t, K.object); t->st[t->sp - 1].c = c; emit(t, o == 0x74 ? OP_CAST : OP_ISINST, d, s, 0, cast_cache(n ? n : c)); break;
@@ -837,7 +844,7 @@ static __attribute__((noinline)) bool translate_body(Tr *t, Ctx *cx, Body *body)
         case 0xdd: case 0xde: leave(t, cx, i, next + (o == 0xdd ? R32(p + 1) : (u32)(i32)(i8)p[1])); dead = true; break;
         case 0x100: clr_unsupported("arglist");
         case 0x101: compare(t, C_EQ); break; case 0x102: compare(t, C_GT); break; case 0x103: compare(t, C_GTU); break; case 0x104: compare(t, C_LT); break; case 0x105: compare(t, C_LTU); break;
-        case 0x106: { Method *m = mth_token(cx->im, R32(p + 2), &cx->g, NULL); if (!m || bad(t)) { t->fail = true; return false; } mth_sig(m); if (!m->cls->before_field_init && (m->flags & M_STATIC)) cinit(t, m->cls); push_c8(t, (i64)m, V_I8, K.i); break; }
+        case 0x106: { Method *m = mth_token(cx->im, R32(p + 2), &cx->g, NULL); if (!m || bad(t)) { t->fail = true; return false; } if (!may_call(t, cx->m, cx->im, m)) return false; mth_sig(m); if (!m->cls->before_field_init && (m->flags & M_STATIC)) cinit(t, m->cls); push_c8(t, (i64)m, V_I8, K.i); break; }
         case 0x107: { Method *m = mth_token(cx->im, R32(p + 2), &cx->g, NULL); if (!m || bad(t)) { t->fail = true; return false; } mth_sig(m); cls_vtable(m->cls); Ent a = pop(t); const i32 s = src(t, &a), d = pushv(t, V_I8); emit(t, OP_LDFTNV, d, s, 0, m); break; }
         case 0x10f: { Ent a = pop(t); if (a.v == V_I4) as_v(t, &a, V_I8); const i32 s = src(t, &a), d = pushv(t, V_I8); emit(t, OP_LOCALLOC, d, s, 0, NULL); break; }
         case 0x111: { Ent a = pop(t); as_v(t, &a, V_I4); const i32 s = src(t, &a); emit(t, OP_ENDFILTER, 0, s, 0, NULL); dead = true; t->sp = cx->base_n; break; }

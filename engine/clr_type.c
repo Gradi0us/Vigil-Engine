@@ -33,6 +33,8 @@ void clr_clear_type_error(void); void clr_clear_type_error(void) { te_name[0] = 
 void clr_throw_type_error(ClrThread *t) {
     char name[64], ns[64], msg[1024]; memcpy(name, te_name, 64); memcpy(ns, te_ns, 64); memcpy(msg, te_msg, 1024);
     te_name[0] = 0;
+    const char *q = !strcmp(name, "TypeLoadException") && !strncmp(msg, "Could not load type '", 21) ? msg + 21 : NULL, *e = q ? strstr(q, "' from assembly '") : NULL;
+    if (e) { Object *volatile o = clr_exc_new(t, ns, name, msg); String *s = str_utf8n(t, q, e - q); FLD(o, fld_off(o->cls, "ClassName"), String *) = s; clr_throw(t, o); } // TypeLoadException.TypeName
     clr_throw_new(t, ns, name, "%s", msg);
 }
 
@@ -648,10 +650,11 @@ void cls_vtable(Class *c) {
                 Method *up = NULL; for (u32 q = np; q-- > 0;) if (p->itfs[q] == it) { up = p->vt[p->itf_off[q] + (u32)im->slot]; break; } // tên trùng ở lớp cha chỉ tính tới lớp đang cài giao diện này
                 if (!got && declared) { got = find_virtual(c, im, true); if (got && up && (got->cls == up->cls || !cls_is(got->cls, up->cls))) got = NULL; }
                 if (!got && up) { got = up; if (got && got->slot >= 0 && !got->cls->is_iface && (u32)got->slot < n && cls_is(c, got->cls)) { Method *v2 = c->vt[got->slot]; if (v2) got = v2; } }
-                c->vt[c->itf_off[i] + (u32)im->slot] = got;
+                c->vt[c->itf_off[i] + (u32)im->slot] = got; if (!got && (im->flags & M_ABSTRACT) && !c->lack) c->lack = im;
             }
         }
-        free(impl); free(s.v); free(mine.v);
+        for (u32 i = 0; i < n && !c->lack; i++) if (c->vt[i] && (c->vt[i]->flags & M_ABSTRACT)) c->lack = c->vt[i];
+        if (c->is_abstract || (c->flags & 0x1000) || c->is_dlg) c->lack = NULL; free(impl); free(s.v); free(mine.v);
     }
 done:
     __atomic_store_n(&c->lv_vt, 2, __ATOMIC_RELEASE);

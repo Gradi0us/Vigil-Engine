@@ -210,7 +210,7 @@ Image *image_peek(const char *path); Image *image_peek(const char *path) { // ch
 }
 Image *image_by_name(const char *name, Image *asker) {
     char p[2048], file[600]; Image *im = NULL;
-    for (Image *i = clr_images; i; i = i->next) if (seen(i) && !strcasecmp(i->name, name)) return i;
+    for (Image *i = clr_images; i; i = i->next) if (seen(i) && (!i->dyn || (asker && asker->dyn)) && !strcasecmp(i->name, name)) return i; // như .NET: assembly động chỉ tìm thấy từ assembly động
     if (strlen(name) > 250 || strpbrk(name, "/\\")) return NULL;
     find_dirs();
     snprintf(p, sizeof p, "%.1000s/gac/%s", mono_dir, name); struct stat st;

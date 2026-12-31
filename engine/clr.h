@@ -59,7 +59,7 @@ struct Image {
     void **strs;                        // ldstr đã nội hoá, theo lệch trong #US (bảng băm nhỏ)
     void *user;
     Object *asm_obj, *mod_obj;          // RuntimeAssembly, RuntimeModule
-    bool corlib, from_bytes, refonly; int dom; // dom: AppDomain đã nạp nó, 0 là mặc định
+    bool corlib, from_bytes, refonly; u8 wraps; int dom; // dom: AppDomain đã nạp nó, 0 là mặc định
     struct Dyn *dyn;                    // Reflection.Emit, xem clr_emit.c
 };
 extern Image *clr_images, *corlib;
@@ -122,7 +122,7 @@ struct Class {
     u32 native_size, native_align; void *marsh; // bố cục khi đưa sang mã Windows
     const u8 *fnsig; Image *fnim;
     Class *px, *proxy_of; u64 *px_rc; bool px_act, shadow; u8 neu;   // lớp proxy của kiểu này; kiểu được bọc nếu đây là lớp proxy; xem clr_remote.c
-    Method *ctor0; u8 *alloc_info;
+    Method *ctor0, *lack; u8 *alloc_info; // lack: phương thức trừu tượng hay của giao diện mà lớp thiếu
 };
 typedef struct { i32 off; u32 size; } JNote;                // size > 0: biến có thể bị trỏ tới; 0: ô có trường nhỏ hơn 8 byte bị ghi riêng
 struct Ins { u32 h; i32 d, a, b; union { void *p; i64 i; double r; u64 u; float f; }; };
@@ -333,6 +333,7 @@ u64 dlg_to_native(ClrThread *t, Object *d); Object *dlg_from_native(ClrThread *t
 const char *image_resource(Image *im, const char *name, const u8 **p, u32 *n); // NULL: không có
 bool dyn_owns(Image *im, u32 tok);                       // token do Reflection.Emit cấp
 Class *dyn_class(Image *im, u32 tok, const GCtx *g); Method *dyn_method(Image *im, u32 tok, const GCtx *g); Field *dyn_field(Image *im, u32 tok, const GCtx *g); String *dyn_string(Image *im, u32 tok);
+u32 dyn_mtok(Image *im, u32 row); u32 dyn_utok(Image *im, u32 tok); bool dyn_norun(Image *im); Image *dyn_home(Image *im);
 int dyn_kind(Image *im, u32 tok); const u8 *dyn_sig(Image *im, u32 tok); const u8 *dyn_locals(Image *im); bool dyn_unmade(Image *im, u32 row); u32 dyn_list_end(Image *im, u32 row, int col); const u8 *dyn_rva(Image *im, u32 rva); const char *dyn_attr_class(Image *im, u32 row, const char **ns);
 Class *type_by_name(ClrThread *t, const char *name, Image *asker, bool icase, bool loads);
 void asm_fullname(Image *im, char *out, size_t cap);
