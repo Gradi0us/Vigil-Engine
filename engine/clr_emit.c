@@ -452,7 +452,7 @@ IC(em_save) { // ModuleBuilder.build_metadata
 IC(em_write) { struct Dyn *d = mod_image(A(Object *, 0))->dyn; const u64 h = A(u64, 1); for (u32 at = 0; at < d->pe_n;) { u32 n = 0; if (!(u32)K32(WriteFile, h, (u64)(d->pe + at), d->pe_n - at, (u64)&n, 0) || !n) clr_throw_new(t, "System.IO", "IOException", "Cannot write the assembly file."); at += n; } free(d->pe); d->pe = NULL; d->pe_n = 0; }
 IC(em_enum) { Object *eb = A(Object *, 0), *ty = A(Object *, 1); (void)ty; Class *c = shell(t, OF(eb, "_tb", Object *)); FLD(eb, K.t_impl, Class *) = c; }
 static Array *bytes_of(ClrThread *t, Buf *b) { Array *v = arr_new(t, K.a_u1, b->n); memcpy(v->data, b->p, b->n); free(b->p); return v; }
-IC(em_sigloc) { Buf b = { 0 }; sig_blob(t, &b, A(Object *, 0)); RET(Array *, bytes_of(t, &b)); }
+IC(em_sigloc) { Buf b = { 0 }; sig_blob(t, &b, A(Object *, 0)); if (clr_pending_type_error()) { free(b.p); clr_throw_type_error(t); } RET(Array *, bytes_of(t, &b)); }
 
 // ---- CustomAttributeBuilder.GetBlob ----
 static void ca_str(Buf *b, String *s) { if (!s) { b1(b, 0xff); return; } char *c = str_c(s); const u32 n = (u32)strlen(c); bu(b, n); bn(b, c, n); free(c); }

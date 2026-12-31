@@ -609,7 +609,7 @@ IC(mo_rmember) {
     else if (tb != T_MEMBERREF || mref || im->dyn) { Method *m = mth_token(im, k, g, NULL); if (m) o = method_object(t, m, NULL); }
     if (!o) { clr_clear_type_error(); *e = im->dyn ? 2 : 0; } RET(Object *, o);
 }
-IC(mo_rsig) { Image *im = MODI(0); const u32 k = A(u32, 1); u32 n; const u8 *p = md_blob(im, md(im, T_SIGNATURE, k & 0xffffff, 0), &n); Array *v = arr_new(t, K.a_u1, n); memcpy(v->data, p, n); RET(Array *, v); }
+IC(mo_rsig) { Image *im = MODI(0); const u32 k = A(u32, 1); u32 *e = A(u32 *, 2); if (k >> 24 != T_SIGNATURE) { *e = 1; RET(u64, 0); return; } if (!tok_ok(im, k)) { *e = im->dyn ? 2 : 0; RET(u64, 0); return; } u32 n; const u8 *p = md_blob(im, md(im, T_SIGNATURE, k & 0xffffff, 0), &n); Array *v = arr_new(t, K.a_u1, n); memcpy(v->data, p, n); RET(Array *, v); }
 IC(fh_getfp) { Method *m = A(Method *, 0); if (m) { mth_sig(m); te(t); } RET(Method *, m); } // cùng dạng con trỏ với ldftn: dùng cho calli và hàm tạo delegate
 
 // ---- vết ngăn xếp, theo cách viết của .NET Framework ----
