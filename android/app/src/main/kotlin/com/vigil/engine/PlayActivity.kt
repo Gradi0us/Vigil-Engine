@@ -337,6 +337,9 @@ class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputM
             if (started) closeGuest("user_exit")
             else android.os.Process.killProcess(android.os.Process.myPid())
         }
+        // Thẻ cũ dựng lại tiến trình rỗng. Để nó sống thì kho tưởng game vẫn chạy và không mở được nữa.
+        if (isFinishing && !::screen.isInitialized && Engine.listener == null)
+            android.os.Process.killProcess(android.os.Process.myPid())
         super.onDestroy()
     }
 

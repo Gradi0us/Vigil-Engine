@@ -74,6 +74,7 @@ internal class PlayMenu(
         if (Build.VERSION.SDK_INT >= 30) {
             @Suppress("DEPRECATION")
             w.setDecorFitsSystemWindows(false)
+            w.decorView // tạo decor trước, insetsController cần nó
             w.insetsController?.apply {
                 hide(WindowInsets.Type.systemBars())
                 systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
@@ -90,7 +91,7 @@ internal class PlayMenu(
             insets
         }
         root.addOnLayoutChangeListener { _, l, t, r, b, ol, ot, or, ob ->
-            if (r - l != or - ol || b - t != ob - ot) render()
+            if (r - l != or - ol || b - t != ob - ot) root.post { render() } // thêm View giữa lượt layout sẽ không được đo
         }
         setContentView(root)
         w.setLayout(-1, -1)
