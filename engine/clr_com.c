@@ -205,7 +205,7 @@ typedef struct DispTab { Class *c; struct DispTab *next; u32 n; DispEnt e[]; } D
 static const char *marker(Image *im, u32 parent, const char *ns, const char *n, const u8 **p) { const int k = cls_custom_attr(im, parent, ns, n); if (!k) return NULL; *p = md_blob(im, md(im, T_CUSTOMATTR, (u32)k, 2), NULL) + 2; return n; }
 static int visible(Image *im, u32 parent) { const u8 *p; return marker(im, parent, IS, "ComVisibleAttribute", &p) ? *p : -1; }
 static bool com_vis(Class *c) { // kiểu có hiện ra với COM không: ComVisible của kiểu, rồi của assembly
-    if (c->kind == K_SZARRAY || c->kind == K_MDARRAY || c->kind == K_PTR || c->kind == K_BYREF) return com_vis(c->elem); if (c->kind == K_INST || c->kind > K_INST || cls_is(c, K.delegate) || (c->flags & 7) == 0 || c->im->dyn) return false; for (Class *q = c; q; q = q->nest) { const int v = visible(q->im, q->row << 5 | 3); if (v >= 0) return v; } return visible(c->im, 1 << 5 | 14) != 0;
+    if (c->kind == K_SZARRAY || c->kind == K_MDARRAY || c->kind == K_PTR || c->kind == K_BYREF) return com_vis(c->elem); if (c == K.object || c == K.string || (c->im == corlib && c->et < ET_STRING)) return true; if (c->kind == K_INST || c->kind > K_INST || cls_is(c, K.delegate) || (c->flags & 7) == 0 || c->im->dyn) return false; for (Class *q = c; q; q = q->nest) { const int v = visible(q->im, q->row << 5 | 3); if (v >= 0) return v; } return visible(c->im, 1 << 5 | 14) != 0;
 }
 bool cls_vis(Class *c) { return c->kind == K_DEF && com_vis(c); }
 bool disp_ok(Object *o) { return o->cls->kind == K_DEF && com_vis(o->cls); }
