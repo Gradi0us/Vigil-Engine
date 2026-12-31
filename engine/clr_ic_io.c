@@ -78,6 +78,29 @@ IC(w32_msg) { // như .NET Framework: bỏ dấu chấm và xuống dòng ở cu
     while (n > 0 && (b[n - 1] <= 32 || b[n - 1] == '.')) n--;
     RET(String *, str_u16(t, b, n));
 }
+IC(wm_exc) { // Win32Marshal.GetExceptionForWin32Error, câu và loại ngoại lệ theo __Error.WinIOError của .NET Framework
+    const u32 e = A(u32, 0); String *ps = A(String *, 1); char *p = ps && ps->len ? str_c(ps) : NULL, m[2600]; const char *ns = "System.IO", *cls = "IOException"; bool file = false; m[0] = 0;
+    switch (e) {
+    case 2: cls = "FileNotFoundException"; file = true; if (p) snprintf(m, sizeof m, "Could not find file '%s'.", p); else snprintf(m, sizeof m, "Unable to find the specified file."); break;
+    case 3: cls = "DirectoryNotFoundException"; if (p) snprintf(m, sizeof m, "Could not find a part of the path '%s'.", p); else snprintf(m, sizeof m, "Could not find a part of the path."); break;
+    case 5: ns = "System"; cls = "UnauthorizedAccessException"; if (p) snprintf(m, sizeof m, "Access to the path '%s' is denied.", p); else snprintf(m, sizeof m, "Access to the path is denied."); break;
+    case 206: cls = "PathTooLongException"; snprintf(m, sizeof m, "The specified path, file name, or both are too long. The fully qualified file name must be less than 260 characters, and the directory name must be less than 248 characters."); break;
+    case 15: cls = "DriveNotFoundException"; snprintf(m, sizeof m, "Could not find the drive '%s'. The drive might not be ready or might not be mapped.", p ? p : ""); break;
+    case 995: ns = "System"; cls = "OperationCanceledException"; snprintf(m, sizeof m, "The operation was canceled."); break;
+    case 32: if (p) snprintf(m, sizeof m, "The process cannot access the file '%s' because it is being used by another process.", p); else snprintf(m, sizeof m, "The process cannot access the file because it is being used by another process."); break;
+    case 80: if (p) snprintf(m, sizeof m, "The file '%s' already exists.", p); break;
+    case 183: if (p) snprintf(m, sizeof m, "Cannot create \"%s\" because a file or directory with the same name already exists.", p); break;
+    }
+    if (!m[0]) { u16 b[512]; const i32 n = (i32)K32(FormatMessageW, 0x3200, 0, (u64)e, 0, (u64)b, 512, 0); if (n > 0) w2a(b, n, m, sizeof m); else snprintf(m, sizeof m, "Unknown error \"%d\".", (i32)e); }
+    free(p); Object *volatile o = clr_exc_new(t, ns, cls, m); static u32 hr; if (!hr) hr = fld_off(o->cls, "_HResult"); if (!strcmp(cls, "IOException")) FLD(o, hr, i32) = (i32)(e & 0xffff0000u ? e : 0x80070000u | e);
+    if (file && ps) FLD(o, fld_off(o->cls, "<FileName>k__BackingField"), String *) = A(String *, 1);
+    RET(Object *, o);
+}
+IC(df_check) { // zlib báo lỗi: .NET ném InvalidDataException, Mono ném IOException
+    Object *o = A(Object *, 0); const i32 e = A(i32, 1); if (e >= 0) return; Object **le = &FLD(o, fld_off(o->cls, "last_error"), Object *), *x = *le; *le = NULL; if (x) clr_throw(t, x);
+    if (e == -3 || e == -5) { Class *c = image_find(o->cls->im, "System.IO", "InvalidDataException"); cls_ready(c); Object *volatile v = obj_new(t, c); Object *volatile m = &str_utf8(t, "Found invalid data while decoding.")->o; clr_invoke(t, cls_method(c, ".ctor", 1), (u64[]){ (u64)v, (u64)m }, NULL); clr_throw(t, v); }
+    char *w = str_c(A(String *, 2)), b[200]; snprintf(b, sizeof b, "%s %s", e == -2 ? "Internal error" : e == -4 ? "Not enough memory" : e == -6 ? "Invalid version" : e == -10 ? "Invalid argument(s)" : e == -11 ? "IO error" : "Unknown error", w ? w : ""); free(w); clr_throw_new(t, "System.IO", "IOException", "%s", b);
+}
 IC(cu_current) { u16 b[90]; const i32 n = (i32)K32(GetUserDefaultLocaleName, (u64)b, 85); RET(String *, str_u16(t, b, n > 0 ? n - 1 : 0)); }
 static Array *str_arr(ClrThread *t, const u16 *name, const u32 *ids, int n) { Array *volatile a = arr_new(t, K.a_string, n); for (int i = 0; i < n; i++) { String *s = ls(t, name, ids[i]); ARR(a, String *)[i] = s; } return a; }
 static Array *formats(ClrThread *t, const u16 *n, u32 id, const char *const *more) { // mẫu mặc định đứng đầu
@@ -147,6 +170,6 @@ IC(nrm_is) { String *s = A(String *, 0); RET(i32, (u32)K32(IsNormalizedString, A
 const IcEnt ic_globe[] = {
     { "System.Text.Normalization::load_normalization_resource", io_nop },
     { "System.Globalization.CultureInfo::construct_internal_locale_from_name", cu_name }, { "System.Globalization.CultureInfo::construct_internal_locale_from_lcid", cu_lcid }, { "System.Globalization.CultureInfo::get_current_locale_name", cu_current }, { "System.Globalization.CultureInfo::internal_get_cultures", cu_list }, { "System.Globalization.CultureData::fill_culture_data", cd_fill }, { "System.Globalization.CultureData::fill_number_data", num_fill }, { "System.Globalization.CalendarData::fill_calendar_data", cal_fill }, { "System.Globalization.RegionInfo::construct_internal_region_from_name", rg_name }, { "System.Globalization.CompareInfo::internal_compare_icall", cmp_icall },
-    { "+System.ComponentModel.Win32Exception::GetErrorMessage", w32_msg }, { "+System.Globalization.CompareInfo::internal_compare_switch", cmp_switch }, { "+System.Globalization.CompareInfo::internal_index_switch", idx_switch }, { "+System.Text.Normalization::Normalize(System.String,System.Text.NormalizationForm)", nrm_do }, { "+System.Text.Normalization::IsNormalized(System.String,System.Text.NormalizationForm)", nrm_is }, { "+System.Text.Normalization::Normalize(System.String,System.Int32)", nrm_doi }, { "+System.Text.Normalization::IsNormalized(System.String,System.Int32)", nrm_isi },
+    { "+System.ComponentModel.Win32Exception::GetErrorMessage", w32_msg }, { "+System.IO.Win32Marshal::GetExceptionForWin32Error(System.Int32,System.String)", wm_exc }, { "+System.IO.Compression.DeflateStreamNative::CheckResult", df_check }, { "+System.Globalization.CompareInfo::internal_compare_switch", cmp_switch }, { "+System.Globalization.CompareInfo::internal_index_switch", idx_switch }, { "+System.Text.Normalization::Normalize(System.String,System.Text.NormalizationForm)", nrm_do }, { "+System.Text.Normalization::IsNormalized(System.String,System.Text.NormalizationForm)", nrm_is }, { "+System.Text.Normalization::Normalize(System.String,System.Int32)", nrm_doi }, { "+System.Text.Normalization::IsNormalized(System.String,System.Int32)", nrm_isi },
     { NULL, NULL } };
 const IcEnt ic_marshal[] = { { NULL, NULL } };

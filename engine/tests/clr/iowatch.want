@@ -1,0 +1,24 @@
+True
+False Created cho.txt
+Created a.txt <w>\a.txt
+Created muc\c.txt <w>\muc\c.txt
+Renamed a.txt>het.txt <w>\a.txt
+Deleted het.txt
+khong rong: IOException: The directory is not empty./ 80070091
+cwd: DirectoryNotFoundException: Could not find a part of the path '<d>\iowatch_tmp\q'. 80070003
+mode: ArgumentException: Combining FileMode: Truncate with FileAccess: Read is invalid. 80070057
+thu muc trung: IOException: Cannot create "<d>\iowatch_tmp\b.dat" because a file or directory with the same name already exists. 800700B7
+chuyen trung: IOException: Cannot create a file when that file already exists./ 800700B7
+InvalidDataException
+InvalidDataException
+00112233-4455-6677-8899-aabbccddeeff 6 chep: FileNotFoundException: Could not find file '<d>\khong_co_n1'. 80070002
+80070002
+UnauthorizedAccessException: Access is denied. (Exception from HRESULT: 0x80070005 (E_ACCESSDENIED)) 80070005
+ArgumentException: The parameter is incorrect. (Exception from HRESULT: 0x80070057 (E_INVALIDARG)) 80070057
+COMException: Unspecified error (Exception from HRESULT: 0x80004005 (E_FAIL)) 80004005
+FileNotFoundException: The system cannot find the file specified. (Exception from HRESULT: 0x80070002) 80070002
+InvalidOperationException:  80131509
+COMException: Exception from HRESULT: 0x88880001 88880001
+True
+loi loi loi ghim ghim ghim ghim ghim ghim 
+#thoát 0

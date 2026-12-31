@@ -729,9 +729,12 @@ static const char *net_text(const u16 *q, u32 n) {
         { "Cannot create a file that already exist.", "Cannot create a file when that file already exists.\r\n" },
         { "Source and destination are not on the same device", "The system cannot move the file to a different disk drive.\r\n" },
         { "Invalid handle to path \"{0}\"", "The handle is invalid.\r\n" }, { "Write fault on path {0}", "The system cannot write to the specified device.\r\n" },
+        { "Cannot create a file when that file already exists", "Cannot create a file when that file already exists.\r\n" }, { "Directory \"", "Could not find a part of the path '" }, { "\" not found.", "'." },
+        { "Combining FileMode: {0} with FileAccess: {1} is invalid.", "Combining FileMode: {1} with FileAccess: {0} is invalid." }, // Mono truyền hai tham số ngược nhau
+        { "Cannot create '{0}' because a file or directory with the same name already exists.", "Cannot create \"{0}\" because a file or directory with the same name already exists." },
         { "Too many open files", "The system cannot open the file.\r\n" }, { "Path is empty", "Empty path name is not legal." }, { "Name has invalid chars", "Illegal characters in path." },
     };
-    if (n < 13 || n > 100) return NULL;
+    if (n < 11 || n > 100) return NULL;
     for (size_t i = 0; i < sizeof map / sizeof *map; i++) { const char *a = map[i][0]; u32 k = 0; while (k < n && a[k] && q[k] == (u8)a[k]) k++; if (k == n && !a[k]) return map[i][1]; }
     return NULL;
 }

@@ -139,14 +139,14 @@ static void pinvoke_go(ClrThread *t, Method *m, Plan *pl, u8 *a, void *r, u64 se
         for (int i = 0; i < pl->np; i++) { const MKind *k = &pl->p[i]; const u64 raw = ((u64 *)a)[i]; v[i] = k->k == MK_RAW && k->size < 8 ? (k->c->st == S_I4 ? (u64)(i64)(i32)raw : raw & 0xffffffff) : raw; if (i < 4 && k->k != MK_RAW) { c->x[i].q[0] = raw; c->x[i].q[1] = 0; if (k->k == MK_F4) c->x[i].q[0] &= 0xffffffff; } }
         n = pl->np;
         if (pl->set_err) set_err(c, 0);
-        const u64 x = call_native(t, fn, n, v, pl->set_err);
+        const u64 x = call_native(t, fn, n, v, pl->set_err); if (pl->set_err) t->pinv_err = t->last_err;
         switch (pl->ret.k) { case MK_VOID: break; case MK_F4: RET(float, c->x[0].f[0]); break; case MK_F8: RET(double, c->x[0].g[0]); break; case MK_BOOL4: RET(i32, (u32)x != 0); break; default: RET(u64, x); }
         return;
     }
     struct { u8 *buf; u64 h; } tmp[64]; memset(tmp, 0, sizeof *tmp * pl->np); Object *volatile addref[64]; int nadd = 0; u8 *q = a;
     const bool retptr = pl->ret.k == MK_VT && !(pl->ret.size == 1 || pl->ret.size == 2 || pl->ret.size == 4 || pl->ret.size == 8);
     if (self_) v[n++] = self_;
-    if (retptr) { rb = pl->ret.size > sizeof rbuf ? calloc(1, pl->ret.size) : (u8 *)rbuf; v[n++] = (u64)rb; }
+    if (retptr) { rb = pl->ret.size > sizeof rbuf ? calloc(1, pl->ret.size) : (u8 *)rbuf; if (!pl->hresult) v[n++] = (u64)rb; }
     for (int i = 0; i < pl->np; i++) {
         const MKind *k = &pl->p[i]; u64 x = 0; const u32 slot = k->k == MK_VT || (k->k == MK_HANDLE && k->c == K.handleref) || k->k == MK_DATE ? (k->c->vsize + 7) & ~7u : 8;
         switch (k->k) {
@@ -174,9 +174,9 @@ static void pinvoke_go(ClrThread *t, Method *m, Plan *pl, u8 *a, void *r, u64 se
         }
         const int rk = reg_kind(k); if (n < 4 && rk) { c->x[n].q[0] = x; c->x[n].q[1] = 0; } v[n++] = x; q += slot;
     }
-    u64 hrv = 0, hvar[3] = { 0 }; if (pl->hresult && pl->ret.k != MK_VOID) v[n++] = pl->ret.k == MK_VARIANT ? (u64)hvar : (u64)&hrv;
+    u64 hrv = 0, hvar[3] = { 0 }; if (pl->hresult && pl->ret.k != MK_VOID) v[n++] = pl->ret.k == MK_VARIANT ? (u64)hvar : retptr ? (u64)rb : (u64)&hrv; // PreserveSig = false: kết quả là tham số ra cuối cùng
     if (pl->set_err) set_err(c, 0);
-    const u64 x = call_native(t, fn, n, v, pl->set_err); const V128 fx = c->x[0]; const u32 keep = t->last_err; q = a;
+    const u64 x = call_native(t, fn, n, v, pl->set_err); V128 fx = c->x[0]; const u32 keep = t->last_err; if (pl->set_err) t->pinv_err = keep; q = a;
     for (int i = 0; i < pl->np; i++) {
         const MKind *k = &pl->p[i]; const u32 slot = k->k == MK_VT || (k->k == MK_HANDLE && k->c == K.handleref) || k->k == MK_DATE ? (k->c->vsize + 7) & ~7u : 8;
         switch (k->k) {
@@ -196,7 +196,7 @@ static void pinvoke_go(ClrThread *t, Method *m, Plan *pl, u8 *a, void *r, u64 se
         free(tmp[i].buf); q += slot;
     }
     while (nadd) { Object *o = addref[--nadd]; if (cls_is(o->cls, K.safehandle)) clr_invoke(t, cls_method(K.safehandle, "DangerousRelease", 0), (u64[]){ (u64)o }, NULL); }
-    u64 rv = x; if (pl->hresult) { if ((i32)x < 0) { Object *e = NULL; clr_invoke(t, cls_method(cls_get("System.Runtime.InteropServices", "Marshal"), "GetExceptionForHR", 1), (u64[]){ (u32)x }, &e); if (e) clr_throw(t, e); } rv = hrv; }
+    u64 rv = x; if (pl->hresult) { if ((i32)x < 0) { Object *e = NULL; clr_invoke(t, cls_method(cls_get("System.Runtime.InteropServices", "Marshal"), "GetExceptionForHR", 1), (u64[]){ (u32)x }, &e); if (e) clr_throw(t, e); } rv = hrv; fx.q[0] = hrv; }
     const MKind *k = &pl->ret;
     switch (k->k) {
     case MK_CUSTOM: { u64 o = rv ? custom_call(t, k->cm, "MarshalNativeToManaged", rv) : 0; Object *volatile keep_ = (Object *)o; if (rv) custom_call(t, k->cm, "CleanUpNativeData", rv); RET(Object *, keep_); break; }
@@ -392,7 +392,7 @@ IC(ma_rehg) { const u64 p = A(u64, 0) ? WIN("kernel32", LocalReAlloc, A(u64, 0),
 IC(ma_cpout) { Array *s = A(Array *, 0); const i32 i = A(i32, 1), n = A(i32, 3); u8 *d = A(u8 *, 2); if (!s) throw_argnull(t, "source"); if (!d) throw_argnull(t, "destination"); if (i < 0 || n < 0 || (i64)i + n > s->len) clr_throw_new(t, "System", "ArgumentOutOfRangeException", "Requested range extends past the end of the array."); const u32 z = s->o.cls->elem->vsize; memcpy(d, s->data + (u64)i * z, (u64)n * z); }
 IC(ma_cpin) { u8 *s = A(u8 *, 0); const i32 i = A(i32, 1), n = A(i32, 3); Array *d = A(Array *, 2); if (!d) throw_argnull(t, "destination"); if (!s) throw_argnull(t, "source"); if (i < 0 || n < 0 || (i64)i + n > d->len) clr_throw_new(t, "System", "ArgumentOutOfRangeException", "Requested range extends past the end of the array."); const u32 z = d->o.cls->elem->vsize; memcpy(d->data + (u64)i * z, s, (u64)n * z); }
 IC(ma_destroy) { marsh_free(t, TY(1), A(u8 *, 0)); } IC(ma_bstrfree) { if (A(u64, 0)) WIN("oleaut32", SysFreeString, A(u64, 0)); }
-IC(ma_lasterr) { RET(u32, t->last_err); } IC(ma_setlast) { t->last_err = A(u32, 0); set_err(t->cpu, t->last_err); }
+IC(ma_lasterr) { RET(u32, t->pinv_err); } IC(ma_setlast) { t->pinv_err = t->last_err = A(u32, 0); set_err(t->cpu, t->last_err); }
 IC(ma_offset) { Class *c = TY(0); char *n = str_c(A(String *, 1)); Layout *l = layout(c); i64 at = -1; Class *ch[32]; int nc = 0; for (Class *q = c; q && q != K.object && q != K.valuetype && nc < 32; q = q->parent) ch[nc++] = q; u32 i = 0; while (nc--) for (u32 k = 0; k < ch[nc]->nfields; k++) { const Field *f = &ch[nc]->fields[k]; if (f->flags & F_STATIC) continue; if (!strcmp(f->name, n) && (!nc || (f->flags & 7) != 1)) at = l->f[i].noff; i++; } free(n); if (at < 0) { Object *volatile m = &str_utf8(t, "Field passed in is not a marshaled member of the type.")->o; Class *ac = cls_get("System", "ArgumentException"); Object *volatile e = obj_new(t, ac); Object *volatile p2 = &str_utf8(t, "fieldName")->o; cls_members(ac); for (u32 k = 0; k < ac->nmethods; k++) { Method *q = &ac->methods[k]; mth_sig(q); if (!strcmp(q->name, ".ctor") && q->nparams == 2 && q->params[0] == K.string && q->params[1] == K.string) clr_invoke(t, q, (u64[]){ (u64)e, (u64)m, (u64)p2 }, NULL); } clr_throw(t, e); } RET(i64, at); }
 IC(ma_p2ansi) { const char *p = A(char *, 0); RET(String *, str_utf8(t, p)); } IC(ma_p2ansin) { const char *p = A(char *, 0); if (!p) throw_argnull(t, "ptr"); RET(String *, str_utf8n(t, p, A(i32, 1))); }
 IC(ma_p2uni) { const u16 *p = A(u16 *, 0); RET(String *, p ? str_u16(t, p, (i32)wlen(p)) : NULL); } IC(ma_p2unin) { const u16 *p = A(u16 *, 0); if (!p) throw_argnull(t, "ptr"); RET(String *, str_u16(t, p, A(i32, 1))); } IC(ma_p2bstr) { const u64 p = A(u64, 0); if (!p) throw_argnull(t, "ptr"); RET(String *, str_u16(t, (u16 *)p, (i32)(*(u32 *)(p - 4) / 2))); }
@@ -409,7 +409,29 @@ IC(ma_false) { RET(i32, 0); } IC(ma_nop) {} IC(ma_addref) { const u64 p = A(u64,
 IC(ss_utf8) { String *s = *A(String **, 0); if (!s) { RET(u64, 0); return; } RET(char *, str_c(s)); } IC(ss_free) { free(A(void *, 0)); }
 IC(ma_slot) { Method *m = FLD(A(Object *, 0), fld_off(K.rmethod, "mhandle"), Method *); cls_members(m->cls); RET(i32, (i32)itf_slot(m->cls, m)); }
 #define MA(n) "System.Runtime.InteropServices.Marshal::" n
+IC(ma_hrexc) { // Marshal.ConvertHrToException: loại và câu theo .NET Framework
+    static const struct { u32 hr; const char *ns, *n; } map[] = {
+#define S_(h, n) { h, "System", #n "Exception" }
+        S_(0x80131014, AppDomainUnloaded), S_(0x80131600, Application), S_(0x80070057, Argument), S_(0x80131502, ArgumentOutOfRange), S_(0x80070216, Arithmetic), S_(0x80131503, ArrayTypeMismatch), S_(0x8007000B, BadImageFormat), S_(11, BadImageFormat), S_(0x80131504, ContextMarshal),
+        S_(0x80020012, DivideByZero), S_(0x80131529, DuplicateWaitObject), { 0x80131500, "System", "Exception" }, S_(0x80131506, ExecutionEngine), S_(0x80131507, FieldAccess), S_(0x80131537, Format), S_(0x80131508, IndexOutOfRange), S_(0x80004002, InvalidCast), S_(0x80131509, InvalidOperation),
+        S_(0x8013151A, MemberAccess), S_(0x80131510, MethodAccess), S_(0x80131511, MissingField), S_(0x80131512, MissingMember), S_(0x80131513, MissingMethod), S_(0x80131514, MulticastNotSupported), S_(0x80131528, NotFiniteNumber), S_(0x80004001, NotImplemented), S_(0x80131515, NotSupported), S_(0x80004003, NullReference),
+        S_(0x8007000E, OutOfMemory), S_(0x80131516, Overflow), S_(0x80131517, Rank), S_(0x800703E9, StackOverflow), S_(0x3E9, StackOverflow), { 0x80131501, "System", "SystemException" }, S_(0x80131522, TypeLoad), S_(0x80070005, UnauthorizedAccess), S_(0x80131505, Timeout),
+#undef S_
+        { 0x80070002, "System.IO", "FileNotFoundException" }, { 2, "System.IO", "FileNotFoundException" }, { 0x80070003, "System.IO", "DirectoryNotFoundException" }, { 3, "System.IO", "DirectoryNotFoundException" }, { 0x80070026, "System.IO", "EndOfStreamException" }, { 0x80131620, "System.IO", "IOException" }, { 0x800700CE, "System.IO", "PathTooLongException" }, { 0xCE, "System.IO", "PathTooLongException" },
+        { 0x80131527, "System.Runtime.InteropServices", "InvalidComObjectException" }, { 0x80131531, "System.Runtime.InteropServices", "InvalidOleVariantTypeException" }, { 0x80131533, "System.Runtime.InteropServices", "SafeArrayTypeMismatchException" }, { 0x80131538, "System.Runtime.InteropServices", "SafeArrayRankMismatchException" }, { 0x80131535, "System.Runtime.InteropServices", "MarshalDirectiveException" },
+        { 0x80131532, "System.Resources", "MissingManifestResourceException" }, { 0x80131601, "System.Reflection", "InvalidFilterCriteriaException" }, { 0x80131603, "System.Reflection", "TargetException" }, { 0x8002000E, "System.Reflection", "TargetParameterCountException" },
+        { 0x8013150B, "System.Runtime.Remoting", "RemotingException" }, { 0x8013150A, "System.Security", "SecurityException" }, { 0x8013150D, "System.Security", "VerificationException" }, { 0x8013150C, "System.Runtime.Serialization", "SerializationException" }, { 0x80090020, "System.Security.Cryptography", "CryptographicException" },
+        { 0x80131518, "System.Threading", "SynchronizationLockException" }, { 0x80131519, "System.Threading", "ThreadInterruptedException" }, { 0x80131520, "System.Threading", "ThreadStateException" },
+    };
+    static const struct { u32 hr; const char *n; } sym[] = { { 0x80004005, "E_FAIL" }, { 0x80070005, "E_ACCESSDENIED" }, { 0x80070057, "E_INVALIDARG" }, { 0x80070006, "E_HANDLE" }, { 0x8007000E, "E_OUTOFMEMORY" }, { 0x80004001, "E_NOTIMPL" }, { 0x80004002, "E_NOINTERFACE" }, { 0x80004003, "E_POINTER" }, { 0x80004004, "E_ABORT" }, { 0x8000FFFF, "E_UNEXPECTED" }, { 0x800401F3, "CO_E_CLASSSTRING" }, { 0x80040154, "REGDB_E_CLASSNOTREG" } };
+    const u32 hr = A(u32, 0); size_t k = 0; while (k < sizeof map / sizeof *map && map[k].hr != hr) k++; const bool known = k < sizeof map / sizeof *map; if (!known && !(hr >> 31)) { RET(Object *, NULL); return; }
+    u16 w[512]; i32 n = (i32)WIN("kernel32", FormatMessageW, 0x3200, 0, (u64)hr, 0, (u64)w, 512, 0); while (n > 0 && w[n - 1] <= 32) n--; const char *nm = NULL; for (size_t i = 0; i < sizeof sym / sizeof *sym; i++) if (sym[i].hr == hr) nm = sym[i].n;
+    char b[1700]; size_t at = 0; if (n > 0) { w2a(w, n, b, sizeof b); at = strlen(b); at += (size_t)snprintf(b + at, sizeof b - at, " ("); } at += (size_t)snprintf(b + at, sizeof b - at, "Exception from HRESULT: 0x%08X", hr); if (nm) at += (size_t)snprintf(b + at, sizeof b - at, " (%s)", nm); if (n > 0) snprintf(b + at, sizeof b - at, ")");
+    Object *volatile o = clr_exc_new(t, known ? map[k].ns : "System.Runtime.InteropServices", known ? map[k].n : "COMException", n > 0 || !known ? b : NULL); FLD(o, K.x_hr, u32) = hr; RET(Object *, o);
+}
+IC(ma_hrlast) { const u32 e = t->pinv_err; RET(u32, e & 0x80000000u ? e : 0x80070000u | (e & 0xffff)); }
 const IcEnt ic_native[] = {
+    { "+System.Runtime.InteropServices.Marshal::GetHRForLastWin32Error", ma_hrlast }, { "+System.Runtime.InteropServices.Marshal::ConvertHrToException", ma_hrexc },
     { MA("GetComSlotForMethodInfoInternal"), ma_slot }, { MA("AllocCoTaskMem"), ma_cota }, { MA("AllocCoTaskMemSize"), ma_cotas }, { MA("AllocHGlobal"), ma_hg }, { MA("FreeHGlobal"), ma_hgfree }, { MA("FreeCoTaskMem"), ma_cofree }, { MA("ReAllocHGlobal"), ma_rehg }, { MA("ReAllocCoTaskMem"), ma_reco }, { MA("copy_to_unmanaged_fixed"), ma_cpout }, { MA("copy_from_unmanaged_fixed"), ma_cpin }, { MA("DestroyStructure"), ma_destroy }, { MA("FreeBSTR"), ma_bstrfree }, { MA("GetLastWin32Error"), ma_lasterr }, { MA("SetLastWin32Error"), ma_setlast }, { MA("OffsetOf"), ma_offset },
     { MA("PtrToStringAnsi(System.IntPtr)"), ma_p2ansi }, { MA("PtrToStringAnsi(System.IntPtr,System.Int32)"), ma_p2ansin }, { MA("PtrToStringUTF8(System.IntPtr)"), ma_p2ansi }, { MA("PtrToStringUTF8(System.IntPtr,System.Int32)"), ma_p2ansin }, { MA("PtrToStringUni(System.IntPtr)"), ma_p2uni }, { MA("PtrToStringUni(System.IntPtr,System.Int32)"), ma_p2unin }, { MA("PtrToStringBSTR"), ma_p2bstr }, { MA("PtrToStructure(System.IntPtr,System.Object)"), ma_p2s }, { MA("PtrToStructure(System.IntPtr,System.Type)"), ma_p2st }, { MA("StructureToPtr"), ma_s2p }, { MA("SizeOf"), ma_sizeof },
     { MA("StringToHGlobalAnsi"), ma_s2hga }, { MA("StringToHGlobalUni"), ma_s2hgu }, { MA("BufferToBSTR"), ma_bstr }, { MA("UnsafeAddrOfPinnedArrayElement"), ma_elem }, { MA("GetDelegateForFunctionPointerInternal"), ma_dlgfrom }, { MA("GetFunctionPointerForDelegateInternal"), ma_dlgto }, { MA("IsComObject"), cm_is }, { "+" MA("GetObjectForIUnknown"), cm_from }, { "+" MA("GetTypedObjectForIUnknown"), cm_from }, { "+" MA("GetUniqueObjectForIUnknown"), cm_from }, { "+" MA("GetIUnknownForObject(System.Object)"), cm_unk }, { "+" MA("GetComInterfaceForObject(System.Object,System.Type)"), cm_itf }, { "+" MA("ReleaseComObject"), cm_rel }, { "+" MA("FinalReleaseComObject"), cm_final }, { MA("GetIUnknownForObjectInternal"), cm_unk }, { MA("GetCCW"), cm_itf }, { MA("GetObjectForCCW"), cm_from }, { "System.__ComObject::ReleaseInterfaces", cm_drop }, { "System.__ComObject::CreateRCW", cm_rcw }, { MA("Prelink"), ma_nop }, { MA("PrelinkAll"), ma_nop }, { MA("AddRefInternal"), ma_addref }, { MA("ReleaseInternal"), ma_release }, { MA("QueryInterfaceInternal"), ma_qi },

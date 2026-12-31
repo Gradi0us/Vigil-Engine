@@ -363,7 +363,9 @@ IC(gc_waitfin) { gc_leave(t); pthread_mutex_lock(&fin_m); struct timespec s; clo
 IC(gc_supp) { Object *o = A(Object *, 0); if (o && o->cls->has_final) gc_unfinalizable(o); }
 IC(gc_rereg) { Object *o = A(Object *, 0); if (o && o->cls->has_final) gc_finalizable(o); }
 IC(gh_target) { RET(Object *, gch_get(A(u64, 0))); }
-IC(gh_new) { Object *o = A(Object *, 0); const u64 h = A(u64, 1); const i32 k = A(i32, 2); if (h && k == -1) { gch_set(h, o); RET(u64, h); return; } RET(u64, gch_new(o, k < 0 ? 2 : k)); }
+IC(gh_new) { Object *o = A(Object *, 0); const u64 h = A(u64, 1); const i32 k = A(i32, 2);
+    if (k == 3 && o && (o->cls->kind == K_SZARRAY || o->cls->kind == K_MDARRAY)) { const Class *e = o->cls->elem; if (e->has_refs || (!e->is_vt && e->kind != K_PTR)) clr_throw_new(t, "System", "ArgumentException", "Object contains non-primitive or non-blittable data."); }
+    if (h && k == -1) { gch_set(h, o); RET(u64, h); return; } RET(u64, gch_new(o, k < 0 ? 2 : k)); }
 IC(gh_free) { gch_free(A(u64, 0)); }
 IC(gh_addr) { extern int gch_kind(u64 h); if (gch_kind(A(u64, 0)) != 3) { RET(i64, -2); return; } Object *o = gch_get(A(u64, 0)); u8 *p = NULL; if (o) p = o->cls == K.string ? (u8 *)((String *)o)->ch : o->cls->kind == K_SZARRAY || o->cls->kind == K_MDARRAY ? ((Array *)o)->data : (u8 *)o + OBJ_HDR; RET(u8 *, p); }
 
@@ -506,6 +508,50 @@ static void tp_kick(void) { // giữ tp_m; nhả ra khi về
 }
 void tp_run(void (*fn)(ClrThread *, void *), void *arg); void tp_run(void (*fn)(ClrThread *, void *), void *arg) { TpJob *j = calloc(1, sizeof *j); j->fn = fn; j->arg = arg; pthread_mutex_lock(&tp_m); *tp_tail = j; tp_tail = &j->next; tp_kick(); }
 static void tp_dom_job(ClrThread *t, void *arg) { static Method *cb; if (!cb) cb = cls_method(cls_get("System.Threading", "_ThreadPoolWaitCallback"), "PerformWaitCallback", 0); Dom *d = arg; if (d->dead) return; t->dom = d; u64 v = 0; Object *e = clr_invoke_catch(t, cb, NULL, &v); if (e && !tp_quiet(e)) clr_unhandled(t, e); atomic_store(&t->aborting, 0); t->dom = NULL; }
+// ---- FileSystemWatcher: Mono chỉ quét thư mục mỗi 0,75 giây và đưa cả đường dẫn vào Name. Ở đây dùng ReadDirectoryChangesW như .NET ----
+static Image *fw_class_im(Object *o) { Class *c = o->cls; while (c->parent && strcmp(c->name, "FileSystemWatcher")) c = c->parent; return c->im; }
+typedef struct Watch { struct Watch *next; u64 obj, dir, stop, ready; } Watch; static Watch *fw_list; static pthread_mutex_t fw_m = PTHREAD_MUTEX_INITIALIZER;
+static Object *fw_make(ClrThread *t, Image *im, const char *cls, int n, const u64 *a) { // a[0] để trống cho this
+    Class *c = image_find(im, "System.IO", cls); cls_ready(c); Object *volatile o = obj_new(t, c); u64 v[6] = { (u64)o }; memcpy(v + 1, a, 8 * (size_t)n); return clr_invoke_catch(t, cls_method(c, ".ctor", n), v, NULL) ? NULL : o;
+}
+static void fw_event(ClrThread *t, Object *volatile o, const char *fn, Object *volatile ev) { if (!ev) return; Class *c = image_find(fw_class_im(o), "System.IO", "FileSystemWatcher"); Object *x = clr_invoke_catch(t, cls_method(c, fn, 1), (u64[]){ (u64)o, (u64)ev }, NULL); if (x && !tp_quiet(x)) clr_unhandled(t, x); }
+static bool fw_match(ClrThread *t, Object *volatile o, Class *c, String *name) {
+    i32 k = name->len; while (k > 0 && name->ch[k - 1] != '\\') k--; Object *volatile leaf = &str_u16(t, name->ch + k, name->len - k)->o; u64 p = 0, r = 0;
+    if (clr_invoke_catch(t, cls_method(c, "get_Pattern", 0), (u64[]){ (u64)o }, &p) || !p) return true;
+    return !clr_invoke_catch(t, cls_method(((Object *)p)->cls, "IsMatch", 2), (u64[]){ p, (u64)leaf, 1 }, &r) && (r & 0xff);
+}
+static void fw_loop(void *arg) {
+    Watch *w = arg; ClrThread *t = clr_attach(&self->cpu); com_enter(t); Object *volatile o = gch_get(w->obj); Image *im = fw_class_im(o); Class *c = image_find(im, "System.IO", "FileSystemWatcher");
+    Object *volatile old = NULL; bool oldhit = false; const u32 size = (u32)FLD(o, fld_off(c, "internalBufferSize"), i32); u8 *buf = malloc(size); bool first = true;
+    for (;;) {
+        struct { u64 st, n, off, ev; } ov = { .ev = WIN("kernel32", CreateEventW, 0, 1, 0, 0) }; u32 got = 0; const u32 sub = FLD(o, fld_off(c, "includeSubdirectories"), u8), flt = FLD(o, fld_off(c, "notifyFilter"), u32);
+        const bool ok = (u32)WIN("kernel32", ReadDirectoryChangesW, w->dir, (u64)buf, size, sub, flt, 0, (u64)&ov, 0) != 0; if (first) { WIN("kernel32", SetEvent, w->ready); first = false; }
+        u64 hs[2] = { w->stop, ov.ev }; const u32 r = ok ? (u32)WIN("kernel32", WaitForMultipleObjects, 2, (u64)hs, 0, 0xffffffffu) : 0;
+        if (ok && r != 1) WIN("kernel32", CancelIoEx, w->dir, (u64)&ov);
+        const bool done = ok && (u32)WIN("kernel32", GetOverlappedResult, w->dir, (u64)&ov, (u64)&got, 1) != 0; WIN("kernel32", CloseHandle, ov.ev); if (r != 1) break;
+        if (!done) continue;
+        if (!got) { Object *volatile m = &str_utf8(t, "Too many changes at once in directory.")->o; Object *volatile x = fw_make(t, im, "InternalBufferOverflowException", 1, (u64[]){ (u64)m }); fw_event(t, o, "OnError", fw_make(t, im, "ErrorEventArgs", 1, (u64[]){ (u64)x })); continue; }
+        for (u8 *p = buf;;) {
+            const u32 next = *(u32 *)p, act = *(u32 *)(p + 4), nb = *(u32 *)(p + 8); Object *volatile name = &str_u16(t, (u16 *)(p + 12), (i32)(nb / 2))->o; const bool hit = fw_match(t, o, c, (String *)name); String *dir = FLD(o, fld_off(c, "path"), String *);
+            if (FLD(o, fld_off(c, "waiting"), u8)) { if (hit) clr_invoke_catch(t, cls_method(image_find(im, "System.IO", "DefaultWatcher"), "DispatchEvents", 3), (u64[]){ (u64)o, act, (u64)name }, NULL); } // WaitForChanged
+            if (act == 4) { old = name; oldhit = hit; }
+            else if (act == 5) { if (hit || oldhit) fw_event(t, o, "OnRenamed", fw_make(t, im, "RenamedEventArgs", 4, (u64[]){ 8, (u64)dir, (u64)name, (u64)old })); old = NULL; oldhit = false; }
+            else if (hit && act >= 1 && act <= 3) { static const char *const fn[] = { "OnCreated", "OnDeleted", "OnChanged" }; static const u8 ty[] = { 1, 2, 4 }; fw_event(t, o, fn[act - 1], fw_make(t, im, "FileSystemEventArgs", 3, (u64[]){ ty[act - 1], (u64)dir, (u64)name })); }
+            if (!next) break; p += next;
+        }
+    }
+    WIN("kernel32", CloseHandle, w->dir); WIN("kernel32", CloseHandle, w->stop); WIN("kernel32", CloseHandle, w->ready); gch_free(w->obj); free(buf); free(w); thread_free_(t);
+}
+IC(fw_start) {
+    Object *volatile o = A(Object *, 1); Class *c = image_find(fw_class_im(o), "System.IO", "FileSystemWatcher"); u64 fp = 0; Object *x = clr_invoke_catch(t, cls_method(c, "get_FullPath", 0), (u64[]){ (u64)o }, &fp); if (x) clr_throw(t, x);
+    const u64 h = WIN("kernel32", CreateFileW, (u64)((String *)fp)->ch, 1, 7, 0, 3, 0x42000000, 0);
+    if (h == ~0ull) { char b[1000]; w2a(((String *)fp)->ch, -1, b, sizeof b); clr_throw_new(t, "System.IO", "FileNotFoundException", "Error reading the %s directory.", b); }
+    Watch *w = calloc(1, sizeof *w); w->dir = h; w->stop = WIN("kernel32", CreateEventW, 0, 1, 0, 0); w->ready = WIN("kernel32", CreateEventW, 0, 1, 0, 0); w->obj = gch_new(o, 2); u64 rd = 0; WIN("kernel32", DuplicateHandle, ~0ull, w->ready, ~0ull, (u64)&rd, 0, 0, 2);
+    pthread_mutex_lock(&fw_m); w->next = fw_list; fw_list = w; pthread_mutex_unlock(&fw_m);
+    if (!thread_start_host(fw_loop, w)) clr_throw_new(t, "System", "OutOfMemoryException", "Failed to create a thread."); WIN("kernel32", WaitForSingleObject, rd, 0xffffffffu); WIN("kernel32", CloseHandle, rd);
+}
+IC(fw_stop) { Object *o = A(Object *, 1); Watch *w = NULL; pthread_mutex_lock(&fw_m); for (Watch **p = &fw_list; *p; p = &(*p)->next) if (gch_get((*p)->obj) == o) { w = *p; *p = w->next; break; } const u64 ev = w ? w->stop : 0; pthread_mutex_unlock(&fw_m); if (ev) WIN("kernel32", SetEvent, ev); }
+
 IC(tp_request) { if (t->dom) { tp_run(tp_dom_job, t->dom); RET(i32, 1); return; } pthread_mutex_lock(&tp_m); tp_want++; tp_kick(); RET(i32, 1); }
 IC(tp_getmin) { *A(i32 *, 0) = tp_min; *A(i32 *, 1) = tp_iomin; } IC(tp_getmax) { *A(i32 *, 0) = tp_max; *A(i32 *, 1) = tp_iomax; }
 IC(tp_setmin) { const i32 w = A(i32, 0), i = A(i32, 1); if (w <= 0 || w > tp_max || i <= 0 || i > tp_iomax) { RET(i32, 0); return; } tp_min = w; tp_iomin = i; RET(i32, 1); }
@@ -700,6 +746,7 @@ const IcEnt ic_core[] = {
     TV("Byte", u1), TV("SByte", i1), TV("Int16", i2), TV("UInt16", u2), TV("Int32", 4), TV("UInt32", 4), TV("Single", 4), TV("Int64", 8), TV("UInt64", 8), TV("IntPtr", 8), TV("UIntPtr", 8), TV("Object", 8), TV("Double", 8), { "System.Threading.Volatile::Read", vr_8 }, { "System.Threading.Volatile::Write", vw_8 },
 #define TH(n) "System.Threading.Thread::" n
     { TH("ConstructInternalThread"), th_construct }, { TH("GetCurrentThread_icall"), th_current }, { TH("Thread_internal"), th_start }, { TH("JoinInternal"), th_join }, { TH("SleepInternal"), th_sleep }, { TH("YieldInternal"), th_yield }, { TH("InterruptInternal"), th_interrupt }, { TH("GetName_internal"), th_getname }, { TH("SetName_icall"), th_setname }, { TH("GetState"), th_getstate }, { TH("SetState"), th_setstate }, { TH("ClrState"), th_clrstate }, { TH("GetPriorityNative"), th_getprio }, { TH("SetPriorityNative"), th_setprio },
+    { "+System.IO.DefaultWatcher::StartDispatching", fw_start }, { "+System.IO.DefaultWatcher::StopDispatching", fw_stop },
     { TH("ByteArrayToRootDomain"), th_same }, { TH("ByteArrayToCurrentDomain"), th_same }, { TH("SystemMaxStackStize"), th_maxstack }, { TH("SpinWait_nop"), ic_nop }, { TH("Abort_internal"), th_abort }, { TH("ResetAbortNative"), th_reset }, { TH("GetAbortExceptionState"), th_abstate }, { TH("SuspendInternal"), th_susp }, { TH("ResumeInternal"), th_resume }, { "System.Threading.InternalThread::Thread_free_internal", ic_nop },
 #define TP(n) "System.Threading.ThreadPool::" n
     { TP("RequestWorkerThread"), tp_request }, { TP("SetMinThreadsNative"), tp_setmin }, { TP("SetMaxThreadsNative"), tp_setmax }, { TP("GetMinThreadsNative"), tp_getmin }, { TP("GetMaxThreadsNative"), tp_getmax }, { TP("GetAvailableThreadsNative"), tp_avail }, { TP("NotifyWorkItemComplete"), ic_true }, { TP("ReportThreadStatus"), ic_nop }, { TP("NotifyWorkItemProgressNative"), ic_nop }, { TP("NotifyWorkItemQueued"), tp_queued }, { TP("InitializeVMTp"), ic_nop },

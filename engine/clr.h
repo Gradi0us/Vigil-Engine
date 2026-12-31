@@ -232,7 +232,7 @@ struct ClrThread {
     ClrThread *next; bool dead;
     Object *unw_exc; Frame *unw_to; int unw_cl;
     Object *hw_exc; u32 hw_code;         // ngoại lệ phần cứng vừa ném, xem throw_hw
-    u32 last_err;                        // GetLastWin32Error
+    u32 last_err, pinv_err;              // mã lỗi của lời gọi API gần nhất; của P/Invoke có SetLastError gần nhất (Marshal.GetLastWin32Error)
     i64 allocated;
     int depth; bool background, pool, main, fg;
     pthread_cond_t cv;                   // Monitor.Wait
