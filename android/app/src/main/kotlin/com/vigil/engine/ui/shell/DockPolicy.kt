@@ -3,8 +3,8 @@ package com.vigil.engine.ui.shell
 import kotlin.math.abs
 
 internal fun dockScale(distance: Float, zoom: Float): Float {
-    val k = (1f - abs(distance) / 2.5f).coerceIn(0f, 1f)
-    return 1f + zoom * k * k * (3f - 2f*k)
+    if (abs(distance) >= 2.5f) return 1f
+    return 1f + zoom * .5f * (1f + kotlin.math.cos(distance * (Math.PI / 2.5)).toFloat())
 }
 
 internal fun hideDock(revealed: Boolean, maximized: Boolean, overlap: Boolean, autoHide: Boolean) =
@@ -71,4 +71,108 @@ internal class DockTap(private val slop: Int) {
         if (dx * dx + dy * dy > slop * slop) cancel()
         return valid
     }
+}
+
+
+/** Mẫu thời gian cùng đồng hồ uptime với Choreographer. Giữ cả các mẫu gộp trong MOVE. */
+internal class DockTrack {
+    private val times = LongArray(16)
+    private val points = FloatArray(16)
+    private var head = 0
+    private var count = 0
+    fun reset() { count = 0 }
+    fun add(t: Long, x: Float) {
+        if (count > 0 && t < times[head]) return
+        if (count == 0 || t > times[head]) {
+            head = (head + 1) and 15
+            count = minOf(16, count + 1)
+        }
+        times[head] = t
+        points[head] = x
+    }
+    fun at(t: Long): Float {
+        var i = head
+        if (t >= times[i]) return points[i]
+        for (j in 1 until count) {
+            val prev = (i - 1) and 15
+            if (times[prev] <= t) {
+                val f = (t - times[prev]).toFloat() / (times[i] - times[prev])
+                return points[prev] + (points[i] - points[prev]) * f
+            }
+            i = prev
+        }
+        return points[i]
+    }
+}
+
+/** Cộng đúng phần nở của mỗi ảnh, kể cả hai nửa ô ngoài cùng. */
+internal class DockLens(n: Int) {
+    val scale = FloatArray(n)
+    val shift = FloatArray(n)
+    var extra = 0f
+        private set
+    fun solve(centers: FloatArray, finger: Float, pitch: Int, size: Int, zoom: Float,
+              room: Float, left: Float, width: Float) {
+        var total = 0f
+        for (i in centers.indices) {
+            val k = dockScale((finger - centers[i]) / pitch, zoom)
+            val grow = size * (k - 1f)
+            shift[i] = total + grow / 2f
+            scale[i] = k
+            total += grow
+        }
+        extra = minOf(total, room)
+        // Dải đầy màn hình: để phía xa ngón tay trượt ra ngoài vùng cắt.
+        val pivot = ((finger - left) / width.coerceAtLeast(1f)).coerceIn(0f, 1f)
+        val offset = extra / 2f + (total - extra) * pivot
+        for (i in centers.indices) shift[i] -= offset
+    }
+}
+
+internal class IconPress(private val slop: Int) {
+    private val tap = DockTap(slop)
+    private var since = 0L
+    private var mouse = false
+    var moved = false
+        private set
+    var dragging = false
+        private set
+    fun down(x: Float, y: Float, time: Long, pointer: Boolean) {
+        since = time
+        mouse = pointer
+        moved = false
+        dragging = false
+        tap.down(x, y)
+    }
+    fun track(x: Float, y: Float, time: Long) {
+        if (!moved && !tap.track(x, y)) {
+            moved = true
+            dragging = mouse || time - since >= 300L
+        }
+    }
+    fun menu(time: Long) = !moved && time - since >= 300L
+}
+
+/** Chỉ game ghim mới có thể được bỏ ghim. Thùng rác luôn đi qua hộp hỏi. */
+internal enum class IconAction { RETURN, INSERT, UNPIN, CONFIRM }
+
+internal fun iconAction(accept: Boolean, inside: Boolean, trash: Boolean, pinnedSource: Boolean) = when {
+    !accept -> IconAction.RETURN
+    inside && trash -> IconAction.CONFIRM
+    inside -> IconAction.INSERT
+    pinnedSource -> IconAction.UNPIN
+    else -> IconAction.RETURN
+}
+
+internal fun insertBefore(row: MutableList<String>, key: String, before: String?) {
+    if (key == before) return
+    row.remove(key)
+    val index = row.indexOf(before)
+    row.add(if (index < 0) row.size else index, key)
+}
+
+internal fun overTrash(x: Float, center: Float, translation: Float, width: Int, wasOver: Boolean): Boolean {
+    val half = width * .5f
+    val delta = x - center
+    return if (wasOver) delta >= -half && delta <= width else abs(delta - translation) <= half
 }

@@ -4,12 +4,13 @@ import android.view.Gravity
 import android.view.View
 import android.widget.FrameLayout
 import android.widget.ImageView
+import com.vigil.engine.ui.motion.Spring
 import com.vigil.engine.DesktopActivity
 import com.vigil.engine.Program
 import com.vigil.engine.ui.kit.*
 import com.vigil.engine.ui.motion.Motion
 import com.vigil.engine.ui.motion.Springs
-import com.vigil.engine.ui.theme.Ui
+import com.vigil.engine.ui.theme.*
 
 internal class DockCell(
     a: DesktopActivity, size: Int, private val calm: Boolean,
@@ -17,19 +18,19 @@ internal class DockCell(
     active: Boolean, private val waiting: Boolean, click: () -> Unit, more: () -> List<MenuItem>
 ) : FrameLayout(a) {
     val image = ImageView(a)
-    private val swell = Motion(image, Springs.DOCK) {
-        image.scaleX = it
-        image.scaleY = it
-    }
+    var dividerAfter: View? = null
+    val gap = Spring(Springs.DOCK.response, 1f)
     private val bounce = Motion(this, Springs.DOCK) { image.translationY = -it * size * .32f }
     private val rest: () -> Unit = { bounce.to(0f) }
-    private val offset = Motion(image, Springs.DOCK) { image.translationX = it }
-    private var scale = 1f
-    private var shift = 0f
-    fun target(k: Float, dx: Float = 0f) {
-        if (calm) return
-        if (scale != k) { scale = k; swell.to(k) }
-        if (shift != dx) { shift = dx; offset.to(dx) }
+    val caption = label(a, Type.SECTION, 600).apply {
+        text = title
+        maxLines = 1
+        ellipsize = android.text.TextUtils.TruncateAt.END
+        maxWidth = px(200)
+        background = rounded(Ui.colors(a).window, Dim.MENU_R)
+        setPadding(px(9), px(5), px(9), px(5))
+        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+        alpha = 0f
     }
     init {
         interactive(title)
@@ -37,7 +38,6 @@ internal class DockCell(
         image.pivotX = size/2f
         image.pivotY = size.toFloat()
         addView(image, LayoutParams(size, size, Gravity.CENTER))
-        swell.snap(1f)
         if (active) addView(View(a).apply { background = rounded(Ui.colors(a).text) },
             LayoutParams(px(4), px(3), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { bottomMargin = px(1) })
         setOnClickListener { click() }
@@ -51,5 +51,5 @@ internal class DockCell(
         super.onAttachedToWindow()
         if (waiting && !calm) bounce.to(1f, end = rest)
     }
-    fun stop() { bounce.stop(); swell.stop(); offset.stop() }
+    fun stop() { bounce.stop() }
 }

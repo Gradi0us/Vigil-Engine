@@ -7,7 +7,6 @@ import android.view.Gravity
 import android.view.View
 import android.widget.*
 import com.vigil.engine.Look.t
-import com.vigil.engine.ui.glass.*
 import com.vigil.engine.ui.kit.*
 import com.vigil.engine.ui.motion.Motion
 import com.vigil.engine.ui.motion.Springs
@@ -16,13 +15,11 @@ import android.view.MotionEvent
 import android.view.ViewConfiguration
 import android.view.DragEvent
 import kotlin.math.abs
-import kotlin.math.roundToInt
 
 internal class Dock(private val a: DesktopActivity, private val apps: AppRegistry) : FrameLayout(a) {
-    private val glass = GlassPane(a, GlassStyle.DOCK, apps.behind)
+    private val glass = DockGlass(a, apps.behind)
     private val scroller = HorizontalScrollView(a)
     private val rail = LinearLayout(a)
-    private val label = label(a, Type.SECTION, 600)
     private val cells = mutableListOf<DockCell>()
     private val guests get() = a.guests
     private val shelf get() = a.shelf
@@ -35,17 +32,18 @@ internal class Dock(private val a: DesktopActivity, private val apps: AppRegistr
     val glassHeight get() = size + 2 * margin
     private var windows = emptyList<DesktopWindow>()
     private val dockArea = Box()
-    private val tap = DockTap(slop)
+    internal val inset get() = maxOf(safe.left, safe.right, margin)
+    private val art = IconArt(a)
+    private val wave = DockWave(this, glass, scroller, cells)
+    val drop = DockDrop(a, this, cells, wave)
+    private val press = IconPress(slop)
+    private val velocity = android.view.VelocityTracker.obtain()
     private var scrollStart = 0f
     private var zoom = 0f
     private var down = 0f
     private var startY = 0f
-    private var hover: DockCell? = null
-    private var dragging: DockCell? = null
     private var pressedItem: DockCell? = null
     private var changedDuringTouch = false
-    private var scrolling = false
-    private var menu = false
     private var calm = false
     var hidden = false; private set
     var pinned = false; private set
@@ -89,13 +87,6 @@ internal class Dock(private val a: DesktopActivity, private val apps: AppRegistr
         }
     }
     private val settle = Runnable { unpin() }
-    private val press = Runnable {
-        val current = pressedItem ?: return@Runnable
-        if (dragging == null && current === hover) {
-            menu = true
-            current.performLongClick()
-        }
-    }
     init {
         clipChildren = false
         clipToPadding = false
@@ -103,18 +94,12 @@ internal class Dock(private val a: DesktopActivity, private val apps: AppRegistr
         rail.clipToPadding = false
         rail.gravity = Gravity.CENTER_VERTICAL
         scroller.z = glass.z + 1f
-        label.z = scroller.z + 1f
         scroller.clipChildren = false
         scroller.clipToPadding = false
         scroller.isHorizontalScrollBarEnabled = false
         scroller.addView(rail, -2, -2)
         addView(glass, LayoutParams(-2, -2, Gravity.CENTER_HORIZONTAL or Gravity.BOTTOM).apply { bottomMargin = safe.dockBottom })
         addView(scroller, LayoutParams(-2, -2, Gravity.CENTER_HORIZONTAL or Gravity.BOTTOM).apply { bottomMargin = safe.dockBottom })
-        label.visibility = INVISIBLE
-        label.maxWidth = px(200)
-        label.maxLines = 1
-        label.ellipsize = android.text.TextUtils.TruncateAt.END
-        addView(label, LayoutParams(-2, -2))
         setOnDragListener { _, event ->
             val p = event.localState as? Program
             if (p == null) false else {
@@ -137,25 +122,30 @@ internal class Dock(private val a: DesktopActivity, private val apps: AppRegistr
                     section: MutableList<String>? = null, active: Boolean = false, waiting: Boolean = false,
                     click: () -> Unit, more: () -> List<MenuItem> = { emptyList() }) {
         val c = DockCell(a, size, calm, key, title, p, section, active, waiting, click, more)
+        val pixels = kotlin.math.ceil(size * maxOf(1.08f, 1f + zoom)).toInt()
         when {
             pic != null -> c.image.setImageBitmap(pic)
-            p != null -> shelf.icon(p, c.image)
-            kind != null -> c.image.setImageBitmap(AppIcon.own(kind, cell, Ui.dark(a)))
-            else -> c.image.setImageBitmap(Tile.letter(title, cell))
+            p != null -> art.bind(c.image, p, pixels)
+            kind != null -> c.image.setImageBitmap(AppIcon.own(kind, pixels, Ui.dark(a)))
+            else -> c.image.setImageBitmap(Tile.letter(title, pixels))
         }
         c.setOnFocusChangeListener { _, on -> if (!isInTouchMode) {
-            if (on) { reveal(); focusAt(center(c)) } else clearHot()
+            if (on) { reveal(); wave.point(center(c), android.os.SystemClock.uptimeMillis()) } else wave.exit()
         } }
+        c.caption.z = scroller.z + 1f
+        addView(c.caption, LayoutParams(-2, -2, Gravity.LEFT or Gravity.TOP))
         cells.add(c)
         rail.addView(c, cell, size + 2*margin)
     }
     private fun divider() {
-        rail.addView(View(a).apply { setBackgroundColor(Ui.colors(a).line) },
+        val line = View(a).apply { setBackgroundColor(Ui.colors(a).line) }
+        cells.lastOrNull()?.dividerAfter = line
+        rail.addView(line,
             LinearLayout.LayoutParams(maxOf(1, px(1)), cell*2/3).apply { leftMargin = margin; rightMargin = margin })
     }
     private var last = emptyList<Any?>()
     fun refresh() {
-        if (pressedItem != null) { changedDuringTouch = true; return }
+        if (pressedItem != null || drop.active) { changedDuringTouch = true; return }
         val wm = apps.wm
         val open = wm.list
         val idle = open.filter { wm.minimized(it.id) }
@@ -173,9 +163,6 @@ internal class Dock(private val a: DesktopActivity, private val apps: AppRegistr
         if (data == last) { checkOverlap(); return }
         release()
         last = data
-        label.background = rounded(palette.window, Dim.MENU_R)
-        label.setTextColor(palette.text)
-        label.setPadding(px(9), px(5), px(9), px(5))
         val pad = (cell - size) / 2
         rail.setPadding(margin - pad, 0, margin - (cell - size - pad), 0)
         val own = apps.own.associateBy { it.id }
@@ -229,7 +216,7 @@ internal class Dock(private val a: DesktopActivity, private val apps: AppRegistr
             MeasureSpec.makeMeasureSpec(size + 2*margin, MeasureSpec.EXACTLY))
         glass.measure(MeasureSpec.makeMeasureSpec(scroller.measuredWidth, MeasureSpec.EXACTLY),
             MeasureSpec.makeMeasureSpec(size + 2*margin, MeasureSpec.EXACTLY))
-        label.measure(MeasureSpec.makeMeasureSpec(available, MeasureSpec.AT_MOST), MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
+        for (c in cells) c.caption.measure(MeasureSpec.makeMeasureSpec(available, MeasureSpec.AT_MOST), MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
         setMeasuredDimension(available, glassHeight + safe.dockBottom)
     }
     override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
@@ -240,12 +227,12 @@ internal class Dock(private val a: DesktopActivity, private val apps: AppRegistr
         scroller.clipBounds = if (rail.width > scroller.width)
             android.graphics.Rect(0, -size * 2, scroller.width, scroller.height) else null
         checkOverlap()
-        label.translationY = -label.height - cell*zoom
+        wave.layout(cell, size, zoom, calm)
         measured.clear()
         for (c in cells) if (c.width > 0) measured[c.key] = boundsOf(c)
     }
     private val measured = mutableMapOf<String, RectF>()
-    private fun center(c: DockCell) = scroller.left + c.left + c.width/2f - scroller.scrollX
+    fun center(c: DockCell) = scroller.left + c.left + c.width/2f - scroller.scrollX
     fun anchor(id: String): RectF? {
         val c = cells.firstOrNull { it.key == "min:$id" } ?: cells.firstOrNull { it.key == id }
         return if (c != null && c.width > 0) boundsOf(c) else measured["min:$id"] ?: measured[id]
@@ -255,101 +242,69 @@ internal class Dock(private val a: DesktopActivity, private val apps: AppRegistr
         val y = top + scroller.top + margin.toFloat()
         return RectF(x-size/2, y, x+size/2, y+size)
     }
-    private fun focusAt(x: Float) {
-        var next: DockCell? = null
-        for (i in cells.indices) {
-            val c = cells[i]
-            val d = (x-center(c))/cell
-            if (abs(d) <= .5f) next = c
-            val shift = -d.coerceIn(-1f, 1f) * size * zoom * .88f
-            c.target(dockScale(d, zoom), shift)
-        }
-        if (hover === next && !scrolling) return
-        hover = next
-        label.visibility = if (next == null) INVISIBLE else VISIBLE
-        if (next != null) {
-            label.text = next.title
-            label.measure(MeasureSpec.makeMeasureSpec(width, MeasureSpec.AT_MOST), MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
-            label.translationX = (center(next)-label.measuredWidth/2f).coerceIn(0f, maxOf(0, width-label.measuredWidth).toFloat())
-        }
+    fun updateDrop() = drop.update()
+    fun hold() { removeCallbacks(settle) }
+    fun afterTouch() {
+        if (changedDuringTouch) { changedDuringTouch = false; refresh() }
+        if (pinned) { hold(); postDelayed(settle, 3000) }
     }
-    private fun clearHot() {
-        hover = null
-        label.visibility = INVISIBLE
-        for (i in cells.indices) cells[i].target(1f)
-    }
+
     override fun dispatchHoverEvent(e: MotionEvent): Boolean {
-        if (hidden || !contains(e.x, e.y + top + translationY) || e.actionMasked == MotionEvent.ACTION_HOVER_EXIT) clearHot() else focusAt(e.x)
+        if (e.actionMasked == MotionEvent.ACTION_HOVER_EXIT || !contains(e.x, e.y + y)) wave.exit()
+        else if (pressedItem == null && !drop.active) wave.point(e.x, e.eventTime, e)
         return super.dispatchHoverEvent(e)
     }
+
     override fun dispatchTouchEvent(e: MotionEvent): Boolean {
-        when (e.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-                if (hidden || !contains(e.x, e.y + top + translationY)) return false
-                tap.down(e.x, e.y)
-                scrollStart = e.x
-                down = e.x
-                startY = e.y
-                scrolling = false
-                menu = false
-                focusAt(down)
-                pressedItem = hover ?: run { clearHot(); return false }
-                removeCallbacks(settle)
-                postDelayed(press, ViewConfiguration.getLongPressTimeout().toLong())
+        val x = e.x
+        val y = e.y + this.y
+        if (e.actionMasked == MotionEvent.ACTION_DOWN) {
+            if (!contains(x, y) || drop.active) return false
+            var item: DockCell? = null
+            for (i in cells.indices) if (abs(x - center(cells[i])) <= cell / 2f) item = cells[i]
+            pressedItem = item ?: return false
+            hold()
+            press.down(x, y, e.eventTime, e.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE)
+            velocity.clear()
+            velocity.addMovement(e)
+            scrollStart = x
+            down = x
+            startY = y
+            wave.point(x, e.eventTime)
+            return true
+        }
+        val c = pressedItem ?: return true
+        val cancel = e.actionMasked == MotionEvent.ACTION_CANCEL || e.actionMasked == MotionEvent.ACTION_POINTER_DOWN
+        velocity.addMovement(e)
+        if (!cancel) {
+            for (i in 0 until e.historySize) press.track(e.getHistoricalX(i), e.getHistoricalY(i) + this.y, e.getHistoricalEventTime(i))
+            press.track(x, y, e.eventTime)
+            if (press.dragging && c.section != null && !drop.active) drop.start(c.image, c, c.program, down, startY)
+            if (drop.active) drop.move(x, y)
+            else if (e.actionMasked == MotionEvent.ACTION_MOVE) {
+                if (press.moved && abs(x - down) > abs(y - startY) && rail.width > scroller.width) {
+                    wave.scroll(scrollStart - x)
+                    scrollStart = x
+                }
+                if (contains(x, y)) wave.point(x, e.eventTime, e) else wave.exit()
             }
-            MotionEvent.ACTION_POINTER_DOWN -> { tap.cancel(); removeCallbacks(press) }
-            MotionEvent.ACTION_MOVE -> {
-                val c = pressedItem ?: return true
-                if (menu) return true
-                for (i in 0 until e.historySize) tap.track(e.getHistoricalX(i), e.getHistoricalY(i))
-                if (!tap.track(e.x, e.y)) removeCallbacks(press)
-                if (!scrolling && startY-e.y > maxOf(slop*2f, abs(e.x-down)) && c.section != null) dragging = c
-                if (dragging == null && scroller.canScrollHorizontally(if (e.x < scrollStart) 1 else -1) &&
-                    abs(e.x-down) > slop && abs(e.x-down) > abs(e.y-startY)) {
-                    scroller.scrollBy((scrollStart-e.x).roundToInt(), 0)
-                    scrollStart = e.x
-                    scrolling = true
+        }
+        if (cancel || e.actionMasked == MotionEvent.ACTION_UP) {
+            pressedItem = null
+            wave.exit()
+            if (drop.active) drop.finish(!cancel, velocity)
+            else {
+                if (!cancel && !press.moved && contains(x, y)) {
+                    if (press.menu(e.eventTime)) c.performLongClick()
+                    else { unpin(); c.performClick() }
                 }
-                if (dragging != null) {
-                    c.translationX = e.x-center(c)
-                    c.translationY = minOf(0f, e.y-startY)
-                    c.translationZ = margin.toFloat()
-                }
-                if (e.x < scroller.left+margin) scroller.scrollBy(-margin, 0)
-                if (e.x > scroller.right-margin) scroller.scrollBy(margin, 0)
-                focusAt(e.x)
+                afterTouch()
             }
-            MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_UP -> {
-                removeCallbacks(press)
-                val c = dragging
-                val target = hover
-                val accept = !scrolling && !menu && e.actionMasked == MotionEvent.ACTION_UP && pressedItem != null
-                if (c != null) {
-                    c.translationX = 0f
-                    c.translationY = 0f
-                    c.translationZ = 0f
-                    val row = c.section
-                    if (accept && row != null && (target?.section === row || c.key !in row)) {
-                        val at = if (target?.section === row) row.indexOf(target.key) else -1
-                        order.move(row, c.key, if (at >= 0) at else row.size)
-                        shelf.saveOrder()
-                    }
-                }
-                val click = accept && c == null && tap.track(e.x, e.y) && target === pressedItem &&
-                    abs(e.x - center(requireNotNull(target))) <= cell / 2f && e.y in 0f..glass.height.toFloat()
-                dragging = null
-                pressedItem = null
-                clearHot()
-                if (click) {
-                    unpin()
-                    target?.performClick()
-                }
-                if (changedDuringTouch) { changedDuringTouch = false; refresh() }
-                if (pinned) { removeCallbacks(settle); postDelayed(settle, 3000) }
-            }
+            velocity.clear()
         }
         return true
     }
+
     fun insets(value: SafeArea) {
         safe = value
         for (v in listOf(glass, scroller, grip)) {
@@ -360,7 +315,7 @@ internal class Dock(private val a: DesktopActivity, private val apps: AppRegistr
         }
         requestLayout()
     }
-    fun contains(x: Float, y: Float) = !hidden && x >= glass.left && x < glass.right &&
+    fun contains(x: Float, y: Float) = !hidden && abs(x - width / 2f) <= glass.width * glass.scaleX / 2 &&
         y >= top + translationY && y < top + translationY + glass.height
 
     fun windowsChanged(value: List<DesktopWindow>) {
@@ -374,7 +329,7 @@ internal class Dock(private val a: DesktopActivity, private val apps: AppRegistr
         if (hidden == next && (lift.running || lift.value == goal)) return
         hidden = next
         apps.dockSizeChanged()
-        if (next) clearHot()
+        if (next) wave.exit()
         grip.visibility = if (hidden) VISIBLE else GONE
         descendantFocusability = if (hidden) FOCUS_BLOCK_DESCENDANTS else FOCUS_AFTER_DESCENDANTS
         lift.to(goal)
@@ -394,22 +349,21 @@ internal class Dock(private val a: DesktopActivity, private val apps: AppRegistr
         apps.bar.refresh()
     }
     fun pause() {
-        removeCallbacks(press)
+        drop.stop()
+        art.clear()
+        velocity.clear()
         removeCallbacks(settle)
         pinned = false
         pressedItem = null
-        dragging = null
         last = emptyList()
-        clearHot()
+        wave.stop()
         for (c in cells) c.stop()
         lift.stop()
     }
     fun release() {
         pressedItem = null
-        dragging = null
-        hover = null
-        label.visibility = INVISIBLE
-        cells.forEach { it.stop() }
+        wave.stop()
+        cells.forEach { it.stop(); removeView(it.caption) }
         cells.clear()
         rail.removeAllViews()
         last = emptyList()

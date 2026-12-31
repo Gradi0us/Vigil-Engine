@@ -86,6 +86,11 @@ object Dim {
 object Type { const val TITLE = 20f; const val HEAD = 15f; const val BODY = 13f; const val NOTE = 11f; const val SECTION = 12f }
 
 object Ui {
+    const val ICON_SCALE = "ui.icon.scale"
+    const val ICON_POSITIONS = "ui.icon.positions"
+    fun iconScale(c: Context) = p(c).getFloat(ICON_SCALE, 1f).let {
+        if (it.isFinite()) it.coerceIn(.75f, 1.5f) else 1f
+    }
     const val MODE = "ui.mode"            // auto | light | dark
     const val ACCENT = "ui.accent"        // Accent.key
     const val GLASS = "ui.glass"          // 0 trong suốt nhất .. 100 đục nhất

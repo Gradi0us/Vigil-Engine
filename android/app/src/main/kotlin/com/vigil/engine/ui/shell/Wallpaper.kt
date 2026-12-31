@@ -6,6 +6,7 @@ import android.graphics.Canvas
 import android.graphics.RectF
 import android.view.MotionEvent
 import android.view.ViewGroup
+import com.vigil.engine.Look.t
 import android.view.Gravity
 import android.view.View
 import android.widget.*
@@ -60,6 +61,17 @@ internal class Wallpaper(private val a: DesktopActivity, private val root: Frame
         layer.clipToPadding = false
         root.addView(layer, -1, -1)
         layer.addView(wall, -1, -1)
+        val anchor = View(a)
+        layer.addView(anchor, 1, 1)
+        wall.setOnTouchListener { _, e ->
+            if (e.actionMasked == MotionEvent.ACTION_DOWN) {
+                anchor.translationX = e.x
+                anchor.translationY = e.y
+            }
+            false
+        }
+        wall.setOnLongClickListener { a.apps.popup(anchor, widgetItems()); true }
+        wall.setOnContextClickListener { a.apps.popup(anchor, widgetItems()); true }
         widgets.view.onSafeArea = { a.apps.insets(it) }
         widgets.view.clipToPadding = false
         layer.addView(widgets.view, -1, -1)
@@ -79,7 +91,8 @@ internal class Wallpaper(private val a: DesktopActivity, private val root: Frame
         icons.layoutParams = lp
     }
 
-    fun widgetItems() = widgets.view.items()
+    fun iconFor(key: String) = icons.imageFor(key)
+    fun widgetItems() = widgets.view.items() + MenuItem(t("Sắp xếp lại", "Clean up")) { icons.reset() }
 
     fun guestBounds(rects: List<RectF>) {
         if (guestRects == rects) return
@@ -201,10 +214,10 @@ internal class Wallpaper(private val a: DesktopActivity, private val root: Frame
             }, Handler(Looper.getMainLooper()))
         } catch (_: IllegalArgumentException) { pending = null }
     }
-    fun quiet() { paperVersion++; pending = null }
+    fun quiet() { icons.cancel(); paperVersion++; pending = null }
     fun release() {
         layer.removeCallbacks(updateCoverage)
-        icons.removeAllViews()
+        icons.release()
         wall.picture = null
         bitmap.update(null)
         paperOf = null
