@@ -36,8 +36,7 @@ abstract class PcHomeActivity : Activity() {
         Look.initLanguage(this)
         home = GameHome(this, state)
         desktopFirst = !home.shortcut(intent, state != null) && state == null &&
-            intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0 &&
-            Store.prefs(this).getBoolean("home.desktop", false)
+            intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0
     }
     override fun onStart() {
         super.onStart()
@@ -209,6 +208,7 @@ private class GameHome(private val a: Activity, state: Bundle?) {
         images.start()
         if (desktopFirst) {
             if (!resumeGame()) a.startActivity(Intent(a, DesktopActivity::class.java))
+            a.finish()
             return
         }
         grid.isEnabled = true

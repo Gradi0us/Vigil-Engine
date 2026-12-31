@@ -114,3 +114,7 @@ internal fun android.view.View.markPlayed(selected: Boolean) {
             theme.colors(context).accent, theme.px(context, 2))
     } else null
 }
+
+/** Danh sách có thể còn trống khi giao diện bị che ngay lúc mở. */
+internal fun android.widget.AbsListView.topItem(): Any? =
+    adapter?.let { if (firstVisiblePosition in 0 until it.count) it.getItem(firstVisiblePosition) else null }

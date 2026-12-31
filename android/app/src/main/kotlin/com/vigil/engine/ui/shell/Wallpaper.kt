@@ -69,13 +69,13 @@ internal class Wallpaper(private val a: DesktopActivity, private val root: Frame
         clock.setTextColor(Ui.colors(a).text)
         date.setTextColor(Ui.colors(a).text)
         val data = a.shelf.programs.take(15)
-        val mark = ScrollMark.capture(icons, (icons.getItemAtPosition(icons.firstVisiblePosition) as? Program)?.exe?.path)
+        val mark = ScrollMark.capture(icons, (icons.topItem() as? Program)?.exe?.path)
         icons.adapter = ProgramTiles(a, data, false, true)
         val place = a.shelf.place
         (mark ?: place.mark?.takeIf { place.page.isEmpty() })?.restore(icons, data.map { it.exe.path }, place.selected)
     }
     fun remember() {
-        a.shelf.place.mark = ScrollMark.capture(icons, (icons.getItemAtPosition(icons.firstVisiblePosition) as? Program)?.exe?.path)
+        a.shelf.place.mark = ScrollMark.capture(icons, (icons.topItem() as? Program)?.exe?.path)
     }
     fun setGuests(any: Boolean) {
         if (any != guests) {

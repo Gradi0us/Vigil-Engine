@@ -81,7 +81,7 @@ internal abstract class DesktopApp(
     }
     fun capture(): ScrollMark? {
         val v = list ?: return null
-        val path = when (val item = v.getItemAtPosition(v.firstVisiblePosition)) {
+        val path = when (val item = v.topItem()) {
             is File -> item.path
             is Program -> item.exe.path
             else -> null
