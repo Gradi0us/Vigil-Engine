@@ -172,10 +172,11 @@ bool clr_writes4(u32 op) { // chỉ ghi 4 byte thấp của ô đích
     if (op == OP_NEWALLOC || op == OP_NEWARR || op == OP_NEWDLG || op == OP_BOX || op == OP_UNBOX || op == OP_CAST || op == OP_ISINST || op == OP_GETTYPE || op == OP_TLSADDR || op == OP_CALLIC || op == OP_CALL || op == OP_CALLV || op == OP_CALLN || op == OP_CALLC || op == OP_DLGINV || op == OP_NEWOBJ || op == OP_CALLPTR || op == OP_FINCALL || op == OP_LDFTNV || op == OP_LOCALLOC || op == OP_NEWMD || op == OP_UNBOXN || op == OP_REFANYV || op == OP_REFANYT || op == OP_DU8 || op == OP_MOV16 || op == OP_MOVV || op == OP_LD16 || op == OP_LDV || op == OP_LDEV || op == OP_LDSV || op == OP_ZERO) return false;
     return true;
 }
+static inline bool is_newobj(u32 h) { return h == OP_NEWOBJ || h == OP_PXNEW; } // ghi ô kết quả trước khi ctor chạy: trong vùng try thì không được ghi thẳng vào biến
 static void store_slot(Tr *t, Class *c, i32 off, Ent *v) { // ghi vào khung, đúng cỡ của kiểu
     cls_layout(c); coerce(t, v, c); flush_var(t, off, (i32)c->vsize);
     if (c->st >= S_I4 || c->st == S_VT) {
-        if (v->k == E_HOME && v->ins >= 0 && (u32)v->ins == t->n - 1 && t->n > t->blk && !(c->st == S_VT && c->vsize & 7) && (c->vsize != 4 || clr_writes4(t->code[v->ins].h)) && !(t->code[v->ins].h == OP_NEWOBJ && t->cx->ncl)) { t->code[v->ins].d = off; return; }
+        if (v->k == E_HOME && v->ins >= 0 && (u32)v->ins == t->n - 1 && t->n > t->blk && !(c->st == S_VT && c->vsize & 7) && (c->vsize != 4 || clr_writes4(t->code[v->ins].h)) && !(is_newobj(t->code[v->ins].h) && t->cx->ncl)) { t->code[v->ins].d = off; return; }
         if (c->st == S_VT) { const i32 s = src(t, v); if (c->vsize == 8) emit(t, OP_MOV8, off, s, 0, NULL); else if (c->vsize == 16) emit(t, OP_MOV16, off, s, 0, NULL); else emit(t, OP_MOVV, off, s, (i32)c->vsize, NULL); }
         else { Ent x = *v; put(t, &x, off); }
         return;
@@ -213,7 +214,7 @@ static void store_var(Tr *t, Var *v, Ent *e) {
         if (e->k == E_HOME && e->ins >= 0 && (u32)e->ins == t->n - 1 && t->n > t->blk && norm_op(t->code[e->ins].h, v->c->st)) { t->code[e->ins].d = v->off; return; }
         const i32 s = src(t, e); emit(t, op_mov[v->c->st], v->off, s, 0, NULL); return;
     }
-    if (e->k == E_HOME && e->ins >= 0 && (u32)e->ins == t->n - 1 && t->n > t->blk && !(t->code[e->ins].h == OP_NEWOBJ && t->cx->ncl)) { t->code[e->ins].d = v->off; return; }
+    if (e->k == E_HOME && e->ins >= 0 && (u32)e->ins == t->n - 1 && t->n > t->blk && !(is_newobj(t->code[e->ins].h) && t->cx->ncl)) { t->code[e->ins].d = v->off; return; }
     Ent x = *e; put(t, &x, v->off);
 }
 
@@ -701,7 +702,7 @@ static __attribute__((noinline)) bool translate_body(Tr *t, Ctx *cx, Body *body)
                     if (rt->st < S_I4 && !(e.k == E_C4) && !(e.k == E_HOME && e.ins >= 0 && (u32)e.ins == t->n - 1 && norm_op(t->code[e.ins].h, rt->st)) && !(e.k == E_SLOT && e.c == rt) ) { const i32 s = src(t, &e); emit(t, op_mov[rt->st], e.home, s, 0, NULL); e.k = E_HOME; e.ins = (i32)t->n - 1; }
                     if (only && (e.k == E_C4 || e.k == E_C8 || (e.k == E_ADDR) || (e.k == E_SLOT && !e.vol && e.off < cx->ret_home))) { t->sp = cx->base_n; t->st[t->sp] = e; return true; } // giữ nguyên dạng lười
                     const u32 nb = t->n; i32 at = -1;
-                    if (e.k == E_HOME && e.ins >= 0 && (u32)e.ins == t->n - 1 && t->n > t->blk && !(t->code[e.ins].h == OP_NEWOBJ && cx->up->ncl)) { t->code[e.ins].d = cx->ret_home; at = e.ins; } else { Ent x = e; put(t, &x, cx->ret_home); if (t->n > nb) at = (i32)t->n - 1; }
+                    if (e.k == E_HOME && e.ins >= 0 && (u32)e.ins == t->n - 1 && t->n > t->blk && !(is_newobj(t->code[e.ins].h) && cx->up->ncl)) { t->code[e.ins].d = cx->ret_home; at = e.ins; } else { Ent x = e; put(t, &x, cx->ret_home); if (t->n > nb) at = (i32)t->n - 1; }
                     t->sp = cx->base_n; t->st[t->sp] = (Ent){ .k = E_HOME, .v = vk(rt), .c = rt, .ins = only ? at : -1 };
                 } else { t->sp = cx->base_n; }
                 if (next < cx->size) { bool rest = false; for (u32 k = next; k < cx->size; k++) if (cx->lead[k]) rest = true; if (rest) { add_fix(t, emit(t, OP_BR, 0, 0, 0, NULL), cx, ~0u, -1); } }
