@@ -331,14 +331,7 @@ internal class AppRegistry(val a: DesktopActivity, val root: FrameLayout) :
         }
         return true
     }
-    fun about() {
-        val m = android.app.ActivityManager.MemoryInfo()
-        a.getSystemService(android.app.ActivityManager::class.java).getMemoryInfo(m)
-        val memory = android.text.format.Formatter.formatFileSize(a, m.totalMem)
-        GlassDialog(a).setTitle(t("Về máy này", "About this PC"))
-            .setMessage("Vigil PC · ${android.os.Build.MODEL}\nAndroid ${android.os.Build.VERSION.RELEASE} · $memory RAM\n${a.wide} × ${a.high}")
-            .setPositiveButton(t("Đóng", "Close"), null).show()
-    }
+    fun about() = showAboutPanel()
     fun power(restart: Boolean) {
         val title = if (restart) t("Khởi động lại PC", "Restart PC") else t("Tắt PC", "Shut down PC")
         GlassDialog(a).setTitle(title)
