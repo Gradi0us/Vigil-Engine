@@ -758,7 +758,17 @@ static _Atomic u32 code_epoch;
 void x87_slow(Cpu *c);
 bool vm_noexec(u64 at) __attribute__((weak));    // nt_core.c: trang không cho chạy
 void seh_no_exec(Cpu *c) __attribute__((weak));  // nt_seh.c
-static void step(Cpu *c) {
+// So byte gốc với mã đang nằm trong bộ nhớ. Không gọi memcmp: đây là phần nặng nhất của mỗi lệnh. Sát cuối trang thì không được đọc lố.
+static inline __attribute__((always_inline)) bool same_code(const Decoded *e, const u8 *at) {
+    const u32 n = e->i.len; u64 a, b;
+    if (__builtin_expect(((u64)at & 4095) > 4080, 0)) return !memcmp(e->raw, at, n);
+    memcpy(&a, e->raw, 8); memcpy(&b, at, 8);
+    if (n < 8) return !((a ^ b) & ((1ull << 8 * n) - 1));
+    if (a != b) return false;
+    memcpy(&a, e->raw + 8, 8); memcpy(&b, at + 8, 8);
+    return n >= 16 ? a == b : !((a ^ b) & ((1ull << 8 * (n - 8)) - 1));
+}
+static inline __attribute__((always_inline)) void step(Cpu *c) { // ép inline: vòng lặp thông dịch không được mất thêm một lần gọi
     if (__builtin_expect(c->ftag & 0x300, 0)) x87_slow(c); // bộ dịch để x87 ở dạng riêng
     u32 now = atomic_load_explicit(&code_epoch, memory_order_acquire), size = use_jit ? DECODED_JIT : DECODED;
     if (!decoded || decoded_epoch != now) {
@@ -767,7 +777,7 @@ static void step(Cpu *c) {
         decoded_epoch = now;
     }
     Decoded *e = &decoded[(c->rip * 0x9e3779b97f4a7c15ull) >> 51 & (size - 1)];
-    if (!c->rip || e->rip != c->rip || memcmp(e->raw, (const void *)c->rip, e->i.len)) { // 0 cũng là dấu ô trống, không được chạy lệnh cũ
+    if (!c->rip || e->rip != c->rip || !same_code(e, (const u8 *)c->rip)) { // 0 cũng là dấu ô trống, không được chạy lệnh cũ
         e->rip = 0; // decode có thể vấp trang cấm và nhảy ra ngoài: không để lại ô nửa vời
         if (vm_noexec && seh_no_exec && c->rip && vm_noexec(c->rip)) { seh_no_exec(c); return; }
         bool ok = decode((const u8 *)c->rip, c->rip, &e->i);
@@ -788,7 +798,7 @@ static __thread bool step_pending;
 void step_after(u32 eflags);
 void step_after(u32 eflags) { step_pending = eflags >> 8 & 1; }
 _Noreturn void single_step(Cpu *c);
-void single_step(Cpu *c) { // c->rip đã ở lệnh kế
+__attribute__((cold, noinline)) void single_step(Cpu *c) { // c->rip đã ở lệnh kế
     step(c);
     c->trap = 0x80000004; raise(SIGILL);
     die("bẫy từng bước mà không ai xử lý");

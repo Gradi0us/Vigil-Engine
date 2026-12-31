@@ -16,7 +16,9 @@ const NlsLoc *nls_name(const char *name) {
 }
 const NlsLoc *nls_lcid(u32 lcid) {
     lcid &= 0xffff;                                                         // phần cao là cách xếp thứ tự
-    for (int i = 0; i < nls_nlocs; i++) if (nls_locs[i].lcid == lcid) return &nls_locs[i];
+    static _Atomic int last; int at = atomic_load_explicit(&last, memory_order_relaxed); // game hỏi đi hỏi lại một ngôn ngữ
+    if (nls_locs[at].lcid == lcid) return &nls_locs[at];
+    for (int i = 0; i < nls_nlocs; i++) if (nls_locs[i].lcid == lcid) { atomic_store_explicit(&last, i, memory_order_relaxed); return &nls_locs[i]; }
     return NULL;
 }
 bool nls_text(const NlsLoc *l, u32 id, char *out, size_t cap) {

@@ -386,7 +386,7 @@ static void *spread(const void *fmt, bool wide, int scan, u32 **src, u64 *out, i
 }
 
 // ======== cửa API ========
-typedef struct { const char *name, *sig, *dll; ApiFn fn; const WowSpecial *special; u16 bytes; bool stdcall_, scan, plain; i8 copy, cs; char hook; i16 slot; u8 group; u16 vk; } Nat; // slot > 0: hàm thứ slot - 1 của một giao diện COM
+typedef struct { const char *name, *sig, *dll; ApiFn fn; const WowSpecial *special; u16 bytes; bool stdcall_, scan, plain; i8 copy, cs; char hook; i16 slot; u8 group, quick; bool sd; u16 vk; } Nat; // slot > 0: hàm thứ slot - 1 của một giao diện COM
 static int scan_kind(const Nat *x, const u64 *v) { return !x->scan ? 0 : strstr(x->name, "scanf_s") || (!strncmp(x->name, "__stdio_common", 14) && v[0] & 1) || (!strncmp(x->name, "__conio_common", 14) && v[0] & 1) ? 2 : 1; }
 // Hàm trả về con trỏ tới vùng tĩnh của engine: chép xuống vùng thấp. Số dương: chừng ấy byte. -1: chuỗi, -2: chuỗi rộng, -3: struct lconv
 static const struct { const char *name; i8 copy; } copies[] = { { "localtime", 36 }, { "gmtime", 36 }, { "_localtime32", 36 }, { "_gmtime32", 36 }, { "_localtime64", 36 }, { "_gmtime64", 36 }, { "asctime", -1 }, { "D3D10GetVertexShaderProfile", -1 }, { "D3D10GetPixelShaderProfile", -1 }, { "D3D10GetGeometryShaderProfile", -1 }, { "D3DXGetVertexShaderProfile", -1 }, { "D3DXGetPixelShaderProfile", -1 }, { "ctime", -1 }, { "_ctime32", -1 }, { "_ctime64", -1 },
@@ -817,6 +817,16 @@ static u32 sig_bytes(const char *s) {
     for (s = sig_args(s); *s && *s != '@'; s++) switch (*s) { case 'N': case 'O': case 'X': case 'Z': s += 3; n += 4; break; case 'U': case 'C': case 'k': s += 2; n += 4; break; case 'q': case 'd': n += 8; break; case 'B': n += 4 * (u32)digit(*++s); break; case 'G': n += (wow_layouts[digit(s[1]) * 62 + digit(s[2])].size32 + 3u) & ~3u; s += 2; break; case 'S': case 'T': case 'I': s += 2; n += 4; break; case 'A': case 'W': case 'J': s++; n += 4; break; default: n += 4; }
     return n;
 }
+// quick: 1 + số tham số của hàm chỉ nhận số, con trỏ thường và đối tượng COM, tức phần lớn lời gọi mỗi khung hình: đi thunk_quick. sd: có thể nhận SECURITY_DESCRIPTOR
+static void nat_kind(Nat *x) {
+    const char *name = x->name;
+    x->sd = !strcmp(name, "InitializeSecurityDescriptor") || !strncmp(name, "SetSecurityDescriptor", 21) || !strncmp(name, "GetSecurityDescriptor", 21) || !strcmp(name, "IsValidSecurityDescriptor")
+        || !strcmp(name, "MakeSelfRelativeSD") || !strcmp(name, "AccessCheck") || !strncmp(name, "ConvertSecurityDescriptorToString", 33);
+    if (!x->sig || x->copy || x->sd) return;
+    int n = 0;
+    for (const char *s = sig_args(x->sig); *s && *s != '@'; s++, n++) { if (!strchr("ipqfdU", *s) || n == 12) return; if (*s == 'U') s += 2; }
+    x->quick = (u8)(n + 1);
+}
 static void stubs_make(void) {
     u8 *m = wow_mmap(NATS * STUB32, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (m == MAP_FAILED) die("không cấp được vùng cửa API 32 bit");
@@ -847,6 +857,7 @@ u32 wow_stub_named(const char *dll, const char *name, u64 at64) { // at64: cửa
     x->bytes = x->sig ? (u16)sig_bytes(x->sig) : 0;
     for (const WowSpecial *s = wow_specials; s->name; s++) if (!strcmp(s->name, name)) { x->special = s; if (s->bytes >= 0) { x->stdcall_ = true; x->bytes = (u16)s->bytes; } else x->stdcall_ = false; break; }
     if (name[0] == 'v' && name[1] == 'k' && (x->vk = (u16)vk32_find(name))) { x->stdcall_ = true; x->bytes = (u16)vk32_bytes(x->vk); }
+    nat_kind(x);
     u8 *p = (u8 *)(u64)(stubs32 + k * STUB32);
     memcpy(p + 1, &k, 4); p[0] = 0xf4;
     stub_map[h] = k;
@@ -904,6 +915,7 @@ static u32 method_stub(const char *sig, const char *iface, int slot) {
     x->dll = wow_strdup(iface);
     x->group = fl_group(iface);
     x->name = wow_strdup(name); x->sig = sig[0] == '?' ? "si!" : sig; x->stdcall_ = sig[0] != 'c'; x->bytes = (u16)sig_bytes(x->sig); x->slot = (i16)(slot + 1); const char *hk = strchr(x->sig, '@'); if (hk) x->hook = hk[1];
+    nat_kind(x);
     u8 *p = (u8 *)(u64)(stubs32 + k * STUB32);
     memcpy(p + 1, &k, 4); p[0] = 0xf4;
     pthread_mutex_unlock(&nat_mu);
@@ -934,8 +946,43 @@ static void lent_sync(Lent *l, bool up) {
     else if (up) { for (u32 b = 0; b < l->n; b++) if (low[b] != l->before[b]) real[b] = l->before[b] = low[b]; }
     else { const u32 n = peek(low, l->real, l->n); memcpy(l->before, low, n); } // n lớn hơn struct thật: phần đuôi có thể đã bị gỡ
 }
+static inline u64 thunk_done(Cpu *c, const Nat *x, u64 r) { // đổi giá trị trả về
+    char rt = x->sig ? x->sig[1] : 'p';
+    if (rt == 'I') return wrap(r, (u32)(digit(x->sig[2]) * 62 + digit(x->sig[3])));
+    if (rt == 'd') st_push(c, c->x[0].g[0]);
+    else if (rt == 'f') st_push(c, c->x[0].f[0]);
+    return rt == 'p' ? wow_ptr32(r) : r;
+}
+static u64 thunk(Cpu *c, Nat *x, ApiFn fn, u32 *a, u32 sp);
+typedef u64 (*ApiThunk)(Cpu *, Nat *, ApiFn, u32 *, u32);
+static u64 thunk_quick(Cpu *c, Nat *x, ApiFn fn, u32 *a, u32 sp) { // như thunk, chỉ cho chữ ký không có gì phải chép đi chép về
+    const u32 args = x->quick - 1u, slots = args < 4 ? 4 : args; u32 *q = a;
+    u64 f = ((sp - 8ull * slots) & ~15ull) - 8, *v = (u64 *)(f + 8);
+    if (__builtin_expect(lent != NULL || (u64)a + 8 * args > self->stack_high || f < self->stack_low, 0)) return thunk(c, x, fn, a, sp);
+    const char *s = sig_args(x->sig); u64 in[12];
+    keep_proxy = x->plain;
+    for (u32 n = 0; n < args; n++, s++) switch (*s) {
+    case 'i': in[n] = *q++; break;
+    case 'p': in[n] = wow_ptr64(*q++); break;
+    case 'q': memcpy(&in[n], q, 8); q += 2; break;
+    case 'U': in[n] = wow_obj64(*q++, (u32)(digit(s[1]) * 62 + digit(s[2]))); s += 2; break;
+    default:
+        if (*s == 'd') { memcpy(&in[n], q, 8); q += 2; } else in[n] = *q++;
+        if (n < 4) { c->x[n].q[0] = in[n]; c->x[n].q[1] = 0; }
+    }
+    keep_proxy = false;
+    for (u32 n = args; n < 4; n++) in[n] = 0;
+    *(u64 *)f = a[-1];
+    for (u32 n = 0; n < slots; n++) v[n] = in[n];
+    c->r[RSP] = f; c->r[RCX] = in[0]; c->r[RDX] = in[1]; c->r[R8] = in[2]; c->r[R9] = in[3];
+    if (wow_fmode) crt_fmode = (int)*wow_fmode;
+    if (wow_errno) *wow_errno = *(i32 *)(c->fs + WOW_ERRNO);
+    u64 r = fn(c);
+    if (wow_errno) *(i32 *)(c->fs + WOW_ERRNO) = *wow_errno;
+    return thunk_done(c, x, r);
+}
 static u64 thunk(Cpu *c, Nat *x, ApiFn fn, u32 *a, u32 sp) {
-    u64 v[96] = { 0 }; u32 *q = a, *top = (u32 *)self->stack_high;
+    u64 v[96]; memset(v, 0, 8 * sizeof *v); u32 *q = a, *top = (u32 *)self->stack_high;
     struct { u32 at; int iface; u64 val, was; } out[8]; int outs = 0;
     u64 handle = 0, io[2] = { 0 };
     u32 *handle32 = NULL, *io32 = NULL;
@@ -1111,11 +1158,8 @@ static u64 thunk(Cpu *c, Nat *x, ApiFn fn, u32 *a, u32 sp) {
     // SECURITY_DESCRIPTOR tự tương đối dùng cùng bố cục ở cả hai ABI.
     u64 sd[5] = {0};
     u32 *original = NULL;
-    bool init_sd = !strcmp(x->name,"InitializeSecurityDescriptor");
-    if (v[0] && (init_sd || !strncmp(x->name,"SetSecurityDescriptor",21) ||
-                 !strncmp(x->name,"GetSecurityDescriptor",21) ||
-                 !strcmp(x->name,"IsValidSecurityDescriptor") || !strcmp(x->name,"MakeSelfRelativeSD") ||
-                 !strcmp(x->name,"AccessCheck") || !strncmp(x->name,"ConvertSecurityDescriptorToString",33))) {
+    bool init_sd = x->sd && !strcmp(x->name,"InitializeSecurityDescriptor");
+    if (x->sd && v[0]) {
         u32 *p = (u32 *)v[0];
         if (init_sd || !(p[0] & 0x80000000u)) {
             if (!init_sd) {
@@ -1159,11 +1203,7 @@ static u64 thunk(Cpu *c, Nat *x, ApiFn fn, u32 *a, u32 sp) {
     for (int k = 0; k < outs; k++) if (out[k].val != out[k].was || (out[k].iface >= 0 && out[k].was != (u64)(i64)*(i32 *)(u64)out[k].at)) *(u32 *)(u64)out[k].at = out[k].iface >= 0 ? wrap_out(out[k].val, (u32)out[k].iface, *(u32 *)(u64)out[k].at, r) : wow_ptr32(out[k].val);
     for (int k = 0; k < sts; k++) wow_conv(st[k].l, st[k].tmp, (void *)(u64)st[k].at, false);
     if (newfmt) wow_free(newfmt);
-    char rt = x->sig ? x->sig[1] : 'p';
-    if (rt == 'I') return wrap(r, (u32)(digit(x->sig[2]) * 62 + digit(x->sig[3])));
-    if (rt == 'd') st_push(c, c->x[0].g[0]);
-    else if (rt == 'f') st_push(c, c->x[0].f[0]);
-    return rt == 'p' ? wow_ptr32(r) : r;
+    return thunk_done(c, x, r);
 }
 
 void wow_native(Cpu *c, u32 k) {
@@ -1196,10 +1236,11 @@ void wow_native(Cpu *c, u32 k) {
     else if (!(x->slot && (dxgi_private32(fn,a,&v) || d3d11_private32(fn,a,&v))) && (!x->special || !x->special->fn(c, a, &v))) {
         if (!fn && audit) api_error(x->dll,x->name,127);
         if (!fn) die("chưa có hàm %s, bị gọi từ %#x (chương trình 32 bit)", x->name, back);
-        if (!x->hook) v = thunk(c, x, fn, a, sp);
+        ApiThunk go = x->quick ? thunk_quick : thunk;
+        if (!x->hook) v = go(c, x, fn, a, sp);
         else {
             wow_hook_before(c, x->hook, a);
-            if (!wow_hook_instead(c, x->hook, x->name, x->slot - 1, a, &v)) v = thunk(c, x, fn, a, sp);
+            if (!wow_hook_instead(c, x->hook, x->name, x->slot - 1, a, &v)) v = go(c, x, fn, a, sp);
             v = wow_hook_after(c, x->hook, a, v);
         }
     }

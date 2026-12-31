@@ -186,6 +186,7 @@ _Noreturn void die(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 #include <sys/mman.h>
 void *wow_malloc(size_t n) __attribute__((weak)); void *wow_calloc(size_t n, size_t k) __attribute__((weak)); void *wow_realloc(void *p, size_t n) __attribute__((weak)); void wow_free(void *p) __attribute__((weak));
 size_t wow_usable(void *p) __attribute__((weak)); char *wow_strdup(const char *s) __attribute__((weak)); void *wow_mmap(size_t n, int prot, int flags, int fd, off_t off) __attribute__((weak));
+void wow_unmapped(const void *p, size_t n) __attribute__((weak)); // vùng thấp vừa trả lại: lần xin sau dùng ngay chỗ đó
 #ifndef VG_PLAIN_MALLOC
 static inline void *vg_malloc(size_t n) { return __builtin_expect(wow_on, 0) ? wow_malloc(n) : malloc(n); }
 static inline void *vg_calloc(size_t n, size_t k) { return __builtin_expect(wow_on, 0) ? wow_calloc(n, k) : calloc(n, k); }
@@ -194,6 +195,7 @@ static inline void vg_free(void *p) { if (__builtin_expect(wow_on, 0)) wow_free(
 static inline size_t vg_usable(void *p) { return __builtin_expect(wow_on, 0) ? wow_usable(p) : malloc_usable_size(p); }
 static inline char *vg_strdup(const char *s) { return __builtin_expect(wow_on, 0) ? wow_strdup(s) : strdup(s); }
 static inline void *vg_mmap(void *at, size_t n, int prot, int flags, int fd, off_t off) { return __builtin_expect(wow_on, 0) && !at ? wow_mmap(n, prot, flags, fd, off) : mmap(at, n, prot, flags, fd, off); }
+static inline int vg_munmap(void *p, size_t n) { int r = munmap(p, n); if (__builtin_expect(wow_on, 0) && !r) wow_unmapped(p, n); return r; }
 #define malloc(n) vg_malloc(n)
 #define calloc(n, k) vg_calloc(n, k)
 #define realloc(p, n) vg_realloc(p, n)
@@ -202,4 +204,5 @@ static inline void *vg_mmap(void *at, size_t n, int prot, int flags, int fd, off
 #define strdup(s) vg_strdup(s)
 #define malloc_usable_size(p) vg_usable(p)
 #define mmap(a, n, p, f, d, o) vg_mmap(a, n, p, f, d, o)
+#define munmap(p, n) vg_munmap(p, n)
 #endif

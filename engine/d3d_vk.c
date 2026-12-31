@@ -359,7 +359,7 @@ static bool gpu_pick(Dev *d) {
 }
 static void formats_patch(Dev *d);
 static void cache_open(Dev *d);
-static PFN_vkSetDeviceMemoryPriorityEXT set_priority; static bool have_priority; static u64 mem_trimmer(int level, void *who); static void vk_shrink(int level); static bool low_wanted; static u64 host_align; static PFN_vkGetMemoryHostPointerPropertiesEXT host_types;
+static PFN_vkSetDeviceMemoryPriorityEXT set_priority; static bool have_priority; static u64 mem_trimmer(int level, void *who); static void vk_shrink(int level); static bool low_wanted; static _Atomic u64 low_held; static u64 host_align; static PFN_vkGetMemoryHostPointerPropertiesEXT host_types;
 void dvk_low_maps(void) { low_wanted = wow_on; } // Direct3D 12 giữ vùng Map suốt đời tài nguyên: chương trình 32 bit phải thấy được chính vùng đó
 static PFN_vkMapMemory2KHR map_at; static u64 map_align;
 // Hàm thêm của tệp này, chưa có trong d3d.h
@@ -815,9 +815,13 @@ bool dvk_memory_budget(Dev *d, u64 *budget, u64 *usage) { // số thật của m
 }
 
 #include "d3d_pool.inc"
+// low_wanted: mọi vùng ánh xạ (Direct3D 12). Direct3D 9 và 11 của chương trình 32 bit thì chỉ vùng CPU ghi mỗi khung, tới LOW_MOST để còn địa chỉ cho game:
+// thiếu nó thì mỗi lần Map một buffer 1 MB phải chép xuống rồi so cả 1 MB. Driver không làm được, hay hết hạn mức, thì về lại lối chép.
+enum { LOW_MOST = 384 << 20 };
+static bool low_fits(u64 size) { return low_wanted || (wow_on && !placed_off() && atomic_load_explicit(&low_held, memory_order_relaxed) + size <= LOW_MOST); }
 // Driver không đặt được chỗ ánh xạ thì nhờ nó dùng luôn bộ nhớ mình xin sẵn dưới 2 GB
 static void *host_low(Dev *d, VkMemoryAllocateInfo i, u64 size, VkDeviceMemory *out) {
-    if (!host_types || !low_wanted || !wow_mmap) return NULL;
+    if (!host_types || !low_fits(size) || !wow_mmap) return NULL;
     size = (size + host_align - 1) & ~(host_align - 1);
     void *at = wow_mmap(size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0), *got; if (at == MAP_FAILED || !at) return NULL;
     VkMemoryHostPointerPropertiesEXT p = { .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT };
@@ -828,7 +832,7 @@ static void *host_low(Dev *d, VkMemoryAllocateInfo i, u64 size, VkDeviceMemory *
     return at;
 }
 static void *map_low(Dev *d, VkDeviceMemory m, u64 size) { // chương trình 32 bit: đặt vùng ánh xạ dưới 2 GB để nó ghi thẳng, khỏi giữ thêm bản chép ở vùng thấp
-    if (!map_at || !low_wanted || !wow_mmap || size & (map_align - 1)) return NULL;
+    if (!map_at || !low_fits(size) || !wow_mmap || size & (map_align - 1)) return NULL;
     void *at = wow_mmap(size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0), *got = NULL; if (at == MAP_FAILED || !at) return NULL;
     PlacedInfo pl = { .sType = (VkStructureType)ST_PLACED_INFO, .at = at }; VkMemoryMapInfoKHR i = { .sType = VK_STRUCTURE_TYPE_MEMORY_MAP_INFO_KHR, .pNext = &pl, .flags = MAP_PLACED_BIT, .memory = m, .size = size };
     if (((uintptr_t)at & (map_align - 1)) || map_at(d->h, &i, &got) || !got) { munmap(at, size); return NULL; }
@@ -846,6 +850,13 @@ static VkResult mem_raw(Dev *d, u32 type, u64 size, VkImage image, VkBuffer buff
     if (!r && !*map && d->mem.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT && (r = d->vkMapMemory(d->h, *out, 0, VK_WHOLE_SIZE, 0, map))) { d->vkFreeMemory(d->h, *out, NULL); *out = VK_NULL_HANDLE; }
     return r;
 }
+static bool block_low(const Block *b) { return wow_on && b->map && !((u64)b->map >> 31); }
+static void block_free(Dev *d, Block *b) {
+    d->vkFreeMemory(d->h, b->mem, NULL);
+    if (block_low(b)) { atomic_fetch_sub_explicit(&low_held, b->size, memory_order_relaxed); if (!b->host && wow_unmapped) wow_unmapped(b->map, b->size); } // driver tự gỡ vùng nó đặt
+    if (b->host) munmap(b->host, (b->size + host_align - 1) & ~(host_align - 1));
+    free(b);
+}
 static Block *block_new(Dev *d, Pool *p, u32 type, u64 size, VkImage image, VkBuffer buffer, bool address, bool low, Chunk **whole) {
     if (opt_on(OPT_MEM_DYNAMIC)) {
         u64 cap = ram_max(Z_VK);
@@ -853,6 +864,7 @@ static Block *block_new(Dev *d, Pool *p, u32 type, u64 size, VkImage image, VkBu
     }
     Block *b = calloc(1, sizeof(*b)); Chunk *k = calloc(1, sizeof(*k));
     if (!b || !k || mem_raw(d, type, size, image, buffer, address, low, &b->mem, &b->map, &b->host)) { free(b); free(k); return NULL; }
+    if (block_low(b)) atomic_fetch_add_explicit(&low_held, size, memory_order_relaxed);
     b->pool = p; b->size = k->size = size; b->type = type; k->block = b; b->prio = image ? 1.f : .5f;
     if (p) { b->next = p->blocks; p->blocks = b; p->total += size; }
     if (p) ram_note(LOG_FREE, (i64)size);
@@ -869,7 +881,7 @@ static void block_unlink(Block *b) { // Khối trống đã rời giỏ, giữ m
 }
 static void block_drop(Dev *d, Block *b, Chunk *k) {
     block_unlink(b);
-    d->vkFreeMemory(d->h, b->mem, NULL); if (b->host) munmap(b->host, (b->size + host_align - 1) & ~(host_align - 1)); free(b); free(k);
+    block_free(d, b); free(k);
 }
 static u64 mem_trim(Dev *d, u64 older) { // trả các khối trống từ trước mốc `older` (ns)
     u64 got = 0; pthread_mutex_lock(&mem_mu);
@@ -984,7 +996,7 @@ static bool alloc_piece(bool target, Dev *d, const VkMemoryRequirements *q, int 
             block_new(d, p, t, size, VK_NULL_HANDLE, VK_NULL_HANDLE, address, false, &k);
         }
         // VkMemoryDedicatedAllocateInfo đòi đúng cỡ ảnh. Chỉ mảnh dùng chung mới cần đệm.
-        if (!k && alone) block_new(d, NULL, t, dedicated && image ? q->size : size, dedicated ? image : VK_NULL_HANDLE, dedicated ? buffer : VK_NULL_HANDLE, address, kind != MEM_GPU || direct, &k);
+        if (!k && alone) block_new(d, NULL, t, dedicated && image ? q->size : size, dedicated ? image : VK_NULL_HANDLE, dedicated ? buffer : VK_NULL_HANDLE, address, kind != MEM_GPU || (direct && low_wanted), &k);
         if (one && !alone) full = block_size(p, size, kind != MEM_GPU && full > 8ull << 20 ? 8ull << 20 : full); // vùng tạm: khối nhỏ thì dễ trống hẳn để trả
         if (opt_on(OPT_MEM_DYNAMIC) && !alone) {
             u64 limit = ram_max(Z_VK) / (kind == MEM_GPU ? 64 : 256);

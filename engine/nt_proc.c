@@ -700,6 +700,8 @@ static Shared *shared_get(u64 h) { // NULL nếu không phải; không đụng L
 extern bool private_alias(const char *name, size_t n); // nt_core_ext.h
 u32 sync_name(const char *name, char *out, size_t cap);
 u32 sync_name(const char *name, char *out, size_t cap) { // 0 hay mã lỗi Windows
+    size_t len = strlen(name);
+    if (len && len < cap && !memchr(name, '\\', len)) { memcpy(out, name, len + 1); return 0; } // tên trần: phần lớn các lần gọi
     const char *n = !strncasecmp(name, "Local\\", 6) ? name + 6 : !strncasecmp(name, "Session\\", 8) && strchr(name + 8, '\\') ? strchr(name + 8, '\\') + 1 : name;
     const bool global = !strncasecmp(n, "Global\\", 7); const char *leaf = global ? n + 7 : n, *cut = strchr(leaf, '\\');
     if (cut && (global || !private_alias(leaf, (size_t)(cut - leaf)) || strchr(cut + 1, '\\'))) return E_NOPATH;

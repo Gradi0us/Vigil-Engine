@@ -110,7 +110,8 @@ static int dot_name(const char *s) { return s[0] != '.' ? 0 : !s[1] ? 1 : s[1] =
 #ifndef F_OFD_GETLK
 #define F_OFD_GETLK 36
 #endif
-enum { SB_USE_D, SB_USE_W, SB_USE_R, SB_DENY_W, SB_DENY_D, SB_DENY_R, SB_N };
+// fopen "rb" (đọc, chia sẻ đọc ghi), đọc chỉ chia sẻ đọc, ghi và đọc ghi có chia sẻ: mỗi kiểu đúng một đoạn liền.
+enum { SB_DENY_R, SB_DENY_W, SB_USE_R, SB_DENY_D, SB_USE_W, SB_USE_D, SB_N };
 #define SHARE_AT ((off_t)(INT64_MAX - 15))
 static u32 share_bits(u32 access, u32 share, u32 *test) { // trả các byte phải giữ; test: byte mà người khác không được giữ
     static const struct { u32 a, s; u8 use, deny; } k[3] = { { A_READ | A_EXEC, 1, SB_USE_R, SB_DENY_R }, { A_WRITE | A_APPEND, 2, SB_USE_W, SB_DENY_W }, { A_DELETE, 4, SB_USE_D, SB_DENY_D } };

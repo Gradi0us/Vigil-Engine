@@ -452,10 +452,11 @@ bool ram_yield(void) {
     piece_at = now_ns(); piece_in = true; errno = e;
     return true;
 }
+extern void wow_unmapped(const void *p, size_t n) __attribute__((weak)); // nt_wow_mem.c
 void ram_free(void *p, u64 n) {
     enum { BIT = 256 << 10 };
     if (tidier) for (u64 o = 0; o < n; o += BIT) { ram_yield(); madvise((u8 *)p + o, n - o < BIT ? n - o : BIT, MADV_DONTNEED); }
-    munmap(p, n);
+    munmap(p, n); if (wow_unmapped) wow_unmapped(p, n);
 }
 u64 ram_cap(u64 usual) { static const u8 part[4] = { 4, 3, 2, 1 }; return opt_on(OPT_MEM_TRIM) ? usual / 4 * part[ram_pressure() & 3] : usual; }
 

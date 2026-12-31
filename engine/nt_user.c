@@ -1714,6 +1714,10 @@ static u32 queue_bits(Queue *q) { // giữ khoá: QS_* của những gì đang c
     for (Timer *t = timers; t; t = t->next) if (t->q == q && t->due <= now) { b |= QS_TIMER_; if (!t->told) t->told = true, q->fresh |= QS_TIMER_; }
     return b;
 }
+static void timers_seen(Queue *q) { // hẹn giờ đã tới hạn thì coi như đã báo. Mỗi khung hình peek() gọi nhiều lần: không hỏi giờ khi chẳng có gì hẹn
+    double now = 0;
+    for (Timer *t = timers; t; t = t->next) if (t->q == q && !t->told) { if (!now) now = screen_ms(); if (t->due <= now) t->told = true, q->fresh |= QS_TIMER_; }
+}
 static bool overlaps(u32 lo, u32 hi, u32 a, u32 b) { return lo <= b && hi >= a; }
 static u32 filter_bits(u32 lo, u32 hi) { // loại thông điệp mà bộ lọc của PeekMessage đụng tới
     if (!lo && !hi) return QS_EVERY;
@@ -1729,7 +1733,7 @@ again:
     pump_input();
     gui_lock();
     if (q->sent) { gui_unlock(); goto again; }
-    if (q->clear) { if (q->clear & QS_TIMER_) queue_bits(q); q->fresh &= ~q->clear; q->clear = 0; }
+    if (q->clear) { if (q->clear & QS_TIMER_) timers_seen(q); q->fresh &= ~q->clear; q->clear = 0; }
     for (int i = 0; i < q->posted.n; i++) {
         Msg m = q->posted.m[i];
         if (m.raw == RAW_CALLBACK) {

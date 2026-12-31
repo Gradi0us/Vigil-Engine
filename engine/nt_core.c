@@ -5433,12 +5433,17 @@ static bool sort_id(u32 l) { // phần cao: cách xếp thứ tự khác, chỉ 
 }
 static const NlsLoc *loc_of(Cpu *c, int i, bool named) { // tham số thứ i là tên hay số. NULL: không có ngôn ngữ đó
     if (!named) { u32 l = U32(i); return l == 0x7F ? &invariant_loc : !l || l == 0x400 || l == 0x800 || l == 0xC00 || l == 0x1000 ? us_loc() : sort_id(l) ? nls_lcid(l) : NULL; }
-    char b[90]; if (!P(u16, i)) return us_loc();
+    char b[90]; const u16 *name = P(u16, i); if (!name) return us_loc();
+    static __thread struct { u16 name[14]; const NlsLoc *l; } last; // CRT hỏi cùng một tên cho từng lần so, từng lần đổi hoa thường
+    size_t k = 0; while (k < COUNT(last.name) && name[k] && name[k] == last.name[k]) k++;
+    if (last.l && k < COUNT(last.name) && !name[k] && !last.name[k]) return last.l;
     if (w2a(P(u16, i), -1, b, sizeof b) >= sizeof b) return NULL;
     if (!*b) return &invariant_loc;
     if (!strcasecmp(b, "!x-sys-default-locale")) return us_loc();
     for (char *sep = b; *sep; ++sep) if (*sep == '_') *sep = '-';
     const NlsLoc *l = nls_name(b);
+    for (k = 0; k < COUNT(last.name) && name[k]; k++) { }
+    if (l && k < COUNT(last.name)) { memcpy(last.name, name, (k + 1) * 2); last.l = l; }
     return l ? l : name_shape(b) ? &invariant_loc : NULL;        // tên lạ mà đúng dạng: Windows vẫn nhận, số liệu bất biến
 }
 // The generated LOCALE_ILANGUAGE of a neutral language is its specific LCID.

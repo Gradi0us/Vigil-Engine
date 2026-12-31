@@ -8,25 +8,62 @@
 
 enum { LOW = 0x01000000, FROM = 0x20000000, TOP = 0x7e000000, STEP = 0x10000 };
 static pthread_mutex_t map_mu = PTHREAD_MUTEX_INITIALIZER, heap_mu = PTHREAD_MUTEX_INITIALIZER;
-static u64 cursor = FROM;
 
-void *wow_mmap(size_t n, int prot, int flags, int fd, off_t off) {
-    n = (n + STEP - 1) & ~(size_t)(STEP - 1);
-    if (n >= TOP - LOW) { errno = ENOMEM; return MAP_FAILED; }
+// Mỗi ô 64 KB một bit: 1 là có người. Chỉ là gợi ý để tìm chỗ trống thấp nhất như Windows (chỗ trống lớn ở trên còn nguyên cho lần xin lớn) mà không phải
+// hỏi nhân từng ô; nhân vẫn là người quyết định vì mọi lần đặt đều NOREPLACE. Bit thừa thì map_step quên hết rồi dò lại.
+static _Atomic u64 taken[TOP / STEP / 64];
+static void take_mark(u32 g) { atomic_fetch_or_explicit(&taken[g / 64], 1ull << g % 64, memory_order_relaxed); }
+void wow_unmapped(const void *p, size_t n) {
+    u64 a = (u64)p, e = a + n; if (a >= TOP) return;
+    if (e > TOP) e = TOP;
+    for (u64 g = (a + STEP - 1) / STEP; g * STEP < e; g++) atomic_fetch_and_explicit(&taken[g / 64], ~(1ull << g % 64), memory_order_relaxed); // người xin luôn trả từ đầu ô
+}
+static u32 bit_from(u32 g, u32 end, bool one) { // ô đầu tiên từ g có bit như ý
+    while (g < end) {
+        u64 w = atomic_load_explicit(&taken[g / 64], memory_order_relaxed); if (!one) w = ~w;
+        if ((w >>= g % 64)) { g += (u32)__builtin_ctzll(w); break; }
+        g = (g / 64 + 1) * 64;
+    }
+    return g < end ? g : end;
+}
+static void *map_lowest(size_t bytes, u32 count, int prot, int flags, int fd, off_t off) { // đang giữ map_mu
+    static const u32 part[2][2] = { { FROM / STEP, TOP / STEP }, { LOW / STEP, FROM / STEP } };
+    for (int i = 0; i < 2; i++) for (u32 g = part[i][0], end = part[i][1]; (g = bit_from(g, end, false)) < end;) {
+        u32 stop = bit_from(g, g + count < end ? g + count : end, true);
+        if (stop - g < count) { g = stop; continue; }
+        void *at = (void *)((u64)g * STEP), *p = mmap(at, bytes, prot, flags | MAP_FIXED_NOREPLACE, fd, off);
+        if (p == at) { for (u32 k = g; k < g + count; k++) take_mark(k); return p; }
+        if (p != MAP_FAILED) munmap(p, bytes); // nhân cũ không biết cờ NOREPLACE: nó đặt ở chỗ khác
+        else if (errno != EEXIST && errno != EINVAL && errno != EPERM) return MAP_FAILED;
+        bool found = false;
+        for (u32 k = g; k < g + count; k++) { // ảnh EXE, thư viện của máy...: ghi nhớ đúng ô nào đã có người
+            void *one = (void *)((u64)k * STEP), *q = mmap(one, STEP, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+            if (q != MAP_FAILED) munmap(q, STEP);
+            if (q != one) { take_mark(k); found = true; }
+        }
+        if (!found) g++;
+    }
+    return MAP_FAILED;
+}
+// Chỗ đứng tròn 64 KB nhưng chỉ ánh xạ đúng cỡ xin: người gọi munmap theo cỡ đó, ánh xạ dư thì mỗi lần thả mất một mẩu địa chỉ, chơi lâu là hết 2 GB.
+static void *map_step(size_t bytes, int prot, int flags, int fd, off_t off) {
+    const u32 count = (u32)((bytes + STEP - 1) / STEP);
     pthread_mutex_lock(&map_mu);
-    void *got = MAP_FAILED;
-    u64 at = cursor, step = n / 4 > STEP ? (n / 4 + STEP - 1) & ~(u64)(STEP - 1) : STEP;
-    for (int round = 0; round < 2; ) {
-        if (at + n > TOP) { at = LOW; round++; continue; }
-        void *p = mmap((void *)at, n, prot, flags | MAP_FIXED_NOREPLACE, fd, off);
-        if (p == (void *)at) { got = p; cursor = at + n; break; }
-        if (p != MAP_FAILED) munmap(p, n); // nhân cũ không biết cờ NOREPLACE: nó đặt ở chỗ khác
-        else if (errno != EEXIST && errno != EINVAL && errno != EPERM) break;
-        at += step;
+    void *got = map_lowest(bytes, count, prot, flags, fd, off);
+    if (got == MAP_FAILED) { // có vùng được trả mà không ai báo (driver tự gỡ): quên hết rồi hỏi nhân lại từ đầu
+        for (size_t k = 0; k < sizeof taken / sizeof *taken; k++) atomic_store_explicit(&taken[k], 0, memory_order_relaxed);
+        got = map_lowest(bytes, count, prot, flags, fd, off);
     }
     pthread_mutex_unlock(&map_mu);
-    if (got == MAP_FAILED) errno = ENOMEM;
     return got;
+}
+extern void heap_give_back(void) __attribute__((weak)); // nt_core_heap.h: trả các khối lớn đang giữ tạm
+void *wow_mmap(size_t n, int prot, int flags, int fd, off_t off) {
+    if (!n || n >= TOP - LOW) { errno = n ? ENOMEM : EINVAL; return MAP_FAILED; }
+    void *p = map_step(n, prot, flags, fd, off);
+    if (p == MAP_FAILED) { if (heap_give_back) heap_give_back(); p = map_step(n, prot, flags, fd, off); }
+    if (p == MAP_FAILED) errno = ENOMEM;
+    return p;
 }
 
 // Heap nhỏ theo cỡ: mỗi khối có 16 byte đầu. Từ 128 KB trở lên thì xin thẳng hệ điều hành.
@@ -51,7 +88,7 @@ void *wow_malloc(size_t n) {
     if (n > TOP) { errno = ENOMEM; return NULL; }
     if (!n) n = 1;
     if (n + sizeof(Head) > BIG) {
-        Head *h = wow_mmap(n + sizeof(Head), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        Head *h = wow_mmap((n + sizeof(Head) + STEP - 1) & ~(size_t)(STEP - 1), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         if (h == MAP_FAILED) return NULL;
         *h = (Head){ LIVE, CLASSES, (u32)(((n + sizeof(Head) + STEP - 1) & ~(size_t)(STEP - 1)) - sizeof(Head)) };
         return h + 1;
@@ -91,7 +128,7 @@ void wow_free(void *p) {
     Head *h = head(p);
     if (!h) return;
     h->magic = DEAD;
-    if (h->cls == CLASSES) { munmap(h, h->size + sizeof(Head)); return; }
+    if (h->cls == CLASSES) { const size_t n = h->size + sizeof(Head); munmap(h, n); wow_unmapped(h, n); return; }
     pthread_mutex_lock(&heap_mu);
     Free *f = (Free *)h; f->next = lists[h->cls]; lists[h->cls] = f;
     pthread_mutex_unlock(&heap_mu);

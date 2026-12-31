@@ -108,8 +108,10 @@ static void lane_spill(Heap *h, Lane *l, u32 k) { // ngăn đầy: dồn một n
 #ifndef WOW_ON
 #define WOW_ON 0
 #endif
-static void *raw_new(u64 n, bool zero) { if (!WOW_ON) return zero ? calloc(1, n) : malloc(n); void *p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); return p == MAP_FAILED ? NULL : p; }
-static void raw_free(void *p, u64 n) { if (!WOW_ON) free(p); else munmap(p, n); }
+// Dưới WOW_MAP thì malloc của vg.h cắt từ khoang chung: mỗi khối một mmap vừa chậm vừa ăn 64 KB địa chỉ.
+enum { WOW_MAP = 1 << 17 };
+static void *raw_new(u64 n, bool zero) { if (!WOW_ON || n < WOW_MAP) return zero ? calloc(1, n) : malloc(n); void *p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); return p == MAP_FAILED ? NULL : p; }
+static void raw_free(void *p, u64 n) { if (!WOW_ON || n < WOW_MAP) free(p); else munmap(p, n); }
 // Khoang phiến: 4 MB một lần xin, phiến trả lại thì bỏ trang nhưng giữ địa chỉ cho lần sau
 static Slab *slab_bin[4096]; static u32 slab_bin_n; static pthread_mutex_t slab_mu = PTHREAD_MUTEX_INITIALIZER;
 static Slab *slab_new(void) {
@@ -147,9 +149,10 @@ static void slab_free(Slab *s) {
 // Khối lớn mmap riêng. Ngăn giữ tạm: tối đa 8 khối, 32 MB, mỗi khối nằm lại không quá hai lượt dọn
 enum { BIG_MAP = 1 << 20, KEEP_N = 8, KEEP_MAX = 32 << 20 };
 static struct { Huge *g; u64 n; u32 age; } keep[KEEP_N]; static _Atomic u64 keep_all; static pthread_mutex_t keep_mu = PTHREAD_MUTEX_INITIALIZER;
+static inline u64 map_from(void) { return WOW_ON ? WOW_MAP : BIG_MAP; } // từ cỡ này thì khối mmap riêng và được giữ tạm
 static Huge *big_new(u64 n, bool zero) {
     u64 len = (n + 4095) & ~4095ull; Huge *g = NULL; int at = -1;
-    if (WOW_ON || n < BIG_MAP || !opt_on(OPT_MEM_BACK)) { if ((g = raw_new(n, zero))) { g->maps = 0; ram_add(RAM_HEAP, (i64)n); } return g; }
+    if (n < map_from() || !opt_on(OPT_MEM_BACK)) { if ((g = raw_new(n, zero))) { g->maps = 0; ram_add(RAM_HEAP, (i64)n); } return g; }
     len = (len + (u64)sysconf(_SC_PAGESIZE) - 1) & ~((u64)sysconf(_SC_PAGESIZE) - 1);
     if (keep_all) {
         pthread_mutex_lock(&keep_mu);
@@ -187,6 +190,8 @@ static u64 keep_drop(u32 older) { // trả các khối đã nằm lại quá old
     while (k--) ram_free(g[k], n[k]); // ngoài khóa: trả 32 MB mất vài ms, HeapFree của game không được chờ chừng ấy
     return got;
 }
+void heap_give_back(void);
+void heap_give_back(void) { keep_drop(0); } // nt_wow_mem.c gọi khi hết địa chỉ thấp
 static bool big_linked(Heap *h) { return h != &proc_heap || opt_on(OPT_MEM_HEAP); } // bản không tối ưu: heap của tiến trình không nối khối, cho khỏi tốn khóa
 static void big_link(Heap *h, Huge *g) {
     g->heap = h; g->prev = g->next = NULL;
@@ -243,7 +248,7 @@ static void *heap_realloc(Heap *h, void *p, u64 n, bool zero, bool in_place) {
     Blk *b = blk_of(p);
     if (!b || n > 1ull << 46) return NULL;
     u64 old = b->size, room = blk_room(b);
-    if (n <= room && (in_place || b->cls != CLS_BIG)) b->size = n;
+    if (n <= room && (in_place || b->cls != CLS_BIG || (WOW_ON && n >= room / 2))) b->size = n;
     else if (in_place) return NULL;
     else if (b->cls == CLS_BIG && !WOW_ON && (n > CLS_MAX || !opt_on(OPT_MEM_HEAP))) {
         Huge *g = huge_of(b); h = g->heap;

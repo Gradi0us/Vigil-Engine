@@ -7,7 +7,7 @@ typedef struct { u32 prim; u8 dw, cw, kana, pad; } Ce;               // prim: c�
 typedef struct { const char *lang; const u16 *own; u32 han; } Sort; // own: nhóm chữ riêng của tiếng đó; han: bảng mã cho thứ tự chữ Hán
 typedef struct {
     const u16 *s; size_t n, i; u32 fl; const Sort *sort;
-    Ce q[24]; int qn, qi; u32 count, digits; u8 vowel;
+    const Ce *ascii; Ce q[24]; int qn, qi; u32 count, digits; u8 vowel;
     struct { u32 at; u8 w; } spec[64]; int specs;               // dấu nối, nháy đơn: chỉ phân hạng sau cùng
 } CeIter;
 
@@ -36,8 +36,11 @@ static const Sort sort_table[] = {
 };
 static const Sort *sort_of(const NlsLoc *l) {
     if (!l || !*l->name) return NULL;
+    static __thread const NlsLoc *last; static __thread const Sort *hit; // bảng ngôn ngữ là hằng: nhớ lần tra trước là đủ
+    if (l == last) return hit;
     const Sort *r = NULL;
     for (size_t i = 0; i < COUNT(sort_table); i++) { size_t n = strlen(sort_table[i].lang); if (!strncasecmp(l->name, sort_table[i].lang, n) && (!l->name[n] || l->name[n] == '-')) r = &sort_table[i]; }
+    last = l; hit = r;
     return r;
 }
 static const u8 latin_weight[26] = { 0x02, 0x09, 0x0a, 0x1a, 0x21, 0x23, 0x25, 0x2c, 0x32, 0x35, 0x36, 0x48, 0x51, 0x70, 0x7c, 0x7e, 0x89, 0x8a, 0x91, 0x99, 0x9f, 0xa2, 0xa4, 0xa6, 0xa7, 0xa9 };
@@ -131,6 +134,7 @@ static void ce_letter(CeIter *t, u32 u, u32 dw, u32 cw, u32 kana) {
     if (kind <= UK_LO || kind == UK_NL || kind == UK_NO || kind == UK_CO) ce_push(t, three(lo < 0x370 ? 0x0E : lo < 0x400 ? 0x0F : lo < 0x530 ? 0x10 : lo < 0x590 ? 0x11 : lo < 0x600 ? 0x12 : lo < 0x700 ? 0x13 : lo >= 0xE00 && lo < 0xE80 ? 0x1E : kind == UK_CO ? 0xFD : 0x24, lo) | (lo < 0x530 ? 0xE00000 : 0), dw, cw, 0);
     else ce_push(t, symbol_weight(u), dw, cw, 0);
 }
+MUTEX(ascii_mu);
 static void ce_fill(CeIter *t) { // đọc chữ kế tiếp cùng mọi dấu ghép theo sau
     const u16 *s = t->s; size_t n = t->n; u32 u, cw = 2, kana = 0;
     if (t->digits) t->digits--;
@@ -142,7 +146,11 @@ static void ce_fill(CeIter *t) { // đọc chữ kế tiếp cùng mọi dấu g
         u32 len = (u32)(e - z); ce_push(t, 0x0D010000 | (2 + (len >> 7 & 127)) << 8 | (2 + (len & 127)), 2, 2, 0);
         t->i = z; t->digits = len + 1; return;
     }
-    if (s[t->i] >= 'a' && s[t->i] <= 'z' && (t->i + 1 >= n || s[t->i + 1] < 0x80)) { t->q[t->qn++] = (Ce){ 0x0Eu << 24 | (u32)latin_weight[s[t->i] - 'a'] << 16, 2, 2, 0, 0 }; t->i++; return; }
+    const u16 at = s[t->i];
+    if (at < 0x80 && (t->i + 1 >= n || s[t->i + 1] < 0x80)) { // ASCII đứng riêng, không dấu ghép theo sau: tra bảng thay cho cả đoạn dưới
+        const Ce *e = &t->ascii[at];
+        if (e->prim) { if (!(t->fl & SF_SYMBOL) || e->prim >> 24 >= 0x0D) t->q[t->qn++] = *e; t->i++; return; }
+    }
     t->i += w_get(s, n, t->i, &u);
     if (u >= 0xFF01 && u <= 0xFF5E) { u -= 0xFEE0; cw |= 1; }
     else if (u == 0x3000) { u = ' '; cw |= 1; }
@@ -170,6 +178,22 @@ static void ce_fill(CeIter *t) { // đọc chữ kế tiếp cùng mọi dấu g
     for (int i = first; i < k; i++) if (part[i] && !uni_class(part[i])) ce_letter(t, part[i], 2, cw, kana);
     if (t->fl & SF_SYMBOL) { int w = from; for (int i = from; i < t->qn; i++) if (t->q[i].prim >> 24 >= 0x0D || !t->q[i].prim) t->q[w++] = t->q[i]; t->qn = w; }
 }
+static const Ce *ascii_table(const Sort *sort) { // prim 0: phải đi đường chung (dấu nối, nháy đơn, ký tự điều khiển, chữ I của tiếng Thổ)
+    static Ce tab[2][128]; static _Atomic int ready;
+    if (!atomic_load_explicit(&ready, memory_order_acquire)) {
+        LOCK(ascii_mu);
+        if (!ready) {
+            for (u32 u = 9; u < 0x7F; u++) {
+                if ((u > 13 && u < 0x20) || u == '-' || u == '\'') continue;
+                CeIter t; memset(&t, 0, sizeof t); ce_letter(&t, u, 2, 2, 0);
+                tab[0][u] = t.q[0]; if (u != 'I') tab[1][u] = t.q[0];
+            }
+            atomic_store_explicit(&ready, 1, memory_order_release);
+        }
+        UNLOCK(ascii_mu);
+    }
+    return tab[sort && (!strcmp(sort->lang, "tr") || !strcmp(sort->lang, "az"))];
+}
 static bool ce_next(CeIter *t, Ce *e) {
     for (;;) {
         while (t->qi == t->qn) { if (t->i >= t->n) return false; t->qi = t->qn = 0; ce_fill(t); }
@@ -189,7 +213,7 @@ static bool ce_next(CeIter *t, Ce *e) {
 static int collate(const Sort *sort, const u16 *a, size_t n, const u16 *b, size_t m, u32 fl) { // 1 nhỏ hơn, 2 bằng, 3 lớn hơn
     if (n == m && !memcmp(a, b, n * 2)) return 2;
     CeIter x, y; x.s = a; x.n = n; y.s = b; y.n = m;
-    x.i = y.i = 0; x.fl = y.fl = fl; x.sort = y.sort = sort; x.qn = x.qi = y.qn = y.qi = x.specs = y.specs = 0; x.count = y.count = x.digits = y.digits = 0; x.vowel = y.vowel = 0;
+    x.i = y.i = 0; x.fl = y.fl = fl; x.sort = y.sort = sort; x.qn = x.qi = y.qn = y.qi = x.specs = y.specs = 0; x.count = y.count = x.digits = y.digits = 0; x.vowel = y.vowel = 0; x.ascii = y.ascii = ascii_table(sort);
     int dw = 0, cw = 0, small = 0, kata = 0, half = 0;
     for (;;) {
         Ce p, q; bool have = ce_next(&x, &p), more = ce_next(&y, &q);
@@ -216,7 +240,7 @@ static size_t key_level(u8 *o, const Ce *e, size_t n, int what) { // một bậc
     return n;
 }
 static size_t sort_key(const Sort *sort, const u16 *s, size_t n, u32 fl, u8 **out) { // so bằng memcmp cho cùng thứ tự với collate
-    CeIter t; memset(&t, 0, sizeof t); t.s = s; t.n = n; t.fl = fl; t.sort = sort;
+    CeIter t; memset(&t, 0, sizeof t); t.s = s; t.n = n; t.fl = fl; t.sort = sort; t.ascii = ascii_table(sort);
     size_t cap = n * 2 + 64, k = 0, c = 0; Ce *e = malloc(cap * sizeof *e);
     while (ce_next(&t, &e[c])) if (++c == cap) e = realloc(e, (cap *= 2) * sizeof *e);
     u8 *o = *out = malloc(c * 9 + (size_t)t.specs * 4 + 32); bool kana = false;
@@ -235,9 +259,16 @@ static u64 compare_w(Cpu *c, const Sort *t, u32 fl, const u16 *a, i32 n, const u
     if (!sort_flags(fl)) return fail(c, E_BADFLAGS);
     return (u64)collate(t, a, n < 0 ? wlen(a) : (size_t)n, b, m < 0 ? wlen(b) : (size_t)m, fl);
 }
+static i32 widen_ascii(const char *s, i32 n, u16 *o, i32 cap) { // -1: có chữ ngoài ASCII hoặc quá dài
+    i32 i = 0;
+    for (; n < 0 ? s[i] != 0 : i < n; i++) { if (i == cap || s[i] & 0x80) return -1; o[i] = (u8)s[i]; }
+    return i;
+}
 static u64 compare_a(Cpu *c, const Sort *t, u32 fl, const char *a, i32 n, const char *b, i32 m) {
     if (!a || !b || n < -1 || m < -1) return fail(c, E_PARAM);
     if (!sort_flags(fl)) return fail(c, E_BADFLAGS);
+    u16 x[128], y[128]; const i32 i = widen_ascii(a, n, x, 128), j = i < 0 ? -1 : widen_ascii(b, m, y, 128);
+    if (j >= 0) return (u64)collate(t, x, (size_t)i, y, (size_t)j, fl);
     size_t p = a2w(a, n, NULL, 0) + 1, q = a2w(b, m, NULL, 0) + 1; u16 small[512], *w = p + q <= 512 ? small : malloc((p + q) * 2); a2w(a, n, w, p); a2w(b, m, w + p, q);
     int r = collate(t, w, p - 1, w + p, q - 1, fl); if (w != small) free(w); return (u64)r;
 }
@@ -260,7 +291,7 @@ F(FindStringOrdinal) {
 }
 // Tìm b ngay tại a[0]: trả số ô khớp, -1 nếu không. Không dừng giữa một chữ và dấu ghép của nó
 static i64 find_at(const Sort *sort, const u16 *a, size_t n, const u16 *b, size_t m, u32 fl) {
-    CeIter x, y; memset(&x, 0, sizeof x); memset(&y, 0, sizeof y); x.s = a; x.n = n; y.s = b; y.n = m; x.fl = y.fl = fl; x.sort = y.sort = sort;
+    CeIter x, y; memset(&x, 0, sizeof x); memset(&y, 0, sizeof y); x.s = a; x.n = n; y.s = b; y.n = m; x.fl = y.fl = fl; x.sort = y.sort = sort; x.ascii = y.ascii = ascii_table(sort);
     Ce p, q;
     while (ce_next(&y, &q)) if (!ce_next(&x, &p) || memcmp(&p, &q, sizeof p)) return -1;
     if (x.qi != x.qn || x.specs != y.specs) return -1;
