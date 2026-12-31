@@ -1568,8 +1568,8 @@ static u64 toolbar_proc(u32 h, u32 msg, u64 wp, u64 lp, bool uni) {
     case 0x418: return (u64)t->n;
     case 0x419: return (u64)(i64)tool_find(t, wp);
     case 0x41c: case 0x44d: return tool_add_strings(t, wp, lp, msg == 0x44d);
-    case 0x41d: if (!have || !lp) return 0; *(Rect *)lp = tool_rect(w, t, i); return 1;
-    case 0x433: { const int j = tool_find(t, wp); if (j < 0 || !lp) return 0; *(Rect *)lp = tool_rect(w, t, j); return 1; }
+    case 0x41d: if (!have || !lp || t->b[i].state & 8) return 0; *(Rect *)lp = tool_rect(w, t, i); return 1; // TB_GETITEMRECT, TB_GETRECT: nút ẩn không có khung
+    case 0x433: { const int j = tool_find(t, wp); if (j < 0 || !lp || t->b[j].state & 8) return 0; *(Rect *)lp = tool_rect(w, t, j); return 1; }
     case 0x41e: return 0;
     case 0x41f: t->bw = p.x > 0 ? p.x : 23; t->bh = p.y > 0 ? p.y : 22; redraw(h); return 1;
     case 0x420: if (p.x > 0) t->iw = p.x; if (p.y > 0) t->ih = p.y; return 1;

@@ -2508,7 +2508,7 @@ static u64 child_at(Cpu *c, u32 skip) {
     Win *w = win_get(arg(c, 0)); u64 r = 0;
     if (w && rect_has(client_box(w), p.x, p.y)) {
         Win *k = w->child;
-        while (k && (!rect_has(k->wr, p.x, p.y) || (skip & 1 && !(k->style & WS_VISIBLE)) || (skip & 2 && k->style & WS_DISABLED))) k = k->next;
+        while (k && (!rect_has(k->wr, p.x, p.y) || (skip & 1 && !(k->style & WS_VISIBLE)) || (skip & 2 && k->style & WS_DISABLED) || (skip & 4 && k->ex & 0x20))) k = k->next; // CWP_SKIPINVISIBLE, SKIPDISABLED, SKIPTRANSPARENT
         r = k ? k->h : w->h;
     }
     gui_unlock();

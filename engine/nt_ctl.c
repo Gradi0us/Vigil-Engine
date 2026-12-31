@@ -945,7 +945,7 @@ static u64 combo_proc(u32 h, u32 msg, u64 wp, u64 lp, bool uni) {
         else if (wp == 2) notify(h, 2);
         return 0;
     case WM_COMMAND: // tin từ ô nhập
-        if ((u32)lp == k->edit && !k->inner) { const u32 code = (u32)wp >> 16; if (code == 0x100) redraw(h), notify(h, 3); else if (code == 0x200) { combo_close(h, w, k, false); redraw(h); notify(h, 4); } else if (code == 0x300) notify(h, 5); else if (code == 0x400) notify(h, 6); }
+        if ((u32)lp == k->edit && !k->inner) { const u32 code = (u32)wp >> 16; if (code == 0x100) { send(k->edit, EM_SETSEL, 0, -1); redraw(h); notify(h, 3); } else if (code == 0x200) { combo_close(h, w, k, false); redraw(h); notify(h, 4); } else if (code == 0x300) notify(h, 5); else if (code == 0x400) notify(h, 6); }
         return 0;
     case WM_CTLCOLOREDIT: case WM_CTLCOLORSTATIC: case WM_CTLCOLORLISTBOX: { const u32 p = parent_of(h, NULL); return p ? send(p, msg, wp, lp) : 0; }
     case WM_SETTEXT: if (k->edit) { k->inner = true; r = gui_send(k->edit, msg, wp, lp, uni); k->inner = false; return r; } { u16 *t = dup_text(lp, uni); const int at = t ? (int)(i64)send(k->list, 0x1a2, -1, t) : -1; free(t); if (at >= 0) { send(k->list, 0x186, at, 0); combo_text_from_list(w, k); } return at >= 0; }
