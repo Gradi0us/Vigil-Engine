@@ -295,7 +295,7 @@ void clr_interp(ClrThread *t, Frame *unused) {
     OP(FLOORD): S(double, ip->d) = floor(S(double, ip->a)); NEXT; OP(CEILD): S(double, ip->d) = ceil(S(double, ip->a)); NEXT;
     OP(HASHOBJ): OP(REFEQ): OP(MEMCLS): OP(LDFE4): OP(LDFE8): OP(INCBR): OP(LISTGET): NEXT;
     OP(ABORTCK): if (unlikely(atomic_load_explicit(&t->aborting, memory_order_relaxed))) { SAVE; clr_throw_new(t, "System.Threading", "ThreadAbortException", NULL); } NEXT;
-    OP(HOT): { if (unlikely(atomic_load_explicit(&t->pend, memory_order_relaxed))) { SAVE; clr_pend(t); } Method *const m = fr->m; if (unlikely(++m->hot >= (u32)ip->a) && clr_jit_on && !m->jbad) { LOCKED(); const bool ok = clr_jit_compile(m); UNLOCK(); if (ok) GO; } NEXT; }
+    OP(HOT): { if (unlikely(atomic_load_explicit(&t->pend, memory_order_relaxed))) { SAVE; clr_pend(t); } Method *const m = fr->m; if (unlikely(++m->hot >= (u32)ip->a) && clr_jit_on && !m->jbad && !m->jcode) { LOCKED(); const bool ok = clr_jit_compile(m); UNLOCK(); if (ok) GO; } NEXT; }
     OP(TAIL): { // gọi đuôi: chép tham số về đầu khung rồi thay khung. a: chỗ tham số, b: op của lời gọi ngay sau
         const Ins *const q = ip + 1; u8 *const n = fp + ip->a; Method *m = q->p; SAVE;
         if (ip->b != OP_CALL) { Object *const o = *(Object **)n; if (unlikely(!o)) NEXT; if (ip->b == OP_CALLV) m = o->cls->vt[q->b]; else if (ip->b == OP_CALLC) m = cache_find(t, q->p, o); if (ip->b != OP_CALLN) *(u64 *)n += m->thisadj; }
