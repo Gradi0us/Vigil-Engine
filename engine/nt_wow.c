@@ -23,6 +23,7 @@ const char *wow_native_info(u32 k, void **fn);  // run.c
 void frame_run(void *jb, Cpu *c);
 extern char crt_iob[][48];                  // nt_crt_stdio.c
 bool wow_trace;
+__thread bool wow_moved; // SwitchToFiber đã đặt sẵn thanh ghi và chỗ chạy tiếp
 
 
 // ======== con trỏ ========
@@ -240,24 +241,37 @@ static u64 lock_cell(u32 *p) {
 #define CS_MAGIC 0x32335343u
 static u64 cs_cell(u32 *p, bool fresh) { // p[0] là DebugInfo: khối thật có số nhận dạng đứng trước
     u32 v = __atomic_load_n(p, __ATOMIC_ACQUIRE);
-    if (!fresh && v && v != ~0u && !(v & 15) && p[5] == (CS_MAGIC ^ v)) return v;
+    if (!fresh && v && v != ~0u && !(v & 15) && p[4] == (CS_MAGIC ^ v)) return v;
     u64 *q = wow_calloc(1, 64);
     if (!q) die("hết bộ nhớ thấp");
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_lock(&mu);
     v = p[0];
-    if (!fresh && v && p[5] == (CS_MAGIC ^ v)) { pthread_mutex_unlock(&mu); wow_free(q); return v; }
+    if (!fresh && v && p[4] == (CS_MAGIC ^ v)) { pthread_mutex_unlock(&mu); wow_free(q); return v; }
     u64 init = api_address("kernel32", "InitializeCriticalSection"); void *fn = NULL; // ô thật phải ở trạng thái mở
     u32 k; if (init && wow_is_stub(init, &k)) wow_native_info(k, &fn);
     if (fn) { Cpu t = { .r = { [RCX] = (u64)q }, .gs = self->cpu.gs }; u64 home[8]; t.r[RSP] = (u64)home; ((ApiFn)fn)(&t); }
-    p[1] = ~0u; p[2] = p[3] = p[4] = 0;
-    p[5] = CS_MAGIC ^ (u32)(u64)q;
+    p[1] = ~0u; p[2] = p[3] = p[5] = 0;
+    p[4] = CS_MAGIC ^ (u32)(u64)q; // ô LockSemaphore: chương trình không đụng tới
     __atomic_store_n(p, (u32)(u64)q, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&mu);
     return (u64)q;
 }
 
 u64 wow_cs_cell(u32 *p) { return cs_cell(p, false); }
+// Chép các trường mà chương trình hay nhìn (LockCount, RecursionCount, OwningThread) ra bản 24 byte. Chỉ chủ khóa ghi, nên khi nhả thì ghi trước.
+enum { CS_INIT = 1, CS_DELETE, CS_ENTER, CS_TRY, CS_LEAVE, CS_SPIN };
+void wow_cs_show(u32 *p, bool leaving);
+static i8 cs_kind(const char *n) {
+    if (!strstr(n, "CriticalSection")) return 0;
+    if (!strncmp(n, "Rtl", 3)) n += 3;
+    return !strncmp(n, "Init", 4) ? CS_INIT : !strcmp(n, "DeleteCriticalSection") ? CS_DELETE : !strcmp(n, "EnterCriticalSection") ? CS_ENTER : !strcmp(n, "TryEnterCriticalSection") ? CS_TRY : !strcmp(n, "LeaveCriticalSection") ? CS_LEAVE : !strcmp(n, "SetCriticalSectionSpinCount") ? CS_SPIN : 0;
+}
+static void cs_show(u32 *p, const u32 *cell, bool leaving) { // cell: khối thật, cùng thứ tự với CRITICAL_SECTION của x64
+    const u32 depth = leaving && cell[3] ? cell[3] - 1 : leaving ? 0 : cell[3];
+    p[2] = depth; p[3] = depth ? self->id : 0; if (!depth) p[1] = ~0u; else if (p[1] == ~0u) p[1] = ~1u;
+}
+void wow_cs_show(u32 *p, bool leaving) { cs_show(p, (u32 *)(u64)p[0], leaving); }
 
 // ======== printf, scanf ========
 // Đi theo chuỗi khuôn để biết mỗi tham số chiếm 4 hay 8 byte. Trả về chuỗi khuôn mới khi phải sửa (%p của 32 bit in 8 chữ số).
@@ -305,7 +319,7 @@ static void *spread(const void *fmt, bool wide, bool scan, u32 **src, u64 *out, 
 }
 
 // ======== cửa API ========
-typedef struct { const char *name, *sig, *dll; ApiFn fn; const WowSpecial *special; u16 bytes; bool stdcall_, scan; i8 copy; char hook; i16 slot; u8 group; } Nat; // slot > 0: hàm thứ slot - 1 của một giao diện COM
+typedef struct { const char *name, *sig, *dll; ApiFn fn; const WowSpecial *special; u16 bytes; bool stdcall_, scan; i8 copy, cs; char hook; i16 slot; u8 group; } Nat; // slot > 0: hàm thứ slot - 1 của một giao diện COM
 // Hàm trả về con trỏ tới vùng tĩnh của engine: chép xuống vùng thấp. Số dương: chừng ấy byte. -1: chuỗi, -2: chuỗi rộng, -3: struct lconv
 static const struct { const char *name; i8 copy; } copies[] = { { "localtime", 36 }, { "gmtime", 36 }, { "_localtime32", 36 }, { "_gmtime32", 36 }, { "_localtime64", 36 }, { "_gmtime64", 36 }, { "asctime", -1 }, { "ctime", -1 }, { "_ctime32", -1 }, { "_ctime64", -1 },
     { "strerror", -1 }, { "_strerror", -1 }, { "setlocale", -1 }, { "getenv", -1 }, { "inet_ntoa", -1 }, { "GetCommandLineA", -1 }, { "tmpnam", -1 }, { "_wcserror", -2 }, { "_wasctime", -2 }, { "_wctime", -2 }, { "_wgetenv", -2 }, { "GetCommandLineW", -2 }, { "_wsetlocale", -2 }, { "localeconv", -3 },
@@ -364,7 +378,9 @@ static const char *sig_find(const char *name) {
         {"RtlEnumerateGenericTableWithoutSplaying","sppP"},
         {"RtlInitializeBitMapEx","sippq"}, {"RtlFindClearBitsAndSetEx","sqpqq"},
         {"RtlNumberOfSetBitsEx","sqp"},
-        {"DWriteCreateFactory","siipJ1"}, {"VirtualAlloc2","spppiiipi"},
+        {"DWriteCreateFactory","siipJ1"}, {"VirtualAlloc2","spppiiipi"}, {"VirtualAlloc2FromApp","spppiiipi"}, {"MapViewOfFile3","sppppqiiipi"}, {"MapViewOfFile3FromApp","sppppqiiipi"}, {"MapViewOfFileNuma2","spppqpiiii"}, {"GetWriteWatch","siipippp"}, {"GetProcessHeaps","siip"}, {"PostQueuedCompletionStatus","sipipp"},
+        {"RtlEnterCriticalSection","siK"}, {"RtlLeaveCriticalSection","siK"}, {"RtlTryEnterCriticalSection","siK"}, {"RtlDeleteCriticalSection","siK"}, {"RtlInitializeCriticalSection","siK"}, {"RtlInitializeCriticalSectionAndSpinCount","siKi"},
+        {"RtlInitializeCriticalSectionEx","siKii"}, {"RtlSetCriticalSectionSpinCount","siKi"}, {"RtlIsCriticalSectionLocked","siK"}, {"RtlIsCriticalSectionLockedByThread","siK"},
         // A certificate context is an owned, retained object, not a temporary
         // CERT_CONTEXT struct. The EKU output has a variable sized pointer tail.
         {"CertAddCertificateContextToStore","sippiP"}, {"CertAddCertificateLinkToStore","sippiP"},
@@ -747,7 +763,7 @@ u32 wow_stub_named(const char *dll, const char *name, u64 at64) { // at64: cửa
     x->name = wow_strdup(name); x->fn = (ApiFn)fn;
     x->sig = !strcmp(dll,"user32.dll") && !strncmp(name,"vg_",3)
         ? sig_find("DefWindowProcW") : sig_find(name);
-    x->scan = strstr(name, "scanf") != NULL;
+    x->scan = strstr(name, "scanf") != NULL; x->cs = cs_kind(name);
     for (size_t j = 0; j < sizeof copies / sizeof *copies; j++) if (!strcmp(copies[j].name, name)) x->copy = copies[j].copy;
     x->stdcall_ = x->sig ? x->sig[0] == 's' : strcmp(dll, "crt") != 0;
     x->bytes = x->sig ? (u16)sig_bytes(x->sig) : 0;
@@ -845,7 +861,7 @@ static u64 thunk(Cpu *c, Nat *x, ApiFn fn, u32 *a, u32 sp) {
     u32 *handle32 = NULL, *io32 = NULL;
     struct { const WowLayout *l; u32 at; void *tmp; } st[8], same[8]; int sts = 0, sames = 0;
     struct { int slot; bool dbl; } fl[8]; int fls = 0;
-    struct { u32 at, n; int iface; u64 *t; } arr[6]; int arrs = 0; void *drop[8]; int drops = 0; Over *over = NULL; u32 gone = 0; Lent *fwd = NULL; Wave *wave = NULL;
+    struct { u32 at, n; int iface; u64 *t; } arr[6]; int arrs = 0; void *drop[8]; int drops = 0; Over *over = NULL; u32 gone = 0; Lent *fwd = NULL; Wave *wave = NULL; u32 *cs_low = NULL;
     u32 *from[24]; int n = 0; void *fmt = NULL, *newfmt = NULL; bool wide = false; int fmt_slot = 0;
     const char *s = x->sig ? sig_args(x->sig) : "pppppppppp";
     if (!x->sig && x->stdcall_) die("chưa biết hàm %s nhận mấy tham số (mã 32 bit gọi từ %#x)", x->name, a[-1]);
@@ -964,7 +980,12 @@ static u64 thunk(Cpu *c, Nat *x, ApiFn fn, u32 *a, u32 sp) {
             break;
         }
         case 'E': case 'H': { u32 at = *q++; void *t = at ? *s == 'E' ? wow_sends(at, wow_iface_named("IXAudio2Voice")) : wow_chain(at, wow_iface_named("IUnknown")) : NULL; if (t && drops < 8) drop[drops++] = t; v[n++] = (u64)t; break; }
-        case 'K': { u32 at = *q++; if (strstr(x->name, "DeleteCriticalSection")) gone = at; v[n++] = at ? cs_cell((u32 *)(u64)at, !strncmp(x->name, "Init", 4) || !strncmp(x->name, "RtlInit", 7)) : 0; break; }
+        case 'K': {
+            u32 at = *q++; if (x->cs == CS_DELETE) gone = at;
+            v[n++] = at ? cs_cell((u32 *)(u64)at, x->cs == CS_INIT) : 0;
+            if (at && x->cs >= CS_INIT) { cs_low = (u32 *)(u64)at; if (x->cs == CS_LEAVE) cs_show(cs_low, (u32 *)v[n - 1], true); }
+            break;
+        }
         case 'L': { u32 at = *q++; v[n++] = at ? lock_cell((u32 *)(u64)at) : 0; break; }
         case 'A': case 'W': {
             int ck = digit(s[1]); u32 at = *q++, cnt = ck < n ? *from[ck] : q[ck - n - 1], step = *s == 'A' ? 1 : 2;
@@ -1037,6 +1058,8 @@ static u64 thunk(Cpu *c, Nat *x, ApiFn fn, u32 *a, u32 sp) {
     }
     if (v[0] == (u64)sd && !strcmp(x->name,"GetSecurityDescriptorLength")) r = 20;
     if (wow_errno) *(i32 *)(c->fs + WOW_ERRNO) = *wow_errno;
+    if (cs_low && (x->cs == CS_ENTER || (x->cs == CS_TRY && (u32)r))) cs_show(cs_low, (u32 *)(u64)cs_low[0], false);
+    else if (cs_low && (x->cs == CS_INIT || x->cs == CS_SPIN)) cs_low[5] = ((u32 *)(u64)cs_low[0])[8];
     if (gone) { u32 *p = (u32 *)(u64)gone, cell = p[0]; memset(p, 0, 24); wow_free((void *)(u64)cell); }
     if (over) { pthread_mutex_lock(&over_mu); over_down(over); pthread_mutex_unlock(&over_mu); }
     if (fwd) lent_sync(fwd, false);
@@ -1095,9 +1118,12 @@ void wow_native(Cpu *c, u32 k) {
     if (wow_trace) fprintf(stderr, "[%u] %s = %lx\n", self->id, x->name, (long)v);
     if (atomic_load_explicit(&over_wait, memory_order_relaxed) > 0) over_sync();
     if (atomic_load_explicit(&wave_wait, memory_order_relaxed) > 0) wave_sync();
-    c->r[RAX] = (u32)v; c->r[RDX] = v >> 32; c->r[RCX] = 0;
-    c->r[RSP] = sp + 4 + (x->stdcall_ ? x->bytes : 0u);
-    c->rip = back;
+    if (__builtin_expect(wow_moved, 0)) wow_moved = false;
+    else {
+        c->r[RAX] = (u32)v; c->r[RDX] = v >> 32; c->r[RCX] = 0;
+        c->r[RSP] = sp + 4 + (x->stdcall_ ? x->bytes : 0u);
+        c->rip = back;
+    }
     *(u32 *)(c->fs + 0x34) = get_err(c);
     atomic_store(&c->in_api, 0);
     if (atomic_load(&c->poll)) c->stop |= 2;

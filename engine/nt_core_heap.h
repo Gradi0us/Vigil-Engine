@@ -18,9 +18,11 @@ typedef struct Heap {
     u32 magic, flags; pthread_mutex_t mu; Huge big; Slab *slabs; struct Heap *next, *prev;
     void *pool[CLS_N]; _Atomic u32 pooled[CLS_N];      // kho chung, giữ mu
     Lane *lane;                                       // heap riêng: LANES ngăn. NULL với heap của tiến trình
+    u64 max; _Atomic u64 used;                        // heap cỡ cố định: trần và phần đã cấp. max 0: lớn tùy ý
+    _Atomic u32 owner; u32 depth; pthread_mutex_t user; // HeapLock: luồng đang giữ
 } Heap;
 _Static_assert(sizeof(Blk) == 16 && sizeof(Huge) % 16 == 0 && sizeof(Slab) % 16 == 0, "Blk");
-static Heap proc_heap = { .magic = HEAP_MAGIC, .mu = PTHREAD_MUTEX_INITIALIZER };
+static Heap proc_heap = { .magic = HEAP_MAGIC, .mu = PTHREAD_MUTEX_INITIALIZER, .user = PTHREAD_MUTEX_INITIALIZER };
 
 // Nhãn phụ thuộc địa chỉ: con trỏ lạ, khối đã thả hay khối bị chép đi nơi khác đều lộ ra
 static inline u32 blk_tag(const Blk *b) { return BLK_SEED ^ (u32)((u64)b >> 4); }
@@ -342,7 +344,7 @@ static u64 heap_compact(void) { if (my_lane) lane_flush(&proc_heap, my_lane, ~0u
 
 static Heap *heap_new(u32 flags) {
     Heap *h = calloc(1, sizeof *h); if (!h) return NULL;
-    h->magic = HEAP_MAGIC; h->flags = flags; pthread_mutex_init(&h->mu, NULL);
+    h->magic = HEAP_MAGIC; h->flags = flags; pthread_mutex_init(&h->mu, NULL); pthread_mutex_init(&h->user, NULL);
     if (opt_on(OPT_MEM_HEAP)) h->lane = calloc(LANES, sizeof(Lane));
     pthread_mutex_lock(&tidy_mu); h->next = heap_list; if (h->next) h->next->prev = h; heap_list = h; pthread_mutex_unlock(&tidy_mu);
     return h;
@@ -351,7 +353,7 @@ static void heap_drop(Heap *h) {
     pthread_mutex_lock(&tidy_mu); *(h->prev ? &h->prev->next : &heap_list) = h->next; if (h->next) h->next->prev = h->prev; pthread_mutex_unlock(&tidy_mu);
     for (Huge *g = h->big.next, *n; g; g = n) { n = g->next; g->b.tag = 0; big_free(g); }
     for (Slab *s = h->slabs, *n; s; s = n) { n = s->next; slab_free(s); }
-    h->magic = 0; pthread_mutex_destroy(&h->mu); free(h->lane); free(h);
+    h->magic = 0; pthread_mutex_destroy(&h->mu); pthread_mutex_destroy(&h->user); free(h->lane); free(h);
 }
 // Khối đang sống đứng sau p (NULL: khối đầu tiên). Thứ tự: hết các phiến rồi tới khối lớn. NULL là hết
 static Blk *heap_next(Heap *h, const void *p) {

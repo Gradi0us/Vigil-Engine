@@ -553,13 +553,14 @@ static u32 divide_error(Cpu *c) { // chia cho 0 hay thương quá to: nhìn lạ
 }
 
 extern bool driver_fault(Cpu *c) __attribute__((weak)); // nt_driver_may.c: lệnh của nhân mà máy chủ driver làm thay được (CR8, trang KUSER_SHARED_DATA)
+extern bool vm_guard_hit_for(u64 at, bool wr); // nt_core.c
 static _Noreturn void fault_entry(void) { // đã rời signal handler, đang ở ngăn xếp thường của máy
     in_handler = 0;
     Cpu *c = &self->cpu; Rec r = { 0 }; XCtx xc; Ctx *x = &xc.c; bool bad_jump = false, memory = fault.sig == SIGSEGV || fault.sig == SIGBUS, overflow = false;
     if (memory) {
         bad_jump = fault.addr - c->rip < 16 || c->rip >> 47; // không đọc được chính lệnh cần chạy: nhảy vào chỗ trống. Địa chỉ quá 47 bit thì nhân không cho biết nó là gì (x64 báo 0, ARM64 bỏ byte cao)
         overflow = !bad_jump && guard_hit(fault.addr);
-        r.code = overflow ? ST_STACK_OVERFLOW : !bad_jump && vm_guard_hit(fault.addr) ? ST_GUARD_PAGE : ST_ACCESS;
+        r.code = overflow ? ST_STACK_OVERFLOW : !bad_jump && vm_guard_hit_for(fault.addr, fault.write) ? ST_GUARD_PAGE : ST_ACCESS;
         r.n = 2; r.info[0] = bad_jump ? 8 : (u64)fault.write; r.info[1] = bad_jump ? c->rip : fault.addr;
     } else if (fault.sig == SIGFPE) r.code = divide_error(c);
     else if (fault.sig == SIGTRAP) { r.code = ST_BREAKPOINT; r.n = 1; }
@@ -716,6 +717,7 @@ API(RaiseFailFastException) { // chết ngay, không cho ai bắt
     if (!r->addr) r->addr = x.rip;
     report(r, &x, false); process_exit(r->code);
 }
+u64 vg_raise(Cpu *c, u32 code); u64 vg_raise(Cpu *c, u32 code) { XCtx x; Rec r = { .code = code }; ctx_of_caller(c, &x.c); ctx_extend(c, &x); r.addr = x.c.rip; raise_exception(c, &r, &x.c); } // hàm API tự ném, như thể người gọi ném
 API(RtlRaiseException) { XCtx x; Rec *r = P(Rec, 0); ctx_of_caller(c, &x.c); ctx_extend(c, &x); r->addr = x.c.rip; raise_exception(c, r, &x.c); }
 API(RtlRaiseStatus) { XCtx x; ctx_of_caller(c, &x.c); ctx_extend(c, &x); Rec r = { .code = U32(0), .flags = F_NONCONTINUABLE, .addr = x.c.rip }; raise_exception(c, &r, &x.c); }
 API(RtlCaptureContext) { Ctx x; ctx_of_caller(c, &x); memcpy(P(void, 0), &x, sizeof x); return 0; }
@@ -856,8 +858,9 @@ u32 thread_suspend(struct ThreadObj *o); u32 thread_resume(struct ThreadObj *o);
 int thread_peek(struct ThreadObj *o, void *out, void (*copy)(Cpu *, void *));
 bool thread_poke(struct ThreadObj *o, const void *x, size_t n);
 
+extern Obj *sync_handle(Cpu *, u64, int, u32); // nt_core.c
 API(GetThreadContext) {
-    Obj *o = handle_get(arg(c, 0), OBJ_THREAD); Thread *t = thread_of_obj(o); XCtx x; Ctx *out = P(Ctx, 1); bool ok = false;
+    Obj *o = sync_handle(c, arg(c, 0), OBJ_THREAD, 8); Thread *t = thread_of_obj(o); XCtx x; Ctx *out = P(Ctx, 1); bool ok = false;
     if (t && t == self) { ctx_of_caller(c, &x.c); ctx_extend(c, &x); ok = true; }
     else if (t) { // luồng chưa bị dừng thì dừng nó một thoáng, để không đọc phải trạng thái dở dang
         thread_suspend((void *)o); ok = thread_peek((void *)o, &x, ctx_copy) != 0; thread_resume((void *)o);
@@ -868,7 +871,7 @@ API(GetThreadContext) {
     return ok;
 }
 API(SetThreadContext) { // luồng phải đang bị SuspendThread
-    Obj *o = handle_get(arg(c, 0), OBJ_THREAD); Thread *t = thread_of_obj(o); XCtx x; const XArea *a = ctx_xarea(P(Ctx, 1));
+    Obj *o = sync_handle(c, arg(c, 0), OBJ_THREAD, 0x10); Thread *t = thread_of_obj(o); XCtx x; const XArea *a = ctx_xarea(P(Ctx, 1));
     memcpy(&x.c, P(void, 1), sizeof x.c); x.c.flags &= ~(u32)HAS_XSTATE;
     if (a) { ctx_extend(c, &x); x.x.mask = a->mask; memcpy(x.x.high, a->high, sizeof x.x.high); }
     bool ok = t && t != self && thread_poke((void *)o, &x, sizeof x);

@@ -1,5 +1,6 @@
 // Ngoại lệ có cấu trúc của mã 32 bit: chuỗi khung bắt đầu ở fs:[0], bộ xử lý vectored, bộ lọc cuối cùng, setjmp.
 #include "nt_wow.h"
+#include "nt_obj.h"
 
 typedef struct { u32 code, flags, next, at, n, info[15]; } Rec32;           // EXCEPTION_RECORD
 typedef struct { u32 flags, dr[6]; u8 fpu[112]; u32 gs, fs, es, ds, edi, esi, ebx, edx, ecx, eax, ebp, eip, cs, eflags, esp, ss; u8 ext[512]; } Ctx32; // CONTEXT
@@ -93,17 +94,19 @@ _Noreturn void wow_raise(Cpu *c, u32 code, u32 flags, u32 at, int n, const u32 *
 
 // GetThreadContext, SetThreadContext: engine giữ khối CONTEXT của x64, chép qua lại những thanh ghi có ở cả hai
 static const struct { u16 o32, o64; } regs[] = { { offsetof(Ctx32, eax), 0x78 }, { offsetof(Ctx32, ecx), 0x80 }, { offsetof(Ctx32, edx), 0x88 }, { offsetof(Ctx32, ebx), 0x90 }, { offsetof(Ctx32, esp), 0x98 }, { offsetof(Ctx32, ebp), 0xa0 }, { offsetof(Ctx32, esi), 0xa8 }, { offsetof(Ctx32, edi), 0xb0 }, { offsetof(Ctx32, eip), 0xf8 } };
+extern u64 *thread_debug_regs(Obj *o); // nt_thread.c
 bool wow_r_GetThreadContext(Cpu *c, u32 *a, u64 *out);
 bool wow_r_GetThreadContext(Cpu *c, u32 *a, u64 *out) {
     _Alignas(16) u8 x[1232] = { 0 }; Ctx32 *o = PTR(Ctx32, a[1]); u32 fl = 0x10000b;
+    if (!(o->flags & 0x1003f)) { set_err(c, 87); *out = 0; return true; }
     memcpy(x + 0x30, &fl, 4); *out = wow_engine_at(c, api_address("kernel32", "GetThreadContext"), 2, (u64[]){ wow_ptr64(a[0]), (u64)x });
-    if (!(u32)*out) return true;
+    if (!(u32)*out) { if (get_err(c) == 31) set_err(c, 5); return true; } // luồng đã xong: bản 32 bit báo khác
     if (o->flags & 3) for (size_t k = 0; k < sizeof regs / sizeof *regs; k++) memcpy((u8 *)o + regs[k].o32, x + regs[k].o64, 4);
     if (o->flags & 1) memcpy(&o->eflags, x + 0x44, 4);
     if (o->flags & 5) { o->gs = o->es = o->ds = o->ss = 0x2b; o->fs = 0x53; o->cs = 0x23; }
     if (o->flags & 8) memset(o->fpu, 0, sizeof o->fpu), o->fpu[0] = 0x7f, o->fpu[1] = 2, memset(o->fpu + 8, 0xff, 4);
     if (o->flags & 0x20) memcpy(o->ext, x + 0x100, 512);
-    if (o->flags & 0x10) memset(o->dr, 0, sizeof o->dr);
+    if (o->flags & 0x10) { Obj *t = handle_get(wow_ptr64(a[0]), OBJ_THREAD); for (int k = 0; k < 6; k++) o->dr[k] = t ? (u32)thread_debug_regs(t)[k] : 0; obj_put(t); }
     return true;
 }
 bool wow_r_SetThreadContext(Cpu *c, u32 *a, u64 *out);
@@ -111,6 +114,8 @@ bool wow_r_SetThreadContext(Cpu *c, u32 *a, u64 *out) {
     _Alignas(16) u8 x[1232] = { 0 }; const Ctx32 *o = PTR(Ctx32, a[1]); u32 fl = 0x100003; u64 h = wow_ptr64(a[0]);
     memcpy(x + 0x30, &fl, 4);
     if (!(u32)wow_engine_at(c, api_address("kernel32", "GetThreadContext"), 2, (u64[]){ h, (u64)x })) { *out = 0; return true; }
+    if (o->flags & 0x10) { Obj *t = handle_get(h, OBJ_THREAD); for (int k = 0; t && k < 6; k++) thread_debug_regs(t)[k] = o->dr[k]; obj_put(t); }
+    if (!(o->flags & 3)) { *out = 1; return true; } // không đổi thanh ghi thường: đừng áp lại trạng thái vừa đọc
     for (size_t k = 0; k < sizeof regs / sizeof *regs; k++) { bool ctl = regs[k].o32 == offsetof(Ctx32, esp) || regs[k].o32 == offsetof(Ctx32, ebp) || regs[k].o32 == offsetof(Ctx32, eip); if (o->flags & (ctl ? 1 : 2)) { u64 v = *(const u32 *)(const void *)((const u8 *)o + regs[k].o32); memcpy(x + regs[k].o64, &v, 8); } }
     if (o->flags & 1) memcpy(x + 0x44, &o->eflags, 4);
     *out = wow_engine_at(c, api_address("kernel32", "SetThreadContext"), 2, (u64[]){ h, (u64)x });

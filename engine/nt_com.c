@@ -342,7 +342,9 @@ F(CoGetMallocOnly) { c->r[RDX] = arg(c, 0); c->r[RCX] = 1; return f_CoGetMalloc(
 
 // ======== IStream: trên HGLOBAL hoặc trên tệp ========
 
-typedef struct { _Atomic u32 ref; u8 *mem; u64 size; bool own; pthread_mutex_t mu; } Glob;          // khối nhớ mà nhiều IStream bản sao cùng dùng
+static u64 k32(const char *fn, int n, const u64 *a) { return guest_call(&self->cpu, api_address("kernel32", fn), n, a); }
+extern void *hglobal_ptr(u64 h); extern u64 hglobal_size(u64 h); // nt_core.c
+typedef struct { _Atomic u32 ref; u8 *mem; u64 size; bool own; pthread_mutex_t mu; u64 h; } Glob; // h: HGLOBAL người gọi thấy; dữ liệu có thể dời chỗ nên hỏi lại mem mỗi lần          // khối nhớ mà nhiều IStream bản sao cùng dùng
 typedef struct { u64 vt; _Atomic u32 ref; u32 mode; Glob *g; int fd; u64 pos; char name[260]; } Stream; // fd >= 0: tệp
 static const Guid IID_IStream = { 0x0c, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } }, IID_ISequentialStream = { 0x0c733a30, 0x2a1c, 0x11ce, { 0xad, 0xe5, 0, 0xaa, 0, 0x44, 0x77, 0x3d } };
 static Stream *stream_new(Glob *g, int fd);
@@ -357,17 +359,22 @@ F(st_release) {
     Stream *s = P(Stream, 0); u32 n = atomic_fetch_sub(&s->ref, 1) - 1;
     if (n) return n;
     if (s->fd >= 0) close(s->fd);
-    if (s->g && atomic_fetch_sub(&s->g->ref, 1) == 1) { if (s->g->own) proc_free(s->g->mem); pthread_mutex_destroy(&s->g->mu); free(s->g); }
+    if (s->g && atomic_fetch_sub(&s->g->ref, 1) == 1) { if (s->g->own) { if (s->g->h) k32("GlobalFree", 1, &s->g->h); else proc_free(s->g->mem); } pthread_mutex_destroy(&s->g->mu); free(s->g); }
     free(s); return 0;
 }
 static u32 st_read(Stream *s, void *buf, u32 n, u32 *got) {
     ssize_t r = 0;
     if (s->fd >= 0) { u32 k = 0; while (k < n && (r = pread(s->fd, (u8 *)buf + k, n - k, (off_t)(s->pos + k))) > 0) k += (u32)r; n = k; }
-    else { LOCK(s->g->mu); u64 left = s->pos < s->g->size ? s->g->size - s->pos : 0; if (n > left) n = (u32)left; if (n) memcpy(buf, s->g->mem + s->pos, n); UNLOCK(s->g->mu); }
+    else { LOCK(s->g->mu); if (s->g->h) s->g->mem = hglobal_ptr(s->g->h); u64 left = s->pos < s->g->size ? s->g->size - s->pos : 0; if (n > left) n = (u32)left; if (n) memcpy(buf, s->g->mem + s->pos, n); UNLOCK(s->g->mu); }
     s->pos += n; *got = n;
     return r < 0 ? 0x8003001Eu : S_OK; // STG_E_READFAULT
 }
 static bool glob_size(Glob *g, u64 n) { // đang giữ mu
+    if (g->h) {
+        if (n > hglobal_size(g->h) && k32("GlobalReAlloc", 3, (u64[]){ g->h, n < 64 ? 64 : n + n / 2, 0x42 }) != g->h) return false;
+        g->mem = hglobal_ptr(g->h); if (n > g->size && g->mem) memset(g->mem + g->size, 0, n - g->size);
+        g->size = n; return true;
+    }
     if (n > proc_size(g->mem) || proc_size(g->mem) == ~0ull) { u8 *m = proc_realloc(g->mem, n < 64 ? 64 : n + n / 2); if (!m) return false; memset(m + g->size, 0, proc_size(m) - g->size); g->mem = m; }
     if (n > g->size) memset(g->mem + g->size, 0, n - g->size);
     g->size = n; return true;
@@ -375,7 +382,7 @@ static bool glob_size(Glob *g, u64 n) { // đang giữ mu
 static u32 st_write(Stream *s, const void *buf, u32 n, u32 *put) {
     *put = 0;
     if (s->fd >= 0) { if (!(s->mode & 3)) return 0x80030005u; ssize_t r = pwrite(s->fd, buf, n, (off_t)s->pos); if (r < 0) return 0x8003001Du; n = (u32)r; }
-    else { LOCK(s->g->mu); bool ok = s->pos + n <= s->g->size || glob_size(s->g, s->pos + n); if (ok && n) memcpy(s->g->mem + s->pos, buf, n); UNLOCK(s->g->mu); if (!ok) return 0x80030070u; }
+    else { LOCK(s->g->mu); if (s->g->h) s->g->mem = hglobal_ptr(s->g->h); bool ok = s->pos + n <= s->g->size || glob_size(s->g, s->pos + n); if (ok && n) memcpy(s->g->mem + s->pos, buf, n); UNLOCK(s->g->mu); if (!ok) return 0x80030070u; }
     s->pos += n; *put = n; return S_OK;
 }
 F(st_read_) { u32 n; if (!arg(c, 1)) return 0x80030009u; u32 r = st_read(P(Stream, 0), P(void, 1), U32(2), &n); if (P(u32, 3)) *P(u32, 3) = n; return r ? r : S_OK; }
@@ -412,8 +419,8 @@ static Stream *stream_new(Glob *g, int fd) {
     return s;
 }
 static Stream *stream_mem(void *mem, u64 size, bool own) { Glob *g = calloc(1, sizeof(*g)); if (!g) die("hết bộ nhớ"); atomic_init(&g->ref, 1); g->mem = mem; g->size = size; g->own = own; pthread_mutex_init(&g->mu, NULL); return stream_new(g, -1); }
-F(CreateStreamOnHGlobal) { void *m = P(void, 0); if (!arg(c, 2)) return E_INVALIDARG; if (!m) m = proc_alloc(0, true); u64 n = proc_size(m); if (n == ~0ull) return E_INVALIDARG; *P(u64, 2) = (u64)stream_mem(m, n, U32(1)); return S_OK; }
-F(GetHGlobalFromStream) { Stream *s = P(Stream, 0); if (!s || !s->g || !arg(c, 1)) return E_INVALIDARG; *P(u64, 1) = (u64)s->g->mem; return S_OK; }
+F(CreateStreamOnHGlobal) { u64 h = arg(c, 0); if (!arg(c, 2)) return E_INVALIDARG; if (!h) h = k32("GlobalAlloc", 2, (u64[]){ 0x42, 0 }); u64 n = hglobal_size(h); if (n == ~0ull) return E_INVALIDARG; Stream *s = stream_mem(hglobal_ptr(h), n, U32(1)); s->g->h = h; *P(u64, 2) = (u64)s; return S_OK; }
+F(GetHGlobalFromStream) { Stream *s = P(Stream, 0); if (!s || !s->g || !arg(c, 1)) return E_INVALIDARG; *P(u64, 1) = s->g->h ? s->g->h : (u64)s->g->mem; return S_OK; }
 F(SHCreateMemStream) { u32 n = arg(c, 0) ? U32(1) : 0; void *m = proc_alloc(n, true); if (!m) return 0; if (n) memcpy(m, P(void, 0), n); return (u64)stream_mem(m, n, true); }
 static u32 stream_file(const char *name, u32 mode, bool create, u64 *out) {
     char h[4096]; *out = 0;

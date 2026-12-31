@@ -299,9 +299,20 @@ AW(CreateBoundaryDescriptor) { (void)w; return bare_object(); }
 F(DeleteBoundaryDescriptor) { handle_close(arg(c, 0)); return 0; }
 F(AddSIDToBoundaryDescriptor) { return 1; }
 F(AddIntegrityLabelToBoundaryDescriptor) { return 1; }
-AW(CreatePrivateNamespace) { (void)w; return bare_object(); }
-AW(OpenPrivateNamespace) { (void)w; return fail(c, E_NOFILE); }
-F(ClosePrivateNamespace) { return handle_close(arg(c, 0)); }
+// Bí danh đang mở của tiến trình: tên "bí danh\X" là một tên trong không gian ấy. Tiến trình khác không mở được.
+typedef struct Alias { struct Alias *next; u64 h; char name[]; } Alias;
+static Alias *aliases; MUTEX(alias_mu);
+bool private_alias(const char *name, size_t n); // nt_proc.c hỏi; n: độ dài phần bí danh
+bool private_alias(const char *name, size_t n) { bool hit = false; LOCK(alias_mu); for (Alias *a = aliases; a && !hit; a = a->next) hit = strlen(a->name) == n && !cmpin(a->name, name, n); UNLOCK(alias_mu); return hit; }
+AW(CreatePrivateNamespace) { // (quyền, ranh giới, bí danh)
+    STR(n, 2); if (!n || !*n || !arg(c, 1)) return fail(c, E_PARAM);
+    if (private_alias(n, strlen(n))) return fail(c, E_EXISTS);
+    Alias *a = malloc(sizeof *a + strlen(n) + 1); if (!a) return fail(c, E_MEMORY);
+    strcpy(a->name, n); const u64 h = a->h = bare_object(); LOCK(alias_mu); a->next = aliases; aliases = a; UNLOCK(alias_mu);
+    return h;
+}
+AW(OpenPrivateNamespace) { STR(n, 1); return n && private_alias(n, strlen(n)) ? bare_object() : fail(c, E_NOPATH); }
+F(ClosePrivateNamespace) { LOCK(alias_mu); for (Alias **p = &aliases; *p; p = &(*p)->next) if ((*p)->h == arg(c, 0)) { Alias *a = *p; *p = a->next; free(a); break; } UNLOCK(alias_mu); return handle_close(arg(c, 0)); }
 // Cổng nối tiếp: không có cổng nào nên không handle nào hợp lệ
 #define NOCOMM(n) F(n) { return fail(c, E_HANDLE); }
 NOCOMM(GetCommState) NOCOMM(SetCommState) NOCOMM(GetCommTimeouts) NOCOMM(SetCommTimeouts) NOCOMM(GetCommMask) NOCOMM(SetCommMask) NOCOMM(GetCommProperties) NOCOMM(GetCommModemStatus) NOCOMM(ClearCommError) NOCOMM(PurgeComm) NOCOMM(SetupComm) NOCOMM(EscapeCommFunction) NOCOMM(WaitCommEvent) NOCOMM(SetCommBreak) NOCOMM(ClearCommBreak)

@@ -1717,10 +1717,11 @@ API(user32_WaitMessage) { Queue *q = queue(); Msg m; while (!peek(q, &m, 0, 0, 0
 static u64 msg_wait(u32 n, u64 handles, bool all, u32 ms, bool alertable) {
     Queue *q = queue();
     const double end = ms == ~0u ? 1e18 : screen_ms() + ms;
-    const bool joint = n && n < 64 && !all; u64 list[64];
+    const bool joint = (n || alertable) && n < 64 && !all; u64 list[64];
     if (joint) { // chờ handle của chương trình và hàng đợi trong cùng một giấc ngủ
         if (!q->event) { const u64 h = kcall("CreateEventW", 4, (u64)0, (u64)0, (u64)0, (u64)0); gui_lock(); q->event = h; gui_unlock(); }
-        memcpy(list, (void *)handles, n * 8); list[n] = q->event;
+        if (n) memcpy(list, (void *)handles, n * 8);
+        list[n] = q->event;
     }
     for (Msg m;;) {
         double left = end - screen_ms();
@@ -1729,8 +1730,9 @@ static u64 msg_wait(u32 n, u64 handles, bool all, u32 ms, bool alertable) {
             if (r != 258) return r;
         }
         if (q->sent || peek(q, &m, 0, 0, 0, false)) return n;
+        if (!n && alertable && (u32)kcall("SleepEx", 2, (u64)0, (u64)1) == 192) return 192;
         if (left <= 0) return 258;
-        if (!n) { sleep_q(q, left); continue; }
+        if (!joint && !n) { sleep_q(q, left); continue; }
         double nap = 1; // chờ đủ mọi handle: xen kẽ từng mili giây rồi ngó hàng đợi
         if (joint && q->event) { gui_lock(); nap = q->sent || q->woken ? 0 : MIN(MIN(left, input_poll_ms()), MAX(next_due(q) - screen_ms(), 0)); q->woken = false; gui_unlock(); }
         const u32 whole = (u32)(nap + .999); // làm tròn lên: 0 thì vòng lại ngay

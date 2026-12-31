@@ -14,14 +14,14 @@
 
 // ======== shell32: thả tệp vào cửa sổ ========
 // HDROP là khối nhớ chung bắt đầu bằng DROPFILES {chỗ danh sách, điểm thả, ngoài vùng khách, chữ rộng}, sau đó là các đường dẫn nối nhau, hai số 0 ở cuối
-typedef struct { u32 at; i32 x, y; u32 outside, wide; } DropFiles;
+typedef struct { u32 at; i32 x, y; u32 outside, wide; } DropFiles; extern void *hglobal_ptr(u64 h); // nt_core.c
 F(DragAcceptFiles) { // WS_EX_ACCEPTFILES
     const u64 h = arg(c, 0), get = api_address("user32", "GetWindowLongPtrW"), set = api_address("user32", "SetWindowLongPtrW"); if (!get || !set) return 0;
     const u64 a[2] = { h, (u64)(i64)-20 }; const u64 old = guest_call(c, get, 2, a), b[3] = { h, (u64)(i64)-20, U32(1) ? old | 0x10 : old & ~0x10ull }; guest_call(c, set, 3, b); return 0;
 }
 static bool drop_ok(const DropFiles *d, u64 *n) { if (!d) return false; *n = proc_size(d); return *n != ~0ull && *n >= sizeof *d && d->at >= sizeof *d && d->at < *n; }
 static u64 drop_query(Cpu *c, bool wide) { // (hdrop, thứ tự, ra, cỡ): ~0 đếm số tệp; ra NULL thì trả về độ dài
-    const DropFiles *d = P(DropFiles, 0); u64 n; if (!drop_ok(d, &n)) return 0;
+    const DropFiles *d = hglobal_ptr(arg(c, 0)); u64 n; if (!drop_ok(d, &n)) return 0;
     const u8 *p = (const u8 *)d + d->at, *end = (const u8 *)d + n; u32 want = U32(1), i = 0;
     for (;; i++) {
         const u8 *s = p; if (d->wide) { while (p + 2 <= end && (p[0] | p[1])) p += 2; } else while (p < end && *p) p++;
@@ -39,8 +39,8 @@ static u64 drop_query(Cpu *c, bool wide) { // (hdrop, thứ tự, ra, cỡ): ~0 
 }
 F(DragQueryFileA) { return drop_query(c, false); }
 F(DragQueryFileW) { return drop_query(c, true); }
-F(DragQueryPoint) { const DropFiles *d = P(DropFiles, 0); u64 n; if (!drop_ok(d, &n)) return 0; if (P(Pt, 1)) *P(Pt, 1) = (Pt){ d->x, d->y }; return !d->outside; }
-F(DragFinish) { if (arg(c, 0)) proc_free(P(void, 0)); return 0; }
+F(DragQueryPoint) { const DropFiles *d = hglobal_ptr(arg(c, 0)); u64 n; if (!drop_ok(d, &n)) return 0; if (P(Pt, 1)) *P(Pt, 1) = (Pt){ d->x, d->y }; return !d->outside; }
+F(DragFinish) { if (arg(c, 0)) { const u64 h = arg(c, 0); guest_call(c, api_address("kernel32", "GlobalFree"), 1, &h); } return 0; }
 
 
 static u32 invoke(void *o, int slot, int n, const u64 *a) { return com_call(o, slot, n, a); }

@@ -383,7 +383,7 @@ static void more(void) {
     for (int i = 0; i < 4000; i++) { v[i] = HeapAlloc(h, i & 1 ? HEAP_ZERO_MEMORY : 0, i % 700 + 1); good &= !((ULONG_PTR)v[i] & 15) && (!(i & 1) || !((char *)v[i])[i % 700]); *(unsigned char *)v[i] = (unsigned char)i; }
     PROCESS_HEAP_ENTRY e = { 0 }; int n = 0; SIZE_T sum = 0; while (HeapWalk(h, &e)) if (e.wFlags & PROCESS_HEAP_ENTRY_BUSY) n++, sum += e.cbData; SIZE_T want = 0; for (int i = 0; i < 4000; i++) want += i % 700 + 1;
     T("4000 khối thẳng hàng 16, đúng số 0", good); T("HeapWalk đủ khối, đủ cỡ", n == 4000 && sum == want); t = CreateThread(NULL, 0, heap_other, v, 0, NULL); WaitForSingleObject(t, INFINITE); GetExitCodeThread(t, &r); CloseHandle(t); T("luồng khác thả khối", r == 0);
-    memset(&e, 0, sizeof e); T("heap trống sau khi thả", !HeapWalk(h, &e) && GetLastError() == ERROR_NO_MORE_ITEMS); HeapDestroy(h);
+    memset(&e, 0, sizeof e); T("heap trống sau khi thả", HeapWalk(h, &e) && e.wFlags & PROCESS_HEAP_REGION && !HeapWalk(h, &e) && GetLastError() == ERROR_NO_MORE_ITEMS); HeapDestroy(h);
     char *m = malloc(40); T("malloc nằm trong heap của tiến trình", HeapSize(GetProcessHeap(), 0, m) == 40); m = realloc(m, 9000); m[8999] = 1; free(m); m = _strdup("abc"); free(m);
 
     CreateDirectoryA("C:\\nhan", NULL); CreateDirectoryA("C:\\nhan\\Kho", NULL); HANDLE f;

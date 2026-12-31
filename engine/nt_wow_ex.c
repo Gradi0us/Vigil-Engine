@@ -192,10 +192,11 @@ static bool cv_wait(u32 *cv, u32 seen, u32 ms) {
     }
 }
 static u32 rel_ms(u32 at) { i64 t; if (!at) return ~0u; memcpy(&t, PTR(void, at), 8); return t < 0 ? (u32)((9999 - t) / 10000) : 0; }
+extern void wow_cs_show(u32 *p, bool leaving); // nt_wow.c
 static bool sleep_srw32(u32 *a, u32 ms) { u32 *cv = PTR(u32, a[0]), *l = PTR(u32, a[1]), seen = __atomic_load_n(cv, __ATOMIC_ACQUIRE); bool sh = a[3] & 1; srw_unlock32(l, sh); bool ok = cv_wait(cv, seen, ms); srw_lock32(l, sh); return ok; }
 static bool sleep_cs32(Cpu *c, u32 *a, u32 ms) {
     u32 *cv = PTR(u32, a[0]), seen = __atomic_load_n(cv, __ATOMIC_ACQUIRE); u64 cs = wow_cs_cell(PTR(u32, a[1]));
-    engine(c, "kernel32", "LeaveCriticalSection", 1, &cs); bool ok = cv_wait(cv, seen, ms); engine(c, "kernel32", "EnterCriticalSection", 1, &cs);
+    wow_cs_show(PTR(u32, a[1]), true); engine(c, "kernel32", "LeaveCriticalSection", 1, &cs); bool ok = cv_wait(cv, seen, ms); engine(c, "kernel32", "EnterCriticalSection", 1, &cs); wow_cs_show(PTR(u32, a[1]), false);
     return ok;
 }
 S(CvSleepSrw) { bool ok = sleep_srw32(a, a[2]); if (!ok) set_err(c, 1460); RET(ok); }
@@ -220,13 +221,15 @@ S(OnceRun) {
         RET(ok);
     }
 }
-static u32 once_begin(u32 *a) { // 0 xong rồi, 1 phải làm, 2 lỗi
+static u32 once_begin(u32 *a) { // 0 xong rồi, 1 phải làm, 2 chưa xong, 3 tham số sai
     u32 *o = PTR(u32, a[0]);
+    if (a[1] & ~3u || a[1] == 3) return 3;
     for (;;) {
         u32 v = __atomic_load_n(o, __ATOMIC_ACQUIRE);
         if ((v & 3) == 2) { if (a[3]) *PTR(u32, a[3]) = v & ~3u; return 0; }
         if (a[1] & 1) return 2;
-        if (v == 3 && a[1] & 2) return 1;
+        if (v && (v & 2) != (a[1] & 2)) return 3;
+        if (v == 3) return 1;
         if (v) { fwait(o, v, NULL); continue; }
         if (__atomic_compare_exchange_n(o, &v, a[1] & 2 ? 3 : 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 1;
     }
@@ -239,17 +242,19 @@ static bool once_end(u32 *a) {
     once_put(o, (a[2] & ~3u) | 2);
     return true;
 }
-S(OnceBegin) { u32 r = once_begin(a); if (a[2]) *PTR(u32, a[2]) = r != 0; if (r == 2) set_err(c, 31); RET(r != 2); }
-S(OnceEnd) { bool ok = once_end(a); if (!ok) set_err(c, 31); RET(ok); }
+S(OnceBegin) { u32 r = once_begin(a); if (r > 1) { set_err(c, r == 2 ? 31 : 87); RET(0); } if (a[2]) *PTR(u32, a[2]) = r; RET(1); }
+S(OnceEnd) { if (a[1] & ~6u || a[1] == 6 || a[2] & 3) { set_err(c, 87); RET(0); } bool ok = once_end(a); if (!ok) set_err(c, 31); RET(ok); }
 S(RtlOnceRun) { wow_e_OnceRun(c, a, out); RET(*out ? 0 : 0xC0000001u); }
-S(RtlOnceBegin) { u32 b[4] = { a[0], a[1], 0, a[2] }, r = once_begin(b); RET(r == 2 ? 0xC0000001u : r ? 0x103 : 0); }
+S(RtlOnceBegin) { u32 b[4] = { a[0], a[1], 0, a[2] }, r = once_begin(b); RET(r > 1 ? 0xC0000001u : r ? 0x103 : 0); }
 S(RtlOnceEnd) { RET(once_end(a) ? 0 : 0xC0000001u); }
 
 // ======== fiber ========
-typedef struct Fib { u32 data, r[9]; long double st[8]; u32 ftop, ftag, fcw, mxcsr, seh, low, high, mem; u64 frame_rsp; bool started, root; u8 guard; } Fib; // data đứng đầu: GetFiberData() đọc thẳng qua fs:[0x10]
+typedef struct Fib { u32 data, r[9]; long double st[8]; u32 ftop, ftag, fcw, mxcsr, seh, low, high, mem; u64 frame_rsp; bool started, root; u8 guard; struct FlsBox { u64 *slots; u32 cap; struct FlsBox *next, **link; } fls; } Fib; // data đứng đầu: GetFiberData() đọc thẳng qua fs:[0x10]
 static const u8 kept[9] = { RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, 0 };
 extern void seh_stack_changed(u64 low, u64 high, u8 *guard);
 #define TIB(o) (*PTR(u32, c->fs + (o)))
+extern void fls_switch(struct FlsBox *from, struct FlsBox *to), fls_drop(struct FlsBox *b); // nt_thread.c
+extern __thread bool wow_moved; // nt_wow.c
 static __thread Fib *now_fib;
 static Fib *fib_adopt(Cpu *c, u32 data) {
     if (now_fib) { set_err(c, 1280); return NULL; }
@@ -271,14 +276,15 @@ static u32 fib_new(Cpu *c, u32 stack, u32 fn, u32 data) {
 }
 S(FibAdopt) { RET(fib_adopt(c, a[0])); }
 S(FibNew) { RET(fib_new(c, a[0], a[1], a[2])); }
-S(FibNewEx) { RET(fib_new(c, a[1], a[3], a[4])); }
+S(FibNewEx) { if (a[2] & ~1u) { set_err(c, 87); RET(0); } RET(fib_new(c, a[1], a[3], a[4])); }
 S(FibIs) { RET(now_fib != NULL); }
 S(FibLeave) { if (!now_fib) { set_err(c, 1281); RET(0); } wow_free(now_fib); now_fib = NULL; TIB(0x10) = 0; RET(1); }
-S(FibFree) { Fib *f = PTR(Fib, a[0]); if (!f) RET(0); if (f == now_fib) { engine(c, "kernel32", "ExitThread", 1, (u64[]){ 1 }); RET(0); } if (f->mem) vg_unalloc(PTR(void, f->mem), f->high - f->low); wow_free(f); RET(0); }
+S(FibFree) { Fib *f = PTR(Fib, a[0]); if (!f) RET(0); if (f == now_fib) { engine(c, "kernel32", "ExitThread", 1, (u64[]){ 1 }); RET(0); } fls_drop(&f->fls); if (f->mem) vg_unalloc(PTR(void, f->mem), f->high - f->low); wow_free(f); RET(0); }
 S(FibGo) {
     Fib *to = PTR(Fib, a[0]), *from = now_fib; CallFrame *fr = self->frames;
     if (!to || to == from) RET(0);
     if (!from && !(from = fib_adopt(c, 0))) RET(0);
+    fls_switch(&from->fls, &to->fls);
     while (fr && fr->prev) fr = fr->prev;
     for (int k = 0; k < 8; k++) from->r[k] = (u32)c->r[kept[k]];
     from->r[4] = (u32)(u64)(a + 1); from->r[8] = a[-1]; memcpy(from->st, c->st, sizeof from->st); from->ftop = c->ftop; from->ftag = c->ftag; from->fcw = c->fcw; from->mxcsr = c->mxcsr; from->seh = TIB(0);
@@ -288,8 +294,9 @@ S(FibGo) {
     to->started = true; now_fib = to;
     self->stack_low = to->low; self->stack_high = to->high; seh_stack_changed(to->low, to->high, to->root ? NULL : &to->guard);
     TIB(0) = to->seh; TIB(4) = to->high; TIB(8) = to->low; TIB(0x10) = (u32)(u64)to;
-    atomic_store(&c->in_api, 0);
-    guest_resume(c);
+    *(u64 *)(c->gs + 0x1478) = *(u64 *)(c->gs + TEB_STACKLIMIT) = to->low; *(u64 *)(c->gs + TEB_STACKBASE) = to->high;
+    wow_moved = true; // về vòng chạy đang có, không bỏ khung C nào: có thể đang ở trong callback
+    RET(0);
 }
 
 // ======== con trỏ hàm, chuỗi và vùng nhớ của OpenGL ========

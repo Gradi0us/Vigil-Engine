@@ -342,6 +342,8 @@ Obj *handle_get(u64 h, int type) {
 }
 static void port_destroy(Obj *o);
 static void port_abandon(Obj *o);
+static void named_destroy(Obj *o);
+static void mapping_unname(Obj *o);
 bool handle_close(u64 h) {
     if (h == ~0ull || h == ~0ull - 1) return true;
     LOCK(slot_mu);
@@ -351,7 +353,8 @@ bool handle_close(u64 h) {
         *s = (Slot){ .next = slot_free }; slot_free = (u32)(h >> 2);
         slot_live--; slot_trim();
         // Waiters and attached files retain references but are not open handles.
-        if (o->destroy == port_destroy) {
+        // Tên của vùng ánh xạ cũng mất theo handle cuối, dù còn khung nhìn.
+        if (o->destroy == port_destroy || (o->type == OBJ_MAPPING && o->destroy == named_destroy)) {
             abandon = true;
             for (u32 i=0; i<slot_cap; ++i)
                 if (slots[i].o == o) { abandon=false; break; }
@@ -360,7 +363,7 @@ bool handle_close(u64 h) {
     else o = NULL; // HANDLE_FLAG_PROTECT_FROM_CLOSE
     UNLOCK(slot_mu);
     if (!o) { if (self) set_err(&self->cpu, E_HANDLE); return false; }
-    if (abandon) port_abandon(o);
+    if (abandon) { if (o->type == OBJ_MAPPING) mapping_unname(o); else port_abandon(o); }
     obj_put(o);
     return true;
 }
@@ -369,7 +372,7 @@ bool handle_close(u64 h) {
 typedef struct Named { struct Named *next; Obj *o; void (*destroy)(Obj *); char name[]; } Named;
 static Named *named;
 MUTEX(named_mu);
-static const char *bare_name(const char *n) { return !cmpin(n, "Local\\", 6) ? n + 6 : !cmpin(n, "Global\\", 7) ? n + 7 : n; }
+static const char *bare_name(const char *n) { return !cmpin(n, "Local\\", 6) ? n + 6 : n; } // Global\ là một không gian tên khác: Local\X không thấy Global\X
 static void named_destroy(Obj *o) {
     void (*d)(Obj *) = NULL;
     LOCK(named_mu);
@@ -377,6 +380,12 @@ static void named_destroy(Obj *o) {
         if ((*p)->o == o) { Named *n = *p; d = n->destroy; *p = n->next; free(n); break; }
     UNLOCK(named_mu);
     if (d) d(o);
+}
+static void named_forget(Obj *o) { // gỡ tên khi đối tượng còn sống
+    LOCK(named_mu);
+    for (Named **p = &named; *p; p = &(*p)->next)
+        if ((*p)->o == o) { Named *n = *p; o->destroy = n->destroy; *p = n->next; free(n); break; }
+    UNLOCK(named_mu);
 }
 static Obj *named_find(const char *name) {
     name = bare_name(name);
@@ -559,6 +568,7 @@ F(DuplicateHandle) {
         obj_put(o);
         return fail(c, E_ACCESS);
     }
+    if (o->type == OBJ_THREAD && !(opt & 2)) { extern u32 thread_rights(u32); access = thread_rights(access); }
     if (!arg(c, 2)) { obj_put(o); return opt & 1 ? handle_close(arg(c, 1)) : fail(c, E_HANDLE); } // không có đích, chỉ xin đóng nguồn: Go làm vậy trước khi đọc ống của tiến trình con
     // Only a local source reaches this point. A section can be sent with
     // reduced rights (validated above), including from a real process handle.
@@ -610,8 +620,9 @@ enum { PAGE_NOACCESS = 1, PAGE_READONLY = 2, PAGE_READWRITE = 4, PAGE_WRITECOPY 
 #define GRAN 65536ull
 
 // pg[i]: quyền PAGE_* của từng trang 4 KB, 0 là mới giữ chỗ. PG_HOST: cấp qua vg_alloc, quyền thật tính từ PE nếu đó là module.
-typedef struct { u64 base, size; u32 alloc, type; u16 *pg; u8 *locked; Obj *map; bool filed, uncertain; } Region; // filed: có trang nối thẳng từ tệp (mem.tep)
-static Region **regions; static int region_n, region_cap; // xếp theo base
+typedef struct { u64 base, size; u32 alloc, type; u16 *pg; u8 *locked; Obj *map; bool filed, uncertain, holder, swapped, watched, was_reset; u32 track; i64 off; } Region; // filed: có trang nối thẳng từ tệp (mem.tep)
+// holder: chỗ giữ sẵn (placeholder). swapped: vùng đã thế vào một chỗ giữ sẵn, trả lại được. watched: MEM_WRITE_WATCH. track: 1 + ô theo dõi ghi. off: byte đầu của khung nhìn trong tệp
+static Region **regions; static int region_n, region_cap; static u64 region_bytes; // xếp theo base
 MUTEX(vm_mu);
 static u64 vm_generation = 1;
 void vm_jit_forget(void) { vm_generation++; }
@@ -642,7 +653,7 @@ static Region *region_add(u64 base, u64 size, u32 alloc, u32 type, u16 fill) {
     }
     int i = region_pos(base) + 1;
     memmove(regions + i + 1, regions + i, (size_t)(region_n++ - i) * sizeof *regions);
-    regions[i] = r;
+    regions[i] = r; region_bytes += size;
     return r;
 }
 
@@ -743,7 +754,9 @@ void vm_smc_report(u64 mismatches) {
             (unsigned long long)watch_faults, (unsigned long long)watch_hot, (unsigned long long)mismatches);
 }
 
+static void track_drop(Region *r);
 static void region_del(Region *r) {
+    track_drop(r); region_bytes -= r->size;
     vm_smc_reset(r->base, r->base + r->size);
     vm_generation++;
     int i = region_pos(r->base);
@@ -758,17 +771,74 @@ static int prot_host(u32 p) {
     if (p & (PAGE_READWRITE | PAGE_WRITECOPY | 0x40 | 0x80)) return PROT_READ | PROT_WRITE;
     return p & (PAGE_READONLY | 0x10 | 0x20) ? PROT_READ : PROT_NONE;
 }
-static bool prot_valid(u32 p) { u32 b = p & 0xFF; return b && !(b & (b - 1)) && !(p & ~0x7FFu) && !((p & PAGE_GUARD) && b == PAGE_NOACCESS); }
+static bool prot_valid(u32 p) { // NOACCESS đứng một mình; GUARD, NOCACHE, WRITECOMBINE loại trừ nhau trừ cặp GUARD với một trong hai
+    u32 b = p & 0xFF, mod = p & 0x700;
+    return b && !(b & (b - 1)) && !(p & ~0x7FFu) && !(mod && b == PAGE_NOACCESS) && (mod & (mod - 1)) == 0;
+}
+static u32 prot_plain(u32 p) { return p & 0x40000000 && p & PAGE_EXEC ? p & ~0x40000000u : p; } // PAGE_TARGETS_INVALID: chỉ nói với CFG, không hiện lại
+// ---- theo dõi ghi: MEM_WRITE_WATCH và trang sao chép khi ghi ----
+// Trang cần canh bị khóa ghi; lần ghi đầu vấp SIGSEGV thì đánh dấu, mở ra rồi chạy lại. Trong bộ bắt tín hiệu không được lấy vm_mu nên bảng này tự lo:
+// ô không bao giờ dời chỗ, chỉ sửa khi giữ busy, và không ai đụng bộ nhớ của chương trình lúc giữ busy.
+enum { TRACKS = 4096, TR_DIRTY = 1, TR_ARMED = 2 };
+static struct Track { _Atomic u64 base, size; u8 *st; _Atomic int busy; } tracks[TRACKS];
+static _Atomic u32 track_n, track_turn;
+static void track_enter(struct Track *t) { while (atomic_exchange_explicit(&t->busy, 1, memory_order_acquire)) { } }
+static void track_leave(struct Track *t) { atomic_store_explicit(&t->busy, 0, memory_order_release); }
+static bool track_add(Region *r) { // đang giữ vm_mu
+    if (r->track) return true;
+    u8 *st = calloc(r->size / PG, 1); if (!st) return false;
+    u32 n = atomic_load(&track_n), i = 0; while (i < n && atomic_load(&tracks[i].size)) i++;
+    if (i == TRACKS) { free(st); return false; }
+    track_enter(&tracks[i]); tracks[i].st = st; atomic_store(&tracks[i].base, r->base); atomic_store(&tracks[i].size, r->size); track_leave(&tracks[i]);
+    if (i == n) atomic_store(&track_n, n + 1);
+    r->track = i + 1; return true;
+}
+static void track_drop(Region *r) {
+    if (!r->track) return;
+    struct Track *t = &tracks[r->track - 1];
+    track_enter(t); u8 *st = t->st; atomic_store(&t->size, 0); t->st = NULL; track_leave(t);
+    free(st); r->track = 0;
+}
+static bool track_open(u64 at, bool retry) { // mở trang chứa at. retry: có người vừa mở trước ta thì cũng cho chạy lại một lần
+    static __thread u64 last; static __thread u32 seen;
+    for (u32 i = 0, n = atomic_load(&track_n); i < n; i++) {
+        struct Track *t = &tracks[i]; if (at - atomic_load(&t->base) >= atomic_load(&t->size)) continue;
+        track_enter(t);
+        u64 base = atomic_load(&t->base), size = atomic_load(&t->size), hp = host_page(), lo = at & ~(hp - 1); bool hit = false;
+        if (at - base >= size) { track_leave(t); continue; }
+        for (u64 p = lo; p < lo + hp; p += PG) if (p - base < size && t->st[(p - base) / PG] & TR_ARMED) { t->st[(p - base) / PG] = TR_DIRTY; hit = true; }
+        if (hit) { hit = !mprotect((void *)lo, hp, PROT_READ | PROT_WRITE); atomic_fetch_add(&track_turn, 1); }
+        else if (retry && t->st[(at - base) / PG] & TR_DIRTY) hit = last != at >> 12 || seen != atomic_load(&track_turn);
+        if (retry) { last = at >> 12; seen = atomic_load(&track_turn); }
+        track_leave(t);
+        return hit;
+    }
+    return false;
+}
+bool vm_track_fault(u64 at) { return atomic_load_explicit(&track_n, memory_order_relaxed) && track_open(at, true); }
+void vm_track_touch(const void *p, u64 n) { // sắp đưa vùng đệm cho nhân ghi: nhân không vấp SIGSEGV mà trả EFAULT, nên mở trước
+    if (!atomic_load_explicit(&track_n, memory_order_relaxed) || !n) return;
+    for (u64 a = (u64)p & ~(host_page() - 1), e = (u64)p + n; a < e; a += host_page()) track_open(a > (u64)p ? a : (u64)p, false);
+}
+static bool tracked(const Region *r, u32 prot) { return r->watched || (prot & (PAGE_WRITECOPY | 0x80)); }
+static int track_prot(Region *r, struct Track *t, u64 i, u64 k, int p) { // một trang của máy: còn trang con chưa ghi thì khóa ghi, trừ khi có trang con phải mở
+    bool open = false; u64 total = r->size / PG;
+    for (u64 j = i; j < i + k && j < total; j++) { u32 q = r->pg[j]; open |= prot_host(q) & PROT_WRITE && (!tracked(r, q) || t->st[j] & TR_DIRTY); }
+    for (u64 j = i; j < i + k && j < total; j++) { u32 q = r->pg[j]; if (prot_host(q) & PROT_WRITE && tracked(r, q)) t->st[j] = open ? TR_DIRTY : TR_ARMED; else t->st[j] &= (u8)~TR_ARMED; }
+    return open ? p : p & ~PROT_WRITE;
+}
 // Đặt quyền thật cho các trang [first, first + n). Trang của máy có thể lớn hơn 4 KB: lấy hợp quyền của các trang con.
 static bool region_apply(Region *r, u64 first, u64 n) {
     vm_generation++;
     u64 hp = host_page(), k = hp / PG, a = first / k * k, end = (first + n + k - 1) / k * k, total = r->size / PG, run = a; int cur = -1; bool ok = true;
     vm_smc_reset(r->base + a * PG, r->base + end * PG);
+    struct Track *t = r->track ? &tracks[r->track - 1] : NULL; if (t) track_enter(t);
     for (u64 i = a; i <= end; i += k) {
         int p = -1;
-        if (i < end) { p = 0; for (u64 j = i; j < i + k && j < total; j++) p |= prot_host(r->pg[j]); }
+        if (i < end) { p = 0; for (u64 j = i; j < i + k && j < total; j++) p |= prot_host(r->pg[j]); if (t && p & PROT_WRITE) p = track_prot(r, t, i, k, p); }
         if (p != cur) { if (cur >= 0 && mprotect((void *)(r->base + run * PG), (i - run) * PG, cur)) ok = false; run = i; cur = p; }
     }
+    if (t) track_leave(t);
     if (!ok) r->uncertain = true;
     return ok;
 }
@@ -825,6 +895,9 @@ void *vg_alloc(u64 at, u64 size, int host_prot) {
 // chờ nó đọc xong rồi mới thu địa chỉ.
 static void vm_unmap(void *p, u64 size) {
     bool pin = opt_on(OPT_CPU_SMC) || opt_on(OPT_CPU_PAGEVM) || opt_on(OPT_CPU_PAGEHASH);
+    if (WOW_ON) { // wow_mmap cấp tròn 64 KB: trả cả phần đuôi, không thì mỗi lần VirtualFree làm mất một mẩu địa chỉ
+        u64 e = (u64)p + size, end = round_up(e, GRAN); LOCK(vm_mu); int i = region_pos(end - 1); if (e < end && (i < 0 || regions[i]->base + regions[i]->size <= e)) size += end - e; UNLOCK(vm_mu);
+    }
     if (pin) LOCK(vm_mu);
     munmap(p, round_up(size, host_page()));
     if (pin) UNLOCK(vm_mu);
@@ -869,12 +942,14 @@ int vm_jit_page(u64 at) {
     return access;
 }
 
+bool vm_guard_hit_for(u64 at, bool wr);
 // SIGSEGV ở trang canh: gỡ PAGE_GUARD rồi báo true để SEH ném STATUS_GUARD_PAGE_VIOLATION
-bool vm_guard_hit(u64 at) {
+bool vm_guard_hit(u64 at) { return vm_guard_hit_for(at, false); }
+bool vm_guard_hit_for(u64 at, bool wr) { // trang canh chỉ đọc mà bị ghi: Windows báo lỗi truy cập trước, canh còn nguyên
     bool hit = false;
     LOCK(vm_mu);
     Region *r = region_at(at);
-    if (r && (r->pg[(at - r->base) / PG] & PAGE_GUARD)) { u64 i = (at - r->base) / PG; r->pg[i] &= (u16)~PAGE_GUARD; region_apply(r, i, 1); hit = true; }
+    if (r && (r->pg[(at - r->base) / PG] & PAGE_GUARD) && (!wr || prot_host(r->pg[(at - r->base) / PG] & 0xff) & PROT_WRITE)) { u64 i = (at - r->base) / PG; r->pg[i] &= (u16)~PAGE_GUARD; region_apply(r, i, 1); hit = true; }
     UNLOCK(vm_mu);
     return hit;
 }
@@ -1037,7 +1112,7 @@ static u32 vm_reclaim(u64 a, u64 n) {
     Region *r; bool lost = false;
     LOCK(vm_mu);
     u32 err = vm_discardable(a, n, &r);
-    if (!err) { for (u32 i = 0; i < offer_n; i++) lost |= offers[i].lost && offers[i].at < a + n && offers[i].end > a; offer_forget(a, a + n); }
+    if (!err) { u64 had = 0; for (u32 i = 0; i < offer_n; i++) if (offers[i].at < a + n && offers[i].end > a) { had += (offers[i].end < a + n ? offers[i].end : a + n) - (offers[i].at > a ? offers[i].at : a); lost |= offers[i].lost; } if (had < n && opt_on(OPT_MEM_BACK) && offer_n < offer_cap) err = E_PARAM; else offer_forget(a, a + n); }
     UNLOCK(vm_mu);
     return err ? err : lost ? E_BUSY : 0;
 }
@@ -1054,16 +1129,18 @@ static u32 vm_discard(u64 a, u64 n) {
 static u32 vm_reset(u64 at, u64 size, bool undo) {
     u64 a = at & ~(PG - 1), e = round_up(at + size, PG); Region *r; u32 err = 0;
     LOCK(vm_mu);
-    if (!(r = region_at(a)) || e > r->base + r->size || r->type != MEM_PRIVATE) err = E_BADADDR;
-    for (u64 i = err ? 0 : (a - r->base) / PG, n = err ? 0 : (e - r->base) / PG; i < n && !err; i++) if (!r->pg[i]) err = E_BADADDR;
+    if (!(r = region_at(a)) || e > r->base + r->size || r->type != MEM_PRIVATE || r->holder) err = E_BADADDR;
+    else if (undo && !r->was_reset) err = E_BUSY;
+    else r->was_reset = !undo;
     if (!err && opt_on(OPT_MEM_BACK)) {
         u64 hp = host_page(), x = round_up(a, hp), y = e & ~(hp - 1); static bool used;
         if (!undo) {
             if (x < y) { used = true; opt_count(OPT_MEM_BACK, y - x); if (r->filed || ram_pressure() || watch_invalidate(x, y, false) || madvise((void *)x, y - x, MADV_FREE)) drop_pages(r, x, y); }
         } else if (used) for (u64 p = x; p < y && !err; p += hp) {
+            if (!r->pg[(p - r->base) / PG]) continue;
             if (!(prot_host(r->pg[(p - r->base) / PG]) & PROT_WRITE)) { err = E_PARAM; break; }
             page_own(p); u64 any = 0; for (u64 *q = (u64 *)p; q < (u64 *)(p + hp); q += 8) any |= q[0] | q[1] | q[2] | q[3] | q[4] | q[5] | q[6] | q[7];
-            if (!any) err = E_PARAM;
+            if (!any) err = E_BUSY;
         }
     }
     UNLOCK(vm_mu);
@@ -1114,29 +1191,57 @@ static void *map_window(const AllocWindow *w, u64 len) {
     return NULL;
 }
 extern u64 proc_mem_limit(void) __attribute__((weak)); // nt_proc.c
+extern void *wow_module_at(u32 at) __attribute__((weak)); // nt_wow_pe.c: EXE, DLL 32 bit không nằm trong danh sách module 64 bit
+static bool image_at(u64 a) { return module_at(a) || (WOW_ON && a >> 32 == 0 && wow_module_at((u32)a)); }
+static bool commit_fits(u64 n) { // quá giới hạn cam kết (RAM cộng tệp trang) thì Windows từ chối ngay. Dưới 64 GB không xét: RAM của máy có thể nhỏ hơn PC mà trò chơi nhắm tới
+    extern void vm_commit_info(u64 *limit, u64 *held); u64 limit, held; if (n <= 64ull << 30) return true;
+    vm_commit_info(&limit, &held); return n + held <= limit;
+}
+static void view_commit(Region *r, u64 a, u64 e); // khung nhìn SEC_RESERVE
+static Region *holder_at(u64 at, u64 size) { Region *r = region_at(at); return r && r->holder && r->base == at && r->size == size ? r : NULL; } // đang giữ vm_mu
+enum { MEM_HOLD = 0x40000, MEM_SWAP = 0x4000 }; // MEM_RESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER: chỉ VirtualAlloc2 nhận
 static u32 vm_alloc_ex(u64 *addr, u64 size, u32 type, u32 prot, const AllocWindow *window) {
-    u64 at = *addr;
-    if (!size || size > 0x7FFFFFFF0000ull || !prot_valid(prot)) return E_PARAM;
-    if (type & 0x1080000) return vm_reset(at, size, type & 0x1000000);
+    u64 at = *addr; const u64 limit = WOW_ON ? 0x80000000ull : 0x7FFFFFFF0000ull;
+    if (prot & 0x3800) return E_NOTSUPPORTED; // trang của enclave
+    prot = prot_plain(prot);
+    if (!size || size >= limit || !prot_valid(prot)) return E_PARAM;
+    if (type & 0x1080000) return type & ~0x1080000u || (type & 0x1080000) == 0x1080000 ? E_PARAM : vm_reset(at, size, type & 0x1000000);
     if (prot & (PAGE_WRITECOPY | 0x80)) return E_PARAM; // trang sao chép chỉ dành cho ánh xạ
+    if (!(type & (MEM_COMMIT | MEM_RESERVE)) || type & (MEM_RELEASE | MEM_FREE)) return E_PARAM;
     if (type & 0x20000000) return E_NOPRIV; // trang lớn cần đặc quyền
-    if (!(type & (MEM_COMMIT | MEM_RESERVE))) return E_PARAM;
+    if (type & MEM_HOLD && (type != (MEM_HOLD | MEM_RESERVE) || prot != PAGE_NOACCESS)) return E_PARAM;
+    if (type & MEM_SWAP && (!(type & MEM_RESERVE) || !at)) return at ? E_PARAM : E_BADADDR;
+    if (at && (at < GRAN || at >= limit || size > limit - at)) return E_PARAM;
+    if (type & MEM_COMMIT && !commit_fits(size)) return 1455;
     u32 err = 0;
     if (type & MEM_COMMIT) { // trần của job: Windows từ chối ngay lúc cấp
         u64 cap = proc_mem_limit ? proc_mem_limit() : 0; if (cap && ram_held(RAM_GAME) + ram_held(RAM_HEAP) + size > cap) return 1455; // ERROR_COMMITMENT_LIMIT
     }
     LOCK(vm_mu);
-    if ((type & MEM_RESERVE) || !at) {
+    if (type & MEM_SWAP) {
+        Region *r = (at | size) & (PG - 1) ? NULL : holder_at(at, size);
+        if (!r) err = E_BADADDR;
+        else {
+            r->holder = false; r->swapped = true; r->alloc = prot; r->watched = type & 0x200000 && track_add(r);
+            if (type & MEM_COMMIT) { for (u64 i = 0; i < size / PG; i++) r->pg[i] = (u16)prot; region_apply(r, 0, size / PG); ram_add(RAM_GAME, (i64)size); }
+        }
+    } else if ((type & MEM_RESERVE) || !at) {
         u64 base = at & ~(GRAN - 1), len = round_up(at - base + size, PG);
         void *p = len < size || (at && !base) ? NULL : window ? map_window(window, len) :
             map_at(base, len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         Region *r = p ? region_add((u64)p, len, prot, MEM_PRIVATE, type & MEM_COMMIT ? (u16)prot : 0) : NULL;
         if (!r) { if (p) munmap(p, len); err = at || (window && (window->low || window->high)) ? E_BADADDR : E_MEMORY; }
-        else { if (type & MEM_COMMIT) { region_apply(r, 0, len / PG); ram_add(RAM_GAME, (i64)len); } *addr = (u64)p; }
+        else {
+            r->holder = type & MEM_HOLD; r->watched = type & 0x200000 && track_add(r);
+            if (type & MEM_COMMIT) { region_apply(r, 0, len / PG); ram_add(RAM_GAME, (i64)len); }
+            *addr = (u64)p;
+        }
     } else {
         u64 a = at & ~(PG - 1), e = round_up(at + size, PG); Region *r = region_at(a);
         if (!r && own_stack(a, e)) *addr = a;
-        else if (!r || e > r->base + r->size) err = E_BADADDR;
+        else if (image_at(a)) err = E_ACCESS;
+        else if (!r || r->holder || e > r->base + r->size) err = E_BADADDR;
+        else if (r->map && r->type == MEM_MAPPED) { view_commit(r, a, e); *addr = a; }
         else {
             u64 fresh = 0; for (u64 i = (a - r->base) / PG, n = (e - r->base) / PG; i < n; i++) { fresh += !r->pg[i]; r->pg[i] = (u16)prot; }
             if (!region_apply(r, (a - r->base) / PG, (e - a) / PG)) err = E_MEMORY;
@@ -1152,6 +1257,7 @@ static u32 vm_alloc_ex(u64 *addr, u64 size, u32 type, u32 prot, const AllocWindo
     return err;
 }
 static u32 vm_alloc(u64 *addr, u64 size, u32 type, u32 prot) {
+    if (type & (MEM_HOLD | MEM_SWAP)) return E_PARAM;
     return vm_alloc_ex(addr, size, type, prot, NULL);
 }
 // Trang con vừa bỏ [a, e) phải là 0 khi cấp lại. Trang của máy chỉ bỏ một phần thì không trả cho máy được: xóa bằng tay, quyền thật đặt lại ở region_apply.
@@ -1186,8 +1292,48 @@ static u32 unpin_pages(Region *r, u64 a, u64 end) {
     }
     return 0;
 }
+static bool stub_page(u64 a) { return WOW_ON && a >= wow_stub_low && a < wow_stub_high; }
+// Chỗ giữ sẵn: tách một mẩu, gộp các mẩu liền nhau, hoặc đưa vùng đã thế vào về lại chỗ giữ sẵn.
+static bool holder_split(u64 at) { // cắt vùng chứa at làm đôi tại at
+    Region *r = region_at(at), *n; if (r->base == at) return true;
+    if (!(n = region_add(at, r->base + r->size - at, PAGE_NOACCESS, MEM_PRIVATE, 0))) return false;
+    region_bytes -= n->size; n->holder = true; r->size = at - r->base; return true;
+}
+static u32 holder_edit(u64 at, u64 size, bool join) {
+    u32 err = 0; u64 end = at + size; bool exec = false;
+    if (!size || (at | size) & (PG - 1) || end < at) return E_PARAM;
+    LOCK(vm_mu);
+    Region *r = region_at(at);
+    if (!r) err = E_BADADDR;
+    else if (join) {
+        int i = region_pos(at), n = i; u64 to = r->base;
+        while (n < region_n && regions[n]->holder && regions[n]->base == to && to < end) to += regions[n++]->size;
+        if (r->base != at || to != end || n - i < 2) err = E_BADADDR;
+        else {
+            u16 *pg = calloc(size / PG, 2);
+            if (!pg) err = E_MEMORY; else { while (n-- > i + 1) region_del(regions[i + 1]); free(r->pg); r->pg = pg; region_bytes += size - r->size; r->size = size; vm_generation++; }
+        }
+    } else if (r->holder) {
+        if (end > r->base + r->size || (at | size) & (host_page() - 1)) err = E_PARAM; // trang của máy lớn hơn 4 KB thì mẩu lẻ không đặt quyền riêng được
+        else if (!holder_split(at) || (r = region_at(at), end < r->base + r->size && !holder_split(end))) err = E_MEMORY;
+    } else if (r->type != MEM_PRIVATE || !r->swapped) err = E_PARAM;
+    else if (r->base != at || r->size != size) err = E_BADADDR;
+    else {
+        u64 gone = 0; for (u64 i = 0; i < size / PG; i++) { gone += r->pg[i] != 0; exec |= (r->pg[i] & PAGE_EXEC) != 0; }
+        if (gone) ram_add(RAM_GAME, -(i64)(gone * PG));
+        disk_reset(at, end); offer_forget(at, end); vm_smc_reset(at, end);
+        if (mmap((void *)at, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) == MAP_FAILED) die("không lấy lại được chỗ giữ sẵn");
+        span_forget(at, end);
+        if (region_del(r), !(r = region_add(at, size, PAGE_NOACCESS, MEM_PRIVATE, 0))) die("hết bộ nhớ");
+        r->holder = true;
+    }
+    UNLOCK(vm_mu);
+    if (exec) code_changed(at, size);
+    return err;
+}
 static u32 vm_free(u64 *addr, u64 *size, u32 type) {
     u64 at = *addr; u32 err = 0;
+    if (type == (MEM_RELEASE | 1) || type == (MEM_RELEASE | 2)) return holder_edit(at, *size, type & 1);
     if (type != MEM_DECOMMIT && type != MEM_RELEASE) return E_PARAM;
     if (type == MEM_RELEASE && *size) return E_PARAM;
     LOCK(vm_mu);
@@ -1196,10 +1342,10 @@ static u32 vm_free(u64 *addr, u64 *size, u32 type) {
         if (at < self->stack_low + (64 << 10)) seh_guard_set(at + *size, false);
         UNLOCK(vm_mu); return 0;
     }
-    if (r && r->type == MEM_MAPPED) { UNLOCK(vm_mu); return E_PARAM; }
+    if ((r && r->type != MEM_PRIVATE) || image_at(at) || (!r && stub_page(at))) { UNLOCK(vm_mu); return E_PARAM; }
     if (!r || r->type != MEM_PRIVATE || ((type == MEM_RELEASE || !*size) && at - r->base >= PG)) { UNLOCK(vm_mu); return E_BADADDR; }
     u64 a = *size ? at & ~(PG - 1) : r->base, e = *size ? round_up(at + *size, PG) : r->base + r->size, base = r->base; bool exec = false;
-    if (e > r->base + r->size) { UNLOCK(vm_mu); return E_BADADDR; }
+    if (e > r->base + r->size) { UNLOCK(vm_mu); return E_PARAM; }
     if (r->locked && type == MEM_DECOMMIT && unpin_pages(r, a, e)) {
         UNLOCK(vm_mu); return E_NOACCESS;
     }
@@ -1211,6 +1357,7 @@ static u32 vm_free(u64 *addr, u64 *size, u32 type) {
     for (u64 i = (a - base) / PG; i < (e - base) / PG; i++) { exec |= (r->pg[i] & PAGE_EXEC) != 0; if (type == MEM_DECOMMIT) r->pg[i] = 0; }
     if (type == MEM_DECOMMIT) {
         vm_forget(r, a, e);
+        if (r->track) { struct Track *t = &tracks[r->track - 1]; track_enter(t); memset(t->st + (a - base) / PG, 0, (e - a) / PG); track_leave(t); }
         region_apply(r, (a - base) / PG, (e - a) / PG);
         if (r->filed) span_forget(a, e);
     } else if (r->filed) { // bỏ trang trước rồi mới buông lease: buông trước thì người ghi tệp chạy ngay
@@ -1222,8 +1369,36 @@ static u32 vm_free(u64 *addr, u64 *size, u32 type) {
     *addr = a; *size = e - a;
     return err;
 }
+// Cửa API của tiến trình 32 bit nằm ngoài mọi module. Phần mềm móc hàm vẫn VirtualProtect ở đó: nhớ quyền để hỏi lại thấy đúng, trang thật luôn ghi được.
+static u16 *stub_pg;
+static u32 stub_prot(u64 a, u32 set) { // set 0: chỉ hỏi
+    u64 i = (a - wow_stub_low) / PG; u32 old = stub_pg && stub_pg[i] ? stub_pg[i] : 0x20;
+    if (set && (stub_pg || (stub_pg = calloc((wow_stub_high - wow_stub_low) / PG + 1, 2)))) stub_pg[i] = (u16)set;
+    return old;
+}
+static u32 shown_prot(const Region *r, u64 i, u32 p) { // trang sao chép đã ghi rồi thì là trang riêng: hiện là đọc ghi
+    if (r->track && !(p & PG_HOST) && p & (PAGE_WRITECOPY | 0x80) && tracks[r->track - 1].st[i] & TR_DIRTY) return p & 0x80 ? (p & ~0x80u) | 0x40 : (p & ~8u) | PAGE_READWRITE;
+    return p;
+}
+static bool view_allows(u32 base, u32 p) { // quyền của vùng (hay của khung nhìn) cho phép xin quyền p không
+    static const u32 can[8] = { 0x01, 0x0B, 0x0F, 0x0B, 0x11, 0xBB, 0xFF, 0xBB }; // NOACCESS, R, RW, WC, X, XR, XRW, XWC
+    return base && (can[__builtin_ctz(base) & 7] & p) == p;
+}
+static bool view_private(Region *r, u64 i0, u64 i1) { // khung nhìn chung đổi sang sao chép khi ghi: đặt lại các trang ấy thành ánh xạ riêng
+    if (!r->map || !track_add(r)) return false;
+    const Mapping *m = (const Mapping *)r->map; u64 hp = host_page() / PG;
+    if (r->alloc & (PAGE_WRITECOPY | 0x80)) return true;
+    i0 = i0 / hp * hp; i1 = (i1 + hp - 1) / hp * hp;
+    return mmap((void *)(r->base + i0 * PG), (i1 - i0) * PG, PROT_READ, MAP_PRIVATE | MAP_FIXED, m->fd, (off_t)((i64)m->base + r->off + (i64)(i0 * PG))) != MAP_FAILED;
+}
+static void view_shared(Region *r, u64 i, u64 n, u32 prot) { // từ sao chép về ghi chung: trang nào chưa ai ghi thì nối lại vào tệp
+    if (!r->track || r->type != MEM_MAPPED || r->alloc & (PAGE_WRITECOPY | 0x80) || prot & (PAGE_WRITECOPY | 0x80) || host_page() != PG) return;
+    const Mapping *m = (const Mapping *)r->map; struct Track *t = &tracks[r->track - 1];
+    for (u64 k = i; k < i + n; k++) if (r->pg[k] & (PAGE_WRITECOPY | 0x80) && !(t->st[k] & TR_DIRTY)) mmap((void *)(r->base + k * PG), PG, prot_host(prot), MAP_SHARED | MAP_FIXED, m->fd, (off_t)((i64)m->base + r->off + (i64)(k * PG)));
+}
 u32 vm_protect(u64 at, u64 size, u32 prot, u32 *old) {
     u32 err = 0; bool exec = false;
+    prot = prot_plain(prot);
     if (!prot_valid(prot) || !size) return E_PARAM;
     u64 a = at & ~(PG - 1), e = round_up(at + size, PG);
     LOCK(vm_mu);
@@ -1236,14 +1411,19 @@ u32 vm_protect(u64 at, u64 size, u32 prot, u32 *old) {
     } else if (r) {
         u64 i0 = (a - r->base) / PG, i1 = (e - r->base) / PG;
         if (e > r->base + r->size) err = E_BADADDR;
-        for (u64 i = i0; !err && i < i1; i++) if (!r->pg[i]) err = E_BADADDR;
+        for (u64 i = i0; !err && i < i1; i++) if (!r->pg[i]) { err = E_BADADDR; *old = PAGE_NOACCESS; }
+        if (!err && (r->type == MEM_PRIVATE ? (prot & (PAGE_WRITECOPY | 0x80)) != 0 && !(r->pg[i0] & PG_HOST) : r->type == MEM_MAPPED && !view_allows(r->alloc & 0xff, prot & 0xff))) err = E_PARAM;
+        if (!err && r->type == MEM_MAPPED && prot & (PAGE_WRITECOPY | 0x80) && !view_private(r, i0, i1)) err = E_MEMORY;
         if (!err) {
-            *old = page_prot(r, a);
+            *old = shown_prot(r, i0, page_prot(r, a));
             for (u64 i = i0; i < i1; i++) { exec |= (page_prot(r, r->base + i * PG) & PAGE_EXEC) != 0; }
+            view_shared(r, i0, i1 - i0, prot);
             for (u64 i = i0; i < i1; i++) r->pg[i] = (u16)prot;
             if (!region_apply(r, i0, i1 - i0)) err = E_PARAM;
             if ((prot & 0xff) == PAGE_NOACCESS && e - a >= 65536 && opt_on(OPT_MEM_BACK)) ram_cool(a, e - a); // khóa lại nhưng còn nội dung: máy thiếu thì lấy phần này trước
         }
+    } else if (stub_page(a) && e <= wow_stub_high) {
+        *old = stub_prot(a, 0); for (u64 p = a; p < e; p += PG) stub_prot(p, prot);
     } else {
         Module *m = module_at(a); // module nạp bằng mmap riêng: không có trong bảng
         if (!m || e > m->base + round_up(m->size, PG)) err = E_BADADDR;
@@ -1280,12 +1460,17 @@ static bool vm_query(u64 at, Mbi *m) {
         m->state = MEM_COMMIT; m->type = MEM_PRIVATE;
     } else if (r) {
         u64 k = (a - r->base) / PG, n = r->size / PG, j = k + 1; u32 p = page_prot(r, a);
-        while (j < n && (r->pg[j] == r->pg[k]) && (!mod || page_prot(r, r->base + j * PG) == p)) j++;
+        while (j < n && (r->pg[j] == r->pg[k]) && (!mod || page_prot(r, r->base + j * PG) == p) && (!r->track || shown_prot(r, j, p) == shown_prot(r, k, p))) j++;
+        p = shown_prot(r, k, p);
         m->alloc_base = mod ? mod->base : r->base; m->alloc_prot = mod ? 0x80 : r->alloc; m->size = (j - k) * PG;
         m->state = p ? MEM_COMMIT : MEM_RESERVE; m->prot = p; m->type = mod ? MEM_IMAGE : r->type;
     } else if (mod) {
         m->alloc_base = mod->base; m->alloc_prot = 0x80; m->state = MEM_COMMIT; m->type = MEM_IMAGE; m->size = PG;
         m->prot = module_prot(mod, a, &m->size);
+    } else if (stub_page(a)) {
+        m->alloc_base = wow_stub_low; m->alloc_prot = 0x80; m->prot = stub_prot(a, 0); m->size = PG; m->state = MEM_COMMIT; m->type = MEM_IMAGE;
+    } else if (a == 0x7FFE0000) { // KUSER_SHARED_DATA
+        m->alloc_base = a; m->alloc_prot = m->prot = PAGE_READONLY; m->size = PG; m->state = MEM_COMMIT; m->type = MEM_PRIVATE;
     } else {
         u8 v; u64 hp = host_page();
         if (mincore((void *)(a & ~(hp - 1)), hp, (void *)&v) == 0 || errno == EAGAIN) { // bộ nhớ của máy, ví dụ từ malloc
@@ -1300,13 +1485,18 @@ F(VirtualAlloc) { u64 at = arg(c, 0); u32 e = vm_alloc(&at, arg(c, 1), U32(2), U
 bool guest_range_ok(const void *p, size_t bytes, bool write);
 static u32 allocation_window(const void *param, u32 count, u64 at, u64 bytes, AllocWindow *out) {
     if (!param) return E_PARAM;
-    if (count != 1) return E_NOTSUPPORTED;
     // MEM_EXTENDED_PARAMETER has two 64-bit words in both ABIs, while
     // MEM_ADDRESS_REQUIREMENTS contains three native-width values.
     u64 raw[2];
-    if (!guest_range_ok(param, sizeof raw, false)) return E_NOACCESS;
-    memcpy(raw, param, sizeof raw);
-    if (raw[0] != 1) return E_NOTSUPPORTED;
+    if (count > 16 || !guest_range_ok(param, sizeof raw * count, false)) return E_NOACCESS;
+    bool found = false; *out = (AllocWindow){ 0 };
+    for (u32 i = 0; i < count; i++) { // 1 ràng buộc địa chỉ, 2 nút NUMA, 3 phân vùng, 5 thuộc tính, 6 kiến trúc: ngoài loại 1 không đổi gì ở đây
+        u64 t[2]; memcpy(t, (const u8 *)param + i * 16, sizeof t); u32 kind = t[0] & 0xff;
+        if (!kind || kind > 6 || t[0] >> 8 || (kind == 1 && found)) return E_PARAM;
+        if (kind == 2 && (u32)t[1] != ~0u && t[1]) return E_PARAM;
+        if (kind == 1) { found = true; memcpy(raw, t, sizeof raw); }
+    }
+    if (!found) return 0;
     const void *req = (const void *)(WOW_ON ? (u64)(u32)raw[1] : raw[1]);
     if (!req) return E_PARAM;
     if (WOW_ON) {
@@ -1345,9 +1535,9 @@ F(VirtualAlloc2) {
     u32 e = vm_alloc_ex(&at, bytes, U32(3), U32(4), window);
     return e ? fail(c, e) : at;
 }
-F(VirtualAllocEx) { u64 at = arg(c, 1); u32 e = vm_alloc(&at, arg(c, 2), U32(3), U32(4)); return e ? fail(c, e) : at; }
 extern bool wow_view_at(u64 at, ModView *out) __attribute__((weak));
 static bool in_image(u64 at) { ModView v; return module_at(at) || (WOW_ON && wow_view_at && wow_view_at(at, &v)); }
+F(VirtualAllocEx) { if (!arg(c, 0)) return fail(c, E_HANDLE); u64 at = arg(c, 1); u32 e = vm_alloc(&at, arg(c, 2), U32(3), U32(4)); return e ? fail(c, e) : at; }
 F(VirtualFree) { u64 at = arg(c, 0), n = arg(c, 1); if (in_image(at)) return fail(c, E_PARAM); u32 e = vm_free(&at, &n, U32(2)); return e ? fail(c, e) : 1; }
 F(VirtualFreeEx) { u64 at = arg(c, 1), n = arg(c, 2); if (in_image(at)) return fail(c, E_PARAM); u32 e = vm_free(&at, &n, U32(3)); return e ? fail(c, e) : 1; }
 static u64 do_protect(Cpu *c, int i) {
@@ -1355,8 +1545,8 @@ static u64 do_protect(Cpu *c, int i) {
     if (!out) return fail(c, E_NOACCESS);
     u32 want = U32(i + 2);
     if (((want & 0xff) == 0x80 || (want & 0xff) == 8) && in_image(arg(c, i))) want -= (want & 0xff) / 2; // WRITECOPY của ảnh: bản riêng nên là ghi thường
-    u32 e = vm_protect(arg(c, i), arg(c, i + 1), want, &old);
-    if (e) return fail(c, e);
+    old = ~0u; u32 e = vm_protect(arg(c, i), arg(c, i + 1), want, &old);
+    if (e) { if (old != ~0u) *out = old; return fail(c, e); }
     *out = old; return 1;
 }
 F(VirtualProtect) { return do_protect(c, 0); }
@@ -1377,6 +1567,7 @@ static u32 pin_pages(u64 at, u64 size, bool pin) {
     if (!r || end > r->base + r->size) return E_NOACCESS;
     for (u64 p = a; p < end; p += PG) {
         u32 prot = page_prot(r, p);
+        if (pin && prot & PAGE_GUARD) { u64 i = (p - r->base) / PG; r->pg[i] &= (u16)~PAGE_GUARD; region_apply(r, i, 1); return 0x80000001u; } // chạm vào trang canh cũng tính là vấp
         if (!prot || (prot & (PAGE_NOACCESS | PAGE_GUARD))) return E_NOACCESS;
         if (!pin && (!r->locked || !r->locked[(p - r->base) / PG])) return E_NOTLOCKED;
     }
@@ -1401,8 +1592,37 @@ F(PrefetchVirtualMemory) { // WIN32_MEMORY_RANGE_ENTRY: địa chỉ, cỡ. Kéo
 }
 F(FlushInstructionCache) { if (arg(c, 1)) code_changed(arg(c, 1), arg(c, 2)); return 1; }
 F(GetLargePageMinimum) { return 0x200000; }
-F(GetWriteWatch) { set_err(c, E_PARAM); return BAD32; }
-F(ResetWriteWatch) { set_err(c, E_PARAM); return BAD32; }
+F(GetWriteWatch) { // (cờ, gốc, cỡ, *địa chỉ, *số, *cỡ trang). Tiến trình 32 bit: bảng địa chỉ và số đếm là 4 byte
+    u64 at = arg(c, 1), size = arg(c, 2), have = 0, got = 0, a = at & ~(PG - 1), e = round_up(at + size, PG); void *out = P(void, 3), *count = P(void, 4); const u32 flags = U32(0);
+    if (flags > 1 || !size || !count || !out) { set_err(c, E_PARAM); return BAD32; }
+    if (WOW_ON) have = *(u32 *)count; else have = *(u64 *)count;
+    u64 *list = have ? malloc((have < size / PG + 2 ? have : size / PG + 2) * 8) : NULL;
+    LOCK(vm_mu);
+    Region *r = region_at(a); bool ok = r && r->watched && e <= r->base + r->size && e > a && list;
+    if (ok) {
+        struct Track *t = &tracks[r->track - 1]; u64 i = (a - r->base) / PG, n = (e - r->base) / PG, first = 0, last = 0;
+        for (; i < n && got < have; i++) if (__atomic_load_n(&t->st[i], __ATOMIC_ACQUIRE) & TR_DIRTY && r->pg[i]) { if (!got) first = i; last = i; list[got++] = r->base + i * PG; }
+        if (flags && got) { track_enter(t); for (u64 k = 0; k < got; k++) t->st[(list[k] - r->base) / PG] = 0; track_leave(t); region_apply(r, first, last - first + 1); }
+    }
+    UNLOCK(vm_mu);
+    if (ok) {
+        for (u64 i = 0; i < got; i++) if (WOW_ON) ((u32 *)out)[i] = (u32)list[i]; else ((u64 *)out)[i] = list[i];
+        if (WOW_ON) *(u32 *)count = (u32)got; else *(u64 *)count = got;
+        if (P(u32, 5)) *P(u32, 5) = PG;
+    }
+    free(list);
+    if (!ok) { set_err(c, E_PARAM); return BAD32; }
+    return 0;
+}
+F(ResetWriteWatch) {
+    u64 a = arg(c, 0) & ~(PG - 1), e = round_up(arg(c, 0) + arg(c, 1), PG);
+    LOCK(vm_mu);
+    Region *r = region_at(a); bool ok = r && r->watched && e <= r->base + r->size && e > a;
+    if (ok) { struct Track *t = &tracks[r->track - 1]; u64 i = (a - r->base) / PG, n = (e - a) / PG; track_enter(t); memset(t->st + i, 0, n); track_leave(t); region_apply(r, i, n); }
+    UNLOCK(vm_mu);
+    if (!ok) { set_err(c, E_PARAM); return BAD32; }
+    return 0;
+}
 static u64 other_memory(Cpu *c, u32 pid, bool wr) { // bộ nhớ của tiến trình Windows khác, địa chỉ hai bên như nhau
     struct iovec a = { P(void, 2), arg(c, 3) }, b = { P(void, 1), arg(c, 3) };
     ssize_t n = syscall(wr ? SYS_process_vm_writev : SYS_process_vm_readv, (pid_t)pid, &a, 1ul, &b, 1ul, 0ul);
@@ -1413,7 +1633,7 @@ F(ReadProcessMemory) {
     WinProc other; if (arg(c, 0) != ~0ull && proc_info(arg(c, 0), &other)) return other_memory(c, other.pid, false);
     if (arg(c, 0) != ~0ull) { Obj *p = handle_get(arg(c, 0), OBJ_PROCESS); if (!p) return 0; obj_put(p); }
     Mbi m; u64 at = arg(c, 1), end = at + arg(c, 3);
-    for (u64 a = at; a < end; a = m.base + m.size) if (!vm_query(a, &m) || m.state != MEM_COMMIT || !prot_host(m.prot)) return fail(c, 299);
+    for (u64 a = at; a < end; a = m.base + m.size) if (!vm_query(a, &m) || m.state != MEM_COMMIT || !prot_host(m.prot)) { if (arg(c, 4)) *P(u64, 4) = 0; return fail(c, 299); }
     memcpy(P(void, 2), (void *)at, arg(c, 3));
     if (arg(c, 4)) *P(u64, 4) = arg(c, 3);
     return 1;
@@ -1422,7 +1642,7 @@ F(WriteProcessMemory) {
     WinProc other; if (arg(c, 0) != ~0ull && proc_info(arg(c, 0), &other)) return other_memory(c, other.pid, true);
     if (arg(c, 0) != ~0ull) { Obj *p = handle_get(arg(c, 0), OBJ_PROCESS); if (!p) return 0; obj_put(p); }
     Mbi m; u64 at = arg(c, 1), n = arg(c, 3), end = at + n; bool exec = false;
-    for (u64 a = at; a < end; a = m.base + m.size) { if (!vm_query(a, &m) || m.state != MEM_COMMIT) return fail(c, E_NOACCESS); exec |= (m.prot & PAGE_EXEC) != 0; }
+    for (u64 a = at; a < end; a = m.base + m.size) { if (!vm_query(a, &m) || m.state != MEM_COMMIT || m.prot & (PAGE_NOACCESS | PAGE_READONLY | PAGE_GUARD)) return fail(c, E_NOACCESS); exec |= (m.prot & PAGE_EXEC) != 0; }
     u32 old = 0, dummy; bool ro = n && (!vm_query(at, &m) || !(prot_host(m.prot) & PROT_WRITE));
     if (ro && vm_protect(at, n, exec ? 0x40 : PAGE_READWRITE, &old)) return fail(c, E_NOACCESS);
     memcpy((void *)at, P(void, 2), n);
@@ -1453,27 +1673,77 @@ static _Atomic bool terminate_on_corruption;
 void *proc_alloc(u64 n, bool zero) { return heap_alloc(&proc_heap, n, zero); }
 bool proc_free(void *p) { return heap_free(&proc_heap, p); }
 void *proc_realloc(void *p, u64 n) { return heap_realloc(&proc_heap, p, n, false, false); }
+bool proc_resize(void *p, u64 n); bool proc_resize(void *p, u64 n) { return heap_realloc(&proc_heap, p, n, false, true) != NULL; } // không dời chỗ
 u64 proc_size(const void *p) { Blk *b = blk_of(p); return b ? b->size : ~0ull; }
 static Heap *heap_at(Cpu *c, int i) { Heap *h = P(Heap, i); return h && h->magic == HEAP_MAGIC ? h : &proc_heap; }
 
 F(GetProcessHeap) { return (u64)&proc_heap; }
-F(GetProcessHeaps) { if (U32(0)) *P(u64, 1) = (u64)&proc_heap; return 1; }
-F(HeapCreate) { Heap *h = heap_new(U32(0)); return h ? (u64)h : fail(c, E_MEMORY); }
+extern u32 wow_ptr32(u64 v); // nt_wow.c
+F(GetProcessHeaps) {
+    u32 n = 0;
+    LOCK(tidy_mu);
+    for (Heap *h = &proc_heap; h; h = h == &proc_heap ? heap_list : h->next, n++) if (n < U32(0)) { if (WOW_ON) P(u32, 1)[n] = wow_ptr32((u64)h); else P(u64, 1)[n] = (u64)h; }
+    UNLOCK(tidy_mu);
+    return n;
+}
+F(HeapCreate) { // (cờ, cỡ đầu, cỡ tối đa)
+    Heap *h = heap_new(U32(0)); if (!h) return fail(c, E_MEMORY);
+    u64 first = arg(c, 1), max = arg(c, 2); if (max) h->max = round_up(max > first ? max : first, PG);
+    return (u64)h;
+}
 F(HeapDestroy) { Heap *h = P(Heap, 0); if (!h || h->magic != HEAP_MAGIC || h == &proc_heap) return fail(c, E_HANDLE); heap_drop(h); return 1; }
-F(HeapAlloc) { Heap *h = heap_at(c, 0); void *p = heap_alloc(h, arg(c, 2), (U32(1) | h->flags) & 8); return p ? (u64)p : fail(c, E_MEMORY); }
+// HeapLock: luồng khác vào heap thì đứng chờ. Bình thường chỉ tốn một lượt đọc owner.
+static void heap_gate(Heap *h) { if (__builtin_expect(atomic_load_explicit(&h->owner, memory_order_relaxed) != 0, 0) && atomic_load(&h->owner) != self->id) { LOCK(h->user); UNLOCK(h->user); } }
+enum { HEAP_HEAD = 4096, HEAP_THROW = 4 };
+static bool heap_room(Heap *h, u64 n, u64 had) { // heap cỡ cố định: khối quá lớn (512 KB, x64 gần 1 MB) hay quá trần thì không cấp
+    if (n > (WOW_ON ? 0x7FFF8ull : 0xFFFF0ull)) return false;
+    n += sizeof(Blk); if (atomic_fetch_add(&h->used, n) + n - had <= h->max - (h->max > HEAP_HEAD ? HEAP_HEAD : 0)) { atomic_fetch_sub(&h->used, had); return true; }
+    atomic_fetch_sub(&h->used, n); return false;
+}
+static __attribute__((noinline)) u64 heap_empty(Cpu *c, u32 flags) { // hết chỗ: HEAP_GENERATE_EXCEPTIONS thì ném STATUS_NO_MEMORY
+    if (flags & HEAP_THROW) { extern u64 vg_raise(Cpu *c, u32 code); return vg_raise(c, 0xC0000017u); }
+    return fail(c, E_MEMORY);
+}
+F(HeapAlloc) {
+    Heap *h = heap_at(c, 0); const u32 fl = U32(1) | h->flags; heap_gate(h);
+    if (__builtin_expect(h->max != 0, 0) && !heap_room(h, arg(c, 2), 0)) return heap_empty(c, fl);
+    void *p = heap_alloc(h, arg(c, 2), fl & 8); return p ? (u64)p : heap_empty(c, fl);
+}
 F(HeapReAlloc) {
     if (!arg(c, 2)) return fail(c, 0);
-    if (!blk_of(P(void, 2))) return fail(c, E_PARAM);
-    void *p = heap_realloc(heap_at(c, 0), P(void, 2), arg(c, 3), U32(1) & 8, U32(1) & 0x10); return p ? (u64)p : fail(c, E_MEMORY);
+    Blk *b = blk_of(P(void, 2)); if (!b) return fail(c, E_PARAM);
+    Heap *h = heap_at(c, 0); const u32 fl = U32(1) | h->flags; const u64 had = b->size + sizeof(Blk); heap_gate(h);
+    if (h->max && !heap_room(h, arg(c, 3), had)) return heap_empty(c, fl);
+    void *p = heap_realloc(h, P(void, 2), arg(c, 3), fl & 8, fl & 0x10); if (p) return (u64)p;
+    if (h->max) { atomic_fetch_add(&h->used, had); atomic_fetch_sub(&h->used, arg(c, 3) + sizeof(Blk)); }
+    return heap_empty(c, fl & 0x10 ? 0 : fl);
 }
-F(HeapFree) { return heap_free(heap_at(c, 0), P(void, 2)) ? 1 : fail(c, E_PARAM); }
+F(HeapFree) {
+    Heap *h = heap_at(c, 0); heap_gate(h); Blk *b = h->max ? blk_of(P(void, 2)) : NULL; const u64 n = b ? b->size + sizeof(Blk) : 0;
+    if (!heap_free(h, P(void, 2))) return fail(c, E_PARAM);
+    if (n) atomic_fetch_sub(&h->used, n);
+    return 1;
+}
 F(HeapSize) { Blk *b = blk_of(P(void, 2)); if (!b) return failv(c, E_PARAM, ~0ull); return b->size; }
 F(HeapValidate) { return !arg(c, 2) || blk_of(P(void, 2)); }
 F(HeapCompact) { if (opt_on(OPT_MEM_BACK)) heap_compact(); return 0x100000; }
-F(HeapLock) { return 1; }
-F(HeapUnlock) { return 1; }
-F(HeapWalk) { // PROCESS_HEAP_ENTRY: con trỏ, cỡ, phần đầu, chỉ số vùng, cờ (4: đang dùng)
+F(HeapLock) {
+    Heap *h = heap_at(c, 0); if (atomic_load(&h->owner) == self->id) { h->depth++; return 1; }
+    if (h->flags & 1) return fail(c, E_PARAM); // HEAP_NO_SERIALIZE
+    LOCK(h->user); atomic_store(&h->owner, self->id); h->depth = 1; return 1;
+}
+F(HeapUnlock) {
+    Heap *h = heap_at(c, 0); if (atomic_load(&h->owner) != self->id) return fail(c, E_NOTLOCKED);
+    if (!--h->depth) { atomic_store(&h->owner, 0); UNLOCK(h->user); }
+    return 1;
+}
+F(HeapWalk) { // PROCESS_HEAP_ENTRY: con trỏ, cỡ, phần đầu, chỉ số vùng, cờ (1: vùng, 4: đang dùng), rồi {đã cam kết, chưa cam kết, khối đầu, khối cuối} nếu là vùng
     Heap *h = heap_at(c, 0); u8 *e = P(u8, 1); u64 at = *(u64 *)e; Blk *b;
+    if (!at) {
+        memset(e, 0, 40); *(u64 *)e = (u64)h; *(u16 *)(e + 14) = 1; b = heap_next(h, NULL);
+        *(u32 *)(e + 16) = SLAB; *(u64 *)(e + 24) = b ? (u64)(b + 1) : (u64)h; *(u64 *)(e + 32) = *(u64 *)(e + 24) + SLAB; return 1;
+    }
+    if (at == (u64)h) at = 0;
     if (at && !blk_of((void *)at)) return fail(c, E_PARAM);
     if (!(b = heap_next(h, (void *)at))) return fail(c, E_NOMOREITEMS);
     memset(e, 0, 40); *(u64 *)e = (u64)(b + 1); *(u32 *)(e + 8) = (u32)b->size; e[12] = sizeof(Blk); *(u16 *)(e + 14) = 4; return 1;
@@ -1496,46 +1766,89 @@ F(HeapSetInformation) {
     if (U32(1) == 3) { heap_compact(); return 1; }
     if (U32(1) || !arg(c, 2) || arg(c, 3) < 4) return fail(c, E_PARAM);
     // Heap đã chia lớp kích thước, không hỗ trợ đổi sang bộ cấp phát khác.
-    return *P(u32, 2) == 2 ? 1 : fail(c, 50);
+    if (P(Heap, 0)->flags & 1) return fail(c, E_PARAM);
+    return *P(u32, 2) == 2 ? 1 : fail(c, 31);
 }
 F(HeapQueryInformation) { if (P(u32, 2) && arg(c, 3) >= 4) *P(u32, 2) = 2; if (arg(c, 4)) *P(u64, 4) = 4; return 1; }
 
-// Khối MOVEABLE: handle chính là con trỏ, chỉ đếm số lần khóa.
-static u64 gl_alloc(Cpu *c, u32 flags, u64 n) {
-    void *p = heap_alloc(&proc_heap, n, flags & 0x40);
-    if (!p) return fail(c, E_MEMORY);
-    ((Blk *)p - 1)->flags = flags & 2;
-    return (u64)p;
+// Khối MOVEABLE có handle riêng: một ô nhỏ trong heap, địa chỉ lệch 8 byte nên không lẫn với con trỏ của khối. Con trỏ về handle nằm ngay sau dữ liệu.
+typedef struct { u64 at; u16 lock, flags; u32 tag; } Grip; // handle trỏ vào giữa ô, tại lock
+enum { G_MOVE = 2, G_DISCARDABLE = 0x100, G_SHARE = 0x2000, G_GONE = 0x4000, GRIP_SEED = 0x50495247 };
+static Grip *grip_of(u64 h) { if ((h & 15) != 8 || h < GRAN) return NULL; Grip *g = (Grip *)(h - 8); return blk_of(g) && g->tag == (GRIP_SEED ^ (u32)(h >> 4)) ? g : NULL; }
+static u64 *grip_back(Blk *b) { return (u64 *)((u8 *)(b + 1) + round_up(b->size, 8)); }
+static Blk *grip_blk(Grip *g) { return g->at ? (Blk *)g->at - 1 : NULL; }
+static bool grip_data(Grip *g, u64 n, bool zero, bool stay) { // đặt cỡ dữ liệu, giữ nội dung cũ
+    Blk *old = grip_blk(g); const u64 had = old ? old->size : 0; if (n > 1ull << 46) return false;
+    void *p = old ? heap_realloc(&proc_heap, old + 1, n + 16, false, stay) : heap_alloc(&proc_heap, n + 16, zero); if (!p) return false;
+    Blk *b = (Blk *)p - 1; b->size = n; b->flags = G_MOVE; g->at = (u64)p; g->flags &= (u16)~G_GONE; *grip_back(b) = (u64)g + 8;
+    if (zero && old && n > had) memset((u8 *)p + had, 0, n - had);
+    return true;
 }
-static u64 gl_realloc(Cpu *c, u64 p, u64 n, u32 flags) {
-    Blk *b = blk_of((void *)p);
-    if (!b) return fail(c, E_HANDLE);
-    if (flags & 0x80) { b->flags = flags & 2; return p; } // GMEM_MODIFY
-    void *q = heap_realloc(&proc_heap, (void *)p, n, flags & 0x40, false);
-    return q ? (u64)q : fail(c, E_MEMORY);
+void *hglobal_ptr(u64 h); u64 hglobal_size(u64 h); // cho ole32, shell32: dữ liệu đứng sau handle hoặc con trỏ. NULL và ~0 nếu không phải
+void *hglobal_ptr(u64 h) { Grip *g = grip_of(h); return g ? (void *)g->at : blk_of((void *)h) ? (void *)h : NULL; }
+u64 hglobal_size(u64 h) { Grip *g = grip_of(h); Blk *b = g ? grip_blk(g) : blk_of((void *)h); return b ? b->size : g ? 0 : ~0ull; }
+static u64 gl_alloc(Cpu *c, u32 flags, u64 n, bool local) {
+    if (flags & ~(local ? 0xF72u : 0x7F72u)) return 0;
+    if (!(flags & G_MOVE)) { void *p = heap_alloc(&proc_heap, n || local ? n : 1, flags & 0x40); return p ? (u64)p : fail(c, E_MEMORY); }
+    Grip *g = heap_alloc(&proc_heap, sizeof *g, true); if (!g) return fail(c, E_MEMORY);
+    const u64 h = (u64)g + 8; g->tag = GRIP_SEED ^ (u32)(h >> 4); g->flags = (u16)((flags & 0xF00 ? G_DISCARDABLE : 0) | (local ? 0 : flags & G_SHARE));
+    if (!n) g->flags |= G_GONE;
+    else if (!grip_data(g, n, flags & 0x40, false)) { g->tag = 0; heap_free(&proc_heap, g); return fail(c, E_MEMORY); }
+    return h;
 }
-F(GlobalAlloc) { return gl_alloc(c, U32(0), arg(c, 1)); }
+static u64 gl_realloc(Cpu *c, u64 h, u64 n, u32 flags) {
+    Grip *g = grip_of(h); Blk *b = blk_of((void *)h);
+    if (b && b->flags & G_MOVE && (g = grip_of(*grip_back(b)))) b = NULL;
+    if (!g && !b) return fail(c, E_HANDLE);
+    if (flags & 0x80) { if (g) g->flags = (u16)((g->flags & ~G_DISCARDABLE) | (flags & 0xF00 ? G_DISCARDABLE : 0)); return h; } // GMEM_MODIFY
+    if (!g) { void *q = heap_realloc(&proc_heap, (void *)h, n, flags & 0x40, !(flags & G_MOVE)); return q ? (u64)q : fail(c, E_MEMORY); } // khối cố định chỉ được dời khi có GMEM_MOVEABLE
+    if (!n && flags & G_MOVE) { // bỏ nội dung
+        if (g->lock) return fail(c, E_PARAM);
+        if (g->at) { heap_free(&proc_heap, (void *)g->at); g->at = 0; }
+        g->flags |= G_GONE; return (u64)g + 8;
+    }
+    if (g->lock && !(flags & G_MOVE)) { if (!g->at || blk_room(grip_blk(g)) < n + 16) return fail(c, E_MEMORY); }
+    return grip_data(g, n, flags & 0x40, false) ? (u64)g + 8 : fail(c, E_MEMORY);
+}
+static u64 gl_free(Cpu *c, u64 h) {
+    if (!h) return 0;
+    Grip *g = grip_of(h); Blk *b = blk_of((void *)h);
+    if (b && b->flags & G_MOVE) g = grip_of(*grip_back(b));
+    if (!g) return b && heap_free(&proc_heap, (void *)h) ? 0 : failv(c, E_HANDLE, h);
+    if (g->at) heap_free(&proc_heap, (void *)g->at);
+    g->tag = 0; heap_free(&proc_heap, g); return 0;
+}
+static u64 gl_lock(Cpu *c, u64 h) {
+    Grip *g = grip_of(h); if (!h) return 0;
+    if (!g) return blk_of((void *)h) ? h : fail(c, E_HANDLE);
+    if (!g->at) return fail(c, 157); // ERROR_DISCARDED
+    if (g->lock < 255) __atomic_fetch_add(&g->lock, 1, __ATOMIC_ACQ_REL);
+    return g->at;
+}
+static u64 gl_unlock(Cpu *c, u64 h, bool local) {
+    Grip *g = grip_of(h); Blk *b;
+    if (!g && (b = blk_of((void *)h)) && b->flags & G_MOVE) g = grip_of(*grip_back(b));
+    if (!g) return blk_of((void *)h) ? local ? fail(c, E_NOTLOCKED) : 1 : fail(c, E_HANDLE);
+    if (!g->lock) return fail(c, E_NOTLOCKED);
+    return __atomic_sub_fetch(&g->lock, 1, __ATOMIC_ACQ_REL) ? 1 : fail(c, 0);
+}
+static u64 gl_flags(Cpu *c, u64 h, bool local) { Grip *g = grip_of(h); return g ? g->lock | (g->flags & (G_GONE | G_SHARE)) | (g->flags & G_DISCARDABLE ? local ? 0xF00u : 0x100u : 0) : blk_of((void *)h) ? 0 : failv(c, E_HANDLE, 0x8000); }
+F(GlobalAlloc) { return gl_alloc(c, U32(0), arg(c, 1), false); }
+F(LocalAlloc) { return gl_alloc(c, U32(0), arg(c, 1), true); }
 F(GlobalReAlloc) { return gl_realloc(c, arg(c, 0), arg(c, 1), U32(2)); }
-F(GlobalFree) { return heap_free(&proc_heap, P(void, 0)) ? 0 : failv(c, E_HANDLE, arg(c, 0)); }
-F(GlobalSize) { Blk *b = blk_of(P(void, 0)); return b ? b->size : fail(c, E_HANDLE); }
-F(GlobalLock) { Blk *b = blk_of(P(void, 0)); if (!b) return fail(c, E_HANDLE); if (b->flags) b->lock++; return arg(c, 0); }
-F(GlobalUnlock) {
-    Blk *b = blk_of(P(void, 0));
-    if (!b) return fail(c, E_HANDLE);
-    if (!b->flags) return 1;
-    if (!b->lock) return fail(c, E_NOTLOCKED);
-    return --b->lock ? 1 : fail(c, 0);
-}
-F(GlobalHandle) { return blk_of(P(void, 0)) ? arg(c, 0) : fail(c, E_HANDLE); }
-F(GlobalFlags) { Blk *b = blk_of(P(void, 0)); return b ? b->lock : failv(c, E_HANDLE, 0x8000); }
-#define f_LocalAlloc f_GlobalAlloc
+F(GlobalFree) { return gl_free(c, arg(c, 0)); }
+F(GlobalSize) { const u64 n = hglobal_size(arg(c, 0)); return n != ~0ull ? n : fail(c, E_HANDLE); }
+F(GlobalLock) { return gl_lock(c, arg(c, 0)); }
+F(GlobalUnlock) { return gl_unlock(c, arg(c, 0), false); }
+F(LocalUnlock) { return gl_unlock(c, arg(c, 0), true); }
+F(GlobalHandle) { Blk *b = blk_of(P(void, 0)); return b ? b->flags & G_MOVE ? *grip_back(b) : arg(c, 0) : grip_of(arg(c, 0)) ? arg(c, 0) : fail(c, E_HANDLE); }
+F(GlobalFlags) { return gl_flags(c, arg(c, 0), false); }
+F(LocalFlags) { return gl_flags(c, arg(c, 0), true); }
 #define f_LocalReAlloc f_GlobalReAlloc
 #define f_LocalFree f_GlobalFree
 #define f_LocalSize f_GlobalSize
 #define f_LocalLock f_GlobalLock
-#define f_LocalUnlock f_GlobalUnlock
 #define f_LocalHandle f_GlobalHandle
-#define f_LocalFlags f_GlobalFlags
 
 // ======== đường dẫn ========
 
@@ -2269,6 +2582,7 @@ completed_disk_io:
     if (off >= 0 && !(f->flags & 0x40000000)) lseek(f->fd, off + (i64)done, SEEK_SET);
     if (!wr && n && !done && !err) { if (f->type == FT_PIPE) err = E_BROKENPIPE; else if (ov && f->type == FT_DISK) err = E_EOF; }
     if (got) *got = (u32)done;
+    if (err == E_EOF && ov && f->port && f->flags & 0x40000000) { io_done(f, (u64)ov, err, 0); obj_put(&f->o); return fail(c, E_PENDING); } // tệp gắn cổng: hết tệp cũng báo qua cổng
     ov_done(c, f, ov, err, done);
     obj_put(&f->o);
     return err ? fail(c, err) : 1;
@@ -2295,9 +2609,10 @@ F(GetOverlappedResult) { return ov_result(c, P(u32, 2), U32(3) ? ~0u : 0, false)
 F(GetOverlappedResultEx) { return ov_result(c, P(u32, 2), U32(3), U32(4)); }
 bool socket_cancel(Obj *socket, u64 overlapped, u32 tid); void socket_notify_modes(Obj *socket, u8 modes); // nt_net.c
 void thread_priority_class(u32 cls);                            // nt_thread.c
-F(CancelIo) { Obj *so = handle_get(arg(c, 0), OBJ_SOCKET); if (so) { socket_cancel(so, 0, self->id); obj_put(so); return 1; }
+static Obj *socket_get(Cpu *c, u64 h) { const u32 was = get_err(c); Obj *o = handle_get(h, OBJ_SOCKET); if (!o) set_err(c, was); return o; } // không phải ổ cắm thì không để lại mã lỗi
+F(CancelIo) { Obj *so = socket_get(c, arg(c, 0)); if (so) { socket_cancel(so, 0, self->id); obj_put(so); return 1; }
     File *f = file_get(c, arg(c, 0), 0); if (!f) return 0; if (f->pipe) pipe_cancel(f, 0); else if (f->ops) { if (f->ops->cancel) f->ops->cancel(f, 0); } else if (f->dir) watch_cancel(f, 0); obj_put(&f->o); return 1; }
-F(CancelIoEx) { Obj *so = handle_get(arg(c, 0), OBJ_SOCKET); if (so) { bool hit = socket_cancel(so, arg(c, 1), 0); obj_put(so); return hit ? 1 : fail(c, E_NOTFOUND); }
+F(CancelIoEx) { Obj *so = socket_get(c, arg(c, 0)); if (so) { bool hit = socket_cancel(so, arg(c, 1), 0); obj_put(so); return hit ? 1 : fail(c, E_NOTFOUND); }
     File *f = file_get(c, arg(c, 0), 0); if (!f) return 0; int n = f->pipe ? pipe_cancel(f, arg(c, 1)) : f->ops ? f->ops->cancel ? f->ops->cancel(f, arg(c, 1)) : 0 : f->dir ? watch_cancel(f, arg(c, 1)) : 0; obj_put(&f->o); return n ? 1 : fail(c, E_NOTFOUND); }
 F(CancelSynchronousIo) { return fail(c, E_NOTFOUND); }
 
@@ -2305,7 +2620,7 @@ void port_complete(Obj *port, u64 key, u64 overlapped, u32 bytes, u32 status) { 
 static void port_destroy(Obj *o) { Port *p = (Port *)o; obj_put(p->alert); *p->tail = p->spare; for (Packet *k = p->head, *n; k; k = n) { n = k->next; free(k); } pthread_mutex_destroy(&p->mu); pthread_cond_destroy(&p->cv); free(p); }
 F(CreateIoCompletionPort) {
     u64 fh = arg(c, 0), ph = arg(c, 1); Port *p;
-    if (ph) { p = (Port *)handle_get(ph, OBJ_OTHER); if (!p || p->o.destroy != port_destroy) { obj_put((Obj *)p); return fail(c, E_HANDLE); } }
+    if (ph) { p = (Port *)handle_get(ph, OBJ_OTHER); if (!p || p->o.destroy != port_destroy) { obj_put((Obj *)p); return fail(c, E_PARAM); } if (fh == BAD_HANDLE) { obj_put(&p->o); return fail(c, E_PARAM); } }
     else {
         p = calloc(1, sizeof *p); obj_init(&p->o, OBJ_OTHER, port_destroy); p->tail = &p->head;
         pthread_condattr_t a; pthread_condattr_init(&a); pthread_condattr_setclock(&a, CLOCK_MONOTONIC); pthread_mutex_init(&p->mu, NULL); pthread_cond_init(&p->cv, &a);
@@ -2314,13 +2629,20 @@ F(CreateIoCompletionPort) {
     if (fh != BAD_HANDLE) {
         Obj *o = handle_get(fh, OBJ_ANY); bool ok = false;
         if (o && o->type == OBJ_SOCKET) { if (!(ok = socket_bind_port && socket_bind_port(o, &p->o, arg(c, 2)))) set_err(c, E_PARAM); }
-        else if (o && o->type == OBJ_FILE) { File *f = (File *)o; if ((ok = !f->port)) { f->key = arg(c, 2); f->port = (Port *)obj_ref(&p->o); } else set_err(c, E_PARAM); }
+        else if (o && o->type == OBJ_FILE) { File *f = (File *)o; if ((ok = !f->port && (f->flags & 0x40000000 || f->type != FT_DISK || f->ops))) { f->key = arg(c, 2); f->port = (Port *)obj_ref(&p->o); } else set_err(c, E_PARAM); }
         else if (o) set_err(c, E_HANDLE);
         obj_put(o);
         if (!ok) { obj_put(&p->o); if (!arg(c, 1)) handle_close(ph); return 0; }
     }
     obj_put(&p->o);
     return ph;
+}
+bool port_is(Obj *o); bool port_is(Obj *o) { return o->destroy == port_destroy; }
+bool port_ready(Obj *o, i64 deadline); bool port_ready(Obj *o, i64 deadline) { // WaitForSingleObject trên cổng: có gói là xong, không lấy gói
+    Port *p = (Port *)o; bool got; struct timespec t = { deadline / 1000000000, deadline % 1000000000 }; int r = 0;
+    LOCK(p->mu); while (!(got = p->head || p->closed) && deadline && !r) r = deadline < 0 ? pthread_cond_wait(&p->cv, &p->mu) : pthread_cond_timedwait(&p->cv, &p->mu, &t);
+    if (got) pthread_cond_signal(&p->cv); // lượt báo ta vừa nhận có thể dành cho người lấy gói
+    UNLOCK(p->mu); return got;
 }
 static Port *port_get(Cpu *c, u64 h) { Port *p = (Port *)handle_get(h, OBJ_OTHER); if (p && p->o.destroy != port_destroy) { obj_put(&p->o); p = NULL; set_err(c, E_HANDLE); } return p; }
 F(PostQueuedCompletionStatus) { Port *p = port_get(c, arg(c, 0)); if (!p) return 0; u32 err = port_post(p, arg(c, 2), arg(c, 3), U32(1), 0); obj_put(&p->o); return err ? fail(c, err) : 1; }
@@ -2373,21 +2695,20 @@ F(GetQueuedCompletionStatus) {
     return !(k.status >> 31 & 1) ? 1 : fail(c, nt_to_win((u32)k.status));
 }
 F(GetQueuedCompletionStatusEx) {
-    Port *p = port_get(c, arg(c, 0)); Packet k[64]; u64 *e = P(u64, 1); u32 max = U32(2);
+    Port *p = port_get(c, arg(c, 0)); Packet few[64], *k = few; u64 *e = P(u64, 1); u32 max = U32(2);
     if (!p) return 0;
     if (!max || !e || !P(u32, 3)) { obj_put(&p->o); return fail(c, E_PARAM); }
-    int limit = max < 64 ? (int)max : 64;
+    int limit = max < 1024 ? (int)max : 1024; if (limit > 64 && !(k = malloc((size_t)limit * sizeof *k))) { k = few; limit = 64; }
     u32 ms = U32(4);
     int n = U32(5) ? port_alertable(p, k, limit, ms == ~0u ? -1 : ms ? mono_ns() + ms * 1000000ll : 0)
                    : port_take(p, k, limit, ms);
     obj_put(&p->o);
-    if (n == PORT_APC) { *P(u32, 3) = 0; return fail(c, 0xc0); }
-    if (n < 0) { *P(u32, 3) = 0; return fail(c, 735); } // ERROR_ABANDONED_WAIT_0
-    *P(u32, 3) = (u32)n;
+    *P(u32, 3) = n < 0 ? 0 : (u32)n;
     for (int i = 0; i < n; i++, e += 4) { e[0] = k[i].key; e[1] = k[i].ov; e[2] = k[i].status; e[3] = k[i].bytes; }
-    return n ? 1 : fail(c, E_TIMEOUT);
+    if (k != few) free(k);
+    return n > 0 ? 1 : fail(c, n == PORT_APC ? 0xc0 : n < 0 ? 735 : E_TIMEOUT); // ERROR_ABANDONED_WAIT_0
 }
-F(SetFileCompletionNotificationModes) { Obj *so = handle_get(arg(c, 0), OBJ_SOCKET); if (so) { socket_notify_modes(so, (u8)U32(1)); obj_put(so); return 1; }
+F(SetFileCompletionNotificationModes) { if (U32(1) & 0xfc) return fail(c, E_PARAM); Obj *so = socket_get(c, arg(c, 0)); if (so) { socket_notify_modes(so, (u8)U32(1)); obj_put(so); return 1; }
     File *f = file_get(c, arg(c, 0), 0); if (!f) return 0; f->notify = (u8)U32(1); obj_put(&f->o); return 1; }
 
 static i64 file_seek(Cpu *c, u64 h, i64 d, u32 how) { // -1 khi hỏng
@@ -2432,9 +2753,11 @@ F(FlushFileBuffers) {
     int r = f->pipe ? !pipe_flush(f) : f->type == FT_DISK ? fdatasync(f->fd) : 0; if (r) set_errno_err(c);
     obj_put(&f->o); return !r;
 }
+static bool file_mapped_past(int fd, i64 size);
 F(SetEndOfFile) {
     File *f = file_get(c, arg(c, 0), A_WRITE); if (!f) return 0;
     off_t pos = lseek(f->fd, 0, SEEK_CUR);
+    if (pos >= 0 && f->fd >= 0 && file_mapped_past(f->fd, pos)) { obj_put(&f->o); return fail(c, 1224); } // ERROR_USER_MAPPED_FILE
     int r = pos < 0 ? -1 : ftruncate(f->fd, pos);
     if (r) set_errno_err(c);
     obj_put(&f->o); return !r;
@@ -2993,7 +3316,7 @@ F(SetFileInformationByHandle) {
         break;
     }
     case 5: break; // dung lượng cấp trước: không cần
-    case 6: if (!(f->access & A_WRITE)) r = fail(c, E_ACCESS); else if (ftruncate(f->fd, *(i64 *)in)) { set_errno_err(c); r = 0; } break;
+    case 6: if (!(f->access & A_WRITE)) r = fail(c, E_ACCESS); else if (file_mapped_past(f->fd, *(i64 *)in)) r = fail(c, 1224); else if (ftruncate(f->fd, *(i64 *)in)) { set_errno_err(c); r = 0; } break;
     case 12: break;
     default: r = fail(c, E_PARAM);
     }
@@ -3152,7 +3475,25 @@ extern u64 nhan2_ioctl(u64 h, u32 code, const void *in, u32 nin, void *out, u32 
 
 // ======== ánh xạ tệp ========
 
-static void mapping_destroy(Obj *o) { Mapping *m = (Mapping *)o; if (m->hold >= 0) { named_section_close(m->hold, m->name); close(m->hold); } if (m->fd != m->hold) close(m->fd); free(m->name); free(m); }
+static Mapping *file_maps; MUTEX(maps_mu); // vùng nối với tệp thật
+static void mapping_destroy(Obj *o) {
+    Mapping *m = (Mapping *)o;
+    if (m->ino) { LOCK(maps_mu); for (Mapping **p = &file_maps; *p; p = &(*p)->next) if (*p == m) { *p = m->next; break; } UNLOCK(maps_mu); }
+    if (m->hold >= 0) { if (m->name) named_section_close(m->hold, m->name); close(m->hold); }
+    if (m->fd != m->hold) close(m->fd);
+    free(m->pages); free(m->name); free(m);
+}
+static void mapping_unname(Obj *o) { // handle cuối vừa đóng mà còn khung nhìn: mở lại theo tên phải không thấy
+    Mapping *m = (Mapping *)o; named_forget(o);
+    char *name = __atomic_exchange_n(&m->name, NULL, __ATOMIC_ACQ_REL); if (name && m->hold >= 0) named_section_close(m->hold, name);
+    free(name);
+}
+static void mapping_of_file(Mapping *m, const struct stat *st) { m->dev = st->st_dev; m->ino = st->st_ino; LOCK(maps_mu); m->next = file_maps; file_maps = m; UNLOCK(maps_mu); }
+static bool file_mapped_past(int fd, i64 size) { // có vùng nào của tệp này dài hơn size
+    struct stat st; bool hit = false; if (!__atomic_load_n(&file_maps, __ATOMIC_ACQUIRE) || fstat(fd, &st)) return false;
+    LOCK(maps_mu); for (Mapping *m = file_maps; m && !hit; m = m->next) hit = m->ino == st.st_ino && m->dev == st.st_dev && (i64)m->size > size; UNLOCK(maps_mu);
+    return hit;
+}
 static Mapping *mapping_make(int fd, u64 size, u32 prot, u64 base, int hold, const char *name) {
     Mapping *m = calloc(1, sizeof *m); obj_init(&m->o, OBJ_MAPPING, mapping_destroy);
     m->fd = fd; m->size = size; m->prot = prot; m->base = base; m->hold = hold; m->name = name ? strdup(name) : NULL;
@@ -3169,38 +3510,79 @@ Obj *mapping_obj(int fd, u64 size, u32 prot, const char *name, bool shifted) { /
     if (m) { close(fd); named_set(name, &m->o); return &m->o; }
     return &mapping_make(fd, size, prot, shifted ? 0x10000 : 0, -1, NULL)->o;
 }
+// SEC_IMAGE: dựng sẵn bản đã rải theo section vào memfd, mỗi khung nhìn là một ánh xạ riêng. Không dời theo relocation, nội dung như ở địa chỉ gốc của ảnh.
+static Mapping *mapping_image(int fd, u32 prot) {
+    struct stat st; if (fstat(fd, &st) || st.st_size < 64) return NULL;
+    const u8 *f = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0); if (f == MAP_FAILED) return NULL;
+    const u64 n = (u64)st.st_size; u64 at = *(const u32 *)(f + 60), size = 0; u8 *pages = NULL; int out = -1; Mapping *m = NULL;
+    if (f[0] != 'M' || f[1] != 'Z' || at + 0x108 > n || memcmp(f + at, "PE\0\0", 4)) goto done;
+    const u32 count = *(const u16 *)(f + at + 6), opt = *(const u16 *)(f + at + 20), magic = *(const u16 *)(f + at + 24), heads = *(const u32 *)(f + at + 24 + 60); const u8 *sec = f + at + 24 + opt;
+    size = round_up(*(const u32 *)(f + at + 24 + 56), PG);
+    if ((magic != 0x20b && magic != 0x10b) || !size || (u64)(sec - f) + count * 40ull > n || heads > n || heads > size) goto done;
+    out = (int)syscall(SYS_memfd_create, "vigil", 1u); pages = malloc(size / PG);
+    if (out < 0 || !pages || ftruncate(out, (off_t)size) || pwrite(out, f, heads, 0) != (ssize_t)heads) goto done;
+    memset(pages, PAGE_READONLY, size / PG);
+    for (u32 i = 0; i < count; i++) {
+        const u32 *h = (const u32 *)(sec + i * 40); u64 vs = h[2] ? h[2] : h[4], va = h[3], raw = h[4] < round_up(vs, 512) ? h[4] : round_up(vs, 512), off = h[5] & ~511u, end = round_up(va + vs, PG); const u32 k = h[9] >> 29; // X R W
+        if (va & (PG - 1) || end > size || (raw && off + raw > n)) goto done;
+        if (raw && pwrite(out, f + off, raw, (off_t)va) != (ssize_t)raw) goto done;
+        static const u8 to[8] = { PAGE_NOACCESS, 0x10, PAGE_READONLY, 0x20, PAGE_WRITECOPY, 0x80, PAGE_WRITECOPY, 0x80 };
+        memset(pages + va / PG, to[k], (end - va) / PG);
+    }
+    m = mapping_make(out, size, prot, 0, -1, NULL); m->pages = pages; m->image = true; out = -1; pages = NULL;
+done:
+    munmap((void *)f, n); free(pages); if (out >= 0) close(out);
+    return m;
+}
 static u64 mapping_new(Cpu *c, u64 h, u32 prot, u64 size, const char *name) {
-    int fd; u32 p = prot & 0xFF; bool wr = p == PAGE_READWRITE || p == 0x40, old = false; char host[PMAX] = ""; Mapping *m;
+    int fd; u32 p = prot & 0xFF; const u32 sec = prot & ~0xffu; bool wr = p == PAGE_READWRITE || p == 0x40, old = false; char host[PMAX] = ""; Mapping *m; struct stat st = { 0 };
+    enum { S_IMAGE = 0x1000000, S_RESERVE = 0x4000000, S_COMMIT = 0x8000000, S_NOCACHE = 0x10000000, S_COMBINE = 0x40000000 }; const u32 S_LARGE = 0x80000000u;
     if (!prot_valid(p) || p == PAGE_NOACCESS || p == 0x10) return fail(c, E_PARAM);
-    if (name) { Obj *o = named_get(name); if (o) { if (o->type != OBJ_MAPPING) { obj_put(o); return fail(c, E_HANDLE); } u64 r = handle_new(o); set_err(c, E_EXISTS); return r; } }
+    if (sec & ~(S_IMAGE | 0x2000000 | S_RESERVE | S_COMMIT | S_NOCACHE | S_COMBINE | S_LARGE)) return fail(c, E_PARAM);
+    if ((sec & S_RESERVE && sec & S_COMMIT) || (sec & (S_NOCACHE | S_COMBINE | S_LARGE) && !(sec & (S_RESERVE | S_COMMIT | S_IMAGE)))) return fail(c, E_PARAM);
+    if (sec & S_IMAGE && sec & (S_RESERVE | S_COMMIT | S_LARGE)) return fail(c, E_PARAM);
+    if (!h) h = BAD_HANDLE; // NULL cũng là tệp trang
+    if (sec & S_LARGE) return fail(c, h == BAD_HANDLE ? E_NOPRIV : E_PARAM);
+    if (sec & S_IMAGE && h == BAD_HANDLE) return fail(c, 193);
+    if (name) { extern bool sync_name_taken(const char *); if (sync_name_taken(name)) return fail(c, E_HANDLE); } // tên đang thuộc về sự kiện, mutex hay semaphore
+    if (name) { Obj *o = named_get(name); if (o) { if (o->type != OBJ_MAPPING) { obj_put(o); return fail(c, E_HANDLE); } u64 r = handle_new_access(o, 0xF001F); set_err(c, E_EXISTS); return r; } }
     if (h == BAD_HANDLE) {
         if (!size) return fail(c, E_PARAM);
+        if (!(sec & S_RESERVE) && !commit_fits(size)) return fail(c, 1455);
         if (name && (m = mapping_named(name, true, NULL, -1, size, p, &old))) goto made;
         fd = (int)syscall(SYS_memfd_create, "vigil", 1u);
         if (fd < 0) return fail(c, errno_to_win(errno));
         if (ftruncate(fd, (off_t)round_up(size, PG))) { set_errno_err(c); close(fd); return 0; }
     } else {
-        struct stat st; File *f = file_get(c, h, 0);
+        File *f = file_get(c, h, 0);
         if (!f) return 0;
-        if ((wr && !(f->access & A_WRITE)) || !(f->access & (A_READ | A_EXEC))) { obj_put(&f->o); return fail(c, E_ACCESS); }
+        if ((p & 0xF0 && !(f->access & A_EXEC)) || (wr && !(f->access & A_WRITE)) || !(f->access & (A_READ | A_EXEC))) { obj_put(&f->o); return fail(c, E_ACCESS); }
         fd = fcntl(f->fd, F_DUPFD_CLOEXEC, 3); if (f->host) snprintf(host, sizeof host, "%s", f->host); obj_put(&f->o);
         if (fd < 0 || fstat(fd, &st)) { set_errno_err(c); if (fd >= 0) close(fd); return 0; }
+        if (sec & S_IMAGE) {
+            if (!(m = mapping_image(fd, p))) { close(fd); return fail(c, 193); }
+            close(fd); if (name) m->name = strdup(name);
+            goto made;
+        }
         if (!size && !st.st_size) { close(fd); return fail(c, E_EMPTYFILE); }
         if (!size) size = (u64)st.st_size;
         else if (size > (u64)st.st_size) { if (!wr) { close(fd); return fail(c, E_MEMORY); } if (ftruncate(fd, (off_t)size)) { set_errno_err(c); close(fd); return 0; } }
     }
     if (name && *host && (m = mapping_named(name, true, host, fd, size, p, &old))) close(fd); else m = mapping_make(fd, size, p, 0, -1, name);
+    if (h != BAD_HANDLE) mapping_of_file(m, &st);
+    else if (sec & S_RESERVE && !name) m->pages = calloc(round_up(size, PG) / PG, 1); // vùng có tên thì tiến trình khác cũng thấy, mà sổ này chỉ riêng ta: coi như cam kết sẵn
 made:
     if (name) named_set(name, &m->o);
-    u64 r = handle_new(&m->o); set_err(c, old ? E_EXISTS : 0); return r;
+    u64 r = handle_new_access(&m->o, 0xF001F); set_err(c, old ? E_EXISTS : 0); return r; // SECTION_ALL_ACCESS, không có SYNCHRONIZE
 }
 AW(CreateFileMapping) { STR(n, 5); return keep_inherit(mapping_new(c, arg(c, 0), U32(2), U64LH(4, 3), n && *n ? n : NULL), arg(c, 1)); }
 F(CreateFileMapping2) { bool w = true; STR(n, 6); return mapping_new(c, arg(c, 0), U32(3), arg(c, 5), n && *n ? n : NULL); }
 F(CreateFileMappingFromApp) { bool w = true; STR(n, 4); return mapping_new(c, arg(c, 0), U32(2), arg(c, 3), n && *n ? n : NULL); }
 AW(OpenFileMapping) {
-    STR(n, 2); bool old; Obj *o = n ? named_get(n) : NULL;
+    STR(n, 2); bool old; if (!n) return fail(c, E_PARAM);
+    Obj *o = named_get(n);
     if (!o && n && *n) { Mapping *m = mapping_named(n, false, NULL, -1, 0, 0, &old); if (m) { o = &m->o; named_set(n, o); } }
-    if (!o) return fail(c, E_NOFILE);
+    if (!o) { extern bool sync_name_taken(const char *); return fail(c, !*n || sync_name_taken(n) ? E_HANDLE : E_NOFILE); }
     if (o->type != OBJ_MAPPING) { obj_put(o); return fail(c, E_HANDLE); }
     // Reopening a section grants only the rights requested by this handle.
     u32 access = U32(0);
@@ -3216,33 +3598,39 @@ AW(OpenFileMapping) {
     if (U32(1)) handle_flag(h, 1);
     return h;
 }
-static u64 map_view(Cpu *c, u64 h, u32 access, u64 off, u64 size, u64 at) {
+// Đặt khung nhìn quyền prot. swap: thế vào chỗ giữ sẵn đúng cỡ tại at, lệch trong tệp chỉ cần tròn trang.
+static u64 map_section(Cpu *c, u64 h, u32 prot, u64 off, u64 size, u64 at, bool swap) {
     Mapping *m = (Mapping *)handle_get(h, OBJ_MAPPING); u32 err = 0; void *p = NULL;
     if (!m) return 0;
-    u32 required = (access & 2) ? 2u : 4u;
-    if (access & 0x20) required |= 8u;
+    const bool wr = prot & (PAGE_READWRITE | 0x40), cow = prot & (PAGE_WRITECOPY | 0x80);
+    const u32 required = (wr ? 2u : prot == PAGE_NOACCESS ? 0u : 4u) | (prot & PAGE_EXEC ? 8u : 0u);
     if (m->gpu_shared || (mapping_rights(h, &m->o) & required) != required) {
         obj_put(&m->o);
         return fail(c, E_ACCESS);
     }
-    bool wr = access & 2, cow = (access & 0x1F) == 1 || (wr && (m->prot == PAGE_WRITECOPY || m->prot == 0x80)); // FILE_MAP_COPY = 1
-    if (off & (GRAN - 1) || at & (GRAN - 1)) err = E_ALIGN;
+    if (off & (swap ? PG - 1 : GRAN - 1) || at & (swap ? PG - 1 : GRAN - 1)) err = E_ALIGN;
     else if (off >= m->size || (size && size > round_up(m->size, PG) - off)) err = E_ACCESS;
-    else if (wr && !cow && m->prot != PAGE_READWRITE && m->prot != 0x40) err = E_ACCESS;
+    else if (!m->image && !view_allows(m->prot, prot)) err = E_ACCESS;
     else {
         if (!size) size = m->size - off;
         size = round_up(size, PG);
-        u32 pp = cow ? PAGE_WRITECOPY : wr ? PAGE_READWRITE : PAGE_READONLY;
-        if (access & 0x20 && m->prot >= 0x10) pp <<= 4;
+        const bool split = cow || m->image; const int flags = split ? MAP_PRIVATE : MAP_SHARED; const i64 from = (i64)(m->base + off);
         LOCK(vm_mu);
-        p = map_at(at, size, prot_host(pp), cow ? MAP_PRIVATE : MAP_SHARED, m->fd, (i64)(m->base + off));
+        Region *old = swap ? holder_at(at, size) : NULL;
+        if (swap) {
+            if (old && (p = mmap((void *)at, size, prot_host(prot), flags | MAP_FIXED, m->fd, from)) == MAP_FAILED) p = NULL;
+            if (p) region_del(old);
+        } else p = map_at(at, size, prot_host(prot), flags, m->fd, from);
         if (!p) err = at ? E_BADADDR : E_MEMORY;
         else {
-            Region *r = region_add((u64)p, size, pp, MEM_MAPPED, (u16)pp);
+            Region *r = region_add((u64)p, size, m->image ? 0x80 : prot, m->image ? MEM_IMAGE : MEM_MAPPED, m->pages ? 0 : (u16)prot);
             if (!r) { munmap(p, size); err = E_MEMORY; }
             else {
                 // Transfer this reference. Views outlive file and section handles.
-                r->map = &m->o;
+                r->map = &m->o; r->off = (i64)off; r->swapped = swap;
+                if (m->pages) for (u64 i = 0; i < size / PG; i++) { const u8 v = m->pages[off / PG + i]; r->pg[i] = m->image ? v : v ? (u16)prot : 0; }
+                if (split) track_add(r);
+                if (split || m->pages) region_apply(r, 0, size / PG);
                 ram_add(RAM_FILE, (i64)size);
             }
         }
@@ -3251,31 +3639,64 @@ static u64 map_view(Cpu *c, u64 h, u32 access, u64 off, u64 size, u64 at) {
     if (err) obj_put(&m->o);
     return err ? fail(c, err) : (u64)p;
 }
+static void view_commit(Region *r, u64 a, u64 e) { // cam kết một đoạn của vùng SEC_RESERVE: mọi khung nhìn cùng thấy. Đang giữ vm_mu
+    Mapping *m = (Mapping *)r->map; if (!m->pages || m->image) return;
+    const u64 lo = (u64)r->off + (a - r->base), hi = lo + (e - a); memset(m->pages + lo / PG, 1, (hi - lo) / PG);
+    for (int i = 0; i < region_n; i++) {
+        Region *v = regions[i]; if (v->map != r->map) continue;
+        const u64 at = (u64)v->off, x = lo > at ? lo : at, y = hi < at + v->size ? hi : at + v->size; if (x >= y) continue;
+        for (u64 k = (x - at) / PG; k < (y - at) / PG; k++) if (!v->pg[k]) v->pg[k] = (u16)v->alloc;
+        region_apply(v, (x - at) / PG, (y - x) / PG);
+    }
+}
+static u64 map_view(Cpu *c, u64 h, u32 access, u64 off, u64 size, u64 at) {
+    u32 p = (access & 0x1F) == 1 ? PAGE_WRITECOPY : access & 2 ? PAGE_READWRITE : access & 4 ? PAGE_READONLY : PAGE_NOACCESS;
+    if (access & 0x20 && p != PAGE_NOACCESS) p <<= 4;
+    return map_section(c, h, p, off, size, at, false);
+}
+static bool own_process(u64 h) { if (!h || h == ~0ull) return true; Obj *o = handle_get(h, OBJ_PROCESS); bool own = o == &process_obj; obj_put(o); return own; }
+// (vùng, tiến trình, địa chỉ, lệch, cỡ, loại, quyền, ràng buộc, số ràng buộc)
+static u64 map_view3(Cpu *c, u64 h, u64 process, u64 at, u64 off, u64 size, u32 type, u32 prot, u64 extra, u32 count) {
+    AllocWindow w; u32 err;
+    if (!own_process(process)) return fail(c, E_HANDLE);
+    if (type & ~0x20504000u || prot & ~0xffu || !prot_valid(prot) || (type & MEM_SWAP && (!at || type != MEM_SWAP))) return fail(c, E_PARAM);
+    if (count) { if ((err = allocation_window((void *)extra, count, at, size ? size : PG, &w))) return fail(c, err); if (w.low || w.high || w.alignment) return fail(c, E_PARAM); }
+    return map_section(c, h, prot, off, size, at, type & MEM_SWAP);
+}
+F(MapViewOfFile3) { return map_view3(c, arg(c, 0), arg(c, 1), arg(c, 2), arg(c, 3), arg(c, 4), U32(5), U32(6), arg(c, 7), U32(8)); }
+#define f_MapViewOfFile3FromApp f_MapViewOfFile3
+F(MapViewOfFileNuma2) { return map_view3(c, arg(c, 0), arg(c, 1), arg(c, 3), arg(c, 2), arg(c, 4), U32(5), U32(6), 0, 0); } // (vùng, tiến trình, lệch, địa chỉ, cỡ, loại, quyền, nút)
 F(MapViewOfFile) { return map_view(c, arg(c, 0), U32(1), U64LH(3, 2), arg(c, 4), 0); }
 F(MapViewOfFileEx) { return map_view(c, arg(c, 0), U32(1), U64LH(3, 2), arg(c, 4), arg(c, 5)); }
 F(MapViewOfFileFromApp) { return map_view(c, arg(c, 0), U32(1), arg(c, 2), arg(c, 3), 0); }
 #define f_VirtualAllocFromApp f_VirtualAlloc
-static u64 unmap_view(Cpu *c, u64 at) {
+static u64 unmap_view(Cpu *c, u64 at, u32 flags) { // flags 2: để lại chỗ giữ sẵn
+    if (flags & ~3u) return fail(c, E_PARAM);
     LOCK(vm_mu);
     Region *r = region_at(at);
-    if (!r || r->type != MEM_MAPPED) { UNLOCK(vm_mu); return fail(c, E_BADADDR); }
+    if (r && r->map && flags & 2 && !r->swapped) { UNLOCK(vm_mu); return fail(c, E_PARAM); }
+    if (!r || !r->map) { UNLOCK(vm_mu); return fail(c, E_BADADDR); }
     u64 base = r->base, size = r->size; bool exec = false;
     Obj *map = r->map;
     for (u64 i = 0; i < size / PG; i++) exec |= (r->pg[i] & PAGE_EXEC) != 0;
     region_del(r);
+    if (flags & 2) {
+        if (mmap((void *)base, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) == MAP_FAILED || !(r = region_add(base, size, PAGE_NOACCESS, MEM_PRIVATE, 0))) die("không lấy lại được chỗ giữ sẵn");
+        r->holder = true;
+    }
     UNLOCK(vm_mu);
     if (exec) code_changed(base, size);
     ram_add(RAM_FILE, -(i64)size);
-    vm_unmap((void *)base, size);
+    if (!(flags & 2)) vm_unmap((void *)base, size);
     obj_put(map); // named section cleanup can take other locks, never under vm_mu
     return 1;
 }
-F(UnmapViewOfFile) { return unmap_view(c, arg(c, 0)); }
-F(UnmapViewOfFileEx) { return unmap_view(c, arg(c, 0)); }
-F(UnmapViewOfFile2) { return unmap_view(c, arg(c, 1)); }
+F(UnmapViewOfFile) { return unmap_view(c, arg(c, 0), 0); }
+F(UnmapViewOfFileEx) { return unmap_view(c, arg(c, 0), U32(1)); }
+F(UnmapViewOfFile2) { return own_process(arg(c, 0)) ? unmap_view(c, arg(c, 1), U32(2)) : fail(c, E_HANDLE); }
 F(FlushViewOfFile) {
     u64 a = arg(c, 0), n = arg(c, 1), b = a & ~(host_page() - 1);
-    if (!n) { LOCK(vm_mu); Region *r = region_at(a); if (r) n = r->base + r->size - a; UNLOCK(vm_mu); if (!n) return fail(c, E_BADADDR); }
+    { LOCK(vm_mu); Region *r = region_at(a); const u64 left = r && r->map ? r->base + r->size - a : 0; UNLOCK(vm_mu); if (!left || n > left) return fail(c, E_BADADDR); if (!n) n = left; }
     if (msync((void *)b, a + n - b, MS_ASYNC)) { set_errno_err(c); return 0; }
     return 1;
 }
@@ -4067,17 +4488,26 @@ static void sys_ram(RamInfo *m) { // hỏi dồn (có game gọi mỗi khung) th
 static void mem_info(u64 *total, u64 *avail, u64 *swap, u64 *swap_total) { RamInfo m; sys_ram(&m); *total = m.total; *avail = m.avail; *swap = m.swap_free; *swap_total = m.swap_total; }
 extern bool wow_large(void) __attribute__((weak)); // nt_wow_pe.c
 enum { WOW_TOP = 0x7FFE0000 }; // engine đặt mọi vùng của tiến trình 32 bit dưới 2 GB, kể cả EXE nhận địa chỉ lớn
+void vm_commit_info(u64 *limit, u64 *held) { u64 t, a, s, st; mem_info(&t, &a, &s, &st); *limit = t + st < 64ull << 30 ? 64ull << 30 : t + st; *held = ram_held(RAM_GAME); }
+static u64 page_room(u64 free_) { // phần đã cam kết mà chưa chạm tới vẫn tính là đã hứa
+    u64 held = ram_held(RAM_GAME), size, rss = 0; FILE *f = held ? fopen("/proc/self/statm", "re") : NULL;
+    if (f) { if (fscanf(f, "%llu %llu", (unsigned long long *)&size, (unsigned long long *)&rss) != 2) rss = 0; fclose(f); }
+    rss *= host_page(); held = held > rss ? held - rss : 0;
+    return held < free_ ? (free_ - held) & ~(PG - 1) : PG;
+}
+static u64 virtual_room(u64 total) { LOCK(vm_mu); u64 used = region_bytes + 0x1000000; UNLOCK(vm_mu); return used < total ? total - used : PG; }
 F(GlobalMemoryStatusEx) {
     u32 *o = P(u32, 0); u64 t, a, s, st, *q = (u64 *)o; if (!o || o[0] != 64) return fail(c, E_PARAM);
     mem_info(&t, &a, &s, &st); o[1] = (u32)(100 - a * 100 / t);
-    q[1] = t; q[2] = a; q[3] = t + st; q[4] = a + s; if (WOW_ON) { u64 top = WOW_TOP; q[5] = top; q[6] = top - (top >> 4); } else { q[5] = 0x7FFFFFFE0000; q[6] = 0x7FFF00000000; } q[7] = 0; return 1;
+    q[1] = t; q[2] = a; q[3] = t + st; q[4] = page_room(a + s); q[5] = WOW_ON ? 0x7FFE0000 : 0x7FFFFFFE0000; q[6] = virtual_room(q[5]); q[7] = 0; return 1;
 }
-F(GlobalMemoryStatus) { u32 *o = P(u32, 0); u64 t, a, s, st, *q = (u64 *)o; mem_info(&t, &a, &s, &st); o[0] = 56; o[1] = (u32)(100 - a * 100 / t); q[1] = t; q[2] = a; q[3] = t + st; q[4] = a + s; q[5] = 0x7FFFFFFE0000; q[6] = 0x7FFF00000000;
-    if (WOW_ON) { u64 top = WOW_TOP, cap = wow_large && wow_large() ? 0xFFFFFFFFu : 0x7FFFFFFFu; for (int i = 1; i < 5; i++) if (q[i] > cap) q[i] = cap; q[5] = top; q[6] = top - (top >> 4); } // máy có nhiều RAM hơn 32 bit đếm được: Windows trả mức trần
+F(GlobalMemoryStatus) { u32 *o = P(u32, 0); u64 t, a, s, st, *q = (u64 *)o; mem_info(&t, &a, &s, &st); o[0] = 56; o[1] = (u32)(100 - a * 100 / t); q[1] = t; q[2] = a; q[3] = t + st; q[4] = page_room(a + s); q[5] = WOW_ON ? 0x7FFE0000 : 0x7FFFFFFE0000; q[6] = virtual_room(q[5]);
+    if (WOW_ON) { u64 cap = wow_large && wow_large() ? 0xFFFFFFFFu : 0x7FFFFFFFu; for (int i = 1; i < 5; i++) if (q[i] > cap) q[i] = cap; } // máy có nhiều RAM hơn 32 bit đếm được: Windows trả mức trần
     return 0; }
 F(GetPhysicallyInstalledSystemMemory) { u64 t, a, s, st; mem_info(&t, &a, &s, &st); *P(u64, 0) = round_up(t, 1ull << 30) >> 10; return 1; }
-F(GetCurrentProcessorNumber) { int n = sched_getcpu(); return n < 0 ? 0 : (u32)n % (u32)cpu_count(); }
-F(GetCurrentProcessorNumberEx) { int n = sched_getcpu(); *P(u32, 0) = (n < 0 ? 0 : (u32)n % (u32)cpu_count()) << 16; return 0; }
+extern u32 thread_cpu(u32 n); // nt_thread.c
+F(GetCurrentProcessorNumber) { int n = sched_getcpu(); return thread_cpu(n < 0 ? 0 : (u32)n % (u32)cpu_count()); }
+F(GetCurrentProcessorNumberEx) { int n = sched_getcpu(); *P(u32, 0) = thread_cpu(n < 0 ? 0 : (u32)n % (u32)cpu_count()) << 16; return 0; }
 static u64 processor_count(Cpu *c, bool active) {
     u16 group = (u16)U32(0);
     if (group && group != 0xffff) return fail(c, E_PARAM);
@@ -6157,7 +6587,7 @@ const Api api_core[] = {
     K(GetFileInformationByHandleEx) K(SetFileInformationByHandle) K2(GetFinalPathNameByHandle) K2(GetDriveType) K(GetLogicalDrives) K2(GetLogicalDriveStrings) K2(GetDiskFreeSpaceEx)
     K2(GetDiskFreeSpace) K2(GetVolumeInformation) K(GetVolumeInformationByHandleW) K2(GetVolumePathName) K2(SetVolumeLabel) K2(QueryDosDevice)
     K(DeviceIoControl) K2(CreateFileMapping) K(CreateFileMapping2) K(CreateFileMappingFromApp) K2(OpenFileMapping) K(MapViewOfFile) K(MapViewOfFileEx)
-    K(MapViewOfFileFromApp) K(UnmapViewOfFile) K(UnmapViewOfFileEx) K(UnmapViewOfFile2) K(FlushViewOfFile) K(GetStdHandle) K(SetStdHandle) K2(WriteConsole) K2(ReadConsole) K(GetConsoleMode)
+    K(MapViewOfFileFromApp) K(UnmapViewOfFile) K(UnmapViewOfFileEx) K(UnmapViewOfFile2) K(MapViewOfFile3) K(MapViewOfFile3FromApp) K(MapViewOfFileNuma2) K(FlushViewOfFile) K(GetStdHandle) K(SetStdHandle) K2(WriteConsole) K2(ReadConsole) K(GetConsoleMode)
     K(SetConsoleMode) K(GetConsoleScreenBufferInfo) K(GetConsoleScreenBufferInfoEx) K(GetLargestConsoleWindowSize) K(GetConsoleCursorInfo) K(SetConsoleCursorInfo) K(SetConsoleTextAttribute)
     K(SetConsoleCursorPosition) K2(FillConsoleOutputCharacter) K(FillConsoleOutputAttribute) K(GetNumberOfConsoleInputEvents) K2(ReadConsoleInput) K2(PeekConsoleInput) K(FlushConsoleInputBuffer)
     K(GetConsoleCP) K(GetConsoleOutputCP) K(SetConsoleCP) K(SetConsoleOutputCP) K2(SetConsoleTitle) K2(GetConsoleTitle)   K(AllocConsole)

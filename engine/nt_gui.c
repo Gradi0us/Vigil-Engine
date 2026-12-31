@@ -683,7 +683,7 @@ static Period *periods;
 static _Atomic u32 period_ticks = 156250;
 u32 winmm_period_ticks(void) { return atomic_load(&period_ticks); }
 static u64 timer_period(u32 ms, bool begin) {
-    if (!ms || ms > 1000000) return 97;
+    if (!ms) return 97;
     gui_lock();
     Period **p = &periods;
     while (*p && (*p)->ms != ms) p = &(*p)->next;
@@ -714,7 +714,7 @@ static u32 mm_uptime_ms(void) {
 }
 API(winmm_timeGetTime) { return mm_uptime_ms(); }
 API(winmm_timeGetSystemTime) { u32 *o = P(u32, 0); o[0] = 1; o[1] = mm_uptime_ms(); return 0; }
-API(winmm_timeGetDevCaps) { u32 *o = P(u32, 0); if (!o) return 97; o[0] = 1; o[1] = 1000000; return 0; }
+API(winmm_timeGetDevCaps) { u32 *o = P(u32, 0); if (!o || U32(1) < 8) return 97; o[0] = 1; o[1] = 1000000; return 0; }
 
 static pthread_mutex_t mm_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t mm_cv, mm_idle;
@@ -734,14 +734,16 @@ static void mm_wait(pthread_cond_t *cv, double until) { // giữ mm_lock
 }
 
 typedef struct { u32 id, period, flags; u64 proc, user; double due; } Event; // timeSetEvent; một luồng lo tất cả
-static Event events[64]; static u32 event_ids, event_running; static bool event_thread;
+enum { EVENTS = 16 }; // Windows cũng chỉ cho 16 cái mỗi chương trình
+static Event events[EVENTS]; static u32 event_ids, event_running; static bool event_thread;
 static void event_loop(void *p) {
     (void)p;
+    kcall("SetThreadPriority", 2, kcall("GetCurrentThread", 0), (u64)15);
     pthread_mutex_lock(&mm_lock);
     for (;;) {
         double now = screen_ms(), next = 1e18;
         Event *e = NULL;
-        for (int i = 0; i < 64; i++) if (events[i].id && events[i].due < next) next = events[i].due, e = &events[i];
+        for (int i = 0; i < EVENTS; i++) if (events[i].id && events[i].due < next) next = events[i].due, e = &events[i];
         if (!e || next > now) { mm_wait(&mm_cv, next); continue; }
         const Event k = *e;
         if (k.flags & 1) e->due = k.due + k.period > now - 100 ? k.due + k.period : now + k.period; else e->id = 0;
@@ -757,21 +759,22 @@ static void event_loop(void *p) {
 }
 API(winmm_timeSetEvent) { // (chậm, độ phân giải, hàm hoặc event, dữ liệu, cờ)
     mm_init();
-    const u32 delay = MAX(U32(0), 1u), flags = U32(4); const u64 proc = arg(c, 2), user = arg(c, 3);
+    const u32 delay = U32(0), flags = U32(4); const u64 proc = arg(c, 2), user = arg(c, 3);
     u32 id = 0;
+    if (!delay || delay > 1000000) return 0;
     pthread_mutex_lock(&mm_lock);
     const bool start = !event_thread;
     event_thread = true;
-    for (int i = 0; i < 64 && !id && proc; i++) if (!events[i].id) { events[i] = (Event){ id = ++event_ids, delay, flags, proc, user, screen_ms() + delay }; break; }
+    for (int i = 0; i < EVENTS && !id && proc; i++) if (!events[i].id) { events[i] = (Event){ id = ++event_ids, delay, flags, proc, user, screen_ms() + delay }; break; }
     pthread_cond_signal(&mm_cv);
     pthread_mutex_unlock(&mm_lock);
     if (start && !thread_start_host(event_loop, NULL)) { pthread_mutex_lock(&mm_lock); event_thread = false; memset(events, 0, sizeof(events)); id = 0; pthread_mutex_unlock(&mm_lock); }
     return id;
 }
 API(winmm_timeKillEvent) {
-    const u32 id = U32(0); bool hit = false;
+    const u32 id = U32(0); bool hit = !id;
     pthread_mutex_lock(&mm_lock);
-    for (int i = 0; i < 64; i++) if (id && events[i].id == id) { hit = true; if (events[i].flags & 0x100 && event_running == id) mm_wait(&mm_idle, screen_ms() + 100); events[i].id = 0; } // TIME_KILL_SYNCHRONOUS
+    for (int i = 0; i < EVENTS; i++) if (id && events[i].id == id) { hit = true; if (events[i].flags & 0x100 && event_running == id) mm_wait(&mm_idle, screen_ms() + 100); events[i].id = 0; } // TIME_KILL_SYNCHRONOUS
     pthread_mutex_unlock(&mm_lock);
     return hit ? 0 : 97;
 }

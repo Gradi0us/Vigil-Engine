@@ -119,7 +119,6 @@ F(GetDiskSpaceInformationW) { u32 v[4]; u64 r = K32("GetDiskFreeSpaceW", arg(c, 
 F(GetProcessorSystemCycleTime) { u32 *n = P(u32, 2); long k = sysconf(_SC_NPROCESSORS_ONLN); if (*n < k * 8) { *n = (u32)k * 8; return fail(c, 122); } for (long i = 0; i < k; i++) P(u64, 1)[i] = (u64)now100(CLOCK_PROCESS_CPUTIME_ID) * 200; *n = (u32)k * 8; return 1; }
 F(QueryIdleProcessorCycleTimeEx) { return K32("QueryIdleProcessorCycleTime", arg(c, 1), arg(c, 2)); }
 F(QueryProcessAffinityUpdateMode) { if (P(u32, 1)) *P(u32, 1) = 0; return 1; } YES(SetProcessAffinityUpdateMode)
-F(QueryThreadpoolStackInformation) { P(u64, 1)[0] = 1 << 20; P(u64, 1)[1] = 65536; return 1; } YES(SetThreadpoolStackInformation)
 F(QueryThreadProfiling) { *P(u8, 1) = 0; return 0; }
 F(GetMemoryErrorHandlingCapabilities) { *P(u32, 0) = 0; return 1; }
 F(RegisterBadMemoryNotification) { return fail(c, 50); } F(UnregisterBadMemoryNotification) { return fail(c, 6); }
@@ -131,7 +130,7 @@ F(OpenWaitableTimerA) { u16 w[260]; a2w(P(char, 2), -1, w, 260); return K32("Ope
 SAME(BuildCommDCBAndTimeoutsA, "kernel32", BuildCommDCBA, 2) SAME(BuildCommDCBAndTimeoutsW, "kernel32", BuildCommDCBW, 2)
 F(WriteProfileSectionA) { return K32("WritePrivateProfileSectionA", arg(c, 0), arg(c, 1), (u64)"C:\\Windows\\win.ini"); }
 F(WriteProfileSectionW) { u16 f[32]; a2w("C:\\Windows\\win.ini", -1, f, 32); return K32("WritePrivateProfileSectionW", arg(c, 0), arg(c, 1), (u64)f); }
-F(HeapSummary) { u64 *o = P(u64, 2); u32 *b = (u32 *)o; if (*b != 40) return fail(c, 87); u8 e[40] = { 0 }; u64 n = 0; while (n < 1000000 && K32("HeapWalk", arg(c, 0), (u64)e)) n += *(u32 *)(e + 8); o[1] = o[2] = n; o[3] = 1ull << 40; o[4] = n; return 1; }
+F(HeapSummary) { u64 *o = P(u64, 2); u32 *b = (u32 *)o; if (*b != 40) return fail(c, 87); u8 e[40] = { 0 }; u64 n = 0; const u32 was = get_err(c); while (n < 1000000 && K32("HeapWalk", arg(c, 0), (u64)e)) n += *(u32 *)(e + 8); o[1] = o[2] = n; o[3] = 1ull << 40; o[4] = n; set_err(c, was); return 1; }
 F(GetEnabledExtendedFeatures) { return arg(c, 0) & 7; }
 F(GetThreadSelectedCpuSets) { *P(u32, 3) = 0; return 1; }
 F(GetBinaryType) { return pass(c, "kernel32", "GetBinaryTypeW", 2); }
@@ -725,12 +724,12 @@ const Api api_nhan[] = {
     T("kernel32", LoadStringBaseW) T("kernel32", LocalFileTimeToLocalSystemTime) T("kernel32", LocalSystemTimeToLocalFileTime) T("kernel32", MoveFileTransactedA) T("kernel32", MoveFileTransactedW)
     T("kernel32", OOBEComplete) T("kernel32", OpenWaitableTimerA) T("kernel32", PackageFamilyNameFromFullName) T("kernel32", PrivCopyFileExW) T("kernel32", PrivMoveFileIdentityW)
     T("kernel32", QueryActCtxSettingsW) T("kernel32", QueryActCtxWWorker) T("kernel32", QueryIdleProcessorCycleTimeEx) T("kernel32", QueryProcessAffinityUpdateMode) T("kernel32", QueryThreadProfiling)
-    T("kernel32", QueryThreadpoolStackInformation) T("kernel32", ReadConsoleInputExA) T("kernel32", ReadConsoleInputExW) T("kernel32", RegisterBadMemoryNotification)
+    T("kernel32", ReadConsoleInputExA) T("kernel32", ReadConsoleInputExW) T("kernel32", RegisterBadMemoryNotification)
     T("kernel32", RegisterWaitForSingleObjectEx) T("kernel32", ReleaseActCtxWorker) T("kernel32", RemoveDirectoryTransactedA) T("kernel32", RemoveDirectoryTransactedW)
     T("kernel32", RemoveSecureMemoryCacheCallback) T("kernel32", SetConsoleFont) T("kernel32", SetConsoleIcon) T("kernel32", SetConsoleKeyShortcuts) T("kernel32", SetConsoleMenuClose)
     T("kernel32", SetConsoleNumberOfCommandsA) T("kernel32", SetConsoleNumberOfCommandsW) T("kernel32", SetFileAttributesTransactedA) T("kernel32", SetFileAttributesTransactedW)
     T("kernel32", SetFileBandwidthReservation) T("kernel32", SetFirmwareEnvironmentVariableExA) T("kernel32", SetFirmwareEnvironmentVariableExW) T("kernel32", SetLastConsoleEventActive)
-    T("kernel32", SetProcessAffinityUpdateMode) T("kernel32", SetStdHandleEx) T("kernel32", SetTermsrvAppInstallMode) T("kernel32", SetThreadpoolStackInformation) T("kernel32", SetTimerQueueTimer)
+    T("kernel32", SetProcessAffinityUpdateMode) T("kernel32", SetStdHandleEx) T("kernel32", SetTermsrvAppInstallMode) T("kernel32", SetTimerQueueTimer)
     T("kernel32", SetVolumeMountPointWStub) T("kernel32", ShowConsoleCursor) T("kernel32", TermsrvAppInstallMode) T("kernel32", UnregisterBadMemoryNotification) T("kernel32", ValidateLocale)
     T("kernel32", VerifyConsoleIoHandle) T("kernel32", WerGetFlagsWorker) T("kernel32", WerRegisterFileWorker) T("kernel32", WerRegisterMemoryBlockWorker)
     T("kernel32", WerRegisterRuntimeExceptionModuleWorker) T("kernel32", WerSetFlagsWorker) T("kernel32", WerUnregisterFileWorker) T("kernel32", WerUnregisterMemoryBlockWorker)

@@ -694,18 +694,38 @@ static Shared *shared_get(u64 h) { // NULL nếu không phải; không đụng L
     u32 e = get_err(&self->cpu); Obj *o = handle_get(h, OBJ_SHARED); set_err(&self->cpu, e);
     return (Shared *)o;
 }
-static const char *bare(const char *n) { return !strncmp(n, "Local\\", 6) ? n + 6 : !strncmp(n, "Global\\", 7) ? n + 7 : !strncmp(n, "Session\\", 8) && strchr(n + 8, '\\') ? strchr(n + 8, '\\') + 1 : n; }
+// Tên đối tượng về dạng dùng chung: bỏ Local\ và Session\N\, giữ Global\ vì đó là không gian tên khác. Tên dài thì thay phần đuôi bằng mã băm.
+extern bool private_alias(const char *name, size_t n); // nt_core_ext.h
+u32 sync_name(const char *name, char *out, size_t cap);
+u32 sync_name(const char *name, char *out, size_t cap) { // 0 hay mã lỗi Windows
+    const char *n = !strncasecmp(name, "Local\\", 6) ? name + 6 : !strncasecmp(name, "Session\\", 8) && strchr(name + 8, '\\') ? strchr(name + 8, '\\') + 1 : name;
+    const bool global = !strncasecmp(n, "Global\\", 7); const char *leaf = global ? n + 7 : n, *cut = strchr(leaf, '\\');
+    if (cut && (global || !private_alias(leaf, (size_t)(cut - leaf)) || strchr(cut + 1, '\\'))) return E_NOPATH;
+    if (!*leaf || (cut && !cut[1])) return E_HANDLE;
+    if (strlen(leaf) > 32000) return 206;
+    size_t k = (size_t)snprintf(out, cap, "%s%s", global ? "Global\\" : "", leaf);
+    if (k >= cap) { u64 h = 14695981039346656037ull; for (const u8 *p = (const u8 *)leaf; *p; p++) h = (h ^ *p) * 1099511628211ull; snprintf(out + cap - 18, 18, "~%016llx", (unsigned long long)h); }
+    return 0;
+}
+enum { S_KEY = 256 }; _Static_assert(sizeof(((Sync *)0)->name) >= S_KEY, "tên trong ô dùng chung");
+bool sync_name_taken(const char *name);
+bool sync_name_taken(const char *name) { // tên đang thuộc về một đối tượng đồng bộ dùng chung
+    char key[S_KEY]; bool hit = false; if (!sync_mem || sync_name(name, key, sizeof key)) return false; // chưa ai đụng tới bảng thì khỏi mở
+    table_lock();
+    for (u32 i = 1, top = *(u32 *)sync_mem; i <= top && !hit; i++) { Sync *s = sync_at(i); if (!s->type || strncmp(s->name, key, sizeof s->name)) continue; sync_prune(s); hit = s->type != 0; }
+    table_unlock(); return hit;
+}
 // name NULL: đối tượng không tên nhưng được thừa kế. create = false: chỉ mở cái đang có
 static u64 sync_open(Cpu *c, const char *name, u32 type, u32 param, u32 state, bool own, bool create, u32 access) {
     Sync *hit = NULL, *room = NULL; bool old = false; u32 err = 0;
-    if (name && strchr(bare(name), '\\')) return fail(c, E_NOPATH);
-    if (name && strlen(bare(name)) >= sizeof(hit->name)) return fail(c, 206);
+    char key[S_KEY]; const u32 bad = name ? sync_name(name, key, sizeof key) : 0; if (bad) return fail(c, bad);
+    if (name) { Obj *o = named_get(name); if (o) { obj_put(o); return fail(c, E_HANDLE); } } // tên đang thuộc về vùng nhớ hay đồng hồ
     table_lock();
     u32 *top = (u32 *)sync_mem; // ô 0 ghi số ô đã từng dùng
     for (u32 i = 1; i <= *top; i++) {
         Sync *s = sync_at(i);
         if (!s->type) { if (!room) room = s; continue; }
-        if (!name || strncmp(s->name, bare(name), sizeof s->name)) continue;
+        if (!name || strncmp(s->name, key, sizeof s->name)) continue;
         sync_prune(s);
         if (s->type) { hit = s; break; }
         room = s; // chủ cũ đã chết hết
@@ -716,7 +736,7 @@ static u64 sync_open(Cpu *c, const char *name, u32 type, u32 param, u32 state, b
     else if (!room) { for (u32 i = 1; i < S_SLOTS && !room; i++) { sync_prune(sync_at(i)); if (!sync_at(i)->type) room = sync_at(i); } if (!room) err = 1450; }
     if (!err && !hit) {
         hit = room; memset(hit, 0, 512); hit->type = type; hit->param = param; atomic_store(&hit->state, state);
-        if (name) strcpy(hit->name, bare(name));
+        if (name) strcpy(hit->name, key);
         if (type == S_JOB) memset(job_data(hit), 0, sizeof(JobData));
         if (own) { atomic_store(&hit->owner_pid, (u32)getpid()); atomic_store(&hit->owner_tid, tid()); hit->depth = 1; }
     }
@@ -909,7 +929,7 @@ F(SignalObjectAndWait) {
 static bool sa_inherit(u64 sa) { return sa && *(u32 *)(sa + 16); }
 static u64 with_inherit(u64 h, u64 sa) { if (h && sa_inherit(sa)) handle_flag(h, 1); return h; }
 #define MAKE(fn, W, name_i, type, param, state, own) \
-    F(fn) { u64 sa = arg(c, 0); char *n = text_arg(c, name_i, W); \
+    F(fn) { u64 sa = arg(c, 0); if (name_i == 1 && U32(2) & ~(type == S_MUTEX ? 1u : 3u)) return fail(c, E_PARAM); char *n = text_arg(c, name_i, W); \
         if ((!n || !*n) && !sa_inherit(sa) && !(type == S_EVENT && getenv("VIGIL_SHARED_EVENTS"))) { free(n); return NEXT(fn); } \
         if (!sync_ready()) { free(n); return NEXT(fn); } \
         u64 h = sync_open(c, n && *n ? n : NULL, type, param, state, own, true, name_i == 1 ? U32(3) : ~0u); free(n); return with_inherit(h, sa); }
@@ -921,13 +941,14 @@ MAKE(CreateMutexW, true, 2, S_MUTEX, 0, U32(1) != 0, U32(1) != 0)
 MAKE(CreateMutexA, false, 2, S_MUTEX, 0, U32(1) != 0, U32(1) != 0)
 MAKE(CreateMutexExW, true, 1, S_MUTEX, 0, U32(2) & 1, U32(2) & 1)
 MAKE(CreateMutexExA, false, 1, S_MUTEX, 0, U32(2) & 1, U32(2) & 1)
-static u64 make_semaphore(Cpu *c, int name_i, bool w, ApiFn next) {
+static u64 make_semaphore(Cpu *c, int name_i, bool w, bool ex, ApiFn next) { // ex: (.., cờ = 0, quyền)
+    if (ex && U32(4)) return fail(c, E_PARAM);
     char *n = text_arg(c, name_i, w); u64 sa = arg(c, 0);
     if (((!n || !*n) && !sa_inherit(sa)) || I32(2) <= 0 || I32(1) < 0 || I32(1) > I32(2) || !sync_ready()) { free(n); return next(c); }
-    u64 h = sync_open(c, n && *n ? n : NULL, S_SEMAPHORE, U32(2), U32(1), false, true, ~0u); free(n);
+    u64 h = sync_open(c, n && *n ? n : NULL, S_SEMAPHORE, U32(2), U32(1), false, true, ex ? U32(5) : ~0u); free(n);
     return with_inherit(h, sa);
 }
-#define SEM(fn, W) F(fn) { static ApiFn fn_; if (!fn_) fn_ = thread_api(#fn); return make_semaphore(c, 3, W, fn_); }
+#define SEM(fn, W) F(fn) { static ApiFn fn_; if (!fn_) fn_ = thread_api(#fn); return make_semaphore(c, 3, W, strstr(#fn, "Ex") != NULL, fn_); }
 SEM(CreateSemaphoreW, true) SEM(CreateSemaphoreA, false) SEM(CreateSemaphoreExW, true) SEM(CreateSemaphoreExA, false)
 #define OPEN(fn, W, type) F(fn) { char *n = text_arg(c, 2, W); if (!n || !sync_ready()) { free(n); return NEXT(fn); } u64 h = sync_open(c, n, type, 0, 0, false, false, U32(0)); free(n); if (h && U32(1)) handle_flag(h, 1); return h; }
 OPEN(OpenEventW, true, S_EVENT) OPEN(OpenEventA, false, S_EVENT) OPEN(OpenMutexW, true, S_MUTEX) OPEN(OpenMutexA, false, S_MUTEX) OPEN(OpenSemaphoreW, true, S_SEMAPHORE) OPEN(OpenSemaphoreA, false, S_SEMAPHORE)
@@ -937,7 +958,8 @@ OPEN(OpenEventW, true, S_EVENT) OPEN(OpenEventA, false, S_EVENT) OPEN(OpenMutexW
 int named_section(const char *name, bool create, const char *target, u64 *size, u32 *prot, bool *old) {
     char p[PATH_MAX]; *old = false;
     if (!run_ready()) { errno = ENOSYS; return -1; }
-    run_path(p, sizeof(p), 'm', bare(name), "");
+    char key[S_KEY]; if (sync_name(name, key, sizeof key)) { errno = EINVAL; return -1; }
+    run_path(p, sizeof(p), 'm', key, "");
     for (int turn = 0; turn < 8; turn++) {
         int fd = open(p, O_RDWR | O_CLOEXEC | (create ? O_CREAT : 0), 0600); struct stat a, b; u64 head[3];
         if (fd < 0) return -1;
@@ -959,7 +981,8 @@ int named_section(const char *name, bool create, const char *target, u64 *size, 
 }
 void named_section_close(int fd, const char *name) { // đóng handle cuối của tiến trình này; không còn ai dùng thì tên biến mất
     char p[PATH_MAX]; struct stat a, b;
-    run_path(p, sizeof(p), 'm', bare(name), "");
+    char key[S_KEY]; if (sync_name(name, key, sizeof key)) return;
+    run_path(p, sizeof(p), 'm', key, "");
     if (file_lock(fd, F_WRLCK, false) && !stat(p, &a) && !fstat(fd, &b) && a.st_ino == b.st_ino) unlink(p);
 }
 int named_section_file(int fd, char *path, size_t cap) { u64 t = 0; if (pread(fd, &t, 8, 32) != 8 || !t) return 0; ssize_t n = pread(fd, path, cap - 1, 64); if (n < 0) n = 0; path[n] = 0; return 1; } // 1: vùng của tệp thật

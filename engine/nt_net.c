@@ -827,6 +827,7 @@ static u32 block_on(Sock *s, short ev, i64 deadline) { // 0: thử lại đượ
     return e;
 }
 static i64 limit(u32 ms) { return ms ? deadline_ms(ms) : -1; }
+void vm_track_touch(const void *p, u64 n);  // nt_core.c: mở trang đang canh ghi trước khi nhân ghi vào
 static u32 do_recv(Sock *s, struct msghdr *m, int flags, size_t *got) { // đủ một lượt recv của Windows
     i64 start = 0;
     size_t want = 0;
@@ -835,6 +836,7 @@ static u32 do_recv(Sock *s, struct msghdr *m, int flags, size_t *got) { // đủ
         for (size_t i = 0; i < (size_t)m->msg_iovlen; i++) want += m->msg_iov[i].iov_len;
     }
     i64 until = limit(s->rcv_ms); size_t sum = 0; int e; bool all = flags & MSG_WAITALL && s->type == SOCK_STREAM;
+    for (size_t i = 0; i < (size_t)m->msg_iovlen; i++) vm_track_touch(m->msg_iov[i].iov_base, m->msg_iov[i].iov_len);
     if (s->connecting) settle(s);
     for (;;) {
         e = recv_try(s, m, flags & ~MSG_WAITALL, got);

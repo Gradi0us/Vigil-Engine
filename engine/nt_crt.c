@@ -947,12 +947,13 @@ static u64 mem_ret(void *p) { if (!p) ERR = W_ENOMEM; return (u64)p; }
 static u64 any_size(void *p) { u64 n = proc_size(p); return n == ~0ull ? malloc_usable_size(p) : n; }
 static void any_free(void *p) { if (proc_size(p) == ~0ull) free(p); else proc_free(p); }
 static void *any_realloc(void *p, u64 n) { return !p ? proc_alloc(n, false) : proc_size(p) == ~0ull ? realloc(p, n) : proc_realloc(p, n); }
-FN(malloc) { return mem_ret(proc_alloc(arg(c, 0), false)); }
-FN(calloc) { u64 n; return mem_ret(__builtin_mul_overflow(arg(c, 0), arg(c, 1), &n) ? NULL : proc_alloc(n, true)); }
+FN(malloc) { return mem_ret(proc_alloc(arg(c, 0) ? arg(c, 0) : 1, false)); }
+FN(calloc) { u64 n; return mem_ret(__builtin_mul_overflow(arg(c, 0), arg(c, 1), &n) ? NULL : proc_alloc(n ? n : 1, true)); }
 FN(realloc) { void *p = P(void, 0); u64 n = arg(c, 1); if (p && !n) { any_free(p); return 0; } return mem_ret(any_realloc(p, n)); }
 FN(free) { any_free(P(void, 0)); return 0; }
 FN(_msize) { void *p = P(void, 0); if (!p) { ERR = W_EINVAL; return NEG; } return any_size(p); }
-FN(_expand) { void *p = P(void, 0); return p && arg(c, 1) <= any_size(p) ? (u64)p : 0; }
+extern bool proc_resize(void *p, u64 n);
+FN(_expand) { void *p = P(void, 0); return p && arg(c, 1) <= any_size(p) && (proc_size(p) == ~0ull || proc_resize(p, arg(c, 1) ? arg(c, 1) : 1)) ? (u64)p : 0; }
 FN(_recalloc) {
     char *p = P(char, 0); u64 n;
     if (__builtin_mul_overflow(arg(c, 1), arg(c, 2), &n)) { ERR = W_ENOMEM; return 0; }
