@@ -450,7 +450,8 @@ static void emit_one(u32 k, const Scan *sc) {
         const u64 need = lv[k + 1] | exc_live; u64 args = 0; for (int i = 0; i < sc->n; i++) if (sc->a[i].k & AR) EACH(&sc->a[i], g) args |= bit_of(g);
         if (op == OP_CALLN) raw(cb(8, false, useg(8, a, 0)));
         const u64 all = cur_dirty; xfer(false, cur_dirty & (need | args)); cur_dirty = 0; (void)all;
-        if (op == OP_NEWOBJ) { Class *c = m->cls; if (!c->alloc_info) { extern void cls_ready(Class *); cls_ready(c); } save_ip(k); alloc(c, 0); mem(0, false, 0, FP, d); if (d != a) mem(0, false, 0, FP, a); movp(0, m); to_enter(a); return; }
+        // ctor chưa có mã máy thì nhường trước khi cấp phát: nhường sau đó thì vòng thông dịch cấp phát lần nữa, đối tượng đầu chưa dựng mà vẫn bị gọi Finalize
+        if (op == OP_NEWOBJ) { Class *c = m->cls; if (!c->alloc_info) { extern void cls_ready(Class *); cls_ready(c); } movp(0, m); mem(0, true, 4, 0, offsetof(Method, jcode)); raw(cb(8, false, 4)); save_ip(k); alloc(c, 0); mem(0, false, 0, FP, d); if (d != a) mem(0, false, 0, FP, a); movp(0, m); to_enter(a); return; }
         if (op == OP_CALLPTR) { mem(0, true, 0, FP, b); raw(cb(8, false, 0)); save_ip(k); to_enter(a); return; }
         if (op == OP_CALL || op == OP_CALLN) { save_ip(k); movp(0, m); to_enter(a); return; }
         if (op == OP_DLGINV) {
