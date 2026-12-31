@@ -10,14 +10,14 @@ internal class GenieMesh {
     }
 
     fun update(progress: Float, left: Float, top: Float, width: Float, height: Float,
-               dockX: Float, dockY: Float, dockWidth: Float, dockHeight: Float) {
+               dockX: Float, dockY: Float, dockWidth: Float, dockHeight: Float, flat: Boolean = false) {
         var index = 0
         for (row in 0..ROWS) {
             val f = row.toFloat() / ROWS
             val near = if (dockY >= top) f else 1 - f
             val local = (progress - .32f * (1 - near)) / .68f
-            val pinch = ease(local * 1.25f)
-            val travel = ease(local)
+            val pinch = if (flat) progress else ease(local * 1.6f)
+            val travel = if (flat) progress else ease(local)
             val x = left + (dockX - left) * pinch
             val w = width + (dockWidth - width) * pinch
             val y = top + f * height
@@ -31,6 +31,6 @@ internal class GenieMesh {
 
     companion object {
         const val ROWS = 48
-        const val COLS = 2
+        const val COLS = 16
     }
 }

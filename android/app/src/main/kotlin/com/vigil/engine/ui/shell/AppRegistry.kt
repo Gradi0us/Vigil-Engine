@@ -27,7 +27,8 @@ internal class AppRegistry(val a: DesktopActivity, val root: FrameLayout) :
     private val windows = BackdropSource(a)
     val behind = StackBackdrop(a.paper.behind, windows)
     val dock = Dock(a, this)
-    val wm = WindowManager(windows, a.paper.behind, dock.anchors)
+    val sky = FrameLayout(a).apply { importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS }
+    val wm = WindowManager(windows, a.paper.behind, sky, dock.anchors)
     private val library = LibraryApp(a)
     private val files = FilesApp(a)
     private val launcher = AppsApp(a)
@@ -61,6 +62,7 @@ internal class AppRegistry(val a: DesktopActivity, val root: FrameLayout) :
         root.addView(dock, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
         root.addView(dock.grip, FrameLayout.LayoutParams(Ui.px(a, 88), Ui.px(a, Dim.HIT),
             Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
+        root.addView(sky, -1, -1)
         wm.onChange = ::changed
         wm.onPlacement = ::placementChanged
         a.screen.addOnLayoutChangeListener { _, l, t, r, b, ol, ot, or, ob ->
@@ -242,7 +244,7 @@ internal class AppRegistry(val a: DesktopActivity, val root: FrameLayout) :
         a.screen.releaseHardware()
         wm.overview(guests.wins.map { w ->
             GuestCard(w.title, if (w.small) dock.anchor(w.id) ?: guests.area(w) else guests.area(w), guests.picture(w) ?: guests.look(w),
-                { guests.raise(w) }, { guests.close(w) })
+                { guests.raise(w) }, { guests.close(w) }, w.small)
         })
     }
     fun guestFront(rect: RectF) {

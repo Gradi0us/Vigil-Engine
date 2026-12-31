@@ -219,9 +219,9 @@ internal class GuestWindows(private val a: DesktopActivity, box: FrameLayout) {
                 val end = if (fit == null) w else w.copy(l = ceil(fit.x).toInt(), t = ceil(fit.y).toInt(),
                     r = floor(fit.right).toInt(), b = floor(fit.bottom).toInt())
                 opening.add(w.pid)
-                val genie = Genie(layer)
+                val genie = Genie(a.apps.sky)
                 flights[w.h] = genie
-                genie.start(pic, area(end), origin, false) {
+                genie.start(pic, area(end), origin, false, !Ui.genie(a)) {
                     flights.remove(w.h)
                     free(w.pid)
                     a.apps.changed()
@@ -279,14 +279,14 @@ internal class GuestWindows(private val a: DesktopActivity, box: FrameLayout) {
     }
 
     private fun fly(w: Win, pic: Bitmap, target: RectF, down: Boolean) {
-        val genie = flights.getOrPut(w.h) { Genie(layer) }
+        val genie = flights.getOrPut(w.h) { Genie(a.apps.sky) }
         val done: () -> Unit = {
             flights.remove(w.h)
             anchors.finish(w.id)
             if (!down) command(w, FRONT)
         }
         if (genie.running) genie.to(down, done, if (down) target else null)
-        else genie.start(pic, area(w), target, down, done)
+        else genie.start(pic, area(w), target, down, !Ui.genie(a), done)
     }
 
     fun raise(w: Win) {

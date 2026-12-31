@@ -313,7 +313,7 @@ class GlassLab : Activity() {
             to.set(0f, 0f, destination.width.toFloat(), destination.height.toFloat())
             to.offset((point[0] - origin[0]).toFloat(), (point[1] - origin[1]).toFloat())
             stage.visibility = View.INVISIBLE
-            genie.start(bitmap, from, to, minimize, finishGenie)
+            genie.start(bitmap, from, to, minimize, end = finishGenie)
             return
         }
         reset()

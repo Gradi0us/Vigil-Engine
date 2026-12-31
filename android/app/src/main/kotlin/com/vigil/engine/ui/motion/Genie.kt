@@ -18,12 +18,15 @@ class Genie(private val overlay: ViewGroup) {
     private val mesh = GenieMesh()
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private var calm = false
+    private var flat = false
     private val layer = object : View(overlay.context) {
         override fun onDraw(canvas: Canvas) {
             val bitmap = image ?: return
             if (calm) canvas.drawBitmap(bitmap, null, source, paint)
             else canvas.drawBitmapMesh(bitmap, GenieMesh.COLS, GenieMesh.ROWS, mesh.vertices, 0, null, 0, paint)
         }
+
+        override fun hasOverlappingRendering() = false
 
         override fun onDetachedFromWindow() {
             motion.stop()
@@ -39,8 +42,16 @@ class Genie(private val overlay: ViewGroup) {
     private var minimizing = true
     private val finished: () -> Unit = {
         val callback = completion
-        clear()
-        callback?.invoke()
+        if (minimizing && !calm) {
+            // Ảnh thu nhỏ đã nằm ngay dưới: tan dần để không thấy lúc đổi.
+            motion.stop()
+            completion = null
+            callback?.invoke()
+            layer.animate().alpha(0f).setDuration(140).withEndAction(::clear)
+        } else {
+            clear()
+            callback?.invoke()
+        }
     }
 
     private fun update(value: Float) {
@@ -52,18 +63,19 @@ class Genie(private val overlay: ViewGroup) {
         }
         if (calm) layer.alpha = 1f - value.coerceIn(0f, 1f)
         else mesh.update(value, source.left, source.top, source.width(), source.height(),
-            dock.left, dock.top, dock.width(), dock.height())
+            dock.left, dock.top, dock.width(), dock.height(), flat)
         layer.invalidate()
         // Đuôi lò xo mắt không thấy được: trao ngay cho ảnh thu nhỏ hoặc cửa sổ thật.
-        if (!calm && motion.running && (if (minimizing) 1f - value < .11f else value < .003f)) finished()
+        if (!calm && motion.running && (if (minimizing) 1f - value < (if (flat) .004f else .02f) else value < .003f)) finished()
     }
 
     fun start(bitmap: Bitmap, window: RectF, target: RectF, minimize: Boolean = true,
-              end: (() -> Unit)? = null) {
+              flat: Boolean = false, end: (() -> Unit)? = null) {
         clear()
         source.set(window)
         dock.set(target)
         image = bitmap
+        this.flat = flat
         calm = com.vigil.engine.ui.theme.Ui.calm(overlay.context)
         layer.alpha = 1f
         overlay.addView(layer, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
@@ -87,8 +99,13 @@ class Genie(private val overlay: ViewGroup) {
 
     fun reverse(end: (() -> Unit)? = null) = to(!minimizing, end)
 
+    fun fade(alpha: Float) {
+        if (motion.running) layer.alpha = alpha
+    }
+
     fun clear() {
         motion.stop()
+        layer.animate().cancel()
         destination = null
         overlay.removeView(layer)
         completion = null

@@ -45,7 +45,7 @@ internal class SnapPreview(c: Context) : View(c) {
 
 /** Ảnh do bên gọi sở hữu. rect tính bằng px trong cùng hệ với Dock. */
 class GuestCard(val title: String, val rect: RectF, val image: Bitmap?,
-                val select: () -> Unit, val close: () -> Unit)
+                val select: () -> Unit, val close: () -> Unit, val small: Boolean = false)
 
 internal fun WindowFrame.snapshot(limit: Int): Bitmap? {
     if (width <= 0 || height <= 0) return null
@@ -223,6 +223,8 @@ internal class Overview(
             image.set(dest.left * k + (src.left - left) * a, dest.top * k + (src.top - top) * a,
                 dest.right * k + (src.right - left) * a, dest.bottom * k + (src.bottom - top) * a)
             label.alpha = (255 * t).toInt()
+            // Cửa sổ đang thu nhỏ: hiện ra trước khi chạm mép Dock, không chui từ phía sau.
+            ink.alpha = if (card.small) (255 * ((k - .35f) / .4f).coerceIn(0f, 1f)).toInt() else 255
             if (calm && !removing) alpha = t
             invalidate()
         }

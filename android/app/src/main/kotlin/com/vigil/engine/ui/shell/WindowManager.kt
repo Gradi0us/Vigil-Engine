@@ -28,6 +28,8 @@ private fun RectF.box() = Box(left, top, width(), height())
 
 class WindowManager internal constructor(
     private val root: FrameLayout, private val backdrop: Backdrop,
+    // Lớp nằm trên Dock cho cửa sổ đang bay.
+    private val sky: FrameLayout = root,
     private val dock: WindowAnchors
 ) {
     private val c = root.context
@@ -214,7 +216,7 @@ class WindowManager internal constructor(
             val e = entries[id] ?: continue
             val bounds = if (minimized(id)) e.anchor() else e.frame.pose.rect()
             cards.add(GuestCard(e.caption, bounds, e.frame.snapshot(900),
-                { restore(id) }, { close(id) }))
+                { restore(id) }, { close(id) }, minimized(id)))
         }
         cards.addAll(guests)
         if (cards.isEmpty()) return
@@ -241,9 +243,9 @@ class WindowManager internal constructor(
         val frame = WindowFrame(c, backdrop, this, { restore(app.id) }, ::preview, placement, ::persist) {
             onPlacement()
         }
-        private val genie = Genie(this)
+        private val genie = Genie(sky)
         private val scale = Motion(this, Springs.MINIMIZE) { applyScale(it) }.apply { opacityOnly = true }
-        private val opacity = Motion(this, Springs.WINDOW_CLOSE) { alpha = 1f - it }.apply { opacityOnly = true }
+        private val opacity = Motion(this, Springs.WINDOW_CLOSE) { alpha = 1f - it; genie.fade(1f - it) }.apply { opacityOnly = true }
         private var opening = true
         private var shrinking = false
         private var calm = false
@@ -372,10 +374,10 @@ class WindowManager internal constructor(
             }
             source.set(frame.pose)
             calm = Ui.calm(c)
-            val image = if (Ui.genie(c) && !calm) frame.snapshot(1600) else null
+            val image = if (!calm) frame.snapshot(1600) else null
             if (image != null) {
                 frame.visibility = INVISIBLE
-                genie.start(image, source.rect(), bounds, out, done)
+                genie.start(image, source.rect(), bounds, out, !Ui.genie(c), done)
             } else {
                 scale.snap(if (out) 0f else 1f)
                 scale.to(if (out) 1f else 0f, end = done)
