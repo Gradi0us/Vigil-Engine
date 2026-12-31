@@ -68,7 +68,7 @@ typedef struct Win Win;
 typedef struct { int min, max, page, pos, track; bool dim[2], used; } Bar; // dim: mờ mũi tên đầu, cuối (EnableScrollBar). track: chỗ con trượt khi đang kéo
 struct Win {
     bool composition, attached;
-    bool owe_size, to_max, layered; u32 affinity; i32 dpi; // owe_size: còn nợ WM_SIZE, WM_MOVE lúc hiện lần đầu. to_max: khôi phục về phóng to. dpi: ngữ cảnh DPI lúc tạo
+    bool owe_size, to_max, layered, themed; u32 affinity; i32 dpi; // themed: có thanh tiêu đề lúc tạo, Windows vẽ khung theo chủ đề và báo WM_UAHDESTROYWINDOW lúc hủy. owe_size: còn nợ WM_SIZE, WM_MOVE lúc hiện lần đầu. to_max: khôi phục về phóng to. dpi: ngữ cảnh DPI lúc tạo
     Surf *early_frame;
     u32 h, idx; bool dying, uni, msgonly, lit, erase, nc_dirty, frozen;   // frozen: WM_SETREDRAW tắt
     Win *parent, *child, *next, *owner, *free_next; // child: con trên cùng; next: cửa sổ ngay bên dưới
@@ -1315,7 +1315,7 @@ static bool destroy_window(u32 h) {
     w->dying = true;
     bool vis = w->style & WS_VISIBLE;
     const bool ph_child = w->parent != NULL;
-    bool framed = !w->parent && (w->ex & 0x100);
+    bool framed = !w->parent && w->themed;
     u32 ph = w->parent && !(w->ex & EX_NOPARENTNOTIFY) ? w->parent->h : 0;
     u64 id = w->id;
     gui_unlock();
@@ -2169,7 +2169,7 @@ static u32 make_window(const Make *k_, u32 *error) {
     const u32 h = w->h; const u64 cls_menu = !child && !menu ? k->menu : 0, cls_inst = k->inst; const bool cls_uni = k->uni;
     w->cls = k; w->q = q; w->proc = k->proc; w->uni = k->uni; w->style = style & ~(u32)(WS_VISIBLE | WS_MAXIMIZE | WS_MINIMIZE); w->ex = ex & ~(u32)EX_TOPMOST; w->inst = inst; w->icon = k->icon; w->small = k->small;
     if (child) w->id = menu, w->parent = p; else w->menu = menu, w->owner = p ? root_of(p) : NULL;
-    w->msgonly = message; w->owe_size = !child && !(style & (WS_POPUP | WS_VISIBLE)); w->dpi = gui_dpi_now();
+    w->msgonly = message; w->themed = !child && (style & WS_CAPTION) == WS_CAPTION; w->owe_size = !child && !(style & (WS_POPUP | WS_VISIBLE)); w->dpi = gui_dpi_now();
     w->wr = w->cr = w->normal = (Rect){ x, y, x + cx, y + cy };
     w->extra = calloc(1, (size_t)MAX(k->wnd_extra, 0) + 8);
     link_win(w, ex & EX_TOPMOST ? (u64)-1 : child ? 1 : 0); // con tạo sau nằm dưới con tạo trước
