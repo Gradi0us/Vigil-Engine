@@ -454,6 +454,7 @@ void cls_init(ClrThread *t, Class *c) {
     if (atomic_load(&c->init) == 0) {
         atomic_store(&c->init_owner, t->tid); atomic_store(&c->init, 1); pthread_mutex_unlock(&init_lock);
         Object *volatile x = clr_invoke_catch(t, c->cctor, NULL, NULL);
+        if (x && !strcmp(x->cls->name, "ThreadAbortException")) { pthread_mutex_lock(&init_lock); atomic_store(&c->init, 0); atomic_store(&c->init_owner, 0); pthread_cond_broadcast(&init_cv); pthread_mutex_unlock(&init_lock); clr_throw(t, x); } // bị huỷ giữa chừng không làm hỏng lớp
         if (x) { // TypeInitializationException, giữ lại để ném mỗi lần sau
             Class *k = cls_get("System", "TypeInitializationException"); char b[700]; cls_fullname(c, b, sizeof b, 0); Object *volatile s = &str_utf8(t, b)->o; Object *volatile e = obj_new(t, k);
             Method *m = NULL; cls_members(k); for (u32 i = 0; i < k->nmethods; i++) { mth_sig(&k->methods[i]); if (!strcmp(k->methods[i].name, ".ctor") && k->methods[i].nparams == 2 && k->methods[i].params[0] == K.string && k->methods[i].params[1] == K.exception) m = &k->methods[i]; }
@@ -463,4 +464,5 @@ void cls_init(ClrThread *t, Class *c) {
     }
     pthread_mutex_unlock(&init_lock);
     if (atomic_load(&c->init) == 3) clr_throw(t, c->init_exc);
+    if (unlikely(atomic_load(&t->pend))) clr_pend(t);
 }

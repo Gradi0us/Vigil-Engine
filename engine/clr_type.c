@@ -382,7 +382,8 @@ void cls_layout(Class *c) {
                 f->offset = end = (end + (u32)al - 1) & ~((u32)al - 1); end += f->type->vsize; add_refs(&refs, &nr, &cap, f->type, f->offset); }
         }
         if (fixed && c->is_vt && base + fixed > end) end = base + fixed;
-        if (c->is_vt && c->st == S_VT) { if (!end) end = 1; c->vsize = (end + maxal - 1) & ~(maxal - 1); c->align = (u8)maxal; end = c->vsize; }
+        if (c->is_vt && c->st == S_VT) { if (!end) end = 1; c->vsize = fixed ? end : (end + maxal - 1) & ~(maxal - 1); // có Size thì không làm tròn
+            c->align = (u8)maxal; end = c->vsize; }
         else if (c->is_vt) end = c->vsize;
         c->size = OBJ_HDR + end; c->nrefs = nr; c->refs = keep_refs(refs, nr); c->has_refs = nr != 0;
         if (c->is_vt && c->kind <= K_INST && c->st == S_VT && !strcmp(c->name, "Vector`1") && !strcmp(c->ns, "System.Numerics")) c->weird = 1;

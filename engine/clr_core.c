@@ -177,17 +177,24 @@ ClrThread *clr_attach(Cpu *c) { // luồng Windows gọi vào .NET lần đầu
     ClrThread *t = thread_make(c, 16 << 20); Object *volatile in = ithread_new(t); FLD(in, off_state, u32) = t->main ? 0 : TS_BACKGROUND; Object *th = obj_new(t, K.thread); FLD(th, off_internal, Object *) = in; thread_bind(t, th, in); return t;
 }
 typedef struct { Object *th, *in, *start; u64 h; Object *arg; i32 stack; bool fg; } Start;
+static void thread_over(ClrThread *t);
+static pthread_key_t exit_key; static void on_exit_key(void *p) { ClrThread *t = p; if (clr_self != t || !t) return; if (atomic_load(&t->native)) gc_enter(t); thread_over(t); } // ExitThread giữa chừng
 static void run_thread(void *p) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT; extern void clr_mk_exit_key(void); pthread_once(&once, clr_mk_exit_key);
     Start *s = p; ClrThread *t = thread_make(&self->cpu, s->stack > (16 << 20) ? (u64)s->stack : 16 << 20);
-    Object *volatile start = s->start, *volatile arg = s->arg; Object *in = s->in; bool fg = s->fg; thread_bind(t, s->th, in); gch_free(s->h); free(s);
+    Object *volatile start = s->start, *volatile arg = s->arg; Object *in = s->in; bool fg = s->fg; thread_bind(t, s->th, in); t->fg = fg; pthread_setspecific(exit_key, t); gch_free(s->h); free(s);
     Class *c = start->cls; mth_sig(c->invoke);
     Object *x = FLD(in, off_state, u32) & 128 ? NULL : clr_invoke_catch(t, c->invoke, (u64[]){ (u64)start, (u64)arg }, NULL);
     if (x) { if (strcmp(x->cls->name, "ThreadAbortException")) clr_unhandled(t, x); }
-    in = t->internal; pthread_mutex_lock(&join_lock); FLD(in, off_state, u32) = (FLD(in, off_state, u32) & ~(u32)(TS_WAIT | TS_UNSTARTED)) | TS_STOPPED; FLD(in, off_ithread, void *) = NULL;
+    (void)fg; thread_over(t);
+}
+static void thread_over(ClrThread *t) {
+    Object *in = t->internal; pthread_mutex_lock(&join_lock); const bool fg = t->fg; FLD(in, off_state, u32) = (FLD(in, off_state, u32) & ~(u32)(TS_WAIT | TS_UNSTARTED)) | TS_STOPPED; FLD(in, off_ithread, void *) = NULL;
     if (fg && !(FLD(in, off_state, u32) & TS_BACKGROUND)) atomic_fetch_sub(&foreground, 1);
     pthread_cond_broadcast(&join_cv); pthread_mutex_unlock(&join_lock);
     thread_free_(t);
 }
+void clr_mk_exit_key(void) { pthread_key_create(&exit_key, on_exit_key); }
 bool thread_start_host(void (*fn)(void *), void *arg); // nt_thread.c
 
 // ---- InternalCall: đối tượng ----
@@ -333,7 +340,7 @@ static void fin_loop(void *x) {
     for (;;) {
         gc_leave(t); pthread_mutex_lock(&fin_m); while (fin_req == fin_ack) { fin_busy = false; pthread_cond_broadcast(&fin_done); pthread_cond_wait(&fin_cv, &fin_m); } fin_ack = fin_req; fin_busy = true; pthread_mutex_unlock(&fin_m); gc_enter(t);
         atomic_store(&gc_fin_pending, 0);
-        for (Object *volatile o; (o = gc_next_final());) { Method *m = vt_find(o->cls, f); if (m && m->cls != K.object) { Object *e = clr_invoke_catch(t, m, (u64[]){ (u64)o }, NULL); if (e) clr_unhandled(t, e); } }
+        for (Object *volatile o; (o = gc_next_final());) { Method *m = vt_find(o->cls, f); if (m && m->cls != K.object) { Object *e = clr_invoke_catch(t, m, (u64[]){ (u64)o }, NULL); if (e && strcmp(e->cls->name, "ThreadAbortException")) clr_unhandled(t, e); atomic_store(&t->aborting, 0); atomic_fetch_and(&t->pend, ~1u); } }
     }
 }
 void clr_fin_wake(void); void clr_fin_wake(void) { pthread_mutex_lock(&fin_m); fin_req++; const bool start = !fin_on; fin_on = true; fin_busy = true; pthread_cond_signal(&fin_cv); pthread_mutex_unlock(&fin_m); if (start) thread_start_host(fin_loop, NULL); }
@@ -544,6 +551,7 @@ void clr_exit(ClrThread *t, u32 code) { clr_jit_report();
 void clr_unhandled(ClrThread *t, Object *exc) {
     static __thread int nest; if (nest++) { fprintf(stderr, "vigil-clr: lỗi khi báo ngoại lệ %s\n", exc->cls->name); process_exit(0xE0434352u); }
     Object *volatile x = exc; t->depth = 0;
+    if (t->main && !strcmp(exc->cls->name, "ThreadAbortException")) { gc_leave(t); pthread_mutex_lock(&join_lock); while (atomic_load(&foreground) > 0) pthread_cond_wait(&join_cv, &join_lock); pthread_mutex_unlock(&join_lock); gc_enter(t); clr_exit(t, (u32)exit_code); }
     Class *ac = cls_get("System", "UnhandledExceptionEventArgs"); Object *volatile ea = obj_new(t, ac);
     if (!clr_invoke_catch(t, cls_method(ac, ".ctor", 2), (u64[]){ (u64)ea, (u64)x, 1 }, NULL)) raise_event(t, "UnhandledException", ea);
     u64 s = 0; Object *e = clr_invoke_catch(t, vt_find(x->cls, cls_method(K.object, "ToString", 0)), (u64[]){ (u64)x }, &s);

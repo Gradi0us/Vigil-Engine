@@ -223,7 +223,7 @@ struct ClrThread {
     Object *unw_exc; Frame *unw_to; int unw_cl;
     u32 last_err;                        // GetLastWin32Error
     i64 allocated;
-    int depth; bool background, pool, main;
+    int depth; bool background, pool, main, fg;
     pthread_cond_t cv;                   // Monitor.Wait
     Object *wait_on; bool pulsed; ClrThread *wait_next; u32 id;
     _Atomic bool interrupted; _Atomic u32 pend, aborting; Object *abort_state; // pend: 1 Thread.Abort đang chờ, 2 Thread.Suspend; xem clr_pend
