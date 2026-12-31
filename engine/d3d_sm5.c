@@ -849,7 +849,11 @@ static void alu(C *c, const Ins *i) {
             for (int k = 0; k < N; k++) {
                 u32 e = elem(c, x, op == OP_F16TOF32 ? U_ : F_, N, (u32)k);
                 if (op == OP_F16TOF32) r[k] = SPV_VAL(m, SpvOpCompositeExtract, ty(c, F_, 1), SPV_GLSL(m, ty(c, F_, 2), GLSLstd450UnpackHalf2x16, e), 0);
-                else r[k] = SPV_GLSL(m, ty(c, U_, 1), GLSLstd450PackHalf2x16, SPV_VAL(m, SpvOpCompositeConstruct, ty(c, F_, 2), e, spv_f(m, 0)));
+                else { // D3D cắt về phía 0: số quá lớn thành 65504 chứ không thành vô cực
+                    u32 F1 = ty(c, F_, 1), B1 = ty(c, B_, 1), ab = SPV_GLSL(m, F1, GLSLstd450FAbs, e), big = SPV_VAL(m, SpvOpLogicalAnd, B1, SPV_VAL(m, SpvOpFOrdGreaterThan, B1, ab, spv_f(m, 65504)), SPV_VAL(m, SpvOpFOrdLessThanEqual, B1, ab, spv_f(m, 3.402823466e38f)));
+                    e = sel(c, F_, 1, big, SPV_VAL(m, SpvOpFMul, F1, SPV_GLSL(m, F1, GLSLstd450FSign, e), spv_f(m, 65504)), e);
+                }
+                if (op == OP_F32TOF16) r[k] = SPV_GLSL(m, ty(c, U_, 1), GLSLstd450PackHalf2x16, SPV_VAL(m, SpvOpCompositeConstruct, ty(c, F_, 2), e, spv_f(m, 0)));
             }
             t = op == OP_F16TOF32 ? F_ : U_; dst(c, a[0], join(c, t, N, r), t, false); return;
         }

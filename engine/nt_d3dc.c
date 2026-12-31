@@ -36,7 +36,8 @@ typedef struct { bool on, was, els; } Cond;
 typedef struct Type Type; typedef struct Var Var; typedef struct Func Func; typedef struct Expr Expr; typedef struct Stmt Stmt; typedef struct Sym Sym;
 typedef struct Ins Ins; typedef struct Slot Slot; typedef struct Sig Sig;
 typedef struct Cc {
-    jmp_buf jb; Blk *mem; Buf msg; int errors, depth; u32 flags;
+    jmp_buf jb; Blk *mem; Buf msg; int errors, depth, warns; u32 flags, hr; // hr: mã lỗi riêng, 0 là E_FAIL
+    const char *space; Type *owner; Var *self;                 // namespace và lớp đang đọc
     // tiền xử lý
     Macro *mac[256]; Src *src; List *list; Cond cond[64]; int nc; bool skip; int incs; void *inc; const char *main_file; bool rowm;
     Tok *tok; int nt, ct, at;
@@ -47,7 +48,8 @@ typedef struct Cc {
     Slot *slot; int ns, cs; Ins *ins; int ni, ci; struct Log *log; int nl, cl; int *bpar, nb, cb, blk; struct Frame *frame; bool fail; u32 *icb; int nicb; bool dead;
     Sig *in, *out, *pc; int nin, nout, npc; const Tok *where; struct Inl *inl; int nest; int steps;
     u32 group[3]; bool early, used_deriv; u32 gs_max, gs_prim, gs_top, gs_inst; const char *domain, *part, *topo, *pcf; u32 cps, icps; float maxtess; int nxt;
-    int phase; int phase_at[8]; u8 phase_kind[8];
+    int phase; int phase_at[8]; u8 phase_kind[8]; bool nonuni; struct Fx *fx; // fx: đang biên dịch tệp hiệu ứng
+   
 } Cc;
 static __thread Cc *cc;
 
@@ -68,7 +70,11 @@ static void report(const Tok *t, const char *kind, int code, const char *f, va_l
     buf_fmt(&cc->msg, "%s X%04d: %s\n", kind, code, m);
 }
 static _Noreturn void err(const Tok *t, int code, const char *f, ...) { va_list a; va_start(a, f); report(t, "error", code, f, a); va_end(a); cc->errors++; longjmp(cc->jb, 1); }
-static void warn(const Tok *t, int code, const char *f, ...) { if (cc->flags & 2 || cc->msg.n > 100000) return; va_list a; va_start(a, f); report(t, "warning", code, f, a); va_end(a); }
+#define err_hr(h, ...) do { cc->hr = (h); err(__VA_ARGS__); } while (0)
+#define E_NOTIMPL_ 0x80004001u  // phép tính không có trong tập lệnh của đích
+#define INVALID_CALL 0x8876086cu
+#define INVALID_DATA 0x88760b59u
+static void warn(const Tok *t, int code, const char *f, ...) { cc->warns++; if (cc->flags & 2 || cc->msg.n > 100000) return; va_list a; va_start(a, f); report(t, "warning", code, f, a); va_end(a); }
 
 // ======== tách từ ========
 static bool idc(int c) { return isalnum(c) || c == '_'; }
@@ -147,7 +153,7 @@ static Tok pull(void) { // từ kế tiếp chưa mở macro
         Src *s = cc->src; if (!s) return (Tok){ .k = TK_EOF };
         Tok t = lex(s);
         if (t.k == TK_NL) continue;
-        if (t.k == TK_EOF) { if (cc->nc > s->conds) err(&t, 1507, "unexpected end of file, missing #endif"); if (!s->up) return t; include_close(s); cc->src = s->up; cc->incs--; continue; }
+        if (t.k == TK_EOF) { if (cc->nc > s->conds) err_hr(INVALID_DATA, &t, 1507, "unexpected end of file, missing #endif"); if (!s->up) return t; include_close(s); cc->src = s->up; cc->incs--; continue; }
         if (t.bol && isp(&t, '#')) { directive(s); continue; }
         if (cc->skip) { while (s->p < s->end && *s->p != '\n' && !(s->p + 1 < s->end && s->p[0] == '/' && s->p[1] == '*')) s->p++; continue; }
         return t;
@@ -308,13 +314,15 @@ enum { B_BOOL, B_INT, B_UINT, B_FLOAT, B_DOUBLE };
 enum { K_VOID, K_NUM, K_ARR, K_STRUCT, K_OBJ };
 enum { O_NONE, O_1D, O_1DA, O_2D, O_2DA, O_2DMS, O_2DMSA, O_3D, O_CUBE, O_CUBEA, O_BUFFER, O_STRUCT, O_BYTE, O_APPEND, O_CONSUME, O_SAMPLER, O_SAMPCMP, O_LEGACY, O_CBUF, O_POINTS, O_LINES, O_TRIS, O_INPATCH, O_OUTPATCH };
 typedef struct Field { const char *name, *sem; Type *t; int interp; } Field;
-struct Type { u8 k, base, sh, r, c, ob, samples, ret; bool rowm, rw; int count; Type *el; Field *f; int nf; const char *name; }; // sh: 0 vô hướng, 1 vector (c), 2 ma trận r x c. ret: 1 unorm, 2 snorm khi Texture<unorm float4>
+struct Type { u8 k, base, sh, r, c, ob, samples, ret; bool rowm, rw, iface; int count; Type *el, *up; Field *f; int nf; const char *name; }; // sh: 0 vô hướng, 1 vector (c), 2 ma trận r x c. ret: 1 unorm, 2 snorm khi Texture<unorm float4>
 enum { IN_CONST = 1, IN_LINEAR = 2, IN_CENTROID = 4, IN_NOPERSP = 8, IN_SAMPLE = 16 };
 typedef struct Cb { const char *name; Var **v; int n, cap, reg, size; u32 space, range; bool tb, used, single; } Cb;
-struct Var { const char *name, *sem; Type *t; const Tok *at; bool is_static, is_const, shared, in, out, global, used, counter, comparison, load_only, coherent; int interp; Expr *init; Cb *cb; int off, reg, count; u32 space, range; int slot; bool col, live; int vreg0; int icb; int rid; int prim; u8 swiz_ret; Var *pair; Expr *alias; int epoch; };
-struct Func { const char *name, *sem; Type *ret; Var **p; int n; Stmt *body; Func *next; const Tok *at; bool active; u8 wrap; int numthreads; };
+struct Var { const char *name, *sem; Type *t; const Tok *at; bool is_static, is_const, shared, in, out, global, used, counter, comparison, load_only, coherent; int interp; Expr *init; Cb *cb; int off, reg, count; u32 space, range; int slot; bool col, live; int vreg0; int icb; int rid; int prim; u8 swiz_ret; Var *pair; Expr *alias; int epoch; bool user, dynres; u8 cdir; u8 *hit; struct FxVal *ann; }; // user: có register(). hit: phần tử nào của mảng tài nguyên được dùng, dynres: chỉ số động
+
+struct Func { const char *name, *sem; Type *ret; Var **p; int n; Stmt *body; Func *next; const Tok *at; bool active, exported; u8 wrap; int numthreads; };
 enum { E_CONST, E_VAR, E_MEMBER, E_SWZ, E_MSWZ, E_INDEX, E_UN, E_BIN, E_ASSIGN, E_COND, E_CAST, E_INIT, E_CALL, E_INTRIN, E_METHOD, E_COMMA, E_INCDEC };
-struct Expr { u8 k; bool pre, mips; u8 nsw, sw[4], mr[4], mc[4]; int op; Type *t; const Tok *at; Expr *a, *b, *c, **arg; int n; Var *v; Func *fn; u32 *im; int fld; };
+struct Expr { u8 k; bool pre, mips; u8 nsw, sw[4], mr[4], mc[4]; int op; Type *t; const Tok *at; Expr *a, *b, *c, *stat, *clamp, **arg; int n; // stat, clamp: tham số trạng thái và giới hạn mip của tài nguyên lát
+    Var *v; Func *fn; u32 *im; int fld; };
 enum { S_EXPR, S_DECL, S_IF, S_FOR, S_WHILE, S_DO, S_SWITCH, S_BREAK, S_CONTINUE, S_RETURN, S_DISCARD, S_BLOCK, S_CASE };
 struct Stmt { u8 k; bool unroll, loop, flatten, branch, is_default; int count; const Tok *at; Expr *e, *step; Stmt *init, *a, *b, *next; Var *v; i32 val; };
 enum { SY_VAR, SY_TYPE, SY_FUNC, SY_FIELD };
@@ -369,7 +377,17 @@ static Type *tarr(Type *el, int n) { Type *t = NEW(Type); t->k = K_ARR; t->el = 
 
 // ======== tên ========
 static void sym_add(const char *name, int kind, void *p) { Sym *s = NEW(Sym); Sym **h = &cc->sym[hash(name, strlen(name)) & 255]; s->name = name; s->kind = kind; s->p = p; s->scope = cc->scope; s->next = *h; *h = s; }
-static Sym *sym_get(const char *name, size_t n) { for (Sym *s = cc->sym[hash(name, n) & 255]; s; s = s->next) if (strlen(s->name) == n && !memcmp(s->name, name, n)) return s; return NULL; }
+static Sym *sym_find(const char *name, size_t n) { for (Sym *s = cc->sym[hash(name, n) & 255]; s; s = s->next) if (strlen(s->name) == n && !memcmp(s->name, name, n)) return s; return NULL; }
+static Sym *sym_get(const char *name, size_t n) { // trong namespace: tìm từ trong ra ngoài, tên cục bộ thắng
+    Sym *s = sym_find(name, n); if (!cc->space || (s && s->scope > 0)) return s;
+    for (size_t l = strlen(cc->space); l; ) {
+        char *q = al(l + n + 3); memcpy(q, cc->space, l); memcpy(q + l, "::", 2); memcpy(q + l + 2, name, n); Sym *x = sym_find(q, l + n + 2); if (x) return x;
+        while (l && cc->space[l - 1] != ':') l--;
+        l = l > 2 ? l - 2 : 0;
+    }
+    return s;
+}
+static char *in_space(char *nm) { return cc->space && !cc->scope ? fmts("%s::%s", cc->space, nm) : nm; }
 static void scope_pop(void) { for (int i = 0; i < 256; i++) while (cc->sym[i] && cc->sym[i]->scope >= cc->scope) cc->sym[i] = cc->sym[i]->next; cc->scope--; }
 
 // ======== đọc từ ========
@@ -384,6 +402,7 @@ static bool eatw(const char *w) { if (tk()->k != TK_ID || !is(tk(), w)) return f
 static _Noreturn void unexpected(void) { const Tok *t = tk(); if (t->k == TK_EOF) err(t, 3000, "syntax error: unexpected end of file"); err(t, 3000, "syntax error: unexpected token '%.*s'", t->n, t->s); }
 static void need(u32 p) { if (!eat(p)) unexpected(); }
 static char *ident(void) { const Tok *t = tk(); if (t->k != TK_ID) unexpected(); cc->at++; return dupn(t->s, (size_t)t->n); }
+static char *path_ident(void) { char *n = ident(); while (isp(tk(), P2(':', ':')) && tk()[1].k == TK_ID) { cc->at++; n = fmts("%s::%s", n, ident()); } return n; }
 static void deeper(void) { if (++cc->depth > 400) err(tk(), 3000, "syntax error: nesting too deep"); }
 
 static Expr *expr(void); static Expr *assign_expr(void); static Expr *binary(int lv); static Type *type_try(bool in_expr); static Expr *mk_cast(Expr *e, Type *t, bool explicit_);
@@ -413,7 +432,7 @@ static Type *num_type(const char *s, size_t n) { // floatNxM và các kiểu cù
     }
     return NULL;
 }
-typedef struct { bool st, con, shared, uni, in, out, row, col, ext, any, coherent; int interp, ret; int prim; } Mods;
+typedef struct { bool exp, st, con, shared, uni, in, out, row, col, ext, any, coherent; int interp, ret; int prim; } Mods;
 static bool mods(Mods *m) {
     static const struct { const char *n; int v; } prims[] = { { "point", 1 }, { "line", 2 }, { "triangle", 3 }, { "lineadj", 6 }, { "triangleadj", 7 } };
     bool any = false;
@@ -423,7 +442,7 @@ static bool mods(Mods *m) {
         else if (eatw("inout")) m->in = m->out = true; else if (eatw("in")) m->in = true; else if (eatw("out")) m->out = true; else if (eatw("row_major")) m->row = true; else if (eatw("column_major")) m->col = true;
         else if (eatw("nointerpolation")) m->interp |= IN_CONST; else if (eatw("linear")) m->interp |= IN_LINEAR; else if (eatw("centroid")) m->interp |= IN_CENTROID; else if (eatw("noperspective")) m->interp |= IN_NOPERSP; 
         else if (is(tk(), "sample") && tk()[1].k == TK_ID) { cc->at++; m->interp |= IN_SAMPLE; }
-        else if (eatw("globallycoherent")) m->coherent = true; else if (eatw("precise") || eatw("volatile") || eatw("shared") || eatw("inline") || eatw("export")) {} else if (eatw("unorm")) m->ret = 1; else if (eatw("snorm")) m->ret = 2;
+        else if (eatw("globallycoherent")) m->coherent = true; else if (eatw("precise") || eatw("volatile") || eatw("shared") || eatw("inline")) {} else if (eatw("export")) m->exp = true; else if (eatw("unorm")) m->ret = 1; else if (eatw("snorm")) m->ret = 2;
         else { bool hit = false; for (size_t i = 0; i < COUNT(prims); i++) if (is(tk(), prims[i].n) && tk()[1].k == TK_ID) { m->prim = prims[i].v; cc->at++; hit = true; break; } if (!hit) break; }
         any = true;
     }
@@ -433,6 +452,7 @@ static void struct_body(Type *t);
 static Type *with_major(Type *t, const Mods *m) { if (!m->row && !m->col) return t; if (t->k == K_NUM && t->sh == 2) return tnum(t->base, 2, t->r, t->c, m->row); if (t->k == K_ARR) return tarr(with_major(t->el, m), t->count); return t; }
 static Type *type_try(bool in_expr) { // NULL nếu từ hiện tại không mở đầu một kiểu
     const Tok *t = tk(); if (t->k != TK_ID) return NULL;
+    if (isp(&t[1], P2(':', ':'))) { int save = cc->at; char *q = path_ident(); Sym *y = sym_get(q, strlen(q)); if (y && y->kind == SY_TYPE && !isp(tk(), P2(':', ':'))) return y->p; cc->at = save; return NULL; }
     Sym *s = sym_get(t->s, (size_t)t->n); if (s) { if (s->kind != SY_TYPE) return NULL; cc->at++; return s->p; }
     if (is(t, "void")) { cc->at++; return &t_void; }
     if (is(t, "unsigned")) { cc->at++; if (tk()->k == TK_ID && is(tk(), "int")) cc->at++; return T_U1; }
@@ -445,7 +465,15 @@ static Type *type_try(bool in_expr) { // NULL nếu từ hiện tại không m�
         need(','); int r = 1, c; if (!v) { Expr *e = NULL; (void)e; r = (int)adv()->u; need(','); } c = (int)adv()->u; if (r < 1 || r > 4 || c < 1 || c > 4) err(t, 3053, "vector dimension must be between 1 and 4");
         close_angle(); return v ? tnum(b->base, 1, 1, c, false) : tnum(b->base, 2, r, c, cc->rowm);
     }
-    if (is(t, "struct") && !in_expr) { cc->at++; Type *o = NEW(Type); o->k = K_STRUCT; o->name = "<unnamed>"; if (tk()->k == TK_ID) { o->name = ident(); if (!isp(tk(), '{') && !isp(tk(), ':')) { Sym *y = sym_get(o->name, strlen(o->name)); if (y && y->kind == SY_TYPE) return y->p; } sym_add(o->name, SY_TYPE, o); } if (eat(':')) { Type *b = type_try(false); if (!b || b->k != K_STRUCT) unexpected(); o->f = b->f; o->nf = b->nf; } struct_body(o); return o; }
+    if ((is(t, "struct") || is(t, "class") || is(t, "interface")) && !in_expr) {
+        cc->at++; Type *o = NEW(Type); o->k = K_STRUCT; o->name = "<unnamed>"; o->iface = is(t, "interface");
+        if (tk()->k == TK_ID) { o->name = ident(); if (!isp(tk(), '{') && !isp(tk(), ':')) { Sym *y = sym_get(o->name, strlen(o->name)); if (y && y->kind == SY_TYPE) return y->p; } sym_add(in_space((char *)o->name), SY_TYPE, o); }
+        if (eat(':')) do { // một lớp cha, thêm bao nhiêu interface cũng được
+            Type *b = type_try(false); if (!b || b->k != K_STRUCT) unexpected();
+            if (!b->iface) { if (o->up) err(t, 3000, "multiple inheritance is not supported"); o->up = b; o->f = b->f; o->nf = b->nf; }
+        } while (eat(','));
+        struct_body(o); return o;
+    }
     for (size_t i = 0; i < COUNT(objs); i++) if (is(t, objs[i].n)) {
         cc->at++; Type *o = NEW(Type); o->k = K_OBJ; o->ob = objs[i].ob; o->rw = objs[i].rw; o->name = objs[i].n; o->el = tvec(B_FLOAT, 4);
         if (objs[i].par && isp(tk(), '<')) {
@@ -558,7 +586,7 @@ static Expr *mk_assign(const Tok *at, u32 op, Expr *l, Expr *r) { need_lvalue(l)
     X(AllMemoryBarrier, 'm', 0) X(AllMemoryBarrierWithGroupSync, 'm', 0) X(DeviceMemoryBarrier, 'm', 0) X(DeviceMemoryBarrierWithGroupSync, 'm', 0) X(GroupMemoryBarrier, 'm', 0) X(GroupMemoryBarrierWithGroupSync, 'm', 0) \
     X(InterlockedAdd, 'a', 2) X(InterlockedAnd, 'a', 2) X(InterlockedOr, 'a', 2) X(InterlockedXor, 'a', 2) X(InterlockedMin, 'a', 2) X(InterlockedMax, 'a', 2) X(InterlockedExchange, 'a', 3) X(InterlockedCompareExchange, 'a', 4) X(InterlockedCompareStore, 'a', 3) \
     X(tex1D, 't', 2) X(tex2D, 't', 2) X(tex3D, 't', 2) X(texCUBE, 't', 2) X(tex1Dlod, 't', 2) X(tex2Dlod, 't', 2) X(tex3Dlod, 't', 2) X(texCUBElod, 't', 2) X(tex1Dbias, 't', 2) X(tex2Dbias, 't', 2) X(tex3Dbias, 't', 2) X(texCUBEbias, 't', 2) X(tex2Dproj, 't', 2) X(tex2Dgrad, 't', 4) X(texCUBEgrad, 't', 4) \
-    X(EvaluateAttributeAtSample, 'e', 2) X(EvaluateAttributeCentroid, 'e', 1) X(EvaluateAttributeSnapped, 'e', 2) X(GetRenderTargetSampleCount, 's', 0)
+    X(EvaluateAttributeAtSample, 'e', 2) X(EvaluateAttributeCentroid, 'e', 1) X(EvaluateAttributeSnapped, 'e', 2) X(GetRenderTargetSampleCount, 's', 0) X(GetRenderTargetSamplePosition, 's', 1) X(abort, 's', 0) X(CheckAccessFullyMapped, 's', 1) X(NonUniformResourceIndex, 's', 1) X(fma, 's', 3) X(msad4, 's', 3) X(asdouble, 's', 2)
 enum {
 #define X(n, c, k) I_##n,
     INTRINS(X)
@@ -598,12 +626,16 @@ static Expr *mk_intrin(const Tok *at, int id, Expr **a, int n) {
     if (cat == 'm') { e->t = &t_void; return e; }
     if (cat == 'e') { CAST(0, tbase(a[0]->t, B_FLOAT)); if (n > 1) CAST(1, id == I_EvaluateAttributeAtSample ? T_U1 : tvec(B_INT, 2)); e->t = a[0]->t; return e; }
     if (cat == 'a') { need_lvalue(a[0]); Type *t = a[0]->t; if (t->k != K_NUM || t->sh > 1 || t->c != 1 || t->base == B_FLOAT) err(at, 3013, "'%s': destination must be a scalar int or uint", nm); int out = id <= I_InterlockedMax ? 2 : id == I_InterlockedExchange ? 2 : 3; for (int i = 1; i < n; i++) if (i < out) CAST(i, t); else need_lvalue(a[i]); e->t = &t_void; return e; }
-    if (cat == 't') { if (a[0]->t->k != K_OBJ || a[0]->t->ob != O_LEGACY) err(at, 3013, "'%s': sampler expected", nm); int d = nm[3] == '1' ? 1 : nm[3] == '2' ? 2 : 3, tail = nm[3] == 'C' ? 7 : 5; bool four = nm[tail] && strcmp(nm + tail, "grad"); CAST(1, tvec(B_FLOAT, four ? 4 : d)); if (n == 4) { CAST(2, tvec(B_FLOAT, d)); CAST(3, tvec(B_FLOAT, d)); } e->t = tvec(B_FLOAT, 4); return e; }
+    if (cat == 't') { if (cc->major >= 5 && !cc->compat) err(at, 3523, "DX9-style intrinsics are disabled when not in dx9 compatibility mode"); if (a[0]->t->k != K_OBJ || a[0]->t->ob != O_LEGACY) err(at, 3013, "'%s': sampler expected", nm); int d = nm[3] == '1' ? 1 : nm[3] == '2' ? 2 : 3, tail = nm[3] == 'C' ? 7 : 5; bool four = nm[tail] && strcmp(nm + tail, "grad"); CAST(1, tvec(B_FLOAT, four ? 4 : d)); if (n == 4) { CAST(2, tvec(B_FLOAT, d)); CAST(3, tvec(B_FLOAT, d)); } e->t = tvec(B_FLOAT, 4); return e; }
     #define VEC2() do { Type *t_ = common(a, 2, id == I_dot || id == I_mul ? -1 : B_FLOAT, at); if (t_->base == B_BOOL) t_ = tbase(t_, B_INT); if (t_->sh == 2) t_ = tvec(t_->base, comps(t_) > 4 ? 4 : comps(t_)); CAST(0, t_); CAST(1, t_); } while (0)
     switch (id) {
     case I_all: case I_any: e->t = T_B1; break;
     case I_asfloat: e->t = tbase(a[0]->t, B_FLOAT); break; case I_asint: e->t = tbase(a[0]->t, B_INT); break;
-    case I_asuint: if (n > 1) err(at, 3013, "'asuint': double precision is not supported"); e->t = tbase(a[0]->t, B_UINT); break;
+    case I_abort: e->t = &t_void; break; case I_GetRenderTargetSamplePosition: CAST(0, T_I1); e->t = tvec(B_FLOAT, 2); break;
+    case I_msad4: CAST(0, T_U1); CAST(1, tvec(B_UINT, 2)); CAST(2, tvec(B_UINT, 4)); e->t = tvec(B_UINT, 4); break;
+    case I_CheckAccessFullyMapped: CAST(0, T_U1); e->t = T_B1; break; case I_NonUniformResourceIndex: CAST(0, tbase(a[0]->t, B_UINT)); e->t = a[0]->t; break;
+    case I_fma: for (int i = 0; i < 3; i++) CAST(i, tvec(B_DOUBLE, 1)); e->t = a[0]->t; break; case I_asdouble: CAST(0, T_U1); CAST(1, T_U1); e->t = tvec(B_DOUBLE, 1); break;
+    case I_asuint: if (n == 2) args_n(at, n, 1, 1, nm); if (n == 3) { CAST(0, tvec(B_DOUBLE, 1)); need_lvalue(a[1]); need_lvalue(a[2]); e->t = &t_void; break; } e->t = tbase(a[0]->t, B_UINT); break;
     case I_f16tof32: CAST(0, tbase(a[0]->t, B_UINT)); e->t = tbase(a[0]->t, B_FLOAT); break; case I_f32tof16: CAST(0, tbase(a[0]->t, B_FLOAT)); e->t = tbase(a[0]->t, B_UINT); break;
     case I_clip: CAST(0, tbase(a[0]->t, B_FLOAT)); e->t = &t_void; break;
     case I_cross: CAST(0, tvec(B_FLOAT, 3)); CAST(1, tvec(B_FLOAT, 3)); e->t = tvec(B_FLOAT, 3); break;
@@ -640,6 +672,11 @@ static Expr *mk_method(const Tok *at, Expr *o, const char *nm, Expr **a, int n) 
         bool lod = id >= M_CalculateLevelOfDetail; int lodc = ob == O_1D || ob == O_1DA ? 1 : ob == O_2D || ob == O_2DA ? 2 : 3;
         int k = id == M_SampleGrad ? 4 : id == M_SampleLevel || id == M_SampleBias || id == M_SampleCmp || id == M_SampleCmpLevelZero || (id >= M_GatherCmp && id <= M_GatherCmpAlpha) ? 3 : 2;
         bool four = id == M_GatherRed || id == M_GatherGreen || id == M_GatherBlue || id == M_GatherAlpha || (id > M_GatherCmp && id <= M_GatherCmpAlpha);
+        if (!lod && n > k) { // sau độ lệch: giới hạn mip (nếu có), rồi trạng thái ánh xạ
+            bool cl = id == M_Sample || id == M_SampleBias || id == M_SampleGrad || id == M_SampleCmp; int p = k + (!on ? 0 : four && n - k >= 4 ? 4 : 1), q = p; if (p < n && a[p]->t->k == K_NUM && cl) { CAST(p, T_F1); e->clamp = a[p++]; }
+            if (p < n) { need_lvalue(a[p]); e->stat = a[p++]; }
+            if (p == n) e->n = n = q < n ? q : n;
+        }
         args_n(at, n, k, k + (four ? 5 : 2), nm); if (a[0]->t->k != K_OBJ || (a[0]->t->ob != O_SAMPLER && a[0]->t->ob != O_SAMPCMP && a[0]->t->ob != O_LEGACY)) err(at, 3013, "'%s': sampler expected", nm);
         CAST(1, tvec(B_FLOAT, lod ? lodc : cn));
         if (id == M_SampleGrad) { CAST(2, tvec(B_FLOAT, lodc)); CAST(3, tvec(B_FLOAT, lodc)); } else if (k == 3) CAST(2, T_F1);
@@ -708,11 +745,17 @@ static Expr *mk_call(const Tok *at, const char *nm, Expr **a, int n) {
         if (cost < bc) { bc = cost; best = f; amb = false; } else if (cost == bc) amb = true;
     }
     int id = -1; for (int i = 0; i < I_COUNT; i++) if (!strcmp(intr[i].n, nm)) id = i;
-    if (!best) { if (id >= 0) return mk_intrin(at, id, a, n); if (s) err(at, 3013, "'%s': no matching %d parameter function", nm, n); err(at, 3004, "undeclared identifier '%s'", nm); }
+    if (!best) { if (id >= 0) return mk_intrin(at, id, a, n); if (s) err(at, 3013, "'%s': no matching %d parameter function", nm, n); if (!strcmp(nm, "noise")) err_hr(E_NOTIMPL_, at, 4532, "cannot map expression to this instruction set"); err(at, 3004, "undeclared identifier '%s'", nm); }
     if (amb && bc) err(at, 3067, "'%s': ambiguous function call", nm);
     Expr *e = ex(E_CALL, best->ret, at); e->fn = best; e->n = best->n; e->arg = al(sizeof(Expr *) * (size_t)(best->n + 1));
     for (int i = 0; i < best->n; i++) { Var *p = best->p[i]; if (i >= n) { e->arg[i] = p->init; continue; } if (p->out) need_lvalue(a[i]); e->arg[i] = p->out || p->t->k == K_OBJ ? a[i] : mk_cast(a[i], p->t, false); }
     return e;
+}
+static Type *method_home(Type *t, const char *nm) { for (; t; t = t->up) { char *q = method_name(t, nm); if (sym_get(q, strlen(q))) return t; } return NULL; }
+static Expr *mk_member(const Tok *at, Expr *self, const char *nm) { // sau dấu ( : gọi phương thức của lớp hoặc của lớp cha
+    int n; Expr **args = call_args(&n), **all = al((size_t)(n + 1) * sizeof *all); Type *h = method_home(self->t, nm); if (!h) h = self->t;
+    for (Type *t = self->t; t != h; t = t->up) { Expr *m = ex(E_MEMBER, t->up, at); m->a = self; self = m; } // phần của lớp cha nằm ở đầu
+    all[0] = self; memcpy(all + 1, args, (size_t)n * sizeof *args); return mk_call(at, method_name(h, nm), all, n + 1);
 }
 static Expr *var_ref(Var *v, const Tok *at) { Expr *e = ex(E_VAR, v->t, at); e->v = v; return e; }
 static Expr *primary(void) {
@@ -728,8 +771,11 @@ static Expr *primary(void) {
     if (is(t, "true") || is(t, "false")) { cc->at++; return mk_int(t, B_BOOL, t->s[0] == 't' ? ~0u : 0); }
     Type *ty = type_try(true);
     if (ty) { need('('); int n; Expr **a = call_args(&n); if (ty->k != K_NUM) err(t, 3037, "constructors only defined for numeric base types"); return mk_init(t, ty, a, n); }
-    char *nm = ident();
-    if (eat('(')) { int n; Expr **a = call_args(&n); return mk_call(t, nm, a, n); }
+    if ((is(t, "printf") || is(t, "errorf")) && isp(&t[1], '(') && !sym_get(t->s, (size_t)t->n)) { // chỉ để gỡ lỗi: không có lớp gỡ lỗi thì không làm gì
+        cc->at += 2; if (tk()->k != TK_STR) unexpected(); do { if (tk()->k == TK_STR) cc->at++; else assign_expr(); } while (eat(',')); need(')'); Expr *e = ex(E_INTRIN, &t_void, t); e->op = I_abort; return e;
+    }
+    char *nm = path_ident();
+    if (eat('(')) { if (cc->owner && method_home(cc->owner, nm)) return mk_member(t, var_ref(cc->self, t), nm); int n; Expr **a = call_args(&n); return mk_call(t, nm, a, n); }
     Sym *s = sym_get(nm, strlen(nm));
     if (s && s->kind==SY_FIELD) { Expr *e=NEW(Expr); *e=*(Expr *)s->p; e->at=t; return e; }
     if (!s || s->kind != SY_VAR) err(t, 3004, "undeclared identifier '%s'", nm);
@@ -745,11 +791,7 @@ static Expr *postfix(void) {
         }
         if (eat('.')) {
             const Tok *nt = tk(); char *nm = ident(); Type *ty = e->t;
-            if (ty->k==K_STRUCT && eat('(')) {
-                int n; Expr **args=call_args(&n), **all=al((size_t)(n+1)*sizeof *all);
-                all[0]=e; memcpy(all+1,args,(size_t)n*sizeof *args);
-                e=mk_call(nt,method_name(ty,nm),all,n+1); continue;
-            }
+            if (ty->k==K_STRUCT && eat('(')) { e=mk_member(nt,e,nm); continue; }
             if (ty->k == K_STRUCT) { int i = 0; while (i < ty->nf && strcmp(ty->f[i].name, nm)) i++; if (i == ty->nf) err(nt, 3018, "invalid subscript '%s'", nm); Expr *m = ex(E_MEMBER, ty->f[i].t, nt); m->a = e; m->fld = i; e = m; continue; }
             if (ty->k == K_OBJ) { if (!strcmp(nm, "mips") && !ty->rw) { Expr *m = ex(E_METHOD, ty, nt); m->op = -1; m->a = e; e = m; continue; } if (!eat('(')) err(nt, 3018, "invalid subscript '%s'", nm); int n; Expr **a = call_args(&n); e = mk_method(nt, e, nm, a, n); continue; }
             if (ty->k != K_NUM) err(nt, 3018, "invalid subscript '%s'", nm);
@@ -814,6 +856,25 @@ static Stmt *local_decl(const Mods *m, Type *b) {
 }
 static Stmt *block(void) { need('{'); cc->scope++; Stmt *g = st(S_BLOCK, tk()), **tail = &g->a; while (!eat('}')) { Stmt *s = statement(); *tail = s; while (*tail) tail = &(*tail)->next; } scope_pop(); return g; }
 static Expr *cond_expr(void) { Expr *e = expr(); if (e->t->k != K_NUM || e->t->r * e->t->c != 1) err(e->at, 3019, "if statement conditional expressions must evaluate to a scalar"); return mk_cast(e, T_B1, false); }
+static int rflow(const Stmt *s);
+static bool ends(const Stmt *s) { // danh sách câu chắc chắn rời khỏi nhánh case
+    for (; s; s = s->next) {
+        if (s->k == S_BREAK || s->k == S_CONTINUE || s->k == S_RETURN || s->k == S_DISCARD) return true;
+        if (s->k == S_BLOCK && ends(s->a)) return true;
+        if (s->k == S_IF && s->b && ends(s->a) && ends(s->b)) return true;
+        if ((s->k == S_SWITCH || s->k == S_FOR || s->k == S_WHILE || s->k == S_DO) && rflow(s->a) & 1) return true;
+    }
+    return false;
+}
+static bool leaves(const Stmt *s, bool brk) { // có đường ra khỏi vòng lặp; brk: break còn thuộc về vòng đang xét
+    for (; s; s = s->next) {
+        if (s->k == S_RETURN || s->k == S_DISCARD || (s->k == S_BREAK && brk)) return true;
+        bool in = brk && s->k != S_SWITCH && s->k != S_FOR && s->k != S_WHILE && s->k != S_DO;
+        if (leaves(s->a, in) || leaves(s->b, in)) return true;
+    }
+    return false;
+}
+static void loop_check(const Stmt *s) { u32 v = 1; int b; if ((!s->e || (fold_expr(s->e, &v, &b) && v)) && !leaves(s->a, true)) err(s->at, 3696, "infinite loop detected - loop never exits"); }
 static Stmt *statement(void) {
     deeper(); const Tok *t = tk(); Stmt a = { 0 }, *s;
     while (isp(tk(), '[')) { cc->at++; const Tok *w = tk(); ident(); if (is(w, "unroll")) { a.unroll = true; if (eat('(')) { a.count = const_int(); need(')'); } } else if (is(w, "loop")) a.loop = true; else if (is(w, "flatten")) a.flatten = true; else if (is(w, "branch")) a.branch = true; else if (eat('(')) { while (!eat(')')) { if (tk()->k == TK_EOF) unexpected(); cc->at++; } } need(']'); }
@@ -834,6 +895,12 @@ static Stmt *statement(void) {
         s = st(S_SWITCH, t); need('('); s->e = expr(); if (s->e->t->k != K_NUM) err(t, 3022, "scalar expected"); s->e = mk_cast(s->e, s->e->t->base == B_UINT ? T_U1 : T_I1, false); need(')'); need('{'); cc->scope++; cc->switches++; Stmt **tail = &s->a;
         while (!eat('}')) { Stmt *c; const Tok *at = tk(); if (eatw("case")) { c = st(S_CASE, at); c->val = const_int(); need(':'); } else if (eatw("default")) { c = st(S_CASE, at); c->is_default = true; need(':'); } else c = statement(); *tail = c; while (*tail) tail = &(*tail)->next; }
         cc->switches--; scope_pop();
+        for (Stmt *c = s->a; c; ) { // nhánh có lệnh thì phải tự kết thúc
+            while (c && c->k == S_CASE) c = c->next;
+            Stmt *from = c, *last = NULL; while (c && c->k != S_CASE) { last = c; c = c->next; }
+            if (!from || !c) break; /* nhánh cuối: rơi ra khỏi switch, nhận */
+            Stmt *cut = last->next; last->next = NULL; bool ok = ends(from); last->next = cut; if (!ok) err(from->at, 3533, "non-empty case statements must have break or return");
+        }
     }
     else if (eatw("break")) { if (!cc->loops && !cc->switches) err(t, 3518, "break must be inside loop or switch"); s = st(S_BREAK, t); need(';'); } else if (eatw("continue")) { if (!cc->loops) err(t, 3519, "continue must be inside loop"); s = st(S_CONTINUE, t); need(';'); } else if (eatw("discard")) { s = st(S_DISCARD, t); need(';'); }
     else if (eatw("return")) { s = st(S_RETURN, t); if (!isp(tk(), ';')) { s->e = expr(); if (cc->cur->ret->k == K_VOID) { if (s->e->t->k != K_VOID) err(t, 3079, "'%s': void functions cannot return a value", cc->cur->name); } else s->e = mk_cast(s->e, cc->cur->ret, false); } else if (cc->cur->ret->k != K_VOID) err(t, 3080, "'%s': function must return a value", cc->cur->name); need(';'); }
@@ -843,7 +910,8 @@ static Stmt *statement(void) {
         if (ty && (tk()->k == TK_ID || (isp(tk(), ';') && ty->k == K_STRUCT))) { mods(&m); if (eat(';')) s = st(S_BLOCK, t); else s = local_decl(&m, ty); }
         else { if (mod) unexpected(); cc->at = save; s = st(S_EXPR, t); s->e = expr(); need(';'); }
     }
-done: s->unroll |= a.unroll; s->loop |= a.loop; s->flatten |= a.flatten; s->branch |= a.branch; if (a.count) s->count = a.count; cc->depth--; return s;
+done: if (s->k == S_FOR || s->k == S_WHILE || s->k == S_DO) loop_check(s);
+    s->unroll |= a.unroll; s->loop |= a.loop; s->flatten |= a.flatten; s->branch |= a.branch; if (a.count) s->count = a.count; cc->depth--; return s;
 }
 static int cb_size(const Type *t); 
 static int cb_place(int off, const Type *t) { int z = cb_size(t); bool big = t->k == K_ARR || t->k == K_STRUCT || (t->k == K_NUM && t->sh == 2 && (t->rowm ? t->r : t->c) > 1); return big || cc->major < 4 || (off & 15) + z > 16 ? (off + 15) & ~15 : off; }
@@ -858,6 +926,7 @@ static int sb_field(const Type *t, int k) { int o = 0; for (int i = 0; i < k; i+
 static bool has_obj(const Type *t) { if (t->k == K_OBJ) return true; if (t->k == K_ARR) return has_obj(t->el); if (t->k == K_STRUCT) for (int i = 0; i < t->nf; i++) if (has_obj(t->f[i].t)) return true; return false; }
 static Cb *cb_new(const char *nm) { if (cc->ncb >= 60) err(tk(), 3059, "too many constant buffers"); Cb *b = NEW(Cb); b->name = nm; b->reg = -1; b->range=cc->ncb; cc->cbs[cc->ncb++] = b; return b; }
 static void cb_add(Cb *b, Var *v, int pack) { v->cb = b; v->off = pack >= 0 ? pack : cb_place(b->size, v->t); int e = v->off + cb_size(v->t); if (e > b->size) b->size = e; if (b->size > 65536) err(v->at, 3059, "constant buffer too large"); b->v = grow(b->v, b->n, &b->cap, sizeof(Var *)); b->v[b->n++] = v; }
+static struct FxVal *fx_annot(void); static void fx_technique(void); static void fx_state_decl(const Tok *t); static bool fx_global(Var *v, Type *el);
 static void suffixes(Var *v, char *cls, int *pack) { // : SEMANTIC, : register(..), : packoffset(..)
     while (eat(':')) {
         if (eatw("register")) {
@@ -873,13 +942,14 @@ static void suffixes(Var *v, char *cls, int *pack) { // : SEMANTIC, : register(.
                     v->space=(u32)space;
                 }
             }
-            char c = (char)tolower((u8)r[0]); if (!isdigit((u8)r[1]) && r[1]) err(t, 3000, "invalid register specification"); *cls = c; v->reg = atoi(r + 1); if (v->reg > 65535) err(t, 3591, "incorrect register number"); if (eat('[')) { v->reg += const_int(); need(']'); } need(')');
+            char c = (char)tolower((u8)r[0]); if (!isdigit((u8)r[1]) && r[1]) err(t, 3000, "invalid register specification"); *cls = c; v->reg = atoi(r + 1); v->user = true; if (v->reg > 65535) err(t, 3591, "incorrect register number"); if (eat('[')) { v->reg += const_int(); need(']'); } need(')');
         } else if (eatw("packoffset")) { need('('); const Tok *t = tk(); char *r = ident(); int c = 0; if (eat('.')) { char *m = ident(); const char *p = strchr("xyzw", m[0]), *q = strchr("rgba", m[0]); c = p && *p ? (int)(p - "xyzw") : q && *q ? (int)(q - "rgba") : 0; if (p && *p) c = m[0] == 'x' ? 0 : m[0] == 'y' ? 1 : m[0] == 'z' ? 2 : 3; else c = m[0] == 'r' ? 0 : m[0] == 'g' ? 1 : m[0] == 'b' ? 2 : 3; } if (r[0] != 'c') err(t, 3000, "invalid packoffset"); *pack = atoi(r + 1) * 16 + c * 4; if (*pack < 0 || *pack > 65535) err(t, 3000, "invalid packoffset"); need(')'); }
         else v->sem = semantic();
     }
-    if (isp(tk(), '<')) { while (!eat('>')) { if (tk()->k == TK_EOF) unexpected(); cc->at++; } } // chú giải của effect
+    if (cc->fx) { if (isp(tk(), '<')) v->ann = fx_annot(); }
+    else if (isp(tk(), '<')) { while (!eat('>')) { if (tk()->k == TK_EOF) unexpected(); cc->at++; } } // chú giải của effect
 }
-static void glob_add(Var *v) { v->global = true; cc->glob = grow(cc->glob, cc->ng, &cc->cg, sizeof(Var *)); cc->glob[cc->ng++] = v; sym_add(v->name, SY_VAR, v); }
+static void glob_add(Var *v) { v->global = true; char *q = in_space((char *)v->name); { Sym *o = sym_find(q, strlen(q)); if (o && !o->scope && o->kind == SY_VAR) err(v->at, 3003, "redefinition of '%s'", v->name); } cc->glob = grow(cc->glob, cc->ng, &cc->cg, sizeof(Var *)); cc->glob[cc->ng++] = v; sym_add(q, SY_VAR, v); }
 static void cbuffer_decl(bool tb) {
     char *nm = tk()->k == TK_ID ? ident() : "cb"; Cb *b = cb_new(nm); b->tb = tb; Var tmp = { .reg = -1 }; char cls = 0; int pack = -1; suffixes(&tmp, &cls, &pack); b->reg = tmp.reg; b->space=tmp.space; need('{');
     while (!eat('}')) {
@@ -891,12 +961,12 @@ static void cbuffer_decl(bool tb) {
 }
 static Cb *globals_cb(void) { for (int i = 0; i < cc->ncb; i++) if (!strcmp(cc->cbs[i]->name, "$Globals")) return cc->cbs[i]; return cb_new("$Globals"); }
 static void function(Type *ret, char *nm, const Tok *at, const Mods *m, Type *owner) {
-    Func *f = NEW(Func); f->name = nm; f->ret = with_major(ret, m); f->at = at; int cap = 0; cc->scope++;
+    Func *f = NEW(Func); f->name = nm; f->ret = with_major(ret, m); f->at = at; f->exported = m->exp; int cap = 0; cc->scope++;
     if (owner) {
         Var *self=var_new("this",owner,at);
         self->in=true;
         f->p=grow(NULL,0,&cap,sizeof(Var *)); f->p[f->n++]=self;
-        sym_add("this",SY_VAR,self);
+        sym_add("this",SY_VAR,self); cc->owner = owner; cc->self = self;
         for (int i=0;i<owner->nf;i++) {
             Expr *field=ex(E_MEMBER,owner->f[i].t,at);
             field->a=var_ref(self,at); field->fld=i;
@@ -916,9 +986,19 @@ static void function(Type *ret, char *nm, const Tok *at, const Mods *m, Type *ow
     if (old) { if (isp(tk(), '{')) { if (old->body) err(at, 3003, "redefinition of '%s'", nm); old->p = f->p; old->ret = f->ret; if (f->sem) old->sem = f->sem; } f = old; }
     else if (s && s->kind == SY_FUNC) { f->next = s->p; s->p = f; } else { cc->scope = 0; Sym *n = NEW(Sym), **h = &cc->sym[hash(nm, strlen(nm)) & 255]; n->name = nm; n->kind = SY_FUNC; n->p = f; Sym **q = h; while (*q && (*q)->scope > 0) q = &(*q)->next; n->next = *q; *q = n; cc->scope = sc; }
     if (isp(tk(), '{')) { cc->cur = f; f->body = block(); } else need(';');
-    scope_pop();
+    cc->owner = NULL; cc->self = NULL; scope_pop();
 }
 typedef struct { Func *f; u32 group[3]; bool early; u32 maxv, inst; const char *domain, *part, *topo, *pcf; u32 cps; float maxtess; } Attr;
+static bool state_decl(void) { // string và các đối tượng trạng thái của effect: trình dịch shader chỉ đọc qua
+    static const char *const ks[] = { "string", "String", "BlendState", "DepthStencilState", "RasterizerState", "RenderTargetView", "DepthStencilView", "VertexShader", "PixelShader", "GeometryShader", "HullShader", "DomainShader", "ComputeShader", "vertexshader", "pixelshader", "stateblock" };
+    int k = cc->at; while (is(&cc->tok[k], "static") || is(&cc->tok[k], "const") || is(&cc->tok[k], "uniform")) k++;
+    const Tok *t = &cc->tok[k]; if (t->k != TK_ID || t[1].k != TK_ID || sym_get(t->s, (size_t)t->n)) return false;
+    bool hit = false; for (size_t i = 0; i < COUNT(ks); i++) if (is(t, ks[i])) hit = true;
+    if (!hit) return false;
+    if (cc->fx) { cc->at = k + 1; fx_state_decl(t); return true; }
+    cc->at = k + 2; for (int d = 0; ; cc->at++) { const Tok *x = tk(); if (x->k == TK_EOF) unexpected(); if (isp(x, '{') || isp(x, '(')) d++; else if (isp(x, '}') || isp(x, ')')) d--; else if (isp(x, ';') && !d) break; }
+    cc->at++; return true;
+}
 static void global_decl(Attr *at0) {
     const Tok *t = tk(); Mods m = { 0 };
     while (isp(tk(), '[')) { // thuộc tính của hàm
@@ -929,17 +1009,31 @@ static void global_decl(Attr *at0) {
         else if (is(w, "earlydepthstencil")) at0->early = true; else if (is(w, "maxvertexcount")) at0->maxv = (u32)iv[0]; else if (is(w, "instance")) at0->inst = (u32)iv[0]; else if (is(w, "domain")) at0->domain = str; else if (is(w, "partitioning")) at0->part = str; else if (is(w, "outputtopology")) at0->topo = str; else if (is(w, "patchconstantfunc")) at0->pcf = str; else if (is(w, "outputcontrolpoints")) at0->cps = (u32)iv[0]; else if (is(w, "maxtessfactor")) at0->maxtess = fv;
     }
     if (eat(';')) return;
+    if (is(t, "namespace") && t[1].k == TK_ID) {
+        cc->at++; const char *old = cc->space; char *nm = ident(); cc->space = old ? fmts("%s::%s", old, nm) : nm; need('{');
+        while (!eat('}')) { if (tk()->k == TK_EOF) unexpected(); Attr a = { 0 }; global_decl(&a); }
+        cc->space = old; return;
+    }
+    if (state_decl()) return;
     if (eatw("cbuffer")) { cbuffer_decl(false); return; } if (eatw("tbuffer")) { cbuffer_decl(true); return; }
-    if (eatw("typedef")) { mods(&m); Type *b = type_try(false); if (!b) unexpected(); do { char *nm = ident(); sym_add(nm, SY_TYPE, with_major(dims(b, false), &m)); } while (eat(',')); need(';'); return; }
-    if (is(t, "technique") || is(t, "technique10") || is(t, "technique11") || is(t, "fxgroup")) { while (!isp(tk(), '{')) { if (tk()->k == TK_EOF) unexpected(); cc->at++; } skip_block(); return; }
+    if (eatw("typedef")) { mods(&m); Type *b = type_try(false); if (!b) unexpected(); do { char *nm = ident(); sym_add(in_space(nm), SY_TYPE, with_major(dims(b, false), &m)); } while (eat(',')); need(';'); return; }
+    if (is(t, "technique") || is(t, "technique10") || is(t, "technique11") || is(t, "fxgroup")) {
+        if (cc->fx && is(t, "technique10")) { fx_technique(); return; }
+        while (!isp(tk(), '{')) { if (tk()->k == TK_EOF) unexpected(); cc->at++; } skip_block(); return; }
     mods(&m); Type *b = type_try(false); if (!b) unexpected(); mods(&m); b = with_major(b, &m);
     if (eat(';')) return;
     do {
         const Tok *at = tk(); char *nm = ident();
+        if (isp(tk(), P2(':', ':'))) { // định nghĩa phương thức ở ngoài lớp
+            Sym *o = sym_get(nm, strlen(nm)); if (!o || o->kind != SY_TYPE || ((Type *)o->p)->k != K_STRUCT) unexpected();
+            cc->at++; char *mn = ident(); need('('); at0->f = NULL; function(b, method_name(o->p, mn), at, &m, o->p); return;
+        }
+        if (isp(tk(), '(')) nm = in_space(nm);
         if (eat('(')) { if (cc->nf >= 100000) unexpected(); at0->f = NULL; int n0 = cc->nf; function(b, nm, at, &m, NULL); Sym *s = sym_get(nm, strlen(nm)); at0->f = s->p; cc->funcs = grow(cc->funcs, n0, &cc->cf, sizeof(Func *)); cc->funcs[n0] = s->p; cc->nf = n0 + 1; return; }
-        Var *v = var_new(nm, dims(b, true), at); char cls = 0; int pack = -1; suffixes(v, &cls, &pack); v->is_static = m.st; v->is_const = m.con; v->shared = m.shared; v->coherent = m.coherent;
+        Var *v = var_new(nm, dims(b, true), at); char cls = 0; int pack = -1; suffixes(v, &cls, &pack); v->is_static = m.st; { Type *o = v->t; while (o->k == K_ARR) o = o->el; if (cls && o->k == K_OBJ && cc->major >= 4 && !cc->compat) { bool ok = o->ob == O_CBUF ? cls == 'b' : o->ob == O_LEGACY ? cls == 's' || cls == 't' : cls == (o->ob == O_SAMPLER || o->ob == O_SAMPCMP ? 's' : o->rw ? 'u' : 't'); if (!ok) err(at, 3591, "'%s': invalid register type for this resource", nm); } } v->is_const = m.con; v->shared = m.shared; v->coherent = m.coherent;
         Type *el = v->t; v->count = 1; while (el->k == K_ARR) { v->count *= el->count; el = el->el; } if (v->count > 4096 && el->k == K_OBJ) err(at, 3059, "array too large");
         if (el->k == K_VOID) err(at, 3038, "'%s': cannot declare a variable of type void", nm);
+        if (cc->fx && fx_global(v, el)) continue;
         if (isp(tk(), '{') && el->k == K_OBJ) skip_block(); // khối trạng thái của sampler: runtime không đọc
         if (eat('=')) { if (el->k == K_OBJ) { if (eatw("sampler_state")) skip_block(); else unexpected(); } else { v->init = initializer(&v->t); } } else if (v->t->k == K_ARR && !v->t->count) err(at, 3074, "'%s': implicit array missing initial value", nm);
         if (el->k == K_OBJ && el->ob == O_CBUF) { if (v->t->k == K_ARR) err(at, 3000, "arrays of ConstantBuffer need shader model 5.1"); Cb *cb = cb_new(nm); cb->reg = v->reg; cb->space=v->space; cb->single = true; v->t = el->el; v->reg = -1; cb_add(cb, v, 0); glob_add(v); continue; }
@@ -951,8 +1045,8 @@ static void global_decl(Attr *at0) {
 
 // ======== lệnh và thanh ghi ảo ========
 enum { F_NONE, F_TEMP, F_IMM, F_CB, F_ICB, F_IN, F_OUT, F_SPEC, F_RES, F_SAMP, F_UAV, F_TGSM, F_NULL, F_STREAM };
-typedef struct { u8 f, mask, sw[4]; bool neg, abs, one; int i, j, rel, relc, vrel, vrelc; u32 im[4]; } Op; // F_TEMP: i = ô. F_CB: i = cbuffer, j = thanh ghi. F_IN/F_OUT: i = dòng trong chữ ký, j = đỉnh. Tài nguyên: i = rid, j = phần tử. one: mã hoá một thành phần
-struct Ins { u16 op; bool sat, off, dead; u8 nd, ns; i8 of[3]; u32 ctl; int blk; Op d[2], s[5]; const Tok *at; };
+typedef struct { u8 f, mask, sw[4]; bool neg, abs, one, nu; int i, j, rel, relc, vrel, vrelc; u32 im[4]; } Op; // F_TEMP: i = ô. F_CB: i = cbuffer, j = thanh ghi. F_IN/F_OUT: i = dòng trong chữ ký, j = đỉnh. Tài nguyên: i = rid, j = phần tử. one: mã hoá một thành phần
+struct Ins { u16 op; bool sat, off, dead; u8 nd, ns; i8 of[3]; u32 ctl; int blk; Op d[2], s[6]; const Tok *at; };
 struct Slot { u8 n, known; bool var, dyn; int root, len; u32 v[4]; };
 struct Log { int slot; u8 known; u32 v[4]; };
 typedef struct Log Log;
@@ -964,7 +1058,7 @@ static Var **res_list(void);
 
 enum { ADD = 0, AND = 1, BREAK = 2, BREAKC = 3, CASE = 6, CONTINUE = 7, CUT = 9, DEFAULT = 10, DERIV_RTX = 11, DERIV_RTY = 12, DISCARD = 13, DIV = 14, DP2 = 15, ELSE = 18, EMIT = 19, ENDIF = 21, ENDLOOP = 22, ENDSWITCH = 23, EQ = 24, EXP = 25, FRC = 26, FTOI = 27, FTOU = 28, GE = 29, IADD = 30, IF_ = 31, IEQ = 32, IGE = 33, ILT = 34, IMAD = 35, IMAX = 36, IMIN = 37, IMUL = 38, INE = 39, INEG = 40, ISHL = 41, ISHR = 42, ITOF = 43, LD = 45, LD_MS = 46, LOG = 47, LOOP = 48, LT = 49, MAD = 50, MIN = 51, MAX = 52, MOV = 54, MOVC = 55, MUL = 56, NE = 57, NOT = 59, OR = 60, RESINFO = 61, RET = 62, ROUND_NE = 64, ROUND_NI, ROUND_PI, ROUND_Z, RSQ = 68, SAMPLE = 69, SAMPLE_C, SAMPLE_C_LZ, SAMPLE_L, SAMPLE_D, SAMPLE_B, SQRT = 75, SWITCH = 76, SINCOS = 77, UDIV = 78, ULT = 79, UGE = 80, UMAX = 83, UMIN = 84, USHR = 85, UTOF = 86, XOR = 87,
     LOD = 108, GATHER4 = 109, SAMPLE_POS = 110, SAMPLE_INFO = 111, EMIT_STREAM = 117, CUT_STREAM = 118, BUFINFO = 121, DERIV_XC = 122, DERIV_XF, DERIV_YC, DERIV_YF, GATHER4_C = 126, GATHER4_PO = 127, GATHER4_PO_C = 128, RCP = 129, F32TOF16 = 130, F16TOF32 = 131, COUNTBITS = 134, FIRSTBIT_HI = 135, FIRSTBIT_LO = 136, FIRSTBIT_SHI = 137, BFREV = 141,
-    LD_UAV_TYPED = 163, STORE_UAV_TYPED = 164, LD_RAW = 165, STORE_RAW = 166, LD_STRUCTURED = 167, STORE_STRUCTURED = 168, ATOMIC_AND = 169, ATOMIC_CMP_STORE = 172, IMM_ATOMIC_ALLOC = 178, IMM_ATOMIC_CONSUME = 179, IMM_ATOMIC_IADD = 180, IMM_ATOMIC_EXCH = 184, IMM_ATOMIC_CMP_EXCH = 185, SYNC = 190, EVAL_SNAPPED = 203, EVAL_SAMPLE_INDEX = 204, EVAL_CENTROID = 205 };
+    LD_UAV_TYPED = 163, STORE_UAV_TYPED = 164, LD_RAW = 165, STORE_RAW = 166, LD_STRUCTURED = 167, STORE_STRUCTURED = 168, ATOMIC_AND = 169, ATOMIC_CMP_STORE = 172, IMM_ATOMIC_ALLOC = 178, IMM_ATOMIC_CONSUME = 179, IMM_ATOMIC_IADD = 180, IMM_ATOMIC_EXCH = 184, IMM_ATOMIC_CMP_EXCH = 185, SYNC = 190, EVAL_SNAPPED = 203, EVAL_SAMPLE_INDEX = 204, EVAL_CENTROID = 205, FB_GATHER4 = 219, FB_LD = 223, FB_LD_MS, FB_LD_UAV, FB_LD_RAW, FB_LD_STRUCT, FB_SAMPLE_L, FB_SAMPLE_C_LZ, FB_SAMPLE, FB_SAMPLE_B, FB_SAMPLE_D, FB_SAMPLE_C, FULLY_MAPPED };
 #define SAT_BIT (1u << 13)
 #define NZ_BIT (1u << 18)
 
@@ -1066,6 +1160,11 @@ static Op conv(Op o, int n, int from, int to) {
     if (to == B_FLOAT) return from == B_BOOL ? OP(AND, n, o, immf(1)) : OP(from == B_INT ? ITOF : UTOF, n, o);
     if (to == B_BOOL) return OP(from == B_FLOAT ? NE : INE, n, o, immu(0));
     if (from == B_BOOL) return OP(AND, n, o, immu(1));
+    if (o.f == F_TEMP && !o.neg && !o.abs && o.rel < 0 && !cc->slot[o.i].var) for (int i = cc->ni; i-- > 0 && i > cc->ni - 16; ) { // (uint)(float)u là u
+        const Ins *w = &cc->ins[i]; if (w->nd != 1 || w->d[0].f != F_TEMP || w->d[0].i != o.i) continue;
+        const Op *s = &w->s[0]; if (w->op != (to == B_INT ? ITOF : UTOF) || (s->f == F_TEMP && cc->slot[s->i].var) || s->rel >= 0 || s->neg || s->abs) break;
+        Op r = *s; for (int k = 0; k < 4; k++) { r.sw[k] = s->sw[o.sw[k]]; r.im[k] = s->im[o.sw[k]]; } return r;
+    }
     return OP(to == B_INT ? FTOI : FTOU, n, o);
 }
 
@@ -1106,7 +1205,7 @@ static Val build(Type *t, const Op *s, const u8 *b, int n) { // n = 1: nhân ra 
     return v;
 }
 enum { D_ADD=191, D_MUL=194, D_EQ=195, D_GE, D_LT, D_NE, D_TO_F=201, F_TO_D, D_DIV=210,
-       D_TO_I=214, D_TO_U, I_TO_D, U_TO_D };
+       D_FMA, MSAD=213, D_TO_I=214, D_TO_U, I_TO_D, U_TO_D };
 static Op dneg(Op x) { return OP(XOR,2,x,imm4(0,0x80000000u,0,0)); }
 static Val vconv(Val v, Type *t) {
     Type *f = v.t; if (same(f, t)) { v.t = t; return v; }
@@ -1130,7 +1229,7 @@ static Val freeze(Val v) { for (int i = 0; i < v.n; i++) if (v.o[i].f == F_TEMP 
 // ---- chỗ chứa ----
 static __thread u8 *icb_ty; // kiểu của từng ô trong bảng hằng, SM3 cần
 enum { R_SLOT, R_CB, R_ICB, R_BUF, R_TEX, R_OBJ, R_VAL };
-typedef struct { u8 k, nsw, sw[4]; bool col, xr, dc; Type *t; int slot, rel, relc, off; Var *v; Op addr, dyn, ri; Val val; } Ref; // xr: một hàng của ma trận xếp cột (ri: số hàng); dc: thành phần động (ri)
+typedef struct { u8 k, nsw, sw[4]; bool col, xr, dc, nu; Type *t; int slot, rel, relc, off; Var *v; Op addr, dyn, ri; Val val; } Ref; // xr: một hàng của ma trận xếp cột (ri: số hàng); dc: thành phần động (ri)
 static Val gen(Expr *e); static Ref gen_ref(Expr *e); static void store(Ref r, Val v); static Val load(Ref r);
 static Op scalar(Expr *e) { return pick(gen(e).o[0], 0); }
 static Op dyn_comp(Op v, int n, Op i) { // v[i] với i động
@@ -1139,9 +1238,9 @@ static Op dyn_comp(Op v, int n, Op i) { // v[i] với i động
     Op x = OP(OR, 1, pick(a, 0), pick(a, 1)); if (n == 2) return x;
     Op y = n == 3 ? pick(a, 2) : OP(OR, 1, pick(a, 2), pick(a, 3)); return OP(OR, 1, x, y);
 }
-static Op buf_op(Ref *r) { Type *t = r->v->t; while (t->k == K_ARR) t = t->el; Op o = opn(r->v->shared ? F_TGSM : t->rw ? F_UAV : F_RES, r->v->rid); o.j = r->k == R_BUF && r->v->shared ? 0 : r->slot; return o; }
+static Op buf_op(Ref *r) { Type *t = r->v->t; while (t->k == K_ARR) t = t->el; Op o = opn(r->v->shared ? F_TGSM : t->rw ? F_UAV : F_RES, r->v->rid); o.j = r->k == R_BUF && r->v->shared ? 0 : r->slot; if (!r->v->shared) { o.rel = r->rel; o.relc = r->relc; o.nu = r->nu; } return o; }
 static Op buf_off(Ref *r, int more) { Op o = immu((u32)(r->off + more)); return r->dyn.f ? iadd(1, r->dyn, o) : o; }
-static void use_res(Var *v) { if (v->rid < 0) { Var **l = res_list(); int i = 0; while (l[i]) i++; if (i >= 250) err(cc->where, 4500, "too many resources"); l[i] = v; v->rid = i; } }
+static void use_res(Var *v) { if (v->rid < 0) { Type *o = v->t; while (o->k == K_ARR) o = o->el; if (o->k == K_OBJ && o->rw && cc->major < 5 && !v->shared && (cc->kind != SH_CS || (o->ob != O_STRUCT && o->ob != O_BYTE))) err(cc->where, 3662, "unordered access view '%s' is not supported on this target", v->name); Var **l = res_list(); int i = 0; while (l[i]) i++; if (i >= 250) err(cc->where, 4500, "too many resources"); l[i] = v; v->rid = i; } }
 static Op buf_load(Ref *r, int off, int n, int base) {
     int t = slots_new(1, n, false); Op a = buf_off(r, off); Ins *i; Type *o = r->v->t; while (o->k == K_ARR && !r->v->shared) o = o->el;
     if (!r->v->shared && o->ob == O_BYTE) { i = emit(LD_RAW, 1, 2); i->s[0] = a; i->s[1] = buf_op(r); } else { i = emit(LD_STRUCTURED, 1, 3); i->s[0] = r->addr; i->s[1] = a; i->s[2] = buf_op(r); }
@@ -1240,6 +1339,9 @@ static void store(Ref r, Val v) {
 }
 static void var_slots(Var *v, bool col) { v->col = col; v->slot = slots_new(col ? v->t->c : slots_of(v->t), v->t->k == K_NUM ? (col ? v->t->r : v->t->c) : 4, true); }
 static Ref spill(Val v) { int s = slots_new(v.n, 4, true); Ref r = { .k = R_SLOT, .t = v.t, .slot = s, .rel = -1, .col = v.col }; store(r, v); return r; }
+static void res_dyn(int from, const Ref *r) { // gắn chỉ số động của mảng tài nguyên vào các lệnh vừa sinh
+    if (r->rel >= 0) for (int i = from; i < cc->ni; i++) for (int k = 0; k < cc->ins[i].ns; k++) { Op *o = &cc->ins[i].s[k]; if ((o->f == F_RES || o->f == F_SAMP) && o->i == r->v->rid) { o->rel = r->rel; o->relc = r->relc; o->nu = r->nu; } }
+}
 static void add_dyn(Ref *r, Op i, int stride) { // cộng i * stride vào phần chỉ số động
     if (r->k == R_BUF) { Op o = imul(1, i, immu((u32)stride)); r->dyn = r->dyn.f ? iadd(1, r->dyn, o) : OP(MOV, 1, o); return; }
     Op o = imul(1, i, immu((u32)stride)); if (r->rel >= 0) o = iadd(1, pick(tmp(r->rel, 4), r->relc), o);
@@ -1270,11 +1372,11 @@ static Ref gen_ref(Expr *e) {
             return r;
         }
         if (b->k == K_OBJ) { Expr *a = e->a; while (a->k == E_VAR && a->v->alias) a = a->v->alias; r = gen_ref(a); r.t = tarr(b->el, slots_of(b->el) ? (int)(cc->slot[r.slot].len / slots_of(b->el)) : 1); b = r.t; } else r = gen_ref(e->a);
-        Op i = scalar(e->b); bool imm = i.f == F_IMM; i32 iv = (i32)i.im[0];
+        bool nu0 = cc->nonuni; cc->nonuni = false; Op i = scalar(e->b); bool imm = i.f == F_IMM, nu = cc->nonuni; cc->nonuni = nu0; i32 iv = (i32)i.im[0];
         if (b->k == K_ARR) {
             if (imm && (iv < 0 || iv >= b->count)) err(e->at, 3504, "array index out of bounds");
             Type *el = b; int sub = 1; r.t = b->el;
-            if (r.k == R_OBJ) { el = b->el; while (el->k == K_ARR) { sub *= el->count; el = el->el; } if (!imm) err(e->at, 3512, "sampler and texture array index must be a literal expression"); r.slot += iv * sub; return r; }
+            if (r.k == R_OBJ) { el = b->el; while (el->k == K_ARR) { sub *= el->count; el = el->el; } if (!imm && sm51()) { add_dyn(&r, i, sub); r.nu |= nu; return r; } if (!imm) err(e->at, 3512, "sampler and texture array index must be a literal expression"); r.slot += iv * sub; return r; }
             if (r.k == R_BUF && r.v->shared && b == r.v->t) { r.addr = pick(OP(MOV, 1, plain(i, 1)), 0); return r; }
             int st = r.k == R_CB ? (cb_size(b->el) + 15) & ~15 : r.k == R_BUF ? comps(b->el) * 4 : slots_of(b->el);
             if (imm) { if (r.k == R_CB || r.k == R_BUF) r.off += iv * st; else if (r.k == R_VAL) { r.val.t = b->el; r.val.o += iv * st; r.val.n = st; } else r.slot += iv * st; return r; }
@@ -1308,7 +1410,7 @@ static Ref gen_ref(Expr *e) {
 // ======== biểu thức -> lệnh ========
 static bool has_fx(const Expr *e) {
     if (!e) return false;
-    if (e->k == E_ASSIGN || e->k == E_INCDEC || e->k == E_CALL) return true;
+    if (e->k == E_ASSIGN || e->k == E_INCDEC || e->k == E_CALL || e->stat) return true;
     if (has_fx(e->a) || has_fx(e->b) || has_fx(e->c)) return true;
     for (int i = 0; i < e->n; i++) if (has_fx(e->arg[i])) return true;
     return false;
@@ -1365,8 +1467,10 @@ static Op binop(u32 op, int n, Op a, Op b, int base) {
     case '-': return f ? add(n, a, fneg(b)) : iadd(n, a, OP(INEG, n, b));
     case '*': return f ? mul(n, a, b) : imul(n, a, b);
     case '/': case '%': {
+        if (f && op == '/' && a.f != F_IMM && !(cc->flags & 1u << 13) && same_reg(&a, &b)) { bool eq = true; for (int k = 0; k < n; k++) if (a.sw[k] != b.sw[k]) eq = false; if (eq) return immf(1); } // fxc rút x/x thành 1 khi không đòi đúng IEEE
         if (f) { if (op == '/') return b.f == F_IMM && b.im[0] && b.im[1] && b.im[2] && b.im[3] ? mul(n, a, OP(DIV, n, immf(1), b)) : OP(DIV, n, a, b); Op q = OP(ROUND_Z, n, OP(DIV, n, a, b)); return mad(n, fneg(q), b, a); }
         if (cc->major < 4 && !(a.f == F_IMM && b.f == F_IMM) && !(u && b.f == F_IMM && isu(b, b.im[0]) && b.im[0] && !(b.im[0] & (b.im[0] - 1)) && op == '/')) { Op t = OP(FTOI, n, mul(n, OP(DIV, n, OP(ITOF, n, a), OP(ITOF, n, b)), immf(1.0000005f))); return op == '/' ? t : iadd(n, a, OP(INEG, n, imul(n, t, b))); } // SM3 chỉ có số thực; nhích lên một chút để thương nguyên không bị hụt
+        if (b.f == F_IMM) for (int k = 0; k < n; k++) if (!b.im[k]) err(cc->where, 4010, "integer divide by zero");
         Op q, r; if (u) { udivmod(n, a, b, op == '/' ? &q : NULL, op == '%' ? &r : NULL); return op == '/' ? q : r; }
         Op ua = OP(IMAX, n, a, OP(INEG, n, a)), ub = OP(IMAX, n, b, OP(INEG, n, b)); udivmod(n, ua, ub, op == '/' ? &q : NULL, op == '%' ? &r : NULL);
         Op sg = OP(ILT, n, op == '/' ? OP(XOR, n, a, b) : a, immu(0)), x = op == '/' ? q : r; return OP(MOVC, n, sg, OP(INEG, n, x), x);
@@ -1463,7 +1567,7 @@ static void sincos_(int n, Op x, Op *s, Op *c) {
     if (x.f == F_IMM) { Op a = x, b = x; for (int k = 0; k < 4; k++) { a.im[k] = fu(sinf(uf(x.im[k]))); b.im[k] = fu(cosf(uf(x.im[k]))); } if (s) *s = a; if (c) *c = b; return; }
     Ins *i; int t = slots_new(1, n, false), u = slots_new(1, n, false); i = emit(SINCOS, 2, 1); i->d[0] = s ? dmask(opn(F_TEMP, t), (1 << n) - 1) : opn(F_NULL, 0); i->d[1] = c ? dmask(opn(F_TEMP, u), (1 << n) - 1) : opn(F_NULL, 0); i->s[0] = x; if (s) *s = tmp(t, n); if (c) *c = tmp(u, n);
 }
-static Op deriv(int n, bool y, int fine, Op a) { if (a.f == F_IMM) return immf(0); a = OP(cc->major < 5 ? (y ? DERIV_RTY : DERIV_RTX) : (y ? DERIV_YC : DERIV_XC) + fine, n, a); return a; }
+static Op deriv(int n, bool y, int fine, Op a) { if (cc->kind != SH_PS) err_hr(E_NOTIMPL_, cc->where, 4532, "gradient instructions are only allowed in pixel shaders"); if (a.f == F_IMM) return immf(0); a = OP(cc->major < 5 ? (y ? DERIV_RTY : DERIV_RTX) : (y ? DERIV_YC : DERIV_XC) + fine, n, a); return a; }
 static Op pow_(int n, Op x, Op y) {
     if (y.f == F_IMM && y.im[0] == y.im[1] && y.im[0] == y.im[2] && y.im[0] == y.im[3]) { float p = uf(y.im[0]); if (p == 1) return x; if (p == 2) return mul(n, x, x); if (p == 3) return mul(n, mul(n, x, x), x); if (p == 4) { Op q = mul(n, x, x); return mul(n, q, q); } if (p == 5) { Op q = mul(n, x, x); return mul(n, mul(n, q, q), x); } if (p == 0.5f) return OP(SQRT, n, x); }
     return OP(EXP, n, mul(n, OP(LOG, n, x), y));
@@ -1544,11 +1648,19 @@ static Val intrin(Expr *e) {
     }
     if (id == I_mul) return gen_mul(e);
     if (id == I_GetRenderTargetSampleCount) { int t = slots_new(1, 1, false); Ins *i = emit(SAMPLE_INFO, 1, 1); i->ctl = 1 << 11; i->d[0] = dmask(opn(F_TEMP, t), 1); i->s[0] = opn(F_SPEC, 14); return vone(e->t, tmp(t, 1)); }
-    int na = id == I_sincos ? 1 : id == I_modf || id == I_frexp ? 1 : e->n; for (int i = 0; i < na; i++) { a[i] = gen(e->arg[i]); if (i + 1 < na && has_fx(e->arg[i + 1])) a[i] = freeze(a[i]); }
+    if (id == I_abort) return (Val){ .t = &t_void };
+    if (id == I_GetRenderTargetSamplePosition) { Op k = scalar(e->arg[0]); int t = slots_new(1, 2, false); Ins *i = emit(SAMPLE_POS, 1, 2); i->d[0] = dmask(opn(F_TEMP, t), 3); i->s[0] = opn(F_SPEC, 14); i->s[1] = k; return vone(e->t, tmp(t, 2)); }
+    int na = id == I_sincos || (id == I_asuint && e->n > 1) ? 1 : id == I_modf || id == I_frexp ? 1 : e->n; for (int i = 0; i < na; i++) { a[i] = gen(e->arg[i]); if (i + 1 < na && has_fx(e->arg[i + 1])) a[i] = freeze(a[i]); }
     cc->where = e->at; Op x = a[0].o[0], y = na > 1 ? a[1].o[0] : x, z = na > 2 ? a[2].o[0] : x; int n = a[0].t->c;
     switch (id) {
     case I_all: case I_any: { Val v = vconv(a[0], tbase(a[0].t, B_BOOL)); Op s[16]; u8 b[16]; int k = scalars(v, s, b); Op r = s[0]; for (int i = 1; i < k; i++) r = OP(id == I_all ? AND : OR, 1, r, s[i]); return vone(e->t, pick(r, 0)); }
-    case I_asfloat: case I_asint: case I_asuint: { Val v = a[0]; if (v.t->base == B_BOOL) v = vconv(v, tbase(v.t, B_INT)); for (int i = 0; i < v.n; i++) v.o[i] = plain(v.o[i], lanes(&v, i)); v.t = e->t; return v; }
+    case I_CheckAccessFullyMapped: return vone(e->t, OP(FULLY_MAPPED, 1, x)); case I_NonUniformResourceIndex: cc->nonuni = true; return a[0];
+    case I_msad4: { // bốn cửa sổ lệch nhau một byte trên 8 byte của nguồn
+        y = plain(y, 2); Op s[4] = { pick(y, 0) }; for (u32 k = 1; k < 4; k++) s[k] = OP(OR, 1, OP(USHR, 1, pick(y, 0), immu(8 * k)), OP(ISHL, 1, pick(y, 1), immu(32 - 8 * k)));
+        return vone(e->t, OP(MSAD, 4, pick(plain(x, 1), 0), gather(s, 4), plain(z, 4)));
+    }
+    case I_fma: return vone(e->t, OP(D_FMA, 2, x, y, z)); case I_asdouble: { Op s[2] = { pick(plain(x, 1), 0), pick(plain(y, 1), 0) }; return vone(e->t, gather(s, 2)); }
+    case I_asfloat: case I_asint: case I_asuint: { if (e->n > 1) { x = OP(MOV, 2, x); to_ref(e->arg[1], pick(x, 0), B_UINT); to_ref(e->arg[2], pick(x, 1), B_UINT); return (Val){ .t = &t_void }; } Val v = a[0]; if (v.t->base == B_BOOL) v = vconv(v, tbase(v.t, B_INT)); for (int i = 0; i < v.n; i++) v.o[i] = plain(v.o[i], lanes(&v, i)); v.t = e->t; return v; }
     case I_f16tof32: case I_f32tof16: return vone(e->t, OP(id == I_f16tof32 ? F16TOF32 : F32TOF16, n, x));
     case I_clip: { Op s[16]; u8 b[16]; int k = scalars(a[0], s, b); Op r = OP(LT, 1, s[0], immf(0)); for (int i = 1; i < k; i++) r = OP(OR, 1, r, OP(LT, 1, s[i], immf(0))); if (!(r.f == F_IMM && !r.im[0])) { Ins *i = emit(DISCARD, 0, 1); i->ctl = NZ_BIT; i->s[0] = pick(r, 0); } return (Val){ .t = &t_void }; }
     case I_cross: { static const u8 p[] = { 1, 2, 0 }, q[] = { 2, 0, 1 }; return vone(e->t, mad(3, swiz(x, p, 3), swiz(y, q, 3), fneg(mul(3, swiz(x, q, 3), swiz(y, p, 3))))); }
@@ -1569,23 +1681,36 @@ static Val intrin(Expr *e) {
     }
     err(e->at, 3004, "intrinsic '%s' is not supported", intr[id].n);
 }
-static void emit_vertex(Var *stream, Val v); static void cut_strip(Var *stream);
-static Val method(Expr *e) {
+static void emit_vertex(Var *stream, Val v); static void cut_strip(Var *stream); static Val method_(Expr *e);
+static Val method(Expr *e) { // đổi lệnh đọc cuối cùng thành bản có phản hồi khi chương trình hỏi trạng thái
+    Op cl = immf(0); if (e->clamp) { cl = scalar(e->clamp); if (cl.f != F_IMM) cl = pick(OP(MOV, 1, cl), 0); }
+    Val v = method_(e); if (!e->stat && !e->clamp) return v;
+    static const u8 to[][2] = { { SAMPLE, FB_SAMPLE }, { SAMPLE_B, FB_SAMPLE_B }, { SAMPLE_D, FB_SAMPLE_D }, { SAMPLE_C, FB_SAMPLE_C }, { SAMPLE_L, FB_SAMPLE_L }, { SAMPLE_C_LZ, FB_SAMPLE_C_LZ }, { GATHER4, FB_GATHER4 }, { GATHER4_C, FB_GATHER4 + 1 }, { GATHER4_PO, FB_GATHER4 + 2 }, { GATHER4_PO_C, FB_GATHER4 + 3 },
+        { LD, FB_LD }, { LD_MS, FB_LD_MS }, { LD_UAV_TYPED, FB_LD_UAV }, { LD_RAW, FB_LD_RAW }, { LD_STRUCTURED, FB_LD_STRUCT } };
+    for (int i = cc->ni; i-- > 0; ) for (size_t k = 0; k < COUNT(to); k++) if (cc->ins[i].op == to[k][0]) {
+        Ins *x = &cc->ins[i]; x->op = to[k][1]; x->nd = 2; x->d[1] = opn(F_NULL, 0); if (x->op >= FB_SAMPLE && x->op <= FB_SAMPLE_C) x->s[x->ns++] = cl;
+        if (e->stat) { int t = slots_new(1, 1, false); x->d[1] = dmask(opn(F_TEMP, t), 1); to_ref(e->stat, tmp(t, 1), B_UINT); }
+        return v;
+    }
+    return v;
+}
+static Val method_(Expr *e) {
     int id = e->op; Expr **a = e->arg; Ref r = gen_ref(e->a); Var *v = r.v; if (r.k != R_OBJ) err(e->at, 3000, "invalid object");
     Type *t = e->a->t; int ob = t->ob, cn = coord_n(t); Val none = { .t = &t_void }; Op x[3];
     if (id == M_Append && ob >= O_POINTS && ob <= O_TRIS) { emit_vertex(v, gen(a[0])); return none; }
     if (id == M_RestartStrip) { cut_strip(v); return none; }
     use_res(v);
     if (id <= M_CalculateLevelOfDetailUnclamped) {
-        Ref s = gen_ref(a[0]); Op uv = OP(MOV, a[1]->t->c, gen(a[1]).o[0]); cc->where = e->at;
-        if (id >= M_CalculateLevelOfDetail) { use_res(s.v); int q = slots_new(1, 2, false); Ins *i = emit(LOD, 1, 3); i->d[0] = dmask(opn(F_TEMP, q), 3); i->s[0] = uv; i->s[1] = opn(F_RES, v->rid); i->s[1].j = r.slot; i->s[2] = opn(F_SAMP, s.v->rid); i->s[2].j = s.slot; return vone(e->t, pick(tmp(q, 2), id != M_CalculateLevelOfDetail)); }
+        Ref s = gen_ref(a[0]); Op uv = OP(MOV, a[1]->t->c, gen(a[1]).o[0]); cc->where = e->at; int from = cc->ni;
+        #define DYN(x) ({ Val v_ = (x); res_dyn(from, &r); res_dyn(from, &s); v_; })
+        if (id >= M_CalculateLevelOfDetail) { use_res(s.v); int q = slots_new(1, 2, false); Ins *i = emit(LOD, 1, 3); i->d[0] = dmask(opn(F_TEMP, q), 3); i->s[0] = uv; i->s[1] = opn(F_RES, v->rid); i->s[1].j = r.slot; i->s[2] = opn(F_SAMP, s.v->rid); i->s[2].j = s.slot; return DYN(vone(e->t, pick(tmp(q, 2), id != M_CalculateLevelOfDetail))); }
         int op = SAMPLE, k = 2, nx = 0, comp = 0; bool g = id >= M_Gather;
         if (id == M_SampleLevel) op = SAMPLE_L; else if (id == M_SampleBias) op = SAMPLE_B; else if (id == M_SampleGrad) op = SAMPLE_D; else if (id == M_SampleCmp) op = SAMPLE_C; else if (id == M_SampleCmpLevelZero) op = SAMPLE_C_LZ; else if (id >= M_GatherCmp) { op = GATHER4_C; comp = id > M_GatherCmp ? id - M_GatherCmpRed : 0; } else if (g) { op = GATHER4; comp = id > M_Gather ? id - M_GatherRed : 0; }
         if (op == SAMPLE_D) { x[0] = gen(a[2]).o[0]; x[1] = gen(a[3]).o[0]; nx = 2; k = 4; } else if (op != SAMPLE && op != GATHER4) { x[0] = scalar(a[2]); nx = 1; k = 3; }
-        if (op == SAMPLE && cc->kind != SH_PS) { if (cc->kind == SH_CS || cc->kind == SH_VS) err(e->at, 3570, "gradient instructions are only allowed in pixel shaders; use SampleLevel or SampleGrad"); op = SAMPLE_L; x[0] = immf(0); nx = 1; }
-        if (g && e->n >= k + 4) { Op o[4]; for (int q = 0; q < 4; q++) { Op of = gen(a[k + q]).o[0]; o[q] = pick(sample(op, v, r.slot, s.v, s.slot, uv, nx, x, e->t, &of, comp).o[0], 3); } return vone(e->t, gather(o, 4)); }
+        if (op == SAMPLE && cc->kind != SH_PS) { if (cc->kind == SH_CS || cc->kind == SH_VS) err_hr(E_NOTIMPL_, e->at, 4532, "gradient instructions are only allowed in pixel shaders; use SampleLevel or SampleGrad"); op = SAMPLE_L; x[0] = immf(0); nx = 1; }
+        if (g && e->n >= k + 4) { Op o[4]; for (int q = 0; q < 4; q++) { Op of = gen(a[k + q]).o[0]; o[q] = pick(sample(op, v, r.slot, s.v, s.slot, uv, nx, x, e->t, &of, comp).o[0], 3); } return DYN(vone(e->t, gather(o, 4))); }
         Op of = immu(0); bool hof = e->n > k && offset_n(t); if (hof) { of = fill(gen(a[k]).o[0], offset_n(t)); if (of.f == F_IMM) for (int q = offset_n(t); q < 4; q++) of.im[q] = 0; }
-        return sample(op, v, r.slot, s.v, s.slot, uv, nx, x, e->t, hof ? &of : NULL, comp);
+        return DYN(sample(op, v, r.slot, s.v, s.slot, uv, nx, x, e->t, hof ? &of : NULL, comp));
     }
     if (id == M_GetDimensions) {
         if (ob == O_STRUCT || ob == O_BYTE || ob == O_BUFFER || ob == O_APPEND || ob == O_CONSUME) { int q = slots_new(1, 1, false); Ins *i = emit(BUFINFO, 1, 1); i->d[0] = dmask(opn(F_TEMP, q), 1); r.k = R_OBJ; i->s[0] = buf_op(&r); to_ref(a[0], tmp(q, 1), B_UINT); if (e->n > 1) to_ref(a[1], immu((u32)comps(t->el) * 4), B_UINT); return none; }
@@ -1611,7 +1736,7 @@ static Val method(Expr *e) {
     }
     if (id == M_Load) { r.k = R_BUF; r.t = e->t; r.addr = pick(OP(MOV, 1, plain(scalar(a[0]), 1)), 0); return load(r); }
     if (id == M_Append || id == M_Consume || id == M_IncrementCounter || id == M_DecrementCounter) {
-        v->counter = true; Val w = { 0 }; if (id == M_Append) w = gen(a[0]); bool al_ = id == M_Append || id == M_IncrementCounter; int q = slots_new(1, 1, false); r.k = R_OBJ; Op u = buf_op(&r); Ins *i = emit(al_ ? IMM_ATOMIC_ALLOC : IMM_ATOMIC_CONSUME, 2, 0); i->d[0] = dmask(opn(F_TEMP, q), 1); i->d[1] = u;
+        v->counter = true; Val w = { 0 }; if (id >= M_IncrementCounter) { v->cdir |= id == M_IncrementCounter ? 1 : 2; if (v->cdir == 3) err(e->at, 4711, "'%s': the counter of a UAV cannot be both incremented and decremented", v->name); } if (id == M_Append) w = gen(a[0]); bool al_ = id == M_Append || id == M_IncrementCounter; int q = slots_new(1, 1, false); r.k = R_OBJ; Op u = buf_op(&r); Ins *i = emit(al_ ? IMM_ATOMIC_ALLOC : IMM_ATOMIC_CONSUME, 2, 0); i->d[0] = dmask(opn(F_TEMP, q), 1); i->d[1] = u;
         if (id >= M_IncrementCounter) return vone(e->t, tmp(q, 1));
         r.k = R_BUF; r.addr = tmp(q, 1); r.t = t->el; r.off = 0; if (id == M_Consume) return load(r); store(r, w); return none;
     }
@@ -1619,7 +1744,7 @@ static Val method(Expr *e) {
 }
 
 // ======== câu lệnh, inline hàm ========
-typedef struct { Func *f; int *rmap, *pmap[64], *smap[4]; Var *stream[4]; int ns; bool pcf; } Entry;
+typedef struct { Func *f; int *rmap, *pmap[64], *omap[64], *smap[4]; Var *stream[4]; int ns; bool pcf; } Entry;
 static __thread Entry en;
 static void entry_return(const Val *v);
 static int rflow(const Stmt *s) { // bit 0: có thể return, bit 1: chắc chắn return (tính cả các câu sau nó)
@@ -1650,6 +1775,7 @@ static void forget_expr(const Expr *e) { // mọi biến mà e có thể ghi
     if (e->k == E_ASSIGN || e->k == E_INCDEC) forget_var(root_var(e->a));
     if (e->k == E_CALL) for (int i = 0; i < cc->ng; i++) if (cc->glob[i]->is_static && !cc->glob[i]->is_const) forget_var(cc->glob[i]);
     if (e->k == E_CALL || e->k == E_INTRIN || e->k == E_METHOD) for (int i = 0; i < e->n; i++) if (e->arg[i] && e->arg[i]->t->k != K_OBJ && (e->k != E_CALL || e->fn->p[i]->out)) forget_var(root_var(e->arg[i]));
+    if (e->stat) forget_var(root_var(e->stat));
     forget_expr(e->a); forget_expr(e->b); forget_expr(e->c); for (int i = 0; i < e->n; i++) forget_expr(e->arg[i]);
 }
 static void forget_stmt(const Stmt *s) { for (; s; s = s->next) { forget_expr(s->e); forget_expr(s->step); forget_stmt(s->init); forget_stmt(s->a); forget_stmt(s->b); } }
@@ -1746,7 +1872,7 @@ static int gen_list(Stmt *s) {
         case S_IF: { bool tail = cc->inl && !cc->inl->wrap && ((rflow(s->a) | rflow(s->b)) & 1) && s->next; c = gen_if(s, s->next, tail); if (tail) return c; break; }
         case S_FOR: case S_WHILE: case S_DO: c = gen_loop(s); break;
         case S_SWITCH: c = gen_switch(s); break;
-        case S_DISCARD: { if (cc->kind != SH_PS) err(s->at, 3570, "discard is only allowed in pixel shaders"); Ins *i = emit(DISCARD, 0, 1); i->ctl = NZ_BIT; i->s[0] = immu(~0u); break; }
+        case S_DISCARD: if (cc->kind != SH_PS) err_hr(E_NOTIMPL_, s->at, 4532, "discard is only allowed in pixel shaders"); { Ins *i = emit(DISCARD, 0, 1); i->ctl = NZ_BIT; i->s[0] = immu(~0u); break; }
         case S_CASE: break;
         case S_BREAK: { Frame *f = cc->frame; if (!f) return 1; if ((f->k == 2 || f->k == 4) && cc->blk == f->blk) { f->broken = true; return 1; } f->dyn_break = true; emit(BREAK, 0, 0); return 1; }
         case S_CONTINUE: {
@@ -1773,7 +1899,7 @@ static int gen_list(Stmt *s) {
 static bool loop_ret(const Stmt *s) { for (; s; s = s->next) { if (s->k == S_FOR || s->k == S_WHILE || s->k == S_DO || s->k == S_SWITCH) { if (rflow(s->a) & 1) return true; } else if (loop_ret(s->a) || loop_ret(s->b)) return true; } return false; }
 static Val call(Expr *e) {
     Func *f = e->fn; if (!f->body) err(e->at, 3521, "function '%s' is missing its implementation", f->name);
-    if (f->active) err(e->at, 3500, "'%s': recursive functions not allowed", f->name);
+    if (f->active) err_hr(E_NOTIMPL_, e->at, 3500, "'%s': recursive functions not allowed", f->name);
     if (++cc->nest > 200) err(e->at, 3500, "function calls nested too deeply");
     Val *a = al(sizeof(Val) * (size_t)(f->n + 1)); Ref *o = al(sizeof(Ref) * (size_t)(f->n + 1));
     for (int i = 0; i < f->n; i++) {
@@ -1796,7 +1922,7 @@ static Val call(Expr *e) {
 }
 
 // ======== vào ra của tầng shader ========
-static const struct { const char *n; int sys; } sysn[] = { { "SV_Position", 1 }, { "SV_ClipDistance", 2 }, { "SV_CullDistance", 3 }, { "SV_RenderTargetArrayIndex", 4 }, { "SV_ViewportArrayIndex", 5 }, { "SV_VertexID", 6 }, { "SV_PrimitiveID", 7 }, { "SV_InstanceID", 8 }, { "SV_IsFrontFace", 9 }, { "SV_SampleIndex", 10 }, { "SV_TessFactor", 11 }, { "SV_InsideTessFactor", 12 }, { "SV_Target", 64 }, { "SV_Depth", 65 }, { "SV_Coverage", 66 }, { "SV_DepthGreaterEqual", 67 }, { "SV_DepthLessEqual", 68 },
+static const struct { const char *n; int sys; } sysn[] = { { "SV_Position", 1 }, { "SV_ClipDistance", 2 }, { "SV_CullDistance", 3 }, { "SV_RenderTargetArrayIndex", 4 }, { "SV_ViewportArrayIndex", 5 }, { "SV_VertexID", 6 }, { "SV_PrimitiveID", 7 }, { "SV_InstanceID", 8 }, { "SV_IsFrontFace", 9 }, { "SV_SampleIndex", 10 }, { "SV_TessFactor", 11 }, { "SV_InsideTessFactor", 12 }, { "SV_Target", 64 }, { "SV_Depth", 65 }, { "SV_Coverage", 66 }, { "SV_DepthGreaterEqual", 67 }, { "SV_DepthLessEqual", 68 }, { "SV_StencilRef", 69 }, { "SV_InnerCoverage", 70 },
     { "SV_DispatchThreadID", 132 }, { "SV_GroupID", 133 }, { "SV_GroupThreadID", 134 }, { "SV_GroupIndex", 136 }, { "SV_GSInstanceID", 137 }, { "SV_OutputControlPointID", 122 }, { "SV_DomainLocation", 128 } }; // trên 100: thanh ghi riêng, số trừ 100 là loại toán hạng
 static bool ieq(const char *a, const char *b, size_t n) { for (size_t i = 0; i < n; i++) if (tolower((u8)a[i]) != tolower((u8)b[i])) return false; return true; }
 static int imode(int f, bool integer) { if (f & IN_CONST) return 1; if (f & IN_NOPERSP) return f & IN_SAMPLE ? 7 : f & IN_CENTROID ? 5 : 4; if (f & IN_SAMPLE) return 6; if (f & IN_CENTROID) return 3; return integer && !(f & IN_LINEAR) ? 1 : 2; }
@@ -1820,8 +1946,9 @@ static int sig_add(int dir, const char *sem, int idx, const Type *t, int interp,
     if (cc->compat && !s.sys) { if (dir == IO_OUT && cc->kind != SH_PS && k == 8 && ieq(sem, "POSITION", 8) && !s.idx) s.sys = 1, s.name = "SV_Position"; if (dir == IO_OUT && cc->kind == SH_PS && k == 5 && ieq(sem, "COLOR", 5)) s.sys = 64, s.name = "SV_Target"; if (dir == IO_OUT && cc->kind == SH_PS && k == 5 && ieq(sem, "DEPTH", 5)) s.sys = 65, s.name = "SV_Depth"; }
     if (s.sys == 11 || s.sys == 12) { const char *d = cc->domain ? cc->domain : ""; s.sys += d[0] == 't' ? 2 : d[0] == 'i' ? 4 : 0; if (d[0] == 'i') s.sys = s.idx ? 15 : 16; }
     if (cc->kind == SH_VS && dir == IO_IN && s.sys != 6 && s.sys != 8) s.sys = 0;
+    if (dir == IO_OUT && cc->kind == SH_PS && s.sys == 64 && s.idx > 7) err(cc->where, 4502, "invalid ps output semantic '%s'", sem);
     if (dir == IO_OUT && cc->kind == SH_PS && s.sys < 64) err(cc->where, 4502, "invalid ps output semantic '%s'", sem);
-    if (s.sys > 100) { if (dir != IO_IN) err(cc->where, 4502, "invalid output semantic '%s'", sem); s.spec = s.sys - 100; s.sys = 0; } else if (dir == IO_OUT && s.sys >= 65) s.spec = s.sys == 65 ? 12 : s.sys == 66 ? 15 : s.sys == 67 ? 38 : 39; else if (dir == IO_IN && s.sys == 66) s.spec = 35;
+    if (s.sys > 100) { if (dir != IO_IN) err(cc->where, 4502, "invalid output semantic '%s'", sem); s.spec = s.sys - 100; s.sys = 0; } else if (dir == IO_OUT && s.sys >= 65) s.spec = s.sys == 65 ? 12 : s.sys == 66 ? 15 : s.sys == 67 ? 38 : s.sys == 68 ? 39 : 41; else if (dir == IO_IN && s.sys == 66) s.spec = 35; else if (dir == IO_IN && s.sys == 70) s.spec = 42;
     else if (dir == IO_IN && s.sys == 7 && (cc->kind == SH_GS || cc->kind == SH_HS || cc->kind == SH_DS)) s.spec = 11;
     if (cc->kind == SH_CS && dir == IO_IN && s.spec < 0) err(cc->where, 4502, "invalid cs input semantic '%s'", sem);
     s.interp = (u8)(s.sys == 1 ? (cc->kind == SH_PS && interp & (IN_CENTROID | IN_SAMPLE) ? imode(interp | IN_NOPERSP, false) : 4) : s.sys >= 4 && s.sys <= 10 ? 1 : imode(interp, t->base != B_FLOAT));
@@ -1860,7 +1987,7 @@ static void sig_pack(Sig *s, int n, int mode) { // 0: mỗi phần tử một th
 static Val in_val(Type *t, const int *map, int *at, int vertex, bool sub, int dir) {
     if (t->k == K_NUM) {
         bool col = t->sh == 2 && !t->rowm; Val v = vnew(t, t->sh == 2 ? (col ? t->c : t->r) : 1); v.col = col; int m = col ? t->r : t->c;
-        for (int i = 0; i < v.n; i++) { int q = map[(*at)++]; Sig *s = dir == IO_IN ? &cc->in[q] : dir == IO_OUT ? &cc->out[q] : &cc->pc[q]; Op o = opn(s->spec >= 0 ? F_SPEC : F_IN, s->spec >= 0 ? s->spec : q); o.j = vertex; o.vrelc = dir; for (int k = 0; k < 4; k++) o.sw[k] = (u8)(s->start + (k < m ? k : m - 1)); if (s->spec == 36 || s->spec == 11 || s->spec == 37 || s->spec == 22 || s->spec == 35) o = pick(o, 0); v.o[i] = t->base == B_BOOL && s->sys != 9 ? OP(INE, m, o, immu(0)) : o; }
+        for (int i = 0; i < v.n; i++) { int q = map[(*at)++]; Sig *s = dir == IO_IN ? &cc->in[q] : dir == IO_OUT ? &cc->out[q] : &cc->pc[q]; Op o = opn(s->spec >= 0 ? F_SPEC : F_IN, s->spec >= 0 ? s->spec : q); o.j = vertex; o.vrelc = dir; for (int k = 0; k < 4; k++) o.sw[k] = (u8)(s->start + (k < m ? k : m - 1)); if (s->spec == 36 || s->spec == 11 || s->spec == 37 || s->spec == 22 || s->spec == 35 || s->spec == 42) o = pick(o, 0); v.o[i] = t->base == B_BOOL && s->sys != 9 ? OP(INE, m, o, immu(0)) : o; }
         return sub ? turn(v, false) : v;
     }
     Val v = vnew(t, slots_of(t)); int k = 0, n = t->k == K_ARR ? t->count : t->nf; for (int i = 0; i < n; i++) { Val x = in_val(t->k == K_ARR ? t->el : t->f[i].t, map, at, vertex, true, dir); memcpy(v.o + k, x.o, sizeof(Op) * (size_t)x.n); k += x.n; } return v;
@@ -1876,7 +2003,7 @@ static void out_put(Type *t, const int *map, int *at, const Val *v, int *slot, i
 static void entry_return(const Val *v) {
     int dir = en.pcf ? IO_PCOUT : IO_OUT;
     if (en.rmap && v->t->k != K_VOID) { int at = 0, sl = 0; out_put(en.f->ret, en.rmap, &at, v, &sl, dir); }
-    for (int i = 0; i < en.f->n; i++) if (en.pmap[i] && en.f->p[i]->out) { Var *p = en.f->p[i]; Val x = load((Ref){ .k = R_SLOT, .t = p->t, .slot = p->slot, .rel = -1 }); int at = 0, sl = 0; out_put(p->t, en.pmap[i], &at, &x, &sl, dir); }
+    for (int i = 0; i < en.f->n; i++) if (en.pmap[i] && en.f->p[i]->out) { Var *p = en.f->p[i]; Val x = load((Ref){ .k = R_SLOT, .t = p->t, .slot = p->slot, .rel = -1, .col = p->col }); int at = 0, sl = 0; x = turn(x, false); out_put(p->t, en.omap[i] ? en.omap[i] : en.pmap[i], &at, &x, &sl, dir); }
     emit(RET, 0, 0);
 }
 static int stream_of(Var *v) { while (v->alias) v = root_var(v->alias); for (int i = 0; i < en.ns; i++) if (en.stream[i] == v) return i; err(cc->where, 3000, "invalid stream object"); }
@@ -1897,16 +2024,17 @@ static void gen_entry(Func *f, bool pcf) {
         if (p->t->k == K_OBJ) { if (p->t->ob >= O_POINTS && p->t->ob <= O_TRIS && cc->kind == SH_GS) { if (en.ns >= 4) err(p->at, 4502, "too many streams"); en.stream[en.ns] = p; en.smap[en.ns] = al(4 * 1024); io_walk(p->t->el, NULL, &k, 0, IO_OUT, en.ns, en.smap[en.ns], &n); cc->gs_top = p->t->ob == O_POINTS ? 1 : p->t->ob == O_LINES ? 3 : 5; en.ns++; continue; } if ((hs || ds) && (p->t->ob == O_INPATCH || p->t->ob == O_OUTPATCH)) { en.pmap[i] = al(4 * 1024); if (hs && p->t->ob == O_OUTPATCH) { en.pmap[i] = hs_map; continue; } cc->icps = (u32)p->t->count; if (pcf && cc->nin) { static __thread int *im; (void)im; } io_walk(p->t->el, NULL, &k, 0, IO_IN, 0, en.pmap[i], &n); continue; } err(p->at, 3502, "'%s': this object cannot be an entry point parameter", p->name); }
         en.pmap[i] = al(4 * 1024); if (p->is_static) { en.pmap[i] = NULL; if (p->counter) continue; if (!p->cb) cb_add(globals_cb(), p, -1); continue; } // uniform ở hàm chính
         Type *t = p->t; if (cc->kind == SH_GS && t->k == K_ARR && p->prim) { cc->gs_prim = (u32)p->prim; cc->icps = (u32)t->count; t = t->el; } else if (cc->kind == SH_GS && t->k == K_ARR) { cc->gs_prim = t->count == 1 ? 1 : t->count == 2 ? 2 : t->count == 3 ? 3 : t->count == 4 ? 6 : 7; cc->icps = (u32)t->count; t = t->el; }
-        if (p->in && p->out) { io_walk(t, p->sem, &k, p->interp, IO_IN, 0, en.pmap[i], &n); int *o = al(4 * 1024); n = k = 0; io_walk(t, p->sem, &k, p->interp, IO_OUT, 0, o, &n); p->rid = -2; en.pmap[i + 0] = o; int *m2 = al(4 * 1024); n = k = 0; (void)m2; err(p->at, 4502, "inout parameters on entry points are not supported"); }
+        if (p->in && p->out) { io_walk(t, p->sem, &k, p->interp, PCDIR(p), 0, en.pmap[i], &n); en.omap[i] = al(4 * 1024); n = k = 0; io_walk(t, p->sem, &k, p->interp, pcf ? IO_PCOUT : IO_OUT, 0, en.omap[i], &n); continue; }
         io_walk(t, p->sem, &k, p->interp, p->out ? (pcf ? IO_PCOUT : IO_OUT) : PCDIR(p), 0, en.pmap[i], &n);
     }
+    if (ps && !pcf && cc->major >= 5) for (int i = 0; i < cc->nout; i++) if (cc->out[i].spec == 38 || cc->out[i].spec == 39) for (int k = 0; k < cc->nin; k++) if (cc->in[k].sys == 1 && cc->in[k].interp != 5 && cc->in[k].interp != 7) err(f->at, 4571, "conservative depth needs SV_Position declared linear noperspective centroid or sample");
     if (hs || ds) sig_pack(cc->pc, cc->npc, 1);
     if (!pcf) sig_pack(cc->in, cc->nin, cc->kind == SH_VS || cc->major < 4 ? 0 : 1), sig_pack(cc->out, cc->nout, ps ? 2 : cc->major < 4 ? 0 : 1);
     statics();
     for (int i = 0; i < f->n; i++) if (f->p[i]->counter) { Var *p = f->p[i]; Val v = gen(p->init); var_slots(p, v.col); store((Ref){ .k = R_SLOT, .t = p->t, .slot = p->slot, .rel = -1, .col = p->col }, v); } // tham số uniform đã cho giá trị (compile vs_3_0 VS(1, true))
     for (int i = 0; i < f->n; i++) {
         Var *p = f->p[i]; if (!en.pmap[i]) continue; cc->where = p->at; if (p->t->k == K_OBJ) { patch_in(p, p->t->el, en.pmap[i], p->t->count, hs && p->t->ob == O_OUTPATCH ? IO_OUT : IO_IN); continue; }
-        if (p->out) { var_slots(p, false); continue; }
+        if (p->out && !p->in) { var_slots(p, false); continue; }
         Val v; if (cc->kind == SH_GS && p->t->k == K_ARR) { int per = slots_of(p->t->el), at; v = vnew(p->t, slots_of(p->t)); for (int k = 0; k < p->t->count; k++) { at = 0; Val x = in_val(p->t->el, en.pmap[i], &at, k, true, IO_IN); memcpy(v.o + k * per, x.o, sizeof(Op) * (size_t)per); } } else { int at = 0; v = in_val(p->t, en.pmap[i], &at, -1, false, PCDIR(p)); }
         var_slots(p, v.col); store((Ref){ .k = R_SLOT, .t = p->t, .slot = p->slot, .rel = -1, .col = p->col }, v);
     }
@@ -1925,12 +2053,14 @@ static Var **res_list(void) { return res_tab; }
 static bool lanewise(int op) { return (op <= AND) || op == DIV || (op >= EQ && op <= GE) || op == IADD || (op >= IEQ && op <= ITOF) || op == LOG || (op >= LT && op <= MAX) || (op >= MOV && op <= NE) || op == NOT || op == OR || (op >= ROUND_NE && op <= RSQ) || op == SQRT || (op >= SINCOS && op <= UGE) || (op >= UMAX && op <= XOR) || (op >= DERIV_RTX && op <= DERIV_RTY) || (op >= DERIV_XC && op <= DERIV_YF) || (op >= RCP && op <= F16TOF32) || (op >= COUNTBITS && op <= BFREV) || op == EVAL_CENTROID; }
 static bool float_src(int op, int k) { return op == ADD || op == DIV || (op >= DP2 && op <= DP2 + 2) || (op >= EQ && op <= GE) || (op >= LOG && op <= MAX && op != LOOP) || op == MOV || (op == MOVC && k) || op == MUL || op == NE || (op >= ROUND_NE && op <= RSQ) || op == SQRT || op == SINCOS || (op >= DERIV_RTX && op <= DERIV_RTY) || (op >= DERIV_XC && op <= DERIV_YF) || op == RCP || op == F32TOF16; }
 static bool scalar_src(int op, int k) {
-    switch (op) { case IF_: case BREAKC: case DISCARD: case SWITCH: case CASE: case LD_RAW: case RESINFO: case STORE_RAW: return k == 0; case SAMPLE_L: case SAMPLE_B: case SAMPLE_C: case SAMPLE_C_LZ: case GATHER4_C: return k == 3; case GATHER4_PO_C: return k == 4; case LD_MS: return k == 2; case LD_STRUCTURED: case STORE_STRUCTURED: return k < 2; case SAMPLE_POS: case EVAL_SAMPLE_INDEX: return k == 1; default: return (op >= ATOMIC_AND && op <= 177 && k >= 1) || (op >= IMM_ATOMIC_IADD && op <= 189 && k >= 1); }
+    switch (op) { case IF_: case BREAKC: case DISCARD: case SWITCH: case CASE: case LD_RAW: case RESINFO: case STORE_RAW: return k == 0; case SAMPLE_L: case SAMPLE_B: case SAMPLE_C: case SAMPLE_C_LZ: case GATHER4_C: return k == 3; case GATHER4_PO_C: return k == 4; case LD_MS: return k == 2;
+        case FB_SAMPLE_L: case FB_SAMPLE_C_LZ: case FB_GATHER4 + 1: case FB_SAMPLE: return k == 3; case FB_SAMPLE_B: case FB_SAMPLE_C: return k >= 3; case FB_GATHER4 + 3: return k == 4; case FB_SAMPLE_D: return k == 5; case FB_LD_MS: return k == 2; case FB_LD_RAW: case FULLY_MAPPED: return k == 0; case FB_LD_STRUCT: return k < 2;
+        case LD_STRUCTURED: case STORE_STRUCTURED: return k < 2; case SAMPLE_POS: case EVAL_SAMPLE_INDEX: return k == 1; default: return (op >= ATOMIC_AND && op <= 177 && k >= 1) || (op >= IMM_ATOMIC_IADD && op <= 189 && k >= 1); }
 }
 static int s3_need(const Ins *i, int k);
 static int need_mask(const Ins *i, int k) { // các cột mà lệnh thật sự đọc ở nguồn k
     if (i->op==F_TO_D || i->op==I_TO_D || i->op==U_TO_D) return 1;
-    if ((i->op>=D_ADD && i->op<=D_TO_F) || i->op==D_DIV || i->op==D_TO_I || i->op==D_TO_U) return 3;
+    if ((i->op>=D_ADD && i->op<=D_TO_F) || i->op==D_DIV || i->op==D_FMA || i->op==D_TO_I || i->op==D_TO_U) return 3;
     if (i->op >= 512) return s3_need(i, k);
     if (scalar_src(i->op, k)) return 1;
     if (lanewise(i->op)) return i->nd == 2 ? (i->d[0].f == F_TEMP ? i->d[0].mask : 0) | (i->d[1].f == F_TEMP ? i->d[1].mask : 0) : i->d[0].mask;
@@ -2066,18 +2196,18 @@ static void put_op(Tb *t, const Ra *ra, const Op *o, int dst, bool scalar, int n
     case F_ICB: type = 9; a = (u32)o->j; rel0 = o->rel >= 0; break;
     case F_IN: { Sig *s = o->vrelc == IO_IN ? &cc->in[o->i] : o->vrelc == IO_OUT ? &cc->out[o->i] : &cc->pc[o->i]; type = o->vrelc == IO_PCOUT || o->vrelc == IO_PCIN ? 27 : cc->kind == SH_DS ? 25 : o->vrelc == IO_OUT ? 26 : cc->kind == SH_HS && cc->phase ? 25 : 1; if (o->j >= 0) { dim = 2; a = (u32)o->j; b = (u32)s->reg; } else a = (u32)s->reg; break; }
     case F_OUT: { Sig *s = o->vrelc == IO_OUT ? &cc->out[o->i] : &cc->pc[o->i]; type = 2; a = (u32)s->reg; break; }
-    case F_SPEC: type = (u32)o->i; dim = 0; one = type == 12 || type == 15 || type == 11 || type == 35 || type == 36 || type == 37 || type == 22 || type == 38 || type == 39 || type == 23; break;
-    case F_RES: type = 7; a = (u32)(res_of(o)->reg + o->j); break; case F_UAV: type = 30; a = (u32)(res_of(o)->reg + o->j); zero = dst == 2; break; case F_TGSM: type = 31; a = (u32)res_of(o)->reg; zero = dst == 2; break;
-    case F_SAMP: type = 6; a = (u32)(res_of(o)->reg + o->j); zero = !o->one; scalar = o->one; break; case F_STREAM: type = 16; a = (u32)o->i; zero = true; break;
+    case F_SPEC: type = (u32)o->i; dim = 0; one = type == 12 || type == 15 || type == 11 || type == 35 || type == 36 || type == 37 || type == 22 || type == 38 || type == 39 || type == 23 || type == 41 || type == 42; break;
+    case F_RES: type = 7; rel0 = o->rel >= 0; a = (u32)(res_of(o)->reg + o->j); break; case F_UAV: type = 30; rel0 = o->rel >= 0; a = (u32)(res_of(o)->reg + o->j); zero = dst == 2; break; case F_TGSM: type = 31; a = (u32)res_of(o)->reg; zero = dst == 2; break;
+    case F_SAMP: type = 6; rel0 = o->rel >= 0; a = (u32)(res_of(o)->reg + o->j); zero = !o->one; scalar = o->one; break; case F_STREAM: type = 16; a = (u32)o->i; zero = true; break;
     default: break;
     }
-    bool mod = !dst && (o->neg || o->abs); u32 v = type << 12 | (u32)dim << 20 | (rel0 ? 3u << 22 : 0) | (rel1 ? 3u << 25 : 0) | (mod ? 1u << 31 : 0);
+    bool mod = (!dst && (o->neg || o->abs)) || o->nu; u32 v = type << 12 | (u32)dim << 20 | (rel0 ? 3u << 22 : 0) | (rel1 ? 3u << 25 : 0) | (mod ? 1u << 31 : 0);
     if (zero) {} else if (one) v |= 1; else if (dst) v |= 2 | (u32)o->mask << 4; else if (scalar) v |= 2 | 2 << 2 | (u32)o->sw[0] << 4; else { int f = need ? __builtin_ctz((u32)need) : 0; u32 s = 0; for (int k = 0; k < 4; k++) s |= (u32)o->sw[need >> k & 1 ? k : f] << (2 * k); v |= 2 | 1 << 2 | s << 4; }
     // SM5.1 đặt mã dải trước chỉ số thanh ghi, tách các space trùng số thanh ghi.
     bool range=sm51() && (type==8 || type==7 || type==6 || type==30);
     if (range) v=((v&0x3fffff)+(1u<<20)) | ((v&0x0fc00000)<<3) | (v&0x80000000);
-    w32(t, v); if (mod) w32(t, 1 | (u32)((o->neg ? 1 : 0) | (o->abs ? 2 : 0)) << 6);
-    if (range) w32(t,type==8?cc->cbs[o->i]->range:res_of(o)->range+o->j);
+    w32(t, v); if (mod) w32(t, 1 | (u32)((o->neg ? 1 : 0) | (o->abs ? 2 : 0)) << 6 | (o->nu ? 1u << 17 : 0));
+    if (range) w32(t,type==8?cc->cbs[o->i]->range:res_of(o)->range);
     if (dim) { w32(t, a); if (rel0) put_rel(t, ra, o->rel, o->relc); } if (dim == 2) { w32(t, b); if (rel1) put_rel(t, ra, o->rel, o->relc); }
 }
 static void count_stat(Tb *t, int op) {
@@ -2109,10 +2239,11 @@ static void bind_slots(void) { // tài nguyên không ghi register(): lấy ch�
     static const int lim[4] = { 128, 64, 16, 4096 };
     for (int pass = 0; pass < 2; pass++) for (int i = 0; i < n; i++) {
         Var *v = list[i]; int c = res_class(v), k = c == 3 ? 1 : v->count; if ((v->reg >= 0) == !!pass) continue;
-        v->range=next[c]; next[c]+=k;
+        v->range=next[c]++;
         if (k > lim[c]) err(v->at, 4500, "'%s' needs too many registers", v->name);
         if (v->reg < 0) { int r = 0; for (;; r++) { bool ok = true; for (int q = 0; q < k && ok; q++) if (BUSY(c, r + q)) ok = false; if (ok) break; if (r > 8192) err(v->at, 4500, "out of registers"); } v->reg = r; }
         if (v->reg + k > lim[c]) err(v->at, 4509, "register index of '%s' is out of range", v->name);
+        if (!pass && c < 3 && !cc->compat && cc->major >= 4 && !sm51() && obj_of(v)->ob != O_LEGACY) for (int q = 0; q < k; q++) if ((k == 1 || !v->hit || v->hit[q]) && BUSY(c, v->reg + q)) { bool clash = false; for (int j = 0; j < i; j++) { Var *w = list[j]; if (w->user && res_class(w) == c && obj_of(w)->ob != O_LEGACY && v->reg + q >= w->reg && v->reg + q < w->reg + w->count && (w->count == 1 || !w->hit || w->hit[v->reg + q - w->reg])) clash = true; } if (clash) err(v->at, 4500, "overlapping register semantics: '%s'", v->name); }
         for (int q = 0; q < k; q++) TAKE(c, v->reg + q);
     }
     u32 b = 0; for (int i = 0; i < cc->ncb; i++) if (cc->cbs[i]->used && cc->cbs[i]->reg >= 0) { if (cc->cbs[i]->reg > 13) err(cc->where, 4509, "constant buffer register out of range"); b |= 1u << cc->cbs[i]->reg; }
@@ -2124,7 +2255,7 @@ static void mark_used(int lo, int hi) {
     (void)cb_top; for (int i = lo; i < hi; i++) {
         Ins *x = &cc->ins[i]; if (x->dead) continue;
         for (int k = 0; k < x->nd + x->ns; k++) {
-            Op *o = k < x->nd ? &x->d[k] : &x->s[k - x->nd]; if (o->f == F_RES || o->f == F_SAMP || o->f == F_UAV || o->f == F_TGSM) res_tab[o->i]->used = true;
+            Op *o = k < x->nd ? &x->d[k] : &x->s[k - x->nd]; if (o->f == F_RES || o->f == F_SAMP || o->f == F_UAV || o->f == F_TGSM) { Var *v = res_tab[o->i]; v->used = true; if (o->rel >= 0) v->dynres = true; if (v->count > 1 && !v->shared) { if (!v->hit) v->hit = al((size_t)v->count); if (o->j < v->count) v->hit[o->j] = 1; } }
             if (o->f == F_IN && o->vrelc == IO_OUT && hs_track) { int m = need_mask(x, k - x->nd); for (int q = 0; q < 4; q++) if (m >> q & 1) hs_track[o->i] |= (u8)(1 << o->sw[q]); }
             if (o->f == F_IN) { Sig *s = o->vrelc == IO_IN ? &cc->in[o->i] : o->vrelc == IO_OUT ? &cc->out[o->i] : &cc->pc[o->i]; int m = need_mask(x, k - x->nd); if (o->vrelc != IO_OUT || !hs_track) for (int q = 0; q < 4; q++) if (m >> q & 1) s->used |= (u8)(1 << o->sw[q]); }
             if (o->f == F_SPEC && k >= x->nd) for (int q = 0; q < cc->nin; q++) if (cc->in[q].spec == o->i) { int m = need_mask(x, k - x->nd); for (int z = 0; z < 4; z++) if (m >> z & 1) cc->in[q].used |= (u8)(1 << o->sw[z]); }
@@ -2144,22 +2275,24 @@ static void dcl_sig(Tb *t, Sig *s, int n, bool out, int verts, int file) {
         if (verts) { if (code == 95) DCL(code | ctl, op, (u32)verts, (u32)e->reg); else DCL(code | ctl, op, (u32)verts, (u32)e->reg, (u32)sysv); } else if (code == 95 || code == 101 || code == 98) DCL(code | ctl, op, (u32)e->reg); else DCL(code | ctl, op, (u32)e->reg, (u32)sysv);
     }
 }
+static __thread u32 dcl_last; // SM5.1: thanh ghi cuối của dải
 static void dcl_binding(Tb *t,u32 op,u32 operand,u32 reg,u32 id,u32 space,bool extra,u32 value) {
     if (sm51()) {
         operand=(operand&0xfffff) | (3u<<20);
-        if (extra) DCL(op,operand,id,reg,reg,value,space);
-        else DCL(op,operand,id,reg,reg,space);
+        if (extra) DCL(op,operand,id,reg,dcl_last,value,space);
+        else DCL(op,operand,id,reg,dcl_last,space);
     } else if (extra) DCL(op,operand,reg,value);
     else DCL(op,operand,reg);
 }
 static void dcl_common(Tb *t) {
     u32 g = 1u << 11; if (cc->doubles) g |= 1u<<12; if (cc->early) g |= 1u << 13; if (cc->kind == SH_CS && cc->major == 4) g |= 1u << 14; w32(t, 106 | g | 1u << 24); t->stat[3]++;
     if (cc->nicb) { w32(t, 53 | 3u << 11); w32(t, (u32)cc->nicb * 4 + 2); for (int i = 0; i < cc->nicb * 4; i++) w32(t, cc->icb[i]); }
-    for (int i = 0; i < cc->ncb; i++) if (cc->cbs[i]->used) { Cb *b = cc->cbs[i]; int z = cb_dyn[i] ? (b->size + 15) / 16 : cb_max[i]; if (z > 4096) z = 4096; dcl_binding(t,89 | (cb_dyn[i] ? 1u << 11 : 0),0x00208e46,b->reg,b->range,b->space,true,z); }
+    for (int i = 0; i < cc->ncb; i++) if (cc->cbs[i]->used) { Cb *b = cc->cbs[i]; int z = cb_dyn[i] ? (b->size + 15) / 16 : cb_max[i]; if (z > 4096) z = 4096; dcl_last = (u32)b->reg; dcl_binding(t,89 | (cb_dyn[i] ? 1u << 11 : 0),0x00208e46,b->reg,b->range,b->space,true,z); }
     for (int c = 0; c < 4; c++) { static const u8 od[4] = { 2, 0, 1, 3 }; int want = od[c]; for (int i = 0; i < 256 && res_tab[i]; i++) {
         Var *v = res_tab[i]; if (!v->used || res_class(v) != want) continue; Type *o = obj_of(v);
-        for (int q = 0; q < (want == 3 ? 1 : v->count); q++) {
-            u32 r = (u32)(v->reg + q);
+        for (int q = 0; q < (want == 3 || sm51() ? 1 : v->count); q++) {
+            if (v->hit && !sm51() && want != 3 && !v->hit[q]) continue;
+            u32 r = (u32)(v->reg + q); dcl_last = r + (u32)(sm51() ? v->count - 1 : 0);
             if (want == 2) { dcl_binding(t,90 | (v->comparison || o->ob == O_SAMPCMP ? 1u << 11 : 0),0x00106000,r,v->range+q,v->space,false,0); continue; }
             if (want == 3) { bool a = v->t->k == K_ARR; DCL(160, 0x0011f000, r, (u32)comps(a ? v->t->el : v->t) * 4, a ? (u32)v->t->count : 1u); continue; }
             u32 opd = want ? 0x0011e000 : 0x00107000, co = v->coherent ? 1u << 16 : 0, rc = (u32)ret_code(o) * 0x1111u;
@@ -2184,6 +2317,13 @@ static void dxbc_sum(const u8 *blob, size_t size, u32 *h) { // MD5 với cách �
     if (n >= 56) { memset(b, 0, 64); memcpy(b, p, n); b[n] = 0x80; md5_block(h, b); memset(b, 0, 64); memcpy(b, &bits, 4); memcpy(b + 60, &last, 4); md5_block(h, b); }
     else { memset(b, 0, 64); memcpy(b, &bits, 4); memcpy(b + 4, p, n); b[4 + n] = 0x80; memcpy(b + 60, &last, 4); md5_block(h, b); }
 }
+bool dxbc_intact(const void *blob, size_t size);
+bool dxbc_intact(const void *blob, size_t size) { // hộp còn nguyên: đúng độ dài ghi trong đầu và đúng tổng kiểm. Tổng để trống (0) là shader ghép tay, vẫn nhận
+    const u8 *p = blob; u32 v[8], h[4]; if (!p || size < 32) return false;
+    memcpy(v, p, 32); if (memcmp(p, "DXBC", 4) || v[6] < 32 || v[6] > size) return false;
+    if (!(v[1] | v[2] | v[3] | v[4])) return true;
+    dxbc_sum(p, v[6], h); return !memcmp(h, v + 1, 16);
+}
 typedef struct { char tag[5]; Buf b; } Chunk;
 static void *box(Chunk *c, int n, size_t *size) { // ghép các đoạn thành hộp, ký tổng kiểm; malloc
     size_t total = 32 + 4 * (size_t)n; for (int i = 0; i < n; i++) total += 8 + c[i].b.n;
@@ -2193,7 +2333,7 @@ static void *box(Chunk *c, int n, size_t *size) { // ghép các đoạn thành h
 }
 static void align4(Buf *b) { while (b->n & 3) buf_put(b, "\xab", 1); }
 static void sig_chunk(Buf *b, Sig *s, int n, bool out, bool streams) {
-    int k = 0; Sig **o = al(sizeof(Sig *) * (size_t)(n + 1)); for (int i = 0; i < n; i++) { if (s[i].spec >= 0 && !(out || s[i].spec == 35 || s[i].spec == 11)) continue; if (!out && cc->kind == SH_CS) continue; o[k++] = &s[i]; }
+    int k = 0; Sig **o = al(sizeof(Sig *) * (size_t)(n + 1)); for (int i = 0; i < n; i++) { if (s[i].spec >= 0 && !(out || s[i].spec == 35 || s[i].spec == 42 || s[i].spec == 11)) continue; if (!out && cc->kind == SH_CS) continue; o[k++] = &s[i]; }
     u32 each = streams ? 28 : 24; buf_u32(b, (u32)k); buf_u32(b, 8); Buf names = { 0 }; u32 base = 8 + each * (u32)k;
     for (int i = 0; i < k; i++) {
         u32 at = ~0u; for (int j = 0; j < i; j++) if (!strcmp(o[j]->name, o[i]->name)) { memcpy(&at, b->s + 8 + each * (size_t)j + (streams ? 4 : 0), 4); break; }
@@ -2224,14 +2364,15 @@ static void cb_default(u8 *out, int size, const Type *t, int off, const Expr *in
         int at = 0; for (int i = 0; i < init->n; i++) { Expr *a = init->arg[i]; int n = comps(a->t); if (t->k == K_NUM && n == 1) { Expr c = { .k = E_CAST, .t = tvec(t->base, 1), .a = a, .at = a->at }; u32 v; int b; if (!fold_expr(&c, &v, &b)) return; int r = at / t->c, k = at % t->c, o = t->sh < 2 ? at * 4 : t->rowm ? r * 16 + k * 4 : k * 16 + r * 4; if (off + o + 4 <= size) memcpy(out + off + o, &v, 4); } else if (t->k == K_ARR && comps(t->el) && at % comps(t->el) == 0 && n == comps(t->el)) { int st = (cb_size(t->el) + 15) & ~15; cb_default(out, size, t->el, off + at / n * st, a); } at += n; }
         return;
     }
-    u32 v; int b; if (t->k == K_NUM && comps(t) == 1 && fold_expr((Expr *)init, &v, &b) && off + 4 <= size) memcpy(out + off, &v, 4);
+    u32 v; int b; Expr one = { .k = E_CAST, .t = t->k == K_NUM ? tvec(t->base, 1) : T_F1, .a = (Expr *)init, .at = init->at };
+    if (t->k == K_NUM && comps(t) == 1 && fold_expr(&one, &v, &b) && off + 4 <= size) memcpy(out + off, &v, 4);
 }
 static void rdef(Buf *out) {
     Rd r = { 0 }; int vz = cc->major >= 5 ? 40 : 24, hz = cc->major >= 5 ? 60 : 28; Var *order[512]; int no = 0;
     static const u8 cls[] = { 2, 0, 1 }; for (int c = 0; c < 3; c++) for (int i = 0; i < 256 && res_tab[i]; i++) if (res_tab[i]->used && res_class(res_tab[i]) == cls[c] && no < 500) order[no++] = res_tab[i];
     for (int i = 1; i < no; i++) for (int j = i; j > 0 && res_class(order[j]) == res_class(order[j - 1]) && order[j]->reg < order[j - 1]->reg; j--) { Var *t = order[j]; order[j] = order[j - 1]; order[j - 1] = t; }
     int ncb = 0; Cb *cb[64]; for (int s = 0; s < 14; s++) for (int i = 0; i < cc->ncb; i++) if (cc->cbs[i]->used && cc->cbs[i]->reg == s) cb[ncb++] = cc->cbs[i];
-    int nst = 0, nres = ncb; for (int i = 0; i < no; i++) { Type *o = obj_of(order[i]); nres += order[i]->count; if (o->ob == O_STRUCT || o->ob == O_APPEND || o->ob == O_CONSUME) nst++; }
+    int nst = 0, nres = ncb; for (int i = 0; i < no; i++) { Type *o = obj_of(order[i]); for (int k = 0; k < (sm51() ? 1 : order[i]->count); k++) nres += sm51() || !order[i]->hit || order[i]->hit[k]; if (o->ob == O_STRUCT || o->ob == O_APPEND || o->ob == O_CONSUME) nst++; }
     // phần đầu, ghi lại sau
     size_t stride=sm51()?40:32, resat = (size_t)hz, cbat = resat + stride * (size_t)nres, need = cbat + 24 * (size_t)(ncb + nst); buf_put(&r.b, NULL, need); u32 *tab = al(need + 64);
     u32 *h = tab, *rb = tab + resat / 4, *cd = tab + cbat / 4; int q = 0;
@@ -2242,7 +2383,8 @@ static void rdef(Buf *out) {
             if (o->ob == O_BYTE) { sit = o->rw ? 8 : 7; ret = 6; dim = 1; } else if (o->ob == O_STRUCT) { sit = o->rw ? (v->counter ? 11 : 6) : 5; ret = 6; dim = 1; ns = comps(o->el) * 4; } else if (o->ob == O_APPEND) { sit = 9; ret = 6; dim = 1; ns = comps(o->el) * 4; } else if (o->ob == O_CONSUME) { sit = 10; ret = 6; dim = 1; ns = comps(o->el) * 4; }
             else { sit = o->rw ? 4 : 2; ret = ret_code(o); dim = srvd[o->ob]; ns = o->ob == O_2DMS || o->ob == O_2DMSA ? o->samples : -1; fl = (o->el->c - 1) << 2; }
         } else if (v->comparison || o->ob == O_SAMPCMP) fl |= 2;
-        for (int k = 0; k < v->count; k++) { u32 nm = rd_str(&r, v->count > 1 ? fmts("%s[%d]", v->name, k) : v->name); u32 x[8] = { nm, (u32)sit, (u32)ret, (u32)dim, (u32)ns, (u32)(v->reg + k), 1, (u32)fl }; memcpy(rb+stride/4*q,x,32); if (sm51()) { rb[10*q+8]=v->space; rb[10*q+9]=v->range+k; } q++; }
+        if (v->user) fl |= 1;
+        for (int k = 0; k < (sm51() ? 1 : v->count); k++) { if (v->hit && !sm51() && !v->hit[k]) continue; u32 nm = rd_str(&r, v->count > 1 && !sm51() ? fmts("%s[%d]", v->name, k) : v->name); u32 x[8] = { nm, (u32)sit, (u32)ret, (u32)dim, (u32)ns, (u32)(v->reg + k), sm51() ? (u32)v->count : 1u, (u32)fl }; memcpy(rb+stride/4*q,x,32); if (sm51()) { rb[10*q+8]=v->space; rb[10*q+9]=v->range; } q++; }
     }
     for (int i = 0; i < ncb; i++) { u32 x[8] = { rd_str(&r, cb[i]->name), cb[i]->tb ? 1 : 0, 0, 0, 0, (u32)cb[i]->reg, 1, cb[i]->single ? 0 : 1 }; if (cb[i]->name[0] == '$') x[7] = 0; memcpy(rb+stride/4*q,x,32); if (sm51()) { rb[10*q+8]=cb[i]->space; rb[10*q+9]=cb[i]->range; } q++; cd[i * 6] = x[0]; }
     align4(&r.b); int c = 0;
@@ -2644,6 +2786,7 @@ static void shader_body(Tb *t, Func *f, const Attr *a) {
     encode(t, 0, hi, &ra); if (nr > t->stat[1]) t->stat[1] = nr;
 }
 typedef struct { const char *name, *def; } MacroIn; // D3D_SHADER_MACRO
+static void lib_chunk(Buf *out);
 static u32 run(const char *src, size_t len, const char *file0, const MacroIn *defs, void *inc, const char *entry, const char *target, u32 flags, bool only_pp, void **blob, size_t *size, char **msg) {
     if (blob) *blob = NULL; if (size) *size = 0; if (msg) *msg = NULL;
     Cc *old = cc, *me = calloc(1, sizeof(Cc)); if (!me) return E_OUTOFMEMORY;
@@ -2657,7 +2800,12 @@ static u32 run(const char *src, size_t len, const char *file0, const MacroIn *de
             for (int i = 0; i < cc->nt; i++) { Tok *t = &cc->tok[i]; if (t->k == TK_EOF) break; if (t->s[0] == 1) { buf_fmt(&text, "\n#pragma pack_matrix(%s)\n", t->s[1] == 'R' ? "row_major" : "column_major"); line = -1; f = NULL; continue; } if (t->file != f || t->line < line || t->line > line + 8) { buf_fmt(&text, "%s#line %d \"%s\"\n", i ? "\n" : "", t->line, t->file); f = t->file; line = t->line; } else if (t->line > line) { while (line < t->line) { buf_str(&text, "\n"); line++; } } else if (i) buf_str(&text, " "); buf_put(&text, t->s, (size_t)t->n); }
             buf_str(&text, "\n"); *blob = text.s; *size = text.n + 1; text.s = NULL;
         } else {
-            if (!parse_target(target)) { Tok z = { 0 }; err(&z, 3506, "unrecognized compiler target '%s'", target ? target : ""); }
+            if (target && !strncmp(target, "lib_", 4)) { // thư viện: đọc và kiểm mọi hàm, ghi danh sách hàm xuất
+                if (strcmp(target + 4, "5_0") && strcmp(target + 4, "4_0") && strcmp(target + 4, "4_1") && strncmp(target + 4, "4_0_level_9_", 12)) { Tok z = { 0 }; err_hr(INVALID_CALL, &z, 3506, "unrecognized compiler target '%s'", target); }
+                cc->kind = SH_PS; cc->major = target[4] - '0'; cc->minor = target[6] - '0'; cc->rowm = !!(flags & 8); cc->main_file = file; src_push(src, len, file, file, NULL); preprocess(); cc->blk = 0; block_in(); while (tk()->k != TK_EOF) { Attr a = { 0 }; global_decl(&a); }
+                strcpy(ch[0].tag, "LIBH"); lib_chunk(&ch[0].b); if (blob) { *blob = box(ch, 1, size); if (!*blob) hr = E_OUTOFMEMORY; } goto out;
+            }
+            if (!parse_target(target)) { Tok z = { 0 }; err_hr(INVALID_CALL, &z, 3506, "unrecognized compiler target '%s'", target ? target : ""); }
             Tb t = { 0 }; strcpy(ch[5].tag, "STAT"); compile(src, len, file, entry, target, &ch[4].b, &t); int n = 5; if (cc->major < 4) { if (blob) { *blob = ch[4].b.s; *size = ch[4].b.n; ch[4].b.s = NULL; } goto out; } strcpy(ch[4].tag, cc->major >= 5 ? "SHEX" : "SHDR");
             strcpy(ch[0].tag, "RDEF"); rdef(&ch[0].b); strcpy(ch[1].tag, "ISGN"); sig_chunk(&ch[1].b, cc->in, cc->nin, false, false); bool st = cc->kind == SH_GS && cc->major >= 5; strcpy(ch[2].tag, st ? "OSG5" : "OSGN"); sig_chunk(&ch[2].b, cc->out, cc->nout, true, st);
             if (cc->kind == SH_HS || cc->kind == SH_DS) { strcpy(ch[3].tag, "PCSG"); sig_chunk(&ch[3].b, cc->pc, cc->npc, cc->kind == SH_HS, false); n = 6; } else { ch[3] = ch[4]; ch[4] = ch[5]; memset(&ch[5], 0, sizeof ch[5]); }
@@ -2665,7 +2813,8 @@ static u32 run(const char *src, size_t len, const char *file0, const MacroIn *de
             if (blob) { *blob = box(ch, n, size); if (!*blob) hr = E_OUTOFMEMORY; }
             out:;
         }
-    } else hr = j == 2 ? E_OUTOFMEMORY : E_FAIL;
+    } else hr = j == 2 ? E_OUTOFMEMORY : me->hr ? me->hr : E_FAIL;
+    if (!hr && flags & 1u << 18 && me->warns) { hr = INVALID_DATA; if (blob) { free(*blob); *blob = NULL; *size = 0; } } // cảnh báo tính là lỗi
     for (int i = 0; i < 8; i++) free(ch[i].b.s);
     free(text.s); if (hr && inc && inc != (void *)1) for (Src *s = cc->src; s; s = s->up) include_close(s);
     if (msg && me->msg.n) { *msg = me->msg.s; me->msg.s = NULL; } free(me->msg.s);
@@ -2689,8 +2838,8 @@ static const u8 *part(const u8 *b, size_t n, const char *tags, u32 *len) { // ta
 }
 static const char *const opname[] = { "add", "and", "break", "breakc", "call", "callc", "case", "continue", "continuec", "cut", "default", "deriv_rtx", "deriv_rty", "discard", "div", "dp2", "dp3", "dp4", "else", "emit", "emit_then_cut", "endif", "endloop", "endswitch", "eq", "exp", "frc", "ftoi", "ftou", "ge", "iadd", "if", "ieq", "ige", "ilt", "imad", "imax", "imin", "imul", "ine", "ineg", "ishl", "ishr", "itof", "label", "ld", "ldms", "log", "loop", "lt", "mad", "min", "max", "customdata", "mov", "movc", "mul", "ne", "nop", "not", "or", "resinfo", "ret", "retc", "round_ne", "round_ni", "round_pi", "round_z", "rsq", "sample", "sample_c", "sample_c_lz", "sample_l", "sample_d", "sample_b", "sqrt", "switch", "sincos", "udiv", "ult", "uge", "umul", "umad", "umax", "umin", "ushr", "utof", "xor",
     "dcl_resource", "dcl_constantbuffer", "dcl_sampler", "dcl_indexRange", "dcl_outputtopology", "dcl_inputprimitive", "dcl_maxout", "dcl_input", "dcl_input_sgv", "dcl_input_siv", "dcl_input_ps", "dcl_input_ps_sgv", "dcl_input_ps_siv", "dcl_output", "dcl_output_sgv", "dcl_output_siv", "dcl_temps", "dcl_indexableTemp", "dcl_globalFlags", "reserved", "lod", "gather4", "samplepos", "sampleinfo", "reserved", "hs_decls", "hs_control_point_phase", "hs_fork_phase", "hs_join_phase", "emit_stream", "cut_stream", "emit_then_cut_stream", "fcall", "bufinfo", "deriv_rtx_coarse", "deriv_rtx_fine", "deriv_rty_coarse", "deriv_rty_fine", "gather4_c", "gather4_po", "gather4_po_c", "rcp", "f32tof16", "f16tof32", "uaddc", "usubb", "countbits", "firstbit_hi", "firstbit_lo", "firstbit_shi", "ubfe", "ibfe", "bfi", "bfrev", "swapc", "dcl_stream", "dcl_function_body", "dcl_function_table", "dcl_interface", "dcl_input_control_point_count", "dcl_output_control_point_count", "dcl_tessellator_domain", "dcl_tessellator_partitioning", "dcl_tessellator_output_primitive", "dcl_hs_max_tessfactor", "dcl_hs_fork_phase_instance_count", "dcl_hs_join_phase_instance_count", "dcl_thread_group",
-    "dcl_uav_typed", "dcl_uav_raw", "dcl_uav_structured", "dcl_tgsm_raw", "dcl_tgsm_structured", "dcl_resource_raw", "dcl_resource_structured", "ld_uav_typed", "store_uav_typed", "ld_raw", "store_raw", "ld_structured", "store_structured", "atomic_and", "atomic_or", "atomic_xor", "atomic_cmp_store", "atomic_iadd", "atomic_imax", "atomic_imin", "atomic_umax", "atomic_umin", "imm_atomic_alloc", "imm_atomic_consume", "imm_atomic_iadd", "imm_atomic_and", "imm_atomic_or", "imm_atomic_xor", "imm_atomic_exch", "imm_atomic_cmp_exch", "imm_atomic_imax", "imm_atomic_imin", "imm_atomic_umax", "imm_atomic_umin", "sync", "dadd", "dmax", "dmin", "dmul", "deq", "dge", "dlt", "dne", "dmov", "dmovc", "dtof", "ftod", "eval_snapped", "eval_sample_index", "eval_centroid", "dcl_gsinstances" };
-static const char *const regname[] = { "r", "v", "o", "x", "l", "d", "s", "t", "cb", "icb", "label", "vPrim", "oDepth", "null", "rasterizer", "oMask", "m", "fb", "ft", "fp", "fi", "fo", "vOutputControlPointID", "vForkInstanceID", "vJoinInstanceID", "vicp", "vocp", "vpc", "vDomain", "this", "u", "g", "vThreadID", "vThreadGroupID", "vThreadIDInGroup", "vCoverage", "vThreadIDInGroupFlattened", "vGSInstanceID", "oDepthGE", "oDepthLE" };
+    "dcl_uav_typed", "dcl_uav_raw", "dcl_uav_structured", "dcl_tgsm_raw", "dcl_tgsm_structured", "dcl_resource_raw", "dcl_resource_structured", "ld_uav_typed", "store_uav_typed", "ld_raw", "store_raw", "ld_structured", "store_structured", "atomic_and", "atomic_or", "atomic_xor", "atomic_cmp_store", "atomic_iadd", "atomic_imax", "atomic_imin", "atomic_umax", "atomic_umin", "imm_atomic_alloc", "imm_atomic_consume", "imm_atomic_iadd", "imm_atomic_and", "imm_atomic_or", "imm_atomic_xor", "imm_atomic_exch", "imm_atomic_cmp_exch", "imm_atomic_imax", "imm_atomic_imin", "imm_atomic_umax", "imm_atomic_umin", "sync", "dadd", "dmax", "dmin", "dmul", "deq", "dge", "dlt", "dne", "dmov", "dmovc", "dtof", "ftod", "eval_snapped", "eval_sample_index", "eval_centroid", "dcl_gsinstances", "abort", "debug_break", "reserved", "ddiv", "dfma", "drcp", "msad", "dtoi", "dtou", "itod", "utod", "reserved", "gather4_s", "gather4_c_s", "gather4_po_s", "gather4_po_c_s", "ld_s", "ldms_s", "ld_uav_typed_s", "ld_raw_s", "ld_structured_s", "sample_l_s", "sample_c_lz_s", "sample_cl_s", "sample_b_cl_s", "sample_d_cl_s", "sample_c_cl_s", "check_access_fully_mapped" };
+static const char *const regname[] = { "r", "v", "o", "x", "l", "d", "s", "t", "cb", "icb", "label", "vPrim", "oDepth", "null", "rasterizer", "oMask", "m", "fb", "ft", "fp", "fi", "fo", "vOutputControlPointID", "vForkInstanceID", "vJoinInstanceID", "vicp", "vocp", "vpc", "vDomain", "this", "u", "g", "vThreadID", "vThreadGroupID", "vThreadIDInGroup", "vCoverage", "vThreadIDInGroupFlattened", "vGSInstanceID", "oDepthGE", "oDepthLE", "vCycleCounter", "oStencilRef", "vInnerCoverage" };
 static int dis_operand(Buf *b, const u32 *w, int n, int deep) { // số từ đã đọc, 0 nếu hỏng
     if (n < 1 || deep > 3) return 0;
     u32 t = w[0]; int at = 1, ty = t >> 12 & 255, nc = t & 3, dim = t >> 20 & 3; bool neg = false, ab = false;
@@ -2704,12 +2853,53 @@ static int dis_operand(Buf *b, const u32 *w, int n, int deep) { // số từ đ�
     if (ab) buf_str(b, "|");
     return at > n ? 0 : at;
 }
-static bool disassemble(const u8 *blob, size_t size, Buf *b) {
+static void dis_dcl(Buf *b, const u32 *w, int k, const char *op, bool sm51_) { // dòng khai báo theo cách viết của fxc
+    static const char *const dim[] = { "unknown", "buffer", "texture1d", "texture2d", "texture2dms", "texture3d", "texturecube", "texture1darray", "texture2darray", "texture2dmsarray", "texturecubearray" };
+    static const char *const ret[] = { "?", "unorm", "snorm", "sint", "uint", "float", "mixed", "double" };
+    static const char *const interp[] = { "", "constant", "linear", "linear centroid", "linear noperspective", "linear noperspective centroid", "linear sample", "linear noperspective sample" };
+    static const char *const sv[] = { "", "position", "clip_distance", "cull_distance", "rendertarget_array_index", "viewport_array_index", "vertex_id", "primitive_id", "instance_id", "is_front_face", "sampleIndex" };
+    u32 t = w[0]; int o = (int)(t & 2047), at = 1; const char *co = t >> 16 & 1 ? "_glc" : "";
+    if (o == 106) { static const char *const f[] = { "refactoringAllowed", "enableDoublePrecisionFloatOps", "forceEarlyDepthStencil", "enableRawAndStructuredBuffers" }; buf_str(b, "dcl_globalFlags"); bool any = false; for (int i = 0; i < 4; i++) if (t >> (11 + i) & 1) { buf_fmt(b, "%s %s", any ? " |" : "", f[i]); any = true; } return; }
+    if (o == 88 || o == 156) buf_fmt(b, "%s%s_%s%s ", op, co, dim[(t >> 11 & 31) < COUNT(dim) ? t >> 11 & 31 : 0], ""); else if (o >= 98 && o <= 100) buf_fmt(b, "%s %s ", op, interp[t >> 11 & 7]); else buf_fmt(b, "%s%s ", op, co);
+    if ((o == 88 || o == 156) && k >= 4) { u32 r = w[sm51_ ? k - 2 : 3]; buf_str(b, "("); for (int i = 0; i < 4; i++) buf_fmt(b, "%s%s", i ? "," : "", ret[(r >> (4 * i) & 15) < COUNT(ret) ? r >> (4 * i) & 15 : 0]); buf_str(b, ") "); }
+    if (o == 89 && k >= 4 && !sm51_) { buf_fmt(b, "CB%u[%u], %s", w[2], w[3], t >> 11 & 1 ? "dynamicIndexed" : "immediateIndexed"); return; }
+    int z = dis_operand(b, w + at, k - at, 0); if (!z) { buf_str(b, "?"); return; }
+    at += z; if (sm51_ && (o == 88 || o == 156 || o == 89)) at = k - 2;
+    if (o == 90) { static const char *const m[] = { "mode_default", "mode_comparison", "mode_mono" }; buf_fmt(b, ", %s", m[(t >> 11 & 15) < 3 ? t >> 11 & 15 : 0]); return; }
+    if (o == 88 || o == 156) return;
+    if ((o == 96 || o == 97 || o == 99 || o == 100 || o == 102 || o == 103) && at < k) { buf_fmt(b, ", %s", w[at] < COUNT(sv) ? sv[w[at]] : "tess_factor"); return; }
+    for (; at < k; at++) buf_fmt(b, ", %u", w[at]);
+}
+static void dis_head(Buf *b, const u8 *blob, size_t size) { // bảng tài nguyên và chữ ký ở đầu bản in
+    u32 l; const u8 *p = part(blob, size, "RDEF", &l); static const char *const ty[] = { "cbuffer", "tbuffer", "texture", "sampler", "UAV", "texture", "UAV", "texture", "UAV", "UAV", "UAV", "UAV" }; static const char *const fm[] = { "NA", "unorm", "snorm", "sint", "uint", "float", "struct", "double" };
+    static const char *const dm[] = { "NA", "buf", "1d", "1darray", "2d", "2darray", "2dMS", "2dMSarray", "3d", "cube", "cubearray" };
+    #define W(at_) ({ u32 v_ = 0; if ((u64)(at_) + 4 <= l) memcpy(&v_, p + (at_), 4); v_; })
+    if (p && l >= 28 && W(8)) {
+        buf_str(b, "//\n// Resource Bindings:\n//\n// Name                                 Type  Format         Dim      HLSL Bind  Count\n// ------------------------------ ---------- ------- ----------- -------------- ------\n");
+        u32 st = l >= 44 && W(28) == 0x31314452 && W(40) == 40 ? 40 : 32; for (u32 i = 0; i < W(8) && i < 1024; i++) {
+            u32 a = W(12) + st * i, t = W(a + 4), n = W(a); if (n >= l || !memchr(p + n, 0, l - n)) break;
+            char where[24]; snprintf(where, sizeof where, "%s%u", t == 0 ? "cb" : t == 3 ? "s" : t == 4 || t == 6 || t >= 8 ? "u" : "t", W(a + 20)); buf_fmt(b, "// %-30s %10s %7s %11s %14s %6u\n", (const char *)p + n, t < COUNT(ty) ? ty[t] : "?", t == 7 || t == 8 ? "byte" : W(a + 8) < COUNT(fm) ? fm[W(a + 8)] : "?", t == 7 || t == 5 ? "r/o" : t == 6 || t >= 8 ? "r/w" : W(a + 12) < COUNT(dm) ? dm[W(a + 12)] : "?", where, W(a + 24));
+        }
+        buf_str(b, "//\n");
+    }
+    #undef W
+    ShElem *e = calloc(128, sizeof *e); if (!e) return;
+    static const struct { const char *t; const char *h; } sg[] = { { "ISGN", "Input" }, { "ISG1", "Input" }, { "PCSG", "Patch Constant" }, { "OSGN", "Output" }, { "OSG5", "Output" }, { "OSG1", "Output" } };
+    for (size_t k = 0; k < COUNT(sg); k++) {
+        p = part(blob, size, sg[k].t, &l); int n = p ? dxbc_signature(p, l, sg[k].t, e, 128) : -1; if (n < 0) continue;
+        buf_fmt(b, "//\n// %s signature:\n//\n// Name                 Index   Mask Register SysValue  Format   Used\n// -------------------- ----- ------ -------- -------- ------- ------\n", sg[k].h);
+        if (!n) buf_fmt(b, "// no %s\n", sg[k].h);
+        for (int i = 0; i < n; i++) { char m[5], u[5]; for (int q = 0; q < 4; q++) { m[q] = e[i].mask >> q & 1 ? "xyzw"[q] : ' '; u[q] = e[i].used >> q & 1 ? "xyzw"[q] : ' '; } m[4] = u[4] = 0; static const char *const f[] = { "unknown", "uint", "int", "float" }; char rg[12]; snprintf(rg, sizeof rg, e[i].reg == 255 ? "N/A" : "%d", (int)e[i].reg); static const char *const sv[] = { "NONE", "POS", "CLIPDST", "CULLDST", "RTINDEX", "VPINDEX", "VERTID", "PRIMID", "INSTID", "FFACE", "SAMPLE" }; buf_fmt(b, "// %-20s %5u   %s %8s %8s %7s   %s\n", e[i].name, e[i].index, m, rg, e[i].sysval < COUNT(sv) ? sv[e[i].sysval] : e[i].sysval == 64 ? "TARGET" : "NONE", f[e[i].type & 3], u); }
+    }
+    free(e);
+}
+static bool disassemble_at(const u8 *blob, size_t size, Buf *b, size_t from, size_t count, size_t *end) { // from, end: byte tính từ đầu blob; from = 0 là in cả shader
     u32 len; const u8 *p = part(blob, size, "SHEXSHDR", &len); if (!p || len < 8) return false;
-    int n = (int)(len / 4), at = 2, ind = 0, line = 0; u32 *w = malloc(len); if (!w) return false; memcpy(w, p, (size_t)n * 4); if (w[1] < (u32)n) n = (int)w[1];
-    static const char *const ks[] = { "ps", "vs", "gs", "hs", "ds", "cs" }; buf_fmt(b, "//\n// Generated by Vigil HLSL Shader Compiler\n//\n%s_%u_%u\n", (w[0] >> 16) < 6 ? ks[w[0] >> 16] : "??", w[0] >> 4 & 15, w[0] & 15);
-    while (at < n) {
+    int n = (int)(len / 4), at = 2; const size_t base = (size_t)(p - blob); int ind = 0, line = 0; u32 *w = malloc(len); if (!w) return false; memcpy(w, p, (size_t)n * 4); if (w[1] < (u32)n) n = (int)w[1];
+    static const char *const ks[] = { "ps", "vs", "gs", "hs", "ds", "cs" }; if (from >= base + 8) at = (int)((from - base) / 4); else { buf_str(b, "//\n// Generated by Vigil HLSL Shader Compiler\n//\n"); dis_head(b, blob, size); } if (!from) buf_fmt(b, "%s_%u_%u\n", (w[0] >> 16) < 6 ? ks[w[0] >> 16] : "??", w[0] >> 4 & 15, w[0] & 15);
+    while (at < n && count--) {
         u32 t = w[at]; int op = t & 2047, k = op == 53 ? (at + 1 < n ? (int)w[at + 1] : 0) : (int)(t >> 24 & 127); if (k < 1 || k > n - at) { buf_str(b, "// bad token\n"); break; }
+        if ((op >= 88 && op <= 103) || op == 106 || op == 156) { dis_dcl(b, w + at, k, opname[op], (w[0] & 0xff) == 0x51); buf_str(b, "\n"); at += k; continue; }
         if (op == ENDIF || op == ENDLOOP || op == ENDSWITCH || op == ELSE) ind -= ind > 0; buf_fmt(b, "%4d: %*s", line++, ind * 2, ""); buf_str(b, op < (int)COUNT(opname) ? opname[op] : "?"); if (t & SAT_BIT && op < 88 && op != SYNC) buf_str(b, "_sat");
         if (op == IF_ || op == BREAKC || op == DISCARD || op == 5 || op == 8 || op == 63) buf_str(b, t & NZ_BIT ? "_nz" : "_z"); if (op == SYNC) { if (t >> 14 & 1) buf_str(b, "_uglobal"); if (t >> 12 & 1) buf_str(b, "_g"); if (t >> 11 & 1) buf_str(b, "_t"); }
         int q = at + 1; if (t >> 31 && op != 53) { while (q < at + k && w[q++] >> 31) {} }
@@ -2718,8 +2908,10 @@ static bool disassemble(const u8 *blob, size_t size, Buf *b) {
         else { bool first = true; while (q < at + k) { buf_str(b, first ? " " : ", "); if (plain_dcl || (dcl && !first)) { buf_fmt(b, "%u", w[q++]); first = false; continue; } first = false; int z = dis_operand(b, w + q, at + k - q, 0); if (!z) { buf_str(b, "?"); break; } q += z; } }
         buf_str(b, "\n"); if (op == IF_ || op == LOOP || op == SWITCH || op == ELSE) ind++; at += k;
     }
+    if (end) *end = base + (size_t)at * 4;
     free(w); return true;
 }
+static bool disassemble(const u8 *blob, size_t size, Buf *b) { return disassemble_at(blob, size, b, 0, SIZE_MAX, NULL); }
 
 // ======== API ========
 #define F(n) static u64 n(Cpu *c)
@@ -2731,12 +2923,16 @@ F(b_add) { return (u32)++P(Blob, 0)->ref; }
 F(b_rel) { Blob *b = P(Blob, 0); int r = --b->ref; if (!r) { free(b->p); free(b); } return (u32)r; }
 F(b_ptr) { return (u64)P(Blob, 0)->p; }
 F(b_len) { return P(Blob, 0)->n; }
-static Blob *blob_of(void *p, size_t n) { static const ApiFn fn[] = { b_qi, b_add, b_rel, b_ptr, b_len }; Blob *b = calloc(1, sizeof *b); if (!b) { free(p); return NULL; } b->vt = com_vtable("ID3DBlob", fn, 5); b->ref = 1; b->p = p; b->n = n; return b; }
+static u64 blob_vt;
+static Blob *blob_of(void *p, size_t n) { static const ApiFn fn[] = { b_qi, b_add, b_rel, b_ptr, b_len }; Blob *b = calloc(1, sizeof *b); if (!b) { free(p); return NULL; } b->vt = blob_vt = com_vtable("ID3DBlob", fn, 5); b->ref = 1; b->p = p; b->n = n; return b; }
+void *d3dc_blob(void *p, size_t n);
+void *d3dc_blob(void *p, size_t n) { return blob_of(p, n); }
 static u32 blob_dup(const void *p, size_t n, void **out) { if (!out) return E_INVALIDARG; void *q = calloc(1, n + 1); if (!q) return E_OUTOFMEMORY; if (n && p) memcpy(q, p, n); *out = blob_of(q, n); return *out ? S_OK : E_OUTOFMEMORY; }
 static u32 do_compile(const char *src, size_t n, const char *name, const MacroIn *d, void *inc, const char *entry, const char *target, u32 flags, bool pp, void **code, void **msgs) {
     if (msgs) *msgs = NULL;
     if (code) *code = NULL;
     if (!src || (!pp && !target)) return E_INVALIDARG;
+    if (!pp && !entry && strncmp(target, "lib_", 4) && strncmp(target, "fx_", 3)) return INVALID_CALL;
     void *b; size_t z; char *m; u32 r = run(src, n, name, d, inc, entry && *entry ? entry : "main", target, flags, pp, &b, &z, &m);
     if (m) { log_api("d3dcompiler: %s", m); if (msgs) *msgs = blob_of(m, strlen(m) + 1); else free(m); }
     if (b) { if (code) *code = blob_of(b, z); else free(b); }
@@ -2752,12 +2948,12 @@ F(a_preprocess) { return do_compile(P(char, 0), arg(c, 1), P(char, 2), P(MacroIn
 F(a_create_blob) { if (arg(c, 0) > 1u << 30) return E_OUTOFMEMORY; return blob_dup(NULL, arg(c, 0), P(void *, 1)); }
 F(a_read) { char f[2048]; if (!P(u16, 0) || !P(void *, 1)) return E_INVALIDARG; *P(void *, 1) = NULL; w2a(P(u16, 0), -1, f, sizeof f); size_t n; char *s = file_read(f, &n); if (!s) return 0x80070002u; *P(void *, 1) = blob_of(s, n); return S_OK; }
 F(a_write) {
-    Blob *b = P(Blob, 0); char f[2048], h[2048]; if (!b || !P(u16, 1)) return E_INVALIDARG; w2a(P(u16, 1), -1, f, sizeof f); u64 p = com_call(b, 3, 0, NULL); (void)p;
-    if (b->vt != com_vtable("ID3DBlob", (ApiFn[]){ b_qi, b_add, b_rel, b_ptr, b_len }, 5)) return E_INVALIDARG; // blob của DLL khác: con trỏ 64 bit không lấy được qua com_call
+    Blob *b = P(Blob, 0); char f[2048], h[2048]; if (!b || !P(u16, 1)) return E_INVALIDARG; w2a(P(u16, 1), -1, f, sizeof f); 
+    if (b->vt != blob_vt) return E_INVALIDARG; // blob của DLL khác: con trỏ 64 bit không lấy được qua com_call
     path_host(f, h, sizeof h); FILE *o = fopen(h, U32(2) ? "wb" : "wbx"); if (!o) return U32(2) ? 0x80070005u : 0x80070050u; bool ok = fwrite(b->p, 1, b->n, o) == b->n; ok &= !fclose(o); return ok ? S_OK : E_FAIL;
 }
 static u32 repack(const u8 *b, size_t n, bool (*keep)(const char *tag, u32 how), u32 how, const char *extra, const void *data, size_t dn, void **out) {
-    if (!out) return E_INVALIDARG; *out = NULL; if (!dx_ok(b, n)) return E_INVALIDARG; Chunk *ch = calloc(66, sizeof(Chunk)); if (!ch) return E_OUTOFMEMORY; int k = 0;
+    if (!out) return E_INVALIDARG; *out = NULL; if (!dx_ok(b, n)) return INVALID_CALL; Chunk *ch = calloc(66, sizeof(Chunk)); if (!ch) return E_OUTOFMEMORY; int k = 0;
     for (u32 i = 0; i < part_n(b); i++) { u32 l; const u8 *p = part_at(b, n, i, &l); char tag[5] = { 0 }; if (!p) continue; memcpy(tag, p, 4); if (!keep(tag, how)) continue; memcpy(ch[k].tag, tag, 5); buf_put(&ch[k++].b, p + 8, l); }
     if (extra) { memcpy(ch[k].tag, extra, 5); buf_put(&ch[k++].b, data, dn); }
     size_t z; void *o = k ? box(ch, k, &z) : NULL; for (int i = 0; i < k; i++) free(ch[i].b.s); free(ch); if (!o) return E_FAIL; *out = blob_of(o, z); return S_OK;
@@ -2765,7 +2961,7 @@ static u32 repack(const u8 *b, size_t n, bool (*keep)(const char *tag, u32 how),
 static bool in_tags(const char *t, const char *l) { for (; *l; l += 4) if (!memcmp(t, l, 4)) return true; return false; }
 static bool keep_part(const char *t, u32 p) { switch (p) { case 0: return in_tags(t, "ISGNISG1"); case 1: return in_tags(t, "OSGNOSG1OSG5"); case 2: return in_tags(t, "ISGNISG1OSGNOSG1OSG5"); case 3: return in_tags(t, "PCSGPSG1"); case 4: return in_tags(t, "ISGNISG1OSGNOSG1OSG5PCSGPSG1"); case 5: return in_tags(t, "SDBGSPDBILDB"); case 11: return in_tags(t, "RTS0"); case 10: return in_tags(t, "PRIV"); case 12: return in_tags(t, "ILDN"); default: return false; } }
 static bool keep_strip(const char *t, u32 f) { return !((f & 1 && in_tags(t, "RDEFSTAT")) || (f & 2 && in_tags(t, "SDBGSPDBILDBILDN")) || (f & 8 && in_tags(t, "PRIV")) || (f & 16 && in_tags(t, "RTS0"))); }
-F(a_part) { u32 l; const u8 *b = P(u8, 0); if (U32(2) == 10) { const u8 *p = part(b, arg(c, 1), "PRIV", &l); return p ? blob_dup(p, l, P(void *, 4)) : E_FAIL; } if (U32(3)) return E_INVALIDARG; return repack(b, arg(c, 1), keep_part, U32(2), NULL, NULL, 0, P(void *, 4)); }
+F(a_part) { u32 l; const u8 *b = P(u8, 0); if (U32(2) == 10) { const u8 *p = part(b, arg(c, 1), "PRIV", &l); return p ? blob_dup(p, l, P(void *, 4)) : E_FAIL; } if (U32(3)) return INVALID_CALL; return repack(b, arg(c, 1), keep_part, U32(2), NULL, NULL, 0, P(void *, 4)); }
 static bool keep_not(const char *t, u32 p) { return !keep_part(t, p); }
 F(a_set_part) { u32 k = U32(2); if ((k != 10 && k != 11) || U32(3) || !P(void, 4)) return E_INVALIDARG; if (k == 11) { u32 l; const u8 *r = part(P(u8, 4), arg(c, 5), "RTS0", &l); if (!r) return E_INVALIDARG; return repack(P(u8, 0), arg(c, 1), keep_not, 11, "RTS0", r, l, P(void *, 6)); } return repack(P(u8, 0), arg(c, 1), keep_not, 10, "PRIV", P(void, 4), arg(c, 5), P(void *, 6)); }
 F(a_in_sig) { return repack(P(u8, 0), arg(c, 1), keep_part, 0, NULL, NULL, 0, P(void *, 2)); }
@@ -2805,7 +3001,7 @@ F(rf_bind) { return bind_desc(P(Rf, 0), U32(1), P(void, 2)); }
 F(rf_bind_n) { Rf *r = P(Rf, 0); if (P(char, 1)) for (u32 i = 0; i < r->nres; i++) if (!strcmp(rdstr(r, rd32(r, r->reso + (rd32(r, 40) == 40 ? 40 : 32) * i)), P(char, 1))) return bind_desc(r, i, P(void, 2)); return E_INVALIDARG; }
 static u32 sig_desc(Rf *r, int k, u32 i, void *out) {
     if (!out || i >= (u32)r->nsig[k]) return E_INVALIDARG; ShElem *e = &r->sig[k][i]; struct { const char *n; u32 idx, reg, sys, type; u8 mask, rw; u32 stream, prec; } *d = out; memset(d, 0, sizeof *d); u32 sys = e->sysval;
-    if (k == 1 && !(r->ver >> 16)) { static const struct { const char *n; u32 v; } m[] = { { "SV_Target", 64 }, { "SV_Depth", 65 }, { "SV_Coverage", 66 }, { "SV_DepthGreaterEqual", 67 }, { "SV_DepthLessEqual", 68 } }; for (size_t q = 0; q < COUNT(m); q++) if (strlen(e->name) == strlen(m[q].n) && ieq(e->name, m[q].n, strlen(e->name))) sys = m[q].v; }
+    if (k == 1 && !(r->ver >> 16)) { static const struct { const char *n; u32 v; } m[] = { { "SV_Target", 64 }, { "SV_Depth", 65 }, { "SV_Coverage", 66 }, { "SV_DepthGreaterEqual", 67 }, { "SV_DepthLessEqual", 68 }, { "SV_StencilRef", 69 } }; for (size_t q = 0; q < COUNT(m); q++) if (strlen(e->name) == strlen(m[q].n) && ieq(e->name, m[q].n, strlen(e->name))) sys = m[q].v; }
     d->n = e->name; d->idx = e->index; d->reg = e->reg == 255 ? ~0u : e->reg; d->sys = sys; d->type = e->type; d->mask = e->mask; d->rw = e->used; d->stream = e->stream; return S_OK;
 }
 F(rf_in) { return sig_desc(P(Rf, 0), 0, U32(1), P(void, 2)); }
@@ -2837,8 +3033,8 @@ F(ty_eq) { RNode *a = P(RNode, 0), *b = P(RNode, 1); if (!a->ok || !b || !b->ok)
 F(ty_null) { (void)c; return 0; }
 F(ty_false) { (void)c; return D3D_FALSE; }
 F(a_reflect) {
-    const u8 *b = P(u8, 0); size_t n = arg(c, 1); void **out = P(void *, 3); if (!out) return E_INVALIDARG; *out = NULL; u32 l, sl; if (!dx_ok(b, n)) return E_INVALIDARG; if (!P(Guid, 2)) return E_INVALIDARG; u32 d1 = P(Guid, 2)->a; if (d1 != 0x8d536ca1 && d1 != 0x0a233719 && d1 != 0x17f27486 && d1 != 0x5a58797d && d1 != 0) return E_NOINTERFACE;
-    if (!part(b, n, "RDEF", &l)) return E_FAIL; Rf *r = calloc(1, sizeof *r); if (!r) return E_OUTOFMEMORY; r->node = calloc(65536 / 4, sizeof(RNode)); r->blob = malloc(n); if (!r->blob || !r->node) { free(r->blob); free(r->node); free(r); return E_OUTOFMEMORY; } memcpy(r->blob, b, n); r->size = n; r->rd = part(r->blob, n, "RDEF", &r->rl); r->v12 = d1 == 0x5a58797d;
+    const u8 *b = P(u8, 0); size_t n = arg(c, 1); void **out = P(void *, 3); if (!out) return E_INVALIDARG; *out = NULL; u32 sl; if (!dx_ok(b, n)) return INVALID_CALL; if (!P(Guid, 2)) return E_INVALIDARG; u32 d1 = P(Guid, 2)->a; if (d1 != 0x8d536ca1 && d1 != 0x0a233719 && d1 != 0x17f27486 && d1 != 0x5a58797d && d1 != 0) return E_INVALIDARG;
+    Rf *r = calloc(1, sizeof *r); if (!r) return E_OUTOFMEMORY; r->node = calloc(65536 / 4, sizeof(RNode)); r->blob = malloc(n); if (!r->blob || !r->node) { free(r->blob); free(r->node); free(r); return E_OUTOFMEMORY; } memcpy(r->blob, b, n); r->size = n; r->rd = part(r->blob, n, "RDEF", &r->rl); if (!r->rd) r->rl = 0; r->v12 = d1 == 0x5a58797d;
     static const ApiFn f[] = { rf_qi, rf_add, rf_rel, rf_desc, rf_cb_i, rf_cb_n, rf_bind, rf_in, rf_out, rf_pc, rf_var, rf_bind_n, rf_mov, rf_movc, rf_conv, rf_bit, rf_prim, rf_freq, rf_bit, rf_level, rf_group, rf_req }; static const ApiFn fc[] = { cb_desc, cb_var_i, cb_var_n }, fv[] = { var_desc, var_type, var_buf, var_slot }, ft[] = { ty_desc, ty_mem_i, ty_mem_n, ty_mem_nm, ty_eq, ty_null, ty_null, ty_null, ty_null, ty_false, ty_false };
     r->vt = com_vtable("ID3D11ShaderReflection", f, COUNT(f)); vt_cb = com_vtable("ID3D11ShaderReflectionConstantBuffer", fc, 3); vt_var = com_vtable("ID3D11ShaderReflectionVariable", fv, 4); vt_ty = com_vtable("ID3D11ShaderReflectionType", ft, 11); r->ref = 1;
     r->none_cb = (RNode){ .vt = vt_cb, .r = r }; r->none_var = (RNode){ .vt = vt_var, .r = r }; r->none_ty = (RNode){ .vt = vt_ty, .r = r };
@@ -2851,4 +3047,6 @@ F(a_reflect) {
 #define ROWS(d) { d, "D3DCompile", a_compile, NULL }, { d, "D3DCompile2", a_compile2, NULL }, { d, "D3DCompileFromFile", a_compile_file, NULL }, { d, "D3DPreprocess", a_preprocess, NULL }, { d, "D3DCreateBlob", a_create_blob, NULL }, { d, "D3DReadFileToBlob", a_read, NULL }, { d, "D3DWriteBlobToFile", a_write, NULL }, \
     { d, "D3DGetBlobPart", a_part, NULL }, { d, "D3DSetBlobPart", a_set_part, NULL }, { d, "D3DStripShader", a_strip, NULL }, { d, "D3DReflect", a_reflect, NULL }, { d, "D3DDisassemble", a_disasm, NULL }, { d, "D3DGetInputSignatureBlob", a_in_sig, NULL }, { d, "D3DGetOutputSignatureBlob", a_out_sig, NULL }, { d, "D3DGetInputAndOutputSignatureBlob", a_io_sig, NULL }, { d, "D3DGetDebugInfo", a_debug, NULL }
 #include "nt_shader10.h"
-const Api api_d3dc[] = { SHADER10("d3d10"), SHADER10("d3d10_1"), ROWS("d3dcompiler_47"), ROWS("d3dcompiler_46"), ROWS("d3dcompiler_43"), { 0 } };
+#include "nt_shaderlib.h"
+#include "nt_fx10.h"
+const Api api_d3dc[] = { SHADER10("d3d10"), SHADER10("d3d10_1"), ROWS("d3dcompiler_47"), SHADERLIB("d3dcompiler_47"), ROWS("d3dcompiler_46"), ROWS("d3dcompiler_43"), { 0 } };

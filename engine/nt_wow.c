@@ -126,6 +126,24 @@ static const char *method_sig(u32 iface, int slot) {
     }
     return s;
 }
+// Giao diện a là phần đầu của b (ID3D11Resource và ID3D11Texture2D): mã gọi theo a dùng được bảng của b.
+static bool iface_starts(u32 a, u32 b) {
+    static _Atomic u64 seen[1024]; const u64 key = (u64)(a + 1) << 33 | (u64)b << 1; _Atomic u64 *s = &seen[(a * 31 + b) & 1023]; const u64 v = atomic_load_explicit(s, memory_order_relaxed);
+    if ((v & ~1ull) == key) return v & 1;
+    int n = method_count(a); bool ok = n <= method_count(b);
+    for (int j = 0; j < n && ok; j++) ok = !strcmp(method_sig(a, j), method_sig(b, j));
+    atomic_store_explicit(s, key | ok, memory_order_relaxed); return ok;
+}
+static u32 iface_table(u32 iface) { // giữ proxy_mu
+    if (!iface_vtbl[iface]) {
+        const WowIface *f = &wow_ifaces[iface]; int count = method_count(iface);
+        u32 *v = wow_calloc((size_t)count, 4);
+        if (!v) die("hết bộ nhớ thấp");
+        for (int j = 0; j < count; j++) v[j] = method_stub(method_sig(iface,j), f->name, j);
+        iface_vtbl[iface] = (u32)(u64)v;
+    }
+    return iface_vtbl[iface];
+}
 // Một đối tượng của engine chỉ có một bảng hàm. Khi hàm trả nó ra dưới tên giao diện cha (GetTexture trả IDirect3DBaseTexture9, GetResource trả ID3D11Resource,
 // QueryInterface IUnknown) thì mã 32 bit vẫn phải nhận đúng con trỏ cũ và gọi được mọi hàm của giao diện con: dùng giao diện ghi trên bảng hàm nếu nó nối dài giao diện được hỏi.
 extern const char *com_vtable_name(u64 at);
@@ -136,12 +154,7 @@ static u32 own_iface(u64 real, u32 iface) { // gọi khi giữ proxy_mu
     if (seen[h].vt == vt && seen[h].asked == iface) return seen[h].own;
     const char *name = com_vtable_name(vt);
     for (u32 k = 0; name && k < wow_iface_count; k++) if (!strcmp(wow_ifaces[k].name, name)) { own = k; break; }
-    int n = method_count(iface);
-    if (own != iface) {
-        const char *a = method_sig(iface, 0), *b = method_sig(own, 0); bool same = method_count(own) >= n;
-        for (int k = 0; same && k < n; k++) { same = !strcmp(a, b); a += strlen(a) + 1; b += strlen(b) + 1; }
-        if (!same) own = iface;
-    }
+    if (own != iface && !iface_starts(iface, own)) own = iface;
     seen[h].vt = vt; seen[h].asked = iface; seen[h].own = own;
     return own;
 }
@@ -152,19 +165,15 @@ static u32 wrap_as(u64 real, u32 iface, bool live) { // live: real chắc chắn
     pthread_mutex_lock(&proxy_mu);
     if (!proxies) { proxies = wow_mmap(PROXIES * sizeof(Proxy), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0); iface_vtbl = calloc(wow_iface_count, 4); if (proxies == MAP_FAILED || !iface_vtbl) die("hết bộ nhớ thấp"); }
     if (live) iface = own_iface(real, iface);
-    u32 h = (u32)((real * 31 + iface) * 0x9e3779b97f4a7c15ull >> 47), k;
-    while ((k = proxy_hash[h]) && (proxies[k].real != real || proxies[k].iface != iface)) h = (h + 1) & (PROXIES * 2 - 1);
+    u32 h = (u32)(real * 0x9e3779b97f4a7c15ull >> 47), k;
+    // Một đối tượng chỉ có một địa chỉ: chương trình so con trỏ lấy qua ID3D11Resource với con trỏ ID3D11Texture2D. Gặp giao diện dài hơn thì đổi bảng của bản cũ.
+    for (; (k = proxy_hash[h]); h = (h + 1) & (PROXIES * 2 - 1)) if (proxies[k].real == real) {
+        if (proxies[k].iface == iface || iface_starts(iface, proxies[k].iface)) break;
+        if (iface_starts(proxies[k].iface, iface)) { proxies[k].iface = iface; proxies[k].vtbl = iface_table(iface); break; }
+    }
     if (!k) {
         if (++proxy_n >= PROXIES) die("chương trình 32 bit cầm quá nhiều đối tượng COM");
-        const WowIface *f = &wow_ifaces[iface];
-        if (!iface_vtbl[iface]) {
-            int count = method_count(iface);
-            u32 *v = wow_calloc((size_t)count, 4);
-            if (!v) die("hết bộ nhớ thấp");
-            for (int j = 0; j < count; j++) v[j] = method_stub(method_sig(iface,j), f->name, j);
-            iface_vtbl[iface] = (u32)(u64)v;
-        }
-        k = proxy_n; proxies[k] = (Proxy){ iface_vtbl[iface], iface, real }; proxy_hash[h] = k;
+        k = proxy_n; proxies[k] = (Proxy){ iface_table(iface), iface, real }; proxy_hash[h] = k;
     }
     pthread_mutex_unlock(&proxy_mu);
     return (u32)(u64)&proxies[k];
@@ -356,7 +365,7 @@ static void *spread(const void *fmt, bool wide, int scan, u32 **src, u64 *out, i
 typedef struct { const char *name, *sig, *dll; ApiFn fn; const WowSpecial *special; u16 bytes; bool stdcall_, scan; i8 copy, cs; char hook; i16 slot; u8 group; u16 vk; } Nat; // slot > 0: hàm thứ slot - 1 của một giao diện COM
 static int scan_kind(const Nat *x, const u64 *v) { return !x->scan ? 0 : strstr(x->name, "scanf_s") || (!strncmp(x->name, "__stdio_common", 14) && v[0] & 1) || (!strncmp(x->name, "__conio_common", 14) && v[0] & 1) ? 2 : 1; }
 // Hàm trả về con trỏ tới vùng tĩnh của engine: chép xuống vùng thấp. Số dương: chừng ấy byte. -1: chuỗi, -2: chuỗi rộng, -3: struct lconv
-static const struct { const char *name; i8 copy; } copies[] = { { "localtime", 36 }, { "gmtime", 36 }, { "_localtime32", 36 }, { "_gmtime32", 36 }, { "_localtime64", 36 }, { "_gmtime64", 36 }, { "asctime", -1 }, { "ctime", -1 }, { "_ctime32", -1 }, { "_ctime64", -1 },
+static const struct { const char *name; i8 copy; } copies[] = { { "localtime", 36 }, { "gmtime", 36 }, { "_localtime32", 36 }, { "_gmtime32", 36 }, { "_localtime64", 36 }, { "_gmtime64", 36 }, { "asctime", -1 }, { "D3D10GetVertexShaderProfile", -1 }, { "D3D10GetPixelShaderProfile", -1 }, { "D3D10GetGeometryShaderProfile", -1 }, { "D3DXGetVertexShaderProfile", -1 }, { "D3DXGetPixelShaderProfile", -1 }, { "ctime", -1 }, { "_ctime32", -1 }, { "_ctime64", -1 },
     { "strerror", -1 }, { "_strerror", -1 }, { "setlocale", -1 }, { "getenv", -1 }, { "inet_ntoa", -1 }, { "GetCommandLineA", -1 }, { "tmpnam", -1 }, { "_wcserror", -2 }, { "_wasctime", -2 }, { "_wctime", -2 }, { "_wgetenv", -2 }, { "GetCommandLineW", -2 }, { "_wsetlocale", -2 }, { "localeconv", -3 },
     { "wine_get_version", -1 } };
 __thread int *wow_errno;                    // errno của engine cho luồng này, đã được chương trình hỏi tới
@@ -379,6 +388,8 @@ static const char *sig_find(const char *name) {
     static const struct { const char *name, *sig; } nt_overrides[] = {
         // r/R: OBJECT_ATTRIBUTES bắt buộc/tùy chọn. 0g: hai WORD và con trỏ.
         // h/o: PHANDLE bắt buộc/tùy chọn, l: PLONG tùy chọn, j: IO_STATUS_BLOCK khi mở/tạo tệp.
+        {"D3DX10CreateEffectFromFileA","sipQUlxpiiUc6UcwpIcvIb3p"}, {"D3DX10CreateEffectFromFileW","sipQUlxpiiUc6UcwpIcvIb3p"}, {"D3DX10CreateEffectFromMemory","sipipQUlxpiiUc6UcwpIcvIb3p"},
+        {"D3DSetBlobPart","sipiiipiIb3"}, {"D3DDisassembleRegion","sipiipiiPIb3"}, {"D3DGetTraceInstructionOffsets","sipiiiipp"},
         {"NtCreateSection","sihiRpiip"}, {"NtCreateSectionEx","sihiRpiippi"},
         {"NtMapViewOfSection","sippPiipPiii"}, {"NtMapViewOfSectionEx","sippPpPiipi"},
         {"NtDuplicateObject","sipppoiii"}, {"NtQueryDirectoryFile","sippppS3bpiiiT0gi"},
@@ -1145,9 +1156,9 @@ void wow_native(Cpu *c, u32 k) {
     u32 before = audit ? get_err(c) : 0;
     if (audit) api_enter(x->name);
     bool outer = fl_detail() && fl_begin(x->group);
-    extern bool dxgi_private32(ApiFn, u32 *, u64 *);
+    extern bool dxgi_private32(ApiFn, u32 *, u64 *), d3d11_private32(ApiFn, u32 *, u64 *);
     if (x->vk && fn) v = vk32_call(c, x->vk, a);
-    else if (!(x->slot && dxgi_private32(fn,a,&v)) && (!x->special || !x->special->fn(c, a, &v))) {
+    else if (!(x->slot && (dxgi_private32(fn,a,&v) || d3d11_private32(fn,a,&v))) && (!x->special || !x->special->fn(c, a, &v))) {
         if (!fn && audit) api_error(x->dll,x->name,127);
         if (!fn) die("chưa có hàm %s, bị gọi từ %#x (chương trình 32 bit)", x->name, back);
         if (!x->hook) v = thunk(c, x, fn, a, sp);

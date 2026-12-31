@@ -18,6 +18,7 @@ static u32 scene_code(const void *blob, size_t size) {
 static _Atomic u32 scene_serial11 = 1;
 #include "d3d_bc.h"
 #include "nt_obj.h"
+#include <math.h>
 #include <sched.h>
 #include <unistd.h>
 #include <stddef.h>
@@ -44,7 +45,7 @@ enum { CPU_WRITE = 0x10000, CPU_READ = 0x20000 };
 enum { M_MIPS = 1, M_SHARED = 2, M_CUBE = 4, M_INDIRECT = 0x10, M_RAW = 0x20, M_STRUCT = 0x40, M_CLAMP = 0x80, M_KEYED = 0x100, M_NT = 0x800, M_TILED = 0x40000 };
 
 typedef struct Dv Dv; typedef struct Cx Cx; typedef struct Gam Gam;
-typedef struct Priv { struct Priv *next; Guid id; u32 size; _Atomic u32 refs; bool unk; u8 data[]; } Priv;
+typedef struct Priv { struct Priv *next; Guid id; u32 size, low; _Atomic u32 refs; bool unk; u8 data[]; } Priv;
 typedef struct Ob { u64 vt; _Atomic u64 ref; Dv *dev; Priv *priv; struct Ob *next; u8 kind, sub; } Ob; // ref: 32 bit thấp là lượt của chương trình, 32 bit cao là lượt gắn. next: danh sách gộp trùng
 typedef struct { u64 vt; Ob *own; } Sub;            // giao diện phụ, cùng đời với đối tượng chính
 // Shared memory contains no process-local pointers. Ownership protects the pixel
@@ -62,14 +63,16 @@ typedef struct {
 typedef struct Res Res;
 struct Res {
     Ob o; u32 generation; Sub surf, dxres, km; Keyed *key; Res *from; u64 share; GBuf *b; GTex *t; const DxFmt *f;
-    u32 w, h, d, layers, mips, fmt, samples, quality, usage, bind, cpu, misc, stride, layout, evict; float min_lod;
+    u32 w, h, d, layers, mips, fmt, samples, quality, usage, bind, cpu, misc, stride, layout, evict; float min_lod; bool chain; // chain: ảnh nền của swap chain
     _Atomic u32 nsrv, nout;                         // đang gắn làm đầu vào, đầu ra ở mọi ngữ cảnh: 0 thì khỏi dò xung đột
     _Atomic u32 nview;                              // số view chương trình còn cầm: ResizeBuffers phải từ chối
     Res *uv; u8 *flat; u32 flat_row, flat_how;      // NV12, P010: ảnh thật là hai ảnh thường, Y ở đây và UV (nửa cỡ) ở uv. flat: vùng liền cả hai lớp đưa cho chương trình lúc Map
 }; // from: bản gốc khi mở bằng OpenSharedResource. share: handle đã phát
 typedef struct { Ob o; Res *res; GView *v; GViewDesc view; u32 desc[8]; u32 mip, mips, layer, layers; bool rd, rs; GBuf *counter; } View;
 typedef struct { u32 mask; GShader *shader; } Linear11;
-typedef struct Sha { Ob o; u32 linear; Linear11 *_Atomic variant; u32 hints, serial; GShader *s, *_Atomic two, *_Atomic ms[6]; void *blob; size_t size; bool uav, dual, count; void *link; struct Sha *original; u32 nc; void *ci[]; } Sha; // ms: bản cho đích 2, 4, 8, 16, 32 mẫu khi shader hỏi số mẫu (count). two: bản trộn hai nguồn, dịch lúc cần; blob giữ lại cho việc đó
+typedef struct SoVar { struct SoVar *next; u32 from; GShader *shader; } SoVar;
+typedef struct { SoField *decl; u32 n, stride[4]; int raster; SoVar *_Atomic made; } SoPass; // stream output đặt lên mã VS hay DS: ghi ra từ chính tầng đứng trước GS
+typedef struct Sha { Ob o; u32 linear; Linear11 *_Atomic variant; u32 hints, serial; GShader *s, *_Atomic two, *_Atomic ms[6]; void *blob; size_t size; bool uav, dual, count; void *link; SoPass *pass; u32 uid; struct Sha *original; u32 nc; void *ci[]; } Sha; // ms: bản cho đích 2, 4, 8, 16, 32 mẫu khi shader hỏi số mẫu (count). two: bản trộn hai nguồn, dịch lúc cần; blob giữ lại cho việc đó
 typedef struct {
     ScenePlan plan;
     unsigned draws;
@@ -203,12 +206,12 @@ static void priv_free(Priv *p) {
     if (p->unk && self) { void *u; memcpy(&u, p->data, sizeof u); com_call(u, 2, 0, NULL); }
     free(p);
 }
-static u32 priv_set(Ob *o, const Guid *id, u32 size, const void *data, bool unk) {
+static u32 priv_set(Ob *o, const Guid *id, u32 size, const void *data, bool unk, u32 low) { // low: con trỏ 32 bit mà chương trình đưa vào
     Priv *n = NULL;
     if (!id) return E_INVALIDARG;
     if (data) {
         if (!(n = malloc(sizeof *n + size))) return E_OUTOFMEMORY;
-        atomic_init(&n->refs, 1); n->id = *id; n->size = size; n->unk = unk; memcpy(n->data, data, size);
+        atomic_init(&n->refs, 1); n->id = *id; n->size = size; n->unk = unk; n->low = low; memcpy(n->data, data, size);
         if (unk) { void *u; memcpy(&u, data, sizeof u); com_call(u, 1, 0, NULL); }
     }
     Dv *d = o->dev; Priv *old = NULL;
@@ -219,12 +222,13 @@ static u32 priv_set(Ob *o, const Guid *id, u32 size, const void *data, bool unk)
     if (old) priv_free(old);
     return n || old ? D3D_OK : D3D_FALSE;
 }
-static u32 priv_get(Ob *o, const Guid *id, u32 *size, void *data) {
+static u32 priv_get(Ob *o, const Guid *id, u32 *size, void *data, bool narrow) {
     if (!size || !id) return E_INVALIDARG;
     Dv *d = o->dev; u32 r = DXGI_ERROR_NOT_FOUND; void *unk = NULL;
     pthread_mutex_lock(&d->mu);
     Priv *p = o->priv; while (p && !guid_eq(&p->id, id)) p = p->next;
     if (!p) *size = 0;
+    else if (narrow && p->low) { u32 have = *size; *size = 4; r = !data || have >= 4 ? D3D_OK : DXGI_ERROR_MORE_DATA; if (!r && data) { memcpy(data, &p->low, 4); atomic_fetch_add_explicit(&p->refs, 1, memory_order_relaxed); memcpy(&unk, p->data, sizeof unk); } }
     else if (!data) { *size = p->size; r = D3D_OK; }
     else if (*size < p->size) { *size = p->size; r = DXGI_ERROR_MORE_DATA; }
     else { memcpy(data, p->data, p->size); *size = p->size; r = D3D_OK; if (p->unk) { atomic_fetch_add_explicit(&p->refs, 1, memory_order_relaxed); memcpy(&unk, p->data, sizeof unk); } }
@@ -232,20 +236,33 @@ static u32 priv_get(Ob *o, const Guid *id, u32 *size, void *data) {
     if (unk) { com_call(unk, 1, 0, NULL); priv_free(p); }
     return r;
 }
-F(o_GetPrivateData) { return priv_get(P(Ob, 0), P(Guid, 1), P(u32, 2), P(void, 3)); }
-F(o_SetPrivateData) { return priv_set(P(Ob, 0), P(Guid, 1), U32(2), P(void, 3), false); }
-F(o_SetPrivateDataInterface) { u64 u = arg(c, 2); return priv_set(P(Ob, 0), P(Guid, 1), 8, &u, u != 0); }
+F(o_GetPrivateData) { return priv_get(P(Ob, 0), P(Guid, 1), P(u32, 2), P(void, 3), false); }
+F(o_SetPrivateData) { return priv_set(P(Ob, 0), P(Guid, 1), U32(2), P(void, 3), false, 0); }
+F(o_SetPrivateDataInterface) { u64 u = arg(c, 2); return priv_set(P(Ob, 0), P(Guid, 1), 8, u ? &u : NULL, u != 0, 0); }
+// Mã 32 bit: con trỏ lưu bằng SetPrivateDataInterface đọc lại chỉ dài 4 byte
+bool d3d11_private32(ApiFn fn, u32 *a, u64 *out);
+bool d3d11_private32(ApiFn fn, u32 *a, u64 *out) {
+    extern u64 wow_ptr64(u32), wow_obj64(u32, u32);
+    if (fn != o_SetPrivateDataInterface && fn != o_GetPrivateData) return false;
+    Ob *o = (Ob *)wow_ptr64(a[0]); const Guid *id = (const Guid *)(u64)a[1];
+    if (fn == o_GetPrivateData) *out = priv_get(o, id, (u32 *)(u64)a[2], (void *)(u64)a[3], true);
+    else { u64 u = wow_obj64(a[2], 0); *out = priv_set(o, id, 8, u ? &u : NULL, u != 0, a[2]); }
+    return true;
+}
 
 // ======== tài nguyên ========
 F(r_GetType) { if (P(u32, 1)) *P(u32, 1) = P(Ob, 0)->kind - K_BUF + 1u; return 0; }
 F(r_SetEviction) { P(Res, 0)->evict = U32(1); return 0; }
 F(r_GetEviction) { return P(Res, 0)->evict; }
-F(b_GetDesc) { Res *r = P(Res, 0); u32 *d = P(u32, 1); d[0] = r->w; d[1] = r->usage; d[2] = r->bind; d[3] = r->cpu; d[4] = r->misc; if (!r->o.dev->d10) d[5] = r->stride; return 0; }
-F(t1_GetDesc) { Res *r = P(Res, 0); u32 v[8] = { r->w, r->mips, r->layers, r->fmt, r->usage, r->bind, r->cpu, r->misc }; memcpy(P(void, 1), v, sizeof v); return 0; }
-static u64 t2_desc(Cpu *c, int n) { Res *r = P(Res, 0); u32 v[12] = { r->w, r->h, r->mips, r->layers, r->fmt, r->samples, r->quality, r->usage, r->bind, r->cpu, r->misc, r->layout }; memcpy(P(void, 1), v, (size_t)n * 4); return 0; }
+// D3D10 đánh số cờ khác: KEYEDMUTEX 0x10, GDI 0x20
+static u32 misc_in(const Dv *d, u32 m) { return !d->d10 ? m : m & ~0x37u ? M_TILED : (m & 7) | (m & 0x30) << 4; }
+static u32 misc_out(const Res *r) { return r->o.dev->d10 ? (r->misc & 7) | (r->misc >> 4 & 0x30) : r->misc; }
+F(b_GetDesc) { Res *r = P(Res, 0); u32 *d = P(u32, 1); d[0] = r->w; d[1] = r->usage; d[2] = r->bind; d[3] = r->cpu; d[4] = misc_out(r); if (!r->o.dev->d10) d[5] = r->stride; return 0; }
+F(t1_GetDesc) { Res *r = P(Res, 0); u32 v[8] = { r->w, r->mips, r->layers, r->fmt, r->usage, r->bind, r->cpu, misc_out(r) }; memcpy(P(void, 1), v, sizeof v); return 0; }
+static u64 t2_desc(Cpu *c, int n) { Res *r = P(Res, 0); u32 v[12] = { r->w, r->h, r->mips, r->layers, r->fmt, r->samples, r->quality, r->usage, r->bind, r->cpu, misc_out(r), r->layout }; memcpy(P(void, 1), v, (size_t)n * 4); return 0; }
 F(t2_GetDesc) { return t2_desc(c, 11); }
 F(t2_GetDesc1) { return t2_desc(c, 12); }
-static u64 t3_desc(Cpu *c, int n) { Res *r = P(Res, 0); u32 v[10] = { r->w, r->h, r->d, r->mips, r->fmt, r->usage, r->bind, r->cpu, r->misc, r->layout }; memcpy(P(void, 1), v, (size_t)n * 4); return 0; }
+static u64 t3_desc(Cpu *c, int n) { Res *r = P(Res, 0); u32 v[10] = { r->w, r->h, r->d, r->mips, r->fmt, r->usage, r->bind, r->cpu, misc_out(r), r->layout }; memcpy(P(void, 1), v, (size_t)n * 4); return 0; }
 F(t3_GetDesc) { return t3_desc(c, 9); }
 F(t3_GetDesc1) { return t3_desc(c, 10); }
 
@@ -259,7 +276,8 @@ static bool usage_ok(u32 usage, u32 bind, u32 cpu, bool has_init) { // luật c�
     if (usage == U_IMMUTABLE && (!has_init || cpu || bind & ~(u32)(B_VERTEX | B_INDEX | B_CONST | B_SRV) || !bind)) return false;
     if (usage == U_DYNAMIC && (cpu != CPU_WRITE || !bind || bind & ~(u32)(B_VERTEX | B_INDEX | B_CONST | B_SRV))) return false;
     if (usage == U_STAGING && (bind || !cpu)) return false;
-    return true;
+    if (usage == U_DEFAULT && cpu) return false;
+    return !(bind & ~0x6ffu);
 }
 static u32 g_use(u32 bind, u32 misc) {
     static const u16 m[8] = { G_VERTEX, G_INDEX, G_CONST, G_SRV, G_SO, G_RT, G_DEPTH, G_UAV };
@@ -269,11 +287,13 @@ static u32 g_use(u32 bind, u32 misc) {
 static u32 make_buffer(Dv *d, u32 size, u32 usage, u32 bind, u32 cpu, u32 misc, u32 stride, const Init11 *init, void **out) {
     if (out) *out = NULL;
     if (!size || (bind & B_DS) || (init && !init->p) || !usage_ok(usage, bind, cpu, init != NULL)) return E_INVALIDARG;
-    if (bind & B_CONST && (bind != B_CONST || (size & 15) || (size > 65536 && (d->d10 || !d->caps.cb_offset)))) return E_INVALIDARG;
-    if (misc & M_STRUCT && (!stride || stride & 3 || stride > 2048 || size % stride || misc & M_RAW)) return E_INVALIDARG;
+    if (bind & B_CONST && (bind != B_CONST || (size & 15) || (size > 65536 && !d->caps.cb_offset))) return E_INVALIDARG;
+    if (misc & M_STRUCT && (!stride || stride & 3 || stride > 2048 || size % stride || misc & (M_RAW | M_INDIRECT) || bind & (B_VERTEX | B_INDEX | B_CONST))) return E_INVALIDARG;
+    if (misc & M_RAW && bind && !(bind & (B_SRV | B_UAV))) return E_INVALIDARG;
+    if (misc & (M_MIPS | M_CUBE | M_TILED) || (d->d10 && bind & B_UAV)) return E_INVALIDARG;
     if (!out) return D3D_FALSE;
     Res *r = ob_new(d, sizeof *r, K_BUF, 0); if (!r) return E_OUTOFMEMORY;
-    r->w = size; r->h = r->d = r->layers = r->mips = r->samples = 1; r->usage = usage; r->bind = bind; r->cpu = cpu; r->misc = misc; r->stride = misc & M_STRUCT ? stride : 0;
+    r->evict = 0x78000000; r->w = size; r->h = r->d = r->layers = r->mips = r->samples = 1; r->usage = usage; r->bind = bind; r->cpu = cpu; r->misc = misc; r->stride = misc & M_STRUCT ? stride : 0;
     r->surf = (Sub){ vt_surf, &r->o }; r->dxres = (Sub){ vt_dxres, &r->o };
     r->b = gbuf_new(d->d, size, g_use(bind, misc), usage == U_STAGING ? G_STAGING : usage == U_DYNAMIC ? G_DYNAMIC : G_DEFAULT, init ? (const void *)init->p : NULL);
     if (!r->b) { ob_rel(r); return E_OUTOFMEMORY; }
@@ -306,6 +326,7 @@ static bool typed_uav11(u32 fmt) {
     default: return false;
     }
 }
+static u32 ms_levels(const Dv *d, const Res *t);
 static u32 make_tex(Dv *d, int kind, Res t, const Init11 *init, void **out) { // t: chỉ các trường mô tả
     if (out) *out = NULL;
     if (planar(t.fmt)) return make_planar(d, kind, t, init, out);
@@ -316,6 +337,11 @@ static u32 make_tex(Dv *d, int kind, Res t, const Init11 *init, void **out) { //
     const VkPhysicalDeviceLimits *lim = &d->d->props.limits;
     if (kind == K_TEX1 ? t.w > lim->maxImageDimension1D : kind == K_TEX2 ? most > lim->maxImageDimension2D : most > lim->maxImageDimension3D) return E_INVALIDARG;
     if (t.layers > 2048 || t.samples > 32 || t.samples & (t.samples - 1) || (t.samples > 1 && (t.mips > 1 || t.usage != U_DEFAULT || t.bind & B_UAV || init))) return E_INVALIDARG;
+    if (t.quality && (t.samples < 2 || (t.quality < 0xfffffffeu && t.quality >= ms_levels(d, &t)))) return E_INVALIDARG; // 0xffffffff, 0xfffffffe: mẫu chuẩn và mẫu tâm
+    if (t.misc & (M_INDIRECT | M_RAW | M_STRUCT) || (t.misc & (M_SHARED | M_KEYED)) == (M_SHARED | M_KEYED)) return E_INVALIDARG;
+    const bool zfmt = t.fmt == 20 || t.fmt == 40 || t.fmt == 45 || t.fmt == 55, zpart = t.fmt == 21 || t.fmt == 22 || t.fmt == 46 || t.fmt == 47; // đã chốt kiểu D*: chỉ làm chiều sâu. Muốn đọc thì tạo typeless
+    if ((zfmt && t.bind & ~(u32)B_DS) || (zpart && t.bind & (B_RT | B_DS)) || (t.bind & B_DS && !zfmt && t.fmt != t.f->typeless)) return E_INVALIDARG;
+    if (kind == K_TEX3 && most > 2048) return E_INVALIDARG;
     if (!usage_ok(t.usage, t.bind, t.cpu, init != NULL) || t.bind & (B_VERTEX | B_INDEX | B_CONST | B_SO)) return E_INVALIDARG;
     if (t.bind & B_DS && (!t.f->depth || t.bind & (B_RT | B_UAV) || kind == K_TEX3)) return E_INVALIDARG;
     // Windows cho phép tạo ảnh sRGB với B_UAV nhưng không tạo UAV mang kiểu sRGB.
@@ -326,7 +352,7 @@ static u32 make_tex(Dv *d, int kind, Res t, const Init11 *init, void **out) { //
     }
     if (t.misc & M_CUBE && (kind != K_TEX2 || t.layers % 6 || t.w != t.h || t.samples > 1)) return E_INVALIDARG;
     if (t.misc & M_MIPS && (t.bind & (B_RT | B_SRV)) != (B_RT | B_SRV)) return E_INVALIDARG;
-    if (t.usage == U_DYNAMIC && (t.mips > 1)) return E_INVALIDARG;
+    if (t.usage == U_DYNAMIC && (t.mips > 1 || t.layers > 1)) return E_INVALIDARG;
     if (t.misc & M_TILED) return E_INVALIDARG;
     if (t.f->bw > 1 && (t.w % t.f->bw || t.h % t.f->bh || t.bind & (B_RT | B_DS | B_UAV))) return E_INVALIDARG;
     VkFormat fmt = t.bind & B_DS ? t.f->depth : t.f->vk;
@@ -336,7 +362,7 @@ static u32 make_tex(Dv *d, int kind, Res t, const Init11 *init, void **out) { //
     if (!out) return D3D_FALSE;
     if (init) { if (!(gi = malloc(n * sizeof *gi))) return E_OUTOFMEMORY; for (u32 k = 0; k < n; k++) gi[k] = (GInit){ (const void *)init[k].p, init[k].row, init[k].slice }; }
     Res *r = ob_new(d, sizeof *r, kind, 0); if (!r) { free(gi); return E_OUTOFMEMORY; }
-    Ob o = r->o; *r = t; r->o = o;
+    Ob o = r->o; *r = t; r->o = o; r->evict = 0x78000000;
     if (scene_enabled()) r->generation = atomic_fetch_add(&scene_serial11,1);
     r->surf = (Sub){ vt_surf, &r->o }; r->dxres = (Sub){ vt_dxres, &r->o };
     // Định dạng typeless, hay ảnh vừa vẽ vừa đọc theo sRGB, thì view được đổi định dạng
@@ -350,17 +376,17 @@ static u32 make_tex(Dv *d, int kind, Res t, const Init11 *init, void **out) { //
     if (!r->t || (t.misc & M_KEYED && !(r->key = keyed_new()))) { ob_rel(r); return E_OUTOFMEMORY; }
     return (u32)give(out, r);
 }
-F(d_CreateBuffer) { u32 *p = P(u32, 1); return p ? make_buffer(dv_of(c), p[0], p[1], p[2], p[3], p[4], dv_of(c)->d10 ? 0 : p[5], P(Init11, 2), P(void *, 3)) : E_INVALIDARG; }
-F(d_CreateTexture1D) { u32 *p = P(u32, 1); if (!p) return E_INVALIDARG; return make_tex(dv_of(c), K_TEX1, (Res){ .w = p[0], .h = 1, .d = 1, .mips = p[1], .layers = p[2], .samples = 1, .fmt = p[3], .usage = p[4], .bind = p[5], .cpu = p[6], .misc = p[7] }, P(Init11, 2), P(void *, 3)); }
+F(d_CreateBuffer) { u32 *p = P(u32, 1); return p ? make_buffer(dv_of(c), p[0], p[1], p[2], p[3], misc_in(dv_of(c), p[4]), dv_of(c)->d10 ? 0 : p[5], P(Init11, 2), P(void *, 3)) : E_INVALIDARG; }
+F(d_CreateTexture1D) { u32 *p = P(u32, 1); if (!p) return E_INVALIDARG; return make_tex(dv_of(c), K_TEX1, (Res){ .w = p[0], .h = 1, .d = 1, .mips = p[1], .layers = p[2], .samples = 1, .fmt = p[3], .usage = p[4], .bind = p[5], .cpu = p[6], .misc = misc_in(dv_of(c), p[7]) }, P(Init11, 2), P(void *, 3)); }
 static void gpu_trace(const char *op, u32 hr, u64 value, u32 detail);
-static u32 tex2(Cpu *c, u32 layout) { u32 *p = P(u32, 1); u32 hr = make_tex(dv_of(c), K_TEX2, (Res){ .w = p[0], .h = p[1], .d = 1, .mips = p[2], .layers = p[3], .fmt = p[4], .samples = p[5], .quality = p[6], .usage = p[7], .bind = p[8], .cpu = p[9], .misc = p[10], .layout = layout }, P(Init11, 2), P(void *, 3));
+static u32 tex2(Cpu *c, u32 layout) { u32 *p = P(u32, 1); u32 hr = make_tex(dv_of(c), K_TEX2, (Res){ .w = p[0], .h = p[1], .d = 1, .mips = p[2], .layers = p[3], .fmt = p[4], .samples = p[5], .quality = p[6], .usage = p[7], .bind = p[8], .cpu = p[9], .misc = misc_in(dv_of(c), p[10]), .layout = layout }, P(Init11, 2), P(void *, 3));
     if (hr >> 31 || (p[10] & (M_SHARED | M_NT | M_KEYED)))
         gpu_trace("CreateTexture2D", hr, ((u64)p[0] << 32) | p[1], (p[4] << 16) | (p[10] & 0xffff));
     return hr;
 }
 F(d_CreateTexture2D) { return P(u32, 1) ? tex2(c, 0) : E_INVALIDARG; }
 F(d_CreateTexture2D1) { u32 *p = P(u32, 1); return !p || p[11] ? E_INVALIDARG : tex2(c, p[11]); }
-static u32 tex3(Cpu *c) { u32 *p = P(u32, 1); return make_tex(dv_of(c), K_TEX3, (Res){ .w = p[0], .h = p[1], .d = p[2], .mips = p[3], .layers = 1, .samples = 1, .fmt = p[4], .usage = p[5], .bind = p[6], .cpu = p[7], .misc = p[8] }, P(Init11, 2), P(void *, 3)); }
+static u32 tex3(Cpu *c) { u32 *p = P(u32, 1); return make_tex(dv_of(c), K_TEX3, (Res){ .w = p[0], .h = p[1], .d = p[2], .mips = p[3], .layers = 1, .samples = 1, .fmt = p[4], .usage = p[5], .bind = p[6], .cpu = p[7], .misc = misc_in(dv_of(c), p[8]) }, P(Init11, 2), P(void *, 3)); }
 F(d_CreateTexture3D) { return P(u32, 1) ? tex3(c) : E_INVALIDARG; }
 F(d_CreateTexture3D1) { u32 *p = P(u32, 1); return !p || p[9] ? E_INVALIDARG : tex3(c); }
 
@@ -375,15 +401,24 @@ static bool stencil_view(u32 f) { return f == 22 || f == 47; } // X32_TYPELESS_G
 static u32 family(u32 f);
 static Res *plane_of(Res *r, u32 fmt) { if (!r->uv) return r; bool ten = r->fmt != 103; u32 f = family(fmt); return f == family(ten ? 56 : 61) ? r : f == family(ten ? 35 : 49) ? r->uv : NULL; } // định dạng của view chọn lớp, đúng như Windows
 static u32 family(u32 f) { const DxFmt *x = dx_format(f); return x && x->typeless ? x->typeless : f; }
+// Tài nguyên typeless: view nào cùng họ cũng được, miễn đã chốt kiểu và hợp vai trò. Tài nguyên đã chốt kiểu: view phải đúng kiểu đó, trừ ảnh nền được vẽ bằng bản sRGB.
+static bool view_fits(const Res *r, int kind, u32 f) {
+    const bool z = f == 20 || f == 40 || f == 45 || f == 55; const u32 all = r->f->typeless;
+    if (r->fmt != all) return f == r->fmt || (r->chain && kind == K_RTV && family(f) == family(r->fmt));
+    if (f == all) return false;
+    if (kind == K_UAV && r->f->bytes == 4 && r->f->bw == 1 && f >= 41 && f <= 43) return true; // R32_* đọc ghi được mọi họ 32 bit
+    return family(f) == all && z == (kind == K_DSV);
+}
 static u32 make_view(Dv *d, Res *r, int kind, const u32 *in, int words, void **out) {
     static const u32 need[4] = { B_SRV, B_UAV, B_RT, B_DS }, use[4] = { G_SRV, G_UAV, G_RT, G_DEPTH };
     if (out) *out = NULL;
     if (!r || r->o.dev != d || !(r->bind & need[kind - K_SRV])) return E_INVALIDARG;
     u32 v[8] = { 0 }; if (in) memcpy(v, in, (size_t)words * 4);
     if (kind == K_DSV && in) { static const u8 m[7] = { 0, V_1D, V_1DA, V_2D, V_2DA, V_2DMS, V_2DMSA }; if (v[1] > 6 || !v[1]) return E_INVALIDARG; v[1] = m[v[1]]; }
+    if (in && !v[1]) return E_INVALIDARG;
     u32 flags = kind == K_DSV ? v[2] : 0, *u = kind == K_DSV ? v + 3 : v + 2;
     if (!v[0]) v[0] = r->fmt;
-    bool ms = r->samples > 1, arr = r->layers > 1, whole = !in || !v[1];
+    bool ms = r->samples > 1, arr = r->layers > 1, whole = !in;
     if (whole) { // không có mô tả: nhìn cả tài nguyên
         memset(u, 0, 5 * 4 - (kind == K_DSV ? 4 : 0));
         bool srv = kind == K_SRV; u32 mips = srv ? ~0u : 0;
@@ -402,18 +437,19 @@ static u32 make_view(Dv *d, Res *r, int kind, const u32 *in, int words, void **o
     if (dim == V_BUF || (dim == V_BUFEX && kind == K_SRV)) {
         if (r->o.kind != K_BUF || kind == K_DSV) return E_INVALIDARG;
         bool raw = kind != K_RTV && (kind == K_UAV || dim == V_BUFEX) && u[2] & 1; u32 el;
-        if (raw) { if (!(r->misc & M_RAW) || family(v[0]) != 39) return E_INVALIDARG; el = 4; }
+        if (raw) { if (!(r->misc & M_RAW) || v[0] != 39 || u[0] & 3) return E_INVALIDARG; el = 4; }
+        else if (r->stride && v[0] && kind != K_RTV) return E_INVALIDARG; // StructuredBuffer không có định dạng
         else if (r->stride && !v[0]) el = r->stride;
         else { if (!f || f->bw > 1 || !v[0] || (kind == K_UAV && !typed_uav11(v[0]))) return E_INVALIDARG; el = f->bytes; g.fmt = f->vk; }
         if (!u[1] || (u64)(u[0] + (u64)u[1]) * el > r->w) return E_INVALIDARG;
         g.tex = NULL; g.buf = r->b; g.off = (u64)u[0] * el; g.size = (u64)u[1] * el; g.stride = r->stride && !v[0] ? el : 0;
-        if (kind == K_UAV && u[2] & 6) { if (!g.stride) return E_INVALIDARG; u32 zero = 0; if (!(t.counter = gbuf_new(d->d, 4, G_UAV | G_INDIRECT, G_DEFAULT, &zero))) return E_OUTOFMEMORY; g.counter = t.counter; }
+        if (kind == K_UAV && u[2] & 6) { if (!g.stride || (u[2] & 6) == 6) return E_INVALIDARG; u32 zero = 0; if (!(t.counter = gbuf_new(d->d, 4, G_UAV | G_INDIRECT, G_DEFAULT, &zero))) return E_OUTOFMEMORY; g.counter = t.counter; }
     } else {
         if (r->o.kind == K_BUF || !f || (kind == K_UAV && !typed_uav11(v[0]))) return E_INVALIDARG;
         bool srv = kind == K_SRV; int k = r->o.kind;
         switch (dim) {
-        case V_1D: case V_2D: if ((dim == V_1D) != (k == K_TEX1) || k == K_TEX3 || (ms && srv)) return E_INVALIDARG; t.mip = ms ? 0 : u[0]; t.mips = srv ? u[1] : 1; vt = dim == V_1D ? VK_IMAGE_VIEW_TYPE_1D : VK_IMAGE_VIEW_TYPE_2D; break;
-        case V_1DA: case V_2DA: { if ((dim == V_1DA) != (k == K_TEX1) || k == K_TEX3 || (ms && srv)) return E_INVALIDARG; t.mip = u[0]; u32 *l = u + 1; if (srv) { t.mips = u[1]; l++; } t.layer = l[0]; t.layers = l[1]; vt = dim == V_1DA ? VK_IMAGE_VIEW_TYPE_1D_ARRAY : VK_IMAGE_VIEW_TYPE_2D_ARRAY; break; }
+        case V_1D: case V_2D: if ((dim == V_1D) != (k == K_TEX1) || k == K_TEX3 || ms) return E_INVALIDARG; t.mip = u[0]; t.mips = srv ? u[1] : 1; vt = dim == V_1D ? VK_IMAGE_VIEW_TYPE_1D : VK_IMAGE_VIEW_TYPE_2D; break;
+        case V_1DA: case V_2DA: { if ((dim == V_1DA) != (k == K_TEX1) || k == K_TEX3 || ms) return E_INVALIDARG; t.mip = u[0]; u32 *l = u + 1; if (srv) { t.mips = u[1]; l++; } t.layer = l[0]; t.layers = l[1]; vt = dim == V_1DA ? VK_IMAGE_VIEW_TYPE_1D_ARRAY : VK_IMAGE_VIEW_TYPE_2D_ARRAY; break; }
         case V_2DMS: if (k != K_TEX2 || kind == K_UAV) return E_INVALIDARG; break;
         case V_2DMSA: if (k != K_TEX2 || kind == K_UAV) return E_INVALIDARG; t.layer = u[0]; t.layers = u[1]; vt = VK_IMAGE_VIEW_TYPE_2D_ARRAY; break;
         case V_3D: if (k != K_TEX3 || kind == K_DSV) return E_INVALIDARG; t.mip = u[0]; if (srv) t.mips = u[1]; vt = VK_IMAGE_VIEW_TYPE_3D;
@@ -431,7 +467,8 @@ static u32 make_view(Dv *d, Res *r, int kind, const u32 *in, int words, void **o
         if (t.mips > r->mips - t.mip) { if (t.mips != ~0u) return E_INVALIDARG; t.mips = r->mips - t.mip; }
         if (k != K_TEX3) { if (t.layer >= r->layers) return E_INVALIDARG; if (t.layers > r->layers - t.layer) { if (t.layers != ~0u) return E_INVALIDARG; t.layers = r->layers - t.layer; } }
         if (!t.mips || !t.layers) return E_INVALIDARG;
-        Res *pl = plane_of(r, v[0]); if (!pl || (!r->uv && family(v[0]) != family(r->fmt))) return E_INVALIDARG;
+        Res *pl = plane_of(r, v[0]); if (!pl || (!r->uv && !view_fits(r, kind, v[0]))) return E_INVALIDARG;
+        if (kind == K_DSV && (flags > 3 || (flags & 2 && v[0] != 45 && v[0] != 20))) return E_INVALIDARG;
         g.tex = pl->t;
         g.map = (VkComponentMapping){ 0, 0, 0, 0 };
         if (r->bind & B_DS) { // ảnh chiều sâu: Vulkan bắt view cùng định dạng, chọn mặt bằng aspect
@@ -443,7 +480,9 @@ static u32 make_view(Dv *d, Res *r, int kind, const u32 *in, int words, void **o
         } else { g.fmt = f->vk; if (srv) g.map = (VkComponentMapping){ f->swizzle[0], f->swizzle[1], f->swizzle[2], f->swizzle[3] }; }
         if (!g.fmt) return E_INVALIDARG;
         g.type = vt; g.mip = t.mip; g.mips = t.mips; g.layer = t.layer; g.layers = t.layers; g.read_depth = t.rd = flags & 1; g.read_stencil = t.rs = flags >> 1 & 1;
-        if (whole && kind == K_SRV && dim <= V_CUBEA && dim != V_2DMS && dim != V_2DMSA) u[1] = t.mips;
+        // GetDesc trả số thật, không trả -1
+        if (srv && dim != V_2DMS && dim != V_2DMSA) u[1] = t.mips;
+        if (dim == V_1DA || dim == V_2DA) u[srv ? 3 : 2] = t.layers; else if (dim == V_2DMSA) u[1] = t.layers; else if (dim == V_CUBEA) u[3] = t.layers / 6;
     }
     if (!out) { if (t.counter) gbuf_free(t.counter); return D3D_FALSE; }
     View *w = ob_new(d, sizeof *w, kind, 0); if (!w) { if (t.counter) gbuf_free(t.counter); return E_OUTOFMEMORY; }
@@ -507,12 +546,41 @@ static bool shader_uses_uav11(const Shader *s, const ShOpts *o) {
 }
 #include "d3d11_class.h"
 bool dxbc_asks_samples(const void *blob, size_t size); // d3d_sm5.c
+static u32 dxbc_version(const void *code, u64 size) { // từ đầu của mã shader: tầng << 16 | bản chính << 4 | bản phụ. 0 khi không thấy
+    u32 n = 0, v = 0; const u8 *p = dxbc_chunk(code, size, "SHEX", &n); if (!p) p = dxbc_chunk(code, size, "SHDR", &n);
+    if (p && n >= 8) memcpy(&v, p, 4);
+    return v;
+}
+static int dxbc_stage(const void *code, u64 size) { // tầng ghi trong mã, -1 khi không thấy
+    static const i8 m[6] = { SH_PS, SH_VS, SH_GS, SH_HS, SH_DS, SH_CS };
+    const u32 v = dxbc_version(code, size); return v && v >> 16 < 6 ? m[v >> 16] : -1;
+}
+bool dxbc_intact(const void *blob, size_t size); // nt_d3dc.c: đúng độ dài và tổng kiểm
+static void so_free(SoPass *p) {
+    if (!p) return;
+    for (SoVar *v = p->made, *n; v; v = n) { n = v->next; gshader_free(v->shader); free(v); }
+    for (u32 k = 0; k < p->n; k++) free((char *)p->decl[k].name);
+    free(p->decl); free(p);
+}
+static SoPass *so_keep(const SoField *f, u32 n, const u32 stride[4], int raster) {
+    SoPass *p = calloc(1, sizeof *p); if (!p || !(p->decl = calloc(n, sizeof *p->decl))) { free(p); return NULL; }
+    memcpy(p->stride, stride, sizeof p->stride); p->raster = raster;
+    for (; p->n < n; p->n++) { p->decl[p->n] = f[p->n]; if (f[p->n].name && !(p->decl[p->n].name = strdup(f[p->n].name))) { so_free(p); return NULL; } }
+    return p;
+}
 static u32 make_shader(Dv *d, int stage, const void *code, u64 size, const void *so, u32 so_n, const u32 *strides, u32 nstride, u32 raster, void **out) {
     if (out) *out = NULL;
-    if (!code || size < 32 || size > 1u << 30) return E_INVALIDARG;
+    if (!code || size < 32 || size > 1u << 30 || !dxbc_intact(code, size)) return E_INVALIDARG;
+    const u32 model = dxbc_version(code, size) & 255; // mức tính năng nào nhận tới Shader Model nào
+    static const u8 unsigned_[16]; const bool hand = !memcmp((const u8 *)code + 4, unsigned_, 16); // shader ghép tay để trống tổng kiểm: không xét mức
+    if (!hand && model > (d->level >= 0xb000 ? 0x5fu : d->level >= 0xa100 ? 0x41u : 0x40u)) return E_INVALIDARG;
     ShOpts o; opts_for(d, &o);
     if (so_n) {
-        o.so_compute = raster == ~0u && d->so_compute;
+        const SoField *f = so; u32 room[4] = { 0 };
+        for (u32 k = 0; k < so_n; k++) if (f[k].slot < 4) room[f[k].slot] += f[k].count * 4u;
+        for (u32 k = 0; k < nstride && strides; k++) if (k > 3 || strides[k] & 3 || strides[k] > 2048 || (room[k] && strides[k] < room[k])) return E_INVALIDARG;
+        if (raster > 3 && raster != ~0u) return E_INVALIDARG;
+        o.so_compute = raster == ~0u && d->so_compute && (!d->d->xfb || dxbc_stage(code, size) == SH_GS); // không qua GS thì chỉ có một luồng, driver nào có xfb cũng ghi được
         if (!o.so_compute && !d->d->xfb) return E_NOTIMPL;
         o.xfb = true; o.so_decl = so; o.so_count = so_n; o.so_raster = (int)raster;
         for (u32 k = 0; k < 4 && k < nstride && strides; k++) o.so_stride[k] = strides[k];
@@ -525,6 +593,7 @@ static u32 make_shader(Dv *d, int stage, const void *code, u64 size, const void 
     }
     if (!out) { shader_free(&s); return D3D_FALSE; }
     Sha *h = ob_new(d, sizeof *h, K_SHADER, stage); if (!h) { shader_free(&s); return E_OUTOFMEMORY; }
+    static _Atomic u32 uid; h->uid = atomic_fetch_add(&uid, 1) + 1;
     h->uav = shader_uses_uav11(&s, &o);
     if (stage == SH_PS) { for (int k = 0; k < s.out_n; k++) h->dual |= s.out[k].reg == 1 && !strncasecmp(s.out[k].name, "SV_Target", 9); h->count = dxbc_asks_samples(code, size); }
     if (scene_enabled() && (stage == SH_VS || stage == SH_PS)) {
@@ -535,7 +604,8 @@ static u32 make_shader(Dv *d, int stage, const void *code, u64 size, const void 
     bool varying = false;
     if (stage == SH_VS && !dxbc_chunk(code,size,"DXIL",NULL))
         for (int i=0; i<s.out_n; i++) if (!s.out[i].sysval) varying = true;
-    if (h->dual || h->count || h->linear || varying || (stage == SH_VS && d->so_compute) ||
+    if (so_n && s.stage != SH_GS && !o.so_compute && !(h->pass = so_keep(so, so_n, o.so_stride, (int)raster))) { shader_free(&s); ob_rel(h); return E_OUTOFMEMORY; }
+    if (h->dual || h->count || h->linear || varying || h->pass || stage == SH_DS || (stage == SH_VS && d->so_compute) ||
         (stage == SH_PS && h->hints == (SC_DIMENSIONS|SC_LOAD))) {
         if ((h->blob = malloc(size))) { memcpy(h->blob, code, size); h->size = size; }
         else h->dual = h->count = false;
@@ -568,13 +638,14 @@ F(d10_CreateVS) { return shader_fn(c, SH_VS, false); } F(d10_CreateGS) { return 
 F(d_CreateGSSO) { return !P(void, 3) && U32(4) ? E_INVALIDARG : make_shader(dv_of(c), SH_GS, P(void, 1), arg(c, 2), P(void, 3), U32(4), P(u32, 5), U32(6), U32(7), P(void *, 9)); }
 typedef struct { u32 stream; u32 pad; const char *name; u32 index; u8 start, count, slot, pad2; } SoDecl;
 F(d10_CreateGSSO) { // bản D3D10: không có stream, chỉ một bước nhảy
-    const struct { u32 slot; u32 pad; const char *name; u32 index; u8 start, count, pad2[2]; } *in = P(void, 3); u32 n = U32(4), st[4] = { U32(5) };
+    const struct { const char *name; u32 index; u8 start, count, slot, pad; } *in = P(void, 3); u32 n = U32(4), st[4] = { U32(5) };
     if (n > 64 || (n && !in)) return E_INVALIDARG;
-    SoDecl s[64]; for (u32 k = 0; k < n; k++) s[k] = (SoDecl){ 0, 0, in[k].name, in[k].index, in[k].start, in[k].count, (u8)in[k].slot, 0 };
+    SoDecl s[64]; for (u32 k = 0; k < n; k++) s[k] = (SoDecl){ 0, 0, in[k].name, in[k].index, in[k].start, in[k].count, in[k].slot, 0 };
     if (n && !st[0]) for (u32 k = 0; k < n; k++) if (s[k].slot < 4) st[s[k].slot] += s[k].count * 4u;
     return make_shader(dv_of(c), SH_GS, P(void, 1), arg(c, 2), s, n, st, 4, 0, P(void *, 6));
 }
 typedef struct { const char *name; u32 index, fmt, slot, off, cls, step; } Elem; // D3D11_INPUT_ELEMENT_DESC
+static bool vertex_format(u32 f) { return (f != 65 && f != 115 && typed_uav11(f)) || (f >= 6 && f <= 8) || (f >= 85 && f <= 88); }
 F(d_CreateInputLayout) {
     Dv *d = dv_of(c); const Elem *e = P(Elem, 1); u32 n = U32(2); void **out = P(void *, 5); if (out) *out = NULL;
     if ((n && !e) || n > 32 || !P(void, 3)) return E_INVALIDARG;
@@ -582,11 +653,15 @@ F(d_CreateInputLayout) {
     if (!ch) ch = dxbc_chunk(P(void, 3), arg(c, 4), tag = "ISG1", &len);
     ShElem in[32]; int in_n = ch ? dxbc_signature(ch, len, tag, in, 32) : -1;
     if (in_n < 0) return E_INVALIDARG;
-    Lay l = { 0 }; u32 next[VBS] = { 0 };
+    Lay l = { 0 }; u32 next[VBS] = { 0 }; i8 cls[VBS]; memset(cls, -1, sizeof cls); u32 step[VBS] = { 0 };
     for (u32 k = 0; k < n; k++) {
         const DxFmt *f = dx_format(e[k].fmt);
-        if (!e[k].name || !f || !e[k].fmt || e[k].slot >= VBS) return E_INVALIDARG;
+        if (!e[k].name || !f || !vertex_format(e[k].fmt) || e[k].slot >= VBS || e[k].cls > 1 || (!e[k].cls && e[k].step)) return E_INVALIDARG;
         u32 al = f->bytes < 4 ? f->bytes : 4, off = e[k].off == ~0u ? (next[e[k].slot] + al - 1) & ~(al - 1) : e[k].off;
+        if (off & (al - 1)) return E_INVALIDARG;
+        if (cls[e[k].slot] >= 0 && (cls[e[k].slot] != (i8)e[k].cls || step[e[k].slot] != e[k].step)) return E_INVALIDARG; // một khe chỉ có một nhịp đọc
+        cls[e[k].slot] = (i8)e[k].cls; step[e[k].slot] = e[k].step;
+        for (u32 j = 0; j < k; j++) if (e[j].index == e[k].index && !strcasecmp(e[j].name, e[k].name)) return E_INVALIDARG;
         next[e[k].slot] = off + f->bytes;
         for (int j = 0; j < in_n; j++) if (in[j].index == e[k].index && !strcasecmp(in[j].name, e[k].name)) { l.at[l.n++] = (GAttr){ in[j].reg, e[k].slot, off, f->vk, e[k].cls != 0, e[k].step }; break; }
     }
@@ -605,7 +680,7 @@ F(d_CreateInputLayout) {
 static bool raster_fill(const u32 *d, GRaster *r) {
     if (d[0] != 2 && d[0] != 3) return false;
     if (d[1] < 1 || d[1] > 3) return false;
-    float cl, sl; memcpy(&cl, d + 4, 4); memcpy(&sl, d + 5, 4);
+    float cl, sl; memcpy(&cl, d + 4, 4); memcpy(&sl, d + 5, 4); if (isnan(cl) || isnan(sl)) return false;
     *r = (GRaster){ .cull = (u8)(d[1] - 1), .front_ccw = !!d[2], .wire = d[0] == 2, .depth_clip = !!d[6], .scissor = !!d[7], .msaa = !!d[8], .line_aa = !!d[9], .bias = (i32)d[3], .bias_clamp = cl, .bias_slope = sl };
     return true;
 }
@@ -683,6 +758,18 @@ static u32 make_state(Dv *d, int kind, const u32 *desc, int words, void **out) {
         t.desc[2] = !!t.desc[2];
         for (int i = 6; i <= 9; ++i) t.desc[i] = !!t.desc[i];
     }
+    if (kind == K_DEPTH) { // phần tắt đưa về mặc định: trạng thái như nhau thì cùng đối tượng
+        u32 *q = t.desc; q[0] = !!q[0]; q[3] = !!q[3];
+        if (!q[0]) { q[1] = 1; q[2] = 2; }
+        if (!q[3]) { q[4] = 0xffff; for (int i = 0; i < 2; i++) { q[5 + 4 * i] = q[6 + 4 * i] = q[7 + 4 * i] = 1; q[8 + 4 * i] = 8; } }
+    }
+    if (kind == K_SAMP) {
+        u32 *q = t.desc, f = q[0] & ~0x180u; float bias; memcpy(&bias, q + 4, 4);
+        if (q[0] & ~0x1d5u || (f & 0x40 && f != 0x55 && f != 0x54) || q[1] - 1 > 4 || q[2] - 1 > 4 || q[3] - 1 > 4 || q[5] > 16 || !(bias >= -16 && bias <= 15.99f) || ((q[0] >> 7 & 3) == 1 && q[6] - 1 > 7)) return E_INVALIDARG;
+        if (!(f & 0x40)) q[5] = 0;
+        if ((q[0] >> 7 & 3) != 1) q[6] = 1;
+        if (q[1] != 4 && q[2] != 4 && q[3] != 4) memset(q + 7, 0, 16);
+    }
     desc = t.desc;
     if (kind == K_RASTER ? !raster_fill(desc, &t.r) : kind == K_DEPTH ? !depth_fill(desc, &t.d) : kind == K_BLEND ? !blend_fill(desc, &t.b) : false) return E_INVALIDARG;
     if (kind == K_BLEND && t.b.logic && (d->caps.missing & CAP_LOGIC11)) return E_INVALIDARG;
@@ -702,7 +789,6 @@ static u32 make_state(Dv *d, int kind, const u32 *desc, int words, void **out) {
         }
         t.r.forced_samples = (u8)samples;
     }
-    if (kind == K_SAMP) { u32 f = desc[0]; if (f & ~0x1d5u || desc[1] - 1 > 4 || desc[2] - 1 > 4 || desc[3] - 1 > 4 || (f & 0x40 && desc[5] > 16) || ((f >> 7 & 3) == 1 && desc[6] - 1 > 7)) return E_INVALIDARG; }
     if (!out) return D3D_FALSE;
     u32 h = 2166136261u + (u32)kind; for (int k = 0; k < words; k++) h = (h ^ desc[k]) * 16777619u;
     Ob **head = &d->states[(h ^ h >> 13) & 255];
@@ -749,7 +835,7 @@ static void part_to(Cx *x, Qry *q, bool v);
 static u32 make_query(Dv *d, u32 type, u32 misc, u32 cx, bool pred, void **out) {
     static const u8 kind[8] = { Q_EVENT, Q_OCCLUSION, Q_TIMESTAMP, Q_EVENT, Q_PIPELINE, Q_OCCLUSION_BOOL, Q_SO, Q_SO };
     if (out) *out = NULL;
-    if (type > 15 || misc > 1 || (pred && type != QT_PREDICATE && type != QT_SO_OVER && type < 8)) return E_INVALIDARG;
+    if (type > 15 || misc > 1 || (misc && type != QT_PREDICATE && type != QT_SO_OVER && type < 8) || (pred && type != QT_PREDICATE && type != QT_SO_OVER && type < 8)) return E_INVALIDARG;
     u32 t = type;
     if (type >= 8) t = 6 + (type & 1);              // truy vấn riêng từng stream
     // Bộ đếm không có trên GPU: vẫn giữ Begin/End, không phát lệnh Vulkan.
@@ -1009,7 +1095,7 @@ static void set_cb(Cpu *c, int s, bool one) {
         for (u32 k = 0; k < n; k++) if (((f[k] | m[k]) & 15u) || m[k] > 4096) return;
     }
     for (u32 k = 0; k < n; k++) {
-        Cb *t = &x->s.cb[s][at + k]; Res *r = b ? b[k] : NULL; if (r && (r->o.kind != K_BUF || !(r->bind & B_CONST))) r = NULL;
+        Cb *t = &x->s.cb[s][at + k]; Res *r = b ? b[k] : NULL; if (r && r->o.kind != K_BUF) r = NULL;
         /* Windows exposes the logical window. Clip to physical bytes only at bind time. */
         u32 first = r && f ? f[k] : 0, num = r && m ? m[k] : 4096u;
         if (t->b == r && t->first == first && t->num == num) continue;
@@ -1089,6 +1175,11 @@ static bool outputs_valid11(u32 n, View *const *v, u32 kind, u32 nr, View *const
     for (u32 k = 0; v && k < n; k++) {
         if (!v[k]) continue;
         if (v[k]->o.kind != kind) return false;
+        if (kind == K_RTV) for (u32 j = 0; j < k; j++) if (v[j]) { // mọi đích phải cùng cỡ, cùng số mẫu
+            const View *a = v[k], *b = v[j]; if (a->res->b || b->res->b) break;
+            if (mip_of(a->res->w, a->mip) != mip_of(b->res->w, b->mip) || mip_of(a->res->h, a->mip) != mip_of(b->res->h, b->mip) || a->res->samples != b->res->samples) return false;
+            break;
+        }
         for (u32 j = 0; j < k; j++) if (v[j] && overlap(v[k], v[j])) return false;
         for (u32 j = 0; rt && j < nr; j++) if (rt[j] && overlap(v[k], rt[j])) return false;
     }
@@ -1144,13 +1235,17 @@ F(c_OMSetDepth) { Cx *x = cx_of(c); State *d = P(State, 1); if (d != x->s.ds) { 
 F(c_OMGetDepth) { Cx *x = cx_of(c); if (P(void *, 1)) { ob_add(x->s.ds); *P(void *, 1) = x->s.ds; } if (P(u32, 2)) *P(u32, 2) = x->s.sref; return 0; }
 F(c_RSSetState) { Cx *x = cx_of(c); State *r = P(State, 1); if (r != x->s.rs) { SLOT(x->s.rs, r); x->dirty |= D_RS; } return 0; }
 F(c_RSGetState) { Cx *x = cx_of(c); ob_add(x->s.rs); *P(void *, 1) = x->s.rs; return 0; }
-F(c_RSSetVP) { Cx *x = cx_of(c); u32 n = U32(1); if (n > VPS || (n && !P(void, 2))) return 0; if (n != x->s.nvp || memcmp(x->s.vp, P(void, 2), n * sizeof(VkViewport))) { x->s.nvp = n; if (n) memcpy(x->s.vp, P(void, 2), n * sizeof(VkViewport)); x->dirty |= D_VP; } return 0; }
-F(c_RSGetVP) { Cx *x = cx_of(c); u32 *n = P(u32, 1); VkViewport *v = P(VkViewport, 2); if (v) for (u32 k = 0; k < *n; k++) v[k] = k < x->s.nvp ? x->s.vp[k] : (VkViewport){ 0 }; else *n = x->s.nvp; return 0; }
+static bool viewports_ok(const VkViewport *v, u32 n) { // một khung sai thì Windows bỏ cả lời gọi
+    for (u32 k = 0; k < n; k++) if (!(v[k].width >= 0 && v[k].height >= 0 && v[k].minDepth >= 0 && v[k].minDepth <= 1 && v[k].maxDepth >= 0 && v[k].maxDepth <= 1)) return false;
+    return true;
+}
+F(c_RSSetVP) { Cx *x = cx_of(c); u32 n = U32(1); if (n > VPS || (n && !P(void, 2)) || !viewports_ok(P(VkViewport, 2), n)) return 0; if (n != x->s.nvp || memcmp(x->s.vp, P(void, 2), n * sizeof(VkViewport))) { x->s.nvp = n; if (n) memcpy(x->s.vp, P(void, 2), n * sizeof(VkViewport)); x->dirty |= D_VP; } return 0; }
+F(c_RSGetVP) { Cx *x = cx_of(c); u32 *n = P(u32, 1); VkViewport *v = P(VkViewport, 2); if (v) for (u32 k = 0; k < *n; k++) v[k] = k < x->s.nvp ? x->s.vp[k] : (VkViewport){ 0 }; if (!v || *n > x->s.nvp) *n = x->s.nvp; return 0; }
 typedef struct { i32 x, y; u32 w, h; float n, f; } Vp10;
 F(c10_RSSetVP) { Cx *x = cx_of(c); u32 n = U32(1); const Vp10 *v = P(Vp10, 2); if (n > VPS || (n && !v)) return 0; x->s.nvp = n; for (u32 k = 0; k < n; k++) x->s.vp[k] = (VkViewport){ (float)v[k].x, (float)v[k].y, (float)v[k].w, (float)v[k].h, v[k].n, v[k].f }; x->dirty |= D_VP; return 0; }
 F(c10_RSGetVP) { Cx *x = cx_of(c); u32 *n = P(u32, 1); Vp10 *v = P(Vp10, 2); if (v) for (u32 k = 0; k < *n; k++) { VkViewport s = k < x->s.nvp ? x->s.vp[k] : (VkViewport){ 0 }; v[k] = (Vp10){ (i32)s.x, (i32)s.y, (u32)s.width, (u32)s.height, s.minDepth, s.maxDepth }; } else *n = x->s.nvp; return 0; }
 F(c_RSSetSc) { Cx *x = cx_of(c); u32 n = U32(1); if (n > VPS || (n && !P(void, 2))) return 0; if (n != x->s.nsc || memcmp(x->s.sc, P(void, 2), n * 16)) { x->s.nsc = n; if (n) memcpy(x->s.sc, P(void, 2), n * 16); x->dirty |= D_SC; } return 0; }
-F(c_RSGetSc) { Cx *x = cx_of(c); u32 *n = P(u32, 1); i32 (*r)[4] = P(void, 2); if (r) for (u32 k = 0; k < *n; k++) { if (k < x->s.nsc) memcpy(r[k], x->s.sc[k], 16); else memset(r[k], 0, 16); } else *n = x->s.nsc; return 0; }
+F(c_RSGetSc) { Cx *x = cx_of(c); u32 *n = P(u32, 1); i32 (*r)[4] = P(void, 2); if (r) for (u32 k = 0; k < *n; k++) { if (k < x->s.nsc) memcpy(r[k], x->s.sc[k], 16); else memset(r[k], 0, 16); } if (!r || *n > x->s.nsc) *n = x->s.nsc; return 0; }
 F(c_SOSet) {
     Cx *x = cx_of(c); u32 n = U32(1); Res *const *b = P(Res *, 2); const u32 *o = P(u32, 3); if (n > 4) return 0;
     for (u32 k = 0; k < 4; k++) { Res *r = k < n && b ? b[k] : NULL; if (r != x->s.so[k]) SLOT(x->s.so[k], r); x->so_off[k] = !o || k >= n ? 0 : o[k] == ~0u ? ~0ull : o[k]; }
@@ -1185,6 +1280,7 @@ static void clear_state(Cx *x) { if (x->deferred) part_to(x, NULL, false); st_re
 F(c_ClearState) { clear_state(cx_of(c)); return 0; }
 F(d_CreateCState) { // Flags, levels, n, SDK, riid, pChosen, pp
     Dv *d = dv_of(c); const u32 *lv = P(u32, 2); u32 n = U32(3), hit = 0; void **out = P(void *, 7); if (out) *out = NULL;
+    const Guid *g = P(Guid, 5); if (U32(4) != 7 || !g || (g->a != 0xdb6f6ddb && g->a != 0xa04bfb29 && g->a != 0x9b7e4c0f && g->a != 0x9b7e4c8f)) return E_INVALIDARG; // ID3D11Device, 11Device1, 10Device, 10Device1
     for (u32 k = 0; lv && k < n && !hit; k++) if (lv[k] <= d->level) hit = lv[k];
     if (!hit) return E_INVALIDARG;
     if (P(u32, 6)) *P(u32, 6) = hit;
@@ -1224,7 +1320,7 @@ static void push_stage(Cx *x, int s, int w) { // w: nhóm UAV
     St *t = &x->s; GCtx *g = x->g;
     for (u32 m = x->dcb[s]; m; m &= m - 1) {
         u32 k = (u32)__builtin_ctz(m); Cb *b = &t->cb[s][k]; u64 off = (u64)b->first * 16, sz = (u64)b->num * 16;
-        if (!b->b || !sz || off >= b->b->w) gfx_cbuf(g, s, k, NULL, 0, 0); else gfx_cbuf(g, s, k, b->b->b, off, sz > b->b->w - off ? b->b->w - off : sz);
+        if (!b->b || !(b->b->bind & B_CONST) || !sz || off >= b->b->w) gfx_cbuf(g, s, k, NULL, 0, 0); else gfx_cbuf(g, s, k, b->b->b, off, sz > b->b->w - off ? b->b->w - off : sz);
     }
     x->dcb[s] = 0;
     for (int j = 0; j < 2; j++) { for (u64 m = x->dsrv[s][j]; m; m &= m - 1) { u32 k = (u32)__builtin_ctzll(m) + 64u * (u32)j; View *v=t->srv[s][k];
@@ -1247,6 +1343,19 @@ static GShader *ps_variant(Sha *h, bool two, u32 samples) { // hiếm: trộn ha
     if (translate(h->blob, h->size, &o, &s)) g = gshader_new(h->o.dev->d, &s);
     shader_free(&s); if (!g) return h->s;
     GShader *none = NULL; if (!atomic_compare_exchange_strong(at, &none, g)) { gshader_free(g); g = none; }
+    return g;
+}
+// GS tạo từ mã VS hay DS chỉ chuyển tiếp: thứ chạy là tầng đang gắn trước nó, ghi thêm theo khai báo của GS.
+static GShader *so_pass(Sha *gs, Sha *from) {
+    if (!from) return NULL;
+    if (!from->blob || !gs->blob || (from->size == gs->size && !memcmp(from->blob, gs->blob, gs->size))) return gs->s;
+    SoPass *p = gs->pass;
+    for (SoVar *v = atomic_load(&p->made); v; v = v->next) if (v->from == from->uid) return v->shader;
+    ShOpts o; opts_for(gs->o.dev, &o); o.xfb = true; o.so_decl = p->decl; o.so_count = p->n; o.so_raster = p->raster; memcpy(o.so_stride, p->stride, sizeof o.so_stride);
+    Shader s = { 0 }; GShader *g = shader_dxbc(from->blob, from->size, &o, &s) ? gshader_new(gs->o.dev->d, &s) : NULL; shader_free(&s);
+    SoVar *v = g ? malloc(sizeof *v) : NULL; if (!v) { if (g) gshader_free(g); return gs->s; }
+    v->from = from->uid; v->shader = g; v->next = atomic_load(&p->made);
+    while (!atomic_compare_exchange_weak(&p->made, &v->next, v)) ;
     return g;
 }
 static GShader *vs_compute(Sha *h) {
@@ -1291,7 +1400,9 @@ static void push(Cx *x) {
             if (t->sh[SH_PS] && t->sh[SH_PS]->count) x->dsh |= 1u << SH_PS;
         }
     }
-    if (x->dsh & (1u << SH_GS)) x->dsh |= 1u << SH_VS;
+    const Sha *pass = t->sh[SH_GS] && t->sh[SH_GS]->pass ? t->sh[SH_GS] : NULL; int tail = t->sh[SH_DS] && t->topo >= 33 ? SH_DS : SH_VS;
+    if (x->dsh & (1u << SH_GS)) x->dsh |= 1u << SH_VS | 1u << SH_DS;
+    else if (pass && (d & D_TOPO)) x->dsh |= 1u << SH_VS | 1u << SH_DS;
     bool compute = t->sh[SH_GS] && gshader_is_so(t->sh[SH_GS]->s);
     Sha *vs = t->sh[SH_VS], *ps = t->sh[SH_PS];
     // RSSetState alone can switch to forced MSAA without rebinding shaders.
@@ -1311,7 +1422,7 @@ static void push(Cx *x) {
             x->dsh &= ~pair; x->paired = true;
         } else if (x->paired) { x->dsh |= pair; x->paired = false; }
     }
-    for (u32 m = x->dsh & 0x1f; m; m &= m - 1) { int s = __builtin_ctz(m); Sha *h = t->sh[s]; gfx_shader(g, s, !h ? NULL : s == SH_VS && compute ? vs_compute(h) : s == SH_PS && (x->two || h->count) ? ps_variant(h, x->two, x->samples) : h->s); }
+    for (u32 m = x->dsh & 0x1f; m; m &= m - 1) { int s = __builtin_ctz(m); Sha *h = t->sh[s]; gfx_shader(g, s, !h || (pass && s == SH_GS) ? NULL : pass && s == tail ? so_pass(t->sh[SH_GS], h) : s == SH_VS && compute ? vs_compute(h) : s == SH_PS && (x->two || h->count) ? ps_variant(h, x->two, x->samples) : h->s); }
     x->dsh &= 0x20;
     for (int s = SH_VS; s <= SH_PS; s++) if (x->dcb[s] | x->dsamp[s] | x->dsrv[s][0] | x->dsrv[s][1] | x->duav[0]) push_stage(x, s, 0);
     x->duav[0] = 0;
@@ -1343,7 +1454,7 @@ static void push(Cx *x) {
     if (d & D_DS) { static const GDepth def = { .test = true, .write = true, .cmp = VK_COMPARE_OP_LESS, .rmask = 255, .wmask = 255, .front = { 0, 0, 0, 7 }, .back = { 0, 0, 0, 7 } }; gfx_depth(g, t->ds ? &t->ds->d : &def); }
     if (d & D_SREF) gfx_stencil_ref(g, t->sref);
     if (d & D_RS) { static const GRaster def = { .cull = VK_CULL_MODE_BACK_BIT, .depth_clip = 1 }; gfx_raster(g, t->rs ? &t->rs->r : &def); }
-    if (d & D_VP) { static const VkViewport none = { 0, 0, 1, 1, 0, 1 }; gfx_viewports(g, t->nvp ? t->vp : &none, t->nvp ? (int)t->nvp : 1); }
+    if (d & D_VP) { static const VkViewport none = { -8000, -8000, 1, 1, 0, 1 }; /* không có khung nhìn: không vẽ gì, đẩy ra ngoài đích */ gfx_viewports(g, t->nvp ? t->vp : &none, t->nvp ? (int)t->nvp : 1); }
     if (d & (D_SC | D_VP)) {
         VkRect2D r[VPS]; u32 n = t->nvp ? t->nvp : 1;
         for (u32 k = 0; k < n; k++) {
@@ -1592,6 +1703,11 @@ F(t210_Map) { Mapped m; u32 r = map_res(P(Ob, 0)->dev->imm, P(Res, 0), U32(1), U
 F(t310_Map) { return map_res(P(Ob, 0)->dev->imm, P(Res, 0), U32(1), U32(2), U32(3), P(Mapped, 4)); }
 
 static Box half(const Box *b) { return (Box){ b->left / 2, b->top / 2, b->front, (b->right + 1) / 2, (b->bottom + 1) / 2, b->back }; }
+static bool copy_fits(const Res *s, const Res *d) { // cùng họ, hoặc khối nén <-> số nguyên cùng cỡ khối, hoặc R32 <-> R9G9B9E5
+    if (s->fmt == d->fmt || (s->f->typeless && s->f->typeless == d->f->typeless)) return true;
+    if ((s->f->bw > 1) != (d->f->bw > 1)) return s->f->bytes == d->f->bytes;
+    return (s->fmt == 67 && d->f->typeless == 39) || (d->fmt == 67 && s->f->typeless == 39);
+}
 static void copy_region(Cx *x, Res *d, u32 ds, u32 dx, u32 dy, u32 dz, Res *s, u32 ss, const Box *b) {
     if (x->scene && s && s->t) x->scene->frame.error = "copy hoặc readback";
     if (d && s && (d->uv || s->uv)) { if (!d->uv || !s->uv || d->fmt != s->fmt) return; if (d->usage != U_IMMUTABLE) { Box h; if (b) h = half(b); copy_region(x, d->uv, ds, dx / 2, dy / 2, dz, s->uv, ss, b ? &h : NULL); } }
@@ -1599,16 +1715,16 @@ static void copy_region(Cx *x, Res *d, u32 ds, u32 dx, u32 dy, u32 dz, Res *s, u
     if (b && (b->left >= b->right || b->top >= b->bottom || b->front >= b->back)) return;
     if (d->b) {
         u32 a = b ? b->left : 0, e = b ? b->right : s->w; if (e > s->w) e = s->w; if (a >= e || dx >= d->w) return;
-        u32 n = e - a; if (n > d->w - dx) n = d->w - dx;
+        u32 n = e - a; if (n > d->w - dx) return; // tràn đích: Windows bỏ cả lệnh
         gfx_copy_buf(x->g, d->b, dx, s->b, a, n); return;
     }
     u32 sm = sub_mip(s, ss), dm = sub_mip(d, ds), sw = mip_of(s->w, sm), sh = mip_of(s->h, sm), sd = mip_of(s->d, sm), dw = mip_of(d->w, dm), dh = mip_of(d->h, dm), dd = mip_of(d->d, dm);
     u32 l = b ? b->left : 0, t = b ? b->top : 0, f = b ? b->front : 0, r = b && b->right < sw ? b->right : sw, o = b && b->bottom < sh ? b->bottom : sh, k = b && b->back < sd ? b->back : sd;
     if (l >= r || t >= o || f >= k || dx >= dw || dy >= dh || dz >= dd) return;
-    if (l % s->f->bw || t % s->f->bh || dx % d->f->bw || dy % d->f->bh || s->samples != d->samples) return;
+    if (l % s->f->bw || t % s->f->bh || dx % d->f->bw || dy % d->f->bh || s->samples != d->samples || !copy_fits(s, d)) return;
     // tính theo khối, để chép được giữa định dạng nén và không nén cùng cỡ khối
     u32 w = (r - l + s->f->bw - 1) / s->f->bw, h = (o - t + s->f->bh - 1) / s->f->bh, z = k - f;
-    u32 mw = (dw - dx + d->f->bw - 1) / d->f->bw, mh = (dh - dy + d->f->bh - 1) / d->f->bh; if (w > mw) w = mw; if (h > mh) h = mh; if (z > dd - dz) z = dd - dz;
+    u32 mw = (dw - dx + d->f->bw - 1) / d->f->bw, mh = (dh - dy + d->f->bh - 1) / d->f->bh; if (w > mw || h > mh || z > dd - dz) return;
     VkExtent3D e = { w * s->f->bw, h * s->f->bh, z }; if (e.width > sw - l) e.width = sw - l; if (e.height > sh - t) e.height = sh - t;
     gfx_copy_tex(x->g, d->t, dm, sub_layer(d, ds), (VkOffset3D){ (i32)dx, (i32)dy, (i32)dz }, s->t, sm, sub_layer(s, ss), (VkOffset3D){ (i32)l, (i32)t, (i32)f }, e);
 }
@@ -1789,8 +1905,9 @@ static bool samples_ok(Dv *d, const DxFmt *f, u32 n) {
     VkImageFormatProperties2 p = { .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2 };
     return d->d->vkGetPhysicalDeviceImageFormatProperties2(d->d->phys, &i, &p) == VK_SUCCESS && p.imageFormatProperties.sampleCounts & n;
 }
-F(d_CheckMS) { u32 *q = P(u32, 3); if (!q) return E_INVALIDARG; *q = 0; const DxFmt *f = dx_format(U32(1)); if (!f || !U32(2) || U32(2) > 32) return U32(2) ? E_INVALIDARG : E_FAIL; *q = samples_ok(dv_of(c), f, U32(2)); return D3D_OK; }
-F(d_CheckMS1) { u32 *q = P(u32, 4); if (!q) return E_INVALIDARG; *q = 0; const DxFmt *f = dx_format(U32(1)); if (!f || !U32(2) || U32(2) > 32) return U32(2) ? E_INVALIDARG : E_FAIL; *q = !(U32(3) & 1) && samples_ok(dv_of(c), f, U32(2)); return D3D_OK; }
+static u32 ms_levels(const Dv *d, const Res *t) { return samples_ok((Dv *)d, t->f, t->samples); }
+F(d_CheckMS) { u32 *q = P(u32, 3); if (!q) return E_INVALIDARG; *q = 0; const DxFmt *f = dx_format(U32(1)); if (!f || !U32(2) || U32(2) > 32) return !f && U32(2) - 1 < 32 ? E_INVALIDARG : E_FAIL; *q = samples_ok(dv_of(c), f, U32(2)); return D3D_OK; }
+F(d_CheckMS1) { u32 *q = P(u32, 4); if (!q) return E_INVALIDARG; *q = 0; const DxFmt *f = dx_format(U32(1)); if (!f || !U32(2) || U32(2) > 32) return !f && U32(2) - 1 < 32 ? E_INVALIDARG : E_FAIL; *q = !(U32(3) & 1) && samples_ok(dv_of(c), f, U32(2)); return D3D_OK; }
 
 enum { FS_BUFFER = 1, FS_VB = 2, FS_IB = 4, FS_SO = 8, FS_1D = 0x10, FS_2D = 0x20, FS_3D = 0x40, FS_CUBE = 0x80, FS_LOAD = 0x100, FS_SAMPLE = 0x200, FS_CMP = 0x400, FS_MIP = 0x1000, FS_AUTOGEN = 0x2000, FS_RT = 0x4000, FS_BLEND = 0x8000, FS_DS = 0x10000,
     FS_LOCK = 0x20000, FS_RESOLVE = 0x40000, FS_DISPLAY = 0x80000, FS_CAST = 0x100000, FS_MSRT = 0x200000, FS_MSLOAD = 0x400000, FS_GATHER = 0x800000, FS_BBCAST = 0x1000000, FS_UAV = 0x2000000, FS_GATHERCMP = 0x4000000 };
@@ -1843,7 +1960,7 @@ static u32 format_support(Dv *d, u32 fmt, u32 *two) {
     if (s & FS_RT && d->d->f.logicOp && f->kind == 2) *two |= 0x100;
     return s;
 }
-F(d_CheckFormat) { u32 *o = P(u32, 2), two; if (!o) return E_INVALIDARG; *o = format_support(dv_of(c), U32(1), &two); return *o ? D3D_OK : E_FAIL; }
+F(d_CheckFormat) { u32 *o = P(u32, 2), two; if (!o) return E_INVALIDARG; if (dv_of(c)->level < 0xb000 && U32(1) >= 94 && U32(1) <= 99) { *o = 0; return E_FAIL; } /* BC6H, BC7: từ 11_0 */ *o = format_support(dv_of(c), U32(1), &two); return *o ? D3D_OK : E_FAIL; }
 F(d_CheckFeature) {
     Dv *d = dv_of(c); Dev *v = d->d; u32 f = U32(1), *o = P(u32, 2), n = U32(3);
     static const u8 want[] = { 8, 4, 8, 8, 4, 56, 4, 4, 8, 4, 16, 4, 4, 16, 32, 4, 8, 4, 4, 4, 8 };
@@ -1877,7 +1994,7 @@ F(d_CheckFeature) {
 F(d_GetLevel) { return dv_of(c)->level; }
 F(d_GetFlags) { return dv_of(c)->flags; }
 F(d_Removed) { (void)c; return D3D_OK; }
-F(d_SetExcept) { dv_of(c)->except = U32(1); return D3D_OK; }
+F(d_SetExcept) { if (U32(1) & ~1u) return E_INVALIDARG; dv_of(c)->except = U32(1); return D3D_OK; }
 F(d_GetExcept) { return dv_of(c)->except; }
 F(d_GetTiling) { if (P(u32, 2)) *P(u32, 2) = 0; if (P(void, 3)) memset(P(void, 3), 0, 12); if (P(void, 4)) memset(P(void, 4), 0, 12); if (P(u32, 5)) *P(u32, 5) = 0; return 0; }
 F(d_RegRemoved) {
@@ -1922,9 +2039,9 @@ F(m_SetProt) { Dv *d = P(Sub, 0)->own->dev; bool was = d->prot; d->prot = U32(1)
 F(m_GetProt) { return P(Sub, 0)->own->dev->prot; }
 F(n_Event) { (void)c; return (u64)(u32)-1; } // không có công cụ nào đang nghe
 F(n_Zero) { (void)c; return 0; }
-F(s_SetPrivateData) { return priv_set(P(Sub, 0)->own, P(Guid, 1), U32(2), P(void, 3), false); }
-F(s_SetPrivateDataInterface) { u64 u = arg(c, 2); return priv_set(P(Sub, 0)->own, P(Guid, 1), 8, &u, u != 0); }
-F(s_GetPrivateData) { return priv_get(P(Sub, 0)->own, P(Guid, 1), P(u32, 2), P(void, 3)); }
+F(s_SetPrivateData) { return priv_set(P(Sub, 0)->own, P(Guid, 1), U32(2), P(void, 3), false, 0); }
+F(s_SetPrivateDataInterface) { u64 u = arg(c, 2); return priv_set(P(Sub, 0)->own, P(Guid, 1), 8, u ? &u : NULL, u != 0, 0); }
+F(s_GetPrivateData) { return priv_get(P(Sub, 0)->own, P(Guid, 1), P(u32, 2), P(void, 3), false); }
 F(s_GetDevice) { return P(void, 2) ? ob_qi(&P(Sub, 0)->own->dev->o, P(Guid, 1), P(void *, 2)) : E_POINTER; }
 F(s_GetParent) { return s_GetDevice(c); }
 F(sf_GetDesc) { Res *r = (Res *)P(Sub, 0)->own; u32 *d = P(u32, 1); d[0] = r->w; d[1] = r->h; d[2] = r->fmt; d[3] = r->samples; d[4] = r->quality; return 0; }
@@ -2295,7 +2412,7 @@ static u32 ob_qi(Ob *o, const Guid *id, void **out) {
         else if (dev) for (size_t k = 0; k < sizeof dxgi_dev / sizeof *dxgi_dev; k++) if (guid_eq(id, &dxgi_dev[k])) return dxgi_wrap_device(o, id, out);
     } else if (res) {
         Res *r = (Res *)o; bool flat = o->kind != K_BUF && o->kind != K_TEX3 && r->layers == 1 && r->mips == 1;
-        for (int k = 0; k < 3; k++) if (guid_eq(id, &IID_surf[k])) { if (!flat) return E_NOINTERFACE; s = &r->surf; }
+        for (int k = 0; k < 3; k++) if (guid_eq(id, &IID_surf[k])) { if (!flat && !(o->kind == K_BUF && !k)) return E_NOINTERFACE; s = &r->surf; }
         for (int k = 0; k < 4; k++) if (guid_eq(id, &IID_dxres[k])) s = &r->dxres;
         if (r->key && guid_eq(id, &IID_Keyed)) s = &r->km;
     }
@@ -2324,7 +2441,7 @@ static void ob_destroy(Ob *o) {
         for (u32 i=0;i<s->nc;i++) ob_drop(s->ci[i]);
         Linear11 *v = atomic_load(&s->variant);
         if (v) { gshader_free(v->shader); free(v); }
-        ob_drop(s->link); ob_drop(s->original); if (s->s) gshader_free(s->s); if (s->two) gshader_free(s->two); for (int k = 0; k < 6; k++) if (s->ms[k]) gshader_free(s->ms[k]); free(s->blob); break; }
+        ob_drop(s->link); ob_drop(s->original); if (s->s) gshader_free(s->s); if (s->two) gshader_free(s->two); for (int k = 0; k < 6; k++) if (s->ms[k]) gshader_free(s->ms[k]); so_free(s->pass); free(s->blob); break; }
     case K_SAMP: if (((State *)o)->s) gsamp_free(((State *)o)->s); break;
     case K_QUERY: case K_PRED: if (((Qry *)o)->q) gquery_free(((Qry *)o)->q); break;
     case K_LIST: { Lst *l = (Lst *)o; for (int k = 0; k < l->n; k++) { glist_free(l->p[k].l); ob_drop(l->p[k].pred); } for (int k = 0; k < l->nkid; k++) ob_drop(l->kid[k]); free(l->p); free(l->kid); break; }
@@ -2418,13 +2535,26 @@ static u32 make_chain(Dv *d, void *adapter, void *desc, void **out) { // xưởn
     if (!adapter) com_call(ad, 2, 0, NULL);
     return r;
 }
-static u32 open11_impl(void *adapter, u32 type, u32 flags, const u32 *lv, u32 n, u32 sdk, void *desc, void **chain, void **dev, u32 *level, void **ctx) {
+void dxgi_device_warp(void *device) __attribute__((weak)); bool dxgi_adapter_warp(void *adapter) __attribute__((weak)); // nt_dxgi.c
+static void mark_warp(Dv *d, void *adapter, u32 type) {
+    void *w = NULL; if (!dxgi_device_warp || !(adapter ? dxgi_adapter_warp(adapter) : type == 5)) return;
+    if (!dxgi_wrap_device(d, &dxgi_dev[0], &w)) { dxgi_device_warp(d); ob_rel(d); }
+}
+u32 d3d11_surface(void *device, const u32 *desc, u32 usage, void **out);
+u32 d3d11_surface(void *device, const u32 *desc, u32 usage, void **out) { // IDXGIDevice::CreateSurface
+    static const u32 all = 0x10 | 0x20 | 0x80 | 0x400; void *t = NULL; if (!(usage & all)) return E_INVALIDARG;
+    Res q = { .w = desc[0], .h = desc[1], .d = 1, .mips = 1, .layers = 1, .fmt = desc[2], .samples = desc[3], .quality = desc[4], .bind = (usage & 0x10 ? B_SRV : 0u) | (usage & 0x20 ? B_RT : 0u) | (usage & 0x400 ? B_UAV : 0u), .misc = usage & 0x80 ? M_SHARED : 0u };
+    u32 r = make_tex(device, K_TEX2, q, NULL, &t); if (!r) { r = ob_qi(t, &IID_surf[0], out); ob_rel(t); }
+    return r;
+}
+static u32 open11_impl(void *adapter, u32 type, bool software, u32 flags, const u32 *lv, u32 n, u32 sdk, void *desc, void **chain, void **dev, u32 *level, void **ctx) {
     void *none; if (!chain) chain = &none;
     *chain = NULL; if (dev) *dev = NULL;
     if (level) *level = 0;
     if (ctx) *ctx = NULL;
     if (sdk != 7 || (adapter && type != 0) || (!adapter && type == 0) || type > 5) return E_INVALIDARG; // D3D_DRIVER_TYPE_UNKNOWN chỉ đi với adapter cụ thể
-    if (type == 3) return DXGI_ERROR_UNSUPPORTED; // SOFTWARE: không có DLL dựng hình ngoài
+    if ((type == 4) != software) return E_INVALIDARG; // module dựng hình chỉ đi với SOFTWARE
+    if (type == 3 || type == 4) return DXGI_ERROR_UNSUPPORTED; // NULL cần bộ gỡ lỗi của SDK; SOFTWARE cần DLL dựng hình ngoài
     // Validate the requested enum list before allocating a Vulkan device.
     if (!lv && n) return E_INVALIDARG;
     if (lv && !n) return DXGI_ERROR_UNSUPPORTED;
@@ -2439,6 +2569,7 @@ static u32 open11_impl(void *adapter, u32 type, u32 flags, const u32 *lv, u32 n,
     gpu_trace("MakeDevice", r, r ? 0 : d->level, flags);
     if (!r) history_graphics("d3d11_selected", d->level);
     if (r) return r;
+    mark_warp(d, adapter, type);
     if (desc && chain != &none) { if ((r = make_chain(d, adapter, desc, chain)) >> 31) { ob_rel(d); return r; } }
     // A failed swap-chain creation must leave all creation outputs cleared.
     if (level) *level = d->level;
@@ -2446,26 +2577,27 @@ static u32 open11_impl(void *adapter, u32 type, u32 flags, const u32 *lv, u32 n,
     if (dev) *dev = d; else ob_rel(d);
     return dev || ctx ? D3D_OK : D3D_FALSE;
 }
-static u32 open11(void *adapter, u32 type, u32 flags, const u32 *lv, u32 n, u32 sdk, void *desc, void **chain, void **dev, u32 *level, void **ctx) {
+static u32 open11(void *adapter, u32 type, bool software, u32 flags, const u32 *lv, u32 n, u32 sdk, void *desc, void **chain, void **dev, u32 *level, void **ctx) {
     history_graphics("d3d11_begin", n);
-    u32 hr = open11_impl(adapter,type,flags,lv,n,sdk,desc,chain,dev,level,ctx);
+    u32 hr = open11_impl(adapter,type,software,flags,lv,n,sdk,desc,chain,dev,level,ctx);
     history_graphics(desc && chain ? "d3d11_with_chain" : "d3d11_result", hr);
     return hr;
 }
-F(D3D11CreateDevice) { return open11(P(void, 0), U32(1), U32(3), P(u32, 4), U32(5), U32(6), NULL, NULL, P(void *, 7), P(u32, 8), P(void *, 9)); }
-F(D3D11CreateDeviceAndSwapChain) { return open11(P(void, 0), U32(1), U32(3), P(u32, 4), U32(5), U32(6), P(void, 7), P(void *, 8), P(void *, 9), P(u32, 10), P(void *, 11)); }
+F(D3D11CreateDevice) { return open11(P(void, 0), U32(1), arg(c, 2) != 0, U32(3), P(u32, 4), U32(5), U32(6), NULL, NULL, P(void *, 7), P(u32, 8), P(void *, 9)); }
+F(D3D11CreateDeviceAndSwapChain) { return open11(P(void, 0), U32(1), arg(c, 2) != 0, U32(3), P(u32, 4), U32(5), U32(6), P(void, 7), P(void *, 8), P(void *, 9), P(u32, 10), P(void *, 11)); }
 F(D3D11On12CreateDevice) { if (P(void *, 7)) *P(void *, 7) = NULL; if (P(void *, 8)) *P(void *, 8) = NULL; if (P(u32, 9)) *P(u32, 9) = 0; return !P(void, 0) || !P(void *, 7) || !U32(5) || !P(void, 4) ? E_INVALIDARG : DXGI_ERROR_UNSUPPORTED; } // chưa dựng được D3D11 trên thiết bị D3D12
 F(D3D11CoreCreateDevice) { (void)c; return E_NOTIMPL; }
 
 static u32 open10(void *adapter, u32 type, u32 flags, u32 level, u32 sdk, void *desc, void **chain, void **dev) {
     if (chain) *chain = NULL;
     if (dev) *dev = NULL;
-    if (sdk != 29 && sdk != 32) return E_INVALIDARG; // D3D10_SDK_VERSION, D3D10_1_SDK_VERSION
+    if ((sdk != 29 && sdk != 32) || !dev) return E_INVALIDARG; // D3D10_SDK_VERSION, D3D10_1_SDK_VERSION
+    if (level != 0x9100 && level != 0x9200 && level != 0x9300 && level != 0xa000 && level != 0xa100) return E_INVALIDARG;
     if (type > 1 && type != 5) return DXGI_ERROR_UNSUPPORTED;
     Dv *d; u32 r = make_device(true, flags, &level, 1, &d); if (r) return r;
     if (desc && chain) if ((r = make_chain(d, adapter, desc, chain)) >> 31) { ob_rel(d); return r; }
-    if (dev) *dev = d; else ob_rel(d);
-    return dev ? D3D_OK : D3D_FALSE;
+    mark_warp(d, adapter, type);
+    *dev = d; return D3D_OK;
 }
 u32 d10_shader_level(void *device) { return ((Dv *)device)->level; }
 F(D3D10CreateDevice) { return open10(P(void, 0), U32(1), U32(3), 0xa000, U32(4), NULL, NULL, P(void *, 5)); }
@@ -2479,7 +2611,7 @@ static void *px_back(void *device, u32 w, u32 h, u32 fmt, u32 usage, u32 index, 
     (void)index; (void)flags; void *t = NULL; // byte cao của usage: số mẫu MSAA, theo hẹn với nt_dxgi.c
     Res r = { .w = w, .h = h, .d = 1, .mips = 1, .layers = 1, .samples = usage >> 24 ? usage >> 24 : 1, .fmt = fmt, .bind = B_RT | (usage & 0x10 ? B_SRV : 0u) | (usage & 0x400 ? B_UAV : 0u) };
     if (make_tex(device, K_TEX2, r, NULL, &t)) return NULL;
-    return t;
+    ((Res *)t)->chain = true; return t;
 }
 // Gamma của màn hình (IDXGIOutput::SetGammaControl): vẽ ảnh nền qua bảng 256 điểm có nội suy, ngay trước lúc trình
 const float *dxgi_gamma(u32 *serial) __attribute__((weak)); // nt_dxgi.c
@@ -2636,9 +2768,9 @@ F(D3D10CreateStateBlock) {
     SBlock *b = calloc(1, sizeof *b); if (!b) return E_OUTOFMEMORY;
     b->vt = TAB("ID3D10StateBlock", f); atomic_init(&b->ref, 1); b->dev = d; ob_add(d); memcpy(b->m, P(u8, 1), SBM); st_default(&b->s); return give(out, b);
 }
-F(D3D10CreateEffectFromMemory) { if (P(void *, 5)) *P(void *, 5) = NULL; return E_NOTIMPL; } // bộ khung Effects (tệp .fx) chưa làm
-F(D3D10CreateEffectPoolFromMemory) { if (P(void *, 4)) *P(void *, 4) = NULL; return E_NOTIMPL; }
-F(D3D10CompileEffectFromMemory) { if (P(void *, 7)) *P(void *, 7) = NULL; return E_NOTIMPL; }
+u64 D3D10CreateEffectFromMemory(Cpu *c); // nt_d3d10fx.c
+u64 D3D10CreateEffectPoolFromMemory(Cpu *c); // nt_d3d10fx.c
+u64 D3D10CompileEffectFromMemory(Cpu *c); // nt_d3d10fx.c
 
 #define E(d, n) { d, #n, n, NULL }
 const Api api_d3d11[] = {

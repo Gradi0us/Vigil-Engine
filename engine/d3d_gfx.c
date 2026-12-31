@@ -77,7 +77,7 @@ typedef struct {
     u32 max, vertices, stride[4], slots[4], count;
     struct { u8 stream, slot, src, n; u32 off; } field[128];
 } SoLayout;
-struct GShader { GObj o; Dev *d; struct GShader *peer; u8 gs_arity, sum_kind, sum_slot, tess_activity, tess_lanes; u32 sum_word, sum_value, ticket_word, ticket_bias, ticket_step; u16 tess_triangles, tess_vertices, tess_factor_map; u64 hash; bool listed; int stage; u32 id; VkShaderModule mod; VkDescriptorSetLayout dsl; Bind *b; int nb, ndyn; u32 in_mask, out_mask; u8 in_type[32]; bool xfb, sample_rate, vs_uav_compute, replay_stride; u8 fetch_n, fetch_reg[VS_FETCH_MAX], fetch_type[VS_FETCH_MAX]; VsReplayLayout vs_layout; u8 vs_attr; bool vs_has_output; u32 bytes; SoLayout *so; GShader *base; GSpecialize build; void *data; };
+struct GShader { GObj o; Dev *d; struct GShader *peer; u8 gs_arity, sum_kind, sum_slot, tess_activity, tess_lanes; u32 sum_word, sum_value, ticket_word, ticket_bias, ticket_step; u16 tess_triangles, tess_vertices, tess_factor_map; u64 hash; bool listed; int stage; u32 id; VkShaderModule mod; VkDescriptorSetLayout dsl; Bind *b; int nb, ndyn; u32 in_mask, out_mask; u8 in_type[32]; bool xfb, has_pos, sample_rate, vs_uav_compute, replay_stride; u8 fetch_n, fetch_reg[VS_FETCH_MAX], fetch_type[VS_FETCH_MAX]; VsReplayLayout vs_layout; u8 vs_attr; bool vs_has_output; u32 bytes; SoLayout *so; GShader *base; GSpecialize build; void *data; };
 typedef struct { // mọi thứ làm nên một pipeline, trừ phần trạng thái động
     u32 sh[5], vi, sample_mask; u8 topo, patch, samples, wire, clamp, a2c, logic, nrt; u32 zero_in; VkFormat rt[8], depth, stencil; struct { u8 on, src, dst, op, srca, dsta, opa, mask; } bl[8];
 } PKey;
@@ -498,6 +498,7 @@ static void scan_spirv(GShader *g, const u32 *w, size_t n) { // location nào đ
     if (loc && type) for (size_t k = 5; k < n;) {
         u32 len = w[k] >> 16, op = w[k] & 0xffff; const u32 *a = w + k + 1; if (!len || k + len > n) break; u32 m = len - 1;
         if (op == 17 && m >= 1 && a[0] == 53) g->xfb = true;                                                         // OpCapability TransformFeedback
+        else if (op == 71 && m >= 3 && a[1] == 11 && !a[2]) g->has_pos = true;                                        // BuiltIn Position
         else if (op == 71 && m >= 3 && a[1] == 30 && a[0] < bound) loc[a[0]] = a[2] + 1;                              // Location
         else if (op == 21 && m >= 3 && a[0] < bound) type[a[0]] = a[2] ? 2 : 1;                                       // OpTypeInt
         else if (op == 22 && a[0] < bound) type[a[0]] = 3;                                                            // OpTypeFloat
@@ -1319,7 +1320,8 @@ static VkPipeline pipe_build(Dev *d, GShader *const *s, const Vi *vi, const PKey
     VkPipelineInputAssemblyStateCreateInfo ia = { VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, NULL, 0, tops[k->topo], false };
     VkPipelineTessellationStateCreateInfo ts = { VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO, NULL, 0, k->patch ? k->patch : 1 };
     VkPipelineViewportStateCreateInfo vp = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
-    VkPipelineRasterizationStateCreateInfo rs = { .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .depthClampEnable = k->clamp, .polygonMode = k->wire ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL, .lineWidth = 1 };
+    const GShader *last = s[k->sh[SH_GS] ? SH_GS : k->sh[SH_DS] ? SH_DS : SH_VS]; // SO_NO_RASTERIZED_STREAM: chỉ ghi ra luồng
+    VkPipelineRasterizationStateCreateInfo rs = { .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .depthClampEnable = k->clamp, .rasterizerDiscardEnable = last->xfb && !last->has_pos, .polygonMode = k->wire ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL, .lineWidth = 1 };
     VkPipelineMultisampleStateCreateInfo ms = { .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = (VkSampleCountFlagBits)k->samples, .pSampleMask = &k->sample_mask, .alphaToCoverageEnable = k->a2c,
         .sampleShadingEnable = k->sh[SH_PS] && s[SH_PS]->sample_rate && d->f.sampleRateShading, .minSampleShading = 1 };
     VkPipelineDepthStencilStateCreateInfo ds = { .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO }; VkPipelineColorBlendAttachmentState cb[8];
@@ -3515,6 +3517,23 @@ static bool clear_word(VkFormat f, const VkClearColorValue *c, bool fl) {
     for (u32 k = 1; k < n / 4; k++) if (c->uint32[k] != c->uint32[0]) return false;
     return true;
 }
+static float bits_float(u32 v, int mant) { // số thực 5 bit mũ: 10 bit trị (half), 6 hay 5 bit trị (R11G11B10)
+    u32 e = v >> mant & 31, m = v & ((1u << mant) - 1); float f = e == 31 ? (m ? NAN : INFINITY) : e ? ldexpf((float)(m | 1u << mant), (int)e - 15 - mant) : ldexpf((float)m, -14 - mant);
+    return mant == 10 && v >> 15 & 1 ? -f : f;
+}
+// ClearUnorderedAccessViewUint không đổi số: các bit thấp của từng thành phần vào thẳng ảnh.
+static void clear_bits(VkFormat f, const u32 in[4], VkClearColorValue *o) {
+    const int kind = fmt_kind(f); const bool b16 = f >= VK_FORMAT_R16_UNORM && f <= VK_FORMAT_R16G16B16A16_SFLOAT, b8 = f >= VK_FORMAT_R8_UNORM && f <= VK_FORMAT_A8B8G8R8_SRGB_PACK32, ten = f >= VK_FORMAT_A2R10G10B10_UNORM_PACK32 && f <= VK_FORMAT_A2B10G10R10_SINT_PACK32;
+    const bool sn = f == VK_FORMAT_R8_SNORM || f == VK_FORMAT_R8G8_SNORM || f == VK_FORMAT_R8G8B8A8_SNORM || f == VK_FORMAT_R16_SNORM || f == VK_FORMAT_R16G16_SNORM || f == VK_FORMAT_R16G16B16A16_SNORM;
+    for (int k = 0; k < 4; k++) {
+        const int n = b16 ? 16 : b8 ? 8 : ten ? k == 3 ? 2 : 10 : f == VK_FORMAT_B10G11R11_UFLOAT_PACK32 ? k == 2 ? 10 : 11 : 32; const u32 v = n < 32 ? in[k] & ((1u << n) - 1) : in[k];
+        if (kind || n == 32) o->uint32[k] = kind == 1 && n < 32 && v >> (n - 1) ? v | ~0u << n : v;
+        else if (f == VK_FORMAT_B10G11R11_UFLOAT_PACK32) o->float32[k] = bits_float(v, n - 5);
+        else if (f == VK_FORMAT_R16_SFLOAT || f == VK_FORMAT_R16G16_SFLOAT || f == VK_FORMAT_R16G16B16A16_SFLOAT) o->float32[k] = bits_float(v, 10);
+        else if (sn) { const i32 s = (i32)(v << (32 - n)) >> (32 - n); o->float32[k] = MAX((float)s / (float)((1 << (n - 1)) - 1), -1.f); }
+        else o->float32[k] = (float)v / (float)((1u << n) - 1);
+    }
+}
 void gfx_clear_uav(GCtx *g, GView *v, const VkClearColorValue *c, bool is_float) {
     if (!v) return;
     if (g->rec) { Op *o = rec(g, OP_CLEARU, sizeof *c); o->p[0] = keep(g, v); o->u[0] = is_float; memcpy(o + 1, c, sizeof *c); return; }
@@ -3552,7 +3571,8 @@ void gfx_clear_uav(GCtx *g, GView *v, const VkClearColorValue *c, bool is_float)
         for (u32 l = 0; l < nl; l++) { use_dst(g, t, v->v.mip, l0 + l, side); buf_image(g, side, true, t, v->v.mip, l0 + l, off3(0), s, VK_IMAGE_ASPECT_COLOR_BIT, b->h, 0, 0, 0); }
         drop(b); return;
     }
-    for (int k = 0; k < 4; k++) { if (is_float && kind) x.int32[k] = (i32)c->float32[k]; if (!is_float && !kind) x.float32[k] = (float)c->uint32[k]; } // số nguyên lên ảnh UNORM: Direct3D ghi bit thô, đã xử lý ở nhánh trên khi view là UINT
+    if (!is_float) clear_bits(t->t.fmt, c->uint32, &x);
+    else if (kind) for (int k = 0; k < 4; k++) x.int32[k] = (i32)c->float32[k];
     tex_use(g, t, v->v.mip, 1, l0, nl, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, true, side);
     VkImageSubresourceRange r = { VK_IMAGE_ASPECT_COLOR_BIT, v->v.mip, 1, l0, nl }; g->d->vkCmdClearColorImage(cmd_at(g, side), t->h, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &x, 1, &r);
 }
