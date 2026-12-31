@@ -1,5 +1,6 @@
 // InternalCall về tệp, console và ngôn ngữ: chuyển sang API Windows của engine, nên mã lỗi và quy tắc giống Windows.
 #include "clr.h"
+extern void cls_ready(Class *c);
 #include <strings.h>
 
 #define K32(fn, ...) WIN("kernel32", fn, __VA_ARGS__)
@@ -106,12 +107,19 @@ IC(rg_name) {
 static u32 nls_flags(u32 o) { u32 f = 0x08000000; if (o & 1) f |= 1; if (o & 2) f |= 2; if (o & 4) f |= 4; if (o & 8) f |= 0x10000; if (o & 16) f |= 0x20000; if (o & 0x20000000) f |= 0x1000; return f; }
 static const u16 *sort_name(Object *ci) { static u32 off; if (!off) off = fld_off(ci->cls, "_sortName"); String *s = FLD(ci, off, String *); return s ? s->ch : u""; }
 static i32 ord(const u16 *a, i32 n, const u16 *b, i32 m, bool ci) { const i32 k = n < m ? n : m; for (i32 i = 0; i < k; i++) { u32 x = a[i], y = b[i]; if (ci) { if (x - 'a' < 26) x -= 32; if (y - 'a' < 26) y -= 32; } if (x != y) return x < y ? -1 : 1; } return n == m ? 0 : n < m ? -1 : 1; }
+static bool plain(const u16 *p, i32 n) { for (i32 i = 0; i < n; i++) if (p[i] - 1u >= 0x7f) return false; return true; }
+static Method *coll(const char *name, int np) { // bộ so chuỗi theo văn hoá viết bằng C# của thư viện: dùng cho chuỗi ngoài ASCII, bảng của engine chỉ đủ cho ASCII
+    Class *c = cls_get("System.Globalization", "CompareInfo"); cls_ready(c); cls_members(c); for (u32 i = 0; i < c->nmethods; i++) if (!strcmp(c->methods[i].name, name)) { mth_sig(&c->methods[i]); if (c->methods[i].nparams == np && c->methods[i].params[3] == K.string) return &c->methods[i]; } return NULL;
+}
 IC(cmp_switch) { // this, str1, off1, len1, str2, off2, len2, options
     Object *ci = A(Object *, 0); String *x = A(String *, 1), *y = A(String *, 4); const i32 o1 = A(i32, 2), l1 = A(i32, 3), o2 = A(i32, 5), l2 = A(i32, 6); const u32 op = A(u32, 7); const u16 *p = x->ch + o1, *q = y->ch + o2;
-    if (op == 0x40000000) { RET(i32, ord(p, l1, q, l2, false)); return; } if (l1 == l2 && !memcmp(p, q, 2 * (size_t)l1)) { RET(i32, 0); return; } const i32 v = (i32)K32(CompareStringEx, (u64)sort_name(ci), nls_flags(op), (u64)p, (u32)l1, (u64)q, (u32)l2, 0, 0, 0); RET(i32, v ? v - 2 : ord(p, l1, q, l2, false));
+    if (op == 0x40000000) { RET(i32, ord(p, l1, q, l2, false)); return; } if (l1 == l2 && !memcmp(p, q, 2 * (size_t)l1)) { RET(i32, 0); return; }
+    if (!(op & 0x10000000) && !(plain(p, l1) && plain(q, l2))) { static Method *m; if (!m) m = coll("internal_compare_managed", 7); if (m) { i32 v = 0; clr_invoke(t, m, (u64 *)a, &v); RET(i32, v); return; } }
+    const i32 v = (i32)K32(CompareStringEx, (u64)sort_name(ci), nls_flags(op), (u64)p, (u32)l1, (u64)q, (u32)l2, 0, 0, 0); RET(i32, v ? v - 2 : ord(p, l1, q, l2, false));
 }
 IC(idx_switch) { // this, s1, sindex, count, s2, opt, first
     Object *ci = A(Object *, 0); String *s = A(String *, 1), *f = A(String *, 4); const i32 si = A(i32, 2), n = A(i32, 3); const u32 op = A(u32, 5); const bool first = A(u8, 6); const i32 from = first ? si : si - n + 1; if (!f->len) { RET(i32, si); return; } if (n <= 0) { RET(i32, -1); return; } i32 at;
+    if (!(op & 0x50000000) && !(plain(s->ch + from, n) && plain(f->ch, f->len))) { static Method *m; if (!m) m = coll("internal_index_managed", 6); if (m) { i32 v = 0; clr_invoke(t, m, (u64 *)a, &v); RET(i32, v); return; } }
     if (op & 0x50000000) { at = -1; const bool ic = (op & 0x10000000) != 0; for (i32 k = 0; k + f->len <= n; k++) { const i32 z = first ? from + k : from + n - f->len - k; if (!ord(s->ch + z, f->len, f->ch, f->len, ic)) { at = z - from; break; } } } else { i32 got = 0; at = (i32)K32(FindNLSStringEx, (u64)sort_name(ci), nls_flags(op) | (first ? 0x400000 : 0x800000), (u64)(s->ch + from), (u32)n, (u64)f->ch, (u32)f->len, (u64)&got, 0, 0, 0); }
     RET(i32, at < 0 ? -1 : at + from);
 }

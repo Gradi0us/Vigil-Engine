@@ -694,6 +694,9 @@ bool cls_assignable(Class *to, Class *from) {
         return to == K.valuetype && (from->gpar_flags & 8);
     }
     if (from->is_iface) return to == K.object || cls_isinst_slow(from, to);
+    if (from->kind == K_BYREF && to->kind == K_BYREF && from->elem->is_vt && to->elem->is_vt) { cls_layout(from->elem); cls_layout(to->elem); Class *x = from->elem->is_enum ? from->elem->elem : from->elem, *y = to->elem->is_enum ? to->elem->elem : to->elem; return x == y; }
+    if (from->kind == K_BYREF && to->kind == K_BYREF && !from->elem->is_vt && !to->elem->is_vt && from->elem->kind < K_VAR && to->elem->kind < K_VAR) return cls_assignable(to->elem, from->elem);
+    if (from->kind == K_SZARRAY && to->is_gdef && to->is_iface && (from->elem == to->gargs[0] || from->elem == K.ilist->gargs[0]) && arr_itf(to)) return true;
     if (from->kind == K_PTR || from->kind == K_BYREF || to->kind == K_PTR || to->kind == K_BYREF || to->kind == K_VAR || to->kind == K_MVAR) return false;
     Class *n = cls_nullable_arg(to); if (n && n == from) return true;
     return cls_isinst(from, to);

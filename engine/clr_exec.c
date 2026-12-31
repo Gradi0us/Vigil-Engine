@@ -441,6 +441,11 @@ void clr_throw_new(ClrThread *t, const char *ns, const char *name, const char *f
 void throw_nre(ClrThread *t) { clr_throw_new(t, "System", "NullReferenceException", NULL); }
 void throw_oor(ClrThread *t) { clr_throw_new(t, "System", "IndexOutOfRangeException", NULL); }
 void throw_argnull(ClrThread *t, const char *p) { Object *o = clr_exc_new(t, "System", "ArgumentNullException", p); clr_throw(t, o); }
+void throw_argp(ClrThread *t, const char *param, const char *msg) {
+    Class *c = cls_get("System", "ArgumentException"); Object *volatile o = obj_new(t, c); Object *volatile m = &str_utf8(t, msg)->o; Object *volatile p = &str_utf8(t, param)->o; cls_members(c);
+    for (u32 i = 0; i < c->nmethods; i++) { Method *k = &c->methods[i]; mth_sig(k); if (!strcmp(k->name, ".ctor") && k->nparams == 2 && k->params[1] == K.string) clr_invoke(t, k, (u64[]){ (u64)o, (u64)m, (u64)p }, NULL); }
+    clr_throw(t, o);
+}
 void throw_range(ClrThread *t, const char *param, const char *msg) {
     Class *c = cls_get("System", "ArgumentOutOfRangeException"); Object *volatile o = obj_new(t, c); Object *volatile a = &str_utf8(t, param)->o; Object *volatile b = &str_utf8(t, msg)->o; cls_members(c);
     for (u32 i = 0; i < c->nmethods; i++) { Method *m = &c->methods[i]; mth_sig(m); if (!strcmp(m->name, ".ctor") && m->nparams == 2 && m->params[0] == K.string && m->params[1] == K.string) clr_invoke(t, m, (u64[]){ (u64)o, (u64)a, (u64)b }, NULL); }

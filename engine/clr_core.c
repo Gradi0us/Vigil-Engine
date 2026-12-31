@@ -5,6 +5,7 @@
 #include <strings.h>
 #include <time.h>
 #include <unistd.h>
+static bool tp_quiet(Object *e) { return !strcmp(e->cls->name, "ThreadAbortException") || !strcmp(e->cls->name, "AppDomainUnloadedException"); } // luồng của thread pool bỏ qua hai ngoại lệ này
 
 // ---- chuỗi, mảng ----
 String *str_alloc(ClrThread *t, i32 n) {
@@ -187,7 +188,7 @@ static void run_thread(void *p) {
     Object *volatile start = s->start, *volatile arg = s->arg; Object *in = s->in; bool fg = s->fg; t->dom = t->home = s->dom; thread_bind(t, s->th, in); t->fg = fg; if (FLD(in, off_apart, u8) == 2) FLD(in, off_apart, u8) = 1; pthread_setspecific(exit_key, t); gch_free(s->h); free(s);
     Class *c = start->cls; mth_sig(c->invoke);
     Object *x = FLD(in, off_state, u32) & 128 ? NULL : clr_invoke_catch(t, c->invoke, (u64[]){ (u64)start, (u64)arg }, NULL);
-    if (x) { if (strcmp(x->cls->name, "ThreadAbortException")) clr_unhandled(t, x); }
+    if (x && !tp_quiet(x)) clr_unhandled(t, x);
     (void)fg; thread_over(t);
 }
 static void thread_over(ClrThread *t) {
@@ -228,9 +229,10 @@ static void ptr_range(ClrThread *t, const void *p, i32 i, i32 n) { if (i < 0) th
 IC(s_ctor_p3) { const u16 *p = A(u16 *, 0); const i32 i = A(i32, 1), n = A(i32, 2); ptr_range(t, p, i, n); RET(String *, p ? str_u16(t, p + i, n) : str_alloc(t, 0)); }
 static String *ansi(ClrThread *t, const char *p, i32 n) { return str_utf8n(t, p, n); }
 IC(s_ctor_sb) { const char *p = A(char *, 0); RET(String *, p ? ansi(t, p, (i32)strlen(p)) : str_alloc(t, 0)); }
-IC(s_ctor_sb3) { const char *p = A(char *, 0); const i32 i = A(i32, 1), n = A(i32, 2); ptr_range(t, p, i, n); RET(String *, p ? ansi(t, p + i, n) : str_alloc(t, 0)); }
+static void sb_range(ClrThread *t, const char *p, i32 i, i32 n) { if (n < 0) throw_range(t, "length", "Non-negative number required."); if (i < 0) throw_range(t, "startIndex", "Non-negative number required."); if ((u64)p + (u64)i < (u64)p) throw_range(t, "value", "Value, startIndex and length do not refer to a valid string."); if (!p && n) throw_argnull(t, "value"); }
+IC(s_ctor_sb3) { const char *p = A(char *, 0); const i32 i = A(i32, 1), n = A(i32, 2); sb_range(t, p, i, n); RET(String *, p ? ansi(t, p + i, n) : str_alloc(t, 0)); }
 IC(s_ctor_sb4) { // có Encoding
-    const u8 *p = A(u8 *, 0); const i32 i = A(i32, 1), n = A(i32, 2); Object *volatile enc = A(Object *, 3); if (!enc) { s_ctor_sb3(t, a, r); return; }
+    const u8 *p = A(u8 *, 0); const i32 i = A(i32, 1), n = A(i32, 2); Object *volatile enc = A(Object *, 3); if (!enc) { s_ctor_sb3(t, a, r); return; } sb_range(t, (const char *)p, i, n); if (!n) { RET(String *, str_alloc(t, 0)); return; }
     Array *b = arr_new(t, cls_array(K.u1), n); memcpy(b->data, p + i, (size_t)n); Method *g = NULL; Class *ec = cls_get("System.Text", "Encoding"); cls_members(ec);
     for (u32 k = 0; k < ec->nmethods; k++) if (!strcmp(ec->methods[k].name, "GetString")) { mth_sig(&ec->methods[k]); if (ec->methods[k].nparams == 1) g = &ec->methods[k]; }
     u64 v = 0; clr_invoke(t, vt_find(enc->cls, g), (u64[]){ (u64)enc, (u64)b }, &v); RET(u64, v);
@@ -275,7 +277,7 @@ bool val_from_obj(ClrThread *t, Class *c, Object *v, void *out) {
 }
 static void arr_set(ClrThread *t, Array *x, i64 i, Object *v) {
     Class *e = x->o.cls->elem; u64 tmp[64]; u8 *b = e->vsize > sizeof tmp ? malloc(e->vsize) : (u8 *)tmp;
-    if (!val_from_obj(t, e, v, b)) { if (b != (u8 *)tmp) free(b); clr_throw_new(t, "System", "InvalidCastException", e->st == S_REF ? "Object cannot be stored in an array of this type." : "Object cannot be stored in an array of this type."); }
+    if (!val_from_obj(t, e, v, b)) { if (b != (u8 *)tmp) free(b); if (e->is_vt && e->st != S_VT && v->cls->is_vt && v->cls->st != S_VT && v->cls->st != S_REF) throw_arg(t, "Cannot widen from source type to target type either because the source type is a not a primitive type or the conversion cannot be accomplished."); clr_throw_new(t, "System", "InvalidCastException", e->st == S_REF ? "Object cannot be stored in an array of this type." : "Object cannot be stored in an array of this type."); }
     memcpy(x->data + (u64)i * e->vsize, b, e->vsize); if (b != (u8 *)tmp) free(b);
 }
 IC(a_getimpl) { RET(Object *, arr_get(t, arr_arg(t, A(Object *, 0)), A(i32, 1))); }
@@ -300,7 +302,7 @@ IC(a_copy) {
 Class *type_arg(ClrThread *t, Object *o, const char *name); Class *type_arg(ClrThread *t, Object *o, const char *name) { if (!o) throw_argnull(t, name); return type_class(o); }
 IC(a_create) {
     Class *e = type_arg(t, A(Object *, 0), "elementType"); Array *len = A(Array *, 1), *lo = A(Array *, 2); if (e->is_open && e->kind != K_DEF && e->kind != K_INST) clr_throw_new(t, "System", "NotSupportedException", "Specified method is not supported.");
-    if (e == K.void_ || e->kind == K_BYREF) clr_throw_new(t, "System", "NotSupportedException", "Arrays of System.Void are not supported."); cls_layout(e);
+    if (e == K.void_ || e->kind == K_BYREF) clr_throw_new(t, "System", "NotSupportedException", "Arrays of System.Void are not supported."); cls_layout(e); if (!len->len) throw_arg(t, "Must provide at least one rank."); for (i32 i = 0; i < len->len; i++) if (ARR(len, i32)[i] < 0) throw_range(t, "length", "Non-negative number required.");
     if (len->len == 1 && (!lo || !ARR(lo, i32)[0])) { RET(Array *, arr_new(t, cls_array(e), ARR(len, i32)[0])); return; }
     RET(Array *, arr_new_md(t, cls_mdarray(e, len->len), ARR(len, i32), lo ? ARR(lo, i32) : NULL));
 }
@@ -468,7 +470,6 @@ IC(th_resume) {
     Object *in = FLD(A(Object *, 0), off_internal, Object *); pthread_mutex_lock(&join_lock); ClrThread *x = live(in); const bool ok = x && atomic_load(&x->pend) & 2; if (ok) { atomic_fetch_and(&x->pend, ~2u); FLD(in, off_state, u32) &= ~2u; pthread_cond_broadcast(&susp_cv); } pthread_mutex_unlock(&join_lock);
     if (!ok) clr_throw_new(t, "System.Threading", "ThreadStateException", "Thread has not been started, or is dead.");
 }
-static bool tp_quiet(Object *e) { return !strcmp(e->cls->name, "ThreadAbortException") || !strcmp(e->cls->name, "AppDomainUnloadedException"); } // luồng của thread pool bỏ qua hai ngoại lệ này
 
 // ---- bể luồng ----
 static pthread_mutex_t tp_m = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t tp_cv = PTHREAD_COND_INITIALIZER; static i32 tp_want, tp_idle, tp_n, tp_min, tp_max = 32767, tp_iomin, tp_iomax = 1000; static bool tp_gate; static u64 tp_progress;
@@ -501,7 +502,7 @@ static void tp_dom_job(ClrThread *t, void *arg) { static Method *cb; if (!cb) cb
 IC(tp_request) { if (t->dom) { tp_run(tp_dom_job, t->dom); RET(i32, 1); return; } pthread_mutex_lock(&tp_m); tp_want++; tp_kick(); RET(i32, 1); }
 IC(tp_getmin) { *A(i32 *, 0) = tp_min; *A(i32 *, 1) = tp_iomin; } IC(tp_getmax) { *A(i32 *, 0) = tp_max; *A(i32 *, 1) = tp_iomax; }
 IC(tp_setmin) { const i32 w = A(i32, 0), i = A(i32, 1); if (w <= 0 || w > tp_max || i <= 0 || i > tp_iomax) { RET(i32, 0); return; } tp_min = w; tp_iomin = i; RET(i32, 1); }
-IC(tp_setmax) { const i32 w = A(i32, 0), i = A(i32, 1); const i32 nc = (i32)sysconf(_SC_NPROCESSORS_ONLN); if (w < tp_min || w < nc || i < tp_iomin || i < nc) { RET(i32, 0); return; } tp_max = w > 32767 ? 32767 : w; tp_iomax = i > 1000 ? 1000 : i; RET(i32, 1); }
+IC(tp_setmax) { const i32 w = A(i32, 0), i = A(i32, 1); const i32 nc = (i32)sysconf(_SC_NPROCESSORS_ONLN); if (w < tp_min || w < nc || i < tp_iomin || i < nc) { RET(i32, 0); return; } tp_max = w > 32767 ? 32767 : w; tp_iomax = i > 32767 ? 32767 : i; RET(i32, 1); }
 IC(tp_avail) { *A(i32 *, 0) = tp_max - (tp_n - tp_idle); *A(i32 *, 1) = tp_iomax; }
 
 // ---- chờ, sự kiện, mutex: qua kernel32 của engine ----
@@ -532,7 +533,7 @@ IC(en_osver) { u32 v[80] = { 284 }; WIN("ntdll", RtlGetVersion, (u64)v); char b[
 IC(en_tick) { RET(i32, (i32)WIN("kernel32", GetTickCount, 0)); }
 IC(en_args) { Array *volatile v = arr_new(t, K.a_string, g_argc); for (int i = 0; i < g_argc; i++) { String *s = str_utf8(t, g_argv[i]); ARR(v, String *)[i] = s; } RET(Array *, v); }
 IC(en_getvar) { const char *nm = A(char *, 0); u16 w[512]; a2w(nm, -1, w, 512); u16 *b = malloc(65536); const u32 n = (u32)WIN("kernel32", GetEnvironmentVariableW, (u64)w, (u64)b, 32767); String *s = n || !t->last_err ? str_u16(t, b, (i32)n) : NULL; free(b); RET(String *, s); }
-IC(en_setvar) { const u16 *n = A(u16 *, 0), *v = A(u16 *, 2); const i32 nl = A(i32, 1), vl = A(i32, 3); u16 *w = calloc((size_t)nl + (size_t)(vl > 0 ? vl : 0) + 2, 2); memcpy(w, n, 2 * (size_t)nl); u16 *x = w + nl + 1; if (v && vl > 0) memcpy(x, v, 2 * (size_t)vl); WIN("kernel32", SetEnvironmentVariableW, (u64)w, v && vl > 0 ? (u64)x : 0); free(w); }
+IC(en_setvar) { const u16 *n = A(u16 *, 0), *v = A(u16 *, 2); const i32 nl = A(i32, 1), vl = A(i32, 3); u16 *w = calloc((size_t)nl + (size_t)(vl > 0 ? vl : 0) + 2, 2); memcpy(w, n, 2 * (size_t)nl); u16 *x = w + nl + 1; if (v && vl > 0) memcpy(x, v, 2 * (size_t)vl); WIN("kernel32", SetEnvironmentVariableW, (u64)w, v && vl > 0 && *v ? (u64)x : 0); free(w); }
 IC(en_vars) {
     const u16 *b = (const u16 *)WIN("kernel32", GetEnvironmentStringsW, 0); i32 n = 0; for (const u16 *p = b; *p; p += wlen(p) + 1) if (*p != '=') n++;
     Array *volatile v = arr_new(t, K.a_string, n); n = 0; for (const u16 *p = b; *p; p += wlen(p) + 1) if (*p != '=') { i32 k = 0; while (p[k] && p[k] != '=') k++; String *s = str_u16(t, p, k); ARR(v, String *)[n++] = s; } WIN("kernel32", FreeEnvironmentStringsW, (u64)b); RET(Array *, v);
@@ -583,10 +584,10 @@ IC(ad_unh) { raise_event(t, "UnhandledException", A(Object *, 1)); }
 static i64 raw_of(Class *e, const void *p) { switch (e->st) { case S_I1: return *(const i8 *)p; case S_U1: return *(const u8 *)p; case S_I2: return *(const i16 *)p; case S_U2: return *(const u16 *)p; case S_I4: return *(const i32 *)p; case S_U4: return *(const u32 *)p; default: return *(const i64 *)p; } }
 static bool is_uns(Class *c) { const u8 e = c->is_enum ? c->elem->et : c->et; return e == ET_U1 || e == ET_U2 || e == ET_U4 || e == ET_U8 || e == ET_CHAR || e == ET_BOOLEAN || e == ET_U; }
 IC(e_cmp) { Object *x = A(Object *, 0), *y = A(Object *, 1); if (!x) throw_nre(t); if (!y) { RET(i32, 1); return; } if (x->cls != y->cls) { RET(i32, 2); return; } const i64 p = raw_of(x->cls, x + 1), q = raw_of(y->cls, y + 1); RET(i32, p == q ? 0 : is_uns(x->cls) ? ((u64)p < (u64)q ? -1 : 1) : p < q ? -1 : 1); }
-IC(e_under) { Class *c = type_arg(t, A(Object *, 0), "enumType"); cls_layout(c); if (!c->is_enum || !c->elem) throw_arg(t, "Type provided must be an Enum."); RET(Object *, type_object(t, c->elem)); }
+IC(e_under) { Class *c = type_arg(t, A(Object *, 0), "enumType"); cls_layout(c); if (!c->is_enum || !c->elem) throw_argp(t, "enumType", "Type provided must be an Enum."); RET(Object *, type_object(t, c->elem)); }
 static u64 const_raw(Image *im, u32 row) { const u8 et = (u8)md(im, T_CONSTANT, row, 0); const u8 *p = md_blob(im, md(im, T_CONSTANT, row, 2), NULL); switch (et) { case ET_I1: return (u64)(i64)*(const i8 *)p; case ET_BOOLEAN: case ET_U1: return *p; case ET_I2: { i16 v; memcpy(&v, p, 2); return (u64)(i64)v; } case ET_CHAR: case ET_U2: { u16 v; memcpy(&v, p, 2); return v; } case ET_I4: { i32 v; memcpy(&v, p, 4); return (u64)(i64)v; } case ET_U4: { u32 v; memcpy(&v, p, 4); return v; } case ET_I8: case ET_U8: { u64 v; memcpy(&v, p, 8); return v; } } return 0; }
 IC(e_values) {
-    Class *c = type_arg(t, A(Object *, 0), "enumType"); if (!c->is_enum) throw_arg(t, "Type provided must be an Enum.\r\nParameter name: enumType"); Object **ov = A(Object **, 1), **on = A(Object **, 2); cls_layout(c); i32 n = 0; for (u32 i = 0; i < c->nfields; i++) if (c->fields[i].flags & F_LITERAL) n++;
+    Class *c = type_arg(t, A(Object *, 0), "enumType"); if (!c->is_enum) throw_argp(t, "enumType", "Type provided must be an Enum."); Object **ov = A(Object **, 1), **on = A(Object **, 2); cls_layout(c); i32 n = 0; for (u32 i = 0; i < c->nfields; i++) if (c->fields[i].flags & F_LITERAL) n++;
     Array *volatile v = arr_new(t, cls_array(K.u8_), n), *volatile s = arr_new(t, K.a_string, n); n = 0; bool sorted = true;
     for (u32 i = 0; i < c->nfields; i++) if (c->fields[i].flags & F_LITERAL) { const u32 k = md_find(c->im, T_CONSTANT, 1, c->fields[i].row << 2); ARR(v, u64)[n] = k ? const_raw(c->im, k) : 0; if (n && ARR(v, u64)[n] < ARR(v, u64)[n - 1]) sorted = false; String *q = str_utf8(t, c->fields[i].name); ARR(s, String *)[n++] = q; }
     *ov = &v->o; *on = &s->o; RET(i32, sorted);
