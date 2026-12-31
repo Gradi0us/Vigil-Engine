@@ -19,7 +19,7 @@ static u32 code32(const char *dll, u64 at) { u32 k; void *fn; const char *n = at
 // Bố cục của i386: 24 byte đầu, chương trình đọc thẳng nên phải đúng. Trước nó 16 byte: IID, hoặc kiểu phần tử ở 4 byte cuối
 typedef struct { u32 count; i32 low; } Bound;
 typedef struct { u16 dims, feat; u32 size, locks, data; Bound b[]; } Sa;
-enum { FA_AUTO = 1, FA_STATIC = 2, FA_EMBEDDED = 4, FA_FIXED = 0x10, FA_RECORD = 0x20, FA_IID = 0x40, FA_VT = 0x80, FA_BSTR = 0x100, FA_UNK = 0x200, FA_DISP = 0x400, FA_VAR = 0x800 };
+enum { FA_AUTO = 1, FA_STATIC = 2, FA_EMBEDDED = 4, FA_FIXED = 0x10, FA_RECORD = 0x20, FA_IID = 0x40, FA_VT = 0x80, FA_BSTR = 0x100, FA_UNK = 0x200, FA_DISP = 0x400, FA_VAR = 0x800, FA_VECTOR = 0x2000 };
 static u32 vt_size(u16 vt) {
     switch (vt) { case 16: case 17: return 1; case 2: case 11: case 18: return 2; case 3: case 4: case 10: case 19: case 22: case 23: case 8: case 9: case 13: return 4; case 5: case 6: case 7: case 20: case 21: return 8; case 12: case 14: return 16; }
     return 0;
@@ -87,7 +87,7 @@ static Sa *sa_dup(Cpu *c, Sa *s) {
     Sa *d = sa_desc(s->dims);
     if (!d) return NULL;
     memcpy((u8 *)d - 16, (u8 *)s - 16, 16 + sizeof(Sa) + 8ull * s->dims);
-    d->locks = 0; d->data = 0; d->feat &= (u16)~(FA_AUTO | FA_STATIC | FA_EMBEDDED | FA_FIXED);
+    d->locks = 0; d->data = 0; d->feat &= (u16)~(FA_AUTO | FA_STATIC | FA_EMBEDDED | FA_FIXED | FA_VECTOR);
     if (!sa_alloc(d) || (s->data && sa_items(c, d, s))) { sa_destroy(c, d, true); return NULL; }
     return d;
 }
@@ -99,7 +99,7 @@ static u32 sa_at(const Sa *s, const i32 *ix) { // chỉ số đầu là chiều 
 }
 #define SA ((Sa *)(u64)a[0])
 S(SaCreate) { RET(sa_new((u16)a[0], a[1], PTR(Bound, a[2]))); }
-S(SaCreateVector) { Bound b = { a[2], (i32)a[1] }; RET(sa_new((u16)a[0], 1, &b)); }
+S(SaCreateVector) { Bound b = { a[2], (i32)a[1] }; Sa *s = sa_new((u16)a[0], 1, &b); if (s) s->feat |= FA_VECTOR; RET(s); }
 S(SaAllocDesc) { if (!a[1]) RET(0x80070057u); Sa *s = sa_desc(a[0]); *PTR(u32, a[1]) = (u32)(u64)s; RET(s ? 0 : 0x80070057u); }
 S(SaAllocDescEx) { if (!a[2]) RET(0x80070057u); Sa *s = sa_desc(a[1]); *PTR(u32, a[2]) = (u32)(u64)s; if (!s) RET(0x80070057u); s->size = vt_size((u16)a[0]); s->feat = (u16)(FA_VT | vt_feat((u16)a[0])); *sa_vt(s) = (u16)a[0]; RET(0); }
 S(SaAllocData) { if (!a[0]) RET(0x80070057u); RET(sa_alloc(SA) ? 0 : 0x8007000Eu); }
@@ -115,7 +115,7 @@ S(SaLock) { if (!a[0]) RET(0x80070057u); __atomic_add_fetch(&SA->locks, 1, __ATO
 S(SaUnlock) { if (!a[0]) RET(0x80070057u); if (!SA->locks) RET(0x8000FFFFu); __atomic_sub_fetch(&SA->locks, 1, __ATOMIC_SEQ_CST); RET(0); }
 S(SaAccess) { if (!a[0] || !a[1]) RET(0x80070057u); __atomic_add_fetch(&SA->locks, 1, __ATOMIC_SEQ_CST); *PTR(u32, a[1]) = SA->data; RET(0); }
 S(SaPtrOf) { if (!a[0] || !a[1] || !a[2]) RET(0x80070057u); u32 p = sa_at(SA, PTR(i32, a[1])); *PTR(u32, a[2]) = p; RET(p ? 0 : 0x8002000Bu); }
-S(SaGet) { if (!a[0] || !a[1] || !a[2]) RET(0x80070057u); u32 p = sa_at(SA, PTR(i32, a[1])); if (!p) RET(0x8002000Bu); RET(item_copy(c, SA, a[2], p)); }
+S(SaGet) { if (!a[0] || !a[1] || !a[2]) RET(0x80070057u); u32 p = sa_at(SA, PTR(i32, a[1])); if (!p) RET(0x8002000Bu); if (SA->feat & FA_BSTR && !*PTR(u32, p)) { *PTR(u32, a[2]) = (u32)engine(c, "oleaut32", "SysAllocStringLen", 2, (u64[]){ 0, 0 }); RET(0); } RET(item_copy(c, SA, a[2], p)); } // BSTR rỗng ra chuỗi dài 0
 S(SaPut) {
     if (!a[0] || !a[1]) RET(0x80070057u);
     u32 p = sa_at(SA, PTR(i32, a[1]));
@@ -143,8 +143,44 @@ S(SaVartype) { if (!a[0] || !a[1]) RET(0x80070057u); u16 f = SA->feat; u16 v = f
 S(SaSetIID) { if (!a[0] || !a[1] || !(SA->feat & FA_IID)) RET(0x80070057u); memcpy((u8 *)SA - 16, PTR(void, a[1]), 16); RET(0); }
 S(SaGetIID) { if (!a[0] || !a[1] || !(SA->feat & FA_IID)) RET(0x80070057u); memcpy(PTR(void, a[1]), (u8 *)SA - 16, 16); RET(0); }
 // VARIANT giữ mảng hoặc đối tượng: engine không đọc được SAFEARRAY của i386
-S(VariantClear) { if (!a[0]) RET(0x80070057u); if (*PTR(u16, a[0]) & 0x2000 && !(*PTR(u16, a[0]) & 0x4000)) { Sa *s = PTR(Sa, PTR(u32, a[0])[2]); if (s && s->locks) RET(0x8002000Du); } var_clear(c, a[0]); RET(0); }
+static bool vt_ok(u16 vt) { u16 b = vt & 0xfff; return !(vt & 0x9000) && (b <= 14 || (b >= 16 && b <= 23) || b == 36) && !(vt & 0x4000 && b <= 1 && !(vt & 0x2000)); }
+S(VariantClear) { if (!a[0]) RET(0x80070057u); if (!vt_ok(*PTR(u16, a[0]))) RET(0x80020008u); if (*PTR(u16, a[0]) & 0x2000 && !(*PTR(u16, a[0]) & 0x4000)) { Sa *s = PTR(Sa, PTR(u32, a[0])[2]); if (s && s->locks) RET(0x8002000Du); } var_clear(c, a[0]); RET(0); }
 S(VariantCopy) { if (!a[0] || !a[1]) RET(0x80070057u); if (a[0] == a[1]) RET(0); var_clear(c, a[0]); RET(var_copy(c, a[0], a[1])); }
+
+S(VectorFromBstr) {
+    if (!a[1]) RET(0x80070057u);
+    Bound b = { a[0] ? PTR(u32, a[0])[-1] : 0, 0 }; Sa *s = sa_new(17, 1, &b);
+    if (!s) RET(0x8007000Eu);
+    s->feat |= FA_VECTOR; memcpy(PTR(void, s->data), PTR(void, a[0]), b.count); *PTR(u32, a[1]) = (u32)(u64)s;
+    RET(0);
+}
+S(BstrFromVector) {
+    if (!a[0] || !a[1]) RET(0x80070057u);
+    if (SA->dims != 1 || SA->size != 1) RET(0x80020005u);
+    u64 r = engine(c, "oleaut32", "SysAllocStringByteLen", 2, (u64[]){ SA->data, SA->b[0].count });
+    *PTR(u32, a[1]) = (u32)r;
+    RET(r ? 0 : 0x8007000Eu);
+}
+// Bản i386 của oleaut32 tính bằng x87: chia cho 0 ra vô cực rồi báo tràn số, và số 0 âm in ra "0"
+S(VarDiv) {
+    if (!a[0] || !a[1] || !a[2]) return false;
+    u8 x[24] = { 0 }, y[24] = { 0 }, r[24] = { 0 }; const WowLayout *l = wow_variant_layout();
+    wow_conv(l, x, PTR(void, a[0]), true); wow_conv(l, y, PTR(void, a[1]), true);
+    u64 e = engine(c, "oleaut32", "VarDiv", 3, (u64[]){ (u64)x, (u64)y, (u64)r });
+    wow_conv(l, r, PTR(void, a[2]), false);
+    RET((u32)e == 0x80020012u ? 0x8002000Au : e);
+}
+S(BstrFromR8) { if (!a[0] && a[1] == 0x80000000u) a[1] = 0; return false; }
+S(CoCreateInstanceEx) { // MULTI_QI { IID *, đối tượng, HRESULT }: mảng 12 byte mỗi ô ở đây, 24 byte trong engine
+    u32 n = a[4], *q = PTR(u32, a[5]);
+    if (!n || !q || n > 65536) RET(0x80070057u);
+    u64 *t = calloc(n, 24); if (!t) RET(0x8007000Eu);
+    for (u32 k = 0; k < n; k++) t[3 * k] = q[3 * k];
+    u64 r = engine(c, "ole32", "CoCreateInstanceEx", 6, (u64[]){ a[0], wow_obj64(a[1], wow_iface_named("IUnknown")), a[2], 0, n, (u64)t });
+    for (u32 k = 0; k < n; k++) { q[3 * k + 1] = wow_wrap_iid(t[3 * k + 1], q[3 * k]); q[3 * k + 2] = (u32)t[3 * k + 2]; }
+    free(t);
+    RET(r);
+}
 
 // ======== SRWLOCK, CONDITION_VARIABLE, INIT_ONCE ========
 // Ô của i386 chỉ có 4 byte nên khoá nằm gọn trong đó. SRWLOCK: bit 31 có người ghi, bit 30 có người chờ, còn lại là số người đọc

@@ -460,7 +460,7 @@ static i32 long_at(Cpu *c, u32 h, i32 at) { // ô riêng của hộp thoại: DW
     char t[16] = { 0 }; wow_engine(c, "user32", "GetClassNameA", 3, (u64[]){ wow_ptr64(h), (u64)t, 16 });
     return strcmp(t, "#32770") ? at : 2 * at;
 }
-#define LONGPTR(n, k) S(n) { if (own_slot(c, a[0], (i32)a[1])) RET((u32)wow_engine(c, "user32", #n, k, (u64[]){ wow_ptr64(a[0]), (u64)a[1], k > 2 ? a[2] : 0 })); u64 v[3] = { wow_ptr64(a[0]), (u64)(i64)(#n[3] == 'W' ? long_at(c, a[0], (i32)a[1]) : (i32)a[1]), k > 2 ? wow_ptr64(a[2]) : 0 }; char t[40]; size_t z = strlen(#n); snprintf(t, sizeof t, "%.*sPtr%c", (int)z - 1, #n, #n[z - 1]); RET(wow_ptr32(wow_engine(c, "user32", t, k, v))); }
+#define LONGPTR(n, k) S(n) { if (own_slot(c, a[0], (i32)a[1])) RET((u32)wow_engine(c, "user32", #n, k, (u64[]){ wow_ptr64(a[0]), (u64)a[1], k > 2 ? a[2] : 0 })); u64 v[3] = { wow_ptr64(a[0]), (u64)(i64)(#n[3] == 'W' ? long_at(c, a[0], (i32)a[1]) : (i32)a[1]), k > 2 ? wow_param64(a[2]) : 0 }; char t[40]; size_t z = strlen(#n); snprintf(t, sizeof t, "%.*sPtr%c", (int)z - 1, #n, #n[z - 1]); RET(wow_ptr32(wow_engine(c, "user32", t, k, v))); }
 LONGPTR(GetWindowLongA, 2) LONGPTR(GetWindowLongW, 2) LONGPTR(SetWindowLongA, 3) LONGPTR(SetWindowLongW, 3)
 LONGPTR(GetClassLongA, 2) LONGPTR(GetClassLongW, 2) LONGPTR(SetClassLongA, 3) LONGPTR(SetClassLongW, 3)
 
@@ -605,7 +605,7 @@ X(CvSleepCs) X(CvSleepSrw) X(CvRtlCs) X(CvRtlSrw) X(OnceRun) X(OnceBegin) X(Once
 X(glGetStringi) X(gluString) X(gluError) X(wglExtA) X(wglExtE) X(glMap) X(glMapRange) X(glUnmap) X(glFlushRange) X(servname) X(servport) X(protoname) X(protonum) X(WSAIoctl) X(BCryptEncrypt) X(BCryptDecrypt) X(BCryptSignHash)
 X(BCryptVerify) X(MemoryInfo) X(DecodeEx) X(StringPair) X(NetworkParams) X(DnsA) X(DnsW) X(DnsFree)
 X(MfAmType) X(GdipEncoders) X(GdipDecoders) X(TokenInfo) X(ProcAttr) X(WorkingSetEx) X(BarInit) X(BarEnter) X(BarDelete) X(OtmA) X(OtmW) X(CrackH) X(MakeH) X(CrackA) X(CrackW) X(MakeA) X(MakeW) X(AdaptersInfo) X(AdaptersAddresses) X(ArgvW)
-X(NtLoadDriver) X(NtUnloadDriver)
+X(NtLoadDriver) X(NtUnloadDriver) X(VectorFromBstr) X(BstrFromVector) X(VarDiv) X(BstrFromR8) X(CoCreateInstanceEx)
 #undef X
 
 // FormatMessage chèn theo chỉ số, không dùng cách đọc tuần tự của printf.
@@ -614,7 +614,7 @@ S(FormatMessageA) { RET(nt_format_message(c, false, a)); }
 S(FormatMessageW) { RET(nt_format_message(c, true, a)); }
 
 S(RegisterWaitForSingleObject) {
-    RET(nt_register_wait(c, PTR(void,a[0]), wow_ptr64(a[1]), a[2], wow_ptr64(a[3]), a[4], a[5], wow_ptr32));
+    RET(nt_register_wait(c, PTR(void,a[0]), wow_ptr64(a[1]), a[2], wow_param64(a[3]), a[4], a[5], wow_ptr32));
 }
 // HSTRING_HEADER 20 byte nằm trong vùng của người gọi và chính nó là HSTRING
 S(WindowsCreateStringReference) {
@@ -674,7 +674,8 @@ const WowSpecial wow_specials[] = {
     { "SafeArrayGetDim", 4, wow_e_SaDim }, { "SafeArrayGetElemsize", 4, wow_e_SaElemsize }, { "SafeArrayGetUBound", 12, wow_e_SaUBound }, { "SafeArrayGetLBound", 12, wow_e_SaLBound }, { "SafeArrayLock", 4, wow_e_SaLock },
     { "SafeArrayUnlock", 4, wow_e_SaUnlock }, { "SafeArrayAccessData", 8, wow_e_SaAccess }, { "SafeArrayUnaccessData", 4, wow_e_SaUnlock }, { "SafeArrayPtrOfIndex", 12, wow_e_SaPtrOf }, { "SafeArrayGetElement", 12, wow_e_SaGet },
     { "SafeArrayPutElement", 12, wow_e_SaPut }, { "SafeArrayCopy", 8, wow_e_SaCopy }, { "SafeArrayCopyData", 8, wow_e_SaCopyData }, { "SafeArrayRedim", 8, wow_e_SaRedim }, { "SafeArrayGetVartype", 8, wow_e_SaVartype }, { "SafeArraySetIID", 8, wow_e_SaSetIID },
-    { "SafeArrayGetIID", 8, wow_e_SaGetIID }, { "VariantClear", 4, wow_e_VariantClear }, { "VariantCopy", 8, wow_e_VariantCopy }, { "InitializeSRWLock", 4, wow_e_SrwInit }, { "AcquireSRWLockExclusive", 4, wow_e_SrwLock },
+    { "SafeArrayGetIID", 8, wow_e_SaGetIID }, { "VectorFromBstr", 8, wow_e_VectorFromBstr }, { "BstrFromVector", 8, wow_e_BstrFromVector }, { "VarDiv", 12, wow_e_VarDiv }, { "VarBstrFromR8", 20, wow_e_BstrFromR8 }, { "CoCreateInstanceEx", 24, wow_e_CoCreateInstanceEx },
+    { "VariantClear", 4, wow_e_VariantClear }, { "VariantCopy", 8, wow_e_VariantCopy }, { "InitializeSRWLock", 4, wow_e_SrwInit }, { "AcquireSRWLockExclusive", 4, wow_e_SrwLock },
     { "AcquireSRWLockShared", 4, wow_e_SrwLockShared }, { "ReleaseSRWLockExclusive", 4, wow_e_SrwUnlock }, { "ReleaseSRWLockShared", 4, wow_e_SrwUnlockShared }, { "TryAcquireSRWLockExclusive", 4, wow_e_SrwTry }, { "TryAcquireSRWLockShared", 4, wow_e_SrwTryShared },
     { "RtlInitializeSRWLock", 4, wow_e_SrwInit }, { "RtlAcquireSRWLockExclusive", 4, wow_e_SrwLock }, { "RtlAcquireSRWLockShared", 4, wow_e_SrwLockShared }, { "RtlReleaseSRWLockExclusive", 4, wow_e_SrwUnlock }, { "RtlReleaseSRWLockShared", 4, wow_e_SrwUnlockShared },
     { "RtlTryAcquireSRWLockExclusive", 4, wow_e_SrwTry }, { "RtlTryAcquireSRWLockShared", 4, wow_e_SrwTryShared }, { "InitializeConditionVariable", 4, wow_e_SrwInit }, { "RtlInitializeConditionVariable", 4, wow_e_SrwInit },

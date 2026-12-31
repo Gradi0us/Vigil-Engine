@@ -19,7 +19,7 @@ X64     = $(SRC:%=$(OUT)/x64/%.o) $(OUT)/x64/nhip.o
 ARM     = $(SRC:%=$(OUT)/arm64/%.o) $(OUT)/arm64/nhip.o
 GUEST   = maywin maywin81 maywin10 hello thieu crt r18_runtime files sys threads seh gui khoi cpu toan proc ban com sec dichvu dichvu_scm msi net snd chu dialog hlsl dxgi do mf pad gdip gl ram nhan2 thietbi driver kmdf cuaso2 mang2 xml avi ring misc6 misc7 nls tls0 kin phu that nen64 tusua
 VKGUEST = vkinfo vkcube d3d11cube d3d11luong d3d12cube d3d9cube d9 d10 d11 d12 d8 d3dx d2d luoi dstorage ep11 ep12
-W32     = tusua_32 loader_32 ordinal_32 d2d_32 sys_32 sec_32 dichvu_32 dichvu_scm_32 net_32 dxgi_32 w32_eh w32_cpp w32_crt w32_gui w32_thr w32_use d9_32 d8_32 d3dx_32 hlsl_32 dialog_32 msi_32 files_32 luoi_32 threads_32 gl_32 gdip_32 chu_32 d10_32 d11_32 mf_32 snd_32 com_32 driver_32 # EXE 32 bit, cần gcc-mingw-w64-i686 và g++-mingw-w64-i686
+W32     = tusua_32 loader_32 ordinal_32 d2d_32 sys_32 sec_32 dichvu_32 dichvu_scm_32 net_32 dxgi_32 w32_eh w32_cpp w32_crt w32_gui w32_thr w32_use d9_32 d8_32 d3dx_32 hlsl_32 dialog_32 msi_32 files_32 luoi_32 threads_32 gl_32 gdip_32 chu_32 d10_32 d11_32 d12_32 ep12_32 mf_32 snd_32 com_32 driver_32 # EXE 32 bit, cần gcc-mingw-w64-i686 và g++-mingw-w64-i686
 
 all: $(OUT)/vigil-run
 

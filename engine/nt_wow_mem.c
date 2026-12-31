@@ -35,6 +35,7 @@ typedef struct Free { Head h; struct Free *next; } Free;
 enum { CLASSES = 68, BIG = 1 << 17 }; // class_of trả tới 64
 #define LIVE 0x57304c4f57ull
 #define DEAD 0x44304c4f57ull
+#define ALIAS 0x41304c4f57ull                // khối canh lề: size là khoảng cách ngược về khối thật
 static Free *lists[CLASSES];
 static u8 *chunk; static u32 chunk_left;
 
@@ -71,9 +72,21 @@ void *wow_malloc(size_t n) {
     pthread_mutex_unlock(&heap_mu);
     return &f->h + 1;
 }
+static void *real_block(void *p) { const Head *h = (const Head *)p - 1; return is_low(p) && !((u64)p & 15) && h->magic == ALIAS ? (u8 *)p - h->size : p; }
+int wow_memalign(void **out, size_t align, size_t n); // như posix_memalign, trả lại bằng free
+int wow_memalign(void **out, size_t align, size_t n) {
+    if (align <= 16) align = 16;
+    u8 *p = n > TOP ? NULL : wow_malloc(n + align + sizeof(Head));
+    if (!p) return ENOMEM;
+    u8 *q = (u8 *)(((u64)p + align - 1) & ~(u64)(align - 1));
+    if (q != p) ((Head *)q)[-1] = (Head){ ALIAS, 0, (u32)(q - p) };
+    *out = q;
+    return 0;
+}
 static Head *head(const void *p) { Head *h = (Head *)p - 1; return is_low(p) && !((u64)p & 15) && h->magic == LIVE ? h : NULL; }
 void wow_free(void *p) {
     if (!p) return;
+    p = real_block(p);
     if (!is_low(p)) { free(p); return; }                  // khối libc cấp trước khi bật chế độ này, hoặc của realpath, getline
     Head *h = head(p);
     if (!h) return;
@@ -83,7 +96,7 @@ void wow_free(void *p) {
     Free *f = (Free *)h; f->next = lists[h->cls]; lists[h->cls] = f;
     pthread_mutex_unlock(&heap_mu);
 }
-size_t wow_usable(void *p) { Head *h = p ? head(p) : NULL; return h ? h->size : p && !is_low(p) ? malloc_usable_size(p) : 0; }
+size_t wow_usable(void *p) { if (p && real_block(p) != p) return wow_usable(real_block(p)) - (size_t)((u8 *)p - (u8 *)real_block(p)); Head *h = p ? head(p) : NULL; return h ? h->size : p && !is_low(p) ? malloc_usable_size(p) : 0; }
 void *wow_calloc(size_t n, size_t k) {
     size_t t;
     if (__builtin_mul_overflow(n, k, &t)) { errno = ENOMEM; return NULL; }

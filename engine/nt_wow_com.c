@@ -124,6 +124,7 @@ u64 wow_hook_after(Cpu *c, char h, u32 *a, u64 r) {
 // Hàm mà lớp này gọi thay hẳn. false: đi đường chung
 bool wow_hook_instead(Cpu *c, char h, const char *name, int slot, u32 *a, u64 *out) {
     u64 o = wow_ptr64(a[0]);
+    if (h <= '9') return wow12_hook(c, h, slot, a, out);
     if (h == 'V') { // XAUDIO2FX_VOLUMEMETER_LEVELS { đỉnh *, mức *, số kênh }: 12 byte ở đây, 20 byte trong engine. Hiệu ứng khác không có con trỏ
         if (a[3] != 12 || !a[2]) return false;
         u8 t[20]; u32 *q = PTR(u32, a[2]); u64 v[2] = { q[0], q[1] }; memcpy(t, v, 16); memcpy(t + 16, q + 2, 4);
@@ -146,7 +147,10 @@ bool wow_hook_instead(Cpu *c, char h, const char *name, int slot, u32 *a, u64 *o
         u8 *t = calloc(1, n + 16u); u64 v = 0; u32 low;
         if (!t) return false;
         if (n == 8 || data) { q[nine ? 2 : 3] = (u64)t; *out = vcall(c, o, slot, 4, q); memcpy(&v, t, 8); }
-        if (n == 8 && wow_is_rev(v)) { low = wow_ptr32(v); memcpy(t, &low, 4); n = 4; if (!data || *size < 4) com_call((void *)v, 2, 0, NULL); }
+        extern bool wow_real_known(u64); extern u32 wow_wrap_named(u64, const char *);
+        bool rev = n == 8 && wow_is_rev(v), ours = n == 8 && !rev && v >> 16 && !(v & 7) && wow_real_known(v); // đối tượng của engine: bản đại diện của nó
+        if (ours) { low = wow_wrap_named(v, "IUnknown"); memcpy(t, &low, 4); n = 4; if (!data || *size < 4) com_call((void *)v, 2, 0, NULL); }
+        if (rev) { low = wow_ptr32(v); memcpy(t, &low, 4); n = 4; if (!data || *size < 4) com_call((void *)v, 2, 0, NULL); }
         if (data && *size < n) *out = nine ? 0x88760867u : 0x887A0003u;
         else if (data) memcpy(PTR(void, data), t, n);
         *size = n; free(t);

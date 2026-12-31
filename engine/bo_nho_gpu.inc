@@ -57,6 +57,7 @@ static void *vram_release(void *arg) {
         Chunk *next = k->bnext;
         Block *b = k->block;
         d->vkFreeMemory(d->h, b->mem, NULL);
+        if (b->host) munmap(b->host, (b->size + host_align - 1) & ~(host_align - 1));
         opt_count(OPT_VRAM_RUSH, b->size);
         free(b);
         free(k);

@@ -46,6 +46,10 @@ static u32 scene_code(const void *blob, size_t size) {
 #include "d3d_area.h"
 #define VKS(T, s) (T){ .sType = VK_STRUCTURE_TYPE_##s
 #define DXGI_ERROR_SDK_COMPONENT_MISSING 0x887A002Du
+// Chương trình 32 bit: descriptor heap phải nằm dưới 2 GB, và dữ liệu đọc về phải tới nơi trước khi nó được đánh thức (nt_wow_d3d12.c)
+int wow_memalign(void **out, size_t align, size_t n) __attribute__((weak)); void wow12_fence(void) __attribute__((weak));
+#define posix_memalign(out, align, n) (wow_on ? wow_memalign(out, align, n) : posix_memalign(out, align, n))
+#define signal_handle(h) do { if (wow_on && wow12_fence) wow12_fence(); signal_handle(h); } while (0)
 static u64 align_up(u64 v, u64 a) { return (v + a - 1) / a * a; }
 static void warn(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void warn(const char *fmt, ...) { // mỗi câu chỉ in một lần, tránh ngập màn hình

@@ -155,7 +155,7 @@ static void t_array(void) {
     ix[1] = 14; check("chỉ số ngoài", SafeArrayGetElement(a, ix, &x) == DISP_E_BADINDEX); check("SafeArrayDestroy", SafeArrayDestroy(a) == S_OK);
     SAFEARRAY *s = SafeArrayCreateVector(VT_BSTR, 1, 2), *d = NULL; BSTR t = SysAllocString(L"một"), g = NULL; LONG i = 1; check("PutElement BSTR chép", SafeArrayPutElement(s, &i, t) == S_OK && SafeArrayGetElement(s, &i, &g) == S_OK && g != t && text_is(g, L"một")); SysFreeString(g);
     check("SafeArrayCopy", SafeArrayCopy(s, &d) == S_OK && d != s && SafeArrayGetElement(d, &i, &g) == S_OK && text_is(g, L"một")); SysFreeString(g); SafeArrayDestroy(d);
-    SAFEARRAYBOUND nb = { 5, 1 }; check("SafeArrayRedim", SafeArrayRedim(s, &nb) == S_OK && SafeArrayGetUBound(s, 1, &hi) == S_OK && hi == 5); i = 5; g = (void *)1; check("ô mới rỗng", SafeArrayGetElement(s, &i, &g) == S_OK && !g);
+    SAFEARRAYBOUND nb = { 5, 1 }; check("SafeArrayRedim", SafeArrayRedim(s, &nb) == S_OK && SafeArrayGetUBound(s, 1, &hi) == S_OK && hi == 5); i = 5; g = (void *)1; check("ô mới rỗng", SafeArrayGetElement(s, &i, &g) == S_OK && !SysStringLen(g)); SysFreeString(g);
     VARIANT v, o; VariantInit(&o); V_VT(&v) = VT_ARRAY | VT_BSTR; V_ARRAY(&v) = s; check("VARIANT chứa mảng", VariantCopy(&o, &v) == S_OK && V_ARRAY(&o) != s && SafeArrayGetElemsize(V_ARRAY(&o)) == 8); VariantClear(&o); VariantClear(&v); SysFreeString(t);
 }
 

@@ -7,6 +7,7 @@
 //   K CRITICAL_SECTION   L SRWLOCK, CONDITION_VARIABLE, INIT_ONCE           Ak mảng handle, số phần tử ở tham số k   Wk mảng WSABUF
 //   Uxx đối tượng COM thuộc giao diện xx     Ixx con trỏ tới ô nhận đối tượng     Nxxk, Oxxk mảng đối tượng đưa vào, nhận ra, số phần tử ở tham số k     Jk như I, giao diện ghi trong REFIID ở tham số k
 //   Xxxk mảng struct xx     Zxxm D3D11_SUBRESOURCE_DATA của texture m chiều     Q mảng D3DXMACRO     E, H danh sách đích, hiệu ứng của XAudio2     Cxx callback có chữ ký wow_cbs[xx]     @x việc làm thêm (nt_wow_com.c)
+//   kXn struct của Direct3D 12 do nt_wow_d3d12.c đổi
 //   Gxx struct xx truyền theo giá trị, hai bên khác bố cục
 //   m, M chuỗi khuôn của printf, scanf (hẹp, rộng)   v tham số thay đổi     V va_list    Bn struct n ô truyền theo giá trị    ! chưa đổi được
 #define _GNU_SOURCE
@@ -98,9 +99,20 @@ enum { PROXIES = 1 << 16 };
 static Proxy *proxies; static u32 proxy_n, proxy_hash[PROXIES * 2], *iface_vtbl;
 static pthread_mutex_t proxy_mu = PTHREAD_MUTEX_INITIALIZER;
 static u32 method_stub(const char *sig, const char *iface, int slot);
+// Hàm của kernel32, user32, CRT... không bao giờ nhận đối tượng COM: con trỏ đối tượng đi qua chúng (tham số của luồng, TlsSetValue, lParam, lpCreateParams)
+// chỉ là một số sẽ trả lại cho chương trình, nên giữ nguyên bản đại diện
+static __thread bool keep_proxy;
+static bool plain_dll(const char *dll) {
+    static const char *const t[] = { "kernel32", "kernelbase", "ntdll", "user32", "gdi32", "winmm", "comctl32", "comdlg32", "advapi32", "ws2_32", "crt", "msvc", "ucrt", "vcruntime", "api-ms-win-c" };
+    for (size_t k = 0; k < sizeof t / sizeof *t; k++) if (!strncasecmp(dll, t[k], strlen(t[k]))) return true;
+    return false;
+}
+u64 wow_param64(u32 v) { bool was = keep_proxy; keep_proxy = true; u64 r = wow_ptr64(v); keep_proxy = was; return r; }
 // MinGW lồng bảng hàm cha trong bảng Direct2D. Các ô '?' đầu bảng
 // biểu diễn lớp cha, không chiếm chỗ trong bảng con trỏ thực.
+static const WowIface *iface_at(u32 k) { return k < wow_iface_count ? &wow_ifaces[k] : wow12_iface(k - wow_iface_count); }
 static int method_count(u32 iface) {
+    if (iface >= wow_iface_count) return wow12_iface(iface - wow_iface_count)->count;
     const WowIface *f = &wow_ifaces[iface];
     const char *s = wow_methods + f->first;
     int count = f->count;
@@ -109,6 +121,7 @@ static int method_count(u32 iface) {
     return count;
 }
 static const char *method_sig(u32 iface, int slot) {
+    if (iface >= wow_iface_count) return wow12_sig(iface - wow_iface_count, slot);
     const WowIface *f = &wow_ifaces[iface];
     const char *s = wow_methods + f->first + 2*(f->count-method_count(iface));
     for (int i = 0; i < slot; ++i) s += strlen(s)+1;
@@ -126,6 +139,7 @@ static const char *method_sig(u32 iface, int slot) {
     }
     return s;
 }
+static int iface_unknown(void); static const char *sig_find(const char *name); static int digit(char ch);
 // Giao diện a là phần đầu của b (ID3D11Resource và ID3D11Texture2D): mã gọi theo a dùng được bảng của b.
 static bool iface_starts(u32 a, u32 b) {
     static _Atomic u64 seen[1024]; const u64 key = (u64)(a + 1) << 33 | (u64)b << 1; _Atomic u64 *s = &seen[(a * 31 + b) & 1023]; const u64 v = atomic_load_explicit(s, memory_order_relaxed);
@@ -136,7 +150,7 @@ static bool iface_starts(u32 a, u32 b) {
 }
 static u32 iface_table(u32 iface) { // giữ proxy_mu
     if (!iface_vtbl[iface]) {
-        const WowIface *f = &wow_ifaces[iface]; int count = method_count(iface);
+        const WowIface *f = iface_at(iface); int count = method_count(iface);
         u32 *v = wow_calloc((size_t)count, 4);
         if (!v) die("hết bộ nhớ thấp");
         for (int j = 0; j < count; j++) v[j] = method_stub(method_sig(iface,j), f->name, j);
@@ -162,8 +176,9 @@ static u32 wrap_as(u64 real, u32 iface, bool live) { // live: real chắc chắn
     if (!real) return 0;
     if (revs && real - (u64)revs < REVS * sizeof(Rev)) return ((Rev *)real)->at;
     if (proxies && real - (u64)proxies < PROXIES * sizeof(Proxy)) return (u32)real;
+    if (live && iface == (u32)iface_unknown()) { int k = wow12_kind(real); if (k >= 0) iface = wow_iface_count + (u32)k; }
     pthread_mutex_lock(&proxy_mu);
-    if (!proxies) { proxies = wow_mmap(PROXIES * sizeof(Proxy), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0); iface_vtbl = calloc(wow_iface_count, 4); if (proxies == MAP_FAILED || !iface_vtbl) die("hết bộ nhớ thấp"); }
+    if (!proxies) { proxies = wow_mmap(PROXIES * sizeof(Proxy), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0); iface_vtbl = calloc(wow_iface_count + WOW12_IFACES, 4); if (proxies == MAP_FAILED || !iface_vtbl) die("hết bộ nhớ thấp"); }
     if (live) iface = own_iface(real, iface);
     u32 h = (u32)(real * 0x9e3779b97f4a7c15ull >> 47), k;
     // Một đối tượng chỉ có một địa chỉ: chương trình so con trỏ lấy qua ID3D11Resource với con trỏ ID3D11Texture2D. Gặp giao diện dài hơn thì đổi bảng của bản cũ.
@@ -193,7 +208,16 @@ static int iface_of(const Guid *g) {
     for (u32 k = 0; g && k < wow_iface_count; k++) if (wow_ifaces[k].iid.a && guid_eq(&wow_ifaces[k].iid, g)) return (int)k;
     return -1;
 }
-static int iface_unknown(void) { for (u32 k = 0; k < wow_iface_count; k++) if (!strcmp(wow_ifaces[k].name, "IUnknown")) return (int)k; return -1; }
+static int iface_unknown(void) { static _Atomic int at = -1; int k = atomic_load_explicit(&at, memory_order_relaxed); if (k < 0) atomic_store(&at, k = (int)wow_iface_named("IUnknown")); return k; }
+u32 wow_wrap_iid(u64 real, u32 iid) { int k = iface_of((const Guid *)(u64)iid); return wrap(real, (u32)(k < 0 ? iface_unknown() : k)); }
+const WowLayout *wow_variant_layout(void) { static const WowLayout *l; if (!l) { const char *s = sig_find("VarNot"); l = &wow_layouts[digit(s[3]) * 62 + digit(s[4])]; } return l; }
+bool wow_real_known(u64 real) { // con trỏ này là đối tượng mà mã 32 bit đang cầm bản đại diện
+    bool got = false;
+    pthread_mutex_lock(&proxy_mu);
+    for (u32 k = 1; k <= proxy_n && !got; k++) got = proxies[k].real == real;
+    pthread_mutex_unlock(&proxy_mu);
+    return got;
+}
 
 u64 wow_obj64(u32 v, u32 iface) {
     if (v < 0x10000 || (proxies && v - (u64)proxies < PROXIES * sizeof(Proxy))) return wow_ptr64(v);
@@ -239,7 +263,7 @@ static const char *cb_find(u32 fn) { int k = cb_sig(fn); return k < 0 || k == WO
 u64 wow_ptr64(u32 v) {
     u64 r;
     if (v < 0x10000) return v;
-    if (proxies && v - (u64)proxies < PROXIES * sizeof(Proxy)) return ((Proxy *)(u64)(v & ~15u))->real;
+    if (proxies && v - (u64)proxies < PROXIES * sizeof(Proxy)) return keep_proxy ? v : ((Proxy *)(u64)(v & ~15u))->real;
     if (iob32 && v - iob32 < IOB * 32) return (u64)crt_iob[(v - iob32) / 32];
     for (Lent *l = lent; l; l = l->prev) if (l->at == v) return l->real;
     if (wow_untoken(v, &r)) return r;
@@ -362,7 +386,7 @@ static void *spread(const void *fmt, bool wide, int scan, u32 **src, u64 *out, i
 }
 
 // ======== cửa API ========
-typedef struct { const char *name, *sig, *dll; ApiFn fn; const WowSpecial *special; u16 bytes; bool stdcall_, scan; i8 copy, cs; char hook; i16 slot; u8 group; u16 vk; } Nat; // slot > 0: hàm thứ slot - 1 của một giao diện COM
+typedef struct { const char *name, *sig, *dll; ApiFn fn; const WowSpecial *special; u16 bytes; bool stdcall_, scan, plain; i8 copy, cs; char hook; i16 slot; u8 group; u16 vk; } Nat; // slot > 0: hàm thứ slot - 1 của một giao diện COM
 static int scan_kind(const Nat *x, const u64 *v) { return !x->scan ? 0 : strstr(x->name, "scanf_s") || (!strncmp(x->name, "__stdio_common", 14) && v[0] & 1) || (!strncmp(x->name, "__conio_common", 14) && v[0] & 1) ? 2 : 1; }
 // Hàm trả về con trỏ tới vùng tĩnh của engine: chép xuống vùng thấp. Số dương: chừng ấy byte. -1: chuỗi, -2: chuỗi rộng, -3: struct lconv
 static const struct { const char *name; i8 copy; } copies[] = { { "localtime", 36 }, { "gmtime", 36 }, { "_localtime32", 36 }, { "_gmtime32", 36 }, { "_localtime64", 36 }, { "_gmtime64", 36 }, { "asctime", -1 }, { "D3D10GetVertexShaderProfile", -1 }, { "D3D10GetPixelShaderProfile", -1 }, { "D3D10GetGeometryShaderProfile", -1 }, { "D3DXGetVertexShaderProfile", -1 }, { "D3DXGetPixelShaderProfile", -1 }, { "ctime", -1 }, { "_ctime32", -1 }, { "_ctime64", -1 },
@@ -379,6 +403,7 @@ static pthread_mutex_t nat_mu = PTHREAD_MUTEX_INITIALIZER;
 static const char *sig_find(const char *name) {
     char nt[128];
     const char *key = name;
+    if (!strncmp(name, "D3D12", 5)) { const char *s = wow12_export(name); if (s) return s; }
     if (!strncmp(name, "Zw", 2) && strlen(name) < sizeof nt) {
         strcpy(nt, name);
         nt[0] = 'N'; nt[1] = 't';
@@ -789,7 +814,7 @@ static int digit(char ch) { return ch <= '9' ? ch - '0' : ch >= 'a' ? ch - 'a' +
 static const char *sig_args(const char *s) { return s[1] == 'I' ? s + 4 : s + 2; } // sau quy ước gọi và kiểu trả về
 static u32 sig_bytes(const char *s) {
     u32 n = 0;
-    for (s = sig_args(s); *s && *s != '@'; s++) switch (*s) { case 'N': case 'O': case 'X': case 'Z': s += 3; n += 4; break; case 'U': case 'C': s += 2; n += 4; break; case 'q': case 'd': n += 8; break; case 'B': n += 4 * (u32)digit(*++s); break; case 'G': n += (wow_layouts[digit(s[1]) * 62 + digit(s[2])].size32 + 3u) & ~3u; s += 2; break; case 'S': case 'T': case 'I': s += 2; n += 4; break; case 'A': case 'W': case 'J': s++; n += 4; break; default: n += 4; }
+    for (s = sig_args(s); *s && *s != '@'; s++) switch (*s) { case 'N': case 'O': case 'X': case 'Z': s += 3; n += 4; break; case 'U': case 'C': case 'k': s += 2; n += 4; break; case 'q': case 'd': n += 8; break; case 'B': n += 4 * (u32)digit(*++s); break; case 'G': n += (wow_layouts[digit(s[1]) * 62 + digit(s[2])].size32 + 3u) & ~3u; s += 2; break; case 'S': case 'T': case 'I': s += 2; n += 4; break; case 'A': case 'W': case 'J': s++; n += 4; break; default: n += 4; }
     return n;
 }
 static void stubs_make(void) {
@@ -816,7 +841,7 @@ u32 wow_stub_named(const char *dll, const char *name, u64 at64) { // at64: cửa
     x->name = wow_strdup(name); x->fn = (ApiFn)fn;
     x->sig = !strcmp(dll,"user32.dll") && !strncmp(name,"vg_",3)
         ? sig_find("DefWindowProcW") : sig_find(name);
-    x->scan = strstr(name, "scanf") != NULL; x->cs = cs_kind(name);
+    x->scan = strstr(name, "scanf") != NULL; x->cs = cs_kind(name); x->plain = plain_dll(dll);
     for (size_t j = 0; j < sizeof copies / sizeof *copies; j++) if (!strcmp(copies[j].name, name)) x->copy = copies[j].copy;
     x->stdcall_ = x->sig ? x->sig[0] == 's' : strcmp(dll, "crt") != 0;
     x->bytes = x->sig ? (u16)sig_bytes(x->sig) : 0;
@@ -910,7 +935,7 @@ static void lent_sync(Lent *l, bool up) {
 }
 static u64 thunk(Cpu *c, Nat *x, ApiFn fn, u32 *a, u32 sp) {
     u64 v[96] = { 0 }; u32 *q = a, *top = (u32 *)self->stack_high;
-    struct { u32 at; int iface; u64 val; } out[8]; int outs = 0;
+    struct { u32 at; int iface; u64 val, was; } out[8]; int outs = 0;
     u64 handle = 0, io[2] = { 0 };
     u32 *handle32 = NULL, *io32 = NULL;
     struct { const WowLayout *l; u32 at; void *tmp; } st[8], same[8]; int sts = 0, sames = 0;
@@ -919,7 +944,8 @@ static u64 thunk(Cpu *c, Nat *x, ApiFn fn, u32 *a, u32 sp) {
     u32 *from[24]; int n = 0; void *fmt = NULL, *newfmt = NULL; bool wide = false; int fmt_slot = 0;
     const char *s = x->sig ? sig_args(x->sig) : "pppppppppp";
     if (!x->sig && x->stdcall_) die("chưa biết hàm %s nhận mấy tham số (mã 32 bit gọi từ %#x)", x->name, a[-1]);
-    const WowLayout *cb = NULL, *last = NULL;
+    const WowLayout *cb = NULL, *last = NULL; bool context = false; // tham số đứng sau callback là ngữ cảnh của chương trình
+    keep_proxy = x->plain;
     for (; *s && *s != '@'; s++) {
         cb = last; last = NULL;
         if (q >= top && *s != 'v') { if (x->sig) die("ngăn xếp 32 bit cạn khi gọi %s", x->name); break; }
@@ -927,7 +953,7 @@ static u64 thunk(Cpu *c, Nat *x, ApiFn fn, u32 *a, u32 sp) {
         switch (*s) {
         case 'i': v[n++] = cb && *q == cb->size32 ? cb->size64 : *q; q++; break; // cỡ struct đứng ngay sau con trỏ tới struct đó
         case 'p': if (lent && !fwd) for (Lent *l = lent; l; l = l->prev) if (l->at == *q) { fwd = l; lent_sync(l, true); break; }
-            v[n++] = wow_ptr64(*q++); break;
+            v[n++] = context ? wow_param64(*q) : wow_ptr64(*q); q++; context = false; break;
         case 'q': memcpy(&v[n++], q, 8); q += 2; break;
         case 'd': memcpy(&v[n], q, 8); q += 2; if (n < 4) { fl[fls].slot = n; fl[fls++].dbl = true; } n++; break;
         case 'f': v[n] = *q++; if (n < 4) { fl[fls].slot = n; fl[fls++].dbl = false; } n++; break;
@@ -937,7 +963,7 @@ static u64 thunk(Cpu *c, Nat *x, ApiFn fn, u32 *a, u32 sp) {
             else if (*s == 'J') { int gk = digit(s[1]); const Guid *g = (const Guid *)(u64)*(gk < n ? from[gk] : q + (gk - n - 1)); f = iface_of(g); if (f < 0) f = iface_unknown(); s++; }
             if (!at) { v[n++] = 0; break; }
             if (at < 0x10000 || outs == 8) { v[n++] = at; break; }
-            out[outs].at = at; out[outs].iface = f; out[outs].val = wow_ptr64(*(u32 *)(u64)at); v[n++] = (u64)&out[outs++].val;
+            out[outs].at = at; out[outs].iface = f; out[outs].val = out[outs].was = wow_ptr64(*(u32 *)(u64)at); v[n++] = (u64)&out[outs++].val;
             break;
         }
         case 'h': case 'o':
@@ -998,8 +1024,14 @@ static u64 thunk(Cpu *c, Nat *x, ApiFn fn, u32 *a, u32 sp) {
         }
         case 'D': { u32 at = *q++; if (at < 0x10000) { v[n++] = at; break; } wave = wave_of(at); v[n++] = (u64)wave; break; }
         case 'Y': { u32 at = *q++; if (at < 0x10000) { v[n++] = at; break; } over = over_of(at, !strstr(x->name, "OverlappedResult") && strncmp(x->name, "Cancel", 6)); v[n++] = (u64)over; break; }
+        case 'k': { // struct của Direct3D 12
+            enum { SMALL = 512 }; u32 at = *q++; void *room = at ? alloca(SMALL) : NULL, *t = wow12_arg(s + 1, at, a, room, SMALL); s += 2;
+            if (t && t != room) { if (drops == 8) die("hết bộ nhớ"); drop[drops++] = t; }
+            v[n++] = (u64)t;
+            break;
+        }
         case 'U': v[n++] = wow_obj64(*q++, (u32)(digit(s[1]) * 62 + digit(s[2]))); s += 2; break;
-        case 'C': wow_cb_note(*q, (u32)(digit(s[1]) * 62 + digit(s[2]))); v[n++] = wow_ptr64(*q++); s += 2; break;
+        case 'C': wow_cb_note(*q, (u32)(digit(s[1]) * 62 + digit(s[2]))); v[n++] = wow_ptr64(*q++); s += 2; context = true; break;
         case 'N': case 'O': {
             u32 at = *q++, f = (u32)(digit(s[1]) * 62 + digit(s[2])); int ck = digit(s[3]); u32 cnt = ck < n ? *from[ck] : q[ck - n - 1];
             bool in = *s == 'N'; s += 3;
@@ -1093,6 +1125,7 @@ static u64 thunk(Cpu *c, Nat *x, ApiFn fn, u32 *a, u32 sp) {
             v[0] = (u64)sd;
         }
     }
+    keep_proxy = false;
     // Khung gọi x64 nằm trên ngăn xếp của chương trình, dưới esp
     int slots = n < 4 ? 4 : n;
     u64 f = ((sp - 8ull * (u32)slots) & ~15ull) - 8;
@@ -1121,7 +1154,8 @@ static u64 thunk(Cpu *c, Nat *x, ApiFn fn, u32 *a, u32 sp) {
     for (int k = 0; k < drops; k++) free(drop[k]);
     if (x->copy && r >> 32) return copy_down(x, r);
     for (int k = 0; k < arrs; k++) for (u32 j = 0; j < arr[k].n; j++) ((u32 *)(u64)arr[k].at)[j] = wrap(arr[k].t[j], (u32)arr[k].iface);
-    for (int k = 0; k < outs; k++) *(u32 *)(u64)out[k].at = out[k].iface >= 0 ? wrap_out(out[k].val, (u32)out[k].iface, *(u32 *)(u64)out[k].at, r) : wow_ptr32(out[k].val);
+    // Ô mà engine không ghi thì để nguyên như Windows, đừng coi rác trong đó là đối tượng
+    for (int k = 0; k < outs; k++) if (out[k].val != out[k].was || (out[k].iface >= 0 && out[k].was != (u64)(i64)*(i32 *)(u64)out[k].at)) *(u32 *)(u64)out[k].at = out[k].iface >= 0 ? wrap_out(out[k].val, (u32)out[k].iface, *(u32 *)(u64)out[k].at, r) : wow_ptr32(out[k].val);
     for (int k = 0; k < sts; k++) wow_conv(st[k].l, st[k].tmp, (void *)(u64)st[k].at, false);
     if (newfmt) wow_free(newfmt);
     char rt = x->sig ? x->sig[1] : 'p';
@@ -1168,6 +1202,7 @@ void wow_native(Cpu *c, u32 k) {
             v = wow_hook_after(c, x->hook, a, v);
         }
     }
+    keep_proxy = false;
     fl_end(outer);
     if (audit) api_result(x->dll,x->name,v,stamp == api_error_stamp ? before : 0,get_err(c));
     if (wow_trace) fprintf(stderr, "[%u] %s = %lx\n", self->id, x->name, (long)v);
@@ -1262,10 +1297,10 @@ static bool cbt_call(Cpu *c, u64 fn, const u64 *a, u64 *out) {
 u64 wow_call(Cpu *c, u64 fn, int n, const u64 *a) {
     u64 done;
     if (n == 3 && !(fn >> 32) && cb_sig((u32)fn) == WOW_CBT && cbt_call(c, fn, a, &done)) return done;
-    CallFrame f; const char *sig = NULL;
+    CallFrame f; const char *sig = NULL; bool rev = false;
     u32 idx = 0;
     if (rev_fn && fn - rev_fn < wow_iface_count * (u64)SLOTS) { // hàm của một đối tượng do chương trình 32 bit viết
-        u32 k = (u32)(fn - rev_fn); const Rev *o = (const Rev *)a[0];
+        rev = true; u32 k = (u32)(fn - rev_fn); const Rev *o = (const Rev *)a[0];
         sig = method_sig(k / SLOTS, (int)(k % SLOTS)); fn = ((u32 *)(u64)*(u32 *)(u64)o->at)[k % SLOTS];
         if (sig[0] == '?') die("chưa biết chữ ký hàm %u của %s", k % SLOTS, wow_ifaces[k / SLOTS].name);
     }
@@ -1321,12 +1356,13 @@ u64 wow_call(Cpu *c, u64 fn, int n, const u64 *a) {
     frame_run(&f.jb, c);
     self->frames = f.prev;
     u64 out = (u32)c->r[RAX] | c->r[RDX] << 32;
+    keep_proxy = !rev;
     for (int k = lends; k--;) {
         void *low = (void *)(u64)ln[k].at;
         if (lay[k]) { if (back[k]) wow_conv(lay[k], (void *)ln[k].real, low, true); }
         else if (memcmp(before[k], low, lenb[k])) for (u32 b = 0; b < lenb[k]; b++) if (((u8 *)low)[b] != before[k][b]) ((u8 *)ln[k].real)[b] = ((u8 *)low)[b];
     }
-    lent = was;
+    keep_proxy = false; lent = was;
     for (int k = 0; k < cells; k++) { u32 w = *(u32 *)(u64)cell[k].at; *cell[k].real = cell[k].iface >= 0 ? wow_obj64(w, (u32)cell[k].iface) : wow_ptr64(w); }
     memcpy(c->r, r, sizeof(r));
     c->rip = rip; c->ftop = ftop; c->ftag = ftag;

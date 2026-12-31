@@ -83,6 +83,19 @@ Mod32 *wow_resource_handle(u32 handle);
 extern u32 wow_peb;
 u32 wow_data(const char *name);             // nt_wow_api.c: biến do msvcrt xuất ra, 0 nếu không biết
 
+u32 wow_wrap_iid(u64 real, u32 iid);        // bản đại diện theo giao diện ghi trong IID
+const WowLayout *wow_variant_layout(void);
+u64 wow_param64(u32 v);                     // như wow_ptr64, nhưng giữ nguyên bản đại diện của đối tượng COM
+
+// nt_wow_d3d12.c: giao diện của Direct3D 12 đứng sau wow_iface_count giao diện của bảng sinh
+enum { WOW12_IFACES = 21 };
+const WowIface *wow12_iface(u32 k);
+const char *wow12_sig(u32 k, int slot);
+int wow12_kind(u64 real);
+const char *wow12_export(const char *name);
+void *wow12_arg(const char *s, u32 at, const u32 *a, void *small, size_t room);
+bool wow12_hook(Cpu *c, char h, int slot, u32 *a, u64 *out);
+
 // nt_wow_seh.c
 _Noreturn void wow_raise(Cpu *c, u32 code, u32 flags, u32 at, int n, const u32 *info);
 

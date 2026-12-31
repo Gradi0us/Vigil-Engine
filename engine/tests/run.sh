@@ -651,7 +651,7 @@ VIGIL_OPT=nhip.man=1 VIGIL_VK_WSI=driver timeout 100 "$T/vk_thu" > "$T/man_wsi.t
     for n in d9 d10 d11 d12; do VIGIL_VK_NOBC=1 ve "$n.x64" $X "$G/$n.exe"; done # như GPU không đọc được ảnh BC
     ve dstorage.x64 $X "$G/dstorage.exe" 8
     for n in d9 d10 d11 d12 hlsl gl; do VIGIL_VK_NOCLIP=1 ve "$n.x64" $X "$G/$n.exe"; done # như Mali không có clip distance (d3d_clip.c)
-    for n in d2d_32 dxgi_32 d9_32 d8_32 d3dx_32 hlsl_32 luoi_32 gl_32 d10_32 d11_32; do [ -s "$G/$n.exe" ] && ve "$n.x64" $X "$G/$n.exe"; done
+    for n in d2d_32 dxgi_32 d9_32 d8_32 d3dx_32 hlsl_32 luoi_32 gl_32 d10_32 d11_32 d12_32 ep12_32; do [ -s "$G/$n.exe" ] && ve "$n.x64" $X "$G/$n.exe"; done
     for n in d10_32 d11_32; do [ -s "$G/$n.exe" ] && VIGIL_OPT=wow.buffer=1 ve "$n.partial.x64" $X "$G/$n.exe"; done
     for n in vkcube d3d9cube d3d11cube d3d12cube; do VIGIL_SHOT="$T/$n.%d.png:5" ve "$n.x64" $X "$G/$n.exe" 8; done
     ve vkcube-resize.x64 $X "$G/vkcube.exe" 8 --resize
@@ -662,7 +662,7 @@ VIGIL_OPT=nhip.man=1 VIGIL_VK_WSI=driver timeout 100 "$T/vk_thu" > "$T/man_wsi.t
         ve dstorage.arm64 $V "$G/dstorage.exe" 8
         for n in ep11 ep12; do ve "$n.arm64" $V "$G/$n.exe"; done
         for n in hlsl dxgi d8 d9 d10 d11 d12 d3dx d2d gl luoi; do ve "$n.arm64" $V "$G/$n.exe"; done
-        for n in d2d_32 dxgi_32 d9_32 d8_32 d3dx_32 luoi_32 d10_32 d11_32; do [ -s "$G/$n.exe" ] && ve "$n.arm64" $V "$G/$n.exe"; done
+        for n in d2d_32 dxgi_32 d9_32 d8_32 d3dx_32 luoi_32 d10_32 d11_32 d12_32 ep12_32; do [ -s "$G/$n.exe" ] && ve "$n.arm64" $V "$G/$n.exe"; done
         for n in d10_32 d11_32; do [ -s "$G/$n.exe" ] && VIGIL_OPT=wow.buffer=1 ve "$n.partial.arm64" $V "$G/$n.exe"; done
         for n in d3d9cube d3d11cube d3d12cube; do VIGIL_SHOT="$T/$n.arm64.%d.png:5" ve "$n.arm64" $V "$G/$n.exe" 8; done
     fi
