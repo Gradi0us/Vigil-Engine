@@ -1,0 +1,17 @@
+0
+System.Nullable`1[System.Int32] -> System.Int32 0
+System.Guid -> System.Guid 00000000-0000-0000-0000-000000000000
+G`1[System.Int32] -> G`1[System.Int32] G`1[System.Int32]
+B: System.MemberAccessException
+I: System.MemberAccessException
+System.Array: System.MemberAccessException
+System.String: System.ArgumentException
+System.Int32[]: System.ArgumentException
+System.Int32[,]: System.ArgumentException
+System.Int32*: System.ArgumentException
+System.Int32&: System.ArgumentException
+G`1[T]: System.MemberAccessException
+T: System.ArgumentException
+MissingMethodException
+True
+#thoát 0

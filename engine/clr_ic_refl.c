@@ -172,6 +172,12 @@ static void runnable(ClrThread *t, Class *c) { // assembly động chỉ để g
     if (unlikely(c->im && c->im->dyn != NULL) && dyn_norun(c->im)) clr_throw_new(t, "System", "NotSupportedException", "Cannot execute code in a dynamic assembly without run access.");
 }
 IC(ty_create) { Class *c = TY(0); if (cls_nullable_arg(c)) { RET(u64, 0); return; } { Object *x = NULL; if (ref_only(t, c->im, &x)) clr_throw(t, x); } runnable(t, c); if (c->is_abstract || c->is_iface) clr_throw_new(t, "System", "MissingMethodException", "Cannot create an abstract class."); cls_ready(c); te(t); statics_ok(t, c); cls_init(t, c); RET(Object *, obj_new(t, c)); }
+IC(ty_uninit) { // FormatterServices.GetUninitializedObject: thứ tự kiểm và loại ngoại lệ theo .NET Framework
+    Class *c = TY(0); if (c->kind > K_INST) throw_arg(t, "Value does not fall within the expected range."); if (c == K.string) throw_arg(t, "Uninitialized Strings cannot be created.");
+    if (c->is_abstract || c->is_iface) clr_throw_new(t, "System", "MemberAccessException", "Cannot create an abstract class."); if (c->is_open || c->is_gdef) clr_throw_new(t, "System", "MemberAccessException", "Cannot create a type for which Type.ContainsGenericParameters is true.");
+    Class *n = cls_nullable_arg(c); if (n) c = n; if (cls_is_com(c)) clr_throw_new(t, "System", "NotSupportedException", "Specified method is not supported.");
+    { Object *x = NULL; if (ref_only(t, c->im, &x)) clr_throw(t, x); } runnable(t, c); cls_ready(c); te(t); statics_ok(t, c); cls_init(t, c); RET(Object *, obj_new(t, c));
+}
 IC(ty_declmethod) { Class *c = TY(0); if (c->kind != K_VAR && c->kind != K_MVAR) clr_throw_new(t, "System", "InvalidOperationException", "Method may only be called on a Type for which Type.IsGenericParameter is true."); RET(Object *, c->kind == K_MVAR ? method_object(t, c->gpar_owner, NULL) : NULL); }
 IC(ty_decltype) { Class *c = TY(0); Class *d = c->kind == K_VAR ? c->gpar_owner : c->kind == K_MVAR ? ((Method *)c->gpar_owner)->cls : c->kind <= K_INST ? c->nest : NULL; RET(Object *, d ? type_object(t, d) : NULL); }
 IC(ty_fullname) {
@@ -681,7 +687,7 @@ IC(as_files) { // các tệp ngoài tệp chính; có tên thì trả đường 
 const IcEnt ic_refl[] = {
     { "System.Reflection.RuntimeAssembly::get_ReflectionOnly", as_refonly }, { "System.Reflection.RuntimeAssembly::GetAotIdInternal", as_false }, { "System.Reflection.RuntimeAssembly::LoadPermissions", as_false }, { "System.Reflection.RuntimeAssembly::GetFilesInternal", as_files },
     { "System.Reflection.FieldInfo::get_marshal_info", fi_marsh }, { "System.Reflection.MonoMethodInfo::get_retval_marshal", mi_retmarsh },
-    { "System.Runtime.Remoting.Activation.ActivationServices::AllocateUninitializedClassInstance", ty_create }, 
+    { "System.Runtime.Remoting.Activation.ActivationServices::AllocateUninitializedClassInstance", ty_uninit }, 
     { "System.Runtime.Remoting.Messaging.AsyncResult::Invoke", ar_invoke },
     { "Mono.RuntimeGPtrArrayHandle::GPtrArrayFree", pa_free }, { "Mono.RuntimeClassHandle::GetTypeFromClass", rh_same }, { "System.Type::internal_from_handle", ty_fromhandle },
 #define RT(n) "System.RuntimeType::" n
