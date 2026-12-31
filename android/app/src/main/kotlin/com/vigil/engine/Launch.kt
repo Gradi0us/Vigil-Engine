@@ -1,7 +1,15 @@
 package com.vigil.engine
 
+import android.app.Activity
+import android.app.Application
 import android.content.Context
 import android.content.Intent
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.ResultReceiver
+import com.vigil.engine.ui.shell.LeaveForGame
+import com.vigil.engine.ui.shell.LeaveForGame.Event
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
@@ -37,6 +45,111 @@ internal class GameResolution(dir: File, exe: File) {
             env["VIGIL_SCREEN"] = Store.renderSize(base, percent)
         }
         return size != null
+    }
+}
+
+/** Hai tác vụ Android cùng giữ :desk. Chỉ luồng chính được chuyển lượt. */
+internal class GameDeparture(private val activity: Activity, private val quiet: () -> Unit) {
+    companion object {
+        private val visible = mutableSetOf<GameDeparture>()
+        private var owner: GameDeparture? = null
+        var fileWrites = 0
+        fun idle() = fileWrites == 0 &&
+            ((Engine.listener as? DesktopActivity)?.deskIdle() ?: (Engine.deskAlive() == 0))
+    }
+
+    private val gate = LeaveForGame()
+    private var ticket: LeaveForGame.Ticket? = null
+    private var failed = false
+    val leaving get() = ticket != null
+
+    fun start() {
+        owner?.let {
+            if (it === this && !gate.presented) failed = true
+            it.cancel()
+        }
+        visible.add(this)
+    }
+
+    fun resume(): Boolean {
+        val early = failed || (leaving && !gate.presented)
+        cancel()
+        failed = false
+        return early
+    }
+
+    private fun cancel() {
+        ticket?.let { gate.accept(it, Event.RETURNED, false) }
+        ticket = null
+        if (owner === this) owner = null
+    }
+
+    fun resumeGameIfRunning(): Boolean {
+        if (!activity.gameRunning()) return false
+        try {
+            if (!leaving && !launch(Intent(activity, PlayActivity::class.java))) blocked()
+        } catch (e: Exception) {
+            android.widget.Toast.makeText(activity, e.userText(), android.widget.Toast.LENGTH_LONG).show()
+        }
+        return true
+    }
+
+    fun blocked() = android.widget.Toast.makeText(activity, if (fileWrites > 0)
+        Look.t("Chờ thao tác tệp hoàn tất rồi thử lại.", "Wait for file operations to finish and try again.")
+    else Look.t(
+        "Đóng chương trình và cửa sổ khác trước khi chơi toàn màn hình.",
+        "Close other programs and windows before playing full screen."), android.widget.Toast.LENGTH_LONG).show()
+
+    fun launch(intent: Intent): Boolean {
+        if (owner != null || visible.any { it !== this }) return false
+        val turn = gate.begin(!idle()) ?: return false
+        owner = this
+        ticket = turn
+        val receiver = object : ResultReceiver(Handler(Looper.getMainLooper())) {
+            override fun onReceiveResult(resultCode: Int, resultData: Bundle?) {
+                if (resultCode == 1) event(turn, Event.READY)
+                else if (gate.pending(turn)) {
+                    failed = true
+                    event(turn, Event.FAILED)
+                }
+            }
+        }
+        try {
+            quiet()
+            activity.startActivity(intent.putExtra(PlayActivity.READY, receiver)
+                .addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION))
+        } catch (e: Exception) {
+            cancel()
+            throw e
+        }
+        return true
+    }
+
+    fun saved() {
+        val turn = ticket ?: return
+        // ActivityThread gửi Bundle cho hệ thống sau khi callback lưu đã trả về.
+        Looper.myQueue().addIdleHandler { event(turn, Event.SAVED); false }
+    }
+
+    fun stop() {
+        visible.remove(this)
+        ticket?.let { event(it, Event.STOPPED) }
+    }
+
+    fun destroy() {
+        visible.remove(this)
+        cancel()
+    }
+
+    private fun event(turn: LeaveForGame.Ticket, event: Event) {
+        if (!gate.pending(turn)) return
+        if (gate.accept(turn, event, !idle())) {
+            if (visible.isEmpty() && Application.getProcessName() == activity.packageName + ":desk") {
+                activity.stopService(Intent(activity, DeskKeep::class.java))
+                android.os.Process.killProcess(android.os.Process.myPid())
+            }
+        }
+        if (!gate.pending(turn)) cancel()
     }
 }
 

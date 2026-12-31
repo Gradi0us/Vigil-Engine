@@ -9,7 +9,7 @@
         <meta-data android:name="google_analytics_default_allow_ad_personalization_signals" android:value="false" />
         <meta-data android:name="google_analytics_automatic_screen_reporting_enabled" android:value="false" />
         <receiver android:name=".ReportReceiver" android:exported="false" />
-        <activity android:name=".MainActivity" android:process=":desk"
+        <activity android:name=".MainActivity" android:process=":desk" android:hardwareAccelerated="true"
             android:screenOrientation="sensorLandscape" />
     </application>
 </manifest>
