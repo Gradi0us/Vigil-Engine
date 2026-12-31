@@ -21,6 +21,9 @@ internal class Preview(width: Int, height: Int) {
     private val scratch = IntArray(w * h)
     private val bounds = RectF(0f, 0f, width.toFloat(), height.toFloat())
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val sidebar = Paint(Paint.FILTER_BITMAP_FLAG).apply {
+        colorFilter = ColorMatrixColorFilter(ColorMatrix().apply { setSaturation(GlassStyle.SIDEBAR.saturate) })
+    }
     private val vibrant = Paint(Paint.FILTER_BITMAP_FLAG).apply {
         colorFilter = ColorMatrixColorFilter(ColorMatrix().apply { setSaturation(1.6f) })
     }
@@ -78,6 +81,11 @@ internal class Preview(width: Int, height: Int) {
             style.blur >= 6f -> medium
             else -> soft
         }
-        canvas.drawBitmap(bitmap, null, bounds, if (style == null || style.saturate == 1f) paint else vibrant)
+        val filter = when {
+            style === GlassStyle.SIDEBAR -> sidebar
+            style == null || style.saturate == 1f -> paint
+            else -> vibrant
+        }
+        canvas.drawBitmap(bitmap, null, bounds, filter)
     }
 }

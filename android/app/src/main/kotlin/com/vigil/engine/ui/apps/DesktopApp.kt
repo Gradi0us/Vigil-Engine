@@ -44,11 +44,11 @@ internal abstract class DesktopApp(
     fun rebuild() {
         val frame = root ?: return
         frame.removeAllViews()
-        side = Sidebar(a).apply { background = null }
-        val scroll = ScrollView(a).apply {
-            isVerticalScrollBarEnabled = false
-            addView(side, -1, -2)
+        side = Sidebar(a).apply {
+            setSurface(null)
+            setPadding(px(Dim.GAP), px(Dim.SIDE_INSET), px(Dim.GAP), 0)
         }
+        val scroll = sidebarScroll(side)
         frame.addView(scroll, Line(dp(Dim.SIDEBAR), -1).apply { topMargin = host.sidebarInset() })
         val column = LinearLayout(a).apply {
             orientation = LinearLayout.VERTICAL
@@ -133,8 +133,10 @@ internal class ProgramTiles(
             gravity = Gravity.CENTER_HORIZONTAL
             val gap = px(if (covers) 6 else 4)
             val image = ImageView(a).apply {
-                background = rounded(col.fill, Dim.CONTROL_R)
-                clipToOutline = true
+                if (covers) {
+                    setSurface(rounded(col.fill, Dim.CONTROL_R))
+                    clipToOutline = true
+                }
                 scaleType = if (covers) ImageView.ScaleType.CENTER_CROP else ImageView.ScaleType.FIT_CENTER
             }
             addView(image, if (covers) -1 else px(54), px(if (covers) 144 else 54))
@@ -146,12 +148,13 @@ internal class ProgramTiles(
                 if (desktop) setShadowLayer(px(3).toFloat(), 0f, 1f, col.scrim)
             }, -1, -2)
         }
-        tile.interactive(game.name)
+        val title = game.displayTitle
+        tile.interactive(title)
         tile.background = if (game.exe.path == a.shelf.place.selected) tile.rounded(col.select) else null
         val pad = tile.px(if (covers) 6 else 4)
         tile.setPadding(pad, pad, pad, pad)
         a.shelf.icon(game, tile.getChildAt(0) as ImageView, covers)
-        (tile.getChildAt(1) as TextView).text = game.name
+        (tile.getChildAt(1) as TextView).text = title
         tile.setOnTouchListener(ProgramDrag(game))
         tile.setOnClickListener { a.run(game) }
         tile.setOnLongClickListener { a.apps.popup(it, a.apps.programMenu(game)); true }
@@ -208,7 +211,7 @@ internal class LibraryApp(a: DesktopActivity) : DesktopApp(a, "library", AppIcon
         val game = current
         search.visibility = if (game == null) View.VISIBLE else View.GONE
         tools.back = if (game == null) null else ({ back() })
-        tools.title = game?.name ?: name
+        tools.title = game?.displayTitle ?: name
         if (game != null) {
             details(game)
             return
@@ -216,7 +219,7 @@ internal class LibraryApp(a: DesktopActivity) : DesktopApp(a, "library", AppIcon
         val order = shelf.order
         val external = if (filter in listOf("usb", "local")) Otg.places(a).map { it.second.path + "/" } else emptyList()
         val data = shelf.programs.filter { p ->
-            p.name.contains(query.trim(), true) && when (filter) {
+            p.matchesTitle(query.trim()) && when (filter) {
                 "recent" -> p.exe.path in order.recent
                 "fav" -> p.exe.path in order.favorites
                 "usb", "local" -> external.any { p.exe.path.startsWith(it) } == (filter == "usb")
@@ -248,7 +251,11 @@ internal class LibraryApp(a: DesktopActivity) : DesktopApp(a, "library", AppIcon
     }
     private fun details(p: Program) {
         val row = KitLine(a)
-        val image = ImageView(a).apply { scaleType = ImageView.ScaleType.CENTER_CROP }
+        val image = ImageView(a).apply {
+            setSurface(rounded(palette.fill, Dim.CONTROL_R))
+            clipToOutline = true
+            scaleType = ImageView.ScaleType.CENTER_CROP
+        }
         shelf.icon(p, image, true)
         row.addView(image, dp(120), dp(150))
         val panel = LinearLayout(a).apply {
@@ -256,7 +263,7 @@ internal class LibraryApp(a: DesktopActivity) : DesktopApp(a, "library", AppIcon
             setPadding(dp(16), dp(8), dp(8), dp(8))
         }
         row.addView(panel, Line(0, -2, 1f))
-        panel.addView(label(a, Type.TITLE, 600).apply { text = p.name })
+        panel.addView(label(a, Type.TITLE, 600).apply { text = p.displayTitle })
         panel.addView(label(a, Type.NOTE).apply { text = p.exe.path })
         val size = label(a, Type.NOTE)
         panel.addView(size)

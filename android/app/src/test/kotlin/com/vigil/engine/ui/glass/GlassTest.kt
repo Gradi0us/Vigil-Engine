@@ -2,6 +2,8 @@ package com.vigil.engine.ui.glass
 
 import com.vigil.engine.ui.theme.Palette
 import com.vigil.engine.ui.theme.Ui
+import com.vigil.engine.ui.theme.Accent
+import com.vigil.engine.ui.kit.SidebarColors
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -9,10 +11,10 @@ import org.junit.Test
 
 class GlassTest {
     // Dùng đúng hai bảng màu mà không tạo Context hoặc sao chép mã màu giao diện.
-    private fun palette(name: String): Palette {
+    private fun palette(name: String, accent: Int = 0): Palette {
         val factory = Ui::class.java.getDeclaredMethod(name, Int::class.javaPrimitiveType)
         factory.isAccessible = true
-        return factory.invoke(Ui, 0) as Palette
+        return factory.invoke(Ui, accent) as Palette
     }
 
     @Test fun contrastForBothPalettes() {
@@ -55,7 +57,7 @@ class GlassTest {
     @Test fun defaultTintAndSliderEndpoints() {
         for (style in arrayOf(GlassStyle.DOCK, GlassStyle.MENU_BAR, GlassStyle.MENU, GlassStyle.PANEL,
             GlassStyle.SIDEBAR, GlassStyle.TOOLBAR, GlassStyle.KNOB)) {
-            assertEquals(0, style.opacity(-1f))
+            assertEquals(if (style === GlassStyle.SIDEBAR) GlassStyle.SIDEBAR_MIN else 0, style.opacity(-1f))
             assertEquals(255, style.opacity(2f))
             var previous = -1
             for (i in 0..100) {
@@ -63,7 +65,8 @@ class GlassTest {
                 assertTrue(current >= previous)
                 previous = current
             }
-            assertTrue(style.opacity(.62f) < 100)
+            if (style === GlassStyle.SIDEBAR) assertTrue(style.opacity(.62f) in 215..235)
+            else assertTrue(style.opacity(.62f) < 100)
             if (!style.text) assertTrue(style.opacity(.62f) < 42)
         }
     }
@@ -72,7 +75,8 @@ class GlassTest {
         assertFalse(GlassStyle.DOCK.text)
         assertFalse(GlassStyle.KNOB.text)
         assertTrue(GlassStyle.DOCK.blur in 3f..4f)
-        assertEquals(24f, GlassStyle.SIDEBAR.blur, 0f)
+        assertTrue(GlassStyle.SIDEBAR.blur in 28f..36f)
+        assertTrue(GlassStyle.SIDEBAR.saturate in .6f..1f)
         for (style in arrayOf(GlassStyle.PANEL, GlassStyle.MENU)) {
             assertTrue(style.blur in 8f..10f)
             assertTrue(style.text)
@@ -87,6 +91,31 @@ class GlassTest {
             assertEquals(0f, style.rim, 0f)
             assertEquals(0f, style.shadow, 0f)
             assertTrue(style.text)
+        }
+    }
+
+    @Test fun sidebarContrastAtWallpaperExtremesAndWhilePressed() {
+        for (accent in Accent.entries) for (dark in listOf(true, false)) {
+            val col = if (dark) palette("night", accent.dark) else palette("day", accent.light)
+            val ink = SidebarColors(col)
+            for (overlay in listOf(0, col.hover, (col.hover and 0xffffff) or ((col.hover ushr 25) shl 24))) {
+                fun verify(fg: Int, bg: Int, minimum: Double) {
+                    val ratio = Contrast.ratio(Contrast.luminance(Contrast.over(fg, overlay)),
+                        Contrast.luminance(Contrast.over(bg, overlay)))
+                    assertTrue("$accent dark=$dark ratio=$ratio minimum=$minimum", ratio >= minimum)
+                }
+                verify(col.onAccent, ink.selected, 4.5)
+                verify(col.onAccent, ink.plate(col.accent), 3.0)
+                for (wall in listOf(0, 0xffffff, 0x00ffff, 0xff00ff, 0xffff00, 0x808080)) {
+                    for (amount in listOf(0f, .62f, 1f)) {
+                        val base = Contrast.mix(wall, col.sidebar, GlassStyle.SIDEBAR.opacity(amount))
+                        for (bg in listOf(base, Contrast.over(base, col.line))) {
+                            verify(col.text, bg, 4.5)
+                            verify(ink.icon, bg, 3.0)
+                        }
+                    }
+                }
+            }
         }
     }
 

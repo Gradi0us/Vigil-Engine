@@ -70,7 +70,11 @@ private class Feedback(private val view: View, radius: Float, inset: Float, offs
         val right = if (shift < 0) w + 2 * shift else w
         if (view.isPressed || view.isHovered) {
             p.style = Paint.Style.FILL
-            p.color = if (view.isPressed) col.press else col.hover
+            // Trên kính chỉ phủ nhẹ vì lớp này nằm trên cả chữ và biểu tượng.
+            if (view.parent is Sidebar) {
+                p.color = col.hover
+                if (!view.isPressed) p.alpha /= 2
+            } else p.color = if (view.isPressed) col.press else col.hover
             canvas.drawRoundRect(left, gap, right, h - gap, r, r, p)
         }
         if (view.isFocused && !view.isInTouchMode) {

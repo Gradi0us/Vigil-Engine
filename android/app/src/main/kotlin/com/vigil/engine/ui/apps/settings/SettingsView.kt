@@ -74,10 +74,7 @@ class SettingsView(context: Context, internal val spec: SettingsSpec, internal v
             marginEnd = marginStart
         })
         entries = column()
-        navigation = ScrollView(c).apply {
-            isVerticalScrollBarEnabled = false
-            addView(entries, MATCH, WRAP)
-        }
+        navigation = sidebarScroll(entries)
         side.addView(navigation, LinearLayout.LayoutParams(MATCH, 0, 1f))
         body.addView(side, px(Dim.SIDEBAR), MATCH)
         body.addView(View(c).apply { setBackgroundColor(colors.line) }, maxOf(1, px(Dim.HAIRLINE)), MATCH)

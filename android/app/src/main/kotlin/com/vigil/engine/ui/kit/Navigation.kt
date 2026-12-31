@@ -5,14 +5,42 @@ import android.graphics.drawable.InsetDrawable
 import android.text.TextUtils
 import android.view.View
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import com.vigil.engine.Look
+import com.vigil.engine.ui.glass.Contrast
+import com.vigil.engine.ui.glass.GlassStyle
+import com.vigil.engine.ui.theme.Palette
 import com.vigil.engine.ui.theme.Dim
 import com.vigil.engine.ui.theme.Type
 import com.vigil.engine.ui.theme.Ui
 
+internal fun sidebarScroll(content: View) = ScrollView(content.context).apply {
+    isVerticalScrollBarEnabled = false
+    isVerticalFadingEdgeEnabled = true
+    setFadingEdgeLength(px(Dim.GAP))
+    overScrollMode = View.OVER_SCROLL_NEVER
+    content.setPaddingRelative(content.paddingStart, content.paddingTop, content.paddingEnd, px(Dim.GROUP_GAP))
+    addView(content, MATCH, WRAP)
+}
+
+internal class SidebarColors(private val col: Palette) {
+    // Mỗi kênh sRGB tăng đơn điệu theo nền. Kiểm đầu xấu nhất sau cả hai lớp phủ.
+    private val limit = Contrast.mix(if (col.dark) -1 else 0, col.sidebar, GlassStyle.SIDEBAR_MIN)
+    private val pressed = Contrast.over(Contrast.over(limit, col.line), col.hover)
+    val icon = Contrast.adjust(col.accent, if (col.dark) -1 else 0xff000000.toInt()) {
+        Contrast.ratio(Contrast.luminance(Contrast.over(it, col.hover)), Contrast.luminance(pressed)) >= 3.1
+    }
+    val selected = plate(col.accent, 4.6)
+    fun plate(color: Int, minimum: Double = 3.1) = Contrast.adjust(color, 0xff000000.toInt()) {
+        Contrast.ratio(Contrast.luminance(Contrast.over(col.onAccent, col.hover)),
+            Contrast.luminance(Contrast.over(it, col.hover))) >= minimum
+    }
+}
+
 class Sidebar(c: Context) : KitLine(c) {
     data class Item(val id: String, val icon: Icon, val tint: Int, val title: String, val badge: String? = null)
-    private val col = Ui.colors(c)
+    private val col: Palette = Ui.colors(c)
+    private val ink: SidebarColors = SidebarColors(col)
     var plain = true
         set(value) {
             if (field == value) return
@@ -47,7 +75,7 @@ class Sidebar(c: Context) : KitLine(c) {
         private val inset = Dim.SIDE_INSET
         private val selection = rounded(col.accent)
         private val highlight = InsetDrawable(selection, 0, px(inset), 0, px(inset))
-        private val emblem = Emblem(context, item.icon, if (plain) null else item.tint)
+        private val emblem = Emblem(context, item.icon, if (plain) null else ink.plate(item.tint))
         init {
             interactive(listOfNotNull(item.title, item.badge).joinToString(", "), inset)
             val pad = px(Dim.GAP)
@@ -61,7 +89,6 @@ class Sidebar(c: Context) : KitLine(c) {
             if (!item.badge.isNullOrEmpty()) {
                 count.text = item.badge
                 count.setPadding(pad, 0, pad, 0)
-                count.setSurface(rounded(col.select))
                 addView(count)
             }
             setOnClickListener {
@@ -72,11 +99,11 @@ class Sidebar(c: Context) : KitLine(c) {
         fun refresh() {
             isSelected = item.id == selected
             val front = isSelected && active
-            if (isSelected) selection.setColor(if (front) col.accent else col.select)
+            if (isSelected) selection.setColor(if (front) ink.selected else col.line)
             setSurface(if (isSelected) highlight else null)
-            emblem.tint = if (front) col.onAccent else col.accent
+            emblem.tint = if (front) col.onAccent else ink.icon
             name.setTextColor(if (front) col.onAccent else col.text)
-            count.setTextColor(if (front) col.onAccent else col.text2)
+            count.setTextColor(if (front) col.onAccent else col.text)
         }
     }
 }
