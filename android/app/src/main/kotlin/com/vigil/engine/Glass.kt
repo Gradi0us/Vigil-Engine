@@ -309,7 +309,21 @@ object Tile {
     }
     fun letter(name: String, s: Int): Bitmap {
         val hue = (name.lowercase().hashCode() and 0x7fffffff) % 6; val top = intArrayOf(0xFF5AA9FF.toInt(), 0xFF46D3BF.toInt(), 0xFFFF9E80.toInt(), 0xFFA08BFF.toInt(), 0xFFFFC163.toInt(), 0xFF6FD08C.toInt())[hue]; val low = intArrayOf(0xFF1F63D6.toInt(), 0xFF12897C.toInt(), 0xFFE0583F.toInt(), 0xFF5B3FC4.toInt(), 0xFFE58A1F.toInt(), 0xFF2B9150.toInt())[hue]
-        return base(s, top, low) { c, p, u -> p.color = -1; p.textSize = 52 * u; p.textAlign = Paint.Align.CENTER; p.typeface = android.graphics.Typeface.create("sans-serif-medium", 0); c.drawText((name.firstOrNull { it.isLetterOrDigit() } ?: 'V').uppercase(), 50 * u, 50 * u - (p.ascent() + p.descent()) / 2, p) }
+        // Bìa dọc cắt giữa ảnh. Viền của ô vuông sẽ lộ ở hai đầu.
+        val bitmap = Bitmap.createBitmap(s, s, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        val side = s.toFloat()
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        paint.shader = LinearGradient(0f, 0f, 0f, side, top, low, Shader.TileMode.CLAMP)
+        canvas.drawRoundRect(0f, 0f, side, side, side * .1f, side * .1f, paint)
+        paint.shader = null
+        paint.color = -1
+        paint.textAlign = Paint.Align.CENTER
+        paint.typeface = android.graphics.Typeface.create("sans-serif-medium", 0)
+        paint.textSize = side * .48f
+        val initial = (name.firstOrNull { it.isLetterOrDigit() } ?: 'V').uppercaseChar().toString()
+        canvas.drawText(initial, side / 2, (side - paint.ascent() - paint.descent()) / 2, paint)
+        return bitmap
     }
 }
 

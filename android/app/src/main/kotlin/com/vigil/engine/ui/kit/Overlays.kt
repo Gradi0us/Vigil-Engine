@@ -42,7 +42,7 @@ open class Sheet(
         accessibilityPaneTitle = title
         elevation = Ui.dp(c, Dim.TITLE)
         panel.orientation = LinearLayout.VERTICAL
-        panel.background = rounded(col.group, Dim.WINDOW_R)
+        panel.setSurface(rounded(col.group, Dim.WINDOW_R))
         panel.elevation = Ui.dp(c, Dim.MENU_R)
         panel.isClickable = true
         panel.setPadding(pad, pad, pad, pad)

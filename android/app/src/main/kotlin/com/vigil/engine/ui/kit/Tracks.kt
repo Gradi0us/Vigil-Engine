@@ -28,11 +28,11 @@ abstract class Track internal constructor(c: Context, private val binary: Boolea
     private var pos = 0f
     private var stretch = 0f
     private var held = 0f
-    private val startX get() = if (binary) width / 2f - 8*d else minOf(14*d, width / 2f)
+    private val startX get() = if (binary) width / 2f - Dim.GAP*d else minOf(Dim.SLIDER_END*d, width / 2f)
     private val travel get() = width - startX * 2
     private val rail = object : View(c) {
         override fun onDraw(canvas: Canvas) {
-            val r = (if (binary) 12 else 2) * d
+            val r = (if (binary) Dim.SIDE_ICON / 2 else Dim.STROKE) * d
             val l = if (binary) width / 2f - Dim.HIT*d / 2 else startX - r
             val y = height / 2f
             p.color = col.select
@@ -86,7 +86,7 @@ abstract class Track internal constructor(c: Context, private val binary: Boolea
         source.importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         knob.importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
         addView(source, MATCH, MATCH)
-        addView(knob, px(20), px(20))
+        addView(knob, px(Dim.KNOB), px(Dim.KNOB))
         clipChildren = false
     }
     override fun onMeasure(w: Int, h: Int) {
@@ -171,7 +171,7 @@ abstract class Track internal constructor(c: Context, private val binary: Boolea
                 isPressed = true
                 position.snap(pos)
                 growth.to(1f)
-                origin = if (binary || abs(down - startX - pos*travel) <= 11*d) pos
+                origin = if (binary || abs(down - startX - pos*travel) <= (Dim.KNOB / 2 + Dim.FOCUS)*d) pos
                     else dragPosition(down, startX, 0f, travel)
                 update(event, 0)
             }

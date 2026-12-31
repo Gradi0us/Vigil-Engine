@@ -114,6 +114,19 @@ class SettingsSpecTest {
         assertTrue(find("home.pin").isEmpty())
     }
 
+    @Test fun generalSettingsRemainDiscoverableWithoutReportDelivery() {
+        for (configured in listOf(false, true)) {
+            val state = Visibility(diagnostics = configured)
+            val general = spec.visible(state).filter { it.section == Section.GENERAL }
+            assertEquals(listOf("language", "covers.online", "diagnostics-enabled"), general.map { it.id })
+            assertEquals(2, general.groupBy { it.group }.size)
+            assertEquals(general.last(), spec.search("chia se chan doan", state).single())
+            assertEquals(general.last(), spec.search("share diagnostics", state).single())
+            assertEquals(configured, general.last().note.en.contains("Firebase"))
+            assertTrue(spec.search("share diagnostics", state.copy(game = true)).isEmpty())
+        }
+    }
+
     @Test fun gameScopeOnlyOffersActualOverrides() {
         val game = Visibility(game = true, exe = true, driver = "custom")
         val keys = spec.rows.filter(game::allows).mapNotNull { it.keyFor(true) }.toSet()

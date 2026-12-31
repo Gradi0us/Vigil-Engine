@@ -141,7 +141,9 @@ class KitGallery : Activity() {
     }
     private fun group(vi: String, en: String) = Group(preview).also {
         it.header = t(vi, en)
-        samples.addView(it, MATCH, WRAP)
+        samples.addView(it, LinearLayout.LayoutParams(MATCH, WRAP).apply {
+            topMargin = px(Dim.GROUP_GAP)
+        })
     }
     private fun row(group: Group, name: String, control: View, symbol: Icon? = null) =
         Row(preview).also {
@@ -193,6 +195,10 @@ class KitGallery : Activity() {
         area.addView(Check(c, t("Cửa sổ ở trước", "Active window")).apply {
             checked = true
             onChange = { sidebar.active = it }
+        })
+        area.addView(Check(c, t("Biểu tượng nét", "Plain icons")).apply {
+            checked = sidebar.plain
+            onChange = { sidebar.plain = it }
         })
         pane.addView(area, LinearLayout.LayoutParams(0, WRAP, 1f))
         samples.addView(pane, MATCH, WRAP)
@@ -283,7 +289,7 @@ class KitGallery : Activity() {
         val grid = GridLayout(c).apply { columnCount = 11 }
         for (icon in Icon.entries) {
             val symbol = object : View(c) {
-                private val size = Ui.dp(c, 24)
+                private val size = Ui.dp(c, Dim.SIDE_ICON)
                 override fun onDraw(canvas: Canvas) {
                     icon.draw(canvas, width / 2f, height / 2f, size, col.text, .6f)
                 }

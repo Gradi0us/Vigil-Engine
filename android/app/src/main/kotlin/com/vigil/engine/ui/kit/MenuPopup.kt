@@ -30,7 +30,7 @@ class MenuPopup(c: Context, var items: List<Item>, private vararg val behind: Ba
     }
 
     private val col = Ui.colors(c)
-    private val pad = px(Dim.LIGHT_GAP / 2)
+    private val pad = px(Dim.SPACE)
     private val slop = ViewConfiguration.get(c).scaledTouchSlop
     private val xy = IntArray(2)
     private val panels = ArrayList<Panel>()
@@ -81,8 +81,8 @@ class MenuPopup(c: Context, var items: List<Item>, private vararg val behind: Ba
             data.forEachIndexed { i, item ->
                 if (item === Item.separator) {
                     val line = View(context)
-                    line.background = InsetDrawable(rounded(col.line), pad, pad, pad, pad)
-                    column.addView(line, MATCH, 2*pad + maxOf(1, px(.5f)))
+                    line.setSurface(InsetDrawable(rounded(col.line), pad, pad, pad, pad))
+                    column.addView(line, MATCH, 2*pad + maxOf(1, px(Dim.HAIRLINE)))
                 } else {
                     val row = KitLine(context)
                     row.interactive(listOf(item.title, item.shortcut).joinToString(" ").trim())
@@ -90,10 +90,10 @@ class MenuPopup(c: Context, var items: List<Item>, private vararg val behind: Ba
                     row.isSelected = item.checked
                     row.isEnabled = item.enabled
                     val mark = if (item.checked) Icon.CHECK else item.icon
-                    row.addView(if (mark == null) View(context) else Emblem(context, mark), px(26), px(24))
+                    row.addView(if (mark == null) View(context) else Emblem(context, mark), px(Dim.SIDE_ICON), px(Dim.SIDE_ICON))
                     val text = label(context).apply { this.text = item.title; setPadding(pad, 0, pad, 0) }
                     row.addView(text, LinearLayout.LayoutParams(WRAP, WRAP, 1f))
-                    if (item.children.isNotEmpty()) row.addView(Emblem(context, Icon.CHEVRON_RIGHT), px(22), px(22))
+                    if (item.children.isNotEmpty()) row.addView(Emblem(context, Icon.CHEVRON_RIGHT), px(Dim.GLYPH), px(Dim.GLYPH))
                     else if (item.shortcut.isNotEmpty()) row.addView(label(context, Type.NOTE, 400, col.text2).apply {
                         this.text = item.shortcut
                     })
@@ -115,9 +115,9 @@ class MenuPopup(c: Context, var items: List<Item>, private vararg val behind: Ba
         fun highlight(i: Int, focus: Boolean = false) {
             if (hot != i) {
                 trim(depth + 1)
-                if (hot >= 0) column.getChildAt(hot).background = null
+                if (hot >= 0) column.getChildAt(hot).setSurface(null)
                 hot = i
-                if (hot >= 0) column.getChildAt(hot).background = selection
+                if (hot >= 0) column.getChildAt(hot).setSurface(selection)
             }
             if (focus && hot >= 0) {
                 val row = column.getChildAt(hot)

@@ -14,7 +14,7 @@ enum class Section(val label: Words, val block: Int) {
     MEMORY(Words("Bộ nhớ", "Memory"), 2),
     HARDWARE(Words("Phần cứng ảo", "Virtual hardware"), 2),
     WINDOWS(Words("Windows"), 3),
-    INPUT(Words("Tay cầm và bàn phím", "Gamepad & keyboard"), 3),
+    INPUT(Words("Tay cầm và phím", "Gamepad & keys"), 3),
     DISKS(Words("Ổ đĩa và save", "Drives & saves"), 3),
     ADVANCED(Words("Nâng cao", "Advanced"), 4)
 }
@@ -69,7 +69,13 @@ private fun fold(text: String) = Normalizer.normalize(text.lowercase(Locale.ROOT
 class SettingsSpec(val rows: List<Setting> = catalog()) {
     val byId = rows.associateBy { it.id }
     val keys = rows.flatMap { listOfNotNull(it.key, it.gameKey) }.toSet()
-    private val index = rows.associateWith { row ->
+    private val offline = rows.map { row ->
+        if (row.whenShown == Condition.DIAGNOSTICS) row.copy(whenShown = Condition.ALWAYS, note = Words(
+            "Bản này không hỗ trợ gửi báo cáo.", "Report sharing is unavailable in this build."))
+        else row
+    }
+    fun visible(state: Visibility) = (if (state.diagnostics) rows else offline).filter(state::allows)
+    private val index = (rows + offline).distinct().associateWith { row ->
         fold(buildString {
             for (w in listOf(row.title, row.note, row.group, row.section.label) + row.options.map { it.label }) {
                 append(w.vi).append(' ').append(w.en).append(' ')
@@ -79,7 +85,7 @@ class SettingsSpec(val rows: List<Setting> = catalog()) {
     }
     fun search(query: String, state: Visibility): List<Setting> {
         val terms = fold(query).split(spaces)
-        return rows.filter { row -> state.allows(row) && terms.all { it in index.getValue(row) } }
+        return visible(state).filter { row -> terms.all { it in index.getValue(row) } }
     }
     companion object {
         val standard by lazy { SettingsSpec() }
@@ -114,12 +120,13 @@ private fun catalog() = buildList {
     section = Section.GENERAL
     row("language", "Ngôn ngữ", "Language", Kind.CHOICE, "system",
         listOf(choice("system", "Theo máy", "System"), choice("vi", "Tiếng Việt"), choice("en", "English")))
+    val privacy = Words("Quyền riêng tư", "Privacy")
     row("covers.online", "Tải ảnh bìa qua mạng", "Download covers online", Kind.TOGGLE, false,
-        note = Words("Chỉ gửi tên game đã lọc đến Steam.", "Only cleaned game titles are sent to Steam."))
+        note = Words("Chỉ gửi tên game đã lọc đến Steam.", "Only cleaned game titles are sent to Steam."), group = privacy)
     row("diagnostics-enabled", "Chia sẻ chẩn đoán", "Share diagnostics", Kind.TOGGLE, false,
         note = Words("Gửi tên game, mẫu máy, chip, FPS, nhiệt và lỗi tới Firebase sau phiên toàn màn hình. Không gửi đường dẫn hay nhật ký thô.",
             "Send game title, model, chip, FPS, temperature and errors to Firebase after full-screen sessions. No paths or raw logs."),
-        show = Condition.DIAGNOSTICS)
+        show = Condition.DIAGNOSTICS, group = privacy)
     row("man.<path>", "Cách mở", "Launch mode", Kind.CHOICE, "auto",
         listOf(automatic, choice(false, "Cửa sổ Desktop", "Desktop window"), choice(true, "Toàn màn hình", "Full screen")),
         scope = Scope.GAME, show = Condition.SHARED)
