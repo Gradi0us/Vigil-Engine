@@ -145,7 +145,11 @@ static void find_leaders(Ctx *cx) {
         i = next;
     }
 }
-static void ctx_free(Ctx *cx) { for (u32 i = 0; i < cx->size; i++) if (cx->shape[i]) free(cx->shape[i]); free(cx->shape); free(cx->lead); free(cx->at); free(cx->loc); free(cx->av); }
+static void ctx_alloc(Ctx *cx, u32 nargs) { // một lần xin cho cả bốn bảng: phần lớn thời gian dịch thân nhỏ từng nằm ở malloc
+    const u64 z = (cx->size + 1) * sizeof *cx->shape, v = (nargs + 1) * sizeof *cx->av, a = (cx->size + 2) * 4; u8 *p = malloc(z + v + a + cx->size + 1); if (!p) die("hết bộ nhớ");
+    cx->shape = (Shape **)p; cx->av = (Var *)(p + z); cx->at = (u32 *)(p + z + v); cx->lead = p + z + v + a; memset(p, 0, z + v); memset(cx->lead, 0, cx->size + 1);
+}
+static void ctx_free(Ctx *cx) { for (u32 i = 0; i < cx->size; i++) if (cx->shape[i]) free(cx->shape[i]); free(cx->shape); free(cx->loc); }
 
 // ---- đọc và ghi bộ nhớ theo kiểu ----
 static const u16 op_ld[] = { [S_I1] = OP_LD_I1, [S_U1] = OP_LD_U1, [S_I2] = OP_LD_I2, [S_U2] = OP_LD_U2, [S_I4] = OP_LD4, [S_U4] = OP_LD4, [S_I8] = OP_LD8, [S_R4] = OP_LD4, [S_R8] = OP_LD8, [S_REF] = OP_LD8, [S_VT] = OP_LDV };
@@ -369,9 +373,9 @@ static bool try_inline(Tr *t, Method *m, Ent *args, u32 n, i32 res_home, Class *
     Body b; if (!method_body(m, &b)) return false;
     mth_sig(m); if (bad(t)) return false;
     const u32 n0 = t->n, sp0 = t->sp, nfix0 = t->nfix, blk0 = t->blk; const i32 top0 = t->top; Ent keep[16]; if (n > 16) return false;
-    memcpy(keep, args, n * sizeof *args); Ent *stk = malloc(sp0 * sizeof *stk + 1); memcpy(stk, t->st, sp0 * sizeof *stk);
+    memcpy(keep, args, n * sizeof *args); Ent small[32], *stk = sp0 <= 32 ? small : malloc(sp0 * sizeof *stk); memcpy(stk, t->st, sp0 * sizeof *stk);
     Ctx cx = { .m = m, .im = m->im, .il = b.il, .size = b.size, .g = mth_ctx(m), .up = t->cx, .inl = true, .ret_home = res_home, .thisc = thisc };
-    cx.lead = calloc(b.size + 1, 1); cx.shape = calloc(b.size + 1, sizeof *cx.shape); cx.at = malloc((b.size + 1) * 4); cx.av = calloc(n + 1, sizeof *cx.av); cx.args = args; cx.nargs = n;
+    ctx_alloc(&cx, n); cx.args = args; cx.nargs = n;
     find_leaders(&cx);
     bool multi = false; for (u32 i = 1; i < b.size; i++) if (cx.lead[i]) multi = true;
     for (u32 i = 0; i < b.size;) { // biến nào bị ghi hay lấy địa chỉ
@@ -402,7 +406,7 @@ static bool try_inline(Tr *t, Method *m, Ent *args, u32 n, i32 res_home, Class *
     }
     t->inl_total += t->n - n0;
 out:
-    free(stk); ctx_free(&cx);
+    if (stk != small) free(stk); ctx_free(&cx);
     return ok;
 }
 static void set_args(Tr *t, Ent *e, u32 n, i32 shift) { for (u32 i = n; i--;) { if (!shift) home(t, &e[i]); else { Ent x = e[i]; put(t, &x, e[i].home + shift); } } const i32 end = n ? e[n - 1].home + e[n - 1].size + shift : t->top + shift; if (end > t->max) t->max = end; }
@@ -539,8 +543,73 @@ static Class *elem_of(Ent *e) { return e->c && (e->c->kind == K_PTR || e->c->kin
 
 static void same(Tr *t, Ent *a, Class *c) { Ent *e = push_raw(t, a->k, a->v, c, a->size); const i32 h = e->home; *e = *a; if (a->k == E_HOME && a->home != h) { e->k = E_SLOT; e->off = a->home; } e->home = h; e->c = c; e->exact = 0; e->ins = -1; } // cùng giá trị, kiểu khác
 static bool is_m(Method *m, const char *cls, const char *name) { return !strcmp(m->name, name) && !strcmp(m->cls->name, cls); }
+// ---- hàm lá của mscorlib viết lại bằng C ----
+// Thân IL của chúng là vòng lặp trên bộ nhớ thô hay chữ số: chạy ở mã máy nhanh hơn nhiều lần, kết quả giống hệt. Thứ tự tham số như lời gọi InternalCall.
+IC(q_move) { u8 *d = A(u8 *, 0); const u8 *s = A(u8 *, 1); const i32 n = A(i32, 2); if (n <= 0) return; if (!d || !s) throw_nre(t); memmove(d, s, (u32)n); }
+IC(q_moveu) { u8 *d = A(u8 *, 0); const u8 *s = A(u8 *, 1); const u32 n = A(u32, 2); if (!n) return; if (!d || !s) throw_nre(t); memmove(d, s, n); }
+IC(q_wcpy) { u8 *d = A(u8 *, 0); const u8 *s = A(u8 *, 1); const i32 n = A(i32, 2); if (n <= 0) return; if (!d || !s) throw_nre(t); memmove(d, s, 2 * (size_t)(u32)n); }
+IC(q_seqeq) { const u8 *x = A(u8 *, 0), *y = A(u8 *, 1); const u64 n = A(u64, 2); if (n && x != y && (!x || !y)) throw_nre(t); RET(i32, !n || x == y || !memcmp(x, y, n)); }
+IC(q_indexc) { // IndexOf(ref char, char, int)
+    const ALIAS(u16) *p = A(void *, 0); const u16 v = A(u16, 1); const i32 n = A(i32, 2); i32 i = 0; if (n > 0 && !p) throw_nre(t);
+    const u64 pat = v * 0x0001000100010001ull; for (; i + 4 <= n; i += 4) { u64 w; memcpy(&w, p + i, 8); w ^= pat; if ((w - 0x0001000100010001ull) & ~w & 0x8000800080008000ull) break; }
+    for (; i < n; i++) if (p[i] == v) { RET(i32, i); return; }
+    RET(i32, -1);
+}
+IC(q_seqcmp) { // SequenceCompareTo(ref char, int, ref char, int)
+    const ALIAS(u16) *x = A(void *, 0), *y = A(void *, 2); const i32 nx = A(i32, 1), ny = A(i32, 3), n = nx < ny ? nx : ny; if (n > 0 && x != y && (!x || !y)) throw_nre(t);
+    i32 i = 0; if (x == y) i = n; else for (; i + 4 <= n && !memcmp(x + i, y + i, 8); i += 4) {}
+    for (; i < n; i++) if (x[i] != y[i]) { RET(i32, (i32)x[i] - y[i]); return; }
+    RET(i32, nx - ny);
+}
+IC(q_hash) { // String.GetLegacyNonRandomizedHashCode: dừng ở chữ 0 đầu tiên như bản gốc
+    const String *s = A(String *, 0); if (!s) throw_nre(t);
+    const u16 *p = s->ch; u32 h1 = 5381, h2 = 5381, c; while ((c = p[0])) { h1 = h1 * 33 ^ c; if (!(c = p[1])) break; h2 = h2 * 33 ^ c; p += 2; } RET(u32, h1 + h2 * 1566083941u);
+}
+static inline u32 rol(u32 v, int n) { return v << n | v >> (32 - n); }
+static inline void marvin_block(u32 *a, u32 *b) { u32 p = *a, q = *b; q ^= p; p = rol(p, 20); p += q; q = rol(q, 9); q ^= p; p = rol(p, 27); p += q; q = rol(q, 19); *a = p; *b = q; }
+IC(q_marvin) { // Marvin.ComputeHash32(ref byte, int, ulong): string.GetHashCode
+    const u8 *d = A(u8 *, 0); const i32 n = A(i32, 1); const u64 seed = A(u64, 2); if (n && !d) throw_nre(t);
+    u32 p = (u32)seed, q = (u32)(seed >> 32), w; u32 left = (u32)n; for (; left >= 4; d += 4, left -= 4) { memcpy(&w, d, 4); p += w; marvin_block(&p, &q); }
+    p += left == 0 ? 0x80u : left == 1 ? 0x8000u | d[0] : left == 2 ? 0x800000u | d[0] | (u32)d[1] << 8 : 0x80000000u | d[0] | (u32)d[1] << 8 | (u32)d[2] << 16;
+    marvin_block(&p, &q); marvin_block(&p, &q); RET(u32, q ^ p);
+}
+static int dec_digits(u32 v, i32 digits, u16 b[], int cap) { int n = 0; do { b[cap - ++n] = (u16)('0' + v % 10); v /= 10; } while (v); while (n < digits && n < cap) b[cap - ++n] = '0'; return n; }
+IC(q_dec) { // Number.UInt32ToDecStr(uint, int)
+    const u32 v = A(u32, 0); const i32 digits = A(i32, 1); u16 b[16]; const int n = dec_digits(v, digits, b, 16), total = digits > n ? digits : n;
+    String *s = str_alloc(t, total); for (int i = 0; i < total - n; i++) s->ch[i] = '0'; memcpy(s->ch + (total - n), b + 16 - n, 2 * (size_t)n); RET(String *, s);
+}
+IC(q_trydec) { // Number.TryUInt32ToDecStr(uint, int, Span<char>, out int)
+    const u32 v = A(u32, 0); const i32 digits = A(i32, 1), room = A(i32, 3); u16 *d = A(u16 *, 2); i32 *out = A(i32 *, 4); u16 b[16]; const int n = dec_digits(v, digits, b, 16), total = digits > n ? digits : n;
+    if (total > room) { *out = 0; RET(i32, 0); return; }
+    *out = total; for (int i = 0; i < total - n; i++) d[i] = '0'; memcpy(d + (total - n), b + 16 - n, 2 * (size_t)n); RET(i32, 1);
+}
+static ICall quick_find(Method *m, u32 n) {
+    Class *c = m->cls; const char *q = m->name; if (m->ngargs) return NULL;
+#define Q(name_, n_) (n == n_ && !strcmp(q, name_))
+    if (c == K.string) { if (Q("wstrcpy", 3)) return q_wcpy; if (n == 3 && !strncmp(q, "memcpy", 6)) return q_move; if (Q("GetLegacyNonRandomizedHashCode", 1)) return q_hash; return NULL; }
+    if (strcmp(c->ns, "System")) return NULL;
+    if (!strcmp(c->name, "Buffer")) { if (n != 3 || m->params[0]->kind != K_PTR) return NULL; if (Q("Memcpy", 3) || Q("memcpy4", 3) || Q("memcpy2", 3) || Q("memcpy1", 3)) return q_move; if (Q("Memmove", 3) && m->params[2] == K.u4) return q_moveu; return NULL; }
+    if (!strcmp(c->name, "SpanHelpers")) {
+        const Class *e = n && m->params[0]->kind == K_BYREF ? m->params[0]->elem : NULL;
+        if (Q("SequenceEqual", 3) && e == K.u1 && m->params[2]->vsize == 8) return q_seqeq; if (Q("IndexOf", 3) && e == K.char_ && m->params[1] == K.char_) return q_indexc; if (Q("SequenceCompareTo", 4) && e == K.char_) return q_seqcmp; return NULL;
+    }
+    if (!strcmp(c->name, "Marvin")) return Q("ComputeHash32", 3) && m->params[0]->kind == K_BYREF && m->params[0]->elem == K.u1 ? q_marvin : NULL;
+    if (!strcmp(c->name, "Number")) {
+        if (Q("UInt32ToDecStr", 2)) return q_dec;
+        if (Q("TryUInt32ToDecStr", 4)) { Class *s = m->params[2]; cls_layout(s); Field *p = cls_field(s, "_pointer"), *l = cls_field(s, "_length"); return s->vsize == 16 && p && l && !p->offset && l->offset == 8 ? q_trydec : NULL; }
+    }
+#undef Q
+    return NULL;
+}
+static bool quick_call(Tr *t, Method *m, Ent *a, u32 n) {
+    for (u32 i = m->hasthis; i < n; i++) cls_layout(m->params[i - m->hasthis]);
+    const ICall f = quick_find(m, n); if (!f) return false;
+    m->icall = f; const i32 base = t->top; flush_vol(t); set_args(t, a, n, 0); i32 d = base; if (m->ret->st != S_VOID) d = push(t, m->ret); else if (base + 8 > t->max) t->max = base + 8;
+    emit(t, OP_CALLIC, d, base, 0, m); return true;
+}
 static bool intrinsic(Tr *t, Method *m, Ent *a, u32 n) { // phương thức hay gọi của mscorlib làm bằng một lệnh. a đã pop
     Class *c = m->cls; if (!m->im->corlib) return false;
+    if (n && n < 5 && quick_call(t, m, a, n)) return true;
     if (c->gdef && !strcmp(c->name, "ByReference`1")) { // con trỏ tới T gói trong struct: lõi của Span
         if (!strcmp(m->name, "get_Value")) { load_mem(t, K.i, &a[0], 0); t->st[t->sp - 1].c = m->ret; return true; }
         if (!strcmp(m->name, ".ctor")) { store_mem(t, K.i, &a[0], 0, &a[1]); return true; }
@@ -906,8 +975,7 @@ bool clr_translate(ClrThread *th, Method *m) {
     if (m->is_open) { char n[512]; clr_type_error("System", "InvalidOperationException", "Could not execute the method '%s.%s' because either the method itself or the containing type is not fully instantiated.", cls_fullname(m->cls, n, sizeof n, 0), m->name); UNLOCK(); return false; }
     Tr *t = malloc(sizeof *t); memset(t, 0, offsetof(Tr, st)); t->t = th; t->m = m;
     Ctx cx = { .m = m, .im = m->im, .il = b.il, .size = b.size, .g = mth_ctx(m) };
-    cx.lead = calloc(b.size + 1, 1); cx.shape = calloc(b.size + 1, sizeof *cx.shape); cx.at = malloc((b.size + 2) * 4);
-    cx.nargs = m->nparams + m->hasthis; cx.av = calloc(cx.nargs + 1, sizeof *cx.av); i32 off = 0;
+    cx.nargs = m->nparams + m->hasthis; ctx_alloc(&cx, cx.nargs); i32 off = 0;
     for (u32 i = 0; i < cx.nargs; i++) { Class *c = m->hasthis ? (i ? m->params[i - 1] : m->cls->is_vt ? cls_byref(m->cls) : m->cls) : m->params[i]; cls_layout(c); cx.av[i] = (Var){ .off = off, .c = c, .v = vk(c), .small = c->st < S_I4 }; off += slot_size(c); }
     for (u32 i = 0; i < b.size;) { const u8 *q = b.il + i; u32 k = ~0u; if (*q == 0x0f) k = q[1]; else if (*q == 0xfe && q[1] == 0x0a) k = R16(q + 2); if (k < cx.nargs) cx.av[k].addr = 1; i += il_len(q); }
     t->top = t->max = off; t->cx = &cx;

@@ -214,17 +214,24 @@ static inline void mark(Object *o) {
     if (!o) return;
     const u64 i = MIDX(o); const u64 bit = 1ull << (i & 63); u64 *w = &marks[i >> 6];
     if (*w & bit) return;
-    *w |= bit; if (o->cls->has_refs) mstack[mtop++] = o;
+    *w |= bit; mstack[mtop++] = o; // chưa đọc *o ở đây: đối tượng thường không nằm sẵn trong bộ đệm
 }
-static void drain(void) {
-    while (mtop) {
-        Object *o = mstack[--mtop]; Class *c = o->cls;
-        if (c->kind == K_SZARRAY || c->kind == K_MDARRAY) {
-            Array *a = (Array *)o; Class *e = c->elem;
-            if (e->st == S_REF) { Object **v = ARR(a, Object *); for (i32 i = 0; i < a->len; i++) mark(v[i]); }
-            else if (e == eph_class) continue;
-            else { u8 *p = a->data; for (i32 i = 0; i < a->len; i++, p += e->vsize) for (u32 k = 0; k < e->nrefs; k++) mark(*(Object **)(p + e->refs[k])); }
-        } else { u8 *p = (u8 *)o + OBJ_HDR; for (u32 k = 0; k < c->nrefs; k++) mark(*(Object **)(p + c->refs[k])); }
+static inline void scan_obj(Object *o) {
+    Class *c = o->cls; if (!c->has_refs) return;
+    if (c->kind == K_SZARRAY || c->kind == K_MDARRAY) {
+        Array *a = (Array *)o; Class *e = c->elem;
+        if (e->st == S_REF) { Object **v = ARR(a, Object *); for (i32 i = 0; i < a->len; i++) mark(v[i]); }
+        else if (e == eph_class) return;
+        else { u8 *p = a->data; for (i32 i = 0; i < a->len; i++, p += e->vsize) for (u32 k = 0; k < e->nrefs; k++) mark(*(Object **)(p + e->refs[k])); }
+    } else { u8 *p = (u8 *)o + OBJ_HDR; const u32 n = c->nrefs, *f = c->refs; for (u32 k = 0; k < n; k++) mark(*(Object **)(p + f[k])); }
+}
+static void drain(void) { // lấy khỏi ngăn xếp thì gọi trước bộ nhớ của nó rồi xếp qua một hàng ngắn; tới lượt quét thì dữ liệu đã về
+    enum { AHEAD = 16 }; Object *q[AHEAD] = { 0 }; u32 h = 0, idle = 0;
+    while (mtop || idle < AHEAD) {
+        Object *o = q[h];
+        if (mtop) { q[h] = mstack[--mtop]; __builtin_prefetch(q[h]); idle = 0; } else { q[h] = NULL; idle++; } // idle = AHEAD: cả vòng không nạp thêm gì, hàng đã rỗng
+        h = (h + 1) % AHEAD;
+        if (o) scan_obj(o);
     }
 }
 static void scan(const void *from, const void *to) {
@@ -248,7 +255,7 @@ static void eph_mark(void) { // khoá còn sống giữ giá trị; phải chạ
 }
 static __attribute__((noinline)) void collect(ClrThread *self_) { // đang giữ heap_lock
     u8 here; save_regs(self_->regs); self_->host_sp = &here; const double t0 = clr_trace ? now() : 0;
-    if (!mstack) { mstack = mmap(NULL, heap_max / 8, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0); if (mstack == MAP_FAILED) die("clr: không xin được ngăn xếp đánh dấu"); }
+    if (!mstack) { mstack = mmap(NULL, heap_max / 4, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0); if (mstack == MAP_FAILED) die("clr: không xin được ngăn xếp đánh dấu"); }
     if (!eph_class) eph_class = cls_get("System.Runtime.CompilerServices", "Ephemeron");
     // các khoá mà GC cần cũng phải lấy trước khi dừng luồng khác
     pthread_mutex_lock(&threads_lock); pthread_mutex_lock(&roots_lock); pthread_mutex_lock(&gch_lock); pthread_mutex_lock(&fin_lock);

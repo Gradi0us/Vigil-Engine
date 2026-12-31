@@ -6,6 +6,8 @@
 #include "clr.h"
 #include "clr_ops.h"
 #include <math.h>
+#include <signal.h>
+#include <sys/time.h>
 extern int pthread_getattr_np(pthread_t, pthread_attr_t *);
 #pragma GCC optimize("no-gcse")
 
@@ -58,9 +60,10 @@ Object *obj_new(ClrThread *t, Class *c) {
     if (unlikely(c->has_final)) gc_finalizable(o);
     return o;
 }
+static __attribute__((noinline)) Object *box_nullable(ClrThread *t, Class *c, Class *n, const void *v) { cls_layout(c); if (!*(const u8 *)((const u8 *)v + cls_field(c, "hasValue")->offset)) return NULL; return obj_box(t, n, (const u8 *)v + cls_field(c, "value")->offset); }
 Object *obj_box(ClrThread *t, Class *c, const void *v) {
-    Class *n = cls_nullable_arg(c);
-    if (unlikely(n)) { cls_layout(c); if (!*(const u8 *)((const u8 *)v + cls_field(c, "hasValue")->offset)) return NULL; return obj_box(t, n, (const u8 *)v + cls_field(c, "value")->offset); }
+    if (unlikely(c->gdef != NULL && c->gdef == K.nullable && c->kind == K_INST)) return box_nullable(t, c, c->gargs[0], v);
+    if (likely(c->vsize <= 8 && c->alloc_info && c->sc != 0xff && !c->has_final)) { u64 w = 0; const u32 z = c->vsize; if (z == 4) { u32 x; memcpy(&x, v, 4); w = x; } else if (z == 8) memcpy(&w, v, 8); else memcpy(&w, v, z); Object *o = gc_alloc(t, c, c->size, c->sc); FLD(o, OBJ_HDR, u64) = w; return o; } // ô nhỏ nhất 32 byte: ghi đủ 8 byte vẫn trong ô
     u64 keep[4]; const u32 s = c->vsize; if (s <= sizeof keep) { memcpy(keep, v, s); v = keep; }
     Object *o = obj_new(t, c); memcpy((u8 *)o + OBJ_HDR, v, s); return o;
 }
@@ -323,7 +326,18 @@ oor: SAVE; throw_oor(t);
     L_EXIT: SAVE; return;
 }
 extern void trans_setup(void);
+// VIGIL_CLR_PROF=1: lấy mẫu phương thức .NET đang chạy theo thời gian CPU, in 50 phương thức nặng nhất lúc thoát
+static Method *samples[1 << 16]; static _Atomic u32 nsample; static bool prof_on;
+static void on_prof(int sig) { (void)sig; ClrThread *t = clr_self; if (!t || !t->fr) return; const u32 i = atomic_fetch_add(&nsample, 1); if (i < 1 << 16) samples[i] = t->fr->m; }
+static int ptr_cmp(const void *a, const void *b) { const u64 x = *(const u64 *)a, y = *(const u64 *)b; return x < y ? -1 : x > y; }
+void clr_prof_report(void); void clr_prof_report(void) {
+    if (!prof_on) return;
+    signal(SIGPROF, SIG_IGN); u32 n = atomic_load(&nsample); if (n > 1 << 16) n = 1 << 16; qsort(samples, n, sizeof *samples, ptr_cmp);
+    fprintf(stderr, "vigil-clr: %u mẫu\n", n);
+    for (int k = 0; k < 50; k++) { u32 best = 0, at = 0; for (u32 i = 0; i < n;) { u32 e = i; while (e < n && samples[e] == samples[i]) e++; if (samples[i] && e - i > best) best = e - i, at = i; i = e; } if (!best) break; Method *m = samples[at]; char b[600]; fprintf(stderr, "%6.2f%%  %s.%s\n", 100.0 * best / n, m->cls ? cls_fullname(m->cls, b, sizeof b, 0) : "", m->name); memset(samples + at, 0, best * sizeof *samples); }
+}
 void exec_setup(void) {
+    if (getenv("VIGIL_CLR_PROF")) { prof_on = true; struct sigaction a = { .sa_handler = on_prof, .sa_flags = SA_RESTART }; sigemptyset(&a.sa_mask); sigaction(SIGPROF, &a, NULL); struct itimerval v = { { 0, 1000 }, { 0, 1000 } }; setitimer(ITIMER_PROF, &v, NULL); }
     trans_setup();
     clr_interp(NULL, NULL); clr_jit_init();
     entry_code[0].h = op_table[OP_NOP]; entry_code[1].h = op_table[OP_COUNT]; entry_method.ins = entry_code; entry_method.frame = 64; entry_method.name = ""; entry_method.nins = 2;
