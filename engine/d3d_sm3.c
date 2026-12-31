@@ -689,7 +689,7 @@ bool ff_vs(const FfVs *k, const ShOpts *o, Shader *out) {
                 }
             }
             u32 old_sa = sa, old_sd = sd, old_ss = ss;
-            u32 nl = V(SpvOpDot, c->f, nrm, dir), nlc = sat(c, c->f, nl); sa = fadd(c, c->v3, sa, scale3(c, xyz(c, row(c, q + 2)), att)); sd = fadd(c, c->v3, sd, scale3(c, xyz(c, row(c, q)), fmul(c, c->f, nlc, att)));
+            u32 nl = V(SpvOpDot, c->f, nrm, dir), nlc = G(NMax, c->f, nl, KF(0)); /* pháp tuyến dài hơn 1 thì sáng hơn, chỉ tổng cuối mới cắt ở 1 */ sa = fadd(c, c->v3, sa, scale3(c, xyz(c, row(c, q + 2)), att)); sd = fadd(c, c->v3, sd, scale3(c, xyz(c, row(c, q)), fmul(c, c->f, nlc, att)));
             if (k->specular) { u32 hv = nrm3(c, fadd(c, c->v3, toeye, dir)), nh = sat(c, c->f, V(SpvOpDot, c->f, nrm, hv)), t = V(SpvOpSelect, c->f, V(SpvOpFOrdGreaterThan, c->b, nl, KF(0)), pow_(c, nh, pw), KF(0)); ss = fadd(c, c->v3, ss, scale3(c, xyz(c, row(c, q + 1)), fmul(c, c->f, t, att))); }
             if (type) {
                 u32 off = ff_eq(c, type, 0);
@@ -723,7 +723,7 @@ bool ff_vs(const FfVs *k, const ShOpts *o, Shader *out) {
     }
     if (k->fog) {
         u32 q = row(c, FFV_FOG), x, z = k->rhw ? ex(c, p, 2) : k->range_fog ? G(Length, c->f, eye) : G(FAbs, c->f, ext(c, c->f, eye, 2));
-        if (k->fog == FOG_VERTEX) x = in[FFL_SPECULAR] ? ex(c, c2, 3) : in[FFL_FOG] ? ex(c, in[FFL_FOG], 0) : KF(1); // không có công thức: alpha của màu phụ là hệ số sương
+        if (k->fog == FOG_VERTEX) x = in[FFL_SPECULAR] ? ex(c, c2, 3) : in[FFL_FOG] ? ex(c, in[FFL_FOG], 0) : KF(0); // không có công thức: alpha của màu phụ là hệ số sương; đỉnh không có màu phụ thì coi là 0, tức mờ hẳn, như Windows
         else if (k->fog == FOG_LINEAR) x = fmul(c, c->f, fsub(c, c->f, ex(c, q, 1), z), ex(c, q, 3));
         else { u32 e = fmul(c, c->f, z, ex(c, q, 2)); if (k->fog == FOG_EXP2) e = fmul(c, c->f, e, e); x = G(Exp, c->f, V(SpvOpFNegate, c->f, e)); }
         if (o->spec[6]) {

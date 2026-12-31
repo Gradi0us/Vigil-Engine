@@ -353,6 +353,7 @@ GTex *gtex_new(Dev *d, const GTexDesc *q, const GInit *init) {
     return t;
 }
 void gtex_free(GTex *t) { drop(t); }
+void gtex_hold(GTex *t) { hold(t); }
 const GTexDesc *gtex_desc(const GTex *t) { return &t->t; }
 VkImage gtex_image(GTex *t) { return t->h; } // còn đổi được khi ảnh đang nén (t->packed) mà gặp view UAV: đừng cất lâu
 

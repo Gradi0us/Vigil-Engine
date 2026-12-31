@@ -185,7 +185,7 @@ enum { G_DEFAULT, G_DYNAMIC, G_STAGING, G_IMMUTABLE };          // DYNAMIC: CPU 
 GBuf *gbuf_new(Dev *d, u64 size, u32 use, int usage, const void *init); void gbuf_free(GBuf *b); u64 gbuf_size(const GBuf *b);
 typedef struct { u32 w, h, depth, layers, mips, samples; int type; /* 1, 2, 3 chiều */ VkFormat fmt; u32 use; int usage; } GTexDesc;
 typedef struct { const void *p; u32 row, slice; } GInit;
-GTex *gtex_new(Dev *d, const GTexDesc *t, const GInit *init /* layers x mips, hoặc NULL */); void gtex_free(GTex *t); const GTexDesc *gtex_desc(const GTex *t);
+GTex *gtex_new(Dev *d, const GTexDesc *t, const GInit *init /* layers x mips, hoặc NULL */); void gtex_free(GTex *t); void gtex_hold(GTex *t); /* thêm một chủ */ const GTexDesc *gtex_desc(const GTex *t);
 VkImage gtex_image(GTex *t);
 // Một view cho mọi việc: SRV, UAV, RTV, DSV. viewType, fmt, dải mip và lớp. aspect 0: tự suy.
 typedef struct { GTex *tex; VkImageViewType type; VkFormat fmt; VkComponentMapping map; u32 mip, mips, layer, layers; VkImageAspectFlags aspect; bool read_depth, read_stencil; // DSV chỉ đọc

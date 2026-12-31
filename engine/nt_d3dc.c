@@ -2104,7 +2104,7 @@ static void bind_slots(void) { // tài nguyên không ghi register(): lấy ch�
     u8 busy[4][16384 / 8] = { 0 }; Var *list[512]; int n = 0;
     #define BUSY(c, r) (busy[c][(r) >> 3] >> ((r) & 7) & 1)
     #define TAKE(c, r) (busy[c][(r) >> 3] |= (u8)(1 << ((r) & 7)))
-    for (int i = 0; i < cc->ng && n < 500; i++) { Var *v = cc->glob[i]; if (v->used) list[n++] = v; if (v->pair && v->pair->used) list[n++] = v->pair; }
+    for (int i = 0; i < cc->ng && n < 500; i++) { Var *v = cc->glob[i]; if (v->used && (v->shared || has_obj(v->t))) list[n++] = v; /* biến số nằm trong vùng hằng, không chiếm chỗ tài nguyên */ if (v->pair && v->pair->used) list[n++] = v->pair; }
     u32 next[4]={0};
     static const int lim[4] = { 128, 64, 16, 4096 };
     for (int pass = 0; pass < 2; pass++) for (int i = 0; i < n; i++) {

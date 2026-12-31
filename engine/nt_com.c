@@ -65,6 +65,15 @@ u64 com_vtable(const char *iface, const ApiFn *fn, int n) {
     return (u64)v->at;
 }
 
+const char *com_vtable_name(u64 at); // tên giao diện của một bảng hàm do engine dựng, NULL nếu không phải
+const char *com_vtable_name(u64 at) {
+    const char *name = NULL;
+    LOCK(vt_mu);
+    for (VTable *v = vtables; v && !name; v = v->next) if ((u64)v->at == at) name = v->iface;
+    UNLOCK(vt_mu);
+    return name;
+}
+
 u32 com_call(void *object, int slot, int n, const u64 *arg) {
     u64 a[16] = { (u64)object };
     if (!object || !self || n > 15) return E_FAIL;

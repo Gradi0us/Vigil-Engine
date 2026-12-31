@@ -113,6 +113,10 @@ static const char *method_sig(u32 iface, int slot) {
     const char *s = wow_methods + f->first + 2*(f->count-method_count(iface));
     for (int i = 0; i < slot; ++i) s += strlen(s)+1;
     if (!strncmp(f->name,"ID3D10Texture",13) && slot == 11) return "sipi@t";
+    if (slot == 36 && !strncmp(f->name,"IDirectDrawSurface",18)) { // GetDDInterface khai void **, thật ra trả IDirectDraw, 4 hay 7 tuỳ đời: bảng hàm của đối tượng cho biết
+        static char unk[8]; static const char set[] = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"; u32 k = wow_iface_named("IUnknown");
+        snprintf(unk,sizeof unk,"sipI%c%c",set[k / 62],set[k % 62]); return unk;
+    }
     if (!strncmp(f->name,"ID2D1",5)) {
         // Hàm thành viên trả cấu trúc nhận con trỏ kết quả ngay sau this.
         if ((!strcmp(s,"sqp") && strcmp(f->name,"ID2D1Device")) ||
@@ -122,12 +126,32 @@ static const char *method_sig(u32 iface, int slot) {
     }
     return s;
 }
-static u32 wrap(u64 real, u32 iface) {
+// Một đối tượng của engine chỉ có một bảng hàm. Khi hàm trả nó ra dưới tên giao diện cha (GetTexture trả IDirect3DBaseTexture9, GetResource trả ID3D11Resource,
+// QueryInterface IUnknown) thì mã 32 bit vẫn phải nhận đúng con trỏ cũ và gọi được mọi hàm của giao diện con: dùng giao diện ghi trên bảng hàm nếu nó nối dài giao diện được hỏi.
+extern const char *com_vtable_name(u64 at);
+static u32 own_iface(u64 real, u32 iface) { // gọi khi giữ proxy_mu
+    static struct { u64 vt; u32 asked, own; } seen[1024];
+    if (real < 0x10000 || real & 7 || real >> 47) return iface;
+    u64 vt = *(u64 *)real; u32 h = (u32)((vt * 31 + iface) * 0x9e3779b97f4a7c15ull >> 54), own = iface;
+    if (seen[h].vt == vt && seen[h].asked == iface) return seen[h].own;
+    const char *name = com_vtable_name(vt);
+    for (u32 k = 0; name && k < wow_iface_count; k++) if (!strcmp(wow_ifaces[k].name, name)) { own = k; break; }
+    int n = method_count(iface);
+    if (own != iface) {
+        const char *a = method_sig(iface, 0), *b = method_sig(own, 0); bool same = method_count(own) >= n;
+        for (int k = 0; same && k < n; k++) { same = !strcmp(a, b); a += strlen(a) + 1; b += strlen(b) + 1; }
+        if (!same) own = iface;
+    }
+    seen[h].vt = vt; seen[h].asked = iface; seen[h].own = own;
+    return own;
+}
+static u32 wrap_as(u64 real, u32 iface, bool live) { // live: real chắc chắn là đối tượng đang sống, đọc bảng hàm được
     if (!real) return 0;
     if (revs && real - (u64)revs < REVS * sizeof(Rev)) return ((Rev *)real)->at;
     if (proxies && real - (u64)proxies < PROXIES * sizeof(Proxy)) return (u32)real;
     pthread_mutex_lock(&proxy_mu);
     if (!proxies) { proxies = wow_mmap(PROXIES * sizeof(Proxy), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0); iface_vtbl = calloc(wow_iface_count, 4); if (proxies == MAP_FAILED || !iface_vtbl) die("hết bộ nhớ thấp"); }
+    if (live) iface = own_iface(real, iface);
     u32 h = (u32)((real * 31 + iface) * 0x9e3779b97f4a7c15ull >> 47), k;
     while ((k = proxy_hash[h]) && (proxies[k].real != real || proxies[k].iface != iface)) h = (h + 1) & (PROXIES * 2 - 1);
     if (!k) {
@@ -145,6 +169,9 @@ static u32 wrap(u64 real, u32 iface) {
     pthread_mutex_unlock(&proxy_mu);
     return (u32)(u64)&proxies[k];
 }
+static u32 wrap(u64 real, u32 iface) { return wrap_as(real, iface, true); }
+// Ô ra của một hàm: hàm hỏng hay không ghi gì thì trong ô vẫn là số chương trình để sẵn, đừng đọc như đối tượng
+static u32 wrap_out(u64 val, u32 iface, u32 before, u64 r) { bool mine = proxies && before - (u64)proxies < PROXIES * sizeof(Proxy); return wrap_as(val, iface, (i32)r >= 0 && (mine || val != wow_ptr64(before))); }
 u32 wow_iface_named(const char *name) { for (u32 k = 0; k < wow_iface_count; k++) if (!strcmp(wow_ifaces[k].name, name)) return k; return 0; }
 u32 wow_wrap_named(u64 real, const char *iface); u32 wow_wrap_named(u64 real, const char *iface) { return wrap(real, wow_iface_named(iface)); } // đối tượng của engine nằm trong struct mà nơi khác tự dựng cho mã 32 bit
 static int iface_of(const Guid *g) {
@@ -413,6 +440,7 @@ static const char *sig_find(const char *name) {
         if (!strcmp(key,nt_overrides[i].name)) return nt_overrides[i].sig;
     // Bổ sung ngoài bảng sinh. RegisterMediaTypes nhận cả mảng chuỗi x86.
     static const struct { const char *name, *sig; } overrides[] = {
+        {"AcquireDDThreadLock","si"},
         {"AllocateAndGetIfTableFromStack","siPipi"},
         {"AllocateAndGetIpForwardTableFromStack","siPipi"},
         {"AllocateAndGetIpNetTableFromStack","siPipi"},
@@ -448,6 +476,7 @@ static const char *sig_find(const char *name) {
         {"D2D1SinCos","sifpp"},
         {"D2D1Tan","sff"},
         {"D2D1Vec3Length","sffff"},
+        {"D3DParseUnknownCommand","sipp"},
         {"DCICloseProvider","sip"},
         {"DCICreateOffscreen","sipiiiiiiiip"},
         {"DCICreateOverlay","sippp"},
@@ -464,6 +493,7 @@ static const char *sig_find(const char *name) {
         {"DXCoreCreateAdapterFactory","sipp"},
         {"DXGIDisableVBlankVirtualization","si"},
         {"DXVAHD_CreateDevice","sipippp"},
+        {"DebugSetLevel","sp"},
         {"DecodeRemotePointer","sippP"},
         {"DestroyInteractionContext","sip"},
         {"DestroyRunningObjectTable","si"},
@@ -473,6 +503,9 @@ static const char *sig_find(const char *name) {
         {"DiRollbackDriver","sipppip"},
         {"DiShowUpdateDevice","sipppip"},
         {"DiUninstallDevice","sipppip"},
+        {"Direct3D9EnableMaximizedWindowedModeShim","sii"},
+        {"Direct3DCreate9On12","sI9cipi"},
+        {"Direct3DCreate9On12Ex","siipiI9t"},
         {"DirectInputCreateA","sipiIaeU00"},
         {"DirectInputCreateEx","sipipJ2U00"},
         {"DirectInputCreateW","sipiIafU00"},
@@ -488,6 +521,7 @@ static const char *sig_find(const char *name) {
         {"FreeAddrInfoA","sip"},
         {"GetAddrInfoA","sippT39P"},
         {"GetDCRegionData","sipip"},
+        {"GetDDSurfaceLocal","sippp"},
         {"GetEnabledExtendedFeatures","sqq"},
         {"GetExpandedResourceExclusiveCpuCount","sip"},
         {"GetFileVersion","sippip"},
@@ -1075,7 +1109,7 @@ static u64 thunk(Cpu *c, Nat *x, ApiFn fn, u32 *a, u32 sp) {
     for (int k = 0; k < drops; k++) free(drop[k]);
     if (x->copy && r >> 32) return copy_down(x, r);
     for (int k = 0; k < arrs; k++) for (u32 j = 0; j < arr[k].n; j++) ((u32 *)(u64)arr[k].at)[j] = wrap(arr[k].t[j], (u32)arr[k].iface);
-    for (int k = 0; k < outs; k++) *(u32 *)(u64)out[k].at = out[k].iface >= 0 ? wrap(out[k].val, (u32)out[k].iface) : wow_ptr32(out[k].val);
+    for (int k = 0; k < outs; k++) *(u32 *)(u64)out[k].at = out[k].iface >= 0 ? wrap_out(out[k].val, (u32)out[k].iface, *(u32 *)(u64)out[k].at, r) : wow_ptr32(out[k].val);
     for (int k = 0; k < sts; k++) wow_conv(st[k].l, st[k].tmp, (void *)(u64)st[k].at, false);
     if (newfmt) wow_free(newfmt);
     char rt = x->sig ? x->sig[1] : 'p';

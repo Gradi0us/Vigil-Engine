@@ -142,14 +142,14 @@ D(d8_front) { return front(d->chain, P(Surf, 1)); }
 R(ch8_back) { CH; e = back(ch, U32(1), P(void *, 3)); unlock(d); return e; }
 R(ch8_present) { CH; e = chain_present(ch, P(Rect, 1), P(Rect, 2), arg(c, 3), 0); unlock(d); return e; }
 static const ApiFn v8_chain[] = { r8_qi, r_add, r_rel, ch8_present, ch8_back };
-D(d8_addchain) { u32 *a = P(u32, 1); void **o = P(void *, 2); if (!a || !o) return INVALIDCALL; *o = NULL; PP p; pp8_in(a, &p); if (!p.windowed) return INVALIDCALL; int k = 0; while (k < 8 && d->extra[k]) k++; if (k == 8) return INVALIDCALL; Chain *ch; u32 e = chain_new(d, &p, true, &ch); if (e) return e; ch->r.vt = com_vtable("IDirect3DSwapChain8", v8_chain, COUNT(v8_chain)); d->extra[k] = ch; pp8_out(a, &p); *o = ch; return 0; }
+D(d8_addchain) { u32 *a = P(u32, 1); void **o = P(void *, 2); if (!a || !o) return INVALIDCALL; *o = NULL; PP p; pp8_in(a, &p); if (!p.windowed || d->lost || pp_check(false, true, &p)) return INVALIDCALL; int k = 0; while (k < 8 && d->extra[k]) k++; if (k == 8) return INVALIDCALL; Chain *ch; u32 e = chain_new(d, &p, true, &ch); if (e) return e; ch->r.vt = com_vtable("IDirect3DSwapChain8", v8_chain, COUNT(v8_chain)); res_vol(&ch->r); d->extra[k] = ch; pp8_out(a, &p); *o = ch; return 0; }
 D(d8_setpal) { u32 k = U32(1); return pal_set(d, k, P(u32, 2)); }
 D(d8_info) { return arg(c, 2) ? 1 : INVALIDCALL; }
 D(d8_procverts) { return procverts(d, U32(1), U32(2), U32(3), P(Buf, 4), NULL, U32(5)); }
 R(d8_qi) { Dev9 *d = P(Dev9, 0); const Guid *g = P(Guid, 1); void **o = P(void *, 2); if (!o) return E_POINTER; *o = NULL; if (!guid_eq(g, &IID_UNK) && !IS8(Device)) return E_NOINTERFACE; atomic_fetch_add(&d->ref, 1); *o = d; return 0; }
-static const ApiFn v8_dev[] = { d8_qi, d_add, d_rel, d_ok, d_vidmem, d_ok, d_getd3d, d8_caps, d8_mode, d_params, d_cursorprop, d_cursorpos, d_showcursor, d8_addchain, d8_reset, d_present, d8_back, d8_raster, d8_setgamma, d8_getgamma,
+static const ApiFn v8_dev[] = { d8_qi, d_add, d_rel, d_tcl, d_vidmem, d_ok, d_getd3d, d8_caps, d8_mode, d_params, d_cursorprop, d_cursorpos, d_showcursor, d8_addchain, d8_reset, d_present, d8_back, d8_raster, d8_setgamma, d8_getgamma,
     d_newtex, d_newvol, d_newcube, d8_newvb, d8_newib, d8_newrt, d8_newds, d8_newimg, d8_copyrects, d_updtex, d8_front, d8_setrt, d8_getrt, d_getds, d_begin, d_end, d_clear, d_setmat, d_getmat, d_mulmat, d_setvp, d_getvp, d_setmtl, d_getmtl, d_setlight, d_getlight, d_lighton, d_getlighton, d_setclip, d_getclip,
-    d8_setrs, d8_getrs, d_beginsb, d8_endsb, d8_applysb, d8_capsb, d8_delsb, d8_newsb, d_ok, d_getclipst, d_gettex, d_settex, d8_gettss, d8_settss, d_validate, d8_info, d8_setpal, d_getpal, d_setcurpal, d_getcurpal, d_draw, d8_drawix, d_draw_up, d_draw_ixup, d8_procverts,
+    d8_setrs, d8_getrs, d_beginsb, d8_endsb, d8_applysb, d8_capsb, d8_delsb, d8_newsb, d_setclipst, d_getclipst, d_gettex, d_settex, d8_gettss, d8_settss, d_validate, d8_info, d8_setpal, d_getpal, d_setcurpal, d_getcurpal, d_draw, d8_drawix, d_draw_up, d_draw_ixup, d8_procverts,
     d8_newvs, d8_setvs, d8_getvs, d8_delvs, c_vf_set, c_vf_get, d8_vsdecl, d8_vsfunc, d8_stream, d8_getstream, d8_setix, d8_getix, d8_newps, d8_setps, d8_getps, d8_delps, c_pf_set, c_pf_get, d8_psfunc, d_rectpatch, d_tripatch, d_delpatch };
 _Static_assert(sizeof v8_dev / sizeof *v8_dev == 97, "bảng IDirect3DDevice8 lệch");
 // ---- IDirect3D8 ----
@@ -161,7 +161,7 @@ R(o8_caps) { Dev *v = dev_get(); if (!arg(c, 3) || U32(1)) return INVALIDCALL; i
 R(o8_ms) { return ms_check(U32(3), U32(5)); }
 R(o8_newdev) { u32 *a = P(u32, 5); if (U32(1) || !a) return INVALIDCALL; PP p; pp8_in(a, &p); u32 e = dev_new(P(D3D, 0), arg(c, 3), U32(4), &p, P(void *, 6)); if (!e) pp8_out(a, &p); return e; }
 static const ApiFn v8_d3d[] = { o8_qi, o_add, o_rel, o_ok, o_one, o8_ident, o8_nmode, o8_enum, o_mode, o_type, o_format, o8_ms, o_dsmatch, o8_caps, o_mon, o8_newdev };
-R(f_Direct3DCreate8) { u32 v = U32(0); if (v != 220 && v != 120) return 0; D3D *o = d3d_new(false); if (!o) return 0; o->d8 = true; o->vt = com_vtable("IDirect3D8", v8_d3d, COUNT(v8_d3d)); return (u64)o; }
+R(f_Direct3DCreate8) { u32 v = U32(0); if (v != 220 && v != 120 && v != 221) return 0; D3D *o = d3d_new(false); if (!o) return 0; o->d8 = true; o->vt = com_vtable("IDirect3D8", v8_d3d, COUNT(v8_d3d)); return (u64)o; }
 R(f_ValidateShader8) { (void)c; return 0; }
 const Api api_d3d8[] = { { "d3d8", "Direct3DCreate8", f_Direct3DCreate8, NULL }, { "d3d8", "ValidatePixelShader", f_ValidateShader8, NULL }, { "d3d8", "ValidateVertexShader", f_ValidateShader8, NULL }, { "d3d8", "DebugSetMute", f_ValidateShader8, NULL }, { 0 } };
 #endif
