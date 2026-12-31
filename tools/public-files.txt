@@ -330,6 +330,7 @@ engine/nt_driver_phu.c
 engine/nt_driver_wdf.c
 engine/nt_dstorage.c
 engine/nt_dwrite.c
+engine/nt_dwrite3.inc
 engine/nt_dxgi.c
 engine/nt_ext.h
 engine/nt_gdi.c
@@ -339,6 +340,7 @@ engine/nt_gui.c
 engine/nt_img.c
 engine/nt_legacy_gl.h
 engine/nt_maywin.h
+engine/nt_mdi.inc
 engine/nt_menu.c
 engine/nt_meta.c
 engine/nt_mf.c
@@ -403,6 +405,7 @@ engine/nt_them_nhan2_sys.c
 engine/nt_them_rt.c
 engine/nt_them_thietbi.c
 engine/nt_them_xml.c
+engine/nt_them_winrt.c
 engine/nt_themshell.c
 engine/nt_thieu.c
 engine/nt_thieu.h

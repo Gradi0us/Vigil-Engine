@@ -74,7 +74,7 @@ struct Win {
     Rect wr, cr, normal; Rgn update;                // wr, cr theo toạ độ client của cha, hoặc của màn hình. update: phần chờ vẽ lại, toạ độ client
     Surf *surf; Rgn shape; bool shaped, per_pixel, keyed; u32 key; u8 alpha;
     u8 *extra; u64 owndc; Prop *props; Sub *subs, *sub_cur; u64 base;
-    Bar bar[2];                                     // ngang, dọc
+    Bar bar[2]; u32 bars;                           // ngang, dọc; bit kiểu của những thanh đang chiếm chỗ trong khung
     u32 painted;                                    // present_no lúc BeginPaint gần nhất
     double first_draw;                              // lần hiện đầu tiên mà chương trình chưa vẽ gì; 0: đã vẽ
     u64 font, image; int check; bool pushed, inside; // trạng thái của nút và nhãn
@@ -226,6 +226,8 @@ static bool has_surf(Win *w) { // chỉ cho cửa sổ gốc
 }
 
 static void compose_desk(void);
+Pt win_dc_screen(u32 h, bool whole); // nt_gdi.c: gốc của DC cửa sổ trên màn hình, giữ khoá
+Pt win_dc_screen(u32 h, bool whole) { const Win *w = win_get(h); if (!w || h == DESKTOP) return (Pt){ 0, 0 }; if (!whole) return client_org(w); const Rect r = screen_rect(w); return (Pt){ r.l, r.t }; }
 bool win_target(u32 h, bool whole, Surf **s, Pt *org, Pt *size, Rgn *vis) {
     if (!h || h == DESKTOP) {
         if (!desk || desk_stale || (ban_on && ban_seen != ban_count())) compose_desk();
@@ -611,19 +613,29 @@ static int text_kind(u32 h, u32 msg) { // 1: lp là chuỗi vào, 2: lp là bộ
     if (st & 0x30 && !(st & (msg >= 0x180 ? 0x40u : 0x200u))) return 0; // tự vẽ và không giữ chuỗi: lp là dữ liệu riêng
     return list || combo ? 1 : 3;
 }
+// WM_PAINT kèm một DC, và WM_PRINTCLIENT: điều khiển vẽ vào DC đó chứ không vẽ lên cửa sổ (chương trình tự làm bộ đệm đôi)
+static _Thread_local struct { u32 h; u64 dc, used; } lent;
+static u64 native_call(Native fn, u32 h, u32 msg, u64 wp, u64 lp, bool uni) {
+    if (!wp || (msg != WM_PAINT && msg != 0x318)) return fn(h, msg, wp, lp, uni);
+    const typeof(lent) old = lent; lent.h = h; lent.dc = wp; lent.used = 0;
+    const u64 level = gcall(api_address("gdi32", "SaveDC"), 1, wp);
+    fn(h, WM_PAINT, wp, lp, uni);
+    if (level) gcall(api_address("gdi32", "RestoreDC"), 2, wp, (u64)-1);
+    lent = old; return 0;
+}
 static u64 call_raw(u64 proc, u32 h, u32 msg, u64 wp, u64 lp, bool uni) {
     static u64 da, dw;
     if (!dw) da = api_address("user32", "DefWindowProcA"), dw = api_address("user32", "DefWindowProcW");
     if (proc && (proc == dw || proc == da)) return def_proc(h, msg, wp, lp, proc == dw);
     const Class *nat = native_class(proc);
-    if (nat) return nat->native(h, msg, wp, lp, uni);
+    if (nat) return native_call(nat->native, h, msg, wp, lp, uni);
     return gcall(proc, 4, (u64)h, (u64)msg, wp, lp);
 }
 // uni: chuỗi trong lp đang là UTF-16. proc_uni: WndProc muốn UTF-16.
 static u64 call_proc(u64 proc, bool proc_uni, u32 h, u32 msg, u64 wp, u64 lp, bool uni) {
     if (!proc) return 0;
     const Class *nat = native_class(proc);
-    if (nat) return nat->native(h, msg, wp, lp, uni); // điều khiển dựng sẵn tự hiểu cả hai bộ mã
+    if (nat) return native_call(nat->native, h, msg, wp, lp, uni); // điều khiển dựng sẵn tự hiểu cả hai bộ mã
     const int kind = proc_uni == uni ? 0 : text_kind(h, msg);
     if (!kind) return call_raw(proc, h, msg, wp, lp, proc_uni);
     if (kind == 1) {
@@ -790,6 +802,7 @@ static Rect win_frame(const Win *w) { // kể cả thanh cuộn
     return f;
 }
 static Rect bar_box(const Win *w, bool vert) { // khung của một thanh cuộn, toạ độ cửa sổ
+    Win v = *w; v.style = (w->style & ~(u32)(WS_VSCROLL | WS_HSCROLL)) | w->bars; w = &v; // thanh có từ lần tính khung gần nhất: đổi bit kiểu mà chưa tính lại khung thì thanh vẫn còn đó
     const Rect b = win_border(w), f = win_frame(w); const int W = width(w->wr), H = height(w->wr);
     if (vert) return !(w->style & WS_VSCROLL) || f.l + f.r == b.l + b.r ? (Rect){ 0 } : w->ex & EX_LEFTSCROLL ? (Rect){ b.l, f.t, f.l, H - f.b } : (Rect){ W - f.r, f.t, W - b.r, H - f.b };
     return !(w->style & WS_HSCROLL) || f.b == b.b ? (Rect){ 0 } : (Rect){ f.l, H - f.b, W - f.r, H - b.b };
@@ -1122,10 +1135,10 @@ static bool set_pos(u32 h, u64 after, int x, int y, int cx, int cy, u32 fl) {
     if (!(w = win_get(h))) { gui_unlock(); return true; }
     p.x = w->wr.l; p.y = w->wr.t; p.cx = width(w->wr); p.cy = height(w->wr);
     if (vis && !(fl & NOREDRAW) && (sized || !was || fl & FRAMECHANGED || ((moved || z) && w->parent))) invalidate_all(w);
-    bool act = vis && !(fl & NOACTIVATE) && !w->parent;
+    bool act = vis && !(fl & NOACTIVATE) && !w->parent, mdi = vis && !(fl & NOACTIVATE) && z && w->parent && w->ex & 0x40;
     gui_unlock();
     if (tell) send(h, WM_WINDOWPOSCHANGED, 0, &p);
-    if (act) activate(h, false);
+    if (act) activate(h, false); else if (mdi) send(h, 0x22, 0, 0); // WM_CHILDACTIVATE
     return true;
 }
 static u64 size_lp(const Win *w) { return pack(width(w->cr), height(w->cr)); }
@@ -1185,7 +1198,7 @@ static bool show_window(u32 h, int cmd) {
         gui_unlock();
         set_pos(h, 0, normal.l, normal.t, width(normal), height(normal), fl | FRAMECHANGED);
     } else set_pos(h, 0, 0, 0, 0, 0, fl | NOSIZE | NOMOVE);
-    if (act && !child) activate(h, false);
+    if (act && !child) activate(h, false); else if (act && w && w->ex & 0x40) send(h, 0x22, 0, 0); // WM_CHILDACTIVATE cho con của MDI
     return was;
 }
 
@@ -1247,8 +1260,10 @@ static void destroy_tree(u32 h, bool created) {
     if (menu) menu_free(menu);
     if (sysmenu) menu_free(sysmenu);
 }
+static void mdi_gone(u32 h); // nt_mdi.inc
 static bool destroy_window(u32 h) {
     if (hooked(H_CBT) && hook_call(H_CBT, CBT_DESTROYWND, h, 0)) return false;
+    mdi_gone(h);
     gui_lock();
     Win *w = win_get(h);
     if (!w || w->dying) { gui_unlock(); return false; }
@@ -1577,6 +1592,14 @@ static bool finish_mouse(Msg *m) {
         m->wp = hit;
         m->lp = pack(m->pt.x, m->pt.y);
     }
+    if (down && !grabbed && child) for (u32 at = h; at;) { // mọi cửa sổ tổ tiên được báo có cú bấm trong con
+        gui_lock();
+        const Win *k = win_get(at), *up = k && k->style & WS_CHILD && !(k->ex & EX_NOPARENTNOTIFY) ? k->parent : NULL;
+        const Pt o = up ? client_org(up) : (Pt){ 0, 0 };
+        at = up ? up->h : 0;
+        gui_unlock();
+        if (at) send(at, WM_PARENTNOTIFY, msg | (m->wp & 0xffff0000), pack(m->pt.x - o.x, m->pt.y - o.y));
+    }
     gui_lock();
     bool alive = win_get(m->hwnd) != NULL;
     gui_unlock();
@@ -1845,10 +1868,10 @@ API(user32_CallWindowProcA) { return call_raw(arg(c, 0), U32(1), U32(2), arg(c, 
 // ==== lớp cửa sổ ====
 // (tên trong mã, tên lớp, cọ nền: COLOR_* + 1). Tên có "vg_" là địa chỉ để chương trình lấy được bằng GetWindowLongPtr rồi gọi lại qua CallWindowProc.
 #define CONTROLS(X) X(button, "Button", 16) X(static, "Static", 16) X(edit, "Edit", 6) X(edit, "RichEdit20W", 6) X(edit, "RichEdit20A", 6) X(edit, "RICHEDIT50W", 6) X(edit, "RichEdit", 6) X(listbox, "ListBox", 6) X(listbox, "ComboLBox", 6) X(combo, "ComboBox", 6) \
-    X(combo, "ComboBoxEx32", 6) X(scrollbar, "ScrollBar", 16) X(dialog, "#32770", 16) X(menuwin, "#32768", 5) X(plain, "MDIClient", 13) X(progress, "msctls_progress32", 16) X(trackbar, "msctls_trackbar32", 16) X(statusbar, "msctls_statusbar32", 16) \
+    X(combo, "ComboBoxEx32", 6) X(scrollbar, "ScrollBar", 16) X(dialog, "#32770", 16) X(menuwin, "#32768", 5) X(mdi, "MDIClient", 13) X(progress, "msctls_progress32", 16) X(trackbar, "msctls_trackbar32", 16) X(statusbar, "msctls_statusbar32", 16) \
     X(updown, "msctls_updown32", 16) X(tab, "SysTabControl32", 16) X(header, "SysHeader32", 16) X(listview, "SysListView32", 6) X(treeview, "SysTreeView32", 6) X(link, "SysLink", 16) X(toolbar, "ToolbarWindow32", 16) X(tooltip, "tooltips_class32", 25) \
     X(plain, "ReBarWindow32", 16) X(plain, "SysPager", 16) X(plain, "SysAnimate32", 16)
-#define EACH_PROC(X) X(button) X(static) X(edit) X(listbox) X(combo) X(scrollbar) X(dialog) X(menuwin) X(progress) X(trackbar) X(statusbar) X(updown) X(tab) X(header) X(listview) X(treeview) X(link) X(toolbar) X(tooltip)
+#define EACH_PROC(X) X(button) X(static) X(edit) X(listbox) X(combo) X(scrollbar) X(dialog) X(menuwin) X(progress) X(trackbar) X(statusbar) X(updown) X(tab) X(header) X(listview) X(treeview) X(link) X(toolbar) X(tooltip) X(mdi)
 #define plain_proc def_proc
 #define X(n) static u64 n##_proc(u32 h, u32 msg, u64 wp, u64 lp, bool uni); API(user32_vg_##n) { return n##_proc(U32(0), U32(1), arg(c, 2), arg(c, 3), true); }
 EACH_PROC(X)
@@ -2069,9 +2092,11 @@ static u32 make_window(const Make *k_, u32 *error) {
     gui_unlock();
     return ok ? h : 0;
 }
+static u32 mdi_window(const Make *k, u32 *error); // nt_mdi.inc
 static u64 create_window(Cpu *c, bool wide) {
     const Make m = { .ex = U32(0), .cls = arg(c, 1), .title = arg(c, 2), .style = U32(3), .x = I32(4), .y = I32(5), .cx = I32(6), .cy = I32(7), .parent = arg(c, 8), .menu = arg(c, 9), .inst = arg(c, 10), .param = arg(c, 11), .wide = wide };
-    u32 err = 0; const u32 h = make_window(&m, &err);
+    gui_lock(); const Win *up = m.ex & 0x40 ? win_get(m.parent) : NULL; const bool mdi = up && up->cls && up->cls->native == mdi_proc; gui_unlock();
+    u32 err = 0; const u32 h = mdi ? mdi_window(&m, &err) : make_window(&m, &err);
     if (!h) set_err(c, err ? err : 1400);
     return h;
 }
@@ -2469,6 +2494,7 @@ static u64 get_dc(u32 h, bool whole) {
     return dc;
 }
 static void close_dc(u64 dc) {
+    if (dc && lent.used == dc) { lent.used = 0; return; }
     gui_lock();
     Win *w = win_get(gdi_dc_window(dc));
     bool own = w && w->owndc == dc, touched = gdi_dc_reset(dc);
@@ -2483,6 +2509,11 @@ API(user32_ReleaseDC) { close_dc(arg(c, 1)); return 1; }
 API(user32_WindowFromDC) { return gdi_window_from_dc(arg(c, 0), DESKTOP); }
 
 static u64 begin_paint(u32 h, Paint *p) {
+    if (p && lent.dc && lent.h == h) { // DC của người gọi: vẽ cả vùng client, vùng chờ vẽ của cửa sổ giữ nguyên
+        const u64 dc = lent.used = lent.dc; lent.dc = 0;
+        gui_lock(); const Win *w = win_get(h); *p = (Paint){ .dc = dc, .r = w ? client_box(w) : (Rect){ 0 } }; gui_unlock();
+        return dc;
+    }
     gui_lock();
     Win *w = win_get(h);
     if (!w || !p) { gui_unlock(); return 0; }
@@ -2745,7 +2776,7 @@ static u64 def_proc(u32 h, u32 msg, u64 wp, u64 lp, bool uni) {
     case WM_SETTEXT: free(w->title); w->title = text_arg(lp, uni); ban_sync(); w->nc_dirty |= !w->parent; wake(w->q); r = 1; goto done;
     case WM_GETTEXT: r = text_give(w->title, lp, (int)wp, uni); goto done;
     case WM_GETTEXTLENGTH: r = !w->title ? 0 : uni ? wlen(w->title) : w2a(w->title, -1, NULL, 0); goto done;
-    case WM_NCCALCSIZE: { Rect *k = (Rect *)lp, f = win_frame(w); if (k) *k = (Rect){ k->l + f.l, k->t + f.t, k->r - f.r, k->b - f.b }; goto done; }
+    case WM_NCCALCSIZE: { Rect *k = (Rect *)lp, f = win_frame(w); w->bars = w->style & (WS_VSCROLL | WS_HSCROLL); if (k) *k = (Rect){ k->l + f.l, k->t + f.t, k->r - f.r, k->b - f.b }; goto done; }
     case WM_NCHITTEST: r = hit_test(w, (i16)lp, (i16)(lp >> 16)); goto done;
     case WM_NCACTIVATE: w->lit = wp; w->nc_dirty = true; r = 1; goto done;
     case WM_GETICON: r = wp == 1 ? w->icon : w->small; goto done;
@@ -3233,3 +3264,4 @@ API(user32_GetGUIThreadInfo) { u8 *o = P(u8, 1); gui_lock(); u64 v[3] = { active
 #include "nt_ctl.c"
 #include "nt_menu.c"
 #include "nt_dlg.c"
+#include "nt_mdi.inc"

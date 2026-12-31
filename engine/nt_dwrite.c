@@ -3,6 +3,7 @@
 #include "ob.h"
 #include "font_api.h"
 #include <math.h>
+#include <sys/stat.h>
 
 #define DW_NOFONT 0x88985002u
 #define DW_FILEFORMAT 0x88985000u
@@ -10,20 +11,30 @@
 #define SMALLBUF 0x8007007Au
 u64 gcall(u64 fn, int n, ...); // nt_user.c
 #define gdi(name, n, ...) gcall(api_address("gdi32", name), n, __VA_ARGS__)
-static const Guid IID_Fac[] = { { 0xb859ee5a, 0xd838, 0x4b5b, { 0xa2, 0xe8, 0x1a, 0xdc, 0x7d, 0x93, 0xdb, 0x48 } }, { 0x30572f99, 0xdac6, 0x41db, { 0xa1, 0x6e, 0x04, 0x86, 0x30, 0x7e, 0x60, 0x6a } }, { 0x0439fc60, 0xca44, 0x4994, { 0x8d, 0xee, 0x3a, 0x9a, 0xf7, 0xb7, 0x32, 0xec } }, { 0x9a1b41c3, 0xd3bb, 0x466a, { 0x87, 0xfc, 0xfe, 0x67, 0x55, 0x6a, 0x3b, 0x65 } } }, IID_Col[] = { { 0xa84cee02, 0x3eea, 0x4eee, { 0xa8, 0x27, 0x87, 0xc1, 0xa0, 0x2a, 0x0f, 0xcc } } }, IID_Fam[] = { { 0xda20d8ef, 0x812a, 0x4c43, { 0x98, 0x02, 0x62, 0xec, 0x4a, 0xbd, 0x7a, 0xdd } }, { 0x1a0d8438, 0x1d97, 0x4ec1, { 0xae, 0xf9, 0xa2, 0xfb, 0x86, 0xed, 0x6a, 0xcb } } }, IID_Fnt[] = { { 0xacd16696, 0x8c14, 0x4f5d, { 0x87, 0x7e, 0xfe, 0x3f, 0xc1, 0xd3, 0x27, 0x37 } }, { 0xacd16696, 0x8c14, 0x4f5d, { 0x87, 0x7e, 0xfe, 0x3f, 0xc1, 0xd3, 0x27, 0x38 } }, { 0x29748ed6, 0x8c9c, 0x4a6a, { 0xbe, 0x0b, 0xd9, 0x12, 0xe8, 0x53, 0x89, 0x44 } } },
-    IID_Face[] = { { 0x5f49804d, 0x7024, 0x4d43, { 0xbf, 0xa9, 0xd2, 0x59, 0x84, 0xf5, 0x38, 0x49 } }, { 0xa71efdb4, 0x9fdb, 0x4838, { 0xad, 0x90, 0xcf, 0xc3, 0xbe, 0x8c, 0x3d, 0xaf } }, { 0xd8b768ff, 0x64bc, 0x4e66, { 0x98, 0x2b, 0xec, 0x8e, 0x87, 0xf6, 0x93, 0xf7 } } }, IID_Fmt[] = { { 0x9c906818, 0x31d7, 0x4fd3, { 0xa1, 0x51, 0x7c, 0x5e, 0x22, 0x5d, 0xb5, 0x5a } }, { 0x5f174b49, 0x0d8b, 0x4cfb, { 0x8b, 0xca, 0xf1, 0xcc, 0xe9, 0xd0, 0x6c, 0x67 } } }, IID_Lay[] = { { 0x53737037, 0x6d14, 0x410b, { 0x9b, 0xfe, 0x0b, 0x18, 0x2b, 0xb7, 0x09, 0x61 } }, { 0x9064d822, 0x80a7, 0x465c, { 0xa9, 0x86, 0xdf, 0x65, 0xf7, 0x8b, 0x8f, 0xeb } }, { 0x1093c18f, 0x8d5e, 0x43f0, { 0xb0, 0x64, 0x09, 0x17, 0x31, 0x1b, 0x52, 0x5e } }, { 0x9c906818, 0x31d7, 0x4fd3, { 0xa1, 0x51, 0x7c, 0x5e, 0x22, 0x5d, 0xb5, 0x5a } } }, IID_Ana[] = { { 0xb7e6163e, 0x7f46, 0x43b4, { 0x84, 0xb3, 0xe4, 0xe6, 0x24, 0x9c, 0x36, 0x5d } }, { 0x80dad800, 0xe21f, 0x4e83, { 0x96, 0xce, 0xbf, 0xcc, 0xe5, 0x00, 0xdb, 0x7c } } },
-    IID_Gdi[] = { { 0x1edd9491, 0x9853, 0x4299, { 0x89, 0x8f, 0x64, 0x32, 0x98, 0x3b, 0x6f, 0x3a } } }, IID_Brt[] = { { 0x5e5a32a3, 0x8dff, 0x4773, { 0x9f, 0xf6, 0x06, 0x96, 0xea, 0xb7, 0x72, 0x67 } }, { 0x791e8298, 0x3ef3, 0x4230, { 0x98, 0x80, 0xc9, 0xbd, 0xec, 0xc4, 0x20, 0x64 } } }, IID_Gra[] = { { 0x7d97dbf7, 0xe085, 0x42d4, { 0x81, 0xe3, 0x6a, 0x88, 0x3b, 0xde, 0xd1, 0x18 } } }, IID_Par[] = { { 0x2f0da53a, 0x2add, 0x47cd, { 0x82, 0xee, 0xd9, 0xec, 0x34, 0x68, 0x8e, 0x75 } }, { 0x94413cf4, 0xa6fc, 0x4248, { 0x8b, 0x50, 0x66, 0x74, 0x34, 0x8f, 0xca, 0xd3 } }, { 0xf9d711c3, 0x9777, 0x40ae, { 0x87, 0xe8, 0x3e, 0x5a, 0xf9, 0xbf, 0x09, 0x48 } } }, IID_Str[] = { { 0x08256209, 0x099a, 0x4b34, { 0xb8, 0x6d, 0xc2, 0x2b, 0x11, 0x0e, 0x77, 0x71 } } },
-    IID_Typ[] = { { 0x55f1112b, 0x1dc2, 0x4b3c, { 0x95, 0x41, 0xf4, 0x68, 0x94, 0xed, 0x85, 0xb6 } } }, IID_Num[] = { { 0x14885cc9, 0xbab0, 0x4f90, { 0xb6, 0xed, 0x5c, 0x36, 0x6a, 0x2c, 0xd0, 0x3d } } }, IID_Inl[] = { { 0x8339fde3, 0x106f, 0x47ab, { 0x83, 0x73, 0x1c, 0x62, 0x95, 0xeb, 0x10, 0xb3 } } }, IID_Fil[] = { { 0x739d886a, 0xcef5, 0x47dc, { 0x87, 0x69, 0x1a, 0x8b, 0x41, 0xbe, 0xbb, 0xb0 } } }, IID_Ldr[] = { { 0x727cad4e, 0xd6af, 0x4c9e, { 0x8a, 0x08, 0xd6, 0x95, 0xb1, 0x1c, 0xaa, 0x49 } }, { 0xb2d9f3ec, 0xc9fe, 0x4a11, { 0xa2, 0xec, 0xd8, 0x62, 0x08, 0xf7, 0xc0, 0xa2 } } }, IID_Fbk[] = { { 0xefa008f9, 0xf7a1, 0x48bf, { 0xb0, 0x5c, 0xf2, 0x24, 0x71, 0x3c, 0xc0, 0xff } } }, IID_Stm[] = { { 0x6d4865fe, 0x0ab8, 0x4d91, { 0x8f, 0x62, 0x5d, 0xd6, 0xbe, 0x34, 0xa3, 0xe0 } } };
+static const Guid IID_Fac[] = { { 0xb859ee5a, 0xd838, 0x4b5b, { 0xa2, 0xe8, 0x1a, 0xdc, 0x7d, 0x93, 0xdb, 0x48 } }, { 0x30572f99, 0xdac6, 0x41db, { 0xa1, 0x6e, 0x04, 0x86, 0x30, 0x7e, 0x60, 0x6a } }, { 0x0439fc60, 0xca44, 0x4994, { 0x8d, 0xee, 0x3a, 0x9a, 0xf7, 0xb7, 0x32, 0xec } }, { 0x9a1b41c3, 0xd3bb, 0x466a, { 0x87, 0xfc, 0xfe, 0x67, 0x55, 0x6a, 0x3b, 0x65 } }, { 0x4b0b5bd3, 0x0797, 0x4549, { 0x8a, 0xc5, 0xfe, 0x91, 0x5c, 0xc5, 0x38, 0x56 } }, { 0x958db99a, 0xbe2a, 0x4f09, { 0xaf, 0x7d, 0x65, 0x18, 0x98, 0x03, 0xd1, 0xd3 } }, { 0xf3744d80, 0x21f7, 0x42eb, { 0xb3, 0x5d, 0x99, 0x5b, 0xc7, 0x2f, 0xc2, 0x23 } }, { 0x35d0e0b3, 0x9076, 0x4d2e, { 0xa0, 0x16, 0xa9, 0x1b, 0x56, 0x8a, 0x06, 0xb4 } } }, IID_Col[] = { { 0xa84cee02, 0x3eea, 0x4eee, { 0xa8, 0x27, 0x87, 0xc1, 0xa0, 0x2a, 0x0f, 0xcc } }, { 0x53585141, 0xd9f8, 0x4095, { 0x83, 0x21, 0xd7, 0x3c, 0xf6, 0xbd, 0x11, 0x6c } }, { 0x514039c6, 0x4617, 0x4064, { 0xbf, 0x8b, 0x92, 0xea, 0x83, 0xe5, 0x06, 0xe0 } }, { 0xa4d055a6, 0xf9e3, 0x4e25, { 0x93, 0xb7, 0x9e, 0x30, 0x9f, 0x3a, 0xf8, 0xe9 } } }, IID_Fam[] = { { 0xda20d8ef, 0x812a, 0x4c43, { 0x98, 0x02, 0x62, 0xec, 0x4a, 0xbd, 0x7a, 0xdd } }, { 0x1a0d8438, 0x1d97, 0x4ec1, { 0xae, 0xf9, 0xa2, 0xfb, 0x86, 0xed, 0x6a, 0xcb } }, { 0xda20d8ef, 0x812a, 0x4c43, { 0x98, 0x02, 0x62, 0xec, 0x4a, 0xbd, 0x7a, 0xdf } }, { 0x3ed49e77, 0xa398, 0x4261, { 0xb9, 0xcf, 0xc1, 0x26, 0xc2, 0x13, 0x1e, 0xf3 } } }, IID_Fnt[] = { { 0xacd16696, 0x8c14, 0x4f5d, { 0x87, 0x7e, 0xfe, 0x3f, 0xc1, 0xd3, 0x27, 0x37 } }, { 0xacd16696, 0x8c14, 0x4f5d, { 0x87, 0x7e, 0xfe, 0x3f, 0xc1, 0xd3, 0x27, 0x38 } }, { 0x29748ed6, 0x8c9c, 0x4a6a, { 0xbe, 0x0b, 0xd9, 0x12, 0xe8, 0x53, 0x89, 0x44 } } },
+    IID_Face[] = { { 0x5f49804d, 0x7024, 0x4d43, { 0xbf, 0xa9, 0xd2, 0x59, 0x84, 0xf5, 0x38, 0x49 } }, { 0xa71efdb4, 0x9fdb, 0x4838, { 0xad, 0x90, 0xcf, 0xc3, 0xbe, 0x8c, 0x3d, 0xaf } }, { 0xd8b768ff, 0x64bc, 0x4e66, { 0x98, 0x2b, 0xec, 0x8e, 0x87, 0xf6, 0x93, 0xf7 } }, { 0xd37d7598, 0x09be, 0x4222, { 0xa2, 0x36, 0x20, 0x81, 0x34, 0x1c, 0xc1, 0xf2 } }, { 0x27f2a904, 0x4eb8, 0x441d, { 0x96, 0x78, 0x05, 0x63, 0xf5, 0x3e, 0x3e, 0x2f } }, { 0x98eff3a5, 0xb667, 0x479a, { 0xb1, 0x45, 0xe2, 0xfa, 0x5b, 0x9f, 0xdc, 0x29 } }, { 0xc4b1fe1b, 0x6e84, 0x47d5, { 0xb5, 0x4c, 0xa5, 0x97, 0x98, 0x1b, 0x06, 0xad } } }, IID_Fmt[] = { { 0x9c906818, 0x31d7, 0x4fd3, { 0xa1, 0x51, 0x7c, 0x5e, 0x22, 0x5d, 0xb5, 0x5a } }, { 0x5f174b49, 0x0d8b, 0x4cfb, { 0x8b, 0xca, 0xf1, 0xcc, 0xe9, 0xd0, 0x6c, 0x67 } }, { 0xf67e0edd, 0x9e3d, 0x4ecc, { 0x8c, 0x32, 0x41, 0x83, 0x25, 0x3d, 0xfe, 0x70 } }, { 0x6d3b5641, 0xe550, 0x430d, { 0xa8, 0x5b, 0xb7, 0xbf, 0x48, 0xa9, 0x34, 0x27 } } }, IID_Lay[] = { { 0x53737037, 0x6d14, 0x410b, { 0x9b, 0xfe, 0x0b, 0x18, 0x2b, 0xb7, 0x09, 0x61 } }, { 0x9064d822, 0x80a7, 0x465c, { 0xa9, 0x86, 0xdf, 0x65, 0xf7, 0x8b, 0x8f, 0xeb } }, { 0x1093c18f, 0x8d5e, 0x43f0, { 0xb0, 0x64, 0x09, 0x17, 0x31, 0x1b, 0x52, 0x5e } }, { 0x9c906818, 0x31d7, 0x4fd3, { 0xa1, 0x51, 0x7c, 0x5e, 0x22, 0x5d, 0xb5, 0x5a } }, { 0x07ddcd52, 0x020e, 0x4de8, { 0xac, 0x33, 0x6c, 0x95, 0x3d, 0x83, 0xf9, 0x2d } }, { 0x05a9bf42, 0x223f, 0x4441, { 0xb5, 0xfb, 0x82, 0x63, 0x68, 0x5f, 0x55, 0xe9 } } }, IID_Ana[] = { { 0xb7e6163e, 0x7f46, 0x43b4, { 0x84, 0xb3, 0xe4, 0xe6, 0x24, 0x9c, 0x36, 0x5d } }, { 0x80dad800, 0xe21f, 0x4e83, { 0x96, 0xce, 0xbf, 0xcc, 0xe5, 0x00, 0xdb, 0x7c } } },
+    IID_Gdi[] = { { 0x1edd9491, 0x9853, 0x4299, { 0x89, 0x8f, 0x64, 0x32, 0x98, 0x3b, 0x6f, 0x3a } }, { 0x4556be70, 0x3abd, 0x4f70, { 0x90, 0xbe, 0x42, 0x17, 0x80, 0xa6, 0xf5, 0x15 } } }, IID_Brt[] = { { 0x5e5a32a3, 0x8dff, 0x4773, { 0x9f, 0xf6, 0x06, 0x96, 0xea, 0xb7, 0x72, 0x67 } }, { 0x791e8298, 0x3ef3, 0x4230, { 0x98, 0x80, 0xc9, 0xbd, 0xec, 0xc4, 0x20, 0x64 } } }, IID_Gra[] = { { 0x7d97dbf7, 0xe085, 0x42d4, { 0x81, 0xe3, 0x6a, 0x88, 0x3b, 0xde, 0xd1, 0x18 } } }, IID_Par[] = { { 0x2f0da53a, 0x2add, 0x47cd, { 0x82, 0xee, 0xd9, 0xec, 0x34, 0x68, 0x8e, 0x75 } }, { 0x94413cf4, 0xa6fc, 0x4248, { 0x8b, 0x50, 0x66, 0x74, 0x34, 0x8f, 0xca, 0xd3 } }, { 0xf9d711c3, 0x9777, 0x40ae, { 0x87, 0xe8, 0x3e, 0x5a, 0xf9, 0xbf, 0x09, 0x48 } }, { 0xb7924baa, 0x391b, 0x412a, { 0x8c, 0x5c, 0xe4, 0x4c, 0xc2, 0xd8, 0x67, 0xdc } } }, IID_Str[] = { { 0x08256209, 0x099a, 0x4b34, { 0xb8, 0x6d, 0xc2, 0x2b, 0x11, 0x0e, 0x77, 0x71 } } },
+    IID_Typ[] = { { 0x55f1112b, 0x1dc2, 0x4b3c, { 0x95, 0x41, 0xf4, 0x68, 0x94, 0xed, 0x85, 0xb6 } } }, IID_Num[] = { { 0x14885cc9, 0xbab0, 0x4f90, { 0xb6, 0xed, 0x5c, 0x36, 0x6a, 0x2c, 0xd0, 0x3d } } }, IID_Inl[] = { { 0x8339fde3, 0x106f, 0x47ab, { 0x83, 0x73, 0x1c, 0x62, 0x95, 0xeb, 0x10, 0xb3 } } }, IID_Fil[] = { { 0x739d886a, 0xcef5, 0x47dc, { 0x87, 0x69, 0x1a, 0x8b, 0x41, 0xbe, 0xbb, 0xb0 } } }, IID_Ldr[] = { { 0x727cad4e, 0xd6af, 0x4c9e, { 0x8a, 0x08, 0xd6, 0x95, 0xb1, 0x1c, 0xaa, 0x49 } }, { 0xb2d9f3ec, 0xc9fe, 0x4a11, { 0xa2, 0xec, 0xd8, 0x62, 0x08, 0xf7, 0xc0, 0xa2 } } }, IID_Fbk[] = { { 0xefa008f9, 0xf7a1, 0x48bf, { 0xb0, 0x5c, 0xf2, 0x24, 0x71, 0x3c, 0xc0, 0xff } }, { 0x2397599d, 0xdd0d, 0x4681, { 0xbd, 0x6a, 0xf4, 0xf3, 0x1e, 0xaa, 0xde, 0x77 } } }, IID_Stm[] = { { 0x6d4865fe, 0x0ab8, 0x4d91, { 0x8f, 0x62, 0x5d, 0xd6, 0xbe, 0x34, 0xa3, 0xe0 } } };
 
 typedef struct { u32 pos, len; } TRange;
-typedef struct { VFont v; int weight, sim; bool italic; } Fnt;       // sim: 1 làm đậm, 2 làm nghiêng
+typedef struct { VFont v; int weight, sim; bool italic; void *file; } Fnt; // sim: 1 làm đậm, 2 làm nghiêng; file: tệp của phông riêng, NULL nếu là phông hệ thống
 typedef struct { u16 name[64]; Fnt *f; int n; bool subst; } Family;
 typedef struct { Ob o; Family *fam; int n; bool own; } Coll;
 typedef struct { Ob o; Coll *c; Family *f; Fnt *list; int n; } FamO; // list khác NULL: kết quả của GetMatchingFonts
 typedef struct { Ob o; Coll *c; Family *f; Fnt d; } FontO;
-typedef struct { Ob o; VFont v; int sim; void *file; } FaceO;
+typedef struct { Ob o; VFont v; int sim; void *file; u16 fam[64]; int weight; bool italic; } FaceO; // fam rỗng: mặt phông tạo thẳng từ tệp
 typedef struct { Ob o; void *loader; u8 *key; u32 key_n; u8 *data; size_t n; bool tried; } FileO;
 typedef struct { Ob o; int n; u16 *s; } Strings;                     // chỉ một ngôn ngữ: en-us
+
+// Phần DirectWrite 3 (nt_dwrite3.inc) mà các bảng hàm dưới đây cần.
+static u64 fnt_CreateFontFace(Cpu *), fnt_GetPanose(Cpu *), fnt_GetUnicodeRanges(Cpu *), fnt_Equals(Cpu *), fnt_GetFontFaceReference(Cpu *), fnt_HasCharacter3(Cpu *), fnt_GetLocality(Cpu *);
+static u64 fam_GetFontLocality(Cpu *), fam_GetFontFaceReference(Cpu *), fam_GetMatchingFontsAxes(Cpu *), fam_GetFontSet(Cpu *);
+static u64 col_GetFontSet(Cpu *), col_GetMatchingFonts(Cpu *), col_GetFontFamilyModel(Cpu *), col_GetExpirationEvent(Cpu *);
+static u64 face_GetFontFaceReference(Cpu *), face_GetPanose(Cpu *), face_GetWeight(Cpu *), face_GetStretch(Cpu *), face_GetStyle(Cpu *), face_GetFamilyNames(Cpu *), face_GetFaceNames(Cpu *), face_GetInformationalStrings(Cpu *), face_HasCharacter(Cpu *), face_IsLocal(Cpu *), face_AreLocal(Cpu *), face_GetGlyphImageFormatsAt(Cpu *), face_GetGlyphImageFormats(Cpu *), face_GetGlyphImageData(Cpu *), face_ReleaseGlyphImageData(Cpu *), face_GetFontAxisValueCount(Cpu *), face_GetFontAxisValues(Cpu *), face_HasVariations(Cpu *), face_GetFontResource(Cpu *), face_Equals(Cpu *), face_GetFamilyNamesModel(Cpu *), face_GetFaceNamesModel(Cpu *);
+static u64 fmt_SetLineSpacing2(Cpu *), fmt_GetLineSpacing2(Cpu *), fmt_SetFontAxisValues(Cpu *), fmt_GetFontAxisValueCount(Cpu *), fmt_GetFontAxisValues(Cpu *), fmt_GetAutomaticFontAxes(Cpu *), fmt_SetAutomaticFontAxes(Cpu *);
+static u64 lay_InvalidateLayout(Cpu *), lay_GetLineMetrics3(Cpu *), lay_SetFontAxisValues(Cpu *), lay_GetFontAxisValueCount(Cpu *), lay_GetFontAxisValues(Cpu *);
+static u64 gdi_CreateFontFromLOGFONT1(Cpu *), gdi_GetFontSignatureFace(Cpu *), gdi_GetFontSignature(Cpu *), gdi_GetMatchingFontsByLOGFONT(Cpu *);
+static FamO *list_near(Coll *c, Family *f, int weight, int style);
 
 static size_t u16len(const u16 *s) { size_t n = 0; while (s && s[n]) n++; return n; }
 static u16 *u16dup(const u16 *s, size_t n) { u16 *o = malloc((n + 1) * 2); if (o) { memcpy(o, s, n * 2); o[n] = 0; } return o; }
@@ -180,11 +191,12 @@ M(face, GetGdiCompatibleMetrics) { if (!P(i16, 4)) return E_INVALIDARG; metrics_
 M(face, IDWriteFontFace1_GetGdiCompatibleMetrics) { if (!P(i16, 4)) return E_INVALIDARG; metrics_of(&P(FaceO, 0)->v, P(i16, 4), true); return 0; }
 M(face, GetGdiCompatibleGlyphMetrics) { FaceO *f = P(FaceO, 0); const float px = argf(c, 1) * argf(c, 2), k = px / (float)f->v.upem; if (!arg(c, 5) || !arg(c, 7) || px <= 0) return E_INVALIDARG; glyph_metrics(f, P(u16, 5), U32(6), P(i32, 7)); for (u32 i = 0; i < U32(6); i++) { i32 *o = P(i32, 7) + i * 7; const i32 a = (i32)lroundf(roundf((float)o[1] * k) / k); o[2] += a - o[1]; o[1] = a; } return 0; }
 M(face, GetCaretMetrics) { i16 *o = P(i16, 1); if (o) { const bool it = P(FaceO, 0)->sim & 2 || P(FaceO, 0)->v.italic; o[0] = it ? 5 : 1; o[1] = it ? 1 : 0; o[2] = 0; } return 0; }
-M(face, GetUnicodeRanges) { // (chỗ, ra {đầu, cuối}, số thật)
-    FaceO *f = P(FaceO, 0); u32 n = 0, from = 0; bool in = false; if (!P(u32, 3)) return E_INVALIDARG;
-    for (u32 ch = 1; ch <= 0x10000; ch++) { const bool h = ch < 0x10000 && vfont_gid(f->v.face, ch); if (h && !in) from = ch; if (!h && in) { if (n < U32(1) && P(u32, 2)) P(u32, 2)[n * 2] = from, P(u32, 2)[n * 2 + 1] = ch - 1; n++; } in = h; }
-    *P(u32, 3) = n; return n > U32(1) ? SMALLBUF : 0;
+static u32 uni_ranges(void *face, u32 cap, u32 *o, u32 *real) { // (chỗ, ra {đầu, cuối}, số thật)
+    u32 n = 0, from = 0; bool in = false; if (!real) return E_INVALIDARG;
+    for (u32 ch = 1; ch <= 0x10000; ch++) { const bool h = ch < 0x10000 && vfont_gid(face, ch); if (h && !in) from = ch; if (!h && in) { if (n < cap && o) o[n * 2] = from, o[n * 2 + 1] = ch - 1; n++; } in = h; }
+    *real = n; return n > cap ? SMALLBUF : 0;
 }
+M(face, GetUnicodeRanges) { return uni_ranges(P(FaceO, 0)->v.face, U32(1), P(u32, 2), P(u32, 3)); }
 M(face, IsMonospacedFont) { return P(FaceO, 0)->v.fixed; }
 M(face, GetDesignGlyphAdvances) { FaceO *f = P(FaceO, 0); for (u32 i = 0; i < U32(1); i++) P(i32, 3)[i] = (i32)lroundf(face_adv(f, P(u16, 2)[i])); return 0; }
 M(face, GetGdiCompatibleGlyphAdvances) { FaceO *f = P(FaceO, 0); const float k = argf(c, 1) * argf(c, 2) / (float)f->v.upem; if (k <= 0) return E_INVALIDARG; for (u32 i = 0; i < U32(6); i++) P(i32, 8)[i] = (i32)lroundf(roundf(face_adv(f, P(u16, 7)[i]) * k) / k); return 0; }
@@ -202,8 +214,10 @@ static const ApiFn vt_face[] = { o_QueryInterface, o_AddRef, o_Release, face_Get
     face_TryGetFontTable, face_ReleaseFontTable, face_GetGlyphRunOutline, face_GetRecommendedRenderingMode, face_GetGdiCompatibleMetrics, face_GetGdiCompatibleGlyphMetrics, face_IDWriteFontFace1_GetMetrics, 
     face_IDWriteFontFace1_GetGdiCompatibleMetrics, face_GetCaretMetrics, face_GetUnicodeRanges, face_IsMonospacedFont, face_GetDesignGlyphAdvances, face_GetGdiCompatibleGlyphAdvances, face_GetKerningPairAdjustments, 
     face_HasKerningPairs, face_IDWriteFontFace1_GetRecommendedRenderingMode, face_GetVerticalGlyphVariants, face_HasVerticalGlyphVariants, face_IsColorFont, face_GetColorPaletteCount, face_GetPaletteEntryCount, 
-    face_GetPaletteEntries, face_IDWriteFontFace2_GetRecommendedRenderingMode };
-static FaceO *face_new(const VFont *v, int sim, void *file) { FaceO *f = ob_new(sizeof *f, VT(face, "IDWriteFontFace"), IID_Face, 3, face_fin); if (f) f->v = *v, f->sim = sim, f->file = com_addref(file); return f; }
+    face_GetPaletteEntries, face_IDWriteFontFace2_GetRecommendedRenderingMode, face_GetFontFaceReference, face_GetPanose, face_GetWeight, face_GetStretch, face_GetStyle, face_GetFamilyNames, face_GetFaceNames, face_GetInformationalStrings, 
+    face_HasCharacter, face_IDWriteFontFace2_GetRecommendedRenderingMode, face_IsLocal, face_IsLocal, face_AreLocal, face_AreLocal, face_GetGlyphImageFormatsAt, face_GetGlyphImageFormats, face_GetGlyphImageData, face_ReleaseGlyphImageData, 
+    face_GetFontAxisValueCount, face_GetFontAxisValues, face_HasVariations, face_GetFontResource, face_Equals, face_GetFamilyNamesModel, face_GetFaceNamesModel };
+static FaceO *face_new(const VFont *v, int sim, void *file) { FaceO *f = ob_new(sizeof *f, VT(face, "IDWriteFontFace"), IID_Face, LEN(IID_Face), face_fin); if (f) f->v = *v, f->sim = sim, f->file = com_addref(file); return f; }
 static bool face_mine(void *p) { return p && *(u64 *)p == VT(face, "IDWriteFontFace"); }
 // Cho nt_d2d.c: nét viền của một dải chữ, gốc (0, 0), y xuống. false nếu mặt phông không phải của engine.
 bool dwrite_run_outline(const void *run, void (*put)(void *, const float *, int), void *who);
@@ -234,32 +248,30 @@ M(fnt, GetSimulations) { return (u32)P(FontO, 0)->d.sim; }
 M(fnt, GetMetrics) { if (P(i16, 1)) metrics_of(&P(FontO, 0)->d.v, P(i16, 1), false); return 0; }
 M(fnt, IDWriteFont1_GetMetrics) { if (P(i16, 1)) metrics_of(&P(FontO, 0)->d.v, P(i16, 1), true); return 0; }
 M(fnt, HasCharacter) { if (!P(u32, 2)) return E_INVALIDARG; *P(u32, 2) = vfont_gid(P(FontO, 0)->d.v.face, U32(1)) != 0; return 0; }
-M(fnt, CreateFontFace) { OUT(1); const Fnt *d = &P(FontO, 0)->d; GIVE(face_new(&d->v, d->sim, NULL)); }
-M(fnt, GetPanose) { if (P(void, 1)) memset(P(void, 1), 0, 10); return 0; }
 M(fnt, IsMonospacedFont) { return P(FontO, 0)->d.v.fixed; }
 M(fnt, IsColorFont) { return 0; }
 static const ApiFn vt_fnt[] = { o_QueryInterface, o_AddRef, o_Release, fnt_GetFontFamily, fnt_GetWeight, fnt_GetStretch, fnt_GetStyle, fnt_IsSymbolFont, fnt_GetFaceNames, fnt_GetInformationalStrings, fnt_GetSimulations, fnt_GetMetrics, fnt_HasCharacter, 
-    fnt_CreateFontFace, fnt_IDWriteFont1_GetMetrics, fnt_GetPanose, NULL, fnt_IsMonospacedFont, fnt_IsColorFont };
-static FontO *font_new(Coll *c, Family *f, const Fnt *d) { FontO *o = ob_new(sizeof *o, VT(fnt, "IDWriteFont"), IID_Fnt, 3, font_fin); if (o) o->c = ob_keep(c), o->f = f, o->d = *d; return o; }
+    fnt_CreateFontFace, fnt_IDWriteFont1_GetMetrics, fnt_GetPanose, fnt_GetUnicodeRanges, fnt_IsMonospacedFont, fnt_IsColorFont, fnt_CreateFontFace, fnt_Equals, fnt_GetFontFaceReference, fnt_HasCharacter3, fnt_GetLocality };
+static FontO *font_new(Coll *c, Family *f, const Fnt *d) { FontO *o = ob_new(sizeof *o, VT(fnt, "IDWriteFont"), IID_Fnt, LEN(IID_Fnt), font_fin); if (o) o->c = ob_keep(c), o->f = f, o->d = *d; return o; }
 static void famo_fin(void *p) { ob_put(((FamO *)p)->c); free(((FamO *)p)->list); }
 M(fam, GetFontCollection) { OUT(1); *out = ob_keep(P(FamO, 0)->c); return 0; }
 M(fam, GetFontCount) { const FamO *f = P(FamO, 0); return (u32)(f->list ? f->n : f->f->n); }
 M(fam, GetFont) { OUT(2); FamO *f = P(FamO, 0); if (U32(1) >= (u32)(f->list ? f->n : f->f->n)) return E_INVALIDARG; GIVE(font_new(f->c, f->f, &(f->list ? f->list : f->f->f)[U32(1)])); }
 M(fam, GetFamilyNames) { OUT(1); GIVE(str_new(P(FamO, 0)->f->name)); }
 M(fam, GetFirstMatchingFont) { OUT(4); FamO *f = P(FamO, 0); const Fnt d = fam_match(f->f, I32(1), I32(3)); GIVE(font_new(f->c, f->f, &d)); }
-M(fam, GetMatchingFonts) { OUT(4); FamO *f = P(FamO, 0), *o = famo_new(f->c, f->f); if (!o) return E_OUTOFMEMORY; if ((o->list = malloc((size_t)f->f->n * sizeof(Fnt)))) { memcpy(o->list, f->f->f, (size_t)f->f->n * sizeof(Fnt)); o->n = f->f->n; const Fnt d = fam_match(f->f, I32(1), I32(3)); for (int i = 0; i < o->n; i++) if (o->list[i].v.face == d.v.face && o->list[i].weight == d.weight && i) { const Fnt t = o->list[0]; o->list[0] = o->list[i]; o->list[i] = t; } } *out = o; return 0; }
-static const ApiFn vt_fam[] = { o_QueryInterface, o_AddRef, o_Release, fam_GetFontCollection, fam_GetFontCount, fam_GetFont, fam_GetFamilyNames, fam_GetFirstMatchingFont, fam_GetMatchingFonts };
-static FamO *famo_new(Coll *c, Family *f) { FamO *o = ob_new(sizeof *o, VT(fam, "IDWriteFontFamily"), IID_Fam, 2, famo_fin); if (o) o->c = ob_keep(c), o->f = f; return o; }
-static void col_fin(void *p) { Coll *c = p; if (c->own) { for (int i = 0; i < c->n; i++) free(c->fam[i].f); free(c->fam); } }
+M(fam, GetMatchingFonts) { OUT(4); FamO *f = P(FamO, 0); GIVE(list_near(f->c, f->f, I32(1), I32(3))); }
+static const ApiFn vt_fam[] = { o_QueryInterface, o_AddRef, o_Release, fam_GetFontCollection, fam_GetFontCount, fam_GetFont, fam_GetFamilyNames, fam_GetFirstMatchingFont, fam_GetMatchingFonts, fam_GetFontLocality, fam_GetFont, fam_GetFontFaceReference, fam_GetMatchingFontsAxes, fam_GetFontSet };
+static FamO *famo_new(Coll *c, Family *f) { FamO *o = ob_new(sizeof *o, VT(fam, "IDWriteFontFamily"), IID_Fam, LEN(IID_Fam), famo_fin); if (o) o->c = ob_keep(c), o->f = f; return o; }
+static void col_fin(void *p) { Coll *c = p; if (c->own) { for (int i = 0; i < c->n; i++) { for (int j = 0; j < c->fam[i].n; j++) com_release(c->fam[i].f[j].file); free(c->fam[i].f); } free(c->fam); } }
 M(col, GetFontFamilyCount) { return (u32)P(Coll, 0)->n; }
 M(col, GetFontFamily) { OUT(2); Coll *k = P(Coll, 0); if (U32(1) >= (u32)k->n) return E_FAIL; GIVE(famo_new(k, &k->fam[U32(1)])); }
 M(col, FindFamilyName) { Coll *k = P(Coll, 0); if (!arg(c, 1) || !P(u32, 2) || !P(u32, 3)) return E_INVALIDARG; Family *f = coll_find(k, P(u16, 1)); *P(u32, 2) = f ? (u32)(f - k->fam) : ~0u; *P(u32, 3) = f != NULL; return 0; }
 M(col, GetFontFromFontFace) { OUT(2); Coll *k = P(Coll, 0); const FaceO *f = P(FaceO, 1); if (!face_mine(P(void, 1))) return E_INVALIDARG; for (int pass = 0; pass < 2; pass++) for (int i = 0; i < k->n; i++) for (int j = 0; j < k->fam[i].n; j++) if (k->fam[i].f[j].v.face == f->v.face && k->fam[i].f[j].sim == f->sim && k->fam[i].f[j].v.asc == f->v.asc) GIVE(font_new(k, &k->fam[i], &k->fam[i].f[j])); return DW_NOFONT; }
-static const ApiFn vt_col[] = { o_QueryInterface, o_AddRef, o_Release, col_GetFontFamilyCount, col_GetFontFamily, col_FindFamilyName, col_GetFontFromFontFace };
-static Coll *coll_sys(void) { static Coll *one; static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; pthread_once(&sys_once, sys_make); pthread_mutex_lock(&mu); if (!one && (one = ob_new(sizeof *one, VT(col, "IDWriteFontCollection"), IID_Col, 1, NULL))) one->fam = sys_fam, one->n = sys_n; Coll *r = ob_keep(one); pthread_mutex_unlock(&mu); return r; }
+static const ApiFn vt_col[] = { o_QueryInterface, o_AddRef, o_Release, col_GetFontFamilyCount, col_GetFontFamily, col_FindFamilyName, col_GetFontFromFontFace, col_GetFontSet, col_GetFontFamily, col_GetFontFamily, col_GetMatchingFonts, col_GetFontFamilyModel, col_GetFontSet, col_GetExpirationEvent };
+static Coll *coll_sys(void) { static Coll *one; static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; pthread_once(&sys_once, sys_make); pthread_mutex_lock(&mu); if (!one && (one = ob_new(sizeof *one, VT(col, "IDWriteFontCollection"), IID_Col, LEN(IID_Col), NULL))) one->fam = sys_fam, one->n = sys_n; Coll *r = ob_keep(one); pthread_mutex_unlock(&mu); return r; }
 
 // ==== khuôn chữ ====
-typedef struct { u16 name[64], locale[32]; Coll *coll; int weight, style, stretch; float size, tab; u32 align, para, wrap, read, flow, trim[4], ls; float lsp, lbase; void *sign; u32 vert, lastwrap, optical; } Fm; // trim: kiểu, ký tự ngăn, số ngăn
+typedef struct { u16 name[64], locale[32]; Coll *coll; int weight, style, stretch; float size, tab; u32 align, para, wrap, read, flow, trim[4], ls; float lsp, lbase; void *sign; u32 vert, lastwrap, optical, lgap, autoax; float llead; } Fm; // trim: kiểu, ký tự ngăn, số ngăn
 typedef struct { Ob o; Fm f; } FmtO;
 typedef struct Attr { u16 name[64], locale[32]; void *coll; int weight, style, stretch; float size, lead, trail, minadv; bool under, strike, kern; void *effect, *inl, *typo; FaceO *face; } Attr;
 typedef struct { u32 pos, g, attr; u16 len, gn; float w; FaceO *face; float em; bool wrap, space, nl, soft, tab; void *inl; } Cl; // một cụm: các ký tự đi liền nhau, vẽ bằng gn hình chữ kể từ g
@@ -292,7 +304,8 @@ M(fmt, GetFontFallback) { if (P(void *, 1)) *P(void *, 1) = NULL; return 0; }
 static const ApiFn vt_fmt[] = { o_QueryInterface, o_AddRef, o_Release, fmt_SetTextAlignment, fmt_SetParagraphAlignment, fmt_SetWordWrapping, fmt_SetReadingDirection, fmt_SetFlowDirection, fmt_SetIncrementalTabStop, fmt_SetTrimming, fmt_SetLineSpacing, 
     fmt_GetTextAlignment, fmt_GetParagraphAlignment, fmt_GetWordWrapping, fmt_GetReadingDirection, fmt_GetFlowDirection, fmt_GetIncrementalTabStop, fmt_GetTrimming, fmt_GetLineSpacing, fmt_GetFontCollection, 
     fmt_GetFontFamilyNameLength, fmt_GetFontFamilyName, fmt_GetFontWeight, fmt_GetFontStyle, fmt_GetFontStretch, fmt_GetFontSize, fmt_GetLocaleNameLength, fmt_GetLocaleName, fmt_SetVerticalGlyphOrientation, 
-    fmt_GetVerticalGlyphOrientation, fmt_SetLastLineWrapping, fmt_GetLastLineWrapping, fmt_SetOpticalAlignment, fmt_GetOpticalAlignment, fmt_SetFontFallback, fmt_GetFontFallback };
+    fmt_GetVerticalGlyphOrientation, fmt_SetLastLineWrapping, fmt_GetLastLineWrapping, fmt_SetOpticalAlignment, fmt_GetOpticalAlignment, fmt_SetFontFallback, fmt_GetFontFallback, 
+    fmt_SetLineSpacing2, fmt_GetLineSpacing2, fmt_SetFontAxisValues, fmt_GetFontAxisValueCount, fmt_GetFontAxisValues, fmt_GetAutomaticFontAxes, fmt_SetAutomaticFontAxes };
 static void fm_done(Fm *f) { ob_put(f->coll); com_release(f->sign); }
 static void fmt_fin(void *p) { fm_done(&((FmtO *)p)->f); }
 
@@ -498,10 +511,11 @@ static const ApiFn vt_lay[] = { o_QueryInterface, o_AddRef, o_Release, fmt_SetTe
     lay_IDWriteTextLayout_GetFontWeight, lay_IDWriteTextLayout_GetFontStyle, lay_IDWriteTextLayout_GetFontStretch, lay_IDWriteTextLayout_GetFontSize, lay_GetUnderline, lay_GetStrikethrough, lay_GetDrawingEffect, 
     lay_GetInlineObject, lay_GetTypography, lay_IDWriteTextLayout_GetLocaleNameLength, lay_IDWriteTextLayout_GetLocaleName, lay_Draw, lay_GetLineMetrics, lay_GetMetrics, lay_GetOverhangMetrics, lay_GetClusterMetrics, 
     lay_DetermineMinWidth, lay_HitTestPoint, lay_HitTestTextPosition, lay_HitTestTextRange, lay_SetPairKerning, lay_GetPairKerning, lay_SetCharacterSpacing, lay_GetCharacterSpacing, lay_IDWriteTextLayout2_GetMetrics, 
-    fmt_SetVerticalGlyphOrientation, fmt_GetVerticalGlyphOrientation, fmt_SetLastLineWrapping, fmt_GetLastLineWrapping, fmt_SetOpticalAlignment, fmt_GetOpticalAlignment, fmt_SetFontFallback, fmt_GetFontFallback };
+    fmt_SetVerticalGlyphOrientation, fmt_GetVerticalGlyphOrientation, fmt_SetLastLineWrapping, fmt_GetLastLineWrapping, fmt_SetOpticalAlignment, fmt_GetOpticalAlignment, fmt_SetFontFallback, fmt_GetFontFallback, 
+    lay_InvalidateLayout, fmt_SetLineSpacing2, fmt_GetLineSpacing2, lay_GetLineMetrics3, lay_SetFontAxisValues, lay_GetFontAxisValueCount, lay_GetFontAxisValues, fmt_GetAutomaticFontAxes, fmt_SetAutomaticFontAxes };
 static Lay *lay_new(const u16 *s, u32 n, void *fmt, float w, float h) {
     Ob *fo = fmt; if (!fo || (fo->ids != IID_Fmt && fo->ids != IID_Lay)) return NULL;
-    Lay *l = ob_new(sizeof *l, VT(lay, "IDWriteTextLayout"), IID_Lay, 4, lay_fin); if (!l) return NULL;
+    Lay *l = ob_new(sizeof *l, VT(lay, "IDWriteTextLayout"), IID_Lay, LEN(IID_Lay), lay_fin); if (!l) return NULL;
     l->f = fo->ids == IID_Fmt ? ((FmtO *)fo)->f : ((Lay *)fo)->f; ob_keep(l->f.coll); com_addref(l->f.sign); l->n = n; l->mw = w; l->mh = h;
     l->text = u16dup(s ? s : u"", s ? n : 0); l->at = calloc(n + 1ull, 4); l->attr = calloc(1, sizeof(Attr)); if (!l->text || !l->at || !l->attr) { ob_put(l); return NULL; }
     Attr *a = l->attr; l->attr_n = 1; memcpy(a->name, l->f.name, sizeof a->name); memcpy(a->locale, l->f.locale, sizeof a->locale); a->coll = ob_keep(l->f.coll); a->weight = l->f.weight; a->style = l->f.style; a->stretch = l->f.stretch; a->size = l->f.size;
@@ -620,7 +634,7 @@ M(gdi, ConvertFontToLOGFONT) { const FontO *f = P(FontO, 1); if (!f || !P(LogF, 
 M(gdi, ConvertFontFaceToLOGFONT) { const FaceO *f = P(FaceO, 1); if (!face_mine(P(void, 1)) || !P(LogF, 2)) return E_INVALIDARG; to_logfont(P(LogF, 2), f->v.family, f->sim & 1 ? 700 : f->v.weight, f->sim & 2 || f->v.italic); return 0; }
 M(gdi, CreateFontFaceFromHdc) { OUT(2); LogF l = { 0 }; const u64 h = gdi("GetCurrentObject", 2, arg(c, 1), (u64)6); VFont v; if (!h || !gdi("GetObjectW", 3, h, (u64)sizeof l, (u64)&l) || !vfont_find(l.face, l.weight, l.it, false, &v)) return E_FAIL; GIVE(face_new(&v, (l.weight >= 600 && v.weight < 550 ? 1 : 0) | (l.it && !v.italic ? 2 : 0), NULL)); }
 M(gdi, CreateBitmapRenderTarget) { OUT(4); if (U32(2) > 32767 || U32(3) > 32767) return E_INVALIDARG; BrtO *b = ob_new(sizeof *b, VT(brt, "IDWriteBitmapRenderTarget"), IID_Brt, 2, brt_fin); if (!b) return E_OUTOFMEMORY; b->ppd = 1; b->m[0] = b->m[3] = 1; if (!brt_make(b, I32(2), I32(3))) { ob_put(b); return E_OUTOFMEMORY; } *out = b; return 0; }
-static const ApiFn vt_gdi[] = { o_QueryInterface, o_AddRef, o_Release, gdi_CreateFontFromLOGFONT, gdi_ConvertFontToLOGFONT, gdi_ConvertFontFaceToLOGFONT, gdi_CreateFontFaceFromHdc, gdi_CreateBitmapRenderTarget };
+static const ApiFn vt_gdi[] = { o_QueryInterface, o_AddRef, o_Release, gdi_CreateFontFromLOGFONT, gdi_ConvertFontToLOGFONT, gdi_ConvertFontFaceToLOGFONT, gdi_CreateFontFaceFromHdc, gdi_CreateBitmapRenderTarget, gdi_CreateFontFromLOGFONT1, gdi_GetFontSignatureFace, gdi_GetFontSignature, gdi_GetMatchingFontsByLOGFONT };
 
 // ==== tham số vẽ ====
 typedef struct { Ob o; float gamma, con, ct, gcon; u32 geo, mode, fit; } ParO;
@@ -628,22 +642,25 @@ M(par, GetGamma) { return retf(c, P(ParO, 0)->gamma); }
 M(par, GetEnhancedContrast) { return retf(c, P(ParO, 0)->con); }
 M(par, GetClearTypeLevel) { return retf(c, P(ParO, 0)->ct); }
 M(par, GetPixelGeometry) { return P(ParO, 0)->geo; }
-M(par, GetRenderingMode) { return P(ParO, 0)->mode; }
+M(par, GetRenderingMode) { const u32 m = P(ParO, 0)->mode; return m == 7 ? 5 : m; } // 7: đối xứng có thu nhỏ, chỉ bản 3 biết
+M(par, GetRenderingMode1) { return P(ParO, 0)->mode; }
 M(par, GetGrayscaleEnhancedContrast) { return retf(c, P(ParO, 0)->gcon); }
 M(par, GetGridFitMode) { return P(ParO, 0)->fit; }
-static const ApiFn vt_par[] = { o_QueryInterface, o_AddRef, o_Release, par_GetGamma, par_GetEnhancedContrast, par_GetClearTypeLevel, par_GetPixelGeometry, par_GetRenderingMode, par_GetGrayscaleEnhancedContrast, par_GetGridFitMode };
-static ParO *par_new(float g, float k, float gk, float ct, u32 geo, u32 mode, u32 fit) { ParO *p = ob_new(sizeof *p, VT(par, "IDWriteRenderingParams"), IID_Par, 3, NULL); if (p) p->gamma = g, p->con = k, p->gcon = gk, p->ct = ct, p->geo = geo, p->mode = mode, p->fit = fit; return p; }
+static const ApiFn vt_par[] = { o_QueryInterface, o_AddRef, o_Release, par_GetGamma, par_GetEnhancedContrast, par_GetClearTypeLevel, par_GetPixelGeometry, par_GetRenderingMode, par_GetGrayscaleEnhancedContrast, par_GetGridFitMode, par_GetRenderingMode1 };
+static ParO *par_new(float g, float k, float gk, float ct, u32 geo, u32 mode, u32 fit) { ParO *p = ob_new(sizeof *p, VT(par, "IDWriteRenderingParams"), IID_Par, LEN(IID_Par), NULL); if (p) p->gamma = g, p->con = k, p->gcon = gk, p->ct = ct, p->geo = geo, p->mode = mode, p->fit = fit; return p; }
+
+#include "nt_dwrite3.inc"
 
 // ==== xưởng ====
 M(fac, GetSystemFontCollection) { OUT(1); GIVE(coll_sys()); }
 static u32 coll_file(Coll *k, FileO *f) { // thêm mọi mặt phông của một tệp vào bộ
     u32 t, z; const u32 r = file_load(f); if (r) return r; const int n = file_kind(f, &t, &z);
-    for (int i = 0; i < n && i < 64; i++) { Fnt d = { 0 }; void *p = vfont_load(f->data, f->n, i); if (!p || !vfont_info(p, &d.v) || !d.v.family) continue; d.v.index = i; d.weight = d.v.weight; d.italic = d.v.italic; Family *m = fam_get(&k->fam, &k->n, d.v.family); if (m) fam_add(m, &d); }
+    for (int i = 0; i < n && i < 64; i++) { Fnt d = { 0 }; void *p = vfont_load(f->data, f->n, i); if (!p || !vfont_info(p, &d.v) || !d.v.family) continue; d.v.index = i; d.weight = d.v.weight; d.italic = d.v.italic; Family *m = fam_get(&k->fam, &k->n, d.v.family); if (m) d.file = com_addref(f), fam_add(m, &d); }
     return 0;
 }
 M(fac, CreateCustomFontCollection) { // (bộ nạp, khoá, cỡ khoá, ra)
     OUT(4); void *it = NULL; const u64 a[4] = { arg(c, 0), arg(c, 2), U32(3), (u64)&it }; if (!arg(c, 1)) return E_INVALIDARG; u32 r = com_call(P(void, 1), 3, 4, a); if (r >> 31 || !it) return r >> 31 ? r : E_FAIL;
-    Coll *k = ob_new(sizeof *k, VT(col, "IDWriteFontCollection"), IID_Col, 1, col_fin); if (!k) { com_release(it); return E_OUTOFMEMORY; } k->own = true;
+    Coll *k = ob_new(sizeof *k, VT(col, "IDWriteFontCollection"), IID_Col, LEN(IID_Col), col_fin); if (!k) { com_release(it); return E_OUTOFMEMORY; } k->own = true;
     for (int i = 0; i < 4096; i++) { u32 more = 0; void *f = NULL; u64 q = (u64)&more; if (com_call(it, 3, 1, &q) >> 31 || !more) break; q = (u64)&f; if (com_call(it, 4, 1, &q) >> 31 || !f) break; if (*(u64 *)f == VT(fil, "IDWriteFontFile")) coll_file(k, f); com_release(f); }
     com_release(it); *out = k; return 0;
 }
@@ -660,11 +677,11 @@ M(fac, CreateCustomRenderingParams) { OUT(6); if (!(argf(c, 1) > 0)) return E_IN
 M(fac, IDWriteFactory1_CreateCustomRenderingParams) { OUT(7); if (!(argf(c, 1) > 0)) return E_INVALIDARG; GIVE(par_new(argf(c, 1), argf(c, 2), argf(c, 3), argf(c, 4), U32(5), U32(6), 0)); }
 M(fac, IDWriteFactory2_CreateCustomRenderingParams) { OUT(8); if (!(argf(c, 1) > 0)) return E_INVALIDARG; GIVE(par_new(argf(c, 1), argf(c, 2), argf(c, 3), argf(c, 4), U32(5), U32(6), U32(7))); }
 M(fac, CreateTextFormat) { // (họ, bộ phông, đậm, kiểu, rộng, cỡ, ngôn ngữ, ra)
-    OUT(8); const float size = argf(c, 6); if (!arg(c, 1) || !(size > 0)) return E_INVALIDARG; FmtO *f = ob_new(sizeof *f, VT(fmt, "IDWriteTextFormat"), IID_Fmt, 2, fmt_fin); if (!f) return E_OUTOFMEMORY;
+    OUT(8); const float size = argf(c, 6); if (!arg(c, 1) || !(size > 0)) return E_INVALIDARG; FmtO *f = ob_new(sizeof *f, VT(fmt, "IDWriteTextFormat"), IID_Fmt, LEN(IID_Fmt), fmt_fin); if (!f) return E_OUTOFMEMORY;
     name_put(f->f.name, 64, P(u16, 1)); if (P(u16, 7)) name_put(f->f.locale, 32, P(u16, 7)); f->f.coll = arg(c, 2) && *P(u64, 2) == VT(col, "IDWriteFontCollection") ? ob_keep(P(void, 2)) : NULL; f->f.weight = I32(3); f->f.style = I32(4); f->f.stretch = I32(5); f->f.size = size; f->f.tab = size * 4; f->f.lastwrap = 1; *out = f; return 0;
 }
 M(fac, CreateTypography) { OUT(1); GIVE(ob_new(sizeof(TypO), VT(typ, "IDWriteTypography"), IID_Typ, 1, NULL)); }
-M(fac, GetGdiInterop) { OUT(1); GIVE(ob_new(sizeof(Ob), VT(gdi, "IDWriteGdiInterop"), IID_Gdi, 1, NULL)); }
+M(fac, GetGdiInterop) { OUT(1); GIVE(ob_new(sizeof(Ob), VT(gdi, "IDWriteGdiInterop"), IID_Gdi, LEN(IID_Gdi), NULL)); }
 M(fac, CreateTextLayout) { OUT(6); if ((!arg(c, 1) && U32(2)) || !arg(c, 3) || argf(c, 4) < 0 || argf(c, 5) < 0 || U32(2) > 1u << 24) return E_INVALIDARG; GIVE(lay_new(P(u16, 1), U32(2), P(void, 3), argf(c, 4), argf(c, 5))); }
 M(fac, CreateGdiCompatibleTextLayout) { OUT(9); if ((!arg(c, 1) && U32(2)) || !arg(c, 3) || U32(2) > 1u << 24) return E_INVALIDARG; Lay *l = lay_new(P(u16, 1), U32(2), P(void, 3), argf(c, 4), argf(c, 5)); if (l) l->gdi = true, l->ppd = argf(c, 6); GIVE(l); }
 M(fac, CreateEllipsisTrimmingSign) { OUT(2); if (!arg(c, 1)) return E_INVALIDARG; InlO *o = ob_new(sizeof *o, VT(inl, "IDWriteInlineObject"), IID_Inl, 1, inl_fin); if (!o) return E_OUTOFMEMORY; o->l = lay_new(u"…", 1, P(void, 1), 1e6f, 1e6f); if (o->l) { Fm *f = &o->l->f; com_release(f->sign); f->sign = NULL; f->trim[0] = f->align = f->para = 0; f->wrap = 1; } *out = o; return 0; }
@@ -673,25 +690,124 @@ M(fac, CreateNumberSubstitution) { OUT(4); GIVE(ob_new(sizeof(Ob), VT(num, "IDWr
 M(fac, CreateGlyphRunAnalysis) { OUT(8); return gra_make(P(Run, 1), P(float, 3), U32(4), false, argf(c, 6), argf(c, 7), argf(c, 2), out); } // (dải, ppd, ma trận, kiểu vẽ, kiểu đo, x, y, ra)
 M(fac, IDWriteFactory2_CreateGlyphRunAnalysis) { OUT(9); return gra_make(P(Run, 1), P(float, 2), U32(3), U32(6) == 1, argf(c, 7), argf(c, 8), 1, out); } // (dải, ma trận, kiểu vẽ, kiểu đo, nắn, khử răng cưa, x, y, ra)
 M(fac, IDWriteFactory3_CreateGlyphRunAnalysis) { OUT(9); return gra_make(P(Run, 1), P(float, 2), U32(3), U32(6) == 1, argf(c, 7), argf(c, 8), 1, out); }
-M(fac, GetEudcFontCollection) { OUT(1); Coll *k = ob_new(sizeof *k, VT(col, "IDWriteFontCollection"), IID_Col, 1, NULL); GIVE(k); }
-M(fbk, MapCharacters) { // (nguồn, vị trí, dài, bộ, họ, đậm, kiểu, rộng, dài*, font**, scale*)
-    const u32 pos = U32(2), n = U32(3); if (!arg(c, 1) || !P(u32, 9) || !P(void *, 10) || !P(float, 11)) return E_INVALIDARG; u16 *t = src_text(P(void, 1), pos, n); if (!t) return E_OUTOFMEMORY; Coll *k = coll_sys(); Family *f = arg(c, 5) ? coll_find(k, P(u16, 5)) : NULL; *P(void *, 10) = NULL; *P(float, 11) = 1; u32 z, i = 0; const int wg = I32(6), st = I32(7);
-    if (n) { const u32 ch = utf16_at(t, n, 0, &z); Fnt d; if (f && f->n && (d = fam_match(f, wg, st), vfont_gid(d.v.face, ch))) { while (i < n) { const u32 q = utf16_at(t, n, i, &z); if (!vfont_gid(d.v.face, q) && !is_space(q) && !is_nl(q)) break; i += z; } *P(void *, 10) = font_new(k, f, &d); }
-        else { void *b = vfont_borrow(ch); VFont v; i = z; if (b && vfont_info(b, &v) && (f = coll_find(k, v.family))) { while (i < n) { const u32 q = utf16_at(t, n, i, &z); if (vfont_borrow(q) != b) break; i += z; } d = fam_match(f, wg, st); *P(void *, 10) = font_new(k, f, &d); } } }
-    *P(u32, 9) = i; free(t); ob_put(k); return 0;
+M(fac, GetEudcFontCollection) { OUT(1); Coll *k = ob_new(sizeof *k, VT(col, "IDWriteFontCollection"), IID_Col, LEN(IID_Col), NULL); GIVE(k); }
+typedef struct { TRange *r; u32 rn; u16 (*fam)[64]; u32 fn; Coll *k; float scale; } FbMap; // r: ký tự đầu và cuối
+typedef struct { Ob o; FbMap *m; u32 n; } FbkO;                     // bảng ưu tiên của chương trình, và cả bộ dựng bảng; hết bảng thì tới phông hệ thống
+static void fbk_fin(void *p) { FbkO *f = p; for (u32 i = 0; i < f->n; i++) free(f->m[i].r), free(f->m[i].fam), ob_put(f->m[i].k); free(f->m); }
+static bool fb_covers(const FbMap *m, u32 ch) { for (u32 i = 0; i < m->rn; i++) if (ch >= m->r[i].pos && ch <= m->r[i].len) return true; return false; }
+static FontO *fb_pick(const FbkO *fb, Coll *k, Family *f, int wg, int st, const u16 *t, u32 n, u32 *len, float *scale) { // phông cho đoạn đầu của t, *len ký tự
+    u32 z, i = 0; Fnt d; *len = 0; *scale = 1; if (!n) return NULL;
+    const u32 ch = utf16_at(t, n, 0, &z);
+    if (f && f->n && (d = fam_match(f, wg, st), vfont_gid(d.v.face, ch))) goto have;
+    for (u32 m = 0; m < fb->n; m++) if (fb_covers(&fb->m[m], ch)) for (u32 q = 0; q < fb->m[m].fn; q++) {
+        Coll *w = fb->m[m].k ? fb->m[m].k : k; f = coll_find(w, fb->m[m].fam[q]); if (!f || !f->n) continue;
+        d = fam_match(f, wg, st); if (vfont_gid(d.v.face, ch)) { k = w; *scale = fb->m[m].scale; goto have; }
+    }
+    void *b = vfont_borrow(ch); VFont v; i = z; Coll *sys = coll_sys(); FontO *o = NULL;
+    if (b && vfont_info(b, &v) && (f = coll_find(sys, v.family))) { while (i < n) { const u32 q = utf16_at(t, n, i, &z); if (vfont_borrow(q) != b) break; i += z; } d = fam_match(f, wg, st); o = font_new(sys, f, &d); }
+    ob_put(sys); *len = i; return o;
+have:
+    while (i < n) { const u32 q = utf16_at(t, n, i, &z); if (!vfont_gid(d.v.face, q) && !is_space(q) && !is_nl(q)) break; i += z; }
+    *len = i; return font_new(k, f, &d);
 }
-static const ApiFn vt_fbk[] = { o_QueryInterface, o_AddRef, o_Release, fbk_MapCharacters };
-M(fac, GetSystemFontFallback) { OUT(1); GIVE(ob_new(sizeof(Ob), VT(fbk, "IDWriteFontFallback"), IID_Fbk, 1, NULL)); }
+static FontO *fb_map(const FbkO *fb, void *src, u32 pos, u32 n, void *coll, const u16 *name, int wg, int st, u32 *len, float *scale, u32 *err) {
+    u16 *t = src_text(src, pos, n); if (!t) { *err = E_OUTOFMEMORY; return NULL; }
+    Coll *k = coll && *(u64 *)coll == VT(col, "IDWriteFontCollection") ? ob_keep(coll) : coll_sys(); FontO *f = fb_pick(fb, k, name ? coll_find(k, name) : NULL, wg, st, t, n, len, scale);
+    free(t); ob_put(k); *err = 0; return f;
+}
+M(fbk, MapCharacters) { // (nguồn, vị trí, dài, bộ, họ, đậm, kiểu, rộng, dài*, font**, scale*)
+    u32 e; if (!arg(c, 1) || !P(u32, 9) || !P(void *, 10) || !P(float, 11)) return E_INVALIDARG; *P(void *, 10) = NULL; *P(u32, 9) = 0; *P(float, 11) = 1;
+    FontO *f = fb_map(P(FbkO, 0), P(void, 1), U32(2), U32(3), P(void, 4), P(u16, 5), I32(6), I32(7), P(u32, 9), P(float, 11), &e); *P(void *, 10) = f; return e;
+}
+M(fbk, MapCharactersAxes) { // (nguồn, vị trí, dài, bộ, họ, trục, số trục, dài*, scale*, mặt phông**)
+    u32 e; int w = 400, st = 0, wd = 5; if (!arg(c, 1) || !P(u32, 8) || !P(float, 9) || !P(void *, 10)) return E_INVALIDARG; *P(void *, 10) = NULL; *P(u32, 8) = 0; *P(float, 9) = 1; axes_read(P(Axis, 6), U32(7), &w, &st, &wd);
+    FontO *f = fb_map(P(FbkO, 0), P(void, 1), U32(2), U32(3), P(void, 4), P(u16, 5), w, st, P(u32, 8), P(float, 9), &e); if (f) e = font_face3(f, P(void *, 10)); ob_put(f); return e;
+}
+static const ApiFn vt_fbk[] = { o_QueryInterface, o_AddRef, o_Release, fbk_MapCharacters, fbk_MapCharactersAxes };
+static bool fbb_add(FbkO *f, const FbMap *m) { FbMap *p = realloc(f->m, (f->n + 1ull) * sizeof *p), *q; if (!p) return false; f->m = p; q = p + f->n; *q = *m; q->r = malloc((m->rn + 1ull) * sizeof *q->r); q->fam = malloc((m->fn + 1ull) * sizeof *q->fam); if (!q->r || !q->fam) { free(q->r); free(q->fam); return false; } memcpy(q->r, m->r, m->rn * sizeof *q->r); memcpy(q->fam, m->fam, m->fn * sizeof *q->fam); ob_keep(q->k); f->n++; return true; }
+M(fbb, AddMapping) { // (khoảng, số, họ, số, bộ, ngôn ngữ, họ gốc, tỉ lệ): ngôn ngữ và họ gốc chưa được xét
+    FbMap m = { P(TRange, 1), U32(2), NULL, U32(4), arg(c, 5) && *P(u64, 5) == VT(col, "IDWriteFontCollection") ? P(Coll, 5) : NULL, argf(c, 8) }; const u16 **s = P(const u16 *, 3); if (!m.r || !m.rn || !s || !m.fn || m.fn > 1024) return E_INVALIDARG;
+    if (!(m.fam = calloc(m.fn, sizeof *m.fam))) return E_OUTOFMEMORY;
+    for (u32 i = 0; i < m.fn; i++) if (s[i]) name_put(m.fam[i], 64, s[i]);
+    const bool ok = fbb_add(P(FbkO, 0), &m); free(m.fam); return ok ? 0 : E_OUTOFMEMORY;
+}
+M(fbb, AddMappings) { const FbkO *o = P(FbkO, 1); if (!o || *P(u64, 1) != VT(fbk, "IDWriteFontFallback")) return E_INVALIDARG; for (u32 i = 0; i < o->n; i++) if (!fbb_add(P(FbkO, 0), &o->m[i])) return E_OUTOFMEMORY; return 0; }
+static FbkO *fbk_new(void) { return ob_new(sizeof(FbkO), VT(fbk, "IDWriteFontFallback"), IID_Fbk, LEN(IID_Fbk), fbk_fin); }
+M(fbb, CreateFontFallback) { OUT(1); const FbkO *b = P(FbkO, 0); FbkO *f = fbk_new(); for (u32 i = 0; f && i < b->n; i++) fbb_add(f, &b->m[i]); GIVE(f); }
+static const ApiFn vt_fbb[] = { o_QueryInterface, o_AddRef, o_Release, fbb_AddMapping, fbb_AddMappings, fbb_CreateFontFallback };
+M(fac, GetSystemFontFallback) { OUT(1); GIVE(fbk_new()); }
+M(fac, CreateFontFallbackBuilder) { OUT(1); GIVE(ob_new(sizeof(FbkO), VT(fbb, "IDWriteFontFallbackBuilder"), IID_Fbb, 1, fbk_fin)); }
 M(fac, TranslateColorGlyphRun) { if (P(void *, 8)) *P(void *, 8) = NULL; return 0x8898500Cu; } // DWRITE_E_NOCOLOR
+M(fac, TranslateColorGlyphRun4) { if (P(void *, 9)) *P(void *, 9) = NULL; return 0x8898500Cu; }
+static u32 origins(const Run *r, float x, float y, const float *m, float *o) { // gốc của từng hình chữ, y xuống
+    if (!r || !o || !face_mine(r->face) || (r->n && !r->gi)) return E_INVALIDARG;
+    const float dir = r->bidi & 1 ? -1.f : 1.f;
+    for (u32 i = 0; i < r->n; i++) {
+        const float w = r->adv ? r->adv[i] : face_adv(r->face, r->gi[i]) * em_of(r->face, r->em), ax = r->off ? r->off[i * 2] : 0, up = r->off ? r->off[i * 2 + 1] : 0;
+        if (dir < 0) x -= w;
+        const float px = x + dir * ax, py = y - up;
+        o[i * 2] = m ? px * m[0] + py * m[2] + m[4] : px; o[i * 2 + 1] = m ? px * m[1] + py * m[3] + m[5] : py;
+        if (dir > 0) x += w;
+    }
+    return 0;
+}
+M(fac, ComputeGlyphOriginsPlain) { const u64 p = arg(c, 2); float b[2]; memcpy(b, &p, 8); return origins(P(Run, 1), b[0], b[1], NULL, P(float, 3)); }
+M(fac, ComputeGlyphOrigins) { const u64 p = arg(c, 3); float b[2]; memcpy(b, &p, 8); return origins(P(Run, 1), b[0], b[1], P(float, 4), P(float, 5)); }
+static bool file_mine(const void *p) { return p && *(const u64 *)p == VT(fil, "IDWriteFontFile"); }
+M(fac, CreateFontFaceReference) { OUT(4); if (!file_mine(P(void, 1))) return E_INVALIDARG; GIVE(ref_file(P(FileO, 1), U32(2), I32(3))); }
+M(fac, CreateFontFaceReferenceAxes) { OUT(6); if (!file_mine(P(void, 1))) return E_INVALIDARG; GIVE(ref_file(P(FileO, 1), U32(2), I32(3))); }
+M(fac, CreateFontFaceReferencePath) { OUT(5); if (!arg(c, 1)) return E_INVALIDARG; FileO *f = file_new(P(void, 1), (u32)(u16len(P(u16, 1)) + 1) * 2, NULL); if (!f) return E_OUTOFMEMORY; *out = ref_file(f, U32(3), I32(4)); com_release(f); return *out ? 0 : E_OUTOFMEMORY; }
+M(fac, CreateFontResource) { OUT(3); if (!file_mine(P(void, 1))) return E_INVALIDARG; RefO *r = ref_file(P(FileO, 1), U32(2), 0); if (!r) return E_OUTOFMEMORY; const u32 e = ref_load(r); if (!e) *out = res_new(&r->i); ob_put(r); return e ? e : *out ? 0 : E_OUTOFMEMORY; }
+static u32 sys_set(void **out) { Coll *k = coll_sys(); if (!k) return E_OUTOFMEMORY; *out = set_coll(k); ob_put(k); return *out ? 0 : E_OUTOFMEMORY; }
+M(fac, GetSystemFontSet) { OUT(1); return sys_set(out); }
+M(fac, GetSystemFontSet6) { OUT(2); return sys_set(out); }
+M(fac, GetSystemFontCollection3) { OUT(2); GIVE(coll_sys()); } // (gồm phông tải được, ra, xem lại)
+M(fac, GetSystemFontCollection6) { OUT(3); if (U32(2) > 1) return E_INVALIDARG; GIVE(coll_sys()); }
+M(fac, CreateFontSetBuilder) { OUT(1); GIVE(ob_new(sizeof(SetO), VT(bld, "IDWriteFontSetBuilder"), IID_Bld, LEN(IID_Bld), set_fin)); }
+M(fac, CreateFontCollectionFromFontSet) { return coll_set(P(void, 1), P(void *, 2)); }
+M(fac, CreateFontCollectionFromFontSet6) { return coll_set(P(void, 1), P(void *, 3)); }
+M(fac, GetFontDownloadQueue) { OUT(1); GIVE(ob_new(sizeof(Ob), VT(que, "IDWriteFontDownloadQueue"), IID_Que, 1, NULL)); }
+M(fac, CreateInMemoryFontFileLoader) { OUT(1); static Guid ids[2]; ids[0] = IID_Ldr[0]; ids[1] = IID_Mem[0]; MemO *m = ob_new(sizeof *m, VT(mem, "IDWriteInMemoryFontFileLoader"), ids, 2, mem_fin); if (m) pthread_mutex_init(&m->mu, NULL); GIVE(m); }
+M(fac, CreateHttpFontFileLoader) { if (P(void *, 3)) *P(void *, 3) = NULL; return E_NOTIMPL; }
+M(fac, AnalyzeContainerType) { const u8 *p = P(u8, 1); return !p || U32(2) < 4 ? 0 : !memcmp(p, "wOFF", 4) ? 1 : !memcmp(p, "wOF2", 4) ? 2 : 0; }
+M(fac, UnpackFontFile) { if (P(void *, 4)) *P(void *, 4) = NULL; return DW_FILEFORMAT; } // WOFF chưa đọc được
+M(fac, CreateTextFormat6) { // (họ, bộ phông, trục, số trục, cỡ, ngôn ngữ, ra)
+    OUT(7); const float size = argf(c, 5); if (!arg(c, 1) || !(size > 0)) return E_INVALIDARG; FmtO *f = ob_new(sizeof *f, VT(fmt, "IDWriteTextFormat"), IID_Fmt, LEN(IID_Fmt), fmt_fin); if (!f) return E_OUTOFMEMORY;
+    name_put(f->f.name, 64, P(u16, 1)); if (P(u16, 6)) name_put(f->f.locale, 32, P(u16, 6)); f->f.coll = arg(c, 2) && *P(u64, 2) == VT(col, "IDWriteFontCollection") ? ob_keep(P(void, 2)) : NULL;
+    f->f.weight = 400; f->f.stretch = 5; axes_read(P(Axis, 3), U32(4), &f->f.weight, &f->f.style, &f->f.stretch); f->f.size = size; f->f.tab = size * 4; f->f.lastwrap = 1; *out = f; return 0;
+}
 static const ApiFn vt_fac[] = { o_QueryInterface, o_AddRef, o_Release, fac_GetSystemFontCollection, fac_CreateCustomFontCollection, fac_RegisterFontCollectionLoader, fac_UnregisterFontCollectionLoader, fac_CreateFontFileReference, 
     fac_CreateCustomFontFileReference, fac_CreateFontFace, fac_CreateRenderingParams, fac_CreateMonitorRenderingParams, fac_CreateCustomRenderingParams, fac_RegisterFontFileLoader, fac_UnregisterFontFileLoader, 
     fac_CreateTextFormat, fac_CreateTypography, fac_GetGdiInterop, fac_CreateTextLayout, fac_CreateGdiCompatibleTextLayout, fac_CreateEllipsisTrimmingSign, fac_CreateTextAnalyzer, fac_CreateNumberSubstitution, 
-    fac_CreateGlyphRunAnalysis, fac_GetEudcFontCollection, fac_IDWriteFactory1_CreateCustomRenderingParams, fac_GetSystemFontFallback, NULL, fac_TranslateColorGlyphRun, fac_IDWriteFactory2_CreateCustomRenderingParams, 
-    fac_IDWriteFactory2_CreateGlyphRunAnalysis, fac_IDWriteFactory3_CreateGlyphRunAnalysis, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
+    fac_CreateGlyphRunAnalysis, fac_GetEudcFontCollection, fac_IDWriteFactory1_CreateCustomRenderingParams, fac_GetSystemFontFallback, fac_CreateFontFallbackBuilder, fac_TranslateColorGlyphRun, fac_IDWriteFactory2_CreateCustomRenderingParams, 
+    fac_IDWriteFactory2_CreateGlyphRunAnalysis, fac_IDWriteFactory3_CreateGlyphRunAnalysis, fac_IDWriteFactory2_CreateCustomRenderingParams, fac_CreateFontFaceReference, fac_CreateFontFaceReferencePath, 
+    fac_GetSystemFontSet, fac_CreateFontSetBuilder, fac_CreateFontCollectionFromFontSet, fac_GetSystemFontCollection3, fac_GetFontDownloadQueue, fac_TranslateColorGlyphRun4, fac_ComputeGlyphOriginsPlain, fac_ComputeGlyphOrigins, 
+    fac_CreateFontSetBuilder, fac_CreateInMemoryFontFileLoader, fac_CreateHttpFontFileLoader, fac_AnalyzeContainerType, fac_UnpackFontFile, fac_CreateFontFaceReferenceAxes, fac_CreateFontResource, fac_GetSystemFontSet6, 
+    fac_GetSystemFontCollection6, fac_CreateFontCollectionFromFontSet6, fac_CreateFontSetBuilder, fac_CreateTextFormat6, fac_GetSystemFontSet6, fac_GetSystemFontCollection6 };
 M(dll, DWriteCreateFactory) { // (kiểu, iid, ra)
     static Ob *shared; static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; if (!P(void *, 2)) return E_INVALIDARG;
     pthread_mutex_lock(&mu); Ob *o = !U32(0) && shared ? ob_keep(shared) : ob_new(sizeof *o, VT(fac, "IDWriteFactory"), IID_Fac, LEN(IID_Fac), NULL); if (o && !U32(0) && !shared) shared = ob_keep(o); pthread_mutex_unlock(&mu);
     if (!o) return E_OUTOFMEMORY;
     const u32 r = ob_qi(o, P(Guid, 1), P(void *, 2)); ob_put(o); return r;
 }
-const Api api_dwrite[] = { { "dwrite", "DWriteCreateFactory", dll_DWriteCreateFactory, NULL }, { NULL, NULL, NULL, NULL } };
+
+// ==== fontsub.dll: gói phông để nhúng vào tài liệu ====
+// Gói trả về là cả phông (mọi hình chữ được giữ), vẫn đúng định dạng và đúng hợp đồng: người gọi chỉ được lợi về cỡ khi có cắt bớt.
+enum { FS_GENERIC = 1000, FS_MEM = 1005, FS_FORMAT = 1086 };
+static u64 pack_font(Cpu *c, const u8 *src, u32 n, u64 **out, u32 *cap, u32 *wrote, u64 alloc) {
+    if (!src || n < 12 || !out || !cap || !wrote) return FS_GENERIC;
+    const u32 tag = (u32)src[0] << 24 | (u32)src[1] << 16 | (u32)src[2] << 8 | src[3];
+    if (tag != 0x00010000 && tag != 0x74727565 && tag != 0x4F54544F) return FS_FORMAT; // bộ sưu tập TTC phải tách từng phông trước
+    if (*cap < n || !*out) {
+        if (!alloc) return FS_MEM;
+        u64 want = n, p = guest_call(c, alloc, 1, &want);
+        if (!p) return FS_MEM;
+        *out = (u64 *)p; *cap = n;
+    }
+    memcpy(*out, src, n); *wrote = n;
+    return 0;
+}
+static u64 dll_CreateFontPackage(Cpu *c) { return pack_font(c, P(u8, 0), U32(1), P(u64 *, 2), P(u32, 3), P(u32, 4), arg(c, 13)); }
+static u64 dll_MergeFontPackage(Cpu *c) { return pack_font(c, P(u8, 2), U32(3), P(u64 *, 4), P(u32, 5), P(u32, 6), arg(c, 8)); } // gói mới đã đủ mọi hình chữ nên thay luôn bản cũ
+
+const Api api_dwrite[] = { { "dwrite", "DWriteCreateFactory", dll_DWriteCreateFactory, NULL }, { "fontsub", "CreateFontPackage", dll_CreateFontPackage, NULL }, { "fontsub", "MergeFontPackage", dll_MergeFontPackage, NULL }, { NULL, NULL, NULL, NULL } };

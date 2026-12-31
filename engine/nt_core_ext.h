@@ -343,6 +343,13 @@ F(GetPackageFamilyName) { if (P(u32, 1)) *P(u32, 1) = 0; return 15700; }
 F(GetPackageFullName) { if (P(u32, 1)) *P(u32, 1) = 0; return 15700; }
 F(GetPackageId) { if (P(u32, 1)) *P(u32, 1) = 0; return 15700; }
 F(GetApplicationUserModelId) { if (P(u32, 1)) *P(u32, 1) = 0; return 15703; }
+F(BaseSetLastNTError) { const u32 e = nt_to_win(U32(0)); set_err(c, e); return e; }
+F(GetPackagePath) { if (!P(u32, 2)) return E_PARAM; *P(u32, 2) = 0; return 1168; } // không có gói nào được cài: ERROR_NOT_FOUND
+F(OpenPackageInfoByFullName) { if (!arg(c, 0) || U32(1) || !P(u64, 2)) return E_PARAM; *P(u64, 2) = 0; return 1168; }
+F(OpenPackageInfoByFullNameForUser) { if (!arg(c, 1) || U32(2) || !P(u64, 3)) return E_PARAM; *P(u64, 3) = 0; return 1168; }
+F(ClosePackageInfo) { return arg(c, 0) ? 0 : E_PARAM; }
+F(GetPackageInfo) { return E_PARAM; } // không gói nào mở được nên không có tay nắm hợp lệ
+F(GetPackageApplicationIds) { return E_PARAM; }
 F(GetPackagesByPackageFamily) { if (P(u32, 1)) *P(u32, 1) = 0; if (P(u32, 3)) *P(u32, 3) = 0; return 0; }
 F(FindPackagesByPackageFamily) { if (P(u32, 2)) *P(u32, 2) = 0; if (P(u32, 4)) *P(u32, 4) = 0; return 0; }
 F(AppPolicyGetClrCompat) { *P(u32, 1) = 1; return 0; }
@@ -772,7 +779,7 @@ F(RtlIsDosDeviceName_U) { return 0; }
     K(GetSystemRegistryQuota) K(GetSystemFileCacheSize) K(SetSystemFileCacheSize) K(GetNumaNodeProcessorMaskEx) K(GetNumaProcessorNodeEx) K(GetNumaAvailableMemoryNode) K(GetNumaAvailableMemoryNodeEx) K(GetNumaProximityNode) K(GetNumaProximityNodeEx) K(GetNumaNodeNumberFromHandle) K(CreateMemoryResourceNotification) K(QueryMemoryResourceNotification) \
     K(AllocateUserPhysicalPages) K(MapUserPhysicalPages) K(FreeUserPhysicalPages) K(QueryIdleProcessorCycleTime) K(Toolhelp32ReadProcessMemory) K(Heap32ListFirst) K(Heap32ListNext) K(Heap32First) K(Heap32Next) K(PssCaptureSnapshot) K(PssQuerySnapshot) K(PssFreeSnapshot) K(GetApplicationRestartSettings) \
     K(ApplicationRecoveryInProgress) K(ApplicationRecoveryFinished) K(UnregisterApplicationRecoveryCallback) K(WerUnregisterFile) K(WerUnregisterMemoryBlock) K(WerUnregisterRuntimeExceptionModule) K(WerRegisterCustomMetadata) K(WerUnregisterCustomMetadata) K(WerRegisterExcludedMemoryBlock) K(WerUnregisterExcludedMemoryBlock) \
-    K(WerRegisterAdditionalProcess) K(WerUnregisterAdditionalProcess) K(WerRegisterAppLocalDump) K(WerUnregisterAppLocalDump) K(GetCurrentPackageInfo) K(GetCurrentPackagePath) K(GetCurrentApplicationUserModelId) K(GetPackageFamilyName) K(GetPackageFullName) K(GetPackageId) K(GetApplicationUserModelId) K(GetPackagesByPackageFamily) \
+    K(WerRegisterAdditionalProcess) K(WerUnregisterAdditionalProcess) K(WerRegisterAppLocalDump) K(WerUnregisterAppLocalDump) K(GetCurrentPackageInfo) K(GetPackagePath) K(OpenPackageInfoByFullName) K(OpenPackageInfoByFullNameForUser) K(ClosePackageInfo) K(GetPackageInfo) K(GetPackageApplicationIds) K(BaseSetLastNTError) K(GetCurrentPackagePath) K(GetCurrentApplicationUserModelId) K(GetPackageFamilyName) K(GetPackageFullName) K(GetPackageId) K(GetApplicationUserModelId) K(GetPackagesByPackageFamily) \
     K(FindPackagesByPackageFamily) K(AppPolicyGetClrCompat) K(AppPolicyGetCreateFileAccess) K(AppPolicyGetLifecycleManagement) K(AppPolicyGetMediaFoundationCodecLoading) K2(CreateBoundaryDescriptor) K(DeleteBoundaryDescriptor) K(AddSIDToBoundaryDescriptor) K(AddIntegrityLabelToBoundaryDescriptor) K2(CreatePrivateNamespace) K2(OpenPrivateNamespace) K(ClosePrivateNamespace) \
     K(GetCommState) K(SetCommState) K(GetCommTimeouts) K(SetCommTimeouts) K(GetCommMask) K(SetCommMask) K(GetCommProperties) K(GetCommModemStatus) K(ClearCommError) K(PurgeComm) K(SetupComm) K(EscapeCommFunction) K(WaitCommEvent) K(SetCommBreak) K(ClearCommBreak) K(TransmitCommChar) K(GetCommConfig) K(SetCommConfig) \
     K(GetMailslotInfo) K(SetMailslotInfo) K2(BuildCommDCB) K2(SetComputerName) K2(SetComputerNameEx) K(SetTimeZoneInformation) K(SetDynamicTimeZoneInformation) K(SetSystemTimeAdjustment) K2(SetFirmwareEnvironmentVariable) K2(BeginUpdateResource) K2(UpdateResource) K2(EndUpdateResource) \

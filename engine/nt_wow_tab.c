@@ -1,7 +1,7 @@
 // Sinh bằng tools/gen_wow.py từ tệp tiêu đề mingw-w64. Đừng sửa tay.
-// 32441 hàm, 485 kiểu struct đổi bố cục giữa 32 và 64 bit, 1440 giao diện COM. Ý nghĩa từng chữ: xem đầu nt_wow.c.
+// 32441 hàm, 486 kiểu struct đổi bố cục giữa 32 và 64 bit, 1503 giao diện COM. Ý nghĩa từng chữ: xem đầu nt_wow.c.
 #include "nt_wow.h"
-const i16 wow_named[] = { [WL_CREATESTRUCT] = 459, [WL_NCCALC] = 460, [WL_WINDOWPOS] = 461, [WL_DRAWITEM] = 462, [WL_MEASUREITEM] = 463, [WL_DELETEITEM] = 415, [WL_COMPAREITEM] = 464, [WL_NMHDR] = 149, [WL_COPYDATA] = 465, [WL_HELPINFO] = 466, [WL_LCONV] = 467, [WL_MDICREATE] = 468, [WL_MINMAX] = -1, [WL_STYLE] = -1, [WL_RECT] = -1, [WL_NMLISTVIEW] = 469, [WL_WNDCLASSEX] = 44, [WL_LVITEM] = 470, [WL_LVCOLUMN] = 471, [WL_LVFIND] = 472, [WL_TVINSERT] = 473, [WL_TVITEM] = 474, [WL_TCITEM] = 475, [WL_HDITEM] = 476, [WL_NMLVDISP] = 477, [WL_NMTREEVIEW] = 478, [WL_NMTVDISP] = 479, [WL_NMCUSTOMDRAW] = 480, [WL_TBBUTTON] = 212, [WL_OTMA] = 34, [WL_OTMW] = 35, [WL_TOOLINFO] = 481 };
+const i16 wow_named[] = { [WL_CREATESTRUCT] = 460, [WL_NCCALC] = 461, [WL_WINDOWPOS] = 462, [WL_DRAWITEM] = 463, [WL_MEASUREITEM] = 464, [WL_DELETEITEM] = 415, [WL_COMPAREITEM] = 465, [WL_NMHDR] = 149, [WL_COPYDATA] = 466, [WL_HELPINFO] = 467, [WL_LCONV] = 468, [WL_MDICREATE] = 469, [WL_MINMAX] = -1, [WL_STYLE] = -1, [WL_RECT] = -1, [WL_NMLISTVIEW] = 470, [WL_WNDCLASSEX] = 44, [WL_LVITEM] = 471, [WL_LVCOLUMN] = 472, [WL_LVFIND] = 473, [WL_TVINSERT] = 474, [WL_TVITEM] = 475, [WL_TCITEM] = 476, [WL_HDITEM] = 477, [WL_NMLVDISP] = 478, [WL_NMTREEVIEW] = 479, [WL_NMTVDISP] = 480, [WL_NMCUSTOMDRAW] = 481, [WL_TBBUTTON] = 212, [WL_OTMA] = 34, [WL_OTMW] = 35, [WL_TOOLINFO] = 482 };
 const i16 wow_hooks[16] = { [0] = 43, [1] = 44, [4] = 43, [5] = 45, [7] = 43, [8] = 46, [13] = 47, [14] = 48, [15] = 49 };
 const u32 wow_sig_count = 32441;
 const char wow_sigs[] =
@@ -85,60 +85,60 @@ const char wow_sigs[] =
 "AVIBuildFilterA sipii\0"
 "AVIBuildFilterW sipii\0"
 "AVIClearClipboard si\0"
-"AVIFileAddRef siUmx\0"
+"AVIFileAddRef siUny\0"
 "AVIFileCreateStream spppp\0"
-"AVIFileCreateStreamA siUmxImyp\0"
-"AVIFileCreateStreamW siUmxImyp\0"
-"AVIFileEndRecord siUmx\0"
+"AVIFileCreateStreamA siUnyInzp\0"
+"AVIFileCreateStreamW siUnyInzp\0"
+"AVIFileEndRecord siUny\0"
 "AVIFileExit si\0"
-"AVIFileGetStream siUmxImyii\0"
+"AVIFileGetStream siUnyInzii\0"
 "AVIFileInfo spppp\0"
-"AVIFileInfoA siUmxpi\0"
-"AVIFileInfoW siUmxpi\0"
+"AVIFileInfoA siUnypi\0"
+"AVIFileInfoW siUnypi\0"
 "AVIFileInit si\0"
 "AVIFileOpen sppppp\0"
-"AVIFileOpenA siImxpip\0"
-"AVIFileOpenW siImxpip\0"
-"AVIFileReadData siUmxipp\0"
-"AVIFileRelease siUmx\0"
-"AVIFileWriteData siUmxipi\0"
-"AVIGetFromClipboard siImx\0"
-"AVIMakeCompressedStream siImyUmypp\0"
-"AVIMakeFileFromStreams siImxiImy\0"
-"AVIMakeStreamFromClipboard siipImy\0"
-"AVIPutFileOnClipboard siUmx\0"
-"AVISaveA cipppiUmypv\0"
-"AVISaveOptions sppiiImyP\0"
+"AVIFileOpenA siInypip\0"
+"AVIFileOpenW siInypip\0"
+"AVIFileReadData siUnyipp\0"
+"AVIFileRelease siUny\0"
+"AVIFileWriteData siUnyipi\0"
+"AVIGetFromClipboard siIny\0"
+"AVIMakeCompressedStream siInzUnzpp\0"
+"AVIMakeFileFromStreams siInyiInz\0"
+"AVIMakeStreamFromClipboard siipInz\0"
+"AVIPutFileOnClipboard siUny\0"
+"AVISaveA cipppiUnzpv\0"
+"AVISaveOptions sppiiInzP\0"
 "AVISaveOptionsFree siiP\0"
 "AVISaveV sppppppp\0"
-"AVISaveVA sipppiImyP\0"
-"AVISaveVW sipppiImyP\0"
-"AVISaveW cipppiUmypv\0"
-"AVIStreamAddRef siUmy\0"
-"AVIStreamBeginStreaming siUmyiii\0"
-"AVIStreamCreate siImyiip\0"
-"AVIStreamEndStreaming siUmy\0"
-"AVIStreamFindSample siUmyii\0"
-"AVIStreamGetFrame spUmzi\0"
-"AVIStreamGetFrameClose siUmz\0"
-"AVIStreamGetFrameOpen sImzUmyp\0"
+"AVISaveVA sipppiInzP\0"
+"AVISaveVW sipppiInzP\0"
+"AVISaveW cipppiUnzpv\0"
+"AVIStreamAddRef siUnz\0"
+"AVIStreamBeginStreaming siUnziii\0"
+"AVIStreamCreate siInziip\0"
+"AVIStreamEndStreaming siUnz\0"
+"AVIStreamFindSample siUnzii\0"
+"AVIStreamGetFrame spUnAi\0"
+"AVIStreamGetFrameClose siUnA\0"
+"AVIStreamGetFrameOpen sInAUnzp\0"
 "AVIStreamInfo spppp\0"
-"AVIStreamInfoA siUmypi\0"
-"AVIStreamInfoW siUmypi\0"
-"AVIStreamLength siUmy\0"
+"AVIStreamInfoA siUnzpi\0"
+"AVIStreamInfoW siUnzpi\0"
+"AVIStreamLength siUnz\0"
 "AVIStreamOpenFromFile sppppppp\0"
-"AVIStreamOpenFromFileA siImypiiip\0"
-"AVIStreamOpenFromFileW siImypiiip\0"
-"AVIStreamRead siUmyiipipp\0"
-"AVIStreamReadData siUmyipp\0"
-"AVIStreamReadFormat siUmyipp\0"
-"AVIStreamRelease siUmy\0"
-"AVIStreamSampleToTime siUmyi\0"
-"AVIStreamSetFormat siUmyipi\0"
-"AVIStreamStart siUmy\0"
-"AVIStreamTimeToSample siUmyi\0"
-"AVIStreamWrite siUmyiipiipp\0"
-"AVIStreamWriteData siUmyipi\0"
+"AVIStreamOpenFromFileA siInzpiiip\0"
+"AVIStreamOpenFromFileW siInzpiiip\0"
+"AVIStreamRead siUnziipipp\0"
+"AVIStreamReadData siUnzipp\0"
+"AVIStreamReadFormat siUnzipp\0"
+"AVIStreamRelease siUnz\0"
+"AVIStreamSampleToTime siUnzi\0"
+"AVIStreamSetFormat siUnzipi\0"
+"AVIStreamStart siUnz\0"
+"AVIStreamTimeToSample siUnzi\0"
+"AVIStreamWrite siUnziipiipp\0"
+"AVIStreamWriteData siUnzipi\0"
 "A_SHAFinal sppp\0"
 "A_SHAInit spp\0"
 "A_SHAUpdate spppp\0"
@@ -2218,7 +2218,7 @@ const char wow_sigs[] =
 "CreateDirectoryW sipS05\0"
 "CreateDiscardableBitmap sppii\0"
 "CreateDispTypeInfo siS0iiI1W\0"
-"CreateEditableStream siImyUmy\0"
+"CreateEditableStream siInzUnz\0"
 "CreateEllipticRgn spiiii\0"
 "CreateEllipticRgnIndirect spp\0"
 "CreateEnclave sppppppppp\0"
@@ -2862,8 +2862,8 @@ const char wow_sigs[] =
 "D2D1IsMatrixInvertible sip\0"
 "D2D1MakeRotateMatrix sifqp\0"
 "D2D1MakeSkewMatrix siffqp\0"
-"D3D10CompileEffectFromMemory sipipQUlxiiIb3Ib3\0"
-"D3D10CompileShader sipipQUlxppiIb3Ib3\0"
+"D3D10CompileEffectFromMemory sipipQUmyiiIb3Ib3\0"
+"D3D10CompileShader sipipQUmyppiIb3Ib3\0"
 "D3D10CreateBlob siiIb3\0"
 "D3D10CreateDevice siUatipiiIc6\0"
 "D3D10CreateDevice1 siUatipiiiIcC\0"
@@ -2882,7 +2882,7 @@ const char wow_sigs[] =
 "D3D10GetShaderDebugInfo sipiIb3\0"
 "D3D10GetVersion sp\0"
 "D3D10GetVertexShaderProfile spUc6\0"
-"D3D10PreprocessShader sipipQUlxIb3Ib3\0"
+"D3D10PreprocessShader sipipQUmyIb3Ib3\0"
 "D3D10ReflectShader sipiIce\0"
 "D3D10RegisterLayers sp\0"
 "D3D10StateBlockMaskDifference sippp\0"
@@ -2916,9 +2916,9 @@ const char wow_sigs[] =
 "D3D12SerializeRootSignature sppppp\0"
 "D3D12SerializeVersionedRootSignature spppp\0"
 "D3DAssemble sppppppppp\0"
-"D3DCompile sipipQUlxppiiIb3Ib3\0"
-"D3DCompile2 sipipQUlxppiiipiIb3Ib3\0"
-"D3DCompileFromFile sipQUlxppiiIb3Ib3\0"
+"D3DCompile sipipQUmyppiiIb3Ib3\0"
+"D3DCompile2 sipipQUmyppiiipiIb3Ib3\0"
+"D3DCompileFromFile sipQUmyppiiIb3Ib3\0"
 "D3DCompileFromMemory spppppppppppp\0"
 "D3DCompressShaders sppppp\0"
 "D3DCreateBlob siiIb3\0"
@@ -3174,7 +3174,7 @@ const char wow_sigs[] =
 "D3DPerformance_EndEvent spp\0"
 "D3DPerformance_GetStatus spp\0"
 "D3DPerformance_SetMarker sppp\0"
-"D3DPreprocess sipipQUlxIb3Ib3\0"
+"D3DPreprocess sipipQUmyIb3Ib3\0"
 "D3DPreprocessFromMemory spppppppp\0"
 "D3DRMColorGetAlpha spp\0"
 "D3DRMColorGetBlue spp\0"
@@ -3727,8 +3727,8 @@ const char wow_sigs[] =
 "DAD_SetDragImage sipp\0"
 "DAD_ShowDragImage sii\0"
 "DBToAmpFactor spp\0"
-"DCompositionAttachMouseDragToHwnd siUkupi\0"
-"DCompositionAttachMouseWheelToHwnd siUkupi\0"
+"DCompositionAttachMouseDragToHwnd siUlvpi\0"
+"DCompositionAttachMouseWheelToHwnd siUlvpi\0"
 "DCompositionCreateDevice siUawpJ1\0"
 "DCompositionCreateDevice2 siU00pJ1\0"
 "DCompositionCreateDevice3 siU00pJ1\0"
@@ -3897,7 +3897,7 @@ const char wow_sigs[] =
 "DXGetErrorString9W spp\0"
 "DXTraceA spppppp\0"
 "DXTraceW spppppp\0"
-"DXVA2CreateDirect3DDeviceManager9 sipIkQ\0"
+"DXVA2CreateDirect3DDeviceManager9 sipIlR\0"
 "DXVA2CreateVideoService siU9spJ1\0"
 "DXVA2FixedToFloat cfi\0"
 "DXVA2FloatToFixed cif\0"
@@ -4494,7 +4494,7 @@ const char wow_sigs[] =
 "DibRelease spp\0"
 "DibSaveToStream sppp\0"
 "Direct3DCreate spppp\0"
-"Direct3DCreate8 sImIi\0"
+"Direct3DCreate8 sInJi\0"
 "Direct3DCreate9 sI9ci\0"
 "Direct3DCreate9Ex siiI9t\0"
 "Direct3DRMCreate spp\0"
@@ -5203,16 +5203,16 @@ const char wow_sigs[] =
 "EcSetObjectArrayProperty spppppp\0"
 "EcSetSubscriptionProperty sppppp\0"
 "EditSecurity sppp\0"
-"EditStreamClone siUmyImy\0"
-"EditStreamCopy siUmyppImy\0"
-"EditStreamCut siUmyppImy\0"
-"EditStreamPaste siUmyppUmyii\0"
+"EditStreamClone siUnzInz\0"
+"EditStreamCopy siUnzppInz\0"
+"EditStreamCut siUnzppInz\0"
+"EditStreamPaste siUnzppUnzii\0"
 "EditStreamSetInfo spppp\0"
-"EditStreamSetInfoA siUmypi\0"
-"EditStreamSetInfoW siUmypi\0"
+"EditStreamSetInfoA siUnzpi\0"
+"EditStreamSetInfoW siUnzpi\0"
 "EditStreamSetName sppp\0"
-"EditStreamSetNameA siUmyp\0"
-"EditStreamSetNameW siUmyp\0"
+"EditStreamSetNameA siUnzp\0"
+"EditStreamSetNameW siUnzp\0"
 "EditWndProc spppppp\0"
 "EditWndProc3d sppppp\0"
 "EdpContainerizeFile spppppp\0"
@@ -6040,10 +6040,10 @@ const char wow_sigs[] =
 "FindFirstStreamW sppipi\0"
 "FindFirstUrlCacheContainerA sppppp\0"
 "FindFirstUrlCacheContainerW sppppp\0"
-"FindFirstUrlCacheEntryA sppS7jp\0"
-"FindFirstUrlCacheEntryExA sppiiqS7jpppp\0"
-"FindFirstUrlCacheEntryExW sppiiqS7jpppp\0"
-"FindFirstUrlCacheEntryW sppS7jp\0"
+"FindFirstUrlCacheEntryA sppS7kp\0"
+"FindFirstUrlCacheEntryExA sppiiqS7kpppp\0"
+"FindFirstUrlCacheEntryExW sppiiqS7kpppp\0"
+"FindFirstUrlCacheEntryW sppS7kp\0"
 "FindFirstUrlCacheGroup spiipipp\0"
 "FindFirstVolumeA sppi\0"
 "FindFirstVolumeMountPointA spppi\0"
@@ -6067,10 +6067,10 @@ const char wow_sigs[] =
 "FindNextStreamW sipp\0"
 "FindNextUrlCacheContainerA spppp\0"
 "FindNextUrlCacheContainerW spppp\0"
-"FindNextUrlCacheEntryA sipS7jp\0"
-"FindNextUrlCacheEntryExA sipS7jpppp\0"
-"FindNextUrlCacheEntryExW sipS7jpppp\0"
-"FindNextUrlCacheEntryW sipS7jp\0"
+"FindNextUrlCacheEntryA sipS7kp\0"
+"FindNextUrlCacheEntryExA sipS7kpppp\0"
+"FindNextUrlCacheEntryExW sipS7kpppp\0"
+"FindNextUrlCacheEntryW sipS7kp\0"
 "FindNextUrlCacheGroup sippp\0"
 "FindNextVolumeA sippi\0"
 "FindNextVolumeMountPointA sippi\0"
@@ -6743,10 +6743,10 @@ const char wow_sigs[] =
 "GdipBitmapGetHistogram sipiipppp\0"
 "GdipBitmapGetHistogramSize siip\0"
 "GdipBitmapGetPixel sipiip\0"
-"GdipBitmapLockBits sippiiS7k\0"
+"GdipBitmapLockBits sippiiS7l\0"
 "GdipBitmapSetPixel sipiii\0"
 "GdipBitmapSetResolution sipff\0"
-"GdipBitmapUnlockBits sipS7k\0"
+"GdipBitmapUnlockBits sipS7l\0"
 "GdipClearPathMarkers sip\0"
 "GdipCloneBitmapArea siffffipP\0"
 "GdipCloneBitmapAreaI siiiiiipP\0"
@@ -6933,8 +6933,8 @@ const char wow_sigs[] =
 "GdipFillRectangles sipppi\0"
 "GdipFillRectanglesI sipppi\0"
 "GdipFillRegion sippp\0"
-"GdipFindFirstImageItem sipS7n\0"
-"GdipFindNextImageItem sipS7n\0"
+"GdipFindFirstImageItem sipS7o\0"
+"GdipFindNextImageItem sipS7o\0"
 "GdipFlattenPath sippf\0"
 "GdipFlush sipi\0"
 "GdipFontCollectionEnumerable sippp\0"
@@ -6944,7 +6944,7 @@ const char wow_sigs[] =
 "GdipGetAdjustableArrowCapHeight sipp\0"
 "GdipGetAdjustableArrowCapMiddleInset sipp\0"
 "GdipGetAdjustableArrowCapWidth sipp\0"
-"GdipGetAllPropertyItems sipiiS7m\0"
+"GdipGetAllPropertyItems sipiiS7n\0"
 "GdipGetBrushType sipp\0"
 "GdipGetCellAscent sipip\0"
 "GdipGetCellDescent sipip\0"
@@ -6965,7 +6965,7 @@ const char wow_sigs[] =
 "GdipGetEffectParameterSize sipp\0"
 "GdipGetEffectParameters sippp\0"
 "GdipGetEmHeight sipip\0"
-"GdipGetEncoderParameterList sippiS7l\0"
+"GdipGetEncoderParameterList sippiS7m\0"
 "GdipGetEncoderParameterListSize sippp\0"
 "GdipGetFamily sipP\0"
 "GdipGetFamilyName sippi\0"
@@ -6985,16 +6985,16 @@ const char wow_sigs[] =
 "GdipGetHemfFromMetafile sipP\0"
 "GdipGetImageAttributesAdjustedPalette sippi\0"
 "GdipGetImageBounds sippp\0"
-"GdipGetImageDecoders siiiS7o\0"
+"GdipGetImageDecoders siiiS7p\0"
 "GdipGetImageDecodersSize sipp\0"
 "GdipGetImageDimension sippp\0"
-"GdipGetImageEncoders siiiS7o\0"
+"GdipGetImageEncoders siiiS7p\0"
 "GdipGetImageEncodersSize sipp\0"
 "GdipGetImageFlags sipp\0"
 "GdipGetImageGraphicsContext sipP\0"
 "GdipGetImageHeight sipp\0"
 "GdipGetImageHorizontalResolution sipp\0"
-"GdipGetImageItemData sipS7n\0"
+"GdipGetImageItemData sipS7o\0"
 "GdipGetImagePalette sippi\0"
 "GdipGetImagePaletteSize sipp\0"
 "GdipGetImagePixelFormat sipp\0"
@@ -7076,7 +7076,7 @@ const char wow_sigs[] =
 "GdipGetPointCount sipp\0"
 "GdipGetPropertyCount sipp\0"
 "GdipGetPropertyIdList sipip\0"
-"GdipGetPropertyItem sipiiS7m\0"
+"GdipGetPropertyItem sipiiS7n\0"
 "GdipGetPropertyItemSize sipip\0"
 "GdipGetPropertySize sippp\0"
 "GdipGetRegionBounds sippp\0"
@@ -7194,11 +7194,11 @@ const char wow_sigs[] =
 "GdipRotatePenTransform sipfi\0"
 "GdipRotateTextureTransform sipfi\0"
 "GdipRotateWorldTransform sipfi\0"
-"GdipSaveAdd sipT7l\0"
-"GdipSaveAddImage sippT7l\0"
+"GdipSaveAdd sipT7m\0"
+"GdipSaveAddImage sippT7m\0"
 "GdipSaveGraphics sipp\0"
-"GdipSaveImageToFile sipppT7l\0"
-"GdipSaveImageToStream sipU0fpT7l\0"
+"GdipSaveImageToFile sipppT7m\0"
+"GdipSaveImageToStream sipU0fpT7m\0"
 "GdipScaleLineTransform sipffi\0"
 "GdipScaleMatrix sipffi\0"
 "GdipScalePathGradientTransform sipffi\0"
@@ -7285,7 +7285,7 @@ const char wow_sigs[] =
 "GdipSetPenUnit sipi\0"
 "GdipSetPenWidth sipf\0"
 "GdipSetPixelOffsetMode sipi\0"
-"GdipSetPropertyItem sipT7m\0"
+"GdipSetPropertyItem sipT7n\0"
 "GdipSetRenderingOrigin sipii\0"
 "GdipSetSmoothingMode sipi\0"
 "GdipSetSolidFillColor sipi\0"
@@ -7912,9 +7912,9 @@ const char wow_sigs[] =
 "GetIfTable2 siP\0"
 "GetIfTable2Ex siiP\0"
 "GetImageConfigInformation siS4Rp\0"
-"GetImageDecoders ciiiS7o\0"
+"GetImageDecoders ciiiS7p\0"
 "GetImageDecodersSize cipp\0"
-"GetImageEncoders ciiiS7o\0"
+"GetImageEncoders ciiiS7p\0"
 "GetImageEncodersSize cipp\0"
 "GetImageUnusedHeaderBytes siS4Rp\0"
 "GetInformationCodeAuthzLevelW spppppp\0"
@@ -8628,10 +8628,10 @@ const char wow_sigs[] =
 "GetUrlCacheConfigInfoA spppp\0"
 "GetUrlCacheConfigInfoW spppp\0"
 "GetUrlCacheEntryBinaryBlob spppppppp\0"
-"GetUrlCacheEntryInfoA sipS7jp\0"
-"GetUrlCacheEntryInfoExA sipS7jppppi\0"
-"GetUrlCacheEntryInfoExW sipS7jppppi\0"
-"GetUrlCacheEntryInfoW sipS7jp\0"
+"GetUrlCacheEntryInfoA sipS7kp\0"
+"GetUrlCacheEntryInfoExA sipS7kppppi\0"
+"GetUrlCacheEntryInfoExW sipS7kppppi\0"
+"GetUrlCacheEntryInfoW sipS7kp\0"
 "GetUrlCacheGroupAttributeA siqiippp\0"
 "GetUrlCacheGroupAttributeW siqiippp\0"
 "GetUrlCacheHeaderData sppp\0"
@@ -9077,8 +9077,8 @@ const char wow_sigs[] =
 "HttpCreateUrlGroup sppppp\0"
 "HttpDeleteServiceConfiguration spppppp\0"
 "HttpDuplicateDependencyHandle sppp\0"
-"HttpEndRequestA sipS7iii\0"
-"HttpEndRequestW sipS7iii\0"
+"HttpEndRequestA sipS7jii\0"
+"HttpEndRequestW sipS7jii\0"
 "HttpFlushResponseCache sppppp\0"
 "HttpGetCounters sppppppp\0"
 "HttpGetServerCredentials spppp\0"
@@ -9108,8 +9108,8 @@ const char wow_sigs[] =
 "HttpSendHttpResponse spppppppppppp\0"
 "HttpSendIdentifyResponse spp\0"
 "HttpSendRequestA sippipi\0"
-"HttpSendRequestExA sipS7iS7iii\0"
-"HttpSendRequestExW sipS7iS7iii\0"
+"HttpSendRequestExA sipS7jS7jii\0"
+"HttpSendRequestExW sipS7jS7jii\0"
 "HttpSendRequestW sippipi\0"
 "HttpSendResponseEntityBody spppppppppppp\0"
 "HttpSetRequestQueueProperty sppppppp\0"
@@ -9130,269 +9130,269 @@ const char wow_sigs[] =
 "HungWindowFromGhostWindow spp\0"
 "HvlQueryConnection spp\0"
 "HyphenateProc sipiip\0"
-"IAMAnalogVideoDecoder_get_AvailableTVFormats_Proxy siUlBp\0"
+"IAMAnalogVideoDecoder_get_AvailableTVFormats_Proxy siUmCp\0"
 "IAMAnalogVideoDecoder_get_AvailableTVFormats_Stub siU0mU0gS1mp\0"
-"IAMAnalogVideoDecoder_get_HorizontalLocked_Proxy siUlBp\0"
+"IAMAnalogVideoDecoder_get_HorizontalLocked_Proxy siUmCp\0"
 "IAMAnalogVideoDecoder_get_HorizontalLocked_Stub siU0mU0gS1mp\0"
-"IAMAnalogVideoDecoder_get_NumberOfLines_Proxy siUlBp\0"
+"IAMAnalogVideoDecoder_get_NumberOfLines_Proxy siUmCp\0"
 "IAMAnalogVideoDecoder_get_NumberOfLines_Stub siU0mU0gS1mp\0"
-"IAMAnalogVideoDecoder_get_OutputEnable_Proxy siUlBp\0"
+"IAMAnalogVideoDecoder_get_OutputEnable_Proxy siUmCp\0"
 "IAMAnalogVideoDecoder_get_OutputEnable_Stub siU0mU0gS1mp\0"
-"IAMAnalogVideoDecoder_get_TVFormat_Proxy siUlBp\0"
+"IAMAnalogVideoDecoder_get_TVFormat_Proxy siUmCp\0"
 "IAMAnalogVideoDecoder_get_TVFormat_Stub siU0mU0gS1mp\0"
-"IAMAnalogVideoDecoder_get_VCRHorizontalLocking_Proxy siUlBp\0"
+"IAMAnalogVideoDecoder_get_VCRHorizontalLocking_Proxy siUmCp\0"
 "IAMAnalogVideoDecoder_get_VCRHorizontalLocking_Stub siU0mU0gS1mp\0"
-"IAMAnalogVideoDecoder_put_OutputEnable_Proxy siUlBi\0"
+"IAMAnalogVideoDecoder_put_OutputEnable_Proxy siUmCi\0"
 "IAMAnalogVideoDecoder_put_OutputEnable_Stub siU0mU0gS1mp\0"
-"IAMAnalogVideoDecoder_put_TVFormat_Proxy siUlBi\0"
+"IAMAnalogVideoDecoder_put_TVFormat_Proxy siUmCi\0"
 "IAMAnalogVideoDecoder_put_TVFormat_Stub siU0mU0gS1mp\0"
-"IAMAnalogVideoDecoder_put_VCRHorizontalLocking_Proxy siUlBi\0"
+"IAMAnalogVideoDecoder_put_VCRHorizontalLocking_Proxy siUmCi\0"
 "IAMAnalogVideoDecoder_put_VCRHorizontalLocking_Stub siU0mU0gS1mp\0"
-"IAMAnalogVideoEncoder_get_AvailableTVFormats_Proxy siUlFp\0"
+"IAMAnalogVideoEncoder_get_AvailableTVFormats_Proxy siUmGp\0"
 "IAMAnalogVideoEncoder_get_AvailableTVFormats_Stub siU0mU0gS1mp\0"
-"IAMAnalogVideoEncoder_get_CCEnable_Proxy siUlFp\0"
+"IAMAnalogVideoEncoder_get_CCEnable_Proxy siUmGp\0"
 "IAMAnalogVideoEncoder_get_CCEnable_Stub siU0mU0gS1mp\0"
-"IAMAnalogVideoEncoder_get_CopyProtection_Proxy siUlFp\0"
+"IAMAnalogVideoEncoder_get_CopyProtection_Proxy siUmGp\0"
 "IAMAnalogVideoEncoder_get_CopyProtection_Stub siU0mU0gS1mp\0"
-"IAMAnalogVideoEncoder_get_TVFormat_Proxy siUlFp\0"
+"IAMAnalogVideoEncoder_get_TVFormat_Proxy siUmGp\0"
 "IAMAnalogVideoEncoder_get_TVFormat_Stub siU0mU0gS1mp\0"
-"IAMAnalogVideoEncoder_put_CCEnable_Proxy siUlFi\0"
+"IAMAnalogVideoEncoder_put_CCEnable_Proxy siUmGi\0"
 "IAMAnalogVideoEncoder_put_CCEnable_Stub siU0mU0gS1mp\0"
-"IAMAnalogVideoEncoder_put_CopyProtection_Proxy siUlFi\0"
+"IAMAnalogVideoEncoder_put_CopyProtection_Proxy siUmGi\0"
 "IAMAnalogVideoEncoder_put_CopyProtection_Stub siU0mU0gS1mp\0"
-"IAMAnalogVideoEncoder_put_TVFormat_Proxy siUlFi\0"
+"IAMAnalogVideoEncoder_put_TVFormat_Proxy siUmGi\0"
 "IAMAnalogVideoEncoder_put_TVFormat_Stub siU0mU0gS1mp\0"
-"IAMAudioInputMixer_get_BassRange_Proxy siUlAp\0"
+"IAMAudioInputMixer_get_BassRange_Proxy siUmBp\0"
 "IAMAudioInputMixer_get_BassRange_Stub siU0mU0gS1mp\0"
-"IAMAudioInputMixer_get_Bass_Proxy siUlAp\0"
+"IAMAudioInputMixer_get_Bass_Proxy siUmBp\0"
 "IAMAudioInputMixer_get_Bass_Stub siU0mU0gS1mp\0"
-"IAMAudioInputMixer_get_Enable_Proxy siUlAp\0"
+"IAMAudioInputMixer_get_Enable_Proxy siUmBp\0"
 "IAMAudioInputMixer_get_Enable_Stub siU0mU0gS1mp\0"
-"IAMAudioInputMixer_get_Loudness_Proxy siUlAp\0"
+"IAMAudioInputMixer_get_Loudness_Proxy siUmBp\0"
 "IAMAudioInputMixer_get_Loudness_Stub siU0mU0gS1mp\0"
-"IAMAudioInputMixer_get_MixLevel_Proxy siUlAp\0"
+"IAMAudioInputMixer_get_MixLevel_Proxy siUmBp\0"
 "IAMAudioInputMixer_get_MixLevel_Stub siU0mU0gS1mp\0"
-"IAMAudioInputMixer_get_Mono_Proxy siUlAp\0"
+"IAMAudioInputMixer_get_Mono_Proxy siUmBp\0"
 "IAMAudioInputMixer_get_Mono_Stub siU0mU0gS1mp\0"
-"IAMAudioInputMixer_get_Pan_Proxy siUlAp\0"
+"IAMAudioInputMixer_get_Pan_Proxy siUmBp\0"
 "IAMAudioInputMixer_get_Pan_Stub siU0mU0gS1mp\0"
-"IAMAudioInputMixer_get_TrebleRange_Proxy siUlAp\0"
+"IAMAudioInputMixer_get_TrebleRange_Proxy siUmBp\0"
 "IAMAudioInputMixer_get_TrebleRange_Stub siU0mU0gS1mp\0"
-"IAMAudioInputMixer_get_Treble_Proxy siUlAp\0"
+"IAMAudioInputMixer_get_Treble_Proxy siUmBp\0"
 "IAMAudioInputMixer_get_Treble_Stub siU0mU0gS1mp\0"
-"IAMAudioInputMixer_put_Bass_Proxy siUlAd\0"
+"IAMAudioInputMixer_put_Bass_Proxy siUmBd\0"
 "IAMAudioInputMixer_put_Bass_Stub siU0mU0gS1mp\0"
-"IAMAudioInputMixer_put_Enable_Proxy siUlAi\0"
+"IAMAudioInputMixer_put_Enable_Proxy siUmBi\0"
 "IAMAudioInputMixer_put_Enable_Stub siU0mU0gS1mp\0"
-"IAMAudioInputMixer_put_Loudness_Proxy siUlAi\0"
+"IAMAudioInputMixer_put_Loudness_Proxy siUmBi\0"
 "IAMAudioInputMixer_put_Loudness_Stub siU0mU0gS1mp\0"
-"IAMAudioInputMixer_put_MixLevel_Proxy siUlAd\0"
+"IAMAudioInputMixer_put_MixLevel_Proxy siUmBd\0"
 "IAMAudioInputMixer_put_MixLevel_Stub siU0mU0gS1mp\0"
-"IAMAudioInputMixer_put_Mono_Proxy siUlAi\0"
+"IAMAudioInputMixer_put_Mono_Proxy siUmBi\0"
 "IAMAudioInputMixer_put_Mono_Stub siU0mU0gS1mp\0"
-"IAMAudioInputMixer_put_Pan_Proxy siUlAd\0"
+"IAMAudioInputMixer_put_Pan_Proxy siUmBd\0"
 "IAMAudioInputMixer_put_Pan_Stub siU0mU0gS1mp\0"
-"IAMAudioInputMixer_put_Treble_Proxy siUlAd\0"
+"IAMAudioInputMixer_put_Treble_Proxy siUmBd\0"
 "IAMAudioInputMixer_put_Treble_Stub siU0mU0gS1mp\0"
-"IAMAudioRendererStats_GetStatParam_Proxy siUlZipp\0"
+"IAMAudioRendererStats_GetStatParam_Proxy siUn0ipp\0"
 "IAMAudioRendererStats_GetStatParam_Stub siU0mU0gS1mp\0"
-"IAMClockAdjust_SetClockDelta_Proxy siUlQq\0"
+"IAMClockAdjust_SetClockDelta_Proxy siUmRq\0"
 "IAMClockAdjust_SetClockDelta_Stub siU0mU0gS1mp\0"
-"IAMCollection_Item_Proxy siUliiI00\0"
+"IAMCollection_Item_Proxy siUmjiI00\0"
 "IAMCollection_Item_Stub siU0mU0gS1mp\0"
-"IAMCollection_get_Count_Proxy siUlip\0"
+"IAMCollection_get_Count_Proxy siUmjp\0"
 "IAMCollection_get_Count_Stub siU0mU0gS1mp\0"
-"IAMCollection_get__NewEnum_Proxy siUliI00\0"
+"IAMCollection_get__NewEnum_Proxy siUmjI00\0"
 "IAMCollection_get__NewEnum_Stub siU0mU0gS1mp\0"
-"IAMDecoderCaps_GetDecoderCaps_Proxy siUm9ip\0"
+"IAMDecoderCaps_GetDecoderCaps_Proxy siUnaip\0"
 "IAMDecoderCaps_GetDecoderCaps_Stub siU0mU0gS1mp\0"
-"IAMDevMemoryAllocator_Alloc_Proxy siUlMPp\0"
+"IAMDevMemoryAllocator_Alloc_Proxy siUmNPp\0"
 "IAMDevMemoryAllocator_Alloc_Stub siU0mU0gS1mp\0"
-"IAMDevMemoryAllocator_CheckMemory_Proxy siUlMp\0"
+"IAMDevMemoryAllocator_CheckMemory_Proxy siUmNp\0"
 "IAMDevMemoryAllocator_CheckMemory_Stub siU0mU0gS1mp\0"
-"IAMDevMemoryAllocator_Free_Proxy siUlMp\0"
+"IAMDevMemoryAllocator_Free_Proxy siUmNp\0"
 "IAMDevMemoryAllocator_Free_Stub siU0mU0gS1mp\0"
-"IAMDevMemoryAllocator_GetDevMemoryObject_Proxy siUlMI00U00\0"
+"IAMDevMemoryAllocator_GetDevMemoryObject_Proxy siUmNI00U00\0"
 "IAMDevMemoryAllocator_GetDevMemoryObject_Stub siU0mU0gS1mp\0"
-"IAMDevMemoryAllocator_GetInfo_Proxy siUlMpppp\0"
+"IAMDevMemoryAllocator_GetInfo_Proxy siUmNpppp\0"
 "IAMDevMemoryAllocator_GetInfo_Stub siU0mU0gS1mp\0"
-"IAMDevMemoryControl_GetDevId_Proxy siUlNp\0"
+"IAMDevMemoryControl_GetDevId_Proxy siUmOp\0"
 "IAMDevMemoryControl_GetDevId_Stub siU0mU0gS1mp\0"
-"IAMDevMemoryControl_QueryWriteSync_Proxy siUlN\0"
+"IAMDevMemoryControl_QueryWriteSync_Proxy siUmO\0"
 "IAMDevMemoryControl_QueryWriteSync_Stub siU0mU0gS1mp\0"
-"IAMDevMemoryControl_WriteSync_Proxy siUlN\0"
+"IAMDevMemoryControl_WriteSync_Proxy siUmO\0"
 "IAMDevMemoryControl_WriteSync_Stub siU0mU0gS1mp\0"
-"IAMDeviceRemoval_DeviceInfo_Proxy siUlUpP\0"
+"IAMDeviceRemoval_DeviceInfo_Proxy siUmVpP\0"
 "IAMDeviceRemoval_DeviceInfo_Stub siU0mU0gS1mp\0"
-"IAMDeviceRemoval_Disassociate_Proxy siUlU\0"
+"IAMDeviceRemoval_Disassociate_Proxy siUmV\0"
 "IAMDeviceRemoval_Disassociate_Stub siU0mU0gS1mp\0"
-"IAMDeviceRemoval_Reassociate_Proxy siUlU\0"
+"IAMDeviceRemoval_Reassociate_Proxy siUmV\0"
 "IAMDeviceRemoval_Reassociate_Stub siU0mU0gS1mp\0"
-"IAMExtDevice_Calibrate_Proxy siUlHiip\0"
+"IAMExtDevice_Calibrate_Proxy siUmIiip\0"
 "IAMExtDevice_Calibrate_Stub siU0mU0gS1mp\0"
-"IAMExtDevice_GetCapability_Proxy siUlHipp\0"
+"IAMExtDevice_GetCapability_Proxy siUmIipp\0"
 "IAMExtDevice_GetCapability_Stub siU0mU0gS1mp\0"
-"IAMExtDevice_get_DevicePort_Proxy siUlHp\0"
+"IAMExtDevice_get_DevicePort_Proxy siUmIp\0"
 "IAMExtDevice_get_DevicePort_Stub siU0mU0gS1mp\0"
-"IAMExtDevice_get_DevicePower_Proxy siUlHp\0"
+"IAMExtDevice_get_DevicePower_Proxy siUmIp\0"
 "IAMExtDevice_get_DevicePower_Stub siU0mU0gS1mp\0"
-"IAMExtDevice_get_ExternalDeviceID_Proxy siUlHP\0"
+"IAMExtDevice_get_ExternalDeviceID_Proxy siUmIP\0"
 "IAMExtDevice_get_ExternalDeviceID_Stub siU0mU0gS1mp\0"
-"IAMExtDevice_get_ExternalDeviceVersion_Proxy siUlHP\0"
+"IAMExtDevice_get_ExternalDeviceVersion_Proxy siUmIP\0"
 "IAMExtDevice_get_ExternalDeviceVersion_Stub siU0mU0gS1mp\0"
-"IAMExtDevice_put_DevicePort_Proxy siUlHi\0"
+"IAMExtDevice_put_DevicePort_Proxy siUmIi\0"
 "IAMExtDevice_put_DevicePort_Stub siU0mU0gS1mp\0"
-"IAMExtDevice_put_DevicePower_Proxy siUlHi\0"
+"IAMExtDevice_put_DevicePower_Proxy siUmIi\0"
 "IAMExtDevice_put_DevicePower_Stub siU0mU0gS1mp\0"
-"IAMExtTransport_GetBump_Proxy siUlIpp\0"
+"IAMExtTransport_GetBump_Proxy siUmJpp\0"
 "IAMExtTransport_GetBump_Stub siU0mU0gS1mp\0"
-"IAMExtTransport_GetCapability_Proxy siUlIipp\0"
+"IAMExtTransport_GetCapability_Proxy siUmJipp\0"
 "IAMExtTransport_GetCapability_Stub siU0mU0gS1mp\0"
-"IAMExtTransport_GetChase_Proxy siUlIppP\0"
+"IAMExtTransport_GetChase_Proxy siUmJppP\0"
 "IAMExtTransport_GetChase_Stub siU0mU0gS1mp\0"
-"IAMExtTransport_GetEditPropertySet_Proxy siUlIip\0"
+"IAMExtTransport_GetEditPropertySet_Proxy siUmJip\0"
 "IAMExtTransport_GetEditPropertySet_Stub siU0mU0gS1mp\0"
-"IAMExtTransport_GetEditProperty_Proxy siUlIiip\0"
+"IAMExtTransport_GetEditProperty_Proxy siUmJiip\0"
 "IAMExtTransport_GetEditProperty_Stub siU0mU0gS1mp\0"
-"IAMExtTransport_GetStatus_Proxy siUlIip\0"
+"IAMExtTransport_GetStatus_Proxy siUmJip\0"
 "IAMExtTransport_GetStatus_Stub siU0mU0gS1mp\0"
-"IAMExtTransport_GetTransportAudioParameters_Proxy siUlIip\0"
+"IAMExtTransport_GetTransportAudioParameters_Proxy siUmJip\0"
 "IAMExtTransport_GetTransportAudioParameters_Stub siU0mU0gS1mp\0"
-"IAMExtTransport_GetTransportBasicParameters_Proxy siUlIipP\0"
+"IAMExtTransport_GetTransportBasicParameters_Proxy siUmJipP\0"
 "IAMExtTransport_GetTransportBasicParameters_Stub siU0mU0gS1mp\0"
-"IAMExtTransport_GetTransportVideoParameters_Proxy siUlIip\0"
+"IAMExtTransport_GetTransportVideoParameters_Proxy siUmJip\0"
 "IAMExtTransport_GetTransportVideoParameters_Stub siU0mU0gS1mp\0"
-"IAMExtTransport_SetBump_Proxy siUlIii\0"
+"IAMExtTransport_SetBump_Proxy siUmJii\0"
 "IAMExtTransport_SetBump_Stub siU0mU0gS1mp\0"
-"IAMExtTransport_SetChase_Proxy siUlIiii\0"
+"IAMExtTransport_SetChase_Proxy siUmJiii\0"
 "IAMExtTransport_SetChase_Stub siU0mU0gS1mp\0"
-"IAMExtTransport_SetEditPropertySet_Proxy siUlIpi\0"
+"IAMExtTransport_SetEditPropertySet_Proxy siUmJpi\0"
 "IAMExtTransport_SetEditPropertySet_Stub siU0mU0gS1mp\0"
-"IAMExtTransport_SetEditProperty_Proxy siUlIiii\0"
+"IAMExtTransport_SetEditProperty_Proxy siUmJiii\0"
 "IAMExtTransport_SetEditProperty_Stub siU0mU0gS1mp\0"
-"IAMExtTransport_SetTransportAudioParameters_Proxy siUlIii\0"
+"IAMExtTransport_SetTransportAudioParameters_Proxy siUmJii\0"
 "IAMExtTransport_SetTransportAudioParameters_Stub siU0mU0gS1mp\0"
-"IAMExtTransport_SetTransportBasicParameters_Proxy siUlIiip\0"
+"IAMExtTransport_SetTransportBasicParameters_Proxy siUmJiip\0"
 "IAMExtTransport_SetTransportBasicParameters_Stub siU0mU0gS1mp\0"
-"IAMExtTransport_SetTransportVideoParameters_Proxy siUlIii\0"
+"IAMExtTransport_SetTransportVideoParameters_Proxy siUmJii\0"
 "IAMExtTransport_SetTransportVideoParameters_Stub siU0mU0gS1mp\0"
-"IAMExtTransport_get_AntiClogControl_Proxy siUlIp\0"
+"IAMExtTransport_get_AntiClogControl_Proxy siUmJp\0"
 "IAMExtTransport_get_AntiClogControl_Stub siU0mU0gS1mp\0"
-"IAMExtTransport_get_EditStart_Proxy siUlIp\0"
+"IAMExtTransport_get_EditStart_Proxy siUmJp\0"
 "IAMExtTransport_get_EditStart_Stub siU0mU0gS1mp\0"
-"IAMExtTransport_get_LocalControl_Proxy siUlIp\0"
+"IAMExtTransport_get_LocalControl_Proxy siUmJp\0"
 "IAMExtTransport_get_LocalControl_Stub siU0mU0gS1mp\0"
-"IAMExtTransport_get_MediaState_Proxy siUlIp\0"
+"IAMExtTransport_get_MediaState_Proxy siUmJp\0"
 "IAMExtTransport_get_MediaState_Stub siU0mU0gS1mp\0"
-"IAMExtTransport_get_Mode_Proxy siUlIp\0"
+"IAMExtTransport_get_Mode_Proxy siUmJp\0"
 "IAMExtTransport_get_Mode_Stub siU0mU0gS1mp\0"
-"IAMExtTransport_get_Rate_Proxy siUlIp\0"
+"IAMExtTransport_get_Rate_Proxy siUmJp\0"
 "IAMExtTransport_get_Rate_Stub siU0mU0gS1mp\0"
-"IAMExtTransport_put_AntiClogControl_Proxy siUlIi\0"
+"IAMExtTransport_put_AntiClogControl_Proxy siUmJi\0"
 "IAMExtTransport_put_AntiClogControl_Stub siU0mU0gS1mp\0"
-"IAMExtTransport_put_EditStart_Proxy siUlIi\0"
+"IAMExtTransport_put_EditStart_Proxy siUmJi\0"
 "IAMExtTransport_put_EditStart_Stub siU0mU0gS1mp\0"
-"IAMExtTransport_put_LocalControl_Proxy siUlIi\0"
+"IAMExtTransport_put_LocalControl_Proxy siUmJi\0"
 "IAMExtTransport_put_LocalControl_Stub siU0mU0gS1mp\0"
-"IAMExtTransport_put_MediaState_Proxy siUlIi\0"
+"IAMExtTransport_put_MediaState_Proxy siUmJi\0"
 "IAMExtTransport_put_MediaState_Stub siU0mU0gS1mp\0"
-"IAMExtTransport_put_Mode_Proxy siUlIi\0"
+"IAMExtTransport_put_Mode_Proxy siUmJi\0"
 "IAMExtTransport_put_Mode_Stub siU0mU0gS1mp\0"
-"IAMExtTransport_put_Rate_Proxy siUlId\0"
+"IAMExtTransport_put_Rate_Proxy siUmJd\0"
 "IAMExtTransport_put_Rate_Stub siU0mU0gS1mp\0"
-"IAMGraphStreams_FindUpstreamInterface_Proxy siUm0UfcpJ2i\0"
+"IAMGraphStreams_FindUpstreamInterface_Proxy siUn1UfcpJ2i\0"
 "IAMGraphStreams_FindUpstreamInterface_Stub siU0mU0gS1mp\0"
-"IAMGraphStreams_SetMaxGraphLatency_Proxy siUm0q\0"
+"IAMGraphStreams_SetMaxGraphLatency_Proxy siUn1q\0"
 "IAMGraphStreams_SetMaxGraphLatency_Stub siU0mU0gS1mp\0"
-"IAMGraphStreams_SyncUsingStreamOffset_Proxy siUm0i\0"
+"IAMGraphStreams_SyncUsingStreamOffset_Proxy siUn1i\0"
 "IAMGraphStreams_SyncUsingStreamOffset_Stub siU0mU0gS1mp\0"
-"IAMOpenProgress_AbortOperation_Proxy siUm2\0"
+"IAMOpenProgress_AbortOperation_Proxy siUn3\0"
 "IAMOpenProgress_AbortOperation_Stub siU0mU0gS1mp\0"
-"IAMOpenProgress_QueryProgress_Proxy siUm2pp\0"
+"IAMOpenProgress_QueryProgress_Proxy siUn3pp\0"
 "IAMOpenProgress_QueryProgress_Stub siU0mU0gS1mp\0"
-"IAMOverlayFX_GetOverlayFX_Proxy siUm1p\0"
+"IAMOverlayFX_GetOverlayFX_Proxy siUn2p\0"
 "IAMOverlayFX_GetOverlayFX_Stub siU0mU0gS1mp\0"
-"IAMOverlayFX_QueryOverlayFXCaps_Proxy siUm1p\0"
+"IAMOverlayFX_QueryOverlayFXCaps_Proxy siUn2p\0"
 "IAMOverlayFX_QueryOverlayFXCaps_Stub siU0mU0gS1mp\0"
-"IAMOverlayFX_SetOverlayFX_Proxy siUm1i\0"
+"IAMOverlayFX_SetOverlayFX_Proxy siUn2i\0"
 "IAMOverlayFX_SetOverlayFX_Stub siU0mU0gS1mp\0"
-"IAMPhysicalPinInfo_GetPhysicalType_Proxy siUlGpP\0"
+"IAMPhysicalPinInfo_GetPhysicalType_Proxy siUmHpP\0"
 "IAMPhysicalPinInfo_GetPhysicalType_Stub siU0mU0gS1mp\0"
-"IAMResourceControl_Reserve_Proxy siUlPip\0"
+"IAMResourceControl_Reserve_Proxy siUmQip\0"
 "IAMResourceControl_Reserve_Stub siU0mU0gS1mp\0"
-"IAMStats_AddValue_Proxy siUlwid\0"
+"IAMStats_AddValue_Proxy siUmxid\0"
 "IAMStats_AddValue_Stub siU0mU0gS1mp\0"
-"IAMStats_GetIndex_Proxy siUlwpip\0"
+"IAMStats_GetIndex_Proxy siUmxpip\0"
 "IAMStats_GetIndex_Stub siU0mU0gS1mp\0"
-"IAMStats_GetValueByIndex_Proxy siUlwiPpppppp\0"
+"IAMStats_GetValueByIndex_Proxy siUmxiPpppppp\0"
 "IAMStats_GetValueByIndex_Stub siU0mU0gS1mp\0"
-"IAMStats_GetValueByName_Proxy siUlwpppppppp\0"
+"IAMStats_GetValueByName_Proxy siUmxpppppppp\0"
 "IAMStats_GetValueByName_Stub siU0mU0gS1mp\0"
-"IAMStats_Reset_Proxy siUlw\0"
+"IAMStats_Reset_Proxy siUmx\0"
 "IAMStats_Reset_Stub siU0mU0gS1mp\0"
-"IAMStats_get_Count_Proxy siUlwp\0"
+"IAMStats_get_Count_Proxy siUmxp\0"
 "IAMStats_get_Count_Stub siU0mU0gS1mp\0"
-"IAMStreamSelect_Count_Proxy siUlOp\0"
+"IAMStreamSelect_Count_Proxy siUmPp\0"
 "IAMStreamSelect_Count_Stub siU0mU0gS1mp\0"
-"IAMStreamSelect_Enable_Proxy siUlOii\0"
+"IAMStreamSelect_Enable_Proxy siUmPii\0"
 "IAMStreamSelect_Enable_Stub siU0mU0gS1mp\0"
-"IAMStreamSelect_Info_Proxy siUlOiPpppPI00I00\0"
+"IAMStreamSelect_Info_Proxy siUmPiPpppPI00I00\0"
 "IAMStreamSelect_Info_Stub siU0mU0gS1mp\0"
-"IAMTVAudioNotification_OnEvent_Proxy siUlEi\0"
+"IAMTVAudioNotification_OnEvent_Proxy siUmFi\0"
 "IAMTVAudioNotification_OnEvent_Stub siU0mU0gS1mp\0"
-"IAMTVAudio_GetAvailableTVAudioModes_Proxy siUlDp\0"
+"IAMTVAudio_GetAvailableTVAudioModes_Proxy siUmEp\0"
 "IAMTVAudio_GetAvailableTVAudioModes_Stub siU0mU0gS1mp\0"
-"IAMTVAudio_GetHardwareSupportedTVAudioModes_Proxy siUlDp\0"
+"IAMTVAudio_GetHardwareSupportedTVAudioModes_Proxy siUmEp\0"
 "IAMTVAudio_GetHardwareSupportedTVAudioModes_Stub siU0mU0gS1mp\0"
-"IAMTVAudio_RegisterNotificationCallBack_Proxy siUlDUgci\0"
+"IAMTVAudio_RegisterNotificationCallBack_Proxy siUmEUgci\0"
 "IAMTVAudio_RegisterNotificationCallBack_Stub siU0mU0gS1mp\0"
-"IAMTVAudio_UnRegisterNotificationCallBack_Proxy siUlDUgc\0"
+"IAMTVAudio_UnRegisterNotificationCallBack_Proxy siUmEUgc\0"
 "IAMTVAudio_UnRegisterNotificationCallBack_Stub siU0mU0gS1mp\0"
-"IAMTVAudio_get_TVAudioMode_Proxy siUlDp\0"
+"IAMTVAudio_get_TVAudioMode_Proxy siUmEp\0"
 "IAMTVAudio_get_TVAudioMode_Stub siU0mU0gS1mp\0"
-"IAMTVAudio_put_TVAudioMode_Proxy siUlDi\0"
+"IAMTVAudio_put_TVAudioMode_Proxy siUmEi\0"
 "IAMTVAudio_put_TVAudioMode_Stub siU0mU0gS1mp\0"
-"IAMTimecodeDisplay_GetTCDisplayEnable_Proxy siUlLp\0"
+"IAMTimecodeDisplay_GetTCDisplayEnable_Proxy siUmMp\0"
 "IAMTimecodeDisplay_GetTCDisplayEnable_Stub siU0mU0gS1mp\0"
-"IAMTimecodeDisplay_GetTCDisplay_Proxy siUlLip\0"
+"IAMTimecodeDisplay_GetTCDisplay_Proxy siUmMip\0"
 "IAMTimecodeDisplay_GetTCDisplay_Stub siU0mU0gS1mp\0"
-"IAMTimecodeDisplay_SetTCDisplayEnable_Proxy siUlLi\0"
+"IAMTimecodeDisplay_SetTCDisplayEnable_Proxy siUmMi\0"
 "IAMTimecodeDisplay_SetTCDisplayEnable_Stub siU0mU0gS1mp\0"
-"IAMTimecodeDisplay_SetTCDisplay_Proxy siUlLii\0"
+"IAMTimecodeDisplay_SetTCDisplay_Proxy siUmMii\0"
 "IAMTimecodeDisplay_SetTCDisplay_Stub siU0mU0gS1mp\0"
-"IAMTimecodeGenerator_GetTCGMode_Proxy siUlKip\0"
+"IAMTimecodeGenerator_GetTCGMode_Proxy siUmLip\0"
 "IAMTimecodeGenerator_GetTCGMode_Stub siU0mU0gS1mp\0"
-"IAMTimecodeGenerator_GetTimecode_Proxy siUlKp\0"
+"IAMTimecodeGenerator_GetTimecode_Proxy siUmLp\0"
 "IAMTimecodeGenerator_GetTimecode_Stub siU0mU0gS1mp\0"
-"IAMTimecodeGenerator_SetTCGMode_Proxy siUlKii\0"
+"IAMTimecodeGenerator_SetTCGMode_Proxy siUmLii\0"
 "IAMTimecodeGenerator_SetTCGMode_Stub siU0mU0gS1mp\0"
-"IAMTimecodeGenerator_SetTimecode_Proxy siUlKp\0"
+"IAMTimecodeGenerator_SetTimecode_Proxy siUmLp\0"
 "IAMTimecodeGenerator_SetTimecode_Stub siU0mU0gS1mp\0"
-"IAMTimecodeGenerator_get_VITCLine_Proxy siUlKp\0"
+"IAMTimecodeGenerator_get_VITCLine_Proxy siUmLp\0"
 "IAMTimecodeGenerator_get_VITCLine_Stub siU0mU0gS1mp\0"
-"IAMTimecodeGenerator_put_VITCLine_Proxy siUlKi\0"
+"IAMTimecodeGenerator_put_VITCLine_Proxy siUmLi\0"
 "IAMTimecodeGenerator_put_VITCLine_Stub siU0mU0gS1mp\0"
-"IAMTimecodeReader_GetTCRMode_Proxy siUlJip\0"
+"IAMTimecodeReader_GetTCRMode_Proxy siUmKip\0"
 "IAMTimecodeReader_GetTCRMode_Stub siU0mU0gS1mp\0"
-"IAMTimecodeReader_GetTimecode_Proxy siUlJp\0"
+"IAMTimecodeReader_GetTimecode_Proxy siUmKp\0"
 "IAMTimecodeReader_GetTimecode_Stub siU0mU0gS1mp\0"
-"IAMTimecodeReader_SetTCRMode_Proxy siUlJii\0"
+"IAMTimecodeReader_SetTCRMode_Proxy siUmKii\0"
 "IAMTimecodeReader_SetTCRMode_Stub siU0mU0gS1mp\0"
-"IAMTimecodeReader_get_VITCLine_Proxy siUlJp\0"
+"IAMTimecodeReader_get_VITCLine_Proxy siUmKp\0"
 "IAMTimecodeReader_get_VITCLine_Stub siU0mU0gS1mp\0"
-"IAMTimecodeReader_put_VITCLine_Proxy siUlJi\0"
+"IAMTimecodeReader_put_VITCLine_Proxy siUmKi\0"
 "IAMTimecodeReader_put_VITCLine_Stub siU0mU0gS1mp\0"
-"IAMVfwCompressDialogs_GetState_Proxy siUlzpp\0"
+"IAMVfwCompressDialogs_GetState_Proxy siUmApp\0"
 "IAMVfwCompressDialogs_GetState_Stub siU0mU0gS1mp\0"
-"IAMVfwCompressDialogs_SendDriverMessage_Proxy siUlziii\0"
+"IAMVfwCompressDialogs_SendDriverMessage_Proxy siUmAiii\0"
 "IAMVfwCompressDialogs_SendDriverMessage_Stub siU0mU0gS1mp\0"
-"IAMVfwCompressDialogs_SetState_Proxy siUlzpi\0"
+"IAMVfwCompressDialogs_SetState_Proxy siUmApi\0"
 "IAMVfwCompressDialogs_SetState_Stub siU0mU0gS1mp\0"
-"IAMVfwCompressDialogs_ShowDialog_Proxy siUlzip\0"
+"IAMVfwCompressDialogs_ShowDialog_Proxy siUmAip\0"
 "IAMVfwCompressDialogs_ShowDialog_Stub siU0mU0gS1mp\0"
-"IAMVideoDecimationProperties_QueryDecimationUsage_Proxy siUlTp\0"
+"IAMVideoDecimationProperties_QueryDecimationUsage_Proxy siUmUp\0"
 "IAMVideoDecimationProperties_QueryDecimationUsage_Stub siU0mU0gS1mp\0"
-"IAMVideoDecimationProperties_SetDecimationUsage_Proxy siUlTi\0"
+"IAMVideoDecimationProperties_SetDecimationUsage_Proxy siUmUi\0"
 "IAMVideoDecimationProperties_SetDecimationUsage_Stub siU0mU0gS1mp\0"
 "IAccIdentity_GetIdentityString_Proxy siUjbiPp\0"
 "IAccIdentity_GetIdentityString_Stub siU0mU0gS1mp\0"
@@ -9458,89 +9458,89 @@ const char wow_sigs[] =
 "IAdviseSink_RemoteOnSave_Stub siU0mU0gS1mp\0"
 "IAdviseSink_RemoteOnViewChange_Proxy siU16ii\0"
 "IAdviseSink_RemoteOnViewChange_Stub siU0mU0gS1mp\0"
-"IBPCSatelliteTuner_IsTapingPermitted_Proxy siUlC\0"
+"IBPCSatelliteTuner_IsTapingPermitted_Proxy siUmD\0"
 "IBPCSatelliteTuner_IsTapingPermitted_Stub siU0mU0gS1mp\0"
-"IBPCSatelliteTuner_get_DefaultSubChannelTypes_Proxy siUlCpp\0"
+"IBPCSatelliteTuner_get_DefaultSubChannelTypes_Proxy siUmDpp\0"
 "IBPCSatelliteTuner_get_DefaultSubChannelTypes_Stub siU0mU0gS1mp\0"
-"IBPCSatelliteTuner_put_DefaultSubChannelTypes_Proxy siUlCii\0"
+"IBPCSatelliteTuner_put_DefaultSubChannelTypes_Proxy siUmDii\0"
 "IBPCSatelliteTuner_put_DefaultSubChannelTypes_Stub siU0mU0gS1mp\0"
 "IBandSite_QueryBand_Proxy siU7iiI6Rppi\0"
 "IBandSite_QueryBand_Stub siU7iiI6Rppi\0"
 "IBandSite_RemoteQueryBand_Proxy siU7iiI6Rppi\0"
 "IBandSite_RemoteQueryBand_Stub siU0mU0gS1mp\0"
-"IBasicAudio_get_Balance_Proxy siUlmp\0"
+"IBasicAudio_get_Balance_Proxy siUmnp\0"
 "IBasicAudio_get_Balance_Stub siU0mU0gS1mp\0"
-"IBasicAudio_get_Volume_Proxy siUlmp\0"
+"IBasicAudio_get_Volume_Proxy siUmnp\0"
 "IBasicAudio_get_Volume_Stub siU0mU0gS1mp\0"
-"IBasicAudio_put_Balance_Proxy siUlmi\0"
+"IBasicAudio_put_Balance_Proxy siUmni\0"
 "IBasicAudio_put_Balance_Stub siU0mU0gS1mp\0"
-"IBasicAudio_put_Volume_Proxy siUlmi\0"
+"IBasicAudio_put_Volume_Proxy siUmni\0"
 "IBasicAudio_put_Volume_Stub siU0mU0gS1mp\0"
-"IBasicVideo2_GetPreferredAspectRatio_Proxy siUlppp\0"
+"IBasicVideo2_GetPreferredAspectRatio_Proxy siUmqpp\0"
 "IBasicVideo2_GetPreferredAspectRatio_Stub siU0mU0gS1mp\0"
-"IBasicVideo_GetCurrentImage_Proxy siUlopp\0"
+"IBasicVideo_GetCurrentImage_Proxy siUmppp\0"
 "IBasicVideo_GetCurrentImage_Stub siU0mU0gS1mp\0"
-"IBasicVideo_GetDestinationPosition_Proxy siUlopppp\0"
+"IBasicVideo_GetDestinationPosition_Proxy siUmppppp\0"
 "IBasicVideo_GetDestinationPosition_Stub siU0mU0gS1mp\0"
-"IBasicVideo_GetSourcePosition_Proxy siUlopppp\0"
+"IBasicVideo_GetSourcePosition_Proxy siUmppppp\0"
 "IBasicVideo_GetSourcePosition_Stub siU0mU0gS1mp\0"
-"IBasicVideo_GetVideoPaletteEntries_Proxy siUloiipp\0"
+"IBasicVideo_GetVideoPaletteEntries_Proxy siUmpiipp\0"
 "IBasicVideo_GetVideoPaletteEntries_Stub siU0mU0gS1mp\0"
-"IBasicVideo_GetVideoSize_Proxy siUlopp\0"
+"IBasicVideo_GetVideoSize_Proxy siUmppp\0"
 "IBasicVideo_GetVideoSize_Stub siU0mU0gS1mp\0"
-"IBasicVideo_IsUsingDefaultDestination_Proxy siUlo\0"
+"IBasicVideo_IsUsingDefaultDestination_Proxy siUmp\0"
 "IBasicVideo_IsUsingDefaultDestination_Stub siU0mU0gS1mp\0"
-"IBasicVideo_IsUsingDefaultSource_Proxy siUlo\0"
+"IBasicVideo_IsUsingDefaultSource_Proxy siUmp\0"
 "IBasicVideo_IsUsingDefaultSource_Stub siU0mU0gS1mp\0"
-"IBasicVideo_SetDefaultDestinationPosition_Proxy siUlo\0"
+"IBasicVideo_SetDefaultDestinationPosition_Proxy siUmp\0"
 "IBasicVideo_SetDefaultDestinationPosition_Stub siU0mU0gS1mp\0"
-"IBasicVideo_SetDefaultSourcePosition_Proxy siUlo\0"
+"IBasicVideo_SetDefaultSourcePosition_Proxy siUmp\0"
 "IBasicVideo_SetDefaultSourcePosition_Stub siU0mU0gS1mp\0"
-"IBasicVideo_SetDestinationPosition_Proxy siUloiiii\0"
+"IBasicVideo_SetDestinationPosition_Proxy siUmpiiii\0"
 "IBasicVideo_SetDestinationPosition_Stub siU0mU0gS1mp\0"
-"IBasicVideo_SetSourcePosition_Proxy siUloiiii\0"
+"IBasicVideo_SetSourcePosition_Proxy siUmpiiii\0"
 "IBasicVideo_SetSourcePosition_Stub siU0mU0gS1mp\0"
-"IBasicVideo_get_AvgTimePerFrame_Proxy siUlop\0"
+"IBasicVideo_get_AvgTimePerFrame_Proxy siUmpp\0"
 "IBasicVideo_get_AvgTimePerFrame_Stub siU0mU0gS1mp\0"
-"IBasicVideo_get_BitErrorRate_Proxy siUlop\0"
+"IBasicVideo_get_BitErrorRate_Proxy siUmpp\0"
 "IBasicVideo_get_BitErrorRate_Stub siU0mU0gS1mp\0"
-"IBasicVideo_get_BitRate_Proxy siUlop\0"
+"IBasicVideo_get_BitRate_Proxy siUmpp\0"
 "IBasicVideo_get_BitRate_Stub siU0mU0gS1mp\0"
-"IBasicVideo_get_DestinationHeight_Proxy siUlop\0"
+"IBasicVideo_get_DestinationHeight_Proxy siUmpp\0"
 "IBasicVideo_get_DestinationHeight_Stub siU0mU0gS1mp\0"
-"IBasicVideo_get_DestinationLeft_Proxy siUlop\0"
+"IBasicVideo_get_DestinationLeft_Proxy siUmpp\0"
 "IBasicVideo_get_DestinationLeft_Stub siU0mU0gS1mp\0"
-"IBasicVideo_get_DestinationTop_Proxy siUlop\0"
+"IBasicVideo_get_DestinationTop_Proxy siUmpp\0"
 "IBasicVideo_get_DestinationTop_Stub siU0mU0gS1mp\0"
-"IBasicVideo_get_DestinationWidth_Proxy siUlop\0"
+"IBasicVideo_get_DestinationWidth_Proxy siUmpp\0"
 "IBasicVideo_get_DestinationWidth_Stub siU0mU0gS1mp\0"
-"IBasicVideo_get_SourceHeight_Proxy siUlop\0"
+"IBasicVideo_get_SourceHeight_Proxy siUmpp\0"
 "IBasicVideo_get_SourceHeight_Stub siU0mU0gS1mp\0"
-"IBasicVideo_get_SourceLeft_Proxy siUlop\0"
+"IBasicVideo_get_SourceLeft_Proxy siUmpp\0"
 "IBasicVideo_get_SourceLeft_Stub siU0mU0gS1mp\0"
-"IBasicVideo_get_SourceTop_Proxy siUlop\0"
+"IBasicVideo_get_SourceTop_Proxy siUmpp\0"
 "IBasicVideo_get_SourceTop_Stub siU0mU0gS1mp\0"
-"IBasicVideo_get_SourceWidth_Proxy siUlop\0"
+"IBasicVideo_get_SourceWidth_Proxy siUmpp\0"
 "IBasicVideo_get_SourceWidth_Stub siU0mU0gS1mp\0"
-"IBasicVideo_get_VideoHeight_Proxy siUlop\0"
+"IBasicVideo_get_VideoHeight_Proxy siUmpp\0"
 "IBasicVideo_get_VideoHeight_Stub siU0mU0gS1mp\0"
-"IBasicVideo_get_VideoWidth_Proxy siUlop\0"
+"IBasicVideo_get_VideoWidth_Proxy siUmpp\0"
 "IBasicVideo_get_VideoWidth_Stub siU0mU0gS1mp\0"
-"IBasicVideo_put_DestinationHeight_Proxy siUloi\0"
+"IBasicVideo_put_DestinationHeight_Proxy siUmpi\0"
 "IBasicVideo_put_DestinationHeight_Stub siU0mU0gS1mp\0"
-"IBasicVideo_put_DestinationLeft_Proxy siUloi\0"
+"IBasicVideo_put_DestinationLeft_Proxy siUmpi\0"
 "IBasicVideo_put_DestinationLeft_Stub siU0mU0gS1mp\0"
-"IBasicVideo_put_DestinationTop_Proxy siUloi\0"
+"IBasicVideo_put_DestinationTop_Proxy siUmpi\0"
 "IBasicVideo_put_DestinationTop_Stub siU0mU0gS1mp\0"
-"IBasicVideo_put_DestinationWidth_Proxy siUloi\0"
+"IBasicVideo_put_DestinationWidth_Proxy siUmpi\0"
 "IBasicVideo_put_DestinationWidth_Stub siU0mU0gS1mp\0"
-"IBasicVideo_put_SourceHeight_Proxy siUloi\0"
+"IBasicVideo_put_SourceHeight_Proxy siUmpi\0"
 "IBasicVideo_put_SourceHeight_Stub siU0mU0gS1mp\0"
-"IBasicVideo_put_SourceLeft_Proxy siUloi\0"
+"IBasicVideo_put_SourceLeft_Proxy siUmpi\0"
 "IBasicVideo_put_SourceLeft_Stub siU0mU0gS1mp\0"
-"IBasicVideo_put_SourceTop_Proxy siUloi\0"
+"IBasicVideo_put_SourceTop_Proxy siUmpi\0"
 "IBasicVideo_put_SourceTop_Stub siU0mU0gS1mp\0"
-"IBasicVideo_put_SourceWidth_Proxy siUloi\0"
+"IBasicVideo_put_SourceWidth_Proxy siUmpi\0"
 "IBasicVideo_put_SourceWidth_Stub siU0mU0gS1mp\0"
 "IBindCtx_GetBindOptions_Proxy siU0Qp\0"
 "IBindCtx_GetBindOptions_Stub siU0QS2u\0"
@@ -9666,34 +9666,34 @@ const char wow_sigs[] =
 "ICondition_RemoteGetComparisonInfo_Stub siU0mU0gS1mp\0"
 "ICondition_RemoteGetInputTerms_Proxy siU4YI4XI4XI4X\0"
 "ICondition_RemoteGetInputTerms_Stub siU0mU0gS1mp\0"
-"IDDrawExclModeVideoCallback_OnUpdateColorKey_Proxy siUmbpi\0"
+"IDDrawExclModeVideoCallback_OnUpdateColorKey_Proxy siUncpi\0"
 "IDDrawExclModeVideoCallback_OnUpdateColorKey_Stub siU0mU0gS1mp\0"
-"IDDrawExclModeVideoCallback_OnUpdateOverlay_Proxy siUmbiiippipp\0"
+"IDDrawExclModeVideoCallback_OnUpdateOverlay_Proxy siUnciiippipp\0"
 "IDDrawExclModeVideoCallback_OnUpdateOverlay_Stub siU0mU0gS1mp\0"
-"IDDrawExclModeVideoCallback_OnUpdateSize_Proxy siUmbiiii\0"
+"IDDrawExclModeVideoCallback_OnUpdateSize_Proxy siUnciiii\0"
 "IDDrawExclModeVideoCallback_OnUpdateSize_Stub siU0mU0gS1mp\0"
-"IDDrawExclModeVideo_GetDDrawObject_Proxy siUmaI9yp\0"
+"IDDrawExclModeVideo_GetDDrawObject_Proxy siUnbI9yp\0"
 "IDDrawExclModeVideo_GetDDrawObject_Stub siU0mU0gS1mp\0"
-"IDDrawExclModeVideo_GetDDrawSurface_Proxy siUmaI9Dp\0"
+"IDDrawExclModeVideo_GetDDrawSurface_Proxy siUnbI9Dp\0"
 "IDDrawExclModeVideo_GetDDrawSurface_Stub siU0mU0gS1mp\0"
-"IDDrawExclModeVideo_GetNativeVideoProps_Proxy siUmapppp\0"
+"IDDrawExclModeVideo_GetNativeVideoProps_Proxy siUnbpppp\0"
 "IDDrawExclModeVideo_GetNativeVideoProps_Stub siU0mU0gS1mp\0"
-"IDDrawExclModeVideo_SetCallbackInterface_Proxy siUmaUmbi\0"
+"IDDrawExclModeVideo_SetCallbackInterface_Proxy siUnbUnci\0"
 "IDDrawExclModeVideo_SetCallbackInterface_Stub siU0mU0gS1mp\0"
-"IDDrawExclModeVideo_SetDDrawObject_Proxy siUmaU9y\0"
+"IDDrawExclModeVideo_SetDDrawObject_Proxy siUnbU9y\0"
 "IDDrawExclModeVideo_SetDDrawObject_Stub siU0mU0gS1mp\0"
-"IDDrawExclModeVideo_SetDDrawSurface_Proxy siUmaU9D\0"
+"IDDrawExclModeVideo_SetDDrawSurface_Proxy siUnbU9D\0"
 "IDDrawExclModeVideo_SetDDrawSurface_Stub siU0mU0gS1mp\0"
-"IDDrawExclModeVideo_SetDrawParameters_Proxy siUmapp\0"
+"IDDrawExclModeVideo_SetDrawParameters_Proxy siUnbpp\0"
 "IDDrawExclModeVideo_SetDrawParameters_Stub siU0mU0gS1mp\0"
 "IDListContainerIsConsistent cipi\0"
-"IDVEnc_get_IFormatResolution_Proxy siUlVpppip\0"
+"IDVEnc_get_IFormatResolution_Proxy siUmWpppip\0"
 "IDVEnc_get_IFormatResolution_Stub siU0mU0gS1mp\0"
-"IDVEnc_put_IFormatResolution_Proxy siUlViiiip\0"
+"IDVEnc_put_IFormatResolution_Proxy siUmWiiiip\0"
 "IDVEnc_put_IFormatResolution_Stub siU0mU0gS1mp\0"
-"IDVRGB219_SetRGB219_Proxy siUlXi\0"
+"IDVRGB219_SetRGB219_Proxy siUmYi\0"
 "IDVRGB219_SetRGB219_Stub siU0mU0gS1mp\0"
-"IDVSplitter_DiscardAlternateVideoFrames_Proxy siUlYi\0"
+"IDVSplitter_DiscardAlternateVideoFrames_Proxy siUmZi\0"
 "IDVSplitter_DiscardAlternateVideoFrames_Stub siU0mU0gS1mp\0"
 "IDataObject_GetDataHere_Proxy siU18S2wS1r\0"
 "IDataObject_GetDataHere_Stub siU18S2wS1r\0"
@@ -9707,37 +9707,37 @@ const char wow_sigs[] =
 "IDataObject_RemoteSetData_Stub siU0mU0gS1mp\0"
 "IDataObject_SetData_Proxy siU18S2wS1ri\0"
 "IDataObject_SetData_Stub siU18S2wS0Ti\0"
-"IDecimateVideoImage_ResetDecimationImageSize_Proxy siUlS\0"
+"IDecimateVideoImage_ResetDecimationImageSize_Proxy siUmT\0"
 "IDecimateVideoImage_ResetDecimationImageSize_Stub siU0mU0gS1mp\0"
-"IDecimateVideoImage_SetDecimationImageSize_Proxy siUlSii\0"
+"IDecimateVideoImage_SetDecimationImageSize_Proxy siUmTii\0"
 "IDecimateVideoImage_SetDecimationImageSize_Stub siU0mU0gS1mp\0"
-"IDeferredCommand_Cancel_Proxy siUlq\0"
+"IDeferredCommand_Cancel_Proxy siUmr\0"
 "IDeferredCommand_Cancel_Stub siU0mU0gS1mp\0"
-"IDeferredCommand_Confidence_Proxy siUlqp\0"
+"IDeferredCommand_Confidence_Proxy siUmrp\0"
 "IDeferredCommand_Confidence_Stub siU0mU0gS1mp\0"
-"IDeferredCommand_GetHResult_Proxy siUlqp\0"
+"IDeferredCommand_GetHResult_Proxy siUmrp\0"
 "IDeferredCommand_GetHResult_Stub siU0mU0gS1mp\0"
-"IDeferredCommand_Postpone_Proxy siUlqd\0"
+"IDeferredCommand_Postpone_Proxy siUmrd\0"
 "IDeferredCommand_Postpone_Stub siU0mU0gS1mp\0"
 "IDispatch_Invoke_Proxy siU1TipiiS0eS2tS2Ap\0"
 "IDispatch_Invoke_Stub siU1TipiiS0eS2tS2ApipS2t\0"
 "IDispatch_RemoteInvoke_Proxy siU1TipiiS0eS2tS2ApipS2t\0"
 "IDispatch_RemoteInvoke_Stub siU0mU0gS1mp\0"
-"IDistributorNotify_NotifyGraphChange_Proxy siUly\0"
+"IDistributorNotify_NotifyGraphChange_Proxy siUmz\0"
 "IDistributorNotify_NotifyGraphChange_Stub siU0mU0gS1mp\0"
-"IDistributorNotify_Pause_Proxy siUly\0"
+"IDistributorNotify_Pause_Proxy siUmz\0"
 "IDistributorNotify_Pause_Stub siU0mU0gS1mp\0"
-"IDistributorNotify_Run_Proxy siUlyq\0"
+"IDistributorNotify_Run_Proxy siUmzq\0"
 "IDistributorNotify_Run_Stub siU0mU0gS1mp\0"
-"IDistributorNotify_SetSyncSource_Proxy siUlyUfj\0"
+"IDistributorNotify_SetSyncSource_Proxy siUmzUfj\0"
 "IDistributorNotify_SetSyncSource_Stub siU0mU0gS1mp\0"
-"IDistributorNotify_Stop_Proxy siUly\0"
+"IDistributorNotify_Stop_Proxy siUmz\0"
 "IDistributorNotify_Stop_Stub siU0mU0gS1mp\0"
-"IDrawVideoImage_DrawVideoImageBegin_Proxy siUlR\0"
+"IDrawVideoImage_DrawVideoImageBegin_Proxy siUmS\0"
 "IDrawVideoImage_DrawVideoImageBegin_Stub siU0mU0gS1mp\0"
-"IDrawVideoImage_DrawVideoImageDraw_Proxy siUlRppp\0"
+"IDrawVideoImage_DrawVideoImageDraw_Proxy siUmSppp\0"
 "IDrawVideoImage_DrawVideoImageDraw_Stub siU0mU0gS1mp\0"
-"IDrawVideoImage_DrawVideoImageEnd_Proxy siUlR\0"
+"IDrawVideoImage_DrawVideoImageEnd_Proxy siUmS\0"
 "IDrawVideoImage_DrawVideoImageEnd_Stub siU0mU0gS1mp\0"
 "IDvdCmd_WaitForEnd_Proxy siUgl\0"
 "IDvdCmd_WaitForEnd_Stub siU0mU0gS1mp\0"
@@ -10033,19 +10033,19 @@ const char wow_sigs[] =
 "IEInstallScope sip\0"
 "IEIsXMLNSRegistered sppp\0"
 "IERegisterXMLNS sppppppp\0"
-"IEncoderAPI_GetDefaultValue_Proxy siUm8pS2t\0"
+"IEncoderAPI_GetDefaultValue_Proxy siUn9pS2t\0"
 "IEncoderAPI_GetDefaultValue_Stub siU0mU0gS1mp\0"
-"IEncoderAPI_GetParameterRange_Proxy siUm8pS2tS2tS2t\0"
+"IEncoderAPI_GetParameterRange_Proxy siUn9pS2tS2tS2t\0"
 "IEncoderAPI_GetParameterRange_Stub siU0mU0gS1mp\0"
-"IEncoderAPI_GetParameterValues_Proxy siUm8pPp\0"
+"IEncoderAPI_GetParameterValues_Proxy siUn9pPp\0"
 "IEncoderAPI_GetParameterValues_Stub siU0mU0gS1mp\0"
-"IEncoderAPI_GetValue_Proxy siUm8pS2t\0"
+"IEncoderAPI_GetValue_Proxy siUn9pS2t\0"
 "IEncoderAPI_GetValue_Stub siU0mU0gS1mp\0"
-"IEncoderAPI_IsAvailable_Proxy siUm8p\0"
+"IEncoderAPI_IsAvailable_Proxy siUn9p\0"
 "IEncoderAPI_IsAvailable_Stub siU0mU0gS1mp\0"
-"IEncoderAPI_IsSupported_Proxy siUm8p\0"
+"IEncoderAPI_IsSupported_Proxy siUn9p\0"
 "IEncoderAPI_IsSupported_Stub siU0mU0gS1mp\0"
-"IEncoderAPI_SetValue_Proxy siUm8pS2t\0"
+"IEncoderAPI_SetValue_Proxy siUn9pS2t\0"
 "IEncoderAPI_SetValue_Stub siU0mU0gS1mp\0"
 "IEnumConnectionPoints_Next_Proxy siU3AiI3zp\0"
 "IEnumConnectionPoints_Next_Stub siU3AiI3zp\0"
@@ -10115,13 +10115,13 @@ const char wow_sigs[] =
 "IEnumShellItems_Next_Stub siU69iI65p\0"
 "IEnumShellItems_RemoteNext_Proxy siU69iI65p\0"
 "IEnumShellItems_RemoteNext_Stub siU0mU0gS1mp\0"
-"IEnumStreamIdMap_Clone_Proxy siUm4Im4\0"
+"IEnumStreamIdMap_Clone_Proxy siUn5In5\0"
 "IEnumStreamIdMap_Clone_Stub siU0mU0gS1mp\0"
-"IEnumStreamIdMap_Next_Proxy siUm4ipp\0"
+"IEnumStreamIdMap_Next_Proxy siUn5ipp\0"
 "IEnumStreamIdMap_Next_Stub siU0mU0gS1mp\0"
-"IEnumStreamIdMap_Reset_Proxy siUm4\0"
+"IEnumStreamIdMap_Reset_Proxy siUn5\0"
 "IEnumStreamIdMap_Reset_Stub siU0mU0gS1mp\0"
-"IEnumStreamIdMap_Skip_Proxy siUm4i\0"
+"IEnumStreamIdMap_Skip_Proxy siUn5i\0"
 "IEnumStreamIdMap_Skip_Stub siU0mU0gS1mp\0"
 "IEnumString_Next_Proxy siU0diPp\0"
 "IEnumString_Next_Stub siU0diPp\0"
@@ -10145,62 +10145,62 @@ const char wow_sigs[] =
 "IFillLockBytes_RemoteFillAppend_Stub siU0mU0gS1mp\0"
 "IFillLockBytes_RemoteFillAt_Proxy siU1cqpip\0"
 "IFillLockBytes_RemoteFillAt_Stub siU0mU0gS1mp\0"
-"IFilterChain_PauseChain_Proxy siUmgUfiUfi\0"
+"IFilterChain_PauseChain_Proxy siUnhUfiUfi\0"
 "IFilterChain_PauseChain_Stub siU0mU0gS1mp\0"
-"IFilterChain_RemoveChain_Proxy siUmgUfiUfi\0"
+"IFilterChain_RemoveChain_Proxy siUnhUfiUfi\0"
 "IFilterChain_RemoveChain_Stub siU0mU0gS1mp\0"
-"IFilterChain_StartChain_Proxy siUmgUfiUfi\0"
+"IFilterChain_StartChain_Proxy siUnhUfiUfi\0"
 "IFilterChain_StartChain_Stub siU0mU0gS1mp\0"
-"IFilterChain_StopChain_Proxy siUmgUfiUfi\0"
+"IFilterChain_StopChain_Proxy siUnhUfiUfi\0"
 "IFilterChain_StopChain_Stub siU0mU0gS1mp\0"
-"IFilterInfo_FindPin_Proxy siUlspI1T\0"
+"IFilterInfo_FindPin_Proxy siUmtpI1T\0"
 "IFilterInfo_FindPin_Stub siU0mU0gS1mp\0"
-"IFilterInfo_get_Filename_Proxy siUlsP\0"
+"IFilterInfo_get_Filename_Proxy siUmtP\0"
 "IFilterInfo_get_Filename_Stub siU0mU0gS1mp\0"
-"IFilterInfo_get_Filter_Proxy siUlsI00\0"
+"IFilterInfo_get_Filter_Proxy siUmtI00\0"
 "IFilterInfo_get_Filter_Stub siU0mU0gS1mp\0"
-"IFilterInfo_get_IsFileSource_Proxy siUlsp\0"
+"IFilterInfo_get_IsFileSource_Proxy siUmtp\0"
 "IFilterInfo_get_IsFileSource_Stub siU0mU0gS1mp\0"
-"IFilterInfo_get_Name_Proxy siUlsP\0"
+"IFilterInfo_get_Name_Proxy siUmtP\0"
 "IFilterInfo_get_Name_Stub siU0mU0gS1mp\0"
-"IFilterInfo_get_Pins_Proxy siUlsI1T\0"
+"IFilterInfo_get_Pins_Proxy siUmtI1T\0"
 "IFilterInfo_get_Pins_Stub siU0mU0gS1mp\0"
-"IFilterInfo_get_VendorInfo_Proxy siUlsP\0"
+"IFilterInfo_get_VendorInfo_Proxy siUmtP\0"
 "IFilterInfo_get_VendorInfo_Stub siU0mU0gS1mp\0"
-"IFilterInfo_put_Filename_Proxy siUlsp\0"
+"IFilterInfo_put_Filename_Proxy siUmtp\0"
 "IFilterInfo_put_Filename_Stub siU0mU0gS1mp\0"
 "IFolderView2_GetGroupBy_Proxy siU5Ppp\0"
 "IFolderView2_GetGroupBy_Stub siU5Ppp\0"
 "IFolderView2_RemoteGetGroupBy_Proxy siU5Ppp\0"
 "IFolderView2_RemoteGetGroupBy_Stub siU0mU0gS1mp\0"
-"IGetCapabilitiesKey_GetCapabilitiesKey_Proxy siUm7P\0"
+"IGetCapabilitiesKey_GetCapabilitiesKey_Proxy siUn8P\0"
 "IGetCapabilitiesKey_GetCapabilitiesKey_Stub siU0mU0gS1mp\0"
-"IGraphConfigCallback_Reconfigure_Proxy siUmfpi\0"
+"IGraphConfigCallback_Reconfigure_Proxy siUngpi\0"
 "IGraphConfigCallback_Reconfigure_Stub siU0mU0gS1mp\0"
-"IGraphConfig_AddFilterToCache_Proxy siUmeUfi\0"
+"IGraphConfig_AddFilterToCache_Proxy siUnfUfi\0"
 "IGraphConfig_AddFilterToCache_Stub siU0mU0gS1mp\0"
-"IGraphConfig_EnumCacheFilter_Proxy siUmeIfg\0"
+"IGraphConfig_EnumCacheFilter_Proxy siUnfIfg\0"
 "IGraphConfig_EnumCacheFilter_Stub siU0mU0gS1mp\0"
-"IGraphConfig_GetFilterFlags_Proxy siUmeUfip\0"
+"IGraphConfig_GetFilterFlags_Proxy siUnfUfip\0"
 "IGraphConfig_GetFilterFlags_Stub siU0mU0gS1mp\0"
-"IGraphConfig_GetStartTime_Proxy siUmep\0"
+"IGraphConfig_GetStartTime_Proxy siUnfp\0"
 "IGraphConfig_GetStartTime_Stub siU0mU0gS1mp\0"
-"IGraphConfig_PushThroughData_Proxy siUmeUfcUmcp\0"
+"IGraphConfig_PushThroughData_Proxy siUnfUfcUndp\0"
 "IGraphConfig_PushThroughData_Stub siU0mU0gS1mp\0"
-"IGraphConfig_Reconfigure_Proxy siUmeUmfpip\0"
+"IGraphConfig_Reconfigure_Proxy siUnfUngpip\0"
 "IGraphConfig_Reconfigure_Stub siU0mU0gS1mp\0"
-"IGraphConfig_Reconnect_Proxy siUmeUfcUfcT45Ufipi\0"
+"IGraphConfig_Reconnect_Proxy siUnfUfcUfcT45Ufipi\0"
 "IGraphConfig_Reconnect_Stub siU0mU0gS1mp\0"
-"IGraphConfig_RemoveFilterEx_Proxy siUmeUfii\0"
+"IGraphConfig_RemoveFilterEx_Proxy siUnfUfii\0"
 "IGraphConfig_RemoveFilterEx_Stub siU0mU0gS1mp\0"
-"IGraphConfig_RemoveFilterFromCache_Proxy siUmeUfi\0"
+"IGraphConfig_RemoveFilterFromCache_Proxy siUnfUfi\0"
 "IGraphConfig_RemoveFilterFromCache_Stub siU0mU0gS1mp\0"
-"IGraphConfig_SetFilterFlags_Proxy siUmeUfii\0"
+"IGraphConfig_SetFilterFlags_Proxy siUnfUfii\0"
 "IGraphConfig_SetFilterFlags_Stub siU0mU0gS1mp\0"
 "IIDFromString sipp\0"
-"IIPDVDec_get_IPDisplay_Proxy siUlWp\0"
+"IIPDVDec_get_IPDisplay_Proxy siUmXp\0"
 "IIPDVDec_get_IPDisplay_Stub siU0mU0gS1mp\0"
-"IIPDVDec_put_IPDisplay_Proxy siUlWi\0"
+"IIPDVDec_put_IPDisplay_Proxy siUmXi\0"
 "IIPDVDec_put_IPDisplay_Stub siU0mU0gS1mp\0"
 "IInitializeWithStream_Initialize_Proxy siU51U0fi\0"
 "IInitializeWithStream_Initialize_Stub siU51U0fi\0"
@@ -10296,11 +10296,11 @@ const char wow_sigs[] =
 "IMFTopologyNode_RemoteGetInputPrefType_Stub siU0mU0gS1mp\0"
 "IMFTopologyNode_RemoteGetOutputPrefType_Proxy siUgVipP\0"
 "IMFTopologyNode_RemoteGetOutputPrefType_Stub siU0mU0gS1mp\0"
-"IMPEG2StreamIdMap_EnumStreamIdMap_Proxy siUm5Im4\0"
+"IMPEG2StreamIdMap_EnumStreamIdMap_Proxy siUn6In5\0"
 "IMPEG2StreamIdMap_EnumStreamIdMap_Stub siU0mU0gS1mp\0"
-"IMPEG2StreamIdMap_MapStreamId_Proxy siUm5iiii\0"
+"IMPEG2StreamIdMap_MapStreamId_Proxy siUn6iiii\0"
 "IMPEG2StreamIdMap_MapStreamId_Stub siU0mU0gS1mp\0"
-"IMPEG2StreamIdMap_UnmapStreamId_Proxy siUm5ip\0"
+"IMPEG2StreamIdMap_UnmapStreamId_Proxy siUn6ip\0"
 "IMPEG2StreamIdMap_UnmapStreamId_Stub siU0mU0gS1mp\0"
 "IMPGetIMEA sppp\0"
 "IMPGetIMEW sppp\0"
@@ -10308,49 +10308,49 @@ const char wow_sigs[] =
 "IMPQueryIMEW spp\0"
 "IMPSetIMEA sppp\0"
 "IMPSetIMEW sppp\0"
-"IMediaEventEx_GetNotifyFlags_Proxy siUlkp\0"
+"IMediaEventEx_GetNotifyFlags_Proxy siUmlp\0"
 "IMediaEventEx_GetNotifyFlags_Stub siU0mU0gS1mp\0"
-"IMediaEventEx_SetNotifyFlags_Proxy siUlki\0"
+"IMediaEventEx_SetNotifyFlags_Proxy siUmli\0"
 "IMediaEventEx_SetNotifyFlags_Stub siU0mU0gS1mp\0"
-"IMediaEventEx_SetNotifyWindow_Proxy siUlkpip\0"
+"IMediaEventEx_SetNotifyWindow_Proxy siUmlpip\0"
 "IMediaEventEx_SetNotifyWindow_Stub siU0mU0gS1mp\0"
-"IMediaEvent_CancelDefaultHandling_Proxy siUlji\0"
+"IMediaEvent_CancelDefaultHandling_Proxy siUmki\0"
 "IMediaEvent_CancelDefaultHandling_Stub siU0mU0gS1mp\0"
-"IMediaEvent_FreeEventParams_Proxy siUljipp\0"
+"IMediaEvent_FreeEventParams_Proxy siUmkipp\0"
 "IMediaEvent_FreeEventParams_Stub siU0mU0gS1mp\0"
-"IMediaEvent_GetEventHandle_Proxy siUljP\0"
+"IMediaEvent_GetEventHandle_Proxy siUmkP\0"
 "IMediaEvent_GetEventHandle_Stub siU0mU0gS1mp\0"
-"IMediaEvent_GetEvent_Proxy siUljpPPi\0"
+"IMediaEvent_GetEvent_Proxy siUmkpPPi\0"
 "IMediaEvent_GetEvent_Stub siU0mU0gS1mp\0"
-"IMediaEvent_RestoreDefaultHandling_Proxy siUlji\0"
+"IMediaEvent_RestoreDefaultHandling_Proxy siUmki\0"
 "IMediaEvent_RestoreDefaultHandling_Stub siU0mU0gS1mp\0"
-"IMediaEvent_WaitForCompletion_Proxy siUljip\0"
+"IMediaEvent_WaitForCompletion_Proxy siUmkip\0"
 "IMediaEvent_WaitForCompletion_Stub siU0mU0gS1mp\0"
-"IMediaPosition_CanSeekBackward_Proxy siUllp\0"
+"IMediaPosition_CanSeekBackward_Proxy siUmmp\0"
 "IMediaPosition_CanSeekBackward_Stub siU0mU0gS1mp\0"
-"IMediaPosition_CanSeekForward_Proxy siUllp\0"
+"IMediaPosition_CanSeekForward_Proxy siUmmp\0"
 "IMediaPosition_CanSeekForward_Stub siU0mU0gS1mp\0"
-"IMediaPosition_get_CurrentPosition_Proxy siUllp\0"
+"IMediaPosition_get_CurrentPosition_Proxy siUmmp\0"
 "IMediaPosition_get_CurrentPosition_Stub siU0mU0gS1mp\0"
-"IMediaPosition_get_Duration_Proxy siUllp\0"
+"IMediaPosition_get_Duration_Proxy siUmmp\0"
 "IMediaPosition_get_Duration_Stub siU0mU0gS1mp\0"
-"IMediaPosition_get_PrerollTime_Proxy siUllp\0"
+"IMediaPosition_get_PrerollTime_Proxy siUmmp\0"
 "IMediaPosition_get_PrerollTime_Stub siU0mU0gS1mp\0"
-"IMediaPosition_get_Rate_Proxy siUllp\0"
+"IMediaPosition_get_Rate_Proxy siUmmp\0"
 "IMediaPosition_get_Rate_Stub siU0mU0gS1mp\0"
-"IMediaPosition_get_StopTime_Proxy siUllp\0"
+"IMediaPosition_get_StopTime_Proxy siUmmp\0"
 "IMediaPosition_get_StopTime_Stub siU0mU0gS1mp\0"
-"IMediaPosition_put_CurrentPosition_Proxy siUlld\0"
+"IMediaPosition_put_CurrentPosition_Proxy siUmmd\0"
 "IMediaPosition_put_CurrentPosition_Stub siU0mU0gS1mp\0"
-"IMediaPosition_put_PrerollTime_Proxy siUlld\0"
+"IMediaPosition_put_PrerollTime_Proxy siUmmd\0"
 "IMediaPosition_put_PrerollTime_Stub siU0mU0gS1mp\0"
-"IMediaPosition_put_Rate_Proxy siUlld\0"
+"IMediaPosition_put_Rate_Proxy siUmmd\0"
 "IMediaPosition_put_Rate_Stub siU0mU0gS1mp\0"
-"IMediaPosition_put_StopTime_Proxy siUlld\0"
+"IMediaPosition_put_StopTime_Proxy siUmmd\0"
 "IMediaPosition_put_StopTime_Stub siU0mU0gS1mp\0"
-"IMediaTypeInfo_get_Subtype_Proxy siUluP\0"
+"IMediaTypeInfo_get_Subtype_Proxy siUmvP\0"
 "IMediaTypeInfo_get_Subtype_Stub siU0mU0gS1mp\0"
-"IMediaTypeInfo_get_Type_Proxy siUluP\0"
+"IMediaTypeInfo_get_Type_Proxy siUmvP\0"
 "IMediaTypeInfo_get_Type_Stub siU0mU0gS1mp\0"
 "IModalWindow_RemoteShow_Proxy siU7jp\0"
 "IModalWindow_RemoteShow_Stub siU0mU0gS1mp\0"
@@ -10364,11 +10364,11 @@ const char wow_sigs[] =
 "IMoniker_RemoteBindToObject_Stub siU0mU0gS1mp\0"
 "IMoniker_RemoteBindToStorage_Proxy siU0WU0QU0WpI00\0"
 "IMoniker_RemoteBindToStorage_Stub siU0mU0gS1mp\0"
-"IMpeg2Demultiplexer_CreateOutputPin_Proxy siUm3S45pIfc\0"
+"IMpeg2Demultiplexer_CreateOutputPin_Proxy siUn4S45pIfc\0"
 "IMpeg2Demultiplexer_CreateOutputPin_Stub siU0mU0gS1mp\0"
-"IMpeg2Demultiplexer_DeleteOutputPin_Proxy siUm3p\0"
+"IMpeg2Demultiplexer_DeleteOutputPin_Proxy siUn4p\0"
 "IMpeg2Demultiplexer_DeleteOutputPin_Stub siU0mU0gS1mp\0"
-"IMpeg2Demultiplexer_SetOutputPinMediaType_Proxy siUm3pS45\0"
+"IMpeg2Demultiplexer_SetOutputPinMediaType_Proxy siUn4pS45\0"
 "IMpeg2Demultiplexer_SetOutputPinMediaType_Stub siU0mU0gS1mp\0"
 "IN6ADDR_ISANY cip\0"
 "IN6ADDR_ISLOOPBACK cip\0"
@@ -10413,41 +10413,41 @@ const char wow_sigs[] =
 "IPersistMemory_RemoteSave_Stub siU0mU0gS1mp\0"
 "IPersistMemory_Save_Proxy siU3Npii\0"
 "IPersistMemory_Save_Stub siU3Npii\0"
-"IPinConnection_DynamicDisconnect_Proxy siUmc\0"
+"IPinConnection_DynamicDisconnect_Proxy siUnd\0"
 "IPinConnection_DynamicDisconnect_Stub siU0mU0gS1mp\0"
-"IPinConnection_DynamicQueryAccept_Proxy siUmcT45\0"
+"IPinConnection_DynamicQueryAccept_Proxy siUndT45\0"
 "IPinConnection_DynamicQueryAccept_Stub siU0mU0gS1mp\0"
-"IPinConnection_IsEndPin_Proxy siUmc\0"
+"IPinConnection_IsEndPin_Proxy siUnd\0"
 "IPinConnection_IsEndPin_Stub siU0mU0gS1mp\0"
-"IPinConnection_NotifyEndOfStream_Proxy siUmcp\0"
+"IPinConnection_NotifyEndOfStream_Proxy siUndp\0"
 "IPinConnection_NotifyEndOfStream_Stub siU0mU0gS1mp\0"
-"IPinFlowControl_Block_Proxy siUmdip\0"
+"IPinFlowControl_Block_Proxy siUneip\0"
 "IPinFlowControl_Block_Stub siU0mU0gS1mp\0"
-"IPinInfo_ConnectDirect_Proxy siUlvU00\0"
+"IPinInfo_ConnectDirect_Proxy siUmwU00\0"
 "IPinInfo_ConnectDirect_Stub siU0mU0gS1mp\0"
-"IPinInfo_ConnectWithType_Proxy siUlvU00U1T\0"
+"IPinInfo_ConnectWithType_Proxy siUmwU00U1T\0"
 "IPinInfo_ConnectWithType_Stub siU0mU0gS1mp\0"
-"IPinInfo_Connect_Proxy siUlvU00\0"
+"IPinInfo_Connect_Proxy siUmwU00\0"
 "IPinInfo_Connect_Stub siU0mU0gS1mp\0"
-"IPinInfo_Disconnect_Proxy siUlv\0"
+"IPinInfo_Disconnect_Proxy siUmw\0"
 "IPinInfo_Disconnect_Stub siU0mU0gS1mp\0"
-"IPinInfo_Render_Proxy siUlv\0"
+"IPinInfo_Render_Proxy siUmw\0"
 "IPinInfo_Render_Stub siU0mU0gS1mp\0"
-"IPinInfo_get_ConnectedTo_Proxy siUlvI1T\0"
+"IPinInfo_get_ConnectedTo_Proxy siUmwI1T\0"
 "IPinInfo_get_ConnectedTo_Stub siU0mU0gS1mp\0"
-"IPinInfo_get_ConnectionMediaType_Proxy siUlvI1T\0"
+"IPinInfo_get_ConnectionMediaType_Proxy siUmwI1T\0"
 "IPinInfo_get_ConnectionMediaType_Stub siU0mU0gS1mp\0"
-"IPinInfo_get_Direction_Proxy siUlvp\0"
+"IPinInfo_get_Direction_Proxy siUmwp\0"
 "IPinInfo_get_Direction_Stub siU0mU0gS1mp\0"
-"IPinInfo_get_FilterInfo_Proxy siUlvI1T\0"
+"IPinInfo_get_FilterInfo_Proxy siUmwI1T\0"
 "IPinInfo_get_FilterInfo_Stub siU0mU0gS1mp\0"
-"IPinInfo_get_MediaTypes_Proxy siUlvI1T\0"
+"IPinInfo_get_MediaTypes_Proxy siUmwI1T\0"
 "IPinInfo_get_MediaTypes_Stub siU0mU0gS1mp\0"
-"IPinInfo_get_Name_Proxy siUlvP\0"
+"IPinInfo_get_Name_Proxy siUmwP\0"
 "IPinInfo_get_Name_Stub siU0mU0gS1mp\0"
-"IPinInfo_get_PinID_Proxy siUlvP\0"
+"IPinInfo_get_PinID_Proxy siUmwP\0"
 "IPinInfo_get_PinID_Stub siU0mU0gS1mp\0"
-"IPinInfo_get_Pin_Proxy siUlvI00\0"
+"IPinInfo_get_Pin_Proxy siUmwI00\0"
 "IPinInfo_get_Pin_Stub siU0mU0gS1mp\0"
 "IPrint_Print_Proxy siU4hiPPS1rU4gipp\0"
 "IPrint_Print_Stub siU4hiPPpU4gipp\0"
@@ -10517,19 +10517,19 @@ const char wow_sigs[] =
 "IPsecSaEnum0 spppppp\0"
 "IPsecSaEnum1 spppppp\0"
 "IPsecSaInitiateAsync0 sppppp\0"
-"IQueueCommand_InvokeAtPresentationTime_Proxy siUlrIlqdpiiiS2tS2tp\0"
+"IQueueCommand_InvokeAtPresentationTime_Proxy siUmsImrdpiiiS2tS2tp\0"
 "IQueueCommand_InvokeAtPresentationTime_Stub siU0mU0gS1mp\0"
-"IQueueCommand_InvokeAtStreamTime_Proxy siUlrIlqdpiiiS2tS2tp\0"
+"IQueueCommand_InvokeAtStreamTime_Proxy siUmsImrdpiiiS2tS2tp\0"
 "IQueueCommand_InvokeAtStreamTime_Stub siU0mU0gS1mp\0"
 "IQuickActivate_QuickActivate_Proxy siU4bS3sp\0"
 "IQuickActivate_QuickActivate_Stub siU4bS3sp\0"
 "IQuickActivate_RemoteQuickActivate_Proxy siU4bS3sp\0"
 "IQuickActivate_RemoteQuickActivate_Stub siU0mU0gS1mp\0"
-"IRegFilterInfo_Filter_Proxy siUltI1T\0"
+"IRegFilterInfo_Filter_Proxy siUmuI1T\0"
 "IRegFilterInfo_Filter_Stub siU0mU0gS1mp\0"
-"IRegFilterInfo_get_Name_Proxy siUltP\0"
+"IRegFilterInfo_get_Name_Proxy siUmuP\0"
 "IRegFilterInfo_get_Name_Stub siU0mU0gS1mp\0"
-"IRegisterServiceProvider_RegisterService_Proxy siUm6pU00\0"
+"IRegisterServiceProvider_RegisterService_Proxy siUn7pU00\0"
 "IRegisterServiceProvider_RegisterService_Stub siU0mU0gS1mp\0"
 "IResultsFolder_AddIDList_Proxy siU78pP\0"
 "IResultsFolder_AddIDList_Stub siU78pP\0"
@@ -10701,243 +10701,243 @@ const char wow_sigs[] =
 "IUnknown_Release_Stub siU0mU0gS1mp\0"
 "IUnknown_Set siI00U00\0"
 "IUnknown_SetSite siU00U00\0"
-"IVMRAspectRatioControl_GetAspectRatioMode_Proxy siUmpp\0"
+"IVMRAspectRatioControl_GetAspectRatioMode_Proxy siUnqp\0"
 "IVMRAspectRatioControl_GetAspectRatioMode_Stub siU0mU0gS1mp\0"
-"IVMRAspectRatioControl_SetAspectRatioMode_Proxy siUmpi\0"
+"IVMRAspectRatioControl_SetAspectRatioMode_Proxy siUnqi\0"
 "IVMRAspectRatioControl_SetAspectRatioMode_Stub siU0mU0gS1mp\0"
-"IVMRDeinterlaceControl_GetActualDeinterlaceMode_Proxy siUmqip\0"
+"IVMRDeinterlaceControl_GetActualDeinterlaceMode_Proxy siUnrip\0"
 "IVMRDeinterlaceControl_GetActualDeinterlaceMode_Stub siU0mU0gS1mp\0"
-"IVMRDeinterlaceControl_GetDeinterlaceModeCaps_Proxy siUmqppp\0"
+"IVMRDeinterlaceControl_GetDeinterlaceModeCaps_Proxy siUnrppp\0"
 "IVMRDeinterlaceControl_GetDeinterlaceModeCaps_Stub siU0mU0gS1mp\0"
-"IVMRDeinterlaceControl_GetDeinterlaceMode_Proxy siUmqip\0"
+"IVMRDeinterlaceControl_GetDeinterlaceMode_Proxy siUnrip\0"
 "IVMRDeinterlaceControl_GetDeinterlaceMode_Stub siU0mU0gS1mp\0"
-"IVMRDeinterlaceControl_GetDeinterlacePrefs_Proxy siUmqp\0"
+"IVMRDeinterlaceControl_GetDeinterlacePrefs_Proxy siUnrp\0"
 "IVMRDeinterlaceControl_GetDeinterlacePrefs_Stub siU0mU0gS1mp\0"
-"IVMRDeinterlaceControl_GetNumberOfDeinterlaceModes_Proxy siUmqppp\0"
+"IVMRDeinterlaceControl_GetNumberOfDeinterlaceModes_Proxy siUnrppp\0"
 "IVMRDeinterlaceControl_GetNumberOfDeinterlaceModes_Stub siU0mU0gS1mp\0"
-"IVMRDeinterlaceControl_SetDeinterlaceMode_Proxy siUmqip\0"
+"IVMRDeinterlaceControl_SetDeinterlaceMode_Proxy siUnrip\0"
 "IVMRDeinterlaceControl_SetDeinterlaceMode_Stub siU0mU0gS1mp\0"
-"IVMRDeinterlaceControl_SetDeinterlacePrefs_Proxy siUmqi\0"
+"IVMRDeinterlaceControl_SetDeinterlacePrefs_Proxy siUnri\0"
 "IVMRDeinterlaceControl_SetDeinterlacePrefs_Stub siU0mU0gS1mp\0"
-"IVMRFilterConfig_GetNumberOfStreams_Proxy siUmnp\0"
+"IVMRFilterConfig_GetNumberOfStreams_Proxy siUnop\0"
 "IVMRFilterConfig_GetNumberOfStreams_Stub siU0mU0gS1mp\0"
-"IVMRFilterConfig_GetRenderingMode_Proxy siUmnp\0"
+"IVMRFilterConfig_GetRenderingMode_Proxy siUnop\0"
 "IVMRFilterConfig_GetRenderingMode_Stub siU0mU0gS1mp\0"
-"IVMRFilterConfig_GetRenderingPrefs_Proxy siUmnp\0"
+"IVMRFilterConfig_GetRenderingPrefs_Proxy siUnop\0"
 "IVMRFilterConfig_GetRenderingPrefs_Stub siU0mU0gS1mp\0"
-"IVMRFilterConfig_SetImageCompositor_Proxy siUmnUmo\0"
+"IVMRFilterConfig_SetImageCompositor_Proxy siUnoUnp\0"
 "IVMRFilterConfig_SetImageCompositor_Stub siU0mU0gS1mp\0"
-"IVMRFilterConfig_SetNumberOfStreams_Proxy siUmni\0"
+"IVMRFilterConfig_SetNumberOfStreams_Proxy siUnoi\0"
 "IVMRFilterConfig_SetNumberOfStreams_Stub siU0mU0gS1mp\0"
-"IVMRFilterConfig_SetRenderingMode_Proxy siUmni\0"
+"IVMRFilterConfig_SetRenderingMode_Proxy siUnoi\0"
 "IVMRFilterConfig_SetRenderingMode_Stub siU0mU0gS1mp\0"
-"IVMRFilterConfig_SetRenderingPrefs_Proxy siUmni\0"
+"IVMRFilterConfig_SetRenderingPrefs_Proxy siUnoi\0"
 "IVMRFilterConfig_SetRenderingPrefs_Stub siU0mU0gS1mp\0"
-"IVMRImageCompositor_CompositeImage_Proxy siUmoU00U9HS45qqiS4bi\0"
+"IVMRImageCompositor_CompositeImage_Proxy siUnpU00U9HS45qqiS4bi\0"
 "IVMRImageCompositor_CompositeImage_Stub siU0mU0gS1mp\0"
-"IVMRImageCompositor_InitCompositionTarget_Proxy siUmoU00U9H\0"
+"IVMRImageCompositor_InitCompositionTarget_Proxy siUnpU00U9H\0"
 "IVMRImageCompositor_InitCompositionTarget_Stub siU0mU0gS1mp\0"
-"IVMRImageCompositor_SetStreamMediaType_Proxy siUmoiS45i\0"
+"IVMRImageCompositor_SetStreamMediaType_Proxy siUnpiS45i\0"
 "IVMRImageCompositor_SetStreamMediaType_Stub siU0mU0gS1mp\0"
-"IVMRImageCompositor_TermCompositionTarget_Proxy siUmoU00U9H\0"
+"IVMRImageCompositor_TermCompositionTarget_Proxy siUnpU00U9H\0"
 "IVMRImageCompositor_TermCompositionTarget_Stub siU0mU0gS1mp\0"
-"IVMRImagePresenterConfig_GetRenderingPrefs_Proxy siUmup\0"
+"IVMRImagePresenterConfig_GetRenderingPrefs_Proxy siUnvp\0"
 "IVMRImagePresenterConfig_GetRenderingPrefs_Stub siU0mU0gS1mp\0"
-"IVMRImagePresenterConfig_SetRenderingPrefs_Proxy siUmui\0"
+"IVMRImagePresenterConfig_SetRenderingPrefs_Proxy siUnvi\0"
 "IVMRImagePresenterConfig_SetRenderingPrefs_Stub siU0mU0gS1mp\0"
-"IVMRImagePresenterExclModeConfig_GetXlcModeDDObjAndPrimarySurface_Proxy siUmvI9CI9H\0"
+"IVMRImagePresenterExclModeConfig_GetXlcModeDDObjAndPrimarySurface_Proxy siUnwI9CI9H\0"
 "IVMRImagePresenterExclModeConfig_GetXlcModeDDObjAndPrimarySurface_Stub siU0mU0gS1mp\0"
-"IVMRImagePresenterExclModeConfig_SetXlcModeDDObjAndPrimarySurface_Proxy siUmvU9CU9H\0"
+"IVMRImagePresenterExclModeConfig_SetXlcModeDDObjAndPrimarySurface_Proxy siUnwU9CU9H\0"
 "IVMRImagePresenterExclModeConfig_SetXlcModeDDObjAndPrimarySurface_Stub siU0mU0gS1mp\0"
-"IVMRImagePresenter_PresentImage_Proxy siUmhiS46\0"
+"IVMRImagePresenter_PresentImage_Proxy siUniiS46\0"
 "IVMRImagePresenter_PresentImage_Stub siU0mU0gS1mp\0"
-"IVMRImagePresenter_StartPresenting_Proxy siUmhi\0"
+"IVMRImagePresenter_StartPresenting_Proxy siUnii\0"
 "IVMRImagePresenter_StartPresenting_Stub siU0mU0gS1mp\0"
-"IVMRImagePresenter_StopPresenting_Proxy siUmhi\0"
+"IVMRImagePresenter_StopPresenting_Proxy siUnii\0"
 "IVMRImagePresenter_StopPresenting_Stub siU0mU0gS1mp\0"
-"IVMRMixerBitmap_GetAlphaBitmapParameters_Proxy siUmrS4a\0"
+"IVMRMixerBitmap_GetAlphaBitmapParameters_Proxy siUnsS4a\0"
 "IVMRMixerBitmap_GetAlphaBitmapParameters_Stub siU0mU0gS1mp\0"
-"IVMRMixerBitmap_SetAlphaBitmap_Proxy siUmrT4a\0"
+"IVMRMixerBitmap_SetAlphaBitmap_Proxy siUnsT4a\0"
 "IVMRMixerBitmap_SetAlphaBitmap_Stub siU0mU0gS1mp\0"
-"IVMRMixerBitmap_UpdateAlphaBitmapParameters_Proxy siUmrS4a\0"
+"IVMRMixerBitmap_UpdateAlphaBitmapParameters_Proxy siUnsS4a\0"
 "IVMRMixerBitmap_UpdateAlphaBitmapParameters_Stub siU0mU0gS1mp\0"
-"IVMRMixerControl_GetAlpha_Proxy siUmlip\0"
+"IVMRMixerControl_GetAlpha_Proxy siUnmip\0"
 "IVMRMixerControl_GetAlpha_Stub siU0mU0gS1mp\0"
-"IVMRMixerControl_GetBackgroundClr_Proxy siUmlp\0"
+"IVMRMixerControl_GetBackgroundClr_Proxy siUnmp\0"
 "IVMRMixerControl_GetBackgroundClr_Stub siU0mU0gS1mp\0"
-"IVMRMixerControl_GetMixingPrefs_Proxy siUmlp\0"
+"IVMRMixerControl_GetMixingPrefs_Proxy siUnmp\0"
 "IVMRMixerControl_GetMixingPrefs_Stub siU0mU0gS1mp\0"
-"IVMRMixerControl_GetOutputRect_Proxy siUmlip\0"
+"IVMRMixerControl_GetOutputRect_Proxy siUnmip\0"
 "IVMRMixerControl_GetOutputRect_Stub siU0mU0gS1mp\0"
-"IVMRMixerControl_GetZOrder_Proxy siUmlip\0"
+"IVMRMixerControl_GetZOrder_Proxy siUnmip\0"
 "IVMRMixerControl_GetZOrder_Stub siU0mU0gS1mp\0"
-"IVMRMixerControl_SetAlpha_Proxy siUmlif\0"
+"IVMRMixerControl_SetAlpha_Proxy siUnmif\0"
 "IVMRMixerControl_SetAlpha_Stub siU0mU0gS1mp\0"
-"IVMRMixerControl_SetBackgroundClr_Proxy siUmli\0"
+"IVMRMixerControl_SetBackgroundClr_Proxy siUnmi\0"
 "IVMRMixerControl_SetBackgroundClr_Stub siU0mU0gS1mp\0"
-"IVMRMixerControl_SetMixingPrefs_Proxy siUmli\0"
+"IVMRMixerControl_SetMixingPrefs_Proxy siUnmi\0"
 "IVMRMixerControl_SetMixingPrefs_Stub siU0mU0gS1mp\0"
-"IVMRMixerControl_SetOutputRect_Proxy siUmlip\0"
+"IVMRMixerControl_SetOutputRect_Proxy siUnmip\0"
 "IVMRMixerControl_SetOutputRect_Stub siU0mU0gS1mp\0"
-"IVMRMixerControl_SetZOrder_Proxy siUmlii\0"
+"IVMRMixerControl_SetZOrder_Proxy siUnmii\0"
 "IVMRMixerControl_SetZOrder_Stub siU0mU0gS1mp\0"
-"IVMRMonitorConfig_GetAvailableMonitors_Proxy siUmmS49ip\0"
+"IVMRMonitorConfig_GetAvailableMonitors_Proxy siUnnS49ip\0"
 "IVMRMonitorConfig_GetAvailableMonitors_Stub siU0mU0gS1mp\0"
-"IVMRMonitorConfig_GetDefaultMonitor_Proxy siUmmS48\0"
+"IVMRMonitorConfig_GetDefaultMonitor_Proxy siUnnS48\0"
 "IVMRMonitorConfig_GetDefaultMonitor_Stub siU0mU0gS1mp\0"
-"IVMRMonitorConfig_GetMonitor_Proxy siUmmS48\0"
+"IVMRMonitorConfig_GetMonitor_Proxy siUnnS48\0"
 "IVMRMonitorConfig_GetMonitor_Stub siU0mU0gS1mp\0"
-"IVMRMonitorConfig_SetDefaultMonitor_Proxy siUmmT48\0"
+"IVMRMonitorConfig_SetDefaultMonitor_Proxy siUnnT48\0"
 "IVMRMonitorConfig_SetDefaultMonitor_Stub siU0mU0gS1mp\0"
-"IVMRMonitorConfig_SetMonitor_Proxy siUmmT48\0"
+"IVMRMonitorConfig_SetMonitor_Proxy siUnnT48\0"
 "IVMRMonitorConfig_SetMonitor_Stub siU0mU0gS1mp\0"
-"IVMRSurfaceAllocatorNotify_AdviseSurfaceAllocator_Proxy siUmjiUmi\0"
+"IVMRSurfaceAllocatorNotify_AdviseSurfaceAllocator_Proxy siUnkiUnj\0"
 "IVMRSurfaceAllocatorNotify_AdviseSurfaceAllocator_Stub siU0mU0gS1mp\0"
-"IVMRSurfaceAllocatorNotify_ChangeDDrawDevice_Proxy siUmjU9Cp\0"
+"IVMRSurfaceAllocatorNotify_ChangeDDrawDevice_Proxy siUnkU9Cp\0"
 "IVMRSurfaceAllocatorNotify_ChangeDDrawDevice_Stub siU0mU0gS1mp\0"
-"IVMRSurfaceAllocatorNotify_NotifyEvent_Proxy siUmjipp\0"
+"IVMRSurfaceAllocatorNotify_NotifyEvent_Proxy siUnkipp\0"
 "IVMRSurfaceAllocatorNotify_NotifyEvent_Stub siU0mU0gS1mp\0"
-"IVMRSurfaceAllocatorNotify_RestoreDDrawSurfaces_Proxy siUmj\0"
+"IVMRSurfaceAllocatorNotify_RestoreDDrawSurfaces_Proxy siUnk\0"
 "IVMRSurfaceAllocatorNotify_RestoreDDrawSurfaces_Stub siU0mU0gS1mp\0"
-"IVMRSurfaceAllocatorNotify_SetBorderColor_Proxy siUmji\0"
+"IVMRSurfaceAllocatorNotify_SetBorderColor_Proxy siUnki\0"
 "IVMRSurfaceAllocatorNotify_SetBorderColor_Stub siU0mU0gS1mp\0"
-"IVMRSurfaceAllocatorNotify_SetDDrawDevice_Proxy siUmjU9Cp\0"
+"IVMRSurfaceAllocatorNotify_SetDDrawDevice_Proxy siUnkU9Cp\0"
 "IVMRSurfaceAllocatorNotify_SetDDrawDevice_Stub siU0mU0gS1mp\0"
-"IVMRSurfaceAllocator_AdviseNotify_Proxy siUmiUmj\0"
+"IVMRSurfaceAllocator_AdviseNotify_Proxy siUnjUnk\0"
 "IVMRSurfaceAllocator_AdviseNotify_Stub siU0mU0gS1mp\0"
-"IVMRSurfaceAllocator_AllocateSurface_Proxy siUmiiS47pI9H\0"
+"IVMRSurfaceAllocator_AllocateSurface_Proxy siUnjiS47pI9H\0"
 "IVMRSurfaceAllocator_AllocateSurface_Stub siU0mU0gS1mp\0"
-"IVMRSurfaceAllocator_FreeSurface_Proxy siUmii\0"
+"IVMRSurfaceAllocator_FreeSurface_Proxy siUnji\0"
 "IVMRSurfaceAllocator_FreeSurface_Stub siU0mU0gS1mp\0"
-"IVMRSurfaceAllocator_PrepareSurface_Proxy siUmiiU9Hi\0"
+"IVMRSurfaceAllocator_PrepareSurface_Proxy siUnjiU9Hi\0"
 "IVMRSurfaceAllocator_PrepareSurface_Stub siU0mU0gS1mp\0"
-"IVMRSurface_GetSurface_Proxy siUmtI9H\0"
+"IVMRSurface_GetSurface_Proxy siUnuI9H\0"
 "IVMRSurface_GetSurface_Stub siU0mU0gS1mp\0"
-"IVMRSurface_IsSurfaceLocked_Proxy siUmt\0"
+"IVMRSurface_IsSurfaceLocked_Proxy siUnu\0"
 "IVMRSurface_IsSurfaceLocked_Stub siU0mU0gS1mp\0"
-"IVMRSurface_LockSurface_Proxy siUmtP\0"
+"IVMRSurface_LockSurface_Proxy siUnuP\0"
 "IVMRSurface_LockSurface_Stub siU0mU0gS1mp\0"
-"IVMRSurface_UnlockSurface_Proxy siUmt\0"
+"IVMRSurface_UnlockSurface_Proxy siUnu\0"
 "IVMRSurface_UnlockSurface_Stub siU0mU0gS1mp\0"
-"IVMRVideoStreamControl_GetColorKey_Proxy siUmsp\0"
+"IVMRVideoStreamControl_GetColorKey_Proxy siUntp\0"
 "IVMRVideoStreamControl_GetColorKey_Stub siU0mU0gS1mp\0"
-"IVMRVideoStreamControl_GetStreamActiveState_Proxy siUmsp\0"
+"IVMRVideoStreamControl_GetStreamActiveState_Proxy siUntp\0"
 "IVMRVideoStreamControl_GetStreamActiveState_Stub siU0mU0gS1mp\0"
-"IVMRVideoStreamControl_SetColorKey_Proxy siUmsp\0"
+"IVMRVideoStreamControl_SetColorKey_Proxy siUntp\0"
 "IVMRVideoStreamControl_SetColorKey_Stub siU0mU0gS1mp\0"
-"IVMRVideoStreamControl_SetStreamActiveState_Proxy siUmsi\0"
+"IVMRVideoStreamControl_SetStreamActiveState_Proxy siUnti\0"
 "IVMRVideoStreamControl_SetStreamActiveState_Stub siU0mU0gS1mp\0"
-"IVMRWindowlessControl_DisplayModeChanged_Proxy siUmk\0"
+"IVMRWindowlessControl_DisplayModeChanged_Proxy siUnl\0"
 "IVMRWindowlessControl_DisplayModeChanged_Stub siU0mU0gS1mp\0"
-"IVMRWindowlessControl_GetAspectRatioMode_Proxy siUmkp\0"
+"IVMRWindowlessControl_GetAspectRatioMode_Proxy siUnlp\0"
 "IVMRWindowlessControl_GetAspectRatioMode_Stub siU0mU0gS1mp\0"
-"IVMRWindowlessControl_GetBorderColor_Proxy siUmkp\0"
+"IVMRWindowlessControl_GetBorderColor_Proxy siUnlp\0"
 "IVMRWindowlessControl_GetBorderColor_Stub siU0mU0gS1mp\0"
-"IVMRWindowlessControl_GetColorKey_Proxy siUmkp\0"
+"IVMRWindowlessControl_GetColorKey_Proxy siUnlp\0"
 "IVMRWindowlessControl_GetColorKey_Stub siU0mU0gS1mp\0"
-"IVMRWindowlessControl_GetCurrentImage_Proxy siUmkP\0"
+"IVMRWindowlessControl_GetCurrentImage_Proxy siUnlP\0"
 "IVMRWindowlessControl_GetCurrentImage_Stub siU0mU0gS1mp\0"
-"IVMRWindowlessControl_GetMaxIdealVideoSize_Proxy siUmkpp\0"
+"IVMRWindowlessControl_GetMaxIdealVideoSize_Proxy siUnlpp\0"
 "IVMRWindowlessControl_GetMaxIdealVideoSize_Stub siU0mU0gS1mp\0"
-"IVMRWindowlessControl_GetMinIdealVideoSize_Proxy siUmkpp\0"
+"IVMRWindowlessControl_GetMinIdealVideoSize_Proxy siUnlpp\0"
 "IVMRWindowlessControl_GetMinIdealVideoSize_Stub siU0mU0gS1mp\0"
-"IVMRWindowlessControl_GetNativeVideoSize_Proxy siUmkpppp\0"
+"IVMRWindowlessControl_GetNativeVideoSize_Proxy siUnlpppp\0"
 "IVMRWindowlessControl_GetNativeVideoSize_Stub siU0mU0gS1mp\0"
-"IVMRWindowlessControl_GetVideoPosition_Proxy siUmkpp\0"
+"IVMRWindowlessControl_GetVideoPosition_Proxy siUnlpp\0"
 "IVMRWindowlessControl_GetVideoPosition_Stub siU0mU0gS1mp\0"
-"IVMRWindowlessControl_RepaintVideo_Proxy siUmkpp\0"
+"IVMRWindowlessControl_RepaintVideo_Proxy siUnlpp\0"
 "IVMRWindowlessControl_RepaintVideo_Stub siU0mU0gS1mp\0"
-"IVMRWindowlessControl_SetAspectRatioMode_Proxy siUmki\0"
+"IVMRWindowlessControl_SetAspectRatioMode_Proxy siUnli\0"
 "IVMRWindowlessControl_SetAspectRatioMode_Stub siU0mU0gS1mp\0"
-"IVMRWindowlessControl_SetBorderColor_Proxy siUmki\0"
+"IVMRWindowlessControl_SetBorderColor_Proxy siUnli\0"
 "IVMRWindowlessControl_SetBorderColor_Stub siU0mU0gS1mp\0"
-"IVMRWindowlessControl_SetColorKey_Proxy siUmki\0"
+"IVMRWindowlessControl_SetColorKey_Proxy siUnli\0"
 "IVMRWindowlessControl_SetColorKey_Stub siU0mU0gS1mp\0"
-"IVMRWindowlessControl_SetVideoClippingWindow_Proxy siUmkp\0"
+"IVMRWindowlessControl_SetVideoClippingWindow_Proxy siUnlp\0"
 "IVMRWindowlessControl_SetVideoClippingWindow_Stub siU0mU0gS1mp\0"
-"IVMRWindowlessControl_SetVideoPosition_Proxy siUmkpp\0"
+"IVMRWindowlessControl_SetVideoPosition_Proxy siUnlpp\0"
 "IVMRWindowlessControl_SetVideoPosition_Stub siU0mU0gS1mp\0"
-"IVPManager_GetVideoPortIndex_Proxy siUmwp\0"
+"IVPManager_GetVideoPortIndex_Proxy siUnxp\0"
 "IVPManager_GetVideoPortIndex_Stub siU0mU0gS1mp\0"
-"IVPManager_SetVideoPortIndex_Proxy siUmwi\0"
+"IVPManager_SetVideoPortIndex_Proxy siUnxi\0"
 "IVPManager_SetVideoPortIndex_Stub siU0mU0gS1mp\0"
-"IVideoWindow_GetMaxIdealImageSize_Proxy siUlnpp\0"
+"IVideoWindow_GetMaxIdealImageSize_Proxy siUmopp\0"
 "IVideoWindow_GetMaxIdealImageSize_Stub siU0mU0gS1mp\0"
-"IVideoWindow_GetMinIdealImageSize_Proxy siUlnpp\0"
+"IVideoWindow_GetMinIdealImageSize_Proxy siUmopp\0"
 "IVideoWindow_GetMinIdealImageSize_Stub siU0mU0gS1mp\0"
-"IVideoWindow_GetRestorePosition_Proxy siUlnpppp\0"
+"IVideoWindow_GetRestorePosition_Proxy siUmopppp\0"
 "IVideoWindow_GetRestorePosition_Stub siU0mU0gS1mp\0"
-"IVideoWindow_GetWindowPosition_Proxy siUlnpppp\0"
+"IVideoWindow_GetWindowPosition_Proxy siUmopppp\0"
 "IVideoWindow_GetWindowPosition_Stub siU0mU0gS1mp\0"
-"IVideoWindow_HideCursor_Proxy siUlni\0"
+"IVideoWindow_HideCursor_Proxy siUmoi\0"
 "IVideoWindow_HideCursor_Stub siU0mU0gS1mp\0"
-"IVideoWindow_IsCursorHidden_Proxy siUlnp\0"
+"IVideoWindow_IsCursorHidden_Proxy siUmop\0"
 "IVideoWindow_IsCursorHidden_Stub siU0mU0gS1mp\0"
-"IVideoWindow_NotifyOwnerMessage_Proxy siUlnpipp\0"
+"IVideoWindow_NotifyOwnerMessage_Proxy siUmopipp\0"
 "IVideoWindow_NotifyOwnerMessage_Stub siU0mU0gS1mp\0"
-"IVideoWindow_SetWindowForeground_Proxy siUlni\0"
+"IVideoWindow_SetWindowForeground_Proxy siUmoi\0"
 "IVideoWindow_SetWindowForeground_Stub siU0mU0gS1mp\0"
-"IVideoWindow_SetWindowPosition_Proxy siUlniiii\0"
+"IVideoWindow_SetWindowPosition_Proxy siUmoiiii\0"
 "IVideoWindow_SetWindowPosition_Stub siU0mU0gS1mp\0"
-"IVideoWindow_get_AutoShow_Proxy siUlnp\0"
+"IVideoWindow_get_AutoShow_Proxy siUmop\0"
 "IVideoWindow_get_AutoShow_Stub siU0mU0gS1mp\0"
-"IVideoWindow_get_BackgroundPalette_Proxy siUlnp\0"
+"IVideoWindow_get_BackgroundPalette_Proxy siUmop\0"
 "IVideoWindow_get_BackgroundPalette_Stub siU0mU0gS1mp\0"
-"IVideoWindow_get_BorderColor_Proxy siUlnp\0"
+"IVideoWindow_get_BorderColor_Proxy siUmop\0"
 "IVideoWindow_get_BorderColor_Stub siU0mU0gS1mp\0"
-"IVideoWindow_get_Caption_Proxy siUlnP\0"
+"IVideoWindow_get_Caption_Proxy siUmoP\0"
 "IVideoWindow_get_Caption_Stub siU0mU0gS1mp\0"
-"IVideoWindow_get_FullScreenMode_Proxy siUlnp\0"
+"IVideoWindow_get_FullScreenMode_Proxy siUmop\0"
 "IVideoWindow_get_FullScreenMode_Stub siU0mU0gS1mp\0"
-"IVideoWindow_get_Height_Proxy siUlnp\0"
+"IVideoWindow_get_Height_Proxy siUmop\0"
 "IVideoWindow_get_Height_Stub siU0mU0gS1mp\0"
-"IVideoWindow_get_Left_Proxy siUlnp\0"
+"IVideoWindow_get_Left_Proxy siUmop\0"
 "IVideoWindow_get_Left_Stub siU0mU0gS1mp\0"
-"IVideoWindow_get_MessageDrain_Proxy siUlnP\0"
+"IVideoWindow_get_MessageDrain_Proxy siUmoP\0"
 "IVideoWindow_get_MessageDrain_Stub siU0mU0gS1mp\0"
-"IVideoWindow_get_Owner_Proxy siUlnP\0"
+"IVideoWindow_get_Owner_Proxy siUmoP\0"
 "IVideoWindow_get_Owner_Stub siU0mU0gS1mp\0"
-"IVideoWindow_get_Top_Proxy siUlnp\0"
+"IVideoWindow_get_Top_Proxy siUmop\0"
 "IVideoWindow_get_Top_Stub siU0mU0gS1mp\0"
-"IVideoWindow_get_Visible_Proxy siUlnp\0"
+"IVideoWindow_get_Visible_Proxy siUmop\0"
 "IVideoWindow_get_Visible_Stub siU0mU0gS1mp\0"
-"IVideoWindow_get_Width_Proxy siUlnp\0"
+"IVideoWindow_get_Width_Proxy siUmop\0"
 "IVideoWindow_get_Width_Stub siU0mU0gS1mp\0"
-"IVideoWindow_get_WindowState_Proxy siUlnp\0"
+"IVideoWindow_get_WindowState_Proxy siUmop\0"
 "IVideoWindow_get_WindowState_Stub siU0mU0gS1mp\0"
-"IVideoWindow_get_WindowStyleEx_Proxy siUlnp\0"
+"IVideoWindow_get_WindowStyleEx_Proxy siUmop\0"
 "IVideoWindow_get_WindowStyleEx_Stub siU0mU0gS1mp\0"
-"IVideoWindow_get_WindowStyle_Proxy siUlnp\0"
+"IVideoWindow_get_WindowStyle_Proxy siUmop\0"
 "IVideoWindow_get_WindowStyle_Stub siU0mU0gS1mp\0"
-"IVideoWindow_put_AutoShow_Proxy siUlni\0"
+"IVideoWindow_put_AutoShow_Proxy siUmoi\0"
 "IVideoWindow_put_AutoShow_Stub siU0mU0gS1mp\0"
-"IVideoWindow_put_BackgroundPalette_Proxy siUlni\0"
+"IVideoWindow_put_BackgroundPalette_Proxy siUmoi\0"
 "IVideoWindow_put_BackgroundPalette_Stub siU0mU0gS1mp\0"
-"IVideoWindow_put_BorderColor_Proxy siUlni\0"
+"IVideoWindow_put_BorderColor_Proxy siUmoi\0"
 "IVideoWindow_put_BorderColor_Stub siU0mU0gS1mp\0"
-"IVideoWindow_put_Caption_Proxy siUlnp\0"
+"IVideoWindow_put_Caption_Proxy siUmop\0"
 "IVideoWindow_put_Caption_Stub siU0mU0gS1mp\0"
-"IVideoWindow_put_FullScreenMode_Proxy siUlni\0"
+"IVideoWindow_put_FullScreenMode_Proxy siUmoi\0"
 "IVideoWindow_put_FullScreenMode_Stub siU0mU0gS1mp\0"
-"IVideoWindow_put_Height_Proxy siUlni\0"
+"IVideoWindow_put_Height_Proxy siUmoi\0"
 "IVideoWindow_put_Height_Stub siU0mU0gS1mp\0"
-"IVideoWindow_put_Left_Proxy siUlni\0"
+"IVideoWindow_put_Left_Proxy siUmoi\0"
 "IVideoWindow_put_Left_Stub siU0mU0gS1mp\0"
-"IVideoWindow_put_MessageDrain_Proxy siUlnp\0"
+"IVideoWindow_put_MessageDrain_Proxy siUmop\0"
 "IVideoWindow_put_MessageDrain_Stub siU0mU0gS1mp\0"
-"IVideoWindow_put_Owner_Proxy siUlnp\0"
+"IVideoWindow_put_Owner_Proxy siUmop\0"
 "IVideoWindow_put_Owner_Stub siU0mU0gS1mp\0"
-"IVideoWindow_put_Top_Proxy siUlni\0"
+"IVideoWindow_put_Top_Proxy siUmoi\0"
 "IVideoWindow_put_Top_Stub siU0mU0gS1mp\0"
-"IVideoWindow_put_Visible_Proxy siUlni\0"
+"IVideoWindow_put_Visible_Proxy siUmoi\0"
 "IVideoWindow_put_Visible_Stub siU0mU0gS1mp\0"
-"IVideoWindow_put_Width_Proxy siUlni\0"
+"IVideoWindow_put_Width_Proxy siUmoi\0"
 "IVideoWindow_put_Width_Stub siU0mU0gS1mp\0"
-"IVideoWindow_put_WindowState_Proxy siUlni\0"
+"IVideoWindow_put_WindowState_Proxy siUmoi\0"
 "IVideoWindow_put_WindowState_Stub siU0mU0gS1mp\0"
-"IVideoWindow_put_WindowStyleEx_Proxy siUlni\0"
+"IVideoWindow_put_WindowStyleEx_Proxy siUmoi\0"
 "IVideoWindow_put_WindowStyleEx_Stub siU0mU0gS1mp\0"
-"IVideoWindow_put_WindowStyle_Proxy siUlni\0"
+"IVideoWindow_put_WindowStyle_Proxy siUmoi\0"
 "IVideoWindow_put_WindowStyle_Stub siU0mU0gS1mp\0"
 "IViewObject_Draw_Proxy spi\0"
 "IViewObject_Draw_Stub siU1IiiipppppU1H\0"
@@ -11876,8 +11876,8 @@ const char wow_sigs[] =
 "InternetQueryOptionA sipipp\0"
 "InternetQueryOptionW sipipp\0"
 "InternetReadFile sippip\0"
-"InternetReadFileExA sipS7iii\0"
-"InternetReadFileExW sipS7iii\0"
+"InternetReadFileExA sipS7jii\0"
+"InternetReadFileExW sipS7jii\0"
 "InternetSecurityProtocolToStringA sppppp\0"
 "InternetSecurityProtocolToStringW sppppp\0"
 "InternetSetCookieA sippp\0"
@@ -14007,7 +14007,7 @@ const char wow_sigs[] =
 "MFLockWorkQueue sii\0"
 "MFMapDX9FormatToDXGIFormat sii\0"
 "MFMapDXGIFormatToDX9Format sii\0"
-"MFPCreateMediaPlayer sipiiUlfpIld\0"
+"MFPCreateMediaPlayer sipiiUmgpIme\0"
 "MFPCreateMediaPlayerEx spppppppp\0"
 "MFPlatformBigEndian sp\0"
 "MFPlatformLittleEndian sp\0"
@@ -17134,8 +17134,8 @@ const char wow_sigs[] =
 "OleUIPromptUserA ciipv\0"
 "OleUIPromptUserW ciipv\0"
 "OleUIUpdateLinks sppppp\0"
-"OleUIUpdateLinksA siUmBppi\0"
-"OleUIUpdateLinksW siUmAppi\0"
+"OleUIUpdateLinksA siUnCppi\0"
+"OleUIUpdateLinksW siUnBppi\0"
 "OleUnblockServer sppp\0"
 "OleUninitialize si\0"
 "OleUnlockServer spp\0"
@@ -19206,10 +19206,10 @@ const char wow_sigs[] =
 "ResumeClusterNode spp\0"
 "ResumeSuspendedDownload sipi\0"
 "ResumeThread sip\0"
-"RetrieveUrlCacheEntryFileA sipS7jpi\0"
-"RetrieveUrlCacheEntryFileW sipS7jpi\0"
-"RetrieveUrlCacheEntryStreamA sppS7jpii\0"
-"RetrieveUrlCacheEntryStreamW sppS7jpii\0"
+"RetrieveUrlCacheEntryFileA sipS7kpi\0"
+"RetrieveUrlCacheEntryFileW sipS7kpi\0"
+"RetrieveUrlCacheEntryStreamA sppS7kpii\0"
+"RetrieveUrlCacheEntryStreamW sppS7kpii\0"
 "ReuseDDElParam sppiiii\0"
 "RevertSecurityContext siS0b\0"
 "RevertToPrinterSelf sp\0"
@@ -19231,7 +19231,7 @@ const char wow_sigs[] =
 "RmRestart siiip\0"
 "RmShutdown siiip\0"
 "RmStartSession sipip\0"
-"RoActivateInstance sipIkX\0"
+"RoActivateInstance sipIlY\0"
 "RoCaptureErrorContext spp\0"
 "RoClearError sp\0"
 "RoFailFastWithErrorContext spp\0"
@@ -22031,8 +22031,8 @@ const char wow_sigs[] =
 "SetUrlCacheEntryGroup sipiqpip\0"
 "SetUrlCacheEntryGroupA sipiqpip\0"
 "SetUrlCacheEntryGroupW sipiqpip\0"
-"SetUrlCacheEntryInfoA sipS7ji\0"
-"SetUrlCacheEntryInfoW sipS7ji\0"
+"SetUrlCacheEntryInfoA sipS7ki\0"
+"SetUrlCacheEntryInfoW sipS7ki\0"
 "SetUrlCacheGroupAttributeA siqiipp\0"
 "SetUrlCacheGroupAttributeW siqiipp\0"
 "SetUrlCacheHeaderData sppp\0"
@@ -34921,6 +34921,7 @@ const WowField wow_fields[] = {
 {0,0,8,2},{4,8,8,2},{8,16,4,0},{12,24,8,2},{16,32,4,0},
 {0,0,24,0},{24,24,8,2},{28,32,4,0},
 {0,0,20,0},{20,24,8,2},{24,32,4,0},
+{0,0,8,2},{4,8,52,0},
 {0,0,16,0},{16,16,8,2},{20,24,32,0},{52,56,8,2},{56,64,4,0},
 {0,0,8,2},{4,8,20,0},
 {0,0,20,0},{20,24,8,2},{24,32,104,0},
@@ -35408,48 +35409,49 @@ const WowLayout wow_layouts[] = {
 {20,40,2714,5,0}, // struct DWRITE_GLYPH_RUN_DESCRIPTION
 {32,40,2719,3,0}, // struct DWRITE_UNDERLINE
 {28,40,2722,3,0}, // struct DWRITE_STRIKETHROUGH
-{60,72,2725,5,0}, // struct D2D1_LAYER_PARAMETERS
-{24,32,2730,2,0}, // struct D2D1_EFFECT_INPUT_DESCRIPTION
-{128,136,2732,3,0}, // struct _DXVA2_VideoSample
-{20,32,2735,4,0}, // struct MFP_EVENT_HEADER
-{1068,1072,2739,1,0}, // struct _D3DADAPTER_IDENTIFIER8
-{52,56,2740,3,0}, // struct _D3DPRESENT_PARAMETERS_
-{52,80,2743,7,1}, // struct _D3DTRANSFORMDATA
-{20,40,2750,5,1}, // struct _D3DLIGHTDATA
-{96,192,2755,24,0}, // struct _D3DDRAWPRIMITIVESTRIDEDDATA
-{40,56,2779,6,1}, // struct _INTERNET_BUFFERSA
-{80,112,2785,8,1}, // struct _INTERNET_CACHE_ENTRY_INFOA
-{24,32,2793,3,0}, // struct BitmapData
-{32,40,2796,3,0}, // struct EncoderParameters
-{16,24,2799,2,0}, // struct PropertyItem
-{28,40,2801,5,1}, // struct ImageItemData
-{76,104,2806,9,0}, // struct ImageCodecInfo
-{48,80,2815,8,0}, // struct tagCREATESTRUCTA
-{52,56,2823,2,0}, // struct tagNCCALCSIZE_PARAMS
-{28,40,2825,3,0}, // struct tagWINDOWPOS
-{48,64,2828,5,0}, // struct tagDRAWITEMSTRUCT
-{24,32,2833,2,0}, // struct tagMEASUREITEMSTRUCT
-{32,56,2835,7,0}, // struct tagCOMPAREITEMSTRUCT
-{12,24,2842,3,0}, // struct tagCOPYDATASTRUCT
-{28,40,2845,4,1}, // struct tagHELPINFO
-{80,152,2849,19,0}, // struct lconv
-{36,56,2868,5,0}, // struct tagMDICREATESTRUCTA
-{44,64,2873,5,0}, // struct tagNMLISTVIEW
-{60,88,2878,8,0}, // struct tagLVITEMA
-{44,56,2886,3,0}, // struct tagLVCOLUMNA
-{24,40,2889,4,0}, // struct tagLVFINDINFOA
-{68,96,2893,11,0}, // struct tagTVINSERTSTRUCTA
-{40,56,2904,6,0}, // struct tagTVITEMA
-{28,40,2910,4,0}, // struct tagTCITEMA
-{48,72,2914,8,0}, // struct _HD_ITEMA
-{72,112,2922,11,0}, // struct tagLVDISPINFO
-{104,152,2933,17,0}, // struct tagNMTREEVIEWA
-{52,80,2950,9,0}, // struct tagTVDISPINFOA
-{48,80,2959,9,0}, // struct tagNMCUSTOMDRAWINFO
-{48,72,2968,8,1}, // struct tagTOOLINFOA
-{16,32,2976,4,0}, // struct tagCWPSTRUCT
-{20,32,2980,4,0}, // struct tagMOUSEHOOKSTRUCT
-{20,40,2984,5,0}, // struct tagCWPRETSTRUCT
+{56,64,2725,2,0}, // struct DWRITE_GLYPH_IMAGE_DATA
+{60,72,2727,5,0}, // struct D2D1_LAYER_PARAMETERS
+{24,32,2732,2,0}, // struct D2D1_EFFECT_INPUT_DESCRIPTION
+{128,136,2734,3,0}, // struct _DXVA2_VideoSample
+{20,32,2737,4,0}, // struct MFP_EVENT_HEADER
+{1068,1072,2741,1,0}, // struct _D3DADAPTER_IDENTIFIER8
+{52,56,2742,3,0}, // struct _D3DPRESENT_PARAMETERS_
+{52,80,2745,7,1}, // struct _D3DTRANSFORMDATA
+{20,40,2752,5,1}, // struct _D3DLIGHTDATA
+{96,192,2757,24,0}, // struct _D3DDRAWPRIMITIVESTRIDEDDATA
+{40,56,2781,6,1}, // struct _INTERNET_BUFFERSA
+{80,112,2787,8,1}, // struct _INTERNET_CACHE_ENTRY_INFOA
+{24,32,2795,3,0}, // struct BitmapData
+{32,40,2798,3,0}, // struct EncoderParameters
+{16,24,2801,2,0}, // struct PropertyItem
+{28,40,2803,5,1}, // struct ImageItemData
+{76,104,2808,9,0}, // struct ImageCodecInfo
+{48,80,2817,8,0}, // struct tagCREATESTRUCTA
+{52,56,2825,2,0}, // struct tagNCCALCSIZE_PARAMS
+{28,40,2827,3,0}, // struct tagWINDOWPOS
+{48,64,2830,5,0}, // struct tagDRAWITEMSTRUCT
+{24,32,2835,2,0}, // struct tagMEASUREITEMSTRUCT
+{32,56,2837,7,0}, // struct tagCOMPAREITEMSTRUCT
+{12,24,2844,3,0}, // struct tagCOPYDATASTRUCT
+{28,40,2847,4,1}, // struct tagHELPINFO
+{80,152,2851,19,0}, // struct lconv
+{36,56,2870,5,0}, // struct tagMDICREATESTRUCTA
+{44,64,2875,5,0}, // struct tagNMLISTVIEW
+{60,88,2880,8,0}, // struct tagLVITEMA
+{44,56,2888,3,0}, // struct tagLVCOLUMNA
+{24,40,2891,4,0}, // struct tagLVFINDINFOA
+{68,96,2895,11,0}, // struct tagTVINSERTSTRUCTA
+{40,56,2906,6,0}, // struct tagTVITEMA
+{28,40,2912,4,0}, // struct tagTCITEMA
+{48,72,2916,8,0}, // struct _HD_ITEMA
+{72,112,2924,11,0}, // struct tagLVDISPINFO
+{104,152,2935,17,0}, // struct tagNMTREEVIEWA
+{52,80,2952,9,0}, // struct tagTVDISPINFOA
+{48,80,2961,9,0}, // struct tagNMCUSTOMDRAWINFO
+{48,72,2970,8,1}, // struct tagTOOLINFOA
+{16,32,2978,4,0}, // struct tagCWPSTRUCT
+{20,32,2982,4,0}, // struct tagMOUSEHOOKSTRUCT
+{20,40,2986,5,0}, // struct tagCWPRETSTRUCT
 };
 const char *const wow_cbs[] = {
 "siS00",
@@ -35496,11 +35498,11 @@ const char *const wow_cbs[] = {
 "sipUadiip",
 "siipS0G",
 "siipS5H",
-"siipS7M",
 "siipS7N",
 "siipS7O",
+"siipS7P",
 "siipS6o",
-"siipS7t"
+"siipS7u"
 };
 const char wow_methods[] =
 "sippJ1\0sip\0sip\0" // IUnknown
@@ -35789,16 +35791,16 @@ const char wow_methods[] =
 "sippJ1\0sip\0sip\0sipp\0sipiiI1W\0sippPiip\0sipipiiS0eS2tS2Ap\0sippi\0sipp\0sip\0sippp\0sipp\0sipp\0sipI4w\0sipp\0sipipp\0sipipP\0sipi\0sip\0sip\0sip\0sip\0sip\0sip\0sipiiP\0sip\0sipp\0sipP\0sipi\0sipp\0sip\0sipp\0sipp\0sipppiP\0sipp\0sipp\0sipi\0sipp\0" // ISearchAssistantOC3
 "sippJ1\0sip\0sip\0sipp\0sipiiI1W\0sippPiip\0sipipiiS0eS2tS2Ap\0sipU1T\0" // IFolderViewOC
 "sippJ1\0sip\0sip\0sipp\0sipiiI1W\0sippPiip\0sipipiiS0eS2tS2Ap\0sipP\0sipp\0sipP\0sipp\0sipP\0sipp\0sipP\0sipp\0sipp\0sipi\0sipp\0sipi\0sipi\0sipPp\0sippi\0sipG2t\0" // IShellLinkDual
-"sippJ1\0sip\0sip\0sipp\0sipiiI1W\0sippPiip\0sipipiiS0eS2tS2Ap\0sipP\0sipp\0sipP\0sipp\0sipP\0sipp\0sipP\0sipp\0sipp\0sipi\0sipp\0sipi\0sipi\0sipPp\0sippi\0sipG2t\0sipImC\0" // IShellLinkDual2
-"sippJ1\0sip\0sip\0sipp\0sipiiI1W\0sippPiip\0sipipiiS0eS2tS2Ap\0sipI1T\0sipI1T\0sipImD\0sipImE\0sipImC\0sipS2ti\0sipUmCG2tG2tP\0sipI1T\0sipp\0" // IShellFolderViewDual
-"sippJ1\0sip\0sip\0sipp\0sipiiI1W\0sippPiip\0sipipiiS0eS2tS2Ap\0sipI1T\0sipI1T\0sipImD\0sipImE\0sipImC\0sipS2ti\0sipUmCG2tG2tP\0sipI1T\0sipp\0sipp\0sipi\0sipi\0" // IShellFolderViewDual2
-"sippJ1\0sip\0sip\0sipp\0sipiiI1W\0sippPiip\0sipipiiS0eS2tS2Ap\0sipI1T\0sipI1T\0sipImD\0sipImE\0sipImC\0sipS2ti\0sipUmCG2tG2tP\0sipI1T\0sipp\0sipp\0sipi\0sipi\0sipP\0sipp\0sipp\0sipi\0sipP\0sipp\0sipi\0sipp\0sipp\0" // IShellFolderViewDual3
-"sippJ1\0sip\0sip\0sipp\0sipiiI1W\0sippPiip\0sipipiiS0eS2tS2Ap\0sipI1T\0sipI1T\0sipG2tImD\0sipipiG2tImD\0sipI1T\0sipG2t\0sipG2t\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sipp\0" // IShellDispatch
-"sippJ1\0sip\0sip\0sipp\0sipiiI1W\0sippPiip\0sipipiiS0eS2tS2Ap\0sipI1T\0sipI1T\0sipG2tImD\0sipipiG2tImD\0sipI1T\0sipG2t\0sipG2t\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sipp\0sipppp\0sippG2tG2tG2tG2t\0sipppp\0sippS2t\0sippG2tS2t\0sippG2tS2t\0sippS2t\0sippS2t\0sippG2tS2t\0" // IShellDispatch2
-"sippJ1\0sip\0sip\0sipp\0sipiiI1W\0sippPiip\0sipipiiS0eS2tS2Ap\0sipI1T\0sipI1T\0sipG2tImD\0sipipiG2tImD\0sipI1T\0sipG2t\0sipG2t\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sipp\0sipppp\0sippG2tG2tG2tG2t\0sipppp\0sippS2t\0sippG2tS2t\0sippG2tS2t\0sippS2t\0sippS2t\0sippG2tS2t\0sipG2tp\0" // IShellDispatch3
-"sippJ1\0sip\0sip\0sipp\0sipiiI1W\0sippPiip\0sipipiiS0eS2tS2Ap\0sipI1T\0sipI1T\0sipG2tImD\0sipipiG2tImD\0sipI1T\0sipG2t\0sipG2t\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sipp\0sipppp\0sippG2tG2tG2tG2t\0sipppp\0sippS2t\0sippG2tS2t\0sippG2tS2t\0sippS2t\0sippS2t\0sippG2tS2t\0sipG2tp\0sip\0sip\0sippS2t\0sipip\0" // IShellDispatch4
-"sippJ1\0sip\0sip\0sipp\0sipiiI1W\0sippPiip\0sipipiiS0eS2tS2Ap\0sipI1T\0sipI1T\0sipG2tImD\0sipipiG2tImD\0sipI1T\0sipG2t\0sipG2t\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sipp\0sipppp\0sippG2tG2tG2tG2t\0sipppp\0sippS2t\0sippG2tS2t\0sippG2tS2t\0sippS2t\0sippS2t\0sippG2tS2t\0sipG2tp\0sip\0sip\0sippS2t\0sipip\0sip\0" // IShellDispatch5
-"sippJ1\0sip\0sip\0sipp\0sipiiI1W\0sippPiip\0sipipiiS0eS2tS2Ap\0sipI1T\0sipI1T\0sipG2tImD\0sipipiG2tImD\0sipI1T\0sipG2t\0sipG2t\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sipp\0sipppp\0sippG2tG2tG2tG2t\0sipppp\0sippS2t\0sippG2tS2t\0sippG2tS2t\0sippS2t\0sippS2t\0sippG2tS2t\0sipG2tp\0sip\0sip\0sippS2t\0sipip\0sip\0sip\0" // IShellDispatch6
+"sippJ1\0sip\0sip\0sipp\0sipiiI1W\0sippPiip\0sipipiiS0eS2tS2Ap\0sipP\0sipp\0sipP\0sipp\0sipP\0sipp\0sipP\0sipp\0sipp\0sipi\0sipp\0sipi\0sipi\0sipPp\0sippi\0sipG2t\0sipInD\0" // IShellLinkDual2
+"sippJ1\0sip\0sip\0sipp\0sipiiI1W\0sippPiip\0sipipiiS0eS2tS2Ap\0sipI1T\0sipI1T\0sipInE\0sipInF\0sipInD\0sipS2ti\0sipUnDG2tG2tP\0sipI1T\0sipp\0" // IShellFolderViewDual
+"sippJ1\0sip\0sip\0sipp\0sipiiI1W\0sippPiip\0sipipiiS0eS2tS2Ap\0sipI1T\0sipI1T\0sipInE\0sipInF\0sipInD\0sipS2ti\0sipUnDG2tG2tP\0sipI1T\0sipp\0sipp\0sipi\0sipi\0" // IShellFolderViewDual2
+"sippJ1\0sip\0sip\0sipp\0sipiiI1W\0sippPiip\0sipipiiS0eS2tS2Ap\0sipI1T\0sipI1T\0sipInE\0sipInF\0sipInD\0sipS2ti\0sipUnDG2tG2tP\0sipI1T\0sipp\0sipp\0sipi\0sipi\0sipP\0sipp\0sipp\0sipi\0sipP\0sipp\0sipi\0sipp\0sipp\0" // IShellFolderViewDual3
+"sippJ1\0sip\0sip\0sipp\0sipiiI1W\0sippPiip\0sipipiiS0eS2tS2Ap\0sipI1T\0sipI1T\0sipG2tInE\0sipipiG2tInE\0sipI1T\0sipG2t\0sipG2t\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sipp\0" // IShellDispatch
+"sippJ1\0sip\0sip\0sipp\0sipiiI1W\0sippPiip\0sipipiiS0eS2tS2Ap\0sipI1T\0sipI1T\0sipG2tInE\0sipipiG2tInE\0sipI1T\0sipG2t\0sipG2t\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sipp\0sipppp\0sippG2tG2tG2tG2t\0sipppp\0sippS2t\0sippG2tS2t\0sippG2tS2t\0sippS2t\0sippS2t\0sippG2tS2t\0" // IShellDispatch2
+"sippJ1\0sip\0sip\0sipp\0sipiiI1W\0sippPiip\0sipipiiS0eS2tS2Ap\0sipI1T\0sipI1T\0sipG2tInE\0sipipiG2tInE\0sipI1T\0sipG2t\0sipG2t\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sipp\0sipppp\0sippG2tG2tG2tG2t\0sipppp\0sippS2t\0sippG2tS2t\0sippG2tS2t\0sippS2t\0sippS2t\0sippG2tS2t\0sipG2tp\0" // IShellDispatch3
+"sippJ1\0sip\0sip\0sipp\0sipiiI1W\0sippPiip\0sipipiiS0eS2tS2Ap\0sipI1T\0sipI1T\0sipG2tInE\0sipipiG2tInE\0sipI1T\0sipG2t\0sipG2t\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sipp\0sipppp\0sippG2tG2tG2tG2t\0sipppp\0sippS2t\0sippG2tS2t\0sippG2tS2t\0sippS2t\0sippS2t\0sippG2tS2t\0sipG2tp\0sip\0sip\0sippS2t\0sipip\0" // IShellDispatch4
+"sippJ1\0sip\0sip\0sipp\0sipiiI1W\0sippPiip\0sipipiiS0eS2tS2Ap\0sipI1T\0sipI1T\0sipG2tInE\0sipipiG2tInE\0sipI1T\0sipG2t\0sipG2t\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sipp\0sipppp\0sippG2tG2tG2tG2t\0sipppp\0sippS2t\0sippG2tS2t\0sippG2tS2t\0sippS2t\0sippS2t\0sippG2tS2t\0sipG2tp\0sip\0sip\0sippS2t\0sipip\0sip\0" // IShellDispatch5
+"sippJ1\0sip\0sip\0sipp\0sipiiI1W\0sippPiip\0sipipiiS0eS2tS2Ap\0sipI1T\0sipI1T\0sipG2tInE\0sipipiG2tInE\0sipI1T\0sipG2t\0sipG2t\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sip\0sipp\0sipppp\0sippG2tG2tG2tG2t\0sipppp\0sippS2t\0sippG2tS2t\0sippG2tS2t\0sippS2t\0sippS2t\0sippG2tS2t\0sipG2tp\0sip\0sip\0sippS2t\0sipip\0sip\0sip\0" // IShellDispatch6
 "sippJ1\0sip\0sip\0sipp\0sipiiI1W\0sippPiip\0sipipiiS0eS2tS2Ap\0sip\0sipPiS2tS2t\0sipP\0sipS2t\0sipS2t\0" // IFileSearchBand
 "sippJ1\0sip\0sip\0sipp\0sipiiI1W\0sippPiip\0sipipiiS0eS2tS2Ap\0sip\0sip\0sip\0sipp\0sipP\0sippS2t\0sippS2t\0sipiii\0sippp\0" // IWebWizardHost
 "sippJ1\0sip\0sip\0sipp\0sipiiI1W\0sippPiip\0sipipiiS0eS2tS2Ap\0sip\0sip\0sip\0sipp\0sipP\0sippS2t\0sippS2t\0sipiii\0sippp\0sippp\0" // INewWDEvents
@@ -36366,9 +36368,9 @@ const char wow_methods[] =
 "sippJ1\0sip\0sip\0sippp\0sipp\0sippp\0sipUdB\0sippiip\0sipUdxp\0" // IWICBitmapClipper
 "sippJ1\0sip\0sip\0sippp\0sipp\0sippp\0sipUdB\0sippiip\0sipUdxUdwUdwp\0" // IWICColorTransform
 "sippJ1\0sip\0sip\0sip\0sipIdE\0" // IWICFastMetadataEncoder
-"sippJ1\0sip\0sip\0sipUjHUdLp\0sipUjHUdLp\0sipUjHUdNp\0" // IWICImageEncoder
+"sippJ1\0sip\0sip\0sipUkIUdLp\0sipUkIUdLp\0sipUkIUdNp\0" // IWICImageEncoder
 "sippJ1\0sip\0sip\0sipppiiIdK\0sipU0fpiIdK\0sipipiIdK\0sippIdC\0sipppIdK\0sipppIdN\0sipIdB\0sipIdO\0sipIdR\0sipIdS\0sipIdz\0sipIdQ\0sipIdw\0sipIdT\0sipiipiIdA\0sipUdxiIdA\0sipUdxiiiiIdA\0sipiipiipIdA\0sipppiIdA\0sippIdA\0sipiiI0c\0sipUdKIdU\0sipUdFIdU\0sipppIdE\0sipUdDpIdE\0" // IWICImagingFactory
-"sippJ1\0sip\0sip\0sipppiiIdK\0sipU0fpiIdK\0sipipiIdK\0sippIdC\0sipppIdK\0sipppIdN\0sipIdB\0sipIdO\0sipIdR\0sipIdS\0sipIdz\0sipIdQ\0sipIdw\0sipIdT\0sipiipiIdA\0sipUdxiIdA\0sipUdxiiiiIdA\0sipiipiipIdA\0sipppiIdA\0sippIdA\0sipiiI0c\0sipUdKIdU\0sipUdFIdU\0sipppIdE\0sipUdDpIdE\0sipUk9IdV\0" // IWICImagingFactory2
+"sippJ1\0sip\0sip\0sipppiiIdK\0sipU0fpiIdK\0sipipiIdK\0sippIdC\0sipppIdK\0sipppIdN\0sipIdB\0sipIdO\0sipIdR\0sipIdS\0sipIdz\0sipIdQ\0sipIdw\0sipIdT\0sipiipiIdA\0sipUdxiIdA\0sipUdxiiiiIdA\0sipiipiipIdA\0sipppiIdA\0sippIdA\0sipiiI0c\0sipUdKIdU\0sipUdFIdU\0sipppIdE\0sipUdDpIdE\0sipUlaIdV\0" // IWICImagingFactory2
 "sippJ1\0sip\0sip\0sipiS2tS2tS2tp\0sipi\0sip\0sipIdY\0" // IWICEnumMetadataItem
 "sippJ1\0sip\0sip\0sipp\0sipiiiIdF\0" // IWICDdsDecoder
 "sippJ1\0sip\0sip\0sipp\0sipp\0sipIdLppp\0" // IWICDdsEncoder
@@ -36703,7 +36705,7 @@ const char wow_methods[] =
 "sippJ1\0sip\0sip\0sipUjEpiIji\0" // IDWriteFontCollectionLoader
 "sippJ1\0sip\0sip\0sip\0sipppp\0sipip\0sipipi\0sipip\0sipipi\0" // IDWriteLocalizedStrings
 "sippJ1\0sip\0sip\0sfp\0sfp\0sfp\0sip\0sip\0" // IDWriteRenderingParams
-"sippJ1\0sip\0sip\0sip\0sippIjh\0sip\0sip\0sip\0sipp\0sip\0sippipi\0sippip\0sipiPpPp\0sipp\0sipfpppiiiUjP\0sipffiUjlp\0sipffpp\0sipffpipipi\0" // IDWriteFontFace
+"sippJ1\0sip\0sip\0sip\0sippIjh\0sip\0sip\0sip\0sipp\0sip\0sippipi\0sippip\0sipiPpPp\0sipp\0sipfpppiiiUkQ\0sipffiUjlp\0sipffpp\0sipffpipipi\0" // IDWriteFontFace
 "sippJ1\0sip\0sip\0sipIjp\0sip\0sip\0sip\0sip\0sipIjk\0sipiIjkp\0sip\0sipp\0sipip\0sipIjm\0" // IDWriteFont
 "sippJ1\0sip\0sip\0sipIjq\0sip\0sipiIjn\0" // IDWriteFontList
 "sippJ1\0sip\0sip\0sipIjq\0sip\0sipiIjn\0sipIjk\0sipiiiIjn\0sipiiiIjo\0" // IDWriteFontFamily
@@ -36722,38 +36724,101 @@ const char wow_methods[] =
 "sippJ1\0sip\0sip\0sipUjAiiUjB\0sipUjAiiUjB\0sipUjAiiUjB\0sipUjAiiUjB\0sippiUjmiippUjzPpiippppp\0sippppippiUjmfiippPpipp\0sippppippiUjmffpiiippPpipp\0" // IDWriteTextAnalyzer
 "sippJ1\0sip\0sip\0sipip\0sipippi\0sipUjlppp\0" // IDWriteGlyphRunAnalysis
 "sippJ1\0sip\0sip\0sipIjqi\0sipUjjpiIjq\0sipUjj\0sipUjj\0sipppIjh\0sippiUjfIjh\0sipiiNjh2iiIjm\0sipIjl\0sippIjl\0sipfffiiIjl\0sipUjf\0sipUjf\0sippUjqiiifpIju\0sipIjv\0sipIjx\0sippiUjuffIjy\0sippiUjufffpiIjy\0sipUjuIjt\0sipIjC\0sipipiIjz\0sipT75fpiiffIjD\0" // IDWriteFactory
-"?\0sippJ1\0sip\0sip\0sipIjR\0" // ID2D1Resource
-"?\0?\0sippJ1\0sip\0sip\0sipIjR\0sipf\0sipp\0sfp\0sipp\0" // ID2D1Brush
-"?\0?\0sippJ1\0sip\0sip\0sipIjR\0" // ID2D1Image
-"?\0?\0?\0sippJ1\0sip\0sip\0sipIjR\0sqp\0sqp\0sqp\0sippp\0sippUjIp\0sippUjKp\0sipppi\0" // ID2D1Bitmap
-"?\0?\0?\0sippJ1\0sip\0sip\0sipIjR\0sipf\0sipp\0sfp\0sipp\0sipi\0sipi\0sipi\0sipUjI\0sip\0sip\0sip\0sipIjI\0" // ID2D1BitmapBrush
-"?\0?\0sippJ1\0sip\0sip\0sipIjR\0sipqpipIjI\0sipUdxpIjI\0sippppIjI\0sipUjIppIjJ\0sipppIk3\0sippiiiIjV\0sipppUjVIjX\0sipppUjVIk0\0sippppiIjM\0sippIjW\0sipIjY\0sipqqUjGfUk4\0sippUjGfUk4\0sippUjG\0sippUjGfUk4\0sippUjG\0sippUjGfUk4\0sippUjG\0sipUjLUjGfUk4\0sipUjLUjGUjG\0sipUjYUjG\0sipUjIUjGipp\0sipUjIpfip\0sippiUjupUjGii\0sipqUjyUjGi\0sipqT75UjGi\0sipp\0sipp\0sipi\0sip\0sipi\0sip\0sipUjl\0sipIjl\0sipqq\0sippp\0sipT79UjW\0sip\0sippp\0sipUjO\0sipUjO\0sippi\0sip\0sipp\0sip\0sippp\0sqp\0sipff\0sippp\0sqp\0sqp\0sip\0sipp\0" // ID2D1RenderTarget
-"?\0?\0sippJ1\0sip\0sip\0sipIjR\0sippp\0sipfUk4pfp\0sipqfUk4pfp\0sipqpfp\0sipUjLpfp\0sipipfUjP\0sippfUk5\0sipUjLipfUjP\0sippfUjP\0sippfp\0sippfp\0sipfpfpp\0sipfUk4pfUjP\0" // ID2D1Geometry
-"?\0?\0?\0sippJ1\0sip\0sip\0sipIjR\0sipqpipIjI\0sipUdxpIjI\0sippppIjI\0sipUjIppIjJ\0sipppIk3\0sippiiiIjV\0sipppUjVIjX\0sipppUjVIk0\0sippppiIjM\0sippIjW\0sipIjY\0sipqqUjGfUk4\0sippUjGfUk4\0sippUjG\0sippUjGfUk4\0sippUjG\0sippUjGfUk4\0sippUjG\0sipUjLUjGfUk4\0sipUjLUjGUjG\0sipUjYUjG\0sipUjIUjGipp\0sipUjIpfip\0sippiUjupUjGii\0sipqUjyUjGi\0sipqT75UjGi\0sipp\0sipp\0sipi\0sip\0sipi\0sip\0sipUjl\0sipIjl\0sipqq\0sippp\0sipT79UjW\0sip\0sippp\0sipUjO\0sipUjO\0sippi\0sip\0sipp\0sip\0sippp\0sqp\0sipff\0sippp\0sqp\0sqp\0sip\0sipp\0sipIjI\0" // ID2D1BitmapRenderTarget
-"?\0?\0?\0sippJ1\0sip\0sip\0sipIjR\0sipqpipIjI\0sipUdxpIjI\0sippppIjI\0sipUjIppIjJ\0sipppIk3\0sippiiiIjV\0sipppUjVIjX\0sipppUjVIk0\0sippppiIjM\0sippIjW\0sipIjY\0sipqqUjGfUk4\0sippUjGfUk4\0sippUjG\0sippUjGfUk4\0sippUjG\0sippUjGfUk4\0sippUjG\0sipUjLUjGfUk4\0sipUjLUjGUjG\0sipUjYUjG\0sipUjIUjGipp\0sipUjIpfip\0sippiUjupUjGii\0sipqUjyUjGi\0sipqT75UjGi\0sipp\0sipp\0sipi\0sip\0sipi\0sip\0sipUjl\0sipIjl\0sipqq\0sippp\0sipT79UjW\0sip\0sippp\0sipUjO\0sipUjO\0sippi\0sip\0sipp\0sip\0sippp\0sqp\0sipff\0sippp\0sqp\0sqp\0sip\0sipp\0sippp\0" // ID2D1DCRenderTarget
-"?\0?\0sippJ1\0sip\0sip\0sipIjR\0sipp\0sipp\0sipUjl\0sipIjl\0" // ID2D1DrawingStateBlock
+"sippJ1\0sip\0sip\0sipIjqi\0sipUjjpiIjq\0sipUjj\0sipUjj\0sipppIjh\0sippiUjfIjh\0sipiiNjh2iiIjm\0sipIjl\0sippIjl\0sipfffiiIjl\0sipUjf\0sipUjf\0sippUjqiiifpIju\0sipIjv\0sipIjx\0sippiUjuffIjy\0sippiUjufffpiIjy\0sipUjuIjt\0sipIjC\0sipipiIjz\0sipT75fpiiffIjD\0sipIjqi\0sipffffiiIjI\0" // IDWriteFactory1
+"sippJ1\0sip\0sip\0sip\0sippIjh\0sip\0sip\0sip\0sipp\0sip\0sippipi\0sippip\0sipiPpPp\0sipp\0sipfpppiiiUkQ\0sipffiUjlp\0sipffpp\0sipffpipipi\0sipp\0sipffpp\0sipp\0sipipp\0sip\0sipippi\0sipffpiiipp\0sipipp\0sip\0sipfffpiiip\0sipipp\0sip\0" // IDWriteFontFace1
+"sippJ1\0sip\0sip\0sipIjp\0sip\0sip\0sip\0sip\0sipIjk\0sipiIjkp\0sip\0sipp\0sipip\0sipIjm\0sipp\0sipp\0sipipp\0sip\0" // IDWriteFont1
+"sippJ1\0sip\0sip\0sfp\0sfp\0sfp\0sip\0sip\0sfp\0" // IDWriteRenderingParams1
+"sippJ1\0sip\0sip\0sipUjAiiUjB\0sipUjAiiUjB\0sipUjAiiUjB\0sipUjAiiUjB\0sippiUjmiippUjzPpiippppp\0sippppippiUjmfiippPpipp\0sippppippiUjmffpiiippPpipp\0sipfffiipppppp\0sipUjmiiiqppp\0sipUjKiiUjL\0sipiip\0sipqp\0sippiUjmppp\0sipUjmfqiipppp\0sipfippppp\0sipUjmfqiiippppppppppp\0" // IDWriteTextAnalyzer1
+"sippJ1\0sip\0sip\0sipiPp\0sipiPp\0sip\0sipipP\0sipipIjz\0sipippp\0" // IDWriteTextAnalysisSource1
+"sippJ1\0sip\0sip\0sipiip\0sipiip\0sipiiii\0sipiiUjz\0sipiiiiii\0" // IDWriteTextAnalysisSink1
+"sippJ1\0sip\0sip\0sipi\0sipi\0sipi\0sipi\0sipi\0sipf\0sippUjt\0sipiff\0sip\0sip\0sip\0sip\0sip\0sfp\0sippIjt\0sipppp\0sipIjq\0sip\0sippi\0sip\0sip\0sip\0sfp\0sip\0sippi\0sipf\0sipf\0sipUjqq\0sippq\0sipiq\0sipiq\0sipiq\0sipfq\0sipiq\0sipiq\0sipU00q\0sipUjtq\0sipUjvq\0sippq\0sfp\0sfp\0sipiIjqp\0sipipp\0sipipip\0sipipp\0sipipp\0sipipp\0sipipp\0sipipp\0sipipp\0sipiI00p\0sipiIjtp\0sipiIjvp\0sipipp\0sipipip\0sippUjsff\0sippip\0sipp\0sipp\0sippip\0sipp\0sipffppp\0sipiippp\0sipiiffpip\0sipiq\0sipipp\0sipfffq\0sipipppp\0" // IDWriteTextLayout1
+"sippJ1\0sip\0sip\0sipffiT75Ujlip\0spp\0sfp\0sipf\0sipp\0sipp\0sipp\0sipii\0sip\0sipi\0" // IDWriteBitmapRenderTarget1
+"sippJ1\0sip\0sip\0sippp\0sippp\0sippp\0sippffiT75T76U00\0sippffT77U00\0sippffT78U00\0sippffUjtiiU00\0sippffiiT75T76U00\0sippffiT77U00\0sippffiT78U00\0sippffiUjtiiU00\0" // IDWriteTextRenderer1
+"sippJ1\0sip\0sip\0sipUjAiiUjqpiiipIjnp\0" // IDWriteFontFallback
+"sippJ1\0sip\0sip\0sipi\0sipi\0sipi\0sipi\0sipi\0sipf\0sippUjt\0sipiff\0sip\0sip\0sip\0sip\0sip\0sfp\0sippIjt\0sipppp\0sipIjq\0sip\0sippi\0sip\0sip\0sip\0sfp\0sip\0sippi\0sipi\0sip\0sipi\0sip\0sipi\0sip\0sipUjP\0sipIjP\0" // IDWriteTextFormat1
+"sippJ1\0sip\0sip\0sipi\0sipi\0sipi\0sipi\0sipi\0sipf\0sippUjt\0sipiff\0sip\0sip\0sip\0sip\0sip\0sfp\0sippIjt\0sipppp\0sipIjq\0sip\0sippi\0sip\0sip\0sip\0sfp\0sip\0sippi\0sipf\0sipf\0sipUjqq\0sippq\0sipiq\0sipiq\0sipiq\0sipfq\0sipiq\0sipiq\0sipU00q\0sipUjtq\0sipUjvq\0sippq\0sfp\0sfp\0sipiIjqp\0sipipp\0sipipip\0sipipp\0sipipp\0sipipp\0sipipp\0sipipp\0sipipp\0sipiI00p\0sipiIjtp\0sipiIjvp\0sipipp\0sipipip\0sippUjsff\0sippip\0sipp\0sipp\0sippip\0sipp\0sipffppp\0sipiippp\0sipiiffpip\0sipiq\0sipipp\0sipfffq\0sipipppp\0sipp\0sipi\0sip\0sipi\0sip\0sipi\0sip\0sipUjP\0sipIjP\0" // IDWriteTextLayout2
+"sippJ1\0sip\0sip\0sipUjAiiUjB\0sipUjAiiUjB\0sipUjAiiUjB\0sipUjAiiUjB\0sippiUjmiippUjzPpiippppp\0sippppippiUjmfiippPpipp\0sippppippiUjmffpiiippPpipp\0sipfffiipppppp\0sipUjmiiiqppp\0sipUjKiiUjL\0sipiip\0sipqp\0sippiUjmppp\0sipUjmfqiipppp\0sipfippppp\0sipUjmfqiiippppppppppp\0sipiiffp\0sipUjmqpipp\0sipUjmqpiipp\0" // IDWriteTextAnalyzer2
+"sippJ1\0sip\0sip\0sippiPiUjqppf\0sipUjP\0sipIjP\0" // IDWriteFontFallbackBuilder
+"sippJ1\0sip\0sip\0sipIjp\0sip\0sip\0sip\0sip\0sipIjk\0sipiIjkp\0sip\0sipp\0sipip\0sipIjm\0sipp\0sipp\0sipipp\0sip\0sip\0" // IDWriteFont2
+"sippJ1\0sip\0sip\0sip\0sippIjh\0sip\0sip\0sip\0sipp\0sip\0sippipi\0sippip\0sipiPpPp\0sipp\0sipfpppiiiUkQ\0sipffiUjlp\0sipffpp\0sipffpipipi\0sipp\0sipffpp\0sipp\0sipipp\0sip\0sipippi\0sipffpiiipp\0sipipp\0sip\0sipfffpiiip\0sipipp\0sip\0sip\0sip\0sip\0sipiiip\0sipfffpiiiUjlpp\0" // IDWriteFontFace2
+"sippJ1\0sip\0sip\0sipp\0sipP\0" // IDWriteColorGlyphRunEnumerator
+"sippJ1\0sip\0sip\0sfp\0sfp\0sfp\0sip\0sip\0sfp\0sip\0" // IDWriteRenderingParams2
+"sippJ1\0sip\0sip\0sipIjqi\0sipUjjpiIjq\0sipUjj\0sipUjj\0sipppIjh\0sippiUjfIjh\0sipiiNjh2iiIjm\0sipIjl\0sippIjl\0sipfffiiIjl\0sipUjf\0sipUjf\0sippUjqiiifpIju\0sipIjv\0sipIjx\0sippiUjuffIjy\0sippiUjufffpiIjy\0sipUjuIjt\0sipIjC\0sipipiIjz\0sipT75fpiiffIjD\0sipIjqi\0sipffffiiIjI\0sipIjP\0sipIjT\0sipffT75T76ipiIjW\0sipffffiiiIjX\0sipT75piiiiffIjD\0" // IDWriteFactory2
+"sippJ1\0sip\0sip\0sipUk0U00i\0" // IDWriteFontDownloadListener
+"sippJ1\0sip\0sip\0sipUjZp\0sipi\0sip\0sipU00\0sip\0sqp\0" // IDWriteFontDownloadQueue
+"sippJ1\0sip\0sip\0sfp\0sfp\0sfp\0sip\0sip\0sfp\0sip\0sip\0" // IDWriteRenderingParams3
+"sippJ1\0sip\0sip\0sip\0sipip\0sipipi\0sipip\0sipipi\0" // IDWriteStringList
+"sippJ1\0sip\0sip\0sip\0sipiIkc\0sipUkcpp\0sipUjmpp\0sipiIk2\0sipipIk2\0sipiipIjk\0sipT1rp\0sippiiiIk3\0sipT1riIk3\0" // IDWriteFontSet
+"sippJ1\0sip\0sip\0sipIjh\0sip\0sip\0sippi\0sippi\0sipi\0sipiIjk\0sipi\0sipiipIjk\0sip\0sipipiIkv\0sipipiIkd\0" // IDWriteFontResource
+"sippJ1\0sip\0sip\0sip\0sipiIkc\0sipUkcpp\0sipUjmpp\0sipiIk2\0sipipIk2\0sipiipIjk\0sipT1rp\0sippiiiIk3\0sipT1riIk3\0sipT1rpiIk5\0sipIk5\0sippiIk5\0sippiiIk5\0sipT1riiIk5\0sippiipip\0sipT1riipip\0sipipip\0sippip\0sipiIkd\0sipiIk4\0sipiIkv\0sipi\0" // IDWriteFontSet1
+"sippJ1\0sip\0sip\0sipIjp\0sip\0sip\0sip\0sip\0sipIjk\0sipiIjkp\0sip\0sipp\0sipip\0sipIjm\0sipp\0sipp\0sipipp\0sip\0sip\0sipIkj\0sipUjn\0sipIkc\0sipi\0sip\0" // IDWriteFont3
+"sippJ1\0sip\0sip\0sipIjq\0sip\0sipiIjn\0sipIjk\0sipiiiIjn\0sipiiiIjo\0sipi\0sipiIk6\0sipiIkc\0" // IDWriteFontFamily1
+"sippJ1\0sip\0sip\0sipIjq\0sip\0sipiIjn\0sipIjk\0sipiiiIjn\0sipiiiIjo\0sipi\0sipiIk6\0sipiIkc\0sippiIkf\0sipIk5\0" // IDWriteFontFamily2
+"sippJ1\0sip\0sip\0sip\0sipiIjp\0sipppp\0sipUjmIjn\0sipIk3\0sipiIk7\0" // IDWriteFontCollection1
+"sippJ1\0sip\0sip\0sip\0sipiIjp\0sipppp\0sipUjmIjn\0sipIk3\0sipiIk7\0sipiIk8\0sipppiIkf\0sip\0sipIk5\0" // IDWriteFontCollection2
+"sippJ1\0sip\0sip\0sip\0sipiIjp\0sipppp\0sipUjmIjn\0sipIk3\0sipiIk7\0sipiIk8\0sipppiIkf\0sip\0sipIk5\0spp\0" // IDWriteFontCollection3
+"sippJ1\0sip\0sip\0sipIkj\0sipiIkj\0sipUkc\0sip\0sip\0sipIjh\0sqp\0sqp\0sipp\0sip\0sip\0sippi\0sippi\0sipqq\0" // IDWriteFontFaceReference
+"sippJ1\0sip\0sip\0sipIkj\0sipiIkj\0sipUkc\0sip\0sip\0sipIjh\0sqp\0sqp\0sipp\0sip\0sip\0sippi\0sippi\0sipqq\0sipIkv\0sip\0sippi\0" // IDWriteFontFaceReference1
+"sippJ1\0sip\0sip\0sipIjq\0sip\0sipiIjn\0sipi\0sipiIk6\0sipiIkc\0" // IDWriteFontList1
+"sippJ1\0sip\0sip\0sipIjq\0sip\0sipiIjn\0sipi\0sipiIk6\0sipiIkc\0sipIk5\0" // IDWriteFontList2
+"sippJ1\0sip\0sip\0sip\0sipiIkc\0sipUkcpp\0sipUjmpp\0sipiIk2\0sipipIk2\0sipiipIjk\0sipT1rp\0sippiiiIk3\0sipT1riIk3\0sipT1rpiIk5\0sipIk5\0sippiIk5\0sippiiIk5\0sipT1riiIk5\0sippiipip\0sipT1riipip\0sipipip\0sippip\0sipiIkd\0sipiIk4\0sipiIkv\0sipi\0spp\0" // IDWriteFontSet2
+"sippJ1\0sip\0sip\0sip\0sipiIkc\0sipUkcpp\0sipUjmpp\0sipiIk2\0sipipIk2\0sipiipIjk\0sipT1rp\0sippiiiIk3\0sipT1riIk3\0sipT1rpiIk5\0sipIk5\0sippiIk5\0sippiiIk5\0sipT1riiIk5\0sippiipip\0sipT1riipip\0sipipip\0sippip\0sipiIkd\0sipiIk4\0sipiIkv\0sipi\0spp\0sipi\0sipi\0sipipi\0" // IDWriteFontSet3
+"sippJ1\0sip\0sip\0sip\0sipiIkc\0sipUkcpp\0sipUjmpp\0sipiIk2\0sipipIk2\0sipiipIjk\0sipT1rp\0sippiiiIk3\0sipT1riIk3\0sipT1rpiIk5\0sipIk5\0sippiIk5\0sippiiIk5\0sipT1riiIk5\0sippiipip\0sipT1riipip\0sipipip\0sippip\0sipiIkd\0sipiIk4\0sipiIkv\0sipi\0spp\0sipi\0sipi\0sipipi\0sippiiiifp\0sipppiiIki\0" // IDWriteFontSet4
+"sippJ1\0sip\0sip\0sip\0sippIjh\0sip\0sip\0sip\0sipp\0sip\0sippipi\0sippip\0sipiPpPp\0sipp\0sipfpppiiiUkQ\0sipffiUjlp\0sipffpp\0sipffpipipi\0sipp\0sipffpp\0sipp\0sipipp\0sip\0sipippi\0sipffpiiipp\0sipipp\0sip\0sipfffpiiip\0sipipp\0sip\0sip\0sip\0sip\0sipiiip\0sipfffpiiiUjlpp\0sipIkc\0sipp\0sip\0sip\0sip\0sipIjk\0sipIjk\0sipiIjkp\0sipi\0sipfffpiiiUjlpp\0sipi\0sipi\0sippiip\0sippiip\0" // IDWriteFontFace3
+"sippJ1\0sip\0sip\0sipi\0sipi\0sipi\0sipi\0sipi\0sipf\0sippUjt\0sipiff\0sip\0sip\0sip\0sip\0sip\0sfp\0sippIjt\0sipppp\0sipIjq\0sip\0sippi\0sip\0sip\0sip\0sfp\0sip\0sippi\0sipi\0sip\0sipi\0sip\0sipi\0sip\0sipUjP\0sipIjP\0sipp\0sipp\0" // IDWriteTextFormat2
+"sippJ1\0sip\0sip\0sipi\0sipi\0sipi\0sipi\0sipi\0sipf\0sippUjt\0sipiff\0sip\0sip\0sip\0sip\0sip\0sfp\0sippIjt\0sipppp\0sipIjq\0sip\0sippi\0sip\0sip\0sip\0sfp\0sip\0sippi\0sipi\0sip\0sipi\0sip\0sipi\0sip\0sipUjP\0sipIjP\0sipp\0sipp\0sippi\0sip\0sippi\0sip\0sipi\0" // IDWriteTextFormat3
+"sippJ1\0sip\0sip\0sipi\0sipi\0sipi\0sipi\0sipi\0sipf\0sippUjt\0sipiff\0sip\0sip\0sip\0sip\0sip\0sfp\0sippIjt\0sipppp\0sipIjq\0sip\0sippi\0sip\0sip\0sip\0sfp\0sip\0sippi\0sipf\0sipf\0sipUjqq\0sippq\0sipiq\0sipiq\0sipiq\0sipfq\0sipiq\0sipiq\0sipU00q\0sipUjtq\0sipUjvq\0sippq\0sfp\0sfp\0sipiIjqp\0sipipp\0sipipip\0sipipp\0sipipp\0sipipp\0sipipp\0sipipp\0sipipp\0sipiI00p\0sipiIjtp\0sipiIjvp\0sipipp\0sipipip\0sippUjsff\0sippip\0sipp\0sipp\0sippip\0sipp\0sipffppp\0sipiippp\0sipiiffpip\0sipiq\0sipipp\0sipfffq\0sipipppp\0sipp\0sipi\0sip\0sipi\0sip\0sipi\0sip\0sipUjP\0sipIjP\0sip\0sipp\0sipp\0sippip\0" // IDWriteTextLayout3
+"sippJ1\0sip\0sip\0sipi\0sipi\0sipi\0sipi\0sipi\0sipf\0sippUjt\0sipiff\0sip\0sip\0sip\0sip\0sip\0sfp\0sippIjt\0sipppp\0sipIjq\0sip\0sippi\0sip\0sip\0sip\0sfp\0sip\0sippi\0sipf\0sipf\0sipUjqq\0sippq\0sipiq\0sipiq\0sipiq\0sipfq\0sipiq\0sipiq\0sipU00q\0sipUjtq\0sipUjvq\0sippq\0sfp\0sfp\0sipiIjqp\0sipipp\0sipipip\0sipipp\0sipipp\0sipipp\0sipipp\0sipipp\0sipipp\0sipiI00p\0sipiIjtp\0sipiIjvp\0sipipp\0sipipip\0sippUjsff\0sippip\0sipp\0sipp\0sippip\0sipp\0sipffppp\0sipiippp\0sipiiffpip\0sipiq\0sipipp\0sipfffq\0sipipppp\0sipp\0sipi\0sip\0sipi\0sip\0sipi\0sip\0sipUjP\0sipIjP\0sip\0sipp\0sipp\0sippip\0sippiq\0sipi\0sipipip\0sip\0sipi\0" // IDWriteTextLayout4
+"sippJ1\0sip\0sip\0sipUjAiiUjqpiiipIjnp\0sipUjAiiUjqppippIkv\0" // IDWriteFontFallback1
+"sippJ1\0sip\0sip\0sippIjn\0sipUjnpp\0sipUjmp\0sippIjm\0sippiiIjw\0sippUjqIjn\0sipUjmp\0sipUjnp\0sippUk3Ik3\0" // IDWriteGdiInterop1
+"sippJ1\0sip\0sip\0sipUkcT1ri\0sipUkc\0sipUk3\0sipIk3\0" // IDWriteFontSetBuilder
+"sippJ1\0sip\0sip\0sipUkcT1ri\0sipUkc\0sipUk3\0sipIk3\0sipUjh\0" // IDWriteFontSetBuilder1
+"sippJ1\0sip\0sip\0sipUkcT1ri\0sipUkc\0sipUk3\0sipIk3\0sipUjh\0sipUjhiipipiT1ri\0sipp\0" // IDWriteFontSetBuilder2
+"sippJ1\0sip\0sip\0sipIjqi\0sipUjjpiIjq\0sipUjj\0sipUjj\0sipppIjh\0sippiUjfIjh\0sipiiNjh2iiIjm\0sipIjl\0sippIjl\0sipfffiiIjl\0sipUjf\0sipUjf\0sippUjqiiifpIju\0sipIjv\0sipIjx\0sippiUjuffIjy\0sippiUjufffpiIjy\0sipUjuIjt\0sipIjC\0sipipiIjz\0sipT75fpiiffIjD\0sipIjqi\0sipffffiiIjI\0sipIjP\0sipIjT\0sipffT75T76ipiIjW\0sipffffiiiIjX\0sipT75piiiiffIjD\0sipT75piiiiffIjD\0sipffffiiiIk1\0sipUjhiiIkc\0sipppiiIkc\0sipIk3\0sipIkq\0sipUk3Ik9\0sipiIk9i\0sipIk0\0" // IDWriteFactory3
+"sippJ1\0sip\0sip\0sip\0sippIjh\0sip\0sip\0sip\0sipp\0sip\0sippipi\0sippip\0sipiPpPp\0sipp\0sipfpppiiiUkQ\0sipffiUjlp\0sipffpp\0sipffpipipi\0sipp\0sipffpp\0sipp\0sipipp\0sip\0sipippi\0sipffpiiipp\0sipipp\0sip\0sipfffpiiip\0sipipp\0sip\0sip\0sip\0sip\0sipiiip\0sipfffpiiiUjlpp\0sipIkc\0sipp\0sip\0sip\0sip\0sipIjk\0sipIjk\0sipiIjkp\0sipi\0sipfffpiiiUjlpp\0sipi\0sipi\0sippiip\0sippiip\0sipiiip\0sip\0sipiiiS79P\0sipp\0" // IDWriteFontFace4
+"sippJ1\0sip\0sip\0sip\0sippIjh\0sip\0sip\0sip\0sipp\0sip\0sippipi\0sippip\0sipiPpPp\0sipp\0sipfpppiiiUkQ\0sipffiUjlp\0sipffpp\0sipffpipipi\0sipp\0sipffpp\0sipp\0sipipp\0sip\0sipippi\0sipffpiiipp\0sipipp\0sip\0sipfffpiiip\0sipipp\0sip\0sip\0sip\0sip\0sipiiip\0sipfffpiiiUjlpp\0sipIkc\0sipp\0sip\0sip\0sip\0sipIjk\0sipIjk\0sipiIjkp\0sipi\0sipfffpiiiUjlpp\0sipi\0sipi\0sippiip\0sippiip\0sipiiip\0sip\0sipiiiS79P\0sipp\0sip\0sippi\0sip\0sipIk4\0sipUjm\0" // IDWriteFontFace5
+"sippJ1\0sip\0sip\0sip\0sippIjh\0sip\0sip\0sip\0sipp\0sip\0sippipi\0sippip\0sipiPpPp\0sipp\0sipfpppiiiUkQ\0sipffiUjlp\0sipffpp\0sipffpipipi\0sipp\0sipffpp\0sipp\0sipipp\0sip\0sipippi\0sipffpiiipp\0sipipp\0sip\0sipfffpiiip\0sipipp\0sip\0sip\0sip\0sip\0sipiiip\0sipfffpiiiUjlpp\0sipIkc\0sipp\0sip\0sip\0sip\0sipIjk\0sipIjk\0sipiIjkp\0sipi\0sipfffpiiiUjlpp\0sipi\0sipi\0sippiip\0sippiip\0sipiiip\0sip\0sipiiiS79P\0sipp\0sip\0sippi\0sip\0sipIk4\0sipUjm\0sipiIjk\0sipiIjk\0" // IDWriteFontFace6
+"sippJ1\0sip\0sip\0sipp\0sipP\0sipP\0" // IDWriteColorGlyphRunEnumerator1
+"sippJ1\0sip\0sip\0sipIjqi\0sipUjjpiIjq\0sipUjj\0sipUjj\0sipppIjh\0sippiUjfIjh\0sipiiNjh2iiIjm\0sipIjl\0sippIjl\0sipfffiiIjl\0sipUjf\0sipUjf\0sippUjqiiifpIju\0sipIjv\0sipIjx\0sippiUjuffIjy\0sippiUjufffpiIjy\0sipUjuIjt\0sipIjC\0sipipiIjz\0sipT75fpiiffIjD\0sipIjqi\0sipffffiiIjI\0sipIjP\0sipIjT\0sipffT75T76ipiIjW\0sipffffiiiIjX\0sipT75piiiiffIjD\0sipT75piiiiffIjD\0sipffffiiiIk1\0sipUjhiiIkc\0sipppiiIkc\0sipIk3\0sipIkq\0sipUk3Ik9\0sipiIk9i\0sipIk0\0sipqT75T76iipiIkx\0sipT75qp\0sipT75iqpp\0" // IDWriteFactory4
+"sippJ1\0sip\0sip\0spp\0sip\0" // IDWriteAsyncResult
+"sippJ1\0sip\0sip\0sipPqqP\0sipp\0sipp\0sipp\0sipp\0sipqqpp\0sip\0sipppiIkz\0" // IDWriteRemoteFontFileStream
+"sippJ1\0sip\0sip\0sippiIje\0sippiIkA\0sippip\0sipUjEppIjh\0" // IDWriteRemoteFontFileLoader
+"sippJ1\0sip\0sip\0sippiIje\0sipUjEpiU00Ijh\0sip\0" // IDWriteInMemoryFontFileLoader
+"sippJ1\0sip\0sip\0sipIjqi\0sipUjjpiIjq\0sipUjj\0sipUjj\0sipppIjh\0sippiUjfIjh\0sipiiNjh2iiIjm\0sipIjl\0sippIjl\0sipfffiiIjl\0sipUjf\0sipUjf\0sippUjqiiifpIju\0sipIjv\0sipIjx\0sippiUjuffIjy\0sippiUjufffpiIjy\0sipUjuIjt\0sipIjC\0sipipiIjz\0sipT75fpiiffIjD\0sipIjqi\0sipffffiiIjI\0sipIjP\0sipIjT\0sipffT75T76ipiIjW\0sipffffiiiIjX\0sipT75piiiiffIjD\0sipT75piiiiffIjD\0sipffffiiiIk1\0sipUjhiiIkc\0sipppiiIkc\0sipIk3\0sipIkq\0sipUk3Ik9\0sipiIk9i\0sipIk0\0sipqT75T76iipiIkx\0sipT75qp\0sipT75iqpp\0sipIkr\0sipIkC\0sipppIkB\0sippi\0sipipiIje\0" // IDWriteFactory5
+"sippJ1\0sip\0sip\0sipIjqi\0sipUjjpiIjq\0sipUjj\0sipUjj\0sipppIjh\0sippiUjfIjh\0sipiiNjh2iiIjm\0sipIjl\0sippIjl\0sipfffiiIjl\0sipUjf\0sipUjf\0sippUjqiiifpIju\0sipIjv\0sipIjx\0sippiUjuffIjy\0sippiUjufffpiIjy\0sipUjuIjt\0sipIjC\0sipipiIjz\0sipT75fpiiffIjD\0sipIjqi\0sipffffiiIjI\0sipIjP\0sipIjT\0sipffT75T76ipiIjW\0sipffffiiiIjX\0sipT75piiiiffIjD\0sipT75piiiiffIjD\0sipffffiiiIk1\0sipUjhiiIkc\0sipppiiIkc\0sipIk3\0sipIkq\0sipUk3Ik9\0sipiIk9i\0sipIk0\0sipqT75T76iipiIkx\0sipT75qp\0sipT75iqpp\0sipIkr\0sipIkC\0sipppIkB\0sippi\0sipipiIje\0sipUjhiipiIkd\0sipUjhiIk4\0sipiIk5\0sipiiIka\0sipUk3iIka\0sipIks\0sippUjqpifpIkl\0" // IDWriteFactory6
+"sippJ1\0sip\0sip\0sipIjqi\0sipUjjpiIjq\0sipUjj\0sipUjj\0sipppIjh\0sippiUjfIjh\0sipiiNjh2iiIjm\0sipIjl\0sippIjl\0sipfffiiIjl\0sipUjf\0sipUjf\0sippUjqiiifpIju\0sipIjv\0sipIjx\0sippiUjuffIjy\0sippiUjufffpiIjy\0sipUjuIjt\0sipIjC\0sipipiIjz\0sipT75fpiiffIjD\0sipIjqi\0sipffffiiIjI\0sipIjP\0sipIjT\0sipffT75T76ipiIjW\0sipffffiiiIjX\0sipT75piiiiffIjD\0sipT75piiiiffIjD\0sipffffiiiIk1\0sipUjhiiIkc\0sipppiiIkc\0sipIk3\0sipIkq\0sipUk3Ik9\0sipiIk9i\0sipIk0\0sipqT75T76iipiIkx\0sipT75qp\0sipT75iqpp\0sipIkr\0sipIkC\0sipppIkB\0sippi\0sipipiIje\0sipUjhiipiIkd\0sipUjhiIk4\0sipiIk5\0sipiiIka\0sipUk3iIka\0sipIks\0sippUjqpifpIkl\0sipiIkg\0sipiiIkb\0" // IDWriteFactory7
+"?\0sippJ1\0sip\0sip\0sipIkS\0" // ID2D1Resource
+"?\0?\0sippJ1\0sip\0sip\0sipIkS\0sipf\0sipp\0sfp\0sipp\0" // ID2D1Brush
+"?\0?\0sippJ1\0sip\0sip\0sipIkS\0" // ID2D1Image
+"?\0?\0?\0sippJ1\0sip\0sip\0sipIkS\0sqp\0sqp\0sqp\0sippp\0sippUkJp\0sippUkLp\0sipppi\0" // ID2D1Bitmap
+"?\0?\0?\0sippJ1\0sip\0sip\0sipIkS\0sipf\0sipp\0sfp\0sipp\0sipi\0sipi\0sipi\0sipUkJ\0sip\0sip\0sip\0sipIkJ\0" // ID2D1BitmapBrush
+"?\0?\0sippJ1\0sip\0sip\0sipIkS\0sipqpipIkJ\0sipUdxpIkJ\0sippppIkJ\0sipUkJppIkK\0sipppIl4\0sippiiiIkW\0sipppUkWIkY\0sipppUkWIl1\0sippppiIkN\0sippIkX\0sipIkZ\0sipqqUkHfUl5\0sippUkHfUl5\0sippUkH\0sippUkHfUl5\0sippUkH\0sippUkHfUl5\0sippUkH\0sipUkMUkHfUl5\0sipUkMUkHUkH\0sipUkZUkH\0sipUkJUkHipp\0sipUkJpfip\0sippiUjupUkHii\0sipqUjyUkHi\0sipqT75UkHi\0sipp\0sipp\0sipi\0sip\0sipi\0sip\0sipUjl\0sipIjl\0sipqq\0sippp\0sipT7aUkX\0sip\0sippp\0sipUkP\0sipUkP\0sippi\0sip\0sipp\0sip\0sippp\0sqp\0sipff\0sippp\0sqp\0sqp\0sip\0sipp\0" // ID2D1RenderTarget
+"?\0?\0sippJ1\0sip\0sip\0sipIkS\0sippp\0sipfUl5pfp\0sipqfUl5pfp\0sipqpfp\0sipUkMpfp\0sipipfUkQ\0sippfUl6\0sipUkMipfUkQ\0sippfUkQ\0sippfp\0sippfp\0sipfpfpp\0sipfUl5pfUkQ\0" // ID2D1Geometry
+"?\0?\0?\0sippJ1\0sip\0sip\0sipIkS\0sipqpipIkJ\0sipUdxpIkJ\0sippppIkJ\0sipUkJppIkK\0sipppIl4\0sippiiiIkW\0sipppUkWIkY\0sipppUkWIl1\0sippppiIkN\0sippIkX\0sipIkZ\0sipqqUkHfUl5\0sippUkHfUl5\0sippUkH\0sippUkHfUl5\0sippUkH\0sippUkHfUl5\0sippUkH\0sipUkMUkHfUl5\0sipUkMUkHUkH\0sipUkZUkH\0sipUkJUkHipp\0sipUkJpfip\0sippiUjupUkHii\0sipqUjyUkHi\0sipqT75UkHi\0sipp\0sipp\0sipi\0sip\0sipi\0sip\0sipUjl\0sipIjl\0sipqq\0sippp\0sipT7aUkX\0sip\0sippp\0sipUkP\0sipUkP\0sippi\0sip\0sipp\0sip\0sippp\0sqp\0sipff\0sippp\0sqp\0sqp\0sip\0sipp\0sipIkJ\0" // ID2D1BitmapRenderTarget
+"?\0?\0?\0sippJ1\0sip\0sip\0sipIkS\0sipqpipIkJ\0sipUdxpIkJ\0sippppIkJ\0sipUkJppIkK\0sipppIl4\0sippiiiIkW\0sipppUkWIkY\0sipppUkWIl1\0sippppiIkN\0sippIkX\0sipIkZ\0sipqqUkHfUl5\0sippUkHfUl5\0sippUkH\0sippUkHfUl5\0sippUkH\0sippUkHfUl5\0sippUkH\0sipUkMUkHfUl5\0sipUkMUkHUkH\0sipUkZUkH\0sipUkJUkHipp\0sipUkJpfip\0sippiUjupUkHii\0sipqUjyUkHi\0sipqT75UkHi\0sipp\0sipp\0sipi\0sip\0sipi\0sip\0sipUjl\0sipIjl\0sipqq\0sippp\0sipT7aUkX\0sip\0sippp\0sipUkP\0sipUkP\0sippi\0sip\0sipp\0sip\0sippp\0sqp\0sipff\0sippp\0sqp\0sqp\0sip\0sipp\0sippp\0" // ID2D1DCRenderTarget
+"?\0?\0sippJ1\0sip\0sip\0sipIkS\0sipp\0sipp\0sipUjl\0sipIjl\0" // ID2D1DrawingStateBlock
 "?\0sippJ1\0sip\0sip\0sipi\0sipi\0sipqi\0sippi\0sippi\0sipi\0sip\0" // ID2D1SimplifiedGeometrySink
-"?\0?\0?\0sippJ1\0sip\0sip\0sipIjR\0sippp\0sipfUk4pfp\0sipqfUk4pfp\0sipqpfp\0sipUjLpfp\0sipipfUjP\0sippfUk5\0sipUjLipfUjP\0sippfUjP\0sippfp\0sippfp\0sipfpfpp\0sipfUk4pfUjP\0sipp\0" // ID2D1EllipseGeometry
-"?\0sippJ1\0sip\0sip\0sip\0sippp\0sippIk1\0sippIk2\0sippIjQ\0sipiIjLiIjT\0sipUjLpIk6\0sipIjZ\0sipppiIk4\0sippUjlIjO\0sipUdApIjK\0sippT3cImF\0sipUaqpIjK\0sippIjN\0" // ID2D1Factory
+"?\0?\0?\0sippJ1\0sip\0sip\0sipIkS\0sippp\0sipfUl5pfp\0sipqfUl5pfp\0sipqpfp\0sipUkMpfp\0sipipfUkQ\0sippfUl6\0sipUkMipfUkQ\0sippfUkQ\0sippfp\0sippfp\0sipfpfpp\0sipfUl5pfUkQ\0sipp\0" // ID2D1EllipseGeometry
+"?\0sippJ1\0sip\0sip\0sip\0sippp\0sippIl2\0sippIl3\0sippIkR\0sipiIkMiIkU\0sipUkMpIl7\0sipIl0\0sipppiIl5\0sippUjlIkP\0sipUdApIkL\0sippT3cInG\0sipUaqpIkL\0sippIkO\0" // ID2D1Factory
 "?\0sippJ1\0sip\0sip\0sipiP\0sipp\0" // ID2D1GdiInteropRenderTarget
-"?\0?\0?\0sippJ1\0sip\0sip\0sipIjR\0sippp\0sipfUk4pfp\0sipqfUk4pfp\0sipqpfp\0sipUjLpfp\0sipipfUjP\0sippfUk5\0sipUjLipfUjP\0sippfUjP\0sippfp\0sippfp\0sipfpfpp\0sipfUk4pfUjP\0sip\0sip\0sipIjLi\0" // ID2D1GeometryGroup
+"?\0?\0?\0sippJ1\0sip\0sip\0sipIkS\0sippp\0sipfUl5pfp\0sipqfUl5pfp\0sipqpfp\0sipUkMpfp\0sipipfUkQ\0sippfUl6\0sipUkMipfUkQ\0sippfUkQ\0sippfp\0sippfp\0sipfpfpp\0sipfUl5pfUkQ\0sip\0sip\0sipIkMi\0" // ID2D1GeometryGroup
 "?\0?\0sippJ1\0sip\0sip\0sipi\0sipi\0sipqi\0sippi\0sippi\0sipi\0sip\0sipq\0sipp\0sipp\0sippi\0sipp\0" // ID2D1GeometrySink
-"?\0?\0sippJ1\0sip\0sip\0sipIjR\0sip\0sippi\0sip\0sip\0" // ID2D1GradientStopCollection
-"?\0?\0sippJ1\0sip\0sip\0sipIjR\0sqp\0" // ID2D1Layer
-"?\0?\0?\0sippJ1\0sip\0sip\0sipIjR\0sipf\0sipp\0sfp\0sipp\0sipq\0sipq\0sqp\0sqp\0sipIjV\0" // ID2D1LinearGradientBrush
-"?\0?\0sippJ1\0sip\0sip\0sipIjR\0sipIk5\0" // ID2D1Mesh
-"?\0?\0?\0sippJ1\0sip\0sip\0sipIjR\0sippp\0sipfUk4pfp\0sipqfUk4pfp\0sipqpfp\0sipUjLpfp\0sipipfUjP\0sippfUk5\0sipUjLipfUjP\0sippfUjP\0sippfp\0sippfp\0sipfpfpp\0sipfUk4pfUjP\0sipIjU\0sipUjU\0sipp\0sipp\0" // ID2D1PathGeometry
-"?\0?\0?\0sippJ1\0sip\0sip\0sipIjR\0sipf\0sipp\0sfp\0sipp\0sipq\0sipq\0sipf\0sipf\0sqp\0sqp\0sfp\0sfp\0sipIjV\0" // ID2D1RadialGradientBrush
-"?\0?\0?\0sippJ1\0sip\0sip\0sipIjR\0sippp\0sipfUk4pfp\0sipqfUk4pfp\0sipqpfp\0sipUjLpfp\0sipipfUjP\0sippfUk5\0sipUjLipfUjP\0sippfUjP\0sippfp\0sippfp\0sipfpfpp\0sipfUk4pfUjP\0sipp\0" // ID2D1RectangleGeometry
-"?\0?\0?\0sippJ1\0sip\0sip\0sipIjR\0sippp\0sipfUk4pfp\0sipqfUk4pfp\0sipqpfp\0sipUjLpfp\0sipipfUjP\0sippfUk5\0sipUjLipfUjP\0sippfUjP\0sippfp\0sippfp\0sipfpfpp\0sipfUk4pfUjP\0sipp\0" // ID2D1RoundedRectangleGeometry
-"?\0?\0?\0sippJ1\0sip\0sip\0sipIjR\0sipf\0sipp\0sfp\0sipp\0sipp\0sip\0" // ID2D1SolidColorBrush
-"?\0?\0sippJ1\0sip\0sip\0sipIjR\0sip\0sip\0sip\0sfp\0sip\0sfp\0sip\0sip\0sippi\0" // ID2D1StrokeStyle
+"?\0?\0sippJ1\0sip\0sip\0sipIkS\0sip\0sippi\0sip\0sip\0" // ID2D1GradientStopCollection
+"?\0?\0sippJ1\0sip\0sip\0sipIkS\0sqp\0" // ID2D1Layer
+"?\0?\0?\0sippJ1\0sip\0sip\0sipIkS\0sipf\0sipp\0sfp\0sipp\0sipq\0sipq\0sqp\0sqp\0sipIkW\0" // ID2D1LinearGradientBrush
+"?\0?\0sippJ1\0sip\0sip\0sipIkS\0sipIl6\0" // ID2D1Mesh
+"?\0?\0?\0sippJ1\0sip\0sip\0sipIkS\0sippp\0sipfUl5pfp\0sipqfUl5pfp\0sipqpfp\0sipUkMpfp\0sipipfUkQ\0sippfUl6\0sipUkMipfUkQ\0sippfUkQ\0sippfp\0sippfp\0sipfpfpp\0sipfUl5pfUkQ\0sipIkV\0sipUkV\0sipp\0sipp\0" // ID2D1PathGeometry
+"?\0?\0?\0sippJ1\0sip\0sip\0sipIkS\0sipf\0sipp\0sfp\0sipp\0sipq\0sipq\0sipf\0sipf\0sqp\0sqp\0sfp\0sfp\0sipIkW\0" // ID2D1RadialGradientBrush
+"?\0?\0?\0sippJ1\0sip\0sip\0sipIkS\0sippp\0sipfUl5pfp\0sipqfUl5pfp\0sipqpfp\0sipUkMpfp\0sipipfUkQ\0sippfUl6\0sipUkMipfUkQ\0sippfUkQ\0sippfp\0sippfp\0sipfpfpp\0sipfUl5pfUkQ\0sipp\0" // ID2D1RectangleGeometry
+"?\0?\0?\0sippJ1\0sip\0sip\0sipIkS\0sippp\0sipfUl5pfp\0sipqfUl5pfp\0sipqpfp\0sipUkMpfp\0sipipfUkQ\0sippfUl6\0sipUkMipfUkQ\0sippfUkQ\0sippfp\0sippfp\0sipfpfpp\0sipfUl5pfUkQ\0sipp\0" // ID2D1RoundedRectangleGeometry
+"?\0?\0?\0sippJ1\0sip\0sip\0sipIkS\0sipf\0sipp\0sfp\0sipp\0sipp\0sip\0" // ID2D1SolidColorBrush
+"?\0?\0sippJ1\0sip\0sip\0sipIkS\0sip\0sip\0sip\0sfp\0sip\0sfp\0sip\0sip\0sippi\0" // ID2D1StrokeStyle
 "?\0sippJ1\0sip\0sip\0sippi\0sip\0" // ID2D1TessellationSink
-"?\0?\0?\0sippJ1\0sip\0sip\0sipIjR\0sippp\0sipfUk4pfp\0sipqfUk4pfp\0sipqpfp\0sipUjLpfp\0sipipfUjP\0sippfUk5\0sipUjLipfUjP\0sippfUjP\0sippfp\0sippfp\0sipfpfpp\0sipfUk4pfUjP\0sipIjL\0sipp\0" // ID2D1TransformedGeometry
-"?\0?\0?\0?\0sippJ1\0sip\0sip\0sipIjR\0sqp\0sqp\0sqp\0sippp\0sippUjIp\0sippUjKp\0sipppi\0sipP\0sip\0sipIaq\0sipiS0g\0sip\0" // ID2D1Bitmap1
-"?\0?\0?\0sippJ1\0sip\0sip\0sipIjR\0sipqpipIjI\0sipUdxpIjI\0sippppIjI\0sipUjIppIjJ\0sipppIk3\0sippiiiIjV\0sipppUjVIjX\0sipppUjVIk0\0sippppiIjM\0sippIjW\0sipIjY\0sipqqUjGfUk4\0sippUjGfUk4\0sippUjG\0sippUjGfUk4\0sippUjG\0sippUjGfUk4\0sippUjG\0sipUjLUjGfUk4\0sipUjLUjGUjG\0sipUjYUjG\0sipUjIUjGipp\0sipUjIpfip\0sippiUjupUjGii\0sipqUjyUjGi\0sipqT75UjGi\0sipp\0sipp\0sipi\0sip\0sipi\0sip\0sipUjl\0sipIjl\0sipqq\0sippp\0sipT79UjW\0sip\0sippp\0sipUjO\0sipUjO\0sippi\0sip\0sipp\0sip\0sippp\0sqp\0sipff\0sippp\0sqp\0sqp\0sip\0sipp\0sipqpiT0wIk7\0sipUdxT0wIk7\0sipipiP\0sippP\0sipUdwP\0sipUaqT0wIk7\0sippP\0sippiiiiiiP\0sipUjHppP\0sipUjIppP\0sipP\0sipi\0sipi\0sipUjHp\0sipUjHp\0sipqT75ip\0sipIk9\0sipUjH\0sipIjH\0sipp\0sipp\0sipi\0sip\0sipi\0sip\0sipqT75T76UjGi\0sipUjHppii\0sippp\0sipUjIpfipp\0sipT79UjW\0sippip\0sippp\0sipppi\0sipppT7api\0sipUjIUjGpp\0" // ID2D1DeviceContext
-"?\0?\0sippJ1\0sip\0sip\0sipIjR\0sipiIk8\0sipUdWppP\0sipq\0sqp\0sipi\0" // ID2D1Device
-"?\0?\0sippJ1\0sip\0sip\0sip\0sippp\0sippIk1\0sippIk2\0sippIjQ\0sipiIjLiIjT\0sipUjLpIk6\0sipIjZ\0sipppiIk4\0sippUjlIjO\0sipUdApIjK\0sippT3cImF\0sipUaqpIjK\0sippIjN\0sipUawIk9\0sipppiP\0sipP\0sippUjlP\0sipU0fP\0sippU0fpip\0sippppip\0sipp\0sippipp\0sippP\0" // ID2D1Factory1
+"?\0?\0?\0sippJ1\0sip\0sip\0sipIkS\0sippp\0sipfUl5pfp\0sipqfUl5pfp\0sipqpfp\0sipUkMpfp\0sipipfUkQ\0sippfUl6\0sipUkMipfUkQ\0sippfUkQ\0sippfp\0sippfp\0sipfpfpp\0sipfUl5pfUkQ\0sipIkM\0sipp\0" // ID2D1TransformedGeometry
+"?\0?\0?\0?\0sippJ1\0sip\0sip\0sipIkS\0sqp\0sqp\0sqp\0sippp\0sippUkJp\0sippUkLp\0sipppi\0sipP\0sip\0sipIaq\0sipiS0g\0sip\0" // ID2D1Bitmap1
+"?\0?\0?\0sippJ1\0sip\0sip\0sipIkS\0sipqpipIkJ\0sipUdxpIkJ\0sippppIkJ\0sipUkJppIkK\0sipppIl4\0sippiiiIkW\0sipppUkWIkY\0sipppUkWIl1\0sippppiIkN\0sippIkX\0sipIkZ\0sipqqUkHfUl5\0sippUkHfUl5\0sippUkH\0sippUkHfUl5\0sippUkH\0sippUkHfUl5\0sippUkH\0sipUkMUkHfUl5\0sipUkMUkHUkH\0sipUkZUkH\0sipUkJUkHipp\0sipUkJpfip\0sippiUjupUkHii\0sipqUjyUkHi\0sipqT75UkHi\0sipp\0sipp\0sipi\0sip\0sipi\0sip\0sipUjl\0sipIjl\0sipqq\0sippp\0sipT7aUkX\0sip\0sippp\0sipUkP\0sipUkP\0sippi\0sip\0sipp\0sip\0sippp\0sqp\0sipff\0sippp\0sqp\0sqp\0sip\0sipp\0sipqpiT0wIl8\0sipUdxT0wIl8\0sipipiP\0sippP\0sipUdwP\0sipUaqT0wIl8\0sippP\0sippiiiiiiP\0sipUkIppP\0sipUkJppP\0sipP\0sipi\0sipi\0sipUkIp\0sipUkIp\0sipqT75ip\0sipIla\0sipUkI\0sipIkI\0sipp\0sipp\0sipi\0sip\0sipi\0sip\0sipqT75T76UkHi\0sipUkIppii\0sippp\0sipUkJpfipp\0sipT7aUkX\0sippip\0sippp\0sipppi\0sipppT7bpi\0sipUkJUkHpp\0" // ID2D1DeviceContext
+"?\0?\0sippJ1\0sip\0sip\0sipIkS\0sipiIl9\0sipUdWppP\0sipq\0sqp\0sipi\0" // ID2D1Device
+"?\0?\0sippJ1\0sip\0sip\0sip\0sippp\0sippIl2\0sippIl3\0sippIkR\0sipiIkMiIkU\0sipUkMpIl7\0sipIl0\0sipppiIl5\0sippUjlIkP\0sipUdApIkL\0sippT3cInG\0sipUaqpIkL\0sippIkO\0sipUawIla\0sipppiP\0sipP\0sippUjlP\0sipU0fP\0sippU0fpip\0sippppip\0sipp\0sippipp\0sippP\0" // ID2D1Factory1
 "?\0sippJ1\0sip\0sip\0sip\0sip\0sip\0" // ID2D1Multithread
 "sippJ1\0sip\0sip\0sip\0sipq\0sipdffff\0sipdffff\0sipdd\0sipdf\0" // IDCompositionAnimation
 "sipppJ2p\0sip\0sip\0sip\0sipppii\0" // IDCompositionSurface
@@ -36761,49 +36826,49 @@ const char wow_methods[] =
 "" // IDCompositionEffect
 "" // IDCompositionTransform3D
 "" // IDCompositionTransform
-"sipUkc\0sipUkc\0" // IDCompositionTranslateTransform
-"sipUkc\0sipUkc\0sipUkc\0sipUkc\0" // IDCompositionScaleTransform
-"sipUkc\0sipUkc\0sipUkc\0" // IDCompositionRotateTransform
-"sipUkc\0sipUkc\0sipUkc\0sipUkc\0" // IDCompositionSkewTransform
-"sipB6\0sipiiUkc\0" // IDCompositionMatrixTransform
-"sipUkc\0sipUkc\0sipUkc\0" // IDCompositionTranslateTransform3D
-"sipUkc\0sipUkc\0sipUkc\0sipUkc\0sipUkc\0sipUkc\0" // IDCompositionScaleTransform3D
-"sipUkc\0sipUkc\0sipUkc\0sipUkc\0sipUkc\0sipUkc\0sipUkc\0" // IDCompositionRotateTransform3D
-"sipBg\0sipiiUkc\0" // IDCompositionMatrixTransform3D
-"sipUkc\0sipUkg\0" // IDCompositionEffectGroup
+"sipUld\0sipUld\0" // IDCompositionTranslateTransform
+"sipUld\0sipUld\0sipUld\0sipUld\0" // IDCompositionScaleTransform
+"sipUld\0sipUld\0sipUld\0" // IDCompositionRotateTransform
+"sipUld\0sipUld\0sipUld\0sipUld\0" // IDCompositionSkewTransform
+"sipB6\0sipiiUld\0" // IDCompositionMatrixTransform
+"sipUld\0sipUld\0sipUld\0" // IDCompositionTranslateTransform3D
+"sipUld\0sipUld\0sipUld\0sipUld\0sipUld\0sipUld\0" // IDCompositionScaleTransform3D
+"sipUld\0sipUld\0sipUld\0sipUld\0sipUld\0sipUld\0sipUld\0" // IDCompositionRotateTransform3D
+"sipBg\0sipiiUld\0" // IDCompositionMatrixTransform3D
+"sipUld\0sipUlh\0" // IDCompositionEffectGroup
 "" // IDCompositionClip
-"sipUkc\0sipUkc\0sipUkc\0sipUkc\0sipUkc\0sipUkc\0sipUkc\0sipUkc\0sipUkc\0sipUkc\0sipUkc\0sipUkc\0" // IDCompositionRectangleClip
-"sipUkc\0sipUkc\0sipUkh\0sipUku\0sipUkf\0sipi\0sipi\0sipUks\0sipU00\0sipUkuiUku\0sipUku\0sip\0sipi\0" // IDCompositionVisual
-"sipUku\0" // IDCompositionTarget
-"sip\0sip\0sipp\0sippiIkv\0sipIku\0sipiiiiIkd\0sipiiiiIke\0sippI00\0sippI00\0sipIki\0sipIkj\0sipIkk\0sipIkl\0sipIkm\0sipIkhiIkh\0sipIkn\0sipIko\0sipIkp\0sipIkq\0sipIkgiIkg\0sipIkr\0sipIkt\0sipIkc\0sipp\0" // IDCompositionDevice
+"sipUld\0sipUld\0sipUld\0sipUld\0sipUld\0sipUld\0sipUld\0sipUld\0sipUld\0sipUld\0sipUld\0sipUld\0" // IDCompositionRectangleClip
+"sipUld\0sipUld\0sipUli\0sipUlv\0sipUlg\0sipi\0sipi\0sipUlt\0sipU00\0sipUlviUlv\0sipUlv\0sip\0sipi\0" // IDCompositionVisual
+"sipUlv\0" // IDCompositionTarget
+"sip\0sip\0sipp\0sippiIlw\0sipIlv\0sipiiiiIle\0sipiiiiIlf\0sippI00\0sippI00\0sipIlj\0sipIlk\0sipIll\0sipIlm\0sipIln\0sipIliiIli\0sipIlo\0sipIlp\0sipIlq\0sipIlr\0sipIlhiIlh\0sipIls\0sipIlu\0sipIld\0sipp\0" // IDCompositionDevice
 "sipi\0sipi\0" // IDCompositionVisual2
-"sipiiiiIkd\0sipiiiiIke\0" // IDCompositionSurfaceFactory
-"sip\0sip\0sipp\0sipIkx\0sipU00Iky\0sipiiiiIkd\0sipiiiiIke\0sipIki\0sipIkj\0sipIkk\0sipIkl\0sipIkm\0sipIkhiIkh\0sipIkn\0sipIko\0sipIkp\0sipIkq\0sipIkgiIkg\0sipIkr\0sipIkt\0sipIkc\0" // IDCompositionDevice2
-"sippiIkv\0sippI00\0sippI00\0" // IDCompositionDesktopDevice
+"sipiiiiIle\0sipiiiiIlf\0" // IDCompositionSurfaceFactory
+"sip\0sip\0sipp\0sipIly\0sipU00Ilz\0sipiiiiIle\0sipiiiiIlf\0sipIlj\0sipIlk\0sipIll\0sipIlm\0sipIln\0sipIliiIli\0sipIlo\0sipIlp\0sipIlq\0sipIlr\0sipIlhiIlh\0sipIls\0sipIlu\0sipIld\0" // IDCompositionDevice2
+"sippiIlw\0sippI00\0sippI00\0" // IDCompositionDesktopDevice
 "sip\0sip\0" // IDCompositionDeviceDebug
 "sipB4\0sip\0sip\0sip\0" // IDCompositionVisualDebug
 "sipiU00i\0" // IDCompositionFilterEffect
-"sipUkc\0" // IDCompositionSaturationEffect
-"sipUkc\0sipi\0" // IDCompositionGaussianBlurEffect
-"sipIkF\0sipP\0sipP\0sipP\0sipP\0sipIkE\0sipP\0sipP\0sipP\0sipP\0sipP\0sipP\0sipP\0" // IDCompositionDevice3
+"sipUld\0" // IDCompositionSaturationEffect
+"sipUld\0sipi\0" // IDCompositionGaussianBlurEffect
+"sipIlG\0sipP\0sipP\0sipP\0sipP\0sipIlF\0sipP\0sipP\0sipP\0sipP\0sipP\0sipP\0sipP\0" // IDCompositionDevice3
 "sippJ1\0sip\0sip\0sip\0sip\0sipi\0" // IGCThreadControl
 "sippJ1\0sip\0sip\0sipiP\0" // IGCHostControl
 "sippJ1\0sip\0sip\0sip\0sip\0sipi\0" // IDebuggerThreadControl
-"sippJ1\0sip\0sip\0sipUkH\0sipUkI\0sipUkJ\0sipi\0" // ICorConfiguration
+"sippJ1\0sip\0sip\0sipUlI\0sipUlJ\0sipUlK\0sipi\0" // ICorConfiguration
 "sippJ1\0sip\0sip\0sippJ1\0sippp\0" // ICLRControl
 "sippJ1\0sip\0sip\0sippJ1\0sipiU00\0" // IHostControl
-"sippJ1\0sip\0sip\0sip\0sip\0sipp\0sipP\0sipp\0sippP\0sipIkK\0sip\0sip\0sippU00I00\0sipI00\0sipP\0sippI00\0sipp\0sippU00U00I00\0sipI00\0sipI00\0sipU00\0sipI00\0" // ICorRuntimeHost
-"sippJ1\0sip\0sip\0sip\0sip\0sipUkM\0sipIkL\0sipii\0sipipp\0sipp\0sippiPiPp\0sipppppp\0" // ICLRRuntimeHost
+"sippJ1\0sip\0sip\0sip\0sip\0sipp\0sipP\0sipp\0sippP\0sipIlL\0sip\0sip\0sippU00I00\0sipI00\0sipP\0sippI00\0sipp\0sippU00U00I00\0sipI00\0sipI00\0sipU00\0sipI00\0" // ICorRuntimeHost
+"sippJ1\0sip\0sip\0sip\0sip\0sipUlN\0sipIlM\0sipii\0sipipp\0sipp\0sippiPiPp\0sipppppp\0" // ICLRRuntimeHost
 "sippJ1\0sip\0sip\0sipP\0sipPpp\0" // IManagedObject
 "sippJ1\0sip\0sip\0sipU9si\0sipP\0sipp\0sipp\0sippI9si\0sippi\0sipppJ2\0" // IDirect3DDeviceManager9
 "sippJ1\0sip\0sip\0sipiiiiiiiI9gP\0" // IDirectXVideoAccelerationService
-"sippJ1\0sip\0sip\0sipiiiiiiiI9gP\0sippP\0sipppP\0sipppppP\0sippppI9giIkT\0" // IDirectXVideoDecoderService
-"sippJ1\0sip\0sip\0sipIkS\0sippppPp\0sipiPp\0sipi\0sipU9gp\0sipP\0sipT1r\0" // IDirectXVideoDecoder
-"sippJ1\0sip\0sip\0sipiiiiiiiI9gP\0sipp\0sipppP\0sippppP\0sipppipP\0sipppip\0sipppiip\0sipppiip\0sipppiiIkV\0" // IDirectXVideoProcessorService
-"sippJ1\0sip\0sip\0sipIkU\0sippppp\0sipp\0sipip\0sipip\0sipU9gpT7biP\0" // IDirectXVideoProcessor
+"sippJ1\0sip\0sip\0sipiiiiiiiI9gP\0sippP\0sipppP\0sipppppP\0sippppI9giIlU\0" // IDirectXVideoDecoderService
+"sippJ1\0sip\0sip\0sipIlT\0sippppPp\0sipiPp\0sipi\0sipU9gp\0sipP\0sipT1r\0" // IDirectXVideoDecoder
+"sippJ1\0sip\0sip\0sipiiiiiiiI9gP\0sipp\0sipppP\0sippppP\0sipppipP\0sipppip\0sipppiip\0sipppiip\0sipppiiIlW\0" // IDirectXVideoProcessorService
+"sippJ1\0sip\0sip\0sipIlV\0sippppp\0sipp\0sipip\0sipip\0sipU9gpT7ciP\0" // IDirectXVideoProcessor
 "sippJ1\0sip\0sip\0sipip\0sipi\0" // IDirectXVideoMemoryConfiguration
 "sippJ1\0sip\0sip\0sippP\0sipP\0sipp\0" // IInspectable
-"sippJ1\0sip\0sip\0sippP\0sipP\0sipp\0sipIkX\0" // IActivationFactory
+"sippJ1\0sip\0sip\0sippP\0sipP\0sipp\0sipIlY\0" // IActivationFactory
 "sippJ1\0sip\0sip\0sipffiipp\0" // IMFVideoPositionMapper
 "sippJ1\0sip\0sip\0sipp\0" // IMFVideoDeviceID
 "sippJ1\0sip\0sip\0sippp\0sippp\0sippp\0sippp\0sipi\0sipp\0sipp\0sipP\0sip\0sippPpp\0sipi\0sipp\0sipi\0sipp\0sipi\0sipp\0" // IMFVideoDisplayControl
@@ -36812,15 +36877,15 @@ const char wow_methods[] =
 "sippJ1\0sip\0sip\0sipUgGU00\0" // IMFTrackedSample
 "sippJ1\0sip\0sip\0sipii\0sipip\0sipip\0sipip\0" // IMFVideoMixerControl
 "sippJ1\0sip\0sip\0sipii\0sipip\0sipip\0sipip\0sipi\0sipp\0" // IMFVideoMixerControl2
-"sippJ1\0sip\0sip\0sipUgUUl2\0" // IMFVideoRenderer
+"sippJ1\0sip\0sip\0sipUgUUm3\0" // IMFVideoRenderer
 "sippJ1\0sip\0sip\0sipi\0sipp\0" // IEVRFilterConfig
 "sippJ1\0sip\0sip\0sipi\0sipp\0sipi\0sipp\0" // IEVRFilterConfigEx
 "sippJ1\0sip\0sip\0sipiippJ4p\0" // IMFTopologyServiceLookup
-"sippJ1\0sip\0sip\0sipUla\0sip\0" // IMFTopologyServiceLookupClient
+"sippJ1\0sip\0sip\0sipUmb\0sip\0" // IMFTopologyServiceLookupClient
 "sippJ1\0sip\0sip\0sipp\0sipp\0sipi\0sipi\0" // IEVRTrustedVideoPlugin
-"sippJ1\0sip\0sip\0sip\0sip\0sip\0sip\0sippT2t\0sippS2t\0sippS2t\0sipf\0sipp\0sipipp\0sipp\0sippiiIle\0sipU00iiIle\0sipUle\0sip\0sipIle\0sipp\0sipf\0sipp\0sipf\0sipp\0sipi\0sippp\0sippp\0sipp\0sipp\0sipi\0sipp\0sipP\0sip\0sipi\0sipp\0sipU00i\0sipU00\0sip\0sip\0" // IMFPMediaPlayer
-"sippJ1\0sip\0sip\0sipIld\0sipP\0sipI00\0sipP\0sipi\0sippS2tpS2t\0sippT2tpT2t\0sippp\0sippp\0sipp\0sippS2t\0sipp\0sipip\0sipii\0sipipS2t\0sippS2t\0sipp\0sipiU00\0sipI52\0" // IMFPMediaItem
-"sippJ1\0sip\0sip\0sipS7c\0" // IMFPMediaPlayerCallback
+"sippJ1\0sip\0sip\0sip\0sip\0sip\0sip\0sippT2t\0sippS2t\0sippS2t\0sipf\0sipp\0sipipp\0sipp\0sippiiImf\0sipU00iiImf\0sipUmf\0sip\0sipImf\0sipp\0sipf\0sipp\0sipf\0sipp\0sipi\0sippp\0sippp\0sipp\0sipp\0sipi\0sipp\0sipP\0sip\0sipi\0sipp\0sipU00i\0sipU00\0sip\0sip\0" // IMFPMediaPlayer
+"sippJ1\0sip\0sip\0sipIme\0sipP\0sipI00\0sipP\0sipi\0sippS2tpS2t\0sippT2tpT2t\0sippp\0sippp\0sipp\0sippS2t\0sipp\0sipip\0sipii\0sipipS2t\0sippS2t\0sipp\0sipiU00\0sipI52\0" // IMFPMediaItem
+"sippJ1\0sip\0sip\0sipS7d\0" // IMFPMediaPlayerCallback
 "sippJ1\0sip\0sip\0sipp\0sipi\0sipp\0sipp\0sipS6g\0sippp\0sipU9y\0sipI9y\0sipp\0sip\0sipi\0sipp\0sipi\0sipp\0sipi\0sipp\0" // IDirectDrawVideo
 "sippJ1\0sip\0sip\0sipp\0sipiiI1W\0sippPiip\0sipipiiS0eS2tS2Ap\0sip\0sip\0sip\0sipip\0sipp\0sippI1T\0sipI1T\0sipI1T\0sip\0" // IMediaControl
 "sippJ1\0sip\0sip\0sipp\0sipiiI1W\0sippPiip\0sipipiiS0eS2tS2Ap\0sipp\0sipiI00\0sipI00\0" // IAMCollection
@@ -36832,7 +36897,7 @@ const char wow_methods[] =
 "sippJ1\0sip\0sip\0sipp\0sipiiI1W\0sippPiip\0sipipiiS0eS2tS2Ap\0sipp\0sipp\0sipp\0sipp\0sipp\0sipi\0sipp\0sipi\0sipp\0sipi\0sipp\0sipi\0sipp\0sipi\0sipp\0sipi\0sipp\0sipi\0sipp\0sipi\0sipp\0sipiiii\0sippppp\0sip\0sipiiii\0sippppp\0sip\0sippp\0sipiipp\0sippp\0sip\0sip\0" // IBasicVideo
 "sippJ1\0sip\0sip\0sipp\0sipiiI1W\0sippPiip\0sipipiiS0eS2tS2Ap\0sipp\0sipp\0sipp\0sipp\0sipp\0sipi\0sipp\0sipi\0sipp\0sipi\0sipp\0sipi\0sipp\0sipi\0sipp\0sipi\0sipp\0sipi\0sipp\0sipi\0sipp\0sipiiii\0sippppp\0sip\0sipiiii\0sippppp\0sip\0sippp\0sipiipp\0sippp\0sip\0sip\0sippp\0" // IBasicVideo2
 "sippJ1\0sip\0sip\0sip\0sipp\0sipd\0sipp\0" // IDeferredCommand
-"sippJ1\0sip\0sip\0sipIlqdpiiiS2tS2tp\0sipIlqdpiiiS2tS2tp\0" // IQueueCommand
+"sippJ1\0sip\0sip\0sipImrdpiiiS2tS2tp\0sipImrdpiiiS2tS2tp\0" // IQueueCommand
 "sippJ1\0sip\0sip\0sipp\0sipiiI1W\0sippPiip\0sipipiiS0eS2tS2Ap\0sippI1T\0sipP\0sipP\0sipI00\0sipI1T\0sipp\0sipP\0sipp\0" // IFilterInfo
 "sippJ1\0sip\0sip\0sipp\0sipiiI1W\0sippPiip\0sipipiiS0eS2tS2Ap\0sipP\0sipI1T\0" // IRegFilterInfo
 "sippJ1\0sip\0sip\0sipp\0sipiiI1W\0sippPiip\0sipipiiS0eS2tS2Ap\0sipP\0sipP\0" // IMediaTypeInfo
@@ -36871,26 +36936,26 @@ const char wow_methods[] =
 "sippJ1\0sip\0sip\0sipp\0sipi\0sipp\0" // IAMOverlayFX
 "sippJ1\0sip\0sip\0sippp\0sip\0" // IAMOpenProgress
 "sippJ1\0sip\0sip\0sipS45pIfc\0sippS45\0sipp\0" // IMpeg2Demultiplexer
-"sippJ1\0sip\0sip\0sipipp\0sipi\0sip\0sipIm4\0" // IEnumStreamIdMap
-"sippJ1\0sip\0sip\0sipiiii\0sipip\0sipIm4\0" // IMPEG2StreamIdMap
+"sippJ1\0sip\0sip\0sipipp\0sipi\0sip\0sipIn5\0" // IEnumStreamIdMap
+"sippJ1\0sip\0sip\0sipiiii\0sipip\0sipIn5\0" // IMPEG2StreamIdMap
 "sippJ1\0sip\0sip\0sippU00\0" // IRegisterServiceProvider
 "sippJ1\0sip\0sip\0sipP\0" // IGetCapabilitiesKey
 "sippJ1\0sip\0sip\0sipp\0sipp\0sippS2tS2tS2t\0sippPp\0sippS2t\0sippS2t\0sippS2t\0" // IEncoderAPI
 "sippJ1\0sip\0sip\0sipip\0" // IAMDecoderCaps
-"sippJ1\0sip\0sip\0sipU9y\0sipI9yp\0sipU9D\0sipI9Dp\0sippp\0sippppp\0sipUmbi\0" // IDDrawExclModeVideo
+"sippJ1\0sip\0sip\0sipU9y\0sipI9yp\0sipU9D\0sipI9Dp\0sippp\0sippppp\0sipUnci\0" // IDDrawExclModeVideo
 "sippJ1\0sip\0sip\0sipiiippipp\0sippi\0sipiiii\0" // IDDrawExclModeVideoCallback
 "sippJ1\0sip\0sip\0sipT45\0sipp\0sip\0sip\0" // IPinConnection
 "sippJ1\0sip\0sip\0sipip\0" // IPinFlowControl
-"sippJ1\0sip\0sip\0sipUfcUfcT45Ufipi\0sipUmfpip\0sipUfi\0sipIfg\0sipUfi\0sipp\0sipUfcUmcp\0sipUfii\0sipUfip\0sipUfii\0" // IGraphConfig
+"sippJ1\0sip\0sip\0sipUfcUfcT45Ufipi\0sipUngpip\0sipUfi\0sipIfg\0sipUfi\0sipp\0sipUfcUndp\0sipUfii\0sipUfip\0sipUfii\0" // IGraphConfig
 "sippJ1\0sip\0sip\0sippi\0" // IGraphConfigCallback
 "sippJ1\0sip\0sip\0sipUfiUfi\0sipUfiUfi\0sipUfiUfi\0sipUfiUfi\0" // IFilterChain
 "sippJ1\0sip\0sip\0sipi\0sipi\0sipiS46\0" // IVMRImagePresenter
-"sippJ1\0sip\0sip\0sipiS47pI9H\0sipi\0sipiU9Hi\0sipUmj\0" // IVMRSurfaceAllocator
-"sippJ1\0sip\0sip\0sipiUmi\0sipU9Cp\0sipU9Cp\0sip\0sipipp\0sipi\0" // IVMRSurfaceAllocatorNotify
+"sippJ1\0sip\0sip\0sipiS47pI9H\0sipi\0sipiU9Hi\0sipUnk\0" // IVMRSurfaceAllocator
+"sippJ1\0sip\0sip\0sipiUnj\0sipU9Cp\0sipU9Cp\0sip\0sipipp\0sipi\0" // IVMRSurfaceAllocatorNotify
 "sippJ1\0sip\0sip\0sippppp\0sippp\0sippp\0sippp\0sippp\0sipp\0sipi\0sipp\0sippp\0sip\0sipP\0sipi\0sipp\0sipi\0sipp\0" // IVMRWindowlessControl
 "sippJ1\0sip\0sip\0sipif\0sipip\0sipii\0sipip\0sipip\0sipip\0sipi\0sipp\0sipi\0sipp\0" // IVMRMixerControl
 "sippJ1\0sip\0sip\0sipT48\0sipS48\0sipT48\0sipS48\0sipS49ip\0" // IVMRMonitorConfig
-"sippJ1\0sip\0sip\0sipUmo\0sipi\0sipp\0sipi\0sipp\0sipi\0sipp\0" // IVMRFilterConfig
+"sippJ1\0sip\0sip\0sipUnp\0sipi\0sipp\0sipi\0sipp\0sipi\0sipp\0" // IVMRFilterConfig
 "sippJ1\0sip\0sip\0sipU00U9H\0sipU00U9H\0sipiS45i\0sipU00U9HS45qqiS4bi\0" // IVMRImageCompositor
 "sippJ1\0sip\0sip\0sipp\0sipi\0" // IVMRAspectRatioControl
 "sippJ1\0sip\0sip\0sipppp\0sipppp\0sipip\0sipip\0sipp\0sipi\0sipip\0" // IVMRDeinterlaceControl
@@ -36900,49 +36965,49 @@ const char wow_methods[] =
 "sippJ1\0sip\0sip\0sipi\0sipp\0" // IVMRImagePresenterConfig
 "sippJ1\0sip\0sip\0sipi\0sipp\0sipU9CU9H\0sipI9CI9H\0" // IVMRImagePresenterExclModeConfig
 "sippJ1\0sip\0sip\0sipi\0sipp\0" // IVPManager
-"sippJ1\0sip\0sip\0sippi\0sipImyii\0sipImyp\0sipipi\0sipipp\0sip\0sipii\0" // IAVIFile
+"sippJ1\0sip\0sip\0sippi\0sipInzii\0sipInzp\0sipipi\0sipipp\0sip\0sipii\0" // IAVIFile
 "sippJ1\0sip\0sip\0sippp\0sippi\0sipii\0sipipp\0sipipi\0sipiipipp\0sipiipiipp\0sipii\0sipipp\0sipipi\0sippi\0" // IAVIStream
 "sippJ1\0sip\0sip\0sppi\0sipiii\0sip\0sipppiiii\0" // IGetFrame
 "sippJ1\0sip\0sip\0sipi\0sipii\0sipip\0sipipipi\0sipiPpPPpp\0sipi\0sipiii\0sipi\0" // IOleUILinkContainerW
 "sippJ1\0sip\0sip\0sipi\0sipii\0sipip\0sipipipi\0sipiPpPPpp\0sipi\0sipiii\0sipi\0" // IOleUILinkContainerA
-"sippJ1\0sip\0sip\0sipp\0sipiiI1W\0sippPiip\0sipipiiS0eS2tS2Ap\0sipI1T\0sipI1T\0sipP\0sipp\0sipP\0sipI1T\0sipI1T\0sipp\0sipp\0sipp\0sipp\0sipp\0sipd\0sipp\0sipP\0sipImG\0sipG2t\0" // FolderItem
-"sippJ1\0sip\0sip\0sipp\0sipiiI1W\0sippPiip\0sipipiiS0eS2tS2Ap\0sipP\0sipI1T\0sipI1T\0sipImD\0sipImE\0sippImC\0sippG2t\0sipG2tG2t\0sipG2tG2t\0sipG2tiP\0" // Folder
-"sippJ1\0sip\0sip\0sipp\0sipiiI1W\0sippPiip\0sipipiiS0eS2tS2Ap\0sipp\0sipI1T\0sipI1T\0sipG2tImC\0sipI00\0" // FolderItems
-"?\0?\0?\0sippJ1\0sip\0sip\0sipIjR\0sipqpipIjI\0sipUdxpIjI\0sippppIjI\0sipUjIppIjJ\0sipppIk3\0sippiiiIjV\0sipppUjVIjX\0sipppUjVIk0\0sippppiIjM\0sippIjW\0sipIjY\0sipqqUjGfUk4\0sippUjGfUk4\0sippUjG\0sippUjGfUk4\0sippUjG\0sippUjGfUk4\0sippUjG\0sipUjLUjGfUk4\0sipUjLUjGUjG\0sipUjYUjG\0sipUjIUjGipp\0sipUjIpfip\0sippiUjupUjGii\0sipqUjyUjGi\0sipqT75UjGi\0sipp\0sipp\0sipi\0sip\0sipi\0sip\0sipUjl\0sipIjl\0sipqq\0sippp\0sipT79UjW\0sip\0sippp\0sipUjO\0sipUjO\0sippi\0sip\0sipp\0sip\0sippp\0sqp\0sipff\0sippp\0sqp\0sqp\0sip\0sipp\0sip\0sipp\0spp\0" // ID2D1HwndRenderTarget
-"sippJ1\0sip\0sip\0sipp\0sipiiI1W\0sippPiip\0sipipiiS0eS2tS2Ap\0sipp\0sipI1T\0sipI1T\0sipG2tImH\0sipI00\0" // FolderItemVerbs
+"sippJ1\0sip\0sip\0sipp\0sipiiI1W\0sippPiip\0sipipiiS0eS2tS2Ap\0sipI1T\0sipI1T\0sipP\0sipp\0sipP\0sipI1T\0sipI1T\0sipp\0sipp\0sipp\0sipp\0sipp\0sipd\0sipp\0sipP\0sipInH\0sipG2t\0" // FolderItem
+"sippJ1\0sip\0sip\0sipp\0sipiiI1W\0sippPiip\0sipipiiS0eS2tS2Ap\0sipP\0sipI1T\0sipI1T\0sipInE\0sipInF\0sippInD\0sippG2t\0sipG2tG2t\0sipG2tG2t\0sipG2tiP\0" // Folder
+"sippJ1\0sip\0sip\0sipp\0sipiiI1W\0sippPiip\0sipipiiS0eS2tS2Ap\0sipp\0sipI1T\0sipI1T\0sipG2tInD\0sipI00\0" // FolderItems
+"?\0?\0?\0sippJ1\0sip\0sip\0sipIkS\0sipqpipIkJ\0sipUdxpIkJ\0sippppIkJ\0sipUkJppIkK\0sipppIl4\0sippiiiIkW\0sipppUkWIkY\0sipppUkWIl1\0sippppiIkN\0sippIkX\0sipIkZ\0sipqqUkHfUl5\0sippUkHfUl5\0sippUkH\0sippUkHfUl5\0sippUkH\0sippUkHfUl5\0sippUkH\0sipUkMUkHfUl5\0sipUkMUkHUkH\0sipUkZUkH\0sipUkJUkHipp\0sipUkJpfip\0sippiUjupUkHii\0sipqUjyUkHi\0sipqT75UkHi\0sipp\0sipp\0sipi\0sip\0sipi\0sip\0sipUjl\0sipIjl\0sipqq\0sippp\0sipT7aUkX\0sip\0sippp\0sipUkP\0sipUkP\0sippi\0sip\0sipp\0sip\0sippp\0sqp\0sipff\0sippp\0sqp\0sqp\0sip\0sipp\0sip\0sipp\0spp\0" // ID2D1HwndRenderTarget
+"sippJ1\0sip\0sip\0sipp\0sipiiI1W\0sippPiip\0sipipiiS0eS2tS2Ap\0sipp\0sipI1T\0sipI1T\0sipG2tInI\0sipI00\0" // FolderItemVerbs
 "sippJ1\0sip\0sip\0sipp\0sipiiI1W\0sippPiip\0sipipiiS0eS2tS2Ap\0sipI1T\0sipI1T\0sipP\0sip\0" // FolderItemVerb
-"sippJ1\0sip\0sip\0sipp\0sip\0sipiiS7d\0sipi\0sipiip\0sipip\0sipiiiii\0sipiiiiii\0sipiiiii\0sipiiiii\0sipiip\0sppi\0sipiipiS7eImT\0" // IDirect3D8
-"sippJ1\0sip\0sip\0sipImT\0sipppii@p\0sipppp@P\0sipp\0sippJ1\0sipp\0sipS0hpi\0sip\0" // IDirect3DVolume8
-"sippJ1\0sip\0sip\0sippppp\0sipiiImL\0" // IDirect3DSwapChain8
-"sippJ1\0sip\0sip\0sipImT\0sipppii@p\0sipppp@P\0sipp\0sippJ1\0sipp\0sipS0gpi\0sip\0" // IDirect3DSurface8
-"sippJ1\0sip\0sip\0sipImT\0sipppii@p\0sipppp@P\0sipp\0sipi\0sip\0sip\0sip\0" // IDirect3DResource8
-"sippJ1\0sip\0sip\0sipImT\0sipppii@p\0sipppp@P\0sipp\0sipi\0sip\0sip\0sip\0sipiiPi\0sip\0sipp\0" // IDirect3DVertexBuffer8
-"sippJ1\0sip\0sip\0sipImT\0sipppii@p\0sipppp@P\0sipp\0sipi\0sip\0sip\0sip\0sipiiPi\0sip\0sipp\0" // IDirect3DIndexBuffer8
-"sippJ1\0sip\0sip\0sipImT\0sipppii@p\0sipppp@P\0sipp\0sipi\0sip\0sip\0sip\0sipi\0sip\0sip\0" // IDirect3DBaseTexture8
-"sippJ1\0sip\0sip\0sipImT\0sipppii@p\0sipppp@P\0sipp\0sipi\0sip\0sip\0sip\0sipi\0sip\0sip\0sipip\0sipiiImL\0sipiiS0gpi\0sipii\0sipip\0" // IDirect3DCubeTexture8
-"sippJ1\0sip\0sip\0sipImT\0sipppii@p\0sipppp@P\0sipp\0sipi\0sip\0sip\0sip\0sipi\0sip\0sip\0sipip\0sipiImL\0sipiS0gpi\0sipi\0sipp\0" // IDirect3DTexture8
-"sippJ1\0sip\0sip\0sipImT\0sipppii@p\0sipppp@P\0sipp\0sipi\0sip\0sip\0sip\0sipi\0sip\0sip\0sipip\0sipiImJ\0sipiS0hpi\0sipi\0sipp\0" // IDirect3DVolumeTexture8
-"sippJ1\0sip\0sip\0sip\0sip\0sipi\0sipImI\0sipp\0sipp\0sipS2q\0sipiiUmL\0sipiii\0sipi\0sipS7eImK\0sipS7e\0sippppp\0sipiiImL\0sipp\0sipip\0sipp\0sipiiiiiiImR\0sipiiiiiiiImS\0sipiiiiiImQ\0sipiiiiImN\0sipiiiiImO\0sipiiiiiImL\0sipiiiiImL\0sipiiiImL\0sipUmLpiUmLp\0sipUmPUmP\0sipUmL\0sipUmLUmL\0sipImL\0sipImL\0sip\0sip\0sipipiifi\0sipip\0sipip\0sipip\0sipp\0sipp\0sipp\0sipp\0sipip\0sipip\0sipii\0sipip\0sipip\0sipip\0sipii\0sipip\0sip\0sipp\0sipi\0sipi\0sipi\0sipip\0sipp\0sipp\0sipiImP\0sipiUmP\0sipiip\0sipiii\0sipp\0sipipi\0sipip\0sipip\0sipi\0sipp\0sipiii\0sipiiiii\0sipiipi\0sipiiiipipi\0sipiiiUmNi\0sippppi\0sipi\0sipp\0sipi\0sipipi\0sipipi\0sipipp\0sipipp\0sipiUmNi\0sipiImNp\0sipUmOi\0sipImOp\0sippp\0sipi\0sipp\0sipi\0sipipi\0sipipi\0sipipp\0sipipp\0sipipp\0sipi\0" // IDirect3DDevice8
-"sippJ1\0sip\0sip\0sipp\0sippp\0sipImYU00\0sipImZU00\0sipIn4U00\0sippp\0" // IDirect3D
-"sippJ1\0sip\0sip\0sippp\0sipImYU00\0sipIn0U00\0sipIn5U00\0sippp\0sippU9DIn9\0" // IDirect3D2
-"sippJ1\0sip\0sip\0sippp\0sipImYU00\0sipIn1U00\0sipIn6U00\0sippp\0sippU9GInaU00\0sippInciU00\0sipppp\0sip\0" // IDirect3D3
-"sippJ1\0sip\0sip\0sippp\0sippU9HInb\0sippIndi\0sipppp\0sip\0" // IDirect3D7
-"sippJ1\0sip\0sip\0sipUmU\0sipp\0sipp\0" // IDirect3DLight
-"sippJ1\0sip\0sip\0sipUmU\0sipp\0sipp\0sipUn8p\0sip\0sip\0" // IDirect3DMaterial
-"sippJ1\0sip\0sip\0sipp\0sipp\0sipUn9p\0" // IDirect3DMaterial2
-"sippJ1\0sip\0sip\0sipp\0sipp\0sipUnap\0" // IDirect3DMaterial3
-"sippJ1\0sip\0sip\0sipUn8U9D\0sipUn8p\0sipii\0sipUn2\0sip\0" // IDirect3DTexture
-"sippJ1\0sip\0sip\0sipUn9p\0sipii\0sipUn3\0" // IDirect3DTexture2
-"sippJ1\0sip\0sip\0sipUmU\0sipp\0sipp\0sipiS7fip\0sipiS7g\0sipi\0sippp\0sipU9D\0sipI9Dp\0sipipi\0sipUmY\0sipUmY\0sipUmYImYi\0" // IDirect3DViewport
-"sippJ1\0sip\0sip\0sipUmU\0sipp\0sipp\0sipiS7fip\0sipiS7g\0sipi\0sippp\0sipU9D\0sipI9Dp\0sipipi\0sipUmY\0sipUmY\0sipUmYImYi\0sipp\0sipp\0" // IDirect3DViewport2
-"sippJ1\0sip\0sip\0sipUmU\0sipp\0sipp\0sipiS7fip\0sipiS7g\0sipi\0sippp\0sipU9D\0sipI9Dp\0sipipi\0sipUmY\0sipUmY\0sipUmYImYi\0sipp\0sipp\0sipU9G\0sipI9Gp\0sipipiifi\0" // IDirect3DViewport3
-"sippJ1\0sip\0sip\0sipUn8S2f\0sipS2f\0sip\0sipp\0sipp\0sippppi\0sipi\0" // IDirect3DExecuteBuffer
-"sippJ1\0sip\0sip\0sipUmUpp\0sippp\0sipUn2Un2\0sipS2fIn7U00\0sipp\0sipUn7Un4i\0sipUn4\0sipUn4\0sipUn4In4i\0sipUn7Un4ip\0sippp\0sipC0wp\0sipp\0sipip\0sipip\0sipi\0sip\0sip\0sipImU\0" // IDirect3DDevice
-"sippJ1\0sip\0sip\0sippp\0sipUn3Un3\0sipp\0sipUn5\0sipUn5\0sipUn5In5i\0sipC0wp\0sip\0sip\0sipImV\0sipUn5\0sipIn5\0sipU9Di\0sipI9D\0sipiii\0sipiipii\0sipp\0sipi\0sipi\0sipip\0sipii\0sipip\0sipii\0sipip\0sipip\0sipip\0sipiipii\0sipiipipii\0sipp\0sipp\0" // IDirect3DDevice2
-"sippJ1\0sip\0sip\0sippp\0sipp\0sipUn6\0sipUn6\0sipUn6In6i\0sippp\0sip\0sip\0sipImW\0sipUn6\0sipIn6\0sipU9Gi\0sipI9G\0sipiii\0sipiipii\0sipp\0sipi\0sipi\0sipip\0sipii\0sipip\0sipii\0sipip\0sipip\0sipip\0sipiipii\0sipiipipii\0sipp\0sipp\0sipiiS7hii\0sipiiS7hipii\0sipiUnciii\0sipiUncpii\0sipppiip\0sipiIn3\0sipiUn3\0sipiip\0sipiii\0sipp\0" // IDirect3DDevice3
-"sippJ1\0sip\0sip\0sipp\0sippp\0sip\0sip\0sipImX\0sipU9Hi\0sipI9H\0sipipiifi\0sipip\0sipip\0sipp\0sipip\0sipp\0sipp\0sipp\0sipip\0sipip\0sipii\0sipip\0sip\0sipp\0sipU9H\0sipiipii\0sipiipipii\0sipp\0sipp\0sipiiS7hii\0sipiiS7hipii\0sipiUndiii\0sipiUndiipii\0sipppiip\0sipiI9H\0sipiU9H\0sipiip\0sipiii\0sipp\0sipi\0sipi\0sipi\0sipip\0sipU9HpU9Hpi\0sipii\0sipip\0sipip\0sipip\0sipipi\0" // IDirect3DDevice7
-"sippJ1\0sip\0sip\0sipiPp\0sip\0sipiiiUnciUnai\0sipp\0sipUnai\0" // IDirect3DVertexBuffer
-"sippJ1\0sip\0sip\0sipiPp\0sip\0sipiiiUndiUnbi\0sipp\0sipUnbi\0sipiiiS7hiUnbi\0" // IDirect3DVertexBuffer7
+"sippJ1\0sip\0sip\0sipp\0sip\0sipiiS7e\0sipi\0sipiip\0sipip\0sipiiiii\0sipiiiiii\0sipiiiii\0sipiiiii\0sipiip\0sppi\0sipiipiS7fInU\0" // IDirect3D8
+"sippJ1\0sip\0sip\0sipInU\0sipppii@p\0sipppp@P\0sipp\0sippJ1\0sipp\0sipS0hpi\0sip\0" // IDirect3DVolume8
+"sippJ1\0sip\0sip\0sippppp\0sipiiInM\0" // IDirect3DSwapChain8
+"sippJ1\0sip\0sip\0sipInU\0sipppii@p\0sipppp@P\0sipp\0sippJ1\0sipp\0sipS0gpi\0sip\0" // IDirect3DSurface8
+"sippJ1\0sip\0sip\0sipInU\0sipppii@p\0sipppp@P\0sipp\0sipi\0sip\0sip\0sip\0" // IDirect3DResource8
+"sippJ1\0sip\0sip\0sipInU\0sipppii@p\0sipppp@P\0sipp\0sipi\0sip\0sip\0sip\0sipiiPi\0sip\0sipp\0" // IDirect3DVertexBuffer8
+"sippJ1\0sip\0sip\0sipInU\0sipppii@p\0sipppp@P\0sipp\0sipi\0sip\0sip\0sip\0sipiiPi\0sip\0sipp\0" // IDirect3DIndexBuffer8
+"sippJ1\0sip\0sip\0sipInU\0sipppii@p\0sipppp@P\0sipp\0sipi\0sip\0sip\0sip\0sipi\0sip\0sip\0" // IDirect3DBaseTexture8
+"sippJ1\0sip\0sip\0sipInU\0sipppii@p\0sipppp@P\0sipp\0sipi\0sip\0sip\0sip\0sipi\0sip\0sip\0sipip\0sipiiInM\0sipiiS0gpi\0sipii\0sipip\0" // IDirect3DCubeTexture8
+"sippJ1\0sip\0sip\0sipInU\0sipppii@p\0sipppp@P\0sipp\0sipi\0sip\0sip\0sip\0sipi\0sip\0sip\0sipip\0sipiInM\0sipiS0gpi\0sipi\0sipp\0" // IDirect3DTexture8
+"sippJ1\0sip\0sip\0sipInU\0sipppii@p\0sipppp@P\0sipp\0sipi\0sip\0sip\0sip\0sipi\0sip\0sip\0sipip\0sipiInK\0sipiS0hpi\0sipi\0sipp\0" // IDirect3DVolumeTexture8
+"sippJ1\0sip\0sip\0sip\0sip\0sipi\0sipInJ\0sipp\0sipp\0sipS2q\0sipiiUnM\0sipiii\0sipi\0sipS7fInL\0sipS7f\0sippppp\0sipiiInM\0sipp\0sipip\0sipp\0sipiiiiiiInS\0sipiiiiiiiInT\0sipiiiiiInR\0sipiiiiInO\0sipiiiiInP\0sipiiiiiInM\0sipiiiiInM\0sipiiiInM\0sipUnMpiUnMp\0sipUnQUnQ\0sipUnM\0sipUnMUnM\0sipInM\0sipInM\0sip\0sip\0sipipiifi\0sipip\0sipip\0sipip\0sipp\0sipp\0sipp\0sipp\0sipip\0sipip\0sipii\0sipip\0sipip\0sipip\0sipii\0sipip\0sip\0sipp\0sipi\0sipi\0sipi\0sipip\0sipp\0sipp\0sipiInQ\0sipiUnQ\0sipiip\0sipiii\0sipp\0sipipi\0sipip\0sipip\0sipi\0sipp\0sipiii\0sipiiiii\0sipiipi\0sipiiiipipi\0sipiiiUnOi\0sippppi\0sipi\0sipp\0sipi\0sipipi\0sipipi\0sipipp\0sipipp\0sipiUnOi\0sipiInOp\0sipUnPi\0sipInPp\0sippp\0sipi\0sipp\0sipi\0sipipi\0sipipi\0sipipp\0sipipp\0sipipp\0sipi\0" // IDirect3DDevice8
+"sippJ1\0sip\0sip\0sipp\0sippp\0sipInZU00\0sipIo0U00\0sipIo5U00\0sippp\0" // IDirect3D
+"sippJ1\0sip\0sip\0sippp\0sipInZU00\0sipIo1U00\0sipIo6U00\0sippp\0sippU9DIoa\0" // IDirect3D2
+"sippJ1\0sip\0sip\0sippp\0sipInZU00\0sipIo2U00\0sipIo7U00\0sippp\0sippU9GIobU00\0sippIodiU00\0sipppp\0sip\0" // IDirect3D3
+"sippJ1\0sip\0sip\0sippp\0sippU9HIoc\0sippIoei\0sipppp\0sip\0" // IDirect3D7
+"sippJ1\0sip\0sip\0sipUnV\0sipp\0sipp\0" // IDirect3DLight
+"sippJ1\0sip\0sip\0sipUnV\0sipp\0sipp\0sipUo9p\0sip\0sip\0" // IDirect3DMaterial
+"sippJ1\0sip\0sip\0sipp\0sipp\0sipUoap\0" // IDirect3DMaterial2
+"sippJ1\0sip\0sip\0sipp\0sipp\0sipUobp\0" // IDirect3DMaterial3
+"sippJ1\0sip\0sip\0sipUo9U9D\0sipUo9p\0sipii\0sipUo3\0sip\0" // IDirect3DTexture
+"sippJ1\0sip\0sip\0sipUoap\0sipii\0sipUo4\0" // IDirect3DTexture2
+"sippJ1\0sip\0sip\0sipUnV\0sipp\0sipp\0sipiS7gip\0sipiS7h\0sipi\0sippp\0sipU9D\0sipI9Dp\0sipipi\0sipUnZ\0sipUnZ\0sipUnZInZi\0" // IDirect3DViewport
+"sippJ1\0sip\0sip\0sipUnV\0sipp\0sipp\0sipiS7gip\0sipiS7h\0sipi\0sippp\0sipU9D\0sipI9Dp\0sipipi\0sipUnZ\0sipUnZ\0sipUnZInZi\0sipp\0sipp\0" // IDirect3DViewport2
+"sippJ1\0sip\0sip\0sipUnV\0sipp\0sipp\0sipiS7gip\0sipiS7h\0sipi\0sippp\0sipU9D\0sipI9Dp\0sipipi\0sipUnZ\0sipUnZ\0sipUnZInZi\0sipp\0sipp\0sipU9G\0sipI9Gp\0sipipiifi\0" // IDirect3DViewport3
+"sippJ1\0sip\0sip\0sipUo9S2f\0sipS2f\0sip\0sipp\0sipp\0sippppi\0sipi\0" // IDirect3DExecuteBuffer
+"sippJ1\0sip\0sip\0sipUnVpp\0sippp\0sipUo3Uo3\0sipS2fIo8U00\0sipp\0sipUo8Uo5i\0sipUo5\0sipUo5\0sipUo5Io5i\0sipUo8Uo5ip\0sippp\0sipC0wp\0sipp\0sipip\0sipip\0sipi\0sip\0sip\0sipInV\0" // IDirect3DDevice
+"sippJ1\0sip\0sip\0sippp\0sipUo4Uo4\0sipp\0sipUo6\0sipUo6\0sipUo6Io6i\0sipC0wp\0sip\0sip\0sipInW\0sipUo6\0sipIo6\0sipU9Di\0sipI9D\0sipiii\0sipiipii\0sipp\0sipi\0sipi\0sipip\0sipii\0sipip\0sipii\0sipip\0sipip\0sipip\0sipiipii\0sipiipipii\0sipp\0sipp\0" // IDirect3DDevice2
+"sippJ1\0sip\0sip\0sippp\0sipp\0sipUo7\0sipUo7\0sipUo7Io7i\0sippp\0sip\0sip\0sipInX\0sipUo7\0sipIo7\0sipU9Gi\0sipI9G\0sipiii\0sipiipii\0sipp\0sipi\0sipi\0sipip\0sipii\0sipip\0sipii\0sipip\0sipip\0sipip\0sipiipii\0sipiipipii\0sipp\0sipp\0sipiiS7iii\0sipiiS7iipii\0sipiUodiii\0sipiUodpii\0sipppiip\0sipiIo4\0sipiUo4\0sipiip\0sipiii\0sipp\0" // IDirect3DDevice3
+"sippJ1\0sip\0sip\0sipp\0sippp\0sip\0sip\0sipInY\0sipU9Hi\0sipI9H\0sipipiifi\0sipip\0sipip\0sipp\0sipip\0sipp\0sipp\0sipp\0sipip\0sipip\0sipii\0sipip\0sip\0sipp\0sipU9H\0sipiipii\0sipiipipii\0sipp\0sipp\0sipiiS7iii\0sipiiS7iipii\0sipiUoeiii\0sipiUoeiipii\0sipppiip\0sipiI9H\0sipiU9H\0sipiip\0sipiii\0sipp\0sipi\0sipi\0sipi\0sipip\0sipU9HpU9Hpi\0sipii\0sipip\0sipip\0sipip\0sipipi\0" // IDirect3DDevice7
+"sippJ1\0sip\0sip\0sipiPp\0sip\0sipiiiUodiUobi\0sipp\0sipUobi\0" // IDirect3DVertexBuffer
+"sippJ1\0sip\0sip\0sipiPp\0sip\0sipiiiUoeiUoci\0sipp\0sipUoci\0sipiiiS7iiUoci\0" // IDirect3DVertexBuffer7
 "";
 const WowIface wow_ifaces[] = {
 {{0x0,0x0,0x0,{192,0,0,0,0,0,0,70}},0,3,"IUnknown"},
@@ -38164,227 +38229,290 @@ const WowIface wow_ifaces[] = {
 {{0xb7e6163e,0x7f46,0x43b4,{132,179,228,230,36,156,54,93}},105885,10,"IDWriteTextAnalyzer"},
 {{0x7d97dbf7,0xe085,0x42d4,{129,227,106,136,59,222,209,24}},106024,6,"IDWriteGlyphRunAnalysis"},
 {{0xb859ee5a,0xd838,0x4b5b,{162,232,26,220,125,147,219,72}},106063,24,"IDWriteFactory"},
-{{0x2cd90691,0x12e2,0x11dc,{159,237,0,17,67,160,85,249}},106293,5,"ID2D1Resource"},
-{{0x2cd906a8,0x12e2,0x11dc,{159,237,0,17,67,160,85,249}},106317,10,"ID2D1Brush"},
-{{0x65019f75,0x8da2,0x497c,{179,44,223,163,78,72,237,230}},106362,6,"ID2D1Image"},
-{{0xa2296057,0xea42,0x4099,{152,59,83,159,182,80,84,38}},106388,14,"ID2D1Bitmap"},
-{{0x2cd906aa,0x12e2,0x11dc,{159,237,0,17,67,160,85,249}},106459,19,"ID2D1BitmapBrush"},
-{{0x2cd90694,0x12e2,0x11dc,{159,237,0,17,67,160,85,249}},106547,59,"ID2D1RenderTarget"},
-{{0x2cd906a1,0x12e2,0x11dc,{159,237,0,17,67,160,85,249}},107006,19,"ID2D1Geometry"},
-{{0x2cd90695,0x12e2,0x11dc,{159,237,0,17,67,160,85,249}},107156,61,"ID2D1BitmapRenderTarget"},
-{{0x1c51bc64,0xde61,0x46fd,{152,153,99,165,216,240,57,80}},107624,61,"ID2D1DCRenderTarget"},
-{{0x28506e39,0xebf6,0x46a1,{187,71,253,133,86,90,185,87}},108091,10,"ID2D1DrawingStateBlock"},
-{{0x2cd9069e,0x12e2,0x11dc,{159,237,0,17,67,160,85,249}},108141,11,"ID2D1SimplifiedGeometrySink"},
-{{0x2cd906a4,0x12e2,0x11dc,{159,237,0,17,67,160,85,249}},108195,21,"ID2D1EllipseGeometry"},
-{{0x6152247,0x6f50,0x465a,{146,69,17,139,253,59,96,7}},108352,18,"ID2D1Factory"},
-{{0xe0db51c3,0x6f77,0x4bae,{179,213,228,117,9,179,88,56}},108495,6,"ID2D1GdiInteropRenderTarget"},
-{{0x2cd906a6,0x12e2,0x11dc,{159,237,0,17,67,160,85,249}},108523,23,"ID2D1GeometryGroup"},
-{{0x2cd9069f,0x12e2,0x11dc,{159,237,0,17,67,160,85,249}},108691,17,"ID2D1GeometrySink"},
-{{0x2cd906a7,0x12e2,0x11dc,{159,237,0,17,67,160,85,249}},108773,10,"ID2D1GradientStopCollection"},
-{{0x2cd9069b,0x12e2,0x11dc,{159,237,0,17,67,160,85,249}},108817,7,"ID2D1Layer"},
-{{0x2cd906ab,0x12e2,0x11dc,{159,237,0,17,67,160,85,249}},108847,16,"ID2D1LinearGradientBrush"},
-{{0x2cd906c2,0x12e2,0x11dc,{159,237,0,17,67,160,85,249}},108919,7,"ID2D1Mesh"},
-{{0x2cd906a5,0x12e2,0x11dc,{159,237,0,17,67,160,85,249}},108952,24,"ID2D1PathGeometry"},
-{{0x2cd906ac,0x12e2,0x11dc,{159,237,0,17,67,160,85,249}},109128,20,"ID2D1RadialGradientBrush"},
-{{0x2cd906a2,0x12e2,0x11dc,{159,237,0,17,67,160,85,249}},109218,21,"ID2D1RectangleGeometry"},
-{{0x2cd906a3,0x12e2,0x11dc,{159,237,0,17,67,160,85,249}},109375,21,"ID2D1RoundedRectangleGeometry"},
-{{0x2cd906a9,0x12e2,0x11dc,{159,237,0,17,67,160,85,249}},109532,13,"ID2D1SolidColorBrush"},
-{{0x2cd9069d,0x12e2,0x11dc,{159,237,0,17,67,160,85,249}},109588,15,"ID2D1StrokeStyle"},
-{{0x2cd906c1,0x12e2,0x11dc,{159,237,0,17,67,160,85,249}},109652,6,"ID2D1TessellationSink"},
-{{0x2cd906bb,0x12e2,0x11dc,{159,237,0,17,67,160,85,249}},109679,22,"ID2D1TransformedGeometry"},
-{{0xa898a84c,0x3873,0x4588,{176,139,235,191,151,141,240,65}},109843,20,"ID2D1Bitmap1"},
-{{0xe8f7fe7a,0x191c,0x466d,{173,149,151,86,120,189,169,152}},109944,95,"ID2D1DeviceContext"},
-{{0x47dd575d,0xac05,0x4cdd,{128,73,155,2,205,22,244,76}},110691,11,"ID2D1Device"},
-{{0xbb12d362,0xdaee,0x4b9a,{170,29,20,186,64,28,250,31}},110749,29,"ID2D1Factory1"},
-{{0x31e6e7bc,0xe0ff,0x4d46,{140,100,160,168,196,28,21,211}},110973,7,"ID2D1Multithread"},
-{{0xcbfd91d9,0x51b2,0x45e4,{179,222,209,156,207,184,99,197}},111002,9,"IDCompositionAnimation"},
-{{0xbb8a4953,0x2c99,0x4f5a,{150,245,72,25,2,127,163,172}},111056,5,"IDCompositionSurface"},
-{{0xae471c51,0x5f53,0x4a24,{141,62,208,195,156,48,179,240}},111085,2,"IDCompositionVirtualSurface"},
-{{0xec81b08f,0xbfcb,0x4e8d,{177,147,169,21,88,121,153,232}},111097,0,"IDCompositionEffect"},
-{{0x71185722,0x246b,0x41f2,{170,209,4,67,247,244,191,194}},111097,0,"IDCompositionTransform3D"},
-{{0xfd55faa7,0x37e0,0x4c20,{149,210,155,228,91,195,63,85}},111097,0,"IDCompositionTransform"},
-{{0x6791122,0xc6f0,0x417d,{131,35,38,158,152,127,89,84}},111097,2,"IDCompositionTranslateTransform"},
-{{0x71fde914,0x40ef,0x45ef,{189,81,104,176,55,195,57,249}},111111,4,"IDCompositionScaleTransform"},
-{{0x641ed83c,0xae96,0x46c5,{144,220,50,119,76,197,198,213}},111139,3,"IDCompositionRotateTransform"},
-{{0xe57aa735,0xdcdb,0x4c72,{156,97,5,145,245,136,137,238}},111160,4,"IDCompositionSkewTransform"},
-{{0x16cdff07,0xc503,0x419c,{131,242,9,101,199,175,31,166}},111188,2,"IDCompositionMatrixTransform"},
-{{0x91636d4b,0x9ba1,0x4532,{170,247,227,52,73,148,215,136}},111203,3,"IDCompositionTranslateTransform3D"},
-{{0x2a9e9ead,0x364b,0x4b15,{167,196,161,153,127,120,179,137}},111224,6,"IDCompositionScaleTransform3D"},
-{{0xd8f5b23f,0xd429,0x4a91,{181,90,210,244,95,215,91,24}},111266,7,"IDCompositionRotateTransform3D"},
-{{0x4b3363f0,0x643b,0x41b7,{182,224,204,242,45,52,70,124}},111315,2,"IDCompositionMatrixTransform3D"},
-{{0xa7929a74,0xe6b2,0x4bd6,{139,149,64,64,17,156,163,77}},111330,2,"IDCompositionEffectGroup"},
-{{0x64ac3703,0x9d3f,0x45ec,{161,9,124,172,14,122,19,167}},111344,0,"IDCompositionClip"},
-{{0x9842ad7d,0xd9cf,0x4908,{174,215,72,181,29,165,231,194}},111344,12,"IDCompositionRectangleClip"},
-{{0x4d93059d,0x97b,0x4651,{154,96,240,242,81,22,226,243}},111428,13,"IDCompositionVisual"},
-{{0xeacdd04c,0x117e,0x4e17,{136,244,209,177,43,14,61,137}},111514,1,"IDCompositionTarget"},
-{{0xc37ea93a,0xe7aa,0x450d,{177,111,151,70,203,4,7,243}},111521,24,"IDCompositionDevice"},
-{{0xe8de1639,0x4331,0x4b26,{188,95,106,50,29,52,122,133}},111699,2,"IDCompositionVisual2"},
-{{0xe334bc12,0x3937,0x4e02,{133,235,252,244,235,48,210,200}},111709,2,"IDCompositionSurfaceFactory"},
-{{0x75f6468d,0x1b8e,0x447c,{155,198,117,254,168,11,91,37}},111731,21,"IDCompositionDevice2"},
-{{0x5f4633fe,0x1e08,0x4cb8,{140,117,206,36,51,63,86,2}},111889,3,"IDCompositionDesktopDevice"},
-{{0xa1a3c64a,0x224f,0x4a81,{151,115,79,3,168,157,60,108}},111914,2,"IDCompositionDeviceDebug"},
-{{0xfed2b808,0x5eb4,0x43a0,{174,163,53,246,82,128,249,27}},111922,4,"IDCompositionVisualDebug"},
-{{0x30c421d5,0x8cb2,0x4e9f,{177,51,55,190,39,13,74,194}},111940,1,"IDCompositionFilterEffect"},
-{{0xa08debda,0x3258,0x4fa4,{159,22,145,116,211,254,147,177}},111949,1,"IDCompositionSaturationEffect"},
-{{0x45d4d0b7,0x1bd4,0x454e,{136,148,43,250,104,68,48,51}},111956,2,"IDCompositionGaussianBlurEffect"},
-{{0x987cb06,0xf916,0x48bf,{141,53,206,118,65,120,27,217}},111968,13,"IDCompositionDevice3"},
-{{0xf31d1788,0xc397,0x4725,{135,165,106,243,71,44,39,145}},112037,6,"IGCThreadControl"},
-{{0x5513d564,0x8374,0x4cb9,{174,217,0,131,244,22,10,29}},112065,4,"IGCHostControl"},
-{{0x23d86786,0xbb5,0x4774,{143,181,227,82,42,221,98,70}},112086,6,"IDebuggerThreadControl"},
-{{0x5c2b07a5,0x1e98,0x11d3,{135,47,0,192,79,121,237,13}},112114,7,"ICorConfiguration"},
-{{0x9065597e,0xd1a1,0x4fb2,{182,186,126,31,206,35,15,97}},112155,5,"ICLRControl"},
-{{0x2ca073c,0x7079,0x4860,{136,10,194,247,164,73,201,145}},112183,5,"IHostControl"},
-{{0xcb2f6722,0xab3a,0x11d2,{156,64,0,192,79,163,10,62}},112213,22,"ICorRuntimeHost"},
-{{0x90f1a06c,0x7712,0x4762,{134,181,122,94,186,107,219,2}},112350,12,"ICLRRuntimeHost"},
-{{0xc3fcc19e,0xa970,0x11d2,{139,90,0,160,201,183,201,196}},112424,5,"IManagedObject"},
-{{0xa0cade0f,0x6d5,0x4cf4,{161,199,243,205,215,37,170,117}},112451,10,"IDirect3DDeviceManager9"},
-{{0xfc51a550,0xd5e7,0x11d9,{175,85,0,5,78,67,255,2}},112512,4,"IDirectXVideoAccelerationService"},
-{{0xfc51a551,0xd5e7,0x11d9,{175,85,0,5,78,67,255,2}},112542,8,"IDirectXVideoDecoderService"},
-{{0xf2b0810a,0xfd00,0x43c9,{145,140,223,148,226,216,239,125}},112608,10,"IDirectXVideoDecoder"},
-{{0xfc51a552,0xd5e7,0x11d9,{175,85,0,5,78,67,255,2}},112671,12,"IDirectXVideoProcessorService"},
-{{0x8c3a39f0,0x916e,0x4690,{128,79,76,128,1,53,93,37}},112767,9,"IDirectXVideoProcessor"},
-{{0xb7f916dd,0xdb3b,0x49c1,{132,215,228,94,249,158,199,38}},112827,5,"IDirectXVideoMemoryConfiguration"},
-{{0xaf86e2e0,0xb12d,0x4c6a,{156,90,215,170,101,16,30,144}},112853,6,"IInspectable"},
-{{0x35,0x0,0x0,{192,0,0,0,0,0,0,70}},112884,7,"IActivationFactory"},
-{{0x1f6a9f17,0xe70b,0x4e24,{138,228,11,44,59,167,164,174}},112922,4,"IMFVideoPositionMapper"},
-{{0xa38d9567,0x5a9c,0x4f3c,{178,147,142,180,21,178,121,186}},112947,4,"IMFVideoDeviceID"},
-{{0xa490b1e4,0xab84,0x4d31,{161,178,24,30,3,177,7,122}},112967,19,"IMFVideoDisplayControl"},
-{{0x29aff080,0x182a,0x4a5d,{175,59,68,143,58,99,70,203}},113068,10,"IMFVideoPresenter"},
-{{0x56c294d0,0x753e,0x4260,{141,97,163,216,130,11,29,84}},113123,6,"IMFDesiredSample"},
-{{0x245bf8e9,0x755,0x40f7,{136,165,174,15,24,213,94,23}},113154,4,"IMFTrackedSample"},
-{{0xa5c6c53f,0xc202,0x4aa5,{150,149,23,91,168,197,8,165}},113179,7,"IMFVideoMixerControl"},
-{{0x8459616d,0x966e,0x4930,{182,88,84,250,126,90,22,211}},113218,9,"IMFVideoMixerControl2"},
-{{0xdfdfd197,0xa9ca,0x43d8,{179,65,106,243,80,55,146,205}},113267,4,"IMFVideoRenderer"},
-{{0x83e91e85,0x82c1,0x4ea7,{128,29,133,220,80,183,80,134}},113292,5,"IEVRFilterConfig"},
-{{0xaea36028,0x796d,0x454f,{190,238,180,128,113,226,67,4}},113317,7,"IEVRFilterConfigEx"},
-{{0xfa993889,0x4383,0x415a,{169,48,221,71,42,140,246,247}},113352,4,"IMFTopologyServiceLookup"},
-{{0xfa99388a,0x4383,0x415a,{169,48,221,71,42,140,246,247}},113378,5,"IMFTopologyServiceLookupClient"},
-{{0x83a4ce40,0x7710,0x494b,{168,147,164,114,4,154,246,48}},113404,7,"IEVRTrustedVideoPlugin"},
-{{0xa714590a,0x58af,0x430a,{133,191,68,245,236,131,141,133}},113439,39,"IMFPMediaPlayer"},
-{{0x90eb3e6b,0xecbf,0x45cc,{177,218,198,254,62,167,13,87}},113660,22,"IMFPMediaItem"},
-{{0x766c8ffb,0x5fdb,0x4fea,{162,141,185,18,153,111,81,189}},113807,4,"IMFPMediaPlayerCallback"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},113829,19,"IDirectDrawVideo"},
-{{0x56a868b1,0xad4,0x11ce,{176,58,0,32,175,11,167,112}},113930,16,"IMediaControl"},
-{{0x56a868b9,0xad4,0x11ce,{176,58,0,32,175,11,167,112}},114035,10,"IAMCollection"},
-{{0x56a868b6,0xad4,0x11ce,{176,58,0,32,175,11,167,112}},114111,13,"IMediaEvent"},
-{{0x56a868c0,0xad4,0x11ce,{176,58,0,32,175,11,167,112}},114203,16,"IMediaEventEx"},
-{{0x56a868b2,0xad4,0x11ce,{176,58,0,32,175,11,167,112}},114312,18,"IMediaPosition"},
-{{0x56a868b3,0xad4,0x11ce,{176,58,0,32,175,11,167,112}},114423,11,"IBasicAudio"},
-{{0x56a868b4,0xad4,0x11ce,{176,58,0,32,175,11,167,112}},114499,46,"IVideoWindow"},
-{{0x56a868b5,0xad4,0x11ce,{176,58,0,32,175,11,167,112}},114764,39,"IBasicVideo"},
-{{0x329bb360,0xf6ea,0x11d1,{144,56,0,160,201,105,114,152}},114993,40,"IBasicVideo2"},
-{{0x56a868b8,0xad4,0x11ce,{176,58,0,32,175,11,167,112}},115228,7,"IDeferredCommand"},
-{{0x56a868b7,0xad4,0x11ce,{176,58,0,32,175,11,167,112}},115262,5,"IQueueCommand"},
-{{0x56a868ba,0xad4,0x11ce,{176,58,0,32,175,11,167,112}},115315,15,"IFilterInfo"},
-{{0x56a868bb,0xad4,0x11ce,{176,58,0,32,175,11,167,112}},115418,9,"IRegFilterInfo"},
-{{0x56a868bc,0xad4,0x11ce,{176,58,0,32,175,11,167,112}},115486,9,"IMediaTypeInfo"},
-{{0x56a868bd,0xad4,0x11ce,{176,58,0,32,175,11,167,112}},115552,20,"IPinInfo"},
-{{0xbc9bcf80,0xdcd2,0x11d2,{171,246,0,160,201,5,243,117}},115690,13,"IAMStats"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},115792,2,"ID3DInclude"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},115806,8,"IDistributorNotify"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},115845,7,"IAMVfwCompressDialogs"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},115885,19,"IAMAudioInputMixer"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},115980,12,"IAMAnalogVideoDecoder"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},116040,21,"IBPCSatelliteTuner"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},116155,9,"IAMTVAudio"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},116205,4,"IAMTVAudioNotification"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},116225,10,"IAMAnalogVideoEncoder"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},116275,4,"IAMPhysicalPinInfo"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},116296,11,"IAMExtDevice"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},116355,31,"IAMExtTransport"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},116533,8,"IAMTimecodeReader"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},116575,9,"IAMTimecodeGenerator"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},116622,7,"IAMTimecodeDisplay"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},116659,8,"IAMDevMemoryAllocator"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},116708,6,"IAMDevMemoryControl"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},116736,6,"IAMStreamSelect"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},116778,4,"IAMResourceControl"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},116799,4,"IAMClockAdjust"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},116819,6,"IDrawVideoImage"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},116849,5,"IDecimateVideoImage"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},116874,5,"IAMVideoDecimationProperties"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},116899,6,"IAMDeviceRemoval"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},116928,5,"IDVEnc"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},116961,5,"IIPDVDec"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},116986,4,"IDVRGB219"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},117006,4,"IDVSplitter"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},117026,4,"IAMAudioRendererStats"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},117048,6,"IAMGraphStreams"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},117084,6,"IAMOverlayFX"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},117114,5,"IAMOpenProgress"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},117139,6,"IMpeg2Demultiplexer"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},117178,7,"IEnumStreamIdMap"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},117216,6,"IMPEG2StreamIdMap"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},117252,4,"IRegisterServiceProvider"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},117275,4,"IGetCapabilitiesKey"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},117295,10,"IEncoderAPI"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},117365,4,"IAMDecoderCaps"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},117386,10,"IDDrawExclModeVideo"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},117453,6,"IDDrawExclModeVideoCallback"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},117494,7,"IPinConnection"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},117529,4,"IPinFlowControl"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},117550,13,"IGraphConfig"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},117654,4,"IGraphConfigCallback"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},117675,7,"IFilterChain"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},117730,6,"IVMRImagePresenter"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},117763,7,"IVMRSurfaceAllocator"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},117811,9,"IVMRSurfaceAllocatorNotify"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},117866,18,"IVMRWindowlessControl"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},117963,13,"IVMRMixerControl"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},118034,8,"IVMRMonitorConfig"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},118086,10,"IVMRFilterConfig"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},118138,7,"IVMRImageCompositor"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},118202,5,"IVMRAspectRatioControl"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},118227,10,"IVMRDeinterlaceControl"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},118284,6,"IVMRMixerBitmap"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},118320,7,"IVMRVideoStreamControl"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},118355,7,"IVMRSurface"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},118390,5,"IVMRImagePresenterConfig"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},118415,7,"IVMRImagePresenterExclModeConfig"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},118460,5,"IVPManager"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},118485,10,"IAVIFile"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},118547,14,"IAVIStream"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},118641,7,"IGetFrame"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},118682,11,"IOleUILinkContainerW"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},118751,11,"IOleUILinkContainerA"},
-{{0xfac32c80,0xcbe4,0x11ce,{131,80,68,69,83,84,0,0}},118820,24,"FolderItem"},
-{{0xe064a01,0x9d99,0x11d0,{171,229,0,170,0,100,212,112}},118973,17,"Folder"},
-{{0x744129e0,0xcbe5,0x11ce,{131,80,68,69,83,84,0,0}},119107,12,"FolderItems"},
-{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},119199,63,"ID2D1HwndRenderTarget"},
-{{0x1f8352c0,0x50b0,0x11cf,{150,12,0,128,199,244,238,133}},119673,12,"FolderItemVerbs"},
-{{0x8ec3e00,0x50b0,0x11cf,{150,12,0,128,199,244,238,133}},119765,11,"FolderItemVerb"},
-{{0x1dd9e8da,0x1c77,0x4d40,{176,207,152,254,253,255,149,18}},119844,16,"IDirect3D8"},
-{{0xbd7349f5,0x14f1,0x42e4,{156,121,151,35,128,219,64,192}},119958,11,"IDirect3DVolume8"},
-{{0x928c088b,0x76b9,0x4c6b,{165,54,165,144,133,56,118,205}},120029,5,"IDirect3DSwapChain8"},
-{{0xb96eebca,0xb326,0x4ea5,{136,47,47,245,186,224,33,221}},120061,11,"IDirect3DSurface8"},
-{{0x1b36bb7b,0x9b7,0x410a,{180,69,125,20,48,215,179,63}},120132,11,"IDirect3DResource8"},
-{{0x8aeeeac7,0x5f9,0x44d4,{181,145,0,11,13,241,203,149}},120195,14,"IDirect3DVertexBuffer8"},
-{{0xe689c9a,0x53d,0x44a0,{157,146,219,14,61,117,15,134}},120275,14,"IDirect3DIndexBuffer8"},
-{{0xb4211cfa,0x51b9,0x4a9f,{171,120,219,153,178,187,103,142}},120355,14,"IDirect3DBaseTexture8"},
-{{0x3ee5b968,0x2aca,0x4c34,{139,181,126,12,61,25,183,80}},120431,19,"IDirect3DCubeTexture8"},
-{{0xe4cdd575,0x2866,0x4f01,{177,46,126,236,225,236,147,88}},120545,19,"IDirect3DTexture8"},
-{{0x4b8aaafa,0x140f,0x42ba,{145,49,89,126,175,170,46,173}},120655,19,"IDirect3DVolumeTexture8"},
-{{0x7385e5df,0x8fe8,0x41d5,{134,182,215,180,133,71,182,207}},120765,97,"IDirect3DDevice8"},
-{{0x3bba0080,0x2421,0x11cf,{163,26,0,170,0,185,51,86}},121437,9,"IDirect3D"},
-{{0x6aae1ec1,0x662a,0x11d0,{136,157,0,170,0,187,183,106}},121499,9,"IDirect3D2"},
-{{0xbb223240,0xe72b,0x11d0,{169,180,0,170,0,192,153,62}},121567,12,"IDirect3D3"},
-{{0xf5049e77,0x4861,0x11d2,{164,7,0,160,201,6,41,168}},121661,8,"IDirect3D7"},
-{{0x4417c142,0x33ad,0x11cf,{129,111,0,0,192,32,21,110}},121713,6,"IDirect3DLight"},
-{{0x4417c144,0x33ad,0x11cf,{129,111,0,0,192,32,21,110}},121745,9,"IDirect3DMaterial"},
-{{0x93281503,0x8cf8,0x11d0,{137,171,0,160,201,5,65,41}},121793,6,"IDirect3DMaterial2"},
-{{0xca9c46f4,0xd3c5,0x11d1,{183,90,0,96,8,82,179,18}},121826,6,"IDirect3DMaterial3"},
-{{0x2cdcd9e0,0x25a0,0x11cf,{163,26,0,170,0,185,51,86}},121859,8,"IDirect3DTexture"},
-{{0x93281502,0x8cf8,0x11d0,{137,171,0,160,201,5,65,41}},121909,6,"IDirect3DTexture2"},
-{{0x4417c146,0x33ad,0x11cf,{129,111,0,0,192,32,21,110}},121945,16,"IDirect3DViewport"},
-{{0x93281500,0x8cf8,0x11d0,{137,171,0,160,201,5,65,41}},122053,18,"IDirect3DViewport2"},
-{{0xb0ab3b61,0x33d7,0x11d1,{169,129,0,192,79,215,177,116}},122171,21,"IDirect3DViewport3"},
-{{0x4417c145,0x33ad,0x11cf,{129,111,0,0,192,32,21,110}},122314,10,"IDirect3DExecuteBuffer"},
-{{0x64108800,0x957d,0x11d0,{137,171,0,160,201,5,65,41}},122373,22,"IDirect3DDevice"},
-{{0x93281501,0x8cf8,0x11d0,{137,171,0,160,201,5,65,41}},122530,33,"IDirect3DDevice2"},
-{{0xb0ab3b60,0x33d7,0x11d1,{169,129,0,192,79,215,177,116}},122746,42,"IDirect3DDevice3"},
-{{0xf5049e79,0x4861,0x11d2,{164,7,0,160,201,6,41,168}},123040,49,"IDirect3DDevice7"},
-{{0x7a503555,0x4a83,0x11d1,{165,219,0,160,201,3,103,248}},123371,8,"IDirect3DVertexBuffer"},
-{{0xf5049e7d,0x4861,0x11d2,{164,7,0,160,201,6,41,168}},123425,9,"IDirect3DVertexBuffer7"},
+{{0x30572f99,0xdac6,0x41db,{161,110,4,134,48,126,96,106}},106293,26,"IDWriteFactory1"},
+{{0xa71efdb4,0x9fdb,0x4838,{173,144,207,195,190,140,61,175}},106544,30,"IDWriteFontFace1"},
+{{0xacd16696,0x8c14,0x4f5d,{135,126,254,63,193,211,39,56}},106749,18,"IDWriteFont1"},
+{{0x94413cf4,0xa6fc,0x4248,{139,80,102,116,52,143,202,211}},106846,9,"IDWriteRenderingParams1"},
+{{0x80dad800,0xe21f,0x4e83,{150,206,191,204,229,0,219,124}},106885,19,"IDWriteTextAnalyzer1"},
+{{0x639cfad8,0xfb4,0x4b21,{165,138,6,121,32,18,0,9}},107139,9,"IDWriteTextAnalysisSource1"},
+{{0xb0d941a0,0x85e7,0x4d8b,{159,211,92,237,153,52,72,42}},107196,8,"IDWriteTextAnalysisSink1"},
+{{0x9064d822,0x80a7,0x465c,{169,134,223,101,247,139,143,235}},107252,71,"IDWriteTextLayout1"},
+{{0x791e8298,0x3ef3,0x4230,{152,128,201,189,236,196,32,100}},107698,13,"IDWriteBitmapRenderTarget1"},
+{{0xd3e0e934,0x22a0,0x427e,{170,228,125,149,116,181,157,177}},107771,14,"IDWriteTextRenderer1"},
+{{0xefa008f9,0xf7a1,0x48bf,{176,92,242,36,113,60,192,255}},107924,4,"IDWriteFontFallback"},
+{{0x5f174b49,0xd8b,0x4cfb,{139,202,241,204,233,208,108,103}},107960,36,"IDWriteTextFormat1"},
+{{0x1093c18f,0x8d5e,0x43f0,{176,100,9,23,49,27,82,94}},108143,80,"IDWriteTextLayout2"},
+{{0x553a9ff3,0x5693,0x4df7,{181,43,116,128,111,127,46,185}},108635,22,"IDWriteTextAnalyzer2"},
+{{0xfd882d06,0x8aba,0x4fb8,{184,73,139,232,183,62,20,222}},108923,6,"IDWriteFontFallbackBuilder"},
+{{0x29748ed6,0x8c9c,0x4a6a,{190,11,217,18,232,83,137,68}},108966,19,"IDWriteFont2"},
+{{0xd8b768ff,0x64bc,0x4e66,{152,43,236,142,135,246,147,247}},109067,35,"IDWriteFontFace2"},
+{{0xd31fbe17,0xf157,0x41a2,{141,36,203,119,158,5,96,232}},109308,5,"IDWriteColorGlyphRunEnumerator"},
+{{0xf9d711c3,0x9777,0x40ae,{135,232,62,90,249,191,9,72}},109333,10,"IDWriteRenderingParams2"},
+{{0x439fc60,0xca44,0x4994,{141,238,58,154,247,183,50,236}},109376,31,"IDWriteFactory2"},
+{{0xb06fe5b9,0x43ec,0x4393,{136,27,219,228,220,114,253,167}},109690,4,"IDWriteFontDownloadListener"},
+{{0xb71e6052,0x5aea,0x4fa3,{131,46,246,13,67,31,126,145}},109716,9,"IDWriteFontDownloadQueue"},
+{{0xb7924baa,0x391b,0x412a,{140,92,228,76,194,216,103,220}},109763,11,"IDWriteRenderingParams3"},
+{{0xcfee3140,0x1257,0x47ca,{139,133,49,191,207,63,45,14}},109810,8,"IDWriteStringList"},
+{{0x53585141,0xd9f8,0x4095,{131,33,215,60,246,189,17,107}},109855,13,"IDWriteFontSet"},
+{{0x1f803a76,0x6871,0x48e8,{152,127,185,117,85,28,80,242}},109957,15,"IDWriteFontResource"},
+{{0x7e9fda85,0x6c92,0x4053,{188,71,122,227,83,13,180,211}},110051,26,"IDWriteFontSet1"},
+{{0x29748ed6,0x8c9c,0x4a6a,{190,11,217,18,232,83,137,68}},110269,24,"IDWriteFont3"},
+{{0xda20d8ef,0x812a,0x4c43,{152,2,98,236,74,189,122,223}},110400,12,"IDWriteFontFamily1"},
+{{0x3ed49e77,0xa398,0x4261,{185,207,193,38,194,19,30,243}},110482,14,"IDWriteFontFamily2"},
+{{0x53585141,0xd9f8,0x4095,{131,33,215,60,246,189,17,108}},110580,9,"IDWriteFontCollection1"},
+{{0x514039c6,0x4617,0x4064,{191,139,146,234,131,229,6,224}},110639,13,"IDWriteFontCollection2"},
+{{0xa4d055a6,0xf9e3,0x4e25,{147,183,158,48,159,58,248,233}},110727,14,"IDWriteFontCollection3"},
+{{0x5e7fa7ca,0xdde3,0x424c,{137,240,159,205,111,237,88,205}},110819,17,"IDWriteFontFaceReference"},
+{{0xc081fe77,0x2fd1,0x41ac,{165,163,52,152,60,75,166,26}},110910,20,"IDWriteFontFaceReference1"},
+{{0xda20d8ef,0x812a,0x4c43,{152,2,98,236,74,189,122,222}},111018,9,"IDWriteFontList1"},
+{{0xc0763a34,0x77af,0x445a,{183,53,8,195,123,10,91,245}},111073,10,"IDWriteFontList2"},
+{{0xdc7ead19,0xe54c,0x43af,{178,218,78,43,121,186,63,127}},111135,27,"IDWriteFontSet2"},
+{{0x7c073ef2,0xa7f4,0x4045,{140,50,138,184,174,100,15,144}},111357,30,"IDWriteFontSet3"},
+{{0xeec175fc,0xbea9,0x4c86,{139,83,204,189,215,223,12,130}},111596,32,"IDWriteFontSet4"},
+{{0xd37d7598,0x9be,0x4222,{162,54,32,129,52,28,193,242}},111857,49,"IDWriteFontFace3"},
+{{0xf67e0edd,0x9e3d,0x4ecc,{140,50,65,131,37,61,254,112}},112192,38,"IDWriteTextFormat2"},
+{{0x6d3b5641,0xe550,0x430d,{168,91,183,191,72,169,52,39}},112385,43,"IDWriteTextFormat3"},
+{{0x7ddcd52,0x20e,0x4de8,{172,51,108,149,61,131,249,45}},112603,84,"IDWriteTextLayout3"},
+{{0x5a9bf42,0x223f,0x4441,{181,251,130,99,104,95,85,233}},113116,89,"IDWriteTextLayout4"},
+{{0x2397599d,0xdd0d,0x4681,{189,106,244,243,30,170,222,119}},113658,5,"IDWriteFontFallback1"},
+{{0x4556be70,0x3abd,0x4f70,{144,190,66,23,128,166,245,21}},113714,12,"IDWriteGdiInterop1"},
+{{0x2f642afe,0x9c68,0x4f40,{184,190,69,116,1,175,203,61}},113810,7,"IDWriteFontSetBuilder"},
+{{0x3ff7715f,0x3cdc,0x4dc6,{155,114,236,86,33,220,202,253}},113857,8,"IDWriteFontSetBuilder1"},
+{{0xee5ba612,0xb131,0x463c,{143,79,49,137,185,64,30,69}},113911,10,"IDWriteFontSetBuilder2"},
+{{0x9a1b41c3,0xd3bb,0x466a,{135,252,254,103,85,106,59,101}},113987,40,"IDWriteFactory3"},
+{{0x27f2a904,0x4eb8,0x441d,{150,120,5,99,245,62,62,47}},114395,53,"IDWriteFontFace4"},
+{{0x98eff3a5,0xb667,0x479a,{177,69,226,250,91,159,220,41}},114758,58,"IDWriteFontFace5"},
+{{0xc4b1fe1b,0x6e84,0x47d5,{181,76,165,151,152,27,6,173}},115149,60,"IDWriteFontFace6"},
+{{0x7c5f86da,0xc7a1,0x4f05,{184,225,85,161,121,254,90,53}},115556,6,"IDWriteColorGlyphRunEnumerator1"},
+{{0x4b0b5bd3,0x797,0x4549,{138,197,254,145,92,197,56,86}},115586,43,"IDWriteFactory4"},
+{{0xce25f8fd,0x863b,0x4d13,{150,81,193,248,141,199,63,226}},116032,5,"IDWriteAsyncResult"},
+{{0x4db3757a,0x2c72,0x4ed9,{178,182,26,186,190,26,255,156}},116055,11,"IDWriteRemoteFontFileStream"},
+{{0x68648c83,0x6ede,0x46c0,{171,70,32,8,58,136,127,222}},116120,7,"IDWriteRemoteFontFileLoader"},
+{{0xdc102f47,0xa12d,0x4b1c,{130,45,158,17,126,51,4,63}},116172,6,"IDWriteInMemoryFontFileLoader"},
+{{0x958db99a,0xbe2a,0x4f09,{175,125,101,24,152,3,209,211}},116215,48,"IDWriteFactory5"},
+{{0xf3744d80,0x21f7,0x42eb,{179,93,153,91,199,47,194,35}},116700,55,"IDWriteFactory6"},
+{{0x35d0e0b3,0x9076,0x4d2e,{160,22,169,27,86,138,6,180}},117260,57,"IDWriteFactory7"},
+{{0x2cd90691,0x12e2,0x11dc,{159,237,0,17,67,160,85,249}},117837,5,"ID2D1Resource"},
+{{0x2cd906a8,0x12e2,0x11dc,{159,237,0,17,67,160,85,249}},117861,10,"ID2D1Brush"},
+{{0x65019f75,0x8da2,0x497c,{179,44,223,163,78,72,237,230}},117906,6,"ID2D1Image"},
+{{0xa2296057,0xea42,0x4099,{152,59,83,159,182,80,84,38}},117932,14,"ID2D1Bitmap"},
+{{0x2cd906aa,0x12e2,0x11dc,{159,237,0,17,67,160,85,249}},118003,19,"ID2D1BitmapBrush"},
+{{0x2cd90694,0x12e2,0x11dc,{159,237,0,17,67,160,85,249}},118091,59,"ID2D1RenderTarget"},
+{{0x2cd906a1,0x12e2,0x11dc,{159,237,0,17,67,160,85,249}},118550,19,"ID2D1Geometry"},
+{{0x2cd90695,0x12e2,0x11dc,{159,237,0,17,67,160,85,249}},118700,61,"ID2D1BitmapRenderTarget"},
+{{0x1c51bc64,0xde61,0x46fd,{152,153,99,165,216,240,57,80}},119168,61,"ID2D1DCRenderTarget"},
+{{0x28506e39,0xebf6,0x46a1,{187,71,253,133,86,90,185,87}},119635,10,"ID2D1DrawingStateBlock"},
+{{0x2cd9069e,0x12e2,0x11dc,{159,237,0,17,67,160,85,249}},119685,11,"ID2D1SimplifiedGeometrySink"},
+{{0x2cd906a4,0x12e2,0x11dc,{159,237,0,17,67,160,85,249}},119739,21,"ID2D1EllipseGeometry"},
+{{0x6152247,0x6f50,0x465a,{146,69,17,139,253,59,96,7}},119896,18,"ID2D1Factory"},
+{{0xe0db51c3,0x6f77,0x4bae,{179,213,228,117,9,179,88,56}},120039,6,"ID2D1GdiInteropRenderTarget"},
+{{0x2cd906a6,0x12e2,0x11dc,{159,237,0,17,67,160,85,249}},120067,23,"ID2D1GeometryGroup"},
+{{0x2cd9069f,0x12e2,0x11dc,{159,237,0,17,67,160,85,249}},120235,17,"ID2D1GeometrySink"},
+{{0x2cd906a7,0x12e2,0x11dc,{159,237,0,17,67,160,85,249}},120317,10,"ID2D1GradientStopCollection"},
+{{0x2cd9069b,0x12e2,0x11dc,{159,237,0,17,67,160,85,249}},120361,7,"ID2D1Layer"},
+{{0x2cd906ab,0x12e2,0x11dc,{159,237,0,17,67,160,85,249}},120391,16,"ID2D1LinearGradientBrush"},
+{{0x2cd906c2,0x12e2,0x11dc,{159,237,0,17,67,160,85,249}},120463,7,"ID2D1Mesh"},
+{{0x2cd906a5,0x12e2,0x11dc,{159,237,0,17,67,160,85,249}},120496,24,"ID2D1PathGeometry"},
+{{0x2cd906ac,0x12e2,0x11dc,{159,237,0,17,67,160,85,249}},120672,20,"ID2D1RadialGradientBrush"},
+{{0x2cd906a2,0x12e2,0x11dc,{159,237,0,17,67,160,85,249}},120762,21,"ID2D1RectangleGeometry"},
+{{0x2cd906a3,0x12e2,0x11dc,{159,237,0,17,67,160,85,249}},120919,21,"ID2D1RoundedRectangleGeometry"},
+{{0x2cd906a9,0x12e2,0x11dc,{159,237,0,17,67,160,85,249}},121076,13,"ID2D1SolidColorBrush"},
+{{0x2cd9069d,0x12e2,0x11dc,{159,237,0,17,67,160,85,249}},121132,15,"ID2D1StrokeStyle"},
+{{0x2cd906c1,0x12e2,0x11dc,{159,237,0,17,67,160,85,249}},121196,6,"ID2D1TessellationSink"},
+{{0x2cd906bb,0x12e2,0x11dc,{159,237,0,17,67,160,85,249}},121223,22,"ID2D1TransformedGeometry"},
+{{0xa898a84c,0x3873,0x4588,{176,139,235,191,151,141,240,65}},121387,20,"ID2D1Bitmap1"},
+{{0xe8f7fe7a,0x191c,0x466d,{173,149,151,86,120,189,169,152}},121488,95,"ID2D1DeviceContext"},
+{{0x47dd575d,0xac05,0x4cdd,{128,73,155,2,205,22,244,76}},122235,11,"ID2D1Device"},
+{{0xbb12d362,0xdaee,0x4b9a,{170,29,20,186,64,28,250,31}},122293,29,"ID2D1Factory1"},
+{{0x31e6e7bc,0xe0ff,0x4d46,{140,100,160,168,196,28,21,211}},122517,7,"ID2D1Multithread"},
+{{0xcbfd91d9,0x51b2,0x45e4,{179,222,209,156,207,184,99,197}},122546,9,"IDCompositionAnimation"},
+{{0xbb8a4953,0x2c99,0x4f5a,{150,245,72,25,2,127,163,172}},122600,5,"IDCompositionSurface"},
+{{0xae471c51,0x5f53,0x4a24,{141,62,208,195,156,48,179,240}},122629,2,"IDCompositionVirtualSurface"},
+{{0xec81b08f,0xbfcb,0x4e8d,{177,147,169,21,88,121,153,232}},122641,0,"IDCompositionEffect"},
+{{0x71185722,0x246b,0x41f2,{170,209,4,67,247,244,191,194}},122641,0,"IDCompositionTransform3D"},
+{{0xfd55faa7,0x37e0,0x4c20,{149,210,155,228,91,195,63,85}},122641,0,"IDCompositionTransform"},
+{{0x6791122,0xc6f0,0x417d,{131,35,38,158,152,127,89,84}},122641,2,"IDCompositionTranslateTransform"},
+{{0x71fde914,0x40ef,0x45ef,{189,81,104,176,55,195,57,249}},122655,4,"IDCompositionScaleTransform"},
+{{0x641ed83c,0xae96,0x46c5,{144,220,50,119,76,197,198,213}},122683,3,"IDCompositionRotateTransform"},
+{{0xe57aa735,0xdcdb,0x4c72,{156,97,5,145,245,136,137,238}},122704,4,"IDCompositionSkewTransform"},
+{{0x16cdff07,0xc503,0x419c,{131,242,9,101,199,175,31,166}},122732,2,"IDCompositionMatrixTransform"},
+{{0x91636d4b,0x9ba1,0x4532,{170,247,227,52,73,148,215,136}},122747,3,"IDCompositionTranslateTransform3D"},
+{{0x2a9e9ead,0x364b,0x4b15,{167,196,161,153,127,120,179,137}},122768,6,"IDCompositionScaleTransform3D"},
+{{0xd8f5b23f,0xd429,0x4a91,{181,90,210,244,95,215,91,24}},122810,7,"IDCompositionRotateTransform3D"},
+{{0x4b3363f0,0x643b,0x41b7,{182,224,204,242,45,52,70,124}},122859,2,"IDCompositionMatrixTransform3D"},
+{{0xa7929a74,0xe6b2,0x4bd6,{139,149,64,64,17,156,163,77}},122874,2,"IDCompositionEffectGroup"},
+{{0x64ac3703,0x9d3f,0x45ec,{161,9,124,172,14,122,19,167}},122888,0,"IDCompositionClip"},
+{{0x9842ad7d,0xd9cf,0x4908,{174,215,72,181,29,165,231,194}},122888,12,"IDCompositionRectangleClip"},
+{{0x4d93059d,0x97b,0x4651,{154,96,240,242,81,22,226,243}},122972,13,"IDCompositionVisual"},
+{{0xeacdd04c,0x117e,0x4e17,{136,244,209,177,43,14,61,137}},123058,1,"IDCompositionTarget"},
+{{0xc37ea93a,0xe7aa,0x450d,{177,111,151,70,203,4,7,243}},123065,24,"IDCompositionDevice"},
+{{0xe8de1639,0x4331,0x4b26,{188,95,106,50,29,52,122,133}},123243,2,"IDCompositionVisual2"},
+{{0xe334bc12,0x3937,0x4e02,{133,235,252,244,235,48,210,200}},123253,2,"IDCompositionSurfaceFactory"},
+{{0x75f6468d,0x1b8e,0x447c,{155,198,117,254,168,11,91,37}},123275,21,"IDCompositionDevice2"},
+{{0x5f4633fe,0x1e08,0x4cb8,{140,117,206,36,51,63,86,2}},123433,3,"IDCompositionDesktopDevice"},
+{{0xa1a3c64a,0x224f,0x4a81,{151,115,79,3,168,157,60,108}},123458,2,"IDCompositionDeviceDebug"},
+{{0xfed2b808,0x5eb4,0x43a0,{174,163,53,246,82,128,249,27}},123466,4,"IDCompositionVisualDebug"},
+{{0x30c421d5,0x8cb2,0x4e9f,{177,51,55,190,39,13,74,194}},123484,1,"IDCompositionFilterEffect"},
+{{0xa08debda,0x3258,0x4fa4,{159,22,145,116,211,254,147,177}},123493,1,"IDCompositionSaturationEffect"},
+{{0x45d4d0b7,0x1bd4,0x454e,{136,148,43,250,104,68,48,51}},123500,2,"IDCompositionGaussianBlurEffect"},
+{{0x987cb06,0xf916,0x48bf,{141,53,206,118,65,120,27,217}},123512,13,"IDCompositionDevice3"},
+{{0xf31d1788,0xc397,0x4725,{135,165,106,243,71,44,39,145}},123581,6,"IGCThreadControl"},
+{{0x5513d564,0x8374,0x4cb9,{174,217,0,131,244,22,10,29}},123609,4,"IGCHostControl"},
+{{0x23d86786,0xbb5,0x4774,{143,181,227,82,42,221,98,70}},123630,6,"IDebuggerThreadControl"},
+{{0x5c2b07a5,0x1e98,0x11d3,{135,47,0,192,79,121,237,13}},123658,7,"ICorConfiguration"},
+{{0x9065597e,0xd1a1,0x4fb2,{182,186,126,31,206,35,15,97}},123699,5,"ICLRControl"},
+{{0x2ca073c,0x7079,0x4860,{136,10,194,247,164,73,201,145}},123727,5,"IHostControl"},
+{{0xcb2f6722,0xab3a,0x11d2,{156,64,0,192,79,163,10,62}},123757,22,"ICorRuntimeHost"},
+{{0x90f1a06c,0x7712,0x4762,{134,181,122,94,186,107,219,2}},123894,12,"ICLRRuntimeHost"},
+{{0xc3fcc19e,0xa970,0x11d2,{139,90,0,160,201,183,201,196}},123968,5,"IManagedObject"},
+{{0xa0cade0f,0x6d5,0x4cf4,{161,199,243,205,215,37,170,117}},123995,10,"IDirect3DDeviceManager9"},
+{{0xfc51a550,0xd5e7,0x11d9,{175,85,0,5,78,67,255,2}},124056,4,"IDirectXVideoAccelerationService"},
+{{0xfc51a551,0xd5e7,0x11d9,{175,85,0,5,78,67,255,2}},124086,8,"IDirectXVideoDecoderService"},
+{{0xf2b0810a,0xfd00,0x43c9,{145,140,223,148,226,216,239,125}},124152,10,"IDirectXVideoDecoder"},
+{{0xfc51a552,0xd5e7,0x11d9,{175,85,0,5,78,67,255,2}},124215,12,"IDirectXVideoProcessorService"},
+{{0x8c3a39f0,0x916e,0x4690,{128,79,76,128,1,53,93,37}},124311,9,"IDirectXVideoProcessor"},
+{{0xb7f916dd,0xdb3b,0x49c1,{132,215,228,94,249,158,199,38}},124371,5,"IDirectXVideoMemoryConfiguration"},
+{{0xaf86e2e0,0xb12d,0x4c6a,{156,90,215,170,101,16,30,144}},124397,6,"IInspectable"},
+{{0x35,0x0,0x0,{192,0,0,0,0,0,0,70}},124428,7,"IActivationFactory"},
+{{0x1f6a9f17,0xe70b,0x4e24,{138,228,11,44,59,167,164,174}},124466,4,"IMFVideoPositionMapper"},
+{{0xa38d9567,0x5a9c,0x4f3c,{178,147,142,180,21,178,121,186}},124491,4,"IMFVideoDeviceID"},
+{{0xa490b1e4,0xab84,0x4d31,{161,178,24,30,3,177,7,122}},124511,19,"IMFVideoDisplayControl"},
+{{0x29aff080,0x182a,0x4a5d,{175,59,68,143,58,99,70,203}},124612,10,"IMFVideoPresenter"},
+{{0x56c294d0,0x753e,0x4260,{141,97,163,216,130,11,29,84}},124667,6,"IMFDesiredSample"},
+{{0x245bf8e9,0x755,0x40f7,{136,165,174,15,24,213,94,23}},124698,4,"IMFTrackedSample"},
+{{0xa5c6c53f,0xc202,0x4aa5,{150,149,23,91,168,197,8,165}},124723,7,"IMFVideoMixerControl"},
+{{0x8459616d,0x966e,0x4930,{182,88,84,250,126,90,22,211}},124762,9,"IMFVideoMixerControl2"},
+{{0xdfdfd197,0xa9ca,0x43d8,{179,65,106,243,80,55,146,205}},124811,4,"IMFVideoRenderer"},
+{{0x83e91e85,0x82c1,0x4ea7,{128,29,133,220,80,183,80,134}},124836,5,"IEVRFilterConfig"},
+{{0xaea36028,0x796d,0x454f,{190,238,180,128,113,226,67,4}},124861,7,"IEVRFilterConfigEx"},
+{{0xfa993889,0x4383,0x415a,{169,48,221,71,42,140,246,247}},124896,4,"IMFTopologyServiceLookup"},
+{{0xfa99388a,0x4383,0x415a,{169,48,221,71,42,140,246,247}},124922,5,"IMFTopologyServiceLookupClient"},
+{{0x83a4ce40,0x7710,0x494b,{168,147,164,114,4,154,246,48}},124948,7,"IEVRTrustedVideoPlugin"},
+{{0xa714590a,0x58af,0x430a,{133,191,68,245,236,131,141,133}},124983,39,"IMFPMediaPlayer"},
+{{0x90eb3e6b,0xecbf,0x45cc,{177,218,198,254,62,167,13,87}},125204,22,"IMFPMediaItem"},
+{{0x766c8ffb,0x5fdb,0x4fea,{162,141,185,18,153,111,81,189}},125351,4,"IMFPMediaPlayerCallback"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},125373,19,"IDirectDrawVideo"},
+{{0x56a868b1,0xad4,0x11ce,{176,58,0,32,175,11,167,112}},125474,16,"IMediaControl"},
+{{0x56a868b9,0xad4,0x11ce,{176,58,0,32,175,11,167,112}},125579,10,"IAMCollection"},
+{{0x56a868b6,0xad4,0x11ce,{176,58,0,32,175,11,167,112}},125655,13,"IMediaEvent"},
+{{0x56a868c0,0xad4,0x11ce,{176,58,0,32,175,11,167,112}},125747,16,"IMediaEventEx"},
+{{0x56a868b2,0xad4,0x11ce,{176,58,0,32,175,11,167,112}},125856,18,"IMediaPosition"},
+{{0x56a868b3,0xad4,0x11ce,{176,58,0,32,175,11,167,112}},125967,11,"IBasicAudio"},
+{{0x56a868b4,0xad4,0x11ce,{176,58,0,32,175,11,167,112}},126043,46,"IVideoWindow"},
+{{0x56a868b5,0xad4,0x11ce,{176,58,0,32,175,11,167,112}},126308,39,"IBasicVideo"},
+{{0x329bb360,0xf6ea,0x11d1,{144,56,0,160,201,105,114,152}},126537,40,"IBasicVideo2"},
+{{0x56a868b8,0xad4,0x11ce,{176,58,0,32,175,11,167,112}},126772,7,"IDeferredCommand"},
+{{0x56a868b7,0xad4,0x11ce,{176,58,0,32,175,11,167,112}},126806,5,"IQueueCommand"},
+{{0x56a868ba,0xad4,0x11ce,{176,58,0,32,175,11,167,112}},126859,15,"IFilterInfo"},
+{{0x56a868bb,0xad4,0x11ce,{176,58,0,32,175,11,167,112}},126962,9,"IRegFilterInfo"},
+{{0x56a868bc,0xad4,0x11ce,{176,58,0,32,175,11,167,112}},127030,9,"IMediaTypeInfo"},
+{{0x56a868bd,0xad4,0x11ce,{176,58,0,32,175,11,167,112}},127096,20,"IPinInfo"},
+{{0xbc9bcf80,0xdcd2,0x11d2,{171,246,0,160,201,5,243,117}},127234,13,"IAMStats"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},127336,2,"ID3DInclude"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},127350,8,"IDistributorNotify"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},127389,7,"IAMVfwCompressDialogs"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},127429,19,"IAMAudioInputMixer"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},127524,12,"IAMAnalogVideoDecoder"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},127584,21,"IBPCSatelliteTuner"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},127699,9,"IAMTVAudio"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},127749,4,"IAMTVAudioNotification"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},127769,10,"IAMAnalogVideoEncoder"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},127819,4,"IAMPhysicalPinInfo"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},127840,11,"IAMExtDevice"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},127899,31,"IAMExtTransport"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},128077,8,"IAMTimecodeReader"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},128119,9,"IAMTimecodeGenerator"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},128166,7,"IAMTimecodeDisplay"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},128203,8,"IAMDevMemoryAllocator"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},128252,6,"IAMDevMemoryControl"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},128280,6,"IAMStreamSelect"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},128322,4,"IAMResourceControl"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},128343,4,"IAMClockAdjust"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},128363,6,"IDrawVideoImage"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},128393,5,"IDecimateVideoImage"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},128418,5,"IAMVideoDecimationProperties"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},128443,6,"IAMDeviceRemoval"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},128472,5,"IDVEnc"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},128505,5,"IIPDVDec"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},128530,4,"IDVRGB219"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},128550,4,"IDVSplitter"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},128570,4,"IAMAudioRendererStats"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},128592,6,"IAMGraphStreams"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},128628,6,"IAMOverlayFX"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},128658,5,"IAMOpenProgress"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},128683,6,"IMpeg2Demultiplexer"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},128722,7,"IEnumStreamIdMap"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},128760,6,"IMPEG2StreamIdMap"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},128796,4,"IRegisterServiceProvider"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},128819,4,"IGetCapabilitiesKey"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},128839,10,"IEncoderAPI"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},128909,4,"IAMDecoderCaps"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},128930,10,"IDDrawExclModeVideo"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},128997,6,"IDDrawExclModeVideoCallback"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},129038,7,"IPinConnection"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},129073,4,"IPinFlowControl"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},129094,13,"IGraphConfig"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},129198,4,"IGraphConfigCallback"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},129219,7,"IFilterChain"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},129274,6,"IVMRImagePresenter"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},129307,7,"IVMRSurfaceAllocator"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},129355,9,"IVMRSurfaceAllocatorNotify"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},129410,18,"IVMRWindowlessControl"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},129507,13,"IVMRMixerControl"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},129578,8,"IVMRMonitorConfig"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},129630,10,"IVMRFilterConfig"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},129682,7,"IVMRImageCompositor"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},129746,5,"IVMRAspectRatioControl"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},129771,10,"IVMRDeinterlaceControl"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},129828,6,"IVMRMixerBitmap"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},129864,7,"IVMRVideoStreamControl"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},129899,7,"IVMRSurface"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},129934,5,"IVMRImagePresenterConfig"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},129959,7,"IVMRImagePresenterExclModeConfig"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},130004,5,"IVPManager"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},130029,10,"IAVIFile"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},130091,14,"IAVIStream"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},130185,7,"IGetFrame"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},130226,11,"IOleUILinkContainerW"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},130295,11,"IOleUILinkContainerA"},
+{{0xfac32c80,0xcbe4,0x11ce,{131,80,68,69,83,84,0,0}},130364,24,"FolderItem"},
+{{0xe064a01,0x9d99,0x11d0,{171,229,0,170,0,100,212,112}},130517,17,"Folder"},
+{{0x744129e0,0xcbe5,0x11ce,{131,80,68,69,83,84,0,0}},130651,12,"FolderItems"},
+{{0x0,0x0,0x0,{0,0,0,0,0,0,0,0}},130743,63,"ID2D1HwndRenderTarget"},
+{{0x1f8352c0,0x50b0,0x11cf,{150,12,0,128,199,244,238,133}},131217,12,"FolderItemVerbs"},
+{{0x8ec3e00,0x50b0,0x11cf,{150,12,0,128,199,244,238,133}},131309,11,"FolderItemVerb"},
+{{0x1dd9e8da,0x1c77,0x4d40,{176,207,152,254,253,255,149,18}},131388,16,"IDirect3D8"},
+{{0xbd7349f5,0x14f1,0x42e4,{156,121,151,35,128,219,64,192}},131502,11,"IDirect3DVolume8"},
+{{0x928c088b,0x76b9,0x4c6b,{165,54,165,144,133,56,118,205}},131573,5,"IDirect3DSwapChain8"},
+{{0xb96eebca,0xb326,0x4ea5,{136,47,47,245,186,224,33,221}},131605,11,"IDirect3DSurface8"},
+{{0x1b36bb7b,0x9b7,0x410a,{180,69,125,20,48,215,179,63}},131676,11,"IDirect3DResource8"},
+{{0x8aeeeac7,0x5f9,0x44d4,{181,145,0,11,13,241,203,149}},131739,14,"IDirect3DVertexBuffer8"},
+{{0xe689c9a,0x53d,0x44a0,{157,146,219,14,61,117,15,134}},131819,14,"IDirect3DIndexBuffer8"},
+{{0xb4211cfa,0x51b9,0x4a9f,{171,120,219,153,178,187,103,142}},131899,14,"IDirect3DBaseTexture8"},
+{{0x3ee5b968,0x2aca,0x4c34,{139,181,126,12,61,25,183,80}},131975,19,"IDirect3DCubeTexture8"},
+{{0xe4cdd575,0x2866,0x4f01,{177,46,126,236,225,236,147,88}},132089,19,"IDirect3DTexture8"},
+{{0x4b8aaafa,0x140f,0x42ba,{145,49,89,126,175,170,46,173}},132199,19,"IDirect3DVolumeTexture8"},
+{{0x7385e5df,0x8fe8,0x41d5,{134,182,215,180,133,71,182,207}},132309,97,"IDirect3DDevice8"},
+{{0x3bba0080,0x2421,0x11cf,{163,26,0,170,0,185,51,86}},132981,9,"IDirect3D"},
+{{0x6aae1ec1,0x662a,0x11d0,{136,157,0,170,0,187,183,106}},133043,9,"IDirect3D2"},
+{{0xbb223240,0xe72b,0x11d0,{169,180,0,170,0,192,153,62}},133111,12,"IDirect3D3"},
+{{0xf5049e77,0x4861,0x11d2,{164,7,0,160,201,6,41,168}},133205,8,"IDirect3D7"},
+{{0x4417c142,0x33ad,0x11cf,{129,111,0,0,192,32,21,110}},133257,6,"IDirect3DLight"},
+{{0x4417c144,0x33ad,0x11cf,{129,111,0,0,192,32,21,110}},133289,9,"IDirect3DMaterial"},
+{{0x93281503,0x8cf8,0x11d0,{137,171,0,160,201,5,65,41}},133337,6,"IDirect3DMaterial2"},
+{{0xca9c46f4,0xd3c5,0x11d1,{183,90,0,96,8,82,179,18}},133370,6,"IDirect3DMaterial3"},
+{{0x2cdcd9e0,0x25a0,0x11cf,{163,26,0,170,0,185,51,86}},133403,8,"IDirect3DTexture"},
+{{0x93281502,0x8cf8,0x11d0,{137,171,0,160,201,5,65,41}},133453,6,"IDirect3DTexture2"},
+{{0x4417c146,0x33ad,0x11cf,{129,111,0,0,192,32,21,110}},133489,16,"IDirect3DViewport"},
+{{0x93281500,0x8cf8,0x11d0,{137,171,0,160,201,5,65,41}},133597,18,"IDirect3DViewport2"},
+{{0xb0ab3b61,0x33d7,0x11d1,{169,129,0,192,79,215,177,116}},133715,21,"IDirect3DViewport3"},
+{{0x4417c145,0x33ad,0x11cf,{129,111,0,0,192,32,21,110}},133858,10,"IDirect3DExecuteBuffer"},
+{{0x64108800,0x957d,0x11d0,{137,171,0,160,201,5,65,41}},133917,22,"IDirect3DDevice"},
+{{0x93281501,0x8cf8,0x11d0,{137,171,0,160,201,5,65,41}},134074,33,"IDirect3DDevice2"},
+{{0xb0ab3b60,0x33d7,0x11d1,{169,129,0,192,79,215,177,116}},134290,42,"IDirect3DDevice3"},
+{{0xf5049e79,0x4861,0x11d2,{164,7,0,160,201,6,41,168}},134584,49,"IDirect3DDevice7"},
+{{0x7a503555,0x4a83,0x11d1,{165,219,0,160,201,3,103,248}},134915,8,"IDirect3DVertexBuffer"},
+{{0xf5049e7d,0x4861,0x11d2,{164,7,0,160,201,6,41,168}},134969,9,"IDirect3DVertexBuffer7"},
 };
-const u32 wow_iface_count = 1440;
-const u32 wow_layout_count = 485;
+const u32 wow_iface_count = 1503;
+const u32 wow_layout_count = 486;

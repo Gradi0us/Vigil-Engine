@@ -421,7 +421,12 @@ LONGPTR(GetWindowLongA, 2) LONGPTR(GetWindowLongW, 2) LONGPTR(SetWindowLongA, 3)
 LONGPTR(GetClassLongA, 2) LONGPTR(GetClassLongW, 2) LONGPTR(SetClassLongA, 3) LONGPTR(SetClassLongW, 3)
 
 // Thông điệp gửi tới điều khiển: lParam có thể là struct có con trỏ
-static bool send(Cpu *c, const char *name, u32 *a, int at, u64 *out) { // at: chỗ của số thông điệp trong a
+// at: chỗ của số thông điệp trong a. proc: tên thủ tục của engine sẽ nhận, NULL nếu người nhận là mã 32 bit: khi đó struct cứ để nguyên,
+// lớp con của chương trình đọc đúng bố cục của nó rồi mới tới CallWindowProc.
+static bool send(Cpu *c, const char *name, u32 *a, int at, const char *proc, u64 *out) {
+    if ((!proc && a[at] != 0x4a) || a[at] == 0x220) return false; // WM_MDICREATE: MDIClient tự đọc bản 32 bit, vì con còn nhận lại chính con trỏ đó
+    if (!proc) proc = "";
+    if (wow_ptr64(a[at + 2]) != (u64)(i64)(i32)a[at + 2]) return false; // bản mượn của một struct trong engine
     int m = a[at + 2] >> 16 ? wow_message_layout(a[at], a[at + 1], 0) : -1; u8 t[512] = { 0 };
     u32 msg = a[at];
     if (msg == 0x1104 && a[at + 2] >> 16) { // TVM_GETITEMRECT: bốn byte đầu của RECT là HTREEITEM, trong engine là tám
@@ -430,19 +435,26 @@ static bool send(Cpu *c, const char *name, u32 *a, int at, u64 *out) { // at: ch
         if ((u32)*out) memcpy(PTR(void, a[at + 2]), r, 16);
         return true;
     }
-    if (at == 1 && a[3] >> 16 && a[2] && a[2] <= 4096 && (msg == 0x414 || msg == 0x444) && wow_named[WL_TBBUTTON] >= 0) { // TB_ADDBUTTONS: mảng TBBUTTON
-        const WowLayout *l = &wow_layouts[wow_named[WL_TBBUTTON]]; char cls[32] = { 0 }; wow_engine(c, "user32", "GetClassNameA", 3, (u64[]){ wow_ptr64(a[0]), (u64)cls, 32 });
-        if (!strcasecmp(cls, "ToolbarWindow32")) {
-            u8 *v = calloc(a[2], l->size64);
+    if (a[at + 2] >> 16 && a[at + 1] && a[at + 1] <= 4096 && (msg == 0x414 || msg == 0x444) && wow_named[WL_TBBUTTON] >= 0) { // TB_ADDBUTTONS: mảng TBBUTTON
+        const WowLayout *l = &wow_layouts[wow_named[WL_TBBUTTON]];
+        if (!strcmp(proc, "vg_toolbar")) {
+            u8 *v = calloc(a[at + 1], l->size64);
             if (!v) RET(0);
-            for (u32 k = 0; k < a[2]; k++) wow_conv(l, v + (size_t)k * l->size64, PTR(void, a[3] + k * l->size32), true);
-            *out = wow_engine(c, "user32", name, 4, (u64[]){ wow_ptr64(a[0]), msg, a[2], (u64)v }); free(v);
+            for (u32 k = 0; k < a[at + 1]; k++) wow_conv(l, v + (size_t)k * l->size64, PTR(void, a[at + 2] + k * l->size32), true);
+            u64 q[5] = { wow_ptr64(a[0]), a[1] }; q[at] = msg; q[at + 1] = a[at + 1]; q[at + 2] = (u64)v;
+            *out = wow_engine(c, "user32", name, at + 3, q); free(v);
             return true;
         }
     }
-    if (m < 0 && at == 1 && a[3] >> 16 && ((msg >= 0x404 && msg <= 0x40e) || (msg >= 0x432 && msg <= 0x43a))) { // số này mỗi loại điều khiển hiểu một kiểu
-        char cls[32] = { 0 }; wow_engine(c, "user32", "GetClassNameA", 3, (u64[]){ wow_ptr64(a[0]), (u64)cls, 32 });
-        if (!strcasecmp(cls, "tooltips_class32") && msg != 0x407 && msg != 0x40a && msg != 0x437) m = WL_TOOLINFO;
+    if (!strcmp(proc, "vg_toolbar") && (msg == 0x415 || msg == 0x443 || msg == 0x417)) m = WL_TBBUTTON; // chèn, đọc một nút
+    if ((!strcmp(proc, "vg_toolbar") && msg == 0x413) || (!strcmp(proc, "vg_edit") && msg == 0x44b)) { // TBADDBITMAP { inst, số }, TEXTRANGE { đầu, cuối, bộ đệm }
+        const u32 *p = PTR(u32, a[at + 2]); u64 b[2] = { wow_ptr64(p[0]), wow_ptr64(p[1]) }, q[5] = { wow_ptr64(a[0]), a[1] };
+        if (msg == 0x44b) memcpy(b, p, 8), b[1] = wow_ptr64(p[2]);
+        q[at] = msg; q[at + 1] = a[at + 1]; q[at + 2] = (u64)b;
+        RET(wow_engine(c, "user32", name, at + 3, q));
+    }
+    if (m < 0 && a[at + 2] >> 16 && ((msg >= 0x404 && msg <= 0x40e) || (msg >= 0x432 && msg <= 0x43a))) { // số này mỗi loại điều khiển hiểu một kiểu
+        if (!strcmp(proc, "vg_tooltip") && msg != 0x407 && msg != 0x40a && msg != 0x437) m = WL_TOOLINFO;
     }
     if (m < 0 || wow_named[m] < 0 || m == WL_NMHDR) return false;
     const WowLayout *l = &wow_layouts[wow_named[m]]; u64 v[5] = { wow_ptr64(a[0]), a[1], a[2], 0, 0 };
@@ -453,10 +465,14 @@ static bool send(Cpu *c, const char *name, u32 *a, int at, u64 *out) { // at: ch
     wow_conv(l, t, PTR(void, a[at + 2]), false);
     RET(wow_ptr32(r));
 }
-S(SendMessageA) { return send(c, "SendMessageA", a, 1, out); }
-S(SendMessageW) { return send(c, "SendMessageW", a, 1, out); }
-S(SendDlgItemMessageA) { return send(c, "SendDlgItemMessageA", a, 2, out); }
-S(SendDlgItemMessageW) { return send(c, "SendDlgItemMessageW", a, 2, out); }
+static const char *proc_of(Cpu *c, u64 hwnd) { return wow_stub_name(wow_engine(c, "user32", "GetWindowLongPtrW", 2, (u64[]){ hwnd, (u64)-4 })); }
+static const char *item_proc(Cpu *c, u32 *a) { return proc_of(c, wow_engine(c, "user32", "GetDlgItem", 2, (u64[]){ wow_ptr64(a[0]), a[1] })); }
+S(SendMessageA) { return a[3] >> 16 && send(c, "SendMessageA", a, 1, proc_of(c, wow_ptr64(a[0])), out); }
+S(SendMessageW) { return a[3] >> 16 && send(c, "SendMessageW", a, 1, proc_of(c, wow_ptr64(a[0])), out); }
+S(SendDlgItemMessageA) { return a[4] >> 16 && send(c, "SendDlgItemMessageA", a, 2, item_proc(c, a), out); }
+S(SendDlgItemMessageW) { return a[4] >> 16 && send(c, "SendDlgItemMessageW", a, 2, item_proc(c, a), out); }
+S(CallWindowProcA) { return a[4] >> 16 && send(c, "CallWindowProcA", a, 2, wow_stub_name(a[0]), out); }
+S(CallWindowProcW) { return a[4] >> 16 && send(c, "CallWindowProcW", a, 2, wow_stub_name(a[0]), out); }
 S(SendInput) { // INPUT: 28 byte ở đây, 40 byte trong engine
     u32 n = a[0] > 1024 ? 1024 : a[0]; u64 t[1024 / 8 * 5];
     if (a[2] != 28 || !a[1]) { set_err(c, 87); RET(0); }
@@ -486,7 +502,8 @@ S(GetRawInputData) { // RAWINPUTHEADER: 16 byte ở đây, 24 byte trong engine
 
 static bool set_hook(Cpu *c, const char *name, u32 *a, u64 *out) {
     u32 k = a[0] + 1;
-    if (k < 16 && wow_hooks[k]) wow_cb_note(a[1], (u32)wow_hooks[k] - 1);
+    if (k == 6) wow_cb_note(a[1], WOW_CBT);
+    else if (k < 16 && wow_hooks[k]) wow_cb_note(a[1], (u32)wow_hooks[k] - 1);
     RET(wow_ptr32(wow_engine(c, "user32", name, 4, (u64[]){ (u64)(i64)(i32)a[0], a[1], wow_ptr64(a[2]), a[3] })));
 }
 S(SetWindowsHookExA) { return set_hook(c, "SetWindowsHookExA", a, out); }
@@ -526,9 +543,17 @@ S(FormatMessageW) { RET(nt_format_message(c, true, a)); }
 S(RegisterWaitForSingleObject) {
     RET(nt_register_wait(c, PTR(void,a[0]), wow_ptr64(a[1]), a[2], wow_ptr64(a[3]), a[4], a[5], wow_ptr32));
 }
+// HSTRING_HEADER 20 byte nằm trong vùng của người gọi và chính nó là HSTRING
+S(WindowsCreateStringReference) {
+    u32 *h = PTR(u32, a[2]), n = a[1];
+    if (!h || !a[3] || (!a[0] && n) || (n && PTR(u16, a[0])[n])) RET(0x80070057u);
+    h[0] = 1; h[1] = n; h[2] = h[3] = 0; h[4] = a[0];
+    *PTR(u32, a[3]) = n ? a[2] : 0;
+    RET(0);
+}
 const WowSpecial wow_specials[] = {
 #define A(n, b) { #n, b, s_##n },
-    A(RegisterWaitForSingleObject,24)
+    A(RegisterWaitForSingleObject,24) A(WindowsCreateStringReference,16) A(CallWindowProcA,20) A(CallWindowProcW,20)
     { "__p__acmdln", -1, s_p_acmdln }, { "__p__wcmdln", -1, s_p_wcmdln }, { "__p__pgmptr", -1, s_p_pgmptr }, { "__p__wpgmptr", -1, s_p_wpgmptr }, { "__p___argc", -1, s_p_argc }, { "__p___argv", -1, s_p_argv }, { "__p___wargv", -1, s_p_wargv },
     { "__p__environ", -1, s_p_environ }, { "__p__wenviron", -1, s_p_wenviron }, { "__p___initenv", -1, s_p_initenv }, { "__p___winitenv", -1, s_p_winitenv }, { "__p__fmode", -1, s_p_fmode }, { "__p__commode", -1, s_p_commode },
     { "__pctype_func", -1, s_pctype_table }, { "__pwctype_func", -1, s_pwctype_table },

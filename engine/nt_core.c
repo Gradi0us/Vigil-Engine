@@ -3067,6 +3067,7 @@ static bool find_step(Find *f, void *out, bool w) { // WIN32_FIND_DATA: 592 byte
     }
     return false;
 }
+// FindExSearchLimitToDirectories chỉ là gợi ý: NTFS bỏ qua nó và vẫn trả cả tệp. Qt 6 dựa vào điều này.
 static u64 find_first(Cpu *c, const char *p, void *out, bool w) {
     char h[PMAX], d[PMAX], *pat; struct stat st;
     if (!p || !p[strspn(p, " ")]) return failv(c, E_NOPATH, BAD_HANDLE);
@@ -4921,6 +4922,12 @@ AW(GetVersionEx) { u32 *o = P(u32, 0); if (o[0] < (w ? 276u : 148u)) return fail
 F(RtlGetVersion) {
     u32 *o = P(u32, 0);
     if (!o) return 0xC000000Du;
+    if (o[0] < 276) { // Windows không xét cỡ và chỉ ghi ký tự kết thúc vào chuỗi: .NET (Avalonia) đưa struct khai theo ANSI, ngắn hơn
+        u32 t[71] = { 276 };
+        ver_fill(t, true, native_version);
+        memcpy(o + 1, t + 1, 16); *(u16 *)(o + 5) = 0;
+        return 0;
+    }
     ver_fill(o, true, native_version);
     return 0;
 }

@@ -466,6 +466,11 @@ W(dwmapi, DwmGetGraphicsStreamTransformHint) { return E_NOTIMPL; }
 W(dwmapi, DwmGetTransportAttributes) { if (!P(u32, 0) || !P(u32, 1) || !P(u32, 2)) return E_INVALIDARG; *P(u32, 0) = 0; *P(u32, 1) = 0; *P(u32, 2) = 0; return 0; }
 W(dwmapi, DwmSetPresentParameters) { return U32W("IsWindow", arg(c, 0)) ? 0 : E_HANDLE; }
 W(dwmapi, DwmShowContact) { return 0; }
+W(dwmapi, DwmModifyPreviousDxFrameDuration) { return E_NOTIMPL; } // Windows 8.1 trở đi luôn trả mã này
+W(dwmapi, DwmSetDxFrameDuration) { return E_NOTIMPL; }
+W(uxtheme, BeginPanningFeedback) { return U32W("IsWindow", arg(c, 0)) != 0; } // phản hồi kéo quá đà chỉ là hiệu ứng, cửa sổ không phải dời
+W(uxtheme, UpdatePanningFeedback) { return U32W("IsWindow", arg(c, 0)) != 0; }
+W(uxtheme, EndPanningFeedback) { return U32W("IsWindow", arg(c, 0)) != 0; }
 W(msimg32, DllInitialize) { return 1; }
 W(msimg32, vSetDdrawflag) { return 0; }
 

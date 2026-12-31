@@ -210,7 +210,7 @@
     X(uxtheme, GetBufferedPaintTargetDC) X(uxtheme, GetBufferedPaintTargetRect) X(uxtheme, BufferedPaintClear) X(uxtheme, BufferedPaintRenderAnimation) \
     X(uxtheme, BeginBufferedAnimation) X(uxtheme, EndBufferedAnimation) X(uxtheme, GetImmersiveUserColorSetPreference) X(uxtheme, GetImmersiveColorFromColorSetEx) \
     X(dwmapi, DwmAttachMilContent) X(dwmapi, DwmDetachMilContent) X(dwmapi, DwmGetGraphicsStreamClient) X(dwmapi, DwmGetGraphicsStreamTransformHint) \
-    X(dwmapi, DwmGetTransportAttributes) X(dwmapi, DwmSetPresentParameters) X(dwmapi, DwmShowContact) X(msimg32, DllInitialize) X(msimg32, vSetDdrawflag) X(imm32, ImmCreateIMCC) \
+    X(dwmapi, DwmGetTransportAttributes) X(dwmapi, DwmSetPresentParameters) X(dwmapi, DwmShowContact) X(dwmapi, DwmModifyPreviousDxFrameDuration) X(dwmapi, DwmSetDxFrameDuration) X(uxtheme, BeginPanningFeedback) X(uxtheme, UpdatePanningFeedback) X(uxtheme, EndPanningFeedback) X(msimg32, DllInitialize) X(msimg32, vSetDdrawflag) X(imm32, ImmCreateIMCC) \
     X(imm32, ImmDestroyIMCC) X(imm32, ImmReSizeIMCC) X(imm32, ImmGetIMCCSize) X(imm32, ImmGetIMCCLockCount) X(imm32, ImmGetIMCLockCount) X(imm32, ImmDisableIme) \
     X(imm32, ImmDisableLegacyIME) X(imm32, ImmEnumInputContext) X(imm32, ImmActivateLayout) X(imm32, ImmFreeLayout) X(imm32, ImmLoadIME) X(imm32, ImmConfigureIMEW) \
     X(imm32, ImmConfigureIMEA) X(imm32, ImmInstallIMEW) X(imm32, ImmInstallIMEA) X(imm32, ImmEnumRegisterWordW) X(imm32, ImmEnumRegisterWordA) X(imm32, ImmRegisterWordW) \

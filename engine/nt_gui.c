@@ -1044,7 +1044,7 @@ API(xinput9_1_0_XInputSetState) { return pad_rumble(c); }
     X(shcore, SetProcessDpiAwareness) \
     X(comctl32, PropertySheetA) X(comctl32, PropertySheetW) X(comctl32, CreatePropertySheetPageA) X(comctl32, CreatePropertySheetPageW) \
     X(user32, AdjustWindowRect) X(user32, AdjustWindowRectEx) X(user32, AdjustWindowRectExForDpi) X(user32, AppendMenuA) X(user32, AppendMenuW) X(user32, BeginPaint) \
-    X(user32, BringWindowToTop) X(user32, CallMsgFilterW) X(user32, CallNextHookEx) X(user32, CallWindowProcA) X(user32, CallWindowProcW) X(user32, ChangeDisplaySettingsA) \
+    X(user32, BringWindowToTop) X(user32, DefFrameProcA) X(user32, DefFrameProcW) X(user32, DefMDIChildProcA) X(user32, DefMDIChildProcW) X(user32, TranslateMDISysAccel) X(user32, CallMsgFilterW) X(user32, CallNextHookEx) X(user32, CallWindowProcA) X(user32, CallWindowProcW) X(user32, ChangeDisplaySettingsA) \
     X(user32, ChangeDisplaySettingsExA) X(user32, ChangeDisplaySettingsExW) X(user32, ChangeDisplaySettingsW) X(user32, CharLowerA) X(user32, CharLowerBuffA) X(user32, CharLowerBuffW) \
     X(user32, CharLowerW) X(user32, CharNextA) X(user32, CharNextExA) X(user32, CharNextW) X(user32, CharPrevA) X(user32, CharPrevExA) X(user32, CharPrevW) X(user32, CharToOemA) \
     X(user32, CharUpperA) X(user32, CharUpperBuffA) X(user32, CharUpperBuffW) X(user32, CharUpperW) X(user32, CheckDlgButton) X(user32, CheckMenuItem) X(user32, CheckMenuRadioItem) \
@@ -1196,8 +1196,8 @@ API(xinput9_1_0_XInputSetState) { return pad_rumble(c); }
     Z(user32, DlgDirListA, r0) \
     Z(user32, DlgDirListW, r0) Z(user32, BlockInput, r0) Z(user32, GetWindowContextHelpId, r0) \
     Z(user32, GetPointerInfoHistory, r0) Z(user32, GetPointerFrameInfo, r0) Z(user32, GetPointerPenInfo, r0) Z(user32, GetPointerTouchInfo, r0) \
-    Z(user32, GetTouchInputInfo, r0) Z(user32, CloseTouchInputHandle, r0) Z(user32, GetGestureInfo, r0) Z(user32, CloseGestureInfoHandle, r0) Z(user32, DefFrameProcA, r0) \
-    Z(user32, DefFrameProcW, r0) Z(user32, DefMDIChildProcA, r0) Z(user32, DefMDIChildProcW, r0) Z(user32, TranslateMDISysAccel, r0) Z(user32, GetWindowModuleFileNameA, r0) \
+    Z(user32, GetTouchInputInfo, r0) Z(user32, CloseTouchInputHandle, r0) Z(user32, GetGestureInfo, r0) Z(user32, CloseGestureInfoHandle, r0) \
+    Z(user32, GetWindowModuleFileNameA, r0) \
     Z(user32, GetWindowModuleFileNameW, r0) Z(user32, SetWinEventHook, r0) Z(user32, UnhookWinEvent, r0) Z(user32, NotifyWinEvent, r0) Z(user32, IsHungAppWindow, r0) \
     Z(user32, GetKBCodePage, r0) Z(user32, UnloadKeyboardLayout, r0) \
     Z(user32, WindowFromPhysicalPoint, r0) Z(user32, GetThreadDpiHostingBehavior, r0) Z(user32, SetThreadDpiHostingBehavior, r0) Z(user32, GetWindowDpiHostingBehavior, r0) \

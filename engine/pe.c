@@ -649,7 +649,7 @@ static const OrdinalMap ordinals[] = { // "số Tên", cách nhau bằng dấu c
         "112 WSASetLastError 113 WSACancelBlockingCall 114 WSAIsBlocking 115 WSAStartup 116 WSACleanup 151 __WSAFDIsSet" },
     { "wsock32", "1 accept 2 bind 3 closesocket 4 connect 5 getpeername 6 getsockname 7 getsockopt 8 htonl 9 htons 10 inet_addr 11 inet_ntoa 12 ioctlsocket 13 listen 14 ntohl 15 ntohs 16 recv 17 recvfrom 18 select 19 send 20 sendto 21 setsockopt 22 shutdown 23 socket 51 gethostbyaddr 52 gethostbyname 53 getprotobyname 54 getprotobynumber "
         "55 getservbyname 56 getservbyport 57 gethostname 101 WSAAsyncSelect 111 WSAGetLastError 112 WSASetLastError 115 WSAStartup 116 WSACleanup 151 __WSAFDIsSet" },
-    { "comctl32", "13 MakeDragList 14 LBItemFromPt 15 DrawInsert 16 CreateUpDownControl 17 InitCommonControls 71 Alloc 72 ReAlloc 73 Free 74 GetSize 320 DSA_Create 321 DSA_Destroy 322 DSA_GetItem 323 DSA_GetItemPtr 324 DSA_InsertItem 325 DSA_SetItem 326 DSA_DeleteItem 327 DSA_DeleteAllItems 328 DPA_Create 329 DPA_Destroy 330 DPA_Grow 331 DPA_Clone 332 DPA_GetPtr 333 DPA_GetPtrIndex 334 DPA_InsertPtr 335 DPA_SetPtr 336 DPA_DeletePtr 337 DPA_DeleteAllPtrs 338 DPA_Sort 339 DPA_Search 340 DPA_CreateEx 380 LoadIconMetric 410 SetWindowSubclass 411 GetWindowSubclass 412 RemoveWindowSubclass 413 DefSubclassProc" },
+    { "comctl32", "13 MakeDragList 14 LBItemFromPt 15 DrawInsert 16 CreateUpDownControl 17 InitCommonControls 71 Alloc 72 ReAlloc 73 Free 74 GetSize 320 DSA_Create 321 DSA_Destroy 322 DSA_GetItem 323 DSA_GetItemPtr 324 DSA_InsertItem 325 DSA_SetItem 326 DSA_DeleteItem 327 DSA_DeleteAllItems 328 DPA_Create 329 DPA_Destroy 330 DPA_Grow 331 DPA_Clone 332 DPA_GetPtr 333 DPA_GetPtrIndex 334 DPA_InsertPtr 335 DPA_SetPtr 336 DPA_DeletePtr 337 DPA_DeleteAllPtrs 338 DPA_Sort 339 DPA_Search 340 DPA_CreateEx 344 TaskDialog 345 TaskDialogIndirect 380 LoadIconMetric 410 SetWindowSubclass 411 GetWindowSubclass 412 RemoveWindowSubclass 413 DefSubclassProc" },
     { "dsound", "1 DirectSoundCreate 2 DirectSoundEnumerateA 3 DirectSoundEnumerateW 4 DllCanUnloadNow 5 DllGetClassObject 6 DirectSoundCaptureCreate 7 DirectSoundCaptureEnumerateA 8 DirectSoundCaptureEnumerateW 9 GetDeviceID 10 DirectSoundFullDuplexCreate 11 DirectSoundCreate8 12 DirectSoundCaptureCreate8" },
     { "xinput1_4", "2 XInputGetState 3 XInputSetState 4 XInputGetCapabilities 5 XInputEnable 7 XInputGetBatteryInformation 8 XInputGetKeystroke 10 XInputGetAudioDeviceIds 100 XInputGetStateEx" },
     { "xinput1_3", "2 XInputGetState 3 XInputSetState 4 XInputGetCapabilities 5 XInputEnable 6 XInputGetDSoundAudioDeviceGuids 7 XInputGetBatteryInformation 8 XInputGetKeystroke 100 XInputGetStateEx" },
@@ -1020,6 +1020,32 @@ static u32 check_header(const u8 *f, u64 len, u32 *pe) {
     *pe = at;
     return 0;
 }
+// DLL .NET "AnyCPU" ghi trên đĩa là PE32 nhưng chỉ chứa IL. Bộ nạp x64 của Windows vẫn nhận: nó đổi header sang PE32+ và không chạy điểm vào,
+// không nối mscoree. CoreCLR nạp mọi assembly theo cách này. Trả về bản đã đổi (malloc), NULL nếu tệp không thuộc loại đó.
+static u8 *il_image(int fd, u64 *len) {
+    u8 h[0x400]; u32 at, n, grow = 0x200;
+    if (*len < sizeof h || *len > 1u << 30 || pread(fd, h, sizeof h, 0) != (ssize_t)sizeof h || rd16(h) != 0x5a4d || (at = rd32(h + 0x3c)) > sizeof h - 0x1f8) return NULL;
+    const u8 *nt = h + at, *o = nt + 24; u32 rva = rd32(o + 96 + 8 * 14), off = 0;
+    if (rd32(nt) != 0x4550 || rd16(nt + 4) != 0x14c || rd16(nt + 20) != 224 || rd16(o) != 0x10b || rd32(o + 92) != 16 || !rva || (n = rd16(nt + 6)) > 16 || at + 248 + 40 * n > sizeof h) return NULL;
+    for (u32 k = 0; k < n; k++) { const u8 *s = o + 224 + 40 * k; if (rva - rd32(s + 12) < rd32(s + 16)) off = rva - rd32(s + 12) + rd32(s + 20); }
+    u8 cor[24];
+    if (!off || pread(fd, cor, 24, off) != 24 || (rd32(cor + 16) & 0x20003) == 3 || !(rd32(cor + 16) & 1)) return NULL; // ILONLY, và không đòi 32 bit
+    u8 *b = malloc(*len + grow); // chừa chỗ cho header dài thêm: mọi phần dữ liệu lùi lại
+    if (!b || pread(fd, b + grow, *len, 0) != (ssize_t)*len) { free(b); return NULL; }
+    memcpy(b, h, at + 24);
+    u8 *q = b + at, *w = q + 24;
+    wr16(q + 4, 0x8664); wr16(q + 20, 240); wr16(q + 22, rd16(nt + 22) & ~0x100);
+    memcpy(w, o, 24); wr16(w, 0x20b); wr32(w + 16, 0); wr64(w + 24, rd32(o + 28)); memcpy(w + 32, o + 32, 40);
+    for (int k = 0; k < 4; k++) wr64(w + 72 + 8 * k, rd32(o + 72 + 4 * k));
+    wr32(w + 104, rd32(o + 88)); wr32(w + 108, 16); memcpy(w + 112, o + 96, 128);
+    static const u8 drop[] = { 1, 5, 12 };                                      // hàm nhập, bảng dời chỗ, IAT: chỉ phục vụ đoạn mã x86 gọi mscoree
+    for (int k = 0; k < 3; k++) wr64(w + 112 + 8 * drop[k], 0);
+    memcpy(w + 240, o + 224, 40 * n); memset(w + 240 + 40 * n, 0, (size_t)(b + grow + rd32(o + 60) - (w + 240 + 40 * n)));
+    for (u32 k = 0; k < n; k++) if (rd32(w + 240 + 40 * k + 20)) wr32(w + 240 + 40 * k + 20, rd32(w + 240 + 40 * k + 20) + grow);
+    wr32(w + 60, rd32(o + 60) + grow);
+    *len += grow;
+    return b;
+}
 // Ánh xạ tệp vào bộ nhớ và dời địa chỉ. Chưa nối hàm nhập.
 // DLL nhúng: có ảnh PE x64 thật nằm trong engine (nt_msvcp_anh.c), nạp như một tệp đi kèm chương trình
 extern const u8 *pe_nhung(const char *bare, u32 *size) __attribute__((weak));
@@ -1030,9 +1056,10 @@ static Image *map_image(const char *host, const u8 *mem, u32 mem_size, u32 *err,
     if (!mem && (fd < 0 || fstat(fd, &st))) { if (fd >= 0) close(fd); return NULL; }
     u64 len = mem ? mem_size : (u64)st.st_size;
     PeInput input;
-    *err = pe_in_begin(&input, fd, mem, len, data ? 2 : 0);
+    u8 *il = mem || WOW_ON || data ? NULL : il_image(fd, &len);
+    *err = pe_in_begin(&input, il ? -1 : fd, il ? il : mem, len, data ? 2 : 0);
     bool pe32 = data && *err == 193 && !(*err = pe_in_begin(&input, fd, mem, len, 3));
-    if (*err) { if (fd >= 0) close(fd); return NULL; }
+    if (*err) { if (fd >= 0) close(fd); free(il); return NULL; }
     *err = 193; // không phải chương trình Win64 hợp lệ
     Image *im = calloc(1, sizeof(*im)); u32 pe = input.offset;
     if (!im) die("hết bộ nhớ");
@@ -1067,6 +1094,7 @@ static Image *map_image(const char *host, const u8 *mem, u32 mem_size, u32 *err,
     if (rd16(nt + 20) < dir_at + 8 * dirs) dirs = (rd16(nt + 20) - dir_at) / 8;
     for (u32 k = 0; k < dirs; k++) im->dir[k] = (Dir){ rd32(o + dir_at + 8 * k), rd32(o + dir_at + 4 + 8 * k) };
     im->stamp = rd32(nt + 8); im->stack = rd64(o + 72); im->subsystem = rd16(o + 68); im->sub_major = rd16(o + 48); im->sub_minor = rd16(o + 50);
+    if (il) { want = (u64)b; wr64(b + pe + 24 + 24, want); } // không có địa chỉ nào phải dời
     if ((u64)b != want && !data) {
         // Không có bảng dời chỗ mà cũng không khai là đã bỏ đi: DLL không cần sửa địa chỉ nào (DLL tài nguyên)
         if (flags & 1 || (!im->dir[5].rva && !(flags & 0x2000))) { *err = 487; goto bad; }
@@ -1075,6 +1103,7 @@ static Image *map_image(const char *host, const u8 *mem, u32 mem_size, u32 *err,
     }
     pe_in_end(&input, true);
     if (fd >= 0) close(fd);
+    free(il);
     im->m.entry = entry ? (u64)b + entry : 0;
     im->is_dll = (flags & 0x2000) != 0; // IMAGE_FILE_DLL
     im->m.refs = 1;
@@ -1088,6 +1117,7 @@ static Image *map_image(const char *host, const u8 *mem, u32 mem_size, u32 *err,
 bad:
     pe_in_end(&input, false);
     if (fd >= 0) close(fd);
+    free(il);
     image_free(im);
     return NULL;
 }

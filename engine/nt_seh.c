@@ -484,6 +484,13 @@ _Noreturn void seh_raise(Cpu *c, u32 code, u32 flags, int nargs, const u64 *args
     raise_exception(c, &r, &x.c);
 }
 
+// RtlCaptureContext của Windows chỉ ghi cờ, thanh ghi thường và vùng FXSAVE; phần thanh ghi gỡ lỗi và VectorRegister giữ nguyên.
+// Free Pascal cấp CONTEXT chỉ tới hết vùng FXSAVE, ghi đủ 1232 byte sẽ đè lên địa chỉ trả về của nó.
+static void ctx_capture(void *out, const Ctx *x) {
+    memcpy((u8 *)out + 0x30, (const u8 *)x + 0x30, 0x18);
+    memcpy((u8 *)out + offsetof(Ctx, r), (const u8 *)x + offsetof(Ctx, r), offsetof(Ctx, vec) - offsetof(Ctx, r));
+}
+
 // ---- lượt 2: dọn dẹp tới khung đích rồi chạy tiếp ----
 // cur: trạng thái bắt đầu. last: việc làm sau cùng trên ngăn xếp cũ, trả về nơi chạy tiếp (khối catch của C++)
 static _Noreturn void unwind_ex(Cpu *c, u64 target, u64 target_ip, Rec *rec, u64 value,
@@ -522,7 +529,7 @@ static _Noreturn void unwind_ex(Cpu *c, u64 target, u64 target_ip, Rec *rec, u64
             cur.r[RAX] = value;
             if (rec->code != ST_CONSOLIDATE) cur.rip = target_ip;
             if (last) { cur.rip = last(c, &cur, last_arg); rec = NULL; }
-            if (out) memcpy(out, &cur, sizeof cur);
+            if (out) ctx_capture(out, &cur);
             restore(c, &cur, rec);
         }
         cur = prev;
@@ -720,7 +727,7 @@ API(RaiseFailFastException) { // chết ngay, không cho ai bắt
 u64 vg_raise(Cpu *c, u32 code); u64 vg_raise(Cpu *c, u32 code) { XCtx x; Rec r = { .code = code }; ctx_of_caller(c, &x.c); ctx_extend(c, &x); r.addr = x.c.rip; raise_exception(c, &r, &x.c); } // hàm API tự ném, như thể người gọi ném
 API(RtlRaiseException) { XCtx x; Rec *r = P(Rec, 0); ctx_of_caller(c, &x.c); ctx_extend(c, &x); r->addr = x.c.rip; raise_exception(c, r, &x.c); }
 API(RtlRaiseStatus) { XCtx x; ctx_of_caller(c, &x.c); ctx_extend(c, &x); Rec r = { .code = U32(0), .flags = F_NONCONTINUABLE, .addr = x.c.rip }; raise_exception(c, &r, &x.c); }
-API(RtlCaptureContext) { Ctx x; ctx_of_caller(c, &x); memcpy(P(void, 0), &x, sizeof x); return 0; }
+API(RtlCaptureContext) { Ctx x; ctx_of_caller(c, &x); ctx_capture(P(void, 0), &x); return 0; }
 static void ctx_parts(Ctx *d, const Ctx *s, u32 want);
 static _Noreturn void continue_at(Cpu *c, const Ctx *from, Rec *rec) { // CONTEXT của chương trình: chỉ nhận phần mà ContextFlags khai
     Ctx now; ctx_from_cpu(c, &now); ctx_put_high(c, from);

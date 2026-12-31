@@ -558,9 +558,35 @@ F(CoGetTreatAsClass) { *P(Guid, 1) = *P(Guid, 0); return S_FALSE; }
 F(CoTreatAsClass) { return S_OK; }
 F(CoGetPSClsid) { return REGDB_E_CLASSNOTREG; }
 F(CoRegisterPSClsid) { return S_OK; }
-static u64 context_mark[2]; // chỉ để có một giá trị riêng cho mỗi loại căn hộ
-F(CoGetContextToken) { if (!P(u64, 0)) return E_POINTER; if (!com_init && !mta_users) return CO_E_NOTINITIALIZED; *P(u64, 0) = com_init && !com_mta ? self->id : (u64)&context_mark; return S_OK; }
-F(CoGetObjectContext) { if (P(u64, 1)) *P(u64, 1) = 0; return E_NOINTERFACE; }
+// Ngữ cảnh COM hiện hành: mỗi STA một đối tượng, MTA dùng chung một đối tượng. Giá trị của CoGetContextToken chính là con trỏ IUnknown
+// của nó (không thêm lượt giữ); CoreCLR gọi QueryInterface thẳng trên giá trị đó để nhớ căn hộ của mỗi đối tượng.
+typedef struct { u64 vt[2]; bool mta; } ComCtx; // IComThreadingInfo, IContextCallback
+static const Guid IID_ComThreadingInfo = { 0x1CE, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } }, IID_ContextCallback = { 0x1DA, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
+static __thread ComCtx *sta_ctx; static ComCtx mta_ctx;
+static u32 ctx_find(ComCtx *x, const Guid *g, u64 *out) {
+    if (!out) return E_POINTER;
+    *out = guid_eq(g, &IID_IUnknown) || guid_eq(g, &IID_ComThreadingInfo) ? (u64)&x->vt[0] : guid_eq(g, &IID_ContextCallback) ? (u64)&x->vt[1] : 0;
+    return *out ? S_OK : missing_iid(g);
+}
+F(ctx_qi0) { return ctx_find(P(ComCtx, 0), P(Guid, 1), P(u64, 2)); }
+F(ctx_qi1) { return ctx_find((ComCtx *)(arg(c, 0) - 8), P(Guid, 1), P(u64, 2)); }
+F(ctx_one) { return 1; } // sống bằng tiến trình
+F(ctx_apartment) { if (!arg(c, 1)) return E_POINTER; const ComCtx *x = P(ComCtx, 0); *P(u32, 1) = x->mta ? 1 : com_main ? 3 : 0; return S_OK; } // APTTYPE_MTA, MAINSTA, STA
+F(ctx_kind) { if (!arg(c, 1)) return E_POINTER; *P(u32, 1) = com_init && !com_mta ? 1 : 0; return S_OK; } // THDTYPE_PROCESSMESSAGES
+F(ctx_thread) { if (!arg(c, 1)) return E_POINTER; memset(P(void, 1), 0, 16); P(u32, 1)[0] = self->id; P(u32, 1)[3] = 0x5647; return S_OK; }
+F(ctx_set_thread) { return S_OK; }
+F(ctx_call) { u64 v = arg(c, 2); return arg(c, 1) ? guest_call(c, arg(c, 1), 1, &v) : E_INVALIDARG; } // (hàm, ComCallData *, iid, số hàm, unk): đối tượng của engine không gắn với luồng nên gọi tại chỗ
+static ComCtx *ctx_now(void) { // NULL nếu luồng chưa vào căn hộ nào
+    static const ApiFn info[] = { f_ctx_qi0, f_ctx_one, f_ctx_one, f_ctx_apartment, f_ctx_kind, f_ctx_thread, f_ctx_set_thread }, call[] = { f_ctx_qi1, f_ctx_one, f_ctx_one, f_ctx_call };
+    const bool sta = com_init && !com_mta;
+    if (!com_init && !mta_users) return NULL;
+    if (sta && !sta_ctx && !(sta_ctx = calloc(1, sizeof *sta_ctx))) die("hết bộ nhớ");
+    ComCtx *x = sta ? sta_ctx : &mta_ctx;
+    if (!x->vt[1]) { x->mta = !sta; x->vt[1] = com_vtable("IContextCallback", call, 4); x->vt[0] = com_vtable("IComThreadingInfo", info, 7); }
+    return x;
+}
+F(CoGetContextToken) { ComCtx *x = ctx_now(); if (!P(u64, 0)) return E_POINTER; if (!x) return CO_E_NOTINITIALIZED; *P(u64, 0) = wow_on ? x->mta ? 0x4D54 : self->id : (u64)x; return S_OK; }
+F(CoGetObjectContext) { ComCtx *x = ctx_now(); if (!arg(c, 1)) return E_POINTER; *P(u64, 1) = 0; return x ? ctx_find(x, P(Guid, 0), P(u64, 1)) : CO_E_NOTINITIALIZED; }
 F(CoGetDefaultContext) { if (P(u64, 2)) *P(u64, 2) = 0; return E_NOINTERFACE; }
 typedef struct MtaLease { struct MtaLease *next; u64 id; } MtaLease;
 static pthread_mutex_t lease_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -630,11 +656,29 @@ F(OleTranslateColor) { u32 v = U32(0); if (v >> 24 == 0x80) { u64 f = api_addres
 
 // ======== WinRT: chuỗi và phần tối thiểu ========
 
-typedef struct { _Atomic u32 ref; u32 len, magic; u16 text[]; } HStr;     // HSTRING do ta cấp trỏ tới đây
-typedef struct { u32 zero, len, magic, pad; u64 text; } HStrRef;            // HSTRING_HEADER 24 byte do chương trình cấp
-enum { HSTR = 0x48535452, HREF = 0x48524546 };
-static const u16 *hs_text(u64 h, u32 *n) { static const u16 z[1]; if (!h) { *n = 0; return z; } HStr *s = (HStr *)h; if (s->magic == HREF) { *n = ((HStrRef *)h)->len; return (u16 *)((HStrRef *)h)->text; } *n = s->len; return s->text; }
-static u64 hs_new(const u16 *t, u32 n) { if (!n) return 0; HStr *s = malloc(sizeof(*s) + 2 * (size_t)n + 2); if (!s) return 0; atomic_init(&s->ref, 1); s->len = n; s->magic = HSTR; if (t) memcpy(s->text, t, 2 * (size_t)n); s->text[n] = 0; return (u64)s; }
+// Bố cục HSTRING_HEADER là phần C++/WinRT đọc thẳng và tự dựng: cờ (1 = tham chiếu), độ dài, 8 byte đệm, con trỏ chữ.
+// Chuỗi trên heap có thêm bộ đếm và chữ ngay sau, và phải nằm trong heap của tiến trình vì C++/WinRT tự HeapFree.
+typedef struct { u32 flags, len, pad[2]; u64 text; _Atomic u32 ref; u16 buf[]; } HStr;       // 24 byte đầu là HSTRING_HEADER
+typedef struct { u32 flags, len, pad[2]; u32 text; _Atomic u32 ref; u16 buf[]; } HStr32;
+_Static_assert(offsetof(HStr, text) == 16 && offsetof(HStr, ref) == 24 && offsetof(HStr32, ref) == 20, "HSTRING_HEADER");
+static _Atomic u32 *hs_ref(u64 h) { return wow_on ? &((HStr32 *)h)->ref : &((HStr *)h)->ref; }
+static u16 *hs_buf(u64 h) { return wow_on ? (u16 *)(u64)((HStr32 *)h)->text : (u16 *)((HStr *)h)->text; }
+static const u16 *hs_text(u64 h, u32 *n) { static const u16 z[1]; if (!h) { *n = 0; return z; } *n = ((HStr *)h)->len; return hs_buf(h); }
+static u64 hs_new(const u16 *t, u32 n) {
+    if (!n) return 0;
+    size_t head = wow_on ? offsetof(HStr32, buf) : offsetof(HStr, buf);
+    u8 *s = proc_alloc(head + 2 * (size_t)n + 2, false);
+    if (!s) return 0;
+    memset(s, 0, head);
+    ((HStr *)s)->len = n;
+    if (wow_on) ((HStr32 *)s)->text = (u32)(u64)(s + head); else ((HStr *)s)->text = (u64)(s + head);
+    atomic_init(hs_ref((u64)s), 1);
+    u16 *b = hs_buf((u64)s);
+    if (t) memcpy(b, t, 2 * (size_t)n);
+    b[n] = 0; return (u64)s;
+}
+u64 hstring_new(const char *s) { u32 n = (u32)a2w(s, -1, NULL, 0); u64 h = hs_new(NULL, n); if (h) a2w(s, -1, hs_buf(h), n + 1); return h; }
+void hstring_text(u64 h, char *out, int cap) { u32 n; const u16 *t = hs_text(h, &n); w2a(t, (int)n, out, cap); }
 static u64 hs_result(u64 *out, const u16 *text, u32 n) {
     if (!out) return E_INVALIDARG;
     *out = hs_new(text, n);
@@ -675,7 +719,7 @@ F(WindowsReplaceString) {
     }
     u64 hr = hs_result(out, NULL, (u32)size);
     if (hr || !size) return hr;
-    u16 *p = ((HStr *)*out)->text;
+    u16 *p = hs_buf(*out);
     for (u32 i = 0; i < n;) {
         if (a <= n-i && !memcmp(s+i, from, 2ull*a)) {
             memcpy(p, to, 2ull*b);
@@ -685,24 +729,54 @@ F(WindowsReplaceString) {
     }
     return S_OK;
 }
-F(WindowsCreateStringReference) { HStrRef *r = P(HStrRef, 2); if (!r || !arg(c, 3) || (!arg(c, 0) && U32(1))) return E_INVALIDARG; if (U32(1) && P(u16, 0)[U32(1)]) return E_INVALIDARG; *r = (HStrRef){ 0, U32(1), HREF, 0, arg(c, 0) }; *P(u64, 3) = U32(1) ? (u64)r : 0; return S_OK; }
-F(WindowsDeleteString) { HStr *s = P(HStr, 0); if (s && s->magic == HSTR && atomic_fetch_sub(&s->ref, 1) == 1) { s->magic = 0; free(s); } return S_OK; }
-F(WindowsDuplicateString) { u32 n; if (!arg(c, 1)) return E_INVALIDARG; HStr *s = P(HStr, 0); if (!s) *P(u64, 1) = 0; else if (s->magic == HSTR) { atomic_fetch_add(&s->ref, 1); *P(u64, 1) = (u64)s; } else { const u16 *t = hs_text((u64)s, &n); return hs_result(P(u64, 1), t, n); } return S_OK; }
+F(WindowsCreateStringReference) { typedef struct { u32 flags, len, pad[2]; u64 text; } HStrRef; HStrRef *r = P(HStrRef, 2); if (!r || !arg(c, 3) || (!arg(c, 0) && U32(1))) return E_INVALIDARG; if (U32(1) && P(u16, 0)[U32(1)]) return E_INVALIDARG; *r = (HStrRef){ 1, U32(1), { 0, 0 }, arg(c, 0) }; *P(u64, 3) = U32(1) ? (u64)r : 0; return S_OK; }
+F(WindowsDeleteString) { HStr *s = P(HStr, 0); if (s && !(s->flags & 1) && atomic_fetch_sub(hs_ref((u64)s), 1) == 1) proc_free(s); return S_OK; }
+F(WindowsDuplicateString) { u32 n; if (!arg(c, 1)) return E_INVALIDARG; HStr *s = P(HStr, 0); if (!s) *P(u64, 1) = 0; else if (!(s->flags & 1)) { atomic_fetch_add(hs_ref((u64)s), 1); *P(u64, 1) = (u64)s; } else { const u16 *t = hs_text((u64)s, &n); return hs_result(P(u64, 1), t, n); } return S_OK; }
 F(WindowsGetStringLen) { u32 n; hs_text(arg(c, 0), &n); return n; }
 F(WindowsGetStringRawBuffer) { u32 n; const u16 *t = hs_text(arg(c, 0), &n); if (P(u32, 1)) *P(u32, 1) = n; return (u64)t; }
 F(WindowsIsStringEmpty) { u32 n; hs_text(arg(c, 0), &n); return !n; }
 F(WindowsStringHasEmbeddedNull) { u32 n, i = 0; const u16 *t = hs_text(arg(c, 0), &n); while (i < n && t[i]) i++; *P(u32, 1) = i < n; return S_OK; }
 F(WindowsCompareStringOrdinal) { u32 a, b, i = 0; const u16 *x = hs_text(arg(c, 0), &a), *y = hs_text(arg(c, 1), &b); while (i < a && i < b && x[i] == y[i]) i++; *P(i32, 2) = i < a && i < b ? x[i] < y[i] ? -1 : 1 : a == b ? 0 : a < b ? -1 : 1; return S_OK; }
-F(WindowsConcatString) { u32 a, b; const u16 *x = hs_text(arg(c, 0), &a), *y = hs_text(arg(c, 1), &b); if (!arg(c, 2) || a + b < a) return E_INVALIDARG; u64 h = hs_new(NULL, a + b); if (!h && a + b) return E_OUTOFMEMORY; if (h) { memcpy(((HStr *)h)->text, x, 2 * (size_t)a); memcpy(((HStr *)h)->text + a, y, 2 * (size_t)b); } *P(u64, 2) = h; return S_OK; }
+F(WindowsConcatString) { u32 a, b; const u16 *x = hs_text(arg(c, 0), &a), *y = hs_text(arg(c, 1), &b); if (!arg(c, 2) || a + b < a) return E_INVALIDARG; u64 h = hs_new(NULL, a + b); if (!h && a + b) return E_OUTOFMEMORY; if (h) { memcpy(hs_buf(h), x, 2 * (size_t)a); memcpy(hs_buf(h) + a, y, 2 * (size_t)b); } *P(u64, 2) = h; return S_OK; }
 F(WindowsSubstring) { u32 n, i = U32(1); const u16 *t = hs_text(arg(c, 0), &n); if (i > n) return 0x8000000Bu; return hs_result(P(u64, 2), t + i, n - i); }
 F(WindowsSubstringWithSpecifiedLength) { u32 n, i = U32(1), k = U32(2); const u16 *t = hs_text(arg(c, 0), &n); if (i > n || k > n - i) return 0x8000000Bu; return hs_result(P(u64, 3), t + i, k); }
-F(WindowsPreallocateStringBuffer) { u32 n = U32(0); if (!n) { *P(u64, 1) = (u64)u""; *P(u64, 2) = 0; return S_OK; } HStr *s = (HStr *)hs_new(NULL, n); if (!s) return E_OUTOFMEMORY; *P(u64, 1) = (u64)s->text; *P(u64, 2) = (u64)s; return S_OK; }
+F(WindowsPreallocateStringBuffer) { u32 n = U32(0); if (!n) { *P(u64, 1) = (u64)u""; *P(u64, 2) = 0; return S_OK; } HStr *s = (HStr *)hs_new(NULL, n); if (!s) return E_OUTOFMEMORY; *P(u64, 1) = (u64)hs_buf((u64)s); *P(u64, 2) = (u64)s; return S_OK; }
 F(WindowsPromoteStringBuffer) { *P(u64, 1) = arg(c, 0); return S_OK; }
 F(WindowsDeleteStringBuffer) { return f_WindowsDeleteString(c); }
 F(RoInitialize) { return apartment_enter(U32(0) == 1); }
 #define f_RoUninitialize f_CoUninitialize
-F(RoGetActivationFactory) { char n[256]; u32 k; const u16 *t = hs_text(arg(c, 0), &k); w2a(t, k, n, sizeof(n)); log_api("lớp WinRT %s chưa có", n); if (P(u64, 2)) *P(u64, 2) = 0; return REGDB_E_CLASSNOTREG; }
-F(RoActivateInstance) { if (P(u64, 1)) *P(u64, 1) = 0; return REGDB_E_CLASSNOTREG; }
+u32 winrt_factory(const char *name, const Guid *iid, void **out); // nt_them_winrt.c
+F(RoGetActivationFactory) {
+    char n[256];
+    if (!arg(c, 1) || !arg(c, 2)) return E_INVALIDARG;
+    *P(u64, 2) = 0;
+    hstring_text(arg(c, 0), n, sizeof n);
+    u32 hr = wow_on ? REGDB_E_CLASSNOTREG : winrt_factory(n, P(Guid, 1), P(void *, 2)); // chưa có chữ ký giao diện WinRT cho mã 32 bit
+    if (hr == REGDB_E_CLASSNOTREG) log_api("lớp WinRT %s chưa có", n);
+    return hr;
+}
+F(RoActivateInstance) {
+    static const Guid activation = { 0x35, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
+    char n[256]; void *f = NULL;
+    if (!arg(c, 1)) return E_INVALIDARG;
+    *P(u64, 1) = 0;
+    hstring_text(arg(c, 0), n, sizeof n);
+    u32 hr = wow_on ? REGDB_E_CLASSNOTREG : winrt_factory(n, &activation, &f);
+    if (hr) return hr;
+    hr = com_call(f, 6, 1, &c->r[RDX]);
+    com_release(f);
+    return hr;
+}
+F(RoGetBufferMarshaler) {
+    static const Guid marshal = { 0x3, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
+    u64 make = api_address("ole32", "CoCreateFreeThreadedMarshaler");
+    if (!arg(c, 0)) return E_POINTER;
+    *P(u64, 0) = 0;
+    void *ftm = NULL;
+    u32 hr = make ? (u32)guest_call(c, make, 2, (u64[]){ 0, (u64)&ftm }) : E_FAIL;
+    if (hr) return hr;
+    hr = com_qi(ftm, &marshal, P(void *, 0)); com_release(ftm); return hr;
+}
 F(RoRegisterForApartmentShutdown) {
     if (P(u64, 1)) *P(u64, 1) = 0;
     if (P(u64, 2)) *P(u64, 2) = 0;
@@ -1279,7 +1353,7 @@ const Api api_com[] = {
     O(PropVariantClear) O(FreePropVariantArray) O(PropVariantCopy)
     CB(WindowsCreateString) CB(WindowsCreateStringReference) CB(WindowsDeleteString) CB(WindowsDuplicateString) CB(WindowsGetStringLen) CB(WindowsGetStringRawBuffer) CB(WindowsIsStringEmpty)
     CB(WindowsStringHasEmbeddedNull) CB(WindowsCompareStringOrdinal) CB(WindowsTrimStringStart) CB(WindowsTrimStringEnd) CB(WindowsReplaceString) CB(WindowsConcatString) CB(WindowsSubstring) CB(WindowsSubstringWithSpecifiedLength) CB(WindowsPreallocateStringBuffer)
-    CB(WindowsPromoteStringBuffer) CB(WindowsDeleteStringBuffer) CB(RoInitialize) CB(RoUninitialize) CB(RoGetActivationFactory) CB(RoActivateInstance) CB(RoRegisterForApartmentShutdown)
+    CB(WindowsPromoteStringBuffer) CB(WindowsDeleteStringBuffer) CB(RoInitialize) CB(RoUninitialize) CB(RoGetActivationFactory) CB(RoActivateInstance) CB(RoGetBufferMarshaler) CB(RoRegisterForApartmentShutdown)
     CB(RoUnregisterForApartmentShutdown) CB(RoGetApartmentIdentifier) CB(RoOriginateError) CB(RoOriginateErrorW) CB(RoOriginateLanguageException) CB(RoTransformError) CB(RoTransformErrorW)
     CB(RoGetErrorReportingFlags) CB(RoSetErrorReportingFlags) CB(RoCaptureErrorContext) CB(RoClearError) CB(SetRestrictedErrorInfo) CB(GetRestrictedErrorInfo)
     OA(SysAllocString) OA(SysAllocStringLen) OA(SysAllocStringByteLen) OA(SysFreeString) OA(SysStringLen) OA(SysStringByteLen) OA(SysReAllocString) OA(SysReAllocStringLen)

@@ -148,6 +148,8 @@ u32 wow_wrap_named(u64 real, const char *iface); u32 wow_wrap_named(u64 real, co
 static int iface_of(const Guid *g) {
     static const Guid hwnd = { 0x2cd90698,0x12e2,0x11dc,{159,237,0,17,67,160,85,249} };
     if (g && guid_eq(g,&hwnd)) return (int)wow_iface_named("ID2D1HwndRenderTarget");
+    static const Guid font3 = { 0x29748ed6,0x8c9c,0x4a6a,{190,11,217,18,232,83,137,68} };
+    if (g && guid_eq(g,&font3)) return (int)wow_iface_named("IDWriteFont3"); // IDWriteFont2 mang cùng IID, bảng hàm ngắn hơn
     static const struct { Guid iid; const char *name; } older[] = { { { 0x0a233719, 0x3960, 0x4578, { 0x9d, 0x7c, 0x20, 0x3b, 0x8b, 0x1d, 0x9c, 0xc1 } }, "ID3D11ShaderReflection" }, { { 0x8d536ca1, 0x0cca, 0x4956, { 0xa8, 0x37, 0x78, 0x69, 0x63, 0x75, 0x55, 0x84 } }, "ID3D11ShaderReflection" } }; // số hiệu của các đời d3dcompiler trước
     for (size_t k = 0; g && k < sizeof older / sizeof *older; k++) if (guid_eq(&older[k].iid, g)) return (int)wow_iface_named(older[k].name);
     for (u32 k = 0; g && k < wow_iface_count; k++) if (wow_ifaces[k].iid.a && guid_eq(&wow_ifaces[k].iid, g)) return (int)k;
@@ -193,7 +195,8 @@ void wow_cb_note(u32 fn, u32 sig) {
         if (!v) { cbs[h].sig = sig; atomic_store(&cbs[h].fn, fn); return; }
     }
 }
-static const char *cb_find(u32 fn) { for (u32 h = fn * 2654435761u >> 20, v; (v = atomic_load(&cbs[h].fn)); h = (h + 1) & (CBS - 1)) if (v == fn) return wow_cbs[cbs[h].sig]; return NULL; }
+static int cb_sig(u32 fn) { for (u32 h = fn * 2654435761u >> 20, v; (v = atomic_load(&cbs[h].fn)); h = (h + 1) & (CBS - 1)) if (v == fn) return (int)cbs[h].sig; return -1; }
+static const char *cb_find(u32 fn) { int k = cb_sig(fn); return k < 0 || k == WOW_CBT ? NULL : wow_cbs[k]; }
 
 u64 wow_ptr64(u32 v) {
     u64 r;
@@ -1130,6 +1133,13 @@ void wow_native(Cpu *c, u32 k) {
     if (atomic_load(&c->poll)) c->stop |= 2;
 }
 
+// Tên cửa API 32 bit ở địa chỉ này, NULL nếu đó là mã của chương trình
+const char *wow_stub_name(u64 at) {
+    if (at < wow_stub_low || at >= wow_stub_high || at < stubs32) return NULL;
+    u64 k = (at - stubs32) / STUB32;
+    return k < nat_n && nats[k].name ? nats[k].name : NULL;
+}
+
 // ======== engine gọi về mã 32 bit ========
 // lParam của thông điệp cửa sổ có thể trỏ tới struct có con trỏ bên trong
 int wow_message_layout(u32 msg, u64 w, u64 l) {
@@ -1175,7 +1185,32 @@ static u32 peek(void *to, u64 from, u32 n) { // đọc tối đa n byte, dừng 
     pthread_mutex_unlock(&mu);
     return k < 0 ? 0 : (u32)k;
 }
+// Móc WH_CBT: lParam là struct nào thì tuỳ mã. Dựng bản 32 bit trên ngăn xếp khách, gọi, rồi chép ngược phần chương trình được sửa.
+static bool cbt_call(Cpu *c, u64 fn, const u64 *a, u64 *out) {
+    u32 code = (u32)a[0];
+    if (!(a[2] >> 32) || (code != 3 && code != 5)) return false; // địa chỉ thấp: một móc 32 bit chuyển tiếp qua CallNextHookEx
+    u64 rsp = c->r[RSP];
+    u32 at = ((u32)rsp - 128) & ~15u, *low = (u32 *)(u64)at;
+    c->r[RSP] = at;
+    if (code == 5) { // CBTACTIVATESTRUCT
+        const u64 *s = (const u64 *)a[2];
+        low[0] = (u32)s[0]; low[1] = wow_ptr32(s[1]);
+        *out = wow_call(c, fn, 3, (u64[]){ code, a[1], at });
+    } else {         // CBT_CREATEWND
+        u64 *s = (u64 *)a[2];
+        const WowLayout *l = &wow_layouts[wow_named[WL_CREATESTRUCT]];
+        low[0] = at + 16; low[1] = wow_ptr32(s[1]);
+        wow_conv(l, (void *)s[0], low + 4, false);
+        *out = wow_call(c, fn, 3, (u64[]){ code, a[1], at });
+        wow_conv(l, (void *)s[0], low + 4, true);
+        s[1] = wow_ptr64(low[1]);
+    }
+    c->r[RSP] = rsp;
+    return true;
+}
 u64 wow_call(Cpu *c, u64 fn, int n, const u64 *a) {
+    u64 done;
+    if (n == 3 && !(fn >> 32) && cb_sig((u32)fn) == WOW_CBT && cbt_call(c, fn, a, &done)) return done;
     CallFrame f; const char *sig = NULL;
     u32 idx = 0;
     if (rev_fn && fn - rev_fn < wow_iface_count * (u64)SLOTS) { // hàm của một đối tượng do chương trình 32 bit viết

@@ -63,6 +63,57 @@ static u64 write_question(Cpu *c, bool wide) { // (vùng, *cỡ, tên, loại, x
     char t[300]; u32 *n = P(u32, 1); if (!n || !arg(c, 2)) return fail(c, E_PARAM); if (wide) w2a(P(u16, 2), -1, t, sizeof t); else snprintf(t, sizeof t, "%s", P(char, 2)); size_t l = strlen(t); if (l && t[l - 1] == '.') t[--l] = 0; if (name_valid(t, 0) == 123) return fail(c, 123); u32 need = 12 + (u32)l + 2 + 4; if (!arg(c, 0) || *n < need) { *n = need; return fail(c, E_SMALL); } u8 *o = P(u8, 0); memset(o, 0, 12); *(u16 *)o = U32(4) & 0xffff; o[2] = U32(5) ? 1 : 0; *(u16 *)(o + 4) = 1; u8 *w = o + 12; for (char *p = t; *p;) { size_t k = strcspn(p, "."); *w++ = (u8)k; memcpy(w, p, k); w += k; p += k + (p[k] == '.'); } *w++ = 0; *w++ = (u8)(U32(3) >> 8); *w++ = (u8)U32(3); *w++ = 0; *w++ = 1; *n = need; return 1;
 }
 F(DnsWriteQuestionToBuffer_W) { return write_question(c, true); } F(DnsWriteQuestionToBuffer_UTF8) { return write_question(c, false); }
+// Đọc một thông điệp DNS (phần đầu đã theo thứ tự byte của máy, thân theo thứ tự mạng) thành danh sách DNS_RECORD, mỗi bản ghi một khối
+enum { DNS_BAD_PACKET = 9502, DNS_NO_RECORD = 9501, DNS_REC = 32 };
+static size_t dns_name(const u8 *m, size_t n, size_t at, char o[1100]) { // vị trí sau tên, 0 nếu hỏng
+    size_t k = 0, end = 0; int jumps = 0;
+    for (;;) {
+        if (at >= n) return 0;
+        const u8 l = m[at++];
+        if (l >= 0xc0) { if (at >= n || ++jumps > 64) return 0; if (!end) end = at + 1; at = (size_t)(l & 0x3f) << 8 | m[at]; continue; }
+        if (l > 63 || at + l > n || k + l > 255) return 0;
+        if (!l) break;
+        if (k) o[k++] = '.';
+        memcpy(o + k, m + at, l); k += l; at += l;
+    }
+    if (!k) o[k++] = '.';
+    o[k] = 0; return end ? end : at;
+}
+static u16 be16(const u8 *p) { return (u16)(p[0] << 8 | p[1]); }
+static u32 dns_be32(const u8 *p) { return (u32)be16(p) << 16 | be16(p + 2); }
+typedef struct { u8 *r; size_t at; bool wide; } DnsOut;
+static u64 dns_text(DnsOut *o, const char *s) { u8 *p = o->r + o->at; const size_t n = strlen(s) + 1; if (o->wide) a2w(s, -1, (u16 *)(void *)p, n); else memcpy(p, s, n); o->at += o->wide ? n * 2 : n; o->at = (o->at + 7) & ~(size_t)7; return (u64)p; }
+static u32 dns_extract(const u8 *m, size_t n, bool wide, u64 *out) {
+    u16 h[6]; if (!m || !out) return E_PARAM;
+    *out = 0; if (n < 12) return DNS_BAD_PACKET;
+    memcpy(h, m, 12); if (!(m[2] & 0x80)) return DNS_BAD_PACKET;      // không phải câu trả lời
+    if (m[3] & 15) return 9000u + (m[3] & 15);                         // DNS_ERROR_RCODE_*
+    char name[1100], extra[1100]; size_t at = 12; u64 *link = out; u32 e = 0;
+    for (u32 i = 0; i < h[2]; i++) if (!(at = dns_name(m, n, at, name)) || (at += 4) > n) return DNS_BAD_PACKET;
+    for (u32 sec = 1; sec < 4 && !e; sec++) for (u32 i = 0; i < h[2 + sec] && !e; i++) {
+        if (!(at = dns_name(m, n, at, name)) || at + 10 > n) { e = DNS_BAD_PACKET; break; }
+        const u32 type = be16(m + at), ttl = dns_be32(m + at + 4), len = be16(m + at + 8); const size_t d = at + 10; if (d + len > n) { e = DNS_BAD_PACKET; break; }
+        u8 *r = calloc(1, 160 + 3 * 2300 + len * 12ull), *v = r + DNS_REC; if (!r) { e = 8; break; } // đủ cho ba tên và mọi đoạn TXT
+        DnsOut o = { r, 160, wide }; u32 size = 0; bool bad = false;
+        *(u64 *)(void *)(r + 8) = dns_text(&o, name); *(u16 *)(void *)(r + 16) = (u16)type; *(u32 *)(void *)(r + 20) = sec | (wide ? 1u : 2u) << 3; *(u32 *)(void *)(r + 24) = ttl;
+        if ((type == 1 && len == 4) || (type == 28 && len == 16)) memcpy(v, m + d, size = len);
+        else if (type == 2 || type == 5 || type == 12 || type == 39) { size = 8; bad = !dns_name(m, n, d, extra); if (!bad) *(u64 *)(void *)v = dns_text(&o, extra); }
+        else if (type == 15 && len > 2) { size = 16; bad = !dns_name(m, n, d + 2, extra); if (!bad) *(u64 *)(void *)v = dns_text(&o, extra), *(u16 *)(void *)(v + 8) = be16(m + d); }
+        else if (type == 33 && len > 6) { size = 16; bad = !dns_name(m, n, d + 6, extra); if (!bad) *(u64 *)(void *)v = dns_text(&o, extra); for (int k = 0; k < 3; k++) *(u16 *)(void *)(v + 8 + k * 2) = be16(m + d + k * 2); }
+        else if (type == 6) { size = 40; size_t q = dns_name(m, n, d, extra); if (q) *(u64 *)(void *)v = dns_text(&o, extra), q = dns_name(m, n, q, extra); bad = !q || q + 20 > n; if (!bad) { *(u64 *)(void *)(v + 8) = dns_text(&o, extra); for (int k = 0; k < 5; k++) *(u32 *)(void *)(v + 16 + k * 4) = dns_be32(m + q + k * 4); } }
+        else if (type == 16 || type == 13) { // các đoạn chữ có độ dài đứng trước
+            u32 k = 0; for (size_t q = d; q < d + len; q += 1 + m[q]) k++;
+            o.at = 160 + k * 8ull; *(u64 *)(void *)(r + 8) = dns_text(&o, name); size = 8 + k * 8; *(u32 *)(void *)v = k; k = 0;
+            for (size_t q = d; q < d + len && !bad; q += 1 + m[q]) { const u32 l = m[q]; if (q + 1 + l > d + len) { bad = true; break; } memcpy(extra, m + q + 1, l); extra[l] = 0; ((u64 *)(void *)(v + 8))[k++] = dns_text(&o, extra); }
+        } else { size = 4 + len; *(u32 *)(void *)v = len; if (4 + len > 160 - DNS_REC) { o.at = DNS_REC + 4 + len + 8; *(u64 *)(void *)(r + 8) = dns_text(&o, name); } memcpy(v + 4, m + d, len); } // loại khác: nguyên dữ liệu
+        *(u16 *)(void *)(r + 18) = (u16)size; at = d + len; if (bad) { free(r); e = DNS_BAD_PACKET; break; }
+        *link = (u64)r; link = (u64 *)(void *)r;
+    }
+    if (e) { for (u64 p = *out, q; p; p = q) q = *(u64 *)p, free((void *)p); *out = 0; return e; }
+    return *out ? 0 : DNS_NO_RECORD;
+}
+F(DnsExtractRecordsFromMessage_W) { return dns_extract(P(u8, 0), U32(1) & 0xffff, true, P(u64, 2)); }
+F(DnsExtractRecordsFromMessage_UTF8) { return dns_extract(P(u8, 0), U32(1) & 0xffff, false, P(u64, 2)); }
 ERR(DnsModifyRecordsInSet_A, 9005) ERR(DnsModifyRecordsInSet_UTF8, 9005) ERR(DnsReplaceRecordSetA, 9005) ERR(DnsReplaceRecordSetUTF8, 9005) ERR(DnsReplaceRecordSetW, 9005) // DNS_ERROR_RCODE_REFUSED: không máy chủ nào cho khách sửa vùng
 ERR(DnsServiceBrowse, E_NOTSUP) ERR(DnsServiceBrowseCancel, E_PARAM) ERR(DnsServiceDeRegister, E_NOTSUP) ERR(DnsServiceRegister, E_NOTSUP) ERR(DnsServiceRegisterCancel, E_PARAM) ERR(DnsServiceResolve, E_NOTSUP) ERR(DnsServiceResolveCancel, E_PARAM) ERR(DnsStartMulticastQuery, E_NOTSUP) ERR(DnsStopMulticastQuery, E_PARAM) F(DnsServiceFreeInstance) { proc_free(P(void, 0)); return 0; }
 // ======== ws2_32, mswsock ========
@@ -132,7 +183,7 @@ const Api api_mang2[] = {
     I(AllocateAndGetIfTableFromStack) I(AllocateAndGetIpAddrTableFromStack) I(AllocateAndGetIpForwardTableFromStack) I(AllocateAndGetIpNetTableFromStack) I(AllocateAndGetTcpTableFromStack) I(AllocateAndGetUdpTableFromStack) I(AllocateAndGetTcpExTableFromStack)
     I(CreateIpNetEntry) I(CreateProxyArpEntry) I(DeleteIpNetEntry) I(DeleteProxyArpEntry) I(SetIfEntry) I(SetIpForwardEntry) I(SetIpNetEntry) I(SetIpStatistics) I(SetIpTTL) I(SetTcpEntry) I(UnenableRouter) I(SetPerTcp6ConnectionEStats) I(GetTcpStatisticsEx) I(GetUdpStatisticsEx) I(GetIpStatisticsEx) I(GetIcmpStatistics) I(GetIcmpStatisticsEx)
     I(GetAnycastIpAddressTable) I(GetIpNetTable2) I(GetIfEntry2Ex) I(GetIfTable2Ex) I(GetUniDirectionalAdapterInfo) I(GetRTTAndHopCount) I(GetOwnerModuleFromTcpEntry) I(GetOwnerModuleFromTcp6Entry) I(GetPerTcp6ConnectionEStats) I(GetTcpTable2) I(GetTcp6Table2) I(GetUdp6Table) I(CreateSortedAddressPairs) I(IcmpParseReplies) I(Icmp6ParseReplies) I(ParseNetworkString)
-    D(DnsValidateName_A) D(DnsValidateName_W) D(DnsValidateName_UTF8) D(DnsNameCompare_A) D(DnsAcquireContextHandle_A) D(DnsAcquireContextHandle_W) D(DnsReleaseContextHandle) D(DnsFlushResolverCacheEntry_A) D(DnsFlushResolverCacheEntry_W) D(DnsFlushResolverCacheEntry_UTF8) D(DnsGetCacheDataTable) D(DnsRecordCompare) D(DnsRecordSetDetach) D(DnsRecordSetCompare) D(DnsWriteQuestionToBuffer_W) D(DnsWriteQuestionToBuffer_UTF8)
+    D(DnsExtractRecordsFromMessage_W) D(DnsExtractRecordsFromMessage_UTF8) D(DnsValidateName_A) D(DnsValidateName_W) D(DnsValidateName_UTF8) D(DnsNameCompare_A) D(DnsAcquireContextHandle_A) D(DnsAcquireContextHandle_W) D(DnsReleaseContextHandle) D(DnsFlushResolverCacheEntry_A) D(DnsFlushResolverCacheEntry_W) D(DnsFlushResolverCacheEntry_UTF8) D(DnsGetCacheDataTable) D(DnsRecordCompare) D(DnsRecordSetDetach) D(DnsRecordSetCompare) D(DnsWriteQuestionToBuffer_W) D(DnsWriteQuestionToBuffer_UTF8)
     D(DnsModifyRecordsInSet_A) D(DnsModifyRecordsInSet_UTF8) D(DnsReplaceRecordSetA) D(DnsReplaceRecordSetUTF8) D(DnsReplaceRecordSetW) D(DnsServiceBrowse) D(DnsServiceBrowseCancel) D(DnsServiceDeRegister) D(DnsServiceRegister) D(DnsServiceRegisterCancel) D(DnsServiceResolve) D(DnsServiceResolveCancel) D(DnsStartMulticastQuery) D(DnsStopMulticastQuery) D(DnsServiceFreeInstance)
     W(WPUCompleteOverlappedRequest) W(WSApSetPostRoutine) W(WSCEnableNSProvider) W(WSCEnumProtocols32) W(WSCGetApplicationCategory) W(WSCSetApplicationCategory) W(WSCInstallNameSpace) W(WSCUnInstallNameSpace) W(WSCInstallProvider64_32) W(WSCWriteProviderOrder) T("mswsock", EnumProtocolsA) T("mswsock", EnumProtocolsW)
     T("winhttp", WinHttpFreeProxyResultEx) T("winhttp", WinHttpFreeProxySettings) T("winhttp", WinHttpGetProxyForUrlEx2) T("winhttp", WinHttpGetProxyResultEx) T("winhttp", WinHttpReadProxySettings) T("winhttp", WinHttpWriteProxySettings) T("winhttp", WinHttpGetProxySettingsVersion)

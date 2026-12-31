@@ -473,6 +473,7 @@ u32 gdi_dc_window(u64 h) { gui_lock(); DC *d = dc_get(h); u32 w = d ? d->hwnd : 
 bool gdi_dc_reset(u64 h) { gui_lock(); DC *d = dc_get(h); bool t = d && d->touched; if (d) d->touched = false; gui_unlock(); return t; }
 
 // Chuẩn bị trước mỗi phép vẽ: tính lại vùng thấy được nếu cửa sổ đã dời.
+Pt win_dc_screen(u32 h, bool whole);                // nt_user.c
 static bool dc_begin(DC *d) {
     if (!d) return false;
     if (!d->mem && d->gen != win_gen) {
@@ -1524,7 +1525,7 @@ ORIGIN(ViewportExtEx, ve, true)
 ORIGIN(BrushOrgEx, borg, false)
 GDI(gdi32_OffsetViewportOrgEx) { DC *d = dc_get(arg(c, 0)); Pt *o = P(Pt, 3); if (!d) return 0; if (o) *o = d->st.vo; d->st.vo.x += I32(1); d->st.vo.y += I32(2); return 1; }
 GDI(gdi32_OffsetWindowOrgEx) { DC *d = dc_get(arg(c, 0)); Pt *o = P(Pt, 3); if (!d) return 0; if (o) *o = d->st.wo; d->st.wo.x += I32(1); d->st.wo.y += I32(2); return 1; }
-GDI(gdi32_GetDCOrgEx) { DC *d = dc_get(arg(c, 0)); Pt *o = P(Pt, 1); if (!d || !o) return 0; dc_begin(d); *o = d->org; return 1; }
+GDI(gdi32_GetDCOrgEx) { DC *d = dc_get(arg(c, 0)); Pt *o = P(Pt, 1); if (!d || !o) return 0; *o = d->mem ? (Pt){ 0, 0 } : win_dc_screen(d->hwnd, d->whole); return 1; }
 GDI(gdi32_LPtoDP) { DC *d = dc_get(arg(c, 0)); Pt *p = P(Pt, 1); if (!d) return 0; for (int i = 0; i < I32(2); i++) { const Dp q = dpt(d, p[i].x, p[i].y); p[i] = (Pt){ fix_round(q.x), fix_round(q.y) }; } return 1; }
 GDI(gdi32_DPtoLP) {
     DC *d = dc_get(arg(c, 0)); Pt *p = P(Pt, 1);
@@ -1676,8 +1677,13 @@ GDI(gdi32_GetClipRgn) { DC *d = dc_get(arg(c, 0)); Rgn *g = rgn_of(arg(c, 1)); i
 GDI(gdi32_GetRandomRgn) {
     DC *d = dc_get(arg(c, 0)); Rgn *g = rgn_of(arg(c, 1));
     if (!d || !g) return (u64)-1;
-    dc_begin(d);
-    rgn_copy(g, &d->eff);
+    if (U32(2) == 1 || U32(2) == 3) { if (!d->has_clip) return 0; rgn_copy(g, &d->clip); return 1; } // CLIPRGN, APIRGN: theo toạ độ thiết bị của DC
+    if (U32(2) != 4) return U32(2) == 2 ? 0 : (u64)-1;
+    dc_begin(d);                                    // SYSRGN: phần nhìn thấy của cửa sổ và vùng BeginPaint, không kể vùng cắt của chương trình, theo toạ độ màn hình
+    rgn_copy(g, &d->vis);
+    if (d->s) rgn_and_rect(g, (Rect){ 0, 0, d->s->w, d->s->h });
+    if (d->has_paint) { Rgn t = { 0 }; rgn_copy(&t, &d->paint); rgn_offset(&t, d->org.x, d->org.y); rgn_and(g, &t); rgn_free(&t); }
+    if (!d->mem) { const Pt at = win_dc_screen(d->hwnd, d->whole); rgn_offset(g, at.x - d->org.x, at.y - d->org.y); }
     return 1;
 }
 GDI(gdi32_GetClipBox) {

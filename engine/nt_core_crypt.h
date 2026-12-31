@@ -561,6 +561,64 @@ static u64 decode_object(Cpu *c, u64 type, const u8 *p, u32 n, u32 fl, u64 out, 
     }
     return crypt_decode_more ? crypt_decode_more(c, type, p, n, fl, out, pn) : fail(c, 2);
 }
+// Mã hoá DER
+typedef struct { u8 *p; u32 n; bool bad; } Der;
+static void der_raw(Der *d, const void *s, u32 n) { u8 *q = d->bad || n > 1u << 24 ? NULL : realloc(d->p, d->n + (size_t)n + 1); if (!q) { d->bad = true; return; } d->p = q; if (n) memcpy(q + d->n, s, n); d->n += n; }
+static void der_tlv(Der *d, u8 tag, const void *s, u32 n) { u8 h[6] = { tag, (u8)n }; u32 k = 2; if (n > 127) { u32 z = n > 0xffffff ? 4 : n > 0xffff ? 3 : n > 0xff ? 2 : 1; h[1] = (u8)(0x80 | z); while (z--) h[k++] = (u8)(n >> 8 * z); } der_raw(d, h, k); der_raw(d, s, n); }
+static void der_wrap(Der *d, u8 tag, Der *in) { d->bad |= in->bad; der_tlv(d, tag, in->p, in->n); free(in->p); *in = (Der){ 0 }; }
+static void der_int(Der *d, u8 tag, const u8 *le, u32 n, bool unsign) { // số nguyên, byte thấp trước
+    u8 *t = malloc(n + 2ull); if (!t) { d->bad = true; return; }
+    while (n > 1 && ((!le[n - 1] && (unsign || !(le[n - 2] & 0x80))) || (!unsign && le[n - 1] == 0xff && le[n - 2] & 0x80))) n--;
+    u32 k = 0; if (!n || (unsign && le[n - 1] & 0x80)) t[k++] = 0;
+    for (u32 i = n; i--;) t[k++] = le[i];
+    der_tlv(d, tag, t, k); free(t);
+}
+static void der_oid(Der *d, const char *s) {
+    u8 b[128]; u32 n = 0; u64 v[2] = { 0 }; int part = 0; if (!s) { d->bad = true; return; }
+    while (*s && n < 110) { char *e; u64 x = strtoull(s, &e, 10); if (e == s || (*e && *e != '.')) { d->bad = true; return; } s = *e ? e + 1 : e; if (part < 1) { v[part++] = x; continue; } if (part == 1) x += v[0] * 40, part++; u8 t[10]; int k = 0; do t[k++] = x & 127; while (x >>= 7); while (k--) b[n++] = (u8)(t[k] | (k ? 0x80 : 0)); }
+    if (part < 2) d->bad = true; else der_tlv(d, 6, b, n);
+}
+typedef struct { u32 n; const u8 *p; } DerIn;
+static void der_algid(Der *d, const u8 *a) { Der in = { 0 }; DerIn b; memcpy(&b, a + 8, 16); der_oid(&in, *(const char *const *)(const void *)a); if (b.n) der_raw(&in, b.p, b.n); else if (!in.bad && *a) der_tlv(&in, 5, NULL, 0); der_wrap(d, 0x30, &in); } // CRYPT_ALGORITHM_IDENTIFIER
+static void der_bits(Der *d, const u8 *a) { DerIn b; memcpy(&b, a, 16); const u8 un = a[16] & 7; u8 *t = malloc(b.n + 1ull); if (!t) { d->bad = true; return; } t[0] = b.n ? un : 0; if (b.n) memcpy(t + 1, b.p, b.n), t[b.n] &= (u8)(0xff << un); der_tlv(d, 3, t, b.n + 1); free(t); } // CRYPT_BIT_BLOB
+static bool der_name(Der *d, const u8 *a) { // CERT_NAME_INFO: các RDN, mỗi RDN là một tập thuộc tính {oid, kiểu, giá trị}
+    static const u8 tag[13] = { 0, 0, 4, 0x12, 0x13, 0x14, 0x15, 0x16, 0x19, 0x1a, 0x1b, 0x1c, 0x1e }; Der all = { 0 }; u32 n; const u8 *r; memcpy(&n, a, 4); memcpy(&r, a + 8, 8);
+    for (u32 i = 0; i < n; i++, r += 16) { Der set = { 0 }; u32 k; const u8 *q; memcpy(&k, r, 4); memcpy(&q, r + 8, 8);
+        for (; k--; q += 32) { Der one = { 0 }; u32 ty; DerIn v; memcpy(&ty, q + 8, 4); memcpy(&v, q + 16, 16); ty &= 0xff; der_oid(&one, *(const char *const *)(const void *)q);
+            if (ty == 13) { char *u = w2a_dup((const u16 *)(const void *)v.p, v.n ? (i64)(v.n / 2) : -1); if (u) der_tlv(&one, 0x0c, u, (u32)strlen(u)); else one.bad = true; free(u); } // UTF8String từ UTF-16
+            else if (ty == 12) { const u16 *w = (const u16 *)(const void *)v.p; const u32 z = v.n ? v.n / 2 : (u32)wlen(w); u8 *t = malloc(z * 2ull + 1); if (t) { for (u32 j = 0; j < z; j++) t[j * 2] = (u8)(w[j] >> 8), t[j * 2 + 1] = (u8)w[j]; der_tlv(&one, 0x1e, t, z * 2); free(t); } else one.bad = true; }
+            else if (ty == 1) der_raw(&one, v.p, v.n);                // đã mã hoá sẵn
+            else if (ty < 13 && tag[ty]) der_tlv(&one, tag[ty], v.p, v.n || ty == 2 ? v.n : v.p ? (u32)strlen((const char *)v.p) : 0);
+            else one.bad = true;
+            der_wrap(&set, 0x30, &one); }
+        der_wrap(&all, 0x31, &set); }
+    der_wrap(d, 0x30, &all); return true;
+}
+static void der_time(Der *d, u8 tag, const u8 *ft) { u64 t; memcpy(&t, ft, 8); const time_t s = (time_t)(t / 10000000) - (time_t)11644473600; struct tm m; char b[40]; if (!gmtime_r(&s, &m)) { d->bad = true; return; } if (tag == 0) tag = m.tm_year >= 50 && m.tm_year < 150 ? 0x17 : 0x18; if (tag == 0x17 && (m.tm_year < 50 || m.tm_year >= 150)) { d->bad = true; return; } const size_t n = strftime(b, sizeof b, tag == 0x17 ? "%y%m%d%H%M%SZ" : "%Y%m%d%H%M%SZ", &m); der_tlv(d, tag, b, (u32)n); }
+static u64 encode_object(Cpu *c, u64 type, const u8 *s, u32 fl, u64 out, u32 *pn) {
+    Der d = { 0 }, in = { 0 }; DerIn b; if (!s || !pn) return fail(c, E_PARAM);
+    if (type >= 0x10000) { const char *o = (const char *)type; if (!strcmp(o, "1.2.840.113549.1.1.1")) type = 19; else { log_api("CryptEncodeObject: chưa có kiểu %s", o); return fail(c, 2); } }
+    if (wow_on && type != 19 && type != 27 && type != 29 && type != 17 && type != 30) return fail(c, 2); // struct 32 bit có con trỏ chưa được đổi
+    switch (type) {
+        case 19: { u32 h[5]; memcpy(h, s, 20); if (h[2] != 0x31415352 || h[3] > 16384) return fail(c, E_PARAM); der_int(&in, 2, s + 20, h[3] / 8, true); der_int(&in, 2, s + 16, 4, true); der_wrap(&d, 0x30, &in); break; } // RSA_CSP_PUBLICKEYBLOB
+        case 8: der_algid(&in, s); der_bits(&in, s + 24); der_wrap(&d, 0x30, &in); break; // X509_PUBLIC_KEY_INFO
+        case 7: der_name(&d, s); break;                               // X509_NAME
+        case 74: der_algid(&d, s); break;                             // X509_ALGORITHM_IDENTIFIER
+        case 25: memcpy(&b, s, 16); der_tlv(&d, 4, b.p, b.n); break;  // X509_OCTET_STRING
+        case 26: der_bits(&d, s); break;                              // X509_BITS
+        case 27: der_int(&d, 2, s, 4, false); break;                  // X509_INTEGER
+        case 28: memcpy(&b, s, 16); der_int(&d, 2, b.p, b.n, false); break; // X509_MULTI_BYTE_INTEGER
+        case 38: memcpy(&b, s, 16); der_int(&d, 2, b.p, b.n, true); break; // X509_MULTI_BYTE_UINT
+        case 29: der_int(&d, 10, s, 4, false); break;                 // X509_ENUMERATED
+        case 30: der_time(&d, 0, s); break;                  // X509_CHOICE_OF_TIME
+        case 17: der_time(&d, 0x17, s); break;                        // PKCS_UTC_TIME
+        case 73: der_oid(&d, *(const char *const *)(const void *)s); break; // X509_OBJECT_IDENTIFIER
+        default: log_api("CryptEncodeObject: chưa có kiểu %d", (int)type); return fail(c, 2);
+    }
+    const u64 r = d.bad ? fail(c, 0x80093100u) : decode_out(c, d.p, d.n, fl, out, pn); free(d.p); return r; // CRYPT_E_ASN1_ERROR
+}
+F(CryptEncodeObject) { return encode_object(c, arg(c, 1), P(u8, 2), 0, arg(c, 3), P(u32, 4)); }
+F(CryptEncodeObjectEx) { return encode_object(c, arg(c, 1), P(u8, 2), U32(3), arg(c, 5), P(u32, 6)); }
 F(CryptDecodeObject) { return decode_object(c, arg(c, 1), P(u8, 2), U32(3), U32(4) & ~0x8000u, arg(c, 5), P(u32, 6)); }
 F(CryptDecodeObjectEx) { return decode_object(c, arg(c, 1), P(u8, 2), U32(3), U32(4), arg(c, 6), P(u32, 7)); }
 
@@ -598,4 +656,4 @@ F(CryptUnprotectMemory) { u32 n = U32(1); if (n % 16) return fail(c, E_PARAM); A
     V2(CryptAcquireContext) V(CryptReleaseContext) V(CryptContextAddRef) V(CryptGenRandom) V2(CryptEnumProviders) V(CryptGetProvParam) V(CryptSetProvParam) V(CryptCreateHash) V(CryptHashData) V(CryptHashSessionKey) V(CryptGetHashParam) V(CryptSetHashParam) \
     V(CryptDuplicateHash) V(CryptDestroyHash) V(CryptDeriveKey) V(CryptGenKey) V(CryptImportKey) V(CryptExportKey) V(CryptDuplicateKey) V(CryptDestroyKey) V(CryptSetKeyParam) V(CryptGetKeyParam) V(CryptEncrypt) V(CryptDecrypt) V2(CryptVerifySignature) V2(CryptSignHash) \
     V(CryptGetUserKey) V(MD5Init) V(MD5Update) V(MD5Final) N(MD5Init) N(MD5Update) N(MD5Final) C3(CryptBinaryToStringA) C3(CryptBinaryToStringW) C3(CryptStringToBinaryA) C3(CryptStringToBinaryW) C3(CryptImportPublicKeyInfo) C3(CryptImportPublicKeyInfoEx) C3(CryptImportPublicKeyInfoEx2) \
-    C3(CryptDecodeObject) C3(CryptDecodeObjectEx) C3(CryptProtectData) C3(CryptUnprotectData) C3(CryptProtectMemory) C3(CryptUnprotectMemory)
+    C3(CryptEncodeObject) C3(CryptEncodeObjectEx) C3(CryptDecodeObject) C3(CryptDecodeObjectEx) C3(CryptProtectData) C3(CryptUnprotectData) C3(CryptProtectMemory) C3(CryptUnprotectMemory)

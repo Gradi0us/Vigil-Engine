@@ -30,7 +30,62 @@ static const ApiFn vt_vis[] = { o_QueryInterface, o_AddRef, o_Release, dc_ok, vi
 M(tgt, root) { Target *t = P(Target, 0); Visual *n = P(Visual, 1); ob_keep(n); ob_put(t->root); t->root = n; return 0; }
 static void tgt_fin(void *p) { Target *t = p; pthread_mutex_lock(&dc_mu); for (Target **q = &targets; *q; q = &(*q)->next) if (*q == t) { *q = t->next; break; } pthread_mutex_unlock(&dc_mu); ob_put(t->root); }
 static const ApiFn vt_tgt[] = { o_QueryInterface, o_AddRef, o_Release, tgt_root };
-static u64 chain_hwnd(void *sc) { u64 h = 0; if (dxgi_chain_window) return dxgi_chain_window(sc); static const Guid sc1 = { 0x790a45f7, 0x0d42, 0x4876, { 0x98, 0x3a, 0x0a, 0x55, 0xcf, 0xe6, 0xf4, 0xaa } }; void *s = NULL; if (com_qi(sc, &sc1, &s) || !s) return 0; const u64 a[1] = { (u64)&h }; if (com_call(s, 19, 1, a)) h = 0; com_release(s); return h; }
+// Mặt vẽ riêng: chương trình vẽ vào một ảnh D3D11 giữ nguyên nội dung; EndDraw chép sang khung sau của một chuỗi khung Composition, Commit mới đưa ra màn.
+typedef struct DcSurf { Ob o; struct DcSurf *next; void *d3d, *cx, *tex, *chain; u32 w, h, fmt, alpha; bool drawing, dirty; } DcSurf;
+typedef struct { Ob o; void *d3d; } Dev;                              // d3d: ID3D11Device đứng sau thiết bị vẽ mà chương trình đưa, có thể NULL
+static DcSurf *surfs;                                                   // cùng khoá dc_mu
+static const Guid ID_D3D11 = { 0xdb6f6ddb, 0xac77, 0x4e88, { 0x82, 0x53, 0x81, 0x9d, 0xf9, 0xbb, 0xf1, 0x40 } }, ID_DXGIDEV = { 0x54ec77fa, 0x1377, 0x44e6, { 0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c } },
+    ID_FAC2 = { 0x50c83a1c, 0xe072, 0x4c48, { 0x87, 0xb0, 0x36, 0x30, 0xfa, 0x36, 0xa6, 0xd0 } }, ID_TEX2D = { 0x6f15aaf2, 0xd208, 0x4e89, { 0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c } },
+    ID_SURF[] = { { 0xbb8a4953, 0x2c99, 0x4f5a, { 0x96, 0xf5, 0x48, 0x19, 0x02, 0x7f, 0xa3, 0xac } }, { 0xae471c51, 0x5f53, 0x4a24, { 0x8d, 0x3e, 0xd0, 0xc3, 0x9c, 0x30, 0xb3, 0xf0 } } }, ID_SFAC = { 0xe334bc12, 0x3937, 0x4e02, { 0x85, 0xeb, 0xfc, 0xf4, 0xeb, 0x30, 0xd2, 0xc8 } };
+static void dcs_drop(DcSurf *f) { com_release(f->tex); com_release(f->chain); f->tex = f->chain = NULL; }
+static u32 dcs_make(DcSurf *f) { // ảnh giữ nội dung và chuỗi khung cùng cỡ
+    void *dev = NULL, *ad = NULL, *fac = NULL; u32 r = com_qi(f->d3d, &ID_DXGIDEV, &dev);
+    const u32 td[11] = { f->w, f->h, 1, 1, f->fmt, 1, 0, 0, 0x28, 0, 0 }, sd[12] = { f->w, f->h, f->fmt, 0, 1, 0, 0x20, 2, 0, 3, f->alpha, 0 };
+    const u64 t[3] = { (u64)td, 0, (u64)&f->tex }, a[1] = { (u64)&ad }, g[2] = { (u64)&ID_FAC2, (u64)&fac }, k[4] = { (u64)f->d3d, (u64)sd, 0, (u64)&f->chain };
+    if (!(r >> 31)) r = com_call(f->d3d, 5, 3, t);
+    if (!(r >> 31)) r = com_call(dev, 7, 1, a);
+    if (!(r >> 31)) r = com_call(ad, 6, 2, g);
+    if (!(r >> 31)) r = com_call(fac, 24, 4, k);
+    com_release(fac); com_release(ad); com_release(dev);
+    if (r >> 31) dcs_drop(f);
+    return r;
+}
+static void dcs_fin(void *p) { DcSurf *f = p; pthread_mutex_lock(&dc_mu); for (DcSurf **q = &surfs; *q; q = &(*q)->next) if (*q == f) { *q = f->next; break; } pthread_mutex_unlock(&dc_mu); dcs_drop(f); com_release(f->cx); com_release(f->d3d); }
+M(srf, BeginDraw) { // (khung vẽ, iid, ra, lệch)
+    DcSurf *f = P(DcSurf, 0); const i32 *r = P(i32, 1); if (!P(void *, 3) || !P(Guid, 2) || !P(i32, 4)) return E_INVALIDARG; *P(void *, 3) = NULL;
+    if (r && (r[0] < 0 || r[1] < 0 || r[2] > (i64)f->w || r[3] > (i64)f->h || r[0] >= r[2] || r[1] >= r[3])) return E_INVALIDARG;
+    if (f->drawing) return 0x88980801u;                               // DCOMPOSITION_ERROR_SURFACE_BEING_RENDERED
+    if (!f->tex) { const u32 e = dcs_make(f); if (e >> 31) return e; }
+    const u32 e = com_qi(f->tex, P(Guid, 2), P(void *, 3)); if (e >> 31) return e;
+    P(i32, 4)[0] = P(i32, 4)[1] = 0; f->drawing = true; return 0;
+}
+M(srf, EndDraw) {
+    DcSurf *f = P(DcSurf, 0); void *back = NULL; if (!f->drawing) return 0x88980802u; // DCOMPOSITION_ERROR_SURFACE_NOT_BEING_RENDERED
+    f->drawing = false; const u64 a[3] = { 0, (u64)&ID_TEX2D, (u64)&back }; const u32 r = com_call(f->chain, 9, 3, a); if (r >> 31) return r;
+    const u64 k[2] = { (u64)back, (u64)f->tex }; com_call(f->cx, 47, 2, k); com_release(back); f->dirty = true; return 0;
+}
+M(srf, SuspendDraw) { return P(DcSurf, 0)->drawing ? 0 : 0x88980802u; }
+M(srf, Scroll) { return E_NOTIMPL; }
+M(srf, Resize) { DcSurf *f = P(DcSurf, 0); if (f->drawing) return 0x88980801u; if (!U32(1) || !U32(2) || U32(1) > 16384 || U32(2) > 16384) return E_INVALIDARG; if (f->w != U32(1) || f->h != U32(2)) dcs_drop(f), f->w = U32(1), f->h = U32(2), f->dirty = false; return 0; }
+static const ApiFn vt_srf[] = { o_QueryInterface, o_AddRef, o_Release, srf_BeginDraw, srf_EndDraw, srf_SuspendDraw, srf_SuspendDraw, srf_Scroll, srf_Resize, dc_ok };
+static u32 dcs_new(void *d3d, u32 w, u32 h, u32 fmt, u32 alpha, int kinds, void **out) {
+    if (!out) return E_INVALIDARG;
+    *out = NULL; if (!d3d) return 0x887A0004u;                        // DXGI_ERROR_UNSUPPORTED: thiết bị vẽ không phải D3D11 (Direct2D chưa vẽ được vào mặt này)
+    if (!w || !h || w > 16384 || h > 16384 || alpha > 3 || (fmt != 87 && fmt != 28 && fmt != 10)) return E_INVALIDARG; // BGRA8, RGBA8, RGBA16F
+    DcSurf *f = ob_new(sizeof *f, VT(srf, "IDCompositionVirtualSurface"), ID_SURF, kinds, dcs_fin); if (!f) return E_OUTOFMEMORY;
+    f->d3d = com_addref(d3d); f->w = w; f->h = h; f->fmt = fmt; f->alpha = alpha == 1 ? 1 : 3; const u64 a[1] = { (u64)&f->cx }; com_call(d3d, 40, 1, a);
+    pthread_mutex_lock(&dc_mu); f->next = surfs; surfs = f; pthread_mutex_unlock(&dc_mu); *out = f; return 0;
+}
+static void dcs_flush(void) { DcSurf *l[64]; int n = 0; pthread_mutex_lock(&dc_mu); for (DcSurf *f = surfs; f && n < 64; f = f->next) if (f->dirty) f->dirty = false, l[n++] = ob_keep(f); pthread_mutex_unlock(&dc_mu); while (n--) { const u64 a[2] = { 0, 0 }; com_call(l[n]->chain, 8, 2, a); ob_put(l[n]); } }
+static void dev_fin(void *p) { com_release(((Dev *)p)->d3d); }
+static void *d3d_of(void *u) { void *d = NULL; return u && !(com_qi(u, &ID_D3D11, &d) >> 31) ? d : NULL; }
+M(dev, surface) { return dcs_new(P(Dev, 0)->d3d, U32(1), U32(2), U32(3), U32(4), 1, P(void *, 5)); }
+M(dev, vsurface) { return dcs_new(P(Dev, 0)->d3d, U32(1), U32(2), U32(3), U32(4), 2, P(void *, 5)); }
+static const ApiFn vt_sfac[] = { o_QueryInterface, o_AddRef, o_Release, dev_surface, dev_vsurface };
+M(dev, factory) { OUT(2); if (!arg(c, 1)) return E_INVALIDARG; Dev *d = ob_new(sizeof *d, VT(sfac, "IDCompositionSurfaceFactory"), &ID_SFAC, 1, dev_fin); if (d) d->d3d = d3d_of(P(void, 1)); GIVE(d); }
+static u64 chain_hwnd(void *sc) {
+    if (*(u64 *)sc == VT(srf, "IDCompositionVirtualSurface") && !(sc = ((DcSurf *)sc)->chain)) return 0;
+     u64 h = 0; if (dxgi_chain_window) return dxgi_chain_window(sc); static const Guid sc1 = { 0x790a45f7, 0x0d42, 0x4876, { 0x98, 0x3a, 0x0a, 0x55, 0xcf, 0xe6, 0xf4, 0xaa } }; void *s = NULL; if (com_qi(sc, &sc1, &s) || !s) return 0; const u64 a[1] = { (u64)&h }; if (com_call(s, 19, 1, a)) h = 0; com_release(s); return h; }
 static void vis_place(u64 host, Visual *v, float x, float y, int deep) { // từ dưới lên: hình cha trước, con sau
     x += v->x + v->m[4]; y += v->y + v->m[5];
     const u64 h = v->content ? chain_hwnd(v->content) : 0;
@@ -44,30 +99,31 @@ static void vis_place(u64 host, Visual *v, float x, float y, int deep) { // từ
     }
     if (deep < 32) for (int i = 0; i < v->kids; i++) vis_place(host, v->kid[i], x, y, deep + 1);
 }
-M(dev, Commit) { Target *l[64]; int n = 0; pthread_mutex_lock(&dc_mu); for (Target *t = targets; t && n < 64; t = t->next) if (t->root) l[n++] = ob_keep(t); pthread_mutex_unlock(&dc_mu); while (n--) { vis_place(l[n]->hwnd, l[n]->root, 0, 0, 0); ob_put(l[n]); } return 0; }
+M(dev, Commit) { Target *l[64]; int n = 0; pthread_mutex_lock(&dc_mu); for (Target *t = targets; t && n < 64; t = t->next) if (t->root) l[n++] = ob_keep(t); pthread_mutex_unlock(&dc_mu); while (n--) { vis_place(l[n]->hwnd, l[n]->root, 0, 0, 0); ob_put(l[n]); } dcs_flush(); return 0; }
 M(dev, stats) { u64 *s = P(u64, 1); if (!s) return E_INVALIDARG; u64 f = 0, now = 0; WIN("kernel32", "QueryPerformanceFrequency", (u64)&f); WIN("kernel32", "QueryPerformanceCounter", (u64)&now); s[0] = now; ((u32 *)s)[2] = 60; ((u32 *)s)[3] = 1; s[2] = now; s[3] = f; s[4] = now + f / 60; return 0; }
 static u32 tgt_new(u64 hwnd, void **out) { if (!out) return E_INVALIDARG; *out = NULL; if (!U32W("IsWindow", hwnd)) return E_INVALIDARG; pthread_mutex_lock(&dc_mu); for (Target *t = targets; t; t = t->next) if (t->hwnd == hwnd) { pthread_mutex_unlock(&dc_mu); return 0x88980800u; } pthread_mutex_unlock(&dc_mu); // DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED
     Target *t = ob_new(sizeof *t, VT(tgt, "IDCompositionTarget"), ID_TGT, 1, tgt_fin); if (!t) return E_OUTOFMEMORY; t->hwnd = hwnd; pthread_mutex_lock(&dc_mu); t->next = targets; targets = t; pthread_mutex_unlock(&dc_mu); *out = t; return 0; }
 M(dev, target) { return tgt_new(arg(c, 1), P(void *, 3)); }
 M(dev, visual) { OUT(1); Visual *v = ob_new(sizeof *v, VT(vis, "IDCompositionVisual2"), ID_VIS, 2, vis_fin); if (v) v->m[0] = v->m[3] = 1; GIVE(v); }
-M(dev, surface) { if (P(u64, 5)) *P(u64, 5) = 0; return 0x887A0004u; }                     // DXGI_ERROR_UNSUPPORTED: mặt vẽ riêng của DirectComposition chưa có, chương trình quay về chuỗi khung
 M(dev, no1) { if (P(u64, 1)) *P(u64, 1) = 0; return E_NOTIMPL; }
 M(dev, no2) { if (P(u64, 2)) *P(u64, 2) = 0; return E_NOTIMPL; }
 static const ApiFn vt_prop[] = { o_QueryInterface, o_AddRef, o_Release, dc_ok, dc_ok, dc_ok, dc_ok, dc_ok, dc_ok, dc_ok, dc_ok, dc_ok, dc_ok, dc_ok, dc_ok, dc_ok, dc_ok, dc_ok, dc_ok, dc_ok, dc_ok, dc_ok, dc_ok, dc_ok, dc_ok, dc_ok, dc_ok };
 M(dev, prop) { OUT(1); GIVE(ob_new(sizeof(Prop), VT(prop, "IDCompositionEffect"), ID_PROP, 4, NULL)); }
 M(dev, group) { OUT(3); GIVE(ob_new(sizeof(Prop), VT(prop, "IDCompositionEffect"), ID_PROP, 4, NULL)); }
 M(dev, state) { if (!P(u32, 1)) return E_INVALIDARG; *P(u32, 1) = 1; return 0; }
-static const ApiFn vt_dev1[] = { o_QueryInterface, o_AddRef, o_Release, dev_Commit, dc_ok, dev_stats, dev_target, dev_visual, dev_surface, dev_surface, dev_no2, dev_no2, dev_prop, dev_prop, dev_prop, dev_prop, dev_prop, dev_group, dev_prop, dev_prop, dev_prop, dev_prop, dev_group, dev_prop, dev_prop, dev_no1, dev_state },
-    vt_dev2[] = { o_QueryInterface, o_AddRef, o_Release, dev_Commit, dc_ok, dev_stats, dev_visual, dev_no2, dev_surface, dev_surface, dev_prop, dev_prop, dev_prop, dev_prop, dev_prop, dev_group, dev_prop, dev_prop, dev_prop, dev_prop, dev_group, dev_prop, dev_prop, dev_no1, dev_target, dev_no2, dev_no2 };
-static u32 dcomp_new(const Guid *iid, void **out) {
+static const ApiFn vt_dev1[] = { o_QueryInterface, o_AddRef, o_Release, dev_Commit, dc_ok, dev_stats, dev_target, dev_visual, dev_surface, dev_vsurface, dev_no2, dev_no2, dev_prop, dev_prop, dev_prop, dev_prop, dev_prop, dev_group, dev_prop, dev_prop, dev_prop, dev_prop, dev_group, dev_prop, dev_prop, dev_no1, dev_state },
+    vt_dev2[] = { o_QueryInterface, o_AddRef, o_Release, dev_Commit, dc_ok, dev_stats, dev_visual, dev_factory, dev_surface, dev_vsurface, dev_prop, dev_prop, dev_prop, dev_prop, dev_prop, dev_group, dev_prop, dev_prop, dev_prop, dev_prop, dev_group, dev_prop, dev_prop, dev_no1, dev_target, dev_no2, dev_no2 };
+static u32 dcomp_new(void *draw, const Guid *iid, void **out) {
     if (!out || !iid) return E_INVALIDARG; *out = NULL;
-    if (guid_eq(iid, &ID_DEV1)) return (*out = ob_new(sizeof(Ob), VT(dev1, "IDCompositionDevice"), &ID_DEV1, 1, NULL)) ? 0 : E_OUTOFMEMORY;
-    if (guid_eq(iid, &ID_DEV2[0]) || guid_eq(iid, &ID_DEV2[1]) || !iid->a) return (*out = ob_new(sizeof(Ob), VT(dev2, "IDCompositionDesktopDevice"), ID_DEV2, 2, NULL)) ? 0 : E_OUTOFMEMORY;
-    log_api("dcomp: chưa có giao diện %08x", iid->a); return E_NOINTERFACE;
+    if (guid_eq(iid, &ID_DEV1)) *out = ob_new(sizeof(Dev), VT(dev1, "IDCompositionDevice"), &ID_DEV1, 1, dev_fin);
+    else if (guid_eq(iid, &ID_DEV2[0]) || guid_eq(iid, &ID_DEV2[1]) || !iid->a) *out = ob_new(sizeof(Dev), VT(dev2, "IDCompositionDesktopDevice"), ID_DEV2, 2, dev_fin);
+    else { log_api("dcomp: chưa có giao diện %08x", iid->a); return E_NOINTERFACE; }
+    if (!*out) return E_OUTOFMEMORY;
+    ((Dev *)*out)->d3d = d3d_of(draw); return 0;
 }
-W(dcomp, DCompositionCreateDevice) { return dcomp_new(P(Guid, 1), P(void *, 2)); }
-W(dcomp, DCompositionCreateDevice2) { return dcomp_new(P(Guid, 1), P(void *, 2)); }
-W(dcomp, DCompositionCreateDevice3) { return dcomp_new(P(Guid, 1), P(void *, 2)); }
+W(dcomp, DCompositionCreateDevice) { return dcomp_new(P(void, 0), P(Guid, 1), P(void *, 2)); }
+W(dcomp, DCompositionCreateDevice2) { return dcomp_new(P(void, 0), P(Guid, 1), P(void *, 2)); }
+W(dcomp, DCompositionCreateDevice3) { return dcomp_new(P(void, 0), P(Guid, 1), P(void *, 2)); }
 W(dcomp, DCompositionCreateSurfaceHandle) { if (!P(u64, 2)) return E_INVALIDARG; return (*P(u64, 2) = WIN("kernel32", "CreateEventW", 0, 0, 0, 0)) ? 0 : E_OUTOFMEMORY; }
 W(dcomp, DCompositionAttachMouseWheelToHwnd) { return U32W("IsWindow", arg(c, 1)) != 0; }
 W(dcomp, DCompositionAttachMouseDragToHwnd) { return U32W("IsWindow", arg(c, 1)) != 0; }

@@ -7,6 +7,7 @@ typedef struct { u16 o32, o64, len; u8 kind; } WowField;             // kind 0: 
 typedef struct { u16 size32, size64; u16 first, count; u8 sized; } WowLayout; // sized: ô đầu là cỡ của struct
 typedef struct { Guid iid; u32 first; u16 count; const char *name; } WowIface; // giao diện COM: chữ ký từng hàm nằm liền nhau trong wow_methods
 extern const i16 wow_hooks[16];              // [loại móc + 1]: 1 + số trong wow_cbs, 0 nếu lParam không phải đổi
+enum { WOW_CBT = 0x7fff };                   // số giả cho móc WH_CBT: kiểu của lParam tuỳ mã nên không có chữ ký cố định
 void wow_cb_note(u32 fn, u32 sig);
 extern const char *const wow_cbs[];         // chữ ký các kiểu callback có tham số phải đổi
 extern const char wow_methods[]; extern const WowIface wow_ifaces[]; extern const u32 wow_iface_count;
@@ -34,6 +35,7 @@ bool wow_is_rev(u64 v);                      // v là bản đại diện của 
 u64 wow_engine_at(Cpu *c, u64 at, int n, const u64 *v); // nt_wow_api.c
 u32 wow_stub_named(const char *dll, const char *name, u64 at64);
 u32 wow_door_of(u64 at64);
+const char *wow_stub_name(u64 at);
 bool wow_prepare_teb(Thread *owner);
 void wow_release_teb(Cpu *c);
 void wow_thread(Cpu *c);
