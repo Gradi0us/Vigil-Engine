@@ -679,6 +679,8 @@ static void event_fill(Obj *old, Obj *now) {
     event_peek(old, &manual, &set); s->param = manual; atomic_store(&s->state, set);
 }
 static u64 sync_open(Cpu *c, const char *name, u32 type, u32 param, u32 state, bool own, bool create, u32 access);
+extern bool obj_access_ok(const void *, u32); // nt_core_sec.h
+const void *shared_slot(Obj *o); const void *shared_slot(Obj *o) { return ((Shared *)o)->s; }
 bool event_share(Cpu *c, u64 h);
 bool event_share(Cpu *c, u64 h) { // event riêng chưa ai chờ thì dời vào bảng chung. Không dời được thì để nguyên
     extern bool event_peek(Obj *, bool *, bool *), handle_swap(Obj *, Obj *, int, void (*)(Obj *, Obj *));
@@ -734,7 +736,7 @@ static u64 sync_open(Cpu *c, const char *name, u32 type, u32 param, u32 state, b
         if (s->type) { hit = s; break; }
         room = s; // chủ cũ đã chết hết
     }
-    if (hit) { old = true; if (hit->type != type) err = E_HANDLE; }
+    if (hit) { old = true; if (hit->type != type) err = E_HANDLE; else if (!obj_access_ok(hit, access)) err = 5; } // DACL chương trình đã đặt: từ chối
     else if (!create) err = E_NOFILE;
     else if (!room && *top < S_SLOTS - 1) room = sync_at(++*top);
     else if (!room) { for (u32 i = 1; i < S_SLOTS && !room; i++) { sync_prune(sync_at(i)); if (!sync_at(i)->type) room = sync_at(i); } if (!room) err = 1450; }

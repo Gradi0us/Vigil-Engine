@@ -295,11 +295,37 @@ AW(ConvertSecurityDescriptorToStringSecurityDescriptor) { // (sd, bản, phần,
     if (what & 0x18 && sd_ctl(s) & 0x10) n += acl_text(sd_part(s, SD_SACL), sd_ctl(s), true, o + n, 65536 - n);
     *P(u64, 3) = task_str(o, w); if (P(u32, 4)) *P(u32, 4) = (u32)n + 1; free(o); return 1;
 }
-// Mọi đối tượng cho đọc ra cùng một bộ mô tả: chủ là người dùng, ai trong máy cũng toàn quyền
-static u8 *sd_default(u32 what, u32 *size) { // người gọi free
-    static const char *const who[] = { "S-1-5-18", "S-1-5-32-544", USER_SID }; u8 acl[256] = { 0 }; u32 at = 8; Sid own = *sid_user(), grp = sid_make("S-1-5-21-0-1447642960-1-513"); void *p[4] = { what & 1 ? &own : NULL, what & 2 ? &grp : NULL, NULL, what & 4 ? acl : NULL };
+// Đối tượng chưa ai đặt quyền thì đọc ra cùng một bộ mô tả: chủ là người dùng, ai trong máy cũng toàn quyền
+static u8 *sd_with(u32 what, Acl *own_acl, u32 *size) { // người gọi free
+    static const char *const who[] = { "S-1-5-18", "S-1-5-32-544", USER_SID }; u8 acl[256] = { 0 }; u32 at = 8; Sid own = *sid_user(), grp = sid_make("S-1-5-21-0-1447642960-1-513"); void *p[4] = { what & 1 ? &own : NULL, what & 2 ? &grp : NULL, NULL, what & 4 ? own_acl ? (void *)own_acl : acl : NULL };
     for (int i = 0; i < 3; i++) { Sid s = sid_make(who[i]); u32 m = 0x1F01FF, z = 8 + sid_len(&s); acl[at + 2] = (u8)z; memcpy(acl + at + 4, &m, 4); memcpy(acl + at + 8, &s, z - 8); at += z; }
     acl[0] = 2; acl[2] = (u8)at; acl[4] = 3; u32 n = sd_pack(p, what & 4 ? 4 : 0, NULL, 0); u8 *o = malloc(n); sd_pack(p, what & 4 ? 4 : 0, o, n); *size = n; return o;
+}
+static u8 *sd_default(u32 what, u32 *size) { return sd_with(what, NULL, size); }
+// DACL chương trình đã đặt cho một đối tượng nhân (event, mutex, semaphore...): đọc lại thấy đúng bản đó, và mở lại theo tên thì phải qua nó.
+// Bảng không giữ đối tượng: hàm huỷ của đối tượng được bọc để gỡ dòng của nó. Đối tượng dùng chung (nt_proc.c) nhận ra nhau qua ô của chúng; quyền chỉ có hiệu lực trong tiến trình đã đặt, tới khi handle dùng để đặt đóng lại.
+extern const void *shared_slot(Obj *o);
+static const void *sd_key(Obj *o) { return o->type == OBJ_SHARED ? shared_slot(o) : o; }
+typedef struct ObjSd { struct ObjSd *next; Obj *o; const void *key; void (*destroy)(Obj *); Acl *acl; } ObjSd;
+static ObjSd *obj_sds; static pthread_mutex_t obj_sd_mu = PTHREAD_MUTEX_INITIALIZER; static _Atomic int obj_sd_n;
+static void obj_sd_gone(Obj *o) {
+    void (*d)(Obj *) = NULL; pthread_mutex_lock(&obj_sd_mu); for (ObjSd **p = &obj_sds; *p; p = &(*p)->next) if ((*p)->o == o) { ObjSd *q = *p; *p = q->next; d = q->destroy; free(q->acl); free(q); atomic_fetch_sub(&obj_sd_n, 1); break; } pthread_mutex_unlock(&obj_sd_mu);
+    if (d) d(o);
+}
+static Acl *key_acl(const void *key) { // bản sao, người gọi free; NULL: chưa ai đặt
+    if (!atomic_load(&obj_sd_n)) return NULL; Acl *a = NULL; pthread_mutex_lock(&obj_sd_mu); for (ObjSd *q = obj_sds; q; q = q->next) if (q->key == key && q->acl) { a = malloc(q->acl->size); if (a) memcpy(a, q->acl, q->acl->size); break; } pthread_mutex_unlock(&obj_sd_mu); return a;
+}
+static Acl *obj_acl(Obj *o) { return key_acl(sd_key(o)); }
+static void obj_acl_set(Obj *o, const Acl *a) { // NULL: ai cũng được
+    Acl *k = a ? malloc(a->size) : NULL; if (k) memcpy(k, a, a->size); const void *key = sd_key(o); pthread_mutex_lock(&obj_sd_mu); ObjSd *q = obj_sds; while (q && q->key != key) q = q->next;
+    if (!q && k) { q = calloc(1, sizeof *q); q->o = o; q->key = key; q->destroy = o->destroy; o->destroy = obj_sd_gone; q->next = obj_sds; obj_sds = q; atomic_fetch_add(&obj_sd_n, 1); }
+    if (q) { free(q->acl); q->acl = k; } pthread_mutex_unlock(&obj_sd_mu);
+}
+static bool token_member(const void *sid);
+bool obj_access_ok(const void *key, u32 want); bool obj_access_ok(const void *key, u32 want) { // luật của AccessCheck, chỉ với đối tượng đã đặt DACL. want ~0: toàn quyền trên event, mutex, semaphore
+    Acl *a = key_acl(key); if (!a) return true; u32 got = 0x60000, deny = 0; if (want == ~0u || want & 0x10000000) want = 0x1F0003; if (want & 0x80000000) want |= 0x20000; if (want & 0x40000000) want |= 0x20002; if (want & 0x20000000) want |= 0x120000; const bool max = want & 0x02000000; want &= 0x1fffff;
+    for (u32 i = 0; i < a->count; i++) { u8 *p = acl_at(a, i); u32 m; if (!p) break; if (p[1] & 8 || p[0] > 1 || !token_member(p + 8)) continue; memcpy(&m, p + 4, 4); if (m & 0x10000000) m |= 0x1fffff; if (p[0]) deny |= m & ~got; else got |= m & ~deny; }
+    free(a); return max || (want & got) == want;
 }
 static u64 sd_copy(Cpu *c, u32 what, void *out, u32 cap, u32 *need) { u32 n; u8 *s = sd_default(what, &n); if (need) *need = n; bool ok = out && cap >= n; if (ok) memcpy(out, s, n); free(s); return ok ? 1 : fail(c, E_SMALLBUF); }
 AW(GetFileSecurity) { STR(p, 0); char h[PMAX]; if (!host_of(c, p, h)) return 0; if (access(h, F_OK)) return fail(c, path_err(h)); return sd_copy(c, U32(1), P(void, 2), U32(3), P(u32, 4)); }
@@ -325,23 +351,32 @@ F(GetKernelObjectSecurity) {
         if (P(u32, 4)) *P(u32, 4) = 0;
         return fail(c, 50); // ERROR_NOT_SUPPORTED
     }
+    Obj *o = arg(c, 0) < ~0xffull ? handle_get(arg(c, 0), OBJ_ANY) : NULL; Acl *a = o ? obj_acl(o) : NULL; obj_put(o);
+    if (a) { u32 n; u8 *s = sd_with(U32(1), a, &n); free(a); if (P(u32, 4)) *P(u32, 4) = n; const bool ok = P(void, 2) && U32(3) >= n; if (ok) memcpy(P(void, 2), s, n); free(s); return ok ? 1 : fail(c, E_SMALLBUF); }
     return sd_copy(c, U32(1), P(void, 2), U32(3), P(u32, 4));
 }
 F(GetUserObjectSecurity) { return sd_copy(c, *P(u32, 1), P(void, 2), U32(3), P(u32, 4)); }
 F(NtQuerySecurityObject) { return sd_copy(c, U32(1), P(void, 2), U32(3), P(u32, 4)) ? 0 : NTS_SMALL; }
-static u64 sd_info(Cpu *c, int first) { // (…, phần, **chủ, **nhóm, **dacl, **sacl, **sd)
-    static const int order[4] = { SD_OWNER, SD_GROUP, SD_DACL, SD_SACL }; u32 n; u8 *s = sd_default(U32(first), &n), *o = heap_alloc(&proc_heap, n, false); memcpy(o, s, n); free(s); if (!P(u64, first + 5) && !P(u64, first + 1) && !P(u64, first + 2) && !P(u64, first + 3)) { heap_free(&proc_heap, o); return E_PARAM; }
+static u64 sd_info(Cpu *c, int first, Acl *acl) { // (…, phần, **chủ, **nhóm, **dacl, **sacl, **sd)
+    static const int order[4] = { SD_OWNER, SD_GROUP, SD_DACL, SD_SACL }; u32 n; u8 *s = sd_with(U32(first), acl, &n), *o = heap_alloc(&proc_heap, n, false); memcpy(o, s, n); free(s); if (!P(u64, first + 5) && !P(u64, first + 1) && !P(u64, first + 2) && !P(u64, first + 3)) { heap_free(&proc_heap, o); return E_PARAM; }
     for (int i = 0; i < 4; i++) if (P(u64, first + 1 + i)) *P(u64, first + 1 + i) = (u64)sd_part(o, order[i]);
     if (P(u64, first + 5)) *P(u64, first + 5) = (u64)o;
     return 0;
 }
-AW(GetNamedSecurityInfo) { if (U32(1) == 1) { STR(p, 0); char h[PMAX]; if (!host_of(c, p, h)) return get_err(c); if (access(h, F_OK)) return path_err(h); } return sd_info(c, 2); }
-F(GetSecurityInfo) { return sd_info(c, 2); }
+AW(GetNamedSecurityInfo) { if (U32(1) == 1) { STR(p, 0); char h[PMAX]; if (!host_of(c, p, h)) return get_err(c); if (access(h, F_OK)) return path_err(h); } return sd_info(c, 2, NULL); }
+F(GetSecurityInfo) { Obj *o = U32(1) == 6 ? handle_get(arg(c, 0), OBJ_ANY) : NULL; Acl *a = o ? obj_acl(o) : NULL; obj_put(o); const u64 e = sd_info(c, 2, a); free(a); return e; }
 // Đặt quyền: nhận nhưng quyền thật vẫn là của Linux, nên chỉ báo lỗi khi tệp không có
 AW(SetFileSecurity) { STR(p, 0); char h[PMAX]; if (!host_of(c, p, h)) return 0; return access(h, F_OK) ? fail(c, path_err(h)) : 1; }
 AW(SetNamedSecurityInfo) { if (U32(1) == 1) { STR(p, 0); char h[PMAX]; if (!host_of(c, p, h)) return get_err(c); if (access(h, F_OK)) return path_err(h); } return 0; }
-F(SetSecurityInfo) { return 0; }
-F(SetKernelObjectSecurity) { return 1; }
+F(SetSecurityInfo) { // (handle, loại, phần, chủ, nhóm, dacl, sacl)
+    if (U32(1) == 6 && U32(2) & 4) { Acl *a = P(Acl, 5); if (a && !acl_used(a)) return 1336; Obj *o = handle_get(arg(c, 0), OBJ_ANY); if (!o) return E_HANDLE; obj_acl_set(o, a); obj_put(o); }
+    return 0;
+}
+F(SetKernelObjectSecurity) { // (handle, phần, sd)
+    const u8 *d = P(u8, 2); if (!d) return fail(c, E_PARAM);
+    if (U32(1) & 4) { Acl *a = sd_ctl(d) & 4 ? sd_part(d, SD_DACL) : NULL; if (a && !acl_used(a)) return fail(c, 1336); Obj *o = handle_get(arg(c, 0), OBJ_ANY); if (!o) return 0; obj_acl_set(o, a); obj_put(o); }
+    return 1;
+}
 F(SetUserObjectSecurity) { return 1; }
 F(NtSetSecurityObject) { return 0; }
 typedef struct { u32 mask, mode, inherit, pad; u64 multi; u32 op, form, type, pad2; u64 name; } Explicit; // EXPLICIT_ACCESS 48 byte

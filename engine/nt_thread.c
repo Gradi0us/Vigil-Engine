@@ -665,6 +665,7 @@ extern Obj *sync_handle(Cpu *, u64, int, u32);
 extern int sync_group(Cpu *, const u64 *, Obj **, int);
 extern u64 handle_new_access(Obj *, u32);
 extern u32 sync_name(const char *name, char *out, size_t cap) __attribute__((weak)); extern bool sync_name_taken(const char *name);
+extern bool obj_access_ok(const void *, u32); // nt_core_sec.h: DACL chương trình đã đặt
 static u64 publish_access(Cpu *c, Obj *o, const char *name, u32 access) {
     char key[300]; const u32 bad = sync_name && name && *name ? sync_name(name, key, sizeof key) : 0; // nt_proc.c: bỏ tiền tố, không gian tên riêng, tên quá dài
     if (bad || (name && *name && sync_name_taken(name))) { obj_put(o); return fail(c, bad ? bad : ERR_BAD_HANDLE); }
@@ -675,6 +676,7 @@ static u64 publish_access(Cpu *c, Obj *o, const char *name, u32 access) {
         int type = o->type;
         obj_put(o); o = old;
         if (old->type != type) { obj_put(old); return fail(c, ERR_BAD_HANDLE); }
+        if (!obj_access_ok(o, access)) { obj_put(o); return fail(c, 5); }
         e = ERR_EXISTS; break;
     }
     u64 h = handle_new_access(o, access);
@@ -690,6 +692,7 @@ static u64 open_named(Cpu *c, int type, bool wide) {
     Obj *o = named_get(name);
     if (!o) return fail(c, ERR_NOT_FOUND);
     if (o->type != type) { obj_put(o); return fail(c, ERR_BAD_HANDLE); }
+    if (!obj_access_ok(o, U32(0))) { obj_put(o); return fail(c, 5); }
     u64 h = handle_new_access(o, U32(0));
     if (!h) obj_put(o);
     return h;
