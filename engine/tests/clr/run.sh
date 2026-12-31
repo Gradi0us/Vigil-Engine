@@ -12,6 +12,10 @@ for t; do
     exe=$out/$t.exe; ref=; opt=
     for r in $(sed -n 's,^// ref:,,p' "$t.cs"); do ref="$ref -r:$api/$r"; done
     grep -q unsafe "$t.cs" && opt=-unsafe
+    # "// manifest: tệp": gắn manifest vào exe (tài nguyên RT_MANIFEST số 1)
+    for r in $(sed -n 's,^// manifest:,,p' "$t.cs"); do
+        python3 -I -c 'import struct,sys; d=open(sys.argv[1],"rb").read(); h=lambda n,k,i: struct.pack("<IIHHHHIHHII",n,32,65535,k,65535,i,0,0,0,0,0); open(sys.argv[2],"wb").write(h(0,0,0)+h(len(d),24,1)+d+bytes(-len(d)%4))' "$r" "$out/$t.res" && opt="$opt -win32res:$out/$t.res"
+    done
     if [ ! "$exe" -nt "$t.cs" ]; then mcs $std -platform:x64 -debug- -nologo -warn:0 $opt $ref -out:"$exe" "$t.cs" || { bad=$((bad + 1)); list="$list $t(mcs)"; continue; }; fi
     # Mono của máy khác .NET Framework ở chỗ nào thì dùng đáp án ghi sẵn <tên>.want
     if [ -f "$t.want" ]; then cp "$t.want" "$out/$t.want"

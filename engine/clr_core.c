@@ -182,10 +182,12 @@ ClrThread *clr_attach(Cpu *c) { // luồng Windows gọi vào .NET lần đầu
 typedef struct { Object *th, *in, *start; u64 h; Object *arg; i32 stack; bool fg; Dom *dom; } Start;
 static void thread_over(ClrThread *t);
 static pthread_key_t exit_key; static void on_exit_key(void *p) { ClrThread *t = p; if (clr_self != t || !t) return; if (atomic_load(&t->native)) gc_enter(t); thread_over(t); } // ExitThread giữa chừng
+// Như .NET: mọi luồng có mã managed đều đã vào căn hộ COM của nó (STA hoặc MTA) trước khi mã chương trình chạy. Luồng xong thì ole32 tự dọn.
+static void com_enter(ClrThread *t) { if ((i32)WIN("ole32", CoInitializeEx, 0, FLD(t->internal, off_apart, u8) ? 0 : 2) < 0) FLD(t->internal, off_apart, u8) = 2; }
 static void run_thread(void *p) {
     static pthread_once_t once = PTHREAD_ONCE_INIT; extern void clr_mk_exit_key(void); pthread_once(&once, clr_mk_exit_key);
     Start *s = p; ClrThread *t = thread_make(&self->cpu, s->stack > (16 << 20) ? (u64)s->stack : 16 << 20);
-    Object *volatile start = s->start, *volatile arg = s->arg; Object *in = s->in; bool fg = s->fg; t->dom = t->home = s->dom; thread_bind(t, s->th, in); t->fg = fg; if (FLD(in, off_apart, u8) == 2) FLD(in, off_apart, u8) = 1; pthread_setspecific(exit_key, t); gch_free(s->h); free(s);
+    Object *volatile start = s->start, *volatile arg = s->arg; Object *in = s->in; bool fg = s->fg; t->dom = t->home = s->dom; thread_bind(t, s->th, in); t->fg = fg; if (FLD(in, off_apart, u8) == 2) FLD(in, off_apart, u8) = 1; pthread_setspecific(exit_key, t); gch_free(s->h); free(s); com_enter(t);
     Class *c = start->cls; mth_sig(c->invoke);
     Object *x = FLD(in, off_state, u32) & 128 ? NULL : clr_invoke_catch(t, c->invoke, (u64[]){ (u64)start, (u64)arg }, NULL);
     if (x && !tp_quiet(x)) clr_unhandled(t, x);
@@ -476,7 +478,7 @@ IC(th_resume) {
 static pthread_mutex_t tp_m = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t tp_cv = PTHREAD_COND_INITIALIZER; static i64 tp_total; static i32 tp_want, tp_idle, tp_n, tp_min, tp_max = 32767, tp_iomin, tp_iomax = 1000; static bool tp_gate; static u64 tp_progress;
 typedef struct TpJob { struct TpJob *next; void (*fn)(ClrThread *, void *); void *arg; } TpJob; static TpJob *tp_jobs, **tp_tail = &tp_jobs;
 static void tp_work(void *x) {
-    (void)x; ClrThread *t = clr_attach(&self->cpu); t->pool = true; FLD(t->internal, off_pool, u8) = 1; FLD(t->internal, off_state, u32) = TS_BACKGROUND; FLD(t->internal, off_apart, u8) = 1;
+    (void)x; ClrThread *t = clr_attach(&self->cpu); t->pool = true; FLD(t->internal, off_pool, u8) = 1; FLD(t->internal, off_state, u32) = TS_BACKGROUND; FLD(t->internal, off_apart, u8) = 1; com_enter(t);
     static Method *cb; if (!cb) cb = cls_method(cls_get("System.Threading", "_ThreadPoolWaitCallback"), "PerformWaitCallback", 0);
     gc_leave(t); pthread_mutex_lock(&tp_m);
     for (;;) {
@@ -534,7 +536,8 @@ IC(en_machine) { u16 b[64]; u32 n = 64; RET(String *, WIN("kernel32", GetCompute
 IC(en_user) { u16 b[256]; u32 n = 256; RET(String *, WIN("advapi32", GetUserNameW, (u64)b, (u64)&n) && n ? str_u16(t, b, (i32)n - 1) : str_utf8(t, "user")); }
 IC(en_nl) { RET(String *, str_utf8(t, "\r\n")); }
 IC(en_plat) { RET(i32, 2); } // Win32NT
-IC(en_osver) { u32 v[80] = { 284 }; WIN("ntdll", RtlGetVersion, (u64)v); char b[64]; if (v[1] < 6 || v[1] >= 10) { v[1] = 6; v[2] = 2; v[3] = 9200; } snprintf(b, sizeof b, "%u.%u.%u.0", v[1], v[2], v[3]); RET(String *, str_utf8(t, b)); }
+// .NET Framework hỏi GetVersionEx: exe không khai supportedOS Windows 10 trong manifest thì nhận 6.2.9200, có khai thì nhận bản thật
+IC(en_osver) { u32 v[80] = { 284 }; WIN("kernel32", GetVersionExW, (u64)v); char b[64]; snprintf(b, sizeof b, "%u.%u.%u.0", v[1], v[2], v[3]); RET(String *, str_utf8(t, b)); }
 IC(en_tick) { RET(i32, (i32)WIN("kernel32", GetTickCount, 0)); }
 IC(en_args) { Array *volatile v = arr_new(t, K.a_string, g_argc); for (int i = 0; i < g_argc; i++) { String *s = str_utf8(t, g_argv[i]); ARR(v, String *)[i] = s; } RET(Array *, v); }
 IC(en_getvar) { const char *nm = A(char *, 0); u16 w[512]; a2w(nm, -1, w, 512); u16 *b = malloc(65536); const u32 n = (u32)WIN("kernel32", GetEnvironmentVariableW, (u64)w, (u64)b, 32767); String *s = n || !t->last_err ? str_u16(t, b, (i32)n) : NULL; free(b); RET(String *, s); }
@@ -749,7 +752,7 @@ void clr_main(Cpu *c) {
     if (!im->entry || im->cli_flags & 0x10) clr_unsupported("điểm vào không phải mã IL");
     Method *m = mth_token(im, im->entry, NULL, NULL); if (!m) { if (clr_pending_type_error()) clr_throw_type_error(t); die("clr: không có điểm vào"); }
     mth_sig(m); if (clr_pending_type_error()) clr_throw_type_error(t);
-    const bool sta = cls_custom_attr(im, m->row << 5 | 0, "System", "STAThreadAttribute") != 0; FLD(t->internal, off_apart, u8) = sta ? 0 : 1; if (sta) WIN("ole32", OleInitialize, 0);
+    const bool sta = cls_custom_attr(im, m->row << 5 | 0, "System", "STAThreadAttribute") != 0; FLD(t->internal, off_apart, u8) = sta ? 0 : 1; if (sta) WIN("ole32", OleInitialize, 0); else com_enter(t);
     if (clr_trace) fprintf(stderr, "vigil-clr: khởi động %.1f ms\n", ms_now() - t0);
     Class *mod = cls_typedef(im, 1); cls_members(mod); if (mod->cctor) cls_init(t, mod);
     Array *volatile args = NULL; if (m->nparams) { args = arr_new(t, K.a_string, g_argc > 0 ? g_argc - 1 : 0); for (int i = 1; i < g_argc; i++) { String *s = str_utf8(t, g_argv[i]); ARR(args, String *)[i - 1] = s; } }

@@ -1,0 +1,24 @@
+chính: STA hr=0 loại=3 kèm=0
+chính: đối tượng COM True
+chính: lớp lạ 80040154
+luồng thường: MTA hr=0 loại=1 kèm=0
+luồng thường: CoInitializeEx(0) = 1
+luồng thường: CoInitializeEx(2) = 80010106
+luồng thường: đối tượng COM True
+luồng thường: lớp lạ 80040154
+luồng MTA: MTA hr=0 loại=1 kèm=0
+luồng MTA: CoInitializeEx(0) = 1
+luồng MTA: CoInitializeEx(2) = 80010106
+luồng MTA: đối tượng COM True
+luồng MTA: lớp lạ 80040154
+luồng STA: STA hr=0 loại=0 kèm=0
+luồng STA: CoInitializeEx(0) = 80010106
+luồng STA: CoInitializeEx(2) = 1
+luồng STA: đối tượng COM True
+luồng STA: lớp lạ 80040154
+bể: MTA hr=0 loại=1 kèm=0
+bể: CoInitializeEx(2) = 80010106
+bể: đối tượng COM True
+bể: lớp lạ 80040154
+manifest có Windows 10: 10 True
+#thoát 0
