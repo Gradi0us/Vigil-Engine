@@ -25,8 +25,9 @@ typedef struct Ctx {
 } Ctx;
 typedef struct { u32 ins; Ctx *cx; u32 il; i32 table; } Fix;
 typedef struct Tr {
-    ClrThread *t; Method *m; Ins *code; u32 *ilm; u32 n, cap; Ent st[1024]; u32 sp; i32 top, max; u32 blk;
+    ClrThread *t; Method *m; Ins *code; u32 *ilm; u32 n, cap; u32 sp; i32 top, max; u32 blk;
     Fix *fix; u32 nfix, cfix; Ctx *cx; u32 il; bool fail, abort_inline; int depth; u32 inl_total; bool tail; JNote *jn; u32 njn, cjn;
+    Ent st[1024]; // để cuối: không phải xoá về 0, mục nào cũng được ghi trọn khi đẩy vào
 } Tr;
 static void note(Tr *t, i32 off, u32 size) { if (!clr_jit_on) return; for (u32 i = t->njn; i-- > 0 && i + 32 > t->njn;) if (t->jn[i].off == off && t->jn[i].size == size) return; if (t->njn == t->cjn) { t->cjn = t->cjn * 2 + 16; t->jn = realloc(t->jn, t->cjn * sizeof *t->jn); } t->jn[t->njn++] = (JNote){ off, size }; }
 
@@ -118,7 +119,9 @@ static int opnd(const u8 *p) {
     return 0;
 }
 u32 il_length(const u8 *p);
-static u32 il_len(const u8 *p) { const int n = opnd(p); const u32 b = p[0] == 0xfe ? 2 : 1; return n == 9 ? 5 + 4 * R32(p + 1) : b + (u32)(n == 0xff ? 0 : n); }
+static u8 il_tab[512]; // độ dài của từng mã, 0xfe xx ở nửa sau; 0: phải tính (switch)
+static void il_tab_init(void) { for (u32 o = 0; o < 512; o++) { const u8 b[2] = { o < 256 ? (u8)o : 0xfe, (u8)o }; if (o == 0xfe) continue; const int n = opnd(b); if (n != 9) il_tab[o] = (u8)((b[0] == 0xfe ? 2 : 1) + (n == 0xff ? 0 : n)); } }
+static u32 il_len(const u8 *p) { const u32 k = il_tab[*p == 0xfe ? 256u + p[1] : *p]; if (likely(k)) return k; const int n = opnd(p); const u32 b = p[0] == 0xfe ? 2 : 1; return n == 9 ? 5 + 4 * R32(p + 1) : b + (u32)(n == 0xff ? 0 : n); }
 u32 il_length(const u8 *p) { return il_len(p); }
 typedef struct { const u8 *il; u32 size, max; const u8 *eh; bool fat_eh, init; u32 neh, locals; } Body;
 static const u8 *local_sig(Image *im, u32 tok) { if (im->dyn && dyn_owns(im, tok)) return dyn_locals(im); return md_blob(im, md(im, T_SIGNATURE, tok & 0xffffff, 0), NULL); }
@@ -142,7 +145,7 @@ static void find_leaders(Ctx *cx) {
         i = next;
     }
 }
-static void ctx_free(Ctx *cx) { for (u32 i = 0; i < cx->size; i++) free(cx->shape[i]); free(cx->shape); free(cx->lead); free(cx->at); free(cx->loc); free(cx->av); }
+static void ctx_free(Ctx *cx) { for (u32 i = 0; i < cx->size; i++) if (cx->shape[i]) free(cx->shape[i]); free(cx->shape); free(cx->lead); free(cx->at); free(cx->loc); free(cx->av); }
 
 // ---- đọc và ghi bộ nhớ theo kiểu ----
 static const u16 op_ld[] = { [S_I1] = OP_LD_I1, [S_U1] = OP_LD_U1, [S_I2] = OP_LD_I2, [S_U2] = OP_LD_U2, [S_I4] = OP_LD4, [S_U4] = OP_LD4, [S_I8] = OP_LD8, [S_R4] = OP_LD4, [S_R8] = OP_LD8, [S_REF] = OP_LD8, [S_VT] = OP_LDV };
@@ -875,6 +878,7 @@ invalid:
 }
 
 // ---- thân do bộ chạy dựng ----
+void trans_setup(void); void trans_setup(void) { il_tab_init(); }
 static Ins *one_ins(Method *m, int op, u32 frame) { Ins *c = perm(2 * sizeof *c); c->h = op_table[op]; c->p = m; m->frame = frame; m->nins = 1; m->cl = NULL; return c; }
 static bool synth(ClrThread *t, Method *m) { // InternalCall, P/Invoke, Invoke của delegate, phương thức mảng
     Ins *c = NULL; const u32 fr = m->argsize + 32 + m->rsize;
@@ -900,7 +904,7 @@ bool clr_translate(ClrThread *th, Method *m) {
     if (synth(th, m)) { UNLOCK(); return true; } if (clr_pending_type_error()) { UNLOCK(); return false; }
     Body b; if (!method_body(m, &b)) { clr_type_error("System", "InvalidProgramException", "Method %s has no body.", m->name); UNLOCK(); return false; }
     if (m->is_open) { char n[512]; clr_type_error("System", "InvalidOperationException", "Could not execute the method '%s.%s' because either the method itself or the containing type is not fully instantiated.", cls_fullname(m->cls, n, sizeof n, 0), m->name); UNLOCK(); return false; }
-    Tr *t = calloc(1, sizeof *t); t->t = th; t->m = m;
+    Tr *t = malloc(sizeof *t); memset(t, 0, offsetof(Tr, st)); t->t = th; t->m = m;
     Ctx cx = { .m = m, .im = m->im, .il = b.il, .size = b.size, .g = mth_ctx(m) };
     cx.lead = calloc(b.size + 1, 1); cx.shape = calloc(b.size + 1, sizeof *cx.shape); cx.at = malloc((b.size + 2) * 4);
     cx.nargs = m->nparams + m->hasthis; cx.av = calloc(cx.nargs + 1, sizeof *cx.av); i32 off = 0;

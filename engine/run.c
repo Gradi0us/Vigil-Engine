@@ -624,7 +624,8 @@ u64 native_stub(const char *dll, const char *name, ApiFn fn) { // fn NULL: hàm 
     pthread_mutex_lock(&native_lock);
     if (native_count == STUB_MAX) die("quá nhiều hàm API");
     u32 k = native_count++;
-    groups[k] = fl_group(dll);
+    static const char *last; static int last_g; if (dll != last || !dll) { last_g = fl_group(dll); last = dll; } // dựng ảnh DLL gọi hàng nghìn lần liền với cùng một hằng chuỗi
+    groups[k] = last_g;
     natives[k].fn = fn; natives[k].dll = dll; natives[k].name = name;
     u8 *p = stubs + STUB * k;
     memcpy(p + 1, &k, 4);
@@ -749,10 +750,9 @@ void run_init(void) {
 }
 
 // Khi không dịch được: chạy từng lệnh, giữ lệnh đã giải mã trong một bảng nhỏ của từng luồng.
-typedef struct { u64 rip; Insn i; u8 raw[16]; } Decoded; // raw: byte gốc, để thấy chương trình tự sửa mã mà không báo (Java)
+typedef struct { u64 rip; u32 epoch; Insn i; u8 raw[16]; } Decoded; // epoch: lượt code_epoch lúc giải mã, khác thì ô coi như trống (không xoá cả bảng mỗi khi mã đổi). raw: byte gốc, để thấy chương trình tự sửa mã mà không báo (Java)
 enum { DECODED = 1 << 13, DECODED_JIT = 1 << 8 }; // có bộ dịch thì chỉ vài lệnh lẻ qua đây: 8192 ô là hơn nửa MB cho mỗi luồng
 static __thread Decoded *decoded;
-static __thread u32 decoded_epoch;
 static _Atomic u32 code_epoch;
 
 void x87_slow(Cpu *c);
@@ -771,17 +771,13 @@ static inline __attribute__((always_inline)) bool same_code(const Decoded *e, co
 static inline __attribute__((always_inline)) void step(Cpu *c) { // ép inline: vòng lặp thông dịch không được mất thêm một lần gọi
     if (__builtin_expect(c->ftag & 0x300, 0)) x87_slow(c); // bộ dịch để x87 ở dạng riêng
     u32 now = atomic_load_explicit(&code_epoch, memory_order_acquire), size = use_jit ? DECODED_JIT : DECODED;
-    if (!decoded || decoded_epoch != now) {
-        if (!decoded) decoded = calloc(size, sizeof(*decoded)); else memset(decoded, 0, size * sizeof(*decoded));
-        if (!decoded) die("hết bộ nhớ");
-        decoded_epoch = now;
-    }
+    if (__builtin_expect(!decoded, 0) && !(decoded = calloc(size, sizeof(*decoded)))) die("hết bộ nhớ");
     Decoded *e = &decoded[(c->rip * 0x9e3779b97f4a7c15ull) >> 51 & (size - 1)];
-    if (!c->rip || e->rip != c->rip || !same_code(e, (const u8 *)c->rip)) { // 0 cũng là dấu ô trống, không được chạy lệnh cũ
+    if (!c->rip || e->rip != c->rip || e->epoch != now || !same_code(e, (const u8 *)c->rip)) { // 0 cũng là dấu ô trống, không được chạy lệnh cũ
         e->rip = 0; // decode có thể vấp trang cấm và nhảy ra ngoài: không để lại ô nửa vời
         if (vm_noexec && seh_no_exec && c->rip && vm_noexec(c->rip)) { seh_no_exec(c); return; }
         bool ok = decode((const u8 *)c->rip, c->rip, &e->i);
-        if (ok && e->i.len <= sizeof e->raw) { memcpy(e->raw, (const void *)c->rip, e->i.len); e->rip = c->rip; }
+        if (ok && e->i.len <= sizeof e->raw) { memcpy(e->raw, (const void *)c->rip, e->i.len); e->rip = c->rip; e->epoch = now; }
     }
     execute(c, &e->i, c->rip + e->i.len);
 }

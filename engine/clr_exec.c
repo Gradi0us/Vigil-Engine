@@ -322,7 +322,9 @@ nre: SAVE; throw_nre(t);
 oor: SAVE; throw_oor(t);
     L_EXIT: SAVE; return;
 }
+extern void trans_setup(void);
 void exec_setup(void) {
+    trans_setup();
     clr_interp(NULL, NULL); clr_jit_init();
     entry_code[0].h = op_table[OP_NOP]; entry_code[1].h = op_table[OP_COUNT]; entry_method.ins = entry_code; entry_method.frame = 64; entry_method.name = ""; entry_method.nins = 2;
 }

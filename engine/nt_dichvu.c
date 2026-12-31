@@ -310,6 +310,7 @@ static u64 register_provider(Cpu *c) {
 }
 extern u64 native_stub(const char *,const char *,ApiFn);
 u64 svc_native_stub(const char *dll,const char *name,ApiFn fn) {
+    static __thread const char *plain; if (dll && dll == plain) return native_stub(dll,name,fn); // cùng con trỏ với lần trước và lần đó không có gì để thay
     if (fn && dll && name && (!strcmp(dll,"setupapi") || !strcmp(dll,"winmm") || !strcmp(dll,"dsound") ||
         !strcmp(dll,"dnsapi") || !strcmp(dll,"iphlpapi") || !strcmp(dll,"msi") || !strcmp(dll,"crypt32") || !strcmp(dll,"advapi32"))) {
         if (!strcmp(name,"EventRegister") && !strcmp(dll,"advapi32")) {
@@ -320,7 +321,7 @@ u64 svc_native_stub(const char *dll,const char *name,ApiFn fn) {
         atomic_store(&real_##n,fn); return native_stub(dll,name,call_##n); }
         SERVICE_APIS(BIND)
 #undef BIND
-    }
+    } else if (fn && dll && name) plain = dll;
     return native_stub(dll,name,fn);
 }
 #undef SERVICE_APIS

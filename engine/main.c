@@ -6,6 +6,7 @@
 #include <signal.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 void pe_start(const char *host_exe, bool check_only);
@@ -186,6 +187,7 @@ int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "--start") && qa_usb_mount(NULL))
         die("USB test volume unavailable");
 #endif
+    (void)syscall(SYS_membarrier, 16, 0, 0); // đăng ký khi còn một luồng thì xong ngay; đợi tới gate_init (đã có luồng khác) thì nhân phải chờ hết một lượt RCU, 5 tới 30 ms
     bool check = false, force_tso = false;
     int i = 1;
     if (argc == 3 && !strcmp(argv[1], "--start")) run_child(atoi(argv[2]));

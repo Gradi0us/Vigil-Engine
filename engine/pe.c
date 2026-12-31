@@ -96,12 +96,17 @@ extern const Api api_dxgi[] W, api_dll[] W, api_d3d11[] W, api_d3d9[] W, api_d3d
 static const Api *const tables[] = { api_loader, api_core, api_proc, api_thread, api_seh, api_crt, api_snd, api_gui, api_com, api_net, api_vk, api_dxgi, api_d3d11, api_d3d9, api_d3d12, api_d3dc,
     api_dinput, api_xaudio, api_gl, api_mf, api_d2d, api_dwrite, api_wic, api_gdiplus, api_d3dx, api_d3d8, api_ddraw, api_nhan, api_cuaso, api_nhan2, api_cuaso2, api_mang2, api_media2, api_msvcp, api_omp, api_dstorage, api_xml, api_rt, api_misc6, api_misc7, api_avi, api_dll };
 enum { TABLES = sizeof tables / sizeof *tables };
-typedef struct { const Api *a; u32 number; _Atomic u64 at; } Slot; // number: số của cửa API trong run.c
+typedef struct { const Api *a; u32 number, h; _Atomic u64 at; } Slot; // number: số của cửa API trong run.c. h: băm đủ 32 bit, để khỏi so chuỗi khi khác
+// Đoạn liền nhau cùng một DLL trong các bảng: dựng ảnh hay dò tên DLL chỉ duyệt vài trăm đoạn này, không phải hàng vạn hàm
+typedef struct { const char *dll; const Api *a; u32 n, dn; } Run;
+static Run *runs; static u32 run_n;
 static Slot *slots;
 static u32 slot_mask;
-static u32 hash_name(const char *dll, size_t dn, const char *n) { u32 h = 2166136261u; while (dn--) h = (h ^ (u8)*dll++) * 16777619u; h = (h ^ '!') * 16777619u; for (; *n; n++) h = (h ^ (u8)*n) * 16777619u; return h ^ h >> 15; }
+static u32 hash_dll(const char *dll, size_t dn) { u32 h = 2166136261u; while (dn--) h = (h ^ (u8)*dll++) * 16777619u; return (h ^ '!') * 16777619u; }
+static u32 hash_more(u32 h, const char *n) { for (; *n; n++) h = (h ^ (u8)*n) * 16777619u; return h ^ h >> 15; }
 static Slot *slot_find(const char *dll, size_t dn, const char *name) {
-    for (u32 h = hash_name(dll, dn, name); slots[h & slot_mask].a; h++) { const Api *a = slots[h & slot_mask].a; if (!strcmp(a->name, name) && !strncmp(a->dll, dll, dn) && !a->dll[dn]) return &slots[h & slot_mask]; }
+    const u32 full = hash_more(hash_dll(dll, dn), name);
+    for (u32 h = full; slots[h & slot_mask].a; h++) { if (slots[h & slot_mask].h != full) continue; const Api *a = slots[h & slot_mask].a; if (!strcmp(a->name, name) && !strncmp(a->dll, dll, dn) && !a->dll[dn]) return &slots[h & slot_mask]; }
     return NULL;
 }
 // Tên khác của cùng một hàm, như chính Windows xuất: _o_X của ucrtbase là X, Zw là Nt, setupapi nhắc lại CM_ của cfgmgr32, ncrypt nhắc lại BCrypt, ntdll có một phần CRT
@@ -122,10 +127,9 @@ static Slot *slot_named(const char *dll, size_t dn, const char *name) {
 }
 static int add_aliases(const char **out, int n, int max);
 int api_dlls(const char **out, int max) { // tên các DLL có trong bảng, không lặp
-    int n = 0; const char *last = "";
-    for (int k = 0; k < TABLES; k++) for (const Api *a = tables[k]; a && a->name; a++) {
-        if (a->dll == last || !strcmp(a->dll, last)) continue;
-        last = a->dll; int i = 0; while (i < n && strcmp(out[i], last)) i++;
+    int n = 0;
+    for (u32 k = 0; k < run_n; k++) {
+        const char *last = runs[k].dll; int i = 0; while (i < n && strcmp(out[i], last)) i++;
         if (i == n && n < max) out[n++] = last;
     }
     return add_aliases(out, n, max);
@@ -134,17 +138,22 @@ static void index_tables(void) {
     // Export the parser in every profile. VIGIL_HID_REPORTS controls which
     // devices offer descriptors, never the ABI of the system hid.dll.
     u32 n = 0, cap = 1024;
-    for (int k = 0; k < TABLES; k++) for (const Api *a = tables[k]; a && a->name; a++) n++;
+    u32 rc = 0; const char *was = NULL;
+    for (int k = 0; k < TABLES; k++) { was = NULL; for (const Api *a = tables[k]; a && a->name; a++, n++) { // a->dll trỏ cùng một hằng chuỗi thì chắc chắn cùng DLL; khác con trỏ mới phải so chữ
+        if (a->dll != was && (!was || strcmp(a->dll, was))) {
+            if (run_n == rc && !(runs = realloc(runs, (rc = rc * 2 + 512) * sizeof *runs))) die("hết bộ nhớ");
+            runs[run_n++] = (Run){ a->dll, a, 0, (u32)strlen(a->dll) };
+        }
+        was = a->dll; runs[run_n - 1].n++; } }
     while (cap < n * 2) cap *= 2;
     slots = calloc(cap, sizeof(*slots)); slot_mask = cap - 1;
     if (!slots) die("hết bộ nhớ");
-    for (int k = 0; k < TABLES; k++) for (const Api *a = tables[k]; a && a->name; a++) {
-        size_t dn = strlen(a->dll);
-        if (slot_find(a->dll, dn, a->name)) continue; // bảng đứng trước thắng
-        u32 h = hash_name(a->dll, dn, a->name);
-        while (slots[h & slot_mask].a) h++;
-        slots[h & slot_mask].a = a;
-    }
+    for (u32 k = 0; k < run_n; k++) { const Run *r = &runs[k]; const u32 hd = hash_dll(r->dll, r->dn);
+        for (const Api *a = r->a, *end = a + r->n; a < end; a++) {
+            const u32 full = hash_more(hd, a->name); u32 h = full; bool dup = false;
+            for (; slots[h & slot_mask].a && !dup; h++) { const Slot *s = &slots[h & slot_mask]; dup = s->h == full && !strcmp(s->a->name, a->name) && !strcmp(s->a->dll, a->dll); }
+            if (!dup) { slots[h & slot_mask].a = a; slots[h & slot_mask].h = full; } // bảng đứng trước thắng
+        } }
 }
 
 // ======== tên module ========
@@ -242,7 +251,7 @@ static int add_aliases(const char **out, int n, int max) {
 }
 static const char *builtin_keys(const char *bare) { // NULL nếu engine không có DLL đó. bare: viết thường, không đuôi
     for (size_t k = 0; k < sizeof(alias) / sizeof(*alias); k++) if (!strcmp(alias[k][0], bare)) return alias[k][1];
-    for (int k = 0; k < TABLES; k++) for (const Api *a = tables[k]; a && a->name; a++) if (!strcmp(a->dll, bare)) return a->dll;
+    for (u32 k = 0; k < run_n; k++) if (!strcmp(runs[k].dll, bare)) return runs[k].dll;
     return NULL;
 }
 
@@ -679,15 +688,16 @@ static const struct { const char *dll, *from, *names; } borrowed[] = {
 };
 static const struct { const char *dll, *to, *name; } same_as[] = { { "shell32", "ILCreateFromPathW", "ILCreateFromPath" }, { "xinput1_4", "XInputGetState", "XInputGetStateEx" }, { "xinput1_3", "XInputGetState", "XInputGetStateEx" } };
 
-typedef struct { const char *name; u32 number, ordinal, priority; } Export;
-static int by_name(const void *a, const void *b) { return strcmp(((const Export *)a)->name, ((const Export *)b)->name); }
+typedef struct { const char *name; u64 key; u32 number, ordinal, priority; } Export; // key: 8 chữ đầu, chữ đầu ở byte cao, so nhanh hơn strcmp
+static u64 name_key(const char *s) { u64 k = 0; for (int i = 0; i < 8; i++) { k <<= 8; if (*s) k |= (u8)*s++; } return k; }
+static int by_name(const void *a, const void *b) { const Export *x = a, *y = b; return x->key != y->key ? (x->key < y->key ? -1 : 1) : !(x->key & 0xff) ? 0 : strcmp(x->name + 8, y->name + 8); }
 static u32 assign_ordinals(Export *ex, int n, const char *bare, const OrdinalMap *map, size_t count, u32 top) {
     for (size_t k = 0; k < count; k++) if (!strcmp(map[k].dll, bare)) {
         char w[96];
         for (const char *p = map[k].names; *p;) {
             u32 o = (u32)strtoul(p, (char **)&p, 10); size_t w_n = strcspn(++p, " ");
             snprintf(w, sizeof(w), "%.*s", (int)w_n, p); p += w_n; if (*p) p++;
-            Export *e = bsearch(&(Export){ .name = w }, ex, (size_t)n, sizeof(*ex), by_name);
+            Export *e = bsearch(&(Export){ .name = w, .key = name_key(w) }, ex, (size_t)n, sizeof(*ex), by_name);
             if (e && !e->ordinal) e->ordinal = o;
             if (o > top) top = o;
         }
@@ -730,15 +740,15 @@ static Image *image_build(const char *bare, const char *keys) { // đang giữ m
     if (!ex || !im) die("hết bộ nhớ");
     for (const char *k = keys; *k;) {
         size_t kn = strcspn(k, " ");
-        for (int t = 0; t < TABLES; t++) for (const Api *a = tables[t]; a && a->name; a++) {
-            if (!a->fn || strncmp(a->dll, k, kn) || a->dll[kn]) continue;
+        for (u32 t = 0; t < run_n; t++) { if (runs[t].dn != kn || memcmp(runs[t].dll, k, kn)) continue; for (const Api *a = runs[t].a, *end = a + runs[t].n; a < end; a++) {
+            if (!a->fn) continue;
             if (absent_from(bare, a->name)) continue;
             Slot *s = slot_find(k, kn, a->name);
             if (!s || s->a != a || (!strcmp(bare, "comctl32") && has_word(only_v6, a->name)) || (!strcmp(bare, "kernel32") && has_word(base_only, a->name))) continue;
             if (!s->number) s->number = rd32((u8 *)native_stub(a->dll, a->name, opt_on(OPT_MISSING) ? missing_bind(a) : a->fn) + 1) + 1;
             if (n == cap && !(ex = realloc(ex, (size_t)(cap *= 2) * sizeof(*ex)))) die("hết bộ nhớ");
-            ex[n++] = (Export){ a->name, s->number, 0, (u32)(k - keys) };
-        }
+            ex[n++] = (Export){ a->name, name_key(a->name), s->number, 0, (u32)(k - keys) };
+        } }
         k += kn; if (*k) k++;
     }
     for (size_t k = 0; k < sizeof(borrowed) / sizeof(*borrowed); k++) if (!strcmp(borrowed[k].dll, bare)) for (const char *p = borrowed[k].names; *p;) {
@@ -747,10 +757,10 @@ static Image *image_build(const char *bare, const char *keys) { // đang giữ m
         if (!s || !s->a->fn) continue;
         if (!s->number) s->number = rd32((u8 *)native_stub(s->a->dll, s->a->name, opt_on(OPT_MISSING) ? missing_bind(s->a) : s->a->fn) + 1) + 1;
         if (n == cap && !(ex = realloc(ex, (size_t)(cap *= 2) * sizeof(*ex)))) die("hết bộ nhớ");
-        ex[n++] = (Export){ s->a->name, s->number, 0, 0xffffff };
+        ex[n++] = (Export){ s->a->name, name_key(s->a->name), s->number, 0, 0xffffff };
     }
     for (size_t k = 0; k < sizeof(same_as) / sizeof(*same_as); k++) if (!strcmp(same_as[k].dll, bare)) // hàm chỉ có số thứ tự, cùng thân với hàm khác
-        for (int i = 0; i < n; i++) if (!strcmp(ex[i].name, same_as[k].to)) { ex = realloc(ex, (size_t)(n + 2) * sizeof(*ex)); if (!ex) die("hết bộ nhớ"); cap = n + 2; ex[n] = ex[i]; ex[n++].name = same_as[k].name; break; }
+        for (int i = 0; i < n; i++) if (!strcmp(ex[i].name, same_as[k].to)) { ex = realloc(ex, (size_t)(n + 2) * sizeof(*ex)); if (!ex) die("hết bộ nhớ"); cap = n + 2; ex[n] = ex[i]; ex[n].key = name_key(same_as[k].name); ex[n++].name = same_as[k].name; break; }
     qsort(ex, (size_t)n, sizeof(*ex), by_name);
     // Ưu tiên khóa đứng trước. Số cửa phụ thuộc DLL nào được nạp trước.
     int uniq = 0;
