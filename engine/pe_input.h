@@ -96,7 +96,8 @@ static bool pe_in_copy(PeInput *s, uint8_t *dst, uint64_t pos, size_t n) {
 
 // On success release with pe_in_end(). The caller owns fd and memory even
 // on failure. No allocation based on e_lfanew or the length of an overlay.
-static unsigned pe_in_begin(PeInput *s, int fd, const uint8_t *memory, uint64_t n, bool x86) {
+static unsigned pe_in_begin(PeInput *s, int fd, const uint8_t *memory, uint64_t n, unsigned kind) { // kind: 1 là PE32, 2 là mở kiểu dữ liệu, máy nào cũng nhận
+    bool x86 = kind & 1;
     *s = (PeInput){ .fd=fd, .memory=memory, .length=n, .lanes=1 };
     if (!memory && n >= 4 * PE_CHUNK) {
         const char *trace = getenv("VIGIL_HISTORY");
@@ -111,7 +112,7 @@ static unsigned pe_in_begin(PeInput *s, int fd, const uint8_t *memory, uint64_t 
     if (memory) memcpy(fixed, memory+off, sizeof fixed);
     else if (!pe_in_read(fd, off, fixed, sizeof fixed)) return 193;
     if (pe_in32(fixed) != 0x4550) return 193;
-    if (pe_in16(fixed+4) != (x86 ? 0x14c : 0x8664)) return x86 ? 193 : 216;
+    if (!(kind & 2) && pe_in16(fixed+4) != (x86 ? 0x14c : 0x8664)) return x86 ? 193 : 216;
     unsigned sections = pe_in16(fixed+6), opt = pe_in16(fixed+20);
     if ((!x86 && (!sections || sections>96)) || opt < (x86 ? 224u : 112u)) return 193;
     unsigned span = 24 + opt + 40 * sections, min = x86 ? 0x100u : 0x108u;

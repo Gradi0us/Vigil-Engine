@@ -159,7 +159,7 @@ F(LdrGetDllDirectory) { UStr *u = USTR(0); u16 t[1024]; u32 n = (u32)WIN("GetDll
 F(LdrSetDllDirectory) { UStr *u = USTR(0); return WIN("SetDllDirectoryW", u ? u->buf : 0) ? 0 : to_status(get_err(c)); }
 static u64 ldr_list(Cpu *c) { u64 peb = *(u64 *)(c->gs + TEB_PEB); return *(u64 *)(peb + 0x18) + 0x10; } // InLoadOrderModuleList
 F(LdrEnumerateLoadedModules) { u64 h = ldr_list(c); for (u64 l = *(u64 *)h, n; l != h; l = n) { n = *(u64 *)l; u8 stop[8] = { 0 }; guest_call(c, arg(c, 1), 3, (u64[]){ l, arg(c, 2), (u64)stop }); if (stop[0]) break; } return 0; }
-F(LdrFindEntryForAddress) { u64 h = ldr_list(c); for (u64 l = *(u64 *)h; l != h; l = *(u64 *)l) { u64 base = *(u64 *)(l + 0x30); if (arg(c, 0) - base < *(u32 *)(l + 0x40)) { *P(u64, 1) = l; return 0; } } return 0x8000001Au; }
+F(LdrFindEntryForAddress) { u64 h = ldr_list(c); for (u64 l = *(u64 *)h; l != h; l = *(u64 *)l) { u64 base = *(u64 *)(l + 0x30); if (arg(c, 0) - base < *(u32 *)(l + 0x40)) { *P(u64, 1) = l; return 0; } } return 0xC0000135u; }
 F(LdrQueryImageFileExecutionOptions) { return 0xC0000034u; }
 F(LdrQueryImageFileExecutionOptionsEx) { return 0xC0000034u; }
 F(LdrOpenImageFileOptionsKey) { return 0xC0000034u; }

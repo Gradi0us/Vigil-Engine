@@ -413,7 +413,9 @@ static const char *sig_find(const char *name) {
         {"CorBindToRuntimeByCfg","sipiippJ4"},
         {"CorBindToRuntimeEx","sippippJ4"},
         {"CreateConfigStream","sipP"},
+        {"CreateDispatcherQueueController","siiiiP"},
         {"CreateFileMapping2","spppiiiqppi"},
+        {"CreateInteractionContext","siP"},
         {"CreateIoRing","siiqiiP"},
         {"CreateTextServices","siU00pI00"},
         {"D2D1ComputeMaximumScaleFactor","sfp"},
@@ -422,6 +424,12 @@ static const char *sig_find(const char *name) {
         {"D2D1SinCos","sifpp"},
         {"D2D1Tan","sff"},
         {"D2D1Vec3Length","sffff"},
+        {"DCICloseProvider","sip"},
+        {"DCICreateOffscreen","sipiiiiiiiip"},
+        {"DCICreateOverlay","sippp"},
+        {"DCICreatePrimary","sipp"},
+        {"DCIEnum","sippppp"},
+        {"DCIOpenProvider","sp"},
         {"DCompositionBoostCompositorClock","sii"},
         {"DCompositionGetFrameId","siip"},
         {"DCompositionWaitForCompositorClock","siiA0i"},
@@ -429,14 +437,24 @@ static const char *sig_find(const char *name) {
         {"DStorageGetFactory","sipJ0"},
         {"DStorageSetConfiguration","sip"},
         {"DStorageSetConfiguration1","sip"},
+        {"DXCoreCreateAdapterFactory","sipp"},
         {"DXGIDisableVBlankVirtualization","si"},
         {"DXVAHD_CreateDevice","sipippp"},
         {"DecodeRemotePointer","sippP"},
+        {"DestroyInteractionContext","sip"},
         {"DestroyRunningObjectTable","si"},
+        {"DiInstallDevice","sippppip"},
+        {"DiInstallDriverA","sippip"},
+        {"DiInstallDriverW","sippip"},
+        {"DiRollbackDriver","sipppip"},
+        {"DiShowUpdateDevice","sipppip"},
+        {"DiUninstallDevice","sipppip"},
         {"DirectInputCreateA","sipiIaeU00"},
         {"DirectInputCreateEx","sipipJ2U00"},
         {"DirectInputCreateW","sipiIafU00"},
         {"EncodeRemotePointer","sippP"},
+        {"EnumProcessModules","sippip"},
+        {"EnumProcessModulesEx","sippipi"},
         {"FDICopy","cipppippp"},
         {"FDICreate","cppppppppip"},
         {"FDIDestroy","cip"},
@@ -445,21 +463,29 @@ static const char *sig_find(const char *name) {
         {"FlsGetValue2","spi"},
         {"FreeAddrInfoA","sip"},
         {"GetAddrInfoA","sippT39P"},
+        {"GetDCRegionData","sipip"},
         {"GetEnabledExtendedFeatures","sqq"},
+        {"GetExpandedResourceExclusiveCpuCount","sip"},
         {"GetFileVersion","sippip"},
         {"GetIoRingInfo","sipp"},
         {"GetMachineTypeAttributes","siip"},
+        {"GetModuleInformation","sipppi"},
         {"GetNameInfoA","sipipipii"},
         {"GetProcAddressForCaller","spppp"},
+        {"GetProcessDefaultCpuSetMasks","sippip"},
         {"GetRealProcAddress","sipP"},
         {"GetRequestedRuntimeVersion","sippip"},
         {"GetRequestedRuntimeVersionForCLSID","sippipi"},
         {"GetSystemTimeAdjustmentPrecise","sippp"}, {"GetTempPath2A","siip"},
         {"GetTempPath2W","siip"},
+        {"GetThreadSelectedCpuSetMasks","sippip"},
         {"GetVersionFromProcess","sippip"},
         {"IsApiSetImplemented","sip"},
         {"IsIoRingOpSupported","sipi"},
         {"IsValidUILanguage","sii"},
+        {"K32EnumProcessModules","sippip"},
+        {"K32EnumProcessModulesEx","sippipi"},
+        {"K32GetModuleInformation","sipppi"},
         {"LoadStringRC","siipii"},
         {"LoadStringRCEx","siiipiip"},
         {"Ole32DllGetClassObject","sippJ1"},
@@ -472,12 +498,17 @@ static const char *sig_find(const char *name) {
         {"RichEdit10ANSIWndProc","sppipp"},
         {"RichEditANSIWndProc","sppipp"},
         {"RtlCopyMemory","sippi"},
+        {"SRRemoveRestorePoint","sii"},
+        {"SRSetRestorePointA","sipp"},
+        {"SRSetRestorePointW","sipp"},
         {"SetCPGlobal","sii"},
         // EXPLICIT_ACCESS is an input array sized by cCountOfExplicitEntries.
         {"SetEntriesInAclA","siiX4B0pP"},
         {"SetEntriesInAclW","siiX4B0pP"},
         {"SetIoRingCompletionEvent","sipp"},
         {"SetOaNoCache","si"},
+        {"SetProcessDefaultCpuSetMasks","sippi"},
+        {"SetThreadSelectedCpuSetMasks","sippi"},
         {"ShutdownTextServices","siU00"},
         {"StackWalkEx","siippppppppi"},
         {"SubmitIoRing","sipiip"},
@@ -511,6 +542,13 @@ static const char *sig_find(const char *name) {
         {"UiaRaiseTextEditTextChangedEvent","sipip"},
         {"UiaReturnRawElementProvider","sppipp"},
         {"ValidateLocale","sii"},
+        {"WMCheckURLExtension","sip"},
+        {"WMCreateEditor","sip"},
+        {"WMCreateProfileManager","sip"},
+        {"WMCreateReader","sipip"},
+        {"WMCreateSyncReader","sipip"},
+        {"WMCreateWriter","sipp"},
+        {"WMIsContentProtected","sipp"},
         {"WSARecvMsg","siiS38pYC08"},
         {"WTSEnableChildSessions","sii"},
         {"WTSEnumerateProcessesExA","sippiPp"},
@@ -720,6 +758,47 @@ u32 wow_stub_named(const char *dll, const char *name, u64 at64) { // at64: cửa
 done:
     pthread_mutex_unlock(&nat_mu);
     return stubs32 + k * STUB32;
+}
+
+// Cửa 32 bit nằm ngay trong ảnh của DLL tích hợp, để địa chỉ hàm thuộc về đúng module như trên Windows (móc hàm, lớp phủ và phần mềm
+// bảo vệ kiểm điều đó, hoặc tự đọc bảng xuất). Số trong cửa có bit cao; lần gọi đầu mới đổi ra số của nats.
+enum { DOOR_RANGES = 512, DOORS = 1 << 17 };
+static struct { u64 lo, hi; const Module *m; u32 first; } door_range[DOOR_RANGES];
+static _Atomic u32 door_ranges; static u32 door_n; static _Atomic u32 *door_k;
+u32 wow_door_add(Module *m, u64 at, u32 n);
+u32 wow_door_add(Module *m, u64 at, u32 n) { // pe.c, đang giữ khóa dựng ảnh
+    u32 r = atomic_load(&door_ranges);
+    if (!r) { pthread_mutex_lock(&nat_mu); if (!stubs32) stubs_make(); pthread_mutex_unlock(&nat_mu); }
+    if (!door_k) { door_k = (mmap)(NULL, DOORS * 4, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0); if (door_k == MAP_FAILED) die("hết bộ nhớ"); }
+    if (r == DOOR_RANGES || door_n + n > DOORS) die("quá nhiều hàm xuất của DLL tích hợp");
+    door_range[r].lo = at; door_range[r].hi = at + 16ull * n; door_range[r].m = m; door_range[r].first = door_n;
+    atomic_store(&door_ranges, r + 1);
+    door_n += n;
+    return 0x80000000u | door_range[r].first;
+}
+bool wow_door_at(u64 rip);
+bool wow_door_at(u64 rip) { for (u32 r = 0, n = atomic_load(&door_ranges); r < n; r++) if (rip >= door_range[r].lo && rip < door_range[r].hi) return true; return false; }
+u32 wow_door_of(u64 at64) { // cửa 64 bit trong ảnh -> cửa 32 bit cùng hàm, 0 nếu không phải
+    for (u32 r = 0, n = atomic_load(&door_ranges); r < n; r++) {
+        u64 bytes = door_range[r].hi - door_range[r].lo;
+        if (door_range[r].lo - at64 - 1 < bytes && !((door_range[r].lo - at64) & 15)) return (u32)(at64 + bytes);
+    }
+    return 0;
+}
+static u32 door_nat(u32 k) { // số trong cửa -> số của nats
+    k &= 0x7fffffff;
+    if (k >= DOORS || !door_k) return NATS;
+    u32 v = atomic_load_explicit(&door_k[k], memory_order_relaxed);
+    if (v) return v;
+    u32 r = 0, n = atomic_load(&door_ranges);
+    while (r + 1 < n && door_range[r + 1].first <= k) r++;
+    if (!n || k - door_range[r].first >= (door_range[r].hi - door_range[r].lo) / 16) return NATS;
+    const Module *m = door_range[r].m; const u8 *b = (const u8 *)m->base; u32 i = k - door_range[r].first, e, names, at;
+    memcpy(&e, b + 0x80 + 24 + 96, 4); memcpy(&names, b + e + 32, 4); memcpy(&at, b + names + 4ull * i, 4); // cửa thứ i là tên thứ i
+    u64 at64 = door_range[r].lo - (door_range[r].hi - door_range[r].lo) + 16ull * i;
+    v = (wow_stub_named(strstr(m->name, "crt") ? "crt" : m->name, (const char *)b + at, at64) - stubs32) / STUB32;
+    atomic_store_explicit(&door_k[k], v, memory_order_relaxed);
+    return v;
 }
 
 static u32 method_stub(const char *sig, const char *iface, int slot) {
@@ -977,6 +1056,7 @@ static u64 thunk(Cpu *c, Nat *x, ApiFn fn, u32 *a, u32 sp) {
 
 void wow_native(Cpu *c, u32 k) {
     if (k == RETURN_STUB) { c->stop = 1; return; }
+    if (k >> 31) k = door_nat(k);
     if (k >= NATS || !nats[k].name) { c->trap = 0xC0000096; raise(SIGILL); die("HLT tại eip %#lx", (long)c->rip); }
     Nat *x = &nats[k];
     u32 sp = (u32)c->r[RSP], *a = (u32 *)(u64)sp + 1, back = a[-1];
@@ -991,6 +1071,7 @@ void wow_native(Cpu *c, u32 k) {
     if (!fn && !x->special) die("chưa có hàm %s, bị gọi từ %#x (chương trình 32 bit)", x->name, back);
     c->native++;
     if (!c->fs) wow_thread(c);
+    if (get_err(c) != *(u32 *)(c->fs + 0x34)) set_err(c, *(u32 *)(c->fs + 0x34)); // mã 32 bit có thể tự ghi TEB.LastErrorValue
     atomic_store_explicit(&c->in_api, 1, memory_order_release);
     if (wow_trace) fprintf(stderr, "[%u] %s(%x, %x, %x, %x)\n", self->id, x->name, a[0], a[1], a[2], a[3]);
     u64 v = 0;
@@ -1069,13 +1150,13 @@ static u32 peek(void *to, u64 from, u32 n) { // đọc tối đa n byte, dừng 
 }
 u64 wow_call(Cpu *c, u64 fn, int n, const u64 *a) {
     CallFrame f; const char *sig = NULL;
-    u32 idx;
+    u32 idx = 0;
     if (rev_fn && fn - rev_fn < wow_iface_count * (u64)SLOTS) { // hàm của một đối tượng do chương trình 32 bit viết
         u32 k = (u32)(fn - rev_fn); const Rev *o = (const Rev *)a[0];
         sig = method_sig(k / SLOTS, (int)(k % SLOTS)); fn = ((u32 *)(u64)*(u32 *)(u64)o->at)[k % SLOTS];
         if (sig[0] == '?') die("chưa biết chữ ký hàm %u của %s", k % SLOTS, wow_ifaces[k / SLOTS].name);
     }
-    else if ((fn < wow_stub_low || fn >= wow_stub_high) && (fn >> 31 || wow_is_stub(fn, &idx))) return wow_engine_at(c, fn, n, a); // engine tự gọi một hàm của chính nó
+    else if ((fn < wow_stub_low || fn >= wow_stub_high) && (fn >> 31 || (wow_is_stub(fn, &idx) && !(idx >> 31)))) return wow_engine_at(c, fn, n, a); // engine tự gọi một hàm của chính nó
     else sig = cb_find((u32)fn);
     if (!c->fs) wow_thread(c);
     f.prev = self->frames; f.rsp = c->r[RSP];

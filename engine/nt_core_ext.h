@@ -290,7 +290,7 @@ F(GetPackageId) { if (P(u32, 1)) *P(u32, 1) = 0; return 15700; }
 F(GetApplicationUserModelId) { if (P(u32, 1)) *P(u32, 1) = 0; return 15703; }
 F(GetPackagesByPackageFamily) { if (P(u32, 1)) *P(u32, 1) = 0; if (P(u32, 3)) *P(u32, 3) = 0; return 0; }
 F(FindPackagesByPackageFamily) { if (P(u32, 2)) *P(u32, 2) = 0; if (P(u32, 4)) *P(u32, 4) = 0; return 0; }
-F(AppPolicyGetClrCompat) { *P(u32, 1) = 0; return 0; }
+F(AppPolicyGetClrCompat) { *P(u32, 1) = 1; return 0; }
 F(AppPolicyGetCreateFileAccess) { *P(u32, 1) = 0; return 0; }
 F(AppPolicyGetLifecycleManagement) { *P(u32, 1) = 0; return 0; }
 F(AppPolicyGetMediaFoundationCodecLoading) { *P(u32, 1) = 0; return 0; }
@@ -313,9 +313,7 @@ F(SetTimeZoneInformation) { return fail(c, 1314); }
 F(SetDynamicTimeZoneInformation) { return fail(c, 1314); }
 F(SetSystemTimeAdjustment) { return fail(c, 1314); }
 AW(SetFirmwareEnvironmentVariable) { (void)w; return fail(c, 1314); }
-AW(BeginUpdateResource) { (void)w; return fail(c, E_NOTSUPPORTED); }
-AW(UpdateResource) { (void)w; return fail(c, E_HANDLE); }
-AW(EndUpdateResource) { (void)w; return fail(c, E_HANDLE); }
+#include "nt_core_rsrc.h"
 F(BackupRead) { return fail(c, E_NOTSUPPORTED); }
 F(BackupWrite) { return fail(c, E_NOTSUPPORTED); }
 F(BackupSeek) { return fail(c, E_NOTSUPPORTED); }

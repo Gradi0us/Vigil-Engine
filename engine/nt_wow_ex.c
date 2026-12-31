@@ -597,19 +597,6 @@ S(MemoryInfo) {
     for (u32 i = 2; i < bytes/4; ++i) p[i] = v[i-1] > UINT32_MAX ? UINT32_MAX : (u32)v[i-1];
     RET(1);
 }
-S(Modules) {
-    if (!a[3] || (!a[1] && a[2])) { set_err(c,87); RET(0); }
-    u32 n = 0;
-    for (Mod32 *m = wow_modules; m; m = m->next, ++n)
-        if (n < a[2]/4) PTR(u32,a[1])[n] = m->base;
-    for (Module *m = modules; m; m = m->next) {
-        if (m == main_module || wow_module_named(m->name)) continue;
-        if (n < a[2]/4) PTR(u32,a[1])[n] = wow_ptr32(m->base);
-        ++n;
-    }
-    *PTR(u32,a[3]) = 4*n;
-    RET(1);
-}
 S(DecodeEx) {
     if (!a[6] || !(a[4] & 0x8000)) return false;
     if (a[5]) { log_api("CryptDecodeObjectEx x86: allocator"); set_err(c,50); RET(0); }

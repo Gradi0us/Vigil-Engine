@@ -1,6 +1,7 @@
 // Tiến trình 32 bit (WOW64) chạy trên engine 64 bit: bảng chữ ký hàm, bộ nạp PE32, cầu gọi hai chiều.
 #pragma once
 #include "nt_ext.h"
+#include <sys/stat.h>
 
 typedef struct { u16 o32, o64, len; u8 kind; } WowField;             // kind 0: chép len byte. 1: số cỡ con trỏ, không dấu. 2: con trỏ, handle hay số có dấu. 3: VARIANT
 typedef struct { u16 size32, size64; u16 first, count; u8 sized; } WowLayout; // sized: ô đầu là cỡ của struct
@@ -32,6 +33,7 @@ u32 wow_iface_named(const char *name);
 bool wow_is_rev(u64 v);                      // v là bản đại diện của một đối tượng do chương trình 32 bit viết
 u64 wow_engine_at(Cpu *c, u64 at, int n, const u64 *v); // nt_wow_api.c
 u32 wow_stub_named(const char *dll, const char *name, u64 at64);
+u32 wow_door_of(u64 at64);
 bool wow_prepare_teb(Thread *owner);
 void wow_release_teb(Cpu *c);
 void wow_thread(Cpu *c);
@@ -58,7 +60,9 @@ typedef struct Mod32 {
     struct Mod32 *next;
     bool pinned, unresolved;
     u8 resource_tag;
-    u32 base, size, entry, tls_dir, tls_index; int refs; bool exe, started, embedded;
+    u32 base, size, entry, tls_dir, tls_index; int refs; bool exe, started, embedded, quiet, noticed;
+    u32 seq, order; u32 *deps; int dep_n;     // thứ tự nạp, thứ tự DllMain; gốc các DLL nó giữ
+    dev_t dev; ino_t ino;
     char name[64], path[1024];
 } Mod32;
 extern Mod32 *wow_modules;                  // EXE đứng đầu

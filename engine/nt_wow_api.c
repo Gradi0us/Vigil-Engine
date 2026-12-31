@@ -1,6 +1,7 @@
 // Những hàm phải viết riêng cho mã 32 bit: hoặc bố cục khác hẳn bản 64 bit, hoặc liên quan tới module và ngoại lệ 32 bit.
 #include "nt_wow.h"
 #include "nt_obj.h"
+#include "nt_ldr.h"
 #include "nt_thieu.h"
 #include "pe_loader_args.h"
 #include "nt_winver.h"
@@ -266,7 +267,81 @@ S(GetProcAddress) {
     RET(at);
 }
 S(FreeLibrary) { if (wow_resource_handle(a[0])) { if (wow_unload(c, a[0])) RET(1); set_err(c, 126); RET(0); } return false; }
-S(DisableThreadLibraryCalls) { RET(1); }
+static u32 quiet_calls(u32 h) { // 0 là được. DLL có TLS tĩnh thì vẫn được báo, như Windows
+    Mod32 *m = h ? wow_module_at(h) : NULL;
+    if (m && m->base == h) { if (!m->tls_dir) m->quiet = true; return 0; }
+    Module *b = m ? NULL : module_at(h);
+    return h && b && b->base == h ? 0 : 0xc0000135u;
+}
+S(DisableThreadLibraryCalls) { if (!quiet_calls(a[0])) RET(1); set_err(c, 126); RET(0); }
+S(FreeLibraryAndExitThread) { if (!wow_module_at(a[0])) return false; wow_unload(c, a[0]); RET(wow_engine(c, "kernel32", "ExitThread", 1, (u64[]){ a[1] })); }
+
+// ---- TlsAlloc: 64 ô đầu nằm trong TEB32 ----
+bool wow_tls_slot(u32 slot, bool all, u32 **at); // nt_wow_pe.c
+S(TlsGetValue) { u32 *p; if (!wow_tls_slot(a[0], false, &p)) return false; set_err(c, 0); RET(*p); }
+S(TlsGetValue2) { u32 *p; if (!wow_tls_slot(a[0], false, &p)) return false; RET(*p); }
+S(TlsSetValue) { u32 *p; if (!wow_tls_slot(a[0], false, &p)) return false; *p = a[1]; RET(1); }
+S(TlsFree) { u64 r = wow_engine(c, "kernel32", "TlsFree", 1, (u64[]){ a[0] }); if ((u32)r) wow_tls_slot(a[0], true, NULL); RET(r); }
+
+S(BackTrace) { // RtlCaptureStackBackTrace: đi theo chuỗi ebp
+    u32 skip = a[0], want = a[1], got = 0, hash = 0, at = a[-1], f = (u32)c->r[RBP], low = (u32)c->r[RSP];
+    while (at >= 0x10000 && got < want && (wow_module_at(at) || module_at(at))) {
+        if (skip) skip--; else { if (a[2]) PTR(u32, a[2])[got] = at; hash += at; got++; }
+        if (f & 3 || f < low || f + 8ull > self->stack_high) break;
+        at = PTR(u32, f)[1]; low = f + 8; f = *PTR(u32, f);
+    }
+    if (a[3]) *PTR(u32, a[3]) = hash;
+    RET(got);
+}
+
+// ---- bộ nạp của ntdll: UNICODE_STRING ở đây 8 byte, và module là ảnh PE32 ----
+static char *ustr32(u32 at) { // người gọi free
+    const u16 *h = PTR(u16, at);
+    if (!at || h[0] > 4094) return NULL;
+    char *s = malloc(3u * h[0] + 4);
+    if (s) w2a(PTR(u16, *PTR(u32, at + 4)), h[0] / 2, s, 3u * h[0] + 4);
+    return s;
+}
+static u32 load_status(u32 e) { return e == 193 || e == 216 ? 0xc000007b : e == 1114 ? 0xc0000142 : e == 127 ? 0xc0000139 : e == 182 ? 0xc0000138 : e == 87 ? 0xc000000d : 0xc0000135; }
+S(LdrLoadDll) {
+    char *s = ustr32(a[2]); u32 e = 126, h = s && *s ? wow_library_flags(s, 0, &e) : 0;
+    free(s);
+    if (!h) RET(load_status(e));
+    if (a[3]) *PTR(u32, a[3]) = h;
+    RET(0);
+}
+static u32 dll_handle(u32 name, u32 flags, u32 to) {
+    char *s = ustr32(name);
+    if (!s) return 0xc000000d;
+    u32 h = wow_module_query(s, 0, flags);
+    Module *b = h ? NULL : module_find(s);
+    free(s);
+    if (b) h = (u32)b->base;
+    if (!h) return 0xc0000135;
+    if (to) *PTR(u32, to) = h;
+    return 0;
+}
+S(LdrGetDllHandle) { RET(dll_handle(a[2], 2, a[3])); }
+S(LdrGetDllHandleEx) { RET(dll_handle(a[3], a[0] & 1 ? 2 : a[0] & 2 ? 1 : 0, a[4])); }
+S(LdrUnloadDll) { if (wow_module_at(a[0])) RET(wow_unload(c, a[0]) ? 0 : 0xc0000135u); return false; }
+S(LdrAddRefDll) { if (!wow_module_at(a[1])) return false; RET(wow_module_query(NULL, a[1], a[0] & 1 ? 5 : 4) ? 0 : 0xc0000135u); }
+S(LdrDisableThreadCallouts) { RET(quiet_calls(a[0])); }
+S(LdrGetProcedureAddress) {
+    Mod32 *m = wow_module_at(a[0]); Module *b = m ? NULL : module_at(a[0]); char n[512] = "";
+    if (!(m ? m->base == a[0] : b && b->base == a[0])) RET(0xc0000135u);
+    if (a[1]) snprintf(n, sizeof n, "%.*s", *PTR(u16, a[1]), PTR(char, *PTR(u32, a[1] + 4)));
+    u32 at = wow_proc(a[0], a[1] ? n : NULL, a[2]);
+    if (!at) RET(a[1] ? 0xc0000139u : 0xc0000138u);
+    *PTR(u32, a[3]) = at;
+    RET(0);
+}
+S(LdrFindEntry) {
+    u32 peb = *(u32 *)(c->fs + 0x30), head = *PTR(u32, peb + 0xc) + 0xc;
+    for (u32 l = *PTR(u32, head); l != head; l = *PTR(u32, l)) if (a[0] - *PTR(u32, l + 0x18) < *PTR(u32, l + 0x20)) { *PTR(u32, a[1]) = l; RET(0); }
+    RET(0xc0000135u);
+}
+S(LdrRegisterDllNotification) { u64 cookie = 0; u32 r = pe_notice_add(a[0], a[1], a[2], a[3] ? &cookie : NULL); if (!r) *PTR(u32, a[3]) = wow_ptr32(cookie); RET(r); }
+S(LdrUnregisterDllNotification) { RET(pe_notice_drop(wow_ptr64(a[0]))); }
 
 // ---- hàm chỉ có ở bản 32 bit của kernel32, ntdll: ở x64 chúng là lệnh máy ----
 S(InterlockedIncrement) { RET(__atomic_add_fetch(PTR(u32, a[0]), 1, __ATOMIC_SEQ_CST)); }
@@ -325,7 +400,11 @@ static bool query(Cpu *c, u32 at, u32 to, u32 len, u64 *out) { // MEMORY_BASIC_I
     if (size > 0x7fff0000ull - m[0]) size = 0x7fff0000ull - m[0];
     o[0] = (u32)m[0]; o[1] = (u32)m[1]; memcpy(o + 2, b + 16, 4); o[3] = (u32)size; memcpy(o + 4, b + 32, 12);
     Mod32 *image = wow_module_at(at);
-    if (image) { o[1] = image->base; o[2] = 0x80; o[6] = 0x1000000; }
+    if (image) {
+        o[1] = image->base; o[2] = 0x80; o[6] = 0x1000000;
+        u32 end = image->base + ((image->size + 0xfff) & ~0xfffu);
+        if (at < end && o[0] + o[3] > end) o[3] = end - o[0]; // phần giữ chỗ tới mốc 64 KB không thuộc ảnh
+    }
     RET(28);
 }
 S(VirtualQuery) { return query(c, a[0], a[1], a[2], out); }
@@ -421,7 +500,7 @@ S(beginthread) { u32 n = stack_reserve(); if (a[1] < n) a[1] = n; return false; 
 
 // nt_wow_seh.c
 #define X(n) bool wow_s_##n(Cpu *c, u32 *a, u64 *out);
-X(RaiseException) X(SetFilter) X(CallFilter) X(RtlUnwind) X(AddVeh) X(RemoveVeh) X(setjmp) X(longjmp) X(handler3) X(handler4) X(cxx3) X(cxxthrow) X(current) X(uncaught) X(excopy) X(exfree)
+X(RaiseException) X(Restore) X(SetFilter) X(CallFilter) X(RtlUnwind) X(AddVeh) X(RemoveVeh) X(setjmp) X(longjmp) X(handler3) X(handler4) X(cxx3) X(cxxthrow) X(current) X(uncaught) X(excopy) X(exfree)
 #undef X
 bool wow_s_X3DAudioCalculate(Cpu *c, u32 *a, u64 *out); // nt_wow_com.c
 #define X(n) bool wow_r_##n(Cpu *c, u32 *a, u64 *out); // nt_wow_res.c
@@ -434,7 +513,7 @@ X(SaCreate) X(SaCreateVector) X(SaAllocDesc) X(SaAllocDescEx) X(SaAllocData) X(S
 X(SaPut) X(SaCopy) X(SaCopyData) X(SaRedim) X(SaVartype) X(SaSetIID) X(SaGetIID) X(VariantClear) X(VariantCopy) X(SrwInit) X(SrwLock) X(SrwLockShared) X(SrwUnlock) X(SrwUnlockShared) X(SrwTry) X(SrwTryShared) X(CvWake) X(CvWakeAll)
 X(CvSleepCs) X(CvSleepSrw) X(CvRtlCs) X(CvRtlSrw) X(OnceRun) X(OnceBegin) X(OnceEnd) X(RtlOnceRun) X(RtlOnceBegin) X(RtlOnceEnd) X(FibAdopt) X(FibNew) X(FibNewEx) X(FibIs) X(FibLeave) X(FibFree) X(FibGo) X(wglProc) X(glGetString)
 X(glGetStringi) X(gluString) X(gluError) X(wglExtA) X(wglExtE) X(glMap) X(glMapRange) X(glUnmap) X(glFlushRange) X(servname) X(servport) X(protoname) X(protonum) X(WSAIoctl) X(BCryptEncrypt) X(BCryptDecrypt) X(BCryptSignHash)
-X(BCryptVerify) X(MemoryInfo) X(Modules) X(DecodeEx) X(StringPair) X(NetworkParams) X(DnsA) X(DnsW) X(DnsFree)
+X(BCryptVerify) X(MemoryInfo) X(DecodeEx) X(StringPair) X(NetworkParams) X(DnsA) X(DnsW) X(DnsFree)
 X(MfAmType) X(GdipEncoders) X(GdipDecoders) X(TokenInfo) X(ProcAttr) X(WorkingSetEx) X(BarInit) X(BarEnter) X(BarDelete) X(OtmA) X(OtmW) X(CrackH) X(MakeH) X(CrackA) X(CrackW) X(MakeA) X(MakeW) X(AdaptersInfo) X(AdaptersAddresses) X(ArgvW)
 X(NtLoadDriver) X(NtUnloadDriver)
 #undef X
@@ -460,14 +539,17 @@ const WowSpecial wow_specials[] = {
     A(isupper, -1) A(islower, -1) A(isdigit, -1) A(isalpha, -1) A(isalnum, -1) A(isxdigit, -1) A(isspace, -1) A(tolower, -1) A(toupper, -1) A(abs, -1) { "labs", -1, s_abs }, { "_abs64", -1, s_llabs }, { "llabs", -1, s_llabs }, { "_ftol", -1, s_ftol }, { "_ftol2", -1, s_ftol }, { "_ftol2_sse", -1, s_ftol },
     A(FormatMessageA, 28) A(FormatMessageW, 28)
     A(LoadLibraryA, 4) A(LoadLibraryW, 4) A(LoadLibraryExA, 12) A(LoadLibraryExW, 12) A(GetModuleHandleA, 4) A(GetModuleHandleW, 4) A(GetModuleHandleExA, 12) A(GetModuleHandleExW, 12)
-    A(GetModuleFileNameA, 12) A(GetModuleFileNameW, 12) A(GetProcAddress, 8) { "GetProcAddressForCaller", 12, s_GetProcAddress }, A(FreeLibrary, 4) A(DisableThreadLibraryCalls, 4)
+    A(GetModuleFileNameA, 12) A(GetModuleFileNameW, 12) A(GetProcAddress, 8) { "GetProcAddressForCaller", 12, s_GetProcAddress }, A(FreeLibrary, 4) A(DisableThreadLibraryCalls, 4) A(FreeLibraryAndExitThread, 8)
+    { "RtlCaptureStackBackTrace", 16, s_BackTrace }, { "CaptureStackBackTrace", 16, s_BackTrace }, A(TlsGetValue, 4) A(TlsGetValue2, 4) A(TlsSetValue, 8) A(TlsFree, 4)
+    A(LdrLoadDll, 16) A(LdrGetDllHandle, 16) A(LdrGetDllHandleEx, 20) A(LdrUnloadDll, 4) A(LdrAddRefDll, 8) { "LdrDisableThreadCalloutsForDll", 4, s_LdrDisableThreadCallouts }, A(LdrGetProcedureAddress, 16) { "LdrGetProcedureAddressEx", 20, s_LdrGetProcedureAddress }, { "LdrGetProcedureAddressForCaller", 24, s_LdrGetProcedureAddress },
+    { "LdrFindEntryForAddress", 8, s_LdrFindEntry }, A(LdrRegisterDllNotification, 16) A(LdrUnregisterDllNotification, 4)
     A(InterlockedIncrement, 4) A(InterlockedDecrement, 4) A(InterlockedExchange, 8) A(InterlockedExchangeAdd, 8) A(InterlockedCompareExchange, 12) A(InterlockedCompareExchange64, 20)
     A(_allmul, 16) A(_alldiv, 16) A(_allrem, 16) A(_aulldiv, 16) A(_aullrem, 16) A(_allshl, 0) A(_allshr, 0) A(_aullshr, 0)
     A(EncodePointer, 4) { "DecodePointer", 4, s_EncodePointer }, { "EncodeSystemPointer", 4, s_EncodePointer }, { "DecodeSystemPointer", 4, s_EncodePointer }, { "RtlEncodePointer", 4, s_EncodePointer }, { "RtlDecodePointer", 4, s_EncodePointer },
     A(CreateThread, 24) { "_beginthreadex", -1, s_beginthreadex }, { "_beginthread", -1, s_beginthread }, A(SetWindowsHookExA, 16) A(SetWindowsHookExW, 16) A(SendMessageA, 16) A(SendMessageW, 16) A(SendDlgItemMessageA, 20) A(SendDlgItemMessageW, 20) A(SendInput, 12) A(GetRawInputData, 20)
     A(GetStartupInfoA, 4) A(GetStartupInfoW, 4) A(GetLogicalProcessorInformation, 8) A(GetLogicalProcessorInformationEx, 12) A(IsWow64Process, 8) A(IsWow64Process2, 12) A(GetSystemInfo, 4) A(GetNativeSystemInfo, 4) A(VirtualQuery, 12) A(VirtualQueryEx, 16)
     A(GetWindowLongA, 8) A(GetWindowLongW, 8) A(SetWindowLongA, 12) A(SetWindowLongW, 12) A(GetClassLongA, 8) A(GetClassLongW, 8) A(SetClassLongA, 12) A(SetClassLongW, 12)
-    { "RaiseException", 16, wow_s_RaiseException }, { "SetUnhandledExceptionFilter", 4, wow_s_SetFilter }, { "UnhandledExceptionFilter", 4, wow_s_CallFilter }, { "RtlUnwind", 16, wow_s_RtlUnwind },
+    { "RaiseException", 16, wow_s_RaiseException }, { "NtContinue", 8, wow_s_Restore }, { "ZwContinue", 8, wow_s_Restore }, { "RtlRestoreContext", 8, wow_s_Restore }, { "SetUnhandledExceptionFilter", 4, wow_s_SetFilter }, { "UnhandledExceptionFilter", 4, wow_s_CallFilter }, { "RtlUnwind", 16, wow_s_RtlUnwind },
     { "AddVectoredExceptionHandler", 8, wow_s_AddVeh }, { "RemoveVectoredExceptionHandler", 4, wow_s_RemoveVeh }, { "_setjmp", -1, wow_s_setjmp }, { "_setjmp3", -1, wow_s_setjmp }, { "setjmp", -1, wow_s_setjmp }, { "longjmp", -1, wow_s_longjmp },
     { "__CxxFrameHandler3", -1, wow_s_cxx3 }, { "_CxxThrowException", 8, wow_s_cxxthrow },
     { "__current_exception", -1, wow_s_current }, { "__uncaught_exceptions", -1, wow_s_uncaught },
@@ -475,7 +557,7 @@ const WowSpecial wow_specials[] = {
     { "_except_handler3", -1, wow_s_handler3 }, { "_except_handler4_common", -1, wow_s_handler4 },
     { "X3DAudioCalculate", -1, wow_s_X3DAudioCalculate },
 #define R(n, b) { #n, b, wow_r_##n },
-    R(FindResourceA, 12) R(FindResourceW, 12) R(FindResourceExA, 16) R(FindResourceExW, 16) R(LoadResource, 8) R(SizeofResource, 8) R(LockResource, 4) R(EnumResourceNamesA, 16) R(EnumResourceNamesW, 16)
+    R(LockResource, 4)
     { "InitializeSListHead", 4, wow_r_SListInit }, { "RtlInitializeSListHead", 4, wow_r_SListInit }, { "InterlockedPushEntrySList", 8, wow_r_SListPush }, { "RtlInterlockedPushEntrySList", 8, wow_r_SListPush }, { "InterlockedPopEntrySList", 4, wow_r_SListPop }, { "RtlInterlockedPopEntrySList", 4, wow_r_SListPop },
     { "InterlockedFlushSList", 4, wow_r_SListFlush }, { "RtlInterlockedFlushSList", 4, wow_r_SListFlush }, { "QueryDepthSList", 4, wow_r_SListDepth }, { "RtlQueryDepthSList", 4, wow_r_SListDepth },
     R(GetAddrInfoExA, 40) R(GetAddrInfoExW, 40) R(FreeAddrInfoEx, 4) { "FreeAddrInfoExW", 4, wow_r_FreeAddrInfoEx },
@@ -503,8 +585,6 @@ const WowSpecial wow_specials[] = {
     { "GetOutlineTextMetricsA", 12, wow_e_OtmA }, { "GetOutlineTextMetricsW", 12, wow_e_OtmW },
     { "WinHttpCrackUrl", 16, wow_e_CrackH }, { "WinHttpCreateUrl", 16, wow_e_MakeH }, { "InternetCrackUrlA", 16, wow_e_CrackA }, { "InternetCrackUrlW", 16, wow_e_CrackW }, { "InternetCreateUrlA", 16, wow_e_MakeA }, { "InternetCreateUrlW", 16, wow_e_MakeW },
     { "GetProcessMemoryInfo", 12, wow_e_MemoryInfo }, { "K32GetProcessMemoryInfo", 12, wow_e_MemoryInfo },
-    { "EnumProcessModules", 16, wow_e_Modules }, { "K32EnumProcessModules", 16, wow_e_Modules },
-    { "EnumProcessModulesEx", 20, wow_e_Modules }, { "K32EnumProcessModulesEx", 20, wow_e_Modules },
     { "CryptDecodeObjectEx", 32, wow_e_DecodeEx }, { "SystemFunction032", 8, wow_e_StringPair },
     { "SystemFunction033", 8, wow_e_StringPair }, { "GetNetworkParams", 8, wow_e_NetworkParams },
     { "DnsQuery_A", 24, wow_e_DnsA }, { "DnsQuery_UTF8", 24, wow_e_DnsA }, { "DnsQuery_W", 24, wow_e_DnsW },

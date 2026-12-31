@@ -76,6 +76,7 @@ static const Row vex_rows[] = { // chỉ có ở dạng VEX
 };
 static u16 lookup[3][4][256], vex_lookup[3][4][256]; // chỉ số + 1 trong rows và vex_rows
 u64 stub_low, stub_high = ~0ull, wow_stub_low, wow_stub_high;
+extern bool wow_door_at(u64 rip) __attribute__((weak)); // nt_wow.c: cửa API 32 bit nằm trong ảnh DLL tích hợp
 bool wow_on;
 
 void decode_init(void) {
@@ -542,7 +543,7 @@ static inline __attribute__((always_inline)) bool decode_any(const u8 *code, u64
     case 0xe9: i->op = O_JMP; i->sk = K_I; i->imm = takes(&d, 4); i->imm += rip + (d.p - code); break;
     case 0xeb: i->op = O_JMP; i->sk = K_I; i->imm = takes(&d, 1); i->imm += rip + (d.p - code); break;
     case 0xf4: // HLT. Trong vùng của run.c thì đây là cửa vào Windows API, theo sau là số thứ tự
-        if (m32 ? rip < wow_stub_low || rip >= wow_stub_high : rip < stub_low || rip >= stub_high) { trap(&d, T_PRIV); break; }
+        if (m32 ? (rip < wow_stub_low || rip >= wow_stub_high) && !(wow_door_at && wow_door_at(rip)) : rip < stub_low || rip >= stub_high) { trap(&d, T_PRIV); break; }
         i->op = O_NATIVE; i->imm = take(&d, 4); break;
     case 0xf1: trap(&d, T_ICEBP); break;
     case 0xe4: case 0xe5: case 0xe6: case 0xe7: take(&d, 1); trap(&d, T_PRIV); break; // IN, OUT

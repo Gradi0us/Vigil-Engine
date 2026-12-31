@@ -121,7 +121,7 @@ bool wow_r_RtlCaptureContext(Cpu *c, u32 *a, u64 *out) { Ctx32 *o = PTR(Ctx32, a
 
 #define S(n) bool wow_s_##n(__attribute__((unused)) Cpu *c, __attribute__((unused)) u32 *a, __attribute__((unused)) u64 *out)
 #define X(n) S(n);
-X(RaiseException) X(SetFilter) X(CallFilter) X(RtlUnwind) X(AddVeh) X(RemoveVeh) X(setjmp) X(longjmp) X(handler3) X(handler4) X(cxx3) X(cxxthrow) X(current) X(uncaught) X(excopy) X(exfree)
+X(RaiseException) X(Restore) X(SetFilter) X(CallFilter) X(RtlUnwind) X(AddVeh) X(RemoveVeh) X(setjmp) X(longjmp) X(handler3) X(handler4) X(cxx3) X(cxxthrow) X(current) X(uncaught) X(excopy) X(exfree)
 #undef X
 #define RET(v) do { *out = (u64)(v); return true; } while (0)
 
@@ -131,6 +131,13 @@ S(RaiseException) {
     u32 code = a[0], flags = a[1] & 1, at = a[-1];
     c->rip = at; c->r[RSP] = (u32)(u64)(a + 4);              // ngữ cảnh là lúc hàm này vừa trả về
     wow_raise(c, code, flags, at, (int)n, info);
+}
+S(Restore) { // NtContinue, RtlRestoreContext: chỉ nhóm thanh ghi có cờ mới đổi
+    const Ctx32 *want = PTR(Ctx32, a[0]); Ctx32 x; ctx_save(c, &x); const u32 fl = want->flags;
+    if (fl & 1) x.ebp = want->ebp, x.eip = want->eip, x.esp = want->esp, x.eflags = want->eflags; else x.eip = a[-1], x.esp = (u32)(u64)(a + 2);
+    if (fl & 2) memcpy(&x.edi, &want->edi, 24);
+    if (fl & 0x20) memcpy(x.ext, want->ext, 512);
+    ctx_go(c, &x);
 }
 S(SetFilter) { RET(atomic_exchange(&filter, a[0])); }
 S(CallFilter) { RET(last_chance(c, a[0])); }

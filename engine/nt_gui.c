@@ -294,7 +294,7 @@ API(user32_SystemParametersInfoW) { return sys_params(c, true); }
 static u64 load_string(Cpu *c, bool wide) { // 16 chuỗi một khối, mỗi chuỗi có độ dài đứng trước
     const u32 id = U32(1); const int cap = I32(3); u32 n;
     const u16 *p = (const u16 *)(const void *)resource(arg(c, 0), 6, (id >> 4) + 1, &n);
-    if (!p) return 0;
+    if (!p) { set_err(c, 1814); return 0; }
     for (u32 i = 0; i < (id & 15); i++) p += *p + 1;
     if (!cap && wide) { *P(const u16 *, 2) = p + 1; return *p; }
     u16 *t = malloc((size_t)(*p + 1) * 2);

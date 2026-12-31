@@ -616,6 +616,8 @@ int fl_group(const char *s) {
 }
 static pthread_mutex_t native_lock = PTHREAD_MUTEX_INITIALIZER;
 static u64 return_stub;
+u32 return_stub_code(void); // số của cửa kết thúc guest_call
+u64 thread_base[2]; // pe.c: chỗ trong kernel32!BaseThreadInitThunk và ntdll!RtlUserThreadStart mà hàm chính của luồng trả về
 
 u64 native_stub(const char *dll, const char *name, ApiFn fn); // pe.c dùng
 u64 native_stub(const char *dll, const char *name, ApiFn fn) { // fn NULL: hàm engine chưa viết, chỉ báo khi bị gọi
@@ -830,6 +832,7 @@ __asm__(".text\n.p2align 4\n.globl frame_run\n.hidden frame_run\n.type frame_run
 #endif
 _Static_assert(sizeof(sigjmp_buf) >= 168, "chỗ cất trong CallFrame quá nhỏ");
 
+u32 return_stub_code(void) { u32 k; memcpy(&k, (u8 *)return_stub + 1, 4); return k; }
 u64 guest_call(Cpu *c, u64 fn, int n, const u64 *a) {
     if (__builtin_expect(wow_on, 0)) return wow_call(c, fn, n, a); // EXE 32 bit: nt_wow.c
     CallFrame f; // không khởi tạo cả jb: 300 byte
@@ -846,8 +849,15 @@ u64 guest_call(Cpu *c, u64 fn, int n, const u64 *a) {
     case 1: c->r[RCX] = a[0]; // fall through
     case 0: break;
     }
+    u64 back = return_stub;
+    if (!f.prev && n <= 4 && thread_base[1]) { // lần gọi ngoài cùng của luồng: hai khung nền như Windows, để ai lùi ngăn xếp cũng tới 0 đúng chỗ
+        u64 low = sp - 0x60;
+        memset((void *)low, 0, 0x60);
+        *(u64 *)(low + 0x28) = thread_base[1];
+        back = thread_base[0]; sp = low;
+    }
     sp -= 8;
-    *(u64 *)sp = return_stub;
+    *(u64 *)sp = back;
     c->r[RSP] = sp;
     c->rip = fn;
     self->frames = &f;
@@ -893,7 +903,7 @@ Thread *thread_new(u64 stack_size) {
     x87_reset(c);
     c->fcw = 0x27f; // Windows mở luồng với x87 làm tròn 53 bit
     *(u64 *)(m + TEB_STACKBASE) = t->stack_high;
-    *(u64 *)(m + TEB_STACKLIMIT) = t->stack_low;
+    *(u64 *)(m + TEB_STACKLIMIT) = t->stack_low + (stack_size > 0x10000 ? 0x3000 : 0); // như Windows: trên các trang canh, không trùng DeallocationStack
     *(u64 *)(m + 0x1478) = t->stack_low; // DeallocationStack
     *(u64 *)(m + TEB_SELF) = (u64)m;
     *(u64 *)(m + TEB_PID) = (u64)getpid();

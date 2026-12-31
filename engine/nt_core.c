@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include "nt_nls.h"
 #include "nt_ext.h"
+#include "nt_ldr.h"
 #include "vg_cpu_profile.h"
 #include "nt_thieu.h"
 #define set_err(c, e) api_set_error((c), (e))
@@ -1345,12 +1346,16 @@ F(VirtualAlloc2) {
     return e ? fail(c, e) : at;
 }
 F(VirtualAllocEx) { u64 at = arg(c, 1); u32 e = vm_alloc(&at, arg(c, 2), U32(3), U32(4)); return e ? fail(c, e) : at; }
-F(VirtualFree) { u64 at = arg(c, 0), n = arg(c, 1); u32 e = vm_free(&at, &n, U32(2)); return e ? fail(c, e) : 1; }
-F(VirtualFreeEx) { u64 at = arg(c, 1), n = arg(c, 2); u32 e = vm_free(&at, &n, U32(3)); return e ? fail(c, e) : 1; }
+extern bool wow_view_at(u64 at, ModView *out) __attribute__((weak));
+static bool in_image(u64 at) { ModView v; return module_at(at) || (WOW_ON && wow_view_at && wow_view_at(at, &v)); }
+F(VirtualFree) { u64 at = arg(c, 0), n = arg(c, 1); if (in_image(at)) return fail(c, E_PARAM); u32 e = vm_free(&at, &n, U32(2)); return e ? fail(c, e) : 1; }
+F(VirtualFreeEx) { u64 at = arg(c, 1), n = arg(c, 2); if (in_image(at)) return fail(c, E_PARAM); u32 e = vm_free(&at, &n, U32(3)); return e ? fail(c, e) : 1; }
 static u64 do_protect(Cpu *c, int i) {
     u32 old, *out = P(u32, i + 3);
     if (!out) return fail(c, E_NOACCESS);
-    u32 e = vm_protect(arg(c, i), arg(c, i + 1), U32(i + 2), &old);
+    u32 want = U32(i + 2);
+    if (((want & 0xff) == 0x80 || (want & 0xff) == 8) && in_image(arg(c, i))) want -= (want & 0xff) / 2; // WRITECOPY của ảnh: bản riêng nên là ghi thường
+    u32 e = vm_protect(arg(c, i), arg(c, i + 1), want, &old);
     if (e) return fail(c, e);
     *out = old; return 1;
 }
@@ -1904,6 +1909,8 @@ u32 cwd_set(const char *p) {
     if (!S_ISDIR(st.st_mode)) return E_NOTADIR;
     if (chdir(h)) return errno_to_win(errno);
     LOCK(cwd_mu); snprintf(cur_dir, sizeof cur_dir, "%s", f); UNLOCK(cwd_mu);
+    extern void peb_cwd(void);
+    peb_cwd();
     return 0;
 }
 AW(GetCurrentDirectory) { char d[PMAX]; cwd_get(d, sizeof d); return str_out(P(void, 1), U32(0), d, w); }
@@ -2024,7 +2031,9 @@ static void ahead_read(File *f, i64 at, u64 n) {
 
 static u32 attr_of(const struct stat *st) { return (S_ISDIR(st->st_mode) ? 0x10 : 0x20) | (st->st_mode & 0222 ? 0 : 1); }
 static u64 birth_ft(const struct stat *st) { u64 a = ts_ft(st->st_mtim), b = ts_ft(st->st_ctim); return a < b ? a : b; } // Linux không luôn có giờ tạo
+bool pe_file_mapped(dev_t dev, ino_t ino); // pe.c: tệp đang được bộ nạp giữ (EXE, DLL, DLL mở kiểu dữ liệu)
 static bool share_ok(const struct stat *st, u32 access, u32 share) { // đang giữ file_mu
+    if (access & (A_WRITE | A_APPEND) && pe_file_mapped(st->st_dev, st->st_ino)) return false;
     for (File *g = files.next; g != &files; g = g->next) {
         if (!g->host || g->ino != st->st_ino || g->dev != st->st_dev) continue;
         const struct { u32 a, s; } k[] = { { A_READ | A_EXEC, 1 }, { A_WRITE | A_APPEND, 2 }, { A_DELETE, 4 } };
@@ -2659,6 +2668,7 @@ static u32 do_delete(const char *h, bool dir) {
     if (!dir && !(st.st_mode & 0222) && !S_ISLNK(st.st_mode)) return E_ACCESS;
     LOCK(file_mu); bool ok = share_ok(&st, A_DELETE, 7); UNLOCK(file_mu);
     if (!ok) return E_SHARING;
+    if (!dir && pe_file_mapped(st.st_dev, st.st_ino)) return E_ACCESS; // DLL, EXE đang chạy: đổi tên được, xóa thì không
     return (dir ? rmdir(h) : unlink(h)) ? errno_to_win(errno) : 0;
 }
 static bool forced(const char *what);
@@ -2745,7 +2755,7 @@ static u32 do_move(const char *a, const char *b, u32 flags) {
         if (!(flags & 1)) return E_EXISTS;
         if (S_ISDIR(dt.st_mode) || S_ISDIR(st.st_mode) || !(dt.st_mode & 0222)) return E_ACCESS;
         LOCK(file_mu); bool ok = share_ok(&dt, A_DELETE, 7); UNLOCK(file_mu);
-        if (!ok) return E_ACCESS;
+        if (!ok || pe_file_mapped(dt.st_dev, dt.st_ino)) return E_ACCESS;
     }
     LOCK(file_mu); bool ok = share_ok(&st, A_DELETE, 7); UNLOCK(file_mu);
     if (!ok) return E_SHARING;
@@ -3244,6 +3254,7 @@ static u64 map_view(Cpu *c, u64 h, u32 access, u64 off, u64 size, u64 at) {
 F(MapViewOfFile) { return map_view(c, arg(c, 0), U32(1), U64LH(3, 2), arg(c, 4), 0); }
 F(MapViewOfFileEx) { return map_view(c, arg(c, 0), U32(1), U64LH(3, 2), arg(c, 4), arg(c, 5)); }
 F(MapViewOfFileFromApp) { return map_view(c, arg(c, 0), U32(1), arg(c, 2), arg(c, 3), 0); }
+#define f_VirtualAllocFromApp f_VirtualAlloc
 static u64 unmap_view(Cpu *c, u64 at) {
     LOCK(vm_mu);
     Region *r = region_at(at);
@@ -3919,7 +3930,8 @@ static u64 startup_info(Cpu *c, bool w) {
 F(GetStartupInfoA) { return startup_info(c, false); }
 F(GetStartupInfoW) { return startup_info(c, true); }
 F(GetCommandLineA) { return (u64)(cmdline_utf8 ? cmdline_utf8 : ""); }
-F(GetCommandLineW) { static u16 *_Atomic w; if (!w) w = a2w_dup(cmdline_utf8 ? cmdline_utf8 : ""); return (u64)w; }
+extern u16 *cmdline_w; // pe.c: vùng đệm trong PEB
+F(GetCommandLineW) { if (cmdline_w) return (u64)cmdline_w; static u16 *_Atomic w; if (!w) w = a2w_dup(cmdline_utf8 ? cmdline_utf8 : ""); return (u64)w; }
 F(IsDebuggerPresent) { return 0; } // Không có trình gỡ lỗi Windows gắn vào guest.
 F(CheckRemoteDebuggerPresent) { *P(u32, 1) = 0; return 1; }
 static u32 count_handles(void) {
@@ -4314,10 +4326,13 @@ static const struct { u32 code; const char *text; } messages[] = {
     { 1006, "The volume for a file has been externally altered so that the opened file is no longer valid." }, { 1008, "An attempt was made to reference a token that does not exist." }, { 1060, "The specified service does not exist as an installed service." }, { 1113, "No mapping for the Unicode character exists in the target multi-byte code page." }, { 1114, "A dynamic link library (DLL) initialization routine failed." },
     { 1117, "The request could not be performed because of an I/O device error." }, { 1132, "The base address or the file offset specified does not have the proper alignment." }, { 1150, "The specified program requires a newer version of Windows." }, { 1155, "No application is associated with the specified file for this operation." }, { 1168, "Element not found." }, { 1223, "The operation was canceled by the user." },
     { 1314, "A required privilege is not held by the client." }, { 1359, "An internal error occurred." }, { 1400, "Invalid window handle." }, { 1407, "Cannot find window class." }, { 1410, "Class already exists." }, { 1411, "Class does not exist." }, { 1450, "Insufficient system resources exist to complete the requested service." }, { 1455, "The paging file is too small for this operation to complete." },
-    { 1460, "This operation returned because the timeout period expired." }, { 1812, "The specified image file did not contain a resource section." }, { 1813, "The specified resource type cannot be found in the image file." }, { 1814, "The specified resource name cannot be found in the image file." }, { 2000, "The pixel format is invalid." },
+    { 1460, "This operation returned because the timeout period expired." }, { 1812, "The specified image file did not contain a resource section." }, { 1813, "The specified resource type cannot be found in the image file." }, { 1814, "The specified resource name cannot be found in the image file." }, { 1815, "The specified resource language ID cannot be found in the image file." }, { 14001, "The application has failed to start because its side-by-side configuration is incorrect. Please see the application event log or use the command-line sxstrace.exe tool for more detail." }, { 2000, "The pixel format is invalid." },
     { 10013, "An attempt was made to access a socket in a way forbidden by its access permissions." }, { 10022, "An invalid argument was supplied." }, { 10035, "A non-blocking socket operation could not be completed immediately." }, { 10048, "Only one usage of each socket address (protocol/network address/port) is normally permitted." },
     { 10054, "An existing connection was forcibly closed by the remote host." }, { 10060, "A connection attempt failed because the connected party did not properly respond after a period of time, or established connection failed because connected host has failed to respond." }, { 10061, "No connection could be made because the target machine actively refused it." }, { 11001, "No such host is known." },
     { 0x80004001, "Not implemented" }, { 0x80004002, "No such interface supported" }, { 0x80004003, "Invalid pointer" }, { 0x80004005, "Unspecified error" }, { 0x8000FFFF, "Catastrophic failure" }, { 0x80040154, "Class not registered" }, { 0x800401F0, "CoInitialize has not been called." },
+    { 0x887A0001, "The application made a call that is invalid. Either the parameters of the call or the state of some object was incorrect. Enable the D3D debug layer in order to see details via debug messages." }, { 0x887A0002, "The object was not found. If calling IDXGIFactory::EnumAdaptes, there is no adapter with the specified ordinal." }, { 0x887A0004, "The specified device interface or feature level is not supported on this system." },
+    { 0x887A0005, "The GPU device instance has been suspended. Use GetDeviceRemovedReason to determine the appropriate action." }, { 0x887A0006, "The GPU will not respond to more commands, most likely because of an invalid command passed by the calling application." }, { 0x887A0007, "The GPU will not respond to more commands, most likely because some other application submitted invalid commands. The calling application should re-create the device and continue." },
+    { 0x887A0020, "The driver encountered a problem and was put into the device removed state." }, { 0x887A0022, "The requested functionality is not supported by the device or the driver." },
 };
 static const char *message_text(u32 code) {
     if ((code & 0xFFFF0000u) == 0x80070000u) code &= 0xFFFF; // HRESULT bọc mã Win32
@@ -4343,6 +4358,34 @@ static void insert_arg(Text *t, u64 v, const char *spec, size_t sn, bool w) { //
 static u64 message_arg(u64 args, int index, bool x86) {
     return x86 ? ((u32 *)args)[index] : ((u64 *)args)[index];
 }
+// Thông điệp trong RT_MESSAGETABLE của một module (FORMAT_MESSAGE_FROM_HMODULE): chuỗi UTF-8, malloc
+static char *module_message(u64 h, u32 id, u32 lang, u32 *err) {
+    static const struct { u32 code; const char *text; } status[] = { // phần hay gặp trong bảng của ntdll
+        { 0, "STATUS_WAIT_0" }, { 0x80000003, "{EXCEPTION}\r\nBreakpoint\r\nA breakpoint has been reached." }, { 0xC0000005, "The instruction at 0x%p referenced memory at 0x%p. The memory could not be %s." }, { 0xC0000008, "An invalid HANDLE was specified." },
+        { 0xC000000D, "An invalid parameter was passed to a service or function." }, { 0xC0000017, "{Not Enough Quota}\r\nNot enough virtual memory or paging file quota is available to complete the specified operation." }, { 0xC000001D, "{EXCEPTION}\r\nIllegal Instruction\r\nAn attempt was made to execute an illegal instruction." },
+        { 0xC0000022, "{Access Denied}\r\nA process has requested access to an object, but has not been granted those access rights." }, { 0xC0000094, "{EXCEPTION}\r\nInteger division by zero." }, { 0xC0000096, "{EXCEPTION}\r\nPrivileged instruction." }, { 0xC00000FD, "A new guard page for the stack cannot be created." },
+        { 0xC0000135, "The code execution cannot proceed because %hs was not found. Reinstalling the program may fix this problem. " }, { 0xC0000139, "The procedure entry point %hs could not be located in the dynamic link library %hs. " }, { 0xC0000142, "{DLL Initialization Failed}\r\nInitialization of the dynamic link library %hs failed. The process is terminating abnormally." }, { 0xC0000409, "The system detected an overrun of a stack-based buffer in this application. This overrun could potentially allow a malicious user to gain control of this application." } };
+    u32 size = 0, blocks; const u8 *t = ldr_resource(h, 11, 1, lang, &size, err); ModView v;
+    if (h && ldr_view_at(h, &v) && !strcmp(v.name, "ntdll.dll")) for (size_t i = 0; i < sizeof status / sizeof *status; i++) if (status[i].code == id) { char *s = NULL; return asprintf(&s, "%s\r\n", status[i].text) < 0 ? NULL : s; }
+    if (!t) { if (*err == 1812 || *err == 1813) *err = 317; return NULL; }
+    *err = 317;
+    if (size < 4) return NULL;
+    memcpy(&blocks, t, 4);
+    for (u32 i = 0; i < blocks && 4 + 12ull * (i + 1) <= size; i++) {
+        u32 b[3]; memcpy(b, t + 4 + 12 * i, 12);   // số đầu, số cuối, chỗ của mục đầu
+        if (id < b[0] || id > b[1]) continue;
+        u64 at = b[2];
+        for (u32 k = b[0]; at + 4 <= size; k++) {
+            u16 e[2]; memcpy(e, t + at, 4);        // độ dài cả mục, cờ: 1 là UTF-16
+            if (e[0] < 4 || at + e[0] > size) return NULL;
+            if (k < id) { at += e[0]; continue; }
+            const u8 *s = t + at + 4; size_t n = e[0] - 4u;
+            if (e[1] & 1) { u16 *w = malloc(n + 2); if (!w) return NULL; memcpy(w, s, n); w[n / 2] = 0; char *r = w2a_dup(w, -1); free(w); return r; }
+            return strndup((const char *)s, n);
+        }
+    }
+    return NULL;
+}
 // Lời gọi nội bộ của engine vẫn có ô 8 byte khi đang chạy EXE 32 bit.
 u64 nt_format_message(Cpu *c, bool w, const u32 *a);
 AW(FormatMessage) { return nt_format_message(c, w, NULL); }
@@ -4354,9 +4397,12 @@ u64 nt_format_message(Cpu *c, bool w, const u32 *a) {
     if ((fl & 0x100) && !out) return fail(c, E_PARAM);
     if (fl & 0x400) { src = w ? (own = w2a_dup((u16 *)source, -1)) : (char *)source; }
     else {
-        src = fl & 0x1000 ? message_text(a ? a[2] : U32(2)) : NULL; // bảng thông điệp trong module chưa đọc
-        if (!src) return fail(c, 317);
-        own = malloc(strlen(src) + 3); sprintf(own, "%s\r\n", src); src = own;
+        u32 id = a ? a[2] : U32(2), lang = a ? a[3] : U32(3), err = 317;
+        if (fl & 0x800) own = module_message(source, id, lang & 0xffff, &err);
+        src = own ? own : fl & 0x1000 ? message_text(id) : NULL;
+        if (!src) return fail(c, err);
+        if (!own) { own = malloc(strlen(src) + 3); sprintf(own, "%s\r\n", src); }
+        src = own;
     }
     // Mảng truyền trực tiếp, còn va_list truyền qua con trỏ. Chỉ đọc ô được tham chiếu.
     u64 args = a ? a[6] : arg(c, 6);
@@ -5261,32 +5307,55 @@ F(CommandLineToArgvW) {
 
 #include "pe_data_resource.h"
 
-static u8 *version_read(const char *win, u32 *size) {
-    char host[PMAX];
-    if (!win || !path_host(win, host, sizeof host)) return NULL;
-    int fd = open(host, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
-    if (fd < 0) return NULL;
+// Tên trần được tìm như LoadLibrary: cạnh EXE, System32, Windows, thư mục hiện tại
+static int version_open(const char *win) {
+    char host[PMAX], t[PMAX * 2];
+    struct stat st;
+    if (!win || !*win) return -1;
+    if (!strpbrk(win, "\\/:")) {
+        char app[PMAX];
+        snprintf(app, sizeof app, "%s", main_module ? main_module->path : "");
+        char *slash = strrchr(app, '\\');
+        if (slash) *slash = 0;
+        const char *dirs[] = { app, "C:\\Windows\\System32", "C:\\Windows" };
+        for (int i = 0; i < 3; i++) {
+            snprintf(t, sizeof t, "%s\\%s%s", dirs[i], win, strchr(win, '.') ? "" : ".dll");
+            if (path_host(t, host, sizeof host) && !stat(host, &st) && S_ISREG(st.st_mode)) return open(host, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+        }
+    }
+    return path_host(win, host, sizeof host) ? open(host, O_RDONLY | O_CLOEXEC | O_NONBLOCK) : -1;
+}
+static u8 *version_read(const char *win, u32 *size, u32 *error) {
+    int fd = version_open(win);
+    if (fd < 0) { *error = win && *win ? E_NOFILE : 1812; return NULL; }
     // The VS_VERSIONINFO header stores its length in a WORD. Leave room for padding.
     PeDataRequest request = {.type=16, .maximum=1u<<20};
     u8 *bytes = NULL;
-    u32 error = pe_read_data(fd, &request, &bytes, size);
+    u8 mz[64] = { 0 }; u32 sig = 0;
+    bool is_pe = pread(fd, mz, 64, 0) == 64 && mz[0] == 'M' && mz[1] == 'Z' && pread(fd, &sig, 4, *(u32 *)(void *)(mz + 60)) == 4 && sig == 0x4550;
+    *error = pe_read_data(fd, &request, &bytes, size);
     close(fd);
-    if (error || *size <= 92) { free(bytes); return NULL; }
+    if (*error || *size <= 92) {
+        if (!*error) *error = 1812;
+        else if (*error == 1812 && is_pe) *error = E_NORESTYPE; // PE không có phần tài nguyên
+        free(bytes); return NULL; }
     return bytes;
 }
 static u64 ver_size(Cpu *c, const char *path, u32 *zero) {
     u32 n=0;
-    u8 *v=version_read(path, &n);
+    u32 error=0;
+    u8 *v=version_read(path, &n, &error);
     if (zero) *zero=0;
-    if (!v) return fail(c,E_NORESTYPE);
+    if (!v) return fail(c,error);
     free(v);
     return n*2+4; // VerQueryValueA uses the second half for converted strings
 }
 static u64 ver_get(Cpu *c, const char *path, u32 cap, u8 *out) {
     if (!out || !cap) return fail(c,E_PARAM);
     u32 n=0;
-    u8 *v=version_read(path,&n);
-    if (!v) return fail(c,E_NORESTYPE);
+    u32 error=0;
+    u8 *v=version_read(path,&n,&error);
+    if (!v) return fail(c,error);
     memcpy(out,v,n < cap ? n : cap);
     free(v);
     return n<=cap ? 1 : fail(c,E_SMALLBUF);
@@ -5312,19 +5381,55 @@ AW(VerQueryValue) { // khối: độ dài, độ dài giá trị, loại, tên U
         b = hit; p += n;
     }
 }
-AW(VerLanguageName) { return str_out(P(void, 1), U32(2), "English (United States)", w); }
+static u64 win_call(Cpu *c, const char *dll, const char *name, int n, const u64 *v); // nt_core_ext.h
+AW(VerLanguageName) {
+    u16 t[128]; char *part[2] = { NULL, NULL }, both[300] = "Language Neutral";
+    for (int i = 0; i < 2 && U32(0) & 0x3ff; i++) // LOCALE_SENGLISHLANGUAGENAME, LOCALE_SENGLISHCOUNTRYNAME
+        if ((u32)win_call(c, "kernel32", "GetLocaleInfoW", 4, (u64[]){ U32(0) & 0xffff, 0x1001 + (u64)i, (u64)t, 128 })) part[i] = w2a_dup(t, -1);
+    if (part[0]) snprintf(both, sizeof both, part[1] && *part[1] ? "%s (%s)" : "%s", part[0], part[1]);
+    free(part[0]); free(part[1]);
+    return str_out(P(void, 1), U32(2), both, w);
+}
 
 // ======== psapi ========
 
-static u64 enum_modules(Cpu *c) { u64 *o = P(u64, 1); u32 cap = U32(2) / 8, n = 0; for (Module *m = modules; m; m = m->next, n++) if (n < cap) o[n] = m->base; if (main_module && cap) for (u32 i = 1; i < n && i < cap; i++) if (o[i] == main_module->base) { o[i] = o[0]; o[0] = main_module->base; } *P(u32, 3) = n * 8; return 1; }
-F(EnumProcessModules) { return enum_modules(c); }
-F(EnumProcessModulesEx) { return enum_modules(c); }
+// 1: tiến trình này, 0: tiến trình khác, -1: handle sai
+static int which_process(u64 h) {
+    if ((u32)h == ~0u) return 1;
+    Obj *o = h ? handle_get(h, OBJ_PROCESS) : NULL;
+    if (!o) return -1;
+    bool local = o == &process_obj; obj_put(o);
+    return local;
+}
+static bool psapi_here(Cpu *c, u64 h) { // chỉ đọc được danh sách của chính mình
+    int k = which_process(h);
+    return k == 1 || (fail(c, k ? E_HANDLE : 299), false);
+}
+static u64 enum_modules(Cpu *c, u32 filter) {
+    if (!psapi_here(c, arg(c, 0))) return 0;
+    if (!P(u32, 3)) return fail(c, E_NOACCESS);
+    ModView *v; const int n = filter == 1 && !WOW_ON ? (v = NULL, 0) : ldr_views(&v); // LIST_MODULES_32BIT: tiến trình x64 không có
+    const u32 unit = WOW_ON ? 4 : 8, cap = U32(2) / unit;
+    for (u32 i = 0; i < (u32)n && i < cap && arg(c, 1); i++) memcpy(P(u8, 1) + i * unit, &v[i].base, unit);
+    free(v); *P(u32, 3) = (u32)n * unit; return 1;
+}
+F(EnumProcessModules) { return enum_modules(c, 0); }
+F(EnumProcessModulesEx) { return U32(4) > 3 ? fail(c, E_PARAM) : enum_modules(c, U32(4)); }
 F(EnumProcesses) { WinProc *v = malloc(256 * sizeof *v); int n = proc_list(v, 256); u32 k = 0; for (; k < (u32)n && k < U32(1) / 4; k++) P(u32, 0)[k] = v[k].pid; free(v); *P(u32, 2) = k * 4; return 1; }
-static u64 module_text(Cpu *c, int i, bool full, bool w) { Module *m = arg(c, i) ? module_at(arg(c, i)) : main_module; if (!m) return fail(c, E_HANDLE); const char *s = m->path, *b = strrchr(s, '\\'); if (!full && b) s = b + 1; u32 cap = U32(i + 2), r = str_out(P(void, i + 1), cap, s, w); return r < cap ? r : cap; }
+static bool module_view(u64 at, ModView *v) { return ldr_view_at(at ? at : main_module ? main_module->base : 0, v) && (!at || v->base == at); }
+static u64 module_text(Cpu *c, int i, bool full, bool w) {
+    ModView *v = malloc(sizeof *v); u64 got = 0;
+    if (!v || !psapi_here(c, arg(c, 0))) { free(v); return 0; }
+    if (!module_view(arg(c, i), v)) fail(c, E_HANDLE);
+    else {
+        const char *s = v->path, *b = strrchr(s, '\\'); if (!full && b) s = b + 1;
+        u32 cap = U32(i + 2), r = str_out(P(void, i + 1), cap, s, w); got = r < cap ? r : cap;
+        if (r >= cap) set_err(c, E_SMALLBUF);
+    }
+    free(v); return got;
+}
 AW(GetModuleBaseName) { return module_text(c, 1, false, w); }
 AW(GetModuleFileNameEx) { return module_text(c, 1, true, w); }
-extern bool wow_image_path_at(u64, char *, size_t) __attribute__((weak));
-extern bool image_path_at(u64, char *, size_t) __attribute__((weak));
 AW(GetMappedFileName) {
     if ((u32)arg(c, 0) != ~0u) {
         Obj *proc = handle_get(arg(c, 0), OBJ_PROCESS);
@@ -5351,8 +5456,10 @@ AW(GetMappedFileName) {
     } else {
         // A loader can release a DLL on another thread. Copy the name under
         // the matching PE loader lock, after releasing the VM lock.
-        bool ok = WOW_ON ? wow_image_path_at && wow_image_path_at(at, dos, sizeof dos)
-                         : image_path_at && image_path_at(at, dos, sizeof dos);
+        ModView *v = malloc(sizeof *v);
+        bool ok = v && ldr_view_at(at, v) && v->path[0];
+        if (ok) snprintf(dos, sizeof dos, "%s", v->path);
+        free(v);
         if (!ok) return fail(c, 59); // no section for this address
     }
     if (!volume_path(dos, 2, nt, sizeof nt)) return fail(c, E_NOFILE);
@@ -5366,8 +5473,21 @@ AW(GetMappedFileName) {
     if (n >= cap) { set_err(c, E_SMALLBUF); return cap; }
     return n;
 }
-F(GetModuleInformation) { Module *m = module_at(arg(c, 1)); if (!m) return fail(c, E_HANDLE); u64 *o = P(u64, 2); if (U32(3) < 24) return fail(c, E_SMALLBUF); o[0] = m->base; o[1] = (u32)m->size; o[2] = m->entry; return 1; }
-AW(GetProcessImageFileName) { u32 cap = U32(2), r = str_out(P(void, 1), cap, main_module ? main_module->path : "", w); return r < cap ? r : 0; }
+F(GetModuleInformation) {
+    const u32 need = WOW_ON ? 12 : 24;
+    if (!psapi_here(c, arg(c, 0))) return 0;
+    if (U32(3) < need) return fail(c, E_SMALLBUF);
+    ModView *v = malloc(sizeof *v); bool ok = v && module_view(arg(c, 1), v);
+    if (ok && WOW_ON) { u32 o[3] = { (u32)v->base, (u32)v->size, (u32)v->entry }; memcpy(P(void, 2), o, 12); }
+    else if (ok) { u64 o[3] = { v->base, (u32)v->size, v->entry }; memcpy(P(void, 2), o, 24); }
+    free(v); return ok ? 1 : fail(c, E_HANDLE);
+}
+AW(GetProcessImageFileName) { // dạng \Device\HarddiskVolumeN\...
+    WinProc o; if (which_process(arg(c, 0)) < 0) return fail(c, E_HANDLE);
+    char nt[PMAX + 64]; const char *dos = proc_info(arg(c, 0), &o) ? o.path : main_module ? main_module->path : "";
+    if (!volume_path(dos, 2, nt, sizeof nt)) return fail(c, E_NOFILE);
+    u32 cap = U32(2), r = str_out(P(void, 1), cap, nt, w); return r < cap ? r : fail(c, E_SMALLBUF);
+}
 AW(QueryFullProcessImageName) { WinProc o; const char *path = proc_info(arg(c, 0), &o) ? o.path : main_module ? main_module->path : ""; u32 *n = P(u32, 3), cap = *n, r = str_out(P(void, 2), cap, path, w); if (r >= cap) return fail(c, E_SMALLBUF); *n = r; return 1; }
 F(EmptyWorkingSet) { ws_empty(); return 1; }
 F(GetPerformanceInfo) { // tính bằng trang 4 KB
@@ -5652,7 +5772,6 @@ F(SetProcessDefaultCpuSets) { return 1; }
 static void bare_free(Obj *o) { free(o); }
 static u64 bare_object(void) { Obj *o = calloc(1, sizeof *o); obj_init(o, OBJ_OTHER, bare_free); return handle_new(o); }
 #include "nt_actctx.inc"
-AW(FindActCtxSectionString) { return fail(c, 14007); }
 typedef struct { Obj o; _Atomic u32 n[4]; } PowerReq;     // đếm từng loại: màn hình, hệ thống, vắng người, chạy nền
 F(PowerCreateRequest) { PowerReq *q = calloc(1, sizeof *q); obj_init(&q->o, OBJ_OTHER, bare_free); u64 h = handle_new(&q->o); if (!h) obj_put(&q->o); return h ? h : failv(c, E_MEMORY, BAD_HANDLE); }
 static u64 power_request(Cpu *c, bool set) {
@@ -5674,8 +5793,13 @@ F(WerRegisterFile) { return 0; }
 F(WerRegisterRuntimeExceptionModule) { return 0; }
 F(AppPolicyGetProcessTerminationMethod) { *P(u32, 1) = 0; return 0; }
 F(AppPolicyGetThreadInitializationType) { *P(u32, 1) = 0; return 0; }
-F(AppPolicyGetShowDeveloperDiagnostic) { *P(u32, 1) = 0; return 0; }
-F(AppPolicyGetWindowingModel) { *P(u32, 1) = 3; return 0; }
+F(AppPolicyGetShowDeveloperDiagnostic) { *P(u32, 1) = 1; return 0; } // ShowUI
+F(AppPolicyGetWindowingModel) { *P(u32, 1) = 2; return 0; }          // ClassicDesktop
+static u64 no_masks(Cpu *c) { if (!P(u16, 3)) return fail(c, E_PARAM); *P(u16, 3) = 0; return 1; } // chưa đặt nhóm CPU nào
+#define f_GetProcessDefaultCpuSetMasks no_masks
+#define f_GetThreadSelectedCpuSetMasks no_masks
+F(SetProcessDefaultCpuSetMasks) { return 1; }
+#define f_SetThreadSelectedCpuSetMasks f_SetProcessDefaultCpuSetMasks
 F(IsSystemResumeAutomatic) { return 0; }
 F(GetDevicePowerState) {
     extern const DevOps nhan2_disk_ops __attribute__((weak));
@@ -5769,14 +5893,15 @@ F(OpenFile) {
 }
 
 // Ảnh chụp hệ thống: chỉ thấy tiến trình này, module của nó và luồng đang gọi
-typedef struct { Obj o; u32 flags; int p, m, t, pn, tn; WinProc *procs; u32 *threads; } Snap; // chụp lúc tạo, như Windows
-static void snap_free(Obj *o) { Snap *s = (Snap *)o; free(s->procs); free(s->threads); free(s); }
+typedef struct { Obj o; u32 flags; int p, m, t, pn, tn, mn; WinProc *procs; u32 *threads; ModView *mods; } Snap; // chụp lúc tạo, như Windows
+static void snap_free(Obj *o) { Snap *s = (Snap *)o; free(s->procs); free(s->threads); free(s->mods); free(s); }
 F(CreateToolhelp32Snapshot) {
     u32 fl = U32(0), pid = U32(1);
     if (fl & 0x18 && pid && pid != (u32)getpid()) return failv(c, proc_exists && !proc_exists(pid) ? E_PARAM : 299, BAD_HANDLE); // module của tiến trình khác: không đọc được
     Snap *s = calloc(1, sizeof *s); obj_init(&s->o, OBJ_OTHER, snap_free); s->flags = fl;
     if (fl & 2) { s->procs = calloc(256, sizeof *s->procs); s->pn = s->procs ? proc_list(s->procs, 255) : 0; }
     if (fl & 4) { s->threads = calloc(1024, 4); s->tn = s->threads ? thread_ids(s->threads, 1024) : 0; }
+    if (fl & 0x18) s->mn = ldr_views(&s->mods);
     return handle_new(&s->o);
 }
 static Snap *snap_get(Cpu *c) { Snap *s = (Snap *)handle_get(arg(c, 0), OBJ_OTHER); if (s && s->o.destroy != snap_free) { obj_put(&s->o); set_err(c, E_HANDLE); return NULL; } return s; }
@@ -5796,13 +5921,13 @@ F(Process32FirstW) { return snap_process(c, true, true); }
 F(Process32NextW) { return snap_process(c, false, true); }
 static u64 snap_module(Cpu *c, bool first, bool w) {
     Snap *s = snap_get(c); u8 *o = P(u8, 1); if (!s) return 0;
+    if (*(u32 *)o < (w ? 1080u : 568u)) { obj_put(&s->o); return fail(c, 24); } // ERROR_BAD_LENGTH
     if (first) s->m = 0;
-    int i = s->flags & 0x18 ? s->m++ : 1 << 30; obj_put(&s->o);
-    Module *m = i ? modules : main_module; // EXE luôn đứng đầu
-    if (i) { for (i--; m && (m == main_module || i > 0); m = m->next) if (m != main_module) i--; }
-    if (!m) return fail(c, E_NOMOREFILES);
-    memset(o + 4, 0, w ? 1076 : 564); *(u32 *)(o + 4) = 1; *(u32 *)(o + 8) = (u32)getpid(); *(u32 *)(o + 12) = *(u32 *)(o + 16) = 1; *(u64 *)(o + 24) = *(u64 *)(o + 40) = m->base; *(u32 *)(o + 32) = (u32)m->size;
-    str_out(o + 48, 256, m->name, w); str_out(o + 48 + (w ? 512 : 256), 260, m->path, w); return 1;
+    const ModView *m = s->m < s->mn ? &s->mods[s->m++] : NULL;
+    if (!m) { obj_put(&s->o); return fail(c, E_NOMOREFILES); }
+    memset(o + 4, 0, w ? 1076 : 564); *(u32 *)(o + 4) = 1; *(u32 *)(o + 8) = (u32)getpid(); *(u32 *)(o + 12) = *(u32 *)(o + 16) = m->refs; *(u64 *)(o + 24) = *(u64 *)(o + 40) = m->base; *(u32 *)(o + 32) = (u32)m->size;
+    const char *base = strrchr(m->path, '\\');
+    str_out(o + 48, 256, base ? base + 1 : m->path, w); str_out(o + 48 + (w ? 512 : 256), 260, m->path, w); obj_put(&s->o); return 1;
 }
 F(Module32First) { return snap_module(c, true, false); }
 F(Module32Next) { return snap_module(c, false, false); }
@@ -5963,6 +6088,7 @@ F(checked_GetCurrencyFormatEx) {
 #include "nt_core_more.h"
 #define K(n) R("kernel32", n)
 #define K2(n) K(n##A) K(n##W)
+#define KB(n) R("kernelbase", n)
 // Chọn hàm kiểm tra tại bảng xuất, giữ nguyên phần triển khai trong các tệp include.
 #define f_GetCurrencyFormatEx f_checked_GetCurrencyFormatEx
 #define f_RegOpenKeyExA f_checked_RegOpenKeyExA
@@ -6070,6 +6196,7 @@ const Api api_core[] = {
     K2(CreateActCtx) K(ActivateActCtx) K(DeactivateActCtx) K(ReleaseActCtx) K(AddRefActCtx) K(GetCurrentActCtx) K(QueryActCtxW) K2(FindActCtxSectionString) K(PowerCreateRequest)
     K(PowerSetRequest) K(PowerClearRequest) K(UnregisterApplicationRestart) K(RegisterApplicationRecoveryCallback) K(WerSetFlags) K(WerGetFlags) K(WerRegisterMemoryBlock) K(WerRegisterFile)
     K(WerRegisterRuntimeExceptionModule) K(AppPolicyGetProcessTerminationMethod) K(AppPolicyGetThreadInitializationType) K(AppPolicyGetShowDeveloperDiagnostic) K(AppPolicyGetWindowingModel)
+    KB(GetProcessDefaultCpuSetMasks) KB(SetProcessDefaultCpuSetMasks) KB(GetThreadSelectedCpuSetMasks) KB(SetThreadSelectedCpuSetMasks) KB(VirtualAllocFromApp)
     K(IsSystemResumeAutomatic) K(GetDevicePowerState) K2(GetConsoleOriginalTitle)
     K(GetConsoleDisplayMode) K(GetNumberOfConsoleMouseButtons) K(SetConsoleScreenBufferInfoEx) K(CreateConsoleScreenBuffer) K2(ScrollConsoleScreenBuffer) K2(WriteConsoleInput) K2(ReadConsoleOutput)
     K2(ReadConsoleOutputCharacter) K(WriteConsoleOutputAttribute) K2(WriteConsoleOutputCharacter) K2(WriteConsoleOutput) K2(EnumDateFormats) K2(EnumTimeFormats) K2(EnumUILanguages) K(GetNLSVersion)

@@ -243,6 +243,7 @@ typedef struct ThreadObj {
     Waitable w;
     _Atomic bool done, killed;
     bool main;
+    u32 act;                          // ngữ cảnh kích hoạt thừa hưởng từ luồng tạo
     bool host, in_pool;               // host: luồng của engine; in_pool: đang phục vụ pool
     bool can_jump;                    // exit_jb đã sẵn
     Thread *t;                        // đổi dưới big lẫn park; giữ một trong hai thì Thread chưa bị giải phóng
@@ -1168,9 +1169,12 @@ static void thread_done(ThreadObj *o) {
 void modules_forget(Thread *t) __attribute__((weak)); // pe.c: bỏ t khỏi danh sách và trả TLS tĩnh của nó, không gọi DllMain
 void modules_unlock(void) __attribute__((weak)); // pe.c: trả khóa bộ nạp nếu luồng này dừng khi còn cầm
 static void pool_worker(void *);
+extern u32 act_inherit(void) __attribute__((weak)); // nt_actctx.inc
+extern void act_adopt(u32 id) __attribute__((weak));
 static void *thread_main(void *p) {
     Thread *t = p; ThreadObj *o = t->obj;
     self = t;
+    if (act_adopt) act_adopt(o->act);
     pthread_attr_t at; void *low; size_t room; if (!pthread_getattr_np(pthread_self(), &at)) { if (!pthread_attr_getstack(&at, &low, &room)) o->host_low = (u64)low; pthread_attr_destroy(&at); }
     if (o->native && o->native != pool_worker) role_worker();
     else core_child();
@@ -1223,6 +1227,7 @@ static ThreadObj *spawn(u64 stack, u64 start, u64 param, void (*native)(void *),
     if (!t->id || (self && t->id == self->id)) { t->id = atomic_fetch_add(&spare, 4); *(u64 *)(t->teb + TEB_TID) = t->id; }
     if (wow_on && (!wow_prepare_teb || !wow_release_teb || !wow_prepare_teb(t))) { thread_free(t); return NULL; }
     ThreadObj *o = thread_obj_new(t);
+    if (self && !native && act_inherit) o->act = act_inherit();
     o->start = start; o->param = param; o->native = native; o->host = native != NULL;
     atomic_store(&o->suspend, flags >> 2 & 1);
     if (id) *id = o->id;
@@ -1532,7 +1537,7 @@ API(SetThreadStackGuarantee) {
     }
     return 1;
 }
-API(GetCurrentThreadStackLimits) { *P(u64, 0) = *(u64 *)(c->gs + TEB_STACKLIMIT); *P(u64, 1) = *(u64 *)(c->gs + TEB_STACKBASE); return 0; }
+API(GetCurrentThreadStackLimits) { *P(u64, 0) = *(u64 *)(c->gs + 0x1478); *P(u64, 1) = *(u64 *)(c->gs + TEB_STACKBASE); return 0; }
 static u32 set_thread_name(ThreadObj *o, const u16 *s, u16 bytes) {
     if (bytes && !s) return 0xC0000005;
     u16 *d = malloc((size_t)bytes + 2);
@@ -1618,15 +1623,16 @@ API(NtTestAlert) { run_apcs(cur()); return 0; }
 
 // ---- TLS và FLS ----
 static u64 tls_used[TLS_MAX / 64];
+static void tls_bits(void) { u64 peb; memcpy(&peb, (void *)(self->teb + TEB_PEB), 8); if (peb) { atomic_store((_Atomic u64 *)(peb + 0x80), tls_used[0]); memcpy((void *)(peb + 0x240), tls_used + 1, 128); } } // TlsBitmapBits trong PEB. Giữ tls_lock
 API(TlsAlloc) {
     cur();
     lock(&tls_lock);
     for (int i = 0; i < TLS_MAX / 64; i++) if (~tls_used[i]) {
-        int b = __builtin_ctzll(~tls_used[i]); tls_used[i] |= 1ull << b;
+        int b = __builtin_ctzll(~tls_used[i]); tls_used[i] |= 1ull << b; tls_bits();
         unlock(&tls_lock);
         return i * 64 + b;
     }
-    unlock(&tls_lock); set_err(c, 259);
+    unlock(&tls_lock); set_err(c, 8);
     return ~0u;
 }
 API(TlsFree) {
@@ -1634,7 +1640,7 @@ API(TlsFree) {
     lock(&tls_lock);
     bool ok = i < TLS_MAX && tls_used[i / 64] >> i % 64 & 1;
     if (ok) {
-        tls_used[i / 64] &= ~(1ull << i % 64);
+        tls_used[i / 64] &= ~(1ull << i % 64); tls_bits();
         lock(&big); // chỉ số cấp lại phải thấy 0 ở mọi luồng
         for (ThreadObj *o = threads; o; o = o->next) if (i < 64) ((u64 *)(o->t->teb + TEB_TLSSLOTS))[i] = 0; else if (o->tls_ext) o->tls_ext[i - 64] = 0;
         unlock(&big);

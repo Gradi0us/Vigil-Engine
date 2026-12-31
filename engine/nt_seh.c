@@ -109,10 +109,11 @@ static const RtFn *search(const RtFn *t, u32 n, u32 rva, bool sorted) {
     while (lo < hi) { u32 m = (lo + hi) / 2; if (rva < t[m].begin) hi = m; else if (rva >= t[m].end) lo = m + 1; else return t + m; }
     return NULL;
 }
+extern u64 thread_base[2]; // run.c
 static const RtFn *lookup(u64 pc, u64 *base) {
     const RtFn *f = NULL; u64 b = 0, cb = 0, cb_ctx = 0;
     Module *m = module_at(pc);
-    if (m && !m->builtin) {
+    if (m && (!m->builtin || pc == thread_base[0] || pc == thread_base[1])) {
         u32 size = 0; const RtFn *t = pe_dir(m, 3, &size);
         b = m->base;
         if (t) f = search(t, size / sizeof *t, (u32)(pc - b), true);

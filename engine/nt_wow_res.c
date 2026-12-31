@@ -49,54 +49,7 @@ bool wow_resource(u64 inst, u32 type, u64 name, u32 *size, const u8 **out) { // 
     if (d[0] < m->size && d[1] <= m->size - d[0]) { *size = d[1]; *out = PTR(u8, m->base + d[0]); }
     return true;
 }
-static u64 key_of(u32 v, bool w, u16 *buf) { // số, "#123" hay chuỗi
-    if (v < 0x10000) return v;
-    if (w) { u32 n = (u32)wlen(PTR(u16, v)); if (n > 255) n = 255; memcpy(buf, PTR(u16, v), 2 * n); buf[n] = 0; }
-    else a2w(PTR(char, v), -1, buf, 256);
-    if (buf[0] != '#') return (u64)buf;
-    u32 k = 0; for (u16 *s = buf + 1; *s >= '0' && *s <= '9'; s++) k = k * 10 + *s - '0';
-    return k & 0xffff;
-}
-static bool find(Cpu *c, u32 h, u32 type, u32 name, u32 lang, bool w, u64 *out) {
-    Mod32 *m = mod_of(h); Tree t; u16 a[256], b[256];
-    if (!m) return false;
-    if (!tree_of(m, &t)) { set_err(c, 1812); RET(0); }
-    u64 kt = key_of(type, w, a), kn = key_of(name, w, b); u32 at = leaf(&t, kt, kn, lang), skip;
-    if (!at) { set_err(c, entry(&t, 0, kt, false, &skip) ? 1814 : 1813); RET(0); }
-    RET(m->base + at);
-}
-S(FindResourceA) { return find(c, a[0], a[2], a[1], 0, false, out); }
-S(FindResourceW) { return find(c, a[0], a[2], a[1], 0, true, out); }
-S(FindResourceExA) { return find(c, a[0], a[1], a[2], a[3] & 0xffff, false, out); }
-S(FindResourceExW) { return find(c, a[0], a[1], a[2], a[3] & 0xffff, true, out); }
-S(LoadResource) { Mod32 *m = mod_of(a[0]); if (!m) return false; if (a[1] - m->base >= m->size - 16) { set_err(c, 1812); RET(0); } u32 d = *PTR(u32, a[1]); RET(d < m->size ? m->base + d : 0); }
-S(SizeofResource) { Mod32 *m = mod_of(a[0]); if (!m) return false; RET(a[1] - m->base < m->size - 16 ? PTR(u32, a[1])[1] : 0); }
 S(LockResource) { RET(a[0]); }
-static bool names(Cpu *c, u32 *a, bool w, u64 *out) { // (module, loại, hàm, lParam)
-    Mod32 *m = mod_of(a[0]); Tree t; u16 b[256]; u32 at;
-    if (!m) return false;
-    if (!tree_of(m, &t) || !entry(&t, 0, key_of(a[1], w, b), false, &at)) { set_err(c, 1813); RET(0); }
-    at &= 0x7fffffff;
-    if (at > t.bytes - 16) RET(0);
-    const u16 *h = (const u16 *)(const void *)(t.root + at); const u32 *e = (const u32 *)(const void *)(t.root + at + 16); u32 n = (u32)h[6] + h[7], ok = 1;
-    if (n > (t.bytes - at - 16) / 8) RET(0);
-    for (u32 k = 0; k < n && ok; k++, e += 2) {
-        u32 v = e[0]; void *low = NULL;
-        if (v >> 31) {
-            u32 s = v & 0x7fffffff; if (s > t.bytes - 2) break;
-            const u16 *q = (const u16 *)(const void *)(t.root + s); u32 len = q[0]; if (2 * len + 2 > t.bytes - s) break;
-            low = wow_calloc(3 * len + 2, 2); if (!low) break;
-            if (w) memcpy(low, q + 1, 2 * len); else w2a(q + 1, (i64)len, low, 3 * len + 1);
-            v = (u32)(u64)low;
-        }
-        ok = (u32)wow_call(c, a[2], 4, (u64[]){ a[0], a[1], v, a[3] });
-        wow_free(low);
-    }
-    RET(ok != 0);
-}
-S(EnumResourceNamesA) { return names(c, a, false, out); }
-S(EnumResourceNamesW) { return names(c, a, true, out); }
-
 // SLIST_HEADER của i386: 8 byte { con trỏ đầu, độ sâu 16 bit, số thứ tự 16 bit }, đổi bằng một lần so và thay 8 byte
 S(SListInit) { *PTR(u64, a[0]) = 0; RET(0); }
 S(SListPush) {
