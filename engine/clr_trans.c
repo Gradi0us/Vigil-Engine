@@ -112,12 +112,13 @@ static int opnd(const u8 *p) {
 }
 static u32 il_len(const u8 *p) { const int n = opnd(p); const u32 b = p[0] == 0xfe ? 2 : 1; return n == 9 ? 5 + 4 * R32(p + 1) : b + (u32)(n == 0xff ? 0 : n); }
 typedef struct { const u8 *il; u32 size, max; const u8 *eh; bool fat_eh, init; u32 neh, locals; } Body;
+static const u8 *local_sig(Image *im, u32 tok) { if (im->dyn && dyn_owns(im, tok)) return dyn_locals(im); return md_blob(im, md(im, T_SIGNATURE, tok & 0xffffff, 0), NULL); }
 static bool method_body(Method *m, Body *b) {
-    const u32 rva = md(m->im, T_METHOD, m->row, 0); const u8 *p = rva ? image_rva(m->im, rva) : NULL;
+    const u32 rva = m->body ? 0 : md(m->im, T_METHOD, m->row, 0); const u8 *p = m->body ? m->body : rva ? image_rva(m->im, rva) : NULL;
     memset(b, 0, sizeof *b); if (!p) return false;
     if ((*p & 3) == 2) { b->il = p + 1; b->size = *p >> 2; b->max = 8; b->init = false; return true; }
     const u16 f = R16(p); b->max = R16(p + 2); b->size = R32(p + 4); b->locals = R32(p + 8); b->il = p + 4 * (f >> 12); b->init = (f & 0x10) != 0;
-    if (f & 8) { const u8 *s = b->il + b->size; s = m->im->file + (((u64)(s - m->im->file) + 3) & ~3ull);
+    if (f & 8) { const u8 *s = b->il + b->size; if (m->im->dyn) { b->fat_eh = true; s = b->il + ((b->size + 3) & ~3u); b->neh = ((R32(s) >> 8) - 4) / 24; b->eh = s + 4; return true; } s = m->im->file + (((u64)(s - m->im->file) + 3) & ~3ull);
         for (;;) { const u8 k = s[0]; const u32 n = k & 0x40 ? R32(s) >> 8 : s[1]; if ((k & 0x3f) == 1) { b->eh = s + 4; b->fat_eh = (k & 0x40) != 0; b->neh = b->fat_eh ? (n - 4) / 24 : (n - 4) / 12; } if (!(k & 0x80)) break; s += n; s = m->im->file + (((u64)(s - m->im->file) + 3) & ~3ull); } }
     return true;
 }
@@ -563,7 +564,8 @@ static bool intrinsic(Tr *t, Method *m, Ent *a, u32 n) { // phương thức hay 
 
 static void ld_token(Tr *t, u32 tok) {
     Ctx *cx = t->cx; void *h = NULL; Class *hc = K.rtypehandle; const u32 k = tok >> 24;
-    if (k == T_TYPEDEF || k == T_TYPEREF || k == T_TYPESPEC) h = cls_token(cx->im, tok, &cx->g);
+    if (cx->im->dyn && dyn_owns(cx->im, tok)) { const int d = dyn_kind(cx->im, tok); if (d == 1) h = cls_token(cx->im, tok, &cx->g); else if (d == 3) { h = fld_token(cx->im, tok, &cx->g); hc = K.rfieldhandle; } else { h = mth_token(cx->im, tok, &cx->g, NULL); hc = K.rmethodhandle; } }
+    else if (k == T_TYPEDEF || k == T_TYPEREF || k == T_TYPESPEC) h = cls_token(cx->im, tok, &cx->g);
     else if (k == T_FIELD) { h = fld_token(cx->im, tok, &cx->g); hc = K.rfieldhandle; }
     else if (k == T_METHOD || k == T_METHODSPEC) { h = mth_token(cx->im, tok, &cx->g, NULL); hc = K.rmethodhandle; }
     else if (k == T_MEMBERREF) { const u8 *s = md_blob(cx->im, md(cx->im, T_MEMBERREF, tok & 0xffffff, 2), NULL); if (*s == 6) { h = fld_token(cx->im, tok, &cx->g); hc = K.rfieldhandle; } else { h = mth_token(cx->im, tok, &cx->g, NULL); hc = K.rmethodhandle; } }
@@ -578,7 +580,7 @@ static void leave(Tr *t, Ctx *cx, u32 from, u32 target) { // chạy các finally
 static __attribute__((noinline)) bool translate_body(Tr *t, Ctx *cx, Body *body) {
     // biến cục bộ
     if (body->locals) {
-        const u8 *p = md_blob(cx->im, md(cx->im, T_SIGNATURE, body->locals & 0xffffff, 0), NULL); p++; cx->nloc = sig_u(&p); cx->loc = calloc(cx->nloc + 1, sizeof *cx->loc);
+        const u8 *p = local_sig(cx->im, body->locals); p++; cx->nloc = sig_u(&p); cx->loc = calloc(cx->nloc + 1, sizeof *cx->loc);
         const i32 from = t->top;
         for (u32 i = 0; i < cx->nloc; i++) {
             Class *c = cls_sig(cx->im, &p, &cx->g); if (!c || bad(t)) { t->fail = true; return false; }
@@ -643,7 +645,7 @@ static __attribute__((noinline)) bool translate_body(Tr *t, Ctx *cx, Body *body)
             do_call(t, m, o == 0x6f && m->hasthis, constr); constr = NULL; break;
         }
         case 0x29: { // calli
-            const u8 *s = md_blob(cx->im, md(cx->im, T_SIGNATURE, R32(p + 1) & 0xffffff, 0), NULL); Method *m = perm(sizeof *m); m->cls = K.object; m->name = "calli"; m->im = cx->im; m->sig = s; m->hasthis = (*s & 0x20) != 0 && !(*s & 0x40);
+            const u8 *s = cx->im->dyn ? dyn_sig(cx->im, R32(p + 1)) : md_blob(cx->im, md(cx->im, T_SIGNATURE, R32(p + 1) & 0xffffff, 0), NULL); if (!s) goto invalid; Method *m = perm(sizeof *m); m->cls = K.object; m->name = "calli"; m->im = cx->im; m->sig = s; m->hasthis = (*s & 0x20) != 0 && !(*s & 0x40);
             m->gargs = cx->g.m; m->ngargs = cx->g.nm; if (cx->g.nc) { Class *q = perm(sizeof *q); *q = *K.object; q->gargs = cx->g.c; q->ngargs = cx->g.nc; m->cls = q; }
             mth_sig(m); if (bad(t)) return false;
             if ((*s & 0xf) != 0) { m->is_pinvoke = true; m->flags |= M_STATIC; }
@@ -704,6 +706,7 @@ static __attribute__((noinline)) bool translate_body(Tr *t, Ctx *cx, Body *body)
         case 0x71: { Class *c = cls_token(cx->im, R32(p + 1), &cx->g); if (!c || bad(t)) { t->fail = true; return false; } Ent a = pop(t); load_mem(t, c, &a, 0); if (vol) { home(t, &t->st[t->sp - 1]); fence(t); vol = false; } break; } // ldobj
         case 0x81: { Class *c = cls_token(cx->im, R32(p + 1), &cx->g); if (!c || bad(t)) { t->fail = true; return false; } Ent v = pop(t), a = pop(t); if (vol) fence(t); store_mem(t, c, &a, 0, &v); if (vol) { fence(t); vol = false; } break; } // stobj
         case 0x72: { // ldstr
+            if (cx->im->dyn) { String *s = dyn_string(cx->im, R32(p + 1)); if (!s) goto invalid; s = str_intern(t->t, s, true); push_c8(t, (i64)s, V_REF, K.string); t->st[t->sp - 1].exact = 1; break; }
             const u32 off = R32(p + 1) & 0xffffff; const u8 *q = cx->im->us + off; const u32 n = sig_u(&q) / 2;
             String *s = str_intern(t->t, str_u16(t->t, (const u16 *)q, (i32)n), true); push_c8(t, (i64)s, V_REF, K.string); t->st[t->sp - 1].exact = 1; break;
         }
@@ -869,7 +872,7 @@ bool clr_translate(ClrThread *th, Method *m) {
     if (m->iflags & MI_SYNC) emit(t, OP_SYNCENTER, 0, 0, 0, m);
     find_leaders(&cx);
     if (!t->fail && b.neh) { // ô ngăn xếp lúc vào handler: đối tượng ngoại lệ ở ô nhà đầu tiên; vị trí đó chỉ biết sau khi xếp biến cục bộ
-        i32 top = t->top; if (b.locals) { const u8 *p = md_blob(cx.im, md(cx.im, T_SIGNATURE, b.locals & 0xffffff, 0), NULL); p++; u32 n = sig_u(&p); while (n--) { Class *c = cls_sig(cx.im, &p, &cx.g); if (!c) { t->fail = true; break; } cls_layout(c); top += slot_size(c); } }
+        i32 top = t->top; if (b.locals) { const u8 *p = local_sig(cx.im, b.locals); p++; u32 n = sig_u(&p); while (n--) { Class *c = cls_sig(cx.im, &p, &cx.g); if (!c) { t->fail = true; break; } cls_layout(c); top += slot_size(c); } }
         for (u32 i = 0; i < cx.ncl; i++) { Clause *c = &cx.cl[i]; if (c->kind > 1) continue; c->xoff = top;
             for (int k = 0; k <= c->kind; k++) { const u32 at = k ? c->filter : c->handler; if (cx.shape[at]) continue; Shape *s = malloc(sizeof *s + sizeof(Ent)); s->n = 1; s->e[0] = (Ent){ .k = E_HOME, .v = V_REF, .c = c->cls ? c->cls : K.object, .home = top, .size = 8, .ins = -1 }; cx.shape[at] = s; } }
         if (top + 8 > t->max) t->max = top + 8;

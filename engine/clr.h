@@ -59,6 +59,7 @@ struct Image {
     void *user;
     Object *asm_obj, *mod_obj;          // RuntimeAssembly, RuntimeModule
     bool corlib, from_bytes;
+    struct Dyn *dyn;                    // Reflection.Emit, xem clr_emit.c
 };
 extern Image *clr_images, *corlib;
 Image *image_open(const char *host_path, bool quiet);
@@ -138,6 +139,7 @@ struct Method {
     ICall icall; void *native;           // native: kế hoạch P/Invoke
     Clause *cl; u32 ncl; u32 nins;
     u32 *ilmap;                          // chỉ số Ins -> lệch IL
+    const u8 *body;                      // thân của DynamicMethod
     Object *refl; Class *refl_of;        // MethodInfo đã tạo
     u32 rsize;                           // cỡ giá trị trả về, làm tròn 8
 };
@@ -301,7 +303,7 @@ Object *const_box(ClrThread *t, Image *im, u32 coded_parent, Class *as); // hằ
 
 // ---- InternalCall ----
 typedef struct { const char *name; ICall fn; } IcEnt;    // "Lớp::Tên" hoặc "Lớp::Tên(kiểu,kiểu)"
-extern const IcEnt ic_core[], ic_refl[], ic_io[], ic_globe[], ic_native[], ic_marshal[], ic_sys[];
+extern const IcEnt ic_core[], ic_refl[], ic_io[], ic_globe[], ic_native[], ic_marshal[], ic_sys[], ic_emit[];
 ICall icall_find(Method *m);
 char *mth_signame(Method *m, char *out, size_t cap);     // "Lớp::Tên(kiểu,...)"
 #define IC(n) static void n(ClrThread *t __attribute__((unused)), u8 *a __attribute__((unused)), void *r __attribute__((unused)))
@@ -316,5 +318,8 @@ u32 marsh_size(Class *c, u32 *align);
 void marsh_to_native(ClrThread *t, Class *c, const u8 *val, u8 *nat); void marsh_from_native(ClrThread *t, Class *c, const u8 *nat, u8 *val); void marsh_free(ClrThread *t, Class *c, u8 *nat);
 u64 dlg_to_native(ClrThread *t, Object *d); Object *dlg_from_native(ClrThread *t, u64 fn, Class *c);
 const char *image_resource(Image *im, const char *name, const u8 **p, u32 *n); // NULL: không có
+bool dyn_owns(Image *im, u32 tok);                       // token do Reflection.Emit cấp
+Class *dyn_class(Image *im, u32 tok, const GCtx *g); Method *dyn_method(Image *im, u32 tok, const GCtx *g); Field *dyn_field(Image *im, u32 tok, const GCtx *g); String *dyn_string(Image *im, u32 tok);
+int dyn_kind(Image *im, u32 tok); const u8 *dyn_sig(Image *im, u32 tok); const u8 *dyn_locals(Image *im); bool dyn_unmade(Image *im, u32 row); u32 dyn_list_end(Image *im, u32 row, int col); const u8 *dyn_rva(Image *im, u32 rva); const char *dyn_attr_class(Image *im, u32 row, const char **ns);
 Class *type_by_name(ClrThread *t, const char *name, Image *asker, bool icase, bool loads);
 void asm_fullname(Image *im, char *out, size_t cap);

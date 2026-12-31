@@ -41,6 +41,7 @@ u32 md(Image *im, int table, u32 row, int col) {
     const u8 *p = t->data + (size_t)(row - 1) * t->size + t->off[col];
     return t->w[col] == 2 ? R16(p) : R32(p);
 }
+const u8 *md_columns(int t); const u8 *md_columns(int t) { return schema[t]; }
 u32 sig_u(const u8 **pp) {
     const u8 *p = *pp;
     if (!(*p & 0x80)) { *pp = p + 1; return *p; }
@@ -60,15 +61,16 @@ const u8 *md_blob(Image *im, u32 off, u32 *len) {
     return p;
 }
 u32 md_find(Image *im, int table, int col, u32 key) { // xếp tăng dần theo col, theo chuẩn; tệp xếp sai thì dò thẳng
-    const u32 n = im->t[table].rows;
+    const u32 n = im->t[table].rows; if (unlikely(im->dyn != NULL)) { for (u32 i = 1; i <= n; i++) if (md(im, table, i, col) == key) return i; return 0; }
     u32 lo = 1, hi = n + 1;
     while (lo < hi) { const u32 mid = lo + (hi - lo) / 2; if (md(im, table, mid, col) < key) lo = mid + 1; else hi = mid; }
     if (lo <= n && md(im, table, lo, col) == key) return lo;
     return 0;
 }
-u32 md_list_end(Image *im, int table, u32 row, int col, int child) { return row < im->t[table].rows ? md(im, table, row + 1, col) : im->t[child].rows + 1; }
+u32 md_list_end(Image *im, int table, u32 row, int col, int child) { if (unlikely(im->dyn != NULL) && table == T_TYPEDEF) return dyn_list_end(im, row, col); return row < im->t[table].rows ? md(im, table, row + 1, col) : im->t[child].rows + 1; }
 u32 tok_typedefref(u32 v) { static const u8 t[4] = { T_TYPEDEF, T_TYPEREF, T_TYPESPEC, 0 }; return v >> 2 ? (u32)t[v & 3] << 24 | v >> 2 : 0; }
 const u8 *image_rva(Image *im, u32 rva) {
+    if (unlikely(im->dyn != NULL)) return dyn_rva(im, rva);
     for (int i = 0; i < im->nsect; i++) {
         const u8 *s = im->sect + 40 * i; const u32 va = R32(s + 12), raw = R32(s + 16), at = R32(s + 20), vs = R32(s + 8);
         if (rva >= va && rva < va + (vs > raw ? vs : raw)) {
@@ -146,7 +148,8 @@ static Image *image_parse(Image *im, bool quiet) {
     return im;
 #undef BAD
 }
-static void image_link(Image *im) { Image **p = &clr_images; while (*p) p = &(*p)->next; atomic_thread_fence(memory_order_release); *p = im; }
+u32 image_name_hash(const char *ns, const char *n); u32 image_name_hash(const char *ns, const char *n) { return name_hash(ns, n); }
+void image_link(Image *im); void image_link(Image *im) { Image **p = &clr_images; while (*p) p = &(*p)->next; atomic_thread_fence(memory_order_release); *p = im; }
 Image *image_open(const char *path, bool quiet) {
     char real[4096];
     if (!realpath(path, real)) return NULL;

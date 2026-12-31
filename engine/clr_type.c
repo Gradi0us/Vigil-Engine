@@ -51,6 +51,11 @@ static u8 st_of(u8 et) {
 }
 static const u8 st_size[] = { [S_I1] = 1, [S_U1] = 1, [S_I2] = 2, [S_U2] = 2, [S_I4] = 4, [S_U4] = 4, [S_I8] = 8, [S_R4] = 4, [S_R8] = 8, [S_REF] = 8, [S_VT] = 0, [S_VOID] = 0 };
 
+void cls_reparent(Class *c, Class *p); void cls_reparent(Class *c, Class *p) { // TypeBuilder.SetParent sau khi vỏ đã dựng
+    c->parent = p; c->is_vt = c->is_enum = c->is_dlg = 0; c->et = ET_CLASS;
+    if (p && p->im->corlib && !strcmp(p->ns, "System")) { if (p == K.enum_) c->is_vt = c->is_enum = 1; else if (p == K.valuetype) c->is_vt = 1; else if (p == K.mdelegate) c->is_dlg = 1; }
+    if (c->is_vt) c->et = ET_VALUETYPE; c->st = st_of(c->et); set_supers(c);
+}
 u32 gparam_rows(Image *im, u32 owner, u32 *first) {
     const u32 r = md_find(im, T_GENPARAM, 2, owner); u32 n = 0;
     if (!r) return 0;
@@ -239,7 +244,7 @@ static Class *typeref(Image *im, u32 row) {
     return im->typerefs[row] = c;
 }
 Class *cls_token(Image *im, u32 tok, const GCtx *g) {
-    const u32 row = tok & 0xffffff; Class *c;
+    const u32 row = tok & 0xffffff; Class *c; if (unlikely(im->dyn != NULL) && dyn_owns(im, tok)) return dyn_class(im, tok, g);
     switch (tok >> 24) {
     case T_TYPEDEF: return cls_typedef(im, row);
     case T_TYPEREF: LOCKED(); c = typeref(im, row); UNLOCK(); return c;
@@ -260,7 +265,7 @@ static void skip_sig(Image *im, const u8 **p) { GCtx g = { 0 }; (void)g;
             case ET_GENERICINST: (*p)++; sig_u(p); need += (int)sig_u(p); break;
             case ET_ARRAY: { // kiểu, rank, cỡ, cận
                 const u8 *q = *p; Class *x = cls_sig(im, &q, &g); (void)x; clr_clear_type_error(); *p = q; sig_u(p); u32 k = sig_u(p); while (k--) sig_u(p); k = sig_u(p); while (k--) sig_i(p); break; }
-            case ET_FNPTR: skip_sig(im, p); break;
+            case ET_FNPTR: skip_sig(im, p); break; case ET_INTERNAL: *p += 8; break;
             }
         }
     }
@@ -283,7 +288,7 @@ Class *cls_sig(Image *im, const u8 **p, const GCtx *g) {
             return cls_mdarray(el, (int)rank);
         }
         case ET_GENERICINST: {
-            (*p)++; Class *def = cls_token(im, tok_typedefref(sig_u(p)), g); const u32 n = sig_u(p); Class *a[32];
+            Class *def; if (**p == ET_INTERNAL) { memcpy(&def, *p + 1, 8); *p += 9; } else { (*p)++; def = cls_token(im, tok_typedefref(sig_u(p)), g); } const u32 n = sig_u(p); Class *a[32];
             if (n > 32) { clr_type_error("System", "TypeLoadException", "Too many generic arguments."); return NULL; }
             for (u32 i = 0; i < n; i++) if (!(a[i] = cls_sig(im, p, g))) return NULL;
             return def ? cls_inst(def, a, n) : NULL;
@@ -295,6 +300,7 @@ Class *cls_sig(Image *im, const u8 **p, const GCtx *g) {
         }
         case ET_CMOD_REQD: case ET_CMOD_OPT: sig_u(p); break;
         case ET_PINNED: case ET_SENTINEL: break;
+        case ET_INTERNAL: { Class *c; memcpy(&c, *p, 8); *p += 8; return g && c->is_open ? cls_inflate(c, g) : c; } // chỉ có trong chữ ký do Reflection.Emit dựng
         default: clr_type_error("System", "BadImageFormatException", "Bad element type 0x%02x in signature.", e); return NULL;
         }
     }
@@ -337,6 +343,7 @@ static u32 *keep_refs(u32 *v, u32 n) { u32 *r = NULL; if (n) { r = perm(n * 4); 
 void cls_layout(Class *c) {
     if (__atomic_load_n(&c->lv_layout, __ATOMIC_ACQUIRE) == 2) return;
     LOCKED();
+    if (unlikely(c->im && c->im->dyn) && c->kind <= K_INST && dyn_unmade(c->im, c->row)) { clr_type_error("System", "TypeLoadException", "Could not load type '%s' from assembly '%s'.", c->name, c->im->name); UNLOCK(); return; }
     if (c->lv_layout) { // 1: đang làm, tức là kiểu giá trị chứa chính nó
         if (c->lv_layout == 1 && c->is_vt && c->st == S_VT) clr_type_error("System", "TypeLoadException", "Could not load type '%s.%s' from assembly '%s' because it contains itself.", c->ns, c->name, c->im->name);
         UNLOCK(); return;
@@ -421,6 +428,7 @@ void cls_members(Class *c) {
     if (__atomic_load_n(&c->lv_members, __ATOMIC_ACQUIRE) & 1) return;
     LOCKED();
     if (!(c->lv_members & 1)) {
+        if (c->kind <= K_INST && unlikely(c->im->dyn != NULL) && dyn_unmade(c->im, c->row)) { clr_type_error("System", "TypeLoadException", "Could not load type '%s' from assembly '%s'.", c->name, c->im->name); UNLOCK(); return; }
         if (c->kind <= K_INST) {
             const u32 from = md(c->im, T_TYPEDEF, c->row, 5), to = md_list_end(c->im, T_TYPEDEF, c->row, 5, T_METHOD), n = to > from ? to - from : 0;
             Method *v = perm((n + 1) * sizeof *v);
@@ -726,7 +734,7 @@ static Class *memberref_parent(Image *im, u32 row, const GCtx *g) {
 }
 static Class *own_inst(Class *c, const GCtx *g) { return c && c->is_gdef && g && g->nc == c->ngargs ? cls_inst(c, g->c, g->nc) : c; }
 Method *mth_token(Image *im, u32 tok, const GCtx *g, Class **constr) {
-    (void)constr; const u32 row = tok & 0xffffff;
+    (void)constr; const u32 row = tok & 0xffffff; if (unlikely(im->dyn != NULL) && dyn_owns(im, tok)) return dyn_method(im, tok, g);
     switch (tok >> 24) {
     case T_METHOD: {
         if (row - 1 >= im->t[T_METHOD].rows) break;
@@ -767,7 +775,7 @@ Method *mth_token(Image *im, u32 tok, const GCtx *g, Class **constr) {
     return NULL;
 }
 Field *fld_token(Image *im, u32 tok, const GCtx *g) {
-    const u32 row = tok & 0xffffff;
+    const u32 row = tok & 0xffffff; if (unlikely(im->dyn != NULL) && dyn_owns(im, tok)) return dyn_field(im, tok, g);
     if (tok >> 24 == T_FIELD && row - 1 < im->t[T_FIELD].rows) { Class *c = own_inst(cls_typedef(im, owner_row(im, 4, row)), g); if (!c) return NULL; cls_layout(c); return &c->fields[row - md(im, T_TYPEDEF, c->row, 4)]; }
     if (tok >> 24 == T_MEMBERREF) {
         Class *c = memberref_parent(im, row, g); if (!c) return NULL;
@@ -778,7 +786,7 @@ Field *fld_token(Image *im, u32 tok, const GCtx *g) {
     return NULL;
 }
 const char *mth_ctor_class(Image *im, u32 coded, const char **ns) {
-    const u32 row = coded >> 3;
+    const u32 row = coded >> 3; if (unlikely(im->dyn != NULL)) return dyn_attr_class(im, row, ns);
     if ((coded & 7) == 2) { const u32 o = owner_row(im, 5, row); *ns = md_name(im, T_TYPEDEF, o, 2); return md_name(im, T_TYPEDEF, o, 1); }
     if ((coded & 7) == 3) { const u32 p = md(im, T_MEMBERREF, row, 0);
         if ((p & 7) == 1) { *ns = md_name(im, T_TYPEREF, p >> 3, 2); return md_name(im, T_TYPEREF, p >> 3, 1); }

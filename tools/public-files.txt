@@ -156,6 +156,7 @@ engine/chen_khung.h
 engine/chen_khung_canh.c
 engine/clr.h
 engine/clr_core.c
+engine/clr_emit.c
 engine/clr_exec.c
 engine/clr_gc.c
 engine/clr_ic_io.c

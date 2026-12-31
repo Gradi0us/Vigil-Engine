@@ -193,7 +193,7 @@ got:
 }
 Class *type_by_name(ClrThread *t, const char *name, Image *asker, bool ci, bool loads) { (void)loads; const char *s = name; Class *c = parse_type(t, &s, asker, ci, false); while (*s == ' ') s++; if (c && *s) return NULL; return c; }
 static Image *caller_image(ClrThread *t) { for (Frame *f = t->fr; f > t->frames; f--) if (f->m->cls && !f->m->im->corlib) return f->m->im; return main_module && clr_images ? clr_images->next : corlib; }
-static Image *obj_image(Object *as) { return as ? FLD(as, FO(K.rassembly, "_mono_assembly"), Image *) : NULL; }
+static Image *obj_image(Object *as) { return as ? FLD(as, as->cls == K.rassembly ? FO(K.rassembly, "_mono_assembly") : fld_off(as->cls, "_mono_assembly"), Image *) : NULL; }
 IC(rh_byname) {
     char *n = str_c(A(String *, 0)); Object *ca = A(Object *, 2); const bool thr = A(u8, 3), ci = A(u8, 4); Image *im = ca ? obj_image(ca) : caller_image(t); Class *c = n ? type_by_name(t, n, im, ci, true) : NULL;
     if (!c && !ca) for (Image *i = clr_images; i && !c && n && !strchr(n, ',') && false; i = i->next) c = NULL;
@@ -458,7 +458,7 @@ IC(fh_getfp) { RET(u64, dlg_to_native(t, dlg_new(t, K.mdelegate, NULL, A(Method 
 // ---- vết ngăn xếp, theo cách viết của .NET Framework ----
 static size_t frame_text(Method *m, char *o, size_t cap) {
     char b[700]; Class *c = m->cls->gdef ? m->cls->gdef : m->cls; cls_fullname(c, b, sizeof b, 2); char *q = strchr(b, '['); if (q) *q = 0; for (char *p = b; *p; p++) if (*p == '+') *p = '.';
-    size_t n = (size_t)snprintf(o, cap, "   at %s.%s", b, m->name); Method *d = m->gdef ? m->gdef : m; if (d->ngargs) { n += (size_t)snprintf(o + n, cap - n, "["); for (u32 i = 0; i < d->ngargs; i++) n += (size_t)snprintf(o + n, cap - n, "%s%s", i ? "," : "", d->gargs[i]->name); n += (size_t)snprintf(o + n, cap - n, "]"); }
+    size_t n = m->im->dyn && m->body ? (size_t)snprintf(o, cap, "   at %s", m->name) : (size_t)snprintf(o, cap, "   at %s.%s", b, m->name); Method *d = m->gdef ? m->gdef : m; if (d->ngargs) { n += (size_t)snprintf(o + n, cap - n, "["); for (u32 i = 0; i < d->ngargs; i++) n += (size_t)snprintf(o + n, cap - n, "%s%s", i ? "," : "", d->gargs[i]->name); n += (size_t)snprintf(o + n, cap - n, "]"); }
     Method *u = d; if (m->cls->gdef) { cls_members(m->cls->gdef); u = &m->cls->gdef->methods[d - m->cls->methods]; } mth_sig(u); n += (size_t)snprintf(o + n, cap - n, "("); for (u32 i = 0; i < u->nparams && n < cap - 300; i++) { short_name(u->params[i], b, sizeof b); const u32 r = param_row(u, i + 1); n += (size_t)snprintf(o + n, cap - n, "%s%s%s%s", i ? ", " : "", b, r ? " " : "", r ? md_name(u->im, T_PARAM, r, 2) : ""); } n += (size_t)snprintf(o + n, cap - n, ")"); return n;
 }
 static bool hidden(Method *m) { return !m->cls || (m->im->corlib && !strcmp(m->cls->name, "ExceptionDispatchInfo") && !strcmp(m->name, "Throw")) ; }
