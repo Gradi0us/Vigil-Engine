@@ -31,6 +31,11 @@ J=$(nproc)
 make -j"$J" mono-image
 make -j"$J" libmono-2.0-x86_64.dll libmono-2.0-x86.dll
 make -j"$J" MonoPosixHelper-x86_64.dll MonoPosixHelper-x86.dll Accessibility.dll System.Windows.Forms.dll mscorlib.dll
+# Bản dựng này không có WPF, mà nhiều chương trình Windows Forms vẫn gọi WindowsFormsHost.EnableWindowsFormsInterop() lúc khởi động
+WFI=image/lib/mono/gac/WindowsFormsIntegration/4.0.0.0__31bf3856ad364e35
+mkdir -p "$WFI"
+mcs -target:library -delaysign+ -keyfile:mono/mcs/class/winfx.pub -out:"$WFI/WindowsFormsIntegration.dll" "$HERE/WindowsFormsIntegration.cs"
+ln -sf "../gac/WindowsFormsIntegration/4.0.0.0__31bf3856ad364e35/WindowsFormsIntegration.dll" image/lib/mono/4.5/WindowsFormsIntegration.dll
 # Bỏ phần chỉ dùng để biên dịch: còn khoảng 96 MB (25 MB khi nén xz)
 rm -rf image/lib/mono/*-api image/lib/mono/msbuild image/lib/mono/xbuild image/lib/mono/xbuild-frameworks image/lib/mono/lldb
 find image -xtype l -delete # liên kết tới phần vừa bỏ hoặc không dựng
