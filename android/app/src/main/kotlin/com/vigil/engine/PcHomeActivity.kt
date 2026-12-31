@@ -18,37 +18,30 @@ import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.widget.*
 import com.vigil.engine.Look.t
-import java.util.concurrent.ArrayBlockingQueue
-import java.util.concurrent.Executors
-import java.util.concurrent.ThreadPoolExecutor
-import java.util.concurrent.TimeUnit
 import kotlin.math.roundToInt
 
 // Both PC entry points run in :desk. Never rewrite run.env while :engine is
 // alive. An intent without EXE resumes a live singleTask and cannot replay it.
-private fun Activity.gameRunning() = getSystemService(ActivityManager::class.java)
+internal fun Activity.gameRunning() = getSystemService(ActivityManager::class.java)
     .runningAppProcesses.orEmpty().any { it.processName == packageName + ":engine" }
-
-internal fun Activity.resumeGameIfRunning(): Boolean {
-    if (!gameRunning()) return false
-    startActivity(Intent(this, PlayActivity::class.java))
-    return true
-}
 
 /** Shared game-first entry point. The Engine edition keeps its own QA launcher. */
 abstract class PcHomeActivity : Activity() {
     protected val pcHome get() = packageName == "com.vigil.pc"
     private lateinit var home: GameHome
+    private var desktopFirst = false
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         if (!pcHome) return
         Look.initLanguage(this)
         home = GameHome(this, state)
-        if (!home.shortcut(intent, state != null) && state == null &&
+        desktopFirst = !home.shortcut(intent, state != null) && state == null &&
             intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0 &&
-            Store.prefs(this).getBoolean("home.desktop", false) && !resumeGameIfRunning()) {
-            startActivity(Intent(this, DesktopActivity::class.java))
-        }
+            Store.prefs(this).getBoolean("home.desktop", false)
+    }
+    override fun onStart() {
+        super.onStart()
+        if (pcHome) home.departure.start()
     }
     override fun onNewIntent(next: Intent?) {
         super.onNewIntent(next)
@@ -56,7 +49,9 @@ abstract class PcHomeActivity : Activity() {
     }
     override fun onResume() {
         super.onResume()
-        if (pcHome) home.resume()
+        if (!pcHome) return
+        home.resume(desktopFirst)
+        desktopFirst = false
     }
     override fun onPause() {
         if (pcHome) home.pause()
@@ -100,20 +95,20 @@ private class GameHome(private val a: Activity, state: Bundle?) {
 
     fun shortcut(intent: Intent, restored: Boolean): Boolean =
         pinned.offer(intent.action, restored, intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0)
-    private var selected = state?.getString("home.selected") ?: prefs.getString("home.last", null)
+    private val place = ReturnPlace(state)
+    private var selected by place::selected
+    val departure = GameDeparture(a, ::quiet)
     private var resumed = false
     private var revision = 0
     private var entries = emptyList<Program>()
     private var privateDrives = emptyMap<String, Int>()
     private var loading = false
     private var environment: EnvironmentUi? = null
-    private val worker = Executors.newSingleThreadExecutor()
-    private val images = ThreadPoolExecutor(1, 1, 5, TimeUnit.SECONDS, ArrayBlockingQueue(40),
-        ThreadPoolExecutor.DiscardOldestPolicy()).apply { allowCoreThreadTimeOut(true) }
+    private val worker = UiWork()
+    private val images = UiWork(capacity = 40)
     private val cache = object : LruCache<String, Bitmap>(3 shl 20) {
         override fun sizeOf(key: String, value: Bitmap) = value.byteCount
     }
-    private val coverJob = Core.Job()
     val library = LibraryUi(a, ::cover) { cache.evictAll(); refresh() }
 
     private fun dp(n: Int) = (n * a.resources.displayMetrics.density).roundToInt()
@@ -162,6 +157,7 @@ private class GameHome(private val a: Activity, state: Bundle?) {
     }
 
     init {
+        selected = selected ?: prefs.getString("home.last", null)
         library.restore(state)
         val bar = LinearLayout(a).apply {
             gravity = Gravity.CENTER_VERTICAL
@@ -191,10 +187,30 @@ private class GameHome(private val a: Activity, state: Bundle?) {
         a.setContentView(root)
     }
 
-    fun resume() {
+    private val exitCheck = Runnable {
+        if (resumed && !a.gameRunning()) {
+            play.visibility = View.GONE
+            add.visibility = View.VISIBLE
+            reportExit()
+        }
+    }
+    private fun reportExit() {
+        worker.execute {
+            PerformanceReports.flushIfPending(a)
+            a.explainGameExit(false)
+        }
+    }
+    fun resume(desktopFirst: Boolean) {
+        val early = departure.resume()
         Look.initLanguage(a)
         if (vi != Look.vi()) { a.recreate(); return }
         resumed = true
+        worker.start()
+        images.start()
+        if (desktopFirst) {
+            if (!resumeGame()) a.startActivity(Intent(a, DesktopActivity::class.java))
+            return
+        }
         grid.isEnabled = true
         add.isEnabled = true
         val live = a.gameRunning()
@@ -202,58 +218,61 @@ private class GameHome(private val a: Activity, state: Bundle?) {
         add.visibility = if (live) View.GONE else View.VISIBLE
         refresh()
         if (!live) {
-            worker.execute {
-                PerformanceReports.flushIfPending(a)
-                a.explainGameExit(false)
-            }
-        } else {
-            // The old :engine can briefly outlive its task after a normal exit.
-            play.postDelayed({
-                if (resumed && play.visibility == View.VISIBLE && !a.gameRunning()) {
-                    play.visibility = View.GONE
-                    add.visibility = View.VISIBLE
-                    worker.execute {
-                        PerformanceReports.flushIfPending(a)
-                        a.explainGameExit(false)
-                    }
-                }
-            }, 800)
-        }
+            if (early) toast(t("Game đã đóng trước khi hiện hình.", "The game closed before its first frame."))
+            reportExit()
+        } else play.postDelayed(exitCheck, 800)
+    }
+
+    private fun remember() {
+        if (grid.adapter == null || grid.childCount == 0) return
+        val top = entries.getOrNull(grid.firstVisiblePosition)?.exe?.path
+        ScrollMark.capture(grid, top)?.let { place.mark = it }
+    }
+
+    private fun quiet() {
+        remember()
+        revision++
+        play.removeCallbacks(exitCheck)
+        images.stop()
+        worker.stop()
     }
 
     fun pause() {
+        quiet()
         resumed = false
         launch.clear()
         pinned.take()
         environment?.closePrompt()
         environment = null
         loading = false
-        revision++
     }
     fun stop() {
-        images.queue.clear()
+        quiet()
         cache.evictAll()
         grid.adapter = null
         entries = emptyList()
         privateDrives = emptyMap()
+        departure.stop()
     }
     fun save(out: Bundle) {
         library.save(out)
-        out.putString("home.selected", selected)
+        remember()
+        place.save(out)
+        departure.saved()
     }
     fun destroy() {
         library.destroy()
-        coverJob.stop()
-        worker.shutdownNow()
-        images.shutdownNow()
+        quiet()
+        departure.destroy()
     }
     private fun cover(p: Program) {
         selected = p.exe.path
+        val coverJob = images.job
         if (prefs.getBoolean("covers.online", false)) images.execute {
             runCatching {
                 Covers.download(a, p, coverJob) {
                     a.runOnUiThread {
-                        if (resumed) {
+                        if (resumed && images.active && coverJob === images.job) {
                             cache.remove(p.exe.path)
                             (grid.adapter as? Cards)?.notifyDataSetChanged()
                         }
@@ -273,12 +292,14 @@ private class GameHome(private val a: Activity, state: Bundle?) {
         }
     }
     private fun refresh() {
-        if (!resumed) return
+        if (!resumed || loading || !worker.active) return
+        remember()
         val generation = ++revision
         worker.execute {
             val result = runCatching { Programs.find(a) }
             val privateSlots = mutableMapOf<String, Int>()
             result.getOrNull()?.forEach { p ->
+                if (Thread.currentThread().isInterrupted) return@execute
                 if (prefs.getBoolean("man." + p.exe.path, true)) return@forEach
                 val slot = runCatching { GameDrive.read(a.filesDir, p.exe).slot }.getOrNull()
                 if (slot != null && slot > 0) privateSlots[p.exe.path] = slot
@@ -288,7 +309,10 @@ private class GameHome(private val a: Activity, state: Bundle?) {
                 privateDrives = privateSlots
                 entries = result.getOrDefault(emptyList())
                 grid.adapter = Cards()
-                if (entries.isNotEmpty()) grid.setSelection(HomeLaunch.position(entries.map { it.exe.path }, selected))
+                val paths = entries.map { it.exe.path }
+                if (paths.isNotEmpty()) {
+                    place.mark?.restore(grid, paths, selected) ?: grid.setSelection(HomeLaunch.position(paths, selected))
+                }
                 empty.text = result.exceptionOrNull()?.let {
                     it.userText() + "\n" + t("Chạm để thử lại", "Tap to retry")
                 } ?: t("Chọn “+ Thêm game” để mở thư mục hoặc tệp EXE\ntrên điện thoại hay ổ USB.",
@@ -298,7 +322,11 @@ private class GameHome(private val a: Activity, state: Bundle?) {
                 val key = pinned.take() ?: return@runOnUiThread
                 if (result.isFailure || loading) return@runOnUiThread
                 val game = PinnedGame.target(a, key, entries)
-                if (game != null) open(game)
+                if (game != null) {
+                    place.mark = ScrollMark(game.exe.path, 0)
+                    grid.setSelection(HomeLaunch.position(paths, game.exe.path))
+                    open(game)
+                }
                 else toast(t("Không tìm thấy game. Kiểm tra ổ lưu trữ hoặc ghim lại từ kho.",
                     "Game unavailable. Check storage or pin it again from the library."))
             }
@@ -348,8 +376,10 @@ private class GameHome(private val a: Activity, state: Bundle?) {
             initial.text = p.name.take(1).uppercase(Look.locale())
             initial.visibility = VISIBLE
             art.setImageDrawable(null)
+            markPlayed(path == selected)
             tag = p
             cache.get(path)?.let { show(it); return }
+            if (!resumed || loading || !images.active) return
             val generation = revision
             images.execute {
                 val bitmap = Covers.picture(a, p, dp(92)) ?: return@execute
@@ -365,7 +395,18 @@ private class GameHome(private val a: Activity, state: Bundle?) {
 
     private fun toast(message: String) = Toast.makeText(a, message, Toast.LENGTH_LONG).show()
     private fun resumeGame(): Boolean {
-        if (a.resumeGameIfRunning()) return true
+        if (departure.resumeGameIfRunning()) {
+            if (!departure.leaving) {
+                loading = false
+                launch.clear()
+                grid.isEnabled = true
+                add.isEnabled = true
+                worker.start()
+                images.start()
+                refresh()
+            }
+            return true
+        }
         if (play.visibility == View.VISIBLE) {
             play.visibility = View.GONE
             add.visibility = View.VISIBLE
@@ -393,6 +434,8 @@ private class GameHome(private val a: Activity, state: Bundle?) {
 
     private fun demo() {
         if (!resumed || loading || resumeGame()) return
+        quiet()
+        worker.start()
         val generation = revision
         loading = true
         grid.isEnabled = false
@@ -408,7 +451,7 @@ private class GameHome(private val a: Activity, state: Bundle?) {
                 grid.isEnabled = true
                 add.isEnabled = true
                 caption()
-                result.onSuccess { open(it) }.onFailure { toast(it.userText()) }
+                result.onSuccess { open(it) }.onFailure { images.start(); refresh(); toast(it.userText()) }
             }
         }
     }
@@ -477,6 +520,7 @@ private class GameHome(private val a: Activity, state: Bundle?) {
         pinned.take()
         if (!resumed || loading || resumeGame()) return
         val ticket = launch.begin() ?: return
+        quiet()
         if (p.exe.parentFile != a.filesDir.resolve("vigil-demo")) selected = p.exe.path
         loading = true
         grid.isEnabled = false
@@ -484,13 +528,16 @@ private class GameHome(private val a: Activity, state: Bundle?) {
         status.text = t("Đang kiểm tra game…", "Checking game…")
         fun abort() {
             launch.clear(ticket)
+            worker.start()
+            images.start()
             environment = null
             loading = false
             grid.isEnabled = true
             add.isEnabled = true
             caption()
+            refresh()
         }
-        val desktop = { (Engine.listener as? DesktopActivity)?.deskIdle() ?: (Engine.deskAlive() == 0) }
+        val desktop = { GameDeparture.idle() }
         val key = "man." + p.exe.path
         val full = if (prefs.contains(key)) prefs.getBoolean(key, true) else null
         val drive = try { GameDrive.read(a.filesDir, p.exe) } catch (e: Exception) {
@@ -499,6 +546,7 @@ private class GameHome(private val a: Activity, state: Bundle?) {
         fun blocked(): Boolean {
             if (HomeLaunch.route(drive.slot, full, desktop()) != HomeLaunch.Route.RETURN_TO_DESK) return false
             abort()
+            if (GameDeparture.fileWrites > 0) { departure.blocked(); return true }
             GlassDialog(a).setTitle(t("Desktop đang hoạt động", "Desktop is active"))
                 .setMessage(t("Đóng các chương trình trên Desktop trước khi chơi toàn màn hình.",
                     "Close desktop programs before starting a full-screen game."))
@@ -512,7 +560,10 @@ private class GameHome(private val a: Activity, state: Bundle?) {
             if (!launch.claim(ticket)) return
             if (p.exe.parentFile != a.filesDir.resolve("vigil-demo"))
                 prefs.edit().putString("home.last", p.exe.path).apply()
-            try { a.startActivity(intent) } catch (e: Exception) { abort(); toast(e.userText()) }
+            try {
+                if (intent.hasExtra(DesktopActivity.RUN)) a.startActivity(intent)
+                else if (!departure.launch(intent)) { abort(); departure.blocked() }
+            } catch (e: Exception) { abort(); toast(e.userText()) }
         }
         if (HomeLaunch.route(drive.slot, full, true) == HomeLaunch.Route.WINDOW) {
             // Desktop performs the normal dependency check once in its own activity.

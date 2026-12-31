@@ -35,6 +35,7 @@ import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
+import android.widget.AbsListView
 import android.widget.BaseAdapter
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -51,7 +52,6 @@ import com.vigil.engine.Look.t
 import java.io.File
 import java.io.IOException
 import java.util.Calendar
-import java.util.concurrent.Executors
 import kotlin.concurrent.thread
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -89,30 +89,60 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
     private val leavingPlates = HashMap<String, Triple<Morph, View, (() -> Unit)?>>()   // tấm đang thu về, còn gọi lại được
     private val spots = HashMap<String, ImageView>()        // biểu tượng trên Dock theo khoá: nơi các tấm bung ra và thu về
     private val waits = HashMap<Int, Morph>(); private val looks = HashMap<Int, Bitmap>(); private val places = HashMap<String, android.graphics.RectF>(); private val coming = HashMap<Int, Morph>()
-    private var wide = 1280; private var high = 640; private var open = false; private var dead = false; private var ready = false
+    private var wide = 1280; private var high = 640; private var open = false; @Volatile private var dead = false; private var ready = false
     private var wins = listOf<Win>(); private var programs = listOf<Program>(); private val owner = HashMap<Int, Program>()
     private var dockShown = true; private var pinned = false        // pinned: người dùng vừa kéo thanh lên
-    private var leaving = false
-    private var presented = false
-    private var saved = false
-    private var returnLibrary = false
     private var launchingWindow = 0
-    private fun retireDesk() {
-        if (leaving && presented && saved && !shown && deskIdle()) {
-            if (open) stopService(Intent(this, DeskKeep::class.java))
-            android.os.Process.killProcess(android.os.Process.myPid())
+    private val departure = GameDeparture(this, ::quiet)
+    private val launch = HomeLaunch()
+    private var environment: EnvironmentUi? = null
+    private lateinit var place: ReturnPlace
+    private var pageList: AbsListView? = null
+    private var fileDir: File? = null
+    private var search: EditText? = null
+    private val worker = UiWork(2)
+    private val images = UiWork()
+    private val monitor = Object()
+    @Volatile private var watchTurn = 0
+    @Volatile private var watching = false
+    private var listening = false
+
+    private fun remember() {
+        place.page = if (sheet == null) "" else sheetName
+        place.detail = when (place.page) {
+            "start" -> search?.text?.toString().orEmpty()
+            "files" -> fileDir?.path.orEmpty()
+            else -> ""
+        }
+        val list = pageList ?: icons
+        val path = when (val top = list.getItemAtPosition(list.firstVisiblePosition)) {
+            is Program -> top.exe.path
+            is File -> top.path
+            else -> null
+        }
+        ScrollMark.capture(list, path)?.let { place.mark = it }
+    }
+
+    private fun restoreList(list: AbsListView, paths: List<String>) {
+        if (paths.isEmpty() || list !== (pageList ?: icons)) return
+        val mark = place.mark
+        if (mark != null) mark.restore(list, paths, place.selected)
+        else if (place.selected in paths) list.setSelection(paths.indexOf(place.selected))
+        place.mark = null
+    }
+
+    private fun restorePage() {
+        if (dead || released || sheet != null) return
+        when (place.page) {
+            "library" -> openLibrary()
+            "start" -> openStart()
+            "files" -> if (place.detail.isNotEmpty()) openFiles(File(place.detail))
         }
     }
-    private val worker = (Executors.newFixedThreadPool(2) as java.util.concurrent.ThreadPoolExecutor).apply {
-        setKeepAliveTime(10, java.util.concurrent.TimeUnit.SECONDS)
-        allowCoreThreadTimeOut(true)
-    }
-    private val images = java.util.concurrent.ThreadPoolExecutor(1, 1, 5, java.util.concurrent.TimeUnit.SECONDS,
-        java.util.concurrent.ArrayBlockingQueue(96), java.util.concurrent.ThreadPoolExecutor.DiscardOldestPolicy()
-    ).apply { allowCoreThreadTimeOut(true) }
     @Volatile private var epoch = 0
     private var released = false
     private val library = LibraryUi(this, ::loadCover) {
+        if (!worker.active) return@LibraryUi
         epoch++
         pics.evictAll()
         dockKey = ""
@@ -120,11 +150,12 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
         if (sheet == null || sheetName != "library") openLibrary()
     }
     internal fun loadCover(p: Program) {
-        worker.execute {
+        val job = images.job
+        images.execute {
             try {
-                Covers.download(this, p, Core.Job()) {
+                Covers.download(this, p, job) {
                     runOnUiThread {
-                        if (!dead && !released) {
+                        if (!dead && !released && images.active && images.job === job) {
                             epoch++
                             pics.evictAll()
                             dockKey = ""
@@ -149,10 +180,13 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
         openingProgram = intent.hasExtra(RUN)
         Look.initLanguage(this)
         library.restore(state)
+        place = ReturnPlace(state)
         Engine.listener = this
         Regex("(\\d+)x(\\d+)").matchEntire(android.system.Os.getenv("VIGIL_SCREEN") ?: size(this))?.let { wide = it.groupValues[1].toInt(); high = it.groupValues[2].toInt() }
         window.attributes = window.attributes.apply { layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES }
-        box = FrameLayout(this).apply { setBackgroundColor(Look.INK) }
+        // SurfaceView đục lỗ trên lớp giao diện. Nền do WallView vẽ khi chưa có cửa sổ.
+        window.setBackgroundDrawable(null)
+        box = FrameLayout(this)
         screen = ScreenView(this, wide, high); screen.visibility = View.INVISIBLE; screen.holder.addCallback(this)
         val touch = View(this).apply { setOnTouchListener { _, e -> onScreen(e) } }
         wall = WallView(this); scene = Scene(box)
@@ -162,25 +196,36 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
         }
         box.addView(screen, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER)); box.addView(touch, FrameLayout.LayoutParams(-1, -1))
         box.addView(wall, FrameLayout.LayoutParams(-1, -1)); box.addView(icons, FrameLayout.LayoutParams(-1, -1, Gravity.RIGHT))
-        makeWidgets(); makeBar(); makeDock(); paper()
+        makeWidgets(); makeBar(); makeDock()
         setContentView(box)
         icons.post { icons.layoutParams = icons.layoutParams.apply { width = dp(92) * 5 + dp(20) } }
-        if (state == null && !Store.prefs(this).getBoolean("intro.pc", false)) box.addView(BootView(this, { spot() }) { boot -> box.removeView(boot) }, FrameLayout.LayoutParams(-1, -1)) else ready = true
-        if (state?.getBoolean("libraryOpen") == true) box.post { if (!dead) openLibrary() }
+        if (state == null && intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0 && !Store.prefs(this).getBoolean("intro.pc", false)) box.addView(BootView(this, { spot() }) { boot -> box.removeView(boot) }, FrameLayout.LayoutParams(-1, -1)) else ready = true
+        if (state != null) box.addOnLayoutChangeListener(object : View.OnLayoutChangeListener {
+            override fun onLayoutChange(v: View, l: Int, t: Int, r: Int, b: Int, ol: Int, ot: Int, or: Int, ob: Int) {
+                if (r <= l || b <= t) return
+                v.removeOnLayoutChangeListener(this)
+                v.post { restorePage() }
+            }
+        })
         if (state == null && intent.hasExtra(RUN)) screen.visibility = View.VISIBLE
         if (!ready) worker.execute { reload() }
     }
     private fun BootView(c: Context, home: () -> FloatArray?, done: (View) -> Unit): View { lateinit var v: BootView; v = com.vigil.engine.BootView(c, home) { box.post { done(v); ready = true; if (!dead && host == null && !intent.hasExtra(RUN)) library.welcome() } }; return v }
     private fun spot(): FloatArray? { if (start.width == 0) return null; val a = IntArray(2); val b = IntArray(2); start.getLocationInWindow(a); box.getLocationInWindow(b); return floatArrayOf(a[0] - b[0] + start.width / 2f, a[1] - b[1] + start.height / 2f, minOf(start.width, start.height).toFloat()) }
     @Synchronized private fun reload() {
+        val job = worker.job
+        if (!worker.active || Thread.currentThread().isInterrupted) return
         val p = try { Programs.find(this) } catch (e: Exception) {
-            runOnUiThread { if (!dead) toast(t("Không đọc được kho game", "Cannot read game library") + " · " + e.userText()) }
+            runOnUiThread { if (!dead && worker.active && job === worker.job) toast(t("Không đọc được kho game", "Cannot read game library") + " · " + e.userText()) }
             return
         }
         runOnUiThread {
-            if (!dead && !released) {
+            if (!dead && !released && worker.active && worker.job === job) {
                 programs = p
-                icons.adapter = Tiles(p.take(15), dp(54))
+                if (sheet != null && pageList?.childCount != 0 && place.mark == null) remember()
+                val visible = p.take(15)
+                icons.adapter = Tiles(visible, dp(54))
+                if (place.page.isEmpty()) restoreList(icons, visible.map { it.exe.path })
                 fillDock()
                 (sheet?.tag as? Runnable)?.run()
             }
@@ -188,9 +233,10 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
     }
     override fun onSaveInstanceState(out: Bundle) { super.onSaveInstanceState(out)
         library.save(out)
-        out.putBoolean("libraryOpen", returnLibrary || (sheet != null && sheetName == "library"))
-        // Đợi ActivityThread chuyển Bundle cho hệ thống.
-        android.os.Looper.myQueue().addIdleHandler { if (!shown) { saved = true; retireDesk() }; false }
+        if (!released) remember()
+        place.save(out)
+        out.putBoolean("libraryOpen", place.page == "library")
+        departure.saved()
     }
     @Deprecated("Activity result")
     override fun onActivityResult(code: Int, result: Int, data: Intent?) {
@@ -216,12 +262,23 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
         pendingWindow?.let { pendingWindow = null; window(it.first, it.second) }
         thread(name = "vigil-cua-so", isDaemon = true) {
             var seen = -1
-            while (!dead) {
+            var turn = -1
+            while (true) {
+                synchronized(monitor) {
+                    while (!dead && !watching) monitor.wait()
+                    if (dead) return@thread
+                }
+                if (turn != watchTurn) {
+                    turn = watchTurn
+                    seen = -1
+                }
+                val request = turn
                 val changed = Engine.deskWait(seen, 60_000)
+                if (!watching || request != watchTurn) continue
                 if (changed == seen) continue
                 seen = changed
-                val rows = Engine.deskRows()?.toString(Charsets.UTF_8)?.lines()?.mapNotNull { val f = it.split('\t', limit = 8); if (f.size < 8) null else Win(f[0].toLong().toInt(), f[1].toInt(), f[2].toInt(), f[3].toInt(), f[4].toInt(), f[5].toInt(), f[6].toInt(), f[7]) } ?: emptyList()
-                runOnUiThread { if (!dead) show(rows) }
+                val rows = windowRows()
+                runOnUiThread { if (!dead && watching && request == watchTurn) show(rows) }
                 Thread.sleep(70)                    // gộp những lần đổi dồn dập
             }
         }
@@ -238,7 +295,8 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
         val h = high
         worker.execute {
             if (version != paperVersion) return@execute
-            val b = Wall.make(w, h)
+            val b = Wall.make(w, h) ?: return@execute
+            if (version != paperVersion) return@execute
             val blur = Scene.blur(b)
             runOnUiThread {
                 if (dead || released || version != paperVersion) return@runOnUiThread
@@ -270,13 +328,31 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
 
     /** Kính nằm trên cửa sổ Windows thì phải thấy cửa sổ đó: chụp nhỏ mặt vẽ, chỉ khi có kính đang hiện. */
     private val peek = object : Runnable {
-        private var busy = false
+        private var pending: Core.Job? = null
         override fun run() {
-            box.removeCallbacks(this); if (dead || !shown || wins.none { !it.small } || !(dockShown || sheet != null || floating != null)) return
-            box.postDelayed(this, if (sheet != null || floating != null) 150 else 600)
-            if (busy || !screen.holder.surface.isValid) return
-            busy = true; val b = Bitmap.createBitmap(708, 708 * high / wide, Bitmap.Config.ARGB_8888)
-            try { PixelCopy.request(screen, b, { r -> if (dead || released || r != PixelCopy.SUCCESS) busy = false else worker.execute { val blur = Scene.blur(b); runOnUiThread { busy = false; if (!dead && !released && wins.any { !it.small }) scene.set(b, blur) } } }, box.handler) } catch (_: IllegalArgumentException) { busy = false }
+            box.removeCallbacks(this)
+            val job = worker.job
+            if (!watching || dead || !shown || !worker.active || pending === job || !screen.isAttachedToWindow ||
+                !screen.holder.surface.isValid || wins.none { !it.small } ||
+                !(dockShown || sheet != null || floating != null)) return
+            pending = job
+            val image = Bitmap.createBitmap(708, maxOf(1, 708 * high / wide), Bitmap.Config.ARGB_8888)
+            try {
+                PixelCopy.request(screen, image, { result ->
+                    if (pending !== job) return@request
+                    if (result != PixelCopy.SUCCESS || !watching || worker.job !== job) {
+                        pending = null
+                        return@request
+                    }
+                    worker.execute {
+                        val blur = Scene.blur(image)
+                        runOnUiThread {
+                            if (pending === job) pending = null
+                            if (watching && worker.job === job && wins.any { !it.small }) scene.set(image, blur)
+                        }
+                    }
+                }, android.os.Handler(mainLooper))
+            } catch (_: IllegalArgumentException) { pending = null }
         }
     }
     private var shown = false
@@ -290,6 +366,17 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
         stats.read(this)
     }
     private fun now(): String = android.text.format.DateFormat.getTimeFormat(this).format(System.currentTimeMillis())
+
+    private fun windowRows() = Engine.deskRows()?.toString(Charsets.UTF_8)?.lines()?.mapNotNull { val f = it.split('\t', limit = 8); if (f.size < 8) null else Win(f[0].toLong().toInt(), f[1].toInt(), f[2].toInt(), f[3].toInt(), f[4].toInt(), f[5].toInt(), f[6].toInt(), f[7]) } ?: emptyList()
+
+    private fun refreshWindows() {
+        if (!open) return
+        val turn = watchTurn
+        worker.execute {
+            val rows = windowRows()
+            runOnUiThread { if (watching && turn == watchTurn && !dead) show(rows) }
+        }
+    }
 
     private fun show(next: List<Win>) {
         val had = wins; wins = next; if (released) return; fly(had, next)
@@ -352,7 +439,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
     }
     private fun picture(w: Win, view: ImageView) { val p = owner[w.pid]; if (p != null) icon(p, view) else view.setImageBitmap(Tile.letter(w.title, dp(56))) }
     private fun icon(p: Program, view: ImageView) {
-        if (released || dead) return
+        if (released || dead || !images.active) return
         val gen = epoch
         val key = if (p.library) "library:" + p.exe.path else p.exe.path
         view.tag = key
@@ -479,7 +566,8 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
 
     // ---- mở chương trình ----
     private fun run(p: Program, forced: Boolean? = null, at: View? = null) {
-        if (!p.exe.canRead()) { closeSheet(); toast(t("Không đọc được ${p.exe.name}", "Cannot read ${p.exe.name}")); return }
+        if (departure.leaving || dead || isFinishing) return
+        if (!p.exe.canRead()) { toast(t("Không đọc được ${p.exe.name}", "Cannot read ${p.exe.name}")); return }
         val drive = try { GameDrive.read(filesDir, p.exe) }
             catch (e: Exception) { toast(e.userText()); return }
         if (drive.slot != 0 && forced == false) {
@@ -487,25 +575,56 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
                 "This game uses a private PC. Open full screen or choose Shared PC for windowed play."))
             return
         }
-        EnvironmentUi(this).open(p, drive) { ready -> launchReady(ready, if (drive.slot != 0) true else forced, at ?: spots[p.exe.path]) }
-    }
-    private fun launchReady(p: Program, forced: Boolean?, from: View?) {
-        worker.execute {
-            val full = forced ?: Store.prefs(this).let { s -> if (s.contains("man." + p.exe.path)) s.getBoolean("man." + p.exe.path, false) else p.library || usesGpu(p.exe) }
-            runOnUiThread {
-                if (dead || leaving || !shown) return@runOnUiThread
-                if (packageName == "com.vigil.pc" && resumeGameIfRunning()) return@runOnUiThread
-                if (full && !deskIdle()) {
-                    toast(t("Đóng chương trình đang chạy trên bàn trước.", "Close running desktop programs first."))
-                    return@runOnUiThread
+        val ticket = launch.begin() ?: return
+        val mode = if (drive.slot != 0) true else forced
+        fun recover() {
+            if (!shown || dead || listening || departure.leaving) return
+            listen()
+            dockKey = ""
+            fillDock()
+            worker.execute { reload() }
+        }
+        if (mode != false) {
+            remember()
+            quiet()
+        }
+        fun abort() {
+            if (!launch.pending(ticket)) return
+            launch.clear(ticket)
+            environment = null
+            recover()
+        }
+        val ui = EnvironmentUi(this, { !dead && launch.pending(ticket) }, ::abort)
+        environment = ui
+        ui.open(p, drive) { ready ->
+            ui.work({
+                val prefs = Store.prefs(this)
+                val key = "man." + p.exe.path
+                mode ?: if (prefs.contains(key)) prefs.getBoolean(key, false) else p.library || usesGpu(p.exe)
+            }) { full ->
+                if (!shown || !launch.claim(ticket)) return@work
+                launch.clear(ticket)
+                environment = null
+                if (packageName == "com.vigil.pc" && departure.resumeGameIfRunning()) {
+                    recover()
+                    return@work
                 }
-                if (full) alone(p) else window(p, from)
-                closeSheet()
+                if (full) {
+                    if (!deskIdle()) {
+                        recover()
+                        departure.blocked()
+                    } else { alone(ready, p.exe.path); recover() }
+                } else {
+                    recover()
+                    window(ready, at ?: spots[p.exe.path])
+                    closeSheet()
+                }
                 pinned = false
             }
         }
     }
-    internal fun deskIdle() = launchingWindow == 0 && pendingWindow == null && (!open || Engine.deskAlive() == 0)
+    internal fun deskIdle() = launchingWindow == 0 && pendingWindow == null && !openingProgram &&
+        !intent.hasExtra(RUN) && Engine.deskAlive() == 0
     private var pendingWindow: Pair<Program, View?>? = null
     private fun window(p: Program, at: View?) {
         if (!open) {
@@ -517,9 +636,21 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
         val m = splash(p, at)
         box.postDelayed({ // tạo tiến trình mất vài mili giây: để khung hình đầu của hiệu ứng ra trước
             launchingWindow--
+            if (dead || isFinishing) { m.drop(); return@postDelayed }
             val pid = Engine.deskRun(p.exe.path, p.args.toTypedArray(), (listOfNotNull(p.driverMask?.let { "--vg-profile=$it" }) + Store.flags(this)).joinToString(" "))
             if (pid <= 0) { m.close(); toast("${p.name}: " + EngineText.failure(pid)) }
-            else { Engine.deskDo(pid, HOLD, 0, 0, 0, 0); owner[pid] = p; waits[pid] = m; box.postDelayed({ if (waits.remove(pid, m)) m.close(); Engine.deskDo(pid, FREE, 0, 0, 0, 0) }, 8000) }
+            else {
+                owner[pid] = p
+                if (released) { m.drop(); return@postDelayed }
+                Engine.deskDo(pid, HOLD, 0, 0, 0, 0)
+                waits[pid] = m
+                box.postDelayed({
+                    if (waits.remove(pid, m)) {
+                        Engine.deskDo(pid, FREE, 0, 0, 0, 0)
+                        m.close()
+                    }
+                }, 8000)
+            }
         }, 32)
     }
     private fun splash(p: Program, at: View?): Morph { // tấm kính mang biểu tượng, đứng đúng chỗ cửa sổ sắp hiện
@@ -529,23 +660,15 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
         box.addView(v, box.indexOfChild(dock), FrameLayout.LayoutParams(r.width().roundToInt(), r.height().roundToInt()).apply { leftMargin = r.left.roundToInt(); topMargin = r.top.roundToInt(); rightMargin = -box.width; bottomMargin = -box.height })
         return Morph(box, v, r, dp(12).toFloat(), g, pic, { spots[p.exe.path]?.takeIf { at == null || !at.isAttachedToWindow || !at.isShown } ?: at }).apply { open() }
     }
-    private fun alone(p: Program) {
-        val i = try { Launch.intent(this, p.exe, p.args, p.driverMask, driveSlot = p.driveSlot) } catch (e: IOException) { toast(e.userText()); return }
-        if (PerformanceReports.enabled(this)) i.putExtra(PerformanceReports.TITLE, p.name)
-        returnLibrary = sheet != null && sheetName == "library"
-        leaving = true
-        presented = false
-        if (open) stopService(Intent(this, DeskKeep::class.java))
-        val ready = object : android.os.ResultReceiver(android.os.Handler(mainLooper)) {
-            override fun onReceiveResult(code: Int, data: Bundle?) {
-                if (leaving && !dead) {
-                    presented = true
-                    retireDesk()
-                }
-            }
-        }
-        i.putExtra(PlayActivity.READY, ready)
-        startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION))
+    private fun alone(p: Program, original: String) {
+        try {
+            val intent = Launch.intent(this, p.exe, p.args, p.driverMask, driveSlot = p.driveSlot)
+            if (PerformanceReports.enabled(this)) intent.putExtra(PerformanceReports.TITLE, p.name)
+            remember()
+            place.selected = original
+            if (departure.launch(intent)) return
+            departure.blocked()
+        } catch (e: Exception) { toast(e.userText()) }
     }
 
     // ---- các tấm nổi ----
@@ -560,11 +683,20 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
         val at = box.indexOfChild(dock); box.addView(s, at, FrameLayout.LayoutParams(-1, -1)); box.addView(v, at + 1, FrameLayout.LayoutParams(pw, ph).apply { leftMargin = l; topMargin = t })
         val key = "own:" + when (name) { "library" -> Tile.Kind.SHOP; "start" -> Tile.Kind.APPS; "files" -> Tile.Kind.FILES; "settings" -> Tile.Kind.GEAR; else -> Tile.Kind.WINDOWS }
         val m = Morph(box, v, android.graphics.RectF(l.toFloat(), t.toFloat(), (l + pw).toFloat(), (t + ph).toFloat()), if (whole) 0f else dp(26).toFloat(), g, pics.get(key), { spots[key] }) { k -> s.alpha = k.coerceIn(0f, 1f); s.isClickable = plate?.v === v; val z = 1 - .07f * k.coerceIn(0f, 1f); for (d in arrayOf(icons, widgets)) { d.scaleX = z; d.scaleY = z }; if (k <= 0f) box.post { if (plate?.v !== v) box.removeView(s) } }
-        m.open(); plate = m; sheet = v
+        plate = m
+        sheet = v
+        if (place.page == name) m.settled() else m.open()
         settle(); box.post(peek)
     }
     private fun closeSheet() {
-        val v = sheet ?: return; val m = plate ?: return; val name = sheetName; val back = sheetBack; sheet = null; plate = null
+        val v = sheet ?: return; val m = plate ?: return
+        pageList = null
+        fileDir = null
+        search = null
+        place.page = ""
+        place.detail = ""
+        place.mark = null
+        val name = sheetName; val back = sheetBack; sheet = null; plate = null
         getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(box.windowToken, 0)
         leavingPlates[name] = Triple(m, v, back); m.close { if (leavingPlates[name]?.first === m) leavingPlates.remove(name) }
         settle()
@@ -577,7 +709,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
                 addView(ImageView(context), LinearLayout.LayoutParams(size, size))
                 addView(shade(text("", 12.5f, -1, true)).apply { gravity = Gravity.CENTER_HORIZONTAL; maxLines = 2; ellipsize = TextUtils.TruncateAt.END; setPadding(0, dp(6), 0, 0) }, LinearLayout.LayoutParams(-1, -2))
             }
-            val p = list[i]; icon(p, v.getChildAt(0) as ImageView); (v.getChildAt(1) as TextView).text = p.name
+            val p = list[i]; v.markPlayed(p.exe.path == place.selected); icon(p, v.getChildAt(0) as ImageView); (v.getChildAt(1) as TextView).text = p.name
             v.setOnClickListener { run(p, null, v.getChildAt(0)) }; v.setOnLongClickListener { programMenu(v, p); true }
             return v
         }
@@ -664,9 +796,11 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
         }
         v.addView(FrameLayout(this).apply { addView(grid); addView(empty) }, LinearLayout.LayoutParams(-1,0,1f))
         grid.emptyView = empty
+        pageList = grid
         v.tag = Runnable {
             tools.visibility = if (programs.isEmpty()) View.GONE else View.VISIBLE
             grid.adapter = Tiles(programs, dp(64))
+            restoreList(grid, programs.map { it.exe.path })
         }.also { it.run() }
     }
 
@@ -674,9 +808,15 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
         val grid = GridView(this).apply { numColumns = GridView.AUTO_FIT; columnWidth = dp(108); stretchMode = GridView.STRETCH_SPACING_UNIFORM; selector = ColorDrawable(0); verticalSpacing = dp(6); isVerticalScrollBarEnabled = false; clipToPadding = false; setPadding(dp(90), dp(8), dp(90), dp(90)) }
         val none = text("", 14f, Look.DIM).apply { gravity = Gravity.CENTER; setPadding(dp(40), 0, dp(40), 0); setLineSpacing(0f, 1.25f) }
         val find = EditText(this).apply { hint = t("Tìm chương trình", "Search programs"); setHintTextColor(Look.DIM); setTextColor(Look.TEXT); textSize = 15f; gravity = Gravity.CENTER; background = Look.round(0x2EFFFFFF, dp(19).toFloat(), 0x38FFFFFF, 1); setPadding(dp(18), 0, dp(18), 0); setSingleLine(); inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS; imeOptions = android.view.inputmethod.EditorInfo.IME_FLAG_NO_FULLSCREEN or android.view.inputmethod.EditorInfo.IME_FLAG_NO_EXTRACT_UI }
+        pageList = grid
+        search = find
+        if (place.page == "start") find.setText(place.detail)
         val fill = Runnable {
+            pageList = grid
+            search = find
             val q = find.text.toString().trim(); val some = programs.filter { it.name.contains(q, true) }
-            grid.adapter = Tiles(some, dp(64)); grid.visibility = if (some.isEmpty()) View.GONE else View.VISIBLE; none.visibility = if (some.isEmpty()) View.VISIBLE else View.GONE
+            grid.adapter = Tiles(some, dp(64))
+            restoreList(grid, some.map { it.exe.path }); grid.visibility = if (some.isEmpty()) View.GONE else View.VISIBLE; none.visibility = if (some.isEmpty()) View.VISIBLE else View.GONE
             none.text = if (q.isNotEmpty()) t("Không có chương trình nào tên “$q”", "No program named “$q”") else if (host != null) t("Chưa có chương trình nào. Mở Kho game để thêm, hoặc mở Tệp và chạm vào một tệp EXE.", "No programs yet. Add one in Game library, or open Files and tap an EXE.") else t("Chưa có chương trình nào. Mở Tệp, tới thư mục có tệp EXE và chạm vào nó.", "No programs yet. Open Files, go to a folder with an EXE and tap it.")
         }
         v.tag = fill
@@ -693,10 +833,9 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
     }
     // ---- màn hình của app chứa engine (kho game, cài đặt), mở thành cửa sổ nổi trên màn hình này ----
     private val host by lazy { @Suppress("DEPRECATION") packageManager.queryIntentActivities(Intent("com.vigil.engine.HOST").setPackage(packageName), 0).firstOrNull()?.activityInfo?.let { android.content.ComponentName(it.packageName, it.name) } }
-    private var hosted = false
     private fun openHost(screen: String) {
         closeSheet(); val to = host ?: return
-        try { startActivity(Intent().setComponent(to).putExtra("screen", screen).addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION or Intent.FLAG_ACTIVITY_SINGLE_TOP)); hosted = true } catch (e: RuntimeException) { android.util.Log.w("Vigil", "host", e) }
+        try { startActivity(Intent().setComponent(to).putExtra("screen", screen).addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION or Intent.FLAG_ACTIVITY_SINGLE_TOP)) } catch (e: RuntimeException) { android.util.Log.w("Vigil", "host", e) }
     }
     private fun openWindows(): Unit = openSheet("windows", box.width - dp(48), dp(270)) { v ->
         v.addView(text(t("Cửa sổ đang mở", "Open windows"), 15f, Look.TEXT, true).apply { setPadding(dp(20), dp(14), dp(20), dp(2)) })
@@ -704,7 +843,8 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
         for (w in wins) {
             val tw = dp(230); val th = dp(140); val aw = maxOf(1, w.r - w.l); val ah = maxOf(1, w.b - w.t); val k = minOf(tw.toFloat() / aw, th.toFloat() / ah); val pw = maxOf(1, (aw * k).toInt()); val ph = maxOf(1, (ah * k).toInt())
             val pic = ImageView(this).apply { scaleType = ImageView.ScaleType.FIT_CENTER; background = Look.round(0x33000000, dp(14).toFloat()); clipToOutline = true }
-            worker.execute { val px = IntArray(pw * ph); if (Engine.deskThumb(w.h, px, pw, ph)) { val b = Bitmap.createBitmap(px, pw, ph, Bitmap.Config.RGB_565); runOnUiThread { if (!dead && !released) pic.setImageBitmap(b) } } }
+            val job = worker.job
+            worker.execute { val px = IntArray(pw * ph); if (Engine.deskThumb(w.h, px, pw, ph)) { val b = Bitmap.createBitmap(px, pw, ph, Bitmap.Config.RGB_565); runOnUiThread { if (!dead && !released && worker.active && worker.job === job) pic.setImageBitmap(b) } } }
             val card = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; contentDescription = w.title; addView(pic, LinearLayout.LayoutParams(tw, th)); addView(LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(2), dp(8), 0, 0); addView(ImageView(context).also { picture(w, it) }, LinearLayout.LayoutParams(dp(20), dp(20))); addView(text(w.title, 13f).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END; setPadding(dp(8), 0, dp(8), 0) }, LinearLayout.LayoutParams(tw - dp(24), -2)) }) }
             card.setOnTouchListener(object : View.OnTouchListener { // vuốt lên để đóng, bám ngón tay
                 var x0 = 0f; var y0 = 0f; var pull = false; val slop = ViewConfiguration.get(this@DesktopActivity).scaledTouchSlop; var speed: VelocityTracker? = null
@@ -818,9 +958,11 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
         val gb = { n: Long -> "%.0f".format(n / 1073741824f) }
         val found = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.END }
         line(t("Thiết bị OTG", "OTG devices"), t("Ổ rời, tay cầm, chuột, bàn phím đang cắm vào máy.", "Drives, gamepads, mice and keyboards plugged into this device."), found)
-        fun read() { worker.execute {
+        fun read() { val job = worker.job; worker.execute {
             val disks = Otg.disks(this); val more = Otg.gadgets(this)
-            runOnUiThread { found.removeAllViews()
+            runOnUiThread {
+                if (dead || !worker.active || job !== worker.job) return@runOnUiThread
+                found.removeAllViews()
                 fun row(a: String, b: String, live: Boolean) { found.addView(text(a, 14f, Look.TEXT, true).apply { gravity = Gravity.END; maxLines = 1; ellipsize = TextUtils.TruncateAt.END; maxWidth = dp(260); setPadding(0, dp(4), 0, 0) }); if (b.isNotEmpty()) found.addView(text(b, 12.5f, if (live) Look.TEAL else Look.DIM).apply { gravity = Gravity.END; maxWidth = dp(260) }) }
                 for (d in disks) {
                     val size = if (d.dir == null) t("Đang cắm, chưa đọc được", "Plugged in, not readable yet") else t("Còn trống ${gb(d.free)} / ${gb(d.total)} GB", "${gb(d.free)} of ${gb(d.total)} GB free")
@@ -850,11 +992,25 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
             t("Điện thoại", "Phone") to android.os.Environment.getExternalStorageDirectory()) + Otg.places(this) + Store.folders(this).map { it.name to it }
         val label = head(v, "", null)
         val list = ListView(this).apply { divider = null; isVerticalScrollBarEnabled = false; selector = ColorDrawable(0); setPadding(dp(4), 0, dp(10), dp(10)); clipToPadding = false }
+        pageList = list
         val none = text("", 14f, Look.DIM).apply { gravity = Gravity.CENTER; setPadding(dp(30), 0, dp(30), 0) }
         val side = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(6), dp(6), dp(6), dp(6)) }
         val paste = text(t("Dán vào đây", "Paste here"), 14f, Look.INK, true).apply { gravity = Gravity.CENTER; background = Look.press(dp(12).toFloat(), Look.round(Look.TEAL, dp(12).toFloat())); visibility = View.GONE }
         val name = { f: File -> places.filter { f.path == it.second.path || f.path.startsWith(it.second.path + "/") }.maxByOrNull { it.second.path.length }?.let { it.first + f.path.removePrefix(it.second.path).replace("/", " › ") } ?: f.path }
-        fun work(say: String, act: () -> Boolean) { worker.execute { val ok = try { act() } catch (_: IOException) { false } catch (_: SecurityException) { false }; runOnUiThread { if (!ok) toast(say); go(here) } } }
+        fun work(say: String, act: () -> Boolean) {
+            // Không ngắt giữa chừng khi người dùng đang chép hoặc di chuyển tệp.
+            GameDeparture.fileWrites++
+            thread(name = "vigil-files") {
+                val ok = runCatching(act).getOrDefault(false)
+                runOnUiThread {
+                    GameDeparture.fileWrites--
+                    if (!dead && shown && worker.active) {
+                        if (!ok) toast(say)
+                        go(here)
+                    }
+                }
+            }
+        }
         fun asked(title: String, was: String, act: (String) -> Unit) {
             val e = EditText(this).apply { setText(was); setSingleLine(); setSelection(was.length); imeOptions = android.view.inputmethod.EditorInfo.IME_FLAG_NO_FULLSCREEN or android.view.inputmethod.EditorInfo.IME_FLAG_NO_EXTRACT_UI }
             GlassDialog(this).setTitle(title).setView(FrameLayout(this).apply { setPadding(dp(20), dp(4), dp(20), 0); addView(e) }).setPositiveButton(t("Xong", "Done")) { _, _ -> val s = e.text.toString().trim(); if (s.isEmpty() || s == "." || s == ".." || s.any { it in "\\/:*?\"<>|" }) toast(t("Tên không dùng được: \\ / : * ? \" < > |", "A name can't contain \\ / : * ? \" < > |")) else act(s) }.setNegativeButton(t("Thôi", "Cancel"), null).show()
@@ -873,6 +1029,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
                 r.addView(if (exe) ImageView(r.context).also { icon(Program(f.name, f), it) } else Glyph(r.context, if (dir) Glyph.Kind.FOLDER else Glyph.Kind.FILE, "").apply { isClickable = false; background = null; tint = if (dir) 0xFF7CC8FF.toInt() else 0xCCFFFFFF.toInt() }, LinearLayout.LayoutParams(dp(30), dp(30)))
                 r.addView(text(f.name, 14.5f).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.MIDDLE; setPadding(dp(12), 0, dp(12), 0) }, LinearLayout.LayoutParams(0, -2, 1f))
                 if (!dir) r.addView(text(android.text.format.Formatter.formatShortFileSize(r.context, f.length()), 12.5f, Look.DIM).apply { fontFeatureSettings = "tnum" })
+                r.markPlayed(f.path == place.selected)
                 r.setOnClickListener { if (dir) go(f) else if (exe) run(Program(Programs.tidy(f.nameWithoutExtension), f)) else outside(f) }
                 r.setOnLongClickListener {
                     menu(r, f.name, listOfNotNull(if (dir || f.extension.equals("exe", true)) t("Thêm vào kho", "Add to library") to { library.select(f) } else null, if (exe) t("Mở trong cửa sổ", "Open in a window") to { run(Program(Programs.tidy(f.nameWithoutExtension), f), false) } else null, if (exe) t("Mở toàn màn hình", "Open full screen") to { run(Program(Programs.tidy(f.nameWithoutExtension), f), true) } else null,
@@ -883,12 +1040,15 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
                 return r
             }
         }
-        go = { d ->
+        go = goHere@ { d ->
+            if (pageList !== list) return@goHere
+            fileDir = d
             here = d; label.text = name(d)
             for (i in 0 until side.childCount) (side.getChildAt(i) as? TextView)?.let { x -> (x.tag as? File)?.let { x.background = Look.press(dp(12).toFloat(), if (it.path == d.path) Look.round(0x2EFFFFFF, dp(12).toFloat()) else null) } }
+            val job = worker.job
             worker.execute {
                 val all = d.listFiles(); val sorted = all?.filter { !it.name.startsWith(".") }?.sortedWith(compareBy({ !it.isDirectory }, { it.name.lowercase() })) ?: emptyList()
-                runOnUiThread { if (here == d) { rows.files = sorted; rows.notifyDataSetChanged(); none.visibility = if (sorted.isEmpty()) View.VISIBLE else View.GONE; none.text = if (all == null) t("Chưa có quyền đọc thư mục này. Cấp quyền truy cập mọi tệp cho app.", "This folder can't be read. Allow the app to access all files.") else t("Thư mục trống", "Empty folder") } }
+                runOnUiThread { if (here == d && pageList === list && worker.active && worker.job === job) { rows.files = sorted; rows.notifyDataSetChanged(); restoreList(list, sorted.map { it.path }); none.visibility = if (sorted.isEmpty()) View.VISIBLE else View.GONE; none.text = if (all == null) t("Chưa có quyền đọc thư mục này. Cấp quyền truy cập mọi tệp cho app.", "This folder can't be read. Allow the app to access all files.") else t("Thư mục trống", "Empty folder") } }
             }
         }
         for ((n, d) in places) side.addView(text(n, 14f).apply { tag = d; gravity = Gravity.CENTER_VERTICAL; maxLines = 1; ellipsize = TextUtils.TruncateAt.END; setPadding(dp(12), 0, dp(8), 0); background = Look.press(dp(10).toFloat()); setOnClickListener { go(d) } }, LinearLayout.LayoutParams(-1, dp(40)))
@@ -900,6 +1060,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
         val right = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; addView(tools); addView(FrameLayout(context).apply { addView(list, FrameLayout.LayoutParams(-1, -1)); addView(none, FrameLayout.LayoutParams(-1, -1)) }, LinearLayout.LayoutParams(-1, 0, 1f)) }
         v.addView(LinearLayout(this).apply { addView(ScrollView(context).apply { isVerticalScrollBarEnabled = false; background = Look.round(0x1FFFFFFF, dp(18).toFloat()); addView(side) }, LinearLayout.LayoutParams(dp(156), -1).apply { setMargins(dp(10), 0, dp(8), dp(10)) }); addView(right, LinearLayout.LayoutParams(0, -1, 1f)) }, LinearLayout.LayoutParams(-1, 0, 1f))
         sheetBack = { if (places.any { it.second.path == here.path }) closeSheet() else here.parentFile?.let { go(it) } }
+        v.tag = Runnable { go(here) }
         go(from)
     }
     private fun outside(f: File) { toast(t("Chưa mở được loại tệp này: ${f.extension.ifEmpty { f.name }}", "This file type can't be opened yet: ${f.extension.ifEmpty { f.name }}")) }
@@ -914,7 +1075,13 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
         if (!open) return false
         val c = MotionEvent.obtain(e); c.offsetLocation(-screen.left.toFloat(), -screen.top.toFloat()); val r = screen.dispatchTouchEvent(c); c.recycle(); return r
     }
-    override fun onPause() { screen.releaseHardware(); super.onPause() }
+    override fun onPause() {
+        environment?.closePrompt()
+        environment = null
+        launch.clear()
+        screen.releaseHardware()
+        super.onPause()
+    }
     override fun dispatchKeyEvent(e: KeyEvent): Boolean {
         if (e.keyCode == KeyEvent.KEYCODE_BACK || e.keyCode == KeyEvent.KEYCODE_VOLUME_UP || e.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || overlays.visible) return super.dispatchKeyEvent(e)
         if (e.keyCode == KeyEvent.KEYCODE_META_LEFT) { if (e.action == KeyEvent.ACTION_UP) openStart(); return true }
@@ -947,7 +1114,48 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
         val args = request.getStringArrayExtra(PlayActivity.ARGS).orEmpty().toList()
         run(Program(title, exe, args), false)
     }
-    override fun onStart() { super.onStart()
+    private fun quiet() {
+        watching = false
+        watchTurn++
+        if (listening) {
+            unregisterReceiver(minute)
+            unregisterReceiver(plug)
+            listening = false
+        }
+        box.removeCallbacks(peek)
+        epoch++
+        paperVersion++
+        worker.stop()
+        images.stop()
+    }
+
+    private fun listen() {
+        if (listening || !shown || dead || departure.leaving) return
+        listening = true
+        worker.start()
+        images.start()
+        synchronized(monitor) { watching = true; monitor.notifyAll() }
+        registerReceiver(minute, IntentFilter(Intent.ACTION_TIME_TICK))
+        registerReceiver(plug, IntentFilter(android.hardware.usb.UsbManager.ACTION_USB_DEVICE_ATTACHED).apply {
+            addAction(android.hardware.usb.UsbManager.ACTION_USB_DEVICE_DETACHED)
+        })
+        registerReceiver(plug, IntentFilter(Intent.ACTION_MEDIA_MOUNTED).apply {
+            addAction(Intent.ACTION_MEDIA_REMOVED)
+            addAction(Intent.ACTION_MEDIA_UNMOUNTED)
+            addAction(Intent.ACTION_MEDIA_BAD_REMOVAL)
+            addDataScheme("file")
+        })
+        tick()
+        refreshWindows()
+        if (paperOf == null && !released) paper()
+        box.post(peek)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        departure.start()
+        shown = true
+        listen()
         if (released) {
             released = false
             paper()
@@ -961,13 +1169,12 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
                 v.alpha = 1f
             }
         }
-        saved = false; leaving = false; presented = false; returnLibrary = false; shown = true; registerReceiver(minute, IntentFilter(Intent.ACTION_TIME_TICK))
-        registerReceiver(plug, IntentFilter(android.hardware.usb.UsbManager.ACTION_USB_DEVICE_ATTACHED).apply { addAction(android.hardware.usb.UsbManager.ACTION_USB_DEVICE_DETACHED) })
-        registerReceiver(plug, IntentFilter(Intent.ACTION_MEDIA_MOUNTED).apply { addAction(Intent.ACTION_MEDIA_REMOVED); addAction(Intent.ACTION_MEDIA_UNMOUNTED); addAction(Intent.ACTION_MEDIA_BAD_REMOVAL); addDataScheme("file") })
-        tick(); box.post(peek) }
+    }
     override fun onResume() {
         super.onResume()
-        hosted = false
+        val early = departure.resume()
+        if (early && !gameRunning()) toast(t("Game đã đóng trước khi hiện hình.", "The game closed before its first frame."))
+        listen()
         val refresh = ready
         val explicitLaunch = openingProgram
         openingProgram = false
@@ -978,20 +1185,27 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
         }
     }
     override fun onStop() {
-        shown = false; unregisterReceiver(minute); unregisterReceiver(plug); super.onStop()
+        shown = false
+        remember()
         releaseDesk()
-        if (hosted && deskIdle()) box.post {
-            if (hosted && !shown && deskIdle()) {
-                stopService(Intent(this, DeskKeep::class.java))
-                android.os.Process.killProcess(android.os.Process.myPid())
-            }
-        }
+        super.onStop()
+        departure.stop()
     }
     private fun releaseDesk() {
         if (released) return
         released = true
-        epoch++
-        images.queue.clear()
+        quiet()
+        slide.halt()
+        dock.translationY = if (dockShown) 0f else dock.height + dp(30).toFloat()
+        for (view in listOf(wall, icons, widgets, bar, handle)) view.animate().cancel()
+        waits.forEach { (pid, morph) ->
+            Engine.deskDo(pid, FREE, 0, 0, 0, 0)
+            morph.drop()
+        }
+        waits.clear()
+        coming.values.forEach { it.drop() }
+        coming.clear()
+        plate?.releaseIcon()
         box.removeCallbacks(peek)
         leavingPlates.values.toList().forEach { it.first.drop() }
         leavingPlates.clear()
@@ -1000,7 +1214,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
             if (v is ViewGroup) for (i in 0 until v.childCount) clearImages(v.getChildAt(i))
         }
         sheet?.let { clearImages(it) }
-        paperVersion++
+        if (pageList?.adapter is Tiles) (pageList as? GridView)?.adapter = null
         icons.adapter = null
         strip.show(emptyList())
         spots.clear()
@@ -1012,7 +1226,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
         wall.picture = null
         paperOf = null
         paperSoft = null
-        papered()
+        if (open) synchronized(wallLock) { Engine.deskWall(null, 0, 0) }
         scene.release()
         looks.clear()
         pics.evictAll()
@@ -1028,7 +1242,10 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
     }
     override fun onDestroy() {
         if (Engine.listener === this) Engine.listener = null
-        dead = true; library.destroy(); images.shutdownNow(); worker.shutdown()
+        synchronized(monitor) { dead = true; monitor.notifyAll() }
+        departure.destroy()
+        quiet()
+        library.destroy()
         if (isFinishing) { stopService(Intent(this, DeskKeep::class.java)); Engine.deskEnd() }
         super.onDestroy()
     }

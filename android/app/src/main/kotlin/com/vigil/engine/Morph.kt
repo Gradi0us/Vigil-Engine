@@ -25,7 +25,7 @@ class Morph(private val box: FrameLayout, val v: View, private var to: RectF, pr
     var gone = false; private set
 
     init {
-        if (glass == null) { v.outlineProvider = object : ViewOutlineProvider() { override fun getOutline(x: View, o: Outline) = o.setRoundRect(cut[0].toInt(), 0, cut[2].toInt(), cut[3].toInt(), cut[4]) }; v.clipToOutline = true }
+        if (glass == null) { v.outlineProvider = object : ViewOutlineProvider() { override fun getOutline(x: View, o: Outline) = roundedOutline(o, cut[0].toInt(), cut[2].toInt(), cut[3].toInt(), cut[4]) }; v.clipToOutline = true }
         v.pivotX = 0f; v.pivotY = 0f
     }
     /** v đã nằm trong box, đặt ở góc trên trái của khung cuối. */
@@ -54,12 +54,14 @@ class Morph(private val box: FrameLayout, val v: View, private var to: RectF, pr
         from = RectF(now); to = RectF(r); retargeted = true; hide(false); ghost?.visibility = View.INVISIBLE; near = done; grow.jump(0f); grow.go(1f, 0f) { near?.invoke(); near = null }
     }
     fun fade() { if (gone || closing) return; closing = true; grow.halt(); hide(false); v.animate().alpha(0f).setDuration(140).withEndAction { drop() } }
+    fun releaseIcon() { ghost?.setImageDrawable(null) }
     fun drop() { if (gone) return; gone = true; side?.invoke(0f); grow.halt(); back.halt(); hide(false); (v.parent as? ViewGroup)?.removeView(v); ghost?.let { box.removeView(it) } }
     private var near: (() -> Unit)? = null // gọi khi mắt thường đã thấy là tới nơi, không chờ lò xo tắt hẳn
     private var hidden: View? = null
     private fun hide(on: Boolean) { if (plain) return; hidden?.visibility = View.VISIBLE; hidden = null; if (on && !retargeted) hidden = source()?.also { it.visibility = View.INVISIBLE } }
 
     private fun put(k: Float) {
+        if (home.width() <= 0f || home.height() <= 0f) return
         p = k
         if (closing && !retargeted) source()?.let { s -> if (s.width > 0) { rest(s, box)?.let { from = it }; if (hidden !== s) hide(true) } }
         fun mix(a: Float, b: Float) = a + (b - a) * k
@@ -82,4 +84,9 @@ class Morph(private val box: FrameLayout, val v: View, private var to: RectF, pr
         /** Chỗ nằm yên: bỏ qua mọi chuyển động đang chạy. */
         fun rest(v: View, box: View): RectF? { if (v.width == 0) return null; var x = 0f; var y = 0f; var q: View = v; while (q !== box) { x += q.left; y += q.top; q = q.parent as? View ?: return null; x -= q.scrollX; y -= q.scrollY }; return RectF(x, y, x + v.width, y + v.height) }
     }
+}
+
+internal fun roundedOutline(out: Outline, left: Int, right: Int, height: Int, radius: Float) {
+    if (right <= left || height <= 0) out.setEmpty()
+    else out.setRoundRect(left, 0, right, height, radius.coerceIn(0f, min(right - left, height) / 2f))
 }

@@ -106,7 +106,26 @@ class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputM
         for (id in InputDevice.getDeviceIds()) onInputDeviceAdded(id)
         try { startForegroundService(Intent(this, KeepService::class.java).putExtra(EXE, intent.getStringExtra(EXE))) } catch (_: IllegalStateException) { } // máy không cho: vẫn chơi được, chỉ dễ bị tắt khi ra nền
     }
-    override fun onNewIntent(i: Intent?) { super.onNewIntent(i); if (i?.hasExtra(EXE) == true && i.getStringExtra(EXE) != intent.getStringExtra(EXE)) Toast.makeText(this, Look.t("Đang chạy chương trình khác. Đóng nó trước", "Close the other program first."), Toast.LENGTH_LONG).show() }
+    override fun onNewIntent(i: Intent?) {
+        super.onNewIntent(i)
+        if (i == null) return
+        if (i.hasExtra(EXE) && i.getStringExtra(EXE) != intent.getStringExtra(EXE)) {
+            signal(i, false)
+            Toast.makeText(this, Look.t("Đang chạy chương trình khác. Đóng nó trước", "Close the other program first."), Toast.LENGTH_LONG).show()
+        } else if (i.hasExtra(READY)) {
+            if (closing || !first) signal(i, !closing)
+            else intent.putExtra(READY, receiver(i))
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun receiver(source: Intent) = source.getParcelableExtra<android.os.ResultReceiver>(READY)
+
+    private fun signal(source: Intent, ready: Boolean) {
+        val target = receiver(source) ?: return
+        source.removeExtra(READY)
+        target.send(if (ready) 1 else 0, null)
+    }
 
     private fun fastScreen() {
         @Suppress("DEPRECATION") val d = if (Build.VERSION.SDK_INT >= 30) display else windowManager.defaultDisplay
@@ -245,13 +264,11 @@ class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputM
                 }
             }.show()
     }
-    @Suppress("DEPRECATION")
     private fun frame() {
         if (first) {
             first = false
             performanceRun?.firstFrame()
-            intent.getParcelableExtra<android.os.ResultReceiver>(READY)?.send(1, null)
-            intent.removeExtra(READY)
+            signal(intent, !closing)
         }
         if (!visible) return
         hinted = Engine.hint(hint, period)
@@ -290,6 +307,7 @@ class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputM
         Engine.stop()
     }
     private fun onGuestExit() {
+        if (first) signal(intent, false)
         guestEnded = true
         closing = true
         updateInputFocus()
@@ -303,6 +321,7 @@ class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputM
         }
     }
     override fun onDestroy() {
+        if (first && isFinishing) signal(intent, false)
         if (Engine.listener === this) Engine.listener = null
         if (::screen.isInitialized) getSystemService(InputManager::class.java).unregisterInputDeviceListener(this)
         if (isFinishing && !guestEnded && ::screen.isInitialized) {

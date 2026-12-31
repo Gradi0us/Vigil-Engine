@@ -15,7 +15,7 @@
     <uses-feature android:name="android.hardware.gamepad" android:required="false" />
 
     <!-- allowNativeHeapPointerTagging, memtagMode, gwpAsanMode: mã Windows cất dữ liệu ở byte cao của con trỏ, và engine tự lo lấy vùng nhớ của nó -->
-    <application android:name=".App" android:label="@string/vigil_engine_name" android:icon="@drawable/ic_vigil" android:theme="@style/Vigil"
+    <application android:name=".App" android:hardwareAccelerated="false" android:label="@string/vigil_engine_name" android:icon="@drawable/ic_vigil" android:theme="@style/Vigil"
         android:allowNativeHeapPointerTagging="false" android:memtagMode="off" android:gwpAsanMode="never"
         android:largeHeap="true" android:hasFragileUserData="true" android:allowBackup="false"
         android:requestLegacyExternalStorage="true" android:enableOnBackInvokedCallback="false" android:appCategory="game" android:isGame="true"
@@ -26,7 +26,7 @@
         <uses-native-library android:name="libneuronusdk_adapter.9.mtk.so" android:required="false" />
         <activity android:name=".NpuActivity" android:process=":npu" android:exported="false"
             android:launchMode="singleTask" android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|smallestScreenSize|uiMode" />
-        <activity android:label="@string/vigil_engine_name" android:name=".MainActivity" android:exported="true" android:configChanges="keyboard|keyboardHidden|navigation">
+        <activity android:label="@string/vigil_engine_name" android:hardwareAccelerated="true" android:name=".MainActivity" android:exported="true" android:configChanges="keyboard|keyboardHidden|navigation">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -36,7 +36,7 @@
         <activity android:label="@string/vigil_engine_name" android:hardwareAccelerated="false" android:name=".PlayActivity" android:process=":engine" android:exported="false" android:launchMode="singleTask" android:taskAffinity="${applicationId}.choi"
             android:screenOrientation="sensorLandscape" android:theme="@style/Vigil.Play" android:resizeableActivity="true"
             android:configChanges="keyboard|keyboardHidden|orientation|screenSize|screenLayout|smallestScreenSize|density|navigation|uiMode|touchscreen|fontScale|locale|layoutDirection" />
-        <activity android:label="@string/vigil_engine_name" android:hardwareAccelerated="false" android:name=".DesktopActivity" android:process=":desk" android:exported="false" android:launchMode="singleTask" android:taskAffinity="${applicationId}.may"
+        <activity android:label="@string/vigil_engine_name" android:hardwareAccelerated="true" android:name=".DesktopActivity" android:process=":desk" android:exported="false" android:launchMode="singleTask" android:taskAffinity="${applicationId}.may"
             android:screenOrientation="sensorLandscape" android:theme="@style/Vigil.Play" android:resizeableActivity="true" android:windowSoftInputMode="adjustNothing"
             android:configChanges="keyboard|keyboardHidden|orientation|screenSize|screenLayout|smallestScreenSize|density|navigation|uiMode|touchscreen|fontScale|locale|layoutDirection" />
         <service android:label="@string/vigil_engine_name" android:name=".DeskKeep" android:process=":desk" android:exported="false" android:foregroundServiceType="specialUse">
