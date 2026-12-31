@@ -20,12 +20,15 @@ static u8 *heap; static u64 heap_max; static u32 hi_blk; // số khối đã t�
 static Blk *blk; static u64 *marks;
 static u32 avail[NSC], free_list, nfree; // danh sách khối, số khối + 1
 u32 gc_scsize[NSC]; static int nsc; static u8 sc_of[SMALL_MAX / 16 + 1];
-static pthread_mutex_t heap_lock = PTHREAD_MUTEX_INITIALIZER, heap_turn = PTHREAD_MUTEX_INITIALIZER;
-static void heap_get(void) { pthread_mutex_lock(&heap_turn); pthread_mutex_lock(&heap_lock); pthread_mutex_unlock(&heap_turn); } // hai khoá: ai vừa thả thì phải nhường người đang đợi, kẻo vòng GC.Collect bỏ đói luồng khác
+static pthread_mutex_t heap_lock = PTHREAD_MUTEX_INITIALIZER; static _Atomic u32 heap_wait, heap_grant;
+static void heap_get(void) { // đếm người đợi để vòng gọi GC.Collect liên tục còn biết mà nhường
+    if (pthread_mutex_trylock(&heap_lock)) { atomic_fetch_add(&heap_wait, 1); pthread_mutex_lock(&heap_lock); atomic_fetch_sub(&heap_wait, 1); }
+    atomic_store_explicit(&heap_grant, atomic_load_explicit(&heap_grant, memory_order_relaxed) + 1, memory_order_relaxed);
+}
 pthread_mutex_t threads_lock = PTHREAD_MUTEX_INITIALIZER;
 ClrThread *clr_threads; __thread ClrThread *clr_self;
 static _Atomic i64 budget; static i64 live_bytes, used_since; u32 gc_count;
-static _Atomic u32 running, epoch;
+static _Atomic u32 running, epoch; static bool gc_any; // lượt vừa rồi có phải dừng luồng nào không
 static int gc_sig(void) { return SIGRTMIN + 6; }
 static const i64 MIN_BUDGET = 48 << 20;
 
@@ -139,7 +142,8 @@ Object *gc_alloc_slow(ClrThread *t, Class *c, u64 size) {
                 memset(&marks[MIDX(blk_at(i)) >> 6], 0, BLK / 128);
                 k->block = (void *)(u64)(i + 1);
             }
-            pthread_mutex_unlock(&heap_lock);
+            Object *o = (Object *)k->cur; k->cur += gc_scsize[sc]; o->cls = c; // lấy ngay khi còn giữ khoá: thả ra rồi mới lấy thì GC kế tiếp có thể thu lại dải, và cứ thế mãi
+            pthread_mutex_unlock(&heap_lock); return o;
         }
         return gc_alloc(t, c, size, sc);
     }
@@ -250,13 +254,14 @@ static __attribute__((noinline)) void collect(ClrThread *self_) { // đang giữ
     pthread_mutex_lock(&threads_lock); pthread_mutex_lock(&roots_lock); pthread_mutex_lock(&gch_lock); pthread_mutex_lock(&fin_lock);
     extern pthread_mutex_t str_lock; pthread_mutex_lock(&str_lock);
     u32 ep = atomic_fetch_add(&epoch, 1) + 1; if (!ep) ep = atomic_fetch_add(&epoch, 1) + 1; atomic_store(&running, ep);
-    for (ClrThread *t = clr_threads; t; t = t->next) if (t != self_) {
+    bool any = false; for (ClrThread *t = clr_threads; t; t = t->next) if (t != self_) {
+        any |= !atomic_load(&t->native);
         for (int spin = 0; !atomic_load(&t->native) && atomic_load(&t->parked) != ep; spin++) {
             if (spin % 200 == 0 && !atomic_load(&t->park_req)) pthread_kill(t->pt, gc_sig());
             if (spin < 50) sched_yield(); else { struct timespec s = { 0, 20000 }; nanosleep(&s, NULL); }
         }
     }
-    finish_sweep();
+    gc_any = any; finish_sweep();
     memset(marks, 0, (u64)hi_blk * BLK / 128);
     mtop = 0;
     for (u32 i = 0; i < nroots; i++) mark(*(Object **)roots[i]);
@@ -303,7 +308,14 @@ static __attribute__((noinline)) void collect(ClrThread *self_) { // đang giữ
     if (clr_trace) fprintf(stderr, "vigil-clr: GC lượt %u, còn sống %.1f MB, %.1f ms\n", gc_count, (double)live_bytes / 1048576, now() - t0);
     if (atomic_load(&gc_fin_pending)) { extern void clr_fin_wake(void); clr_fin_wake(); }
 }
-void gc_collect(ClrThread *t) { heap_get(); collect(t); pthread_mutex_unlock(&heap_lock); }
+// GC.Collect gọi liền tay: giữa hai lượt để các luồng đang chạy có ít nhất bằng ấy thời gian (tối thiểu 0,1 ms), không thì chúng vừa dậy đã phải dừng tiếp
+static double last_end, last_ms;
+void gc_collect(ClrThread *t) {
+    heap_get(); const double wait = gc_any ? last_end + (last_ms > 0.1 ? last_ms : 0.1) - now() : 0; const u32 g = atomic_load(&heap_grant); pthread_mutex_unlock(&heap_lock);
+    if (wait > 0 && wait < 1000) { struct timespec s = { 0, (long)(wait * 1e6) }; nanosleep(&s, NULL); }
+    for (int i = 0; i < 200 && atomic_load(&heap_wait) && atomic_load(&heap_grant) == g; i++) { struct timespec s = { 0, 10000 }; nanosleep(&s, NULL); }
+    heap_get(); const double t0 = now(); collect(t); last_end = now(); last_ms = last_end - t0; pthread_mutex_unlock(&heap_lock);
+}
 i64 gc_total(void) { return live_bytes + used_since; }
 void gc_thread_flush(ClrThread *t) { // luồng kết thúc: phần dải còn trống để lượt GC sau thu lại
     heap_get(); for (int i = 0; i < NSC; i++) if (t->cache[i].block) blk[(u32)(u64)t->cache[i].block - 1].owned = 0; memset(t->cache, 0, sizeof t->cache); pthread_mutex_unlock(&heap_lock);
