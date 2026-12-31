@@ -354,7 +354,8 @@ internal class Dock(private val a: DesktopActivity, private val apps: AppRegistr
         safe = value
         for (v in listOf(glass, scroller, grip)) {
             val lp = v.layoutParams as LayoutParams
-            lp.bottomMargin = value.dockBottom
+            // Tay nắm nằm trên vùng vuốt của hệ thống để không bị giành thao tác.
+            lp.bottomMargin = value.dockBottom + if (v === grip) Ui.px(context, Dim.GAP) else 0
             v.layoutParams = lp
         }
         requestLayout()

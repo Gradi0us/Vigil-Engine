@@ -57,7 +57,12 @@ class GlassTest {
     @Test fun defaultTintAndSliderEndpoints() {
         for (style in arrayOf(GlassStyle.DOCK, GlassStyle.MENU_BAR, GlassStyle.MENU, GlassStyle.PANEL,
             GlassStyle.SIDEBAR, GlassStyle.TOOLBAR, GlassStyle.KNOB)) {
-            assertEquals(if (style === GlassStyle.SIDEBAR) GlassStyle.SIDEBAR_MIN else 0, style.opacity(-1f))
+            val floor = when (style) {
+                GlassStyle.SIDEBAR -> GlassStyle.SIDEBAR_MIN
+                GlassStyle.MENU -> GlassStyle.MENU_MIN
+                else -> 0
+            }
+            assertEquals(floor, style.opacity(-1f))
             assertEquals(255, style.opacity(2f))
             var previous = -1
             for (i in 0..100) {
@@ -66,6 +71,7 @@ class GlassTest {
                 previous = current
             }
             if (style === GlassStyle.SIDEBAR) assertTrue(style.opacity(.62f) in 215..235)
+            else if (style === GlassStyle.MENU) assertTrue(style.opacity(.62f) in 190..225)
             else assertTrue(style.opacity(.62f) < 100)
             if (!style.text) assertTrue(style.opacity(.62f) < 42)
         }
@@ -77,15 +83,19 @@ class GlassTest {
         assertTrue(GlassStyle.DOCK.blur in 3f..4f)
         assertTrue(GlassStyle.SIDEBAR.blur in 28f..36f)
         assertTrue(GlassStyle.SIDEBAR.saturate in .6f..1f)
-        for (style in arrayOf(GlassStyle.PANEL, GlassStyle.MENU)) {
-            assertTrue(style.blur in 8f..10f)
-            assertTrue(style.text)
-        }
+        assertTrue(GlassStyle.PANEL.blur in 8f..10f)
+        assertTrue(GlassStyle.PANEL.text)
+        // Menu nằm trên mọi nội dung: mờ mịn và ít màu hơn để chữ luôn rõ.
+        assertTrue(GlassStyle.MENU.blur in 20f..28f)
+        assertTrue(GlassStyle.MENU.saturate in 1f..1.2f)
+        assertTrue(GlassStyle.MENU.text)
         for (style in arrayOf(GlassStyle.MENU, GlassStyle.PANEL, GlassStyle.DOCK)) {
             assertTrue(style.bend in 24f..40f)
             assertTrue(style.rim in 16f..22f)
-            assertTrue(style.saturate in 1.5f..1.8f)
-            assertTrue(style.scale >= .5f)
+            if (style !== GlassStyle.MENU) {
+                assertTrue(style.saturate in 1.5f..1.8f)
+                assertTrue(style.scale >= .5f)
+            }
         }
         for (style in arrayOf(GlassStyle.MENU_BAR, GlassStyle.SIDEBAR)) {
             assertEquals(0f, style.rim, 0f)

@@ -28,13 +28,15 @@ class GlassStyle(
         val v = amount.coerceIn(0f, 1f)
         // Sàn cố định cho cả ảnh trắng và đen, kể cả khi kéo cửa sổ qua vùng chói.
         if (this === SIDEBAR) return SIDEBAR_MIN + ((255 - SIDEBAR_MIN) * v * v).toInt()
+        if (this === MENU) return MENU_MIN + ((255 - MENU_MIN) * v * v).toInt()
         return (255 * v * (1 + solid * (1 - v * v * v))).toInt().coerceIn(0, 255)
     }
 
     companion object {
         val DOCK = GlassStyle(Dim.DOCK_R, 3.5f, 1.72f, Dim.DOCK_R, 38f, -1f, Dim.WINDOW_R, false)
         val MENU_BAR = GlassStyle(0f, 0f, 1f, 0f, 0f, -1f, 0f)
-        val MENU = GlassStyle(Dim.MENU_R, 9f, 1.55f, Dim.WINDOW_R, 28f, -.68f, Dim.DOCK_R)
+        internal const val MENU_MIN = 184
+        val MENU = GlassStyle(Dim.MENU_R, 24f, 1.1f, Dim.WINDOW_R, 28f, -.68f, Dim.DOCK_R)
         val PANEL = GlassStyle(Dim.HIT / 2, 8f, 1.6f, Dim.HIT / 2, 34f, -.8f, Dim.DOCK_R)
         internal const val SIDEBAR_MIN = 208
         val SIDEBAR = GlassStyle(0f, 32f, .78f, 0f, 0f, 0f, 0f)

@@ -75,6 +75,7 @@ internal data class SafeArea(
 
 /** Gắn vào một View toàn màn hình riêng để không thay bộ nghe của cửa sổ. */
 internal class SafeAreaListener(private val update: (SafeArea) -> Unit) : View.OnApplyWindowInsetsListener {
+    // Vùng vuốt của hệ thống không che hình và vẫn nhận chạm, nên chỉ né góc bo và lỗ camera.
     private var last: SafeArea? = null
 
     @Suppress("DEPRECATION")
@@ -83,12 +84,6 @@ internal class SafeAreaListener(private val update: (SafeArea) -> Unit) : View.O
         val cut = insets.displayCutout
         val cutout = if (cut == null) SafeArea.Edges() else
             SafeArea.Edges(cut.safeInsetLeft, cut.safeInsetTop, cut.safeInsetRight, cut.safeInsetBottom)
-        val g = if (Build.VERSION.SDK_INT >= 30) insets.getInsets(WindowInsets.Type.systemGestures())
-            else insets.systemGestureInsets
-        val mandatory = if (Build.VERSION.SDK_INT >= 30)
-            insets.getInsetsIgnoringVisibility(WindowInsets.Type.mandatorySystemGestures())
-        else insets.mandatorySystemGestureInsets
-        val gestures = SafeArea.Edges(g.left, g.top, g.right, maxOf(g.bottom, mandatory.bottom))
         val area = if (Build.VERSION.SDK_INT >= 31) {
             // Android trả góc theo hướng hiển thị hiện tại, kể cả khi xoay 180 độ.
             fun radius(position: Int) = insets.getRoundedCorner(position)?.radius ?: 0
@@ -96,8 +91,8 @@ internal class SafeAreaListener(private val update: (SafeArea) -> Unit) : View.O
                 radius(RoundedCorner.POSITION_TOP_LEFT), radius(RoundedCorner.POSITION_TOP_RIGHT),
                 radius(RoundedCorner.POSITION_BOTTOM_RIGHT), radius(RoundedCorner.POSITION_BOTTOM_LEFT)
             )
-            SafeArea.calculate(density, corners, cutout, gestures)
-        } else SafeArea.calculate(density, cutout = cutout, gestures = gestures)
+            SafeArea.calculate(density, corners, cutout)
+        } else SafeArea.calculate(density, cutout = cutout)
         if (last != area) {
             last = area
             update(area)
