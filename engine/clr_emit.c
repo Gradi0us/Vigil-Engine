@@ -144,7 +144,10 @@ const u8 *dyn_sig(Image *im, u32 tok); const u8 *dyn_sig(Image *im, u32 tok) { /
     Ent *e; Object *o = dyn_obj(im, tok, &e); if (!o) return NULL; Buf b = { 0 }; if (o->cls == K.a_u1) { Array *v = (Array *)o; bn(&b, v->data, (u32)v->len); } else sig_blob(clr_self, &b, o); u8 *p = perm(b.n + 1); memcpy(p, b.p, b.n); free(b.p); return p;
 }
 const u8 *dyn_locals(Image *im); const u8 *dyn_locals(Image *im) { return im->dyn->locals; }
-bool dyn_unmade(Image *im, u32 row); bool dyn_unmade(Image *im, u32 row) { return !im->dyn->dm && !im->dyn->made[row]; }
+bool dyn_unmade(Image *im, u32 row); bool dyn_unmade(Image *im, u32 row) { // chưa CreateType: cho chương trình cơ hội tạo nó qua AppDomain.TypeResolve
+    if (im->dyn->dm || im->dyn->made[row]) return false; ClrThread *t = clr_self; if (!t || !t->fr) return true;
+    char b[800]; clr_type_resolve(t, cls_fullname(cls_typedef(im, row), b, sizeof b, 0)); return !im->dyn->made[row];
+}
 u32 dyn_list_end(Image *im, u32 row, int col); u32 dyn_list_end(Image *im, u32 row, int col) { return md(im, T_TYPEDEF, row, col) + (col == 4 ? im->dyn->nf : im->dyn->nm)[row]; }
 const u8 *dyn_rva(Image *im, u32 rva); const u8 *dyn_rva(Image *im, u32 rva) { return im->dyn->body + rva; }
 const char *dyn_attr_class(Image *im, u32 row, const char **ns); const char *dyn_attr_class(Image *im, u32 row, const char **ns) { Ent *e; Object *o = dyn_obj(im, T_MEMBERREF << 24 | row, &e); Class *c = NULL; if (o) { if (is_a(o, "ConstructorBuilder")) c = shell(clr_self, OF(o, "type", Object *)); else { Method *m = obj_method(clr_self, im, o, NULL, true); c = m ? m->cls : NULL; } } if (!c) { *ns = ""; return ""; } *ns = c->ns; return c->name; }
