@@ -60,11 +60,12 @@ struct Image {
     void *user;
     Object *asm_obj, *mod_obj;          // RuntimeAssembly, RuntimeModule
     Image *manifest; Image **files;      // netmodule: assembly chứa nó; assembly nhiều tệp: các netmodule theo dòng bảng File, xem image_module
-    bool corlib, from_bytes, refonly, sys; u8 wraps; int dom; // dom: AppDomain đã nạp nó, 0 là mặc định
+    bool corlib, from_bytes, refonly, sys, pad; u8 wraps; int dom; // pad: thư viện của Mono, ở chương trình 32 bit trường con trỏ của nó vẫn giữ chỗ 8 byte vì mã C đọc ghi thẳng. dom: AppDomain đã nạp nó, 0 là mặc định
     struct Dyn *dyn;                    // Reflection.Emit, xem clr_emit.c
     struct Sym *sym; bool sym_known;    // PDB, xem clr_pdb.c
 };
 extern Image *clr_images, *corlib;
+#define PTR32 __builtin_expect(wow_on, 0)      // chương trình 32 bit: IntPtr, con trỏ chiếm 4 byte trong bộ nhớ (S_IP), trong khung vẫn 8 byte và luôn mở rộng theo dấu. Mọi vùng nhớ đều dưới 2 GB
 Image *image_open(const char *host_path, bool quiet);
 Image *image_from_bytes(const u8 *data, size_t n);
 extern __thread bool image_refonly;                      // đang nạp cho ReflectionOnlyLoad
@@ -90,7 +91,7 @@ enum { ET_END, ET_VOID, ET_BOOLEAN, ET_CHAR, ET_I1, ET_U1, ET_I2, ET_U2, ET_I4, 
        ET_VAR, ET_ARRAY, ET_GENERICINST, ET_TYPEDBYREF, ET_I = 0x18, ET_U, ET_FNPTR = 0x1b, ET_OBJECT, ET_SZARRAY, ET_MVAR, ET_CMOD_REQD, ET_CMOD_OPT, ET_INTERNAL, ET_SENTINEL = 0x41, ET_PINNED = 0x45 };
 enum { K_DEF, K_INST, K_SZARRAY, K_MDARRAY, K_PTR, K_BYREF, K_FNPTR, K_VAR, K_MVAR };
 // cách cất một giá trị trong bộ nhớ
-enum { S_I1, S_U1, S_I2, S_U2, S_I4, S_U4, S_I8, S_R4, S_R8, S_REF, S_VT, S_VOID };
+enum { S_I1, S_U1, S_I2, S_U2, S_IP, S_I4, S_U4, S_I8, S_R4, S_R8, S_REF, S_VT, S_VOID };
 
 struct Field { Class *cls; Class *type; const char *name; u32 offset, row; u16 flags; u8 tls; bool has_rva; Field *def; };
 struct Class {
@@ -205,7 +206,7 @@ extern pthread_mutex_t clr_lock;                         // khoá nạp kiểu v
 bool frame_step(Method *m, u32 at, u32 *in, Method **who, u32 *il); // clr_exec.c
 bool pdb_line(Method *m, u32 il, const char **file, u32 *line, u32 *col); // tệp và dòng nguồn của một lệnh IL
 void *perm(size_t n);                                    // bộ nhớ sống mãi, đã xoá 0
-char *perm_str(const char *s);
+char *perm_str(const char *s); const void *low_of(const void *p, size_t n); // hằng nằm trong tệp của engine đưa cho mã .NET: chương trình 32 bit cần bản chép ở vùng thấp
 
 // ---- khung chạy và luồng ----
 typedef struct Frame { Method *m; Ins *ip; u8 *fp; u8 *asp; void *nret; } Frame; // nret: chỗ mã máy quay lại sau lời gọi đang chạy; NULL: vòng thông dịch gọi

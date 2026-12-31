@@ -82,15 +82,17 @@ __attribute__((noinline)) void gc_enter(ClrThread *t) {
 }
 
 void gc_init(void) {
-    for (u64 g = 64; g >= 1; g /= 2) {
+    if (PTR32) { // cả tiến trình chỉ có 2 GB: chừa nửa kia cho chương trình và engine
+        for (u64 m = 1024; m >= 128; m -= 128) { heap = mmap(NULL, (m << 20) + BLK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0); if (heap != MAP_FAILED) { heap_max = m << 20; break; } }
+    } else for (u64 g = 64; g >= 1; g /= 2) {
         heap = mmap(NULL, (g << 30) + BLK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         if (heap != MAP_FAILED) { heap_max = g << 30; break; }
     }
     if (heap == MAP_FAILED) die("clr: không xin được vùng heap");
     madvise(heap, heap_max + BLK, MADV_DONTDUMP);
     heap = (u8 *)(((u64)heap + BLK - 1) & ~(u64)(BLK - 1));
-    blk = mmap(NULL, (heap_max / BLK + 1) * sizeof *blk, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    marks = mmap(NULL, heap_max / 128 + 64, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    blk = (mmap)(NULL, (heap_max / BLK + 1) * sizeof *blk, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    marks = (mmap)(NULL, heap_max / 128 + 64, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (blk == MAP_FAILED || marks == MAP_FAILED) die("clr: không xin được bảng của heap");
     u32 s = 32; while (s <= SMALL_MAX) { gc_scsize[nsc++] = s; s = s < 128 ? s + 16 : s < 256 ? s + 32 : s < 512 ? s + 64 : s < 1024 ? s + 128 : s < 2048 ? s + 256 : s < 4096 ? s + 512 : s == 4096 ? 5456 : s == 5456 ? 6544 : s == 6544 ? 8192 : s == 8192 ? 10912 : s == 10912 ? 13104 : s == 13104 ? 16384 : s == 16384 ? 21840 : s == 21840 ? 32768 : SMALL_MAX + 1; }
     if (nsc > NSC) die("clr: bảng cỡ ô quá dài");
@@ -268,7 +270,7 @@ static void eph_mark(void) { // khoá còn sống giữ giá trị; phải chạ
 }
 static __attribute__((noinline)) void collect(ClrThread *self_) { // đang giữ heap_lock
     save_regs(self_->regs); self_->host_sp = stack_top(); const double t0 = clr_trace ? now() : 0;
-    if (!mstack) { mstack = mmap(NULL, heap_max / 4, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0); if (mstack == MAP_FAILED) die("clr: không xin được ngăn xếp đánh dấu"); }
+    if (!mstack) { mstack = (mmap)(NULL, heap_max / 4, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0); if (mstack == MAP_FAILED) die("clr: không xin được ngăn xếp đánh dấu"); }
     // các khoá mà GC cần cũng phải lấy trước khi dừng luồng khác
     pthread_mutex_lock(&threads_lock); pthread_mutex_lock(&roots_lock); pthread_mutex_lock(&gch_lock); pthread_mutex_lock(&fin_lock);
     extern pthread_mutex_t str_lock; pthread_mutex_lock(&str_lock);

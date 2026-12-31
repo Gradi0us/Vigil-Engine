@@ -171,6 +171,7 @@ Image *image_open(const char *path, bool quiet) {
     if (m == MAP_FAILED) return NULL;
     Image *im = perm(sizeof *im);
     im->file = m; im->file_size = (size_t)st.st_size; snprintf(im->path, sizeof im->path, "%s", real); im->sys = in_mono(real);
+    im->pad = strstr(path, "mono-2.0") != NULL;
     if (!image_parse(im, quiet)) { munmap(m, (size_t)st.st_size + 64); return NULL; }
     im->dom = dom_cur(); im->refonly = image_refonly; if (!im->refonly) px_scan(im); image_link(im);
     if (clr_trace) fprintf(stderr, "vigil-clr: nạp %s\n", real);

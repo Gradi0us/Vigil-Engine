@@ -28,6 +28,7 @@ char *wow_low_str(const char *s);
 // nt_wow.c
 void wow_conv(const WowLayout *l, void *p64, void *p32, bool to64);
 u32 wow_ptr32(u64 v);
+u64 wow_call_words(Cpu *c, u32 fn, int n, const u32 *v, bool thisc, double *st0); // gọi hàm 32 bit với khung đã xếp sẵn; trả về edx:eax. st0 khác NULL: hàm trả số thực. thisc: v[0] nằm trong ecx
 u64 wow_ptr64(u32 v);
 u64 wow_obj64(u32 v, u32 iface);            // đối tượng COM mà mã 32 bit đưa vào: của engine thì trả đối tượng thật, của chương trình thì trả bản đại diện có bảng hàm 64 bit
 u32 wow_iface_named(const char *name);

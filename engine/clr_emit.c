@@ -21,7 +21,7 @@ struct Dyn {
     u32 *nf, *nm; u8 *made;                                           // theo dòng TypeDef: số trường, số phương thức, đã CreateType
     u32 na, nma; u8 *pe; u32 pe_n; u64 refs; const u8 *locals; Class *owner;                         // DynamicMethod
 };
-static void *reserve(size_t n) { void *p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0); if (p == MAP_FAILED) die("clr: hết vùng địa chỉ cho assembly động"); return p; }
+static void *reserve(size_t n) { void *p = (mmap)(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0); if (p == MAP_FAILED) die("clr: hết vùng địa chỉ cho assembly động"); return p; } // (mmap): chỉ mã C đọc, chương trình 32 bit không phải trả 2 GB địa chỉ thấp cho nó
 enum { MB = 1 << 20, STR_CAP = 16 * MB, BLOB_CAP = 32 * MB, BODY_CAP = 64 * MB, TYPE_ROWS = 65536 };
 
 // ---- heap và bảng ----

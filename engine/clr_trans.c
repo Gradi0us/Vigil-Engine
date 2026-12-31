@@ -14,7 +14,7 @@ const char *const clr_op_name[] = {
 };
 enum { V_I4, V_I8, V_F, V_D, V_REF, V_VT };
 enum { E_HOME, E_SLOT, E_C4, E_C8, E_ADDR };
-typedef struct { u8 k, v, vol, exact; i32 off, home, ins; i32 size; Class *c; i64 imm; } Ent; // vol: tên gọi khác của biến có thể bị ghi qua con trỏ. exact: c là lớp thật của đối tượng
+typedef struct { u8 k, v, vol, exact, nat; i32 off, home, ins; i32 size; Class *c; i64 imm; } Ent; // vol: tên gọi khác của biến có thể bị ghi qua con trỏ. exact: c là lớp thật của đối tượng. nat: số nguyên cỡ con trỏ của chương trình 32 bit
 typedef struct { i32 off; Class *c; u8 v, addr, small, used; } Var;
 typedef struct Shape { u32 n; Ent e[]; } Shape;
 typedef struct Ctx {
@@ -38,11 +38,11 @@ static u32 emit(Tr *t, int op, i32 d, i32 a, i32 b, void *p) {
     return t->n++;
 }
 #define PU(v) ((void *)(u64)(v))
-static u8 vk(const Class *c) { static const u8 v[] = { [S_I1] = V_I4, [S_U1] = V_I4, [S_I2] = V_I4, [S_U2] = V_I4, [S_I4] = V_I4, [S_U4] = V_I4, [S_I8] = V_I8, [S_R4] = V_F, [S_R8] = V_D, [S_REF] = V_REF, [S_VT] = V_VT, [S_VOID] = V_I4 }; return v[c->st]; }
+static u8 vk(const Class *c) { static const u8 v[] = { [S_I1] = V_I4, [S_U1] = V_I4, [S_I2] = V_I4, [S_U2] = V_I4, [S_IP] = V_I8, [S_I4] = V_I4, [S_U4] = V_I4, [S_I8] = V_I8, [S_R4] = V_F, [S_R8] = V_D, [S_REF] = V_REF, [S_VT] = V_VT, [S_VOID] = V_I4 }; return v[c->st]; }
 static i32 slot_size(const Class *c) { return c->st == S_VT ? (i32)((c->vsize + 7) & ~7u) : 8; }
 static Ent *push_raw(Tr *t, u8 k, u8 v, Class *c, i32 size) {
     if (t->sp >= 1000) clr_unsupported("ngăn xếp IL quá sâu");
-    Ent *e = &t->st[t->sp++]; *e = (Ent){ .k = k, .v = v, .c = c, .home = t->top, .size = size, .ins = -1 };
+    Ent *e = &t->st[t->sp++]; *e = (Ent){ .k = k, .v = v, .c = c, .home = t->top, .size = size, .ins = -1, .nat = c && c->st == S_IP };
     t->top += size; if (t->top > t->max) t->max = t->top;
     return e;
 }
@@ -147,13 +147,13 @@ static void ctx_alloc(Ctx *cx, u32 nargs) { // một lần xin cho cả bốn b�
 static void ctx_free(Ctx *cx) { for (u32 i = 0; i < cx->size; i++) if (cx->shape[i]) free(cx->shape[i]); free(cx->shape); free(cx->loc); }
 
 // ---- đọc và ghi bộ nhớ theo kiểu ----
-static const u16 op_ld[] = { [S_I1] = OP_LD_I1, [S_U1] = OP_LD_U1, [S_I2] = OP_LD_I2, [S_U2] = OP_LD_U2, [S_I4] = OP_LD4, [S_U4] = OP_LD4, [S_I8] = OP_LD8, [S_R4] = OP_LD4, [S_R8] = OP_LD8, [S_REF] = OP_LD8, [S_VT] = OP_LDV };
-static const u16 op_st[] = { [S_I1] = OP_ST1, [S_U1] = OP_ST1, [S_I2] = OP_ST2, [S_U2] = OP_ST2, [S_I4] = OP_ST4, [S_U4] = OP_ST4, [S_I8] = OP_ST8, [S_R4] = OP_ST4, [S_R8] = OP_ST8, [S_REF] = OP_STREF, [S_VT] = OP_STV };
-static const u16 op_lds[] = { [S_I1] = OP_LDS_I1, [S_U1] = OP_LDS_U1, [S_I2] = OP_LDS_I2, [S_U2] = OP_LDS_U2, [S_I4] = OP_LDS4, [S_U4] = OP_LDS4, [S_I8] = OP_LDS8, [S_R4] = OP_LDS4, [S_R8] = OP_LDS8, [S_REF] = OP_LDS8, [S_VT] = OP_LDSV };
-static const u16 op_sts[] = { [S_I1] = OP_STS1, [S_U1] = OP_STS1, [S_I2] = OP_STS2, [S_U2] = OP_STS2, [S_I4] = OP_STS4, [S_U4] = OP_STS4, [S_I8] = OP_STS8, [S_R4] = OP_STS4, [S_R8] = OP_STS8, [S_REF] = OP_STS8, [S_VT] = OP_STSV };
-static const u16 op_lde[] = { [S_I1] = OP_LDE_I1, [S_U1] = OP_LDE_U1, [S_I2] = OP_LDE_I2, [S_U2] = OP_LDE_U2, [S_I4] = OP_LDE4, [S_U4] = OP_LDE4, [S_I8] = OP_LDE8, [S_R4] = OP_LDE4, [S_R8] = OP_LDE8, [S_REF] = OP_LDE8, [S_VT] = OP_LDEV };
-static const u16 op_ste[] = { [S_I1] = OP_STE1, [S_U1] = OP_STE1, [S_I2] = OP_STE2, [S_U2] = OP_STE2, [S_I4] = OP_STE4, [S_U4] = OP_STE4, [S_I8] = OP_STE8, [S_R4] = OP_STE4, [S_R8] = OP_STE8, [S_REF] = OP_STEREF, [S_VT] = OP_STEV };
-static const u16 op_mov[] = { [S_I1] = OP_MOV_I1, [S_U1] = OP_MOV_U1, [S_I2] = OP_MOV_I2, [S_U2] = OP_MOV_U2, [S_I4] = OP_MOV4, [S_U4] = OP_MOV4, [S_I8] = OP_MOV8, [S_R4] = OP_MOV4, [S_R8] = OP_MOV8, [S_REF] = OP_MOV8, [S_VT] = OP_MOVV };
+static const u16 op_ld[] = { [S_I1] = OP_LD_I1, [S_U1] = OP_LD_U1, [S_I2] = OP_LD_I2, [S_U2] = OP_LD_U2, [S_IP] = OP_LDIP, [S_I4] = OP_LD4, [S_U4] = OP_LD4, [S_I8] = OP_LD8, [S_R4] = OP_LD4, [S_R8] = OP_LD8, [S_REF] = OP_LD8, [S_VT] = OP_LDV };
+static const u16 op_st[] = { [S_I1] = OP_ST1, [S_U1] = OP_ST1, [S_I2] = OP_ST2, [S_U2] = OP_ST2, [S_IP] = OP_ST4, [S_I4] = OP_ST4, [S_U4] = OP_ST4, [S_I8] = OP_ST8, [S_R4] = OP_ST4, [S_R8] = OP_ST8, [S_REF] = OP_STREF, [S_VT] = OP_STV };
+static const u16 op_lds[] = { [S_I1] = OP_LDS_I1, [S_U1] = OP_LDS_U1, [S_I2] = OP_LDS_I2, [S_U2] = OP_LDS_U2, [S_IP] = OP_LDSIP, [S_I4] = OP_LDS4, [S_U4] = OP_LDS4, [S_I8] = OP_LDS8, [S_R4] = OP_LDS4, [S_R8] = OP_LDS8, [S_REF] = OP_LDS8, [S_VT] = OP_LDSV };
+static const u16 op_sts[] = { [S_I1] = OP_STS1, [S_U1] = OP_STS1, [S_I2] = OP_STS2, [S_U2] = OP_STS2, [S_IP] = OP_STS4, [S_I4] = OP_STS4, [S_U4] = OP_STS4, [S_I8] = OP_STS8, [S_R4] = OP_STS4, [S_R8] = OP_STS8, [S_REF] = OP_STS8, [S_VT] = OP_STSV };
+static const u16 op_lde[] = { [S_I1] = OP_LDE_I1, [S_U1] = OP_LDE_U1, [S_I2] = OP_LDE_I2, [S_U2] = OP_LDE_U2, [S_IP] = OP_LDEIP, [S_I4] = OP_LDE4, [S_U4] = OP_LDE4, [S_I8] = OP_LDE8, [S_R4] = OP_LDE4, [S_R8] = OP_LDE8, [S_REF] = OP_LDE8, [S_VT] = OP_LDEV };
+static const u16 op_ste[] = { [S_I1] = OP_STE1, [S_U1] = OP_STE1, [S_I2] = OP_STE2, [S_U2] = OP_STE2, [S_IP] = OP_STE4, [S_I4] = OP_STE4, [S_U4] = OP_STE4, [S_I8] = OP_STE8, [S_R4] = OP_STE4, [S_R8] = OP_STE8, [S_REF] = OP_STEREF, [S_VT] = OP_STEV };
+static const u16 op_mov[] = { [S_I1] = OP_MOV_I1, [S_U1] = OP_MOV_U1, [S_I2] = OP_MOV_I2, [S_U2] = OP_MOV_U2, [S_IP] = OP_SX48, [S_I4] = OP_MOV4, [S_U4] = OP_MOV4, [S_I8] = OP_MOV8, [S_R4] = OP_MOV4, [S_R8] = OP_MOV8, [S_REF] = OP_MOV8, [S_VT] = OP_MOVV };
 
 static void fence(Tr *t) {
 #ifdef __aarch64__
@@ -183,7 +183,7 @@ static void load_mem(Tr *t, Class *c, Ent *p, i32 off) { // p: con trỏ hoặc 
     else emit(t, op_ld[c->st], d, a, off, PU(c->vsize));
 }
 bool clr_writes4(u32 op) { // chỉ ghi 4 byte thấp của ô đích
-    if (op == OP_MOV8 || op == OP_LDC8 || op == OP_ZERO8 || op == OP_LEA || (op >= OP_ADD8 && op <= OP_SHRU8I) || op == OP_NEG8 || op == OP_NOT8 || (op >= OP_ADDD && op <= OP_NEGD) || op == OP_MADDD || (op >= OP_ADDO8 && op <= OP_MULOU8) || op == OP_SX48 || op == OP_ZX48 || op == OP_I4D || op == OP_I8D || op == OP_U4D || op == OP_U8D || op == OP_FD || op == OP_DI8 || op == OP_CONVO || op == OP_CKFIN || op == OP_LD8 || op == OP_LDFLDA || op == OP_LDS8 || op == OP_LDE8 || op == OP_LDELEMA || op == OP_LDELEMAC || op == OP_XADD8 || op == OP_XCHG8 || op == OP_CMPXCHG8 || op == OP_SQRTD || op == OP_ABSD || op == OP_FLOORD || op == OP_CEILD) return false;
+    if (op == OP_MOV8 || op == OP_LDC8 || op == OP_ZERO8 || op == OP_LEA || (op >= OP_ADD8 && op <= OP_SHRU8I) || op == OP_NEG8 || op == OP_NOT8 || (op >= OP_ADDD && op <= OP_NEGD) || op == OP_MADDD || (op >= OP_ADDO8 && op <= OP_MULOU8) || op == OP_SX48 || op == OP_ZX48 || op == OP_I4D || op == OP_I8D || op == OP_U4D || op == OP_U8D || op == OP_FD || op == OP_DI8 || op == OP_CONVO || op == OP_CKFIN || op == OP_LD8 || op == OP_LDIP || op == OP_LDSIP || op == OP_LDEIP || op == OP_LDFLDA || op == OP_LDS8 || op == OP_LDE8 || op == OP_LDELEMA || op == OP_LDELEMAC || op == OP_XADD8 || op == OP_XCHG8 || op == OP_CMPXCHG8 || op == OP_SQRTD || op == OP_ABSD || op == OP_FLOORD || op == OP_CEILD) return false;
     if (op == OP_NEWALLOC || op == OP_NEWARR || op == OP_NEWDLG || op == OP_BOX || op == OP_UNBOX || op == OP_CAST || op == OP_ISINST || op == OP_GETTYPE || op == OP_TLSADDR || op == OP_CALLIC || op == OP_CALL || op == OP_CALLV || op == OP_CALLN || op == OP_CALLC || op == OP_DLGINV || op == OP_NEWOBJ || op == OP_CALLPTR || op == OP_FINCALL || op == OP_LDFTNV || op == OP_LOCALLOC || op == OP_NEWMD || op == OP_UNBOXN || op == OP_REFANYV || op == OP_REFANYT || op == OP_DU8 || op == OP_MOV16 || op == OP_MOVV || op == OP_LD16 || op == OP_LDV || op == OP_LDEV || op == OP_LDSV || op == OP_ZERO) return false;
     return true;
 }
@@ -196,7 +196,7 @@ static void store_slot(Tr *t, Class *c, i32 off, Ent *v) { // ghi vào khung, đ
         else { Ent x = *v; put(t, &x, off); }
         return;
     }
-    const i32 s = src(t, v); emit(t, c->vsize == 1 ? OP_PUT1 : OP_PUT2, off, s, 0, NULL);
+    const i32 s = src(t, v); emit(t, c->vsize == 1 ? OP_PUT1 : c->vsize == 4 ? OP_MOV4 : OP_PUT2, off, s, 0, NULL);
 }
 static void store_mem(Tr *t, Class *c, Ent *p, i32 off, Ent *v) {
     cls_layout(c);
@@ -208,6 +208,7 @@ static void store_mem(Tr *t, Class *c, Ent *p, i32 off, Ent *v) {
     else emit(t, op_st[c->st], off, a, b, PU(c->vsize));
 }
 static bool norm_op(u32 op, u8 st) { // lệnh đã cho giá trị vừa với kiểu nhỏ
+    if (st == S_IP) return op == OP_SX48 || op == OP_LDIP || op == OP_LDSIP || op == OP_LDEIP;
     if (op >= OP_CEQ4 && op <= OP_CGEUD) return true;
     switch (st) {
     case S_I1: return op == OP_MOV_I1 || op == OP_LD_I1 || op == OP_LDS_I1 || op == OP_LDE_I1;
@@ -239,7 +240,7 @@ static void push_c8(Tr *t, i64 v, u8 k, Class *c) { Ent *e = push_raw(t, E_C8, k
 
 // ---- phép tính ----
 enum { B_ADD, B_SUB, B_MUL, B_DIV, B_DIVU, B_REM, B_REMU, B_AND, B_OR, B_XOR, B_SHL, B_SHR, B_SHRU };
-static void binary(Tr *t, int k) {
+static void binary64(Tr *t, int k) {
     Ent b = pop(t), a = pop(t); if (t->fail) return;
     if (k >= B_SHL) { as_v(t, &b, V_I4); }
     else if (a.v == V_F || a.v == V_D || b.v == V_F || b.v == V_D) {
@@ -269,6 +270,20 @@ static void binary(Tr *t, int k) {
     if (k == B_SUB && (a.k == E_C4 || a.k == E_C8) && a.imm == (i32)a.imm) { const i32 y = src(t, &b), d = pushv(t, w ? V_I8 : V_I4); emit(t, w ? OP_RSUB8I : OP_RSUB4I, d, y, (i32)a.imm, NULL); return; }
 plain:;
     const i32 y = src(t, &b), x = src(t, &a), d = pushv(t, w ? V_I8 : V_I4); emit(t, base + k, d, x, y, NULL);
+}
+static void re32(Tr *t, bool sign) { // mục trên cùng (8 byte): giữ 32 bit thấp, mở rộng theo dấu hay bằng 0
+    Ent a = pop(t); if (t->fail) return; if (a.k == E_C8) { push_c8(t, sign ? (i64)(i32)a.imm : (i64)(u32)a.imm, V_I8, NULL); return; }
+    const i32 s = src(t, &a), d = pushv(t, V_I8); emit(t, sign ? OP_SX48 : OP_ZX48, d, s, 0, NULL);
+}
+static void binary(Tr *t, int k) { // số cỡ con trỏ của chương trình 32 bit: tính bằng 64 bit rồi đưa về dạng chuẩn
+    if (!PTR32 || t->sp < 2) { binary64(t, k); return; }
+    const Ent *a = &t->st[t->sp - 2], *b = a + 1; const bool wa = a->v == V_I8 && a->k != E_ADDR, sh = k >= B_SHL; const bool nat = (a->nat || b->nat) && (wa ? a->nat : a->v == V_I4) && (b->v == V_I8 && b->k != E_ADDR ? b->nat || sh : b->v == V_I4) && (wa || !sh);
+    if (!nat) { binary64(t, k); return; }
+    if (k == B_DIVU || k == B_REMU) { Ent y = pop(t); as_v(t, &y, V_I8); Ent x = pop(t); as_v(t, &x, V_I8); const i32 ys = src(t, &y); emit(t, OP_ZX48, y.home, ys, 0, NULL); const i32 xs = src(t, &x); emit(t, OP_ZX48, x.home, xs, 0, NULL); push_raw(t, E_HOME, V_I8, NULL, 8); push_raw(t, E_HOME, V_I8, NULL, 8); }
+    else if (k == B_SHRU) { Ent y = pop(t); as_v(t, &y, V_I4); home(t, &y); Ent x = pop(t); const i32 xs = src(t, &x); emit(t, OP_ZX48, x.home, xs, 0, NULL); push_raw(t, E_HOME, V_I8, NULL, 8); push_raw(t, E_HOME, V_I4, NULL, 8); }
+    binary64(t, k); if (t->fail) return;
+    if (k != B_AND && k != B_OR && k != B_XOR && k != B_SHR) re32(t, true);
+    t->st[t->sp - 1].nat = 1;
 }
 static void pair(Tr *t, Ent *a, Ent *b) { // hai vế so sánh cùng loại
     if (a->v == V_F || a->v == V_D || b->v == V_F || b->v == V_D) { const u8 v = a->v == V_D || b->v == V_D ? V_D : V_F; as_v(t, a, v); as_v(t, b, v); }
@@ -301,10 +316,12 @@ static void bool_branch(Tr *t, bool sense, u32 target) {
     branch(t, a.v == V_I4 ? (sense ? OP_BT4 : OP_BF4) : (sense ? OP_BT8 : OP_BF8), s, 0, target);
 }
 static void unary(Tr *t, bool neg) {
+    const bool nat = PTR32 && t->sp && t->st[t->sp - 1].nat && t->st[t->sp - 1].v == V_I8;
     Ent a = pop(t); if (t->fail) return; const i32 s = src(t, &a), d = pushv(t, a.v); t->st[t->sp - 1].c = a.c;
     emit(t, neg ? (a.v == V_I4 ? OP_NEG4 : a.v == V_F ? OP_NEGF : a.v == V_D ? OP_NEGD : OP_NEG8) : a.v == V_I4 ? OP_NOT4 : OP_NOT8, d, s, 0, NULL);
+    if (nat) { if (neg) re32(t, true); t->st[t->sp - 1].nat = 1; }
 }
-static void conv(Tr *t, u8 to, bool un) { // to: S_*, với S_I8 cho cả i, u; un: nguồn không dấu (chỉ cho r.un và u8/u)
+static void conv64(Tr *t, u8 to, bool un) { // to: S_*, với S_I8 cho cả i, u; un: nguồn không dấu (chỉ cho r.un và u8/u)
     Ent a = pop(t); if (t->fail) return;
     if (a.k == E_ADDR) home(t, &a);
     if (to == S_R4 || to == S_R8) {
@@ -328,8 +345,20 @@ static void conv(Tr *t, u8 to, bool un) { // to: S_*, với S_I8 cho cả i, u; 
     if (to == S_I4 || to == S_U4) { Ent *e = push_raw(t, a.k, V_I4, a.c, 8); const i32 h = e->home; *e = a; e->home = h; e->v = V_I4; return; }
     const i32 s = src(t, &a), d = pushv(t, V_I4); emit(t, op_mov[to], d, s, 0, NULL);
 }
-static void conv_ovf(Tr *t, u8 to_et, bool un) { Ent a = pop(t); if (t->fail) return; if (a.v == V_F) as_v(t, &a, V_D); const i32 s = src(t, &a), d = pushv(t, to_et == ET_I8 || to_et == ET_U8 ? V_I8 : V_I4); emit(t, OP_CONVO, d, s, to_et | un << 8 | (a.v == V_D ? 2 : a.v == V_I4 ? 0 : 1) << 9, NULL); }
-static void arith_ovf(Tr *t, int op) { Ent b = pop(t), a = pop(t); if (t->fail) return; pair(t, &a, &b); const bool w = a.v != V_I4; const i32 y = src(t, &b), x = src(t, &a), d = pushv(t, w ? V_I8 : V_I4); emit(t, op + (w ? 6 : 0), d, x, y, NULL); }
+static bool is_nat(Tr *t) { return PTR32 && t->sp && t->st[t->sp - 1].nat && t->st[t->sp - 1].v == V_I8; }
+static void conv(Tr *t, u8 to, bool un) { if (un && is_nat(t)) re32(t, false); conv64(t, to, un); if (PTR32 && t->sp) t->st[t->sp - 1].nat = 0; }
+static void conv_nat(Tr *t, bool un) { // conv.i, conv.u
+    if (!PTR32) { conv64(t, S_I8, un); return; } if (!t->sp) { pop(t); return; }
+    const Ent *e = &t->st[t->sp - 1]; if (is_nat(t)) return;
+    if (e->k == E_ADDR || e->v == V_REF) { conv64(t, S_I8, un); t->st[t->sp - 1].nat = 1; return; } // địa chỉ: luôn dưới 2 GB
+    conv64(t, S_I8, un); if (t->fail) return; if (!(t->n && t->code[t->n - 1].h == OP_SX48 && t->st[t->sp - 1].ins == (i32)t->n - 1)) re32(t, true); t->st[t->sp - 1].nat = 1;
+}
+static void conv_ovf64(Tr *t, u8 to_et, bool un) { Ent a = pop(t); if (t->fail) return; if (a.v == V_F) as_v(t, &a, V_D); const i32 s = src(t, &a), d = pushv(t, to_et == ET_I8 || to_et == ET_U8 ? V_I8 : V_I4); emit(t, OP_CONVO, d, s, to_et | un << 8 | (a.v == V_D ? 2 : a.v == V_I4 ? 0 : 1) << 9, NULL); }
+static void conv_ovf(Tr *t, u8 to_et, bool un) { if (un && is_nat(t)) re32(t, false); conv_ovf64(t, to_et, un); }
+static void conv_ovf_nat(Tr *t, u8 to_et, bool un) { if (!PTR32) { conv_ovf64(t, to_et, un); return; } conv_ovf(t, to_et == ET_I8 ? ET_I4 : ET_U4, un); if (t->fail) return; Ent a = pop(t); as_v(t, &a, V_I8); push_raw(t, E_HOME, V_I8, NULL, 8)->nat = 1; }
+static void arith_ovf(Tr *t, int op) {
+    if (PTR32 && t->sp >= 2) { Ent *y = &t->st[t->sp - 1], *x = y - 1; if ((x->nat || y->nat) && (x->nat || x->v == V_I4) && (y->nat || y->v == V_I4)) { Ent b = pop(t), a = pop(t); const i32 q = src(t, &b), p = src(t, &a), d = pushv(t, V_I4); emit(t, op, d, p, q, NULL); Ent r = pop(t); as_v(t, &r, V_I8); push_raw(t, E_HOME, V_I8, NULL, 8)->nat = 1; return; } }
+    Ent b = pop(t), a = pop(t); if (t->fail) return; pair(t, &a, &b); const bool w = a.v != V_I4; const i32 y = src(t, &b), x = src(t, &a), d = pushv(t, w ? V_I8 : V_I4); emit(t, op + (w ? 6 : 0), d, x, y, NULL); }
 
 // ---- gọi phương thức ----
 static bool need_init(Class *c) { return c->has_cctor && dom_neutral(c) ? true : c->has_cctor && atomic_load_explicit(&c->init, memory_order_acquire) != 2; }
@@ -875,9 +904,9 @@ static __attribute__((noinline)) bool translate_body(Tr *t, Ctx *cx, Body *body)
         case 0x5f: binary(t, B_AND); break; case 0x60: binary(t, B_OR); break; case 0x61: binary(t, B_XOR); break; case 0x62: binary(t, B_SHL); break; case 0x63: binary(t, B_SHR); break; case 0x64: binary(t, B_SHRU); break;
         case 0x65: unary(t, true); break; case 0x66: unary(t, false); break;
         case 0x67: conv(t, S_I1, false); break; case 0x68: conv(t, S_I2, false); break; case 0x69: conv(t, S_I4, false); break; case 0x6a: conv(t, S_I8, false); break; case 0x6b: conv(t, S_R4, false); break; case 0x6c: conv(t, S_R8, false); break; case 0x6d: conv(t, S_U4, false); break; case 0x6e: conv(t, S_I8, true); break;
-        case 0x76: conv(t, S_R8, true); break; case 0xd1: conv(t, S_U2, false); break; case 0xd2: conv(t, S_U1, false); break; case 0xd3: conv(t, S_I8, false); break; case 0xe0: conv(t, S_I8, true); break;
-        case 0x82: conv_ovf(t, ET_I1, true); break; case 0x83: conv_ovf(t, ET_I2, true); break; case 0x84: conv_ovf(t, ET_I4, true); break; case 0x85: conv_ovf(t, ET_I8, true); break; case 0x86: conv_ovf(t, ET_U1, true); break; case 0x87: conv_ovf(t, ET_U2, true); break; case 0x88: conv_ovf(t, ET_U4, true); break; case 0x89: conv_ovf(t, ET_U8, true); break; case 0x8a: conv_ovf(t, ET_I8, true); break; case 0x8b: conv_ovf(t, ET_U8, true); break;
-        case 0xb3: conv_ovf(t, ET_I1, false); break; case 0xb4: conv_ovf(t, ET_U1, false); break; case 0xb5: conv_ovf(t, ET_I2, false); break; case 0xb6: conv_ovf(t, ET_U2, false); break; case 0xb7: conv_ovf(t, ET_I4, false); break; case 0xb8: conv_ovf(t, ET_U4, false); break; case 0xb9: conv_ovf(t, ET_I8, false); break; case 0xba: conv_ovf(t, ET_U8, false); break; case 0xd4: conv_ovf(t, ET_I8, false); break; case 0xd5: conv_ovf(t, ET_U8, false); break;
+        case 0x76: conv(t, S_R8, true); break; case 0xd1: conv(t, S_U2, false); break; case 0xd2: conv(t, S_U1, false); break; case 0xd3: conv_nat(t, false); break; case 0xe0: conv_nat(t, true); break;
+        case 0x82: conv_ovf(t, ET_I1, true); break; case 0x83: conv_ovf(t, ET_I2, true); break; case 0x84: conv_ovf(t, ET_I4, true); break; case 0x85: conv_ovf(t, ET_I8, true); break; case 0x86: conv_ovf(t, ET_U1, true); break; case 0x87: conv_ovf(t, ET_U2, true); break; case 0x88: conv_ovf(t, ET_U4, true); break; case 0x89: conv_ovf(t, ET_U8, true); break; case 0x8a: conv_ovf_nat(t, ET_I8, true); break; case 0x8b: conv_ovf_nat(t, ET_U8, true); break;
+        case 0xb3: conv_ovf(t, ET_I1, false); break; case 0xb4: conv_ovf(t, ET_U1, false); break; case 0xb5: conv_ovf(t, ET_I2, false); break; case 0xb6: conv_ovf(t, ET_U2, false); break; case 0xb7: conv_ovf(t, ET_I4, false); break; case 0xb8: conv_ovf(t, ET_U4, false); break; case 0xb9: conv_ovf(t, ET_I8, false); break; case 0xba: conv_ovf(t, ET_U8, false); break; case 0xd4: conv_ovf_nat(t, ET_I8, false); break; case 0xd5: conv_ovf_nat(t, ET_U8, false); break;
         case 0xd6: arith_ovf(t, OP_ADDO4); break; case 0xd7: arith_ovf(t, OP_ADDOU4); break; case 0xd8: arith_ovf(t, OP_MULO4); break; case 0xd9: arith_ovf(t, OP_MULOU4); break; case 0xda: arith_ovf(t, OP_SUBO4); break; case 0xdb: arith_ovf(t, OP_SUBOU4); break;
         case 0x70: { Class *c = cls_token(cx->im, R32(p + 1), &cx->g); if (!c) { t->fail = true; return false; } Ent s = pop(t), d = pop(t); cls_layout(c); load_mem(t, c, &s, 0); Ent v = pop(t); if (v.k == E_HOME) { v.home = t->max; t->max += slot_size(c); if ((u32)v.ins == t->n - 1) t->code[v.ins].d = v.home; v.k = E_SLOT; v.off = v.home; } store_mem(t, c, &d, 0, &v); break; } // cpobj
         case 0x71: { Class *c = cls_token(cx->im, R32(p + 1), &cx->g); if (!c || bad(t)) { t->fail = true; return false; } Ent a = pop(t); load_mem(t, c, &a, 0); if (vol) { home(t, &t->st[t->sp - 1]); fence(t); vol = false; } break; } // ldobj

@@ -110,7 +110,7 @@ static Cold *cold; static u32 ncold, ccold; typedef struct { u32 *site; u32 to; 
 static u32 *fc, nfc; // các FINCALL của phương thức
 static u32 nop_of(u32 h) { static u32 *map; static u32 lo, n; if (!map) { u32 hi = 0; lo = ~0u; for (int i = 0; i < OP_COUNT; i++) { if ((i32)op_table[i] < (i32)lo || lo == ~0u) lo = op_table[i]; } for (int i = 0; i < OP_COUNT; i++) if (op_table[i] - lo > hi) hi = op_table[i] - lo; n = hi + 1; map = malloc(n * 4); memset(map, 0xff, n * 4); for (int i = OP_COUNT; i--;) map[op_table[i] - lo] = (u32)i; } return h - lo < n ? map[h - lo] : ~0u; }
 
-static bool is_md(const Method *m) { return m->wrap >= 10 && m->wrap <= 12 && m->cls->kind == K_MDARRAY && m->cls->rank <= 4 && m->cls->rank >= 1 && !(m->cls->elem->st == S_VT && (m->cls->elem->vsize > VMAX || !m->cls->elem->vsize)) && !(m->wrap == 11 && m->cls->elem->st == S_REF); }
+static bool is_md(const Method *m) { return m->wrap >= 10 && m->wrap <= 12 && m->cls->kind == K_MDARRAY && m->cls->rank <= 4 && m->cls->rank >= 1 && !(m->cls->elem->st == S_VT && (m->cls->elem->vsize > VMAX || !m->cls->elem->vsize)) && m->cls->elem->st != S_IP && !(m->wrap == 11 && m->cls->elem->st == S_REF); }
 #define ACC(o, kk) s->a[s->n++] = (Acc){ (o), 0, (kk) }
 #define RNG(o, nn, kk) s->a[s->n++] = (Acc){ (o), (nn), (kk) }
 static void scan(const Ins *q, u32 op, Scan *s) {
@@ -153,6 +153,7 @@ static void scan(const Ins *q, u32 op, Scan *s) {
     case OP_LDS_I1: case OP_LDS_U1: case OP_LDS_I2: case OP_LDS_U2: ACC(d, AW | AG); return;
     case OP_LDS4: case OP_LDS8: ACC(d, AW); return;
     case OP_LDSV: RNG(d, (u32)b, AW); if ((u32)b > VMAX) s->x = X_CCALL; return;
+    case OP_LDIP: ACC(a, AR | AG); ACC(d, AW | AG); return; case OP_LDSIP: ACC(d, AW | AG); return; case OP_LDEIP: ACC(a, AR | AG); ACC(b, AR | AG); ACC(d, AW | AG); return;
     case OP_STS1: case OP_STS2: ACC(a, AR | AG); return;
     case OP_STS4: case OP_STS8: ACC(a, AR); return;
     case OP_STSV: RNG(a, (u32)b, AR); if ((u32)b > VMAX) s->x = X_CCALL; return;
@@ -373,6 +374,9 @@ static void emit_one(u32 k, const Scan *sc) {
     case OP_IDX8: { const int x = useg(8, a, 0); movi(1, 0x7fffffff); r3(0xeb00001f, 0, x, 1); const int r = defg(4, d, 2); w(0x5a9f0000u | (u32)LS << 12 | (u32)x << 5 | (u32)r); fing(4, d, r); return; } // csinv r, x, wzr, ls
     case OP_LD_I1: case OP_LD_U1: case OP_LD_I2: case OP_LD_U2: { const int x = useg(8, a, 0); rawptr(x); const int r = defg(4, d, 2); mem(op == OP_LD_I1 ? 4 : op == OP_LD_U1 ? 5 : op == OP_LD_I2 ? 6 : 7, true, r, x, b); fing(4, d, r); return; }
     case OP_LD4: { const int x = useg(8, a, 0); rawptr(x); LDX(2, 3, 4, x, b); return; } case OP_LD8: { const int x = useg(8, a, 0); rawptr(x); LDX(0, 1, 8, x, b); return; }
+    case OP_LDIP: case OP_LDSIP: case OP_LDEIP: { // con trỏ 4 byte của chương trình 32 bit: ldr w, rồi sxtw
+        int r; if (op == OP_LDSIP) { movp(1, q->p); r = defg(8, d, 2); mem(2, true, r, 1, 0); } else if (op == OP_LDIP) { const int x = useg(8, a, 0); rawptr(x); r = defg(8, d, 2); mem(2, true, r, x, b); } else { const int x = useg(8, a, 0), y = useg(4, b, 1); elem_addr_check(x, y); addi(8, 4, x, ARR_DATA); r = defg(8, d, 2); memx(2, true, r, 4, y, false); }
+        w(0x93407c00u | (u32)r << 5 | (u32)r); fing(8, d, r); return; }
     case OP_LDLEN: case OP_STRLEN: { const int x = useg(8, a, 0); raw(cb(8, false, x)); const int r = defg(4, d, 2); mem(2, true, r, x, 16); fing(4, d, r); return; }
     case OP_LD16: case OP_LDV: { int x = useg(8, a, 0); rawptr(x); if (sc->x == X_CCALL) { addi(8, 1, x, b); sync_all(); lda(0, d); movi(2, q->u); ccall(memmove); return; } if (x != 0) { mov(8, 0, x); x = 0; } copy_out(x, b, d, op == OP_LD16 ? 16 : (u32)q->u, true); return; }
     case OP_ST1: case OP_ST2: { const int x = useg(8, a, 0), y = useg(4, b, 1); rawptr(x); mem(op == OP_ST1 ? 5 : 7, false, y, x, d); return; }

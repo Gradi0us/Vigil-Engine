@@ -1043,14 +1043,14 @@ static u32 check_header(const u8 *f, u64 len, u32 *pe) {
 }
 // DLL .NET "AnyCPU" ghi trên đĩa là PE32 nhưng chỉ chứa IL. Bộ nạp x64 của Windows vẫn nhận: nó đổi header sang PE32+ và không chạy điểm vào,
 // không nối mscoree. CoreCLR nạp mọi assembly theo cách này. Trả về bản đã đổi (malloc), NULL nếu tệp không thuộc loại đó.
-static u8 *il_image(int fd, u64 *len) {
+static u8 *il_image(int fd, u64 *len, bool exe) { // exe: EXE đánh dấu "ưu tiên 32 bit" thì chạy thành tiến trình 32 bit như trên Windows x64
     u8 h[0x400]; u32 at, n, grow = 0x200;
     if (*len < sizeof h || *len > 1u << 30 || pread(fd, h, sizeof h, 0) != (ssize_t)sizeof h || rd16(h) != 0x5a4d || (at = rd32(h + 0x3c)) > sizeof h - 0x1f8) return NULL;
     const u8 *nt = h + at, *o = nt + 24; u32 rva = rd32(o + 96 + 8 * 14), off = 0;
     if (rd32(nt) != 0x4550 || rd16(nt + 4) != 0x14c || rd16(nt + 20) != 224 || rd16(o) != 0x10b || rd32(o + 92) != 16 || !rva || (n = rd16(nt + 6)) > 16 || at + 248 + 40 * n > sizeof h) return NULL;
     for (u32 k = 0; k < n; k++) { const u8 *s = o + 224 + 40 * k; if (rva - rd32(s + 12) < rd32(s + 16)) off = rva - rd32(s + 12) + rd32(s + 20); }
     u8 cor[24];
-    if (!off || pread(fd, cor, 24, off) != 24 || (rd32(cor + 16) & 0x20003) == 3 || !(rd32(cor + 16) & 1)) return NULL; // ILONLY, và không đòi 32 bit
+    if (!off || pread(fd, cor, 24, off) != 24 || (rd32(cor + 16) & 0x20003) == 3 || (exe && (rd32(cor + 16) & 0x20002) == 0x20002) || !(rd32(cor + 16) & 1)) return NULL; // ILONLY, và không đòi 32 bit
     if (rd32(o + 60) > *len || grow + rd32(o + 60) < at + 264 + 40 * n) return NULL; // cỡ header do tệp khai: phải chứa đủ bảng section và nằm trong tệp
     u8 *b = malloc(*len + grow); // chừa chỗ cho header dài thêm: mọi phần dữ liệu lùi lại
     if (!b || pread(fd, b + grow, *len, 0) != (ssize_t)*len) { free(b); return NULL; }
@@ -1078,7 +1078,7 @@ static Image *map_image(const char *host, const u8 *mem, u32 mem_size, u32 *err,
     if (!mem && (fd < 0 || fstat(fd, &st))) { if (fd >= 0) close(fd); return NULL; }
     u64 len = mem ? mem_size : (u64)st.st_size;
     PeInput input;
-    u8 *il = mem || WOW_ON || data ? NULL : il_image(fd, &len);
+    u8 *il = mem || WOW_ON || data ? NULL : il_image(fd, &len, false);
     *err = pe_in_begin(&input, il ? -1 : fd, il ? il : mem, len, data ? 2 : 0);
     bool pe32 = data && *err == 193 && !(*err = pe_in_begin(&input, fd, mem, len, 3));
     if (*err) { if (fd >= 0) close(fd); free(il); return NULL; }
@@ -2416,7 +2416,7 @@ void pe_start(const char *host_exe, bool check_only) {
     index_tables();
     peb_init();
     bool net64 = false; // EXE .NET "AnyCPU": bộ chạy .NET viết riêng chạy nó thành tiến trình 64 bit như Windows x64; đường Wine Mono vẫn dùng bản 32 bit
-    if (host_exe && getenv("VIGIL_CLR") && !strcmp(getenv("VIGIL_CLR"), "native")) { const int fd = open(host_exe, O_RDONLY | O_CLOEXEC); struct stat st; if (fd >= 0) { if (!fstat(fd, &st)) { u64 len = (u64)st.st_size; u8 *il = il_image(fd, &len); net64 = il != NULL; free(il); } close(fd); } }
+    if (host_exe && getenv("VIGIL_CLR") && !strcmp(getenv("VIGIL_CLR"), "native")) { const int fd = open(host_exe, O_RDONLY | O_CLOEXEC); struct stat st; if (fd >= 0) { if (!fstat(fd, &st)) { u64 len = (u64)st.st_size; u8 *il = il_image(fd, &len, true); net64 = il != NULL; free(il); } close(fd); } }
     if (host_exe && wow_load && !net64) {
         Image *w = calloc(1, sizeof *w); u32 ss = 0;
         if (w && wow_load(host_exe, &w->m, &ss)) { w->exe = true; w->subsystem = ss; main_module = &w->m; if (check_only) exit(0); self = thread_new(1 << 20); if (!self) die("không cấp được luồng chính"); return; }

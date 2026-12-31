@@ -123,7 +123,7 @@ static __attribute__((noinline)) void md_op(ClrThread *t, Method *m, u8 *a, u8 *
     if (m->wrap >= 20) { extern void dlg_begin(ClrThread *, Method *, u8 *, u8 *), dlg_end(ClrThread *, Method *, u8 *, u8 *); (m->wrap == 20 ? dlg_begin : dlg_end)(t, m, a, r); return; }
     Class *e = m->cls->elem;
     switch (m->wrap) {
-    case 10: { u8 *p = md_elem(t, m, a); switch (e->st) { case S_I1: *(i32 *)r = *(i8 *)p; break; case S_U1: *(i32 *)r = *p; break; case S_I2: *(i32 *)r = *(i16 *)p; break; case S_U2: *(i32 *)r = *(u16 *)p; break; case S_I4: case S_U4: case S_R4: *(i32 *)r = *(i32 *)p; break; case S_VT: memcpy(r, p, e->vsize); break; default: *(u64 *)r = *(u64 *)p; } break; }
+    case 10: { u8 *p = md_elem(t, m, a); switch (e->st) { case S_I1: *(i32 *)r = *(i8 *)p; break; case S_U1: *(i32 *)r = *p; break; case S_I2: *(i32 *)r = *(i16 *)p; break; case S_U2: *(i32 *)r = *(u16 *)p; break; case S_I4: case S_U4: case S_R4: *(i32 *)r = *(i32 *)p; break; case S_IP: *(i64 *)r = *(i32 *)p; break; case S_VT: memcpy(r, p, e->vsize); break; default: *(u64 *)r = *(u64 *)p; } break; }
     case 11: { u8 *p = md_elem(t, m, a), *v = a + 8 + 8 * m->cls->rank; if (e->st == S_REF) { Object *o = *(Object **)v; Class *re = (*(Array **)a)->o.cls->elem; if (o && !cls_isinst(o->cls, re)) throw_atm(t); } memcpy(p, v, e->vsize); break; }
     case 12: { u8 *p = md_elem(t, m, a); *(u8 **)r = p; break; }
     default: clr_unsupported("gọi thẳng ctor của mảng");
@@ -240,7 +240,7 @@ void clr_interp(ClrThread *t, Frame *unused) {
     OP(CKFIN): { const double v = S(double, ip->a); if (!isfinite(v)) { SAVE; clr_throw_new(t, "System", "ArithmeticException", NULL); } S(double, ip->d) = v; NEXT; }
 #define BASE(v) u8 *const v = S(u8 *, ip->a); if (unlikely((u64)v < 65536)) goto nre; /* 64 KB đầu không bao giờ có dữ liệu: p->trường với p rỗng cũng là NullReferenceException */
 #define LD(n, T, D) OP(n): { BASE(p) S(D, ip->d) = *(T *)(p + ip->b); NEXT; }
-    LD(LD_I1, i8, i32) LD(LD_U1, u8, i32) LD(LD_I2, i16, i32) LD(LD_U2, u16, i32) LD(LD4, u32, u32) LD(LD8, u64, u64)
+    LD(LD_I1, i8, i32) LD(LD_U1, u8, i32) LD(LD_I2, i16, i32) LD(LD_U2, u16, i32) LD(LD4, u32, u32) LD(LD8, u64, u64) LD(LDIP, i32, i64)
     OP(LD16): { BASE(p) const u64 x = *(u64 *)(p + ip->b), y = *(u64 *)(p + ip->b + 8); S(u64, ip->d) = x; S(u64, ip->d + 8) = y; NEXT; }
     OP(LDV): { BASE(p) memmove(fp + ip->d, p + ip->b, ip->u); NEXT; }
 #define ST(n, T) OP(n): { BASE(p) *(T *)(p + ip->d) = S(T, ip->b); NEXT; }
@@ -250,14 +250,14 @@ void clr_interp(ClrThread *t, Frame *unused) {
     OP(STV): { BASE(p) memmove(p + ip->d, fp + ip->b, ip->u); NEXT; }
     OP(LDFLDA): { BASE(p) S(u8 *, ip->d) = p + ip->b; NEXT; }
 #define LDS(n, T, D) OP(n): S(D, ip->d) = *(T *)ip->p; NEXT;
-    LDS(LDS_I1, i8, i32) LDS(LDS_U1, u8, i32) LDS(LDS_I2, i16, i32) LDS(LDS_U2, u16, i32) LDS(LDS4, u32, u32) LDS(LDS8, u64, u64) OP(LDSV): memcpy(fp + ip->d, ip->p, (u32)ip->b); NEXT;
+    LDS(LDS_I1, i8, i32) LDS(LDS_U1, u8, i32) LDS(LDS_I2, i16, i32) LDS(LDS_U2, u16, i32) LDS(LDS4, u32, u32) LDS(LDS8, u64, u64) LDS(LDSIP, i32, i64) OP(LDSV): memcpy(fp + ip->d, ip->p, (u32)ip->b); NEXT;
 #define STS(n, T) OP(n): *(T *)ip->p = S(T, ip->a); NEXT;
     STS(STS1, u8) STS(STS2, u16) STS(STS4, u32) OP(STS8): __atomic_store_n((u64 *)ip->p, S(u64, ip->a), __ATOMIC_RELEASE); NEXT; OP(STSV): memcpy(ip->p, fp + ip->a, (u32)ip->b); NEXT;
     OP(TLSADDR): SAVE; S(void *, ip->d) = static_addr(t, ip->p); NEXT;
     OP(LDLEN): OP(STRLEN): { BASE(p) S(i32, ip->d) = *(i32 *)(p + 16); NEXT; }
 #define ELEM const u32 k = S(u32, ip->b); BASE(q) Array *const r = (Array *)q; if (unlikely(k >= (u32)r->len)) goto oor;
 #define LDE(n, T, D) OP(n): { ELEM S(D, ip->d) = ((T *)r->data)[k]; NEXT; }
-    LDE(LDE_I1, i8, i32) LDE(LDE_U1, u8, i32) LDE(LDE_I2, i16, i32) LDE(LDE_U2, u16, i32) LDE(LDE4, u32, u32) LDE(LDE8, u64, u64)
+    LDE(LDE_I1, i8, i32) LDE(LDE_U1, u8, i32) LDE(LDE_I2, i16, i32) LDE(LDE_U2, u16, i32) LDE(LDE4, u32, u32) LDE(LDE8, u64, u64) LDE(LDEIP, i32, i64)
     OP(LDEV): { ELEM memcpy(fp + ip->d, r->data + k * ip->u, ip->u); NEXT; }
     OP(LDELEMA): { ELEM S(u8 *, ip->d) = r->data + k * ip->u; NEXT; }
     OP(LDELEMAC): { ELEM if (unlikely(r->o.cls != ip->p)) { if (r->o.cls->elem != ((Class *)ip->p)->elem) { SAVE; throw_atm(t); } } S(u8 *, ip->d) = r->data + 8 * (u64)k; NEXT; }
@@ -294,7 +294,7 @@ void clr_interp(ClrThread *t, Frame *unused) {
     OP(DLGNEXT): ip = fr->m->ins; GO;
     OP(ICBODY): { Method *const m = fr->m; u8 *const r = fp + m->argsize; SAVE; if (m->wrap >= 10) md_op(t, m, fp, r); else m->icall(t, fp, r);
         const u32 rs = m->rsize; const u8 st = m->ret->st; fr--; t->fr = fr; ip = fr->ip; fp = fr->fp;
-        if (rs == 8) { if (st < S_I4) S(i32, ip->d) = st == S_I1 ? *(i8 *)r : st == S_U1 ? *r : st == S_I2 ? *(i16 *)r : *(u16 *)r; else S(u64, ip->d) = *(u64 *)r; } else if (rs) memmove(fp + ip->d, r, rs); NEXT; }
+        if (rs == 8) { if (st == S_IP) S(i64, ip->d) = *(i32 *)r; else if (st < S_I4) S(i32, ip->d) = st == S_I1 ? *(i8 *)r : st == S_U1 ? *r : st == S_I2 ? *(i16 *)r : *(u16 *)r; else S(u64, ip->d) = *(u64 *)r; } else if (rs) memmove(fp + ip->d, r, rs); NEXT; }
     OP(RET): fr--; t->fr = fr; ip = fr->ip; fp = fr->fp; NEXT;
     OP(RET8): { const u64 v = S(u64, ip->a); fr--; t->fr = fr; ip = fr->ip; fp = fr->fp; S(u64, ip->d) = v; NEXT; }
     OP(RETV): { u8 *const v = fp + ip->a; const u32 n = (u32)ip->b; fr--; t->fr = fr; ip = fr->ip; fp = fr->fp; memmove(fp + ip->d, v, n); NEXT; }
@@ -434,7 +434,7 @@ static __attribute__((noinline)) Object *invoke(ClrThread *t, Method *m, const u
         if (m->zsize) memset(base + m->zoff, 0, m->zsize);
     } else { act_restore(t, &k); if (k.exc) { t->act = k.prev; t->fr = was; return k.exc; } }
     clr_interp(t, f);
-    if (ret && m->rsize) { const u8 st = m->ret->st; if (st < S_I4) *(i32 *)ret = st == S_I1 ? *(i8 *)base : st == S_U1 ? *base : st == S_I2 ? *(i16 *)base : *(u16 *)base; else memcpy(ret, base, m->rsize); }
+    if (ret && m->rsize) { const u8 st = m->ret->st; if (st == S_IP) *(i64 *)ret = *(i32 *)base; else if (st < S_I4) *(i32 *)ret = st == S_I1 ? *(i8 *)base : st == S_U1 ? *base : st == S_I2 ? *(i16 *)base : *(u16 *)base; else memcpy(ret, base, m->rsize); }
     t->act = k.prev; t->fr = was;
     return NULL;
 }
@@ -480,7 +480,7 @@ _Noreturn void unwind_resume(ClrThread *t, u64 *s) {
 static void trace_put(ClrThread *t, Object *exc, Method *m, u32 il) {
     if (m->cls->is_dlg) return; // Invoke của delegate không có mặt trong vết của Windows
     Array *a = FLD(exc, K.x_trace, Array *); if (a && a->o.cls->kind != K_SZARRAY) return;
-    static Class *ac; if (!ac) ac = cls_array(K.i);
+    static Class *ac; if (!ac) ac = cls_array(PTR32 ? K.i8 : K.i);
     i32 n = 0; if (a) { while (n < a->len && ARR(a, u64)[n]) n += 2; }
     if (!a || n + 2 > a->len) { if (n > 4000) return; t->unw_exc = exc; Array *b = arr_new(t, ac, n ? n * 2 : 16); if (a) memcpy(b->data, a->data, (size_t)n * 8); a = b; FLD(exc, K.x_trace, Array *) = a; }
     ARR(a, u64)[n + 1] = il; ARR(a, u64)[n] = (u64)m;

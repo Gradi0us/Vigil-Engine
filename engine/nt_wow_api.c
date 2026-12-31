@@ -624,7 +624,9 @@ S(WindowsCreateStringReference) {
     *PTR(u32, a[3]) = n ? a[2] : 0;
     RET(0);
 }
+extern bool clr_door32(Cpu *c, u32 *a, u64 *out); // clr_native.c
 const WowSpecial wow_specials[] = {
+    { "vigil_clr_delegate", 0, clr_door32 },
 #define A(n, b) { #n, b, s_##n },
     A(RegisterWaitForSingleObject,24) A(WindowsCreateStringReference,16) A(CallWindowProcA,20) A(CallWindowProcW,20)
     { "__p__acmdln", -1, s_p_acmdln }, { "__p__wcmdln", -1, s_p_wcmdln }, { "__p__pgmptr", -1, s_p_pgmptr }, { "__p__wpgmptr", -1, s_p_wpgmptr }, { "__p___argc", -1, s_p_argc }, { "__p___argv", -1, s_p_argv }, { "__p___wargv", -1, s_p_wargv },

@@ -70,7 +70,7 @@ u32 sa_vt(Class *e) { // kiểu phần tử mặc định của mảng .NET
 static u8 *sa_elem(const Sa *s, u32 rank, const u32 *ix) { u64 at = 0, step = 1; for (u32 i = 0; i < rank; i++) { at += ix[i] * step; step *= s->b[rank - 1 - i].n; } return s->data + at * s->size; }
 static bool next_ix(u32 *ix, const u32 *len, u32 rank) { for (u32 i = rank; i--;) { if (++ix[i] < len[i]) return true; ix[i] = 0; } return false; } // thứ tự của mảng .NET: chiều cuối chạy nhanh nhất
 u64 sa_from(ClrThread *t, Array *a, u32 vt) { // SAFEARRAY mới; vt 0: theo kiểu của mảng
-    if (!a) return 0; Array *volatile keep = a; Class *e = a->o.cls->elem; cls_layout(e); if (!vt) vt = sa_vt(e); const u32 rank = a->bounds ? a->o.cls->rank : 1; Bound b[32]; u32 len[32], ix[32] = { 0 };
+    if (!a) return 0; if (PTR32) clr_unsupported("SAFEARRAY ở chương trình .NET 32 bit"); Array *volatile keep = a; Class *e = a->o.cls->elem; cls_layout(e); if (!vt) vt = sa_vt(e); const u32 rank = a->bounds ? a->o.cls->rank : 1; Bound b[32]; u32 len[32], ix[32] = { 0 };
     for (u32 i = 0; i < rank; i++) { len[i] = b[i].n = (u32)(a->bounds ? a->bounds[i] : a->len); b[i].low = a->bounds ? a->bounds[rank + i] : 0; }
     Sa *s = (Sa *)WIN("oleaut32", SafeArrayCreate, vt, rank, (u64)b); if (!s) { if (!vt_size(vt)) sa_bad(t); clr_throw_new(t, "System", "OutOfMemoryException", NULL); }
     const u32 z = vt_size(vt); if (a->len && rank == 1 && e->is_vt && e->vsize == z && vt_of(e) && vt != VT_BOOL && vt != VT_DATE && vt != VT_CY && (vt_of(e) == VT_R4 || vt_of(e) == VT_R8) == (vt == VT_R4 || vt == VT_R8)) { memcpy(s->data, a->data, (u64)a->len * z); return (u64)s; }
@@ -83,7 +83,7 @@ static void sa_read(ClrThread *t, const Sa *s, Array *volatile a, u32 vt) {
     do if (!elem_in(t, vt, sa_elem(s, rank, ix), e, a->data + k++ * e->vsize)) sa_bad(t); while (next_ix(ix, len, rank));
 }
 Array *sa_to(ClrThread *t, u64 p, Class *want, u32 vt) { // want: lớp mảng cần có, NULL hay object: theo SAFEARRAY. Không nhận quyền giữ p
-    const Sa *s = (const Sa *)p; if (!s) return NULL; vt = sa_type(t, s, vt); if (s->dims > 32 || !s->dims) sa_bad(t); if (vt == VT_RECORD) clr_unsupported("SAFEARRAY của VT_RECORD"); const bool typed = want && (want->kind == K_SZARRAY || want->kind == K_MDARRAY);
+    const Sa *s = (const Sa *)p; if (!s) return NULL; if (PTR32) clr_unsupported("SAFEARRAY ở chương trình .NET 32 bit"); vt = sa_type(t, s, vt); if (s->dims > 32 || !s->dims) sa_bad(t); if (vt == VT_RECORD) clr_unsupported("SAFEARRAY của VT_RECORD"); const bool typed = want && (want->kind == K_SZARRAY || want->kind == K_MDARRAY);
     Class *e = typed ? want->elem : vt_class(vt); if (!e) sa_bad(t); const u32 rank = s->dims; i32 len[32], lo[32]; bool zero = true; i64 total = 1; for (u32 i = 0; i < rank; i++) { const Bound *b = &s->b[rank - 1 - i]; len[i] = (i32)b->n; lo[i] = b->low; total *= b->n; if (b->low) zero = false; }
     if (typed && (want->kind == K_SZARRAY ? 1 : want->rank) != rank) clr_throw_new(t, IS, "SafeArrayRankMismatchException", "Mismatch has occurred between the runtime rank of the array and the rank recorded in metadata."); cls_ready(e);
     Array *volatile a; if (rank == 1 && (typed ? want->kind == K_SZARRAY : zero)) a = arr_new(t, cls_array(e), total); else { Class *c = cls_mdarray(e, (int)rank); cls_ready(c); a = arr_new_md(t, c, len, lo); } sa_read(t, s, a, vt); return a;
@@ -95,7 +95,14 @@ void sa_back(ClrThread *t, u64 p, Array *a0, u32 vt) { // [Out] mảng truyền 
 void sa_free(ClrThread *t, u64 p) { if (p) WIN("oleaut32", SafeArrayDestroy, p); }
 
 // ---- VARIANT ----
-void var_out(ClrThread *t, Object *o, u8 *n) {
+// Chương trình 32 bit: VARIANT 16 byte, con trỏ 4 byte nằm ở nửa thấp của ô 8 byte. SAFEARRAY và IDispatch gọi trễ chưa có ở bố cục đó.
+static void var_out64(ClrThread *t, Object *o, u8 *n); static Object *var_in64(ClrThread *t, const u8 *n);
+void var_out(ClrThread *t, Object *o, u8 *n) { if (!PTR32) { var_out64(t, o, n); return; } u64 v[3]; var_out64(t, o, (u8 *)v); memcpy(n, v, 16); }
+Object *var_in(ClrThread *t, const u8 *n) {
+    if (!PTR32) return var_in64(t, n); u64 v[3] = { 0 }; memcpy(v, n, 16); const u32 vt = *(u16 *)v, b = vt & 0xfff; const bool p = vt == VT_BSTR || vt == VT_UNKNOWN || vt == VT_DISPATCH || vt & (VT_ARRAY | VT_BYREF);
+    if (vt & VT_BYREF && (b == VT_BSTR || b == VT_UNKNOWN || b == VT_DISPATCH || vt & VT_ARRAY)) clr_unsupported("VARIANT kiểu %#x ở chương trình .NET 32 bit", vt); if (p) v[1] = (u32)v[1]; return var_in64(t, (u8 *)v);
+}
+static void var_out64(ClrThread *t, Object *o, u8 *n) {
     Var *v = (Var *)n; memset(v, 0, sizeof *v); if (!o) return; Object *volatile keep = o; Class *c = o->cls; u32 vt = vt_of(c); u8 *const val = (u8 *)&v->q;
     if (c == K.dbnull) { v->vt = VT_NULL; return; } if (c == K.missing) { v->vt = VT_ERROR; v->i4 = (i32)E_PARAMNOTFOUND; return; }
     if (c->kind == K_SZARRAY || c->kind == K_MDARRAY) { vt = sa_vt(c->elem); v->q = sa_from(t, (Array *)o, vt); v->vt = (u16)(vt | VT_ARRAY); return; }
@@ -105,7 +112,7 @@ void var_out(ClrThread *t, Object *o, u8 *n) {
     if (c->is_vt) clr_unsupported("struct %s trong VARIANT (VT_RECORD)", c->name);
     if (cls_is_com(c) ? com_has(t, o, disp_class()) : disp_ok(o)) { v->q = com_out(t, o, disp_class(), 0); v->vt = VT_DISPATCH; } else { v->q = com_out(t, o, K.object, 0); v->vt = VT_UNKNOWN; }
 }
-Object *var_in(ClrThread *t, const u8 *n) {
+static Object *var_in64(ClrThread *t, const u8 *n) {
     const Var *v = (const Var *)n; const u32 vt = v->vt; if (vt == VT_EMPTY) return NULL; if (vt == VT_NULL) { cls_ready(K.dbnull); return *(Object **)static_addr(t, cls_field(K.dbnull, "Value")); }
     if (vt & VT_BYREF) { if (!v->q) return NULL; const u32 b = vt & ~(u32)VT_BYREF; if (b == VT_VARIANT) return var_in(t, v->p); if (b & VT_ARRAY) return (Object *)sa_to(t, *(u64 *)v->p, NULL, b & 0xfff); Object *o = NULL; if (!elem_in(t, b, v->p, K.object, (u8 *)&o)) clr_unsupported("VARIANT kiểu %#x", vt); return o; }
     if (vt & VT_ARRAY) return (Object *)sa_to(t, v->q, NULL, vt & 0xfff); if (vt == VT_ERROR && (u32)v->i4 == E_PARAMNOTFOUND) { cls_ready(K.missing); return *(Object **)static_addr(t, cls_field(K.missing, "Value")); }
@@ -133,6 +140,7 @@ typedef struct { u16 code, r; u64 source, desc, help; u32 ctx; u64 pv, deferred;
 typedef struct { Var *v; i32 *named; u32 n, nn; } Params;
 enum { BF_INVOKE = 0x100, BF_GETPROP = 0x1000, BF_SETPROP = 0x2000, BF_PUT = 0x4000, BF_PUTREF = 0x8000, BF_NOWRAP = 0x02000000 };
 static Object *com_late(ClrThread *t, Object *volatile o, String *name, u32 bf, Array *volatile args, Array *mods, Array *names) {
+    if (PTR32) clr_unsupported("gọi trễ qua IDispatch ở chương trình .NET 32 bit");
     const u64 p = rcw_itf(t, o, disp_class()); if (!p) clr_throw_new(t, "System", "NotSupportedException", "The COM object does not support IDispatch, which late bound access requires."); static const u8 none[16];
     if (!(bf & (BF_INVOKE | BF_GETPROP | BF_SETPROP | BF_PUT | BF_PUTREF))) throw_argp(t, "bindingFlags", "Must specify property Set or Get or method call for a COM Object.");
     if (bf & (BF_INVOKE | BF_GETPROP) && bf & (BF_SETPROP | BF_PUT | BF_PUTREF)) throw_argp(t, "bindingFlags", bf & BF_INVOKE ? "Cannot specify Set property and Invoke a method." : "Cannot specify both Get and Set on a property.");
@@ -253,7 +261,7 @@ static u64 di_invoke(Cpu *c) { // (this, dispid, riid, lcid, cờ, DISPPARAMS, k
     else { if (res) var_out(t, rv, (u8 *)res); for (u32 i = 0; i < dp->n; i++) if (dp->v[i].vt & VT_BYREF && m && m->params[at[i]]->kind == K_BYREF) var_store(t, &dp->v[i], ARR(args, Object *)[at[i]]); }
     gc_leave(t); return hr;
 }
-void disp_table(u64 *v) { static u64 s[4]; if (!s[3]) { s[0] = native_stub("clr", "GetTypeInfoCount", di_count); s[1] = native_stub("clr", "GetTypeInfo", di_info); s[2] = native_stub("clr", "GetIDsOfNames", di_names); s[3] = native_stub("clr", "Invoke", di_invoke); } memcpy(v, s, sizeof s); } // bốn ô sau IUnknown
+void disp_table(u64 *v) { if (PTR32) return; static u64 s[4]; if (!s[3]) { s[0] = native_stub("clr", "GetTypeInfoCount", di_count); s[1] = native_stub("clr", "GetTypeInfo", di_info); s[2] = native_stub("clr", "GetIDsOfNames", di_names); s[3] = native_stub("clr", "Invoke", di_invoke); } memcpy(v, s, sizeof s); } // bốn ô sau IUnknown
 _Noreturn void no_disp(ClrThread *t) { clr_throw_new(t, "System", "InvalidCastException", "Specified cast is not valid."); }
 IC(cm_disp) { // không AddRef: Marshal.GetIDispatchForObject tự làm
     Object *volatile o = A(Object *, 0); if (!o) throw_argnull(t, "o"); if (cls_is_com(o->cls) ? !com_has(t, o, disp_class()) : !disp_ok(o)) no_disp(t); const u64 p = com_out(t, o, disp_class(), 0); com_release(t, p); RET(u64, p); __asm__ volatile("" : : "r"(o)); }

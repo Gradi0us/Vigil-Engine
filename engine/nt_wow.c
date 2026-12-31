@@ -1421,3 +1421,14 @@ u64 wow_call(Cpu *c, u64 fn, int n, const u64 *a) {
     if (sig) switch (sig[1]) { case 'q': return out; case 'i': return (u32)out; case 'p': return wow_ptr64((u32)out); case 'I': return wow_obj64((u32)out, (u32)(digit(sig[2]) * 62 + digit(sig[3]))); }
     return (u64)(i64)(i32)out; // LRESULT có dấu
 }
+u64 wow_call_words(Cpu *c, u32 fn, int n, const u32 *v, bool thisc, double *st0) {
+    if (!c->fs) wow_thread(c);
+    CallFrame f; f.prev = self->frames; f.rsp = c->r[RSP]; u64 r[16]; const u64 rip = c->rip; const u32 in_api = atomic_load_explicit(&c->in_api, memory_order_relaxed), ftop = c->ftop, ftag = c->ftag; memcpy(r, c->r, sizeof r);
+    if (thisc && n) { c->r[RCX] = *v++; n--; }
+    u32 sp = ((u32)(c->r[RSP] - 32) - 4 * (u32)n) & ~15u; for (int k = 0; k < n; k++) ((u32 *)(u64)sp)[k] = v[k];
+    sp -= 4; *(u32 *)(u64)sp = stubs32 + RETURN_STUB * STUB32;
+    c->r[RSP] = sp; c->rip = fn; c->r[RBP] = (u32)c->r[RBP]; c->df = 0; self->frames = &f; frame_run(&f.jb, c); self->frames = f.prev;
+    const u64 out = (u32)c->r[RAX] | c->r[RDX] << 32; if (st0) *st0 = (double)c->st[c->ftop & 7];
+    memcpy(c->r, r, sizeof r); c->rip = rip; c->ftop = ftop; c->ftag = ftag; c->native++; atomic_store_explicit(&c->in_api, in_api, memory_order_release);
+    return out;
+}

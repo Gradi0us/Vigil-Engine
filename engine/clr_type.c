@@ -18,6 +18,7 @@ void *perm(size_t n) {
     pthread_mutex_unlock(&lk);
     return p;
 }
+const void *low_of(const void *p, size_t n) { return !PTR32 || !((u64)p >> 31) ? p : memcpy(perm(n), p, n); }
 char *perm_str(const char *s) { const size_t n = strlen(s) + 1; return memcpy(perm(n), s, n); }
 
 // ---- lỗi nạp kiểu: ghi lại, nơi gọi ném khi không còn giữ khoá ----
@@ -52,9 +53,9 @@ static u8 st_of(u8 et) {
     static const u8 st[0x20] = { [ET_VOID] = S_VOID, [ET_BOOLEAN] = S_U1, [ET_CHAR] = S_U2, [ET_I1] = S_I1, [ET_U1] = S_U1, [ET_I2] = S_I2, [ET_U2] = S_U2, [ET_I4] = S_I4, [ET_U4] = S_U4, [ET_I8] = S_I8, [ET_U8] = S_I8,
         [ET_R4] = S_R4, [ET_R8] = S_R8, [ET_STRING] = S_REF, [ET_PTR] = S_I8, [ET_BYREF] = S_I8, [ET_VALUETYPE] = S_VT, [ET_CLASS] = S_REF, [ET_VAR] = S_REF, [ET_ARRAY] = S_REF, [ET_TYPEDBYREF] = S_VT,
         [ET_I] = S_I8, [ET_U] = S_I8, [ET_FNPTR] = S_I8, [ET_OBJECT] = S_REF, [ET_SZARRAY] = S_REF, [ET_MVAR] = S_REF };
-    return st[et];
+    return PTR32 && (et == ET_I || et == ET_U || et == ET_PTR || et == ET_FNPTR) ? S_IP : st[et];
 }
-static const u8 st_size[] = { [S_I1] = 1, [S_U1] = 1, [S_I2] = 2, [S_U2] = 2, [S_I4] = 4, [S_U4] = 4, [S_I8] = 8, [S_R4] = 4, [S_R8] = 8, [S_REF] = 8, [S_VT] = 0, [S_VOID] = 0 };
+static const u8 st_size[] = { [S_I1] = 1, [S_U1] = 1, [S_I2] = 2, [S_U2] = 2, [S_IP] = 4, [S_I4] = 4, [S_U4] = 4, [S_I8] = 8, [S_R4] = 4, [S_R8] = 8, [S_REF] = 8, [S_VT] = 0, [S_VOID] = 0 };
 
 void cls_reparent(Class *c, Class *p); void cls_reparent(Class *c, Class *p) { // TypeBuilder.SetParent sau khi vỏ đã dựng
     c->parent = p; c->is_vt = c->is_enum = c->is_dlg = 0; c->et = ET_CLASS;
@@ -195,7 +196,7 @@ Class *cls_mdarray(Class *e, int rank) {
 static Class *derived(Class *e, Class **slot, int kind, u8 et, const char *name) {
     LOCKED(); Class *c = *slot;
     if (!c) {
-        c = cls_new(kind); c->et = et; c->st = S_I8; c->elem = e; c->im = e->im; c->name = name; c->ns = e->ns; c->is_open = e->is_open; c->vsize = 8; c->align = 8; c->size = 24; c->init = 2; c->lv_layout = 2;
+        c = cls_new(kind); c->et = et; c->st = PTR32 && et == ET_PTR ? S_IP : S_I8; c->elem = e; c->im = e->im; c->name = name; c->ns = e->ns; c->is_open = e->is_open; c->vsize = c->align = c->st == S_IP ? 4 : 8; c->size = 24; c->init = 2; c->lv_layout = 2;
         set_supers(c); *slot = c;
     }
     UNLOCK(); return c;
@@ -316,7 +317,7 @@ Class *cls_sig(Image *im, const u8 **p, const GCtx *g) {
         }
         case ET_FNPTR: {
             const u8 *at = *p; skip_sig(im, p); static Class *fn;
-            LOCKED(); if (!fn) { fn = cls_new(K_FNPTR); fn->et = ET_FNPTR; fn->st = S_I8; fn->vsize = fn->align = 8; fn->size = 24; fn->init = 2; fn->lv_layout = 2; fn->name = "fnptr"; fn->ns = ""; fn->im = corlib; fn->fnsig = at; set_supers(fn); } UNLOCK();
+            LOCKED(); if (!fn) { fn = cls_new(K_FNPTR); fn->et = ET_FNPTR; fn->st = PTR32 ? S_IP : S_I8; fn->vsize = fn->align = PTR32 ? 4 : 8; fn->size = 24; fn->init = 2; fn->lv_layout = 2; fn->name = "fnptr"; fn->ns = ""; fn->im = corlib; fn->fnsig = at; set_supers(fn); } UNLOCK();
             return fn;
         }
         case ET_CMOD_REQD: case ET_CMOD_OPT: sig_u(p); break;
@@ -367,6 +368,10 @@ static void add_refs(u32 **v, u32 *n, u32 *cap, Class *ty, u32 at) {
     }
 }
 static u32 *keep_refs(u32 *v, u32 n) { u32 *r = NULL; if (n) { r = perm(n * 4); memcpy(r, v, n * 4); } free(v); return r; }
+static bool wide_ptr(const Class *c, const Class *ty) { // xem Image.pad. Struct trong lớp Interop của corefx đưa thẳng cho Windows bằng con trỏ nên phải đúng bố cục 32 bit
+    if (ty->st != S_IP || ty->is_enum || !c->im->pad || c == K.i || c == K.u) return false;
+    while (c->nest) c = c->nest; return strcmp(c->name, "Interop") != 0;
+}
 void cls_layout(Class *c) {
     if (__atomic_load_n(&c->lv_layout, __ATOMIC_ACQUIRE) == 2) { if (unlikely(c->bad != NULL)) bad_class(c); return; }
     LOCKED();
@@ -402,12 +407,12 @@ void cls_layout(Class *c) {
             if (pack && maxal > pack) maxal = pack;
         } else if (c->is_vt || kind == 8) { // struct, hoặc lớp ghi Sequential: đúng thứ tự khai báo, vì mã quản lý ghim đối tượng rồi ghi theo Marshal.OffsetOf
             for (u32 i = 0; i < c->nfields; i++) { Field *f = &c->fields[i]; if (f->flags & F_STATIC) continue;
-                u32 al = f->type->align ? f->type->align : 1; if (pack && al > pack && !f->type->has_refs && f->type->st != S_REF) al = pack;
+                const bool wp = wide_ptr(c, f->type); u32 al = wp ? 8 : f->type->align ? f->type->align : 1; if (pack && al > pack && !f->type->has_refs && f->type->st != S_REF) al = pack;
                 if (al > maxal) maxal = al;
-                f->offset = end = (end + al - 1) & ~(al - 1); end += f->type->vsize; add_refs(&refs, &nr, &cap, f->type, f->offset); }
+                f->offset = end = (end + al - 1) & ~(al - 1); end += wp ? 8 : f->type->vsize; add_refs(&refs, &nr, &cap, f->type, f->offset); }
         } else { // lớp: xếp lớn trước để không hở chỗ
-            for (int al = 8; al; al >>= 1) for (u32 i = 0; i < c->nfields; i++) { Field *f = &c->fields[i]; if ((f->flags & F_STATIC) || f->type->align != al) continue;
-                f->offset = end = (end + (u32)al - 1) & ~((u32)al - 1); end += f->type->vsize; add_refs(&refs, &nr, &cap, f->type, f->offset); }
+            for (int al = 8; al; al >>= 1) for (u32 i = 0; i < c->nfields; i++) { Field *f = &c->fields[i]; if (f->flags & F_STATIC) continue; const bool wp = wide_ptr(c, f->type); if ((wp ? 8 : f->type->align) != al) continue;
+                f->offset = end = (end + (u32)al - 1) & ~((u32)al - 1); end += wp ? 8 : f->type->vsize; add_refs(&refs, &nr, &cap, f->type, f->offset); }
         }
         if (fixed && c->is_vt && base + fixed > end) end = base + fixed;
         if (c->is_vt && c->st == S_VT) { if (!end) end = 1; c->vsize = fixed ? end : (end + maxal - 1) & ~(maxal - 1); // có Size thì không làm tròn
@@ -755,7 +760,7 @@ bool acc_member(Class *from, Class *owner, u32 vis) { return owner->kind > K_INS
 // ---- quan hệ kiểu ----
 static Class *arr_reduce(Class *e) { // kiểu ô mảng thu gọn: enum -> kiểu nền, không dấu -> có dấu
     if (e->is_enum) { cls_layout(e); e = e->elem; }
-    switch (e->et) { case ET_U1: return K.i1; case ET_U2: return K.i2; case ET_U4: return K.i4; case ET_U8: case ET_U: case ET_I: return K.i8; }
+    switch (e->et) { case ET_U1: return K.i1; case ET_U2: return K.i2; case ET_U4: return K.i4; case ET_U: case ET_I: if (PTR32) return K.i4; return K.i8; case ET_U8: return K.i8; }
     return e;
 }
 static bool variant_ok(Class *to, Class *from) { // hai thể hiện của cùng giao diện hay delegate

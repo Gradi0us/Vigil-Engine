@@ -60,6 +60,7 @@ Object *module_object(ClrThread *t, Image *im) {
 typedef struct { void **data; i32 len; i32 cap; } PArr;
 static PArr *pa_new(void) { return calloc(1, sizeof(PArr)); }
 static void pa_add(PArr *p, void *x) { if (p->len == p->cap) { p->cap = p->cap * 2 + 8; p->data = realloc(p->data, (size_t)p->cap * sizeof(void *)); } p->data[p->len++] = x; }
+static PArr *pa_done(PArr *p) { if (PTR32) for (i32 i = 0; i < p->len; i++) ((ALIAS(u32) *)p->data)[i] = (u32)(u64)p->data[i]; return p; } // mscorlib đọc mảng này bằng IntPtr*
 IC(rh_same) { RET(u64, A(u64, 0)); }
 IC(pa_free) { PArr *p = A(PArr *, 0); if (p) { free(p->data); free(p); } }
 #define TY(i) type_arg(t, A(Object *, i), "type")
@@ -84,8 +85,8 @@ static bool m_match(u32 flags, u32 bf, bool own) { const u32 ac = flags & 7; if 
 static int cmp_name(const char *a, const char *b, bool ci) { return ci ? strcasecmp(a, b) : strcmp(a, b); }
 IC(ty_methods) {
     Class *c = TY(0), *own = c; const char *nm = A(char *, 1); const u32 bf = A(u32, 2), lt = A(u32, 3); PArr *p = pa_new(); const bool ci = (bf & 1) || lt == 2;
-    if (c->kind == K_BYREF) { RET(PArr *, p); return; } if (c->kind >= K_VAR) { c = K.object; own = NULL; }
-    if (c->is_dlg && nm && !strcmp(nm, "Invoke") && bf == (BF_PUBLIC | BF_STATIC | BF_INSTANCE)) { cls_members(c); if (c->invoke) pa_add(p, c->invoke); RET(PArr *, p); return; }
+    if (c->kind == K_BYREF) { RET(PArr *, pa_done(p)); return; } if (c->kind >= K_VAR) { c = K.object; own = NULL; }
+    if (c->is_dlg && nm && !strcmp(nm, "Invoke") && bf == (BF_PUBLIC | BF_STATIC | BF_INSTANCE)) { cls_members(c); if (c->invoke) pa_add(p, c->invoke); RET(PArr *, pa_done(p)); return; }
     cls_vtable(c); te(t); u8 *seen = calloc(1, c->nvt / 8 + 64 + (c->is_iface ? c->nmethods : 0)); const u32 cap = (c->nvt / 8 + 64) * 8;
     for (; c; c = c->parent) {
         cls_members(c); cls_vtable(c);
@@ -93,16 +94,16 @@ IC(ty_methods) {
             if (m->name[0] == '.' && (!strcmp(m->name, ".ctor") || !strcmp(m->name, ".cctor"))) continue; if (!m_match(m->flags, bf, c == own)) continue; if (lt && nm && cmp_name(nm, m->name, ci)) continue; pa_add(p, m); }
         if (bf & BF_DECLARED) break;
     }
-    free(seen); te(t); RET(PArr *, p);
+    free(seen); te(t); RET(PArr *, pa_done(p));
 }
 static void statics_ok(ClrThread *t, Class *c) { // module động: trường tĩnh kiểu giá trị chưa CreateType thì chính kiểu chứa nó không nạp được
     if (likely(!c->im || !c->im->dyn) || c->kind > K_INST) return; for (u32 i = 0; i < c->nfields; i++) { Class *f = c->fields[i].type; if (!(c->fields[i].flags & F_STATIC) || !f || !f->is_vt) continue; cls_layout(f); if (clr_pending_type_error()) { clr_clear_type_error(); clr_type_error("System", "TypeLoadException", "Could not load type '%s' from assembly '%s'.", c->name, c->im->name); te(t); } }
 }
-IC(ty_ctors) { Class *c = TY(0); const u32 bf = A(u32, 1); PArr *p = pa_new(); if (c->kind <= K_MDARRAY) { cls_members(c); te(t); if (c->kind <= K_INST && !c->is_abstract) { cls_vtable(c); te(t); if ((c->gdef ? c->gdef : c)->lack) { cls_ready(c); te(t); } } statics_ok(t, c); for (u32 i = 0; i < c->nmethods; i++) { Method *m = &c->methods[i]; if (!strcmp(m->name, ".ctor") || !strcmp(m->name, ".cctor")) { const u32 ac = m->flags & 7; if (ac == 6 ? !(bf & BF_PUBLIC) : !(bf & BF_NONPUBLIC)) continue; if (m->flags & M_STATIC ? !(bf & BF_STATIC) : !(bf & BF_INSTANCE)) continue; pa_add(p, m); } } } RET(PArr *, p); }
+IC(ty_ctors) { Class *c = TY(0); const u32 bf = A(u32, 1); PArr *p = pa_new(); if (c->kind <= K_MDARRAY) { cls_members(c); te(t); if (c->kind <= K_INST && !c->is_abstract) { cls_vtable(c); te(t); if ((c->gdef ? c->gdef : c)->lack) { cls_ready(c); te(t); } } statics_ok(t, c); for (u32 i = 0; i < c->nmethods; i++) { Method *m = &c->methods[i]; if (!strcmp(m->name, ".ctor") || !strcmp(m->name, ".cctor")) { const u32 ac = m->flags & 7; if (ac == 6 ? !(bf & BF_PUBLIC) : !(bf & BF_NONPUBLIC)) continue; if (m->flags & M_STATIC ? !(bf & BF_STATIC) : !(bf & BF_INSTANCE)) continue; pa_add(p, m); } } } RET(PArr *, pa_done(p)); }
 IC(ty_fields) {
     Class *c = TY(0), *own = c; const char *nm = A(char *, 1); const u32 bf = A(u32, 2), lt = A(u32, 3); PArr *p = pa_new(); const bool ci = (bf & 1) || lt == 2;
     if (c->kind <= K_INST) for (; c; c = c->parent) { cls_layout(c); for (u32 i = 0; i < c->nfields; i++) { Field *f = &c->fields[i]; if (!m_match(f->flags, bf, c == own) || (lt && nm && cmp_name(nm, f->name, ci))) continue; pa_add(p, f); } if (bf & BF_DECLARED) break; }
-    te(t); RET(PArr *, p);
+    te(t); RET(PArr *, pa_done(p));
 }
 static bool acc_same(Method *a, Method *b) { if (a->slot >= 0 && a->slot == b->slot) return true; if (a->cls->gdef && b->cls->gdef && a->cls->gdef == b->cls->gdef) { a = &a->cls->gdef->methods[a - a->cls->methods]; b = &b->cls->gdef->methods[b - b->cls->methods]; } return sig_same(a, b); }
 IC(ty_props) {
@@ -113,10 +114,10 @@ IC(ty_props) {
             if (fl & M_STATIC ? !((bf & BF_STATIC) && ((bf & BF_FLATTEN) || self_)) : !(bf & BF_INSTANCE)) continue; if (lt && nm && cmp_name(nm, x->name, ci)) continue;
             bool dup = false; for (i32 k = 0; k < p->len && !dup; k++) { Prop *y = p->data[k]; if (y->cls != c && !strcmp(y->name, x->name) && !(x->get && y->get && !acc_same(x->get, y->get)) && !(x->set && y->set && !acc_same(x->set, y->set))) dup = true; } if (!dup) pa_add(p, x); }
         if (bf & BF_DECLARED) break; }
-    te(t); RET(PArr *, p);
+    te(t); RET(PArr *, pa_done(p));
 }
-IC(ty_events) { Class *c = TY(0); const char *nm = A(char *, 1); const u32 lt = A(u32, 2); PArr *p = pa_new(); Class *own = c; if (c->kind <= K_INST) for (; c; c = c->parent) { Props *q = props(c); const i32 before = p->len; for (u32 i = 0; i < q->ne; i++) { if (c != own) { const Method *m = q->e[i].get ? q->e[i].get : q->e[i].set ? q->e[i].set : q->e[i].raise; if (!m || (m->flags & 7) == 1) continue; bool dup = false; for (i32 k = 0; k < before && !dup; k++) if (!strcmp(((Prop *)p->data[k])->name, q->e[i].name)) dup = true; if (dup) continue; } if (lt && nm && cmp_name(nm, q->e[i].name, lt == 2)) continue; pa_add(p, &q->e[i]); } } RET(PArr *, p); }
-IC(ty_nested) { Class *c = TY(0); const char *nm = A(char *, 1); const u32 bf = A(u32, 2), lt = A(u32, 3); PArr *p = pa_new(); if (c->kind <= K_INST) for (u32 i = 1; i <= c->im->t[T_NESTED].rows; i++) if (md(c->im, T_NESTED, i, 1) == c->row) { Class *n = cls_typedef(c->im, md(c->im, T_NESTED, i, 0)); if ((n->flags & 7) == 2 ? !(bf & BF_PUBLIC) : !(bf & BF_NONPUBLIC)) continue; if (lt && nm && cmp_name(nm, n->name, lt == 2 || (bf & 1))) continue; pa_add(p, n); } te(t); RET(PArr *, p); }
+IC(ty_events) { Class *c = TY(0); const char *nm = A(char *, 1); const u32 lt = A(u32, 2); PArr *p = pa_new(); Class *own = c; if (c->kind <= K_INST) for (; c; c = c->parent) { Props *q = props(c); const i32 before = p->len; for (u32 i = 0; i < q->ne; i++) { if (c != own) { const Method *m = q->e[i].get ? q->e[i].get : q->e[i].set ? q->e[i].set : q->e[i].raise; if (!m || (m->flags & 7) == 1) continue; bool dup = false; for (i32 k = 0; k < before && !dup; k++) if (!strcmp(((Prop *)p->data[k])->name, q->e[i].name)) dup = true; if (dup) continue; } if (lt && nm && cmp_name(nm, q->e[i].name, lt == 2)) continue; pa_add(p, &q->e[i]); } } RET(PArr *, pa_done(p)); }
+IC(ty_nested) { Class *c = TY(0); const char *nm = A(char *, 1); const u32 bf = A(u32, 2), lt = A(u32, 3); PArr *p = pa_new(); if (c->kind <= K_INST) for (u32 i = 1; i <= c->im->t[T_NESTED].rows; i++) if (md(c->im, T_NESTED, i, 1) == c->row) { Class *n = cls_typedef(c->im, md(c->im, T_NESTED, i, 0)); if ((n->flags & 7) == 2 ? !(bf & BF_PUBLIC) : !(bf & BF_NONPUBLIC)) continue; if (lt && nm && cmp_name(nm, n->name, lt == 2 || (bf & 1))) continue; pa_add(p, n); } te(t); RET(PArr *, pa_done(p)); }
 IC(ty_ifmap) {
     Class *c = TY(0), *i = TY(1); Object **ot = A(Object **, 2), **om = A(Object **, 3); cls_vtable(c); cls_vtable(i); *ot = *om = NULL; if (!cls_isinst(c, i)) return; Class *ac = cls_array(cls_get("System.Reflection", "MethodInfo")); Array *volatile x = arr_new(t, ac, i->nmethods), *volatile y = arr_new(t, ac, i->nmethods);
     for (u32 k = 0; k < i->nmethods; k++) { Method *m = itf_find(c, &i->methods[k]); Object *o = method_object(t, &i->methods[k], NULL); ARR(y, Object *)[k] = o; o = m ? method_object(t, m, NULL) : NULL; ARR(x, Object *)[k] = o; } *ot = &x->o; *om = &y->o;
@@ -308,7 +309,7 @@ Object *clr_invoke_obj(ClrThread *t, Method *m, Object *self_, Object **argv, in
     for (int i = 0; i < n && !err; i++) {
         Class *p = m->params[i]; Object *v = argv[i]; cls_layout(p);
         if (p->kind == K_BYREF) { Class *e = p->elem; cls_layout(e); if (e->st == S_REF) { if (v && !cls_isinst(v->cls, e) && !(cls_is_com(v->cls) && com_has(t, v, e))) goto bad; ARR(keep, Object *)[i] = v; *q++ = (u64)&ARR(keep, Object *)[i]; } else { cls_ready(e); Object *b = obj_new(t, e); if (!val_from_obj(t, e, v, b + 1)) goto bad; ARR(keep, Object *)[i] = b; *q++ = (u64)(b + 1); } }
-        else { if (p->st == S_REF && v && cls_is_com(v->cls) && com_has(t, v, p)) *(Object **)q = v; else if (!val_from_obj(t, p, v, q)) goto bad; if (p->st < S_I4) *(i32 *)q = p->st == S_I1 ? *(i8 *)q : p->st == S_U1 ? *(u8 *)q : p->st == S_I2 ? *(i16 *)q : *(u16 *)q; q = (u64 *)((u8 *)q + ((p->vsize + 7) & ~7u)); }
+        else { if (p->st == S_REF && v && cls_is_com(v->cls) && com_has(t, v, p)) *(Object **)q = v; else if (!val_from_obj(t, p, v, q)) goto bad; if (p->st == S_IP) *(i64 *)q = *(i32 *)q; else if (p->st < S_I4) *(i32 *)q = p->st == S_I1 ? *(i8 *)q : p->st == S_U1 ? *(u8 *)q : p->st == S_I2 ? *(i16 *)q : *(u16 *)q; q = (u64 *)((u8 *)q + ((p->vsize + 7) & ~7u)); }
         continue;
     bad: { free(buf); char x[500], y[500]; clr_throw_new(t, "System", "ArgumentException", "Object of type '%s' cannot be converted to type '%s'.", v ? cls_fullname(v->cls, x, sizeof x, 0) : "null", cls_fullname(p, y, sizeof y, 0)); }
     }
@@ -347,7 +348,7 @@ void dlg_end(ClrThread *t, Method *m, u8 *a, u8 *r); void dlg_end(ClrThread *t, 
     for (int i = 0; i < inv->nparams && k < n; i++) if (inv->params[i]->kind == K_BYREF) { Class *e = inv->params[i]->elem; void *at = *(void **)(a + 8 + 8 * k++); Object *x = ARR(v, Object *)[i]; cls_layout(e); if (e->st == S_REF) *(Object **)at = x; else val_from_obj(t, e, x, at); }
     if (m->ret->st == S_VOID) return;
     Object *x = ARR(data, Object *)[1]; if (m->ret->st == S_REF) { *(Object **)r = x; return; } u64 *z = calloc(1, m->rsize + 8); val_from_obj(t, m->ret, x, z);
-    if (m->ret->st < S_I4) *z = (u64)(m->ret->st == S_I1 ? *(i8 *)z : m->ret->st == S_U1 ? *(u8 *)z : m->ret->st == S_I2 ? *(i16 *)z : *(u16 *)z); memcpy(r, z, m->rsize); free(z);
+    if (m->ret->st == S_IP) *z = (u64)(i64)*(i32 *)z; else if (m->ret->st < S_I4) *z = (u64)(m->ret->st == S_I1 ? *(i8 *)z : m->ret->st == S_U1 ? *(u8 *)z : m->ret->st == S_I2 ? *(i16 *)z : *(u16 *)z); memcpy(r, z, m->rsize); free(z);
 }
 static Array *arr_jagged(ClrThread *t, Class *c, const i32 *d, u32 n) { // new T[d0][] rồi tạo luôn các mảng con
     if (d[0] < 0) clr_throw_new(t, "System", "OverflowException", "Arithmetic operation resulted in an overflow."); Array *volatile a = arr_new(t, c, d[0]); if (n > 1) for (i32 i = 0; i < d[0]; i++) { Array *e = arr_jagged(t, c->elem, d + 1, n - 1); ARR(a, Object *)[i] = &e->o; } return a;
@@ -551,7 +552,7 @@ static Frame *user_frame(ClrThread *t, int skip) { Frame *f = t->fr; for (; f > 
 IC(as_exec) { Frame *f = user_frame(t, 0); RET(Object *, assembly_object(t, f ? f->m->im : corlib)); }
 IC(as_calling) { Frame *f = user_frame(t, 1); if (!f) f = user_frame(t, 0); RET(Object *, assembly_object(t, f ? f->m->im : corlib)); }
 typedef struct { const char *name, *culture; const u8 *hash, *key; char token[17]; u32 halg, hlen, flags; u16 v[4], arch; } AName; _Static_assert(offsetof(AName, halg) == 52 && offsetof(AName, arch) == 72, "MonoAssemblyName");
-static void aname_fill(Image *im, AName *n) { memset(n, 0, sizeof *n); n->name = im->name; n->culture = im->culture; n->key = im->pubkey_len ? im->blob + md(im, T_ASSEMBLY, 1, 6) : NULL; if (im->has_token) for (int i = 0; i < 8; i++) sprintf(n->token + 2 * i, "%02x", im->token[i]); n->halg = 0x8004; n->flags = im->asm_flags & ~1u; memcpy(n->v, im->ver, 8); n->arch = im->pe64 ? 4 : im->cli_flags & 2 ? 2 : 1; }
+static void aname_fill(Image *im, AName *n) { memset(n, 0, sizeof *n); n->name = im->name ? low_of(im->name, strlen(im->name) + 1) : NULL; n->culture = im->culture ? low_of(im->culture, strlen(im->culture) + 1) : NULL; n->key = im->pubkey_len ? im->blob + md(im, T_ASSEMBLY, 1, 6) : NULL; if (im->has_token) for (int i = 0; i < 8; i++) sprintf(n->token + 2 * i, "%02x", im->token[i]); n->halg = 0x8004; n->flags = im->asm_flags & ~1u; memcpy(n->v, im->ver, 8); n->arch = im->pe64 ? 4 : im->cli_flags & 2 ? 2 : 1; }
 IC(an_native) { Image *im = A(Image *, 0); AName *n = perm(sizeof *n); aname_fill(im, n); RET(AName *, n); }
 static bool an_hex(const char *q, char *o, size_t n) { if (strlen(q) != n) return false; for (size_t i = 0; i < n; i++) { const char c = (char)(q[i] | 0x20); if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false; o[i] = q[i] >= 'A' && q[i] <= 'F' ? c : q[i]; } o[n] = 0; return true; }
 static bool an_do(const char *s, AName *n, u8 *vd, u8 *td) { // "Tên, Version=..., Culture=..., PublicKeyToken=..."
@@ -574,7 +575,7 @@ static bool an_do(const char *s, AName *n, u8 *vd, u8 *td) { // "Tên, Version=.
 }
 IC(an_parse) { AName *n = A(AName *, 1); u8 *vd = A(u8 *, 2), *td = A(u8 *, 3); RET(i32, an_do(A(const char *, 0), n, vd, td)); }
 IC(an_token) { public_key_token(A(u8 *, 1), (u32)A(i32, 2), A(u8 *, 0)); }
-IC(an_refs) { Image *im = IMG(0); PArr *p = pa_new(); for (u32 i = 1; i <= im->t[T_ASMREF].rows; i++) { AName *n = perm(sizeof *n); n->name = md_name(im, T_ASMREF, i, 6); n->culture = md_name(im, T_ASMREF, i, 7); for (int k = 0; k < 4; k++) n->v[k] = (u16)md(im, T_ASMREF, i, k); u32 l; const u8 *b = md_blob(im, md(im, T_ASMREF, i, 5), &l); u8 tk[8]; if (l) { if (l == 8) memcpy(tk, b, 8); else public_key_token(b, l, tk); for (int k = 0; k < 8; k++) sprintf(n->token + 2 * k, "%02x", tk[k]); } n->flags = md(im, T_ASMREF, i, 4) & ~1u; n->halg = 0x8004; pa_add(p, n); } RET(PArr *, p); }
+IC(an_refs) { Image *im = IMG(0); PArr *p = pa_new(); for (u32 i = 1; i <= im->t[T_ASMREF].rows; i++) { AName *n = perm(sizeof *n); n->name = md_name(im, T_ASMREF, i, 6); n->culture = md_name(im, T_ASMREF, i, 7); for (int k = 0; k < 4; k++) n->v[k] = (u16)md(im, T_ASMREF, i, k); u32 l; const u8 *b = md_blob(im, md(im, T_ASMREF, i, 5), &l); u8 tk[8]; if (l) { if (l == 8) memcpy(tk, b, 8); else public_key_token(b, l, tk); for (int k = 0; k < 8; k++) sprintf(n->token + 2 * k, "%02x", tk[k]); } n->flags = md(im, T_ASMREF, i, 4) & ~1u; n->halg = 0x8004; pa_add(p, n); } RET(PArr *, pa_done(p)); }
 static _Noreturn void bad_image(ClrThread *t, const char *f) { // có kèm FileName
     char m[1300]; snprintf(m, sizeof m, "Could not load file or assembly '%s' or one of its dependencies. An attempt was made to load a program with an incorrect format.", f); Object *volatile o = clr_exc_new(t, "System", "BadImageFormatException", m); Object *n = &str_utf8(t, f)->o; FLD(o, fld_off(((Object *)o)->cls, "_fileName"), Object *) = n; clr_throw(t, o);
 }

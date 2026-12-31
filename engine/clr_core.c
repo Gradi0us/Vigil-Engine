@@ -152,9 +152,10 @@ static void stack_base(ClrThread *t) {
 static ClrThread *thread_make(Cpu *c, u64 stack) {
     ClrThread *t = NULL; if (posix_memalign((void **)&t, 64, (sizeof *t + 63) & ~63ull)) die("clr: hết bộ nhớ");
     memset(t, 0, sizeof *t); t->cpu = c; t->et = self;
-    const u64 fr = (stack / 128) * sizeof(Frame) & ~65535ull; const u64 asp = 8 << 20;
-    u8 *m = mmap(NULL, stack + fr + asp, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0); if (m == MAP_FAILED) die("clr: không xin được ngăn xếp");
-    t->stack = m; t->stack_end = m + stack - 4096; t->frames = (Frame *)(m + stack); t->frames_end = t->frames + fr / sizeof(Frame); t->asp0 = m + stack + fr; t->asp_end = t->asp0 + asp - 4096;
+    const u64 fr = (stack / 128) * sizeof(Frame) & ~65535ull; const u64 asp = PTR32 ? 1 << 20 : 8 << 20;
+    u8 *m = mmap(NULL, stack + asp + (PTR32 ? 0 : fr), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0); if (m == MAP_FAILED) die("clr: không xin được ngăn xếp");
+    u8 *f = PTR32 ? (mmap)(NULL, fr, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0) : m + stack; if (f == MAP_FAILED) die("clr: không xin được ngăn xếp"); // chương trình 32 bit: khung chỉ mã C đọc, để ngoài 2 GB
+    t->stack = m; t->stack_end = m + stack - 4096; t->frames = (Frame *)f; t->frames_end = t->frames + fr / sizeof(Frame); t->asp0 = f == m + stack ? f + fr : m + stack; t->asp_end = t->asp0 + asp - 4096;
     pthread_condattr_t ca; pthread_condattr_init(&ca); pthread_condattr_setclock(&ca, CLOCK_MONOTONIC); pthread_cond_init(&t->cv, &ca); pthread_condattr_destroy(&ca);
     stack_base(t); t->id = self ? self->id : 0;
     pthread_mutex_lock(&threads_lock);
@@ -169,7 +170,7 @@ static void thread_free_(ClrThread *t) {
     gc_thread_flush(t); gc_leave(t);
     pthread_mutex_lock(&threads_lock); for (ClrThread **p = &clr_threads; *p; p = &(*p)->next) if (*p == t) { *p = t->next; break; } tid_used[t->tid >> 3] &= (u8)~(1 << (t->tid & 7)); clr_self = NULL; pthread_mutex_unlock(&threads_lock);
     for (u32 i = 0; i < t->ntls; i++) free(t->tls[i]); free(t->tls);
-    munmap(t->stack, (size_t)(t->asp_end + 4096 - t->stack)); free(t);
+    if (PTR32) (munmap)(t->frames, (size_t)((u8 *)t->frames_end - (u8 *)t->frames)); munmap(t->stack, (size_t)(t->asp_end + 4096 - t->stack)); free(t);
 }
 static void thread_bind(ClrThread *t, Object *th, Object *in) {
     pthread_mutex_lock(&join_lock); t->thread_obj = th; t->internal = in; FLD(in, off_tid, i64) = t->id; FLD(in, off_ithread, ClrThread *) = t;
@@ -189,7 +190,7 @@ static pthread_key_t exit_key; static void on_exit_key(void *p) { ClrThread *t =
 static void com_enter(ClrThread *t) { if ((i32)WIN("ole32", CoInitializeEx, 0, FLD(t->internal, off_apart, u8) ? 0 : 2) < 0) FLD(t->internal, off_apart, u8) = 2; }
 static void run_thread(void *p) {
     static pthread_once_t once = PTHREAD_ONCE_INIT; extern void clr_mk_exit_key(void); pthread_once(&once, clr_mk_exit_key);
-    Start *s = p; ClrThread *t = thread_make(&self->cpu, s->stack > (16 << 20) ? (u64)s->stack : 16 << 20);
+    Start *s = p; ClrThread *t = thread_make(&self->cpu, s->stack > (PTR32 ? 3 << 20 : 16 << 20) ? (u64)s->stack : PTR32 ? 3 << 20 : 16 << 20);
     Object *volatile start = s->start, *volatile arg = s->arg; Object *in = s->in; bool fg = s->fg; t->dom = t->home = s->dom; thread_bind(t, s->th, in); t->fg = fg; if (FLD(in, off_apart, u8) == 2) FLD(in, off_apart, u8) = 1; pthread_setspecific(exit_key, t); gch_free(s->h); free(s); com_enter(t);
     Class *c = start->cls; mth_sig(c->invoke);
     Object *x = FLD(in, off_state, u32) & 128 ? NULL : clr_invoke_catch(t, c->invoke, (u64[]){ (u64)start, (u64)arg }, NULL);
@@ -395,6 +396,8 @@ IC(il_read) { u64 *p = A(u64 *, 0); nn(t, p); RET(u64, __atomic_load_n(p, __ATOM
 IC(il_barrier) { atomic_thread_fence(memory_order_seq_cst); }
 #define VR(n, T, D) IC(vr_##n) { T *p = A(T *, 0); nn(t, p); RET(D, __atomic_load_n(p, __ATOMIC_ACQUIRE)); } IC(vw_##n) { T *p = A(T *, 0); nn(t, p); __atomic_store_n(p, A(T, 1), __ATOMIC_RELEASE); }
 VR(i1, i8, i32) VR(u1, u8, i32) VR(i2, i16, i32) VR(u2, u16, i32) VR(4, u32, u32) VR(8, u64, u64)
+IC(vr_p) { if (!PTR32) { vr_8(t, a, r); return; } i32 *p = A(i32 *, 0); nn(t, p); RET(i64, __atomic_load_n(p, __ATOMIC_ACQUIRE)); } IC(vw_p) { if (PTR32) vw_4(t, a, r); else vw_8(t, a, r); }
+IC(il_casp) { if (!PTR32) { il_cas8(t, a, r); return; } u32 v; il_cas4(t, a, &v); RET(i64, (i32)v); } IC(il_xchgp) { if (!PTR32) { il_xchg8(t, a, r); return; } u32 v; il_xchg4(t, a, &v); RET(i64, (i32)v); }
 
 // ---- Thread ----
 static u32 ist(Object *in) { return FLD(in, off_state, u32); }
@@ -572,8 +575,8 @@ IC(tp_avail) { { const i32 k = tp_max - (tp_n - tp_idle); *A(i32 *, 0) = k > 0 ?
 
 // ---- chờ, sự kiện, mutex: qua kernel32 của engine ----
 IC(wh_wait) { if (wake(t)) interrupted(t);
-   
-    const u64 h = A(u64, 0); const i32 n = A(i32, 1), all = A(i32, 2), ms = A(i32, 3); if (all) for (i32 i = 0; i < n; i++) for (i32 k = 0; k < i; k++) if (((u64 *)h)[i] == ((u64 *)h)[k]) clr_throw_new(t, "System", "DuplicateWaitObjectException", "Duplicate objects in argument."); struct timespec until, now; if (ms > 0) deadline(&until, ms); u32 v; i64 left = ms;
+    u64 h = A(u64, 0), wide_[64]; const i32 n = A(i32, 1); if (PTR32) { if (n > 64) clr_throw_new(t, "System", "NotSupportedException", "The number of WaitHandles must be less than or equal to 64."); for (i32 i = 0; i < n; i++) wide_[i] = (u64)(i64)((i32 *)h)[i]; h = (u64)wide_; }
+    const i32 all = A(i32, 2), ms = A(i32, 3); if (all) for (i32 i = 0; i < n; i++) for (i32 k = 0; k < i; k++) if (((u64 *)h)[i] == ((u64 *)h)[k]) clr_throw_new(t, "System", "DuplicateWaitObjectException", "Duplicate objects in argument."); struct timespec until, now; if (ms > 0) deadline(&until, ms); u32 v; i64 left = ms;
     while ((v = (u32)WIN("kernel32", WaitForMultipleObjectsEx, (u64)n, h, (u64)all, (u32)left, 1)) == 0xc0) { if (wake(t)) interrupted(t); if (ms > 0) { clock_gettime(CLOCK_MONOTONIC, &now); left = (until.tv_sec - now.tv_sec) * 1000 + (until.tv_nsec - now.tv_nsec) / 1000000; if (left < 0) left = 0; } }
     i32 o; if (v == 0x102) o = 0x102; else if (v >= 0x80 && v < 0x80u + (u32)n) o = (i32)v; else if (v == 0xc0) o = 0xc0; else if (v == 0xffffffff) { if (t->last_err == 6) clr_throw_new(t, "System", "ObjectDisposedException", "Safe handle has been closed"); o = -1; } else o = (i32)v;
     RET(i32, o);
@@ -677,7 +680,7 @@ void clr_unhandled(ClrThread *t, Object *exc) {
 IC(ad_unh) { raise_event(t, "UnhandledException", A(Object *, 1)); }
 
 // ---- Enum, ValueType, Delegate ----
-static i64 raw_of(Class *e, const void *p) { switch (e->st) { case S_I1: return *(const i8 *)p; case S_U1: return *(const u8 *)p; case S_I2: return *(const i16 *)p; case S_U2: return *(const u16 *)p; case S_I4: return *(const i32 *)p; case S_U4: return *(const u32 *)p; default: return *(const i64 *)p; } }
+static i64 raw_of(Class *e, const void *p) { switch (e->st) { case S_I1: return *(const i8 *)p; case S_U1: return *(const u8 *)p; case S_I2: return *(const i16 *)p; case S_U2: return *(const u16 *)p; case S_I4: case S_IP: return *(const i32 *)p; case S_U4: return *(const u32 *)p; default: return *(const i64 *)p; } }
 static bool is_uns(Class *c) { const u8 e = c->is_enum ? c->elem->et : c->et; return e == ET_U1 || e == ET_U2 || e == ET_U4 || e == ET_U8 || e == ET_CHAR || e == ET_BOOLEAN || e == ET_U; }
 IC(e_cmp) { Object *x = A(Object *, 0), *y = A(Object *, 1); if (!x) throw_nre(t); if (!y) { RET(i32, 1); return; } if (x->cls != y->cls) { RET(i32, 2); return; } const i64 p = raw_of(x->cls, x + 1), q = raw_of(y->cls, y + 1); RET(i32, p == q ? 0 : is_uns(x->cls) ? ((u64)p < (u64)q ? -1 : 1) : p < q ? -1 : 1); }
 IC(e_under) { Class *c = type_arg(t, A(Object *, 0), "enumType"); cls_layout(c); if (!c->is_enum || !c->elem) throw_argp(t, "enumType", "Type provided must be an Enum."); RET(Object *, type_object(t, c->elem)); }
@@ -719,9 +722,10 @@ IC(nf_tables) { // bảng của NumberFormatter: dựng như mono/metadata/numbe
     LOCKED(); if (!ten[0]) { // 2^(e - 1075) = man[e] / 2^64 * 10^ex[e]
         u128 v2 = (u128)0x3f3d8b077b8e0b10ull << 64 | 0x919ca780f767b5edull; i32 k = -323; for (int e = 0; e < 2049; e++) { man[e] = (u64)(v2 >> 64); ex[e] = k; if (v2 >> 127) { v2 = v2 / 5; k++; } else v2 <<= 1; }
         for (int i = 0; i < 100; i++) dec[i] = i / 10 << 4 | i % 10; i64 v = 1; for (int i = 1; i < 19; i++) ten[i] = v *= 10; ten[0] = 1; } UNLOCK();
+    if (PTR32) { static u32 at[6]; LOCKED(); if (!at[0]) { const void *p[6] = { man, ex, lo, up, ten, dec }; const size_t n[6] = { sizeof man, sizeof ex, sizeof lo, sizeof up, sizeof ten, sizeof dec }; for (int i = 6; i--;) at[i] = (u32)(u64)low_of(p[i], n[i]); } UNLOCK(); for (int i = 0; i < 6; i++) *A(u32 *, i) = at[i]; return; }
     *A(u64 **, 0) = man; *A(i32 **, 1) = ex; *A(const u16 **, 2) = lo; *A(const u16 **, 3) = up; *A(i64 **, 4) = ten; *A(i32 **, 5) = dec;
 }
-IC(ri_arch) { RET(String *, str_utf8(t, "x64")); } IC(ri_os) { RET(String *, str_utf8(t, "windows")); }
+IC(ri_arch) { RET(String *, str_utf8(t, PTR32 ? "x86" : "x64")); } IC(ri_os) { RET(String *, str_utf8(t, "windows")); }
 IC(rng_init) { RET(u64, 1); }
 IC(rng_bytes) { u8 *p = A(u8 *, 1); const u64 n = A(u64, 2), h = A(u64, 0); for (u64 i = 0; i < n;) { const u32 k = n - i > 256 ? 256 : (u32)(n - i); extern int getentropy(void *, size_t); if (getentropy(p + i, k)) { RET(u64, 0); return; } i += k; } RET(u64, h); }
 IC(mono_name) { RET(String *, str_utf8(t, "6.13 (Vigil)")); }
@@ -748,11 +752,11 @@ const IcEnt ic_core[] = {
     { "System.Runtime.InteropServices.GCHandle::CheckCurrentDomain", ic_true }, { "System.Runtime.InteropServices.GCHandle::GetTarget", gh_target }, { "System.Runtime.InteropServices.GCHandle::GetTargetHandle", gh_new }, { "System.Runtime.InteropServices.GCHandle::FreeHandle", gh_free }, { "System.Runtime.InteropServices.GCHandle::GetAddrOfPinnedObject", gh_addr },
     { "System.Threading.Monitor::Enter", mo_enter }, { "System.Threading.Monitor::Exit", mo_exit }, { "System.Threading.Monitor::Monitor_test_synchronised", mo_synced }, { "System.Threading.Monitor::Monitor_pulse", mo_pulse }, { "System.Threading.Monitor::Monitor_pulse_all", mo_pulseall }, { "System.Threading.Monitor::Monitor_wait", mo_wait }, { "System.Threading.Monitor::try_enter_with_atomic_var", mo_try }, { "System.Threading.Monitor::Monitor_test_owner", mo_owner },
 #define IL(n) "System.Threading.Interlocked::" n
-    { IL("CompareExchange(System.Int32&,System.Int32,System.Int32)"), il_cas4 }, { IL("CompareExchange(System.Int32&,System.Int32,System.Int32,System.Boolean&)"), il_cas4b }, { IL("CompareExchange(System.Object&,System.Object&,System.Object&,System.Object&)"), il_caso }, { IL("CompareExchange(System.Single&,System.Single,System.Single)"), il_cas4 }, { IL("CompareExchange(System.Int64&,System.Int64,System.Int64)"), il_cas8 }, { IL("CompareExchange(System.IntPtr&,System.IntPtr,System.IntPtr)"), il_cas8 }, { IL("CompareExchange(System.Double&,System.Double,System.Double)"), il_cas8 },
-    { IL("Decrement(System.Int32&)"), il_dec4 }, { IL("Decrement(System.Int64&)"), il_dec8 }, { IL("Increment(System.Int32&)"), il_inc4 }, { IL("Increment(System.Int64&)"), il_inc8 }, { IL("Exchange(System.Int32&,System.Int32)"), il_xchg4 }, { IL("Exchange(System.Object&,System.Object&,System.Object&)"), il_xchgo }, { IL("Exchange(System.Single&,System.Single)"), il_xchg4 }, { IL("Exchange(System.Int64&,System.Int64)"), il_xchg8 }, { IL("Exchange(System.IntPtr&,System.IntPtr)"), il_xchg8 }, { IL("Exchange(System.Double&,System.Double)"), il_xchg8 },
+    { IL("CompareExchange(System.Int32&,System.Int32,System.Int32)"), il_cas4 }, { IL("CompareExchange(System.Int32&,System.Int32,System.Int32,System.Boolean&)"), il_cas4b }, { IL("CompareExchange(System.Object&,System.Object&,System.Object&,System.Object&)"), il_caso }, { IL("CompareExchange(System.Single&,System.Single,System.Single)"), il_cas4 }, { IL("CompareExchange(System.Int64&,System.Int64,System.Int64)"), il_cas8 }, { IL("CompareExchange(System.IntPtr&,System.IntPtr,System.IntPtr)"), il_casp }, { IL("CompareExchange(System.Double&,System.Double,System.Double)"), il_cas8 },
+    { IL("Decrement(System.Int32&)"), il_dec4 }, { IL("Decrement(System.Int64&)"), il_dec8 }, { IL("Increment(System.Int32&)"), il_inc4 }, { IL("Increment(System.Int64&)"), il_inc8 }, { IL("Exchange(System.Int32&,System.Int32)"), il_xchg4 }, { IL("Exchange(System.Object&,System.Object&,System.Object&)"), il_xchgo }, { IL("Exchange(System.Single&,System.Single)"), il_xchg4 }, { IL("Exchange(System.Int64&,System.Int64)"), il_xchg8 }, { IL("Exchange(System.IntPtr&,System.IntPtr)"), il_xchgp }, { IL("Exchange(System.Double&,System.Double)"), il_xchg8 },
     { IL("Read"), il_read }, { IL("Add(System.Int32&,System.Int32)"), il_add4 }, { IL("Add(System.Int64&,System.Int64)"), il_add8 }, { IL("MemoryBarrierProcessWide"), il_barrier }, { "System.Net.Sockets.Socket::cancel_blocking_socket_operation", th_sockcancel }, { "System.Threading.Thread::MemoryBarrier", il_barrier },
 #define TV(ty, n) { "System.Threading.Thread::VolatileRead(System." ty "&)", vr_##n }, { "System.Threading.Thread::VolatileWrite(System." ty "&,System." ty ")", vw_##n }
-    TV("Byte", u1), TV("SByte", i1), TV("Int16", i2), TV("UInt16", u2), TV("Int32", 4), TV("UInt32", 4), TV("Single", 4), TV("Int64", 8), TV("UInt64", 8), TV("IntPtr", 8), TV("UIntPtr", 8), TV("Object", 8), TV("Double", 8), { "System.Threading.Volatile::Read", vr_8 }, { "System.Threading.Volatile::Write", vw_8 },
+    TV("Byte", u1), TV("SByte", i1), TV("Int16", i2), TV("UInt16", u2), TV("Int32", 4), TV("UInt32", 4), TV("Single", 4), TV("Int64", 8), TV("UInt64", 8), TV("IntPtr", p), TV("UIntPtr", p), TV("Object", 8), TV("Double", 8), { "System.Threading.Volatile::Read(System.IntPtr&)", vr_p }, { "System.Threading.Volatile::Read(System.UIntPtr&)", vr_p }, { "System.Threading.Volatile::Write(System.IntPtr&,System.IntPtr)", vw_p }, { "System.Threading.Volatile::Write(System.UIntPtr&,System.UIntPtr)", vw_p }, { "System.Threading.Volatile::Read", vr_8 }, { "System.Threading.Volatile::Write", vw_8 },
 #define TH(n) "System.Threading.Thread::" n
     { TH("ConstructInternalThread"), th_construct }, { TH("GetCurrentThread_icall"), th_current }, { TH("Thread_internal"), th_start }, { TH("JoinInternal"), th_join }, { TH("SleepInternal"), th_sleep }, { TH("YieldInternal"), th_yield }, { TH("InterruptInternal"), th_interrupt }, { TH("GetName_internal"), th_getname }, { TH("SetName_icall"), th_setname }, { TH("GetState"), th_getstate }, { TH("SetState"), th_setstate }, { TH("ClrState"), th_clrstate }, { TH("GetPriorityNative"), th_getprio }, { TH("SetPriorityNative"), th_setprio },
     { "+System.IO.DefaultWatcher::StartDispatching", fw_start }, { "+System.IO.DefaultWatcher::StopDispatching", fw_stop },
@@ -823,7 +827,6 @@ static void known(void) {
 }
 static double ms_now(void) { struct timespec s; clock_gettime(CLOCK_MONOTONIC, &s); return (double)s.tv_sec * 1e3 + (double)s.tv_nsec / 1e6; }
 void clr_main(Cpu *c) {
-    if (wow_on) clr_unsupported("chương trình 32 bit");
     const char *tr = getenv("VIGIL_CLR_TRACE"); clr_trace = tr && *tr == '1'; const double t0 = ms_now();
     pthread_mutexattr_t ma; pthread_mutexattr_init(&ma); pthread_mutexattr_settype(&ma, PTHREAD_MUTEX_RECURSIVE); pthread_mutex_init(&clr_lock, &ma);
     pthread_condattr_t ca; pthread_condattr_init(&ca); pthread_condattr_setclock(&ca, CLOCK_MONOTONIC); for (int i = 0; i < 256; i++) { pthread_mutex_init(&buckets[i].m, NULL); pthread_cond_init(&buckets[i].c, &ca); } pthread_cond_init(&join_cv, &ca);
@@ -837,7 +840,7 @@ void clr_main(Cpu *c) {
     *(Object **)static_addr(t, cls_field(K.string, "Empty")) = &str_intern(t, str_alloc(t, 0), true)->o;
     Image *im = image_open(host, false); if (!im) process_exit(0x8007000bu);
     im->user = main_module; { extern void px_startup(Image *); px_startup(im); }
-    if ((im->cli_flags & 2) && !(im->cli_flags & 0x20000) && !im->pe64) clr_unsupported("chương trình chỉ chạy 32 bit");
+    if ((im->cli_flags & 2) && !(im->cli_flags & 0x20000) && !im->pe64 && !PTR32) clr_unsupported("chương trình chỉ chạy 32 bit");
     if (!im->entry || im->cli_flags & 0x10) clr_unsupported("điểm vào không phải mã IL");
     Method *m = mth_token(im, im->entry, NULL, NULL); if (!m) { if (clr_pending_type_error()) clr_throw_type_error(t); die("clr: không có điểm vào"); }
     mth_sig(m); if (clr_pending_type_error()) clr_throw_type_error(t);
