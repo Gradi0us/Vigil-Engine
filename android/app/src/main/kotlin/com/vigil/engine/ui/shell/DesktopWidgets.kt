@@ -60,12 +60,12 @@ internal class DesktopIcons(private val a: DesktopActivity) : ViewGroup(a),
         }
 
         fun bind() {
-            val pad = px(Dim.SPACE * scale)
+            val pad = px(Dim.SPACE)
             background = if (game.exe.path == a.shelf.place.selected) rounded(Ui.colors(a).select) else null
             setPadding(pad, pad, pad, 0)
-            title.textSize = Type.SECTION * scale
-            val wraps = title.paint.measureText(title.text, 0, title.length()) > px(88f * scale) - 2 * pad
-            if (wraps) title.textSize = Type.NOTE * scale
+            title.textSize = Type.SECTION
+            val wraps = title.paint.measureText(title.text, 0, title.length()) > px(88 + 53 * (scale - 1)) - 2 * pad
+            if (wraps) title.textSize = Type.NOTE
             title.includeFontPadding = !wraps
             title.setPadding(0, if (wraps) pad / 2 else pad, 0, 0)
             val side = px(53f * scale)

@@ -94,10 +94,14 @@ internal class WindowPlacement(
 ) {
     private var preferred = stored?.copy()
     private var moved = false
+    private var tall = false
 
     fun normal(layout: WindowLayout): Box {
         val saved = preferred
-        if (moved && saved != null) return layout.fit(saved.copy())
+        if (moved && saved != null) return layout.fit(saved.copy().apply {
+            // Chỉ che Dock khi người dùng tự kéo cao cửa sổ.
+            if (!tall) h = min(h, layout.initialArea.h)
+        })
         return layout.place(width, if (fillHeight) layout.initialArea.h else height, saved, previous, step)
     }
 
@@ -114,7 +118,10 @@ internal class WindowPlacement(
             result.h = old?.h ?: if (fillHeight) box.h else height
             if (!move && old != null) result.y = old.y
         }
+        // Phóng to hay ghép nửa không phải là tự đặt lại khung.
+        if (!move && !resizeX && !resizeY && !moved) return result
         moved = true
+        tall = tall || resizeY
         preferred = result
         return result.copy()
     }

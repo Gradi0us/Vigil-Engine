@@ -40,7 +40,7 @@ internal class DockCell(
         maxLines = 1
         ellipsize = android.text.TextUtils.TruncateAt.END
         maxWidth = px(200)
-        background = rounded(Ui.colors(a).window, Dim.MENU_R)
+        background = rounded(Ui.colors(a).window, Dim.MENU_R).apply { setStroke(maxOf(1, px(Dim.HAIRLINE)), Ui.colors(a).line) }
         setPadding(px(9), px(5), px(9), px(5))
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
         alpha = 0f

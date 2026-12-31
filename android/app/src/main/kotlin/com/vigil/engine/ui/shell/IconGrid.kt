@@ -12,8 +12,9 @@ internal fun desktopOrder(count: Int, columns: Int, rows: Int): List<Int> {
 /** Tọa độ cục bộ trong khung đã trừ lề. Ô 0 nằm trên cùng bên phải. */
 internal class DesktopGrid(count: Int, availableWidth: Int, availableHeight: Int, density: Float, scale: Float = 1f) {
     private val factor = scale.coerceIn(.75f, 1.5f)
-    val cellWidth = (88 * density * factor).roundToInt().coerceAtLeast(1)
-    val cellHeight = (86 * density * factor).roundToInt().coerceAtLeast(1)
+    // Chỉ hình đổi cỡ, chữ giữ nguyên như macOS.
+    val cellWidth = ((88 + 53 * (factor - 1)) * density).roundToInt().coerceAtLeast(1)
+    val cellHeight = ((33 + 53 * factor) * density).roundToInt().coerceAtLeast(1)
     val rows = (availableHeight / cellHeight).coerceAtMost(15)
     val capacity = rows * (availableWidth / cellWidth)
     val size = minOf(count, 15, capacity)

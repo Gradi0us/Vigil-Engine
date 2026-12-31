@@ -57,6 +57,17 @@ class WindowPlacementTest {
         assertEquals(saved, placement.normal(large))
     }
 
+    @Test fun zoomThenRestoreNeverCoversTheDock() {
+        val placement = WindowPlacement(500f, 326f, null, 24f, null, false)
+        val before = placement.normal(small)
+        placement.change(before, false, false, move = false)
+        assertEquals(before, placement.normal(small))
+        placement.change(before.copy(x = 20f), false, false)
+        assertTrue(placement.normal(small).h <= small.initialArea.h)
+        placement.change(before.copy(h = 260f), false, true)
+        assertEquals(260f, placement.normal(small).h, 0f)
+    }
+
     @Test fun libraryUsesHeightAboveDockUntilResized() {
         val library = WindowPlacement(674f, 264f, null, 24f, null, true)
         for (layout in listOf(large, small, large)) {
