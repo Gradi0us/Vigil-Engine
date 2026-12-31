@@ -17,6 +17,7 @@ open class App : Application() {
                 android.widget.Toast.makeText(this, Look.t("Lỗi kiểm tra save · ", "Save check failed · ") + e.userText(),
                     android.widget.Toast.LENGTH_LONG).show()
             }
+            DotNet.start(this)
         }
         val file = when { getProcessName().endsWith(":engine") -> Store.envFile(this); getProcessName().endsWith(":desk") -> Store.deskEnv(this); else -> return }
         // Vài phần của engine đọc biến môi trường ngay lúc nạp thư viện, nên đặt biến trước rồi mới nạp

@@ -85,7 +85,7 @@ android {
     }
     externalNativeBuild { cmake { path = file("CMakeLists.txt"); version = "3.22.1" } }
     packaging { jniLibs { useLegacyPackaging = true } } // giải nén ra nativeLibraryDir: Android chỉ cho chạy chương trình nằm ở đó
-    androidResources { noCompress += "exe" }
+    androidResources { noCompress += "exe"; noCompress += "zip" } // wine-mono.zip (không bắt buộc) đã nén sẵn
     sourceSets.getByName("debug").assets.srcDir(file("build/qa186"))
     sourceSets.getByName("main").jniLibs.srcDir(nativeRoot)
     sourceSets.getByName("engine").java.srcDir("src/offline/kotlin")
