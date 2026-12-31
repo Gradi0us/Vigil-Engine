@@ -17,6 +17,7 @@ android/app/src/main/kotlin/com/vigil/engine/DesktopActivity.kt
 android/app/src/main/kotlin/com/vigil/engine/DesktopOverlays.kt
 android/app/src/main/kotlin/com/vigil/engine/DeviceReport.kt
 android/app/src/main/kotlin/com/vigil/engine/DisplayCadence.kt
+android/app/src/main/kotlin/com/vigil/engine/DotNet.kt
 android/app/src/main/kotlin/com/vigil/engine/Engine.kt
 android/app/src/main/kotlin/com/vigil/engine/EnginePanel.kt
 android/app/src/main/kotlin/com/vigil/engine/EngineText.kt
@@ -79,6 +80,7 @@ android/app/src/test/kotlin/com/vigil/engine/ControllerStateTest.kt
 android/app/src/test/kotlin/com/vigil/engine/DemoGameTest.kt
 android/app/src/test/kotlin/com/vigil/engine/DesktopOverlaysTest.kt
 android/app/src/test/kotlin/com/vigil/engine/DisplayCadenceTest.kt
+android/app/src/test/kotlin/com/vigil/engine/DotNetTest.kt
 android/app/src/test/kotlin/com/vigil/engine/GameDriveTest.kt
 android/app/src/test/kotlin/com/vigil/engine/GameResolutionTest.kt
 android/app/src/test/kotlin/com/vigil/engine/HardwareOptionsTest.kt
@@ -581,5 +583,6 @@ tools/vigil_dashboard.html
 tools/vigil_frame_capture.py
 tools/vigil_frame_report.py
 tools/wine-mono/dung.sh
+tools/wine-mono/goi.py
 tools/wine-mono/mono.patch
 tools/wine-mono/wine-mono.patch

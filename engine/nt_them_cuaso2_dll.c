@@ -273,7 +273,9 @@ static bool clr_put(const char *win, const u8 *data, u32 size) { // chỉ ghi kh
     return true;
 }
 _Noreturn void clr_main(Cpu *c); // clr_core.c: bộ chạy .NET viết riêng, bật bằng VIGIL_CLR=native
+void mono_wait(void); // nt_core.c
 static _Noreturn void net_main(Cpu *c) {
+    if (!clr_here()) mono_wait();
     const char *own = getenv("VIGIL_CLR");
     if (own && !strcmp(own, "native")) clr_main(c);
     if (clr_here()) {

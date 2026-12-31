@@ -1,12 +1,16 @@
 #!/bin/sh
 # Dựng Wine Mono 11.3.0 từ mã nguồn để engine chạy chương trình .NET Framework 4.x (gồm Windows Forms).
 # Bỏ WPF, FNA, MonoDX. Giấy phép của Wine Mono: GPL-2.0-or-later, LGPL-2.1-only, MPL-1.1 (xem tệp COPYING trong mã nguồn).
-# Cần sẵn: git, python3, mono-devel (mcs), gettext, libgdiplus, autoconf, automake, libtool, mingw-w64 (x86_64 và i686).
+# Cần sẵn: git, python3, mono-devel (mcs), gettext, libgdiplus, autoconf, automake, libtool, bison, cmake, xz, mingw-w64 (x86_64 và i686).
 # Cách dùng: sh tools/wine-mono/dung.sh <thư mục chưa có>
-# Kết quả: <thư mục>/image — chép vào C:\windows\mono\mono-2.0 trong ổ C của Vigil.
+# Kết quả trong thư mục đó:
+#   image               đặt VIGIL_MONO trỏ tới đây, hoặc chép vào C:\windows\mono\mono-2.0 trong ổ C của Vigil
+#   wine-mono.tar.xz    image đã nén, để chạy trên máy tính
+#   wine-mono.zip       cho app Android: chép vào android/app/src/main/assets/ rồi dựng APK (goi.py nói rõ cách gói)
 set -eu
 DICH=${1:?cách dùng: dung.sh <thư mục chưa có>}
 HERE=$(cd "$(dirname "$0")" && pwd)
+case $DICH in /*) ;; *) DICH=$PWD/$DICH ;; esac
 
 git clone --depth 1 --branch wine-mono-11.3.0 https://github.com/wine-mono/wine-mono "$DICH"
 cd "$DICH"
@@ -29,4 +33,17 @@ make -j"$J" libmono-2.0-x86_64.dll libmono-2.0-x86.dll
 make -j"$J" MonoPosixHelper-x86_64.dll MonoPosixHelper-x86.dll Accessibility.dll System.Windows.Forms.dll mscorlib.dll
 # Bỏ phần chỉ dùng để biên dịch: còn khoảng 96 MB (25 MB khi nén xz)
 rm -rf image/lib/mono/*-api image/lib/mono/msbuild image/lib/mono/xbuild image/lib/mono/xbuild-frameworks image/lib/mono/lldb
-echo "Xong: $DICH/image"
+find image -xtype l -delete # liên kết tới phần vừa bỏ hoặc không dựng
+
+# Giấy phép và nơi lấy mã nguồn đi kèm mọi gói
+mkdir -p image/LICENSES
+cp COPYING image/LICENSES/COPYING
+cp mono/LICENSE image/LICENSES/mono-LICENSE
+cat > image/LICENSES/VIGIL-BUILD.txt <<'HET'
+Wine Mono 11.3.0, dựng từ mã nguồn cho Vigil Engine.
+Nguồn: https://github.com/wine-mono/wine-mono, tag wine-mono-11.3.0, kèm các bản vá và kịch bản dựng ở tools/wine-mono/ trong kho https://github.com/Gradi0us/Vigil-Engine.
+Giấy phép: xem các tệp trong thư mục này (GPL-2.0-or-later, LGPL-2.1-only, MPL-1.1 và giấy phép của Mono).
+HET
+tar -C image -cJf wine-mono.tar.xz .
+python3 -I "$HERE/goi.py" image wine-mono.zip
+echo "Xong: $DICH/image, wine-mono.tar.xz, wine-mono.zip"

@@ -13,7 +13,7 @@ Cập nhật 24/12/2026 sau vòng sáu. Xếp theo mức chặn game thật. M�
 ## 2. Chặn một số game
 
 - **Java**: Java 17 (x64) đã chạy trên máy thật, gồm cửa sổ Swing. Java 8 mới thử trên máy tính; các bản khác chưa thử.
-- **.NET**: chưa có, EXE viết bằng .NET báo rõ rồi dừng.
+- **.NET Framework**: chạy bằng Wine Mono khi APK có kèm `wine-mono.zip` (xem `android/README.md`). Chưa có WPF, biểu đồ `DataVisualization`; .NET Core và .NET 5 trở lên chưa thử.
 - **DirectStorage nén GDEFLATE**: trả lỗi, game nén tài nguyên kiểu này chưa chạy.
 - **ExecuteIndirect** do GPU ghi: đúng kết quả nhưng phải chờ GPU giữa khung; nằm giữa một query thì bị bỏ qua, có nhật ký.
 - **Ảnh BC trên GPU không đọc được BC**: mở nén ngay trên GPU, đúng hình nhưng tốn 4 tới 8 lần bộ nhớ. `gpu.astc` giữ nguyên cỡ nhưng mất chút chất lượng (BC7 51 dB, BC3 39 dB) và chưa chạy trên GPU nào: chỉ bật khi chủ dự án đồng ý. Không có ảnh chia ô (tiled) trên máy đó.

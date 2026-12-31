@@ -1,0 +1,42 @@
+# Dựng Wine Mono từ mã nguồn (tools/wine-mono/dung.sh, chừng 45 phút) và giữ trong cache tới khi thư mục đó đổi.
+# Workflow khác gọi bằng "uses"; kết quả là artifact wine-mono gồm wine-mono.tar.xz (máy tính) và wine-mono.zip (app Android).
+name: wine-mono
+on:
+  workflow_call:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        id: kho
+        with:
+          path: out/wine-mono
+          key: wine-mono-${{ hashFiles('tools/wine-mono/**') }}
+      - name: Cài công cụ dựng
+        if: steps.kho.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq mono-devel gettext libgdiplus autoconf automake libtool bison cmake pkg-config mingw-w64 xz-utils python3 > /dev/null
+      - name: Dựng
+        if: steps.kho.outputs.cache-hit != 'true'
+        run: |
+          sh tools/wine-mono/dung.sh "$RUNNER_TEMP/wine-mono" > "$RUNNER_TEMP/dung.log" 2>&1 || { tail -200 "$RUNNER_TEMP/dung.log"; exit 1; }
+          mkdir -p out/wine-mono
+          mv "$RUNNER_TEMP/wine-mono/wine-mono.tar.xz" "$RUNNER_TEMP/wine-mono/wine-mono.zip" out/wine-mono/
+      - name: Kiểm gói
+        run: |
+          ls -l out/wine-mono
+          unzip -tq out/wine-mono/wine-mono.zip
+          unzip -p out/wine-mono/wine-mono.zip VERSION
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wine-mono
+          path: out/wine-mono
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7

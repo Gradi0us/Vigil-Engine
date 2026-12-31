@@ -4,3 +4,4 @@ Copyright 2026 Gradi0us
 android/khronos/ chứa đầu tệp Vulkan và SPIR-V của The Khronos Group Inc., theo giấy phép ghi trong từng tệp.
 android/gradlew, android/gradlew.bat, android/gradle/wrapper/ thuộc Gradle, theo Apache License 2.0.
 engine/nt_uni.inc sinh bởi tools/bang_uni.py từ Unicode Character Database 15.1.0, Copyright 1991-2023 Unicode, Inc., theo Unicode License v3 (https://www.unicode.org/license.txt).
+Bộ chạy .NET Wine Mono 11.3.0 không nằm trong kho mã. Bản APK có kèm nó mang theo giấy phép (GPL-2.0-or-later, LGPL-2.1-only, MPL-1.1, giấy phép Mono) trong assets/wine-mono.zip, thư mục LICENSES; mã nguồn và cách dựng: tools/wine-mono/.
