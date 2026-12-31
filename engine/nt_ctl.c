@@ -316,7 +316,7 @@ static bool edit_insert(Win *w, Edit *e, const u16 *s, int n) { // thay đoạn 
     if (t) {
         const u16 *o = edit_text(w); int m = a;
         memcpy(t, o, (size_t)a * 2);
-        for (int i = 0; i < k; i++) { u16 ch = s[i]; if (!(w->style & 4) && (ch == '\r' || ch == '\n')) break; if (w->style & 8) ch = wup(ch); else if (w->style & 0x10) ch = wlow(ch); t[m++] = ch; }
+        for (int i = 0; i < k; i++) { u16 ch = s[i]; if (w->style & 8) ch = wup(ch); else if (w->style & 0x10) ch = wlow(ch); t[m++] = ch; }
         memcpy(t + m, o + b, (size_t)(len - b) * 2);
         t[m + len - b] = 0;
         free(w->title);
@@ -483,7 +483,6 @@ static u64 edit_proc(u32 h, u32 msg, u64 wp, u64 lp, bool uni) {
         break; }
     case WM_SETTEXT: {
         r = def_proc(h, msg, wp, lp, uni);
-        if (!multi && w->title) for (u16 *p = w->title; *p; p++) if (*p == '\r' || *p == '\n') { *p = 0; break; }
         e->sel0 = e->sel1 = 0; e->modified = false; e->stale = true; e->top = e->xoff = 0; free(e->old); e->old = NULL;
         edit_show(h, w, e);
         if (multi) redraw(h); else edit_changed(h);
@@ -493,12 +492,12 @@ static u64 edit_proc(u32 h, u32 msg, u64 wp, u64 lp, bool uni) {
         if (b > a && !e->pass) { gui_lock(); clip_put(text + a, b - a); gui_unlock(); if (msg == WM_CUT) edit_type(h, w, e, NULL, 0, false); }
         return 0; }
     case WM_CLEAR: if (e->sel0 != e->sel1) edit_type(h, w, e, NULL, 0, false); return 0;
-    case WM_PASTE: { u16 *t = NULL; if (clip_text(&t)) edit_type(h, w, e, t, (int)wlen(t), false); free(t); return 0; }
+    case WM_PASTE: { u16 *t = NULL; if (clip_text(&t)) { int n = (int)wlen(t); if (!multi) for (int i = 0; i < n; i++) if (t[i] == '\r' || t[i] == '\n') n = i; edit_type(h, w, e, t, n, false); } free(t); return 0; } // ô một dòng chỉ cắt ở chỗ xuống dòng khi dán; WM_SETTEXT, EM_REPLACESEL giữ nguyên chữ như Windows
     case WM_UNDO: case 0xc7: { // EM_UNDO
         if (!e->old) return 0;
         u16 *now = wdup(text); const int a = e->sel0, b = e->sel1;
         gui_lock(); free(w->title); w->title = e->old; gui_unlock();
-        e->sel0 = e->old0; e->sel1 = e->old1; e->old = now; e->old0 = a; e->old1 = b; e->stale = true; e->typing = false;
+        e->sel0 = e->old0; e->sel1 = e->old1; e->old = now; e->old0 = a; e->old1 = b; e->stale = e->modified = true; e->typing = false;
         edit_show(h, w, e); edit_changed(h);
         return 1; }
     case EM_REPLACESEL: { u16 *t = dup_text(lp, uni); edit_type(h, w, e, t, t ? (int)wlen(t) : 0, false); if (!wp) { free(e->old); e->old = NULL; } free(t); return 0; }
@@ -1009,7 +1008,7 @@ static u64 scrollbar_proc(u32 h, u32 msg, u64 wp, u64 lp, bool uni) {
 API(user32_GetComboBoxInfo) { // COMBOBOXINFO
     u8 *o = P(u8, 1); bool ok = false;
     gui_lock();
-    const Win *w = win_get(arg(c, 0)); const Combo *k = w && w->cls->native == combo_proc ? w->ctl : NULL;
+    const Win *w = win_get(arg(c, 0)); const Combo *k = w && w->ctl_free == combo_free ? w->ctl : NULL; // cả lớp con của chương trình (superclass)
     if (k && o) { const Rect f = combo_field(w), all = client_box(w), b = { f.r, f.t, all.r - 1, f.b }; const u32 st = w->style & 3 ? 0 : 0x8000; const u64 h[3] = { w->h, k->edit, k->list }; memcpy(o + 4, &f, 16); memcpy(o + 20, &b, 16); memcpy(o + 36, &st, 4); memcpy(o + 40, h, 24); ok = true; }
     gui_unlock();
     return ok;

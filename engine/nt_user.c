@@ -2246,9 +2246,10 @@ static u32 make_window(const Make *k_, u32 *error) {
     return ok ? h : 0;
 }
 static u32 mdi_window(const Make *k, u32 *error); // nt_mdi.inc
+struct Mdi; static struct Mdi *mdi_of(u32 h);
 static u64 create_window(Cpu *c, bool wide) {
     const Make m = { .ex = U32(0), .cls = arg(c, 1), .title = arg(c, 2), .style = U32(3), .x = I32(4), .y = I32(5), .cx = I32(6), .cy = I32(7), .parent = arg(c, 8), .menu = arg(c, 9), .inst = arg(c, 10), .param = arg(c, 11), .wide = wide };
-    gui_lock(); const Win *up = m.ex & 0x40 ? win_get(m.parent) : NULL; const bool mdi = up && up->cls && up->cls->native == mdi_proc; gui_unlock();
+    gui_lock(); const Win *up = m.ex & 0x40 ? win_get(m.parent) : NULL; const bool mdi = up && mdi_of(up->h); gui_unlock();
     u32 err = 0; const u32 h = mdi ? mdi_window(&m, &err) : make_window(&m, &err);
     if (!h) set_err(c, err ? err : 1400);
     return h;

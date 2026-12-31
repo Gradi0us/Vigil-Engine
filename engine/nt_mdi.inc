@@ -2,9 +2,9 @@
 enum { WM_CHILDACTIVATE = 0x22, WM_MDICREATE = 0x220, WM_MDIDESTROY, WM_MDIACTIVATE, WM_MDIRESTORE, WM_MDINEXT, WM_MDIMAXIMIZE, WM_MDITILE, WM_MDICASCADE, WM_MDIICONARRANGE, WM_MDIGETACTIVE,
        WM_MDISETMENU = 0x230, WM_MDIREFRESHMENU = 0x234, WM_ENTERSIZE = 0x231, EX_MDICHILD = 0x40, MDIS_ALLCHILDSTYLES = 1, MDI_LISTED = 9 };
 typedef struct { u64 cls, title, owner; i32 x, y, cx, cy; u32 style; u64 param; } MdiCreate; // MDICREATESTRUCT
-typedef struct { bool ready; u32 active, first; u64 menu; int count, listed; u16 *title; } Mdi; // menu: menu Window; listed: số mục đã thêm vào cuối nó; title: tên khung khi chưa ghép tên con
+typedef struct Mdi { bool ready; u32 active, first; u64 menu; int count, listed; u16 *title; } Mdi; // menu: menu Window; listed: số mục đã thêm vào cuối nó; title: tên khung khi chưa ghép tên con
 static void mdi_free(Win *w) { free(((Mdi *)w->ctl)->title); }
-static Mdi *mdi_of(u32 h) { Win *w = win_get(h); return w && w->cls && w->cls->native == mdi_proc ? w->ctl : NULL; } // giữ khoá
+static Mdi *mdi_of(u32 h) { Win *w = win_get(h); return w && w->ctl_free == mdi_free ? w->ctl : NULL; } // giữ khoá; nhận theo dữ liệu riêng vì lớp có thể là lớp con của chương trình (superclass)
 static bool mdi_child(const Win *w) { return w && w->ex & EX_MDICHILD && w->parent && !w->dying; }
 static u32 mdi_frame(u32 h) { gui_lock(); const Win *w = win_get(h); const u32 f = w && w->parent ? w->parent->h : 0; gui_unlock(); return f; }
 static int mdi_list(u32 h, u32 *l, int n) { // các con theo thứ tự tạo ra (id tăng dần)
@@ -63,7 +63,7 @@ static void mdi_switch(u32 h, u32 to) { // đổi con đang hoạt động; to =
     if (live) { send(from, WM_NCACTIVATE, 0, to); send(from, WM_MDIACTIVATE, from, to); }
     if (to) {
         set_pos(to, 0, 0, 0, 0, 0, NOMOVE | NOSIZE | NOACTIVATE);
-        if (big) { show_window(to, 3); if (live) show_window(from, 9); } // chế độ phóng to đi theo con đang hoạt động
+        if (big) { show_window(to, 3); if (live) show_window(from, 4); } // thu về mà không kích hoạt, kẻo hai con giành nhau mãi; chế độ phóng to đi theo con đang hoạt động
         send(to, WM_NCACTIVATE, lit, from);
         if (keys) set_focus(to);
         send(to, WM_MDIACTIVATE, from, to);
@@ -107,7 +107,7 @@ static u32 mdi_make(u32 h, u32 ex, const MdiCreate *k, u64 param, bool wide, u32
     if (show) {
         if (min) show_window(n, 7);
         else {
-            show_window(n, max && !was ? 3 : 5); // có con đang phóng to thì mdi_switch lo việc chuyển
+            show_window(n, max && (!was || style & WS_MAXIMIZE) ? 3 : 5); // chỉ vì con trước đang phóng to thì mdi_switch lo việc chuyển
             mdi_switch(h, n);
         }
     }

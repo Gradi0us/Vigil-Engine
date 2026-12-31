@@ -496,7 +496,8 @@ static void head_free(Win *w) { Head *t = w->ctl; for (int i = 0; i < t->n; i++)
 static int head_x(const Head *t, int i) { int x = 0; for (int k = 0; k < t->n && t->order[k] != i; k++) x += t->c[t->order[k]].w; return x; }
 static int head_w(const Head *t) { int x = 0; for (int k = 0; t && k < t->n; k++) x += t->c[k].w; return x; }
 static int head_hit(const Head *t, int x, bool *edge) { *edge = false; int l = 0; for (int k = 0; k < t->n; k++) { const int i = t->order[k]; l += t->c[i].w; if (abs(x - l) <= 4) { *edge = true; return i; } if (x < l) return i; } return -1; }
-static u64 head_tell(u32 h, const Head *t, int code, int i) { HdItem k = { .mask = 1, .cx = i >= 0 && i < t->n ? t->c[i].w : 0 }; struct { NmHdr hdr; i32 item, button; HdItem *k; } n = { .item = i, .k = &k }; return wm_notify(h, parent_uni(h) ? code - 20 : code, &n); }
+static u64 head_send(u32 h, int code, int i, const HdItem *k) { struct { NmHdr hdr; i32 item, button; const HdItem *k; } n = { .item = i, .k = k }; return wm_notify(h, parent_uni(h) ? code - 20 : code, &n); }
+static u64 head_tell(u32 h, const Head *t, int code, int i) { HdItem k = { .mask = 1, .cx = i >= 0 && i < t->n ? t->c[i].w : 0 }; return head_send(h, code, i, &k); }
 static void lv_columns(u32 list);
 static void head_changed(u32 h, const Head *t) { redraw(h); if (t->list) lv_columns(t->list); }
 static u64 header_proc(u32 h, u32 msg, u64 wp, u64 lp, bool uni) {
@@ -553,13 +554,14 @@ static u64 header_proc(u32 h, u32 msg, u64 wp, u64 lp, bool uni) {
         for (int q = 0; q < t->n && k->mask & 0x80; q++) if (t->order[q] == i) k->order = q;
         return 1;
     case 0x1204: case 0x120c:
-        if (!k || !have) return 0;
+        if (!k || !have || head_send(h, -300, i, k) || win_get(h) != w || i >= t->n) return 0; // HDN_ITEMCHANGING: cha có quyền từ chối
         if (k->mask & 1) t->c[i].w = MAX(k->cx, 0);
         if (k->mask & 2) free(t->c[i].text), t->c[i].text = text_arg(k->text, msg == 0x120c);
         if (k->mask & 4) t->c[i].fmt = k->fmt;
         if (k->mask & 8) t->c[i].data = k->data;
         if (k->mask & 0x20) t->c[i].image = k->image;
         head_changed(h, t);
+        head_send(h, -301, i, k); // HDN_ITEMCHANGED
         return 1;
     case 0x1205: { // HDM_LAYOUT { RECT *, WINDOWPOS * }
         const u64 *v = (const u64 *)lp; if (!v || !v[0] || !v[1]) return 0;
@@ -938,6 +940,9 @@ static u64 listview_proc(u32 h, u32 msg, u64 wp, u64 lp, bool uni) {
     case 0x1007: case 0x104d: return (u64)(i64)lv_insert(h, w, t, k, msg == 0x104d);
     case 0x1008: // LVM_DELETEITEM
         if (!have) return 0;
+        const bool lit = t->focus == i;
+        lv_set_state(h, w, t, i, 0, 3); // bỏ chọn và bỏ tiêu điểm, có báo LVN_ITEMCHANGED
+        if (win_get(h) != w || i >= t->n) return 1;
         lv_tell(h, -103, i, 0, 0, 0, 0, (Pt){ 0, 0 }, lv_data(t, i));
         if (win_get(h) != w || i >= t->n) return 1;
         if (t->r) lv_row_free(&t->r[i]), memmove(t->r + i, t->r + i + 1, (size_t)(t->n - 1 - i) * sizeof(*t->r));
@@ -945,6 +950,8 @@ static u64 listview_proc(u32 h, u32 msg, u64 wp, u64 lp, bool uni) {
         t->n--;
         if (t->focus == i) t->focus = -1; else if (t->focus > i) t->focus--;
         if (t->mark == i) t->mark = -1; else if (t->mark > i) t->mark--;
+        if (lit && t->n) lv_set_state(h, w, t, MIN(i, t->n - 1), 1, 1); // dòng thế chỗ nhận tiêu điểm
+        if (win_get(h) != w) return 1;
         lv_to(h, w, t, t->top, t->xoff); redraw(h);
         return 1;
     case 0x1009: { // LVM_DELETEALLITEMS
@@ -1019,8 +1026,8 @@ static u64 listview_proc(u32 h, u32 msg, u64 wp, u64 lp, bool uni) {
             if (win_get(h) != w) return 0;
             if (title && i == hd->n - 1) v = MAX(v, width(w->cr) - head_x(hd, i)); // cột cuối: hết phần còn trống
         }
-        hd->c[i].w = v; redraw(t->head); lv_columns(h);
-        return 1; }
+        const HdItem to = { .mask = 1, .cx = v };
+        return send(t->head, 0x120c, i, &to); }
     case 0x101f: return t->head;
     case 0x1022: if (lp) { const Pt e = lv_extent(w, t); *(Rect *)lp = (Rect){ -t->xoff, table ? lv_y0(t) : -t->top, e.x - t->xoff, table ? lv_y0(t) + e.y * lv_h(w, t) : e.y - t->top }; } return lp != 0;
     case 0x1023: return t->text;

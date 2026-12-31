@@ -1219,7 +1219,7 @@ API(xinput9_1_0_XInputSetState) { return pad_rumble(c); }
     X(user32, TranslateAcceleratorW) X(user32, TranslateMessage) X(user32, UnhookWindowsHook) X(user32, UnhookWindowsHookEx) X(user32, UnionRect) X(user32, UnregisterClassA) \
     X(user32, UnregisterClassW) X(user32, UpdateLayeredWindow) X(user32, UpdateWindow) X(user32, ValidateRect) X(user32, ValidateRgn) X(user32, VkKeyScanA) X(user32, VkKeyScanW) \
     X(user32, WaitMessage) X(user32, WindowFromDC) X(user32, WindowFromPoint) X(user32, keybd_event) X(user32, mouse_event) X(user32, vg_button) X(user32, vg_combo) X(user32, vg_dialog) \
-    X(user32, vg_edit) X(user32, vg_header) X(user32, vg_link) X(user32, vg_listbox) X(user32, vg_listview) X(user32, vg_menuwin) X(user32, vg_plain) X(user32, vg_progress) \
+    X(user32, vg_edit) X(user32, vg_header) X(user32, vg_link) X(user32, vg_listbox) X(user32, vg_listview) X(user32, vg_mdi) X(user32, vg_menuwin) X(user32, vg_plain) X(user32, vg_progress) \
     X(user32, vg_scrollbar) X(user32, vg_static) X(user32, vg_statusbar) X(user32, vg_subclass) X(user32, vg_tab) X(user32, vg_toolbar) X(user32, vg_tooltip) X(user32, vg_trackbar) \
     X(user32, vg_treeview) X(user32, vg_updown) X(user32, wsprintfA) X(user32, wsprintfW) X(user32, wvsprintfA) X(user32, wvsprintfW) X(gdi32, AbortPath) X(gdi32, AddFontMemResourceEx) \
     X(gdi32, AddFontResourceA) X(gdi32, AddFontResourceW) X(gdi32, AngleArc) X(gdi32, Arc) X(gdi32, ArcTo) X(gdi32, BeginPath) X(gdi32, BitBlt) X(gdi32, Chord) X(gdi32, CloseFigure) \
