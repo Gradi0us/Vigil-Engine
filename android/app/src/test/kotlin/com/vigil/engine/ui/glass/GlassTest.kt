@@ -52,6 +52,44 @@ class GlassTest {
         }
     }
 
+    @Test fun defaultTintAndSliderEndpoints() {
+        for (style in arrayOf(GlassStyle.DOCK, GlassStyle.MENU_BAR, GlassStyle.MENU, GlassStyle.PANEL,
+            GlassStyle.SIDEBAR, GlassStyle.TOOLBAR, GlassStyle.KNOB)) {
+            assertEquals(0, style.opacity(-1f))
+            assertEquals(255, style.opacity(2f))
+            var previous = -1
+            for (i in 0..100) {
+                val current = style.opacity(i / 100f)
+                assertTrue(current >= previous)
+                previous = current
+            }
+            assertTrue(style.opacity(.62f) < 100)
+            if (!style.text) assertTrue(style.opacity(.62f) < 42)
+        }
+    }
+
+    @Test fun lensAndBlurBudgets() {
+        assertFalse(GlassStyle.DOCK.text)
+        assertFalse(GlassStyle.KNOB.text)
+        assertTrue(GlassStyle.DOCK.blur in 3f..4f)
+        assertEquals(24f, GlassStyle.SIDEBAR.blur, 0f)
+        for (style in arrayOf(GlassStyle.PANEL, GlassStyle.MENU)) {
+            assertTrue(style.blur in 8f..10f)
+            assertTrue(style.text)
+        }
+        for (style in arrayOf(GlassStyle.MENU, GlassStyle.PANEL, GlassStyle.DOCK)) {
+            assertTrue(style.bend in 24f..40f)
+            assertTrue(style.rim in 16f..22f)
+            assertTrue(style.saturate in 1.5f..1.8f)
+            assertTrue(style.scale >= .5f)
+        }
+        for (style in arrayOf(GlassStyle.MENU_BAR, GlassStyle.SIDEBAR)) {
+            assertEquals(0f, style.rim, 0f)
+            assertEquals(0f, style.shadow, 0f)
+            assertTrue(style.text)
+        }
+    }
+
     @Test fun absoluteBlackAndWhite() {
         assertEquals(21.0, Contrast.ratio(Contrast.luminance(0), Contrast.luminance(0xffffff)), .0001)
         assertEquals(1.0, Contrast.ratio(.2, .2), 0.0)

@@ -189,7 +189,7 @@ open class BackdropSource(c: Context) : FrameLayout(c), Backdrop, ViewTreeObserv
         if (GlassTier.current(canvas.isHardwareAccelerated) != GlassTier.BITMAP && node.hasDisplayList()) {
             background?.draw(canvas)
             canvas.drawRenderNode(node)
-        } else preview?.draw(canvas)
+        } else preview?.draw(canvas, (pane as? GlassPane)?.glass)
         canvas.restore()
     }
 }
@@ -251,7 +251,7 @@ class BitmapBackdrop(private val anchor: View? = null) : Backdrop {
         if (!full) canvas.translate(bounds.left, bounds.top)
         canvas.scale((if (full) view.width.toFloat() else bounds.width()) / image.width,
             (if (full) view.height.toFloat() else bounds.height()) / image.height)
-        if (GlassTier.current(canvas.isHardwareAccelerated) == GlassTier.BITMAP) preview?.draw(canvas)
+        if (GlassTier.current(canvas.isHardwareAccelerated) == GlassTier.BITMAP) preview?.draw(canvas, (pane as? GlassPane)?.glass)
         else canvas.drawBitmap(image, null, imageRect, paint)
         canvas.restore()
     }

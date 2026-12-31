@@ -17,12 +17,19 @@ import kotlin.math.ceil
 
 @TargetApi(31)
 internal class GlassEffects(style: GlassStyle, density: Float) {
-    private val scale = if (style.blur < 6f) .5f else .25f
+    private val scale = style.scale
     private val blur = (style.blur * density * scale).coerceAtLeast(.1f)
-    private val pad = ceil(blur * 2 + style.bend * density * scale).toInt().coerceAtLeast(10)
+    // Tia luôn hướng vào trong, khoảng thừa chỉ cần đủ cho bộ lọc mờ và hàng dữ liệu.
+    private val pad = ceil(blur * 2).toInt().coerceAtLeast(4)
     private val scene = RenderNode("Glass blur")
-    private val lens = if (Build.VERSION.SDK_INT >= 33 && style.rim > 0)
-        Lens(pad, style.rim * density * scale, style.bend * density * scale) else null
+    private val lens = if (Build.VERSION.SDK_INT >= 33 && style.rim > 0) {
+        try {
+            Lens(pad, style, density * scale)
+        } catch (error: IllegalArgumentException) {
+            android.util.Log.w("Glass", "Không tạo được thấu kính, dùng lớp mờ", error)
+            null
+        }
+    } else null
 
     init {
         val colors = ColorMatrix().apply { setSaturation(style.saturate) }
@@ -31,7 +38,7 @@ internal class GlassEffects(style: GlassStyle, density: Float) {
     }
 
     fun draw(canvas: Canvas, pane: View, source: Backdrop, r: RectF, radius: Float,
-             press: Float, tier: GlassTier, dirty: Boolean, base: Int) {
+             press: Float, tier: GlassTier, dirty: Boolean, base: Int, tint: Paint): Boolean {
         val width = r.width() * scale
         val height = r.height() * scale
         if (dirty || !scene.hasDisplayList()) {
@@ -52,9 +59,11 @@ internal class GlassEffects(style: GlassStyle, density: Float) {
         canvas.clipRect(r)
         canvas.translate(r.left - pad / scale, r.top - pad / scale)
         canvas.scale(1 / scale, 1 / scale)
-        if (tier == GlassTier.LENS && lens != null) lens.draw(canvas, scene, width, height, radius * scale, press)
+        val refract = tier == GlassTier.LENS && lens != null
+        if (refract) lens.draw(canvas, scene, width, height, radius * scale, press, tint)
         else canvas.drawRenderNode(scene)
         canvas.restore()
+        return refract
     }
 
     fun release() {
@@ -64,13 +73,14 @@ internal class GlassEffects(style: GlassStyle, density: Float) {
 }
 
 @TargetApi(33)
-private class Lens(pad: Int, rim: Float, bend: Float) {
+private class Lens(pad: Int, style: GlassStyle, unit: Float) {
     private val output = RenderNode("Glass lens")
     private val data = Paint().apply { blendMode = BlendMode.SRC }
     private val shader = RuntimeShader(PROGRAM).apply {
         setFloatUniform("pad", pad.toFloat())
-        setFloatUniform("rim", rim)
-        setFloatUniform("bend", bend)
+        setFloatUniform("rim", style.rim * unit)
+        setFloatUniform("bend", style.bend * unit)
+        setFloatUniform("unitPx", unit)
     }
 
     init { output.setRenderEffect(RenderEffect.createRuntimeShaderEffect(shader, "scene")) }
@@ -85,11 +95,12 @@ private class Lens(pad: Int, rim: Float, bend: Float) {
         canvas.drawRect(offset + 1, 0f, offset + 2, 1f, data)
     }
 
-    fun draw(canvas: Canvas, scene: RenderNode, width: Float, height: Float, radius: Float, press: Float) {
+    fun draw(canvas: Canvas, scene: RenderNode, width: Float, height: Float, radius: Float, press: Float, tint: Paint) {
         output.setPosition(0, 0, scene.width, scene.height)
         val input = output.beginRecording()
         try {
             input.drawRenderNode(scene)
+            input.drawPaint(tint)
             encode(input, 0f, width)
             encode(input, 2f, height)
             encode(input, 4f, radius)
@@ -104,11 +115,13 @@ private class Lens(pad: Int, rim: Float, bend: Float) {
     fun release() = output.discardDisplayList()
 
     companion object {
+        // Tiết diện cung tròn. Chỗ độ dốc vượt 1 cho ảnh đảo chiều.
         private const val PROGRAM = """
             uniform shader scene;
             uniform float pad;
             uniform float rim;
             uniform float bend;
+            uniform float unitPx;
             float readSize(float x) {
                 float hi = float(scene.eval(float2(x + 0.5, 0.5)).a);
                 float lo = float(scene.eval(float2(x + 1.5, 0.5)).a);
@@ -117,24 +130,41 @@ private class Lens(pad: Int, rim: Float, bend: Float) {
             half4 main(float2 xy) {
                 float2 h = float2(readSize(0.0), readSize(2.0)) * 0.5;
                 float2 p = xy - pad - h;
-                float2 q = abs(p) - h;
-                float k = readSize(4.0);
-                if (max(q.x, q.y) < -rim - k) return scene.eval(xy);
-                float2 corner = max(q + k, float2(0.0));
-                float d = k - length(corner) - min(max(q.x, q.y) + k, 0.0);
-                if (d >= rim || d < -0.5) return scene.eval(xy);
-                float2 axis = q.x > q.y ? float2(1.0, 0.0) : float2(0.0, 1.0);
-                float2 n = sign(p) * (length(corner) > 0.001 ? normalize(corner) : axis);
-                float press = float(scene.eval(float2(6.5, 0.5)).a);
-                float edge = 1.0 - smoothstep(0.0, rim, d);
-                float2 shift = n * min(bend, min(h.x, h.y)) * edge;
-                float2 at = xy - shift * (0.48 + 0.4 * press);
+                float2 side = abs(p) - h;
+                float nearSide = max(side.x, side.y);
+                float radius = readSize(4.0);
+                if (nearSide < -max(rim, radius) || nearSide > 1.0) return scene.eval(xy);
+                float2 arc = max(side + radius, float2(0.0));
+                float len = length(arc);
+                float depth = max(radius, -nearSide) - len;
+                float band = min(rim, min(h.x, h.y));
+                if (band <= 0.0 || depth >= band || depth < -1.0) return scene.eval(xy);
+
+                float2 axis = side.x > side.y ? float2(1.0, 0.0) : float2(0.0, 1.0);
+                float2 normal = sign(p) * (len > 0.001 ? arc / len : axis);
+                float held = float(scene.eval(float2(6.5, 0.5)).a);
+                float u = clamp(1.0 - depth / band, 0.0, 1.0);
+                float sag = 1.0 - sqrt(max(0.0, 1.0 - u * u));
+                float travel = min(bend * (1.0 + held * 0.16), 1.65 * min(h.x, h.y));
+                float2 at = xy - normal * travel * sag;
                 half4 color = scene.eval(at);
-                if (press > 0.0) {
-                    float2 spread = shift * (0.045 * press);
-                    color.r = scene.eval(at + spread).r;
-                    color.b = scene.eval(at - spread).b;
+                if (u > 0.65) {
+                    float2 fringe = normal * unitPx * (0.85 + held * 0.45) * smoothstep(0.65, 1.0, u);
+                    color.r = scene.eval(at + fringe).r;
+                    color.b = scene.eval(at - fringe).b;
                 }
+
+                float facing = dot(normal, float2(-0.60, -0.80));
+                float along = dot(p / h, float2(-0.48, -0.52));
+                float lamp = smoothstep(0.08, 0.95, facing) * (0.62 + 0.38 * along);
+                float bounce = smoothstep(0.08, 0.95, -facing) * (0.62 - 0.38 * along);
+                float d = max(depth / unitPx, 0.0);
+                float glint = 1.0 - smoothstep(0.32, 1.18, d);
+                float halo = 1.0 - smoothstep(0.0, 8.0, d);
+                float shine = (lamp + 0.58 * bounce) * glint + (0.07 + 0.19 * lamp) * halo;
+                float shade = max(normal.y, 0.0) * halo * (1.0 - glint) * 0.19;
+                color.rgb *= half(1.0 - shade);
+                color.rgb = mix(color.rgb, half3(1.0), half(min(1.0, shine * (1.0 + held * 0.2))));
                 return color;
             }
         """

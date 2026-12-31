@@ -71,7 +71,7 @@ class GlassLab : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Look.initLanguage(this)
-        root = FrameLayout(this)
+        root = FrameLayout(this).apply { clipChildren = false }
         slop = ViewConfiguration.get(this).scaledTouchSlop
         watch = FrameWatch.of(root)
         val source = BackdropSource(this)
@@ -79,12 +79,29 @@ class GlassLab : Activity() {
         val rows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         repeat(48) { i ->
             val accent = Accent.entries[i % Accent.entries.size]
-            rows.addView(label(Look.t(accent.vi, accent.en) + "  " + (i + 1)).apply {
-                setBackgroundColor(if (palette.dark) accent.dark else accent.light)
+            val row = object : FrameLayout(this) {
+                private val bars = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = palette.onAccent
+                    alpha = 110
+                    strokeWidth = Ui.dp(context, Dim.LIGHT_GAP / 2)
+                }
+                private val step = px(Dim.DOCK_CELL)
+                override fun onDraw(canvas: Canvas) {
+                    super.onDraw(canvas)
+                    var x = -step
+                    while (x < width) {
+                        canvas.drawLine(x.toFloat(), 0f, (x + step).toFloat(), height.toFloat(), bars)
+                        x += step
+                    }
+                }
+            }
+            row.setBackgroundColor(if (palette.dark) accent.dark else accent.light)
+            row.addView(label(Look.t(accent.vi, accent.en) + "  " + (i + 1)).apply {
                 setTextColor(palette.text)
                 gravity = Gravity.START or Gravity.CENTER_VERTICAL
                 setPadding(pad, 0, pad, 0)
-            }, MATCH_PARENT, px(Dim.DOCK_CELL))
+            }, MATCH_PARENT, MATCH_PARENT)
+            rows.addView(row, MATCH_PARENT, px(Dim.DOCK_CELL))
         }
         source.addView(object : ScrollView(this) {
             private var watching = false
@@ -185,21 +202,30 @@ class GlassLab : Activity() {
             })
         }, px(Dim.SIDEBAR), MATCH_PARENT)
         val actions = LinearLayout(this).apply { gravity = Gravity.CENTER }
-        dock.addView(HorizontalScrollView(this).apply {
+        // Làm giống Dock thật để phát hiện trường hợp kính che con cùng cha.
+        root.addView(HorizontalScrollView(this).apply {
             isFillViewport = true
             isHorizontalScrollBarEnabled = false
             addView(actions, WRAP_CONTENT, MATCH_PARENT)
-        }, MATCH_PARENT, MATCH_PARENT)
+        }, FrameLayout.LayoutParams(MATCH_PARENT, px(Dim.DOCK_CELL), Gravity.BOTTOM).apply {
+            setMargins(pad * 2, 0, pad * 2, pad / 2)
+        })
         fun button(name: String, spec: SpringSpec): View {
             val button = label(name).apply {
                 contentDescription = name
-                background = states()
+                background = GradientDrawable().apply {
+                    cornerRadius = Ui.dp(context, Dim.CONTROL_R)
+                    setColor(palette.window)
+                }
+                foreground = states()
                 minimumWidth = px(Dim.HIT)
                 setPadding(pad, 0, pad, 0)
                 isFocusable = true
                 setOnClickListener { play(spec, name) }
             }
-            actions.addView(button, WRAP_CONTENT, px(Dim.HIT))
+            actions.addView(button, LinearLayout.LayoutParams(WRAP_CONTENT, px(Dim.HIT)).apply {
+                marginEnd = pad / 3
+            })
             return button
         }
         button(Look.t("Mở", "Open"), Springs.WINDOW_OPEN)
