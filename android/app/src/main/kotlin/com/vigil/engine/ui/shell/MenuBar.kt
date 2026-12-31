@@ -20,6 +20,13 @@ import java.text.SimpleDateFormat
 
 internal class MenuBar(private val a: DesktopActivity, private val apps: AppRegistry) : FrameLayout(a) {
     private val rail = KitLine(a)
+    private val band = MenuBand(a, rail) { item, color ->
+        when (item) {
+            is TextView -> item.setTextColor(color)
+            is ImageView -> item.imageTintList = android.content.res.ColorStateList.valueOf(color)
+            is Status -> { item.pen.color = color; item.invalidate() }
+        }
+    }
     private val buttons = ArrayList<View>()
     private val groups = ArrayList<() -> List<MenuItem>>()
     private lateinit var title: TextView
@@ -44,12 +51,12 @@ internal class MenuBar(private val a: DesktopActivity, private val apps: AppRegi
     init {
         clipChildren = false
         clipToPadding = false
-        val bleed = px(2)
-        val strip = FrameLayout(a).apply { clipChildren = false; clipToPadding = false }
-        strip.addView(GlassPane(a, GlassStyle.MENU_BAR, apps.behind), LayoutParams(-1, -1).apply {
-            setMargins(-bleed, -bleed, -bleed, -bleed)
-        })
-        addView(strip, -1, px(Dim.MENU_BAR))
+        val glass = GlassPane(a, GlassStyle.MENU_BAR, a.paper.behind)
+        glass.samples = GlassSamples(a.paper.behind, 256, 7) { samples ->
+            band.update(samples)
+        }
+        addView(glass, -1, px(Dim.MENU_BAR))
+        addView(band, -1, px(Dim.MENU_BAR))
         rail.setPadding(px(10), 0, px(10), 0)
         addView(rail, -1, -1)
         rebuild()
@@ -95,6 +102,7 @@ internal class MenuBar(private val a: DesktopActivity, private val apps: AppRegi
         rail.addView(button, Line(if (button is ImageView) px(Dim.HIT) else -2, px(Dim.HIT)))
     }
     fun rebuild() {
+        band.reset()
         rail.removeAllViews()
         buttons.clear()
         groups.clear()
@@ -136,6 +144,10 @@ internal class MenuBar(private val a: DesktopActivity, private val apps: AppRegi
             !it.small && guests.area(it).top < apps.safe.barTop + px(Dim.MENU_BAR) && it.r - it.l > a.wide / 2
         }
         visibility = if (cover) INVISIBLE else VISIBLE
+    }
+    override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+        super.onLayout(changed, l, t, r, b)
+        band.arrange()
     }
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         // Chừa đủ chỗ cho đồng hồ ngay cả khi tên cửa sổ Windows rất dài.

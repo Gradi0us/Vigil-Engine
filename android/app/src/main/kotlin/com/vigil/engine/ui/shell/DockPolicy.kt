@@ -2,6 +2,20 @@ package com.vigil.engine.ui.shell
 
 import kotlin.math.abs
 
+/** Ảnh nằm giữa ô. Huy hiệu đi theo góc ảnh, cả khi cửa sổ đứng. */
+internal class DockPreview(width: Int, height: Int, size: Int) {
+    private val scale = minOf(size * 1.45f / width, size.toFloat() / height)
+    val image = Box(0f, 0f, width * scale, minOf(size.toFloat(), height * scale))
+    val badge = size * .4f
+    val slot = maxOf(size.toFloat(), image.w)
+    init {
+        image.x = (slot - image.w) / 2
+        image.y = (size - image.h) / 2
+    }
+    val badgeX = (image.right - badge * .85f).coerceIn(0f, slot - badge)
+    val badgeY = (image.bottom - badge * .7f).coerceIn(0f, size - badge)
+}
+
 internal fun dockScale(distance: Float, zoom: Float): Float {
     val k = (1f - abs(distance) / 2.5f).coerceIn(0f, 1f)
     return 1f + zoom * k * k * (3f - 2f*k)

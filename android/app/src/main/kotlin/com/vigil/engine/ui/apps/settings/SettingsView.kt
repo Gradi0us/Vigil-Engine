@@ -1,6 +1,7 @@
 package com.vigil.engine.ui.apps.settings
 
 import android.content.Context
+import com.vigil.engine.ui.glass.Contrast
 import android.graphics.Bitmap
 import android.graphics.Rect
 import android.os.Handler
@@ -77,11 +78,13 @@ class SettingsView(context: Context, internal val spec: SettingsSpec, internal v
         navigation = sidebarScroll(entries)
         side.addView(navigation, LinearLayout.LayoutParams(MATCH, 0, 1f))
         body.addView(side, px(Dim.SIDEBAR), MATCH)
-        body.addView(View(c).apply { setBackgroundColor(colors.line) }, maxOf(1, px(Dim.HAIRLINE)), MATCH)
+        // Pha trước màu vạch trên nền cửa sổ, tránh lộ lớp kính tối bên dưới.
+        val seam = Contrast.over(colors.window, colors.line) or Ui.BLACK
+        body.addView(View(c).apply { setBackgroundColor(seam) }, maxOf(1, px(Dim.HAIRLINE)), MATCH)
         val right = column().apply { setBackgroundColor(colors.window) }
         toolbar = Toolbar(c).apply { setPadding(px(Dim.GAP), 0, px(Dim.GAP), 0) }
         right.addView(toolbar, MATCH, px(Dim.TITLE))
-        right.addView(View(c).apply { setBackgroundColor(colors.line) }, MATCH, maxOf(1, px(Dim.HAIRLINE)))
+        right.addView(divider(c), MATCH, maxOf(1, px(Dim.HAIRLINE)))
         content = FrameLayout(c)
         right.addView(content, LinearLayout.LayoutParams(MATCH, 0, 1f))
         body.addView(right, LinearLayout.LayoutParams(0, MATCH, 1f))

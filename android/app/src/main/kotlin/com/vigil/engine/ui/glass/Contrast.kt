@@ -1,5 +1,6 @@
 package com.vigil.engine.ui.glass
 
+import com.vigil.engine.ui.theme.Ui
 import kotlin.math.pow
 
 /** Ghép theo kênh sRGB trước khi đổi sang độ chói tuyến tính theo WCAG. */
@@ -11,6 +12,12 @@ object Contrast {
 
     fun luminance(color: Int) = .2126 * linear[color ushr 16 and 255] +
         .7152 * linear[color ushr 8 and 255] + .0722 * linear[color and 255]
+
+    fun foreground(pixel: Int): Int {
+        val l = luminance(pixel)
+        return if (ratio(1.0, l) >= ratio(0.0, l)) Ui.WHITE
+            else Ui.BLACK
+    }
 
     fun ratio(first: Double, second: Double) = (maxOf(first, second) + .05) / (minOf(first, second) + .05)
 
