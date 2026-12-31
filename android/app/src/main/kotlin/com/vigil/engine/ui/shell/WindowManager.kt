@@ -1,0 +1,375 @@
+package com.vigil.engine.ui.shell
+
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.graphics.RectF
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.View
+import android.widget.FrameLayout
+import com.vigil.engine.Store
+import com.vigil.engine.ui.glass.Backdrop
+import com.vigil.engine.ui.kit.Sheet
+import com.vigil.engine.ui.motion.Genie
+import com.vigil.engine.ui.motion.Motion
+import com.vigil.engine.ui.motion.Springs
+import com.vigil.engine.ui.theme.Dim
+import com.vigil.engine.ui.theme.Ui
+
+private const val WINDOWS = "ui.windows"
+
+private tailrec fun Context.owner(): Activity = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.owner()
+    else -> error("WindowHost.activity")
+}
+
+internal fun Box.rect() = RectF(x, y, right, bottom)
+private fun RectF.box() = Box(left, top, width(), height())
+
+class WindowManager(
+    private val root: FrameLayout, private val backdrop: Backdrop,
+    private val dockAnchor: (String) -> RectF?
+) {
+    private val c = root.context
+    private val density = c.resources.displayMetrics.density
+    private val prefs = Store.prefs(c)
+    private val saved = Placements.decode(try { prefs.getString(WINDOWS, null).orEmpty() }
+        catch (_: ClassCastException) { "" })
+    private val order = WindowOrder()
+    private val entries = mutableMapOf<String, Entry>()
+    private var overview: Overview? = null
+    private val hint = SnapPreview(c)
+    private val windows: FrameLayout = object : FrameLayout(c) {
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            val w = MeasureSpec.getSize(widthMeasureSpec)
+            val h = MeasureSpec.getSize(heightMeasureSpec)
+            if (w > 0 && h > 0 && (w != measuredWidth || h != measuredHeight)) resize(w, h)
+            super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+        }
+        private fun resize(w: Int, h: Int) {
+            val top = minOf(Ui.dp(c, Dim.MENU_BAR), (h - 1).toFloat())
+            this@WindowManager.layout = WindowLayout(Box(0f, top, w.toFloat(), h - top),
+                Ui.dp(c, Dim.SIDEBAR + Dim.HIT * 4), Ui.dp(c, Dim.TITLE * 4))
+            for (entry in entries.values.toList()) entry.fit()
+            hint.visibility = INVISIBLE
+        }
+        override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+            if (order.guest) return false
+            return key(event) || super.dispatchKeyEvent(event)
+        }
+        override fun onDetachedFromWindow() {
+            super.onDetachedFromWindow()
+            for (entry in entries.values.toList()) entry.release()
+        }
+    }
+    private lateinit var layout: WindowLayout
+    var onChange: () -> Unit = {}
+    val front: VigilApp? get() = entries[order.front]?.app
+    val list: List<VigilApp> get() = order.ids.mapNotNull { entries[it]?.app }
+    fun minimized(id: String) = order[id] == State.MINIMIZED
+    fun behind(id: String) = order[id] == State.BEHIND
+    fun title(id: String) = entries[id]?.caption
+
+    init {
+        root.addView(windows, -1, -1)
+        windows.addView(hint, -1, -1)
+    }
+
+    private fun preview(snap: Snap) {
+        if (snap == Snap.NONE) hint.visibility = View.INVISIBLE
+        else {
+            layout.target(snap, hint.box)
+            hint.invalidate()
+            hint.visibility = View.VISIBLE
+        }
+    }
+
+    private fun changed() {
+        val top = entries[order.front]
+        for (e in entries.values) {
+            e.frame.active = e === top
+            e.isFocusableInTouchMode = e === top
+            e.isFocusable = e === top
+            e.descendantFocusability = if (e === top) FrameLayout.FOCUS_AFTER_DESCENDANTS else FrameLayout.FOCUS_BLOCK_DESCENDANTS
+            if (e !== top && e.hasFocus()) e.clearFocus()
+        }
+        if (top != null && !top.hasFocus() && overview == null) top.requestFocus()
+        onChange()
+    }
+
+    fun open(app: VigilApp, from: RectF? = null) {
+        if (app.id in entries) return restore(app.id)
+        val entry = Entry(app, from?.box())
+        entries[app.id] = entry
+        order.show(app.id)
+        windows.addView(entry, -1, -1)
+        if (::layout.isInitialized) entry.fit()
+        entry.frame.install(app.view(entry))
+        app.shown()
+        changed()
+    }
+
+    fun close(id: String) {
+        val e = entries[id] ?: return
+        if (order[id] == State.CLOSING) return
+        e.remember()
+        order.hide(id, State.CLOSING)
+        changed()
+        e.dismiss()
+    }
+
+    fun minimize(id: String) {
+        val e = entries[id] ?: return
+        if (order[id] != State.VISIBLE) return
+        e.remember()
+        order.hide(id, State.MINIMIZED)
+        e.app.hidden()
+        changed()
+        e.shrink(true)
+    }
+
+    fun restore(id: String) {
+        val e = entries[id] ?: return
+        val previous = order[id]
+        if (order.front == id) return
+        order.show(id)
+        e.bringToFront()
+        e.visibility = View.VISIBLE
+        if (previous != State.VISIBLE) {
+            e.app.shown()
+            e.reveal(previous)
+        }
+        changed()
+    }
+
+    fun guestFront(rect: RectF?) {
+        var update = !order.guest
+        order.guest = true
+        for (e in entries.values.toList()) {
+            if (order[e.app.id] != State.VISIBLE) continue
+            if (rect != null && !RectF.intersects(rect, e.frame.pose.rect())) continue
+            order.hide(e.app.id, State.BEHIND)
+            update = true
+            e.app.hidden()
+            e.fade(true)
+        }
+        if (update) changed()
+    }
+
+    fun back(): Boolean {
+        overview?.let { it.dismiss(); return true }
+        val e = entries[order.front] ?: return false
+        e.frame.sheet?.let { it.dismiss(); return true }
+        return e.app.back()
+    }
+
+    fun key(event: KeyEvent): Boolean {
+        overview?.let { return it.handle(event) }
+        val e = entries[order.front] ?: return false
+        if (event.action != KeyEvent.ACTION_DOWN || event.repeatCount != 0) return false
+        if (event.keyCode == KeyEvent.KEYCODE_ESCAPE) {
+            e.frame.sheet?.let { it.dismiss(); return true }
+            return false
+        }
+        if (!event.isCtrlPressed) return false
+        when (event.keyCode) {
+            KeyEvent.KEYCODE_W -> close(e.app.id)
+            KeyEvent.KEYCODE_M -> minimize(e.app.id)
+            KeyEvent.KEYCODE_TAB -> order.cycle()?.let { restore(it) }
+            else -> return false
+        }
+        return true
+    }
+
+    fun overview(guests: List<GuestCard>) {
+        overview?.let { it.dismiss(); return }
+        val cards = mutableListOf<GuestCard>()
+        for (id in order.ids) {
+            val e = entries[id] ?: continue
+            val bounds = if (minimized(id)) e.anchor() else e.frame.pose.rect()
+            cards.add(GuestCard(e.caption, bounds, e.frame.snapshot(900),
+                { restore(id) }, { close(id) }))
+        }
+        cards.addAll(guests)
+        if (cards.isEmpty()) return
+        val panel = Overview(c, cards) {
+            windows.alpha = 1f
+            windows.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+            overview = null
+            root.removeView(it)
+            entries[order.front]?.requestFocus()
+        }
+        overview = panel
+        windows.alpha = 0f
+        windows.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        root.addView(panel, -1, -1)
+        panel.requestFocus()
+    }
+
+    private inner class Entry(val app: VigilApp, private val launch: Box?) : FrameLayout(c), WindowHost {
+        override val activity = c.owner()
+        var caption = app.name
+        val frame = WindowFrame(c, backdrop, this, { restore(app.id) }, ::preview, ::persist)
+        private val genie = Genie(this)
+        private val scale = Motion(this, Springs.MINIMIZE) { applyScale(it) }.apply { opacityOnly = true }
+        private val opacity = Motion(this, Springs.WINDOW_CLOSE) { alpha = 1f - it }.apply { opacityOnly = true }
+        private var opening = true
+        private var shrinking = false
+        private var calm = false
+        private var source = Box()
+        private var target = Box()
+        private val home = Box()
+        private val done: () -> Unit = {
+            if (shrinking) visibility = GONE
+            frame.visibility = VISIBLE
+            frame.alpha = 1f
+            if (shrinking) frame.commit(home, false)
+            else if (frame.pose != home && order[app.id] == State.VISIBLE) frame.animateFrom(frame.pose, home)
+        }
+        init {
+            isFocusableInTouchMode = true
+            frame.accessibilityPaneTitle = caption
+            addView(frame, 1, 1)
+        }
+
+        override fun close() = this@WindowManager.close(app.id)
+        override fun minimize() = this@WindowManager.minimize(app.id)
+        override fun zoom() = frame.zoom()
+        override fun title(s: String) {
+            caption = s
+            frame.accessibilityPaneTitle = s
+            onChange()
+        }
+        override fun sidebarInset() = Ui.px(c, Dim.TITLE)
+        override fun sheet(v: View) {
+            val sheet = v as? Sheet ?: Sheet(c, caption, v)
+            if (width > 0) sheet.show(frame) else pending = sheet
+        }
+        private var pending: Sheet? = null
+
+        private fun persist(box: Box) {
+            saved[app.id] = box.scaled(1 / density)
+            prefs.edit().putString(WINDOWS, Placements.encode(saved)).apply()
+        }
+
+        fun remember() {
+            if (!opening && !shrinking && !scale.running && !genie.running) persist(frame.resting)
+        }
+
+        fun fit() {
+            if (opening) {
+                val a = layout.area
+                val w = app.width * density
+                val h = app.height * density
+                frame.limits = layout
+                val dock = Ui.dp(c, Dim.DOCK_CELL * Ui.dockSize(c) + Dim.ROW_PAD)
+                val room = if (h + dock <= a.h) a.h - dock else a.h
+                frame.commit(saved[app.id]?.scaled(density) ?: Box((a.w - w) / 2, a.y + (room - h) / 2, w, h), false)
+            } else {
+                if (genie.running || scale.running) {
+                    genie.clear()
+                    scale.stop()
+                    done()
+                }
+                frame.refit(layout)
+            }
+        }
+
+        override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+            super.onLayout(changed, l, t, r, b)
+            if (!opening || !this@WindowManager::layout.isInitialized) return
+            opening = false
+            pending?.show(frame)
+            pending = null
+            if (order[app.id] != State.VISIBLE) return
+            val start = launch ?: anchor().box()
+            if (start.w > 0 && start.h > 0 && !Ui.calm(c)) frame.animateFrom(start)
+            opacity.snap(1f)
+            fade(false)
+        }
+
+        fun anchor(): RectF {
+            dockAnchor(app.id)?.takeUnless { it.isEmpty }?.let { return it }
+            val d = Ui.dp(c, Dim.DOCK_ICON)
+            return RectF((width - d) / 2, height - d, (width + d) / 2, height.toFloat())
+        }
+
+        fun fade(out: Boolean) {
+            opacity.to(if (out) 1f else 0f) { if (out) visibility = GONE }
+        }
+
+        fun reveal(previous: State?) {
+            if (previous == State.MINIMIZED || genie.running || scale.running) shrink(false)
+            else if (previous == State.CLOSING && !Ui.calm(c)) frame.animateFrom(frame.pose, home)
+            fade(false)
+        }
+
+        fun dismiss() {
+            if (visibility == GONE || opening) return remove()
+            if (!genie.running && !scale.running) {
+                home.set(frame.resting)
+                if (!Ui.calm(c)) frame.contract()
+            }
+            opacity.to(1f) { remove() }
+        }
+
+        private fun remove() {
+            release()
+            windows.removeView(this)
+            onChange()
+        }
+
+        fun release() {
+            if (entries.remove(app.id) == null) return
+            order.remove(app.id)
+            genie.clear()
+            app.closed()
+        }
+
+        private fun applyScale(progress: Float) {
+            if (calm) frame.alpha = 1f - progress
+            else frame.transform(source, target, progress)
+        }
+
+        fun shrink(out: Boolean) {
+            shrinking = out
+            if (genie.running) return genie.to(out, done)
+            if (scale.running) return scale.to(if (out) 1f else 0f, end = done)
+            home.set(frame.resting)
+            frame.stop()
+            opacity.snap(0f)
+            if (opening) {
+                visibility = if (out) GONE else VISIBLE
+                return
+            }
+            source = frame.pose.copy()
+            target = anchor().box()
+            calm = Ui.calm(c)
+            val image = if (Ui.genie(c) && !calm) frame.snapshot(1600) else null
+            if (image != null) {
+                frame.visibility = INVISIBLE
+                genie.start(image, source.rect(), target.rect(), out, done)
+            } else {
+                scale.snap(if (out) 0f else 1f)
+                scale.to(if (out) 1f else 0f, end = done)
+            }
+        }
+
+        override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+            if (order[app.id] == State.BEHIND) return false
+            if (order[app.id] == State.CLOSING && ev.actionMasked == MotionEvent.ACTION_DOWN &&
+                frame.pose.rect().contains(ev.x, ev.y)) {
+                restore(app.id)
+                return true
+            }
+            if (ev.actionMasked == MotionEvent.ACTION_DOWN && (genie.running || scale.running) &&
+                ev.x >= source.x && ev.x < source.right && ev.y >= source.y && ev.y < source.bottom) {
+                if (shrinking) restore(app.id) else minimize()
+                return true
+            }
+            return super.dispatchTouchEvent(ev)
+        }
+    }
+}

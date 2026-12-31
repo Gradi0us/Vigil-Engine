@@ -29,6 +29,7 @@ class KitGallery : Activity() {
     private lateinit var source: BackdropSource
     private lateinit var scroll: ScrollView
     private lateinit var samples: KitLine
+    private var lab: WindowLab? = null
     private var dark = false
     private var accent = Accent.BLUE
     private var vi = true
@@ -58,8 +59,17 @@ class KitGallery : Activity() {
                 }.also { preferences[name] = it }
             }
         }
-        render()
+        if (intent.getBooleanExtra("windowLab", false)) openWindows() else render()
     }
+    private fun openWindows() {
+        lab = WindowLab(this) {
+            lab = null
+            render()
+        }.also { setContentView(it) }
+    }
+
+    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean =
+        lab?.key(event) == true || super.dispatchKeyEvent(event)
     override fun onResume() { super.onResume(); Look.initLanguage(preview) }
     override fun onPause() { Look.initLanguage(this); super.onPause() }
 
@@ -106,6 +116,7 @@ class KitGallery : Activity() {
             setPadding(pad, 0, pad, pad)
         }
         scroll.addView(samples, MATCH, WRAP)
+        samples.addView(button("Thử cửa sổ", "Window Lab", ::openWindows))
         navigation()
         inputs()
         dialogs()
