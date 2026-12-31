@@ -210,6 +210,9 @@ IC(o_clone) {
     RET(Object *, n);
 }
 IC(o_hash) { RET(i32, obj_hash(A(Object *, 0))); }
+void clr_crash(void); void clr_crash(void) { // chỉ đọc, gọi từ chỗ báo lỗi chí mạng
+    ClrThread *t = clr_self; if (!t || !t->fr) return; int n = 0; for (Frame *f = t->fr; f > t->frames && n < 24; f--, n++) { Method *m = f->m; if (!m) continue; const Ins *ip = f->ip; const long k = m->ins && ip >= m->ins && ip < m->ins + m->nins ? (long)(ip - m->ins) : -1; fprintf(stderr, "    %s.%s Ins %ld%s\n", m->cls ? m->cls->name : "?", m->name, k, m->jcode ? " (mã máy)" : ""); }
+}
 IC(ic_crit) { RET(i32, 2); } // CoreCLR không bật: mọi mã đều là SecurityCritical
 IC(ic_nop) {}
 IC(ic_false) { RET(i32, 0); }

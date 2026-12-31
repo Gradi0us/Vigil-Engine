@@ -362,7 +362,7 @@ static __attribute__((noinline)) bool run_filter(ClrThread *t, Frame *f, const C
     g[1] = (Frame){ m, m->ins + c->filter, copy, g->asp, NULL }; t->act = &k; t->fr = g + 1;
     if (!sigsetjmp(k.jb, 0)) goto go;
     act_restore(t, &k); if (k.exc) goto out;
-go: clr_interp(t, g); yes = *(u32 *)base != 0; memcpy(f->fp, copy, n);
+go: clr_interp(t, g); yes = *(u32 *)base != 0; { const u64 room = f < was ? (u64)(f[1].fp - f->fp) : n; memcpy(f->fp, copy, room < n ? room : n); } // khung được gọi bắt đầu ngay trong vùng tham số của khung này: finally của nó còn cần các tham số đó
 out: t->act = k.prev; t->fr = was; return yes;
 }
 static _Noreturn void unwind(ClrThread *t, Object *exc, Frame *to, int cl, int from) { // bước hai: chạy finally, bỏ khung, tới handler

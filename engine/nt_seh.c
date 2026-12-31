@@ -329,7 +329,7 @@ static void report(const Rec *rec, const Ctx *x, bool walk) {
     if (rec->code == ST_ACCESS && rec->n >= 2) fprintf(stderr, "  không %s được địa chỉ 0x%llx\n", rec->info[0] == 1 ? "ghi" : rec->info[0] == 8 ? "chạy" : "đọc", (unsigned long long)rec->info[1]);
     if (fault.pc) {
         Dl_info d;
-        if (dladdr((void *)fault.pc, &d)) fprintf(stderr, "  lỗi ở mã của engine: %s+0x%llx %s\n", d.dli_fname, (unsigned long long)(fault.pc - (u64)d.dli_fbase), d.dli_sname ? d.dli_sname : "");
+        if (dladdr((void *)fault.pc, &d)) { fprintf(stderr, "  lỗi ở mã của engine: %s+0x%llx %s\n", d.dli_fname, (unsigned long long)(fault.pc - (u64)d.dli_fbase), d.dli_sname ? d.dli_sname : ""); extern void clr_crash(void); clr_crash(); }
         else fprintf(stderr, "  lỗi ở mã đã dịch: 0x%llx\n", (unsigned long long)fault.pc);
     }
     for (int i = 0; i < 16; i++) fprintf(stderr, "%s%s=%016llx", i % 4 ? " " : "  ", name[i], (unsigned long long)x->r[i]), i % 4 == 3 ? fputc('\n', stderr) : 0;
