@@ -57,6 +57,7 @@ static _Noreturn void unhandled(const Pack *p) {
     }
     Mod32 *m = wow_module_at(p->r.at);
     fflush(NULL);
+    if (start_info.captured_stderr && !trace_api) process_exit(p->r.code); // không chen chữ vào ống mà mẹ đang đọc
     fprintf(stderr, "vigil: ngoại lệ %08x không ai xử lý tại eip %#x (%s+%#x)", p->r.code, p->r.at, m ? m->name : "?", m ? p->r.at - m->base : 0);
     if (p->r.code == 0xC0000005 && p->r.n >= 2) fprintf(stderr, ", %s địa chỉ %#x", p->r.info[0] ? "ghi" : "đọc", p->r.info[1]);
     fputc('\n', stderr);

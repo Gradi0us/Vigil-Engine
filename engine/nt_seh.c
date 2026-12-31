@@ -310,9 +310,10 @@ static bool step(Ctx *x, CallFrame **f) { // lùi một khung, không gọi hand
 }
 static void report(const Rec *rec, const Ctx *x, bool walk) {
     static const char *const name[16] = { "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8 ", "r9 ", "r10", "r11", "r12", "r13", "r14", "r15" };
-    char where[128]; place(rec->addr, where, sizeof where);
     fflush(stdout);
     history_dump("unhandled", rec->code);
+    if (start_info.captured_stderr && !trace_api) return; // mẹ đang đọc ống này: không chen chữ của engine vào
+    char where[128]; place(rec->addr, where, sizeof where);
     fprintf(stderr, "Unhandled exception 0x%08X at 0x%llx (%s), luồng %u\n", rec->code, (unsigned long long)rec->addr, where, self ? self->id : 0);
     if (rec->code == ST_ACCESS && rec->n >= 2) fprintf(stderr, "  không %s được địa chỉ 0x%llx\n", rec->info[0] == 1 ? "ghi" : rec->info[0] == 8 ? "chạy" : "đọc", (unsigned long long)rec->info[1]);
     if (fault.pc) {

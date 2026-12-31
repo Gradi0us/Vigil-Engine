@@ -30,9 +30,39 @@ static u32 all_processes(u8 *out, u32 cap, u32 *need) {
     }
     free(p); free(ids); *need = at; return fits ? 0 : S_LEN;
 }
+static void sysproc32(u8 *o, const SysProc *p, const SysThread *t, const u16 *name) { // bố cục 32 bit: 184 byte, mỗi luồng 64
+    u32 v[46] = { 0 }; memcpy(v, p, 56); const u32 at = (u32)(u64)o + 184 + p->threads * 64;
+    v[14] = p->name.len | (u32)p->name.max << 16; v[15] = at; v[16] = (u32)p->prio; v[17] = (u32)p->pid; v[18] = (u32)p->parent; v[19] = p->handles; v[20] = p->session;
+    v[22] = (u32)p->peak_virt; v[23] = (u32)p->virt; v[24] = p->faults; v[25] = (u32)p->peak_ws; v[26] = (u32)p->ws; v[31] = (u32)p->commit; v[32] = (u32)p->peak_commit; v[33] = (u32)p->private_; memcpy(o, v, 184);
+    for (u32 i = 0; i < p->threads; i++) { u32 w[16] = { 0 }; memcpy(w, &t[i], 24); w[7] = (u32)t[i].start; w[8] = (u32)t[i].pid; w[9] = (u32)t[i].tid; w[10] = (u32)t[i].prio; w[11] = (u32)t[i].base; w[12] = t[i].switches; w[13] = t[i].state; w[14] = t[i].reason; memcpy(o + 184 + i * 64, w, 64); }
+    memcpy(o + 184 + p->threads * 64, name, p->name.max);
+}
+static u32 all_processes32(u8 *out, u32 cap, u32 *need) { // dựng bản 64 bit rồi xếp lại
+    u32 room = 1 << 16, size, at = 0; u8 *b = NULL, *last = NULL;
+    for (;;) { b = realloc(b, room); u32 e = all_processes(b, room, &size); if (!e) break; if (e != S_LEN) { free(b); return e; } room = size + 4096; }
+    bool fits = out != NULL;
+    for (const u8 *p = b;; p += ((const SysProc *)(const void *)p)->next) {
+        const SysProc *s = (const SysProc *)(const void *)p; const u32 z = (184 + s->threads * 64 + s->name.max + 7) & ~7u;
+        if (at + z > cap) fits = false;
+        if (fits) { sysproc32(out + at, s, (const SysThread *)(s + 1), (const u16 *)s->name.buf); wr4(out + at, 0); if (last) wr4(last, (u32)(out + at - last)); last = out + at; }
+        at += z; if (!s->next) break;
+    }
+    free(b); *need = at; return fits ? 0 : S_LEN;
+}
 u32 nhan2_sysinfo(u32 cls, void *out, u32 cap, u32 *need) {
     extern struct Mod32 *wow_modules; u32 dummy; if (!need) need = &dummy; u8 b[32] = { 0 }; u32 n = 0; *need = 0;
-    if (wow_modules && (cls == 5 || cls == 11 || cls == 77)) return S_CLASS; // bố cục 32 bit khác: chưa đổi
+    if (wow_modules && cls == 5) return all_processes32(out, cap, need);
+    if (wow_modules && (cls == 11 || cls == 77)) { // cùng dữ liệu, con trỏ 4 byte: dòng 284 byte, bản có cỡ là 300
+        KernelModule m[64]; const int k = nhan2_kernel_modules(m, 64); const u32 row = cls == 11 ? 284 : 300, head = cls == 11 ? 4 : 0; *need = head + (u32)k * row + (cls == 11 ? 0 : 2);
+        if (cap < *need || !out) return S_LEN;
+        memset(out, 0, *need); if (cls == 11) wr4(out, (u32)k);
+        for (int i = 0; i < k; i++) {
+            u8 *o = (u8 *)out + head + (u32)i * row; if (cls == 77) { wr2(o, 300); o += 4; }
+            wr4(o + 8, (u32)m[i].base); wr4(o + 12, m[i].size); wr4(o + 16, 0x09004000); wr2(o + 20, (u16)i); wr2(o + 22, (u16)i); wr2(o + 24, m[i].loads);
+            wr2(o + 26, (u16)(strrchr(m[i].path, '\\') + 1 - m[i].path)); snprintf((char *)o + 28, 256, "%s", m[i].path);
+        }
+        return 0;
+    }
     switch (cls) {
     case 5: return all_processes(out, cap, need);
     case 11: case 77: { // RTL_PROCESS_MODULES, và bản có cỡ từng dòng

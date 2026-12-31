@@ -2,7 +2,7 @@
 // to connected pipes, regular files and shared sections, without access changes or named sockets.
 typedef struct { u32 access, flags, mode, inherit; u64 size; } PipeTransfer;
 static int parent_pipe = -1;
-enum { IPC_PULL_SECTION = 64, IPC_SECTION_SHIFT = 1, IPC_SECTION_GPU = 2 };
+enum { IPC_PULL_SECTION = 64, IPC_CLOSE = 65, IPC_SECTION_SHIFT = 1, IPC_SECTION_GPU = 2 };
 // This tag travels over the private descriptor channel, never in guest-writable
 // memory. A regular mapping cannot be used as a DXGI resource by forging bytes.
 static u32 section_mode(const Mapping *m) {
@@ -72,23 +72,34 @@ failed:
 static bool reply_section(int sock, u64 id, bool move) {
     extern Obj *guest_section_ref(u64, u32 *, bool);
     u32 access = 0;
-    Mapping *m = (Mapping *)guest_section_ref(id, &access, move);
+    Obj *ref = guest_section_ref(id, &access, move);
+    Mapping *m = ref && ref->type == OBJ_MAPPING ? (Mapping *)ref : NULL;
+    int send_fd = -1;
     PipeTransfer result = {0};
     struct iovec io = {&result, sizeof result};
     struct msghdr msg = {.msg_iov=&io, .msg_iovlen=1};
     union { struct cmsghdr hdr; char space[CMSG_SPACE(sizeof(int))]; } ctl = {0};
     if (m && m->fd >= 0 && m->size) {
         result = (PipeTransfer){access, m->prot, section_mode(m), 0, m->size};
+        send_fd = m->fd;
+    } else if (ref && ref->type == OBJ_SHARED && ((Shared *)ref)->s->type == S_EVENT && my_rec) {
+        Sync *s = ((Shared *)ref)->s;
+        table_lock();
+        bool held = sync_hold(s, my_rec->parent, 1); // giữ hộ mẹ trước khi bên này buông
+        table_unlock();
+        if (held) { result = (PipeTransfer){access, 0, 32, 0, (u64)((u8 *)s - sync_mem) / 512}; send_fd = sync_fd; }
+    }
+    if (send_fd >= 0) {
         msg.msg_control = ctl.space;
         msg.msg_controllen = sizeof ctl.space;
         struct cmsghdr *h = CMSG_FIRSTHDR(&msg);
         h->cmsg_level = SOL_SOCKET;
         h->cmsg_type = SCM_RIGHTS;
         h->cmsg_len = CMSG_LEN(sizeof(int));
-        memcpy(CMSG_DATA(h), &m->fd, sizeof(int));
+        memcpy(CMSG_DATA(h), &send_fd, sizeof(int));
     }
     bool ok = sendmsg(sock, &msg, MSG_NOSIGNAL) == sizeof result;
-    obj_put((Obj *)m);
+    obj_put(ref);
     return ok;
 }
 static void *pipe_receiver(void *opaque) {
@@ -104,6 +115,11 @@ static void *pipe_receiver(void *opaque) {
         struct cmsghdr *hdr=CMSG_FIRSTHDR(&msg);
         if(!hdr && n==sizeof t && t.mode==IPC_PULL_SECTION && !(msg.msg_flags&(MSG_TRUNC|MSG_CTRUNC))) {
             if(!reply_section(sock,t.size,t.flags!=0)) break;
+            continue;
+        }
+        if(!hdr && n==sizeof t && t.mode==IPC_CLOSE && !(msg.msg_flags&(MSG_TRUNC|MSG_CTRUNC))) {
+            u64 done=handle_close(t.size);
+            if(send(sock,&done,sizeof done,MSG_NOSIGNAL)!=sizeof done) break;
             continue;
         }
         if(!hdr || hdr->cmsg_level!=SOL_SOCKET || hdr->cmsg_type!=SCM_RIGHTS || hdr->cmsg_len!=CMSG_LEN(sizeof(int))) break;
@@ -141,7 +157,7 @@ static void *pipe_receiver(void *opaque) {
                 pthread_mutex_init(&p->r,NULL); sem_init(&p->w,0,1);
                 p->listen=-1; p->server=(t.mode&8)!=0; p->nowait=(t.mode&16)!=0; p->max=255; p->message=t.mode&1; p->read_message=t.mode&2;
                 p->overlapped=t.flags&0x40000000; p->name=strdup("");
-                handle=file_wrap(fd,t.access,t.flags,p);
+                Obj *file=file_obj(fd,t.access,t.flags,p,NULL); p->f=(File *)file; handle=handle_new(file); if(!handle) obj_put(file);
                 if(handle && t.inherit) handle_flag(handle,1);
             } else close(fd);
         }
@@ -182,18 +198,39 @@ u64 proc_receive_section(u64 target, u64 id, bool inherit, bool move) {
             if (h && h->cmsg_level==SOL_SOCKET && h->cmsg_type==SCM_RIGHTS &&
                 h->cmsg_len==CMSG_LEN(sizeof(int))) memcpy(&fd,CMSG_DATA(h),sizeof fd);
         }
-        if (fd>=0 && (!reply.size || reply.mode>IPC_SECTION_GPU || msg.msg_flags&(MSG_TRUNC|MSG_CTRUNC))) {
+        if (fd>=0 && (!reply.size || (reply.mode>IPC_SECTION_GPU && reply.mode!=32) || msg.msg_flags&(MSG_TRUNC|MSG_CTRUNC))) {
             close(fd);
             fd = -1;
         }
     }
     obj_put(ev);
     if (fd<0) { log_api("IPC guest section unavailable"); return 0; }
+    if (reply.mode==32) {
+        struct stat a, b;
+        bool same = reply.size<S_SLOTS && sync_ready() && !fstat(sync_fd,&a) && !fstat(fd,&b) && a.st_dev==b.st_dev && a.st_ino==b.st_ino;
+        close(fd);
+        u64 h = same ? shared_handle(NULL, sync_at((u32)reply.size), reply.access) : 0;
+        if (h && inherit) handle_flag(h,1);
+        return h;
+    }
     Obj *o = section_import(fd,&reply);
     u64 result = handle_new_access(o,reply.access);
     if (!result) obj_put(o);
     else if (inherit) handle_flag(result,1);
     return result;
+}
+// DuplicateHandle chỉ để đóng handle nằm trong tiến trình con. 0 là xong, khác 0 là mã lỗi
+u32 proc_close_remote(u64 target, u64 id);
+u32 proc_close_remote(u64 target, u64 id) {
+    extern Obj *handle_child_target(u64);
+    Obj *ev = handle_child_target(target); if (!ev) return E_ACCESS;
+    LOCK(proc_mu); Proc *p = procs; while (p && p->ev!=ev) p = p->next; UNLOCK(proc_mu);
+    PipeTransfer req = {0, 0, IPC_CLOSE, 0, id}; u64 done = 0; bool ok = false;
+    struct iovec io = {&done, sizeof done}, request = {&req, sizeof req};
+    struct msghdr msg = {.msg_iov=&io, .msg_iovlen=1}, out = {.msg_iov=&request, .msg_iovlen=1};
+    if (p && p->child && !atomic_load(&p->done)) ok = ipc_exchange(p, &out, &msg, true, OBJ_ANY);
+    obj_put(ev);
+    return !ok ? E_ACCESS : done ? 0 : E_HANDLE;
 }
 u64 proc_send_ipc(u64 target,Obj *o,bool inherit,u32 rights,bool moving);
 u64 proc_send_ipc(u64 target,Obj *o,bool inherit,u32 rights,bool moving) {

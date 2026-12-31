@@ -294,6 +294,7 @@ static bool timer_due(Timer *t) {
     return true;
 }
 
+extern bool job_object(const Obj *o) __attribute__((weak)); // nt_proc.c
 static bool ready(Obj *o, ThreadObj *me) {
     switch (o->type) {
     case OBJ_EVENT: return ((Event *)o)->set;
@@ -302,6 +303,7 @@ static bool ready(Obj *o, ThreadObj *me) {
     case OBJ_THREAD: return ((ThreadObj *)o)->done;
     case OBJ_TIMER: return timer_due((Timer *)o);
     case OBJ_PROCESS: return false;
+    case OBJ_OTHER: return !(job_object && job_object(o));
     default: return true; // tệp và các loại khác: luôn sẵn sàng
     }
 }
@@ -639,6 +641,11 @@ static bool event_change(Obj *o, int op) {
 }
 void event_set(Obj *o) { event_change(o, EVENT_SET); }
 void event_reset(Obj *o) { event_change(o, EVENT_RESET); }
+bool event_peek(Obj *o, bool *manual, bool *set);
+bool event_peek(Obj *o, bool *manual, bool *set) { // chỉ event thường, không phải event đại diện cho tiến trình
+    if (o->type != OBJ_EVENT || o->destroy != plain_destroy) return false;
+    Event *e = (Event *)o; lock(&big); *manual = e->manual; *set = e->set; unlock(&big); return true;
+}
 
 #define API(name) static u64 f_##name(__attribute__((unused)) Cpu *c)
 static u64 fail(Cpu *c, u32 e) { set_err(c, e); return 0; }
@@ -1256,6 +1263,12 @@ API(GetCurrentThreadId) { return self->id; }
 
 static ThreadObj *thread_by_id(u32 id);
 static ThreadObj *thread_arg(Cpu *c, int i) { return (ThreadObj *)handle_get(arg(c, i), OBJ_THREAD); }
+int thread_ids(u32 *out, int max) { // mã số của mọi luồng của chương trình
+    int n = 0; cur(); lock(&big);
+    for (ThreadObj *o = threads; o && n < max; o = o->next) if (!o->host) out[n++] = o->id;
+    unlock(&big);
+    return n;
+}
 API(OpenThread) {
     ThreadObj *o = thread_by_id(U32(2));
     if (!o) return fail(c, ERR_PARAM);

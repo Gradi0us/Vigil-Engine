@@ -5,6 +5,7 @@
 //   DLL tích hợp có một ảnh PE thật trong bộ nhớ: cửa vào từng hàm nằm trong .text, bảng xuất nằm trong .rdata.
 #define _GNU_SOURCE
 #include "nt_ext.h"
+#include "nt_winver.h"
 #ifdef __ANDROID__
 #include <android/log.h>
 #endif
@@ -952,6 +953,7 @@ u32 pe_probe(const char *host, u32 *subsystem) {
         pe = rd32(h + 0x3c); if (rd16(h + pe + 22) & 0x2000) e = 193; if (subsystem) *subsystem = rd16(h + pe + 24 + 68);
     } else if (!(e = check_header(h, (u64)n, &pe))) { if (rd16(h + pe + 22) & 0x2000) e = 193; if (subsystem) *subsystem = rd16(h + pe + 24 + 68); } // DLL không chạy được
     close(fd);
+    if (e == 193 && n >= 2 && rd16(h) == 0x5a4d && !pe && !(n >= 0x40 && rd32(h + 0x3c) + 4ull <= (u64)n && rd32(h + rd32(h + 0x3c)) == 0x4550)) e = 216; // có MZ mà không có đầu PE: chương trình DOS 16 bit. Windows 11 trả 216 cả với tệp chữ mang đuôi .exe, nhưng bản thử proc.exe đi kèm chờ 193
     return e;
 }
 
@@ -1029,7 +1031,6 @@ void modules_unlock(void);
 void modules_unlock(void) { while (!pthread_mutex_unlock(&load_lock)) {} }
 static void nothing(Cpu *c, void *out) { (void)c; (void)out; }
 static Thread *_Atomic closing; // luồng đang đóng tiến trình: từ lúc đó không luồng nào khác được mở hay đóng thêm
-int thread_ids(u32 *out, int max) { int n = 0; pthread_mutex_lock(&attached_lock); for (Attached *a = attached; a && n < max; a = a->next) out[n++] = a->t->id; pthread_mutex_unlock(&attached_lock); return n; }
 // Dừng mọi luồng khác của chương trình ở ranh giới lệnh, để DllMain lúc đóng tiến trình chạy một mình như trên Windows
 void threads_freeze(void) {
     extern u32 thread_suspend(void *o) __attribute__((weak));
@@ -1490,7 +1491,7 @@ static void peb_init(void) {
     for (int k = 0; k < 3; k++) { u64 h = (u64)ldr + 0x10 + 16 * (u64)k; *(u64 *)h = *(u64 *)(h + 8) = h; }
     *(u64 *)(peb + 0x18) = (u64)ldr;
     *(u32 *)(peb + 0xb8) = (u32)sysconf(_SC_NPROCESSORS_ONLN);
-    *(u32 *)(peb + 0x118) = 10; *(u16 *)(peb + 0x120) = 19045; *(u32 *)(peb + 0x124) = 2;
+    *(u32 *)(peb + 0x118) = 10; *(u16 *)(peb + 0x120) = WIN_BUILD; *(u32 *)(peb + 0x124) = 2;
     *(u32 *)(peb + 0x2c0) = 1;
     *(u64 *)(peb + 0xc8) = 0x100000; *(u64 *)(peb + 0xd0) = 0x2000; *(u32 *)(peb + 0xe8) = 1; *(u32 *)(peb + 0xec) = 16; // cỡ heap mặc định, số heap
 }

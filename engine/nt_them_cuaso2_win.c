@@ -1,6 +1,7 @@
 // user32, gdi32, comctl32, uxtheme, dwmapi, imm32, usp10, msimg32: phần còn thiếu của lớp cửa sổ.
 #define _GNU_SOURCE
 #include "nt_them_cuaso2.h"
+#include "nt_winver.h"
 u64 native_stub(const char *dll, const char *name, ApiFn fn);
 #define G32(fn, ...) WIN("gdi32", fn, __VA_ARGS__)
 #define CC32(fn, ...) WIN("comctl32", fn, __VA_ARGS__)
@@ -389,7 +390,7 @@ FWD(comctl32, DrawStatusText, "comctl32", DrawStatusTextA, 4)
 FWD(comctl32, PropertySheet, "comctl32", PropertySheetA, 1)
 FWD(comctl32, CreatePropertySheetPage, "comctl32", CreatePropertySheetPageA, 1)
 FWD(comctl32, ImageList_LoadImage, "comctl32", ImageList_LoadImageA, 7)
-W(comctl32, DllGetVersion) { u32 *v = P(u32, 0); if (!v || v[0] < 20) return E_INVALIDARG; v[1] = 6; v[2] = 16; v[3] = 19041; v[4] = 2; if (v[0] >= 32) { v[5] = 0; *(u64 *)(void *)(v + 6) = 6ull << 48 | 16ull << 32 | 19041ull << 16; } return 0; }
+W(comctl32, DllGetVersion) { u32 *v = P(u32, 0); if (!v || v[0] < 20) return E_INVALIDARG; v[1] = 6; v[2] = 16; v[3] = WIN_FILE_BUILD; v[4] = 2; if (v[0] >= 32) { v[5] = 0; *(u64 *)(void *)(v + 6) = 6ull << 48 | 16ull << 32 | (u64)WIN_FILE_BUILD << 16; } return 0; }
 W(comctl32, GetMUILanguage) { return WIN("kernel32", "GetUserDefaultUILanguage", 0); }
 W(comctl32, InitMUILanguage) { return 0; }
 W(comctl32, RegisterClassNameW) { return 1; }                                                        // mọi lớp đã đăng ký sẵn

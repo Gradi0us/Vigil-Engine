@@ -286,8 +286,9 @@ static void reg_defaults(void) {
     #define INTL "1 Control Panel\\International"
     #define ENVK CCS "\\Control\\Session Manager\\Environment"
     static const char *const v[][3] = {
-        { NTV, "ProductName", "Windows 10 Pro" }, { NTV, "CurrentVersion", "6.3" }, { NTV, "CurrentBuild", WIN_STR(WIN_BUILD) }, { NTV, "CurrentBuildNumber", WIN_STR(WIN_BUILD) }, { NTV, "DisplayVersion", "22H2" }, { NTV, "ReleaseId", "2009" }, { NTV, "CurrentType", "Multiprocessor Free" },
-        { NTV, "EditionID", "Professional" }, { NTV, "InstallationType", "Client" }, { NTV, "SystemRoot", "C:\\Windows" }, { NTV, "PathName", "C:\\Windows" }, { NTV, "BuildLab", WIN_STR(WIN_BUILD) ".vb_release.191206-1406" }, { NTV, "BuildLabEx", WIN_STR(WIN_BUILD) ".1.amd64fre.vb_release.191206-1406" },
+        // ProductName vẫn là "Windows 10 Pro": Windows 11 thật cũng ghi vậy, chương trình phải nhìn số bản dựng
+        { NTV, "ProductName", "Windows 10 Pro" }, { NTV, "CurrentVersion", "6.3" }, { NTV, "CurrentBuild", WIN_STR(WIN_BUILD) }, { NTV, "CurrentBuildNumber", WIN_STR(WIN_BUILD) }, { NTV, "DisplayVersion", WIN_DISPLAY }, { NTV, "ReleaseId", "2009" }, { NTV, "CurrentType", "Multiprocessor Free" },
+        { NTV, "EditionID", "Professional" }, { NTV, "InstallationType", "Client" }, { NTV, "SystemRoot", "C:\\Windows" }, { NTV, "PathName", "C:\\Windows" }, { NTV, "BuildLab", WIN_STR(WIN_FILE_BUILD) ".ge_release.240331-1435" }, { NTV, "BuildLabEx", WIN_STR(WIN_FILE_BUILD) ".1.amd64fre.ge_release.240331-1435" },
         { NTV, "RegisteredOwner", "vigil" }, { NTV, "RegisteredOrganization", "" }, { NTV, "ProductId", "00330-80000-00000-AA000" }, { NTV "\\ProfileList", "ProfilesDirectory", "C:\\Users" }, { NTV "\\ProfileList", "Default", "C:\\Users\\Default" }, { NTV "\\ProfileList", "Public", "C:\\Users\\Public" }, { NTV "\\ProfileList", "ProgramData", "C:\\ProgramData" },
         { NTV "\\ProfileList\\" USER_SID, "ProfileImagePath", "C:\\Users\\vigil" }, { NTV "\\FontSubstitutes", "MS Shell Dlg", "Microsoft Sans Serif" }, { NTV "\\FontSubstitutes", "MS Shell Dlg 2", "Tahoma" }, { NTV "\\FontSubstitutes", "Helv", "MS Sans Serif" }, { NTV "\\FontSubstitutes", "Helvetica", "Arial" }, { NTV "\\FontSubstitutes", "Times", "Times New Roman" },
         { WCV, "ProgramFilesDir", "C:\\Program Files" }, { WCV, "ProgramFilesDir (x86)", "C:\\Program Files (x86)" }, { WCV, "CommonFilesDir", "C:\\Program Files\\Common Files" }, { WCV, "CommonFilesDir (x86)", "C:\\Program Files (x86)\\Common Files" }, { WCV, "CommonW6432Dir", "C:\\Program Files\\Common Files" }, { WCV, "ProgramW6432Dir", "C:\\Program Files" }, { WCV, "ProgramFilesPath", "C:\\Program Files" },
@@ -357,6 +358,14 @@ static void reg_defaults(void) {
     reg_str(zone, "TimeZoneKeyName", zone_key && *zone_key && strlen(zone_key) < 128 ? zone_key : name);
     reg_str(zone, "StandardName", name);
     reg_str(zone, "DaylightName", name);
+    for (size_t i = 0; i < sizeof zone_keys / sizeof *zone_keys; i++) { // .NET đọc múi giờ ở đây
+        u8 z[432], tzi[44]; char at[160], off[96]; zone_fill(z, &zone_keys[i]); GuestTzi t; memcpy(&t, z, sizeof t);
+        memcpy(tzi, &t.bias, 4); memcpy(tzi + 4, &t.standard_bias, 4); memcpy(tzi + 8, &t.daylight_bias, 4); memcpy(tzi + 12, &t.standard_date, 16); memcpy(tzi + 28, &t.daylight_date, 16);
+        snprintf(at, sizeof at, NTV "\\Time Zones\\%s", zone_keys[i].key); i32 m = t.bias < 0 ? -t.bias : t.bias; const char *d = strstr(zone_keys[i].key, " Standard Time");
+        if (m) snprintf(off, sizeof off, "(UTC%c%02d:%02d) %.*s", t.bias > 0 ? '-' : '+', m / 60, m % 60, d ? (int)(d - zone_keys[i].key) : 32, zone_keys[i].key); else snprintf(off, sizeof off, "(UTC) %.*s", d ? (int)(d - zone_keys[i].key) : 32, zone_keys[i].key);
+        Key *k = key_walk(&hive[2], at + 2, true, NULL); val_set(k, "TZI", REG_BINARY, tzi, 44); char day[40]; w2a(t.daylight_name, -1, day, sizeof day);
+        reg_str(at, "Display", off); reg_str(at, "Std", zone_keys[i].key); reg_str(at, "Dlt", day);
+    }
     key_walk(&hive[3], ".DEFAULT\\Software", true, NULL); key_walk(&hive[5], "Software", true, NULL); key_walk(&hive[5], "System", true, NULL);
     key_walk(&hive[2], &(NTV "\\Fonts")[2], true, NULL);
 }

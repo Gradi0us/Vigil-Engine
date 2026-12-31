@@ -5,6 +5,7 @@
 #include <limits.h>
 #include <sys/file.h>
 #include <stdarg.h>
+#include "nt_winver.h"
 #define ARP "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\"
 #define MSI_INDEX "Software\\Vigil\\Installer\\"
 #define PRODUCTS MSI_INDEX "Products\\"
@@ -357,7 +358,7 @@ static Session *session(Cpu *c, MHandle *h) {
     set(s, "INSTALLLEVEL", "1");
     set(s, "VersionNT", "1000");
     set(s, "VersionNT64", "1000");
-    set(s, "WindowsBuild", "19045");
+    set(s, "WindowsBuild", WIN_STR(WIN_BUILD));
     set(s, "AdminUser", "1");
     set(s, "Privileged", "1");
     set(s, "WindowsFolder", "C:\\Windows\\");

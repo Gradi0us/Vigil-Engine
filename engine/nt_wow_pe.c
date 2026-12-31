@@ -1,5 +1,6 @@
 // Bộ nạp PE32 (i386): EXE và DLL 32 bit, PEB32, TEB32, TLS.
 #include "nt_wow.h"
+#include "nt_winver.h"
 extern bool path_host_read(const char *, char *, size_t);
 #include "nt_thieu.h"
 #include <errno.h>
@@ -549,13 +550,15 @@ bool wow_unload(Cpu *c, u32 base) {
     return true;
 }
 
+bool wow_large(void); // EXE 32 bit có cờ LARGE_ADDRESS_AWARE
+bool wow_large(void) { const u8 *b = wow_modules ? (const u8 *)(u64)wow_modules->base : NULL; return b && *(const u16 *)(const void *)(b + *(const u32 *)(const void *)(b + 0x3C) + 22) & 0x20; }
 static void peb_make(void) { // những ô mà chương trình 32 bit hay đọc thẳng
     u8 *p = wow_calloc(1, 0x1000), *l = wow_calloc(1, 0x40), *pp = wow_calloc(1, 0x400);
     if (!p || !l || !pp) die("hết bộ nhớ thấp");
     #define P32(q, o) (*(u32 *)((q) + (o)))
     wow_peb = (u32)(u64)p;
     P32(p, 8) = wow_modules->base; P32(p, 0xc) = (u32)(u64)l; P32(p, 0x10) = (u32)(u64)pp;
-    P32(p, 0x64) = (u32)sysconf(_SC_NPROCESSORS_ONLN); P32(p, 0xa4) = 10; *(u16 *)(p + 0xac) = 19045; P32(p, 0xb0) = 2;
+    P32(p, 0x64) = (u32)sysconf(_SC_NPROCESSORS_ONLN); P32(p, 0xa4) = 10; *(u16 *)(p + 0xac) = WIN_BUILD; P32(p, 0xb0) = 2;
     P32(l, 0) = 0x30; l[4] = 1;
     for (int k = 0; k < 3; k++) { u32 at = (u32)(u64)l + 0xc + 8 * (u32)k; P32(l, 0xc + 8 * k) = P32(l, 0x10 + 8 * k) = at; }
     P32(pp, 0) = P32(pp, 4) = 0x298; P32(pp, 8) = 1;

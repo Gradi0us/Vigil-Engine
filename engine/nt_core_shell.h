@@ -181,7 +181,7 @@ F(IUnknown_QueryService) { if (P(u64, 3)) *P(u64, 3) = 0; return 0x80004002u; }
 F(ConnectToConnectionPoint) { if (P(u64, 4)) *P(u64, 4) = 0; return 0x80004002u; }
 F(ColorHLSToRGB) { double h = (U32(0) & 0xffff) / 240.0, l = (U32(1) & 0xffff) / 240.0, s = (U32(2) & 0xffff) / 240.0, q = l <= 0.5 ? l * (1 + s) : l + s - l * s, p = 2 * l - q; u32 v = 0; for (int i = 0; i < 3; i++) { double t = h + (1 - i) / 3.0; t -= floor(t); double x = s == 0 ? l : t < 1 / 6.0 ? p + (q - p) * 6 * t : t < 0.5 ? q : t < 2 / 3.0 ? p + (q - p) * (2 / 3.0 - t) * 6 : p; v |= (u32)(x * 255 + 0.5) << (8 * i); } return v; }
 F(ColorRGBToHLS) { u32 v = U32(0); double r = (v & 255) / 255.0, g = (v >> 8 & 255) / 255.0, b = (v >> 16 & 255) / 255.0, mx = fmax(r, fmax(g, b)), mn = fmin(r, fmin(g, b)), l = (mx + mn) / 2, s = 0, h = 2 / 3.0, d = mx - mn; if (d > 0) { s = l <= 0.5 ? d / (mx + mn) : d / (2 - mx - mn); h = mx == r ? (g - b) / d : mx == g ? 2 + (b - r) / d : 4 + (r - g) / d; h /= 6; if (h < 0) h += 1; } *P(u16, 1) = (u16)(h * 240 + 0.5); *P(u16, 2) = (u16)(l * 240 + 0.5); *P(u16, 3) = (u16)(s * 240 + 0.5); return 0; }
-F(DllGetVersion) { u32 *v = P(u32, 0); if (v[0] < 20) return 0x80070057u; v[1] = 10; v[2] = 0; v[3] = WIN_BUILD; v[4] = 2; return 0; }
+F(DllGetVersion) { u32 *v = P(u32, 0); if (v[0] < 20) return 0x80070057u; v[1] = 10; v[2] = 0; v[3] = WIN_FILE_BUILD; v[4] = 2; return 0; }
 static u64 assoc_text(Cpu *c, u32 what, const char *a, void *out, u32 *n, bool w) { // 1 lệnh, 2 tệp chạy, 3 tên loại, 4 tên thân thiện
     char k[600], id[300]; snprintf(k, sizeof k, "0 %.250s", a); char *cls = a[0] == '.' ? reg_text(k, NULL) : NULL, *v = NULL; snprintf(id, sizeof id, "%s", cls ? cls : a); free(cls);
     if (what == 1 || what == 2) { snprintf(k, sizeof k, "0 %s\\shell\\open\\command", id); v = reg_text(k, NULL); if (v && what == 2) { char *t = v; if (*t == '"') { t++; t[strcspn(t, "\"")] = 0; } else t[strcspn(t, " ")] = 0; memmove(v, t, strlen(t) + 1); } } else if (what == 3) { snprintf(k, sizeof k, "0 %s", id); v = reg_text(k, NULL); }
@@ -488,9 +488,9 @@ F(EnumerateLoadedModules64) { for (Module *m = modules, *n; m; m = n) { n = m->n
 bool pe_stub_file(const char *host) { char b[sizeof STUB_MARK]; int fd = open(host, O_RDONLY | O_CLOEXEC); if (fd < 0) return false; bool r = pread(fd, b, sizeof b, 0x40) == (ssize_t)sizeof b && !memcmp(b, STUB_MARK, sizeof b); close(fd); return r; }
 static u32 ver_node(u8 *b, u32 at, const char *key, const void *val, u32 bytes, u16 vlen, u16 type, u32 *head) { u16 k[64]; u32 n = (u32)a2w(key, -1, k, 64) + 1; *head = at; memcpy(b + at + 2, &vlen, 2); memcpy(b + at + 4, &type, 2); memcpy(b + at + 6, k, 2 * n); at = (at + 6 + 2 * n + 3) & ~3u; if (bytes) memcpy(b + at, val, bytes); return at + bytes; }
 static void ver_end(u8 *b, u32 head, u32 at) { u16 n = (u16)(at - head); memcpy(b + head, &n, 2); }
-static u32 ver_blob(u8 *b, const char *file, const char *desc) { // VS_VERSIONINFO 10.0.19045.5011, đúng kiểu DLL hệ thống
-    static const u32 fixed[13] = { 0xFEEF04BD, 0x10000, 0x000A0000, (WIN_BUILD << 16) | WIN_UBR, 0x000A0000, (WIN_BUILD << 16) | WIN_UBR, 0x3F, 0, 0x40004, 2, 0, 0, 0 }; u32 root, sfi, tab, one, var, at = ver_node(b, 0, "VS_VERSION_INFO", fixed, 52, 52, 0, &root); at = ver_node(b, (at + 3) & ~3u, "StringFileInfo", NULL, 0, 0, 1, &sfi); at = ver_node(b, (at + 3) & ~3u, "040904B0", NULL, 0, 0, 1, &tab);
-    const char *kv[][2] = { { "CompanyName", "Microsoft Corporation" }, { "FileDescription", desc }, { "FileVersion", WIN_VERSION " (WinBuild.160101.0800)" }, { "InternalName", file }, { "OriginalFilename", file }, { "ProductName", "Microsoft\xC2\xAE Windows\xC2\xAE Operating System" }, { "ProductVersion", WIN_VERSION } };
+static u32 ver_blob(u8 *b, const char *file, const char *desc) { // VS_VERSIONINFO 10.0.26100.x, đúng kiểu DLL hệ thống
+    static const u32 fixed[13] = { 0xFEEF04BD, 0x10000, 0x000A0000, ((u32)WIN_FILE_BUILD << 16) | WIN_UBR, 0x000A0000, ((u32)WIN_FILE_BUILD << 16) | WIN_UBR, 0x3F, 0, 0x40004, 2, 0, 0, 0 }; u32 root, sfi, tab, one, var, at = ver_node(b, 0, "VS_VERSION_INFO", fixed, 52, 52, 0, &root); at = ver_node(b, (at + 3) & ~3u, "StringFileInfo", NULL, 0, 0, 1, &sfi); at = ver_node(b, (at + 3) & ~3u, "040904B0", NULL, 0, 0, 1, &tab);
+    const char *kv[][2] = { { "CompanyName", "Microsoft Corporation" }, { "FileDescription", desc }, { "FileVersion", WIN_FILE_VERSION " (WinBuild.160101.0800)" }, { "InternalName", file }, { "OriginalFilename", file }, { "ProductName", "Microsoft\xC2\xAE Windows\xC2\xAE Operating System" }, { "ProductVersion", WIN_FILE_VERSION } };
     for (int i = 0; i < 7; i++) { u16 t[128]; u32 n = (u32)a2w(kv[i][1], -1, t, 128) + 1; at = ver_node(b, (at + 3) & ~3u, kv[i][0], t, 2 * n, (u16)n, 1, &one); ver_end(b, one, at); } ver_end(b, tab, at); ver_end(b, sfi, at); u32 tr = 0x04B00409; at = ver_node(b, (at + 3) & ~3u, "VarFileInfo", NULL, 0, 0, 1, &var); at = ver_node(b, (at + 3) & ~3u, "Translation", &tr, 4, 4, 0, &one); ver_end(b, one, at); ver_end(b, var, at); ver_end(b, root, at); return at;
 }
 static bool stub_write(const char *dir, const char *file, bool x86) {
@@ -529,7 +529,7 @@ static void stubs_make(void) {
         u32 hash = 2166136261u;
         for (int i = 0; i < count; i++)
             for (const char *p = names[i]; *p; p++) hash = (hash ^ (u8)*p) * 16777619u;
-        snprintf(mark, sizeof mark, "%s/vigil-" WIN_VERSION "-%08x.dau", dir, hash);
+        snprintf(mark, sizeof mark, "%s/vigil-" WIN_FILE_VERSION "-%08x.dau", dir, hash);
         if (!access(mark, F_OK)) continue;
         bool complete = true;
         for (int i = 0; i < count; i++) {

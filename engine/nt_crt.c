@@ -15,6 +15,7 @@
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
+#include "nt_winver.h"
 
 // ---- chung với nt_crt_stdio.c ----
 int *crt_err(void);
@@ -1684,7 +1685,7 @@ FN(ti_before) { return strcmp(TI(0)->raw, TI(1)->raw) < 0; }
 static double var_huge = HUGE_VAL;
 
 FN(__p__mbctype) { return (u64)mbctype_tab; }
-static u32 var_osver = 19045, var_winver = 0x0a00, var_winmajor = 10, var_winminor, var_osplatform = 2;
+static u32 var_osver = WIN_BUILD, var_winver = 0x0a00, var_winmajor = 10, var_winminor, var_osplatform = 2;
 FN(maxstdio) { return 2048; }
 static int var_sys_nerr = 43;
 static const char *var_sys_errlist[44];

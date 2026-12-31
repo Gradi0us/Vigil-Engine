@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <dirent.h>
 #include <sys/statvfs.h>
+#include "nt_winver.h"
 
 static u16 *wide(const char *s, u16 *b, size_t cap) { a2w(s, -1, b, cap); return b; }
 // ======== cây thiết bị ========
@@ -102,7 +103,7 @@ FAILS2(SetupDiCreateDeviceInfo, 5) FAILS2(SetupDiCreateDeviceInterface, 5) FAILS
 F(SetupDiDeleteDeviceInfo) { DevSet *s = ds(c, arg(c, 0)); Dev *d = s ? did(c, arg(c, 1)) : NULL; if (!d) return 0; for (int i = 0; i < s->n; i++) if (&devs[s->dev[i]] == d) { memmove(s->dev + i, s->dev + i + 1, (size_t)(s->n - i - 1) * sizeof *s->dev); s->n--; return 1; } return fail(c, 0xE000020Bu); }
 F(SetupDiDeleteDeviceInterfaceData) { DevSet *s = ds(c, arg(c, 0)); Dev *d = s ? ifd(c, arg(c, 1)) : NULL; if (!d) return 0; for (int i = 0; i < s->m; i++) if (&devs[s->ifc[i]] == d) { memmove(s->ifc + i, s->ifc + i + 1, (size_t)(s->m - i - 1) * sizeof *s->ifc); s->m--; return 1; } return fail(c, 0xE0000225u); }
 // driver của từng thiết bị: card hình khớp với DXGI và registry, còn lại là driver có sẵn trong Windows
-static const char *drv_version(const Dev *d) { return d->cls == C_DISPLAY ? "31.0.15.5222" : "10.0.19041.1"; }
+static const char *drv_version(const Dev *d) { return d->cls == C_DISPLAY ? "31.0.15.5222" : "10.0." WIN_STR(WIN_FILE_BUILD) ".1"; }
 static u64 drv_date(const Dev *d) { return d->cls == C_DISPLAY ? 133625376000000000ull : 127953216000000000ull; } // 2024-06-11, 2006-06-21 (ngày chung của driver có sẵn)
 // SP_DRVINFO_DATA: mỗi thiết bị một driver, đúng cái đang chạy
 F(SetupDiBuildDriverInfoList) { return ds(c, arg(c, 0)) != NULL; } F(SetupDiDestroyDriverInfoList) { return ds(c, arg(c, 0)) != NULL; }

@@ -63,16 +63,16 @@ static void versions(int target) {
     Verify verify = (Verify)(void *)GetProcAddress(nt, "RtlVerifyVersionInfo");
     CHECK(get && !get((OSVERSIONINFOW *)&os));
     const volatile DWORD *shared = (const volatile DWORD *)0x7ffe0000;
-    CHECK(os.dwMajorVersion == 10 && os.dwMinorVersion == 0 && os.dwBuildNumber == 19045);
+    CHECK(os.dwMajorVersion == 10 && os.dwMinorVersion == 0 && os.dwBuildNumber == 26200);
     CHECK(shared[0x260/4] == os.dwBuildNumber && shared[0x26c/4] == os.dwMajorVersion &&
           shared[0x270/4] == os.dwMinorVersion);
     CHECK(number(NTV, L"CurrentMajorVersionNumber", 0) == os.dwMajorVersion);
     CHECK(number(NTV, L"CurrentMinorVersionNumber", 0) == os.dwMinorVersion);
-    CHECK(matches(HKEY_LOCAL_MACHINE, NTV, L"CurrentBuild", L"19045", 0));
-    CHECK(matches(HKEY_LOCAL_MACHINE, NTV, L"CurrentBuildNumber", L"19045", 0));
+    CHECK(matches(HKEY_LOCAL_MACHINE, NTV, L"CurrentBuild", L"26200", 0));
+    CHECK(matches(HKEY_LOCAL_MACHINE, NTV, L"CurrentBuildNumber", L"26200", 0));
     DWORD ubr = number(NTV, L"UBR", 0);
-    CHECK(ubr == 5011);
-    DWORD ms = MAKELONG(os.dwMinorVersion, os.dwMajorVersion), ls = MAKELONG(ubr, os.dwBuildNumber);
+    CHECK(ubr == 7019);
+    DWORD ms = MAKELONG(os.dwMinorVersion, os.dwMajorVersion), ls = MAKELONG(ubr, 26100);
     dll(L"C:\\Windows\\System32\\kernel32.dll", IMAGE_FILE_MACHINE_AMD64, ms, ls);
     dll(L"C:\\Windows\\System32\\ntdll.dll", IMAGE_FILE_MACHINE_AMD64, ms, ls);
     dll(L"C:\\Windows\\SysWOW64\\kernel32.dll", IMAGE_FILE_MACHINE_I386, ms, ls);

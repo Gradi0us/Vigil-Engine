@@ -109,8 +109,9 @@ static const u16 empty_text[1];
 u16 *wdup(const u16 *s) { if (!s) s = empty_text; size_t n = wlen(s); u16 *o = malloc((n + 1) * 2); if (o) memcpy(o, s, n * 2), o[n] = 0; return o; }
 u16 *a2wdup(const char *s) { size_t n = s ? a2w(s, -1, NULL, 0) : 0; u16 *o = malloc((n + 1) * 2); if (o) { o[0] = 0; if (n) a2w(s, -1, o, n + 1); } return o; }
 char *w2adup(const u16 *s) { size_t n = s ? w2a(s, -1, NULL, 0) : 0; char *o = malloc(n + 1); if (o) { o[0] = 0; if (n) w2a(s, -1, o, n + 1); } return o; }
-u16 wlow(u16 c) { return (c >= 'A' && c <= 'Z') || (c >= 0xc0 && c <= 0xde && c != 0xd7) ? c + 32 : c; }
-u16 wup(u16 c) { return (c >= 'a' && c <= 'z') || (c >= 0xe0 && c <= 0xfe && c != 0xf7) ? c - 32 : c; }
+u16 lower16(u16 u);
+u16 wlow(u16 c) { return c < 128 ? (u16)(c >= 'A' && c <= 'Z' ? c + 32 : c) : lower16(c); }
+u16 wup(u16 c) { return c < 128 ? (u16)(c >= 'a' && c <= 'z' ? c - 32 : c) : upper16(c); }
 bool wsame(const u16 *a, const u16 *b) { while (*a && wlow(*a) == wlow(*b)) a++, b++; return wlow(*a) == wlow(*b); }
 u16 *text_arg(u64 p, bool wide) { return !p ? NULL : wide ? wdup((const u16 *)p) : a2wdup((const char *)p); }
 u64 text_give(const u16 *s, u64 out, int cap, bool wide) {

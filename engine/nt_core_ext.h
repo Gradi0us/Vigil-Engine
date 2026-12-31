@@ -313,7 +313,6 @@ F(SetTimeZoneInformation) { return fail(c, 1314); }
 F(SetDynamicTimeZoneInformation) { return fail(c, 1314); }
 F(SetSystemTimeAdjustment) { return fail(c, 1314); }
 AW(SetFirmwareEnvironmentVariable) { (void)w; return fail(c, 1314); }
-F(EnumSystemFirmwareTables) { return 0; }
 AW(BeginUpdateResource) { (void)w; return fail(c, E_NOTSUPPORTED); }
 AW(UpdateResource) { (void)w; return fail(c, E_HANDLE); }
 AW(EndUpdateResource) { (void)w; return fail(c, E_HANDLE); }
@@ -368,19 +367,35 @@ F(GetFileMUIPath) { return fail(c, 15100); }
 F(GetFileMUIInfo) { return fail(c, 15100); }
 F(GetUILanguageInfo) { if (P(u32, 4)) *P(u32, 4) = 0x24; if (P(u32, 3)) *P(u32, 3) = 0; return 1; }
 F(NotifyUILanguageChange) { return 1; }
-static u64 geo_info(Cpu *c, u32 type, void *o, i32 cap, bool w) { const char *s = type == 1 ? "244" : type == 2 ? "39.45" : type == 3 ? "-98.908" : type == 4 ? "US" : type == 5 ? "USA" : type == 6 ? "00000409" : type == 7 ? "en-US" : type == 8 ? "United States" : type == 9 ? "United States of America" : type == 12 ? "840" : type == 13 ? "+1" : type == 14 ? "USD" : type == 15 ? "$" : NULL; return s ? nls_out(c, o, cap, s, w) : fail(c, 1004); }
-AW(GetGeoInfo) { return U32(0) == 244 || U32(0) == ~0u ? geo_info(c, U32(1), P(void, 2), I32(3), w) : fail(c, E_PARAM); }
-F(GetGeoInfoEx) { return geo_info(c, U32(1), P(void, 2), I32(3), true); }
+static const NlsLoc *geo_of(u32 nation, const char *iso) { // nước theo số GEOID, hoặc mã hai hay ba chữ
+    char b[64], num[12]; snprintf(num, sizeof num, "%u", nation);
+    for (int i = 0; i < nls_nlocs; i++) { const NlsLoc *l = &nls_locs[i]; if (l->neutral) continue; if (iso ? !strcasecmp(loc_value(l, 0x5A, b, sizeof b), iso) || !strcasecmp(loc_value(l, 7, b, sizeof b), iso) : !strcmp(loc_value(l, 0x5B, b, sizeof b), num)) return l; }
+    return NULL;
+}
+static u64 geo_info(Cpu *c, const NlsLoc *l, u32 type, void *o, i32 cap, bool w) {
+    static const u32 map[] = { [1] = 0x5B, [4] = 0x5A, [5] = 7, [6] = 0x5C, [7] = 1, [8] = 0x1002, [9] = 0x1002, [14] = 5, [15] = 0x15, [16] = 0x14, [17] = 0x5A, [18] = 0x5B };
+    if (!l) return fail(c, E_PARAM);
+    if (l == us_loc() && (type == 2 || type == 3 || type == 9 || type == 12)) return nls_out(c, o, cap, type == 2 ? "39.45" : type == 3 ? "-98.908" : type == 9 ? "United States of America" : "840", w);
+    if (type >= sizeof map / sizeof *map || !map[type]) return fail(c, E_BADFLAGS);
+    char b[128]; return nls_out(c, o, cap, loc_value(l, map[type], b, sizeof b), w);
+}
+AW(GetGeoInfo) { return geo_info(c, U32(0) == ~0u ? us_loc() : geo_of(U32(0), NULL), U32(1), P(void, 2), I32(3), w); }
+F(GetGeoInfoEx) { char iso[16]; if (!P(u16, 0)) return fail(c, E_PARAM); w2a(P(u16, 0), -1, iso, sizeof iso); return geo_info(c, geo_of(0, iso), U32(1), P(void, 2), I32(3), true); }
 F(EnumSystemGeoID) { u64 a = 244; guest_call(c, arg(c, 2), 1, &a); return 1; }
 F(EnumSystemGeoNames) { call_string(c, arg(c, 1), "US", true, 2, arg(c, 2), 0); return 1; }
 F(SetUserGeoID) { return 1; }
-F(EnumDateFormatsExEx) { call_string(c, arg(c, 0), U32(2) & 2 ? "dddd, MMMM d, yyyy" : "M/d/yyyy", true, 3, 1, arg(c, 3)); return 1; }
-AW(EnumDateFormatsEx) { call_string(c, arg(c, 0), U32(2) & 2 ? "dddd, MMMM d, yyyy" : "M/d/yyyy", w, 2, 1, 0); return 1; }
-F(EnumTimeFormatsEx) { call_string(c, arg(c, 0), "h:mm:ss tt", true, 2, arg(c, 3), 0); return 1; }
+F(EnumDateFormatsExEx) { return enum_formats(c, true, true, true, 3, 1, arg(c, 3)); }
+AW(EnumDateFormatsEx) { return enum_formats(c, true, false, w, 2, 1, 0); }
+F(EnumTimeFormatsEx) { return enum_formats(c, false, true, true, 2, arg(c, 3), 0); }
 F(GetStringScripts) { return nls_out(c, P(void, 3), I32(4), "Latn;", true); }
 F(VerifyScripts) { return 1; }
-F(GetCurrencyFormatEx) { char b[64], o[96]; bool w = true; STR(v, 2); double d = v ? strtod(v, NULL) : 0; snprintf(b, sizeof b, "%.2f", fabs(d)); size_t n = strlen(b) - 3, k = 0; if (d < 0) o[k++] = '('; o[k++] = '$'; for (size_t i = 0; b[i] && k < 90; i++) { if (i && i < n && (n - i) % 3 == 0) o[k++] = ','; o[k++] = b[i]; } if (d < 0) o[k++] = ')'; o[k] = 0; return nls_out(c, P(void, 4), I32(5), o, true); }
-F(FoldStringA) { u16 *a = P(u16, 1); u32 fl = U32(0); (void)a; char *s = I32(2) < 0 ? strdup(P(char, 1)) : strndup(P(char, 1), U32(2)); u32 n = I32(2) < 0 ? (u32)strlen(s) + 1 : U32(2); (void)fl; if (!U32(4)) { free(s); return n; } if (U32(4) < n) { free(s); return fail(c, E_SMALLBUF); } memcpy(P(void, 3), s, n); free(s); return n; }
+F(GetCurrencyFormatEx) { bool w = true; STR(v, 2); return number_format(c, loc_of(c, 0, true), v, P(u8, 3), P(void, 4), I32(5), true, true); }
+F(FoldStringA) {
+    const char *s = P(char, 1); i32 n = I32(2), cap = I32(4); u32 fl = U32(0); if (!s || !n || n < -1 || cap < 0) return fail(c, E_PARAM);
+    if (!fl || (fl & ~0x20F0u) || (fl & 0x60) == 0x60) return fail(c, E_BADFLAGS);
+    size_t len = n < 0 ? strlen(s) + 1 : (size_t)n, k = dec8(s, len, NULL, 0, NULL, NULL), m; u16 *t = malloc((k + 1) * 2); dec8(s, len, t, k, NULL, NULL);
+    u16 *q = fold_text(fl, t, k, &m); u64 r = enc8(q, m, cap ? P(char, 3) : NULL, (size_t)cap, NULL, NULL); free(t); free(q); return cap && r > (u64)cap ? fail(c, E_SMALLBUF) : r;
+}
 // Tên miền quốc tế: Punycode theo RFC 3492, viết thường ASCII
 static u32 puny_adapt(u32 d, u32 n, bool first) { u32 k = 0; d = first ? d / 700 : d / 2; for (d += d / n; d > 455; k += 36) d /= 35; return k + 36 * d / (d + 38); }
 static int puny_encode(const u32 *in, int n, char *o, int cap) { // -1 nếu hỏng
@@ -695,7 +710,7 @@ F(RtlIsDosDeviceName_U) { return 0; }
     K(WerRegisterAdditionalProcess) K(WerUnregisterAdditionalProcess) K(WerRegisterAppLocalDump) K(WerUnregisterAppLocalDump) K(GetCurrentPackageInfo) K(GetCurrentPackagePath) K(GetCurrentApplicationUserModelId) K(GetPackageFamilyName) K(GetPackageFullName) K(GetPackageId) K(GetApplicationUserModelId) K(GetPackagesByPackageFamily) \
     K(FindPackagesByPackageFamily) K(AppPolicyGetClrCompat) K(AppPolicyGetCreateFileAccess) K(AppPolicyGetLifecycleManagement) K(AppPolicyGetMediaFoundationCodecLoading) K2(CreateBoundaryDescriptor) K(DeleteBoundaryDescriptor) K(AddSIDToBoundaryDescriptor) K(AddIntegrityLabelToBoundaryDescriptor) K2(CreatePrivateNamespace) K2(OpenPrivateNamespace) K(ClosePrivateNamespace) \
     K(GetCommState) K(SetCommState) K(GetCommTimeouts) K(SetCommTimeouts) K(GetCommMask) K(SetCommMask) K(GetCommProperties) K(GetCommModemStatus) K(ClearCommError) K(PurgeComm) K(SetupComm) K(EscapeCommFunction) K(WaitCommEvent) K(SetCommBreak) K(ClearCommBreak) K(TransmitCommChar) K(GetCommConfig) K(SetCommConfig) \
-    K(GetMailslotInfo) K(SetMailslotInfo) K2(BuildCommDCB) K2(SetComputerName) K2(SetComputerNameEx) K(SetTimeZoneInformation) K(SetDynamicTimeZoneInformation) K(SetSystemTimeAdjustment) K2(SetFirmwareEnvironmentVariable) K(EnumSystemFirmwareTables) K2(BeginUpdateResource) K2(UpdateResource) K2(EndUpdateResource) \
+    K(GetMailslotInfo) K(SetMailslotInfo) K2(BuildCommDCB) K2(SetComputerName) K2(SetComputerNameEx) K(SetTimeZoneInformation) K(SetDynamicTimeZoneInformation) K(SetSystemTimeAdjustment) K2(SetFirmwareEnvironmentVariable) K2(BeginUpdateResource) K2(UpdateResource) K2(EndUpdateResource) \
     K(BackupRead) K(BackupWrite) K(BackupSeek) K(IsBadHugeReadPtr) K(IsBadHugeWritePtr) K(GlobalCompact) K(LocalCompact) K(LocalShrink) K(GlobalFix) K(GlobalUnfix) K(GlobalWire) K(GlobalUnWire) K2(GlobalAddAtomEx) K(InitAtomTable) K2(GetPrivateProfileStruct) K2(WritePrivateProfileStruct) K2(WritePrivateProfileSection) \
     K2(WriteProfileString) K2(GetProfileSection) K2(GetConsoleAlias) K2(AddConsoleAlias) K2(GetConsoleAliasesLength) K2(GetConsoleAliases) K(GetConsoleSelectionInfo) K(GetConsoleHistoryInfo) K(SetConsoleHistoryInfo) K(GetCurrentConsoleFont) K(GetConsoleFontSize) K(SetConsoleDisplayMode) K(CreatePseudoConsole) K(ResizePseudoConsole) \
     K(ClosePseudoConsole) K(ReadConsoleOutputAttribute) K(IsValidLanguageGroup) K(IsValidNLSVersion) K(GetFileMUIPath) K(GetFileMUIInfo) K(GetUILanguageInfo) K(NotifyUILanguageChange) K2(GetGeoInfo) K(GetGeoInfoEx) K(EnumSystemGeoID) K(EnumSystemGeoNames) K(SetUserGeoID) K(EnumDateFormatsExEx) K2(EnumDateFormatsEx) K(EnumTimeFormatsEx) \

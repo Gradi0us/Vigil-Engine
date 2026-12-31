@@ -93,6 +93,7 @@ void main_report(void) {
     jit_help_print();
 }
 
+void priority_begin(void); // nt_core.c
 static bool run_driver; // tiến trình này là máy chủ của một driver .sys (nt_driver_may.c)
 static _Noreturn void run(const char *exe, bool check, bool force_tso) {
     pe_start(exe, check);
@@ -101,6 +102,7 @@ static _Noreturn void run(const char *exe, bool check, bool force_tso) {
     if (force_tso) enable_tso();
     seh_install_signals();
     proc_begin();
+    priority_begin();
     modules_attach(self, 1);
     extern void svc_boot(void);
     if (opt_on(OPT_SYS_SERVICES) && proc_parent()==4) svc_boot();

@@ -8,6 +8,7 @@
 //     sync      bảng đối tượng đồng bộ có tên, mỗi ô 512 byte, chờ bằng futex chung
 #define _GNU_SOURCE
 #include "nt_ext.h"
+#include "nt_winver.h"
 extern bool path_host_read(const char *, char *, size_t);
 #include "toi_uu.h"
 #include "screen.h"
@@ -123,6 +124,8 @@ typedef struct {
     char path[2048], cmd[8192];
     _Atomic u32 input_idle; // 1 đã chờ thông điệp, 2 tiến trình console
     _Atomic u32 machine;
+    _Atomic u32 held;       // số lần SuspendThread thêm khi go còn là 0
+    _Atomic u32 job, priority; _Atomic u64 mem_limit; // job: ô của job trong bảng chung. priority 0: chưa ai đặt. mem_limit: mức cấp phát tối đa mà job cho phép
 } Rec;
 static Rec *my_rec; static int my_rec_fd = -1; // fd giữ khóa cho tới khi tiến trình chết
 static Rec *rec_map(int fd) { Rec *r = mmap(NULL, REC_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0); return r == MAP_FAILED ? NULL : r; }
@@ -182,7 +185,7 @@ u32 proc_parent(void) { return my_rec && my_rec->parent ? my_rec->parent : 4; }
 
 // Handle của tiến trình (và luồng chính của nó) là một event của nt_thread.c, bật khi tiến trình kết thúc; nhờ vậy mọi hàm chờ dùng được ngay.
 // Bảng bên dưới cho biết event nào là của tiến trình nào.
-typedef struct Proc { struct Proc *next; Obj *ev, *primary; void (*destroy)(Obj *); Rec *rec; u32 pid, code; u64 launch; _Atomic bool done; bool child; struct Job *job; int channel; pthread_mutex_t transfer_mu; } Proc;
+typedef struct Proc { struct Proc *next; Obj *ev, *primary; void (*destroy)(Obj *); Rec *rec; u32 pid, code; u64 launch; _Atomic bool done; bool child; int channel; pthread_mutex_t transfer_mu; } Proc;
 static Proc *procs;
 MUTEX(proc_mu);
 static void proc_gone(Obj *o) {
@@ -224,6 +227,7 @@ static u32 status_code(int st) { // không để lại mã thoát: bị nhân c�
     int s = WTERMSIG(st);
     return s == SIGSEGV || s == SIGBUS ? 0xC0000005 : s == SIGILL ? 0xC000001D : s == SIGFPE ? 0xC0000094 : s == SIGINT ? 0xC000013A : s == SIGABRT ? 0xC0000409 : 1;
 }
+static void job_ring(void);
 static void proc_finished(Proc *p, int st) {
     p->code = p->rec && atomic_load(&p->rec->state) == ENDED ? atomic_load(&p->rec->code) : status_code(st);
     if (p->child && main_module && strstr(main_module->name, "setup") && getenv("VIGIL_HISTORY"))
@@ -244,6 +248,7 @@ static void proc_finished(Proc *p, int st) {
         obj_put(primary);
     }
     event_set(p->ev);
+    job_ring();
 }
 static void *proc_watch(void *a) {
     extern void role_worker(void) __attribute__((weak)); if (role_worker) role_worker(); // một luồng nhỏ cho mỗi tiến trình được theo dõi, tới khi nó chết
@@ -344,10 +349,25 @@ F(OpenProcess) {
         if (U32(1)) handle_flag(h, 1);
         return h;
     }
+    if (pid == 4) return fail(c, E_ACCESS); // System: có thật nhưng không ai mở được
     int fd = pid ? rec_open(pid) : -1;
     Rec *r = fd >= 0 && rec_alive(fd) ? rec_map(fd) : NULL;
     if (fd >= 0) close(fd);
-    if (!r || r->magic != REC_MAGIC) { if (r) munmap(r, REC_SIZE); return fail(c, E_PARAM); }
+    if (!r || r->magic != REC_MAGIC) { // đã chết: vẫn mở được khi còn handle nào giữ nó
+        if (r) munmap(r, REC_SIZE);
+        LOCK(proc_mu);
+        Proc *q = procs; while (q && (q->pid != pid || (q->rec && atomic_load(&q->rec->state) != ENDED && !atomic_load(&q->done)))) q = q->next;
+        // ev đang về 0 thì proc_gone chờ proc_mu: không được giữ lại
+        extern bool handle_held(const Obj *, const Obj *);
+        int n = q && handle_held(q->ev, q->primary) ? atomic_load(&q->ev->refcount) : 0; // luồng theo dõi cũng giữ ev nhưng không tính
+        while (n && !atomic_compare_exchange_weak(&q->ev->refcount, &n, n + 1)) {}
+        UNLOCK(proc_mu);
+        if (!n) return fail(c, E_PARAM);
+        h = handle_new_access(q->ev, U32(0));
+        if (!h) { obj_put(q->ev); return fail(c, E_MEMORY); }
+        if (U32(1)) handle_flag(h, 1);
+        return h;
+    }
     Proc *p = proc_new(pid, r, false);
     if (!p) { munmap(r, REC_SIZE); return fail(c, E_MEMORY); }
     h = handle_new_access(p->ev, U32(0));
@@ -427,8 +447,9 @@ F(TerminateProcess) {
     }
     Proc *p = proc_get(h); if (!p) return 0;
     if (!(mapping_rights(h, p->ev) & 1)) { obj_put(p->ev); return fail(c, E_ACCESS); }
-    bool gone = atomic_load(&p->done);
-    proc_kill(p, U32(1)); obj_put(p->ev);
+    bool gone = atomic_load(&p->done) || (p->rec && atomic_load(&p->rec->state) == ENDED);
+    if (!gone) proc_kill(p, U32(1));
+    obj_put(p->ev);
     return gone ? fail(c, E_ACCESS) : 1;
 }
 bool proc_info(u64 h, WinProc *o) { // tiến trình khác; false: là mình hoặc handle sai
@@ -463,10 +484,20 @@ F(ResumeThread) {
     u32 rights;
     Proc *p = foreign_thread(arg(c, 0), &rights); if (!p) return NEXT(ResumeThread);
     if (!(rights & 2)) { obj_put(p->ev); set_err(c, E_ACCESS); return ~0u; }
-    u32 old = 1; if (p->rec) { old = !atomic_exchange(&p->rec->go, 1); futex_ring(&p->rec->go, INT_MAX); }
+    u32 old = 1;
+    if (p->rec) {
+        u32 more = atomic_load(&p->rec->held);
+        while (more && !atomic_compare_exchange_weak(&p->rec->held, &more, more - 1)) {}
+        if (more) old = more + 1;
+        else { old = !atomic_exchange(&p->rec->go, 1); futex_ring(&p->rec->go, INT_MAX); }
+    }
     obj_put(p->ev); return old;
 }
-F(SuspendThread) { u32 rights; Proc *p = foreign_thread(arg(c, 0), &rights); if (!p) return NEXT(SuspendThread); obj_put(p->ev); set_err(c, E_ACCESS); return ~0u; }
+F(SuspendThread) { u32 rights; Proc *p = foreign_thread(arg(c, 0), &rights); if (!p) return NEXT(SuspendThread);
+    // Con chưa chạy lệnh nào thì chỉ cần đếm. Con đang chạy: không dừng riêng một luồng của nó được
+    if (rights & 2 && p->rec && !atomic_load(&p->rec->go)) { u32 old = atomic_fetch_add(&p->rec->held, 1) + 1; obj_put(p->ev); return old; }
+    obj_put(p->ev); set_err(c, E_ACCESS); return ~0u;
+}
 // THREAD_QUERY_INFORMATION, THREAD_QUERY_LIMITED_INFORMATION or GENERIC_READ
 #define PRIMARY_QUERY(name) \
     u32 rights; Proc *p = foreign_thread(arg(c, 0), &rights); \
@@ -639,6 +670,24 @@ static u64 shared_handle(Cpu *c, Sync *s, u32 access) { // đã giữ một lư�
     atomic_fetch_add(&shared_open, 1);
     atomic_fetch_or(&shared_bits[(h >> 8) & 63], 1ull << (h >> 2 & 63));
     return h;
+}
+static void event_fill(Obj *old, Obj *now) {
+    extern bool event_peek(Obj *, bool *, bool *);
+    bool manual = false, set = false; Sync *s = ((Shared *)now)->s;
+    event_peek(old, &manual, &set); s->param = manual; atomic_store(&s->state, set);
+}
+static u64 sync_open(Cpu *c, const char *name, u32 type, u32 param, u32 state, bool own, bool create, u32 access);
+bool event_share(Cpu *c, u64 h);
+bool event_share(Cpu *c, u64 h) { // event riêng chưa ai chờ thì dời vào bảng chung. Không dời được thì để nguyên
+    extern bool event_peek(Obj *, bool *, bool *), handle_swap(Obj *, Obj *, int, void (*)(Obj *, Obj *));
+    bool manual, set, ok = false; u32 e = get_err(c); Obj *o = handle_get(h, OBJ_ANY);
+    if (o && event_peek(o, &manual, &set) && sync_ready()) {
+        u64 t = sync_open(c, NULL, S_EVENT, manual, set, false, true, ~0u); Obj *now = t ? handle_get(t, OBJ_SHARED) : NULL;
+        if (now) { ok = handle_swap(o, now, 1, event_fill); obj_put(now); }
+        if (t) handle_close(t);
+    }
+    obj_put(o); set_err(c, e);
+    return ok;
 }
 static Shared *shared_get(u64 h) { // NULL nếu không phải; không đụng LastError
     if (!atomic_load_explicit(&shared_open, memory_order_relaxed) || !(atomic_load_explicit(&shared_bits[(h >> 8) & 63], memory_order_relaxed) >> (h >> 2 & 63) & 1)) return NULL;
@@ -922,10 +971,49 @@ typedef struct Pipe {
     char *name; bool server, message, read_message, nowait, overlapped, parted; int listen; u32 max, in, out;
     u32 left; bool have;                         // số byte còn lại của thông điệp đang đọc dở
     pthread_mutex_t r; sem_t w;                  // w: luồng ghi hộ có thể trả lại thay cho luồng đã gọi
+    File *f; bool waiting; struct Pipe *wnext;   // waiting: bản này đang nghe, xếp hàng trong Listener. Giữ pipe_mu khi đụng tới
 } Pipe;
-typedef struct Listener { struct Listener *next; int fd, refs; u32 count, max; bool message; char path[108 + PATH_MAX], name[]; } Listener;
-static Listener *listeners;
+// Bảng chung giữa chủ và khách, trong tệp cạnh socket: còn mấy bản đang nghe. Hết bản thì khách gặp ERROR_PIPE_BUSY như Windows
+typedef struct { _Atomic i32 free, count; u32 access, timeout, max, message; } PipeCtl;
+typedef struct Listener { struct Listener *next; int fd, refs, ctl_fd; u32 count, max, access; bool message; PipeCtl *ctl; Pipe *head; char path[108 + PATH_MAX], name[]; } Listener;
+static Listener *listeners; static int op_bell = -1;
 MUTEX(pipe_mu);
+static Listener *listener_of(const char *n) { Listener *l = listeners; while (l && strcmp(l->name, n)) l = l->next; return l; }
+static void pipe_pump(Listener *l) { // giao khách đang chờ cho các bản theo đúng thứ tự bắt đầu nghe
+    bool any = false; int fd; u64 one = 1;
+    while (l && l->head && (fd = accept4(l->fd, NULL, NULL, SOCK_CLOEXEC)) >= 0) {
+        Pipe *p = l->head; l->head = p->wnext; p->waiting = p->have = false; p->left = 0; any = true;
+        atomic_store((_Atomic int *)&p->f->fd, fd);
+    }
+    if (any && op_bell >= 0 && write(op_bell, &one, 8) < 0) {}
+}
+static void pipe_listen(Listener *l, Pipe *p) {
+    if (p->waiting) return;
+    Pipe **e = &l->head; while (*e) e = &(*e)->wnext;
+    *e = p; p->wnext = NULL; p->waiting = true; p->parted = false;
+    if (l->ctl) atomic_fetch_add(&l->ctl->free, 1);
+}
+static void pipe_unlisten(Listener *l, Pipe *p) { // khách đã giành chỗ mà chưa nối xong thì đợi một lát rồi cắt
+    for (Pipe **e = &l->head; *e; e = &(*e)->wnext) if (*e == p) { *e = p->wnext; break; }
+    p->waiting = false;
+    if (!l->ctl) return;
+    for (int turn = 0; turn < 50; turn++) {
+        i32 v = atomic_load(&l->ctl->free);
+        while (v > 0) if (atomic_compare_exchange_weak(&l->ctl->free, &v, v - 1)) return;
+        int fd = accept4(l->fd, NULL, NULL, SOCK_CLOEXEC); if (fd >= 0) { close(fd); return; }
+        nap(1000000);
+    }
+}
+static int ctl_open(const char *n, bool create, PipeCtl **out) { // khóa đọc: còn chủ
+    char p[PATH_MAX]; run_path(p, sizeof(p), 'n', n, ".i"); *out = NULL;
+    if (create) unlink(p);
+    int fd = open(p, O_RDWR | O_CLOEXEC | (create ? O_CREAT : 0), 0600); if (fd < 0) return -1;
+    struct stat st;
+    if ((create ? ftruncate(fd, 4096) : fstat(fd, &st) || st.st_size < 4096) || (*out = mmap(NULL, sizeof(PipeCtl), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)) == MAP_FAILED) { *out = NULL; close(fd); return -1; }
+    if (create) file_lock(fd, F_RDLCK, false);
+    else if (file_lock(fd, F_WRLCK, false)) { munmap(*out, sizeof(PipeCtl)); *out = NULL; unlink(p); close(fd); return -1; } // chủ đã chết
+    return fd;
+}
 
 static bool sock_name(struct sockaddr_un *a, socklen_t *len, const char *path) { // đường dẫn dài quá 108 byte thì đi vòng qua thư mục đã mở
     static int dir = -1; const char *file = strrchr(path, '/') + 1;
@@ -983,27 +1071,37 @@ static void lower(char *s) { for (; *s; s++) if (*s >= 'A' && *s <= 'Z') *s += 3
 static u64 pipe_handle(Cpu *c, int fd, u32 access, u32 flags, Pipe *p) {
     pthread_mutex_init(&p->r, NULL); sem_init(&p->w, 0, 1);
     p->overlapped = flags & 0x40000000;
-    u64 h = file_wrap(fd, access, flags, p);
+    Obj *o = file_obj(fd, access, flags, p, NULL); p->f = (File *)o;
+    if (p->server) { LOCK(pipe_mu); Listener *l = listener_of(p->name); if (l) pipe_listen(l, p); UNLOCK(pipe_mu); }
+    u64 h = handle_new(o); if (!h) obj_put(o);
     return h ? h : fail(c, E_MEMORY);
 }
-static int pipe_connect(const char *name, bool *message, u32 *err) {
-    char n[300], p[PATH_MAX];
+static int pipe_connect(const char *name, u32 access, bool *message, u32 *err) {
+    char n[300], p[PATH_MAX]; PipeCtl *ctl; int cfd, fd = -1;
     snprintf(n, sizeof(n), "%s", name); lower(n);
     *err = E_NOFILE;
     if (!run_ready()) return -1;
+    if ((cfd = ctl_open(n, false, &ctl)) >= 0) {
+        bool rd = access & 0x90000001u, wr = access & 0x50000002u; i32 v = atomic_load(&ctl->free);
+        if ((rd && !(ctl->access & 2)) || (wr && !(ctl->access & 1))) { *err = E_ACCESS; v = 0; }
+        else { while (v > 0 && !atomic_compare_exchange_weak(&ctl->free, &v, v - 1)) {} if (v <= 0) *err = E_PIPEBUSY; }
+        close(cfd);
+        if (v <= 0) { munmap(ctl, sizeof(*ctl)); return -1; }
+    }
     for (int k = 0; k < 2; k++) {
         run_path(p, sizeof(p), 'n', n, k ? ".b" : ".m");
-        int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-        if (fd < 0) return -1;
-        if (!sock_connect(fd, p)) { *message = !k; return fd; }
+        fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (fd < 0) break;
+        if (!sock_connect(fd, p)) { *message = !k; break; }
         if (errno == EAGAIN) *err = E_PIPEBUSY;
         if (errno == ECONNREFUSED) unlink(p); // chủ ống đã chết mà không kịp dọn
-        close(fd);
+        close(fd); fd = -1;
     }
-    return -1;
+    if (ctl) { if (fd < 0) atomic_fetch_add(&ctl->free, 1); munmap(ctl, sizeof(*ctl)); }
+    return fd;
 }
 u64 pipe_open(Cpu *c, const char *name, u32 access, u32 flags) { // CreateFile("\\.\pipe\...")
-    bool message; u32 e; int fd = pipe_connect(name, &message, &e);
+    bool message; u32 e; int fd = pipe_connect(name, access, &message, &e);
     if (fd < 0) { set_err(c, e); return BAD; }
     Pipe *p = calloc(1, sizeof(*p));
     if (!p) die("hết bộ nhớ");
@@ -1015,29 +1113,35 @@ u64 pipe_open(Cpu *c, const char *name, u32 access, u32 flags) { // CreateFile("
 static u64 create_pipe(Cpu *c, bool w) {
     char *full = text_arg(c, 0, w), path[PATH_MAX]; const char *name = full ? pipe_name(full) : NULL; u32 open_mode = U32(1), mode = U32(2), max = U32(3), err = 0;
     if (!name || strlen(name) > 256) { free(full); set_err(c, E_NAME); return BAD; }
-    if (!(open_mode & 3) || !max || max > 255) { free(full); set_err(c, E_PARAM); return BAD; }
+    if (!(open_mode & 3) || !max || max > 255 || (mode & 6) == 2) { // đọc theo thông điệp thì ống phải là kiểu thông điệp
+        free(full); set_err(c, E_PARAM); return BAD; }
     char n[300]; snprintf(n, sizeof(n), "%s", name); lower(n);
     LOCK(pipe_mu);
-    Listener *l = listeners; while (l && strcmp(l->name, n)) l = l->next;
-    if (l) { if (open_mode & 0x80000) err = E_ACCESS; else if (l->message != !!(mode & 4)) err = E_ACCESS; else if (l->count >= l->max) err = E_PIPEBUSY; }
+    Listener *l = listener_of(n); PipeCtl *ctl;
+    if (l) { if (l->count >= l->max) err = E_PIPEBUSY; else if ((open_mode & 0x80000) || l->access != (open_mode & 3)) err = E_ACCESS; }
     else if (!run_ready()) err = E_NOTSUPPORTED;
     else {
-        bool message; u32 e;
-        int probe = pipe_connect(name, &message, &e); // tiến trình khác đang giữ tên này
-        if (probe >= 0) { close(probe); err = open_mode & 0x80000 ? E_ACCESS : E_PIPEBUSY; }
+        int other = ctl_open(n, false, &ctl); // tiến trình khác đang giữ tên này
+        if (other >= 0) { err = open_mode & 0x80000 ? E_ACCESS : E_PIPEBUSY; munmap(ctl, sizeof(*ctl)); close(other); }
         else {
+            run_path(path, sizeof(path), 'n', n, mode & 4 ? ".b" : ".m"); unlink(path); // tên cũ của chủ đã chết, kiểu khác
             run_path(path, sizeof(path), 'n', n, mode & 4 ? ".m" : ".b"); unlink(path);
-            int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-            if (fd < 0 || sock_bind(fd, path) || listen(fd, 64)) { err = errno_to_win(errno); if (fd >= 0) close(fd); }
-            else { l = calloc(1, sizeof(*l) + strlen(n) + 1); if (!l) die("hết bộ nhớ"); l->fd = fd; l->max = max; l->message = mode & 4; strcpy(l->name, n); snprintf(l->path, sizeof(l->path), "%s", path); l->next = listeners; listeners = l; }
+            int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+            if (fd < 0 || sock_bind(fd, path) || listen(fd, 255)) { err = errno_to_win(errno); if (fd >= 0) close(fd); }
+            else {
+                l = calloc(1, sizeof(*l) + strlen(n) + 1); if (!l) die("hết bộ nhớ");
+                l->fd = fd; l->max = max; l->message = mode & 4; l->access = open_mode & 3; strcpy(l->name, n); snprintf(l->path, sizeof(l->path), "%s", path);
+                l->ctl_fd = ctl_open(n, true, &l->ctl);
+                if (l->ctl) { l->ctl->access = l->access; l->ctl->timeout = U32(6); l->ctl->max = max; l->ctl->message = l->message; }
+                l->next = listeners; listeners = l;
+            }
         }
     }
-    int fd = -1; Pipe *p = NULL;
-    if (!err) { l->count++; l->refs++; p = calloc(1, sizeof(*p)); if (!p) die("hết bộ nhớ"); p->server = true; p->message = l->message; p->read_message = mode & 2; p->nowait = mode & 1; p->listen = fcntl(l->fd, F_DUPFD_CLOEXEC, 3); p->max = max; p->out = U32(4); p->in = U32(5); p->name = strdup(n); fd = fcntl(l->fd, F_DUPFD_CLOEXEC, 3); }
+    Pipe *p = NULL;
+    if (!err) { l->count++; l->refs++; if (l->ctl) atomic_fetch_add(&l->ctl->count, 1); p = calloc(1, sizeof(*p)); if (!p) die("hết bộ nhớ"); p->server = true; p->message = l->message; p->read_message = mode & 2; p->nowait = mode & 1; p->listen = fcntl(l->fd, F_DUPFD_CLOEXEC, 3); p->max = max; p->out = U32(4); p->in = U32(5); p->name = strdup(n); }
     UNLOCK(pipe_mu);
     free(full);
     if (err) { set_err(c, err); return BAD; }
-    close(fd); // chưa có khách: File mang fd -1
     u64 h = pipe_handle(c, -1, (open_mode & 1 ? 0x80000000u : 0) | (open_mode & 2 ? 0x40000000u : 0), open_mode, p);
     if (h && sa_inherit(arg(c, 7))) handle_flag(h, 1);
     set_err(c, 0);
@@ -1050,7 +1154,13 @@ void pipe_destroy(Pipe *p) {
         LOCK(pipe_mu);
         for (Listener **q = &listeners; *q; q = &(*q)->next) if (!strcmp((*q)->name, p->name)) {
             Listener *l = *q; l->count--;
-            if (!--l->refs) { *q = l->next; unlink(l->path); close(l->fd); free(l); }
+            if (p->waiting) pipe_unlisten(l, p);
+            if (l->ctl) atomic_fetch_sub(&l->ctl->count, 1);
+            if (!--l->refs) {
+                char ctl[PATH_MAX]; run_path(ctl, sizeof(ctl), 'n', l->name, ".i");
+                *q = l->next; if (l->ctl) { unlink(ctl); munmap(l->ctl, sizeof(*l->ctl)); close(l->ctl_fd); }
+                unlink(l->path); close(l->fd); free(l);
+            }
             break;
         }
         UNLOCK(pipe_mu);
@@ -1079,16 +1189,25 @@ static u32 pipe_io(File *f, void *buf, u32 n, u32 *done, bool wr) {
         return err;
     }
     LOCK(p->r);
-    if (p->message && !p->have) { ssize_t k = full_io(fd, &p->left, 4, false); if (k != 4) err = E_BROKENPIPE; else p->have = true; }
-    if (!err) {
-        u32 want = p->message && p->left < n ? p->left : n;
-        if (want || !p->message) {
-            do r = read(fd, buf, want); while (r < 0 && errno == EINTR);
-            if (r < 0 && errno == EFAULT) { void *t = malloc(want); if (t) { r = read(fd, t, want); if (r > 0) memcpy(buf, t, (size_t)r); free(t); } }
-            if (r <= 0 && want) err = E_BROKENPIPE;
+    for (;;) {
+        if (p->message && !p->have) {
+            if (*done || r < 0) { u32 k; if (recv(fd, &k, 4, MSG_PEEK | MSG_DONTWAIT) != 4) break; } // đã có dữ liệu: chỉ nối thêm thứ sẵn có
+            if (full_io(fd, &p->left, 4, false) != 4) { if (!*done) err = E_BROKENPIPE; break; }
+            p->have = true;
         }
-        if (r > 0) *done = (u32)r;
-        if (p->message && !err) { p->left -= *done; if (!p->left) p->have = false; else if (p->read_message) err = E_MOREDATA; }
+        u32 want = p->message && p->left < n - *done ? p->left : n - *done;
+        if (want || !p->message) {
+            u8 *at = (u8 *)buf + *done;
+            if (p->read_message) r = full_io(fd, at, want, false); else do r = read(fd, at, want); while (r < 0 && errno == EINTR);
+            if (r < 0 && errno == EFAULT) { void *t = malloc(want); if (t) { r = read(fd, t, want); if (r > 0) memcpy(at, t, (size_t)r); free(t); } }
+            if (r <= 0 && want) { if (!*done) err = E_BROKENPIPE; break; }
+        }
+        if (r > 0) *done += (u32)r;
+        if (!p->message) break;
+        p->left -= r > 0 ? (u32)r : 0;
+        if (!p->left) p->have = false; else if (p->read_message) err = E_MOREDATA;
+        if (p->read_message || *done >= n) break;                // đọc kiểu byte trên ống thông điệp: các thông điệp nối liền nhau
+        if (!*done) r = -1;
     }
     UNLOCK(p->r);
     return err;
@@ -1097,14 +1216,12 @@ static bool readable(File *f) { Pipe *p = f->pipe; if (p->message && p->have) re
 
 // Việc chưa xong của handle mở với OVERLAPPED: một luồng canh mọi fd rồi báo xong như nhân Windows
 typedef struct IoOp { struct IoOp *next; File *f; void *buf; u32 n; u64 ov; int kind; u64 id; } IoOp; // kind: 0 đọc, 1 ghi, 2 chờ khách
-static IoOp *ops; static u64 op_id; static int op_bell = -1;
+static IoOp *ops; static u64 op_id;
 MUTEX(op_mu);
-static u32 pipe_accept(File *f) { // 0 là đã có khách
-    f->pipe->parted = false; int fd = accept4(f->pipe->listen, NULL, NULL, SOCK_CLOEXEC);
-    if (fd < 0) return errno == EAGAIN || errno == EINTR || errno == ECONNABORTED ? E_LISTENING : errno_to_win(errno);
-    f->pipe->have = false; f->pipe->left = 0;
-    atomic_store((_Atomic int *)&f->fd, fd);
-    return 0;
+static bool pipe_take(File *f) { // nhận khách nếu đã có người nối vào; true: đang có khách
+    if (f->fd >= 0 || !f->pipe->waiting) return f->fd >= 0;
+    LOCK(pipe_mu); pipe_pump(listener_of(f->pipe->name)); UNLOCK(pipe_mu);
+    return f->fd >= 0;
 }
 static void op_finish(IoOp *o, u32 err, u32 n) { io_done(o->f, o->ov, err, n); obj_put(&o->f->o); free(o); }
 static void *op_main(void *u) {
@@ -1116,21 +1233,24 @@ static void *op_main(void *u) {
         LOCK(op_mu); for (IoOp *o = ops; o && n < 256; o = o->next, n++) { ids[n] = o->id; q[n] = (struct pollfd){ o->kind == 2 ? o->f->pipe->listen : o->f->fd, o->kind == 1 ? POLLOUT : POLLIN, 0 }; } UNLOCK(op_mu);
         if (poll(q, (nfds_t)n, -1) < 0) continue;
         if (q[0].revents) { u64 v; if (read(op_bell, &v, 8) < 0) {} }
+        for (;;) { // khách có thể do luồng khác nhận hộ, nên xét mọi việc chờ khách sau mỗi lần thức
+            IoOp *hit = NULL;
+            LOCK(op_mu); for (IoOp **p = &ops; *p && !hit; ) if ((*p)->kind == 2 && (pipe_take((*p)->f) || !(*p)->f->pipe->waiting)) { hit = *p; *p = hit->next; } else p = &(*p)->next; UNLOCK(op_mu);
+            if (!hit) break;
+            op_finish(hit, hit->f->fd >= 0 ? 0 : E_NOTCONNECTED, 0);
+        }
         for (int i = 1; i < n; i++) if (q[i].revents) {
             IoOp *hit = NULL, *first = NULL;
             LOCK(op_mu); // việc đọc của cùng một ống xong theo đúng thứ tự gọi
             // Trong lúc poll, pipe_cancel có thể đã giải phóng và tái dùng địa chỉ cũ.
             for (hit = ops; hit && hit->id != ids[i]; hit = hit->next) {}
+            if (hit && hit->kind == 2) hit = NULL;
             if (hit) for (first = ops; first != hit; first = first->next)
                 if (first->kind == hit->kind && first->f == hit->f) break;
             if (hit == first && hit) for (IoOp **p = &ops; *p; p = &(*p)->next) if (*p == hit) { *p = hit->next; break; }
             UNLOCK(op_mu);
             if (!hit || hit != first) continue;
-            u32 done = 0, err;
-            if (hit->kind == 2) {
-                if (hit->f->fd >= 0) err = E_PIPECONNECTED; else err = pipe_accept(hit->f);
-                if (err == E_LISTENING) { LOCK(op_mu); hit->next = ops; ops = hit; UNLOCK(op_mu); continue; } // bản khác của ống nhận mất khách này
-            } else err = pipe_io(hit->f, hit->buf, hit->n, &done, hit->kind == 1);
+            u32 done = 0, err = pipe_io(hit->f, hit->buf, hit->n, &done, hit->kind == 1);
             op_finish(hit, err, done);
         }
     }
@@ -1201,10 +1321,7 @@ static u64 pipe_write_async(Cpu *c, File *f, const void *buf, u32 n, u32 *got, O
     pthread_attr_destroy(&a);
     return fail(c, E_PENDING);
 }
-static void pipe_late(File *f) { // khách đã vào mà chủ chưa gọi ConnectNamedPipe: Windows coi như đã nối
-    if (f->fd >= 0 || !f->pipe->server || f->pipe->parted || f->pipe->listen < 0) return;
-    struct pollfd q = { f->pipe->listen, POLLIN, 0 }; if (poll(&q, 1, 0) > 0) pipe_accept(f);
-}
+static void pipe_late(File *f) { if (f->fd < 0) pipe_take(f); } // khách đã vào mà chủ chưa gọi ConnectNamedPipe: Windows coi như đã nối
 u64 pipe_rw(Cpu *c, File *f, void *buf, u32 n, u32 *got, Ov *ov, bool wr) {
     pipe_late(f);
     u32 done = 0, err;
@@ -1219,39 +1336,64 @@ u64 pipe_rw(Cpu *c, File *f, void *buf, u32 n, u32 *got, Ov *ov, bool wr) {
     return err ? fail(c, err) : 1;
 }
 static File *pipe_get(Cpu *c, u64 h) { File *f = (File *)handle_get(h, OBJ_FILE); if (f && !f->pipe) { obj_put(&f->o); set_err(c, E_HANDLE); return NULL; } return f; }
+// Ống không tên lúc đầu chỉ là một fd. Khi chương trình đổi cách đọc hay ngắt nó thì gắn thêm phần trạng thái; đầu đọc là phía chủ
+static File *pipe_adopt(Cpu *c, u64 h) {
+    File *f = (File *)handle_get(h, OBJ_FILE); if (!f || f->pipe) return f;
+    if (f->type != 3) { obj_put(&f->o); set_err(c, E_HANDLE); return NULL; }
+    Pipe *p = calloc(1, sizeof(*p)); if (!p) die("hết bộ nhớ");
+    pthread_mutex_init(&p->r, NULL); sem_init(&p->w, 0, 1); p->listen = -1; p->max = 1; p->server = !(f->access & 2) && (f->access & 1); p->name = strdup(""); p->f = f;
+    LOCK(pipe_mu); if (!f->pipe) { f->pipe = p; p = NULL; } UNLOCK(pipe_mu);
+    if (p) pipe_destroy(p);
+    return f;
+}
+static bool peer_gone(File *f) { struct pollfd q = { f->fd, 0, 0 }; return poll(&q, 1, 0) > 0 && (q.revents & POLLHUP); }
 F(ConnectNamedPipe) {
-    File *f = pipe_get(c, arg(c, 0)); Ov *ov = P(Ov, 1); u64 r;
+    File *f = pipe_adopt(c, arg(c, 0)); Ov *ov = P(Ov, 1); u64 r; Listener *l;
     if (!f) return 0;
-    if (!f->pipe->server) r = fail(c, 1); else if (f->fd >= 0) { char b; ssize_t k = recv(f->fd, &b, 1, MSG_PEEK | MSG_DONTWAIT); r = fail(c, k == 0 ? E_NODATA : E_PIPECONNECTED); }
-    else if (f->pipe->listen < 0) r = fail(c, E_NOTCONNECTED);
+    Pipe *p = f->pipe;
+    if (!p->server) r = fail(c, 1);
+    else if (pipe_take(f)) r = fail(c, peer_gone(f) ? E_NODATA : E_PIPECONNECTED);
+    else if (p->listen < 0) r = fail(c, E_NOTCONNECTED);
     else {
-        struct pollfd q = { f->pipe->listen, POLLIN, 0 };
-        if (ov && f->pipe->overlapped) { fcntl(f->pipe->listen, F_SETFL, O_NONBLOCK); u32 e = pipe_accept(f); r = e == E_LISTENING ? op_queue(c, f, 2, NULL, 0, ov) : e ? fail(c, e) : fail(c, E_PIPECONNECTED); }
-        else if (poll(&q,1,0)>0 && (q.revents & POLLIN)) {
-            // A client opened the pipe before ConnectNamedPipe. Keep the
-            // accepted endpoint, but report the Windows pre-connected state.
-            u32 e = pipe_accept(f);
-            r = fail(c,e ? e : E_PIPECONNECTED);
+        bool fresh = !p->waiting;
+        LOCK(pipe_mu); if ((l = listener_of(p->name))) pipe_listen(l, p); UNLOCK(pipe_mu);
+        if (ov && p->overlapped) r = op_queue(c, f, 2, NULL, 0, ov);
+        else if (p->nowait) r = fresh ? 1 : fail(c, E_LISTENING);
+        else {
+            struct pollfd q = { p->listen, POLLIN, 0 };
+            while (!pipe_take(f) && p->waiting) { if (poll(&q, 1, 50) <= 0) wait_objs(0, NULL, false, 0, false); }
+            r = f->fd >= 0 ? 1 : fail(c, E_NOTCONNECTED);
         }
-        else if (f->pipe->nowait) r = fail(c, E_LISTENING);
-        else { u32 e; while ((e = poll(&q, 1, 50) > 0 ? pipe_accept(f) : E_LISTENING) == E_LISTENING) wait_objs(0, NULL, false, 0, false); r = e ? fail(c, e) : 1; }
     }
     obj_put(&f->o);
     return r;
 }
 F(DisconnectNamedPipe) {
-    File *f = pipe_get(c, arg(c, 0)); if (!f) return 0;
-    pipe_cancel(f, 0);
-    int fd = f->pipe->server ? atomic_exchange((_Atomic int *)&f->fd, -1) : -1;
-    if (fd >= 0) { shutdown(fd, SHUT_RDWR); close(fd); f->pipe->parted = true; }
+    File *f = pipe_adopt(c, arg(c, 0)); if (!f) return 0;
+    Pipe *p = f->pipe; Listener *l;
+    if (!p->server) { obj_put(&f->o); return fail(c, 1); }
+    pipe_take(f); pipe_cancel(f, 0);
+    LOCK(pipe_mu); bool was = p->waiting; if (was && (l = listener_of(p->name))) pipe_unlisten(l, p); UNLOCK(pipe_mu);
+    int fd = atomic_exchange((_Atomic int *)&f->fd, -1);
+    if (fd >= 0) { shutdown(fd, SHUT_RDWR); close(fd); }
+    bool ok = was || fd >= 0; p->parted = true; p->have = false; p->left = 0;
     obj_put(&f->o);
-    return fd >= 0 ? 1 : fail(c, E_NOTCONNECTED);
+    return ok ? 1 : fail(c, E_NOTCONNECTED);
 }
-static u64 wait_pipe(Cpu *c, bool w) { // có chủ đang nghe là được: khách nối vào thì xếp hàng chờ chủ nhận
-    char *full = text_arg(c, 0, w), n[300], p[PATH_MAX]; const char *name = full ? pipe_name(full) : NULL; struct stat s; bool ok = false;
-    if (name && run_ready()) { snprintf(n, sizeof(n), "%s", name); lower(n); for (int k = 0; k < 2 && !ok; k++) { run_path(p, sizeof(p), 'n', n, k ? ".b" : ".m"); ok = !stat(p, &s); } }
+static u64 wait_pipe(Cpu *c, bool w) { // có bản đang nghe là được; bận thì đợi tới hạn
+    char *full = text_arg(c, 0, w), n[300], p[PATH_MAX]; const char *name = full ? pipe_name(full) : NULL; struct stat s; u32 err = name ? E_NOFILE : E_NAME, ms = U32(1); i64 end = 0;
+    if (name && run_ready()) for (snprintf(n, sizeof(n), "%s", name), lower(n);;) {
+        PipeCtl *ctl; int fd = ctl_open(n, false, &ctl);
+        if (fd < 0) { for (int k = 0; k < 2 && err; k++) { run_path(p, sizeof(p), 'n', n, k ? ".b" : ".m"); if (!stat(p, &s)) err = 0; } break; } // driver và chủ không có bảng
+        if (!ms) ms = ctl->timeout ? ctl->timeout : 50;
+        if (!end) end = ms == ~0u ? -1 : now_ns() + ms * 1000000ll;
+        bool ok = atomic_load(&ctl->free) > 0; munmap(ctl, sizeof(*ctl)); close(fd);
+        if (ok) { err = 0; break; }
+        if (end > 0 && now_ns() >= end) { err = 121; break; }    // ERROR_SEM_TIMEOUT
+        wait_objs(0, NULL, false, deadline_ms(2), false);
+    }
     free(full);
-    return ok ? 1 : fail(c, name ? E_NOFILE : E_NAME);
+    return err ? fail(c, err) : 1;
 }
 F(WaitNamedPipeA) { return wait_pipe(c, false); }
 F(WaitNamedPipeW) { return wait_pipe(c, true); }
@@ -1265,14 +1407,15 @@ F(PeekNamedPipe) { // dùng được cho cả ống không tên
     else {
         Pipe *p = f->pipe; struct pollfd q = { f->fd, POLLIN, 0 };
         if (!avail && !(p && p->have) && poll(&q, 1, 0) > 0 && (q.revents & (POLLHUP | POLLIN))) err = E_BROKENPIPE;
-        else if (p && p->message) { // chỉ xem trong một thông điệp
-            u32 skip = 0, len = p->left; u8 *t;
-            if (!p->have) { if (avail >= 4 && recv(f->fd, &len, 4, MSG_PEEK | MSG_DONTWAIT) == 4) skip = 4; else len = 0; }
-            u32 here = (u32)avail - (skip && (u32)avail >= skip ? skip : 0);
-            n = buf ? cap < len ? cap : len : 0; if (n > here) n = here;
-            if (n && (t = malloc(n + skip))) { ssize_t k = recv(f->fd, t, n + skip, MSG_PEEK | MSG_DONTWAIT); if (k > (ssize_t)skip) memcpy(buf, t + skip, n = (u32)k - skip); free(t); }
-            avail = (int)(here < len ? here : p->read_message ? len : here); left = len - n;
-        } else if (buf && cap && avail) { ssize_t k = recv(f->fd, buf, cap, MSG_PEEK | MSG_DONTWAIT); if (k > 0) n = (u32)k; }
+        else if (p && p->message) { // xem trong một thông điệp, nhưng đếm byte của mọi thông điệp đang chờ
+            size_t have = (size_t)avail, at = 0; u32 len = p->left, sum = 0; u8 *t = malloc(have + 1);
+            ssize_t k = t && have ? recv(f->fd, t, have, MSG_PEEK | MSG_DONTWAIT) : 0; have = k > 0 ? (size_t)k : 0;
+            if (!p->have) { len = 0; if (have >= 4) memcpy(&len, t, 4), at = 4; }
+            size_t here = have - at < len ? have - at : len; sum = (u32)here;
+            if (buf) memcpy(buf, t + at, n = cap < here ? cap : (u32)here);
+            for (size_t i = at + here; i + 4 <= have;) { u32 z; memcpy(&z, t + i, 4); i += 4; if (z > have - i) z = (u32)(have - i); sum += z; i += z; }
+            avail = (int)sum; left = len - n; free(t);
+        } else { if (buf && cap && avail) { ssize_t k = recv(f->fd, buf, cap, MSG_PEEK | MSG_DONTWAIT); if (k > 0) n = (u32)k; } left = 0u - n; } // ống byte: Windows trả hiệu âm này
     }
     obj_put(&f->o);
     if (err) return fail(c, err);
@@ -1282,14 +1425,15 @@ F(PeekNamedPipe) { // dùng được cho cả ống không tên
     return 1;
 }
 F(SetNamedPipeHandleState) {
-    File *f = (File *)handle_get(arg(c, 0), OBJ_FILE); if (!f) return 0;
-    if (f->pipe && P(u32, 1)) { u32 m = *P(u32, 1); if ((m & ~3u) || ((m & 2) && !f->pipe->message)) { obj_put(&f->o); return fail(c, E_PARAM); } f->pipe->read_message = m & 2; f->pipe->nowait = m & 1; }
+    File *f = pipe_adopt(c, arg(c, 0)); if (!f) return 0;
+    if (P(u32, 1)) { u32 m = *P(u32, 1); if ((m & ~3u) || ((m & 2) && !f->pipe->message)) { obj_put(&f->o); return fail(c, E_PARAM); } f->pipe->read_message = m & 2; f->pipe->nowait = m & 1; }
     obj_put(&f->o); return 1;
 }
 static u64 pipe_state(Cpu *c, bool w) {
-    File *f = pipe_get(c, arg(c, 0)); if (!f) return 0;
+    File *f = pipe_adopt(c, arg(c, 0)); u32 count = 1; if (!f) return 0;
+    if (f->pipe->server) { LOCK(pipe_mu); Listener *l = listener_of(f->pipe->name); if (l) count = l->count; UNLOCK(pipe_mu); }
     if (P(u32, 1)) *P(u32, 1) = (f->pipe->read_message ? 2 : 0) | f->pipe->nowait;
-    if (P(u32, 2)) *P(u32, 2) = 1;
+    if (P(u32, 2)) *P(u32, 2) = count;
     if (P(u32, 3)) *P(u32, 3) = 0;
     if (P(u32, 4)) *P(u32, 4) = 0;
     if (P(void, 5) && U32(6)) { if (w) a2w("vigil", -1, P(u16, 5), U32(6)); else snprintf(P(char, 5), U32(6), "vigil"); }
@@ -1301,7 +1445,7 @@ F(GetNamedPipeInfo) {
     File *f = (File *)handle_get(arg(c, 0), OBJ_FILE); if (!f) return 0;
     Pipe *p = f->pipe;
     if (f->type != 3) { obj_put(&f->o); return fail(c, E_HANDLE); }
-    if (P(u32, 1)) *P(u32, 1) = p ? (p->server ? 1u : 0) | (p->message ? 4u : 0) : 0;
+    if (P(u32, 1)) *P(u32, 1) = p ? (p->server ? 1u : 0) | (p->message ? 4u : 0) : (f->access & 3) == 1;
     if (P(u32, 2)) *P(u32, 2) = p && p->out ? p->out : 4096;
     if (P(u32, 3)) *P(u32, 3) = p && p->in ? p->in : 4096;
     if (P(u32, 4)) *P(u32, 4) = p ? p->max : 1;
@@ -1322,12 +1466,13 @@ F(ImpersonateNamedPipeClient) { return 1; } // mọi tiến trình cùng một n
 F(TransactNamedPipe) {
     File *f = pipe_get(c, arg(c, 0)); u32 done = 0, err; if (!f) return 0;
     if (!f->pipe->message || !f->pipe->read_message) { obj_put(&f->o); return fail(c, E_BADPIPE); }
+    int unread = 0; if (f->pipe->have || (f->fd >= 0 && !ioctl(f->fd, FIONREAD, &unread) && unread)) { obj_put(&f->o); return fail(c, E_PIPEBUSY); }
     err = pipe_io(f, P(void, 1), U32(2), &done, true);
     u64 r = err ? fail(c, err) : pipe_rw(c, f, P(void, 3), U32(4), P(u32, 5), P(Ov, 6), false);
     obj_put(&f->o); return r;
 }
 static u64 call_pipe(Cpu *c, bool w) {
-    char *full = text_arg(c, 0, w); const char *name = full ? pipe_name(full) : NULL; bool message; u32 e = E_NAME, done = 0; int fd = name ? pipe_connect(name, &message, &e) : -1;
+    char *full = text_arg(c, 0, w); const char *name = full ? pipe_name(full) : NULL; bool message; u32 e = E_NAME, done = 0; int fd = name ? pipe_connect(name, 0xC0000000u, &message, &e) : -1;
     free(full);
     if (fd < 0) return fail(c, e);
     Pipe p = { .message = message, .read_message = true, .listen = -1, .r = PTHREAD_MUTEX_INITIALIZER }; File f = { .fd = fd, .pipe = &p };
@@ -1368,7 +1513,7 @@ enum { START_MAGIC = 0x56475354, OPT_INTERP = 1, OPT_TSO = 2, OPT_TRACE = 4, OPT
 enum { H_FILE = 1, H_PIPE, H_MAPPING, H_SYNC, H_PROCESS, H_MAPPING_RIGHTS, H_SYNC_RIGHTS,
        H_PROCESS_RIGHTS, H_PRIMARY_RIGHTS };
 StartInfo start_info;
-static u64 start_std[3]; static Buf start_buf; static u32 start_handles;
+static u32 start_flags; static u64 start_std[3]; static Buf start_buf; static u32 start_handles;
 
 // Trong con, trước khi làm bất cứ gì: lấy lựa chọn, ổ C:, thư mục hiện tại, dòng lệnh, môi trường
 #include "nt_pipe_child.inc"
@@ -1393,7 +1538,7 @@ bool proc_start_read(int fd, StartBlob *o) {
     snprintf(vg_root, sizeof(vg_root), "%s", root);
     char *run = get_text(&b); if (run) setenv("VIGIL_RUN", run, 1);
     o->exe = get_text(&b); o->script = get_text(&b); o->line = get_text(&b);
-    int rec = (int)get32(&b); u32 parent = get32(&b), flags = get32(&b);
+    int rec = (int)get32(&b); u32 parent = get32(&b), flags = start_flags = get32(&b);
     get(&b, start_info.v, sizeof(start_info.v)); start_info.show = (u16)get32(&b); start_info.title = get_text(&b);
     u32 n = get32(&b); char **env = calloc((size_t)n + 1, sizeof(*env));
     if (!env) return false;
@@ -1417,8 +1562,8 @@ void proc_start_handles(void) {
         u32 rights = (kind == H_MAPPING_RIGHTS || kind == H_SYNC_RIGHTS) ? get32(b) : ~0u;
         if (kind == H_FILE || kind == H_PIPE) {
             Pipe *p = NULL;
-            if (kind == H_PIPE && (p = calloc(1, sizeof(*p)))) { pthread_mutex_init(&p->r, NULL); sem_init(&p->w, 0, 1); p->listen = -1; p->max = 255; p->message = x & 1; p->read_message = x & 2; p->overlapped = flags & 0x40000000; p->name = strdup(name ? name : ""); }
-            o = file_obj(fd, a, flags, p, name && !p ? name : NULL);
+            if (kind == H_PIPE && (p = calloc(1, sizeof(*p)))) { pthread_mutex_init(&p->r, NULL); sem_init(&p->w, 0, 1); p->listen = -1; p->max = 255; p->message = x & 1; p->read_message = x & 2; p->server = x & 4; p->nowait = x & 8; p->overlapped = flags & 0x40000000; p->name = strdup(name ? name : ""); }
+            o = file_obj(fd, a, flags, p, name && !p ? name : NULL); if (p) p->f = (File *)o;
         } else if (kind == H_MAPPING || kind == H_MAPPING_RIGHTS) {
             o = mapping_obj(fd, x, a, name, (flags & IPC_SECTION_SHIFT)!=0);
             ((Mapping *)o)->gpu_shared = (flags & IPC_SECTION_GPU)!=0;
@@ -1446,7 +1591,8 @@ void proc_start_handles(void) {
         }
         if (o && !handle_put(h, o, 1, rights)) obj_put(o);
     }
-    for (int i = 0; i < 3; i++) if (start_std[i]) std_handle_set(i, start_std[i]);
+    bool detached = start_flags & 8; extern void console_detached(void); if (detached) console_detached();
+    for (int i = 0; i < 3; i++) if (start_std[i] == BAD) std_handle_set(i, 0); else if (start_std[i] || (detached && !(start_info.v[7] & 0x100))) std_handle_set(i, start_std[i]);
     pipe_receiver_start();
     start_handles = 0; // vùng đệm để lại: đường dẫn và dòng lệnh trỏ vào đó
 }
@@ -1454,7 +1600,7 @@ void proc_start_handles(void) {
 static void describe(Buf *b, u64 h, int *keep, int *keep_n) { // một handle được thừa kế
     Obj *o = handle_get(h, OBJ_ANY); int fd = -1; u32 kind = 0, a = 0, flags = 0; u64 x = 0; const char *name = NULL;
     if (!o) return;
-    if (o->type == OBJ_FILE) { File *f = (File *)o; if (f->fd >= 0) { kind = f->pipe ? H_PIPE : H_FILE; fd = f->fd; a = f->access; flags = f->flags; if (f->pipe) { x = f->pipe->message | (f->pipe->read_message ? 2 : 0); name = f->pipe->name; } else name = f->host; } }
+    if (o->type == OBJ_FILE) { File *f = (File *)o; if (f->fd >= 0) { kind = f->pipe ? H_PIPE : H_FILE; fd = f->fd; a = f->access; flags = f->flags; if (f->pipe) { x = f->pipe->message | (f->pipe->read_message ? 2 : 0) | (f->pipe->server ? 4 : 0) | (f->pipe->nowait ? 8 : 0); name = f->pipe->name; } else name = f->host; } }
     else if (o->type == OBJ_MAPPING) { Mapping *m = (Mapping *)o; kind = H_MAPPING_RIGHTS; fd = m->fd; a = m->prot; x = m->size; flags = section_mode(m); name = m->name; }
     else if (o->type == OBJ_SHARED) { kind = H_SYNC_RIGHTS; x = (u64)((u8 *)((Shared *)o)->s - sync_mem) / 512; }
     else if (o == &process_obj) { kind = H_PROCESS_RIGHTS; x = (u32)getpid(); a = mapping_rights(h, o); }
@@ -1476,7 +1622,7 @@ static void describe(Buf *b, u64 h, int *keep, int *keep_n) { // một handle đ
     obj_put(o);
 }
 
-struct Job; static void job_adopt(Proc *p);
+static void job_adopt(Proc *p, bool leave); static u32 job_may_spawn(u32 flags, bool *leave); static void job_ring(void);
 // ======== CreateProcess ========
 
 typedef struct { u64 attr, at, size; } Attr;
@@ -1532,7 +1678,7 @@ static u32 spawn(const char *exe, const char *script, const char *line, const ch
         for (int k = 0; k < inherit_n; k++) if (inherit[k] == h && h) given[i] = h; // chỉ handle thật sự được thừa kế mới có nghĩa ở con
         int fd = h ? handle_fd(h) : -1;
         std[i] = fd >= 0 && (use_std || given[i]) ? fcntl(fd, F_DUPFD_CLOEXEC, 10) : -1;
-        put64(&b, given[i]);
+        put64(&b, use_std && !si->std[i] ? BAD : given[i]); // mẹ nói rõ là không có handle này
     }
     if(channel) { put32(&b,pair[1]); keep[kept++]=pair[1]; }
     size_t count_at = b.n; u32 count = 0; put32(&b, 0);
@@ -1577,6 +1723,10 @@ static u32 spawn(const char *exe, const char *script, const char *line, const ch
     for (int i = 0; i < kept; i++) close(keep[i]);
     for (int i = 0; i < 3; i++) if (std[i] >= 0) close(std[i]);
     if (err) { if(channel) close(pair[0]); unlink(rec_new); munmap(r, REC_SIZE); return err; }
+    static const u32 classes[][2] = { { 0x40, 0x40 }, { 0x4000, 0x4000 }, { 0x20, 0x20 }, { 0x8000, 0x8000 }, { 0x80, 0x80 }, { 0x100, 0x100 } };
+    u32 prio = my_rec ? atomic_load(&my_rec->priority) : 0; if (prio != 0x40 && prio != 0x4000) prio = 0; // chỉ mức thấp mới truyền cho con
+    for (int i = 0; i < 6; i++) if (flags & classes[i][0]) prio = classes[i][1];
+    u32 unset = 0; if (prio) atomic_compare_exchange_strong(&r->priority, &unset, prio);
     r->pid = (u32)pid; r->parent = (u32)getpid(); r->tid = 0x100; r->born = now_ft(); // con sẽ tự ghi lại; điền trước để OpenProcess thấy ngay
     if (main_module && strstr(main_module->name, "setup") && getenv("VIGIL_HISTORY"))
         fprintf(stderr, "[R1823] child=%d redirected=%d archive=%d role=%s\n", pid, use_std,
@@ -1636,7 +1786,7 @@ static u32 choose(const char *app, const char *line, char *exe, size_t cap, char
         if (asprintf(quoted, "\"%s\"", app) < 0) { *quoted = NULL; return E_MEMORY; }
         line = *quoted;
     }
-    if (!line) return E_PARAM;
+    if (!line || (!app && !line[strspn(line, " \t\"")])) return E_PARAM;
     if (app) { snprintf(name, sizeof(name), "%s", app); rest = line ? line : ""; }
     else {
         while (*line == ' ' || *line == '\t') line++;
@@ -1662,7 +1812,10 @@ static u32 choose(const char *app, const char *line, char *exe, size_t cap, char
         while (*p == ' ' || *p == '\t') p++;
         *script = strdup(p); return 0;
     }
-    if (!exe[0] && !(app ? is_file(name, exe, cap) : search_exe(name, exe, cap))) return strpbrk(name, "\\/") && !app ? E_NOFILE : E_NOFILE;
+    if (!exe[0] && !(app ? is_file(name, exe, cap) : search_exe(name, exe, cap))) {
+        char dir[PATH_MAX]; struct stat st;
+        return app && path_host(name, dir, sizeof(dir)) && !stat(dir, &st) && S_ISDIR(st.st_mode) ? E_ACCESS : E_NOFILE;
+    }
     if (is_script(exe)) { size_t n = strlen(rest) + strlen(name) + 16; *script = malloc(n); if (*script) snprintf(*script, n, "/c %s", *rest ? rest : name); exe[0] = 0; return 0; }
     u32 err = pe_probe(exe, NULL);
     // When probing consumed more than one token, Windows quotes only the
@@ -1691,7 +1844,7 @@ typedef struct { u64 process, thread; u32 pid, tid; } ProcessInfo;
 static u64 create_process(Cpu *c, int first, bool w) { // first: chỗ của lpApplicationName trong tham số
     char *app = text_arg(c, first, w), *line = text_arg(c, first + 1, w), *cwd = text_arg(c, first + 7, w), *script = NULL, *title = NULL, exe[PATH_MAX]; u32 flags = U32(first + 5), err;
     const Startup *si = P(Startup, first + 8); ProcessInfo *pi = P(ProcessInfo, first + 9); bool inherit = U32(first + 4); Proc *p = NULL; char **env = NULL; int env_n = 0; u64 list[512]; int n = 0;
-    char *quoted = NULL;
+    char *quoted = NULL; bool leave = true;
     if ((!app && !line) || !si || !pi) { err = E_PARAM; goto out; }
     // These flag conflicts fail before Windows writes PROCESS_INFORMATION,
     // even if the executable cannot be resolved.
@@ -1713,6 +1866,7 @@ static u64 create_process(Cpu *c, int first, bool w) { // first: chỗ của lpA
             n = m;
         }
     }
+    if ((err = job_may_spawn(flags, &leave))) goto out;
     err = spawn(exe[0] ? exe : NULL, script, quoted ? quoted : line, cwd, env, env_n, flags, si, title, list, n, &p);
     if (!err) {
         Obj *primary = primary_new(p);
@@ -1732,7 +1886,7 @@ static u64 create_process(Cpu *c, int first, bool w) { // first: chỗ của lpA
         pi->pid = p->pid; pi->tid = 0x100;
         if (sa_inherit(arg(c, first + 2))) handle_flag(pi->process, 1);
         if (sa_inherit(arg(c, first + 3))) handle_flag(pi->thread, 1);
-        job_adopt(p);
+        job_adopt(p, leave);
     }
 out:
     log_api("CreateProcess parent=%d child=%u error=%u", getpid(), p ? p->pid : 0, err);
@@ -1769,9 +1923,14 @@ F(WinExec) { u32 e = proc_run(NULL, P(char, 0), NULL, I32(1), false, NULL, NULL)
 
 // ======== job ========
 
-typedef struct Job { Obj o; struct Job *next; Sync *slot; JobData *data; u64 port, key; } Job;
-static Job *my_job; // job mà chính tiến trình này đã tự xin vào: con mở ra sau đó cũng vào theo
-MUTEX(job_mu);
+// Số liệu của job nằm trong bảng chung nên con cháu và tiến trình khác cùng thấy. Ai gắn cổng hoàn tất thì có một luồng canh báo tin.
+typedef struct Job { Obj o; struct Job *next; Sync *slot; JobData *data; Obj *port; u64 key; int bell; pthread_t watch; _Atomic bool stop; } Job;
+static Job *watched;
+MUTEX(job_mu); MUTEX(watch_mu);
+enum { JOB_ASSIGN = 1, JOB_SET = 2, JOB_QUERY = 4, JOB_TERMINATE = 8, JL_ACTIVE = 8, JL_PRIORITY = 0x20, JL_PROCESS_MEMORY = 0x100, JL_JOB_MEMORY = 0x200, JL_BREAKAWAY = 0x800, JL_SILENT = 0x1000, JL_KILL = 0x2000 };
+bool proc_exists(u32 pid);
+static bool pid_alive(u32 pid) { int fd = rec_open(pid); bool ok = fd >= 0 && rec_alive(fd); if (fd >= 0) close(fd); return ok; }
+bool proc_exists(u32 pid) { return pid_alive(pid); }
 static void job_kill(Job *j, u32 code) {
     for (u32 i = 0; i < j->data->n; i++) {
         int fd = rec_open(j->data->pids[i]); Rec *r = fd >= 0 && rec_alive(fd) ? rec_map(fd) : NULL;
@@ -1779,20 +1938,28 @@ static void job_kill(Job *j, u32 code) {
         if (fd >= 0) close(fd);
     }
 }
+static void job_ring(void) { u64 one = 1; LOCK(watch_mu); for (Job *j = watched; j; j = j->next) if (write(j->bell, &one, 8) < 0) {} UNLOCK(watch_mu); }
 static void job_destroy(Obj *o) {
-    Job *j = (Job *)o;
+    Job *j = (Job *)o; u64 one = 1;
+    if (j->port) {
+        LOCK(watch_mu); for (Job **q = &watched; *q; q = &(*q)->next) if (*q == j) { *q = j->next; break; } UNLOCK(watch_mu);
+        atomic_store(&j->stop, true); if (write(j->bell, &one, 8) < 0) {}
+        pthread_join(j->watch, NULL); close(j->bell); obj_put(j->port);
+    }
     if (j->slot) {
         table_lock();
         sync_prune(j->slot);
         sync_hold(j->slot, (u32)getpid(), -1);
-        if (!j->slot->hold_n && (j->data->limits & 0x2000)) job_kill(j, 0);
+        if (!j->slot->hold_n && (j->data->limits & JL_KILL)) job_kill(j, 0);
         table_unlock();
     } else {
-        if (j->data->limits & 0x2000) job_kill(j, 0);
+        if (j->data->limits & JL_KILL) job_kill(j, 0);
         free(j->data);
     }
     free(j);
 }
+bool job_object(const Obj *o); // nt_thread.c: job chỉ có tín hiệu khi hết hạn giờ chạy, nên chờ nó là chờ mãi
+bool job_object(const Obj *o) { return o->destroy == job_destroy || named_is((Obj *)o, job_destroy); }
 static u64 job_handle(Cpu *c, Sync *slot, u32 rights) {
     Job *j = calloc(1, sizeof(*j));
     if (!j) die("job allocation");
@@ -1804,13 +1971,65 @@ static u64 job_handle(Cpu *c, Sync *slot, u32 rights) {
     return h;
 }
 static void job_lock(Job *j) { if (j->slot) table_lock(); else { LOCK(job_mu); } }
-static void job_unlock(Job *j) { if (j->slot) table_unlock(); else { UNLOCK(job_mu); } } // KILL_ON_JOB_CLOSE
-static void job_add(Job *j, u32 pid) { job_lock(j); if (j->data->n < 512) j->data->pids[j->data->n++] = pid; j->data->total++; job_unlock(j); if (j->port) { Obj *p = handle_get(j->port, OBJ_ANY); if (p) port_complete(p, j->key, pid, 6, 0); obj_put(p); } }
-static void job_adopt(Proc *p) { if (my_job) job_add(my_job, p->pid); }
-static Job *job_get(Cpu *c, u64 h) { Job *j = (Job *)handle_get(h, OBJ_OTHER); if (j && j->o.destroy != job_destroy && !named_is(&j->o, job_destroy)) { obj_put(&j->o); set_err(c, E_HANDLE); return NULL; } return j; }
+static void job_unlock(Job *j) { if (j->slot) table_unlock(); else { UNLOCK(job_mu); } }
+static void job_apply(const JobData *d, u32 slot, Rec *r) { // giới hạn mà chính tiến trình đó tự giữ
+    const u64 *mem = (const u64 *)(const void *)(d->info + 112); u64 cap = 0;
+    if (d->limits & JL_PROCESS_MEMORY) cap = mem[0];
+    if ((d->limits & JL_JOB_MEMORY) && (!cap || mem[1] < cap)) cap = mem[1];
+    atomic_store(&r->job, slot ? slot : ~0u); atomic_store(&r->mem_limit, cap);
+    if (d->limits & JL_PRIORITY) atomic_store(&r->priority, *(const u32 *)(const void *)(d->info + 56));
+}
+static u32 job_active(const JobData *d) { u32 n = 0; for (u32 i = 0; i < d->n; i++) n += pid_alive(d->pids[i]); return n; }
+static u32 job_put_pid(JobData *d, u32 slot, u32 pid, Rec *r) { // đang giữ khóa của job
+    for (u32 i = 0; i < d->n; i++) if (d->pids[i] == pid) return 0;
+    if ((d->limits & JL_ACTIVE) && job_active(d) >= d->max) return 1816; // ERROR_NOT_ENOUGH_QUOTA
+    if (d->n == 512) { u32 k = 0; for (u32 i = 0; i < d->n; i++) if (pid_alive(d->pids[i])) d->pids[k++] = d->pids[i]; d->n = k; if (k == 512) return 1816; }
+    d->pids[d->n++] = pid; d->total++;
+    if (r) job_apply(d, slot, r);
+    return 0;
+}
+static u32 slot_index(const Sync *s) { return s ? (u32)(((const u8 *)s - sync_mem) / 512) : 0; }
+static u32 job_add(Job *j, u32 pid, Rec *r) { job_lock(j); u32 e = job_put_pid(j->data, slot_index(j->slot), pid, r); job_unlock(j); if (!e) job_ring(); return e; }
+static Sync *my_job(void) { u32 i = my_rec ? atomic_load(&my_rec->job) : 0; return i && i < S_SLOTS && sync_ready() && sync_at(i)->type == S_JOB ? sync_at(i) : NULL; }
+// Con của một tiến trình trong job cũng vào job, trừ khi job cho tách ra. Trả mã lỗi trước khi mở con
+static u32 job_may_spawn(u32 flags, bool *leave) {
+    Sync *s = my_job(); *leave = true; if (!s) return 0;
+    JobData *d = job_data(s); u32 e = 0; table_lock();
+    if (d->limits & JL_SILENT) {} else if (flags & 0x01000000) e = d->limits & JL_BREAKAWAY ? 0 : E_ACCESS; else { *leave = false; if ((d->limits & JL_ACTIVE) && job_active(d) >= d->max) e = 1816; }
+    table_unlock(); return e;
+}
+static void job_adopt(Proc *p, bool leave) { Sync *s = leave ? NULL : my_job(); if (!s) return; table_lock(); job_put_pid(job_data(s), slot_index(s), p->pid, p->rec); table_unlock(); job_ring(); }
+static bool job_has(JobData *d, u32 pid) { for (u32 i = 0; i < d->n; i++) if (d->pids[i] == pid) return true; return false; }
+static Job *job_get(Cpu *c, u64 h, u32 need) {
+    Job *j = (Job *)handle_get(h, OBJ_OTHER); if (!j) return NULL;
+    if (!job_object(&j->o)) { obj_put(&j->o); set_err(c, E_HANDLE); return NULL; }
+    if (need && !(mapping_rights(h, &j->o) & (need | 0x10000000))) { obj_put(&j->o); set_err(c, E_ACCESS); return NULL; }
+    return j;
+}
+static void *job_watch(void *a) { // 6 vào job, 7 ra bình thường, 8 chết vì lỗi, 4 không còn ai
+    extern void role_worker(void) __attribute__((weak)); if (role_worker) role_worker();
+    Job *j = a; u32 seen = 0, now[512], n; struct { u32 pid; bool gone; } *t = calloc(65536, sizeof(*t));
+    while (t && !atomic_load(&j->stop)) {
+        job_lock(j); n = j->data->n; memcpy(now, j->data->pids, n * 4); job_unlock(j);
+        bool left = false; u32 live = 0;
+        for (u32 i = 0; i < n; i++) { u32 k = 0; while (k < seen && t[k].pid != now[i]) k++; if (k == seen && seen < 65536) { t[seen].pid = now[i]; t[seen++].gone = false; port_complete(j->port, j->key, now[i], 6, 0); } }
+        for (u32 k = 0; k < seen; k++) if (!t[k].gone) {
+            int fd = rec_open(t[k].pid);
+            if (fd >= 0 && rec_alive(fd)) live++;
+            else {
+                u32 code = 0; Proc *p; LOCK(proc_mu); for (p = procs; p && p->pid != t[k].pid; p = p->next) {} if (p && p->rec) code = atomic_load(&p->rec->code); UNLOCK(proc_mu);
+                t[k].gone = left = true; port_complete(j->port, j->key, t[k].pid, code >> 30 == 3 ? 8 : 7, 0);
+            }
+            if (fd >= 0) close(fd);
+        }
+        if (left && !live) port_complete(j->port, j->key, 0, 4, 0);
+        struct pollfd q = { j->bell, POLLIN, 0 }; u64 v; if (poll(&q, 1, live ? 25 : 1000) > 0 && read(j->bell, &v, 8) < 0) {}
+    }
+    free(t); return NULL;
+}
 AW(CreateJobObject) {
-    char *n = text_arg(c, 1, w); if (n && *n && sync_ready()) {
-        u64 result = sync_open(c, n, S_JOB, 0, 0, false, true, ~0u);
+    char *n = text_arg(c, 1, w); if (sync_ready()) {
+        u64 result = sync_open(c, n && *n ? n : NULL, S_JOB, 0, 0, false, true, ~0u);
         free(n); return with_inherit(result, arg(c, 0));
     }
     Obj *old = n && *n ? named_get(n) : NULL; u64 h;
@@ -1828,193 +2047,95 @@ AW(OpenJobObject) { char *n = text_arg(c, 2, w); if (n && *n && sync_ready()) {
     }
     Obj *o = n ? named_get(n) : NULL; free(n); return o ? handle_new(o) : fail(c, E_NOFILE); }
 F(AssignProcessToJobObject) {
-    Job *j = job_get(c, arg(c, 0)); if (!j) return 0;
-    if (is_me(arg(c, 1))) { if (!my_job) { obj_ref(&j->o); my_job = j; } obj_put(&j->o); return 1; }
+    Job *j = job_get(c, arg(c, 0), JOB_ASSIGN); u32 e; if (!j) return 0;
+    if (is_me(arg(c, 1))) { e = job_add(j, (u32)getpid(), my_rec); obj_put(&j->o); return e ? fail(c, e) : 1; }
     Proc *p = proc_get(arg(c, 1)); if (!p) { obj_put(&j->o); return 0; }
-    job_add(j, p->pid); p->job = j; obj_put(p->ev); obj_put(&j->o); return 1;
+    e = atomic_load(&p->done) ? E_ACCESS : job_add(j, p->pid, p->rec);
+    obj_put(p->ev); obj_put(&j->o); return e ? fail(c, e) : 1;
 }
-F(IsProcessInJob) { bool in = false; if (is_me(arg(c, 0))) in = my_job != NULL; else { Proc *p = proc_get(arg(c, 0)); if (!p) return 0; in = p->job != NULL; obj_put(p->ev); } *P(u32, 2) = in; return 1; }
+F(IsProcessInJob) {
+    Rec *r = my_rec; u32 pid = (u32)getpid(); Proc *p = NULL; bool in;
+    if (!is_me(arg(c, 0))) { p = proc_get(arg(c, 0)); if (!p) return 0; r = p->rec; pid = p->pid; }
+    if (arg(c, 1)) { Job *j = job_get(c, arg(c, 1), JOB_QUERY); if (!j) { if (p) obj_put(p->ev); return 0; } job_lock(j); in = job_has(j->data, pid); job_unlock(j); obj_put(&j->o); }
+    else in = r && atomic_load(&r->job);
+    if (p) obj_put(p->ev);
+    *P(u32, 2) = in; return 1;
+}
+// Chương trình 32 bit dùng con trỏ và cỡ 4 byte trong các cấu trúc giới hạn
+static const struct { u8 to, from, n; } job_map32[] = { { 0, 0, 20 }, { 24, 20, 4 }, { 32, 24, 4 }, { 40, 28, 4 }, { 48, 32, 4 }, { 56, 36, 8 }, { 64, 48, 48 }, { 112, 96, 4 }, { 120, 100, 4 }, { 128, 104, 4 }, { 136, 108, 4 } };
+#define JOB_WOW (&wow_on && wow_on)
+static u32 job_limits_size(u32 k) { return JOB_WOW ? k == 2 ? 48 : 112 : k == 2 ? 64 : 144; }
 F(SetInformationJobObject) {
-    Job *j = job_get(c, arg(c, 0)); u32 k = U32(1), n = U32(3); u8 *in = P(u8, 2); if (!j) return 0;
-    if ((k == 2 || k == 9) && n >= 64) { job_lock(j); j->data->limits = *(u32 *)(in + 16); j->data->max = *(u32 *)(in + 40); memcpy(j->data->info, in, n < sizeof(j->data->info) ? n : sizeof(j->data->info)); job_unlock(j); }
-    else if (k == 7 && n >= 16) { j->key = *(u64 *)in; j->port = *(u64 *)(in + 8); }
-    obj_put(&j->o); return 1;
+    Job *j = job_get(c, arg(c, 0), JOB_SET); u32 k = U32(1), n = U32(3), err = 0; const u8 *in = P(u8, 2); if (!j) return 0;
+    if (k == 2 || k == 9) {
+        u8 b[144] = { 0 }; u32 need = job_limits_size(k), flags;
+        if (n != need) err = 24;
+        else {
+            if (JOB_WOW) { for (size_t i = 0; i < sizeof(job_map32) / sizeof(*job_map32); i++) if (job_map32[i].from < need) memcpy(b + job_map32[i].to, in + job_map32[i].from, job_map32[i].n); } else memcpy(b, in, need);
+            flags = *(u32 *)(void *)(b + 16);
+            if (flags & ~(k == 2 ? 0xFFu : 0x7FFFu)) err = E_PARAM;
+            else {
+                job_lock(j); JobData *d = j->data; d->limits = flags; d->max = *(u32 *)(void *)(b + 40); memcpy(d->info, b, k == 2 ? 64 : 144);
+                for (u32 i = 0; i < d->n; i++) { int fd = rec_open(d->pids[i]); Rec *r = fd >= 0 && rec_alive(fd) ? rec_map(fd) : NULL; if (r) { job_apply(d, slot_index(j->slot), r); munmap(r, REC_SIZE); } if (fd >= 0) close(fd); }
+                job_unlock(j);
+            }
+        }
+    } else if (k == 7) {
+        u64 key = JOB_WOW ? ((const u32 *)(const void *)in)[0] : ((const u64 *)(const void *)in)[0], ph = JOB_WOW ? ((const u32 *)(const void *)in)[1] : ((const u64 *)(const void *)in)[1];
+        if (n != (JOB_WOW ? 8u : 16u)) err = 24;
+        else if (j->port) err = E_PARAM;
+        else {
+            Obj *port = handle_get(ph, OBJ_ANY);
+            if (!port) err = E_HANDLE;
+            else {
+                j->key = key; j->port = port; j->bell = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+                pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 256 << 10);
+                if (j->bell < 0 || role_create(&j->watch, &a, job_watch, j)) { if (j->bell >= 0) close(j->bell); obj_put(port); j->port = NULL; err = E_MEMORY; }
+                else { LOCK(watch_mu); j->next = watched; watched = j; UNLOCK(watch_mu); }
+                pthread_attr_destroy(&a);
+            }
+        }
+    } else if (!k || k > 50) err = E_PARAM; // các loại còn lại (giao diện, bảo mật, CPU, mạng): nhận nhưng không áp
+    obj_put(&j->o); return err ? fail(c, err) : 1;
 }
 F(QueryInformationJobObject) {
-    Job *j = arg(c, 0) ? job_get(c, arg(c, 0)) : my_job ? (Job *)obj_ref(&my_job->o) : NULL; u32 k = U32(1), n = U32(3), need = k == 1 ? 48 : k == 2 ? 64 : k == 9 ? 144 : k == 3 ? 8 : 0; u8 *o = P(u8, 2), b[144] = { 0 };
-    if (!j) return arg(c, 0) ? 0 : fail(c, E_ACCESS);
-    if (!need || n < need) { obj_put(&j->o); return fail(c, need ? 24 : E_PARAM); }
-    job_lock(j); u32 alive = 0; for (u32 i = 0; i < j->data->n; i++) { int fd = rec_open(j->data->pids[i]); if (fd >= 0) { if (rec_alive(fd)) { if (k == 3 && 16 + 8 * alive <= n) *(u64 *)(o + 8 + 8 * alive) = j->data->pids[i]; alive++; } close(fd); } }
-    if (k == 3) { ((u32 *)o)[0] = alive; ((u32 *)o)[1] = 8 + 8 * alive <= n ? alive : (n - 8) / 8; }
-    else { if (k == 1) { ((u32 *)b)[9] = j->data->total; ((u32 *)b)[10] = alive; } else memcpy(b, j->data->info, need); memcpy(o, b, need); }
-    if (P(u32, 4)) *P(u32, 4) = k == 3 ? 8 + 8 * alive : need;
-    job_unlock(j);
-    obj_put(&j->o); return 1;
+    u32 k = U32(1), n = U32(3), bad = 0; u8 *o = P(u8, 2), b[144] = { 0 }; Job mine = { 0 }, *j;
+    if (arg(c, 0)) { if (!(j = job_get(c, arg(c, 0), JOB_QUERY))) return 0; }
+    else { if (!(mine.slot = my_job())) return fail(c, E_ACCESS); mine.data = job_data(mine.slot); j = &mine; } // NULL: job của chính mình
+    u32 id = JOB_WOW ? 4 : 8, need = k == 1 ? 48 : k == 8 ? 96 : k == 2 || k == 9 ? job_limits_size(k) : k == 3 ? 8 + id : k == 4 ? 4 : k == 11 ? 2 : k == 15 ? 8 : 0;
+    if (!need) bad = E_PARAM; else if (k == 3 ? n < need : k == 11 ? n < need : n != need) bad = 24;
+    else {
+        job_lock(j); const JobData *d = j->data; u32 alive = 0;
+        if (k == 3) {
+            u32 room = (n - 8) / id, put = 0;
+            for (u32 i = 0; i < d->n; i++) if (pid_alive(d->pids[i])) { if (put < room) { if (JOB_WOW) ((u32 *)(void *)(o + 8))[put++] = d->pids[i]; else ((u64 *)(void *)(o + 8))[put++] = d->pids[i]; } alive++; }
+            ((u32 *)(void *)o)[0] = alive; ((u32 *)(void *)o)[1] = put; need = 8 + id * put; if (put < alive) bad = 234;
+        } else {
+            if (k == 1 || k == 8) { ((u32 *)(void *)b)[9] = d->total; ((u32 *)(void *)b)[10] = job_active(d); memcpy(o, b, need); }
+            else if (k == 2 || k == 9) { if (JOB_WOW) { memset(o, 0, need); for (size_t i = 0; i < sizeof(job_map32) / sizeof(*job_map32); i++) if (job_map32[i].from < need) memcpy(o + job_map32[i].from, d->info + job_map32[i].to, job_map32[i].n); } else memcpy(o, d->info, need); }
+            else memset(o, 0, need);
+        }
+        job_unlock(j);
+        if (P(u32, 4)) *P(u32, 4) = need;
+    }
+    if (j != &mine) obj_put(&j->o);
+    return bad ? fail(c, bad) : 1;
 }
-F(TerminateJobObject) { Job *j = job_get(c, arg(c, 0)); if (!j) return 0; job_lock(j); job_kill(j, U32(1)); job_unlock(j); obj_put(&j->o); return 1; }
+F(TerminateJobObject) { Job *j = job_get(c, arg(c, 0), JOB_TERMINATE); if (!j) return 0; job_lock(j); job_kill(j, U32(1)); job_unlock(j); obj_put(&j->o); return 1; }
 
-// ======== cmd.exe nhỏ: đủ cho "cmd /c ..." và tệp .bat đơn giản của bộ cài và trình khởi chạy ========
-// Có: echo, set, cd, if (exist, errorlevel, so chuỗi), goto, call, start, del, copy, move, md, rd, type, exit, &, &&, ||, chuyển hướng ra tệp.
-// Chưa có: for, ngoặc nhiều dòng, ống giữa hai lệnh, ký tự đại diện. Gặp thì báo và trả mã 1.
+// Mức ưu tiên và trần bộ nhớ: nt_core.c hỏi
+u64 proc_mem_limit(void);
+u64 proc_mem_limit(void) { return my_rec ? atomic_load_explicit(&my_rec->mem_limit, memory_order_relaxed) : 0; }
+u32 proc_priority(u64 h, u32 set, bool *mine); // set 0 là hỏi. 0: handle sai
+u32 proc_priority(u64 h, u32 set, bool *mine) {
+    Proc *p = NULL; Rec *r = my_rec; *mine = is_me(h);
+    if (!*mine) { if (!(p = proc_get(h))) return 0; r = p->rec; }
+    if (r && set) atomic_store(&r->priority, set);
+    u32 v = r ? atomic_load(&r->priority) : set; if (p) obj_put(p->ev);
+    return v ? v : 0x20;
+}
 
-typedef struct { char **line; int n, at; char *arg[10]; int argc; } Batch;
-static u32 cmd_level; static bool cmd_quit, cmd_echo = true;
-static void say(const char *f, ...) { va_list a; va_start(a, f); vdprintf(1, f, a); va_end(a); }
-static void expand(const char *s, char *o, size_t cap, const Batch *b) {
-    size_t n = 0;
-    #define ADD(t) do { const char *t_ = (t); while (*t_ && n + 1 < cap) o[n++] = *t_++; } while (0)
-    while (*s && n + 1 < cap) {
-        if (*s != '%') { o[n++] = *s++; continue; }
-        const char *e; char t[1100];
-        if (b && s[1] == '%') { o[n++] = '%'; s += 2; }
-        else if (b && s[1] == '*') { for (int i = 1; i < b->argc; i++) { if (i > 1) ADD(" "); ADD(b->arg[i]); } s += 2; }
-        else if (b && s[1] >= '0' && s[1] <= '9') { int i = s[1] - '0'; if (i < b->argc) ADD(b->arg[i]); s += 2; }
-        else if (b && s[1] == '~') { // %~1, %~dp0, %~f0, %~nx0
-            const char *p = s + 2; bool d = false, full = false, name = false; for (; *p && (*p < '0' || *p > '9') && p - s < 8; p++) { if (*p == 'd' || *p == 'p') d = true; if (*p == 'f') full = true; if (*p == 'n' || *p == 'x') name = true; }
-            int i = *p >= '0' && *p <= '9' ? *p - '0' : 10; char v[1024] = ""; if (i < b->argc) snprintf(v, sizeof(v), "%s", b->arg[i]);
-            if (v[0] == '"') { memmove(v, v + 1, strlen(v)); char *q = strchr(v, '"'); if (q) *q = 0; }
-            if ((d || full || name) && path_full(v, t, sizeof(t))) { char *k = strrchr(t, '\\'); if (name && !d) ADD(k ? k + 1 : t); else { if (d && !name && k) k[1] = 0; ADD(t); } } else ADD(v);
-            s = *p ? p + 1 : p;
-        } else if ((e = strchr(s + 1, '%')) && e > s + 1 && e - s < 256) {
-            snprintf(t, sizeof(t), "%.*s", (int)(e - s - 1), s + 1);
-            char *v = env_dup(t), num[32];
-            if (!v && !strcasecmp(t, "errorlevel")) { snprintf(num, sizeof(num), "%d", (i32)cmd_level); ADD(num); } else if (!v && !strcasecmp(t, "cd")) { cwd_get(t, sizeof(t)); ADD(t); } else if (v) ADD(v); else if (!b) { o[n++] = '%'; s++; free(v); continue; }
-            free(v); s = e + 1;
-        } else { if (!b) o[n++] = '%'; s++; }
-    }
-    o[n] = 0;
-}
-static char *word(char **p) { // tách một từ, giữ nguyên dấu nháy bên trong trừ cặp bao ngoài; sửa ngay trên chuỗi
-    char *s = *p; while (*s == ' ' || *s == '\t' || *s == ',' || *s == ';' || *s == '=') s++;
-    if (!*s) { *p = s; return NULL; }
-    char *r = s; bool q = false;
-    for (; *s && (q || (*s != ' ' && *s != '\t')); s++) if (*s == '"') q = !q;
-    if (*s) *s++ = 0;
-    *p = s;
-    size_t n = strlen(r); if (n > 1 && r[0] == '"' && r[n - 1] == '"') { r[n - 1] = 0; r++; }
-    return r;
-}
-static u32 run_line(char *s, Batch *b);
-static u32 run_batch(const char *line) { // chạy tệp .bat đứng đầu dòng lệnh
-    char copy[8192], host[PATH_MAX], *p = copy; Batch b = { 0 }; snprintf(copy, sizeof(copy), "%s", line);
-    for (char *w; b.argc < 10 && (w = word(&p));) b.arg[b.argc++] = w;
-    if (!b.argc || (!is_file(b.arg[0], host, sizeof(host)) && !search_exe(b.arg[0], host, sizeof(host)))) { say("'%s' is not recognized as an internal or external command.\r\n", b.argc ? b.arg[0] : ""); return 1; }
-    char full[PATH_MAX]; if (tail_of(b.arg[0]) == b.arg[0]) { path_win(host, full, sizeof(full)); b.arg[0] = full; }
-    FILE *f = fopen(host, "r"); char t[8192]; if (!f) return 1;
-    while (fgets(t, sizeof(t), f)) { t[strcspn(t, "\r\n")] = 0; char **m = realloc(b.line, ((size_t)b.n + 1) * sizeof(*m)); if (!m) break; b.line = m; b.line[b.n++] = strdup(t); }
-    fclose(f);
-    while (b.at < b.n && !cmd_quit) { char *l = b.line[b.at++], big[8192]; while (*l == ' ' || *l == '\t') l++; if (b.at == 1 && !strncmp(l, "\xef\xbb\xbf", 3)) l += 3; bool quiet = *l == '@'; if (quiet) l++; if (*l == ':' || !*l) continue; if (cmd_echo && !quiet) { cwd_get(t, sizeof(t)); say("\r\n%s>%s\r\n", t, l); } expand(l, big, sizeof(big), &b); cmd_level = run_line(big, &b); }
-    for (int i = 0; i < b.n; i++) free(b.line[i]);
-    free(b.line);
-    return cmd_level;
-}
-static u32 run_program(char *s, bool wait, const char *cwd, int show) {
-    u32 code = 0; char name[1024], host[PATH_MAX], *t = strdup(s), *p = t, *w = word(&p); snprintf(name, sizeof(name), "%s", w ? w : ""); free(t);
-    bool found = search_exe(name, host, sizeof(host)); // cho phép tên không đuôi trỏ vào .bat, .cmd
-    for (int k = 0; !found && k < 2; k++) { char n[1100]; snprintf(n, sizeof(n), "%s%s", name, k ? ".cmd" : ".bat"); found = search_exe(n, host, sizeof(host)); if (found && wait) { char l[8192]; const char *rest = strstr(s, name); snprintf(l, sizeof(l), "\"%s\" %s", n, rest ? rest + strlen(name) : ""); return run_batch(l); } }
-    if (found && is_script(host) && wait) return run_batch(s);
-    u32 e = proc_run(NULL, s, cwd, show, wait, &code, NULL);
-    if (e == E_NOFILE) { say("'%s' is not recognized as an internal or external command,\r\noperable program or batch file.\r\n", name); return 9009; }
-    if (e) { say("%s: error %u\r\n", name, e); return 1; }
-    return code;
-}
-static u32 report_fs(u32 e) { if (e) say(e == E_NOFILE || e == E_NOPATH ? "The system cannot find the file specified.\r\n" : e == E_EXISTS ? "A subdirectory or file already exists.\r\n" : "Access is denied.\r\n"); return e != 0; }
-static u32 run_simple(char *s, Batch *b) {
-    while (*s == ' ' || *s == '\t' || *s == '@') s++;
-    for (size_t n = strlen(s); n && (s[n - 1] == ' ' || s[n - 1] == '\t');) s[--n] = 0;
-    if (!*s) return cmd_level;
-    size_t k = strcspn(s, " \t/.:=\\\"("); char *rest = s + k, name[32]; snprintf(name, sizeof(name), "%.*s", (int)(k < 31 ? k : 31), s);
-    #define IS(n) (!strcasecmp(name, n))
-    if (*rest == '\\' || *rest == ':' || (*rest == '.' && !IS("echo") && !IS("cd"))) return run_program(s, true, NULL, 1); // "a.exe", "C:\x"
-    char *a = rest; while (*a == ' ' || *a == '\t') a++;
-    if (IS("echo")) { if (!strcasecmp(a, "off")) cmd_echo = false; else if (!strcasecmp(a, "on")) cmd_echo = true; else if (!*rest) say("ECHO is %s.\r\n", cmd_echo ? "on" : "off"); else say("%s\r\n", *rest == ' ' ? rest + 1 : rest + 1); return 0; }
-    if (IS("rem") || IS("title") || IS("cls") || IS("setlocal") || IS("endlocal") || IS("color") || IS("chcp") || IS("verify") || IS("break") || IS("pause")) return cmd_level;
-    if (IS("exit")) { bool local = !strncasecmp(a, "/b", 2); if (local) { a += 2; if (b) b->at = b->n; else cmd_quit = true; } else cmd_quit = true; while (*a == ' ') a++; return *a ? (u32)strtoll(a, NULL, 0) : cmd_level; }
-    if (IS("ver")) { say("\r\nMicrosoft Windows [Version 10.0.19045.5011]\r\n"); return 0; }
-    if (IS("set")) { if (*a == '"') { a++; char *q = strrchr(a, '"'); if (q) *q = 0; } char *e = strchr(a, '='); if (e && *a != '/') { *e = 0; env_set(a, e[1] ? e + 1 : NULL); return 0; } if (*a == '/') { say("set %s: not supported\r\n", a); return 1; } int n; char **v = env_copy(&n); u32 r = *a != 0; for (int i = 0; i < n; i++) if (v[i][0] != '=' && !strncasecmp(v[i], a, strlen(a))) { say("%s\r\n", v[i]); r = 0; } env_free(v, n); return r; }
-    if (IS("cd") || IS("chdir")) { if (!strncasecmp(a, "/d", 2)) { a += 2; while (*a == ' ') a++; } if (*a == '"') { a++; char *q = strchr(a, '"'); if (q) *q = 0; } if (!*a) { char t[4096]; cwd_get(t, sizeof(t)); say("%s\r\n", t); return 0; } u32 e = cwd_set(a); if (e) say("The system cannot find the path specified.\r\n"); return e != 0; }
-    if (IS("goto")) { if (!b) return 1; if (*a == ':') a++; if (!strcasecmp(a, "eof")) { b->at = b->n; return cmd_level; } for (int i = 0; i < b->n; i++) { char *l = b->line[i]; while (*l == ' ' || *l == '\t') l++; if (*l == ':' && !strncasecmp(l + 1, a, strcspn(l + 1, " \t")) && strlen(a) == strcspn(l + 1, " \t")) { b->at = i + 1; return cmd_level; } } say("The system cannot find the batch label specified - %s\r\n", a); b->at = b->n; return 1; }
-    if (IS("call")) { if (*a == ':') { say("call :label: not supported\r\n"); return 1; } return run_program(a, true, NULL, 1); }
-    if (IS("start")) {
-        bool wait = false; char cwd[1024] = "";
-        if (*a == '"') { char *q = strchr(a + 1, '"'); if (q) { a = q + 1; while (*a == ' ') a++; } } // tiêu đề cửa sổ
-        while (*a == '/') { char *n = a + strcspn(a, " "); if (!strncasecmp(a, "/w", 2)) wait = true; if (!strncasecmp(a, "/d", 2)) { char *p = a[2] == ' ' ? n : a + 2, *w = word(&p); if (w) snprintf(cwd, sizeof(cwd), "%s", w); n = p; } a = n; while (*a == ' ') a++; }
-        return *a ? run_program(a, wait, cwd[0] ? cwd : NULL, 1) : 0;
-    }
-    if (IS("if")) {
-        bool no = false, ok = false, ci = false, bad = false; char *w;
-        for (;;) { if (!strncasecmp(a, "not ", 4)) { no = !no; a += 4; } else if (!strncasecmp(a, "/i ", 3)) { ci = true; a += 3; } else break; while (*a == ' ') a++; }
-        if (!strncasecmp(a, "exist ", 6)) { a += 6; w = word(&a); char h[PATH_MAX]; struct stat st; ok = w && path_host(w, h, sizeof(h)) && !stat(h, &st); }
-        else if (!strncasecmp(a, "errorlevel ", 11)) { a += 11; w = word(&a); ok = w && (i32)cmd_level >= atoi(w); }
-        else if (!strncasecmp(a, "defined ", 8)) { a += 8; w = word(&a); char *v = w ? env_dup(w) : NULL; ok = v != NULL; free(v); }
-        else { char *e = strstr(a, "=="); if (!e) { char *x = word(&a), *op = word(&a), *y = word(&a); int d = x && y ? atoi(x) - atoi(y) : 0; bad = !op || !y; if (!bad) ok = !strcasecmp(op, "equ") ? !strcasecmp(x, y) : !strcasecmp(op, "neq") ? strcasecmp(x, y) != 0 : !strcasecmp(op, "lss") ? d < 0 : !strcasecmp(op, "leq") ? d <= 0 : !strcasecmp(op, "gtr") ? d > 0 : d >= 0; }
-            else { *e = 0; char *x = a; a = e + 2; while (*a == ' ') a++; for (char *q = e; q > x && q[-1] == ' ';) *--q = 0; bool q = false; char *y = a; for (; *a && (q || *a != ' '); a++) if (*a == '"') q = !q; if (*a) *a++ = 0; ok = !(ci ? strcasecmp(x, y) : strcmp(x, y)); } }
-        while (*a == ' ') a++;
-        if (*a == '(') { char *q = strrchr(a, ')'); if (!q) bad = true; else { *q = 0; a++; char *other = strstr(q + 1, "else"); if (ok == no) { if (!other) return cmd_level; a = other + 4; while (*a == ' ' || *a == '(') a++; char *z = strrchr(a, ')'); if (z) *z = 0; ok = !no; } } }
-        if (bad) { say("The syntax of the command is incorrect.\r\n"); return 1; }
-        return ok != no ? run_line(a, b) : cmd_level;
-    }
-    if (IS("md") || IS("mkdir")) { char *w = word(&a); return w ? report_fs(fs_mkdir(w)) : 1; }
-    if (IS("rd") || IS("rmdir")) { bool all = false; char *w; while ((w = word(&a)) && *w == '/') all |= !strcasecmp(w, "/s"); return w ? report_fs(fs_delete(w, true, all)) : 1; }
-    if (IS("del") || IS("erase")) { u32 r = 0; for (char *w; (w = word(&a));) if (*w != '/') r = fs_delete(w, false, false); if (r) say("Could Not Find %s\r\n", rest + 1); return 0; }
-    if (IS("copy") || IS("move") || IS("ren") || IS("rename")) { char *w, *v[2] = { 0 }; int n = 0; while ((w = word(&a))) if (*w != '/' && n < 2) v[n++] = w; u32 e = n < 1 ? E_NOFILE : IS("copy") ? fs_copy(v[0], n > 1 ? v[1] : ".") : fs_move(v[0], n > 1 ? v[1] : ".", IS("ren") || IS("rename")); if (!e && !IS("ren") && !IS("rename")) say("        1 file(s) %s.\r\n", IS("copy") ? "copied" : "moved"); return report_fs(e); }
-    if (IS("type")) { char *w = word(&a), h[PATH_MAX], t[4096]; int fd = w && path_host(w, h, sizeof(h)) ? open(h, O_RDONLY | O_CLOEXEC) : -1; ssize_t n; if (fd < 0) return report_fs(E_NOFILE); while ((n = read(fd, t, sizeof(t))) > 0) if (write(1, t, (size_t)n) < 0) break; close(fd); return 0; }
-    if (IS("timeout")) { char *w = word(&a); if (w && *w == '/') w = word(&a); nap((w ? atoi(w) : 1) * 1000000000ll); return 0; }
-    if (IS("for") || *s == '(') { say("%s: not supported\r\n", name[0] ? name : "("); return 1; }
-    return run_program(s, true, NULL, 1);
-}
-static u32 run_line(char *s, Batch *b) { // tách &, &&, || và chuyển hướng, rồi chạy từng lệnh
-    u32 r = cmd_level; bool go = true;
-    while (*s && !cmd_quit) {
-        bool q = false; char *e = s, op = 0; int depth = 0, save[3] = { -1, -1, -1 }; char *file[3] = { 0 }; bool more[3] = { 0 }, both = false; char next = 0;
-        for (; *e; e++) { if (*e == '"') q = !q; else if (!q && *e == '^' && e[1]) { memmove(e, e + 1, strlen(e)); } else if (!q && *e == '(') depth++; else if (!q && *e == ')') depth--; else if (!q && depth <= 0 && (*e == '&' || *e == '|') && !(e > s && e[-1] == '>')) { op = *e; next = e[1]; break; } }
-        char *after = e + (op ? next == op ? 2 : 1 : 0); if (op) *e = 0;
-        if (op == '|' && next != '|') { say("pipes between commands are not supported\r\n"); return 1; }
-        q = false; if (depth || strncasecmp(s, "if ", 3)) for (char *p = s; *p; p++) { // tìm >, >>, <
-            if (*p == '"') q = !q;
-            if (q || (*p != '>' && *p != '<')) continue;
-            char *cut = p; int fd = *p == '<' ? 0 : 1; if (p > s && (p[-1] == '1' || p[-1] == '2') && (p - 1 == s || p[-2] == ' ')) { fd = p[-1] - '0'; cut = p - 1; }
-            bool add = *p == '>' && p[1] == '>'; p += add ? 2 : 1;
-            if (*p == '&') { both = true; char *z = p + 2; memmove(cut, z, strlen(z) + 1); p = cut - 1; if (p < s) p = s; continue; }
-            char *tail = p, *w = word(&tail); if (w) { file[fd] = strdup(w); more[fd] = add; }
-            memmove(cut, tail, strlen(tail) + 1); p = cut > s ? cut - 1 : s; if (!*p) break;
-        }
-        if (go) {
-            bool ok = true;
-            for (int i = 0; i < 3; i++) if (file[i]) { char h[PATH_MAX]; int fd = path_host(file[i], h, sizeof(h)) ? open(h, i ? O_WRONLY | O_CREAT | O_CLOEXEC | (more[i] ? O_APPEND : O_TRUNC) : O_RDONLY | O_CLOEXEC, 0666) : -1; if (fd < 0) { ok = false; break; } save[i] = fcntl(i, F_DUPFD_CLOEXEC, 10); dup2(fd, i); close(fd); }
-            if (both && ok) { save[2] = fcntl(2, F_DUPFD_CLOEXEC, 10); dup2(1, 2); }
-            r = ok ? run_simple(s, b) : report_fs(E_NOPATH);
-            for (int i = 0; i < 3; i++) if (save[i] >= 0) { dup2(save[i], i); close(save[i]); }
-            cmd_level = r;
-        }
-        for (int i = 0; i < 3; i++) free(file[i]);
-        go = op == '&' && next == '&' ? !r : op == '|' ? r != 0 : true;
-        s = after;
-    }
-    return r;
-}
-// args: phần sau "cmd.exe" trong dòng lệnh. Trả về mã thoát
-u32 cmd_main(const char *args) {
-    char line[8192], big[8192]; const char *p = args; bool strict = false;
-    for (;;) {
-        while (*p == ' ') p++;
-        if (*p != '/') break;
-        char k = (char)(p[1] | 32); p += 2; if (k == 's') strict = true;
-        if (k == 'c' || k == 'k' || k == 'r') {
-            while (*p == ' ') p++;
-            snprintf(line, sizeof(line), "%s", p); size_t n = strlen(line);
-            int quotes = 0; for (size_t i = 0; i < n; i++) quotes += line[i] == '"';
-            char *last = strrchr(line, '"');
-            if (line[0] == '"' && (strict || quotes > 2 || strpbrk(line, "&<>()@^|") || !last || last[1])) { if (quotes > 2 || strict || (last && !last[1])) { if (last > line) memmove(last, last + 1, strlen(last)); memmove(line, line + 1, strlen(line)); } } // luật bỏ dấu nháy ngoài của cmd /?
-            expand(line, big, sizeof(big), NULL);
-            u32 r = run_line(big, NULL);
-            return r;
-        }
-        while (*p && *p != ' ' && *p != '/') p++;
-    }
-    while (!cmd_quit && fgets(line, sizeof(line), stdin)) { line[strcspn(line, "\r\n")] = 0; expand(line, big, sizeof(big), NULL); cmd_level = run_line(big, NULL); }
-    return cmd_level;
-}
+#include "nt_cmd.inc"
 
 #define R(d, n) { d, #n, f_##n, NULL },
 #define K(n) R("kernel32", n)

@@ -6,6 +6,7 @@
 #include <stdarg.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include "nt_winver.h"
 bool thread_start_host(void (*)(void *), void *);
 u32 wait_objs(int n, Obj **objs, bool all, i64 deadline, bool alertable); // nt_thread.c
 _Noreturn void thread_exit(u32 code);
@@ -65,7 +66,7 @@ F(PsGetCurrentThreadId) { return self->id; }
 F(PsGetProcessId) { return M(u32, arg(c, 0), 0x80); }
 F(IoGetRequestorProcess) { c->r[RAX] = 0; extern u64 f_IoGetRequestorProcessId(Cpu *); return (u64)process((u32)f_IoGetRequestorProcessId(c)); }
 F(ExGetPreviousMode) { return kt.user; }
-F(PsGetVersion) { if (P(u32, 0)) *P(u32, 0) = 10; if (P(u32, 1)) *P(u32, 1) = 0; if (P(u32, 2)) *P(u32, 2) = 19045; if (P(Ustr, 3)) *P(Ustr, 3) = (Ustr){ 0 }; return 1; }
+F(PsGetVersion) { if (P(u32, 0)) *P(u32, 0) = 10; if (P(u32, 1)) *P(u32, 1) = 0; if (P(u32, 2)) *P(u32, 2) = WIN_BUILD; if (P(Ustr, 3)) *P(Ustr, 3) = (Ustr){ 0 }; return 1; }
 typedef struct { u64 fn, ctx; } Start;
 F(ThreadStart) { Start s = *P(Start, 0); free(P(void, 0)); kthread_enter(4); call(s.fn, s.ctx); return 0; }
 F(PsCreateSystemThread) { // (*handle, quyền, thuộc tính, tiến trình, cid, hàm, ngữ cảnh)
@@ -369,7 +370,7 @@ F(RtlCreateRegistryKey) { u64 h; u32 e = reg_open(U32(0), arg(c, 1), &h, true); 
 F(RtlCheckRegistryKey) { u64 h; u32 e = reg_open(U32(0), arg(c, 1), &h, false); if (!e) reg_done(U32(0), h); return e; }
 F(IoOpenDeviceRegistryKey) { return 0xC0000010u; } // chỉ có với thiết bị PnP
 
-static u64 v_probe = 0x7FFFFFFF0000ull, v_high = 0x7FFFFFFEFFFFull, v_system = 0xFFFF080000000000ull; static u8 v_cpus = 1; static u32 v_build = 19045;
+static u64 v_probe = 0x7FFFFFFF0000ull, v_high = 0x7FFFFFFEFFFFull, v_system = 0xFFFF080000000000ull; static u8 v_cpus = 1; static u32 v_build = WIN_BUILD;
 __attribute__((constructor)) static void cpus_init(void) { v_cpus = (u8)cpus(); }
 #define AS(n, f) { "ntoskrnl", #n, f_##f, NULL },
 #define V(n, p) { "ntoskrnl", #n, NULL, p },

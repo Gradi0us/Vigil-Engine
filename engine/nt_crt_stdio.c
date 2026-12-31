@@ -209,9 +209,9 @@ static int do_open(Cpu *c, const void *name, bool w, int wf, int pmode) {
     if (!u[0]) { ERR = W_ENOENT; return -1; }
     int dev = device_name(u), host;
     if (dev >= 2) {
-        host = open("/dev/tty", O_CLOEXEC | ((wf & 3) == 2 ? O_RDWR : (wf & 3) ? O_WRONLY : O_RDONLY));
-        if (host < 0) host = fcntl(wf & 3 ? 1 : 0, F_DUPFD_CLOEXEC, 3);
-        if (host < 0) { crt_fail(); return -1; }
+        extern int console_fd(bool in); // nt_core.c
+        host = console_fd(!(wf & 3));
+        if (host < 0) { ERR = W_ENOENT; return -1; }
     } else {
         if (!host_arg(c, name, w, h)) return -1;
         host = open_host(h, dev ? wf & 3 : wf, pmode);
