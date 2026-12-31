@@ -211,7 +211,8 @@ static void const_add(Image *im, u32 parent, Object *v) {
 static void marsh_add(Image *im, u32 parent, Object *m) {
     if (!m) return; Buf b = { 0 }; const u32 k = OF(m, "t", u32); b1(&b, k); if (k == 0x17 || k == 0x1e) { bu(&b, OF(m, "count", u32)); if (k == 0x1e && OF(m, "tbase", u32) < 0x50) b1(&b, OF(m, "tbase", u32)); } else if (k == 0x2a) { b1(&b, OF(m, "tbase", u32)); if (OF(m, "has_size", u8)) { bu(&b, OF(m, "param_num", u32) == ~0u ? 0 : OF(m, "param_num", u32)); bu(&b, OF(m, "count", u32)); } } ROW(T_FIELDMARSHAL, parent, h_blob(im, b.p, b.n)); free(b.p);
 }
-static void mods(ClrThread *t, Image *im, Buf *b, Array *req, Array *opt) { for (int k = 0; k < 2; k++) { Array *v = k ? opt : req; if (v) for (i32 i = v->len; i-- > 0;) { b1(b, k ? ET_CMOD_OPT : ET_CMOD_REQD); bu(b, type_coded(t, im, ARR(v, Object *)[i])); } } }
+// như SignatureHelper của .NET: modopt trước, modreq sau, theo đúng thứ tự đưa vào; bên đọc (mods_of) liệt kê ngược lại
+static void mods(ClrThread *t, Image *im, Buf *b, Array *req, Array *opt) { for (int k = 2; k--;) { Array *v = k ? opt : req; if (v) for (i32 i = 0; i < v->len; i++) { b1(b, k ? ET_CMOD_OPT : ET_CMOD_REQD); bu(b, type_coded(t, im, ARR(v, Object *)[i])); } } }
 static Array *jag(Array *v, i32 i) { return v && i < v->len ? ARR(v, Array *)[i] : NULL; }
 static u32 add_method(ClrThread *t, Image *im, Object *mb, bool ctor) {
     Array *pa = OF(mb, "parameters", Array *), *gp = ctor ? NULL : OF(mb, "generic_params", Array *); const u32 at = OF(mb, "attrs", u32), ia = OF(mb, "iattrs", u32), cc = OF(mb, "call_conv", u32); Buf b = { 0 };

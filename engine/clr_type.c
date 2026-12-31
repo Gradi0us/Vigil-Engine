@@ -270,7 +270,7 @@ Class *cls_token(Image *im, u32 tok, const GCtx *g) {
 void sig_skip1(const u8 **p) { // bỏ qua đúng một kiểu mà không nạp nó
     for (int need = 1; need;) { const u8 e = *(*p)++; need--; switch (e) {
         case ET_PTR: case ET_BYREF: case ET_SZARRAY: case ET_PINNED: case ET_SENTINEL: need++; break; case ET_CMOD_REQD: case ET_CMOD_OPT: sig_u(p); need++; break;
-        case ET_VALUETYPE: case ET_CLASS: case ET_VAR: case ET_MVAR: sig_u(p); break; case ET_GENERICINST: (*p)++; sig_u(p); need += (int)sig_u(p); break;
+        case ET_VALUETYPE: case ET_CLASS: case ET_VAR: case ET_MVAR: sig_u(p); break; case ET_GENERICINST: if (*(*p)++ == ET_INTERNAL) *p += 8; else sig_u(p); need += (int)sig_u(p); break;
         case ET_ARRAY: { sig_skip1(p); sig_u(p); for (int k = 0; k < 2; k++) { u32 z = sig_u(p); while (z--) sig_u(p); } break; }
         case ET_FNPTR: { const u32 cc = *(*p)++; if (cc & 0x10) sig_u(p); need += (int)sig_u(p) + 1; break; } case ET_INTERNAL: *p += 8; break; default: break; } }
 }
