@@ -460,6 +460,15 @@ void gdi_paint_clip(u64 h, const Rgn *clip) {
     gui_unlock();
 }
 bool gdi_dc_painting(u64 h) { const DC *d = dc_get(h); return d && d->has_paint; } // giữ khoá
+// Internal screen DCs use hwnd zero. WindowFromDC exposes the actual
+// desktop HWND to callers, while memory DCs have no associated window.
+u32 gdi_window_from_dc(u64 h, u32 desktop) {
+    gui_lock();
+    DC *d = dc_get(h);
+    u32 hwnd = d && !d->mem ? (d->hwnd ? d->hwnd : desktop) : 0;
+    gui_unlock();
+    return hwnd;
+}
 u32 gdi_dc_window(u64 h) { gui_lock(); DC *d = dc_get(h); u32 w = d ? d->hwnd : 0; gui_unlock(); return w; }
 bool gdi_dc_reset(u64 h) { gui_lock(); DC *d = dc_get(h); bool t = d && d->touched; if (d) d->touched = false; gui_unlock(); return t; }
 

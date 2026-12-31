@@ -646,8 +646,13 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
             android.app.ApplicationExitInfo.REASON_EXIT_SELF -> { if (secs > 25 || end.status == 0) return; t("Chương trình tự đóng sau $secs giây.", "The program closed itself after $secs seconds.") }
             else -> return
         }
-        val guard = exe.parentFile?.listFiles()?.firstOrNull { it.name.endsWith(".sys", true) }?.name
-        val more = if (guard == null) "" else "\n\n" + t("Nó đi kèm driver Windows $guard, thường là phần chống gian lận. Driver này cần nhân Windows thật nên chưa chạy được ở đây.", "It ships a Windows driver, $guard, usually anti-cheat. That driver needs a real Windows kernel, so it can't run here.")
+        val guard = if (end.reason == android.app.ApplicationExitInfo.REASON_EXIT_SELF)
+            exe.parentFile?.listFiles()?.firstOrNull { it.isFile && it.name.endsWith(".sys", true) }?.name
+        else null
+        val more = if (guard == null) "" else "\n\n" + t(
+            "Thư mục có tệp trình điều khiển Windows $guard. Chưa xác định chương trình có nạp tệp này hay vì sao chương trình thoát.",
+            "The folder contains the Windows driver file $guard. Whether it was loaded and why the program exited are unknown."
+        )
         runOnUiThread { if (!dead) GlassDialog(this).setTitle(name).setMessage(why + more).setPositiveButton(t("Đã hiểu", "OK"), null).show() }
     }
     private fun openWindows(): Unit = openSheet("windows", box.width - dp(48), dp(270)) { v ->

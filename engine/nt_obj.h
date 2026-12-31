@@ -3,7 +3,7 @@
 #include "nt.h"
 #include <sys/types.h>
 
-enum { OBJ_ANY, OBJ_FILE, OBJ_FIND, OBJ_MAPPING, OBJ_EVENT, OBJ_MUTEX, OBJ_SEMAPHORE, OBJ_THREAD, OBJ_PROCESS, OBJ_TIMER, OBJ_KEY, OBJ_OTHER };
+enum { OBJ_ANY, OBJ_FILE, OBJ_FIND, OBJ_MAPPING, OBJ_EVENT, OBJ_MUTEX, OBJ_SEMAPHORE, OBJ_THREAD, OBJ_PROCESS, OBJ_TIMER, OBJ_KEY, OBJ_OTHER, OBJ_SHARED = OBJ_OTHER + 9 };
 
 // Đặt Obj ở đầu struct của mình. destroy được gọi khi lượt giữ cuối cùng mất, và tự free vùng nhớ.
 typedef struct Obj { _Atomic int refcount; int type; void (*destroy)(struct Obj *); } Obj;
@@ -100,7 +100,8 @@ int named_section_file(int fd, char *path, size_t cap);
 void named_section_close(int fd, const char *name);
 Obj *mapping_obj(int fd, u64 size, u32 prot, const char *name, bool shifted);
 void handle_flag(u64 h, u32 set);                 // 1: thừa kế được
-bool handle_put(u64 h, Obj *o, u32 flags);        // đặt vào đúng số h; false nếu số đó đã có người
+u32 mapping_rights(u64 h, Obj *o);
+bool handle_put(u64 h, Obj *o, u32 flags, u32 access);        // đặt vào đúng số h; false nếu số đó đã có người
 int handle_inheritable(u64 *out, int max);
 bool named_is(Obj *o, void (*destroy)(Obj *));
 void std_handle_set(int i, u64 h);

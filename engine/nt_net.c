@@ -1893,6 +1893,20 @@ static u32 default_gateway(char *nic, size_t cap) { // địa chỉ theo thứ t
     return r;
 }
 static int dns_servers(Addr *out, int max) {
+    if (net_level() != 2 || max <= 0) return 0;
+#ifdef __ANDROID__
+    const char *servers = getenv("VIGIL_ANDROID_DNS");
+    if (servers) {
+        char list[320], *next = NULL;
+        if (strlen(servers) >= sizeof list) return 0;
+        strcpy(list, servers);
+        int count = 0;
+        for (char *s = strtok_r(list, ",", &next); s && count < max; s = strtok_r(NULL, ",", &next))
+            if (parse_addr(s, strchr(s, ':') ? AF_INET6 : AF_INET, &out[count])) count++;
+        log_api("Android DNS server count=%d", count);
+        return count;
+    }
+#endif
     FILE *f = fopen("/etc/resolv.conf", "re"); char line[256], ip[64]; int n = 0;
     if (!f) return 0;
     while (n < max && fgets(line, sizeof line, f)) if (sscanf(line, " nameserver %63s", ip) == 1 && parse_addr(ip, strchr(ip, ':') ? AF_INET6 : AF_INET, &out[n])) n++;
@@ -2675,6 +2689,22 @@ F(ret_true) { return 1; }
 F(http_unsupported) { return fail0(c, ERR_UNSUPPORTED); }
 
 // ---- wininet ----
+u32 vigil_net_status(void);
+u32 vigil_net_status(void) {
+    int level = net_level();
+    if (!level) return 0;
+    Nic k[16]; int n = nics(k,16);
+    u32 mask = 0;
+    for (int i=0;i<n;i++) if (!(k[i].flags & IFF_LOOPBACK))
+        for (int j=0;j<k[i].n;j++) {
+            Addr *a=&k[i].addr[j];
+            if (a->sa.sa_family == AF_INET6) {
+                bool local=IN6_IS_ADDR_LINKLOCAL(&a->in6.sin6_addr);
+                mask |= level==2 && !local ? 0x400 : 0x200;
+            } else mask |= level==2 && (ntohl(a->in.sin_addr.s_addr)>>16)!=0xa9fe ? 0x40 : 0x20;
+        }
+    return mask;
+}
 static bool online(void) { if (net_level() != 2) return false; Nic k[16]; int n = nics(k, 16); for (int i = 0; i < n; i++) if (!(k[i].flags & IFF_LOOPBACK) && k[i].n) return true; return false; }
 static u64 inet_open(Cpu *c, bool wide) { Inet *h = inet_new(K_SESSION, NULL, true); h->agent = text_arg(arg(c, 0), -1, wide); if (U32(1) == 3) { h->proxy = text_arg(arg(c, 2), -1, wide); h->bypass = text_arg(arg(c, 3), -1, wide); } set_err(c, 0); return inet_publish(h); }
 F(InternetOpenA) { return inet_open(c, false); }
@@ -2841,7 +2871,27 @@ F(InternetGetCookieA) { return get_cookie(c, false); } F(InternetGetCookieW) { r
 #define X(d, n) { d, #n, m_##n, NULL },
 #define X0(d, n) u64 m_##n(Cpu *c);
 MANG2_EARLY(X0)
+// Optional desktop facilities. Resolve imports, but report unsupported
+// operations explicitly. Never modify certificates, leases or databases.
+F(no_cert_dialog) { set_err(c, 120); return 0; }
+F(no_cert_view) {
+    if (P(u32, 1)) *P(u32, 1) = 0;
+    return f_no_cert_dialog(c);
+}
+F(no_dhcp_client) { (void)c; return 50; }
+F(no_jet_engine) { (void)c; return (u32)-1001; } // JET_errFeatureNotAvailable
+#define NO_JET(n) { "esent", #n, f_no_jet_engine, NULL }
 const Api api_net[] = {
+    { "cryptui", "CryptUIDlgCertMgr", f_no_cert_dialog, NULL },
+    { "cryptui", "CryptUIDlgViewCertificateW", f_no_cert_view, NULL },
+    { "cryptui", "CryptUIDlgViewCertificateA", f_no_cert_view, NULL },
+    { "dhcpcsvc", "DhcpCApiInitialize", f_no_dhcp_client, NULL },
+    { "dhcpcsvc", "DhcpRequestParams", f_no_dhcp_client, NULL },
+    NO_JET(JetAttachDatabase2W), NO_JET(JetBeginSessionW), NO_JET(JetCloseTable),
+    NO_JET(JetCreateInstanceW), NO_JET(JetGetTableColumnInfoW), NO_JET(JetInit),
+    NO_JET(JetMove), NO_JET(JetOpenDatabaseW), NO_JET(JetOpenTableW),
+    NO_JET(JetRetrieveColumn), NO_JET(JetSetSystemParameterW), NO_JET(JetTerm),
+#undef NO_JET
     W2(WSAStartup), W2(WSACleanup), W2(WSAGetLastError), W2(WSASetLastError), W2(WSAIsBlocking), W2(WSASetBlockingHook), W2(WSAUnhookBlockingHook), W2(WSACancelBlockingCall),
     W2(socket), W2(closesocket), W2(shutdown), W2(bind), W2(listen), W2(accept), W2(connect), W2(send), W2(sendto), W2(recv), W2(recvfrom), W2(select), W2(__WSAFDIsSet), W2(getsockopt), W(setsockopt), { "wsock32", "setsockopt", f_setsockopt1, NULL },
     W2(getsockname), W2(getpeername), W2(ioctlsocket), W2(htons), W2(htonl), W2A(ntohs, htons), W2A(ntohl, htonl), W2(inet_addr), W2(inet_ntoa), W2(gethostbyname), W2(gethostbyaddr), W2(gethostname), W2(getservbyname), W2(getservbyport), W2(getprotobyname), W2(getprotobynumber),

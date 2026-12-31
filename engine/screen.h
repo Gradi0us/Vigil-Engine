@@ -118,6 +118,7 @@ Surf *surf_from_bitmap(u64 hbitmap);                // không tăng ref
 u64 gdi_window_dc(u32 hwnd, bool whole, const Rgn *clip); // clip: vùng cần vẽ theo toạ độ client, NULL nếu không có
 void gdi_free_dc(u64 hdc);
 u32 gdi_dc_window(u64 hdc);
+u32 gdi_window_from_dc(u64 hdc, u32 desktop);
 bool gdi_dc_painting(u64 hdc);                       // DC của BeginPaint
 bool gdi_dc_reset(u64 hdc);                         // ReleaseDC: true nếu DC đã vẽ gì vào cửa sổ
 u64 gdi_stock(int i);

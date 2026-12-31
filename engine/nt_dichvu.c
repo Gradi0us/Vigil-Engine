@@ -1022,6 +1022,11 @@ static u32 start(Cpu *c, const char *name, Parent *path, bool w, i64 until, bool
         changed();
         return 0;
     }
+    // Count actual SCM driver requests, including failed attempts, not device opens.
+    if (type & 3) {
+        opt_count(OPT_DRIVER, 0);
+        log_api("SCM driver start requested, type=%u enabled=%d", (unsigned)type, opt_on(OPT_DRIVER));
+    }
     if (type & 3 && !opt_on(OPT_DRIVER)) return unsupported("driver nhân",50);
     if (s && s->status.pid) return path && s->status.state==RUNNING ? 0 : 1056;
     u32 policy=vsvc_start(number(name,"Start"),0,0);

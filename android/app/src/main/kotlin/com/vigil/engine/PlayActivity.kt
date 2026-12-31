@@ -151,7 +151,9 @@ class PlayActivity : Activity(), SurfaceHolder.Callback, Engine.Listener, InputM
         Engine.hint(hint, period)
         fps = FpsLog(this, exe)
         val active = if (packageName == "com.vigil.pc" || packageName == "com.vigil.engine") try {
-            PlaySession(Store.log(this), ::frame) { fps?.flush() }
+            PlaySession(Store.log(this), File(cacheDir, "last-guest.log").takeIf {
+                applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0
+            }, ::frame) { fps?.flush() }
         } catch (e: Exception) {
             started = false
             Toast.makeText(this, e.userText(), Toast.LENGTH_LONG).show()

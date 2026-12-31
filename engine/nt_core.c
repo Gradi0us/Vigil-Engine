@@ -251,7 +251,7 @@ void set_errno_err(Cpu *c) { set_err(c, errno_to_win(errno)); }
 
 // ======== bảng handle ========
 
-typedef struct { Obj *o; u32 flags; union { u32 next, access; }; } Slot; // next: ô trống kế tiếp, đếm từ 1
+typedef struct { Obj *o; u32 flags; union { u32 next, access; }; bool child_process; } Slot; // next: ô trống kế tiếp, đếm từ 1
 enum { SLOT_LIMIT = 1u << 22 };
 static Slot *slots; static u32 slot_cap, slot_free, slot_live;
 // Chỉ xét co khi số đang dùng qua một mốc lũy thừa hai. Giữ nguyên chỉ số còn sống.
@@ -374,7 +374,14 @@ bool named_set(const char *name, Obj *o) {
 
 void handle_flag(u64 h, u32 set) { LOCK(slot_mu); Slot *s = slot_at(h); if (s) s->flags |= set; UNLOCK(slot_mu); }
 int handle_inheritable(u64 *out, int max) { int n = 0; LOCK(slot_mu); for (u32 i = 0; i < slot_cap && n < max; i++) if (slots[i].o && slots[i].flags & 1) out[n++] = (u64)(i + 1) * 4; UNLOCK(slot_mu); return n; }
-bool handle_put(u64 h, Obj *o, u32 flags) { // đặt vào đúng số đã biết: handle thừa kế từ tiến trình mẹ
+u32 mapping_rights(u64 h, Obj *o) {
+    LOCK(slot_mu);
+    Slot *s = slot_at(h);
+    u32 rights = s && s->o == o ? s->access : 0;
+    UNLOCK(slot_mu);
+    return rights;
+}
+bool handle_put(u64 h, Obj *o, u32 flags, u32 access) { // đặt vào đúng số đã biết: handle thừa kế từ tiến trình mẹ
     u32 want = (u32)(h >> 2); bool ok = false;
     if (!want || h >> 32 || want > SLOT_LIMIT) return false;
     LOCK(slot_mu);
@@ -385,7 +392,7 @@ bool handle_put(u64 h, Obj *o, u32 flags) { // đặt vào đúng số đã bi�
         for (u32 i = slot_cap; i < n; i++) s[i] = (Slot){ .next = i + 1 < n ? i + 2 : slot_free };
         slot_free = slot_cap + 1; slots = s; slot_cap = n;
     }
-    for (u32 *p = &slot_free; *p; p = &slots[*p - 1].next) if (*p == want) { *p = slots[want - 1].next; slots[want - 1] = (Slot){ .o = o, .flags = flags, .access = ~0u }; ok = true; break; }
+    for (u32 *p = &slot_free; *p; p = &slots[*p - 1].next) if (*p == want) { *p = slots[want - 1].next; slots[want - 1] = (Slot){ .o = o, .flags = flags, .access = access }; ok = true; break; }
     if (ok) slot_live++;
     UNLOCK(slot_mu);
     return ok;
@@ -428,7 +435,23 @@ int sync_group(Cpu *c, const u64 *h, Obj **out, int n) {
 }
 F(CloseHandle) { return handle_close(arg(c, 0)); }
 extern void sync_duplicate(Obj *, u64);
+void handle_mark_child(u64 h);
+Obj *handle_child_target(u64 h);
+void handle_mark_child(u64 h) {
+    LOCK(slot_mu);
+    Slot *s = slot_at(h);
+    if (s) s->child_process = true;
+    UNLOCK(slot_mu);
+}
+Obj *handle_child_target(u64 h) {
+    LOCK(slot_mu);
+    Slot *s = slot_at(h);
+    Obj *o = s && s->child_process && (s->access & 0x40) ? obj_ref(s->o) : NULL;
+    UNLOCK(slot_mu);
+    return o;
+}
 F(DuplicateHandle) {
+    bool child_process = false;
     u64 *out = P(u64, 3); u32 opt = U32(6);
     u64 src = arg(c, 1);
     u32 access = U32(4);
@@ -440,14 +463,30 @@ F(DuplicateHandle) {
         LOCK(slot_mu);
         Slot *s = slot_at(src);
         o = s ? obj_ref(s->o) : NULL;
+        child_process = s && s->child_process && (s->access & 0x40);
         if (s && (opt & 2)) access = s->access;
         UNLOCK(slot_mu);
     }
     if (!o) return fail(c, E_HANDLE);
+    if (o->type == OBJ_MAPPING && !(opt & 2) && (access & ~mapping_rights(src, o))) {
+        obj_put(o);
+        return fail(c, E_ACCESS);
+    }
     if (!arg(c, 2)) { obj_put(o); return opt & 1 ? handle_close(arg(c, 1)) : fail(c, E_HANDLE); } // không có đích, chỉ xin đóng nguồn: Go làm vậy trước khi đọc ống của tiến trình con
-    if (arg(c, 2) != ~0ull && arg(c, 0) != arg(c, 2)) { Obj *t = handle_get(arg(c, 2), OBJ_PROCESS); obj_put(t); if (!t) { obj_put(o); return fail(c, E_ACCESS); } } // sang tiến trình khác: chưa có
+    if (arg(c,0)==~0ull && arg(c,2)!=~0ull && out && (opt&2) && (o->type==OBJ_FILE || o->type==OBJ_MAPPING || o->type==OBJ_SHARED || o->type==OBJ_EVENT)) {
+        extern u64 proc_send_ipc(u64,Obj *,bool,u32,bool);
+        u64 remote=proc_send_ipc(arg(c,2),o,U32(5)!=0,access,(opt&1)!=0);
+        if(remote) {
+            obj_put(o);
+            if(opt&1) handle_close(src);
+            *out=remote;
+            return 1;
+        }
+    }
+    if (arg(c, 2) != ~0ull && arg(c, 0) != arg(c, 2)) { Obj *t = handle_get(arg(c, 2), OBJ_PROCESS); obj_put(t); if (!t) { log_api("IPC rejected type=%u opt=%u rights=%x", (unsigned)o->type, opt, access); obj_put(o); return fail(c, E_ACCESS); } } // sang tiến trình khác: chưa có
     u64 h = handle_new_access(o, access);
     if (!h) { obj_put(o); return fail(c, E_MEMORY); }
+    if (child_process) handle_mark_child(h);
     sync_duplicate(o, h);
     if (U32(5)) handle_flag(h, 1);
     if (opt & 1) handle_close(arg(c, 1));
@@ -2562,6 +2601,12 @@ AW(OpenFileMapping) {
 static u64 map_view(Cpu *c, u64 h, u32 access, u64 off, u64 size, u64 at) {
     Mapping *m = (Mapping *)handle_get(h, OBJ_MAPPING); u32 err = 0; void *p = NULL;
     if (!m) return 0;
+    u32 required = (access & 2) ? 2u : 4u;
+    if (access & 0x20) required |= 8u;
+    if ((mapping_rights(h, &m->o) & required) != required) {
+        obj_put(&m->o);
+        return fail(c, E_ACCESS);
+    }
     bool wr = access & 2, cow = (access & 0x1F) == 1 || (wr && (m->prot == PAGE_WRITECOPY || m->prot == 0x80)); // FILE_MAP_COPY = 1
     if (off & (GRAN - 1) || at & (GRAN - 1)) err = E_ALIGN;
     else if (off >= m->size || (size && size > round_up(m->size, PG) - off)) err = E_ACCESS;
@@ -2986,7 +3031,10 @@ _Noreturn void process_exit(u32 code) {
     extern void crt_stdio_flush(void), gui_exit_report(void), main_report(void), fls_run_callbacks(void);
     if (atomic_exchange(&once, 1)) { if (mine) { fflush(NULL); leave(code); } for (;;) pause(); } // gọi lần hai từ trong DllMain thì xong ngay; luồng khác thì đợi
     mine = true; exit_code = code; atomic_store(&process_ending, 1);
-    log_api("process_exit %u (0x%x)", code, code);
+    if (code && !trace_api)
+        fprintf(stderr, "Vigil Windows process_exit %u (0x%08x), host status %u\n",
+                code, code, (code & 255u) ? code & 255u : 1u);
+    else log_api("process_exit %u (0x%x)", code, code);
     if (self && main_module && code >> 30 != 3) { // đang chết vì ngoại lệ (mã 0xC...) thì không chạy thêm mã của chương trình
         pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 256 << 10);
         pthread_create(&t, &a, exit_watchdog, NULL); pthread_attr_destroy(&a);

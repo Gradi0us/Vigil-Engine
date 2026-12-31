@@ -150,13 +150,14 @@ u32 proc_parent(void) { return my_rec && my_rec->parent ? my_rec->parent : 4; }
 
 // Handle của tiến trình (và luồng chính của nó) là một event của nt_thread.c, bật khi tiến trình kết thúc; nhờ vậy mọi hàm chờ dùng được ngay.
 // Bảng bên dưới cho biết event nào là của tiến trình nào.
-typedef struct Proc { struct Proc *next; Obj *ev; void (*destroy)(Obj *); Rec *rec; u32 pid, code; _Atomic bool done; bool child, thread; struct Job *job; } Proc;
+typedef struct Proc { struct Proc *next; Obj *ev; void (*destroy)(Obj *); Rec *rec; u32 pid, code; _Atomic bool done; bool child, thread; struct Job *job; int channel; } Proc;
 static Proc *procs;
 MUTEX(proc_mu);
 static void proc_gone(Obj *o) {
     Proc *p = NULL;
     LOCK(proc_mu); for (Proc **q = &procs; *q; q = &(*q)->next) if ((*q)->ev == o) { p = *q; *q = p->next; break; } UNLOCK(proc_mu);
     if (!p) return;
+    if(p->channel) close(p->channel-1);
     p->destroy(o);
     if (p->rec) munmap(p->rec, REC_SIZE);
     free(p);
@@ -318,7 +319,7 @@ typedef struct {
 } Sync;
 _Static_assert(sizeof(Sync) <= 512, "Sync");
 typedef struct { Obj o; Sync *s; } Shared;
-enum { OBJ_SHARED = OBJ_OTHER + 9 };
+
 static u8 *sync_mem; static int sync_fd = -1;
 static _Atomic u32 shared_open;                  // số đối tượng chung mà tiến trình này từng mở: 0 thì mọi hàm đi đường cũ
 static _Atomic u64 shared_bits[64];              // lọc nhanh: handle nào có thể là đối tượng chung
@@ -364,7 +365,7 @@ static u64 shared_handle(Cpu *c, Sync *s, u32 access) { // đã giữ một lư�
     if (!x) die("hết bộ nhớ");
     obj_init(&x->o, OBJ_SHARED, shared_destroy); x->s = s;
     u64 h = handle_new_access(&x->o, access);
-    if (!h) { obj_put(&x->o); return fail(c, E_MEMORY); }
+    if (!h) { obj_put(&x->o); return c ? fail(c, E_MEMORY) : 0; }
     atomic_fetch_add(&shared_open, 1);
     atomic_fetch_or(&shared_bits[(h >> 8) & 63], 1ull << (h >> 2 & 63));
     return h;
@@ -548,7 +549,7 @@ static bool sa_inherit(u64 sa) { return sa && *(u32 *)(sa + 16); }
 static u64 with_inherit(u64 h, u64 sa) { if (h && sa_inherit(sa)) handle_flag(h, 1); return h; }
 #define MAKE(fn, W, name_i, type, param, state, own) \
     F(fn) { u64 sa = arg(c, 0); char *n = text_arg(c, name_i, W); \
-        if ((!n || !*n) && !sa_inherit(sa)) { free(n); return NEXT(fn); } \
+        if ((!n || !*n) && !sa_inherit(sa) && !(type == S_EVENT && getenv("VIGIL_SHARED_EVENTS"))) { free(n); return NEXT(fn); } \
         if (!sync_ready()) { free(n); return NEXT(fn); } \
         u64 h = sync_open(c, n && *n ? n : NULL, type, param, state, own, true, name_i == 1 ? U32(3) : ~0u); free(n); return with_inherit(h, sa); }
 MAKE(CreateEventW, true, 3, S_EVENT, U32(1) != 0, U32(2) != 0, false)
@@ -733,7 +734,7 @@ static u64 create_pipe(Cpu *c, bool w) {
 F(CreateNamedPipeA) { return create_pipe(c, false); }
 F(CreateNamedPipeW) { return create_pipe(c, true); }
 void pipe_destroy(Pipe *p) {
-    if (p->server) {
+    if (p->server && p->listen >= 0) {
         LOCK(pipe_mu);
         for (Listener **q = &listeners; *q; q = &(*q)->next) if (!strcmp((*q)->name, p->name)) {
             Listener *l = *q; l->count--;
@@ -907,10 +908,17 @@ F(ConnectNamedPipe) {
     File *f = pipe_get(c, arg(c, 0)); Ov *ov = P(Ov, 1); u64 r;
     if (!f) return 0;
     if (!f->pipe->server) r = fail(c, 1); else if (f->fd >= 0) { char b; ssize_t k = recv(f->fd, &b, 1, MSG_PEEK | MSG_DONTWAIT); r = fail(c, k == 0 ? E_NODATA : E_PIPECONNECTED); }
+    else if (f->pipe->listen < 0) r = fail(c, E_NOTCONNECTED);
     else {
         struct pollfd q = { f->pipe->listen, POLLIN, 0 };
         if (ov && f->pipe->overlapped) { fcntl(f->pipe->listen, F_SETFL, O_NONBLOCK); u32 e = pipe_accept(f); r = e == E_LISTENING ? op_queue(c, f, 2, NULL, 0, ov) : e ? fail(c, e) : fail(c, E_PIPECONNECTED); }
-        else if (f->pipe->nowait) r = poll(&q, 1, 0) > 0 && !pipe_accept(f) ? 1 : fail(c, E_LISTENING);
+        else if (poll(&q,1,0)>0 && (q.revents & POLLIN)) {
+            // A client opened the pipe before ConnectNamedPipe. Keep the
+            // accepted endpoint, but report the Windows pre-connected state.
+            u32 e = pipe_accept(f);
+            r = fail(c,e ? e : E_PIPECONNECTED);
+        }
+        else if (f->pipe->nowait) r = fail(c, E_LISTENING);
         else { u32 e; while ((e = poll(&q, 1, 50) > 0 ? pipe_accept(f) : E_LISTENING) == E_LISTENING) wait_objs(0, NULL, false, 0, false); r = e ? fail(c, e) : 1; }
     }
     obj_put(&f->o);
@@ -1040,11 +1048,13 @@ static u64 get64(Buf *b) { u64 v; get(b, &v, 8); return v; }
 static char *get_text(Buf *b) { u32 n = get32(b); if (!n || b->bad || n > b->cap - b->n) { if (n) b->bad = true; return NULL; } char *s = (char *)b->p + b->n; b->n += n; s[n - 1] = 0; return s; }
 
 enum { START_MAGIC = 0x56475354, OPT_INTERP = 1, OPT_TSO = 2, OPT_TRACE = 4, OPT_STATS = 8 };
-enum { H_FILE = 1, H_PIPE, H_MAPPING, H_SYNC, H_PROCESS };
+enum { H_FILE = 1, H_PIPE, H_MAPPING, H_SYNC, H_PROCESS, H_MAPPING_RIGHTS };
 StartInfo start_info;
 static u64 start_std[3]; static Buf start_buf; static u32 start_handles;
 
 // Trong con, trước khi làm bất cứ gì: lấy lựa chọn, ổ C:, thư mục hiện tại, dòng lệnh, môi trường
+MUTEX(transfer_mu);
+#include "nt_pipe_child.inc"
 bool proc_start_read(int fd, StartBlob *o) {
     struct stat st; Buf b = { 0 };
     if (fstat(fd, &st) || st.st_size < 16) return false;
@@ -1064,6 +1074,7 @@ bool proc_start_read(int fd, StartBlob *o) {
     for (u32 i = 0; i < n; i++) if (!(env[i] = get_text(&b))) env[i] = "";
     env_replace(env, (int)n); free(env);
     for (int i = 0; i < 3; i++) start_std[i] = get64(&b);
+    if(opt&16) { parent_pipe=(int)get32(&b); fcntl(parent_pipe,F_SETFD,FD_CLOEXEC); }
     start_handles = get32(&b); start_buf = b; // handle dựng sau, khi ổ C: đã sẵn
     if (b.bad) return false;
     fcntl(rec, F_SETFD, FD_CLOEXEC);
@@ -1076,11 +1087,12 @@ void proc_start_handles(void) {
     for (u32 i = 0; i < start_handles && !b->bad; i++) {
         u64 h = get64(b); u32 kind = get32(b), a = get32(b), flags = get32(b); int fd = (int)get32(b); u64 x = get64(b); char *name = get_text(b); Obj *o = NULL;
         if (fd >= 0) fcntl(fd, F_SETFD, FD_CLOEXEC);
+        u32 rights = kind == H_MAPPING_RIGHTS ? get32(b) : ~0u;
         if (kind == H_FILE || kind == H_PIPE) {
             Pipe *p = NULL;
             if (kind == H_PIPE && (p = calloc(1, sizeof(*p)))) { pthread_mutex_init(&p->r, NULL); sem_init(&p->w, 0, 1); p->listen = -1; p->max = 255; p->message = x & 1; p->read_message = x & 2; p->overlapped = flags & 0x40000000; p->name = strdup(name ? name : ""); }
             o = file_obj(fd, a, flags, p, name && !p ? name : NULL);
-        } else if (kind == H_MAPPING) o = mapping_obj(fd, x, a, name, flags);
+        } else if (kind == H_MAPPING || kind == H_MAPPING_RIGHTS) o = mapping_obj(fd, x, a, name, flags);
         else if (kind == H_SYNC && sync_ready()) {
             Shared *s = calloc(1, sizeof(*s));
             if (s && x < S_SLOTS && sync_at((u32)x)->type) {
@@ -1089,9 +1101,10 @@ void proc_start_handles(void) {
                 atomic_fetch_add(&shared_open, 1); atomic_fetch_or(&shared_bits[(h >> 8) & 63], 1ull << (h >> 2 & 63));
             } else free(s);
         } else if (kind == H_PROCESS) { int r = rec_open((u32)x); Rec *rec = r >= 0 ? rec_map(r) : NULL; if (r >= 0) close(r); if (rec) o = proc_new((u32)x, rec, false)->ev; }
-        if (o && !handle_put(h, o, 1)) obj_put(o);
+        if (o && !handle_put(h, o, 1, rights)) obj_put(o);
     }
     for (int i = 0; i < 3; i++) if (start_std[i]) std_handle_set(i, start_std[i]);
+    pipe_receiver_start();
     start_handles = 0; // vùng đệm để lại: đường dẫn và dòng lệnh trỏ vào đó
 }
 
@@ -1099,12 +1112,13 @@ static void describe(Buf *b, u64 h, int *keep, int *keep_n) { // một handle đ
     Obj *o = handle_get(h, OBJ_ANY); int fd = -1; u32 kind = 0, a = 0, flags = 0; u64 x = 0; const char *name = NULL;
     if (!o) return;
     if (o->type == OBJ_FILE) { File *f = (File *)o; if (f->fd >= 0) { kind = f->pipe ? H_PIPE : H_FILE; fd = f->fd; a = f->access; flags = f->flags; if (f->pipe) { x = f->pipe->message | (f->pipe->read_message ? 2 : 0); name = f->pipe->name; } else name = f->host; } }
-    else if (o->type == OBJ_MAPPING) { Mapping *m = (Mapping *)o; kind = H_MAPPING; fd = m->fd; a = m->prot; x = m->size; flags = m->base != 0; name = m->name; }
+    else if (o->type == OBJ_MAPPING) { Mapping *m = (Mapping *)o; kind = H_MAPPING_RIGHTS; fd = m->fd; a = m->prot; x = m->size; flags = m->base != 0; name = m->name; }
     else if (o->type == OBJ_SHARED) { kind = H_SYNC; x = (u64)((u8 *)((Shared *)o)->s - sync_mem) / 512; }
     else if (o->type == OBJ_EVENT) { LOCK(proc_mu); for (Proc *p = procs; p; p = p->next) if (p->ev == o) { kind = H_PROCESS; x = p->pid; } UNLOCK(proc_mu); }
     if (kind) {
         if (fd >= 0) { fd = fcntl(fd, F_DUPFD_CLOEXEC, 10); if (fd >= 0) keep[(*keep_n)++] = fd; }
         put64(b, h); put32(b, kind); put32(b, a); put32(b, flags); put32(b, (u32)fd); put64(b, x); put_text(b, name);
+        if (kind == H_MAPPING_RIGHTS) put32(b, mapping_rights(h, o));
     }
     obj_put(o);
 }
@@ -1146,7 +1160,9 @@ static u32 spawn(const char *exe, const char *script, const char *line, const ch
     if (!r || blob < 0) { u32 e = errno_to_win(errno); if (rec >= 0) { close(rec); unlink(rec_new); } if (blob >= 0) close(blob); if (r) munmap(r, REC_SIZE); return e; }
     file_lock(rec, F_WRLCK, true); // khóa gắn với lần mở này: con thừa kế và giữ nó tới lúc chết
     rec = move_up(rec); blob = move_up(blob);
-    put32(&b, START_MAGIC); put32(&b, (opt_interp ? OPT_INTERP : 0) | (tso ? OPT_TSO : 0) | (trace_api ? OPT_TRACE : 0) | (opt_stats ? OPT_STATS : 0));
+    int pair[2]={-1,-1};
+    bool channel=exe && !script && !socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,pair);
+    put32(&b, START_MAGIC); put32(&b, (channel?16:0) | (opt_interp ? OPT_INTERP : 0) | (tso ? OPT_TSO : 0) | (trace_api ? OPT_TRACE : 0) | (opt_stats ? OPT_STATS : 0));
     put_text(&b, vg_root); put_text(&b, run_dir); put_text(&b, exe); put_text(&b, script); put_text(&b, line);
     put32(&b, (u32)rec); put32(&b, (u32)getpid()); put32(&b, flags);
     static const u32 zero[8]; put(&b, si ? si->v : zero, 32); put32(&b, si ? si->show : 1); put_text(&b, title);
@@ -1159,6 +1175,7 @@ static u32 spawn(const char *exe, const char *script, const char *line, const ch
         std[i] = fd >= 0 && (use_std || given[i]) ? fcntl(fd, F_DUPFD_CLOEXEC, 10) : -1;
         put64(&b, given[i]);
     }
+    if(channel) { put32(&b,pair[1]); keep[kept++]=pair[1]; }
     size_t count_at = b.n; u32 count = 0; put32(&b, 0);
     for (int i = 0; i < inherit_n && kept < 500; i++) { size_t was = b.n; describe(&b, inherit[i], keep, &kept); count += b.n != was; }
     memcpy(b.p + count_at, &count, 4);
@@ -1195,13 +1212,14 @@ static u32 spawn(const char *exe, const char *script, const char *line, const ch
     free(cmd); close(rec); close(blob);
     for (int i = 0; i < kept; i++) close(keep[i]);
     for (int i = 0; i < 3; i++) if (std[i] >= 0) close(std[i]);
-    if (err) { unlink(rec_new); munmap(r, REC_SIZE); return err; }
+    if (err) { if(channel) close(pair[0]); unlink(rec_new); munmap(r, REC_SIZE); return err; }
     r->pid = (u32)pid; r->parent = (u32)getpid(); r->tid = 0x100; r->born = now_ft(); // con sẽ tự ghi lại; điền trước để OpenProcess thấy ngay
     if (exe) path_win(exe, r->path, sizeof(r->path)); else strcpy(r->path,script && !strcmp(script,"@driver")?"C:\\Windows\\System32\\vigil-driver.exe":script && !strcmp(script,"@msiexec")?"C:\\Windows\\System32\\msiexec.exe":"C:\\Windows\\System32\\cmd.exe");
     r->magic = REC_MAGIC;
     snprintf(rec_final, sizeof(rec_final), "%s/p/%u", run_dir, (u32)pid);
     if (rename(rec_new, rec_final)) unlink(rec_new);
     *out = proc_new((u32)pid, r, true);
+    if(channel) { if(*out) (*out)->channel=pair[0]+1; else close(pair[0]); }
     return *out ? 0 : E_MEMORY;
 }
 
@@ -1294,7 +1312,7 @@ static u64 create_process(Cpu *c, int first, bool w) { // first: chỗ của lpA
     err = spawn(exe[0] ? exe : NULL, script, line, cwd, env, env_n, flags, si, title, list, n, &p);
     if (!err) {
         obj_ref(p->ev);
-        pi->process = handle_new(p->ev); pi->thread = handle_new(p->ev); pi->pid = p->pid; pi->tid = 0x100;
+        pi->process = handle_new(p->ev); extern void handle_mark_child(u64); handle_mark_child(pi->process); pi->thread = handle_new(p->ev); pi->pid = p->pid; pi->tid = 0x100;
         if (sa_inherit(arg(c, first + 2))) handle_flag(pi->process, 1);
         if (sa_inherit(arg(c, first + 3))) handle_flag(pi->thread, 1);
         job_adopt(p);

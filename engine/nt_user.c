@@ -2337,7 +2337,7 @@ API(user32_GetDC) { u64 d = get_dc(U32(0), false); if (!d) set_err(c, 1400); ret
 API(user32_GetWindowDC) { return get_dc(U32(0), true); }
 API(user32_GetDCEx) { return get_dc(U32(0), U32(2) & 1); }
 API(user32_ReleaseDC) { close_dc(arg(c, 1)); return 1; }
-API(user32_WindowFromDC) { return gdi_dc_window(arg(c, 0)); }
+API(user32_WindowFromDC) { return gdi_window_from_dc(arg(c, 0), DESKTOP); }
 
 static u64 begin_paint(u32 h, Paint *p) {
     gui_lock();
