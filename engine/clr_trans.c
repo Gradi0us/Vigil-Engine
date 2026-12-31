@@ -347,7 +347,7 @@ static bool crawl_name(Method *m);
 // OP_PXFLD thay ô chứa proxy bằng một đối tượng tạm mang giá trị trường lấy từ xa, nên lệnh đọc ghi thường ngay sau vẫn đúng; ghi xong OP_PXFST gửi giá trị đi.
 static bool px_far(Tr *t, Ent *a, Field *f) { return px_mode && a->v == V_REF && !(a->k == E_SLOT && !a->off && t->cx->m->hasthis && !px_cbo(f->cls)) && px_mbr(f->cls); }
 static void px_own(Tr *t, Ent *a) { const i32 s = src(t, a); if (s != a->home) emit(t, OP_MOV8, a->home, s, 0, NULL); *a = (Ent){ .k = E_HOME, .v = V_REF, .c = a->c, .home = a->home, .size = 8, .ins = -1 }; }
-static bool gives_up(Method *m) { return crawl_name(m) || com_hook(m) || (px_mode && m->hasthis && px_mbr(m->cls) && strcmp(m->name, ".ctor")) || (m->flags & (M_ABSTRACT | M_PINVOKE)) || m->is_icall || m->wrap || m->no_inline || (m->iflags & (MI_ICALL | MI_RUNTIME | MI_SYNC | MI_NOINLINE)) || m->vararg || (m->im->corlib && cls_custom_attr(m->im, m->row << 5, "System.Security", "DynamicSecurityMethodAttribute")); } // thuộc tính này trong mscorlib kèm nghĩa NoInlining
+static bool gives_up(Method *m) { return crawl_name(m) || com_hook(m) || (px_mode && m->hasthis && px_mbr(m->cls) && strcmp(m->name, ".ctor")) || (m->flags & (M_ABSTRACT | M_PINVOKE | 0x8000 /* RequireSecObject: .NET Framework không nội tuyến */)) || m->is_icall || m->wrap || m->no_inline || (m->iflags & (MI_ICALL | MI_RUNTIME | MI_SYNC | MI_NOINLINE)) || m->vararg || (m->im->corlib && cls_custom_attr(m->im, m->row << 5, "System.Security", "DynamicSecurityMethodAttribute")); } // thuộc tính này trong mscorlib kèm nghĩa NoInlining
 static int inline_state(Method *m) { // 1: có thể chép vào nơi gọi
     if (m->inl_state) return m->inl_state;
     int s = 2; Body b;
