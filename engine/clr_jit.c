@@ -19,6 +19,8 @@ bool clr_jit_on, clr_jit_prof; u32 clr_jit_div = 1;
 void clr_jit_init(void) {}
 void clr_jit_count(Method *m, const Ins *ip, bool raw) { (void)m; (void)ip; (void)raw; }
 void clr_jit_report(void) {}
+void *clr_jit_entry(const Method *m, const Ins *ip) { (void)m; (void)ip; return NULL; }
+u64 clr_jit_go(ClrThread *t, Frame *fr, u8 *fp, void *code) { (void)t; (void)fr; (void)fp; (void)code; return 0; }
 bool clr_jit_compile(Method *m) { (void)m; return false; }
 #else
 
