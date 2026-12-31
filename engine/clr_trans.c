@@ -425,6 +425,10 @@ static void va_pack(Tr *t, Image *im, u32 tok, const GCtx *g) {
     }
     if (bad(t)) return; const i32 to = n ? t->st[at].home : arr.home; if (to != arr.home) emit(t, OP_MOV8, to, arr.home, 0, NULL); t->st[at] = arr; t->st[at].home = to; t->st[at].ins = -1; t->sp = at + 1; t->top = to + 8;
 }
+static Method *va_pinvoke(Tr *t, Method *m, Image *im, u32 tok, const GCtx *g) { // P/Invoke vararg: mỗi chỗ gọi thành một hàm thường có đủ tham số
+    Class *x[64]; const u32 n = sig_extra(im, tok, g, x, 64); if (n == ~0u) { bad(t); t->fail = true; return m; } Method *v = perm(sizeof *v); *v = *m; v->ins = NULL; v->native = NULL; v->icall = NULL; v->vararg = 0; v->argsize -= 8; v->params = perm((m->nparams + n + 1) * sizeof(Class *)); memcpy(v->params, m->params, m->nparams * sizeof(Class *));
+    for (u32 i = 0; i < n; i++) { cls_layout(x[i]); v->params[v->nparams++] = x[i]; v->argsize += (x[i]->vsize + 7) & ~7u; } return v;
+}
 static void do_call(Tr *t, Method *m, bool virt, Class *constr) {
     mth_sig(m); if (bad(t)) return;
     const u32 n = m->nparams + m->hasthis + m->vararg; Ent args[260]; if (n > 256 || t->sp < n) { pop(t); t->fail = true; return; }
@@ -774,7 +778,7 @@ static __attribute__((noinline)) bool translate_body(Tr *t, Ctx *cx, Body *body)
             Method *m = mth_token(cx->im, R32(p + 1), &cx->g, NULL); if (!m || bad(t)) { t->fail = true; return false; }
             if (!may_call(t, cx->m, cx->im, m)) return false;
             if (o == 0x28 && !constr && (m->flags & M_ABSTRACT)) { clr_type_error("System", "BadImageFormatException", "Bad IL format."); t->fail = true; return false; }
-            mth_sig(m); if (m->vararg) { if (m->is_pinvoke) clr_unsupported("P/Invoke vararg %s", m->name); va_pack(t, cx->im, R32(p + 1), &cx->g); if (t->fail) return false; }
+            mth_sig(m); if (m->vararg) { if (m->is_pinvoke) m = va_pinvoke(t, m, cx->im, R32(p + 1), &cx->g); else va_pack(t, cx->im, R32(p + 1), &cx->g); if (t->fail) return false; }
             do_call(t, m, o == 0x6f && m->hasthis, constr); constr = NULL; break;
         }
         case 0x29: { // calli
