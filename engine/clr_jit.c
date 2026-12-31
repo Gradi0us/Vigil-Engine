@@ -272,8 +272,8 @@ static void logic(int z, int k, int d, int n, i64 v) { // k: 0 and, 1 orr, 2 eor
 static void alloc(Class *c, int d) { // d: thanh ghi nhận đối tượng (khác x1..x4, x16)
     const i64 cu = (i64)TOFF(cache) + c->sc * (i64)sizeof(Cache) + (i64)offsetof(Cache, cur), en = cu + (i64)(offsetof(Cache, end) - offsetof(Cache, cur));
     if (c->sc == 0xff || c->has_final) { u32 *s = jmp(); add_cold(s, C_ALLOC, d); return; }
-    mem(0, true, 1, TH, cu); mem(0, true, 2, TH, en); r3(0xeb00001f, 0, 1, 2); u32 *s = bc(CS);
-    movp(3, c); movi(4, 1); mem(2, false, 4, TH, TOFF(in_alloc)); addi(8, 2, 1, gc_scsize[c->sc]); mem(0, false, 2, TH, cu); mem(0, false, 3, 1, 0); mem(2, false, ZR, TH, TOFF(in_alloc));
+    movi(4, 1); mem(2, false, 4, TH, TOFF(in_alloc)); mem(0, true, 1, TH, cu); mem(0, true, 2, TH, en); r3(0xeb00001f, 0, 1, 2); u32 *s = bc(CS);
+    movp(3, c); addi(8, 2, 1, gc_scsize[c->sc]); mem(0, false, 2, TH, cu); mem(0, false, 3, 1, 0); mem(2, false, ZR, TH, TOFF(in_alloc));
     mem(2, true, 3, TH, TOFF(park_req)); mov(8, d, 1); u32 *p = cb(4, true, 3); add_cold(s, C_ALLOC, d); add_cold(p, C_PARK, d);
 }
 static void emit_one(u32 k, const Scan *sc) {
@@ -562,7 +562,7 @@ bool clr_jit_compile(Method *m) { // gọi khi đang giữ clr_lock
         const Cold c = cold[i]; here(c.site); const u32 k = c.k; if (ep >= ep_end - 4096) goto out;
         switch (c.what) {
         case C_RAW: xfer(false, c.dirty); yield_to(st_raw, k); break;
-        case C_ALLOC: { Class *cc = opc[k] == OP_NEWOBJ ? ((Method *)I[k].p)->cls : I[k].p; xfer(false, c.dirty); save_ip(k); mov(8, 0, TH); movp(1, cc); ccall(obj_new); if (opc[k] == OP_NEWOBJ) { b_to(c.back); break; } mov(8, 17, 0); const u64 own = reg_of(I[k].d) >= 0 ? 1ull << reg_of(I[k].d) : 0; xfer(true, (lv[k + 1] | c.dirty) & ~own); mov(8, c.r, 17); b_to(c.back); break; }
+        case C_ALLOC: { mem(2, false, ZR, TH, TOFF(in_alloc)); Class *cc = opc[k] == OP_NEWOBJ ? ((Method *)I[k].p)->cls : I[k].p; xfer(false, c.dirty); save_ip(k); mov(8, 0, TH); movp(1, cc); ccall(obj_new); if (opc[k] == OP_NEWOBJ) { b_to(c.back); break; } mov(8, 17, 0); const u64 own = reg_of(I[k].d) >= 0 ? 1ull << reg_of(I[k].d) : 0; xfer(true, (lv[k + 1] | c.dirty) & ~own); mov(8, c.r, 17); b_to(c.back); break; }
         case C_PARK: xfer(false, c.dirty); mov(8, 0, c.r); w(0xa9bf03e0u); w(0xa9007fe0u); mov(8, 0, TH); ccall(gc_park_now); if (opc[k] == OP_NEWOBJ) { w(0xf84107e0u); b_to(c.back); break; } { const u64 own = reg_of(I[k].d) >= 0 ? 1ull << reg_of(I[k].d) : 0; xfer(true, (lv[k + 1] | c.dirty) & ~own); w(0xf84107e0u | (u32)c.r); b_to(c.back); break; } // cất đối tượng ở ngăn xếp C: GC quét ở đó
         case C_ADJ: { mem(0, true, 1, 0, offsetof(Method, jcode)); u32 *n = cb(8, false, 1); mem(0, true, 3, FP, c.r); r3(0x8b000000, 3, 3, 2); mem(0, false, 3, FP, c.r); b_to(c.back); here(n); yield_to(st_raw, k); break; }
         }

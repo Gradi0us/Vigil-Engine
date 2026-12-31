@@ -264,9 +264,9 @@ Object *gc_alloc_slow(ClrThread *t, Class *c, u64 size); // size đã gồm đ�
 int gc_sizeclass(u64 size); extern u32 gc_scsize[NSC];
 static inline Object *gc_alloc(ClrThread *t, Class *c, u64 size, int sc) {
     Cache *k = &t->cache[sc];
+    atomic_store_explicit(&t->in_alloc, 1, memory_order_relaxed); atomic_signal_fence(memory_order_seq_cst); // phải bật trước khi đọc cur: GC chen vào giữa sẽ thu lại cả dải
     u8 *p = k->cur;
-    if (unlikely(p >= k->end)) return gc_alloc_slow(t, c, size);
-    atomic_store_explicit(&t->in_alloc, 1, memory_order_relaxed); atomic_signal_fence(memory_order_seq_cst);
+    if (unlikely(p >= k->end)) { atomic_store_explicit(&t->in_alloc, 0, memory_order_relaxed); atomic_signal_fence(memory_order_seq_cst); return gc_alloc_slow(t, c, size); }
     k->cur = p + gc_scsize[sc];
     ((Object *)p)->cls = c;
     atomic_signal_fence(memory_order_seq_cst); atomic_store_explicit(&t->in_alloc, 0, memory_order_relaxed);
