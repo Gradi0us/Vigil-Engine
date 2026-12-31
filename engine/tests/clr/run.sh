@@ -14,6 +14,11 @@ for t; do
     else
     grep -q '^// debug' "$t.cs" && opt=-debug
     for r in $(sed -n 's,^// ref:,,p' "$t.cs"); do ref="$ref -r:$api/$r"; done
+    for r in $(sed -n 's,^// lib:,,p' "$t.cs"); do # thư viện chương trình mang theo: lib/<tên>.cs
+        [ "$out/$r.dll" -nt "lib/$r.cs" ] || mcs $std -target:library -nologo -out:"$out/$r.dll" "lib/$r.cs" || true
+        ref="$ref -r:$out/$r.dll"
+    done
+    in=; [ -f "$t.in" ] && in="VIGIL_SCREEN_BACKEND=headless VIGIL_INPUT=$PWD/$t.in" # có thao tác chuột, phím
     grep -q unsafe "$t.cs" && opt="$opt -unsafe"
     # "// manifest: tệp": gắn manifest vào exe (tài nguyên RT_MANIFEST số 1)
     for r in $(sed -n 's,^// manifest:,,p' "$t.cs"); do
@@ -23,7 +28,7 @@ for t; do
     # Mono của máy khác .NET Framework ở chỗ nào thì dùng đáp án ghi sẵn <tên>.want
     if [ -f "$t.want" ]; then cp "$t.want" "$out/$t.want"
     elif [ ! "$out/$t.want" -nt "$exe" ]; then (cd "$out" && LC_ALL=C.UTF-8 LANG=en_US.UTF-8 timeout 60 mono "$t.exe" 2>/dev/null; echo "#thoát $?") | tr -d '\r' > "$out/$t.want"; fi
-    (cd "$out" && VIGIL_ROOT=$root VIGIL_CLR=native timeout 60 "$run" "$exe" 2>"$out/$t.err"; echo "#thoát $?") | tr -d '\r' > "$out/$t.got"
+    (cd "$out" && env $in VIGIL_ROOT=$root VIGIL_CLR=native timeout 60 "$run" "$exe" 2>"$out/$t.err"; echo "#thoát $?") | tr -d '\r' > "$out/$t.got"
     if cmp -s "$out/$t.want" "$out/$t.got"; then ok=$((ok + 1)); else bad=$((bad + 1)); list="$list $t"; [ $v = 1 ] && { echo "== $t"; diff -a "$out/$t.want" "$out/$t.got" | head -${N:-12}; grep -a "vigil\|Unhandled\|^   at" "$out/$t.err" | head -${N:-12}; }; fi
 done
 echo "clr: đạt $ok, hỏng $bad$([ -n "$list" ] && echo ":$list")"

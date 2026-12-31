@@ -1,0 +1,12 @@
+400 {Width=4, Height=4} 400
+  FileOk filedialog.exe 1
+mới OK 1 filedialog.exe loại 2
+  FileOk filedialog.exe 1
+  FileOk filedialog.exe 1
+mới OK 1 filedialog.exe loại 2
+  FileOk filedialog.exe 1
+cũ OK 1 filedialog.exe loại 2
+  FileOk filedialog.exe 1
+  FileOk filedialog.exe 1
+cũ OK 1 filedialog.exe loại 2
+#thoát 0

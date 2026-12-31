@@ -284,6 +284,9 @@ static u64 sys_params(Cpu *c, bool wide) {
     case 0x0d: case 0x18: *o = 75; return 1;                                                  // khoảng cách biểu tượng
     case 0x2004: *o = 7; return 1;                                                            // số lần nháy nút trên thanh tác vụ
     case 0x2016: *o = 5; return 1;                                                            // giây hiện thông báo
+    case 0x6e: case 0x100e: *o = 1; return 1;                                                 // bảng IME, đổi màu khi rê
+    case 0x200a: *o = 2; return 1;                                                            // ClearType
+    case 0x1006: case 0x1012: case 0x1014: case 0x1016: case 0x1018: case 0x101a: case 0x103e: case 0x2002: *o = 0; return 1; // hiệu ứng mờ dần, bóng: không vẽ
     case 0x0a: *o = 31; return 1;                                                             // tốc độ lặp phím
     case 0x16: case 0x4a: case 0x100c: case 0x2010: *o = 1; return 1;                         // chờ lặp phím, làm mịn chữ
     case 0x32: case 0x34: case 0x3a: if (o[0] != (act == 0x32 ? 24u : 8u)) return 0; // FILTERKEYS, TOGGLEKEYS, STICKYKEYS
@@ -878,6 +881,7 @@ API(winmm_timeKillEvent) {
 
 // ==== hàm trả một hằng số ====
 static u64 r0(__attribute__((unused)) Cpu *c) { return 0; }
+static u64 r7(__attribute__((unused)) Cpu *c) { return 7; } // GetThemeAppProperties: cho phép giao diện mới ở viền, ô điều khiển và trang web, như mọi chương trình trên Windows 11. WinForms dựa vào đó để chọn hộp mở tệp kiểu mới
 static u64 r1(__attribute__((unused)) Cpu *c) { return 1; }
 static u64 r16(__attribute__((unused)) Cpu *c) { return 16; }
 static u64 r96(__attribute__((unused)) Cpu *c) { return 96; }
@@ -1380,7 +1384,7 @@ API(xinput9_1_0_XInputSetState) { return pad_rumble(c); }
     Z(dwmapi, DwmQueryThumbnailSourceSize, rfail) \
     Z(uxtheme, IsThemeActive, r0) Z(uxtheme, IsAppThemed, r0) Z(uxtheme, IsCompositionActive, r0) Z(uxtheme, SetWindowTheme, r0) Z(uxtheme, OpenThemeData, r0) Z(uxtheme, OpenThemeDataEx, r0) \
     Z(uxtheme, OpenThemeDataForDpi, r0) Z(uxtheme, CloseThemeData, r0) Z(uxtheme, GetWindowTheme, r0) Z(uxtheme, EnableThemeDialogTexture, r0) Z(uxtheme, DrawThemeParentBackground, r0) \
-    Z(uxtheme, SetWindowThemeAttribute, r0) Z(uxtheme, EnableTheming, r0) Z(uxtheme, GetThemeAppProperties, r0) Z(uxtheme, SetThemeAppProperties, r0) Z(uxtheme, BufferedPaintInit, r0) \
+    Z(uxtheme, SetWindowThemeAttribute, r0) Z(uxtheme, EnableTheming, r0) Z(uxtheme, GetThemeAppProperties, r7) Z(uxtheme, SetThemeAppProperties, r0) Z(uxtheme, BufferedPaintInit, r0) \
     Z(uxtheme, BufferedPaintUnInit, r0) Z(uxtheme, BeginBufferedPaint, r0) Z(uxtheme, EndBufferedPaint, r0) Z(uxtheme, IsThemePartDefined, r0) \
     Z(uxtheme, IsThemeBackgroundPartiallyTransparent, r0) Z(uxtheme, GetThemeSysColor, r0) Z(uxtheme, GetThemeSysSize, r0) Z(uxtheme, BufferedPaintSetAlpha, r0) \
     Z(uxtheme, BufferedPaintStopAllAnimations, r0) \

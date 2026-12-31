@@ -205,20 +205,32 @@ static void find_dirs(void) {
         char *s = strrchr(main_module->path, '\\'); char w[1024]; snprintf(w, sizeof w, "%.*s", s ? (int)(s - main_module->path) : 0, main_module->path);
         if (path_host(w, h, sizeof h)) snprintf(app_dir, sizeof app_dir, "%s", h);
     }
-    if (path_host("C:\\windows\\mono\\mono-2.0\\lib\\mono", h, sizeof h)) snprintf(mono_dir, sizeof mono_dir, "%s", h);
+    if (path_host("C:\\windows\\mono\\mono-2.0\\lib\\mono", h, sizeof h)) { char r[4096]; snprintf(mono_dir, sizeof mono_dir, "%.1023s", realpath(h, r) ? r : h); } // Image.path cũng là đường dẫn thật
 }
 const char *image_app_dir(void); const char *image_app_dir(void) { find_dirs(); return app_dir; }
 Image *image_peek(const char *path); Image *image_peek(const char *path) { // chỉ dò xem có dùng remoting không, không nạp
     const int fd = open(path, O_RDONLY | O_CLOEXEC); struct stat st; if (fd < 0) return NULL; if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0x200) { close(fd); return NULL; } void *m = mmap(NULL, (size_t)st.st_size + 64, PROT_READ, MAP_PRIVATE, fd, 0); close(fd); if (m == MAP_FAILED) return NULL;
     Image *im = calloc(1, sizeof *im); im->file = m; im->file_size = (size_t)st.st_size; if (image_parse(im, true) && im->name && *im->name) px_scan(im); munmap(m, (size_t)st.st_size + 64); free(im); return NULL;
 }
+// Bản Mono để kèm trong kho chung nhiều thư viện mà .NET Framework 4.8 không có. Chương trình mang theo bản nào thì phải dùng đúng bản đó, không lấy bản khác đời của Mono thế vào.
+static bool not_framework(const char *n) {
+    static const char *const pre[] = { "Mono.Cecil", "Microsoft.Build.Tasks.Core", "Microsoft.Build.Tasks.v12", "Microsoft.Build.Utilities.Core", "Microsoft.Build.Utilities.v12", "Microsoft.CodeAnalysis", "Microsoft.Win32.Registry", "Microsoft.Web.Infrastructure",
+        "Microsoft.Diagnostics.Tracing.TraceEvent", "System.Collections.Immutable", "System.Data.SqlClient", "System.Diagnostics.TraceEvent", "System.IO.FileSystem.AccessControl", "System.Json", "System.Memory", "System.Net.Http.Formatting", "System.Reactive", "System.Reflection.Metadata",
+        "System.Reflection.TypeExtensions", "System.Runtime.CompilerServices.Unsafe", "System.Security.AccessControl", "System.Security.Cryptography.ProtectedData", "System.Security.Principal.Windows", "System.ServiceProcess.ServiceController",
+        "System.Text.Encoding.CodePages", "System.Threading.AccessControl", "System.Threading.Tasks.Dataflow", "System.Threading.Tasks.Extensions", "System.Web.Http", "System.Web.Mvc", "System.Web.Razor", "System.Web.WebPages" };
+    for (size_t i = 0; i < sizeof pre / sizeof *pre; i++) { const size_t k = strlen(pre[i]); if (!strncasecmp(n, pre[i], k) && (!n[k] || n[k] == '.')) return true; }
+    return false;
+}
+static bool in_mono_dir(const Image *im) { const size_t k = strlen(mono_dir); return !im->from_bytes && k && !strncmp(im->path, mono_dir, k) && im->path[k] == '/'; }
 Image *image_by_name(const char *name, Image *asker) {
     char p[2048], file[600]; Image *im = NULL;
-    for (Image *i = clr_images; i; i = i->next) if (seen(i) && (!i->dyn || (asker && asker->dyn)) && !strcasecmp(i->name, name)) return i; // như .NET: assembly động chỉ tìm thấy từ assembly động
-    if (strlen(name) > 250 || strpbrk(name, "/\\")) return NULL;
     find_dirs();
+    const bool own = (!asker || !in_mono_dir(asker)) && not_framework(name); // thư viện của Mono thì vẫn gọi bản của Mono: hai bản cùng tên có thể cùng được nạp
+    Image *other = NULL; // assembly động chỉ tìm thấy từ assembly động, như .NET
+    for (Image *i = clr_images; i; i = i->next) if (seen(i) && (!i->dyn || (asker && asker->dyn)) && !strcasecmp(i->name, name)) { if (in_mono_dir(i) == !own || !not_framework(name)) return i; if (!other) other = i; }
+    if (strlen(name) > 250 || strpbrk(name, "/\\")) return NULL;
     snprintf(p, sizeof p, "%.1000s/gac/%s", mono_dir, name); struct stat st;
-    const bool gac = !stat(p, &st) || !strcasecmp(name, "mscorlib");
+    const bool gac = !own && (!stat(p, &st) || !strcasecmp(name, "mscorlib"));
     for (int pass = 0; pass < 2; pass++) {
         if ((pass == 0) == gac) {
             snprintf(file, sizeof file, "%s.dll", name);
@@ -239,7 +251,7 @@ Image *image_by_name(const char *name, Image *asker) {
             }
         }
     }
-    return NULL;
+    return other;
 }
 Image *image_asmref(Image *im, u32 row) {
     if (row - 1 >= im->t[T_ASMREF].rows) return NULL;

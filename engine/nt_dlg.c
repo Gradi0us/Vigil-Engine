@@ -430,6 +430,7 @@ API(comctl32_TaskDialogIndirect) { // (*TASKDIALOGCONFIG xếp khít, *nút, *ra
 static __thread u32 dlg_error;
 typedef struct {
     u16 dir[1024]; u16 **pattern, **label; int filters; bool save, folder_only; u32 flags; u16 *def_ext; u16 out[1024]; u64 font;
+    u8 *ofn; bool wide, given; u32 err, child; u64 hook; // OPENFILENAME của chương trình; hàm móc của nó và cửa sổ con mà hàm ấy nhận
 } FileBox;
 enum { ID_LIST = 1120, ID_NAME = 1148, ID_TYPE = 1136, ID_PATH = 1091, ID_UP = 1040 };
 static void w_cat(u16 *d, int cap, const u16 *s) { int n = (int)wlen(d); while (*s && n < cap - 1) d[n++] = *s++; d[n] = 0; }
@@ -495,11 +496,40 @@ static bool file_take(u32 h, FileBox *f, bool navigate) { // nút Mở hoặc L�
     kcall("GetFullPathNameW", 4, (u64)path, (u64)1024, (u64)f->out, (u64)0);
     return true;
 }
+static bool file_give(u32 h, FileBox *f) { // ghi kết quả vào OPENFILENAME
+    u8 *p = f->ofn; const bool wide = f->wide; u64 file, title; memcpy(&file, p + 48, 8); memcpy(&title, p + 64, 8);
+    const i64 pick = item(h, ID_TYPE) ? (i32)send(item(h, ID_TYPE), 0x147, 0, 0) : 0;
+    const u32 cap = r32(p + 56), index = pick >= 0 ? (u32)pick + 1 : 0; const u16 *last = f->out, *dot = NULL;
+    for (const u16 *s = f->out; *s; s++) if (*s == '\\') last = s + 1, dot = NULL; else if (*s == '.') dot = s + 1;
+    char *a = w2adup(f->out); const size_t need = wide ? wlen(f->out) + 1 : strlen(a) + 1;
+    free(a);
+    if (need > cap) { f->err = 0x3003; return false; } // FNERR_BUFFERTOOSMALL
+    text_give(f->out, file, (int)cap, wide); if (cap > need) { if (wide) ((u16 *)file)[need] = 0; else ((char *)file)[need] = 0; }
+    text_give(last, title, (int)r32(p + 72), wide); memcpy(p + 44, &index, 4);
+    u16 z[1024]; size_t lo = (size_t)(last - f->out), ex = dot ? (size_t)(dot - f->out) : 0;
+    if (!wide) { memcpy(z, f->out, sizeof(z)); z[lo] = 0; const size_t q = w2a(z, -1, NULL, 0); if (ex) { memcpy(z, f->out, sizeof(z)); z[ex] = 0; ex = w2a(z, -1, NULL, 0); } lo = q; }
+    const u16 off[2] = { (u16)lo, (u16)ex }; memcpy(p + 100, off, 4);
+    return true;
+}
+static u64 file_tell(u32 h, FileBox *f, i32 code) { // báo cho hàm móc của chương trình bằng WM_NOTIFY; khác 0: chương trình không nhận
+    if (!f->hook) return 0;
+    struct { u64 from, id; i32 code; u32 pad; u8 *ofn; u64 file; } n = { h, 0, code, 0, f->ofn, 0 };
+    u64 *res = dlg_slot(f->child, 0); if (res) *res = 0;
+    const u64 r = gcall(f->hook, 4, (u64)f->child, (u64)WM_NOTIFY, (u64)0, (u64)&n);
+    res = dlg_slot(f->child, 0);
+    return r && res ? *res : 0;
+}
+static void file_done(u32 h, FileBox *f) { // đã chọn xong một tệp
+    file_tell(h, f, -602);                                     // CDN_SELCHANGE: chương trình có thể thay vùng đệm to hơn
+    f->given = file_give(h, f);
+    if (f->given && file_tell(h, f, -606)) { f->given = false; return; } // CDN_FILEOK bị từ chối: hộp vẫn mở
+    if (win_get(h)) dlg_end(h, 1);
+}
 static u64 file_proc(u32 h, u32 msg, u64 wp, u64 lp) {
     Dlg *d = dlg_of(h); FileBox *f = d ? d->data : NULL; (void)lp;
     if (!f || msg != WM_COMMAND) return 0;
     const u32 id = wp & 0xffff, code = (u32)(wp >> 16);
-    if (id == 1) { if (file_take(h, f, false)) dlg_end(h, 1); }
+    if (id == 1) { if (file_take(h, f, false)) file_done(h, f); }
     else if (id == 2) dlg_end(h, 0);
     else if (id == ID_UP) {
         path_up(f->dir);
@@ -516,7 +546,7 @@ static u64 file_proc(u32 h, u32 msg, u64 wp, u64 lp) {
         if (s[0] && (s[0]!='[' || !f->save))
             gui_send(item(h,ID_NAME),WM_SETTEXT,0,(u64)s,true);
     }
-    else if (id == ID_LIST && code == 2) { if (file_take(h, f, true)) dlg_end(h, 1); }
+    else if (id == ID_LIST && code == 2) { if (file_take(h, f, true)) file_done(h, f); }
     return 1;
 }
 static u64 file_name_dialog(u8 *p, bool wide, bool save, bool folders) { // OPENFILENAME
@@ -531,7 +561,9 @@ static u64 file_name_dialog(u8 *p, bool wide, bool save, bool folders) { // OPEN
         lab[n] = text_arg(s, wide); s += wide ? (wlen((u16 *)s) + 1) * 2 : strlen((char *)s) + 1;
         pat[n++] = text_arg(s, wide); s += wide ? (wlen((u16 *)s) + 1) * 2 : strlen((char *)s) + 1;
     }
-    f->pattern = pat; f->label = lab; f->filters = n; f->save = save; f->folder_only = folders; f->flags = r32(p + 96); f->def_ext = text_arg(v[5], wide); f->font = font_px(u"Segoe UI", -12, 400);
+    f->pattern = pat; f->label = lab; f->filters = n; f->save = save; f->folder_only = folders; f->flags = r32(p + 96); f->ofn = p; f->wide = wide;
+    if ((f->flags & 0x80020) == 0x80020 && !wow_on) f->hook = FIELD(120); // OFN_EXPLORER | OFN_ENABLEHOOK. Chương trình 32 bit: chưa gọi được
+    f->def_ext = text_arg(v[5], wide); f->font = font_px(u"Segoe UI", -12, 400);
     if (dir && *dir) kcall("GetFullPathNameW", 4, (u64)dir, (u64)1024, (u64)f->dir, (u64)0);
     if (!f->dir[0] || file_attr(f->dir) == ~0u) kcall("GetCurrentDirectoryW", 2, (u64)1024, (u64)f->dir);
     const u16 *base = file ? file : u"";
@@ -552,28 +584,19 @@ static u64 file_name_dialog(u8 *p, bool wide, bool save, bool folders) { // OPEN
         if (type) send(type, 0x14e, r32(p + 44) ? r32(p + 44) - 1 : 0, 0);
         Dlg *d = dlg_of(h); if (d) d->focus = name, d->def_id = 1;
         files_fill(h, f);
-        const u32 kept = type; r = 0;
-        i64 pick = 0;
+        r = 0;
+        if (f->hook) { // hàm móc nhận một hộp thoại con (ở đây không có gì để vẽ), hộp chính là cửa sổ cha của nó
+            f->child = own_control(h, "#32770", NULL, 0, 0, (Rect){ 0, 0, 0, 0 }, 0, f->font);
+            if (f->child) { show_window(f->child, 0); gcall(f->hook, 4, (u64)f->child, (u64)WM_INITDIALOG, (u64)0, (u64)p); file_tell(h, f, -601); } else f->hook = 0;
+        }
         { gui_lock(); Win *o = win_get(v[0]); const u32 owner = o ? root_of(o)->h : 0; const bool was = o && !(root_of(o)->style & WS_DISABLED); gui_unlock(); // như own_run, nhưng đọc loại tệp trước khi huỷ
           if (was) enable_window(owner, false);
-          r = dlg_run(h, owner, false); pick = win_get(kept) ? (i32)send(kept, 0x147, 0, 0) : 0;
+          r = win_get(h) ? dlg_run(h, owner, false) : 0;
           if (was && win_get(owner)) enable_window(owner, true);
           if (win_get(h)) destroy_window(h);
           if (was && win_get(owner)) activate(owner, false); }
-        if (r == 1) {
-            const u32 cap = r32(p + 56), index = pick >= 0 ? (u32)pick + 1 : 0; const u16 *last = f->out, *dot = NULL;
-            for (const u16 *s = f->out; *s; s++) if (*s == '\\') last = s + 1, dot = NULL; else if (*s == '.') dot = s + 1;
-            char *a = w2adup(f->out); const size_t need = wide ? wlen(f->out) + 1 : strlen(a) + 1;
-            if (need > cap) err = 0x3003, r = 0; // FNERR_BUFFERTOOSMALL
-            else {
-                text_give(f->out, v[2], (int)cap, wide); if (cap > need) { if (wide) ((u16 *)v[2])[need] = 0; else ((char *)v[2])[need] = 0; }
-                text_give(last, v[6], (int)r32(p + 72), wide); memcpy(p + 44, &index, 4);
-                u16 z[1024]; size_t lo = (size_t)(last - f->out), ex = dot ? (size_t)(dot - f->out) : 0;
-                if (!wide) { memcpy(z, f->out, sizeof(z)); z[lo] = 0; const size_t q = w2a(z, -1, NULL, 0); if (ex) { memcpy(z, f->out, sizeof(z)); z[ex] = 0; ex = w2a(z, -1, NULL, 0); } lo = q; }
-                const u16 off[2] = { (u16)lo, (u16)ex }; memcpy(p + 100, off, 4);
-            }
-            free(a);
-        }
+        if (r == 1 && !f->given) r = 0;
+        err = f->err;
     }
 #undef FIELD
     for (int i = 0; i < n; i++) free(pat[i]), free(lab[i]);
