@@ -212,6 +212,35 @@ IC(mm_view) { // handle, offset, ref size, access, out view, out base
 IC(mm_unmap) { View *v = A(View *, 0); const bool ok = (u32)K32(UnmapViewOfFile, v->at) != 0; free(v); RET(i32, ok); } IC(mm_flush) { View *v = A(View *, 0); if (v) K32(FlushViewOfFile, v->at, 0); } IC(mm_close) { K32(CloseHandle, A(u64, 0)); } IC(mm_inherit) { K32(SetHandleInformation, A(u64, 0), 1, A(u32, 1) & 1); }
 
 #define NM(n) "Microsoft.Win32.NativeMethods::" n
+// ---- PerformanceCounter: chỉ các bộ đếm hay dùng, giá trị lấy từ kernel32 và psapi ----
+typedef struct { u8 kind; u32 pid, ctype; } Perf;
+enum { PC_TOTAL = 1, PC_AVAIL, PC_AVAIL_KB, PC_AVAIL_MB, PC_CPU, PC_PCPU, PC_PRIVATE, PC_WORKSET, PC_THREADS, PC_WORKITEMS, PC_HANDLES, PC_POOL };
+extern i64 tp_done_count(void), tp_threads(void);
+IC(pc_get) {
+    static const struct { const char *cat, *name; u8 k; u32 ty; } T[] = { { "Mono Memory", "Total Physical Memory", PC_TOTAL, 0x10100 }, { "Mono Memory", "Available Physical Memory", PC_AVAIL, 0x10100 }, { "Memory", "Available Bytes", PC_AVAIL, 0x10100 }, { "Memory", "Available KBytes", PC_AVAIL_KB, 0x10100 }, { "Memory", "Available MBytes", PC_AVAIL_MB, 0x10100 },
+        { "Processor", "% Processor Time", PC_CPU, 0x21510500 }, { "Processor Information", "% Processor Time", PC_CPU, 0x21510500 }, { "Process", "% Processor Time", PC_PCPU, 0x20510500 }, { "Process", "Private Bytes", PC_PRIVATE, 0x10100 }, { "Process", "Working Set", PC_WORKSET, 0x10100 }, { "Process", "Working Set - Private", PC_WORKSET, 0x10100 }, { "Process", "Thread Count", PC_THREADS, 0x10000 }, { "Process", "Handle Count", PC_HANDLES, 0x10000 }, { "Mono Threadpool", "Work Items Added", PC_WORKITEMS, 0x10100 }, { "Mono Threadpool", "# of Threads", PC_POOL, 0x10000 } };
+    char w[3][128]; for (int k = 0; k < 3; k++) { const u16 *p = A(u16 *, 2 * k); w2a(p ? p : u"", p ? A(i32, 2 * k + 1) : 0, w[k], sizeof w[k]); }
+    *A(u8 *, 7) = 0; for (size_t i = 0; i < sizeof T / sizeof *T; i++) if (!strcasecmp(T[i].cat, w[0]) && !strcasecmp(T[i].name, w[1])) {
+        Perf *p = calloc(1, sizeof *p); p->kind = T[i].k; p->ctype = T[i].ty; *A(u32 *, 6) = T[i].ty; if (p->kind == PC_CPU && strcmp(w[2], "_Total") && w[2][0]) { free(p); break; }
+        if (p->kind >= PC_PCPU && p->kind != PC_WORKITEMS && p->kind != PC_POOL) { u64 h = K32(GetCurrentProcess); u16 b[600]; u32 n = 600; char e[600] = ""; K32(QueryFullProcessImageNameW, h, 0, (u64)b, (u64)&n); w2a(b, (i32)n, e, sizeof e); char *q = strrchr(e, '\\'); q = q ? q + 1 : e; char *d = strrchr(q, '.'); if (d) *d = 0; if (strcasecmp(q, w[2])) { free(p); clr_unsupported("PerformanceCounter cho tiến trình khác (%s)", w[2]); } }
+        RET(Perf *, p); return; }
+    clr_unsupported("PerformanceCounter %s / %s / %s", w[0], w[1], w[2]);
+}
+IC(pc_sample) {
+    Perf *p = A(Perf *, 0); i64 *o = A(i64 *, 2); memset(o, 0, 64); u64 ft, qpc, qf; K32(GetSystemTimeAsFileTime, (u64)&ft); K32(QueryPerformanceCounter, (u64)&qpc); K32(QueryPerformanceFrequency, (u64)&qf); const u64 me = ~0ull; i64 v = 0;
+    switch (p->kind) {
+    case PC_TOTAL: case PC_AVAIL: case PC_AVAIL_KB: case PC_AVAIL_MB: { u64 m[8] = { 64 }; K32(GlobalMemoryStatusEx, (u64)m); v = (i64)(p->kind == PC_TOTAL ? m[1] : p->kind == PC_AVAIL ? m[2] : p->kind == PC_AVAIL_KB ? m[2] >> 10 : m[2] >> 20); break; }
+    case PC_CPU: { u64 id = 0, kn, us; K32(GetSystemTimes, (u64)&id, (u64)&kn, (u64)&us); v = (i64)(id / (u64)sysconf(_SC_NPROCESSORS_ONLN)); break; }
+    case PC_PCPU: { u64 c0, x, kn = 0, us = 0; K32(GetProcessTimes, me, (u64)&c0, (u64)&x, (u64)&kn, (u64)&us); v = (i64)(kn + us); break; }
+    case PC_PRIVATE: case PC_WORKSET: { u64 m[10] = { 80 }; WIN("psapi", GetProcessMemoryInfo, me, (u64)m, 80); v = (i64)(p->kind == PC_WORKSET ? m[2] : m[9]); break; }
+    case PC_THREADS: { pthread_mutex_lock(&threads_lock); for (ClrThread *q = clr_threads; q; q = q->next) v++; pthread_mutex_unlock(&threads_lock); break; }
+    case PC_HANDLES: { u32 n = 0; K32(GetProcessHandleCount, me, (u64)&n); v = n; break; }
+    case PC_WORKITEMS: v = tp_done_count(); break; case PC_POOL: v = tp_threads(); break;
+    }
+    o[0] = v; o[2] = (i64)qf; o[3] = (i64)qf; o[4] = (i64)ft; o[5] = (i64)ft; o[6] = (i64)ft; *(u32 *)(o + 7) = p->ctype; RET(i32, 1);
+}
+IC(pc_free) { free(A(Perf *, 0)); }
+IC(pc_update) { (void)A(Perf *, 0); clr_unsupported("ghi vào PerformanceCounter"); }
 #define PR(n) "System.Diagnostics.Process::" n
 #define SO(n) "System.Net.Sockets.Socket::" n
 #define MM(n) "System.IO.MemoryMappedFiles.MemoryMapImpl::" n
@@ -219,7 +248,7 @@ IC(kp_yes) { RET(i32, 1); } // tệp khoá nằm trong hồ sơ người dùng: 
 const IcEnt ic_sys[] = {
 #define KP(n) "Mono.Security.Cryptography.KeyPairPersistence::" n
     { KP("_CanSecure"), kp_yes }, { KP("_ProtectUser"), kp_yes }, { KP("_ProtectMachine"), kp_yes }, { KP("_IsUserProtected"), kp_yes }, { KP("_IsMachineProtected"), kp_yes },
-    { "System.Diagnostics.Stopwatch::GetTimestamp", sw_now }, { NM("GetCurrentProcess"), pr_cur }, { NM("GetExitCodeProcess"), pr_exit }, { NM("GetProcessIdFromHandle"), pr_idof }, { NM("TerminateProcess"), pr_kill }, { NM("WaitForInputIdle"), pr_idle }, { NM("GetProcessWorkingSetSize"), pr_getws }, { NM("SetProcessWorkingSetSize"), pr_setws }, { NM("GetProcessTimes"), pr_times }, { NM("GetCurrentProcessId"), pr_pid }, { NM("GetPriorityClass"), pr_getpc }, { NM("SetPriorityClass"), pr_setpc }, { NM("CloseProcess"), pr_close },
+    { "System.Diagnostics.Stopwatch::GetTimestamp", sw_now }, { "System.Diagnostics.PerformanceCounter::GetImpl_icall", pc_get }, { "System.Diagnostics.PerformanceCounter::GetSample", pc_sample }, { "System.Diagnostics.PerformanceCounter::FreeData", pc_free }, { "System.Diagnostics.PerformanceCounter::UpdateValue", pc_update }, { NM("GetCurrentProcess"), pr_cur }, { NM("GetExitCodeProcess"), pr_exit }, { NM("GetProcessIdFromHandle"), pr_idof }, { NM("TerminateProcess"), pr_kill }, { NM("WaitForInputIdle"), pr_idle }, { NM("GetProcessWorkingSetSize"), pr_getws }, { NM("SetProcessWorkingSetSize"), pr_setws }, { NM("GetProcessTimes"), pr_times }, { NM("GetCurrentProcessId"), pr_pid }, { NM("GetPriorityClass"), pr_getpc }, { NM("SetPriorityClass"), pr_setpc }, { NM("CloseProcess"), pr_close },
     { PR("MainWindowHandle_icall"), pr_window }, { PR("GetModules_icall"), pr_mods }, { PR("GetProcessData"), pr_data }, { PR("ProcessName_icall"), pr_name }, { PR("GetProcess_internal"), pr_open }, { PR("GetProcesses_internal"), pr_all }, { PR("ShellExecuteEx_internal"), pr_shell }, { PR("CreateProcess_internal"), pr_create },
     { "System.Diagnostics.DefaultTraceListener::WriteWindowsDebugString", dbg_out }, { "System.Diagnostics.FileVersionInfo::GetVersionInfo_icall", fv_get }, { "System.IO.FileSystemWatcher::InternalSupportsFSW", sys_one }, { "System.Configuration.DefaultConfig::get_bundled_machine_config", sys_null }, { "System.Configuration.DefaultConfig::get_machine_config_path", sys_cfg }, { "System.Configuration.InternalConfigurationHost::get_bundled_machine_config", sys_null }, { "System.Configuration.InternalConfigurationHost::get_bundled_app_config", sys_null },
     { "System.Threading.Semaphore::CreateSemaphore_icall", se_create }, { "System.Threading.Semaphore::OpenSemaphore_icall", se_open }, { "System.Threading.Semaphore::ReleaseSemaphore_internal", se_release },

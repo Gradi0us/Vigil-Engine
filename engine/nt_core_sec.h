@@ -16,7 +16,7 @@ static void sid_text(const void *sid, char *o, size_t cap) {
 static const struct { const char *sid, *two; int known; const char *name, *domain; int use; } sid_names[] = {
     { "S-1-0-0", "", 0, "NULL SID", "", 5 }, { "S-1-1-0", "WD", 1, "Everyone", "", 5 }, { "S-1-2-0", "", 2, "LOCAL", "", 5 }, { "S-1-3-0", "CO", 3, "CREATOR OWNER", "", 5 }, { "S-1-3-1", "CG", 4, "CREATOR GROUP", "", 5 }, { "S-1-3-4", "OW", 71, "OWNER RIGHTS", "", 5 },
     { "S-1-5", "", 7, "NT Pseudo Domain", "", 3 }, { "S-1-5-1", "", 8, "DIALUP", "NT AUTHORITY", 5 }, { "S-1-5-2", "NU", 9, "NETWORK", "NT AUTHORITY", 5 }, { "S-1-5-3", "", 10, "BATCH", "NT AUTHORITY", 5 }, { "S-1-5-4", "IU", 11, "INTERACTIVE", "NT AUTHORITY", 5 }, { "S-1-5-6", "SU", 12, "SERVICE", "NT AUTHORITY", 5 },
-    { "S-1-5-7", "AN", 13, "ANONYMOUS LOGON", "NT AUTHORITY", 5 }, { "S-1-5-10", "PS", 16, "SELF", "NT AUTHORITY", 5 }, { "S-1-5-11", "AU", 17, "Authenticated Users", "NT AUTHORITY", 5 }, { "S-1-5-12", "RC", 18, "RESTRICTED", "NT AUTHORITY", 5 },
+    { "S-1-5-7", "AN", 13, "ANONYMOUS LOGON", "NT AUTHORITY", 5 }, { "S-1-5-10", "PS", 16, "SELF", "NT AUTHORITY", 5 }, { "S-1-5-11", "AU", 17, "Authenticated Users", "NT AUTHORITY", 5 }, { "S-1-5-12", "RC", 18, "RESTRICTED", "NT AUTHORITY", 5 }, { "S-1-5-15", "", 24, "This Organization", "NT AUTHORITY", 5 },
     { "S-1-5-18", "SY", 22, "SYSTEM", "NT AUTHORITY", 5 }, { "S-1-5-19", "LS", 23, "LOCAL SERVICE", "NT AUTHORITY", 5 }, { "S-1-5-20", "NS", 24, "NETWORK SERVICE", "NT AUTHORITY", 5 }, { "S-1-5-32", "", 25, "BUILTIN", "BUILTIN", 3 },
     { "S-1-5-32-544", "BA", 26, "Administrators", "BUILTIN", 4 }, { "S-1-5-32-545", "BU", 27, "Users", "BUILTIN", 4 }, { "S-1-5-32-546", "BG", 28, "Guests", "BUILTIN", 4 }, { "S-1-5-32-547", "PU", 29, "Power Users", "BUILTIN", 4 }, { "S-1-5-32-555", "RD", 39, "Remote Desktop Users", "BUILTIN", 4 },
     { "S-1-16-0", "", 65, "Untrusted Mandatory Level", "Mandatory Label", 10 }, { "S-1-16-4096", "LW", 66, "Low Mandatory Level", "Mandatory Label", 10 }, { "S-1-16-8192", "ME", 67, "Medium Mandatory Level", "Mandatory Label", 10 }, { "S-1-16-12288", "HI", 68, "High Mandatory Level", "Mandatory Label", 10 }, { "S-1-16-16384", "SI", 69, "System Mandatory Level", "Mandatory Label", 10 },
@@ -478,8 +478,8 @@ AW(InitiateShutdown) { (void)w; (void)c; return 1314; }
 AW(AbortSystemShutdown) { (void)w; return fail(c, 1116); }
 AW(GetCurrentHwProfile) { u8 *o = P(u8, 0); static const char g[] = "{846ee340-7039-11de-9d20-806e6f6e6963}", n[] = "Undocked Profile"; if (!o) return fail(c, E_PARAM); memset(o, 0, w ? 244 : 124); *(u32 *)o = 1; if (w) { a2w(g, -1, (u16 *)(o + 4), 39); a2w(n, -1, (u16 *)(o + 82), 80); } else { memcpy(o + 4, g, 39); memcpy(o + 43, n, sizeof n); } return 1; }
 F(LsaNtStatusToWinError) { return nt_to_win(U32(0)); }
-F(LsaOpenPolicy) { if (P(u64, 3)) *P(u64, 3) = 0; return 0xC0000022u; }
-F(LsaClose) { return NTS_HANDLE; }
+F(LsaOpenPolicy) { if (!P(u64, 3)) return 0xC000000Du; *P(u64, 3) = 0x4c534101; return 0; } // máy cục bộ; từng hàm ghi vẫn tự từ chối
+F(LsaClose) { return arg(c, 0) == 0x4c534101 ? 0 : NTS_HANDLE; }
 F(LsaFreeMemory) { heap_free(&proc_heap, P(void, 0)); return 0; }
 F(IsTextUnicode) { // chỉ xét dấu BOM, độ dài và tỉ lệ byte 0
     const u8 *b = P(u8, 0); i32 n = I32(1), *t = P(i32, 2); u32 want = t ? (u32)*t : 0xffff, r = 0, z = 0; if (n < 2) return 0; if (b[0] == 0xff && b[1] == 0xfe) r |= 8; if (b[0] == 0xfe && b[1] == 0xff) r |= 0x80; if (n & 1) r |= 0x200;

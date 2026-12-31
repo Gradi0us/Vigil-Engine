@@ -388,6 +388,7 @@ static u32 ist(Object *in) { return FLD(in, off_state, u32); }
 IC(th_construct) { Object *volatile th = A(Object *, 0); Object *i = ithread_new(t); FLD(th, off_internal, Object *) = i; }
 IC(th_current) { Object **p = A(Object **, 0); *p = t->thread_obj; }
 IC(th_start) {
+    { Object *in0 = FLD(A(Object *, 0), off_internal, Object *); if (in0 && FLD(in0, off_apart, u8) == 2) FLD(in0, off_apart, u8) = 1; }
     Object *th = A(Object *, 0), *d = A(Object *, 1); if (!FLD(th, off_internal, Object *)) { Object *i = ithread_new(t); FLD(th, off_internal, Object *) = i; }
     Object *in = FLD(th, off_internal, Object *); if (!(ist(in) & TS_UNSTARTED)) clr_throw_new(t, "System.Threading", "ThreadStateException", "Thread is running or terminated; it cannot restart.");
     Start *s = calloc(1, sizeof *s); Array *k = arr_new(t, K.a_object, 4); Object *arg = FLD(th, fld_off(K.thread, "m_ThreadStartArg"), Object *); ARR(k, Object *)[3] = arg; s->arg = arg; ARR(k, Object *)[0] = th; ARR(k, Object *)[1] = in; ARR(k, Object *)[2] = d;
@@ -413,7 +414,7 @@ IC(th_interrupt) { Object *in = FLD(A(Object *, 0), off_internal, Object *); Clr
 IC(th_yield) { RET(i32, sched_yield() == 0); }
 
 IC(th_getname) { Object *in = A(Object *, 0); const u16 *p = FLD(in, fld_off(K.ithread, "name_chars"), u16 *); RET(String *, p ? str_u16(t, p, FLD(in, fld_off(K.ithread, "name_length"), i32)) : NULL); }
-IC(th_setname) { Object *in = A(Object *, 0); if (FLD(in, fld_off(K.ithread, "name_chars"), u16 *) && !FLD(in, off_pool, u8)) clr_throw_new(t, "System", "InvalidOperationException", "This property has already been set and cannot be modified."); const u16 *p = A(u16 *, 1); const i32 n = A(i32, 2); u16 *c = NULL; if (p) { c = malloc(2 * (size_t)n + 2); memcpy(c, p, 2 * (size_t)n); c[n] = 0; } free(FLD(in, fld_off(K.ithread, "name_chars"), u16 *)); FLD(in, fld_off(K.ithread, "name_chars"), u16 *) = c; FLD(in, fld_off(K.ithread, "name_length"), i32) = n; }
+IC(th_setname) { Object *in = A(Object *, 0); if (FLD(in, fld_off(K.ithread, "name_chars"), u16 *)) clr_throw_new(t, "System", "InvalidOperationException", "This property has already been set and cannot be modified."); const u16 *p = A(u16 *, 1); const i32 n = A(i32, 2); u16 *c = NULL; if (p) { c = malloc(2 * (size_t)n + 2); memcpy(c, p, 2 * (size_t)n); c[n] = 0; } free(FLD(in, fld_off(K.ithread, "name_chars"), u16 *)); FLD(in, fld_off(K.ithread, "name_chars"), u16 *) = c; FLD(in, fld_off(K.ithread, "name_length"), i32) = n; }
 IC(th_getstate) { RET(u32, ist(A(Object *, 0))); }
 static void bg_change(Object *in, u32 was) { const u32 now = ist(in); if (((was ^ now) & TS_BACKGROUND) && !(now & (TS_UNSTARTED | TS_STOPPED))) { ClrThread *x = FLD(in, off_ithread, ClrThread *); if (x && !x->main) { atomic_fetch_add(&foreground, now & TS_BACKGROUND ? -1 : 1); pthread_cond_broadcast(&join_cv); } } }
 IC(th_setstate) { Object *in = A(Object *, 0); pthread_mutex_lock(&join_lock); const u32 w = ist(in); FLD(in, off_state, u32) |= A(u32, 1); bg_change(in, w); pthread_mutex_unlock(&join_lock); }
@@ -472,7 +473,7 @@ IC(th_resume) {
 }
 
 // ---- bể luồng ----
-static pthread_mutex_t tp_m = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t tp_cv = PTHREAD_COND_INITIALIZER; static i32 tp_want, tp_idle, tp_n, tp_min, tp_max = 32767, tp_iomin, tp_iomax = 1000; static bool tp_gate; static u64 tp_progress;
+static pthread_mutex_t tp_m = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t tp_cv = PTHREAD_COND_INITIALIZER; static i64 tp_total; static i32 tp_want, tp_idle, tp_n, tp_min, tp_max = 32767, tp_iomin, tp_iomax = 1000; static bool tp_gate; static u64 tp_progress;
 typedef struct TpJob { struct TpJob *next; void (*fn)(ClrThread *, void *); void *arg; } TpJob; static TpJob *tp_jobs, **tp_tail = &tp_jobs;
 static void tp_work(void *x) {
     (void)x; ClrThread *t = clr_attach(&self->cpu); t->pool = true; FLD(t->internal, off_pool, u8) = 1; FLD(t->internal, off_state, u32) = TS_BACKGROUND; FLD(t->internal, off_apart, u8) = 1;
@@ -483,7 +484,7 @@ static void tp_work(void *x) {
         TpJob *j = tp_jobs; if (j) { if (!(tp_jobs = j->next)) tp_tail = &tp_jobs; } else tp_want--;
         tp_progress++; pthread_mutex_unlock(&tp_m); gc_enter(t);
         if (j) { j->fn(t, j->arg); free(j); } else { u64 v = 0; Object *e = clr_invoke_catch(t, cb, NULL, &v); if (e && !tp_quiet(e)) clr_unhandled(t, e); }
-        FLD(t->internal, off_state, u32) = TS_BACKGROUND;
+        FLD(t->internal, off_state, u32) = TS_BACKGROUND; { static u32 on, ol; if (!on) { on = fld_off(K.ithread, "name_chars"); ol = fld_off(K.ithread, "name_length"); } u16 *q = FLD(t->internal, on, u16 *); if (q) { free(q); FLD(t->internal, on, u16 *) = NULL; FLD(t->internal, ol, i32) = 0; } } // tên chỉ giữ trong một việc
         gc_leave(t); pthread_mutex_lock(&tp_m);
     }
     tp_n--; pthread_mutex_unlock(&tp_m); gc_enter(t); thread_free_(t);
@@ -503,10 +504,14 @@ IC(tp_request) { if (t->dom) { tp_run(tp_dom_job, t->dom); RET(i32, 1); return; 
 IC(tp_getmin) { *A(i32 *, 0) = tp_min; *A(i32 *, 1) = tp_iomin; } IC(tp_getmax) { *A(i32 *, 0) = tp_max; *A(i32 *, 1) = tp_iomax; }
 IC(tp_setmin) { const i32 w = A(i32, 0), i = A(i32, 1); if (w <= 0 || w > tp_max || i <= 0 || i > tp_iomax) { RET(i32, 0); return; } tp_min = w; tp_iomin = i; RET(i32, 1); }
 IC(tp_setmax) { const i32 w = A(i32, 0), i = A(i32, 1); const i32 nc = (i32)sysconf(_SC_NPROCESSORS_ONLN); if (w < tp_min || w < nc || i < tp_iomin || i < nc) { RET(i32, 0); return; } tp_max = w > 32767 ? 32767 : w; tp_iomax = i > 32767 ? 32767 : i; RET(i32, 1); }
+IC(tp_queued) { __atomic_add_fetch(&tp_total, 1, __ATOMIC_RELAXED); }
+i64 tp_threads(void) { return tp_n; }
+i64 tp_done_count(void) { return tp_total; }
 IC(tp_avail) { *A(i32 *, 0) = tp_max - (tp_n - tp_idle); *A(i32 *, 1) = tp_iomax; }
 
 // ---- chờ, sự kiện, mutex: qua kernel32 của engine ----
-IC(wh_wait) {
+IC(wh_wait) { if (wake(t)) interrupted(t);
+   
     const u64 h = A(u64, 0); const i32 n = A(i32, 1), all = A(i32, 2), ms = A(i32, 3); if (all) for (i32 i = 0; i < n; i++) for (i32 k = 0; k < i; k++) if (((u64 *)h)[i] == ((u64 *)h)[k]) clr_throw_new(t, "System", "DuplicateWaitObjectException", "Duplicate objects in argument."); struct timespec until, now; if (ms > 0) deadline(&until, ms); u32 v; i64 left = ms;
     while ((v = (u32)WIN("kernel32", WaitForMultipleObjectsEx, (u64)n, h, (u64)all, (u32)left, 1)) == 0xc0) { if (wake(t)) interrupted(t); if (ms > 0) { clock_gettime(CLOCK_MONOTONIC, &now); left = (until.tv_sec - now.tv_sec) * 1000 + (until.tv_nsec - now.tv_nsec) / 1000000; if (left < 0) left = 0; } }
     i32 o; if (v == 0x102) o = 0x102; else if (v >= 0x80 && v < 0x80u + (u32)n) o = (i32)v; else if (v == 0xc0) o = 0xc0; else if (v == 0xffffffff) { if (t->last_err == 6) clr_throw_new(t, "System", "ObjectDisposedException", "Safe handle has been closed"); o = -1; } else o = (i32)v;
@@ -661,7 +666,7 @@ const IcEnt ic_core[] = {
     { TH("ConstructInternalThread"), th_construct }, { TH("GetCurrentThread_icall"), th_current }, { TH("Thread_internal"), th_start }, { TH("JoinInternal"), th_join }, { TH("SleepInternal"), th_sleep }, { TH("YieldInternal"), th_yield }, { TH("InterruptInternal"), th_interrupt }, { TH("GetName_internal"), th_getname }, { TH("SetName_icall"), th_setname }, { TH("GetState"), th_getstate }, { TH("SetState"), th_setstate }, { TH("ClrState"), th_clrstate }, { TH("GetPriorityNative"), th_getprio }, { TH("SetPriorityNative"), th_setprio },
     { TH("ByteArrayToRootDomain"), th_same }, { TH("ByteArrayToCurrentDomain"), th_same }, { TH("SystemMaxStackStize"), th_maxstack }, { TH("SpinWait_nop"), ic_nop }, { TH("Abort_internal"), th_abort }, { TH("ResetAbortNative"), th_reset }, { TH("GetAbortExceptionState"), th_abstate }, { TH("SuspendInternal"), th_susp }, { TH("ResumeInternal"), th_resume }, { "System.Threading.InternalThread::Thread_free_internal", ic_nop },
 #define TP(n) "System.Threading.ThreadPool::" n
-    { TP("RequestWorkerThread"), tp_request }, { TP("SetMinThreadsNative"), tp_setmin }, { TP("SetMaxThreadsNative"), tp_setmax }, { TP("GetMinThreadsNative"), tp_getmin }, { TP("GetMaxThreadsNative"), tp_getmax }, { TP("GetAvailableThreadsNative"), tp_avail }, { TP("NotifyWorkItemComplete"), ic_true }, { TP("ReportThreadStatus"), ic_nop }, { TP("NotifyWorkItemProgressNative"), ic_nop }, { TP("NotifyWorkItemQueued"), ic_nop }, { TP("InitializeVMTp"), ic_nop },
+    { TP("RequestWorkerThread"), tp_request }, { TP("SetMinThreadsNative"), tp_setmin }, { TP("SetMaxThreadsNative"), tp_setmax }, { TP("GetMinThreadsNative"), tp_getmin }, { TP("GetMaxThreadsNative"), tp_getmax }, { TP("GetAvailableThreadsNative"), tp_avail }, { TP("NotifyWorkItemComplete"), ic_true }, { TP("ReportThreadStatus"), ic_nop }, { TP("NotifyWorkItemProgressNative"), ic_nop }, { TP("NotifyWorkItemQueued"), tp_queued }, { TP("InitializeVMTp"), ic_nop },
     { "System.Threading.WaitHandle::Wait_internal", wh_wait }, { "System.Threading.WaitHandle::SignalAndWait_Internal", wh_signalwait }, { "System.Threading.NativeEventCalls::CreateEvent_icall", ev_create }, { "System.Threading.NativeEventCalls::OpenEvent_icall", ev_open }, { "System.Threading.NativeEventCalls::SetEvent_internal", ev_set }, { "System.Threading.NativeEventCalls::ResetEvent_internal", ev_reset }, { "System.Threading.NativeEventCalls::CloseEvent_internal", ev_close },
     { "System.Threading.Mutex::CreateMutex_icall", mx_create }, { "System.Threading.Mutex::OpenMutex_icall", mx_open }, { "System.Threading.Mutex::ReleaseMutex_internal", mx_release }, { "System.Threading.Timer::GetTimeMonotonic", ti_mono },
 #define EN(n) "System.Environment::" n
