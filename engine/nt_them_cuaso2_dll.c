@@ -272,7 +272,9 @@ static bool clr_put(const char *win, const u8 *data, u32 size) { // chỉ ghi kh
     if (fclose(f) || !ok || rename(tmp, host)) { unlink(tmp); return false; }
     return true;
 }
+void mono_wait(void); // nt_core.c
 static _Noreturn void net_main(Cpu *c) {
+    if (!clr_here()) mono_wait();
     if (clr_here()) {
         const char *host = wow_on ? "C:\\windows\\mono\\vgclr-x86.dll" : "C:\\windows\\mono\\vgclr-x64.dll";
         u64 entry = 0; u32 err = 0;

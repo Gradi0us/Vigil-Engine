@@ -1890,6 +1890,11 @@ static bool mono_valid(const char *dir) {
     for (size_t i = 0; i < sizeof need / sizeof *need; i++) if (snprintf(b, sizeof b, "%s/%s", dir, need[i]) >= (int)sizeof b || stat(b, &st) || !S_ISREG(st.st_mode)) return false;
     return true;
 }
+// App giải nén vào "<VIGIL_MONO>.tmp" rồi mới đổi tên, nên còn thư mục đó mà chưa có đích nghĩa là đang giải nén dở
+static bool mono_busy(void) {
+    const char *e = getenv("VIGIL_MONO"); char b[PMAX]; struct stat st;
+    return e && *e && stat(e, &st) && snprintf(b, sizeof b, "%s.tmp", e) < (int)sizeof b && !stat(b, &st);
+}
 static void mono_link(void) {
     const char *e = getenv("VIGIL_MONO");
     char at[PMAX], tmp[PMAX + 32], want[PATH_MAX], now[PATH_MAX]; struct stat st;
@@ -1897,7 +1902,8 @@ static void mono_link(void) {
     const bool here = !lstat(at, &st);
     if (here && !S_ISLNK(st.st_mode)) return;
     if (e && *e) {
-        if (!realpath(e, want) || !mono_valid(want)) fprintf(stderr, "vigil: VIGIL_MONO không phải bộ Wine Mono đủ tệp: %s\n", e);
+        if (mono_busy()) { } // app đang giải nén: mono_wait nối sau
+        else if (!realpath(e, want) || !mono_valid(want)) fprintf(stderr, "vigil: VIGIL_MONO không phải bộ Wine Mono đủ tệp: %s\n", e);
         else if (!here || !realpath(at, now) || strcmp(now, want)) { // đổi tên đè lên để tiến trình khác luôn thấy một liên kết nguyên vẹn
             snprintf(tmp, sizeof tmp, "%s/Windows/mono", vg_root); mkdirs(tmp);
             snprintf(tmp, sizeof tmp, "%s.%d", at, (int)getpid()); unlink(tmp);
@@ -1927,6 +1933,12 @@ static void root_setup(void) {
     stubs_make();
 }
 static const char *root_dir(void) { static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, root_setup); return vg_root; }
+// Chỉ EXE .NET gọi, khi ổ C chưa có Mono: lần mở app đầu tiên game có thể chạy trước khi giải nén xong
+void mono_wait(void) {
+    root_dir();
+    for (int i = 0; i < 1200 && mono_busy(); i++) nanosleep(&(struct timespec){ .tv_nsec = 100000000 }, NULL);
+    mono_link();
+}
 
 // Optional guest drive alias for a directory already linked by the user.
 // Resolve once per launch. Both cwd and executable must use the same prefix.
