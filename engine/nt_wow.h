@@ -32,6 +32,8 @@ u32 wow_iface_named(const char *name);
 bool wow_is_rev(u64 v);                      // v là bản đại diện của một đối tượng do chương trình 32 bit viết
 u64 wow_engine_at(Cpu *c, u64 at, int n, const u64 *v); // nt_wow_api.c
 u32 wow_stub_named(const char *dll, const char *name, u64 at64);
+bool wow_prepare_teb(Thread *owner);
+void wow_release_teb(Cpu *c);
 void wow_thread(Cpu *c);
 enum { WOW_ERRNO = 0x800 };                  // chỗ trong TEB32 giữ errno mà chương trình thấy
 extern __thread int *wow_errno;

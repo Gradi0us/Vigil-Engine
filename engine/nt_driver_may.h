@@ -11,7 +11,7 @@
 typedef struct { u16 len, cap; u32 pad; u64 buf; } Ustr;
 
 enum { // độ lệch
-    DEV_SIZE = 0x150, DEV_REFS = 0x04, DEV_DRV = 0x08, DEV_NEXT = 0x10, DEV_ATTACHED = 0x18, DEV_FLAGS = 0x30, DEV_CHARS = 0x34, DEV_EXT = 0x40, DEV_TYPE = 0x48, DEV_STACK = 0x4c, DEV_QUEUE = 0xa0, DEV_LOCK = 0x118,
+    DEV_SIZE = 0x150, DEV_REFS = 0x04, DEV_DRV = 0x08, DEV_NEXT = 0x10, DEV_ATTACHED = 0x18, DEV_FLAGS = 0x30, DEV_CHARS = 0x34, DEV_EXT = 0x40, DEV_TYPE = 0x48, DEV_STACK = 0x4c, DEV_ALIGNMENT = 0x98, DEV_QUEUE = 0xa0, DEV_LOCK = 0x118,
     DRV_SIZE = 0x150, DRV_DEVS = 0x08, DRV_START = 0x18, DRV_IMAGE = 0x20, DRV_EXTENSION = 0x30, DRV_NAME = 0x38, DRV_INIT = 0x58, DRV_UNLOAD = 0x68, DRV_MAJOR = 0x70,
     FO_SIZE = 0xd8, FO_DEV = 0x08, FO_RIGHTS = 0x4a, FO_FLAGS = 0x50, FO_NAME = 0x58,
     IRP_SIZE = 0xd0, IRP_MDL = 0x08, IRP_FLAGS = 0x10, IRP_SYS = 0x18, IRP_STATUS = 0x30, IRP_INFO = 0x38, IRP_MODE = 0x40, IRP_PENDING = 0x41, IRP_STACKS = 0x42, IRP_LOC = 0x43, IRP_CANCEL = 0x44, IRP_CANCEL_IRQL = 0x45,
@@ -47,4 +47,29 @@ u64 routine(const char *dll, const char *name, u32 ordinal);       // địa ch�
 u32 remote_event(u64 handle, u64 *obj);                            // event của chương trình gọi
 void remote_signal(u64 obj, int kind);
 void irp_cancel_all(void);
+u64 wdf_attached_lower(u64 device);
 extern const Api kernel_io[], kernel_ke[], kernel_phu[], kernel_wdf[] __attribute__((weak));
+
+// DEVICE_OBJECT x64, WDK 10.0.26100. Alignment is a mask (bytes - 1).
+static inline u32 dev_alignment(u64 dev) {
+    return __atomic_load_n(&M(u32,dev,DEV_ALIGNMENT),__ATOMIC_RELAXED);
+}
+static inline void dev_set_alignment(u64 dev, u32 mask) {
+    __atomic_store_n(&M(u32,dev,DEV_ALIGNMENT),mask,__ATOMIC_RELAXED);
+}
+// The caller serializes topology changes. Never publish an uninitialized filter.
+static inline u8 *dev_attach(u8 *source, u8 *target, u64 *lower) {
+    if (!source || !target || M(u64,source,DEV_ATTACHED)) return NULL;
+    for (unsigned depth=0; depth<127; ++depth) {
+        if (target==source) return NULL;
+        u8 *next=M(u8 *,target,DEV_ATTACHED);
+        if (next) { target=next; continue; }
+        if (target[DEV_STACK]>=127 || !target[DEV_STACK]) return NULL;
+        source[DEV_STACK]=target[DEV_STACK]+1;
+        dev_set_alignment((u64)source,dev_alignment((u64)target));
+        if (lower) *lower=(u64)target;
+        M(u64,target,DEV_ATTACHED)=(u64)source;
+        return target;
+    }
+    return NULL;
+}

@@ -560,9 +560,36 @@ static u64 edit_proc(u32 h, u32 msg, u64 wp, u64 lp, bool uni) {
     case 0x432: return !(w->style & 0x800) && gcall(api_address("user32", "IsClipboardFormatAvailable"), 1, (u64)13) != 0; // EM_CANPASTE
     case 0x44d: case 0x44e: return w->style & 0x800;                                                          // EM_SETOPTIONS, EM_GETOPTIONS
     case 0x449: { // EM_STREAMIN: chữ thuần, hoặc RTF đã bỏ định dạng
-        struct { u64 cookie; u32 err, pad; u64 fn; } *es = (void *)lp; char *buf = NULL; size_t n = 0, cap = 0; u8 *chunk = malloc(4096); i32 got = 1;
-        while (chunk && got > 0) { got = 0; es->err = (u32)gcall(es->fn, 4, es->cookie, (u64)chunk, (u64)4096, (u64)&got); if (es->err || got <= 0) break; if (n + (size_t)got + 2 > cap) { cap = (n + (size_t)got) * 2 + 2; char *q = realloc(buf, cap); if (!q) break; buf = q; } memcpy(buf + n, chunk, (size_t)got); n += (size_t)got; }
+        // richedit.h packs EDITSTREAM on 4-byte boundaries, including Win64.
+        if (!lp) return 0;
+        u8 *es=(u8 *)lp;
+        size_t width=wow_on ? 4 : 8;
+        u64 cookie=0,fn=0;
+        memcpy(&cookie,es,width);
+        memcpy(&fn,es+width+4,width);
+        char *buf=NULL;
+        size_t n=0,cap=0;
+        u8 *chunk=malloc(4096+sizeof(i32));
+        u32 err=!fn ? 87 : !chunk ? 8 : 0;
+        while (!err) {
+            i32 *got=(i32 *)(void *)(chunk+4096);
+            *got=0;
+            err=(u32)gcall(fn,4,cookie,(u64)chunk,(u64)4096,(u64)got);
+            if (err || !*got) break;
+            if ((u32)*got>4096 || n>SIZE_MAX-(size_t)*got-2) { err=13; break; }
+            size_t need=n+(size_t)*got+2;
+            if (need>cap) {
+                cap=need>SIZE_MAX/2 ? need : need*2;
+                char *q=realloc(buf,cap);
+                if (!q) {err=8;break;}
+                buf=q;
+            }
+            memcpy(buf+n,chunk,(size_t)*got);
+            n+=(size_t)*got;
+        }
         free(chunk);
+        memcpy(es+width,&err,sizeof err);
+        if (err) { free(buf);return 0; }
         if (buf) { buf[n] = 0; buf[n + 1] = 0; u16 *t = wp & 2 && !memcmp(buf, "{\\rtf", MIN(n, 5)) ? rtf_text(buf, n) : wp & 0x10 ? wdup((u16 *)(void *)buf) : a2wdup(buf); send(h, WM_SETTEXT, 0, t); free(t); free(buf); }
         return n; }
     default: return def_proc(h, msg, wp, lp, uni);

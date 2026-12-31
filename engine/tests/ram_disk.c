@@ -40,6 +40,17 @@ static time_t test_time;
 #undef time
 static bool wave_simulation(void) {
     const u64 mb = 1ull << 20, total = 12ull << 30, low = total / 12;
+    WaveCache c = {0};
+    if (!wave_cache_due(&c, true, 1, 0, mb, 0, total, low+1, 0, 1) ||
+        wave_cache_due(&c, true, 100000000, 0, mb, 0, total, low+1, 0, 2) ||
+        !wave_cache_due(&c, true, 100000001, 0, mb, 0, total, low+1, 0, 1) ||
+        !wave_cache_due(&c, true, 100000002, mb, mb, 0, total, low+1, 0, 1) ||
+        !wave_cache_due(&c, true, 100000003, mb, 0, 0, total, low+1, 0, 1) ||
+        !wave_cache_due(&c, true, 100000004, mb, 0, mb, total, low+1, 0, 1) ||
+        !wave_cache_due(&c, true, 100000005, mb, 0, 0, total, low, 0, 1) ||
+        !wave_cache_due(&c, true, 100000006, mb, 0, 0, total, low+1, 128*mb, 1) ||
+        !wave_cache_due(&c, true, 100000007, mb, 0, 0, total, low+1, 0, 3) ||
+        !wave_cache_due(&c, false, 100000008, mb, 0, 0, total, low+1, 0, 0)) return false;
     const u64 goal = wave_goal(total, 3781 * mb);
     for (int speed = -1; speed <= 256; speed += speed < 0 ? 1 : 256)
         if (wave_buffered(false, 0, false, speed) || !wave_buffered(true, 0, false, speed) ||
@@ -49,6 +60,13 @@ static bool wave_simulation(void) {
         !wave_pick(true, true, true, 1)) return false;
     if (wave_allowed(true, false, false) || !wave_allowed(true, false, true) ||
         !wave_allowed(true, true, false) || !wave_allowed(false, false, false)) return false;
+    if (wave_retry_ms(1, 1200, 160, 60, 0, 0) != 10 ||
+        wave_retry_ms(3, 1200, 160, 60, 0, 1) != 40 ||
+        wave_retry_ms(1000, 1200, 160, 60, 0, 2) != 125 ||
+        wave_retry_ms(9, 1200, 160, 60, 128ull << 20, 0) != 10 ||
+        wave_retry_ms(9, 1200, 133, 60, 0, 0) != 10 ||
+        wave_retry_ms(9, 1200, 160, 36, 0, 2) != 10 ||
+        wave_retry_ms(9, 1200, 160, 60, 0, 3) != 10) return false;
     if (wave_plan(false, false, false, 0, goal, 0, DISK_CHUNK).budget ||
         wave_plan(false, true, false, 0, goal, goal, DISK_CHUNK).budget ||
         wave_plan(true, false, false, 0, goal, goal, DISK_CHUNK).rescue) return false;

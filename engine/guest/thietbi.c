@@ -113,6 +113,20 @@ static void afd_poll(void) {
     T("chờ khách: treo", (ULONG)ask(l, ACC, &p, &io, INT64_MAX) == 0x103); T("chưa có khách", !reply(&io, &p, 30));
     connect(a, (void *)&at, k); T("có khách", reply(&io, &p, 3000) == ACC && p.e[0].h == (HANDLE)l); b = accept(l, NULL, NULL);
     T("ghi được ngay", !ask(b, SND | REV, &p, &io, INT64_MAX) && reply(&io, &p, 1000) == SND);
+#ifdef VIGIL_AFD_STRESS
+#ifndef VIGIL_AFD_COUNT
+#define VIGIL_AFD_COUNT 64
+#endif
+    puts("QA648 before");
+    Sleep(1200);
+    for (int i = 0; i < VIGIL_AFD_COUNT; ++i) {
+        T("timed poll", (ULONG)ask(b, REV, &p, &io, -300000000LL) == 0x103);
+        T("timed cancel", !cancel(afd, &io, &x) && reply(&io, &p, 1000) == 0xC0000120u);
+    }
+    Sleep(300);
+    puts("QA648 after");
+    Sleep(1200);
+#endif
     HANDLE t = NULL; T("đọc: treo", (ULONG)ask(b, REV | DIS | ABT, &p, &io, INT64_MAX) == 0x103); t = CreateThread(NULL, 0, late_send, (void *)a, 0, NULL); T("dữ liệu tới", reply(&io, &p, 3000) == REV); WaitForSingleObject(t, 5000); CloseHandle(t);
     char buf[8]; T("đọc ra", recv(b, buf, 8, 0) == 3); T("treo lần hai", (ULONG)ask(b, REV | DIS, &p, &io, INT64_MAX) == 0x103 && (ULONG)ask(b, REV, &p2, &io2, INT64_MAX) == 0x103);
     T("hủy", !cancel(afd, &io2, &x) && reply(&io2, &p2, 1000) == 0xC0000120u); T("hủy lần nữa: không còn", (ULONG)cancel(afd, &io2, &x) == 0xC0000225u);

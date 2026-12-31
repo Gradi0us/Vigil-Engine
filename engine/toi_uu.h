@@ -8,6 +8,7 @@
 #include "vg.h"
 #include "canh.h"
 #include <stdio.h>
+#include <stdlib.h>
 
 enum { CS_BUCKETS = 16384, CS_PROBES = 8 };
 typedef struct { _Atomic u64 key, calls, busy, nested; } CsSample;
@@ -147,6 +148,7 @@ void optics_frame(OpticsAuto *a, double gpu_ms, bool generated, bool compiled);
     X(SYNC_CORE,   "nhip.nhan",    0, 1, "xếp luồng nặng của khung lên nhân lớn") \
     X(SYNC_BATCH,  "nhip.nop",     1, 1, "gộp các lần nộp lệnh nhỏ cho GPU") \
     X(SYNC_LOAD,   "nhip.tai",     0, 1, "lúc tải (không có khung mới mà vẫn có luồng nặng) vẫn giữ gợi ý hiệu năng, khỏi để máy hạ xung") \
+    X(API_ERRORS, "so.loi", 0, 0, "tổng hợp lỗi API vào VIGIL_LOI") \
     X(MISSING, "so.thieu", 0, 0, "ghi các hàm và giao diện còn thiếu vào VIGIL_THIEU") \
     X(SYNC_LEAD,   "nhip.tuchon",  0, 0, "nhạc trưởng tự bật thử từng công tắc và giữ cái làm khung ngắn đi") \
     X(CPU_MARK,    "cpu.danhdau",  0, 0, "nới thứ tự đọc ghi theo Volatile Metadata của PE x64") \
@@ -215,7 +217,12 @@ void optics_frame(OpticsAuto *a, double gpu_ms, bool generated, bool compiled);
     X(CPU_X15_PAIR, "cpu.haidich", 0, 0, "tra ô thứ hai khi trùng đích gián tiếp") \
     X(SYNC_BALANCE, "nhip.canbang", 0, 0, "1 nhận Present và gỡ ghim con, 2 giữ nhân, 3 ưu tiên luồng được chờ") \
     X(SYNC_LIBRARY, "nhip.thuvien", 0, 0, "gỡ ghim khi mở Vulkan và AAudio") \
-    X(SYNC_GROUP, "nhip.nhom", 0, 0, "mở rộng nhóm luồng nặng trong phiên ADPF")
+    X(SYNC_GROUP, "nhip.nhom", 0, 0, "mở rộng nhóm luồng nặng trong phiên ADPF") \
+    X(MEM_RETRY, "mem.nghiquet", 0, 0, "giãn lượt quét RAM ảo khi không có vùng lạnh để thu hồi trong lúc chơi") \
+    X(GPU_SAMPLE, "gpu.laymau", 0, 0, "đo GPU trên 4 trong 16 khung, giữ đủ mẫu khi ghi chi tiết") \
+    X(SYNC_SPREAD, "nhip.chia", 0, 1, "thử chia nhóm việc song song lên các nhân riêng khi đang trình khung") \
+    X(GPU_VRS, "gpu.vrs", 0, 0, "thử tô 2×2 cho bề mặt đục D3D12, có thể mất chi tiết") \
+    X(GPU_CREW, "gpu.nhomdich", 0, 0, "mở rộng nhóm biên dịch pipeline theo hàng chờ và tập CPU cho phép")
 enum {
 #define X(id, name, def, live, what) OPT_##id,
     OPTS(X)
@@ -260,6 +267,8 @@ int frame_depth(int wanted);                      // số khung được phép b
 i64 frame_next_time(i64 now, i64 period);         // mốc nên trình khung này, theo nhip.deu. period: chu kỳ màn hình nhân interval của game, 0 là game không muốn chờ. Không bao giờ sớm hơn now; bên gọi tự ngủ
 void frame_gpu_name(const char *name);            // tên GPU, để nhạc trưởng nhớ kết quả riêng cho từng máy
 void role_last(void);
+// Android activity lifecycle. The caller is the same, unpinned UI thread on each transition.
+void role_app_background(bool background);
 bool role_presenting(void);
 void role_guest(u32 id);
 void role_dependency(int tid, u32 guest);
@@ -280,6 +289,36 @@ static inline int role_create(pthread_t *thread, const pthread_attr_t *attr, voi
     extern int role_spawn(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *) __attribute__((weak));
     if (role_spawn) return role_spawn(thread, attr, fn, arg);
     return pthread_create(thread, attr, fn, arg);
+}
+// Only occupy spare processors on a backlog. Workers sleep when idle.
+static inline int compile_limit(int cores, bool d12, bool elastic) {
+    if (cores < 1) cores = 1;
+    int usual = d12 && cores > 6 ? 4 : cores > 2 ? 2 : 1;
+    if (!elastic) return usual;
+    // Keep space for guest threads and driver-internal work. Seven concurrent
+    // builders serialized in a shared driver on an eight-core phone.
+    int limit = d12 ? 6 : 4;
+    int target = (cores * 3 + 4) / 8;
+    return target < 1 ? 1 : target > limit ? limit : target;
+}
+static inline int compile_capacity(int fallback) {
+    extern int role_capacity(void) __attribute__((weak));
+    int allowed = role_capacity ? role_capacity() : 0;
+    return allowed > 0 && (fallback <= 0 || allowed < fallback) ? allowed : fallback;
+}
+static inline int compile_workers(int online, bool d12) {
+    int n = compile_limit(compile_capacity(online), d12, opt_on(OPT_GPU_CREW));
+    // Internal A/B control. A cap may only reduce the eligible pool.
+    const char *cap = getenv("VIGIL_COMPILER_CAP");
+    if (cap && cap[0] >= '1' && cap[0] <= '7' && !cap[1] && cap[0] - '0' < n)
+        n = cap[0] - '0';
+    return n;
+}
+static inline void compile_role(void) {
+    extern void role_background(void) __attribute__((weak));
+    extern void role_worker(void) __attribute__((weak));
+    if (role_worker && opt_on(OPT_GPU_CREW)) role_worker();
+    else if (role_background) role_background();
 }
 void core_child(void);                            // luồng mới gọi lúc bắt đầu: bỏ phần nhân thừa hưởng từ luồng đã được nhip.nhan xếp chỗ
 void frame_session(const char *exe);              // main.c gọi khi đã biết EXE và thư mục gốc

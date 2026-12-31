@@ -1,0 +1,46 @@
+#version 450
+// Compile with glslc -O -mfmt=c d3d_vs_args.comp -o d3d_vs_args.inc
+// Bindings mirror gfx_locate(t0/u0). Sized for the portable dispatch limit.
+layout(local_size_x=1) in;
+layout(set=0,binding=32,std430) readonly buffer Draw { uint src[]; };
+layout(set=0,binding=160,std430) writeonly buffer Dispatch { uint dst[]; };
+layout(push_constant) uniform Params { uint word; uint packedCapacity; uint limit; };
+void main(){
+    uint n=src[word], instances=src[word+1];
+    // Index view is byte-limited to UINT32_MAX and has at least 2 bytes/index.
+    bool replay=(packedCapacity & 0x80000000u)!=0u;
+    uint indexCapacity=packedCapacity & 0x7fffffffu;
+    uint first=indexCapacity==0x7fffffffu ? 0u : src[word+2];
+    // Keep exact draw counts separate from the padded 64-wide dispatch.
+    bool valid=n<=65535u*64u && instances<=65535u*32u &&
+        first<=indexCapacity && n<=indexCapacity-first;
+    valid=valid && (!replay || instances<=limit/max(n,1u));
+    uint z=instances>65535u?32u:1u;
+    uint y=valid?(instances+z-1u)/z:0u;
+    dst[10]=valid?(n+63u)/64u:0u;
+    dst[11]=y;
+    dst[12]=z;
+    dst[0]=valid?n:0u;
+    dst[1]=valid?instances:0u;
+    dst[2]=valid ? y*z-instances : 0u;
+    dst[3]=first;
+    // VkDrawIndirectCommand consumes positions expanded by the compute pass.
+    dst[4]=valid?n:0u;
+    dst[5]=valid?instances:0u;
+    dst[6]=0u;
+    dst[7]=0u;
+    bool indexed=indexCapacity!=0x7fffffffu;
+    dst[8]=src[word+(indexed?3u:2u)];
+    dst[9]=src[word+(indexed?4u:3u)];
+    // Indexed replay uses an expanded uint32 stream, with the original
+    // offsets already consumed by the compute VS. Preserve words 0..12.
+    dst[13]=valid?n:0u;
+    dst[14]=valid?instances:0u;
+    dst[15]=0u;
+    dst[16]=0u;
+    dst[17]=0u;
+    // The geometry reduction reads the original IB and StartIndexLocation.
+    dst[18]=valid?n:0u;
+    dst[19]=valid?instances:0u;
+    dst[20]=first;
+}

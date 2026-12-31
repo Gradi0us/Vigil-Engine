@@ -44,6 +44,9 @@ typedef struct {
     u32 bytes, slots, nslot; u16 nspan, nfix, nlink, tso;
     u32 hot, odd, pad; u64 check;                                       // băm của chính đầu này
 } Head;
+// Every record starts on a 16-byte boundary in a <=256 MiB mapping.
+// That leaves 8 bits for a nonzero hash tag without growing the RAM index.
+_Static_assert(FILE_MAX <= (1u << 28), "packed cache offset");
 typedef struct { u64 base, size; u8 *map; u32 tail, room; int fd; bool writer; u32 *index, mask, count; } Store;
 _Atomic u64 cache_hits, cache_saved;
 static Store files[FILES]; static u32 nfiles;
@@ -116,22 +119,45 @@ static bool place(void) { // thư mục chỉ biết được sau khi nt_core.c 
     return true;
 }
 static u32 spot(u64 rip, u32 tso_) { return (u32)(((rip << 3 | tso_) * 0x9e3779b97f4a7c15ull) >> 32); }
-static void put(Store *f, u32 at) { // bản ghi sau thay bản ghi trước của cùng khối
-    if ((f->count + 1) * 2 > f->mask + 1) {
-        u32 n = f->index ? (f->mask + 1) * 2 : 1024, *was = f->index, wm = f->mask;
-        u32 *t = calloc(n, sizeof *t); if (!t) return;
-        f->index = t; f->mask = n - 1; f->count = 0;
-        for (u32 k = 0; was && k <= wm; k++) if (was[k]) put(f, was[k] - 1);
-        free(was);
+static u32 index_tag(u32 hash) {
+    u32 tag = hash >> 24;
+    return tag ? tag : 1;
+}
+static u32 index_at(u32 entry) { return (entry >> 8) << 4; }
+static inline u32 *probe_index(Store *f, u32 hash, u64 rip, u32 tso_) {
+    const u32 tag = index_tag(hash);
+    for (u32 k = hash; ; k++) {
+        u32 *e = &f->index[k & f->mask];
+        if (!*e) return e;
+        if ((u8)*e != tag) continue; // never fault in unrelated code on a tag mismatch
+        const Head *o = (const Head *)(f->map + index_at(*e));
+        if (o->rip == rip && o->tso == tso_) return e;
+    }
+}
+static void put(Store *f, u32 at) {
+    if (!f->index || (f->count + 1) * 2 > f->mask + 1) {
+        u32 n = f->index ? (f->mask + 1) * 2 : 1024;
+        // Estimate two slots per KiB on reopen. Continue to grow for smaller records.
+        if (!f->index) while (n < f->room / 512) n *= 2;
+        u32 *t = calloc(n, sizeof *t);
+        if (!t && !f->index && n > 1024) { n = 1024; t = calloc(n, sizeof *t); }
+        if (!t) return;
+        for (u32 i = 0; f->index && i <= f->mask; i++) {
+            u32 old = f->index[i];
+            if (!old) continue;
+            const Head *o = (const Head *)(f->map + index_at(old));
+            u32 k = spot(o->rip, o->tso);
+            while (t[k & (n - 1)]) k++;
+            t[k & (n - 1)] = old;
+        }
+        free(f->index);
+        f->index = t; f->mask = n - 1;
     }
     const Head *h = (const Head *)(f->map + at);
-    for (u32 k = spot(h->rip, h->tso); ; k++) {
-        u32 *e = &f->index[k & f->mask];
-        if (*e) { const Head *o = (const Head *)(f->map + *e - 1); if (o->rip != h->rip || o->tso != h->tso) continue; }
-        else f->count++;
-        *e = at + 1;
-        return;
-    }
+    u32 hash = spot(h->rip, h->tso);
+    u32 *e = probe_index(f, hash, h->rip, h->tso);
+    if (!*e) f->count++;
+    *e = (at << 4) | index_tag(hash);
 }
 static bool sane(const Head *h, u64 left) {
     if (h->magic != MAGIC || h->check != head_check(h) || h->size > left || h->size & 15) return false;
@@ -218,14 +244,11 @@ static bool source_hash(const CacheSpan *s, u32 n, bool (*readable)(u64), u64 *o
 bool cache_find(u64 rip, u32 tso_, bool (*readable)(u64), Cached *o) {
     Store *f = file_of(rip, true);
     if (!f || !f->index) { jit_note(JR_NOFILE); return false; }
-    u32 at = 0;
-    for (u32 k = spot(rip, tso_); f->index[k & f->mask]; k++) {
-        const Head *h = (const Head *)(f->map + f->index[k & f->mask] - 1);
-        if (h->rip == rip && h->tso == tso_) { at = f->index[k & f->mask]; break; }
-    }
-    if (!at) { jit_note(JR_NOKEY); return false; }
-    const Head *h = (const Head *)(f->map + at - 1); const u8 *p = (const u8 *)(h + 1); u64 s;
-    if (!sane(h, f->room - (at - 1))) { jit_note(JR_CORRUPT); return false; }             // tệp có thể bị người khác sửa sau khi đọc mục lục
+    u32 entry = *probe_index(f, spot(rip, tso_), rip, tso_);
+    if (!entry) { jit_note(JR_NOKEY); return false; }
+    u32 at = index_at(entry);
+    const Head *h = (const Head *)(f->map + at); const u8 *p = (const u8 *)(h + 1); u64 s;
+    if (!sane(h, f->room - at)) { jit_note(JR_CORRUPT); return false; }             // tệp có thể bị người khác sửa sau khi đọc mục lục
     *o = (Cached){ .rip = rip, .fd = f->fd, .offset = (u32)(p - f->map) + h->pad, .code = p + h->pad, .bytes = h->bytes, .hot = h->hot, .slots = h->slots, .nslot = h->nslot, .nspan = h->nspan, .nfix = h->nfix, .nlink = h->nlink, .tso = h->tso, .odd = h->odd & ~HAS_PAGE };
     o->span = (const CacheSpan *)(o->code + h->bytes); o->fix = (const CacheFix *)(o->span + h->nspan); o->link = (const CacheLink *)(o->fix + h->nfix);
     if (cache_hash(3, p, h->size - sizeof *h) != h->body) { jit_note(JR_CORRUPT); return false; }
@@ -283,10 +306,7 @@ void cache_add(const Cached *c) {
 void cache_odd(u64 rip) {
     Store *f = file_of(rip, false);
     if (!f || !f->writer) return;
-    for (u32 k = spot(rip, ODD); f->index && f->index[k & f->mask]; k++) {
-        const Head *h = (const Head *)(f->map + f->index[k & f->mask] - 1);
-        if (h->rip == rip && h->tso == ODD) return;
-    }
+    if (f->index && *probe_index(f, spot(rip, ODD), rip, ODD)) return;
     const CacheSpan one = { rip, 1, 0 };
     cache_add(&(Cached){ .rip = rip, .code = (const u8 *)&one, .span = &one, .nspan = 1, .tso = ODD });
 }

@@ -1,3 +1,4 @@
+#include "metric_api.h"
 // ddraw.dll của engine: DirectDraw 1, 2, 4, 7 và mặt ảnh 1 tới 7 làm trên CPU, đưa ra cửa sổ bằng gui_present_image; Direct3D 7 đứng trên máy vẽ của nt_d3d9.c.
 // Tệp này được nt_d3d9.c gộp vào (cùng đơn vị dịch). Phần 2D không cần Vulkan.
 // Mỗi đối tượng có một con trỏ giao diện cho từng đời; nội dung mặt ảnh nằm ở bộ nhớ CPU, bản trên GPU chỉ có khi Direct3D dùng tới.
@@ -47,7 +48,7 @@ static void srf_show(DSrf *s, bool frame) {
     bool raw = by == 4 && s->pf.r == 0xff0000 && s->pf.b == 255;
     for (i32 y = 0; y < H; y++) { i32 sy = y + r.t; if (sy < 0 || sy >= (i32)s->h) continue; i32 x0 = r.l < 0 ? -r.l : 0, x1 = r.r > (i32)s->w ? W - (r.r - (i32)s->w) : W; if (x1 <= x0) continue; const u8 *q = s->mem + (size_t)s->pitch * (size_t)sy + (size_t)(r.l + x0) * by; u32 *o = px + (size_t)W * (size_t)y + x0; i32 n = x1 - x0;
         if (raw) memcpy(o, q, (size_t)n * 4); else if (by == 1) for (i32 x = 0; x < n; x++) o[x] = lut[q[x]]; else if (by == 2 && s->pf.r == 0xf800) for (i32 x = 0; x < n; x++) { u32 v = (u32)q[2 * x] | (u32)q[2 * x + 1] << 8, R_ = v >> 11, G_ = v >> 5 & 63, B_ = v & 31; o[x] = 0xff000000u | (R_ << 3 | R_ >> 2) << 16 | (G_ << 2 | G_ >> 4) << 8 | (B_ << 3 | B_ >> 2); } else for (i32 x = 0; x < n; x++) o[x] = to_argb(&s->pf, pal, px_get(q + (size_t)x * by, by)); }
-    gui_present_image(w, px, W, H, W * 4); free(px); if (frame && frame_present) frame_present();
+    gui_present_image(w, px, W, H, W * 4); free(px); if (frame && frame_present) frame_present(); if (frame) METRIC_API(1);
 }
 
 // ---- bảng màu ----

@@ -34,12 +34,12 @@ object Wall {
     private val layers = arrayOf(
         Layer(.30f, .13f, 2.70f, .3f, .050f, 5.27f, 1.0f, 0x6E5BE8, 0x1E2A86), Layer(.44f, .16f, 2.20f, 2.2f, .050f, 4.59f, .2f, 0x3F8DF2, 0x17307F),
         Layer(.60f, .15f, 2.50f, 4.1f, .045f, 5.61f, 2.1f, 0x35D6C4, 0x0C5A78), Layer(.76f, .12f, 3.00f, .9f, .040f, 4.93f, .4f, 0x1FA695, 0x073A4F), Layer(.93f, .10f, 2.40f, 3.0f, .040f, 5.78f, 1.5f, 0x0F5F6B, 0x04202F))
-    private var last: Bitmap? = null
+
 
     /** Gọi ở luồng nền. Vẽ ở cỡ vừa rồi phóng lên: hình toàn đường cong mềm nên không thấy khác. */
     @Synchronized fun make(w: Int, h: Int): Bitmap {
-        last?.let { if (it.width == w && it.height == h) return it }
-        val px = IntArray(w * h); val c = FloatArray(3); val aspect = w.toFloat() / h
+        val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.RGB_565)
+        val px = IntArray(w); val c = FloatArray(3); val aspect = w.toFloat() / h
         fun to(rgb: Int, t: Float) { for (i in 0..2) c[i] += ((rgb shr (16 - 8 * i) and 255) / 255f - c[i]) * t }
         val edge = Array(layers.size) { FloatArray(w) }; val slant = Array(layers.size) { FloatArray(w) }
         for ((n, l) in layers.withIndex()) for (i in 0 until w) { val x = (i + .5f) / h; edge[n][i] = l.base + l.a * sin(x * l.f + l.p) + l.a2 * sin(x * l.f2 + l.p2); slant[n][i] = l.a * l.f * cos(x * l.f + l.p) + l.a2 * l.f2 * cos(x * l.f2 + l.p2) }
@@ -59,11 +59,12 @@ object Wall {
                 }
                 grain = grain * 1103515245 + 12345; val g = ((grain ushr 16 and 255) / 255f - .5f) // hạt rất nhỏ: chuyển màu không thành vệt
                 var out = 0xFF
-                for (q in 0..2) out = out shl 8 or (c[q] * 255 + g + .5f).toInt().coerceIn(0, 255)
-                px[j * w + i] = out
+                for (q in 0..2) out = out shl 8 or (c[q] * 255 + g * (if (q == 1) 4 else 8) + .5f).toInt().coerceIn(0, 255)
+                px[i] = out
             }
+            bitmap.setPixels(px, 0, w, 0, j, w, 1)
         }
-        return Bitmap.createBitmap(px, w, h, Bitmap.Config.ARGB_8888).also { last = it }
+        return bitmap
     }
 }
 
@@ -75,6 +76,12 @@ class Scene(private val box: View) {
     private val panes = ArrayList<Glass>()
     fun add(g: Glass) { panes.add(g) }
     fun drop(g: Glass) { panes.remove(g) }
+    fun release() {
+        sharp = null
+        soft = null
+        turn++
+        panes.forEach { it.release() }
+    }
     fun set(clear: Bitmap, blur: Bitmap) { sharp = clear; soft = blur; turn++; for (g in panes.toTypedArray()) g.invalidateSelf() }
     fun shader(b: Bitmap, dx: Float, dy: Float, s: Float = 1f) = BitmapShader(b, Shader.TileMode.MIRROR, Shader.TileMode.MIRROR).apply {
         if (Build.VERSION.SDK_INT >= 33) filterMode = BitmapShader.FILTER_MODE_LINEAR
@@ -83,7 +90,8 @@ class Scene(private val box: View) {
     companion object {
         /** Thu nhỏ rồi làm mờ ba lượt hộp: gần bằng Gauss, vài mili giây. */
         fun blur(src: Bitmap): Bitmap {
-            val w = 224; val h = max(1, src.height * w / src.width); val mid = Bitmap.createScaledBitmap(src, w * 2, h * 2, true); val small = Bitmap.createScaledBitmap(mid, w, h, true)
+            val w = 192; val h = (src.height * w / src.width).coerceIn(1, 384)
+            val small = Bitmap.createScaledBitmap(src, w, h, true)
             var a = IntArray(w * h); var b = IntArray(w * h); small.getPixels(a, 0, w, 0, 0, w, h)
             fun pass(from: IntArray, to: IntArray, w: Int, h: Int, r: Int) { // mờ ngang rồi xoay trục
                 val n = 2 * r + 1
@@ -105,7 +113,7 @@ class Scene(private val box: View) {
  */
 class Glass(private val scene: Scene, private val v: View, var r: Float, private val tint: Int, private val clear: Float = 0f, private val bend: Float = 1f) : Drawable(), View.OnAttachStateChangeListener, ViewTreeObserver.OnPreDrawListener {
     private val p = Paint(Paint.ANTI_ALIAS_FLAG); private val d = v.resources.displayMetrics.density
-    private val lens = if (Build.VERSION.SDK_INT >= 33) RuntimeShader(CODE) else null
+    private var lens: RuntimeShader? = null
     private val at = IntArray(2); private var x = 0f; private var y = 0f; private var turn = -1; private var glow = 0f
     private val shape = RectF()
     private var lead = 0f; private var tail = 0f
@@ -119,15 +127,18 @@ class Glass(private val scene: Scene, private val v: View, var r: Float, private
     var press: Float get() = glow; set(k) { glow = k; invalidateSelf() }
 
     override fun onViewAttachedToWindow(x: View) { scene.add(this); v.viewTreeObserver.addOnPreDrawListener(this) }
-    override fun onViewDetachedFromWindow(x: View) { scene.drop(this); v.viewTreeObserver.removeOnPreDrawListener(this) }
-    override fun onPreDraw(): Boolean { v.getLocationInWindow(at); if (at[0] + lead * zoom != x || at[1].toFloat() != y) invalidateSelf(); return true } // tấm đang trượt: khúc xạ phải trượt theo
+    override fun onViewDetachedFromWindow(x: View) { scene.drop(this); release(); v.viewTreeObserver.removeOnPreDrawListener(this) }
+    override fun onPreDraw(): Boolean { if (!v.isShown || !v.isHardwareAccelerated) return true; v.getLocationInWindow(at); if (at[0] + lead * zoom != x || at[1].toFloat() != y) invalidateSelf(); return true } // tấm đang trượt: khúc xạ phải trượt theo
 
     override fun draw(c: Canvas) {
         val w = bounds.width() - lead - tail; val h = if (tall > 0) min(tall, bounds.height().toFloat()) else bounds.height().toFloat(); val soft = scene.soft; val sharp = scene.sharp
         v.getLocationInWindow(at); val moved = at[0] + lead * zoom != x || at[1].toFloat() != y; x = at[0] + lead * zoom; y = at[1].toFloat()
         val round = min(r, min(w, h) / 2); val keep = c.save(); c.translate(lead, 0f); pane(c, w, h, round, soft, sharp, moved); c.restoreToCount(keep)
     }
+    fun release() { p.shader = null; lens = null; turn = -1; invalidateSelf() }
     private fun pane(c: Canvas, w: Float, h: Float, round: Float, soft: Bitmap?, sharp: Bitmap?, moved: Boolean) {
+        if (soft != null && lens == null && c.isHardwareAccelerated && Build.VERSION.SDK_INT >= 33) lens = RuntimeShader(CODE)
+        val lens = if (c.isHardwareAccelerated) this.lens else null
         if (soft == null || sharp == null) { p.shader = null; p.color = tint or (0xE0 shl 24); c.drawRoundRect(0f, 0f, w, h, round, round, p); return }
         if (moved || turn != scene.turn || lens == null) {
             turn = scene.turn
@@ -211,7 +222,7 @@ object Tile {
     }
     /** Biểu tượng của EXE: hình kín bốn góc thì cắt bo, hình rời thì đặt trên khay sáng. */
     fun plate(i: Bitmap, s: Int): Bitmap {
-        val soft = if (i.config == Bitmap.Config.HARDWARE) i.copy(Bitmap.Config.ARGB_8888, false) else i; val w = soft.width - 1; val h = soft.height - 1; val e = max(1, w / 24)
+        val soft = if (i.config == Bitmap.Config.HARDWARE) i.copy(Bitmap.Config.ARGB_8888, false) else i; val w = soft.width - 1; val h = soft.height - 1; val e = min(min(w, h), max(1, w / 24))
         val full = intArrayOf(soft.getPixel(e, e), soft.getPixel(w - e, e), soft.getPixel(e, h - e), soft.getPixel(w - e, h - e)).all { it ushr 24 > 200 }
         return base(s, 0xFFFBFCFD.toInt(), 0xFFD9E0E8.toInt()) { c, p, u ->
             val a = if (full) 0f else 15 * u; val z = max(soft.width, soft.height).toFloat(); val k = (s - 2 * a) / z; val bw = soft.width * k; val bh = soft.height * k
@@ -253,7 +264,7 @@ class DockView(c: Context) : android.view.ViewGroup(c) {
     private val side = 46 * d; var glass: Glass? = null
     var named: ((View?, String) -> Unit)? = null; private var over: Item? = null
     init { clipChildren = false; clipToPadding = false; clipToOutline = false }
-    fun show(next: List<Item>) { removeAllViews(); items = next; for (i in next) addView(i.view); requestLayout() }
+    fun show(next: List<Item>) { over = null; removeAllViews(); items = next; for (i in next) addView(i.view); requestLayout() }
     override fun onMeasure(w: Int, h: Int) {
         val n = items.count { !it.gap }; val g = items.count { it.gap }; val room = MeasureSpec.getSize(w) - 2 * side - 2 * pad - g * 13 * d
         cell = min(52 * d, room / max(1, n)); val s = MeasureSpec.makeMeasureSpec((cell - 6 * d).roundToInt(), MeasureSpec.EXACTLY)

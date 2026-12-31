@@ -211,14 +211,35 @@ F(CoCreateInstanceEx) {
 // ======== khởi tạo, bộ nhớ ========
 
 static __thread u32 com_init; static __thread bool com_mta; static _Atomic u32 mta_users;
-F(CoInitializeEx) {
-    bool mta = !(U32(1) & 2);
-    if (com_init && mta != com_mta) return 0x80010106u; // RPC_E_CHANGED_MODE
+// Lu?ng STA ??u ti?n l? MAINSTA. M?t MTA t?n t?i cho c? ti?n tr?nh.
+static _Atomic u32 main_sta;
+static __thread bool com_main;
+static u64 apartment_enter(bool mta) {
+    if (com_init && mta != com_mta) return 0x80010106u;
+    if (com_init++) return S_FALSE;
     com_mta = mta;
-    return com_init++ ? S_FALSE : S_OK;
+    if (mta) atomic_fetch_add(&mta_users, 1);
+    else {
+        u32 empty = 0;
+        com_main = atomic_compare_exchange_strong(&main_sta, &empty, self->id);
+    }
+    return S_OK;
 }
-F(CoInitialize) { if (com_init && com_mta) return 0x80010106u; com_mta = false; return com_init++ ? S_FALSE : S_OK; }
-F(CoUninitialize) { if (com_init) com_init--; return 0; }
+void vigil_com_thread_done(void);
+void vigil_com_thread_done(void) {
+    if (!com_init) return;
+    if (com_mta) atomic_fetch_sub(&mta_users, 1);
+    if (com_main) atomic_store(&main_sta, 0);
+    com_main = com_mta = false;
+    com_init = 0;
+}
+F(CoInitializeEx) { return apartment_enter(!(U32(1) & 2)); }
+F(CoInitialize) { return apartment_enter(false); }
+F(CoUninitialize) {
+    if (com_init == 1) vigil_com_thread_done();
+    else if (com_init) com_init--;
+    return 0;
+}
 #define f_OleInitialize f_CoInitialize
 #define f_OleUninitialize f_CoUninitialize
 F(CoInitializeSecurity) {
@@ -230,7 +251,13 @@ F(CoInitializeSecurity) {
     u32 empty = 0, flags = 1 | (U32(4) << 8) | (U32(5) << 16);
     return atomic_compare_exchange_strong(&security, &empty, flags) ? S_OK : 0x80010119u;
 }
-F(CoGetApartmentType) { if (!com_init) return CO_E_NOTINITIALIZED; *P(u32, 0) = com_mta ? 1 : 0; *P(u32, 1) = 0; return 0; }
+F(CoGetApartmentType) {
+    if (!arg(c, 0) || !arg(c, 1)) return E_POINTER;
+    if (!com_init && !atomic_load(&mta_users)) return CO_E_NOTINITIALIZED;
+    *P(u32, 0) = !com_init || com_mta ? 1 : com_main ? 3 : 0;
+    *P(u32, 1) = com_init ? 0 : 1;
+    return S_OK;
+}
 F(CoTaskMemAlloc) { return (u64)proc_alloc(arg(c, 0), false); }
 F(CoTaskMemFree) { proc_free(P(void, 0)); return 0; }
 F(CoTaskMemRealloc) { if (!arg(c, 0)) return (u64)proc_alloc(arg(c, 1), false); if (!arg(c, 1)) { proc_free(P(void, 0)); return 0; } return (u64)proc_realloc(P(void, 0), arg(c, 1)); }
@@ -250,10 +277,18 @@ F(StringFromGUID2) { char t[40]; if (I32(2) < 39) return 0; guid_text(P(Guid, 0)
 static u16 *task_text(const char *s) { size_t n = a2w(s, -1, NULL, 0); u16 *o = proc_alloc((n + 1) * 2, false); if (o) a2w(s, -1, o, n + 1); return o; }
 F(StringFromCLSID) { char t[40]; guid_text(P(Guid, 0), t); return (*P(u64, 1) = (u64)task_text(t)) ? S_OK : E_OUTOFMEMORY; }
 #define f_StringFromIID f_StringFromCLSID
+static const Guid xml_classes[] = {
+    {0xf6d90f11,0x9c73,0x11d3,{0xb3,0x2e,0,0xc0,0x4f,0x99,0x0b,0xb4}},
+    {0x2933bf90,0x7b36,0x11d2,{0xb2,0x0e,0,0xc0,0x4f,0x98,0x3e,0x60}}
+};
 static u32 clsid_from_progid(const char *s, Guid *g) {
     char p[600]; snprintf(p, sizeof(p), "0 %s\\CLSID", s);
     char *t = strlen(s) < 500 ? reg_text(p, NULL) : NULL; bool ok = t && guid_parse(t, g); free(t);
-    if (!ok) memset(g, 0, 16);
+    if (!ok && (!strcasecmp(s,"Msxml2.DOMDocument") || !strcasecmp(s,"MSXML.DOMDocument"))) {
+        *g = xml_classes[strcasecmp(s,"Msxml2.DOMDocument") != 0];
+        return S_OK;
+    }
+    if (!ok) memset(g,0,sizeof *g);
     return ok ? S_OK : CO_E_CLASSSTRING;
 }
 F(CLSIDFromProgID) { char s[600]; if (!arg(c, 0) || !arg(c, 1)) return E_INVALIDARG; w2a(P(u16, 0), -1, s, sizeof(s)); return clsid_from_progid(s, P(Guid, 1)); }
@@ -476,22 +511,31 @@ F(CoReleaseServerProcess) { return 0; }
 F(CoAllowSetForegroundWindow) { return S_OK; }
 F(CoIsHandlerConnected) { return 1; }
 F(CoLockObjectExternal) { return 0; }
-F(CoDisconnectObject) { return 0; }
+static u32 disconnect_exports(void *obj);
+F(CoDisconnectObject) {
+    if (!arg(c, 0) || U32(1)) return E_INVALIDARG;
+    return disconnect_exports(P(void, 0));
+}
 F(CoDisconnectContext) { return 0; }
-F(CoSetProxyBlanket) {
+static u32 client_security_call(Cpu *c, int slot, int count) {
     static const Guid client = { 0x13D, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
     if (!arg(c, 0)) return E_INVALIDARG;
     void *security = NULL;
     u32 hr = com_qi(P(void, 0), &client, &security);
     if (hr) return hr;
     u64 args[8];
-    for (int i = 0; i < 8; i++) args[i] = arg(c, i);
-    hr = com_call(security, 4, 8, args);
+    for (int i = 0; i < count; i++) args[i] = arg(c, i);
+    hr = com_call(security, slot, count, args);
     com_release(security);
     return hr;
 }
-F(CoQueryProxyBlanket) { return E_NOINTERFACE; }
-F(CoCopyProxy) { *P(u64, 1) = arg(c, 0); com_addref(P(void, 0)); return S_OK; }
+F(CoQueryProxyBlanket) { return client_security_call(c, 3, 8); }
+F(CoSetProxyBlanket) { return client_security_call(c, 4, 8); }
+F(CoCopyProxy) {
+    if (!arg(c, 1)) return E_INVALIDARG;
+    *P(u64, 1) = 0;
+    return client_security_call(c, 5, 2);
+}
 F(CoGetCallContext) { if (P(u64, 1)) *P(u64, 1) = 0; return 0x80010117u; } // RPC_E_CALL_COMPLETE
 F(CoSwitchCallContext) { if (P(u64, 1)) *P(u64, 1) = 0; return S_OK; }
 F(CoImpersonateClient) { return 0x80010117u; }
@@ -511,8 +555,33 @@ static u64 context_mark[2]; // chỉ để có một giá trị riêng cho mỗi
 F(CoGetContextToken) { if (!P(u64, 0)) return E_POINTER; if (!com_init && !mta_users) return CO_E_NOTINITIALIZED; *P(u64, 0) = com_init && !com_mta ? self->id : (u64)&context_mark; return S_OK; }
 F(CoGetObjectContext) { if (P(u64, 1)) *P(u64, 1) = 0; return E_NOINTERFACE; }
 F(CoGetDefaultContext) { if (P(u64, 2)) *P(u64, 2) = 0; return E_NOINTERFACE; }
-F(CoIncrementMTAUsage) { atomic_fetch_add(&mta_users, 1); *P(u64, 0) = 0x4d5441; return S_OK; }
-F(CoDecrementMTAUsage) { atomic_fetch_sub(&mta_users, 1); return S_OK; }
+typedef struct MtaLease { struct MtaLease *next; u64 id; } MtaLease;
+static pthread_mutex_t lease_mu = PTHREAD_MUTEX_INITIALIZER;
+static MtaLease *leases;
+static u64 lease_id;
+F(CoIncrementMTAUsage) {
+    if (!arg(c, 0)) return E_POINTER;
+    MtaLease *l = malloc(sizeof *l);
+    if (!l) return E_OUTOFMEMORY;
+    pthread_mutex_lock(&lease_mu);
+    l->next = leases; leases = l; l->id = ++lease_id;
+    atomic_fetch_add(&mta_users, 1);
+    *P(u64, 0) = l->id;
+    pthread_mutex_unlock(&lease_mu);
+    return S_OK;
+}
+F(CoDecrementMTAUsage) {
+    u64 id = arg(c, 0);
+    pthread_mutex_lock(&lease_mu);
+    MtaLease **slot = &leases;
+    while (*slot && (*slot)->id != id) slot = &(*slot)->next;
+    MtaLease *l = *slot;
+    if (l) { *slot = l->next; atomic_fetch_sub(&mta_users, 1); }
+    pthread_mutex_unlock(&lease_mu);
+    if (!l) return 0x80070057u;
+    free(l);
+    return S_OK;
+}
 F(CoEnableCallCancellation) { return S_OK; }
 F(CoDisableCallCancellation) { return S_OK; }
 F(CoCancelCall) { return E_NOINTERFACE; }
@@ -559,27 +628,81 @@ typedef struct { u32 zero, len, magic, pad; u64 text; } HStrRef;            // H
 enum { HSTR = 0x48535452, HREF = 0x48524546 };
 static const u16 *hs_text(u64 h, u32 *n) { static const u16 z[1]; if (!h) { *n = 0; return z; } HStr *s = (HStr *)h; if (s->magic == HREF) { *n = ((HStrRef *)h)->len; return (u16 *)((HStrRef *)h)->text; } *n = s->len; return s->text; }
 static u64 hs_new(const u16 *t, u32 n) { if (!n) return 0; HStr *s = malloc(sizeof(*s) + 2 * (size_t)n + 2); if (!s) return 0; atomic_init(&s->ref, 1); s->len = n; s->magic = HSTR; if (t) memcpy(s->text, t, 2 * (size_t)n); s->text[n] = 0; return (u64)s; }
-F(WindowsCreateString) { if (!arg(c, 2) || (!arg(c, 0) && U32(1))) return E_INVALIDARG; *P(u64, 2) = hs_new(P(u16, 0), U32(1)); return S_OK; }
+static u64 hs_result(u64 *out, const u16 *text, u32 n) {
+    if (!out) return E_INVALIDARG;
+    *out = hs_new(text, n);
+    return n && !*out ? E_OUTOFMEMORY : S_OK;
+}
+F(WindowsCreateString) {
+    if (!arg(c, 0) && U32(1)) return E_INVALIDARG;
+    return hs_result(P(u64, 2), P(u16, 0), U32(1));
+}
+static u64 hs_trim(Cpu *c, bool end) {
+    u32 n, count;
+    const u16 *s = hs_text(arg(c, 0), &n), *set = hs_text(arg(c, 1), &count);
+    if (!count || !arg(c, 2)) return E_INVALIDARG;
+    while (n) {
+        u16 ch = s[end ? n-1 : 0];
+        u32 i = 0;
+        while (i < count && set[i] != ch) i++;
+        if (i == count) break;
+        if (!end) s++;
+        n--;
+    }
+    return hs_result(P(u64, 2), s, n);
+}
+F(WindowsTrimStringStart) { return hs_trim(c, false); }
+F(WindowsTrimStringEnd) { return hs_trim(c, true); }
+F(WindowsReplaceString) {
+    u32 n, a, b;
+    const u16 *s = hs_text(arg(c, 0), &n), *from = hs_text(arg(c, 1), &a);
+    const u16 *to = hs_text(arg(c, 2), &b);
+    u64 *out = P(u64, 3);
+    if (!out || !a) return E_INVALIDARG;
+    u64 size = n;
+    for (u32 i = 0; a <= n-i;) {
+        if (memcmp(s+i, from, 2ull*a)) { i++; continue; }
+        size = size - a + b;
+        if (size > 0xffffffffu) return E_INVALIDARG;
+        i += a;
+    }
+    u64 hr = hs_result(out, NULL, (u32)size);
+    if (hr || !size) return hr;
+    u16 *p = ((HStr *)*out)->text;
+    for (u32 i = 0; i < n;) {
+        if (a <= n-i && !memcmp(s+i, from, 2ull*a)) {
+            memcpy(p, to, 2ull*b);
+            p += b;
+            i += a;
+        } else *p++ = s[i++];
+    }
+    return S_OK;
+}
 F(WindowsCreateStringReference) { HStrRef *r = P(HStrRef, 2); if (!r || !arg(c, 3) || (!arg(c, 0) && U32(1))) return E_INVALIDARG; if (U32(1) && P(u16, 0)[U32(1)]) return E_INVALIDARG; *r = (HStrRef){ 0, U32(1), HREF, 0, arg(c, 0) }; *P(u64, 3) = U32(1) ? (u64)r : 0; return S_OK; }
 F(WindowsDeleteString) { HStr *s = P(HStr, 0); if (s && s->magic == HSTR && atomic_fetch_sub(&s->ref, 1) == 1) { s->magic = 0; free(s); } return S_OK; }
-F(WindowsDuplicateString) { u32 n; if (!arg(c, 1)) return E_INVALIDARG; HStr *s = P(HStr, 0); if (!s) *P(u64, 1) = 0; else if (s->magic == HSTR) { atomic_fetch_add(&s->ref, 1); *P(u64, 1) = (u64)s; } else { const u16 *t = hs_text((u64)s, &n); *P(u64, 1) = hs_new(t, n); } return S_OK; }
+F(WindowsDuplicateString) { u32 n; if (!arg(c, 1)) return E_INVALIDARG; HStr *s = P(HStr, 0); if (!s) *P(u64, 1) = 0; else if (s->magic == HSTR) { atomic_fetch_add(&s->ref, 1); *P(u64, 1) = (u64)s; } else { const u16 *t = hs_text((u64)s, &n); return hs_result(P(u64, 1), t, n); } return S_OK; }
 F(WindowsGetStringLen) { u32 n; hs_text(arg(c, 0), &n); return n; }
 F(WindowsGetStringRawBuffer) { u32 n; const u16 *t = hs_text(arg(c, 0), &n); if (P(u32, 1)) *P(u32, 1) = n; return (u64)t; }
 F(WindowsIsStringEmpty) { u32 n; hs_text(arg(c, 0), &n); return !n; }
 F(WindowsStringHasEmbeddedNull) { u32 n, i = 0; const u16 *t = hs_text(arg(c, 0), &n); while (i < n && t[i]) i++; *P(u32, 1) = i < n; return S_OK; }
 F(WindowsCompareStringOrdinal) { u32 a, b, i = 0; const u16 *x = hs_text(arg(c, 0), &a), *y = hs_text(arg(c, 1), &b); while (i < a && i < b && x[i] == y[i]) i++; *P(i32, 2) = i < a && i < b ? x[i] < y[i] ? -1 : 1 : a == b ? 0 : a < b ? -1 : 1; return S_OK; }
-F(WindowsConcatString) { u32 a, b; const u16 *x = hs_text(arg(c, 0), &a), *y = hs_text(arg(c, 1), &b); u64 h = hs_new(NULL, a + b); if (h) { memcpy(((HStr *)h)->text, x, 2 * (size_t)a); memcpy(((HStr *)h)->text + a, y, 2 * (size_t)b); } *P(u64, 2) = h; return S_OK; }
-F(WindowsSubstring) { u32 n, i = U32(1); const u16 *t = hs_text(arg(c, 0), &n); if (i > n) return 0x8000000Bu; *P(u64, 2) = hs_new(t + i, n - i); return S_OK; }
-F(WindowsSubstringWithSpecifiedLength) { u32 n, i = U32(1), k = U32(2); const u16 *t = hs_text(arg(c, 0), &n); if (i > n || k > n - i) return 0x8000000Bu; *P(u64, 3) = hs_new(t + i, k); return S_OK; }
+F(WindowsConcatString) { u32 a, b; const u16 *x = hs_text(arg(c, 0), &a), *y = hs_text(arg(c, 1), &b); if (!arg(c, 2) || a + b < a) return E_INVALIDARG; u64 h = hs_new(NULL, a + b); if (!h && a + b) return E_OUTOFMEMORY; if (h) { memcpy(((HStr *)h)->text, x, 2 * (size_t)a); memcpy(((HStr *)h)->text + a, y, 2 * (size_t)b); } *P(u64, 2) = h; return S_OK; }
+F(WindowsSubstring) { u32 n, i = U32(1); const u16 *t = hs_text(arg(c, 0), &n); if (i > n) return 0x8000000Bu; return hs_result(P(u64, 2), t + i, n - i); }
+F(WindowsSubstringWithSpecifiedLength) { u32 n, i = U32(1), k = U32(2); const u16 *t = hs_text(arg(c, 0), &n); if (i > n || k > n - i) return 0x8000000Bu; return hs_result(P(u64, 3), t + i, k); }
 F(WindowsPreallocateStringBuffer) { u32 n = U32(0); if (!n) { *P(u64, 1) = (u64)u""; *P(u64, 2) = 0; return S_OK; } HStr *s = (HStr *)hs_new(NULL, n); if (!s) return E_OUTOFMEMORY; *P(u64, 1) = (u64)s->text; *P(u64, 2) = (u64)s; return S_OK; }
 F(WindowsPromoteStringBuffer) { *P(u64, 1) = arg(c, 0); return S_OK; }
 F(WindowsDeleteStringBuffer) { return f_WindowsDeleteString(c); }
-F(RoInitialize) { u32 mta = U32(0) == 1; if (com_init && mta != com_mta) return 0x80010106u; com_mta = mta; return com_init++ ? S_FALSE : S_OK; }
-F(RoUninitialize) { if (com_init) com_init--; return 0; }
+F(RoInitialize) { return apartment_enter(U32(0) == 1); }
+#define f_RoUninitialize f_CoUninitialize
 F(RoGetActivationFactory) { char n[256]; u32 k; const u16 *t = hs_text(arg(c, 0), &k); w2a(t, k, n, sizeof(n)); log_api("lớp WinRT %s chưa có", n); if (P(u64, 2)) *P(u64, 2) = 0; return REGDB_E_CLASSNOTREG; }
 F(RoActivateInstance) { if (P(u64, 1)) *P(u64, 1) = 0; return REGDB_E_CLASSNOTREG; }
-F(RoRegisterForApartmentShutdown) { if (P(u64, 2)) *P(u64, 2) = 1; return S_OK; }
-F(RoUnregisterForApartmentShutdown) { return S_OK; }
+F(RoRegisterForApartmentShutdown) {
+    if (P(u64, 1)) *P(u64, 1) = 0;
+    if (P(u64, 2)) *P(u64, 2) = 0;
+    log_api("WinRT: chưa hỗ trợ RoRegisterForApartmentShutdown");
+    return E_NOTIMPL;
+}
+F(RoUnregisterForApartmentShutdown) { log_api("WinRT: chưa hỗ trợ RoUnregisterForApartmentShutdown"); return E_NOTIMPL; }
 F(RoGetApartmentIdentifier) { *P(u64, 0) = com_mta ? 1 : self->id; return S_OK; }
 F(RoOriginateError) { return 1; }
 #define f_RoOriginateErrorW f_RoOriginateError
@@ -1054,7 +1177,45 @@ static u32 link_create(const Guid *iid, void **out) {
     u32 e = link_query(l, iid, (u64 *)out); link_drop(l); return e;
 }
 static u32 ftm_create(const Guid *iid, void **out) { u64 u = api_address("ole32", "CoCreateFreeThreadedMarshaler"), p = 0, a[2] = { 0, (u64)&p }; u32 e = self ? (u32)guest_call(&self->cpu, u, 2, a) : E_UNEXPECTED; if (e) return e; e = com_qi((void *)p, iid, out); com_release((void *)p); return e; }
+// netlistmgr.h: IDispatch, four enumeration slots, three connectivity getters.
+extern u32 vigil_net_status(void);
+static const Guid nlm_class={0xdcb00c01,0x570f,0x4a9b,{0x8d,0x69,0x19,0x9f,0xdb,0xa5,0x72,0x3b}};
+static const Guid nlm_iid={0xdcb00000,0x570f,0x4a9b,{0x8d,0x69,0x19,0x9f,0xdb,0xa5,0x72,0x3b}};
+typedef struct { u64 vt; _Atomic u32 refs; } Nlm;
+static bool nlm_supports(const Guid *iid) {
+    static const Guid dispatch={0x20400,0,0,{0xc0,0,0,0,0,0,0,0x46}};
+    return guid_eq(iid,&IID_IUnknown)||guid_eq(iid,&nlm_iid)||guid_eq(iid,&dispatch);
+}
+F(nlm_add) { return atomic_fetch_add(&P(Nlm,0)->refs,1)+1; }
+F(nlm_drop) {
+    Nlm *p=P(Nlm,0); u32 left=atomic_fetch_sub(&p->refs,1)-1;
+    if(!left) free(p);
+    return left;
+}
+F(nlm_qi) {
+    if(!arg(c,2)) return E_POINTER;
+    *P(u64,2)=0;
+    if(!arg(c,1)) return E_POINTER;
+    if(!nlm_supports(P(Guid,1))) return E_NOINTERFACE;
+    f_nlm_add(c); *P(u64,2)=arg(c,0); return S_OK;
+}
+F(nlm_info) { if(!arg(c,1)) return E_POINTER; *P(u32,1)=0; return S_OK; }
+F(nlm_internet) { if(!arg(c,1)) return E_POINTER; *P(u16,1)=(vigil_net_status()&0x440)?0xffff:0; return S_OK; }
+F(nlm_connected) { if(!arg(c,1)) return E_POINTER; *P(u16,1)=vigil_net_status()?0xffff:0; return S_OK; }
+F(nlm_status) { if(!arg(c,1)) return E_POINTER; *P(u32,1)=vigil_net_status(); return S_OK; }
+static u32 nlm_create(const Guid *iid,void **out) {
+    static const ApiFn fn[16]={f_nlm_qi,f_nlm_add,f_nlm_drop,f_nlm_info,
+        [11]=f_nlm_internet,[12]=f_nlm_connected,[13]=f_nlm_status};
+    *out=NULL;
+    if(!nlm_supports(iid)) return E_NOINTERFACE;
+    Nlm *p=calloc(1,sizeof *p); if(!p) return E_OUTOFMEMORY;
+    p->vt=com_vtable("INetworkListManager",fn,16);
+    atomic_init(&p->refs,1); *out=p; return S_OK;
+}
+#include "nt_xml.inc"
 __attribute__((constructor)) static void com_own_classes(void) {
+    for (int i=0;i<2;i++) com_register(&xml_classes[i],xml_create);
+    com_register(&nlm_class,nlm_create);
     static const Guid std_git = { 0x323, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
     com_register(&CLSID_ShellLink, link_create); com_register(&std_git, git_create); com_register(&CLSID_InProcFreeMarshaler, ftm_create);
 }
@@ -1082,7 +1243,7 @@ const Api api_com[] = {
     O(ReleaseStgMedium) O(RegisterDragDrop) O(RevokeDragDrop) O(DoDragDrop) O(OleFlushClipboard) O(OleSetClipboard) O(OleGetClipboard) O(OleIsCurrentClipboard) O(OleTranslateColor)
     O(PropVariantClear) O(FreePropVariantArray) O(PropVariantCopy)
     CB(WindowsCreateString) CB(WindowsCreateStringReference) CB(WindowsDeleteString) CB(WindowsDuplicateString) CB(WindowsGetStringLen) CB(WindowsGetStringRawBuffer) CB(WindowsIsStringEmpty)
-    CB(WindowsStringHasEmbeddedNull) CB(WindowsCompareStringOrdinal) CB(WindowsConcatString) CB(WindowsSubstring) CB(WindowsSubstringWithSpecifiedLength) CB(WindowsPreallocateStringBuffer)
+    CB(WindowsStringHasEmbeddedNull) CB(WindowsCompareStringOrdinal) CB(WindowsTrimStringStart) CB(WindowsTrimStringEnd) CB(WindowsReplaceString) CB(WindowsConcatString) CB(WindowsSubstring) CB(WindowsSubstringWithSpecifiedLength) CB(WindowsPreallocateStringBuffer)
     CB(WindowsPromoteStringBuffer) CB(WindowsDeleteStringBuffer) CB(RoInitialize) CB(RoUninitialize) CB(RoGetActivationFactory) CB(RoActivateInstance) CB(RoRegisterForApartmentShutdown)
     CB(RoUnregisterForApartmentShutdown) CB(RoGetApartmentIdentifier) CB(RoOriginateError) CB(RoOriginateErrorW) CB(RoOriginateLanguageException) CB(RoTransformError) CB(RoTransformErrorW)
     CB(RoGetErrorReportingFlags) CB(RoSetErrorReportingFlags) CB(RoCaptureErrorContext) CB(RoClearError) CB(SetRestrictedErrorInfo) CB(GetRestrictedErrorInfo)

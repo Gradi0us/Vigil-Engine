@@ -74,7 +74,7 @@ AW(WTSEnumerateProcessesEx) { u32 *lv = P(u32, 1); u64 p = 0; u32 n = 0; if (!lv
 
 // @dll powrprof
 FAILS(DeletePwrScheme, 5) F(EnumPwrSchemes) { u16 n[32], d[64]; u8 *pol = proc_alloc(400, true); wr4(pol, 1); u32 a = 2 * (u32)(a2w("Balanced", -1, n, 32) + 1), b = 2 * (u32)(a2w("Automatically balances performance", -1, d, 64) + 1); guest_call(c, arg(c, 0), 7, (u64[]){ 0, a, (u64)n, b, (u64)d, (u64)pol, arg(c, 1) }); proc_free(pol); return 1; } F(GetCurrentPowerPolicies) { if (P(u8, 0)) memset(P(u8, 0), 0, 496); return 1; }
-F(PowerReadDCValue) { return CALL("powrprof", "PowerReadDCValueIndex", arg(c, 0), arg(c, 1), arg(c, 2), arg(c, 3), arg(c, 5)); } FAILS(ReadGlobalPwrPolicy, 2) FAILS(ReadProcessorPwrScheme, 2) FAILS(ReadPwrScheme, 2) FAILS(SetActivePwrScheme, 5) FAILS(WriteGlobalPwrPolicy, 5) FAILS(WriteProcessorPwrScheme, 5) FAILS(WritePwrScheme, 5)
+FAILS(ReadGlobalPwrPolicy, 2) FAILS(ReadProcessorPwrScheme, 2) FAILS(ReadPwrScheme, 2) FAILS(SetActivePwrScheme, 5) FAILS(WriteGlobalPwrPolicy, 5) FAILS(WriteProcessorPwrScheme, 5) FAILS(WritePwrScheme, 5)
 
 // ======== pdh: tải CPU, bộ nhớ và vài bộ đếm hay hỏi ========
 // @dll pdh
@@ -167,7 +167,7 @@ static const Api api_n2_sys[] = {
     { "wtsapi32", "WTSVirtualChannelPurgeOutput", f_WTSVirtualChannelPurgeOutput, NULL }, { "wtsapi32", "WTSWaitSystemEvent", f_WTSWaitSystemEvent, NULL },
     { "wtsapi32", "WTSEnumerateSessionsExA", f_WTSEnumerateSessionsExA, NULL }, { "wtsapi32", "WTSEnumerateProcessesExA", f_WTSEnumerateProcessesExA, NULL },
     { "wtsapi32", "WTSEnumerateProcessesExW", f_WTSEnumerateProcessesExW, NULL }, { "powrprof", "DeletePwrScheme", f_DeletePwrScheme, NULL }, { "powrprof", "EnumPwrSchemes", f_EnumPwrSchemes, NULL },
-    { "powrprof", "GetCurrentPowerPolicies", f_GetCurrentPowerPolicies, NULL }, { "powrprof", "PowerReadDCValue", f_PowerReadDCValue, NULL }, { "powrprof", "ReadGlobalPwrPolicy", f_ReadGlobalPwrPolicy, NULL },
+    { "powrprof", "GetCurrentPowerPolicies", f_GetCurrentPowerPolicies, NULL }, { "powrprof", "ReadGlobalPwrPolicy", f_ReadGlobalPwrPolicy, NULL },
     { "powrprof", "ReadProcessorPwrScheme", f_ReadProcessorPwrScheme, NULL }, { "powrprof", "ReadPwrScheme", f_ReadPwrScheme, NULL }, { "powrprof", "SetActivePwrScheme", f_SetActivePwrScheme, NULL },
     { "powrprof", "WriteGlobalPwrPolicy", f_WriteGlobalPwrPolicy, NULL }, { "powrprof", "WriteProcessorPwrScheme", f_WriteProcessorPwrScheme, NULL }, { "powrprof", "WritePwrScheme", f_WritePwrScheme, NULL },
     { "pdh", "PdhOpenQueryA", f_PdhOpenQueryA, NULL }, { "pdh", "PdhOpenQueryW", f_PdhOpenQueryW, NULL }, { "pdh", "PdhCloseQuery", f_PdhCloseQuery, NULL }, { "pdh", "PdhAddCounterA", f_PdhAddCounterA, NULL },

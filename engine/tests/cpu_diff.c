@@ -536,6 +536,8 @@ static u32 undef_flags(const Insn *i, const Cpu *c) { // cờ mà tài liệu In
 
 // ---- chạy và so ----
 static long runs, bad, tested[O_COUNT], failed[O_COUNT];
+// Count only completed one() comparisons, not hash mode, x87 or manual assertions.
+static long compared[O_COUNT], skipped_prep[O_COUNT], undefined_result[O_COUNT], compared32[O_COUNT];
 static void show_code(void) { for (int k = 0; k < code_len; k++) printf("%02x ", code[k]); }
 static bool report(int op, const char *what) {
     failed[op]++;
@@ -619,7 +621,7 @@ static void one(const Enc *t) {
     bool ok = decode((const u8 *)INSN, INSN, &in);
     if (!ok || in.len != code_len || in.op != t->op) { runs++; tested[t->op]++; bad++; snprintf(msg, sizeof msg, "decode %s, dài %d thay vì %d, op %s", ok ? "được" : "hỏng", in.len, code_len, op_name[in.op]); report(t->op, msg); return; }
     for (int k = 0; k < 8; k++) {
-        if (!prep(t, &g, &s)) continue;
+        if (!prep(t, &g, &s)) { skipped_prep[t->op]++; continue; }
         c = s;
         runs++; tested[t->op]++;
         if (hash_mode) {
@@ -647,7 +649,7 @@ static void one(const Enc *t) {
         if (host_amd() && (t->op == O_STOS || t->op == O_LODS || t->op == O_SCAS || t->op == O_CMPS || t->op == O_MOVS) && !(u32)s.r[1]) { static const int rr[3] = { 1, 6, 7 }; for (int k = 0; k < 3; k++) if (nc.r[rr[k]] == s.r[rr[k]] && c.r[rr[k]] == (u32)s.r[rr[k]]) nc.r[rr[k]] = c.r[rr[k]]; }
         if (t->op == O_STMXCSR) { win1[g.target - WIN] &= 0xc0; win2[g.target - WIN] &= 0xc0; }
         u32 um = undef_flags(&in, &s) | 0x10;
-        if ((in.op == O_SHLD || in.op == O_SHRD) && in.size == 2 && ((in.cond ? s.r[RCX] : in.imm) & 31) > 16) continue; // kết quả không được định nghĩa
+        if ((in.op == O_SHLD || in.op == O_SHRD) && in.size == 2 && ((in.cond ? s.r[RCX] : in.imm) & 31) > 16) { undefined_result[t->op]++; continue; } // kết quả không được định nghĩa
         const char *what = NULL;
         u64 rip = *(u32 *)CELL == 2 ? INSN + 64 : INSN + code_len;
         if (c.rip != rip) { what = "rip"; snprintf(msg, sizeof msg, "rip %#llx, CPU %#llx", (unsigned long long)c.rip, (unsigned long long)rip); }
@@ -681,6 +683,7 @@ static void one(const Enc *t) {
             for (int r = 0; r < 8 && !what; r++) { F80 v = st_of(&c, (c.ftop + r) & 7); if (memcmp(&v.m, nc.fx + 32 + 16 * r, 8) || memcmp(&v.se, nc.fx + 40 + 16 * r, 2)) { u64 m; memcpy(&m, nc.fx + 32 + 16 * r, 8); what = msg; snprintf(msg, sizeof msg, "mm%d = %016llx, CPU %016llx (mã %02x)", r, (unsigned long long)v.m, (unsigned long long)m, t->opc); } }
             if (!what && (h[0] != c.fcw || h[1] != ((c.fsw & 0x477f) | c.ftop << 11) || nc.fx[4] != c.ftag)) { what = msg; snprintf(msg, sizeof msg, "fsw %x tag %x, CPU %x %x (mã %02x, trước %x %x)", (c.fsw & 0x477f) | c.ftop << 11, c.ftag, h[1], nc.fx[4], t->opc, (s.fsw & 0x477f) | s.ftop << 11, s.ftag); }
         }
+        compared[t->op]++;
         if (what) { bad++; report(t->op, msg); }
     }
 }
@@ -854,7 +857,33 @@ static void by_hand(void) {
         c.r[RAX] = 7; c.r[RCX] = 0; run_bytes(&c, "0fa2"); expect(O_CPUID, !(c.r[RBX] & 0xdc230000) && (c.r[RBX] >> 5 & 1) == (u64)on && (c.r[RBX] & 0x20040108) == 0x20040108 && !(c.r[RCX] & 0x700), "lá 7");
         c.r[RAX] = 13; c.r[RCX] = 0; run_bytes(&c, "0fa2"); expect(O_CPUID, on ? c.r[RAX] == 7 && c.r[RBX] == 832 && c.r[RCX] == 832 : !c.r[RAX], "lá 13");
         c.r[RAX] = 13; c.r[RCX] = 2; run_bytes(&c, "0fa2"); expect(O_CPUID, on ? c.r[RAX] == 256 && c.r[RBX] == 576 : !c.r[RAX], "lá 13, phần 2");
-        c.r[RCX] = 0; run_bytes(&c, "0f01d0"); expect(O_XGETBV, c.r[RAX] == (on ? 7 : 3) && c.r[RDX] == 0, "XCR0");
+        c.r[RAX] = 13; c.r[RCX] = 1; run_bytes(&c, "0fa2");
+        expect(O_CPUID, (c.r[RAX] & 4) == (on ? 4u : 0u), "CPUID XGETBV(1)");
+        c.r[RDI] = WIN;
+        if (on) {
+            c.r[RCX] = 1ull << 32;
+            expect(O_XGETBV, !run_bytes(&c, "0f01d0") && c.r[RAX] == 7 && !c.r[RDX], "XCR0 ignores high RCX");
+            c.fcw = 0x37f;
+            for (int high = 0; high < 2; high++) {
+                c.yh[15].q[1] = high;
+                c.r[RCX] = 1;
+                expect(O_XGETBV, !run_bytes(&c, "0f01d0") && c.r[RAX] == (high ? 6u : 2u) && !c.r[RDX], "XINUSE YMM");
+                u64 in_use = c.r[RAX];
+                memset((void *)WIN, 0, 832); c.r[RAX] = 7;
+                expect(O_XSAVE, !run_bytes(&c, "0fae27") && *(u64 *)(WIN + 512) == in_use, "XINUSE vs XSAVE");
+            }
+            c.yh[15].q[1] = 0;
+        } else {
+            const char *illegal[] = { "0f01d0", "0fae27", "0fae2f", "0fae37", "0fc727", "c5f877", "c5fc1007", "c5f8ae17" };
+            c.r[RCX] = 0;
+            for (size_t k = 0; k < sizeof illegal / sizeof *illegal; k++)
+                expect(O_UD2, run_bytes(&c, illegal[k]) == 100 + SIGILL && c.trap == 0xC000001D && c.rip == INSN, illegal[k]);
+            c.r[RAX] = 0xf0; c.r[RCX] = 0xff;
+            expect(O_ANDN, !run_bytes(&c, "c4e278f2c1") && c.r[RAX] == 15, "BMI remains available without AVX");
+        }
+        c.r[RCX] = 2; c.r[RAX] = 123; c.r[RDX] = 456;
+        expect(O_XGETBV, run_bytes(&c, "0f01d0") == 100 + SIGILL && c.trap == (on ? 0xC0000005 : 0xC000001D)
+            && c.rip == INSN && c.r[RAX] == 123 && c.r[RDX] == 456, "XGETBV fault preserves registers");
         cpu_avx = was;
     }
     c.r[RAX] = 0x80000001; run_bytes(&c, "0fa2"); expect(O_CPUID, (c.r[RCX] & 1) && (c.r[RDX] >> 29 & 1), "lá 80000001");
@@ -1112,8 +1141,8 @@ static void by_mode32(long rounds) {
             if (!what && f) { what = msg; snprintf(msg, sizeof msg, "cờ %x, CPU %x (trước %x, eax %x, ecx %x)", cpu_eflags(&c), out[8], in[8], in[0], in[1]); }
             if (!what && memcmp((void *)WIN, m1, WINSZ)) what = "bộ nhớ";
         }
-        done++; runs++; tested[i.op]++;
-        if (what) { bad++; if (wrong++ < 12) { printf("SAI 32 bit %s [", q->name); for (int j = 0; j < len; j++) printf("%02x ", ins[j]); printf("]: %s\n", what); } }
+        done++; runs++; tested[i.op]++; compared32[i.op]++;
+        if (what) { bad++; failed[i.op]++; if (wrong++ < 12) { printf("SAI 32 bit %s [", q->name); for (int j = 0; j < len; j++) printf("%02x ", ins[j]); printf("]: %s\n", what); } }
     }
     wow_on = false;
     printf("mã 32 bit: %ld lệnh, %ld sai\n", done, wrong);
@@ -1159,6 +1188,16 @@ int main(int argc, char **argv) {
 #ifdef __x86_64__
     if (!only87) by_mode32(rounds);
 #endif
+    const char *csv = getenv("VG_CPU_COVERAGE");
+    if (csv && *csv) {
+        FILE *f = fopen(csv, "w");
+        if (!f) { perror(csv); return 2; }
+        fprintf(f, "op,observed,compared64,compared32,skipped_prep64,skipped_undefined64,failed\n");
+        for (int k = 0; k < O_COUNT; k++)
+            fprintf(f, "%s,%ld,%ld,%ld,%ld,%ld,%ld\n", op_name[k], tested[k], compared[k], compared32[k], skipped_prep[k], undefined_result[k], failed[k]);
+        int err = ferror(f);
+        if (fclose(f) || err) { perror(csv); return 2; }
+    }
     int n = 0;
     for (int k = 0; k < O_COUNT; k++) if (!tested[k]) printf("%s%s", n++ ? " " : "chưa thử: ", op_name[k]);
     if (n) printf("\n");

@@ -163,20 +163,37 @@ extern u8 *ms_cab_folder(const u8 *, size_t, u32, u32 *);
 static bool cab_ok(const u8 *b, size_t n) { return n >= 36 && rd4(b) == 0x4643534D && b[25] == 1; }
 // @dll cabinet
 typedef struct { u32 magic; u64 alloc, free_, open, read, write, close, seek, erf; } Fdi; enum { FDI_MAGIC = 0x49444656 };
-F(FDICreate) { Fdi *f = calloc(1, sizeof *f); *f = (Fdi){ FDI_MAGIC, arg(c, 0), arg(c, 1), arg(c, 2), arg(c, 3), arg(c, 4), arg(c, 5), arg(c, 6), arg(c, 8) }; if (P(u32, 8)) memset(P(u32, 8), 0, 12); return (u64)f; }
+F(FDICreate) { if(getenv("VIGIL_HISTORY")) fprintf(stderr,"[CAB27] create\n"); Fdi *f = calloc(1, sizeof *f); if (!f) return 0; *f = (Fdi){ FDI_MAGIC, arg(c, 0), arg(c, 1), arg(c, 2), arg(c, 3), arg(c, 4), arg(c, 5), arg(c, 6), arg(c, 8) }; if (P(u32, 8)) memset(P(u32, 8), 0, 12); return (u64)f; }
 F(FDIDestroy) { Fdi *f = P(Fdi, 0); if (!f || f->magic != FDI_MAGIC) return fail(c, 6); f->magic = 0; free(f); return 1; } F(FDITruncateCabinet) { return 0; }
 static bool fdi_err(Fdi *f, u32 e, u32 os) { if (f->erf) { u32 *p = (u32 *)f->erf; p[0] = e; p[1] = os; p[2] = 1; } return false; }
 F(FDIIsCabinet) { Fdi *f = P(Fdi, 0); u8 *h = proc_alloc(40, true); u64 fh = arg(c, 1); u32 at = (u32)guest_call(c, f->seek, 3, (u64[]){ fh, 0, 1 }); u32 n = (u32)guest_call(c, f->read, 3, (u64[]){ fh, (u64)h, 36 }); guest_call(c, f->seek, 3, (u64[]){ fh, at, 0 }); bool ok = n == 36 && cab_ok(h, 36); u32 *o = P(u32, 2); if (ok && o) { o[0] = rd4(h + 8); wr2(o + 1, rd2(h + 26)); wr2((u8 *)o + 6, rd2(h + 28)); wr2(o + 2, rd2(h + 32)); wr2((u8 *)o + 10, rd2(h + 34)); o[3] = rd2(h + 30) >> 2 & 1; o[4] = rd2(h + 30) & 1; o[5] = rd2(h + 30) >> 1 & 1; } proc_free(h); return ok; }
-F(FDICopy) { // (h, tên cab, thư mục, cờ, báo, giải mã, dữ liệu)
+// Convert the internal wide record to the 40-byte WOW FDINOTIFICATION.
+// Keep the wide record intact between COPY_FILE and CLOSE_FILE_INFO.
+static u64 fdi_notify(Cpu *c,u64 cb,u32 event,u8 *fd) {
+    if (!wow_on) return guest_call(c,cb,2,(u64[]){event,(u64)fd});
+    u8 *x=fd+64;
+    wr4(x,rd4(fd));
+    for (int j=0;j<5;j++) wr4(x+4+j*4,(u32)rd8(fd+8+j*8));
+    memcpy(x+24,fd+48,16);
+    // Static host strings are outside the guest address space.
+    if (event==0) {
+        x[40]=0;
+        wr4(x+4,(u32)(u64)(x+40));
+        wr4(x+8,(u32)(u64)(x+40));
+        if (rd8(fd+24)>UINT32_MAX) wr4(x+12,(u32)(u64)(x+40));
+    }
+    return guest_call(c,cb,2,(u64[]){event,(u64)x});
+}
+F(FDICopy) { if(getenv("VIGIL_HISTORY")) fprintf(stderr,"[CAB27] copy\n"); // (h, tên cab, thư mục, cờ, báo, giải mã, dữ liệu)
     Fdi *f = P(Fdi, 0); if (!f || f->magic != FDI_MAGIC) return fail(c, 6); u64 cb = arg(c, 4), pv = arg(c, 6); char *path = proc_alloc(1100, true); snprintf(path, 1100, "%s%s", P(char, 2) ? P(char, 2) : "", P(char, 1)); u64 h = guest_call(c, f->open, 3, (u64[]){ (u64)path, 0x8000, 0x180 }); if ((i64)h == -1 || (u32)h == ~0u) { proc_free(path); return fdi_err(f, 1, 2); } // FDIERROR_CABINET_NOT_FOUND
     size_t n = 0, cap = 1 << 16; u8 *b = proc_alloc(cap, false); for (;;) { if (cap - n < 32768) b = proc_realloc(b, cap *= 2); u32 r = (u32)guest_call(c, f->read, 3, (u64[]){ h, (u64)(b + n), 32768 }); if (!r || r == ~0u) break; n += r; } guest_call(c, f->close, 1, &h);
-    bool ok = cab_ok(b, n); u32 err = ok ? 0 : 2; u8 *fd = proc_alloc(64, true); if (ok) { wr8(fd + 32, pv); wr2(fd + 48, rd2(b + 34)); wr2(fd + 46, rd2(b + 32)); wr8(fd + 8, (u64)""); wr8(fd + 16, (u64)""); wr8(fd + 24, arg(c, 2) ? arg(c, 2) : (u64)""); wr2(fd + 50, 0); if ((u32)guest_call(c, cb, 2, (u64[]){ 0, (u64)fd }) == ~0u) ok = false, err = 11; }
+    bool ok = cab_ok(b, n); u32 err = ok ? 0 : 2; u8 *fd = proc_alloc(wow_on ? 105 : 64, true); if (ok) { wr8(fd + 32, pv); wr2(fd + 56, rd2(b + 34)); wr2(fd + 54, rd2(b + 32)); wr8(fd + 8, (u64)""); wr8(fd + 16, (u64)""); wr8(fd + 24, arg(c, 2) ? arg(c, 2) : (u64)""); wr2(fd + 50, 0); if ((u32)fdi_notify(c,cb,0,fd) == ~0u) ok = false, err = 11; }
     u32 at = ok ? rd4(b + 16) : 0, nf = ok ? rd2(b + 28) : 0, cur = ~0u, fn = 0; u8 *data = NULL;
-    for (u32 i = 0; ok && i < nf; i++) { if (at + 17 > n) { ok = false; err = 4; break; } u8 *e = b + at; u32 sz = rd4(e), off = rd4(e + 4), fo = rd2(e + 8); size_t nl = strnlen((char *)e + 16, n - at - 16); if (at + 16 + nl >= n) { ok = false; err = 4; break; } at += 16 + (u32)nl + 1; if (fo >= 0xFFFD) { memset(fd, 0, 64); wr8(fd + 8, (u64)(e + 16)); wr8(fd + 32, pv); guest_call(c, cb, 2, (u64[]){ 1, (u64)fd }); continue; } // tệp nối sang cab khác
-        memset(fd, 0, 64); wr4(fd, sz); wr8(fd + 8, (u64)(e + 16)); wr8(fd + 32, pv); wr2(fd + 48, rd2(e + 10)); wr2(fd + 50, rd2(e + 12)); wr2(fd + 52, rd2(e + 14)); wr2(fd + 56, (u16)fo); u64 o = guest_call(c, cb, 2, (u64[]){ 2, (u64)fd }); if (!o) continue; if ((i64)o == -1 || (u32)o == ~0u) { ok = false; err = 11; break; }
+    for (u32 i = 0; ok && i < nf; i++) { if (at + 17 > n) { ok = false; err = 4; break; } u8 *e = b + at; u32 sz = rd4(e), off = rd4(e + 4), fo = rd2(e + 8); size_t nl = strnlen((char *)e + 16, n - at - 16); if (at + 16 + nl >= n) { ok = false; err = 4; break; } at += 16 + (u32)nl + 1; if (fo >= 0xFFFD) { memset(fd, 0, 64); wr8(fd + 8, (u64)(e + 16)); wr8(fd + 32, pv); fdi_notify(c,cb,1,fd); continue; } // tệp nối sang cab khác
+        memset(fd, 0, 64); wr4(fd, sz); wr8(fd + 8, (u64)(e + 16)); wr8(fd + 32, pv); wr2(fd + 48, rd2(e + 10)); wr2(fd + 50, rd2(e + 12)); wr2(fd + 52, rd2(e + 14)); wr2(fd + 58, (u16)fo); u64 o = fdi_notify(c,cb,2,fd); if (!o) continue; if ((i64)o == -1 || (u32)o == ~0u) { ok = false; err = 11; break; }
         if (fo != cur) { free(data); data = ms_cab_folder(b, n, fo, &fn); cur = fo; } if (!data || off > fn || sz > fn - off) { guest_call(c, f->close, 1, &o); ok = false; err = 7; break; }
         u8 *t = proc_alloc(sz + 1ull, false); memcpy(t, data + off, sz); u32 w = 0; while (w < sz) { u32 k = sz - w < 32768 ? sz - w : 32768, r = (u32)guest_call(c, f->write, 3, (u64[]){ o, (u64)(t + w), k }); if (r != k) break; w += k; } proc_free(t); if (w < sz) { guest_call(c, f->close, 1, &o); ok = false; err = 8; break; }
-        wr8(fd + 40, o); wr4(fd, (rd2(e + 14) & 0x40) != 0); if (!(u32)guest_call(c, cb, 2, (u64[]){ 3, (u64)fd })) { ok = false; err = 11; } }
+        wr8(fd + 40, o); wr4(fd, (rd2(e + 14) & 0x40) != 0); if (!(u32)fdi_notify(c,cb,3,fd)) { ok = false; err = 11; } }
     free(data); proc_free(fd); proc_free(b); proc_free(path); return ok ? (fdi_err(f, 0, 0), 1) : fdi_err(f, err, 0); }
 FAILS(FCICreate, 50) FAILS(FCIAddFile, 50) FAILS(FCIFlushCabinet, 50) FAILS(FCIFlushFolder, 50) FAILS(FCIDestroy, 50) F(DllGetVersion) { u32 *o = P(u32, 0); o[1] = 5; o[2] = 0; o[3] = 19041; o[4] = 2; return 0; } F(GetDllVersion) { return (u64)"5.00.19041.1"; }
 FAILS(CreateCompressor, 50) FAILS(CreateDecompressor, 50) FAILS(Compress, 6) FAILS(Decompress, 6) FAILS(CloseCompressor, 6) FAILS(CloseDecompressor, 6) FAILS(ResetCompressor, 6) FAILS(ResetDecompressor, 6)
@@ -203,7 +220,6 @@ LZ(LZOpenFileA, 3) LZ(LZOpenFileW, 3) LZ(LZRead, 3) LZ(LZSeek, 3) LZ(LZClose, 1)
 // @dll msi
 AW(MsiReinstallFeature) { log_api("MSI: MsiReinstallFeature (chua ho tro)"); return 1605; }
 AW(MsiConfigureFeature) { log_api("MSI: MsiConfigureFeature (chua ho tro)"); return 1605; }
-AW(MsiGetProductInfoEx) { log_api("MSI: MsiGetProductInfoEx (chua ho tro)"); return 1605; }
 AW(MsiIsProductElevated) { log_api("MSI: MsiIsProductElevated (chua ho tro)"); return 1605; }
 AW(MsiApplyPatch) { log_api("MSI: MsiApplyPatch (chua ho tro)"); return 1635; }
 AW(MsiGetPatchInfo) { log_api("MSI: MsiGetPatchInfo (chua ho tro)"); return 1647; }
@@ -223,7 +239,6 @@ AW(MsiProvideQualifiedComponent) { log_api("MSI: MsiProvideQualifiedComponent (c
 AW(MsiGetShortcutTarget) { log_api("MSI: MsiGetShortcutTarget (chua ho tro)"); return 1627; }
 AW(MsiEnumProducts) { log_api("MSI: MsiEnumProducts (chua ho tro)"); return 259; }
 AW(MsiEnumProductsEx) { log_api("MSI: MsiEnumProductsEx (chua ho tro)"); return 259; }
-AW(MsiEnumRelatedProducts) { log_api("MSI: MsiEnumRelatedProducts (chua ho tro)"); return 259; }
 AW(MsiEnumFeatures) { log_api("MSI: MsiEnumFeatures (chua ho tro)"); return 1605; }
 AW(MsiEnumComponents) { log_api("MSI: MsiEnumComponents (chua ho tro)"); return 259; }
 AW(MsiEnumClients) { log_api("MSI: MsiEnumClients (chua ho tro)"); return 1607; }
@@ -587,7 +602,7 @@ static const Api api_n2_dll[] = {
 
     { "msi", "MsiReinstallFeatureA", f_MsiReinstallFeatureA, NULL }, { "msi", "MsiReinstallFeatureW", f_MsiReinstallFeatureW, NULL },
     { "msi", "MsiConfigureFeatureA", f_MsiConfigureFeatureA, NULL }, { "msi", "MsiConfigureFeatureW", f_MsiConfigureFeatureW, NULL },
-    { "msi", "MsiGetProductInfoExA", f_MsiGetProductInfoExA, NULL }, { "msi", "MsiGetProductInfoExW", f_MsiGetProductInfoExW, NULL },
+
     { "msi", "MsiIsProductElevatedA", f_MsiIsProductElevatedA, NULL },
     { "msi", "MsiIsProductElevatedW", f_MsiIsProductElevatedW, NULL }, { "msi", "MsiApplyPatchA", f_MsiApplyPatchA, NULL }, { "msi", "MsiApplyPatchW", f_MsiApplyPatchW, NULL },
     { "msi", "MsiGetPatchInfoA", f_MsiGetPatchInfoA, NULL }, { "msi", "MsiGetPatchInfoW", f_MsiGetPatchInfoW, NULL }, { "msi", "MsiGetFeatureUsageA", f_MsiGetFeatureUsageA, NULL },
@@ -603,7 +618,7 @@ static const Api api_n2_dll[] = {
     { "msi", "MsiProvideComponentA", f_MsiProvideComponentA, NULL }, { "msi", "MsiProvideComponentW", f_MsiProvideComponentW, NULL }, { "msi", "MsiProvideQualifiedComponentA", f_MsiProvideQualifiedComponentA, NULL },
     { "msi", "MsiProvideQualifiedComponentW", f_MsiProvideQualifiedComponentW, NULL }, { "msi", "MsiGetShortcutTargetA", f_MsiGetShortcutTargetA, NULL }, { "msi", "MsiGetShortcutTargetW", f_MsiGetShortcutTargetW, NULL },
     { "msi", "MsiEnumProductsA", f_MsiEnumProductsA, NULL }, { "msi", "MsiEnumProductsW", f_MsiEnumProductsW, NULL }, { "msi", "MsiEnumProductsExA", f_MsiEnumProductsExA, NULL },
-    { "msi", "MsiEnumProductsExW", f_MsiEnumProductsExW, NULL }, { "msi", "MsiEnumRelatedProductsA", f_MsiEnumRelatedProductsA, NULL }, { "msi", "MsiEnumRelatedProductsW", f_MsiEnumRelatedProductsW, NULL },
+    { "msi", "MsiEnumProductsExW", f_MsiEnumProductsExW, NULL },
     { "msi", "MsiEnumFeaturesA", f_MsiEnumFeaturesA, NULL }, { "msi", "MsiEnumFeaturesW", f_MsiEnumFeaturesW, NULL }, { "msi", "MsiEnumComponentsA", f_MsiEnumComponentsA, NULL },
     { "msi", "MsiEnumComponentsW", f_MsiEnumComponentsW, NULL }, { "msi", "MsiEnumClientsA", f_MsiEnumClientsA, NULL }, { "msi", "MsiEnumClientsW", f_MsiEnumClientsW, NULL }, { "msi", "MsiEnumPatchesA", f_MsiEnumPatchesA, NULL },
     { "msi", "MsiEnumPatchesW", f_MsiEnumPatchesW, NULL }, { "msi", "MsiEnumPatchesExA", f_MsiEnumPatchesExA, NULL }, { "msi", "MsiEnumPatchesExW", f_MsiEnumPatchesExW, NULL },

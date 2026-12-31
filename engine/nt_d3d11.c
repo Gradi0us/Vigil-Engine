@@ -1,6 +1,7 @@
 // d3d11.dll, d3d10.dll, d3d10_1.dll, d3d10core.dll của engine: phần COM, kiểm tham số, trạng thái và đếm lượt giữ. Việc vẽ nằm ở d3d_gfx.c.
 // Mỗi đối tượng có hai bộ đếm: lượt giữ của chương trình và lượt gắn trong ngữ cảnh. Hết lượt của chương trình mà còn gắn thì vẫn sống, GetX trả lại đúng con trỏ cũ.
 // D3D10 dùng chung lõi: đối tượng của thiết bị D3D10 chỉ khác bảng hàm; hàm nào cùng tham số thì dùng chung.
+#include "metric_api.h"
 #include "d3d.h"
 #include "toi_uu.h"
 #include "canh.h"
@@ -18,8 +19,16 @@ static _Atomic u32 scene_serial11 = 1;
 #include "d3d_bc.h"
 #include "nt_obj.h"
 #include <sched.h>
+#include <unistd.h>
 #include <stddef.h>
 #include <time.h>
+#include <errno.h>
+#include <limits.h>
+#include <linux/futex.h>
+#include <signal.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
 
 #define F(n) static u64 n(__attribute__((unused)) Cpu *c)
 #define HOLD (1ull << 32)
@@ -35,10 +44,21 @@ enum { CPU_WRITE = 0x10000, CPU_READ = 0x20000 };
 enum { M_MIPS = 1, M_SHARED = 2, M_CUBE = 4, M_INDIRECT = 0x10, M_RAW = 0x20, M_STRUCT = 0x40, M_CLAMP = 0x80, M_KEYED = 0x100, M_NT = 0x800, M_TILED = 0x40000 };
 
 typedef struct Dv Dv; typedef struct Cx Cx; typedef struct Gam Gam;
-typedef struct Priv { struct Priv *next; Guid id; u32 size; bool unk; u8 data[]; } Priv;
+typedef struct Priv { struct Priv *next; Guid id; u32 size; _Atomic u32 refs; bool unk; u8 data[]; } Priv;
 typedef struct Ob { u64 vt; _Atomic u64 ref; Dv *dev; Priv *priv; struct Ob *next; u8 kind, sub; } Ob; // ref: 32 bit thấp là lượt của chương trình, 32 bit cao là lượt gắn. next: danh sách gộp trùng
 typedef struct { u64 vt; Ob *own; } Sub;            // giao diện phụ, cùng đời với đối tượng chính
-typedef struct { _Atomic int ref; pthread_mutex_t mu; pthread_cond_t cv; u64 key; Dv *who; } Keyed; // IDXGIKeyedMutex, chung cho mọi thiết bị đã mở tài nguyên. who: thiết bị đang giữ
+// Shared memory contains no process-local pointers. Ownership protects the pixel
+// payload. The monotonically changing serial is also a process-shared futex.
+typedef struct {
+    u32 version, w, h, fmt, bind;
+    _Atomic u32 owner, serial;
+    _Atomic u64 key;
+    u8 pixels[];
+} Shared11;
+typedef struct {
+    _Atomic int ref; pthread_mutex_t mu; pthread_cond_t cv; u64 key; Dv *who;
+    Shared11 *ipc; size_t bytes; u32 serial;
+} Keyed;
 typedef struct Res Res;
 struct Res {
     Ob o; u32 generation; Sub surf, dxres, km; Keyed *key; Res *from; u64 share; GBuf *b; GTex *t; const DxFmt *f;
@@ -81,7 +101,43 @@ struct Cx {
     ScenePending11 pending;
 };
 _Static_assert(offsetof(Cx, o) == 0, "Cx must start with the COM object");
-struct Dv { Ob o; Gam *gam; Sub mt, note, video; Dev *d; Cx *imm; u32 level, flags, except; bool d10, prot; pthread_mutex_t mu, ctx_mu; Ob *states[256]; bool so_compute; };
+typedef struct Removal11 { struct Removal11 *next; u64 event; u32 cookie; } Removal11;
+enum { CAP_LOGIC11 = 1, CAP_VERTEX_STORE11 = 2, CAP_FRAGMENT_STORE11 = 4,
+       CAP_SAMPLES11 = 8, CAP_UAV64_11 = 16, CAP_CB11 = 32,
+       CAP_BGR11 = 64, CAP_TYPED11 = 128, CAP_LIMIT11 = 256, CAP_REQUIRED11 = 511 };
+typedef struct { u32 missing, sample_mask, format_missing; bool cb_offset; } D3D11Capabilities;
+static D3D11Capabilities caps11(const Dev *dev) {
+    const VkPhysicalDeviceLimits *l = &dev->props.limits;
+    D3D11Capabilities c = { .sample_mask = l->framebufferNoAttachmentsSampleCounts,
+        .cb_offset = l->maxUniformBufferRange >= 65536 && l->minUniformBufferOffsetAlignment <= 256 };
+    if (!dev->f.logicOp) c.missing |= CAP_LOGIC11;
+    if (!dev->f.vertexPipelineStoresAndAtomics) c.missing |= CAP_VERTEX_STORE11;
+    if (!dev->f.fragmentStoresAndAtomics) c.missing |= CAP_FRAGMENT_STORE11;
+    if ((c.sample_mask & 29u) != 29u) c.missing |= CAP_SAMPLES11;
+    if (l->maxPerStageDescriptorStorageBuffers < UAVS || l->maxPerStageDescriptorStorageImages < UAVS ||
+        l->maxDescriptorSetStorageBuffers < UAVS || l->maxDescriptorSetStorageImages < UAVS ||
+        l->maxFragmentCombinedOutputResources < UAVS) c.missing |= CAP_UAV64_11;
+    if (!c.cb_offset) c.missing |= CAP_CB11;
+    if (l->maxImageDimension1D < 16384 || l->maxImageDimension3D < 2048 ||
+        l->maxImageArrayLayers < 2048 || l->maxColorAttachments < 8 ||
+        l->maxComputeWorkGroupInvocations < 1024) c.missing |= CAP_LIMIT11;
+    // Only queried during device creation. R32 integer images also require atomics.
+    static const u32 formats[] = {85,86,115,41,42,43};
+    for (u32 i = 0; i < 6; ++i) {
+        const DxFmt *fmt = dx_format(formats[i]);
+        VkFormatProperties2 props = { .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2 };
+        if (fmt && fmt->vk) dev->vkGetPhysicalDeviceFormatProperties2(dev->phys, fmt->vk, &props);
+        VkFormatFeatureFlags need = i < 3 ? VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT : VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
+        if (i >= 4) need |= VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT;
+        if ((props.formatProperties.optimalTilingFeatures & need) != need) {
+            c.format_missing |= 1u << i;
+            c.missing |= i < 3 ? CAP_BGR11 : CAP_TYPED11;
+        }
+    }
+    return c;
+}
+struct Dv { Ob o; D3D11Capabilities caps; Gam *gam; Sub mt, note, video; Dev *d; Cx *imm; u32 level, flags, except; bool d10, prot; pthread_mutex_t mu, ctx_mu; Ob *states[256]; bool so_compute; Removal11 *removed; u32 last_cookie; };
 typedef struct { u32 left, top, front, right, bottom, back; } Box;
 typedef struct { u64 p; u32 row, slice; } Mapped;
 
@@ -141,14 +197,19 @@ static inline Cx *cx_of(Cpu *c) {
     if (x->draws) draw_wait(x);
     return x;
 }
-static void priv_free(Priv *p) { if (p->unk && *(u64 *)p->data && self) com_call(*(void **)p->data, 2, 0, NULL); free(p); }
+// Gi? b?n ghi khi g?i AddRef ngo?i kh?a, k? c? khi b? thay th? ??ng th?i.
+static void priv_free(Priv *p) {
+    if (atomic_fetch_sub_explicit(&p->refs, 1, memory_order_acq_rel) != 1) return;
+    if (p->unk && self) { void *u; memcpy(&u, p->data, sizeof u); com_call(u, 2, 0, NULL); }
+    free(p);
+}
 static u32 priv_set(Ob *o, const Guid *id, u32 size, const void *data, bool unk) {
     Priv *n = NULL;
     if (!id) return E_INVALIDARG;
     if (data) {
         if (!(n = malloc(sizeof *n + size))) return E_OUTOFMEMORY;
-        n->id = *id; n->size = size; n->unk = unk; memcpy(n->data, data, size);
-        if (unk) com_call(*(void *const *)data, 1, 0, NULL);
+        atomic_init(&n->refs, 1); n->id = *id; n->size = size; n->unk = unk; memcpy(n->data, data, size);
+        if (unk) { void *u; memcpy(&u, data, sizeof u); com_call(u, 1, 0, NULL); }
     }
     Dv *d = o->dev; Priv *old = NULL;
     pthread_mutex_lock(&d->mu);
@@ -166,14 +227,14 @@ static u32 priv_get(Ob *o, const Guid *id, u32 *size, void *data) {
     if (!p) *size = 0;
     else if (!data) { *size = p->size; r = D3D_OK; }
     else if (*size < p->size) { *size = p->size; r = DXGI_ERROR_MORE_DATA; }
-    else { memcpy(data, p->data, p->size); *size = p->size; r = D3D_OK; if (p->unk) unk = *(void **)p->data; }
+    else { memcpy(data, p->data, p->size); *size = p->size; r = D3D_OK; if (p->unk) { atomic_fetch_add_explicit(&p->refs, 1, memory_order_relaxed); memcpy(&unk, p->data, sizeof unk); } }
     pthread_mutex_unlock(&d->mu);
-    if (unk) com_call(unk, 1, 0, NULL);
+    if (unk) { com_call(unk, 1, 0, NULL); priv_free(p); }
     return r;
 }
 F(o_GetPrivateData) { return priv_get(P(Ob, 0), P(Guid, 1), P(u32, 2), P(void, 3)); }
 F(o_SetPrivateData) { return priv_set(P(Ob, 0), P(Guid, 1), U32(2), P(void, 3), false); }
-F(o_SetPrivateDataInterface) { u64 u = arg(c, 2); return priv_set(P(Ob, 0), P(Guid, 1), 8, u ? &u : NULL, true); }
+F(o_SetPrivateDataInterface) { u64 u = arg(c, 2); return priv_set(P(Ob, 0), P(Guid, 1), 8, &u, u != 0); }
 
 // ======== tài nguyên ========
 F(r_GetType) { if (P(u32, 1)) *P(u32, 1) = P(Ob, 0)->kind - K_BUF + 1u; return 0; }
@@ -207,8 +268,8 @@ static u32 g_use(u32 bind, u32 misc) {
 }
 static u32 make_buffer(Dv *d, u32 size, u32 usage, u32 bind, u32 cpu, u32 misc, u32 stride, const Init11 *init, void **out) {
     if (out) *out = NULL;
-    if (!size || (init && !init->p) || !usage_ok(usage, bind, cpu, init != NULL)) return E_INVALIDARG;
-    if (bind & B_CONST && (bind != B_CONST || (size & 15 && d->level < 0xb100) || (size > 65536 && d->level < 0xb100))) return E_INVALIDARG;
+    if (!size || (bind & B_DS) || (init && !init->p) || !usage_ok(usage, bind, cpu, init != NULL)) return E_INVALIDARG;
+    if (bind & B_CONST && (bind != B_CONST || (size & 15) || (size > 65536 && (d->d10 || !d->caps.cb_offset)))) return E_INVALIDARG;
     if (misc & M_STRUCT && (!stride || stride & 3 || stride > 2048 || size % stride || misc & M_RAW)) return E_INVALIDARG;
     if (!out) return D3D_FALSE;
     Res *r = ob_new(d, sizeof *r, K_BUF, 0); if (!r) return E_OUTOFMEMORY;
@@ -231,6 +292,20 @@ static u32 make_planar(Dv *d, int kind, Res t, const Init11 *init, void **out) {
     if (e || !out) { ob_rel(y); return e; }
     ob_hold(uv); ob_rel(uv); Res *r = y; r->uv = uv; r->fmt = fmt; return (u32)give(out, r); // uv chỉ sống theo ảnh Y, không giữ thiết bị
 }
+// Cùng VkFormat không có nghĩa là cùng quyền ghi của view DXGI.
+// Tài nguyên typeless được phép mang B_UAV, tên view phải có kiểu.
+static bool typed_uav11(u32 fmt) {
+    switch (fmt) {
+    case 2: case 3: case 4: case 10: case 11: case 12: case 13: case 14:
+    case 16: case 17: case 18: case 24: case 25: case 26: case 28:
+    case 30: case 31: case 32: case 34: case 35: case 36: case 37: case 38:
+    case 41: case 42: case 43: case 49: case 50: case 51: case 52: case 54:
+    case 56: case 57: case 58: case 59: case 61: case 62: case 63: case 64:
+    case 65: case 85: case 86: case 87: case 115:
+        return true;
+    default: return false;
+    }
+}
 static u32 make_tex(Dv *d, int kind, Res t, const Init11 *init, void **out) { // t: chỉ các trường mô tả
     if (out) *out = NULL;
     if (planar(t.fmt)) return make_planar(d, kind, t, init, out);
@@ -243,6 +318,12 @@ static u32 make_tex(Dv *d, int kind, Res t, const Init11 *init, void **out) { //
     if (t.layers > 2048 || t.samples > 32 || t.samples & (t.samples - 1) || (t.samples > 1 && (t.mips > 1 || t.usage != U_DEFAULT || t.bind & B_UAV || init))) return E_INVALIDARG;
     if (!usage_ok(t.usage, t.bind, t.cpu, init != NULL) || t.bind & (B_VERTEX | B_INDEX | B_CONST | B_SO)) return E_INVALIDARG;
     if (t.bind & B_DS && (!t.f->depth || t.bind & (B_RT | B_UAV) || kind == K_TEX3)) return E_INVALIDARG;
+    // Windows cho phép tạo ảnh sRGB với B_UAV nhưng không tạo UAV mang kiểu sRGB.
+    if ((t.bind & B_UAV) && !typed_uav11(t.fmt)) {
+        if (t.fmt == t.f->typeless) {
+            if (t.fmt == 5 || t.fmt == 19 || t.fmt == 44) return E_INVALIDARG;
+        } else if (t.fmt != 29 && t.fmt != 89 && t.fmt != 91) return E_INVALIDARG;
+    }
     if (t.misc & M_CUBE && (kind != K_TEX2 || t.layers % 6 || t.w != t.h || t.samples > 1)) return E_INVALIDARG;
     if (t.misc & M_MIPS && (t.bind & (B_RT | B_SRV)) != (B_RT | B_SRV)) return E_INVALIDARG;
     if (t.usage == U_DYNAMIC && (t.mips > 1)) return E_INVALIDARG;
@@ -271,7 +352,12 @@ static u32 make_tex(Dv *d, int kind, Res t, const Init11 *init, void **out) { //
 }
 F(d_CreateBuffer) { u32 *p = P(u32, 1); return p ? make_buffer(dv_of(c), p[0], p[1], p[2], p[3], p[4], dv_of(c)->d10 ? 0 : p[5], P(Init11, 2), P(void *, 3)) : E_INVALIDARG; }
 F(d_CreateTexture1D) { u32 *p = P(u32, 1); if (!p) return E_INVALIDARG; return make_tex(dv_of(c), K_TEX1, (Res){ .w = p[0], .h = 1, .d = 1, .mips = p[1], .layers = p[2], .samples = 1, .fmt = p[3], .usage = p[4], .bind = p[5], .cpu = p[6], .misc = p[7] }, P(Init11, 2), P(void *, 3)); }
-static u32 tex2(Cpu *c, u32 layout) { u32 *p = P(u32, 1); return make_tex(dv_of(c), K_TEX2, (Res){ .w = p[0], .h = p[1], .d = 1, .mips = p[2], .layers = p[3], .fmt = p[4], .samples = p[5], .quality = p[6], .usage = p[7], .bind = p[8], .cpu = p[9], .misc = p[10], .layout = layout }, P(Init11, 2), P(void *, 3)); }
+static void gpu_trace(const char *op, u32 hr, u64 value, u32 detail);
+static u32 tex2(Cpu *c, u32 layout) { u32 *p = P(u32, 1); u32 hr = make_tex(dv_of(c), K_TEX2, (Res){ .w = p[0], .h = p[1], .d = 1, .mips = p[2], .layers = p[3], .fmt = p[4], .samples = p[5], .quality = p[6], .usage = p[7], .bind = p[8], .cpu = p[9], .misc = p[10], .layout = layout }, P(Init11, 2), P(void *, 3));
+    if (hr >> 31 || (p[10] & (M_SHARED | M_NT | M_KEYED)))
+        gpu_trace("CreateTexture2D", hr, ((u64)p[0] << 32) | p[1], (p[4] << 16) | (p[10] & 0xffff));
+    return hr;
+}
 F(d_CreateTexture2D) { return P(u32, 1) ? tex2(c, 0) : E_INVALIDARG; }
 F(d_CreateTexture2D1) { u32 *p = P(u32, 1); return !p || p[11] ? E_INVALIDARG : tex2(c, p[11]); }
 static u32 tex3(Cpu *c) { u32 *p = P(u32, 1); return make_tex(dv_of(c), K_TEX3, (Res){ .w = p[0], .h = p[1], .d = p[2], .mips = p[3], .layers = 1, .samples = 1, .fmt = p[4], .usage = p[5], .bind = p[6], .cpu = p[7], .misc = p[8] }, P(Init11, 2), P(void *, 3)); }
@@ -318,12 +404,12 @@ static u32 make_view(Dv *d, Res *r, int kind, const u32 *in, int words, void **o
         bool raw = kind != K_RTV && (kind == K_UAV || dim == V_BUFEX) && u[2] & 1; u32 el;
         if (raw) { if (!(r->misc & M_RAW) || family(v[0]) != 39) return E_INVALIDARG; el = 4; }
         else if (r->stride && !v[0]) el = r->stride;
-        else { if (!f || f->bw > 1 || !v[0]) return E_INVALIDARG; el = f->bytes; g.fmt = f->vk; }
+        else { if (!f || f->bw > 1 || !v[0] || (kind == K_UAV && !typed_uav11(v[0]))) return E_INVALIDARG; el = f->bytes; g.fmt = f->vk; }
         if (!u[1] || (u64)(u[0] + (u64)u[1]) * el > r->w) return E_INVALIDARG;
         g.tex = NULL; g.buf = r->b; g.off = (u64)u[0] * el; g.size = (u64)u[1] * el; g.stride = r->stride && !v[0] ? el : 0;
         if (kind == K_UAV && u[2] & 6) { if (!g.stride) return E_INVALIDARG; u32 zero = 0; if (!(t.counter = gbuf_new(d->d, 4, G_UAV | G_INDIRECT, G_DEFAULT, &zero))) return E_OUTOFMEMORY; g.counter = t.counter; }
     } else {
-        if (r->o.kind == K_BUF || !f) return E_INVALIDARG;
+        if (r->o.kind == K_BUF || !f || (kind == K_UAV && !typed_uav11(v[0]))) return E_INVALIDARG;
         bool srv = kind == K_SRV; int k = r->o.kind;
         switch (dim) {
         case V_1D: case V_2D: if ((dim == V_1D) != (k == K_TEX1) || k == K_TEX3 || (ms && srv)) return E_INVALIDARG; t.mip = ms ? 0 : u[0]; t.mips = srv ? u[1] : 1; vt = dim == V_1D ? VK_IMAGE_VIEW_TYPE_1D : VK_IMAGE_VIEW_TYPE_2D; break;
@@ -373,12 +459,45 @@ F(d10_CreateDSV) { u32 *p = P(u32, 2), v[6]; if (p) { v[0] = p[0]; v[1] = p[1]; 
 // ======== shader, input layout ========
 // spec[2]: buffer có thể bắt đầu ở chỗ driver không nhận, shader phải cộng độ lệch. spec[3]: số mẫu của đích vẽ, cho GetRenderTargetSampleCount
 bool gfx_lean(const Dev *d) __attribute__((weak));
-static void opts_for(Dv *d, ShOpts *o) { *o = (ShOpts){ 0 }; gfx_opts(d->d, o); if (gfx_lean) o->spec[2] = gfx_lean(d->d); }
+static void opts_for(Dv *d, ShOpts *o) {
+    *o = (ShOpts){ 0 }; gfx_opts(d->d, o);
+    // d3d_sm5 có thể đọc UAV R32 bằng định dạng tường minh trên GPU thiếu đọc không kiểu.
+    o->spec[1] = !d->d->f.shaderStorageImageReadWithoutFormat;
+    if (gfx_lean) o->spec[2] = gfx_lean(d->d);
+}
 static bool translate(const void *code, size_t n, const ShOpts *o, Shader *s) { // qua kho trên đĩa nếu có
-    u64 salt = spv_opts_key && spv_cache_get && spv_cache_put ? spv_opts_key(o) : 0; if (salt) { salt = (salt ^ 0x11d3d) * 1099511628211ull | 1; if (spv_cache_get(code, n, salt, s)) return true; }
+    u64 salt = spv_opts_key && spv_cache_get && spv_cache_put ? spv_opts_key(o) : 0; if (salt) { salt = (salt ^ 0x11d42) * 1099511628211ull | 1; if (spv_cache_get(code, n, salt, s)) return true; }
     if (!shader_dxbc(code, n, o, s)) return false;
     if (salt) spv_cache_put(code, n, salt, s);
     return true;
+}
+// Both initial creation and IFCE rebinding must validate stores after specialization.
+// The caller owns s (including on error) and uses o->gs_split for the final pipeline.
+static u32 translate_stage11(Dv *d, int stage, const void *code, size_t size, ShOpts *o, Shader *s) {
+    bool native_stores = d->d->f.vertexPipelineStoresAndAtomics;
+    o->vs_uav_compute = stage == SH_VS && !native_stores;
+    // The disk cache key does not include the selected interface function tables.
+    bool ok = o->class_tables ? shader_dxbc(code, size, o, s) : translate(code, size, o, s);
+    if (!ok) return E_INVALIDARG;
+    if (s->stage != stage && !(o->so_count && stage == SH_GS && (s->stage == SH_VS || s->stage == SH_DS)))
+        return E_INVALIDARG;
+    if (s->stage > SH_GS || native_stores || s->vs_uav_compute || o->so_compute) return 0;
+    for (int k = 0; k < s->res_n; ++k) {
+        // Read-only UAVs are decorated NonWritable by the SM5 translator.
+        if (s->res[k].cls != RES_UAV || !(s->res[k].written || s->res[k].counter)) continue;
+        if ((stage != SH_GS && stage != SH_HS && stage != SH_DS) || o->so_count || dxbc_chunk(code, size, "DXIL", NULL))
+            return E_NOTIMPL;
+        shader_free(s);
+        o->gs_split = true;
+        if (!shader_dxbc(code, size, o, s) || s->stage != stage) return E_NOTIMPL;
+        break;
+    }
+    return 0;
+}
+static bool shader_uses_uav11(const Shader *s, const ShOpts *o) {
+    if (o->gs_split) return true;
+    for (int k = 0; k < s->res_n; ++k) if (s->res[k].cls == RES_UAV) return true;
+    return false;
 }
 #include "d3d11_class.h"
 bool dxbc_asks_samples(const void *blob, size_t size); // d3d_sm5.c
@@ -393,11 +512,14 @@ static u32 make_shader(Dv *d, int stage, const void *code, u64 size, const void 
         for (u32 k = 0; k < 4 && k < nstride && strides; k++) o.so_stride[k] = strides[k];
     }
     Shader s = { 0 };
-    if (!translate(code, size, &o, &s)) { fprintf(stderr, "vigil: d3d11: shader không dịch được: %s\n", s.err); shader_free(&s); return E_INVALIDARG; }
-    if (s.stage != stage && !(so_n && stage == SH_GS && (s.stage == SH_VS || s.stage == SH_DS))) { shader_free(&s); return E_INVALIDARG; }
+    u32 hr = translate_stage11(d, stage, code, size, &o, &s);
+    if (hr) {
+        if (s.err[0]) fprintf(stderr, "vigil: d3d11: shader kh?ng d?ch ???c: %s\n", s.err);
+        shader_free(&s); return hr;
+    }
     if (!out) { shader_free(&s); return D3D_FALSE; }
     Sha *h = ob_new(d, sizeof *h, K_SHADER, stage); if (!h) { shader_free(&s); return E_OUTOFMEMORY; }
-    for (int k = 0; k < s.res_n; k++) if (s.res[k].cls == RES_UAV) h->uav = true;
+    h->uav = shader_uses_uav11(&s, &o);
     if (stage == SH_PS) { for (int k = 0; k < s.out_n; k++) h->dual |= s.out[k].reg == 1 && !strncasecmp(s.out[k].name, "SV_Target", 9); h->count = dxbc_asks_samples(code, size); }
     if (scene_enabled() && (stage == SH_VS || stage == SH_PS)) {
         h->hints = scene_code(code,size);
@@ -412,7 +534,7 @@ static u32 make_shader(Dv *d, int stage, const void *code, u64 size, const void 
         if ((h->blob = malloc(size))) { memcpy(h->blob, code, size); h->size = size; }
         else h->dual = h->count = false;
     }
-    h->s = o.so_compute ? gshader_so(d->d, &s, &o) : gshader_new(d->d, &s); shader_free(&s);
+    h->s = o.gs_split ? gshader_split_gs(d->d, &s) : o.so_compute ? gshader_so(d->d, &s, &o) : gshader_new(d->d, &s); shader_free(&s);
     if (!h->s) { ob_rel(h); return E_FAIL; }
     return (u32)give(out, h);
 }
@@ -524,10 +646,56 @@ static GSamp *samp_make(Dev *d, const u32 *s) {
     if (i.maxAnisotropy > d->props.limits.maxSamplerAnisotropy) i.maxAnisotropy = d->props.limits.maxSamplerAnisotropy;
     return gsamp_new(d, &i, v + 7);
 }
+// Normalize the public descriptor before hashing. GetDesc1 returns the
+// effective target descriptors, including replicated non-independent slots.
+static bool canonical_blend11(u32 *desc) {
+    for (int k = 0; k < 8; ++k) {
+        u32 *rt = desc + 2 + 10 * k;
+        if (!desc[1] && k) { memcpy(rt, desc + 2, 10 * sizeof *rt); continue; }
+        if (rt[9] & ~15u) return false;
+        rt[0] = !!rt[0]; rt[1] = !!rt[1];
+        if (!rt[0]) {
+            rt[2] = rt[5] = 2; // ONE
+            rt[3] = rt[6] = 1; // ZERO
+            rt[4] = rt[7] = 1; // ADD
+        }
+        if (!rt[1]) rt[8] = 4; // NOOP
+    }
+    return true;
+}
+static bool uav_forced_samples11(const Dv *d) {
+    // The optional FL11_0 path needs 1/4/8. FL11_1 additionally needs 16.
+    u32 required = 1u | 4u | 8u | (d->level >= 0xb100 ? 16u : 0u);
+    return d->level >= 0xb000 && (d->caps.sample_mask & required) == required &&
+           !(d->caps.missing & CAP_FRAGMENT_STORE11);
+}
 static u32 make_state(Dv *d, int kind, const u32 *desc, int words, void **out) {
     if (out) *out = NULL;
     State t = { .words = words }; memcpy(t.desc, desc, (size_t)words * 4);
+    if (kind == K_BLEND && !canonical_blend11(t.desc)) return E_INVALIDARG;
+    if (kind == K_RASTER) {
+        t.desc[2] = !!t.desc[2];
+        for (int i = 6; i <= 9; ++i) t.desc[i] = !!t.desc[i];
+    }
+    desc = t.desc;
     if (kind == K_RASTER ? !raster_fill(desc, &t.r) : kind == K_DEPTH ? !depth_fill(desc, &t.d) : kind == K_BLEND ? !blend_fill(desc, &t.b) : false) return E_INVALIDARG;
+    if (kind == K_BLEND && t.b.logic && (d->caps.missing & CAP_LOGIC11)) return E_INVALIDARG;
+    if (kind == K_RASTER) {
+        u32 samples = desc[10];
+        if (samples && samples != 1 && samples != 4 && samples != 8 && samples != 16) return E_INVALIDARG;
+        if (samples && !(d->caps.sample_mask & samples)) return E_INVALIDARG;
+        if (samples > 1 && !uav_forced_samples11(d)) return E_INVALIDARG;
+        if (samples == 1 && desc[8] && d->level < 0xb100) return E_INVALIDARG;
+        if (samples == 16 && d->level < 0xb100) {
+            // Opt-in isolated QA path only. Keep public FL and capability probes intact.
+            const char *diag = getenv("VIGIL_R31_RASTER16");
+            if (!diag || strcmp(diag,"1") || !getenv("VIGIL_HISTORY") ||
+                d->level != 0xb000 || (d->caps.missing & (CAP_FRAGMENT_STORE11 | CAP_SAMPLES11)))
+                return E_INVALIDARG;
+            fprintf(stderr,"[R31_RASTER16] diagnostic UAV raster test, FL=%x\n",d->level);
+        }
+        t.r.forced_samples = (u8)samples;
+    }
     if (kind == K_SAMP) { u32 f = desc[0]; if (f & ~0x1d5u || desc[1] - 1 > 4 || desc[2] - 1 > 4 || desc[3] - 1 > 4 || (f & 0x40 && desc[5] > 16) || ((f >> 7 & 3) == 1 && desc[6] - 1 > 7)) return E_INVALIDARG; }
     if (!out) return D3D_FALSE;
     u32 h = 2166136261u + (u32)kind; for (int k = 0; k < words; k++) h = (h ^ desc[k]) * 16777619u;
@@ -691,25 +859,62 @@ F(c_Wait) { // mọi thiết bị chung một hàng đợi GPU, nên Signal đã
 }
 
 // ======== tài nguyên dùng chung giữa các thiết bị trong tiến trình ========
-typedef struct { u64 h; Ob *o; char name[96]; } Share;
+// Legacy handles are opaque values. NT handles can be closed, duplicated
+// and recycled, so match the underlying object instead of its slot number.
+typedef struct { u64 h; Ob *o; Obj *token; char name[96]; } Share;
+static void gpu_trace(const char *op, u32 hr, u64 value, u32 detail) {
+    static _Atomic u32 rows;
+    if (!trace_api || atomic_fetch_add_explicit(&rows, 1, memory_order_relaxed) >= 128) return;
+    log_api("GPU11 pid=%d op=%s hr=%08x value=%llx detail=%08x", (int)getpid(), op, hr, (unsigned long long)value, detail);
+}
 static Share *shares; static int nshare, cshare; static pthread_mutex_t share_mu = PTHREAD_MUTEX_INITIALIZER;
-static bool share_put(u64 h, Ob *o, const u16 *name) {
+static bool share_put(u64 h, Ob *o, const u16 *name, Obj *token) {
     char b[96] = ""; if (name) w2a(name, -1, b, sizeof b);
     pthread_mutex_lock(&share_mu); bool ok = true; for (int k = 0; *b && k < nshare; k++) ok &= strcasecmp(shares[k].name, b) != 0;
     if (ok && nshare == cshare) { int cap = cshare ? cshare * 2 : 16; Share *t = realloc(shares, (size_t)cap * sizeof *t); if (t) { shares = t; cshare = cap; } else ok = false; }
-    if (ok) { for (int k = 0; k < nshare; k++) if (shares[k].h == h) shares[k] = shares[--nshare]; // số handle đã đóng rồi cấp lại
-        shares[nshare].h = h; shares[nshare].o = o; memcpy(shares[nshare++].name, b, sizeof b); }
+    if (ok) {
+        shares[nshare].h = h;
+        shares[nshare].o = o;
+        shares[nshare].token = token;
+        memcpy(shares[nshare++].name, b, sizeof b);
+    }
     pthread_mutex_unlock(&share_mu); return ok;
 }
-static void share_gone(const Ob *o) { pthread_mutex_lock(&share_mu); for (int k = 0; k < nshare;) if (shares[k].o == o) shares[k] = shares[--nshare]; else k++; pthread_mutex_unlock(&share_mu); }
-static Ob *share_find(u64 h, const char *name) { // thêm một lượt gắn
-    Ob *o = NULL; pthread_mutex_lock(&share_mu);
-    for (int k = 0; k < nshare && !o; k++) if (name ? *shares[k].name && !strcasecmp(shares[k].name, name) : shares[k].h == h) { o = shares[k].o; u64 was = atomic_load(&o->ref); do if (!was) { o = NULL; break; } while (!atomic_compare_exchange_weak(&o->ref, &was, was + HOLD)); }
-    pthread_mutex_unlock(&share_mu); return o;
+static void share_gone(const Ob *o) {
+    pthread_mutex_lock(&share_mu);
+    for (int k = 0; k < nshare;) {
+        if (shares[k].o != o) { k++; continue; }
+        Obj *token = shares[k].token;
+        shares[k] = shares[--nshare];
+        obj_put(token);
+    }
+    pthread_mutex_unlock(&share_mu);
+}
+static Ob *share_find(u64 h, const char *name) {
+    bool legacy = !name && (h & 0x3f) == 2 && h >= 0x40000002u;
+    Obj *token = name || legacy ? NULL : handle_get(h, OBJ_ANY);
+    if (!name && !legacy && !token) return NULL;
+    if (token && token->type == OBJ_MAPPING && ((Mapping *)token)->gpu_shared &&
+        (mapping_rights(h, token) & 6u) != 6u) { obj_put(token); return NULL; }
+    Ob *o = NULL;
+    pthread_mutex_lock(&share_mu);
+    for (int k = 0; k < nshare && !o; k++) {
+        Share *slot = &shares[k];
+        if (name ? !*slot->name || strcasecmp(slot->name, name) :
+            legacy ? slot->token || slot->h != h : slot->token != token) continue;
+        o = slot->o;
+        u64 was = atomic_load(&o->ref);
+        do if (!was) { o = NULL; break; }
+        while (!atomic_compare_exchange_weak(&o->ref, &was, was + HOLD));
+    }
+    pthread_mutex_unlock(&share_mu);
+    obj_put(token);
+    return o;
 }
 static u32 share_new(Ob *o, const u16 *name, u64 *out) { // handle kiểu NT: chương trình tự CloseHandle
     u64 h = kcall("CreateEventW", 4, (u64)0, (u64)1, (u64)0, (u64)0); if (!h) return E_OUTOFMEMORY;
-    if (!share_put(h, o, name)) { handle_close(h); return name ? DXGI_ERROR_NAME_ALREADY_EXISTS : E_OUTOFMEMORY; }
+    Obj *token = handle_get(h, OBJ_ANY);
+    if (!token || !share_put(h, o, name, token)) { obj_put(token); handle_close(h); return name ? DXGI_ERROR_NAME_ALREADY_EXISTS : E_OUTOFMEMORY; }
     *out = h; return D3D_OK;
 }
 static u32 share_open(Dv *d, Ob *o, const Guid *id, void **out) { // o đã được giữ một lượt gắn, trả lại ở đây
@@ -721,16 +926,27 @@ static u32 share_open(Dv *d, Ob *o, const Guid *id, void **out) { // o đã đư
     ob_drop(o); e = ob_qi(&r->o, id, out); ob_rel(r); return e;
 }
 static Keyed *keyed_new(void) { Keyed *k = calloc(1, sizeof *k); if (k) { atomic_init(&k->ref, 1); pthread_mutex_init(&k->mu, NULL); pthread_cond_init(&k->cv, NULL); } return k; }
+#include "d3d11_ipc.inc"
 F(km_Acquire) {
     Ob *o = P(Sub, 0)->own; Keyed *k = ((Res *)o)->key; u64 key = arg(c, 1); u32 ms = U32(2), r = D3D_OK; struct timespec t; clock_gettime(CLOCK_REALTIME, &t); t.tv_sec += ms / 1000; t.tv_nsec += (long)(ms % 1000) * 1000000; if (t.tv_nsec >= 1000000000) { t.tv_nsec -= 1000000000; t.tv_sec++; }
     pthread_mutex_lock(&k->mu); if (k->who == o->dev) r = DXGI_ERROR_INVALID_CALL;
-    while (!r && (k->who || k->key != key)) if (ms == ~0u) pthread_cond_wait(&k->cv, &k->mu); else if (pthread_cond_timedwait(&k->cv, &k->mu, &t)) r = 0x102; // WAIT_TIMEOUT
-    if (!r) k->who = o->dev;
+    while (!r && !k->ipc && (k->who || k->key != key)) if (ms == ~0u) pthread_cond_wait(&k->cv, &k->mu); else if (pthread_cond_timedwait(&k->cv, &k->mu, &t)) r = 0x102; // WAIT_TIMEOUT
+    if (!r && k->ipc) r = shared11_acquire((Res *)o, key, ms, t);
+    else if (!r) k->who = o->dev;
     pthread_mutex_unlock(&k->mu); return r;
 }
 F(km_Release) {
     Ob *o = P(Sub, 0)->own; Keyed *k = ((Res *)o)->key; if (o->dev->imm) { draw_wait(o->dev->imm); gfx_flush(o->dev->imm->g); } // lệnh của thiết bị này phải vào hàng đợi trước lệnh của thiết bị kế tiếp
-    pthread_mutex_lock(&k->mu); u32 r = k->who == o->dev ? D3D_OK : DXGI_ERROR_INVALID_CALL; if (!r) { k->who = NULL; k->key = arg(c, 1); pthread_cond_broadcast(&k->cv); } pthread_mutex_unlock(&k->mu); return r;
+    pthread_mutex_lock(&k->mu); u32 r = k->who == o->dev ? D3D_OK : DXGI_ERROR_INVALID_CALL; if (!r && k->ipc) {
+        Shared11 *s = k->ipc;
+        if (!shared11_pixels((Res *)o, s, false)) r = E_OUTOFMEMORY;
+        else {
+            k->who = NULL;
+            atomic_store(&s->key, arg(c, 1));
+            k->serial = atomic_fetch_add(&s->serial, 1) + 1;
+            atomic_store(&s->owner, 0); shared11_wake(s);
+        }
+    } else if (!r) { k->who = NULL; k->key = arg(c, 1); pthread_cond_broadcast(&k->cv); } pthread_mutex_unlock(&k->mu); return r;
 }
 F(f_CreateShared) { u64 *o = P(u64, 4); if (!o) return E_INVALIDARG; *o = 0; return P(Fen, 0)->flags & 2 ? share_new(P(Ob, 0), P(u16, 3), o) : E_INVALIDARG; } // D3D11_FENCE_FLAG_SHARED
 
@@ -781,17 +997,22 @@ static bool is_output(Cx *x, const View *v) {
 
 static void set_cb(Cpu *c, int s, bool one) {
     Cx *x = cx_of(c); u32 at = U32(1), n = U32(2); Res *const *b = P(Res *, 3); const u32 *f = one ? P(u32, 4) : NULL, *m = one ? P(u32, 5) : NULL;
-    if (at >= CBS || n > CBS - at) return;
+    if (at >= CBS || n > CBS - at || !!f != !!m) return;
+    if (f) {
+        if (!x->o.dev->caps.cb_offset) return;
+        for (u32 k = 0; k < n; k++) if (((f[k] | m[k]) & 15u) || m[k] > 4096) return;
+    }
     for (u32 k = 0; k < n; k++) {
         Cb *t = &x->s.cb[s][at + k]; Res *r = b ? b[k] : NULL; if (r && (r->o.kind != K_BUF || !(r->bind & B_CONST))) r = NULL;
-        u32 first = r && f && m ? f[k] : 0, num = r ? f && m ? m[k] : r->w < 65536 ? (r->w + 15) / 16 : 4096 : 0;
+        /* Windows exposes the logical window. Clip to physical bytes only at bind time. */
+        u32 first = r && f ? f[k] : 0, num = r && m ? m[k] : 4096u;
         if (t->b == r && t->first == first && t->num == num) continue;
         SLOT(t->b, r); t->first = first; t->num = num; x->dcb[s] |= 1u << (at + k);
     }
 }
 static void get_cb(Cpu *c, int s, bool one) {
     Cx *x = cx_of(c); u32 at = U32(1), n = U32(2); Res **b = P(Res *, 3); u32 *f = one ? P(u32, 4) : NULL, *m = one ? P(u32, 5) : NULL;
-    for (u32 k = 0; k < n && at + k < CBS; k++) { Cb *t = &x->s.cb[s][at + k]; if (b) { ob_add(t->b); b[k] = t->b; } if (f) f[k] = t->first; if (m) m[k] = t->num; }
+    for (u32 k = 0; k < n && at + k < CBS; k++) { Cb *t = &x->s.cb[s][at + k]; if (b) { ob_add(t->b); b[k] = t->b; } if (f) f[k] = t->first; if (m) m[k] = t->b ? t->num : 4096u; }
 }
 static void set_srv(Cpu *c, int s) {
     Cx *x = cx_of(c); u32 at = U32(1), n = U32(2); View *const *v = P(View *, 3);
@@ -858,17 +1079,53 @@ static void set_uavs(Cx *x, int w, u32 at, u32 n, View *const *v, const u32 *ini
         uav_put(x, w, at + k, u);
     }
 }
-F(c_OMSetRT) { Cx *x = cx_of(c); set_targets(x, U32(1), P(View *, 2), P(View, 3)); for (u32 k = 0; k < x->hi_uav[0]; k++) uav_put(x, 0, k, NULL); return 0; }
+static bool outputs_valid11(u32 n, View *const *v, u32 kind, u32 nr, View *const *rt) {
+    for (u32 k = 0; v && k < n; k++) {
+        if (!v[k]) continue;
+        if (v[k]->o.kind != kind) return false;
+        for (u32 j = 0; j < k; j++) if (v[j] && overlap(v[k], v[j])) return false;
+        for (u32 j = 0; rt && j < nr; j++) if (rt[j] && overlap(v[k], rt[j])) return false;
+    }
+    return true;
+}
+F(c_OMSetRT) { Cx *x = cx_of(c); if (U32(1) > 8 || !outputs_valid11(U32(1), P(View *, 2), K_RTV, 0, NULL)) return 0; set_targets(x, U32(1), P(View *, 2), P(View, 3)); for (u32 k = 0; k < x->hi_uav[0]; k++) uav_put(x, 0, k, NULL); return 0; }
 F(c_OMSetRTUAV) {
     Cx *x = cx_of(c); u32 n = U32(1), at = U32(4), m = U32(5);
-    if (n != ~0u) set_targets(x, n, P(View *, 2), P(View, 3));
-    if (m != ~0u) { for (u32 k = 0; k < x->hi_uav[0]; k++) if (k < at || k >= at + m) uav_put(x, 0, k, NULL); set_uavs(x, 0, at, m, P(View *, 6), P(u32, 7)); }
+    bool keep_rt = n == ~0u, keep_uav = m == ~0u;
+    if (keep_rt && keep_uav) return 0;
+    View **rt = keep_rt ? NULL : P(View *, 2);
+    View **u = keep_uav ? NULL : P(View *, 6);
+    // Validate all ranges before releasing existing views or resetting counters.
+    if (!keep_rt && (n > 8 || !outputs_valid11(n, rt, K_RTV, 0, NULL))) return 0;
+    if (!keep_uav && (at > UAVS || m > UAVS - at || (!keep_rt && m && at < n) ||
+        !outputs_valid11(m, u, K_UAV, keep_rt ? 0 : n, rt))) return 0;
+    if (!keep_rt) set_targets(x, n, rt, P(View, 3));
+    else if (m) {
+        // With KEEP_RENDER_TARGETS and zero UAVs Windows clears only the UAVs.
+        // A nonempty range reserves output slots starting at UAVStartSlot.
+        for (u32 k = 0; k < 8; k++) {
+            View *v = x->s.rtv[k];
+            if (!v) continue;
+            if (k >= at) { rtv_put(x, k, NULL); continue; }
+            for (u32 j = 0; u && j < m; j++) if (u[j] && overlap(v, u[j])) { rtv_put(x, k, NULL); break; }
+        }
+        if (x->s.nrtv > at) x->s.nrtv = at;
+    }
+    if (keep_uav) {
+        for (u32 k = 0; k < n; k++) uav_put(x, 0, k, NULL);
+    } else {
+        for (u32 k = 0; k < x->hi_uav[0]; k++) if (k < at || k >= at + m) uav_put(x, 0, k, NULL);
+        set_uavs(x, 0, at, m, u, P(u32, 7));
+    }
     return 0;
 }
 static void get_targets(Cx *x, u32 n, View **v, View **ds) { for (u32 k = 0; v && k < n; k++) { v[k] = k < 8 ? x->s.rtv[k] : NULL; ob_add(v[k]); } if (ds) { ob_add(x->s.dsv); *ds = x->s.dsv; } }
 F(c_OMGetRT) { get_targets(cx_of(c), U32(1), P(View *, 2), P(View *, 3)); return 0; }
 F(c_OMGetRTUAV) { Cx *x = cx_of(c); get_targets(x, U32(1), P(View *, 2), P(View *, 3)); u32 at = U32(4), n = U32(5); View **v = P(View *, 6); for (u32 k = 0; v && k < n && at + k < UAVS; k++) { ob_add(x->s.uav[0][at + k]); v[k] = x->s.uav[0][at + k]; } return 0; }
-F(c_CSSetUAV) { set_uavs(cx_of(c), 1, U32(1), U32(2), P(View *, 3), P(u32, 4)); return 0; }
+F(c_CSSetUAV) {
+    if (U32(1) >= UAVS || U32(2) > UAVS - U32(1) ||
+        !outputs_valid11(U32(2), P(View *, 3), K_UAV, 0, NULL)) return 0;
+    set_uavs(cx_of(c), 1, U32(1), U32(2), P(View *, 3), P(u32, 4)); return 0; }
 F(c_CSGetUAV) { Cx *x = cx_of(c); u32 at = U32(1), n = U32(2); View **v = P(View *, 3); for (u32 k = 0; v && k < n && at + k < UAVS; k++) { ob_add(x->s.uav[1][at + k]); v[k] = x->s.uav[1][at + k]; } return 0; }
 F(c_OMSetBlend) {
     static const float one[4] = { 1, 1, 1, 1 }; Cx *x = cx_of(c); State *b = P(State, 1); const float *f = P(float, 2) ? P(float, 2) : one; u32 m = U32(3);
@@ -961,7 +1218,7 @@ static void push_stage(Cx *x, int s, int w) { // w: nhóm UAV
     St *t = &x->s; GCtx *g = x->g;
     for (u32 m = x->dcb[s]; m; m &= m - 1) {
         u32 k = (u32)__builtin_ctz(m); Cb *b = &t->cb[s][k]; u64 off = (u64)b->first * 16, sz = (u64)b->num * 16;
-        if (!b->b || off >= b->b->w) gfx_cbuf(g, s, k, NULL, 0, 0); else gfx_cbuf(g, s, k, b->b->b, off, sz > b->b->w - off ? b->b->w - off : sz);
+        if (!b->b || !sz || off >= b->b->w) gfx_cbuf(g, s, k, NULL, 0, 0); else gfx_cbuf(g, s, k, b->b->b, off, sz > b->b->w - off ? b->b->w - off : sz);
     }
     x->dcb[s] = 0;
     for (int j = 0; j < 2; j++) { for (u64 m = x->dsrv[s][j]; m; m &= m - 1) { u32 k = (u32)__builtin_ctzll(m) + 64u * (u32)j; View *v=t->srv[s][k];
@@ -1018,16 +1275,28 @@ static void push(Cx *x) {
     if (d & D_BLEND || x->dsh >> SH_PS & 1) { // trộn hai nguồn cần bản shader khác: SV_Target1 thành nguồn thứ hai của ô 0
         bool want = uses_src1(t->bs) && t->sh[SH_PS] && t->sh[SH_PS]->dual; if (want != x->two) { x->two = want; x->dsh |= 1u << SH_PS; }
     }
-    if (d & D_RT) { u32 n = t->dsv ? t->dsv->res->samples : 1; for (int k = 0; k < 8; k++) if (t->rtv[k]) { n = t->rtv[k]->res->samples; break; } if (n != x->samples) { x->samples = n; if (t->sh[SH_PS] && t->sh[SH_PS]->count) x->dsh |= 1u << SH_PS; } }
+    bool samples_changed = false;
+    if (d & (D_RT | D_RS)) {
+        u32 n = t->dsv ? t->dsv->res->samples : t->rs && t->rs->r.forced_samples ? t->rs->r.forced_samples : 1;
+        for (int k = 0; k < 8; k++) if (t->rtv[k]) { n = t->rtv[k]->res->samples; break; }
+        if (n != x->samples) {
+            x->samples = n;
+            samples_changed = true;
+            if (t->sh[SH_PS] && t->sh[SH_PS]->count) x->dsh |= 1u << SH_PS;
+        }
+    }
     if (x->dsh & (1u << SH_GS)) x->dsh |= 1u << SH_VS;
     bool compute = t->sh[SH_GS] && gshader_is_so(t->sh[SH_GS]->s);
     Sha *vs = t->sh[SH_VS], *ps = t->sh[SH_PS];
-    if (((x->dsh & 31) || (d & D_RT)) && (x->paired || (ps && ps->linear))) {
+    // RSSetState alone can switch to forced MSAA without rebinding shaders.
+    if (((x->dsh & 31) || (d & D_RT) || samples_changed) && (x->paired || (ps && ps->linear))) {
         GShader *a = NULL, *b = NULL;
         if (vs && vs->blob && ps && ps->blob && ps->linear && !x->two && x->samples == 1 &&
             !t->sh[SH_GS] && !t->sh[SH_HS] && !t->sh[SH_DS] && !vs->link && !ps->link &&
             dxbc_linear_pair(vs->blob,vs->size,ps->blob,ps->size,ps->linear)) {
-            a = linear_shader11(vs,ps->linear);
+            // Biến thể tuyến tính dịch lại VS không qua compute. Giữ cặp gốc nếu VS cần ghi UAV qua replay.
+            if (!vs->uav || x->o.dev->d->f.vertexPipelineStoresAndAtomics)
+                a = linear_shader11(vs,ps->linear);
             if (a) b = linear_shader11(ps,ps->linear);
         }
         u32 pair = (1u << SH_VS) | (1u << SH_PS);
@@ -1051,7 +1320,19 @@ static void push(Cx *x) {
         u32 p = t->topo; if (p >= 33 && p <= 64) gfx_topology(g, VK_PRIMITIVE_TOPOLOGY_PATCH_LIST, p - 32, false); else if (p < 14) gfx_topology(g, m[p], 0, p == 3 || p == 5 || p == 11 || p == 13);
     }
     if (d & D_RT) { GView *v[8]; int n = 0; for (int k = 0; k < 8; k++) { v[k] = t->rtv[k] ? t->rtv[k]->v : NULL; if (v[k]) n = k + 1; } gfx_targets(g, v, n, t->dsv ? t->dsv->v : NULL); }
-    if (d & D_BLEND) { GBlend b; if (t->bs) b = t->bs->b; else { b = (GBlend){ 0 }; for (int k = 0; k < 8; k++) b.rt[k].mask = 15; } b.sample_mask = t->mask; gfx_blend(g, &b); }
+    if ((d & D_BLEND) || (!(t->mask & 1u) && (d & (D_RT | D_RS)))) {
+        GBlend b;
+        if (t->bs) b = t->bs->b;
+        else { b = (GBlend){ 0 }; for (int k = 0; k < 8; k++) b.rt[k].mask = 15; }
+        b.sample_mask = t->mask;
+        // A single-sample UAV-only draw still executes pixel shader side
+        // effects at mask=0. Keep the user mask for actual RTV/DSV and MSAA.
+        if (!(t->mask & 1u) && x->samples == 1 && !t->dsv) {
+            int k = 0; while (k < 8 && !t->rtv[k]) ++k;
+            if (k == 8) b.sample_mask = 1;
+        }
+        gfx_blend(g, &b);
+    }
     if (d & D_BF) gfx_blend_color(g, t->bf);
     if (d & D_DS) { static const GDepth def = { .test = true, .write = true, .cmp = VK_COMPARE_OP_LESS, .rmask = 255, .wmask = 255, .front = { 0, 0, 0, 7 }, .back = { 0, 0, 0, 7 } }; gfx_depth(g, t->ds ? &t->ds->d : &def); }
     if (d & D_SREF) gfx_stencil_ref(g, t->sref);
@@ -1334,7 +1615,9 @@ F(c_CopyResource) {
 }
 static u64 update(Cx *x, Res *d, u32 sub, const Box *b, const void *p, u32 row, u32 slice) {
     if (!d || !p || d->usage == U_IMMUTABLE || d->usage == U_DYNAMIC || sub >= d->mips * d->layers || (b && (b->left >= b->right || b->top >= b->bottom || b->front >= b->back))) return 0;
-    if (d->b) { u32 a = b ? b->left : 0, e = b && b->right < d->w ? b->right : d->w; if (a < e) gfx_update_buf(x->g, d->b, a, e - a, p); return 0; }
+    if (d->b) {
+        if ((d->bind & B_CONST) && b && (((b->left | b->right) & 15u) || b->right > d->w)) return 0;
+        u32 a = b ? b->left : 0, e = b && b->right < d->w ? b->right : d->w; if (a < e) gfx_update_buf(x->g, d->b, a, e - a, p); return 0; }
     if (d->samples > 1 || d->bind & B_DS) return 0;
     if (d->uv) { Box h; if (b) h = half(b); u32 n = b ? (b->bottom < d->h ? b->bottom : d->h) - (b->top < d->h ? b->top : d->h) : d->h; update(x, d->uv, sub, b ? &h : NULL, (const u8 *)p + (size_t)row * n, row, slice); }
     u32 m = sub_mip(d, sub), w = mip_of(d->w, m), h = mip_of(d->h, m), z = mip_of(d->d, m);
@@ -1475,12 +1758,19 @@ F(d_CreateDeferred) { void **out = P(void *, 2); if (out) *out = NULL; if (U32(1
 F(d_GetImmediate) { Dv *d = dv_of(c); if (P(void *, 1)) { ob_add(d->imm); *P(void *, 1) = d->imm; } return 0; }
 
 // ======== thiết bị ========
-F(d_OpenShared) { void **o = P(void *, 3); if (!o) return E_INVALIDARG; *o = NULL; return P(Guid, 2) ? share_open(dv_of(c), share_find(arg(c, 1), NULL), P(Guid, 2), o) : E_INVALIDARG; }
+F(d_OpenShared) { void **o = P(void *, 3); if (!o) return E_INVALIDARG; *o = NULL; const Guid *iid = P(Guid, 2);
+    Ob *source = iid ? share_find(arg(c, 1), NULL) : NULL;
+    bool found = source != NULL;
+    u32 hr = !iid ? E_INVALIDARG : source ? share_open(dv_of(c), source, iid, o) :
+        shared11_import(dv_of(c), arg(c, 1), iid, o);
+    if (!hr) found = true;
+    gpu_trace(found ? "OpenShared" : "OpenSharedMiss", hr, arg(c, 1), iid ? iid->a : 0);
+    return hr; }
 F(d_OpenSharedName) { void **o = P(void *, 4); char b[96]; if (!o) return E_INVALIDARG; *o = NULL; if (!P(u16, 1) || !P(Guid, 3)) return E_INVALIDARG; w2a(P(u16, 1), -1, b, sizeof b); Ob *r = share_find(0, b); return r ? share_open(dv_of(c), r, P(Guid, 3), o) : 0x80070002u; }
 static bool samples_ok(Dv *d, const DxFmt *f, u32 n) {
     if (!f || !n || n > 32 || n & (n - 1) || f->bw > 1) return false;
     if (n == 1) return true;
-    bool ds = f->depth && !f->typeless ? f->depth == f->vk : false; VkFormat vf = ds ? f->depth : f->vk; if (!vf) return false;
+    bool ds = f->depth && f->depth == f->vk; VkFormat vf = f->vk; if (!vf) return false;
     VkPhysicalDeviceImageFormatInfo2 i = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2, .format = vf, .type = VK_IMAGE_TYPE_2D, .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = ds ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT };
     VkImageFormatProperties2 p = { .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2 };
     return d->d->vkGetPhysicalDeviceImageFormatProperties2(d->d->phys, &i, &p) == VK_SUCCESS && p.imageFormatProperties.sampleCounts & n;
@@ -1491,6 +1781,7 @@ F(d_CheckMS1) { u32 *q = P(u32, 4); if (!q) return E_INVALIDARG; *q = 0; const D
 enum { FS_BUFFER = 1, FS_VB = 2, FS_IB = 4, FS_SO = 8, FS_1D = 0x10, FS_2D = 0x20, FS_3D = 0x40, FS_CUBE = 0x80, FS_LOAD = 0x100, FS_SAMPLE = 0x200, FS_CMP = 0x400, FS_MIP = 0x1000, FS_AUTOGEN = 0x2000, FS_RT = 0x4000, FS_BLEND = 0x8000, FS_DS = 0x10000,
     FS_LOCK = 0x20000, FS_RESOLVE = 0x40000, FS_DISPLAY = 0x80000, FS_CAST = 0x100000, FS_MSRT = 0x200000, FS_MSLOAD = 0x400000, FS_GATHER = 0x800000, FS_BBCAST = 0x1000000, FS_UAV = 0x2000000, FS_GATHERCMP = 0x4000000 };
 static u32 format_support(Dv *d, u32 fmt, u32 *two) {
+    if (!fmt) { *two = 0; return FS_BUFFER | FS_LOCK; }
     if (planar(fmt)) { *two = 0; return FS_2D | FS_LOAD | FS_SAMPLE | FS_RT | FS_LOCK; } // mỗi lớp nhìn qua một view
     const DxFmt *f = dx_format(fmt); *two = 0; if (!f || !fmt) return 0;
     VkFormatProperties3 p3 = { .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3 }; VkFormatProperties2 p = { .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, .pNext = &p3 };
@@ -1498,40 +1789,64 @@ static u32 format_support(Dv *d, u32 fmt, u32 *two) {
     if (f->vk) {
         d->d->vkGetPhysicalDeviceFormatProperties2(d->d->phys, f->vk, &p); u64 o = p3.optimalTilingFeatures ? p3.optimalTilingFeatures : p.formatProperties.optimalTilingFeatures, b = p3.bufferFeatures ? p3.bufferFeatures : p.formatProperties.bufferFeatures;
         if (o & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT || f->bw > 1) {
-            s |= FS_2D | FS_CUBE | FS_MIP | FS_LOCK | FS_CAST; if (f->bw == 1) s |= FS_1D; if (!f->depth) s |= FS_3D;
-            if (!typeless) { s |= FS_LOAD; if (o & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT || f->kind == 0) s |= FS_SAMPLE | FS_GATHER; }
+            s |= FS_2D | FS_CUBE | FS_MIP | FS_LOCK;
+            if (f->typeless) s |= FS_CAST;
+            if (f->bw == 1) s |= FS_1D;
+            // R32 và R16 có thể dùng cho depth, nhưng dạng màu vẫn tạo được ảnh 3D.
+            if (!f->depth || f->depth != f->vk) s |= FS_3D;
+            if (!typeless) { s |= FS_LOAD; if (!f->kind) s |= FS_SAMPLE | FS_GATHER; }
         }
         if (!typeless && f->bw == 1) {
             if (o & VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT && !(f->depth && f->depth == f->vk)) { s |= FS_RT; if (o & VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT) s |= FS_BLEND; if (s & FS_SAMPLE) s |= FS_AUTOGEN; if (samples_ok(d, f, 4)) { s |= FS_MSRT | FS_MSLOAD; if (!f->kind) s |= FS_RESOLVE; } }
-            if (o & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT) { s |= FS_UAV; *two |= 0x80 | (o & VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT ? 0x40u : 0u); }
-            if (b & VK_FORMAT_FEATURE_2_VERTEX_BUFFER_BIT) s |= FS_VB | FS_BUFFER;
-            if (b & VK_FORMAT_FEATURE_2_UNIFORM_TEXEL_BUFFER_BIT) s |= FS_BUFFER;
+            if (typed_uav11(fmt) && (o & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT)) {
+                bool r32 = fmt >= 41 && fmt <= 43;
+                bool read = d->d->f.shaderStorageImageReadWithoutFormat ?
+                    (!p3.optimalTilingFeatures || (o & VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT)) : r32;
+                bool write = p3.optimalTilingFeatures ? (o & VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT) != 0 :
+                    d->d->f.shaderStorageImageWriteWithoutFormat;
+                if (write) { s |= FS_UAV; *two |= 0x80u | (read ? 0x40u : 0u); }
+            }
+            if (fmt != 65 && fmt != 67 && fmt != 89 && f->vk != f->srgb) {
+                if (b & VK_FORMAT_FEATURE_2_VERTEX_BUFFER_BIT) s |= FS_VB | FS_BUFFER;
+                if (b & VK_FORMAT_FEATURE_2_UNIFORM_TEXEL_BUFFER_BIT) s |= FS_BUFFER;
+            }
         }
     }
     if (fmt == 57 || fmt == 42) s |= FS_IB | FS_BUFFER;                                     // R16_UINT, R32_UINT
     if ((fmt >= 1 && fmt <= 8 && fmt != 1 && fmt != 5) || (fmt >= 16 && fmt <= 18) || (fmt >= 41 && fmt <= 43)) s |= FS_SO; // các dạng 32 bit ghi ra stream được
-    if (fmt == 41 || fmt == 42 || fmt == 43) if (s & FS_UAV) *two |= fmt == 41 ? 8u : 0xfu | (fmt == 43 ? 0x10u : 0x20u);
+    if (fmt >= 41 && fmt <= 43 && (s & FS_UAV)) {
+        // DXBC chọn signed/unsigned bằng opcode, không giới hạn theo dấu của view.
+        if (fmt == 41) *two |= 8u;
+        else if ((p3.optimalTilingFeatures ? p3.optimalTilingFeatures : p.formatProperties.optimalTilingFeatures)
+                 & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_ATOMIC_BIT)
+            *two |= 0x3fu;
+    }
     if (fmt == 40 || fmt == 55 || fmt == 45 || fmt == 20) { s &= ~(u32)(FS_UAV | FS_RT | FS_BLEND | FS_LOAD | FS_SAMPLE | FS_GATHER | FS_AUTOGEN | FS_3D | FS_RESOLVE | FS_VB | FS_BUFFER); s |= FS_DS | FS_2D | FS_1D | FS_CUBE | FS_MIP | FS_MSRT; *two = 0; }
     if (fmt == 41 || fmt == 56 || fmt == 46 || fmt == 21) s |= FS_CMP | FS_GATHERCMP;       // đọc bóng đổ
-    if (fmt == 28 || fmt == 29 || fmt == 87 || fmt == 91 || fmt == 24 || fmt == 10) s |= FS_DISPLAY | FS_BBCAST;
+    if ((fmt == 21 || fmt == 22 || fmt == 46 || fmt == 47) && (s & FS_LOAD) && samples_ok(d, f, 4)) s |= FS_MSLOAD;
+    if (fmt == 28 || fmt == 29 || fmt == 87 || fmt == 91 || fmt == 24) s |= FS_DISPLAY | FS_BBCAST;
+    if (fmt == 10) s |= FS_DISPLAY;
     if (s & FS_RT && d->d->f.logicOp && f->kind == 2) *two |= 0x100;
     return s;
 }
 F(d_CheckFormat) { u32 *o = P(u32, 2), two; if (!o) return E_INVALIDARG; *o = format_support(dv_of(c), U32(1), &two); return *o ? D3D_OK : E_FAIL; }
 F(d_CheckFeature) {
     Dv *d = dv_of(c); Dev *v = d->d; u32 f = U32(1), *o = P(u32, 2), n = U32(3);
-    static const u8 want[20] = { 8, 4, 8, 8, 4, 56, 4, 4, 8, 4, 16, 4, 4, 16, 32, 4, 8, 4, 4, 4 };
-    if (f >= 20 || !o || n != want[f]) return E_INVALIDARG;
+    static const u8 want[] = { 8, 4, 8, 8, 4, 56, 4, 4, 8, 4, 16, 4, 4, 16, 32, 4, 8, 4, 4, 4, 8 };
+    if (f >= sizeof(want)/sizeof(want[0]) || !o || n != want[f]) return E_INVALIDARG;
     if (f != 2 && f != 3) memset(o, 0, n);
-    bool l1 = d->level >= 0xb100;
     switch (f) {
     case 0: o[0] = 1; o[1] = 1; break;
     case 1: o[0] = v->f.shaderFloat64; break;
     case 2: { u32 two; o[1] = format_support(d, o[0], &two); return o[1] ? D3D_OK : E_FAIL; }
-    case 3: { u32 two; u32 s = format_support(d, o[0], &two); o[1] = two; return s ? D3D_OK : E_FAIL; }
+    case 3: { if (!o[0]) { o[1] = 0; return E_FAIL; } u32 two; u32 s = format_support(d, o[0], &two); o[1] = two; return s ? D3D_OK : E_FAIL; }
     case 4: o[0] = 1; break;
     case 5: // logic op, UAV-only, Discard, cờ chép, ClearView, chép chồng, sửa một phần CB, CB có độ lệch, NoOverwrite cho CB và SRV, RTV ép một mẫu, SAD4, double mở rộng, chia sẻ
-        o[0] = v->f.logicOp; o[2] = o[3] = o[4] = 1; o[5] = 0; o[6] = l1; o[7] = l1; o[8] = l1; o[9] = 1; o[12] = v->f.shaderFloat64; break;
+        o[0] = !(d->caps.missing & CAP_LOGIC11);
+        o[1] = uav_forced_samples11(d);
+        o[2] = o[3] = o[4] = 1; o[5] = 0; o[6] = 1; o[7] = d->caps.cb_offset;
+        // Dynamic buffer NO_OVERWRITE is implemented by map_res for both CBs and SRVs.
+        o[8] = o[9] = 1; o[11] = d->level >= 0xb000; o[12] = v->f.shaderFloat64; break;
     case 6: { u32 t = v->props.vendorID; o[0] = t == 0x5143 || t == 0x13b5 || t == 0x1010; break; } // Adreno, Mali, PowerVR vẽ theo ô
     case 7: o[0] = 1; break;
     case 9: o[0] = 1; break;
@@ -1541,6 +1856,7 @@ F(d_CheckFeature) {
     case 14: o[1] = v->f.shaderStorageImageReadWithoutFormat; o[7] = v->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU; break;
     case 15: o[0] = v->f12.shaderOutputLayer && v->f12.shaderOutputViewportIndex; break;
     case 16: o[0] = 32; o[1] = 40; break;
+    case 20: break; // DISPLAYABLE: no scanout texture, shared tier 0 as in OPTIONS5.
     }
     return D3D_OK;
 }
@@ -1550,7 +1866,36 @@ F(d_Removed) { (void)c; return D3D_OK; }
 F(d_SetExcept) { dv_of(c)->except = U32(1); return D3D_OK; }
 F(d_GetExcept) { return dv_of(c)->except; }
 F(d_GetTiling) { if (P(u32, 2)) *P(u32, 2) = 0; if (P(void, 3)) memset(P(void, 3), 0, 12); if (P(void, 4)) memset(P(void, 4), 0, 12); if (P(u32, 5)) *P(u32, 5) = 0; return 0; }
-F(d_RegRemoved) { if (P(u32, 2)) *P(u32, 2) = 1; return D3D_OK; } // thiết bị không bị rút giữa chừng nên sự kiện không bao giờ bật
+F(d_RegRemoved) {
+    Dv *d = dv_of(c); u64 event = arg(c, 1); u32 *out = P(u32, 2);
+    if (!event || !out) return DXGI_ERROR_INVALID_CALL;
+    pthread_mutex_lock(&d->mu);
+    for (Removal11 *r = d->removed; r; r = r->next) {
+        if (r->event == event) { pthread_mutex_unlock(&d->mu); return DXGI_ERROR_INVALID_CALL; }
+    }
+    Removal11 *n = malloc(sizeof *n);
+    if (!n) { pthread_mutex_unlock(&d->mu); return E_OUTOFMEMORY; }
+    for (;;) {
+        if (!++d->last_cookie) ++d->last_cookie;
+        Removal11 *r = d->removed;
+        while (r && r->cookie != d->last_cookie) r = r->next;
+        if (!r) break;
+    }
+    *n = (Removal11){ d->removed, event, d->last_cookie };
+    d->removed = n;
+    *out = n->cookie;
+    pthread_mutex_unlock(&d->mu);
+    return D3D_OK;
+}
+F(d_UnregRemoved) {
+    Dv *d = dv_of(c); u32 cookie = U32(1);
+    pthread_mutex_lock(&d->mu);
+    Removal11 **p = &d->removed;
+    while (*p && (*p)->cookie != cookie) p = &(*p)->next;
+    if (*p) { Removal11 *r = *p; *p = r->next; free(r); }
+    pthread_mutex_unlock(&d->mu);
+    return 0;
+}
 F(d_CreateLinkage) { void **o = P(void *, 1); if (!o) return E_INVALIDARG; return (*o = ob_new(dv_of(c), sizeof(Link), K_LINK, 0)) ? D3D_OK : E_OUTOFMEMORY; }
 F(d10_SetText) { (void)c; return 0; }
 F(d10_GetText) { if (P(u32, 1)) *P(u32, 1) = 0; if (P(u32, 2)) *P(u32, 2) = 0; return 0; }
@@ -1564,7 +1909,7 @@ F(m_GetProt) { return P(Sub, 0)->own->dev->prot; }
 F(n_Event) { (void)c; return (u64)(u32)-1; } // không có công cụ nào đang nghe
 F(n_Zero) { (void)c; return 0; }
 F(s_SetPrivateData) { return priv_set(P(Sub, 0)->own, P(Guid, 1), U32(2), P(void, 3), false); }
-F(s_SetPrivateDataInterface) { u64 u = arg(c, 2); return priv_set(P(Sub, 0)->own, P(Guid, 1), 8, u ? &u : NULL, true); }
+F(s_SetPrivateDataInterface) { u64 u = arg(c, 2); return priv_set(P(Sub, 0)->own, P(Guid, 1), 8, &u, u != 0); }
 F(s_GetPrivateData) { return priv_get(P(Sub, 0)->own, P(Guid, 1), P(u32, 2), P(void, 3)); }
 F(s_GetDevice) { return P(void, 2) ? ob_qi(&P(Sub, 0)->own->dev->o, P(Guid, 1), P(void *, 2)) : E_POINTER; }
 F(s_GetParent) { return s_GetDevice(c); }
@@ -1581,13 +1926,28 @@ F(rs_SharedHandle) { // handle kiểu cũ: một số, sống cùng tài nguyên
     static _Atomic u32 next; u64 *o = P(u64, 1); Res *r = (Res *)P(Sub, 0)->own; if (!o) return E_INVALIDARG; *o = 0; if (!(r->misc & (M_SHARED | M_KEYED)) || r->misc & M_NT) return E_INVALIDARG;
     if (r->from) r = r->from;
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; // không khóa thiết bị của bản gốc: nó có thể đã hủy
-    pthread_mutex_lock(&mu); u32 e = D3D_OK; if (!r->share) { u64 h = 0x40000002u + (atomic_fetch_add(&next, 1) << 6); if (share_put(h, &r->o, NULL)) r->share = h; else e = E_OUTOFMEMORY; } *o = r->share; pthread_mutex_unlock(&mu); return e;
+    pthread_mutex_lock(&mu); u32 e = D3D_OK; if (!r->share) { u64 h = 0x40000002u + (atomic_fetch_add(&next, 1) << 6); if (share_put(h, &r->o, NULL, NULL)) r->share = h; else e = E_OUTOFMEMORY; } *o = r->share; pthread_mutex_unlock(&mu); return e;
 }
 F(rs_GetUsage) { Res *r = (Res *)P(Sub, 0)->own; if (P(u32, 1)) *P(u32, 1) = (r->bind & B_SRV ? 0x10u : 0u) | (r->bind & B_RT ? 0x20u : 0u) | (r->bind & B_UAV ? 0x400u : 0u) | (r->misc & (M_SHARED | M_KEYED) ? 0x80u : 0u); return 0; }
 F(rs_SetEvict) { ((Res *)P(Sub, 0)->own)->evict = U32(1); return 0; }
 F(rs_GetEvict) { if (P(u32, 1)) *P(u32, 1) = ((Res *)P(Sub, 0)->own)->evict; return 0; }
 F(rs_SubSurface) { if (P(void *, 2)) *P(void *, 2) = NULL; return E_NOTIMPL; }
-F(rs_CreateShared) { u64 *o = P(u64, 4); Res *r = (Res *)P(Sub, 0)->own; if (!o) return E_INVALIDARG; *o = 0; if (!(r->misc & M_NT)) return E_INVALIDARG; if (r->from) r = r->from; r->share = r->share ? r->share : 1; return share_new(&r->o, P(u16, 3), o); } // attr, quyền, tên
+F(rs_CreateShared) {
+    u64 *o = P(u64, 4); Res *r = (Res *)P(Sub, 0)->own;
+    if (!o) return E_INVALIDARG;
+    *o = 0;
+    if (!(r->misc & M_NT)) return E_INVALIDARG;
+    if (r->from) r = r->from;
+    if (!r->share) r->share = 1;
+    if (U32(2) == 0x80000001u && r->key && r->o.kind == K_TEX2 &&
+        r->mips == 1 && r->samples == 1 && r->layers == 1 && r->usage == U_DEFAULT &&
+        r->misc == (M_NT | M_KEYED) && shared11_desc(r->w, r->h, r->fmt, r->bind)) {
+        u32 hr = shared11_export(r, P(u16, 3), o);
+        gpu_trace("ExportShared11", hr, *o, r->fmt);
+        return hr;
+    }
+    return share_new(&r->o, P(u16, 3), o);
+}
 
 // ID3D11VideoDevice: có mặt để chương trình hỏi được, và trả lời thật là không có bộ giải mã nào bằng GPU
 F(vd_None3) { if (P(void *, 3)) *P(void *, 3) = NULL; return DXGI_ERROR_UNSUPPORTED; }
@@ -1640,7 +2000,7 @@ static const ApiFn vf_dev[] = {
     d_CreateDeferred, d_OpenShared, d_CheckFormat, d_CheckMS, d_CheckCounterInfo, d_CheckCounter, d_CheckFeature, o_GetPrivateData, o_SetPrivateData, o_SetPrivateDataInterface, d_GetLevel, d_GetFlags,
     d_Removed, d_GetImmediate, d_SetExcept, d_GetExcept, d_GetImmediate, d_CreateDeferred, d_CreateBlend1, d_CreateRaster1, d_CreateCState, d_OpenShared, d_OpenSharedName, d_GetImmediate, d_CreateDeferred,
     d_GetTiling, d_CheckMS1, d_CreateTexture2D1, d_CreateTexture3D1, d_CreateRaster2, d_CreateSRV1, d_CreateUAV1, d_CreateRTV1, d_CreateQuery1, d_GetImmediate, d_CreateDeferred, d_WriteSub, d_ReadSub, d_RegRemoved,
-    c_Nop, d_OpenShared, d_CreateFence,
+    d_UnregRemoved, d_OpenShared, d_CreateFence,
 };
 static const ApiFn vf_mt[] = { s_qi, s_addref, s_release, m_Enter, m_Leave, m_SetProt, m_GetProt };
 static const ApiFn vf_note[] = { s_qi, s_addref, s_release, n_Event, n_Event, n_Zero, n_Zero };
@@ -1925,7 +2285,7 @@ static u32 ob_qi(Ob *o, const Guid *id, void **out) {
         for (int k = 0; k < 4; k++) if (guid_eq(id, &IID_dxres[k])) s = &r->dxres;
         if (r->key && guid_eq(id, &IID_Keyed)) s = &r->km;
     }
-    if (!s) return E_NOINTERFACE;
+    if (!s) { gpu_trace("QueryInterface", E_NOINTERFACE, id->a, (u32)o->kind); return E_NOINTERFACE; }
     ob_add(o); *out = s; return D3D_OK;
 }
 
@@ -1942,7 +2302,7 @@ static void ob_destroy(Ob *o) {
     switch (o->kind) {
     case K_DEV: dv_free((Dv *)o); return;
     case K_CTX: { Cx *x = (Cx *)o; draw_close(x); scene_flush11(x,false); free(x->scene); st_release(&x->s); ob_drop(x->cut); if (x->build) ob_rel(x->build); if (o->next) ob_drop(o->next); if (x->g) { if (!x->deferred) gfx_finish(x->g); gfx_free(x->g); } break; }
-    case K_BUF: case K_TEX1: case K_TEX2: case K_TEX3: { Res *r = (Res *)o; if (r->share) share_gone(o); if (r->from) ob_drop(r->from); else { if (r->b) gbuf_free(r->b); if (r->t) gtex_free(r->t); free(r->flat); if (r->uv) ob_drop(r->uv); } if (r->key && atomic_fetch_sub(&r->key->ref, 1) == 1) { pthread_mutex_destroy(&r->key->mu); pthread_cond_destroy(&r->key->cv); free(r->key); } break; }
+    case K_BUF: case K_TEX1: case K_TEX2: case K_TEX3: { Res *r = (Res *)o; if (r->share) share_gone(o); if (r->from) ob_drop(r->from); else { if (r->b) gbuf_free(r->b); if (r->t) gtex_free(r->t); free(r->flat); if (r->uv) ob_drop(r->uv); } keyed_free(r->key); break; }
     case K_SRV: case K_UAV: case K_RTV: case K_DSV: { View *v = (View *)o; if (v->v) gview_free(v->v); if (v->counter) gbuf_free(v->counter); ob_drop(v->res); break; }
     case K_LINK: class_free(((Link *)o)->info); break;
     case K_INSTANCE: ob_drop(((Instance *)o)->link); break;
@@ -1968,24 +2328,49 @@ static void dv_free(Dv *d) {
     if (d->imm) draw_close(d->imm);
     gam_free(d->gam); if (d->imm) { Cx *x = d->imm; d->imm = NULL; ob_drop(x); }
     pthread_mutex_lock(&devs_mu); for (int k = 0; k < 64; k++) if (devs[k] == d) devs[k] = NULL; pthread_mutex_unlock(&devs_mu);
+    while (d->removed) { Removal11 *r = d->removed; d->removed = r->next; free(r); }
     pthread_mutex_destroy(&d->mu); pthread_mutex_destroy(&d->ctx_mu); free(d);
 }
-static u32 top_level(const Dev *d) { // mức cao nhất mà GPU làm được thật; 12_0 cần tiled resources, chưa có
+static u32 top_level(const Dev *d, const D3D11Capabilities *caps) { // mức cao nhất mà GPU làm được thật; 12_0 cần tiled resources, chưa có
     const VkPhysicalDeviceFeatures *f = &d->f; const VkPhysicalDeviceLimits *l = &d->props.limits;
     if (!f->geometryShader || !f->independentBlend || !f->occlusionQueryPrecise || l->maxImageDimension2D < 8192) return 0x9300;
     if (!f->imageCubeArray || !f->sampleRateShading) return 0xa000;
     if (!f->tessellationShader || !f->drawIndirectFirstInstance || !f->shaderStorageImageWriteWithoutFormat || l->maxImageDimension2D < 16384) return 0xa100;
-    return f->logicOp && f->vertexPipelineStoresAndAtomics && f->fragmentStoresAndAtomics ? 0xb100 : 0xb000;
+    return caps->missing ? 0xb000 : 0xb100;
 }
 static u32 make_device(bool d10, u32 flags, const u32 *levels, u32 n, Dv **out) {
     static const u32 def[6] = { 0xb000, 0xa100, 0xa000, 0x9300, 0x9200, 0x9100 };
     *out = NULL; if (!levels || !n) { levels = def; n = 6; }
     Dev *g = dev_get(); if (!g) return DXGI_ERROR_UNSUPPORTED;
-    u32 top = top_level(g), lv = 0; for (u32 k = 0; k < n && !lv; k++) if (levels[k] <= top) lv = levels[k];
+    D3D11Capabilities caps = caps11(g);
+    u32 top = top_level(g, &caps), lv = 0; for (u32 k = 0; k < n && !lv; k++) if (levels[k] <= top) lv = levels[k];
+    if (!d10) {
+        if (getenv("VIGIL_HISTORY")) {
+            const VkPhysicalDeviceProperties *p = &g->props;
+            const VkPhysicalDeviceLimits *l = &p->limits;
+            char uuid[33];
+            for (int i = 0; i < 16; ++i) snprintf(uuid + i * 2, 3, "%02x", p->pipelineCacheUUID[i]);
+            fprintf(stderr, "[R31CAP] vendor=%u device=%u driver=%u api=%u uuid=%s top=%u selected=%u "
+                "required=%u native=%u partial=%u missing=%u formats_missing=%u samples=%u "
+                "stage_buffers=%u stage_images=%u set_buffers=%u set_images=%u outputs=%u "
+                "cb_range=%u cb_alignment=%llu dim1=%u dim2=%u dim3=%u layers=%u mrt=%u threads=%u\n",
+                p->vendorID,p->deviceID,p->driverVersion,p->apiVersion,uuid,top,lv,
+                CAP_REQUIRED11,CAP_REQUIRED11 & ~caps.missing,caps.missing & CAP_VERTEX_STORE11,
+                caps.missing,caps.format_missing,caps.sample_mask,l->maxPerStageDescriptorStorageBuffers,
+                l->maxPerStageDescriptorStorageImages,l->maxDescriptorSetStorageBuffers,
+                l->maxDescriptorSetStorageImages,l->maxFragmentCombinedOutputResources,
+                l->maxUniformBufferRange,(unsigned long long)l->minUniformBufferOffsetAlignment,
+                l->maxImageDimension1D,l->maxImageDimension2D,l->maxImageDimension3D,
+                l->maxImageArrayLayers,l->maxColorAttachments,l->maxComputeWorkGroupInvocations);
+        }
+        history_graphics("d3d11_top", top);
+        history_graphics("d3d11_missing", caps.missing);
+        history_graphics("d3d11_forced_samples", caps.sample_mask);
+    }
     if (!lv) return DXGI_ERROR_UNSUPPORTED;
     Dv *d = calloc(1, sizeof *d); if (!d) return E_OUTOFMEMORY;
     tables_init();
-    d->o.kind = K_DEV; d->o.dev = d; atomic_init(&d->o.ref, 1); d->d10 = d10; d->prot = d10 && !(flags & 1); d->o.vt = vt_dev[d10][d->prot && d10]; d->mt = (Sub){ vt_mt, &d->o }; d->video = (Sub){ vt_video, &d->o }; d->d = g; d->so_compute = gfx_so_compute(g); d->level = lv; d->flags = flags;
+    d->caps = caps; d->o.kind = K_DEV; d->o.dev = d; atomic_init(&d->o.ref, 1); d->d10 = d10; d->prot = d10 && !(flags & 1); d->o.vt = vt_dev[d10][d->prot && d10]; d->mt = (Sub){ vt_mt, &d->o }; d->video = (Sub){ vt_video, &d->o }; d->d = g; d->so_compute = gfx_so_compute(g); d->level = lv; d->flags = flags;
     pthread_mutexattr_t a; pthread_mutexattr_init(&a); pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE); pthread_mutex_init(&d->mu, &a); pthread_mutex_init(&d->ctx_mu, &a); pthread_mutexattr_destroy(&a);
     if (!(d->imm = make_ctx(d, false, 0))) { ob_rel(d); return E_OUTOFMEMORY; }
     ob_hold(d->imm); ob_rel(d->imm); // chỉ thiết bị giữ ngữ cảnh; chương trình lấy qua GetImmediateContext
@@ -1999,19 +2384,39 @@ static u32 make_chain(Dv *d, void *adapter, void *desc, void **out) { // xưởn
     if (!adapter) com_call(ad, 2, 0, NULL);
     return r;
 }
-static u32 open11(void *adapter, u32 type, u32 flags, const u32 *lv, u32 n, u32 sdk, void *desc, void **chain, void **dev, u32 *level, void **ctx) {
+static u32 open11_impl(void *adapter, u32 type, u32 flags, const u32 *lv, u32 n, u32 sdk, void *desc, void **chain, void **dev, u32 *level, void **ctx) {
     void *none; if (!chain) chain = &none;
     *chain = NULL; if (dev) *dev = NULL;
     if (level) *level = 0;
     if (ctx) *ctx = NULL;
     if (sdk != 7 || (adapter && type != 0) || (!adapter && type == 0) || type > 5) return E_INVALIDARG; // D3D_DRIVER_TYPE_UNKNOWN chỉ đi với adapter cụ thể
     if (type == 3) return DXGI_ERROR_UNSUPPORTED; // SOFTWARE: không có DLL dựng hình ngoài
-    Dv *d; u32 r = make_device(false, flags, lv, n, &d); if (r) return r;
-    if (level) *level = d->level;
+    // Validate the requested enum list before allocating a Vulkan device.
+    if (!lv && n) return E_INVALIDARG;
+    if (lv && !n) return DXGI_ERROR_UNSUPPORTED;
+    for (u32 i=0; i<n; ++i) {
+        switch (lv[i]) {
+        case 0x9100: case 0x9200: case 0x9300: case 0xa000: case 0xa100:
+        case 0xb000: case 0xb100: case 0xc000: case 0xc100: case 0xc200: break;
+        default: return E_INVALIDARG;
+        }
+    }
+    Dv *d; u32 r = make_device(false, flags, lv, n, &d);
+    gpu_trace("MakeDevice", r, r ? 0 : d->level, flags);
+    if (!r) history_graphics("d3d11_selected", d->level);
+    if (r) return r;
     if (desc && chain != &none) { if ((r = make_chain(d, adapter, desc, chain)) >> 31) { ob_rel(d); return r; } }
+    // A failed swap-chain creation must leave all creation outputs cleared.
+    if (level) *level = d->level;
     if (ctx) { ob_add(d->imm); *ctx = d->imm; }
     if (dev) *dev = d; else ob_rel(d);
     return dev || ctx ? D3D_OK : D3D_FALSE;
+}
+static u32 open11(void *adapter, u32 type, u32 flags, const u32 *lv, u32 n, u32 sdk, void *desc, void **chain, void **dev, u32 *level, void **ctx) {
+    history_graphics("d3d11_begin", n);
+    u32 hr = open11_impl(adapter,type,flags,lv,n,sdk,desc,chain,dev,level,ctx);
+    history_graphics(desc && chain ? "d3d11_with_chain" : "d3d11_result", hr);
+    return hr;
 }
 F(D3D11CreateDevice) { return open11(P(void, 0), U32(1), U32(3), P(u32, 4), U32(5), U32(6), NULL, NULL, P(void *, 7), P(u32, 8), P(void *, 9)); }
 F(D3D11CreateDeviceAndSwapChain) { return open11(P(void, 0), U32(1), U32(3), P(u32, 4), U32(5), U32(6), P(void, 7), P(void *, 8), P(void *, 9), P(u32, 10), P(void *, 11)); }
@@ -2091,7 +2496,7 @@ static u32 px_present(void *device, void *back, Swap *s, int interval, u32 flags
     }
     u32 serial = 0; const float *lut = dxgi_gamma ? dxgi_gamma(&serial) : NULL; GTex *t = lut ? gamma_pass(d, r, lut, serial) : NULL;
     if (filtered && s) swap_filtered(s,true);
-    u32 e = gfx_present(d->imm->g, s, t ? t : r->t, interval);
+    u32 e = gfx_present(d->imm->g, s, t ? t : r->t, interval); if (!e) METRIC_API(11);
     if (filtered && s) swap_filtered(s,false);
     if (d->prot) pthread_mutex_unlock(&d->ctx_mu);
     if (report.plan.reason) scene_report(report,"D11");

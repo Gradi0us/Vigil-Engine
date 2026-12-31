@@ -3,6 +3,7 @@
     <style name="Vigil" parent="@android:style/Theme.DeviceDefault.NoActionBar" />
     <style name="Vigil.Play" parent="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen">
         <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+        <item name="android:windowAnimationStyle">@null</item>
         <item name="android:windowBackground">@android:color/black</item>
     </style>
 </resources>

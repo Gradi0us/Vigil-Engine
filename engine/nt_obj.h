@@ -3,7 +3,7 @@
 #include "nt.h"
 #include <sys/types.h>
 
-enum { OBJ_ANY, OBJ_FILE, OBJ_FIND, OBJ_MAPPING, OBJ_EVENT, OBJ_MUTEX, OBJ_SEMAPHORE, OBJ_THREAD, OBJ_PROCESS, OBJ_TIMER, OBJ_KEY, OBJ_OTHER };
+enum { OBJ_ANY, OBJ_FILE, OBJ_FIND, OBJ_MAPPING, OBJ_EVENT, OBJ_MUTEX, OBJ_SEMAPHORE, OBJ_THREAD, OBJ_PROCESS, OBJ_TIMER, OBJ_KEY, OBJ_OTHER, OBJ_SHARED = OBJ_OTHER + 9 };
 
 // Đặt Obj ở đầu struct của mình. destroy được gọi khi lượt giữ cuối cùng mất, và tự free vùng nhớ.
 typedef struct Obj { _Atomic int refcount; int type; void (*destroy)(struct Obj *); } Obj;
@@ -26,6 +26,7 @@ bool named_set(const char *name, Obj *o);
 
 // Tiến trình hiện tại: handle -1. Có thể chờ, không bao giờ xong khi mã còn chạy.
 extern Obj process_obj;
+u64 nt_register_wait(Cpu *c, void *slot, u64 h, u64 cb, u64 ctx, u32 ms, u32 flags, u32 (*narrow)(u64));
 
 int handle_fd(u64 h);                    // fd của máy đứng sau handle tệp, -1 nếu không phải tệp. fd chỉ mượn
 u64 handle_from_fd(int fd, u32 access, bool own); // bọc fd thành handle tệp; own: đóng fd khi đóng handle
@@ -84,10 +85,14 @@ typedef struct File {
 } File;
 Obj *dev_obj(const DevOps *ops, void *data, u32 access, u8 type); // type: 1 đĩa, 2 thiết bị ký tự
 void dev_finish(File *f, const DevIo *q, u32 status, u64 info);
-typedef struct { Obj o; int fd; u64 size; u32 prot; u64 base; int hold; char *name; } Mapping; // dữ liệu nằm từ byte base của fd; hold: tệp giữ tên chung, -1 nếu không có
+typedef struct { Obj o; int fd; u64 size; u32 prot; u64 base; int hold; char *name; bool gpu_shared; } Mapping; // dữ liệu nằm từ byte base của fd; hold: tệp giữ tên chung, -1 nếu không có
 Obj *file_obj(int fd, u32 access, u32 flags, Pipe *pipe, const char *host);
 u64 file_wrap(int fd, u32 access, u32 flags, Pipe *pipe);
 void io_done(File *f, u64 overlapped, u32 err, u32 bytes); // err là mã lỗi Windows. Gọi được từ mọi luồng
+bool shared_watch_auto(Obj *o);
+bool shared_watch_take(Obj *o);
+Obj *completion_event_get(u64 h);
+void completion_event_set(Obj *o);
 void signal_handle(u64 h);                        // SetEvent, gọi được từ mọi luồng
 const char *pipe_name(const char *path);
 u64 pipe_open(Cpu *c, const char *name, u32 access, u32 flags);
@@ -100,7 +105,8 @@ int named_section_file(int fd, char *path, size_t cap);
 void named_section_close(int fd, const char *name);
 Obj *mapping_obj(int fd, u64 size, u32 prot, const char *name, bool shifted);
 void handle_flag(u64 h, u32 set);                 // 1: thừa kế được
-bool handle_put(u64 h, Obj *o, u32 flags);        // đặt vào đúng số h; false nếu số đó đã có người
+u32 mapping_rights(u64 h, Obj *o);
+bool handle_put(u64 h, Obj *o, u32 flags, u32 access);        // đặt vào đúng số h; false nếu số đó đã có người
 int handle_inheritable(u64 *out, int max);
 bool named_is(Obj *o, void (*destroy)(Obj *));
 void std_handle_set(int i, u64 h);
@@ -125,5 +131,10 @@ extern bool opt_interp, opt_stats;
 
 typedef struct { u64 base; u32 size; u16 loads; char path[300]; } KernelModule; // ntoskrnl, hal và các driver đang chạy trong tiến trình riêng
 
-typedef struct { u32 v[8]; u16 show; char *title; } StartInfo; // v: dwX..dwFlags của STARTUPINFO, đúng thứ tự
+typedef struct {
+    u32 v[8]; // dwX..dwFlags of STARTUPINFO, in ABI order
+    u16 show;
+    bool captured_stderr;
+    char *title;
+} StartInfo;
 extern StartInfo start_info;

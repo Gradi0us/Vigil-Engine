@@ -3,7 +3,6 @@ package com.vigil.engine
 import java.io.*
 import java.net.URI
 import java.nio.file.Files
-import java.security.MessageDigest
 import java.util.zip.ZipFile
 
 internal fun checkedUrl(uri: URI, hosts: Collection<String>): URI {
@@ -12,19 +11,7 @@ internal fun checkedUrl(uri: URI, hosts: Collection<String>): URI {
     return uri
 }
 
-internal fun File.sha256(tick: () -> Unit = {}): String {
-    val digest = MessageDigest.getInstance("SHA-256")
-    inputStream().use { src ->
-        val buf = ByteArray(65536)
-        while (true) {
-            tick()
-            val n = src.read(buf)
-            if (n < 0) break
-            digest.update(buf, 0, n)
-        }
-    }
-    return digest.digest().joinToString("") { "%02x".format(it) }
-}
+internal fun File.sha256() = Core.Job().request(7, this).getString("sha256")
 
 // Thư mục mới, chỉ tạo tệp thường. Không phục hồi liên kết trong ZIP.
 internal fun unpack(zip: File, dir: File, tick: () -> Unit = {}) {
@@ -77,60 +64,21 @@ internal fun <T> recover(file: File, empty: () -> T, parse: (String) -> T): T {
     }
 }
 
-internal data class BinaryInfo(val arch: String, val clr: Boolean, val imports: Set<String>)
+internal data class BinaryInfo(val arch: String, val clr: Boolean, val imports: Set<String>, val delayed: Set<String>, val invalidDelay: Boolean)
 
 internal fun binaryInfo(file: File): BinaryInfo? = runCatching {
-    RandomAccessFile(file, "r").use { f ->
-        fun word(at: Long): Int { f.seek(at); return java.lang.Short.reverseBytes(f.readShort()).toInt() and 65535 }
-        fun num(at: Long): Long { f.seek(at); return Integer.reverseBytes(f.readInt()).toLong() and 0xffffffffL }
-        require(word(0) == 0x5a4d)
-        val pe = num(60)
-        require(num(pe) == 0x4550L)
-        val arch = when (word(pe + 4)) {
-            0x14c -> "x86"
-            0x8664 -> "x64"
-            0xaa64 -> "arm64"
-            else -> return null
-        }
-        val opt = pe + 24
-        val dirs = opt + when (word(opt)) { 0x10b -> 96; 0x20b -> 112; else -> return null }
-        val end = opt + word(pe + 20)
-        val count = num(dirs - 4)
-        val base = num(opt + 28)
-        val sections = List(word(pe + 6).also { require(it in 1..96) }) {
-            val p = end + 40L * it
-            Triple(num(p + 12), num(p + 16), num(p + 20))
-        }
-        fun offset(rva: Long): Long? {
-            if (rva == 0L) return null
-            val (start, _, raw) = sections.firstOrNull { rva - it.first in 0 until it.second } ?: return null
-            return raw + rva - start
-        }
-        fun table(index: Int): Long? {
-            val p = dirs + index * 8
-            return if (index < count && p + 8 <= end) offset(num(p)) else null
-        }
-        val imports = sortedSetOf<String>()
-        for (delay in listOf(false, true)) {
-            var pos = table(if (delay) 13 else 1) ?: continue
-            for (i in 0 until 4096) {
-                var rva = num(pos + if (delay) 4 else 12)
-                if (rva == 0L) break
-                if (delay && num(pos) and 1L == 0L) rva -= base
-                pos += if (delay) 32 else 20
-                f.seek(offset(rva) ?: continue)
-                val name = StringBuilder()
-                while (name.length < 260) {
-                    val ch = f.read()
-                    if (ch == 0 && name.isNotEmpty()) imports.add(name.toString().lowercase())
-                    if (ch !in 32..126) break
-                    name.append(ch.toChar())
-                }
-            }
-        }
-        BinaryInfo(arch, table(14) != null, imports)
-    }
+    val info = Core.Job().request(1, file)
+    val imports = info.getJSONArray("imports").strings().map { it.lowercase() }.toSet()
+    val arch = if (info.getInt("bits") == 64) "x64" else "x86"
+    BinaryInfo(info.optString("arch", arch), info.optBoolean("clr", "mscoree.dll" in imports), imports,
+        info.optJSONArray("delayed")?.strings().orEmpty().map { it.lowercase() }.toSet(),
+        info.optBoolean("invalidDelayImports"))
 }.getOrNull()
+
+internal fun usesGpu(file: File) = binaryInfo(file)?.imports?.any {
+    it.startsWith("d3d") && !it.startsWith("d3dcompiler") ||
+        it in setOf("dxgi.dll", "vulkan-1.dll", "opengl32.dll", "ddraw.dll", "unityplayer.dll")
+} == true
 
 internal fun javaLevel(file: File): Int = ZipFile(file).use { z ->
     var highest = 0

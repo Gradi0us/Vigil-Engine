@@ -23,6 +23,7 @@ object Store {
     fun games(c: Context) = File(c.filesDir, "games").apply { mkdirs() }                  // game đã chép vào app: đọc nhanh nhất, không qua lớp FUSE
     fun outside(c: Context) = File(c.getExternalFilesDir(null) ?: c.filesDir, "exe").apply { mkdirs() } // chép bằng adb hoặc cáp USB
     fun samples(c: Context) = File(c.filesDir, "tu-kiem").apply { mkdirs() }
+    fun imports(c: Context) = File(c.filesDir, "imports").apply { mkdirs() }
     fun results(c: Context) = File(c.getExternalFilesDir(null) ?: c.filesDir, "ketqua").apply { mkdirs() }
     fun tmp(c: Context) = File(c.cacheDir, "tmp").apply { mkdirs() }
     fun envFile(c: Context) = File(c.filesDir, "run.env")
@@ -47,13 +48,24 @@ object Store {
     /** Cỡ màn hình đưa cho game: khi chọn đầy màn hình thì giữ chiều cao, chiều rộng theo tỉ lệ của máy để không còn dải đen. */
     fun screen(c: Context): String { val high = base(c).substringAfter('x').toIntOrNull() ?: 720; return if (full(c)) wide(c, high) else base(c) }
     fun wide(c: Context, high: Int): String {
-        val m = c.resources.displayMetrics; val b = c.getSystemService(android.view.WindowManager::class.java).let { if (android.os.Build.VERSION.SDK_INT >= 30) it.maximumWindowMetrics.bounds else android.graphics.Rect(0, 0, m.widthPixels, m.heightPixels) }
+        val m = c.resources.displayMetrics; val b = if (android.os.Build.VERSION.SDK_INT >= 30 && c is android.app.Activity)
+            c.getSystemService(android.view.WindowManager::class.java).maximumWindowMetrics.bounds
+        else android.graphics.Rect(0, 0, m.widthPixels, m.heightPixels)
         return "${maxOf(b.width(), b.height()) * high / minOf(b.width(), b.height()) / 8 * 8}x$high"
     }
     fun extra(c: Context): String = prefs(c).getString("extra", "") ?: ""
 
     // ---- công tắc tối ưu: chỉ lưu những cái người dùng đổi khác mặc định ----
+    fun metricMode(c: Context): Int = prefs(c).let {
+        it.getInt("metric", if (it.getBoolean("fps", false)) 1 else 0).coerceIn(0, 2)
+    }
+    fun metricLabels() = listOf(Look.t("Tắt", "Off"), Look.t("Gọn", "Compact"), Look.t("Đầy đủ", "Full"))
     fun fluid(c: Context) = if (prefs(c).getString("opt.hinh.fluid", null) == "2") 2 else 0
+    fun flow(c: Context) = optChoice(c, "hinh.flow") == true
+    fun setFlow(c: Context, on: Boolean) {
+        setOpt(c, "hinh.flow", on)
+        Engine.optSet("hinh.flow", on)
+    }
     fun setFluid(c: Context, level: Int) {
         require(level == 0 || level == 2)
         prefs(c).edit().putString("opt.hinh.fluid", level.toString()).apply()
@@ -168,6 +180,21 @@ object Store {
     fun env(c: Context): LinkedHashMap<String, String> {
         val e = LinkedHashMap<String, String>()
         e.putAll(MoiTruong.env)
+        e.putAll(HardwareSettings.read(c).environment())
+        // Map the actual system zone once per launch. A raw offset such as
+        // "+07" is not a Windows time-zone key and cannot identify DST rules.
+        android.icu.util.TimeZone.getWindowsID(java.util.TimeZone.getDefault().id)
+            ?.takeIf { it.isNotBlank() && it.length < 128 }
+            ?.let { e["VIGIL_TZ_KEY"] = it }
+        // powrprof reads seconds. Do not modify the phone's timeout or
+        // request write access. Some vendor profiles restrict this query.
+        try {
+            val ms = android.provider.Settings.System.getInt(
+                c.contentResolver, android.provider.Settings.System.SCREEN_OFF_TIMEOUT, -1
+            )
+            if (ms >= 0) e["VIGIL_DISPLAY_IDLE_S"] = ((ms.toLong() + 999) / 1000).toString()
+        } catch (_: SecurityException) { /* Setting is unavailable. */ }
+        TempStorage.configure(c, e, TempStorage.mode(c))
         val tmp = tmp(c).path
         e["HOME"] = tmp; e["TMPDIR"] = tmp
         e["VIGIL_CHILD"] = runner(c).path                                                 // CreateProcess mở tiến trình con bằng tệp này

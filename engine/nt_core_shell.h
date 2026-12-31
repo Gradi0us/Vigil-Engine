@@ -328,7 +328,7 @@ AW(WTSEnumerateProcesses) { WinProc *v = malloc(256 * sizeof *v); int n = proc_l
 
 // ======== powrprof ========
 
-static u32 cpu_mhz(void) { u32 v = 0; char b[32]; FILE *f = fopen("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq", "re"); if (f) { if (fgets(b, sizeof b, f)) v = (u32)(strtoul(b, NULL, 10) / 1000); fclose(f); } return v ? v : 2800; }
+static u32 cpu_mhz(void) { return VG_CPU_MHZ; }
 F(CallNtPowerInformation) { // (mức, vào, n, ra, n)
     u32 l = U32(0), cap = U32(4); u8 *o = P(u8, 3), b[80] = { 0 }; u32 n;
     if (l == 11) { u32 k = (u32)cpu_count(); if (!o || cap < 24 * k) return NTS_SMALL; for (u32 i = 0; i < k; i++) { u32 mhz = cpu_mhz(), e[6] = { i, mhz, mhz, mhz, 1, 1 }; memcpy(o + 24 * i, e, 24); } return 0; }
@@ -337,10 +337,52 @@ F(CallNtPowerInformation) { // (mức, vào, n, ra, n)
     memcpy(o, b, n); return 0;
 }
 F(GetPwrCapabilities) { memset(P(void, 0), 0, 76); return 1; }
-F(PowerGetActiveScheme) { static const u8 g[16] = { 0x22, 0x42, 0x1b, 0x38, 0x94, 0xf6, 0xf0, 0x41, 0x96, 0x85, 0xff, 0x5b, 0xb2, 0x60, 0xdf, 0x2e }; u8 *p = heap_alloc(&proc_heap, 16, false); memcpy(p, g, 16); *P(u64, 1) = (u64)p; return 0; }
-F(PowerSetActiveScheme) { return 5; }
-F(PowerReadACValueIndex) { return 2; }
-F(PowerReadDCValueIndex) { return 2; }
+static const u8 active_scheme[16] = {
+    0x22,0x42,0x1b,0x38,0x94,0xf6,0xf0,0x41,0x96,0x85,0xff,0x5b,0xb2,0x60,0xdf,0x2e
+};
+F(PowerGetActiveScheme) {
+    if (!arg(c,1)) return E_PARAM;
+    u8 *p = heap_alloc(&proc_heap, sizeof active_scheme, false);
+    if (!p) return E_MEMORY;
+    memcpy(p, active_scheme, sizeof active_scheme);
+    *P(u64,1) = (u64)p;
+    return 0;
+}
+F(PowerSetActiveScheme) { return E_ACCESS; }
+// Android provides a single screen inactivity setting for both power
+// sources. Only expose an actual value, never invent a desktop power plan.
+static u32 power_setting(Cpu *c, bool index) {
+    static const u8 display[16] = {
+        0x5f,0xb9,0x16,0x75,0x76,0xf7,0x64,0x44,0x8c,0x53,0x06,0x16,0x7f,0x40,0xcc,0x99
+    };
+    static const u8 idle[16] = {
+        0x21,0xc0,0x0b,0x3c,0xa8,0xc8,0x07,0x4e,0xa9,0x73,0x6b,0x14,0xcb,0xcb,0x2b,0x7e
+    };
+    if (!arg(c,1) || !arg(c,3) || !arg(c,index ? 4 : 6)) return E_PARAM;
+    if (arg(c,0) || memcmp(P(u8,1), active_scheme, 16) ||
+        (arg(c,2) && memcmp(P(u8,2), display, 16)) || memcmp(P(u8,3), idle, 16))
+        return E_NOFILE;
+    const char *s = getenv("VIGIL_DISPLAY_IDLE_S");
+    if (!s || !*s || strspn(s, "0123456789") != strlen(s)) return E_NOFILE;
+    u64 v = strtoull(s, NULL, 10);
+    if (v > UINT32_MAX) return E_NOFILE;
+    u32 seconds = (u32)v;
+    if (index) {
+        memcpy(P(void,4), &seconds, sizeof seconds);
+        return 0;
+    }
+    u32 supplied = *P(u32,6);
+    *P(u32,6) = sizeof seconds;
+    if (arg(c,4)) *P(u32,4) = 4; // REG_DWORD
+    if (!arg(c,5)) return 0;
+    if (supplied < sizeof seconds) return E_MOREDATA;
+    memcpy(P(void,5), &seconds, sizeof seconds);
+    return 0;
+}
+F(PowerReadACValueIndex) { return power_setting(c, true); }
+F(PowerReadDCValueIndex) { return power_setting(c, true); }
+F(PowerReadACValue) { return power_setting(c, false); }
+F(PowerReadDCValue) { return power_setting(c, false); }
 F(PowerWriteACValueIndex) { return 5; }
 F(PowerWriteDCValueIndex) { return 5; }
 F(PowerEnumerate) { return 259; }
@@ -409,13 +451,19 @@ F(MiniDumpWriteDump) {
     int fd = handle_fd(arg(c, 2)); void *info = P(void, 4); if (fd < 0) return fail(c, 0x80070006u);
     enum { STREAMS = 5 }; Dump d = { 0 }; u32 dir = dump_put(&d, NULL, 32 + 12 * STREAMS) + 32, k = 0;
 #define STREAM(type, at, len) do { u32 v_[3] = { type, len, at }; memcpy(d.b + dir + 12 * k++, v_, 12); } while (0)
-    u8 sys[56] = { 9, 0, 6 }; sys[6] = (u8)sysconf(_SC_NPROCESSORS_ONLN); sys[7] = 1; { u32 v[5] = { 10, 0, WIN_BUILD, 2, 0 }; memcpy(sys + 8, v, 20); } u32 csd = dump_name(&d, ""); memcpy(sys + 24, &csd, 4); u32 at = dump_put(&d, sys, 56); STREAM(7, at, 56);
+    u8 sys[56] = { 9, 0, 6 }; sys[6] = (u8)cpu_count(); sys[7] = 1; { u32 v[5] = { 10, 0, WIN_BUILD, 2, 0 }; memcpy(sys + 8, v, 20); } u32 csd = dump_name(&d, ""); memcpy(sys + 24, &csd, 4); u32 at = dump_put(&d, sys, 56); STREAM(7, at, 56);
     u32 n = 0; for (Module *m = modules; m; m = m->next) n++;
     u32 list = dump_put(&d, NULL, 8 + 108 * (size_t)n), i = 0; memcpy(d.b + list + 4, &n, 4); // danh sách bắt đầu ở +4 để phần tử thẳng hàng 8
     for (Module *m = modules; m && i < n; m = m->next, i++) { u8 e[108] = { 0 }; const u8 *b = (const u8 *)m->base; u32 stamp, size = (u32)m->size, name = dump_name(&d, m->path); memcpy(&stamp, b + *(const u32 *)(const void *)(b + 60) + 8, 4); memcpy(e, &m->base, 8); memcpy(e + 8, &size, 4); memcpy(e + 16, &stamp, 4); memcpy(e + 20, &name, 4); memcpy(d.b + list + 8 + 108 * (size_t)i, e, 108); }
     STREAM(4, list + 4, 4 + 108 * n);
     u8 ctx[1232] __attribute__((aligned(16))) = { 0 }; u64 *ex = info ? *(u64 **)(void *)((u8 *)info + 4) : NULL; u32 tid = info ? *(u32 *)info : self->id; // MINIDUMP_EXCEPTION_INFORMATION gói sát 4 byte: luồng, EXCEPTION_POINTERS*, cờ
-    if (ex) memcpy(ctx, (void *)ex[1], 1232); else WIN("RtlCaptureContext", (u64)ctx);
+    if (ex) {
+        memcpy(ctx, (void *)ex[1], 1232);
+        u32 code; u64 pc;
+        memcpy(&code, (void *)ex[0], sizeof code);
+        memcpy(&pc, (void *)(ex[0]+16), sizeof pc);
+        history_exception_site("dump", tid, code, pc);
+    } else WIN("RtlCaptureContext", (u64)ctx);
     u32 cat = dump_put(&d, ctx, 1232); u64 sp = *(u64 *)(void *)(ctx + 0x98), top = self->stack_high; if (sp < self->stack_low || sp >= top) sp = c->r[RSP]; if (top - sp > 1 << 20) top = sp + (1 << 20);
     u32 sat = dump_put(&d, (void *)sp, top - sp), sn = (u32)(top - sp); u8 th[52] = { 1 }; u32 cn = 1232; memcpy(th + 4, &tid, 4); memcpy(th + 20, &c->gs, 8); memcpy(th + 28, &sp, 8); memcpy(th + 36, &sn, 4); memcpy(th + 40, &sat, 4); memcpy(th + 44, &cn, 4); memcpy(th + 48, &cat, 4); at = dump_put(&d, th, 52); STREAM(3, at, 52);
     u8 mem[20] = { 1 }; memcpy(mem + 4, &sp, 8); memcpy(mem + 12, &sn, 4); memcpy(mem + 16, &sat, 4); at = dump_put(&d, mem, 20); STREAM(5, at, 20);
@@ -516,7 +564,7 @@ static void stubs_make(void) {
     S(SetCurrentProcessExplicitAppUserModelID) S(GetCurrentProcessExplicitAppUserModelID) S2(FindExecutable) S2(DoEnvironmentSubst) UE2(GetUserProfileDirectory) UE2(GetProfilesDirectory) UE2(GetAllUsersProfileDirectory) UE2(GetDefaultUserProfileDirectory) UE(GetProfileType) UE2(LoadUserProfile) UE(UnloadUserProfile) UE(CreateEnvironmentBlock) \
     UE(DestroyEnvironmentBlock) UE2(ExpandEnvironmentStringsForUser) UE(CreateAppContainerProfile) UE(DeriveAppContainerSidFromAppContainerName) UE(DeleteAppContainerProfile) WT2(WTSEnumerateSessions) WT2(WTSQuerySessionInformation) WT(WTSFreeMemory) WT(WTSRegisterSessionNotification) WT(WTSRegisterSessionNotificationEx) \
     WT(WTSUnRegisterSessionNotification) WT(WTSUnRegisterSessionNotificationEx) WT(WTSQueryUserToken) WT2(WTSOpenServer) WT(WTSCloseServer) WT(WTSDisconnectSession) WT(WTSLogoffSession) WT(WTSTerminateProcess) WT2(WTSEnumerateProcesses) PW(CallNtPowerInformation) PW(GetPwrCapabilities) PW(PowerGetActiveScheme) PW(PowerSetActiveScheme) \
-    PW(PowerReadACValueIndex) PW(PowerReadDCValueIndex) PW(PowerWriteACValueIndex) PW(PowerWriteDCValueIndex) PW(PowerEnumerate) PW(PowerReadFriendlyName) PW(PowerSettingRegisterNotification) PW(PowerSettingUnregisterNotification) PW(PowerRegisterSuspendResumeNotification) PW(PowerUnregisterSuspendResumeNotification) \
+    PW(PowerReadACValue) PW(PowerReadDCValue) PW(PowerReadACValueIndex) PW(PowerReadDCValueIndex) PW(PowerWriteACValueIndex) PW(PowerWriteDCValueIndex) PW(PowerEnumerate) PW(PowerReadFriendlyName) PW(PowerSettingRegisterNotification) PW(PowerSettingUnregisterNotification) PW(PowerRegisterSuspendResumeNotification) PW(PowerUnregisterSuspendResumeNotification) \
     PW(PowerRegisterForEffectivePowerModeNotifications) PW(PowerUnregisterFromEffectivePowerModeNotifications) PW(PowerDeterminePlatformRole) PW(PowerDeterminePlatformRoleEx) PW(GetActivePwrScheme) PW(IsPwrHibernateAllowed) PW(IsPwrSuspendAllowed) PW(IsPwrShutdownAllowed) PW(SetSuspendState) \
     DH(SymInitialize) DH(SymInitializeW) DH(SymCleanup) DH(SymSetOptions) DH(SymGetOptions) DH(SymSetSearchPath) DH(SymSetSearchPathW) DH(SymRefreshModuleList) DH(SymLoadModuleEx) DH(SymLoadModuleExW) DH(SymLoadModule64) DH(SymUnloadModule64) DH(SymGetModuleBase64) DH(SymFunctionTableAccess64) DH(SymGetModuleInfo64) DH(SymFromAddr) \
     DH(SymFromAddrW) DH(SymGetSymFromAddr64) DH(SymGetLineFromAddr64) DH(SymGetLineFromAddrW64) DH(SymFromName) DH(SymEnumSymbols) DH(StackWalk64) DH(MiniDumpWriteDump) DH(ImageNtHeader) DH(ImageDirectoryEntryToData) DH(ImageDirectoryEntryToDataEx) DH(MakeSureDirectoryPathExists) DH(UnDecorateSymbolName) DH(EnumerateLoadedModules64)

@@ -20,6 +20,7 @@ typedef struct Entry {
     struct Entry *next;
     Moved ref;
     void *obj;
+    void *identity; // canonical IUnknown, valid while obj holds its reference
     unsigned busy;
     bool removed;
 } Entry;
@@ -40,6 +41,8 @@ static int endpoint(u32 pid,const Guid *cls,bool listen_here) {
     socklen_t size=offsetof(struct sockaddr_un,sun_path)+1+n;
     int fd=socket(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0);
     if (fd<0) return -1;
+    struct timeval timeout={15,0};
+    if (setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&timeout,sizeof timeout)) { close(fd); return -1; }
     if (listen_here) {
         if (!bind(fd,(void *)&a,size) && !listen(fd,16) && thread_start_host(serve,(void *)(intptr_t)fd)) return fd;
     } else if (!connect(fd,(void *)&a,size)) {
@@ -54,6 +57,14 @@ static int endpoint(u32 pid,const Guid *cls,bool listen_here) {
 static u32 export_ref(void *obj,const Guid *iid,u32 flags,Moved *out) {
     Entry *e=calloc(1,sizeof *e);
     if (!e) return E_OUTOFMEMORY;
+    // IUnknown can differ from the exported tear-off. Never invoke guest
+    // callbacks under rpc_mu. The existing interface keeps the identity live.
+    if (guid_eq(iid,&IID_IUnknown)) e->identity=obj;
+    else {
+        u32 hr=com_qi(obj,&IID_IUnknown,&e->identity);
+        if (hr || !e->identity) { free(e); return hr ? hr : E_NOINTERFACE; }
+        com_release(e->identity);
+    }
     LOCK(rpc_mu);
     if (listener<0) listener=endpoint(getpid(),NULL,true);
     if (listener<0) { UNLOCK(rpc_mu); free(e); return E_FAIL; }
@@ -79,6 +90,30 @@ static void unpin(Entry *e) {
     bool dispose=!--e->busy && e->removed;
     UNLOCK(rpc_mu);
     if (dispose) { com_release(e->obj); free(e); }
+}
+static u32 disconnect_exports(void *obj) {
+    void *identity=NULL;
+    u32 hr=com_qi(obj,&IID_IUnknown,&identity);
+    if (hr || !identity) return hr ? hr : E_NOINTERFACE;
+    Entry *retired=NULL;
+    LOCK(rpc_mu);
+    for (Entry **link=&objects; *link;) {
+        Entry *e=*link;
+        if (e->identity!=identity) { link=&e->next; continue; }
+        *link=e->next;
+        e->removed=true;
+        // Last unpin owns release for an in-flight call.
+        if (!e->busy) { e->next=retired; retired=e; }
+    }
+    UNLOCK(rpc_mu);
+    while (retired) {
+        Entry *e=retired;
+        retired=e->next;
+        com_release(e->obj);
+        free(e);
+    }
+    com_release(identity);
+    return S_OK;
 }
 static bool receive_packet(int fd,Packet *p) {
     struct timeval timeout={15,0};
@@ -113,7 +148,7 @@ static u32 import_ref(const Moved *r,const Guid *iid,void **out) {
     *out=NULL;
     if (r->pid==(u32)getpid()) {
         Entry *e=pin(r,!(r->flags&1));
-        if (!e) return RPC_LOST;
+        if (!e) return 0x800401fdu; // CO_E_OBJNOTCONNECTED
         u32 hr=com_qi(e->obj,iid,out);
         unpin(e);
         return hr;
@@ -158,6 +193,22 @@ static u32 stub(void *obj,const Guid *iid,Packet *p) {
         if (op==5) return com_call(obj,5,3,(u64[]){p->offset,p->flags,(u64)&p->offset});
         if (op==6) return com_call(obj,6,1,&p->offset);
         if (op==8) return com_call(obj,8,1,(u64[]){p->flags});
+        if (op==9) return com_call(obj,9,0,NULL);
+        if (op==10 || op==11) {
+            u64 length;
+            if (p->n!=sizeof length) return E_INVALIDARG;
+            memcpy(&length,p->data,sizeof length);
+            p->n=0;
+            return com_call(obj,op,3,(u64[]){p->offset,length,p->flags});
+        }
+        if (op==12) {
+            u64 stat[10]={0};
+            u32 hr=com_call(obj,12,2,(u64[]){(u64)stat,1});
+            stat[0]=0; // STATFLAG_NONAME: không truyền con trỏ qua tiến trình.
+            p->n=hr?0:sizeof stat;
+            memcpy(p->data,stat,p->n);
+            return hr;
+        }
         if ((op!=3 && op!=4) || p->count>RPC_MAX || (op==4 && p->n!=p->count)) return E_INVALIDARG;
         u32 got=0,hr=com_call(obj,op,3,(u64[]){(u64)p->data,p->count,(u64)&got});
         if (got>p->count) return E_FAIL;
@@ -211,7 +262,7 @@ end:
     var_clear(&result);
     return hr;
 }
-static u32 handle_packet(int fd,Packet *p) {
+static u32 handle_packet(int fd,Packet *p,bool *published) {
     void *obj=NULL;
     u32 hr=0;
     if (p->op==RPC_CLASS) {
@@ -230,8 +281,12 @@ static u32 handle_packet(int fd,Packet *p) {
     if (fd!=listener || p->ref.pid!=(u32)getpid()) return E_INVALIDARG;
     if (p->op==RPC_DROP) return drop_ref(&p->ref);
     Entry *e=pin(&p->ref,p->op==RPC_GET && !(p->ref.flags&1));
-    if (!e) return RPC_LOST;
+    if (!e) return p->op==RPC_GET ? 0x800401fdu : RPC_LOST;
     if (!p->op || p->op==RPC_GET) hr=com_qi(e->obj,&p->iid,&obj);
+    else if (p->op==13 && guid_eq(&e->ref.iid,&IID_IStream)) {
+        p->iid=IID_IStream;
+        hr=com_call(e->obj,13,1,(u64[]){(u64)&obj});
+    }
     else if (p->op==3 && guid_eq(&e->ref.iid,&IID_IClassFactory))
         hr=com_call(e->obj,3,3,(u64[]){0,(u64)&p->iid,(u64)&obj});
     else {
@@ -245,6 +300,7 @@ publish:
         if (!obj) return E_FAIL;
         hr=export_ref(obj,&p->iid,0,&p->ref);
         if (hr) com_release(obj);
+        else *published=true;
     }
     return hr;
 }
@@ -257,9 +313,10 @@ static void serve(void *ctx) {
         socklen_t n=sizeof peer;
         Packet p={0};
         if (!getsockopt(client,SOL_SOCKET,SO_PEERCRED,&peer,&n) && peer.uid==getuid() && receive_packet(client,&p)) {
-            p.hr=handle_packet(fd,&p);
+            bool published=false;
+            p.hr=handle_packet(fd,&p,&published);
             if (p.hr==E_NOTIMPL) log_api("COM RPC: slot %u",p.op);
-            transmit(client,&p);
+            if (!transmit(client,&p) && published) drop_ref(&p.ref);
         }
         close(client);
     }
@@ -298,6 +355,30 @@ static u32 proxy_method(Cpu *c,u32 op) {
             }
             if (arg(c,3)) *P(u32,3)=total;
             return hr;
+        }
+        if (op==13) {
+            void **out=P(void *,1);
+            if (!out) return E_POINTER;
+            *out=NULL;
+            u32 hr=request(&p);
+            return hr?hr:make_proxy(&p.ref,out);
+        }
+        if (op==12) {
+            if (!arg(c,1)) return E_POINTER;
+            if (U32(2)!=1) return E_NOTIMPL;
+            u32 hr=request(&p);
+            if (hr) return hr;
+            if (p.n!=80) return E_FAIL;
+            memcpy(P(void,1),p.data,80);
+            *P(u64,1)=0;
+            return S_OK;
+        }
+        if (op==9) return request(&p);
+        if (op==10 || op==11) {
+            u64 length=arg(c,2);
+            p.offset=arg(c,1); p.flags=U32(3); p.n=sizeof length;
+            memcpy(p.data,&length,sizeof length);
+            return request(&p);
         }
         if (op!=5 && op!=6 && op!=8) { log_api("IStream RPC %u",op); return E_NOTIMPL; }
         p.offset=arg(c,1); p.flags=op==5?U32(2):U32(1);

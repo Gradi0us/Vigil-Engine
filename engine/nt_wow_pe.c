@@ -6,8 +6,16 @@ extern bool path_host_read(const char *, char *, size_t);
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "pe_input.h"
 
 Mod32 *wow_modules;
+bool wow_exe_contains(u64 address);
+bool wow_exe_contains(u64 address) {
+    // The native main_module stub intentionally has size 0. The actual PE32
+    // image range is tracked by its own loader.
+    return wow_modules && address>=wow_modules->base &&
+           address-wow_modules->base<wow_modules->size;
+}
 u32 wow_peb;
 extern bool wow_trace;
 static pthread_mutex_t load_mu;
@@ -25,6 +33,16 @@ static const u8 *dir(const Mod32 *m, int k, u32 *size) { // thư mục dữ li�
     return at && *size ? rva(m, at, *size) : NULL;
 }
 Mod32 *wow_module_at(u32 at) { for (Mod32 *m = wow_modules; m; m = m->next) if (at - m->base < m->size) return m; return NULL; }
+bool wow_image_path_at(u64 at, char *out, size_t cap);
+bool wow_image_path_at(u64 at, char *out, size_t cap) {
+    if (at > 0xffffffffu) return false;
+    pthread_mutex_lock(&load_mu);
+    Mod32 *m = wow_module_at((u32)at);
+    bool ok = m && m->path[0] && strlen(m->path) < cap;
+    if (ok) strcpy(out, m->path);
+    pthread_mutex_unlock(&load_mu);
+    return ok;
+}
 static void bare_name(const char *s, char *out, size_t cap) {
     const char *b = s;
     for (const char *p = s; *p; p++) if (*p == '\\' || *p == '/') b = p + 1;
@@ -126,25 +144,52 @@ static void teb_free(void *p) {
     wow_free(vec); wow_free(t);
 }
 static pthread_key_t teb_key;
-void wow_thread(Cpu *c) { // TEB32 của luồng, lập ở lần đầu luồng chạm tới mã 32 bit
+// CreateThread may return before the new pthread runs. Only prepare the
+// public TEB here. TLS and DLL callbacks belong to the owning thread.
+bool wow_prepare_teb(Thread *owner) {
     u8 *t = wow_calloc(1, 0x1000 + 16); u32 *vec = wow_calloc(256, 4);
-    if (!t || !vec) die("hết bộ nhớ thấp");
+    if (!t || !vec) { wow_free(t); wow_free(vec); return false; }
     u32 at = (u32)(u64)t;
     #define T(o) (*(u32 *)(t + (o)))
-    T(0) = ~0u; T(4) = (u32)self->stack_high; T(8) = (u32)self->stack_low; T(0x18) = at;
-    T(0x20) = (u32)getpid(); T(0x24) = self->id; T(0x2c) = (u32)(u64)vec; T(0x30) = wow_peb; T(0xc0) = 0;
+    T(0) = ~0u; T(4) = (u32)owner->stack_high; T(8) = (u32)owner->stack_low; T(0x18) = at;
+    T(0x20) = *(u32 *)(owner->teb + TEB_PID); T(0x24) = owner->id; T(0x2c) = (u32)(u64)vec; T(0x30) = wow_peb; T(0xc0) = 0;
     #undef T
-    c->fs = at;
+    owner->cpu.fs = at;
+    return true;
+}
+// A child cancelled before DLL attach, or a failed pthread_create, has
+// no key destructor. Release only TEBs not yet adopted by the child.
+void wow_release_teb(Cpu *c) {
+    if (c->fs && (self != c->thread || !pthread_getspecific(teb_key))) {
+        teb_free((void *)c->fs);
+        c->fs = 0;
+    }
+}
+static void bind_teb(Cpu *c) {
+    if (!c->fs) {
+        if (!self->cpu.fs && !wow_prepare_teb(self)) die("hết bộ nhớ thấp");
+        if (c != &self->cpu) c->fs = self->cpu.fs;
+    }
     c->r[RSP] &= ~15ull;
-    pthread_setspecific(teb_key, t);
+    if (pthread_setspecific(teb_key, (void *)c->fs)) die("cannot bind TEB32");
+}
+// The loader mutex is recursive. Do not hold it across guest thread callbacks.
+void wow_thread(Cpu *c) {
+    bind_teb(c);
+    pthread_mutex_lock(&load_mu);
     for (Mod32 *m = wow_modules; m; m = m->next) tls_give(c, m);
+    pthread_mutex_unlock(&load_mu);
 }
 extern void wow_attach(Thread *t, u32 reason);
 void wow_attach(Thread *t, u32 reason) { // pe.c gọi thay cho modules_attach: 1 mở tiến trình, 2 mở luồng, 3 đóng luồng, 0 đóng tiến trình
-    if (!t->cpu.fs) wow_thread(&t->cpu);
+    if (!pthread_getspecific(teb_key)) bind_teb(&t->cpu);
     Mod32 *list[128]; int n = 0;
     pthread_mutex_lock(&load_mu);
-    for (Mod32 *m = wow_modules; m && n < 128; m = m->next) list[n++] = m;
+    // Populate TLS from the same module list that supplies attach callbacks.
+    for (Mod32 *m = wow_modules; m; m = m->next) {
+        if (reason == 1 || reason == 2) tls_give(&t->cpu, m);
+        if (n < 128) list[n++] = m;
+    }
     pthread_mutex_unlock(&load_mu);
     if (reason == 1) { // DLL trước, EXE sau cùng
         for (int k = 1; k < n; k++) if (!list[k]->started) { list[k]->started = true; if (!attach_dll(list[k], 1)) { fprintf(stderr, "vigil: %s không khởi động được\n", list[k]->name); process_exit(0xC0000142); } }
@@ -154,54 +199,63 @@ void wow_attach(Thread *t, u32 reason) { // pe.c gọi thay cho modules_attach: 
     for (int k = 0; k < n; k++) { Mod32 *m = list[reason == 2 ? k : n - 1 - k]; if (m->started) attach_dll(m, reason); }
 }
 
-static Mod32 *image32(const char *host, u32 *err, u8 *f, size_t len);
-static Mod32 *map32(const char *host, u32 *err) {
-    int fd = open(host, O_RDONLY | O_CLOEXEC); struct stat st;
-    *err = 126;
-    if (fd < 0) return NULL;
-    *err = 193;
-    u8 *f = fstat(fd, &st) || st.st_size < 0x200 || st.st_size > 0x70000000 ? NULL : malloc((size_t)st.st_size);
-    size_t len = 0;
-    if (f) for (ssize_t k; len < (size_t)st.st_size && (k = read(fd, f + len, (size_t)st.st_size - len)) > 0; ) len += (size_t)k;
-    close(fd);
-    if (!f || len != (size_t)st.st_size) { free(f); return NULL; }
-    return image32(host, err, f, len);
+static Mod32 *image32(const char *host, u32 *err, PeInput *src);
+static Mod32 *map32(const char *host, u32 *err, const u8 *data, size_t bytes) {
+    int fd = -1;
+    if (!data) {
+        fd = open(host, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) { *err = 126; return NULL; }
+        struct stat st;
+        if (fstat(fd, &st) || st.st_size < 0x200 || st.st_size > 0x70000000) {
+            close(fd); *err = 193; return NULL;
+        }
+        bytes = (size_t)st.st_size;
+    }
+    PeInput src;
+    *err = pe_in_begin(&src, fd, data, bytes, true);
+    Mod32 *m = NULL;
+    if (!*err) {
+        m = image32(host, err, &src);
+        pe_in_end(&src, m != NULL);
+    }
+    if (fd >= 0) close(fd);
+    return m;
 }
-static Mod32 *image32(const char *host, u32 *err, u8 *f, size_t len) {
+static Mod32 *image32(const char *host, u32 *err, PeInput *src) {
     *err = 193;
-    if (len < 0x200) { free(f); return NULL; }
-    u32 pe = r32(f + 0x3c);
-    if (r16(f) != 0x5a4d || pe > len - 0x100 || r32(f + pe) != 0x4550 || r16(f + pe + 4) != 0x14c || r16(f + pe + 24) != 0x10b) { free(f); return NULL; }
-    u32 want = r32(f + pe + 0x34), size = r32(f + pe + 0x50), head = r32(f + pe + 0x54), ns = r16(f + pe + 6), so = pe + 24 + r16(f + pe + 20);
-    if (!size || size > 0x60000000 || head > len || head > size || so + 40ull * ns > head || pe + 0x100 > head) { free(f); return NULL; }
-    if (r16(f + pe + 20) < 0xe0 || r32(f + pe + 0x28) >= size) { free(f); return NULL; }
+    const u8 *nt = src->nt;
+    u32 pe = src->offset, want = r32(nt + 0x34), size = r32(nt + 0x50), head = r32(nt + 0x54);
+    u32 ns = r16(nt + 6), so = 24 + r16(nt + 20);
+    if (!size || size > 0x60000000 || head > src->length || head > size ||
+        (u64)pe + src->header > head || r32(nt + 0x28) >= size) return NULL;
     // Kiểm thư mục trước khi cấp vùng và nạp các DLL phụ thuộc.
-    u32 dirs = r32(f + pe + 0x74);
-    if (dirs > (r16(f + pe + 20) - 96u) / 8) { free(f); return NULL; }
+    u32 dirs = r32(nt + 0x74);
+    if (dirs > (r16(nt + 20) - 96u) / 8) return NULL;
     for (u32 k = 0; k < dirs && k < 16; ++k) {
-        u32 at = r32(f + pe + 0x78 + 8*k), bytes = r32(f + pe + 0x7c + 8*k);
+        u32 at = r32(nt + 0x78 + 8*k), bytes = r32(nt + 0x7c + 8*k);
         if (k == 4 || (!at && !bytes)) continue;
         if (!at || at >= size || bytes > size-at || (k == 1 && bytes < 20) ||
-            (k == 9 && bytes < 24)) { free(f); return NULL; }
+            (k == 9 && bytes < 24)) return NULL;
     }
     for (u32 k = 0; k < ns; ++k) {
-        const u8 *s = f + so + 40*k;
+        const u8 *s = nt + so + 40*k;
         u32 va = r32(s+12), raw = r32(s+16), at = r32(s+20);
         if (va > size || r32(s+8) > size-va || raw > size-va ||
-            (raw && (va < head || at > len || raw > len-at))) { free(f); return NULL; }
+            (raw && (va < head || at > src->length || raw > src->length-at))) return NULL;
     }
     // Chỉ làm tròn khi cấp vùng. RVA phải nằm trong SizeOfImage của tệp.
     u32 reserve = (size + 0xffffu) & ~0xffffu;
     u8 *b = want >= 0x10000 && (u64)want + reserve < 0x7e000000 ? vg_alloc(want, reserve, PROT_READ | PROT_WRITE) : NULL;
     if (!b) b = vg_alloc(0, reserve, PROT_READ | PROT_WRITE);
     *err = 8;
-    if (!b || (u64)b + reserve > 1ull << 31) { if (b) vg_unalloc(b,size); free(f); return NULL; }
-    memcpy(b, f, head);
-    for (u32 k = 0; k < ns; k++) {
-        const u8 *s = f + so + 40 * k; u32 va = r32(s + 12), raw = r32(s + 16), at = r32(s + 20);
-        if (raw) memcpy(b + va, f + at, raw);
+    if (!b || (u64)b + reserve > 1ull << 31) { if (b) vg_unalloc(b,size); return NULL; }
+    bool good = pe_in_headers(src, b, head);
+    for (u32 k = 0; good && k < ns; k++) {
+        const u8 *s = nt + so + 40 * k;
+        u32 va = r32(s + 12), raw = r32(s + 16), at = r32(s + 20);
+        if (raw) good = pe_in_copy(src, b + va, at, raw);
     }
-    free(f);
+    if (!good) { vg_unalloc(b, size); *err = 193; return NULL; }
     Mod32 *m = calloc(1, sizeof *m);
     if (!m) { vg_unalloc(b,size); return NULL; }
     m->base = (u32)(u64)b; m->size = size; m->refs = 1;
@@ -341,12 +395,9 @@ u32 wow_library(const char *name, u32 *err) { // HMODULE 32 bit
     }
     if (found || data) {
         if (data) {
-            u8 *copy = malloc(size);
-            if (!copy) { *err = 8; goto out; }
-            memcpy(copy, data, size);
-            m = image32(b, err, copy, size);
+            m = map32(b, err, data, size);
             if (m) snprintf(m->path, sizeof m->path, "C:\\Windows\\System32\\%s", b);
-        } else m = map32(host, err);
+        } else m = map32(host, err, NULL, 0);
         if (!m) goto out;
         m->embedded = data != NULL;
         Mod32 **q = &wow_modules; while (*q) q = &(*q)->next;
@@ -420,11 +471,17 @@ int wow_load(const char *host, Module *out, u32 *subsystem) { // pe.c gọi khi 
     pthread_mutex_init(&load_mu, &a);
     pthread_key_create(&teb_key, teb_free);
     cmdline_utf8 = wow_low_str(cmdline_utf8);
-    u32 err; Mod32 *m = map32(host, &err);
+    u32 err; Mod32 *m = map32(host, &err, NULL, 0);
     if (!m) die("%s: không nạp được EXE 32 bit (mã lỗi %u)", host, err);
     m->exe = true; wow_modules = m;
-    // GetModuleHandle phải thấy ntdll ngay cả khi EXE chỉ nhập kernel32.
-    if (!module_load("ntdll.dll", &err)) die("không nạp được ntdll (mã lỗi %u)", err);
+    // Giống pe_start x64, nạp cả phụ thuộc hệ thống trước khi nối bảng nhập.
+    // GetModuleHandle phải thấy kernelbase dù EXE chỉ nhập kernel32.
+    static const char *const bootstrap[] = { "ntdll.dll", "kernel32.dll", "kernelbase.dll" };
+    for (size_t i = 0; i < sizeof bootstrap / sizeof bootstrap[0]; ++i) {
+        Module *dll = module_load(bootstrap[i], &err);
+        if (!dll) die("không nạp được %s (mã lỗi %u)", bootstrap[i], err);
+        if (dll->base >> 31) die("DLL tích hợp %s nằm ngoài vùng 32 bit", bootstrap[i]);
+    }
     if (!bind(m)) die("%s: bảng nhập hỏng", m->name);
     protect(m);
     const u8 *pe = (u8 *)(u64)m->base + r32((u8 *)(u64)m->base + 0x3c);

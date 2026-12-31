@@ -124,7 +124,14 @@ static u32 token_info(Token *t, u32 cls, u64 at, u32 cap, u32 *ret) { // NTSTATU
     else if (cls == 17) { n = 8; *(u32 *)(void *)b = 999; }
     else if (cls == 18) *(u32 *)(void *)b = 1; // TokenElevationTypeDefault
     else if (cls == 19) return 0xC000005Fu; // không có token đi kèm
-    else if (cls == 20) *(u32 *)(void *)b = 1;
+    else if (cls == 20) {
+        // TokenElevation requires an exact ULONG length, even for oversized buffers.
+        if (cap != sizeof(u32)) {
+            if (ret) *ret = sizeof(u32);
+            return 0xC0000004u; // STATUS_INFO_LENGTH_MISMATCH
+        }
+        *(u32 *)(void *)b = 1;
+    }
     else if (cls == 21) *(u32 *)(void *)b = t->restricted;
     else if (cls == 23 || cls == 24 || cls == 26 || cls == 29 || cls == 15 || cls == 32 || cls == 40 || cls == 42) *(u32 *)(void *)b = 0;
     else if (cls == 25) { char l[32]; n = 16; PTR(0); *(u32 *)(void *)(b + 8) = 0x60; snprintf(l, sizeof l, "S-1-16-%u", t->integrity); PUT_SID(sid_make(l)); }
@@ -296,7 +303,30 @@ static u8 *sd_default(u32 what, u32 *size) { // người gọi free
 }
 static u64 sd_copy(Cpu *c, u32 what, void *out, u32 cap, u32 *need) { u32 n; u8 *s = sd_default(what, &n); if (need) *need = n; bool ok = out && cap >= n; if (ok) memcpy(out, s, n); free(s); return ok ? 1 : fail(c, E_SMALLBUF); }
 AW(GetFileSecurity) { STR(p, 0); char h[PMAX]; if (!host_of(c, p, h)) return 0; if (access(h, F_OK)) return fail(c, path_err(h)); return sd_copy(c, U32(1), P(void, 2), U32(3), P(u32, 4)); }
-F(GetKernelObjectSecurity) { return sd_copy(c, U32(1), P(void, 2), U32(3), P(u32, 4)); }
+F(GetKernelObjectSecurity) {
+    // Reflect the same guest token level as TokenIntegrityLevel. No host ACL changes.
+    if (U32(1) == 0x10) {
+        Token *t = token_get(c, arg(c, 0));
+        if (t) {
+            char label[32];
+            snprintf(label, sizeof label, "S-1-16-%u", t->integrity);
+            obj_put(&t->o);
+            Sid sid = sid_make(label);
+            // ACL revision 2, one SYSTEM_MANDATORY_LABEL_ACE with NO_WRITE_UP.
+            u8 acl[28] = { 2,0,28,0,1,0,0,0, 0x11,0,20,0,1,0,0,0 };
+            memcpy(acl + 16, &sid, 12);
+            void *parts[4] = { [SD_SACL] = acl };
+            u32 need = sd_pack(parts, 0x10, P(u8, 2), U32(3));
+            if (P(u32, 4)) *P(u32, 4) = need;
+            return P(u8, 2) && U32(3) >= need ? 1 : fail(c, E_SMALLBUF);
+        }
+    }
+    if (U32(1) & 0x10) {
+        if (P(u32, 4)) *P(u32, 4) = 0;
+        return fail(c, 50); // ERROR_NOT_SUPPORTED
+    }
+    return sd_copy(c, U32(1), P(void, 2), U32(3), P(u32, 4));
+}
 F(GetUserObjectSecurity) { return sd_copy(c, *P(u32, 1), P(void, 2), U32(3), P(u32, 4)); }
 F(NtQuerySecurityObject) { return sd_copy(c, U32(1), P(void, 2), U32(3), P(u32, 4)) ? 0 : NTS_SMALL; }
 static u64 sd_info(Cpu *c, int first) { // (…, phần, **chủ, **nhóm, **dacl, **sacl, **sd)
@@ -323,7 +353,10 @@ static bool trustee_sid(const Explicit *e, bool w, Sid *o) { // form: 0 SID, 1 t
     const char *e2 = sid_parse(n, o); return e2 && !*e2;
 }
 AW(SetEntriesInAcl) { // (số, mục, acl cũ, **acl mới): cấm đứng trước, cho đứng sau, SET và REVOKE bỏ mục cũ của cùng người
+    if (!arg(c, 3) || (U32(0) && !arg(c, 1))) return 87;
+    if (U32(0) > 65536) return 1344;
     u32 n = U32(0); const Explicit *e = P(Explicit, 1); Acl *old = P(Acl, 2); u8 *b = calloc(1, 65536); u32 at = 8, cnt = 0; Sid *who = calloc(n + 1, sizeof *who); u32 err = 0;
+    if (!b || !who) { free(b); free(who); return 8; }
     for (u32 i = 0; i < n && !err; i++) if (!trustee_sid(&e[i], w, &who[i])) err = 1332;
     for (int pass = 0; pass < 2 && !err; pass++) {
         for (u32 i = 0; i < n; i++) if ((e[i].mode == 3) == !pass && (e[i].mode == 1 || e[i].mode == 2 || e[i].mode == 3)) { u32 z = 8 + sid_len(&who[i]); if (at + z > 65000) { err = 1344; break; } b[at] = !pass; b[at + 1] = (u8)e[i].inherit; b[at + 2] = (u8)z; memcpy(b + at + 4, &e[i].mask, 4); memcpy(b + at + 8, &who[i], z - 8); at += z; cnt++; }
@@ -368,10 +401,11 @@ void *svc_read(const char *name, const char *field, u32 type, u32 *size) {
     return copy;
 }
 void svc_write(const char *name, const char *field, u32 type, const void *data, u32 size) {
-    reg_lock();
-    Key *k = svc_key(name, field != NULL);
+    reg_enter(true);
+    Key *k = log_error ? NULL : svc_key(name, field != NULL);
     if (field) val_set(k, field, type, data, size);
     else if (k) key_kill(k);
+    log_end();
     UNLOCK(reg_mu);
 }
 char *svc_names(void) {

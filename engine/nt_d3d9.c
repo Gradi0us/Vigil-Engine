@@ -1,5 +1,6 @@
 // d3d9.dll của engine: IDirect3D9(Ex), IDirect3DDevice9(Ex) và mọi tài nguyên. Vẽ qua máy vẽ d3d_gfx.c, shader qua d3d_sm3.c.
 // Tài nguyên đếm hai loại lượt giữ: ref là của chương trình, hold là của chính lớp này (đang gắn vào device, đang nằm trong state block).
+#include "metric_api.h"
 #include "d3d_sm3.h"
 #include "toi_uu.h"
 #include "bo_nho.h"
@@ -1086,7 +1087,7 @@ static u32 chain_present(Chain *ch, const Rect *sr, const Rect *dr, u64 wnd, u32
         const GTexDesc *k = ch->tone ? gtex_desc(ch->tone) : NULL; if (!k || k->w != w || k->h != h) { if (ch->tone) gtex_free(ch->tone); GTexDesc q = { w, h, 1, 1, 1, 1, 2, t->vk, G_SRV | G_RT, G_DEFAULT }; ch->tone = gtex_new(d->v, &q, NULL); }
         if (ch->tone && tone_draw(d, ch->tone, g, t->vk, w, h)) g = ch->tone;
     }
-    u32 iv = ch->pp.interval; int n = iv >> 31 || flags & 0x200 ? 0 : iv >= 2 && iv <= 8 ? iv == 2 ? 2 : iv == 4 ? 3 : 4 : 1; ch->presents++; if (d->skips) { atomic_fetch_add_explicit(&vg_opt_hits[OPT_GPU_DEDUP], d->skips, memory_order_relaxed); d->skips = 0; } u32 r = gfx_present(d->g, ch->swap, g, n); if (ch->pp.swap == 2 && ch->n > 1) bb_rotate(ch); d->dirty |= DI_RT; return r >> 31 ? 0 : r == 0x087A0001 && d->ex ? 0x08760878 : 0;
+    u32 iv = ch->pp.interval; int n = iv >> 31 || flags & 0x200 ? 0 : iv >= 2 && iv <= 8 ? iv == 2 ? 2 : iv == 4 ? 3 : 4 : 1; ch->presents++; if (d->skips) { atomic_fetch_add_explicit(&vg_opt_hits[OPT_GPU_DEDUP], d->skips, memory_order_relaxed); d->skips = 0; } u32 r = gfx_present(d->g, ch->swap, g, n); if (!r) METRIC_API(9); if (ch->pp.swap == 2 && ch->n > 1) bb_rotate(ch); d->dirty |= DI_RT; return r >> 31 ? 0 : r == 0x087A0001 && d->ex ? 0x08760878 : 0;
 }
 static void chain_drop(Chain *ch) { for (int k = 0; k < ch->n; k++) if (ch->bb[k]) { ch->bb[k]->container = NULL; unhold(ch->bb[k]); ch->bb[k] = NULL; } if (ch->single) gtex_free(ch->single); if (ch->part) gtex_free(ch->part); if (ch->tone) gtex_free(ch->tone); ch->single = ch->part = ch->tone = NULL; ch->n = 0; }
 static u32 chain_fill(Chain *ch, PP *pp) {

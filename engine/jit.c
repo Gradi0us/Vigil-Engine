@@ -211,17 +211,11 @@ static inline int jtime_switch(int next) {
 }
 // Linux trả về IminLine và DminLine nhỏ nhất trên các nhân. Dùng bước chung cho cả hai.
 // Khi ánh xạ kép, dọn dữ liệu qua địa chỉ ghi và bỏ lệnh cũ qua địa chỉ chạy.
-static unsigned line_step;
+static ArmCodeCache code_cache;
 static void clear_cache(u64 at, u64 n) {
     if (!n) return;
     int prev = jtime_switch(JT_CLEAR);
-    u64 first_line = at & ~(u64)(line_step - 1);
-    for (u64 p = first_line; p < at + n; p += line_step)
-        __asm__ volatile("dc cvau, %0" :: "r"(p - rx) : "memory");
-    __asm__ volatile("dsb ish" ::: "memory");
-    for (u64 p = first_line; p < at + n; p += line_step)
-        __asm__ volatile("ic ivau, %0" :: "r"(p) : "memory");
-    __asm__ volatile("dsb ish\nisb" ::: "memory");
+    arm_publish_code(code_cache, at - (u64)rx, at, n);
     jtime_switch(prev);
 }
 
@@ -1433,6 +1427,27 @@ static bool bmi(const Insn *i) {
         return true;
     }
     case O_ANDN: r3((LO ? 0x6a200000u : A_BIC) | SF(sz), d, s, v); cf = false; break;
+    case O_BEXTR: {
+        // ARM shifts wrap modulo width. x86 instead returns zero for a large
+        // start and keeps all remaining bits for a large length. Read both
+        // control bytes before writing d, which may alias either operand.
+        ubfx(1, v, 0, 8); ubfx(2, v, 8, 8);
+        r3(A_LSRV | SF(sz), 3, s, 1);
+        addi(4, true, true, ZR, 1, sz * 8);
+        csel(A_CSEL, sz, 3, 3, ZR, CC);
+        w(A_MOVN | SF(sz) | 1);
+        r3(A_LSLV | SF(sz), 1, 1, 2);
+        addi(4, true, true, ZR, 2, sz * 8);
+        csel(A_CSEL, sz, 1, 1, ZR, CC);
+        r3((LO ? 0x6a200000u : A_BIC) | SF(sz), d, 3, 1);
+        if (LO) {
+            made(N_LOGIC); set_pf(d);
+            if (LO & LN) { // Preserve the interpreter's choice of zero for undefined SF.
+                cset(1, EQ); shi(4, LSL, RNZ, 1, 30); canon = true; nat = N_NONE;
+            }
+        } else nat = N_NONE;
+        return true;
+    }
     case O_BZHI: // giữ v bit thấp; v từ cỡ toán hạng trở lên thì giữ hết và CF = 1
         ubfx(1, v, 0, 8); w(A_MOVN | SF(8) | 2);
         r3(A_LSLV | SF(sz), 2, 2, 1); addi(4, true, true, ZR, 1, sz * 8 - 1);
@@ -1614,6 +1629,7 @@ static bool native(const Insn *i) { // cửa API: gọi thẳng hàm C, không q
     if (wow_on) return false;                                           // tham số phải đổi từ khung 32 bit: nt_wow.c lo
     if ((u32)i->imm == 0xffffffffu) { w(branch_to(A_B, st_return)); return true; }
     void *fn = NULL;
+    if (opt_on(OPT_API_ERRORS)) return false;
     const char *name = native_info((u32)i->imm, &fn);
     if (!name || !fn) return false;
     if (!strcmp(name, "GetLastError") || !strcmp(name, "GetCurrentThreadId")) { // chỉ đọc TEB
@@ -1664,6 +1680,7 @@ static bool inline_cs(u64 target) {
     u32 id;
     memcpy(&id, (const void *)(target + (u64)lead + 1), sizeof id);
     void *fn = NULL;
+    if (opt_on(OPT_API_ERRORS)) return false;
     const char *name = native_info(id, &fn);
     if (!fn || !name) return false;
     if (!strncmp(name, "Rtl", 3)) name += 3;
@@ -2018,7 +2035,7 @@ static bool integer(const Insn *i) {
     case O_MUL: case O_IMUL: case O_IMUL2: case O_IMUL3: return muls(i);
     case O_DIV: case O_IDIV: return divs(i);
     case O_BT: case O_BTS: case O_BTR: case O_BTC: case O_BSF: case O_BSR: case O_TZCNT: case O_LZCNT: case O_POPCNT: return bits(i);
-    case O_ANDN: case O_BLSI: case O_BLSR: case O_BLSMSK: case O_BZHI: case O_MULX: case O_RORX: case O_SARX: case O_SHLX: case O_SHRX: case O_ADCX: case O_ADOX: return bmi(i);
+    case O_ANDN: case O_BEXTR: case O_BLSI: case O_BLSR: case O_BLSMSK: case O_BZHI: case O_MULX: case O_RORX: case O_SARX: case O_SHLX: case O_SHRX: case O_ADCX: case O_ADOX: return bmi(i);
     case O_BSWAP: if (sz < 4) return false; r2(sz == 8 ? A_REVX : A_REVW, G(i->d), G(i->d)); return true;
     case O_MOVBE: {
         E = ea(i, lg);
@@ -2564,6 +2581,30 @@ static bool sse(const Insn *i) {
         r3((op == O_V_PHADDSW ? A_VSQADD : op == O_V_PHSUBSW ? A_VSQSUB : A_VSUB) | vs(lg), d, 0, 2);
         return true;
     }
+    case O_V_PHMINPOSUW:
+        // Lần một tìm min, lần hai tìm chỉ số nhỏ nhất trong các làn bằng min.
+        s = xs(i, 4);
+        r2(0x6e71a800u, 0, s); // UMINV H0, Vs.8H
+        vdup(1, 2, 0, 0);
+        r3(A_VCMEQ | vs(1), 2, s, 2);
+        lit_load(7, 0x0003000200010000ull, 0x0007000600050004ull, true);
+        r3(0x4ee01c00u, 2, 7, 2); // ORN: làn không khớp nhận 0xffff
+        r2(0x6e71a800u, 2, 2);
+        ins(1, 0, 1, 2, 0); vmov(d, 0);
+        return true;
+    case O_V_MPSADBW: {
+        // Accumulate directly unless the destination aliases a live source.
+        s = xs(i, 4);
+        int acc = (d == a || d == s) ? 0 : d;
+        for (int j = 0; j < 4; j++) {
+            int off = (k & 4) + j;
+            if (off) ext(3, a, a, off);
+            vdup(0, 2, s, (k & 3) * 4 + j);
+            r3(j ? 0x2e205000u : 0x2e207000u, acc, off ? 3 : a, 2); // UABAL / UABDL
+        }
+        vmov(d, acc);
+        return true;
+    }
     case O_V_PSADBW: s = xs(i, 4); r3(A_VUABD, 0, a, s); r2(A_VUADDLP, 0, 0); r2(A_VUADDLP | vs(1), 0, 0); r2(A_VUADDLP | vs(2), d, 0); return true;
     case O_V_PSIGNB: case O_V_PSIGNW: case O_V_PSIGND: {
         u32 z = vs(op - O_V_PSIGNB); s = xs(i, 4);
@@ -2686,7 +2727,7 @@ static bool in_lane(int op) { // lệnh 256 bit chỉ là hai lệnh 128 bit gi�
     case O_V_PSHUFD: case O_V_SHUFPS: case O_V_SHUFPD: case O_V_PSHUFHW: case O_V_PSHUFLW: case O_V_PSHUFB: case O_V_PALIGNR: case O_V_PSLLDQ: case O_V_PSRLDQ:
     case O_V_BLENDPS: case O_V_BLENDPD: case O_V_PBLENDW: case O_V_DPPS: case O_V_PSRLW: case O_V_PSRLD: case O_V_PSRLQ: case O_V_PSRAW: case O_V_PSRAD: case O_V_PSLLW: case O_V_PSLLD: case O_V_PSLLQ:
     case O_V_PMULHW: case O_V_PMULHUW: case O_V_PMULHRSW: case O_V_PMULUDQ: case O_V_PMULDQ: case O_V_PMADDWD: case O_V_PMADDUBSW: case O_V_PHADDSW: case O_V_PHSUBSW: case O_V_PHSUBW: case O_V_PHSUBD:
-    case O_V_PSADBW: case O_V_PSIGNB: case O_V_PSIGNW: case O_V_PSIGND: case O_V_PABSB: case O_V_PABSW: case O_V_PABSD: case O_V_PACKSSWB: case O_V_PACKSSDW: case O_V_PACKUSWB: case O_V_PACKUSDW:
+    case O_V_MPSADBW: case O_V_PSADBW: case O_V_PSIGNB: case O_V_PSIGNW: case O_V_PSIGND: case O_V_PABSB: case O_V_PABSW: case O_V_PABSD: case O_V_PACKSSWB: case O_V_PACKSSDW: case O_V_PACKUSWB: case O_V_PACKUSDW:
     case O_V_AESENC: case O_V_AESENCLAST: case O_V_AESDEC: case O_V_AESDECLAST: case O_V_PCLMULQDQ: return true;
     }
     return false;
@@ -2705,7 +2746,7 @@ static bool lanes(const Insn *i) { // dùng lại sse() cho cả hai nửa
     if (y) {
         int keep_a = asrc, keep_s = xsrc, r = hi_tmp();
         upper = r; asrc = ha; xsrc = hs;
-        switch (i->op) { case O_V_SHUFPD: case O_V_BLENDPD: t.imm >>= 2; break; case O_V_BLENDPS: t.imm >>= 4; break; }
+        switch (i->op) { case O_V_MPSADBW: t.imm >>= 3; break; case O_V_SHUFPD: case O_V_BLENDPD: t.imm >>= 2; break; case O_V_BLENDPS: t.imm >>= 4; break; }
         bool ok = sse(&t);
         upper = -1; asrc = keep_a; xsrc = keep_s; t.imm = i->imm;
         if (!ok) { asrc = xsrc = -1; return false; }
@@ -2905,7 +2946,7 @@ static bool vex(const Insn *i) {
         return true;
     }
     case O_V_COMISS: case O_V_COMISD: case O_V_TSS2SI: case O_V_TSD2SI: case O_V_SS2SI: case O_V_SD2SI: return sse(i);
-    case O_V_MASKMOVD: case O_V_MASKMOVQ: case O_V_GATHER: case O_V_CVTPS2PH: case O_V_AESKEYGEN: case O_V_MPSADBW: case O_V_PHMINPOSUW: case O_V_MASKMOV:
+    case O_V_MASKMOVD: case O_V_MASKMOVQ: case O_V_GATHER: case O_V_CVTPS2PH: case O_V_AESKEYGEN: case O_V_MASKMOV:
     case O_V_PCMPESTRM: case O_V_PCMPESTRI: case O_V_PCMPISTRM: case O_V_PCMPISTRI: return false;
     }
     if (i->dk != K_X) return y ? false : sse(i);
@@ -4421,7 +4462,11 @@ bool jit_init(void) {
     if (enter) return true;
     smc_on = opt_on(OPT_CPU_SMC) && vm_jit_pin && vm_smc_code && vm_smc_watch;
     const char *dem = cs_samples ? getenv("VIGIL_DEM") : NULL;
-    if (dem && !strcmp(dem, "1") && opt_on(OPT_CPU_JTIME)) {
+    // Startup-only QA can end before the first Present. Reuse the existing
+    // initializer-thread timers without enabling address/lock tracing.
+    const char *startup = getenv("VIGIL_HISTORY");
+    if ((startup && !strcmp(startup, "1")) ||
+        (dem && !strcmp(dem, "1") && opt_on(OPT_CPU_JTIME))) {
         u64 freq;
         __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
         atomic_store(&jit_freq, freq);
@@ -4430,7 +4475,7 @@ bool jit_init(void) {
     ArmCaps caps = host_caps();
     unsigned long ctr = 0;
     if (!getenv("VG_NO_CTR_EL0")) __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
-    line_step = cache_step(ctr);
+    code_cache = arm_code_cache(ctr, getenv("VG_FULL_CACHE_SYNC") != NULL);
     lse = caps.lse; crc = caps.crc; aes = caps.aes; pmull = caps.pmull; sha2 = caps.sha2;
     const char *mode = getenv("VG_TSO_MODE");
     rcpc = caps.rcpc;
@@ -4464,18 +4509,21 @@ bool jit_init(void) {
     jit_detail = fl_detail();
     spin_light = opt_on(OPT_CPU_X15_SPIN);
     if (!map_space()) return false;
-    if (opt_on(OPT_CPU_CACHE)) {
+    if (opt_on(OPT_CPU_CACHE) && !opt_on(OPT_API_ERRORS)) {
         if (!split && !rx && opt_on(OPT_CPU_MAP)) {
             long page = sysconf(_SC_PAGESIZE);
             if (page >= 4096 && page <= 65536) map_page = (u32)page;
             opt_unit(OPT_CPU_MAP, "byte ánh xạ");
         }
-        u64 o[] = { split, gate_light, vloose, lse, crc, aes, pmull, sha2, rcpc, (u64)tso_mode, (u64)low_off, rcpc2, rcpc3, strict, tidy, cpu_avx, wow_on, opt_on(OPT_CPU_FENCE), opt_on(OPT_CPU_RET), opt_on(OPT_CPU_FUSE), opt_on(OPT_CPU_IDIOM), opt_on(OPT_CPU_X87), direct, tsc_self,
+        u64 o[] = { split, gate_light, vloose, lse, crc, aes, pmull, sha2, rcpc, (u64)tso_mode, (u64)low_off, rcpc2, rcpc3, strict, tidy, cpu_avx, vg_cpu_disable, wow_on, opt_on(OPT_CPU_FENCE), opt_on(OPT_CPU_RET), opt_on(OPT_CPU_FUSE), opt_on(OPT_CPU_IDIOM), opt_on(OPT_CPU_X87), direct, tsc_self,
                     st_exit - (u64)space - (u64)rx, st_look - st_exit, st_help - st_exit, st_helpx - st_exit, st_miss - st_exit, st_full - st_exit, st_native - st_exit, st_native_d3d - st_exit, st_return - st_exit, st_strings_end - st_exit, marks_on, hash_look, dead_reg, sse_logic, iat_guess, lock_release, lock_inline,
                     edge_flags, zero_branch, pair_look, jit_detail, spin_light, lock_fast, lock_light, FRAME };
         cache_start(cache_hash(sizeof(Block) + sizeof(Slot) + split, o, sizeof o)); // bản tách cũ thiếu mốc lối phụ
         caching = true; opt_unit(OPT_CPU_CACHE, "lệnh x86");
     }
+    if (startup && !strcmp(startup, "1"))
+        fprintf(stderr, "[R315CPU] cache=%d strict=%d tso=%d\n",
+                (int)caching, (int)strict, (int)tso);
     if (opt_on(OPT_CPU_AHEAD_ENABLE) && module_at) {
         opt_unit(OPT_CPU_AHEAD_ENABLE, "khối đã dùng");
         pthread_t worker;

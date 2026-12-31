@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="vi">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Vigil Engine • FPS và nhiệt độ</title>
+<style>
+:root{color-scheme:dark;--ink:#f1f5f9;--dim:#a1afc4;--dark:#0b1018;--bg:#111a26;--edge:#263346;--mint:#62dfbf;--amber:#ffb565;--blue:#89c4ff;--pink:#ed99c4;--hot:#f7857e}
+*{box-sizing:border-box}
+body{font:15px/1.5 'Segoe UI',Arial,sans-serif;color:var(--ink);background:var(--dark);margin:0;font-variant-numeric:tabular-nums}
+main{margin:auto;padding:30px clamp(14px,3vw,48px) 45px;max-width:1440px}
+header,nav,.heading,.legend,.pair,.tagline,.minihead{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px}
+header{margin-bottom:24px}
+mark{color:var(--mint);background:none;font-weight:700;letter-spacing:2.4px;font-size:12px}
+h1,h2,h3,p{margin:0}
+h1{font-size:clamp(26px,3vw,38px);font-weight:650;line-height:1.2;letter-spacing:-1px;margin:5px 0}
+h2{font-size:19px;line-height:1.3;font-weight:600}h3{font-size:15px;font-weight:600}
+p,.muted,small,footer{color:var(--dim)}small,footer{font-size:13px}
+.tagline{justify-content:flex-start;margin-bottom:8px;font-size:12px;color:var(--dim);letter-spacing:.6px}
+select,button{border:1px solid var(--edge);border-radius:8px;background:var(--bg);padding:10px 12px;color:inherit;font:inherit;font-size:14px;cursor:pointer}
+select{max-width:100%;min-width:200px;padding-right:25px}option{padding:6px}
+button:hover,button[aria-pressed=true]{border-color:var(--mint);color:var(--mint);background:#16332f}
+:focus-visible{outline:2px solid var(--amber);outline-offset:3px}
+.headgroup{max-width:100%}
+.grid{display:grid;grid-template-columns:minmax(0,2fr) minmax(340px,1fr);gap:16px}
+.panel{padding:20px 22px;border:1px solid var(--edge);background:var(--bg);border-radius:14px;min-width:0}
+#note{font-size:14px;margin-top:7px;max-width:82ch}
+.legend{justify-content:flex-start;gap:8px 18px;margin-top:16px;font-size:13px}
+.dot:before{content:'';display:inline-block;background:var(--c);width:9px;height:9px;border-radius:2px;margin-right:6px}
+svg{display:block;width:100%;height:auto;overflow:visible}
+text{font-family:'Segoe UI',Arial,sans-serif;fill:var(--dim);font-size:13px}
+text.strong{font-weight:650;fill:var(--ink)}
+.plot-hit{cursor:pointer}.plot-hit:hover{fill:#62dfbf0d}
+.plot-hit:focus-visible{outline:none;stroke:var(--amber)}
+#runs{display:flex;gap:5px;flex-wrap:wrap;margin-top:8px}
+#runs button{flex:auto;min-width:48px;padding:6px 8px;font-size:13px}
+#mainplot{margin:9px 0}
+.hero{display:flex;gap:10px;align-items:baseline;margin:8px 0}
+.hero strong{font-size:39px;color:var(--mint);font-weight:600;letter-spacing:-1px}
+.hero .unit{font-size:18px;color:var(--mint);font-weight:600}
+#detail{font-size:14px}
+.pair{padding:5px 0;gap:7px}
+.pair>span{color:var(--dim)}
+.pair b{font-weight:600}
+hr{height:1px;border:none;background:var(--edge);margin:12px 0}
+.minihead{margin:9px 0 3px}
+#bars{display:flex;gap:5px;margin:8px 0}
+.track{background:var(--edge);border-radius:3px;flex:1;position:relative;height:52px;overflow:hidden}
+.track i{position:absolute;bottom:0;left:0;right:0;background:var(--blue);opacity:.5}
+.track span{position:absolute;text-align:center;left:0;right:0;font-size:12px;bottom:3px;font-weight:650}
+.tablepanel{margin-top:16px}
+.scroll{overflow-x:auto;margin-top:10px}
+table{border-collapse:collapse;font-size:13px;width:100%;white-space:nowrap}
+td,th{padding:10px 10px;text-align:right;border-bottom:1px solid var(--edge)}
+tr:last-child td{border-bottom:none}
+th{color:var(--dim);font-weight:500;font-size:12px}
+td:first-child,th:first-child{text-align:left}
+tbody tr{cursor:pointer}
+tbody tr.active{background:#16332f}
+tbody tr:hover{background:#203346}
+table button{font-size:13px;border:0;padding:3px 7px;background:transparent}
+td:nth-child(2){color:var(--mint);font-weight:700}td:nth-child(5){color:var(--amber)}
+details{margin-top:17px}
+summary{color:var(--ink);cursor:pointer;font-weight:600}
+footer ul{padding-left:20px;margin-bottom:0}footer li{margin:6px 0}
+@media(max-width:1000px){.grid{grid-template-columns:1fr}.panel{padding:16px}#detail{display:grid;grid-template-columns:1fr 1fr;gap:20px}.mini{min-width:0}}
+@media(max-width:600px){main{padding-top:18px}.panel{padding:13px}header{gap:14px;margin-bottom:14px}.headgroup,select{width:100%}#detail{display:block}#mainplot{margin-top:12px}.hero strong{font-size:35px}.legend{gap:4px 12px}.track span{font-size:11px}th,td{padding:8px 7px}#runs button{min-width:38px}}
+@media(prefers-reduced-motion:reduce){*{scroll-behavior:auto}}
+@media print{body{print-color-adjust:exact;-webkit-print-color-adjust:exact}.grid{display:block}.panel{break-inside:avoid;margin-bottom:12px}#detail{display:grid;grid-template-columns:1fr 1fr;gap:15px}main{padding:0}table{font-size:10px}td,th{padding:4px;font-size:9px}}
+</style>
+<main>
+<header>
+ <div><div class="tagline"><mark>VIGIL ENGINE</mark> <span id="tag"></span></div>
+ <h1 id="title">FPS và nhiệt độ</h1><p id="subtitle"></p></div>
+ <div class="headgroup"><label for="choose" class="tagline">NHÓM PHÉP ĐO</label><select id="choose"></select></div>
+</header>
+<noscript>Bật JavaScript để xem biểu đồ ngoại tuyến hoặc mở tệp CSV đi kèm.</noscript>
+<div class="grid">
+ <section class="panel">
+  <div class="heading"><h2 id="scene"></h2><small id="duration"></small></div>
+  <p id="note"></p>
+  <div class="legend"><span class="dot" style="--c:var(--mint)">FPS hiển thị</span><span class="dot" style="--c:var(--amber)">Bề mặt °C</span><span class="dot" style="--c:var(--blue)">Pin °C</span><span class="dot" style="--c:var(--pink)">Mức Android 0–6</span></div>
+  <div id="mainplot"></div>
+  <small>Chọn một lượt để xem số đo từng giây và tải trên từng nhân.</small>
+  <nav id="runs" aria-label="Lượt đo"></nav>
+ </section>
+ <section class="panel" id="detail" aria-live="polite"></section>
+</div>
+<section class="panel tablepanel">
+ <div class="heading"><h2>Đối chiếu số đo</h2><small>Dấu — khi thiếu dữ liệu</small></div>
+ <div class="scroll" tabindex="0"><table><thead><tr>
+ <th>Lượt · Cấu hình</th><th>Giây</th><th>FPS hiện</th><th>FPS engine</th><th>P95 ms</th><th>Vỏ °C</th><th>Pin °C</th><th>OS /6</th><th>HAL /6</th><th>CPU app</th><th>Đợi CPU</th><th>CPU ms</th><th>GPU ms</th><th>RSS MiB</th><th>Swap MiB</th>
+ </tr></thead><tbody id="tbody"></tbody></table></div>
+</section>
+<footer><details open><summary>Cách đọc kết quả</summary><ul>
+<li>Mỗi cột là một lượt riêng. Thời lượng của từng lượt nằm trong bảng. FPS hiện đếm các mốc trình khung khác nhau trên SurfaceFlinger. FPS engine tính từ log trong ứng dụng. P95 là thời gian giữa hai khung hiển thị ở phân vị 95. Thấp hơn thường mượt hơn.</li>
+<li>Hai đường nhiệt nối các mẫu đầu lượt, không biểu diễn thời gian thực giữa các lượt. Mức Android là mức cao nhất ghi nhận trong lượt, từ 0 đến 6. Đây là thang mức của hệ điều hành. Độ C của pin, bề mặt và cảm biến do HAL báo có nguồn riêng. Một số máy trả cùng giá trị CPU và GPU.</li>
+<li>CPU app được chuẩn hóa theo tổng số nhân. Đợi CPU là tỷ lệ thời gian trung bình các luồng phụ có tải 19–60% một nhân sẵn sàng chạy nhưng chờ lịch. Dữ liệu luồng bao phủ khoảng 22 giây quanh lượt đo. Tải từng nhân gồm mọi tiến trình.</li>
+<li>CPU ms là thời gian phía CPU theo mốc trình khung của engine. GPU ms dựa trên mẫu thời gian GPU. Hai giai đoạn có thể chồng lấn. RSS và bộ nhớ Vulkan có thể trùng nhau. Không cộng các số này.</li>
+<li>Log trước bản 670 căn thời gian gần đúng theo lúc mở ứng dụng. Từ 670 dùng đồng hồ đơn điệu của thiết bị. Chỉ so sánh khi cảnh, góc máy, cấu hình và nhiệt tương đương. Các mẫu cube kiểm tra API đồ họa.</li>
+</ul></details></footer>
+</main>
+<script type="application/json" id="data">__VIGIL_DATA__</script>
+<script>
+"use strict";
+const $=id=>document.getElementById(id), doc=JSON.parse($("data").textContent);
+const fmt=(n,d=1,s="")=>Number.isFinite(n)?n.toFixed(d).replace(".",",")+s:"—";
+const safe=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const txt=(x,y,t,anchor="middle",cls="",color="")=>'<text x="'+x+'" y="'+y+'" text-anchor="'+anchor+'" class="'+cls+'" style="fill:'+color+'">'+safe(t)+'</text>';
+const line=(x,y,u,v,c="var(--edge)",dash="")=>'<line x1="'+x+'" x2="'+u+'" y1="'+y+'" y2="'+v+'" stroke="'+c+'" stroke-dasharray="'+dash+'"/>';
+const rect=(x,y,w,h,c,r=3)=>'<rect x="'+x+'" y="'+y+'" width="'+w+'" height="'+h+'" rx="'+r+'" fill="'+c+'"/>';
+const svg=(w,h,content,label)=>'<svg viewBox="0 0 '+w+" "+h+'" role="img" aria-label="'+safe(label)+'">'+content+'</svg>';
+const pair=(label,text,color="")=>'<div class="pair"><span>'+safe(label)+'</span><b style="color:'+color+'">'+safe(text)+'</b></div>';
+const levels=["Bình thường","Nhẹ","Vừa","Nặng","Tới hạn","Khẩn cấp","Tắt máy"];
+const os=r=>r.os_peak==null?"—":(r.os_min!=null&&r.os_min!==r.os_peak?r.os_min+"–":"")+r.os_peak;
+let index=0, which=0;
+const group=()=>doc.groups[index], runs=()=>group().runs;
+$("title").textContent=doc.title;
+document.title=doc.title;
+$("tag").textContent=doc.groups.reduce((n,g)=>n+g.runs.length,0)+" LƯỢT ĐO";
+$("subtitle").textContent=doc.subtitle;
+doc.groups.forEach((g,i)=>$("choose").add(new Option(g.title,i)));
+$("choose").onchange=()=>{index=Number($("choose").value);populate()};
+function plot(){
+ const el=$("mainplot"), data=runs(), w=Math.max(284,el.clientWidth), h=389, margin=33, end=w-3, gap=(end-margin)/data.length;
+ const x=i=>margin+(i+.5)*gap, narrow=gap<51, bw=Math.min(60,gap*.52);
+ const maxFPS=Math.ceil(Math.max(31,...data.map(r=>r.fps+4))/10)*10;
+ const y=v=>164-141*v/maxFPS;
+ let graph=rect(x(which)-gap*.44,2,gap*.88,372,"#182738",6);
+ graph+=txt(0,14,"FPS","start","strong");
+ const step=maxFPS>50?20:10;
+ for(let f=0;f<=maxFPS;f+=step){
+   graph+=line(margin,y(f),end,y(f))+txt(margin-7,y(f)+4,f,"end");
+ }
+ if(maxFPS<55)graph+=line(margin,y(30),end,y(30),"#71879b","5 4");
+ data.forEach((r,i)=>{
+   const v=y(r.fps), color=i===which?"#66e7c2":"#398f83";
+   graph+=rect(x(i)-bw/2,v,bw,164-v,color,4);
+   graph+=txt(x(i),v-7,fmt(r.fps,narrow?0:2),"middle","strong");
+ });
+ const ts=data.flatMap(r=>[r.skin_c,r.battery_c]).filter(Number.isFinite);
+ graph+=txt(0,193,"°C","start","strong");
+ if(ts.length){
+   const a=Math.floor((Math.min(...ts)-1)/5)*5,b=Math.ceil((Math.max(...ts)+1)/5)*5;
+   const ty=t=>306-(t-a)*98/(b-a);
+   for(let f=a;f<=b;f+=b-a>20?10:5)graph+=line(margin,ty(f),end,ty(f))+txt(margin-7,ty(f)+4,f,"end");
+   for(let [key,color,dy] of [["skin_c","var(--amber)",-9],["battery_c","var(--blue)",17]]){
+     let last=null;
+     data.forEach((r,i)=>{
+       const v=r[key];if(!Number.isFinite(v)){last=null;return}
+       const px=x(i),py=ty(v);
+       if(last)graph+=line(last[0],last[1],px,py,color);
+       graph+='<circle cx="'+px+'" cy="'+py+'" r="'+(which===i?4.5:3.5)+'" fill="'+color+'"/>';
+       if(gap>40||i===which)graph+=txt(px,py+dy,fmt(v,1),"middle","",color);
+       last=[px,py];
+     })
+   }
+ }else graph+=txt(w/2,252,"Thiếu số đo nhiệt độ");
+ graph+=txt(0,351,"OS","start","strong");
+ data.forEach((r,i)=>{
+   const level=r.os_peak, color=level==null?"var(--dim)":level>=3?"var(--hot)":level>0?"var(--pink)":"var(--mint)";
+   graph+=rect(x(i)-Math.min(62,gap*.8)/2,333,Math.min(62,gap*.8),24,"#273345",5);
+   graph+=txt(x(i),350,level??"—","middle","strong",color)+txt(x(i),380,r.label,"middle",i===which?"strong":"");
+   graph+='<rect class="plot-hit" data-i="'+i+'" fill="transparent" x="'+(margin+i*gap)+'" width="'+gap+'" y="0" height="'+h+'"><title>'+safe(r.label+" · "+r.mode+" · "+fmt(r.fps,2)+" FPS · "+fmt(r.skin_c,1," °C"))+'</title></rect>'
+ });
+ el.innerHTML=svg(w,h,graph,"FPS, nhiệt độ bề mặt, pin và mức nhiệt của từng lượt");
+ el.querySelectorAll(".plot-hit").forEach(e=>e.onclick=()=>choose(+e.dataset.i));
+}
+function details(r){
+ const m=r.seconds, peak=Math.max(...m,1), W=310;
+ let path=m.map((v,i)=>rect(i*W/m.length,45-v*40/peak,Math.max(1,W/m.length-2),40*v/peak,"var(--mint)",2)).join("");
+ path+=txt(0,61,"1 s","start")+txt(W,61,m.length+" s","end");
+ const keys=Object.keys(r.cpu_busy).sort((a,b)=>a-b);
+ const bar=keys.map(n=>'<div class="track" title="CPU '+n+' • '+fmt(r.cpu_busy[n],1,'%')+'"><i style="height:'+r.cpu_busy[n]+'%"></i><span>'+fmt(r.cpu_busy[n],0)+'</span></div>').join("");
+ const temp=(key,start,end)=>{
+   if(!Number.isFinite(start))return "—";
+   return fmt(start,1)+(Number.isFinite(end)?" → "+fmt(end,1):"")+" °C";
+ };
+ const peakHeat=k=>{let t=r.thermal.map(x=>x[k]).filter(Number.isFinite);return t.length?fmt(Math.max(...t)):null};
+ const cpu=peakHeat("hal_cpu_c"),gpu=peakHeat("hal_gpu_c");
+ const thermal=cpu||gpu?pair("Đỉnh CPU / GPU · HAL",(cpu??"—")+" / "+(gpu??"—")+" °C"):"";
+ $("detail").innerHTML='<div class="mini"><h2>'+safe(r.label+' · '+r.mode)+'</h2><div class="hero"><strong>'+fmt(r.fps,2)+'</strong><span class="unit">FPS</span><small>'+r.frames+' khung</small></div>'+
+ '<div class="minihead"><span>Từng giây</span><small>'+Math.min(...m)+'–'+peak+' FPS</small></div>'+svg(W,65,path,"Khung hình trên mỗi giây")+
+ pair("Bề mặt",temp("skin",r.skin_c,r.end_skin_c),"var(--amber)")+
+ pair("Pin",temp("battery",r.battery_c,r.end_battery_c),"var(--blue)")+
+ pair("Android",r.os_peak==null?"—":os(r)+"/6 · "+levels[r.os_peak],"var(--pink)")+
+ pair("Mức cảm biến cao nhất",r.chip_peak==null?"—":r.chip_peak+"/6 · HAL")+thermal+
+ '</div><div class="mini"><hr><div class="minihead"><h3>Tải từng nhân</h3><small>Toàn máy · %</small></div>'+
+ '<div id="bars">'+bar+'</div>'+
+ pair("CPU ứng dụng",fmt(r.app_pct,1,"%")+" · "+fmt(r.core_eq,2)+" nhân")+
+ pair("Luồng bận nhất",fmt(r.heavy_pct,1,"% một nhân"))+
+ pair("Chờ CPU · "+r.workers+" luồng phụ",fmt(r.queue_pct,2,"%"))+
+ pair("P95 / lâu nhất",fmt(r.p95_ms,1)+" / "+fmt(r.max_ms,1)+" ms")+
+ pair("Bộ nhớ Vulkan",fmt(r.vk_mib,0," MiB"))+
+ '<small>'+safe(r.trace)+' · '+(r.csv_clock==="mono_ns"?"Đồng bộ theo thiết bị":r.csv_clock==="legacy"?"Căn thời gian gần đúng":"Thiếu log engine")+'</small></div>';
+}
+function choose(i){
+ which=i;details(runs()[i]);plot();
+ $("runs").querySelectorAll("button").forEach((b,k)=>b.setAttribute("aria-pressed",String(k===i)));
+ $("tbody").querySelectorAll("tr").forEach((row,k)=>row.classList.toggle("active",k===i));
+}
+function populate(){
+ $("scene").textContent=group().title;$("note").textContent=group().note;
+ const lengths=[...new Set(runs().map(r=>r.seconds.length))].sort((a,b)=>a-b);
+ $("duration").textContent=runs().length+" lượt · "+lengths.join(" / ")+" giây";
+ $("runs").replaceChildren();$("tbody").replaceChildren();
+ runs().forEach((r,i)=>{
+  let b=document.createElement("button");b.textContent=r.label;b.title=r.mode;b.onclick=()=>choose(i);$("runs").appendChild(b);
+  let tr=$("tbody").insertRow();tr.onclick=()=>choose(i);
+  const x=document.createElement("button");x.textContent=r.label+" · "+r.mode;tr.insertCell().appendChild(x);
+  [r.seconds.length,fmt(r.fps,2),fmt(r.engine_fps,2),fmt(r.p95_ms,2),fmt(r.skin_c),fmt(r.battery_c),os(r),r.chip_peak??"—",
+   fmt(r.app_pct,1,"%"),fmt(r.queue_pct,1,"%"),fmt(r.cpu_ms,1),fmt(r.gpu_ms,1),fmt(r.rss_mib,0),fmt(r.swap_mib,0)]
+   .forEach(t=>tr.insertCell().textContent=t)
+ });choose(group().selected??0);
+}
+populate();window.addEventListener("resize",plot);
+</script>
+</html>

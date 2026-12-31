@@ -2,11 +2,14 @@
 #define _GNU_SOURCE
 #include <sched.h>
 #include <assert.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 // Giả lập mặt nạ để kiểm tra cả số lần ghi và việc hoàn tác trên máy ít nhân.
 static cpu_set_t affinity[3];
 static unsigned writes;
 static int fake_get(pid_t tid, size_t size, cpu_set_t *out) {
+    if (tid == (pid_t)syscall(SYS_gettid)) tid = 0;
     assert(tid >= 0 && tid < 3 && size == sizeof *out);
     *out = affinity[tid];
     return 0;
@@ -100,7 +103,11 @@ static void check_scores(void) {
     assert(!same_cluster(h.cpu[0], h.cpu[1]) && plausible(&h, s));
     assert(!plausible(&h, (double[]){57,111,NAN}));
     assert(!plausible(&h, (double[]){57,111,900}));
+#ifdef __ANDROID__
+    char path[] = "vai_thu.XXXXXX";
+#else
     char path[] = "/tmp/vai_thu.XXXXXX";
+#endif
     int fd = mkstemp(path);
     assert(fd >= 0);
     close(fd);
@@ -262,7 +269,215 @@ static void *leave_scope(void *unused) {
     assert(library_begin());
     return NULL; // thoát ngay trong lời gọi thư viện
 }
+static u64 queue_total;
+static bool queue_visible = true;
+static bool fake_queue(int tid, u64 *q) {
+    assert(tid >= 5 && tid <= 9);
+    *q = queue_total;
+    return queue_visible;
+}
+static void shared_top_trial(void) {
+    const double cores[] = { 400,900,500,900,450,900,500,950 };
+    Member leader = {.tid=8};
+    cpu_set_t up, pool;
+    CPU_ZERO(&up);
+    for (int k = 0; k < 8; k++) CPU_SET(k,&up);
+    leader.old = up;
+    assert(spread_pool(&leader,cores,8,&up,&pool) == 7);
+    assert(!CPU_ISSET(7,&pool) && CPU_COUNT(&pool)==7);
+    CPU_CLR(7,&up);
+    CPU_CLR(1,&leader.old);
+    assert(spread_pool(&leader,cores,8,&up,&pool) == 3);
+    assert(!CPU_ISSET(3,&pool) && !CPU_ISSET(7,&pool));
+    Member a = {.spent=21}, b = {.spent=36}, c = {.spent=30};
+    Member *workers[] = {&a,&b,&c};
+    SpreadState state = {.pool=pool,.n=3};
+    assign_slots(&state,workers,cores,8);
+    assert(state.slot[1]==1 && state.slot[2]==5 && state.slot[0]==2);
+    const double equal[] = { 700,700,700,700 };
+    assert(spread_pool(&leader,equal,4,&up,&pool)==0 && CPU_COUNT(&pool)==3);
+    CPU_ZERO(&leader.old);
+    assert(spread_pool(&leader,equal,4,&up,&pool) == -1);
+}
+static void spread_trial(void) {
+    cpu_set_t pool;
+    CPU_ZERO(&pool);
+    CPU_SET(1, &pool); CPU_SET(3, &pool); CPU_SET(5, &pool);
+    Member t[5] = {0};
+    for (int i = 0; i < 5; i++) {
+        t[i].tid = 9-i; t[i].sampled = true; t[i].spent = 30;
+        t[i].role = GAME; t[i].old = pool;
+        if (i) t[i-1].next = t+i;
+    }
+    t[0].role = BACKGROUND;
+    SpreadState gate = {0};
+    #define trial() spread_team(&gate, t, 8, 100, &pool, fake_queue)
+    assert(!trial()); // establish baseline
+    queue_total += 3;
+    assert(!trial()); // enough workers but little queueing
+    queue_total += 11; assert(!trial());
+    queue_total += 11; assert(trial() == 3);
+    assert(!t[0].spread && !t[1].spread && t[2].spread == 6 && t[3].spread == 4 && t[4].spread == 2);
+    t[3].spent = 15;
+    queue_total += 4; assert(trial() == 3);
+    t[3].spent = 10;
+    assert(!trial());
+    assert(!t[2].spread && !t[3].spread && !t[4].spread);
+    t[3].spent = 30;
+    CPU_CLR(5, &t[2].old);
+    assert(!trial());
+    t[2].old = pool; t[0].role = GAME;
+    assert(!trial());
+    assert(!spread_team(&gate, t, 8, 0, &pool, fake_queue));
+    t[0].role = BACKGROUND;
+    t[3].spent = 55;
+    for (int i = 0; i < 4; i++) { queue_total += 10; assert(!trial()); }
+    t[3].spent = 30;
+    assert(!trial());
+    queue_total += 10; assert(!trial());
+    queue_total += 10; assert(trial() == 3);
+    queue_visible = false; assert(!trial() && !t[2].spread && !t[4].spread);
+    queue_visible = true; assert(!trial());
+    queue_total += 10; assert(!trial());
+    queue_total += 10; assert(trial() == 3);
+    queue_total += 11; assert(trial() == 3);
+    queue_total += 12; assert(trial() == 3);
+    queue_total += 13; assert(!trial() && gate.cooldown == 14);
+    for (int i = 0; i < 14; i++) { queue_total += 10; assert(!trial()); }
+    assert(!trial());
+    queue_total += 10; assert(!trial());
+    queue_total += 10; assert(trial() == 3);
+    t[3].tid = 9;
+    assert(!trial()); // same worker count, different cohort
+    t[3].tid = 6;
+    t[4].spent = 1;
+    assert(!trial()); // two eligible workers with three slots
+    queue_total += 10; assert(!trial());
+    queue_total += 10; assert(trial() == 2 && !t[4].spread);
+    assert(t[2].spread && t[3].spread && t[2].spread != t[3].spread);
+    CPU_CLR(3,&t[2].old);
+    assert(!trial()); // external restriction, never reuse the old mapping
+    queue_total += 10; assert(!trial());
+    queue_total += 10; assert(trial()==2 && t[2].spread!=4 && t[3].spread!=4);
+    gate.baseline_rate = 30;
+    for (int i = 0; i < 3; i++) { queue_total += 1; assert(trial() == 2); }
+    queue_total += 1; assert(!trial() && gate.cooldown==14);
+    assert(!t[2].spread && !t[3].spread);
+    #undef trial
+}
+static cpu_set_t from_bits(unsigned bits) {
+    cpu_set_t result;
+    CPU_ZERO(&result);
+    for (int i = 0; i < 16; i++) if (bits & (1u << i)) CPU_SET(i, &result);
+    return result;
+}
+static void check_resume(void) {
+    // Exercise dynamic masks, including a restricted initial cpuset and a
+    // non-contiguous layout with the fastest CPU at the low end.
+    const unsigned layouts[][3] = {{255,15,7}, {255,15,0}, {0x3f,3,5}, {0xf5,0x15,5},
+                                   {0xffff,0x55,13}, {7,3,2}};
+    for (unsigned test = 0; test < sizeof layouts / sizeof layouts[0]; test++) {
+        cpu_set_t all = from_bits(layouts[test][0]), limited = from_bits(layouts[test][1]);
+        int peak = (int)layouts[test][2];
+        Member w = {.tid=2, .role=GAME, .old=all};
+        Member p = {.tid=1, .role=GAME, .old=all, .next=&w};
+        for (int j = 0; j < 16; j++) role_power[j] = CPU_ISSET(j,&all) ? (j==peak?1000:500) : 0;
+        role_n = 16;
+        lifecycle = (typeof(lifecycle)){0};
+        members = &p;
+        active = running = true;
+        vg_opt[OPT_SYNC_ROLE] = 0;
+        vg_opt[OPT_SYNC_BALANCE] = 2;
+        primary.current = 1;
+        reserved_cpu = peak;
+        affinity[0] = affinity[1] = affinity[2] = online = all;
+        role_app_background(false);
+        position(&p); position(&w);
+        cpu_set_t pool = affinity[2], solo = affinity[1], bg;
+        CPU_AND(&bg, &pool, &limited);
+        assert(CPU_COUNT(&pool) == CPU_COUNT(&all)-1);
+        unsigned before = writes;
+        for (int k = 0; k < 100; k++) {
+            role_app_background(true);
+            role_app_background(true);
+            affinity[0] = limited;
+            affinity[2] = bg;
+            if (!CPU_ISSET(peak,&limited)) affinity[1] = limited;
+            sample_background_mask();
+            w.spread = 3;
+            w.spent = 20;
+            spread_main = peak;
+            position(&w);
+            assert(CPU_EQUAL(&w.old,&all) && CPU_EQUAL(&affinity[2],&bg));
+            role_app_background(false);
+            role_app_background(false);
+            assert(!w.spread && !w.spent && spread_main == -1);
+            assert(!resume_roles(lifecycle.deadline-1));
+            position(&w);
+            assert(CPU_EQUAL(&affinity[2],&bg));
+            affinity[0] = all;
+            assert(resume_roles(lifecycle.deadline-1));
+            position(&p); position(&w);
+            assert(CPU_EQUAL(&w.old,&all) && CPU_EQUAL(&affinity[2],&pool));
+            assert(CPU_EQUAL(&p.old,&all) && CPU_EQUAL(&affinity[1],&solo));
+            assert(lifecycle.resumes == (unsigned)k+1);
+        }
+        assert(writes == before + (CPU_ISSET(peak,&limited) ? 0 : 100) +
+               (CPU_EQUAL(&pool,&bg) ? 0 : 100));
+        before = writes;
+        role_app_background(true);
+        affinity[0] = limited; sample_background_mask();
+        cpu_set_t explicit_pin = from_bits(1u<<peak);
+        affinity[2] = explicit_pin;
+        role_app_background(false);
+        affinity[0] = all;
+        assert(resume_roles(mono()));
+        position(&w);
+        assert(CPU_EQUAL(&w.old,&explicit_pin) && writes==before);
+        // Timeout: when Android never grants the old set, keep the new limit.
+        w.old = all; w.moved = true; w.applied = pool;
+        role_app_background(true);
+        affinity[0] = limited; affinity[2] = bg;
+        sample_background_mask();
+        role_app_background(false);
+        assert(resume_roles(lifecycle.deadline+1) && lifecycle.timeouts == 1);
+        position(&w);
+        assert(CPU_EQUAL(&affinity[2],&bg) && writes == before);
+        assert(CPU_EQUAL(&pool,&bg) || CPU_EQUAL(&w.old,&bg));
+        // A library that owns the thread, an external pin and a new thread
+        // without a managed mask must all survive a lifecycle transition.
+        for (int k = 0; k < 3; k++) {
+            affinity[0] = all;
+            role_app_background(false);
+            w.old = all; w.moved = k != 1; w.in_library = k == 0; w.applied = pool;
+            role_app_background(true);
+            affinity[0] = limited;
+            affinity[2] = bg;
+            if (k != 2) sample_background_mask();
+            affinity[0] = all;
+            unsigned matches = lifecycle.recovered;
+            role_app_background(false);
+            assert(resume_roles(mono()));
+            assert(lifecycle.recovered == matches);
+        }
+        active = running = false;
+        primary.current = reserved_cpu = -1;
+        members = NULL;
+        vg_opt[OPT_SYNC_BALANCE] = 0;
+    }
+    lifecycle = (typeof(lifecycle)){0};
+}
 int main(void) {
+    check_resume();
+    assert(compile_limit(0, true, true) == 1);
+    assert(compile_limit(2, true, true) == 1);
+    assert(compile_limit(4, true, true) == 2);
+    assert(compile_limit(8, true, true) == 3);
+    assert(compile_limit(8, true, false) == 4);
+    assert(compile_limit(16, true, true) == 6);
+    assert(compile_limit(16, false, true) == 4);
+    shared_top_trial();
+    spread_trial();
     assert(image_level[IMAGE_NPU]==0);
     assert(!image_set("hinh.npu",2) && image_level[IMAGE_NPU]==0);
     assert(image_set("hinh.npu",1) && image_level[IMAGE_NPU]==1);

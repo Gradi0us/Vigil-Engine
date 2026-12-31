@@ -21,5 +21,15 @@ int main(void) {
     assert(cache_step(0) == 4);
     assert(cache_step(4 | 5 << 16) == 64);
     assert(cache_step(5 | 3 << 16) == 32);
+    ArmCodeCache c = arm_code_cache(0, false);
+    assert(c.clean_data && c.invalidate_code && c.step == 4);
+    c = arm_code_cache(0x9444c004ul, false);
+    assert(!c.clean_data && c.invalidate_code && c.step == 64);
+    c = arm_code_cache(3ul << 28, false);
+    assert(!c.clean_data && !c.invalidate_code);
+    c = arm_code_cache(2ul << 28, false); // inconsistent capability pair
+    assert(c.clean_data && c.invalidate_code);
+    c = arm_code_cache(3ul << 28, true);
+    assert(c.clean_data && c.invalidate_code);
     return 0;
 }

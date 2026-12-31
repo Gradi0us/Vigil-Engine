@@ -1,6 +1,7 @@
 // Phần còn lại của user32 (màn hình, tài nguyên, bộ nhớ tạm, chữ), các DLL nhỏ quanh nó, giờ của winmm (tiếng ở nt_snd.c), xinput, và bảng api_gui.
 #define GUI_INTERNAL
 #include "nt_ext.h"
+#include "vg_hid.h"
 #include "tap.h"
 #include "toi_uu.h"
 #include <ctype.h>
@@ -67,18 +68,29 @@ static bool limited_mode(u32 index, int *w, int *h) {
     }
     return false;
 }
-static void devmode(u8 *p, bool wide, int w, int h) { // DEVMODEA 156 byte, DEVMODEW 220 byte
+static const char display_name[] = "\\\\.\\DISPLAY1";
+static void put_ascii(u8 *o, const char *s, bool wide);
+static bool display_matches(const void *name, bool wide) {
+    if (!name) return true; // NULL selects the primary display.
+    for (size_t i = 0; i < sizeof display_name; ++i) {
+        u16 ch = wide ? ((const u16 *)name)[i] : ((const u8 *)name)[i];
+        if (wup(ch) != (u16)display_name[i]) return false;
+    }
+    return true;
+}
+static void devmode(u8 *p, bool wide, int w, int h) { // through dmDisplayFrequency, as returned by Windows
     const size_t name = wide ? 64 : 32, tail = wide ? 168 : 104;
-    u16 head[4] = { 0x401, 0x401, wide ? 220 : 156, 0 };
-    u32 fields = 0x5c0000, v[5] = { 32, (u32)w, (u32)h, 0, 60 }; // bpp, rộng, cao, cờ, tần số
+    u16 head[4] = { 0x401, 0x401, (u16)(tail + 20), 0 };
+    u32 fields = 0x7c00a0, v[5] = { 32, (u32)w, (u32)h, 0, 60 }; // bpp, rộng, cao, cờ, tần số, vị trí và hướng mặc định
     memcpy(&head[3], p + name + 6, 2); // dmDriverExtra là của chương trình
     memset(p, 0, head[2]);
+    put_ascii(p, "Vigil Display", wide);
     memcpy(p + name, head, 8); memcpy(p + name + 8, &fields, 4); memcpy(p + tail, v, 20);
 }
 static u64 enum_settings(Cpu *c, bool wide) {
     const u32 i = U32(1), n = sizeof(modes) / sizeof(*modes); u8 *o = P(u8, 2); int w, h;
     first_mode();
-    if (!o) return 0;
+    if (!o || !display_matches(P(u8, 0), wide)) return 0;
     if (i == ~0u) devmode(o, wide, screen_w, screen_h);
     else if (i != ~1u && image_level[IMAGE_OPTICS]) {
         if (!limited_mode(i, &w, &h)) return 0;
@@ -113,13 +125,20 @@ API(user32_ChangeDisplaySettingsExA) { return change_settings(P(u8, 1), false, U
 API(user32_ChangeDisplaySettingsExW) { return change_settings(P(u8, 1), true, U32(3)); }
 static void put_ascii(u8 *o, const char *s, bool wide) { for (size_t i = 0; i <= strlen(s); i++) if (wide) o[i * 2] = (u8)s[i], o[i * 2 + 1] = 0; else o[i] = (u8)s[i]; }
 static u64 enum_devices(Cpu *c, bool wide) { // DISPLAY_DEVICE
-    u8 *o = P(u8, 2); const size_t k = wide ? 2 : 1; const u32 flags = 5; // đang dùng, màn hình chính
-    if (U32(1) || !o) return 0;
+    u8 *out = P(u8, 2); const size_t k = wide ? 2 : 1;
+    const u32 flags = arg(c, 0) ? 3 : 5; // active + attached monitor, or attached + primary adapter
+    if (U32(1) || !out || !display_matches(P(u8, 0), wide)) return 0;
+    u32 capacity;
+    memcpy(&capacity, out, sizeof capacity);
+    if (capacity <= 4) return 1;
+    u8 temp[840];
+    u8 *o = capacity < 8 + 416 * k ? temp : out;
     memset(o + 4, 0, 416 * k + 4);
-    put_ascii(o + 4, arg(c, 0) ? "\\\\.\\DISPLAY1\\Monitor0" : "\\\\.\\DISPLAY1", wide);
+    put_ascii(o + 4, arg(c, 0) ? "\\\\.\\DISPLAY1\\Monitor0" : display_name, wide);
     put_ascii(o + 4 + 32 * k, arg(c, 0) ? "Vigil Monitor" : "Vigil Display", wide);
     memcpy(o + 4 + 160 * k, &flags, 4);
     put_ascii(o + 8 + 160 * k, "PCI\\VEN_5647&DEV_0500", wide);
+    if (o == temp) memcpy(out + 4, temp + 4, capacity - 4);
     return 1;
 }
 API(user32_EnumDisplayDevicesA) { return enum_devices(c, false); }
@@ -167,7 +186,7 @@ API(user32_DisplayConfigGetDeviceInfo) {
     if (p[1] < size) return 87;
     memset(p + 5, 0, size - 20);
     switch (p[0]) {
-    case 1: put_ascii((u8 *)(p+5), "\\\\.\\DISPLAY1", true); break;
+    case 1: put_ascii((u8 *)(p+5), display_name, true); break;
     case 2:
         p[6] = 5;
         put_ascii((u8 *)(p+9), "Vigil Monitor", true);
@@ -179,18 +198,54 @@ API(user32_DisplayConfigGetDeviceInfo) {
     }
     return 0;
 }
-API(user32_MonitorFromWindow) { screen_init(); return MONITOR; }
-API(user32_MonitorFromPoint) { screen_init(); return U32(1) || rect_has((Rect){ 0, 0, screen_w, screen_h }, (i32)U32(0), (i32)(arg(c, 0) >> 32)) ? MONITOR : 0; }
+static Rect monitor_bounds(void) {
+    screen_init();
+    gui_lock();
+    Rect bounds = { 0, 0, screen_w, screen_h };
+    gui_unlock();
+    return bounds;
+}
+static u64 choose_monitor(Cpu *c, const Rect *area) {
+    const u32 flags = U32(1);
+    if (flags > 2) { set_err(c, 1004); return 0; } // ERROR_INVALID_FLAGS
+    const Rect bounds = monitor_bounds();
+    if (flags) return MONITOR; // DEFAULTTOPRIMARY or DEFAULTTONEAREST on one screen
+    if (!area) return 0;
+    bool hit = rect_empty(*area) ? rect_has(bounds, area->l, area->t) : !rect_empty(rect_and(bounds, *area));
+    return hit ? MONITOR : 0;
+}
+API(user32_MonitorFromWindow) {
+    if (U32(1) || !arg(c, 0)) return choose_monitor(c, NULL);
+    Rect window;
+    if (!gcall(api_address("user32", "GetWindowRect"), 2, arg(c, 0), (u64)&window)) return 0;
+    return choose_monitor(c, &window);
+}
+API(user32_MonitorFromRect) { return choose_monitor(c, P(Rect, 0)); }
+API(user32_MonitorFromPoint) {
+    i32 x = I32(0), y = (i32)(arg(c, 0) >> 32);
+    return choose_monitor(c, &(Rect){ x, y, x, y });
+}
 static u64 monitor_info(Cpu *c, bool wide) {
-    u32 *o = P(u32, 1), one = 1; const Rect r = { 0, 0, screen_w, screen_h };
-    if (U32(0) != MONITOR || !o) { set_err(c, 1461); return 0; }
-    memcpy(o + 1, &r, 16); memcpy(o + 5, &(Rect){ 0, screen_top, screen_w, screen_h }, 16); memcpy(o + 9, &one, 4);
-    if (o[0] >= (wide ? 104u : 72u)) put_ascii((u8 *)(o + 10), "\\\\.\\DISPLAY1", wide);
+    u32 *o = P(u32, 1), one = 1;
+    if (!o || (o[0] != 40 && o[0] != (wide ? 104u : 72u))) { set_err(c, 87); return 0; }
+    if (U32(0) != MONITOR) { set_err(c, 1461); return 0; }
+    const Rect r = monitor_bounds();
+    memcpy(o + 1, &r, 16); memcpy(o + 5, &(Rect){ 0, screen_top, r.r, r.b }, 16); memcpy(o + 9, &one, 4);
+    if (o[0] != 40) put_ascii((u8 *)(o + 10), display_name, wide);
     return 1;
 }
 API(user32_GetMonitorInfoA) { return monitor_info(c, false); }
 API(user32_GetMonitorInfoW) { return monitor_info(c, true); }
-API(user32_EnumDisplayMonitors) { u64 dc = arg(c, 0), proc = arg(c, 2), lp = arg(c, 3); screen_init(); Rect r = { 0, 0, screen_w, screen_h }; return (u32)gcall(proc, 4, (u64)MONITOR, dc, (u64)&r, lp) != 0; }
+API(user32_EnumDisplayMonitors) {
+    u64 dc = arg(c, 0), proc = arg(c, 2), lp = arg(c, 3);
+    const Rect *clip = P(Rect, 1);
+    Rect r = monitor_bounds();
+    if (!proc) { set_err(c, 87); return 0; }
+    if (dc && !gcall(api_address("gdi32", "GetClipBox"), 2, dc, (u64)&r)) return 0;
+    if (clip) r = rect_and(r, *clip);
+    if (rect_empty(r)) return 1;
+    return (u32)gcall(proc, 4, (u64)MONITOR, dc, (u64)&r, lp) != 0;
+}
 API(user32_GetSystemMetrics) {
     screen_init();
     const int i = I32(0);
@@ -470,6 +525,7 @@ API(user32_GetKeyboardLayoutNameW) { put_ascii(P(u8, 0), "00000409", true); retu
 API(user32_GetKeyboardType) { return U32(0) == 0 ? 4 : U32(0) == 2 ? 12 : 0; }
 API(user32_GetRawInputDeviceList) { // RAWINPUTDEVICELIST: handle, loại
     u32 *n = P(u32, 1); u64 *o = P(u64, 0);
+    if (!n || U32(2) != 16) { set_err(c, 87); return ~0u; }
     if (!o || *n < 2) { if (o) set_err(c, 122); *n = 2; return o ? ~0u : 0; }
     o[0] = 0x10001; o[1] = 0; o[2] = 0x10003; o[3] = 1;
     return 2;
@@ -480,7 +536,15 @@ static u64 raw_info(Cpu *c, bool wide) { // (thiết bị, lệnh, *ra, *cỡ)
     const u32 v[8] = { 32, kb, kb ? 4 : 2, kb ? 0 : 5, kb, kb ? 12 : 0, 3, 104 };
     if (!size || (cmd != 0x20000007 && cmd != 0x2000000b && cmd != 0x20000005)) { set_err(c, 87); return ~0u; }
     if (!kb && U32(0) != 0x10001) { set_err(c, 6); return ~0u; }
-    if (cmd == 0x20000005) { *size = 0; return 0; } // dữ liệu HID đã phân tích: chuột và phím không có
+    if (cmd == 0x20000005) {
+        const char *enabled = getenv("VIGIL_HID_REPORTS");
+        if (!enabled || strcmp(enabled, "1")) { *size = 0; return 0; }
+        VgHidDesc d = { VG_HID_MAGIC, kb ? 2u : 1u };
+        if (!o || *size < sizeof d) { *size = sizeof d; if (o) set_err(c, 122); return o ? ~0u : 0; }
+        memcpy(o, &d, sizeof d);
+        *size = sizeof d;
+        return sizeof d;
+    }
     const u32 need = cmd == 0x20000007 ? (u32)strlen(s) + 1 : 32;
     if (!o || *size < need) { *size = need; if (o) set_err(c, 122); return o ? ~0u : 0; }
     if (cmd == 0x20000007) put_ascii(o, s, wide); else memcpy(o, v, 32);
@@ -641,8 +705,15 @@ static u64 timer_period(u32 ms, bool begin) {
 }
 API(winmm_timeBeginPeriod) { return timer_period(U32(0), true); }
 API(winmm_timeEndPeriod) { return timer_period(U32(0), false); }
-API(winmm_timeGetTime) { return (u32)(u64)screen_ms(); }
-API(winmm_timeGetSystemTime) { u32 *o = P(u32, 0); o[0] = 1; o[1] = (u32)(u64)screen_ms(); return 0; }
+// WinMM's public counter follows GetTickCount, including device suspend.
+// The event queue below still uses CLOCK_MONOTONIC for its timed waits.
+static u32 mm_uptime_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_BOOTTIME, &t);
+    return (u32)((u64)t.tv_sec * 1000 + (u64)t.tv_nsec / 1000000);
+}
+API(winmm_timeGetTime) { return mm_uptime_ms(); }
+API(winmm_timeGetSystemTime) { u32 *o = P(u32, 0); o[0] = 1; o[1] = mm_uptime_ms(); return 0; }
 API(winmm_timeGetDevCaps) { u32 *o = P(u32, 0); if (!o) return 97; o[0] = 1; o[1] = 1000000; return 0; }
 
 static pthread_mutex_t mm_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -924,6 +995,31 @@ void gui_pads_watch(void) { // nt_user.c gọi mỗi khi lấy sự kiện; nử
 }
 
 static u64 runplug(__attribute__((unused)) Cpu *c) { return 167; }                            // JOYERR_UNPLUGGED
+// No MIDI input endpoint is exposed. Validate the header before handle lookup.
+static u64 midi_input_header(Cpu *c, int op) {
+    u8 *hdr = (u8 *)arg(c, 1);
+    if (!hdr || (u32)arg(c, 2) < 56) return 11; // MMSYSERR_INVALPARAM
+    u32 flags;
+    memcpy(&flags, hdr + 24, sizeof flags);
+    if (!(flags & 2)) {
+        if (op == 0) return 64; // MIDIERR_UNPREPARED
+        if (op == 2) return 0;  // already unprepared
+    }
+    return 5; // MMSYSERR_INVALHANDLE
+}
+static u64 midi_input_add(Cpu *c) { return midi_input_header(c, 0); }
+static u64 midi_input_prepare(Cpu *c) { return midi_input_header(c, 1); }
+static u64 midi_input_release(Cpu *c) { return midi_input_header(c, 2); }
+static u64 no_credential_dialog(Cpu *c) {
+    (void)c;
+    return 50; // ERROR_NOT_SUPPORTED, no Windows credential provider
+}
+static u64 no_dxva9_manager(Cpu *c) {
+    u64 *out = (u64 *)arg(c, 1);
+    if (!out || !arg(c, 0)) return 0x80070057u;
+    *out = 0;
+    return 0x80004001u; // E_NOTIMPL
+}
 static u64 rbaddev(__attribute__((unused)) Cpu *c) { return 2; }                              // MMSYSERR_BADDEVICEID
 
 // ==== bảng ====
@@ -1063,7 +1159,7 @@ API(xinput9_1_0_XInputSetState) { return pad_rumble(c); }
     Y(user32, MapVirtualKeyExW, user32_MapVirtualKeyW) Y(user32, VkKeyScanExW, user32_VkKeyScanW) Y(user32, VkKeyScanExA, user32_VkKeyScanA) Y(user32, ToUnicodeEx, user32_ToUnicode) \
     Y(user32, ToAsciiEx, user32_ToAscii) Y(user32, TranslateMessageEx, user32_TranslateMessage) Y(user32, SetCoalescableTimer, user32_SetTimer) Y(user32, DestroyCursor, user32_DestroyIcon) \
     Y(user32, CreateIconFromResource, user32_CreateIconFromResourceEx) Y(user32, RegisterClipboardFormatA, user32_RegisterWindowMessageA) \
-    Y(user32, RegisterClipboardFormatW, user32_RegisterWindowMessageW) Y(user32, MonitorFromRect, user32_MonitorFromWindow) Y(user32, GetSystemMetricsForDpi, user32_GetSystemMetrics) \
+    Y(user32, RegisterClipboardFormatW, user32_RegisterWindowMessageW) Y(user32, MonitorFromRect, user32_MonitorFromRect) Y(user32, GetSystemMetricsForDpi, user32_GetSystemMetrics) \
     Y(user32, OemToCharA, user32_CharToOemA) Y(user32, MessageBoxExA, user32_MessageBoxA) Y(user32, MessageBoxTimeoutA, user32_MessageBoxA) Y(user32, MessageBoxExW, user32_MessageBoxW) \
     Y(user32, MessageBoxTimeoutW, user32_MessageBoxW) Y(gdi32, GetTextExtentPointA, gdi32_GetTextExtentPoint32A) Y(gdi32, GetTextExtentPointW, gdi32_GetTextExtentPoint32W) \
     Y(gdi32, GetCharWidth32A, gdi32_GetCharWidth32W) Y(gdi32, GetCharWidthA, gdi32_GetCharWidth32W) \
@@ -1130,6 +1226,8 @@ API(xinput9_1_0_XInputSetState) { return pad_rumble(c); }
     Z(winmm, waveInGetDevCapsW, rbaddev) Z(winmm, midiOutOpen, rbaddev) Z(winmm, midiOutClose, rbaddev) Z(winmm, midiOutReset, rbaddev) Z(winmm, midiOutShortMsg, rbaddev) \
     Z(winmm, midiOutLongMsg, rbaddev) Z(winmm, midiOutPrepareHeader, rbaddev) Z(winmm, midiOutUnprepareHeader, rbaddev) Z(winmm, midiOutGetDevCapsA, rbaddev) \
     Z(winmm, midiOutGetDevCapsW, rbaddev) Z(winmm, midiOutSetVolume, rbaddev) Z(winmm, midiOutGetVolume, rbaddev) Z(winmm, midiInOpen, rbaddev) Z(winmm, midiInClose, rbaddev) \
+    Z(winmm, midiInAddBuffer, midi_input_add) Z(winmm, midiInPrepareHeader, midi_input_prepare) Z(winmm, midiInUnprepareHeader, midi_input_release) \
+    Z(credui, CredUIPromptForWindowsCredentialsW, no_credential_dialog) Z(dxva2, DXVA2CreateDirect3DDeviceManager9, no_dxva9_manager) \
     Z(winmm, midiInStart, rbaddev) Z(winmm, midiInStop, rbaddev) Z(winmm, midiInReset, rbaddev) Z(winmm, midiInGetDevCapsA, rbaddev) Z(winmm, midiInGetDevCapsW, rbaddev) \
     Z(winmm, midiStreamOpen, rbaddev) Z(winmm, midiStreamClose, rbaddev) Z(winmm, midiStreamOut, rbaddev) Z(winmm, midiStreamRestart, rbaddev) Z(winmm, midiStreamStop, rbaddev) \
     Z(winmm, midiStreamProperty, rbaddev) Z(winmm, mixerOpen, rbaddev) Z(winmm, mixerClose, rbaddev) Z(winmm, mixerGetLineInfoA, rbaddev) Z(winmm, mixerGetLineInfoW, rbaddev) \

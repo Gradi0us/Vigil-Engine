@@ -2,6 +2,8 @@
 #define _GNU_SOURCE
 #include "d3d_bc.h"
 #include "d3d_vram.h"
+#include "d3d_vrs.h"
+#include "gpu_compile_stats.h"
 #include "toi_uu.h"
 #include "frame_log.h"
 #include "chen_khung.h"
@@ -10,6 +12,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/uio.h>
 #include <sys/stat.h>
 #include <math.h>
 #include <stddef.h>
@@ -59,9 +62,15 @@ static inline void fp_leave(u64 v) {
 #include "picture.h"
 void gui_native_picture(void *window, Picture area) __attribute__((weak));
 void *gui_native_window(u64 hwnd) __attribute__((weak)); void gui_native_release(void) __attribute__((weak));
+bool gui_native_matches(const void *window) __attribute__((weak));
 
 static PFN_vkGetInstanceProcAddr gipa;
 static Dev the_dev, *ready;
+_Atomic uint64_t vigil_compile[VC_FIELDS];
+static _Atomic(const char *) compile_gpu;
+const char *vigil_compile_gpu(void) {
+    return atomic_load_explicit(&compile_gpu, memory_order_acquire);
+}
 static pthread_once_t dev_once = PTHREAD_ONCE_INIT;
 #include "nhip_man.h"
 static PFN_vkGetPastPresentationTimingGOOGLE man_past;
@@ -332,6 +341,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL count_graphics(VkDevice d, VkPipelineCache
     u64 start = now_ns();
     VkResult r = make_graphics(d, c, n, i, a, p);
     u64 elapsed = now_ns() - start;
+    compile_add(VC_NS, elapsed);
+    compile_add(r == VK_SUCCESS ? VC_BUILT : VC_FAILURES, n);
     if (fl_on()) { fl_add(CPU_FRAMELOG_PIPE, elapsed); if (!r) fl_add(CPU_FRAMELOG_PIPES, n); }
     atomic_fetch_add(&loads.build,elapsed);
     if (!r) atomic_fetch_add(&loads.pipes,n);
@@ -342,6 +353,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL count_compute(VkDevice d, VkPipelineCache 
     u64 start = now_ns();
     VkResult r = make_compute(d, c, n, i, a, p);
     u64 elapsed = now_ns() - start;
+    compile_add(VC_NS, elapsed);
+    compile_add(r == VK_SUCCESS ? VC_BUILT : VC_FAILURES, n);
     if (fl_on()) { fl_add(CPU_FRAMELOG_PIPE, elapsed); if (!r) fl_add(CPU_FRAMELOG_PIPES, n); }
     atomic_fetch_add(&loads.build,elapsed);
     if (!r) atomic_fetch_add(&loads.pipes,n);
@@ -368,6 +381,15 @@ static VKAPI_ATTR void VKAPI_CALL drv_note(const VkDeviceMemoryReportCallbackDat
 }
 static void who_report(FILE *f);
 void dvk_driver_report(FILE *f) {
+    if (vigil_compile_gpu()) {
+        fprintf(f, "GPU compile built=%llu driver_us=%llu failed=%llu hits=%llu misses=%llu reuse=%llu demand=%llu demand_us=%llu queue_peak=%llu workers=%llu spv_us=%llu\n",
+            (unsigned long long)vigil_compile[VC_BUILT], (unsigned long long)vigil_compile[VC_NS]/1000,
+            (unsigned long long)vigil_compile[VC_FAILURES], (unsigned long long)vigil_compile[VC_HITS],
+            (unsigned long long)vigil_compile[VC_MISSES], (unsigned long long)vigil_compile[VC_REUSED],
+            (unsigned long long)vigil_compile[VC_DEMAND], (unsigned long long)vigil_compile[VC_DEMAND_NS]/1000,
+            (unsigned long long)vigil_compile[VC_QUEUE_PEAK], (unsigned long long)vigil_compile[VC_THREADS],
+            (unsigned long long)vigil_compile[VC_SPV_NS]/1000);
+    }
     static const char *const nm[] = { "không rõ", "instance", "máy", "thiết bị", "hàng đợi", "semaphore", "command buffer", "fence", "bộ nhớ engine xin", "buffer", "ảnh", "event", "query pool", "buffer view", "image view", "shader module", "pipeline cache", "pipeline layout", "render pass", "pipeline", "set layout", "sampler", "descriptor pool", "descriptor set", "framebuffer", "command pool" };
     if (!drv_on) return;
     fprintf(f, "  driver GPU khai:"); for (u32 k = 0; k < 64; k++) if (atomic_load(&drv_num[k])) { if (k < LEN(nm)) fprintf(f, " %s", nm[k]); else fprintf(f, " loại %u", k); fprintf(f, " %.1f (%lld);", (double)atomic_load(&drv_mem[k]) / 1048576.0, (long long)atomic_load(&drv_num[k])); }
@@ -414,6 +436,15 @@ static void who_report(FILE *f) {
     pthread_mutex_unlock(&mem_mu); fprintf(f, " (MB)\n");
 }
 static bool gpu_dem;
+static bool rate2x2(Dev *d) {
+    PFN_vkGetPhysicalDeviceFragmentShadingRatesKHR rates =
+        (PFN_vkGetPhysicalDeviceFragmentShadingRatesKHR)gipa(d->inst, "vkGetPhysicalDeviceFragmentShadingRatesKHR");
+    u32 n = 0;
+    VkPhysicalDeviceFragmentShadingRateKHR list[16] = {0};
+    if (!rates || rates(d->phys, &n, NULL) != VK_SUCCESS || !n || n > LEN(list)) return false;
+    for (u32 i = 0; i < n; i++) list[i].sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_KHR;
+    return rates(d->phys, &n, list) == VK_SUCCESS && n <= LEN(list) && vrs_has_2x2(list, n);
+}
 static void dev_open(void) {
     const char *dem = getenv("VIGIL_DEM");
     gpu_dem = dem && !strcmp(dem, "1");
@@ -435,6 +466,19 @@ static void dev_open(void) {
     if (!have_surface) for (u32 i = 0; i < enabled_n; i++) if (!strcmp(enabled[i], "VK_KHR_swapchain")) enabled[i] = enabled[--enabled_n];
     const u32 original_n = enabled_n;
     void *original_features = fe.f2.pNext;
+    const char *vrs_ext = VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME;
+    VkPhysicalDeviceFragmentShadingRateFeaturesKHR rate = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR };
+    if (opt_on(OPT_GPU_VRS) && d->api >= VK_API_VERSION_1_2 && enabled_n < LEN(enabled) &&
+        ext_in(e, n, vrs_ext) && !dev_ext(d, vrs_ext)) {
+        VkPhysicalDeviceFeatures2 query = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &rate };
+        d->vkGetPhysicalDeviceFeatures2(d->phys, &query);
+        if (rate.pipelineFragmentShadingRate && rate2x2(d)) {
+            rate.primitiveFragmentShadingRate = rate.attachmentFragmentShadingRate = VK_FALSE;
+            rate.pNext = fe.f2.pNext;
+            fe.f2.pNext = &rate;
+            enable(vrs_ext);
+        }
+    }
 #ifdef VK_EXT_device_fault
     VkPhysicalDeviceFaultFeaturesEXT fault = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT };
     if (opt_on(OPT_GPU_VET) && ext_in(e, n, "VK_EXT_device_fault") && enabled_n < LEN(enabled)) {
@@ -464,6 +508,8 @@ static void dev_open(void) {
     }
     library_end(device_scope);
     if (r) { why = "driver Vulkan từ chối tạo thiết bị"; log_api("vkCreateDevice: %d", r); goto out; }
+    if (opt_on(OPT_GPU_VRS)) fprintf(stderr, "vigil: Vulkan VRS %s\n",
+                                    dev_ext(d, vrs_ext) ? "2x2 available" : "unsupported, using 1x1");
 #define X(n) if (!(d->n = (PFN_##n)dev_proc(d, #n))) { why = "driver Vulkan thiếu hàm " #n; goto out; }
     DVK_DEVICE(X)
 #undef X
@@ -512,6 +558,7 @@ static void dev_open(void) {
     formats_patch(d);
     cache_open(d);
     frame_gpu_name(d->name);
+    atomic_store_explicit(&compile_gpu, d->name, memory_order_release);
     ready = d;
     log_api("GPU: %s, Vulkan %u.%u, %d MB", d->name, VK_API_VERSION_MAJOR(d->api), VK_API_VERSION_MINOR(d->api), d->gpu_memory_mb);
 out:
@@ -523,7 +570,8 @@ Dev *dev_get(void) { pthread_once(&dev_once, dev_open); return ready; }
 // Bộ nhớ đệm pipeline cất trên đĩa của ổ C:, để lần chơi sau khỏi dịch lại shader. Đầu tệp có cỡ và mã kiểm: tệp dở dang mà đưa cho driver thì có driver sập.
 typedef struct { char magic[8]; u64 size, hash; u8 uuid[VK_UUID_SIZE]; u32 vendor, device, driver, zero; } CacheHead;
 static char cache_path[1200]; static size_t cache_saved; static _Atomic u64 cache_next; static _Atomic bool cache_busy;
-static u64 hash_of(const u8 *p, size_t n) { u64 h = 14695981039346656037ull; for (; n >= 8; p += 8, n -= 8) { u64 v; memcpy(&v, p, 8); h = (h ^ v) * 1099511628211ull; h ^= h >> 29; } for (; n; p++, n--) h = (h ^ *p) * 1099511628211ull; return h; }
+static u64 hash_more(u64 h, const u8 *p, size_t n) { for (; n >= 8; p += 8, n -= 8) { u64 v; memcpy(&v, p, 8); h = (h ^ v) * 1099511628211ull; h ^= h >> 29; } for (; n; p++, n--) h = (h ^ *p) * 1099511628211ull; return h; }
+static u64 hash_of(const u8 *p, size_t n) { return hash_more(14695981039346656037ull, p, n); }
 static CacheHead cache_head(const Dev *d, const u8 *p, size_t n) {
     CacheHead h = { .magic = "VGLPIPE", .size = n, .hash = hash_of(p, n), .vendor = d->props.vendorID, .device = d->props.deviceID, .driver = d->props.driverVersion };
     memcpy(h.uuid, d->props.pipelineCacheUUID, VK_UUID_SIZE);
@@ -570,8 +618,12 @@ typedef struct { u64 k0, k1; u64 at; u32 bytes; u64 sum; } SpvRow;
 static pthread_mutex_t spv_mu = PTHREAD_MUTEX_INITIALIZER; static SpvRow *spv; static u32 spv_n, spv_cap; static int spv_fd = -1; static u64 spv_end; static bool spv_tried;
 enum { SPV_MAGIC = 0x56505356, SPV_MOST = 256 << 20 };
 static u64 spv_build(void) { // bản engine nào dịch: đổi mã dịch là đổi tên tệp
+#ifdef VIGIL_SHADER_BUILD
+    const u64 v[] = { sizeof(Shader), sizeof(ShRes), VIGIL_SHADER_BUILD, SPV_MAGIC };
+#else
     Dl_info i; struct stat st; u64 v[4] = { sizeof(Shader), sizeof(ShRes), 0, 0 };
     if (dladdr((void *)&spv_build, &i) && i.dli_fname && (!stat(i.dli_fname, &st) || !stat("/proc/self/exe", &st))) { v[2] = (u64)st.st_size; v[3] = (u64)st.st_mtim.tv_sec * 1000000000ull + (u64)st.st_mtim.tv_nsec; }
+#endif
     return hash_of((const u8 *)v, sizeof v);
 }
 static void spv_add(SpvRow r) { // bảng băm mở, cỡ lũy thừa 2
@@ -585,6 +637,7 @@ static void spv_add(SpvRow r) { // bảng băm mở, cỡ lũy thừa 2
 }
 static const SpvRow *spv_find(u64 a, u64 b) { if (spv_cap) for (u32 j = (u32)a; spv[j & (spv_cap - 1)].bytes; j++) if (spv[j & (spv_cap - 1)].k0 == a && spv[j & (spv_cap - 1)].k1 == b) return &spv[j & (spv_cap - 1)]; return NULL; }
 static void spv_open(void) { // giữ spv_mu
+    opt_unit(OPT_GPU_PCACHE, "byte SPIR-V");
     spv_tried = true; struct stat st; char dir[1100], path[1200];
     if (!opt_on(OPT_GPU_PCACHE) || !*vg_root || stat(vg_root, &st)) return;
     snprintf(dir, sizeof dir, "%s/ProgramData", vg_root); mkdir(dir, 0755); snprintf(path, sizeof path, "%s/vigil-spv-%016llx.bin", dir, (unsigned long long)spv_build());
@@ -595,20 +648,55 @@ static void spv_open(void) { // giữ spv_mu
 }
 u64 spv_opts_key(const ShOpts *o) {
     if (o->xfb && o->so_count) return 0;
-    u32 v[16] = { o->push_size, o->demote, o->sample_shading, o->point_size, o->float_controls, o->xfb, opt_on(OPT_GPU_SPV), 5 }; memcpy(v + 8, o->spec, sizeof o->spec); u64 h = hash_of((const u8 *)v, sizeof v); return h ? h : 1;
+    u32 v[16] = { o->push_size, o->demote, o->sample_shading, o->point_size, o->float_controls, o->xfb, opt_on(OPT_GPU_SPV), (o->vs_uav_compute ? 8u | (1u << 10) : 6u) }; memcpy(v + 8, o->spec, sizeof o->spec); u64 h = hash_of((const u8 *)v, sizeof v); return h ? h : 1;
 }
 static void spv_key(const void *blob, size_t n, u64 salt, u64 k[2]) { k[0] = hash_of(blob, n) ^ salt * 0x9E3779B97F4A7C15ull; u64 h = salt ^ 0xD6E8FEB86659FD93ull ^ n; const u8 *p = blob; for (; n >= 8; p += 8, n -= 8) { u64 w; memcpy(&w, p, 8); h = (h ^ w) * 0xff51afd7ed558ccdull; h ^= h >> 33; } for (; n; n--) h = (h ^ *p++) * 0xc4ceb9fe1a85ec53ull; k[1] = h; }
 bool spv_cache_get(const void *blob, size_t n, u64 salt, Shader *out) {
     if (!opt_on(OPT_GPU_PCACHE) || !salt || !blob || !n) return false;
-    u64 k[2]; spv_key(blob, n, salt, k); pthread_mutex_lock(&spv_mu); if (!spv_tried) spv_open();
-    const SpvRow *r = spv_fd >= 0 ? spv_find(k[0], k[1]) : NULL; SpvRow row = r ? *r : (SpvRow){ 0 }; pthread_mutex_unlock(&spv_mu); if (!r || row.bytes < sizeof(Shader)) return false;
-    u8 *p = malloc(row.bytes); bool ok = p && pread(spv_fd, p, row.bytes, (off_t)row.at) == (ssize_t)row.bytes && hash_of(p, row.bytes) == row.sum;
-    if (ok) {
-        Shader s; memcpy(&s, p, sizeof s); u64 rest = row.bytes - sizeof s;
-        ok = s.words && s.words <= rest / 4 && s.res_n >= 0 && (u64)s.res_n * sizeof(ShRes) == rest - s.words * 4 && s.stage >= 0 && s.stage < SH_STAGES && s.in_n >= 0 && s.in_n <= 32 && s.out_n >= 0 && s.out_n <= 64 && s.patch_n >= 0 && s.patch_n <= 32;
-        if (ok) { s.code = malloc(s.words * 4); s.res = s.res_n ? malloc((size_t)s.res_n * sizeof(ShRes)) : NULL; ok = s.code && (s.res || !s.res_n); if (ok) { memcpy(s.code, p + sizeof s, s.words * 4); if (s.res_n) memcpy(s.res, p + sizeof s + s.words * 4, (size_t)s.res_n * sizeof(ShRes)); *out = s; } else { free(s.code); free(s.res); } }
+    u64 k[2]; spv_key(blob, n, salt, k);
+    pthread_mutex_lock(&spv_mu);
+    if (!spv_tried) spv_open();
+    const SpvRow *r = spv_fd >= 0 ? spv_find(k[0], k[1]) : NULL;
+    SpvRow row = r ? *r : (SpvRow){0};
+    pthread_mutex_unlock(&spv_mu);
+    if (row.bytes <= sizeof(Shader) || row.bytes > SPV_MOST) goto miss;
+    // Read code directly into its final allocation. Keep private, untrusted
+    // on-disk pointers out of the caller until sizes and checksum pass.
+    _Static_assert(sizeof(Shader) % 8 == 0, "cache hash must split on a word boundary");
+    Shader s;
+    size_t bytes = row.bytes - sizeof s;
+    u8 *p = malloc(bytes);
+    if (!p) goto miss;
+    struct iovec io[2] = { { &s, sizeof s }, { p, bytes } };
+    if (preadv(spv_fd, io, 2, (off_t)row.at) != (ssize_t)row.bytes ||
+        hash_more(hash_of((const u8 *)&s, sizeof s), p, bytes) != row.sum ||
+        !s.words || s.words > bytes / 4 || s.words > 16u << 20 || s.res_n < 0 ||
+        (u64)s.res_n * sizeof(ShRes) != bytes - s.words * 4 ||
+        s.stage < 0 || s.stage >= SH_STAGES || s.in_n < 0 || s.in_n > 32 ||
+        s.out_n < 0 || s.out_n > 64 || s.patch_n < 0 || s.patch_n > 32) {
+        free(p);
+        goto miss;
     }
-    free(p); if (ok) { opt_unit(OPT_GPU_PCACHE, "byte SPIR-V"); opt_count(OPT_GPU_PCACHE, out->words * 4); } return ok;
+    s.code = (u32 *)p;
+    s.res = NULL;
+    if (s.res_n) {
+        size_t tail = (size_t)s.res_n * sizeof(ShRes);
+        s.res = malloc(tail);
+        if (!s.res) { free(p); goto miss; }
+        memcpy(s.res, p + s.words * 4, tail);
+        // Avoid retaining a large duplicated descriptor tail on long-lived shaders.
+        if (tail > 4096) {
+            u32 *shorter = realloc(p, s.words * 4);
+            if (shorter) s.code = shorter;
+        }
+    }
+    *out = s;
+    compile_add(VC_HITS, 1);
+    opt_count(OPT_GPU_PCACHE, s.words * 4);
+    return true;
+miss:
+    compile_add(VC_MISSES, 1);
+    return false;
 }
 void spv_cache_put(const void *blob, size_t n, u64 salt, const Shader *in) {
     if (!opt_on(OPT_GPU_PCACHE) || !salt || !blob || !n || !in->code || !in->words || in->words > 16u << 20 || in->res_n < 0) return;
@@ -1048,16 +1136,20 @@ typedef struct {
     u32 middle;
     bool compute, missed, throttled;
 } FluidJob;
+// Independent of the output surface and dimensions. Keep only this small
+// program across surface churn. Never keep its frame buffers or history.
+typedef struct {
+    VkDescriptorSetLayout bindings;
+    VkPipelineLayout layout;
+    VkPipeline pipe;
+} FluidProgram;
 typedef struct {
     FluidJob jobs[FRAMES];
     Frame stats[FRAMES];
     VkBuffer buf;
     GpuMem mem;
-    VkDescriptorSetLayout bindings;
     VkDescriptorPool pool;
     VkDescriptorSet set[FRAMES];
-    VkPipelineLayout layout;
-    VkPipeline pipe;
     VkQueryPool query;
     u32 bits, depth, width, height;
     u64 previous, gap;
@@ -1085,6 +1177,7 @@ struct Swap {
     FluidMeter fluid;
     u64 fluid_reported;
     FluidGpu *fm;
+    FluidProgram fluid_program;
     bool requested, copy_warned;
     _Atomic bool fm_stale;
     void *window; bool native; VkSurfaceKHR surface; VkSwapchainKHR chain; VkImage img[IMAGES]; VkSemaphore done[IMAGES]; u32 img_n, cw, ch; VkFormat cfmt; int cinterval; bool clinear, stale; VkSurfaceTransformFlagBitsKHR cturn; VkImage mid; GpuMem midmem; // clinear: ảnh nguồn đọc ra ánh sáng tuyến tính, nên đích phải là dạng sRGB. mid: ảnh sRGB trung gian khi surface không có dạng đó
@@ -1241,7 +1334,10 @@ static void pace(int interval) {
     if (!pacing(interval)) return;
     const i64 t = (i64)now_ns(), at = frame_next_time(t, 16666667ll * interval); if (at > t && at - t < 1000000000) sleep_until((u64)at);
 }
-static _Atomic u64 fluid_sent;
+_Atomic int vigil_metric_api;
+static _Atomic u64 fluid_sent, fluid_generated_count;
+u64 fluid_generated_total(void);
+u64 fluid_generated_total(void) { return atomic_load(&fluid_generated_count); }
 u64 fluid_submitted(void);
 static void frame_show(Swap *s, Frame *f) { // chạy trên luồng trình; khung này không ai khác đụng tới
     Dev *d = s->d; VkResult r = d->vkWaitForFences(d->h, 1, &f->fence, 1, ~0ull);
@@ -1374,10 +1470,12 @@ static void chain_drop(Swap *s, bool whole) {
     np_drop(s);
 #endif
     fluid_destroy(s);
+    if (!s->requested) fluid_program_drop(s);
     for (u32 i = 0; i < s->img_n; i++) if (s->done[i]) { d->vkDestroySemaphore(d->h, s->done[i], NULL); s->done[i] = VK_NULL_HANDLE; }
     s->img_n = 0;
     if (s->mid) { d->vkDestroyImage(d->h, s->mid, NULL); gpu_free(d, &s->midmem); s->mid = VK_NULL_HANDLE; }
     if (whole && s->surface) { IFN(vkDestroySurfaceKHR)(d->inst, s->surface, NULL); s->surface = VK_NULL_HANDLE; }
+    if (whole) { s->window = NULL; s->due = 0; }
 }
 static VkResult mid_make(Swap *s, u32 w, u32 h, VkFormat f) {
     Dev *d = s->d; VkImageCreateInfo i = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = f, .extent = { w, h, 1 }, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT };
@@ -1447,6 +1545,7 @@ static VkResult chain_make(Swap *s, u32 w, u32 h, int interval, bool linear) {
     s->cw = w; s->ch = h; s->cturn = c.currentTransform; s->cfmt = pick.format; s->cinterval = interval > 0; s->clinear = linear; s->stale = false;
     if (s->requested && (!motion || !fluid_make(s,s->img_n-c.minImageCount))) {
         fluid_destroy(s);
+        fluid_program_drop(s);
         fprintf(stderr,"Vigil FluidMotion 2× -> 1×: thiếu bộ nhớ, định dạng, ảnh hoặc luồng trình (format=%d)\n",s->cfmt);
     }
     return 0;
@@ -1504,17 +1603,24 @@ static VkResult present_driver(Swap *s, VkImage src, VkImageLayout layout, VkFor
             if ((r = mid_make(s, s->cw, s->ch, s->fallback_gamma))) { chain_drop(s, false); return r; }
         }
         // Luồng trình cần tiến được để trả ảnh cho acquire.
-        do {
-            r = d->vkAcquireNextImageKHR(d->h, s->chain, s->fm ? 5000000ull : ~0ull, f->got, VK_NULL_HANDLE, &at);
-            if (s->fm && (r == VK_TIMEOUT || r == VK_NOT_READY) && s->fm_stale)
-                r = VK_ERROR_OUT_OF_DATE_KHR;
-        } while (s->fm && (r == VK_TIMEOUT || r == VK_NOT_READY));
+        // An Android consumer can disappear while waiting for a free image.
+        // Bound that wait and check ownership only on timeout, not per frame.
+        const u64 acquire_ns = s->fm ? 5000000ull : gui_native_matches ? 33000000ull : ~0ull;
+        for (;;) {
+            r = d->vkAcquireNextImageKHR(d->h, s->chain, acquire_ns, f->got, VK_NULL_HANDLE, &at);
+            if (r != VK_TIMEOUT && r != VK_NOT_READY) break;
+            if (gui_native_matches && !gui_native_matches(s->window)) {
+                r = VK_ERROR_SURFACE_LOST_KHR;
+                break;
+            }
+            if (s->fm && s->fm_stale) { r = VK_ERROR_OUT_OF_DATE_KHR; break; }
+            if (!s->fm && !gui_native_matches) break;
+        }
         MARK("trinh: co anh man hinh", at, s->img_n);
         if (r == VK_SUBOPTIMAL_KHR) r = 0; // vkQueuePresentKHR cũng sẽ báo; xét một lần ở đó
         if (r != VK_ERROR_OUT_OF_DATE_KHR || turn_) break;
         s->stale = true;
     }
-    if (r == VK_ERROR_SURFACE_LOST_KHR) { chain_drop(s, true); return 0; } // lần trình sau mở lại
     if (r) return r;
 #ifdef __ANDROID__
     if(s->np && !s->np->disabled && s->np->measured[s->head%FRAMES])
@@ -1600,7 +1706,7 @@ static VkResult present_driver(Swap *s, VkImage src, VkImageLayout layout, VkFor
     if (requested && (!r || r == VK_SUBOPTIMAL_KHR)) atomic_fetch_add(&fluid_sent,1);
     if ((!r || r == VK_SUBOPTIMAL_KHR) && gui_native_picture) gui_native_picture(s->window, area);
     if (r == VK_ERROR_OUT_OF_DATE_KHR || (r == VK_SUBOPTIMAL_KHR && chain_moved(s))) s->stale = true;
-    if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) r = 0;
+    if (r == VK_SUBOPTIMAL_KHR) r = 0;
     if (!r && s->told) s->told(s->who); // vkAcquireNextImageKHR đã giữ nhịp
     return r;
 }
@@ -1661,6 +1767,7 @@ void swap_free(Swap *s) {
     while (s->threaded) pthread_cond_wait(&s->cv, &s->m);
     pthread_mutex_unlock(&s->m);
     chain_drop(s, true); if (s->native && gui_native_release) gui_native_release();
+    fluid_program_drop(s);
     cache_tick(d, true);
     for (int i = 0; i < FRAMES; i++) {
         Frame *f = &s->f[i];
@@ -1689,12 +1796,25 @@ u32 swap_present_image(Swap *s, VkImage src, VkImageLayout layout, VkFormat fmt,
     if (s->native) { // Android thu lại cửa sổ khi ứng dụng xuống nền, rồi đưa cửa sổ khác lúc quay lên
         void *w = gui_native_window ? gui_native_window(s->hwnd) : NULL;
         if (w != s->window) chain_drop(s, true);
+        if (gui_native_window && !w) { fp_leave(fp); return DXGI_STATUS_OCCLUDED; }
         if (!s->surface && !window_open(s)) { fp_leave(fp); return DXGI_STATUS_OCCLUDED; }
     }
     cache_tick(s->d, false);
     if (fl_on() || gpu_dem || atomic_load_explicit(&ram_stats, memory_order_relaxed) || opt_on(OPT_MEM_PREPARE)) time_close(s->d);
     frame_present();
     VkResult r = s->surface ? present_driver(s, src, layout, fmt, w, h, interval, (u32)ww, (u32)wh, sampled, samples) : present_copy(s, src, layout, fmt, w, h, interval);
+    // A withdrawn surface can fail at creation, acquisition or presentation.
+    // Preserve the device and let a newly attached surface rebuild the chain.
+    if (s->native && r == VK_ERROR_SURFACE_LOST_KHR) {
+        chain_drop(s, true);
+        fp_leave(fp);
+        return DXGI_STATUS_OCCLUDED;
+    }
+    if (s->native && r == VK_ERROR_OUT_OF_DATE_KHR) {
+        s->stale = true;
+        fp_leave(fp);
+        return DXGI_STATUS_OCCLUDED;
+    }
     fp_leave(fp);
     if (r) { vet_check(r, "present"); log_api("swap_present: %d", r); }
     return r == 0 ? D3D_OK : r == VK_ERROR_DEVICE_LOST ? DXGI_ERROR_DEVICE_REMOVED : r == VK_ERROR_OUT_OF_HOST_MEMORY || r == VK_ERROR_OUT_OF_DEVICE_MEMORY ? E_OUTOFMEMORY : DXGI_ERROR_INVALID_CALL;

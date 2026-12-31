@@ -185,7 +185,14 @@ W(user32, LogicalToPhysicalPointForPerMonitorDPI) { return U32W("IsWindow", arg(
 W(user32, PhysicalToLogicalPointForPerMonitorDPI) { return U32W("IsWindow", arg(c, 0)) ? 1 : BAD(1400); }
 W(user32, DisplayConfigSetDeviceInfo) { const u32 *p = P(u32, 0); return p && p[1] >= 20 ? 50 : 87; } // ERROR_NOT_SUPPORTED: màn hình của máy do hệ điều hành giữ
 W(user32, GetUpdatedClipboardFormats) { u32 *o = P(u32, 0), n = 0, f = 0; if (!P(u32, 2)) return BAD(87); const u32 had = (u32)U32W("CountClipboardFormats", 0); *P(u32, 2) = had; if (had > U32(1)) return BAD(122); if (!had) return 1; if (!U32W("OpenClipboard", 0)) return 1; while ((f = (u32)U32W("EnumClipboardFormats", f)) && n < U32(1)) o[n++] = f; U32W("CloseClipboard", 0); return 1; }
-W(user32, UpdateLayeredWindowIndirect) { const u8 *i = P(u8, 1); if (!i || *(const u32 *)(const void *)i != 72) return BAD(87); const u64 *q = (const u64 *)(const void *)i; return U32W("UpdateLayeredWindow", arg(c, 0), q[1], q[2], q[3], q[4], q[5], (u32)q[6], q[7], (u32)q[8]); }
+W(user32, UpdateLayeredWindowIndirect) {
+    // Win64 includes the final prcDirty pointer at offset 72. WOW expands
+    // the 40-byte input to the same 80-byte layout before dispatch.
+    const u64 *q = P(u64, 1);
+    if (!q || *(const u32 *)(const void *)q != 80) return BAD(87);
+    return U32W("UpdateLayeredWindow", arg(c, 0), q[1], q[2], q[3], q[4], q[5],
+                (u32)q[6], q[7], (u32)q[8]);
+}
 static u64 obj_info(Cpu *c) { return U32(1) == 1 && U32(3) >= 12 ? 1 : BAD(87); }
 W(user32, SetUserObjectInformationW) { return obj_info(c); }
 W(user32, SetUserObjectInformationA) { return obj_info(c); }

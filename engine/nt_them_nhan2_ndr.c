@@ -11,12 +11,49 @@ static bool bind_split(char *s, char *o[5]) { static char nil[1]; for (int i = 0
 AW(RpcStringBindingParse) { SARG(s, 0, 1600); char *o[5]; if (!s || !bind_split(s, o)) return 1700; for (int i = 0; i < 5; i++) if (P(u64, i + 1)) *P(u64, i + 1) = str_heap(o[i], w); return 0; }
 static const char *const protos[] = { "ncalrpc", "ncacn_np", "ncacn_ip_tcp", "ncadg_ip_udp", "ncacn_http" }; static int proto(const char *s) { for (int i = 0; i < 5; i++) if (!strcmp(protos[i], s)) return i; return -1; }
 static bool proto_shape(const char *s) { return !strncmp(s, "nca", 3); }
-typedef struct { u32 magic, authn, authz, level; Guid obj; char part[5][300]; bool server; } Bind; enum { B_MAGIC = 0x424E4431 };
+typedef struct { u32 magic, authn, authz, level, com_timeout; u64 call_timeout; Guid obj; char part[5][300]; bool server, dont_linger; } Bind; enum { B_MAGIC = 0x424E4431 };
 static Bind *bnd(u64 h) { Bind *b = (Bind *)h; return h && !(h & 7) && b->magic == B_MAGIC ? b : NULL; }
-AW(RpcBindingFromStringBinding) { SARG(s, 0, 1600); char *o[5]; if (!s || !bind_split(s, o)) return 1700; if (proto(o[1]) < 0) return proto_shape(o[1]) ? 1703 : 1704; Bind *b = calloc(1, sizeof *b); b->magic = B_MAGIC; for (int i = 0; i < 5; i++) snprintf(b->part[i], 300, "%s", o[i]); if (*o[0] && (u32)CALL("rpcrt4", "UuidFromStringA", (u64)o[0], (u64)&b->obj)) { free(b); return 1705; } *P(u64, 1) = (u64)b; return 0; } // PROTSEQ_NOT_SUPPORTED, INVALID_RPC_PROTSEQ, INVALID_STRING_UUID
-AW(RpcBindingToStringBinding) { Bind *b = bnd(arg(c, 0)); char t[1600]; if (!b) return 1702; int k = snprintf(t, sizeof t, "%s%s%s:%s", b->part[0], *b->part[0] ? "@" : "", b->part[1], b->part[2]); if (*b->part[3] || *b->part[4]) snprintf(t + k, sizeof t - (size_t)k, "[%s%s%s]", b->part[3], *b->part[4] ? "," : "", b->part[4]); *P(u64, 1) = str_heap(t, w); return 0; }
-F(RpcBindingFree) { Bind *b = P(u64, 0) ? bnd(*P(u64, 0)) : NULL; if (!b) return 1702; b->magic = 0; free(b); *P(u64, 0) = 0; return 0; } F(RpcBindingCopy) { Bind *b = bnd(arg(c, 0)), *n; if (!b) return 1702; n = malloc(sizeof *n); *n = *b; *P(u64, 1) = (u64)n; return 0; } F(RpcBindingReset) { Bind *b = bnd(arg(c, 0)); if (!b) return 1702; if (strcmp(b->part[1], "ncalrpc")) b->part[3][0] = 0; return 0; }
-F(RpcBindingInqObject) { Bind *b = bnd(arg(c, 0)); if (!b) return 1702; *P(Guid, 1) = b->obj; return 0; } F(RpcBindingSetObject) { Bind *b = bnd(arg(c, 0)); if (!b) return 1702; if (P(Guid, 1)) b->obj = *P(Guid, 1); else memset(&b->obj, 0, 16); return 0; } F(RpcBindingSetOption) { return bnd(arg(c, 0)) ? 0 : 1702; } F(RpcBindingServerFromClient) { *P(u64, 1) = 0; return 1725; }
+AW(RpcBindingFromStringBinding) { SARG(s, 0, 1600); char *o[5]; if (!s || !bind_split(s, o)) return 1700; if (proto(o[1]) < 0) return proto_shape(o[1]) ? 1703 : 1704; Bind *b = calloc(1, sizeof *b); if (!b) return 14; b->magic = B_MAGIC; b->com_timeout = 5; for (int i = 0; i < 5; i++) snprintf(b->part[i], 300, "%s", o[i]); if (*o[0] && (u32)CALL("rpcrt4", "UuidFromStringA", (u64)o[0], (u64)&b->obj)) { free(b); return 1705; } *P(u64, 1) = (u64)b; return 0; } // PROTSEQ_NOT_SUPPORTED, INVALID_RPC_PROTSEQ, INVALID_STRING_UUID
+AW(RpcBindingToStringBinding) {
+    Bind *b = bnd(arg(c, 0));
+    if (!b) return 1702;
+    // Serialize the current object, not the original string captured before SetObject.
+    const Guid *g = &b->obj;
+    const Guid nil = {0};
+    char id[38] = {0}, t[1600];
+    if (memcmp(g, &nil, sizeof nil)) {
+        snprintf(id, sizeof id, "%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x@",
+            g->a, g->b, g->c, g->d[0], g->d[1], g->d[2], g->d[3],
+            g->d[4], g->d[5], g->d[6], g->d[7]);
+    }
+    int k = snprintf(t, sizeof t, "%s%s:%s", id, b->part[1], b->part[2]);
+    if (*b->part[3] || *b->part[4])
+        snprintf(t + k, sizeof t - (size_t)k, "[%s%s%s]", b->part[3], *b->part[4] ? "," : "", b->part[4]);
+    *P(u64, 1) = str_heap(t, w);
+    return *P(u64, 1) ? 0 : 14;
+}
+F(RpcBindingFree) { Bind *b = P(u64, 0) ? bnd(*P(u64, 0)) : NULL; if (!b) return 1702; b->magic = 0; free(b); *P(u64, 0) = 0; return 0; } F(RpcBindingCopy) { Bind *b = bnd(arg(c, 0)), *n; if (!b) return 1702; n = malloc(sizeof *n); if (!n) return 14; *n = *b; *P(u64, 1) = (u64)n; return 0; } F(RpcBindingReset) { Bind *b = bnd(arg(c, 0)); if (!b) return 1702; b->part[3][0] = 0; return 0; }
+F(RpcBindingInqObject) { Bind *b = bnd(arg(c, 0)); if (!b) return 1702; *P(Guid, 1) = b->obj; return 0; } F(RpcBindingSetObject) { Bind *b = bnd(arg(c, 0)); if (!b) return 1702; if (P(Guid, 1)) b->obj = *P(Guid, 1); else memset(&b->obj, 0, 16); return 0; }
+// Per-binding metadata. BindingCopy snapshots these fields and Reset only drops the endpoint.
+F(RpcBindingSetOption) {
+    Bind *b = bnd(arg(c, 0));
+    if (!b) return 1702;
+    if (U32(1) >= 17) return 87;
+    if (U32(1) == 12) b->call_timeout = arg(c, 2); // RPC_C_OPT_CALL_TIMEOUT
+    else if (U32(1) == 13) b->dont_linger = arg(c, 2) != 0;
+    else return 1764;
+    return 0;
+}
+F(RpcBindingInqOption) {
+    Bind *b = bnd(arg(c, 0));
+    if (!b) return 1702;
+    if (U32(1) >= 17) return 87;
+    if (U32(1) != 12 && U32(1) != 13) return 1764; // RPC_S_CANNOT_SUPPORT
+    if (!P(u64, 2)) return 87;
+    *P(u64, 2) = U32(1) == 12 ? b->call_timeout : b->dont_linger ? 32 : 0;
+    return 0;
+}
+F(RpcBindingServerFromClient) { *P(u64, 1) = 0; return 1725; }
 static u64 set_auth(Cpu *c) { Bind *b = bnd(arg(c, 0)); if (!b) return 1702; if (U32(3) != 0 && U32(3) != 9 && U32(3) != 10 && U32(3) != 14 && U32(3) != 16 && U32(3) != ~0u) return 1747; b->level = U32(2); b->authn = U32(3); b->authz = U32(5); return 0; } F(RpcBindingSetAuthInfoA) { return set_auth(c); } F(RpcBindingSetAuthInfoW) { return set_auth(c); } F(RpcBindingSetAuthInfoExA) { return set_auth(c); } F(RpcBindingSetAuthInfoExW) { return set_auth(c); }
 static u64 inq_auth(Cpu *c) { Bind *b = bnd(arg(c, 0)); if (!b) return 1702; if (!b->level) return 1746; if (P(u64, 1)) *P(u64, 1) = 0; if (P(u32, 2)) *P(u32, 2) = b->level; if (P(u32, 3)) *P(u32, 3) = b->authn; if (P(u64, 4)) *P(u64, 4) = 0; if (P(u32, 5)) *P(u32, 5) = b->authz; return 0; } F(RpcBindingInqAuthInfoA) { return inq_auth(c); } F(RpcBindingInqAuthInfoW) { return inq_auth(c); } F(RpcBindingInqAuthInfoExA) { return inq_auth(c); } F(RpcBindingInqAuthInfoExW) { return inq_auth(c); }
 E2(RpcBindingInqAuthClient, 1746) E2(RpcBindingInqAuthClientEx, 1746) F(I_RpcBindingInqTransportType) { Bind *b = bnd(arg(c, 0)); if (!b) return 1702; *P(u32, 1) = b->part[1][3] == 'l' ? 4 : 1; return 0; } E1(I_RpcBindingInqLocalClientPID, 1725) F(RpcBindingVectorFree) { u64 *v = P(u64, 0) ? (u64 *)*P(u64, 0) : NULL; if (!v) return 87; for (u32 i = 0; i < *(u32 *)v; i++) { Bind *b = bnd(v[i + 1]); if (b) { b->magic = 0; free(b); } } proc_free(v); *P(u64, 0) = 0; return 0; }
@@ -24,11 +61,334 @@ E2(RpcBindingInqAuthClient, 1746) E2(RpcBindingInqAuthClientEx, 1746) F(I_RpcBin
 static struct { u64 spec, epv; } ifs[64]; static int if_n, ep_n, listening; static char eps[32][2][300]; static pthread_mutex_t rmu = PTHREAD_MUTEX_INITIALIZER;
 static u64 reg_if(Cpu *c) { if (!arg(c, 0)) return 87; pthread_mutex_lock(&rmu); int i = 0; while (i < if_n && ifs[i].spec != arg(c, 0)) i++; if (i == 64) { pthread_mutex_unlock(&rmu); return 14; } ifs[i].spec = arg(c, 0); ifs[i].epv = arg(c, 2); if (i == if_n) if_n++; pthread_mutex_unlock(&rmu); return 0; } F(RpcServerRegisterIf) { return reg_if(c); } F(RpcServerRegisterIfEx) { return reg_if(c); } F(RpcServerRegisterIf2) { return reg_if(c); } F(RpcServerRegisterIf3) { return reg_if(c); }
 static u64 unreg_if(Cpu *c) { u32 r = arg(c, 0) ? 1717 : 0; pthread_mutex_lock(&rmu); if (!arg(c, 0)) if_n = 0; for (int i = 0; i < if_n; i++) if (ifs[i].spec == arg(c, 0)) { ifs[i] = ifs[--if_n]; r = 0; break; } pthread_mutex_unlock(&rmu); return r; } F(RpcServerUnregisterIf) { return unreg_if(c); } F(RpcServerUnregisterIfEx) { return unreg_if(c); }
-static u64 use_ep(Cpu *c, bool w, bool ep) { char p[300], e[300] = ""; if (!str_in(arg(c, 0), w, p, 300)) return 1704; if (ep && str_in(arg(c, 2), w, e, 300) && !*e) return 1706; if (proto(p) < 0) return proto_shape(p) ? 1703 : 1704; pthread_mutex_lock(&rmu); for (int i = 0; ep && i < ep_n; i++) if (!strcmp(eps[i][0], p) && !strcmp(eps[i][1], e)) { pthread_mutex_unlock(&rmu); return 1740; } if (ep_n < 32) { strcpy(eps[ep_n][0], p); snprintf(eps[ep_n++][1], 300, "%s", e); } pthread_mutex_unlock(&rmu); return 0; } // DUPLICATE_ENDPOINT
+static u64 use_ep(Cpu *c, bool w, bool ep) { char p[300], e[300] = ""; if (!str_in(arg(c, 0), w, p, 300)) return 1704; if (ep && str_in(arg(c, 2), w, e, 300) && !*e) return 1706; if (proto(p) < 0) return proto_shape(p) ? 1703 : 1704; pthread_mutex_lock(&rmu); for (int i = 0; ep && i < ep_n; i++) if (!strcmp(eps[i][0], p) && !strcmp(eps[i][1], e)) { pthread_mutex_unlock(&rmu); return 1740; } if (ep_n == 32) { pthread_mutex_unlock(&rmu); return 14; } { strcpy(eps[ep_n][0], p); snprintf(eps[ep_n++][1], 300, "%s", e); } pthread_mutex_unlock(&rmu); return 0; } // DUPLICATE_ENDPOINT
 AW(RpcServerUseProtseqEp) { return use_ep(c, w, true); } AW(RpcServerUseProtseqEpEx) { return use_ep(c, w, true); } AW(RpcServerUseProtseq) { return use_ep(c, w, false); }
-F(RpcServerListen) { if (listening) return 1713; if (!ep_n) return 1720; listening = 1; if (!U32(2)) while (listening) K32("Sleep", 20); return 0; } F(RpcMgmtWaitServerListen) { if (!listening) return 1715; while (listening) K32("Sleep", 20); return 0; } F(RpcMgmtStopServerListening) { if (arg(c, 0)) return 1722; if (!listening) return 1715; listening = 0; return 0; } F(RpcMgmtIsServerListening) { return arg(c, 0) ? 1722 : listening ? 0 : 1715; }
-F(RpcServerInqBindings) { if (!ep_n) return 1718; u64 *v = proc_alloc(8 + 8ull * (u32)ep_n, true); *(u32 *)v = (u32)ep_n; for (int i = 0; i < ep_n; i++) { Bind *b = calloc(1, sizeof *b); b->magic = B_MAGIC; b->server = true; strcpy(b->part[1], eps[i][0]); strcpy(b->part[3], eps[i][1]); v[i + 1] = (u64)b; } *P(u64, 0) = (u64)v; return 0; } E2(RpcEpRegister, 1753) E2(RpcEpRegisterNoReplace, 1753) E1(RpcEpUnregister, 1753) F(RpcEpResolveBinding) { Bind *b = bnd(arg(c, 0)); return !b ? 1702 : *b->part[3] ? 0 : 1753; } // EPT_S_NOT_REGISTERED
-E2(RpcServerRegisterAuthInfo, 0) AW(RpcServerInqDefaultPrincName) { u16 t[260]; char s[300]; u32 n = 260; ADV("GetUserNameW", (u64)t, (u64)&n); w2a(t, -1, s, sizeof s); *P(u64, 1) = str_heap(s, w); return 0; } E1(RpcMgmtSetServerStackSize, 0) E1(RpcMgmtSetAuthorizationFn, 0) E1(RpcMgmtEnableIdleCleanup, 0) F(RpcMgmtSetComTimeout) { return !bnd(arg(c, 0)) ? 1702 : U32(1) > 10 ? 1709 : 0; } E1(RpcMgmtSetCancelTimeout, 0) E1(RpcMgmtEpEltInqBegin, 1753) E1(RpcMgmtInqIfIds, 1722) E1(RpcMgmtInqStats, 1722) E1(RpcMgmtStatsVectorFree, 0)
+static pthread_cond_t rpc_stopped=PTHREAD_COND_INITIALIZER;
+static u64 listen_generation;
+static u64 wait_listen(bool start,bool wait) {
+    u32 status=0;
+    pthread_mutex_lock(&rmu);
+    if (start && listening) status=1713;
+    else if (start && !ep_n) status=1720;
+    else if (!start && !listening) status=1715;
+    else {
+        if (start) listening=1;
+        u64 generation=listen_generation;
+        while (wait && listening && generation==listen_generation)
+            pthread_cond_wait(&rpc_stopped,&rmu);
+    }
+    pthread_mutex_unlock(&rmu);
+    return status;
+}
+F(RpcServerListen) { return wait_listen(true,!U32(2)); }
+F(RpcMgmtWaitServerListen) { return wait_listen(false,true); }
+F(RpcMgmtStopServerListening) {
+    if (arg(c,0)) return 1722;
+    pthread_mutex_lock(&rmu);
+    u32 status=listening?0:1715;
+    if (listening) {
+        listening=0;
+        listen_generation++;
+        pthread_cond_broadcast(&rpc_stopped);
+    }
+    pthread_mutex_unlock(&rmu);
+    return status;
+}
+F(RpcMgmtIsServerListening) { return arg(c,0)?1722:wait_listen(false,false); }
+F(RpcServerInqBindings) {
+    if (!arg(c,0)) return 87;
+    *P(u64,0)=0;
+    pthread_mutex_lock(&rmu);
+    int count=ep_n; // Các endpoint đã công bố không đổi.
+    pthread_mutex_unlock(&rmu);
+    if (!count) return 1718;
+    u64 *v=proc_alloc(8+8ull*(u32)count,true);
+    if (!v) return 14;
+    *(u32 *)v=(u32)count;
+    for (int i=0;i<count;i++) {
+        Bind *b=calloc(1,sizeof *b);
+        if (!b) {
+            while (i>0) free((void *)v[i--]);
+            proc_free(v);
+            return 14;
+        }
+        b->magic=B_MAGIC;
+        b->com_timeout=5;
+        b->server=true;
+        strcpy(b->part[1],eps[i][0]);
+        strcpy(b->part[3],eps[i][1]);
+        v[i+1]=(u64)b;
+    }
+    *P(u64,0)=(u64)v;
+    return 0;
+}
+// Session-scoped endpoint metadata only. No pointers cross process boundaries.
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/mman.h>
+typedef struct { u8 id[20]; Guid object; char ep[300], annotation[256]; u32 pid; u64 inode; } LocalEndpoint;
+typedef struct { u32 count; LocalEndpoint entries[128]; } EpTable;
+extern const char *vg_rpc_session(void);
+static EpTable *ep_table;
+static int ep_fd=-1;
+#define local_eps (ep_table->entries)
+#define local_ep_count (ep_table->count)
+static u64 ep_inode(u32 pid) {
+    char path[64]; struct stat st;
+    snprintf(path,sizeof path,"/proc/%u",pid);
+    return stat(path,&st) ? 0 : (u64)st.st_ino;
+}
+static bool ep_lock(void) {
+    pthread_mutex_lock(&rmu);
+    if (ep_fd<0) {
+        const char *dir=vg_rpc_session();
+        if (!dir) goto fail;
+        int d=open(dir,O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
+        struct stat st;
+        if (d<0) goto fail;
+        int fd=-1;
+        if (!fstat(d,&st) && st.st_uid==getuid() && !(st.st_mode&0022))
+            fd=openat(d,"rpc-local-v3",O_CREAT|O_RDWR|O_CLOEXEC|O_NOFOLLOW,0600);
+        close(d);
+        if (fd<0) goto fail;
+        if (fstat(fd,&st) || st.st_uid!=getuid() || !S_ISREG(st.st_mode) ||
+            st.st_nlink!=1 || (st.st_size && st.st_size!=(off_t)sizeof(EpTable)) ||
+            ftruncate(fd,sizeof(EpTable))) { close(fd); goto fail; }
+        void *mem=mmap(NULL,sizeof(EpTable),PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);
+        if (mem==MAP_FAILED) {close(fd);goto fail;}
+        ep_table=mem;ep_fd=fd;
+    }
+    if (flock(ep_fd,LOCK_EX)) goto fail;
+    if (local_ep_count>128) local_ep_count=0;
+    for (u32 i=0;i<local_ep_count;) {
+        LocalEndpoint *e=local_eps+i;
+        if (!e->inode || !memchr(e->ep,0,sizeof e->ep) || !memchr(e->annotation,0,sizeof e->annotation) || ep_inode(e->pid)!=e->inode)
+            *e=local_eps[--local_ep_count];
+        else i++;
+    }
+    return true;
+fail:
+    pthread_mutex_unlock(&rmu);
+    return false;
+}
+static void ep_unlock(void) {
+    if (ep_fd>=0) flock(ep_fd,LOCK_UN);
+    pthread_mutex_unlock(&rmu);
+}
+static u64 local_ep_update(Cpu *c, bool replace, bool remove, bool wide) {
+    char annotation[256]={0};
+    if (!remove) str_in(arg(c,3),wide,annotation,sizeof annotation);
+    annotation[sizeof annotation-1]=0;
+    const u8 *spec=P(u8,0);
+    const u64 *vec=P(u64,1);
+    if (!spec || !vec) return 87;
+    // x64 UUID_VECTOR has aligned pointers. Collapse duplicates before locking.
+    Guid objects[128]={0};
+    const u64 *obj=P(u64,2);
+    u32 count=obj ? 0 : 1;
+    if (obj) {
+        u32 total=*(const u32 *)obj;
+        if (!total || total>128) return 1764;
+        for (u32 i=0;i<total;i++) {
+            const Guid *g=(const Guid *)obj[i+1];
+            if (!g) return 1764;
+            u32 j=0;
+            while (j<count && memcmp(objects+j,g,sizeof(Guid))) j++;
+            if (j==count) objects[count++]=*g;
+        }
+    }
+    u32 n=*(const u32 *)vec;
+    if (!n || n>32) return 87;
+    Bind *bindings[32];
+    for (u32 i=0;i<n;i++) {
+        Bind *b=bnd(vec[i+1]);
+        if (!b) return 1702;
+        if (strcmp(b->part[1],"ncalrpc") || *b->part[2] || !*b->part[3]) return 1753;
+        bindings[i]=b;
+    }
+    u32 status=0, pid=(u32)getpid();
+    u64 inode=ep_inode(pid);
+    if (!inode || !ep_lock()) return 1722;
+    bool drop[128]={0}, unique[32];
+    u32 retained=local_ep_count, adding=0;
+    for (u32 i=0;i<n;i++) {
+        unique[i]=true;
+        for (u32 j=0;j<i;j++) if (!strcmp(bindings[i]->part[3],bindings[j]->part[3])) unique[i]=false;
+        if (unique[i]) adding+=count;
+    }
+    for (u32 k=0;k<local_ep_count;k++) {
+        LocalEndpoint *e=local_eps+k;
+        if (memcmp(e->id,spec+4,20)) continue;
+        u32 j=0;
+        while (j<count && memcmp(objects+j,&e->object,sizeof(Guid))) j++;
+        if (j==count) continue;
+        drop[k]=replace;
+        for (u32 i=0;i<n;i++) if (!strcmp(e->ep,bindings[i]->part[3])) drop[k]=true;
+        if (drop[k]) retained--;
+    }
+    if (!remove && retained+adding>128) status=14;
+    else if (remove && retained==local_ep_count) status=1752;
+    else {
+        u32 dst=0;
+        for (u32 k=0;k<local_ep_count;k++) if (!drop[k]) {
+            if (dst!=k) local_eps[dst]=local_eps[k];
+            dst++;
+        }
+        if (!remove) for (u32 i=0;i<n;i++) if (unique[i]) for (u32 j=0;j<count;j++) {
+            LocalEndpoint *e=&local_eps[dst++];
+            memcpy(e->id,spec+4,20);
+            e->object=objects[j];
+            e->pid=pid; e->inode=inode;
+            strcpy(e->ep,bindings[i]->part[3]);
+            strcpy(e->annotation,annotation);
+        }
+        local_ep_count=dst;
+    }
+    ep_unlock();
+    return status;
+}
+AW(RpcEpRegister) { return local_ep_update(c,true,false,w); }
+AW(RpcEpRegisterNoReplace) { return local_ep_update(c,false,false,w); }
+F(RpcEpUnregister) { return local_ep_update(c,false,true,false); }
+// Local endpoint map snapshots. No file lock across client calls, and no
+// pointers are copied into the session file or accepted from foreign queries.
+typedef struct EpQuery {
+    struct EpQuery *next;
+    u32 index, count;
+    LocalEndpoint entries[];
+} EpQuery;
+static EpQuery *queries;
+static bool ep_matches(const u8 *id,const u8 *requested,u32 option) {
+    if (memcmp(id,requested,16)) return false;
+    u16 ver[2], want[2];
+    memcpy(ver,id+16,4);
+    memcpy(want,requested+16,4);
+    switch (option) {
+    case 1: return true;
+    case 2: return ver[0]==want[0] && ver[1]>=want[1];
+    case 3: return ver[0]==want[0] && ver[1]==want[1];
+    case 4: return ver[0]==want[0];
+    case 5: return ver[0]<want[0] || (ver[0]==want[0] && ver[1]<=want[1]);
+    default: return false;
+    }
+}
+F(RpcMgmtEpEltInqBegin) {
+    u32 type=U32(1), option=U32(3);
+    const u8 *id=P(u8,2);
+    const Guid *object=P(Guid,4);
+    u64 *out=P(u64,5);
+    if (!out) return 87;
+    *out=0;
+    if (arg(c,0)) {
+        Bind *b=bnd(arg(c,0));
+        if (!b) return 1702;
+        if (strcmp(b->part[1],"ncalrpc") || *b->part[2]) return 1722;
+    }
+    if (type>3 || ((type&1) && !id) || ((type&2) && !object)) return 87;
+    if ((type&1) && (option<1 || option>5)) return 1756;
+    if (!ep_lock()) return 1722;
+    EpQuery *q=calloc(1,sizeof *q+local_ep_count*sizeof(LocalEndpoint));
+    if (!q) {ep_unlock();return 14;}
+    for (u32 i=0;i<local_ep_count;i++) {
+        LocalEndpoint *e=local_eps+i;
+        if ((type&1) && !ep_matches(e->id,id,option)) continue;
+        if ((type&2) && memcmp(object,&e->object,sizeof(Guid))) continue;
+        q->entries[q->count++]=*e;
+    }
+    q->next=queries;
+    queries=q;
+    ep_unlock();
+    *out=(u64)q;
+    return 0;
+}
+AW(RpcMgmtEpEltInqNext) {
+    if (!arg(c,1)) return 87;
+    pthread_mutex_lock(&rmu);
+    EpQuery *q=queries;
+    while (q && (u64)q!=arg(c,0)) q=q->next;
+    if (!q || q->index==q->count) {
+        pthread_mutex_unlock(&rmu);
+        return q ? 1772 : 87;
+    }
+    LocalEndpoint entry=q->entries[q->index++];
+    pthread_mutex_unlock(&rmu);
+    Bind *b=NULL;
+    if (arg(c,2)) {
+        b=calloc(1,sizeof *b);
+        if (!b) return 14;
+        b->magic=B_MAGIC;
+        b->com_timeout=5;
+        strcpy(b->part[1],"ncalrpc");
+        strcpy(b->part[3],entry.ep);
+    }
+    if (arg(c,4)) {
+        u64 annotation=str_heap(entry.annotation,w);
+        if (!annotation) {free(b);return 14;}
+        *P(u64,4)=annotation;
+    }
+    memcpy(P(u8,1),entry.id,20);
+    if (b) *P(u64,2)=(u64)b;
+    if (arg(c,3)) *P(Guid,3)=entry.object;
+    return 0;
+}
+F(RpcMgmtEpEltInqDone) {
+    u64 *handle=P(u64,0);
+    if (!handle) return 87;
+    pthread_mutex_lock(&rmu);
+    EpQuery **link=&queries;
+    while (*link && (u64)*link!=*handle) link=&(*link)->next;
+    EpQuery *q=*link;
+    if(q) *link=q->next;
+    pthread_mutex_unlock(&rmu);
+    if (!q) return 87;
+    *handle=0;
+    free(q);
+    return 0;
+}
+F(RpcEpResolveBinding) {
+    Bind *b=bnd(arg(c,0));
+    if (!b) return 1702;
+    if (*b->part[3]) return 0;
+    Guid nil={0};
+    if (!arg(c,1) || strcmp(b->part[1],"ncalrpc") || *b->part[2]) return 1753;
+    u32 status=1753;
+    const u8 *id=P(u8,1)+4;
+    u16 requested;
+    memcpy(&requested,id+18,sizeof requested);
+    if (!ep_lock()) return 1722;
+    // Prefer an explicit object mapping. A nil object registration is a fallback.
+    for (int pass=0;pass<2 && status;pass++) {
+        if (pass && !memcmp(&b->obj,&nil,sizeof nil)) break;
+        const Guid *target=pass ? &nil : &b->obj;
+        for (u32 k=0;k<local_ep_count;k++) {
+            const LocalEndpoint *e=local_eps+k;
+            u16 minor;
+            memcpy(&minor,e->id+18,sizeof minor);
+            if (memcmp(e->id,id,18) || minor<requested || memcmp(&e->object,target,sizeof nil)) continue;
+            strcpy(b->part[3],e->ep);
+            status=0;
+            break;
+        }
+    }
+    ep_unlock();
+    return status;
+}
+E2(RpcServerRegisterAuthInfo, 0) AW(RpcServerInqDefaultPrincName) { u16 t[260]; char s[300]; u32 n = 260; ADV("GetUserNameW", (u64)t, (u64)&n); w2a(t, -1, s, sizeof s); *P(u64, 1) = str_heap(s, w); return 0; } E1(RpcMgmtSetServerStackSize, 0) E1(RpcMgmtSetAuthorizationFn, 0) E1(RpcMgmtEnableIdleCleanup, 0)
+F(RpcMgmtSetComTimeout) {
+    Bind *b = bnd(arg(c, 0));
+    if (!b) return 1702;
+    if (U32(1) > 10) return 1709;
+    b->com_timeout = U32(1);
+    return 0;
+}
+F(RpcMgmtInqComTimeout) {
+    Bind *b = bnd(arg(c, 0));
+    if (!b) return 1702;
+    if (!P(u32, 1)) return 87;
+    *P(u32, 1) = b->com_timeout;
+    return 0;
+}
+E1(RpcMgmtSetCancelTimeout, 0) E1(RpcMgmtInqIfIds, 1722) E1(RpcMgmtInqStats, 1722) E1(RpcMgmtStatsVectorFree, 0)
 AW(RpcNetworkIsProtseqValid) { SARG(s, 0, 100); return !s || !proto_shape(s) ? 1704 : proto(s) < 0 ? 1703 : 0; } AW(RpcNetworkInqProtseqs) { u64 *v = proc_alloc(8 + 5 * 8, true); *(u32 *)v = 5; for (int i = 0; i < 5; i++) v[i + 1] = str_heap(protos[i], w); *P(u64, 0) = (u64)v; return 0; } static u64 pv_free(Cpu *c) { u64 *v = P(u64, 0) ? (u64 *)*P(u64, 0) : NULL; if (v) { for (u32 i = 0; i < *(u32 *)v; i++) proc_free((void *)v[i + 1]); proc_free(v); *P(u64, 0) = 0; } return 0; } F(RpcProtseqVectorFreeA) { return pv_free(c); } F(RpcProtseqVectorFreeW) { return pv_free(c); }
 F(RpcObjectSetType) { return 0; } F(RpcIfInqId) { memcpy(P(void, 1), P(u8, 0) + 4, 20); return 0; } E1(RpcImpersonateClient, 1725) E1(RpcRevertToSelf, 1725) E1(RpcRevertToSelfEx, 1725) E1(I_RpcGetCurrentCallHandle, 0) E1(RpcCancelThread, 5) E1(RpcCancelThreadEx, 5) E1(RpcSsDontSerializeContext, 0) F(RpcSsDestroyClientContext) { if (P(u64, 0)) *P(u64, 0) = 0; return 0; } F(RpcSmDestroyClientContext) { if (P(u64, 0)) *P(u64, 0) = 0; return 0; }
 AW(DceErrorInqText) { char t[256]; u32 n = (u32)K32("FormatMessageA", 0x1200, 0, U32(0), 0, (u64)t, 256, 0); if (!n) snprintf(t, sizeof t, "Unknown error"); str_put(arg(c, 1), 256, t, w); return n ? 0 : 87; } F(I_UuidCreate) { return CALL("rpcrt4", "UuidCreate", arg(c, 0)); }
@@ -127,7 +487,7 @@ static const Api api_n2_ndr[] = {
     { "rpcrt4", "RpcBindingFromStringBindingW", f_RpcBindingFromStringBindingW, NULL }, { "rpcrt4", "RpcBindingToStringBindingA", f_RpcBindingToStringBindingA, NULL },
     { "rpcrt4", "RpcBindingToStringBindingW", f_RpcBindingToStringBindingW, NULL }, { "rpcrt4", "RpcBindingFree", f_RpcBindingFree, NULL }, { "rpcrt4", "RpcBindingCopy", f_RpcBindingCopy, NULL },
     { "rpcrt4", "RpcBindingReset", f_RpcBindingReset, NULL }, { "rpcrt4", "RpcBindingInqObject", f_RpcBindingInqObject, NULL }, { "rpcrt4", "RpcBindingSetObject", f_RpcBindingSetObject, NULL },
-    { "rpcrt4", "RpcBindingSetOption", f_RpcBindingSetOption, NULL }, { "rpcrt4", "RpcBindingServerFromClient", f_RpcBindingServerFromClient, NULL }, { "rpcrt4", "RpcBindingSetAuthInfoA", f_RpcBindingSetAuthInfoA, NULL },
+    { "rpcrt4", "RpcBindingInqOption", f_RpcBindingInqOption, NULL }, { "rpcrt4", "RpcBindingSetOption", f_RpcBindingSetOption, NULL }, { "rpcrt4", "RpcBindingServerFromClient", f_RpcBindingServerFromClient, NULL }, { "rpcrt4", "RpcBindingSetAuthInfoA", f_RpcBindingSetAuthInfoA, NULL },
     { "rpcrt4", "RpcBindingSetAuthInfoW", f_RpcBindingSetAuthInfoW, NULL }, { "rpcrt4", "RpcBindingSetAuthInfoExA", f_RpcBindingSetAuthInfoExA, NULL }, { "rpcrt4", "RpcBindingSetAuthInfoExW", f_RpcBindingSetAuthInfoExW, NULL },
     { "rpcrt4", "RpcBindingInqAuthInfoA", f_RpcBindingInqAuthInfoA, NULL }, { "rpcrt4", "RpcBindingInqAuthInfoW", f_RpcBindingInqAuthInfoW, NULL }, { "rpcrt4", "RpcBindingInqAuthInfoExA", f_RpcBindingInqAuthInfoExA, NULL },
     { "rpcrt4", "RpcBindingInqAuthInfoExW", f_RpcBindingInqAuthInfoExW, NULL }, { "rpcrt4", "RpcBindingInqAuthClientA", f_RpcBindingInqAuthClientA, NULL },
@@ -144,8 +504,12 @@ static const Api api_n2_ndr[] = {
     { "rpcrt4", "RpcEpUnregister", f_RpcEpUnregister, NULL }, { "rpcrt4", "RpcEpResolveBinding", f_RpcEpResolveBinding, NULL }, { "rpcrt4", "RpcServerRegisterAuthInfoA", f_RpcServerRegisterAuthInfoA, NULL },
     { "rpcrt4", "RpcServerRegisterAuthInfoW", f_RpcServerRegisterAuthInfoW, NULL }, { "rpcrt4", "RpcServerInqDefaultPrincNameA", f_RpcServerInqDefaultPrincNameA, NULL },
     { "rpcrt4", "RpcServerInqDefaultPrincNameW", f_RpcServerInqDefaultPrincNameW, NULL }, { "rpcrt4", "RpcMgmtSetServerStackSize", f_RpcMgmtSetServerStackSize, NULL },
-    { "rpcrt4", "RpcMgmtSetAuthorizationFn", f_RpcMgmtSetAuthorizationFn, NULL }, { "rpcrt4", "RpcMgmtEnableIdleCleanup", f_RpcMgmtEnableIdleCleanup, NULL }, { "rpcrt4", "RpcMgmtSetComTimeout", f_RpcMgmtSetComTimeout, NULL },
-    { "rpcrt4", "RpcMgmtSetCancelTimeout", f_RpcMgmtSetCancelTimeout, NULL }, { "rpcrt4", "RpcMgmtEpEltInqBegin", f_RpcMgmtEpEltInqBegin, NULL }, { "rpcrt4", "RpcMgmtInqIfIds", f_RpcMgmtInqIfIds, NULL },
+    { "rpcrt4", "RpcMgmtSetAuthorizationFn", f_RpcMgmtSetAuthorizationFn, NULL }, { "rpcrt4", "RpcMgmtEnableIdleCleanup", f_RpcMgmtEnableIdleCleanup, NULL }, { "rpcrt4", "RpcMgmtInqComTimeout", f_RpcMgmtInqComTimeout, NULL }, { "rpcrt4", "RpcMgmtSetComTimeout", f_RpcMgmtSetComTimeout, NULL },
+    { "rpcrt4", "RpcMgmtSetCancelTimeout", f_RpcMgmtSetCancelTimeout, NULL }, { "rpcrt4", "RpcMgmtEpEltInqBegin", f_RpcMgmtEpEltInqBegin, NULL },
+    { "rpcrt4", "RpcMgmtEpEltInqNextA", f_RpcMgmtEpEltInqNextA, NULL },
+    { "rpcrt4", "RpcMgmtEpEltInqNextW", f_RpcMgmtEpEltInqNextW, NULL },
+    { "rpcrt4", "RpcMgmtEpEltInqDone", f_RpcMgmtEpEltInqDone, NULL },
+ { "rpcrt4", "RpcMgmtInqIfIds", f_RpcMgmtInqIfIds, NULL },
     { "rpcrt4", "RpcMgmtInqStats", f_RpcMgmtInqStats, NULL }, { "rpcrt4", "RpcMgmtStatsVectorFree", f_RpcMgmtStatsVectorFree, NULL }, { "rpcrt4", "RpcNetworkIsProtseqValidA", f_RpcNetworkIsProtseqValidA, NULL },
     { "rpcrt4", "RpcNetworkIsProtseqValidW", f_RpcNetworkIsProtseqValidW, NULL }, { "rpcrt4", "RpcNetworkInqProtseqsA", f_RpcNetworkInqProtseqsA, NULL }, { "rpcrt4", "RpcNetworkInqProtseqsW", f_RpcNetworkInqProtseqsW, NULL },
     { "rpcrt4", "RpcProtseqVectorFreeA", f_RpcProtseqVectorFreeA, NULL }, { "rpcrt4", "RpcProtseqVectorFreeW", f_RpcProtseqVectorFreeW, NULL }, { "rpcrt4", "RpcObjectSetType", f_RpcObjectSetType, NULL },

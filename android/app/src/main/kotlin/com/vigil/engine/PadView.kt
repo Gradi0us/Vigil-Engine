@@ -106,6 +106,9 @@ class PadView(c: Context, private val free: Mouse) : View(c) {
     fun drop() { releaseAll(); invalidate() }
 
     override fun onTouchEvent(e: MotionEvent): Boolean {
+        // Let ScreenView behind this overlay receive actual mouse clicks.
+        if (e.isFromSource(android.view.InputDevice.SOURCE_MOUSE) ||
+            e.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE) return false
         val i = e.actionIndex; val id = e.getPointerId(i)
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {

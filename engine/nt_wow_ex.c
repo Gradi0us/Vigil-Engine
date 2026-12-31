@@ -10,10 +10,10 @@
 #define PTR(T, v) ((T *)(u64)(v))
 #define S(n) bool wow_e_##n(Cpu *c, u32 *a, u64 *out); bool wow_e_##n(__attribute__((unused)) Cpu *c, __attribute__((unused)) u32 *a, __attribute__((unused)) u64 *out)
 #define RET(v) do { *out = (u64)(v); return true; } while (0)
-const char *native_info(u32 k, void **fn);
+const char *wow_native_info(u32 k, void **fn);
 static u64 engine(Cpu *c, const char *dll, const char *name, int n, const u64 *v) { u64 at = api_address(dll, name); if (!at) die("chưa có hàm %s.%s (lớp 32 bit cần)", dll, name); return wow_engine_at(c, at, n, v); }
 // Địa chỉ hàm của engine (cửa API 64 bit) thành cửa API mà mã 32 bit gọi được
-static u32 code32(const char *dll, u64 at) { u32 k; void *fn; const char *n = at && wow_is_stub(at, &k) ? native_info(k, &fn) : NULL; const char *dot = n ? strrchr(n, '.') : NULL; return n ? wow_stub_named(dll, dot ? dot + 1 : n, at) : 0; }
+static u32 code32(const char *dll, u64 at) { u32 k; void *fn; const char *n = at && wow_is_stub(at, &k) ? wow_native_info(k, &fn) : NULL; const char *dot = n ? strrchr(n, '.') : NULL; return n ? wow_stub_named(dll, dot ? dot + 1 : n, at) : 0; }
 
 // ======== SAFEARRAY ========
 // Bố cục của i386: 24 byte đầu, chương trình đọc thẳng nên phải đúng. Trước nó 16 byte: IID, hoặc kiểu phần tử ở 4 byte cuối

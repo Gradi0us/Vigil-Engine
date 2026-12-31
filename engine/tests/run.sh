@@ -57,6 +57,8 @@ for test in npu_filters_host npu_present; do
 done
 gcc -std=gnu11 -O2 -Wall -Wextra -I. -I../core -ffunction-sections -Wl,--gc-sections tests/nhom_thu.c toi_uu.c -pthread -lm -o "$T/nhom_thu" &&
     VIGIL_OPT="" "$T/nhom_thu" && ok nhom_thu || no nhom_thu
+gcc -std=gnu11 -O2 -Wall -Wextra tests/vk_guest_memory.c -pthread -o "$T/vk_guest_memory" &&
+    "$T/vk_guest_memory" && ok vk_guest_memory || no vk_guest_memory
 gcc -std=gnu11 -O2 -Wall -Wextra -I. -I../core tests/vai_thu.c toi_uu.c ../core/nhip.c -pthread -lm -o "$T/vai_thu" &&
     "$T/vai_thu" && ok vai_thu || no vai_thu
 gcc -std=gnu11 -O2 -Wall -Wextra tests/npu_thu.c -pthread -lm -o "$T/npu_thu" && timeout 15 "$T/npu_thu" && ok npu_thu || no npu_thu
@@ -66,6 +68,8 @@ gcc -std=gnu11 -O2 -Wall -Wextra -I. -I../core tests/snd_clock.c bo_nho.c toi_uu
     "$T/snd_clock" > "$T/snd_clock.txt" &&
     VIGIL_OPT=mem.dong=1 "$T/snd_clock" > "$T/snd_dynamic.txt" && ok snd_clock || no snd_clock
 gcc -std=gnu11 -O2 -Wall -Wextra -o "$T/arm_caps" tests/arm_caps.c && "$T/arm_caps" && ok "tắt từng tính năng ARM" || no arm_caps
+gcc -std=gnu11 -O2 -Wall -Wextra -I. -I../core tests/jit_index.c -o "$T/jit_index" &&
+    "$T/jit_index" && ok "JIT cache index" || no jit_index
 gcc -std=gnu11 -O2 -Wall -Wextra -o "$T/vai_thu" tests/vai_thu.c toi_uu.c ../core/nhip.c -lm -lpthread 2> "$T/vai_thu.dung" && "$T/vai_thu" > /dev/null 2>&1 && ok "vai_thu: chọn nhân theo sức" || no "vai_thu"
 gcc -std=gnu11 -O2 -I. -I../core -o "$T/ram_thu" tests/ram_thu.c bo_nho.c dieu_phoi.c toi_uu.c ../core/nhip.c -lm -lpthread && "$T/ram_thu" cao > "$T/cao.txt" 2>&1 && ok "$(tail -1 "$T/cao.txt")" || no "mức cao"
 gcc -std=gnu11 -O2 -Wall -Wextra -I. -I../core tests/ram_dong.c dieu_phoi.c toi_uu.c ../core/nhip.c -lm -lpthread -o "$T/ram_dong" &&
@@ -170,6 +174,16 @@ fi
 # Hai khách dùng chung ổ C riêng của từng máy chạy, không làm bẩn bài khác.
 if coi exe || coi w32; then
     if command -v i686-w64-mingw32-gcc >/dev/null; then
+        if i686-w64-mingw32-gcc -std=gnu11 -O2 -Wall -Wextra -DPROBE32 tests/r18.c -o "$T/r18-32.exe"; then
+            for k in x64 arm64; do
+                [ "$k" = x64 ] && R=$X || R=$A
+                err32="$(cd "$T" && pwd)/r18-32.$k.tsv"
+                rm -f "$err32"
+                VIGIL_LOI="$err32" VIGIL_OPT=so.loi=1 timeout 30 $R "$T/r18-32.exe" &&
+                    awk -F '\t' 'tolower($1)=="kernel32.dll!vigilabsentr18" && $2==127 && $3==2 {n++} END {exit n!=1}' "$err32" &&
+                    ok "R18 sổ WOW64 $k" || no "R18 sổ WOW64 $k"
+            done
+        else no "dựng R18 WOW64"; fi
         if i686-w64-mingw32-gcc -std=gnu11 -O2 -Wall -Wextra guest/wow_fs.c -ladvapi32 -o "$T/wow_fs32.exe" &&
            ${WCC:-x86_64-w64-mingw32-gcc} -std=gnu11 -O2 -Wall -Wextra guest/wow_fs.c -ladvapi32 -o "$T/wow_fs64.exe" &&
            printf '%s\n' '__declspec(dllexport) int probe(void) { return 32; }' |
@@ -212,6 +226,18 @@ else no "danhdau tạo bảng PE"; fi
 gcc -std=gnu11 -O2 -Wall -Wextra tests/msi_read.c nt_msi_goi.c -o "$T/msi_read" &&
     timeout 2 "$T/msi_read" && ok msi_read || no msi_read
 echo "== EXE tự kiểm"
+if x86_64-w64-mingw32-gcc -std=gnu11 -O2 -Wall -Wextra -static tests/r18.c -o "$T/r18.exe" -ladvapi32; then
+    for k in x64 arm64; do
+        [ "$k" = x64 ] && R=$X || R=$A
+        sandbox=$(mktemp -d "$VIGIL_ROOT-r18-$k.XXXXXX") || { no "R18 mktemp"; continue; }
+        VIGIL_ROOT="$sandbox" timeout 30 $R "$T/r18.exe" seed &&
+        VIGIL_ROOT="$sandbox" VIGIL_EP=reg-unplug,copy-unplug timeout 30 $R "$T/r18.exe" unplug &&
+        VIGIL_ROOT="$sandbox" VIGIL_EP=reg-ro,copy-ro timeout 30 $R "$T/r18.exe" ro &&
+        VIGIL_ROOT="$sandbox" timeout 30 $R "$T/r18.exe" verify &&
+        [ -z "$(find "$sandbox" -name '.vigil-*' -print -quit)" ] &&
+        ok "R18 giữ dữ liệu $k" || no "R18 giữ dữ liệu $k ($sandbox)"
+    done
+else no "dựng R18"; fi
 # Đổi tên một hàm nhập để chương trình dừng khi gọi cửa thiếu.
 python3 - "$G/thieu.exe" "$T/absent.exe" <<'PY' || no "tạo EXE thiếu hàm"
 from pathlib import Path
@@ -237,11 +263,26 @@ for k in x64 arm64; do
             $1 == "IOCTL" && $2 == "0x12345678" && $5+0 == 1 {e++}
             END {exit (bad || NR != 5 || !(a && b && c && d && e))}' "$book" &&
         ok "sổ đúng 5 dòng $k" || no "sổ đúng 5 dòng $k"
+    errors="$book.errors"
+    rm -f "$errors"
+    VIGIL_LOI="$errors" VIGIL_OPT=so.loi=0 timeout 30 $R "$G/thieu.exe" &&
+        [ ! -e "$errors" ] &&
+        VIGIL_LOI="$errors" VIGIL_OPT=so.loi=1 timeout 30 $R "$G/thieu.exe" &&
+        awk -F '\t' '
+            NF != 3 || seen[$1,$2]++ {bad=1}
+            $1 == "kernel32.dll!VigilAbsentA5" && $2 == 127 && $3 == 2 {a++}
+            $1 == "kernel32.dll!GetProcAddress" && $2 == 127 && $3 == 2 {b++}
+            $1 == "kernel32.dll!DeviceIoControl" && $2 == 1 && $3 == 1 {c++}
+            $1 == "ole32.dll!CoCreateInstance" && $2 == 2147746132 {d++}
+            END {exit (bad || !(a && b && c && d))}' "$errors" &&
+        ok "R18 sổ lỗi $k" || no "R18 sổ lỗi $k"
     crash="$book.crash"
     rm -f "$crash"
-    VIGIL_THIEU="$crash" VIGIL_OPT=so.thieu=1 timeout 30 $R "$T/absent.exe" 2>"$T/absent.$k.err"
+    rm -f "$crash.errors"
+    VIGIL_LOI="$crash.errors" VIGIL_THIEU="$crash" VIGIL_OPT='so.thieu=1;so.loi=1' timeout 30 $R "$T/absent.exe" 2>"$T/absent.$k.err"
     status=$?
     [ "$status" -ne 0 ] && [ "$status" -ne 124 ] &&
+        awk -F '\t' 'tolower($1) == "ole32.dll!xofreeunusedlibraries" && $2 == 127 && $3 == 1 {n++} END {exit n != 1}' "$crash.errors" &&
         awk -F '\t' '$1 == "import" && tolower($2) == "ole32.dll!xofreeunusedlibraries" && $3 == "absent.exe" {a++}
                      $1 == "IID" {b++} END {exit !(a == 1 && b == 1)}' "$crash" &&
         ok "giữ sổ khi gọi hàm nhập thiếu $k" || no "giữ sổ khi gọi hàm nhập thiếu $k"
@@ -266,6 +307,12 @@ TZ=UTC-7 self maywin81 81
 self maywin10 10
 for k in x64 arm64; do
     [ "$k" = x64 ] && R=$X || R=$A
+    timeout 30 $R "$G/that.exe" r18 > "$T/r18.$k.raw" &&
+        tr -d '\r' < "$T/r18.$k.raw" > "$T/r18.$k.txt" &&
+        awk '/^r18\./ {n++} /^r18.query.denied = 5 / {a++} /^r18.enum.denied = 5 / {b++}
+             /^r18.query.missing = 2 / {c++} /^r18.file.missing = 0 \| 2$/ {d++}
+             /^r18.read.invalid = 0 \| 6$/ {e++} END {exit !(n==8 && a && b && c && d && e)}' "$T/r18.$k.txt" &&
+        ok "R18 chỉ đọc $k" || no "R18 chỉ đọc $k"
     VIGIL_DLL='msvcp140=tat;d3d9=tat' timeout 120 $R "$G/maywin.exe" off &&
         ok "maywin off $k" || no "maywin off $k"
 done
@@ -358,7 +405,7 @@ for light in 0 1; do
 done
 timeout 40 python3 tests/dichvu_host.py "$X" "$G/dichvu_scm.exe" &&
     ok "SCM luồng, khóa OFD, nhật ký" || no "SCM luồng, khóa OFD, nhật ký"
-for n in files sys threads seh gui proc sec dichvu dichvu_scm net chu gdip ram nhan2 thietbi cuaso2 mang2 xml avi ring misc6 misc7 nls tls0; do self $n; done
+for n in r18_runtime files sys threads seh gui proc sec dichvu dichvu_scm net chu gdip ram nhan2 thietbi cuaso2 mang2 xml avi ring misc6 misc7 nls tls0; do self $n; done
 VIGIL_OPT="he.driver=1" self driver; VIGIL_OPT="he.driver=1" self kmdf; self driver tat # driver .sys chạy trong tiến trình riêng; tắt công tắc thì trả lỗi như trước
 (case "$A" in qemu*) A=$X ;; esac; VIGIL_OPT="ban.chung=1" self ban; exit $fail) || fail=1 # hai tiến trình đọc nhớ của nhau: qemu không làm được, bản ARM64 thử trên điện thoại (android/chay-song-song.sh)
 # mã đã dịch được lưu lại: lượt sau hầu như không phải dịch gì. Lỗi từng gặp: một hàm trả kết quả bằng cờ làm cả bộ lưu bị bỏ mỗi lần chạy
@@ -498,6 +545,7 @@ if { coi 3d || coi arm3d; } && [ -s "$G/d11.exe" ] && [ -f "$ICD" ]; then # lớ
     } END {exit !(total==17 && peak==17)}' "$T/d12.nap.1.err" && ok "nap COPY 17 không Present" || no "nap COPY 17 không Present"
     [ "$(wc -l < "$T/nap.0.rgba")" -eq 64 ] && cmp "$T/nap.0.rgba" "$T/nap.1.rgba" && ok "nap RGBA" || no "nap RGBA"
     gcc -std=gnu11 -O2 -Wall -Wextra tests/d3d_area.c -o "$T/d3d_area" && "$T/d3d_area" && ok d3d_area || no d3d_area
+    gcc -std=gnu11 -O2 -Wall -Wextra tests/d3d_vrs.c -o "$T/d3d_vrs" && "$T/d3d_vrs" && ok d3d_vrs || no d3d_vrs
     VIGIL_TEST_MB=1 VIGIL_OPT="mem.conlai=1" ve dxgi.budget "$X" "$G/dxgi.exe" budget
     # In hex không mất bit, bỏ phần đệm hàng. Giữ nguyên mọi công tắc khác giữa các lần chạy.
     for api in d11 d12; do

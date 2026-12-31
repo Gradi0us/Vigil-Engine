@@ -1,0 +1,5 @@
+Expat R_2_8_2, MIT. See COPYING.
+Source https://codeload.github.com/libexpat/libexpat/zip/refs/tags/R_2_8_2
+Archive SHA-256 CBCB939B4364877997AFBF351EF18D2A0CF885329A8754B9D68759C485C891D3
+Files from expat/lib plus local expat_config.h for little-endian Linux/Android.
+The build compiles xmlparse, xmlrole, xmltok and random_dev_urandom only.

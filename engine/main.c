@@ -143,6 +143,29 @@ static _Noreturn void run_child(int fd) {
     if (!proc_start_read(fd, &b)) die("gói khởi động hỏng");
     opt_interp = b.interp; opt_stats = b.stats;
     cmdline_utf8 = b.line ? b.line : "";
+    // Restrict the V8 interpreter experiment to HoYoPlay's renderer.
+    const char *path = b.exe ? b.exe : "";
+    const char *leaf = strrchr(path,'/');
+    leaf = leaf ? leaf+1 : path;
+    const char *back = strrchr(leaf,'\\');
+    if (back) leaf = back+1;
+    static const char role[] = " --type=renderer";
+    const char *renderer = strstr(cmdline_utf8,role);
+    const char *after = renderer ? renderer + sizeof(role)-1 : NULL;
+    const char *profile = getenv("VIGIL_CEF_JITLESS");
+    if (!strcasecmp(leaf,"HYPHelper.exe") && after &&
+        (!*after || *after==' ' || *after=='\t') && (!profile || strcmp(profile,"0")) &&
+        !strstr(cmdline_utf8,"--js-flags")) {
+        size_t n = strlen(cmdline_utf8);
+        static const char extra[] = " --js-flags=--jitless";
+        char *line = n < 32767-sizeof extra ? malloc(n+sizeof extra) : NULL;
+        if (line) {
+            memcpy(line,cmdline_utf8,n);
+            memcpy(line+n,extra,sizeof extra);
+            cmdline_utf8=line;
+            if (getenv("VIGIL_HISTORY")) fprintf(stderr,"[R1818] CEF renderer requested jitless\n");
+        }
+    }
     split_line(cmdline_utf8);
     opt_begin(b.exe);
     begin();

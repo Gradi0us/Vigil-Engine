@@ -122,6 +122,9 @@ _Noreturn void __real__exit(int code);
 _Noreturn void __wrap__exit(int code);                       // cmake: -Wl,--wrap=_exit
 _Noreturn void __wrap__exit(int code) {
     if (sh && host == getpid()) {                            // không phải bản fork đang chờ exec
+        // Retire the exiting host's windows before waiting for the launcher
+        // children. Otherwise the old surface can cover the shared desktop.
+        if (ban_on && !atomic_load(&stopping)) ban_linger(false);
         while (!atomic_load(&stopping) && any_kid()) usleep(200000); // trình khởi động đã xong, game còn chạy
         if (atomic_load(&stopping)) for (int i = 0; i < KIDS; i++) { const i32 k = atomic_load(&sh->kid[i]); if (k > 0 && !gone(k)) kill(k, SIGKILL); }
     }

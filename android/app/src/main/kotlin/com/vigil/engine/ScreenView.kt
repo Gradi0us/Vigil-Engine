@@ -1,6 +1,7 @@
 package com.vigil.engine
 
 import android.content.Context
+import android.hardware.input.InputManager
 import android.text.InputType
 import android.view.InputDevice
 import android.view.KeyEvent
@@ -18,7 +19,50 @@ class ScreenView(c: Context, private val wide: Int, private val high: Int, var d
     private var dragWidth = wide
     private var dragHeight = high
     fun dragSize(w: Int, h: Int) { dragWidth = w; dragHeight = h }
-    private var mouse = 0
+    private val physical = PhysicalInput(Engine::key, Engine::button, Engine::motion, Engine::wheel)
+    private val input = c.getSystemService(InputManager::class.java)
+    private val devices = object : InputManager.InputDeviceListener {
+        override fun onInputDeviceRemoved(id: Int) = physical.disconnect(id)
+        // Capturing the pointer itself can reconfigure the device without unplugging it.
+        override fun onInputDeviceChanged(id: Int) {}
+        override fun onInputDeviceAdded(id: Int) {
+            if (input.getInputDevice(id)?.supportsSource(InputDevice.SOURCE_MOUSE) == true)
+                post { captureMouse() }
+        }
+    }
+    var capture = drag
+        set(value) {
+            field = value
+            physical.resetPointer()
+            if (value) captureMouse() else if (hasPointerCapture()) releasePointerCapture()
+        }
+    fun captureMouse() {
+        if (capture && isAttachedToWindow && hasWindowFocus() && isShown && !hasPointerCapture()) {
+            requestFocus()
+            requestPointerCapture()
+        }
+    }
+    fun releaseHardware() = physical.releaseAll()
+    fun hardwareKey(e: KeyEvent): Boolean =
+        (e.action == KeyEvent.ACTION_DOWN || e.action == KeyEvent.ACTION_UP) &&
+            physical.key(e.deviceId, e.keyCode, e.action == KeyEvent.ACTION_DOWN)
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        input.registerInputDeviceListener(devices, handler)
+    }
+    override fun onDetachedFromWindow() {
+        input.unregisterInputDeviceListener(devices)
+        releaseHardware()
+        super.onDetachedFromWindow()
+    }
+    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        super.onWindowFocusChanged(hasWindowFocus)
+        if (!hasWindowFocus) releaseHardware()
+    }
+    override fun onPointerCaptureChange(hasCapture: Boolean) {
+        super.onPointerCaptureChange(hasCapture)
+        if (!hasCapture) physical.resetPointer()
+    }
     init { isFocusable = true; isFocusableInTouchMode = true }
     override fun onMeasure(w: Int, h: Int) {
         var mw = MeasureSpec.getSize(w); var mh = MeasureSpec.getSize(h)
@@ -52,14 +96,20 @@ class ScreenView(c: Context, private val wide: Int, private val high: Int, var d
     override fun cancel() { if (first >= 0 || second >= 0) { first = -1; second = -1; Engine.touch(Engine.CANCEL, 0, 0f, 0f) } }
 
     // ---- chuột thật ----
-    private fun buttonsOf(e: MotionEvent) {
-        val now = e.buttonState; val diff = now xor mouse
-        intArrayOf(MotionEvent.BUTTON_PRIMARY, MotionEvent.BUTTON_SECONDARY, MotionEvent.BUTTON_TERTIARY, MotionEvent.BUTTON_BACK, MotionEvent.BUTTON_FORWARD).forEachIndexed { i, b -> if (diff and b != 0) Engine.button(i, now and b != 0) }
-        mouse = now
+    private fun mouseAt(e: MotionEvent) {
+        if (e.actionMasked == MotionEvent.ACTION_CANCEL) { physical.buttons(e.deviceId, 0); return }
+        if (!hasPointerCapture() && !e.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE))
+            Engine.pointer(e.x / max(1, width), e.y / max(1, height))
+        physical.buttons(e.deviceId, e.buttonState)
+        if (e.actionMasked == MotionEvent.ACTION_SCROLL)
+            physical.wheel(e.deviceId, e.getAxisValue(MotionEvent.AXIS_VSCROLL))
     }
-    private fun mouseAt(e: MotionEvent) { Engine.pointer(e.x / max(1, width), e.y / max(1, height)); buttonsOf(e) }
     override fun onTouchEvent(e: MotionEvent): Boolean {
-        if (e.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE) { mouseAt(e); if (drag && !hasPointerCapture()) requestPointerCapture(); return true }
+        if (e.isFromSource(InputDevice.SOURCE_MOUSE) || e.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE) {
+            mouseAt(e)
+            if (e.actionMasked == MotionEvent.ACTION_DOWN) captureMouse()
+            return true
+        }
         val i = e.actionIndex
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> down(e.getPointerId(i), e.getX(i) + left, e.getY(i) + top)
@@ -71,26 +121,49 @@ class ScreenView(c: Context, private val wide: Int, private val high: Int, var d
     }
     override fun onGenericMotionEvent(e: MotionEvent): Boolean {
         if (!e.isFromSource(InputDevice.SOURCE_CLASS_POINTER)) return super.onGenericMotionEvent(e)
-        if (e.actionMasked == MotionEvent.ACTION_SCROLL) Engine.wheel((e.getAxisValue(MotionEvent.AXIS_VSCROLL) * 120).roundToInt()) else mouseAt(e)
+        mouseAt(e)
         return true
     }
     override fun onCapturedPointerEvent(e: MotionEvent): Boolean { // chuột bị bắt: x, y là độ dời
-        if (e.actionMasked == MotionEvent.ACTION_SCROLL) { Engine.wheel((e.getAxisValue(MotionEvent.AXIS_VSCROLL) * 120).roundToInt()); return true }
-        var dx = e.x; var dy = e.y
-        for (i in 0 until e.historySize) { dx += e.getHistoricalX(i); dy += e.getHistoricalY(i) }
-        Engine.motion(dx.roundToInt(), dy.roundToInt()); buttonsOf(e)
+        if (e.actionMasked == MotionEvent.ACTION_MOVE || e.actionMasked == MotionEvent.ACTION_HOVER_MOVE) {
+            var dx = e.x; var dy = e.y
+            for (i in 0 until e.historySize) { dx += e.getHistoricalX(i); dy += e.getHistoricalY(i) }
+            physical.relative(e.deviceId, dx, dy)
+        }
+        mouseAt(e)
         return true
     }
 
     // ---- bàn phím mềm: chữ đã ghép xong mới gửi, nên gõ tiếng Việt có dấu được ----
-    override fun onCheckIsTextEditor() = true
+    private var editor = context !is PlayActivity
+    fun openKeyboard() {
+        editor = true
+        requestFocus()
+        val ime = context.getSystemService(android.view.inputmethod.InputMethodManager::class.java)
+        ime.restartInput(this)
+        ime.showSoftInput(this, 0)
+    }
+    private var wasTyping = false
+    override fun onApplyWindowInsets(insets: android.view.WindowInsets): android.view.WindowInsets {
+        @Suppress("DEPRECATION")
+        val up = if (android.os.Build.VERSION.SDK_INT >= 30) insets.isVisible(android.view.WindowInsets.Type.ime())
+            else insets.systemWindowInsetBottom > height / 5
+        if (context is PlayActivity && wasTyping && !up) {
+            editor = false
+            context.getSystemService(android.view.inputmethod.InputMethodManager::class.java).restartInput(this)
+        }
+        wasTyping = up
+        return super.onApplyWindowInsets(insets)
+    }
+    override fun onCheckIsTextEditor() = editor
     /** Game toàn màn hình và bàn phím ảo đang ẩn: phím của bàn phím rời đi thẳng vào chương trình, không để bộ gõ của máy nuốt mất (Space, Enter, WASD). */
     @Suppress("DEPRECATION") private fun typing() = rootWindowInsets?.let { if (android.os.Build.VERSION.SDK_INT >= 30) it.isVisible(android.view.WindowInsets.Type.ime()) else it.systemWindowInsetBottom > height / 5 } == true
     override fun onKeyPreIme(code: Int, e: KeyEvent): Boolean {
         if (context !is PlayActivity || e.isSystem || typing()) return super.onKeyPreIme(code, e)
         return (e.action == KeyEvent.ACTION_DOWN || e.action == KeyEvent.ACTION_UP) && (context as PlayActivity).dispatchKeyEvent(e)
     }
-    override fun onCreateInputConnection(out: EditorInfo): InputConnection {
+    override fun onCreateInputConnection(out: EditorInfo): InputConnection? {
+        if (!editor) return null
         out.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         out.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN or EditorInfo.IME_FLAG_NO_EXTRACT_UI
         return object : BaseInputConnection(this, false) {

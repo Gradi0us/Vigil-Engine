@@ -130,6 +130,11 @@ static ExIo *ex_ios; static pthread_mutex_t ex_mu = PTHREAD_MUTEX_INITIALIZER; s
 static bool ex_finish(u64 ov, u32 err, u32 n) { // trả true nếu yêu cầu này báo bằng hàm hoàn tất
     if (!atomic_load(&ex_count)) return false;
     ExIo *hit = NULL; LOCK(ex_mu); for (ExIo **p = &ex_ios; *p; p = &(*p)->next) if ((*p)->ov == ov) { hit = *p; *p = hit->next; atomic_fetch_sub(&ex_count, 1); break; } UNLOCK(ex_mu); if (!hit) return false;
+    if (main_module && strstr(main_module->name, "setup") && getenv("VIGIL_HISTORY")) {
+        static _Atomic u32 rows;
+        if (atomic_fetch_add_explicit(&rows, 1, memory_order_relaxed) < 160)
+            fprintf(stderr, "[R1823] completion error=%u bytes=%u\n", err, n);
+    }
     thread_queue_apc(hit->thread, hit->fn, 3, (u64[]){ err, n, ov }); obj_put(hit->thread); free(hit); return true;
 }
 static u64 rw_ex(Cpu *c, bool wr) {
@@ -154,7 +159,24 @@ enum { FIND_VOL = 0x564F4C };
 AW(FindFirstVolume) { if (U32(1) < sizeof vol_c) return failv(c, 206, BAD_HANDLE); str_out(P(void, 0), U32(1), vol_c, w); u64 h = bare_object(); Obj *o = handle_get(h, OBJ_OTHER); obj_put(o); return h; }
 AW(FindNextVolume) { static __thread u64 done; if (done == arg(c, 0)) { done = 0; return fail(c, E_NOMOREFILES); } if (U32(2) < sizeof vol_z) return fail(c, 206); str_out(P(void, 1), U32(2), vol_z, w); done = arg(c, 0); return 1; }
 F(FindVolumeClose) { return handle_close(arg(c, 0)); }
-AW(GetVolumePathNamesForVolumeName) { STR(v, 0); const char *d = v && !cmpi(v, vol_c) ? "C:\\" : v && !cmpi(v, vol_z) ? "Z:\\" : NULL; if (P(u32, 3)) *P(u32, 3) = 5; if (!d) return fail(c, E_NOFILE); if (U32(2) < 5) return fail(c, E_MOREDATA); str_out(P(void, 1), U32(2), d, w); if (w) P(u16, 1)[4] = 0; else P(char, 1)[4] = 0; return 1; }
+AW(GetVolumePathNamesForVolumeName) {
+    STR(v, 0);
+    const char *root = v && !cmpi(v, vol_c) ? "C:\\" : v && !cmpi(v, vol_z) ? "Z:\\" : NULL;
+    const u32 cap = U32(2), needed = 5; // drive, colon, backslash, two NULs
+    if (!root) return fail(c, E_NOFILE);
+    if (P(u32, 3)) *P(u32, 3) = needed;
+    if (!arg(c, 1)) return fail(c, cap ? E_PARAM : E_MOREDATA);
+    // The W entry point copies a bounded prefix even for a short MULTI_SZ.
+    // The A entry point reserves one byte to terminate that prefix.
+    u32 n = cap < needed ? cap : needed;
+    if (w) {
+        for (u32 i = 0; i < n; ++i) P(u16, 1)[i] = i < 3 ? (u8)root[i] : 0;
+    } else if (n) {
+        memset(P(char, 1), 0, n);
+        memcpy(P(char, 1), root, n < 4 ? n - 1 : 3);
+    }
+    return cap < needed ? fail(c, E_MOREDATA) : 1;
+}
 AW(SetVolumeMountPoint) { (void)w; return fail(c, E_ACCESS); }
 AW(DeleteVolumeMountPoint) { (void)w; return fail(c, E_ACCESS); }
 AW(DefineDosDevice) { (void)w; return fail(c, E_ACCESS); }
@@ -544,10 +566,15 @@ F(NtCompareObjects) { return WIN("CompareObjectHandles", arg(c, 0), arg(c, 1)) ?
 F(NtOpenProcess) { u64 *id = P(u64, 3); if (!id) return NTS_PARAM; u64 h = WIN("OpenProcess", U32(1), 0, (u32)id[0]); if (!h) return get_err(c) == E_PARAM ? 0xC000000Bu : to_status(get_err(c)); *P(u64, 0) = h; return 0; }
 F(NtQueryObject) { // 0 cơ bản, 1 tên, 2 loại, 4 cờ
     Obj *o = NULL; u32 cls = U32(1), cap = U32(3), n; u8 b[1200] = { 0 }; u64 at = arg(c, 2); if (cls != 3 && !(o = handle_get(arg(c, 0), OBJ_ANY))) return NTS_HANDLE; int t = o ? o->type : 0; char host[PMAX] = "";
+    if (t == OBJ_SHARED) {
+        extern int guest_sync_type(const Obj *);
+        t = guest_sync_type(o);
+    }
+    u32 granted = o ? mapping_rights(arg(c, 0), o) : 0;
     if (o && t == OBJ_FILE && ((File *)o)->host) snprintf(host, sizeof host, "%s", ((File *)o)->host);
     obj_put(o);
     static const char *const kind[] = { [OBJ_FILE] = "File", [OBJ_MAPPING] = "Section", [OBJ_EVENT] = "Event", [OBJ_MUTEX] = "Mutant", [OBJ_SEMAPHORE] = "Semaphore", [OBJ_THREAD] = "Thread", [OBJ_PROCESS] = "Process", [OBJ_TIMER] = "Timer", [OBJ_KEY] = "Key", [OBJ_OTHER] = "Token" };
-    if (cls == 0) { n = 56; *(u32 *)(b + 4) = 0x1fffff; *(u32 *)(b + 8) = 2; *(u32 *)(b + 12) = 1; }
+    if (cls == 0) { n = 56; *(u32 *)(b + 4) = granted == ~0u || arg(c,0) >= ~1ull ? 0x1fffff : granted; *(u32 *)(b + 8) = 2; *(u32 *)(b + 12) = 1; }
     else if (cls == 1) { char p[PMAX], q[PMAX + 40] = ""; if (*host) { path_win(host, p, sizeof p); snprintf(q, sizeof q, "\\Device\\HarddiskVolume%d%s", p[0] == 'C' ? 1 : 2, p + 2); } u32 k = (u32)a2w(q, -1, (u16 *)(b + 16), 590) * 2; n = k ? 18 + k : 16; if (k) *(UStr *)(void *)b = (UStr){ (u16)k, (u16)(k + 2), 0, at + 16 }; }
     else if (cls == 2) { const char *s = t > 0 && t <= OBJ_OTHER && kind[t] ? kind[t] : "File"; u32 k = (u32)a2w(s, -1, (u16 *)(b + 104), 40) * 2; *(UStr *)(void *)b = (UStr){ (u16)k, (u16)(k + 2), 0, at + 104 }; n = 104 + k + 2; }
     else if (cls == 4) { u32 fl = 0; WIN("GetHandleInformation", arg(c, 0), (u64)&fl); b[0] = fl & 1; b[1] = fl >> 1 & 1; n = 2; }
@@ -567,9 +594,12 @@ F(NtSetInformationObject) { if (U32(1) != 4 || U32(3) < 2) return 0xC0000003u; c
 F(NtCreateIoCompletion) { u64 h = WIN("CreateIoCompletionPort", BAD_HANDLE, 0, 0, U32(3)); if (!h) return to_status(get_err(c)); *P(u64, 0) = h; return 0; }
 F(NtSetIoCompletion) { Port *p = port_get(c, arg(c, 0)); if (!p) return NTS_HANDLE; port_post(p, arg(c, 1), arg(c, 2), (u32)arg(c, 4), U32(3)); obj_put(&p->o); return 0; }
 static i64 nt_deadline(const i64 *t) { if (!t) return -1; i64 d = *t < 0 ? -*t : *t - (i64)now_ft(); return mono_ns() + (d > 0 ? d * 100 : 0); }
-static u32 port_wait(Cpu *c, u64 h, Packet *out, int max, const i64 *t, int *got) { Port *p = port_get(c, h); if (!p) return NTS_HANDLE; i64 end = nt_deadline(t); u32 ms = end < 0 ? ~0u : (u32)((end - mono_ns() + 999999) / 1000000 < 0 ? 0 : (end - mono_ns() + 999999) / 1000000); *got = port_take(p, out, max, ms); obj_put(&p->o); return *got > 0 ? 0 : 0x102; }
-F(NtRemoveIoCompletion) { Packet k; int n = 0; u32 r = port_wait(c, arg(c, 0), &k, 1, P(i64, 4), &n); if (r) return r; *P(u64, 1) = k.key; *P(u64, 2) = k.ov; u64 *io = P(u64, 3); io[0] = k.status; io[1] = k.bytes; return 0; }
-F(NtRemoveIoCompletionEx) { Packet k[64]; int n = 0, max = U32(2) < 64 ? (int)U32(2) : 64; u32 r = port_wait(c, arg(c, 0), k, max, P(i64, 4), &n); *P(u32, 3) = (u32)n; for (int i = 0; i < n; i++) { u64 *e = P(u64, 1) + 4 * i; e[0] = k[i].key; e[1] = k[i].ov; e[2] = k[i].status; e[3] = k[i].bytes; } return r; }
+static u32 port_wait(Cpu *c, u64 h, Packet *out, int max, const i64 *t, int *got, bool alertable) { Port *p = port_get(c, h); if (!p) return NTS_HANDLE; i64 end = nt_deadline(t); u32 ms = end < 0 ? ~0u : (u32)((end - mono_ns() + 999999) / 1000000 < 0 ? 0 : (end - mono_ns() + 999999) / 1000000); *got = alertable ? port_alertable(p, out, max, end) : port_take(p, out, max, ms);
+    obj_put(&p->o);
+    if (*got == PORT_APC) { *got = 0; return 0xc0; }
+    return *got > 0 ? 0 : 0x102; }
+F(NtRemoveIoCompletion) { Packet k; int n = 0; u32 r = port_wait(c, arg(c, 0), &k, 1, P(i64, 4), &n, false); if (r) return r; *P(u64, 1) = k.key; *P(u64, 2) = k.ov; u64 *io = P(u64, 3); io[0] = k.status; io[1] = k.bytes; return 0; }
+F(NtRemoveIoCompletionEx) { Packet k[64]; int n = 0, max = U32(2) < 64 ? (int)U32(2) : 64; u32 r = port_wait(c, arg(c, 0), k, max, P(i64, 4), &n, U32(5) & 0xff); *P(u32, 3) = (u32)n; for (int i = 0; i < n; i++) { u64 *e = P(u64, 1) + 4 * i; e[0] = k[i].key; e[1] = k[i].ov; e[2] = k[i].status; e[3] = k[i].bytes; } return r; }
 static bool nt_path(u64 at, char *p, size_t cap) { // OBJECT_ATTRIBUTES -> đường dẫn, kể cả khi tên tính từ một handle thư mục
     const u64 *oa = (const u64 *)at; const UStr *n = (const UStr *)oa[2]; *p = 0; if (!n) return false;
     if (oa[1]) { File *f = (File *)handle_get(oa[1], OBJ_FILE); if (!f) return false; path_win(f->host ? f->host : "/", p, cap - 1); obj_put(&f->o); if (n->len) strcat(p, "\\"); }
@@ -585,8 +615,8 @@ F(NtCancelIoFileEx) { if (!WIN("CancelIoEx", arg(c, 0), arg(c, 1))) return get_e
 F(NtLockFile) { u32 e = 0; if (!file_lock(c, arg(c, 0), *P(u64, 5), *P(u64, 6), (U32(8) & 0xff ? 1u : 0) | (U32(9) & 0xff ? 2u : 0))) e = get_err(c); u64 *io = P(u64, 4); if (io) { io[0] = to_status(e); io[1] = 0; } return e ? to_status(e) : 0; }
 F(NtUnlockFile) { return file_unlock(c, arg(c, 0), *P(u64, 2), *P(u64, 3)) ? 0 : to_status(get_err(c)); }
 F(NtQueryVolumeInformationFile) { // 1 ổ, 3 cỡ, 4 loại thiết bị, 5 hệ tệp, 7 cỡ đầy đủ
-    File *f = file_get(c, arg(c, 0), 0); struct statvfs s; u64 *io = P(u64, 1); u8 b[128] = { 0 }; u32 n, cap = U32(3); if (!f) return NTS_HANDLE; bool ok = f->fd >= 0 && !fstatvfs(f->fd, &s); int type = f->type; obj_put(&f->o); if (!ok) memset(&s, 0, sizeof s); u64 unit = s.f_frsize ? s.f_frsize : PG;
-    switch (U32(4)) { case 1: n = 18; *(u32 *)(b + 8) = VOL_SERIAL; break; case 3: n = 24; *(u64 *)b = s.f_blocks; *(u64 *)(b + 8) = s.f_bavail; *(u32 *)(b + 16) = (u32)(unit / 512); *(u32 *)(b + 20) = 512; break; case 4: n = 8; *(u32 *)b = type == FT_CHAR ? 0x50 : type == FT_PIPE ? 0x11 : 7; *(u32 *)(b + 4) = 0x20000; break; case 5: n = 20; *(u32 *)b = 0x3E72EFF & ~0x3u; *(u32 *)(b + 4) = 255; *(u32 *)(b + 8) = 8; a2w("NTFS", -1, (u16 *)(b + 12), 5); break; case 7: n = 32; *(u64 *)b = s.f_blocks; *(u64 *)(b + 8) = s.f_bavail; *(u64 *)(b + 16) = s.f_bfree; *(u32 *)(b + 24) = (u32)(unit / 512); *(u32 *)(b + 28) = 512; break; default: return 0xC0000003u; }
+    File *f = file_get(c, arg(c, 0), 0); struct statvfs s; u64 *io = P(u64, 1); u8 b[128] = { 0 }; u32 n, cap = U32(3); if (!f) return NTS_HANDLE; bool ok = f->fd >= 0 && !fstatvfs(f->fd, &s); int type = f->type; u32 serial = volume_serial(f->dev); obj_put(&f->o); if (!ok) memset(&s, 0, sizeof s); u64 unit = s.f_frsize ? s.f_frsize : PG;
+    switch (U32(4)) { case 1: n = 18; *(u32 *)(b + 8) = serial; break; case 3: n = 24; *(u64 *)b = s.f_blocks; *(u64 *)(b + 8) = s.f_bavail; *(u32 *)(b + 16) = (u32)(unit / 512); *(u32 *)(b + 20) = 512; break; case 4: n = 8; *(u32 *)b = type == FT_CHAR ? 0x50 : type == FT_PIPE ? 0x11 : 7; *(u32 *)(b + 4) = 0x20000; break; case 5: n = 20; *(u32 *)b = 0x3E72EFF & ~0x3u; *(u32 *)(b + 4) = 255; *(u32 *)(b + 8) = 8; a2w("NTFS", -1, (u16 *)(b + 12), 5); break; case 7: n = 32; *(u64 *)b = s.f_blocks; *(u64 *)(b + 8) = s.f_bavail; *(u64 *)(b + 16) = s.f_bfree; *(u32 *)(b + 24) = (u32)(unit / 512); *(u32 *)(b + 28) = 512; break; default: return 0xC0000003u; }
     if (cap < n) return 0xC0000004u;
     memcpy(P(void, 2), b, n); if (io) { io[0] = 0; io[1] = n; } return 0;
 }

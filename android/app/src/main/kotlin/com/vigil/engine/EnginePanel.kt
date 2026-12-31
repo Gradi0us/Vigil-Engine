@@ -1,7 +1,6 @@
 package com.vigil.engine
 
 import android.app.Activity
-import android.app.AlertDialog
 import android.graphics.Typeface
 import android.view.Gravity
 import android.view.View
@@ -17,6 +16,7 @@ class EnginePanel(private val a: Activity, private val list: LinearLayout, priva
     enum class Page(val vi: String, val en: String) { SPEED("Hiệu năng", "Performance"), VIGIL("Vigil Engine", "Vigil Engine"), IMAGE("Hình ảnh", "Graphics"), MEMORY("Bộ nhớ", "Memory"), COMPAT("Tương thích", "Compatibility"), ENV("Môi trường", "Environment") }
     private class Item(val page: Page, val opts: List<String>, val vi: String, val en: String, val noteVi: String, val noteEn: String)
     private val items = listOf(
+        Item(Page.VIGIL, listOf("cpu.ghikhung"), "Ghi khung chậm", "Log slow frames", "Lưu 1 giây trước và sau mỗi đợt giật vào ketqua/khung-cham.csv.", "Save one second before and after each hitch to ketqua/khung-cham.csv."),
         Item(Page.SPEED, listOf("nhip.deu"), "Giãn đều khung hình", "Even frame pacing", "Chuyển động đều tay hơn. Tắt thì bấm nút nhạy hơn một chút.", "Smoother motion. Turning it off makes controls slightly quicker."),
         Item(Page.SPEED, listOf("nhip.dem"), "Thêm một khung đệm", "One extra buffered frame", "Thường được nhiều FPS hơn, đổi lại bấm nút trễ thêm một khung.", "Usually more FPS, at the cost of one frame of input delay."),
         Item(Page.MEMORY, listOf("mem.ngansach"), "Báo VRAM theo RAM thật", "Report VRAM from real RAM", "Game tự chọn mức vừa với máy. Có game sẽ tự hạ độ nét của ảnh.", "Games pick a level that fits the phone. Some may lower texture detail."),
@@ -71,17 +71,26 @@ class EnginePanel(private val a: Activity, private val list: LinearLayout, priva
         })
     }
 
-    private fun reset() { Store.setMemory(a, null); Store.setOptics(a, 0, 100); Store.setSharpness(a, 0); Store.setFluid(a, 0); Store.setCompression(a, 0); Store.setOpt(a, "hinh.net", null); Store.setFast(a, false); for (o in opts) Store.setOpt(a, o.name, null); for (o in opts) if (o.name != "ban.chung") apply(o, o.def); again() }
+    private fun reset() { HardwareSettings.reset(a); Store.setMemory(a, null); Store.setOptics(a, 0, 100); Store.setSharpness(a, 0); Store.setFluid(a, 0); Store.setFlow(a, false); Store.setCompression(a, 0); Store.setOpt(a, "hinh.net", null); Store.setFast(a, false); for (o in opts) Store.setOpt(a, o.name, null); for (o in opts) if (o.name != "ban.chung") apply(o, o.def); again() }
 
+    private var environmentSlot = 0
     private fun environment() {
+        val drive = GameDrive(environmentSlot)
+        line(t("Ổ C đang quản lý", "Manage drive C"),
+            t("Chọn PC để xem và cài thành phần Windows. Game giữ lựa chọn riêng.",
+                "Select a PC to manage its Windows components. Game assignments stay unchanged."),
+            choice(GameDrive.SLOTS.map { GameDrive(it).title() }, drive.slot) { index ->
+                environmentSlot = index
+                again()
+            })
         val top = line("Windows 10 · 64-bit · 19045",
             t("Engine khai báo bản này. Mở được chương trình 32-bit và 64-bit. Gói chưa thử có thể không hoạt động.",
               "Version reported by the engine. Runs 32-bit and 64-bit programs. Untested packages may fail."), null)
         val ui = EnvironmentUi(a)
         ui.work({
-            val records = MoiTruong.records(a)
+            val records = MoiTruong.records(a, drive)
             MoiTruong.catalog(a).map { p ->
-                Triple(p, p.detected(a), MoiTruong.owned(a, p, records.optJSONObject(p.id)))
+                Triple(p, p.detected(a, drive), MoiTruong.owned(a, p, records.optJSONObject(p.id), drive))
             }
         }) { rows ->
             if (top.parent !== list) return@work
@@ -97,7 +106,7 @@ class EnginePanel(private val a: Activity, private val list: LinearLayout, priva
                         background = Look.press(dp(12).toFloat(), Look.round(0x24FFFFFF, dp(12).toFloat()))
                         setOnClickListener {
                             val refresh = { if (top.parent === list) again() }
-                            if (owned) ui.remove(pkg, refresh) else ui.install(listOf(pkg)) { refresh() }
+                            if (owned) ui.remove(pkg, drive, refresh) else ui.install(listOf(pkg), drive) { refresh() }
                         }
                     }
                     val use = t(pkg.data.getString("use"), pkg.data.getString("en"))
@@ -152,10 +161,10 @@ class EnginePanel(private val a: Activity, private val list: LinearLayout, priva
                 hint = "1–$max MB"
                 if (ram > 0) { setText(ram.toString()); selectAll() }
             }
-            val dialog = AlertDialog.Builder(a).setTitle(t("RAM thật tối đa (MB)", "Maximum RAM (MB)"))
+            val dialog = GlassDialog(a).setTitle(t("RAM thật tối đa (MB)", "Maximum RAM (MB)"))
                 .setView(input).setNegativeButton(t("Hủy", "Cancel"), null)
                 .setPositiveButton(t("Đồng ý", "OK"), null).show()
-            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE).setOnClickListener {
                 val n = input.text.toString().toIntOrNull()
                 if (n == null || n !in 1..max) input.error = "1–$max MB"
                 else { dialog.dismiss(); save(Store.RAM, n) }
@@ -209,10 +218,12 @@ class EnginePanel(private val a: Activity, private val list: LinearLayout, priva
             listOf(0, 256, 512, 1024), Store.memory(a, Store.CACHE))
     }
     private fun speed() {
+        HardwareSettings.show(a, list)
         val prefs = Store.prefs(a)
         line(t("Mức chạy", "Performance"), if (Store.fast(a)) t("Nhanh hơn, máy ấm hơn và tốn pin hơn. Không đổi hình.", "Faster, warmer, uses more battery. Same image.") else t("Cân bằng giữa tốc độ, nhiệt và pin.", "Balances speed, heat and battery."),
             choice(listOf(t("Cân bằng", "Balanced"), t("Hiệu năng cao", "High")), if (Store.fast(a)) 1 else 0) { i -> Store.setFast(a, i == 1); for (o in opts) if (o.fast) { Store.setOpt(a, o.name, null); apply(o, normal(o)) }; apply(); again() })
-        line(t("Hiện FPS", "Show FPS"), t("Số khung hình ở cạnh trên khi chơi.", "Frame rate at the top while playing."), flip(prefs.getBoolean("fps", true), "FPS") { _, x -> prefs.edit().putBoolean("fps", x).apply() })
+        line("Vigil Metric", t("Gọn chỉ hiện FPS. Tắt để ngừng ghi CSV.", "Compact shows FPS only. Off stops CSV logging."), null)
+        list.pills(Store.metricLabels(), Store.metricMode(a)) { i -> prefs.edit().putInt("metric", i).apply(); again() }
     }
     // ---- Vigil Engine: cùng tên, cùng cách bày với bảng trong Vigil: mỗi công nghệ một khối gập, dòng đầu ghi mức đang chọn ----
     private fun block(key: String, title: String, now: String?, build: LinearLayout.() -> Unit) {
@@ -285,7 +296,13 @@ class EnginePanel(private val a: Activity, private val list: LinearLayout, priva
         block("fluid", "Vigil FluidMotion", motion[fluid]) {
             addView(words(t("Chèn khung hình để chuyển động trông mượt hơn. Điều khiển không nhanh hơn, có thể trễ thêm chút. Tốn thêm GPU.",
                 "Adds frames for smoother motion. Controls do not respond faster and may feel slightly delayed. Uses more GPU power."), 12.5f, Look.DIM))
-            pills(motion, fluid) { i -> Store.setFluid(a, i * 2); apply(); again() }
+            pills(motion, fluid) { i -> Store.setFluid(a, 2 * i); apply(); again() }
+            val label = t("Dò chuyển động nhanh", "Fast motion search")
+            addView(flip(Store.flow(a), label) { _, on -> Store.setFlow(a, on); apply() }.apply {
+                text = label
+                setTextColor(Look.TEXT)
+                minHeight = dp(48)
+            })
         }
         block("lumina", "Vigil Lumina", null) {}
         val level = Store.compression(a); val levels = listOf(t("Tắt", "Off"), t("Chất lượng", "Quality"), t("Vừa", "Medium"), t("Hiệu năng", "Performance"))

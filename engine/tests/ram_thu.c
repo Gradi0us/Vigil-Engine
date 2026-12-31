@@ -106,11 +106,26 @@ static void do_canh(u64 mb, int rounds) {
     faults(&mi, &ma);
     printf("đổi cảnh tb %.0f ms, khung nặng nhất %.1f ms, lỗi trang lớn %llu, nhỏ %llu, giờ CPU %.0f ms\n", load / (rounds - 2), worst, (unsigned long long)(ma - ma0), (unsigned long long)(mi - mi0), cpu_ms() - c0);
 }
+#include "../gpu_sample.h"
 static int do_cao(void) { // mức "cao" chỉ bật nhóm của nó, và công tắc viết sau vẫn thắng
     char p[] = "/tmp/vgcaoXXXXXX"; int fd = mkstemp(p), bad = 0; if (fd < 0) return 1;
     const char *t = "cao;nhip.dem=0\n"; bad += write(fd, t, strlen(t)) < 0; close(fd); opt_load(p); unlink(p);
     for (int k = 0; k < OPT_COUNT; k++) { const char *n; bool def; opt_info(k, &n, &def, NULL); const bool want = k == OPT_SYNC_BUFFER || k == OPT_SYNC_PACE ? false : opt_fast(k) || def; if (opt_on(k) != want) { bad++; printf("SAI %s\n", n); } if (opt_fast(k) && !opt_ready(k)) { bad++; printf("SAI %s chưa có mã\n", n); } }
+    if (opt_on(OPT_SYNC_GROUP) || opt_on(OPT_SYNC_LIBRARY) || !opt_on(OPT_SYNC_SHORT) ||
+        opt_on(OPT_CPU_X15_SPIN) || !opt_on(OPT_CPU_LIGHTLOCK) || !opt_on(OPT_MEM_RETRY) ||
+        !opt_on(OPT_SYNC_SPREAD) || !opt_on(OPT_GPU_SAMPLE) ||
+        opt_on(OPT_GPU_VRS) || opt_on(OPT_CPU_FRAMELOG)) {
+        bad++; printf("SAI nhóm luồng hoặc ghi log mức cao\n");
+    }
     if (opt_on(OPT_GPU_ASTC)) { bad++; printf("SAI gpu.astc đổi hình, không được nằm trong mức cao\n"); }
+    unsigned samples = 0, offsets = 0, weight = 0;
+    for (unsigned i = 0; i < 32; i++) {
+        if (gpu_sample_weight(i, false, false) != 1 || gpu_sample_weight(i, true, true) != 1) bad++;
+        unsigned w = gpu_sample_weight(i, true, false);
+        if (i < 16 && w != 1) bad++;
+        if (i >= 16 && w) { samples++; offsets |= 1u << (i % 4); weight += w; }
+    }
+    if (samples != 4 || offsets != 15 || weight != 16) bad++;
     printf("mức cao: %d sai\n", bad); return bad;
 }
 int main(int argc, char **argv) {
