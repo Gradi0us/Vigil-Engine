@@ -88,7 +88,10 @@ Array *sa_to(ClrThread *t, u64 p, Class *want, u32 vt) { // want: lớp mảng c
     if (typed && (want->kind == K_SZARRAY ? 1 : want->rank) != rank) clr_throw_new(t, IS, "SafeArrayRankMismatchException", "Mismatch has occurred between the runtime rank of the array and the rank recorded in metadata."); cls_ready(e);
     Array *volatile a; if (rank == 1 && (typed ? want->kind == K_SZARRAY : zero)) a = arr_new(t, cls_array(e), total); else { Class *c = cls_mdarray(e, (int)rank); cls_ready(c); a = arr_new_md(t, c, len, lo); } sa_read(t, s, a, vt); return a;
 }
-void sa_back(ClrThread *t, u64 p, Array *a, u32 vt) { const Sa *s = (const Sa *)p; if (!s || !a) return; u64 n = 1; for (u32 i = 0; i < s->dims; i++) n *= s->b[i].n; if (n != (u64)a->len) sa_bad(t); sa_read(t, s, a, sa_type(t, s, vt)); } // [Out] mảng truyền theo giá trị: chép về chỗ cũ
+void sa_back(ClrThread *t, u64 p, Array *a0, u32 vt) { // [Out] mảng truyền theo giá trị: chép về chỗ cũ, phần nào còn nằm trong cả hai
+    const Sa *s = (const Sa *)p; Array *volatile a = a0; if (!s || !a || !a->len) return; vt = sa_type(t, s, vt); Class *e = a->o.cls->elem; const u32 rank = a->bounds ? a->o.cls->rank : 1; if (s->dims != rank) sa_bad(t); u32 len[32], ix[32] = { 0 }, sx[32]; u64 k = 0; for (u32 i = 0; i < rank; i++) len[i] = (u32)(a->bounds ? a->bounds[i] : a->len);
+    do { bool in = true; for (u32 i = 0; i < rank; i++) { const Bound *b = &s->b[rank - 1 - i]; const i64 at = (i64)ix[i] + (a->bounds ? a->bounds[rank + i] : 0) - b->low; if (at < 0 || at >= b->n) in = false; else sx[i] = (u32)at; } if (in && !elem_in(t, vt, sa_elem(s, rank, sx), e, a->data + k * e->vsize)) sa_bad(t); k++; } while (next_ix(ix, len, rank));
+}
 void sa_free(ClrThread *t, u64 p) { if (p) WIN("oleaut32", SafeArrayDestroy, p); }
 
 // ---- VARIANT ----
@@ -201,19 +204,22 @@ typedef struct { char *name; i32 id; u8 kind; Method *m; } DispEnt; // kind: 0 p
 typedef struct DispTab { Class *c; struct DispTab *next; u32 n; DispEnt e[]; } DispTab;
 static const char *marker(Image *im, u32 parent, const char *ns, const char *n, const u8 **p) { const int k = cls_custom_attr(im, parent, ns, n); if (!k) return NULL; *p = md_blob(im, md(im, T_CUSTOMATTR, (u32)k, 2), NULL) + 2; return n; }
 static int visible(Image *im, u32 parent) { const u8 *p; return marker(im, parent, IS, "ComVisibleAttribute", &p) ? *p : -1; }
-bool disp_ok(Object *o) { // kiểu có hiện ra với COM không: ComVisible của kiểu, rồi của assembly
-    Class *c = o->cls; if (c->kind == K_INST || c->kind > K_INST || cls_is(c, K.delegate) || (c->flags & 7) == 0 || c->im->dyn) return false; for (Class *q = c; q; q = q->nest) { const int v = visible(q->im, q->row << 5 | 3); if (v >= 0) return v; } return visible(c->im, 1 << 5 | 14) != 0;
+static bool com_vis(Class *c) { // kiểu có hiện ra với COM không: ComVisible của kiểu, rồi của assembly
+    if (c->kind == K_SZARRAY || c->kind == K_MDARRAY || c->kind == K_PTR || c->kind == K_BYREF) return com_vis(c->elem); if (c->kind == K_INST || c->kind > K_INST || cls_is(c, K.delegate) || (c->flags & 7) == 0 || c->im->dyn) return false; for (Class *q = c; q; q = q->nest) { const int v = visible(q->im, q->row << 5 | 3); if (v >= 0) return v; } return visible(c->im, 1 << 5 | 14) != 0;
 }
+bool cls_vis(Class *c) { return c->kind == K_DEF && com_vis(c); }
+bool disp_ok(Object *o) { return o->cls->kind == K_DEF && com_vis(o->cls); }
 static bool acc(Class *c, const char *pre, const char *n) { char b[400]; snprintf(b, sizeof b, "%s%s", pre, n); for (u32 i = 0; i < c->nmethods; i++) if (!strcmp(c->methods[i].name, b) && (c->methods[i].flags & 7) == 6 && !(c->methods[i].flags & M_STATIC)) return true; return false; }
+static int itf_shows(Class *c, const char *n) { u32 k; Class **d = cls_ditfs(c, &k); for (u32 i = 0; i < k; i++) { cls_members(d[i]); for (u32 j = 0; j < d[i]->nmethods; j++) if (!strcmp(d[i]->methods[j].name, n) && cls_custom_attr(d[i]->im, d[i]->row << 5 | 3, IS, "ComImportAttribute") == 0) return visible(d[i]->im, d[i]->methods[j].row << 5 | 0) != 0; } return -1; } // phương thức của giao diện: ComVisible ghi ở giao diện quyết định, không phải ở lớp. -1: không thuộc giao diện nào
 static DispTab *disp_tab(Class *c) {
     static DispTab *all; for (DispTab *q = __atomic_load_n(&all, __ATOMIC_ACQUIRE); q; q = q->next) if (q->c == c) return q; LOCKED(); u32 cap = 0; for (Class *q = c; q; q = q->parent) { cls_members(q); cls_layout(q); cap += q->nmethods * 2 + q->nfields; }
-    DispTab *d = perm(sizeof *d + cap * sizeof(DispEnt)); d->c = c; bool zero = false; const char *dm = NULL; const u8 *p; static const i32 unset = (i32)0x80000000;
-#define ADD(nm, k, par) do { const char *nm_ = nm; bool dup = false; for (u32 z = 0; z < d->n; z++) if (!strcasecmp(d->e[z].name, nm_)) dup = true; if (!dup && visible(q->im, par) != 0) { DispEnt *e = &d->e[d->n++]; e->name = perm_str(nm_); e->kind = k; e->id = unset; if (marker(q->im, par, IS, "DispIdAttribute", &p)) { memcpy(&e->id, p, 4); if (!e->id) zero = true; } } } while (0)
+    DispTab *d = perm(sizeof *d + cap * sizeof(DispEnt)); d->c = c; bool zero = false; const char *dm = NULL; const u8 *p; static const i32 unset = (i32)0x80000000; int shown = -1;
+#define ADD(nm, k, par) do { const char *nm_ = nm; bool dup = false; for (u32 z = 0; z < d->n; z++) if (!strcasecmp(d->e[z].name, nm_)) dup = true; if (!dup && (shown == 1 || visible(q->im, par) != 0)) { DispEnt *e = &d->e[d->n++]; e->name = perm_str(nm_); e->kind = k; e->id = unset; if (marker(q->im, par, IS, "DispIdAttribute", &p)) { memcpy(&e->id, p, 4); if (!e->id) zero = true; } } } while (0)
     for (Class *q = c; q; q = q->parent) {
         if (!dm && marker(q->im, q->row << 5 | 3, "System.Reflection", "DefaultMemberAttribute", &p)) { const u32 n = sig_u(&p); char *s = perm(n + 1); memcpy(s, p, n); dm = s; }
         u32 pr = 0; for (u32 i = 1; i <= q->im->t[T_PROPMAP].rows; i++) if (md(q->im, T_PROPMAP, i, 0) == q->row) pr = i;
         if (pr) for (u32 i = md(q->im, T_PROPMAP, pr, 1), e = md_list_end(q->im, T_PROPMAP, pr, 1, T_PROPERTY); i < e; i++) { const char *n = md_name(q->im, T_PROPERTY, i, 1); if (acc(q, "get_", n) || acc(q, "set_", n)) ADD(n, 1, i << 5 | 9); }
-        for (u32 i = 0; i < q->nmethods; i++) { Method *m = &q->methods[i]; if ((m->flags & 7) == 6 && !(m->flags & (M_STATIC | M_SPECIAL)) && !m->ngargs) ADD(m->name, 0, m->row << 5 | 0); }
+        for (u32 i = 0; i < q->nmethods; i++) { Method *m = &q->methods[i]; if ((m->flags & 7) == 6 && !(m->flags & (M_STATIC | M_SPECIAL)) && !m->ngargs) { shown = itf_shows(q, m->name); if (shown) ADD(m->name, 0, m->row << 5 | 0); shown = -1; } }
         for (u32 i = 0; i < q->nfields; i++) { Field *f = &q->fields[i]; if ((f->flags & 7) == 6 && !(f->flags & F_STATIC)) ADD(f->name, 2, f->row << 5 | 1); }
     }
 #undef ADD
@@ -251,8 +257,11 @@ void disp_table(u64 *v) { static u64 s[4]; if (!s[3]) { s[0] = native_stub("clr"
 _Noreturn void no_disp(ClrThread *t) { clr_throw_new(t, "System", "InvalidCastException", "Specified cast is not valid."); }
 IC(cm_disp) { // không AddRef: Marshal.GetIDispatchForObject tự làm
     Object *volatile o = A(Object *, 0); if (!o) throw_argnull(t, "o"); if (cls_is_com(o->cls) ? !com_has(t, o, disp_class()) : !disp_ok(o)) no_disp(t); const u64 p = com_out(t, o, disp_class(), 0); com_release(t, p); RET(u64, p); __asm__ volatile("" : : "r"(o)); }
-IC(cm_slot) { Class *c = type_class(A(Object *, 0)); if (!c) throw_argnull(t, "t"); RET(i32, c->is_iface ? (i32)itf_base(c) : 7); }
+IC(cm_vis) { Class *c = type_class(A(Object *, 0)); if (!c) throw_argnull(t, "t"); RET(i32, com_vis(c)); }
+IC(cm_slot) { // ô đầu tiên của người dùng trong bảng hàm; -1: kiểu không có giao diện để gọi sớm
+    Class *c = type_class(A(Object *, 0)); if (!c) throw_argnull(t, "t"); if (!com_vis(c)) throw_argp(t, "t", "The type must be visible from COM."); if (c->is_iface) { RET(i32, (i32)itf_base(c)); return; } if (c == K.object) { RET(i32, 7); return; } if (c->kind != K_DEF || c->is_vt || c == K.string) { RET(i32, -1); return; }
+    Class *d = def_itf(c); if (d && d != disp_class()) { RET(i32, (i32)itf_base(d)); return; } const int k = cls_custom_attr(c->im, c->row << 5 | 3, IS, "ClassInterfaceAttribute"); const int v = k ? md_blob(c->im, md(c->im, T_CUSTOMATTR, (u32)k, 2), NULL)[2] : 1; RET(i32, v == 1 ? -1 : 7); }
 
 const IcEnt ic_com[] = {
     { "+" IS ".Marshal::GetNativeVariantForObject(System.Object,System.IntPtr)", vr_out }, { "+" IS ".Marshal::GetObjectForNativeVariant(System.IntPtr)", vr_in }, { "System.Variant::SafeArrayFromArrayInternal", vr_safrom }, { "System.Variant::SafeArrayToArrayInternal", vr_sato }, { "System.Variant::SafeArrayDestroyInternal", vr_safree },
-    { IS ".Marshal::GetIDispatchForObjectInternal", cm_disp }, { IS ".Marshal::GetStartComSlot", cm_slot }, { NULL, NULL } };
+    { IS ".Marshal::IsTypeVisibleFromCom", cm_vis }, { IS ".Marshal::GetIDispatchForObjectInternal", cm_disp }, { IS ".Marshal::GetStartComSlot", cm_slot }, { NULL, NULL } };

@@ -976,7 +976,7 @@ static bool synth(ClrThread *t, Method *m) { // InternalCall, P/Invoke, Invoke c
     if (m->wrap >= 10) c = one_ins(m, OP_ICBODY, fr);
     else if (m->cls->is_dlg && (m->iflags & MI_RUNTIME)) { if (m == m->cls->invoke) c = one_ins(m, OP_MCAST, m->argsize * 2 + 96 + m->rsize), c[1].h = op_table[OP_DLGNEXT], m->zoff = m->argsize, m->zsize = 16; else c = one_ins(m, OP_BADCALL, fr); }
     else if (m->flags & M_ABSTRACT) c = one_ins(m, OP_BADCALL, fr);
-    else if (m->is_icall || (m->iflags & 3) == MI_RUNTIME) { if (!m->icall) m->icall = (m->cls->flags & 0x1000) && !strcmp(m->name, ".ctor") ? com_ctor : icall_find(m); c = one_ins(m, m->icall ? OP_ICBODY : OP_BADCALL, fr); }
+    else if (m->is_icall || (m->iflags & 3) == MI_RUNTIME) { if (!m->icall) m->icall = (m->cls->flags & 0x1000) && !m->cls->is_iface ? (!strcmp(m->name, ".ctor") ? com_ctor : com_cls_call) : icall_find(m); c = one_ins(m, m->icall ? OP_ICBODY : OP_BADCALL, fr); }
     else if (m->is_pinvoke) { pinvoke_prepare(t, m); if (clr_pending_type_error()) return false; c = one_ins(m, OP_ICBODY, fr); }
     if (!c) return false; if (m->hasthis && c->h == op_table[OP_ICBODY] && px_mode && m->icall && px_mbr(m->cls) && m->cls->im->corlib && !m->no_inline) { Ins *q = perm(3 * sizeof *q); q[0].h = op_table[OP_PXCK]; q[0].p = m; q[1] = *c; m->nins = 2; c = q; } // hàm nội bộ của lớp MarshalByRefObject, như AppDomain.SetData
     __atomic_store_n(&m->ins, c, __ATOMIC_RELEASE);

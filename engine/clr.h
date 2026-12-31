@@ -338,8 +338,8 @@ u64 native_stub(const char *dll, const char *name, ApiFn fn); // run.c
 u64 call_native(ClrThread *t, u64 fn, int n, const u64 *a, bool keep_err); u64 vcall(ClrThread *t, u64 p, int slot, int n, const u64 *a);
 u64 com_out(ClrThread *t, Object *o, Class *itf, u8 nt); Object *com_in(ClrThread *t, u64 p); void com_release(ClrThread *t, u64 p); u64 rcw_itf(ClrThread *t, Object *o, Class *itf); Object *ccw_object(u64 p); u32 itf_base(Class *c); // con trỏ COM: com_out đã AddRef, com_in không nhận quyền giữ
 void var_out(ClrThread *t, Object *o, u8 *n); Object *var_in(ClrThread *t, const u8 *n); u64 sa_from(ClrThread *t, Array *a, u32 vt); Array *sa_to(ClrThread *t, u64 p, Class *want, u32 vt); void sa_back(ClrThread *t, u64 p, Array *a, u32 vt); void sa_free(ClrThread *t, u64 p); // VARIANT, SAFEARRAY
-Class *disp_class(void); bool disp_ok(Object *o); void disp_table(u64 *v); u32 sa_vt(Class *e); _Noreturn void no_disp(ClrThread *t);
-bool cls_is_com(Class *c); bool com_has(ClrThread *t, Object *o, Class *itf); Method *com_method(Method *decl); void com_ctor(ClrThread *t, u8 *a, void *r); // COM: clr_native.c
+Class *disp_class(void); bool disp_ok(Object *o); bool cls_vis(Class *c); Class *def_itf(Class *c); void disp_table(u64 *v); u32 sa_vt(Class *e); _Noreturn void no_disp(ClrThread *t);
+bool cls_is_com(Class *c); bool com_has(ClrThread *t, Object *o, Class *itf); Method *com_method(Method *decl); void com_ctor(ClrThread *t, u8 *a, void *r); void com_cls_call(ClrThread *t, u8 *a, void *r); // COM: clr_native.c
 void pinvoke_prepare(ClrThread *t, Method *m);           // đặt m->icall
 u64 win(ClrThread *t, const char *dll, const char *fn, int n, const u64 *arg); // gọi API Windows từ C, cất GetLastError vào t->last_err
 #define WIN(dll, fn, ...) win(t, dll, #fn, (int)(sizeof((u64[]){ __VA_ARGS__ }) / 8), (u64[]){ __VA_ARGS__ })
