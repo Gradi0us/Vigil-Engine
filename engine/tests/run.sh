@@ -127,9 +127,11 @@ VIGIL_VK_WSI=driver timeout 100 "$T/vk_thu" > "$T/vk_wsi.txt" 2>&1 && ok "swapch
     for n in d9_32 d8_32 d3dx_32 hlsl_32 luoi_32 gl_32 d10_32 d11_32; do [ -s "$G/$n.exe" ] && ve "$n.x64" $X "$G/$n.exe"; done
     for n in vkcube d3d9cube d3d11cube d3d12cube; do VIGIL_SHOT="$T/$n.%d.png:5" ve "$n.x64" $X "$G/$n.exe" 8; done
     ve d3d11luong.x64 $X "$G/d3d11luong.exe" 5
+    for n in ep11 ep12; do ve "$n.x64" $X "$G/$n.exe"; done
     fi
     if [ "$1" != nhanh ] && coi arm3d; then
         ve dstorage.arm64 $V "$G/dstorage.exe" 8
+        for n in ep11 ep12; do ve "$n.arm64" $V "$G/$n.exe"; done
         for n in hlsl dxgi d8 d9 d10 d11 d12 d3dx d2d gl luoi; do ve "$n.arm64" $V "$G/$n.exe"; done
         for n in d9_32 d8_32 d3dx_32 luoi_32 d11_32; do [ -s "$G/$n.exe" ] && ve "$n.arm64" $V "$G/$n.exe"; done
         for n in d3d9cube d3d11cube d3d12cube; do VIGIL_SHOT="$T/$n.arm64.%d.png:5" ve "$n.arm64" $V "$G/$n.exe" 8; done
