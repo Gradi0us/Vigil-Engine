@@ -1,6 +1,7 @@
 // Phần tiếng nằm ngoài nt_snd.c: mmio* của winmm (đọc ghi tệp RIFF, game đời cũ dùng để mở .wav).
 #include "nt_ext.h"
 #include "nt_mf.h"
+extern int host_unlink(const char *host); // nt_core_fsmeta.h: từ chối nút thiết bị
 #include <unistd.h>
 
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
@@ -27,7 +28,7 @@ static u64 open_file(Cpu *c, bool wide) { // (tên, *MMIOINFO, cờ). MMIOINFO x
     if (arg(c, 0)) { if (wide) w2a(P(u16, 0), -1, name, sizeof(name)); else snprintf(name, sizeof(name), "%s", P(char, 0)); }
     const bool found = name[0] && path_host(name, host, sizeof(host));
     if (fl & MMIO_EXIST) return found && !access(host, F_OK);
-    if (fl & MMIO_DELETE) return found && !unlink(host);
+    if (fl & MMIO_DELETE) return found && !host_unlink(host);
     Mmio *m = calloc(1, sizeof(*m));
     if (!m) return 0;
     m->write = fl & 3;

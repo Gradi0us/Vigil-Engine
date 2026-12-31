@@ -1264,6 +1264,7 @@ F(lp_load) {
 }
 static void w32(FILE *f, u32 v) { fwrite(&v, 4, 1, f); }
 static void w16(FILE *f, u16 v) { fwrite(&v, 2, 1, f); }
+extern bool host_device(const char *host); // nt_core_fsmeta.h
 F(lp_save) {
     Link *l = LP; char n[4096], h[4096], tmp[4200]; if (P(u16, 1)) w2a(P(u16, 1), -1, n, sizeof(n)); else if (l->file) snprintf(n, sizeof(n), "%s", l->file); else return E_INVALIDARG;
     if (!path_host(n, h, sizeof(h))) return 0x80070003u;
@@ -1280,7 +1281,7 @@ F(lp_save) {
     }
     for (int i = 1; i < L_N; i++) if (l->s[i]) { u16 t[4096]; size_t k = a2w(l->s[i], -1, t, 4096); if (k > 4095) k = 4095; w16(f, (u16)k); fwrite(t, 2, k, f); }
     w32(f, 0);
-    bool ok = !ferror(f); if (fclose(f) || !ok || rename(tmp, h)) { unlink(tmp); return 0x8007001Du; }
+    bool ok = !ferror(f); if (fclose(f) || !ok || host_device(h) || rename(tmp, h)) { unlink(tmp); return 0x8007001Du; }
     if (U32(2) || !l->file) { free(l->file); l->file = strdup(n); }
     l->dirty = false; return S_OK;
 }

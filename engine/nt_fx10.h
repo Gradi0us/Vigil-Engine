@@ -55,7 +55,7 @@ static void fx_const(FxSet *s, int cat) { // hằng số, tên hằng, {a,b,c,d}
         if (!hit) {
             Expr *e = assign_expr(); int n = e->t->k == K_NUM ? comps(e->t) : 0;
             if (e->k == E_INIT && n <= 4 && n) { for (int i = 0; i < e->n && s->nn < 4; i++) { if (!fold_expr(e->arg[i], v, &b)) err(t, 3084, "state value must be a literal"); s->num[s->nn++] = b == B_FLOAT ? v[0] : fu(b == B_UINT ? (float)v[0] : (float)(i32)v[0]); } s->ty = 1; continue; }
-            if (e->k == E_CAST && n > 1 && n <= 4 && fold_expr(&(Expr){ .k = E_CAST, .t = T_F1, .a = e->a, .at = t }, v, &b)) { for (int i = 0; i < n; i++) s->num[s->nn++] = v[0]; s->ty = 1; continue; }
+            if (e->k == E_CAST && n > 1 && n <= 4 && fold_expr(&(Expr){ .k = E_CAST, .t = T_F1, .a = e->a, .at = t }, v, &b)) { for (int i = 0; i < n && s->nn < 4; i++) s->num[s->nn++] = v[0]; s->ty = 1; continue; }
             if (!fold_expr(e, v, &b)) { Var *g = root_var(e); if (!g || (!g->cb && g->t->k != K_OBJ)) err(t, 3084, "state value must be a literal or an effect variable"); s->kind = 2; s->name = g->name; return; }
         }
         if (s->nn < 4) s->num[s->nn++] = v[0];
@@ -153,7 +153,7 @@ static void fx_code(struct Fx *f, FxSh *s, const char *text, size_t n, u32 flags
 static u32 fx_compile(const char *text, size_t n, u32 flags, int minor, Buf *out) { // text đã qua tiền xử lý. Gọi trong setjmp của run_fx
     struct Fx *f = NEW(struct Fx); cc->fx = f; f->obj_end = &f->obj; f->tech_end = &f->tech; cc->kind = SH_VS; cc->major = 4; cc->minor = minor; cc->rowm = !!(flags & 8); if (flags & 1u << 12) cc->compat = true;
     cc->main_file = "effect"; src_push(text, n, cc->main_file, cc->main_file, NULL); preprocess(); cc->blk = 0; block_in(); while (tk()->k != TK_EOF) { Attr a = { 0 }; global_decl(&a); }
-    buf_u32(&f->u, 0); u32 cnt[23] = { 0 }, nsh = 0, inl = 0;
+    buf_u32(&f->u, 0); u32 cnt[OT_CUBEA + 1] = { 0 }, nsh = 0, inl = 0;
     for (FxObj *o = f->obj; o; o = o->next) for (int i = 0; i < o->count; i++) if (o->sh && o->sh[i]) { fx_code(f, o->sh[i], text, n, flags); nsh++; }
     for (FxTech *t = f->tech; t; t = t->next) for (FxPass *p = t->pass; p; p = p->next) for (FxSet *s = p->set; s; s = s->next) if (s->kind == 7) { fx_code(f, s->sh, text, n, flags); nsh++; inl++; }
     u32 ncb = 0, nnum = 0, nobj = 0, ntech = 0, nstr = 0; for (int i = 0; i < cc->ncb; i++) { ncb++; nnum += (u32)cc->cbs[i]->n; } if (ncb > 60) err(tk(), 3059, "too many constant buffers");

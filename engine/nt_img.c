@@ -276,7 +276,8 @@ static u64 icon_group(u64 inst, u64 name, int want, bool cur) {
     u32 n = 0; const u8 *g = resource(inst, cur ? 12 : 14, name, &n); const u32 id = icon_pick(g, n, want, cur); const u8 *p = id ? resource(inst, cur ? 1 : 3, id, &n) : NULL;
     return p ? icon_bits(p, n, cur) : 0;
 }
-static bool has_resources(u64 inst) { const u8 *b = (const u8 *)(inst & ~3ull); if (rd16(b) != 0x5a4d) return false; const u8 *o = b + rd32(b + 0x3c) + 24; return rd32(o + (rd16(o) == 0x20b ? 112 : 96) + 16) != 0; }
+bool guest_range_ok(const void *p, size_t bytes, bool write); // nt_core.c
+static bool has_resources(u64 inst) { const u8 *b = (const u8 *)(inst & ~3ull); if (!guest_range_ok(b, 0x400, false) || rd16(b) != 0x5a4d || rd32(b + 0x3c) > 0x2f0) return false; const u8 *o = b + rd32(b + 0x3c) + 24; return rd32(o + (rd16(o) == 0x20b ? 112 : 96) + 16) != 0; }
 static bool std_known(u64 id, bool cur) { return id >= 32512 && (id <= (cur ? 32516u : 32518u) || (cur && ((id >= 32631 && id <= 32651) || id == 32671 || id == 32672))); }
 static u64 std_image(u64 id, bool cur) { return (cur ? STD_CURSOR : STD_ICON) + id; }
 static struct { u64 inst, name; u16 *text; bool cur; u64 h; } shared[256]; static int shared_n; // LoadIcon, LoadCursor trả cùng một hình cho cùng một tên
@@ -788,7 +789,7 @@ bool img_decode(const void *q, u64 n, int frame, ImgRaw *o) {
 typedef struct { u8 *p; u64 n, cap; bool bad; } Out;
 static void out_put(Out *o, const void *s, u64 n) { if (o->n + n > o->cap) { const u64 cap = MAX(o->cap * 2, o->n + n + 4096); u8 *p = realloc(o->p, cap); if (!p) { o->bad = true; return; } o->p = p; o->cap = cap; } memcpy(o->p + o->n, s, n); o->n += n; }
 static void out_b(Out *o, u32 v) { const u8 b = (u8)v; out_put(o, &b, 1); }
-static void out_le(Out *o, u32 v, int n) { for (int i = 0; i < n; i++) out_b(o, v >> i * 8); }
+static void out_le(Out *o, u32 v, int n) { for (int i = 0; i < n; i++) out_b(o, (u32)((u64)v >> i * 8)); }
 static void out_be(Out *o, u32 v, int n) { while (n--) out_b(o, v >> n * 8); }
 
 typedef struct { Out *o; u64 bits; int n; } BitOut;

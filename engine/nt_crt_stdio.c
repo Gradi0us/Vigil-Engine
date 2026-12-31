@@ -180,6 +180,7 @@ static int device_name(const char *s) {
     memcpy(t, s, n); t[n] = 0;
     return ieq(t, "NUL") ? 1 : ieq(t, "CON") || ieq(t, "CONOUT$") ? 2 : ieq(t, "CONIN$") ? 3 : 0;
 }
+extern bool host_device(const char *host); extern int host_unlink(const char *host); // nt_core_fsmeta.h: từ chối nút thiết bị của máy
 // Đọc tham số đường dẫn (chuỗi hẹp hay rộng) thành UTF-8 của Windows
 static bool win_arg(Cpu *c, const void *s, bool w, char *out) {
     if (!s) { *out = 0; crt_invalid(c, W_EINVAL); return false; }
@@ -242,7 +243,7 @@ static int do_open(Cpu *c, const void *name, bool w, int wf, int pmode) {
             if (write(host, d.uni == UNI_8 ? "\xef\xbb\xbf" : "\xff\xfe", d.uni == UNI_8 ? 3 : 2) < 0) { crt_fail(); close(host); return -1; }
         }
     } else if (wf & O_W_APPEND) lseek(host, 0, SEEK_END);
-    if (wf & O_W_TEMP) d.tmp = strdup(h);
+    if (wf & O_W_TEMP && !dev) d.tmp = strdup(h);
     int i = fd_add(d);
     if (i < 0) close(host);
     return i;
@@ -256,7 +257,7 @@ static int fd_close(int i) {
     pthread_mutex_unlock(&fd_mu);
     if (v.own_handle) { Cpu *c = &self->cpu; K32("CloseHandle", v.handle); }
     if (v.host > 2) close(v.host); // 0..2 của máy còn dùng cho nhật ký
-    if (v.tmp) { unlink(v.tmp); free(v.tmp); }
+    if (v.tmp) { host_unlink(v.tmp); free(v.tmp); }
     return 0;
 }
 
@@ -664,7 +665,7 @@ static int file_close(GFile *f, bool keep_slot) {
     if (EX(f)->commit && f->file >= 0 && fds[f->file].host >= 0) fsync(fds[f->file].host);
     drop_buf(f);
     if (f->file >= 0 && fd_close(f->file) < 0) r = -1;
-    if (f->tmpname) { unlink(f->tmpname); free(f->tmpname); f->tmpname = NULL; }
+    if (f->tmpname) { host_unlink(f->tmpname); free(f->tmpname); f->tmpname = NULL; }
     if (!keep_slot) file_release(f);
     return r;
 }
@@ -1936,7 +1937,7 @@ FN(_pclose) {
 // ======================== tệp và thư mục ========================
 #define HOST(var, i, w, bad) char var[PMAX]; if (!host_arg(c, P(void, i), w, var)) return bad
 static u64 ok_or_err(int r) { if (r < 0) { crt_fail(); return NEG; } return 0; }
-static u64 unlink_api(Cpu *c, bool w) { HOST(h, 0, w, NEG); int r = unlink(h); if (r < 0 && errno == EISDIR) errno = EACCES; return ok_or_err(r); }
+static u64 unlink_api(Cpu *c, bool w) { HOST(h, 0, w, NEG); int r = host_unlink(h); if (r < 0 && errno == EISDIR) errno = EACCES; return ok_or_err(r); }
 FN(remove) { return unlink_api(c, false); }
 FN(_wremove) { return unlink_api(c, true); }
 static u64 rename_api(Cpu *c, bool w) {
@@ -1954,6 +1955,7 @@ static u64 rename_api(Cpu *c, bool w) {
         char *slash = strrchr(b, '/');
         if (slash && strlen(slash + 1) == strlen(last)) strcpy(slash + 1, last);
     }
+    if (host_device(a) || host_device(b)) return ok_or_err(-1);
     return ok_or_err(rename(a, b));
 }
 FN(rename) { return rename_api(c, false); }
@@ -1981,6 +1983,7 @@ static u64 chmod_api(Cpu *c, bool w) {
     HOST(h, 0, w, NEG);
     struct stat st;
     if (stat(h, &st) < 0) { crt_fail(); return NEG; }
+    if (host_device(h)) return 0;
     return ok_or_err(chmod(h, m & 0x80 ? st.st_mode | 0200 : st.st_mode & ~(mode_t)0222));
 }
 FN(_chmod) { return chmod_api(c, false); }

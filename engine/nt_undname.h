@@ -88,11 +88,12 @@ static char *un_name(Un *u) { // tên đầy đủ, mẩu trong cùng đứng tr
 static const char *un_call(Un *u) {
     static const char *const cc[] = { "__cdecl", "__pascal", "__thiscall", "__stdcall", "__fastcall", "", "__clrcall", "__eabi", "__vectorcall" };
     int k = (*u->p - 'A') / 2;
-    if (*u->p < 'A' || k > 8) { u->bad = true; return ""; }
+    if (u->bad || *u->p < 'A' || k > 8) { u->bad = true; return ""; }
     u->p++;
     return cc[k];
 }
 static char *un_function(Un *u, const char *inner, const char *tail) { // sau quy ước gọi: kiểu trả về, tham số, Z. inner đã gồm quy ước gọi
+    if (u->bad) return u->pool;
     char *ret = *u->p == '@' ? (u->p++, un_keep(u, "", NULL, NULL)) : NULL; const char *cut = u->p;
     if (!ret) { if (*u->p == '?') u->p += 2; un_type(u, ""); }      // đọc qua để tới tham số, rồi đọc lại khi đã biết phần giữa
     char *args = un_args(u, false); const char *flag = "";

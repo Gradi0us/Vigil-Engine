@@ -113,7 +113,7 @@ static void ce_letter(CeIter *t, u32 u, u32 dw, u32 cw, u32 kana) {
     const char *x = expansion(u);
     if (x) { for (; *x; x++) ce_letter(t, (u8)*x, dw, cw & ~0x10u, 0); return; }
     u16 b = lo < 0x250 ? base_letter((u16)lo) : 0;
-    if (b && b < 0x80) { ce_push(t, 0x0Eu << 24 | (u32)latin_weight[b - 'a'] << 16, dw + (lo == 0x131 ? 1 : lo == 0xF8 ? 0x1F : 0x1C), cw, 0); return; }
+    if (b < 0x80 && isalpha(b)) { ce_push(t, 0x0Eu << 24 | (u32)latin_weight[(b | 32) - 'a'] << 16, dw + (lo == 0x131 ? 1 : lo == 0xF8 ? 0x1F : 0x1C), cw, 0); return; }
     bool kata = u >= 0x30A1 && u <= 0x30F6, small = false;
     int k = kana_index((u16)(kata ? u - 0x60 : u < 0x10000 ? u : 0), &small);
     if (k >= 0) { t->vowel = kana_vowel(k); ce_push(t, 0x22u << 24 | (2 + (u32)k * 2) << 16, dw, cw, kana | CK_KANA | (small ? CK_SMALL : 0) | (kata ? CK_KATA : 0)); return; }

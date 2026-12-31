@@ -93,7 +93,7 @@ static u32 dns_extract(const u8 *m, size_t n, bool wide, u64 *out) {
     for (u32 sec = 1; sec < 4 && !e; sec++) for (u32 i = 0; i < h[2 + sec] && !e; i++) {
         if (!(at = dns_name(m, n, at, name)) || at + 10 > n) { e = DNS_BAD_PACKET; break; }
         const u32 type = be16(m + at), ttl = dns_be32(m + at + 4), len = be16(m + at + 8); const size_t d = at + 10; if (d + len > n) { e = DNS_BAD_PACKET; break; }
-        u8 *r = calloc(1, 160 + 3 * 2300 + len * 12ull), *v = r + DNS_REC; if (!r) { e = 8; break; } // đủ cho ba tên và mọi đoạn TXT
+        u8 *r = calloc(1, 160 + 3 * 2300 + len * 16ull), *v = r + DNS_REC; if (!r) { e = 8; break; } // đủ cho ba tên và mọi đoạn TXT (đoạn rỗng: 1 byte thành con trỏ 8 byte và chữ 8 byte)
         DnsOut o = { r, 160, wide }; u32 size = 0; bool bad = false;
         *(u64 *)(void *)(r + 8) = dns_text(&o, name); *(u16 *)(void *)(r + 16) = (u16)type; *(u32 *)(void *)(r + 20) = sec | (wide ? 1u : 2u) << 3; *(u32 *)(void *)(r + 24) = ttl;
         if ((type == 1 && len == 4) || (type == 28 && len == 16)) memcpy(v, m + d, size = len);

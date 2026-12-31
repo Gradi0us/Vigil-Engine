@@ -53,7 +53,7 @@ typedef struct Class {
 } Class;
 typedef struct { Msg *m; int n, cap; u32 *fresh; bool hw; } List; // hw: hàng nhập liệu
 typedef struct Queue Queue;
-typedef struct Sent { struct Sent *next; int ban; u32 h, msg; u64 wp, lp, result, callback, data; bool uni, done, lost, nowait; Queue *from; } Sent; // ban: số thư của tiến trình khác, cộng 1
+typedef struct Sent { struct Sent *next; int ban; u32 h, msg; u64 wp, lp, result, callback, data; bool uni, done, lost, nowait, busy; Queue *from; struct Sent *up; } Sent; // lost: người gửi đã đi, bên nhận giải phóng. busy: đã ReplyMessage nhưng bên nhận còn cầm. up: thư đang xử lý dở bên ngoài thư này. ban: số thư của tiến trình khác, cộng 1
 struct Queue {
     Queue *next; Thread *t; u32 tid; pthread_cond_t cv; bool woken, quit; int quit_code;
     u32 fresh, clear, only;                         // QS_*: loại thông điệp mới tới từ lần ngó hàng đợi trước; bit phải xoá ở lần ngó này; PM_QS_* của lần ngó này
@@ -670,6 +670,7 @@ static u64 call_proc(u64 proc, bool proc_uni, u32 h, u32 msg, u64 wp, u64 lp, bo
 static void enqueue_sent(Queue *to, Sent *s);
 static u64 ban_run(Sent *s, Win *w);
 static void ban_answer(Sent *s, u64 r) { if (s->ban) ban_reply(s->ban - 1, r), s->ban = 0; }
+static void sent_free(Sent *s) { if (s->h == ~0u) free((void *)s->lp); free(s); }
 static void run_sent(Queue *q) { // không giữ khoá
     for (;;) {
         gui_lock();
@@ -677,7 +678,7 @@ static void run_sent(Queue *q) { // không giữ khoá
         if (!s) { gui_unlock(); return; }
         q->sent = s->next;
         Win *w = win_get(s->h);
-        Sent *up = q->cur;
+        s->up = q->cur;
         q->cur = s;
         gui_unlock();
         u64 r;
@@ -687,13 +688,12 @@ static void run_sent(Queue *q) { // không giữ khoá
             Hook *k = hooks[H_KEYBOARD_LL + 1]; while (k && k->h != box->hook) k = k->next;
             if (!k) for (k = hooks[H_MOUSE_LL + 1]; k && k->h != box->hook;) k = k->next;
             if (k && !k->dead) r = hook_run(k, 0, box->wp, box->lp); else { gui_unlock(); r = 0; }
-            if (s->lost) free((void *)s->lp);
         } else if (s->ban) { r = ban_run(s, w); ban_answer(s, r); }
         else r = w ? gui_send(s->h, s->msg, s->wp, s->lp, s->uni) : 0;
         gui_lock();
-        q->cur = up;
+        q->cur = s->up;
         if (!s->done) s->result = r;
-        s->done = true;
+        s->done = true; s->busy = false;
         bool mine = s->nowait || s->lost;
         if (s->callback && s->from) { // SendMessageCallback: gọi về trên luồng gửi, qua một thông điệp nội bộ
             push(&s->from->posted, (Msg){ .raw = RAW_CALLBACK, .wp = (u64)s });
@@ -701,7 +701,7 @@ static void run_sent(Queue *q) { // không giữ khoá
         }
         if (s->from && !s->lost) wake(s->from);
         gui_unlock();
-        if (mine) free(s);
+        if (mine) sent_free(s);
     }
 }
 static void enqueue_sent(Queue *to, Sent *s) { to->fresh |= QS_SEND_; Sent **p = &to->sent; while (*p) p = &(*p)->next; *p = s; wake(to); }
@@ -719,11 +719,11 @@ static u64 send_cross(Queue *to, u32 h, u32 msg, u64 wp, u64 lp, bool uni, doubl
         wait_q(me, left);
     }
     u64 r = s->result;
-    bool done = s->done;
-    if (!done) s->lost = true;
+    const bool done = s->done, mine = done && !s->busy;
+    if (!mine) s->lost = true;
     me->woken = true; // có thể đã nuốt mất tín hiệu của thông điệp khác
     gui_unlock();
-    if (done && !s->lost) free(s);
+    if (mine) free(s);
     if (ok) *ok = done;
     return r;
 }
@@ -1592,7 +1592,7 @@ static bool low_hook(const ScreenEvent *e, bool made, u64 extra) { // true: móc
     if (h->q == queue()) r = hook_run(h, 0, wp, lp);
     else { Sent *p = calloc(1, sizeof(*p)); Queue *me = queue(); if (p) { // nhờ luồng kia chạy, quá 300 ms thì bỏ qua như Windows
             struct { u64 wp, lp; u32 hook; } *box = malloc(sizeof(*box) + 48);
-            if (box) { box->wp = wp; box->hook = h->h; memcpy(box + 1, (void *)lp, key ? sizeof(k) : sizeof(m)); box->lp = (u64)(box + 1); *p = (Sent){ .h = ~0u, .lp = (u64)box, .from = me }; enqueue_sent(h->q, p); const double end = screen_ms() + 300; while (!p->done && screen_ms() < end) { if (me->sent) { gui_unlock(); run_sent(me); gui_lock(); continue; } wait_q(me, end - screen_ms()); } r = p->result; if (p->done) free(p), free(box); else p->lost = true, r = 0; me->woken = true; } else free(p); }
+            if (box) { box->wp = wp; box->hook = h->h; memcpy(box + 1, (void *)lp, key ? sizeof(k) : sizeof(m)); box->lp = (u64)(box + 1); *p = (Sent){ .h = ~0u, .lp = (u64)box, .from = me }; enqueue_sent(h->q, p); const double end = screen_ms() + 300; while (!p->done && screen_ms() < end) { if (me->sent) { gui_unlock(); run_sent(me); gui_lock(); continue; } wait_q(me, end - screen_ms()); } r = p->done ? p->result : 0; if (p->done && !p->busy) free(p), free(box); else p->lost = true; me->woken = true; } else free(p); }
         gui_unlock(); }
     deep--;
     return r != 0;
@@ -1989,7 +1989,7 @@ API(user32_ReplyMessage) { // người gửi được đi tiếp ngay, còn run_
     if (ok) {
         ban_answer(s, arg(c, 0));
         s->result = arg(c, 0);
-        s->done = s->lost = true; // lost: send_cross không giải phóng, run_sent sẽ làm
+        s->done = s->busy = true;
         if (s->from) wake(s->from);
     }
     gui_unlock();
@@ -2271,8 +2271,12 @@ void gui_thread_exit(Thread *t) {
     for (int i = 0; i < H_KINDS; i++) for (Hook *k = hooks[i]; k; k = k->next) if (k->q == q) k->dead = true;
     for (u32 i = 0; i < win_n; i++) if (wins[i]->h && wins[i]->q == q) unlink_win(wins[i]), free_win(wins[i]); // cửa sổ đang huỷ dở khi luồng tắt
     for (Queue **p = &queues; *p; p = &(*p)->next) if (*p == q) { *p = q->next; break; }
-    for (Sent *s = q->sent, *n; s; s = n) { n = s->next; s->done = true; ban_answer(s, 0); if (s->from && !s->lost && !s->nowait) wake(s->from); else free(s); }
-    for (Queue *o = queues; o; o = o->next) for (Sent *s = o->sent; s; s = s->next) if (s->from == q) s->from = NULL, s->lost = true, s->callback = 0;
+    for (Sent *s = q->sent, *n; s; s = n) { n = s->next; s->done = true; ban_answer(s, 0); if (s->from && !s->lost && !s->nowait) wake(s->from); else sent_free(s); }
+    for (Sent *s = q->cur, *n; s; s = n) { n = s->up; const bool wait = s->from && !s->lost && !s->nowait; ban_answer(s, 0); s->done = true; s->busy = false; if (wait) wake(s->from); else sent_free(s); } // luồng tắt ngay trong hàm cửa sổ
+    for (Queue *o = queues; o; o = o->next) {
+        for (Sent *s = o->sent; s; s = s->next) if (s->from == q) s->from = NULL, s->lost = true, s->callback = 0;
+        for (Sent *s = o->cur; s; s = s->up) if (s->from == q) s->from = NULL, s->lost = true, s->callback = 0;
+    }
     hotkeys_drop(0, q);
     t->gui = NULL;
     gui_unlock();

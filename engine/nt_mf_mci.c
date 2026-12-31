@@ -388,7 +388,7 @@ static u32 word(const u8 *p, int before, int at) { u32 v; memcpy(&v, p + (wow_on
 static void put_word(u8 *p, int before, int at, u32 v) { memcpy(p + (wow_on ? 4 : 8) * before + at, &v, 4); }
 static void put_cell(u8 *p, int before, int at, u64 v) { memcpy(p + (wow_on ? 4 * before : 8 * before) + at, &v, wow_on ? 4 : 8); }
 static const char *text(u64 at, bool wide, char *b, size_t cap) { if (!at) return NULL; if (wide) w2a((const u16 *)at, -1, b, cap); else snprintf(b, cap, "%s", (const char *)at); return b; }
-static u32 text_out(u64 at, u32 n, const char *s, bool wide) { if (!at || !n) return E_NULL; if (wide) { n /= 2; a2w(s, -1, (u16 *)at, n); ((u16 *)at)[n - 1] = 0; } else snprintf((char *)at, n, "%s", s); return strlen(s) >= n ? E_SMALL : 0; }
+static u32 text_out(u64 at, u32 n, const char *s, bool wide) { if (!at || !n) return E_NULL; if (wide) { if (!(n /= 2)) return E_NULL; a2w(s, -1, (u16 *)at, n); ((u16 *)at)[n - 1] = 0; } else snprintf((char *)at, n, "%s", s); return strlen(s) >= n ? E_SMALL : 0; }
 static u32 c_open(u8 *p, u32 f, bool wide) { // { gọi lại, số thiết bị, kiểu, tệp, bí danh, kiểu cửa sổ, cha }
     char type[64], file[1024], alias[128]; Open o = { 0 }; u32 id = 0; if (!p) return E_NULL;
     if (f & 0x2000) { const u64 t = cell(p, 1, 4); if (f & 0x1000) { for (int i = 0; i < COUNT(kinds); i++) if (kinds[i].devtype == (t & 0xffff)) o.type = kinds[i].name; if (!o.type) return E_NODRIVER; } else o.type = text(t, wide, type, sizeof type); }

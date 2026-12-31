@@ -240,14 +240,21 @@ static void streams_follow(const char *a, const char *b, bool move) { // b NULL:
     for (int i = 0; i < n; i++) { snprintf(x, sizeof x, "%s:%s", a, v[i]); if (!b) { unlink(x); continue; } snprintf(y, sizeof y, "%s:%s", b, v[i]); if (move) rename(x, y); else if (!do_copy(x, y, false)) stream_base(y); }
     names_free(v, n);
 }
+static bool in_drive_c(const char *host) { const size_t n = strlen(vg_root); return n && !strncmp(host, vg_root, n) && host[n] == '/'; } // chỉ ở ổ C mọi tên có ':' mới chắc là do ta tạo; ngoài đó có thể là tệp thật của người dùng ("12:30.txt")
 static bool orphans_drop(const char *dir) { // chỉ còn dòng phụ của tệp đã mất (hệ tệp không có xattr để nhớ): với Windows thư mục này trống
     DIR *h = opendir(dir); bool ok = h != NULL; char p[PMAX + NAME_MAX + 2]; struct stat st; if (!h) return false;
     for (int pass = 0; pass < 2 && ok; pass++) { rewinddir(h); for (struct dirent *e; ok && (e = readdir(h));) { if (dot_name(e->d_name)) continue; snprintf(p, sizeof p, "%s/%s", dir, e->d_name); char *s = stream_sep(p); if (!s) { ok = false; break; } if (pass) unlink(p); else { *s = 0; ok = lstat(p, &st) && errno == ENOENT; } } }
     closedir(h); return ok;
 }
+// Tên như NUL, CON dẫn tới nút thiết bị của máy: chương trình không bao giờ được xóa, đổi tên hay đổi quyền nó. errno = EACCES
+bool host_device(const char *host);
+bool host_device(const char *host) { struct stat st; if (!strncmp(host, "/proc/self/fd/", 14) || (!lstat(host, &st) && (S_ISCHR(st.st_mode) || S_ISBLK(st.st_mode)))) { errno = EACCES; return true; } return false; }
+int host_unlink(const char *host);
+int host_unlink(const char *host) { return host_device(host) ? -1 : unlink(host); }
 static int host_remove(const char *host, const struct stat *st) {
+    if (S_ISCHR(st->st_mode) || S_ISBLK(st->st_mode)) { errno = EACCES; return -1; }
     FileMeta m; const bool streams = meta_read(host, -1, st, &m) && m.attr & META_STREAMS; int r = S_ISDIR(st->st_mode) ? rmdir(host) : unlink(host);
-    if (r && S_ISDIR(st->st_mode) && errno == ENOTEMPTY) { if (orphans_drop(host)) r = rmdir(host); else errno = ENOTEMPTY; }
+    if (r && S_ISDIR(st->st_mode) && errno == ENOTEMPTY) { if (in_drive_c(host) && orphans_drop(host)) r = rmdir(host); else errno = ENOTEMPTY; }
     if (!r && streams) streams_follow(host, NULL, false);
     return r;
 }

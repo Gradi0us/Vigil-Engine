@@ -6,6 +6,7 @@
 #include "mf_dec.h"
 #include "snd.h"
 #include "nt_mf.h"
+extern int host_unlink(const char *host); // nt_core_fsmeta.h: từ chối nút thiết bị
 #include <stdarg.h>
 #include <unistd.h>
 #include <errno.h>
@@ -367,7 +368,7 @@ typedef struct { u64 vt; _Atomic u32 ref; int fd; void *stream; u64 pos; char *p
 #define BY P(Bytes, 0)
 F(y_qi) { u64 *o = P(u64, 2); if (!o) return E_POINTER; *o = 0; if (!guid_eq(P(Guid, 1), &IID_IUnknown) && !guid_eq(P(Guid, 1), &IID_IMFByteStream)) return E_NOINTERFACE; atomic_fetch_add(&BY->ref, 1); *o = (u64)BY; return S_OK; }
 F(y_addref) { return atomic_fetch_add(&BY->ref, 1) + 1; }
-F(y_release) { Bytes *b = BY; const u32 n = atomic_fetch_sub(&b->ref, 1) - 1; if (!n) { if (b->fd >= 0) close(b->fd); if (b->gone && b->path) unlink(b->path); release(b->stream); free(b->path); free(b); } return n; }
+F(y_release) { Bytes *b = BY; const u32 n = atomic_fetch_sub(&b->ref, 1) - 1; if (!n) { if (b->fd >= 0) close(b->fd); if (b->gone && b->path) host_unlink(b->path); release(b->stream); free(b->path); free(b); } return n; }
 static u64 by_len(Bytes *b) { if (b->fd >= 0) { const off_t n = lseek(b->fd, 0, SEEK_END); return n < 0 ? 0 : (u64)n; } u64 st[10] = { 0 }; const u64 a[2] = { (u64)st, 1 }; com_call(b->stream, 12, 2, a); return st[2]; }
 static u32 by_read(Bytes *b, void *p, u32 n) { u32 k = 0; if (b->fd >= 0) { const ssize_t r = pread(b->fd, p, n, (off_t)b->pos); k = r > 0 ? (u32)r : 0; } else { const u64 s[3] = { b->pos, 0, 0 }, a[3] = { (u64)p, n, (u64)&k }; com_call(b->stream, 5, 3, s); com_call(b->stream, 3, 3, a); } b->pos += k; return k; }
 F(y_caps) { *P(u32, 1) = 1 | 4 | (BY->write ? 2 : 0); return S_OK; }

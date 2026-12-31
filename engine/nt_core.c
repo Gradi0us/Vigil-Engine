@@ -3027,6 +3027,8 @@ static bool wild(const u8 *p, const u8 *s) {
     }
 }
 static bool wild_match(const char *p, const char *s) { return !strcmp(p, "*.*") || wild((const u8 *)p, (const u8 *)s); }
+bool name_like(const char *pattern, const char *name);
+bool name_like(const char *pattern, const char *name) { return wild_match(pattern, name); } // cho cmd nhỏ: '[' chỉ là một chữ thường, khác fnmatch
 static char **dir_match(const char *host, const u16 *pat, int pn, bool dots, int *n) { // pat: mẫu NT. NULL nếu không mở được
     DIR *d = opendir(host); char **v; int cap = 32; bool all = pn == 1 && pat[0] == '*';
     if (!d) return NULL;
@@ -3330,6 +3332,7 @@ static u32 do_move(const char *a, const char *b, u32 flags) {
 }
 // Cho cmd nhỏ và SHFileOperation: đường dẫn kiểu Windows, trả mã lỗi
 static u32 tree_delete(const char *h) {
+    struct stat top; if (lstat(h, &top) || !S_ISDIR(top.st_mode)) return do_delete(h, true); // liên kết: không được đi vào xóa ruột của đích
     DIR *d = opendir(h); u32 r = 0;
     for (struct dirent *e; d && (e = readdir(d));) {
         char b[PMAX]; struct stat st;
@@ -6663,7 +6666,7 @@ F(_llseek) { i64 r = file_seek(c, U32(0), I32(1), U32(2)); return r < 0 ? BAD32 
 F(OpenFile) {
     const char *p = P(char, 0); u8 *o = P(u8, 1); u32 st = U32(2); char f[PMAX]; u64 h;
     memset(o, 0, 136); o[0] = 136; o[1] = 1; if (path_full(p, f, sizeof f)) snprintf((char *)o + 8, 128, "%s", f);
-    if (st & 0x200) { char t[PMAX]; if (host_of(c, p, t) && !unlink(t)) return 1; return BAD32; } // OF_DELETE
+    if (st & 0x200) { char t[PMAX]; if (host_of(c, p, t) && !host_unlink(t)) return 1; return BAD32; } // OF_DELETE
     h = st & 0x1000 ? (u32)file_open(c, p, 0xC0000000u, 3, 2, 0) : lopen(c, p, st);
     if (h == BAD32) *(u16 *)(o + 2) = (u16)get_err(c); else if (st & 0x4000) handle_close(h); // OF_EXIST: chỉ hỏi có hay không
     return h;

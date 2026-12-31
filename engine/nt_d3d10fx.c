@@ -28,7 +28,7 @@ struct Ty { u64 vt; const char *name; u32 kind, elems, total, stride, packed, la
 typedef struct { const char *name; u32 type, slot, count; } Bind;
 typedef struct { const u8 *code; u32 len; const char *so; void *obj; Bind *b; int nb; } Shd;
 typedef struct { u8 d[68]; void *obj; char *tex; } State; // tex: biến texture gắn trong khối sampler
-struct Var { u64 vt; Fx *e; Ty *t; const char *name, *sem; u32 off, bind, flags, iv; Var *ann; u32 nann; Cb *cb; u8 *mem; u32 first; Var *elem, *memb; union { void **res; State *st; Shd *sh; const char **str; }; }; // first: phần tử đầu khi là con của mảng
+struct Var { u64 vt; Fx *e; Ty *t; const char *name, *sem; u32 off, bind, flags, iv; Var *ann; u32 nann; Cb *cb; u8 *mem; u32 cap, first; Var *elem, *memb; union { void **res; State *st; Shd *sh; const char **str; }; }; // cap: số byte còn lại từ mem. first: phần tử đầu khi là con của mảng
 struct Cb { Var v; u32 size, nvar; u8 *data; bool dirty, tb; void *buf, *srv, *own_buf, *own_srv; };  // buf, srv: đang dùng. own: của hiệu ứng
 typedef struct { u32 st, index, kind, nn, num[4]; Var *v; u32 k; Var *ix; } Set;
 struct Pass { u64 vt; Fx *e; const char *name; Var *ann; u32 nann, nset; Set *set; Var inl[3]; Shd shd[3]; };
@@ -48,13 +48,13 @@ static u32 at32(Fx *e, u32 o) { u32 v = 0; if ((u64)o + 4 > e->un) { e->bad = tr
 static const char *text(Fx *e, u32 o) { if (!o) return NULL; if (o >= e->un || !memchr(e->u + o, 0, e->un - o)) { e->bad = true; return NULL; } return (const char *)e->u + o; }
 static Ty *type_at(Fx *e, u32 o, int deep) {
     Ty *t = al(e, sizeof *t); t->vt = vt_ty; if (deep > 16) { e->bad = true; return t; }
-    t->name = text(e, at32(e, o)); t->kind = at32(e, o + 4); t->elems = at32(e, o + 8); t->total = at32(e, o + 12); t->stride = at32(e, o + 16); t->packed = at32(e, o + 20); if (e->bad) return t;
+    t->name = text(e, at32(e, o)); t->kind = at32(e, o + 4); t->elems = at32(e, o + 8); t->total = at32(e, o + 12); t->stride = at32(e, o + 16); t->packed = at32(e, o + 20); if (t->elems > 65536) e->bad = true; if (e->bad) return t;
     u32 w = at32(e, o + 24);
     if (t->kind == 1) { t->lay = w & 7; t->scalar = w >> 3 & 31; t->rows = w >> 8 & 7; t->cols = w >> 11 & 7; t->colm = w >> 14 & 1; if (!t->rows || !t->cols || t->rows > 4 || t->cols > 4) e->bad = true; }
     else if (t->kind == 2) t->obj = w;
     else if (t->kind == 3) { if (w > 4096) { e->bad = true; return t; } t->nmem = w; t->mem = al(e, w * sizeof(Mem)); for (u32 i = 0; i < w && !e->bad; i++) { u32 q = o + 28 + 16 * i; t->mem[i] = (Mem){ text(e, at32(e, q)), text(e, at32(e, q + 4)), at32(e, q + 8), type_at(e, at32(e, q + 12), deep + 1) }; } }
     else e->bad = true;
-    if (t->elems > 65536 || t->total > 1u << 20) e->bad = true;
+    if (t->elems > 65536 || t->total > 1u << 20 || (u64)t->stride * t->elems > 1u << 24) e->bad = true;
     t->el = t; if (t->elems) { t->el = al(e, sizeof *t); *t->el = *t; t->el->elems = 0; t->el->total = t->stride; t->el->packed = t->packed / t->elems; t->el->el = t->el; }
     return t;
 }
@@ -67,9 +67,9 @@ static void var_init(Fx *e, Var *v, Ty *t) { v->e = e; v->t = t; v->iv = iv_of(t
 static Var *annots(Fx *e, Rd *r, u32 *n) {
     *n = rd(r); if (*n > 4096) { r->bad = true; *n = 0; } Var *a = *n ? al(e, *n * sizeof(Var)) : NULL;
     for (u32 i = 0; i < *n && !r->bad && !e->bad; i++) {
-        Var *v = &a[i]; v->name = text(e, rd(r)); var_init(e, v, type_at(e, rd(r), 0)); v->flags = 2; u32 k = v->t->elems ? v->t->elems : 1;
+        Var *v = &a[i]; v->name = text(e, rd(r)); var_init(e, v, type_at(e, rd(r), 0)); v->flags = 2; u32 k = v->t->elems ? v->t->elems : 1; if (v->iv > IV_MATRIX && v->iv != IV_STRING) v->iv = IV_VAR, v->vt = vt_iv[IV_VAR];
         if (v->iv == IV_STRING) { v->str = al(e, k * sizeof(char *)); for (u32 q = 0; q < k; q++) v->str[q] = text(e, rd(r)); }
-        else { u32 o = rd(r); v->mem = al(e, v->t->total + 16); if (o >= e->un) e->bad = true; else memcpy(v->mem, e->u + o, v->t->total < e->un - o ? v->t->total : e->un - o); }
+        else { u32 o = rd(r); v->mem = al(e, v->t->total + 16); v->cap = v->t->total; if (o >= e->un) e->bad = true; else memcpy(v->mem, e->u + o, v->t->total < e->un - o ? v->t->total : e->un - o); }
     }
     return a;
 }
@@ -143,15 +143,15 @@ static u32 fx_load(Fx *e, const u8 *p, size_t n) { // p: khối FX10
     u32 h[19]; memcpy(h, p, 76); if (h[0] != 0xfeff1001 && h[0] != 0xfeff1011) return E_FAIL;
     if (h[4] || h[5] || h[6]) return E_NOTIMPL; // hiệu ứng con dùng biến của pool
     if (h[1] > 4096 || h[2] > 65536 || h[3] > 65536 || h[7] > 65536 || h[8] > n - 76) return E_FAIL;
-    if (!(e->blob = malloc(n))) return E_OUTOFMEMORY;
+    if (!(e->blob = calloc(1, n + 1))) return E_OUTOFMEMORY;
     memcpy(e->blob, p, n); e->u = e->blob + 76; e->un = h[8]; Rd r = { e->blob, n, 76 + (size_t)h[8], false };
     e->cb = al(e, h[1] * sizeof(Cb)); e->var = al(e, (h[2] + h[3]) * sizeof(Var)); e->tech = al(e, h[7] * sizeof(Tech)); if (e->bad) return E_OUTOFMEMORY; static Ty cbt[2] = { { .kind = 2, .obj = OT_CB, .name = "cbuffer" }, { .kind = 2, .obj = OT_CB, .name = "tbuffer" } }; cbt[0].vt = cbt[1].vt = vt_ty; cbt[0].el = &cbt[0]; cbt[1].el = &cbt[1];
     for (u32 i = 0; i < h[1]; i++) {
         Cb *b = &e->cb[i]; b->v.name = text(e, rd(&r)); b->size = rd(&r); u32 fl = rd(&r); b->nvar = rd(&r); b->v.bind = rd(&r); b->tb = fl & 1; b->v.e = e; b->v.t = &cbt[b->tb]; b->v.iv = IV_CB; b->v.vt = vt_iv[IV_CB]; b->v.ann = annots(e, &r, &b->v.nann); if (r.bad || e->bad || b->size > 65536 || b->nvar > h[2] - e->nnum) return E_FAIL;
-        b->size = (b->size + 15) & ~15u; b->data = al(e, b->size + 64); b->v.mem = b->data; b->v.cb = b; e->ncb++;
+        b->size = (b->size + 15) & ~15u; b->data = al(e, b->size + 64); b->v.mem = b->data; b->v.cap = b->size; b->v.cb = b; e->ncb++;
         for (u32 k = 0; k < b->nvar; k++) {
             Var *v = &e->var[e->nnum++]; v->name = text(e, rd(&r)); var_init(e, v, type_at(e, rd(&r), 0)); v->sem = text(e, rd(&r)); v->off = rd(&r); u32 def = rd(&r); v->flags = rd(&r); v->bind = v->flags & 4 ? v->off : 0; v->cb = b; v->ann = annots(e, &r, &v->nann); if (r.bad || e->bad || v->iv > IV_MATRIX || v->off > b->size) return E_FAIL;
-            v->mem = b->data + v->off; if (v->t->total > b->size - v->off) v->t->total = b->size - v->off; // phần tử cuối không có đệm
+            v->mem = b->data + v->off; v->cap = b->size - v->off; if (v->t->total > b->size - v->off) v->t->total = b->size - v->off; // phần tử cuối không có đệm
             if (def) { if (def >= e->un) return E_FAIL; u32 z = v->t->total < e->un - def ? v->t->total : e->un - def; memcpy(v->mem, e->u + def, z); }
         }
         b->dirty = true;
@@ -214,12 +214,12 @@ F(v_ann_n) { return ann_n(V->ann, V->nann, P(char, 1)); }
 static pthread_mutex_t kid_mu = PTHREAD_MUTEX_INITIALIZER;
 static Var *member(Var *v, u32 i) {
     if (!v->e || !v->t || v->t->kind != 3 || v->t->elems || i >= v->t->nmem) return &no_var[IV_VAR];
-    pthread_mutex_lock(&kid_mu); if (!v->memb) { Var *m = al(v->e, v->t->nmem * sizeof(Var)); for (u32 k = 0; m && k < v->t->nmem; k++) { Mem *q = &v->t->mem[k]; var_init(v->e, &m[k], q->t); m[k].name = q->name; m[k].sem = q->sem; m[k].off = v->off + q->off; m[k].cb = v->cb; m[k].mem = v->mem + q->off; } v->memb = m; } pthread_mutex_unlock(&kid_mu); return v->memb ? &v->memb[i] : &no_var[IV_VAR];
+    pthread_mutex_lock(&kid_mu); if (!v->memb) { Var *m = al(v->e, v->t->nmem * sizeof(Var)); for (u32 k = 0; m && k < v->t->nmem; k++) { Mem *q = &v->t->mem[k]; var_init(v->e, &m[k], q->t); if (m[k].iv > IV_MATRIX) m[k].iv = IV_VAR, m[k].vt = vt_iv[IV_VAR]; m[k].name = q->name; m[k].sem = q->sem; m[k].off = v->off + q->off; m[k].cb = v->cb; if (v->mem && q->off < v->cap) m[k].mem = v->mem + q->off, m[k].cap = v->cap - q->off; else m[k].iv = IV_VAR, m[k].vt = vt_iv[IV_VAR]; } v->memb = m; } pthread_mutex_unlock(&kid_mu); return v->memb ? &v->memb[i] : &no_var[IV_VAR];
 }
 static Var *element(Var *v, u32 i) {
     if (!v->e || !v->t || (v->t->elems ? i >= v->t->elems : i || v->iv == IV_CB)) return &no_var[IV_VAR];
     if (!v->t->elems) return v;
-    pthread_mutex_lock(&kid_mu); if (!v->elem) { Var *m = al(v->e, v->t->elems * sizeof(Var)); for (u32 k = 0; m && k < v->t->elems; k++) { m[k] = *v; m[k].elem = m[k].memb = NULL; m[k].t = v->t->el; m[k].off = v->off + k * v->t->stride; if (v->mem) m[k].mem = v->mem + k * v->t->stride; m[k].first = k; if (v->iv == IV_SHADER) m[k].sh = v->sh + k; else if (v->iv == IV_STRING) m[k].str = v->str + k; else if (v->iv >= IV_BLEND) m[k].st = v->st + k; else if (v->iv >= IV_SRV) m[k].res = v->res + k; } v->elem = m; } pthread_mutex_unlock(&kid_mu); return v->elem ? &v->elem[i] : &no_var[IV_VAR];
+    pthread_mutex_lock(&kid_mu); if (!v->elem) { Var *m = al(v->e, v->t->elems * sizeof(Var)); for (u32 k = 0; m && k < v->t->elems; k++) { m[k] = *v; m[k].elem = m[k].memb = NULL; m[k].t = v->t->el; m[k].off = v->off + k * v->t->stride; if (v->mem) { const u32 at = k * v->t->stride; const bool in = at < v->cap; m[k].mem = in ? v->mem + at : v->mem; m[k].cap = in ? v->cap - at : 0; } m[k].first = k; if (v->iv == IV_SHADER) m[k].sh = v->sh + k; else if (v->iv == IV_STRING) m[k].str = v->str + k; else if (v->iv >= IV_BLEND) m[k].st = v->st + k; else if (v->iv >= IV_SRV) m[k].res = v->res + k; } v->elem = m; } pthread_mutex_unlock(&kid_mu); return v->elem ? &v->elem[i] : &no_var[IV_VAR];
 }
 F(v_mem_i) { return (u64)member(V, U32(1)); }
 F(v_mem_n) { Var *v = V; if (v->t && v->t->kind == 3) for (u32 i = 0; i < v->t->nmem; i++) if (is(v->t->mem[i].name, P(char, 1))) return (u64)member(v, i); return (u64)&no_var[IV_VAR]; }
@@ -229,7 +229,7 @@ F(v_cb) { Var *v = V; return (u64)(v->cb && v->iv != IV_CB ? &v->cb->v : &no_var
 #define AS(n, k) F(v_as_##n) { return (u64)(V->iv == (k) ? V : &no_var[k]); }
 AS(scalar, IV_SCALAR) AS(vector, IV_VECTOR) AS(matrix, IV_MATRIX) AS(string, IV_STRING) AS(srv, IV_SRV) AS(rtv, IV_RTV) AS(dsv, IV_DSV) AS(cb, IV_CB) AS(shader, IV_SHADER) AS(blend, IV_BLEND) AS(dss, IV_DSS) AS(rast, IV_RAST) AS(samp, IV_SAMP)
 static void touch(Var *v) { if (v->cb) v->cb->dirty = true; }
-static u32 room(const Var *v) { return v->iv == IV_CB ? v->cb->size : v->cb ? v->cb->size - v->off : v->t->total; }
+static u32 room(const Var *v) { return v->cap; }
 F(v_raw_set) { Var *v = V; if (!v->e || !v->mem || !P(void, 1)) return E_FAIL; if ((u64)U32(2) + U32(3) > room(v)) return E_INVALIDARG; memcpy(v->mem + U32(2), P(void, 1), U32(3)); touch(v); return 0; }
 F(v_raw_get) { Var *v = V; if (!v->e || !v->mem || !P(void, 1)) return E_FAIL; if ((u64)U32(2) + U32(3) > room(v)) return E_INVALIDARG; memcpy(P(void, 1), v->mem + U32(2), U32(3)); return 0; }
 // Đổi giữa kiểu của chương trình (1 thực, 2 nguyên, 4 đúng/sai) và kiểu lưu trong hiệu ứng
@@ -244,7 +244,7 @@ static u32 num(u32 x, u32 from, u32 to) {
 static u32 cells(Var *v, u32 *p, u32 from, u32 n, u32 cols, u32 ty, bool set) { // từng phần tử một dòng thanh ghi
     if (!v->e || !p) return v->e ? E_INVALIDARG : E_FAIL;
     u32 have = count_of(v), room_ = room(v); if (from >= have) return n ? E_INVALIDARG : 0; if (n > have - from) n = have - from;
-    for (u32 i = 0; i < n; i++) for (u32 k = 0; k < cols; k++) { u32 o = (from + i) * (v->t->elems ? v->t->stride : 0) + 4 * k; if (o + 4 > room_) return 0; if (set) { u32 x = num(p[i * cols + k], ty, v->t->scalar); memcpy(v->mem + o, &x, 4); } else { u32 x; memcpy(&x, v->mem + o, 4); p[i * cols + k] = num(x, v->t->scalar, ty); } }
+    for (u32 i = 0; i < n; i++) for (u32 k = 0; k < cols; k++) { u64 o = (u64)(from + i) * (v->t->elems ? v->t->stride : 0) + 4 * k; if (o + 4 > room_) return 0; if (set) { u32 x = num(p[i * cols + k], ty, v->t->scalar); memcpy(v->mem + o, &x, 4); } else { u32 x; memcpy(&x, v->mem + o, 4); p[i * cols + k] = num(x, v->t->scalar, ty); } }
     if (set) touch(v);
     return 0;
 }
@@ -265,7 +265,7 @@ static u32 mats(Var *v, float *p, u32 from, u32 n, bool set, bool tr) { // p: ma
     if (!p) return E_INVALIDARG;
     u32 have = count_of(v), z = room(v); Ty *t = v->t;
     for (u32 i = 0; i < n && from + i < have; i++, p += 16) for (u32 r = 0; r < t->rows; r++) for (u32 k = 0; k < t->cols; k++) {
-        u32 o = (from + i) * (t->elems ? t->stride : 0) + (t->colm ? k * 16 + r * 4 : r * 16 + k * 4); float *q = tr ? &p[k * 4 + r] : &p[r * 4 + k]; if (o + 4 > z) continue;
+        u64 o = (u64)(from + i) * (t->elems ? t->stride : 0) + (t->colm ? k * 16 + r * 4 : r * 16 + k * 4); float *q = tr ? &p[k * 4 + r] : &p[r * 4 + k]; if (o + 4 > z) continue;
         u32 x; if (set) { memcpy(&x, q, 4); x = num(x, 1, t->scalar); memcpy(v->mem + o, &x, 4); } else { memcpy(&x, v->mem + o, 4); x = num(x, t->scalar, 1); memcpy(q, &x, 4); }
     }
     if (set) touch(v);
@@ -353,7 +353,7 @@ static u32 p_mask(Pass *p, u8 *m) {
     if (!m) return E_INVALIDARG;
     if (!p->e) return E_FAIL; // VS, GS, PS: mỗi tầng 1 + 2 + 16 + 2 byte
     for (u32 i = 0; i < p->nset; i++) {
-        Set *s = &p->set[i]; if (s->st >= 6 && s->st <= 8) { u32 o = (s->st == 6 ? 0u : s->st == 8 ? 1u : 2u) * 21; m[o] = 1; u32 k = pick_ix(s); if (!s->v || s->v->iv != IV_SHADER || k >= count_of(s->v)) continue; Shd *h = &s->v->sh[k]; for (int q = 0; q < h->nb; q++) for (u32 z = 0; z < (h->b[q].count ? h->b[q].count : 1); z++) { u32 at = h->b[q].slot + z; if (h->b[q].type == 3) { if (at < 16) mask_bit(m, o + 1, at); } else if (!h->b[q].type) { if (at < 14) mask_bit(m, o + 19, at); } else if (at < 128) mask_bit(m, o + 3, at); } continue; }
+        Set *s = &p->set[i]; if (s->st >= 6 && s->st <= 8) { u32 o = (s->st == 6 ? 0u : s->st == 8 ? 1u : 2u) * 21; m[o] = 1; u32 k = pick_ix(s); if (!s->v || s->v->iv != IV_SHADER || k >= count_of(s->v)) continue; Shd *h = &s->v->sh[k]; for (int q = 0; q < h->nb; q++) for (u32 z = 0; z < 128 && z < (h->b[q].count ? h->b[q].count : 1); z++) { u32 at = h->b[q].slot + z; if (h->b[q].type == 3) { if (at < 16) mask_bit(m, o + 1, at); } else if (!h->b[q].type) { if (at < 14) mask_bit(m, o + 19, at); } else if (at < 128) mask_bit(m, o + 3, at); } continue; }
         const u32 t = 63 + 2; // IA: 2 byte đệm đỉnh, 1 chỉ số, 1 bố cục, 1 kiểu hình
         if (s->st == 3 || s->st == 4) m[t + 3] = 1; else if (s->st == 1) m[t + 4] = 1; else if (s->st == 2) m[t + 5] = 1; else if (s->st == 0) m[t + 8] = 1;
     }

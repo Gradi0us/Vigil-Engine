@@ -95,7 +95,7 @@ static void soft_line(GL *g, const SV *a, const SV *b, bool reset) {
     SV A = *a, B = *b; if (t0 > 0) sv_mix(&A, a, b, t0); if (t1 < 1) sv_mix(&B, a, b, t1); float u[3], v[3]; to_win(g, &A, u); to_win(g, &B, v);
     if (g->rmode == 0x1C02) { hit_z(g, u[2]); hit_z(g, v[2]); return; } if (g->rmode == 0x1C01) { fb_put(g, reset ? 0x707 : 0x702); fb_vert(g, &A); fb_vert(g, &B); return; }
     int wide = MAX((int)(g->lw + 0.5f), 1); bool stip = g->en & E_STIPL; if (wide == 1 && !stip) { soft_kind(g, 1, true); soft_add(g, &A); soft_add(g, &B); return; }
-    int m = fabsf(v[0] - u[0]) >= fabsf(v[1] - u[1]) ? 0 : 1; float d = v[m] - u[m], sg = d < 0 ? -1 : 1, x0 = u[m] * sg, x1 = v[m] * sg; if (d == 0 || g->vp[2] == 0 || g->vp[3] == 0) return; // trục chính; đổi dấu để luôn đi về phía dương
+    int m = fabsf(v[0] - u[0]) >= fabsf(v[1] - u[1]) ? 0 : 1; float d = v[m] - u[m], sg = d < 0 ? -1 : 1, x0 = u[m] * sg, x1 = v[m] * sg; if (d == 0 || g->vp[2] == 0 || g->vp[3] == 0 || !(fabsf(d) < 1e5f) || !(fabsf(x0) < 1e6f)) return; // trục chính; đổi dấu để luôn đi về phía dương
     int i0 = (int)ceilf(x0 - 0.5f), n = (int)ceilf(x1 - 0.5f) - i0; float off = (float)wide / g->vp[3 - m]; soft_kind(g, 4, true); // điểm đầu có vẽ, điểm cuối thì không
     for (int k = 0; k < n;) {
         int e = n; if (stip) { u32 r = g->leg.lrep; bool on = g->leg.lstip >> (g->leg.lcount / r & 15) & 1; e = k; while (e < n && (g->leg.lstip >> (g->leg.lcount / r & 15) & 1) == on) { e++; g->leg.lcount++; } if (!on) { k = e; continue; } }
@@ -105,10 +105,10 @@ static void soft_line(GL *g, const SV *a, const SV *b, bool reset) {
 }
 static void soft_poly(GL *g, const Scx *x, SV *v, int n, int prov) { // v còn chỗ cho 14 đỉnh thêm sau mỗi lượt cắt; bị sửa tại chỗ
     if (g->shade == 0x1D00) { SV q = v[prov]; for (int k = 0; k < n; k++) { memcpy(v[k].c, q.c, 16); memcpy(v[k].s, q.s, 16); memcpy(v[k].bc, q.bc, 16); memcpy(v[k].bs, q.bs, 16); } }
-    SV *b = v + n + 14; for (int k = 0; k < 14 && n > 2; k++) if (plane_on(g, k)) {
+    SV *b = v + n + 14; const int most = n + 13; /* đa giác lõm có thể phình quá chỗ đã cấp */ for (int k = 0; k < 14 && n > 2; k++) if (plane_on(g, k)) {
         bool out = false; for (int i = 0; i < n && !out; i++) out = plane_at(g, &v[i], k) < 0; if (!out) continue; int m = 0;
-        for (int i = 0; i < n; i++) { const SV *p = &v[i], *q = &v[(i + 1) % n]; float d = plane_at(g, p, k), e = plane_at(g, q, k); if (d >= 0) b[m++] = *p; if ((d >= 0) != (e >= 0)) { sv_mix(&b[m], p, q, d / (d - e)); b[m++].edge = d >= 0 ? true : p->edge; } }
-        n = MIN(m, 1 << 20); memcpy(v, b, (size_t)n * sizeof *v);
+        for (int i = 0; i < n && m < most; i++) { const SV *p = &v[i], *q = &v[(i + 1) % n]; float d = plane_at(g, p, k), e = plane_at(g, q, k); if (d >= 0) b[m++] = *p; if ((d >= 0) != (e >= 0)) { sv_mix(&b[m], p, q, d / (d - e)); b[m++].edge = d >= 0 ? true : p->edge; } }
+        n = m; memcpy(v, b, (size_t)n * sizeof *v);
     }
     if (n < 3) return; double area = 0; float w0[3], wa[3], wb[3]; to_win(g, &v[0], w0); to_win(g, &v[1], wa); for (int k = 2; k < n; k++) { to_win(g, &v[k], wb); area += (double)(wa[0] - w0[0]) * (wb[1] - w0[1]) - (double)(wb[0] - w0[0]) * (wa[1] - w0[1]); memcpy(wa, wb, 12); }
     bool front = g->front == 0x901 ? area >= 0 : area <= 0; if (g->en & E_CULL && (g->cull == 0x408 || g->cull == (front ? 0x404u : 0x405u))) return;
@@ -177,7 +177,7 @@ static u32 pix_xf(GL *g, u32 p, double v) {
 L(glPixelTransferf) { u32 e = pix_xf(g, U32(0), argf(c, 1)); CHK(!e, e) return 0; }
 L(glPixelTransferi) { u32 e = pix_xf(g, U32(0), I32(1)); CHK(!e, e) return 0; }
 L(glPixelZoom) { g->leg.zx = argf(c, 0); g->leg.zy = argf(c, 1); return 0; }
-static float map_at(const GL *g, int k, float v) { const float *m = g->pmap[k].v; int n = g->pmap[k].n; return !m ? 0 : k < 6 ? m[(u32)(i32)v & (u32)(n - 1)] : m[(int)(sat(v) * (float)(n - 1) + 0.5f)]; } // 0: I_TO_I, 1: S_TO_S, 2..5: I_TO_RGBA, 6..9: R_TO_R..A_TO_A
+static float map_at(const GL *g, int k, float v) { const float *m = g->pmap[k].v; int n = g->pmap[k].n; return !m ? 0 : k < 6 ? m[(u32)(i32)v & (u32)(n - 1)] : m[(int)((v > 0 ? sat(v) : 0) * (float)(n - 1) + 0.5f)]; } // 0: I_TO_I, 1: S_TO_S, 2..5: I_TO_RGBA, 6..9: R_TO_R..A_TO_A
 static void map_put(GL *g, u32 map, int n, const void *p, u32 ty) {
     u32 k = map - 0xC70; if (k > 9) { err(g, 0x500); return; } if (n < 1 || n > 65536 || (k < 6 && n & (n - 1))) { err(g, 0x501); return; } float *v = malloc((size_t)n * 4); if (!v) { err(g, 0x505); return; }
     for (int i = 0; i < n; i++) { float x = ty == 0x1406 ? ((const float *)p)[i] : ty == 0x1405 ? k < 2 ? (float)((const u32 *)p)[i] : NUI(((const u32 *)p)[i]) : k < 2 ? ((const u16 *)p)[i] : NUS(((const u16 *)p)[i]); v[i] = k < 2 ? x : sat(x); }

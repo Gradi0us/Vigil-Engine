@@ -24,7 +24,7 @@ u64 wow_engine_at(Cpu *c, u64 at, int n, const u64 *v) { // at: cửa API của 
     if (!fn) die("chưa có hàm mà lớp 32 bit cần");
     memcpy(r, c->r, sizeof r);
     u64 f = ((c->r[RSP] - 8 * (u64)(n < 4 ? 4 : n)) & ~15ull) - 8;
-    memset((void *)f, 0, 40); memcpy((void *)(f + 8), v, 8 * (size_t)n);
+    memset((void *)f, 0, 40); if (n) memcpy((void *)(f + 8), v, 8 * (size_t)n);
     c->r[RSP] = f; c->r[RCX] = n > 0 ? v[0] : 0; c->r[RDX] = n > 1 ? v[1] : 0; c->r[R8] = n > 2 ? v[2] : 0; c->r[R9] = n > 3 ? v[3] : 0;
     u64 x = ((ApiFn)fn)(c);
     memcpy(c->r, r, sizeof r);

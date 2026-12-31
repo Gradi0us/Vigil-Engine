@@ -1040,6 +1040,7 @@ static u8 *il_image(int fd, u64 *len) {
     for (u32 k = 0; k < n; k++) { const u8 *s = o + 224 + 40 * k; if (rva - rd32(s + 12) < rd32(s + 16)) off = rva - rd32(s + 12) + rd32(s + 20); }
     u8 cor[24];
     if (!off || pread(fd, cor, 24, off) != 24 || (rd32(cor + 16) & 0x20003) == 3 || !(rd32(cor + 16) & 1)) return NULL; // ILONLY, và không đòi 32 bit
+    if (rd32(o + 60) > *len || grow + rd32(o + 60) < at + 264 + 40 * n) return NULL; // cỡ header do tệp khai: phải chứa đủ bảng section và nằm trong tệp
     u8 *b = malloc(*len + grow); // chừa chỗ cho header dài thêm: mọi phần dữ liệu lùi lại
     if (!b || pread(fd, b + grow, *len, 0) != (ssize_t)*len) { free(b); return NULL; }
     memcpy(b, h, at + 24);

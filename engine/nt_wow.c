@@ -391,7 +391,7 @@ static int scan_kind(const Nat *x, const u64 *v) { return !x->scan ? 0 : strstr(
 // Hàm trả về con trỏ tới vùng tĩnh của engine: chép xuống vùng thấp. Số dương: chừng ấy byte. -1: chuỗi, -2: chuỗi rộng, -3: struct lconv
 static const struct { const char *name; i8 copy; } copies[] = { { "localtime", 36 }, { "gmtime", 36 }, { "_localtime32", 36 }, { "_gmtime32", 36 }, { "_localtime64", 36 }, { "_gmtime64", 36 }, { "asctime", -1 }, { "D3D10GetVertexShaderProfile", -1 }, { "D3D10GetPixelShaderProfile", -1 }, { "D3D10GetGeometryShaderProfile", -1 }, { "D3DXGetVertexShaderProfile", -1 }, { "D3DXGetPixelShaderProfile", -1 }, { "ctime", -1 }, { "_ctime32", -1 }, { "_ctime64", -1 },
     { "strerror", -1 }, { "_strerror", -1 }, { "setlocale", -1 }, { "getenv", -1 }, { "inet_ntoa", -1 }, { "GetCommandLineA", -1 }, { "tmpnam", -1 }, { "_wcserror", -2 }, { "_wasctime", -2 }, { "_wctime", -2 }, { "_wgetenv", -2 }, { "GetCommandLineW", -2 }, { "_wsetlocale", -2 }, { "localeconv", -3 },
-    { "wine_get_version", -1 } };
+    { "wine_get_version", -1 }, { "_ecvt", -1 }, { "_fcvt", -1 }, { "_wctime32", -2 }, { "_wctime64", -2 }, { "_wtmpnam", -2 } };
 __thread int *wow_errno;                    // errno của engine cho luồng này, đã được chương trình hỏi tới
 extern u32 *wow_fmode; extern int crt_fmode;
 enum { NATS = 1 << 15, STUB32 = 8 };
@@ -927,11 +927,12 @@ static u32 copy_down(Nat *x, u64 r) { // mỗi hàm giữ một bản, lần g�
     return (u32)(u64)p;
 }
 // Chương trình chuyển tiếp struct đang mượn cho engine (DefWindowProc, CallNextHookEx...): đưa phần nó đã sửa lên trước, lấy phần engine sửa về sau
+static u32 peek(void *to, u64 from, u32 n);
 static void lent_sync(Lent *l, bool up) {
     u8 *low = (u8 *)(u64)l->at, *real = (u8 *)l->real;
     if (l->l) wow_conv(l->l, real, low, up);
     else if (up) { for (u32 b = 0; b < l->n; b++) if (low[b] != l->before[b]) real[b] = l->before[b] = low[b]; }
-    else { memcpy(low, real, l->n); memcpy(l->before, real, l->n); }
+    else { const u32 n = peek(low, l->real, l->n); memcpy(l->before, low, n); } // n lớn hơn struct thật: phần đuôi có thể đã bị gỡ
 }
 static u64 thunk(Cpu *c, Nat *x, ApiFn fn, u32 *a, u32 sp) {
     u64 v[96] = { 0 }; u32 *q = a, *top = (u32 *)self->stack_high;
@@ -1240,8 +1241,8 @@ int wow_message_layout(u32 msg, u64 w, u64 l) {
     case 0x4e: { // WM_NOTIFY: phần sau NMHDR tùy mã thông báo
         i32 code = l ? *(i32 *)(l + 16) : 0;
         if (code == -12) return WL_NMCUSTOMDRAW;
-        if (code == -150 || code == -151 || code == -177 || code == -178) return WL_NMLVDISP;
-        if (code == -403 || code == -404 || code == -452 || code == -453) return WL_NMTVDISP;
+        if (code == -150 || code == -151 || code == -177 || code == -178 || code == -105 || code == -106 || code == -175 || code == -176) return WL_NMLVDISP; // kể cả sửa nhãn
+        if (code == -403 || code == -404 || code == -452 || code == -453 || code == -410 || code == -411 || code == -459 || code == -460) return WL_NMTVDISP;
         return code <= -100 && code > -200 ? WL_NMLISTVIEW : code <= -400 && code > -500 ? WL_NMTREEVIEW : WL_NMHDR;
     }
     case 0x1005: case 0x1006: case 0x1007: case 0x104b: case 0x104c: case 0x104d: case 0x102b: case 0x102d: case 0x102e: case 0x1073: case 0x1074: return WL_LVITEM;

@@ -281,6 +281,9 @@ API(crypt32, CertEnumCertificatesInStore) {
             if (i < s->n) {
                 k = ctx_ref(s->v[i]);
                 k->enum_hint = i;
+                // Game kiểu OpenSSL (d2i_X509) đẩy pbCertEncoded đi; lần duyệt sau phải thấy lại đầu DER.
+                if (k->der != k->x->der) k->der = k->x->der;
+                if (wow_on && ctx_view(k)) ctx_view(k)->pub.encoded = (u32)(u64)k->x->der;
             }
         } else {
             int i = p ? ctx_index(c, h, p) + 1 : 0;
@@ -316,8 +319,8 @@ API(crypt32, CertFindCertificateInStore) { // (kho, mã, cờ, kiểu, tham số
         int j = i; Ctx *k = store_at(c, arg(c, 0), &j); if (!k) return bad(c, NOT_FOUND); bool hit = false; Blob *b = &value; u8 h[32]; X509 *x = k->x; char s[1024];
         switch (t) {
         case 0: hit = true; break;
-        case 0x10000: mh_once(MH_SHA1, k->der, k->n, h); hit = b->n == 20 && !memcmp(h, b->p, 20); break;
-        case 0x40000: mh_once(MH_MD5, k->der, k->n, h); hit = b->n == 16 && !memcmp(h, b->p, 16); break;
+        case 0x10000: mh_once(MH_SHA1, k->x->der, k->x->n, h); hit = b->n == 20 && !memcmp(h, b->p, 20); break;
+        case 0x40000: mh_once(MH_MD5, k->x->der, k->x->n, h); hit = b->n == 16 && !memcmp(h, b->p, 16); break;
         case 0x20007: hit = b->n == x->subject.n && !memcmp(b->p, x->subject.p, b->n); break;
         case 0x20004: hit = b->n == x->issuer.n && !memcmp(b->p, x->issuer.p, b->n); break;
         case 0xb0000: {
@@ -331,7 +334,7 @@ API(crypt32, CertFindCertificateInStore) { // (kho, mã, cờ, kiểu, tham số
             break;
         }
         case 0xc0000: { Ctx *q = ctx_ok(a); hit = q && x509_signed_by(q->x, x); break; }
-        case 0xd0000: { Ctx *q = ctx_ok(a); hit = q && q->n == k->n && !memcmp(q->der, k->der, k->n); break; }
+        case 0xd0000: { Ctx *q = ctx_ok(a); hit = q && q->n == k->n && !memcmp(q->der, k->x->der, k->x->n); break; }
         case 0x60000: hit = b->n == k->in.key.key.n && b->n && !memcmp(b->p,k->in.key.key.p,b->n); break;
         case 0x80007: case 0x70007: name_text(x->subject, s, sizeof s, 1, ", "); hit = strcasestr(s, want) != NULL; break;
         case 0x80004: case 0x70004: name_text(x->issuer, s, sizeof s, 1, ", "); hit = strcasestr(s, want) != NULL; break;
@@ -452,7 +455,7 @@ API(crypt32, CertRemoveStoreFromCollection) {
 }
 API(crypt32, CertControlStore) { Store *s = store_get(c, arg(c, 0)); if (!s) return 0; obj_put(&s->o); return 1; } // kho luôn mới: đồng bộ và báo đổi không còn gì phải làm
 API(crypt32, CertSaveStore) { // (kho, mã, kiểu lưu, đích, đích, cờ): PKCS#7 chỉ gồm chứng chỉ
-    Bytes b = { 0 }; if (U32(2) != 2) return bad(c, 50); for (int i = 0;; i++) { int j = i; Ctx *k = store_at(c, arg(c, 0), &j); if (!k) break; bytes_add(&b, k->der, k->n); ctx_put(k); }
+    Bytes b = { 0 }; if (U32(2) != 2) return bad(c, 50); for (int i = 0;; i++) { int j = i; Ctx *k = store_at(c, arg(c, 0), &j); if (!k) break; bytes_add(&b, k->x->der, k->x->n); ctx_put(k); }
     size_t n = b.n; u8 *o = malloc(n + 128), *q = malloc(n + 128); static const u8 head[] = { 2, 1, 1, 0x31, 0, 0x30, 11, 6, 9, 0x2a, 0x86, 0x48, 0x86, 0xf7, 13, 1, 7, 1 }, sd[] = { 6, 9, 0x2a, 0x86, 0x48, 0x86, 0xf7, 13, 1, 7, 2 }; memcpy(o, head, sizeof head); size_t at = sizeof head; at += der_wrap(0xa0, b.p, n, o + at); o[at++] = 0x31; o[at++] = 0; at = der_wrap(0x30, o, at, q); at = der_wrap(0xa0, q, at, o); memcpy(q, sd, sizeof sd); memcpy(q + sizeof sd, o, at); at = der_wrap(0x30, q, sizeof sd + at, o); bytes_free(&b); free(q);
     u32 to = U32(3); u64 ok = 1; if (to == 2) { Blob *d = P(Blob, 4); if (!d->p) d->n = (u32)at; else if (d->n < at) { d->n = (u32)at; ok = bad(c, MORE); } else { memcpy(d->p, o, at); d->n = (u32)at; } } else if (to == 3 || to == 4) { char t[1024], h[1024]; if (to == 4) w2a(P(u16, 4), -1, t, sizeof t); else snprintf(t, sizeof t, "%s", P(char, 4)); FILE *f = path_host(t, h, sizeof h) ? fopen(h, "wb") : NULL; if (!f || fwrite(o, 1, at, f) != at) ok = bad(c, 5); if (f) fclose(f); } else ok = bad(c, INVAL); free(o); return ok;
 }
@@ -469,7 +472,7 @@ API(crypt32, CertGetCertificateContextProperty) { // (ctx, mục, ra, *cỡ)
         return small ? bad(c,MORE) : 1;
     }
     pthread_mutex_unlock(&mu);
-    if (!n) switch (id) { case 3: mh_once(MH_SHA1, k->der, k->n, t); n = 20; break; case 4: mh_once(MH_MD5, k->der, k->n, t); n = 16; break; case 107: mh_once(MH_SHA256, k->der, k->n, t); n = 32; break; case 25: mh_once(MH_MD5, k->in.key.key.p, k->in.key.key.n, t); n = 16; break;
+    if (!n) switch (id) { case 3: mh_once(MH_SHA1, k->x->der, k->x->n, t); n = 20; break; case 4: mh_once(MH_MD5, k->x->der, k->x->n, t); n = 16; break; case 107: mh_once(MH_SHA256, k->x->der, k->x->n, t); n = 32; break; case 25: mh_once(MH_MD5, k->in.key.key.p, k->in.key.key.n, t); n = 16; break;
         case 15: mh_once(MH_SHA1, k->x->tbs.p, k->x->tbs.n, t); n = 20; break; case 20: for (u32 i = 0; i < k->in.next; i++) if (!strcmp(k->in.ext[i].oid, "2.5.29.14") && k->in.ext[i].v.n > 2) { v = k->in.ext[i].v.p + 2; n = k->in.ext[i].v.n - 2; } if (!n) { mh_once(MH_SHA1, k->in.key.key.p, k->in.key.key.n, t); n = 20; } break; }
     if (!n) return bad(c, NOT_FOUND);
     u32 cap = *len; *len = n; if (!arg(c, 2)) return 1; if (cap < n) return bad(c, MORE); memcpy(P(void, 2), v, n); return 1;

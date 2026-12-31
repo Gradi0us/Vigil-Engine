@@ -30,7 +30,7 @@ static void p32(u8 *p, u32 v) { memcpy(p, &v, 4); }
 static void p16(u8 *p, u16 v) { memcpy(p, &v, 2); }
 typedef struct { u8 *b; size_t n; u8 *nt, *opt, *dir, *sec; u32 sections; } PeFile;
 static bool pe_file_open(PeFile *f) { // b, n đã có
-    if (f->n < 0x100 || g16(f->b) != 0x5a4d) return false;
+    if (f->n < 0x108 || g16(f->b) != 0x5a4d) return false;
     u32 at = g32(f->b + 60);
     if (at > f->n - 0x108 || g32(f->b + at) != 0x4550) return false;
     f->nt = f->b + at; f->opt = f->nt + 24; f->sections = g16(f->nt + 6);
@@ -125,6 +125,7 @@ static u32 res_save(ResEdit *e) { // mã lỗi Windows
     close(fd);
     if (!f.b || !pe_file_open(&f)) { free(f.b); return f.b ? 193 : E_MEMORY; }
     u32 file_al = g32(f.opt + 36), sec_al = g32(f.opt + 32), old = g32(f.dir + 16); int at = -1;
+    if (file_al > 0x10000 || sec_al > 0x1000000) { free(f.b); return 193; } // loader của Windows cũng không nhận
     if (file_al < 0x200) file_al = 0x200;
     if (sec_al < 0x1000) sec_al = 0x1000;
     #define UP(v, a) (((v) + (a) - 1) / (a) * (a))
@@ -145,6 +146,7 @@ static u32 res_save(ResEdit *e) { // mã lỗi Windows
     u8 *tree = res_build(e, rva, &n);
     if (!tree) { free(f.b); return E_MEMORY; }
     u32 raw = UP(n, file_al), from = grow ? g32(s + 20) : (u32)UP(top_raw, file_al), next_raw = next ? g32(next + 16) : 0, next_from = next ? g32(next + 20) : 0;
+    if ((size_t)(f.sec + 40 * (f.sections + !grow) - f.b) > from) { free(tree); free(f.b); return 193; } // dữ liệu không được đè lên bảng section
     size_t total = (size_t)from + raw + next_raw + (f.n - top_raw); u8 *out = calloc(1, total + 1);
     if (!out) err = E_MEMORY;
     else {

@@ -844,7 +844,7 @@ static u64 lv_mouse(u32 h, Win *w, Rows *t, u32 msg, u64 wp, Pt p) { // nhấn c
 }
 static u64 lv_key(u32 h, Win *w, Rows *t, u32 vk) {
     const bool shift = key_down(w, 0x10), ctrl = key_down(w, 0x11), table = lv_report(w), side = (w->style & 3) == 3; const Pt c = table ? (Pt){ 1, 1 } : lv_cell(w, t);
-    const int per = table ? 1 : side ? MAX(height(w->cr) / c.y, 1) : MAX(width(w->cr) / c.x, 1), ud = side ? 1 : per, lr = side ? per : 1, page = table ? lv_per(w, t) : per * MAX(height(w->cr) / c.y, 1); int to = t->focus; struct { NmHdr hdr; u16 vk; u32 flags; } __attribute__((packed)) n = { .vk = (u16)vk };
+    const int per = table ? 1 : side ? MAX(height(w->cr) / c.y, 1) : MAX(width(w->cr) / c.x, 1), ud = side ? 1 : per, lr = side ? per : 1, page = table ? lv_per(w, t) : per * MAX(height(w->cr) / c.y, 1); int to = t->focus; struct { NmHdr hdr; u16 vk; u32 flags; u8 room[34]; } __attribute__((packed)) n = { .vk = (u16)vk }; /* room: lớp 32 bit đổi cả vùng theo cỡ NMLISTVIEW */
     wm_notify(h, -155, &n); // LVN_KEYDOWN
     if (win_get(h) != w) return 0;
     switch (vk) {
@@ -1242,7 +1242,7 @@ static u32 tv_edit(u32 h, Win *w, Tree *t, Node *n) {
     return e;
 }
 static u64 tv_key(u32 h, Win *w, Tree *t, u32 vk) {
-    struct { NmHdr hdr; u16 vk; u32 flags; } __attribute__((packed)) k = { .vk = (u16)vk }; Node *to = NULL, *n; const int page = MAX(height(w->cr) / tv_h(w, t) - 1, 1);
+    struct { NmHdr hdr; u16 vk; u32 flags; u8 room[122]; } __attribute__((packed)) k = { .vk = (u16)vk }; Node *to = NULL, *n; const int page = MAX(height(w->cr) / tv_h(w, t) - 1, 1);
     wm_notify(h, -412, &k); // TVN_KEYDOWN
     if (win_get(h) != w) return 0;
     Node *s = t->sel;

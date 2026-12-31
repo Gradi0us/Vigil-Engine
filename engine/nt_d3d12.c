@@ -3791,7 +3791,7 @@ F(dev_SetEventOnMultipleFenceCompletion) { // flags 1: chỉ cần một fence. 
         Multi *m = calloc(1, sizeof *m); if (!m) return E_OUTOFMEMORY; atomic_init(&m->left, any ? 1 : (int)n); atomic_init(&m->refs, (int)n); m->ev = ev;
         for (u32 i = 0; i < n; i++) { u32 e = fence_watch(p[i], v[i], 0, NULL, m); if (e) { multi_drop(m, (int)(n - i)); return e; } } return D3D_OK;
     }
-    while (any && n > 1) { for (u32 i = 0; i < n; i++) { Fence *f = p[i]; LOCK(f->o.dev->mu); settle(f->o.dev); poll_copy(f,v[i]); bool ok = f->value >= v[i]; UNLOCK(f->o.dev->mu); if (ok) return D3D_OK; } struct timespec t = { 0, 500000 }; nanosleep(&t, NULL); }
+    while (any && n > 1) { for (u32 i = 0; i < n; i++) { Fence *f = p[i]; LOCK(f->o.dev->mu); settle(f->o.dev); poll_copy(f,v[i]); bool ok = f->value >= v[i] || f->o.dev->lost; UNLOCK(f->o.dev->mu); if (ok) return D3D_OK; } struct timespec t = { 0, 500000 }; nanosleep(&t, NULL); }
     _Atomic int left = 0; for (u32 i = 0; i < n; i++) { atomic_fetch_add(&left, 1); u32 e = fence_watch(p[i], v[i], 0, &left, NULL); if (e) return e; } wait_done(P(Device, 0), &left); return D3D_OK;
 }
 

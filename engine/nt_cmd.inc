@@ -4,6 +4,7 @@
 // Chưa có: set /p có lời nhắc từ console riêng, đọc thư mục bằng dir đầy đủ.
 #include <ctype.h>
 #include <fnmatch.h>
+extern bool name_like(const char *pattern, const char *name); // nt_core.c
 
 typedef struct Batch { char **line; int n, at; char *arg[64]; int argc; struct Batch *up; char *env_was[4096]; int env_n; bool saved, delay_was; } Batch;
 static u32 cmd_level; static bool cmd_same, cmd_quit, cmd_echo = true, cmd_jump, cmd_delay;
@@ -277,7 +278,7 @@ static int glob_paths(const char *pat, char ***out, bool dirs, bool files) {
     snprintf(d, sizeof d, "%.*s", (int)(leaf - pat), pat); DIR *dir = path_host(*d ? d : ".", h, sizeof h) ? opendir(h) : NULL;
     if (!strcmp(leaf, "*.*")) leaf = "*";
     for (struct dirent *e; dir && (e = readdir(dir));) {
-        struct stat s; if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..") || fnmatch(leaf, e->d_name, FNM_CASEFOLD | FNM_NOESCAPE) || fstatat(dirfd(dir), e->d_name, &s, 0) || !(S_ISDIR(s.st_mode) ? dirs : files)) continue;
+        struct stat s; if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..") || !name_like(leaf, e->d_name) || fstatat(dirfd(dir), e->d_name, &s, 0) || !(S_ISDIR(s.st_mode) ? dirs : files)) continue;
         char **m = realloc(v, ((size_t)n + 1) * sizeof *v); if (!m) break; v = m; if (asprintf(&v[n], "%s%s", d, e->d_name) < 0) break;
         for (int i = n++; i && strcasecmp(v[i - 1], v[i]) > 0; i--) { char *t = v[i]; v[i] = v[i - 1]; v[i - 1] = t; }
     }
@@ -289,6 +290,8 @@ static void glob_free(char **v, int n) { while (n) free(v[--n]); free(v); }
 // set /a: số nguyên 32 bit, ưu tiên như C
 static const char *ca; static bool ca_bad;
 static i32 calc(int level);
+static i32 calc_div(i32 a, i32 b) { return b == -1 ? (i32)(0u - (u32)a) : a / b; } // INT_MIN / -1 làm x86 bẫy lỗi
+static i32 calc_mod(i32 a, i32 b) { return b == -1 ? 0 : a % b; }
 static void calc_space(void) { while (*ca == ' ' || *ca == '\t') ca++; }
 static i32 calc_atom(void) {
     calc_space();
@@ -305,7 +308,7 @@ static i32 calc_atom(void) {
     for (int i = 0; i < 11; i++) if (!strncmp(ca, as[i], strlen(as[i])) && (i || ca[1] != '=')) {
         ca += strlen(as[i]); i32 r = calc(0); char t[16];
         if ((i == 4 || i == 5) && !r) { ca_bad = true; r = 1; }
-        v = i == 0 ? r : i == 1 ? v + r : i == 2 ? v - r : i == 3 ? (i32)((u32)v * (u32)r) : i == 4 ? v / r : i == 5 ? v % r : i == 6 ? v & r : i == 7 ? v | r : i == 8 ? v ^ r : i == 9 ? (i32)((u32)v << (r & 31)) : v >> (r & 31);
+        v = i == 0 ? r : i == 1 ? (i32)((u32)v + (u32)r) : i == 2 ? (i32)((u32)v - (u32)r) : i == 3 ? (i32)((u32)v * (u32)r) : i == 4 ? calc_div(v, r) : i == 5 ? calc_mod(v, r) : i == 6 ? v & r : i == 7 ? v | r : i == 8 ? v ^ r : i == 9 ? (i32)((u32)v << (r & 31)) : v >> (r & 31);
         snprintf(t, sizeof t, "%d", v); env_set(name, t); return v;
     }
     ca = was; return v;
@@ -318,7 +321,7 @@ static i32 calc(int level) { // 0 |, 1 ^, 2 &, 3 << >>, 4 + -, 5 * / %
         if (!o || !strchr((const char *const[]){ "|", "^", "&", "<>", "+-", "*/%" }[level], o)) return v;
         if (level == 3) { if (ca[1] != o) { ca_bad = true; return v; } ca++; }
         ca++; i32 r = calc(level + 1); if ((o == '/' || o == '%') && !r) { say_err("Divide by zero error.\r\n"); ca_bad = true; return 0; }
-        v = o == '|' ? v | r : o == '^' ? v ^ r : o == '&' ? v & r : o == '<' ? (i32)((u32)v << (r & 31)) : o == '>' ? v >> (r & 31) : o == '+' ? (i32)((u32)v + (u32)r) : o == '-' ? (i32)((u32)v - (u32)r) : o == '*' ? (i32)((u32)v * (u32)r) : o == '/' ? v / r : v % r;
+        v = o == '|' ? v | r : o == '^' ? v ^ r : o == '&' ? v & r : o == '<' ? (i32)((u32)v << (r & 31)) : o == '>' ? v >> (r & 31) : o == '+' ? (i32)((u32)v + (u32)r) : o == '-' ? (i32)((u32)v - (u32)r) : o == '*' ? (i32)((u32)v * (u32)r) : o == '/' ? calc_div(v, r) : calc_mod(v, r);
     }
 }
 static u32 cmd_set(char *a, Batch *b) {
@@ -383,17 +386,17 @@ static u32 cmd_taskkill(char *a) {
     char name[256] = ""; u32 pid = 0, hits = 0; for (char *w; (w = word(&a));) { if (!strcasecmp(w, "/im") && (w = word(&a))) snprintf(name, sizeof name, "%s", w); else if (w && !strcasecmp(w, "/pid") && (w = word(&a))) pid = (u32)atoi(w); if (!w) break; }
     WinProc *p = malloc(128 * sizeof *p); int n = p ? proc_list(p, 128) : 0;
     for (int i = 0; i < n; i++) {
-        if (p[i].pid == (u32)getpid() || (pid ? p[i].pid != pid : !*name || fnmatch(name, tail_of(p[i].path), FNM_CASEFOLD))) continue;
+        if (p[i].pid == (u32)getpid() || (pid ? p[i].pid != pid : !*name || !name_like(name, tail_of(p[i].path)))) continue;
         int fd = rec_open(p[i].pid); Rec *r = fd >= 0 && rec_alive(fd) ? rec_map(fd) : NULL; if (r) { rec_finish(r, 1); kill((pid_t)p[i].pid, SIGKILL); munmap(r, REC_SIZE); hits++; say("SUCCESS: The process \"%s\" with PID %u has been terminated.\r\n", tail_of(p[i].path), p[i].pid); } if (fd >= 0) close(fd);
     }
     free(p); if (!hits) say_err("ERROR: The process \"%s\" not found.\r\n", *name ? name : "");
     return hits ? 0 : 128;
 }
 static bool if_true(const char *s) {
-    char *t = expand_late(s); bool no = t[0] == '!', ci = t[1] == 'i', ok = false; char *v = t + 3;
-    if (t[2] == 'x') { unquote(v); size_t n = strlen(v); if (n > 4 && !strcasecmp(v + n - 4, "\\nul")) v[n - 4] = 0; char **g; int k = glob_paths(v, &g, true, true); char h[PATH_MAX]; struct stat st; ok = k && path_host_read(g[0], h, sizeof h) && !stat(h, &st); glob_free(g, k); }
-    else if (t[2] == 'd') { char *e = cmd_var(v); ok = e != NULL; free(e); }
-    else if (t[2] == 'e') ok = (i32)cmd_level >= atoi(v);
+    char *t = expand_late(s + 3); const bool no = s[0] == '!', ci = s[1] == 'i'; const char k_ = s[2]; bool ok = false; char *v = t; // ba chữ đầu là cờ, không được thay như !biến!
+    if (k_ == 'x') { unquote(v); size_t n = strlen(v); if (n > 4 && !strcasecmp(v + n - 4, "\\nul")) v[n - 4] = 0; char **g; int k = glob_paths(v, &g, true, true); char h[PATH_MAX]; struct stat st; ok = k && path_host_read(g[0], h, sizeof h) && !stat(h, &st); glob_free(g, k); }
+    else if (k_ == 'd') { char *e = cmd_var(v); ok = e != NULL; free(e); }
+    else if (k_ == 'e') ok = (i32)cmd_level >= atoi(v);
     else {
         char op[4]; snprintf(op, sizeof op, "%.3s", v); char *x = v + 3, *y = strchr(x, 1), *xe, *ye; if (!y) { free(t); return false; }
         *y++ = 0; long p = strtol(x, &xe, 0), q = strtol(y, &ye, 0); int d = *x && *y && !*xe && !*ye ? (p > q) - (p < q) : ci ? strcasecmp(x, y) : strcmp(x, y);
@@ -522,7 +525,7 @@ static bool redirect(Redir *r, int save[10]) {
         if (r->fd > 9) continue;
         int fd; char h[PATH_MAX];
         if (r->dup >= 0) fd = fcntl(r->dup, F_DUPFD_CLOEXEC, 10);
-        else { char *f = expand_late(r->file); if (!strcasecmp(f, "nul")) strcpy(h, "/dev/null"); else if (!path_host(f, h, sizeof h)) h[0] = 0; free(f); fd = *h ? open(h, r->input ? O_RDONLY | O_CLOEXEC : O_WRONLY | O_CREAT | O_CLOEXEC | (r->append ? O_APPEND : O_TRUNC), 0666) : -1; }
+        else { char *f = expand_late(r->file); if (!strcasecmp(f, "nul")) strcpy(h, "/dev/null"); else if (!path_host(f, h, sizeof h)) h[0] = 0; free(f); fd = !strncmp(h, "/proc/self/fd/", 14) ? fcntl(atoi(h + 14), F_DUPFD_CLOEXEC, 10) /* CON: không cắt cụt tệp mà người dùng chuyển hướng vào */ : *h ? open(h, r->input ? O_RDONLY | O_CLOEXEC : O_WRONLY | O_CREAT | O_CLOEXEC | (r->append ? O_APPEND : O_TRUNC), 0666) : -1; }
         if (fd < 0) return false;
         if (save[r->fd] < 0) save[r->fd] = fcntl(r->fd, F_DUPFD_CLOEXEC, 10);
         dup2(fd, r->fd); close(fd);

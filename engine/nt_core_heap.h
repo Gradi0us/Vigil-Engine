@@ -197,7 +197,7 @@ static void big_unlink(Huge *g) {
     if (!g->prev) return;
     Heap *h = g->heap; pthread_mutex_lock(&h->mu); g->prev->next = g->next; if (g->next) g->next->prev = g->prev; pthread_mutex_unlock(&h->mu);
 }
-static Blk *blk_of(const void *p) { if (!p || ((u64)p & 15)) return NULL; Blk *b = (Blk *)(u64)p - 1; return b->tag == blk_tag(b) ? b : NULL; }
+__attribute__((no_sanitize_address)) static Blk *blk_of(const void *p) { if (!p || ((u64)p & 15)) return NULL; Blk *b = (Blk *)(u64)p - 1; return b->tag == blk_tag(b) ? b : NULL; }
 static inline Huge *huge_of(Blk *b) { return (Huge *)((u8 *)b - offsetof(Huge, b)); }
 static inline u64 blk_room(Blk *b) { return b->cls == CLS_BIG ? huge_of(b)->room : cls_cap(b->cls); }
 
