@@ -485,7 +485,10 @@ static Object *marshal_attr(ClrThread *t, Image *im, u32 coded) { // MarshalAsAt
 }
 IC(fi_marsh) { Field *f = FH(A(Object *, 0)); RET(Object *, f->cls->kind <= K_INST ? marshal_attr(t, f->cls->im, f->row << 1) : NULL); }
 IC(mi_retmarsh) { Method *m = A(Method *, 0); const u32 r_ = param_row(m, 0); RET(Object *, r_ ? marshal_attr(t, m->im, r_ << 1 | 1) : NULL); }
+IC(as_false) { RET(i32, 0); }
+IC(as_files) { Image *im = IMG(0); String *n = A(String *, 1); char w[1200]; path_win(im->path, w, sizeof w); String *s = str_utf8(t, w); if (n) { RET(Object *, NULL); return; } Array *volatile v = arr_new(t, K.a_string, 1); ARR(v, String *)[0] = s; RET(Array *, v); }
 const IcEnt ic_refl[] = {
+    { "System.Reflection.RuntimeAssembly::get_ReflectionOnly", as_false }, { "System.Reflection.RuntimeAssembly::GetAotIdInternal", as_false }, { "System.Reflection.RuntimeAssembly::LoadPermissions", as_false }, { "System.Reflection.RuntimeAssembly::GetFilesInternal", as_files },
     { "System.Reflection.FieldInfo::get_marshal_info", fi_marsh }, { "System.Reflection.MonoMethodInfo::get_retval_marshal", mi_retmarsh },
     { "System.Runtime.Remoting.Activation.ActivationServices::AllocateUninitializedClassInstance", ty_create }, { "System.Runtime.Remoting.Activation.ActivationServices::EnableProxyActivation", ty_nop },
     { "System.Runtime.Remoting.Messaging.AsyncResult::Invoke", ar_invoke },

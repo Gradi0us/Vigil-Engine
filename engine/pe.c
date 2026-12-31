@@ -2405,7 +2405,9 @@ void pe_start(const char *host_exe, bool check_only) {
     history_start();
     index_tables();
     peb_init();
-    if (host_exe && wow_load) {
+    bool net64 = false; // EXE .NET "AnyCPU": bộ chạy .NET viết riêng chạy nó thành tiến trình 64 bit như Windows x64; đường Wine Mono vẫn dùng bản 32 bit
+    if (host_exe && getenv("VIGIL_CLR") && !strcmp(getenv("VIGIL_CLR"), "native")) { const int fd = open(host_exe, O_RDONLY | O_CLOEXEC); struct stat st; if (fd >= 0) { if (!fstat(fd, &st)) { u64 len = (u64)st.st_size; u8 *il = il_image(fd, &len); net64 = il != NULL; free(il); } close(fd); } }
+    if (host_exe && wow_load && !net64) {
         Image *w = calloc(1, sizeof *w); u32 ss = 0;
         if (w && wow_load(host_exe, &w->m, &ss)) { w->exe = true; w->subsystem = ss; main_module = &w->m; if (check_only) exit(0); self = thread_new(1 << 20); if (!self) die("không cấp được luồng chính"); return; }
         free(w);
