@@ -590,6 +590,7 @@ tools/vigil_clock.c
 tools/vigil_dashboard.html
 tools/vigil_frame_capture.py
 tools/vigil_frame_report.py
+tools/wine-mono/PresentationCore.cs
 tools/wine-mono/WindowsFormsIntegration.cs
 tools/wine-mono/dung.sh
 tools/wine-mono/goi.py

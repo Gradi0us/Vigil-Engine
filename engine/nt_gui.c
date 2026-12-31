@@ -277,6 +277,13 @@ static u64 sys_params(Cpu *c, bool wide) {
     case 0x03: o[0] = 6; o[1] = 10; o[2] = 1; return 1;                                       // SPI_GETMOUSE
     case 0x70: *o = 10; return 1;                                                             // tốc độ chuột
     case 0x68: case 0x6c: *o = 3; return 1;                                                   // số dòng, số cột mỗi nấc bánh xe
+    case 0x66: case 0x6a: *o = 400; return 1;                                                 // chờ rê chuột, chờ mở trình đơn con (ms). Windows Forms ném ngoại lệ nếu nhận 0
+    case 0x62: case 0x64: *o = 4; return 1;                                                   // khung rê chuột: 4x4 điểm
+    case 0x05: case 0x19: case 0x26: case 0x1022: case 0x2006: case 0x200e: *o = 1; return 1; // viền, xuống dòng tên biểu tượng, kéo cả cửa sổ, trình đơn phẳng, bề rộng con nháy, viền tiêu điểm
+    case 0x0e: case 0x1b: case 0x44: case 0x46: *o = 0; return 1;                             // giờ chờ bảo vệ màn hình, chiều thả trình đơn, ưu tiên bàn phím, trình đọc màn hình
+    case 0x0d: case 0x18: *o = 75; return 1;                                                  // khoảng cách biểu tượng
+    case 0x2004: *o = 7; return 1;                                                            // số lần nháy nút trên thanh tác vụ
+    case 0x2016: *o = 5; return 1;                                                            // giây hiện thông báo
     case 0x0a: *o = 31; return 1;                                                             // tốc độ lặp phím
     case 0x16: case 0x4a: case 0x100c: case 0x2010: *o = 1; return 1;                         // chờ lặp phím, làm mịn chữ
     case 0x32: case 0x34: case 0x3a: if (o[0] != (act == 0x32 ? 24u : 8u)) return 0; // FILTERKEYS, TOGGLEKEYS, STICKYKEYS

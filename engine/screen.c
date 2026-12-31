@@ -414,6 +414,8 @@ static void head_present(const u32 *px, int w, int h, int pitch, u64 frame) {
     }
 }
 static bool head_poll(ScreenEvent *e) {
+    // Vòng DoEvents + Sleep không bao giờ ngủ trong hàng đợi nên không tới screen_idle: cả giây không có khung nào thì tự cho kịch bản trôi
+    if (script_at < script_n && (!idle_from || screen_ms() - idle_from > 1000)) screen_idle();
     if (script_at >= script_n || (double)script[script_at].frame > (double)screen_frames() + script_skew) return false;
     *e = script[script_at++].e;
     return true;
