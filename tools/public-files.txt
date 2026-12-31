@@ -154,6 +154,17 @@ engine/cert_context32.inc
 engine/chen_khung.c
 engine/chen_khung.h
 engine/chen_khung_canh.c
+engine/clr.h
+engine/clr_core.c
+engine/clr_exec.c
+engine/clr_gc.c
+engine/clr_ic_io.c
+engine/clr_ic_refl.c
+engine/clr_meta.c
+engine/clr_native.c
+engine/clr_ops.h
+engine/clr_trans.c
+engine/clr_type.c
 engine/d3d.h
 engine/d3d11_class.h
 engine/d3d11_ipc.inc

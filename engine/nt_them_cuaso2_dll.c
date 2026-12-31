@@ -272,7 +272,10 @@ static bool clr_put(const char *win, const u8 *data, u32 size) { // chỉ ghi kh
     if (fclose(f) || !ok || rename(tmp, host)) { unlink(tmp); return false; }
     return true;
 }
+_Noreturn void clr_main(Cpu *c); // clr_core.c: bộ chạy .NET viết riêng, bật bằng VIGIL_CLR=native
 static _Noreturn void net_main(Cpu *c) {
+    const char *own = getenv("VIGIL_CLR");
+    if (own && !strcmp(own, "native")) clr_main(c);
     if (clr_here()) {
         const char *host = wow_on ? "C:\\windows\\mono\\vgclr-x86.dll" : "C:\\windows\\mono\\vgclr-x64.dll";
         u64 entry = 0; u32 err = 0;
