@@ -201,7 +201,7 @@ static void path_free(Path *p) { if (p) { free(p->p); free(p->t); free(p); } }
 static Path *path_dup(const Path *s) { Path *p = path_new(s->fill); if (!p || !path_room(p, s->n)) return p; memcpy(p->p, s->p, (size_t)s->n * sizeof(PF)); memcpy(p->t, s->t, (size_t)s->n); p->n = s->n; p->fresh = s->fresh; return p; }
 static void path_wipe(Path *p) { free(p->p); free(p->t); *p = (Path){ .fresh = true }; }
 static void path_rect(Path *p, double x, double y, double w, double h) { if (!(w > 0) || !(h > 0)) return; p->fresh = true; path_pt(p, x, y, 0); path_pt(p, x + w, y, 1); path_pt(p, x + w, y + h, 1); path_pt(p, x, y + h, 1); path_close(p); }
-static double arc_turn(double deg, double rx, double ry) { const double a = deg * M_PI / 180, k = floor((a + M_PI) / (2 * M_PI)); return atan2(rx * sin(a), ry * cos(a)) + k * 2 * M_PI; } // góc tính theo tia thật, không theo tham số của elip
+static double arc_turn(double deg, double rx, double ry) { const double a = deg * M_PI / 180, r = atan2(rx * sin(a), ry * cos(a)); return r + round((a - r) / (2 * M_PI)) * 2 * M_PI; } // chọn vòng gần a nhất: ở đúng 180 độ atan2 trả +pi hoặc -pi đều phải ra cùng một góc; góc tính theo tia thật, không theo tham số của elip
 static void path_arc(Path *p, double x, double y, double w, double h, double start, double sweep) {
     const double rx = w / 2, ry = h / 2, cx = x + rx, cy = y + ry; if (sweep > 360) sweep = 360; if (sweep < -360) sweep = -360;
     double a = rx > 0 && ry > 0 ? arc_turn(start, rx, ry) : start * M_PI / 180, b = fabs(sweep) >= 360 ? a + (sweep > 0 ? 2 : -2) * M_PI : rx > 0 && ry > 0 ? arc_turn(start + sweep, rx, ry) : (start + sweep) * M_PI / 180;
