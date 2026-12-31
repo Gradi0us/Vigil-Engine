@@ -469,7 +469,8 @@ static u64 tab_proc(u32 h, u32 msg, u64 wp, u64 lp, bool uni) {
         return (u64)at; }
     case 0x1308: if (!have) return 0; free(t->it[i].text); memmove(t->it + i, t->it + i + 1, (size_t)(--t->n - i) * sizeof(*t->it)); if (t->cur == i) t->cur = -1; else if (t->cur > i) t->cur--; redraw(h); return 1;
     case 0x1309: tab_free(w); t->it = NULL; t->n = t->cap = 0; t->cur = -1; redraw(h); return 1;
-    case 0x130a: if (!have || !lp) return 0; tab_layout(w, t); *(Rect *)lp = t->it[i].r; return 1;
+    case 0x130a: if (!lp) return 0; tab_layout(w, t); if (!have) { *(Rect *)lp = (Rect){ 0, 0, 0, t->H }; return 0; } // chưa có thẻ nào: vẫn cho biết bề cao hàng thẻ
+        *(Rect *)lp = t->it[i].r; return 1;
     case 0x130b: case 0x132f: return (u64)(i64)t->cur;
     case 0x130c: r = (u64)(i64)t->cur; if (i >= -1 && i < t->n) t->cur = i, redraw(h); return r;
     case 0x1330: if (have) tab_pick(h, t, i); return 0;
@@ -481,7 +482,7 @@ static u64 tab_proc(u32 h, u32 msg, u64 wp, u64 lp, bool uni) {
         return 0; }
     case 0x1329: tab_layout(w, t); r = (u64)(u16)t->iw | (u64)(u16)t->H << 16; t->iw = (i16)lp; t->ih = (i16)(lp >> 16); redraw(h); return r;
     case 0x132b: t->padx = (i16)lp; redraw(h); return 0;
-    case 0x132c: tab_layout(w, t); return (u64)t->rows;
+    case 0x132c: tab_layout(w, t); return t->n ? (u64)t->rows : 0;
     default: return def_proc(h, msg, wp, lp, uni);
     }
 }
@@ -1017,8 +1018,8 @@ static u64 listview_proc(u32 h, u32 msg, u64 wp, u64 lp, bool uni) {
         lv_columns(h);
         return 1;
     case 0x101d: return !table ? (u64)lv_cell(w, t).x : hd && i >= 0 && i < hd->n ? (u64)hd->c[i].w : 0;
-    case 0x101e: { // LVM_SETCOLUMNWIDTH: -1 vừa chữ, -2 vừa cả tiêu đề
-        int v = (i64)lp > 32767 ? (i32)lp : (i16)lp; if (!table) { t->colw = v; redraw(h); return 1; } if (!hd || i < 0 || i >= hd->n) return 0;
+    case 0x101e: { // LVM_SETCOLUMNWIDTH: -1 vừa chữ, -2 vừa cả tiêu đề. lParam là MAKELPARAM(cx, 0), nên -2 có thể đến dưới dạng 65534
+        int v = (i16)lp; if (!table) { t->colw = v; redraw(h); return 1; } if (!hd || i < 0 || i >= hd->n) return 0;
         if (v < 0) {
             const bool title = v == -2, some = lv_virtual(w); const Images *g = images_get(t->img[1]); const int more = 12 + (i ? 0 : (g ? g->w + 2 : 0) + (t->ex & 4 ? 20 : 0));
             v = title && hd->c[i].text ? gdi_measure(ctl_font(w), hd->c[i].text, -1, NULL) + 16 : 10;

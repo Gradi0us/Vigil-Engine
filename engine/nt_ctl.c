@@ -554,7 +554,15 @@ static u64 edit_proc(u32 h, u32 msg, u64 wp, u64 lp, bool uni) {
     case 0x445: r = e->events; e->events = (u32)lp; return r;                                               // EM_SETEVENTMASK
     case 0x43b: return e->events;                                                                             // EM_GETEVENTMASK
     case 0x444: case 0x447: case 0x45b: return 1;                                                             // EM_SETCHARFORMAT, EM_SETPARAFORMAT, EM_AUTOURLDETECT: khung chữ một kiểu
-    case 0x43a: { u32 *f = (u32 *)lp; if (!f || f[0] < 60) return 0; const FontInfo i = gdi_font_info(edit_font(w)); f[1] = 0xe000001f; f[2] = 0; f[3] = (u32)i.height * 15; f[4] = 0; f[5] = 0; return f[1]; } // EM_GETCHARFORMAT
+    case 0x43a: { // EM_GETCHARFORMAT: cỡ theo twip, nét và tên của phông đang dùng
+        u8 *o = (u8 *)lp; u32 *f = (u32 *)lp; if (!f || f[0] < 60) return 0;
+        struct { i32 height, width, esc, orient, weight; u8 italic, under, strike, charset, prec[4]; u16 face[32]; } g = { 0 };
+        if (!gcall(api_address("gdi32", "GetObjectW"), 3, edit_font(w), (u64)sizeof g, (u64)&g)) return 0;
+        const bool narrow = f[0] == 60 || f[0] == 84; // CHARFORMATA, CHARFORMAT2A
+        f[1] = 0xf800000f; f[2] = (g.weight >= 600 ? 1u : 0) | (g.italic ? 2u : 0) | (g.under ? 4u : 0) | (g.strike ? 8u : 0); f[3] = (u32)(g.height < 0 ? -g.height : gdi_font_info(edit_font(w)).height) * 15; f[4] = 0; f[5] = 0;
+        o[24] = g.charset; o[25] = g.prec[3];
+        if (narrow) { char *t = w2adup(g.face); snprintf((char *)o + 26, 32, "%s", t ? t : ""); free(t); } else if (f[0] >= 92) memcpy(o + 26, g.face, 64);
+        return f[1]; } // EM_GETCHARFORMAT
     case 0x442: return e->sel0 == e->sel1 ? 0 : abs(e->sel0 - e->sel1) > 1 ? 5 : 1;                              // EM_SELECTIONTYPE: SEL_TEXT, SEL_MULTICHAR
     case 0x432: return !(w->style & 0x800) && gcall(api_address("user32", "IsClipboardFormatAvailable"), 1, (u64)13) != 0; // EM_CANPASTE
     case 0x44d: case 0x44e: return w->style & 0x800;                                                          // EM_SETOPTIONS, EM_GETOPTIONS
