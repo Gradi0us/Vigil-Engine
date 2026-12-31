@@ -87,6 +87,39 @@ internal class WindowLayout(val area: Box, minimumWidth: Float, minimumHeight: F
     }
 }
 
+/** Luôn tính lại từ cỡ mong muốn. Lề và Dock chỉ giới hạn bản hiển thị. */
+internal class WindowPlacement(
+    private val width: Float, private val height: Float, private val previous: Box?,
+    private val step: Float, stored: Box?, private val fillHeight: Boolean
+) {
+    private var preferred = stored?.copy()
+    private var moved = false
+
+    fun normal(layout: WindowLayout): Box {
+        val saved = preferred
+        if (moved && saved != null) return layout.fit(saved.copy())
+        return layout.place(width, if (fillHeight) layout.initialArea.h else height, saved, previous, step)
+    }
+
+    fun change(box: Box, resizeX: Boolean, resizeY: Boolean,
+               move: Boolean = !resizeX && !resizeY): Box {
+        val result = box.copy()
+        // Lần kéo đầu tiên cũng có thể xảy ra khi chiều cao đang bị giới hạn.
+        val old = preferred
+        if (!resizeX) {
+            result.w = old?.w ?: width
+            if (!move && old != null) result.x = old.x
+        }
+        if (!resizeY) {
+            result.h = old?.h ?: if (fillHeight) box.h else height
+            if (!move && old != null) result.y = old.y
+        }
+        moved = true
+        preferred = result
+        return result.copy()
+    }
+}
+
 internal enum class State { VISIBLE, MINIMIZED, BEHIND, CLOSING }
 
 /** Thứ tự từ sau ra trước. Cửa sổ ẩn vẫn chọn được từ Dock và lưới. */

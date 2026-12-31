@@ -17,8 +17,6 @@ import com.vigil.engine.ui.motion.Springs
 import com.vigil.engine.ui.theme.Dim
 import com.vigil.engine.ui.theme.Ui
 
-private const val WINDOWS = "ui.windows"
-
 private tailrec fun Context.owner(): Activity = when (this) {
     is Activity -> this
     is ContextWrapper -> baseContext.owner()
@@ -35,7 +33,7 @@ class WindowManager(
     private val c = root.context
     private val density = c.resources.displayMetrics.density
     private val prefs = Store.prefs(c)
-    private val saved = Placements.decode(try { prefs.getString(WINDOWS, null).orEmpty() }
+    private val saved = Placements.decode(try { prefs.getString(Ui.WINDOWS, null).orEmpty() }
         catch (_: ClassCastException) { "" })
     private val order = WindowOrder()
     private val entries = mutableMapOf<String, Entry>()
@@ -88,6 +86,9 @@ class WindowManager(
     val list: List<VigilApp> get() = order.ids.mapNotNull { entries[it]?.app }
     fun minimized(id: String) = order[id] == State.MINIMIZED
     fun behind(id: String) = order[id] == State.BEHIND
+    internal fun thumbnail(id: String) = entries[id]?.thumbnail
+    internal fun restyle() = entries.values.forEach { it.frame.restyle() }
+    internal fun startMaximized(id: String) { entries[id]?.frame?.zoom(false) }
     fun title(id: String) = entries[id]?.caption
 
     init {
@@ -135,7 +136,6 @@ class WindowManager(
     fun close(id: String) {
         val e = entries[id] ?: return
         if (order[id] == State.CLOSING) return
-        e.remember()
         order.hide(id, State.CLOSING)
         changed()
         e.dismiss()
@@ -144,7 +144,7 @@ class WindowManager(
     fun minimize(id: String) {
         val e = entries[id] ?: return
         if (order[id] != State.VISIBLE) return
-        e.remember()
+        e.thumbnail = e.frame.snapshot(480) ?: e.thumbnail
         order.hide(id, State.MINIMIZED)
         e.app.hidden()
         changed()
@@ -229,11 +229,13 @@ class WindowManager(
         panel.requestFocus()
     }
 
-    private inner class Entry(val app: VigilApp, private val launch: Box?, private val previous: Box?) : FrameLayout(c), WindowHost {
+    private inner class Entry(val app: VigilApp, private val launch: Box?, previous: Box?) : FrameLayout(c), WindowHost {
         override val activity = c.owner()
         var caption = app.name
-        val frame = WindowFrame(c, backdrop, this, { restore(app.id) }, ::preview) {
-            persist(it)
+        var thumbnail: android.graphics.Bitmap? = null
+        private val placement = WindowPlacement(app.width * density, app.height * density, previous,
+            Ui.dp(c, 24), saved[app.id]?.scaled(density), app.id == "library")
+        val frame = WindowFrame(c, backdrop, this, { restore(app.id) }, ::preview, placement, ::persist) {
             onPlacement()
         }
         private val genie = Genie(this)
@@ -249,7 +251,7 @@ class WindowManager(
             if (shrinking) visibility = GONE
             frame.visibility = VISIBLE
             frame.alpha = 1f
-            if (shrinking) frame.commit(home, false)
+            if (shrinking) frame.commit(home)
             else if (frame.pose != home && order[app.id] == State.VISIBLE) frame.animateFrom(frame.pose, home)
         }
         init {
@@ -277,20 +279,13 @@ class WindowManager(
 
         private fun persist(box: Box) {
             saved[app.id] = box.scaled(1 / density)
-            prefs.edit().putString(WINDOWS, Placements.encode(saved)).apply()
-        }
-
-        fun remember() {
-            if (!opening && !shrinking && !scale.running && !genie.running) persist(frame.placement)
+            prefs.edit().putString(Ui.WINDOWS, Placements.encode(saved)).apply()
         }
 
         fun fit() {
             if (opening) {
-                val w = app.width * density
-                val h = app.height * density
                 frame.limits = layout
-                val stored = saved[app.id]?.scaled(density)
-                frame.commit(layout.place(w, h, stored, previous, Ui.dp(c, 24)), false)
+                frame.commit(placement.normal(layout))
             } else {
                 if (genie.running || scale.running) {
                     genie.clear()

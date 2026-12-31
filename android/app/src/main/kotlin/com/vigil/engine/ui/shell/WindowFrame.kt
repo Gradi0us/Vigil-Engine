@@ -9,8 +9,6 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewOutlineProvider
 import android.widget.FrameLayout
-import android.widget.LinearLayout
-import com.vigil.engine.Look
 import com.vigil.engine.ui.glass.Backdrop
 import com.vigil.engine.ui.glass.GlassPane
 import com.vigil.engine.ui.glass.GlassStyle
@@ -24,13 +22,13 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 internal class WindowFrame(
-    c: Context, backdrop: Backdrop, private val host: WindowHost,
+    c: Context, backdrop: Backdrop, host: WindowHost,
     private val activate: () -> Unit, private val preview: (Snap) -> Unit,
-    private val save: (Box) -> Unit
+    private val placement: WindowPlacement, private val save: (Box) -> Unit,
+    private val placed: () -> Unit
 ) : FrameLayout(c) {
-    private val col = Ui.colors(c)
+    private var col = Ui.colors(c)
     private val radius = Ui.dp(c, Dim.WINDOW_R)
-    private val line = Ui.dp(c, 1)
     private val titleHeight = Ui.px(c, Dim.TITLE)
     private val reach = Ui.dp(c, Dim.LIGHT_GAP)
     private val slop = ViewConfiguration.get(c).scaledTouchSlop
@@ -39,25 +37,23 @@ internal class WindowFrame(
         style = Paint.Style.STROKE
         strokeWidth = Ui.dp(c, .5f)
     }
-    private val lights = Lights(c)
+    private val lights = WindowLights(c, host, activate)
     var active = false
         set(value) {
             field = value
             elevation = Ui.dp(context, if (value) Dim.DOCK_R else Dim.CONTROL_R)
-            lights.refresh()
+            lights.front = value
         }
     val sheet get() = getChildAt(childCount - 1) as? Sheet
     lateinit var limits: WindowLayout
     val pose = Box()
     private val origin = Box()
     private val destination = Box()
-    private val normal = Box()
+    private var startSnap = Snap.NONE
     private var snapped = Snap.NONE
     // Bản chụp riêng để Dock và nền không đọc tọa độ đang kéo hoặc đang chạy lò xo.
     var committed = DesktopWindow(Box(), false)
         private set
-    private var placedByUser = false
-    val placement get() = if (snapped == Snap.NONE) resting else normal
     private val zoom = Motion(this, Springs.ZOOM) { interpolate(it) }
     private val opening = Motion(this, Springs.WINDOW_OPEN) { interpolate(it) }
     private val closing = Motion(this, Springs.WINDOW_CLOSE) { interpolate(it) }
@@ -98,6 +94,15 @@ internal class WindowFrame(
         })
     }
 
+    fun restyle() {
+        col = Ui.colors(context)
+        setBackgroundColor(col.window)
+        border.color = col.edge
+        outlineAmbientShadowColor = col.scrim
+        outlineSpotShadowColor = col.scrim
+        lights.restyle()
+    }
+
     fun install(content: View) = addView(content, 1, LayoutParams(-1, -1))
 
     override fun dispatchDraw(canvas: Canvas) {
@@ -120,7 +125,7 @@ internal class WindowFrame(
 
     fun stop() { zoom.stop(); glide.stop(); opening.stop(); closing.stop() }
 
-    fun commit(box: Box, persist: Boolean = true) {
+    fun commit(box: Box) {
         stop()
         limits.fit(pose.set(box))
         val params = layoutParams
@@ -133,16 +138,13 @@ internal class WindowFrame(
         }
         display()
         committed = DesktopWindow(pose.copy(), snapped == Snap.FULL)
-        if (persist) save(placement)
+        placed()
     }
 
     fun refit(layout: WindowLayout) {
         dragging = false
         limits = layout
-        val normalLimits = if (placedByUser) limits else WindowLayout(limits.initialArea, 0f, 0f)
-        normalLimits.fit(limits.fit(normal))
-        val box = if (snapped == Snap.NONE) normalLimits.fit(resting.copy()) else limits.target(snapped, Box())
-        commit(box, false)
+        commit(if (snapped == Snap.NONE) placement.normal(layout) else layout.target(snapped, Box()))
     }
 
     fun animateFrom(box: Box, to: Box = pose) {
@@ -173,10 +175,15 @@ internal class WindowFrame(
         motion.to(1f, velocity, settled)
     }
 
-    fun zoom() = snap(if (snapped == Snap.FULL) Snap.NONE else Snap.FULL)
+    fun zoom(user: Boolean = true) = snap(if (snapped == Snap.FULL) Snap.NONE else Snap.FULL, user)
 
-    private fun snap(to: Snap) {
-        if (snapped == Snap.NONE) normal.set(resting)
+    private fun snap(to: Snap, user: Boolean = true, fromDrag: Boolean = false) {
+        val normal = placement.normal(limits)
+        if (user) {
+            // Lưu khung để khôi phục, không ghi đè cỡ gốc bằng cỡ đã ép theo lề.
+            val box = if (fromDrag) pose else normal
+            save(placement.change(box, false, false, move = fromDrag))
+        }
         if (to == Snap.NONE) destination.set(normal) else limits.target(to, destination)
         snapped = to
         fly(zoom)
@@ -213,6 +220,7 @@ internal class WindowFrame(
                 if (!resize && ev.y > titleHeight) return true
                 stop()
                 start.set(pose)
+                startSnap = snapped
                 initialX = ev.x * scaleX
                 initialY = ev.y * scaleY
                 downX = rx; downY = ry
@@ -227,6 +235,7 @@ internal class WindowFrame(
                 if (ev.actionMasked == MotionEvent.ACTION_CANCEL) {
                     preview(Snap.NONE)
                     dragging = false
+                    snapped = startSnap
                     commit(start)
                     return true
                 }
@@ -234,8 +243,8 @@ internal class WindowFrame(
                 val dy = ry - downY
                 if (!moved && (abs(dx) > slop || abs(dy) > slop)) {
                     moved = true
-                    placedByUser = true
                     if (!resize && snapped != Snap.NONE) {
+                        val normal = placement.normal(limits)
                         val left = start.x + initialX * (1 - normal.w / start.w)
                         pose.set(left, start.y, normal.w, normal.h)
                         xDrag.down(downX, left, ev.downTime)
@@ -259,14 +268,19 @@ internal class WindowFrame(
                     dragging = false
                     preview(Snap.NONE)
                     when {
-                        resize -> commit(pose)
+                        resize && moved -> {
+                            save(placement.change(pose, horizontal != 0, vertical != 0))
+                            commit(pose)
+                        }
+                        resize -> commit(start)
                         !moved -> tap(ev.eventTime, rx, ry)
-                        hint != Snap.NONE -> snap(hint)
+                        hint != Snap.NONE -> snap(hint, fromDrag = true)
                         else -> {
                             destination.set(pose)
                             destination.x = xDrag.predicted()
                             destination.y = yDrag.predicted()
                             limits.fit(destination)
+                            save(placement.change(destination, false, false))
                             fly(glide, 1f / .18f)
                         }
                     }
@@ -289,121 +303,6 @@ internal class WindowFrame(
             lastTap = time
             tapX = rx; tapY = ry
             commit(pose)
-        }
-    }
-
-    private inner class Lights(c: Context) : LinearLayout(c) {
-        private val cell = Ui.px(c, Dim.LIGHT + Dim.LIGHT_GAP)
-        private val dot = Ui.dp(c, Dim.LIGHT) / 2
-        private val colors = intArrayOf(col.red, col.yellow, col.green)
-        private val labels = arrayOf(Look.t("Đóng", "Close"), Look.t("Thu nhỏ", "Minimize"), Look.t("Phóng to", "Zoom"))
-        private val brush = Paint(Paint.ANTI_ALIAS_FLAG)
-        private var selectedIndex = -1
-        private var held = false
-        private var pressX = 0f
-        private val hold = Runnable {
-            held = true
-            scaleX = 1.8f; scaleY = 1.8f
-            refresh()
-        }
-        init {
-            pivotX = 0f; pivotY = 0f
-            for (i in 0..2) {
-                val button = object : View(context) {
-                    override fun onDraw(canvas: Canvas) {
-                        val cx = width / 2f
-                        val cy = height / 2f
-                        val symbols = held || this@Lights.isHovered || isFocused || isPressed
-                        brush.color = if (active || symbols) colors[i] else col.edge
-                        brush.style = Paint.Style.FILL
-                        canvas.drawCircle(cx, cy, dot, brush)
-                        if (isPressed) {
-                            brush.color = col.press
-                            canvas.drawCircle(cx, cy, dot, brush)
-                        }
-                        brush.style = Paint.Style.STROKE
-                        brush.strokeWidth = line
-                        if (symbols) {
-                            brush.color = col.text
-                            val d = dot * .45f
-                            when (i) {
-                                0 -> {
-                                    canvas.drawLine(cx - d, cy - d, cx + d, cy + d, brush)
-                                    canvas.drawLine(cx + d, cy - d, cx - d, cy + d, brush)
-                                }
-                                1 -> canvas.drawLine(cx - d, cy, cx + d, cy, brush)
-                                2 -> canvas.drawRect(cx - d, cy - d, cx + d, cy + d, brush)
-                            }
-                        }
-                        if (isFocused && !isInTouchMode) {
-                            brush.color = col.accent
-                            canvas.drawCircle(cx, cy, dot + 2 * line, brush)
-                        }
-                    }
-                    override fun drawableStateChanged() {
-                        super.drawableStateChanged()
-                        invalidate()
-                    }
-                }
-                button.contentDescription = labels[i]
-                button.isFocusable = true
-                button.setOnClickListener {
-                    activate()
-                    when (i) {
-                        0 -> host.close()
-                        1 -> host.minimize()
-                        2 -> host.zoom()
-                    }
-                }
-                addView(button, cell, -1)
-            }
-        }
-
-        fun refresh() {
-            for (i in 0 until childCount) getChildAt(i).invalidate()
-        }
-
-        override fun dispatchHoverEvent(event: MotionEvent): Boolean {
-            isHovered = event.actionMasked != MotionEvent.ACTION_HOVER_EXIT
-            refresh()
-            return super.dispatchHoverEvent(event)
-        }
-
-        override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-            if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
-                pressX = ev.rawX
-                postDelayed(hold, ViewConfiguration.getLongPressTimeout().toLong())
-            }
-            if (ev.actionMasked == MotionEvent.ACTION_CANCEL) {
-                reset()
-                return true
-            }
-            val next = if (ev.x >= 0 && ev.x < width && ev.y >= 0 && ev.y < height) (ev.x / cell).toInt() else -1
-            if (next != selectedIndex && (!held || next < 0 || abs(ev.rawX - pressX) > slop)) {
-                getChildAt(selectedIndex)?.isPressed = false
-                selectedIndex = next
-                getChildAt(next)?.isPressed = true
-            }
-            if (ev.actionMasked == MotionEvent.ACTION_UP) {
-                val choice = getChildAt(selectedIndex)
-                reset()
-                choice?.performClick()
-            }
-            return true
-        }
-
-        private fun reset() {
-            removeCallbacks(hold)
-            getChildAt(selectedIndex)?.isPressed = false
-            selectedIndex = -1
-            held = false
-            scaleX = 1f; scaleY = 1f
-            refresh()
-        }
-
-        override fun onDetachedFromWindow() {
-            reset()
-            super.onDetachedFromWindow()
         }
     }
 }

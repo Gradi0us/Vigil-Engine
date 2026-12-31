@@ -2,7 +2,6 @@ package com.vigil.engine.ui.apps
 
 import com.vigil.engine.*
 import com.vigil.engine.ui.kit.Toolbar
-import android.graphics.Bitmap
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -12,7 +11,6 @@ import com.vigil.engine.ui.kit.*
 import com.vigil.engine.ui.theme.*
 import com.vigil.engine.ui.shell.*
 import java.io.File
-import android.graphics.Canvas
 import android.graphics.drawable.ColorDrawable
 import android.text.TextUtils
 import android.widget.LinearLayout.LayoutParams as Line
@@ -60,7 +58,7 @@ internal abstract class DesktopApp(
         }
         body = FrameLayout(a)
         column.addView(tools, -1, dp(Dim.TITLE))
-        column.addView(View(a).apply { setBackgroundColor(palette.line) }, -1, maxOf(1, dp(.5f)))
+        column.addView(View(a).apply { setBackgroundColor(palette.line) }, -1, maxOf(1, dp(Dim.HAIRLINE)))
         column.addView(body, Line(-1, 0, 1f))
         frame.addView(column, Line(0, -1, 1f))
         build()
@@ -103,19 +101,34 @@ internal abstract class DesktopApp(
         gravity = Gravity.CENTER
         setPadding(dp(12), 0, dp(12), 0)
     }
-    fun snapshot() = root?.let(::previewOf)
     override fun shown() { if (alive) side.active = true }
     override fun hidden() { if (alive) side.active = false }
 }
 
-internal fun previewOf(v: View): Bitmap? {
-    if (v.width <= 0 || v.height <= 0) return null
-    val k = minOf(1f, 240f / v.width)
-    val pic = Bitmap.createBitmap(maxOf(1, (v.width*k).toInt()), maxOf(1, (v.height*k).toInt()), Bitmap.Config.ARGB_8888)
-    return try {
-        v.draw(Canvas(pic).apply { scale(k, k) })
-        pic
-    } catch (_: IllegalArgumentException) { null }
+internal fun artworkHeight(maximum: Int, available: Int, padding: Int, title: Int) =
+    (available - padding - title).coerceIn(1, maximum)
+
+/** Đo nhãn trước để hai dòng trên Desktop và tên dưới bìa luôn có chỗ. */
+private class ProgramTile(a: DesktopActivity, private val desktop: Boolean, private val covers: Boolean) : LinearLayout(a) {
+    var gridHeight = 0
+    override fun onMeasure(w: Int, h: Int) {
+        val space = when {
+            desktop -> MeasureSpec.getSize(h)
+            covers -> gridHeight
+            else -> 0
+        }
+        if (space > 0) {
+            val label = getChildAt(1)
+            val width = (MeasureSpec.getSize(w) - paddingLeft - paddingRight).coerceAtLeast(1)
+            label.measure(MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY),
+                MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
+            val art = getChildAt(0).layoutParams
+            art.height = artworkHeight(px(if (covers) 144 else 54), space,
+                paddingTop + paddingBottom, label.measuredHeight)
+            if (desktop) art.width = art.height
+        }
+        super.onMeasure(w, h)
+    }
 }
 
 internal class ProgramTiles(
@@ -128,7 +141,7 @@ internal class ProgramTiles(
     override fun getView(i: Int, old: View?, parent: ViewGroup): View {
         val game = data[i]
         val col = Ui.colors(a)
-        val tile = old as? LinearLayout ?: LinearLayout(a).apply {
+        val tile = old as? ProgramTile ?: ProgramTile(a, desktop, covers).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             val gap = px(if (covers) 6 else 4)
@@ -142,12 +155,13 @@ internal class ProgramTiles(
             addView(image, if (covers) -1 else px(54), px(if (covers) 144 else 54))
             addView(label(a, Type.SECTION, 600, if (desktop) col.onAccent else col.text).apply {
                 gravity = if (covers) Gravity.START else Gravity.CENTER
-                maxLines = 1
+                maxLines = if (desktop) 2 else 1
                 ellipsize = TextUtils.TruncateAt.END
                 setPadding(0, gap, 0, 0)
                 if (desktop) setShadowLayer(px(3).toFloat(), 0f, 1f, col.scrim)
             }, -1, -2)
         }
+        if (covers) tile.gridHeight = parent.measuredHeight - parent.paddingTop - parent.paddingBottom
         val title = game.displayTitle
         tile.interactive(title)
         tile.background = if (game.exe.path == a.shelf.place.selected) tile.rounded(col.select) else null
@@ -226,7 +240,12 @@ internal class LibraryApp(a: DesktopActivity) : DesktopApp(a, "library", AppIcon
                 else -> true
             }
         }.let { if (filter == "recent") it.sortedBy { p -> order.recent.indexOf(p.exe.path) } else it }
-        val view = GridView(a).apply {
+        val view = object : GridView(a) {
+            override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+                super.onSizeChanged(w, h, oldw, oldh)
+                if (oldh > 0 && h != oldh) (adapter as? ProgramTiles)?.notifyDataSetChanged()
+            }
+        }.apply {
             numColumns = GridView.AUTO_FIT
             columnWidth = dp(114)
             stretchMode = GridView.STRETCH_COLUMN_WIDTH
