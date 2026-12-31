@@ -1,0 +1,102 @@
+== nre
+System.NullReferenceException: Object reference not set to an instance of an object.
+   at P.Len() in errors.cs:line 8
+   at P.get_Prop() in errors.cs:line 10
+   at P.<Main>m__0() in errors.cs:line 26
+   at P.Try(String n, Action a) in errors.cs:line 22
+== outer
+System.ApplicationException: outer ---> System.ArgumentException: bad
+Parameter name: p
+   at P.Inner() in errors.cs:line 13
+   at P.Outer() in errors.cs:line 14
+   --- End of inner exception stack trace ---
+   at P.Outer() in errors.cs:line 15
+   at P.Try(String n, Action a) in errors.cs:line 22
+== again
+System.ArgumentException: bad
+Parameter name: p
+   at P.Inner() in errors.cs:line 13
+   at P.Again() in errors.cs:line 17
+   at P.Try(String n, Action a) in errors.cs:line 22
+== cctor
+System.TypeInitializationException: The type initializer for 'Nest' threw an exception. ---> System.FormatException: Input string was not in a correct format.
+   at System.Number.ThrowOverflowOrFormatException(Boolean overflow, String overflowResourceKey)
+   at System.Number.ParseInt32(ReadOnlySpan`1 value, NumberStyles styles, NumberFormatInfo info)
+   at System.Int32.Parse(String s)
+   at P.Nest..cctor() in errors.cs:line 20
+   --- End of inner exception stack trace ---
+   at P.<Main>m__1() in errors.cs:line 26
+   at P.Try(String n, Action a) in errors.cs:line 22
+== iter
+System.Exception: iter
+   at P.<Iter>c__Iterator0.MoveNext() in errors.cs:line 19
+   at P.<Main>m__2() in errors.cs:line 27
+   at P.Try(String n, Action a) in errors.cs:line 22
+1 Main 28 |28
+   at System.Environment.GetStackTrace(Exception e, Boolean needFileInfo)
+   at System.Environment.get_StackTrace()
+   at P.Main(String[] a) in errors.cs:line 29
+0
+SEH 80004005 External component has thrown an exception.
+Attempted to divide by zero.
+== exc E0434352 [] [
+Unhandled Exception: System.ApplicationException: outer ---> System.ArgumentException: bad\r\n
+Parameter name: p\r\n
+   at P.Inner() in errors.cs:line 13\r\n
+   at P.Outer() in errors.cs:line 14\r\n
+   --- End of inner exception stack trace ---\r\n
+   at P.Outer() in errors.cs:line 15\r\n
+   at P.Child(String k) in errors.cs:line 39\r\n
+   at P.Main(String[] a) in errors.cs:line 25
+]
+== nre C0000005 [] [
+Unhandled Exception: System.NullReferenceException: Object reference not set to an instance of an object.\r\n
+   at P.Len() in errors.cs:line 8\r\n
+   at P.get_Prop() in errors.cs:line 10\r\n
+   at P.Child(String k) in errors.cs:line 40\r\n
+   at P.Main(String[] a) in errors.cs:line 25
+]
+== div C0000094 [] [
+Unhandled Exception: System.DivideByZeroException: Attempted to divide by zero.\r\n
+   at P.Child(String k) in errors.cs:line 41\r\n
+   at P.Main(String[] a) in errors.cs:line 25
+]
+== odd E0434352 [] [
+Unhandled Exception: P+Odd
+]
+== event E0434352 [event True] [
+Unhandled Exception: System.Exception: x\r\n
+   at P.Child(String k) in errors.cs:line 43\r\n
+   at P.Main(String[] a) in errors.cs:line 25
+]
+== thread E0434352 [] [
+Unhandled Exception: System.ArgumentException: bad\r\n
+Parameter name: p\r\n
+   at P.Inner() in errors.cs:line 13\r\n
+   at System.Threading.ThreadHelper.ThreadStart_Context(Object state)\r\n
+   at System.Threading.ExecutionContext.RunInternal(ExecutionContext executionContext, ContextCallback callback, Object state, Boolean preserveSyncCtx)\r\n
+   at System.Threading.ExecutionContext.Run(ExecutionContext executionContext, ContextCallback callback, Object state)\r\n
+   at System.Threading.ThreadHelper.ThreadStart()
+]
+== deep C00000FD [] [
+Process is terminated due to StackOverflowException.
+]
+== wild C0000005 [] [
+Unhandled Exception: System.AccessViolationException: Attempted to read or write protected memory. This is often an indication that other memory is corrupt.
+   at P.Child(String k)
+   at P.Main(String[] a) in errors.cs:line 25
+]
+== native C0000005 [] [
+Unhandled Exception: System.AccessViolationException: Attempted to read or write protected memory. This is often an indication that other memory is corrupt.
+   at P.Move(IntPtr a, IntPtr b, IntPtr n)
+   at P.Child(String k) in errors.cs:line 47
+   at P.Main(String[] a) in errors.cs:line 25
+]
+== seh C0001234 [] [
+Unhandled Exception: System.Runtime.InteropServices.SEHException (0x80004005): External component has thrown an exception.\r\n
+   at P.RaiseException(UInt32 c, UInt32 f, UInt32 n, IntPtr a)\r\n
+   at P.Child(String k) in errors.cs:line 48\r\n
+   at P.Main(String[] a) in errors.cs:line 25
+]
+== fail 80131623 [] []
+#thoát 0

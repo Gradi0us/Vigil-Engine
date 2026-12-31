@@ -60,8 +60,9 @@ struct Image {
     void *user;
     Object *asm_obj, *mod_obj;          // RuntimeAssembly, RuntimeModule
     Image *manifest; Image **files;      // netmodule: assembly chứa nó; assembly nhiều tệp: các netmodule theo dòng bảng File, xem image_module
-    bool corlib, from_bytes, refonly; u8 wraps; int dom; // dom: AppDomain đã nạp nó, 0 là mặc định
+    bool corlib, from_bytes, refonly, sys; u8 wraps; int dom; // dom: AppDomain đã nạp nó, 0 là mặc định
     struct Dyn *dyn;                    // Reflection.Emit, xem clr_emit.c
+    struct Sym *sym; bool sym_known;    // PDB, xem clr_pdb.c
 };
 extern Image *clr_images, *corlib;
 Image *image_open(const char *host_path, bool quiet);
@@ -145,6 +146,7 @@ struct Method {
     ICall icall; void *native;           // native: kế hoạch P/Invoke
     Clause *cl; u32 ncl; u32 nins;
     u32 *ilmap;                          // chỉ số Ins -> lệch IL
+    u16 *inmap; struct Inl *inl;         // chỉ số Ins -> thân nội tuyến chứa nó (0: chính phương thức); NULL nếu không có
     const u8 *body;                      // thân của DynamicMethod
     Object *refl; Class *refl_of;        // MethodInfo đã tạo
     u32 rsize;                           // cỡ giá trị trả về, làm tròn 8
@@ -152,6 +154,7 @@ struct Method {
 };
 enum { F_STATIC = 0x10, F_LITERAL = 0x40, M_STATIC = 0x10, M_FINAL = 0x20, M_VIRTUAL = 0x40, M_NEWSLOT = 0x100, M_ABSTRACT = 0x400, M_SPECIAL = 0x800, M_PINVOKE = 0x2000, MI_RUNTIME = 3, MI_ICALL = 0x1000, MI_SYNC = 0x20, MI_NOINLINE = 8 };
 
+typedef struct Inl { Method *m; u32 il; u16 up; } Inl;     // il: lệch của lời gọi, trong thân `up`
 typedef struct { Class **c; u32 nc; Class **m; u32 nm; } GCtx;
 Class *cls_typedef(Image *im, u32 row);
 Class *cls_token(Image *im, u32 tok, const GCtx *g);     // TypeDef, TypeRef, TypeSpec. NULL và đặt lỗi nếu không có
@@ -198,6 +201,8 @@ extern struct Known {
 extern pthread_mutex_t clr_lock;                         // khoá nạp kiểu và dịch (đệ quy)
 #define LOCKED() pthread_mutex_lock(&clr_lock)
 #define UNLOCK() pthread_mutex_unlock(&clr_lock)
+bool frame_step(Method *m, u32 at, u32 *in, Method **who, u32 *il); // clr_exec.c
+bool pdb_line(Method *m, u32 il, const char **file, u32 *line, u32 *col); // tệp và dòng nguồn của một lệnh IL
 void *perm(size_t n);                                    // bộ nhớ sống mãi, đã xoá 0
 char *perm_str(const char *s);
 
@@ -225,6 +230,7 @@ struct ClrThread {
     u8 **tls; u32 ntls; Method *px_skip;
     ClrThread *next; bool dead;
     Object *unw_exc; Frame *unw_to; int unw_cl;
+    Object *hw_exc; u32 hw_code;         // ngoại lệ phần cứng vừa ném, xem throw_hw
     u32 last_err;                        // GetLastWin32Error
     i64 allocated;
     int depth; bool background, pool, main, fg;

@@ -613,24 +613,51 @@ IC(mo_rsig) { Image *im = MODI(0); const u32 k = A(u32, 1); u32 *e = A(u32 *, 2)
 IC(fh_getfp) { Method *m = A(Method *, 0); if (m) { mth_sig(m); te(t); } RET(Method *, m); } // cùng dạng con trỏ với ldftn: dùng cho calli và hàm tạo delegate
 
 // ---- vết ngăn xếp, theo cách viết của .NET Framework ----
-static size_t frame_text(Method *m, char *o, size_t cap) {
+size_t frame_text(Method *m, char *o, size_t cap);
+size_t frame_text(Method *m, char *o, size_t cap) {
     char b[700]; Class *c = m->cls->gdef ? m->cls->gdef : m->cls; cls_fullname(c, b, sizeof b, 2); char *q = strchr(b, '['); if (q) *q = 0; for (char *p = b; *p; p++) if (*p == '+') *p = '.';
     size_t n = m->im->dyn && m->body ? (size_t)snprintf(o, cap, "   at %s", m->name) : (size_t)snprintf(o, cap, "   at %s.%s", b, m->name); Method *d = m->gdef ? m->gdef : m; if (d->ngargs) { n += (size_t)snprintf(o + n, cap - n, "["); for (u32 i = 0; i < d->ngargs; i++) n += (size_t)snprintf(o + n, cap - n, "%s%s", i ? "," : "", d->gargs[i]->name); n += (size_t)snprintf(o + n, cap - n, "]"); }
     Method *u = d; if (m->cls->gdef) { cls_members(m->cls->gdef); u = &m->cls->gdef->methods[d - m->cls->methods]; } mth_sig(u); n += (size_t)snprintf(o + n, cap - n, "("); for (u32 i = 0; i < u->nparams && n < cap - 300; i++) { short_name(u->params[i], b, sizeof b); const u32 r = param_row(u, i + 1); n += (size_t)snprintf(o + n, cap - n, "%s%s%s%s", i ? ", " : "", b, r ? " " : "", r ? md_name(u->im, T_PARAM, r, 2) : ""); } n += (size_t)snprintf(o + n, cap - n, ")"); return n;
 }
 static bool hidden(Method *m) { return !m->cls || (m->im->corlib && !strcmp(m->cls->name, "ExceptionDispatchInfo") && !strcmp(m->name, "Throw")) ; }
 static Class *sf_class(void) { static Class *c; if (!c) c = cls_get("System.Diagnostics", "StackFrame"); return c; }
-static void sf_fill(ClrThread *t, Object *volatile o, Method *m, u32 il) { Class *c = sf_class(); FLD(o, FO(c, "ilOffset"), i32) = (i32)il; FLD(o, FO(c, "nativeOffset"), i32) = (i32)il; FLD(o, FO(c, "methodAddress"), Method *) = m; Object *x = method_object(t, m, NULL); FLD(o, FO(c, "methodBase"), Object *) = x; }
-IC(st_trace) { Object *volatile e = A(Object *, 0); const i32 skip = A(i32, 1); Array *volatile v = FLD(e, K.x_trace, Array *); i32 n = 0; if (v && v->o.cls->kind == K_SZARRAY) while (2 * n < v->len && ARR(v, u64)[2 * n]) n++; const i32 k = n > skip ? n - skip : 0; Array *volatile r1 = arr_new(t, cls_array(sf_class()), k); for (i32 i = 0; i < k; i++) { Object *volatile o = obj_new(t, sf_class()); ARR(r1, Object *)[i] = o; sf_fill(t, o, ARR(v, Method *)[2 * (i + skip)], (u32)ARR(v, u64)[2 * (i + skip) + 1]); } RET(Array *, r1); }
-IC(st_frame) { // skip: 0 là chính get_frame_info, 1 là StackFrame..ctor, 2 là nơi gọi nó. Không xin thông tin tệp thì không đụng tới file, line, col: có hàm tạo đưa vào chính tham số của nó
-    i32 skip = A(i32, 0) - 1; const bool info = A(u8, 1); Object **mo = A(Object **, 2); i32 *il = A(i32 *, 3), *nat = A(i32 *, 4); Object **file = A(Object **, 5); i32 *line = A(i32 *, 6), *col = A(i32 *, 7); if (info) { *file = NULL; *line = *col = 0; } *mo = NULL; Frame *f = t->fr;
-    while (f > t->frames && (!f->m->cls || f->m->is_icall)) f--; for (; f > t->frames; f--) { if (!f->m->cls || f->m->is_icall) continue; if (skip-- > 0) continue; const u32 at = (u32)(f->ip - f->m->ins); *il = f->m->ilmap && at < f->m->nins ? (i32)f->m->ilmap[at] : 0; *nat = *il; *mo = method_object(t, f->m, NULL); RET(i32, 1); return; } RET(i32, 0);
+static void sf_fill(ClrThread *t, Object *volatile o, Method *m, u32 il, bool file) {
+    Class *c = sf_class(); FLD(o, FO(c, "ilOffset"), i32) = (i32)il; FLD(o, FO(c, "nativeOffset"), i32) = (i32)il; FLD(o, FO(c, "methodAddress"), Method *) = m; Object *x = method_object(t, m, NULL); FLD(o, FO(c, "methodBase"), Object *) = x;
+    const char *f; u32 ln, co; if (!file || !pdb_line(m, il, &f, &ln, &co)) return;
+    String *s = str_utf8(t, f); FLD(o, FO(c, "fileName"), String *) = s; FLD(o, FO(c, "lineNumber"), i32) = (i32)ln; FLD(o, FO(c, "columnNumber"), i32) = (i32)co;
+}
+IC(st_trace) { Object *volatile e = A(Object *, 0); const i32 skip = A(i32, 1); const bool fi = A(i32, 2) & 0xff; Array *volatile v = FLD(e, K.x_trace, Array *); i32 n = 0; if (v && v->o.cls->kind == K_SZARRAY) while (2 * n < v->len && ARR(v, u64)[2 * n]) n++; const i32 k = n > skip ? n - skip : 0; Array *volatile r1 = arr_new(t, cls_array(sf_class()), k); for (i32 i = 0; i < k; i++) { Object *volatile o = obj_new(t, sf_class()); ARR(r1, Object *)[i] = o; sf_fill(t, o, ARR(v, Method *)[2 * (i + skip)], (u32)ARR(v, u64)[2 * (i + skip) + 1], fi); } RET(Array *, r1); }
+typedef struct { ClrThread *t; Frame *f; u32 in; bool lead; } Walk; // đi từ khung trên cùng xuống; các khung của chính StackTrace, StackFrame ở đỉnh không kể
+static bool walk_next(Walk *w, Method **m, u32 *il) {
+    for (; w->f > w->t->frames; w->f--, w->in = ~0u) {
+        Method *q = w->f->m; if (!q->cls || q->is_icall || q->cls->is_dlg) continue;
+        while (frame_step(q, (u32)(w->f->ip - q->ins), &w->in, m, il)) { if (w->lead && (*m)->im->corlib && (!strcmp((*m)->cls->name, "StackTrace") || !strcmp((*m)->cls->name, "StackFrame"))) continue; w->lead = false; return true; }
+    }
+    return false;
+}
+IC(st_init) { // StackTrace.init_frames(skip, có tệp)
+    Object *volatile st = A(Object *, 0); i32 skip = A(i32, 1); const bool fi = A(i32, 2) & 0xff; if (skip < 0) throw_range(t, "skipFrames", "< 0"); static Class *c; if (!c) c = cls_get("System.Diagnostics", "StackTrace");
+    u32 n = 0, cap = 0, il; struct { Method *m; u32 il; } *v = NULL; Method *m; Walk w = { t, t->fr, ~0u, true }; bool first = true;
+    while (walk_next(&w, &m, &il)) {
+        if (n + 2 > cap) v = realloc(v, (cap = cap * 2 + 64) * sizeof *v);
+        if (first && m->im->corlib && !strcmp(m->name, "get_StackTrace") && !strcmp(m->cls->name, "Environment")) { Method *g = cls_method(m->cls, "GetStackTrace", 2); if (g) { v[n].m = g; v[n++].il = 0; } } // .NET Framework đi qua hàm này
+        first = false; if (skip-- > 0) continue; v[n].m = m; v[n++].il = il;
+    }
+    Array *volatile r1 = arr_new(t, cls_array(sf_class()), n); for (u32 i = 0; i < n; i++) { Object *volatile o = obj_new(t, sf_class()); ARR(r1, Object *)[i] = o; sf_fill(t, o, v[i].m, v[i].il, fi); }
+    free(v); FLD((Object *)st, FO(c, "frames"), Array *) = r1; FLD((Object *)st, FO(c, "debug_info"), u8) = fi;
+}
+IC(st_frame) { // skip của người gọi cộng 2 (get_frame_info và hàm tạo)
+    i32 skip = A(i32, 0) - 2; const bool fi = A(i32, 1) & 0xff; Object **mo = A(Object **, 2); i32 *il = A(i32 *, 3), *nat = A(i32 *, 4); Object **file = A(Object **, 5); i32 *line = A(i32 *, 6), *col = A(i32 *, 7); *mo = NULL; if (fi) { *file = NULL; *line = *col = 0; } // không xin thông tin tệp thì không đụng tới file, line, col: có hàm tạo đưa vào chính tham số của nó
+    Walk w = { t, t->fr, ~0u, true }; Method *m; u32 at;
+    while (walk_next(&w, &m, &at)) { if (skip-- > 0) continue; *il = *nat = (i32)at; const char *f; u32 ln, co; if (fi && pdb_line(m, at, &f, &ln, &co)) { String *s = str_utf8(t, f); *file = &s->o; *line = (i32)ln; *col = (i32)co; } Object *x = method_object(t, m, NULL); *mo = x; RET(i32, 1); return; }
+    RET(i32, 0);
 }
 static String *trace_string(ClrThread *t, Object *st, bool nl) {
     size_t cap = 65536, n = 0; char *b = malloc(cap); b[0] = 0; static Class *c; if (!c) c = cls_get("System.Diagnostics", "StackTrace"); Array *cp = FLD(st, FO(c, "captured_traces"), Array *); bool any = false;
     for (i32 k = 0; k <= (cp ? cp->len : 0); k++) { Object *s = cp && k < cp->len ? ARR(cp, Object *)[k] : st; Array *fr = s ? FLD(s, FO(c, "frames"), Array *) : NULL;
-        for (i32 i = 0; fr && i < fr->len; i++) { Method *m = FLD(ARR(fr, Object *)[i], FO(sf_class(), "methodAddress"), Method *); if (!m) { Object *mb = FLD(ARR(fr, Object *)[i], FO(sf_class(), "methodBase"), Object *); m = mb ? MTH(mb) : NULL; } if (!m || hidden(m)) continue; if (n + 4096 > cap) b = realloc(b, cap *= 2); if (any) n += (size_t)sprintf(b + n, "\r\n"); n += frame_text(m, b + n, cap - n); any = true; }
+        for (i32 i = 0; fr && i < fr->len; i++) { Method *m = FLD(ARR(fr, Object *)[i], FO(sf_class(), "methodAddress"), Method *); if (!m) { Object *mb = FLD(ARR(fr, Object *)[i], FO(sf_class(), "methodBase"), Object *); m = mb ? MTH(mb) : NULL; } if (!m || hidden(m)) continue; if (n + 4096 > cap) b = realloc(b, cap *= 2); if (any) n += (size_t)sprintf(b + n, "\r\n"); n += frame_text(m, b + n, cap - n); any = true; String *fs = FLD(ARR(fr, Object *)[i], FO(sf_class(), "fileName"), String *); if (fs) { char *fc = str_c(fs); const size_t l = strlen(fc); if (n + l + 64 > cap) b = realloc(b, cap = cap * 2 + l); n += (size_t)sprintf(b + n, " in %s:line %d", fc, FLD(ARR(fr, Object *)[i], FO(sf_class(), "lineNumber"), i32)); free(fc); } }
         if (cp && k < cp->len && any) { if (n + 200 > cap) b = realloc(b, cap *= 2); n += (size_t)sprintf(b + n, "\r\n--- End of stack trace from previous location where exception was thrown ---"); } }
+    { Array *f0 = FLD(st, FO(c, "frames"), Array *); Method *m0 = f0 && f0->len ? FLD(ARR(f0, Object *)[0], FO(sf_class(), "methodAddress"), Method *) : NULL; if (m0 && m0->im->corlib && !strcmp(m0->name, "GetStackTrace") && !strcmp(m0->cls->name, "Environment")) nl = false; } // Environment.StackTrace không có dấu xuống dòng cuối
     if (nl && any) n += (size_t)sprintf(b + n, "\r\n"); String *s = str_utf8n(t, b, (i64)n); free(b); return s;
 }
 IC(st_tostring) { RET(String *, trace_string(t, A(Object *, 0), true)); } IC(st_tostring1) { RET(String *, trace_string(t, A(Object *, 0), A(i32, 1) == 1)); }
@@ -674,5 +701,5 @@ const IcEnt ic_refl[] = {
     { "System.Reflection.AssemblyName::GetNativeName", an_native }, { "System.Reflection.AssemblyName::ParseAssemblyName", an_parse }, { "System.Reflection.AssemblyName::get_public_token", an_token }, { "System.AppDomain::LoadAssembly", ad_load }, { "System.AppDomain::LoadAssemblyRaw", ad_loadraw }, { "System.AppDomain::GetAssemblies", ad_asms }, { "System.AppDomain::ExecuteAssembly", ad_execasm },
 #define RM(n) "System.Reflection.RuntimeModule::" n
     { RM("InternalGetTypes"), mo_types }, { RM("GetGuidInternal"), mo_guid }, { RM("GetGlobalType"), mo_global }, { RM("GetMDStreamVersion"), mo_mdver }, { RM("get_MetadataToken"), mo_token }, { RM("GetHINSTANCE"), mo_hinst }, { RM("GetPEKind"), mo_pekind }, { RM("ResolveTypeToken"), mo_rtype }, { RM("ResolveMethodToken"), mo_rmethod }, { RM("ResolveFieldToken"), mo_rfield }, { RM("ResolveStringToken"), mo_rstring }, { RM("ResolveMemberToken"), mo_rmember }, { RM("ResolveSignature"), mo_rsig },
-    { "System.Diagnostics.StackTrace::get_trace", st_trace }, { "System.Diagnostics.StackFrame::get_frame_info", st_frame }, { "System.Threading.Thread::GetStackTraces", th_traces }, { "+System.Diagnostics.StackTrace::ToString()", st_tostring }, { "+System.Diagnostics.StackTrace::ToString(System.Diagnostics.StackTrace+TraceFormat)", st_tostring1 },
+    { "System.Diagnostics.StackTrace::get_trace", st_trace }, { "System.Diagnostics.StackFrame::get_frame_info", st_frame }, { "+System.Diagnostics.StackTrace::init_frames", st_init }, { "System.Threading.Thread::GetStackTraces", th_traces }, { "+System.Diagnostics.StackTrace::ToString()", st_tostring }, { "+System.Diagnostics.StackTrace::ToString(System.Diagnostics.StackTrace+TraceFormat)", st_tostring1 },
     { NULL, NULL } };

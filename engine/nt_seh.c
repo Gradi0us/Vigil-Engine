@@ -323,6 +323,7 @@ static void report(const Rec *rec, const Ctx *x, bool walk) {
     static const char *const name[16] = { "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8 ", "r9 ", "r10", "r11", "r12", "r13", "r14", "r15" };
     fflush(stdout);
     history_dump("unhandled", rec->code);
+    { extern bool clr_fatal(u32); clr_fatal(rec->code); }
     if (start_info.captured_stderr && !trace_api) return; // mẹ đang đọc ống này: không chen chữ của engine vào
     char where[128]; place(rec->addr, where, sizeof where);
     fprintf(stderr, "Unhandled exception 0x%08X at 0x%llx (%s), luồng %u\n", rec->code, (unsigned long long)rec->addr, where, self ? self->id : 0);
@@ -440,6 +441,7 @@ static _Noreturn void raise_exception(Cpu *c, Rec *rec, Ctx *ctx) {
     Ctx from = *ctx; from.flags &= ~(u32)HAS_XSTATE; undo_bad_jump(rec, &from);
     bool go = dispatch(c, rec, ctx, &from);
     if (!go && (rec->code == 0x406D1388 || rec->code == 0x40010006 || rec->code == 0x4001000A)) go = true; // báo cho trình gỡ lỗi mà không ai nhận: bỏ qua
+    if (!go) { extern void clr_native_exc(u32); const int depth = fault_depth; const u64 pc = fault.pc; fault_depth = 0; fault.pc = 0; clr_native_exc(rec->code); fault_depth = depth; fault.pc = pc; }
     u64 p[2] = { (u64)rec, (u64)ctx }, a = (u64)p, fn = top_filter;
     if (!go && fn && !(rec->flags & F_BAD_STACK)) {
         history_exception_site("filter", self ? self->id : 0, rec->code, rec->addr);

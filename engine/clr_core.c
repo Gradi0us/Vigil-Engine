@@ -547,7 +547,34 @@ IC(en_vars) {
     Array *volatile v = arr_new(t, K.a_string, n); n = 0; for (const u16 *p = b; *p; p += wlen(p) + 1) if (*p != '=') { i32 k = 0; while (p[k] && p[k] != '=') k++; String *s = str_u16(t, p, k); ARR(v, String *)[n++] = s; } WIN("kernel32", FreeEnvironmentStringsW, (u64)b); RET(Array *, v);
 }
 IC(en_folder) { u16 b[300] = { 0 }; WIN("shell32", SHGetFolderPathW, 0, (u32)A(i32, 0), 0, 0, (u64)b); RET(String *, str_u16(t, b, (i32)wlen(b))); }
-IC(en_failfast) { char *m = str_c(A(String *, 0)); fprintf(stderr, "\nUnhandled Exception: %s\n", m ? m : ""); process_exit(0x80131623u); }
+#include "nt_obj.h"
+void con_err(ClrThread *t, const char *s); void con_err(ClrThread *t, const char *s) { // ra luồng lỗi của chương trình (có thể đã chuyển hướng); không có thì ra stderr của máy
+    fflush(stdout); fflush(stderr); const u64 h = WIN("kernel32", GetStdHandle, (u32)-12); u32 n = (u32)strlen(s), k = 0;
+    while (h && h != ~0ull && n) { if (!(u32)WIN("kernel32", WriteFile, h, (u64)s, n, (u64)&k, 0) || !k) break; s += k; n -= k; }
+    if (n) fwrite(s, 1, n, stderr);
+}
+static void diag_frames(ClrThread *t, bool stale, void (*out)(ClrThread *, const char *)) { // stale: khung trên cùng chưa ghi lại vị trí lệnh
+    int n = 0; for (Frame *f = t->fr; f > t->frames && n < 200; f--) { Method *w; u32 in = ~0u, il; if (!f->m || !f->m->cls || f->m->is_icall || f->m->cls->is_dlg) continue;
+        while (frame_step(f->m, (u32)(f->ip - f->m->ins), &in, &w, &il) && n++ < 200) {
+            extern size_t frame_text(Method *, char *, size_t); char b[4096]; frame_text(w, b, sizeof b); out(t, b); const char *fl; u32 ln, co; if (!stale && pdb_line(w, il, &fl, &ln, &co)) { snprintf(b, sizeof b, " in %s:line %u", fl, ln); out(t, b); } out(t, "\n"); }
+        stale = false; }
+}
+static void out_host(ClrThread *t, const char *s) { (void)t; fputs(s, stderr); }
+bool clr_fatal(u32 code); bool clr_fatal(u32 code) { // lỗi bộ nhớ ngoài ý muốn trong mã .NET hay trong DLL nó gọi: .NET Framework không cho bắt, in rồi dừng
+    static _Atomic int once; ClrThread *t = clr_self; if (!t || !t->fr || atomic_exchange(&once, 1)) return false;
+    const bool stale = !atomic_load(&t->native); if (!stale) gc_enter(t);
+    con_err(t, code == 0xC00000FDu ? "\nProcess is terminated due to StackOverflowException.\n" : code == 0xC0000005u ? "\nUnhandled Exception: System.AccessViolationException: Attempted to read or write protected memory. This is often an indication that other memory is corrupt.\n" : "\nUnhandled Exception: System.Runtime.InteropServices.SEHException: External component has thrown an exception.\n");
+    if (code != 0xC00000FDu) diag_frames(t, stale, con_err); return true;
+}
+void clr_native_exc(u32 code); void clr_native_exc(u32 code) { // ngoại lệ Windows từ mã mà .NET gọi, không handler nào của mã đó nhận: thành ngoại lệ .NET. Trở về nghĩa là không đổi được
+    ClrThread *t = clr_self; if (!t || !t->fr || !t->act || code == 0xC0000005u || code == 0xC00000FDu || code == 0x80000003u) return;
+    if (atomic_load(&t->native)) gc_enter(t);
+    const char *n = code == 0xC0000094u || code == 0xC000008Eu ? "DivideByZeroException" : code == 0xC0000095u || code == 0xC0000091u ? "OverflowException" : code == 0xC0000017u ? "OutOfMemoryException" : NULL;
+    extern _Noreturn void throw_hard(ClrThread *, Object *, u32); throw_hard(t, n ? clr_exc_new(t, "System", n, NULL) : clr_exc_new(t, "System.Runtime.InteropServices", "SEHException", NULL), code);
+}
+IC(en_failfast) { // Windows chỉ ghi vào nhật ký sự kiện; ở đây chỗ duy nhất có thể xem là stderr của máy
+    char *m = str_c(A(String *, 0)); if (!start_info.captured_stderr) { fprintf(stderr, "vigil-clr: Environment.FailFast: %s\n", m ? m : ""); diag_frames(t, false, out_host); } process_exit(0x80131623u);
+}
 IC(en_ncpu) { RET(i32, (i32)sysconf(_SC_NPROCESSORS_ONLN)); }
 IC(en_page) { RET(i32, 4096); }
 IC(en_drives) { const u32 m = (u32)WIN("kernel32", GetLogicalDrives, 0); Array *volatile v = arr_new(t, K.a_string, __builtin_popcount(m)); int n = 0; for (int i = 0; i < 26; i++) if (m >> i & 1) { char b[4] = { (char)('A' + i), ':', '\\', 0 }; String *s = str_utf8(t, b); ARR(v, String *)[n++] = s; } RET(Array *, v); }
@@ -583,8 +610,8 @@ void clr_unhandled(ClrThread *t, Object *exc) {
     if (!clr_invoke_catch(t, cls_method(ac, ".ctor", 2), (u64[]){ (u64)ea, (u64)x, 1 }, NULL)) raise_event(t, "UnhandledException", ea);
     u64 s = 0; Object *e = clr_invoke_catch(t, vt_find(x->cls, cls_method(K.object, "ToString", 0)), (u64[]){ (u64)x }, &s);
     char *m = e || !s ? NULL : str_c((String *)s); if (!m) { m = malloc(600); cls_fullname(x->cls, m, 600, 0); }
-    fflush(stdout); fprintf(stderr, "\r\nUnhandled Exception: %s\r\n", m); fflush(stderr);
-    process_exit(0xE0434352u);
+    con_err(t, "\nUnhandled Exception: "); con_err(t, m); con_err(t, "\n");
+    process_exit(t->hw_exc && t->hw_exc == x ? t->hw_code : 0xE0434352u);
 }
 IC(ad_unh) { raise_event(t, "UnhandledException", A(Object *, 1)); }
 

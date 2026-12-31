@@ -156,6 +156,10 @@ void image_link(Image *im); void image_link(Image *im) { Image **p = &clr_images
 // Đang nạp để soi (ReflectionOnly): ảnh nạp ra là bản riêng, không lẫn với bản để chạy. mscorlib thì dùng chung vì mọi kiểu gốc phải là một.
 __thread bool image_refonly;
 static bool seen(const Image *i) { return i->corlib || (i->refonly == image_refonly && i->dom == dom_cur()); }
+static bool in_mono(const char *real) { // nằm trong bộ thư viện của hệ thống (Wine Mono)
+    static char root[4096]; static size_t n; if (!n) { char h[4096]; if (path_host("C:\\windows\\mono\\mono-2.0", h, sizeof h) && realpath(h, root)) n = strlen(root); else n = 1, root[0] = 1; }
+    return !strncmp(real, root, n) && real[n] == '/';
+}
 Image *image_open(const char *path, bool quiet) {
     char real[4096];
     if (!realpath(path, real)) return NULL;
@@ -166,7 +170,7 @@ Image *image_open(const char *path, bool quiet) {
     void *m = mmap(NULL, (size_t)st.st_size + 64, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0); close(fd); // ghi được: trường tĩnh có dữ liệu sẵn nằm ngay trong tệp
     if (m == MAP_FAILED) return NULL;
     Image *im = perm(sizeof *im);
-    im->file = m; im->file_size = (size_t)st.st_size; snprintf(im->path, sizeof im->path, "%s", real);
+    im->file = m; im->file_size = (size_t)st.st_size; snprintf(im->path, sizeof im->path, "%s", real); im->sys = in_mono(real);
     if (!image_parse(im, quiet)) { munmap(m, (size_t)st.st_size + 64); return NULL; }
     im->dom = dom_cur(); im->refonly = image_refonly; if (!im->refonly) px_scan(im); image_link(im);
     if (clr_trace) fprintf(stderr, "vigil-clr: nạp %s\n", real);

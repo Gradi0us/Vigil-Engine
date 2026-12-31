@@ -20,11 +20,15 @@ static i64 d2i8(double v) { return v >= -9223372036854775808.0 && v < 9223372036
 static i32 d2i4(double v) { return v > -2147483649.0 && v < 2147483648.0 ? (i32)v : INT32_MIN; }
 static u64 d2u8(double v) { return v < 9223372036854775808.0 ? (u64)d2i8(v) : (u64)d2i8(v - 9223372036854775808.0) ^ 1ull << 63; }
 
-static __attribute__((noinline, cold, noreturn)) void throw_div(ClrThread *t) { clr_throw_new(t, "System", "DivideByZeroException", NULL); }
+static __attribute__((noinline, cold, noreturn)) void throw_hw(ClrThread *t, const char *name, u32 code) { // lỗi mà Windows báo bằng ngoại lệ phần cứng: không ai bắt thì mã thoát là mã đó chứ không phải 0xE0434352
+    Object *o = clr_exc_new(t, "System", name, NULL); t->hw_exc = NULL; extern _Noreturn void throw_hard(ClrThread *, Object *, u32); throw_hard(t, o, code);
+}
+static __attribute__((noinline, cold, noreturn)) void throw_div(ClrThread *t) { throw_hw(t, "DivideByZeroException", 0xC0000094u); }
+static __attribute__((noinline, cold, noreturn)) void throw_dovf(ClrThread *t) { throw_hw(t, "OverflowException", 0xC0000095u); }
 static __attribute__((noinline, cold, noreturn)) void throw_ovf(ClrThread *t) { clr_throw_new(t, "System", "OverflowException", NULL); }
 static __attribute__((noinline, cold, noreturn)) void throw_atm(ClrThread *t) { clr_throw_new(t, "System", "ArrayTypeMismatchException", NULL); }
 extern _Noreturn void overflow(ClrThread *t); __attribute__((noinline, cold, noreturn)) void overflow(ClrThread *t) {
-    fflush(stdout); fprintf(stderr, "\nProcess is terminated due to StackOverflowException.\n"); if (clr_trace) for (int i = 0; i < 40 && t->fr - i > t->frames; i++) fprintf(stderr, "  %s.%s\n", t->fr[-i].m->cls ? t->fr[-i].m->cls->name : "", t->fr[-i].m->name);
+    extern void con_err(ClrThread *, const char *); con_err(t, "\nProcess is terminated due to StackOverflowException.\n"); if (clr_trace) for (int i = 0; i < 40 && t->fr - i > t->frames; i++) fprintf(stderr, "  %s.%s\n", t->fr[-i].m->cls ? t->fr[-i].m->cls->name : "", t->fr[-i].m->name);
     process_exit(0xC00000FD);
 }
 extern u64 conv_ovf(ClrThread *t, u64 raw, int code); __attribute__((noinline)) u64 conv_ovf(ClrThread *t, u64 raw, int code) { // code: đích | không dấu << 8 | nguồn << 9 (0: i4, 1: i8, 2: r8)
@@ -168,8 +172,8 @@ void clr_interp(ClrThread *t, Frame *unused) {
     BIN(ADD##s, U, x + y) BIN(SUB##s, U, x - y) BIN(MUL##s, U, x * y) BIN(AND##s, U, x & y) BIN(OR##s, U, x | y) BIN(XOR##s, U, x ^ y) \
     BINI(ADD##s##I, U, x + y) BINI(RSUB##s##I, U, y - x) BINI(MUL##s##I, U, x * y) BINI(AND##s##I, U, x & y) BINI(OR##s##I, U, x | y) BINI(XOR##s##I, U, x ^ y) \
     BINI(DIV##s##I, SI, x / y) BINI(DIVU##s##I, U, x / y) BINI(REM##s##I, SI, x % y) BINI(REMU##s##I, U, x % y) \
-    OP(DIV##s): { const SI x = S(SI, ip->a), y = S(SI, ip->b); if (unlikely(!y)) { SAVE; throw_div(t); } if (unlikely(y == -1)) { if (x == (SI)((U)1 << MASK)) { SAVE; throw_ovf(t); } S(U, ip->d) = 0 - (U)x; NEXT; } S(SI, ip->d) = x / y; NEXT; } \
-    OP(REM##s): { const SI x = S(SI, ip->a), y = S(SI, ip->b); if (unlikely(!y)) { SAVE; throw_div(t); } if (unlikely(y == -1)) { if (x == (SI)((U)1 << MASK)) { SAVE; throw_ovf(t); } S(SI, ip->d) = 0; NEXT; } S(SI, ip->d) = x % y; NEXT; } \
+    OP(DIV##s): { const SI x = S(SI, ip->a), y = S(SI, ip->b); if (unlikely(!y)) { SAVE; throw_div(t); } if (unlikely(y == -1)) { if (x == (SI)((U)1 << MASK)) { SAVE; throw_dovf(t); } S(U, ip->d) = 0 - (U)x; NEXT; } S(SI, ip->d) = x / y; NEXT; } \
+    OP(REM##s): { const SI x = S(SI, ip->a), y = S(SI, ip->b); if (unlikely(!y)) { SAVE; throw_div(t); } if (unlikely(y == -1)) { if (x == (SI)((U)1 << MASK)) { SAVE; throw_dovf(t); } S(SI, ip->d) = 0; NEXT; } S(SI, ip->d) = x % y; NEXT; } \
     OP(DIVU##s): { const U x = S(U, ip->a), y = S(U, ip->b); if (unlikely(!y)) { SAVE; throw_div(t); } S(U, ip->d) = x / y; NEXT; } \
     OP(REMU##s): { const U x = S(U, ip->a), y = S(U, ip->b); if (unlikely(!y)) { SAVE; throw_div(t); } S(U, ip->d) = x % y; NEXT; } \
     OP(SHL##s): S(U, ip->d) = S(U, ip->a) << (S(u32, ip->b) & MASK); NEXT; OP(SHR##s): S(SI, ip->d) = S(SI, ip->a) >> (S(u32, ip->b) & MASK); NEXT; OP(SHRU##s): S(U, ip->d) = S(U, ip->a) >> (S(u32, ip->b) & MASK); NEXT; \
@@ -354,7 +358,7 @@ void clr_interp(ClrThread *t, Frame *unused) {
     OP(F_ADDBLTI): { const i32 x = (i32)(S(u32, ip->a) + (u32)ip->b); S(i32, ip->d) = x; if (x < ip[1].b) LOOP(ip + 1); ip++; NEXT; }
     OP(F_ADDLENBLT): { const i32 x = (i32)(S(u32, ip->a) + (u32)ip->b); S(i32, ip->d) = x; ip++; BASE(p) const i32 n = *(i32 *)(p + 16); S(i32, ip->d) = n; if (x < n) LOOP(ip + 1); ip++; NEXT; }
     OP(F_LENBLT): { BASE(p) const i32 n = *(i32 *)(p + 16); S(i32, ip->d) = n; ip++; if (S(i32, ip->a) < n) { ip = ip->p; GO; } NEXT; }
-nre: SAVE; throw_nre(t);
+nre: SAVE; throw_hw(t, "NullReferenceException", 0xC0000005u);
 oor: SAVE; throw_oor(t);
     L_EXIT: SAVE; return;
 }
@@ -441,14 +445,27 @@ _Noreturn void unwind_resume(ClrThread *t, u64 *s) {
     // khung giữ nguyên ip của lệnh endfinally: các mệnh đề còn lại xét theo vị trí handler, vốn nằm trong cùng những khối bao ngoài
     unwind(t, (Object *)s[1], (Frame *)s[2], (int)(s[3] >> 32), (int)(u32)s[3]);
 }
-static void trace_add(ClrThread *t, Object *exc, const Frame *f) {
-    Method *m = f->m; if (!m->cls) return;
-    if (!cls_is(exc->cls, K.exception)) return;
+static void trace_put(ClrThread *t, Object *exc, Method *m, u32 il) {
+    if (m->cls->is_dlg) return; // Invoke của delegate không có mặt trong vết của Windows
     Array *a = FLD(exc, K.x_trace, Array *); if (a && a->o.cls->kind != K_SZARRAY) return;
     static Class *ac; if (!ac) ac = cls_array(K.i);
     i32 n = 0; if (a) { while (n < a->len && ARR(a, u64)[n]) n += 2; }
     if (!a || n + 2 > a->len) { if (n > 4000) return; t->unw_exc = exc; Array *b = arr_new(t, ac, n ? n * 2 : 16); if (a) memcpy(b->data, a->data, (size_t)n * 8); a = b; FLD(exc, K.x_trace, Array *) = a; }
-    const u32 at = (u32)(f->ip - m->ins); ARR(a, u64)[n + 1] = m->ilmap && at < m->nins ? m->ilmap[at] : 0; ARR(a, u64)[n] = (u64)m;
+    ARR(a, u64)[n + 1] = il; ARR(a, u64)[n] = (u64)m;
+}
+bool frame_step(Method *m, u32 at, u32 *in, Method **who, u32 *il) { // kể lần lượt các thân nội tuyến chứa lệnh `at` của m, từ trong ra, cuối cùng là chính m. *in bắt đầu từ ~0
+    if (!*in) return false;
+    do { if (*in == ~0u) { *il = m->ilmap && at < m->nins ? m->ilmap[at] : 0; *in = m->inmap && at < m->nins ? m->inmap[at] : 0; } else { *il = m->inl[*in].il; *in = m->inl[*in].up; } *who = *in ? m->inl[*in].m : m; } while (*in && (*who)->im->sys); // thư viện hệ thống trên Windows đã tối ưu sẵn, hàm nhỏ không có mặt trong vết
+    return true;
+}
+static void trace_add(ClrThread *t, Object *exc, const Frame *f) {
+    Method *m = f->m, *w; if (!m->cls || !cls_is(exc->cls, K.exception)) return;
+    u32 in = ~0u, il; const u32 at = (u32)(f->ip - m->ins); while (frame_step(m, at, &in, &w, &il)) trace_put(t, exc, w, il);
+}
+static void trace_again(Object *exc, const Frame *f) { // `throw;`: như .NET Framework, khung ném lại giữ nguyên chỗ nhưng mang vị trí của lệnh ném lại
+    Array *a = FLD(exc, K.x_trace, Array *); Method *m = f->m; if (!a || a->o.cls->kind != K_SZARRAY) return;
+    i32 n = 0; while (n < a->len && ARR(a, u64)[n]) n += 2; const u32 at = (u32)(f->ip - m->ins);
+    if (n && ARR(a, Method *)[n - 2] == m && m->ilmap && at < m->nins) ARR(a, u64)[n - 1] = m->ilmap[at];
 }
 static bool image_wraps(ClrThread *t, Image *im) { // RuntimeCompatibilityAttribute(WrapNonExceptionThrows = true) trên assembly
     im = dyn_home(im); if (!im) return false; if (im->wraps) return im->wraps == 2; u32 cp = 1 << 5 | 14; Image *ai = im; if (im->dyn) { extern bool dyn_attr_parent(Object *, Image **, u32 *); dyn_attr_parent(assembly_object(t, im), &ai, &cp); }
@@ -469,7 +486,7 @@ static _Noreturn void throw_at(ClrThread *t, Object *exc, bool again) {
         Method *m = f->m;
         if (act && f == act->base) { if (act->catch_all) { t->depth = 0; unwind(t, exc, f, -1, 0); } act = act->prev; continue; }
         if (!m->cls) continue;
-        if (isx && !(again && first)) trace_add(t, exc, f);
+        if (isx) { if (again && first) trace_again(exc, f); else trace_add(t, exc, f); }
         first = false; const u32 at = (u32)(f->ip - m->ins);
         for (u32 i = 0; i < m->ncl; i++) {
             const Clause *c = &m->cl[i]; if (c->kind > 1 || at < c->from || at >= c->to) continue;
@@ -479,7 +496,8 @@ static _Noreturn void throw_at(ClrThread *t, Object *exc, bool again) {
     }
     clr_unhandled(t, exc);
 }
-void clr_throw(ClrThread *t, Object *exc) { throw_at(t, exc, false); }
+void clr_throw(ClrThread *t, Object *exc) { if (t->hw_exc == exc) t->hw_exc = NULL; throw_at(t, exc, false); }
+_Noreturn void throw_hard(ClrThread *t, Object *exc, u32 code); _Noreturn void throw_hard(ClrThread *t, Object *exc, u32 code) { t->hw_exc = exc; t->hw_code = code; throw_at(t, exc, false); }
 _Noreturn void clr_rethrow(ClrThread *t, Object *exc);
 _Noreturn void clr_rethrow(ClrThread *t, Object *exc) { throw_at(t, exc, true); }
 Object *clr_exc_new(ClrThread *t, const char *ns, const char *name, const char *msg) {
@@ -536,7 +554,7 @@ void cls_init(ClrThread *t, Class *c) {
         Object *volatile x = clr_invoke_catch(t, c->cctor, NULL, NULL);
         if (x && !strcmp(x->cls->name, "ThreadAbortException")) { pthread_mutex_lock(&init_lock); atomic_store(&c->init, 0); atomic_store(&c->init_owner, 0); pthread_cond_broadcast(&init_cv); pthread_mutex_unlock(&init_lock); clr_throw(t, x); } // bị huỷ giữa chừng không làm hỏng lớp
         if (x) { // TypeInitializationException, giữ lại để ném mỗi lần sau
-            Class *k = cls_get("System", "TypeInitializationException"); char b[700]; cls_fullname(c, b, sizeof b, 0); Object *volatile s = &str_utf8(t, b)->o; Object *volatile e = obj_new(t, k);
+            Class *k = cls_get("System", "TypeInitializationException"); char b[700]; if (c->nest) snprintf(b, sizeof b, "%s", c->name); else snprintf(b, sizeof b, "%s%s%s", c->ns ? c->ns : "", c->ns && *c->ns ? "." : "", c->name); Object *volatile s = &str_utf8(t, b)->o; Object *volatile e = obj_new(t, k); // như Windows: kiểu lồng chỉ có tên ngắn, generic không kèm tham số
             Method *m = NULL; cls_members(k); for (u32 i = 0; i < k->nmethods; i++) { mth_sig(&k->methods[i]); if (!strcmp(k->methods[i].name, ".ctor") && k->methods[i].nparams == 2 && k->methods[i].params[0] == K.string && k->methods[i].params[1] == K.exception) m = &k->methods[i]; }
             clr_invoke(t, m, (u64[]){ (u64)e, (u64)s, (u64)x }, NULL); c->init_exc = e; gc_root(&c->init_exc);
         }

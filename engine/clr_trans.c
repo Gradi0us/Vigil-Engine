@@ -27,13 +27,14 @@ typedef struct { u32 ins; Ctx *cx; u32 il; i32 table; } Fix;
 typedef struct Tr {
     ClrThread *t; Method *m; Ins *code; u32 *ilm; u32 n, cap; u32 sp; i32 top, max; u32 blk;
     Fix *fix; u32 nfix, cfix; Ctx *cx; u32 il; bool fail, abort_inline; int depth; u32 inl_total; bool tail; JNote *jn; u32 njn, cjn;
+    u16 *inm; Inl *inl; u32 ninl; u16 iid; // thân nội tuyến đang chép, để vết ngăn xếp vẫn kể tên nó
     Ent st[1024]; // để cuối: không phải xoá về 0, mục nào cũng được ghi trọn khi đẩy vào
 } Tr;
 static void note(Tr *t, i32 off, u32 size) { if (!clr_jit_on) return; for (u32 i = t->njn; i-- > 0 && i + 32 > t->njn;) if (t->jn[i].off == off && t->jn[i].size == size) return; if (t->njn == t->cjn) { t->cjn = t->cjn * 2 + 16; t->jn = realloc(t->jn, t->cjn * sizeof *t->jn); } t->jn[t->njn++] = (JNote){ off, size }; }
 
 static u32 emit(Tr *t, int op, i32 d, i32 a, i32 b, void *p) {
-    if (t->n == t->cap) { t->cap = t->cap ? t->cap * 2 : 128; t->code = realloc(t->code, t->cap * sizeof *t->code); t->ilm = realloc(t->ilm, t->cap * 4); }
-    t->code[t->n] = (Ins){ .h = (u32)op, .d = d, .a = a, .b = b, .p = p }; t->ilm[t->n] = t->il;
+    if (t->n == t->cap) { t->cap = t->cap ? t->cap * 2 : 128; t->code = realloc(t->code, t->cap * sizeof *t->code); t->ilm = realloc(t->ilm, t->cap * 4); t->inm = realloc(t->inm, t->cap * 2); }
+    t->code[t->n] = (Ins){ .h = (u32)op, .d = d, .a = a, .b = b, .p = p }; t->ilm[t->n] = t->il; t->inm[t->n] = t->iid;
     return t->n++;
 }
 #define PU(v) ((void *)(u64)(v))
@@ -345,7 +346,7 @@ static bool crawl_name(Method *m);
 // OP_PXFLD thay ô chứa proxy bằng một đối tượng tạm mang giá trị trường lấy từ xa, nên lệnh đọc ghi thường ngay sau vẫn đúng; ghi xong OP_PXFST gửi giá trị đi.
 static bool px_far(Tr *t, Ent *a, Field *f) { return px_mode && a->v == V_REF && !(a->k == E_SLOT && !a->off && t->cx->m->hasthis && !px_cbo(f->cls)) && px_mbr(f->cls); }
 static void px_own(Tr *t, Ent *a) { const i32 s = src(t, a); if (s != a->home) emit(t, OP_MOV8, a->home, s, 0, NULL); *a = (Ent){ .k = E_HOME, .v = V_REF, .c = a->c, .home = a->home, .size = 8, .ins = -1 }; }
-static bool gives_up(Method *m) { return crawl_name(m) || com_hook(m) || (px_mode && m->hasthis && px_mbr(m->cls) && strcmp(m->name, ".ctor")) || (m->flags & (M_ABSTRACT | M_PINVOKE)) || m->is_icall || m->wrap || m->no_inline || (m->iflags & (MI_ICALL | MI_RUNTIME | MI_SYNC | MI_NOINLINE)) || m->vararg; }
+static bool gives_up(Method *m) { return crawl_name(m) || com_hook(m) || (px_mode && m->hasthis && px_mbr(m->cls) && strcmp(m->name, ".ctor")) || (m->flags & (M_ABSTRACT | M_PINVOKE)) || m->is_icall || m->wrap || m->no_inline || (m->iflags & (MI_ICALL | MI_RUNTIME | MI_SYNC | MI_NOINLINE)) || m->vararg || (m->im->corlib && cls_custom_attr(m->im, m->row << 5, "System.Security", "DynamicSecurityMethodAttribute")); } // thuộc tính này trong mscorlib kèm nghĩa NoInlining
 static int inline_state(Method *m) { // 1: có thể chép vào nơi gọi
     if (m->inl_state) return m->inl_state;
     int s = 2; Body b;
@@ -364,11 +365,11 @@ static int inline_state(Method *m) { // 1: có thể chép vào nơi gọi
 }
 static bool crawl_name(Method *m) { // phương thức hỏi ai gọi mình
     if (!m->im->corlib) return false;
-    return !strcmp(m->name, "GetCallingAssembly") || !strcmp(m->name, "GetExecutingAssembly") || !strcmp(m->name, "GetCurrentMethod") || (!strcmp(m->cls->name, "StackTrace") && !strcmp(m->name, ".ctor")) || (!strcmp(m->cls->name, "StackFrame") && !strcmp(m->name, ".ctor")) ||
+    return !strcmp(m->name, "GetCallingAssembly") || !strcmp(m->name, "GetExecutingAssembly") || !strcmp(m->name, "GetCurrentMethod") || !strcmp(m->name, "get_StackTrace") || (!strcmp(m->cls->name, "StackTrace") && !strcmp(m->name, ".ctor")) || (!strcmp(m->cls->name, "StackFrame") && !strcmp(m->name, ".ctor")) ||
         (!strcmp(m->cls->name, "Activator") && !strcmp(m->name, "CreateInstance"));
 }
 static bool try_inline(Tr *t, Method *m, Ent *args, u32 n, i32 res_home, Class *thisc) { // args đã pop; ô nhà của chúng vẫn dưới t->top
-    if (t->depth >= 6 || t->inl_total > 1500 || inline_state(m) != 1) return false;
+    if (t->depth >= 6 || t->ninl >= 65000 || t->inl_total > 1500 || inline_state(m) != 1) return false;
     for (Ctx *x = t->cx; x; x = x->up) if (x->m == m) return false;
     Body b; if (!method_body(m, &b)) return false;
     mth_sig(m); if (bad(t)) return false;
@@ -393,9 +394,10 @@ static bool try_inline(Tr *t, Method *m, Ent *args, u32 n, i32 res_home, Class *
         if (args[i].v != V_VT && args[i].c == NULL) args[i].c = pc;
     }
     if (multi) flush(t);
-    cx.base_n = t->sp; t->cx = &cx; t->depth++; const u32 il0 = t->il;
+    cx.base_n = t->sp; t->cx = &cx; t->depth++; const u32 il0 = t->il; const u16 iid0 = t->iid;
+    { if (!(t->ninl & (t->ninl + 1))) t->inl = realloc(t->inl, (2 * (size_t)t->ninl + 2) * sizeof *t->inl); t->inl[++t->ninl] = (Inl){ m, il0, iid0 }; t->iid = (u16)t->ninl; }
     bool ok = translate_body(t, &cx, &b);
-    t->il = il0; t->depth--; t->cx = cx.up;
+    t->il = il0; t->iid = iid0; t->depth--; t->cx = cx.up;
     if (!ok || t->abort_inline || t->fail) {
         extern void clr_clear_type_error(void); clr_clear_type_error();
         t->fail = false; t->abort_inline = false; t->n = n0; t->nfix = nfix0; t->sp = sp0; t->top = top0; t->blk = blk0; memcpy(t->st, stk, sp0 * sizeof *stk); memcpy(args, keep, n * sizeof *args); m->inl_state = 2; ok = false;
@@ -735,7 +737,7 @@ static __attribute__((noinline)) bool translate_body(Tr *t, Ctx *cx, Body *body)
     cx->base_n = t->sp; bool dead = false; Class *constr = NULL; bool vol = false; bool readonly = false;
     const u8 *il = cx->il;
     for (u32 i = 0; i < cx->size;) {
-        const u8 *p = il + i; u32 o = *p; const u32 next = i + il_len(p); if (!cx->inl) t->il = i;
+        const u8 *p = il + i; u32 o = *p; const u32 next = i + il_len(p); t->il = i;
         if (dead && cx->lead[i] && !(cx->lead[i] & 4) && !cx->shape[i]) { cx->at[i] = t->n; i = next; continue; } // không ai tới được
         if (cx->lead[i] || i == 0) {
             if (i && !dead) { flush(t); save_shape(t, cx, i); }
@@ -1048,12 +1050,13 @@ bool clr_translate(ClrThread *th, Method *m) {
         for (u32 i = 0; i < t->n; i++) code[i].h = op_table[clr_jit_on ? code[i].h : fuse(t->code, i, t->n)];
         code[t->n].h = op_table[OP_BADCALL]; code[t->n].p = m;
         m->ilmap = perm((t->n + 1) * 4); memcpy(m->ilmap, t->ilm, t->n * 4);
+        bool inl = false; for (u32 i = 0; i < t->n && !inl; i++) inl = t->inm[i]; if (inl) { m->inmap = perm((t->n + 1) * 2); memcpy(m->inmap, t->inm, t->n * 2); m->inl = perm((t->ninl + 1) * sizeof *m->inl); memcpy(m->inl + 1, t->inl + 1, t->ninl * sizeof *m->inl); }
         if (cx.ncl) { m->cl = perm(cx.ncl * sizeof *m->cl); m->ncl = cx.ncl; for (u32 i = 0; i < cx.ncl; i++) { Clause *c = &m->cl[i]; *c = cx.cl[i]; c->from = cx.at[c->from]; c->to = c->to >= b.size ? t->n : cx.at[c->to]; c->handler = cx.at[c->handler]; c->hend = c->hend >= b.size ? t->n : cx.at[c->hend]; if (c->kind == 1) c->filter = cx.at[c->filter]; } }
         m->frame = (u32)t->max; m->nins = t->n;
         if (t->njn) { m->jn = perm(t->njn * sizeof *m->jn); memcpy(m->jn, t->jn, t->njn * sizeof *m->jn); m->njn = t->njn; }
         __atomic_store_n(&m->ins, code, __ATOMIC_RELEASE);
     } else if (!clr_pending_type_error()) clr_type_error("System", "InvalidProgramException", "Common Language Runtime detected an invalid program.");
-    free(cx.cl); ctx_free(&cx); free(t->code); free(t->ilm); free(t->fix); free(t->jn); free(t);
+    free(cx.cl); ctx_free(&cx); free(t->code); free(t->ilm); free(t->inm); free(t->inl); free(t->fix); free(t->jn); free(t);
     UNLOCK();
     return ok;
 }
