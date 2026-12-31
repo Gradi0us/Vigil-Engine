@@ -47,7 +47,9 @@ internal data class ScrollMark(val path: String, val offset: Int) {
     fun restore(view: AbsListView, paths: List<String>, selected: String?) {
         if (paths.isEmpty()) return
         val at = index(paths, selected)
-        view.setSelectionFromTop(at, if (paths[at] == path) offset else 0)
+        // GridView.setSelectionFromTop lays out position -1 in touch mode, so select first and shift after layout.
+        view.setSelection(at)
+        if (paths[at] == path && offset != 0) view.post { view.scrollListBy(-offset) }
     }
 
     companion object {
