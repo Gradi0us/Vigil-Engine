@@ -8,9 +8,6 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Shader
-import android.graphics.Typeface
-import android.text.TextPaint
-import android.text.TextUtils
 import com.vigil.engine.ui.glass.Contrast
 
 /** Ảnh từ Covers đã giải mã trên CPU. Chỉ dựng bìa một lần trên luồng ảnh của kệ. */
@@ -47,6 +44,14 @@ internal object GameArt {
 
     // Ảnh nhỏ và biểu tượng gần vuông giữ trọn hình. Chỉ xén ảnh bìa lớn.
     fun isBadge(w: Int, h: Int) = minOf(w, h) < 96 || minOf(w, h) * 10 >= maxOf(w, h) * 9
+    // Ảnh vuông đủ nét, kín cả bốn góc là tranh thật: phủ kín như bìa.
+    fun isPicture(w: Int, h: Int, opaqueCorners: Boolean) = minOf(w, h) >= 96 && opaqueCorners
+    fun isPicture(image: Bitmap): Boolean {
+        val r = image.width - 1
+        val b = image.height - 1
+        return isPicture(image.width, image.height,
+            listOf(0 to 0, r to 0, 0 to b, r to b).all { (x, y) -> image.getPixel(x, y) ushr 24 == 255 })
+    }
     fun span(w: Int, h: Int, size: Int, fraction: Float): Float {
         val limit = size * fraction
         return if (minOf(w, h) < 96) minOf(limit, 2f * maxOf(w, h)) else limit
@@ -59,13 +64,13 @@ internal object GameArt {
         canvas.drawBitmap(image, null, RectF(50 - x, 50 - y, 50 + x, 50 + y), paint)
     }
 
-    fun cover(title: String, image: Bitmap?, size: Int, face: Typeface): Bitmap {
-        if (image != null && !isBadge(image.width, image.height)) return image
+    fun cover(title: String, image: Bitmap?, size: Int): Bitmap {
+        if (image != null && (!isBadge(image.width, image.height) || isPicture(image))) return image
         val w = (size * 4 / 5).coerceAtLeast(1)
         val bitmap = Bitmap.createBitmap(w, size, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
         canvas.scale(w / 100f, size / 125f)
-        val p = TextPaint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
+        val p = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
         val colors = if (image == null) colors(title) else colors(image)
         p.shader = LinearGradient(12f, 4f, 42f, 108f, colors.sky, colors.base, Shader.TileMode.CLAMP)
         canvas.drawRect(0f, 0f, 100f, 125f, p)
@@ -97,13 +102,6 @@ internal object GameArt {
         }
         canvas.restore()
         if (image != null) center(canvas, image, span(image.width, image.height, w, .52f) * 100 / w, p)
-        p.color = Color.WHITE
-        p.textAlign = Paint.Align.CENTER
-        p.typeface = face
-        p.textSize = 9f
-        p.textSize *= (84f / p.measureText(title)).coerceIn(.8f, 1f)
-        val caption = TextUtils.ellipsize(title, p, 84f, TextUtils.TruncateAt.END)
-        canvas.drawText(caption, 0, caption.length, 50f, 98f, p)
         return bitmap
     }
 }

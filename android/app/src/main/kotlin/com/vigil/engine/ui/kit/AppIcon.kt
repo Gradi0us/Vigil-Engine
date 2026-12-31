@@ -157,7 +157,7 @@ object AppIcon {
         val src = if (icon.config == Bitmap.Config.HARDWARE) icon.copy(Bitmap.Config.ARGB_8888, false) else icon
         val colors = GameArt.colors(src)
         return tile(size, colors.sky, colors.base, dark) { p ->
-            val span = if (GameArt.isBadge(src.width, src.height))
+            val span = if (GameArt.isBadge(src.width, src.height) && !GameArt.isPicture(src))
                 GameArt.span(src.width, src.height, size, .74f) * 100f / size
             else 100f * maxOf(src.width, src.height) / minOf(src.width, src.height)
             GameArt.center(this, src, span, p)

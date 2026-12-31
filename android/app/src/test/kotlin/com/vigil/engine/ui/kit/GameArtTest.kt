@@ -19,6 +19,12 @@ class GameArtTest {
         assertEquals(74f, GameArt.span(256, 256, 100, .74f), .001f)
     }
 
+    @Test fun opaqueSquareFillsTheCover() {
+        assertTrue(GameArt.isPicture(256, 256, true))
+        assertFalse(GameArt.isPicture(256, 256, false))
+        assertFalse(GameArt.isPicture(48, 48, true))
+    }
+
     @Test fun readableStableCaption() {
         val colors = ('A'..'Z').map { GameArt.colors(it.toString()) }.toSet()
         assertEquals(8, colors.size)

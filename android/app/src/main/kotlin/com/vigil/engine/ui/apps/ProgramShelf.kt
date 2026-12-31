@@ -127,7 +127,7 @@ internal class ProgramShelf(val a: DesktopActivity, state: Bundle?) {
             val b = pics.get(key) ?: run {
                 val image = Covers.picture(a, p, size)
                 when {
-                    cover -> GameArt.cover(p.displayTitle, image, size, Ui.face(a, 600))
+                    cover -> GameArt.cover(p.displayTitle, image, size)
                     image != null -> AppIcon.plate(image, size, dark)
                     else -> AppIcon.letter(p.displayTitle, size, dark, Ui.face(a, 600))
                 }
