@@ -382,7 +382,10 @@ static Class *ai_cls(void) { static Class *c; if (!c) c = cls_get("System", "Arg
 #define AI(p, n, T) (*(ALIAS(T) *)((u8 *)(p) + cls_field(ai_cls(), n)->offset))
 IC(ai_setup) { u8 *it = A(u8 *, 0); Array *v = A(Array *, 1); cls_layout(ai_cls()); AI(it, "args", Array *) = v; AI(it, "next_arg", i32) = 0; AI(it, "num_args", i32) = v->len / 2; }
 static void ai_ref(u8 *it, u8 *res, Class *as) { Array *v = AI(it, "args", Array *); const i32 i = AI(it, "next_arg", i32)++; Object **q = &ARR(v, Object *)[2 * i]; Class *c = type_class(q[0]); u8 *at = c->st == S_REF ? (u8 *)&q[1] : (u8 *)(q[1] + 1); if (as) c = as; cls_layout(K.typedref); *(Class **)(res + cls_field(K.typedref, "type")->offset) = c; *(u8 **)(res + cls_field(K.typedref, "Value")->offset) = at; *(Class **)(res + cls_field(K.typedref, "Type")->offset) = c; }
-IC(ai_next) { ai_ref(A(u8 *, 0), A(u8 *, 1), NULL); } IC(ai_nextas) { ai_ref(A(u8 *, 0), A(u8 *, 1), A(Class *, 2)); }
+IC(ai_next) { ai_ref(A(u8 *, 0), A(u8 *, 1), NULL); } 
+IC(ai_nextas) { // tham số kế tiếp có đúng kiểu đó, bỏ qua các tham số kiểu khác; hết thì TypedReference rỗng
+    u8 *it = A(u8 *, 0); Array *v = AI(it, "args", Array *); i32 i = AI(it, "next_arg", i32); while (2 * i < v->len && type_class(ARR(v, Object *)[2 * i]) != A(Class *, 2)) i++; AI(it, "next_arg", i32) = i;
+    if (2 * i >= v->len) { memset(A(u8 *, 1), 0, K.typedref->vsize); return; } ai_ref(it, A(u8 *, 1), A(Class *, 2)); }
 IC(ai_type) { u8 *it = A(u8 *, 0); RET(Class *, type_class(ARR(AI(it, "args", Array *), Object *)[2 * AI(it, "next_arg", i32)])); }
 IC(tr_make) {
     u8 *res = A(u8 *, 0); Object *o = A(Object *, 1); Array *fl = A(Array *, 2); Class *last = TY(3); u8 *at = (u8 *)o + OBJ_HDR; for (i32 i = 0; i < fl->len; i++) at += ARR(fl, Field *)[i]->offset;
