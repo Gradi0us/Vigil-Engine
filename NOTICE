@@ -3,3 +3,5 @@ Copyright 2026 Gradi0us
 
 android/khronos/ chứa đầu tệp Vulkan và SPIR-V của The Khronos Group Inc., theo giấy phép ghi trong từng tệp.
 android/gradlew, android/gradlew.bat, android/gradle/wrapper/ thuộc Gradle, theo Apache License 2.0.
+
+android/app/src/main/res/font/vigil_ui.ttf là tập con của phông Inter (The Inter Project Authors), theo SIL Open Font License 1.1, xem docs/LICENSE-Inter-OFL.txt.
