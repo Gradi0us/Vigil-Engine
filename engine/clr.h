@@ -226,7 +226,7 @@ struct ClrThread {
     int depth; bool background, pool, main;
     pthread_cond_t cv;                   // Monitor.Wait
     Object *wait_on; bool pulsed; ClrThread *wait_next; u32 id;
-    _Atomic bool interrupted;
+    _Atomic bool interrupted; _Atomic u32 pend, aborting; Object *abort_state; // pend: 1 Thread.Abort đang chờ, 2 Thread.Suspend; xem clr_pend
     jmp_buf *oom;
 };
 extern __thread ClrThread *clr_self;
@@ -235,6 +235,7 @@ extern ClrThread *clr_threads; extern pthread_mutex_t threads_lock;
 void clr_interp(ClrThread *t, Frame *base);              // chạy tới khi khung `base` trả về
 bool clr_translate(ClrThread *t, Method *m);             // dịch m; ném ngoại lệ nếu hỏng
 void clr_prepare(ClrThread *t, Method *m);
+void clr_pend(ClrThread *t);                             // gọi ở điểm an toàn khi t->pend khác 0
 bool clr_writes4(u32 op); // op chỉ ghi 4 byte thấp của ô đích
 extern bool clr_jit_on, clr_jit_prof; extern u32 clr_jit_div; void clr_jit_report(void); void clr_jit_count(Method *m, const Ins *ip, bool raw); void clr_jit_init(void); bool clr_jit_compile(Method *m); void *clr_jit_entry(const Method *m, const Ins *ip); u64 clr_jit_go(ClrThread *t, Frame *fr, u8 *fp, void *code);
 void clr_invoke(ClrThread *t, Method *m, const u64 *args, void *ret);        // args: đúng bố cục khung (mỗi tham số bội số 8 byte)

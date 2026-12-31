@@ -127,7 +127,7 @@ static void scan(const Ins *q, u32 op, Scan *s) {
     if ((op >= OP_ST1 && op <= OP_ST8) || op == OP_STREF) { ACC(a, AR | AG); ACC(b, op == OP_ST4 || op == OP_ST8 ? AR : AR | AG); return; }
     if ((op >= OP_STE1 && op <= OP_STE8) || op == OP_STEREF) { ACC(d, AR | AG); ACC(a, AR | AG); ACC(b, op == OP_STE4 || op == OP_STE8 ? AR : AR | AG); return; }
     switch (op) {
-    case OP_NOP: case OP_BR: case OP_FENCE: case OP_HOT: return;
+    case OP_NOP: case OP_BR: case OP_FENCE: case OP_HOT: case OP_ABORTCK: return;
     case OP_CINIT: return;
     case OP_MOV_I1: case OP_MOV_U1: case OP_MOV_I2: case OP_MOV_U2: case OP_SX48: case OP_ZX48: ACC(a, AR | AG); ACC(d, AW | AG); return;
     case OP_IDX8: ACC(a, AR | AG); ACC(d, AW | AG); return;
@@ -235,7 +235,7 @@ static void lda(int d, i32 off) { addi(8, d, FP, off); }
 // ---- hàm C phụ ----
 static void h_newarr(ClrThread *t, Class *c, i64 n, u8 *d) { *(ALIAS(Object *) *)d = (Object *)arr_new(t, c, n); }
 static void h_box(ClrThread *t, Class *c, u8 *a, u8 *d) { *(ALIAS(Object *) *)d = obj_box(t, c, a); }
-static void h_newdlg(ClrThread *t, Class *c, Object *o, Method *m, u8 *d) { *(ALIAS(Object *) *)d = dlg_new(t, c, o, m); }
+static void h_newdlg(ClrThread *t, Class *c, Object *o, Method *m, u8 *d) { extern void dlg_null(ClrThread *, Class *, Method *); if (!o) dlg_null(t, c, m); *(ALIAS(Object *) *)d = dlg_new(t, c, o, m); }
 static void h_convo(ClrThread *t, u64 v, int code, u8 *d) { extern u64 conv_ovf(ClrThread *, u64, int); *(ALIAS(u64) *)d = conv_ovf(t, v, code); }
 static void h_tls(ClrThread *t, Field *f, u8 *d) { *(ALIAS(void *) *)d = static_addr(t, f); }
 extern void gc_park_now(ClrThread *t); extern _Noreturn void overflow(ClrThread *t);
@@ -325,7 +325,8 @@ static void emit_one(u32 k, const Scan *sc) {
 #define F1(o) do { const int x = usef(zf, a, 0), r = deff(zf, d, 2); w((o) | (zf == 8 ? 1u << 22 : 0) | (u32)x << 5 | (u32)r); finf(zf, d, r); } while (0)
 #define LDX(kg, kf, zz, addr, off) do { if (reg_of(d) >= NG && (kf) >= 0) { const int r = deff(zz, d, 2); mem(kf, true, r, addr, off); finf(zz, d, r); } else { const int r = defg(zz, d, 2); mem(kg, true, r, addr, off); fing(zz, d, r); } } while (0)
     switch (op) {
-    case OP_NOP: case OP_HOT: return;
+    case OP_NOP: return;
+    case OP_HOT: case OP_ABORTCK: if (op == OP_ABORTCK || b) { mem(2, true, 0, TH, op == OP_HOT ? TOFF(pend) : TOFF(aborting)); raw(cb(4, true, 0)); } return;
     case OP_CINIT: if (atomic_load(&((Class *)q->p)->init) != 2) { movp(1, &((Class *)q->p)->init); w(0x08dffc20u); w(0x7100081fu); raw(bc(NE)); } return; // ldarb w0, [x1]; cmp w0, #2
     case OP_BR: { const u32 to = (u32)((const Ins *)q->p - I); if (to != k + 1) jump_to(jmp(), to); return; }
     case OP_BT4: case OP_BF4: case OP_BT8: case OP_BF8: { const int z = op >= OP_BT8 ? 8 : 4; jump_to(cb(z, op == OP_BT4 || op == OP_BT8, useg(z, a, 0)), (u32)((const Ins *)q->p - I)); return; }

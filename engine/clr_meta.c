@@ -231,7 +231,14 @@ Image *image_asmref(Image *im, u32 row) {
     if (im->asmrefs[row]) return im->asmrefs[row];
     const char *culture = md_name(im, T_ASMREF, row, 7);
     if (*culture) return NULL;
-    return im->asmrefs[row] = image_by_name(md_name(im, T_ASMREF, row, 6), im);
+    Image *r = image_by_name(md_name(im, T_ASMREF, row, 6), im); static __thread u32 busy;
+    if (!r && !im->corlib && !busy) { // hỏi AppDomain.AssemblyResolve: chương trình tự nhúng DLL của mình
+        char full[1200]; u32 n; const u8 *k = md_blob(im, md(im, T_ASMREF, row, 5), &n); u8 tok[8]; if (n > 8) { public_key_token(k, n, tok); k = tok; n = 8; }
+        int q = snprintf(full, sizeof full, "%s, Version=%u.%u.%u.%u, Culture=neutral, PublicKeyToken=", md_name(im, T_ASMREF, row, 6), md(im, T_ASMREF, row, 0), md(im, T_ASMREF, row, 1), md(im, T_ASMREF, row, 2), md(im, T_ASMREF, row, 3));
+        if (n == 8) for (u32 i = 0; i < 8; i++) q += snprintf(full + q, sizeof full - (size_t)q, "%02x", k[i]); else snprintf(full + q, sizeof full - (size_t)q, "null");
+        extern Image *clr_resolve_asm(const char *, Image *); busy = 1; r = clr_resolve_asm(full, im); busy = 0;
+    }
+    return im->asmrefs[row] = r;
 }
 static Class *exported(Image *im, u32 row);
 Class *image_find(Image *im, const char *ns, const char *name) {

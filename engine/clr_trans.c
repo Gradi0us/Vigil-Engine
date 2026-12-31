@@ -398,7 +398,7 @@ static void do_call(Tr *t, Method *m, bool virt, Class *constr) {
     for (u32 i = n; i--;) { const u32 pi = i - m->hasthis; if (!m->hasthis || i) coerce(t, &args[i], m->params[pi]); else if (args[0].v == V_I4) as_v(t, &args[0], V_I8); }
     if (t->fail) return;
     const i32 base = t->top; const bool has_ret = m->ret->st != S_VOID; bool direct = !virt; bool tail = t->tail; t->tail = false;
-    for (u32 i = 0; tail && i < n; i++) if (args[i].k == E_ADDR || (i >= m->hasthis && (m->params[i - m->hasthis]->kind == K_BYREF || m->params[i - m->hasthis]->kind == K_PTR || m->params[i - m->hasthis]->is_byreflike)) || (!i && m->hasthis && m->cls->is_vt)) tail = false;
+    for (u32 i = 0; tail && i < n; i++) if (args[i].k == E_ADDR  || (!i && m->hasthis && m->cls->is_vt)) tail = false;
     if (constr && m->hasthis) {
         cls_layout(constr);
         if (constr->st == S_REF && !constr->is_vt) { Ent p = args[0]; const i32 s = src(t, &p); emit(t, OP_LD8, p.home, s, 0, NULL); args[0] = p; args[0].k = E_HOME; args[0].ins = -1; args[0].vol = 0; args[0].exact = 0; args[0].c = constr; }
@@ -603,6 +603,7 @@ static void ld_token(Tr *t, u32 tok) {
 static void leave(Tr *t, Ctx *cx, u32 from, u32 target) { // chạy các finally nằm giữa rồi nhảy
     while (t->sp > cx->base_n) pop(t);
     for (u32 i = 0; i < cx->ncl; i++) { const Clause *c = &cx->cl[i]; if (c->kind == 2 && from >= c->from && from < c->to && !(target >= c->from && target < c->to)) add_fix(t, emit(t, OP_FINCALL, 0, c->slot, 0, NULL), cx, c->handler, -1); }
+    for (u32 i = 0; i < cx->ncl; i++) { const Clause *c = &cx->cl[i]; if (c->kind < 2 && from >= c->handler && from < c->hend && !(target >= c->handler && target < c->hend)) { emit(t, OP_ABORTCK, 0, 0, 0, NULL); break; } } // ThreadAbortException tự ném lại khi ra khỏi catch
     branch(t, OP_BR, 0, 0, target);
 }
 static __attribute__((noinline)) bool translate_body(Tr *t, Ctx *cx, Body *body) {
@@ -642,7 +643,7 @@ static __attribute__((noinline)) bool translate_body(Tr *t, Ctx *cx, Body *body)
         }
         if (dead) { cx->at[i] = t->n; i = next; continue; }
         cx->at[i] = t->n;
-        if (cx->lead[i] & 2 && clr_jit_on) { emit(t, OP_HOT, 0, (i32)(400 / clr_jit_div), 0, NULL); t->blk = t->n; } // đầu vòng lặp
+        if (cx->lead[i] & 2) { emit(t, OP_HOT, 0, (i32)(400 / clr_jit_div), 1, NULL); t->blk = t->n; } // đầu vòng lặp
         if (o == 0xfe) o = 0x100 + p[1];
         switch (o) {
         case 0x00: break;
@@ -671,7 +672,7 @@ static __attribute__((noinline)) bool translate_body(Tr *t, Ctx *cx, Body *body)
         case 0x27: { Method *m = mth_token(cx->im, R32(p + 1), &cx->g, NULL); if (!m || bad(t)) { t->fail = true; return false; } mth_sig(m); if (cx->ncl || cx->m->iflags & MI_SYNC) goto invalid; emit(t, OP_TAIL, 0, 0, OP_CALL, NULL); emit(t, OP_CALL, 0, 0, 0, m); dead = true; t->sp = cx->base_n; break; }
         case 0x28: case 0x6f: { // call, callvirt
             Method *m = mth_token(cx->im, R32(p + 1), &cx->g, NULL); if (!m || bad(t)) { t->fail = true; return false; }
-            if (o == 0x28 && (m->flags & M_ABSTRACT)) { clr_type_error("System", "BadImageFormatException", "Bad IL format."); t->fail = true; return false; }
+            if (o == 0x28 && !constr && (m->flags & M_ABSTRACT)) { clr_type_error("System", "BadImageFormatException", "Bad IL format."); t->fail = true; return false; }
             do_call(t, m, o == 0x6f && m->hasthis, constr); constr = NULL; break;
         }
         case 0x29: { // calli
@@ -778,7 +779,7 @@ static __attribute__((noinline)) bool translate_body(Tr *t, Ctx *cx, Body *body)
             if (f->flags & F_STATIC) { push_static(t, f, true); break; }
             const i32 off = (i32)f->offset + (f->cls->is_vt ? 0 : OBJ_HDR);
             if (a.k == E_ADDR) { Ent *e = push_raw(t, E_ADDR, V_I8, cls_byref(f->type), 8); e->off = a.off + off; break; }
-            const i32 s = src(t, &a), d = pushv(t, V_I8); t->st[t->sp - 1].c = cls_byref(f->type); emit(t, OP_LDFLDA, d, s, off, NULL); break;
+            const bool ptr = a.v == V_I8 && f->cls->is_vt; const i32 s = src(t, &a), d = pushv(t, V_I8); t->st[t->sp - 1].c = cls_byref(f->type); emit(t, ptr ? OP_ADD8I : OP_LDFLDA, d, s, off, NULL); break;
         }
         case 0x7d: { // stfld
             Field *f = fld_token(cx->im, R32(p + 1), &cx->g); if (!f || bad(t)) { t->fail = true; return false; } Ent v = pop(t), a = pop(t); if (t->fail) return false; cls_layout(f->cls);

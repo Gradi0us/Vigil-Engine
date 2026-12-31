@@ -119,6 +119,7 @@ static u32 dlg_mode(ClrThread *t, Object *d, Method *m) { // 1: target vào ô 0
     u32 k; if (m->hasthis) k = FLD(d, K.d_target, Object *) || m->nparams == inv->nparams ? 1 : (m->flags & M_VIRTUAL) ? 3 : 2; else k = m->nparams == inv->nparams + 1 ? 1 : 2;
     FLD(d, K.d_impl, u64) = k; return k;
 }
+void dlg_null(ClrThread *t, Class *c, Method *m); void dlg_null(ClrThread *t, Class *c, Method *m) { mth_sig(m); cls_members(c); if (c->invoke) mth_sig(c->invoke); if (m->hasthis && c->invoke && c->invoke->nparams == m->nparams) throw_arg(t, "Delegate to an instance method cannot have null 'this'."); }
 Object *dlg_new(ClrThread *t, Class *c, Object *target, Method *m) {
     cls_members(c); Object *d; Object *volatile keep = target; d = obj_new(t, c);
     FLD(d, K.d_target, Object *) = keep; FLD(d, K.d_method, Method *) = m; FLD(d, K.d_ptr, Method *) = m; dlg_mode(t, d, m); return d;
@@ -263,7 +264,7 @@ void clr_interp(ClrThread *t, Frame *unused) {
     OP(NEWALLOC): { Class *const c = ip->p; SAVE; S(Object *, ip->d) = likely(c->sc != 0xff && !c->has_final) ? gc_alloc(t, c, c->size, c->sc) : obj_new(t, c); NEXT; }
     OP(NEWARR): { Class *const c = ip->p; const i64 n = S(i64, ip->a); SAVE; const u64 sz = ARR_DATA + (u64)n * c->elem->vsize; if (likely((u64)n < 4096 && sz <= 1024)) { Array *const r = (Array *)gc_alloc(t, c, sz, gc_sizeclass(sz)); r->len = (i32)n; S(Array *, ip->d) = r; } else S(u8 *, ip->d) = new_array(t, c, n); NEXT; }
     OP(NEWMD): { Class *const c = ip->p; i32 n[64]; for (int i = 0; i < ip->b; i++) n[i] = S(i32, ip->a + 8 * i); SAVE; i32 ln[32], lo[32]; const bool two = ip->b == 2 * c->rank; for (int i = 0; i < c->rank; i++) { ln[i] = n[two ? 2 * i + 1 : i]; lo[i] = two ? n[2 * i] : 0; } S(Array *, ip->d) = arr_new_md(t, c, ln, lo); NEXT; }
-    OP(NEWDLG): { SAVE; Object *const o = S(Object *, ip->a); Method *const m = S(Method *, ip->b); S(Object *, ip->d) = dlg_new(t, ip->p, o, m); NEXT; }
+    OP(NEWDLG): { SAVE; Object *const o = S(Object *, ip->a); Method *const m = S(Method *, ip->b); if (unlikely(!o)) dlg_null(t, ip->p, m); S(Object *, ip->d) = dlg_new(t, ip->p, o, m); NEXT; }
     OP(BOX): { Class *const c = ip->p; SAVE; S(Object *, ip->d) = obj_box(t, c, fp + ip->a); NEXT; }
     OP(UNBOX): { Object *const o = S(Object *, ip->a); if (unlikely(!o)) goto nre; Class *const c = ip->p; if (unlikely(o->cls != c) && !unbox_ok(o, c)) { SAVE; throw_cast(t, o->cls, c); } S(u8 *, ip->d) = (u8 *)o + OBJ_HDR; NEXT; }
     OP(UNBOXN): { Object *const o = S(Object *, ip->a); SAVE; unbox_nullable(t, ip->p, o, fp + ip->d); NEXT; }
@@ -293,7 +294,8 @@ void clr_interp(ClrThread *t, Frame *unused) {
     OP(MIN4): { const i32 x = S(i32, ip->a), y = S(i32, ip->b); S(i32, ip->d) = x < y ? x : y; NEXT; } OP(MAX4): { const i32 x = S(i32, ip->a), y = S(i32, ip->b); S(i32, ip->d) = x > y ? x : y; NEXT; }
     OP(FLOORD): S(double, ip->d) = floor(S(double, ip->a)); NEXT; OP(CEILD): S(double, ip->d) = ceil(S(double, ip->a)); NEXT;
     OP(HASHOBJ): OP(REFEQ): OP(MEMCLS): OP(LDFE4): OP(LDFE8): OP(INCBR): OP(LISTGET): NEXT;
-    OP(HOT): { Method *const m = fr->m; if (unlikely(++m->hot >= (u32)ip->a) && !m->jbad) { LOCKED(); const bool ok = clr_jit_compile(m); UNLOCK(); if (ok) GO; } NEXT; }
+    OP(ABORTCK): if (unlikely(atomic_load_explicit(&t->aborting, memory_order_relaxed))) { SAVE; clr_throw_new(t, "System.Threading", "ThreadAbortException", NULL); } NEXT;
+    OP(HOT): { if (unlikely(atomic_load_explicit(&t->pend, memory_order_relaxed))) { SAVE; clr_pend(t); } Method *const m = fr->m; if (unlikely(++m->hot >= (u32)ip->a) && clr_jit_on && !m->jbad) { LOCKED(); const bool ok = clr_jit_compile(m); UNLOCK(); if (ok) GO; } NEXT; }
     OP(TAIL): { // gọi đuôi: chép tham số về đầu khung rồi thay khung. a: chỗ tham số, b: op của lời gọi ngay sau
         const Ins *const q = ip + 1; u8 *const n = fp + ip->a; Method *m = q->p; SAVE;
         if (ip->b != OP_CALL) { Object *const o = *(Object **)n; if (unlikely(!o)) NEXT; if (ip->b == OP_CALLV) m = o->cls->vt[q->b]; else if (ip->b == OP_CALLC) m = cache_find(t, q->p, o); if (ip->b != OP_CALLN) *(u64 *)n += m->thisadj; }
